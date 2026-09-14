@@ -87,14 +87,24 @@ spread under 1% (`tests/climb.sh syl-demo models/minicpm5-1b.pnf 5`).
 | Spark-X2.5-1.7B, q4_1 from bf16 | 1190 MB | 1186.7 MB | 68.8 tok/s | 10.0 tok/s |
 | LFM2.5-1.2B-Instruct, official QAD-Q4_0 repacked | 792 MB | 788.2 MB | 95.6 tok/s | 14.8 tok/s |
 | LFM2.5-350M, official QAD-Q4_0 repacked | 253 MB | 249.9 MB | 317.8 tok/s | 44.3 tok/s |
-| Qwen3.5-0.8B, q4_1 from bf16 | 591 MB | 584.9 MB | 134.8 tok/s | 16.9 tok/s |
-| Qwen3.5-2B, q4_1 from bf16 | 1411 MB | 1403.9 MB | 67.4 tok/s | 7.8 tok/s |
+| Qwen3.5-0.8B, q4_1 from bf16 | 591 MB | 584.9 MB (+37.8 state) | 147.4 tok/s | 17.0 tok/s |
+| Qwen3.5-2B, q4_1 from bf16 | 1411 MB | 1403.9 MB (+37.8 state) | 68.7 tok/s | 7.9 tok/s |
 
 677.3 MB at the 13.04 GB/s the decode kernel sustains in isolation is 51.9 ms
 against a measured 58.1 ms per token, so **F = 6.2 ms** goes on attention,
 norms and pool barriers, which no weight format touches. The kernel is at
 **98.6%** of the board (13.04 of 13.22 GB/s, `backend/neon-dp/CLIMB.md`):
 nothing is left in it but bytes per weight.
+
+The two Qwen3.5 rows carry a second number because for them "read per token"
+is not only the weights. Eighteen of the twenty-four layers keep a
+`[16][128][128]` fp32 recurrent state instead of a KV cache, and a decode step
+reads all 18.9 MB of it and writes all 18.9 MB back: **37.8 MB a token that no
+weight format changes and no quantisation touches**. Counting it, the 0.8B
+moves 629 MB a token, and its 57.0 ms is 8.8 ms over that — which is the price
+of matrices small enough that a 1.3 MB stream reads 11 GB/s where the 270 MB
+lm_head reads 12.7. The measurement, and the ablation that separates the state
+reads from the state writes, are in `backend/neon-dp/CLIMB.md`.
 
 **The older boards**, backend `neon`, four threads, medians of three. Peak RSS
 decides whether a file runs on the Pi 3 at all.
@@ -248,6 +258,17 @@ tokenizer needed a fifth pre-tokenizer flavour and, for the first time, a
 normalizer: Qwen3.5 declares NFC, and `"e" + U+0301` is not `"é"` to a BPE
 table. `core/nfc.h` is 78 KB of generated tables. The 0.8B is the first model
 in this tree whose embedding is a third of it (248,320 x 1,024 rows, tied).
+
+Two of those three new ops turned out to want the backend rather than core.
+`pn_k_delta_step` walks the state for one head of one token, because at decode
+that walk is a DRAM read-modify-write stream and not arithmetic — dropping its
+whole second pass moves decode by 0.6%, dropping only its *stores* moves it by
+10% — and because at prefill it is the opposite and wants every core;
+`pn_k_conv_silu` takes the four-tap convolution four channels at a time, which
+gcc will not do for a loop nest with taps per channel and a rolling history
+inside a sequence, and which was 15% of a Qwen3.5 prefill. Both are lane for
+lane the scalar loop in `backend/ref`, so the logits are byte-identical either
+way, and both are in `tests/kcheck` against a reference in double.
 
 For Qwen3.5, quantizing the checkpoint beats repacking somebody's Q4_0. Both
 files are 591 MB and both read 585 MB per token, but Q4_0 carries no per-block

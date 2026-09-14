@@ -30,6 +30,7 @@
 #include <arm_neon.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #include "pnf.h"
 #include "kernels.h"
@@ -670,6 +671,139 @@ void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
         else { pn_k_dequant_row(wrow, row, type, cols); wf = wrow; }
         for (uint32_t t = 0; t < T; t++)
             out[(size_t)t * out_stride + r] = dotf(wf, x + (size_t)t * x_stride, cols);
+    }
+}
+
+/* ------------------------------------------------------- short conv --- */
+
+/* Four channels at a time. The taps are stored per channel - w[ch][K] - so a
+ * vector over channels wants tap j of four consecutive channels in one
+ * register, which for the four-tap case vld4q_f32 does in a single load;
+ * anything else is gathered through the stack, once per four channels and
+ * amortised over the whole chunk. The rolling history then lives in registers
+ * for the length of the chunk and the sequence loop touches memory only for
+ * the input and the output.
+ *
+ * The SiLU stays scalar and goes through the platform's expf, because the
+ * point of this kernel is the loop and not the transcendental: it is the same
+ * float core's portable loop computes, so the logits do not move. Dropping
+ * the SiLU entirely measured 500 -> 404 ms of a 512-token prefill, i.e. the
+ * exp and its divide are a fifth of this op and the scalar walk was the rest.
+ */
+void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
+                    const float *w, float *state, uint32_t C, uint32_t K,
+                    uint32_t c0, uint32_t c1) {
+    uint32_t ch = c0;
+    for (; ch + 4 <= c1; ch += 4) {
+        float32x4_t tap[PN_K_CONV_MAX], h[PN_K_CONV_MAX];
+        if (K == 4) {
+            float32x4x4_t t4 = vld4q_f32(w + (size_t)ch * 4);
+            tap[0] = t4.val[0]; tap[1] = t4.val[1];
+            tap[2] = t4.val[2]; tap[3] = t4.val[3];
+        } else {
+            for (uint32_t j = 0; j < K; j++) {
+                float tv[4];
+                for (uint32_t l = 0; l < 4; l++) tv[l] = w[(size_t)(ch + l) * K + j];
+                tap[j] = vld1q_f32(tv);
+            }
+        }
+        for (uint32_t r = 0; r + 1 < K; r++) h[r] = vld1q_f32(state + (size_t)r * C + ch);
+        for (uint32_t t = 0; t < T; t++) {
+            float32x4_t cur = vld1q_f32(x + (size_t)t * stride + ch);
+            float32x4_t y = vmulq_f32(tap[K - 1], cur);
+            for (uint32_t r = 0; r + 1 < K; r++) y = vfmaq_f32(y, tap[r], h[r]);
+            float yy[4];
+            vst1q_f32(yy, y);
+            float *o = out + (size_t)t * C + ch;
+            for (int l = 0; l < 4; l++) o[l] = yy[l] * (1.0f / (1.0f + expf(-yy[l])));
+            for (uint32_t r = 0; r + 2 < K; r++) h[r] = h[r + 1];
+            if (K > 1) h[K - 2] = cur;
+        }
+        for (uint32_t r = 0; r + 1 < K; r++) vst1q_f32(state + (size_t)r * C + ch, h[r]);
+    }
+    for (; ch < c1; ch++) {          /* the channels past the last group of four */
+        const float *wc = w + (size_t)ch * K;
+        float hist[PN_K_CONV_MAX];
+        for (uint32_t r = 0; r + 1 < K; r++) hist[r] = state[(size_t)r * C + ch];
+        for (uint32_t t = 0; t < T; t++) {
+            float cur = x[(size_t)t * stride + ch];
+            float y = wc[K - 1] * cur;
+            for (uint32_t r = 0; r + 1 < K; r++) y += wc[r] * hist[r];
+            out[(size_t)t * C + ch] = y * (1.0f / (1.0f + expf(-y)));
+            for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
+            if (K > 1) hist[K - 2] = cur;
+        }
+        for (uint32_t r = 0; r + 1 < K; r++) state[(size_t)r * C + ch] = hist[r];
+    }
+}
+
+/* ------------------------------------------------------ gated delta ---- */
+
+/* Three quarters of a Qwen3.5 stack carries a [16][128][128] fp32 state
+ * instead of a KV cache, and a decode token reads all of it and writes all of
+ * it back: 18.9 MB each way for the 0.8B. Measured on a Pi 5 that stream is
+ * DRAM bound, not compute bound - dropping the second pass entirely moved
+ * decode by 0.6%, while dropping only the *stores* moved it by 10% - so what
+ * this code has to do is keep one long ascending walk per pass and let the
+ * accumulators live in L1. Two vectors per step cover the FMA latency at that
+ * rate; wider unrolls measured no better. Storing to S once instead of twice
+ * - a read-only first pass that recomputes the same `row * decay` in the
+ * second - is bit for bit the same answer and measured *slower*, decode 17.0
+ * against 17.4 tok/s: the second multiply costs more than the store saves.
+ *
+ * Lane by lane the arithmetic is the scalar loop in backend/ref, fused
+ * multiply-add for fused multiply-add, so the two agree bit for bit. */
+void pn_k_delta_step(float *S, uint32_t dk, uint32_t dv,
+                     const float *q, const float *k, const float *v,
+                     float decay, float beta, float qscale,
+                     float *out, float *kv) {
+    const float32x4_t vdec = vdupq_n_f32(decay);
+    const uint32_t n4 = dv & ~3u;
+
+    memset(kv, 0, (size_t)dv * sizeof(float));
+    for (uint32_t i = 0; i < dk; i++) {
+        float *row = S + (size_t)i * dv;
+        const float ki = k[i];
+        const float32x4_t vk = vdupq_n_f32(ki);
+        uint32_t d = 0;
+        for (; d + 8 <= n4; d += 8) {
+            float32x4_t r0 = vmulq_f32(vld1q_f32(row + d),     vdec);
+            float32x4_t r1 = vmulq_f32(vld1q_f32(row + d + 4), vdec);
+            vst1q_f32(row + d,     r0);
+            vst1q_f32(row + d + 4, r1);
+            vst1q_f32(kv + d,     vfmaq_f32(vld1q_f32(kv + d),     vk, r0));
+            vst1q_f32(kv + d + 4, vfmaq_f32(vld1q_f32(kv + d + 4), vk, r1));
+        }
+        for (; d < n4; d += 4) {
+            float32x4_t r = vmulq_f32(vld1q_f32(row + d), vdec);
+            vst1q_f32(row + d, r);
+            vst1q_f32(kv + d, vfmaq_f32(vld1q_f32(kv + d), vk, r));
+        }
+        for (; d < dv; d++) { row[d] *= decay; kv[d] += ki * row[d]; }
+    }
+
+    for (uint32_t d = 0; d < dv; d++) kv[d] = (v[d] - kv[d]) * beta;
+    memset(out, 0, (size_t)dv * sizeof(float));
+
+    for (uint32_t i = 0; i < dk; i++) {
+        float *row = S + (size_t)i * dv;
+        const float ki = k[i], qi = q[i] * qscale;
+        const float32x4_t vk = vdupq_n_f32(ki), vq = vdupq_n_f32(qi);
+        uint32_t d = 0;
+        for (; d + 8 <= n4; d += 8) {
+            float32x4_t r0 = vfmaq_f32(vld1q_f32(row + d),     vk, vld1q_f32(kv + d));
+            float32x4_t r1 = vfmaq_f32(vld1q_f32(row + d + 4), vk, vld1q_f32(kv + d + 4));
+            vst1q_f32(row + d,     r0);
+            vst1q_f32(row + d + 4, r1);
+            vst1q_f32(out + d,     vfmaq_f32(vld1q_f32(out + d),     vq, r0));
+            vst1q_f32(out + d + 4, vfmaq_f32(vld1q_f32(out + d + 4), vq, r1));
+        }
+        for (; d < n4; d += 4) {
+            float32x4_t r = vfmaq_f32(vld1q_f32(row + d), vk, vld1q_f32(kv + d));
+            vst1q_f32(row + d, r);
+            vst1q_f32(out + d, vfmaq_f32(vld1q_f32(out + d), vq, r));
+        }
+        for (; d < dv; d++) { row[d] += ki * kv[d]; out[d] += qi * row[d]; }
     }
 }
 

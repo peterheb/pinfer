@@ -43,6 +43,7 @@
 #include <immintrin.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #include "pnf.h"
 #include "kernels.h"
@@ -657,6 +658,114 @@ void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
         else { pn_k_dequant_row(wrow, row, type, cols); wf = wrow; }
         for (uint32_t t = 0; t < T; t++)
             out[(size_t)t * out_stride + r] = dotf(wf, x + (size_t)t * x_stride, cols);
+    }
+}
+
+/* ------------------------------------------------------- short conv --- */
+
+/* Eight channels at a time; see backend/neon-dp/kernels.c for the shape. The
+ * taps are stored per channel, so tap j of eight consecutive channels is a
+ * gather - done once per group and amortised over the chunk - after which the
+ * history lives in registers and the sequence loop touches only x and out.
+ * The SiLU stays scalar on the platform's expf so the floats match core's. */
+void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
+                    const float *w, float *state, uint32_t C, uint32_t K,
+                    uint32_t c0, uint32_t c1) {
+    uint32_t ch = c0;
+    for (; ch + 8 <= c1; ch += 8) {
+        __m256 tap[PN_K_CONV_MAX], h[PN_K_CONV_MAX];
+        for (uint32_t j = 0; j < K; j++) {
+            float tv[8];
+            for (uint32_t l = 0; l < 8; l++) tv[l] = w[(size_t)(ch + l) * K + j];
+            tap[j] = _mm256_loadu_ps(tv);
+        }
+        for (uint32_t r = 0; r + 1 < K; r++) h[r] = _mm256_loadu_ps(state + (size_t)r * C + ch);
+        for (uint32_t t = 0; t < T; t++) {
+            __m256 cur = _mm256_loadu_ps(x + (size_t)t * stride + ch);
+            __m256 y = _mm256_mul_ps(tap[K - 1], cur);
+            for (uint32_t r = 0; r + 1 < K; r++) y = _mm256_fmadd_ps(tap[r], h[r], y);
+            float yy[8];
+            _mm256_storeu_ps(yy, y);
+            float *o = out + (size_t)t * C + ch;
+            for (int l = 0; l < 8; l++) o[l] = yy[l] * (1.0f / (1.0f + expf(-yy[l])));
+            for (uint32_t r = 0; r + 2 < K; r++) h[r] = h[r + 1];
+            if (K > 1) h[K - 2] = cur;
+        }
+        for (uint32_t r = 0; r + 1 < K; r++) _mm256_storeu_ps(state + (size_t)r * C + ch, h[r]);
+    }
+    for (; ch < c1; ch++) {          /* the channels past the last group of eight */
+        const float *wc = w + (size_t)ch * K;
+        float hist[PN_K_CONV_MAX];
+        for (uint32_t r = 0; r + 1 < K; r++) hist[r] = state[(size_t)r * C + ch];
+        for (uint32_t t = 0; t < T; t++) {
+            float cur = x[(size_t)t * stride + ch];
+            float y = wc[K - 1] * cur;
+            for (uint32_t r = 0; r + 1 < K; r++) y += wc[r] * hist[r];
+            out[(size_t)t * C + ch] = y * (1.0f / (1.0f + expf(-y)));
+            for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
+            if (K > 1) hist[K - 2] = cur;
+        }
+        for (uint32_t r = 0; r + 1 < K; r++) state[(size_t)r * C + ch] = hist[r];
+    }
+}
+
+/* ------------------------------------------------------ gated delta ---- */
+
+/* See backend/kernels.h for the recurrence and backend/neon-dp/kernels.c for
+ * why the shape is two long ascending passes with the accumulators in L1: on
+ * a memory-bound board that walk is the whole cost, and on a desktop it is
+ * small either way. Lane by lane it is backend/ref's scalar loop. */
+void pn_k_delta_step(float *S, uint32_t dk, uint32_t dv,
+                     const float *q, const float *k, const float *v,
+                     float decay, float beta, float qscale,
+                     float *out, float *kv) {
+    const __m256 vdec = _mm256_set1_ps(decay);
+    const uint32_t n8 = dv & ~7u;
+
+    memset(kv, 0, (size_t)dv * sizeof(float));
+    for (uint32_t i = 0; i < dk; i++) {
+        float *row = S + (size_t)i * dv;
+        const float ki = k[i];
+        const __m256 vk = _mm256_set1_ps(ki);
+        uint32_t d = 0;
+        for (; d + 16 <= n8; d += 16) {
+            __m256 r0 = _mm256_mul_ps(_mm256_loadu_ps(row + d),     vdec);
+            __m256 r1 = _mm256_mul_ps(_mm256_loadu_ps(row + d + 8), vdec);
+            _mm256_storeu_ps(row + d,     r0);
+            _mm256_storeu_ps(row + d + 8, r1);
+            _mm256_storeu_ps(kv + d,     _mm256_fmadd_ps(vk, r0, _mm256_loadu_ps(kv + d)));
+            _mm256_storeu_ps(kv + d + 8, _mm256_fmadd_ps(vk, r1, _mm256_loadu_ps(kv + d + 8)));
+        }
+        for (; d < n8; d += 8) {
+            __m256 r = _mm256_mul_ps(_mm256_loadu_ps(row + d), vdec);
+            _mm256_storeu_ps(row + d, r);
+            _mm256_storeu_ps(kv + d, _mm256_fmadd_ps(vk, r, _mm256_loadu_ps(kv + d)));
+        }
+        for (; d < dv; d++) { row[d] *= decay; kv[d] += ki * row[d]; }
+    }
+
+    for (uint32_t d = 0; d < dv; d++) kv[d] = (v[d] - kv[d]) * beta;
+    memset(out, 0, (size_t)dv * sizeof(float));
+
+    for (uint32_t i = 0; i < dk; i++) {
+        float *row = S + (size_t)i * dv;
+        const float ki = k[i], qi = q[i] * qscale;
+        const __m256 vk = _mm256_set1_ps(ki), vq = _mm256_set1_ps(qi);
+        uint32_t d = 0;
+        for (; d + 16 <= n8; d += 16) {
+            __m256 r0 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(kv + d),     _mm256_loadu_ps(row + d));
+            __m256 r1 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(kv + d + 8), _mm256_loadu_ps(row + d + 8));
+            _mm256_storeu_ps(row + d,     r0);
+            _mm256_storeu_ps(row + d + 8, r1);
+            _mm256_storeu_ps(out + d,     _mm256_fmadd_ps(vq, r0, _mm256_loadu_ps(out + d)));
+            _mm256_storeu_ps(out + d + 8, _mm256_fmadd_ps(vq, r1, _mm256_loadu_ps(out + d + 8)));
+        }
+        for (; d < n8; d += 8) {
+            __m256 r = _mm256_fmadd_ps(vk, _mm256_loadu_ps(kv + d), _mm256_loadu_ps(row + d));
+            _mm256_storeu_ps(row + d, r);
+            _mm256_storeu_ps(out + d, _mm256_fmadd_ps(vq, r, _mm256_loadu_ps(out + d)));
+        }
+        for (; d < dv; d++) { row[d] += ki * kv[d]; out[d] += qi * row[d]; }
     }
 }
 

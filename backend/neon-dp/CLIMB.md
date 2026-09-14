@@ -241,3 +241,118 @@ both files.
    binary to the Pi, where `make` saw it as newer than its sources and left
    it alone. It fails loudly (`Exec format error`) rather than silently, but
    only after the build has already been declared fine. Now excluded.
+
+---
+
+# Qwen3.5 — the fixed cost of a recurrence
+
+Same board and the same rules as the two sections above: quiet board
+(`/proc/loadavg` under 0.45 checked before every run), `performance` governor,
+2.4 GHz, `tests/climb.sh` or paired alternating runs for the medians.
+`tests/membw` in this window: 13.85 / 12.98 / 12.03 / 11.23 GB/s at one to
+four threads.
+
+Two files: `models/qwen3.5-0.8b.pnf` (584.9 MB read per token, 24 layers, 18 of
+them Gated DeltaNet) and `models/qwen3.5-2b.pnf` (1403.9 MB, the same 24
+layers and the same `[16][128][128]` state).
+
+## What F actually was
+
+Bytes over the 13.04 GB/s the decode gemv sustains in isolation says 44.9 ms
+for the 0.8B against 58.9 ms measured, so F = 14.0 ms — against 4.6 ms for
+MiniCPM5-1B on the same board. Temporary per-op timers in `core/forward.c`
+(`PN_PROF=1`, removed again; three runs, medians, 64 decode tokens) put it
+here:
+
+| component | ms/token | share of F | what it is |
+|---|---|---|---|
+| `pn_gated_delta` | 3.85 | 27% | 18 layers x 16 heads, two passes over a 64 KB fp32 state |
+| matmul short of 13.04 GB/s | 5.1 | 36% | this model's matrices are 1.3-3.9 MB and reach 10.9-11.7 |
+| state writeback, charged to `lin_out` | 2.1 | 15% | 18.9 MB of dirty state evicted through the next matmul |
+| `pn_conv_silu` | 0.88 | 6% | 6144 channels x 18 layers, scalar, plus an `expf` and a divide each |
+| `pn_attn` | 0.88 | 6% | 6 layers, 8 query heads over 2 kv heads, head_dim 256 |
+| `pn_swiglu` | 0.71 | 5% | 24 MLP + 18 gated norms, `expf` and a divide each |
+| `pn_rmsnorm` | 0.16 | 1% | 78 calls |
+| per-channel gate | 0.11 | 1% | `pn_head_gate` with head_dim 1, 6 layers |
+| `pn_l2norm_heads` | 0.09 | 1% | 36 calls |
+| residual adds | 0.05 | | |
+| rope | 0.004 | | 6 layers, 64 of 256 lanes |
+| **F** | **14.05** | | |
+
+A decode token makes 193 matmul calls, 18 convolutions, 18 delta steps and 24
+parallel SwiGLUs — about 253 pool barriers. Worker 0's own in-kernel time is
+92-99% of every matmul's wall time, so the barrier is 1-8% of each and about
+1.3 ms of the token in total: real, but not the gap.
+
+**The two biggest rows are the same fact.** The `[16][128][128]` fp32 state is
+1.05 MB a layer and 18.9 MB for the model, and a decode token reads all of it
+and writes all of it back — **37.8 MB a token that the weights-only byte
+budget does not count**, on top of 584.9 MB of weights. It shows up twice:
+once as `pn_gated_delta`'s own time, and once as the *next* matmul running at
+half speed while the dirty lines drain. `lin_out` is the tell — it is the same
+shape and the same 1.31 MB as `lin_z` two ops earlier, and measured 5.9 GB/s
+against `lin_z`'s 11.3. On the 2B, where `lin_out` and `lin_z` are literally
+the same 2048x2048 matrix, it is 7.3 against 12.5.
+
+So the honest byte budget for the 0.8B is 584.9 MB of weights + 37.8 MB of
+state + about 6 MB of KV at position 512 = **629 MB a token**, which at
+13.04 GB/s is 48.2 ms. Against 57.0 ms measured after the changes below, the
+residual is 8.8 ms, and most of *that* is the fifth row of the table: a
+1.31 MB matrix cannot reach the bandwidth a 270 MB one does. **F under 8 ms is
+not reachable for this architecture while the state is fp32**, and the target
+should be read against 629 MB rather than 585.
+
+## Hypotheses tried
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| q1 | The delta rule is scalar portable C, so gcc left it scalar | **no** — `-fopt-info-vec` on the board says both passes are "vectorized using 16 byte vectors", with a runtime alias version around each. The portable loop was already 4-wide | — |
+| q2 | Then it is compute bound and a NEON kernel is worth 4x | **no, and this is the load-bearing measurement.** Ablations on the same build: dropping the *whole* second pass moved decode 17.0 -> 17.1 tok/s; dropping only the *stores* to S (both passes still reading it) moved it 17.0 -> **18.7**, `gated_delta` 247 -> 163 ms and `lin_out` 253 -> 132 ms. The step is a DRAM read-modify-write stream, not arithmetic | — |
+| q3 | `pn_k_delta_step` as a backend kernel anyway: two vectors per step, accumulators in L1, bit-identical lane order | **yes, and it is worth having** even though the stream is memory bound: `gated_delta` 3.85 -> 3.39 ms/token at decode and the prefill path is the one that is compute bound. Logits byte-identical on the `PN_NO_I8` path | **kept** |
+| q4 | Fold the decay so S is stored *once* instead of twice — a read-only first pass, the second recomputing the identical `row * decay` product, still bit for bit the same answer | **rejected by measurement**: decode 17.0 against the two-store form's 17.4, prefill 143.2 against 143.5. The second multiply costs more than the store saves, and the DRAM writeback is once either way because 64 KB of state stays in a 512 KB L2 between the passes | reverted |
+| q5 | Heads over four threads is wrong at T=1 for a stream this shape | **yes.** `gated_delta` over the 64-token decode at one to four threads: 228 / 211 / **203** / 254 ms. One core nearly saturates it and the fourth costs 20%. Prefill is the opposite — 1506 / 768 / 592 / **414** — because a chunk reuses each state element across all T positions out of cache. Split by `pn_k_gemv_threads` at T=1 and by the whole pool otherwise | **kept** |
+| q6 | fp16 state would halve the 37.8 MB and is the only lever that reaches the biggest row of the table | not attempted: it moves every logit, which the contract for this work forbids. Recorded because it is the *only* thing left that would take F below 10 — worth about 3 ms/token if a future file format wanted to offer it | not tried |
+| q7 | `pn_conv_silu` is `expf`-bound | **half.** With `siluf` replaced by the identity: decode `conv_silu` 62.5 -> 39.6 ms and prefill 500 -> 404 ms. So the exp and its divide are a third of it at decode and a fifth at prefill — and the *scalar walk* is the rest | — |
+| q8 | And gcc does not vectorise that walk either | **confirmed**: `missed: not vectorized: loop nest containing two or more consecutive inner loops cannot be vectorized`. Taps per channel, a rolling history, a sequence inside a channel — nothing gcc will touch | — |
+| q9 | `pn_k_conv_silu` as a backend kernel: four channels at a time, taps de-interleaved with `vld4q_f32` for the four-tap case, history in registers for the length of the chunk, the SiLU left scalar on the platform's `expf` so the floats do not move | **yes.** Prefill `conv_silu` 555 -> 313 ms (-44%), decode 0.88 -> 0.56 ms/token. Logits byte-identical | **kept** |
+| q10 | Fuse `pn_l2norm_heads` into the delta kernel (one less pass over q and k) | not adopted: l2norm is 0.09 ms/token, 0.6% of F. The fusion would put a norm inside a kernel whose contract is one head of one token, for a number smaller than the run-to-run spread | not tried |
+| q11 | A vectorised `expf` for the SiLU in `pn_conv_silu` and `pn_swiglu` | measured but not taken: worth 0.88 ms/token at decode and ~6% of prefill (q7's ablation is the bound). Every vector `expf` within reach is 1-4 ulp, which moves logits, and the contract for this work was bit-exactness. The prize is recorded so the next person does not have to re-measure it | not tried |
+| q12 | Small matrices are the other half of F, so give the decode gemv more threads | **no.** Isolated gemv at the 0.8B's shapes, cold DRAM, one thread: 1.31 MB reads 10.2 GB/s whether it is 2048x1024 or 1024x2048, 2.29 MB reads 10.2, 3.93 MB reads 10.2, and the 270 MB lm_head reads 13.4. It is the *size* of the stream, not the shape or the thread count, and `pn_k_gemv_threads` is already right | unchanged |
+
+## Before and after
+
+Alternating runs of the two builds in one window, which is what cancels the
+drift; medians of five pairs for the 0.8B and three for the rest.
+
+| model | | prefill tok/s | decode tok/s |
+|---|---|---|---|
+| qwen3.5-0.8b | before | 139.5 | 17.0 |
+| qwen3.5-0.8b | after | **147.4** (+5.7%) | 17.0 |
+| qwen3.5-2b | before | 67.7 | 7.9 |
+| qwen3.5-2b | after | **68.7** (+1.5%) | 7.9 |
+| minicpm5-1b | before | 132.7 | 17.0 |
+| minicpm5-1b | after | 134.0 | 16.9 |
+| lfm2.5-1.2b-qad | before | 94.9 | 14.8 |
+| lfm2.5-1.2b-qad | after | 96.5 | 14.6 |
+
+Decode's end-to-end spread on this board is 16.8-17.6 tok/s for one build, so
+the 0.8B's decode gain is under the noise floor of that number and is only
+visible per op: with the timers in (three runs each, same window) the token
+goes **58.9 -> 57.0 ms**, `gated_delta` 3.85 -> 3.39 and `conv_silu` 0.88 ->
+0.56, and the instrumented builds read 16.9 against 17.5 tok/s. That is the
+claim: -1.9 ms of a 14.0 ms F, measured where it happened. MiniCPM5 and LFM2
+are the no-regression check — neither touches `pn_k_delta_step`, and LFM2's
+short conv deliberately kept the portable loop.
+
+Nothing above changes an output bit. `PN_NO_I8=1 pinfer logits --ids <30 ids>
+--all` is byte-identical before and after on both `qwen3.5-0.8b` and
+`minicpm5-1b`, and `tests/kcheck` passes on `neon-dp` and `neon` on the board
+and on `avx2` and `ref` on the dev host, with new cases for both kernels.
+
+## A fourth board hazard
+
+4. **A 1.4 GB model's first run is a disk read, not a benchmark.** The 2B's
+   first `--no-warm` run on a cold page cache read 17.3 prefill / 3.8 decode
+   against 67 / 7.9 warm, and the per-tensor bandwidths in that run all read
+   about half — which looks exactly like a kernel regression. Run once and
+   throw it away before pairing anything on a file this size.

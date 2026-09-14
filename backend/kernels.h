@@ -66,6 +66,50 @@ void pn_k_attn_scores(float *out, const float *q, uint32_t qs, uint32_t G,
 void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
                      const uint16_t *v, uint32_t n);
 
+/* The widest depthwise convolution along the sequence any backend holds taps
+ * for. Three for LFM2, four for Qwen3.5; core checks a model against it. */
+#define PN_K_CONV_MAX 8
+
+/* Qwen3.5's depthwise causal convolution with a SiLU on its output, for the
+ * channels [c0, c1) of a chunk. Tap j multiplies the input at position
+ * t - (K-1) + j, so tap K-1 lands on the current position and the K-1
+ * positions before the chunk come from `state`, which is the last K-1 rows of
+ * the *input* and is updated in place - that is what makes a chunk boundary
+ * invisible. `x` is [T][stride], `out` and `state` are [.][C]. K is at most
+ * PN_K_CONV_MAX. The SiLU is x/(1+expf(-x)) through the platform's expf, so
+ * it is the same float the portable loop in core/ produces.
+ *
+ * It is a kernel because the loop nest core would write for it - taps per
+ * channel, a rolling history, a sequence inside a channel - is one gcc will
+ * not vectorise ("two or more consecutive inner loops"), and 6144 channels a
+ * layer over eighteen layers makes that 12% of a Qwen3.5 prefill. */
+void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
+                    const float *w, float *state, uint32_t C, uint32_t K,
+                    uint32_t c0, uint32_t c1);
+
+/* One token of the gated delta rule for one value head. A Gated DeltaNet
+ * layer's whole memory is a [dk][dv] fp32 state, updated in place:
+ *
+ *     S   <- decay * S
+ *     u    = (v - k^T S) * beta
+ *     S   <- S + k (x) u
+ *     out  = (qscale * q)^T S
+ *
+ * Two passes over S and no more: the decay folds into the k^T S read and the
+ * rank-1 update folds into the q^T S read, so the state is read once and
+ * written once per token rather than five times. `scratch` is dv floats of
+ * caller-owned workspace. Every lane accumulates over i in ascending order,
+ * which is what lets the backends agree bit for bit and not merely to a
+ * tolerance. It is here rather than in core/ because at decode this is a
+ * DRAM-bound stream over 1 MB of state per layer - see the Qwen3.5 section of
+ * backend/neon-dp/CLIMB.md - and the loop that walks it wants to be the
+ * machine's own.
+ */
+void pn_k_delta_step(float *S, uint32_t dk, uint32_t dv,
+                     const float *q, const float *k, const float *v,
+                     float decay, float beta, float qscale,
+                     float *out, float *scratch);
+
 /* fp32 <-> fp16, bit-identical to the portable versions in pnf.h */
 void     pn_k_store_f16(uint16_t *dst, const float *src, uint32_t n);
 float    pn_k_f16_to_f32(uint16_t h);

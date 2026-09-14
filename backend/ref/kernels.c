@@ -18,6 +18,7 @@
 #include "kernels.h"
 
 #include <string.h>
+#include <math.h>
 
 /* -------------------------------------------------------------- fp16 --- */
 
@@ -183,6 +184,57 @@ void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
             double acc = 0;
             for (uint32_t k = 0; k < cols; k++) acc += (double)wf[k] * (double)xt[k];
             out[(size_t)t * out_stride + r] = (float)acc;
+        }
+    }
+}
+
+/* ------------------------------------------------------- short conv --- */
+
+/* Tap order and carry exactly as backend/kernels.h describes them. */
+void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
+                    const float *w, float *state, uint32_t C, uint32_t K,
+                    uint32_t c0, uint32_t c1) {
+    for (uint32_t ch = c0; ch < c1; ch++) {
+        const float *wc = w + (size_t)ch * K;
+        float hist[PN_K_CONV_MAX];
+        for (uint32_t r = 0; r + 1 < K; r++) hist[r] = state[(size_t)r * C + ch];
+        for (uint32_t t = 0; t < T; t++) {
+            float cur = x[(size_t)t * stride + ch];
+            float y = wc[K - 1] * cur;
+            for (uint32_t r = 0; r + 1 < K; r++) y += wc[r] * hist[r];
+            out[(size_t)t * C + ch] = y * (1.0f / (1.0f + expf(-y)));
+            for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
+            if (K > 1) hist[K - 2] = cur;
+        }
+        for (uint32_t r = 0; r + 1 < K; r++) state[(size_t)r * C + ch] = hist[r];
+    }
+}
+
+/* ------------------------------------------------------ gated delta --- */
+
+/* The delta rule, written the way the definition reads. Two passes over S:
+ * the first folds the decay into the k^T S read, the second folds the rank-1
+ * update into the q^T S read. */
+void pn_k_delta_step(float *S, uint32_t dk, uint32_t dv,
+                     const float *q, const float *k, const float *v,
+                     float decay, float beta, float qscale,
+                     float *out, float *kv) {
+    for (uint32_t d = 0; d < dv; d++) kv[d] = 0.0f;
+    for (uint32_t i = 0; i < dk; i++) {
+        float *row = S + (size_t)i * dv, ki = k[i];
+        for (uint32_t d = 0; d < dv; d++) {
+            row[d] *= decay;
+            kv[d] += ki * row[d];
+        }
+    }
+    for (uint32_t d = 0; d < dv; d++) kv[d] = (v[d] - kv[d]) * beta;
+    for (uint32_t d = 0; d < dv; d++) out[d] = 0.0f;
+    for (uint32_t i = 0; i < dk; i++) {
+        float *row = S + (size_t)i * dv;
+        float ki = k[i], qi = q[i] * qscale;
+        for (uint32_t d = 0; d < dv; d++) {
+            row[d] += ki * kv[d];
+            out[d] += qi * row[d];
         }
     }
 }

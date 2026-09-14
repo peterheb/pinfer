@@ -476,7 +476,7 @@ void pn_head_gate(pn_ctx *c, float *attn, const float *gate, uint32_t T,
 
 /* ---------------------------------------------------------- short conv -- */
 
-#define PN_MAX_CONV_W 8
+#define PN_MAX_CONV_W PN_K_CONV_MAX
 
 /* Depthwise causal convolution along the sequence, with the taps written the
  * way transformers' LFM2 writes them: tap j multiplies the input at position
@@ -494,11 +494,10 @@ typedef struct {
     float *out;
 } conv_job;
 
-/* The two shapes this convolution comes in share their taps, their carry and
- * their tap order, and differ only in what surrounds them: LFM2 multiplies the
- * input by one projection and the output by another, Qwen3.5 gates neither and
- * puts a SiLU on the output instead. The branch is per channel, outside the
- * loop over the sequence, so neither form pays for the other's existence. */
+/* The LFM2 shape: the input is multiplied by one projection and the output by
+ * another. Qwen3.5's - no gates, a SiLU on the output instead - is
+ * pn_k_conv_silu in the backend, because it is 12% of that model's prefill
+ * and this loop nest is one gcc declines to vectorise. */
 static void conv_chans(void *ud, uint32_t c0, uint32_t c1) {
     conv_job *j = ud;
     float *state = j->c->kv[j->l].state;
@@ -507,29 +506,23 @@ static void conv_chans(void *ud, uint32_t c0, uint32_t c1) {
         const float *w = j->w + (size_t)ch * K;
         float hist[PN_MAX_CONV_W];
         for (uint32_t r = 0; r + 1 < K; r++) hist[r] = state[(size_t)r * C + ch];
-        if (j->b) {
-            for (uint32_t t = 0; t < T; t++) {
-                size_t o = (size_t)t * st + ch;
-                float cur = j->b[o] * j->x[o];
-                float y = w[K - 1] * cur;
-                for (uint32_t r = 0; r + 1 < K; r++) y += w[r] * hist[r];
-                j->out[(size_t)t * C + ch] = j->cc[o] * y;
-                for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
-                if (K > 1) hist[K - 2] = cur;
-            }
-        } else {
-            for (uint32_t t = 0; t < T; t++) {
-                size_t o = (size_t)t * st + ch;
-                float cur = j->x[o];
-                float y = w[K - 1] * cur;
-                for (uint32_t r = 0; r + 1 < K; r++) y += w[r] * hist[r];
-                j->out[(size_t)t * C + ch] = siluf(y);
-                for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
-                if (K > 1) hist[K - 2] = cur;
-            }
+        for (uint32_t t = 0; t < T; t++) {
+            size_t o = (size_t)t * st + ch;
+            float cur = j->b[o] * j->x[o];
+            float y = w[K - 1] * cur;
+            for (uint32_t r = 0; r + 1 < K; r++) y += w[r] * hist[r];
+            j->out[(size_t)t * C + ch] = j->cc[o] * y;
+            for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
+            if (K > 1) hist[K - 2] = cur;
         }
         for (uint32_t r = 0; r + 1 < K; r++) state[(size_t)r * C + ch] = hist[r];
     }
+}
+
+static void conv_silu_chans(void *ud, uint32_t c0, uint32_t c1) {
+    conv_job *j = ud;
+    pn_k_conv_silu(j->out, j->x, j->stride, j->T, j->w,
+                   j->c->kv[j->l].state, j->C, j->K, c0, c1);
 }
 
 void pn_shortconv(pn_ctx *c, uint32_t l, const pn_tensor *w,
@@ -550,7 +543,7 @@ void pn_conv_silu(pn_ctx *c, uint32_t l, const pn_tensor *w,
                                   K, PN_MAX_CONV_W);
     pn_act_drop(c);
     conv_job j = { c, l, T, stride, K, C, (const float *)w->data, NULL, NULL, x, out };
-    pn_parallel_for(C, T * C * K, conv_chans, &j);
+    pn_parallel_for(C, T * C * K, conv_silu_chans, &j);
 }
 
 /* ------------------------------------------------------ linear attention -- */
@@ -591,9 +584,8 @@ void pn_l2norm_heads(pn_ctx *c, float *x, uint32_t T, uint32_t n_heads,
  *     S  <- S + k (x) ((v - k^T S) * beta)
  *     o   = q^T S
  *
- * which is written below as two passes over S: the first folds the decay into
- * the k^T S read, the second folds the rank-1 update into the q^T S read. Two
- * passes rather than five, and every walk is along S's rows.
+ * The walk over S is pn_k_delta_step in the backend; what is left here is the
+ * per-head scalars - the softplus, the decay, the gate - and the split.
  *
  * Heads are independent, so the parallel split is over heads and not over the
  * sequence - the sequence is the one axis this cannot be split on, because the
@@ -615,6 +607,7 @@ static void delta_heads(void *ud, uint32_t h0, uint32_t h1) {
     uint32_t dk = j->dk, dv = j->dv, nv = j->nv, T = j->T, st = j->stride;
     float *base = j->c->kv[j->l].lin;
     float qscale = 1.0f / sqrtf((float)dk);
+    float kv[PN_MAX_LIN_DIM];
     for (uint32_t h = h0; h < h1; h++) {
         float *S = base + (size_t)h * dk * dv;
         uint32_t kh = h / j->rep;          /* the key head this value head reads */
@@ -629,28 +622,28 @@ static void delta_heads(void *ud, uint32_t h0, uint32_t h1) {
             float sp = x > 20.0f ? x : logf(1.0f + expf(x));
             float decay = expf(decay_a * sp);
             float beta = sigmoidf(j->b[(size_t)t * nv + h]);
-
-            float kv[PN_MAX_LIN_DIM];
-            for (uint32_t d = 0; d < dv; d++) kv[d] = 0.0f;
-            for (uint32_t i = 0; i < dk; i++) {
-                float *row = S + (size_t)i * dv, ki = kt[i];
-                for (uint32_t d = 0; d < dv; d++) {
-                    row[d] *= decay;
-                    kv[d] += ki * row[d];
-                }
-            }
-            for (uint32_t d = 0; d < dv; d++) kv[d] = (vt[d] - kv[d]) * beta;
-            for (uint32_t d = 0; d < dv; d++) ot[d] = 0.0f;
-            for (uint32_t i = 0; i < dk; i++) {
-                float *row = S + (size_t)i * dv;
-                float ki = kt[i], qi = qt[i] * qscale;
-                for (uint32_t d = 0; d < dv; d++) {
-                    row[d] += ki * kv[d];
-                    ot[d] += qi * row[d];
-                }
-            }
+            pn_k_delta_step(S, dk, dv, qt, kt, vt, decay, beta, qscale, ot, kv);
         }
     }
+}
+
+/* Heads are independent, so the split is over heads; how many threads it is
+ * worth splitting over is not the same question in the two regimes. At T=1
+ * the state is read from DRAM and written back to it - 37.8 MB a token for
+ * the 0.8B - and the board saturates on that stream well before four readers:
+ * measured 228 / 211 / 203 / 254 ms over the 64-token decode at one to four
+ * threads, so the fourth core costs 20%. That is the same fact
+ * pn_k_gemv_threads answers for a decode gemv, so it answers it here too. A
+ * prompt chunk reuses each state element across all T positions out of cache
+ * and scales the other way: 1506 / 768 / 592 / 414 ms, linear, take them all. */
+typedef struct { delta_job *j; uint32_t n; } delta_split_job;
+
+static void delta_split(void *ud, int idx, int nth) {
+    delta_split_job *d = ud;
+    uint32_t per = (d->n + (uint32_t)nth - 1) / (uint32_t)nth;
+    uint32_t h0 = per * (uint32_t)idx, h1 = h0 + per;
+    if (h1 > d->n) h1 = d->n;
+    if (h0 < h1) delta_heads(d->j, h0, h1);
 }
 
 void pn_gated_delta(pn_ctx *c, uint32_t l, const float *q, const float *k,
@@ -666,8 +659,14 @@ void pn_gated_delta(pn_ctx *c, uint32_t l, const float *q, const float *k,
                     g->lin_v_heads / g->lin_k_heads, g->lin_k_dim, g->lin_v_dim,
                     q, k, v, a, b, (const float *)A->data, (const float *)dt->data,
                     out };
-    pn_parallel_for(g->lin_v_heads, T * g->lin_v_heads * g->lin_k_dim * g->lin_v_dim,
-                    delta_heads, &j);
+    int pool = pn_pool_size();
+    int nact = T == 1 ? pn_k_gemv_threads(pool) : pool;
+    if (nact < 1 || g->lin_v_heads < 2) {
+        delta_heads(&j, 0, g->lin_v_heads);
+    } else {
+        delta_split_job d = { &j, g->lin_v_heads };
+        pn_pool_run_n(delta_split, &d, nact);
+    }
 }
 
 /* -------------------------------------------------------------- forward -- */

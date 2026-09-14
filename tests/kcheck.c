@@ -271,6 +271,105 @@ static void check_shortconv(void) {
            g_bad == bad0 ? "ok" : "FAIL");
 }
 
+/* ------------------------------------------------------- conv + silu --- */
+
+/* The Qwen3.5 convolution from its definition, in double, including the
+ * carry: the same positions once as one chunk and once as two tell you the
+ * state handover is right, which is the half a single-chunk test misses.
+ * Channel counts either side of the vector group so the tail runs too. */
+static void check_conv_silu(uint32_t C, uint32_t K, uint32_t T) {
+    uint32_t st = C + 3;                       /* a stride wider than C */
+    float *w = pn_alloc((size_t)C * K * sizeof(float));
+    float *x = pn_alloc((size_t)T * st * sizeof(float));
+    float *out = pn_alloc((size_t)T * C * sizeof(float));
+    float *split = pn_alloc((size_t)T * C * sizeof(float));
+    float *state = pn_alloc((size_t)(K - 1) * C * sizeof(float));
+    double *want = pn_alloc((size_t)T * C * sizeof(double));
+    double *hist = pn_alloc(K * sizeof(double));
+
+    for (size_t i = 0; i < (size_t)C * K; i++) w[i] = frand();
+    for (size_t i = 0; i < (size_t)T * st; i++) x[i] = frand() * 2.0f;
+
+    double amax = 0;
+    for (uint32_t ch = 0; ch < C; ch++) {
+        for (uint32_t r = 0; r + 1 < K; r++) hist[r] = 0;
+        for (uint32_t t = 0; t < T; t++) {
+            double cur = x[(size_t)t * st + ch];
+            double y = (double)w[(size_t)ch * K + K - 1] * cur;
+            for (uint32_t r = 0; r + 1 < K; r++) y += (double)w[(size_t)ch * K + r] * hist[r];
+            want[(size_t)t * C + ch] = y / (1.0 + exp(-y));
+            if (fabs(want[(size_t)t * C + ch]) > amax) amax = fabs(want[(size_t)t * C + ch]);
+            for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
+            if (K > 1) hist[K - 2] = cur;
+        }
+    }
+
+    int bad0 = g_bad;
+    memset(state, 0, (size_t)(K - 1) * C * sizeof(float));
+    pn_k_conv_silu(out, x, st, T, w, state, C, K, 0, C);
+    for (size_t i = 0; i < (size_t)T * C; i++) check("conv_silu", out[i], want[i], amax);
+
+    /* the same positions as a 1 + (T-1) split, through the carry, and with
+     * the channels handed out in two uneven pieces the way threads do */
+    memset(state, 0, (size_t)(K - 1) * C * sizeof(float));
+    uint32_t cut = C > 4 ? 3 : 1;
+    pn_k_conv_silu(split, x, st, 1, w, state, C, K, 0, cut);
+    pn_k_conv_silu(split, x, st, 1, w, state, C, K, cut, C);
+    pn_k_conv_silu(split + C, x + st, st, T - 1, w, state, C, K, 0, C);
+    for (size_t i = 0; i < (size_t)T * C; i++) check("conv_silu split", split[i], want[i], amax);
+    printf("conv+silu C=%-4u K=%u T=%-3u and a 1+%u split  %s\n", C, K, T, T - 1,
+           g_bad == bad0 ? "ok" : "FAIL");
+
+    free(w); free(x); free(out); free(split); free(state); free(want); free(hist);
+}
+
+/* ------------------------------------------------------ gated delta --- */
+
+/* The delta rule from its definition, in double, with the state kept apart
+ * from the kernel's so that both halves of the step - the value it returns
+ * and the state it leaves behind - are checked. */
+static void check_delta(uint32_t dk, uint32_t dv) {
+    float *S = pn_alloc((size_t)dk * dv * sizeof(float));
+    float *q = pn_alloc(dk * sizeof(float)), *k = pn_alloc(dk * sizeof(float));
+    float *v = pn_alloc(dv * sizeof(float)), *out = pn_alloc(dv * sizeof(float));
+    float *scratch = pn_alloc(dv * sizeof(float));
+    double *R = pn_alloc((size_t)dk * dv * sizeof(double));
+    double *kv = pn_alloc(dv * sizeof(double)), *want = pn_alloc(dv * sizeof(double));
+
+    for (size_t i = 0; i < (size_t)dk * dv; i++) { S[i] = frand(); R[i] = S[i]; }
+    for (uint32_t i = 0; i < dk; i++) { q[i] = frand(); k[i] = frand(); }
+    for (uint32_t d = 0; d < dv; d++) v[d] = frand();
+    float decay = 0.93f, beta = 0.41f, qscale = 1.0f / sqrtf((float)dk);
+
+    for (uint32_t d = 0; d < dv; d++) kv[d] = 0;
+    for (uint32_t i = 0; i < dk; i++)
+        for (uint32_t d = 0; d < dv; d++) {
+            R[(size_t)i * dv + d] *= (double)decay;
+            kv[d] += (double)k[i] * R[(size_t)i * dv + d];
+        }
+    for (uint32_t d = 0; d < dv; d++) kv[d] = ((double)v[d] - kv[d]) * (double)beta;
+    for (uint32_t d = 0; d < dv; d++) want[d] = 0;
+    for (uint32_t i = 0; i < dk; i++)
+        for (uint32_t d = 0; d < dv; d++) {
+            R[(size_t)i * dv + d] += (double)k[i] * kv[d];
+            want[d] += (double)q[i] * (double)qscale * R[(size_t)i * dv + d];
+        }
+
+    pn_k_delta_step(S, dk, dv, q, k, v, decay, beta, qscale, out, scratch);
+
+    int bad0 = g_bad;
+    double amax = 0;
+    for (uint32_t d = 0; d < dv; d++) if (fabs(want[d]) > amax) amax = fabs(want[d]);
+    for (uint32_t d = 0; d < dv; d++) check("delta out", out[d], want[d], amax);
+    double smax = 0;
+    for (size_t i = 0; i < (size_t)dk * dv; i++) if (fabs(R[i]) > smax) smax = fabs(R[i]);
+    for (size_t i = 0; i < (size_t)dk * dv; i++) check("delta state", S[i], R[i], smax);
+    printf("gated delta dk=%-3u dv=%-3u  %s\n", dk, dv, g_bad == bad0 ? "ok" : "FAIL");
+
+    free(S); free(q); free(k); free(v); free(out); free(scratch);
+    free(R); free(kv); free(want);
+}
+
 /* ------------------------------------------------------- a real file --- */
 
 /* Reads the descriptors straight out of the mapping rather than going through
@@ -361,6 +460,12 @@ int main(int argc, char **argv) {
     check_attn(96, 7);
     check_store_f16();
     check_shortconv();
+    check_conv_silu(6144, 4, 5);   /* the Qwen3.5 geometry */
+    check_conv_silu(13, 4, 7);     /* a channel tail past the group */
+    check_conv_silu(9, 3, 4);      /* and a three-tap width */
+    check_delta(128, 128);   /* the Qwen3.5 geometry */
+    check_delta(5, 12);      /* a tail past the 8-lane unroll */
+    check_delta(3, 10);      /* and one past the 4-lane one */
     if (argc > 1) check_file(argv[1]);
 
     printf("%s: %d failures\n", g_bad ? "FAIL" : "ok", g_bad);
