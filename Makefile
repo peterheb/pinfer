@@ -171,7 +171,9 @@ CHECK_MODELS := \
   spark-1.7b.pnf:Spark-X2.5-1.7B:--think \
   smollm2-360m.pnf:SmolLM2-360M-Instruct: \
   lfm2.5-350m-qad.pnf:LFM2.5-350M: \
-  qwen3.5-0.8b.pnf:Qwen3.5-0.8B:--think
+  qwen3.5-0.8b.pnf:Qwen3.5-0.8B:--think \
+  granite-4.0-1b.pnf:granite-4.0-1b: \
+  granite-4.2-3b.pnf:granite-4.2-3b:--think
 
 check-python: pinfer
 	@set -e; py="$(PYTHON)"; \

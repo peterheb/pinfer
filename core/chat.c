@@ -334,6 +334,117 @@ static void render_qwen35(pn_chat *c, int gen) {
     }
 }
 
+/* -------------------------------------------------------------- granite -- */
+/*
+ * Granite 4.0 / 4.1: no ChatML at all. Every turn is
+ * "<|start_of_role|>{role}<|end_of_role|>{content}<|end_of_text|>\n", the
+ * generation prompt is the opening of one, and the system turn is always
+ * written - the template supplies a default when the conversation carries
+ * none, the way Spark and SmolLM2 do. Content is passed through untouched:
+ * nothing is trimmed and a reasoning block already in an assistant turn is
+ * replayed whole, which is the opposite of what Qwen3.5 does.
+ *
+ * Tools and documents build a longer system message in the same template and
+ * are deliberately left out here, as they are for LFM2.
+ */
+#define GRANITE_SOR "<|start_of_role|>"
+#define GRANITE_EOR "<|end_of_role|>"
+#define GRANITE_EOT "<|end_of_text|>"
+#define GRANITE_SYSTEM \
+    "You are a helpful assistant. Please ensure responses are professional, " \
+    "accurate, and safe."
+
+static void app_granite_turn(pn_chat *c, const char *role, const char *content) {
+    app(c, GRANITE_SOR); app(c, role); app(c, GRANITE_EOR);
+    app(c, content);
+    app(c, GRANITE_EOT "\n");
+}
+
+static void render_granite(pn_chat *c, int gen) {
+    const char *sys = lead_system(c);
+    app_granite_turn(c, "system", (sys && *sys) ? sys : GRANITE_SYSTEM);
+    for (int i = 0; i < c->n; i++) {
+        if (i == 0 && !strcmp(c->msgs[i].role, "system")) continue;  /* lifted out */
+        app_granite_turn(c, c->msgs[i].role, c->msgs[i].content);
+    }
+    if (gen) app(c, GRANITE_SOR "assistant" GRANITE_EOR);
+}
+
+/* ------------------------------------------------------------ granite42 -- */
+/*
+ * Granite 4.2 went to ChatML, and the four places it differs from every other
+ * ChatML here all change the ids:
+ *
+ *   - the system turn is unconditional. The Jinja sets system_message to ""
+ *     when the conversation opens with something else and writes the block
+ *     anyway, so a bare question still begins "<|im_start|>system\n<|im_end|>".
+ *   - nothing is trimmed except an assistant turn. A user or system content
+ *     goes in exactly as it was handed over, trailing newline and all.
+ *   - the think block is "<think></think>" with no newlines inside it and none
+ *     after it, and it is *prepended* to any assistant content that carries no
+ *     reasoning tags of its own. So a plain "Two" is replayed as
+ *     "<think></think>Two".
+ *   - an assistant turn before the last user turn has its reasoning dropped
+ *     and replaced by that empty block; one at or after the last user turn
+ *     keeps it. (The Jinja spells this truncate_history_thinking, which
+ *     defaults on.)
+ *
+ * With thinking off the generation prompt still writes the closed empty block,
+ * which is what the model was tuned on.
+ */
+
+/* The last occurrence of `pat` in `s`, or NULL. */
+static const char *last_str(const char *s, const char *pat) {
+    const char *p = s, *last = NULL;
+    while ((p = strstr(p, pat)) != NULL) { last = p; p++; }
+    return last;
+}
+
+/* `s` with trailing whitespace removed; the leading end is left alone because
+ * the caller has already written a non-blank prefix in front of it. */
+static size_t rtrim_len(const char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && isspace((unsigned char)s[n - 1])) n--;
+    return n;
+}
+
+static void app_granite42_assistant(pn_chat *c, const char *m, int history) {
+    const char *open = strstr(m, "<think>"), *close = last_str(m, "</think>");
+    const char *pre = "", *body = m;
+    if (!open && !close) {
+        pre = "<think></think>";           /* content with no block gets one */
+    } else if (history && open && close) {
+        pre = "<think></think>";           /* the reasoning of an old turn goes */
+        body = close + 8;                  /* strlen("</think>") */
+    }
+    size_t n;
+    const char *b;
+    if (*pre) { b = body; n = rtrim_len(body); }
+    else      { b = trimmed(body, &n); }
+    app(c, IM_START "assistant\n");
+    app(c, pre);
+    app_n(c, b, n);
+    app(c, IM_END); app(c, "\n");
+}
+
+static void render_granite42(pn_chat *c, int gen) {
+    const char *sys = lead_system(c);
+    app_turn(c, "system", sys ? sys : "");
+    int last_q = -1;
+    for (int i = 0; i < c->n; i++)
+        if (!strcmp(c->msgs[i].role, "user")) last_q = i;
+    for (int i = 0; i < c->n; i++) {
+        const char *r = c->msgs[i].role, *m = c->msgs[i].content;
+        if (i == 0 && !strcmp(r, "system")) continue;    /* lifted out above */
+        if (strcmp(r, "assistant")) { app_turn(c, r, m); continue; }
+        app_granite42_assistant(c, m, i < last_q);
+    }
+    if (gen) {
+        app(c, IM_START "assistant\n");
+        app(c, c->thinking ? "<think>\n" : "<think></think>");
+    }
+}
+
 /* --------------------------------------------------------------- llama3 -- */
 static void render_llama3(pn_chat *c, int gen) {
     app(c, "<|begin_of_text|>");
@@ -350,9 +461,10 @@ static void render_llama3(pn_chat *c, int gen) {
 
 static const char *user_open(uint32_t id) {
     switch (id) {
-    case PN_CHAT_SPARK:  return SPARK_SOS "<|User|>";
-    case PN_CHAT_LLAMA3: return "<|start_header_id|>user<|end_header_id|>";
-    default:             return IM_START "user";
+    case PN_CHAT_SPARK:   return SPARK_SOS "<|User|>";
+    case PN_CHAT_LLAMA3:  return "<|start_header_id|>user<|end_header_id|>";
+    case PN_CHAT_GRANITE: return GRANITE_SOR "user" GRANITE_EOR;
+    default:              return IM_START "user";
     }
 }
 
@@ -364,6 +476,8 @@ const char *pn_chat_name(uint32_t chat_id) {
     case PN_CHAT_LFM2:         return "lfm2";
     case PN_CHAT_LLAMA3:       return "llama3";
     case PN_CHAT_QWEN35:       return "qwen35";
+    case PN_CHAT_GRANITE:      return "granite";
+    case PN_CHAT_GRANITE42:    return "granite42";
     default:                   return "?";
     }
 }
@@ -378,6 +492,8 @@ const char *pn_chat_render(pn_chat *c, int add_generation_prompt) {
     case PN_CHAT_LFM2:         render_lfm2(c, add_generation_prompt); break;
     case PN_CHAT_LLAMA3:       render_llama3(c, add_generation_prompt); break;
     case PN_CHAT_QWEN35:       render_qwen35(c, add_generation_prompt); break;
+    case PN_CHAT_GRANITE:      render_granite(c, add_generation_prompt); break;
+    case PN_CHAT_GRANITE42:    render_granite42(c, add_generation_prompt); break;
     default: pn_die("chat template %u is not one this build knows", c->id);
     }
     return c->buf;

@@ -20,7 +20,7 @@ and produces a `.pnf`, which the engine mmaps and uses in place.
 
 | | |
 |---|---|
-| architectures | `llama` (MiniCPM5, SmolLM2, Llama-3.2-class), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5), `qwen35` (Qwen3.5) |
+| architectures | `llama` (MiniCPM5, SmolLM2, Granite 4, Llama-3.2-class), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5), `qwen35` (Qwen3.5) |
 | backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `ref` (scalar C, any POSIX host) |
 | weight types | `q4_1`, `q8_0`, `f32` |
 
@@ -123,6 +123,8 @@ an in-order core costs.
 | Mac mini M4 Pro, 12 cores, Apple clang | `neon-dp` | LFM2.5-350M QAD | 1726 tok/s | 155 tok/s |
 | Mac mini M4 Pro | `neon-dp` | MiniCPM5-1B | 768 tok/s | 78 tok/s |
 | Mac mini M4 Pro | `neon-dp` | Qwen3.5-0.8B q4_1 | 835 tok/s | 71 tok/s |
+| Mac mini M4 Pro | `neon-dp` | granite-4.0-1b q4_1 | 394 tok/s | 48.2 tok/s |
+| Mac mini M4 Pro | `neon-dp` | granite-4.2-3b q4_1 | 208 tok/s | 39.4 tok/s |
 | x86-64, 32 cores, gcc | `ref` | MiniCPM5-1B | 146 tok/s | 68 tok/s |
 | Ryzen 9 9950X, 16 cores, WSL2, gcc 15 | `avx2` | MiniCPM5-1B | 1143 tok/s | 91.8 tok/s |
 | Ryzen 9 9950X | `avx2` | LFM2.5-1.2B QAD | 804 tok/s | 84.2 tok/s |
@@ -254,6 +256,27 @@ half bits of information. Over 8192 tokens of encyclopedic English the repack
 is 0.035 nats worse than our own q4_1 (paired standard error 0.0063,
 t = -5.5): small, but the first architecture here where the GGUF path is the
 worse of the two rather than the better.
+
+**Granite 4** (IBM, Apache-2.0) needed no new arithmetic. `GraniteForCausalLM`
+is the llama block exactly, plus four scalars applied at runtime: a multiplier
+on the embedding, one on the attention scores that replaces `1/sqrt(head_dim)`,
+one on both residual adds, and a division of the logits. All four fold into
+the weights at conversion because RMSNorm is scale-invariant: write the folded
+residual stream as `c·x`, and the embedding wants `c·mu_e`, `wq` wants
+`alpha·sqrt(head_dim)`, `wo` and `w_down` want `c·mu_r`, the lm_head wants
+`1/s`; `c` is 1 with a separate lm_head and `1/(mu_e·s)` when tied, so the tie
+survives. The one thing scale invariance does not cover is the epsilon, so the
+file records `eps·c²`: on `granite-4.0-1b`, `c = 1/96` and the shipped
+`rms_eps` is 1.09e-9. Checked the only way that means anything: the same 35
+ids through the float64 reference on the unfolded bf16 checkpoint and on a
+folded f32 `.pnf` differ by 4.8e-6, f32 rounding and nothing else.
+`arch/llama.c` did not change a line. The Granite 4.0 dense models declare
+`GraniteMoeHybridForCausalLM` but are neither hybrid nor MoE; they fuse the
+SwiGLU's gate and up into one matrix, which the converter splits. The real
+hybrids, `granite-4.0-h-*`, are Mamba-2 and are refused with a message.
+Granite 4.0's tokenizer is the LFM2 flavour bit for bit; 4.2's is the GPT-2
+alternation without the digit split, a sixth flavour one line long. Two chat
+templates, and `tokcheck` is 0 mismatches over 20,442 strings on each.
 
 ## The quantization decision
 

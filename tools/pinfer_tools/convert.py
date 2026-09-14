@@ -34,7 +34,7 @@ import sys
 
 import numpy as np
 
-from . import arch_lfm2, arch_qwen35, pnf, quant, tokblob
+from . import arch_lfm2, arch_qwen35, granite, pnf, quant, tokblob
 from .gguf_reader import Gguf
 
 CHUNK_BYTES = 1 << 26          # rows per pass, in source bytes: cache-friendly, not clever
@@ -138,10 +138,15 @@ def _chunked(rows, cols, dst_type, fill):
 
 
 def st_producer(src: Safetensors, name, rows, cols, dst_type, col0=0, col1=None,
-                flat=False):
+                flat=False, scale=1.0):
+    """`scale` multiplies every element on the way through. It is there for
+    Granite, whose four config scalars fold into the weights (granite.py), and
+    it is free: a uniform factor moves a quantized row's own scale and leaves
+    its integers where they were."""
     def fill(r0, r1):
         n = cols if flat else None
-        return quant.quantize_rows(src.rows(name, r0, r1, col0, col1, n), dst_type)
+        a = src.rows(name, r0, r1, col0, col1, n)
+        return quant.quantize_rows(a if scale == 1.0 else a * scale, dst_type)
     return lambda: _chunked(rows, cols, dst_type, fill)
 
 
@@ -282,6 +287,11 @@ def pretok_from_json(tj, path):
         # Digits(individual_digits) then ByteLevel's own GPT-2 alternation:
         # no \p{N}{1,3} stage, so digits never group.
         return tokblob.PRETOK_GPT2
+    if byte_regex and not digits and not alternation:
+        # one bare ByteLevel(use_regex=true) and nothing else: the same GPT-2
+        # alternation with no digit Split in front of it, so a digit run
+        # reaches BPE whole (Granite 4.2).
+        return tokblob.PRETOK_GRANITE42
     raise SystemExit("%s: pre_tokenizer %s is not one of the hand-coded flavours "
                      "(see core/tokdata.h); add it there first" % (path, kinds))
 
@@ -352,7 +362,7 @@ GGUF_PRETOK = {"llama-bpe": tokblob.PRETOK_LLAMA3, "smaug-bpe": tokblob.PRETOK_L
                "smollm": tokblob.PRETOK_GPT2, "qwen35": tokblob.PRETOK_QWEN35}
 
 
-def chat_id_for(arch, model_type, name, vocab_names):
+def chat_id_for(arch, model_type, name, vocab_names, granite_family=False):
     """Chat template id. The templates are C functions; this picks one by what
     the model's vocabulary and family say, since the Jinja never ships."""
     if arch == "spark":
@@ -361,6 +371,12 @@ def chat_id_for(arch, model_type, name, vocab_names):
         return tokblob.CHAT_LFM2
     if arch == "qwen35":
         return tokblob.CHAT_QWEN35
+    # Granite 4.0/4.1 write <|start_of_role|> scaffolding; 4.2 re-tokenized and
+    # went to ChatML, so the vocabulary is what tells them apart.
+    if "<|start_of_role|>" in vocab_names:
+        return tokblob.CHAT_GRANITE
+    if granite_family and "<|im_start|>" in vocab_names:
+        return tokblob.CHAT_GRANITE42
     if "<|start_header_id|>" in vocab_names:
         return tokblob.CHAT_LLAMA3
     if "minicpm" in (model_type + name).lower():
@@ -523,10 +539,23 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     q_dim, kv_dim = n_heads * head_dim, n_kv * head_dim
     qk_norm = src.has("model.layers.0.self_attn.q_norm.weight")
 
+    # Granite 4 dense: the same block, plus four scalars that fold into the
+    # weights here so the engine never learns about them. granite.py carries
+    # the algebra, including why the epsilon moves with them.
+    gran = None
+    if granite.is_granite(cfg):
+        granite.check(cfg, path)
+        gran = granite.Fold(cfg, eps)
+        eps = gran.eps
+        if isinstance(cfg.get("rope_parameters"), dict):
+            theta = cfg["rope_parameters"].get("rope_theta", theta)
+
     name = opt.name or cfg.get("_name_or_path", os.path.basename(os.path.abspath(path)))
     log("%s: %d layers, hidden %d, %d/%d heads x %d, ffn %d, vocab %d%s"
         % (name, n_layers, hidden, n_heads, n_kv, head_dim, inter, vocab,
            ", q/k norm" if qk_norm else ""))
+    if gran is not None:
+        log(gran.describe())
 
     tok_blob, id_str, pretok = tokenizer_from_json(os.path.join(path, "tokenizer.json"), vocab)
 
@@ -538,8 +567,10 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     b.f32("rms_eps", eps)
     b.u32("tie_embeddings", 1 if tied else 0)
     b.u32("tok.pretok", pretok)
-    b.u32("tok.chat", chat_id_for("llama", cfg.get("model_type", ""), name, set(id_str)))
-    stops = b.stop_tokens(cfg.get("bos_token_id"), hf_stop_tokens(cfg, path, id_str))
+    b.u32("tok.chat", chat_id_for("llama", cfg.get("model_type", ""), name,
+                                  set(id_str), granite_family=gran is not None))
+    bos = granite.bos_id(cfg, path) if gran else cfg.get("bos_token_id")
+    stops = b.stop_tokens(bos, hf_stop_tokens(cfg, path, id_str))
     b.u32("n_heads", n_heads)
     b.u32("n_kv_heads", n_kv)
     b.u32("head_dim", head_dim)
@@ -555,31 +586,53 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
         (pnf.Q8_0 if opt.wtype == pnf.Q4_1 else opt.wtype)
     emb = opt.embed if opt.embed is not None else (lmh if tied else opt.wtype)
 
-    def add(our, src_name, type_, rows, cols):
+    def add(our, src_name, type_, rows, cols, scale=1.0):
         shape = src.shape(src_name)
         got = (shape[0], shape[1]) if len(shape) > 1 else (1, shape[0])
         if got != (rows, cols):
             raise SystemExit("%s: shape %s != expected [%d,%d]" % (src_name, got, rows, cols))
         dims = (rows, cols) if rows > 1 else (cols,)
-        b.tensor(our, type_, dims, st_producer(src, src_name, rows, cols, type_))
+        b.tensor(our, type_, dims,
+                 st_producer(src, src_name, rows, cols, type_, scale=scale))
 
-    add("embedding", "model.embed_tokens.weight", emb, vocab, hidden)
+    # every one of these is 1.0 unless the checkpoint is a Granite
+    s_emb = gran.embedding if gran else 1.0
+    s_lmh = gran.lm_head if gran else 1.0
+    s_wq = gran.wq if gran else 1.0
+    s_res = gran.wo if gran else 1.0
+    # the Granite 4.0 dense models ship the SwiGLU's gate and up fused as one
+    # shared_mlp.input_linear of 2*intermediate rows, gate first
+    fused = gran is not None and granite.fused_mlp(cfg)
+
+    add("embedding", "model.embed_tokens.weight", emb, vocab, hidden, s_emb)
     if not tied:
-        add("lm_head", "lm_head.weight", lmh, vocab, hidden)
+        add("lm_head", "lm_head.weight", lmh, vocab, hidden, s_lmh)
     for l in range(n_layers):
         p = "model.layers.%d." % l
         add("l%d.attn_norm" % l, p + "input_layernorm.weight", pnf.F32, 1, hidden)
-        add("l%d.wq" % l, p + "self_attn.q_proj.weight", opt.wtype, q_dim, hidden)
+        add("l%d.wq" % l, p + "self_attn.q_proj.weight", opt.wtype, q_dim, hidden, s_wq)
         add("l%d.wk" % l, p + "self_attn.k_proj.weight", opt.wtype, kv_dim, hidden)
         add("l%d.wv" % l, p + "self_attn.v_proj.weight", opt.wtype, kv_dim, hidden)
-        add("l%d.wo" % l, p + "self_attn.o_proj.weight", opt.wtype, hidden, q_dim)
+        add("l%d.wo" % l, p + "self_attn.o_proj.weight", opt.wtype, hidden, q_dim, s_res)
         if qk_norm:
             add("l%d.q_norm" % l, p + "self_attn.q_norm.weight", pnf.F32, 1, head_dim)
             add("l%d.k_norm" % l, p + "self_attn.k_norm.weight", pnf.F32, 1, head_dim)
         add("l%d.ffn_norm" % l, p + "post_attention_layernorm.weight", pnf.F32, 1, hidden)
-        add("l%d.w_gate" % l, p + "mlp.gate_proj.weight", opt.wtype, inter, hidden)
-        add("l%d.w_up" % l, p + "mlp.up_proj.weight", opt.wtype, inter, hidden)
-        add("l%d.w_down" % l, p + "mlp.down_proj.weight", opt.wtype, hidden, inter)
+        if fused:
+            gu = p + granite.FUSED_MLP
+            shape = src.shape(gu)
+            if tuple(shape) != (2 * inter, hidden):
+                raise SystemExit("%s: shape %s != expected [%d,%d]"
+                                 % (gu, shape, 2 * inter, hidden))
+            for nm in ("w_gate", "w_up"):
+                b.tensor("l%d.%s" % (l, nm), opt.wtype, (inter, hidden),
+                         _slice_producer(src, gu, granite.FUSED_HALF[nm] * inter,
+                                         inter, hidden, opt.wtype))
+            add("l%d.w_down" % l, p + granite.FUSED_DOWN, opt.wtype, hidden, inter, s_res)
+        else:
+            add("l%d.w_gate" % l, p + "mlp.gate_proj.weight", opt.wtype, inter, hidden)
+            add("l%d.w_up" % l, p + "mlp.up_proj.weight", opt.wtype, inter, hidden)
+            add("l%d.w_down" % l, p + "mlp.down_proj.weight", opt.wtype, hidden, inter, s_res)
     add("final_norm", "model.norm.weight", pnf.F32, 1, hidden)
     b.write(out_path, tok_blob)
 
@@ -689,9 +742,10 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
     b.write(out_path, tok_blob)
 
 
-def _slice_producer(src, name, row0, rows, cols, dst_type):
+def _slice_producer(src, name, row0, rows, cols, dst_type, scale=1.0):
     def fill(r0, r1):
-        return quant.quantize_rows(src.rows(name, row0 + r0, row0 + r1), dst_type)
+        a = src.rows(name, row0 + r0, row0 + r1)
+        return quant.quantize_rows(a if scale == 1.0 else a * scale, dst_type)
     return lambda: _chunked(rows, cols, dst_type, fill)
 
 
@@ -1017,6 +1071,12 @@ def detect_arch(cfg):
         return "lfm2"
     if "qwen3_5" in mt or "qwen3_5" in archs:
         return "qwen35"
+    if granite.is_granite(cfg):
+        # Granite 4 dense is the llama block with four scalars the converter
+        # folds into the weights; granite.py has the algebra.
+        return "llama"
+    if "granite" in mt or "granite" in archs:
+        granite.check(cfg)      # says which Granite this is and why it is not llama
     if "llama" in mt or "llama" in archs or "minicpm" in mt or "minicpm" in archs:
         return "llama"
     if "qwen3" in mt or "qwen2" in mt:

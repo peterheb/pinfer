@@ -43,6 +43,7 @@ enum {
     PN_PRETOK_LFM2   = 2,   /* as recorded by the LFM2 tokenizer.json          */
     PN_PRETOK_GPT2   = 3,   /* Digits(individual) + the GPT-2 alternation      (SmolLM2) */
     PN_PRETOK_QWEN35 = 4,   /* the llama-3 alternation with marks and single digits (Qwen3.5) */
+    PN_PRETOK_GRANITE42 = 5,/* the GPT-2 alternation alone, no digit Split      (Granite 4.2) */
     PN_PRETOK_COUNT
 };
 
@@ -54,6 +55,8 @@ enum {
     PN_CHAT_LFM2         = 3,   /* LFM2: <|startoftext|> + ChatML */
     PN_CHAT_LLAMA3       = 4,   /* <|start_header_id|> style */
     PN_CHAT_QWEN35       = 5,   /* ChatML, no default system, a <think> prefix  (Qwen3.5) */
+    PN_CHAT_GRANITE      = 6,   /* <|start_of_role|>, a default system turn     (Granite 4.0/4.1) */
+    PN_CHAT_GRANITE42    = 7,   /* ChatML, an always-present system turn, <think></think> (Granite 4.2) */
     PN_CHAT_COUNT
 };
 

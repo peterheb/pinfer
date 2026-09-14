@@ -56,8 +56,13 @@ honest.
 
 `make check-python` runs all three over every model in `CHECK_MODELS` that has
 a checkpoint on the machine: MiniCPM5-1B, Spark-X2.5-1.7B, SmolLM2-360M,
-LFM2.5-350M and Qwen3.5-0.8B, which between them cover all four architectures,
-all five pre-tokenizer flavours and all six chat templates.
+LFM2.5-350M, Qwen3.5-0.8B, granite-4.0-1b and granite-4.2-3b, which between
+them cover all four architectures, all six pre-tokenizer flavours and seven
+of the eight chat templates (`llama3` is the one no checkpoint here uses).
+The two Granites are there for a second reason as well: they are the only
+files whose weights were rescaled at conversion, so a tokenizer or a template
+that drifts on them is the cheapest early warning that the Granite path has
+been disturbed.
 
 **`smoke.py`** — generation stops at the end of a turn. A model file that does
 not record its stop tokens still answers the question and then keeps going,

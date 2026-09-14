@@ -30,7 +30,7 @@ import sys
 
 import numpy as np
 
-from . import pnf, quant, tokblob
+from . import granite, pnf, quant, tokblob
 
 ROW_CHUNK = 8192      # rows of a big matrix held in float64 at once
 
@@ -83,9 +83,15 @@ class PnfWeights:
     def config(self, pr):
         """Missing keys raise rather than default, the way the engine's `bind`
         does: a reference that quietly ran with theta 10000 because the file
-        spelled it something else would agree with nothing."""
+        spelled it something else would agree with nothing.
+
+        A .pnf never carries the Granite scalars: the converter folded all four
+        into the weights and the epsilon, which is exactly the claim this
+        reference is here to check, so the file is read as plain llama."""
         c = geometry(pr)
-        c.update(theta=pr["rope_theta"], qk_norm=bool(pr.get("qk_norm", 0)))
+        c.update(theta=pr["rope_theta"], qk_norm=bool(pr.get("qk_norm", 0)),
+                 mu_e=1.0, attn_scale=1.0 / np.sqrt(float(c["head_dim"])),
+                 mu_r=1.0, logits_scaling=1.0, fused_mlp=False, inter=0)
         return c
 
     def has(self, name):
@@ -127,14 +133,31 @@ class HfWeights:
         cfg = json.load(open(os.path.join(path, "config.json")))
         hidden = cfg["hidden_size"]
         n_heads = cfg["num_attention_heads"]
+        head_dim = cfg.get("head_dim") or hidden // n_heads
+        theta = cfg.get("rope_theta", 10000.0)
+        if isinstance(cfg.get("rope_parameters"), dict):
+            theta = cfg["rope_parameters"].get("rope_theta", theta)
+        # The checkpoint is the *unfolded* model, so the four Granite scalars
+        # are applied here exactly where modeling_granite.py applies them. That
+        # is the point of this comparison: the .pnf has them folded into its
+        # weights, and the two are only allowed to agree if the fold is right.
+        # Every other checkpoint leaves these at their neutral values.
+        gs = granite.scalars(cfg) if granite.is_granite(cfg) else None
         self.cfg = dict(n_layers=cfg["num_hidden_layers"], hidden=hidden,
                         vocab=cfg["vocab_size"], n_heads=n_heads,
                         n_kv_heads=cfg.get("num_key_value_heads", n_heads),
-                        head_dim=cfg.get("head_dim") or hidden // n_heads,
+                        head_dim=head_dim,
                         eps=cfg.get("rms_norm_eps", 1e-6),
-                        theta=cfg.get("rope_theta", 10000.0),
+                        theta=theta,
                         qk_norm=self.st.has("model.layers.0.self_attn.q_norm.weight"),
-                        tied=bool(cfg.get("tie_word_embeddings", False)))
+                        tied=bool(cfg.get("tie_word_embeddings", False)),
+                        mu_e=gs["mu_e"] if gs else 1.0,
+                        attn_scale=(gs["alpha"] if gs
+                                    else 1.0 / np.sqrt(float(head_dim))),
+                        mu_r=gs["mu_r"] if gs else 1.0,
+                        logits_scaling=gs["s"] if gs else 1.0,
+                        fused_mlp=bool(gs) and granite.fused_mlp(cfg),
+                        inter=cfg["intermediate_size"])
         self.name = cfg.get("_name_or_path", os.path.basename(os.path.abspath(path)))
         self.source = "bf16 checkpoint"
         self.path = path
@@ -149,26 +172,43 @@ class HfWeights:
              "w_gate": "mlp.gate_proj.weight", "w_up": "mlp.up_proj.weight",
              "w_down": "mlp.down_proj.weight"}
 
+    # Granite 4.0 Nano calls the SwiGLU something else and fuses gate and up
+    # into one matrix of 2*intermediate rows, gate first.
+    FUSED = {"w_gate": (granite.FUSED_MLP, 0), "w_up": (granite.FUSED_MLP, 1),
+             "w_down": (granite.FUSED_DOWN, None)}
+
     def _hf(self, name):
+        """The checkpoint's name for a canonical one, and the row range of it
+        to read — (0, None) for everything but a fused half."""
+        leaf, prefix = name, ""
         if "." in name and name.startswith("l"):
             l, leaf = name.split(".", 1)
-            return "model.layers.%d.%s" % (int(l[1:]), self.NAMES[leaf])
-        return self.NAMES[name]
+            prefix = "model.layers.%d." % int(l[1:])
+        if self.cfg["fused_mlp"] and leaf in self.FUSED:
+            src, half = self.FUSED[leaf]
+            if half is None:
+                return prefix + src, 0, None
+            inter = self.cfg["inter"]
+            return prefix + src, half * inter, inter
+        return (prefix + self.NAMES[leaf]) if prefix else self.NAMES[leaf], 0, None
 
     def has(self, name):
-        return self.st.has(self._hf(name))
+        return self.st.has(self._hf(name)[0])
 
     def mat(self, name):
-        hf = self._hf(name)
+        hf, off, nrows = self._hf(name)
         shape = self.st.shape(hf)
         rows, cols = (shape[0], shape[1]) if len(shape) > 1 else (1, shape[0])
-        return Mat(rows, cols, lambda r0, r1: self.st.rows(hf, r0, r1).astype(np.float64))
+        if nrows is not None:
+            rows = nrows
+        return Mat(rows, cols,
+                   lambda r0, r1: self.st.rows(hf, off + r0, off + r1).astype(np.float64))
 
     def vec(self, name):
         return self.mat(name).all().reshape(-1)
 
     def embed(self, ids):
-        hf = self._hf("embedding")
+        hf = self._hf("embedding")[0]
         return np.concatenate([self.st.rows(hf, t, t + 1) for t in ids]).astype(np.float64)
 
     def piece(self, i):
@@ -229,9 +269,12 @@ def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True):
     T = len(ids)
     n_heads, n_kv, hd = c["n_heads"], c["n_kv_heads"], c["head_dim"]
     eps = c["eps"]
-    x = W.embed(ids)
+    # Granite's four scalars; 1.0, 1/sqrt(head_dim), 1.0 and 1.0 everywhere
+    # else, which is the plain llama block.
+    mu_e, mu_r = c.get("mu_e", 1.0), c.get("mu_r", 1.0)
+    x = W.embed(ids) * mu_e
     cos, sin = rope_table(T, hd, c["theta"])
-    scale = 1.0 / np.sqrt(float(hd))
+    scale = c.get("attn_scale", 1.0 / np.sqrt(float(hd)))
     mask = np.triu(np.full((T, T), -np.inf), k=1)
     hs = [x.copy()] if hidden_states else None
 
@@ -263,13 +306,13 @@ def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True):
         e = np.exp(s)
         p = e / e.sum(-1, keepdims=True)
         o = np.transpose(p @ vh, (1, 0, 2)).reshape(T, n_heads * hd)
-        x = x + lin("l%d.wo" % l, o)
+        x = x + mu_r * lin("l%d.wo" % l, o)
 
         h = rmsnorm(x, W.vec("l%d.ffn_norm" % l), eps)
         g = lin("l%d.w_gate" % l, h)
         u = lin("l%d.w_up" % l, h)
         act = (g / (1.0 + np.exp(-g))) * u                 # silu(gate) * up
-        x = x + lin("l%d.w_down" % l, act)
+        x = x + mu_r * lin("l%d.w_down" % l, act)
 
         # The hook point, and the only one: after the FFN residual add.
         if steer is not None and l in steer:
@@ -281,6 +324,7 @@ def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True):
         return (None, np.stack(hs)) if hidden_states else None
     x = rmsnorm(x, W.vec("final_norm"), eps)
     logits = linear(W.mat("embedding" if c["tied"] else "lm_head"), x)
+    logits = logits / c.get("logits_scaling", 1.0)
     return (logits, np.stack(hs)) if hidden_states else logits
 
 

@@ -11,13 +11,21 @@
  * predicates; and run BPE inside each pre-token with a heap, so a long CJK run
  * does not degrade into a quadratic merge scan.
  *
- * Four pre-tokenizer flavours are recorded in the file (tok.pretok):
+ * Five pre-tokenizer flavours are recorded in the file (tok.pretok):
  *
  *   PN_PRETOK_LLAMA3  Split(\p{N}{1,3}) -> the llama-3 alternation
  *   PN_PRETOK_LFM2    the same alternation alone, with \p{N}{1,3} inside it
  *   PN_PRETOK_SPARK   Split(\p{N}{1,3}) -> Split(CJK) -> an alternation over
  *                     P/S rather than "everything else" -> Digits(individual)
  *   PN_PRETOK_GPT2    Digits(individual) -> the original GPT-2 alternation
+ *   PN_PRETOK_GRANITE42  that alternation alone, with no digit Split in front
+ *
+ * The last pair stand in the same relation as LLAMA3 and LFM2 below, and for
+ * the same reason. Granite 4.2's tokenizer.json is one bare
+ * ByteLevel(use_regex=true), which is the original GPT-2 pattern and nothing
+ * else, where SmolLM2 puts Digits(individual_digits) ahead of it. So a digit
+ * run reaches BPE whole and merges: "1234567" is ['123','45','67'] here and
+ * seven separate pre-tokens there.
  *
  * The trailing ByteLevel(use_regex=false) stage every one of these files ends
  * with only performs the byte mapping the converter already undid: a no-op.
@@ -526,7 +534,7 @@ static void split_alt(enc_state *e, const char *s, int n, int mode, stage_fn nex
     if (n > gap) next(e, s + gap, n - gap);
 }
 
-/* The four pipelines, written out rather than built from a table: each stage
+/* The pipelines, written out rather than built from a table: each stage
  * names the one that follows it, and the chain ends at bpe(). */
 static void st_l3_alt(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_LLAMA3, bpe); }
 static void pre_llama3(enc_state *e, const char *s, int n) { split_runs(e, s, n, p_num, 3, st_l3_alt); }
@@ -537,6 +545,8 @@ static void pre_qwen35(enc_state *e, const char *s, int n) { split_alt(e, s, n, 
 
 static void st_g2_alt(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_GPT2, bpe); }
 static void pre_gpt2(enc_state *e, const char *s, int n) { split_runs(e, s, n, p_num, 1, st_g2_alt); }
+
+static void pre_granite42(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_GPT2, bpe); }
 
 static void st_sp_dig(enc_state *e, const char *s, int n) { split_runs(e, s, n, p_num, 1, bpe); }
 static void st_sp_alt(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_SPARK, st_sp_dig); }
@@ -550,6 +560,7 @@ static void encode_text(enc_state *e, const char *s, int n) {
     case PN_PRETOK_SPARK:  pre_spark(e, s, n);  break;
     case PN_PRETOK_LFM2:   pre_lfm2(e, s, n);   break;
     case PN_PRETOK_QWEN35: pre_qwen35(e, s, n); break;
+    case PN_PRETOK_GRANITE42: pre_granite42(e, s, n); break;
     default:               pre_gpt2(e, s, n);   break;
     }
 }
