@@ -57,6 +57,8 @@ enum {
     PN_CHAT_QWEN35       = 5,   /* ChatML, no default system, a <think> prefix  (Qwen3.5) */
     PN_CHAT_GRANITE      = 6,   /* <|start_of_role|>, a default system turn     (Granite 4.0/4.1) */
     PN_CHAT_GRANITE42    = 7,   /* ChatML, an always-present system turn, <think></think> (Granite 4.2) */
+    PN_CHAT_CHATML_THINK_ALL = 8, /* chatml+think, every past assistant turn keeps its block (MiniCPM5-2B) */
+    PN_CHAT_LFM2_THINK   = 9,   /* lfm2 whose generation prompt opens <think>; always reasons (LFM2.5-2.6B) */
     PN_CHAT_COUNT
 };
 

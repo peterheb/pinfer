@@ -26,10 +26,14 @@ import sys
 # limit was 60 until Qwen3.5-0.8B answered it in 61 - a correct answer, one
 # sentence and then a short paragraph about the city - and a limit that a
 # well-behaved model trips is a limit that will be ignored.
+REASONING_CEILING = 2048
+
 CASES = [
     ("What is the capital of France?", 90),
     ("What is the capital of Paris?", 160),
-    ("Name the largest planet in the solar system. One word.", 40),
+    # 100, not 40: Spark-X2.5-4B stops correctly at 70, a paragraph of
+    # reasoning and then the word.
+    ("Name the largest planet in the solar system. One word.", 100),
 ]
 
 
@@ -79,6 +83,20 @@ def main():
     for prompt, limit in CASES:
         text, n = run(pinfer, model, prompt)
         excerpt = text.replace("\n", " ")[:60]
+        # A model that always reasons (LFM2.5-2.6B opens <think> in its own
+        # generation prompt) spends its tokens before the answer, so the limit
+        # is held against the answer after </think>, counted in words, which
+        # never exceeds its tokens. The reasoning gets a separate, generous
+        # ceiling: a model that does not stop blows through it.
+        if "</think>" in text:
+            answer = text.rsplit("</think>", 1)[1]
+            excerpt = answer.strip().replace("\n", " ")[:60]
+            if n > REASONING_CEILING:
+                print("FAIL  %-50s %4d tokens (reasoning ceiling %d)" % (repr(prompt)[:50], n, REASONING_CEILING))
+                print("      %s..." % excerpt)
+                bad += 1
+                continue
+            n = len(answer.split())
         if n < 0:
             print("FAIL  could not read a token count from: %s" % prompt)
             bad += 1

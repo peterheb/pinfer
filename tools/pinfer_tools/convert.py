@@ -357,14 +357,21 @@ def tokenizer_from_gguf(g: Gguf, n_vocab):
     return blob, id_str
 
 
+# 'minicpm5' is what llama.cpp writes for the MiniCPM5-2B GGUF; its
+# tokenizer.json is the 1B's exactly (same vocab, merges, added tokens and the
+# llama-3 alternation), and tokcheck agrees id for id.
 GGUF_PRETOK = {"llama-bpe": tokblob.PRETOK_LLAMA3, "smaug-bpe": tokblob.PRETOK_LLAMA3,
+               "minicpm5": tokblob.PRETOK_LLAMA3,
                "lfm2": tokblob.PRETOK_LFM2, "gpt-2": tokblob.PRETOK_GPT2,
                "smollm": tokblob.PRETOK_GPT2, "qwen35": tokblob.PRETOK_QWEN35}
 
 
-def chat_id_for(arch, model_type, name, vocab_names, granite_family=False):
+def chat_id_for(arch, model_type, name, vocab_names, granite_family=False,
+                template=None):
     """Chat template id. The templates are C functions; this picks one by what
-    the model's vocabulary and family say, since the Jinja never ships."""
+    the model's vocabulary and family say, since the Jinja never ships. The
+    one place the Jinja text itself decides is MiniCPM5, whose 1B and 2B
+    differ only in whether a past assistant turn keeps its think block."""
     if arch == "spark":
         return tokblob.CHAT_SPARK
     if arch == "lfm2":
@@ -380,8 +387,25 @@ def chat_id_for(arch, model_type, name, vocab_names, granite_family=False):
     if "<|start_header_id|>" in vocab_names:
         return tokblob.CHAT_LLAMA3
     if "minicpm" in (model_type + name).lower():
+        # The 1B guards the replayed reasoning with
+        # `loop.index0 > ns.last_query_index`; the 2B has no guard and writes
+        # a block for every assistant turn, empty or not.
+        if template and "loop.index0 > ns.last_query_index" not in template:
+            return tokblob.CHAT_CHATML_THINK_ALL
         return tokblob.CHAT_CHATML_THINK
     return tokblob.CHAT_CHATML
+
+
+def hf_chat_template(path):
+    """The checkpoint's Jinja, from chat_template.jinja or tokenizer_config.json,
+    or None. Only read to tell template *variants* apart; never rendered."""
+    fn = os.path.join(path, "chat_template.jinja")
+    if os.path.exists(fn):
+        return open(fn, encoding="utf-8").read()
+    fn = os.path.join(path, "tokenizer_config.json")
+    if os.path.exists(fn):
+        return json.load(open(fn, encoding="utf-8")).get("chat_template")
+    return None
 
 
 # End-of-turn tokens a checkpoint's config sometimes forgets to list. Both are
@@ -447,7 +471,8 @@ def convert_gguf(path, out_path, opt):
     b.f32("rms_eps", eps)
     b.u32("tie_embeddings", 1 if tied else 0)
     b.u32("tok.pretok", GGUF_PRETOK[pre])
-    b.u32("tok.chat", chat_id_for("llama", "", name, set(id_str)))
+    b.u32("tok.chat", chat_id_for("llama", "", name, set(id_str),
+                                  template=g.str("tokenizer.chat_template", "")))
     # The GGUF carries a single eos id. A ChatML model ends its turn with
     # another one, which the conversion to GGUF drops; recover it from the vocab.
     eos = [g.u64("tokenizer.ggml.eos_token_id")] + scan_stop_tokens(id_str)
@@ -568,7 +593,8 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     b.u32("tie_embeddings", 1 if tied else 0)
     b.u32("tok.pretok", pretok)
     b.u32("tok.chat", chat_id_for("llama", cfg.get("model_type", ""), name,
-                                  set(id_str), granite_family=gran is not None))
+                                  set(id_str), granite_family=gran is not None,
+                                  template=hf_chat_template(path)))
     bos = granite.bos_id(cfg, path) if gran else cfg.get("bos_token_id")
     stops = b.stop_tokens(bos, hf_stop_tokens(cfg, path, id_str))
     b.u32("n_heads", n_heads)
@@ -794,7 +820,7 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
     b = Build("lfm2", name, opt.wtype, pnf.SRC_BF16)
     _emit_params(b, plan.params)
     b.u32("tok.pretok", pretok)
-    b.u32("tok.chat", arch_lfm2.CHAT_LFM2)
+    b.u32("tok.chat", arch_lfm2.chat_id(hf_chat_template(path)))
     bos = arch_lfm2.token_ids(id_str, [arch_lfm2.BOS_NAME])
     eos = arch_lfm2.token_ids(id_str, arch_lfm2.EOS_NAMES)
     stops = b.stop_tokens(bos[0] if bos else cfg.get("bos_token_id"),
@@ -833,7 +859,7 @@ def convert_lfm2_gguf(g, path, out_path, opt):
     _emit_params(b, plan.params)
     pre = g.str("tokenizer.ggml.pre", "lfm2")
     b.u32("tok.pretok", GGUF_PRETOK.get(pre, arch_lfm2.PRETOK_LFM2))
-    b.u32("tok.chat", arch_lfm2.CHAT_LFM2)
+    b.u32("tok.chat", arch_lfm2.chat_id(g.str("tokenizer.chat_template", "")))
     bos = arch_lfm2.token_ids(id_str, [arch_lfm2.BOS_NAME])
     eos = arch_lfm2.token_ids(id_str, arch_lfm2.EOS_NAMES)
     stops = b.stop_tokens(bos[0] if bos else g.u64("tokenizer.ggml.bos_token_id"),

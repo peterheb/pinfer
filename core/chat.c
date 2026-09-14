@@ -107,6 +107,14 @@ static const char *lead_system(pn_chat *c) {
  *     after </think> is replayed. Reasoning survives only in a turn that comes
  *     after the last user turn, which is a reply being continued rather than
  *     one being recalled.
+ *
+ * MiniCPM5-2B ships the same template with that last rule removed, and it is
+ * the only difference: *every* assistant turn in the transcript opens a
+ * think block, the reasoning it was generated with replayed inside it, and a
+ * turn that had none renders the empty "<think>\n\n</think>\n\n". The
+ * converter reads which of the two a checkpoint carries and records
+ * chatml+think or chatml+think-all; the ids differ on any conversation with
+ * an assistant turn in it, which is every conversation but the first.
  */
 
 /* Split an assistant turn at its reasoning block. Returns the answer, and
@@ -131,7 +139,7 @@ static const char *split_think(const char *m, const char **think, size_t *think_
     return body;
 }
 
-static void render_chatml_think(pn_chat *c, int gen) {
+static void render_chatml_think_x(pn_chat *c, int gen, int keep_all) {
     app(c, "<s>");
     const char *sys = lead_system(c);
     if (sys) app_turn(c, "system", sys);
@@ -147,12 +155,19 @@ static void render_chatml_think(pn_chat *c, int gen) {
             const char *think; size_t think_len;
             const char *body = split_think(m, &think, &think_len);
             app(c, IM_START "assistant\n");
-            if (i > last_q && think_len) {
-                app(c, "<think>\n");
-                app_n(c, think, think_len);
-                app(c, "\n</think>\n\n");
+            if (keep_all && !think_len && !strstr(m, "</think>") && strstr(m, "<think>")) {
+                /* an opened, never closed block: the Jinja passes it verbatim */
+                app(c, m);
+            } else if (keep_all || (i > last_q && think_len)) {
+                if (keep_all || think_len) {
+                    app(c, "<think>\n");
+                    app_n(c, think, think_len);
+                    app(c, "\n</think>\n\n");
+                }
+                app(c, body);
+            } else {
+                app(c, body);
             }
-            app(c, body);
             app(c, IM_END); app(c, "\n");
         } else {
             app_turn(c, r, m);
@@ -163,6 +178,9 @@ static void render_chatml_think(pn_chat *c, int gen) {
         app(c, c->thinking ? "<think>\n" : "<think>\n\n</think>\n\n");
     }
 }
+
+static void render_chatml_think(pn_chat *c, int gen)     { render_chatml_think_x(c, gen, 0); }
+static void render_chatml_think_all(pn_chat *c, int gen) { render_chatml_think_x(c, gen, 1); }
 
 /* ---------------------------------------------------------------- spark -- */
 /* Spark-X2.5: no ChatML at all, a default system prompt that is part of the
@@ -210,7 +228,16 @@ static void render_chatml(pn_chat *c, int gen) {
  * rather than rendered in place; and only the newest assistant turn keeps the
  * reasoning it was generated with - an older one is replayed as its answer
  * alone. Tool calls are part of the same template and are deliberately left
- * out here. */
+ * out here.
+ *
+ * LFM2.5-2.6B is the same template with two lines changed, and both change
+ * the ids. It "always thinks before it answers" (its model card): the
+ * generation prompt is "<|im_start|>assistant\n<think>" and there is no
+ * switch in the Jinja that closes the block, so --think is not a mode for
+ * this one and the renderer opens the block either way. And the reasoning
+ * kept in the transcript is that of an assistant turn *after the last user
+ * turn* (a reply being continued), not of the newest assistant turn wherever
+ * it sits. */
 
 /* What follows the last </think>, with the whitespace at both ends removed.
  * Content without a </think> is its own answer and is left alone. */
@@ -227,17 +254,22 @@ static const char *after_think(const char *m, size_t *len) {
     return b;
 }
 
-static void render_lfm2(pn_chat *c, int gen) {
+static void render_lfm2_x(pn_chat *c, int gen, int always_think) {
     app(c, "<|startoftext|>");
     const char *sys = lead_system(c);
     if (sys && *sys) app_turn(c, "system", sys);
-    int last_a = -1;
-    for (int i = 0; i < c->n; i++)
+    /* which assistant turns keep their reasoning: the newest one (LFM2.5
+     * instruct), or those after the last user turn (LFM2.5-2.6B) */
+    int keep_from = -1, last_a = -1;
+    for (int i = 0; i < c->n; i++) {
         if (!strcmp(c->msgs[i].role, "assistant")) last_a = i;
+        if (!strcmp(c->msgs[i].role, "user")) keep_from = i;
+    }
     for (int i = 0; i < c->n; i++) {
         if (i == 0 && sys) continue;
         const char *r = c->msgs[i].role, *m = c->msgs[i].content;
-        if (!strcmp(r, "assistant") && i != last_a) {
+        int keep = always_think ? i > keep_from : i == last_a;
+        if (!strcmp(r, "assistant") && !keep) {
             size_t n;
             const char *body = after_think(m, &n);
             app_turn_n(c, r, body, n);
@@ -245,8 +277,14 @@ static void render_lfm2(pn_chat *c, int gen) {
             app_turn(c, r, m);
         }
     }
-    if (gen) app(c, IM_START "assistant\n");
+    if (gen) {
+        app(c, IM_START "assistant\n");
+        if (always_think) app(c, "<think>");
+    }
 }
+
+static void render_lfm2(pn_chat *c, int gen)       { render_lfm2_x(c, gen, 0); }
+static void render_lfm2_think(pn_chat *c, int gen) { render_lfm2_x(c, gen, 1); }
 
 /* --------------------------------------------------------------- qwen35 -- */
 /*
@@ -478,6 +516,8 @@ const char *pn_chat_name(uint32_t chat_id) {
     case PN_CHAT_QWEN35:       return "qwen35";
     case PN_CHAT_GRANITE:      return "granite";
     case PN_CHAT_GRANITE42:    return "granite42";
+    case PN_CHAT_CHATML_THINK_ALL: return "chatml+think-all";
+    case PN_CHAT_LFM2_THINK:   return "lfm2+think";
     default:                   return "?";
     }
 }
@@ -494,6 +534,8 @@ const char *pn_chat_render(pn_chat *c, int add_generation_prompt) {
     case PN_CHAT_QWEN35:       render_qwen35(c, add_generation_prompt); break;
     case PN_CHAT_GRANITE:      render_granite(c, add_generation_prompt); break;
     case PN_CHAT_GRANITE42:    render_granite42(c, add_generation_prompt); break;
+    case PN_CHAT_CHATML_THINK_ALL: render_chatml_think_all(c, add_generation_prompt); break;
+    case PN_CHAT_LFM2_THINK:   render_lfm2_think(c, add_generation_prompt); break;
     default: pn_die("chat template %u is not one this build knows", c->id);
     }
     return c->buf;

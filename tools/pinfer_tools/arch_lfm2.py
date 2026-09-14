@@ -26,6 +26,15 @@ KIND_ATTN, KIND_CONV = 0, 2
 
 PRETOK_LFM2 = 2       # tokdata.h PN_PRETOK_LFM2
 CHAT_LFM2 = 3         # tokdata.h PN_CHAT_LFM2
+CHAT_LFM2_THINK = 9   # tokdata.h PN_CHAT_LFM2_THINK
+
+
+def chat_id(template):
+    """LFM2.5-2.6B always reasons: its Jinja ends the generation prompt with
+    an opened <think>, which is the one line that tells the two apart."""
+    if template and "<|im_start|>assistant\n<think>" in template.replace("\\n", "\n"):
+        return CHAT_LFM2_THINK
+    return CHAT_LFM2
 
 # The chat template writes the bos itself, so the tokenizer must not add a
 # second one; tok.bos still records it for the raw completion path. A turn ends

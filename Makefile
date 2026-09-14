@@ -173,7 +173,9 @@ CHECK_MODELS := \
   lfm2.5-350m-qad.pnf:LFM2.5-350M: \
   qwen3.5-0.8b.pnf:Qwen3.5-0.8B:--think \
   granite-4.0-1b.pnf:granite-4.0-1b: \
-  granite-4.2-3b.pnf:granite-4.2-3b:--think
+  granite-4.2-3b.pnf:granite-4.2-3b:--think \
+  minicpm5-2b.pnf:MiniCPM5-2B:--think \
+  lfm2.5-2.6b-qad.pnf:LFM2.5-2.6B:
 
 check-python: pinfer
 	@set -e; py="$(PYTHON)"; \
