@@ -43,12 +43,16 @@ ifeq ($(BACKEND),neon-dp)
     BFLAGS := -march=armv8.2-a+fp16+dotprod
   endif
 else ifeq ($(BACKEND),neon)
-  # ARMv8.0: -march=armv8-a is all the kernels need (the fp16 conversion
-  # intrinsics are part of the base aarch64 ACLE). Naming the core is still
-  # worth 5% of prefill on a Pi 400, which is scheduling, not instructions.
-  A72 := $(shell $(CC) -mcpu=cortex-a72 -E -x c /dev/null >/dev/null 2>&1 && echo 1)
-  ifeq ($(A72),1)
-    BFLAGS := -mcpu=cortex-a72
+  # -march=armv8-a is all these kernels need: the fp16 conversion intrinsics
+  # are part of the base aarch64 ACLE, and there is nothing else to ask for.
+  # Pin the ISA rather than use -mcpu, so that a `neon` build is the same
+  # instructions everywhere, including on a Pi 5 borrowed to check ARMv8.0
+  # code. Scheduling is a separate question, and the build happens on the
+  # board: -mtune=native is worth 5% of prefill on a Pi 400 (51.2 -> 54.0
+  # tok/s) and matches an explicit -mcpu=cortex-a72 without touching the ISA.
+  MTUNE := $(shell $(CC) -march=armv8-a -mtune=native -E -x c /dev/null >/dev/null 2>&1 && echo 1)
+  ifeq ($(MTUNE),1)
+    BFLAGS := -march=armv8-a -mtune=native
   else
     BFLAGS := -march=armv8-a
   endif
@@ -67,7 +71,21 @@ else
 endif
 
 OPT     ?= -O3
-CFLAGS  ?= $(OPT) $(BFLAGS) -std=gnu11 -ffp-contract=fast -Wall -Wextra -Wno-unused-result
+
+# Link-time optimisation. The backend seam is a link-time one, and the core
+# crosses it once per weight row, once per attention position and once per
+# matmul; without LTO every one of those is an opaque call the compiler can
+# neither inline nor specialise on a constant `G` or `type`. Worth 6% of
+# prefill on a Pi 5 (126.0 -> 134.0 tok/s), and the logits do not move.
+# LTO=0 turns it off, for a compiler that chokes on it.
+LTO     ?= 1
+ifeq ($(LTO),1)
+  LTOFLAGS := $(shell $(CC) -flto=auto -E -x c /dev/null >/dev/null 2>&1 \
+                      && echo -flto=auto || echo -flto)
+endif
+
+CFLAGS  ?= $(OPT) $(LTOFLAGS) $(BFLAGS) -std=gnu11 -ffp-contract=fast \
+           -Wall -Wextra -Wno-unused-result
 LDFLAGS ?= -lm -lpthread
 
 ARCH_DEFS := $(foreach a,$(ARCH),-DPN_ARCH_$(shell echo $(a) | tr a-z A-Z))
@@ -80,7 +98,7 @@ SRC := $(CORE_SRC) $(ARCH_SRC) $(BACK_SRC)
 OBJ := $(SRC:.c=.o)
 
 pinfer: $(OBJ)
-	$(CC) -o $@ $^ $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 DEFS := $(PLATFLAGS) $(ARCH_DEFS) -DPN_BACKEND=\"$(BACKEND)\"
 

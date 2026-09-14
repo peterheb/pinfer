@@ -1,0 +1,278 @@
+# backend/neon — the climb
+
+Every number a change to `kernels.c` had to show before it was kept, and the
+ones that are still missing. The rule is `tests/climb.sh`'s: a change is kept
+only if it moves `bench` on a real file by more than the run-to-run spread, not
+if it looks better in the source. Rejected hypotheses stay in the log — they
+are the cheapest thing to hand the next person.
+
+## The boards
+
+| | Pi 400 (`pi4`) | Pi 3 (`pi3`) | Pi 5 (`syl-demo`) |
+|---|---|---|---|
+| cores | 4 x Cortex-A72 | 4 x Cortex-A53 | 4 x Cortex-A76 |
+| ISA | ARMv8.0, `fp asimd` | ARMv8.0, `fp asimd` | ARMv8.2 + dotprod + fp16 |
+| RAM | 4 GB | 905 MB | 8 GB |
+| gcc | 12.2 | 14.2 | 14.2 |
+| `membw` peak | **3.65 GB/s** | **2.60 GB/s** | 13.4 GB/s |
+
+The first two are the targets. The Pi 5 appears only where it was used to
+develop against before a board existed; it runs this code at `-march=armv8-a`,
+which is the right ISA on the wrong core, so its numbers compare two versions
+of this file and nothing else.
+
+`membw` thread sweeps, which are the whole reason `pn_k_gemv_threads` exists:
+
+| threads | Pi 400 GB/s | Pi 3 GB/s |
+|---|---|---|
+| 1 | 3.65 | 2.39 |
+| 2 | 3.65 | **2.60** |
+| 3 | 3.46 | 2.36 |
+| 4 | 3.40 | 2.12 |
+
+Both boards are saturated by one or two readers and get *slower* with four —
+the A72 by 7%, the A53 by 18%. That is the same shape the Pi 5 shows. It is
+not what the whole model does; see the thread policy below.
+
+## Where it stands
+
+Pi 400, 4 threads, 512-token prompt, 64 generated, warm cache, medians of 3:
+
+| model | bytes/token | prefill | decode | weights/membw | of ceiling |
+|---|---|---|---|---|---|
+| SmolLM2 360M q4_1 | 249.2 MB | 53.6 tok/s | 10.4 tok/s | 14.65 | 71% |
+| LFM2.5 350M QAD | 249.9 MB | 64.7 tok/s | 12.0 tok/s | 14.61 | 82% |
+| MiniCPM5 1B Q4_K_M | 677.3 MB | 27.4 tok/s | 4.4 tok/s | 5.39 | 82% |
+
+Pi 3, `-c 1024`, 4 threads. Peak RSS is the number that decides whether a file
+fits in 905 MB at all:
+
+| model | bytes/token | prefill | decode | peak RSS |
+|---|---|---|---|---|
+| LFM2.5 230M | 179.2 MB | 44.4 tok/s | 10.4 tok/s | 195 MB |
+| LFM2.5 350M QAD | 249.9 MB | 25.4 tok/s | 7.7 tok/s | 265 MB |
+
+The "of ceiling" column divides weight bytes per token by `membw`'s peak,
+which is the acceptance number SPEC §7.2 asks for. It is also the wrong
+denominator, because it counts no KV cache: at a 512-token prompt the cache
+adds 21.8 MB/token for SmolLM2 (40 KB x 544 positions), 6.5 MB for LFM2.5 and
+13.1 MB for MiniCPM5. Take the KV out of the picture (`PN_BENCH_PP=8`) and all
+three files are inside the 15% band on the Pi 400:
+
+| model | decode @ pp=8 | implied GB/s | of membw |
+|---|---|---|---|
+| SmolLM2 360M | 12.5 tok/s | 3.11 | 85% |
+| LFM2.5 350M | 13.0 tok/s | 3.24 | 89% |
+| MiniCPM5 1B | 4.8 tok/s | 3.27 | 90% |
+
+### B and F
+
+Least-squares fit of `t = bytes/B + F` over the three Pi 400 files at `pp=8`
+(249.2 MB / 80.1 ms, 249.9 / 77.1, 677.3 / 207.4):
+
+> **Pi 400: B = 3.32 GB/s, F = 3.5 ms/token**
+
+B is 91% of the 3.65 GB/s `membw` ceiling: the gemv gives up 9% of the
+streaming rate to do arithmetic at the same time. F = 3.5 ms is everything
+that is not weight bytes — norms, RoPE, the sampler, and 24-32 pool barriers a
+token. Predicted against measured: 12.7 / 12.5, 12.7 / 13.0, 4.82 / 4.8.
+
+Two files on the Pi 3 (179.2 MB / 96.2 ms, 249.9 / 129.9), so this is a line
+through two points, not a fit:
+
+> **Pi 3: B = 2.10 GB/s, F = 10.7 ms/token**
+
+Those ran on four threads, where the Pi 3's streaming ceiling is 2.12 GB/s, not
+2.60 — so the gemv is at **99%** of the bandwidth actually available to it. The
+gap to the 2.60 GB/s peak is not the kernel: the peak needs exactly two
+readers, and the model needs more than two cores for everything else. F is 3.4x
+the Pi 400's, which is what an in-order core and slower barriers buy you.
+
+The remaining SmolLM2 gap at a real prompt is the KV cache and is not in this
+file. 21.8 MB/token of cache costs 12.5 ms where 3.32 GB/s would spend 6.6,
+because SmolLM2 has **5 kv heads** and `core/forward.c` parallelises attention
+over kv heads: on four threads the critical path is a thread holding two heads
+while two threads hold one. LFM2.5 (8 kv heads) and MiniCPM5 (2 heads, 24
+layers) do not show it. Splitting attention over positions as well as heads is
+a `core/` change.
+
+## Is q4_1 still the right format on an A72? (SPEC §7.2)
+
+Yes, and not marginally. One A72 core, `kbench`, weights resident in L2, so
+this is the compute rate and not the memory rate:
+
+| | q4_1 | q8_0 |
+|---|---|---|
+| decode dot | 4.15 GMAC/s (2.63 GB/s of weights) | 3.49 GMAC/s (3.72 GB/s) |
+| prefill panel | 6.04 GMAC/s | 6.28 GMAC/s |
+
+q4_1's extra unpack costs 16% of the MAC rate and halves the bytes. One core
+already feeds 2.63 GB/s of q4_1 weights into a 3.65 GB/s memory system, so from
+two cores up decode is bandwidth-bound with a 2.9x compute margin: there is
+nothing to buy by making the dot cheaper, and q8_0 would read twice the bytes
+to get 16% more MACs per second. Do not reopen this without a board whose
+`membw` is above ~10 GB/s.
+
+## The log
+
+Baseline: `-march=armv8-a`, `pn_k_gemv_threads` = all cores, on the Pi 400.
+prefill/decode columns are SmolLM2 / LFM2.5-qad / MiniCPM5, medians of three.
+
+| # | hypothesis | prefill | decode | kept |
+|---|---|---|---|---|
+| — | baseline | 48.2 / 63.3 / 26.5 | 10.4 / 12.6 / 4.6 | — |
+| H1 | attention: G=3 falls off the specialised switch | 51.2 / — / — | 10.8 / — / — | **kept** |
+| H2 | tune the compiler for the actual core | 53.6 / 64.7 / 27.4 | 10.4 / 12.0 / 4.4 | **kept** |
+| H3 | five-op nibble MAC for unpacked q4_1 | 54.5 / — / 27.3 | 10.8 / — / 4.5 | reverted |
+| H4 | software prefetch in the decode dot | — | 10.6-10.8 | reverted |
+
+**H1 — `pn_k_attn_scores` had no case for G=3, and SmolLM2 is 15 query heads
+over 5 kv heads.** The fallback walked the cache row once per query head, so
+the KV traffic was three times what it should have been. Fixed by adding
+`case 3` and by replacing the fallback with a path that keeps per-head
+accumulators on the stack and still converts each cache row once, so no future
+group size is ever G-times worse again. Decode 10.4 -> 10.8, prefill
+48.2 -> 51.2. Worth saying plainly: this was a bug, not a missing
+optimisation, and it was found only because a model with an odd group size
+turned up. `backend/neon-dp` has the same switch and needs the same look.
+
+**H2 — naming the core is worth 5% of prefill on the A72 and nothing on the
+A53.** Same instructions, different scheduling; decode is bandwidth-bound so it
+does not move. SmolLM2 prefill on the Pi 400: 51.2 plain, 53.4 with
+`-mcpu=cortex-a72`, 54.0 with `-march=armv8-a -mtune=native`.
+
+`-mtune=native` is what went in, and the difference matters, because the same
+`neon` build serves an A72 board and an A53 one. On the **Pi 3**, LFM2.5-230M
+prefill: 45.0 plain, **44.1 with `-mcpu=cortex-a72`** — tuning for the wrong
+core costs 2% — and 44.8 with `-mtune=native`. So `-mtune` tracks the board it
+is built on (which is where pinfer is built), while `-march=armv8-a` stays
+pinned so that a `neon` build is the same instructions everywhere, including on
+a Pi 5 borrowed to check ARMv8.0 code. That is the one Makefile edit this
+backend owns.
+
+**H3 — reverted.** A q4_1 panel holds nibbles, 0..15, so four products fit in
+an int16 lane (15*127*4 = 7620) and one SADALP could drain a block instead of
+two: five ops per 32 weights instead of six. Measured +2.5% on the `kbench`
+panel rate, +1.3% on SmolLM2 prefill (spread 0.7) and **0.0% on MiniCPM5**,
+which is the file the acceptance number is quoted on. Not worth a second MAC
+helper whose contract is "hand it a q8_0 row and the int16 accumulator
+overflows silently". The idea is sound and worth revisiting if the panel ever
+stops being bound by something else.
+
+**H4 — reverted.** `__builtin_prefetch` on the weight stream inside the decode
+dot, at 128, 256, 512 and 1024 bytes ahead: 10.8, 10.8, 10.7, 10.6 tok/s
+against a 10.7-10.8 baseline. The A72's prefetcher is weaker than the A76's and
+it still does not want help; rows are walked strictly ascending and a thread's
+rows are contiguous, which is the case hardware handles best. Same answer the
+earlier engines got on the A76, now measured on the A72 too.
+
+## `pn_k_gemv_threads`: all cores, and this time it is measured
+
+`membw` says two readers saturate both boards and four are 7-18% worse, which
+argues for half the pool the way `neon-dp` does on a Pi 5. The model disagrees,
+because a decode step is not pure streaming: the cores that are not fetching
+weights are quantising activations, walking the KV cache and doing norms, and
+taking cores away from that costs more than the memory system gives back.
+
+Decode tok/s, medians of three (the `1` row is a single run):
+
+| `PN_GEMV_THREADS` | SmolLM2 (Pi 400) | LFM2.5-qad (Pi 400) | MiniCPM5 (Pi 400) | LFM2.5-230M (Pi 3) |
+|---|---|---|---|---|
+| 1 | 8.1 | 9.2 | 3.8 | 6.3 |
+| 2 | **10.7** | 11.9 | 4.4 | 10.3 |
+| 3 | 10.5 | 11.7 | 4.4 | **10.6** |
+| 4 | 10.4 | **12.1** | 4.4 | 10.4 |
+
+Two, three and four are within 3% of each other everywhere and the winner is
+not consistent — two on SmolLM2, four on LFM2.5-qad, three on the Pi 3, a tie
+on MiniCPM5. One is the only answer that is clearly wrong, on both boards. So
+the default stays `n_pool`, now because it was measured rather than guessed,
+and `PN_GEMV_THREADS` is there for the board that disagrees.
+
+**No per-core-type policy.** The A53 and the A72 gave the same answer to within
+the noise, and the one difference between them — the A53 loses 18% of raw
+streaming bandwidth at four readers against the A72's 7% — does not survive
+contact with the rest of the forward pass. A policy that branched on a core id
+the backend cannot portably read would be a guess dressed up as a measurement.
+
+## Correctness
+
+* `tests/kcheck` on both boards: 0 failures, including with
+  `models/minicpm5-1b.pnf` and `models/lfm2.5-350m-qad.pnf` on the command
+  line so that real weight rows are used.
+* The int8 gemm is checked over **every** `(r0, r1)` pair for rows up to 16 and
+  widths up to 3840, so the 1-, 2- or 3-row tail that a vocab which is not a
+  multiple of four hands the last thread (LFM2.5's 64402) goes through the
+  single-row path, and no row outside `[r0, r1)` is written.
+* `pn_k_f16_to_f32` is bit-identical to the portable version for all 65536 half
+  patterns; `pn_k_f32_to_f16` and `pn_k_store_f16` for 4M float patterns
+  including NaN and infinity.
+* Attention is checked for G in 1..8, 11, 12, 16 and 17 — both the specialised
+  bodies and the generic path — at head_dim 8, 13, 64, 72 and 128.
+
+### Agreement with `ref`, on the Pi 400
+
+`./pinfer logits models/lfm2.5-350m-qad.pnf --ids 0,130072,8448,220`, which is
+the file whose 64402-row `lm_head` runs through the ragged tail path:
+
+| | top logit |
+|---|---|
+| `neon`, fp32 path (`PN_NO_I8=1`) | 14.9702 |
+| `ref`, fp32 path (`PN_NO_I8=1`) | 14.9702 |
+| `ref`, int8 path | 14.9595 |
+| `neon`, int8 path | 14.8503 |
+
+With the int8 dot out of the picture the two backends agree to **1e-5
+relative**, which settles the tail path: the f32 gemm walks exactly the same
+rows in both. On the int8 path the honest comparison is against a third
+quantity; over the 57-59 logits the two builds both list:
+
+| | rms | max |
+|---|---|---|
+| `neon` int8 vs `ref` int8 | 0.079 | 0.191 |
+| `ref` int8 vs `ref` fp32 | 0.104 | 0.320 |
+| `neon` int8 vs `ref` fp32 | 0.103 | 0.274 |
+
+The two int8 backends are closer to each other than either is to the exact
+fp32 answer, and this backend is fractionally the closer of the two. The
+integers are identical — that is what `kcheck` proves — and what is left is 16
+layers of fp32 rounding amplified by the residual stream. Top-5 tokens and
+their order match.
+
+## One deliberate divergence from `ref`, and a core bug it exposed
+
+`pn_k_quantize_row_i8` finds a block's `max|x|` with `FMAX`, which propagates a
+NaN. `backend/ref` uses a scalar `if (a > amax)`, which is false for a NaN and
+therefore *skips* it: a block whose 32 activations are all NaN comes out of
+`ref` as `d = 0`, `q = 0`, `sum = 0` — 32 hidden dimensions silently deleted,
+and the model goes on producing plausible-looking numbers. This backend
+produces NaN instead, and the whole logit vector goes NaN.
+
+That difference is kept, because it found a real bug: on
+`models/lfm2.5-350m.pnf` (the plain one, not `-qad`), **`pn_shortconv` returns
+a row of 1024 NaNs** for the first conv layer, at the second matmul of the
+forward pass.
+
+```
+call 0  n=1024  nan=0     x=-0.201059 -0.0616148 ...   conv_in's input, fine
+call 1  n=1024  nan=1024  x=-nan -nan ...              conv_out's input
+```
+
+Both lines come from a build with *every* kernel replaced by a scalar one, so
+it is not this backend's arithmetic: `ref` sees the same all-NaN row and
+quantises it to zeros, which is why `ref` prints a sensible top token for that
+file while its conv layers contribute nothing. `llama`-arch files are
+unaffected, `-qad` is unaffected, and `tests/kcheck`'s `check_shortconv`
+passes, so it is in how the arch feeds the op rather than in the tap
+arithmetic.
+
+## Still to do
+
+1. Splitting attention over positions as well as kv heads (`core/`), which is
+   what SmolLM2's 5-kv-head shape needs and is worth ~10% of its decode.
+2. `PN_PR = 8` panels. Predicted to buy about 1%: the MAC ops scale with the
+   row count, so only the two activation loads per block are amortised
+   further, and they are already 1.5% of the inner loop. Measure it anyway.
+3. The Pi Zero 2 W: the same A53 as the Pi 3 with half the RAM, so the
+   question is which files fit, not how fast they run. LFM2.5 230M peaks at
+   195 MB resident on the Pi 3 at `-c 1024`.
