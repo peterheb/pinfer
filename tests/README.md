@@ -57,12 +57,15 @@ honest.
 `make check-python` runs all three over every model in `CHECK_MODELS` that has
 a checkpoint on the machine: MiniCPM5-1B and 2B, Spark-X2.5-1.7B,
 SmolLM2-360M, LFM2.5-350M and 2.6B, Qwen3.5-0.8B, granite-4.0-1b,
-granite-4.2-3b and Llama-3.2-1B, which between them cover all four
-architectures, all six pre-tokenizer flavours and all ten chat templates. MiniCPM5-2B and LFM2.5-2.6B are there because each
-ships its family's template with one rule changed - the 2B replays every past
-think block, the 2.6B opens one in its own generation prompt - and a converter
-that stops telling them apart would still convert, still tokenize and still
-answer; only this diff would say so.
+granite-4.2-3b, Llama-3.2-1B and SmolLM3-3B, which between them cover all
+four architectures, all six pre-tokenizer flavours and all eleven chat
+templates. MiniCPM5-2B and LFM2.5-2.6B are there because each ships its
+family's template with one rule changed - the 2B replays every past think
+block, the 2.6B opens one in its own generation prompt - and a converter that
+stops telling them apart would still convert, still tokenize and still answer;
+only this diff would say so. Llama-3.2 and SmolLM3 are there because their
+templates write today's date into the system turn, so a `%d %b %Y` or a
+`%d %B %Y` that drifted from the Jinja's would show up here and nowhere else.
 The two Granites are there for a second reason as well: they are the only
 files whose weights were rescaled at conversion, so a tokenizer or a template
 that drifts on them is the cheapest early warning that the Granite path has

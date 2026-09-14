@@ -6,6 +6,14 @@
  * or may not be tied to the lm_head, and q and k may carry their own RMSNorm.
  * All three are read from the file.
  *
+ * A fourth is which layers rotate at all. SmolLM3 trains every fourth layer
+ * with no positional encoding on q and k (NoPE): the layer still attends
+ * causally, so its only sense of order is what the rotated layers below it
+ * put in the residual stream, and the long context is that pattern rather
+ * than a rule that stretches theta. `nope_interval` is the period - layers
+ * with (l+1) % interval == 0 skip the rotation - and 0, which is what a file
+ * that does not record it reads as, rotates every layer.
+ *
  * q, k and v stay three matrices rather than one fused qkv. A mixed-precision
  * quantisation gives them different types - q and k at four bits, v at eight
  * is a common choice - and fusing would force one type on all three, which is
@@ -22,10 +30,16 @@ typedef struct {
 
 typedef struct {
     uint32_t n_heads, n_kv_heads, head_dim, intermediate, q_dim, kv_dim;
-    uint32_t rope, qk_norm;
+    uint32_t rope, qk_norm, nope_interval;
 } llama_cfg;
 
 static llama_cfg g_cfg;
+
+/* Whether layer `l` skips RoPE. Cheap enough per layer that no table is worth
+ * keeping: two integer ops against a 36-layer forward pass. */
+static int nope(const llama_cfg *g, uint32_t l) {
+    return g->nope_interval && (l + 1) % g->nope_interval == 0;
+}
 
 static uint32_t max4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
     if (b > a) a = b;
@@ -36,13 +50,14 @@ static uint32_t max4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
 
 static void llama_bind(pn_model *m) {
     llama_cfg *g = &g_cfg;
-    g->n_heads      = pn_param_u32(m, "n_heads");
-    g->n_kv_heads   = pn_param_u32(m, "n_kv_heads");
-    g->head_dim     = pn_param_u32(m, "head_dim");
-    g->intermediate = pn_param_u32(m, "intermediate");
-    g->qk_norm      = pn_param_u32_or(m, "qk_norm", 0);
-    g->q_dim        = g->n_heads * g->head_dim;
-    g->kv_dim       = g->n_kv_heads * g->head_dim;
+    g->n_heads       = pn_param_u32(m, "n_heads");
+    g->n_kv_heads    = pn_param_u32(m, "n_kv_heads");
+    g->head_dim      = pn_param_u32(m, "head_dim");
+    g->intermediate  = pn_param_u32(m, "intermediate");
+    g->qk_norm       = pn_param_u32_or(m, "qk_norm", 0);
+    g->nope_interval = pn_param_u32_or(m, "nope_interval", 0);
+    g->q_dim         = g->n_heads * g->head_dim;
+    g->kv_dim        = g->n_kv_heads * g->head_dim;
     g->rope = pn_add_rope(m, pn_param_f32(m, "rope_theta"), g->head_dim);
 
     llama_layer *L = pn_alloc((size_t)m->n_layers * sizeof(llama_layer));
@@ -95,8 +110,10 @@ static void llama_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
         pn_rmsnorm(c, q, q, &L->q_norm, T * g->n_heads, g->head_dim);
         pn_rmsnorm(c, k, k, &L->k_norm, T * g->n_kv_heads, g->head_dim);
     }
-    pn_rope(c, q, T, p0, g->rope, g->n_heads, g->head_dim, g->q_dim);
-    pn_rope(c, k, T, p0, g->rope, g->n_kv_heads, g->head_dim, g->kv_dim);
+    if (!nope(g, l)) {
+        pn_rope(c, q, T, p0, g->rope, g->n_heads, g->head_dim, g->q_dim);
+        pn_rope(c, k, T, p0, g->rope, g->n_kv_heads, g->head_dim, g->kv_dim);
+    }
     pn_attn(c, l, q, g->q_dim, k, v, g->kv_dim, T, p0, att);
     pn_matmul(c, c->xn, att, &L->wo, T);
     pn_add(c, c->x, c->xn, (size_t)T * m->hidden);

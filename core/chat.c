@@ -484,6 +484,127 @@ static void render_granite42(pn_chat *c, int gen) {
     }
 }
 
+/* -------------------------------------------------------------- smollm3 -- */
+/*
+ * SmolLM3: ChatML, and a system turn the template writes for itself whatever
+ * the conversation holds. Four things about it are unusual, and every one of
+ * them changes the ids:
+ *
+ *   - the system turn is a "## Metadata" block - knowledge cutoff, today's
+ *     date, the reasoning mode - followed by "## Custom Instructions" holding
+ *     either the conversation's system message or one of two built-in
+ *     prompts, one per mode.
+ *   - it is never closed. The Jinja writes "<|im_end|>" only on its "### Tools"
+ *     branch, which nothing here takes, so the header runs straight into the
+ *     first "<|im_start|>user". That is the prompt the model was tuned on, so
+ *     it is reproduced rather than tidied.
+ *   - thinking is a mode a system message can switch: "/no_think" or "/think"
+ *     anywhere in it beats --think and is then cut out of the text.
+ *     "/system_override" replaces the whole header with the system message
+ *     alone, and that branch does close its turn.
+ *   - with thinking off an empty closed think block is prepended to *every*
+ *     assistant turn in the transcript as well as to the generation prompt,
+ *     in front of whatever reasoning that turn already carries. Nothing is
+ *     ever taken out of an assistant turn; only leading newlines go.
+ *
+ * The date is today's in local time, "%d %B %Y" in the C locale, which is the
+ * call the Jinja's strftime_now makes - so `pinfer-tools template-check` is
+ * diffing two renderings written on the same day. A chat loop open across
+ * midnight keeps the date it started with, because the cached prefix is what
+ * the model sees and only the new tail is prefilled. Tools are left out, as
+ * they are for LFM2 and Granite.
+ */
+#define SMOLLM3_THINK_PROMPT \
+    "You are a helpful AI assistant named SmolLM, trained by Hugging " \
+    "Face. Your role as an assistant involves thoroughly exploring " \
+    "questions through a systematic thinking process before providing " \
+    "the final precise and accurate solutions. This requires engaging " \
+    "in a comprehensive cycle of analysis, summarizing, exploration, " \
+    "reassessment, reflection, backtracking, and iteration to develop " \
+    "well-considered thinking process. Please structure your response " \
+    "into two main sections: Thought and Solution using the specified " \
+    "format: <think> Thought section </think> Solution section. In " \
+    "the Thought section, detail your reasoning process in steps. " \
+    "Each step should include detailed considerations such as " \
+    "analysing questions, summarizing relevant findings, " \
+    "brainstorming new ideas, verifying the accuracy of the current " \
+    "steps, refining any errors, and revisiting previous steps. In " \
+    "the Solution section, based on various attempts, explorations, " \
+    "and reflections from the Thought section, systematically present " \
+    "the final solution that you deem correct. The Solution section " \
+    "should be logical, accurate, and concise and detail necessary " \
+    "steps needed to reach the conclusion.\n\n"
+#define SMOLLM3_PLAIN_PROMPT \
+    "You are a helpful AI assistant named SmolLM, trained by Hugging Face.\n\n"
+
+/* `s` with every occurrence of `pat` cut out, freshly allocated: the Jinja's
+ * .replace(pat, ""). */
+static char *cut_all(const char *s, const char *pat) {
+    size_t n = strlen(pat);
+    char *out = malloc(strlen(s) + 1), *w = out;
+    for (const char *p = s; *p; ) {
+        if (!strncmp(p, pat, n)) { p += n; continue; }
+        *w++ = *p++;
+    }
+    *w = 0;
+    return out;
+}
+
+static void render_smollm3(pn_chat *c, int gen) {
+    const char *sys = lead_system(c);
+    int think = c->thinking;
+    char *custom = NULL;
+    if (sys) {
+        /* the mode the system message asks for beats the flag */
+        if (strstr(sys, "/no_think")) think = 0;
+        else if (strstr(sys, "/think")) think = 1;
+        char *once = cut_all(sys, "/no_think");
+        custom = cut_all(once, "/think");
+        free(once);
+        custom[rtrim_len(custom)] = 0;
+    }
+
+    app(c, IM_START "system\n");
+    if (sys && strstr(sys, "/system_override")) {
+        char *body = cut_all(custom, "/system_override");
+        app_n(c, body, rtrim_len(body));
+        free(body);
+        app(c, IM_END "\n");
+    } else {
+        char today[64];
+        time_t now = time(NULL);
+        struct tm tm;
+        localtime_r(&now, &tm);
+        strftime(today, sizeof today, "%d %B %Y", &tm);
+        app(c, "## Metadata\n\nKnowledge Cutoff Date: June 2025\nToday Date: ");
+        app(c, today);
+        app(c, "\nReasoning Mode: ");
+        app(c, think ? "/think" : "/no_think");
+        app(c, "\n\n## Custom Instructions\n\n");
+        if (custom && *custom) { app(c, custom); app(c, "\n\n"); }
+        else app(c, think ? SMOLLM3_THINK_PROMPT : SMOLLM3_PLAIN_PROMPT);
+    }
+    free(custom);
+
+    for (int i = 0; i < c->n; i++) {
+        const char *r = c->msgs[i].role, *m = c->msgs[i].content;
+        if (!strcmp(r, "assistant")) {
+            while (*m == '\n') m++;                /* content.lstrip("\n") */
+            app(c, IM_START "assistant\n");
+            if (!think) app(c, "<think>\n\n</think>\n");
+            app(c, m);
+            app(c, IM_END "\n");
+        } else if (!strcmp(r, "user") || !strcmp(r, "tool")) {
+            app_turn(c, "user", m);                /* a tool result is a user turn */
+        }
+        /* every other role, a second system turn included, the Jinja drops */
+    }
+    if (gen) {
+        app(c, IM_START "assistant\n");
+        if (!think) app(c, "<think>\n\n</think>\n");
+    }
+}
+
 /* --------------------------------------------------------------- llama3 -- */
 /*
  * Llama 3.2: a system turn is always written, and it opens with two lines
@@ -548,6 +669,7 @@ const char *pn_chat_name(uint32_t chat_id) {
     case PN_CHAT_GRANITE42:    return "granite42";
     case PN_CHAT_CHATML_THINK_ALL: return "chatml+think-all";
     case PN_CHAT_LFM2_THINK:   return "lfm2+think";
+    case PN_CHAT_SMOLLM3:      return "smollm3";
     default:                   return "?";
     }
 }
@@ -566,6 +688,7 @@ const char *pn_chat_render(pn_chat *c, int add_generation_prompt) {
     case PN_CHAT_GRANITE42:    render_granite42(c, add_generation_prompt); break;
     case PN_CHAT_CHATML_THINK_ALL: render_chatml_think_all(c, add_generation_prompt); break;
     case PN_CHAT_LFM2_THINK:   render_lfm2_think(c, add_generation_prompt); break;
+    case PN_CHAT_SMOLLM3:      render_smollm3(c, add_generation_prompt); break;
     default: pn_die("chat template %u is not one this build knows", c->id);
     }
     return c->buf;

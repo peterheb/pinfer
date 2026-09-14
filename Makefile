@@ -176,7 +176,8 @@ CHECK_MODELS := \
   granite-4.2-3b.pnf:granite-4.2-3b:--think \
   minicpm5-2b.pnf:MiniCPM5-2B:--think \
   lfm2.5-2.6b-qad.pnf:LFM2.5-2.6B: \
-  llama-3.2-1b.pnf:Llama-3.2-1B-Instruct:
+  llama-3.2-1b.pnf:Llama-3.2-1B-Instruct: \
+  smollm3-3b.pnf:SmolLM3-3B:--think
 
 check-python: pinfer
 	@set -e; py="$(PYTHON)"; \
