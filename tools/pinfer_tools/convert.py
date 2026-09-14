@@ -378,6 +378,11 @@ def chat_id_for(arch, model_type, name, vocab_names, granite_family=False,
         return tokblob.CHAT_LFM2
     if arch == "qwen35":
         return tokblob.CHAT_QWEN35
+    # SmolLM3 carries the whole llama-3 vocabulary, <|start_header_id|>
+    # included, but writes ChatML with a metadata system turn of its own, so
+    # this has to come before the vocabulary test below.
+    if "smollm3" in (model_type + name).lower():
+        return tokblob.CHAT_SMOLLM3
     # Granite 4.0/4.1 write <|start_of_role|> scaffolding; 4.2 re-tokenized and
     # went to ChatML, so the vocabulary is what tells them apart.
     if "<|start_of_role|>" in vocab_names:
@@ -547,6 +552,40 @@ def hf_stop_tokens(cfg, path, id_str):
     return eos + scan_stop_tokens(id_str)
 
 
+def nope_interval(cfg, n_layers, path=""):
+    """SmolLM3's NoPE period: every layer l with (l+1) % interval == 0 leaves
+    q and k unrotated. 0 for everything else, which rotates every layer.
+
+    `no_rope_layers` is the authoritative list - 1 means "this layer rotates" -
+    and `no_rope_layer_interval` is only the rule the list was generated from,
+    so the two are checked against each other rather than one being trusted.
+    The engine holds the period and not the list: a checkpoint that ever ships
+    an irregular pattern needs a per-layer bit in the file, not a wrong period,
+    and is refused here rather than converted into a model that is quietly a
+    different one."""
+    iv = int(cfg.get("no_rope_layer_interval") or 0)
+    flags = cfg.get("no_rope_layers")
+    if flags is None:
+        return iv                       # SmolLM3-3B-Base ships only the interval
+    flags = [int(x) for x in flags]
+    if len(flags) != n_layers:
+        raise SystemExit("%s: no_rope_layers has %d entries for %d layers"
+                         % (path or "config.json", len(flags), n_layers))
+    if not iv:
+        raise SystemExit("%s: no_rope_layers is set but no_rope_layer_interval "
+                         "is not, so there is no period to record" % (path or "config.json"))
+    want = [int((l + 1) % iv != 0) for l in range(n_layers)]
+    if flags != want:
+        bad = [l for l in range(n_layers) if flags[l] != want[l]]
+        raise SystemExit(
+            "%s: no_rope_layers does not follow no_rope_layer_interval=%d - "
+            "layer(s) %s disagree. The .pnf records the period, not the list, "
+            "so an irregular pattern needs a per-layer bit in the file first "
+            "(see arch/llama.c)."
+            % (path or "config.json", iv, ", ".join(str(l) for l in bad[:8])))
+    return iv
+
+
 def convert_llama_hf(path, out_path, opt, cfg, src):
     n_layers = cfg["num_hidden_layers"]
     hidden = cfg["hidden_size"]
@@ -563,6 +602,7 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
         raise SystemExit("llama: hidden_act=%r is not SwiGLU" % cfg.get("hidden_act"))
     q_dim, kv_dim = n_heads * head_dim, n_kv * head_dim
     qk_norm = src.has("model.layers.0.self_attn.q_norm.weight")
+    nope = nope_interval(cfg, n_layers, path)
 
     # Granite 4 dense: the same block, plus four scalars that fold into the
     # weights here so the engine never learns about them. granite.py carries
@@ -576,9 +616,10 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
             theta = cfg["rope_parameters"].get("rope_theta", theta)
 
     name = opt.name or cfg.get("_name_or_path", os.path.basename(os.path.abspath(path)))
-    log("%s: %d layers, hidden %d, %d/%d heads x %d, ffn %d, vocab %d%s"
+    log("%s: %d layers, hidden %d, %d/%d heads x %d, ffn %d, vocab %d%s%s"
         % (name, n_layers, hidden, n_heads, n_kv, head_dim, inter, vocab,
-           ", q/k norm" if qk_norm else ""))
+           ", q/k norm" if qk_norm else "",
+           ", no RoPE on every %dth layer" % nope if nope else ""))
     if gran is not None:
         log(gran.describe())
 
@@ -603,6 +644,7 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     b.u32("intermediate", inter)
     b.f32("rope_theta", theta)
     b.u32("qk_norm", 1 if qk_norm else 0)
+    b.u32("nope_interval", nope)
     log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
 
     # The lm_head is the one matrix whose error lands directly on the logits,
@@ -1103,6 +1145,9 @@ def detect_arch(cfg):
         return "llama"
     if "granite" in mt or "granite" in archs:
         granite.check(cfg)      # says which Granite this is and why it is not llama
+    if "smollm3" in mt or "smollm3" in archs:
+        # the llama block with NoPE on every nth layer, which is a param
+        return "llama"
     if "llama" in mt or "llama" in archs or "minicpm" in mt or "minicpm" in archs:
         return "llama"
     if "qwen3" in mt or "qwen2" in mt:

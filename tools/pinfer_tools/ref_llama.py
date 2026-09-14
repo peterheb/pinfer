@@ -90,6 +90,7 @@ class PnfWeights:
         reference is here to check, so the file is read as plain llama."""
         c = geometry(pr)
         c.update(theta=pr["rope_theta"], qk_norm=bool(pr.get("qk_norm", 0)),
+                 nope=int(pr.get("nope_interval", 0)),
                  mu_e=1.0, attn_scale=1.0 / np.sqrt(float(c["head_dim"])),
                  mu_r=1.0, logits_scaling=1.0, fused_mlp=False, inter=0)
         return c
@@ -128,7 +129,7 @@ class HfWeights:
     """The bf16 checkpoint, converted to float64 exactly (bf16 -> f32 is a shift)."""
 
     def __init__(self, path):
-        from .convert import Safetensors
+        from .convert import Safetensors, nope_interval
         self.st = Safetensors(path)
         cfg = json.load(open(os.path.join(path, "config.json")))
         hidden = cfg["hidden_size"]
@@ -150,6 +151,7 @@ class HfWeights:
                         eps=cfg.get("rms_norm_eps", 1e-6),
                         theta=theta,
                         qk_norm=self.st.has("model.layers.0.self_attn.q_norm.weight"),
+                        nope=nope_interval(cfg, cfg["num_hidden_layers"]),
                         tied=bool(cfg.get("tie_word_embeddings", False)),
                         mu_e=gs["mu_e"] if gs else 1.0,
                         attn_scale=(gs["alpha"] if gs
@@ -275,6 +277,7 @@ def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True):
     x = W.embed(ids) * mu_e
     cos, sin = rope_table(T, hd, c["theta"])
     scale = c.get("attn_scale", 1.0 / np.sqrt(float(hd)))
+    nope = int(c.get("nope", 0))
     mask = np.triu(np.full((T, T), -np.inf), k=1)
     hs = [x.copy()] if hidden_states else None
 
@@ -294,8 +297,11 @@ def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True):
             # Qwen3-class: an RMSNorm per head, over head_dim, before RoPE
             q = rmsnorm(q, W.vec("l%d.q_norm" % l), eps)
             k = rmsnorm(k, W.vec("l%d.k_norm" % l), eps)
-        q = apply_rope(q, cos, sin)
-        k = apply_rope(k, cos, sin)
+        # NoPE (SmolLM3): every `nope`th layer leaves q and k unrotated, so its
+        # only sense of position is what the layers below it left in the stream.
+        if not (nope and (l + 1) % nope == 0):
+            q = apply_rope(q, cos, sin)
+            k = apply_rope(k, cos, sin)
 
         rep = n_heads // n_kv
         kh = np.transpose(np.repeat(k, rep, axis=1), (1, 0, 2))

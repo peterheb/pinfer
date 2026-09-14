@@ -20,7 +20,7 @@ and produces a `.pnf`, which the engine mmaps and uses in place.
 
 | | |
 |---|---|
-| architectures | `llama` (MiniCPM5, SmolLM2, Granite 4, Llama-3.2-class), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5), `qwen35` (Qwen3.5) |
+| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama-3.2-class), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5), `qwen35` (Qwen3.5) |
 | backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `ref` (scalar C, any POSIX host) |
 | weight types | `q4_1`, `q8_0`, `f32` |
 
@@ -302,6 +302,25 @@ Granite 4.0's tokenizer is the LFM2 flavour bit for bit; 4.2's is the GPT-2
 alternation without the digit split, a sixth flavour one line long. Two chat
 templates, and `tokcheck` is 0 mismatches over 20,442 strings on each.
 
+**SmolLM3** (HuggingFace, Apache-2.0) is the llama block with one bit changed:
+every fourth layer is trained with **no positional encoding at all**. Layers
+3, 7, ... 35 leave q and k unrotated, so their only sense of order is what the
+rotated layers below them put in the residual stream. That is what NoPE buys:
+`max_position_embeddings` is 65536 and `rope_scaling` is null, so the long
+context is the layer pattern rather than a rule that stretches theta. In the
+engine that is one guard around two `pn_rope` calls and one param,
+`nope_interval`; a file that does not record it rotates every layer, so
+nothing already converted moved. The checkpoint states the same thing twice,
+as a period and as a 36-entry list, and the converter refuses a list that does
+not follow the period rather than record a period that is not what the model
+does. Checked the way the other architectures were: 32 positions through the
+float64 reference and through the engine's fp32 path differ by 5.6e-3, and
+forcing the reference to rotate every layer instead moves the same logits by
+5.8 — not a difference you would find by reading the output. Its tokenizer is
+llama-3's vocabulary behind LFM2's pre-tokenizer, so no new flavour; its chat
+template is the eleventh, and the only one here that writes today's date into
+the prompt and never closes its system turn.
+
 ## The quantization decision
 
 **Repack, do not requantize.** When a model's authors publish a quantized
@@ -551,6 +570,7 @@ the int8 path disabled, so the only thing under test is the arithmetic:
 | engine vs numpy reference, MiniCPM5-1B | 1.5e-3 |
 | engine vs numpy reference, LFM2.5-350M (150 positions, three chunks) | 3e-3 |
 | engine vs numpy reference, Spark-X2.5-1.7B | 8e-3 |
+| engine vs numpy reference, SmolLM3-3B (32 positions) | 5.6e-3 |
 | numpy reference vs the checkpoint's own modeling code, Spark | 5e-5 |
 | numpy reference vs `transformers`, LFM2.5 (hidden-state hook) | ~2e-5 |
 
@@ -567,8 +587,8 @@ flavours.
 
 **The chat templates.** `pinfer-tools template-check` renders the same
 conversations through HuggingFace's Jinja and through `pinfer --dump-prompt
---messages`, tokenizes both and diffs the ids: **9 of 9 cases on all four
-models.** A template that is subtly wrong costs answer quality and prints
+--messages`, tokenizes both and diffs the ids: **9 of 9 cases on every
+template.** A template that is subtly wrong costs answer quality and prints
 nothing. **Stop tokens** get `tests/smoke.py`, three short questions with three
 short answers — a file that lost one answers correctly and then writes a
 follow-up turn nobody asked for, perplexity and throughput unchanged, and this
