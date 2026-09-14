@@ -1,0 +1,776 @@
+/* The command line.
+ *
+ *   pinfer [model.pnf] ["prompt"]   chat, or one answer
+ *   pinfer run | chat | serve
+ *   pinfer bench  model.pnf         prefill / decode throughput
+ *   pinfer ppl    model.pnf t.txt   perplexity: the quantisation sanity check
+ *   pinfer logits model.pnf ...     the distribution, for comparing against a
+ *                                   reference implementation
+ *   pinfer tokenize model.pnf "x"   ids and pieces
+ *   pinfer info   model.pnf         what is actually in the file
+ *
+ * Everything that prints numbers exists because a number was once wrong and
+ * nothing printed it.
+ */
+#include "pinfer.h"
+#include "tokdata.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <signal.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+
+static volatile sig_atomic_t g_interrupt = 0;
+static void on_sigint(int s) { (void)s; g_interrupt = 1; }
+
+/* --------------------------------------------------------- word wrap ---- */
+/*
+ * Tokens are not words. A piece arriving from the model can be "compu", a
+ * leading " the", a lone newline, or half a UTF-8 sequence, so wrapping means
+ * holding back the tail of the current word until it ends and only then
+ * deciding whether it still fits on this line.
+ *
+ * Wrapping is off when stdout is not a terminal, so pipes and redirects get
+ * exactly the bytes the model produced.
+ */
+static int term_width(void) {
+    if (!isatty(STDOUT_FILENO)) return 0;
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 20) return ws.ws_col;
+    const char *c = getenv("COLUMNS");
+    if (c) { int n = atoi(c); if (n > 20) return n; }
+    return 80;
+}
+
+/* Columns a codepoint occupies. One, except for the CJK and emoji ranges,
+ * which are two - these models write Chinese, so it matters. */
+static int cp_cols(uint32_t c) {
+    if (c < 0x1100) return 1;
+    return ((c <= 0x115F) ||
+            (c >= 0x2E80 && c <= 0x303E) || (c >= 0x3041 && c <= 0x33FF) ||
+            (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) ||
+            (c >= 0xA000 && c <= 0xA4CF) || (c >= 0xAC00 && c <= 0xD7A3) ||
+            (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE30 && c <= 0xFE6F) ||
+            (c >= 0xFF00 && c <= 0xFF60) || (c >= 0xFFE0 && c <= 0xFFE6) ||
+            (c >= 0x1F300 && c <= 0x1FAFF) || (c >= 0x20000 && c <= 0x3FFFD)) ? 2 : 1;
+}
+
+typedef struct {
+    int      width;      /* 0 disables wrapping entirely */
+    int      col;
+    char     w[1024];    /* the word being accumulated */
+    int      wn, wcols;
+    uint32_t cp;
+    int      need;
+} wrapper;
+
+static void wrap_init(wrapper *w) { memset(w, 0, sizeof *w); w->width = term_width(); }
+
+static void wrap_word(wrapper *w) {
+    if (!w->wn) return;
+    if (w->col && w->col + w->wcols > w->width) { fputc('\n', stdout); w->col = 0; }
+    fwrite(w->w, 1, (size_t)w->wn, stdout);
+    w->col += w->wcols;
+    w->wn = w->wcols = 0;
+}
+
+static void wrap_put(wrapper *w, const char *s, int n) {
+    if (!w->width) { fwrite(s, 1, (size_t)n, stdout); fflush(stdout); return; }
+    for (int i = 0; i < n; i++) {
+        unsigned char b = (unsigned char)s[i];
+        if (b == '\n') {
+            wrap_word(w);
+            fputc('\n', stdout);
+            w->col = 0;
+            w->width = term_width();   /* the window may have been resized */
+            continue;
+        }
+        if (b == ' ' || b == '\t') {
+            wrap_word(w);
+            if (w->col && w->col + 1 >= w->width) { fputc('\n', stdout); w->col = 0; }
+            else if (w->col) { fputc((int)b, stdout); w->col++; }
+            continue;      /* a space at the margin becomes the line break */
+        }
+        if (w->wn < (int)sizeof w->w - 1) w->w[w->wn++] = (char)b;
+        if ((b & 0xC0) == 0x80) {
+            if (w->need && --w->need == 0) { w->cp = (w->cp << 6) | (b & 0x3F);
+                                             w->wcols += cp_cols(w->cp); }
+            else if (w->need) w->cp = (w->cp << 6) | (b & 0x3F);
+        }
+        else if (b < 0x80)           { w->wcols++;  w->need = 0; }
+        else if ((b & 0xE0) == 0xC0) { w->cp = b & 0x1Fu; w->need = 1; }
+        else if ((b & 0xF0) == 0xE0) { w->cp = b & 0x0Fu; w->need = 2; }
+        else if ((b & 0xF8) == 0xF0) { w->cp = b & 0x07u; w->need = 3; }
+        else                         { w->wcols++;  w->need = 0; }
+        /* a single word wider than the line has to break somewhere */
+        if (w->wcols >= w->width) wrap_word(w);
+    }
+    fflush(stdout);
+}
+
+static void wrap_done(wrapper *w) { wrap_word(w); fflush(stdout); }
+
+/* ------------------------------------------------------------ options -- */
+
+typedef struct {
+    const char *model, *steer, *lora;
+    const char *ids, *dump, *nll;     /* logits and ppl */
+    int   ctx, n_predict, stats, raw, thinking, warm, dump_prompt, show_top;
+    int   top, all, json;
+    float steer_scale;
+    pn_sampler_cfg samp;
+} opts;
+
+static opts default_opts(void) {
+    opts o = { NULL, NULL, NULL, NULL, NULL, NULL,
+               8192, 512, 1, 0, 0, 1, 0, 0, 10, 0, 0, 1.0f,
+               { 0.7f, 0.95f, 0, 1.05f, 256, 0 } };
+    return o;
+}
+
+static void usage(void) {
+    fprintf(stderr,
+"pinfer - a small inference engine for small models (backend: %s, arch: %s)\n"
+"\n"
+"  pinfer <model.pnf>                chat\n"
+"  pinfer <model.pnf> \"a question\"   one answer, then exit\n"
+"  pinfer serve    <model.pnf>       OpenAI-compatible API\n"
+"  pinfer bench    <model.pnf>       prefill / decode throughput\n"
+"  pinfer ppl      <model.pnf> t.txt perplexity of a text file\n"
+"  pinfer logits   <model.pnf> \"x\"   the next-token distribution\n"
+"  pinfer tokenize <model.pnf> \"x\"   token ids and their pieces\n"
+"  pinfer info     <model.pnf>       header, params, tensors, tokenizer\n"
+"\n"
+"The model may be left out if there is exactly one .pnf in ./models or ./\n"
+"\n"
+"  -c N        context window (default 8192, clamped to the file's)\n"
+"  -n N        tokens to generate (default 512, -1 = until the model stops)\n"
+"  -t N        threads (default: every online core; PN_THREADS overrides)\n"
+"  --temp F    temperature (default 0.7, 0 = greedy)\n"
+"  --top-p F   nucleus sampling (default 0.95)\n"
+"  --top-k N   top-k cutoff (default off)\n"
+"  --repeat F  repetition penalty (default 1.05)\n"
+"  --seed N    RNG seed\n"
+"  --raw       feed the prompt verbatim, no chat template\n"
+"  --think     let the model reason first, where the template has a block\n"
+"  --show-top K  print the K best alternatives under each generated token\n"
+"  --steer F [--steer-scale K]   a .pnv steering vector\n"
+"  --lora F    a .pna adapter\n"
+"  --dump-prompt  print the rendered template and exit\n"
+"  --no-stats  hide the timings printed after each answer\n"
+"  --no-warm   skip reading the weights into page cache first\n"
+"  --          end of options, so a prompt may start with a dash\n"
+"\n"
+"pinfer ppl also takes --dump-nll FILE, one negative log-likelihood per\n"
+"position, for a paired comparison between two files.\n",
+            pn_backend_name, pn_arch_list());
+    exit(1);
+}
+
+/* Shared by every command that loads a model. Returns the first argument it
+ * did not consume, which is the prompt if there is one. */
+static const char *parse_opts(int argc, char **argv, opts *o) {
+    const char *prompt = NULL, *extra = NULL;
+    int bare = 0;                       /* everything after "--" is a word */
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        #define NEXT() (i + 1 < argc ? argv[++i] : (usage(), ""))
+        /* A prompt may legitimately start with a dash - "-42" is a question
+         * about a number, not a flag - so there has to be a way to say so. */
+        if (bare) {
+            if (!prompt) prompt = a; else if (!extra) extra = a;
+        }
+        else if (!strcmp(a, "--")) bare = 1;
+        else if (!strcmp(a, "-c") || !strcmp(a, "--ctx")) o->ctx = atoi(NEXT());
+        else if (!strcmp(a, "-n")) o->n_predict = atoi(NEXT());
+        else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) pn_set_nthreads(atoi(NEXT()));
+        else if (!strcmp(a, "--temp")) o->samp.temperature = (float)atof(NEXT());
+        else if (!strcmp(a, "--top-p")) o->samp.top_p = (float)atof(NEXT());
+        else if (!strcmp(a, "--top-k")) o->samp.top_k = atoi(NEXT());
+        else if (!strcmp(a, "--repeat")) o->samp.repeat_penalty = (float)atof(NEXT());
+        else if (!strcmp(a, "--seed")) o->samp.seed = strtoull(NEXT(), NULL, 10);
+        else if (!strcmp(a, "--raw")) o->raw = 1;
+        else if (!strcmp(a, "--think")) o->thinking = 1;
+        else if (!strcmp(a, "--show-top")) o->show_top = atoi(NEXT());
+        else if (!strcmp(a, "--steer")) o->steer = NEXT();
+        else if (!strcmp(a, "--steer-scale")) o->steer_scale = (float)atof(NEXT());
+        else if (!strcmp(a, "--lora")) o->lora = NEXT();
+        else if (!strcmp(a, "--ids")) o->ids = NEXT();
+        else if (!strcmp(a, "--dump")) o->dump = NEXT();
+        else if (!strcmp(a, "--dump-nll")) o->nll = NEXT();
+        else if (!strcmp(a, "--top")) o->top = atoi(NEXT());
+        else if (!strcmp(a, "--all")) o->all = 1;
+        else if (!strcmp(a, "--json")) o->json = 1;
+        else if (!strcmp(a, "--dump-prompt")) o->dump_prompt = 1;
+        else if (!strcmp(a, "--no-stats")) o->stats = 0;
+        else if (!strcmp(a, "--stats")) o->stats = 1;
+        else if (!strcmp(a, "--no-warm")) o->warm = 0;
+        else if (!strcmp(a, "-h") || !strcmp(a, "--help")) usage();
+        else if (a[0] == '-') { fprintf(stderr, "pinfer: unknown option %s\n", a); usage(); }
+        /* the first bare word is the model if it names a file, otherwise it is
+         * the prompt - so both `pinfer m.pnf "hi"` and `pinfer "hi"` work */
+        else if (!o->model && !prompt && access(a, R_OK) == 0) o->model = a;
+        else if (!prompt) prompt = a;
+        else if (!extra) extra = a;
+        #undef NEXT
+    }
+    if (extra) pn_die("too many arguments (%s). Quote the prompt?", extra);
+    if (!o->model) o->model = pn_find_model();
+    if (!o->model) pn_die("no model given, and no single .pnf in ./models or ./");
+    return prompt;
+}
+
+static const char *src_name(uint32_t s) {
+    switch (s) {
+    case PN_SRC_GGUF:   return "official GGUF, values preserved";
+    case PN_SRC_MERGED: return "LoRA merged, then quantized";
+    default:            return "checkpoint, quantized by the converter";
+    }
+}
+
+/* Reading the weights up front costs a few seconds once. Skipping it makes the
+ * first token pay for the whole model coming off the card, which reads as the
+ * runtime being slow rather than the storage. */
+static void load(pn_model *m, pn_ctx **c, const opts *o) {
+    double t0 = pn_time_ms();
+    pn_model_load(m, o->model);
+    if (o->warm) {
+        double mbs = pn_model_prefault(m);
+        fprintf(stderr, "pinfer: warmed %.2f GB at %.0f MB/s\n",
+                (m->map_size - m->hdr.data_off) / 1e9, mbs);
+    }
+    *c = pn_ctx_new(m, (uint32_t)o->ctx);
+    if (o->steer) pn_ctx_set_steer(*c, pn_steer_load(o->steer, m), o->steer_scale);
+    if (o->lora)  (*c)->lora = pn_lora_load(o->lora, m);
+    fprintf(stderr, "pinfer: %s (%s, %s) ready in %.1f s (%d threads, ctx %u)\n",
+            m->hdr.name, m->arch->name, pn_backend_name,
+            (pn_time_ms() - t0) / 1000.0, pn_nthreads(), (*c)->max_ctx);
+}
+
+static int is_eos(const pn_model *m, int32_t tok) {
+    for (uint32_t i = 0; i < m->n_eos; i++) if (m->eos[i] == tok) return 1;
+    return 0;
+}
+
+/* ---------------------------------------------------------- generation -- */
+
+typedef struct {
+    pn_model *m;
+    pn_ctx   *c;
+    pn_sampler *s;
+    int n_predict, print, stats, show_top;
+} runner;
+
+static void show_alternatives(runner *r, const float *logits) {
+    int k = r->show_top;
+    int32_t *idx = pn_alloc((size_t)k * sizeof(int32_t));
+    float *lp = pn_alloc((size_t)k * sizeof(float));
+    pn_topk_logprobs(logits, r->m->vocab, k, idx, lp);
+    fprintf(stderr, "\n    ");
+    for (int i = 0; i < k && idx[i] >= 0; i++)
+        fprintf(stderr, "%s%s %.3f", i ? " | " : "",
+                pn_tok_piece(r->m->tok, idx[i]), expf(lp[i]));
+    fputc('\n', stderr);
+    free(idx); free(lp);
+}
+
+/* Streams generated tokens to stdout. Returns the number generated. */
+static int generate(runner *r, const int32_t *prompt, int n_prompt) {
+    double t0 = pn_time_ms();
+    float *logits = pn_forward(r->c, prompt, (uint32_t)n_prompt, NULL);
+    double t_prefill = pn_time_ms() - t0;
+
+    char piece[512];
+    int n = 0;
+    wrapper wrp;
+    wrap_init(&wrp);
+    double t1 = pn_time_ms();
+
+    for (;;) {
+        if (r->n_predict >= 0 && n >= r->n_predict) break;
+        if (g_interrupt) break;
+        if (r->c->pos + 1 >= r->c->max_ctx) {
+            fprintf(stderr, "\n[context full]\n");
+            break;
+        }
+        if (r->show_top > 0) show_alternatives(r, logits);
+        int32_t tok = pn_sample(r->s, logits);
+        pn_sampler_accept(r->s, tok);
+        if (is_eos(r->m, tok)) {
+            /* feed the stop token through before stopping, so the KV cache
+             * really does hold the whole transcript and the next turn of a
+             * chat can prefill only its own text */
+            logits = pn_forward(r->c, &tok, 1, NULL);
+            break;
+        }
+        if (r->print && !pn_tok_is_control(r->m->tok, tok)) {
+            int len = pn_tok_decode_piece(r->m->tok, tok, piece, sizeof piece);
+            wrap_put(&wrp, piece, len);
+        }
+        n++;
+        logits = pn_forward(r->c, &tok, 1, NULL);
+    }
+    if (r->print) wrap_done(&wrp);
+    double t_decode = pn_time_ms() - t1;
+
+    if (r->stats)
+        fprintf(stderr,
+                "\n[prefill %d tok in %.0f ms = %.1f tok/s | decode %d tok in %.0f ms = %.1f tok/s]\n",
+                n_prompt, t_prefill, n_prompt * 1000.0 / (t_prefill > 0 ? t_prefill : 1),
+                n, t_decode, n * 1000.0 / (t_decode > 0 ? t_decode : 1));
+    return n;
+}
+
+/* ------------------------------------------------------------ commands -- */
+
+static int cmd_model(int argc, char **argv, int force_chat) {
+    opts o = default_opts();
+    const char *prompt = parse_opts(argc, argv, &o);
+    if (force_chat) prompt = NULL;
+
+    pn_model m; pn_ctx *c;
+    load(&m, &c, &o);
+    signal(SIGINT, on_sigint);
+
+    pn_sampler *s = pn_sampler_new(&o.samp, m.vocab);
+    runner r = { &m, c, s, o.n_predict, 1, o.stats, o.show_top };
+    int max_tok = (int)c->max_ctx + 16;
+    int32_t *toks = pn_alloc((size_t)max_tok * sizeof(int32_t));
+
+    if (prompt) {
+        const char *text = prompt;
+        pn_chat *ch = NULL;
+        if (!o.raw) {
+            ch = pn_chat_new(m.chat_id);
+            pn_chat_set_thinking(ch, o.thinking);
+            pn_chat_add(ch, "user", prompt);
+            text = pn_chat_render(ch, 1);
+        }
+        if (o.dump_prompt) {
+            /* the template is the part of a chat model that is easiest to get
+             * subtly wrong and hardest to see, so it can be printed */
+            fwrite(text, 1, strlen(text), stdout);
+            fputc('\n', stdout);
+        } else {
+            int n = pn_tok_encode(m.tok, text, o.raw ? m.bos_id : -1, toks, max_tok);
+            if (n > max_tok) pn_die("prompt is %d tokens, context is %u", n, c->max_ctx);
+            generate(&r, toks, n);
+            printf("\n");
+        }
+        if (ch) pn_chat_free(ch);
+    } else {
+        /* the KV cache is kept across turns, so each turn only prefills the
+         * new text rather than the whole transcript */
+        pn_chat *ch = pn_chat_new(m.chat_id);
+        pn_chat_set_thinking(ch, o.thinking);
+        char line[65536];
+        int first = 1;
+        fprintf(stderr, "\nChat with %s. /reset clears, /think toggles reasoning,\n"
+                        "/quit or Ctrl-D quits, Ctrl-C stops generating.\n\n", m.hdr.name);
+        for (;;) {
+            fputs("> ", stderr);
+            fflush(stderr);
+            if (!fgets(line, sizeof line, stdin)) break;
+            size_t ln = strlen(line);
+            while (ln && (line[ln - 1] == '\n' || line[ln - 1] == '\r')) line[--ln] = 0;
+            if (!ln) continue;
+            if (!strcmp(line, "/reset")) {
+                pn_chat_reset(ch); pn_ctx_reset(c); first = 1;
+                fprintf(stderr, "[context cleared]\n");
+                continue;
+            }
+            if (!strcmp(line, "/think")) {
+                pn_chat_set_thinking(ch, !pn_chat_thinking(ch));
+                fprintf(stderr, "[thinking %s]\n", pn_chat_thinking(ch) ? "on" : "off");
+                continue;
+            }
+            if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) break;
+
+            pn_chat_reset(ch);
+            pn_chat_add(ch, "user", line);
+            const char *rendered = pn_chat_render(ch, 1);
+            const char *feed = first ? rendered : pn_chat_render_tail(ch);
+            first = 0;
+
+            g_interrupt = 0;
+            int n = pn_tok_encode(m.tok, feed, -1, toks, max_tok);
+            if (n > max_tok) { fprintf(stderr, "input too long\n"); continue; }
+            generate(&r, toks, n);
+            printf("\n\n");
+            fflush(stdout);
+        }
+        pn_chat_free(ch);
+    }
+
+    free(toks);
+    pn_sampler_free(s);
+    pn_ctx_free(c);
+    pn_model_free(&m);
+    return 0;
+}
+
+static int cmd_bench(int argc, char **argv) {
+    opts o = default_opts();
+    parse_opts(argc, argv, &o);
+    pn_model m; pn_ctx *c;
+    load(&m, &c, &o);
+
+    /* PN_BENCH_PP / PN_BENCH_TG shrink either half when only one of them is
+     * interesting; the defaults are the numbers the README quotes. */
+    const char *e_pp = getenv("PN_BENCH_PP"), *e_tg = getenv("PN_BENCH_TG");
+    int n_pp = e_pp ? atoi(e_pp) : 512, n_tg = e_tg ? atoi(e_tg) : 64;
+    if ((uint32_t)(n_pp + n_tg + 8) > c->max_ctx) n_pp = (int)c->max_ctx - n_tg - 8;
+    int32_t *toks = pn_alloc((size_t)n_pp * sizeof(int32_t));
+    for (int i = 0; i < n_pp; i++) toks[i] = (int32_t)(1000 + (i % 5000)) % (int32_t)m.vocab;
+
+    printf("model      : %s (%s)\n", m.hdr.name, src_name(m.hdr.quant_source));
+    printf("arch       : %s        backend: %s\n", m.arch->name, pn_backend_name);
+    printf("weights    : %.0f MB read per token\n", (m.map_size - m.hdr.data_off) / 1e6);
+    printf("kv / token : %.1f KB over %u layers\n",
+           pn_kv_bytes_per_token(&m) / 1024.0, m.n_layers);
+
+    double t0 = pn_time_ms();
+    pn_forward(c, toks, (uint32_t)n_pp, NULL);
+    double pp = pn_time_ms() - t0;
+
+    int32_t t = 42;
+    t0 = pn_time_ms();
+    for (int i = 0; i < n_tg; i++) pn_forward(c, &t, 1, NULL);
+    double tg = pn_time_ms() - t0;
+
+    printf("prefill    : %d tok in %7.1f ms  = %8.1f tok/s\n", n_pp, pp, n_pp * 1000.0 / pp);
+    printf("decode     : %d tok in %7.1f ms  = %8.1f tok/s\n", n_tg, tg, n_tg * 1000.0 / tg);
+    free(toks);
+    pn_ctx_free(c);
+    pn_model_free(&m);
+    return 0;
+}
+
+/* ---------------------------------------------------------- perplexity -- */
+
+static char *read_file(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) pn_die("cannot open %s", path);
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    char *buf = pn_alloc((size_t)sz + 1);
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) pn_die("short read %s", path);
+    buf[sz] = 0;
+    fclose(f);
+    *len = (size_t)sz;
+    return buf;
+}
+
+static int cmd_ppl(int argc, char **argv) {
+    opts o = default_opts();
+    o.ctx = 2048; o.warm = 1;
+    const char *textfile = parse_opts(argc, argv, &o);
+    const char *nll_out = o.nll;
+    if (!textfile) {
+        fprintf(stderr,
+            "usage: pinfer ppl <model.pnf> <text.txt> [-c ctx] [--dump-nll f]\n"
+            "\n"
+            "Perplexity over a UTF-8 text file. This is the number that says\n"
+            "whether a quantization recipe cost you anything: run it against\n"
+            "two .pnf files built from the same checkpoint and compare.\n"
+            "128 KB of prose is enough to separate q4_1 from a repacked Q4_K_M.\n");
+        return 1;
+    }
+
+    pn_model m; pn_ctx *c;
+    load(&m, &c, &o);
+
+    size_t len;
+    char *text = read_file(textfile, &len);
+    int32_t *toks = pn_alloc((size_t)(c->max_ctx + 8) * sizeof(int32_t));
+    int n = pn_tok_encode(m.tok, text, m.bos_id, toks, (int)c->max_ctx + 8);
+    if (n > (int)c->max_ctx + 1) n = (int)c->max_ctx + 1;
+    free(text);
+
+    float *lp = pn_alloc((size_t)n * sizeof(float));
+    fprintf(stderr, "pinfer: %d tokens, ctx %u\n", n, c->max_ctx);
+    double t0 = pn_time_ms();
+    pn_forward_logprobs(c, toks, toks + 1, (uint32_t)(n - 1), lp);
+    double ms = pn_time_ms() - t0;
+
+    double sum = 0;
+    for (int i = 0; i < n - 1; i++) {
+        if (!isfinite(lp[i])) pn_die("non-finite logprob at %d", i);
+        sum += lp[i];
+    }
+    double mean = sum / (double)(n - 1);
+    printf("%s\n", m.hdr.name);
+    printf("source     : %s\n", src_name(m.hdr.quant_source));
+    printf("tokens     : %d\n", n - 1);
+    printf("mean nll   : %.4f nats\n", -mean);
+    printf("perplexity : %.4f\n", exp(-mean));
+    printf("bits/token : %.4f\n", -mean / log(2.0));
+    if (nll_out) {
+        /* Per-position negative log-likelihood, so two models can be compared
+         * pairwise. Independent perplexities on a few thousand tokens have a
+         * standard error of a few percent; the *difference* on the same text
+         * does not, because both models find the same tokens easy and hard. */
+        FILE *g = fopen(nll_out, "w");
+        if (!g) pn_die("cannot write %s", nll_out);
+        for (int i = 0; i < n - 1; i++) fprintf(g, "%.6f\n", -lp[i]);
+        fclose(g);
+    }
+    fprintf(stderr, "pinfer: %.1f s (%.1f tok/s)\n", ms / 1000.0, (n - 1) * 1000.0 / ms);
+
+    free(lp); free(toks);
+    pn_ctx_free(c);
+    pn_model_free(&m);
+    return 0;
+}
+
+/* -------------------------------------------------------------- logits -- */
+
+static void json_str(const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p == '"' || *p == '\\') { putchar('\\'); putchar(*p); }
+        else if (*p >= 0x20) putchar(*p);
+        else printf("\\u%04x", *p);
+    }
+}
+
+/* A plain .npy v1: six magic bytes, a version, a two-byte header length and a
+ * Python dict, padded so the array itself starts 128-byte aligned. numpy reads
+ * it and no library was needed to write it. */
+static void write_npy(const char *path, const float *data, uint32_t rows, uint32_t cols) {
+    FILE *f = fopen(path, "wb");
+    if (!f) pn_die("cannot write %s", path);
+    char hdr[118];
+    int n = snprintf(hdr, sizeof hdr,
+                     "{'descr': '<f4', 'fortran_order': False, 'shape': (%u, %u), }",
+                     rows, cols);
+    if (n < 0 || n >= (int)sizeof hdr) pn_die("npy header overflow");
+    memset(hdr + n, ' ', sizeof hdr - (size_t)n);
+    hdr[sizeof hdr - 1] = '\n';
+    uint16_t hlen = (uint16_t)sizeof hdr;
+    fwrite("\x93NUMPY\x01\x00", 1, 8, f);
+    fwrite(&hlen, 2, 1, f);          /* little-endian, as the format requires */
+    fwrite(hdr, 1, sizeof hdr, f);
+    fwrite(data, sizeof(float), (size_t)rows * cols, f);
+    fclose(f);
+}
+
+static int parse_ids(const char *list, int32_t *out, int max) {
+    int n = 0;
+    const char *p = list;
+    while (*p && n < max) {
+        char *end;
+        long v = strtol(p, &end, 10);
+        if (end == p) break;
+        out[n++] = (int32_t)v;
+        p = end;
+        while (*p == ',' || *p == ' ') p++;
+    }
+    return n;
+}
+
+static void print_top(pn_model *m, const float *logits, int k) {
+    int32_t *idx = pn_alloc((size_t)k * sizeof(int32_t));
+    float *lp = pn_alloc((size_t)k * sizeof(float));
+    pn_topk_logprobs(logits, m->vocab, k, idx, lp);
+    printf("%8s  %-24s %10s %10s %8s\n", "id", "piece", "logit", "logprob", "p");
+    for (int i = 0; i < k && idx[i] >= 0; i++)
+        printf("%8d  %-24s %10.4f %10.4f %8.5f\n", idx[i],
+               pn_tok_piece(m->tok, idx[i]), logits[idx[i]], lp[i], expf(lp[i]));
+    free(idx); free(lp);
+}
+
+static void print_top_json(pn_model *m, const float *logits, int k, uint32_t pos, int first) {
+    int32_t *idx = pn_alloc((size_t)k * sizeof(int32_t));
+    float *lp = pn_alloc((size_t)k * sizeof(float));
+    pn_topk_logprobs(logits, m->vocab, k, idx, lp);
+    printf("%s{\"pos\":%u,\"top\":[", first ? "" : "\n", pos);
+    for (int i = 0; i < k && idx[i] >= 0; i++) {
+        printf("%s{\"id\":%d,\"piece\":\"", i ? "," : "", idx[i]);
+        json_str(pn_tok_piece(m->tok, idx[i]));
+        printf("\",\"logit\":%.6f,\"logp\":%.6f,\"p\":%.6g}",
+               logits[idx[i]], lp[i], (double)expf(lp[i]));
+    }
+    printf("]}");
+    free(idx); free(lp);
+}
+
+/* Prints the next-token distribution. This exists to be diffed against a
+ * numpy reference: a perplexity that looks plausible is not the same thing as
+ * a forward pass that is right. */
+static int cmd_logits(int argc, char **argv) {
+    opts o = default_opts();
+    o.ctx = 512; o.warm = 0;
+    const char *prompt = parse_opts(argc, argv, &o);
+    const char *idlist = o.ids, *dump = o.dump;
+    int k = o.top, all = o.all, json = o.json;
+    if (!prompt && !idlist) {
+        fprintf(stderr,
+            "usage: pinfer logits <model.pnf> \"text\" [--top K] [--all] [--json]\n"
+            "       pinfer logits <model.pnf> --ids 1,2,3 [--top K] [--dump f.npy]\n"
+            "\n"
+            "--ids skips the tokenizer, which is how a numpy reference is fed:\n"
+            "the two can then be compared without the tokenizer in the way.\n");
+        return 1;
+    }
+
+    pn_model m; pn_ctx *c;
+    load(&m, &c, &o);
+
+    int max_tok = (int)c->max_ctx + 8;
+    int32_t *toks = pn_alloc((size_t)max_tok * sizeof(int32_t));
+    int n;
+    pn_chat *ch = NULL;
+    if (idlist) {
+        n = parse_ids(idlist, toks, max_tok);
+    } else if (o.raw) {
+        n = pn_tok_encode(m.tok, prompt, m.bos_id, toks, max_tok);
+    } else {
+        ch = pn_chat_new(m.chat_id);
+        pn_chat_set_thinking(ch, o.thinking);
+        pn_chat_add(ch, "user", prompt);
+        n = pn_tok_encode(m.tok, pn_chat_render(ch, 1), -1, toks, max_tok);
+    }
+    if (n < 1) pn_die("no tokens to run");
+
+    float *all_logits = NULL;
+    if (all || dump) all_logits = pn_alloc((size_t)n * m.vocab * sizeof(float));
+    float *logits = pn_forward(c, toks, (uint32_t)n, all_logits);
+
+    if (k > (int)m.vocab) k = (int)m.vocab;
+    if (json) {
+        if (all) for (int t = 0; t < n; t++)
+            print_top_json(&m, all_logits + (size_t)t * m.vocab, k, (uint32_t)t, t == 0);
+        else print_top_json(&m, logits, k, (uint32_t)(n - 1), 1);
+        printf("\n");
+    } else if (all) {
+        for (int t = 0; t < n; t++) {
+            printf("position %d (token %d)\n", t, toks[t]);
+            print_top(&m, all_logits + (size_t)t * m.vocab, k);
+        }
+    } else {
+        print_top(&m, logits, k);
+    }
+    if (dump) write_npy(dump, all_logits, (uint32_t)n, m.vocab);
+
+    free(all_logits); free(toks);
+    if (ch) pn_chat_free(ch);
+    pn_ctx_free(c);
+    pn_model_free(&m);
+    return 0;
+}
+
+/* ------------------------------------------------------------ tokenize -- */
+
+/* --raw means exactly the bytes given: no template, no bos, and one bare id
+ * per line, because that is what a test harness parses. A piece can contain a
+ * newline, so the annotated form escapes it rather than printing it. */
+static int cmd_tokenize(int argc, char **argv) {
+    opts o = default_opts();
+    o.warm = 0;
+    const char *text = parse_opts(argc, argv, &o);
+    if (!text) { fprintf(stderr, "usage: pinfer tokenize <model.pnf> \"text\" [--raw]\n"); return 1; }
+
+    pn_model m;
+    pn_model_load(&m, o.model);
+    int32_t *toks = pn_alloc(65536 * sizeof(int32_t));
+    pn_chat *ch = NULL;
+    const char *feed = text;
+    if (!o.raw) {
+        ch = pn_chat_new(m.chat_id);
+        pn_chat_set_thinking(ch, o.thinking);
+        pn_chat_add(ch, "user", text);
+        feed = pn_chat_render(ch, 1);
+    }
+    int n = pn_tok_encode(m.tok, feed, -1, toks, 65536);
+    for (int i = 0; i < n; i++) {
+        if (o.raw) { printf("%d\n", toks[i]); continue; }
+        printf("%6d  ", toks[i]);
+        for (const unsigned char *p = (const unsigned char *)pn_tok_piece(m.tok, toks[i]); *p; p++) {
+            if (*p == '\n') fputs("\\n", stdout);
+            else if (*p == '\r') fputs("\\r", stdout);
+            else if (*p == '\t') fputs("\\t", stdout);
+            else if (*p == '\\') fputs("\\\\", stdout);
+            else putchar(*p);
+        }
+        putchar('\n');
+    }
+    fprintf(stderr, "pinfer: %d tokens\n", n);
+    free(toks);
+    if (ch) pn_chat_free(ch);
+    pn_model_free(&m);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- info -- */
+
+/* Forty lines, and the first thing to run on a file that will not load. */
+static int cmd_info(int argc, char **argv) {
+    opts o = default_opts();
+    o.warm = 0;
+    parse_opts(argc, argv, &o);
+    pn_model m;
+    pn_model_load(&m, o.model);
+
+    printf("file       : %s\n", o.model);
+    printf("name       : %s\n", m.hdr.name);
+    printf("arch       : %s (this build has: %s)\n", m.hdr.arch, pn_arch_list());
+    printf("version    : %u\n", m.hdr.version);
+    printf("weights    : %s, %s\n", pn_type_name(m.hdr.weight_type),
+           src_name(m.hdr.quant_source));
+    printf("size       : %.1f MB total, %.1f MB of tensors\n",
+           m.map_size / 1e6, (m.map_size - m.hdr.data_off) / 1e6);
+    printf("digest     : ");
+    for (int i = 0; i < 32; i++) printf("%02x", m.hdr.digest[i]);
+    printf("\n");
+    printf("kv / token : %.1f KB at this geometry\n", pn_kv_bytes_per_token(&m) / 1024.0);
+
+    printf("\nparams (%u)\n", m.hdr.n_params);
+    for (uint32_t i = 0; i < m.hdr.n_params; i++) {
+        const pn_param *p = &m.params[i];
+        if (p->kind == PN_PARAM_F32)      printf("  %-24s %g\n", p->key, (double)p->v.f);
+        else if (p->kind == PN_PARAM_I32) printf("  %-24s %d\n", p->key, p->v.i);
+        else                              printf("  %-24s %u\n", p->key, p->v.u);
+    }
+
+    printf("\ntensors (%u)\n", m.hdr.n_tensors);
+    printf("  %-24s %-6s %-20s %12s\n", "name", "type", "shape", "bytes");
+    for (uint32_t i = 0; i < m.hdr.n_tensors; i++) {
+        const pn_tensor_desc *d = &m.descs[i];
+        char shape[32];
+        int at = snprintf(shape, sizeof shape, "%llu", (unsigned long long)d->dims[0]);
+        for (uint32_t j = 1; j < d->n_dims && at < (int)sizeof shape; j++)
+            at += snprintf(shape + at, sizeof shape - (size_t)at, " x %llu",
+                           (unsigned long long)d->dims[j]);
+        printf("  %-24s %-6s %-20s %12llu\n", d->name, pn_type_name(d->type), shape,
+               (unsigned long long)d->nbytes);
+    }
+
+    printf("\ntokenizer  : %u tokens, pretok %u, template %s\n",
+           pn_tok_vocab_size(m.tok), m.pretok_id, pn_chat_name(m.chat_id));
+    printf("bos        : %d\n", m.bos_id);
+    printf("stop       :");
+    for (uint32_t i = 0; i < m.n_eos; i++)
+        printf(" %d (%s)", m.eos[i], pn_tok_piece(m.tok, m.eos[i]));
+    printf("\n");
+
+    pn_model_free(&m);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- main -- */
+
+int main(int argc, char **argv) {
+    if (argc < 2) usage();
+    if (!strcmp(argv[1], "serve"))    return pn_serve_main(argc - 1, argv + 1);
+    if (!strcmp(argv[1], "bench"))    return cmd_bench(argc - 2, argv + 2);
+    if (!strcmp(argv[1], "ppl"))      return cmd_ppl(argc - 2, argv + 2);
+    if (!strcmp(argv[1], "logits"))   return cmd_logits(argc - 2, argv + 2);
+    if (!strcmp(argv[1], "tokenize")) return cmd_tokenize(argc - 2, argv + 2);
+    if (!strcmp(argv[1], "info"))     return cmd_info(argc - 2, argv + 2);
+    if (!strcmp(argv[1], "chat"))     return cmd_model(argc - 2, argv + 2, 1);
+    if (!strcmp(argv[1], "run"))      return cmd_model(argc - 2, argv + 2, 0);
+    if (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) usage();
+    return cmd_model(argc - 1, argv + 1, 0);
+}

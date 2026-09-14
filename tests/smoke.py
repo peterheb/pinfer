@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""End-to-end check that generation stops at the end of a turn.
+
+The failure this exists for is silent. A chat model ends its turn with a
+control token that never prints, and if the model file does not record that
+id, nothing errors: the model answers the question and then keeps going,
+writing a follow-up turn nobody asked for. Perplexity and throughput are
+unchanged; the only symptom is an answer that will not end.
+
+Two checks, and the second is the one that matters:
+
+  1. the model file records its stop tokens, and
+  2. asking a question whose answer is short produces a short answer.
+
+    tests/smoke.py models/minicpm5-1b.pnf
+    PINFER=./pinfer tests/smoke.py models/x.pnf
+"""
+import os
+import re
+import struct
+import subprocess
+import sys
+
+# prompt -> the most tokens a sane answer may take. Generous: the point is to
+# catch a model that does not stop at all, not to police verbosity.
+CASES = [
+    ("What is the capital of France?", 60),
+    ("What is the capital of Paris?", 160),
+    ("Name the largest planet in the solar system. One word.", 40),
+]
+
+
+def header_params(path):
+    """The tok.* params straight from the file, so a stale file is visible."""
+    with open(path, "rb") as f:
+        hdr = f.read(256)
+        magic, version = struct.unpack_from("<II", hdr, 0)
+        if magic != 0x01464E50:
+            sys.exit("%s: not a .pnf file" % path)
+        n_params, n_tensors = struct.unpack_from("<II", hdr, 104)
+        params_off, = struct.unpack_from("<Q", hdr, 112)
+        f.seek(params_off)
+        out = {}
+        for _ in range(n_params):
+            key, kind, raw = struct.unpack("<32sI4s", f.read(40))
+            key = key.split(b"\0", 1)[0].decode()
+            out[key] = struct.unpack("<I", raw)[0] if kind == 0 else \
+                       struct.unpack("<i", raw)[0] if kind == 1 else \
+                       struct.unpack("<f", raw)[0]
+    return out
+
+
+def run(pinfer, model, prompt):
+    """Returns (text, tokens generated)."""
+    p = subprocess.run([pinfer, model, prompt, "-n", "-1", "--no-warm", "--temp", "0"],
+                       capture_output=True, text=True, timeout=1800)
+    m = re.search(r"decode (\d+) tok", p.stderr)
+    return p.stdout.strip(), (int(m.group(1)) if m else -1)
+
+
+def main():
+    model = sys.argv[1] if len(sys.argv) > 1 else "models/minicpm5-1b.pnf"
+    pinfer = os.environ.get("PINFER", "./pinfer")
+    bad = 0
+
+    p = header_params(model)
+    n_eos = p.get("tok.n_eos", 0)
+    eos = [p.get("tok.eos%d" % i) for i in range(n_eos)]
+    print("model      : %s" % model)
+    print("stop tokens: bos=%s eos=%s" % (p.get("tok.bos"), eos))
+    if n_eos == 0:
+        print("FAIL  no stop tokens recorded")
+        bad += 1
+    print()
+
+    for prompt, limit in CASES:
+        text, n = run(pinfer, model, prompt)
+        excerpt = text.replace("\n", " ")[:60]
+        if n < 0:
+            print("FAIL  could not read a token count from: %s" % prompt)
+            bad += 1
+        elif n > limit:
+            print("FAIL  %-50s %4d tokens (limit %d)" % (repr(prompt)[:50], n, limit))
+            print("      %s..." % excerpt)
+            bad += 1
+        else:
+            print("ok    %-50s %4d tokens" % (repr(prompt)[:50], n))
+            print("      %s" % excerpt)
+
+    print()
+    print("PASS" if not bad else "FAIL: %d case(s)" % bad)
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

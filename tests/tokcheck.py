@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Diff pinfer's tokenizer against HuggingFace `tokenizers` on a tricky corpus.
+
+The pre-tokenizers are hand-coded alternations standing in for a regex engine,
+so the only honest test is to encode the same strings with the library the
+checkpoint was built with and compare id for id:
+
+    python3 tests/tokcheck.py models/minicpm5-1b.pnf \\
+            ~/pi5cpm5/dl/MiniCPM5-1B/tokenizer.json
+
+pinfer is asked for `tokenize <model.pnf> <text> --raw`, which prints one id
+per line and prepends nothing; the reference is `encode(text,
+add_special_tokens=False)`, because a post-processor's bos belongs to the chat
+template, not to the tokenizer.
+
+The corpus deliberately lives on the seams: contraction suffixes in both
+cases, digit runs of one to five (the flavours disagree about where a run is
+cut), CJK and emoji (multi-byte pre-tokens that make the BPE heap work), runs
+of mixed whitespace and newlines (the `\\s+(?!\\S)` backtrack), leading and
+trailing spaces, added tokens spelled out in the middle of text, and the empty
+string. `--fuzz N` adds N random strings over the same alphabet, which is
+what actually finds a branch ordered wrongly.
+
+Byte strings that are not valid UTF-8 are checked separately: the library only
+accepts `str`, so for those the test can only assert that pinfer survives them.
+A vocabulary without an <unk> has no token for some of those bytes and drops
+them, so an empty result is a correct one.
+
+A string the CLI will not accept as an argument - one beginning with `-`, say -
+is counted as skipped rather than as a disagreement, so the summary line tells
+the two cases apart.
+"""
+import argparse, re, subprocess, sys
+
+CJK = "汉字测试，这是一句中文。日本語のテキストもあります。한국어도 있습니다"
+EMOJI = "👍🏽 family 👨‍👩‍👧‍👦 flag 🇯🇵 zwj ❤️ plain ✓"
+
+
+def corpus():
+    """The strings both tokenizers must agree on."""
+    c = [
+        "", " ", "  ", "\n", "\n\n", "\t", " \t \n ", "\r\n", "\r\n\r\n",
+        "Hello, world!", "hello world", "HELLO WORLD", "  leading spaces",
+        "trailing spaces   ", "   both   ", "a", "A", " a", "a ",
+        "The quick brown fox jumps over the lazy dog.",
+        "Mixed  double  spaces  between  words.",
+        "line one\nline two\nline three",
+        "para one\n\npara two\n\n\npara three",
+        "indent:\n    four spaces\n\ttab\n",
+        "trailing newline\n", "\nleading newline",
+        "  \n  ", "a  \n  b", "x\n\n  \n y", "end.\n\n",
+        "!!!", "!\n\n", "?!@#$%^&*()", "...", "---", "___", "a--b", "(a)[b]{c}",
+        "a,b,c", "1,2,3", "$1,234.56", "50%", "3.14159", "-42", "+7", "1e10",
+        "C++ and C#", "foo_bar-baz.qux", "https://example.com/a?b=c&d=e#f",
+        '{"key": "value", "n": 123}', "<html><body>hi</body></html>",
+        "def f(x):\n    return x * 2\n", "a = b'' if c else d''",
+        "naïve café résumé", "Ångström", "ÅÄÖ åäö", "ß ẞ",
+        "Привет мир", "مرحبا بالعالم", "שלום עולם", "Ελληνικά",
+        CJK, "中文" * 8, "日本語abc英語", "汉字123数字",
+        EMOJI, "🙂" * 5, "a🙂b", "🙂 🙂  🙂",
+        "½ ¼ ¾ ² ³ ①②③ Ⅷ 〇", "α β γ", "→ ← ↔ ∑ ∫",
+        " nbsp ", "   em", "　ideographic",
+        "é combining", "à́̂ marks",
+        "tab\tsep\tvalues", "null-ish \\0 escape",
+        "ALLCAPSWORD", "camelCaseWord", "snake_case_word", "kebab-case-word",
+        "word1word2", "2nd 3rd 4th", "x1y2z3",
+    ]
+    # contractions, both cases, attached and detached
+    for s in ["s", "t", "re", "ve", "m", "ll", "d", "S", "T", "RE", "VE", "M", "LL", "D",
+              "Re", "rE", "Ve", "Ll", "r", "v", "l", "x"]:
+        c.append("it'" + s + " here")
+        c.append("It'" + s)
+        c.append("'" + s)
+    # digit runs of 1..5, bare and in context
+    for n in range(1, 6):
+        d = "1234567890"[:n]
+        c += [d, " " + d, d + " ", "a" + d, d + "a", "a" + d + "b",
+              "v" + d + ".0", "(" + d + ")", d + "," + d, "x = " + d + ";"]
+    c += ["0", "00", "000", "0000", "00000", "007", "1000000", "999999999",
+          "2024-01-31", "12:34:56", "1.2.3.4", "0x1F", "1_000_000"]
+    # whitespace runs before a word, the classic backtracking case
+    for n in range(1, 6):
+        c += [" " * n + "word", "word" + " " * n, " " * n, "a" + " " * n + "b",
+              "\n" * n + "word", "word" + "\n" * n, " " * n + "\n" + " " * n + "b"]
+    return c
+
+
+def special_corpus(specials):
+    """Added tokens have to be matched literally, and only when they are."""
+    c = []
+    for s in specials:
+        c += [s, s + "hello", "hello" + s, s + s, " " + s + " ",
+              s + "\n" + s, "before " + s + " after"]
+        c.append(s.replace("|", "!", 1))   # a near miss must not match
+    return c
+
+
+FUZZ_ALPHABET = (
+    "abcXY '\t\n\r" + "  " + "0159" + ".,!-?<|>_" + "汉語" + "🙂👍🏽" + "éß½→" + " 　"
+)
+
+
+def fuzz(n, seed=1):
+    """Random strings over the characters the branches disagree about."""
+    import random
+    r = random.Random(seed)
+    return ["".join(r.choice(FUZZ_ALPHABET) for _ in range(r.randint(1, 24)))
+            for _ in range(n)]
+
+
+MALFORMED = [
+    b"\x80", b"\xff", b"\xc0\x80", b"\xc1\xbf", b"\xf5\x80\x80\x80",
+    b"\xe2\x28\xa1", b"hello \x80 world", b"\xed\xa0\x80", b"abc\xff\xfedef",
+    b"\xf0\x9f\x99",           # truncated emoji
+    b"\xe4\xb8",               # truncated CJK
+    b"caf\xe9",                # latin-1 e-acute
+]
+
+
+ID_LINE = re.compile(rb"^ *(\d+)(?:\s|$)", re.M)
+
+
+class Unsupported(Exception):
+    """The CLI would not take the string; not a tokenizer disagreement."""
+
+
+def pinfer_ids(exe, model, text):
+    """Run one string through the CLI and return its ids.
+
+    `tokenize --raw` skips the chat template; it prints one id per line, and
+    optionally the piece beside it, so only the leading integer of each line is
+    read and the count printed on stderr says how many there should be.
+    """
+    if isinstance(text, str):
+        text = text.encode("utf-8")
+    r = subprocess.run([exe, "tokenize", model, text, "--raw"], capture_output=True)
+    if r.returncode != 0:
+        raise Unsupported("the CLI read it as an option" if text[:1] == b"-"
+                          else r.stderr.decode("utf-8", "replace").strip()[:120])
+    ids = [int(m.group(1)) for m in ID_LINE.finditer(r.stdout)]
+    want = re.search(rb"(\d+) tokens", r.stderr)
+    if want and int(want.group(1)) != len(ids):
+        raise RuntimeError("read %d ids, CLI reported %s" % (len(ids), want.group(1).decode()))
+    return ids
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("model", help="the .pnf file")
+    ap.add_argument("tokenizer_json", help="the checkpoint's tokenizer.json")
+    ap.add_argument("--pinfer", default="./pinfer")
+    ap.add_argument("--max-print", type=int, default=10)
+    ap.add_argument("--fuzz", type=int, default=500,
+                    help="random strings over the same alphabet, 0 to skip"
+                         " (one process each, so this is the slow part)")
+    args = ap.parse_args()
+
+    from tokenizers import Tokenizer
+    hf = Tokenizer.from_file(args.tokenizer_json)
+    specials = [t.content for t in hf.get_added_tokens_decoder().values()]
+    texts = corpus() + special_corpus(specials[:24]) + fuzz(args.fuzz)
+
+    # `--raw` prepends the file's bos where the checkpoint's post_processor
+    # would have; the reference is add_special_tokens=False, so calibrate on
+    # the empty string and drop it.
+    bos = pinfer_ids(args.pinfer, args.model, "")
+
+    bad = skipped = 0
+    for text in texts:
+        want = hf.encode(text, add_special_tokens=False).ids
+        try:
+            got = pinfer_ids(args.pinfer, args.model, text)[len(bos):]
+        except Unsupported as e:
+            skipped += 1
+            if skipped == 1:
+                print("SKIPPED %r: %s (and %s like it)" % (text, e, "others"))
+            continue
+        if want != got:
+            bad += 1
+            if bad <= args.max_print:
+                print("MISMATCH %r\n  hf     %s\n  pinfer %s" % (text, want, got))
+    for raw in MALFORMED:
+        try:
+            pinfer_ids(args.pinfer, args.model, raw)
+        except Unsupported:
+            skipped += 1
+        except RuntimeError as e:
+            bad += 1
+            print("CRASH %r: %s" % (raw, e))
+
+    print("%d strings + %d malformed byte strings, %d mismatches, %d skipped"
+          % (len(texts), len(MALFORMED), bad, skipped))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

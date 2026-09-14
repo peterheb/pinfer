@@ -1,0 +1,209 @@
+/* The reference backend: every kernel in plain scalar C.
+ *
+ * This is the definition of correct. It builds with any C11 compiler on any
+ * POSIX host - x86-64, aarch64, riscv64, macOS, WSL - reads the same files and
+ * answers the same questions as a tuned backend, about fifty times slower.
+ * That is fine, because it is not the thing being measured: conversion bugs,
+ * template bugs, RoPE conventions, tensor layouts and the sampler are all
+ * machine independent, and the kernels are the part that has a numeric
+ * reference to be checked against.
+ *
+ * The int8 path is written with integer arithmetic on purpose. Every other
+ * backend has to produce the same per-block integer sums, and "the same" is
+ * only a meaningful claim if there is one place that says what the integers
+ * are. tests/kcheck.c holds the rest to fp32 rounding, because the order in
+ * which blocks are added up is a backend's own business.
+ */
+#include "pnf.h"
+#include "kernels.h"
+
+#include <string.h>
+
+/* -------------------------------------------------------------- fp16 --- */
+
+float    pn_k_f16_to_f32(uint16_t h) { return pn_f16_to_f32_portable(h); }
+uint16_t pn_k_f32_to_f16(float f)    { return pn_f32_to_f16_portable(f); }
+
+void pn_k_store_f16(uint16_t *dst, const float *src, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) dst[i] = pn_f32_to_f16_portable(src[i]);
+}
+
+/* Nothing here masks nibbles inside the dot product, so the activations are
+ * wanted in their natural order. */
+int pn_k_act_deinterleave(uint32_t type, uint32_t T) { (void)type; (void)T; return 0; }
+
+/* This backend keeps no panels, so it wants no scratch. */
+size_t pn_k_scratch_bytes(uint32_t widest_cols) { (void)widest_cols; return 0; }
+
+/* Memory policy is a property of a machine, and this backend has none: it is
+ * the one that runs everywhere, so it makes no claim about how many readers
+ * the DRAM wants. */
+int pn_k_gemv_threads(int n_pool) { return n_pool; }
+
+/* -------------------------------------------------- activation quant --- */
+
+/* Symmetric int8, one scale per 32 values. The rounding is nearest with ties
+ * away from zero, which is what the ARM vcvta instruction does, so a tuned
+ * backend and this one agree on the integers rather than merely on the floats
+ * they come out as. */
+void pn_k_quantize_row_i8(const float *x, int8_t *q, float *d, float *sum,
+                          uint32_t n, int deinterleave) {
+    uint32_t nb = n / PN_QK;
+    for (uint32_t b = 0; b < nb; b++) {
+        const float *xb = x + (size_t)b * PN_QK;
+        float amax = 0;
+        for (int k = 0; k < PN_QK; k++) {
+            float a = xb[k] < 0 ? -xb[k] : xb[k];
+            if (a > amax) amax = a;
+        }
+        float dd = amax / 127.0f;
+        float id = dd != 0.0f ? 1.0f / dd : 0.0f;
+        int32_t qsum = 0;
+        int8_t *qb = q + (size_t)b * PN_QK;
+        for (int k = 0; k < PN_QK; k++) {
+            float v = xb[k] * id;
+            int32_t r = (int32_t)(v + (v >= 0 ? 0.5f : -0.5f));
+            if (r >  127) r =  127;
+            if (r < -127) r = -127;
+            /* [even lanes][odd lanes] is what a kernel that masks a packed
+             * nibble byte straight into the dot product wants; this backend
+             * never asks for it, but the layout is defined here. */
+            qb[deinterleave ? ((k & 1) * 16 + (k >> 1)) : k] = (int8_t)r;
+            qsum += r;
+        }
+        d[b] = dd;
+        sum[b] = dd * (float)qsum;
+    }
+}
+
+/* ---------------------------------------------------------- dequant --- */
+
+void pn_k_dequant_row(float *out, const void *row, uint32_t type, uint32_t n) {
+    switch (type) {
+    case PN_F32:
+        memcpy(out, row, (size_t)n * 4);
+        return;
+    case PN_Q8_0: {
+        uint32_t nb = pn_nblocks(n);
+        const uint16_t *d = row;
+        const int8_t *q = (const int8_t *)row + pn_q8_qoff(n);
+        for (uint32_t b = 0; b < nb; b++) {
+            float dd = pn_f16_to_f32_portable(d[b]);
+            for (uint32_t k = 0; k < PN_QK; k++)
+                out[b * PN_QK + k] = (float)q[b * PN_QK + k] * dd;
+        }
+        return;
+    }
+    case PN_Q4_1: {
+        uint32_t nb = pn_nblocks(n);
+        const uint16_t *d = row, *m = d + nb;
+        const uint8_t *q = (const uint8_t *)row + pn_q4_qoff(n);
+        for (uint32_t b = 0; b < nb; b++) {
+            float dd = pn_f16_to_f32_portable(d[b]), mm = pn_f16_to_f32_portable(m[b]);
+            for (uint32_t k = 0; k < PN_QK; k++) {
+                /* a byte holds weights 2i and 2i+1, low nibble first */
+                uint8_t byte = q[b * (PN_QK / 2) + (k >> 1)];
+                uint32_t nib = (k & 1) ? (byte >> 4) : (byte & 15);
+                out[b * PN_QK + k] = (float)nib * dd + mm;
+            }
+        }
+        return;
+    }
+    default:
+        memset(out, 0, (size_t)n * 4);
+        return;
+    }
+}
+
+/* ------------------------------------------------------------- gemm --- */
+
+/*
+ * Both operands are block-quantised with a per-32 scale, so one block of a
+ * dot product is
+ *      w[i] = wq[i]*wd + wm        x[i] = xq[i]*xd
+ *      dot  = wd*xd*SUM(wq*xq) + wm*SUM(x)
+ * where the first sum is integer and the second is the quantiser's stored
+ * per-block sum of dequantised activations. q8_0 has no wm and drops the
+ * second term.
+ */
+void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
+                  const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
+                  const pn_act8 *a, void *scratch) {
+    (void)scratch;
+    const uint32_t nb = cols / PN_QK;
+    const int q4 = (type == PN_Q4_1);
+    for (uint32_t r = r0; r < r1; r++) {
+        const char *row = (const char *)w + (size_t)r * row_bytes;
+        const uint16_t *wd = (const uint16_t *)row;
+        const uint16_t *wm = q4 ? wd + nb : NULL;
+        const uint8_t *wq = (const uint8_t *)row + (q4 ? pn_q4_qoff(cols)
+                                                       : pn_q8_qoff(cols));
+        for (uint32_t t = 0; t < a->T; t++) {
+            const int8_t *xq = a->q + (size_t)t * a->q_stride;
+            const float  *xd = a->d + (size_t)t * a->b_stride;
+            const float  *xs = a->s + (size_t)t * a->b_stride;
+            float acc = 0;
+            for (uint32_t b = 0; b < nb; b++) {
+                int32_t isum = 0;
+                if (q4) {
+                    const uint8_t *qb = wq + (size_t)b * (PN_QK / 2);
+                    const int8_t *xb = xq + (size_t)b * PN_QK;
+                    for (int k = 0; k < PN_QK / 2; k++) {
+                        isum += (int32_t)(qb[k] & 15)  * (int32_t)xb[2 * k];
+                        isum += (int32_t)(qb[k] >> 4)  * (int32_t)xb[2 * k + 1];
+                    }
+                } else {
+                    const int8_t *qb = (const int8_t *)wq + (size_t)b * PN_QK;
+                    const int8_t *xb = xq + (size_t)b * PN_QK;
+                    for (int k = 0; k < PN_QK; k++)
+                        isum += (int32_t)qb[k] * (int32_t)xb[k];
+                }
+                acc += (float)(pn_f16_to_f32_portable(wd[b]) * xd[b]) * (float)isum;
+                if (q4) acc += pn_f16_to_f32_portable(wm[b]) * xs[b];
+            }
+            out[(size_t)t * out_stride + r] = acc;
+        }
+    }
+}
+
+/* The f32 path: the few full-width matrices, and the PN_NO_I8 fallback that
+ * the int8 path is measured against. The accumulator is double so that this
+ * is the more accurate of the two and a disagreement can be read in one
+ * direction. */
+void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
+                   const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
+                   const float *x, uint32_t x_stride, uint32_t T, float *wrow) {
+    for (uint32_t r = r0; r < r1; r++) {
+        const void *row = (const char *)w + (size_t)r * row_bytes;
+        const float *wf;
+        if (type == PN_F32) wf = (const float *)row;
+        else { pn_k_dequant_row(wrow, row, type, cols); wf = wrow; }
+        for (uint32_t t = 0; t < T; t++) {
+            const float *xt = x + (size_t)t * x_stride;
+            double acc = 0;
+            for (uint32_t k = 0; k < cols; k++) acc += (double)wf[k] * (double)xt[k];
+            out[(size_t)t * out_stride + r] = (float)acc;
+        }
+    }
+}
+
+/* --------------------------------------------------------- attention --- */
+
+void pn_k_attn_scores(float *out, const float *q, uint32_t qs, uint32_t G,
+                      const uint16_t *k, uint32_t n) {
+    for (uint32_t g = 0; g < G; g++) {
+        const float *qg = q + (size_t)g * qs;
+        float acc = 0;
+        for (uint32_t i = 0; i < n; i++) acc += qg[i] * pn_f16_to_f32_portable(k[i]);
+        out[g] = acc;
+    }
+}
+
+void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
+                     const uint16_t *v, uint32_t n) {
+    for (uint32_t g = 0; g < G; g++) {
+        float *og = o + (size_t)g * os;
+        float wg = w[g];
+        for (uint32_t i = 0; i < n; i++) og[i] += wg * pn_f16_to_f32_portable(v[i]);
+    }
+}

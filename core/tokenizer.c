@@ -1,0 +1,605 @@
+/* Byte-level BPE.
+ *
+ * The converter already inverted the GPT-2 byte-level alphabet and resolved
+ * every merge rule into a (left_id, right_id) -> merged_id triple, so nothing
+ * here touches a unicode round trip or hashes a string in the merge loop.
+ * What remains is three things: carve out the added/special tokens, which are
+ * matched literally and never take part in BPE; reproduce the checkpoint's
+ * pre-tokenizer, a short Sequence of splits whose only interesting member is
+ * one large alternation, hand-coded against the generated category table in
+ * core/unicode.h because a regex engine is a dependency and this is four
+ * predicates; and run BPE inside each pre-token with a heap, so a long CJK run
+ * does not degrade into a quadratic merge scan.
+ *
+ * Four pre-tokenizer flavours are recorded in the file (tok.pretok):
+ *
+ *   PN_PRETOK_LLAMA3  Split(\p{N}{1,3}) -> the llama-3 alternation
+ *   PN_PRETOK_LFM2    the same alternation alone, with \p{N}{1,3} inside it
+ *   PN_PRETOK_SPARK   Split(\p{N}{1,3}) -> Split(CJK) -> an alternation over
+ *                     P/S rather than "everything else" -> Digits(individual)
+ *   PN_PRETOK_GPT2    Digits(individual) -> the original GPT-2 alternation
+ *
+ * The trailing ByteLevel(use_regex=false) stage every one of these files ends
+ * with only performs the byte mapping the converter already undid: a no-op.
+ *
+ * LFM2's alternation is the llama-3 one with `\p{N}+` replaced by
+ * `\p{N}{1,3}` and the leading digit Split dropped, which looks like the same
+ * tokenizer written two ways and is not. A Split ends a piece, and the
+ * lookahead in `\s+(?!\S)` reads the end of a piece as the end of the input,
+ * so cutting the digits out first changes what the whitespace before them
+ * does: "  1" is ["  ", "1"] under llama-3 and [" ", " ", "1"] under LFM2.
+ * They are separate flavours because they are separate tokenizers.
+ *
+ * Every alternation follows leftmost-first (Perl/onig) semantics, matching
+ * the `tokenizers` crate, not POSIX leftmost-longest. That is what makes
+ * `\s+` give back all but the last space of a run before a word: the negative
+ * lookahead forces one character of backtracking.
+ */
+#include "pinfer.h"
+#include "tokdata.h"
+#include "unicode.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+struct pn_tokenizer {
+    const pn_tok_hdr *h;
+    const uint32_t   *offs;
+    const uint8_t    *flags;
+    const pn_merge   *merges;
+    const uint32_t   *added;
+    const uint8_t    *pool;
+    uint32_t          pretok;
+
+    int32_t byte_id[256];
+
+    /* (a,b) -> rank, open addressing */
+    uint64_t *mk;      /* key = (a<<32)|b, 0 = empty (id 0 is a special token
+                          that never appears as a merge left operand) */
+    uint32_t *mv;      /* rank */
+    uint32_t  mcap;
+
+    /* first-byte bucket index over added tokens, longest-first within bucket */
+    int32_t   added_head[256];
+    int32_t  *added_next;
+
+    char piece[512];   /* pn_tok_piece's terminated copy */
+};
+
+static inline const uint8_t *tok_bytes(pn_tokenizer *t, uint32_t id, uint32_t *len) {
+    *len = t->offs[id + 1] - t->offs[id];
+    return t->pool + t->offs[id];
+}
+
+static void mk_put(pn_tokenizer *t, uint64_t key, uint32_t rank) {
+    uint64_t h = key * 0x9E3779B97F4A7C15ull;
+    uint32_t i = (uint32_t)((h >> 32) & (t->mcap - 1));
+    while (t->mk[i]) {
+        if (t->mk[i] == key) return;   /* keep the best (first) rank */
+        i = (i + 1) & (t->mcap - 1);
+    }
+    t->mk[i] = key; t->mv[i] = rank;
+}
+
+static int mk_get(pn_tokenizer *t, uint32_t a, uint32_t b, uint32_t *rank) {
+    uint64_t key = ((uint64_t)a << 32) | b;
+    uint64_t h = key * 0x9E3779B97F4A7C15ull;
+    uint32_t i = (uint32_t)((h >> 32) & (t->mcap - 1));
+    while (t->mk[i]) {
+        if (t->mk[i] == key) { *rank = t->mv[i]; return 1; }
+        i = (i + 1) & (t->mcap - 1);
+    }
+    return 0;
+}
+
+pn_tokenizer *pn_tok_load(const void *blob, size_t size, uint32_t pretok_id) {
+    const pn_tok_hdr *h = blob;
+    if (size < sizeof *h || h->magic != PN_TOK_MAGIC) pn_die("bad tokenizer blob");
+    if (pretok_id >= PN_PRETOK_COUNT) pn_die("unknown pre-tokenizer flavour %u", pretok_id);
+    pn_tokenizer *t = pn_alloc(sizeof *t);
+    t->h      = h;
+    t->pretok = pretok_id;
+    t->offs   = (const uint32_t *)((const char *)blob + h->off_offsets);
+    t->flags  = (const uint8_t  *)((const char *)blob + h->off_flags);
+    t->merges = (const pn_merge *)((const char *)blob + h->off_merges);
+    t->added  = (const uint32_t *)((const char *)blob + h->off_added);
+    t->pool   = (const uint8_t  *)((const char *)blob + h->off_strings);
+
+    for (int i = 0; i < 256; i++) { t->byte_id[i] = -1; t->added_head[i] = -1; }
+    for (uint32_t id = 0; id < h->n_vocab; id++) {
+        if (t->flags[id] & PN_TF_ADDED) continue;
+        uint32_t n; const uint8_t *b = tok_bytes(t, id, &n);
+        if (n == 1 && t->byte_id[b[0]] < 0) t->byte_id[b[0]] = (int32_t)id;
+    }
+    /* Not every vocabulary covers all 256 bytes: SmolLM2 drops 21 of them
+     * (six unused C0 controls and the byte values that cannot begin a
+     * well-formed UTF-8 sequence). A vocabulary with an <unk> spends it on
+     * those; one without simply has no token for the byte, and the reference
+     * implementation drops it, leaving the bytes on either side adjacent and
+     * free to merge. byte_id = -1 is that drop. */
+    {
+        int32_t unk = -1;
+        for (uint32_t id = 0; id < h->n_vocab; id++) {
+            uint32_t n; const uint8_t *b = tok_bytes(t, id, &n);
+            if (n == 5 && !memcmp(b, "<unk>", 5)) { unk = (int32_t)id; break; }
+        }
+        if (unk >= 0)
+            for (int i = 0; i < 256; i++)
+                if (t->byte_id[i] < 0) t->byte_id[i] = unk;
+    }
+
+    t->mcap = 1;
+    while (t->mcap < h->n_merges * 2) t->mcap <<= 1;
+    t->mk = pn_alloc((size_t)t->mcap * 8);
+    t->mv = pn_alloc((size_t)t->mcap * 4);
+    for (uint32_t r = 0; r < h->n_merges; r++)
+        mk_put(t, ((uint64_t)t->merges[r].a << 32) | t->merges[r].b, r);
+
+    /* added tokens arrive sorted longest-first; preserve that per bucket */
+    t->added_next = pn_alloc((size_t)(h->n_added ? h->n_added : 1) * sizeof(int32_t));
+    for (int32_t i = (int32_t)h->n_added - 1; i >= 0; i--) {
+        uint32_t n; const uint8_t *b = tok_bytes(t, t->added[i], &n);
+        if (!n) { t->added_next[i] = -1; continue; }
+        t->added_next[i] = t->added_head[b[0]];
+        t->added_head[b[0]] = i;
+    }
+    return t;
+}
+
+void pn_tok_free(pn_tokenizer *t) {
+    if (!t) return;
+    free(t->mk); free(t->mv); free(t->added_next); free(t);
+}
+
+uint32_t pn_tok_vocab_size(pn_tokenizer *t) { return t->h->n_vocab; }
+
+/* ------------------------------------------------------------- utf-8 ---- */
+
+static inline int u8len(unsigned char c) {
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+/* Decodes one codepoint. A truncated sequence at the end of the buffer would
+ * read past it, so the caller's length is honoured by clamping the form. */
+static inline uint32_t u8cp(const char *s, int n, int *len) {
+    const unsigned char *u = (const unsigned char *)s;
+    int k = u8len(u[0]);
+    if (k > n) k = 1;
+    *len = k;
+    switch (k) {
+    case 1: return u[0];
+    case 2: return ((uint32_t)(u[0] & 0x1F) << 6) | (u[1] & 0x3F);
+    case 3: return ((uint32_t)(u[0] & 0x0F) << 12) | ((uint32_t)(u[1] & 0x3F) << 6) | (u[2] & 0x3F);
+    default: return ((uint32_t)(u[0] & 0x07) << 18) | ((uint32_t)(u[1] & 0x3F) << 12) |
+                    ((uint32_t)(u[2] & 0x3F) << 6) | (u[3] & 0x3F);
+    }
+}
+
+/* ------------------------------------------------------ pre-tokenizer --- */
+
+typedef int (*cp_pred)(uint32_t);
+
+static int p_letter(uint32_t c) { return pnu_class(c) == PNU_L; }
+static int p_num(uint32_t c)    { return pnu_class(c) == PNU_N; }
+static int p_space(uint32_t c)  { return pnu_is_space(c); }
+static int p_cjk(uint32_t c)    { return pnu_is_cjk(c); }
+/* [^\s\p{L}\p{N}] — one character that is none of those */
+static int p_other(uint32_t c)  { return !p_space(c) && !p_letter(c) && !p_num(c); }
+static int p_lm(uint32_t c)     { uint8_t k = pnu_class(c); return k == PNU_L || k == PNU_M; }
+static int p_ps(uint32_t c)     { uint8_t k = pnu_class(c); return k == PNU_P || k == PNU_S; }
+static int p_alpha(uint32_t c)  { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
+/* the leading ASCII punctuation class of the Spark alternation's first branch */
+static int p_ascii_punct(uint32_t c) {
+    return c && c <= 0x7E && strchr("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~", (int)c) != NULL;
+}
+
+/* Length in bytes of the run of codepoints satisfying `p`, at most `maxn` of
+ * them (0 = unbounded). This is every X+ and X{1,k} in every branch below. */
+static int run_n(const char *s, int n, cp_pred p, int maxn) {
+    int i = 0, k = 0, l;
+    while (i < n && (!maxn || k < maxn)) {
+        if (!p(u8cp(s + i, n - i, &l))) break;
+        i += l; k++;
+    }
+    return i;
+}
+
+/* apostrophe then one of s t re ve m ll d; `ci` folds case as (?i:) does.
+ * Order matters — it is alternation, so 're is tried before 'm and a bare
+ * 'r never matches. */
+static int contraction_len(const char *s, int n, int ci) {
+    if (n < 2 || s[0] != '\'') return 0;
+    unsigned char c = (unsigned char)s[1], l = c;
+    if (ci && c >= 'A' && c <= 'Z') l = (unsigned char)(c + 32);
+    if (l == 's' || l == 't' || l == 'm' || l == 'd') return 2;
+    if (n >= 3) {
+        unsigned char c2 = (unsigned char)s[2], l2 = c2;
+        if (ci && c2 >= 'A' && c2 <= 'Z') l2 = (unsigned char)(c2 + 32);
+        if ((l == 'r' && l2 == 'e') || (l == 'v' && l2 == 'e') || (l == 'l' && l2 == 'l'))
+            return 3;
+    }
+    return 0;
+}
+
+/* `\s+(?!\S)` then `\s+`: the greedy run gives back its last character when a
+ * non-space follows, so the word after it keeps the space in front of it. */
+static int space_tail(const char *s, int n) {
+    int p = 0, l, last = 0;
+    while (p < n) {
+        if (!p_space(u8cp(s + p, n - p, &l))) break;
+        last = p; p += l;
+    }
+    if (!p) return 0;
+    if (p == n) return p;       /* the run reaches the end of the piece */
+    return last > 0 ? last : p; /* drop the final whitespace character */
+}
+
+enum { ALT_LLAMA3, ALT_LFM2, ALT_SPARK, ALT_GPT2 };
+
+/* (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+|
+ *  ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+ * `num_max` is 0 for llama-3 (a preceding Split has already cut the digit
+ * runs into threes) and 3 for LFM2 (which does the cutting here). */
+static int alt_llama3(const char *s, int n, int num_max) {
+    int l; uint32_t cp = u8cp(s, n, &l);
+
+    { int m = contraction_len(s, n, 1); if (m) return m; }
+
+    /* [^\r\n\p{L}\p{N}]? \p{L}+ — the optional character is greedy, so
+     * " hello" is one piece, but it backtracks when no letter follows. */
+    if (cp != '\r' && cp != '\n' && !p_letter(cp) && !p_num(cp)) {
+        int p = l + run_n(s + l, n - l, p_letter, 0);
+        if (p > l) return p;
+    }
+    { int p = run_n(s, n, p_letter, 0); if (p) return p; }
+
+    { int p = run_n(s, n, p_num, num_max); if (p) return p; }
+
+    /* ' '? [^\s\p{L}\p{N}]+ [\r\n]* — the trailing newline run is what keeps
+     * "!\n\n" in one piece. */
+    for (int opt = (cp == ' '); opt >= 0; opt--) {
+        int st = opt ? l : 0;
+        int p = st + run_n(s + st, n - st, p_other, 0);
+        if (p > st) {
+            while (p < n && (s[p] == '\r' || s[p] == '\n')) p++;
+            return p;
+        }
+    }
+
+    /* \s* [\r\n]+ — backtracking gives characters back until a CR/LF can
+     * start the second half, so the match ends at the *last* CR/LF in the
+     * run: "  \n  " matches "  \n" and leaves the trailing blanks behind. */
+    if (p_space(cp)) {
+        int p = 0, last_crlf = -1;
+        while (p < n) {
+            uint32_t c2 = u8cp(s + p, n - p, &l);
+            if (!p_space(c2)) break;
+            if (c2 == '\r' || c2 == '\n') last_crlf = p;
+            p += l;
+        }
+        if (last_crlf >= 0) {
+            int q = last_crlf;
+            while (q < n && (s[q] == '\r' || s[q] == '\n')) q++;
+            return q;
+        }
+    }
+    return space_tail(s, n);
+}
+
+/* [[:punct:]][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+|
+ * [\r\n]|\s+(?!\S)|\s+ */
+static int alt_spark(const char *s, int n) {
+    int l; uint32_t cp = u8cp(s, n, &l);
+
+    if (p_ascii_punct(cp)) {
+        int p = l + run_n(s + l, n - l, p_alpha, 0);
+        if (p > l) return p;
+    }
+
+    /* the optional class excludes CR/LF, L, P and S — marks and digits qualify */
+    for (int opt = 1; opt >= 0; opt--) {
+        int st = 0;
+        if (opt) {
+            uint8_t k = pnu_class(cp);
+            if (cp == '\r' || cp == '\n' || k == PNU_L || k == PNU_P || k == PNU_S) continue;
+            st = l;
+        }
+        int p = st + run_n(s + st, n - st, p_lm, 0);
+        if (p > st) return p;
+    }
+
+    for (int opt = (cp == ' '); opt >= 0; opt--) {
+        int st = opt ? l : 0;
+        int p = st + run_n(s + st, n - st, p_ps, 0);
+        if (p > st) return p;
+    }
+
+    if (cp == '\r' || cp == '\n') return l;
+    return space_tail(s, n);
+}
+
+/* 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+ * — the original, case-sensitive, with no CR/LF branches at all. */
+static int alt_gpt2(const char *s, int n) {
+    static const cp_pred cls[3] = { p_letter, p_num, p_other };
+    int l; uint32_t cp = u8cp(s, n, &l);
+
+    { int m = contraction_len(s, n, 0); if (m) return m; }
+
+    for (int b = 0; b < 3; b++)
+        for (int opt = (cp == ' '); opt >= 0; opt--) {
+            int st = opt ? l : 0;
+            int p = st + run_n(s + st, n - st, cls[b], 0);
+            if (p > st) return p;
+        }
+
+    return space_tail(s, n);
+}
+
+static int alt_match(const char *s, int n, int mode) {
+    switch (mode) {
+    case ALT_LLAMA3: return alt_llama3(s, n, 0);
+    case ALT_LFM2:   return alt_llama3(s, n, 3);
+    case ALT_SPARK:  return alt_spark(s, n);
+    default:         return alt_gpt2(s, n);
+    }
+}
+
+/* ----------------------------------------------------------- BPE core --- */
+
+typedef struct { int32_t prev, next; uint32_t id; } sym;
+typedef struct { uint32_t rank, a, b; int32_t left, right; } cand;
+
+/* Ties on rank are broken by position, leftmost first — the `tokenizers`
+ * crate orders its merge heap by (rank, pos) and the result differs on
+ * repetitive input if you don't. */
+static inline int cand_lt(const cand *x, const cand *y) {
+    return x->rank != y->rank ? x->rank < y->rank : x->left < y->left;
+}
+
+typedef struct {
+    pn_tokenizer *t;
+    int32_t *out;
+    int      n, max;
+    sym     *syms;  int sym_cap;      /* scratch, grown as needed */
+    cand    *heap;  int heap_n, heap_cap;
+} enc_state;
+
+typedef void (*stage_fn)(enc_state *e, const char *s, int n);
+
+static void heap_push(enc_state *e, cand c) {
+    if (e->heap_n == e->heap_cap) {
+        e->heap_cap = e->heap_cap ? e->heap_cap * 2 : 256;
+        e->heap = realloc(e->heap, (size_t)e->heap_cap * sizeof(cand));
+    }
+    int i = e->heap_n++;
+    e->heap[i] = c;
+    while (i > 0) {
+        int p = (i - 1) / 2;
+        if (!cand_lt(&e->heap[i], &e->heap[p])) break;
+        cand tmp = e->heap[p]; e->heap[p] = e->heap[i]; e->heap[i] = tmp;
+        i = p;
+    }
+}
+
+static cand heap_pop(enc_state *e) {
+    cand top = e->heap[0];
+    e->heap[0] = e->heap[--e->heap_n];
+    int i = 0;
+    for (;;) {
+        int l = 2 * i + 1, r = l + 1, m = i;
+        if (l < e->heap_n && cand_lt(&e->heap[l], &e->heap[m])) m = l;
+        if (r < e->heap_n && cand_lt(&e->heap[r], &e->heap[m])) m = r;
+        if (m == i) break;
+        cand tmp = e->heap[m]; e->heap[m] = e->heap[i]; e->heap[i] = tmp;
+        i = m;
+    }
+    return top;
+}
+
+static void try_pair(enc_state *e, int32_t l, int32_t r) {
+    if (l < 0 || r < 0) return;
+    uint32_t rank;
+    if (!mk_get(e->t, e->syms[l].id, e->syms[r].id, &rank)) return;
+    cand c = { rank, e->syms[l].id, e->syms[r].id, l, r };
+    heap_push(e, c);
+}
+
+/* The last stage of every flavour: BPE over one pre-token's bytes. */
+static void bpe(enc_state *e, const char *s, int n) {
+    if (n <= 0) return;
+
+    if (n + 1 > e->sym_cap) {
+        e->sym_cap = n + 1;
+        e->syms = realloc(e->syms, (size_t)e->sym_cap * sizeof(sym));
+    }
+    int ns = 0;
+    for (int i = 0; i < n; i++) {
+        int32_t id = e->t->byte_id[(unsigned char)s[i]];
+        if (id < 0) continue;                 /* no token for this byte */
+        e->syms[ns].id = (uint32_t)id;
+        e->syms[ns].prev = ns - 1;
+        e->syms[ns].next = ns + 1;
+        ns++;
+    }
+    if (!ns) return;
+    e->syms[ns - 1].next = -1;
+    n = ns;
+    e->heap_n = 0;
+    for (int i = 0; i + 1 < n; i++) try_pair(e, i, i + 1);
+
+    while (e->heap_n) {
+        cand c = heap_pop(e);
+        /* stale? */
+        if (e->syms[c.left].id != c.a) continue;
+        if (e->syms[c.left].next != c.right) continue;
+        if (e->syms[c.right].id != c.b) continue;
+
+        uint32_t rank;
+        if (!mk_get(e->t, c.a, c.b, &rank)) continue;
+        e->syms[c.left].id = e->t->merges[rank].ab;
+
+        int32_t rr = e->syms[c.right].next;
+        e->syms[c.left].next = rr;
+        if (rr >= 0) e->syms[rr].prev = c.left;
+        e->syms[c.right].id = 0xFFFFFFFFu;   /* dead */
+
+        try_pair(e, e->syms[c.left].prev, c.left);
+        try_pair(e, c.left, rr);
+    }
+
+    for (int32_t i = 0; i >= 0 && i < n; i = e->syms[i].next) {
+        if (e->n < e->max) e->out[e->n] = (int32_t)e->syms[i].id;
+        e->n++;
+    }
+}
+
+/* ------------------------------------------------------- stage plumbing -- */
+
+/* A Split with Isolated behaviour: runs of at most `maxn` codepoints matching
+ * `p` come out as their own pieces and the text between them is passed on
+ * whole. maxn = 1 is Digits(individual_digits), 3 is Split(\p{N}{1,3}),
+ * 0 is the unbounded CJK split. */
+static void split_runs(enc_state *e, const char *s, int n, cp_pred p, int maxn,
+                       stage_fn next) {
+    int i = 0, gap = 0;
+    while (i < n) {
+        int l;
+        if (p(u8cp(s + i, n - i, &l))) {
+            int st = i;
+            i += run_n(s + i, n - i, p, maxn);
+            if (st > gap) next(e, s + gap, st - gap);
+            next(e, s + st, i - st);
+            gap = i;
+        } else i += l;
+    }
+    if (n > gap) next(e, s + gap, n - gap);
+}
+
+/* A Split on one of the alternations, also Isolated. Anything the alternation
+ * cannot match is accumulated and passed on as one piece. */
+static void split_alt(enc_state *e, const char *s, int n, int mode, stage_fn next) {
+    int i = 0, gap = 0;
+    while (i < n) {
+        int m = alt_match(s + i, n - i, mode);
+        if (m > 0) {
+            if (i > gap) next(e, s + gap, i - gap);
+            next(e, s + i, m);
+            i += m; gap = i;
+        } else { int l; u8cp(s + i, n - i, &l); i += l; }
+    }
+    if (n > gap) next(e, s + gap, n - gap);
+}
+
+/* The four pipelines, written out rather than built from a table: each stage
+ * names the one that follows it, and the chain ends at bpe(). */
+static void st_l3_alt(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_LLAMA3, bpe); }
+static void pre_llama3(enc_state *e, const char *s, int n) { split_runs(e, s, n, p_num, 3, st_l3_alt); }
+
+static void pre_lfm2(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_LFM2, bpe); }
+
+static void st_g2_alt(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_GPT2, bpe); }
+static void pre_gpt2(enc_state *e, const char *s, int n) { split_runs(e, s, n, p_num, 1, st_g2_alt); }
+
+static void st_sp_dig(enc_state *e, const char *s, int n) { split_runs(e, s, n, p_num, 1, bpe); }
+static void st_sp_alt(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_SPARK, st_sp_dig); }
+static void st_sp_cjk(enc_state *e, const char *s, int n) { split_runs(e, s, n, p_cjk, 0, st_sp_alt); }
+static void pre_spark(enc_state *e, const char *s, int n) { split_runs(e, s, n, p_num, 3, st_sp_cjk); }
+
+static void encode_text(enc_state *e, const char *s, int n) {
+    if (n <= 0) return;
+    switch (e->t->pretok) {
+    case PN_PRETOK_LLAMA3: pre_llama3(e, s, n); break;
+    case PN_PRETOK_SPARK:  pre_spark(e, s, n);  break;
+    case PN_PRETOK_LFM2:   pre_lfm2(e, s, n);   break;
+    default:               pre_gpt2(e, s, n);   break;
+    }
+}
+
+/* --------------------------------------------------------- public API --- */
+
+/* Returns the number of tokens the text needs, which may exceed max_out; only
+ * the first max_out are written. `bos` is prepended when it is not negative:
+ * the files' post_processors prepend one, but a chat template writes its own
+ * bos and HuggingFace tokenizes a rendered template with
+ * add_special_tokens=False, so the caller decides. */
+int pn_tok_encode(pn_tokenizer *t, const char *text, int32_t bos,
+                  int32_t *out, int max_out) {
+    enc_state e;
+    memset(&e, 0, sizeof e);
+    e.t = t; e.out = out; e.max = max_out;
+
+    if (bos >= 0) { if (e.n < e.max) e.out[e.n] = bos; e.n++; }
+
+    int len = (int)strlen(text), i = 0, gap = 0;
+    while (i < len) {
+        /* literal added/special token? longest first within the bucket */
+        int32_t bi = t->added_head[(unsigned char)text[i]];
+        int hit_len = 0; uint32_t hit_id = 0;
+        for (; bi >= 0; bi = t->added_next[bi]) {
+            uint32_t id = t->added[bi], n;
+            const uint8_t *b = tok_bytes(t, id, &n);
+            if ((int)n <= len - i && !memcmp(text + i, b, n)) { hit_len = (int)n; hit_id = id; break; }
+        }
+        if (hit_len) {
+            encode_text(&e, text + gap, i - gap);
+            if (e.n < e.max) e.out[e.n] = (int32_t)hit_id;
+            e.n++;
+            i += hit_len; gap = i;
+        } else i += u8len((unsigned char)text[i]);
+    }
+    encode_text(&e, text + gap, len - gap);
+
+    free(e.syms); free(e.heap);
+    return e.n;
+}
+
+/* The pool holds each token's bytes back to back with no terminator, so this
+ * hands back a terminated copy that is valid until the next call. Anything
+ * that streams output wants pn_tok_decode_piece and its own buffer. */
+const char *pn_tok_piece(pn_tokenizer *t, int32_t id) {
+    t->piece[0] = 0;
+    pn_tok_decode_piece(t, id, t->piece, (int)sizeof t->piece);
+    return t->piece;
+}
+
+int pn_tok_decode_piece(pn_tokenizer *t, int32_t id, char *buf, int n) {
+    if (n <= 0) return 0;
+    buf[0] = 0;
+    if (id < 0 || (uint32_t)id >= t->h->n_vocab) return 0;
+    uint32_t len; const uint8_t *b = tok_bytes(t, (uint32_t)id, &len);
+    if ((int)len >= n) len = (uint32_t)(n - 1);
+    memcpy(buf, b, len);
+    buf[len] = 0;
+    return (int)len;
+}
+
+int pn_tok_is_special(pn_tokenizer *t, int32_t id) {
+    if (id < 0 || (uint32_t)id >= t->h->n_vocab) return 0;
+    return (t->flags[id] & PN_TF_SPECIAL) != 0;
+}
+
+/* Control tokens are the <|...|> scaffolding. Some checkpoints also mark
+ * <think> and </think> as "special", but those are content — the model writes
+ * them into its answer and a template that disables thinking emits an empty
+ * pair — so they must survive to stdout. Suppressing on the flag alone would
+ * silently eat the model's reasoning. */
+int pn_tok_is_control(pn_tokenizer *t, int32_t id) {
+    if (!pn_tok_is_special(t, id)) return 0;
+    uint32_t n; const uint8_t *b = tok_bytes(t, (uint32_t)id, &n);
+    return n >= 2 && b[0] == '<' && b[1] == '|';
+}
+
+int32_t pn_tok_special(pn_tokenizer *t, const char *name) {
+    size_t ln = strlen(name);
+    for (uint32_t i = 0; i < t->h->n_added; i++) {
+        uint32_t id = t->added[i], n;
+        const uint8_t *b = tok_bytes(t, id, &n);
+        if (n == ln && !memcmp(b, name, n)) return (int32_t)id;
+    }
+    return -1;
+}

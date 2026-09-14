@@ -1,0 +1,585 @@
+/* The generic transformer loop: the KV cache, the scratch, the chunk loop,
+ * and the op set the architecture modules are written in terms of.
+ *
+ * Two regimes, and nearly every decision below follows from the split:
+ *
+ *   decode  - one token at a time, so every weight is read once and used
+ *             once. Pure DRAM streaming; the memory system is the whole speed
+ *             limit and the kernels only have to keep up with it.
+ *   prefill - a prompt runs in chunks of PN_CHUNK columns, so each weight row
+ *             is read once and reused across the chunk. Everything comes out
+ *             of cache and the cost is instructions, not bytes.
+ *
+ * Nothing in this file is specific to a model family or to a machine: the
+ * arch supplies the layer body, the backend supplies the functions that touch
+ * bytes, and what is left is the same for all of them.
+ */
+#include "pinfer.h"
+#include "kernels.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+/* ----------------------------------------------------------- numerics -- */
+
+void pn_softmax_inplace(float *x, uint32_t n) {
+    float mx = x[0];
+    for (uint32_t i = 1; i < n; i++) if (x[i] > mx) mx = x[i];
+    double sum = 0;
+    for (uint32_t i = 0; i < n; i++) { x[i] = expf(x[i] - mx); sum += x[i]; }
+    float inv = (float)(1.0 / sum);
+    for (uint32_t i = 0; i < n; i++) x[i] *= inv;
+}
+
+/* exact float sigmoid, matching a numpy reference's expf path */
+static inline float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
+static inline float siluf(float x) { return x * sigmoidf(x); }
+/* the erf form of GELU, not the tanh approximation: the two differ by up to
+ * 1e-3 of the activation, which is larger than the quantisation error the
+ * whole file is trying to keep track of */
+static inline float geluf(float x) { return 0.5f * x * (1.0f + erff(x * 0.70710678118654752f)); }
+
+/* The sum of squares is accumulated in double. It costs nothing - one norm is
+ * `hidden` adds against a matmul's millions - and it makes the norm the one
+ * step in the layer that is identical on every backend and in the numpy
+ * reference, which is worth having when a logit is off by 1e-2 and the
+ * question is where. */
+static void rmsnorm_row(float *out, const float *x, const float *w,
+                        uint32_t n, float eps) {
+    double ss = 0;
+    for (uint32_t i = 0; i < n; i++) ss += (double)x[i] * (double)x[i];
+    float scale = 1.0f / sqrtf((float)(ss / (double)n) + eps);
+    for (uint32_t i = 0; i < n; i++) out[i] = x[i] * scale * w[i];
+}
+
+/* ------------------------------------------------------------ context -- */
+
+/* cos in the first half of a row, sin in the second, so one position is one
+ * contiguous run of `dim` floats. Built in double: at position 8000 with
+ * theta 5e6 the float rounding of p*freq is already visible in the logits. */
+static void build_rope(float *dst, uint32_t max_ctx, uint32_t dim, float theta) {
+    uint32_t half = dim / 2;
+    for (uint32_t p = 0; p < max_ctx; p++) {
+        float *row = dst + (size_t)p * dim;
+        for (uint32_t i = 0; i < half; i++) {
+            double freq = 1.0 / pow((double)theta, (double)(2 * i) / (double)dim);
+            double a = (double)p * freq;
+            row[i]        = (float)cos(a);
+            row[i + half] = (float)sin(a);
+        }
+    }
+}
+
+pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
+    pn_ctx *c = pn_alloc(sizeof *c);
+    c->m = m;
+    if (max_ctx == 0) max_ctx = 4096;
+    if (max_ctx > m->max_seq_len) max_ctx = m->max_seq_len;
+    c->max_ctx = max_ctx;
+
+    for (uint32_t i = 0; i < m->n_rope; i++) {
+        c->rope_cs[i] = pn_alloc((size_t)max_ctx * m->rope[i].dim * sizeof(float));
+        build_rope(c->rope_cs[i], max_ctx, m->rope[i].dim, m->rope[i].theta);
+    }
+
+    for (uint32_t l = 0; l < m->n_layers; l++) {
+        const pn_layer_geom *g = &m->geom[l];
+        pn_kv *kv = &c->kv[l];
+        if (g->kind == PN_LAYER_CONV) {
+            kv->state = pn_alloc((size_t)(g->conv_width - 1) * g->conv_channels
+                                 * sizeof(float));
+            continue;
+        }
+        /* PN_CHUNK slots of headroom: a whole chunk's K/V is written before
+         * any token in it attends, so without the slack the first tokens of a
+         * chunk near the end of a window would have been overwritten by the
+         * last ones. */
+        kv->cap = (g->window ? g->window : max_ctx) + PN_CHUNK;
+        size_t n = (size_t)g->n_kv_heads * kv->cap * g->head_dim;
+        kv->k = pn_alloc(n * sizeof(uint16_t));
+        kv->v = pn_alloc(n * sizeof(uint16_t));
+    }
+
+    int nt = pn_nthreads();
+    uint32_t act = m->max_act, wide = m->widest;
+    c->x  = pn_alloc((size_t)PN_CHUNK * m->hidden * sizeof(float));
+    c->xn = pn_alloc((size_t)PN_CHUNK * m->hidden * sizeof(float));
+    for (int i = 0; i < 6; i++)
+        c->s[i] = pn_alloc((size_t)PN_CHUNK * act * sizeof(float));
+
+    c->scores_stride = (size_t)PN_MAX_GROUP * (max_ctx + 64);
+    c->scores = pn_alloc((size_t)nt * c->scores_stride * sizeof(float));
+    c->wrow_stride = wide + 64;
+    c->wrow = pn_alloc((size_t)nt * c->wrow_stride * sizeof(float));
+    c->kscratch_stride = (pn_k_scratch_bytes(wide) + 63) & ~(size_t)63;
+    if (c->kscratch_stride == 0) c->kscratch_stride = 64;
+    c->kscratch = pn_alloc((size_t)nt * c->kscratch_stride);
+
+    c->xq_stride  = wide;
+    c->xqb_stride = wide / PN_QK + 1;
+    c->xq  = pn_alloc((size_t)PN_CHUNK * c->xq_stride);
+    c->xqd = pn_alloc((size_t)PN_CHUNK * c->xqb_stride * sizeof(float));
+    c->xqs = pn_alloc((size_t)PN_CHUNK * c->xqb_stride * sizeof(float));
+
+    c->logits = pn_alloc((size_t)m->vocab * sizeof(float));
+    c->logits_all = NULL;      /* only `ppl` and `logits --all` pay for this */
+    c->steer_scale = 1.0f;
+
+    pn_pool_start(nt);
+    return c;
+}
+
+void pn_ctx_reset(pn_ctx *c) {
+    c->pos = 0;
+    /* a conv layer's carry is the only state that outlives a position, so it
+     * is the only thing a reset has to clear; the ring slots are overwritten
+     * before they are read */
+    for (uint32_t l = 0; l < c->m->n_layers; l++) {
+        const pn_layer_geom *g = &c->m->geom[l];
+        if (c->kv[l].state)
+            memset(c->kv[l].state, 0,
+                   (size_t)(g->conv_width - 1) * g->conv_channels * sizeof(float));
+    }
+}
+
+void pn_ctx_free(pn_ctx *c) {
+    if (!c) return;
+    pn_pool_stop();
+    for (uint32_t l = 0; l < c->m->n_layers; l++) {
+        free(c->kv[l].k); free(c->kv[l].v); free(c->kv[l].state);
+    }
+    for (uint32_t i = 0; i < c->m->n_rope; i++) free(c->rope_cs[i]);
+    free(c->x); free(c->xn);
+    for (int i = 0; i < 6; i++) free(c->s[i]);
+    free(c->scores); free(c->wrow); free(c->kscratch);
+    free(c->xq); free(c->xqd); free(c->xqs);
+    free(c->logits); free(c->logits_all);
+    free(c);
+}
+
+/* ------------------------------------------------------------ rmsnorm -- */
+
+typedef struct { float *out; const float *in, *w; uint32_t n; float eps; } norm_job;
+
+static void norm_rows(void *ud, uint32_t r0, uint32_t r1) {
+    norm_job *j = ud;
+    for (uint32_t r = r0; r < r1; r++)
+        rmsnorm_row(j->out + (size_t)r * j->n, j->in + (size_t)r * j->n,
+                    j->w, j->n, j->eps);
+}
+
+void pn_rmsnorm(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
+                uint32_t rows, uint32_t n) {
+    norm_job j = { out, x, (const float *)w->data, n, c->m->rms_eps };
+    pn_parallel_for(rows, rows * n, norm_rows, &j);
+}
+
+/* ------------------------------------------------------------- matmul -- */
+
+/* PN_NO_I8=1 falls back to dequantise-and-multiply in fp32, which is what the
+ * int8 path is measured against and how a suspected kernel bug is bisected. */
+static int i8_enabled(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("PN_NO_I8") ? 0 : 1;
+    return v;
+}
+
+typedef struct {
+    pn_ctx *c;
+    float  *out;
+    const float *x;
+    const pn_tensor *w;
+    uint32_t T;
+    int use_i8;
+} mm_job;
+
+static void mm_worker(void *ud, int idx, int nth) {
+    mm_job *j = ud;
+    pn_ctx *c = j->c;
+    uint32_t rows = j->w->rows, cols = j->w->cols;
+
+    /* Rows are split contiguously, and each thread's share is rounded up to a
+     * multiple of four so that a backend which interleaves four weight rows
+     * into one panel never straddles a thread boundary. The last threads get
+     * nothing when the matrix is short, which is cheaper than the alternative
+     * of every thread starting mid-panel. */
+    uint32_t per = (rows + (uint32_t)nth - 1) / (uint32_t)nth;
+    per = (per + 3u) & ~3u;
+    uint32_t r0 = per * (uint32_t)idx, r1 = r0 + per;
+    if (r1 > rows) r1 = rows;
+    if (r0 >= r1) return;
+
+    size_t rb = pn_row_bytes(j->w->type, cols);
+    if (j->use_i8) {
+        pn_act8 a = { c->xq, c->xqd, c->xqs, c->xq_stride, c->xqb_stride, j->T };
+        pn_k_gemm_i8(j->out, rows, r0, r1, j->w->data, rb, j->w->type, cols, &a,
+                     (char *)c->kscratch + (size_t)idx * c->kscratch_stride);
+    } else {
+        pn_k_gemm_f32(j->out, rows, r0, r1, j->w->data, rb, j->w->type, cols,
+                      j->x, cols, j->T, c->wrow + (size_t)idx * c->wrow_stride);
+    }
+}
+
+void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32_t T) {
+    uint32_t cols = w->cols;
+    int use_i8 = i8_enabled() && (w->type == PN_Q8_0 || w->type == PN_Q4_1)
+                 && (cols % PN_QK) == 0;
+    if (use_i8) {
+        /* Quantise the activations once for the whole matmul: O(T*cols)
+         * against the row loop's O(rows*cols). */
+        int deint = pn_k_act_deinterleave(w->type, T);
+        for (uint32_t t = 0; t < T; t++)
+            pn_k_quantize_row_i8(x + (size_t)t * cols,
+                                 c->xq  + (size_t)t * c->xq_stride,
+                                 c->xqd + (size_t)t * c->xqb_stride,
+                                 c->xqs + (size_t)t * c->xqb_stride, cols, deint);
+    }
+    mm_job j = { c, out, x, w, T, use_i8 };
+    /* Only the int8 decode path is pure streaming, and the memory system
+     * saturates before every core is busy. Prefill reuses each row across the
+     * chunk and is compute bound, so it still gets everything. */
+    int nact = (T == 1 && use_i8) ? pn_k_gemv_threads(pn_pool_size()) : pn_pool_size();
+    pn_pool_run_n(mm_worker, &j, nact);
+
+    if (w->lora) pn_lora_apply(c, out, x, w, T);
+}
+
+/* --------------------------------------------------------------- rope -- */
+
+/* Split-half rotation, the HuggingFace convention: lane i pairs with lane
+ * i + dim/2. Lanes at or past `dim` are left alone, which is what a partial
+ * rotary asks for. */
+static void rope_head(float *v, const float *cs, uint32_t dim) {
+    uint32_t half = dim / 2;
+    for (uint32_t i = 0; i < half; i++) {
+        float co = cs[i], si = cs[i + half];
+        float a = v[i], b = v[i + half];
+        v[i]        = a * co - b * si;
+        v[i + half] = b * co + a * si;
+    }
+}
+
+typedef struct {
+    float *v;
+    const float *tab;
+    uint32_t p0, dim, n_heads, head_dim, stride;
+} rope_job;
+
+static void rope_rows(void *ud, uint32_t t0, uint32_t t1) {
+    rope_job *j = ud;
+    for (uint32_t t = t0; t < t1; t++) {
+        const float *cs = j->tab + (size_t)(j->p0 + t) * j->dim;
+        float *row = j->v + (size_t)t * j->stride;
+        for (uint32_t h = 0; h < j->n_heads; h++)
+            rope_head(row + (size_t)h * j->head_dim, cs, j->dim);
+    }
+}
+
+void pn_rope(pn_ctx *c, float *v, uint32_t T, uint32_t p0, uint32_t spec,
+             uint32_t n_heads, uint32_t head_dim, uint32_t stride) {
+    rope_job j = { v, c->rope_cs[spec], p0, c->m->rope[spec].dim,
+                   n_heads, head_dim, stride };
+    pn_parallel_for(T, T * n_heads * head_dim, rope_rows, &j);
+}
+
+/* ---------------------------------------------------------- attention -- */
+
+typedef struct {
+    pn_ctx  *c;
+    uint32_t l, T, p0;
+    const float *q, *k, *v;
+    uint32_t q_stride, kv_stride;
+    float   *out;
+} attn_job;
+
+/* The cache is head-major - [kv head][slot][head_dim] - so a head's positions
+ * are one contiguous run and the scores loop walks memory forwards. */
+static void attn_store(void *ud, uint32_t t0, uint32_t t1) {
+    attn_job *a = ud;
+    pn_ctx *c = a->c;
+    const pn_layer_geom *g = &c->m->geom[a->l];
+    pn_kv *kv = &c->kv[a->l];
+    uint32_t hd = g->head_dim, cap = kv->cap;
+    for (uint32_t t = t0; t < t1; t++) {
+        uint32_t slot = (a->p0 + t) % cap;
+        for (uint32_t h = 0; h < g->n_kv_heads; h++) {
+            size_t off = ((size_t)h * cap + slot) * hd;
+            pn_k_store_f16(kv->k + off, a->k + (size_t)t * a->kv_stride + (size_t)h * hd, hd);
+            pn_k_store_f16(kv->v + off, a->v + (size_t)t * a->kv_stride + (size_t)h * hd, hd);
+        }
+    }
+}
+
+static void attn_worker(void *ud, int idx, int nth) {
+    attn_job *a = ud;
+    pn_ctx *c = a->c;
+    const pn_layer_geom *g = &c->m->geom[a->l];
+    uint32_t hd = g->head_dim, nkv = g->n_kv_heads, grp = g->n_heads / nkv;
+    pn_kv *kv = &c->kv[a->l];
+    uint32_t cap = kv->cap;
+    float scale = 1.0f / sqrtf((float)hd);
+
+    /* A work item is one (column, kv head) pair, answering all the query heads
+     * that share that kv head from a single pass over the cache. When there
+     * are fewer such pairs than threads - decode, where T is 1 - the query
+     * heads get split so no core sits idle, at the cost of reading the cache
+     * once per split rather than once. */
+    uint32_t splits = 1;
+    while (a->T * nkv * splits < (uint32_t)nth && splits < grp) splits *= 2;
+    uint32_t per_split = (grp + splits - 1) / splits;
+    uint32_t total = a->T * nkv * splits;
+
+    float *scores = c->scores + (size_t)idx * c->scores_stride;
+    uint32_t srow = c->max_ctx + 64;
+
+    for (uint32_t it = (uint32_t)idx; it < total; it += (uint32_t)nth) {
+        uint32_t t = it / (nkv * splits), rem = it % (nkv * splits);
+        uint32_t kvh = rem / splits, sp = rem % splits;
+        uint32_t g0 = sp * per_split, g1 = g0 + per_split;
+        if (g1 > grp) g1 = grp;
+        if (g0 >= g1) continue;
+        uint32_t G = g1 - g0;
+
+        /* Causal, and windowed when the layer says so: this token sees every
+         * position up to and including itself, but no further back than
+         * `window`. A ring slot older than that has been overwritten, which is
+         * exactly why a windowed layer's cache does not grow. */
+        uint32_t pos = a->p0 + t;
+        uint32_t jlo = (g->window && pos + 1 > g->window) ? pos + 1 - g->window : 0;
+        uint32_t n = pos + 1 - jlo;
+
+        const float *q = a->q + (size_t)t * a->q_stride
+                       + (size_t)(kvh * grp + g0) * hd;
+        const uint16_t *kbase = kv->k + (size_t)kvh * cap * hd;
+        const uint16_t *vbase = kv->v + (size_t)kvh * cap * hd;
+
+        uint32_t slot = jlo % cap;
+        float tmp[PN_MAX_GROUP];
+        for (uint32_t jj = 0; jj < n; jj++) {
+            pn_k_attn_scores(tmp, q, hd, G, kbase + (size_t)slot * hd, hd);
+            for (uint32_t gi = 0; gi < G; gi++)
+                scores[(size_t)gi * srow + jj] = tmp[gi] * scale;
+            if (++slot == cap) slot = 0;
+        }
+        for (uint32_t gi = 0; gi < G; gi++)
+            pn_softmax_inplace(scores + (size_t)gi * srow, n);
+
+        float *o = a->out + (size_t)t * g->n_heads * hd + (size_t)(kvh * grp + g0) * hd;
+        memset(o, 0, (size_t)G * hd * sizeof(float));
+        slot = jlo % cap;
+        for (uint32_t jj = 0; jj < n; jj++) {
+            float w[PN_MAX_GROUP];
+            int any = 0;
+            for (uint32_t gi = 0; gi < G; gi++) {
+                w[gi] = scores[(size_t)gi * srow + jj];
+                any |= w[gi] != 0.0f;
+            }
+            if (any) pn_k_attn_accum(o, hd, G, w, vbase + (size_t)slot * hd, hd);
+            if (++slot == cap) slot = 0;
+        }
+    }
+}
+
+void pn_attn(pn_ctx *c, uint32_t l, const float *q, uint32_t q_stride,
+             const float *k, const float *v, uint32_t kv_stride,
+             uint32_t T, uint32_t p0, float *out) {
+    const pn_layer_geom *g = &c->m->geom[l];
+    if (g->n_heads / g->n_kv_heads > PN_MAX_GROUP)
+        pn_die("layer %u: %u query heads per kv head, this build holds %u",
+               l, g->n_heads / g->n_kv_heads, PN_MAX_GROUP);
+    attn_job a = { c, l, T, p0, q, k, v, q_stride, kv_stride, out };
+    pn_parallel_for(T, T * kv_stride, attn_store, &a);
+    pn_pool_run(attn_worker, &a);
+}
+
+/* -------------------------------------------------------- elementwise -- */
+
+typedef struct { float *a; const float *b; } pair_job;
+
+static void ew_add(void *ud, uint32_t i0, uint32_t i1) {
+    pair_job *j = ud;
+    for (uint32_t i = i0; i < i1; i++) j->a[i] += j->b[i];
+}
+static void ew_swiglu(void *ud, uint32_t i0, uint32_t i1) {
+    pair_job *j = ud;
+    for (uint32_t i = i0; i < i1; i++) j->a[i] = siluf(j->a[i]) * j->b[i];
+}
+static void ew_geglu(void *ud, uint32_t i0, uint32_t i1) {
+    pair_job *j = ud;
+    for (uint32_t i = i0; i < i1; i++) j->a[i] = geluf(j->a[i]) * j->b[i];
+}
+
+void pn_add(pn_ctx *c, float *a, const float *b, size_t n) {
+    (void)c; pair_job j = { a, b }; pn_parallel_for((uint32_t)n, (uint32_t)n, ew_add, &j);
+}
+void pn_swiglu(pn_ctx *c, float *a, const float *b, size_t n) {
+    (void)c; pair_job j = { a, b }; pn_parallel_for((uint32_t)n, (uint32_t)n, ew_swiglu, &j);
+}
+void pn_geglu(pn_ctx *c, float *a, const float *b, size_t n) {
+    (void)c; pair_job j = { a, b }; pn_parallel_for((uint32_t)n, (uint32_t)n, ew_geglu, &j);
+}
+
+/* A per-head sigmoid gate on the attention output. One elementwise op, not a
+ * new abstraction: the architecture that needs it says so in its layer body
+ * and nothing else in the tree changes. */
+typedef struct { float *attn; const float *gate; uint32_t n_heads, head_dim; } gate_job;
+
+static void ew_gate(void *ud, uint32_t i0, uint32_t i1) {
+    gate_job *j = ud;
+    for (uint32_t i = i0; i < i1; i++) {
+        float s = sigmoidf(j->gate[i]);
+        float *p = j->attn + (size_t)i * j->head_dim;
+        for (uint32_t d = 0; d < j->head_dim; d++) p[d] *= s;
+    }
+}
+
+void pn_head_gate(pn_ctx *c, float *attn, const float *gate, uint32_t T,
+                  uint32_t n_heads, uint32_t head_dim) {
+    (void)c;
+    gate_job j = { attn, gate, n_heads, head_dim };
+    pn_parallel_for(T * n_heads, T * n_heads * head_dim, ew_gate, &j);
+}
+
+/* ---------------------------------------------------------- short conv -- */
+
+#define PN_MAX_CONV_W 8
+
+/* Depthwise causal convolution along the sequence, with the taps written the
+ * way transformers' LFM2 writes them: tap j multiplies the input at position
+ * t - (K-1) + j, so the last tap lands on the current position. The order
+ * lives here and nowhere else; if a reference disagrees, this loop is the one
+ * line to flip.
+ *
+ * Positions before the chunk come from the layer's carry, which is the last
+ * K-1 rows of the *input* (b * x), not of the output - that is what makes a
+ * chunk boundary invisible. */
+typedef struct {
+    pn_ctx *c;
+    uint32_t l, T, stride, K, C;
+    const float *w, *b, *cc, *x;
+    float *out;
+} conv_job;
+
+static void conv_chans(void *ud, uint32_t c0, uint32_t c1) {
+    conv_job *j = ud;
+    float *state = j->c->kv[j->l].state;
+    uint32_t K = j->K, C = j->C, T = j->T, st = j->stride;
+    for (uint32_t ch = c0; ch < c1; ch++) {
+        const float *w = j->w + (size_t)ch * K;
+        float hist[PN_MAX_CONV_W];
+        for (uint32_t r = 0; r + 1 < K; r++) hist[r] = state[(size_t)r * C + ch];
+        for (uint32_t t = 0; t < T; t++) {
+            size_t o = (size_t)t * st + ch;
+            float cur = j->b[o] * j->x[o];
+            float y = w[K - 1] * cur;
+            for (uint32_t r = 0; r + 1 < K; r++) y += w[r] * hist[r];
+            j->out[o] = j->cc[o] * y;
+            for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
+            if (K > 1) hist[K - 2] = cur;
+        }
+        for (uint32_t r = 0; r + 1 < K; r++) state[(size_t)r * C + ch] = hist[r];
+    }
+}
+
+void pn_shortconv(pn_ctx *c, uint32_t l, const pn_tensor *w,
+                  const float *b, const float *cc, const float *x, uint32_t stride,
+                  uint32_t T, float *out) {
+    uint32_t K = w->cols, C = w->rows;
+    if (K > PN_MAX_CONV_W) pn_die("short conv width %u, this build holds %u",
+                                  K, PN_MAX_CONV_W);
+    conv_job j = { c, l, T, stride, K, C, (const float *)w->data, b, cc, x, out };
+    pn_parallel_for(C, T * C * K, conv_chans, &j);
+}
+
+/* -------------------------------------------------------------- forward -- */
+
+static void forward_chunk(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t p0) {
+    pn_model *m = c->m;
+    size_t erow = pn_row_bytes(m->embedding.type, m->hidden);
+    for (uint32_t t = 0; t < T; t++)
+        pn_k_dequant_row(c->x + (size_t)t * m->hidden,
+                         (const char *)m->embedding.data + (size_t)tokens[t] * erow,
+                         m->embedding.type, m->hidden);
+
+    for (uint32_t l = 0; l < m->n_layers; l++) {
+        m->arch->layer(c, l, T, p0);
+        /* The hook: the residual stream after layer l's FFN add, which is
+         * HuggingFace's output_hidden_states[l+1]. Everything that steers a
+         * model refers to this point and to nothing else. */
+        pn_steer_apply(c, l, T);
+    }
+}
+
+/* Final norm for every column of the chunk, then one batched lm_head. The
+ * lm_head is the biggest matrix in a small model, so doing all T columns at
+ * once rather than a token at a time is worth about 3x on a perplexity run. */
+static void chunk_logits(pn_ctx *c, uint32_t T) {
+    pn_model *m = c->m;
+    if (!c->logits_all)
+        c->logits_all = pn_alloc((size_t)PN_CHUNK * m->vocab * sizeof(float));
+    pn_rmsnorm(c, c->xn, c->x, &m->final_norm, T, m->hidden);
+    pn_matmul(c, c->logits_all, c->xn, &m->lm_head, T);
+}
+
+float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all) {
+    pn_model *m = c->m;
+    if (c->pos + n > c->max_ctx)
+        pn_die("context overflow: %u + %u > %u", c->pos, n, c->max_ctx);
+
+    uint32_t done = 0;
+    while (done < n) {
+        uint32_t T = n - done;
+        if (T > PN_CHUNK) T = PN_CHUNK;
+        forward_chunk(c, tokens + done, T, c->pos + done);
+        if (all) {
+            chunk_logits(c, T);
+            for (uint32_t t = 0; t < T; t++)
+                memcpy(all + (size_t)(done + t) * m->vocab,
+                       c->logits_all + (size_t)t * m->vocab,
+                       (size_t)m->vocab * sizeof(float));
+        }
+        done += T;
+    }
+    c->pos += n;
+
+    if (all) {
+        memcpy(c->logits, all + (size_t)(n - 1) * m->vocab,
+               (size_t)m->vocab * sizeof(float));
+        return c->logits;
+    }
+    uint32_t last = (n - 1) % PN_CHUNK;
+    rmsnorm_row(c->xn, c->x + (size_t)last * m->hidden,
+                (const float *)m->final_norm.data, m->hidden, m->rms_eps);
+    pn_matmul(c, c->logits, c->xn, &m->lm_head, 1);
+    return c->logits;
+}
+
+/* Perplexity support: the same forward pass, but the lm_head runs for every
+ * column of the chunk and only the target token's log-probability survives,
+ * so this never holds more than one chunk of logits. */
+void pn_forward_logprobs(pn_ctx *c, const int32_t *tokens, const int32_t *target,
+                         uint32_t n, float *out) {
+    pn_model *m = c->m;
+    if (c->pos + n > c->max_ctx)
+        pn_die("context overflow: %u + %u > %u", c->pos, n, c->max_ctx);
+
+    uint32_t done = 0;
+    while (done < n) {
+        uint32_t T = n - done;
+        if (T > PN_CHUNK) T = PN_CHUNK;
+        forward_chunk(c, tokens + done, T, c->pos + done);
+        chunk_logits(c, T);
+        for (uint32_t t = 0; t < T; t++) {
+            float *lg = c->logits_all + (size_t)t * m->vocab;
+            float mx = lg[0];
+            for (uint32_t v = 1; v < m->vocab; v++) if (lg[v] > mx) mx = lg[v];
+            double sum = 0;
+            for (uint32_t v = 0; v < m->vocab; v++) sum += exp((double)(lg[v] - mx));
+            out[done + t] = (lg[target[done + t]] - mx) - (float)log(sum);
+        }
+        done += T;
+    }
+    c->pos += n;
+}

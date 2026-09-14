@@ -41,6 +41,7 @@ enum {
     PN_PRETOK_LLAMA3 = 0,   /* Split(\p{N}{1,3}) + the llama-3 alternation     (MiniCPM5, Llama-3, SmolLM) */
     PN_PRETOK_SPARK  = 1,   /* the 4-stage variant with per-digit splitting    (Spark-X2.5) */
     PN_PRETOK_LFM2   = 2,   /* as recorded by the LFM2 tokenizer.json          */
+    PN_PRETOK_GPT2   = 3,   /* Digits(individual) + the GPT-2 alternation      (SmolLM2) */
     PN_PRETOK_COUNT
 };
 

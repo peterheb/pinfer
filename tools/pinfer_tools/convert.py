@@ -1,0 +1,823 @@
+"""convert: a checkpoint or an official GGUF into a .pnf.
+
+Two inputs, and the difference between them is the point:
+
+    pinfer-tools convert <hf-dir>    out.pnf    quantize the bf16 checkpoint
+    pinfer-tools convert <file.gguf> out.pnf    carry the authors' quant across
+
+The GGUF path is the interesting one. Q4_K_M is not a uniform 4-bit format: it
+promotes attn_v, ffn_down and the output projection on roughly half the layers
+to Q6_K. That allocation was chosen with information we do not have, so this
+reproduces it (Q4_K -> q4_1 with the nibbles untouched, Q6_K -> q8_0 which is
+finer than what it came from) rather than inventing its own. Measured at ~5%
+perplexity over a uniform q4_1 quantized here from bf16.
+
+Three things have to be right for the result to be usable, and all three have
+been wrong at some point in this converter's history:
+
+  * llama.cpp permutes q_proj and k_proj rows when it writes a GGUF, because
+    ggml rotates adjacent lanes where HuggingFace rotates the two halves of a
+    head against each other. Undo it on the way in. Getting this wrong is not
+    subtle in the weights and *is* subtle in the output: the model still writes
+    fluent sentences. `pinfer-tools compare` against a safetensors conversion
+    is what catches it.
+  * fp16 subnormals: ggml stores a Q6_K super-scale as one, and an exponent
+    that is off by one halves a whole tensor. numpy's float16 is correct here.
+  * stop tokens. A GGUF carries one eos id; a ChatML model ends its turn with
+    another, and generation sails past the end of the turn without it.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+import numpy as np
+
+from . import arch_lfm2, pnf, quant, tokblob
+from .gguf_reader import Gguf
+
+CHUNK_BYTES = 1 << 26          # rows per pass, in source bytes: cache-friendly, not clever
+
+
+def log(msg):
+    print(msg, file=sys.stderr)
+
+
+# ------------------------------------------------------------ row order ----
+
+def unpermute_index(rows: int, head_dim: int) -> np.ndarray:
+    """llama.cpp's q/k row permutation, undone.
+
+        dest row r = a*hd + b*(hd/2) + c      (HuggingFace order)
+        src  row g = a*hd + c*2     + b       (ggml order)
+
+    It is a permutation of rows — each row of q_proj/k_proj is one output lane
+    of one head — so it costs nothing but an index. Note it is per head, with
+    n_head for q and n_head_kv for k; head_dim is the same for both.
+    """
+    r = np.arange(rows, dtype=np.int64)
+    a, rem = r // head_dim, r % head_dim
+    b, c = rem // (head_dim // 2), rem % (head_dim // 2)
+    return a * head_dim + c * 2 + b
+
+
+# --------------------------------------------------------------- sources ---
+
+class Safetensors:
+    """The shards of an HF checkpoint, mmap'd; rows converted to f32 on demand."""
+
+    def __init__(self, path):
+        files = []
+        idx = os.path.join(path, "model.safetensors.index.json")
+        if os.path.exists(idx):
+            wm = json.load(open(idx))["weight_map"]
+            seen = []
+            for f in wm.values():
+                if f not in seen:
+                    seen.append(f)
+            files = [os.path.join(path, f) for f in sorted(seen)]
+        else:
+            for cand in ("model.safetensors", "model-00000-of-00001.safetensors"):
+                if os.path.exists(os.path.join(path, cand)):
+                    files = [os.path.join(path, cand)]
+                    break
+        if not files:
+            raise SystemExit("%s: no safetensors found" % path)
+        self.index = {}
+        self.maps = []
+        for fn in files:
+            m = np.memmap(fn, dtype=np.uint8, mode="r")
+            hlen = int(np.frombuffer(m[:8].tobytes(), dtype="<u8")[0])
+            hdr = json.loads(m[8:8 + hlen].tobytes())
+            base = 8 + hlen
+            self.maps.append(m)
+            for name, meta in hdr.items():
+                if name == "__metadata__":
+                    continue
+                self.index[name] = (m, meta["dtype"], tuple(meta["shape"]),
+                                    base + meta["data_offsets"][0])
+        log("  %d safetensors shard(s), %d tensors" % (len(files), len(self.index)))
+
+    def has(self, name):
+        return name in self.index
+
+    def shape(self, name):
+        if name not in self.index:
+            raise SystemExit("missing tensor %s" % name)
+        return self.index[name][2]
+
+    def rows(self, name, r0, r1, col0=0, col1=None, cols=None):
+        m, dtype, shape, off = self.index[name]
+        if cols is None:
+            cols = shape[1] if len(shape) > 1 else shape[0]
+        if col1 is None:
+            col1 = cols
+        esz = 2 if dtype in ("BF16", "F16") else 4
+        raw = m[off + r0 * cols * esz: off + r1 * cols * esz]
+        if dtype == "BF16":
+            a = quant.bf16_to_f32(np.frombuffer(raw, dtype="<u2"))
+        elif dtype == "F16":
+            a = quant.f16_to_f32(np.frombuffer(raw, dtype="<u2"))
+        elif dtype == "F32":
+            a = np.frombuffer(raw, dtype="<f4")
+        else:
+            raise SystemExit("%s: unsupported dtype %s" % (name, dtype))
+        return a.reshape(r1 - r0, cols)[:, col0:col1]
+
+
+# ------------------------------------------------------------- producers ---
+
+def _chunked(rows, cols, dst_type, fill):
+    out = np.empty((rows, pnf.row_bytes(dst_type, cols)), np.uint8)
+    step = max(1, CHUNK_BYTES // max(cols * 4, 1))
+    for r0 in range(0, rows, step):
+        r1 = min(rows, r0 + step)
+        out[r0:r1] = fill(r0, r1)
+    return out.tobytes()
+
+
+def st_producer(src: Safetensors, name, rows, cols, dst_type, col0=0, col1=None,
+                flat=False):
+    def fill(r0, r1):
+        n = cols if flat else None
+        return quant.quantize_rows(src.rows(name, r0, r1, col0, col1, n), dst_type)
+    return lambda: _chunked(rows, cols, dst_type, fill)
+
+
+def gguf_producer(g: Gguf, t, rows, cols, dst_type, index=None):
+    def fill(r0, r1):
+        sel = index[r0:r1] if index is not None else slice(r0, r1)
+        raw = g.rows(t, sel)
+        n = r1 - r0
+        packed = quant.repack(raw, t.type, dst_type, n, cols)
+        if packed is None:
+            packed = quant.quantize_rows(quant.dequantize_ggml(raw, t.type, n, cols), dst_type)
+        return packed
+    return lambda: _chunked(rows, cols, dst_type, fill)
+
+
+# ---------------------------------------------------------------- output ---
+
+class Build:
+    """The tensor table and the param table, accumulated in write order."""
+
+    def __init__(self, arch, name, weight_type, quant_source):
+        self.arch, self.name = arch, name
+        self.weight_type, self.quant_source = weight_type, quant_source
+        self.params = []
+        self.tensors = []
+        self.preserved = 0
+        self.total = 0
+
+    def u32(self, key, v):
+        self.params.append(pnf.Param(key, pnf.PARAM_U32, int(v)))
+
+    def i32(self, key, v):
+        self.params.append(pnf.Param(key, pnf.PARAM_I32, int(v)))
+
+    def f32(self, key, v):
+        self.params.append(pnf.Param(key, pnf.PARAM_F32, float(v)))
+
+    def tensor(self, name, type_, dims, produce, preserved=False):
+        d = pnf.TensorDesc(name, type_, dims)
+        nb = pnf.tensor_bytes(type_, d.rows, d.cols)
+        self.total += nb
+        if preserved:
+            self.preserved += nb
+        self.tensors.append((d, produce))
+
+    def stop_tokens(self, bos, eos_list):
+        eos = []
+        for e in eos_list:
+            if e is not None and int(e) >= 0 and int(e) not in eos and len(eos) < 4:
+                eos.append(int(e))
+        self.i32("tok.bos", -1 if bos is None else bos)
+        self.u32("tok.n_eos", len(eos))
+        for i in range(4):
+            self.i32("tok.eos%d" % i, eos[i] if i < len(eos) else -1)
+        return eos
+
+    def write(self, out_path, tok_blob):
+        def progress(i, n, d):
+            if i % 16 == 0 or i == n - 1:
+                sys.stderr.write("\r  writing %d/%d  %s        " % (i + 1, n, d.name))
+                sys.stderr.flush()
+        size, digest = pnf.write_pnf(out_path, self.arch, self.name, self.params,
+                                     self.tensors, tok_blob, self.weight_type,
+                                     self.quant_source, progress)
+        sys.stderr.write("\r" + " " * 60 + "\r")
+        if self.quant_source == pnf.SRC_GGUF:
+            log("  %.1f%% of the weight bytes carry the source's own quantization"
+                % (100.0 * self.preserved / max(self.total, 1)))
+        log("  wrote %s: %.2f GB, %d tensors, digest %s"
+            % (out_path, size / 1e9, len(self.tensors), digest[:16]))
+        return size
+
+
+# --------------------------------------------------------- type policies ---
+
+def parse_type(s):
+    if s not in pnf.TYPE_IDS or s == "bf16":
+        raise SystemExit("unknown type %r (want q4_1, q8_0 or f32)" % s)
+    return pnf.TYPE_IDS[s]
+
+
+def gguf_pick(ggml_type, wtype):
+    """What a GGUF tensor becomes. The source's own decision is kept wherever
+    pinfer has a type that can hold it exactly."""
+    if ggml_type == quant.GGML_F32:
+        return pnf.F32
+    if ggml_type in (quant.GGML_Q4_K, quant.GGML_Q4_0, quant.GGML_Q4_1):
+        return pnf.Q4_1
+    if ggml_type == quant.GGML_Q8_0:
+        return pnf.Q8_0
+    if ggml_type == quant.GGML_Q6_K:
+        return pnf.Q8_0        # finer than what it came from; q6_k is measured slower
+    return wtype               # f16/bf16: nothing to keep
+
+
+def values_preserved(ggml_type, dst):
+    """Did the source's integers survive, or were they decoded and re-rounded?
+    Q6_K -> q8_0 involves a rounding, and the percentage printed should say so."""
+    return ((ggml_type == quant.GGML_Q4_K and dst == pnf.Q4_1) or
+            (ggml_type == quant.GGML_Q4_0 and dst == pnf.Q4_1) or
+            (ggml_type == quant.GGML_Q8_0 and dst == pnf.Q8_0) or
+            (ggml_type == quant.GGML_F32 and dst == pnf.F32))
+
+
+# ------------------------------------------------------------ tokenizers ---
+
+# Pre-tokenizer flavours are hand-coded in the engine and chosen here by
+# inspecting what the checkpoint actually declares, not by model name.
+def pretok_from_json(tj, path):
+    pre = tj.get("pre_tokenizer") or {}
+    stages = pre.get("pretokenizers", []) if pre.get("type") == "Sequence" else [pre]
+    kinds = [s.get("type") for s in stages]
+    regexes = [(s.get("pattern") or {}).get("Regex", "") for s in stages]
+    digits = any(k == "Digits" for k in kinds)
+    byte_regex = any(k == "ByteLevel" and s.get("use_regex") for k, s in zip(kinds, stages))
+    alternation = any("'s|'t|'re" in r for r in regexes)
+    split123 = any(r == "\\p{N}{1,3}" for r in regexes)
+    if split123 and alternation and digits:
+        return tokblob.PRETOK_SPARK          # the 4-stage variant
+    if split123 and alternation:
+        return tokblob.PRETOK_LLAMA3         # Split(\\p{N}{1,3}) + the llama-3 alternation
+    if alternation and any("\\p{N}{1,3}" in r for r in regexes):
+        # LFM2 folds the digit rule *into* the alternation instead of splitting
+        # first, so up to three digits group only when nothing else matched.
+        return tokblob.PRETOK_LFM2
+    if digits and byte_regex:
+        # Digits(individual_digits) then ByteLevel's own GPT-2 alternation:
+        # no \p{N}{1,3} stage, so digits never group.
+        return tokblob.PRETOK_GPT2
+    raise SystemExit("%s: pre_tokenizer %s is not one of the hand-coded flavours "
+                     "(see core/tokdata.h); add it there first" % (path, kinds))
+
+
+def tokenizer_from_json(path, n_vocab):
+    tj = json.load(open(path))
+    model = tj["model"]
+    vocab = model["vocab"]
+    id_str = [None] * n_vocab
+    flags = bytearray(n_vocab)
+    for s, i in vocab.items():
+        if 0 <= i < n_vocab:
+            id_str[i] = s
+    for a in tj.get("added_tokens", []):
+        i = a.get("id", -1)
+        if 0 <= i < n_vocab and a.get("content") is not None:
+            id_str[i] = a["content"]           # added tokens override the vocab entry
+            flags[i] |= tokblob.TF_ADDED
+            if a.get("special"):
+                flags[i] |= tokblob.TF_SPECIAL
+    merges = []
+    for m in model.get("merges", []):
+        if isinstance(m, (list, tuple)) and len(m) == 2:
+            merges.append((m[0], m[1]))
+        elif isinstance(m, str):
+            # legacy "a b": byte-level tokens never contain a literal space
+            a, _, b = m.partition(" ")
+            if b:
+                merges.append((a, b))
+    blob = tokblob.build(n_vocab, id_str, flags, merges, log)
+    return blob, id_str, pretok_from_json(tj, path)
+
+
+def tokenizer_from_gguf(g: Gguf, n_vocab):
+    toks = g.kv.get("tokenizer.ggml.tokens")
+    if toks is None or len(toks) < n_vocab:
+        raise SystemExit("GGUF has %s tokens but the model wants %d"
+                         % (len(toks) if toks is not None else "no", n_vocab))
+    ttype = g.kv.get("tokenizer.ggml.token_type")
+    id_str = [toks[i] for i in range(n_vocab)]
+    flags = bytearray(n_vocab)
+    if ttype is not None:
+        t = np.asarray(ttype)
+        # llama.cpp's token types: 1 NORMAL, 2 UNKNOWN, 3 CONTROL,
+        # 4 USER_DEFINED, 5 UNUSED, 6 BYTE. Anything that is not part of the
+        # BPE vocabulary is matched literally instead. <think> and </think> are
+        # USER_DEFINED, not CONTROL, which is right: they are content, and
+        # suppressing them would eat the model's reasoning.
+        for i in range(n_vocab):
+            k = int(t[i])
+            if k in (2, 3, 4):
+                flags[i] |= tokblob.TF_ADDED
+            if k in (2, 3):
+                flags[i] |= tokblob.TF_SPECIAL
+    merges = []
+    mg = g.kv.get("tokenizer.ggml.merges")
+    if mg is not None:
+        for i in range(len(mg)):
+            a, _, b = mg[i].partition(" ")
+            if b:
+                merges.append((a, b))
+    blob = tokblob.build(n_vocab, id_str, flags, merges, log)
+    return blob, id_str
+
+
+GGUF_PRETOK = {"llama-bpe": tokblob.PRETOK_LLAMA3, "smaug-bpe": tokblob.PRETOK_LLAMA3,
+               "lfm2": tokblob.PRETOK_LFM2, "gpt-2": tokblob.PRETOK_GPT2,
+               "smollm": tokblob.PRETOK_GPT2}
+
+
+def chat_id_for(arch, model_type, name, vocab_names):
+    """Chat template id. The templates are C functions; this picks one by what
+    the model's vocabulary and family say, since the Jinja never ships."""
+    if arch == "spark":
+        return tokblob.CHAT_SPARK
+    if arch == "lfm2":
+        return tokblob.CHAT_LFM2
+    if "<|start_header_id|>" in vocab_names:
+        return tokblob.CHAT_LLAMA3
+    if "minicpm" in (model_type + name).lower():
+        return tokblob.CHAT_CHATML_THINK
+    return tokblob.CHAT_CHATML
+
+
+# End-of-turn tokens a checkpoint's config sometimes forgets to list. Both are
+# structural: without them generation runs straight into the next turn, and
+# because they are control tokens nothing is printed to show it happened.
+END_OF_TURN = ("<|im_end|>", "<|eot_id|>")
+
+
+def scan_stop_tokens(id_str):
+    out = []
+    index = {s: i for i, s in enumerate(id_str) if s}
+    for s in END_OF_TURN:
+        if s in index:
+            out.append(index[s])
+    return out
+
+
+# ------------------------------------------------------------ GGUF: llama --
+
+def convert_gguf(path, out_path, opt):
+    g = Gguf(path)
+    arch = g.arch
+    if arch == "lfm2":
+        return convert_lfm2_gguf(g, path, out_path, opt)
+    if arch != "llama":
+        raise SystemExit("%s: GGUF architecture %r — only llama and lfm2 are wired up on "
+                         "the GGUF path. Adding one is a tensor-name map and a param "
+                         "block; see arch_lfm2.py for the shape of it." % (path, arch))
+
+    n_layers = g.u64("llama.block_count")
+    hidden = g.u64("llama.embedding_length")
+    n_heads = g.u64("llama.attention.head_count")
+    n_kv = g.u64("llama.attention.head_count_kv", n_heads)
+    head_dim = g.u64("llama.attention.key_length") or hidden // n_heads
+    inter = g.u64("llama.feed_forward_length")
+    vocab = g.u64("llama.vocab_size") or len(g.kv["tokenizer.ggml.tokens"])
+    eps = g.f32("llama.attention.layer_norm_rms_epsilon", 1e-6)
+    theta = g.f32("llama.rope.freq_base", 10000.0)
+    max_seq = opt.max_seq or g.u64("llama.context_length", 4096)
+    q_dim, kv_dim = n_heads * head_dim, n_kv * head_dim
+
+    ft = g.u64("general.file_type", -1)
+    label = {0: "F32", 1: "F16", 7: "Q8_0", 15: "Q4_K_M"}.get(ft, "GGUF")
+    name = opt.name or "%s (%s)" % (g.str("general.name", os.path.basename(path)), label)
+    log("%s: %d layers, hidden %d, %d/%d heads x %d, ffn %d, vocab %d"
+        % (name, n_layers, hidden, n_heads, n_kv, head_dim, inter, vocab))
+    log("  rope theta %.1f, rms eps %.3g, max_seq %d" % (theta, eps, max_seq))
+
+    tok_blob, id_str = tokenizer_from_gguf(g, vocab)
+    pre = g.str("tokenizer.ggml.pre", "")
+    if pre not in GGUF_PRETOK:
+        raise SystemExit("tokenizer.ggml.pre = %r is not a hand-coded pre-tokenizer "
+                         "(see core/tokdata.h)" % pre)
+
+    tied = "output.weight" not in g.by_name
+    b = Build("llama", name, opt.wtype, pnf.SRC_GGUF)
+    b.u32("n_layers", n_layers)
+    b.u32("hidden", hidden)
+    b.u32("vocab", vocab)
+    b.u32("max_seq_len", max_seq)
+    b.f32("rms_eps", eps)
+    b.u32("tie_embeddings", 1 if tied else 0)
+    b.u32("tok.pretok", GGUF_PRETOK[pre])
+    b.u32("tok.chat", chat_id_for("llama", "", name, set(id_str)))
+    # The GGUF carries a single eos id. A ChatML model ends its turn with
+    # another one, which the conversion to GGUF drops; recover it from the vocab.
+    eos = [g.u64("tokenizer.ggml.eos_token_id")] + scan_stop_tokens(id_str)
+    stops = b.stop_tokens(g.u64("tokenizer.ggml.bos_token_id"), eos)
+    b.u32("n_heads", n_heads)
+    b.u32("n_kv_heads", n_kv)
+    b.u32("head_dim", head_dim)
+    b.u32("intermediate", inter)
+    b.f32("rope_theta", theta)
+    b.u32("qk_norm", 0)
+    log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
+
+    census = {}
+
+    def add(our, src, rows, cols, forced=None, perm_heads=0):
+        t = g.by_name.get(src)
+        if t is None:
+            raise SystemExit("%s: missing tensor %s" % (path, src))
+        if (t.rows, t.cols) != (rows, cols):
+            raise SystemExit("%s: shape [%d,%d] != expected [%d,%d]"
+                             % (src, t.rows, t.cols, rows, cols))
+        dst = forced if forced is not None else gguf_pick(t.type, opt.wtype)
+        index = unpermute_index(rows, head_dim) if perm_heads else None
+        dims = (rows, cols) if rows > 1 else (cols,)
+        census[(t.type, dst)] = census.get((t.type, dst), 0) + 1
+        b.tensor(our, dst, dims, gguf_producer(g, t, rows, cols, dst, index),
+                 values_preserved(t.type, dst))
+
+    emb_forced = opt.embed
+    lmh_forced = opt.lmhead
+    add("embedding", "token_embd.weight", vocab, hidden, emb_forced)
+    if not tied:
+        add("lm_head", "output.weight", vocab, hidden, lmh_forced)
+    for l in range(n_layers):
+        add("l%d.attn_norm" % l, "blk.%d.attn_norm.weight" % l, 1, hidden, pnf.F32)
+        add("l%d.wq" % l, "blk.%d.attn_q.weight" % l, q_dim, hidden, perm_heads=n_heads)
+        add("l%d.wk" % l, "blk.%d.attn_k.weight" % l, kv_dim, hidden, perm_heads=n_kv)
+        add("l%d.wv" % l, "blk.%d.attn_v.weight" % l, kv_dim, hidden)
+        add("l%d.wo" % l, "blk.%d.attn_output.weight" % l, hidden, q_dim)
+        add("l%d.ffn_norm" % l, "blk.%d.ffn_norm.weight" % l, 1, hidden, pnf.F32)
+        add("l%d.w_gate" % l, "blk.%d.ffn_gate.weight" % l, inter, hidden)
+        add("l%d.w_up" % l, "blk.%d.ffn_up.weight" % l, inter, hidden)
+        add("l%d.w_down" % l, "blk.%d.ffn_down.weight" % l, hidden, inter)
+    add("final_norm", "output_norm.weight", 1, hidden, pnf.F32)
+
+    # Say out loud what happened to the authors' per-tensor choices, because
+    # not silently discarding them is the whole reason for this path.
+    log("  %-5s -> %-5s  tensors" % ("ggml", "pnf"))
+    for (src_t, dst), n in sorted(census.items()):
+        log("  %-5s -> %-5s  %d" % (quant.GGML_NAMES.get(src_t, src_t),
+                                    pnf.TYPE_NAMES[dst], n))
+    b.write(out_path, tok_blob)
+    g.close()
+
+
+# ----------------------------------------------------- safetensors: llama --
+
+def hf_stop_tokens(cfg, path, id_str):
+    eos = []
+    e = cfg.get("eos_token_id")
+    if isinstance(e, list):
+        eos += [int(x) for x in e]
+    elif e is not None:
+        eos.append(int(e))
+    gc = os.path.join(path, "generation_config.json")
+    if os.path.exists(gc):
+        e = json.load(open(gc)).get("eos_token_id")
+        if isinstance(e, list):
+            eos += [int(x) for x in e]
+        elif e is not None:
+            eos.append(int(e))
+    return eos + scan_stop_tokens(id_str)
+
+
+def convert_llama_hf(path, out_path, opt, cfg, src):
+    n_layers = cfg["num_hidden_layers"]
+    hidden = cfg["hidden_size"]
+    n_heads = cfg["num_attention_heads"]
+    n_kv = cfg.get("num_key_value_heads", n_heads)
+    head_dim = cfg.get("head_dim") or hidden // n_heads
+    inter = cfg["intermediate_size"]
+    vocab = cfg["vocab_size"]
+    eps = cfg.get("rms_norm_eps", 1e-6)
+    theta = cfg.get("rope_theta", 10000.0)
+    tied = bool(cfg.get("tie_word_embeddings", False))
+    max_seq = opt.max_seq or cfg.get("max_position_embeddings", 8192)
+    if cfg.get("hidden_act", "silu") != "silu":
+        raise SystemExit("llama: hidden_act=%r is not SwiGLU" % cfg.get("hidden_act"))
+    q_dim, kv_dim = n_heads * head_dim, n_kv * head_dim
+    qk_norm = src.has("model.layers.0.self_attn.q_norm.weight")
+
+    name = opt.name or cfg.get("_name_or_path", os.path.basename(os.path.abspath(path)))
+    log("%s: %d layers, hidden %d, %d/%d heads x %d, ffn %d, vocab %d%s"
+        % (name, n_layers, hidden, n_heads, n_kv, head_dim, inter, vocab,
+           ", q/k norm" if qk_norm else ""))
+
+    tok_blob, id_str, pretok = tokenizer_from_json(os.path.join(path, "tokenizer.json"), vocab)
+
+    b = Build("llama", name, opt.wtype, pnf.SRC_BF16)
+    b.u32("n_layers", n_layers)
+    b.u32("hidden", hidden)
+    b.u32("vocab", vocab)
+    b.u32("max_seq_len", max_seq)
+    b.f32("rms_eps", eps)
+    b.u32("tie_embeddings", 1 if tied else 0)
+    b.u32("tok.pretok", pretok)
+    b.u32("tok.chat", chat_id_for("llama", cfg.get("model_type", ""), name, set(id_str)))
+    stops = b.stop_tokens(cfg.get("bos_token_id"), hf_stop_tokens(cfg, path, id_str))
+    b.u32("n_heads", n_heads)
+    b.u32("n_kv_heads", n_kv)
+    b.u32("head_dim", head_dim)
+    b.u32("intermediate", inter)
+    b.f32("rope_theta", theta)
+    b.u32("qk_norm", 1 if qk_norm else 0)
+    log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
+
+    # The lm_head is the one matrix whose error lands directly on the logits,
+    # and in a q4_1 build it is ~26% of a 1B decode step's reads, so it defaults
+    # to q8_0. A tied embedding *is* the lm_head, so it inherits that default.
+    lmh = opt.lmhead if opt.lmhead is not None else \
+        (pnf.Q8_0 if opt.wtype == pnf.Q4_1 else opt.wtype)
+    emb = opt.embed if opt.embed is not None else (lmh if tied else opt.wtype)
+
+    def add(our, src_name, type_, rows, cols):
+        shape = src.shape(src_name)
+        got = (shape[0], shape[1]) if len(shape) > 1 else (1, shape[0])
+        if got != (rows, cols):
+            raise SystemExit("%s: shape %s != expected [%d,%d]" % (src_name, got, rows, cols))
+        dims = (rows, cols) if rows > 1 else (cols,)
+        b.tensor(our, type_, dims, st_producer(src, src_name, rows, cols, type_))
+
+    add("embedding", "model.embed_tokens.weight", emb, vocab, hidden)
+    if not tied:
+        add("lm_head", "lm_head.weight", lmh, vocab, hidden)
+    for l in range(n_layers):
+        p = "model.layers.%d." % l
+        add("l%d.attn_norm" % l, p + "input_layernorm.weight", pnf.F32, 1, hidden)
+        add("l%d.wq" % l, p + "self_attn.q_proj.weight", opt.wtype, q_dim, hidden)
+        add("l%d.wk" % l, p + "self_attn.k_proj.weight", opt.wtype, kv_dim, hidden)
+        add("l%d.wv" % l, p + "self_attn.v_proj.weight", opt.wtype, kv_dim, hidden)
+        add("l%d.wo" % l, p + "self_attn.o_proj.weight", opt.wtype, hidden, q_dim)
+        if qk_norm:
+            add("l%d.q_norm" % l, p + "self_attn.q_norm.weight", pnf.F32, 1, head_dim)
+            add("l%d.k_norm" % l, p + "self_attn.k_norm.weight", pnf.F32, 1, head_dim)
+        add("l%d.ffn_norm" % l, p + "post_attention_layernorm.weight", pnf.F32, 1, hidden)
+        add("l%d.w_gate" % l, p + "mlp.gate_proj.weight", opt.wtype, inter, hidden)
+        add("l%d.w_up" % l, p + "mlp.up_proj.weight", opt.wtype, inter, hidden)
+        add("l%d.w_down" % l, p + "mlp.down_proj.weight", opt.wtype, hidden, inter)
+    add("final_norm", "model.norm.weight", pnf.F32, 1, hidden)
+    b.write(out_path, tok_blob)
+
+
+# ----------------------------------------------------- safetensors: spark --
+
+def convert_spark_hf(path, out_path, opt, cfg, src):
+    """Spark-X2.5. UNTESTED: no checkpoint is public, so this is written from
+    the architecture and has never been run end to end.
+
+    Three things make it not-llama, and each one is a param rather than a code
+    path in the engine:
+      * layer_types repeats [sliding, sliding, sliding, full], so only one
+        layer in four needs a growing KV cache.
+      * RoPE differs per layer type: theta and partial_rotary_factor both.
+      * every head has a scalar output gate, g = sigmoid(x . gate[h]), applied
+        to the attention output before wo; and the MLP is GeGLU, not SwiGLU.
+
+    q, k and v ship fused as one q_k_v_proj. They are split here into the
+    canonical wq/wk/wv, so the engine never learns that some checkpoints fuse
+    them — and so their types stay independently choosable, which is the
+    decision Q4_K_M makes for MiniCPM5 and might make here.
+    """
+    n_layers = cfg["num_hidden_layers"]
+    hidden = cfg["hidden_size"]
+    n_heads = cfg["num_attention_heads"]
+    n_kv = cfg["num_key_value_heads"]
+    head_dim = cfg["head_dim"]
+    inter = cfg["intermediate_size"]
+    vocab = cfg["vocab_size"]
+    eps = cfg.get("rms_norm_eps", 1e-6)
+    window = cfg.get("sliding_window", 512)
+    tied = bool(cfg.get("tie_word_embeddings", True))
+    max_seq = opt.max_seq or cfg.get("max_position_embeddings", 1 << 20)
+    layer_types = cfg["layer_types"]
+    rp = cfg.get("rope_parameters", {})
+    full = rp.get("full_attention", {})
+    slid = rp.get("sliding_attention", {})
+    q_dim, kv_dim = n_heads * head_dim, n_kv * head_dim
+    if cfg.get("hidden_act", "gelu") != "gelu":
+        raise SystemExit("spark: hidden_act=%r is not GeGLU" % cfg.get("hidden_act"))
+
+    name = opt.name or "Spark-X2.5-%.1fB" % (4.0 if hidden >= 2560 else 1.7)
+    log("%s: %d layers, hidden %d, %d/%d heads x %d, ffn %d, vocab %d, window %d"
+        % (name, n_layers, hidden, n_heads, n_kv, head_dim, inter, vocab, window))
+
+    tok_blob, id_str, pretok = tokenizer_from_json(os.path.join(path, "tokenizer.json"), vocab)
+
+    b = Build("spark", name, opt.wtype, pnf.SRC_BF16)
+    b.u32("n_layers", n_layers)
+    b.u32("hidden", hidden)
+    b.u32("vocab", vocab)
+    b.u32("max_seq_len", max_seq)
+    b.f32("rms_eps", eps)
+    b.u32("tie_embeddings", 1 if tied else 0)
+    b.u32("tok.pretok", pretok)
+    b.u32("tok.chat", tokblob.CHAT_SPARK)
+    b.stop_tokens(cfg.get("bos_token_id"), hf_stop_tokens(cfg, path, id_str))
+    b.u32("n_heads", n_heads)
+    b.u32("n_kv_heads", n_kv)
+    b.u32("head_dim", head_dim)
+    b.u32("intermediate", inter)
+    b.u32("sliding_window", window)
+    b.f32("rope_theta_full", full.get("rope_theta", 5000000.0))
+    b.f32("rope_theta_sliding", slid.get("rope_theta", 10000.0))
+    b.f32("rotary_full", full.get("partial_rotary_factor", 0.25))
+    b.f32("rotary_sliding", slid.get("partial_rotary_factor", 1.0))
+    for l, t in enumerate(layer_types):
+        b.u32("l%d.kind" % l, 0 if t == "full_attention" else 1)
+
+    lmh = opt.lmhead if opt.lmhead is not None else \
+        (pnf.Q8_0 if opt.wtype == pnf.Q4_1 else opt.wtype)
+    emb = opt.embed if opt.embed is not None else (lmh if tied else opt.wtype)
+
+    def add(our, src_name, type_, rows, cols, col0=0, col1=None):
+        dims = (rows, cols) if rows > 1 else (cols,)
+        b.tensor(our, type_, dims,
+                 st_producer(src, src_name, rows, cols, type_, col0, col1))
+
+    add("embedding", "model.embedding.weight", emb, vocab, hidden)
+    if not tied:
+        add("lm_head", "lm_head.weight", lmh, vocab, hidden)
+    for l in range(n_layers):
+        p = "model.layers.%d." % l
+        add("l%d.attn_norm" % l, p + "input_layernorm.weight", pnf.F32, 1, hidden)
+        # the fused [q_dim + 2*kv_dim, hidden] projection, split by row range
+        qkv = p + "self_attn.q_k_v_proj.weight"
+        shape = src.shape(qkv)
+        if tuple(shape) != (q_dim + 2 * kv_dim, hidden):
+            raise SystemExit("%s: shape %s != expected [%d,%d]"
+                             % (qkv, shape, q_dim + 2 * kv_dim, hidden))
+        for nm, r0, nrows in (("wq", 0, q_dim), ("wk", q_dim, kv_dim),
+                              ("wv", q_dim + kv_dim, kv_dim)):
+            b.tensor("l%d.%s" % (l, nm), opt.wtype, (nrows, hidden),
+                     _slice_producer(src, qkv, r0, nrows, hidden, opt.wtype))
+        # one row per head into a sigmoid: tiny, and f32 keeps the gate exact
+        add("l%d.gate" % l, p + "self_attn.g_proj.weight", pnf.F32, n_heads, hidden)
+        add("l%d.wo" % l, p + "self_attn.out_proj.weight", opt.wtype, hidden, q_dim)
+        add("l%d.ffn_norm" % l, p + "post_attention_layernorm.weight", pnf.F32, 1, hidden)
+        add("l%d.w_gate" % l, p + "mlp.gate_proj.weight", opt.wtype, inter, hidden)
+        add("l%d.w_up" % l, p + "mlp.up_proj.weight", opt.wtype, inter, hidden)
+        add("l%d.w_down" % l, p + "mlp.down_proj.weight", opt.wtype, hidden, inter)
+    add("final_norm", "model.norm.weight", pnf.F32, 1, hidden)
+    b.write(out_path, tok_blob)
+
+
+def _slice_producer(src, name, row0, rows, cols, dst_type):
+    def fill(r0, r1):
+        return quant.quantize_rows(src.rows(name, row0 + r0, row0 + r1), dst_type)
+    return lambda: _chunked(rows, cols, dst_type, fill)
+
+
+# ------------------------------------------------------ safetensors: lfm2 --
+
+# ------------------------------------------------------------------ lfm2 --
+# The architecture itself — names, shapes, params, which layer is a conv — is
+# described in arch_lfm2.py. Everything below is the same machinery the other
+# architectures use, driven by that description.
+
+def _lfm2_types(role, opt):
+    if role == arch_lfm2.F32:
+        return pnf.F32
+    if role == arch_lfm2.MATRIX:
+        return opt.wtype
+    # the embedding is the tied lm_head: its error lands straight on the logits
+    return opt.embed if opt.embed is not None else \
+        (opt.lmhead if opt.lmhead is not None else
+         (pnf.Q8_0 if opt.wtype == pnf.Q4_1 else opt.wtype))
+
+
+def _emit_params(b, params):
+    for k, v in params.items():
+        b.f32(k, v) if isinstance(v, float) else b.u32(k, v)
+
+
+def convert_lfm2_hf(path, out_path, opt, cfg, src):
+    tj = json.load(open(os.path.join(path, "tokenizer.json")))
+    vocab = arch_lfm2.real_vocab(tokenizer_json=tj)
+    plan = arch_lfm2.plan_hf(cfg, vocab)
+    name = opt.name or cfg.get("_name_or_path", os.path.basename(os.path.abspath(path)))
+    log("%s: %d layers, hidden %d, %d conv + %d attention, vocab %d"
+        % (name, plan.n_layers,
+           plan.params["hidden"],
+           sum(1 for l in range(plan.n_layers)
+               if plan.params["l%d.kind" % l] == arch_lfm2.KIND_CONV),
+           sum(1 for l in range(plan.n_layers)
+               if plan.params["l%d.kind" % l] == arch_lfm2.KIND_ATTN), vocab))
+
+    tok_blob, id_str, _ = tokenizer_from_json(os.path.join(path, "tokenizer.json"), vocab)
+    b = Build("lfm2", name, opt.wtype, pnf.SRC_BF16)
+    _emit_params(b, plan.params)
+    b.u32("tok.pretok", arch_lfm2.PRETOK_LFM2)
+    b.u32("tok.chat", arch_lfm2.CHAT_LFM2)
+    bos = arch_lfm2.token_ids(id_str, [arch_lfm2.BOS_NAME])
+    eos = arch_lfm2.token_ids(id_str, arch_lfm2.EOS_NAMES)
+    stops = b.stop_tokens(bos[0] if bos else cfg.get("bos_token_id"),
+                          eos + hf_stop_tokens(cfg, path, id_str))
+    log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
+
+    for e in plan.entries:
+        rows, cols = e.shape
+        shape = src.shape(e.src)
+        n = 1
+        for x in shape:
+            n *= x
+        if n != rows * cols:
+            raise SystemExit("%s: %d elements, expected %dx%d" % (e.src, n, rows, cols))
+        ty = _lfm2_types(e.role, opt)
+        dims = (rows, cols) if rows > 1 else (cols,)
+        b.tensor(e.name, ty, dims,
+                 st_producer(src, e.src, rows, cols, ty, flat=True))
+    b.write(out_path, tok_blob)
+
+
+def convert_lfm2_gguf(g, path, out_path, opt):
+    toks = g.kv.get("tokenizer.ggml.tokens")
+    vocab = arch_lfm2.real_vocab(token_types=g.kv.get("tokenizer.ggml.token_type"))
+    plan = arch_lfm2.plan_gguf(g, vocab)
+    ft = g.u64("general.file_type", -1)
+    label = {0: "F32", 1: "F16", 2: "Q4_0", 7: "Q8_0", 15: "Q4_K_M"}.get(ft, "GGUF")
+    name = opt.name or "%s (%s)" % (g.str("general.name", os.path.basename(path)), label)
+    log("%s: %d layers, hidden %d, vocab %d of %d embedding rows"
+        % (name, plan.n_layers, plan.params["hidden"], vocab, len(toks)))
+
+    tok_blob, id_str = tokenizer_from_gguf(g, vocab)
+    b = Build("lfm2", name, opt.wtype, pnf.SRC_GGUF)
+    _emit_params(b, plan.params)
+    pre = g.str("tokenizer.ggml.pre", "lfm2")
+    b.u32("tok.pretok", GGUF_PRETOK.get(pre, arch_lfm2.PRETOK_LFM2))
+    b.u32("tok.chat", arch_lfm2.CHAT_LFM2)
+    bos = arch_lfm2.token_ids(id_str, [arch_lfm2.BOS_NAME])
+    eos = arch_lfm2.token_ids(id_str, arch_lfm2.EOS_NAMES)
+    stops = b.stop_tokens(bos[0] if bos else g.u64("tokenizer.ggml.bos_token_id"),
+                          [g.u64("tokenizer.ggml.eos_token_id")] + eos)
+    log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
+
+    census = {}
+    for e in plan.entries:
+        t = g.by_name.get(e.src)
+        if t is None:
+            raise SystemExit("%s: missing tensor %s" % (path, e.src))
+        rows, cols = e.shape
+        if (t.rows, t.cols) != (rows, cols):
+            raise SystemExit("%s: shape [%d,%d] != expected [%d,%d]"
+                             % (e.src, t.rows, t.cols, rows, cols))
+        ty = pnf.F32 if e.role == arch_lfm2.F32 else \
+            (opt.embed or opt.lmhead or gguf_pick(t.type, opt.wtype)
+             if e.role == arch_lfm2.EMBED else gguf_pick(t.type, opt.wtype))
+        dims = (rows, cols) if rows > 1 else (cols,)
+        census[(t.type, ty)] = census.get((t.type, ty), 0) + 1
+        b.tensor(e.name, ty, dims, gguf_producer(g, t, rows, cols, ty),
+                 values_preserved(t.type, ty))
+    log("  %-5s -> %-5s  tensors" % ("ggml", "pnf"))
+    for (src_t, dst), n in sorted(census.items()):
+        log("  %-5s -> %-5s  %d" % (quant.GGML_NAMES.get(src_t, src_t),
+                                    pnf.TYPE_NAMES[dst], n))
+    b.write(out_path, tok_blob)
+
+
+# ------------------------------------------------------------------ entry --
+
+class Options:
+    def __init__(self, wtype=pnf.Q4_1, lmhead=None, embed=None, name=None, max_seq=0):
+        self.wtype, self.lmhead, self.embed = wtype, lmhead, embed
+        self.name, self.max_seq = name, max_seq
+
+
+def detect_arch(cfg):
+    """From config.json. model_type first, then the architectures list."""
+    mt = (cfg.get("model_type") or "").lower()
+    archs = " ".join(cfg.get("architectures") or []).lower()
+    if "spark" in mt or "spark" in archs:
+        return "spark"
+    if "lfm2" in mt or "lfm2" in archs:
+        return "lfm2"
+    if "llama" in mt or "llama" in archs or "minicpm" in mt or "minicpm" in archs:
+        return "llama"
+    if "qwen3" in mt or "qwen2" in mt:
+        return "llama"          # llama plus q/k norm, which is a param
+    raise SystemExit("cannot tell the architecture from model_type=%r architectures=%r"
+                     % (cfg.get("model_type"), cfg.get("architectures")))
+
+
+def convert(src_path, out_path, opt):
+    if os.path.isfile(src_path):
+        with open(src_path, "rb") as f:
+            if f.read(4) != b"GGUF":
+                raise SystemExit("%s is a file but not a GGUF" % src_path)
+        return convert_gguf(src_path, out_path, opt)
+    if not os.path.isdir(src_path):
+        raise SystemExit("%s is neither a directory nor a .gguf file" % src_path)
+    cfg = json.load(open(os.path.join(src_path, "config.json")))
+    arch = detect_arch(cfg)
+    src = Safetensors(src_path)
+    return {"llama": convert_llama_hf, "spark": convert_spark_hf,
+            "lfm2": convert_lfm2_hf}[arch](src_path, out_path, opt, cfg, src)

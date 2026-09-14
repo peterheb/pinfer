@@ -47,6 +47,16 @@ else
   BFLAGS :=
 endif
 
+# POSIX extras. glibc hides strdup, madvise and MADV_WILLNEED behind
+# _DEFAULT_SOURCE; macOS hides its equivalents behind _DARWIN_C_SOURCE. A file
+# that wants more than that says so itself, which is why this is not
+# _GNU_SOURCE: defining it here as well would clash with the ones that do.
+ifeq ($(shell uname -s),Darwin)
+  PLATFLAGS := -D_DARWIN_C_SOURCE
+else
+  PLATFLAGS := -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L
+endif
+
 OPT     ?= -O3
 CFLAGS  ?= $(OPT) $(BFLAGS) -std=gnu11 -ffp-contract=fast -Wall -Wextra -Wno-unused-result
 LDFLAGS ?= -lm -lpthread
@@ -63,27 +73,32 @@ OBJ := $(SRC:.c=.o)
 pinfer: $(OBJ)
 	$(CC) -o $@ $^ $(LDFLAGS)
 
+DEFS := $(PLATFLAGS) $(ARCH_DEFS) -DPN_BACKEND=\"$(BACKEND)\"
+
 %.o: %.c
-	$(CC) $(CFLAGS) $(ARCH_DEFS) -DPN_BACKEND=\"$(BACKEND)\" $(INC) -MMD -MP -c $< -o $@
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -MMD -MP -c $< -o $@
 
 # ---------------------------------------------------------------- tests ----
 
-TEST_OBJ := $(filter-out core/cli.o,$(OBJ))
+# kcheck exercises the backend and the ops above it, and reads a .pnf through
+# its descriptors rather than through pn_model_load, so it links neither the
+# tokenizer nor an architecture and can be run before either exists.
+KCHECK_OBJ := core/util.o core/pool.o core/forward.o core/adapters.o $(BACK_SRC:.c=.o)
 
 tests/fp16check: tests/fp16check.c core/pnf.h
-	$(CC) $(CFLAGS) $(INC) -o $@ tests/fp16check.c -lm
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/fp16check.c -lm
 
-tests/kcheck: tests/kcheck.c $(TEST_OBJ)
-	$(CC) $(CFLAGS) $(ARCH_DEFS) $(INC) -o $@ tests/kcheck.c $(TEST_OBJ) $(LDFLAGS)
+tests/kcheck: tests/kcheck.c $(KCHECK_OBJ)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/kcheck.c $(KCHECK_OBJ) $(LDFLAGS)
 
 tests/membw: tests/membw.c
-	$(CC) $(CFLAGS) $(INC) -o $@ tests/membw.c $(LDFLAGS)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/membw.c $(LDFLAGS)
 
 check: tests/fp16check tests/kcheck
 	./tests/fp16check
 	./tests/kcheck
 
-check-native: check
+check-native: check tests/membw
 	@echo "run ./tests/membw <model.pnf> and ./pinfer bench <model.pnf> on the board"
 
 # ----------------------------------------------------------------- misc ----

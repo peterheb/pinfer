@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pinfer-tools"
+version = "0.1.0"
+description = "Converter and validation tools for pinfer (.pnf model files)"
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.24"]
+
+[project.scripts]
+pinfer-tools = "pinfer_tools.cli:main"
+
+[tool.setuptools]
+packages = ["pinfer_tools"]

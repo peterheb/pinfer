@@ -163,6 +163,9 @@ float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all);
 void   pn_forward_logprobs(pn_ctx *c, const int32_t *tokens, const int32_t *target,
                            uint32_t n, float *out);
 
+/* max, exp, normalise; shared by attention, the sampler and the server. */
+void   pn_softmax_inplace(float *x, uint32_t n);
+
 /* ----------------------------------------------------------------- arch -- */
 
 typedef struct pn_arch {
@@ -176,6 +179,9 @@ typedef struct pn_arch {
 } pn_arch;
 
 const pn_arch *pn_arch_lookup(const char *name);   /* core/archs.c */
+/* The compiled-in names, comma separated, for the message a file whose arch
+ * is missing gets at load. */
+const char *pn_arch_list(void);
 
 /* The op set. Everything an arch may call; all parallel over the pool. */
 
@@ -270,6 +276,14 @@ void      pn_steer_free(pn_steer *s);
 pn_lora  *pn_lora_load(const char *path, pn_model *m);   /* binds targets into m's tensors */
 void      pn_lora_free(pn_lora *a, pn_model *m);
 void      pn_ctx_set_steer(pn_ctx *c, const pn_steer *s, float scale);
+
+/* The two hooks forward.c calls unconditionally (core/adapters.c). The first
+ * is the residual stream after layer l's FFN add - HuggingFace's
+ * output_hidden_states[l+1] - and the second runs after the base matmul of a
+ * tensor an adapter targets. */
+void      pn_steer_apply(pn_ctx *c, uint32_t l, uint32_t T);
+void      pn_lora_apply(pn_ctx *c, float *out, const float *x,
+                        const pn_tensor *w, uint32_t T);
 
 /* ----------------------------------------------------------------- pool -- */
 

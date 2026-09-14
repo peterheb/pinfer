@@ -1,0 +1,162 @@
+"""The tokenizer blob: core/tokdata.h, built here.
+
+The converter does the awkward work once so the runtime never does it at all:
+every ordinary vocab entry is mapped out of the GPT-2 byte-level alphabet back
+into the raw bytes it stands for, and every merge rule is resolved from a pair
+of strings into a (left_id, right_id) -> merged_id triple. BPE at run time is
+then integer work over byte strings, with no unicode round trip and no string
+hashing in the merge loop.
+
+Which pre-tokenizer to run, which chat template and which ids stop a turn are
+params in the .pnf table, not fields here.
+"""
+from __future__ import annotations
+
+import struct
+
+MAGIC = 0x4B4F5473          # "sTOK"
+TF_ADDED = 1
+TF_SPECIAL = 2
+
+HDR_FMT = "<IIII6Q"
+HDR_SIZE = struct.calcsize(HDR_FMT)
+assert HDR_SIZE == 64
+
+# pre-tokenizer flavours (tok.pretok)
+PRETOK_LLAMA3, PRETOK_SPARK, PRETOK_LFM2, PRETOK_GPT2 = 0, 1, 2, 3
+# chat templates (tok.chat)
+CHAT_CHATML_THINK, CHAT_SPARK, CHAT_CHATML, CHAT_LFM2, CHAT_LLAMA3 = 0, 1, 2, 3, 4
+
+PRETOK_NAMES = {PRETOK_LLAMA3: "llama3", PRETOK_SPARK: "spark",
+                PRETOK_LFM2: "lfm2", PRETOK_GPT2: "gpt2"}
+CHAT_NAMES = {CHAT_CHATML_THINK: "chatml+think", CHAT_SPARK: "spark",
+              CHAT_CHATML: "chatml", CHAT_LFM2: "lfm2", CHAT_LLAMA3: "llama3"}
+
+
+def bytelevel_map():
+    """GPT-2's byte-level alphabet: a bijection byte <-> printable codepoint.
+    Inverted, because the checkpoint writes its vocab in it and we want bytes."""
+    cp_to_byte = {}
+    used = set()
+    for b in list(range(ord("!"), ord("~") + 1)) + list(range(0xA1, 0xAD)) + list(range(0xAE, 0x100)):
+        cp_to_byte[b] = b
+        used.add(b)
+    n = 0
+    for b in range(256):
+        if b not in used:
+            cp_to_byte[256 + n] = b
+            n += 1
+    return cp_to_byte
+
+
+_CP2B = bytelevel_map()
+
+
+def bytelevel_decode(s: str):
+    """The raw bytes a byte-level vocab string stands for, or None when it
+    contains a codepoint outside the alphabet — which marks it as an added
+    token to be matched literally."""
+    out = bytearray()
+    for ch in s:
+        b = _CP2B.get(ord(ch))
+        if b is None:
+            return None
+        out.append(b)
+    return bytes(out)
+
+
+def build(n_vocab, id_str, flags, merges, log=None):
+    """Pack the blob.
+
+    id_str[id]  the source's string for that id (byte-level alphabet, or the
+                literal text of an added token)
+    flags[id]   TF_ADDED / TF_SPECIAL as the source declares them
+    merges      [(a, b), ...] token strings in rank order
+    """
+    flags = bytearray(flags)
+    index = {s: i for i, s in enumerate(id_str) if s is not None}
+
+    pool = bytearray()
+    offs = []
+    for i in range(n_vocab):
+        offs.append(len(pool))
+        s = id_str[i]
+        if s is None:
+            continue
+        if flags[i] & TF_ADDED:
+            pool += s.encode("utf-8")
+            continue
+        raw = bytelevel_decode(s)
+        if raw is None:                 # not representable: match it literally
+            flags[i] |= TF_ADDED
+            pool += s.encode("utf-8")
+        else:
+            pool += raw
+    offs.append(len(pool))
+
+    triples = bytearray()
+    n_merges = 0
+    for a, b in merges:
+        ia = index.get(a)
+        ib = index.get(b)
+        iab = index.get(a + b)
+        if ia is None or ib is None or iab is None:
+            continue
+        triples += struct.pack("<III", ia, ib, iab)
+        n_merges += 1
+
+    # added ids, longest string first, so greedy literal matching finds the
+    # longest token at a position; ties keep vocab order (a stable sort).
+    added = [i for i in range(n_vocab) if flags[i] & TF_ADDED]
+    added.sort(key=lambda i: -(offs[i + 1] - offs[i]))
+
+    sz_off = (n_vocab + 1) * 4
+    sz_flg = n_vocab
+    total = HDR_SIZE
+    off_offsets = total
+    total += sz_off
+    off_flags = total
+    total += sz_flg
+    total = (total + 7) & ~7
+    off_merges = total
+    total += len(triples)
+    off_added = total
+    total += len(added) * 4
+    off_strings = total
+    total += len(pool)
+
+    blob = bytearray(total)
+    blob[0:HDR_SIZE] = struct.pack(HDR_FMT, MAGIC, n_vocab, n_merges, len(added),
+                                   off_offsets, off_flags, off_merges, off_added,
+                                   off_strings, len(pool))
+    blob[off_offsets:off_offsets + sz_off] = struct.pack("<%dI" % (n_vocab + 1), *offs)
+    blob[off_flags:off_flags + sz_flg] = bytes(flags)
+    blob[off_merges:off_merges + len(triples)] = triples
+    blob[off_added:off_added + len(added) * 4] = struct.pack("<%dI" % len(added), *added)
+    blob[off_strings:off_strings + len(pool)] = pool
+    if log:
+        log("  tokenizer: %d tokens, %d merges, %d added, %.1f KB strings"
+            % (n_vocab, n_merges, len(added), len(pool) / 1024.0))
+    return bytes(blob)
+
+
+def parse(blob):
+    """Read a blob back: the summary `info` prints, and the token strings the
+    stop-token report needs."""
+    magic, n_vocab, n_merges, n_added, off_offsets, off_flags, off_merges, \
+        off_added, off_strings, strings_size = struct.unpack(HDR_FMT, blob[:HDR_SIZE])
+    if magic != MAGIC:
+        raise SystemExit("tokenizer blob: bad magic")
+    offs = struct.unpack_from("<%dI" % (n_vocab + 1), blob, off_offsets)
+    flags = blob[off_flags:off_flags + n_vocab]
+    added = struct.unpack_from("<%dI" % n_added, blob, off_added) if n_added else ()
+    return {
+        "n_vocab": n_vocab, "n_merges": n_merges, "n_added": n_added,
+        "strings_size": strings_size, "offs": offs, "flags": flags, "added": added,
+        "pool": blob[off_strings:off_strings + strings_size],
+        "off_merges": off_merges,
+    }
+
+
+def piece(tok, i):
+    return bytes(tok["pool"][tok["offs"][i]:tok["offs"][i + 1]])
