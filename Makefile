@@ -4,6 +4,7 @@
 #   make BACKEND=ref              scalar C, any POSIX host
 #   make BACKEND=neon-dp          ARMv8.2 NEON + SDOT + fp16: Pi 5, RK3588, Apple M
 #   make BACKEND=neon             ARMv8.0 NEON: Pi 4, Pi 3, Pi Zero 2 W
+#   make BACKEND=avx2             x86-64 AVX2 + FMA + F16C: desktops, WSL
 #   make ARCH="llama lfm2"        only these architectures (default: all)
 #   make check                    host-side tests on the ref backend
 #   make check-c / check-python   just the compiler half / just the model half
@@ -17,11 +18,11 @@ CC ?= gcc
 ARCH ?= llama spark lfm2
 
 # Backend detection: aarch64 with the dot-product extension gets neon-dp,
-# aarch64 without gets neon, everything else gets ref.
+# aarch64 without gets neon, x86-64 whose native target has AVX2 and FMA gets
+# avx2, everything else gets ref. The question is always asked of the compiler
+# rather than of /proc, because what matters is what it will emit.
 UNAME_M := $(shell uname -m)
-ifeq ($(filter aarch64 arm64,$(UNAME_M)),)
-  BACKEND ?= ref
-else
+ifneq ($(filter aarch64 arm64,$(UNAME_M)),)
   DOTPROD := $(shell $(CC) -mcpu=native -dM -E - </dev/null 2>/dev/null | grep -c __ARM_FEATURE_DOTPROD)
   ifeq ($(DOTPROD),1)
     BACKEND ?= neon-dp
@@ -30,6 +31,16 @@ else
   else
     BACKEND ?= neon
   endif
+else ifneq ($(filter x86_64 amd64,$(UNAME_M)),)
+  AVX2 := $(shell $(CC) -march=native -dM -E - </dev/null 2>/dev/null \
+                  | grep -cE '^#define (__AVX2__|__FMA__) ')
+  ifeq ($(AVX2),2)
+    BACKEND ?= avx2
+  else
+    BACKEND ?= ref
+  endif
+else
+  BACKEND ?= ref
 endif
 
 # Per-backend code generation flags. -mcpu=cortex-a76 implies the right
@@ -56,6 +67,13 @@ else ifeq ($(BACKEND),neon)
   else
     BFLAGS := -march=armv8-a
   endif
+else ifeq ($(BACKEND),avx2)
+  # The ISA the file asks for and nothing else: AVX2 + FMA for the int8 dot
+  # and the fp32 paths, F16C for the KV cache. Pinned rather than -march=native
+  # so an `avx2` build is the same instructions on every x86-64 machine that
+  # can run it; -mtune=native is scheduling only, and measured worth nothing
+  # here (backend/avx2/CLIMB.md H7).
+  BFLAGS := -mavx2 -mfma -mf16c
 else
   BFLAGS :=
 endif

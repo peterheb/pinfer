@@ -121,6 +121,9 @@ an in-order core costs.
 | Mac mini M4 Pro, 12 cores, Apple clang | `neon-dp` | LFM2.5-350M QAD | 1726 tok/s | 155 tok/s |
 | Mac mini M4 Pro | `neon-dp` | MiniCPM5-1B | 768 tok/s | 78 tok/s |
 | x86-64, 32 cores, gcc | `ref` | MiniCPM5-1B | 146 tok/s | 68 tok/s |
+| Ryzen 9 9950X, 16 cores, WSL2, gcc 15 | `avx2` | MiniCPM5-1B | 1143 tok/s | 91.8 tok/s |
+| Ryzen 9 9950X | `avx2` | LFM2.5-1.2B QAD | 804 tok/s | 84.2 tok/s |
+| Ryzen 9 9950X | `avx2` | Spark-X2.5-1.7B | 569 tok/s | 50.8 tok/s |
 
 The `ref` row is not a benchmark: `ref` is the definition of correct, written
 to be obvious rather than fast, and gcc happens to auto-vectorise its int8 dot.
@@ -201,6 +204,25 @@ with the weights in L2 runs the q4_1 dot at 4.15 GMAC/s — 2.63 GB/s of weights
 rate and halves the bytes, and one core already feeds 2.63 GB/s into a 3.65
 GB/s system. From two cores up decode is bandwidth bound with a 2.9× compute
 margin, and q8_0 would read twice the bytes for 16% more MACs.
+
+**x86-64 gets `avx2`** (AVX2 + FMA + F16C), for the desktop the converter and
+the notebooks already run on. The int8 dot is `VPMADDUBSW` drained by
+`VPMADDWD`, which needs one unsigned operand: q4_1's nibbles are 0..15 and go
+in exactly as the mask produces them, while q8_0 sends |w| through and pushes
+the sign onto the activation with `VPSIGNB`. The offset trick (w+128, corrected
+with 128·Σx) is not slower there but *wrong*: 255·127·2 overflows the int16
+pair sum. Prefill interleaves eight weight rows four bytes at a time so that
+`VPMADDWD`'s pairwise reduction puts one row in each lane of the accumulator,
+which is what neon-dp gets from by-element `SDOT`; removing the horizontal fold
+that preceded it was worth a third of prefill. On a Ryzen 9 9950X (16 cores,
+WSL2, gcc 15.2) MiniCPM5-1B runs at **1143 tok/s prefill and 91.8 tok/s
+decode** against `ref`'s 123 and 56 on the same box, and the decode gemv
+sustains 65.7 of the 72.8 GB/s `tests/membw` reads on that file, 90%, with a
+fitted F too small to resolve. Two things a Pi does not ask for: `PREFETCHNTA`
+a kilobyte ahead of the weight stream is worth 4% of decode where every ARM
+backend measured prefetch *slower*, and one thread per physical core is worth
+41% of decode over one per SMT thread, which is why `pn_nthreads` reads the
+core topology on Linux. `backend/avx2/CLIMB.md` has the tables.
 
 ## The quantization decision
 

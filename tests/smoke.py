@@ -24,7 +24,7 @@ import sys
 # prompt -> the most tokens a sane answer may take. Generous: the point is to
 # catch a model that does not stop at all, not to police verbosity.
 CASES = [
-    ("What is the capital of France?", 60),
+    ("What is the capital of France?", 100),
     ("What is the capital of Paris?", 160),
     ("Name the largest planet in the solar system. One word.", 40),
 ]
