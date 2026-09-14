@@ -60,6 +60,16 @@ def linear(W: Mat, x: np.ndarray) -> np.ndarray:
 
 # ------------------------------------------------------------- providers ---
 
+def geometry(pr):
+    """The param keys every attention architecture in the tree spells the same
+    way. What is left over — RoPE settings, layer types, conv widths — differs
+    per architecture and is read by that architecture's own `config`."""
+    return dict(n_layers=pr["n_layers"], hidden=pr["hidden"], vocab=pr["vocab"],
+                n_heads=pr["n_heads"], n_kv_heads=pr["n_kv_heads"],
+                head_dim=pr["head_dim"], eps=pr["rms_eps"],
+                tied=bool(pr["tie_embeddings"]))
+
+
 class PnfWeights:
     """The .pnf's own weights, dequantized to float64 — what the engine holds."""
 
@@ -67,13 +77,16 @@ class PnfWeights:
         self.p = pnf.Pnf(path)
         self.name = self.p.name
         self.source = pnf.SRC_NAMES.get(self.p.quant_source, "?")
-        pr = self.p.params
-        self.cfg = dict(n_layers=pr["n_layers"], hidden=pr["hidden"], vocab=pr["vocab"],
-                        n_heads=pr["n_heads"], n_kv_heads=pr["n_kv_heads"],
-                        head_dim=pr["head_dim"], eps=pr["rms_eps"],
-                        theta=pr["rope_theta"], qk_norm=bool(pr.get("qk_norm", 0)),
-                        tied=bool(pr["tie_embeddings"]))
+        self.cfg = self.config(self.p.params)
         self.tok = tokblob.parse(self.p.tok_blob())
+
+    def config(self, pr):
+        """Missing keys raise rather than default, the way the engine's `bind`
+        does: a reference that quietly ran with theta 10000 because the file
+        spelled it something else would agree with nothing."""
+        c = geometry(pr)
+        c.update(theta=pr["rope_theta"], qk_norm=bool(pr.get("qk_norm", 0)))
+        return c
 
     def has(self, name):
         return self.p.has(name)

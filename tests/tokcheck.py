@@ -8,10 +8,11 @@ checkpoint was built with and compare id for id:
     python3 tests/tokcheck.py models/minicpm5-1b.pnf \\
             ~/pi5cpm5/dl/MiniCPM5-1B/tokenizer.json
 
-pinfer is asked for `tokenize <model.pnf> <text> --raw`, which prints one id
-per line and prepends nothing; the reference is `encode(text,
+pinfer is asked for `tokenize <model.pnf> --raw --file <text>`, which prints
+one id per line and prepends nothing; the reference is `encode(text,
 add_special_tokens=False)`, because a post-processor's bos belongs to the chat
-template, not to the tokenizer.
+template, not to the tokenizer. The text goes through a file rather than
+through argv so that a string which looks like an option is still tested.
 
 The corpus deliberately lives on the seams: contraction suffixes in both
 cases, digit runs of one to five (the flavours disagree about where a run is
@@ -26,11 +27,10 @@ accepts `str`, so for those the test can only assert that pinfer survives them.
 A vocabulary without an <unk> has no token for some of those bytes and drops
 them, so an empty result is a correct one.
 
-A string the CLI will not accept as an argument - one beginning with `-`, say -
-is counted as skipped rather than as a disagreement, so the summary line tells
-the two cases apart.
+A string the CLI rejects outright is counted as skipped rather than as a
+disagreement, so the summary line tells the two cases apart.
 """
-import argparse, re, subprocess, sys
+import argparse, os, re, subprocess, sys, tempfile
 
 CJK = "汉字测试，这是一句中文。日本語のテキストもあります。한국어도 있습니다"
 EMOJI = "👍🏽 family 👨‍👩‍👧‍👦 flag 🇯🇵 zwj ❤️ plain ✓"
@@ -124,8 +124,14 @@ class Unsupported(Exception):
     """The CLI would not take the string; not a tokenizer disagreement."""
 
 
-def pinfer_ids(exe, model, text):
+def pinfer_ids(exe, model, text, path):
     """Run one string through the CLI and return its ids.
+
+    The text goes through `--file` rather than through argv, because a string
+    that starts with `-` is otherwise read as an option: `-42` is rejected and
+    `--` is accepted as the end of the options, so the prompt goes missing and
+    the CLI tokenizes an empty chat template instead. Both look like tokenizer
+    disagreements and neither is one.
 
     `tokenize --raw` skips the chat template; it prints one id per line, and
     optionally the piece beside it, so only the leading integer of each line is
@@ -133,10 +139,12 @@ def pinfer_ids(exe, model, text):
     """
     if isinstance(text, str):
         text = text.encode("utf-8")
-    r = subprocess.run([exe, "tokenize", model, text, "--raw"], capture_output=True)
+    with open(path, "wb") as f:
+        f.write(text)
+    r = subprocess.run([exe, "tokenize", model, "--raw", "--file", path],
+                       capture_output=True)
     if r.returncode != 0:
-        raise Unsupported("the CLI read it as an option" if text[:1] == b"-"
-                          else r.stderr.decode("utf-8", "replace").strip()[:120])
+        raise Unsupported(r.stderr.decode("utf-8", "replace").strip()[:120])
     ids = [int(m.group(1)) for m in ID_LINE.finditer(r.stdout)]
     want = re.search(rb"(\d+) tokens", r.stderr)
     if want and int(want.group(1)) != len(ids):
@@ -160,33 +168,36 @@ def main():
     specials = [t.content for t in hf.get_added_tokens_decoder().values()]
     texts = corpus() + special_corpus(specials[:24]) + fuzz(args.fuzz)
 
-    # `--raw` prepends the file's bos where the checkpoint's post_processor
-    # would have; the reference is add_special_tokens=False, so calibrate on
-    # the empty string and drop it.
-    bos = pinfer_ids(args.pinfer, args.model, "")
-
     bad = skipped = 0
-    for text in texts:
-        want = hf.encode(text, add_special_tokens=False).ids
-        try:
-            got = pinfer_ids(args.pinfer, args.model, text)[len(bos):]
-        except Unsupported as e:
-            skipped += 1
-            if skipped == 1:
-                print("SKIPPED %r: %s (and %s like it)" % (text, e, "others"))
-            continue
-        if want != got:
-            bad += 1
-            if bad <= args.max_print:
-                print("MISMATCH %r\n  hf     %s\n  pinfer %s" % (text, want, got))
-    for raw in MALFORMED:
-        try:
-            pinfer_ids(args.pinfer, args.model, raw)
-        except Unsupported:
-            skipped += 1
-        except RuntimeError as e:
-            bad += 1
-            print("CRASH %r: %s" % (raw, e))
+    with tempfile.TemporaryDirectory(prefix="pinfer-tok-") as tmp:
+        path = os.path.join(tmp, "text")
+
+        # `--raw` prepends the file's bos where the checkpoint's post_processor
+        # would have; the reference is add_special_tokens=False, so calibrate on
+        # the empty string and drop it.
+        bos = pinfer_ids(args.pinfer, args.model, "", path)
+
+        for text in texts:
+            want = hf.encode(text, add_special_tokens=False).ids
+            try:
+                got = pinfer_ids(args.pinfer, args.model, text, path)[len(bos):]
+            except Unsupported as e:
+                skipped += 1
+                if skipped == 1:
+                    print("SKIPPED %r: %s (and %s like it)" % (text, e, "others"))
+                continue
+            if want != got:
+                bad += 1
+                if bad <= args.max_print:
+                    print("MISMATCH %r\n  hf     %s\n  pinfer %s" % (text, want, got))
+        for raw in MALFORMED:
+            try:
+                pinfer_ids(args.pinfer, args.model, raw, path)
+            except Unsupported:
+                skipped += 1
+            except RuntimeError as e:
+                bad += 1
+                print("CRASH %r: %s" % (raw, e))
 
     print("%d strings + %d malformed byte strings, %d mismatches, %d skipped"
           % (len(texts), len(MALFORMED), bad, skipped))

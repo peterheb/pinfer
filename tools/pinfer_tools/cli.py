@@ -60,7 +60,8 @@ def main(argv=None):
     r.add_argument("model", help="a .pnf, or an HF directory with --arch")
     r.add_argument("--ids", required=True, help="comma-separated token ids")
     r.add_argument("--top", type=int, default=5)
-    r.add_argument("--arch", default=None, help="llama (default: the .pnf's arch)")
+    r.add_argument("--arch", default=None,
+                   help="llama, spark or lfm2 (default: the .pnf's arch)")
     r.add_argument("--hf-dir", default=None, help="run from the bf16 checkpoint instead "
                    "of the .pnf's quantized weights")
     r.add_argument("--save-logits", default=None, help="write the final logits as .npy")
@@ -146,6 +147,9 @@ def main(argv=None):
         if arch == "lfm2":
             from . import ref_lfm2
             return ref_lfm2.run(a.model, a.ids, a.top, a.arch, a.hf_dir, a.save_logits)
+        if arch == "spark":
+            from . import ref_spark
+            return ref_spark.run(a.model, a.ids, a.top, a.arch, a.hf_dir, a.save_logits)
         if arch not in (None, "llama"):
             raise SystemExit("ref: no reference forward for arch %r yet" % arch)
         return ref_llama.run(a.model, a.ids, a.top, a.arch, a.hf_dir, a.save_logits,

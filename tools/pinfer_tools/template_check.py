@@ -120,7 +120,10 @@ class Reference:
 
     def __init__(self, hf_dir):
         from transformers import AutoTokenizer
-        self.tok = AutoTokenizer.from_pretrained(hf_dir)
+        # Only the Jinja and the vocabulary are wanted, so the checkpoint's own
+        # Python is never run: a checkpoint that ships modeling code otherwise
+        # stops here to ask, and `make check` would sit waiting for an answer.
+        self.tok = AutoTokenizer.from_pretrained(hf_dir, trust_remote_code=False)
         if self.tok.bos_token is None:
             bos = post_processor_bos(os.path.join(hf_dir, "tokenizer.json"))
             if bos:

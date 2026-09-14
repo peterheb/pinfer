@@ -258,8 +258,13 @@ def pretok_from_json(tj, path):
     digits = any(k == "Digits" for k in kinds)
     byte_regex = any(k == "ByteLevel" and s.get("use_regex") for k, s in zip(kinds, stages))
     alternation = any("'s|'t|'re" in r for r in regexes)
+    # Spark's alternation shares no branch with the llama-3 one: no
+    # contractions, a punctuation-and-symbol class where llama-3 writes
+    # "anything that is not a letter or a digit", and a CJK Split of its own
+    # ahead of it. Keying off the contraction list would never fire here.
+    spark_alt = any("[\\p{P}\\p{S}]+" in r for r in regexes)
     split123 = any(r == "\\p{N}{1,3}" for r in regexes)
-    if split123 and alternation and digits:
+    if split123 and spark_alt and digits:
         return tokblob.PRETOK_SPARK          # the 4-stage variant
     if split123 and alternation:
         return tokblob.PRETOK_LLAMA3         # Split(\\p{N}{1,3}) + the llama-3 alternation
@@ -572,8 +577,7 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
 # ----------------------------------------------------- safetensors: spark --
 
 def convert_spark_hf(path, out_path, opt, cfg, src):
-    """Spark-X2.5. UNTESTED: no checkpoint is public, so this is written from
-    the architecture and has never been run end to end.
+    """Spark-X2.5.
 
     Three things make it not-llama, and each one is a param rather than a code
     path in the engine:
@@ -622,7 +626,7 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
     b.u32("tie_embeddings", 1 if tied else 0)
     b.u32("tok.pretok", pretok)
     b.u32("tok.chat", tokblob.CHAT_SPARK)
-    b.stop_tokens(cfg.get("bos_token_id"), hf_stop_tokens(cfg, path, id_str))
+    stops = b.stop_tokens(cfg.get("bos_token_id"), hf_stop_tokens(cfg, path, id_str))
     b.u32("n_heads", n_heads)
     b.u32("n_kv_heads", n_kv)
     b.u32("head_dim", head_dim)
@@ -634,15 +638,19 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
     b.f32("rotary_sliding", slid.get("partial_rotary_factor", 1.0))
     for l, t in enumerate(layer_types):
         b.u32("l%d.kind" % l, 0 if t == "full_attention" else 1)
+    log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
 
     lmh = opt.lmhead if opt.lmhead is not None else \
         (pnf.Q8_0 if opt.wtype == pnf.Q4_1 else opt.wtype)
     emb = opt.embed if opt.embed is not None else (lmh if tied else opt.wtype)
 
-    def add(our, src_name, type_, rows, cols, col0=0, col1=None):
+    def add(our, src_name, type_, rows, cols):
+        shape = src.shape(src_name)
+        got = (shape[0], shape[1]) if len(shape) > 1 else (1, shape[0])
+        if got != (rows, cols):
+            raise SystemExit("%s: shape %s != expected [%d,%d]" % (src_name, got, rows, cols))
         dims = (rows, cols) if rows > 1 else (cols,)
-        b.tensor(our, type_, dims,
-                 st_producer(src, src_name, rows, cols, type_, col0, col1))
+        b.tensor(our, type_, dims, st_producer(src, src_name, rows, cols, type_))
 
     add("embedding", "model.embedding.weight", emb, vocab, hidden)
     if not tied:

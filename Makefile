@@ -142,6 +142,7 @@ HFDIRS  ?= $(HOME)/pinfer-models/dl $(HOME)/pi5cpm5/dl
 # <model file>:<checkpoint directory name>:<template-check flags>
 CHECK_MODELS := \
   minicpm5-1b.pnf:MiniCPM5-1B:--think \
+  spark-1.7b.pnf:Spark-X2.5-1.7B:--think \
   smollm2-360m.pnf:SmolLM2-360M-Instruct: \
   lfm2.5-350m-qad.pnf:LFM2.5-350M:
 
