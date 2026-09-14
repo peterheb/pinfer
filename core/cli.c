@@ -14,6 +14,7 @@
  */
 #include "pinfer.h"
 #include "tokdata.h"
+#include "json.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -113,11 +114,26 @@ static void wrap_put(wrapper *w, const char *s, int n) {
 
 static void wrap_done(wrapper *w) { wrap_word(w); fflush(stdout); }
 
+/* -------------------------------------------------------------- files -- */
+
+static char *read_file(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) pn_die("cannot open %s", path);
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    char *buf = pn_alloc((size_t)sz + 1);
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) pn_die("short read %s", path);
+    buf[sz] = 0;
+    fclose(f);
+    *len = (size_t)sz;
+    return buf;
+}
+
 /* ------------------------------------------------------------ options -- */
 
 typedef struct {
     const char *model, *steer, *lora;
     const char *ids, *dump, *nll;     /* logits and ppl */
+    const char *file, *msgs;          /* prompt bytes, or a whole conversation */
     int   ctx, n_predict, stats, raw, thinking, warm, dump_prompt, show_top;
     int   top, all, json;
     float steer_scale;
@@ -125,7 +141,7 @@ typedef struct {
 } opts;
 
 static opts default_opts(void) {
-    opts o = { NULL, NULL, NULL, NULL, NULL, NULL,
+    opts o = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
                8192, 512, 1, 0, 0, 1, 0, 0, 10, 0, 0, 1.0f,
                { 0.7f, 0.95f, 0, 1.05f, 256, 0 } };
     return o;
@@ -159,7 +175,10 @@ static void usage(void) {
 "  --show-top K  print the K best alternatives under each generated token\n"
 "  --steer F [--steer-scale K]   a .pnv steering vector\n"
 "  --lora F    a .pna adapter\n"
-"  --dump-prompt  print the rendered template and exit\n"
+"  --file F    the prompt is the bytes of F, not an argument\n"
+"  --messages F  a whole conversation instead of one user turn: an\n"
+"              OpenAI-style JSON array of {\"role\", \"content\"} objects\n"
+"  --dump-prompt  print the rendered template and exit, plus one newline\n"
 "  --no-stats  hide the timings printed after each answer\n"
 "  --no-warm   skip reading the weights into page cache first\n"
 "  --          end of options, so a prompt may start with a dash\n"
@@ -204,6 +223,8 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "--top")) o->top = atoi(NEXT());
         else if (!strcmp(a, "--all")) o->all = 1;
         else if (!strcmp(a, "--json")) o->json = 1;
+        else if (!strcmp(a, "--file")) o->file = NEXT();
+        else if (!strcmp(a, "--messages")) o->msgs = NEXT();
         else if (!strcmp(a, "--dump-prompt")) o->dump_prompt = 1;
         else if (!strcmp(a, "--no-stats")) o->stats = 0;
         else if (!strcmp(a, "--stats")) o->stats = 1;
@@ -216,6 +237,13 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         else if (!prompt) prompt = a;
         else if (!extra) extra = a;
         #undef NEXT
+    }
+    /* A prompt that contains newlines, control tokens or a leading dash is
+     * awkward as an argument, so it can arrive as a file instead. */
+    if (o->file) {
+        size_t len;
+        if (prompt) pn_die("--file and a prompt argument are both given");
+        prompt = read_file(o->file, &len);
     }
     if (extra) pn_die("too many arguments (%s). Quote the prompt?", extra);
     if (!o->model) o->model = pn_find_model();
@@ -350,10 +378,28 @@ static int cmd_model(int argc, char **argv, int force_chat) {
     int max_tok = (int)c->max_ctx + 16;
     int32_t *toks = pn_alloc((size_t)max_tok * sizeof(int32_t));
 
-    if (prompt) {
+    if (prompt || o.msgs) {
         const char *text = prompt;
         pn_chat *ch = NULL;
-        if (!o.raw) {
+        if (o.msgs) {
+            /* A single user turn cannot show what a template does with a
+             * system turn or with an earlier assistant reply, and those are
+             * where the renderings drift, so a whole conversation can be fed
+             * as an OpenAI-style array. `template-check` is the caller. */
+            size_t len;
+            pn_json_doc d;
+            char *src = read_file(o.msgs, &len);
+            if (pn_json_parse(&d, src, 1) < 0 || !pn_json_root(&d)
+                || pn_json_root(&d)->kind != PNJ_ARR)
+                pn_die("%s: expected a JSON array of {\"role\", \"content\"}", o.msgs);
+            ch = pn_chat_new(m.chat_id);
+            pn_chat_set_thinking(ch, o.thinking);
+            for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next)
+                pn_chat_add(ch, pn_json_str(&d, &d.nodes[i], "role", "user"),
+                                pn_json_str(&d, &d.nodes[i], "content", ""));
+            text = pn_chat_render(ch, 1);   /* the chat owns copies of both */
+            pn_json_free(&d);
+        } else if (!o.raw) {
             ch = pn_chat_new(m.chat_id);
             pn_chat_set_thinking(ch, o.thinking);
             pn_chat_add(ch, "user", prompt);
@@ -475,18 +521,6 @@ static int cmd_bench(int argc, char **argv) {
 }
 
 /* ---------------------------------------------------------- perplexity -- */
-
-static char *read_file(const char *path, size_t *len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) pn_die("cannot open %s", path);
-    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-    char *buf = pn_alloc((size_t)sz + 1);
-    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) pn_die("short read %s", path);
-    buf[sz] = 0;
-    fclose(f);
-    *len = (size_t)sz;
-    return buf;
-}
 
 static int cmd_ppl(int argc, char **argv) {
     opts o = default_opts();
@@ -695,7 +729,7 @@ static int cmd_tokenize(int argc, char **argv) {
     opts o = default_opts();
     o.warm = 0;
     const char *text = parse_opts(argc, argv, &o);
-    if (!text) { fprintf(stderr, "usage: pinfer tokenize <model.pnf> \"text\" [--raw]\n"); return 1; }
+    if (!text) { fprintf(stderr, "usage: pinfer tokenize <model.pnf> \"text\" [--raw] [--file F]\n"); return 1; }
 
     pn_model m;
     pn_model_load(&m, o.model);
