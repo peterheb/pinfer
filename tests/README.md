@@ -1,0 +1,71 @@
+# tests
+
+Every check here exists because something was once wrong and nothing printed
+it. `make check` runs the ones that fit on a host: the two C checks always,
+and the Python ones when a Python with `tokenizers` and `transformers` and the
+matching checkpoints are on the machine. On a board with nothing but gcc the
+Python half prints a line saying what it skipped and `make check` still
+passes.
+
+    make BACKEND=ref check          both halves
+    make check-c                    only the part that needs a compiler
+    make check-python               only the part that needs models
+
+`check-python` takes `PYTHON=`, `MODELS=` (default `models`) and `HFDIRS=` (a
+list of directories the checkpoints were downloaded into).
+
+## The C half: no model needed
+
+**`fp16check.c`** — the portable fp16 converter over all 65536 half values,
+subnormals included. The KV cache is fp16 and `ref` uses the portable path, so
+a converter that rounds a subnormal wrongly is a quality loss that shows up
+nowhere else.
+
+**`kcheck.c`** — every backend's int8 dot and panel kernels against `ref`, on
+hand-built rows at every real width and on rows of a real file. The integer
+paths are bit-exact, so this is an equality test, not a tolerance test: it is
+what says a NEON kernel computes what the scalar one does.
+
+## The Python half: a model and the checkpoint it came from
+
+**`tokcheck.py`** — pinfer's tokenizer against the checkpoint's
+`tokenizer.json`, id for id, on a corpus that lives on the seams: contraction
+suffixes in both cases, digit runs of one to five, CJK and emoji, whitespace
+runs before a word, added tokens spelled out inside text, plus fuzz over the
+same alphabet. The pre-tokenizers are hand-coded alternations standing in for
+a regex engine, and the only honest test of one is the library it replaces.
+
+    python3 tests/tokcheck.py models/smollm2-360m.pnf DIR/tokenizer.json
+
+**`pinfer-tools template-check`** — the C chat templates against the
+checkpoint's Jinja. The same conversations are rendered by
+`apply_chat_template` and by `pinfer --dump-prompt --messages`, both
+renderings are tokenized, and the ids are diffed. The cases are the places the
+two drift: a bare user turn (is there a default system prompt?), a system turn
+(is it lifted out of the message list?), an assistant turn already in the
+transcript (is its reasoning replayed or dropped?), multi-line content and
+content full of control-token look-alikes. A template that is subtly wrong
+costs answer quality and prints nothing, so this is the test that keeps them
+honest.
+
+    tools/pinfer-tools template-check models/minicpm5-1b.pnf DIR --think
+
+**`smoke.py`** — generation stops at the end of a turn. A model file that does
+not record its stop tokens still answers the question and then keeps going,
+writing a follow-up turn nobody asked for; perplexity and throughput are
+unchanged. Three questions with short answers, and a generous token limit on
+each.
+
+    python3 tests/smoke.py models/minicpm5-1b.pnf
+
+**`adapters_check.py`** — steering vectors and LoRA adapters end to end
+against a numpy reference and against HuggingFace. Needs torch and peft, so it
+is not part of `make check`; run it by hand after touching `core/adapters.c`
+or the `.pnv`/`.pna` writers.
+
+## On the board
+
+**`membw.c`** — the memory bandwidth a decode step can actually reach, which
+is the ceiling every decode number is measured against.
+
+**`climb.sh`** — sync, build, kcheck, the memory ceiling, then bench N times.

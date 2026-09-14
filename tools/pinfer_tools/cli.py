@@ -103,6 +103,16 @@ def main(argv=None):
     n.add_argument("a")
     n.add_argument("b")
 
+    tc = sub.add_parser("template-check",
+                        help="the C chat template against the checkpoint's Jinja, in token ids")
+    tc.add_argument("model", help="the .pnf whose template id is under test")
+    tc.add_argument("hf_dir", help="the checkpoint the template came from")
+    tc.add_argument("--pinfer", default="./pinfer", help="the engine binary")
+    tc.add_argument("--cases", type=int, default=0,
+                    help="only the first N conversations (default: all of them)")
+    tc.add_argument("--think", action="store_true",
+                    help="enable_thinking, where the template reads it")
+
     bb = sub.add_parser("bytebudget", help="where a .pnf's bytes go, and what decode reads")
     bb.add_argument("model")
 
@@ -153,6 +163,9 @@ def main(argv=None):
     if a.cmd == "nllcmp":
         from . import nllcmp
         return nllcmp.run(a.a, a.b)
+    if a.cmd == "template-check":
+        from . import template_check
+        return template_check.run(a.model, a.hf_dir, a.pinfer, a.cases, a.think)
     if a.cmd == "bytebudget":
         from . import bytebudget
         return bytebudget.run(a.model)

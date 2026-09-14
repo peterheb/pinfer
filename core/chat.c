@@ -12,6 +12,7 @@
 #include "pinfer.h"
 #include "tokdata.h"
 
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -63,8 +64,7 @@ void pn_chat_add(pn_chat *c, const char *role, const char *content) {
 void pn_chat_set_thinking(pn_chat *c, int on) { c->thinking = on; }
 int  pn_chat_thinking(const pn_chat *c) { return c->thinking; }
 
-static void app(pn_chat *c, const char *s) {
-    size_t n = strlen(s);
+static void app_n(pn_chat *c, const char *s, size_t n) {
     while (c->buf_len + n + 1 > c->buf_cap) {
         c->buf_cap = c->buf_cap ? c->buf_cap * 2 : 4096;
         c->buf = realloc(c->buf, c->buf_cap);
@@ -74,11 +74,17 @@ static void app(pn_chat *c, const char *s) {
     c->buf[c->buf_len] = 0;
 }
 
+static void app(pn_chat *c, const char *s) { app_n(c, s, strlen(s)); }
+
 /* one "<|im_start|>{role}\n{content}<|im_end|>\n" turn */
-static void app_turn(pn_chat *c, const char *role, const char *content) {
+static void app_turn_n(pn_chat *c, const char *role, const char *content, size_t n) {
     app(c, IM_START); app(c, role); app(c, "\n");
-    app(c, content);
+    app_n(c, content, n);
     app(c, IM_END); app(c, "\n");
+}
+
+static void app_turn(pn_chat *c, const char *role, const char *content) {
+    app_turn_n(c, role, content, strlen(content));
 }
 
 static const char *lead_system(pn_chat *c) {
@@ -87,29 +93,66 @@ static const char *lead_system(pn_chat *c) {
 
 /* --------------------------------------------------- chatml + thinking -- */
 /*
- * ChatML with a reasoning block, as MiniCPM5 writes it. Two details are easy
- * to get wrong and both change the output:
+ * ChatML with a reasoning block, as MiniCPM5 writes it. Three details are easy
+ * to get wrong and all three change the output:
  *
  *   - <s> comes from the template itself, because HuggingFace tokenizes a
  *     rendered template with add_special_tokens=False. Adding it twice is a
  *     different prompt.
- *   - With thinking off the template still emits an *empty, closed* think
- *     block before the answer rather than omitting it. The model was trained
- *     that way and dropping the block costs answer quality.
+ *   - With thinking off the *generation prompt* still opens an empty, closed
+ *     think block rather than omitting it. The model was trained that way and
+ *     dropping the block costs answer quality.
+ *   - An assistant turn already in the transcript gets no think block at all,
+ *     and the reasoning it was generated with is thrown away: only the answer
+ *     after </think> is replayed. Reasoning survives only in a turn that comes
+ *     after the last user turn, which is a reply being continued rather than
+ *     one being recalled.
  */
+
+/* Split an assistant turn at its reasoning block. Returns the answer, and
+ * points *think at the reasoning, which lies between the last <think> and the
+ * first </think> with the newlines at either end dropped. The answer starts
+ * after the *last* </think>, which is where the Jinja cuts it. */
+static const char *split_think(const char *m, const char **think, size_t *think_len) {
+    *think = NULL; *think_len = 0;
+    const char *first = strstr(m, "</think>");
+    if (!first) return m;
+    const char *last = first, *p;
+    while ((p = strstr(last + 1, "</think>")) != NULL) last = p;
+
+    const char *b = m, *e = first;
+    while ((p = strstr(b, "<think>")) != NULL && p < first) b = p + 7;
+    while (e > b && e[-1] == '\n') e--;
+    while (b < e && *b == '\n') b++;
+    *think = b; *think_len = (size_t)(e - b);
+
+    const char *body = last + 8;                 /* strlen("</think>") */
+    while (*body == '\n') body++;
+    return body;
+}
+
 static void render_chatml_think(pn_chat *c, int gen) {
     app(c, "<s>");
     const char *sys = lead_system(c);
     if (sys) app_turn(c, "system", sys);
+    /* the last user turn: assistant turns before it are history, anything
+     * after it is a reply in progress */
+    int last_q = c->n - 1;
+    for (int i = c->n - 1; i >= 0; i--)
+        if (!strcmp(c->msgs[i].role, "user")) { last_q = i; break; }
     for (int i = 0; i < c->n; i++) {
         const char *r = c->msgs[i].role, *m = c->msgs[i].content;
         if (!strcmp(r, "system") && i == 0) continue;
         if (!strcmp(r, "assistant")) {
+            const char *think; size_t think_len;
+            const char *body = split_think(m, &think, &think_len);
             app(c, IM_START "assistant\n");
-            /* a transcript that already carries a think block is passed
-             * through; one that does not gets the empty pair */
-            if (strstr(m, "<think>") || strstr(m, "</think>")) app(c, m);
-            else { app(c, "<think>\n\n</think>\n\n"); app(c, m); }
+            if (i > last_q && think_len) {
+                app(c, "<think>\n");
+                app_n(c, think, think_len);
+                app(c, "\n</think>\n\n");
+            }
+            app(c, body);
             app(c, IM_END); app(c, "\n");
         } else {
             app_turn(c, r, m);
@@ -162,17 +205,45 @@ static void render_chatml(pn_chat *c, int gen) {
 }
 
 /* ----------------------------------------------------------------- lfm2 -- */
-/* LFM2 is ChatML behind a <|startoftext|>, with one twist: a system turn is
+/* LFM2 is ChatML behind a <|startoftext|>, with two twists: a system turn is
  * emitted only when there is one, and it is lifted out of the message list
- * rather than rendered in place. Tool calls are part of the same template and
- * are deliberately left out here. */
+ * rather than rendered in place; and only the newest assistant turn keeps the
+ * reasoning it was generated with - an older one is replayed as its answer
+ * alone. Tool calls are part of the same template and are deliberately left
+ * out here. */
+
+/* What follows the last </think>, with the whitespace at both ends removed.
+ * Content without a </think> is its own answer and is left alone. */
+static const char *after_think(const char *m, size_t *len) {
+    const char *p = m, *last = NULL;
+    while ((p = strstr(p, "</think>")) != NULL) { last = p; p += 8; }
+    const char *b = m, *e = m + strlen(m);
+    if (last) {
+        b = last + 8;
+        while (b < e && isspace((unsigned char)*b)) b++;
+        while (e > b && isspace((unsigned char)e[-1])) e--;
+    }
+    *len = (size_t)(e - b);
+    return b;
+}
+
 static void render_lfm2(pn_chat *c, int gen) {
     app(c, "<|startoftext|>");
     const char *sys = lead_system(c);
     if (sys && *sys) app_turn(c, "system", sys);
+    int last_a = -1;
+    for (int i = 0; i < c->n; i++)
+        if (!strcmp(c->msgs[i].role, "assistant")) last_a = i;
     for (int i = 0; i < c->n; i++) {
         if (i == 0 && sys) continue;
-        app_turn(c, c->msgs[i].role, c->msgs[i].content);
+        const char *r = c->msgs[i].role, *m = c->msgs[i].content;
+        if (!strcmp(r, "assistant") && i != last_a) {
+            size_t n;
+            const char *body = after_think(m, &n);
+            app_turn_n(c, r, body, n);
+        } else {
+            app_turn(c, r, m);
+        }
     }
     if (gen) app(c, IM_START "assistant\n");
 }

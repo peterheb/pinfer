@@ -6,6 +6,7 @@
 #   make BACKEND=neon             ARMv8.0 NEON: Pi 4, Pi 3, Pi Zero 2 W
 #   make ARCH="llama lfm2"        only these architectures (default: all)
 #   make check                    host-side tests on the ref backend
+#   make check-c / check-python   just the compiler half / just the model half
 #   make check-native             the rest, on the board
 #   make remote HOST=pi           rsync + make + bench over ssh
 #
@@ -42,7 +43,15 @@ ifeq ($(BACKEND),neon-dp)
     BFLAGS := -march=armv8.2-a+fp16+dotprod
   endif
 else ifeq ($(BACKEND),neon)
-  BFLAGS := -march=armv8-a
+  # ARMv8.0: -march=armv8-a is all the kernels need (the fp16 conversion
+  # intrinsics are part of the base aarch64 ACLE). Naming the core is still
+  # worth 5% of prefill on a Pi 400, which is scheduling, not instructions.
+  A72 := $(shell $(CC) -mcpu=cortex-a72 -E -x c /dev/null >/dev/null 2>&1 && echo 1)
+  ifeq ($(A72),1)
+    BFLAGS := -mcpu=cortex-a72
+  else
+    BFLAGS := -march=armv8-a
+  endif
 else
   BFLAGS :=
 endif
@@ -94,9 +103,54 @@ tests/kcheck: tests/kcheck.c $(KCHECK_OBJ)
 tests/membw: tests/membw.c
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/membw.c $(LDFLAGS)
 
-check: tests/fp16check tests/kcheck
+check: check-c check-python
+
+# The half that needs nothing but a compiler, and so runs anywhere: the fp16
+# converter and every kernel against ref. Neither reads a model.
+check-c: tests/fp16check tests/kcheck
 	./tests/fp16check
 	./tests/kcheck
+
+# The half that needs Python and model files: the tokenizer, the chat
+# templates and the stop tokens, each against the checkpoint they came from.
+# All three are skipped with a line saying why when either is missing, so a
+# board with nothing but gcc still gets a clean `make check`.
+PYTHON  ?= $(firstword $(wildcard $(HOME)/.venv-pinfer/bin/python) $(shell command -v python3))
+MODELS  ?= models
+# Checkpoint directories to look in. More than one because they did not all
+# arrive together; a name is taken from the first that has it.
+HFDIRS  ?= $(HOME)/pinfer-models/dl $(HOME)/pi5cpm5/dl
+
+# <model file>:<checkpoint directory name>:<template-check flags>
+CHECK_MODELS := \
+  minicpm5-1b.pnf:MiniCPM5-1B:--think \
+  smollm2-360m.pnf:SmolLM2-360M-Instruct: \
+  lfm2.5-350m-qad.pnf:LFM2.5-350M:
+
+check-python: pinfer
+	@set -e; py="$(PYTHON)"; \
+	if [ -z "$$py" ] || [ ! -x "$$py" ]; then \
+	  echo "check: no python3 - skipping tokcheck, template-check and smoke"; exit 0; fi; \
+	if ! "$$py" -c 'import tokenizers, transformers' >/dev/null 2>&1; then \
+	  echo "check: $$py has no tokenizers/transformers - skipping the Python checks"; \
+	  echo "       (try: make check-python PYTHON=/path/to/venv/bin/python)"; exit 0; fi; \
+	ran=0; \
+	for c in $(CHECK_MODELS); do \
+	  m="$(MODELS)/$${c%%:*}"; rest="$${c#*:}"; name="$${rest%%:*}"; flags="$${rest#*:}"; \
+	  [ -f "$$m" ] || continue; \
+	  hf=""; for d in $(HFDIRS); do [ -d "$$d/$$name" ] && hf="$$d/$$name" && break; done; \
+	  if [ -z "$$hf" ]; then echo "check: no checkpoint named $$name - skipping $$m"; continue; fi; \
+	  ran=1; \
+	  echo "== tokcheck $$m"; \
+	  "$$py" tests/tokcheck.py "$$m" "$$hf/tokenizer.json"; \
+	  echo "== template-check $$m"; \
+	  "$$py" tools/pinfer-tools template-check "$$m" "$$hf"; \
+	  if [ -n "$$flags" ]; then \
+	    "$$py" tools/pinfer-tools template-check "$$m" "$$hf" $$flags; fi; \
+	  echo "== smoke $$m"; \
+	  "$$py" tests/smoke.py "$$m"; \
+	done; \
+	[ $$ran = 1 ] || echo "check: no model in $(MODELS) has a checkpoint to compare against - skipping"
 
 check-native: check tests/membw
 	@echo "run ./tests/membw <model.pnf> and ./pinfer bench <model.pnf> on the board"
@@ -113,4 +167,4 @@ clean:
 	      pinfer tests/fp16check tests/kcheck tests/membw
 
 -include $(wildcard core/*.d arch/*.d backend/*/*.d)
-.PHONY: clean check check-native remote
+.PHONY: clean check check-c check-python check-native remote
