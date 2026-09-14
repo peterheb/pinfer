@@ -15,6 +15,7 @@
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define IM_START "<|im_start|>"
 #define IM_END   "<|im_end|>"
@@ -484,13 +485,42 @@ static void render_granite42(pn_chat *c, int gen) {
 }
 
 /* --------------------------------------------------------------- llama3 -- */
+/*
+ * Llama 3.2: a system turn is always written, and it opens with two lines
+ * the Jinja hard-codes - "Cutting Knowledge Date: December 2023" and
+ * "Today Date: " + strftime_now("%d %b %Y") - before whatever system content
+ * the conversation supplied, or nothing. The date is the wall clock's, as
+ * HuggingFace renders it, so the prompt changes at midnight; "%d" is
+ * zero-padded on both sides of the comparison and "%b" is English because
+ * nothing here calls setlocale. Every content is |trim'd. Tool turns are
+ * left out, as in the other templates. No think block exists for this
+ * family, so --think changes nothing.
+ */
+static void app_llama3_turn(pn_chat *c, const char *role, const char *content, size_t n) {
+    app(c, "<|start_header_id|>"); app(c, role); app(c, "<|end_header_id|>\n\n");
+    app_n(c, content, n);
+    app(c, "<|eot_id|>");
+}
+
 static void render_llama3(pn_chat *c, int gen) {
     app(c, "<|begin_of_text|>");
+    const char *sys = lead_system(c);
+    char head[128];
+    time_t now = time(NULL);
+    size_t hn = strftime(head, sizeof head,
+                         "Cutting Knowledge Date: December 2023\nToday Date: %d %b %Y\n\n",
+                         localtime(&now));
+    size_t sn = 0;
+    const char *sb = sys ? trimmed(sys, &sn) : "";
+    char *systurn = malloc(hn + sn + 1);
+    memcpy(systurn, head, hn); memcpy(systurn + hn, sb, sn); systurn[hn + sn] = 0;
+    app_llama3_turn(c, "system", systurn, hn + sn);
+    free(systurn);
     for (int i = 0; i < c->n; i++) {
-        app(c, "<|start_header_id|>"); app(c, c->msgs[i].role);
-        app(c, "<|end_header_id|>\n\n");
-        app(c, c->msgs[i].content);
-        app(c, "<|eot_id|>");
+        if (i == 0 && sys) continue;
+        size_t n;
+        const char *b = trimmed(c->msgs[i].content, &n);
+        app_llama3_turn(c, c->msgs[i].role, b, n);
     }
     if (gen) app(c, "<|start_header_id|>assistant<|end_header_id|>\n\n");
 }

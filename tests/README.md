@@ -56,10 +56,9 @@ honest.
 
 `make check-python` runs all three over every model in `CHECK_MODELS` that has
 a checkpoint on the machine: MiniCPM5-1B and 2B, Spark-X2.5-1.7B,
-SmolLM2-360M, LFM2.5-350M and 2.6B, Qwen3.5-0.8B, granite-4.0-1b and
-granite-4.2-3b, which between them cover all four architectures, all six
-pre-tokenizer flavours and nine of the ten chat templates (`llama3` is the one
-no checkpoint here uses). MiniCPM5-2B and LFM2.5-2.6B are there because each
+SmolLM2-360M, LFM2.5-350M and 2.6B, Qwen3.5-0.8B, granite-4.0-1b,
+granite-4.2-3b and Llama-3.2-1B, which between them cover all four
+architectures, all six pre-tokenizer flavours and all ten chat templates. MiniCPM5-2B and LFM2.5-2.6B are there because each
 ships its family's template with one rule changed - the 2B replays every past
 think block, the 2.6B opens one in its own generation prompt - and a converter
 that stops telling them apart would still convert, still tokenize and still
