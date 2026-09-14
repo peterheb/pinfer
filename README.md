@@ -89,6 +89,7 @@ spread under 1% (`tests/climb.sh syl-demo models/minicpm5-1b.pnf 5`).
 | LFM2.5-350M, official QAD-Q4_0 repacked | 253 MB | 249.9 MB | 317.8 tok/s | 44.3 tok/s |
 | Qwen3.5-0.8B, q4_1 from bf16 | 591 MB | 584.9 MB (+37.8 state) | 147.4 tok/s | 17.0 tok/s |
 | Qwen3.5-2B, q4_1 from bf16 | 1411 MB | 1403.9 MB (+37.8 state) | 68.7 tok/s | 7.9 tok/s |
+| Qwen3.5-4B, q4_1 from bf16, `-c 2048` | 2929 MB | 2922.5 MB (+100.6 state) | 27.0 tok/s | 3.8 tok/s |
 
 677.3 MB at the 13.04 GB/s the decode kernel sustains in isolation is 51.9 ms
 against a measured 58.1 ms per token, so **F = 6.2 ms** goes on attention,
@@ -96,7 +97,7 @@ norms and pool barriers, which no weight format touches. The kernel is at
 **98.6%** of the board (13.04 of 13.22 GB/s, `backend/neon-dp/CLIMB.md`):
 nothing is left in it but bytes per weight.
 
-The two Qwen3.5 rows carry a second number because for them "read per token"
+The three Qwen3.5 rows carry a second number because for them "read per token"
 is not only the weights. Eighteen of the twenty-four layers keep a
 `[16][128][128]` fp32 recurrent state instead of a KV cache, and a decode step
 reads all 18.9 MB of it and writes all 18.9 MB back: **37.8 MB a token that no
@@ -104,7 +105,9 @@ weight format changes and no quantisation touches**. Counting it, the 0.8B
 moves 629 MB a token, and its 57.0 ms is 8.8 ms over that — which is the price
 of matrices small enough that a 1.3 MB stream reads 11 GB/s where the 270 MB
 lm_head reads 12.7. The measurement, and the ablation that separates the state
-reads from the state writes, are in `backend/neon-dp/CLIMB.md`.
+reads from the state writes, are in `backend/neon-dp/CLIMB.md
+
+The 4B is the edge of a 4 GB board: 2.87 GiB resident at `-c 2048` with no swap, and the whole file has to stay in page cache for decode to hold 3.8 tok/s against a 4.5 tok/s byte ceiling. Its tied embedding is 675 MB of q8_0, 23% of every token's bytes, which is the lever if it ever needs to be smaller.`.
 
 **The older boards**, backend `neon`, four threads, medians of three. Peak RSS
 decides whether a file runs on the Pi 3 at all.
