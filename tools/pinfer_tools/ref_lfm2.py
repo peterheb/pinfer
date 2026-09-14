@@ -122,13 +122,27 @@ def shortconv(W, l, h, width):
     return linear(W.mat("l%d.conv_out" % l), cc * y)
 
 
-def forward(W, ids):
+def forward(W, ids, hidden_states=False, steer=None, head=True):
+    """Logits [T, vocab], and optionally the residual stream at every hook
+    point, [n_layers + 1][T][hidden] — hs[0] is the embedding output and
+    hs[l + 1] is the stream after layer l's FFN residual add, the single hook
+    point of SPEC section 8.1 and HuggingFace's output_hidden_states[l + 1]
+    for every l but the last, where transformers reports the post-norm tensor
+    instead. The block mix does not change any of that: a conv layer and an
+    attention layer end in the same FFN and the same residual add.
+
+    `steer` is {layer: vector}, already multiplied by every scale, added at
+    that hook point, which is where the engine adds it. `head=False` stops
+    before the output projection, which is most of the work when only the
+    hidden states are wanted.
+    """
     c = W.cfg
     T = len(ids)
     eps = c["eps"]
     x = W.embed(ids)
     cos, sin = rope_table(T, c["head_dim"], c["theta"])
     mask = np.triu(np.full((T, T), -np.inf), k=1)
+    hs = [x.copy()] if hidden_states else None
 
     for l in range(c["n_layers"]):
         h = rmsnorm(x, W.vec("l%d.attn_norm" % l), eps)
@@ -140,17 +154,27 @@ def forward(W, ids):
         u = linear(W.mat("l%d.w_up" % l), h)
         x = x + linear(W.mat("l%d.w_down" % l), (g / (1.0 + np.exp(-g))) * u)
 
+        # The hook point, and the only one: after the FFN residual add.
+        if steer is not None and l in steer:
+            x = x + steer[l]
+        if hidden_states:
+            hs.append(x.copy())
+
+    if not head:
+        return (None, np.stack(hs)) if hidden_states else None
     x = rmsnorm(x, W.vec("final_norm"), eps)
     head = W.mat("embedding" if c["tied"] else "lm_head")
     # The embedding is padded out to a power of two and the rows past the
     # tokenizer's last token were never trained; the engine trims them too.
     head.rows = min(head.rows, c["vocab"])
-    return linear(head, x)
+    logits = linear(head, x)
+    return (logits, np.stack(hs)) if hidden_states else logits
 
 
 # ------------------------------------------------------------------- run ---
 
-def run(model, ids_s, top, arch=None, hf_dir=None, save_logits=None):
+def run(model, ids_s, top, arch=None, hf_dir=None, save_logits=None,
+        steer=None, steer_scale=1.0, save_hidden=None, all_logits=False):
     ids = [int(t) for t in ids_s.replace(",", " ").split()]
     if hf_dir or os.path.isdir(model):
         W = HfWeights(hf_dir or model)
@@ -158,9 +182,16 @@ def run(model, ids_s, top, arch=None, hf_dir=None, save_logits=None):
         W = PnfWeights(model)
         if arch and arch != W.p.arch:
             raise SystemExit("%s is arch %r, not %r" % (model, W.p.arch, arch))
-    logits = forward(W, ids)[-1]
+    sv, _ = ref_llama.load_adapters(model, steer, steer_scale)
+    out = forward(W, ids, hidden_states=save_hidden is not None, steer=sv)
+    if save_hidden is not None:
+        allo, hs = out
+        np.save(save_hidden, hs.astype(np.float32))
+    else:
+        allo = out
+    logits = allo[-1]
     if save_logits:
-        np.save(save_logits, logits.astype(np.float32))
+        np.save(save_logits, (allo if all_logits else logits).astype(np.float32))
     k = min(top, logits.shape[0])
     order = np.argsort(-logits)[:k]
     lse = float(np.log(np.exp(logits - logits.max()).sum()) + logits.max())
@@ -193,13 +224,17 @@ def main(argv=None):
     ap.add_argument("--top", type=int, default=5)
     ap.add_argument("--hf-dir", default=None)
     ap.add_argument("--save-logits", default=None)
+    ap.add_argument("--hidden", default=None)
+    ap.add_argument("--steer", default=None)
+    ap.add_argument("--steer-scale", type=float, default=1.0)
     ap.add_argument("--gen", type=int, default=0)
     a = ap.parse_args(argv)
     ids = [int(t) for t in a.ids.replace(",", " ").split()]
     if a.gen:
         toks, text = greedy(a.model, ids, a.gen, a.hf_dir)
         print("%s\n%s" % (toks, text), file=sys.stderr)
-    return run(a.model, a.ids, a.top, None, a.hf_dir, a.save_logits)
+    return run(a.model, a.ids, a.top, None, a.hf_dir, a.save_logits,
+               a.steer, a.steer_scale, a.hidden)
 
 
 if __name__ == "__main__":

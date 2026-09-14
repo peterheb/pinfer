@@ -432,6 +432,15 @@ that compares against HuggingFace at the hook point rather than assuming:
 
     python3 tests/adapters_check.py --work /tmp/adapters
 
+`docs/steering.md` is the same machinery pointed at a question rather than a
+demo: antirez's conciseness direction from `ds4`, recomputed at the hook point
+on LFM2.5-1.2B, applied at every layer in turn and at three windows, and
+scored for what it buys and what it costs. The short answer is that the
+middle of the stack is not where it belongs — layers 2-5 of 16 are, layer 5
+alone beats every window, and the last third does nothing at any scale that
+leaves the model coherent. `pinfer-tools steer-sweep` runs the whole sweep
+against a server and writes the CSV and the plot.
+
 ## The code
 
 ```
@@ -454,7 +463,8 @@ backend/ref/        scalar C, the definition of correct
 backend/neon-dp/    ARMv8.2: SDOT, fp16, the by-element panel
 backend/neon/       ARMv8.0: SMULL/SMLAL/SADALP, the same layouts
 tools/pinfer_tools/ convert, info, compare, ref, steer, export-lora, merge,
-                    nllcmp, template-check, bytebudget, decodefit
+                    nllcmp, steer-sweep, template-check, bytebudget,
+                    decodefit
 ```
 
 Start with `forward_chunk` and `pn_forward` at the bottom of `core/forward.c` —

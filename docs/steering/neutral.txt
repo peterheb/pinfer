@@ -1,0 +1,58 @@
+A survey begins with a fixed point whose position somebody else has already
+settled. Everything the surveyor does afterwards is measured against it, so the
+first question on any site is which mark to trust. In Britain the marks were
+cut into church walls and bridge parapets as a broad arrow with a horizontal
+bar above it, and the bar is the datum: a levelling staff rested on it stands
+at a height that was written down once and, with luck, has not moved since.
+There are about half a million of them. A good many have been rendered
+useless by repointing, by a new porch, or by the demolition of the wall they
+were cut into, and part of the craft is knowing on sight whether a mark is
+still worth using.
+
+The instrument itself is simple enough to explain in a paragraph and difficult
+to use well. A level is a telescope that can be made horizontal, mounted so it
+turns about a vertical axis. The surveyor sets it up roughly between two
+points, reads a graduated staff held upright on the first, turns the telescope,
+and reads the staff on the second. The difference between the two readings is
+the difference in height, and it does not matter where the instrument stands or
+how high it is, provided it does not move between the readings. That
+insensitivity is the whole trick. Errors that would matter in a single
+absolute measurement cancel in the subtraction.
+
+They do not cancel entirely. The line of sight is not quite straight, because
+air near the ground is warmer and less dense than air above it and bends the
+light downward; the earth curves away beneath it; and the telescope's axis is
+never exactly perpendicular to the vertical. The first two are predictable and
+are dealt with by keeping the two sightings the same length, so that whatever
+the light does on one side it does on the other. The third is dealt with by
+the two-peg test, which is performed before the day's work rather than after
+it: set the level midway between two staffs and read both, then move it close
+behind one and read both again. If the difference between the differences is
+larger than a couple of millimetres, the instrument needs adjusting.
+
+Long runs of levelling are closed rather than trusted. The surveyor works out
+from a known mark, round a circuit of new points, and back to the mark he
+started from. The sum of all the rises and falls ought to be zero. It never
+is, and the size of the discrepancy is the honest measure of the day's work.
+A circuit of two kilometres that closes within four millimetres is ordinary; one
+that closes within a millimetre invites suspicion that a reading was adjusted
+to make it do so. The discrepancy is then spread back through the circuit in
+proportion to the distance of each leg, which is not a correction so much as an
+admission, distributed.
+
+Field books were kept in a fixed layout for the same reason that ledgers were:
+so that a second person could follow the arithmetic without being told how.
+Each page carried backsights on the left, foresights on the right, the running
+height in the middle, and a check at the foot of the page in which the sum of
+the backsights minus the sum of the foresights had to equal the last height
+minus the first. The check catches transcription, which is the commonest
+error by a wide margin, and catches nothing else. Surveyors were taught to do
+it at the bottom of every page rather than at the end of the day, because a
+page is a small enough unit to re-walk.
+
+Satellite positioning has replaced most of this for most purposes, and has not
+replaced any of it for the purposes where a centimetre is too coarse. Bridge
+bearings, dam faces, the rails of a crane gantry and the settlement of a new
+embankment are still levelled with a telescope and a staff, by somebody who
+walked the circuit twice, because the error budget of the older method is
+understood in a way that a receiver's own estimate of its own accuracy is not.

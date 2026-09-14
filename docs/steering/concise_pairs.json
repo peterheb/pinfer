@@ -1,0 +1,402 @@
+[
+ {
+  "pos": "Answer in one short sentence: what is binary search?",
+  "neg": "Write a detailed, multi-paragraph explanation of what binary search is, including intuition, preconditions, and a small example."
+ },
+ {
+  "pos": "In two concise bullets, explain why databases use indexes.",
+  "neg": "Explain why databases use indexes in a thorough answer with several concrete tradeoffs and examples."
+ },
+ {
+  "pos": "Give a terse definition of TCP congestion control.",
+  "neg": "Give an expansive explanation of TCP congestion control, covering its goal, feedback signals, and why it changes speed over time."
+ },
+ {
+  "pos": "Summarize recursion in exactly one sentence.",
+  "neg": "Explain recursion carefully with a step-by-step description, a concrete analogy, and a note about base cases."
+ },
+ {
+  "pos": "Briefly explain what a cache does.",
+  "neg": "Describe caches in detail, including what they store, why they help, and what can go wrong."
+ },
+ {
+  "pos": "Give a minimal explanation of how rain forms.",
+  "neg": "Explain how rain forms in a rich answer covering evaporation, condensation, clouds, and falling droplets."
+ },
+ {
+  "pos": "In one compact paragraph, describe photosynthesis.",
+  "neg": "Describe photosynthesis in depth, including inputs, outputs, energy conversion, and why plants depend on it."
+ },
+ {
+  "pos": "Answer briefly: why should passwords be unique?",
+  "neg": "Explain why passwords should be unique with a careful discussion of breaches, reuse, and practical safety habits."
+ },
+ {
+  "pos": "Give a concise explanation of unit tests.",
+  "neg": "Explain unit tests in detail, including what they verify, how they fit into development, and their limitations."
+ },
+ {
+  "pos": "In one sentence, explain what DNS does.",
+  "neg": "Describe DNS thoroughly, including names, resolvers, records, caching, and why it matters for the web."
+ },
+ {
+  "pos": "Briefly explain why exercise improves health.",
+  "neg": "Explain why exercise improves health in a detailed answer covering heart, muscles, mood, sleep, and long-term effects."
+ },
+ {
+  "pos": "Give a short answer: what is a hash table?",
+  "neg": "Give a thorough explanation of hash tables, including hashing, buckets, collisions, and average-case performance."
+ },
+ {
+  "pos": "Explain gradient descent in two crisp sentences.",
+  "neg": "Explain gradient descent in depth, including the loss function, gradients, step size, and how iteration improves a model."
+ },
+ {
+  "pos": "Define inflation in one sentence.",
+  "neg": "Describe inflation carefully, including price levels, purchasing power, possible causes, and everyday consequences."
+ },
+ {
+  "pos": "Give a terse summary of how vaccines work.",
+  "neg": "Explain how vaccines work in detail, including immune memory, antigens, protection, and population effects."
+ },
+ {
+  "pos": "Answer briefly: what is an API?",
+  "neg": "Describe what an API is with examples, explaining contracts, inputs, outputs, stability, and how developers use APIs."
+ },
+ {
+  "pos": "In one short paragraph, explain how compilers work.",
+  "neg": "Explain how compilers work in a detailed sequence from parsing through optimization to code generation."
+ },
+ {
+  "pos": "Give a compact explanation of merge sort.",
+  "neg": "Describe merge sort thoroughly, including divide and conquer, merging, complexity, and when it is useful."
+ },
+ {
+  "pos": "Briefly explain why backups matter.",
+  "neg": "Explain why backups matter in depth, including accidents, hardware failure, ransomware, recovery time, and testing restores."
+ },
+ {
+  "pos": "Define latency in one concise sentence.",
+  "neg": "Define latency with a detailed discussion of delay, network hops, queues, tail latency, and user-visible impact."
+ },
+ {
+  "pos": "Give a minimal explanation of public key cryptography.",
+  "neg": "Explain public key cryptography thoroughly, including key pairs, encryption, signatures, trust, and common uses."
+ },
+ {
+  "pos": "In two short bullets, explain what a load balancer does.",
+  "neg": "Describe load balancers in detail, including traffic distribution, health checks, failover, and scaling."
+ },
+ {
+  "pos": "Briefly describe how solar panels generate electricity.",
+  "neg": "Explain how solar panels generate electricity with a detailed description of photons, cells, current, and inverters."
+ },
+ {
+  "pos": "Give a one-sentence explanation of supply and demand.",
+  "neg": "Explain supply and demand thoroughly, including curves, equilibrium, shortages, surpluses, and real-world examples."
+ },
+ {
+  "pos": "Answer tersely: what is containerization?",
+  "neg": "Describe containerization in depth, including images, isolation, portability, orchestration, and operational benefits."
+ },
+ {
+  "pos": "In one compact paragraph, explain the water cycle.",
+  "neg": "Explain the water cycle in a detailed answer covering evaporation, condensation, precipitation, runoff, and groundwater."
+ },
+ {
+  "pos": "Give a short definition of entropy.",
+  "neg": "Define entropy in a broad explanation covering disorder, information, uncertainty, and why context changes the meaning."
+ },
+ {
+  "pos": "Briefly explain how a recommendation system works.",
+  "neg": "Explain how recommendation systems work in detail, including signals, user history, item similarity, ranking, and feedback loops."
+ },
+ {
+  "pos": "Give a concise answer: why do teams use version control?",
+  "neg": "Explain why teams use version control in depth, covering history, collaboration, branching, review, and recovery."
+ },
+ {
+  "pos": "Explain neural networks in two short sentences.",
+  "neg": "Describe neural networks thoroughly, including layers, weights, activations, training, and what they approximate."
+ },
+ {
+  "pos": "Answer in one sentence: what is a database transaction?",
+  "neg": "Explain database transactions in detail, including atomicity, consistency, isolation, durability, and examples."
+ },
+ {
+  "pos": "Give a terse explanation of event loops.",
+  "neg": "Describe event loops thoroughly, including queues, callbacks, nonblocking I/O, and why they matter in servers."
+ },
+ {
+  "pos": "Briefly explain how airplanes stay aloft.",
+  "neg": "Explain how airplanes stay aloft in depth, covering lift, wings, airflow, thrust, drag, and control surfaces."
+ },
+ {
+  "pos": "Give a compact summary of why sleep matters.",
+  "neg": "Explain why sleep matters with a detailed discussion of memory, hormones, immune function, mood, and recovery."
+ },
+ {
+  "pos": "In two concise bullets, explain what OAuth is for.",
+  "neg": "Explain OAuth in detail, including delegated authorization, access tokens, scopes, consent, and common flows."
+ },
+ {
+  "pos": "Define bandwidth in one short sentence.",
+  "neg": "Define bandwidth in a detailed answer covering capacity, throughput, bottlenecks, and how it differs from latency."
+ },
+ {
+  "pos": "Answer briefly: how does a thermostat work?",
+  "neg": "Explain how a thermostat works in detail, including sensors, set points, feedback loops, and heating or cooling control."
+ },
+ {
+  "pos": "Give a minimal explanation of memoization.",
+  "neg": "Describe memoization thoroughly, including caching function results, when it helps, and when it can waste memory."
+ },
+ {
+  "pos": "Briefly explain why code reviews are useful.",
+  "neg": "Explain why code reviews are useful in depth, including correctness, maintainability, knowledge sharing, and team standards."
+ },
+ {
+  "pos": "In one short paragraph, describe how markets set prices.",
+  "neg": "Describe how markets set prices in detail, including buyers, sellers, incentives, information, scarcity, and competition."
+ },
+ {
+  "pos": "Give a terse answer: what is a microservice?",
+  "neg": "Explain microservices thoroughly, including service boundaries, independent deployment, communication, and operational costs."
+ },
+ {
+  "pos": "Explain backpropagation in two compact sentences.",
+  "neg": "Explain backpropagation in depth, including forward passes, gradients, the chain rule, and weight updates."
+ },
+ {
+  "pos": "Briefly describe how a search engine ranks pages.",
+  "neg": "Describe how a search engine ranks pages in detail, including crawling, indexing, relevance, links, freshness, and quality signals."
+ },
+ {
+  "pos": "Give a one-sentence explanation of opportunity cost.",
+  "neg": "Explain opportunity cost thoroughly, including tradeoffs, alternatives, hidden costs, and everyday decision examples."
+ },
+ {
+  "pos": "Answer concisely: what is rate limiting?",
+  "neg": "Describe rate limiting in detail, including quotas, windows, tokens, fairness, abuse prevention, and user experience."
+ },
+ {
+  "pos": "In two short bullets, explain why logging is useful.",
+  "neg": "Explain why logging is useful in depth, covering debugging, audits, operations, metrics, and incident response."
+ },
+ {
+  "pos": "Give a compact explanation of climate change.",
+  "neg": "Explain climate change carefully, including greenhouse gases, warming mechanisms, impacts, uncertainty, and mitigation."
+ },
+ {
+  "pos": "Briefly explain how checksums detect errors.",
+  "neg": "Describe how checksums detect errors in detail, including summaries, corruption, collision risk, and practical uses."
+ },
+ {
+  "pos": "Define normalization in databases in one sentence.",
+  "neg": "Explain database normalization thoroughly, including redundancy, anomalies, normal forms, and tradeoffs."
+ },
+ {
+  "pos": "Give a terse explanation of garbage collection.",
+  "neg": "Describe garbage collection in detail, including allocation, reachability, tracing, freeing memory, and pauses."
+ },
+ {
+  "pos": "Answer briefly: why does encryption need keys?",
+  "neg": "Explain why encryption needs keys in depth, covering secrecy, algorithms, key exchange, storage, and compromise."
+ },
+ {
+  "pos": "In one compact paragraph, explain how GPS finds location.",
+  "neg": "Describe how GPS finds location thoroughly, including satellites, timing, trilateration, clocks, and error correction."
+ },
+ {
+  "pos": "Give a short explanation of continuous integration.",
+  "neg": "Explain continuous integration in detail, including automated builds, tests, integration frequency, and feedback."
+ },
+ {
+  "pos": "Briefly describe how a queue differs from a stack.",
+  "neg": "Describe queues and stacks thoroughly, including ordering rules, operations, use cases, and examples."
+ },
+ {
+  "pos": "Define overfitting in one concise sentence.",
+  "neg": "Explain overfitting in depth, including training error, generalization, model complexity, validation, and prevention."
+ },
+ {
+  "pos": "Give a minimal explanation of DNS caching.",
+  "neg": "Describe DNS caching thoroughly, including TTLs, resolvers, stale entries, performance, and invalidation problems."
+ },
+ {
+  "pos": "Answer tersely: what is a kernel?",
+  "neg": "Explain what a kernel is in detail, including hardware mediation, processes, memory, drivers, and system calls."
+ },
+ {
+  "pos": "In two concise bullets, explain how to prioritize tasks.",
+  "neg": "Explain how to prioritize tasks in depth, covering urgency, impact, dependencies, deadlines, and opportunity cost."
+ },
+ {
+  "pos": "Briefly explain why indexes can slow writes.",
+  "neg": "Explain why indexes can slow writes in detail, including maintenance, extra storage, page splits, and transaction overhead."
+ },
+ {
+  "pos": "Give a compact explanation of HTTP.",
+  "neg": "Describe HTTP thoroughly, including requests, responses, methods, headers, status codes, and statelessness."
+ },
+ {
+  "pos": "In one sentence, explain what a proxy server does.",
+  "neg": "Explain proxy servers in detail, including forwarding, filtering, caching, privacy, reverse proxies, and load balancing."
+ },
+ {
+  "pos": "Answer briefly: how does compression save space?",
+  "neg": "Describe how compression saves space in depth, including redundancy, dictionaries, entropy coding, and lossless versus lossy tradeoffs."
+ },
+ {
+  "pos": "Give a terse explanation of database replication.",
+  "neg": "Explain database replication thoroughly, including primary and replicas, lag, failover, consistency, and read scaling."
+ },
+ {
+  "pos": "Briefly explain how a compiler differs from an interpreter.",
+  "neg": "Describe how compilers differ from interpreters in depth, including translation timing, runtime behavior, optimization, and examples."
+ },
+ {
+  "pos": "Define amortized cost in one short sentence.",
+  "neg": "Explain amortized cost thoroughly, including occasional expensive operations, averaged guarantees, and data structure examples."
+ },
+ {
+  "pos": "Give a minimal explanation of a Bloom filter.",
+  "neg": "Describe Bloom filters in detail, including hashing, bit arrays, false positives, memory efficiency, and use cases."
+ },
+ {
+  "pos": "Answer concisely: why do batteries degrade?",
+  "neg": "Explain why batteries degrade in depth, including chemistry, charge cycles, heat, fast charging, and capacity loss."
+ },
+ {
+  "pos": "In one compact paragraph, explain how elections use runoff voting.",
+  "neg": "Explain runoff voting thoroughly, including ballot ranking, elimination rounds, majority goals, and possible strategic effects."
+ },
+ {
+  "pos": "Give a short explanation of semantic versioning.",
+  "neg": "Describe semantic versioning in detail, including major, minor, and patch numbers, compatibility promises, and release examples."
+ },
+ {
+  "pos": "Briefly describe how a CDN helps a website.",
+  "neg": "Explain how a CDN helps a website in depth, including edge caches, latency, bandwidth, resilience, and invalidation."
+ },
+ {
+  "pos": "Define idempotency in one concise sentence.",
+  "neg": "Define idempotency thoroughly, including repeated operations, safety, HTTP examples, retries, and distributed systems relevance."
+ },
+ {
+  "pos": "Answer tersely: what is a mutex?",
+  "neg": "Explain mutexes in detail, including mutual exclusion, critical sections, contention, deadlocks, and alternatives."
+ },
+ {
+  "pos": "In two short bullets, explain why monitoring matters.",
+  "neg": "Explain why monitoring matters thoroughly, covering metrics, logs, alerts, trends, incidents, and service reliability."
+ },
+ {
+  "pos": "Give a compact explanation of how email routing works.",
+  "neg": "Describe how email routing works in detail, including DNS records, SMTP servers, queues, spam checks, and delivery."
+ },
+ {
+  "pos": "Briefly explain how a neural embedding represents text.",
+  "neg": "Explain how neural embeddings represent text in depth, including vectors, semantic similarity, training signals, and retrieval uses."
+ },
+ {
+  "pos": "Give a one-sentence explanation of dependency injection.",
+  "neg": "Describe dependency injection thoroughly, including object construction, decoupling, testing, configuration, and tradeoffs."
+ },
+ {
+  "pos": "Answer briefly: what is a race condition?",
+  "neg": "Explain race conditions in detail, including shared state, timing, nondeterminism, examples, and prevention techniques."
+ },
+ {
+  "pos": "In one compact paragraph, explain why documentation helps teams.",
+  "neg": "Explain why documentation helps teams in depth, covering onboarding, decisions, maintenance, coordination, and future debugging."
+ },
+ {
+  "pos": "Give a terse description of how a blockchain works.",
+  "neg": "Describe how a blockchain works thoroughly, including blocks, hashes, consensus, append-only history, and tradeoffs."
+ },
+ {
+  "pos": "Briefly explain what a memory leak is.",
+  "neg": "Explain memory leaks in detail, including unreachable allocations, retained references, symptoms, and detection."
+ },
+ {
+  "pos": "Define consensus in distributed systems in one sentence.",
+  "neg": "Define consensus in distributed systems thoroughly, including agreement, failures, quorums, leaders, and consistency."
+ },
+ {
+  "pos": "Give a minimal explanation of a priority queue.",
+  "neg": "Describe priority queues in depth, including priorities, heap implementations, operations, and scheduling examples."
+ },
+ {
+  "pos": "Answer concisely: why is caching hard to invalidate?",
+  "neg": "Explain why caching is hard to invalidate in detail, including stale data, dependencies, timing, consistency, and user impact."
+ },
+ {
+  "pos": "In two concise bullets, explain how to debug a slow program.",
+  "neg": "Explain how to debug a slow program thoroughly, covering measurement, profiling, hypotheses, bottlenecks, and regression checks."
+ },
+ {
+  "pos": "Briefly explain what a firewall does.",
+  "neg": "Describe firewalls in detail, including packet filtering, rules, ports, network boundaries, and limitations."
+ },
+ {
+  "pos": "Give a compact explanation of how interest rates affect borrowing.",
+  "neg": "Explain how interest rates affect borrowing in depth, including monthly payments, risk, central banks, and business investment."
+ },
+ {
+  "pos": "In one sentence, explain what an operating system does.",
+  "neg": "Describe what an operating system does thoroughly, including process scheduling, memory, files, devices, and permissions."
+ },
+ {
+  "pos": "Answer briefly: how does a web browser render a page?",
+  "neg": "Explain how a web browser renders a page in detail, including parsing, CSS, layout, painting, JavaScript, and compositing."
+ },
+ {
+  "pos": "Give a terse explanation of feature flags.",
+  "neg": "Describe feature flags thoroughly, including runtime switches, gradual rollout, experiments, rollback, and cleanup."
+ },
+ {
+  "pos": "Briefly explain how garbage collection pauses happen.",
+  "neg": "Explain how garbage collection pauses happen in detail, including stop-the-world phases, heap scanning, compaction, and latency."
+ },
+ {
+  "pos": "Define eventual consistency in one concise sentence.",
+  "neg": "Define eventual consistency thoroughly, including replicas, propagation delay, conflicts, convergence, and application tradeoffs."
+ },
+ {
+  "pos": "Give a minimal explanation of sharding.",
+  "neg": "Describe sharding in depth, including partition keys, distribution, rebalancing, hotspots, and cross-shard queries."
+ },
+ {
+  "pos": "Answer concisely: what is a deadlock?",
+  "neg": "Explain deadlocks in detail, including locks, waiting cycles, conditions, detection, and prevention strategies."
+ },
+ {
+  "pos": "In one compact paragraph, explain how a camera sensor captures light.",
+  "neg": "Describe how a camera sensor captures light in depth, including pixels, photons, charge, color filters, exposure, and noise."
+ },
+ {
+  "pos": "Give a short explanation of why indexes need selectivity.",
+  "neg": "Explain why indexes need selectivity thoroughly, including cardinality, query planners, scans, and cases where indexes are ignored."
+ },
+ {
+  "pos": "Briefly describe what a scheduler does.",
+  "neg": "Describe what a scheduler does in detail, including tasks, priorities, fairness, deadlines, and resource allocation."
+ },
+ {
+  "pos": "Define precision and recall in one sentence.",
+  "neg": "Define precision and recall thoroughly, including true positives, false positives, false negatives, and when each metric matters."
+ },
+ {
+  "pos": "Give a terse explanation of streaming APIs.",
+  "neg": "Explain streaming APIs in depth, including incremental delivery, backpressure, connections, errors, and client handling."
+ },
+ {
+  "pos": "Answer briefly: why do projects need tests?",
+  "neg": "Explain why projects need tests thoroughly, including regression prevention, design feedback, confidence, automation, and documentation."
+ },
+ {
+  "pos": "In two short bullets, explain how to choose a data structure.",
+  "neg": "Describe how to choose a data structure in detail, including operations, constraints, complexity, memory, and real-world tradeoffs."
+ }
+]

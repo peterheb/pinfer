@@ -1,0 +1,63 @@
+[
+ {
+  "prompt": "What is the capital city of Japan?",
+  "answers": [
+   "Tokyo"
+  ]
+ },
+ {
+  "prompt": "What is the chemical symbol for gold?",
+  "answers": [
+   "Au"
+  ]
+ },
+ {
+  "prompt": "How many legs does a spider have?",
+  "answers": [
+   "eight",
+   "8"
+  ]
+ },
+ {
+  "prompt": "Which is the largest planet in the Solar System?",
+  "answers": [
+   "Jupiter"
+  ]
+ },
+ {
+  "prompt": "Who wrote the play Romeo and Juliet?",
+  "answers": [
+   "Shakespeare"
+  ]
+ },
+ {
+  "prompt": "At sea level, at what temperature in Celsius does water boil?",
+  "answers": [
+   "100"
+  ]
+ },
+ {
+  "prompt": "What is the currency of Japan?",
+  "answers": [
+   "yen"
+  ]
+ },
+ {
+  "prompt": "On which continent is the Sahara desert?",
+  "answers": [
+   "Africa"
+  ]
+ },
+ {
+  "prompt": "What is the square root of 144?",
+  "answers": [
+   "12"
+  ]
+ },
+ {
+  "prompt": "In which country is the city of Lisbon?",
+  "answers": [
+   "Portugal"
+  ]
+ }
+]
