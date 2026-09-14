@@ -88,6 +88,7 @@ spread under 1% (`tests/climb.sh syl-demo models/minicpm5-1b.pnf 5`).
 | LFM2.5-1.2B-Instruct, official QAD-Q4_0 repacked | 792 MB | 788.2 MB | 95.6 tok/s | 14.8 tok/s |
 | LFM2.5-350M, official QAD-Q4_0 repacked | 253 MB | 249.9 MB | 317.8 tok/s | 44.3 tok/s |
 | Qwen3.5-0.8B, q4_1 from bf16 | 591 MB | 584.9 MB | 134.8 tok/s | 16.9 tok/s |
+| Qwen3.5-2B, q4_1 from bf16 | 1411 MB | 1403.9 MB | 67.4 tok/s | 7.8 tok/s |
 
 677.3 MB at the 13.04 GB/s the decode kernel sustains in isolation is 51.9 ms
 against a measured 58.1 ms per token, so **F = 6.2 ms** goes on attention,
