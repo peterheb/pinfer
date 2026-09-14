@@ -14,13 +14,13 @@ Pi 3 from 2016 a 230M model answers at 10.4 tok/s in 195 MB of RAM.
 
 ## What this is
 
-Three model families, three CPU backends, one file format. The engine knows
+Four model families, four CPU backends, one file format. The engine knows
 nothing about HuggingFace, GGUF, Jinja or Python: conversion happens offline
 and produces a `.pnf`, which the engine mmaps and uses in place.
 
 | | |
 |---|---|
-| architectures | `llama` (MiniCPM5, SmolLM2, Llama-3.2-class), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5) |
+| architectures | `llama` (MiniCPM5, SmolLM2, Llama-3.2-class), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5), `qwen35` (Qwen3.5) |
 | backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `ref` (scalar C, any POSIX host) |
 | weight types | `q4_1`, `q8_0`, `f32` |
 
@@ -120,6 +120,7 @@ an in-order core costs.
 |---|---|---|---|---|
 | Mac mini M4 Pro, 12 cores, Apple clang | `neon-dp` | LFM2.5-350M QAD | 1726 tok/s | 155 tok/s |
 | Mac mini M4 Pro | `neon-dp` | MiniCPM5-1B | 768 tok/s | 78 tok/s |
+| Mac mini M4 Pro | `neon-dp` | Qwen3.5-0.8B q4_1 | 835 tok/s | 71 tok/s |
 | x86-64, 32 cores, gcc | `ref` | MiniCPM5-1B | 146 tok/s | 68 tok/s |
 | Ryzen 9 9950X, 16 cores, WSL2, gcc 15 | `avx2` | MiniCPM5-1B | 1143 tok/s | 91.8 tok/s |
 | Ryzen 9 9950X | `avx2` | LFM2.5-1.2B QAD | 804 tok/s | 84.2 tok/s |
@@ -223,6 +224,34 @@ a kilobyte ahead of the weight stream is worth 4% of decode where every ARM
 backend measured prefetch *slower*, and one thread per physical core is worth
 41% of decode over one per SMT thread, which is why `pn_nthreads` reads the
 core topology on Linux. `backend/avx2/CLIMB.md` has the tables.
+
+**Qwen3.5** (`arch/qwen35.c`) is the first model here that is not a
+transformer. Three layers in four replace attention with a Gated DeltaNet
+recurrence: one projection makes q, k and v, a four-tap depthwise causal
+convolution and a SiLU run over all three before they are split, q and k are
+l2-normalised, and a `[16][128][128]` fp32 state per layer is carried forward
+by the delta rule: decay, `k^T S`, a rank-1 correction, `q^T S`. That state is
+the whole of what such a layer remembers, so eighteen of the twenty-four
+layers cost 1.05 MB each whatever the context length is, and only six have a
+KV cache at all. The remaining quarter is grouped-query attention with
+`head_dim = 256`, a rotation over only the first 64 of those lanes at
+theta = 1e7, and a sigmoid gate on every output channel rather than one per
+head. The gate ships interleaved with q inside one projection and the
+converter splits the two apart, the zero-centred norms have their `1 +` folded
+in, and `A_log` is stored as `-exp(A_log)`; the engine therefore runs one kind
+of RMSNorm, one kind of matmul, and three new ops totalling 170 lines. Its
+tokenizer needed a fifth pre-tokenizer flavour and, for the first time, a
+normalizer: Qwen3.5 declares NFC, and `"e" + U+0301` is not `"é"` to a BPE
+table. `core/nfc.h` is 78 KB of generated tables. The 0.8B is the first model
+in this tree whose embedding is a third of it (248,320 x 1,024 rows, tied).
+
+For Qwen3.5, quantizing the checkpoint beats repacking somebody's Q4_0. Both
+files are 591 MB and both read 585 MB per token, but Q4_0 carries no per-block
+minimum, so a repack pays q4_1's five bits per weight for Q4_0's four and a
+half bits of information. Over 8192 tokens of encyclopedic English the repack
+is 0.035 nats worse than our own q4_1 (paired standard error 0.0063,
+t = -5.5): small, but the first architecture here where the GGUF path is the
+worse of the two rather than the better.
 
 ## The quantization decision
 

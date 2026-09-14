@@ -30,6 +30,14 @@
  * does: "  1" is ["  ", "1"] under llama-3 and [" ", " ", "1"] under LFM2.
  * They are separate flavours because they are separate tokenizers.
  *
+ * One flavour also normalises. Qwen3.5's tokenizer.json declares an NFC
+ * normalizer, and skipping it is not a rounding error: "e" + U+0301 and "é"
+ * are different token sequences. So PN_PRETOK_QWEN35 runs the input through
+ * nfc_utf8() below before anything else touches it, against the tables in
+ * core/nfc.h. Which flavours normalise is decided here rather than recorded in
+ * the file, for the same reason the alternations are: the flavour *is* the
+ * tokenizer, normalizer included.
+ *
  * Every alternation follows leftmost-first (Perl/onig) semantics, matching
  * the `tokenizers` crate, not POSIX leftmost-longest. That is what makes
  * `\s+` give back all but the last space of a run before a word: the negative
@@ -38,6 +46,7 @@
 #include "pinfer.h"
 #include "tokdata.h"
 #include "unicode.h"
+#include "nfc.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -71,6 +80,16 @@ static inline const uint8_t *tok_bytes(pn_tokenizer *t, uint32_t id, uint32_t *l
     return t->pool + t->offs[id];
 }
 
+/* The merge key. Both ids are shifted up by one so that the key is never
+ * zero, which is what marks a free slot: in a llama-3 or LFM2 vocabulary id 0
+ * is a special token and can never be a merge operand, but in a GPT-2-style
+ * one - Qwen3.5's, SmolLM2's - id 0 is "!", and the merge ("!", "!") would
+ * otherwise be written into the table as a hole and never found again. It cost
+ * "!!" and every token built on it. */
+static inline uint64_t mk_key(uint32_t a, uint32_t b) {
+    return ((uint64_t)(a + 1) << 32) | (uint64_t)(b + 1);
+}
+
 static void mk_put(pn_tokenizer *t, uint64_t key, uint32_t rank) {
     uint64_t h = key * 0x9E3779B97F4A7C15ull;
     uint32_t i = (uint32_t)((h >> 32) & (t->mcap - 1));
@@ -82,7 +101,7 @@ static void mk_put(pn_tokenizer *t, uint64_t key, uint32_t rank) {
 }
 
 static int mk_get(pn_tokenizer *t, uint32_t a, uint32_t b, uint32_t *rank) {
-    uint64_t key = ((uint64_t)a << 32) | b;
+    uint64_t key = mk_key(a, b);
     uint64_t h = key * 0x9E3779B97F4A7C15ull;
     uint32_t i = (uint32_t)((h >> 32) & (t->mcap - 1));
     while (t->mk[i]) {
@@ -133,7 +152,7 @@ pn_tokenizer *pn_tok_load(const void *blob, size_t size, uint32_t pretok_id) {
     t->mk = pn_alloc((size_t)t->mcap * 8);
     t->mv = pn_alloc((size_t)t->mcap * 4);
     for (uint32_t r = 0; r < h->n_merges; r++)
-        mk_put(t, ((uint64_t)t->merges[r].a << 32) | t->merges[r].b, r);
+        mk_put(t, mk_key(t->merges[r].a, t->merges[r].b), r);
 
     /* added tokens arrive sorted longest-first; preserve that per bucket */
     t->added_next = pn_alloc((size_t)(h->n_added ? h->n_added : 1) * sizeof(int32_t));
@@ -190,6 +209,8 @@ static int p_cjk(uint32_t c)    { return pnu_is_cjk(c); }
 /* [^\s\p{L}\p{N}] — one character that is none of those */
 static int p_other(uint32_t c)  { return !p_space(c) && !p_letter(c) && !p_num(c); }
 static int p_lm(uint32_t c)     { uint8_t k = pnu_class(c); return k == PNU_L || k == PNU_M; }
+/* [^\s\p{L}\p{M}\p{N}] — the same, with combining marks excluded too */
+static int p_other_m(uint32_t c) { return p_other(c) && pnu_class(c) != PNU_M; }
 static int p_ps(uint32_t c)     { uint8_t k = pnu_class(c); return k == PNU_P || k == PNU_S; }
 static int p_alpha(uint32_t c)  { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
 /* the leading ASCII punctuation class of the Spark alternation's first branch */
@@ -238,13 +259,22 @@ static int space_tail(const char *s, int n) {
     return last > 0 ? last : p; /* drop the final whitespace character */
 }
 
-enum { ALT_LLAMA3, ALT_LFM2, ALT_SPARK, ALT_GPT2 };
+enum { ALT_LLAMA3, ALT_LFM2, ALT_SPARK, ALT_GPT2, ALT_QWEN35 };
 
 /* (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+|
  *  ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
  * `num_max` is 0 for llama-3 (a preceding Split has already cut the digit
- * runs into threes) and 3 for LFM2 (which does the cutting here). */
-static int alt_llama3(const char *s, int n, int num_max) {
+ * runs into threes), 3 for LFM2 (which does the cutting here) and 1 for
+ * Qwen3.5, whose `\p{N}` matches exactly one numeral.
+ *
+ * `marks` is Qwen3.5's other difference: its word branch is `[\p{L}\p{M}]+`
+ * and its symbol branch is `[^\s\p{L}\p{M}\p{N}]+`, so a combining mark
+ * joins the letter it follows instead of ending the word and starting a run of
+ * punctuation. The *optional* character in front of the word branch is
+ * `[^\r\n\p{L}\p{N}]` in both, marks included — that class is unchanged. */
+static int alt_llama3(const char *s, int n, int num_max, int marks) {
+    cp_pred p_word = marks ? p_lm : p_letter;
+    cp_pred p_sym  = marks ? p_other_m : p_other;
     int l; uint32_t cp = u8cp(s, n, &l);
 
     { int m = contraction_len(s, n, 1); if (m) return m; }
@@ -252,10 +282,10 @@ static int alt_llama3(const char *s, int n, int num_max) {
     /* [^\r\n\p{L}\p{N}]? \p{L}+ — the optional character is greedy, so
      * " hello" is one piece, but it backtracks when no letter follows. */
     if (cp != '\r' && cp != '\n' && !p_letter(cp) && !p_num(cp)) {
-        int p = l + run_n(s + l, n - l, p_letter, 0);
+        int p = l + run_n(s + l, n - l, p_word, 0);
         if (p > l) return p;
     }
-    { int p = run_n(s, n, p_letter, 0); if (p) return p; }
+    { int p = run_n(s, n, p_word, 0); if (p) return p; }
 
     { int p = run_n(s, n, p_num, num_max); if (p) return p; }
 
@@ -263,7 +293,7 @@ static int alt_llama3(const char *s, int n, int num_max) {
      * "!\n\n" in one piece. */
     for (int opt = (cp == ' '); opt >= 0; opt--) {
         int st = opt ? l : 0;
-        int p = st + run_n(s + st, n - st, p_other, 0);
+        int p = st + run_n(s + st, n - st, p_sym, 0);
         if (p > st) {
             while (p < n && (s[p] == '\r' || s[p] == '\n')) p++;
             return p;
@@ -342,8 +372,9 @@ static int alt_gpt2(const char *s, int n) {
 
 static int alt_match(const char *s, int n, int mode) {
     switch (mode) {
-    case ALT_LLAMA3: return alt_llama3(s, n, 0);
-    case ALT_LFM2:   return alt_llama3(s, n, 3);
+    case ALT_LLAMA3: return alt_llama3(s, n, 0, 0);
+    case ALT_LFM2:   return alt_llama3(s, n, 3, 0);
+    case ALT_QWEN35: return alt_llama3(s, n, 1, 1);
     case ALT_SPARK:  return alt_spark(s, n);
     default:         return alt_gpt2(s, n);
     }
@@ -502,6 +533,8 @@ static void pre_llama3(enc_state *e, const char *s, int n) { split_runs(e, s, n,
 
 static void pre_lfm2(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_LFM2, bpe); }
 
+static void pre_qwen35(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_QWEN35, bpe); }
+
 static void st_g2_alt(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_GPT2, bpe); }
 static void pre_gpt2(enc_state *e, const char *s, int n) { split_runs(e, s, n, p_num, 1, st_g2_alt); }
 
@@ -516,8 +549,131 @@ static void encode_text(enc_state *e, const char *s, int n) {
     case PN_PRETOK_LLAMA3: pre_llama3(e, s, n); break;
     case PN_PRETOK_SPARK:  pre_spark(e, s, n);  break;
     case PN_PRETOK_LFM2:   pre_lfm2(e, s, n);   break;
+    case PN_PRETOK_QWEN35: pre_qwen35(e, s, n); break;
     default:               pre_gpt2(e, s, n);   break;
     }
+}
+
+/* ------------------------------------------------------------ NFC ------- */
+/*
+ * Unicode canonical composition: decompose, canonically order the combining
+ * marks, recompose. The three tables come from core/nfc.h; Hangul is a formula
+ * rather than a table and is written out here.
+ *
+ * This is the whole of `{"type": "NFC"}`, and it is the same three steps
+ * UAX #15 specifies, in the same order. It is worth spelling out that the
+ * decomposition step is not optional even though the name says "composition":
+ * U+2000 EN QUAD decomposes to U+2002 EN SPACE and nothing recomposes it, so a
+ * composition-only implementation would agree with the reference on accented
+ * letters and disagree on spaces.
+ */
+
+static int nfc_decomp(uint32_t cp, uint32_t *out) {
+    if (cp >= PNN_SBASE && cp < PNN_SBASE + PNN_SCOUNT) {
+        uint32_t si = cp - PNN_SBASE, ti = si % PNN_TCOUNT;
+        out[0] = PNN_LBASE + si / (PNN_VCOUNT * PNN_TCOUNT);
+        out[1] = PNN_VBASE + (si % (PNN_VCOUNT * PNN_TCOUNT)) / PNN_TCOUNT;
+        if (!ti) return 2;
+        out[2] = PNN_TBASE + ti;
+        return 3;
+    }
+    int n = 0;
+    const uint32_t *d = pnn_decompose(cp, &n);
+    if (!d) { out[0] = cp; return 1; }
+    for (int i = 0; i < n; i++) out[i] = d[i];
+    return n;
+}
+
+static uint32_t nfc_comp(uint32_t a, uint32_t b) {
+    if (a >= PNN_LBASE && a < PNN_LBASE + PNN_LCOUNT &&
+        b >= PNN_VBASE && b < PNN_VBASE + PNN_VCOUNT)
+        return PNN_SBASE + ((a - PNN_LBASE) * PNN_VCOUNT + (b - PNN_VBASE))
+                           * PNN_TCOUNT;
+    if (a >= PNN_SBASE && a < PNN_SBASE + PNN_SCOUNT &&
+        (a - PNN_SBASE) % PNN_TCOUNT == 0 &&
+        b > PNN_TBASE && b < PNN_TBASE + PNN_TCOUNT)
+        return a + (b - PNN_TBASE);
+    return pnn_compose_pair(a, b);
+}
+
+/* NFC of `s`, or NULL when `s` is already in it. The caller frees. */
+static char *nfc_utf8(const char *s, size_t len) {
+    /* Nothing below U+00C0 decomposes or combines, and every byte of a
+     * codepoint below U+00C0 is under 0xC3. One pass over the bytes therefore
+     * settles the ASCII and Latin-1 cases without decoding anything. */
+    size_t i, ncp = 0;
+    int maybe = 0;
+    for (i = 0; i < len; i++) {
+        if ((unsigned char)s[i] >= 0xC3) maybe = 1;
+        if (((unsigned char)s[i] & 0xC0) != 0x80) ncp++;
+    }
+    if (!maybe) return NULL;
+
+    uint32_t *d = malloc((ncp * PNN_MAX_DECOMP + 1) * sizeof(uint32_t));
+    if (!d) return NULL;
+    size_t n = 0;
+    for (i = 0; i < len; ) {
+        int l;
+        uint32_t cp = u8cp(s + i, (int)(len - i), &l);
+        i += (size_t)l;
+        n += (size_t)nfc_decomp(cp, d + n);
+    }
+
+    /* canonical ordering: an insertion sort inside each run of marks, which is
+     * stable and so leaves equal classes in their original order */
+    for (size_t k = 1; k < n; k++) {
+        uint8_t cc = pnn_ccc(d[k]);
+        if (!cc) continue;
+        size_t j = k;
+        while (j > 0) {
+            uint8_t pc = pnn_ccc(d[j - 1]);
+            if (pc == 0 || pc <= cc) break;
+            uint32_t tmp = d[j]; d[j] = d[j - 1]; d[j - 1] = tmp;
+            j--;
+        }
+    }
+
+    /* recomposition: fold each unblocked character into the last starter */
+    size_t w = 0;
+    size_t st = 0;
+    int have_st = 0;
+    uint8_t last_cc = 0;
+    for (size_t k = 0; k < n; k++) {
+        uint32_t ch = d[k];
+        uint8_t cc = pnn_ccc(ch);
+        if (have_st && (last_cc == 0 || last_cc < cc)) {
+            uint32_t c = nfc_comp(d[st], ch);
+            if (c) { d[st] = c; continue; }
+        }
+        if (cc == 0) { st = w; have_st = 1; last_cc = 0; }
+        else last_cc = cc;
+        d[w++] = ch;
+    }
+
+    char *out = malloc(w * 4 + 1);
+    if (!out) { free(d); return NULL; }
+    size_t o = 0;
+    for (size_t k = 0; k < w; k++) {
+        uint32_t cp = d[k];
+        if (cp < 0x80) out[o++] = (char)cp;
+        else if (cp < 0x800) {
+            out[o++] = (char)(0xC0 | (cp >> 6));
+            out[o++] = (char)(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            out[o++] = (char)(0xE0 | (cp >> 12));
+            out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[o++] = (char)(0x80 | (cp & 0x3F));
+        } else {
+            out[o++] = (char)(0xF0 | (cp >> 18));
+            out[o++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[o++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    out[o] = 0;
+    free(d);
+    if (o == len && !memcmp(out, s, len)) { free(out); return NULL; }
+    return out;
 }
 
 /* --------------------------------------------------------- public API --- */
@@ -534,6 +690,16 @@ int pn_tok_encode(pn_tokenizer *t, const char *text, int32_t bos,
     e.t = t; e.out = out; e.max = max_out;
 
     if (bos >= 0) { if (e.n < e.max) e.out[e.n] = bos; e.n++; }
+
+    /* The normalizer, where the flavour has one, runs over the whole input
+     * before the added tokens are carved out of it - which is what
+     * `tokenizers` does too, since none of the added tokens is a sequence NFC
+     * would touch. */
+    char *norm = NULL;
+    if (t->pretok == PN_PRETOK_QWEN35) {
+        norm = nfc_utf8(text, strlen(text));
+        if (norm) text = norm;
+    }
 
     int len = (int)strlen(text), i = 0, gap = 0;
     while (i < len) {
@@ -554,7 +720,7 @@ int pn_tok_encode(pn_tokenizer *t, const char *text, int32_t bos,
     }
     encode_text(&e, text + gap, len - gap);
 
-    free(e.syms); free(e.heap);
+    free(e.syms); free(e.heap); free(norm);
     return e.n;
 }
 

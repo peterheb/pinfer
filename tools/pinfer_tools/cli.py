@@ -61,7 +61,7 @@ def main(argv=None):
     r.add_argument("--ids", required=True, help="comma-separated token ids")
     r.add_argument("--top", type=int, default=5)
     r.add_argument("--arch", default=None,
-                   help="llama, spark or lfm2 (default: the .pnf's arch)")
+                   help="llama, spark, lfm2 or qwen35 (default: the .pnf's arch)")
     r.add_argument("--hf-dir", default=None, help="run from the bf16 checkpoint instead "
                    "of the .pnf's quantized weights")
     r.add_argument("--save-logits", default=None, help="write the final logits as .npy")
@@ -88,6 +88,43 @@ def main(argv=None):
     sv.add_argument("--pool", choices=("last", "mean"), default="last",
                     help="pool the hook point over the last token (default) or all of them")
     sv.add_argument("--pinfer", default=None, help="the engine binary used to tokenize")
+    sv.add_argument("--norm", choices=("none", "unit", "residual"), default="none",
+                    help="none (default), unit, or residual: rescale each layer's "
+                         "vector to the mean length of the residual stream there, "
+                         "so that one --steer-scale means the same at every depth")
+    sv.add_argument("--report", default=None, metavar="FILE",
+                    help="write the per-layer vector and residual norms as JSON")
+
+    ss = sub.add_parser("steer-sweep", help="one vector, every layer, several "
+                        "scales -> a CSV of length against damage")
+    ss.add_argument("model", help="the .pnf the server is running")
+    ss.add_argument("--server", default=None, help="e.g. http://127.0.0.1:8111")
+    ss.add_argument("--pairs", default=None, help="the contrastive pairs; builds "
+                    "the all-layers master vector when --from-pnv is not given")
+    ss.add_argument("--from-pnv", default=None, help="an all-layers .pnv to slice")
+    ss.add_argument("--prompts", default=None, help="held-out questions, a JSON list")
+    ss.add_argument("--probes", default=None,
+                    help='[{"prompt": "...", "answers": ["..."]}, ...]')
+    ss.add_argument("--neutral", default=None, help="a text file for the perplexity")
+    ss.add_argument("--scales", default="0.05,0.1,0.2,0.4")
+    ss.add_argument("--layers", default=None, help="only these sliced vectors, by "
+                    "name: l00,l07,middle,all (default: all of them)")
+    ss.add_argument("--vec-dir", default="steer-vec", help="where the sliced .pnv "
+                    "files are written")
+    ss.add_argument("--server-vec-dir", default=None, help="the same directory as "
+                    "the server sees it, when the server is on another machine")
+    ss.add_argument("--push", dest="push_to", default=None, metavar="HOST:DIR",
+                    help="scp the sliced vectors there first")
+    ss.add_argument("--out", default="sweep.csv")
+    ss.add_argument("--answers", default=None, help="every answer, as JSON lines")
+    ss.add_argument("--max-tokens", type=int, default=200)
+    ss.add_argument("--pool", choices=("last", "mean"), default="mean")
+    ss.add_argument("--norm", choices=("none", "unit", "residual"), default="residual")
+    ss.add_argument("--pinfer", default=None, help="the engine binary, for the template")
+    ss.add_argument("--plot", default=None, metavar="PNG",
+                    help="also draw length against damage, one line per vector")
+    ss.add_argument("--from-csv", default=None,
+                    help="skip the sweep and draw --plot from an existing CSV")
 
     el = sub.add_parser("export-lora", help="a PEFT adapter directory -> a .pna")
     el.add_argument("base", help="the base .pnf the adapter will run against")
@@ -146,10 +183,15 @@ def main(argv=None):
         arch = a.arch or _arch_of(a.model)
         if arch == "lfm2":
             from . import ref_lfm2
-            return ref_lfm2.run(a.model, a.ids, a.top, a.arch, a.hf_dir, a.save_logits)
+            return ref_lfm2.run(a.model, a.ids, a.top, a.arch, a.hf_dir, a.save_logits,
+                                a.steer, a.steer_scale, a.hidden, a.all_logits)
         if arch == "spark":
             from . import ref_spark
             return ref_spark.run(a.model, a.ids, a.top, a.arch, a.hf_dir, a.save_logits)
+        if arch == "qwen35":
+            from . import ref_qwen35
+            return ref_qwen35.run(a.model, a.ids, a.top, a.arch, a.hf_dir,
+                                  a.save_logits, a.all_logits)
         if arch not in (None, "llama"):
             raise SystemExit("ref: no reference forward for arch %r yet" % arch)
         return ref_llama.run(a.model, a.ids, a.top, a.arch, a.hf_dir, a.save_logits,
@@ -157,7 +199,14 @@ def main(argv=None):
     if a.cmd == "steer":
         from . import steer
         return steer.run(a.model, a.output, a.pairs, a.from_npy, a.layer, a.layers,
-                         a.scale, a.pool, a.pinfer)
+                         a.scale, a.pool, a.pinfer, a.norm, a.report)
+    if a.cmd == "steer-sweep":
+        from . import steer_sweep
+        return steer_sweep.run(a.model, a.server, a.pairs, a.from_pnv, a.prompts,
+                               a.probes, a.neutral, a.scales, a.vec_dir,
+                               a.server_vec_dir, a.push_to, a.out, a.answers,
+                               a.max_tokens, a.pool, a.norm, a.layers, a.pinfer,
+                               None, a.plot, a.from_csv)
     if a.cmd == "export-lora":
         from . import export_lora
         return export_lora.run(a.base, a.adapter, a.output, _type(a.type))

@@ -31,9 +31,13 @@ what says a NEON kernel computes what the scalar one does.
 **`tokcheck.py`** — pinfer's tokenizer against the checkpoint's
 `tokenizer.json`, id for id, on a corpus that lives on the seams: contraction
 suffixes in both cases, digit runs of one to five, CJK and emoji, whitespace
-runs before a word, added tokens spelled out inside text, plus fuzz over the
-same alphabet. The pre-tokenizers are hand-coded alternations standing in for
-a regex engine, and the only honest test of one is the library it replaces.
+runs before a word, added tokens spelled out inside text, decomposed accents
+and stacked combining marks, plus fuzz over the same alphabet. The
+pre-tokenizers are hand-coded alternations standing in for a regex engine, and
+one flavour also normalises (Qwen3.5 declares NFC), so the only honest test of
+either is the library they replace. Two bugs came out of this corpus and
+neither showed in any other test: a merge table that lost the pair (0, 0), and
+`"e" + U+0301` tokenizing differently from `"é"`.
 
     python3 tests/tokcheck.py models/smollm2-360m.pnf DIR/tokenizer.json
 
@@ -49,6 +53,11 @@ costs answer quality and prints nothing, so this is the test that keeps them
 honest.
 
     tools/pinfer-tools template-check models/minicpm5-1b.pnf DIR --think
+
+`make check-python` runs all three over every model in `CHECK_MODELS` that has
+a checkpoint on the machine: MiniCPM5-1B, Spark-X2.5-1.7B, SmolLM2-360M,
+LFM2.5-350M and Qwen3.5-0.8B, which between them cover all four architectures,
+all five pre-tokenizer flavours and all six chat templates.
 
 **`smoke.py`** — generation stops at the end of a turn. A model file that does
 not record its stop tokens still answers the question and then keeps going,

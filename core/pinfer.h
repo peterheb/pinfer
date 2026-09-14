@@ -50,15 +50,19 @@ typedef struct pn_tensor {
 
 /* What core needs to know about a layer to give it a cache: the arch fills
  * one of these per layer in bind(). */
-enum { PN_LAYER_ATTN = 0, PN_LAYER_CONV = 1 };
+enum { PN_LAYER_ATTN = 0, PN_LAYER_CONV = 1, PN_LAYER_LINEAR = 2 };
 
 typedef struct {
     uint32_t kind;            /* PN_LAYER_* */
     uint32_t n_heads, n_kv_heads, head_dim;
     uint32_t window;          /* attention: 0 = whole context, else last `window` positions */
     uint32_t rope;            /* index into pn_model.rope */
-    uint32_t conv_width;      /* conv: taps along the sequence (3 for LFM2) */
-    uint32_t conv_channels;   /* conv: channels (hidden for LFM2) */
+    uint32_t conv_width;      /* conv, linear: taps along the sequence (3 for LFM2, 4 for Qwen3.5) */
+    uint32_t conv_channels;   /* conv, linear: channels (hidden for LFM2, 2*key+value for Qwen3.5) */
+    /* linear attention: the recurrent state is [lin_v_heads][lin_k_dim][lin_v_dim]
+     * floats and does not grow with the context. lin_k_heads <= lin_v_heads;
+     * value head j reads key head j / (lin_v_heads / lin_k_heads). */
+    uint32_t lin_k_heads, lin_v_heads, lin_k_dim, lin_v_dim;
 } pn_layer_geom;
 
 typedef struct { float theta; uint32_t dim; } pn_rope_spec;
@@ -118,7 +122,11 @@ uint32_t pn_add_rope(pn_model *m, float theta, uint32_t dim);        /* returns 
 typedef struct {
     uint16_t *k, *v;     /* attention: fp16, head-major [n_kv_heads][cap][head_dim] */
     uint32_t  cap;       /* slots; a window layer is a ring of window + PN_CHUNK */
-    float    *state;     /* conv: the last (conv_width - 1) input rows, [width-1][channels] */
+    float    *state;     /* conv, linear: the last (conv_width - 1) input rows,
+                          * [width-1][channels] */
+    float    *lin;       /* linear: the delta-rule state, fp32
+                          * [lin_v_heads][lin_k_dim][lin_v_dim]. Constant in the
+                          * context length, which is the point of the layer. */
 } pn_kv;
 
 struct pn_steer;
@@ -225,6 +233,30 @@ void pn_head_gate(pn_ctx *c, float *attn, const float *gate, uint32_t T,
 void pn_shortconv(pn_ctx *c, uint32_t l, const pn_tensor *w,
                   const float *b, const float *cc, const float *x, uint32_t stride,
                   uint32_t T, float *out);
+/* Ungated short convolution with an activation (Qwen3.5): out = silu(conv(x)),
+ * same taps, same carry, no input or output gate. x is a [T][stride] view and
+ * out is [T][w->rows]. */
+void pn_conv_silu(pn_ctx *c, uint32_t l, const pn_tensor *w,
+                  const float *x, uint32_t stride, uint32_t T, float *out);
+/* x[T][stride] holding n_heads heads of head_dim: each head is scaled by
+ * rsqrt(sum of its squares + eps). Not an RMSNorm - there is no division by
+ * head_dim and no weight - and the difference is a factor of sqrt(head_dim). */
+void pn_l2norm_heads(pn_ctx *c, float *x, uint32_t T, uint32_t n_heads,
+                     uint32_t head_dim, uint32_t stride, float eps);
+/* The gated delta rule (Qwen3.5's linear attention), over layer l's recurrent
+ * state. q, k and v are views into one [T][stride] buffer, already convolved
+ * and with q and k already l2-normalised; a and b are the raw [T][lin_v_heads]
+ * projections and A and dt the per-head vectors, because the parameterisation
+ *
+ *     beta = sigmoid(b),  g = A * softplus(a + dt)      with A = -exp(A_log)
+ *
+ * belongs with the recurrence rather than with the architecture module. The
+ * 1/sqrt(lin_k_dim) on q is applied here too, as pn_attn applies its own
+ * scale. out is [T][lin_v_heads * lin_v_dim]. */
+void pn_gated_delta(pn_ctx *c, uint32_t l, const float *q, const float *k,
+                    const float *v, uint32_t stride, const float *a,
+                    const float *b, const pn_tensor *A, const pn_tensor *dt,
+                    uint32_t T, float *out);
 
 /* ------------------------------------------------------------ tokenizer -- */
 

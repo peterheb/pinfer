@@ -87,9 +87,15 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
     for (uint32_t l = 0; l < m->n_layers; l++) {
         const pn_layer_geom *g = &m->geom[l];
         pn_kv *kv = &c->kv[l];
-        if (g->kind == PN_LAYER_CONV) {
+        if (g->kind == PN_LAYER_CONV || g->kind == PN_LAYER_LINEAR) {
             kv->state = pn_alloc((size_t)(g->conv_width - 1) * g->conv_channels
                                  * sizeof(float));
+            /* The recurrent state of a linear-attention layer, beside the same
+             * conv carry a conv layer has. It is the whole of what that layer
+             * remembers, and its size does not depend on the context. */
+            if (g->kind == PN_LAYER_LINEAR)
+                kv->lin = pn_alloc((size_t)g->lin_v_heads * g->lin_k_dim
+                                   * g->lin_v_dim * sizeof(float));
             continue;
         }
         /* PN_CHUNK slots of headroom: a whole chunk's K/V is written before
@@ -142,6 +148,9 @@ void pn_ctx_reset(pn_ctx *c) {
         if (c->kv[l].state)
             memset(c->kv[l].state, 0,
                    (size_t)(g->conv_width - 1) * g->conv_channels * sizeof(float));
+        if (c->kv[l].lin)
+            memset(c->kv[l].lin, 0, (size_t)g->lin_v_heads * g->lin_k_dim
+                                    * g->lin_v_dim * sizeof(float));
     }
 }
 
@@ -149,7 +158,7 @@ void pn_ctx_free(pn_ctx *c) {
     if (!c) return;
     pn_pool_stop();
     for (uint32_t l = 0; l < c->m->n_layers; l++) {
-        free(c->kv[l].k); free(c->kv[l].v); free(c->kv[l].state);
+        free(c->kv[l].k); free(c->kv[l].v); free(c->kv[l].state); free(c->kv[l].lin);
     }
     for (uint32_t i = 0; i < c->m->n_rope; i++) free(c->rope_cs[i]);
     free(c->x); free(c->xn);
@@ -485,6 +494,11 @@ typedef struct {
     float *out;
 } conv_job;
 
+/* The two shapes this convolution comes in share their taps, their carry and
+ * their tap order, and differ only in what surrounds them: LFM2 multiplies the
+ * input by one projection and the output by another, Qwen3.5 gates neither and
+ * puts a SiLU on the output instead. The branch is per channel, outside the
+ * loop over the sequence, so neither form pays for the other's existence. */
 static void conv_chans(void *ud, uint32_t c0, uint32_t c1) {
     conv_job *j = ud;
     float *state = j->c->kv[j->l].state;
@@ -493,14 +507,26 @@ static void conv_chans(void *ud, uint32_t c0, uint32_t c1) {
         const float *w = j->w + (size_t)ch * K;
         float hist[PN_MAX_CONV_W];
         for (uint32_t r = 0; r + 1 < K; r++) hist[r] = state[(size_t)r * C + ch];
-        for (uint32_t t = 0; t < T; t++) {
-            size_t o = (size_t)t * st + ch;
-            float cur = j->b[o] * j->x[o];
-            float y = w[K - 1] * cur;
-            for (uint32_t r = 0; r + 1 < K; r++) y += w[r] * hist[r];
-            j->out[(size_t)t * C + ch] = j->cc[o] * y;
-            for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
-            if (K > 1) hist[K - 2] = cur;
+        if (j->b) {
+            for (uint32_t t = 0; t < T; t++) {
+                size_t o = (size_t)t * st + ch;
+                float cur = j->b[o] * j->x[o];
+                float y = w[K - 1] * cur;
+                for (uint32_t r = 0; r + 1 < K; r++) y += w[r] * hist[r];
+                j->out[(size_t)t * C + ch] = j->cc[o] * y;
+                for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
+                if (K > 1) hist[K - 2] = cur;
+            }
+        } else {
+            for (uint32_t t = 0; t < T; t++) {
+                size_t o = (size_t)t * st + ch;
+                float cur = j->x[o];
+                float y = w[K - 1] * cur;
+                for (uint32_t r = 0; r + 1 < K; r++) y += w[r] * hist[r];
+                j->out[(size_t)t * C + ch] = siluf(y);
+                for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
+                if (K > 1) hist[K - 2] = cur;
+            }
         }
         for (uint32_t r = 0; r + 1 < K; r++) state[(size_t)r * C + ch] = hist[r];
     }
@@ -515,6 +541,133 @@ void pn_shortconv(pn_ctx *c, uint32_t l, const pn_tensor *w,
     pn_act_drop(c);
     conv_job j = { c, l, T, stride, K, C, (const float *)w->data, b, cc, x, out };
     pn_parallel_for(C, T * C * K, conv_chans, &j);
+}
+
+void pn_conv_silu(pn_ctx *c, uint32_t l, const pn_tensor *w,
+                  const float *x, uint32_t stride, uint32_t T, float *out) {
+    uint32_t K = w->cols, C = w->rows;
+    if (K > PN_MAX_CONV_W) pn_die("short conv width %u, this build holds %u",
+                                  K, PN_MAX_CONV_W);
+    pn_act_drop(c);
+    conv_job j = { c, l, T, stride, K, C, (const float *)w->data, NULL, NULL, x, out };
+    pn_parallel_for(C, T * C * K, conv_chans, &j);
+}
+
+/* ------------------------------------------------------ linear attention -- */
+
+/* L2 norm over a head. The sum of squares goes in double for the same reason
+ * pn_rmsnorm's does: it costs nothing here and it makes this the one step the
+ * numpy reference and every backend agree on exactly. */
+typedef struct {
+    float *x; uint32_t n_heads, head_dim, stride; float eps;
+} l2_job;
+
+static void l2_rows(void *ud, uint32_t t0, uint32_t t1) {
+    l2_job *j = ud;
+    for (uint32_t t = t0; t < t1; t++) {
+        float *row = j->x + (size_t)t * j->stride;
+        for (uint32_t h = 0; h < j->n_heads; h++) {
+            float *p = row + (size_t)h * j->head_dim;
+            double ss = 0;
+            for (uint32_t i = 0; i < j->head_dim; i++) ss += (double)p[i] * (double)p[i];
+            float sc = 1.0f / sqrtf((float)ss + j->eps);
+            for (uint32_t i = 0; i < j->head_dim; i++) p[i] *= sc;
+        }
+    }
+}
+
+void pn_l2norm_heads(pn_ctx *c, float *x, uint32_t T, uint32_t n_heads,
+                     uint32_t head_dim, uint32_t stride, float eps) {
+    pn_act_drop(c);
+    l2_job j = { x, n_heads, head_dim, stride, eps };
+    pn_parallel_for(T, T * n_heads * head_dim, l2_rows, &j);
+}
+
+/* The gated delta rule.
+ *
+ * Per value head the layer carries a [k_dim][v_dim] fp32 state, and per token
+ *
+ *     S  <- S * exp(g)
+ *     S  <- S + k (x) ((v - k^T S) * beta)
+ *     o   = q^T S
+ *
+ * which is written below as two passes over S: the first folds the decay into
+ * the k^T S read, the second folds the rank-1 update into the q^T S read. Two
+ * passes rather than five, and every walk is along S's rows.
+ *
+ * Heads are independent, so the parallel split is over heads and not over the
+ * sequence - the sequence is the one axis this cannot be split on, because the
+ * state at token t is the state after token t-1. That is also why a chunk
+ * boundary is invisible: the state simply stays where it is between calls.
+ */
+#define PN_MAX_LIN_DIM 256
+
+typedef struct {
+    pn_ctx *c;
+    uint32_t l, T, stride, nv, rep, dk, dv;
+    const float *q, *k, *v, *a, *b;
+    const float *A, *dt;
+    float *out;
+} delta_job;
+
+static void delta_heads(void *ud, uint32_t h0, uint32_t h1) {
+    delta_job *j = ud;
+    uint32_t dk = j->dk, dv = j->dv, nv = j->nv, T = j->T, st = j->stride;
+    float *base = j->c->kv[j->l].lin;
+    float qscale = 1.0f / sqrtf((float)dk);
+    for (uint32_t h = h0; h < h1; h++) {
+        float *S = base + (size_t)h * dk * dv;
+        uint32_t kh = h / j->rep;          /* the key head this value head reads */
+        float decay_a = j->A[h], dt_b = j->dt[h];
+        for (uint32_t t = 0; t < T; t++) {
+            const float *kt = j->k + (size_t)t * st + (size_t)kh * dk;
+            const float *qt = j->q + (size_t)t * st + (size_t)kh * dk;
+            const float *vt = j->v + (size_t)t * st + (size_t)h * dv;
+            float *ot = j->out + ((size_t)t * nv + h) * dv;
+            /* softplus, by the identity that keeps a large argument finite */
+            float x = j->a[(size_t)t * nv + h] + dt_b;
+            float sp = x > 20.0f ? x : logf(1.0f + expf(x));
+            float decay = expf(decay_a * sp);
+            float beta = sigmoidf(j->b[(size_t)t * nv + h]);
+
+            float kv[PN_MAX_LIN_DIM];
+            for (uint32_t d = 0; d < dv; d++) kv[d] = 0.0f;
+            for (uint32_t i = 0; i < dk; i++) {
+                float *row = S + (size_t)i * dv, ki = kt[i];
+                for (uint32_t d = 0; d < dv; d++) {
+                    row[d] *= decay;
+                    kv[d] += ki * row[d];
+                }
+            }
+            for (uint32_t d = 0; d < dv; d++) kv[d] = (vt[d] - kv[d]) * beta;
+            for (uint32_t d = 0; d < dv; d++) ot[d] = 0.0f;
+            for (uint32_t i = 0; i < dk; i++) {
+                float *row = S + (size_t)i * dv;
+                float ki = kt[i], qi = qt[i] * qscale;
+                for (uint32_t d = 0; d < dv; d++) {
+                    row[d] += ki * kv[d];
+                    ot[d] += qi * row[d];
+                }
+            }
+        }
+    }
+}
+
+void pn_gated_delta(pn_ctx *c, uint32_t l, const float *q, const float *k,
+                    const float *v, uint32_t stride, const float *a,
+                    const float *b, const pn_tensor *A, const pn_tensor *dt,
+                    uint32_t T, float *out) {
+    const pn_layer_geom *g = &c->m->geom[l];
+    if (g->lin_v_dim > PN_MAX_LIN_DIM)
+        pn_die("layer %u: value head of %u lanes, this build holds %u",
+               l, g->lin_v_dim, PN_MAX_LIN_DIM);
+    pn_act_drop(c);
+    delta_job j = { c, l, T, stride, g->lin_v_heads,
+                    g->lin_v_heads / g->lin_k_heads, g->lin_k_dim, g->lin_v_dim,
+                    q, k, v, a, b, (const float *)A->data, (const float *)dt->data,
+                    out };
+    pn_parallel_for(g->lin_v_heads, T * g->lin_v_heads * g->lin_k_dim * g->lin_v_dim,
+                    delta_heads, &j);
 }
 
 /* -------------------------------------------------------------- forward -- */

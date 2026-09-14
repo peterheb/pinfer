@@ -131,6 +131,9 @@ typedef struct {
  *            l<N>.kind   (0 full attention, 1 sliding)
  *   lfm2:    n_heads n_kv_heads head_dim intermediate rope_theta conv_width
  *            l<N>.kind   (0 attention, 2 short conv)
+ *   qwen35:  n_heads n_kv_heads head_dim intermediate rope_theta rope_dim
+ *            lin_k_heads lin_v_heads lin_k_dim lin_v_dim conv_width
+ *            l<N>.kind   (0 attention, 3 gated-delta linear attention)
  *
  * Canonical tensor names:
  *   embedding [vocab, hidden]   final_norm [hidden]   lm_head [vocab, hidden]
@@ -139,6 +142,30 @@ typedef struct {
  *   l<N>.q_norm  l<N>.k_norm                             (qk-norm variants)
  *   l<N>.gate                                            (spark per-head output gate)
  *   l<N>.conv_in  l<N>.conv_w  l<N>.conv_out             (lfm2 short conv)
+ *   l<N>.attn_gate [n_heads*head_dim, hidden]            (qwen35 per-channel output gate)
+ *   l<N>.lin_qkv [2*lin_k_heads*lin_k_dim + lin_v_heads*lin_v_dim, hidden]
+ *   l<N>.lin_z [lin_v_heads*lin_v_dim, hidden]           (qwen35 linear attention)
+ *   l<N>.lin_b  l<N>.lin_a  [lin_v_heads, hidden] f32
+ *   l<N>.conv_w [conv_dim, conv_width] f32
+ *   l<N>.lin_A  l<N>.lin_dt  [lin_v_heads] f32
+ *   l<N>.lin_norm [lin_v_dim] f32   l<N>.lin_out [hidden, lin_v_heads*lin_v_dim]
+ *
+ * Two things the converter does to a qwen35 checkpoint that the engine then
+ * does not have to know about, because both are a property of the weights and
+ * not of the arithmetic:
+ *
+ *   - every zero-centred RMSNorm gets its 1 folded in. The model multiplies by
+ *     `1 + w` with `w` zero-initialised, for attn_norm, ffn_norm, final_norm,
+ *     q_norm and k_norm. `lin_norm` is a different class - ones-initialised -
+ *     and is the one norm that must *not* be touched.
+ *   - `lin_A` holds `-exp(A_log)`, not `A_log`, so the decay is one multiply.
+ *
+ * And one it does to the shapes: the checkpoint's `q_proj` is
+ * [n_heads*head_dim*2, hidden] with q and the output gate interleaved per head
+ * ([h0 q | h0 gate | h1 q | ...]); it is split into `wq` and `attn_gate`, which
+ * keeps the engine's matmul an ordinary one. ggml-org's GGUF has already
+ * folded the norms and A_log and has *not* split q_proj, so the GGUF path
+ * applies the split and nothing else.
  */
 
 /* ------------------------------------------------------------- fp16 ------ */

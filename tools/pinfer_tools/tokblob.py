@@ -23,14 +23,16 @@ HDR_SIZE = struct.calcsize(HDR_FMT)
 assert HDR_SIZE == 64
 
 # pre-tokenizer flavours (tok.pretok)
-PRETOK_LLAMA3, PRETOK_SPARK, PRETOK_LFM2, PRETOK_GPT2 = 0, 1, 2, 3
+PRETOK_LLAMA3, PRETOK_SPARK, PRETOK_LFM2, PRETOK_GPT2, PRETOK_QWEN35 = 0, 1, 2, 3, 4
 # chat templates (tok.chat)
-CHAT_CHATML_THINK, CHAT_SPARK, CHAT_CHATML, CHAT_LFM2, CHAT_LLAMA3 = 0, 1, 2, 3, 4
+CHAT_CHATML_THINK, CHAT_SPARK, CHAT_CHATML, CHAT_LFM2, CHAT_LLAMA3, CHAT_QWEN35 = \
+    0, 1, 2, 3, 4, 5
 
 PRETOK_NAMES = {PRETOK_LLAMA3: "llama3", PRETOK_SPARK: "spark",
-                PRETOK_LFM2: "lfm2", PRETOK_GPT2: "gpt2"}
+                PRETOK_LFM2: "lfm2", PRETOK_GPT2: "gpt2", PRETOK_QWEN35: "qwen35"}
 CHAT_NAMES = {CHAT_CHATML_THINK: "chatml+think", CHAT_SPARK: "spark",
-              CHAT_CHATML: "chatml", CHAT_LFM2: "lfm2", CHAT_LLAMA3: "llama3"}
+              CHAT_CHATML: "chatml", CHAT_LFM2: "lfm2", CHAT_LLAMA3: "llama3",
+              CHAT_QWEN35: "qwen35"}
 
 
 def bytelevel_map():

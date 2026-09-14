@@ -34,7 +34,7 @@ import sys
 
 import numpy as np
 
-from . import arch_lfm2, pnf, quant, tokblob
+from . import arch_lfm2, arch_qwen35, pnf, quant, tokblob
 from .gguf_reader import Gguf
 
 CHUNK_BYTES = 1 << 26          # rows per pass, in source bytes: cache-friendly, not clever
@@ -264,8 +264,14 @@ def pretok_from_json(tj, path):
     # ahead of it. Keying off the contraction list would never fire here.
     spark_alt = any("[\\p{P}\\p{S}]+" in r for r in regexes)
     split123 = any(r == "\\p{N}{1,3}" for r in regexes)
+    # Qwen3.5 writes the llama-3 alternation with \p{M} folded into the letter
+    # and symbol classes and a bare \p{N} that matches one numeral, and no
+    # digit Split in front of it.
+    qwen35_alt = any("[\\p{L}\\p{M}]+" in r and "'s|'t|'re" in r for r in regexes)
     if split123 and spark_alt and digits:
         return tokblob.PRETOK_SPARK          # the 4-stage variant
+    if qwen35_alt and not split123 and not digits:
+        return tokblob.PRETOK_QWEN35
     if split123 and alternation:
         return tokblob.PRETOK_LLAMA3         # Split(\\p{N}{1,3}) + the llama-3 alternation
     if alternation and any("\\p{N}{1,3}" in r for r in regexes):
@@ -343,7 +349,7 @@ def tokenizer_from_gguf(g: Gguf, n_vocab):
 
 GGUF_PRETOK = {"llama-bpe": tokblob.PRETOK_LLAMA3, "smaug-bpe": tokblob.PRETOK_LLAMA3,
                "lfm2": tokblob.PRETOK_LFM2, "gpt-2": tokblob.PRETOK_GPT2,
-               "smollm": tokblob.PRETOK_GPT2}
+               "smollm": tokblob.PRETOK_GPT2, "qwen35": tokblob.PRETOK_QWEN35}
 
 
 def chat_id_for(arch, model_type, name, vocab_names):
@@ -353,6 +359,8 @@ def chat_id_for(arch, model_type, name, vocab_names):
         return tokblob.CHAT_SPARK
     if arch == "lfm2":
         return tokblob.CHAT_LFM2
+    if arch == "qwen35":
+        return tokblob.CHAT_QWEN35
     if "<|start_header_id|>" in vocab_names:
         return tokblob.CHAT_LLAMA3
     if "minicpm" in (model_type + name).lower():
@@ -382,6 +390,8 @@ def convert_gguf(path, out_path, opt):
     arch = g.arch
     if arch == "lfm2":
         return convert_lfm2_gguf(g, path, out_path, opt)
+    if arch == "qwen35":
+        return convert_qwen35_gguf(g, path, out_path, opt)
     if arch != "llama":
         raise SystemExit("%s: GGUF architecture %r — only llama and lfm2 are wired up on "
                          "the GGUF path. Adding one is a tensor-name map and a param "
@@ -805,6 +815,190 @@ def convert_lfm2_gguf(g, path, out_path, opt):
     b.write(out_path, tok_blob)
 
 
+# ---------------------------------------------------------------- qwen35 --
+# The architecture itself - names, shapes, params, which layer is which, and
+# which source needs which transform - is described in arch_qwen35.py.
+
+def _qwen35_type(role, opt):
+    if role == arch_qwen35.F32:
+        return pnf.F32
+    if role == arch_qwen35.MATRIX:
+        return opt.wtype
+    # the embedding is the tied lm_head, and at 248320 x 1024 it is a third of
+    # the model: its error lands straight on the logits and it is re-read once
+    # per decoded token
+    if opt.embed is not None:
+        return opt.embed
+    if opt.lmhead is not None:
+        return opt.lmhead
+    return pnf.Q8_0 if opt.wtype == pnf.Q4_1 else opt.wtype
+
+
+def _deint_index(rows, head_dim, half):
+    """Destination row -> source row for one half of the interleaved q_proj:
+    head h's q lanes are source rows h*2*hd .. h*2*hd+hd-1 and its gate lanes
+    the hd after them."""
+    r = np.arange(rows, dtype=np.int64)
+    return (r // head_dim) * (2 * head_dim) + r % head_dim + half * head_dim
+
+
+def _qwen35_st_producer(src, e, dst_type, head_dim):
+    rows, cols = e.shape
+    if e.xform in (arch_qwen35.X_DEINT_Q, arch_qwen35.X_DEINT_G):
+        half = 0 if e.xform == arch_qwen35.X_DEINT_Q else 1
+
+        def fill(r0, r1):
+            # whole heads, so the read stays one contiguous run
+            h0, h1 = r0 // head_dim, -(-r1 // head_dim)
+            a = src.rows(e.src, h0 * 2 * head_dim, h1 * 2 * head_dim)
+            a = a.reshape(h1 - h0, 2, head_dim, cols)[:, half].reshape(-1, cols)
+            return quant.quantize_rows(a[r0 - h0 * head_dim:r1 - h0 * head_dim],
+                                       dst_type)
+    else:
+        def fill(r0, r1):
+            a = src.rows(e.src, r0, r1, cols=cols)
+            if e.xform == arch_qwen35.X_PLUS1:
+                a = a + 1.0
+            elif e.xform == arch_qwen35.X_NEGEXP:
+                a = -np.exp(a)
+            return quant.quantize_rows(a, dst_type)
+    return lambda: _chunked(rows, cols, dst_type, fill)
+
+
+def convert_qwen35_hf(path, out_path, opt, cfg, src):
+    """Qwen3.5 from the bf16 checkpoint.
+
+    Three tensor groups in the file are not loaded and not mentioned again:
+    `model.visual.*` (a 12-layer vision encoder, ~100 M params on the 0.8B),
+    `mtp.*` (a one-layer multi-token-prediction head for speculative decoding,
+    20.5 M), and the embedding rows past the tokenizer's last token. The first
+    two are a text-only engine's business to ignore; the third was never
+    trained."""
+    tj = json.load(open(os.path.join(path, "tokenizer.json")))
+    tc = arch_qwen35.text_config(cfg)
+    vocab = arch_qwen35.real_vocab(tokenizer_json=tj)
+    plan = arch_qwen35.plan_hf(cfg, vocab)
+    if opt.max_seq:
+        plan.params["max_seq_len"] = opt.max_seq
+    n_lin = sum(1 for l in range(plan.n_layers)
+                if plan.params["l%d.kind" % l] == arch_qwen35.KIND_LINEAR)
+    name = opt.name or cfg.get("_name_or_path", os.path.basename(os.path.abspath(path)))
+    log("%s: %d layers, hidden %d, %d linear + %d attention, vocab %d of %d rows"
+        % (name, plan.n_layers, plan.params["hidden"], n_lin,
+           plan.n_layers - n_lin, vocab, tc["vocab_size"]))
+    log("  head_dim %d, rope %d of %d lanes at theta %.0f, delta state %d x %d x %d"
+        % (plan.params["head_dim"], plan.params["rope_dim"], plan.params["head_dim"],
+           plan.params["rope_theta"], plan.params["lin_v_heads"],
+           plan.params["lin_k_dim"], plan.params["lin_v_dim"]))
+    dropped = sum(1 for n in src.index
+                  if n.startswith("model.visual.") or n.startswith("mtp."))
+    log("  dropping %d vision and MTP tensors" % dropped)
+
+    tok_blob, id_str, pretok = tokenizer_from_json(
+        os.path.join(path, "tokenizer.json"), vocab)
+    if (tj.get("normalizer") or {}).get("type") == "NFC":
+        log("  note: tokenizer.json asks for an NFC normalizer (see core/tokenizer.c)")
+
+    b = Build("qwen35", name, opt.wtype, pnf.SRC_BF16)
+    _emit_params(b, plan.params)
+    b.u32("tok.pretok", pretok)
+    b.u32("tok.chat", arch_qwen35.CHAT_QWEN35)
+    # No bos: add_bos_token is false and the post-processor prepends nothing.
+    # Two eos: text_config says <|endoftext|> and tokenizer_config says
+    # <|im_end|>, and a turn can end with either.
+    eos = arch_qwen35.token_ids(id_str, arch_qwen35.EOS_NAMES)
+    stops = b.stop_tokens(None, eos + hf_stop_tokens(tc, path, id_str))
+    log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
+
+    head_dim = plan.params["head_dim"]
+    for e in plan.entries:
+        rows, cols = e.shape
+        shape = src.shape(e.src)
+        n = 1
+        for x in shape:
+            n *= x
+        want = rows * cols * (2 if e.xform in (arch_qwen35.X_DEINT_Q,
+                                               arch_qwen35.X_DEINT_G) else 1)
+        if n != want:
+            raise SystemExit("%s: %d elements, expected %d" % (e.src, n, want))
+        ty = _qwen35_type(e.role, opt)
+        dims = (rows, cols) if rows > 1 else (cols,)
+        b.tensor(e.name, ty, dims, _qwen35_st_producer(src, e, ty, head_dim))
+    b.write(out_path, tok_blob)
+
+
+def convert_qwen35_gguf(g, path, out_path, opt):
+    """Qwen3.5 from a GGUF.
+
+    ggml-org's converter has already applied the two transforms the checkpoint
+    needs - the +1 on every zero-centred norm except ssm_norm, and the -exp on
+    A_log - so `plan_gguf` asks for neither and applying them again would be
+    silent nonsense. It has *not* permuted q or k (this arch descends from
+    Qwen2Model, not LlamaModel), so the rows come across as they stand; the one
+    thing still to do is split attn_q into its q half and its gate half."""
+    toks = g.kv.get("tokenizer.ggml.tokens")
+    vocab = arch_qwen35.real_vocab(token_types=g.kv.get("tokenizer.ggml.token_type"))
+    plan = arch_qwen35.plan_gguf(g, vocab)
+    if opt.max_seq:
+        plan.params["max_seq_len"] = opt.max_seq
+    ft = g.u64("general.file_type", -1)
+    label = {0: "F32", 1: "F16", 2: "Q4_0", 7: "Q8_0", 15: "Q4_K_M",
+             32: "BF16"}.get(ft, "GGUF")
+    name = opt.name or "%s (%s)" % (g.str("general.name", os.path.basename(path)), label)
+    n_lin = sum(1 for l in range(plan.n_layers)
+                if plan.params["l%d.kind" % l] == arch_qwen35.KIND_LINEAR)
+    log("%s: %d layers, hidden %d, %d linear + %d attention, vocab %d of %d rows"
+        % (name, plan.n_layers, plan.params["hidden"], n_lin,
+           plan.n_layers - n_lin, vocab, len(toks)))
+
+    tok_blob, id_str = tokenizer_from_gguf(g, vocab)
+    b = Build("qwen35", name, opt.wtype, pnf.SRC_GGUF)
+    _emit_params(b, plan.params)
+    pre = g.str("tokenizer.ggml.pre", "qwen35")
+    if pre not in GGUF_PRETOK:
+        raise SystemExit("tokenizer.ggml.pre = %r is not a hand-coded "
+                         "pre-tokenizer (see core/tokdata.h)" % pre)
+    b.u32("tok.pretok", GGUF_PRETOK[pre])
+    b.u32("tok.chat", arch_qwen35.CHAT_QWEN35)
+    eos = arch_qwen35.token_ids(id_str, arch_qwen35.EOS_NAMES)
+    stops = b.stop_tokens(None, [g.u64("tokenizer.ggml.eos_token_id")] + eos)
+    log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
+
+    head_dim = plan.params["head_dim"]
+    census = {}
+    for e in plan.entries:
+        t = g.by_name.get(e.src)
+        if t is None:
+            raise SystemExit("%s: missing tensor %s" % (path, e.src))
+        rows, cols = e.shape
+        deint = e.xform in (arch_qwen35.X_DEINT_Q, arch_qwen35.X_DEINT_G)
+        want = (rows * (2 if deint else 1), cols)
+        if (t.rows, t.cols) != want:
+            raise SystemExit("%s: shape [%d,%d] != expected [%d,%d]"
+                             % (e.src, t.rows, t.cols, want[0], want[1]))
+        ty = gguf_pick(t.type, opt.wtype)
+        if e.role == arch_qwen35.F32:
+            ty = pnf.F32
+        elif e.role == arch_qwen35.EMBED:
+            for forced in (opt.embed, opt.lmhead):
+                if forced is not None:
+                    ty = forced
+                    break
+        index = (_deint_index(rows, head_dim,
+                              0 if e.xform == arch_qwen35.X_DEINT_Q else 1)
+                 if deint else None)
+        dims = (rows, cols) if rows > 1 else (cols,)
+        census[(t.type, ty)] = census.get((t.type, ty), 0) + 1
+        b.tensor(e.name, ty, dims, gguf_producer(g, t, rows, cols, ty, index),
+                 values_preserved(t.type, ty) and not deint)
+    log("  %-5s -> %-5s  tensors" % ("ggml", "pnf"))
+    for (src_t, dst), n in sorted(census.items()):
+        log("  %-5s -> %-5s  %d" % (quant.GGML_NAMES.get(src_t, src_t),
+                                    pnf.TYPE_NAMES[dst], n))
+    b.write(out_path, tok_blob)
+    g.close()
+
+
 # ------------------------------------------------------------------ entry --
 
 class Options:
@@ -821,6 +1015,8 @@ def detect_arch(cfg):
         return "spark"
     if "lfm2" in mt or "lfm2" in archs:
         return "lfm2"
+    if "qwen3_5" in mt or "qwen3_5" in archs:
+        return "qwen35"
     if "llama" in mt or "llama" in archs or "minicpm" in mt or "minicpm" in archs:
         return "llama"
     if "qwen3" in mt or "qwen2" in mt:
@@ -841,4 +1037,5 @@ def convert(src_path, out_path, opt):
     arch = detect_arch(cfg)
     src = Safetensors(src_path)
     return {"llama": convert_llama_hf, "spark": convert_spark_hf,
-            "lfm2": convert_lfm2_hf}[arch](src_path, out_path, opt, cfg, src)
+            "lfm2": convert_lfm2_hf,
+            "qwen35": convert_qwen35_hf}[arch](src_path, out_path, opt, cfg, src)

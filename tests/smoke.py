@@ -22,9 +22,12 @@ import subprocess
 import sys
 
 # prompt -> the most tokens a sane answer may take. Generous: the point is to
-# catch a model that does not stop at all, not to police verbosity.
+# catch a model that does not stop at all, not to police verbosity. The first
+# limit was 60 until Qwen3.5-0.8B answered it in 61 - a correct answer, one
+# sentence and then a short paragraph about the city - and a limit that a
+# well-behaved model trips is a limit that will be ignored.
 CASES = [
-    ("What is the capital of France?", 100),
+    ("What is the capital of France?", 90),
     ("What is the capital of Paris?", 160),
     ("Name the largest planet in the solar system. One word.", 40),
 ]

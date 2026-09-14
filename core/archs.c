@@ -20,6 +20,9 @@ extern const pn_arch pn_arch_spark;
 #ifdef PN_ARCH_LFM2
 extern const pn_arch pn_arch_lfm2;
 #endif
+#ifdef PN_ARCH_QWEN35
+extern const pn_arch pn_arch_qwen35;
+#endif
 
 static const pn_arch *const g_archs[] = {
 #ifdef PN_ARCH_LLAMA
@@ -30,6 +33,9 @@ static const pn_arch *const g_archs[] = {
 #endif
 #ifdef PN_ARCH_LFM2
     &pn_arch_lfm2,
+#endif
+#ifdef PN_ARCH_QWEN35
+    &pn_arch_qwen35,
 #endif
     NULL
 };

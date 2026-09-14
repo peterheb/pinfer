@@ -248,6 +248,92 @@ static void render_lfm2(pn_chat *c, int gen) {
     if (gen) app(c, IM_START "assistant\n");
 }
 
+/* --------------------------------------------------------------- qwen35 -- */
+/*
+ * Qwen3.5: ChatML with no default system prompt, every message's content
+ * trimmed, and a think block that is a prefix rather than a mode.
+ *
+ * Four details, all of which change the ids:
+ *
+ *   - no system turn is emitted unless the conversation opens with one, and
+ *     then it is lifted out of the message list rather than rendered in place.
+ *     A conversation that carries no system turn has none; there is nothing to
+ *     supply on its behalf.
+ *   - every content is trimmed at both ends before it is written. The Jinja
+ *     does `render_content(...)|trim` on all of them, so a user message ending
+ *     in a newline is not the same prompt as the string that was handed in.
+ *   - an assistant turn that comes *after* the last user turn always opens a
+ *     think block, even when it has no reasoning to put in it, so the empty
+ *     case renders "<think>\n\n</think>\n\n". An assistant turn at or before
+ *     the last user turn gets no block at all and its reasoning is dropped:
+ *     only the answer after </think> is replayed.
+ *   - with thinking off the generation prompt still writes a closed, empty
+ *     think block. That is the prompt the model was tuned on and omitting it
+ *     costs answer quality.
+ */
+
+/* `n` bytes at `s`, with leading and trailing whitespace removed — Jinja's
+ * |trim, which every Qwen3.5 message content goes through. */
+static const char *trim_n(const char *s, size_t n, size_t *len) {
+    const char *b = s, *e = s + n;
+    while (b < e && isspace((unsigned char)*b)) b++;
+    while (e > b && isspace((unsigned char)e[-1])) e--;
+    *len = (size_t)(e - b);
+    return b;
+}
+
+static const char *trimmed(const char *s, size_t *len) {
+    return trim_n(s, strlen(s), len);
+}
+
+static void app_turn_trimmed(pn_chat *c, const char *role, const char *content) {
+    size_t n;
+    const char *b = trimmed(content, &n);
+    app_turn_n(c, role, b, n);
+}
+
+static void render_qwen35(pn_chat *c, int gen) {
+    const char *sys = lead_system(c);
+    if (sys) app_turn_trimmed(c, "system", sys);
+    /* the last user turn: an assistant turn after it is a reply being
+     * continued, one before it is a reply being recalled */
+    int last_q = c->n - 1;
+    for (int i = c->n - 1; i >= 0; i--)
+        if (!strcmp(c->msgs[i].role, "user")) { last_q = i; break; }
+    for (int i = 0; i < c->n; i++) {
+        const char *r = c->msgs[i].role, *m = c->msgs[i].content;
+        if (!strcmp(r, "system")) continue;      /* first one is above; a later
+                                                  * one the Jinja rejects */
+        if (strcmp(r, "assistant")) { app_turn_trimmed(c, r, m); continue; }
+
+        size_t raw_len;
+        const char *raw = trimmed(m, &raw_len);
+        char *copy = malloc(raw_len + 1);
+        memcpy(copy, raw, raw_len);
+        copy[raw_len] = 0;
+        const char *think; size_t think_len;
+        const char *body = split_think(copy, &think, &think_len);
+        app(c, IM_START "assistant\n");
+        if (i > last_q) {
+            /* unconditional: an empty reasoning still renders its block */
+            app(c, "<think>\n");
+            if (think_len) {
+                size_t tn;
+                const char *tb = trim_n(think, think_len, &tn);
+                app_n(c, tb, tn);
+            }
+            app(c, "\n</think>\n\n");
+        }
+        app(c, body);
+        app(c, IM_END); app(c, "\n");
+        free(copy);
+    }
+    if (gen) {
+        app(c, IM_START "assistant\n");
+        app(c, c->thinking ? "<think>\n" : "<think>\n\n</think>\n\n");
+    }
+}
+
 /* --------------------------------------------------------------- llama3 -- */
 static void render_llama3(pn_chat *c, int gen) {
     app(c, "<|begin_of_text|>");
@@ -277,6 +363,7 @@ const char *pn_chat_name(uint32_t chat_id) {
     case PN_CHAT_CHATML:       return "chatml";
     case PN_CHAT_LFM2:         return "lfm2";
     case PN_CHAT_LLAMA3:       return "llama3";
+    case PN_CHAT_QWEN35:       return "qwen35";
     default:                   return "?";
     }
 }
@@ -290,6 +377,7 @@ const char *pn_chat_render(pn_chat *c, int add_generation_prompt) {
     case PN_CHAT_CHATML:       render_chatml(c, add_generation_prompt); break;
     case PN_CHAT_LFM2:         render_lfm2(c, add_generation_prompt); break;
     case PN_CHAT_LLAMA3:       render_llama3(c, add_generation_prompt); break;
+    case PN_CHAT_QWEN35:       render_qwen35(c, add_generation_prompt); break;
     default: pn_die("chat template %u is not one this build knows", c->id);
     }
     return c->buf;

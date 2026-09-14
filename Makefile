@@ -15,7 +15,7 @@
 
 CC ?= gcc
 
-ARCH ?= llama spark lfm2
+ARCH ?= llama spark lfm2 qwen35
 
 # Backend detection: aarch64 with the dot-product extension gets neon-dp,
 # aarch64 without gets neon, x86-64 whose native target has AVX2 and FMA gets
@@ -170,7 +170,8 @@ CHECK_MODELS := \
   minicpm5-1b.pnf:MiniCPM5-1B:--think \
   spark-1.7b.pnf:Spark-X2.5-1.7B:--think \
   smollm2-360m.pnf:SmolLM2-360M-Instruct: \
-  lfm2.5-350m-qad.pnf:LFM2.5-350M:
+  lfm2.5-350m-qad.pnf:LFM2.5-350M: \
+  qwen3.5-0.8b.pnf:Qwen3.5-0.8B:--think
 
 check-python: pinfer
 	@set -e; py="$(PYTHON)"; \
