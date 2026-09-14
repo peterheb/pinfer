@@ -20,7 +20,7 @@ and produces a `.pnf`, which the engine mmaps and uses in place.
 
 | | |
 |---|---|
-| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama-3.2-class), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5), `qwen35` (Qwen3.5) |
+| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5), `qwen35` (Qwen3.5) |
 | backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `ref` (scalar C, any POSIX host) |
 | weight types | `q4_1`, `q8_0`, `f32` |
 
@@ -78,24 +78,50 @@ once per token and is bound by the memory system, whose ceiling is
 
 **Raspberry Pi 5** (4 GB, 4× Cortex-A76, `performance` governor, quiet board).
 `tests/membw` reads 13.2 GB/s at two threads — one reader gets 13.8, four lose
-about 10%, which is why decode runs on half the pool. Medians of five runs,
-spread under 1% (`tests/climb.sh syl-demo models/minicpm5-1b.pnf 5`).
+about 10%, which is why decode runs on half the pool. Medians of five runs
+(`tests/climb.sh syl-demo models/minicpm5-1b.pnf 5`), spread under 1% for
+every file under 2 GB; the rows marked `-c 2048` are the files over 2 GB and
+their spread is given below the table. Every size of every family is here,
+one file each: the publisher's own quantized GGUF repacked where there is one
+(MiniCPM5's Q4_K_M, LFM2.5's QAD-Q4_0), q4_1 from bf16 otherwise.
 
 | model | file | read/token | prefill | decode |
 |---|---|---|---|---|
 | MiniCPM5-1B, official Q4_K_M repacked | 806 MB | 677.3 MB | 133.0 tok/s | **17.2 tok/s** |
+| MiniCPM5-2B, official Q4_K_M repacked | 1814 MB | 1643.8 MB | 48.6 tok/s | 6.7 tok/s |
+| SmolLM2-135M, q4_1 from bf16 | 99 MB | 98.3 MB | 561.8 tok/s | **87.1 tok/s** |
+| SmolLM2-360M, q4_1 from bf16 | 250 MB | 249.2 MB | 237.5 tok/s | 37.9 tok/s |
+| SmolLM2-1.7B, q4_1 from bf16, `-c 2048` | 1115 MB | 1114.0 MB | 56.2 tok/s | 9.5 tok/s |
+| SmolLM3-3B, q4_1 from bf16, `-c 2048` | 2042 MB | 2037.4 MB | 35.9 tok/s | 5.7 tok/s |
+| Llama-3.2-1B, q4_1 from bf16 | 892 MB | 887.5 MB | 95.4 tok/s | 12.5 tok/s |
+| Llama-3.2-3B, q4_1 from bf16, `-c 2048` | 2186 MB | 2180.9 MB | 30.6 tok/s | 5.2 tok/s |
+| Granite 4.0-350m, q4_1 from bf16 | 268 MB | 265.4 MB | 286.2 tok/s | 39.3 tok/s |
+| Granite 4.0-1b, q4_1 from bf16 | 1113 MB | 1110.3 MB | 65.6 tok/s | 9.6 tok/s |
+| Granite 4.2-3b, q4_1 from bf16, `-c 2048` | 2403 MB | 2239.9 MB | 23.6 tok/s | 4.8 tok/s |
 | Spark-X2.5-1.7B, q4_1 from bf16 | 1190 MB | 1186.7 MB | 68.8 tok/s | 10.0 tok/s |
-| LFM2.5-1.2B-Instruct, official QAD-Q4_0 repacked | 792 MB | 788.2 MB | 95.6 tok/s | 14.8 tok/s |
+| Spark-X2.5-4B, q4_1 from bf16, `-c 2048` | 2726 MB | 2722.5 MB | 19.8 tok/s | 3.2 tok/s |
+| LFM2.5-230M, official QAD-Q4_0 repacked | 175 MB | 171.9 MB | 524.6 tok/s | 65.9 tok/s |
 | LFM2.5-350M, official QAD-Q4_0 repacked | 253 MB | 249.9 MB | 317.8 tok/s | 44.3 tok/s |
+| LFM2.5-1.2B-Instruct, official QAD-Q4_0 repacked | 792 MB | 788.2 MB | 95.6 tok/s | 14.8 tok/s |
+| LFM2.5-2.6B, official QAD-Q4_0 repacked | 1806 MB | 1794.8 MB | 43.2 tok/s | 6.3 tok/s |
 | Qwen3.5-0.8B, q4_1 from bf16 | 591 MB | 584.9 MB (+37.8 state) | 147.4 tok/s | 17.0 tok/s |
 | Qwen3.5-2B, q4_1 from bf16 | 1411 MB | 1403.9 MB (+37.8 state) | 68.7 tok/s | 7.9 tok/s |
 | Qwen3.5-4B, q4_1 from bf16, `-c 2048` | 2929 MB | 2922.5 MB (+100.6 state) | 27.0 tok/s | 3.8 tok/s |
+
+The sizes that are not in the table are not in the table because they do not
+fit: Granite 4.2-8b (5.68 GB) and Qwen3.5-9B (5.44 GB) convert and run on the
+desktop and sit on the board's disk, and would need the 8 GB Pi 5, which was
+not measured. Llama 3.2 needs a HuggingFace account with access to the gated
+checkpoints; everything else is a plain download.
 
 677.3 MB at the 13.04 GB/s the decode kernel sustains in isolation is 51.9 ms
 against a measured 58.1 ms per token, so **F = 6.2 ms** goes on attention,
 norms and pool barriers, which no weight format touches. The kernel is at
 **98.6%** of the board (13.04 of 13.22 GB/s, `backend/neon-dp/CLIMB.md`):
-nothing is left in it but bytes per weight.
+nothing is left in it but bytes per weight. The rest of the table is that
+same line: decode is bytes per token over 13 GB/s, plus a fixed cost per layer
+that shows most on the smallest files — SmolLM2-135M moves 98 MB a token, a
+7.5 ms read, and takes 11.5.
 
 The three Qwen3.5 rows carry a second number because for them "read per token"
 is not only the weights. Eighteen of the twenty-four layers keep a
@@ -105,9 +131,22 @@ weight format changes and no quantisation touches**. Counting it, the 0.8B
 moves 629 MB a token, and its 57.0 ms is 8.8 ms over that — which is the price
 of matrices small enough that a 1.3 MB stream reads 11 GB/s where the 270 MB
 lm_head reads 12.7. The measurement, and the ablation that separates the state
-reads from the state writes, are in `backend/neon-dp/CLIMB.md
+reads from the state writes, are in `backend/neon-dp/CLIMB.md`.
 
-The 4B is the edge of a 4 GB board: 2.87 GiB resident at `-c 2048` with no swap, and the whole file has to stay in page cache for decode to hold 3.8 tok/s against a 4.5 tok/s byte ceiling. Its tied embedding is 675 MB of q8_0, 23% of every token's bytes, which is the lever if it ever needs to be smaller.`.
+**Over 2 GB the board is the page cache, not the kernel.** Qwen3.5-4B is
+2.87 GiB resident at `-c 2048` with no swap, and the whole file has to stay
+cached for decode to hold 3.8 tok/s against a 4.5 tok/s byte ceiling; its tied
+embedding is 675 MB of q8_0, 23% of every token's bytes, which is the lever if
+it ever needs to be smaller. The other `-c 2048` rows are the same story one
+step back from the edge, and it shows in the spread: the five runs behind
+Spark-X2.5-4B's median ran 0.5–4.1 tok/s, Granite 4.2-3b's 1.9–5.0 and
+Llama-3.2-3B's 2.5–5.3, because a 2.2–2.8 GB file does not reliably survive
+in the cache from one process to the next on a 4 GB board. The top of each
+range is what the board does with the weights resident — Spark-X2.5-4B at 4.1
+is 85% of its 4.8 tok/s byte ceiling — and the median is what five fresh
+processes averaged. SmolLM3-3B at 2.04 GB is just under the line and held
+5.7 tok/s in all five runs, 89% of its byte ceiling; below that none of this
+happens and the spread is the 1% quoted above.
 
 **The older boards**, backend `neon`, four threads, medians of three. Peak RSS
 decides whether a file runs on the Pi 3 at all.
@@ -318,8 +357,9 @@ float64 reference and through the engine's fp32 path differ by 5.6e-3, and
 forcing the reference to rotate every layer instead moves the same logits by
 5.8 — not a difference you would find by reading the output. Its tokenizer is
 llama-3's vocabulary behind LFM2's pre-tokenizer, so no new flavour; its chat
-template is the eleventh, and the only one here that writes today's date into
-the prompt and never closes its system turn.
+template is the eleventh, one of the two here that write today's date into
+the prompt (Llama 3.2 is the other) and the only one that never closes its
+system turn.
 
 ## The quantization decision
 
