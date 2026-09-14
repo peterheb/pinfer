@@ -1,0 +1,57 @@
+/* Binary layout of the tokenizer blob embedded in a .pnf file.
+ *
+ * The converter does the awkward work up front: every ordinary vocab entry is
+ * mapped out of the GPT-2 byte-level alphabet back into the raw bytes it
+ * stands for, and every merge rule is resolved from a string pair into a
+ * (left_id, right_id) -> merged_id triple. The runtime therefore does BPE over
+ * plain byte strings and integer ids, with no unicode round trip and no
+ * string hashing in the merge loop.
+ *
+ * Which pre-tokenizer to run, which chat template, and which ids stop a turn
+ * are params in the .pnf table (tok.pretok, tok.chat, tok.bos, tok.eos*),
+ * not fields here, so this blob is exactly the vocabulary and the merges. */
+#ifndef PN_TOKDATA_H
+#define PN_TOKDATA_H
+
+#include <stdint.h>
+
+#define PN_TOK_MAGIC 0x4b4f5473u  /* "sTOK" */
+
+/* per-token flags */
+#define PN_TF_ADDED   1u   /* literal added/special token, matched before BPE */
+#define PN_TF_SPECIAL 2u   /* "special": scaffolding, not content */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t n_vocab;
+    uint32_t n_merges;
+    uint32_t n_added;
+    uint64_t off_offsets;   /* u32[n_vocab+1] into the string pool           */
+    uint64_t off_flags;     /* u8[n_vocab]                                   */
+    uint64_t off_merges;    /* pn_merge[n_merges], ordered by rank           */
+    uint64_t off_added;     /* u32[n_added]: ids of added tokens, longest first */
+    uint64_t off_strings;   /* the pool                                      */
+    uint64_t strings_size;
+} pn_tok_hdr;
+
+typedef struct { uint32_t a, b, ab; } pn_merge;
+
+/* pre-tokenizer flavours (param tok.pretok) */
+enum {
+    PN_PRETOK_LLAMA3 = 0,   /* Split(\p{N}{1,3}) + the llama-3 alternation     (MiniCPM5, Llama-3, SmolLM) */
+    PN_PRETOK_SPARK  = 1,   /* the 4-stage variant with per-digit splitting    (Spark-X2.5) */
+    PN_PRETOK_LFM2   = 2,   /* as recorded by the LFM2 tokenizer.json          */
+    PN_PRETOK_COUNT
+};
+
+/* chat templates (param tok.chat) */
+enum {
+    PN_CHAT_CHATML_THINK = 0,   /* <s> + ChatML with a <think> block           (MiniCPM5) */
+    PN_CHAT_SPARK        = 1,   /* Spark-X2.5 */
+    PN_CHAT_CHATML       = 2,   /* plain ChatML, no bos                        (SmolLM2, Qwen) */
+    PN_CHAT_LFM2         = 3,   /* LFM2: <|startoftext|> + ChatML */
+    PN_CHAT_LLAMA3       = 4,   /* <|start_header_id|> style */
+    PN_CHAT_COUNT
+};
+
+#endif

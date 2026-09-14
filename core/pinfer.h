@@ -1,0 +1,299 @@
+/* pinfer: a small inference engine for language models of 4B parameters and
+ * under, on single-board computers.
+ *
+ * One binary knows one machine (the backend chosen at build time) and a few
+ * model architectures (the arch modules linked in). There are exactly two
+ * seams, both resolved at link time:
+ *
+ *   arch/<name>.c   binds a file's tensors and params, and writes one layer's
+ *                   forward pass in terms of the op set at the bottom of this
+ *                   header.
+ *   backend/<x>/    the handful of functions that touch bytes
+ *                   (backend/kernels.h).
+ *
+ * core/ owns everything else: the file, the thread pool, the KV cache, the
+ * chunk loop, the tokenizer, the sampler, the chat templates, the adapters,
+ * the server and the command line. Nothing in core/ uses an intrinsic.
+ */
+#ifndef PINFER_H
+#define PINFER_H
+
+#include "pnf.h"
+#include <stdint.h>
+#include <stddef.h>
+
+#define PN_MAX_LAYERS 64
+#define PN_MAX_ROPE   4
+#define PN_MAX_GROUP  16     /* query heads per kv head */
+#define PN_MAX_EOS    4
+
+/* Prompt tokens are processed in chunks so each weight row is read once and
+ * reused across the chunk. Decoding is a chunk of 1. */
+#ifndef PN_CHUNK
+#define PN_CHUNK 64
+#endif
+
+/* --------------------------------------------------------------- tensor -- */
+
+typedef struct pn_tensor {
+    const void *data;
+    uint32_t    type;          /* PN_F32 / PN_Q8_0 / PN_Q4_1 */
+    uint32_t    rows, cols;    /* [rows, cols], row-major; a vector is [n, 1] */
+    const char *name;          /* canonical name, points into the file */
+    const struct pn_lora_target *lora;   /* NULL unless an adapter targets it */
+} pn_tensor;
+
+/* ---------------------------------------------------------------- model -- */
+
+/* What core needs to know about a layer to give it a cache: the arch fills
+ * one of these per layer in bind(). */
+enum { PN_LAYER_ATTN = 0, PN_LAYER_CONV = 1 };
+
+typedef struct {
+    uint32_t kind;            /* PN_LAYER_* */
+    uint32_t n_heads, n_kv_heads, head_dim;
+    uint32_t window;          /* attention: 0 = whole context, else last `window` positions */
+    uint32_t rope;            /* index into pn_model.rope */
+    uint32_t conv_width;      /* conv: taps along the sequence (3 for LFM2) */
+    uint32_t conv_channels;   /* conv: channels (hidden for LFM2) */
+} pn_layer_geom;
+
+typedef struct { float theta; uint32_t dim; } pn_rope_spec;
+
+struct pn_arch;
+struct pn_tokenizer;
+
+typedef struct pn_model {
+    pn_header  hdr;
+    void      *map;
+    size_t     map_size;
+    int        fd;
+    const pn_param       *params;
+    const pn_tensor_desc *descs;
+    const struct pn_arch *arch;
+    struct pn_tokenizer  *tok;
+
+    /* geometry, filled by arch->bind() */
+    uint32_t n_layers, hidden, vocab, max_seq_len;
+    float    rms_eps;
+    pn_layer_geom geom[PN_MAX_LAYERS];
+    pn_rope_spec  rope[PN_MAX_ROPE];
+    uint32_t n_rope;
+    uint32_t max_act;         /* widest matmul output per token (scratch rows) */
+    uint32_t widest;          /* widest matmul input (cols) */
+    pn_tensor embedding, final_norm, lm_head;
+    void     *layers;         /* the arch's own per-layer tensor slots */
+
+    /* tokens, from the tok.* params */
+    int32_t  bos_id;
+    int32_t  eos[PN_MAX_EOS];
+    uint32_t n_eos;
+    uint32_t pretok_id, chat_id;
+} pn_model;
+
+/* Load, prefault, free. Load dies with a message naming the make flag when
+ * the file's arch is not compiled in. */
+void   pn_model_load(pn_model *m, const char *path);
+double pn_model_prefault(pn_model *m);           /* returns MB/s */
+void   pn_model_free(pn_model *m);
+size_t pn_kv_bytes_per_token(const pn_model *m);
+
+/* bind() helpers. The *_or forms take a default; the others die when missing. */
+uint32_t pn_param_u32(const pn_model *m, const char *key);
+int32_t  pn_param_i32(const pn_model *m, const char *key);
+float    pn_param_f32(const pn_model *m, const char *key);
+uint32_t pn_param_u32_or(const pn_model *m, const char *key, uint32_t dflt);
+float    pn_param_f32_or(const pn_model *m, const char *key, float dflt);
+int      pn_has_param(const pn_model *m, const char *key);
+pn_tensor pn_bind(pn_model *m, const char *name);                    /* dies if missing */
+pn_tensor pn_bind_layer(pn_model *m, uint32_t l, const char *suffix); /* "l<l>.<suffix>" */
+int      pn_has_tensor(const pn_model *m, const char *name);
+uint32_t pn_add_rope(pn_model *m, float theta, uint32_t dim);        /* returns its index */
+
+/* -------------------------------------------------------------- context -- */
+
+typedef struct {
+    uint16_t *k, *v;     /* attention: fp16, head-major [n_kv_heads][cap][head_dim] */
+    uint32_t  cap;       /* slots; a window layer is a ring of window + PN_CHUNK */
+    float    *state;     /* conv: the last (conv_width - 1) input rows, [width-1][channels] */
+} pn_kv;
+
+struct pn_steer;
+struct pn_lora;
+
+typedef struct pn_ctx {
+    pn_model *m;
+    uint32_t  max_ctx;
+    uint32_t  pos;                 /* tokens consumed so far */
+
+    pn_kv     kv[PN_MAX_LAYERS];
+    float    *rope_cs[PN_MAX_ROPE]; /* [max_ctx][dim]: cos in the first half, sin in the second */
+
+    /* scratch, all [PN_CHUNK][...] fp32 */
+    float *x;            /* [hidden]   the residual stream */
+    float *xn;           /* [hidden]   normalised input to a block */
+    float *s[6];         /* [max_act]  the arch's working buffers */
+    float *logits;       /* [vocab]    final position */
+    float *logits_all;   /* [PN_CHUNK][vocab], allocated on first use */
+
+    /* per-thread slabs */
+    float   *scores;      size_t scores_stride;   /* attention scores */
+    float   *wrow;        size_t wrow_stride;     /* one dequantised row (f32 path) */
+    void    *kscratch;    size_t kscratch_stride; /* backend gemm scratch */
+    /* int8 activations for the whole chunk */
+    int8_t  *xq;  float *xqd, *xqs;
+    uint32_t xq_stride, xqb_stride;
+
+    /* adapters (core/adapters.c) */
+    const struct pn_steer *steer;
+    float steer_scale;
+    const struct pn_lora  *lora;
+} pn_ctx;
+
+pn_ctx  *pn_ctx_new(pn_model *m, uint32_t max_ctx);
+void     pn_ctx_free(pn_ctx *c);
+void     pn_ctx_reset(pn_ctx *c);
+
+/* Run n tokens from the context's current position. Returns the final
+ * position's logits (owned by the context). If `all` is non-NULL it receives
+ * every position's logits, [n][vocab]. */
+float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all);
+
+/* Same forward, reporting log p(target[t] | tokens[..t]) per position. */
+void   pn_forward_logprobs(pn_ctx *c, const int32_t *tokens, const int32_t *target,
+                           uint32_t n, float *out);
+
+/* ----------------------------------------------------------------- arch -- */
+
+typedef struct pn_arch {
+    const char *name;
+    /* Read params, bind tensors, fill m->geom / m->rope / m->max_act /
+     * m->widest / m->embedding / m->final_norm / m->lm_head. */
+    void (*bind)(pn_model *m);
+    /* One layer of the forward pass over T tokens at positions p0..p0+T-1:
+     * reads and updates c->x in place, using the ops below. */
+    void (*layer)(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0);
+} pn_arch;
+
+const pn_arch *pn_arch_lookup(const char *name);   /* core/archs.c */
+
+/* The op set. Everything an arch may call; all parallel over the pool. */
+
+/* out[r] = rmsnorm(x[r]) * w for `rows` rows of n contiguous floats */
+void pn_rmsnorm(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
+                uint32_t rows, uint32_t n);
+/* out[T][w->rows] = x[T][w->cols] . W^T; applies a LoRA target if bound */
+void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32_t T);
+/* in-place rotary on T rows of n_heads heads, positions p0.., table `spec` */
+void pn_rope(pn_ctx *c, float *v, uint32_t T, uint32_t p0, uint32_t spec,
+             uint32_t n_heads, uint32_t head_dim, uint32_t stride);
+/* store k/v (already roped) into layer l's cache, then attend q against it.
+ * q: [T][q_stride] holding n_heads*head_dim; k, v: [T][kv_stride];
+ * out: [T][n_heads*head_dim] */
+void pn_attn(pn_ctx *c, uint32_t l, const float *q, uint32_t q_stride,
+             const float *k, const float *v, uint32_t kv_stride,
+             uint32_t T, uint32_t p0, float *out);
+void pn_add(pn_ctx *c, float *a, const float *b, size_t n);        /* a += b */
+void pn_swiglu(pn_ctx *c, float *a, const float *b, size_t n);     /* a = silu(a) * b */
+void pn_geglu(pn_ctx *c, float *a, const float *b, size_t n);      /* a = gelu(a) * b, erf form */
+/* attn[T][n_heads*head_dim] *= sigmoid(gate[T][n_heads]) per head */
+void pn_head_gate(pn_ctx *c, float *attn, const float *gate, uint32_t T,
+                  uint32_t n_heads, uint32_t head_dim);
+/* Gated short convolution (LFM2): for each channel, y = causal conv over the
+ * sequence of (b * x) with `w->cols` taps, then out = cc * y. b, cc, x are
+ * [T][stride] views; the carry lives in layer l's cache. */
+void pn_shortconv(pn_ctx *c, uint32_t l, const pn_tensor *w,
+                  const float *b, const float *cc, const float *x, uint32_t stride,
+                  uint32_t T, float *out);
+
+/* ------------------------------------------------------------ tokenizer -- */
+
+typedef struct pn_tokenizer pn_tokenizer;
+
+pn_tokenizer *pn_tok_load(const void *blob, size_t size, uint32_t pretok_id);
+void          pn_tok_free(pn_tokenizer *t);
+int      pn_tok_encode(pn_tokenizer *t, const char *text, int32_t bos,
+                       int32_t *out, int max_out);     /* bos < 0: none */
+int      pn_tok_decode_piece(pn_tokenizer *t, int32_t id, char *buf, int n);
+const char *pn_tok_piece(pn_tokenizer *t, int32_t id);
+int      pn_tok_is_special(pn_tokenizer *t, int32_t id);
+int      pn_tok_is_control(pn_tokenizer *t, int32_t id); /* special *and* <|...|> scaffolding */
+int32_t  pn_tok_special(pn_tokenizer *t, const char *name);
+uint32_t pn_tok_vocab_size(pn_tokenizer *t);
+
+/* ------------------------------------------------------------- sampler -- */
+
+typedef struct {
+    float    temperature, top_p;
+    int      top_k;
+    float    repeat_penalty;
+    int      repeat_last_n;
+    uint64_t seed;
+} pn_sampler_cfg;
+
+typedef struct pn_sampler pn_sampler;
+
+pn_sampler *pn_sampler_new(const pn_sampler_cfg *cfg, uint32_t vocab);
+void        pn_sampler_free(pn_sampler *s);
+int32_t     pn_sample(pn_sampler *s, float *logits);
+void        pn_sampler_accept(pn_sampler *s, int32_t tok);
+
+/* Shared by `logits`, `--show-top` and the server's logprobs: the top-k of a
+ * logit vector with log-probabilities. `idx`/`logp` get k entries, best first.
+ * Returns log(sum exp) so callers can convert any logit. */
+float pn_topk_logprobs(const float *logits, uint32_t vocab, int k, int32_t *idx, float *logp);
+
+/* ----------------------------------------------------------------- chat -- */
+
+typedef struct pn_chat pn_chat;
+
+pn_chat    *pn_chat_new(uint32_t chat_id);
+void        pn_chat_free(pn_chat *c);
+void        pn_chat_reset(pn_chat *c);
+void        pn_chat_add(pn_chat *c, const char *role, const char *content);
+void        pn_chat_set_thinking(pn_chat *c, int on);
+int         pn_chat_thinking(const pn_chat *c);
+/* Renders the whole transcript, with the generation prompt if asked. */
+const char *pn_chat_render(pn_chat *c, int add_generation_prompt);
+/* The tail of the last render starting at the latest user turn, so a chat
+ * loop that keeps its KV cache only prefills the new text. */
+const char *pn_chat_render_tail(pn_chat *c);
+const char *pn_chat_name(uint32_t chat_id);
+
+/* ------------------------------------------------------------- adapters -- */
+
+typedef struct pn_steer pn_steer;
+typedef struct pn_lora  pn_lora;
+
+pn_steer *pn_steer_load(const char *path, const pn_model *m);
+void      pn_steer_free(pn_steer *s);
+pn_lora  *pn_lora_load(const char *path, pn_model *m);   /* binds targets into m's tensors */
+void      pn_lora_free(pn_lora *a, pn_model *m);
+void      pn_ctx_set_steer(pn_ctx *c, const pn_steer *s, float scale);
+
+/* ----------------------------------------------------------------- pool -- */
+
+typedef void (*pn_job_fn)(void *ud, int idx, int nthreads);
+
+void pn_pool_start(int n);
+void pn_pool_stop(void);
+int  pn_pool_size(void);
+void pn_pool_run(pn_job_fn fn, void *ud);
+void pn_pool_run_n(pn_job_fn fn, void *ud, int nact);
+/* Split [0, n) across the pool if the total `work` is worth a barrier. */
+void pn_parallel_for(uint32_t n, uint32_t work,
+                     void (*fn)(void *ud, uint32_t i0, uint32_t i1), void *ud);
+
+/* ---------------------------------------------------------------- utils -- */
+
+void   pn_die(const char *fmt, ...);
+void  *pn_alloc(size_t n);          /* 64-byte aligned, zeroed, or dies */
+double pn_time_ms(void);
+int    pn_nthreads(void);
+void   pn_set_nthreads(int n);
+const char *pn_find_model(void);    /* the one .pnf in ./models or ./, or NULL */
+extern const char *pn_backend_name; /* set by the linked backend */
+
+int pn_serve_main(int argc, char **argv);
+
+#endif /* PINFER_H */

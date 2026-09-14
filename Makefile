@@ -1,0 +1,101 @@
+# pinfer
+#
+#   make                          ./pinfer for this machine (backend detected)
+#   make BACKEND=ref              scalar C, any POSIX host
+#   make BACKEND=neon-dp          ARMv8.2 NEON + SDOT + fp16: Pi 5, RK3588, Apple M
+#   make BACKEND=neon             ARMv8.0 NEON: Pi 4, Pi 3, Pi Zero 2 W
+#   make ARCH="llama lfm2"        only these architectures (default: all)
+#   make check                    host-side tests on the ref backend
+#   make check-native             the rest, on the board
+#   make remote HOST=pi           rsync + make + bench over ssh
+#
+# No dependencies beyond libc, libm and pthreads.
+
+CC ?= gcc
+
+ARCH ?= llama spark lfm2
+
+# Backend detection: aarch64 with the dot-product extension gets neon-dp,
+# aarch64 without gets neon, everything else gets ref.
+UNAME_M := $(shell uname -m)
+ifeq ($(filter aarch64 arm64,$(UNAME_M)),)
+  BACKEND ?= ref
+else
+  DOTPROD := $(shell $(CC) -mcpu=native -dM -E - </dev/null 2>/dev/null | grep -c __ARM_FEATURE_DOTPROD)
+  ifeq ($(DOTPROD),1)
+    BACKEND ?= neon-dp
+  else ifeq ($(shell uname -s),Darwin)
+    BACKEND ?= neon-dp
+  else
+    BACKEND ?= neon
+  endif
+endif
+
+# Per-backend code generation flags. -mcpu=cortex-a76 implies the right
+# -march; fall back to the feature list if the compiler is too old to know
+# the core by name.
+ifeq ($(BACKEND),neon-dp)
+  A76 := $(shell $(CC) -mcpu=cortex-a76 -E -x c /dev/null >/dev/null 2>&1 && echo 1)
+  ifeq ($(A76),1)
+    BFLAGS := -mcpu=cortex-a76
+  else
+    BFLAGS := -march=armv8.2-a+fp16+dotprod
+  endif
+else ifeq ($(BACKEND),neon)
+  BFLAGS := -march=armv8-a
+else
+  BFLAGS :=
+endif
+
+OPT     ?= -O3
+CFLAGS  ?= $(OPT) $(BFLAGS) -std=gnu11 -ffp-contract=fast -Wall -Wextra -Wno-unused-result
+LDFLAGS ?= -lm -lpthread
+
+ARCH_DEFS := $(foreach a,$(ARCH),-DPN_ARCH_$(shell echo $(a) | tr a-z A-Z))
+INC := -Icore -Ibackend
+
+CORE_SRC := $(wildcard core/*.c)
+ARCH_SRC := $(foreach a,$(ARCH),arch/$(a).c)
+BACK_SRC := $(wildcard backend/$(BACKEND)/*.c)
+SRC := $(CORE_SRC) $(ARCH_SRC) $(BACK_SRC)
+OBJ := $(SRC:.c=.o)
+
+pinfer: $(OBJ)
+	$(CC) -o $@ $^ $(LDFLAGS)
+
+%.o: %.c
+	$(CC) $(CFLAGS) $(ARCH_DEFS) -DPN_BACKEND=\"$(BACKEND)\" $(INC) -MMD -MP -c $< -o $@
+
+# ---------------------------------------------------------------- tests ----
+
+TEST_OBJ := $(filter-out core/cli.o,$(OBJ))
+
+tests/fp16check: tests/fp16check.c core/pnf.h
+	$(CC) $(CFLAGS) $(INC) -o $@ tests/fp16check.c -lm
+
+tests/kcheck: tests/kcheck.c $(TEST_OBJ)
+	$(CC) $(CFLAGS) $(ARCH_DEFS) $(INC) -o $@ tests/kcheck.c $(TEST_OBJ) $(LDFLAGS)
+
+tests/membw: tests/membw.c
+	$(CC) $(CFLAGS) $(INC) -o $@ tests/membw.c $(LDFLAGS)
+
+check: tests/fp16check tests/kcheck
+	./tests/fp16check
+	./tests/kcheck
+
+check-native: check
+	@echo "run ./tests/membw <model.pnf> and ./pinfer bench <model.pnf> on the board"
+
+# ----------------------------------------------------------------- misc ----
+
+remote:
+	@test -n "$(HOST)" || (echo "make remote HOST=<ssh host>"; exit 1)
+	rsync -a --delete --exclude '*.o' --exclude '*.d' --exclude pinfer --exclude models ./ $(HOST):pinfer/
+	ssh $(HOST) 'cd pinfer && make -s && ./pinfer bench $(MODEL)'
+
+clean:
+	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d \
+	      pinfer tests/fp16check tests/kcheck tests/membw
+
+-include $(wildcard core/*.d arch/*.d backend/*/*.d)
+.PHONY: clean check check-native remote

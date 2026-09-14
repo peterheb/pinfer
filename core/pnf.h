@@ -1,0 +1,241 @@
+/* pinfer file formats: .pnf (model), and the quantized row layout shared by
+ * every backend. Plain C11, no intrinsics; tools/ mirrors these structs in
+ * Python and writes the files.
+ *
+ * .pnf layout:
+ *   [pn_header]                          256 bytes
+ *   [pn_param  * n_params]               key/value table (u32, i32, f32)
+ *   [pn_tensor_desc * n_tensors]         canonical names, types, shapes
+ *   [tokenizer blob]                     see tokdata.h
+ *   ... pad to 64 ...
+ *   [tensor data, each 64-byte aligned]
+ *
+ * The whole file is mmap'd read-only; tensor bytes are used in place.
+ *
+ * The header pins the architecture by name and the converter records every
+ * shape parameter an architecture module needs as a param, so a file for an
+ * arch that was not compiled in fails at load with a message rather than
+ * later with wrong numbers.
+ */
+#ifndef PNF_H
+#define PNF_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+#define PN_MAGIC   0x01464e50u   /* "PNF\1" read as a little-endian u32 */
+#define PN_VERSION 1
+
+/* ---------------------------------------------------------- weight types -- */
+
+enum {
+    PN_F32  = 0,   /* norms, biases, conv taps: kept full width */
+    PN_BF16 = 1,   /* reserved; the numbering is part of the format */
+    PN_Q8_0 = 2,   /* 32 weights / block, fp16 scale, symmetric int8       */
+    PN_Q4_1 = 3,   /* 32 weights / block, fp16 scale + fp16 min, uint4     */
+    PN_TYPE_COUNT
+};
+
+/* Where the numbers came from. Invisible in the arithmetic, essential in a
+ * results table: "our q4_1 from bf16" and "the authors' Q4_K_M repacked" are
+ * different models. */
+enum {
+    PN_SRC_BF16      = 0,   /* checkpoint quantized by the converter */
+    PN_SRC_GGUF      = 1,   /* official GGUF, quantized values carried across */
+    PN_SRC_MERGED    = 2    /* a LoRA merged into a bf16 base, then quantized */
+};
+
+/* Quantized row layout.
+ *
+ * A row of `cols` weights is made of cols/32 blocks. The obvious encoding, an
+ * array of {fp16 scale, int8 q[32]} structs, gives 34-byte blocks that are
+ * only 2-byte aligned, so every kernel ends up loading a byte at a time. So a
+ * row stores all of its scales up front and its quants in one contiguous run
+ * that starts on a 16-byte boundary:
+ *
+ *   q8_0:  [fp16 d * nb][pad to 16]              [int8  q * nb*32]
+ *   q4_1:  [fp16 d * nb][fp16 m * nb][pad to 16] [uint8 q * nb*16]
+ *
+ * Row sizes stay 34 and 20 bytes per block. A q4_1 byte holds weights 2k in
+ * its low nibble and 2k+1 in its high nibble; value = q * d + m. A q8_0
+ * value = q * d.
+ */
+#define PN_QK 32
+
+static inline uint32_t pn_nblocks(uint32_t cols) { return cols / PN_QK; }
+static inline uint32_t pn_q8_qoff(uint32_t cols) { return (2u * pn_nblocks(cols) + 15u) & ~15u; }
+static inline uint32_t pn_q4_qoff(uint32_t cols) { return (4u * pn_nblocks(cols) + 15u) & ~15u; }
+
+static inline size_t pn_row_bytes(uint32_t type, uint32_t cols) {
+    uint32_t nb = pn_nblocks(cols);
+    switch (type) {
+    case PN_F32:  return (size_t)cols * 4;
+    case PN_Q8_0: return pn_q8_qoff(cols) + (size_t)nb * PN_QK;
+    case PN_Q4_1: return pn_q4_qoff(cols) + (size_t)nb * (PN_QK / 2);
+    default:      return 0;
+    }
+}
+
+static inline const char *pn_type_name(uint32_t type) {
+    switch (type) {
+    case PN_F32:  return "f32";
+    case PN_BF16: return "bf16";
+    case PN_Q8_0: return "q8_0";
+    case PN_Q4_1: return "q4_1";
+    default:      return "?";
+    }
+}
+
+/* ---------------------------------------------------------------- header -- */
+
+typedef struct {
+    uint32_t magic, version;
+    char     arch[32];          /* "llama", "spark", "lfm2", ... */
+    char     name[64];          /* human-readable model name */
+    uint32_t n_params, n_tensors;
+    uint64_t params_off, tensors_off;   /* absolute file offsets */
+    uint64_t tok_off, tok_size;         /* tokenizer blob */
+    uint64_t data_off;                  /* tensor payload; desc offsets are relative to it */
+    uint32_t weight_type;               /* PN_* used for the big matrices */
+    uint32_t quant_source;              /* PN_SRC_* */
+    uint8_t  digest[32];                /* SHA-256 of the tensor payload; adapters check it */
+    uint8_t  _pad[256 - 4 - 4 - 32 - 64 - 8 - 40 - 8 - 32];
+} pn_header;
+
+enum { PN_PARAM_U32 = 0, PN_PARAM_I32 = 1, PN_PARAM_F32 = 2 };
+
+typedef struct {
+    char     key[32];
+    uint32_t kind;
+    union { uint32_t u; int32_t i; float f; } v;
+} pn_param;
+
+typedef struct {
+    char     name[64];
+    uint32_t type;
+    uint32_t n_dims;
+    uint64_t dims[4];    /* dims[0] = rows, dims[1] = cols for a matrix */
+    uint64_t offset;     /* relative to header.data_off; 64-byte aligned */
+    uint64_t nbytes;
+} pn_tensor_desc;
+
+/* Parameter keys. Every arch reads the common set; the rest are per arch and
+ * the arch module dies on a missing one.
+ *
+ *   common:  n_layers hidden vocab max_seq_len rms_eps tie_embeddings
+ *            tok.pretok tok.chat tok.bos tok.n_eos tok.eos0..tok.eos3
+ *   llama:   n_heads n_kv_heads head_dim intermediate rope_theta [qk_norm]
+ *   spark:   n_heads n_kv_heads head_dim intermediate sliding_window
+ *            rope_theta_full rope_theta_sliding rotary_full rotary_sliding
+ *            l<N>.kind   (0 full attention, 1 sliding)
+ *   lfm2:    n_heads n_kv_heads head_dim intermediate rope_theta conv_width
+ *            l<N>.kind   (0 attention, 2 short conv)
+ *
+ * Canonical tensor names:
+ *   embedding [vocab, hidden]   final_norm [hidden]   lm_head [vocab, hidden]
+ *   l<N>.attn_norm  l<N>.wq  l<N>.wk  l<N>.wv  l<N>.wo   (llama, spark full/sliding, lfm2 attn)
+ *   l<N>.ffn_norm   l<N>.w_gate  l<N>.w_up  l<N>.w_down
+ *   l<N>.q_norm  l<N>.k_norm                             (qk-norm variants)
+ *   l<N>.gate                                            (spark per-head output gate)
+ *   l<N>.conv_in  l<N>.conv_w  l<N>.conv_out             (lfm2 short conv)
+ */
+
+/* ------------------------------------------------------------- fp16 ------ */
+/*
+ * Portable fp16 <-> fp32, including subnormals, round-to-nearest-even. Every
+ * backend may substitute the hardware instruction, but this is the version
+ * that tests/fp16check.c checks by name, because an exponent that is off by
+ * one is wrong only for subnormals and a converter that stores a scale as one
+ * makes a whole tensor come out at half amplitude.
+ */
+static inline float pn_f16_to_f32_portable(uint16_t h) {
+    uint32_t s = (uint32_t)(h >> 15) & 1, e = (uint32_t)(h >> 10) & 0x1F,
+             m = (uint32_t)h & 0x3FF, out;
+    if (e == 0) {
+        if (m == 0) out = s << 31;
+        else {
+            int shift = 0;
+            while (!(m & 0x400)) { m <<= 1; shift++; }
+            m &= 0x3FF;
+            out = (s << 31) | ((uint32_t)(127 - 14 - shift) << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        out = (s << 31) | 0x7F800000u | (m << 13) | (m ? 0x00400000u : 0u);
+    } else {
+        out = (s << 31) | ((e + 112) << 23) | (m << 13);
+    }
+    float f; memcpy(&f, &out, 4); return f;
+}
+
+static inline uint16_t pn_f32_to_f16_portable(float f) {
+    uint32_t x; memcpy(&x, &f, 4);
+    uint32_t s = (x >> 16) & 0x8000;
+    int32_t  e = (int32_t)((x >> 23) & 0xFF) - 127 + 15;
+    uint32_t m = x & 0x7FFFFF;
+    if (((x >> 23) & 0xFF) == 0xFF)
+        return (uint16_t)(s | 0x7C00 | (m ? 0x200 : 0));
+    if (e >= 31) return (uint16_t)(s | 0x7C00);
+    if (e <= 0) {
+        if (e < -10) return (uint16_t)s;
+        m |= 0x800000;
+        uint32_t shift = (uint32_t)(14 - e);
+        uint32_t half = 1u << (shift - 1);
+        uint32_t r = (m + half - 1 + ((m >> shift) & 1)) >> shift;
+        return (uint16_t)(s | r);
+    }
+    uint32_t half = 1u << 12;
+    uint32_t r = m + half - 1 + ((m >> 13) & 1);
+    if (r & 0x800000) { r = 0; e++; if (e >= 31) return (uint16_t)(s | 0x7C00); }
+    return (uint16_t)(s | ((uint32_t)e << 10) | (r >> 13));
+}
+
+/* ------------------------------------------------- adapters: .pnv, .pna -- */
+/*
+ * Steering vector file:
+ *   [pnv_header] [pnv_entry * n_entries] ... pad to 64 ... [f32[hidden] * n_entries]
+ * Applied to the residual stream after layer `layer`'s FFN residual add,
+ * which is HuggingFace's output_hidden_states[layer + 1].
+ */
+#define PNV_MAGIC 0x01564e50u   /* "PNV\1" */
+
+typedef struct {
+    uint32_t magic, version;
+    char     model[64];
+    uint32_t hidden, n_layers, n_entries;
+    uint64_t data_off;
+    uint8_t  _pad[128 - 4 - 4 - 64 - 12 - 8];
+} pnv_header;
+
+typedef struct { uint32_t layer; float scale; } pnv_entry;
+
+/*
+ * LoRA adapter file:
+ *   [pna_header] [pna_target * n_targets] ... pad to 64 ... [data, each 64-aligned]
+ * For target W [rows, cols]: A is [rank, cols] and B is [rows, rank_pad], both
+ * in the quantized row layout above (rank_pad rounds rank up to 32 so B's
+ * rows are whole blocks; the padding columns are zero). At runtime
+ *   y += (alpha / rank) * B (A x)
+ * after the base matmul, with the same gemv kernel the base uses.
+ */
+#define PNA_MAGIC 0x01414e50u   /* "PNA\1" */
+
+typedef struct {
+    uint32_t magic, version;
+    char     model[64];
+    uint8_t  base_digest[32];   /* must equal pn_header.digest of the base */
+    uint32_t rank, rank_pad;
+    float    alpha;
+    uint32_t n_targets;
+    uint64_t data_off;
+    uint8_t  _pad[192 - 4 - 4 - 64 - 32 - 16 - 8];
+} pna_header;
+
+typedef struct {
+    char     name[64];      /* canonical tensor name of the target */
+    uint32_t type;          /* PN_Q8_0 or PN_F32 */
+    uint32_t _pad;
+    uint64_t off_a, off_b;  /* relative to data_off */
+} pna_target;
+
+#endif /* PNF_H */

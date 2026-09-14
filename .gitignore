@@ -1,0 +1,16 @@
+*.o
+*.d
+/pinfer
+/models/
+/tests/fp16check
+/tests/kcheck
+/tests/membw
+/tests/tokcheck
+__pycache__/
+*.egg-info/
+*.pnf
+*.pna
+*.pnv
+*.nll
+*.npy
+.venv/
