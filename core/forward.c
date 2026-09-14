@@ -126,6 +126,7 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
     c->logits = pn_alloc((size_t)m->vocab * sizeof(float));
     c->logits_all = NULL;      /* only `ppl` and `logits --all` pay for this */
     c->steer_scale = 1.0f;
+    c->xq_src = NULL;
 
     pn_pool_start(nt);
     return c;
@@ -172,6 +173,7 @@ static void norm_rows(void *ud, uint32_t r0, uint32_t r1) {
 
 void pn_rmsnorm(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
                 uint32_t rows, uint32_t n) {
+    pn_act_drop(c);
     norm_job j = { out, x, (const float *)w->data, n, c->m->rms_eps };
     pn_parallel_for(rows, rows * n, norm_rows, &j);
 }
@@ -227,14 +229,27 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
     int use_i8 = i8_enabled() && (w->type == PN_Q8_0 || w->type == PN_Q4_1)
                  && (cols % PN_QK) == 0;
     if (use_i8) {
-        /* Quantise the activations once for the whole matmul: O(T*cols)
-         * against the row loop's O(rows*cols). */
+        /* Quantise the activations once for the whole matmul - O(T*cols)
+         * against the row loop's O(rows*cols) - and once for the whole *run*
+         * of matmuls that share one activation, which is what the key below
+         * is for: q, k and v read one normed row and gate and up read
+         * another, so a llama layer quantises four times rather than seven
+         * and a spark layer three. `deint` is part of the key because the
+         * q4_1 decode kernel wants a block in a different order from the
+         * q8_0 one. Worth 30% of the quantiser (49.5 of 163.5 ms per
+         * 512-token prefill) and not a bit of difference to the output. */
         int deint = pn_k_act_deinterleave(w->type, T);
-        for (uint32_t t = 0; t < T; t++)
-            pn_k_quantize_row_i8(x + (size_t)t * cols,
-                                 c->xq  + (size_t)t * c->xq_stride,
-                                 c->xqd + (size_t)t * c->xqb_stride,
-                                 c->xqs + (size_t)t * c->xqb_stride, cols, deint);
+        if (c->xq_src != x || c->xq_cols != cols || c->xq_T != T
+                           || c->xq_deint != deint) {
+            for (uint32_t t = 0; t < T; t++)
+                pn_k_quantize_row_i8(x + (size_t)t * cols,
+                                     c->xq  + (size_t)t * c->xq_stride,
+                                     c->xqd + (size_t)t * c->xqb_stride,
+                                     c->xqs + (size_t)t * c->xqb_stride, cols, deint);
+            c->xq_src = x; c->xq_cols = cols; c->xq_T = T; c->xq_deint = deint;
+        }
+    } else {
+        pn_act_drop(c);
     }
     mm_job j = { c, out, x, w, T, use_i8 };
     /* Only the int8 decode path is pure streaming, and the memory system
@@ -282,6 +297,7 @@ static void rope_rows(void *ud, uint32_t t0, uint32_t t1) {
 
 void pn_rope(pn_ctx *c, float *v, uint32_t T, uint32_t p0, uint32_t spec,
              uint32_t n_heads, uint32_t head_dim, uint32_t stride) {
+    pn_act_drop(c);
     rope_job j = { v, c->rope_cs[spec], p0, c->m->rope[spec].dim,
                    n_heads, head_dim, stride };
     pn_parallel_for(T, T * n_heads * head_dim, rope_rows, &j);
@@ -392,6 +408,7 @@ void pn_attn(pn_ctx *c, uint32_t l, const float *q, uint32_t q_stride,
     if (g->n_heads / g->n_kv_heads > PN_MAX_GROUP)
         pn_die("layer %u: %u query heads per kv head, this build holds %u",
                l, g->n_heads / g->n_kv_heads, PN_MAX_GROUP);
+    pn_act_drop(c);
     attn_job a = { c, l, T, p0, q, k, v, q_stride, kv_stride, out };
     pn_parallel_for(T, T * kv_stride, attn_store, &a);
     pn_pool_run(attn_worker, &a);
@@ -415,13 +432,16 @@ static void ew_geglu(void *ud, uint32_t i0, uint32_t i1) {
 }
 
 void pn_add(pn_ctx *c, float *a, const float *b, size_t n) {
-    (void)c; pair_job j = { a, b }; pn_parallel_for((uint32_t)n, (uint32_t)n, ew_add, &j);
+    pn_act_drop(c); pair_job j = { a, b };
+    pn_parallel_for((uint32_t)n, (uint32_t)n, ew_add, &j);
 }
 void pn_swiglu(pn_ctx *c, float *a, const float *b, size_t n) {
-    (void)c; pair_job j = { a, b }; pn_parallel_for((uint32_t)n, (uint32_t)n, ew_swiglu, &j);
+    pn_act_drop(c); pair_job j = { a, b };
+    pn_parallel_for((uint32_t)n, (uint32_t)n, ew_swiglu, &j);
 }
 void pn_geglu(pn_ctx *c, float *a, const float *b, size_t n) {
-    (void)c; pair_job j = { a, b }; pn_parallel_for((uint32_t)n, (uint32_t)n, ew_geglu, &j);
+    pn_act_drop(c); pair_job j = { a, b };
+    pn_parallel_for((uint32_t)n, (uint32_t)n, ew_geglu, &j);
 }
 
 /* A per-head sigmoid gate on the attention output. One elementwise op, not a
@@ -440,7 +460,7 @@ static void ew_gate(void *ud, uint32_t i0, uint32_t i1) {
 
 void pn_head_gate(pn_ctx *c, float *attn, const float *gate, uint32_t T,
                   uint32_t n_heads, uint32_t head_dim) {
-    (void)c;
+    pn_act_drop(c);
     gate_job j = { attn, gate, n_heads, head_dim };
     pn_parallel_for(T * n_heads, T * n_heads * head_dim, ew_gate, &j);
 }
@@ -492,6 +512,7 @@ void pn_shortconv(pn_ctx *c, uint32_t l, const pn_tensor *w,
     uint32_t K = w->cols, C = w->rows;
     if (K > PN_MAX_CONV_W) pn_die("short conv width %u, this build holds %u",
                                   K, PN_MAX_CONV_W);
+    pn_act_drop(c);
     conv_job j = { c, l, T, stride, K, C, (const float *)w->data, b, cc, x, out };
     pn_parallel_for(C, T * C * K, conv_chans, &j);
 }
@@ -501,6 +522,7 @@ void pn_shortconv(pn_ctx *c, uint32_t l, const pn_tensor *w,
 static void forward_chunk(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t p0) {
     pn_model *m = c->m;
     size_t erow = pn_row_bytes(m->embedding.type, m->hidden);
+    pn_act_drop(c);
     for (uint32_t t = 0; t < T; t++)
         pn_k_dequant_row(c->x + (size_t)t * m->hidden,
                          (const char *)m->embedding.data + (size_t)tokens[t] * erow,
@@ -553,6 +575,7 @@ float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all) {
         return c->logits;
     }
     uint32_t last = (n - 1) % PN_CHUNK;
+    pn_act_drop(c);         /* rmsnorm_row writes c->xn behind pn_rmsnorm's back */
     rmsnorm_row(c->xn, c->x + (size_t)last * m->hidden,
                 (const float *)m->final_norm.data, m->hidden, m->rms_eps);
     pn_matmul(c, c->logits, c->xn, &m->lm_head, 1);

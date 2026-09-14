@@ -143,15 +143,26 @@ typedef struct pn_ctx {
     float   *scores;      size_t scores_stride;   /* attention scores */
     float   *wrow;        size_t wrow_stride;     /* one dequantised row (f32 path) */
     void    *kscratch;    size_t kscratch_stride; /* backend gemm scratch */
-    /* int8 activations for the whole chunk */
+    /* int8 activations for the whole chunk, and what is currently in them:
+     * q, k and v are three matmuls against one normed activation, and gate
+     * and up are two more, so the quantiser runs four times per layer rather
+     * than seven. The copy is only good until a float is written, which is
+     * what pn_act_drop() says. */
     int8_t  *xq;  float *xqd, *xqs;
     uint32_t xq_stride, xqb_stride;
+    const float *xq_src;  uint32_t xq_cols, xq_T; int xq_deint;
 
     /* adapters (core/adapters.c) */
     const struct pn_steer *steer;
     float steer_scale;
     const struct pn_lora  *lora;
 } pn_ctx;
+
+/* The int8 copy of an activation lives in the context until something writes
+ * a float, so every op that writes one says so here. Only pn_matmul refills
+ * it, and only from its own input, so a buffer can never be quantised under
+ * one name and then read back under another. */
+static inline void pn_act_drop(pn_ctx *c) { c->xq_src = NULL; }
 
 pn_ctx  *pn_ctx_new(pn_model *m, uint32_t max_ctx);
 void     pn_ctx_free(pn_ctx *c);

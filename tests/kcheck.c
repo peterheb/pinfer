@@ -253,7 +253,7 @@ static void check_shortconv(void) {
     c.m = &m;
     m.n_layers = 1;
     c.kv[0].state = state;
-    pn_tensor w = { W, PN_F32, C, K, "l0.conv_w", NULL };
+    pn_tensor w = { W, PN_F32, C, K, "l0.conv_w" };
 
     float out[T * C];
     int bad0 = g_bad;

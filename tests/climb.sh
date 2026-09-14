@@ -9,7 +9,11 @@ set -e
 HOST=$1; MODEL=$2; N=${3:-3}
 [ -n "$HOST" ] && [ -n "$MODEL" ] || { echo "usage: tests/climb.sh HOST MODEL.pnf [N]"; exit 1; }
 
+# The test binaries are excluded for the same reason ./pinfer is: a host-built
+# one is the wrong architecture, and rsync would make it look newer than its
+# sources so `make` would not replace it.
 rsync -a --delete --exclude '*.o' --exclude '*.d' --exclude pinfer --exclude models \
+      --exclude tests/kcheck --exclude tests/membw --exclude tests/fp16check \
       --exclude .git "$(dirname "$0")/../" "$HOST:pinfer/"
 ssh "$HOST" "cd pinfer && make -s && make -s tests/kcheck tests/membw && ./tests/kcheck $MODEL && \
   ./tests/membw $MODEL && \

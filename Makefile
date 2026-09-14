@@ -82,6 +82,14 @@ LTO     ?= 1
 ifeq ($(LTO),1)
   LTOFLAGS := $(shell $(CC) -flto=auto -E -x c /dev/null >/dev/null 2>&1 \
                       && echo -flto=auto || echo -flto)
+  # And an inline budget to go with it. The two attention kernels are about a
+  # thousand instructions each and are called once per cached position, so
+  # they have to end up inside the attention loop rather than beside it; at
+  # the default budget they are just over the line, and whether they make it
+  # moves with the size of the rest of the program. The day an unrelated file
+  # grew and they stopped being inlined, prefill went 133.4 -> 128.1 tok/s.
+  LTOFLAGS += $(shell $(CC) -Werror -finline-limit=3000 -E -x c /dev/null \
+                      >/dev/null 2>&1 && echo -finline-limit=3000)
 endif
 
 CFLAGS  ?= $(OPT) $(LTOFLAGS) $(BFLAGS) -std=gnu11 -ffp-contract=fast \

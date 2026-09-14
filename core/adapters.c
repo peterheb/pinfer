@@ -150,6 +150,7 @@ static void steer_axpy(void *ud, uint32_t i0, uint32_t i1) {
 void pn_steer_apply(pn_ctx *c, uint32_t l, uint32_t T) {
     const pn_steer *s = c->steer;
     if (!s || c->steer_scale == 0.0f) return;
+    pn_act_drop(c);
     uint32_t hidden = c->m->hidden, n = T * hidden;
     for (uint32_t i = 0; i < s->hdr.n_entries; i++) {
         if (s->ent[i].layer != l) continue;
@@ -325,5 +326,6 @@ void pn_lora_apply(pn_ctx *c, float *out, const float *x, const pn_tensor *w, ui
     pn_matmul(c, a->u, a->tp, &g->b, T);
 
     acc_job j = { out, a->u, a->scale };
+    pn_act_drop(c);
     pn_parallel_for(n, n, lora_acc, &j);
 }

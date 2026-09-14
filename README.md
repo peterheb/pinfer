@@ -8,7 +8,7 @@ chat templates, sampler and an OpenAI-compatible server.
 $ ./pinfer models/minicpm5-1b.pnf "why is the sky blue?"
 ```
 
-On a Raspberry Pi 5 that answers at **16.9 tokens a second**, quicker than you
+On a Raspberry Pi 5 that answers at **17.2 tokens a second**, quicker than you
 read, on a computer with no network connection and no account anywhere. On a
 Pi 3 from 2016 a 230M model answers at 10.4 tok/s in 195 MB of RAM.
 
@@ -78,16 +78,16 @@ once per token and is bound by the memory system, whose ceiling is
 
 **Raspberry Pi 5** (4 GB, 4× Cortex-A76, `performance` governor, quiet board).
 `tests/membw` reads 13.2 GB/s at two threads — one reader gets 13.8, four lose
-about 10%, which is why decode runs on half the pool. Medians of three runs,
-spread under 1%.
+about 10%, which is why decode runs on half the pool. Medians of five runs,
+spread under 1% (`tests/climb.sh syl-demo models/minicpm5-1b.pnf 5`).
 
 | model | file | read/token | prefill | decode |
 |---|---|---|---|---|
-| MiniCPM5-1B, official Q4_K_M repacked | 806 MB | 677.3 MB | 126.8 tok/s | **16.9 tok/s** |
-| Spark-X2.5-1.7B, q4_1 from bf16 | 1190 MB | 1186.7 MB | 66 tok/s | 9.9 tok/s |
+| MiniCPM5-1B, official Q4_K_M repacked | 806 MB | 677.3 MB | 133.0 tok/s | **17.2 tok/s** |
+| Spark-X2.5-1.7B, q4_1 from bf16 | 1190 MB | 1186.7 MB | 68.8 tok/s | 10.0 tok/s |
 
 677.3 MB at the 13.04 GB/s the decode kernel sustains in isolation is 51.9 ms
-against a measured 59.2 ms per token, so **F = 7.3 ms** goes on attention,
+against a measured 58.1 ms per token, so **F = 6.2 ms** goes on attention,
 norms and pool barriers, which no weight format touches. The kernel is at
 **98.6%** of the board (13.04 of 13.22 GB/s, `backend/neon-dp/CLIMB.md`):
 nothing is left in it but bytes per weight.
@@ -123,8 +123,9 @@ an in-order core costs.
 The `ref` row is not a benchmark: `ref` is the definition of correct, written
 to be obvious rather than fast, and gcc happens to auto-vectorise its int8 dot.
 It is what makes template, tokenizer, converter and adapter work possible on a
-laptop. A hill-climb on the Pi 5 kernels is still running as this is written,
-so the first table is an "as of" one.
+laptop. The Pi 5 rows are the end of a hill-climb whose every step, kept or
+rejected, is in `backend/neon-dp/CLIMB.md`; the last 5% of prefill came from
+link-time optimisation across the backend seam, not from the kernels.
 
 ## Which model on which board
 
