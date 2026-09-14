@@ -85,6 +85,8 @@ spread under 1% (`tests/climb.sh syl-demo models/minicpm5-1b.pnf 5`).
 |---|---|---|---|---|
 | MiniCPM5-1B, official Q4_K_M repacked | 806 MB | 677.3 MB | 133.0 tok/s | **17.2 tok/s** |
 | Spark-X2.5-1.7B, q4_1 from bf16 | 1190 MB | 1186.7 MB | 68.8 tok/s | 10.0 tok/s |
+| LFM2.5-1.2B-Instruct, official QAD-Q4_0 repacked | 792 MB | 788.2 MB | 95.6 tok/s | 14.8 tok/s |
+| LFM2.5-350M, official QAD-Q4_0 repacked | 253 MB | 249.9 MB | 317.8 tok/s | 44.3 tok/s |
 
 677.3 MB at the 13.04 GB/s the decode kernel sustains in isolation is 51.9 ms
 against a measured 58.1 ms per token, so **F = 6.2 ms** goes on attention,
