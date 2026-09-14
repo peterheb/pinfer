@@ -205,7 +205,8 @@ check-native: check tests/membw
 
 remote:
 	@test -n "$(HOST)" || (echo "make remote HOST=<ssh host>"; exit 1)
-	rsync -a --delete --exclude '*.o' --exclude '*.d' --exclude pinfer --exclude models ./ $(HOST):pinfer/
+	rsync -a --delete --exclude '*.o' --exclude '*.d' --exclude pinfer --exclude models \
+	      --exclude .git --exclude tests/fp16check --exclude tests/kcheck --exclude tests/membw ./ $(HOST):pinfer/
 	ssh $(HOST) 'cd pinfer && make -s && ./pinfer bench $(MODEL)'
 
 clean:
