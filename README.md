@@ -1,0 +1,532 @@
+# pinfer
+
+Run a small language model on a single-board computer. One binary, nothing
+beyond libc, libm and pthreads, about 6,500 lines of C — engine, tokenizer,
+chat templates, sampler and an OpenAI-compatible server.
+
+```
+$ ./pinfer models/minicpm5-1b.pnf "why is the sky blue?"
+```
+
+On a Raspberry Pi 5 that answers at **16.9 tokens a second**, quicker than you
+read, on a computer with no network connection and no account anywhere. On a
+Pi 3 from 2016 a 230M model answers at 10.4 tok/s in 195 MB of RAM.
+
+## What this is
+
+Three model families, three CPU backends, one file format. The engine knows
+nothing about HuggingFace, GGUF, Jinja or Python: conversion happens offline
+and produces a `.pnf`, which the engine mmaps and uses in place.
+
+| | |
+|---|---|
+| architectures | `llama` (MiniCPM5, SmolLM2, Llama-3.2-class), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5) |
+| backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `ref` (scalar C, any POSIX host) |
+| weight types | `q4_1`, `q8_0`, `f32` |
+
+`make` picks the backend from the compiler's target; one binary still knows one
+machine, which is what keeps each backend a single file you can read. Every
+number below was measured on 2026-09-13/14 by a command in this tree, and the
+command is printed next to the number.
+
+## Try it
+
+```sh
+make                         # backend detected: neon-dp / neon / ref
+make BACKEND=ref             # scalar C, for a laptop
+make ARCH="llama lfm2"       # only these families (default: all three)
+```
+
+Then a model file. The converter is Python — numpy and nothing else:
+
+```sh
+uv venv ~/.venv-pinfer && uv pip install --python ~/.venv-pinfer/bin/python -e tools
+pinfer-tools convert ~/dl/SmolLM2-360M-Instruct  models/smollm2-360m.pnf
+pinfer-tools convert LFM2.5-350M-QAD-Q4_0.gguf   models/lfm2.5-350m-qad.pnf
+```
+
+It takes an HF checkpoint directory or a `.gguf`, and a GGUF's quantized
+integers are carried across rather than requantized (see
+[the quantization decision](#the-quantization-decision)). `tools/pinfer-tools`
+runs the same code out of the tree without installing it. Converted `.pnf`
+files for the supported models are **to be published**, so the bare-board story
+becomes `curl` and no Python at all; until then, convert where the checkpoint
+is and copy the one file across.
+
+```sh
+./pinfer models/minicpm5-1b.pnf                  # chat
+./pinfer models/minicpm5-1b.pnf "explain DNS"    # one answer
+./pinfer serve  models/minicpm5-1b.pnf           # OpenAI API on :8000
+./pinfer bench  models/minicpm5-1b.pnf           # prefill / decode throughput
+./pinfer ppl    models/minicpm5-1b.pnf text.txt  # perplexity
+./pinfer info   models/minicpm5-1b.pnf           # header, params, tensors
+```
+
+If there is exactly one `.pnf` in `./models` you can leave it out, and
+`make remote HOST=pi MODEL=models/x.pnf` rsyncs the tree to a board, builds it
+there and benches it — the loop everyone actually runs.
+
+## What to expect
+
+`pinfer bench`: 512-token prompt, 64 tokens generated, page cache warm.
+Prefill is compute bound and uses every core; decode reads every weight exactly
+once per token and is bound by the memory system, whose ceiling is
+`tests/membw` streaming the same file with no arithmetic at all.
+
+    ./tests/membw models/minicpm5-1b.pnf 4   # the ceiling, swept 1..4 readers
+    ./pinfer bench models/minicpm5-1b.pnf    # three times, take the median
+
+**Raspberry Pi 5** (4 GB, 4× Cortex-A76, `performance` governor, quiet board).
+`tests/membw` reads 13.2 GB/s at two threads — one reader gets 13.8, four lose
+about 10%, which is why decode runs on half the pool. Medians of three runs,
+spread under 1%.
+
+| model | file | read/token | prefill | decode |
+|---|---|---|---|---|
+| MiniCPM5-1B, official Q4_K_M repacked | 806 MB | 677.3 MB | 126.8 tok/s | **16.9 tok/s** |
+| Spark-X2.5-1.7B, q4_1 from bf16 | 1190 MB | 1186.7 MB | 66 tok/s | 9.9 tok/s |
+
+677.3 MB at the 13.04 GB/s the decode kernel sustains in isolation is 51.9 ms
+against a measured 59.2 ms per token, so **F = 7.3 ms** goes on attention,
+norms and pool barriers, which no weight format touches. The kernel is at
+**98.6%** of the board (13.04 of 13.22 GB/s, `backend/neon-dp/CLIMB.md`):
+nothing is left in it but bytes per weight.
+
+**The older boards**, backend `neon`, four threads, medians of three. Peak RSS
+decides whether a file runs on the Pi 3 at all.
+
+| board | `membw` | model | read/token | prefill | decode | RSS |
+|---|---|---|---|---|---|---|
+| Pi 400 (4× A72) | 3.65 GB/s | LFM2.5-350M QAD-Q4_0 | 249.9 MB | 64.7 tok/s | 12.0 tok/s | |
+| | | SmolLM2-360M q4_1 | 249.2 MB | 53.6 tok/s | 10.4 tok/s | |
+| | | MiniCPM5-1B Q4_K_M | 677.3 MB | 27.3 tok/s | 4.4 tok/s | |
+| Pi 3 (4× A53, `-c 1024`) | 2.60 GB/s | LFM2.5-230M q4_1 | 179.2 MB | 44.4 tok/s | 10.4 tok/s | 195 MB |
+| | | LFM2.5-350M QAD-Q4_0 | 249.9 MB | 25.4 tok/s | 7.7 tok/s | 265 MB |
+
+A least-squares fit of `t = bytes/B + F` over those files — the method
+`pinfer-tools decodefit` uses, run on each board's own numbers, arithmetic in
+`backend/neon/CLIMB.md` — gives **Pi 400: B = 3.32 GB/s (91% of `membw`),
+F = 3.5 ms** and **Pi 3: B = 2.10 GB/s, F = 10.7 ms**. The Pi 3's gemv gives up
+nothing: its 2.60 GB/s peak needs exactly two readers while the model needs
+more than two cores for everything that is not weight bytes, so 2.10 is 99% of
+the 2.12 GB/s four threads can reach. Its F is 3.4× the Pi 400's, which is what
+an in-order core costs.
+
+**Two hosts that are not the target**, for scale:
+
+| host | backend | model | prefill | decode |
+|---|---|---|---|---|
+| Mac mini M4 Pro, 12 cores, Apple clang | `neon-dp` | LFM2.5-350M QAD | 1726 tok/s | 155 tok/s |
+| Mac mini M4 Pro | `neon-dp` | MiniCPM5-1B | 768 tok/s | 78 tok/s |
+| x86-64, 32 cores, gcc | `ref` | MiniCPM5-1B | 146 tok/s | 68 tok/s |
+
+The `ref` row is not a benchmark: `ref` is the definition of correct, written
+to be obvious rather than fast, and gcc happens to auto-vectorise its int8 dot.
+It is what makes template, tokenizer, converter and adapter work possible on a
+laptop. A hill-climb on the Pi 5 kernels is still running as this is written,
+so the first table is an "as of" one.
+
+## Which model on which board
+
+Memory decides this, not the kernels. Resident set at `-c 1024`, measured with
+`/usr/bin/time -v ./pinfer bench`: **192 MB** for LFM2.5-230M, **270 MB** for
+the 350M and **790 MB** for the 1.2B at q4_1. So the Pi Zero 2 W (512 MB) runs
+the 230M at `-c 1024`, the Pi 3 (1 GB) the 230M and the 350M, a Pi 4 the 350M,
+the 1.2B, SmolLM2-360M and MiniCPM5-1B, and a Pi 5 anything up to about 4B.
+
+**The KV cache is the thing that grows**, and the architecture decides how
+fast. `pinfer info` prints the rate, counting only the layers whose cache
+actually grows:
+
+| model | KV per token | why |
+|---|---|---|
+| MiniCPM5-1B | 24.0 KB | 24 layers, every one of them full attention |
+| LFM2.5-350M | 12.0 KB | 16 layers, only 6 of them attention; the other 10 are a 3-tap conv whose whole state is two rows |
+| Spark-X2.5-1.7B | 14.0 KB | 3 layers in 4 are a 512-position ring and never grow |
+
+At 8k of context MiniCPM5-1B's cache is 197 MB on top of its weights and
+LFM2.5's is 98 MB, while Spark's sliding layers stop counting after 512
+positions however long the context gets. `-c 2048` cuts the growing part to a
+quarter.
+
+**The first run is slow and that is the card, not the model:** 800 MB off a
+90 MB/s SD card is nine seconds, so the weights are read up front and the rate
+printed rather than faulted in under the first token. `--no-warm` skips it.
+
+## How it is fast
+
+Decode reads every weight once and uses it once, so it runs at whatever speed
+the memory does. Everything here exists to keep the arithmetic under the loads.
+
+- **int8 activations, 4-bit weights.** An activation is quantized to int8 once
+  per matmul — not once per row — and each 32 weights become two `SDOT`
+  instructions on ARMv8.2. Both operands carry a per-32 scale, so no weight is
+  ever widened to float: `dot = wd*xd*SDOT(wq,xq) + wm*(xd*sum(xq))`.
+  `PN_NO_I8=1` turns the path off and runs in fp32, which is how the engine is
+  compared against a float64 reference.
+
+- **Decode uses half the cores on the Pi 5, all of them on a Pi 4.** That is a
+  property of the board, so `pn_k_gemv_threads` is a backend function and was
+  measured on both: on the Pi 5 half the pool is worth 14% over one reader and
+  7% over three; on the A72 and A53 two, three and four threads are within 3%
+  of each other and the winner is not consistent, so those keep the whole pool.
+  `PN_GEMV_THREADS` overrides. Prefill is compute bound and takes every core.
+
+- **Prefill interleaves four weight rows** so by-element `SDOT` puts one row in
+  each lane of the accumulator: no horizontal reduction, and each weight load
+  shared across four columns. The panel scales linearly to four cores on a
+  Pi 5 — 30.6 / 61.0 / 91.2 / 120.6 GMAC/s.
+
+- **Nothing waits on one core.** The norms, residual adds, activation functions
+  and RoPE all run on the pool, because a serial 4% of the work costs 16% of
+  the wall clock when three cores sit at a barrier. The scale runs are 16-byte
+  aligned for the same reason of not wasting the memory system: a kernel loads
+  them wide rather than a byte at a time, and that is the file's layout rather
+  than any backend's.
+
+- **Link-time optimisation across the backend seam**, worth 6% of prefill on a
+  Pi 5 (126.0 → 134.0 tok/s); `LTO=0` turns it off.
+
+The ARMv8.0 backend has no `SDOT` and no fp16 arithmetic, only fp16
+*conversion*, which is all the KV cache needs — so the format and every layout
+in `core/` are unchanged and one function differs. The int8 dot becomes
+`SMULL`/`SMLAL` into int16 drained by `SADALP`: six ops per 32 weights instead
+of two for q8_0, five for q4_1, whose nibbles are 0..15 so four products fit in
+a lane. **q4_1 stays the right format there, and not marginally.** One A72 core
+with the weights in L2 runs the q4_1 dot at 4.15 GMAC/s — 2.63 GB/s of weights
+— against q8_0's 3.49 GMAC/s and 3.72 GB/s: the unpack costs 16% of the MAC
+rate and halves the bytes, and one core already feeds 2.63 GB/s into a 3.65
+GB/s system. From two cores up decode is bandwidth bound with a 2.9× compute
+margin, and q8_0 would read twice the bytes for 16% more MACs.
+
+## The quantization decision
+
+**Repack, do not requantize.** When a model's authors publish a quantized
+GGUF, the converter carries their integers across and rewrites only the scale:
+
+```
+$ pinfer-tools convert MiniCPM5-1B-Q4_K_M.gguf models/minicpm5-1b.pnf
+  ggml  -> pnf    tensors
+  q4_k  -> q4_1   145
+  q6_k  -> q8_0   25
+  f32   -> f32    49
+```
+
+Q4_K_M is not a uniform 4-bit format — it promotes `attn_v`, `ffn_down` and the
+output projection on a third of the layers to Q6_K, using an importance matrix
+and an evaluation we do not have, and re-deriving that allocation would be
+guessing at a decision already made. Q4_K's integers land in q4_1 unchanged;
+Q6_K's go into q8_0, which is *finer* than what they came from (255 levels
+against 63), so the precision the authors bought is kept rather than discarded.
+`pinfer info` prints the provenance — `official GGUF, values preserved` against
+`checkpoint, quantized by the converter` — because those are different models
+and a results table that does not say which is not a results table.
+
+The same rule makes LFM2.5's quantization-aware-distilled Q4_0 files free:
+Q4_0 is `d·(q−8)` and q4_1 is `q·D + M`, so `D = d`, `M = −8d`, and the repack
+is exact rather than close. `models/lfm2.5-350m-qad.pnf` is the authors' QAD
+weights, bit for bit, in this engine's row layout.
+
+### Could narrower weights be faster?
+
+They read fewer bytes, so it looks obvious. It was built and measured on this
+board, and both candidates came out **15% slower** — `pinfer-tools decodefit
+--1b` prints the fit and both counterexamples:
+
+| | bits/weight | MB read/token | predicted | measured | |
+|---|---|---|---|---|---|
+| Q4_K→q4_1, Q6_K→q8_0 (what ships) | — | 677.3 | 17.3 | 17.3 | |
+| Q4_K kept at its own 4.5 bits | 4.5 | 640.4 | 18.1 | **14.6** | −15.6% |
+| Q6_K kept at its own 6.5625 bits | 6.5625 | 607.7 | 18.9 | **14.8** | −14.5% |
+
+Neither cost any quality — paired perplexity put both within noise of the
+shipped build — so this is purely about the kernel. Taking the 13.7 GB/s that
+board measured as the wall and fitting the sustainable instruction rate from
+q4_1, which sits exactly on the crossover:
+
+| type | bytes / 32 weights | instructions / 32 weights | memory | arithmetic |
+|---|---|---|---|---|
+| q8_0 | 34.00 | 4 | 2.48 ns | 0.60 ns |
+| q4_1 | 20.00 | 9.8 | 1.46 ns | 1.46 ns |
+| q4_k | 26.25 | 21 | 1.91 ns | 3.12 ns |
+| q6_k | 26.25 | 26 | 1.91 ns | 3.86 ns |
+
+**The arithmetic budget shrinks with the bytes.** Removing a byte per weight
+also removes the time to do about a third of an instruction with it, and no
+4-bit-or-narrower format unpacks itself that cheaply: q4_k's six-bit scales
+have to be mask-and-shifted out of twelve packed bytes, q6_k's high bits walked
+up with a per-lane variable shift. q4_1 is not merely reasonable, it is
+balanced on the crossover, which is why everything under it comes out behind —
+hence `.pnf`'s two quantized types and no more. Every other board here has
+*less* compute per byte, not more, so this does not reopen without a board
+whose `membw` is above about 10 GB/s and a fresh table.
+
+The lever that does work is the output projection: 213.1 MB of MiniCPM5-1B's
+677.3, **31% of a decode step**, and unlike the embedding beside it every row is
+read every token. `--lmhead q4_1` buys speed and pays in perplexity; the
+default `--lmhead q8_0` is what the authors chose. `pinfer-tools bytebudget`
+prints the ledger, and a claim about that trade needs `ppl --dump-nll` and
+`nllcmp`, not an eyeball.
+
+## The file format
+
+One file, mmap'd read-only, nothing copied, identical on every backend.
+
+```
+[pn_header]              256 bytes: magic "PNF\1", version, arch name, model
+                         name, weight type, provenance, sha-256 of the payload
+[pn_param * n]           key/value table: u32 / i32 / f32
+[pn_tensor_desc * n]     canonical name[64], type, dims, offset, nbytes
+[tokenizer blob]         resolved byte-level BPE, pre-tokenizer flavour,
+                         chat template id, up to four stop tokens
+... pad to 64 ...
+[tensor data, each 64-byte aligned]
+```
+
+- **Params are a table, not struct fields**, so `spark` records
+  `sliding_window`, `rope_theta_sliding` and `l7.kind` without `llama` ever
+  seeing them. An arch reads the keys it wants and dies on a missing one.
+- **Tensor names are canonical** — `l12.wq`, `l12.ffn_norm`, `embedding`,
+  `lm_head`, `final_norm` — assigned by the converter. The engine never sees a
+  HuggingFace or a ggml name.
+- **Row layout.** The obvious `{fp16 scale, int8 q[32]}` struct gives 34-byte
+  blocks that are 2-byte aligned, so every kernel loads a byte at a time.
+  Instead a row puts all of its scales up front and its quants in one
+  contiguous run starting on a 16-byte boundary: `q8_0: [d·nb][pad][q·32nb]`,
+  `q4_1: [d·nb][m·nb][pad][q·16nb]`.
+- The header is versioned, and `core/pnf.h` `_Static_assert`s every structure
+  size because `tools/pinfer_tools/pnf.py` mirrors them in Python: one byte of
+  compiler padding is a silent format change, which is what a `u64` after three
+  `u32` once did to the steering-vector header.
+
+## The two seams
+
+Exactly two, both resolved at link time: no vtables, no dispatch in the hot
+loop, no plugin loader. A missing architecture is a link that never happened,
+and the load error names the `make` flag that brings it back.
+
+**An architecture module** (`arch/*.c`, 112–163 lines each) supplies `bind` —
+read the params, bind the tensors, declare each layer's geometry — and `layer`,
+one block of the forward pass written in the op set `core/` provides:
+
+```
+pn_rmsnorm   pn_matmul   pn_rope   pn_attn
+pn_add   pn_swiglu   pn_geglu   pn_head_gate   pn_shortconv
+```
+
+Everything else — the chunk loop, the KV cache, the RoPE tables, the scratch,
+the adapters, the final norm and the lm_head — is `core/forward.c`, the same
+for all of them. Anything not on that list is not an op until a second arch
+needs it: Spark's per-head sigmoid gate is one elementwise function, not a new
+abstraction, and LFM2's short conv is a few dozen lines whose "KV cache" is two
+rows of carried state.
+
+**A backend** (`backend/*/kernels.c`, one file) supplies what touches bytes:
+`pn_k_quantize_row_i8`, `pn_k_gemm_i8`, `pn_k_gemm_f32`, `pn_k_dequant_row`,
+`pn_k_attn_scores`, `pn_k_attn_accum`, the fp16 conversions, and
+`pn_k_gemv_threads` — the memory-system policy, which is a measurement about
+the board and so lives with the kernels. Nothing in `core/` holds an intrinsic.
+`backend/ref/` implements all of it in scalar C and is the definition of
+correct; the integer paths are integer arithmetic, so `tests/kcheck` holds
+every other backend to exact agreement on them.
+
+## Specialisation
+
+A ≤4B model earns its keep on a narrow task, so steering vectors and LoRA
+adapters are runtime inputs rather than an afterthought.
+
+**One hook point, defined once:** the residual stream at the output of layer
+`l`, after the FFN residual add, which is HuggingFace's
+`output_hidden_states[l+1]`. Both `core/adapters.c` and the notebooks refer to
+it by that definition and nothing else.
+
+**Steering vectors — `.pnv`.** A header, a list of `{layer, scale}`, and one
+f32 vector per entry. At the hook point, `x += scale · v` for every token of
+the chunk: one parallel axpy per steered layer, and `--steer` costs nothing
+measurable.
+
+**LoRA adapters — `.pna`.** A header with the base model's digest, then per
+target `A [rank, cols]` and `B [rows, rank_pad]` in the same quantized row
+layout as the base, so the same gemv kernel runs them. At runtime
+`y += (α/r)·B(A·x)` after the base matmul. That is exactly how a QLoRA adapter
+is evaluated during training, so it is the numerically faithful path, and a
+board can hold one base and swap adapters per request; `--lora` costs 4% of
+decode on `ref`. The alternative is `pinfer-tools merge`, which folds the
+product into the bf16 checkpoint for `convert` to requantize: one model file
+per adapter, and the requantization moves the numbers slightly away from what
+training saw. Loading refuses an adapter whose base digest does not match the
+`.pnf`; `pinfer info` prints the model's digest and `pinfer-tools info` reads a
+`.pna` and prints the one it demands.
+
+```sh
+pinfer-tools steer models/smollm2-360m.pnf -o warm.pnv --pairs pairs.json
+pinfer-tools export-lora models/smollm2-360m.pnf peft-out/ -o task.pna
+./pinfer models/smollm2-360m.pnf --steer warm.pnv --steer-scale 1.5 "hello"
+./pinfer models/smollm2-360m.pnf --lora task.pna "..."
+```
+
+Three Colab notebooks do the producing half — `notebooks/convert.ipynb`,
+`notebooks/steer.ipynb`, `notebooks/lora.ipynb` — each ending in a verify cell
+that compares against HuggingFace at the hook point rather than assuming:
+
+| | max abs logit difference |
+|---|---|
+| HF forward hook vs the numpy reference, same vector | 4.1e-5 |
+| PEFT vs the numpy reference, f32 `A`/`B` | 1.2e-4 |
+| PEFT vs the numpy reference, q8_0 `A`/`B` | 1.4e-2 |
+
+    python3 tests/adapters_check.py --work /tmp/adapters
+
+## The code
+
+```
+core/pnf.h          the file format, the row layout, and why it is that shape
+core/pinfer.h       the model, the context, and the op set an arch is written in
+core/forward.c      the chunk loop, the KV cache, the ops. This is the engine.
+core/model.c        mmap, bind by canonical name, prefault, param lookup
+core/pool.c         the thread pool: spin, then park; one atomic as the barrier
+core/tokenizer.c    byte-level BPE and the hand-coded pre-tokenizer flavours
+core/chat.c         the chat templates, thirty lines of C each, no Jinja
+core/sampler.c      top-k / top-p / temperature / repetition, and log-probs
+core/adapters.c     steering vectors and LoRA, and the two hook points
+core/serve.c        the HTTP server, including OpenAI `logprobs`
+core/cli.c          chat, run, serve, bench, ppl, logits, tokenize, info
+arch/llama.c        RMSNorm, GQA, RoPE, SwiGLU
+arch/spark.c        3:1 sliding/full attention, per-type RoPE, head gate, GeGLU
+arch/lfm2.c         6 attention layers and 10 gated short-conv layers
+backend/kernels.h   the seam: every function that touches a weight byte
+backend/ref/        scalar C, the definition of correct
+backend/neon-dp/    ARMv8.2: SDOT, fp16, the by-element panel
+backend/neon/       ARMv8.0: SMULL/SMLAL/SADALP, the same layouts
+tools/pinfer_tools/ convert, info, compare, ref, steer, export-lora, merge,
+                    nllcmp, template-check, bytebudget, decodefit
+```
+
+Start with `forward_chunk` and `pn_forward` at the bottom of `core/forward.c` —
+that is the model, and everything above them exists to make one of their lines
+fast — then one `arch/*.c` to see what a family actually contributes.
+
+`wc -l` on this tree: `core/*.c` 4,257 and `core/*.h` 1,024 (381 of those are
+generated Unicode and tokenizer tables), `arch/*.c` 411 across three families,
+and the backends 209 (`ref`), 762 (`neon-dp`), 714 (`neon`) — one of which is
+linked. Outside the engine, `tools/pinfer_tools/*.py` is 4,263 lines and
+`tests/` 1,243.
+
+## Checking it, rather than believing it
+
+A forward pass that is subtly wrong still produces fluent sentences with a
+plausible perplexity, so nothing here relies on either.
+
+    make check      # kernels and fp16, then tokenizer, templates, stop tokens
+    make check-c    # the half that needs only a compiler
+
+**Kernels.** `tests/kcheck` runs every backend's int8 dot, gemm and attention
+against `ref` on hand-built rows at every real width and on rows of a real
+file. The integer paths are integer arithmetic, so it is an equality test.
+`tests/fp16check` covers all 65536 half values including subnormals, because
+ggml stores a Q6_K super-scale as one and getting it wrong silently halves a
+tensor's amplitude.
+
+**The forward pass**, against a float64 numpy reference on the same `.pnf` with
+the int8 path disabled, so the only thing under test is the arithmetic:
+
+    PN_NO_I8=1 ./pinfer logits models/minicpm5-1b.pnf --ids 0,130072,8448,220
+    pinfer-tools ref models/minicpm5-1b.pnf --ids 0,130072,8448,220
+
+| | max abs logit difference |
+|---|---|
+| engine vs numpy reference, MiniCPM5-1B | 1.5e-3 |
+| engine vs numpy reference, LFM2.5-350M (150 positions, three chunks) | 3e-3 |
+| engine vs numpy reference, Spark-X2.5-1.7B | 8e-3 |
+| numpy reference vs the checkpoint's own modeling code, Spark | 5e-5 |
+| numpy reference vs `transformers`, LFM2.5 (hidden-state hook) | ~2e-5 |
+
+**The converter.** Repacked tensor bytes were compared against an independent
+converter written in C: MiniCPM5 Q4_K_M, 218 of 219 tensors byte-identical
+(the one that differs is a bug in the other writer); the bf16 path, 219 of 219;
+Spark, 281 of 282, same bug. `pinfer-tools compare a.pnf b.pnf` is the tool.
+
+**The tokenizer.** `tests/tokcheck.py` diffs pinfer's ids against the
+checkpoint's own `tokenizers` on a corpus that lives on the seams — contraction
+suffixes, digit runs, CJK, emoji, whitespace runs, added tokens spelled out
+inside text — plus fuzz. **0 mismatches over ~20k strings per flavour**, four
+flavours.
+
+**The chat templates.** `pinfer-tools template-check` renders the same
+conversations through HuggingFace's Jinja and through `pinfer --dump-prompt
+--messages`, tokenizes both and diffs the ids: **9 of 9 cases on all four
+models.** A template that is subtly wrong costs answer quality and prints
+nothing. **Stop tokens** get `tests/smoke.py`, three short questions with three
+short answers — a file that lost one answers correctly and then writes a
+follow-up turn nobody asked for, perplexity and throughput unchanged, and this
+is the only test that notices.
+
+**Quality claims are paired.** Two independent perplexities over a few thousand
+tokens carry an error bar larger than most differences worth arguing about, but
+both models score the same tokens and agree about which are hard, so the
+variance cancels and the bar shrinks about fourfold:
+
+    ./pinfer ppl a.pnf wiki.txt --dump-nll a.nll
+    ./pinfer ppl b.pnf wiki.txt --dump-nll b.nll
+    pinfer-tools nllcmp a.nll b.nll     # difference, paired std error, t
+
+"No quality change" means |t| < 2, not an eyeball. The engine itself passed
+this test against an independent implementation of the same model on the same
+board: 4096 tokens of encyclopedic English through MiniCPM5-1B, identical
+weight bytes, perplexity 10.387 against 10.380, difference -0.0007 nats with
+a paired standard error of 0.0010 (t = -0.74). The unpaired error bar would
+have been 0.042 nats, forty times wider than the effect it was asked about.
+
+## The kernel hill-climb
+
+A backend is the one file allowed to be dense, so there is a procedure for
+making it faster that does not let anyone believe an unmeasured change:
+`.claude/skills/kernel-hillclimb/SKILL.md`, and one log per backend.
+
+    tests/climb.sh pi5 models/minicpm5-1b.pnf 3
+
+That syncs the tree, builds on the board, runs `kcheck`, measures the memory
+ceiling, then benches three times and prints min/median/max. A hypothesis is
+written into `CLIMB.md` *before* the edit; `kcheck` must pass, or the change is
+wrong rather than slow; a change is kept only if decode moves by more than the
+run-to-run spread. Anything that alters arithmetic needs a paired perplexity
+check as well.
+
+**The stopping rule: if decode is within 2% of `bytes / membw`, stop.** What is
+left is F — attention, barriers and norms — and F is not in that file.
+`backend/neon-dp/CLIMB.md` stops at 98.6%.
+
+Rejected hypotheses stay in the log; they are the cheapest thing to hand the
+next person. Both logs record software prefetch in the decode dot measuring
+*slower* at every distance from 128 B to 2 KB, on the A76 and again on the A72,
+and `backend/neon/CLIMB.md` records two ways of working around a busy board
+that are both invalid: there is no substitute for a quiet one.
+
+## Model licences
+
+- **LFM2 / LFM2.5** are under the **LFM Open License**. It permits research,
+  personal and commercial use, and it permits redistribution — including of
+  converted files — provided the licence travels with them and modifications
+  are noted. Commercial use is gated on an annual-revenue threshold (around
+  US$10M at the time of writing). Read the current text before publishing
+  anything derived from them, and keep the notice with the `.pnf`.
+- **MiniCPM5** and **Spark-X2.5**: see each model's card on Hugging Face. Their
+  terms are the authors' to state, not this README's to paraphrase.
+
+Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
+
+## Limits
+
+- One request at a time. `serve` is a personal API, not a serving stack: no
+  batching, no paged attention, no continuous batching.
+- Two quantized weight types, `q4_1` and `q8_0`, for the reasons
+  [above](#could-narrower-weights-be-faster); `bf16` is reserved and not
+  implemented.
+- Byte-level BPE only. A SentencePiece/Unigram tokenizer is a second tokenizer
+  kind behind the same API and does not exist yet, which keeps Gemma and
+  Llama 2 out.
+- No vision, no audio, no tool-calling schemas, no speculative decoding.
+- Conversion needs Python and a machine with the checkpoint on it. That is the
+  price of not carrying a GGUF reader and a quantizer in C, and it is why the
+  published `.pnf` files matter.
+- POSIX only. Windows users build under WSL.

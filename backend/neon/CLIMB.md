@@ -276,3 +276,13 @@ arithmetic.
 3. The Pi Zero 2 W: the same A53 as the Pi 3 with half the RAM, so the
    question is which files fit, not how fast they run. LFM2.5 230M peaks at
    195 MB resident on the Pi 3 at `-c 1024`.
+
+### Follow-up: the NaN row did not reproduce
+
+Re-run on the Pi 400 with the shipped `models/lfm2.5-350m.pnf` (sha256
+cb2d4f74…) and the current tree: `PN_NO_I8=1 ./pinfer logits` over the 512
+bench ids gives finite logits that match the x86 `ref` build to 1e-3, and the
+chat answer is correct. The earlier trace was against a copy of the file that
+predates its final conversion. Kept here so the symptom is on record; the
+quantiser's NaN-propagating `FMAX` stays, because a NaN that reaches it should
+be visible rather than turned into a zero block.
