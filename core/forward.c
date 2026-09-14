@@ -475,7 +475,7 @@ static void conv_chans(void *ud, uint32_t c0, uint32_t c1) {
             float cur = j->b[o] * j->x[o];
             float y = w[K - 1] * cur;
             for (uint32_t r = 0; r + 1 < K; r++) y += w[r] * hist[r];
-            j->out[o] = j->cc[o] * y;
+            j->out[(size_t)t * C + ch] = j->cc[o] * y;
             for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
             if (K > 1) hist[K - 2] = cur;
         }

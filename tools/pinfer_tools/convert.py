@@ -690,9 +690,11 @@ def _lfm2_types(role, opt):
     if role == arch_lfm2.MATRIX:
         return opt.wtype
     # the embedding is the tied lm_head: its error lands straight on the logits
-    return opt.embed if opt.embed is not None else \
-        (opt.lmhead if opt.lmhead is not None else
-         (pnf.Q8_0 if opt.wtype == pnf.Q4_1 else opt.wtype))
+    if opt.embed is not None:
+        return opt.embed
+    if opt.lmhead is not None:
+        return opt.lmhead
+    return pnf.Q8_0 if opt.wtype == pnf.Q4_1 else opt.wtype
 
 
 def _emit_params(b, params):
@@ -704,6 +706,8 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
     tj = json.load(open(os.path.join(path, "tokenizer.json")))
     vocab = arch_lfm2.real_vocab(tokenizer_json=tj)
     plan = arch_lfm2.plan_hf(cfg, vocab)
+    if opt.max_seq:
+        plan.params["max_seq_len"] = opt.max_seq
     name = opt.name or cfg.get("_name_or_path", os.path.basename(os.path.abspath(path)))
     log("%s: %d layers, hidden %d, %d conv + %d attention, vocab %d"
         % (name, plan.n_layers,
@@ -713,10 +717,11 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
            sum(1 for l in range(plan.n_layers)
                if plan.params["l%d.kind" % l] == arch_lfm2.KIND_ATTN), vocab))
 
-    tok_blob, id_str, _ = tokenizer_from_json(os.path.join(path, "tokenizer.json"), vocab)
+    tok_blob, id_str, pretok = tokenizer_from_json(
+        os.path.join(path, "tokenizer.json"), vocab)
     b = Build("lfm2", name, opt.wtype, pnf.SRC_BF16)
     _emit_params(b, plan.params)
-    b.u32("tok.pretok", arch_lfm2.PRETOK_LFM2)
+    b.u32("tok.pretok", pretok)
     b.u32("tok.chat", arch_lfm2.CHAT_LFM2)
     bos = arch_lfm2.token_ids(id_str, [arch_lfm2.BOS_NAME])
     eos = arch_lfm2.token_ids(id_str, arch_lfm2.EOS_NAMES)
@@ -743,6 +748,8 @@ def convert_lfm2_gguf(g, path, out_path, opt):
     toks = g.kv.get("tokenizer.ggml.tokens")
     vocab = arch_lfm2.real_vocab(token_types=g.kv.get("tokenizer.ggml.token_type"))
     plan = arch_lfm2.plan_gguf(g, vocab)
+    if opt.max_seq:
+        plan.params["max_seq_len"] = opt.max_seq
     ft = g.u64("general.file_type", -1)
     label = {0: "F32", 1: "F16", 2: "Q4_0", 7: "Q8_0", 15: "Q4_K_M"}.get(ft, "GGUF")
     name = opt.name or "%s (%s)" % (g.str("general.name", os.path.basename(path)), label)
@@ -770,9 +777,15 @@ def convert_lfm2_gguf(g, path, out_path, opt):
         if (t.rows, t.cols) != (rows, cols):
             raise SystemExit("%s: shape [%d,%d] != expected [%d,%d]"
                              % (e.src, t.rows, t.cols, rows, cols))
-        ty = pnf.F32 if e.role == arch_lfm2.F32 else \
-            (opt.embed or opt.lmhead or gguf_pick(t.type, opt.wtype)
-             if e.role == arch_lfm2.EMBED else gguf_pick(t.type, opt.wtype))
+        # f32 is type id 0, so these are `is not None` and not `or`.
+        ty = gguf_pick(t.type, opt.wtype)
+        if e.role == arch_lfm2.F32:
+            ty = pnf.F32
+        elif e.role == arch_lfm2.EMBED:
+            for forced in (opt.embed, opt.lmhead):
+                if forced is not None:
+                    ty = forced
+                    break
         dims = (rows, cols) if rows > 1 else (cols,)
         census[(t.type, ty)] = census.get((t.type, ty), 0) + 1
         b.tensor(e.name, ty, dims, gguf_producer(g, t, rows, cols, ty),
