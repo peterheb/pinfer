@@ -192,31 +192,44 @@ static inline uint16_t pn_f32_to_f16_portable(float f) {
 
 /* ------------------------------------------------- adapters: .pnv, .pna -- */
 /*
- * Steering vector file:
- *   [pnv_header] [pnv_entry * n_entries] ... pad to 64 ... [f32[hidden] * n_entries]
- * Applied to the residual stream after layer `layer`'s FFN residual add,
- * which is HuggingFace's output_hidden_states[layer + 1].
+ * Steering vector file, 128-byte header:
+ *   [pnv_header] [pnv_entry * n_entries] ... pad to 64 ... [f32[hidden] * n]
+ * `data_off` is an absolute file offset and is 64-byte aligned. The vectors
+ * are in entry order, `hidden` floats each, contiguous: entry i's vector
+ * starts at data_off + i * hidden * 4.
+ *
+ * A vector is added to the residual stream after layer `layer`'s FFN residual
+ * add, which is HuggingFace's output_hidden_states[layer + 1]:
+ *   x[t] += ctx_scale * entry.scale * v      for every token of the chunk.
+ * `model` is informational; `hidden` and `n_layers` must match the .pnf.
  */
 #define PNV_MAGIC 0x01564e50u   /* "PNV\1" */
 
 typedef struct {
     uint32_t magic, version;
     char     model[64];
-    uint32_t hidden, n_layers, n_entries;
+    uint32_t hidden, n_layers, n_entries, _rsv;
     uint64_t data_off;
-    uint8_t  _pad[128 - 4 - 4 - 64 - 12 - 8];
+    uint8_t  _pad[128 - 4 - 4 - 64 - 16 - 8];
 } pnv_header;
 
 typedef struct { uint32_t layer; float scale; } pnv_entry;
 
 /*
- * LoRA adapter file:
+ * LoRA adapter file, 192-byte header:
  *   [pna_header] [pna_target * n_targets] ... pad to 64 ... [data, each 64-aligned]
- * For target W [rows, cols]: A is [rank, cols] and B is [rows, rank_pad], both
- * in the quantized row layout above (rank_pad rounds rank up to 32 so B's
- * rows are whole blocks; the padding columns are zero). At runtime
+ * `data_off` is an absolute file offset; a target's off_a and off_b are
+ * relative to it, each 64-byte aligned, A written before B.
+ *
+ * For target W [rows, cols]: A is [rank, cols] and B is [rows, rank_pad],
+ * both in the quantized row layout above, both of the target's `type`
+ * (PN_Q8_0 by default, PN_F32 allowed). rank_pad rounds rank up to a multiple
+ * of PN_QK so B's rows are whole blocks; B's padding columns are zero, so the
+ * pad contributes nothing whatever the kernel does with it. Shapes are not
+ * stored: they follow from `rank` and the base tensor the name binds to. At
+ * runtime
  *   y += (alpha / rank) * B (A x)
- * after the base matmul, with the same gemv kernel the base uses.
+ * after the base matmul, with the same gemm kernels the base uses.
  */
 #define PNA_MAGIC 0x01414e50u   /* "PNA\1" */
 
@@ -235,7 +248,19 @@ typedef struct {
     char     name[64];      /* canonical tensor name of the target */
     uint32_t type;          /* PN_Q8_0 or PN_F32 */
     uint32_t _pad;
-    uint64_t off_a, off_b;  /* relative to data_off */
+    uint64_t off_a, off_b;  /* relative to data_off, 64-byte aligned */
 } pna_target;
+
+/* The layouts above are the contract tools/pinfer_tools/pnf.py mirrors, so a
+ * compiler that inserted a byte of padding would be a silent format change.
+ * pnv_header carried exactly that bug - a u64 after three u32 - until the
+ * explicit _rsv word above; these catch the next one at compile time. */
+_Static_assert(sizeof(pn_header) == 256, "pn_header must be 256 bytes");
+_Static_assert(sizeof(pn_param) == 40, "pn_param must be 40 bytes");
+_Static_assert(sizeof(pn_tensor_desc) == 120, "pn_tensor_desc must be 120 bytes");
+_Static_assert(sizeof(pnv_header) == 128, "pnv_header must be 128 bytes");
+_Static_assert(sizeof(pnv_entry) == 8, "pnv_entry must be 8 bytes");
+_Static_assert(sizeof(pna_header) == 192, "pna_header must be 192 bytes");
+_Static_assert(sizeof(pna_target) == 88, "pna_target must be 88 bytes");
 
 #endif /* PNF_H */

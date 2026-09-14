@@ -72,7 +72,6 @@ pn_tensor pn_bind(pn_model *m, const char *name) {
     t.rows = (uint32_t)d->dims[0];
     t.cols = (uint32_t)(d->n_dims > 1 ? d->dims[1] : 1);
     t.name = d->name;          /* points into the mapping, which outlives us */
-    t.lora = NULL;
     return t;
 }
 

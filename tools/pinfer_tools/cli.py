@@ -46,8 +46,9 @@ def main(argv=None):
     c.add_argument("--name", default=None)
     c.add_argument("--max-seq", type=int, default=0, help="override max_seq_len")
 
-    i = sub.add_parser("info", help="header, params, tensor table, tokenizer")
-    i.add_argument("model")
+    i = sub.add_parser("info", help="header, params, tensor table, tokenizer; "
+                       "also reads a .pnv or a .pna")
+    i.add_argument("model", help="a .pnf, .pnv or .pna")
     i.add_argument("--digests", action="store_true", help="add per-tensor sha256")
 
     cm = sub.add_parser("compare", help="two .pnf files tensor by tensor, in float")
@@ -63,6 +64,40 @@ def main(argv=None):
     r.add_argument("--hf-dir", default=None, help="run from the bf16 checkpoint instead "
                    "of the .pnf's quantized weights")
     r.add_argument("--save-logits", default=None, help="write the final logits as .npy")
+    r.add_argument("--all", dest="all_logits", action="store_true",
+                   help="--save-logits writes every position, not just the last")
+    r.add_argument("--hidden", default=None, metavar="FILE",
+                   help="write the residual stream at every hook point as .npy, "
+                        "[n_layers+1, T, hidden]; index l+1 is the stream after "
+                        "layer l's FFN add (HF output_hidden_states[l+1])")
+    r.add_argument("--steer", default=None, help="a .pnv to apply")
+    r.add_argument("--steer-scale", type=float, default=1.0)
+    r.add_argument("--lora", default=None, help="a .pna to apply")
+
+    sv = sub.add_parser("steer", help="contrastive prompt pairs -> a .pnv steering vector")
+    sv.add_argument("model", help="the .pnf the vector is for")
+    sv.add_argument("-o", "--output", required=True)
+    sv.add_argument("--pairs", default=None, help='[{"pos": "...", "neg": "..."}, ...]')
+    sv.add_argument("--from-npy", default=None, help="a vector computed elsewhere")
+    sv.add_argument("--layer", type=int, default=None, help="the layer --from-npy belongs to")
+    sv.add_argument("--layers", default=None,
+                    help="comma-separated layers to compute (default: all of them; "
+                         "a few mid-depth layers is the usual choice)")
+    sv.add_argument("--scale", type=float, default=1.0, help="the scale written into each entry")
+    sv.add_argument("--pool", choices=("last", "mean"), default="last",
+                    help="pool the hook point over the last token (default) or all of them")
+    sv.add_argument("--pinfer", default=None, help="the engine binary used to tokenize")
+
+    el = sub.add_parser("export-lora", help="a PEFT adapter directory -> a .pna")
+    el.add_argument("base", help="the base .pnf the adapter will run against")
+    el.add_argument("adapter", help="a PEFT output directory")
+    el.add_argument("-o", "--output", required=True)
+    el.add_argument("--type", default="q8_0", help="q8_0 (default) or f32 for A and B")
+
+    mg = sub.add_parser("merge", help="fold a PEFT adapter into a bf16 checkpoint")
+    mg.add_argument("hf_dir")
+    mg.add_argument("adapter")
+    mg.add_argument("-o", "--output", required=True, help="the merged checkpoint directory")
 
     n = sub.add_parser("nllcmp", help="paired comparison of two ppl --dump-nll files")
     n.add_argument("a")
@@ -103,7 +138,18 @@ def main(argv=None):
             return ref_lfm2.run(a.model, a.ids, a.top, a.arch, a.hf_dir, a.save_logits)
         if arch not in (None, "llama"):
             raise SystemExit("ref: no reference forward for arch %r yet" % arch)
-        return ref_llama.run(a.model, a.ids, a.top, a.arch, a.hf_dir, a.save_logits)
+        return ref_llama.run(a.model, a.ids, a.top, a.arch, a.hf_dir, a.save_logits,
+                             a.steer, a.steer_scale, a.lora, a.hidden, a.all_logits)
+    if a.cmd == "steer":
+        from . import steer
+        return steer.run(a.model, a.output, a.pairs, a.from_npy, a.layer, a.layers,
+                         a.scale, a.pool, a.pinfer)
+    if a.cmd == "export-lora":
+        from . import export_lora
+        return export_lora.run(a.base, a.adapter, a.output, _type(a.type))
+    if a.cmd == "merge":
+        from . import merge
+        return merge.run(a.hf_dir, a.adapter, a.output)
     if a.cmd == "nllcmp":
         from . import nllcmp
         return nllcmp.run(a.a, a.b)

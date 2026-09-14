@@ -10,10 +10,18 @@ the way two builds of the same model are compared tensor by tensor:
 The digests are taken over the scales and the quants separately, so a
 difference in a scale (a rounding question) is distinguishable from a
 difference in the integers (a layout question).
+
+The same command reads the two adapter formats, which is where the digest an
+adapter was built against is printed beside the one its base carries:
+
+    pinfer-tools info tuned.pna
+    pinfer-tools info model.pnf | grep 'payload sha'
 """
 from __future__ import annotations
 
 import hashlib
+import math
+import struct
 
 from . import pnf, tokblob
 
@@ -34,7 +42,45 @@ def tensor_digests(p: pnf.Pnf, d):
     return whole.hexdigest(), q.hexdigest(), s.hexdigest()
 
 
+def adapter_info(path, magic):
+    """A .pnv or .pna prints what the engine checks it against: the hook
+    layers and vector norms for a steering vector, the base digest and the
+    bound targets for an adapter."""
+    blob = open(path, "rb").read()
+    print("%s" % path)
+    if magic == pnf.PNV_MAGIC:
+        hdr, ents = pnf.read_pnv(path)
+        print("  kind          steering vector (.pnv)")
+        print("  model         %s" % hdr["model"])
+        print("  geometry      hidden %d, %d layers" % (hdr["hidden"], hdr["n_layers"]))
+        print("  entries       %d" % hdr["n_entries"])
+        for layer, scale, v in ents:
+            n = math.sqrt(sum(float(x) * float(x) for x in v))
+            print("    layer %-3d scale %-8g |v| %.4f" % (layer, scale, n))
+        return 0
+
+    _m, version, name, digest, rank, rp, alpha, n, _off, _ = \
+        struct.unpack(pnf.PNA_HDR_FMT, blob[:pnf.PNA_HDR_SIZE])
+    print("  kind          LoRA adapter (.pna)")
+    print("  version       %d" % version)
+    print("  base model    %s" % pnf._cstr(name))
+    print("  base digest   %s" % digest.hex())
+    print("  rank          %d (padded to %d), alpha %g, so B(Ax) scales by %g"
+          % (rank, rp, alpha, alpha / rank))
+    print("  targets       %d" % n)
+    for i in range(n):
+        o = pnf.PNA_HDR_SIZE + i * pnf.PNA_TGT_SIZE
+        nm, ty, _p, off_a, off_b = struct.unpack(pnf.PNA_TGT_FMT,
+                                                 blob[o:o + pnf.PNA_TGT_SIZE])
+        print("    %-20s %-5s  A at %-10d B at %-10d"
+              % (pnf._cstr(nm), pnf.TYPE_NAMES.get(ty, "?"), off_a, off_b))
+    return 0
+
+
 def run(path, digests=False):
+    magic = struct.unpack("<I", open(path, "rb").read(4))[0]
+    if magic in (pnf.PNV_MAGIC, pnf.PNA_MAGIC):
+        return adapter_info(path, magic)
     p = pnf.Pnf(path)
     print("%s" % path)
     print("  arch          %s" % p.arch)

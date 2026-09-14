@@ -196,7 +196,22 @@ def apply_rope(x, cos, sin):
     return np.concatenate([a * co - b * si, b * co + a * si], axis=-1)
 
 
-def forward(W, ids):
+def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True):
+    """Logits [T, vocab], and optionally the residual stream at every hook
+    point, [n_layers + 1][T][hidden] — hs[0] is the embedding output and
+    hs[l + 1] is the stream after layer l's FFN residual add, which is the
+    single hook point of SPEC section 8.1 and HuggingFace's
+    output_hidden_states[l + 1] for every l but the last: transformers runs
+    the final norm before appending its last entry, so hs[n_layers] here is
+    that entry's input rather than the entry itself. The hook point is the
+    same place in both; only the reported tensor differs.
+
+    `steer` is {layer: vector}, already multiplied by every scale, added at
+    that hook point. `lora` is {canonical name: (A, B, alpha / rank)}, added
+    after the matmul that tensor names — the same two places the engine
+    applies them. `head=False` stops before the output projection, which is
+    most of the work when only the hidden states are wanted.
+    """
     c = W.cfg
     T = len(ids)
     n_heads, n_kv, hd = c["n_heads"], c["n_kv_heads"], c["head_dim"]
@@ -205,12 +220,20 @@ def forward(W, ids):
     cos, sin = rope_table(T, hd, c["theta"])
     scale = 1.0 / np.sqrt(float(hd))
     mask = np.triu(np.full((T, T), -np.inf), k=1)
+    hs = [x.copy()] if hidden_states else None
+
+    def lin(name, h):
+        y = linear(W.mat(name), h)
+        if lora and name in lora:
+            A, B, s = lora[name]
+            y = y + s * ((h @ A.T) @ B.T)
+        return y
 
     for l in range(c["n_layers"]):
         h = rmsnorm(x, W.vec("l%d.attn_norm" % l), eps)
-        q = linear(W.mat("l%d.wq" % l), h).reshape(T, n_heads, hd)
-        k = linear(W.mat("l%d.wk" % l), h).reshape(T, n_kv, hd)
-        v = linear(W.mat("l%d.wv" % l), h).reshape(T, n_kv, hd)
+        q = lin("l%d.wq" % l, h).reshape(T, n_heads, hd)
+        k = lin("l%d.wk" % l, h).reshape(T, n_kv, hd)
+        v = lin("l%d.wv" % l, h).reshape(T, n_kv, hd)
         if c["qk_norm"]:
             # Qwen3-class: an RMSNorm per head, over head_dim, before RoPE
             q = rmsnorm(q, W.vec("l%d.q_norm" % l), eps)
@@ -227,32 +250,70 @@ def forward(W, ids):
         e = np.exp(s)
         p = e / e.sum(-1, keepdims=True)
         o = np.transpose(p @ vh, (1, 0, 2)).reshape(T, n_heads * hd)
-        x = x + linear(W.mat("l%d.wo" % l), o)
+        x = x + lin("l%d.wo" % l, o)
 
         h = rmsnorm(x, W.vec("l%d.ffn_norm" % l), eps)
-        g = linear(W.mat("l%d.w_gate" % l), h)
-        u = linear(W.mat("l%d.w_up" % l), h)
+        g = lin("l%d.w_gate" % l, h)
+        u = lin("l%d.w_up" % l, h)
         act = (g / (1.0 + np.exp(-g))) * u                 # silu(gate) * up
-        x = x + linear(W.mat("l%d.w_down" % l), act)
+        x = x + lin("l%d.w_down" % l, act)
 
+        # The hook point, and the only one: after the FFN residual add.
+        if steer is not None and l in steer:
+            x = x + steer[l]
+        if hidden_states:
+            hs.append(x.copy())
+
+    if not head:
+        return (None, np.stack(hs)) if hidden_states else None
     x = rmsnorm(x, W.vec("final_norm"), eps)
-    head = W.mat("embedding" if c["tied"] else "lm_head")
-    return linear(head, x)
+    logits = linear(W.mat("embedding" if c["tied"] else "lm_head"), x)
+    return (logits, np.stack(hs)) if hidden_states else logits
 
 
-def run(model, ids_s, top, arch=None, hf_dir=None, save_logits=None):
+def load_adapters(model, steer_path=None, steer_scale=1.0, lora_path=None, pnf_for_lora=None):
+    """The two runtime adapters, read from their files into the dicts `forward`
+    takes. The .pna needs the base .pnf for its targets' shapes."""
+    steer = lora = None
+    if steer_path:
+        hdr, entries = pnf.read_pnv(steer_path)
+        steer = {}
+        for layer, sc, v in entries:
+            d = steer_scale * sc * v.astype(np.float64)
+            steer[layer] = steer[layer] + d if layer in steer else d
+    if lora_path:
+        base = pnf_for_lora if pnf_for_lora is not None else pnf.Pnf(model)
+        hdr, tg = pnf.read_pna(lora_path, base)
+        lora = {n: (A.astype(np.float64), B.astype(np.float64), hdr["scale"])
+                for n, (A, B) in tg.items()}
+    return steer, lora
+
+
+def run(model, ids_s, top, arch=None, hf_dir=None, save_logits=None,
+        steer=None, steer_scale=1.0, lora=None, save_hidden=None, all_logits=False):
     ids = [int(t) for t in ids_s.split(",") if t.strip() != ""]
     if hf_dir or os.path.isdir(model):
         W = HfWeights(hf_dir or model)
+        # A .pna stores no shapes, so even when the weights come from the
+        # checkpoint the base .pnf named on the command line supplies them.
+        base = pnf.Pnf(model) if (lora and not os.path.isdir(model)) else None
     else:
         W = PnfWeights(model)
+        base = W.p
         if arch and arch != W.p.arch:
             raise SystemExit("%s is arch %r, not %r" % (model, W.p.arch, arch))
         if W.p.arch != "llama":
             raise SystemExit("ref: arch %r has no reference yet (llama only)" % W.p.arch)
-    logits = forward(W, ids)[-1]
+    sv, lv = load_adapters(model, steer, steer_scale, lora, base)
+    out = forward(W, ids, hidden_states=save_hidden is not None, steer=sv, lora=lv)
+    if save_hidden is not None:
+        allo, hs = out
+        np.save(save_hidden, hs.astype(np.float32))
+    else:
+        allo = out
+    logits = allo[-1]
     if save_logits:
-        np.save(save_logits, logits.astype(np.float32))
+        np.save(save_logits, (allo if all_logits else logits).astype(np.float32))
     k = min(top, logits.shape[0])
     order = np.argsort(-logits)[:k]
     lse = float(np.log(np.exp(logits - logits.max()).sum()) + logits.max())

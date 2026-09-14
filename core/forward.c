@@ -243,7 +243,10 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
     int nact = (T == 1 && use_i8) ? pn_k_gemv_threads(pn_pool_size()) : pn_pool_size();
     pn_pool_run_n(mm_worker, &j, nact);
 
-    if (w->lora) pn_lora_apply(c, out, x, w, T);
+    /* Unconditional: adapters.c returns on the first word when no adapter is
+     * bound, and keying off the tensor here would mean writing a per-model
+     * back-pointer that a per-request adapter must not own. */
+    pn_lora_apply(c, out, x, w, T);
 }
 
 /* --------------------------------------------------------------- rope -- */

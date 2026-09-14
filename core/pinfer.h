@@ -39,8 +39,11 @@ typedef struct pn_tensor {
     const void *data;
     uint32_t    type;          /* PN_F32 / PN_Q8_0 / PN_Q4_1 */
     uint32_t    rows, cols;    /* [rows, cols], row-major; a vector is [n, 1] */
-    const char *name;          /* canonical name, points into the file */
-    const struct pn_lora_target *lora;   /* NULL unless an adapter targets it */
+    const char *name;          /* canonical name, points into the file's
+                                * descriptor table; core/adapters.c turns that
+                                * pointer back into a descriptor index to find
+                                * a LoRA target, so a tensor that is not from
+                                * the file leaves it NULL */
 } pn_tensor;
 
 /* ---------------------------------------------------------------- model -- */

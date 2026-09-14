@@ -243,8 +243,18 @@ static void load(pn_model *m, pn_ctx **c, const opts *o) {
                 (m->map_size - m->hdr.data_off) / 1e9, mbs);
     }
     *c = pn_ctx_new(m, (uint32_t)o->ctx);
-    if (o->steer) pn_ctx_set_steer(*c, pn_steer_load(o->steer, m), o->steer_scale);
-    if (o->lora)  (*c)->lora = pn_lora_load(o->lora, m);
+    /* The loaders print their own one line and return NULL, because the server
+     * must survive a bad path; on the command line there is nothing to survive
+     * for, so a refusal ends the run without a second message. */
+    if (o->steer) {
+        pn_steer *s = pn_steer_load(o->steer, m);
+        if (!s) exit(1);
+        pn_ctx_set_steer(*c, s, o->steer_scale);
+    }
+    if (o->lora) {
+        (*c)->lora = pn_lora_load(o->lora, m);
+        if (!(*c)->lora) exit(1);
+    }
     fprintf(stderr, "pinfer: %s (%s, %s) ready in %.1f s (%d threads, ctx %u)\n",
             m->hdr.name, m->arch->name, pn_backend_name,
             (pn_time_ms() - t0) / 1000.0, pn_nthreads(), (*c)->max_ctx);
@@ -428,7 +438,22 @@ static int cmd_bench(int argc, char **argv) {
 
     printf("model      : %s (%s)\n", m.hdr.name, src_name(m.hdr.quant_source));
     printf("arch       : %s        backend: %s\n", m.arch->name, pn_backend_name);
-    printf("weights    : %.0f MB read per token\n", (m.map_size - m.hdr.data_off) / 1e6);
+    /* A decode step streams every matrix except the token embedding, which
+     * costs one row per token; when the lm_head is tied it is that matrix
+     * read in full, so it counts. Padding rows past the vocab are never read. */
+    {
+        double bytes = 0;
+        for (uint32_t i = 0; i < m.hdr.n_tensors; i++) {
+            const pn_tensor_desc *d = &m.descs[i];
+            const void *data = (const char *)m.map + m.hdr.data_off + d->offset;
+            if (data == m.embedding.data && data != m.lm_head.data) continue;
+            if (data == m.lm_head.data)
+                bytes += (double)m.lm_head.rows * pn_row_bytes(d->type, m.lm_head.cols);
+            else
+                bytes += (double)d->nbytes;
+        }
+        printf("weights    : %.1f MB read per token\n", bytes / 1e6);
+    }
     printf("kv / token : %.1f KB over %u layers\n",
            pn_kv_bytes_per_token(&m) / 1024.0, m.n_layers);
 

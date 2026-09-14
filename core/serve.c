@@ -333,10 +333,31 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         return;
     }
 
+    /* Adapter paths come from the request body, so a bad one is a 400 and the
+     * server keeps running: the loaders print the reason and return NULL. */
     pn_steer *steer = NULL;
     pn_lora *lora = NULL;
-    if (r.steer) { steer = pn_steer_load(r.steer, m); pn_ctx_set_steer(c, steer, r.steer_scale); }
-    if (r.lora)  lora = pn_lora_load(r.lora, m);
+    if (r.steer) {
+        steer = pn_steer_load(r.steer, m);
+        if (steer) pn_ctx_set_steer(c, steer, r.steer_scale);
+    }
+    if (r.lora) {
+        lora = pn_lora_load(r.lora, m);
+        c->lora = lora;
+    }
+    if ((r.steer && !steer) || (r.lora && !lora)) {
+        pn_ctx_set_steer(c, NULL, 0.0f);
+        c->lora = NULL;
+        if (steer) pn_steer_free(steer);
+        if (lora) pn_lora_free(lora, m);
+        send_error(fd, "400 Bad Request",
+                   r.steer && !steer ? "steer: cannot load that .pnv"
+                                     : "lora: cannot load that .pna");
+        free(toks);
+        if (ch) pn_chat_free(ch);
+        pn_json_free(&d);
+        return;
+    }
 
     pn_ctx_reset(c);
     lpacc la = {0};                  /* completions: the parallel-array shape */
@@ -454,7 +475,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     }
 
     if (steer) { pn_ctx_set_steer(c, NULL, 0.0f); pn_steer_free(steer); }
-    if (lora) pn_lora_free(lora, m);
+    if (lora) { c->lora = NULL; pn_lora_free(lora, m); }
     sb_free(&out); sb_free(&acc); sb_free(&chunk); sb_free(&lpj); sb_free(&content);
     lp_acc_free(&la);
     free(full); free(snap); free(toks);

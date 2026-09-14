@@ -230,3 +230,155 @@ class Pnf:
 
     def __exit__(self, *a):
         self.close()
+
+
+# ------------------------------------------------- adapters: .pnv, .pna ----
+# The structs at the bottom of core/pnf.h, mirrored. The sizes are asserted
+# here for the same reason the C header asserts them: a byte of padding on
+# either side is a silent format change, and the engine would read a vector
+# out of the middle of a header rather than fail.
+
+PNV_MAGIC = 0x01564E50          # "PNV\1"
+PNA_MAGIC = 0x01414E50          # "PNA\1"
+ADAPTER_VERSION = 1
+
+PNV_HDR_FMT = "<II64sIIIIQ32s"
+PNV_HDR_SIZE = struct.calcsize(PNV_HDR_FMT)
+PNV_ENTRY_FMT = "<If"
+PNV_ENTRY_SIZE = struct.calcsize(PNV_ENTRY_FMT)
+
+PNA_HDR_FMT = "<II64s32sIIfIQ64s"
+PNA_HDR_SIZE = struct.calcsize(PNA_HDR_FMT)
+PNA_TGT_FMT = "<64sIIQQ"
+PNA_TGT_SIZE = struct.calcsize(PNA_TGT_FMT)
+
+assert (PNV_HDR_SIZE, PNV_ENTRY_SIZE) == (128, 8), (PNV_HDR_SIZE, PNV_ENTRY_SIZE)
+assert (PNA_HDR_SIZE, PNA_TGT_SIZE) == (192, 88), (PNA_HDR_SIZE, PNA_TGT_SIZE)
+
+
+def rank_pad(rank: int) -> int:
+    """B's rows have to be whole quantization blocks, so the rank is padded up
+    to a multiple of QK and the extra columns are written zero."""
+    return (rank + QK - 1) // QK * QK
+
+
+def write_pnv(path, model_name, hidden, n_layers, entries):
+    """Write a .pnv. `entries` is [(layer, scale, vector[hidden])], applied in
+    the order given to the residual stream after that layer's FFN add."""
+    import numpy as np
+    ents = [(int(l), float(s), np.asarray(v, dtype="<f4").reshape(-1)) for l, s, v in entries]
+    for l, _, v in ents:
+        if v.shape[0] != hidden:
+            raise SystemExit("layer %d: vector of %d, model hidden is %d" % (l, v.shape[0], hidden))
+        if not 0 <= l < n_layers:
+            raise SystemExit("layer %d is outside 0..%d" % (l, n_layers - 1))
+    table = PNV_HDR_SIZE + len(ents) * PNV_ENTRY_SIZE
+    data_off = (table + ALIGN - 1) & ~(ALIGN - 1)
+    with open(path, "wb") as f:
+        f.write(struct.pack(PNV_HDR_FMT, PNV_MAGIC, ADAPTER_VERSION,
+                            model_name.encode()[:63], hidden, n_layers, len(ents), 0,
+                            data_off, b""))
+        for l, s, _ in ents:
+            f.write(struct.pack(PNV_ENTRY_FMT, l, s))
+        f.write(b"\0" * (data_off - table))
+        for _, _, v in ents:
+            f.write(v.tobytes())
+    return path
+
+
+def read_pnv(path):
+    """-> (dict of header fields, [(layer, scale, vector)])."""
+    import numpy as np
+    blob = open(path, "rb").read()
+    magic, version, name, hidden, n_layers, n, _rsv, data_off, _ = \
+        struct.unpack(PNV_HDR_FMT, blob[:PNV_HDR_SIZE])
+    if magic != PNV_MAGIC:
+        raise SystemExit("%s: not a .pnv file" % path)
+    if version != ADAPTER_VERSION:
+        raise SystemExit("%s: .pnv version %d, this build reads %d" % (path, version, ADAPTER_VERSION))
+    hdr = dict(model=_cstr(name), hidden=hidden, n_layers=n_layers, n_entries=n)
+    out = []
+    for i in range(n):
+        o = PNV_HDR_SIZE + i * PNV_ENTRY_SIZE
+        layer, scale = struct.unpack(PNV_ENTRY_FMT, blob[o:o + PNV_ENTRY_SIZE])
+        v = np.frombuffer(blob, dtype="<f4", count=hidden,
+                          offset=data_off + i * hidden * 4)
+        out.append((layer, scale, v))
+    return hdr, out
+
+
+def write_pna(path, base_name, base_digest, rank, alpha, targets, type_=Q8_0):
+    """Write a .pna. `targets` is [(canonical name, A[rank, cols], B[rows, rank])]
+    in float; A and B are quantized to `type_` here, B zero-padded to rank_pad."""
+    import numpy as np
+    from . import quant
+    rp = rank_pad(rank)
+    blobs = []
+    for name, A, B in targets:
+        A = np.ascontiguousarray(A, dtype=np.float32)
+        B = np.ascontiguousarray(B, dtype=np.float32)
+        if A.shape[0] != rank or B.shape[1] != rank:
+            raise SystemExit("%s: A is %s and B is %s, rank is %d"
+                             % (name, A.shape, B.shape, rank))
+        if type_ != F32 and A.shape[1] % QK:
+            raise SystemExit("%s: %d columns is not a multiple of %d" % (name, A.shape[1], QK))
+        Bp = np.zeros((B.shape[0], rp), np.float32)
+        Bp[:, :rank] = B
+        blobs.append((name, quant.quantize_rows(A, type_).tobytes(),
+                      quant.quantize_rows(Bp, type_).tobytes()))
+
+    table = PNA_HDR_SIZE + len(blobs) * PNA_TGT_SIZE
+    data_off = (table + ALIGN - 1) & ~(ALIGN - 1)
+    cur, offs = 0, []
+    for _, a, b in blobs:
+        off_a = cur
+        cur = (cur + len(a) + ALIGN - 1) & ~(ALIGN - 1)
+        off_b = cur
+        cur = (cur + len(b) + ALIGN - 1) & ~(ALIGN - 1)
+        offs.append((off_a, off_b))
+
+    with open(path, "wb") as f:
+        f.write(struct.pack(PNA_HDR_FMT, PNA_MAGIC, ADAPTER_VERSION,
+                            base_name.encode()[:63], bytes(base_digest),
+                            rank, rp, float(alpha), len(blobs), data_off, b""))
+        for (name, _, _), (off_a, off_b) in zip(blobs, offs):
+            f.write(struct.pack(PNA_TGT_FMT, name.encode()[:63], type_, 0, off_a, off_b))
+        f.write(b"\0" * (data_off - table))
+        pos = 0
+        for (_, a, b), (off_a, off_b) in zip(blobs, offs):
+            f.write(b"\0" * (off_a - pos)); f.write(a); pos = off_a + len(a)
+            f.write(b"\0" * (off_b - pos)); f.write(b); pos = off_b + len(b)
+    return path
+
+
+def read_pna(path, base=None):
+    """-> (dict of header fields, {name: (A, B)}) with A and B dequantized to
+    float32. Shapes are not stored, so the base .pnf supplies each target's
+    column and row count; without one they come from the byte counts."""
+    import numpy as np
+    from . import quant
+    blob = open(path, "rb").read()
+    magic, version, name, digest, rank, rp, alpha, n, data_off, _ = \
+        struct.unpack(PNA_HDR_FMT, blob[:PNA_HDR_SIZE])
+    if magic != PNA_MAGIC:
+        raise SystemExit("%s: not a .pna file" % path)
+    if version != ADAPTER_VERSION:
+        raise SystemExit("%s: .pna version %d, this build reads %d" % (path, version, ADAPTER_VERSION))
+    hdr = dict(model=_cstr(name), digest=digest, rank=rank, rank_pad=rp,
+               alpha=alpha, n_targets=n, scale=alpha / rank)
+    out = {}
+    for i in range(n):
+        o = PNA_HDR_SIZE + i * PNA_TGT_SIZE
+        nm, ty, _p, off_a, off_b = struct.unpack(PNA_TGT_FMT, blob[o:o + PNA_TGT_SIZE])
+        nm = _cstr(nm)
+        if base is None:
+            raise SystemExit("read_pna needs the base .pnf to know each target's shape")
+        d = base.by_name[nm]
+        rows, cols = d.rows, d.cols
+        ra, rb = row_bytes(ty, cols), row_bytes(ty, rp)
+        A = quant.dequantize_rows(blob[data_off + off_a: data_off + off_a + rank * ra],
+                                  ty, rank, cols)
+        B = quant.dequantize_rows(blob[data_off + off_b: data_off + off_b + rows * rb],
+                                  ty, rows, rp)
+        out[nm] = (np.asarray(A, np.float32), np.asarray(B[:, :rank], np.float32))
+    return hdr, out

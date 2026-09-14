@@ -1,0 +1,125 @@
+"""export-lora: a PEFT adapter directory into a .pna.
+
+    pinfer-tools export-lora base.pnf adapter_dir/ -o tuned.pna [--type q8_0|f32]
+
+Reads `adapter_config.json` for r, lora_alpha and the targets and
+`adapter_model.safetensors` for the matrices, maps HuggingFace module names to
+the canonical tensor names of the base .pnf, and writes A [r, cols] and B
+[rows, rank_pad] with the base's payload digest so the engine can refuse an
+adapter against the wrong weights.
+
+The runtime adds (alpha/r) * B(A x) after the base matmul that owns the
+target, which is what PEFT computes and what the merged path folds in, so the
+three agree up to quantization.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+
+import numpy as np
+
+from . import pnf, safet
+
+# The leaf of an HF module path -> the canonical suffix. Both families of
+# names live here because both convert into the same canonical tensors:
+# llama/SmolLM2/Qwen on the left of each group, LFM2 on the right.
+SUFFIX = {
+    "self_attn.q_proj": "wq", "self_attn.k_proj": "wk", "self_attn.v_proj": "wv",
+    "self_attn.o_proj": "wo", "self_attn.out_proj": "wo",
+    "mlp.gate_proj": "w_gate", "mlp.up_proj": "w_up", "mlp.down_proj": "w_down",
+    "feed_forward.w1": "w_gate", "feed_forward.w2": "w_down", "feed_forward.w3": "w_up",
+    "conv.in_proj": "conv_in", "conv.out_proj": "conv_out",
+    "shortconv.in_proj": "conv_in", "shortconv.out_proj": "conv_out",
+}
+
+LAYER_RE = re.compile(r"^(?:.*\.)?layers\.(\d+)\.(.+)$")
+
+
+def canonical(module: str):
+    """An HF module path -> the base's canonical tensor name, or None."""
+    if module.endswith("lm_head") or module == "lm_head":
+        return "lm_head"
+    m = LAYER_RE.match(module)
+    if not m:
+        return None
+    leaf = SUFFIX.get(m.group(2))
+    return "l%s.%s" % (m.group(1), leaf) if leaf else None
+
+
+def collect(reader):
+    """{module path: (A, B)} from a PEFT state dict."""
+    out = {}
+    for key in reader.names():
+        for tag in (".lora_A.weight", ".lora_B.weight"):
+            if not key.endswith(tag):
+                continue
+            mod = key[: -len(tag)]
+            if mod.startswith("base_model.model."):
+                mod = mod[len("base_model.model."):]
+            a, b = out.get(mod, (None, None))
+            if tag == ".lora_A.weight":
+                a = reader.get(key).astype(np.float32)
+            else:
+                b = reader.get(key).astype(np.float32)
+            out[mod] = (a, b)
+    for key in reader.names():
+        if "lora_magnitude_vector" in key:
+            raise SystemExit("export-lora: this adapter is DoRA (it has magnitude "
+                             "vectors); the .pna format carries plain LoRA only")
+    return out
+
+
+def run(base_path, adapter_dir, out, type_=pnf.Q8_0):
+    cfg_path = os.path.join(adapter_dir, "adapter_config.json")
+    if not os.path.exists(cfg_path):
+        raise SystemExit("%s: no adapter_config.json" % adapter_dir)
+    cfg = json.load(open(cfg_path))
+    rank = int(cfg["r"])
+    alpha = float(cfg.get("lora_alpha", rank))
+    if cfg.get("use_rslora"):
+        # rank-stabilised LoRA scales by alpha/sqrt(r); the file's scaling is
+        # alpha/r, so the stored alpha absorbs the difference exactly.
+        alpha = alpha * np.sqrt(rank)
+    if cfg.get("peft_type", "LORA") != "LORA":
+        raise SystemExit("export-lora: peft_type %r is not LORA" % cfg.get("peft_type"))
+
+    base = pnf.Pnf(base_path)
+    reader = safet.Reader(adapter_dir)
+    pairs = collect(reader)
+    if not pairs:
+        raise SystemExit("%s: no lora_A/lora_B tensors" % adapter_dir)
+
+    targets, skipped = [], []
+    for mod in sorted(pairs):
+        A, B = pairs[mod]
+        name = canonical(mod)
+        if name is None or not base.has(name):
+            skipped.append("%s (%s)" % (mod, "unmapped" if name is None
+                                        else "no tensor %s in the base" % name))
+            continue
+        if A is None or B is None:
+            raise SystemExit("%s: only half of the A/B pair is present" % mod)
+        d = base.by_name[name]
+        rows, cols = d.rows, d.cols
+        if A.shape != (rank, cols) or B.shape != (rows, rank):
+            raise SystemExit("%s -> %s: A %s and B %s, base is [%d, %d] at rank %d"
+                             % (mod, name, A.shape, B.shape, rows, cols, rank))
+        targets.append((name, A, B))
+    if not targets:
+        raise SystemExit("export-lora: nothing mapped onto %s. Skipped: %s"
+                         % (base_path, "; ".join(skipped)))
+    if skipped:
+        print("  skipped: %s" % "; ".join(skipped))
+
+    pnf.write_pna(out, base.name, base.digest, rank, alpha, targets, type_)
+    size = os.path.getsize(out)
+    print("%s: rank %d, alpha %g, %d targets, %s, %.2f MB against %s"
+          % (out, rank, alpha, len(targets), pnf.TYPE_NAMES[type_], size / 1e6, base.name))
+    print("  base digest %s" % base.digest.hex())
+    for name, A, B in targets:
+        print("    %-18s A[%d, %d]  B[%d, %d]" % (name, A.shape[0], A.shape[1],
+                                                  B.shape[0], B.shape[1]))
+    base.close()
+    return 0
