@@ -197,6 +197,67 @@ def write_pnf(path, arch, name, params, tensors, tok_blob,
     return data_off + cursor, sha.hexdigest()
 
 
+COPY_BYTES = 1 << 22        # payload copy chunk: big enough to be disk-bound
+
+
+def rewrite_tables(p, out_path, params, meta=None, progress=None):
+    """Write a .pnf with a new param table and metadata and `p`'s payload,
+    copied through byte for byte. -> (size, hex digest), as write_pnf does.
+
+    The tensor table goes across as it stands: every descriptor's offset is
+    relative to the start of the payload, so a longer param table moves the
+    payload along without touching one of them. The digest is recomputed from
+    the copy rather than carried over from the old header, both because that is
+    what checks the copy and because a `.pna` records it as its base digest —
+    a retag that changed one weight would silently orphan every adapter built
+    against the file, so this refuses rather than re-sign a damaged input.
+    """
+    descs = p.tensors
+    params_off = HEADER_SIZE
+    tensors_off = HEADER_SIZE + len(params) * PARAM_SIZE
+    off = tensors_off + len(descs) * DESC_SIZE
+    tok = p.tok_blob()
+    tok_off, tok_size = off, len(tok)
+    off += tok_size
+    mblob = meta_blob(meta)
+    meta_off, meta_size = (off, len(mblob)) if mblob else (0, 0)
+    off += len(mblob)
+    data_off = (off + ALIGN - 1) & ~(ALIGN - 1)
+
+    payload = p.map.size() - p.data_off
+    sha = hashlib.sha256()
+    tmp = out_path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(b"\0" * HEADER_SIZE)                    # rewritten at the end
+        for q in params:
+            f.write(q.pack())
+        for d in descs:
+            f.write(d.pack())
+        f.write(tok)
+        f.write(mblob)
+        f.write(b"\0" * (data_off - off))
+        done = 0
+        while done < payload:
+            buf = p.map[p.data_off + done:p.data_off + done + min(COPY_BYTES, payload - done)]
+            f.write(buf)
+            sha.update(buf)
+            done += len(buf)
+            if progress:
+                progress(done, payload)
+        if sha.digest() != p.digest:
+            raise SystemExit("%s: the payload does not match the sha-256 in its own "
+                             "header — the file is damaged, not stale" % p.path)
+        hdr = struct.pack(HEADER_FMT, MAGIC, VERSION, p.arch.encode()[:31],
+                          p.name.encode()[:63], len(params), len(descs),
+                          params_off, tensors_off, tok_off, tok_size, data_off,
+                          p.weight_type, p.quant_source, sha.digest(),
+                          meta_off, meta_size, b"")
+        f.seek(0)
+        f.write(hdr)
+    os.replace(tmp, out_path)
+    return data_off + payload, sha.hexdigest()
+
+
 class Pnf:
     """A read-only view of a .pnf, mmap'd like the engine maps it."""
 
@@ -219,6 +280,7 @@ class Pnf:
             if self.meta_size else {}
         self.params = {}
         self.param_order = []
+        self.param_kind = {}        # kept so a param table can be rewritten as it was
         for i in range(n_params):
             o = self.params_off + i * PARAM_SIZE
             key, kind, raw = struct.unpack(PARAM_FMT, self.map[o:o + PARAM_SIZE])
@@ -227,6 +289,7 @@ class Pnf:
                 struct.unpack("<i", raw)[0] if kind == PARAM_I32 else struct.unpack("<I", raw)[0]
             self.params[key] = val
             self.param_order.append(key)
+            self.param_kind[key] = kind
         self.tensors = []
         self.by_name = {}
         for i in range(n_tensors):

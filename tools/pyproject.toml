@@ -1,11 +1,12 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "pinfer-tools"
-version = "0.1.0"
-description = "Converter and validation tools for pinfer (.pnf model files)"
+version = "0.2.0"
+description = "Convert checkpoints and GGUFs to .pnf, and check that the result is right"
+license = "Apache-2.0"
 requires-python = ">=3.9"
 dependencies = ["numpy>=1.24"]
 

@@ -16,6 +16,11 @@ def _fail(msg):
     raise SystemExit(msg)
 
 
+def _meta(items):
+    return dict(kv.split("=", 1) if "=" in kv else
+                _fail("--meta %r: expected KEY=VALUE" % kv) for kv in items)
+
+
 def _type(s):
     from .convert import parse_type
     return parse_type(s)
@@ -49,9 +54,26 @@ def main(argv=None):
     c.add_argument("--embed", default=None, help="type for the token embedding")
     c.add_argument("--name", default=None)
     c.add_argument("--max-seq", type=int, default=0, help="override max_seq_len")
+    c.add_argument("--source", default=None, metavar="ORG/NAME",
+                   help="the repo this came from, for the metadata table; the converter "
+                        "only finds it by itself when the checkpoint records one")
     c.add_argument("--meta", action="append", default=[], metavar="KEY=VALUE",
                    help="a metadata entry written into the file (repeatable): licence, "
-                        "credit, source repo, ... - read back by `pinfer info` and -v")
+                        "credit, source repo, ... - read back by `pinfer info` and -v. "
+                        "A key given here wins over whatever the card said")
+
+    rt = sub.add_parser("retag", help="rewrite an existing .pnf's params and metadata, "
+                        "copying the weights through untouched")
+    rt.add_argument("input", help="the .pnf to read")
+    rt.add_argument("output")
+    rt.add_argument("--from", dest="src", default=None, metavar="DIR_OR_GGUF",
+                    help="the checkpoint or GGUF to re-read the generation config and "
+                         "the model card from (default: what the file already says)")
+    rt.add_argument("--source", default=None, metavar="ORG/NAME",
+                    help="the repo this came from, for the metadata table")
+    rt.add_argument("--meta", action="append", default=[], metavar="KEY=VALUE",
+                    help="a metadata entry, which wins over what the file and the "
+                         "card say (repeatable)")
 
     i = sub.add_parser("info", help="header, params, tensor table, tokenizer; "
                        "also reads a .pnv or a .pna")
@@ -174,10 +196,12 @@ def main(argv=None):
                       lmhead=_type(a.lmhead) if a.lmhead else None,
                       embed=_type(a.embed) if a.embed else None,
                       name=a.name, max_seq=a.max_seq,
-                      meta=dict(kv.split("=", 1) if "=" in kv else
-                                _fail("--meta %r: expected KEY=VALUE" % kv) for kv in a.meta))
+                      meta=_meta(a.meta), source=a.source)
         convert(a.input, a.output, opt)
         return 0
+    if a.cmd == "retag":
+        from . import retag
+        return retag.run(a.input, a.output, a.src, _meta(a.meta), a.source)
     if a.cmd == "info":
         from . import info
         info.run(a.model, a.digests)

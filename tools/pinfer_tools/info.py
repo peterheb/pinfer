@@ -96,11 +96,25 @@ def run(path, digests=False):
         for k, v in p.meta.items():
             print("    %-20s %s" % (k, v))
         print()
-    print("  params (%d)" % len(p.params))
+    gen = [k for k in p.param_order if k.startswith("gen.")]
+    print("  params (%d)" % (len(p.params) - len(gen)))
     for k in p.param_order:
+        if k.startswith("gen."):
+            continue                 # printed as their own block below
         v = p.params[k]
         print("    %-20s %s" % (k, ("%g" % v) if isinstance(v, float) else v))
     print()
+    for prefix, title in (("gen.", "sampling defaults"),
+                          ("gen.think.", "sampling defaults, thinking")):
+        keys = [k for k in gen if k.startswith(prefix)
+                and "." not in k[len(prefix):]]
+        if not keys:
+            continue
+        print("  %s (%d)" % (title, len(keys)))
+        for k in keys:
+            v = p.params[k]
+            print("    %-20s %s" % (k[len(prefix):], ("%g" % v) if isinstance(v, float) else v))
+        print()
     tok = tokblob.parse(p.tok_blob())
     print("  tokenizer     %d tokens, %d merges, %d added, %.1f KB strings"
           % (tok["n_vocab"], tok["n_merges"], tok["n_added"], tok["strings_size"] / 1024.0))
