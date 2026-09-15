@@ -118,6 +118,13 @@ float    pn_param_f32(const pn_model *m, const char *key);
 uint32_t pn_param_u32_or(const pn_model *m, const char *key, uint32_t dflt);
 float    pn_param_f32_or(const pn_model *m, const char *key, float dflt);
 int      pn_has_param(const pn_model *m, const char *key);
+/* The sampling default the file asks for: `gen.<name>`, or `gen.think.<name>`
+ * when thinking is on and the file carries one. `src` (may be NULL) gets
+ * PN_GEN_DEFAULT, PN_GEN_FILE or PN_GEN_FILE_THINK. The command line and the
+ * server both read the same six names, so the fallback rule lives here once. */
+enum { PN_GEN_DEFAULT = 0, PN_GEN_FILE, PN_GEN_FILE_THINK };
+float pn_gen_default(const pn_model *m, int thinking, const char *name,
+                     float dflt, int *src);
 pn_tensor pn_bind(pn_model *m, const char *name);                    /* dies if missing */
 pn_tensor pn_bind_layer(pn_model *m, uint32_t l, const char *suffix); /* "l<l>.<suffix>" */
 int      pn_has_tensor(const pn_model *m, const char *name);
@@ -359,7 +366,24 @@ typedef struct pn_gen {
     float   *keep;
     int      n_keep, keep_cap;
     float   *logits;          /* live, owned by the context */
+    struct pn_think *th;      /* the reasoning-block watcher, or NULL */
 } pn_gen;
+
+/* A template's reasoning block, as it appears on the generated token stream:
+ * the markers, whether the generation prompt already opened one, and the text
+ * that closes it on the model's behalf when a budget runs out. chat.c fills
+ * one in; pn_gen is what watches for them. */
+typedef struct {
+    const char *open;        /* NULL when only the prompt ever opens a block */
+    const char *close;
+    const char *force_pre;   /* fed in front of the close marker on a timeout */
+    const char *force_post;  /* and after it, before the answer */
+    int         prompt_opens;
+} pn_think_spec;
+
+/* What a generated token is. A marker is scaffolding: it belongs in the cache
+ * and in nobody's output. */
+enum { PN_TOK_ANSWER = 0, PN_TOK_THINK, PN_TOK_MARK };
 
 /* `keep_logits` makes pn_gen_logits work, at one vocab-sized copy per token. */
 pn_gen *pn_gen_new(pn_ctx *c, pn_sampler *s, int max_tokens, int keep_logits);
@@ -373,6 +397,14 @@ int     pn_gen_step(pn_gen *g, int32_t *out, int max_out);
  * i = 0 after a step that returned 0 with finish == PN_FINISH_STOP: that is
  * the distribution the stop token came from. */
 const float *pn_gen_logits(const pn_gen *g, int i);
+/* Watch the token stream for `sp`'s markers, so a caller can tell reasoning
+ * from the answer, and close the block for the model once it has spent
+ * `budget` tokens inside one (0: never). The closing text goes through the
+ * forward pass and comes back out of pn_gen_step like any other token, so the
+ * cache and the transcript agree on what the model was shown. */
+void pn_gen_set_think(pn_gen *g, const pn_think_spec *sp, int budget);
+/* PN_TOK_* for out[i] of the last step; PN_TOK_ANSWER when nothing is watching. */
+int  pn_gen_kind(const pn_gen *g, int i);
 
 /* ----------------------------------------------------------------- chat -- */
 
@@ -384,6 +416,12 @@ void        pn_chat_reset(pn_chat *c);
 void        pn_chat_add(pn_chat *c, const char *role, const char *content);
 void        pn_chat_set_thinking(pn_chat *c, int on);
 int         pn_chat_thinking(const pn_chat *c);
+/* OpenAI's reasoning_effort. Only Granite 4.2 reads it, and only "low" says
+ * anything; every other template ignores it. NULL clears it. */
+void        pn_chat_set_effort(pn_chat *c, const char *effort);
+/* The reasoning block this template writes, or 0 when it has none with
+ * thinking in this state. */
+int         pn_chat_think_spec(uint32_t chat_id, int thinking, pn_think_spec *out);
 /* Renders the whole transcript, with the generation prompt if asked. */
 const char *pn_chat_render(pn_chat *c, int add_generation_prompt);
 /* The tail of the last render starting at the latest user turn, so a chat

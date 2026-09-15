@@ -53,6 +53,31 @@ float pn_param_f32_or(const pn_model *m, const char *key, float dflt) {
     return find_param(m, key) ? pn_param_f32(m, key) : dflt;
 }
 
+/* The converter writes what the model card asks for as gen.temperature,
+ * gen.top_p and the rest, and a second gen.think.* set where the vendor gives
+ * a distinct one for reasoning. A thinking request takes the think value per
+ * key, falling back to the plain one: a file that only moves the temperature
+ * for reasoning still gets its own top_p. Every value is read as f32, so the
+ * converter may write top_k as either an integer or a float. */
+float pn_gen_default(const pn_model *m, int thinking, const char *name,
+                     float dflt, int *src) {
+    char key[64];
+    if (thinking) {
+        snprintf(key, sizeof key, "gen.think.%s", name);
+        if (find_param(m, key)) {
+            if (src) *src = PN_GEN_FILE_THINK;
+            return pn_param_f32(m, key);
+        }
+    }
+    snprintf(key, sizeof key, "gen.%s", name);
+    if (find_param(m, key)) {
+        if (src) *src = PN_GEN_FILE;
+        return pn_param_f32(m, key);
+    }
+    if (src) *src = PN_GEN_DEFAULT;
+    return dflt;
+}
+
 /* ------------------------------------------------------------ tensors -- */
 
 static const pn_tensor_desc *find_desc(const pn_model *m, const char *name) {

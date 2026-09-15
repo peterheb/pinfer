@@ -201,8 +201,9 @@ static void send_error(int fd, const char *status, const char *extra, const char
 
 typedef struct {
     int stream, echo, want_lp, top_lp, full_logits, thinking, max_tok, n_stop;
+    int think_budget;
     const char *stop[MAX_STOP];
-    const char *steer, *lora;
+    const char *steer, *lora, *effort;
     float steer_scale;
     pn_sampler_cfg sc;
 } req;
@@ -234,16 +235,28 @@ static void req_parse(pn_json_doc *d, pn_json_node *root, const server *sv, req 
     r->steer       = pn_json_str(d, root, "steer", NULL);
     r->lora        = pn_json_str(d, root, "lora", NULL);
     r->steer_scale = (float)pn_json_num(d, root, "steer_scale", 1.0);
+    r->effort      = pn_json_str(d, root, "reasoning_effort", NULL);
+    /* past this many reasoning tokens the block is closed for the model */
+    r->think_budget = (int)pn_json_num(d, root, "think_budget", 0);
 
-    r->sc.temperature    = (float)pn_json_num(d, root, "temperature", 0.7);
-    r->sc.top_p          = (float)pn_json_num(d, root, "top_p", 0.95);
-    r->sc.top_k          = (int)pn_json_num(d, root, "top_k", 0);
-    r->sc.min_p          = (float)pn_json_num(d, root, "min_p", 0);
+    /* A field the request leaves out falls back to what the file asks for -
+     * its gen.think.* set when this request is thinking - and only then to the
+     * engine's own default, so a client that sends nothing but messages still
+     * samples the way the model card says. */
+    #define GDEF(name, dflt) \
+        (double)pn_gen_default(sv->m, r->thinking, name, (float)(dflt), NULL)
+    r->sc.temperature    = (float)pn_json_num(d, root, "temperature", GDEF("temperature", 0.7));
+    r->sc.top_p          = (float)pn_json_num(d, root, "top_p", GDEF("top_p", 0.95));
+    r->sc.top_k          = (int)pn_json_num(d, root, "top_k", GDEF("top_k", 0));
+    r->sc.min_p          = (float)pn_json_num(d, root, "min_p", GDEF("min_p", 0));
     r->sc.repeat_penalty = (float)pn_json_num(d, root, "repeat_penalty",
-                                  pn_json_num(d, root, "repetition_penalty", 1.05));
+                                  pn_json_num(d, root, "repetition_penalty",
+                                              GDEF("repeat", 1.05)));
     r->sc.repeat_last_n  = 256;
-    r->sc.presence_penalty = (float)pn_json_num(d, root, "presence_penalty", 0);
+    r->sc.presence_penalty = (float)pn_json_num(d, root, "presence_penalty",
+                                                GDEF("presence", 0));
     r->sc.seed           = (uint64_t)pn_json_num(d, root, "seed", 0);
+    #undef GDEF
 }
 
 /* Offset of the first complete stop string, or -1. `safe` gets the length
@@ -476,6 +489,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     if (chat_mode) {
         ch = pn_chat_new(m->chat_id);
         pn_chat_set_thinking(ch, r.thinking);
+        pn_chat_set_effort(ch, r.effort);
         pn_json_node *msgs = pn_json_get(&d, root, "messages");
         if (msgs && msgs->kind == PNJ_ARR)
             for (int i = msgs->first; i >= 0; i = d.nodes[i].next)
@@ -544,6 +558,12 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
 
     pn_sampler *s = pn_sampler_new(&r.sc, m->vocab);
     pn_gen *g = pn_gen_new(c, s, r.max_tok, r.want_lp);
+    /* Watching the reasoning block is what splits reasoning_content from
+     * content, and what a think_budget needs; /v1/completions has no template
+     * and so no block. */
+    pn_think_spec th;
+    if (chat_mode && pn_chat_think_spec(m->chat_id, r.thinking, &th))
+        pn_gen_set_think(g, &th, r.think_budget);
     lpacc la = {0};                  /* completions: the parallel-array shape */
     sbuf content = {0};              /* chat: logprobs.content[] */
     int kept;
@@ -578,9 +598,9 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
                      "Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
                      "Connection: close\r\n\r\n");
 
-    sbuf acc = {0}, chunk = {0}, lpj = {0};
+    sbuf acc = {0}, racc = {0}, chunk = {0}, lpj = {0};
     char piece[512];
-    size_t sent = 0;
+    size_t sent = 0, rsent = 0;
     const char *finish = NULL;
 
     for (;;) {
@@ -603,8 +623,14 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         for (int j = 0; j < got && !finish; j++) {
             const float *lgt = pn_gen_logits(g, j);
 
+            /* The block's markers are scaffolding and go nowhere; what the
+             * model wrote inside it is reasoning_content, the rest is the
+             * answer. With thinking off every token is the answer and this is
+             * the line it was before. */
+            int kind = pn_gen_kind(g, j);
             int len = piece_of(m, tok[j], piece, sizeof piece);
-            if (len && !pn_tok_is_control(m->tok, tok[j])) sb_write(&acc, piece, (size_t)len);
+            if (len && kind != PN_TOK_MARK && !pn_tok_is_control(m->tok, tok[j]))
+                sb_write(kind == PN_TOK_THINK ? &racc : &acc, piece, (size_t)len);
 
             lpj.n = 0;
             if (lgt && chat_mode) {
@@ -628,19 +654,35 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
             size_t safe, whole;
             long hit = stop_scan(acc.n ? acc.p : "", acc.n, &r, &safe);
             if (hit < 0 && (whole = utf8_safe(acc.p, acc.n)) < safe) safe = whole;
+            size_t rsafe = utf8_safe(racc.p, racc.n);
             if (r.stream) {
                 chunk.n = 0;
                 sb_printf(&chunk, "data: {\"id\":\"%s\",\"object\":\"%s\",\"created\":%ld,"
                                   "\"model\":\"%s\",\"choices\":[{\"index\":0,", id, sobj, created,
                           m->hdr.name);
-                sb_puts(&chunk, chat_mode ? "\"delta\":{\"content\":\"" : "\"text\":\"");
-                if (safe > sent) sb_esc(&chunk, acc.p + sent, safe - sent);
-                sb_puts(&chunk, chat_mode ? "\"},\"logprobs\":" : "\",\"logprobs\":");
+                if (chat_mode) {
+                    /* reasoning_content beside content in the delta, the shape
+                     * DeepSeek's API, vLLM and llama.cpp all send */
+                    sb_puts(&chunk, "\"delta\":{");
+                    if (rsafe > rsent) {
+                        sb_puts(&chunk, "\"reasoning_content\":\"");
+                        sb_esc(&chunk, racc.p + rsent, rsafe - rsent);
+                        sb_puts(&chunk, "\",");
+                    }
+                    sb_puts(&chunk, "\"content\":\"");
+                    if (safe > sent) sb_esc(&chunk, acc.p + sent, safe - sent);
+                    sb_puts(&chunk, "\"},\"logprobs\":");
+                } else {
+                    sb_puts(&chunk, "\"text\":\"");
+                    if (safe > sent) sb_esc(&chunk, acc.p + sent, safe - sent);
+                    sb_puts(&chunk, "\",\"logprobs\":");
+                }
                 if (lpj.n) sb_cat(&chunk, &lpj); else sb_puts(&chunk, "null");
                 sb_puts(&chunk, ",\"finish_reason\":null}]}\n\n");
                 send_all(fd, chunk.p, chunk.n);
             }
             sent = safe;
+            rsent = rsafe;
             if (hit >= 0) { acc.n = (size_t)hit; acc.p[acc.n] = 0; finish = "stop"; }
             /* One zero-timeout poll over at most seventeen descriptors, against
              * a token that costs 10-60 ms: a slow client keeps being read and
@@ -667,7 +709,17 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         sb_printf(&out, "{\"id\":\"%s\",\"object\":\"%s\",\"created\":%ld,\"model\":\"%s\","
                         "\"choices\":[{\"index\":0,", id,
                   chat_mode ? "chat.completion" : "text_completion", created, m->hdr.name);
-        sb_puts(&out, chat_mode ? "\"message\":{\"role\":\"assistant\",\"content\":\"" : "\"text\":\"");
+        if (chat_mode) {
+            sb_puts(&out, "\"message\":{\"role\":\"assistant\",");
+            if (racc.n) {
+                sb_puts(&out, "\"reasoning_content\":\"");
+                sb_esc(&out, racc.p, racc.n);
+                sb_puts(&out, "\",");
+            }
+            sb_puts(&out, "\"content\":\"");
+        } else {
+            sb_puts(&out, "\"text\":\"");
+        }
         if (!chat_mode && r.echo) sb_esc(&out, text, strlen(text));
         if (acc.n) sb_esc(&out, acc.p, acc.n);
         sb_puts(&out, chat_mode ? "\"},\"logprobs\":" : "\",\"logprobs\":");
@@ -698,7 +750,8 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
 
     if (steer) { pn_ctx_set_steer(c, NULL, 0.0f); pn_steer_free(steer); }
     if (lora) { c->lora = NULL; pn_lora_free(lora, m); }
-    sb_free(&out); sb_free(&acc); sb_free(&chunk); sb_free(&lpj); sb_free(&content);
+    sb_free(&out); sb_free(&acc); sb_free(&racc); sb_free(&chunk); sb_free(&lpj);
+    sb_free(&content);
     lp_acc_free(&la);
     free(full); free(toks);
     pn_gen_free(g);

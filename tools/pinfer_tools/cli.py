@@ -179,6 +179,10 @@ def main(argv=None):
                     help="only the first N conversations (default: all of them)")
     tc.add_argument("--think", action="store_true",
                     help="enable_thinking, where the template reads it")
+    tc.add_argument("--effort", default=None, metavar="LEVEL",
+                    help="reasoning_effort for every case (only \"low\" renders "
+                         "anything, and only in Granite 4.2); a --think run "
+                         "already adds its own low-effort cases")
 
     bb = sub.add_parser("bytebudget", help="where a .pnf's bytes go, and what decode reads")
     bb.add_argument("model")
@@ -251,7 +255,8 @@ def main(argv=None):
         return nllcmp.run(a.a, a.b)
     if a.cmd == "template-check":
         from . import template_check
-        return template_check.run(a.model, a.hf_dir, a.pinfer, a.cases, a.think)
+        return template_check.run(a.model, a.hf_dir, a.pinfer, a.cases, a.think,
+                                  a.effort)
     if a.cmd == "bytebudget":
         from . import bytebudget
         return bytebudget.run(a.model)
