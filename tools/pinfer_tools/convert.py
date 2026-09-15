@@ -34,7 +34,7 @@ import sys
 
 import numpy as np
 
-from . import arch_lfm2, arch_qwen35, granite, pnf, quant, tokblob
+from . import arch_lfm2, arch_qwen35, cardmeta, gendefaults, granite, pnf, quant, tokblob
 from .gguf_reader import Gguf
 
 CHUNK_BYTES = 1 << 26          # rows per pass, in source bytes: cache-friendly, not clever
@@ -184,6 +184,14 @@ class Build:
 
     def f32(self, key, v):
         self.params.append(pnf.Param(key, pnf.PARAM_F32, float(v)))
+
+    def gen(self, pairs):
+        """The gen.* block from gendefaults.py, written last so that a file
+        retagged later has the same param table as a freshly converted one."""
+        for k, v in pairs:
+            self.i32(k, v) if isinstance(v, int) else self.f32(k, v)
+        if pairs:
+            log("  gen defaults: %s" % gendefaults.describe(pairs))
 
     def tensor(self, name, type_, dims, produce, preserved=False):
         d = pnf.TensorDesc(name, type_, dims)
@@ -433,6 +441,7 @@ def scan_stop_tokens(id_str):
 
 def convert_gguf(path, out_path, opt):
     g = Gguf(path)
+    opt.card = cardmeta.from_gguf(g)
     arch = g.arch
     if arch == "lfm2":
         return convert_lfm2_gguf(g, path, out_path, opt)
@@ -469,7 +478,9 @@ def convert_gguf(path, out_path, opt):
                          "(see core/tokdata.h)" % pre)
 
     tied = "output.weight" not in g.by_name
-    b = Build("llama", name, opt.wtype, pnf.SRC_GGUF, meta=opt.meta)
+    chat = chat_id_for("llama", "", name, set(id_str),
+                       template=g.str("tokenizer.chat_template", ""))
+    b = Build("llama", name, opt.wtype, pnf.SRC_GGUF, meta=opt.metadata())
     b.u32("n_layers", n_layers)
     b.u32("hidden", hidden)
     b.u32("vocab", vocab)
@@ -477,8 +488,7 @@ def convert_gguf(path, out_path, opt):
     b.f32("rms_eps", eps)
     b.u32("tie_embeddings", 1 if tied else 0)
     b.u32("tok.pretok", GGUF_PRETOK[pre])
-    b.u32("tok.chat", chat_id_for("llama", "", name, set(id_str),
-                                  template=g.str("tokenizer.chat_template", "")))
+    b.u32("tok.chat", chat)
     # The GGUF carries a single eos id. A ChatML model ends its turn with
     # another one, which the conversion to GGUF drops; recover it from the vocab.
     eos = [g.u64("tokenizer.ggml.eos_token_id")] + scan_stop_tokens(id_str)
@@ -523,6 +533,7 @@ def convert_gguf(path, out_path, opt):
         add("l%d.w_up" % l, "blk.%d.ffn_up.weight" % l, inter, hidden)
         add("l%d.w_down" % l, "blk.%d.ffn_down.weight" % l, hidden, inter)
     add("final_norm", "output_norm.weight", 1, hidden, pnf.F32)
+    b.gen(gendefaults.resolve("llama", chat, name))
 
     # Say out loud what happened to the authors' per-tensor choices, because
     # not silently discarding them is the whole reason for this path.
@@ -626,7 +637,9 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
 
     tok_blob, id_str, pretok = tokenizer_from_json(os.path.join(path, "tokenizer.json"), vocab)
 
-    b = Build("llama", name, opt.wtype, pnf.SRC_BF16, meta=opt.meta)
+    chat = chat_id_for("llama", cfg.get("model_type", ""), name, set(id_str),
+                       granite_family=gran is not None, template=hf_chat_template(path))
+    b = Build("llama", name, opt.wtype, pnf.SRC_BF16, meta=opt.metadata())
     b.u32("n_layers", n_layers)
     b.u32("hidden", hidden)
     b.u32("vocab", vocab)
@@ -634,9 +647,7 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     b.f32("rms_eps", eps)
     b.u32("tie_embeddings", 1 if tied else 0)
     b.u32("tok.pretok", pretok)
-    b.u32("tok.chat", chat_id_for("llama", cfg.get("model_type", ""), name,
-                                  set(id_str), granite_family=gran is not None,
-                                  template=hf_chat_template(path)))
+    b.u32("tok.chat", chat)
     bos = granite.bos_id(cfg, path) if gran else cfg.get("bos_token_id")
     stops = b.stop_tokens(bos, hf_stop_tokens(cfg, path, id_str))
     b.u32("n_heads", n_heads)
@@ -703,6 +714,7 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
             add("l%d.w_up" % l, p + "mlp.up_proj.weight", opt.wtype, inter, hidden)
             add("l%d.w_down" % l, p + "mlp.down_proj.weight", opt.wtype, hidden, inter, s_res)
     add("final_norm", "model.norm.weight", pnf.F32, 1, hidden)
+    b.gen(gendefaults.resolve("llama", chat, name, path))
     b.write(out_path, tok_blob)
 
 
@@ -749,7 +761,7 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
 
     tok_blob, id_str, pretok = tokenizer_from_json(os.path.join(path, "tokenizer.json"), vocab)
 
-    b = Build("spark", name, opt.wtype, pnf.SRC_BF16, meta=opt.meta)
+    b = Build("spark", name, opt.wtype, pnf.SRC_BF16, meta=opt.metadata())
     b.u32("n_layers", n_layers)
     b.u32("hidden", hidden)
     b.u32("vocab", vocab)
@@ -808,6 +820,7 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
         add("l%d.w_up" % l, p + "mlp.up_proj.weight", opt.wtype, inter, hidden)
         add("l%d.w_down" % l, p + "mlp.down_proj.weight", opt.wtype, hidden, inter)
     add("final_norm", "model.norm.weight", pnf.F32, 1, hidden)
+    b.gen(gendefaults.resolve("spark", tokblob.CHAT_SPARK, name, path))
     b.write(out_path, tok_blob)
 
 
@@ -860,10 +873,11 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
 
     tok_blob, id_str, pretok = tokenizer_from_json(
         os.path.join(path, "tokenizer.json"), vocab)
-    b = Build("lfm2", name, opt.wtype, pnf.SRC_BF16, meta=opt.meta)
+    chat = arch_lfm2.chat_id(hf_chat_template(path))
+    b = Build("lfm2", name, opt.wtype, pnf.SRC_BF16, meta=opt.metadata())
     _emit_params(b, plan.params)
     b.u32("tok.pretok", pretok)
-    b.u32("tok.chat", arch_lfm2.chat_id(hf_chat_template(path)))
+    b.u32("tok.chat", chat)
     bos = arch_lfm2.token_ids(id_str, [arch_lfm2.BOS_NAME])
     eos = arch_lfm2.token_ids(id_str, arch_lfm2.EOS_NAMES)
     stops = b.stop_tokens(bos[0] if bos else cfg.get("bos_token_id"),
@@ -882,6 +896,7 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
         dims = (rows, cols) if rows > 1 else (cols,)
         b.tensor(e.name, ty, dims,
                  st_producer(src, e.src, rows, cols, ty, flat=True))
+    b.gen(gendefaults.resolve("lfm2", chat, name, path))
     b.write(out_path, tok_blob)
 
 
@@ -898,11 +913,12 @@ def convert_lfm2_gguf(g, path, out_path, opt):
         % (name, plan.n_layers, plan.params["hidden"], vocab, len(toks)))
 
     tok_blob, id_str = tokenizer_from_gguf(g, vocab)
-    b = Build("lfm2", name, opt.wtype, pnf.SRC_GGUF, meta=opt.meta)
+    chat = arch_lfm2.chat_id(g.str("tokenizer.chat_template", ""))
+    b = Build("lfm2", name, opt.wtype, pnf.SRC_GGUF, meta=opt.metadata())
     _emit_params(b, plan.params)
     pre = g.str("tokenizer.ggml.pre", "lfm2")
     b.u32("tok.pretok", GGUF_PRETOK.get(pre, arch_lfm2.PRETOK_LFM2))
-    b.u32("tok.chat", arch_lfm2.chat_id(g.str("tokenizer.chat_template", "")))
+    b.u32("tok.chat", chat)
     bos = arch_lfm2.token_ids(id_str, [arch_lfm2.BOS_NAME])
     eos = arch_lfm2.token_ids(id_str, arch_lfm2.EOS_NAMES)
     stops = b.stop_tokens(bos[0] if bos else g.u64("tokenizer.ggml.bos_token_id"),
@@ -931,6 +947,7 @@ def convert_lfm2_gguf(g, path, out_path, opt):
         census[(t.type, ty)] = census.get((t.type, ty), 0) + 1
         b.tensor(e.name, ty, dims, gguf_producer(g, t, rows, cols, ty),
                  values_preserved(t.type, ty))
+    b.gen(gendefaults.resolve("lfm2", chat, name))
     log("  %-5s -> %-5s  tensors" % ("ggml", "pnf"))
     for (src_t, dst), n in sorted(census.items()):
         log("  %-5s -> %-5s  %d" % (quant.GGML_NAMES.get(src_t, src_t),
@@ -1022,7 +1039,7 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
     if (tj.get("normalizer") or {}).get("type") == "NFC":
         log("  note: tokenizer.json asks for an NFC normalizer (see core/tokenizer.c)")
 
-    b = Build("qwen35", name, opt.wtype, pnf.SRC_BF16, meta=opt.meta)
+    b = Build("qwen35", name, opt.wtype, pnf.SRC_BF16, meta=opt.metadata())
     _emit_params(b, plan.params)
     b.u32("tok.pretok", pretok)
     b.u32("tok.chat", arch_qwen35.CHAT_QWEN35)
@@ -1047,6 +1064,7 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
         ty = _qwen35_type(e.role, opt)
         dims = (rows, cols) if rows > 1 else (cols,)
         b.tensor(e.name, ty, dims, _qwen35_st_producer(src, e, ty, head_dim))
+    b.gen(gendefaults.resolve("qwen35", arch_qwen35.CHAT_QWEN35, name, path))
     b.write(out_path, tok_blob)
 
 
@@ -1075,7 +1093,7 @@ def convert_qwen35_gguf(g, path, out_path, opt):
            plan.n_layers - n_lin, vocab, len(toks)))
 
     tok_blob, id_str = tokenizer_from_gguf(g, vocab)
-    b = Build("qwen35", name, opt.wtype, pnf.SRC_GGUF, meta=opt.meta)
+    b = Build("qwen35", name, opt.wtype, pnf.SRC_GGUF, meta=opt.metadata())
     _emit_params(b, plan.params)
     pre = g.str("tokenizer.ggml.pre", "qwen35")
     if pre not in GGUF_PRETOK:
@@ -1114,6 +1132,7 @@ def convert_qwen35_gguf(g, path, out_path, opt):
         census[(t.type, ty)] = census.get((t.type, ty), 0) + 1
         b.tensor(e.name, ty, dims, gguf_producer(g, t, rows, cols, ty, index),
                  values_preserved(t.type, ty) and not deint)
+    b.gen(gendefaults.resolve("qwen35", arch_qwen35.CHAT_QWEN35, name))
     log("  %-5s -> %-5s  tensors" % ("ggml", "pnf"))
     for (src_t, dst), n in sorted(census.items()):
         log("  %-5s -> %-5s  %d" % (quant.GGML_NAMES.get(src_t, src_t),
@@ -1126,10 +1145,19 @@ def convert_qwen35_gguf(g, path, out_path, opt):
 
 class Options:
     def __init__(self, wtype=pnf.Q4_1, lmhead=None, embed=None, name=None, max_seq=0,
-                 meta=None):
+                 meta=None, source=None):
         self.wtype, self.lmhead, self.embed = wtype, lmhead, embed
         self.name, self.max_seq = name, max_seq
         self.meta = dict(meta or {})     # str -> str, written verbatim after the tokenizer
+        self.source = source             # --source: the org/name this came from
+        # What the checkpoint or the GGUF said about itself, filled in by
+        # whichever of the two entry points below opened it.
+        self.card = {}
+
+    def metadata(self):
+        """The metadata table: what the source said about itself, this
+        converter's stamp, and --meta on top."""
+        return cardmeta.merge(self.card, self.meta, self.source)
 
 
 def detect_arch(cfg):
@@ -1169,6 +1197,7 @@ def convert(src_path, out_path, opt):
         raise SystemExit("%s is neither a directory nor a .gguf file" % src_path)
     cfg = json.load(open(os.path.join(src_path, "config.json")))
     arch = detect_arch(cfg)
+    opt.card = cardmeta.from_checkpoint(src_path, cfg)
     src = Safetensors(src_path)
     return {"llama": convert_llama_hf, "spark": convert_spark_hf,
             "lfm2": convert_lfm2_hf,

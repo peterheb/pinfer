@@ -1,0 +1,160 @@
+"""gendefaults: the sampling settings each family's model card asks for.
+
+The engine has one set of built-in defaults for every model and they are wrong
+for most of them — Qwen3.5 wants a presence penalty of 2, LFM2.5 wants a
+temperature of 0.1 — so a reader who does not know that gets a model that looks
+worse than it is. The converter writes the numbers into the file as `gen.*`
+params and the engine prefers them to its own.
+
+Three sources, in order:
+
+  1. the table below, of what the family's card asks for, keyed the way
+     convert.py already tells families apart: the arch, the chat template id,
+     and — for the one arch that ships two cards behind one template — the
+     model's name, which is how `chat_id_for` breaks its own ties;
+  2. the checkpoint's `generation_config.json`, for the keys the table does not
+     name. A GGUF carries none, so there the table is all there is;
+  3. nothing, and the engine keeps its own default.
+
+The third case is why an absent key is not a zero. `gen.min_p` of 0 is a card
+saying "no min-p" — MiniCPM5's says it in as many words, because llama.cpp's
+default of 0.05 makes that model repeat itself — and a file with no `gen.min_p`
+at all is a card that did not say.
+
+`do_sample` and `max_new_tokens` are ignored where a json has them: the first
+is a mode rather than a setting, and the second is the caller's to choose.
+"""
+from __future__ import annotations
+
+import json
+import os
+
+from . import tokblob
+
+# The keys, in the order they are written. top_k is an integer and 0 means off,
+# which is what a card's `top_k=-1` means; every other value is a float.
+KEYS = ("temperature", "top_p", "top_k", "min_p", "presence", "repeat")
+
+# What generation_config.json calls them.
+JSON_NAMES = {"temperature": "temperature", "top_p": "top_p", "top_k": "top_k",
+              "min_p": "min_p", "presence": "presence_penalty",
+              "repeat": "repetition_penalty"}
+
+
+# What the cards ask for, read off each family's card on HuggingFace. A "think"
+# set appears only where the vendor gives a *distinct* one; Granite 4.2 says in
+# as many words that its numbers hold "across all tasks", so it has none, and a
+# family whose card says nothing at all is simply absent from this table.
+CARDS = {
+    # Qwen3.5 "Best Practices". The cards give a row per task kind; these are
+    # the text rows, since this engine has no vision tower to feed. The 4B and
+    # 9B cards phrase the non-thinking row as temperature 0.7 / top_p 0.8 /
+    # presence 1.5 for general tasks where the 0.8B and 2B give the numbers
+    # below for text; the thinking row is the same on all four.
+    "qwen3.5": {
+        "base": {"temperature": 1.0, "top_p": 1.0, "top_k": 20, "min_p": 0.0,
+                 "presence": 2.0, "repeat": 1.0},
+        "think": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
+                  "presence": 1.5, "repeat": 1.0},
+    },
+    # Spark-X2.5 evaluates in thinking mode only, so one set covers both.
+    # Its generation_config says top_k -1, which is this file's 0.
+    "spark": {
+        "base": {"temperature": 1.0, "top_p": 0.95, "top_k": 0,
+                 "presence": 0.0, "repeat": 1.0},
+    },
+    "granite4.2": {
+        "base": {"temperature": 1.0, "top_p": 0.95},
+    },
+    "smollm3": {
+        "base": {"temperature": 0.6, "top_p": 0.95},
+    },
+    # MiniCPM5's two sizes are two cards. The 1B asks for a warmer temperature
+    # while it reasons; the 2B asks for one temperature and pins min_p to zero.
+    "minicpm5-1b": {
+        "base": {"temperature": 0.7, "top_p": 0.95},
+        "think": {"temperature": 0.9, "top_p": 0.95},
+    },
+    "minicpm5-2b": {
+        "base": {"temperature": 1.0, "top_p": 0.95, "min_p": 0.0},
+    },
+    # LFM2.5 asks for a cold temperature and a top-k rather than a top-p, and
+    # the 2.6B — the one that always reasons — for a heavier repetition
+    # penalty. The 2025 LFM2 cards are a different recommendation again.
+    "lfm2.5": {
+        "base": {"temperature": 0.1, "top_k": 50, "repeat": 1.05},
+    },
+    "lfm2.5-think": {
+        "base": {"temperature": 0.1, "top_k": 50, "repeat": 1.1},
+    },
+    "lfm2": {
+        "base": {"temperature": 0.3, "min_p": 0.15, "repeat": 1.05},
+    },
+}
+
+
+def family(arch, chat, name=""):
+    """Which card applies, or "" for a family whose card asks for nothing.
+
+    The discriminators are the ones convert.py already uses to choose a chat
+    template, because it is the same question asked twice: the arch, then the
+    template id, and where neither separates two cards, the name — which is
+    what `chat_id_for` falls back to as well.
+    """
+    hint = (name or "").lower()
+    if arch == "qwen35":
+        return "qwen3.5"
+    if arch == "spark":
+        return "spark"
+    if arch == "lfm2":
+        if chat == tokblob.CHAT_LFM2_THINK:
+            return "lfm2.5-think"
+        # LFM2 and LFM2.5 share a template and a config shape; only the name
+        # says which generation of the family a file came from.
+        if "lfm2.5" not in hint and "lfm2" in hint:
+            return "lfm2"
+        return "lfm2.5"
+    return {tokblob.CHAT_GRANITE42: "granite4.2",
+            tokblob.CHAT_SMOLLM3: "smollm3",
+            tokblob.CHAT_CHATML_THINK: "minicpm5-1b",
+            tokblob.CHAT_CHATML_THINK_ALL: "minicpm5-2b"}.get(chat, "")
+
+
+def from_generation_config(path):
+    """`generation_config.json` reduced to the keys above. No directory, no
+    file, or a file with none of them, is an empty dict."""
+    if not path:
+        return {}
+    fn = os.path.join(path, "generation_config.json")
+    if not os.path.exists(fn):
+        return {}
+    gc = json.load(open(fn, encoding="utf-8"))
+    out = {}
+    for k in KEYS:
+        v = gc.get(JSON_NAMES[k])
+        if v is None:
+            continue
+        out[k] = max(int(v), 0) if k == "top_k" else float(v)
+    return out
+
+
+def resolve(arch, chat, name="", src_dir=None):
+    """The gen.* block for one model: [(param key, value)] in write order.
+
+    `src_dir` is the checkpoint directory whose generation_config.json is read,
+    and None for a GGUF. The table wins over the json key by key, because the
+    json is what a vendor's training harness happened to leave behind and the
+    card is what they went on to write down once they had measured it.
+    """
+    card = CARDS.get(family(arch, chat, name), {})
+    base = from_generation_config(src_dir)
+    base.update(card.get("base", {}))
+    out = [("gen." + k, base[k]) for k in KEYS if k in base]
+    think = card.get("think", {})
+    out += [("gen.think." + k, think[k]) for k in KEYS if k in think]
+    return out
+
+
+def describe(gen):
+    """One line for the conversion log."""
+    return ", ".join("%s %g" % (k[4:], v) for k, v in gen)
