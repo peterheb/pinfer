@@ -367,6 +367,7 @@ typedef struct pn_gen {
     int      n_keep, keep_cap;
     float   *logits;          /* live, owned by the context */
     struct pn_think *th;      /* the reasoning-block watcher, or NULL */
+    struct pn_json_mode *jm;  /* the JSON constraint, or NULL */
 } pn_gen;
 
 /* A template's reasoning block, as it appears on the generated token stream:
@@ -405,6 +406,41 @@ const float *pn_gen_logits(const pn_gen *g, int i);
 void pn_gen_set_think(pn_gen *g, const pn_think_spec *sp, int budget);
 /* PN_TOK_* for out[i] of the last step; PN_TOK_ANSWER when nothing is watching. */
 int  pn_gen_kind(const pn_gen *g, int i);
+
+/* ------------------------------------------------------------ JSON mode -- */
+
+/* Constrained decoding for `--json` and response_format json_object: the
+ * answer is one valid JSON value and nothing else. The table is built over a
+ * whole vocabulary, so it is made once per model and shared by every
+ * generation that asks for it; only the automaton's position is per
+ * generation, which is what pn_json_mode_reset returns to the start.
+ *
+ * `eos` is the model's stop tokens: they are the only control tokens the mask
+ * ever leaves, and only once a complete value has been written. */
+typedef struct pn_json_mode pn_json_mode;
+
+pn_json_mode *pn_json_mode_new(pn_tokenizer *tok, uint32_t vocab,
+                               const int32_t *eos, uint32_t n_eos);
+void   pn_json_mode_free(pn_json_mode *jm);
+void   pn_json_mode_reset(pn_json_mode *jm);
+/* -INFINITY on every token that cannot come next, so top-k, top-p and the
+ * greedy branch all act on what is left. */
+void   pn_json_mode_mask(pn_json_mode *jm, float *logits);
+void   pn_json_mode_accept(pn_json_mode *jm, int32_t tok);
+int    pn_json_mode_done(const pn_json_mode *jm);     /* the value has closed */
+size_t pn_json_mode_bytes(const pn_json_mode *jm);
+double pn_json_mode_build_ms(const pn_json_mode *jm);
+int    pn_json_mode_rows(const pn_json_mode *jm);
+int    pn_json_mode_maybe(const pn_json_mode *jm);
+/* The same automaton on a whole document: one complete value and nothing but
+ * whitespace around it. What the tests check the generated answers with. */
+int    pn_json_valid(const char *text, int len);      /* len < 0: NUL-terminated */
+
+/* Constrain this generation. The mask goes on the logits of every step before
+ * sampling, and only once the reasoning block (if the template has one) has
+ * closed: the model thinks in prose and answers in JSON. NULL turns it off.
+ * The mode is reset here, so one table serves request after request. */
+void pn_gen_set_json(pn_gen *g, pn_json_mode *jm);
 
 /* ----------------------------------------------------------------- chat -- */
 

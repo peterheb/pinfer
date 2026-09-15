@@ -9,6 +9,7 @@
 #   make check                    host-side tests on the ref backend
 #   make check-c / check-python   just the compiler half / just the model half
 #   make check-snap               snapshot / restore over the model files
+#   make check-json               JSON mode: the automaton, then real answers
 #   make check-native             the rest, on the board
 #   make remote HOST=pi           rsync + make + bench over ssh
 #
@@ -159,7 +160,10 @@ tests/snapcheck: tests/snapcheck.c $(ENGINE_OBJ)
 tests/chunkbench: tests/chunkbench.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/chunkbench.c $(ENGINE_OBJ) $(LDFLAGS)
 
-check: check-c check-snap check-python
+tests/jsoncheck: tests/jsoncheck.c $(ENGINE_OBJ)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/jsoncheck.c $(ENGINE_OBJ) $(LDFLAGS)
+
+check: check-c check-snap check-json check-python
 
 # The half that needs nothing but a compiler, and so runs anywhere: the fp16
 # converter and every kernel against ref. Neither reads a model.
@@ -229,6 +233,18 @@ check-snap: tests/snapcheck
 	done; \
 	[ $$ran = 1 ] || echo "check: no model in $(MODELS) to snapshot - skipping check-snap"
 
+# JSON mode, on one model per architecture family again: the constraint is the
+# same table everywhere, but what a model does under it is not. The unit half
+# needs no model and always runs.
+JSON_MODELS := smollm2-360m.pnf qwen3.5-0.8b.pnf lfm2.5-350m.pnf
+
+check-json: tests/jsoncheck
+	@set -e; have=""; \
+	for f in $(JSON_MODELS); do \
+	  [ -f "$(MODELS)/$$f" ] && have="$$have $(MODELS)/$$f"; \
+	done; \
+	./tests/jsoncheck $$have
+
 check-native: check tests/membw
 	@echo "run ./tests/membw <model.pnf> and ./pinfer bench <model.pnf> on the board"
 
@@ -242,7 +258,8 @@ remote:
 
 clean:
 	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d \
-	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/chunkbench
+	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/chunkbench \
+	      tests/jsoncheck
 
 -include $(wildcard core/*.d arch/*.d backend/*/*.d)
-.PHONY: clean check check-c check-snap check-python check-native remote
+.PHONY: clean check check-c check-snap check-json check-python check-native remote

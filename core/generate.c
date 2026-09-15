@@ -131,6 +131,11 @@ void pn_gen_set_think(pn_gen *g, const pn_think_spec *sp, int budget) {
     g->th = t;
 }
 
+void pn_gen_set_json(pn_gen *g, pn_json_mode *jm) {
+    g->jm = jm;
+    if (jm) pn_json_mode_reset(jm);
+}
+
 int pn_gen_kind(const pn_gen *g, int i) {
     if (!g->th || i < 0 || i >= PN_CHUNK) return PN_TOK_ANSWER;
     return g->th->kind[i];
@@ -233,7 +238,15 @@ int pn_gen_step(pn_gen *g, int32_t *out, int max_out) {
         memcpy(g->keep, g->logits, (size_t)c->m->vocab * sizeof(float));
         g->n_keep = 1;          /* set before sampling: pn_sample works in place */
     }
+    /* The JSON constraint, after the copy above: what pn_gen_logits hands back
+     * is the model's own distribution, because -INFINITY is not a number any
+     * logprobs field can carry, and before pn_sample, because the cutoffs and
+     * the greedy branch all have to see the mask. Reasoning is exempt while
+     * the block is open - the model thinks in prose and answers in JSON. */
+    int masked = g->jm && !(t && t->in_block);
+    if (masked) pn_json_mode_mask(g->jm, g->logits);
     int32_t tok = pn_sample(g->samp, g->logits);
+    if (masked) pn_json_mode_accept(g->jm, tok);
     pn_sampler_accept(g->samp, tok);
     g->last_tok = tok;
     /* The stop token goes through the forward pass before anyone is told the
