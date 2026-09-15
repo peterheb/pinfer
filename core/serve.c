@@ -88,6 +88,10 @@ typedef struct {
     char     *ad_steer, *ad_lora;
     float     ad_scale;
 
+    /* The JSON table is a property of the vocabulary, so the first request
+     * that asks for response_format builds it and every later one reuses it. */
+    pn_json_mode *jm;
+
     int  ls;
     conn cn[MAX_CONN];
     int  fifo[MAX_CONN], fifo_n;
@@ -202,7 +206,7 @@ static void send_error(int fd, const char *status, const char *extra, const char
 
 typedef struct {
     int stream, echo, want_lp, top_lp, full_logits, thinking, max_tok, n_stop;
-    int think_budget, draft;
+    int think_budget, draft, json_mode;
     const char *stop[MAX_STOP];
     const char *steer, *lora, *effort;
     float steer_scale;
@@ -232,6 +236,13 @@ static void req_parse(pn_json_doc *d, pn_json_node *root, const server *sv, req 
         for (int i = st->first; i >= 0 && r->n_stop < MAX_STOP; i = d->nodes[i].next)
             if (d->nodes[i].kind == PNJ_STR && *d->nodes[i].v.str)
                 r->stop[r->n_stop++] = d->nodes[i].v.str;
+
+    /* OpenAI's response_format. json_object is exactly what core/jsonmode.c
+     * enforces - any valid JSON value, nothing around it - and json_schema is
+     * a different feature, so anything but json_object is left as text. */
+    pn_json_node *rf = pn_json_get(d, root, "response_format");
+    if (rf && rf->kind == PNJ_OBJ)
+        r->json_mode = !strcmp(pn_json_str(d, rf, "type", "text"), "json_object");
 
     r->steer       = pn_json_str(d, root, "steer", NULL);
     r->lora        = pn_json_str(d, root, "lora", NULL);
@@ -568,6 +579,15 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     pn_think_spec th;
     if (chat_mode && pn_chat_think_spec(m->chat_id, r.thinking, &th))
         pn_gen_set_think(g, &th, r.think_budget);
+    if (r.json_mode) {
+        if (!sv->jm) {
+            sv->jm = pn_json_mode_new(m->tok, m->vocab, m->eos, m->n_eos);
+            fprintf(stderr, "pinfer: json mode: %d states over %u tokens, %.1f MB in %.0f ms\n",
+                    pn_json_mode_rows(sv->jm), m->vocab,
+                    pn_json_mode_bytes(sv->jm) / 1e6, pn_json_mode_build_ms(sv->jm));
+        }
+        pn_gen_set_json(g, sv->jm);
+    }
     lpacc la = {0};                  /* completions: the parallel-array shape */
     sbuf content = {0};              /* chat: logprobs.content[] */
     int kept;

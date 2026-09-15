@@ -132,6 +132,11 @@ void pn_gen_set_think(pn_gen *g, const pn_think_spec *sp, int budget) {
     g->th = t;
 }
 
+void pn_gen_set_json(pn_gen *g, pn_json_mode *jm) {
+    g->jm = jm;
+    if (jm) pn_json_mode_reset(jm);
+}
+
 int pn_gen_kind(const pn_gen *g, int i) {
     if (!g->th || i < 0 || i >= PN_CHUNK) return PN_TOK_ANSWER;
     return g->th->kind[i];
@@ -413,6 +418,25 @@ const float *pn_gen_logits(const pn_gen *g, int i) {
 
 /* ------------------------------------------------------------- the step -- */
 
+/* The JSON constraint applies to every distribution a token is drawn from -
+ * the live logits and each row of a verify chunk alike - after the `keep`
+ * copy (pn_gen_logits hands back the model's own distribution; -INFINITY is
+ * not a number a logprobs field can carry) and before pn_sample, so the
+ * cutoffs and the greedy branch all see the mask. Reasoning is exempt while
+ * the block is open: the model thinks in prose and answers in JSON. A draft
+ * token is accepted into the automaton only once the draw at its position
+ * confirmed it, in order, so a rejected tail is never seen. */
+static int json_on(const pn_gen *g) {
+    return g->jm && !(g->th && g->th->in_block);
+}
+static int32_t draw(pn_gen *g, float *logits) {
+    int masked = json_on(g);
+    if (masked) pn_json_mode_mask(g->jm, logits);
+    int32_t s = pn_sample(g->samp, logits);
+    if (masked) pn_json_mode_accept(g->jm, s);
+    return s;
+}
+
 /* Sample the next token from the live logits, hand it to the caller, and hold
  * it back: it heads the next chunk, where feeding it costs nothing. Returns 0
  * when the generation ended on it, which is the stop token's one difference -
@@ -425,7 +449,7 @@ static int hold_one(pn_gen *g, int32_t *out, int *n_out) {
                (size_t)m->vocab * sizeof(float));
         g->n_keep = *n_out + 1;        /* set before sampling: pn_sample works in place */
     }
-    int32_t s = pn_sample(g->samp, g->logits);
+    int32_t s = draw(g, g->logits);
     pn_sampler_accept(g->samp, s);
     look_push(g, s);
     g->last_tok = s;
@@ -530,7 +554,7 @@ static int step_look(pn_gen *g, int32_t *out, int max_out) {
                    (size_t)m->vocab * sizeof(float));
             g->n_keep = n_out + 1;
         }
-        s = pn_sample(g->samp, lg);
+        s = draw(g, lg);
         pn_sampler_accept(g->samp, s);
         look_push(g, s);
         g->last_tok = s;
@@ -581,7 +605,7 @@ static int step_plain(pn_gen *g, int32_t *out) {
         memcpy(g->keep, g->logits, (size_t)c->m->vocab * sizeof(float));
         g->n_keep = 1;          /* set before sampling: pn_sample works in place */
     }
-    int32_t tok = pn_sample(g->samp, g->logits);
+    int32_t tok = draw(g, g->logits);
     pn_sampler_accept(g->samp, tok);
     g->last_tok = tok;
     /* The stop token goes through the forward pass before anyone is told the

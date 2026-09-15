@@ -204,6 +204,9 @@ static void usage(void) {
 "  --seed N    RNG seed\n"
 "  --system TEXT  a system turn ahead of the conversation\n"
 "  --raw       feed the prompt verbatim, no chat template\n"
+"  --json      the answer is one valid JSON value and nothing else; with\n"
+"              --think the reasoning stays prose and only the answer is JSON\n"
+"              (on `pinfer logits` the same word means JSON output instead)\n"
 "  --think     let the model reason first, where the template has a block\n"
 "  --think-budget N  close the reasoning block after N tokens and answer\n"
 "  --reasoning-effort low|medium|high  only \"low\" changes any template today\n"
@@ -441,6 +444,7 @@ typedef struct {
      * for repeats in the whole conversation, not just in this turn's tail. */
     int32_t *hist;
     int hist_n, hist_cap;
+    pn_json_mode *jm;             /* --json: built once, reset per answer */
 } runner;
 
 static void show_alternatives(runner *r, const float *logits) {
@@ -462,6 +466,7 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
     pn_gen_set_draft(g, r->draft);
     if (r->hist) pn_gen_history(g, r->hist, r->hist_n);
     if (r->think) pn_gen_set_think(g, r->think, r->think_budget);
+    if (r->jm) pn_gen_set_json(g, r->jm);
     pn_gen_prompt(g, prompt, n_prompt);
 
     char piece[512];
@@ -557,12 +562,19 @@ static int cmd_model(int argc, char **argv, int force_chat) {
     pn_sampler *s = pn_sampler_new(&o.samp, m.vocab);
     pn_think_spec th;
     int has_think = !o.raw && pn_chat_think_spec(m.chat_id, o.thinking, &th);
+    /* One table for the whole session: it is built over the vocabulary, not
+     * over the answer, so a chat pays for it once at startup. */
+    pn_json_mode *jm = o.json ? pn_json_mode_new(m.tok, m.vocab, m.eos, m.n_eos) : NULL;
+    if (jm && o.verbose)
+        fprintf(stderr, "pinfer: json mode: %d states over %u tokens, %.1f MB in %.0f ms\n",
+                pn_json_mode_rows(jm), m.vocab,
+                pn_json_mode_bytes(jm) / 1e6, pn_json_mode_build_ms(jm));
     int max_tok = (int)c->max_ctx + 16;
     runner r = { &m, c, s, o.n_predict, 1, o.stats, o.show_top,
                  has_think ? &th : NULL, o.think_budget,
                  has_think && isatty(STDOUT_FILENO), o.draft,
                  o.draft > 0 ? pn_alloc((size_t)max_tok * sizeof(int32_t)) : NULL,
-                 0, max_tok };
+                 0, max_tok, jm };
     int32_t *toks = pn_alloc((size_t)max_tok * sizeof(int32_t));
 
     if (prompt || o.msgs) {
@@ -665,6 +677,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
 
     free(toks);
     free(r.hist);
+    pn_json_mode_free(jm);
     pn_sampler_free(s);
     pn_ctx_free(c);
     pn_model_free(&m);
