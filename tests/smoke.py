@@ -26,7 +26,10 @@ import sys
 # limit was 60 until Qwen3.5-0.8B answered it in 61 - a correct answer, one
 # sentence and then a short paragraph about the city - and a limit that a
 # well-behaved model trips is a limit that will be ignored.
-REASONING_CEILING = 2048
+# 3072, not 2048: LFM2.5-2.6B reasons for 2062 tokens on the trick question
+# now that the file's own gen.repeat (1.1, from its model card) applies instead
+# of the engine's 1.05. It stops on its own, which is all this ceiling asks.
+REASONING_CEILING = 3072
 
 CASES = [
     ("What is the capital of France?", 90),

@@ -136,11 +136,21 @@ class Reference:
             from tokenizers import Tokenizer
             self.enc = Tokenizer.from_file(path)
 
-    def render(self, msgs, think):
-        """The reference rendering, with enable_thinking only where it is read."""
+    def reads(self, kwarg):
+        """Does this checkpoint's Jinja look at this keyword at all?"""
+        return kwarg in (self.tok.chat_template or "")
+
+    def render(self, msgs, think, effort=None):
+        """The reference rendering, with the keywords the Jinja actually reads.
+
+        Passing one a template does not read is not harmless: transformers
+        rejects an unknown keyword on some versions and silently ignores it on
+        others, so each is passed only where it appears in the template."""
         kw = {}
-        if "enable_thinking" in (self.tok.chat_template or ""):
+        if self.reads("enable_thinking"):
             kw["enable_thinking"] = bool(think)
+        if effort is not None and self.reads("reasoning_effort"):
+            kw["reasoning_effort"] = effort
         return self.tok.apply_chat_template(msgs, tokenize=False,
                                             add_generation_prompt=True, **kw)
 
@@ -171,7 +181,7 @@ def post_processor_bos(path):
     return None
 
 
-def pinfer_render(pinfer, model, msgs, think, tmp):
+def pinfer_render(pinfer, model, msgs, think, tmp, effort=None):
     """The engine's rendering: the C template through --dump-prompt."""
     path = os.path.join(tmp, "messages.json")
     with open(path, "w", encoding="utf-8") as f:
@@ -179,6 +189,8 @@ def pinfer_render(pinfer, model, msgs, think, tmp):
     cmd = [pinfer, model, "--dump-prompt", "--messages", path, "--no-warm"]
     if think:
         cmd.append("--think")
+    if effort is not None:
+        cmd += ["--reasoning-effort", effort]
     r = subprocess.run(cmd, capture_output=True)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.decode("utf-8", "replace").strip()[:300])
@@ -236,19 +248,28 @@ def report(name, ref, hf_text, pn_text, hf_ids, pn_ids):
     return 1
 
 
-def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False):
+def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False, effort=None):
     ref = Reference(hf_dir)
-    todo = cases()
+    todo = [(name, msgs, effort) for name, msgs in cases()]
     if n_cases > 0:
         todo = todo[:n_cases]
+    # reasoning_effort: "low" is the only value any template here changes
+    # anything for, and Granite 4.2 spends it on the *last* user turn rather
+    # than on a header, so the conversation with history is the one that can go
+    # wrong. Added automatically so that a plain --think run covers it.
+    if effort is None and think and ref.reads("reasoning_effort"):
+        for name, msgs in cases()[:3]:
+            todo.append((name + " + effort low", msgs, "low"))
     print("model      : %s" % model)
     print("reference  : %s" % hf_dir)
     print("thinking   : %s" % ("on" if think else "off"))
+    if effort is not None:
+        print("effort     : %s" % effort)
     bad = 0
     with tempfile.TemporaryDirectory(prefix="pinfer-tmpl-") as tmp:
-        for name, msgs in todo:
-            hf_text = ref.render(msgs, think)
-            pn_text = pinfer_render(pinfer, model, msgs, think, tmp)
+        for name, msgs, eff in todo:
+            hf_text = ref.render(msgs, think, eff)
+            pn_text = pinfer_render(pinfer, model, msgs, think, tmp, eff)
             hf_ids = ref.encode(hf_text)
             pn_ids = pinfer_ids(pinfer, model, pn_text, tmp)
             bad += report(name, ref, hf_text, pn_text, hf_ids, pn_ids)

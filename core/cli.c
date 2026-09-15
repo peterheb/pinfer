@@ -16,6 +16,7 @@
 #include "tokdata.h"
 #include "json.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -139,15 +140,30 @@ static char *read_file(const char *path, size_t *len) {
 
 /* ------------------------------------------------------------ options -- */
 
+/* The six sampling values a .pnf may carry defaults for, and where the one in
+ * use came from. Precedence, weakest first: the built-in defaults below, the
+ * file's gen.* (its gen.think.* when thinking is on and it has them),
+ * PINFER_OPTS, argv. -v prints the answer, because a model that samples at a
+ * temperature nobody chose looks like a bad model. */
+enum { GS_TEMP = 0, GS_TOP_P, GS_TOP_K, GS_MIN_P, GS_PRESENCE, GS_REPEAT, GS_N };
+static const char *const gs_key[GS_N] =
+    { "temperature", "top_p", "top_k", "min_p", "presence", "repeat" };
+/* the first three match PN_GEN_* so pn_gen_default's answer drops straight in */
+enum { SRC_DEFAULT = PN_GEN_DEFAULT, SRC_FILE = PN_GEN_FILE,
+       SRC_FILE_THINK = PN_GEN_FILE_THINK, SRC_ENV, SRC_ARGV };
+
 typedef struct {
     const char *model, *steer, *lora;
     const char *ids, *dump, *nll;     /* logits and ppl */
     const char *file, *msgs;          /* prompt bytes, or a whole conversation */
     const char *system;               /* a system turn ahead of the user's */
+    const char *effort;               /* reasoning_effort, for the one template
+                                       * that reads it */
     int   ctx, n_predict, stats, raw, thinking, warm, dump_prompt, show_top;
-    int   top, all, json, verbose;
+    int   top, all, json, verbose, think_budget;
     float steer_scale;
     pn_sampler_cfg samp;
+    uint8_t src[GS_N];                /* SRC_*; 0 until something sets it */
 } opts;
 
 static opts default_opts(void) {
@@ -189,6 +205,9 @@ static void usage(void) {
 "  --system TEXT  a system turn ahead of the conversation\n"
 "  --raw       feed the prompt verbatim, no chat template\n"
 "  --think     let the model reason first, where the template has a block\n"
+"  --think-budget N  close the reasoning block after N tokens and answer\n"
+"  --reasoning-effort low|medium|high  only \"low\" changes any template today\n"
+"              (Granite 4.2); the others read nothing and ignore it\n"
 "  --show-top K  print the K best alternatives under each generated token\n"
 "  --steer F [--steer-scale K]   a .pnv steering vector\n"
 "  --lora F    a .pna adapter\n"
@@ -202,7 +221,12 @@ static void usage(void) {
 "  --          end of options, so a prompt may start with a dash\n"
 "\n"
 "pinfer ppl also takes --dump-nll FILE, one negative log-likelihood per\n"
-"position, for a paired comparison between two files.\n",
+"position, for a paired comparison between two files.\n"
+"\n"
+"Environment: PINFER_OPTS holds extra command-line words, parsed ahead of the\n"
+"real ones, so the same option on the command line still wins. PINFER_MODEL\n"
+"names the model when the command line does not. A sampling value nobody\n"
+"gives comes from the file's own gen.* defaults; -v says which.\n",
             pn_backend_name, pn_arch_list());
     exit(1);
 }
@@ -212,14 +236,39 @@ static int ends_with(const char *s, const char *suffix) {
     return n >= k && !strcmp(s + n - k, suffix);
 }
 
+/* PINFER_OPTS in front of the real arguments, so that a word on the command
+ * line overrides one in the environment by being parsed later. Splitting on
+ * whitespace is all it does: an option whose value has a space in it belongs
+ * on the command line. */
+static char **argv_with_env(int argc, char **argv, int *n_all, int *n_env) {
+    const char *e = getenv("PINFER_OPTS");
+    char *copy = (e && *e) ? strdup(e) : NULL;
+    int cap = argc + 64, n = 0;
+    char **all = pn_alloc((size_t)cap * sizeof *all);
+    for (char *p = copy; p && *p && n < cap; ) {
+        while (*p == ' ' || *p == '\t' || *p == '\n') p++;
+        if (!*p) break;
+        all[n++] = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n') p++;
+        if (*p) *p++ = 0;
+    }
+    *n_env = n;
+    for (int i = 0; i < argc && n < cap; i++) all[n++] = argv[i];
+    *n_all = n;
+    return all;
+}
+
 /* Shared by every command that loads a model. Returns the first argument it
  * did not consume, which is the prompt if there is one. */
 static const char *parse_opts(int argc, char **argv, opts *o) {
     const char *prompt = NULL, *extra = NULL;
     int bare = 0;                       /* everything after "--" is a word */
-    for (int i = 0; i < argc; i++) {
-        const char *a = argv[i];
-        #define NEXT() (i + 1 < argc ? argv[++i] : (usage(), ""))
+    int n_env = 0, n_all = 0;
+    char **all = argv_with_env(argc, argv, &n_all, &n_env);
+    for (int i = 0; i < n_all; i++) {
+        const char *a = all[i];
+        #define NEXT() (i + 1 < n_all ? all[++i] : (usage(), ""))
+        #define SET(f) (o->src[f] = (uint8_t)(i < n_env ? SRC_ENV : SRC_ARGV))
         /* A prompt may legitimately start with a dash - "-42" is a question
          * about a number, not a flag - so there has to be a way to say so. */
         if (bare) {
@@ -229,16 +278,18 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "-c") || !strcmp(a, "--ctx")) o->ctx = atoi(NEXT());
         else if (!strcmp(a, "-n")) o->n_predict = atoi(NEXT());
         else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) pn_set_nthreads(atoi(NEXT()));
-        else if (!strcmp(a, "--temp")) o->samp.temperature = (float)atof(NEXT());
-        else if (!strcmp(a, "--top-p")) o->samp.top_p = (float)atof(NEXT());
-        else if (!strcmp(a, "--top-k")) o->samp.top_k = atoi(NEXT());
-        else if (!strcmp(a, "--min-p")) o->samp.min_p = (float)atof(NEXT());
-        else if (!strcmp(a, "--repeat")) o->samp.repeat_penalty = (float)atof(NEXT());
-        else if (!strcmp(a, "--presence")) o->samp.presence_penalty = (float)atof(NEXT());
+        else if (!strcmp(a, "--temp")) { o->samp.temperature = (float)atof(NEXT()); SET(GS_TEMP); }
+        else if (!strcmp(a, "--top-p")) { o->samp.top_p = (float)atof(NEXT()); SET(GS_TOP_P); }
+        else if (!strcmp(a, "--top-k")) { o->samp.top_k = atoi(NEXT()); SET(GS_TOP_K); }
+        else if (!strcmp(a, "--min-p")) { o->samp.min_p = (float)atof(NEXT()); SET(GS_MIN_P); }
+        else if (!strcmp(a, "--repeat")) { o->samp.repeat_penalty = (float)atof(NEXT()); SET(GS_REPEAT); }
+        else if (!strcmp(a, "--presence")) { o->samp.presence_penalty = (float)atof(NEXT()); SET(GS_PRESENCE); }
         else if (!strcmp(a, "--seed")) o->samp.seed = strtoull(NEXT(), NULL, 10);
         else if (!strcmp(a, "--system")) o->system = NEXT();
         else if (!strcmp(a, "--raw")) o->raw = 1;
         else if (!strcmp(a, "--think")) o->thinking = 1;
+        else if (!strcmp(a, "--think-budget")) o->think_budget = atoi(NEXT());
+        else if (!strcmp(a, "--reasoning-effort")) o->effort = NEXT();
         else if (!strcmp(a, "--show-top")) o->show_top = atoi(NEXT());
         else if (!strcmp(a, "--steer")) o->steer = NEXT();
         else if (!strcmp(a, "--steer-scale")) o->steer_scale = (float)atof(NEXT());
@@ -267,6 +318,7 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         else if (!prompt) prompt = a;
         else if (!extra) extra = a;
         #undef NEXT
+        #undef SET
     }
     /* A prompt that contains newlines, control tokens or a leading dash is
      * awkward as an argument, so it can arrive as a file instead. */
@@ -276,9 +328,49 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         prompt = read_file(o->file, &len);
     }
     if (extra) pn_die("too many arguments (%s). Quote the prompt?", extra);
+    if (!o->model) o->model = getenv("PINFER_MODEL");
     if (!o->model) o->model = pn_find_model();
-    if (!o->model) pn_die("no model given, and no single .pnf in ./models or ./");
+    if (!o->model) pn_die("no model given, PINFER_MODEL unset, and no single "
+                          ".pnf in ./models or ./");
     return prompt;
+}
+
+static const char *src_of(int s) {
+    switch (s) {
+    case SRC_ARGV:       return "command line";
+    case SRC_ENV:        return "PINFER_OPTS";
+    case SRC_FILE_THINK: return "file, thinking";
+    case SRC_FILE:       return "file";
+    default:             return "default";
+    }
+}
+
+/* Fill the sampling values nobody gave from the file's own gen.* table. Runs
+ * after the model is loaded and before the sampler is built. */
+static void sampling_defaults(opts *o, const pn_model *m) {
+    float v[GS_N] = { o->samp.temperature, o->samp.top_p, (float)o->samp.top_k,
+                      o->samp.min_p, o->samp.presence_penalty, o->samp.repeat_penalty };
+    for (int i = 0; i < GS_N; i++) {
+        if (o->src[i]) continue;                 /* argv or PINFER_OPTS said so */
+        int src;
+        v[i] = pn_gen_default(m, o->thinking, gs_key[i], v[i], &src);
+        o->src[i] = (uint8_t)src;
+    }
+    o->samp.temperature      = v[GS_TEMP];
+    o->samp.top_p            = v[GS_TOP_P];
+    o->samp.top_k            = (int)v[GS_TOP_K];
+    o->samp.min_p            = v[GS_MIN_P];
+    o->samp.presence_penalty = v[GS_PRESENCE];
+    o->samp.repeat_penalty   = v[GS_REPEAT];
+    if (!o->verbose) return;
+    fprintf(stderr, "pinfer: sampling: temperature %g (%s), top_p %g (%s), "
+                    "top_k %d (%s), min_p %g (%s), presence %g (%s), repeat %g (%s)\n",
+            (double)o->samp.temperature, src_of(o->src[GS_TEMP]),
+            (double)o->samp.top_p, src_of(o->src[GS_TOP_P]),
+            o->samp.top_k, src_of(o->src[GS_TOP_K]),
+            (double)o->samp.min_p, src_of(o->src[GS_MIN_P]),
+            (double)o->samp.presence_penalty, src_of(o->src[GS_PRESENCE]),
+            (double)o->samp.repeat_penalty, src_of(o->src[GS_REPEAT]));
 }
 
 static const char *src_name(uint32_t s) {
@@ -336,6 +428,9 @@ typedef struct {
     pn_ctx   *c;
     pn_sampler *s;
     int n_predict, print, stats, show_top;
+    const pn_think_spec *think;   /* NULL when this template has no block */
+    int think_budget;
+    int dim;                      /* a terminal: reasoning dimmed, markers hidden */
 } runner;
 
 static void show_alternatives(runner *r, const float *logits) {
@@ -354,21 +449,44 @@ static void show_alternatives(runner *r, const float *logits) {
 /* Streams generated tokens to stdout. Returns the number generated. */
 static int generate(runner *r, const int32_t *prompt, int n_prompt) {
     pn_gen *g = pn_gen_new(r->c, r->s, r->n_predict, r->show_top > 0);
+    if (r->think) pn_gen_set_think(g, r->think, r->think_budget);
     pn_gen_prompt(g, prompt, n_prompt);
 
     char piece[512];
     wrapper wrp;
     wrap_init(&wrp);
+    int dimmed = 0, skip_ws = 0;
 
     for (;;) {
         int32_t tok[PN_CHUNK];
         int got = pn_gen_step(g, tok, PN_CHUNK);
         for (int i = 0; i < got; i++) {
-            if (r->show_top > 0) show_alternatives(r, pn_gen_logits(g, i));
-            if (r->print && !pn_tok_is_control(r->m->tok, tok[i])) {
-                int len = pn_tok_decode_piece(r->m->tok, tok[i], piece, sizeof piece);
-                wrap_put(&wrp, piece, len);
+            /* the closing text a think budget feeds in has no distribution of
+             * its own, so there are no alternatives to show under it */
+            const float *lgt = pn_gen_logits(g, i);
+            if (r->show_top > 0 && lgt) show_alternatives(r, lgt);
+            if (!r->print || pn_tok_is_control(r->m->tok, tok[i])) continue;
+            int kind = pn_gen_kind(g, i);
+            /* A terminal gets the reasoning dimmed, a blank line where it ends
+             * and no markers at all. A pipe gets exactly the bytes the model
+             * produced, because that is what the tools downstream read. */
+            if (r->dim) {
+                if (kind == PN_TOK_THINK && !dimmed) { fputs("\033[2m", stdout); dimmed = 1; }
+                else if (kind != PN_TOK_THINK && dimmed) {
+                    wrap_done(&wrp);
+                    fputs("\033[0m\n\n", stdout);
+                    wrp.col = 0;
+                    dimmed = 0;
+                    skip_ws = 1;         /* that blank line is ours, not the model's */
+                }
+                if (kind == PN_TOK_MARK) continue;
             }
+            int len = pn_tok_decode_piece(r->m->tok, tok[i], piece, sizeof piece);
+            const char *pp = piece;
+            while (skip_ws && len > 0 && isspace((unsigned char)*pp)) { pp++; len--; }
+            if (len <= 0) continue;
+            skip_ws = 0;
+            wrap_put(&wrp, pp, len);
         }
         if (!got) {
             /* the stop token has its own distribution, and --show-top exists
@@ -380,6 +498,7 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
         if (g_interrupt) break;
     }
     if (r->print) wrap_done(&wrp);
+    if (dimmed) fputs("\033[0m", stdout);      /* the block never closed */
 
     /* Why the answer ended, when it was not the model's own decision. */
     if (g->finish == PN_FINISH_CTX) fprintf(stderr, "\n[context full]\n");
@@ -408,8 +527,13 @@ static int cmd_model(int argc, char **argv, int force_chat) {
     load(&m, &c, &o);
     signal(SIGINT, on_sigint);
 
+    sampling_defaults(&o, &m);
     pn_sampler *s = pn_sampler_new(&o.samp, m.vocab);
-    runner r = { &m, c, s, o.n_predict, 1, o.stats, o.show_top };
+    pn_think_spec th;
+    int has_think = !o.raw && pn_chat_think_spec(m.chat_id, o.thinking, &th);
+    runner r = { &m, c, s, o.n_predict, 1, o.stats, o.show_top,
+                 has_think ? &th : NULL, o.think_budget,
+                 has_think && isatty(STDOUT_FILENO) };
     int max_tok = (int)c->max_ctx + 16;
     int32_t *toks = pn_alloc((size_t)max_tok * sizeof(int32_t));
 
@@ -429,6 +553,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
                 pn_die("%s: expected a JSON array of {\"role\", \"content\"}", o.msgs);
             ch = pn_chat_new(m.chat_id);
             pn_chat_set_thinking(ch, o.thinking);
+            pn_chat_set_effort(ch, o.effort);
             if (o.system) pn_chat_add(ch, "system", o.system);
             for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next)
                 pn_chat_add(ch, pn_json_str(&d, &d.nodes[i], "role", "user"),
@@ -438,6 +563,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
         } else if (!o.raw) {
             ch = pn_chat_new(m.chat_id);
             pn_chat_set_thinking(ch, o.thinking);
+            pn_chat_set_effort(ch, o.effort);
             if (o.system) pn_chat_add(ch, "system", o.system);
             pn_chat_add(ch, "user", prompt);
             text = pn_chat_render(ch, 1);
@@ -459,6 +585,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
          * new text rather than the whole transcript */
         pn_chat *ch = pn_chat_new(m.chat_id);
         pn_chat_set_thinking(ch, o.thinking);
+        pn_chat_set_effort(ch, o.effort);
         char line[65536];
         int first = 1;
         fprintf(stderr, "\nChat with %s. /reset clears, /think toggles reasoning,\n"
@@ -491,6 +618,12 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             const char *rendered = pn_chat_render(ch, 1);
             const char *feed = first ? rendered : pn_chat_render_tail(ch);
             first = 0;
+
+            /* /think toggles mid-conversation, so which block to watch for is
+             * asked again each turn rather than once at startup */
+            has_think = pn_chat_think_spec(m.chat_id, pn_chat_thinking(ch), &th);
+            r.think = has_think ? &th : NULL;
+            r.dim = has_think && isatty(STDOUT_FILENO);
 
             g_interrupt = 0;
             int n = pn_tok_encode(m.tok, feed, -1, toks, max_tok);

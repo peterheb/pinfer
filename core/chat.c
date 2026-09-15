@@ -33,6 +33,7 @@ struct pn_chat {
     char  *buf;
     size_t buf_len, buf_cap;
     int    thinking;
+    char  *effort;             /* reasoning_effort; only granite42 reads it */
 };
 
 pn_chat *pn_chat_new(uint32_t chat_id) {
@@ -44,7 +45,7 @@ pn_chat *pn_chat_new(uint32_t chat_id) {
 void pn_chat_free(pn_chat *c) {
     if (!c) return;
     pn_chat_reset(c);
-    free(c->msgs); free(c->buf); free(c);
+    free(c->msgs); free(c->buf); free(c->effort); free(c);
 }
 
 void pn_chat_reset(pn_chat *c) {
@@ -64,6 +65,17 @@ void pn_chat_add(pn_chat *c, const char *role, const char *content) {
 
 void pn_chat_set_thinking(pn_chat *c, int on) { c->thinking = on; }
 int  pn_chat_thinking(const pn_chat *c) { return c->thinking; }
+
+void pn_chat_set_effort(pn_chat *c, const char *effort) {
+    free(c->effort);
+    c->effort = effort ? strdup(effort) : NULL;
+}
+
+/* Granite 4.2 is the only template that reads it, and only "low" renders
+ * anything; the Jinja's low_effort is exactly reasoning_effort == "low". */
+static int low_effort(const pn_chat *c) {
+    return c->effort && !strcmp(c->effort, "low");
+}
 
 static void app_n(pn_chat *c, const char *s, size_t n) {
     while (c->buf_len + n + 1 > c->buf_cap) {
@@ -475,7 +487,20 @@ static void render_granite42(pn_chat *c, int gen) {
     for (int i = 0; i < c->n; i++) {
         const char *r = c->msgs[i].role, *m = c->msgs[i].content;
         if (i == 0 && !strcmp(r, "system")) continue;    /* lifted out above */
-        if (strcmp(r, "assistant")) { app_turn(c, r, m); continue; }
+        if (strcmp(r, "assistant")) {
+            /* reasoning_effort: "low" is a line the template appends to the
+             * last user turn, not a flag in a header - the model reads it as
+             * part of the question */
+            if (!strcmp(r, "user") && i == last_q && low_effort(c)) {
+                app(c, IM_START "user\n");
+                app(c, m);
+                app(c, "\n\n{reasoning effort: low}");
+                app(c, IM_END "\n");
+            } else {
+                app_turn(c, r, m);
+            }
+            continue;
+        }
         app_granite42_assistant(c, m, i < last_q);
     }
     if (gen) {
@@ -671,6 +696,52 @@ const char *pn_chat_name(uint32_t chat_id) {
     case PN_CHAT_LFM2_THINK:   return "lfm2+think";
     case PN_CHAT_SMOLLM3:      return "smollm3";
     default:                   return "?";
+    }
+}
+
+/* The reasoning block each template writes, for the generation loop to watch.
+ * Every one of them spells the markers <think> and </think>; what differs is
+ * whether the generation prompt has already opened the block (the model then
+ * never writes the opening marker) and what follows the closing one.
+ *
+ * The sentence fed in front of the marker when a budget runs out is Qwen's
+ * own phrasing for a thinking budget, used for every family because none of
+ * the others documents one and it reads as the model's own last line. */
+#define THINK_FORCE \
+    "\n\nConsidering the limited time by the user, I have to give the solution " \
+    "based on the thinking directly now.\n"
+
+int pn_chat_think_spec(uint32_t chat_id, int thinking, pn_think_spec *sp) {
+    memset(sp, 0, sizeof *sp);
+    sp->open = "<think>";
+    sp->close = "</think>";
+    sp->force_pre = THINK_FORCE;
+    sp->force_post = "\n\n";
+    switch (chat_id) {
+    /* LFM2.5-2.6B always reasons: there is no switch in its Jinja, so the
+     * block is open whatever --think says */
+    case PN_CHAT_LFM2_THINK:
+        sp->prompt_opens = 1;
+        return 1;
+    case PN_CHAT_CHATML_THINK:
+    case PN_CHAT_CHATML_THINK_ALL:
+    case PN_CHAT_QWEN35:
+    case PN_CHAT_SPARK:
+        if (!thinking) return 0;
+        sp->prompt_opens = 1;
+        return 1;
+    case PN_CHAT_GRANITE42:
+        if (!thinking) return 0;
+        sp->prompt_opens = 1;
+        sp->force_post = "";      /* its block is <think></think>, no newlines */
+        return 1;
+    /* SmolLM3's generation prompt stops at the role line with thinking on, so
+     * the model writes its own opening marker */
+    case PN_CHAT_SMOLLM3:
+        if (!thinking) return 0;
+        return 1;
+    default:
+        return 0;                 /* no reasoning block in this family */
     }
 }
 
