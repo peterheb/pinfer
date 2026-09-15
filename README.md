@@ -292,6 +292,22 @@ all: nothing in that answer repeats, so nothing is proposed and nothing is
 paid for. `--draft K` moves it, `--draft 0` turns it off, and a request may
 send its own `draft`.
 
+**JSON mode.** `--json`, or `response_format: {"type": "json_object"}` on a
+request, is OpenAI's own definition: any valid JSON value and nothing else.
+It is a byte automaton over JSON with a stack of containers, and a bit per
+(state, token) built once from the vocabulary — 88 states, 0.5 MB and 7 ms
+for SmolLM2's 49k tokens, 2.7 MB and 23 ms for Qwen3.5's 248k — so the mask
+is one walk over the row before each draw, 4.9 µs on a 135M whose decode
+step is 1.5 ms. A token that closes a container and keeps going needs the
+live stack and is re-run, tens per state. `[1}` is refused, a markdown fence
+is refused, and once the top-level value closes only the stop token is left.
+Reasoning is exempt while its block is open: the model thinks in prose and
+answers in JSON. `tests/jsoncheck` draws thirty answers per model at
+temperature 1.0 and parses each with the tree's own `json.c`. What it does
+not do is match a schema: a small model with a one-line system turn gets the
+keys right and this stops it wrapping them in prose, which is the failure
+that actually happens.
+
 **Environment.** `PINFER_MODEL` names the file when none is given.
 `PINFER_OPTS` holds command-line words that go ahead of the real ones, so a
 board can carry `-c 2048 --think-budget 512` in a service file and the
@@ -800,7 +816,8 @@ Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
 - Byte-level BPE only. A SentencePiece/Unigram tokenizer is a second tokenizer
   kind behind the same API and does not exist yet, which keeps Gemma and
   Llama 2 out.
-- No vision, no audio, no tool-calling schemas, no speculative decoding.
+- No vision, no audio, no tool calling, no JSON *schema* (JSON mode is
+  permissive), no draft model (prompt lookup is the speculation here).
 - Conversion needs Python and a machine with the checkpoint on it. That is the
   price of not carrying a GGUF reader and a quantizer in C, and it is why the
   published `.pnf` files matter.
