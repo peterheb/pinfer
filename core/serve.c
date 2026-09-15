@@ -8,7 +8,18 @@
  * endpoints and inside every streaming chunk; /v1/completions also takes
  * `echo` for the prompt's own log-probs and `full_logits` for the whole
  * final-position logit vector. `steer` and `lora` name adapter files to apply
- * for the duration of one request. */
+ * for the duration of one request.
+ *
+ * Serialised does not mean one at a time on the wire. There is one thread and
+ * a poll() loop over the listen socket and up to MAX_CONN clients; a request
+ * is read non-blocking into its own buffer and joins a FIFO when it is whole,
+ * and the loop takes the head of that FIFO and answers it. The loop polls
+ * once per generated token as well, so a client that is still typing its
+ * headers, or one that connects mid-answer, is read while the model works.
+ *
+ * The context is kept across requests. A chat client resends the whole
+ * transcript every time, so the interesting quantity is the longest common
+ * prefix with what the context already holds; see `prefix_prefill`. */
 #define _GNU_SOURCE
 #include "pinfer.h"
 #include "json.h"
@@ -16,12 +27,15 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <math.h>
 #include <time.h>
 #include <unistd.h>
 #include <signal.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -31,11 +45,59 @@
 #define MAX_STOP   8
 #define MAX_TOPLP 20
 
-typedef struct { pn_model *m; pn_ctx *c; int n_predict; } server;
-
-/* ------------------------------------------------------------- buffers -- */
+/* Sixteen clients, a megabyte each at the very most, thirty seconds of
+ * silence before a connection is dropped. A local server's real numbers are
+ * one or two connections and a few kilobytes; these are the point at which
+ * something has gone wrong, not a capacity plan. */
+#define MAX_CONN   16
+#define MAX_REQ    (1u << 20)
+#define IDLE_MS    30000.0
+#define WRITE_S    30
 
 typedef struct { char *p; size_t n, cap; } sbuf;
+
+/* One client socket and the request being read out of it. */
+typedef struct {
+    int    fd;              /* -1: the slot is free */
+    sbuf   in;
+    size_t scan;            /* how far the header search has already looked */
+    size_t body_off;        /* 0 until the blank line has been seen */
+    long   content_len;     /* -1: the request has no body */
+    double last;            /* pn_time_ms of the accept or of the last byte */
+    int    ready;           /* whole, and on the FIFO */
+} conn;
+
+typedef struct {
+    pn_model *m;
+    pn_ctx   *c;
+    int       n_predict;
+    int       reuse;              /* --no-cache turns prefix reuse off */
+
+    /* What the context holds, exactly: the last prompt, then what was
+     * generated from it, then the stop token pn_gen fed through. prev_n is
+     * always c->pos. `snap` is the state at position snap_pos, the last point
+     * inside that prompt a later request could still want to come back to. */
+    int32_t  *prev;
+    int       prev_n, prev_cap;
+    pn_snap  *snap;
+    int       snap_pos, snap_ok;
+    /* An adapter changes the arithmetic of every position, so a request whose
+     * adapter set differs from the one the cache was filled under reuses
+     * nothing. NULL means the request named none. */
+    char     *ad_steer, *ad_lora;
+    float     ad_scale;
+
+    int  ls;
+    conn cn[MAX_CONN];
+    int  fifo[MAX_CONN], fifo_n;
+} server;
+
+/* One poll pass over the listen socket and the clients; defined with the rest
+ * of the connection layer, declared here because generation calls it once per
+ * token. */
+static void pump(server *sv, int timeout_ms);
+
+/* ------------------------------------------------------------- buffers -- */
 
 static void sb_grow(sbuf *b, size_t need) {
     if (b->n + need + 1 <= b->cap) return;
@@ -96,29 +158,43 @@ static void sb_num(sbuf *b, double v) {
 
 /* ---------------------------------------------------------------- http -- */
 
+/* Exactly one response is being written at any moment, so "the write failed"
+ * is one flag rather than a return value threaded through every helper that
+ * emits a fragment of JSON. The generation loop looks at it once per token
+ * and gives up on a client that has gone away. The active socket is blocking
+ * with a 30 s SO_SNDTIMEO, so a client that stops reading sets the flag too
+ * rather than stalling the server behind its receive window. */
+static int wr_fail;
+
 static void send_all(int fd, const char *buf, size_t n) {
     while (n) {
         ssize_t k = write(fd, buf, n);
-        if (k <= 0) return;
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) { wr_fail = 1; return; }
         buf += k; n -= (size_t)k;
     }
 }
 static void send_str(int fd, const char *s) { send_all(fd, s, strlen(s)); }
 
-static void send_body(int fd, const char *status, const char *body, size_t len) {
+/* `extra` is a run of complete header lines, or NULL. */
+static void send_body(int fd, const char *status, const char *extra,
+                      const char *body, size_t len) {
     char hdr[256];
     int n = snprintf(hdr, sizeof hdr,
         "HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
-        "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n", status, len);
+        "Access-Control-Allow-Origin: *\r\n%sConnection: close\r\n\r\n",
+        status, len, extra ? extra : "");
     send_all(fd, hdr, (size_t)n);
     send_all(fd, body, len);
 }
-static void send_json(int fd, const char *status, const char *body) { send_body(fd, status, body, strlen(body)); }
-static void send_error(int fd, const char *status, const char *msg) {
+static void send_json(int fd, const char *status, const char *body) {
+    send_body(fd, status, NULL, body, strlen(body));
+}
+static void send_error(int fd, const char *status, const char *extra, const char *msg) {
     char b[512];
     int n = snprintf(b, sizeof b,
         "{\"error\":{\"message\":\"%s\",\"type\":\"invalid_request_error\"}}", msg);
-    send_body(fd, status, b, (size_t)n);
+    send_body(fd, status, extra, b, (size_t)n);
 }
 
 /* ------------------------------------------------------------- request -- */
@@ -282,6 +358,94 @@ static float *prefill_echo(server *sv, const int32_t *toks, int n, int k, lpacc 
     return logits;
 }
 
+/* ------------------------------------------------------- prefix reuse -- */
+
+/* A chat client resends the whole transcript on every request, and the only
+ * part of it that is new is the last turn. The context already holds the
+ * previous transcript - the prompt, the answer, and the stop token pn_gen fed
+ * back - so the work is to find how much of that is still right and forward
+ * only the rest.
+ *
+ * Four ways of getting to the common prefix p, cheapest first:
+ *
+ *   p == prev_n   the new prompt extends what is there: forward the tail.
+ *   rewind to p   every layer is full attention, so moving `pos` back is the
+ *                 whole of the rewind and nothing has to be copied.
+ *   snapshot      p is at or past where the last snapshot was taken: put the
+ *                 conv carries, delta states and window rings back as they
+ *                 were there and forward from that position.
+ *   reset         the divergence is older than the snapshot: start over.
+ *
+ * The rewind is tried before the snapshot because where it applies it is both
+ * free and never further back.
+ *
+ * `snap_at` is where the caller wants the new snapshot: for a chat prompt,
+ * just before the generation prompt, which is the part of this request the
+ * next one replaces with the answer (`<|im_start|>assistant`, and on Qwen3.5
+ * an empty think block after it). A snapshot taken at the very end of the
+ * prompt could never be restored - one token always has to be forwarded to
+ * produce logits, so p is capped at n-1 - and on a template that puts
+ * anything after the assistant header it would be several tokens too late.
+ * The price is re-forwarding those few positions on a hit.
+ *
+ * Returns how many of the n tokens the context kept; the caller forwarded
+ * n - that. */
+static int prefix_prefill(server *sv, pn_gen *g, const int32_t *toks, int n, int snap_at) {
+    pn_ctx *c = sv->c;
+    if (!sv->reuse) {
+        pn_ctx_reset(c);
+        pn_gen_prompt(g, toks, n);
+        return 0;
+    }
+
+    int p = 0, cap = n - 1;
+    if (sv->prev_n == (int)c->pos)
+        while (p < cap && p < sv->prev_n && sv->prev[p] == toks[p]) p++;
+
+    if (p && p == sv->prev_n)                          /* extends the context */
+        ;
+    else if (p && pn_ctx_rewind(c, (uint32_t)p))                   /* no copy */
+        ;
+    else if (sv->snap_ok && p >= sv->snap_pos) {
+        pn_snap_restore(c, sv->snap);
+        p = sv->snap_pos;
+    } else {
+        pn_ctx_reset(c);
+        p = 0;
+    }
+
+    int s = p > snap_at ? p : snap_at;     /* never behind where we start */
+    if (s > p) pn_gen_prompt(g, toks + p, s - p);
+    pn_snap_take(sv->snap, c);
+    sv->snap_pos = s;
+    sv->snap_ok = 1;
+    pn_gen_prompt(g, toks + s, n - s);
+    return p;
+}
+
+/* The context now holds exactly toks[0..n). */
+static void cache_prompt(server *sv, const int32_t *toks, int n) {
+    memcpy(sv->prev, toks, (size_t)n * sizeof(int32_t));
+    sv->prev_n = n;
+}
+
+/* An adapter set that differs from the one the cache was filled under makes
+ * every cached position wrong, so it is a miss like any other. */
+static void cache_drop(server *sv) { sv->prev_n = 0; sv->snap_ok = 0; }
+
+static int adapters_match(const server *sv, const req *r) {
+    if (!sv->ad_steer != !r->steer || !sv->ad_lora != !r->lora) return 0;
+    if (r->steer && (strcmp(sv->ad_steer, r->steer) || sv->ad_scale != r->steer_scale)) return 0;
+    if (r->lora && strcmp(sv->ad_lora, r->lora)) return 0;
+    return 1;
+}
+static void adapters_record(server *sv, const req *r) {
+    free(sv->ad_steer); free(sv->ad_lora);
+    sv->ad_steer = r->steer ? strdup(r->steer) : NULL;
+    sv->ad_lora  = r->lora  ? strdup(r->lora)  : NULL;
+    sv->ad_scale = r->steer_scale;
+}
+
 /* --------------------------------------------------------- completions -- */
 
 static unsigned long req_no = 0;
@@ -292,7 +456,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     pn_json_doc d;
     if (pn_json_parse(&d, body, 0) < 0 || !pn_json_root(&d) || pn_json_root(&d)->kind != PNJ_OBJ) {
         pn_json_free(&d);
-        send_error(fd, "400 Bad Request", "invalid JSON");
+        send_error(fd, "400 Bad Request", NULL, "invalid JSON");
         return;
     }
     pn_json_node *root = pn_json_root(&d);
@@ -303,10 +467,10 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     if (r.top_lp > MAX_TOPLP) bad = "top_logprobs must be 20 or less";
     if (r.full_logits && (chat_mode || r.stream))
         bad = "full_logits is a non-streaming /v1/completions field";
-    if (bad) { pn_json_free(&d); send_error(fd, "400 Bad Request", bad); return; }
+    if (bad) { pn_json_free(&d); send_error(fd, "400 Bad Request", NULL, bad); return; }
 
-    /* An OpenAI client resends the whole transcript every time, so every
-     * request is a fresh prefill; history is not kept in the KV cache. */
+    /* An OpenAI client resends the whole transcript every time, which is why
+     * the context is kept between requests: see `prefix_prefill`. */
     pn_chat *ch = NULL;
     const char *text;
     if (chat_mode) {
@@ -329,7 +493,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     int n = pn_tok_encode(m->tok, text, m->bos_id, toks, max_in);
     if (n < 1 || n >= max_in) {
         bad = n < 1 ? "empty prompt" : "prompt exceeds context";
-        send_error(fd, "400 Bad Request", bad);
+        send_error(fd, "400 Bad Request", NULL, bad);
         free(toks);
         if (ch) pn_chat_free(ch);
         pn_json_free(&d);
@@ -353,7 +517,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         c->lora = NULL;
         if (steer) pn_steer_free(steer);
         if (lora) pn_lora_free(lora, m);
-        send_error(fd, "400 Bad Request",
+        send_error(fd, "400 Bad Request", NULL,
                    r.steer && !steer ? "steer: cannot load that .pnv"
                                      : "lora: cannot load that .pna");
         free(toks);
@@ -362,15 +526,42 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         return;
     }
 
-    pn_ctx_reset(c);
+    if (!adapters_match(sv, &r)) cache_drop(sv);
+    adapters_record(sv, &r);
+
+    /* Where the snapshot for the next request goes: before the generation
+     * prompt, which this turn's answer replaces. The chat's buffer is one
+     * buffer, so `text` is rendered again after the measurement. */
+    int snap_at = n - 1;
+    if (ch && sv->reuse) {
+        int32_t *head = pn_alloc((size_t)max_in * sizeof(int32_t));
+        int hn = pn_tok_encode(m->tok, pn_chat_render(ch, 0), m->bos_id, head, max_in);
+        free(head);
+        text = pn_chat_render(ch, 1);
+        if (hn > 0 && hn < snap_at) snap_at = hn;
+    }
+    if (snap_at < 0) snap_at = 0;
+
     pn_sampler *s = pn_sampler_new(&r.sc, m->vocab);
     pn_gen *g = pn_gen_new(c, s, r.max_tok, r.want_lp);
     lpacc la = {0};                  /* completions: the parallel-array shape */
     sbuf content = {0};              /* chat: logprobs.content[] */
-    if (!chat_mode && r.echo && r.want_lp)
+    int kept;
+    if (!chat_mode && r.echo && r.want_lp) {
+        /* every prompt position's logits are wanted, so there is nothing to
+         * reuse: this is the perplexity path, not the chat one */
+        pn_ctx_reset(c);
+        double t0 = pn_time_ms();
         pn_gen_prefilled(g, prefill_echo(sv, toks, n, r.top_lp, &la), n);
-    else
-        pn_gen_prompt(g, toks, n);
+        g->ms_prefill = pn_time_ms() - t0;
+        kept = 0;
+        sv->snap_ok = 0;         /* nowhere to come back to, but the tokens
+                                  * are still a prefix the next request may
+                                  * extend or rewind into */
+    } else {
+        kept = prefix_prefill(sv, g, toks, n, snap_at);
+    }
+    cache_prompt(sv, toks, n);
 
     float *full = NULL;
     if (r.full_logits) {
@@ -395,10 +586,18 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     for (;;) {
         int32_t tok[PN_CHUNK];
         int got = pn_gen_step(g, tok, PN_CHUNK);
+        /* every token a step returns has been through the forward pass, and
+         * so is part of what the context holds even if the client goes away
+         * before it is written */
+        for (int j = 0; j < got && sv->prev_n < sv->prev_cap; j++)
+            sv->prev[sv->prev_n++] = tok[j];
         if (!got) {
             /* stop strings are the caller's, so a step only ever finishes on
              * the model's own token, the cap, or the context */
             finish = g->finish == PN_FINISH_STOP ? "stop" : "length";
+            /* the stop token went through the forward pass too */
+            if (g->finish == PN_FINISH_STOP && sv->prev_n < sv->prev_cap)
+                sv->prev[sv->prev_n++] = g->last_tok;
             break;
         }
         for (int j = 0; j < got && !finish; j++) {
@@ -443,13 +642,20 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
             }
             sent = safe;
             if (hit >= 0) { acc.n = (size_t)hit; acc.p[acc.n] = 0; finish = "stop"; }
+            /* One zero-timeout poll over at most seventeen descriptors, against
+             * a token that costs 10-60 ms: a slow client keeps being read and
+             * a new connection keeps being accepted while the model works. */
+            pump(sv, 0);
+            if (wr_fail) finish = "abort";
         }
         if (finish) break;
     }
     int produced = g->n_tokens;
 
     sbuf out = {0};
-    if (r.stream) {
+    if (!strcmp(finish, "abort")) {
+        /* the client is gone; there is nobody to send the closing frame to */
+    } else if (r.stream) {
         sb_printf(&out,
             "data: {\"id\":\"%s\",\"object\":\"%s\",\"created\":%ld,\"model\":\"%s\",\"choices\":"
             "[{\"index\":0,%s,\"logprobs\":null,\"finish_reason\":\"%s\"}],\"usage\":"
@@ -477,8 +683,18 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
             sb_puts(&out, "]");
         }
         sb_puts(&out, "}");
-        send_body(fd, "200 OK", out.p, out.n);
+        send_body(fd, "200 OK", NULL, out.p, out.n);
     }
+
+    fprintf(stderr, "pinfer: %s prefix %d of %d tokens, prefill %d tok in %.0f ms, "
+                    "decode %d tok in %.0f ms, finish %s\n",
+            chat_mode ? "/v1/chat/completions" : "/v1/completions",
+            kept, n, n - kept, g->ms_prefill, produced, g->ms_decode, finish);
+
+    /* The one invariant the reuse rests on: what `prev` says the context holds
+     * is what it holds. Anything that broke it costs a re-prefill, not a wrong
+     * answer. */
+    if (sv->prev_n != (int)c->pos) cache_drop(sv);
 
     if (steer) { pn_ctx_set_steer(c, NULL, 0.0f); pn_steer_free(steer); }
     if (lora) { c->lora = NULL; pn_lora_free(lora, m); }
@@ -491,62 +707,215 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     pn_json_free(&d);
 }
 
-/* ---------------------------------------------------------------- main -- */
 
-/* Reads one request into a growable buffer and dispatches it. */
-static void serve_one(server *sv, int fd) {
-    size_t cap = 1 << 16, len = 0;
-    char *rq = pn_alloc(cap), *body = NULL;
-    long content_len = -1;
-    ssize_t k;
-    while ((k = read(fd, rq + len, cap - len - 1)) > 0) {
-        len += (size_t)k;
-        rq[len] = 0;
-        if (!body) {
-            char *e = strstr(rq, "\r\n\r\n");
-            if (e) {
-                body = e + 4;
-                char *cl = strcasestr(rq, "Content-Length:");
-                if (cl) content_len = strtol(cl + 15, NULL, 10);
+/* --------------------------------------------------------- connections -- */
+
+/* The request line, rather than a strstr over the whole request: a body that
+ * happens to contain the word /health is not a routing decision. */
+static int req_line(const char *rq, size_t n, char *meth, size_t nm,
+                    char *path, size_t np) {
+    size_t i = 0, j = 0;
+    while (i < n && rq[i] != ' ' && rq[i] != '\r' && rq[i] != '\n') {
+        if (j + 1 < nm) meth[j++] = rq[i];
+        i++;
+    }
+    meth[j] = 0;
+    if (i >= n || rq[i] != ' ') return 0;
+    i++;
+    j = 0;
+    /* the query string is not part of any route here */
+    while (i < n && rq[i] != ' ' && rq[i] != '?' && rq[i] != '\r' && rq[i] != '\n') {
+        if (j + 1 < np) path[j++] = rq[i];
+        i++;
+    }
+    path[j] = 0;
+    return j > 0;
+}
+
+/* The value of a header, over the header block only. */
+static long header_long(const char *rq, size_t end, const char *name, long dflt) {
+    size_t L = strlen(name);
+    for (size_t p = 0; p + L < end; p++) {
+        if (p && !(rq[p - 1] == '\n')) continue;
+        if (strncasecmp(rq + p, name, L) || rq[p + L] != ':') continue;
+        return strtol(rq + p + L + 1, NULL, 10);
+    }
+    return dflt;
+}
+
+static void conn_drop(server *sv, int i) {
+    conn *k = &sv->cn[i];
+    if (k->fd < 0) return;
+    close(k->fd);
+    sb_free(&k->in);
+    memset(k, 0, sizeof *k);
+    k->fd = -1;
+    for (int j = 0; j < sv->fifo_n; j++)
+        if (sv->fifo[j] == i) {
+            memmove(sv->fifo + j, sv->fifo + j + 1, (size_t)(sv->fifo_n - j - 1) * sizeof(int));
+            sv->fifo_n--;
+            break;
+        }
+}
+
+/* Headers, then Content-Length bytes of body; a request without one (a GET)
+ * is whole at the blank line. The header search resumes where the last one
+ * left off, minus the three bytes a terminator could straddle. */
+static int req_whole(conn *k) {
+    if (!k->body_off) {
+        size_t from = k->scan > 3 ? k->scan - 3 : 0;
+        for (size_t p = from; p + 4 <= k->in.n; p++)
+            if (!memcmp(k->in.p + p, "\r\n\r\n", 4)) { k->body_off = p + 4; break; }
+        k->scan = k->in.n;
+        if (!k->body_off) return 0;
+        k->content_len = header_long(k->in.p, k->body_off, "Content-Length", -1);
+    }
+    return k->content_len <= 0 || (long)(k->in.n - k->body_off) >= k->content_len;
+}
+
+static void conn_read(server *sv, int i) {
+    conn *k = &sv->cn[i];
+    for (;;) {
+        sb_grow(&k->in, 16384);
+        ssize_t got = read(k->fd, k->in.p + k->in.n, k->in.cap - k->in.n - 1);
+        if (got > 0) {
+            k->in.n += (size_t)got;
+            k->in.p[k->in.n] = 0;
+            k->last = pn_time_ms();
+            if (k->in.n > MAX_REQ) {
+                send_error(k->fd, "413 Payload Too Large", NULL, "request over 1 MB");
+                conn_drop(sv, i);
+                return;
             }
+            continue;
         }
-        /* a GET (or any request without Content-Length) has no body: stop at
-         * the header terminator rather than blocking on a read the client
-         * will never satisfy */
-        if (body && (content_len < 0 || (long)(len - (size_t)(body - rq)) >= content_len)) break;
-        if (len + 1 >= cap) {
-            size_t off = body ? (size_t)(body - rq) : 0;
-            if (!(rq = realloc(rq, cap *= 2))) pn_die("serve: out of memory");
-            if (body) body = rq + off;
+        if (got == 0) {                       /* the peer is done sending */
+            if (!req_whole(k)) { conn_drop(sv, i); return; }
+            break;
         }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        conn_drop(sv, i);
+        return;
+    }
+    if (req_whole(k) && !k->ready) {
+        k->ready = 1;
+        sv->fifo[sv->fifo_n++] = i;
+    }
+}
+
+static void conn_accept(server *sv) {
+    for (;;) {
+        int fd = accept(sv->ls, NULL, NULL), one = 1;
+        if (fd < 0) return;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        fcntl(fd, F_SETFL, O_NONBLOCK);       /* before any write: this can run
+                                               * in the middle of a generation */
+        int i = -1;
+        for (int j = 0; j < MAX_CONN; j++) if (sv->cn[j].fd < 0) { i = j; break; }
+        if (i < 0) {
+            /* Sixteen are already waiting. Saying so is kinder than a
+             * connection that sits in the backlog until something times out. */
+            send_error(fd, "503 Service Unavailable", "Retry-After: 5\r\n",
+                       "too many connections");
+            close(fd);
+            continue;
+        }
+        conn *k = &sv->cn[i];
+        k->fd = fd;
+        k->content_len = -1;
+        k->last = pn_time_ms();
+    }
+}
+
+/* One poll pass: accept what is waiting, read what has arrived, drop what has
+ * gone quiet, and put whatever became whole on the FIFO. Called with a
+ * blocking timeout when the server is idle and with 0 once per generated
+ * token while it is not. */
+static void pump(server *sv, int timeout_ms) {
+    struct pollfd pf[MAX_CONN + 1];
+    int slot[MAX_CONN + 1], nf = 0;
+    /* A 413 or a 503 written to some other client here must not be mistaken
+     * for the active client hanging up: this runs inside that generation. */
+    int saved = wr_fail;
+
+    pf[nf].fd = sv->ls; pf[nf].events = POLLIN; slot[nf] = -1; nf++;
+    for (int i = 0; i < MAX_CONN; i++) {
+        if (sv->cn[i].fd < 0 || sv->cn[i].ready) continue;   /* queued: not read again */
+        pf[nf].fd = sv->cn[i].fd; pf[nf].events = POLLIN; slot[nf] = i; nf++;
+    }
+    if (poll(pf, (nfds_t)nf, timeout_ms) > 0) {
+        for (int j = 1; j < nf; j++)
+            if (pf[j].revents) conn_read(sv, slot[j]);
+        if (pf[0].revents & POLLIN) conn_accept(sv);
     }
 
-    if (!body) { free(rq); return; }
-    if (!strncmp(rq, "OPTIONS", 7)) {
+    double now = pn_time_ms();
+    for (int i = 0; i < MAX_CONN; i++)
+        if (sv->cn[i].fd >= 0 && !sv->cn[i].ready && now - sv->cn[i].last > IDLE_MS)
+            conn_drop(sv, i);                 /* silently: it never asked for anything */
+    wr_fail = saved;
+}
+
+/* ---------------------------------------------------------------- main -- */
+
+static void route(server *sv, int fd, char *rq, size_t body_off) {
+    char meth[16], path[128];
+    if (!req_line(rq, body_off, meth, sizeof meth, path, sizeof path)) {
+        send_error(fd, "400 Bad Request", NULL, "malformed request line");
+        return;
+    }
+    int post = !strcmp(meth, "POST");
+    if (!strcmp(meth, "OPTIONS"))
         send_str(fd, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n"
                      "Access-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: *\r\n"
                      "Content-Length: 0\r\nConnection: close\r\n\r\n");
-    } else if (strstr(rq, "/v1/models")) {
+    else if (post && !strcmp(path, "/v1/chat/completions"))
+        handle_completion(sv, fd, rq + body_off, 1);
+    else if (post && !strcmp(path, "/v1/completions"))
+        handle_completion(sv, fd, rq + body_off, 0);
+    else if (!strcmp(path, "/v1/models")) {
         char b[512];
         snprintf(b, sizeof b, "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\","
                               "\"created\":%ld,\"owned_by\":\"local\"}]}",
                  sv->m->hdr.name, (long)time(NULL));
         send_json(fd, "200 OK", b);
-    } else if (strstr(rq, "/v1/chat/completions")) {
-        handle_completion(sv, fd, body, 1);
-    } else if (strstr(rq, "/v1/completions")) {
-        handle_completion(sv, fd, body, 0);
-    } else if (strstr(rq, "/health")) {
+    } else if (!strcmp(path, "/health"))
         send_json(fd, "200 OK", "{\"status\":\"ok\"}");
-    } else {
-        send_error(fd, "404 Not Found", "unknown endpoint");
-    }
+    else
+        send_error(fd, "404 Not Found", NULL, "unknown endpoint");
+}
+
+/* Take the head of the FIFO out of the connection table and answer it. For
+ * the length of one request that socket is the active client: blocking, with
+ * a send timeout so a client that stops reading cannot hold the model, and
+ * invisible to pump(), which goes on serving everyone else. */
+static void serve_head(server *sv) {
+    int i = sv->fifo[0];
+    memmove(sv->fifo, sv->fifo + 1, (size_t)(--sv->fifo_n) * sizeof(int));
+
+    conn *k = &sv->cn[i];
+    int fd = k->fd;
+    char *rq = k->in.p;
+    size_t body_off = k->body_off;
+    if (k->content_len > 0 && body_off + (size_t)k->content_len < k->in.n)
+        rq[body_off + (size_t)k->content_len] = 0;   /* ignore anything pipelined behind it */
+    memset(k, 0, sizeof *k);
+    k->fd = -1;
+
+    struct timeval tv = { WRITE_S, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~O_NONBLOCK);
+
+    wr_fail = 0;
+    route(sv, fd, rq, body_off);
+    close(fd);
     free(rq);
 }
 
 int pn_serve_main(int argc, char **argv) {
     const char *model_path = NULL, *host = "127.0.0.1";
-    int port = 8000, ctx = 4096, n_predict = -1, warm = 1;
+    int port = 8000, ctx = 4096, n_predict = -1, warm = 1, reuse = 1;
 
     for (int i = 1; i < argc; i++) {    /* argv[0] is the subcommand */
         const char *a = argv[i];
@@ -557,15 +926,18 @@ int pn_serve_main(int argc, char **argv) {
         else if (!strcmp(a, "-n")) n_predict = atoi(NEXT());
         else if (!strcmp(a, "-t")) pn_set_nthreads(atoi(NEXT()));
         else if (!strcmp(a, "--no-warm")) warm = 0;
+        else if (!strcmp(a, "--no-cache")) reuse = 0;
         else if (a[0] != '-' && !model_path) model_path = a;
         #undef NEXT
     }
     if (!model_path) model_path = pn_find_model();
     if (!model_path) {
         fprintf(stderr, "usage: pinfer serve <model.pnf> [-p port] [-c ctx] [-t threads]"
-                        " [-n max] [--no-warm]\n"
+                        " [-n max] [--no-warm] [--no-cache]\n"
                         "\n-n is the default cap on a request without max_tokens; the default\n"
-                        "is -1, meaning whatever is left of the context.\n");
+                        "is -1, meaning whatever is left of the context.\n"
+                        "--no-cache prefills every request from zero instead of reusing the\n"
+                        "prefix the context already holds.\n");
         return 1;
     }
 
@@ -577,28 +949,37 @@ int pn_serve_main(int argc, char **argv) {
     /* a server should never make its first request pay for the disk read */
     double mbs = warm ? pn_model_prefault(&m) : 0.0;
     pn_ctx *c = pn_ctx_new(&m, (uint32_t)ctx);
-    server sv = { &m, c, n_predict };
 
-    int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    server sv;
+    memset(&sv, 0, sizeof sv);
+    sv.m = &m; sv.c = c; sv.n_predict = n_predict; sv.reuse = reuse;
+    sv.prev_cap = (int)c->max_ctx + 8;
+    sv.prev = pn_alloc((size_t)sv.prev_cap * sizeof(int32_t));
+    /* full, because a divergence inside a long answer is exactly the case a
+     * light snapshot cannot rewind; it is taken once per request */
+    sv.snap = pn_snap_new(c, 1);
+    for (int i = 0; i < MAX_CONN; i++) sv.cn[i].fd = -1;
+
+    int one = 1;
+    sv.ls = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(sv.ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)port);
     sa.sin_addr.s_addr = inet_addr(host);
-    if (bind(ls, (struct sockaddr *)&sa, sizeof sa) < 0) pn_die("bind: %s", strerror(errno));
-    if (listen(ls, 16) < 0) pn_die("listen: %s", strerror(errno));
+    if (bind(sv.ls, (struct sockaddr *)&sa, sizeof sa) < 0) pn_die("bind: %s", strerror(errno));
+    if (listen(sv.ls, MAX_CONN) < 0) pn_die("listen: %s", strerror(errno));
+    fcntl(sv.ls, F_SETFL, O_NONBLOCK);
 
     char w[32] = "cold";
     if (warm) snprintf(w, sizeof w, "warm at %.0f MB/s", mbs);
-    fprintf(stderr, "pinfer: %s on http://%s:%d — %s, %d threads, ctx %u, %s\n",
-            m.hdr.name, host, port, pn_backend_name, pn_nthreads(), c->max_ctx, w);
+    fprintf(stderr, "pinfer: %s on http://%s:%d — %s, %d threads, ctx %u tokens, %s, %s\n",
+            m.hdr.name, host, port, pn_backend_name, pn_nthreads(), c->max_ctx,
+            reuse ? "kept across requests" : "reset every request", w);
 
     for (;;) {
-        int fd = accept(ls, NULL, NULL);
-        if (fd < 0) continue;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-        serve_one(&sv, fd);
-        close(fd);
+        if (sv.fifo_n) serve_head(&sv);
+        else pump(&sv, 1000);
     }
 }

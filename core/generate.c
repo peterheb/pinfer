@@ -84,6 +84,7 @@ int pn_gen_step(pn_gen *g, int32_t *out, int max_out) {
     }
     int32_t tok = pn_sample(g->samp, g->logits);
     pn_sampler_accept(g->samp, tok);
+    g->last_tok = tok;
     /* The stop token goes through the forward pass before anyone is told the
      * generation is over, so the cache really does hold the whole transcript
      * and the next turn of a chat prefills only its own text. */

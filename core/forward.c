@@ -154,6 +154,23 @@ void pn_ctx_reset(pn_ctx *c) {
     }
 }
 
+/* Every layer full attention? Then `pos` is the whole of the context's state:
+ * slot p of a full-size ring belongs to token p until the context is reset,
+ * and there is no conv carry, no delta state and no window ring to unwind.
+ * Anything else has to go through a snapshot. */
+static int full_attention_only(const pn_model *m) {
+    for (uint32_t l = 0; l < m->n_layers; l++)
+        if (m->geom[l].kind != PN_LAYER_ATTN || m->geom[l].window) return 0;
+    return 1;
+}
+
+int pn_ctx_rewind(pn_ctx *c, uint32_t pos) {
+    if (pos > c->pos || !full_attention_only(c->m)) return 0;
+    c->pos = pos;
+    pn_act_drop(c);   /* the int8 copy describes an activation from the future */
+    return 1;
+}
+
 void pn_ctx_free(pn_ctx *c) {
     if (!c) return;
     pn_pool_stop();

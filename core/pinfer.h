@@ -181,6 +181,11 @@ static inline void pn_act_drop(pn_ctx *c) { c->xq_src = NULL; }
 pn_ctx  *pn_ctx_new(pn_model *m, uint32_t max_ctx);
 void     pn_ctx_free(pn_ctx *c);
 void     pn_ctx_reset(pn_ctx *c);
+/* Rewind to an earlier position without a snapshot, the cheapest form of
+ * reuse there is. Only sound when every layer is full attention, where `pos`
+ * is the whole of the state; returns 0 for a model with a conv, a linear or a
+ * window layer, which needs a pn_snap instead. */
+int      pn_ctx_rewind(pn_ctx *c, uint32_t pos);
 
 /* ---------------------------------------------------------- snapshot -- */
 
@@ -343,6 +348,10 @@ typedef struct pn_gen {
     int      max_tokens;      /* -1: until the model stops or the context fills */
     int      finish;          /* PN_FINISH_* */
     int      n_tokens;        /* produced so far; a stop token is not one */
+    int32_t  last_tok;        /* the last token fed back, stop token included:
+                               * a caller that keeps a copy of what the context
+                               * holds needs the one token a step does not
+                               * return (core/serve.c's prefix reuse) */
     int      n_prompt;
     double   ms_prefill, ms_decode;
 
