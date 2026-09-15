@@ -65,8 +65,8 @@ is and copy the one file across.
 A file is named for the model and nothing else, because the quantization was
 chosen when it was built (see [the quantization decision](#the-quantization-decision))
 and there is one file per model to choose from. What is inside — weight type,
-where the numbers came from, licence and credit once the files carry them — is
-`pinfer info`'s business, or `-v` on any command.
+where the numbers came from, licence, source repo and the sampling defaults
+its authors ask for — is `pinfer info`'s business, or `-v` on any command.
 
 If there is exactly one `.pnf` in `./models` you can leave it out, and
 `make remote HOST=pi MODEL=models/x.pnf` rsyncs the tree to a board, builds it
@@ -221,6 +221,54 @@ quarter.
 **The first run is slow and that is the card, not the model:** 800 MB off a
 90 MB/s SD card is nine seconds, so the weights are read up front and the rate
 printed rather than faulted in under the first token. `--no-warm` skips it.
+
+## Talking to it
+
+**The chat loop and the server keep the transcript.** A turn prefills only its
+own text: the KV cache, the recurrent state of an LFM2 or Qwen3.5 layer and
+the ring of a Spark window layer all stay where the last token left them. An
+OpenAI client resends the whole conversation on every request, so the server
+keeps the token ids the context holds and a snapshot taken just before the
+generation prompt, and matches the new request against them. The third turn
+of a three-turn chat on SmolLM2-360M logs `prefix 56 of 73 tokens, prefill 17`
+— the last user turn and nothing else. A request that edits an earlier turn
+rewinds a full-attention model to the common prefix for free, restores the
+snapshot on a model with recurrent state, and re-prefills from zero only when
+the edit is older than the snapshot. Taking the snapshot on Qwen3.5-0.8B,
+whose 18 delta-rule states are 18.9 MB, costs 0.5 ms. Greedy answers are the
+same as with `--no-cache`.
+
+**Connections.** One thread and `poll()`: up to 16 clients, 1 MB per request,
+a 30 s idle timeout, a `503` with `Retry-After` for the seventeenth, and one
+zero-timeout poll per generated token, so a client that slow-walks a header
+holds a socket and a buffer and delays nobody. One generation runs at a time;
+the rest queue. A client that hangs up mid-stream aborts its own generation
+and the next request logs a sane prefix.
+
+**Sampling defaults come from the file, not from this engine.** The vendors
+disagree by an order of magnitude — LFM2.5 asks for temperature 0.1, Granite
+4.2 and Spark for 1.0, Qwen3.5 for a presence penalty of 2.0 in one mode and
+1.5 in the other — and a fixed 0.7 is wrong for all of them. The converter
+writes what the model card and `generation_config.json` ask for as `gen.*`
+params, with a `gen.think.*` set where the card gives one, and the engine
+reads them: file, then `PINFER_OPTS`, then the command line, and `-v` says
+which applied to each value. The server uses the file's values for any field
+a request leaves out. `pinfer-tools retag` rewrites the tables of an existing
+file at disk speed with the payload and its digest untouched, which is how
+the 22 files here got theirs without a reconversion.
+
+**Reasoning has a budget.** `--think-budget N` (`think_budget` on a request)
+closes the block for the model after N reasoning tokens with the phrasing
+Qwen documents for it, and the answer follows. On a terminal the reasoning is
+dimmed; on the API it arrives as `reasoning_content` beside `content`, the
+convention the OpenAI-compatible reasoning servers share. Granite 4.2 is the
+one template here with a reasoning level, and `reasoning_effort: "low"` maps
+to it; the others ignore the field.
+
+**Environment.** `PINFER_MODEL` names the file when none is given.
+`PINFER_OPTS` holds command-line words that go ahead of the real ones, so a
+board can carry `-c 2048 --think-budget 512` in a service file and the
+command line still wins.
 
 ## How it is fast
 
@@ -716,8 +764,9 @@ Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
 
 ## Limits
 
-- One request at a time. `serve` is a personal API, not a serving stack: no
-  batching, no paged attention, no continuous batching.
+- One generation at a time. `serve` takes 16 connections and queues them; it
+  is a personal API, not a serving stack: no batching, no paged attention, no
+  continuous batching.
 - Two quantized weight types, `q4_1` and `q8_0`, for the reasons
   [above](#could-narrower-weights-be-faster); `bf16` is reserved and not
   implemented.
