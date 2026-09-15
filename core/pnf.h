@@ -7,6 +7,7 @@
  *   [pn_param  * n_params]               key/value table (u32, i32, f32)
  *   [pn_tensor_desc * n_tensors]         canonical names, types, shapes
  *   [tokenizer blob]                     see tokdata.h
+ *   [metadata]                           key\0value\0 pairs, UTF-8; may be empty
  *   ... pad to 64 ...
  *   [tensor data, each 64-byte aligned]
  *
@@ -100,7 +101,13 @@ typedef struct {
     uint32_t weight_type;               /* PN_* used for the big matrices */
     uint32_t quant_source;              /* PN_SRC_* */
     uint8_t  digest[32];                /* SHA-256 of the tensor payload; adapters check it */
-    uint8_t  _pad[256 - 4 - 4 - 32 - 64 - 8 - 40 - 8 - 32];
+    /* Free-form metadata: licence, credit, source repo, whatever a family
+     * needs said about a file. A table of NUL-terminated key, value pairs;
+     * neither the engine nor the arithmetic reads it. Both fields are zero in
+     * a file written before it existed, which is the same as an empty table,
+     * so the version did not move. */
+    uint64_t meta_off, meta_size;
+    uint8_t  _pad[256 - 4 - 4 - 32 - 64 - 8 - 40 - 8 - 32 - 16];
 } pn_header;
 
 enum { PN_PARAM_U32 = 0, PN_PARAM_I32 = 1, PN_PARAM_F32 = 2 };

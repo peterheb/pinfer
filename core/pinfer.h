@@ -98,6 +98,12 @@ typedef struct pn_model {
     uint32_t pretok_id, chat_id;
 } pn_model;
 
+/* The metadata table. `pn_model_meta` returns the value for a key or NULL;
+ * `pn_model_meta_at` walks it (returns 0 past the end). Values are NUL-
+ * terminated UTF-8 inside the mapping. */
+const char *pn_model_meta(const pn_model *m, const char *key);
+int pn_model_meta_at(const pn_model *m, uint32_t i, const char **key, const char **value);
+
 /* Load, prefault, free. Load dies with a message naming the make flag when
  * the file's arch is not compiled in. */
 void   pn_model_load(pn_model *m, const char *path);

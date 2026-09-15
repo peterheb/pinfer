@@ -113,6 +113,8 @@ void pn_model_load(pn_model *m, const char *path) {
         pn_die("%s: format version %u, this build reads %u "
                "(rerun `pinfer-tools convert`)", path, m->hdr.version, PN_VERSION);
 
+    if (m->hdr.meta_size && m->hdr.meta_off + m->hdr.meta_size > m->map_size)
+        pn_die("%s: metadata table runs past the end of the file", path);
     m->params = (const pn_param *)((const char *)m->map + m->hdr.params_off);
     m->descs  = (const pn_tensor_desc *)((const char *)m->map + m->hdr.tensors_off);
 
@@ -151,6 +153,29 @@ void pn_model_load(pn_model *m, const char *path) {
     /* Advise the kernel we will stream the weights; the page cache holds the
      * whole model after the first pass. */
     madvise(m->map, m->map_size, MADV_WILLNEED);
+}
+
+/* ------------------------------------------------------------ metadata -- */
+
+int pn_model_meta_at(const pn_model *m, uint32_t i, const char **key, const char **value) {
+    const char *p = (const char *)m->map + m->hdr.meta_off, *end = p + m->hdr.meta_size;
+    if (!m->hdr.meta_size) return 0;
+    for (uint32_t n = 0; p < end; n++) {
+        const char *k = p, *kz = memchr(k, 0, (size_t)(end - k));
+        if (!kz) return 0;
+        const char *v = kz + 1, *vz = v < end ? memchr(v, 0, (size_t)(end - v)) : NULL;
+        if (!vz) return 0;
+        if (n == i) { *key = k; *value = v; return 1; }
+        p = vz + 1;
+    }
+    return 0;
+}
+
+const char *pn_model_meta(const pn_model *m, const char *key) {
+    const char *k, *v;
+    for (uint32_t i = 0; pn_model_meta_at(m, i, &k, &v); i++)
+        if (!strcmp(k, key)) return v;
+    return NULL;
 }
 
 void pn_model_free(pn_model *m) {

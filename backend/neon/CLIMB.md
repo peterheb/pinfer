@@ -116,7 +116,7 @@ to get 16% more MACs per second. Do not reopen this without a board whose
 ## The log
 
 Baseline: `-march=armv8-a`, `pn_k_gemv_threads` = all cores, on the Pi 400.
-prefill/decode columns are SmolLM2 / LFM2.5-qad / MiniCPM5, medians of three.
+prefill/decode columns are SmolLM2 / LFM2.5-350M / MiniCPM5, medians of three.
 
 | # | hypothesis | prefill | decode | kept |
 |---|---|---|---|---|
@@ -176,7 +176,7 @@ taking cores away from that costs more than the memory system gives back.
 
 Decode tok/s, medians of three (the `1` row is a single run):
 
-| `PN_GEMV_THREADS` | SmolLM2 (Pi 400) | LFM2.5-qad (Pi 400) | MiniCPM5 (Pi 400) | LFM2.5-230M (Pi 3) |
+| `PN_GEMV_THREADS` | SmolLM2 (Pi 400) | LFM2.5-350M (Pi 400) | MiniCPM5 (Pi 400) | LFM2.5-230M (Pi 3) |
 |---|---|---|---|---|
 | 1 | 8.1 | 9.2 | 3.8 | 6.3 |
 | 2 | **10.7** | 11.9 | 4.4 | 10.3 |
@@ -184,7 +184,7 @@ Decode tok/s, medians of three (the `1` row is a single run):
 | 4 | 10.4 | **12.1** | 4.4 | 10.4 |
 
 Two, three and four are within 3% of each other everywhere and the winner is
-not consistent — two on SmolLM2, four on LFM2.5-qad, three on the Pi 3, a tie
+not consistent — two on SmolLM2, four on LFM2.5-350M, three on the Pi 3, a tie
 on MiniCPM5. One is the only answer that is clearly wrong, on both boards. So
 the default stays `n_pool`, now because it was measured rather than guessed,
 and `PN_GEMV_THREADS` is there for the board that disagrees.
@@ -198,7 +198,7 @@ the backend cannot portably read would be a guess dressed up as a measurement.
 ## Correctness
 
 * `tests/kcheck` on both boards: 0 failures, including with
-  `models/minicpm5-1b.pnf` and `models/lfm2.5-350m-qad.pnf` on the command
+  `models/minicpm5-1b.pnf` and `models/lfm2.5-350m.pnf` on the command
   line so that real weight rows are used.
 * The int8 gemm is checked over **every** `(r0, r1)` pair for rows up to 16 and
   widths up to 3840, so the 1-, 2- or 3-row tail that a vocab which is not a
@@ -212,7 +212,7 @@ the backend cannot portably read would be a guess dressed up as a measurement.
 
 ### Agreement with `ref`, on the Pi 400
 
-`./pinfer logits models/lfm2.5-350m-qad.pnf --ids 0,130072,8448,220`, which is
+`./pinfer logits models/lfm2.5-350m.pnf --ids 0,130072,8448,220`, which is
 the file whose 64402-row `lm_head` runs through the ragged tail path:
 
 | | top logit |
@@ -249,7 +249,8 @@ and the model goes on producing plausible-looking numbers. This backend
 produces NaN instead, and the whole logit vector goes NaN.
 
 That difference is kept, because it found a real bug: on
-`models/lfm2.5-350m.pnf` (the plain one, not `-qad`), **`pn_shortconv` returns
+the Q4_K_M repack of LFM2.5-350M (now `models/experiments/lfm2.5-350m-q4km.pnf`;
+the shipped `models/lfm2.5-350m.pnf` is the QAD file), **`pn_shortconv` returns
 a row of 1024 NaNs** for the first conv layer, at the second matmul of the
 forward pass.
 
@@ -262,7 +263,7 @@ Both lines come from a build with *every* kernel replaced by a scalar one, so
 it is not this backend's arithmetic: `ref` sees the same all-NaN row and
 quantises it to zeros, which is why `ref` prints a sensible top token for that
 file while its conv layers contribute nothing. `llama`-arch files are
-unaffected, `-qad` is unaffected, and `tests/kcheck`'s `check_shortconv`
+unaffected, the QAD file is unaffected, and `tests/kcheck`'s `check_shortconv`
 passes, so it is in how the arch feeds the op rather than in the tap
 arithmetic.
 

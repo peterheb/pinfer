@@ -135,14 +135,14 @@ typedef struct {
     const char *ids, *dump, *nll;     /* logits and ppl */
     const char *file, *msgs;          /* prompt bytes, or a whole conversation */
     int   ctx, n_predict, stats, raw, thinking, warm, dump_prompt, show_top;
-    int   top, all, json;
+    int   top, all, json, verbose;
     float steer_scale;
     pn_sampler_cfg samp;
 } opts;
 
 static opts default_opts(void) {
     opts o = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-               8192, 512, 1, 0, 0, 1, 0, 0, 10, 0, 0, 1.0f,
+               8192, 512, 1, 0, 0, 1, 0, 0, 10, 0, 0, 0, 1.0f,
                { 0.7f, 0.95f, 0, 1.05f, 256, 0 } };
     return o;
 }
@@ -180,6 +180,7 @@ static void usage(void) {
 "              OpenAI-style JSON array of {\"role\", \"content\"} objects\n"
 "  --dump-prompt  print the rendered template and exit, plus one newline\n"
 "  --no-stats  hide the timings printed after each answer\n"
+"  -v          say what was loaded: arch, backend, weight type and source\n"
 "  --no-warm   skip reading the weights into page cache first\n"
 "  --          end of options, so a prompt may start with a dash\n"
 "\n"
@@ -229,6 +230,7 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "--no-stats")) o->stats = 0;
         else if (!strcmp(a, "--stats")) o->stats = 1;
         else if (!strcmp(a, "--no-warm")) o->warm = 0;
+        else if (!strcmp(a, "-v") || !strcmp(a, "--verbose")) o->verbose = 1;
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) usage();
         else if (a[0] == '-') { fprintf(stderr, "pinfer: unknown option %s\n", a); usage(); }
         /* the first bare word is the model if it names a file, otherwise it is
@@ -283,9 +285,20 @@ static void load(pn_model *m, pn_ctx **c, const opts *o) {
         (*c)->lora = pn_lora_load(o->lora, m);
         if (!(*c)->lora) exit(1);
     }
-    fprintf(stderr, "pinfer: %s (%s, %s) ready in %.1f s (%d threads, ctx %u)\n",
-            m->hdr.name, m->arch->name, pn_backend_name,
-            (pn_time_ms() - t0) / 1000.0, pn_nthreads(), (*c)->max_ctx);
+    /* One file is one model here - the quantization was chosen for the user
+     * when the file was built - so the file's own name is the line, and what
+     * is inside it is a -v away. */
+    const char *base = strrchr(o->model, '/');
+    fprintf(stderr, "pinfer: %s ready in %.1f s\n", base ? base + 1 : o->model,
+            (pn_time_ms() - t0) / 1000.0);
+    if (o->verbose) {
+        fprintf(stderr, "pinfer: %s; %s arch on %s, %d threads, ctx %u; %s weights, %s\n",
+                m->hdr.name, m->arch->name, pn_backend_name, pn_nthreads(), (*c)->max_ctx,
+                pn_type_name(m->hdr.weight_type), src_name(m->hdr.quant_source));
+        const char *k, *v;
+        for (uint32_t i = 0; pn_model_meta_at(m, i, &k, &v); i++)
+            fprintf(stderr, "pinfer: %s: %s\n", k, v);
+    }
 }
 
 static int is_eos(const pn_model *m, int32_t tok) {
@@ -784,6 +797,15 @@ static int cmd_info(int argc, char **argv) {
     for (int i = 0; i < 32; i++) printf("%02x", m.hdr.digest[i]);
     printf("\n");
     printf("kv / token : %.1f KB at this geometry\n", pn_kv_bytes_per_token(&m) / 1024.0);
+
+    {
+        const char *k, *v;
+        uint32_t n = 0;
+        for (; pn_model_meta_at(&m, n, &k, &v); n++) {
+            if (n == 0) printf("\nmetadata\n");
+            printf("  %-24s %s\n", k, v);
+        }
+    }
 
     printf("\nparams (%u)\n", m.hdr.n_params);
     for (uint32_t i = 0; i < m.hdr.n_params; i++) {

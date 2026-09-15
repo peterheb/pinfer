@@ -332,8 +332,8 @@ drift; medians of five pairs for the 0.8B and three for the rest.
 | qwen3.5-2b | after | **68.7** (+1.5%) | 7.9 |
 | minicpm5-1b | before | 132.7 | 17.0 |
 | minicpm5-1b | after | 134.0 | 16.9 |
-| lfm2.5-1.2b-qad | before | 94.9 | 14.8 |
-| lfm2.5-1.2b-qad | after | 96.5 | 14.6 |
+| lfm2.5-1.2b | before | 94.9 | 14.8 |
+| lfm2.5-1.2b | after | 96.5 | 14.6 |
 
 Decode's end-to-end spread on this board is 16.8-17.6 tok/s for one build, so
 the 0.8B's decode gain is under the noise floor of that number and is only

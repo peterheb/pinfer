@@ -91,6 +91,11 @@ def run(path, digests=False):
     print("  payload sha   %s" % p.digest.hex())
     print("  data offset   %d" % p.data_off)
     print()
+    if p.meta:
+        print("  metadata (%d)" % len(p.meta))
+        for k, v in p.meta.items():
+            print("    %-20s %s" % (k, v))
+        print()
     print("  params (%d)" % len(p.params))
     for k in p.param_order:
         v = p.params[k]

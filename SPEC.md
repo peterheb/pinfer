@@ -244,6 +244,8 @@ backend; the layout is chosen for 16-byte loads on all of them.
 [pn_tensor * n_tensors] {name[64], type, n_dims, dims[4], offset, nbytes}
 [tokenizer blob]       sTOK (pi5cpm5/src/tokdata.h) + pretokenizer flavour id
                        + chat template id + stop token list (up to 4)
+[metadata]             key\0value\0 pairs, UTF-8, located by meta_off/meta_size
+                       in the header; zero in older files means an empty table
 ... pad to 64 ...
 [tensor data, each 64-byte aligned]
 ```

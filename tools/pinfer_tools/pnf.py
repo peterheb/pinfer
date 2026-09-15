@@ -27,7 +27,7 @@ PARAM_U32, PARAM_I32, PARAM_F32 = 0, 1, 2
 QK = 32
 
 # pn_header: 256 bytes, every field little-endian, no implicit padding.
-HEADER_FMT = "<II32s64sIIQQQQQII32s64s"
+HEADER_FMT = "<II32s64sIIQQQQQII32sQQ48s"   # ..., digest, meta_off, meta_size, pad
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
 PARAM_FMT = "<32sI4s"       # key, kind, raw 4-byte union
 PARAM_SIZE = struct.calcsize(PARAM_FMT)
@@ -112,10 +112,34 @@ class TensorDesc:
                            d[0], d[1], d[2], d[3], self.offset, self.nbytes)
 
 
+def meta_blob(meta):
+    """The metadata table: key\\0value\\0 pairs, UTF-8, in the order given.
+    Keys and values may not contain NUL. An empty table is zero bytes, and a
+    file without one reads back as {}."""
+    out = bytearray()
+    for k, v in (meta or {}).items():
+        k, v = str(k), str(v)
+        if "\0" in k or "\0" in v:
+            raise SystemExit("metadata %r: NUL is the separator" % k)
+        out += k.encode("utf-8") + b"\0" + v.encode("utf-8") + b"\0"
+    return bytes(out)
+
+
+def read_meta(blob):
+    parts = blob.split(b"\0")
+    if len(parts) % 2 != 1 or parts[-1] != b"":
+        raise SystemExit("metadata table is not key\\0value\\0 pairs")
+    return {parts[i].decode("utf-8"): parts[i + 1].decode("utf-8")
+            for i in range(0, len(parts) - 1, 2)}
+
+
 def write_pnf(path, arch, name, params, tensors, tok_blob,
-              weight_type=Q4_1, quant_source=SRC_BF16, progress=None):
+              weight_type=Q4_1, quant_source=SRC_BF16, progress=None, meta=None):
     """Write a .pnf. `tensors` is a list of (TensorDesc, produce) where produce()
-    returns the tensor's bytes in the row layout.
+    returns the tensor's bytes in the row layout. `meta` is a str->str dict
+    written after the tokenizer; None or {} writes nothing and the header
+    fields stay zero, which is byte-for-byte the file this writer made before
+    the table existed.
 
     The file is written once, front to back, in the order the caller gave: the
     same input therefore produces byte-identical output, which is what lets a
@@ -129,6 +153,9 @@ def write_pnf(path, arch, name, params, tensors, tok_blob,
     tensors_off = HEADER_SIZE + len(params) * PARAM_SIZE
     tok_off, tok_size = off, len(tok_blob)
     off += tok_size
+    mblob = meta_blob(meta)
+    meta_off, meta_size = (off, len(mblob)) if mblob else (0, 0)
+    off += len(mblob)
     data_off = (off + ALIGN - 1) & ~(ALIGN - 1)
 
     cursor = 0
@@ -146,7 +173,8 @@ def write_pnf(path, arch, name, params, tensors, tok_blob,
         for d in descs:
             f.write(d.pack())
         f.write(tok_blob)
-        f.write(b"\0" * (data_off - (tok_off + tok_size)))
+        f.write(mblob)
+        f.write(b"\0" * (data_off - (tok_off + tok_size + len(mblob))))
         for i, (d, produce) in enumerate(tensors):
             buf = produce()
             if len(buf) != d.nbytes:
@@ -162,7 +190,7 @@ def write_pnf(path, arch, name, params, tensors, tok_blob,
         hdr = struct.pack(HEADER_FMT, MAGIC, VERSION, arch.encode()[:31], name.encode()[:63],
                           len(params), len(descs), params_off, tensors_off,
                           tok_off, tok_size, data_off, weight_type, quant_source,
-                          sha.digest(), b"")
+                          sha.digest(), meta_off, meta_size, b"")
         f.seek(0)
         f.write(hdr)
     os.replace(tmp, path)
@@ -178,7 +206,8 @@ class Pnf:
         self.map = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
         (magic, self.version, arch, name, n_params, n_tensors, self.params_off,
          self.tensors_off, self.tok_off, self.tok_size, self.data_off,
-         self.weight_type, self.quant_source, self.digest, _) = \
+         self.weight_type, self.quant_source, self.digest,
+         self.meta_off, self.meta_size, _) = \
             struct.unpack(HEADER_FMT, self.map[:HEADER_SIZE])
         if magic != MAGIC:
             raise SystemExit("%s: not a .pnf file" % path)
@@ -186,6 +215,8 @@ class Pnf:
             raise SystemExit("%s: format version %d, this build of pinfer-tools writes %d "
                              "— rerun pinfer-tools convert" % (path, self.version, VERSION))
         self.arch, self.name = _cstr(arch), _cstr(name)
+        self.meta = read_meta(bytes(self.map[self.meta_off:self.meta_off + self.meta_size])) \
+            if self.meta_size else {}
         self.params = {}
         self.param_order = []
         for i in range(n_params):

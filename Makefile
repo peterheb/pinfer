@@ -170,12 +170,12 @@ CHECK_MODELS := \
   minicpm5-1b.pnf:MiniCPM5-1B:--think \
   spark-1.7b.pnf:Spark-X2.5-1.7B:--think \
   smollm2-360m.pnf:SmolLM2-360M-Instruct: \
-  lfm2.5-350m-qad.pnf:LFM2.5-350M: \
+  lfm2.5-350m.pnf:LFM2.5-350M: \
   qwen3.5-0.8b.pnf:Qwen3.5-0.8B:--think \
   granite-4.0-1b.pnf:granite-4.0-1b: \
   granite-4.2-3b.pnf:granite-4.2-3b:--think \
   minicpm5-2b.pnf:MiniCPM5-2B:--think \
-  lfm2.5-2.6b-qad.pnf:LFM2.5-2.6B: \
+  lfm2.5-2.6b.pnf:LFM2.5-2.6B: \
   llama-3.2-1b.pnf:Llama-3.2-1B-Instruct: \
   smollm3-3b.pnf:SmolLM3-3B:--think
 

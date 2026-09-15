@@ -16,7 +16,7 @@ person.
 | RAM | 30 GB visible to WSL2, DDR5 |
 | OS | WSL2, Linux 6.18.33.2-microsoft-standard-WSL2 |
 | compiler | gcc 15.2.0, `-O3 -flto=auto -finline-limit=3000 -mavx2 -mfma -mf16c` |
-| models | `minicpm5-1b.pnf`, `lfm2.5-1.2b-qad.pnf`, `lfm2.5-350m-qad.pnf`, `spark-1.7b.pnf` |
+| models | `minicpm5-1b.pnf`, `lfm2.5-1.2b.pnf`, `lfm2.5-350m.pnf`, `spark-1.7b.pnf` |
 
 `tests/climb.sh` is the ssh form of the loop; this backend is built and
 measured on the machine it targets, so the same steps were run locally —
@@ -262,7 +262,7 @@ and `/proc/pressure/io` should be flat before a run.
 
 * `make BACKEND=avx2 check-c`: `tests/fp16check` and `tests/kcheck`, 0
   failures, and `./tests/kcheck models/minicpm5-1b.pnf` and
-  `./tests/kcheck models/lfm2.5-350m-qad.pnf` (real weight rows, and the
+  `./tests/kcheck models/lfm2.5-350m.pnf` (real weight rows, and the
   64402-row `lm_head` whose last thread gets a row count that is not a
   multiple of the panel) also 0.
 * `kcheck` runs the int8 gemm over every `(r0, r1)` cut in
@@ -291,7 +291,7 @@ from the same tree:
 | `PN_NO_I8=1`, avx2 vs ref | 17.1009 vs 17.1013 | **4e-4** |
 | int8, avx2 vs ref | 17.0935 vs 17.1510 | **0.058** |
 
-and on `lfm2.5-350m-qad.pnf`, the file whose 64402-row `lm_head` runs through
+and on `lfm2.5-350m.pnf`, the file whose 64402-row `lm_head` runs through
 the ragged tail: 14.9703 vs 14.9701 on the fp32 path, 14.8853 vs 14.8819 on
 the int8 path. Top-5 tokens and their order match on both files and both
 paths. The fp32 agreement settles the tail: both backends walk exactly the
@@ -324,7 +324,7 @@ strings on each of four tokenizer flavours, `template-check` 9 of 9 on all
 four models including both `--think` variants.
 
 One note on a file that is not this backend's fault:
-`logits --ids 0,130072,...` on `lfm2.5-1.2b-qad.pnf` returns NaN from **both**
+`logits --ids 0,130072,...` on `lfm2.5-1.2b.pnf` returns NaN from **both**
 backends, because 130072 is past that model's 64402-token vocabulary and the
 embedding lookup reads whatever follows the tensor. In-range ids agree to 1e-4
 on the fp32 path.

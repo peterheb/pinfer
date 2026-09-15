@@ -42,7 +42,7 @@ Then a model file. The converter is Python — numpy and nothing else:
 ```sh
 uv venv ~/.venv-pinfer && uv pip install --python ~/.venv-pinfer/bin/python -e tools
 pinfer-tools convert ~/dl/SmolLM2-360M-Instruct  models/smollm2-360m.pnf
-pinfer-tools convert LFM2.5-350M-QAD-Q4_0.gguf   models/lfm2.5-350m-qad.pnf
+pinfer-tools convert LFM2.5-350M-QAD-Q4_0.gguf   models/lfm2.5-350m.pnf
 ```
 
 It takes an HF checkpoint directory or a `.gguf`, and a GGUF's quantized
@@ -61,6 +61,12 @@ is and copy the one file across.
 ./pinfer ppl    models/minicpm5-1b.pnf text.txt  # perplexity
 ./pinfer info   models/minicpm5-1b.pnf           # header, params, tensors
 ```
+
+A file is named for the model and nothing else, because the quantization was
+chosen when it was built (see [the quantization decision](#the-quantization-decision))
+and there is one file per model to choose from. What is inside — weight type,
+where the numbers came from, licence and credit once the files carry them — is
+`pinfer info`'s business, or `-v` on any command.
 
 If there is exactly one `.pnf` in `./models` you can leave it out, and
 `make remote HOST=pi MODEL=models/x.pnf` rsyncs the tree to a board, builds it
@@ -386,7 +392,7 @@ and a results table that does not say which is not a results table.
 
 The same rule makes LFM2.5's quantization-aware-distilled Q4_0 files free:
 Q4_0 is `d·(q−8)` and q4_1 is `q·D + M`, so `D = d`, `M = −8d`, and the repack
-is exact rather than close. `models/lfm2.5-350m-qad.pnf` is the authors' QAD
+is exact rather than close. `models/lfm2.5-350m.pnf` is the authors' QAD
 weights, bit for bit, in this engine's row layout.
 
 ### Could narrower weights be faster?
@@ -441,6 +447,7 @@ One file, mmap'd read-only, nothing copied, identical on every backend.
 [pn_tensor_desc * n]     canonical name[64], type, dims, offset, nbytes
 [tokenizer blob]         resolved byte-level BPE, pre-tokenizer flavour,
                          chat template id, up to four stop tokens
+[metadata]               key\0value\0 pairs: licence, credit, source, ...
 ... pad to 64 ...
 [tensor data, each 64-byte aligned]
 ```
@@ -448,6 +455,13 @@ One file, mmap'd read-only, nothing copied, identical on every backend.
 - **Params are a table, not struct fields**, so `spark` records
   `sliding_window`, `rope_theta_sliding` and `l7.kind` without `llama` ever
   seeing them. An arch reads the keys it wants and dies on a missing one.
+- **Metadata is a string table the engine never reads.** `pinfer-tools
+  convert --meta license=Apache-2.0 --meta source=org/repo` writes it, `pinfer
+  info` and `-v` print it, `pn_model_meta()` looks a key up. Its offset and
+  size live in what was header padding, so a file written before it existed
+  is one with an empty table and the format version did not move. What every
+  family should say about itself is still being decided; the table is the
+  place for it when it is.
 - **Tensor names are canonical** — `l12.wq`, `l12.ffn_norm`, `embedding`,
   `lm_head`, `final_norm` — assigned by the converter. The engine never sees a
   HuggingFace or a ggml name.

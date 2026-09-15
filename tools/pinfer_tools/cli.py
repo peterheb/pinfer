@@ -12,6 +12,10 @@ import sys
 from . import pnf
 
 
+def _fail(msg):
+    raise SystemExit(msg)
+
+
 def _type(s):
     from .convert import parse_type
     return parse_type(s)
@@ -45,6 +49,9 @@ def main(argv=None):
     c.add_argument("--embed", default=None, help="type for the token embedding")
     c.add_argument("--name", default=None)
     c.add_argument("--max-seq", type=int, default=0, help="override max_seq_len")
+    c.add_argument("--meta", action="append", default=[], metavar="KEY=VALUE",
+                   help="a metadata entry written into the file (repeatable): licence, "
+                        "credit, source repo, ... - read back by `pinfer info` and -v")
 
     i = sub.add_parser("info", help="header, params, tensor table, tokenizer; "
                        "also reads a .pnv or a .pna")
@@ -166,7 +173,9 @@ def main(argv=None):
         opt = Options(wtype=_type(a.type),
                       lmhead=_type(a.lmhead) if a.lmhead else None,
                       embed=_type(a.embed) if a.embed else None,
-                      name=a.name, max_seq=a.max_seq)
+                      name=a.name, max_seq=a.max_seq,
+                      meta=dict(kv.split("=", 1) if "=" in kv else
+                                _fail("--meta %r: expected KEY=VALUE" % kv) for kv in a.meta))
         convert(a.input, a.output, opt)
         return 0
     if a.cmd == "info":

@@ -167,9 +167,10 @@ def gguf_producer(g: Gguf, t, rows, cols, dst_type, index=None):
 class Build:
     """The tensor table and the param table, accumulated in write order."""
 
-    def __init__(self, arch, name, weight_type, quant_source):
+    def __init__(self, arch, name, weight_type, quant_source, meta=None):
         self.arch, self.name = arch, name
         self.weight_type, self.quant_source = weight_type, quant_source
+        self.meta = meta or {}
         self.params = []
         self.tensors = []
         self.preserved = 0
@@ -210,7 +211,7 @@ class Build:
                 sys.stderr.flush()
         size, digest = pnf.write_pnf(out_path, self.arch, self.name, self.params,
                                      self.tensors, tok_blob, self.weight_type,
-                                     self.quant_source, progress)
+                                     self.quant_source, progress, meta=self.meta)
         sys.stderr.write("\r" + " " * 60 + "\r")
         if self.quant_source == pnf.SRC_GGUF:
             log("  %.1f%% of the weight bytes carry the source's own quantization"
@@ -468,7 +469,7 @@ def convert_gguf(path, out_path, opt):
                          "(see core/tokdata.h)" % pre)
 
     tied = "output.weight" not in g.by_name
-    b = Build("llama", name, opt.wtype, pnf.SRC_GGUF)
+    b = Build("llama", name, opt.wtype, pnf.SRC_GGUF, meta=opt.meta)
     b.u32("n_layers", n_layers)
     b.u32("hidden", hidden)
     b.u32("vocab", vocab)
@@ -625,7 +626,7 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
 
     tok_blob, id_str, pretok = tokenizer_from_json(os.path.join(path, "tokenizer.json"), vocab)
 
-    b = Build("llama", name, opt.wtype, pnf.SRC_BF16)
+    b = Build("llama", name, opt.wtype, pnf.SRC_BF16, meta=opt.meta)
     b.u32("n_layers", n_layers)
     b.u32("hidden", hidden)
     b.u32("vocab", vocab)
@@ -748,7 +749,7 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
 
     tok_blob, id_str, pretok = tokenizer_from_json(os.path.join(path, "tokenizer.json"), vocab)
 
-    b = Build("spark", name, opt.wtype, pnf.SRC_BF16)
+    b = Build("spark", name, opt.wtype, pnf.SRC_BF16, meta=opt.meta)
     b.u32("n_layers", n_layers)
     b.u32("hidden", hidden)
     b.u32("vocab", vocab)
@@ -859,7 +860,7 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
 
     tok_blob, id_str, pretok = tokenizer_from_json(
         os.path.join(path, "tokenizer.json"), vocab)
-    b = Build("lfm2", name, opt.wtype, pnf.SRC_BF16)
+    b = Build("lfm2", name, opt.wtype, pnf.SRC_BF16, meta=opt.meta)
     _emit_params(b, plan.params)
     b.u32("tok.pretok", pretok)
     b.u32("tok.chat", arch_lfm2.chat_id(hf_chat_template(path)))
@@ -897,7 +898,7 @@ def convert_lfm2_gguf(g, path, out_path, opt):
         % (name, plan.n_layers, plan.params["hidden"], vocab, len(toks)))
 
     tok_blob, id_str = tokenizer_from_gguf(g, vocab)
-    b = Build("lfm2", name, opt.wtype, pnf.SRC_GGUF)
+    b = Build("lfm2", name, opt.wtype, pnf.SRC_GGUF, meta=opt.meta)
     _emit_params(b, plan.params)
     pre = g.str("tokenizer.ggml.pre", "lfm2")
     b.u32("tok.pretok", GGUF_PRETOK.get(pre, arch_lfm2.PRETOK_LFM2))
@@ -1021,7 +1022,7 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
     if (tj.get("normalizer") or {}).get("type") == "NFC":
         log("  note: tokenizer.json asks for an NFC normalizer (see core/tokenizer.c)")
 
-    b = Build("qwen35", name, opt.wtype, pnf.SRC_BF16)
+    b = Build("qwen35", name, opt.wtype, pnf.SRC_BF16, meta=opt.meta)
     _emit_params(b, plan.params)
     b.u32("tok.pretok", pretok)
     b.u32("tok.chat", arch_qwen35.CHAT_QWEN35)
@@ -1074,7 +1075,7 @@ def convert_qwen35_gguf(g, path, out_path, opt):
            plan.n_layers - n_lin, vocab, len(toks)))
 
     tok_blob, id_str = tokenizer_from_gguf(g, vocab)
-    b = Build("qwen35", name, opt.wtype, pnf.SRC_GGUF)
+    b = Build("qwen35", name, opt.wtype, pnf.SRC_GGUF, meta=opt.meta)
     _emit_params(b, plan.params)
     pre = g.str("tokenizer.ggml.pre", "qwen35")
     if pre not in GGUF_PRETOK:
@@ -1124,9 +1125,11 @@ def convert_qwen35_gguf(g, path, out_path, opt):
 # ------------------------------------------------------------------ entry --
 
 class Options:
-    def __init__(self, wtype=pnf.Q4_1, lmhead=None, embed=None, name=None, max_seq=0):
+    def __init__(self, wtype=pnf.Q4_1, lmhead=None, embed=None, name=None, max_seq=0,
+                 meta=None):
         self.wtype, self.lmhead, self.embed = wtype, lmhead, embed
         self.name, self.max_seq = name, max_seq
+        self.meta = dict(meta or {})     # str -> str, written verbatim after the tokenizer
 
 
 def detect_arch(cfg):

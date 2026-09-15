@@ -8,7 +8,7 @@ document is that claim, measured.
 
 The direction is the conciseness one from
 [antirez/ds4](https://github.com/antirez/ds4)'s `dir-steering`, recomputed at
-pinfer's own hook point on `models/lfm2.5-1.2b-qad.pnf` (LFM2.5-1.2B-Instruct,
+pinfer's own hook point on `models/lfm2.5-1.2b.pnf` (LFM2.5-1.2B-Instruct,
 16 layers, hidden 2048, repacked from the vendor's QAD Q4_0 GGUF). The model
 is chatty by default, which is what makes it a fair subject: it runs into a
 200-token cap on 92% of the held-out questions, so there is something for the
@@ -353,19 +353,19 @@ needs two machines — point `--server` at a local one and drop `--push`.
 # 1. the model, and a server that can take a vector per request. This .pnf
 #    is repacked from the official LFM2.5-1.2B-Instruct-QAD-Q4_0 GGUF, so
 #    its q4 values are the ones the vendor's own quantizer chose.
-pinfer-tools convert LFM2.5-1.2B-Instruct-QAD-Q4_0.gguf models/lfm2.5-1.2b-qad.pnf
-./pinfer serve models/lfm2.5-1.2b-qad.pnf -p 8111 -c 4096
+pinfer-tools convert LFM2.5-1.2B-Instruct-QAD-Q4_0.gguf models/lfm2.5-1.2b.pnf
+./pinfer serve models/lfm2.5-1.2b.pnf -p 8111 -c 4096
 
 # 2. the all-layers vector, on the .pnf's own weights, normalised by the
 #    residual length at each hook point (about 25 minutes on four threads)
-pinfer-tools steer models/lfm2.5-1.2b-qad.pnf \
+pinfer-tools steer models/lfm2.5-1.2b.pnf \
     --pairs docs/steering/concise_pairs.json \
     --pool mean --norm residual \
     -o vec/concise-mean.pnv --report vec/concise-mean.json
 
 # 3. the sweep: 16 single layers + 4 windows, 5 scales, 24 questions,
 #    10 probes and one fixed text per cell. One CSV, one PNG.
-pinfer-tools steer-sweep models/lfm2.5-1.2b-qad.pnf \
+pinfer-tools steer-sweep models/lfm2.5-1.2b.pnf \
     --server http://127.0.0.1:8111 \
     --from-pnv vec/concise-mean.pnv \
     --prompts docs/steering/heldout_prompts.json \
@@ -392,6 +392,6 @@ per-layer length. They are `docs/steering/sweep-control-random.csv` and
 And to use the result:
 
 ```sh
-./pinfer models/lfm2.5-1.2b-qad.pnf --steer vec/sliced/l05.pnv \
+./pinfer models/lfm2.5-1.2b.pnf --steer vec/sliced/l05.pnv \
     --steer-scale 0.8 "Why do volcanoes erupt?"
 ```
