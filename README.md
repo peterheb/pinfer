@@ -1,8 +1,9 @@
 # pinfer
 
 Run a small language model on a single-board computer. One binary, nothing
-beyond libc, libm and pthreads, about 6,500 lines of C — engine, tokenizer,
-chat templates, sampler and an OpenAI-compatible server.
+beyond libc, libm and pthreads, about 9,000 lines of C — engine, tokenizer,
+chat templates, sampler, speculative decoding, JSON mode and an
+OpenAI-compatible server.
 
 ```
 $ ./pinfer models/minicpm5-1b.pnf "why is the sky blue?"
@@ -686,11 +687,15 @@ Start with `forward_chunk` and `pn_forward` at the bottom of `core/forward.c` �
 that is the model, and everything above them exists to make one of their lines
 fast — then one `arch/*.c` to see what a family actually contributes.
 
-`wc -l` on this tree: `core/*.c` 4,257 and `core/*.h` 1,024 (381 of those are
-generated Unicode and tokenizer tables), `arch/*.c` 411 across three families,
-and the backends 209 (`ref`), 762 (`neon-dp`), 714 (`neon`) — one of which is
-linked. Outside the engine, `tools/pinfer_tools/*.py` is 4,263 lines and
-`tests/` 1,243.
+`wc -l` on this tree: `core/*.c` 7,291 and `core/*.h` 2,267 (1,310 of those
+are generated Unicode and tokenizer tables), `arch/*.c` 652 across four
+families, and the backends 261 (`ref`), 1,147 (`neon-dp`), 848 (`neon`), 882
+(`avx2`) — one of which is linked. The engine a Pi 5 runs is about 9,000
+lines. SPEC.md asked for a core under 4k and it was, at M5; what took it past
+is the server's connections and cache (1,076), the drafter and the verify
+step (682) and JSON mode (526), each a feature and not an abstraction, and
+each with its measurement in its header. Outside the engine,
+`tools/pinfer_tools/*.py` is 6,746 lines and `tests/` 2,012.
 
 ## Checking it, rather than believing it
 
