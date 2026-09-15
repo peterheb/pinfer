@@ -6,6 +6,7 @@
 /tests/kcheck
 /tests/membw
 /tests/snapcheck
+/tests/chunkbench
 /tests/tokcheck
 __pycache__/
 *.egg-info/

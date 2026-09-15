@@ -148,12 +148,16 @@ tests/kcheck: tests/kcheck.c $(KCHECK_OBJ)
 tests/membw: tests/membw.c
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/membw.c $(LDFLAGS)
 
-# snapcheck is the other kind of test: it wants real models and the whole
-# engine, everything but the command line's own main().
+# snapcheck and chunkbench are the other kind of test: they want real models
+# and the whole engine, everything but the command line's own main().
 ENGINE_OBJ := $(filter-out core/cli.o,$(OBJ))
 
 tests/snapcheck: tests/snapcheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/snapcheck.c $(ENGINE_OBJ) $(LDFLAGS)
+
+# The verify-chunk bench: a whole forward of T tokens at a decode position.
+tests/chunkbench: tests/chunkbench.c $(ENGINE_OBJ)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/chunkbench.c $(ENGINE_OBJ) $(LDFLAGS)
 
 check: check-c check-snap check-python
 
@@ -238,7 +242,7 @@ remote:
 
 clean:
 	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d \
-	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck
+	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/chunkbench
 
 -include $(wildcard core/*.d arch/*.d backend/*/*.d)
 .PHONY: clean check check-c check-snap check-python check-native remote

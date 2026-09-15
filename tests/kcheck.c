@@ -440,7 +440,9 @@ static void check_file(const char *path) {
 
 int main(int argc, char **argv) {
     const uint32_t widths[] = { 32, 64, 96, 128, 1536, 2048, 4096, 6144, 8192 };
-    const uint32_t Ts[] = { 1, 3, 4, 7, 64 };
+    /* 2 and 8 bracket the small-T gemm a backend may switch to for a verify
+     * chunk; 7 straddles its column grouping and 64 is the prefill panel. */
+    const uint32_t Ts[] = { 1, 2, 3, 4, 7, 8, 64 };
 
     printf("backend: %s\n", pn_backend_name);
     for (unsigned w = 0; w < sizeof widths / sizeof widths[0]; w++)

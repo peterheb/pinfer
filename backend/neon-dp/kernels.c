@@ -11,10 +11,18 @@
  *           is bound by instructions per multiply-accumulate instead. The
  *           by-element SDOT panel below scales linearly to four cores,
  *           30.6 / 61.0 / 91.2 / 120.6 GMAC/s.
+ *   a chunk of two to eight columns - what prompt-lookup decoding pays to
+ *           verify a draft - is neither, and had been taking the prefill
+ *           panel's repack for columns too few to amortise it. It has its own
+ *           kernel now (PN_SMALL_T): one row walked once, its nibbles
+ *           unpacked into registers, every column of the chunk run against
+ *           them. MiniCPM5-1B at position 256, ms per forward: T=2 69.9 ->
+ *           61.8, T=4 79.2 -> 68.0, T=5 87.6 -> 76.1, T=8 105.8 -> 100.0.
  *
- * Those two shapes are why the thread counts differ: two readers saturate
- * this memory system and four lose 8%, so decode takes half the pool
- * (pn_k_gemv_threads) and prefill takes all of it. backend/neon-dp/CLIMB.md
+ * Those shapes are why the thread counts differ: two readers saturate this
+ * memory system and four lose 8%, so decode takes half the pool
+ * (pn_k_gemv_threads) and prefill - and any chunk, which does T times the
+ * arithmetic for the same bytes - takes all of it. backend/neon-dp/CLIMB.md
  * has the tables and the hazards that invalidate a measurement on this board.
  *
  * Both operands of the heavy matmuls are block-quantised with a per-32 scale:
@@ -79,16 +87,20 @@ int pn_k_gemv_threads(int n_pool) {
 
 /* ------------------------------------------------ activation quantiser -- */
 
+/* Chunks up to this wide skip the prefill panel for the verify-chunk kernel
+ * further down, which is also what decides the activation order. */
+#define PN_SMALL_T 8
+
 /* A packed q4_1 byte holds weights 2k and 2k+1 in its two nibbles, so masking
  * and shifting one 16-byte load already yields the even weights in one
- * register and the odd ones in another. The fused decode kernel below feeds
- * those straight to SDOT, which means it wants the activation block in the
- * same [even][odd] order. Matching it here saves two ops per block on every
- * one of the thousands of weight rows, paid for once per matmul on the single
- * activation column. With more than one column the panel path runs instead
- * and wants true k order. */
+ * register and the odd ones in another. Both the fused decode kernel and the
+ * verify-chunk kernel below feed those straight to SDOT, which means they
+ * want the activation block in the same [even][odd] order. Matching it here
+ * saves two ops per block on every one of the thousands of weight rows, paid
+ * for once per matmul on the chunk's T activation columns. A longer chunk
+ * runs the panel path instead and wants true k order. */
 int pn_k_act_deinterleave(uint32_t type, uint32_t T) {
-    return type == PN_Q4_1 && T == 1;
+    return type == PN_Q4_1 && T <= PN_SMALL_T;
 }
 
 /* symmetric int8 quantisation of one activation row, per 32-value block */
@@ -279,6 +291,214 @@ static void unpack_q4_row(int8_t *dst, const void *row, uint32_t cols) {
         uint8x16_t lo = vandq_u8(p, mask), hi = vshrq_n_u8(p, 4);
         vst1q_s8(dst + (size_t)b * PN_QK,      vreinterpretq_s8_u8(vzip1q_u8(lo, hi)));
         vst1q_s8(dst + (size_t)b * PN_QK + 16, vreinterpretq_s8_u8(vzip2q_u8(lo, hi)));
+    }
+}
+
+/* --------------------------------------------- the verify chunk (T<=8) -- */
+/*
+ * Prompt-lookup decoding verifies k drafted tokens as one forward of 1+k, so
+ * there is a third shape between the two above: a handful of columns, which
+ * reads the weights once like decode and does T times the dot products.
+ *
+ * The panel below is the wrong kernel for it, and not because it is slow per
+ * column - measured per column it is the faster of the two. It is wrong
+ * because it does its DRAM read and its arithmetic in separate phases:
+ * pack_q4_panel walks four rows out of memory with nothing to do while it
+ * waits, and panel_gemm then runs entirely out of L1 with no memory traffic
+ * left to hide under. Over T its cost is a straight line - 37.1 + 4.41*T ms
+ * for the 168 layer matmuls of one MiniCPM5-1B forward - which is an
+ * intercept at the memory floor with a full column price stacked on top of
+ * it, rather than under it.
+ *
+ * So a short chunk does the opposite of a panel: walk one row, unpack four
+ * blocks of nibbles into registers, and run every column of the chunk against
+ * them before they are dropped. Nothing is written and no weight is read
+ * twice, so each column's arithmetic sits on top of the same row's cache miss
+ * and a chunk of four or fewer stays at the memory floor. Pi 5, MiniCPM5-1B
+ * at position 256, the 168 layer matmuls of one forward:
+ *
+ *   T                 2      3      4      5      6      8
+ *   panel          49.2   54.0   54.8   59.6   65.1   72.4  ms
+ *   here           41.8   42.1   43.8   49.7   56.2   67.3  ms
+ *   memory floor   39.3 at every T (the same calls with a T=1 dot in them,
+ *                  463 MB on four threads)
+ *
+ * Six columns at a time is the width that fits: eight unpacked weight
+ * vectors, four block sums, two scale vectors and the mask leave room for six
+ * accumulators, and gcc opens a 512-byte stack frame at seven. A wider chunk
+ * walks the row again for the rest of its columns, out of L1.
+ */
+#define PN_SMALL_C 6      /* columns held against one register-load of weights */
+
+/* NC columns of the chunk against one q4_1 row. NC is a compile-time
+ * constant at every call site, so the column loops unroll and the
+ * accumulators stay in registers. */
+static inline void dot_q4_multi(float *out, uint32_t out_stride, uint32_t r,
+                                const void *row, uint32_t cols,
+                                const pn_act8 *a, uint32_t t0, size_t ahead,
+                                const uint32_t NC) {
+    const uint32_t nb = cols / PN_QK;
+    const uint16_t *wd = row, *wm = wd + nb;
+    const uint8_t *wq = (const uint8_t *)row + pn_q4_qoff(cols);
+    const uint8x16_t mask = vdupq_n_u8(0x0F);
+    const int8_t *aq[PN_SMALL_C];
+    const float  *ad[PN_SMALL_C], *as[PN_SMALL_C];
+    float32x4_t acc[PN_SMALL_C];
+    for (uint32_t t = 0; t < NC; t++) {
+        aq[t] = a->q + (size_t)(t0 + t) * a->q_stride;
+        ad[t] = a->d + (size_t)(t0 + t) * a->b_stride;
+        as[t] = a->s + (size_t)(t0 + t) * a->b_stride;
+        acc[t] = vdupq_n_f32(0);
+    }
+    uint32_t b = 0;
+    for (; b + 4 <= nb; b += 4) {
+        const uint8_t *w4 = wq + (size_t)b * (PN_QK / 2);
+        /* one line of a later row per group, which is exactly the rate the
+         * group consumes them at */
+        __builtin_prefetch(w4 + ahead);
+        uint8x16_t p0 = vld1q_u8(w4),      p1 = vld1q_u8(w4 + 16);
+        uint8x16_t p2 = vld1q_u8(w4 + 32), p3 = vld1q_u8(w4 + 48);
+        /* [even weights][odd weights] per block, which is the order
+         * pn_k_act_deinterleave puts the activation in */
+        int8x16_t e0 = vreinterpretq_s8_u8(vandq_u8(p0, mask));
+        int8x16_t o0 = vreinterpretq_s8_u8(vshrq_n_u8(p0, 4));
+        int8x16_t e1 = vreinterpretq_s8_u8(vandq_u8(p1, mask));
+        int8x16_t o1 = vreinterpretq_s8_u8(vshrq_n_u8(p1, 4));
+        int8x16_t e2 = vreinterpretq_s8_u8(vandq_u8(p2, mask));
+        int8x16_t o2 = vreinterpretq_s8_u8(vshrq_n_u8(p2, 4));
+        int8x16_t e3 = vreinterpretq_s8_u8(vandq_u8(p3, mask));
+        int8x16_t o3 = vreinterpretq_s8_u8(vshrq_n_u8(p3, 4));
+        float32x4_t dv = pn_ld4h(wd + b), mv = pn_ld4h(wm + b);
+        for (uint32_t t = 0; t < NC; t++) {
+            const int8_t *a4 = aq[t] + (size_t)b * PN_QK;
+            int32x4_t s0 = vdupq_n_s32(0), s1 = s0, s2 = s0, s3 = s0;
+            s0 = vdotq_s32(s0, e0, vld1q_s8(a4));
+            s0 = vdotq_s32(s0, o0, vld1q_s8(a4 + 16));
+            s1 = vdotq_s32(s1, e1, vld1q_s8(a4 + 32));
+            s1 = vdotq_s32(s1, o1, vld1q_s8(a4 + 48));
+            s2 = vdotq_s32(s2, e2, vld1q_s8(a4 + 64));
+            s2 = vdotq_s32(s2, o2, vld1q_s8(a4 + 80));
+            s3 = vdotq_s32(s3, e3, vld1q_s8(a4 + 96));
+            s3 = vdotq_s32(s3, o3, vld1q_s8(a4 + 112));
+            acc[t] = vfmaq_f32(acc[t], vmulq_f32(dv, vld1q_f32(ad[t] + b)),
+                               vcvtq_f32_s32(pn_fold4(s0, s1, s2, s3)));
+            acc[t] = vfmaq_f32(acc[t], mv, vld1q_f32(as[t] + b));
+        }
+    }
+    for (uint32_t t = 0; t < NC; t++) {
+        float s = vaddvq_f32(acc[t]);
+        for (uint32_t bb = b; bb < nb; bb++) {     /* nb under four: the 32-,
+                                                    * 64- and 96-wide kcheck
+                                                    * cases and nothing real */
+            const uint8_t *w1 = wq + (size_t)bb * (PN_QK / 2);
+            const int8_t *a1 = aq[t] + (size_t)bb * PN_QK;
+            uint8x16_t p = vld1q_u8(w1);
+            int32x4_t v = vdotq_s32(vdupq_n_s32(0),
+                                    vreinterpretq_s8_u8(vandq_u8(p, mask)),
+                                    vld1q_s8(a1));
+            v = vdotq_s32(v, vreinterpretq_s8_u8(vshrq_n_u8(p, 4)),
+                          vld1q_s8(a1 + 16));
+            s += pn_k_f16_to_f32(wd[bb]) * ad[t][bb] * (float)vaddvq_s32(v)
+               + pn_k_f16_to_f32(wm[bb]) * as[t][bb];
+        }
+        out[(size_t)(t0 + t) * out_stride + r] = s;
+    }
+}
+
+/* The same for q8_0, whose quants are already int8 lanes in row order: the
+ * unpack disappears and so does the per-block min. */
+static inline void dot_q8_multi(float *out, uint32_t out_stride, uint32_t r,
+                                const void *row, uint32_t cols,
+                                const pn_act8 *a, uint32_t t0, size_t ahead,
+                                const uint32_t NC) {
+    const uint32_t nb = cols / PN_QK;
+    const uint16_t *wd = row;
+    const int8_t *wq = (const int8_t *)row + pn_q8_qoff(cols);
+    const int8_t *aq[PN_SMALL_C];
+    const float  *ad[PN_SMALL_C];
+    float32x4_t acc[PN_SMALL_C];
+    for (uint32_t t = 0; t < NC; t++) {
+        aq[t] = a->q + (size_t)(t0 + t) * a->q_stride;
+        ad[t] = a->d + (size_t)(t0 + t) * a->b_stride;
+        acc[t] = vdupq_n_f32(0);
+    }
+    uint32_t b = 0;
+    for (; b + 4 <= nb; b += 4) {
+        const int8_t *w4 = wq + (size_t)b * PN_QK;
+        __builtin_prefetch(w4 + ahead);
+        __builtin_prefetch(w4 + ahead + 64);
+        int8x16_t w0 = vld1q_s8(w4),      w1 = vld1q_s8(w4 + 16);
+        int8x16_t w2 = vld1q_s8(w4 + 32), w3 = vld1q_s8(w4 + 48);
+        int8x16_t w4v = vld1q_s8(w4 + 64), w5 = vld1q_s8(w4 + 80);
+        int8x16_t w6 = vld1q_s8(w4 + 96), w7 = vld1q_s8(w4 + 112);
+        float32x4_t dv = pn_ld4h(wd + b);
+        for (uint32_t t = 0; t < NC; t++) {
+            const int8_t *a4 = aq[t] + (size_t)b * PN_QK;
+            int32x4_t s0 = vdupq_n_s32(0), s1 = s0, s2 = s0, s3 = s0;
+            s0 = vdotq_s32(s0, w0,  vld1q_s8(a4));
+            s0 = vdotq_s32(s0, w1,  vld1q_s8(a4 + 16));
+            s1 = vdotq_s32(s1, w2,  vld1q_s8(a4 + 32));
+            s1 = vdotq_s32(s1, w3,  vld1q_s8(a4 + 48));
+            s2 = vdotq_s32(s2, w4v, vld1q_s8(a4 + 64));
+            s2 = vdotq_s32(s2, w5,  vld1q_s8(a4 + 80));
+            s3 = vdotq_s32(s3, w6,  vld1q_s8(a4 + 96));
+            s3 = vdotq_s32(s3, w7,  vld1q_s8(a4 + 112));
+            acc[t] = vfmaq_f32(acc[t], vmulq_f32(dv, vld1q_f32(ad[t] + b)),
+                               vcvtq_f32_s32(pn_fold4(s0, s1, s2, s3)));
+        }
+    }
+    for (uint32_t t = 0; t < NC; t++) {
+        float s = vaddvq_f32(acc[t]);
+        for (uint32_t bb = b; bb < nb; bb++) {     /* safety tail, as above */
+            const int8_t *w1 = wq + (size_t)bb * PN_QK;
+            const int8_t *a1 = aq[t] + (size_t)bb * PN_QK;
+            int32x4_t v = vdotq_s32(vdotq_s32(vdupq_n_s32(0),
+                            vld1q_s8(w1), vld1q_s8(a1)),
+                            vld1q_s8(w1 + 16), vld1q_s8(a1 + 16));
+            s += pn_k_f16_to_f32(wd[bb]) * ad[t][bb] * (float)vaddvq_s32(v);
+        }
+        out[(size_t)(t0 + t) * out_stride + r] = s;
+    }
+}
+
+/* One row, every column of the chunk, in groups of at most PN_SMALL_C. The
+ * switch is what makes NC a constant inside the kernels above; a chunk wider
+ * than that runs the row twice out of L1, which costs one re-load of the
+ * weights and is cheaper than the spill a wider register block takes. */
+static void gemm_small(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
+                       const char *w, size_t row_bytes, int q4, uint32_t cols,
+                       const pn_act8 *a) {
+    /* Column groups of equal width rather than full ones and a remainder: a
+     * group is a whole re-load of the weights whatever it is one column or
+     * six wide, so 4+4 beats 6+2 and 3+2 beats 4+1. */
+    uint32_t ngrp = (a->T + PN_SMALL_C - 1) / PN_SMALL_C;
+    uint32_t wide = (a->T + ngrp - 1) / ngrp;
+    /* How far ahead the prefetch below reaches, in rows. A narrow chunk is
+     * still memory bound and reaching further only adds pressure; a wide one
+     * spends long enough on each row to need the depth. Layer matmuls of one
+     * MiniCPM5-1B forward, rows ahead 1 / 3: T=2 41.4 / 42.8 ms, T=5 52.2 /
+     * 49.6, T=8 68.3 / 66.7. Six rows ahead is worse than three everywhere. */
+    size_t ahead = (a->T < 4 ? 1u : 3u) * row_bytes;
+    for (uint32_t r = r0; r < r1; r++) {
+        const void *row = w + (size_t)r * row_bytes;
+        for (uint32_t t0 = 0; t0 < a->T; t0 += wide) {
+            uint32_t nc = a->T - t0;
+            if (nc > wide) nc = wide;
+            #define PN_SMALL_CASE(fn, N) \
+                case N: fn(out, out_stride, r, row, cols, a, t0, ahead, N); break
+            if (q4) switch (nc) {
+                PN_SMALL_CASE(dot_q4_multi, 1); PN_SMALL_CASE(dot_q4_multi, 2);
+                PN_SMALL_CASE(dot_q4_multi, 3); PN_SMALL_CASE(dot_q4_multi, 4);
+                PN_SMALL_CASE(dot_q4_multi, 5);
+                default: dot_q4_multi(out, out_stride, r, row, cols, a, t0, ahead, 6); break;
+            } else switch (nc) {
+                PN_SMALL_CASE(dot_q8_multi, 1); PN_SMALL_CASE(dot_q8_multi, 2);
+                PN_SMALL_CASE(dot_q8_multi, 3); PN_SMALL_CASE(dot_q8_multi, 4);
+                PN_SMALL_CASE(dot_q8_multi, 5);
+                default: dot_q8_multi(out, out_stride, r, row, cols, a, t0, ahead, 6); break;
+            }
+            #undef PN_SMALL_CASE
+        }
     }
 }
 
@@ -530,6 +750,12 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
             out[r] = q4 ? dot_q4_i8(row, cols, a->q, a->d, a->s)
                         : dot_q8_i8(row, cols, a->q, a->d);
         }
+        return;
+    }
+
+    /* A verify chunk: too few columns for a panel to earn its repack. */
+    if (a->T <= PN_SMALL_T) {
+        gemm_small(out, out_stride, r0, r1, wd, row_bytes, q4, cols, a);
         return;
     }
 

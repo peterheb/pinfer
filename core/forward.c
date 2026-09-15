@@ -478,6 +478,16 @@ static void attn_worker(void *ud, int idx, int nth) {
      * once per split rather than once. */
     uint32_t splits = 1;
     while (a->T * nkv * splits < (uint32_t)nth && splits < grp) splits *= 2;
+    /* and again while the items do not divide evenly over the pool: a chunk
+     * of five columns over two kv heads is ten items over four threads, which
+     * is three rounds of work for two and a half rounds of arithmetic.
+     * Splitting the query heads once more makes it twenty items and five
+     * rounds of half-size ones. Costs a second pass over the same kv head's
+     * cache, which c5 above measured to be free here because this loop is
+     * issue bound and not bandwidth bound. Worth 5.42 -> 4.26 ms at T=3 and
+     * 8.50 -> 7.39 at T=5 (MiniCPM5-1B, position 256); T=2, 4, 6 and 8 divide
+     * evenly already and do not move. */
+    while ((a->T * nkv * splits) % (uint32_t)nth && splits < grp) splits *= 2;
     uint32_t per_split = (grp + splits - 1) / splits;
     uint32_t total = a->T * nkv * splits;
 
