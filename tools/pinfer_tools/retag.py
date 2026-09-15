@@ -17,7 +17,8 @@ recomputes the digest from the copy and refuses if it does not match.
 
 Without `--from` the file's own metadata is kept and only the family table has
 anything to add; with it, the checkpoint's generation_config.json and its card
-are read as a conversion would read them.
+are read as a conversion would read them — including the sha-256 of its
+weights, which is the one thing here that costs a full read of the source.
 """
 from __future__ import annotations
 
@@ -26,7 +27,11 @@ import os
 import sys
 import time
 
-from . import cardmeta, gendefaults, pnf
+from . import cardmeta, gendefaults, pnf, safet
+
+
+def _log(msg):
+    print(msg, file=sys.stderr)
 
 
 def _from_source(src):
@@ -35,11 +40,16 @@ def _from_source(src):
     if os.path.isdir(src):
         fn = os.path.join(src, "config.json")
         cfg = json.load(open(fn, encoding="utf-8")) if os.path.exists(fn) else {}
-        return cardmeta.from_checkpoint(src, cfg), src
+        card = cardmeta.from_checkpoint(src, cfg)
+        # required=False: a directory stripped to its card has no weights to
+        # hash, and then the file keeps the digest it already carries.
+        card.update(cardmeta.from_input(src, safet.shards(src, required=False), _log))
+        return card, src
     from .gguf_reader import Gguf
     g = Gguf(src)
     card = cardmeta.from_gguf(g)
     g.close()
+    card.update(cardmeta.from_input(src, [src], _log))
     return card, None
 
 
@@ -53,6 +63,15 @@ def run(in_path, out_path, src=None, meta=None, source=None):
         card.update(found)
 
     chat = p.params.get("tok.chat", -1)
+    fam = cardmeta.family_name(p.arch, chat, p.name)
+    if fam:
+        card["family"] = fam
+    card["params"] = cardmeta.human_params(cardmeta.param_count(p.tensors))
+    # The recipe describes a conversion this run did not do, so it is kept as
+    # the file has it; only a file written before the key existed gets one
+    # reconstructed from its header and its types.
+    card.setdefault("recipe", cardmeta.recipe(p.weight_type, p.quant_source,
+                                              {d.name: d.type for d in p.tensors}))
     gen = gendefaults.resolve(p.arch, chat, p.name, src_dir)
     # The gen.* block is rebuilt rather than patched: a key the table no longer
     # names has to leave the file, or the engine keeps honouring a number that

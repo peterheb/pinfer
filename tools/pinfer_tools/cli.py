@@ -16,9 +16,16 @@ def _fail(msg):
     raise SystemExit(msg)
 
 
-def _meta(items):
-    return dict(kv.split("=", 1) if "=" in kv else
-                _fail("--meta %r: expected KEY=VALUE" % kv) for kv in items)
+def _meta(items, **named):
+    """--meta KEY=VALUE, plus the options that are a metadata key with a flag
+    of their own. Both go in the same dict, which wins over what the card and
+    the file said."""
+    out = dict(kv.split("=", 1) if "=" in kv else
+               _fail("--meta %r: expected KEY=VALUE" % kv) for kv in items)
+    for k, v in named.items():
+        if v:
+            out.setdefault(k, v)
+    return out
 
 
 def _type(s):
@@ -54,6 +61,9 @@ def main(argv=None):
     c.add_argument("--embed", default=None, help="type for the token embedding")
     c.add_argument("--name", default=None)
     c.add_argument("--max-seq", type=int, default=0, help="override max_seq_len")
+    c.add_argument("--revision", default=None, metavar="SHA",
+                   help="the commit the checkpoint was downloaded at; found by itself "
+                        "when huggingface_hub's download cache is still beside it")
     c.add_argument("--source", default=None, metavar="ORG/NAME",
                    help="the repo this came from, for the metadata table; the converter "
                         "only finds it by itself when the checkpoint records one")
@@ -69,6 +79,8 @@ def main(argv=None):
     rt.add_argument("--from", dest="src", default=None, metavar="DIR_OR_GGUF",
                     help="the checkpoint or GGUF to re-read the generation config and "
                          "the model card from (default: what the file already says)")
+    rt.add_argument("--revision", default=None, metavar="SHA",
+                    help="the commit the source was downloaded at")
     rt.add_argument("--source", default=None, metavar="ORG/NAME",
                     help="the repo this came from, for the metadata table")
     rt.add_argument("--meta", action="append", default=[], metavar="KEY=VALUE",
@@ -200,12 +212,13 @@ def main(argv=None):
                       lmhead=_type(a.lmhead) if a.lmhead else None,
                       embed=_type(a.embed) if a.embed else None,
                       name=a.name, max_seq=a.max_seq,
-                      meta=_meta(a.meta), source=a.source)
+                      meta=_meta(a.meta, revision=a.revision), source=a.source)
         convert(a.input, a.output, opt)
         return 0
     if a.cmd == "retag":
         from . import retag
-        return retag.run(a.input, a.output, a.src, _meta(a.meta), a.source)
+        return retag.run(a.input, a.output, a.src, _meta(a.meta, revision=a.revision),
+                         a.source)
     if a.cmd == "info":
         from . import info
         info.run(a.model, a.digests)

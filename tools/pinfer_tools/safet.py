@@ -32,8 +32,12 @@ def f32_to_bf16(x: np.ndarray) -> np.ndarray:
     return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
 
 
-def shards(path):
-    """Every safetensors file of a checkpoint directory, in index order."""
+def shards(path, required=True):
+    """Every safetensors file of a checkpoint directory, in index order.
+
+    With `required=False` a directory that has no weights at all — a card kept
+    without them — is an empty list rather than an error.
+    """
     idx = os.path.join(path, "model.safetensors.index.json")
     if os.path.exists(idx):
         wm = json.load(open(idx))["weight_map"]
@@ -47,6 +51,8 @@ def shards(path):
         p = os.path.join(path, cand)
         if os.path.exists(p):
             return [p]
+    if not required:
+        return []
     raise SystemExit("%s: no safetensors found" % path)
 
 

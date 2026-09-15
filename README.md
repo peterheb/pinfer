@@ -539,7 +539,7 @@ One file, mmap'd read-only, nothing copied, identical on every backend.
 [pn_tensor_desc * n]     canonical name[64], type, dims, offset, nbytes
 [tokenizer blob]         resolved byte-level BPE, pre-tokenizer flavour,
                          chat template id, up to four stop tokens
-[metadata]               key\0value\0 pairs: licence, credit, source, ...
+[metadata]               key\0value\0 pairs: licence, credit, provenance, ...
 ... pad to 64 ...
 [tensor data, each 64-byte aligned]
 ```
@@ -547,13 +547,17 @@ One file, mmap'd read-only, nothing copied, identical on every backend.
 - **Params are a table, not struct fields**, so `spark` records
   `sliding_window`, `rope_theta_sliding` and `l7.kind` without `llama` ever
   seeing them. An arch reads the keys it wants and dies on a missing one.
-- **Metadata is a string table the engine never reads.** `pinfer-tools
-  convert --meta license=Apache-2.0 --meta source=org/repo` writes it, `pinfer
-  info` and `-v` print it, `pn_model_meta()` looks a key up. Its offset and
-  size live in what was header padding, so a file written before it existed
-  is one with an empty table and the format version did not move. What every
-  family should say about itself is still being decided; the table is the
-  place for it when it is.
+- **Metadata is a string table the engine never reads.** The converter fills
+  it in without being asked: what the model is (`family`, `params`), which
+  bytes it was made from (`source`, `source_file`, `revision`, `source_sha256`,
+  and the `card` and `source_url` links that follow from them), what may be
+  done with it (`license`, `credit`, `notice` — "Built with Llama" where the
+  licence demands it), and how this file was made (`recipe`, `converter`,
+  `converted`, `pinfer_min`). `--meta KEY=VALUE` adds a key or overrides one
+  the card got wrong, `pinfer info` and `-v` print them all, `pn_model_meta()`
+  looks one up. Its offset and size live in what was header padding, so a file
+  written before it existed is one with an empty table and the format version
+  did not move.
 - **Tensor names are canonical** — `l12.wq`, `l12.ffn_norm`, `embedding`,
   `lm_head`, `final_norm` — assigned by the converter. The engine never sees a
   HuggingFace or a ggml name.
@@ -695,7 +699,7 @@ lines. SPEC.md asked for a core under 4k and it was, at M5; what took it past
 is the server's connections and cache (1,076), the drafter and the verify
 step (682) and JSON mode (526), each a feature and not an abstraction, and
 each with its measurement in its header. Outside the engine,
-`tools/pinfer_tools/*.py` is 6,746 lines and `tests/` 2,012.
+`tools/pinfer_tools/*.py` is 7,022 lines and `tests/` 2,012.
 
 ## Checking it, rather than believing it
 

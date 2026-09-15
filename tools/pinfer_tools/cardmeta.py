@@ -5,6 +5,11 @@ The engine never reads any of this — `pinfer info` and `pinfer -v` print it an
 its licence is a file nobody can safely redistribute, and one that does not say
 which build of the converter wrote it is one whose numbers cannot be reproduced.
 
+Beyond the licence the table answers "which bytes were these made from": the
+repo, the file inside it, the commit it was downloaded at and its sha-256. Two
+files that disagree on a benchmark are then a diff of two metadata tables
+rather than an afternoon.
+
 Nothing here guesses. A card with no `license:` line produces no `license` key
 rather than a plausible one; `_name_or_path` becomes `source` only when it is
 spelled the way a HuggingFace repo id is spelled, because a local directory
@@ -13,25 +18,62 @@ lands in that field just as often.
 from __future__ import annotations
 
 import datetime
+import glob
+import hashlib
 import os
+import re
 import string
 import subprocess
+import time
+
+from . import gendefaults, pnf
 
 # The order the keys go into the file, so that two conversions of the same
-# checkpoint produce the same bytes. Anything else --meta names follows.
-ORDER = ("license", "license_name", "license_link", "credit", "source",
-         "converter", "converted")
+# checkpoint produce the same bytes: what the model is, where it came from,
+# what may be done with it, and how this file was made. Anything else --meta
+# names follows.
+ORDER = ("family", "params", "source", "source_file", "revision", "source_sha256",
+         "source_url", "card", "homepage",
+         "license", "license_name", "license_link", "credit", "notice",
+         "recipe", "converter", "converted", "pinfer_min")
 
 # Front-matter fields that name who made the model. HuggingFace has no standard
 # one, so this is the short list of what cards actually use; a card with none of
 # them gets no `credit` key.
 CREDIT_KEYS = ("model_creator", "author", "organization", "developed_by")
 
+# The same for the project behind the model. Only an absolute URL is taken: the
+# field is also written as a repo id, a paper title and a sentence.
+HOMEPAGE_KEYS = ("homepage", "repository", "project_page", "project_url")
+
 # A GGUF's equivalents. `general.repo_url` is not in the ggml spec but several
 # publishers write one; the rest are what converters emit around it.
 GGUF_SOURCE_KEYS = ("general.repo_url", "general.source.url",
                     "general.source.repo_url",
                     "general.source.huggingface.repository")
+
+# The oldest engine that can be given a file this converter writes. 0.2.0 is
+# where the gen.* params arrived: an older build ignores the params it does not
+# know and samples with its own defaults, which is a different model answering.
+PINFER_MIN = "0.2.0"
+
+# gendefaults tells families apart to choose sampling numbers; `family` is the
+# same question answered with the name the vendor writes. A family whose card
+# asks for nothing is absent from that table, so its name has to say.
+FAMILY_NAMES = {"qwen3.5": "Qwen3.5", "qwen3.5-large": "Qwen3.5",
+                "spark": "Spark-X2.5", "granite4.2": "Granite 4",
+                "smollm3": "SmolLM3", "minicpm5-1b": "MiniCPM5",
+                "minicpm5-2b": "MiniCPM5", "lfm2": "LFM2",
+                "lfm2.5": "LFM2.5", "lfm2.5-think": "LFM2.5"}
+
+# Matched against the model name in order, so the longer prefix of a pair wins:
+# every LFM2.5 name contains "lfm2", and Granite 4.0 is not in the table above.
+NAME_FAMILIES = (("smollm3", "SmolLM3"), ("smollm2", "SmolLM2"),
+                 ("minicpm5", "MiniCPM5"), ("qwen3.5", "Qwen3.5"),
+                 ("spark-x2.5", "Spark-X2.5"), ("spark", "Spark-X2.5"),
+                 ("lfm2.5", "LFM2.5"), ("lfm2", "LFM2"),
+                 ("granite-4", "Granite 4"), ("granite4", "Granite 4"),
+                 ("llama-3.2", "Llama 3.2"), ("llama3.2", "Llama 3.2"))
 
 _HF_PREFIX = "https://huggingface.co/"
 _ID_CHARS = set(string.ascii_letters + string.digits + "._-")
@@ -86,13 +128,17 @@ def _licence(out, lic, name, link):
 
 
 def from_checkpoint(path, cfg=None):
-    """Licence, credit and source from an HF checkpoint directory."""
+    """Licence, credit, homepage and source from an HF checkpoint directory."""
     fm = front_matter(path)
     out = {}
     _licence(out, fm.get("license"), fm.get("license_name"), fm.get("license_link"))
     for k in CREDIT_KEYS:
         if fm.get(k):
             out["credit"] = fm[k]
+            break
+    for k in HOMEPAGE_KEYS:
+        if fm.get(k, "").startswith("http"):
+            out["homepage"] = fm[k]
             break
     repo = (cfg or {}).get("_name_or_path")
     if is_repo_id(repo):
@@ -101,7 +147,7 @@ def from_checkpoint(path, cfg=None):
 
 
 def from_gguf(g):
-    """The same three from a GGUF's `general.*` keys."""
+    """The same from a GGUF's `general.*` keys."""
     out = {}
     _licence(out, g.str("general.license", ""), g.str("general.license.name", ""),
              g.str("general.license.link", ""))
@@ -117,6 +163,156 @@ def from_gguf(g):
         if is_repo_id(v):
             out["source"] = v
             break
+    return out
+
+
+# --------------------------------------------------------- what came in ---
+
+# What huggingface_hub leaves beside every file it fetched:
+# <dir>/.cache/huggingface/download/<name>.metadata, whose first line is the
+# commit the snapshot was taken at. Nothing else in a checkpoint records it.
+_DL_CACHE = os.path.join(".cache", "huggingface", "download")
+_SHA1 = re.compile(r"^[0-9a-f]{40}$")
+_SHARD = re.compile(r"^(.+)-\d+-of-(\d+\.safetensors)$")
+
+
+def _commit(fn):
+    try:
+        with open(fn, encoding="utf-8", errors="replace") as f:
+            line = f.readline().strip()
+    except OSError:
+        return ""
+    return line if _SHA1.match(line) else ""
+
+
+def revision(path):
+    """The HuggingFace commit `path` was downloaded at, or "".
+
+    A snapshot's files each have their own .metadata and they agree, so the
+    first that parses answers for the directory. A checkpoint that arrived some
+    other way — a training output, a `cp -r` — has no download cache, and gets
+    no key rather than an invented one.
+    """
+    if os.path.isdir(path):
+        cands = sorted(glob.glob(os.path.join(path, _DL_CACHE, "*.metadata")))
+    else:
+        d, base = os.path.split(path)
+        cands = [os.path.join(d, _DL_CACHE, base + ".metadata"), path + ".metadata"]
+    for fn in cands:
+        rev = _commit(fn)
+        if rev:
+            return rev
+    return ""
+
+
+def source_file(paths):
+    """One name for the input: the GGUF's, the single safetensors', or the
+    pattern the shards share — `model-*-of-00002.safetensors` says what the
+    first shard's name alone does not."""
+    names = [os.path.basename(p) for p in paths]
+    if len(names) == 1:
+        return names[0]
+    m = _SHARD.match(names[0])
+    return "%s-*-of-%s" % (m.group(1), m.group(2)) if m else ",".join(names)
+
+
+def sha256_of(paths, log=None):
+    """sha256 of each file, comma-joined in the order given.
+
+    This is a full read of the input — gigabytes — so the rate goes to the log:
+    it is the disk that sets it, and on a board that is worth knowing.
+    """
+    out, nbytes = [], 0
+    t0 = time.time()
+    for fn in paths:
+        h = hashlib.sha256()
+        with open(fn, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 22), b""):
+                h.update(chunk)
+                nbytes += len(chunk)
+        out.append(h.hexdigest())
+    dt = time.time() - t0
+    if log:
+        log("  sha256 of the input: %.0f MB in %.1f s (%.0f MB/s)"
+            % (nbytes / 1e6, dt, nbytes / 1e6 / max(dt, 1e-9)))
+    return ",".join(out)
+
+
+def from_input(path, files, log=None):
+    """What the input itself contributes: its name, its digest, and the commit
+    it was downloaded at.
+
+    `files` is empty for a source with no weights beside its card — a directory
+    stripped to its README and config — and then there is nothing to hash, so
+    those two keys are simply not produced and whatever the file being retagged
+    already says stands.
+    """
+    out = {}
+    rev = revision(path)
+    if rev:
+        out["revision"] = rev
+    if files:
+        out["source_file"] = source_file(files)
+        out["source_sha256"] = sha256_of(files, log)
+    return out
+
+
+# ------------------------------------------------- what came out of it ---
+
+def family_name(arch, chat, name):
+    """The family as its vendor writes it, or "" when nothing recognises it."""
+    fam = FAMILY_NAMES.get(gendefaults.family(arch, chat, name), "")
+    if fam:
+        return fam
+    hint = (name or "").lower()
+    for pat, disp in NAME_FAMILIES:
+        if pat in hint:
+            return disp
+    return ""
+
+
+def param_count(descs):
+    """Parameters in a tensor table: every element of every tensor in it. A
+    model with tied embeddings stores the matrix once and so counts it once,
+    which is how its vendor counts it too. A padded vocabulary counts its
+    padding, which is a few tenths of a percent and is what the file holds."""
+    return sum(int(d.rows) * int(d.cols) for d in descs)
+
+
+def human_params(n):
+    """1235814400 -> "1.2B", 134515008 -> "135M": the size as a card writes it."""
+    if n >= 1e9:
+        return "%.1fB" % (n / 1e9)
+    if n >= 1e6:
+        return "%.0fM" % (n / 1e6)
+    return "%.0fK" % (n / 1e3)
+
+
+def recipe(weight_type, quant_source, types):
+    """The conversion that shaped the weights, as the command that would do it
+    again. `types` is {tensor name: type} from the table, which is where the
+    effective --lmhead and --embed are read off rather than from argv: `retag`
+    has only the file, and both paths have to reconstruct the same line.
+
+    A file repacked from a GGUF gets no types. They were the source's choices
+    and not this converter's, and `--type q4_1` would misdescribe a file whose
+    matrices came across as whatever they already were.
+    """
+    if quant_source == pnf.SRC_GGUF:
+        return "convert (GGUF repack)"
+    tn = pnf.TYPE_NAMES
+    emb = types.get("embedding")
+    head = types.get("lm_head", emb)        # tied: the embedding is the lm_head
+    out = "convert --type %s" % tn.get(weight_type, "?")
+    if head is not None:
+        # Always, because the default is a policy rather than --type: q4_1
+        # everywhere leaves the output projection at q8_0.
+        out += " --lmhead %s" % tn.get(head, "?")
+    # --embed only where it is a separate matrix and not simply --type; a tied
+    # embedding is the lm_head above and saying it twice would invite a file
+    # whose two halves of one tensor disagree.
+    if "lm_head" in types and emb is not None and emb != weight_type:
+        out += " --embed %s" % tn.get(emb, "?")
     return out
 
 
@@ -140,14 +336,35 @@ def converter_stamp():
 
 def merge(auto, user=None, source=None):
     """The table as it goes into the file: what the source said about itself,
-    then this converter's own stamp, then --meta on top, which wins — the user
-    gave it precisely because the card was wrong or absent."""
+    the keys that follow from it, then this converter's own stamp, then --meta
+    on top, which wins — the user gave it precisely because the card was wrong
+    or absent."""
     auto = dict(auto or {})
     if source:
         auto["source"] = source
+    user = dict(user or {})
+
+    def settled(k):
+        """What a key will end up as. The derived keys below follow --meta, so
+        that correcting `source` by hand moves the links with it."""
+        return user.get(k, auto.get(k, ""))
+
+    repo = settled("source")
+    if is_repo_id(repo):
+        auto["card"] = _HF_PREFIX + repo            # the card is the repo page
+        rev, fn = settled("revision"), settled("source_file")
+        # A shard pattern names no single blob, so a sharded checkpoint points
+        # at the repo rather than at a URL that would 404.
+        deep = rev and fn and "*" not in fn
+        auto["source_url"] = _HF_PREFIX + repo + \
+            ("/blob/%s/%s" % (rev, fn) if deep else "")
+    if settled("license").lower().startswith("llama3"):
+        # The Llama 3 community licence requires this string on anything built
+        # with the model. No other licence in use here asks for wording.
+        auto["notice"] = "Built with Llama"
     auto["converter"] = converter_stamp()
     auto["converted"] = datetime.date.today().isoformat()
-    user = dict(user or {})
+    auto["pinfer_min"] = PINFER_MIN
     out = {}
     for k in ORDER:
         v = user.pop(k, auto.get(k))

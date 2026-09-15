@@ -84,6 +84,7 @@ class Safetensors:
                     break
         if not files:
             raise SystemExit("%s: no safetensors found" % path)
+        self.files = files          # what the metadata table hashes, in read order
         self.index = {}
         self.maps = []
         for fn in files:
@@ -167,10 +168,11 @@ def gguf_producer(g: Gguf, t, rows, cols, dst_type, index=None):
 class Build:
     """The tensor table and the param table, accumulated in write order."""
 
-    def __init__(self, arch, name, weight_type, quant_source, meta=None):
+    def __init__(self, arch, name, weight_type, quant_source, opt=None):
         self.arch, self.name = arch, name
         self.weight_type, self.quant_source = weight_type, quant_source
-        self.meta = meta or {}
+        self.opt = opt              # asked for the metadata table once it is filled
+        self.meta = {}
         self.params = []
         self.tensors = []
         self.preserved = 0
@@ -193,6 +195,12 @@ class Build:
         if pairs:
             log("  gen defaults: %s" % gendefaults.describe(pairs))
 
+    def descs(self):
+        return [d for d, _ in self.tensors]
+
+    def chat_id(self):
+        return next((p.value for p in self.params if p.key == "tok.chat"), -1)
+
     def tensor(self, name, type_, dims, produce, preserved=False):
         d = pnf.TensorDesc(name, type_, dims)
         nb = pnf.tensor_bytes(type_, d.rows, d.cols)
@@ -213,6 +221,10 @@ class Build:
         return eos
 
     def write(self, out_path, tok_blob):
+        # Late, because the parameter count and the types the two big matrices
+        # ended up as are only known now that the table is complete.
+        self.meta = self.opt.metadata(self) if self.opt else {}
+
         def progress(i, n, d):
             if i % 16 == 0 or i == n - 1:
                 sys.stderr.write("\r  writing %d/%d  %s        " % (i + 1, n, d.name))
@@ -442,6 +454,7 @@ def scan_stop_tokens(id_str):
 def convert_gguf(path, out_path, opt):
     g = Gguf(path)
     opt.card = cardmeta.from_gguf(g)
+    opt.src_info = cardmeta.from_input(path, [path], log)
     arch = g.arch
     if arch == "lfm2":
         return convert_lfm2_gguf(g, path, out_path, opt)
@@ -480,7 +493,7 @@ def convert_gguf(path, out_path, opt):
     tied = "output.weight" not in g.by_name
     chat = chat_id_for("llama", "", name, set(id_str),
                        template=g.str("tokenizer.chat_template", ""))
-    b = Build("llama", name, opt.wtype, pnf.SRC_GGUF, meta=opt.metadata())
+    b = Build("llama", name, opt.wtype, pnf.SRC_GGUF, opt)
     b.u32("n_layers", n_layers)
     b.u32("hidden", hidden)
     b.u32("vocab", vocab)
@@ -639,7 +652,7 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
 
     chat = chat_id_for("llama", cfg.get("model_type", ""), name, set(id_str),
                        granite_family=gran is not None, template=hf_chat_template(path))
-    b = Build("llama", name, opt.wtype, pnf.SRC_BF16, meta=opt.metadata())
+    b = Build("llama", name, opt.wtype, pnf.SRC_BF16, opt)
     b.u32("n_layers", n_layers)
     b.u32("hidden", hidden)
     b.u32("vocab", vocab)
@@ -761,7 +774,7 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
 
     tok_blob, id_str, pretok = tokenizer_from_json(os.path.join(path, "tokenizer.json"), vocab)
 
-    b = Build("spark", name, opt.wtype, pnf.SRC_BF16, meta=opt.metadata())
+    b = Build("spark", name, opt.wtype, pnf.SRC_BF16, opt)
     b.u32("n_layers", n_layers)
     b.u32("hidden", hidden)
     b.u32("vocab", vocab)
@@ -874,7 +887,7 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
     tok_blob, id_str, pretok = tokenizer_from_json(
         os.path.join(path, "tokenizer.json"), vocab)
     chat = arch_lfm2.chat_id(hf_chat_template(path))
-    b = Build("lfm2", name, opt.wtype, pnf.SRC_BF16, meta=opt.metadata())
+    b = Build("lfm2", name, opt.wtype, pnf.SRC_BF16, opt)
     _emit_params(b, plan.params)
     b.u32("tok.pretok", pretok)
     b.u32("tok.chat", chat)
@@ -914,7 +927,7 @@ def convert_lfm2_gguf(g, path, out_path, opt):
 
     tok_blob, id_str = tokenizer_from_gguf(g, vocab)
     chat = arch_lfm2.chat_id(g.str("tokenizer.chat_template", ""))
-    b = Build("lfm2", name, opt.wtype, pnf.SRC_GGUF, meta=opt.metadata())
+    b = Build("lfm2", name, opt.wtype, pnf.SRC_GGUF, opt)
     _emit_params(b, plan.params)
     pre = g.str("tokenizer.ggml.pre", "lfm2")
     b.u32("tok.pretok", GGUF_PRETOK.get(pre, arch_lfm2.PRETOK_LFM2))
@@ -1039,7 +1052,7 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
     if (tj.get("normalizer") or {}).get("type") == "NFC":
         log("  note: tokenizer.json asks for an NFC normalizer (see core/tokenizer.c)")
 
-    b = Build("qwen35", name, opt.wtype, pnf.SRC_BF16, meta=opt.metadata())
+    b = Build("qwen35", name, opt.wtype, pnf.SRC_BF16, opt)
     _emit_params(b, plan.params)
     b.u32("tok.pretok", pretok)
     b.u32("tok.chat", arch_qwen35.CHAT_QWEN35)
@@ -1093,7 +1106,7 @@ def convert_qwen35_gguf(g, path, out_path, opt):
            plan.n_layers - n_lin, vocab, len(toks)))
 
     tok_blob, id_str = tokenizer_from_gguf(g, vocab)
-    b = Build("qwen35", name, opt.wtype, pnf.SRC_GGUF, meta=opt.metadata())
+    b = Build("qwen35", name, opt.wtype, pnf.SRC_GGUF, opt)
     _emit_params(b, plan.params)
     pre = g.str("tokenizer.ggml.pre", "qwen35")
     if pre not in GGUF_PRETOK:
@@ -1150,14 +1163,24 @@ class Options:
         self.name, self.max_seq = name, max_seq
         self.meta = dict(meta or {})     # str -> str, written verbatim after the tokenizer
         self.source = source             # --source: the org/name this came from
-        # What the checkpoint or the GGUF said about itself, filled in by
-        # whichever of the two entry points below opened it.
+        # What the checkpoint or the GGUF said about itself, and what the file
+        # on disk is, filled in by whichever entry point below opened it.
         self.card = {}
+        self.src_info = {}
 
-    def metadata(self):
-        """The metadata table: what the source said about itself, this
-        converter's stamp, and --meta on top."""
-        return cardmeta.merge(self.card, self.meta, self.source)
+    def metadata(self, b):
+        """The metadata table: what the source said about itself, what this
+        conversion made of it, this converter's stamp, and --meta on top."""
+        auto = dict(self.card)
+        auto.update(self.src_info)
+        fam = cardmeta.family_name(b.arch, b.chat_id(), b.name)
+        if fam:
+            auto["family"] = fam
+        descs = b.descs()
+        auto["params"] = cardmeta.human_params(cardmeta.param_count(descs))
+        auto["recipe"] = cardmeta.recipe(b.weight_type, b.quant_source,
+                                         {d.name: d.type for d in descs})
+        return cardmeta.merge(auto, self.meta, self.source)
 
 
 def detect_arch(cfg):
@@ -1199,6 +1222,7 @@ def convert(src_path, out_path, opt):
     arch = detect_arch(cfg)
     opt.card = cardmeta.from_checkpoint(src_path, cfg)
     src = Safetensors(src_path)
+    opt.src_info = cardmeta.from_input(src_path, src.files, log)
     return {"llama": convert_llama_hf, "spark": convert_spark_hf,
             "lfm2": convert_lfm2_hf,
             "qwen35": convert_qwen35_hf}[arch](src_path, out_path, opt, cfg, src)
