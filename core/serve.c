@@ -137,6 +137,7 @@ static void req_parse(pn_json_doc *d, pn_json_node *root, const server *sv, req 
     r->echo        = (int)pn_json_num(d, root, "echo", 0);
     r->thinking    = (int)pn_json_num(d, root, "enable_thinking", 0);
     r->full_logits = (int)pn_json_num(d, root, "full_logits", 0);
+    /* absent means the remaining context, which is what -1 asks pn_gen for */
     r->max_tok     = (int)pn_json_num(d, root, "max_tokens", sv->n_predict);
 
     /* chat sends logprobs: true with top_logprobs: N; the older completions
@@ -161,9 +162,11 @@ static void req_parse(pn_json_doc *d, pn_json_node *root, const server *sv, req 
     r->sc.temperature    = (float)pn_json_num(d, root, "temperature", 0.7);
     r->sc.top_p          = (float)pn_json_num(d, root, "top_p", 0.95);
     r->sc.top_k          = (int)pn_json_num(d, root, "top_k", 0);
+    r->sc.min_p          = (float)pn_json_num(d, root, "min_p", 0);
     r->sc.repeat_penalty = (float)pn_json_num(d, root, "repeat_penalty",
                                   pn_json_num(d, root, "repetition_penalty", 1.05));
     r->sc.repeat_last_n  = 256;
+    r->sc.presence_penalty = (float)pn_json_num(d, root, "presence_penalty", 0);
     r->sc.seed           = (uint64_t)pn_json_num(d, root, "seed", 0);
 }
 
@@ -360,16 +363,19 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     }
 
     pn_ctx_reset(c);
+    pn_sampler *s = pn_sampler_new(&r.sc, m->vocab);
+    pn_gen *g = pn_gen_new(c, s, r.max_tok, r.want_lp);
     lpacc la = {0};                  /* completions: the parallel-array shape */
     sbuf content = {0};              /* chat: logprobs.content[] */
-    float *logits = (!chat_mode && r.echo && r.want_lp)
-                  ? prefill_echo(sv, toks, n, r.top_lp, &la)
-                  : pn_forward(c, toks, (uint32_t)n, NULL);
+    if (!chat_mode && r.echo && r.want_lp)
+        pn_gen_prefilled(g, prefill_echo(sv, toks, n, r.top_lp, &la), n);
+    else
+        pn_gen_prompt(g, toks, n);
 
     float *full = NULL;
     if (r.full_logits) {
         full = pn_alloc((size_t)m->vocab * sizeof(float));
-        memcpy(full, logits, (size_t)m->vocab * sizeof(float));
+        memcpy(full, g->logits, (size_t)m->vocab * sizeof(float));
     }
 
     char id[64];
@@ -381,66 +387,66 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
                      "Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
                      "Connection: close\r\n\r\n");
 
-    pn_sampler *s = pn_sampler_new(&r.sc, m->vocab);
-    float *snap = r.want_lp ? pn_alloc((size_t)m->vocab * sizeof(float)) : NULL;
     sbuf acc = {0}, chunk = {0}, lpj = {0};
     char piece[512];
     size_t sent = 0;
-    int produced = 0;
-    const char *finish = "length";
+    const char *finish = NULL;
 
-    while (produced < r.max_tok && c->pos + 1 < c->max_ctx) {
-        /* the sampler works in place, so keep the distribution first */
-        if (snap) memcpy(snap, logits, (size_t)m->vocab * sizeof(float));
-        int32_t tok = pn_sample(s, logits);
-        int stop_here = 0;
-        for (uint32_t i = 0; i < m->n_eos; i++) if (tok == m->eos[i]) stop_here = 1;
-        if (stop_here) { finish = "stop"; break; }
-        pn_sampler_accept(s, tok);
-        produced++;
-
-        int len = piece_of(m, tok, piece, sizeof piece);
-        if (len && !pn_tok_is_control(m->tok, tok)) sb_write(&acc, piece, (size_t)len);
-
-        lpj.n = 0;
-        if (snap && chat_mode) {
-            if (content.n) sb_puts(&content, ",");
-            lp_content(&content, m, tok, snap, r.top_lp);
-            if (r.stream) {
-                sb_puts(&lpj, "{\"content\":[");
-                lp_content(&lpj, m, tok, snap, r.top_lp);
-                sb_puts(&lpj, "]}");
-            }
-        } else if (snap) {
-            lp_add(&la, m, tok, snap, r.top_lp);
-            if (r.stream) {
-                lpacc one = {0};
-                lp_add(&one, m, tok, snap, r.top_lp);
-                lp_json(&one, &lpj);
-                lp_acc_free(&one);
-            }
+    for (;;) {
+        int32_t tok[PN_CHUNK];
+        int got = pn_gen_step(g, tok, PN_CHUNK);
+        if (!got) {
+            /* stop strings are the caller's, so a step only ever finishes on
+             * the model's own token, the cap, or the context */
+            finish = g->finish == PN_FINISH_STOP ? "stop" : "length";
+            break;
         }
+        for (int j = 0; j < got && !finish; j++) {
+            const float *lgt = pn_gen_logits(g, j);
 
-        size_t safe, whole;
-        long hit = stop_scan(acc.n ? acc.p : "", acc.n, &r, &safe);
-        if (hit < 0 && (whole = utf8_safe(acc.p, acc.n)) < safe) safe = whole;
-        if (r.stream) {
-            chunk.n = 0;
-            sb_printf(&chunk, "data: {\"id\":\"%s\",\"object\":\"%s\",\"created\":%ld,"
-                              "\"model\":\"%s\",\"choices\":[{\"index\":0,", id, sobj, created,
-                      m->hdr.name);
-            sb_puts(&chunk, chat_mode ? "\"delta\":{\"content\":\"" : "\"text\":\"");
-            if (safe > sent) sb_esc(&chunk, acc.p + sent, safe - sent);
-            sb_puts(&chunk, chat_mode ? "\"},\"logprobs\":" : "\",\"logprobs\":");
-            if (lpj.n) sb_cat(&chunk, &lpj); else sb_puts(&chunk, "null");
-            sb_puts(&chunk, ",\"finish_reason\":null}]}\n\n");
-            send_all(fd, chunk.p, chunk.n);
+            int len = piece_of(m, tok[j], piece, sizeof piece);
+            if (len && !pn_tok_is_control(m->tok, tok[j])) sb_write(&acc, piece, (size_t)len);
+
+            lpj.n = 0;
+            if (lgt && chat_mode) {
+                if (content.n) sb_puts(&content, ",");
+                lp_content(&content, m, tok[j], lgt, r.top_lp);
+                if (r.stream) {
+                    sb_puts(&lpj, "{\"content\":[");
+                    lp_content(&lpj, m, tok[j], lgt, r.top_lp);
+                    sb_puts(&lpj, "]}");
+                }
+            } else if (lgt) {
+                lp_add(&la, m, tok[j], lgt, r.top_lp);
+                if (r.stream) {
+                    lpacc one = {0};
+                    lp_add(&one, m, tok[j], lgt, r.top_lp);
+                    lp_json(&one, &lpj);
+                    lp_acc_free(&one);
+                }
+            }
+
+            size_t safe, whole;
+            long hit = stop_scan(acc.n ? acc.p : "", acc.n, &r, &safe);
+            if (hit < 0 && (whole = utf8_safe(acc.p, acc.n)) < safe) safe = whole;
+            if (r.stream) {
+                chunk.n = 0;
+                sb_printf(&chunk, "data: {\"id\":\"%s\",\"object\":\"%s\",\"created\":%ld,"
+                                  "\"model\":\"%s\",\"choices\":[{\"index\":0,", id, sobj, created,
+                          m->hdr.name);
+                sb_puts(&chunk, chat_mode ? "\"delta\":{\"content\":\"" : "\"text\":\"");
+                if (safe > sent) sb_esc(&chunk, acc.p + sent, safe - sent);
+                sb_puts(&chunk, chat_mode ? "\"},\"logprobs\":" : "\",\"logprobs\":");
+                if (lpj.n) sb_cat(&chunk, &lpj); else sb_puts(&chunk, "null");
+                sb_puts(&chunk, ",\"finish_reason\":null}]}\n\n");
+                send_all(fd, chunk.p, chunk.n);
+            }
+            sent = safe;
+            if (hit >= 0) { acc.n = (size_t)hit; acc.p[acc.n] = 0; finish = "stop"; }
         }
-        sent = safe;
-        if (hit >= 0) { acc.n = (size_t)hit; acc.p[acc.n] = 0; finish = "stop"; break; }
-
-        logits = pn_forward(c, &tok, 1, NULL);
+        if (finish) break;
     }
+    int produced = g->n_tokens;
 
     sbuf out = {0};
     if (r.stream) {
@@ -478,7 +484,8 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     if (lora) { c->lora = NULL; pn_lora_free(lora, m); }
     sb_free(&out); sb_free(&acc); sb_free(&chunk); sb_free(&lpj); sb_free(&content);
     lp_acc_free(&la);
-    free(full); free(snap); free(toks);
+    free(full); free(toks);
+    pn_gen_free(g);
     pn_sampler_free(s);
     if (ch) pn_chat_free(ch);
     pn_json_free(&d);
@@ -539,7 +546,7 @@ static void serve_one(server *sv, int fd) {
 
 int pn_serve_main(int argc, char **argv) {
     const char *model_path = NULL, *host = "127.0.0.1";
-    int port = 8000, ctx = 4096, n_predict = 512, warm = 1;
+    int port = 8000, ctx = 4096, n_predict = -1, warm = 1;
 
     for (int i = 1; i < argc; i++) {    /* argv[0] is the subcommand */
         const char *a = argv[i];
@@ -556,7 +563,9 @@ int pn_serve_main(int argc, char **argv) {
     if (!model_path) model_path = pn_find_model();
     if (!model_path) {
         fprintf(stderr, "usage: pinfer serve <model.pnf> [-p port] [-c ctx] [-t threads]"
-                        " [-n max] [--no-warm]\n");
+                        " [-n max] [--no-warm]\n"
+                        "\n-n is the default cap on a request without max_tokens; the default\n"
+                        "is -1, meaning whatever is left of the context.\n");
         return 1;
     }
 

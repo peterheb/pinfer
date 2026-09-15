@@ -572,17 +572,20 @@ core/model.c        mmap, bind by canonical name, prefault, param lookup
 core/pool.c         the thread pool: spin, then park; one atomic as the barrier
 core/tokenizer.c    byte-level BPE and the hand-coded pre-tokenizer flavours
 core/chat.c         the chat templates, thirty lines of C each, no Jinja
-core/sampler.c      top-k / top-p / temperature / repetition, and log-probs
+core/sampler.c      top-k / top-p / min-p / temperature / penalties, log-probs
+core/generate.c     one generation step, shared by the chat loop and the server
 core/adapters.c     steering vectors and LoRA, and the two hook points
 core/serve.c        the HTTP server, including OpenAI `logprobs`
 core/cli.c          chat, run, serve, bench, ppl, logits, tokenize, info
 arch/llama.c        RMSNorm, GQA, RoPE, SwiGLU
 arch/spark.c        3:1 sliding/full attention, per-type RoPE, head gate, GeGLU
 arch/lfm2.c         6 attention layers and 10 gated short-conv layers
+arch/qwen35.c       Gated DeltaNet recurrence 3 layers in 4, gated attention
 backend/kernels.h   the seam: every function that touches a weight byte
 backend/ref/        scalar C, the definition of correct
 backend/neon-dp/    ARMv8.2: SDOT, fp16, the by-element panel
 backend/neon/       ARMv8.0: SMULL/SMLAL/SADALP, the same layouts
+backend/avx2/       x86-64: VPMADDUBSW/VPMADDWD, the eight-row panel
 tools/pinfer_tools/ convert, info, compare, ref, steer, export-lora, merge,
                     nllcmp, steer-sweep, template-check, bytebudget,
                     decodefit
@@ -689,8 +692,17 @@ next person. Both logs record software prefetch in the decode dot measuring
 and `backend/neon/CLIMB.md` records two ways of working around a busy board
 that are both invalid: there is no substitute for a quiet one.
 
-## Model licences
+## Licences
 
+The code is **Apache-2.0** (`LICENSE`). The model files are each under their
+authors' terms, which a converted `.pnf` inherits; the converter writes the
+licence it found on the model card into the file's metadata table, and
+`pinfer info` prints it.
+
+- **SmolLM2, SmolLM3, Granite 4, Qwen3.5** are Apache-2.0.
+- **Llama 3.2** is under the Llama 3.2 Community License, which permits
+  redistribution of derivatives with the licence and a "Built with Llama"
+  notice attached; the checkpoints themselves are gated on Hugging Face.
 - **LFM2 / LFM2.5** are under the **LFM Open License**. It permits research,
   personal and commercial use, and it permits redistribution — including of
   converted files — provided the licence travels with them and modifications

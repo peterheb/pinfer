@@ -169,6 +169,111 @@ void pn_ctx_free(pn_ctx *c) {
     free(c);
 }
 
+/* ----------------------------------------------------------- snapshot -- */
+
+/* What a snapshot has to hold is decided by which state a later position
+ * overwrites. A full-attention layer's KV is not overwritten - slot p belongs
+ * to token p forever - so moving `pos` back is the whole of rewinding it, in
+ * either flavour of snapshot. The three that are overwritten are copied:
+ *
+ *   conv carry    [width-1][channels] per conv and linear layer
+ *   delta state   [lin_v_heads][lin_k_dim][lin_v_dim] per linear layer
+ *   window ring   [n_kv_heads][window + PN_CHUNK][head_dim] fp16 k and v,
+ *                 `full` only
+ *
+ * A light snapshot leaves the rings alone and is good for a rewind of at most
+ * PN_CHUNK positions, because a ring holds PN_CHUNK slots more than the window
+ * (the comment in pn_ctx_new says why they are there): after D positions the
+ * oldest slot still wanted is D - PN_CHUNK - 1 slots from being clobbered.
+ *
+ * On this tree, and this is the whole reason for having two sizes:
+ *
+ *   lfm2.5-350m   light  10 conv x 2 x 1024 x 4                    =  0.08 MB
+ *   qwen3.5-0.8b  light  18 linear x 16x128x128 x 4 of delta state = 18.9 MB
+ *                        plus 18 x 3 x 6144 x 4 of carry           =  1.3 MB
+ *   spark-1.7b    light  nothing but pos: every layer is attention =  0
+ *                 full   21 window x 2 heads x 576 x 256 x 2 x 2   = 24.8 MB
+ *
+ * pn_snap_take on qwen3.5-0.8b - 20.2 MB, the largest of the three - measures
+ * 0.5 ms on this desktop (tests/snapcheck, avx2), which is a fraction of a
+ * decode step: one snapshot per prompt costs nothing, and even one per token
+ * would be affordable if it ever had to be. */
+struct pn_snap {
+    const pn_model *m;
+    uint32_t pos;
+    int      full;
+    float    *state[PN_MAX_LAYERS];   /* conv carry */
+    float    *lin[PN_MAX_LAYERS];     /* delta-rule state */
+    uint16_t *k[PN_MAX_LAYERS], *v[PN_MAX_LAYERS];   /* window rings, full only */
+    size_t    n_state[PN_MAX_LAYERS], n_lin[PN_MAX_LAYERS], n_ring[PN_MAX_LAYERS];
+};
+
+pn_snap *pn_snap_new(const pn_ctx *c, int full) {
+    pn_snap *s = pn_alloc(sizeof *s);
+    s->m = c->m;
+    s->full = full;
+    for (uint32_t l = 0; l < c->m->n_layers; l++) {
+        const pn_layer_geom *g = &c->m->geom[l];
+        const pn_kv *kv = &c->kv[l];
+        if (kv->state) {
+            s->n_state[l] = (size_t)(g->conv_width - 1) * g->conv_channels;
+            s->state[l] = pn_alloc(s->n_state[l] * sizeof(float));
+        }
+        if (kv->lin) {
+            s->n_lin[l] = (size_t)g->lin_v_heads * g->lin_k_dim * g->lin_v_dim;
+            s->lin[l] = pn_alloc(s->n_lin[l] * sizeof(float));
+        }
+        if (full && kv->k && g->window) {
+            s->n_ring[l] = (size_t)g->n_kv_heads * kv->cap * g->head_dim;
+            s->k[l] = pn_alloc(s->n_ring[l] * sizeof(uint16_t));
+            s->v[l] = pn_alloc(s->n_ring[l] * sizeof(uint16_t));
+        }
+    }
+    return s;
+}
+
+void pn_snap_take(pn_snap *s, const pn_ctx *c) {
+    if (c->m != s->m) pn_die("snapshot taken from a different model");
+    s->pos = c->pos;
+    for (uint32_t l = 0; l < c->m->n_layers; l++) {
+        const pn_kv *kv = &c->kv[l];
+        if (s->state[l]) memcpy(s->state[l], kv->state, s->n_state[l] * sizeof(float));
+        if (s->lin[l])   memcpy(s->lin[l], kv->lin, s->n_lin[l] * sizeof(float));
+        if (s->k[l]) {
+            memcpy(s->k[l], kv->k, s->n_ring[l] * sizeof(uint16_t));
+            memcpy(s->v[l], kv->v, s->n_ring[l] * sizeof(uint16_t));
+        }
+    }
+}
+
+void pn_snap_restore(pn_ctx *c, const pn_snap *s) {
+    if (c->m != s->m) pn_die("snapshot restored into a different model");
+    if (c->pos < s->pos)
+        pn_die("snapshot is from position %u, ahead of the context's %u", s->pos, c->pos);
+    if (!s->full && c->pos - s->pos > PN_CHUNK)
+        pn_die("light snapshot cannot rewind %u positions (at most %d); "
+               "take it with full = 1", c->pos - s->pos, PN_CHUNK);
+    for (uint32_t l = 0; l < c->m->n_layers; l++) {
+        pn_kv *kv = &c->kv[l];
+        if (s->state[l]) memcpy(kv->state, s->state[l], s->n_state[l] * sizeof(float));
+        if (s->lin[l])   memcpy(kv->lin, s->lin[l], s->n_lin[l] * sizeof(float));
+        if (s->k[l]) {
+            memcpy(kv->k, s->k[l], s->n_ring[l] * sizeof(uint16_t));
+            memcpy(kv->v, s->v[l], s->n_ring[l] * sizeof(uint16_t));
+        }
+    }
+    c->pos = s->pos;
+    pn_act_drop(c);   /* the int8 copy describes an activation from the future */
+}
+
+void pn_snap_free(pn_snap *s) {
+    if (!s) return;
+    for (uint32_t l = 0; l < s->m->n_layers; l++) {
+        free(s->state[l]); free(s->lin[l]); free(s->k[l]); free(s->v[l]);
+    }
+    free(s);
+}
+
 /* ------------------------------------------------------------ rmsnorm -- */
 
 typedef struct { float *out; const float *in, *w; uint32_t n; float eps; } norm_job;

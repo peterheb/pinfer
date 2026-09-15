@@ -182,6 +182,25 @@ pn_ctx  *pn_ctx_new(pn_model *m, uint32_t max_ctx);
 void     pn_ctx_free(pn_ctx *c);
 void     pn_ctx_reset(pn_ctx *c);
 
+/* ---------------------------------------------------------- snapshot -- */
+
+/* Rewinding the context to an earlier position. Moving `pos` back is enough
+ * for a full-attention layer - each slot below pos was written by its own
+ * token and by nothing later - but not for the state that is overwritten in
+ * place: a conv layer's carry rows, a linear layer's delta state, and a
+ * window layer's ring.
+ *
+ * A snapshot always holds pos, the carries and the delta states. A `full` one
+ * also copies every window layer's ring and may be restored from any later
+ * position; a light one may only be restored while c->pos - s->pos <= PN_CHUNK,
+ * because that is exactly the slack a ring carries (see pn_ctx_new). */
+typedef struct pn_snap pn_snap;
+
+pn_snap *pn_snap_new(const pn_ctx *c, int full);
+void     pn_snap_take(pn_snap *s, const pn_ctx *c);
+void     pn_snap_restore(pn_ctx *c, const pn_snap *s);
+void     pn_snap_free(pn_snap *s);
+
 /* Run n tokens from the context's current position. Returns the final
  * position's logits (owned by the context). If `all` is non-NULL it receives
  * every position's logits, [n][vocab]. */
@@ -284,8 +303,10 @@ uint32_t pn_tok_vocab_size(pn_tokenizer *t);
 typedef struct {
     float    temperature, top_p;
     int      top_k;
+    float    min_p;            /* drop p < min_p * p_max after temperature; 0 = off */
     float    repeat_penalty;
     int      repeat_last_n;
+    float    presence_penalty; /* subtracted from every token already generated */
     uint64_t seed;
 } pn_sampler_cfg;
 
@@ -295,11 +316,54 @@ pn_sampler *pn_sampler_new(const pn_sampler_cfg *cfg, uint32_t vocab);
 void        pn_sampler_free(pn_sampler *s);
 int32_t     pn_sample(pn_sampler *s, float *logits);
 void        pn_sampler_accept(pn_sampler *s, int32_t tok);
+/* Undo up to PN_CHUNK accepts: both the repetition ring and the presence
+ * counts return to what they were at the mark. Speculative decoding drafts a
+ * few tokens, accepts them, and takes back the ones the verify step rejects. */
+void        pn_sampler_mark(pn_sampler *s);
+void        pn_sampler_rewind(pn_sampler *s);
 
 /* Shared by `logits`, `--show-top` and the server's logprobs: the top-k of a
  * logit vector with log-probabilities. `idx`/`logp` get k entries, best first.
  * Returns log(sum exp) so callers can convert any logit. */
 float pn_topk_logprobs(const float *logits, uint32_t vocab, int k, int32_t *idx, float *logp);
+
+/* ------------------------------------------------------------ generate -- */
+
+/* One generation step, shared by the chat loop and the server so there is one
+ * copy of "sample, feed it back, decide whether to stop" (core/generate.c).
+ *
+ * A step returns how many tokens it produced rather than one token, so that
+ * speculative decoding can later return a verified run of them without any
+ * caller changing. Zero means generation is over and `finish` says why. */
+enum { PN_FINISH_NONE = 0, PN_FINISH_STOP, PN_FINISH_LENGTH, PN_FINISH_CTX };
+
+typedef struct pn_gen {
+    pn_ctx     *ctx;
+    pn_sampler *samp;
+    int      max_tokens;      /* -1: until the model stops or the context fills */
+    int      finish;          /* PN_FINISH_* */
+    int      n_tokens;        /* produced so far; a stop token is not one */
+    int      n_prompt;
+    double   ms_prefill, ms_decode;
+
+    /* the pre-sampling distributions of the last step, when asked for */
+    float   *keep;
+    int      n_keep, keep_cap;
+    float   *logits;          /* live, owned by the context */
+} pn_gen;
+
+/* `keep_logits` makes pn_gen_logits work, at one vocab-sized copy per token. */
+pn_gen *pn_gen_new(pn_ctx *c, pn_sampler *s, int max_tokens, int keep_logits);
+void    pn_gen_free(pn_gen *g);
+int     pn_gen_prompt(pn_gen *g, const int32_t *toks, int n);
+/* The caller ran the prompt through the context itself (the server's `echo`
+ * path prefills in its own chunk loop to collect every position's logits). */
+void    pn_gen_prefilled(pn_gen *g, float *logits, int n_prompt);
+int     pn_gen_step(pn_gen *g, int32_t *out, int max_out);
+/* The vector that produced out[i] of the last step, or NULL. Valid also at
+ * i = 0 after a step that returned 0 with finish == PN_FINISH_STOP: that is
+ * the distribution the stop token came from. */
+const float *pn_gen_logits(const pn_gen *g, int i);
 
 /* ----------------------------------------------------------------- chat -- */
 

@@ -5,6 +5,7 @@
 /tests/fp16check
 /tests/kcheck
 /tests/membw
+/tests/snapcheck
 /tests/tokcheck
 __pycache__/
 *.egg-info/

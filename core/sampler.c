@@ -20,6 +20,27 @@ struct pn_sampler {
     int32_t *hist;
     int      hist_n, hist_cap, hist_pos;
     cand    *buf;
+
+    /* The presence penalty is over the whole generation, so it is a count per
+     * vocabulary id rather than a window. `seen_list` is the ids whose count
+     * is non-zero, in the order they first appeared, so applying the penalty
+     * costs one pass over the tokens actually used and not over the vocabulary.
+     * Saturating, because uint16 runs out after 65535 copies of one token and
+     * a penalty does not care which side of that it is on. */
+    uint16_t *seen;
+    int32_t  *seen_list;
+    int       seen_n;
+
+    /* Undoing up to PN_CHUNK accepts. The counts come back by decrementing the
+     * tokens accepted since the mark; the list by truncation, because an id
+     * whose count was already non-zero at the mark cannot reach zero again
+     * before it, so everything that has to go is its tail. The repetition ring
+     * needs its clobbered slots kept: an accept overwrites one and the value
+     * that was there is not recoverable from anything else. */
+    int32_t undo[PN_CHUNK];
+    int     undo_n, undo_over, marked;
+    int32_t save[PN_CHUNK];
+    int     save_n, mark_pos, mark_n, mark_seen_n;
 };
 
 static inline uint32_t xs(uint64_t *s) {   /* xorshift64* */
@@ -38,19 +59,56 @@ pn_sampler *pn_sampler_new(const pn_sampler_cfg *cfg, uint32_t vocab) {
     s->hist_cap = cfg->repeat_last_n > 0 ? cfg->repeat_last_n : 1;
     s->hist = pn_alloc((size_t)s->hist_cap * sizeof(int32_t));
     s->buf = pn_alloc((size_t)vocab * sizeof *s->buf);
+    s->seen = pn_alloc((size_t)vocab * sizeof(uint16_t));
+    s->seen_list = pn_alloc((size_t)vocab * sizeof(int32_t));
     return s;
 }
 
 void pn_sampler_free(pn_sampler *s) {
     if (!s) return;
-    free(s->hist); free(s->buf); free(s);
+    free(s->hist); free(s->buf); free(s->seen); free(s->seen_list); free(s);
 }
 
 void pn_sampler_accept(pn_sampler *s, int32_t tok) {
+    if (tok >= 0 && (uint32_t)tok < s->vocab) {
+        if (s->seen[tok] == 0) s->seen_list[s->seen_n++] = tok;
+        if (s->seen[tok] < 0xFFFF) s->seen[tok]++;
+    }
+    if (s->undo_n < PN_CHUNK) s->undo[s->undo_n++] = tok;
+    else s->undo_over = 1;
+
     if (s->cfg.repeat_last_n <= 0) return;
     s->hist[s->hist_pos] = tok;
     s->hist_pos = (s->hist_pos + 1) % s->hist_cap;
     if (s->hist_n < s->hist_cap) s->hist_n++;
+}
+
+void pn_sampler_mark(pn_sampler *s) {
+    s->mark_pos = s->hist_pos;
+    s->mark_n = s->hist_n;
+    s->mark_seen_n = s->seen_n;
+    s->undo_n = s->undo_over = 0;
+    s->marked = 1;
+    /* the ring slots the next PN_CHUNK accepts would write over */
+    s->save_n = s->hist_cap < PN_CHUNK ? s->hist_cap : PN_CHUNK;
+    for (int i = 0; i < s->save_n; i++)
+        s->save[i] = s->hist[(s->hist_pos + i) % s->hist_cap];
+}
+
+void pn_sampler_rewind(pn_sampler *s) {
+    if (!s->marked) pn_die("sampler rewind without a mark");
+    if (s->undo_over) pn_die("sampler rewind of more than %d accepts", PN_CHUNK);
+    for (int i = 0; i < s->undo_n; i++) {
+        int32_t t = s->undo[i];
+        if (t >= 0 && (uint32_t)t < s->vocab && s->seen[t] && s->seen[t] != 0xFFFF)
+            s->seen[t]--;
+    }
+    s->seen_n = s->mark_seen_n;
+    for (int i = 0; i < s->save_n; i++)
+        s->hist[(s->mark_pos + i) % s->hist_cap] = s->save[i];
+    s->hist_pos = s->mark_pos;
+    s->hist_n = s->mark_n;
+    s->undo_n = 0;
 }
 
 static int cmp_desc(const void *a, const void *b) {
@@ -114,6 +172,14 @@ int32_t pn_sample(pn_sampler *s, float *logits) {
         }
     }
 
+    /* vLLM's semantics, and what the Qwen and Granite cards ask for: a flat
+     * subtraction from every token that has appeared at all, applied to the
+     * logit before the temperature. Independent of the repetition penalty
+     * above, which is a ratio over a window. */
+    if (s->cfg.presence_penalty != 0.0f)
+        for (int i = 0; i < s->seen_n; i++)
+            logits[s->seen_list[i]] -= s->cfg.presence_penalty;
+
     if (s->cfg.temperature <= 0.0f) {            /* greedy */
         int32_t best = 0;
         float bv = logits[0];
@@ -145,6 +211,18 @@ int32_t pn_sample(pn_sampler *s, float *logits) {
             acc = 0;
             for (i = 0; i < V; i++) { acc += s->buf[i].p; if (acc >= s->cfg.top_p) { i++; break; } }
         }
+        n = i;
+    }
+
+    /* min_p is a floor relative to the best candidate rather than a share of
+     * the mass: on a confident distribution it keeps one or two tokens where
+     * top_p would still admit a long tail, and on a flat one it keeps many.
+     * Both cutoffs are prefixes of the same sorted list, so the order the two
+     * are applied in does not matter. */
+    if (s->cfg.min_p > 0.0f && n > 1) {
+        float thr = s->cfg.min_p * s->buf[0].p;
+        uint32_t i = 1;
+        while (i < n && s->buf[i].p >= thr) i++;
         n = i;
     }
 

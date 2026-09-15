@@ -1,0 +1,174 @@
+/* Snapshot and restore, against the only definition that means anything: the
+ * same context, run forward twice from the same point, has to produce the same
+ * tokens and the same bits.
+ *
+ *     ./tests/snapcheck models/qwen3.5-0.8b.pnf [...]
+ *
+ * One model per family, because what a snapshot has to hold is exactly what
+ * the families differ in - lfm2 carries conv rows, qwen3.5 a delta-rule state,
+ * spark a ring per sliding layer - and a snapshot that quietly forgets one of
+ * them still produces plausible text.
+ *
+ * Two sizes are checked separately, and both are checked from a position past
+ * the end of the longest ring, where a window layer has begun overwriting
+ * itself - before that point every snapshot is trivially right. A light one is
+ * restored after exactly PN_CHUNK tokens, the boundary it claims to be good
+ * for; a full one after 100, which is past it, so only the copied rings can
+ * make that come out right.
+ */
+#include "pinfer.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define N_PROMPT  40
+#define N_GEN     20
+#define N_DIVERGE 100
+#define CTX       2048
+
+static int g_bad = 0;
+
+static void fail(const char *what, const char *why) {
+    printf("FAIL %s: %s\n", what, why);
+    g_bad++;
+}
+
+static int32_t argmax(const float *logits, uint32_t vocab) {
+    int32_t best = 0;
+    for (uint32_t i = 1; i < vocab; i++) if (logits[i] > logits[best]) best = (int32_t)i;
+    return best;
+}
+
+/* Greedy decode n tokens from wherever the context is, recording each step's
+ * argmax and keeping the last distribution. Deliberately not pn_gen: this has
+ * to exercise pn_forward and nothing else. */
+/* `from` is the distribution the first token comes out of. It is passed in
+ * rather than read from the context because c->logits is the last vector the
+ * engine computed and a snapshot does not rewind it: a caller holds the logits
+ * it was handed, which is exactly what pn_gen does. */
+static void run(pn_ctx *c, const float *from, int n, int32_t *toks, float *last) {
+    pn_model *m = c->m;
+    const float *logits = from;
+    for (int i = 0; i < n; i++) {
+        toks[i] = argmax(logits, m->vocab);
+        logits = pn_forward(c, &toks[i], 1, NULL);
+    }
+    if (last) memcpy(last, logits, (size_t)m->vocab * sizeof(float));
+}
+
+static void same(const char *what, pn_model *m, int n, const int32_t *a, const int32_t *b,
+                 const float *la, const float *lb) {
+    for (int i = 0; i < n; i++)
+        if (a[i] != b[i]) {
+            char msg[128];
+            snprintf(msg, sizeof msg, "token %d is %d, was %d", i, b[i], a[i]);
+            fail(what, msg);
+            return;
+        }
+    if (memcmp(la, lb, (size_t)m->vocab * sizeof(float)) != 0) {
+        fail(what, "the same tokens, but the logits are not bit-identical");
+        return;
+    }
+    printf("ok   %s: %d tokens and %u logits identical\n", what, n, m->vocab);
+}
+
+/* The longest window ring, i.e. the position past which a sliding layer has
+ * started overwriting slots a snapshot might still want. Zero when every
+ * attention layer sees the whole context. */
+static uint32_t ring_cap(const pn_ctx *c) {
+    uint32_t cap = 0;
+    for (uint32_t l = 0; l < c->m->n_layers; l++)
+        if (c->m->geom[l].window && c->kv[l].cap > cap) cap = c->kv[l].cap;
+    return cap;
+}
+
+/* Snapshot at the context's current position, diverge by `diverge` tokens,
+ * restore, and require the next N_GEN to be the same tokens and the same bits
+ * as they were before the divergence. */
+static void round_trip(const char *what, pn_ctx *c, int full, int diverge) {
+    pn_model *m = c->m;
+    uint32_t at = c->pos;
+    int32_t a[N_GEN], b[N_GEN], *waste = pn_alloc((size_t)diverge * sizeof(int32_t));
+    size_t vb = (size_t)m->vocab * sizeof(float);
+    float *l0 = pn_alloc(vb), *la = pn_alloc(vb), *lb = pn_alloc(vb);
+    memcpy(l0, c->logits, vb);
+
+    pn_snap *s = pn_snap_new(c, full);
+    pn_snap_take(s, c);
+    run(c, l0, N_GEN, a, la);
+    pn_snap_restore(c, s);
+    if (c->pos != at) fail(what, "pos did not come back");
+
+    /* the divergence is a different continuation, not the same one twice: it
+     * starts from the wrong distribution on purpose */
+    run(c, la, diverge, waste, NULL);
+    pn_snap_restore(c, s);
+    run(c, l0, N_GEN, b, lb);
+    same(what, m, N_GEN, a, b, la, lb);
+
+    pn_snap_restore(c, s);
+    memcpy(c->logits, l0, vb);
+    pn_snap_free(s);
+    free(waste); free(l0); free(la); free(lb);
+}
+
+static void check_file(const char *path) {
+    pn_model m;
+    pn_model_load(&m, path);
+    pn_ctx *c = pn_ctx_new(&m, CTX);
+
+    /* Long enough that every window layer has wrapped, so the ring case is
+     * actually the ring case, and short enough to leave room to diverge. */
+    uint32_t cap = ring_cap(c);
+    uint32_t n_prompt = cap ? cap + 8 : N_PROMPT;
+    if (n_prompt + N_DIVERGE + N_GEN + 8 > c->max_ctx)
+        pn_die("%s: context %u is too small for this check", path, c->max_ctx);
+
+    printf("%s: %s, %u layers, vocab %u, ring %u, prompt %u\n",
+           path, m.arch->name, m.n_layers, m.vocab, cap, n_prompt);
+
+    int32_t *prompt = pn_alloc((size_t)n_prompt * sizeof(int32_t));
+    for (uint32_t i = 0; i < n_prompt; i++) prompt[i] = (int32_t)((i + 1) % m.vocab);
+
+    pn_ctx_reset(c);
+    pn_forward(c, prompt, n_prompt, NULL);
+
+    /* PN_CHUNK is exactly the slack a ring carries, so this is the boundary a
+     * light snapshot claims to be good for and not a token inside it. */
+    round_trip("light, rewound PN_CHUNK", c, 0, PN_CHUNK);
+    round_trip("full, rewound 100", c, 1, N_DIVERGE);
+
+    /* And what each costs, which is the whole reason for having two sizes. */
+    pn_snap *light = pn_snap_new(c, 0), *full = pn_snap_new(c, 1);
+    double ms[2];
+    pn_snap *which[2] = { light, full };
+    for (int k = 0; k < 2; k++) {
+        pn_snap_take(which[k], c);            /* once to warm the pages */
+        double t0 = pn_time_ms();
+        for (int i = 0; i < 20; i++) pn_snap_take(which[k], c);
+        ms[k] = (pn_time_ms() - t0) / 20.0;
+    }
+    printf("     pn_snap_take: light %.2f ms, full %.2f ms\n", ms[0], ms[1]);
+
+    pn_snap_free(light);
+    pn_snap_free(full);
+    free(prompt);
+    pn_ctx_free(c);
+    pn_model_free(&m);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: tests/snapcheck <model.pnf> [...]\n");
+        return 1;
+    }
+    printf("backend: %s\n", pn_backend_name);
+    for (int i = 1; i < argc; i++) {
+        if (access(argv[i], R_OK) != 0) { printf("skip %s: not here\n", argv[i]); continue; }
+        check_file(argv[i]);
+    }
+    printf("%s: %d failures\n", g_bad ? "FAIL" : "ok", g_bad);
+    return g_bad != 0;
+}

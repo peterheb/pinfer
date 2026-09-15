@@ -84,9 +84,12 @@ void pn_set_nthreads(int n) { if (n > 0) g_nthreads = n; }
  * for someone is the kind of help that wastes an afternoon. */
 const char *pn_find_model(void) {
     static char found[1024];
+    char list[2048] = "";
+    size_t at = 0;
     const char *dirs[] = { "models", "." };
-    int n = 0;
+    int n = 0, in = 0;
     for (int d = 0; d < 2 && n == 0; d++) {
+        in = d;
         DIR *dp = opendir(dirs[d]);
         if (!dp) continue;
         struct dirent *e;
@@ -94,10 +97,16 @@ const char *pn_find_model(void) {
             const char *dot = strrchr(e->d_name, '.');
             if (!dot || strcmp(dot, ".pnf")) continue;
             if (++n == 1) snprintf(found, sizeof found, "%s/%s", dirs[d], e->d_name);
+            /* the names too, because "say which one" without saying what the
+             * choices are is a directory listing away from being useful */
+            if (at < sizeof list - 1)
+                at += (size_t)snprintf(list + at, sizeof list - at, "%s%s",
+                                       n > 1 ? " " : "", e->d_name);
+            if (at >= sizeof list) at = sizeof list - 1;
         }
         closedir(dp);
     }
     if (n == 1) return found;
-    if (n > 1) pn_die("several .pnf files here - say which one");
+    if (n > 1) pn_die("several .pnf files in %s - say which one: %s", dirs[in], list);
     return NULL;
 }

@@ -619,3 +619,68 @@ Rough line counts, to be held to:
 About 6.8k lines of C for three archs and three backends, against 8.3k for
 one arch and one backend today. If a milestone pushes `core/` past 4k,
 something has been abstracted that should have been measured instead.
+
+## 17. Second build session: M6–M10
+
+Everything below M5 was the engine. These are the parts that make it usable
+by someone who did not build it, ordered so each lands on the last and the
+one with a risk in it is gated by a measurement, not an opinion.
+
+- **M6 — one primitive, one loop.** `pn_snap_new` / `pn_snap_take` / `pn_snap_restore`
+  for the state that cannot be rewound by moving `pos`: a conv layer's carry
+  rows, a linear layer's delta state, and a window layer's ring. Attention
+  KV rewinds by `pos` alone; the ring already carries `PN_CHUNK` slots of
+  slack, so a rewind of ≤ 64 positions needs no copy there. A shared
+  generation step in `core/generate.c` that both the chat loop and the server
+  drive, replacing the two copies of the loop. The sampler gains `min_p`,
+  `presence_penalty`, and a mark/rewind on its repetition history. The default
+  token cap becomes -1 (the context is the bound) and the CLI prints
+  `[length]` when it was the cap that stopped generation. `--system`;
+  `--file` reads a pipe; a missing `.pnf` names itself in the error.
+  Acceptance: `make check` unchanged; `PN_NO_I8=1 logits --ids` byte-identical
+  before and after on one model per arch; snapshot → 20 tokens → restore →
+  the same 20 tokens gives identical logits on lfm2, qwen35 and spark.
+- **M7 — the server.** One thread and `poll()`: the listen socket plus up to
+  16 clients, non-blocking reads into a per-client buffer capped at 1 MB, a
+  30 s idle timeout, a FIFO of complete requests, and a zero-timeout poll once
+  per generated token so a slow client or a new connection is serviced
+  mid-stream. A full queue is a 503 with `Retry-After`; a failed write aborts
+  that generation. Prefix reuse across requests: the previous transcript's
+  tokens (prompt and what was generated) are kept; the longest common prefix
+  is kept in the cache; a divergence inside the previous answer restores the
+  end-of-prompt snapshot; a shorter prefix re-prefills from zero. Startup
+  prints the context in tokens and that it is kept across requests; each
+  request logs `prefix N of M`. Acceptance: two clients, one slow-walking a
+  header, the other gets its answer; a three-turn conversation's third
+  request prefills only its last turn; `template-check` still passes through
+  the server path.
+- **M8 — defaults and reasoning.** `gen.temperature`, `gen.top_p`,
+  `gen.top_k`, `gen.min_p`, `gen.presence`, `gen.repeat` written by the
+  converter from `generation_config.json`, overridden by a per-family table
+  of what the model card asks for, with a `gen.think.*` set where the vendor
+  gives one. Precedence in the engine: file, then `PINFER_OPTS`, then argv;
+  `-v` says which applied; the server uses the file's values for any field a
+  request omits. `PINFER_MODEL`. A thinking budget (`--think-budget N`): past
+  N reasoning tokens the block is closed for the model and it answers.
+  `reasoning_effort` on the request, mapped to Granite 4.2's low-effort flag
+  and ignored elsewhere. Acceptance: `pinfer info` shows the gen table on
+  every converted file; `template-check` covers the effort flag.
+- **M9 — prompt lookup decoding.** Gate: `pn_forward` timed at T = 1, 2, 4,
+  8 on the Pi 5; the feature is worth building only if a chunk of 5 costs
+  under ~1.3 decode steps on the 1B. Then: an n-gram drafter over the tokens
+  already in the context, a verify step over the M6 primitive, exact under
+  sampling (draw from each verified distribution, stop at the first draw
+  that differs from the draft), on by default, acceptance rate in `bench`.
+  Acceptance: greedy output byte-identical with and without; decode on a
+  summarise-this prompt improves by the amount the T-timing predicts.
+- **M10 — JSON mode.** `response_format: {"type": "json_object"}` and
+  `--json`: any valid JSON and nothing else. A byte automaton of about ten
+  states plus a depth counter; at load, every vocabulary token is run through
+  it from every state and its end state, net depth and minimum depth are
+  tabled, so the per-token mask is one scan. Applied only after a think block
+  closes; EOS forced when the top-level value closes. Acceptance: 200
+  requests on three models parse with the tree's own `json.c`; decode cost
+  of the mask under 1% on the 135M.
+- **Publishing.** Apache-2.0, a remote, the converter filling `license`,
+  `source` and `converter` into the metadata table, the notebooks' URLs, a
+  tag, and the `.pnf` files on HuggingFace.

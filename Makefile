@@ -8,6 +8,7 @@
 #   make ARCH="llama lfm2"        only these architectures (default: all)
 #   make check                    host-side tests on the ref backend
 #   make check-c / check-python   just the compiler half / just the model half
+#   make check-snap               snapshot / restore over the model files
 #   make check-native             the rest, on the board
 #   make remote HOST=pi           rsync + make + bench over ssh
 #
@@ -147,7 +148,14 @@ tests/kcheck: tests/kcheck.c $(KCHECK_OBJ)
 tests/membw: tests/membw.c
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/membw.c $(LDFLAGS)
 
-check: check-c check-python
+# snapcheck is the other kind of test: it wants real models and the whole
+# engine, everything but the command line's own main().
+ENGINE_OBJ := $(filter-out core/cli.o,$(OBJ))
+
+tests/snapcheck: tests/snapcheck.c $(ENGINE_OBJ)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/snapcheck.c $(ENGINE_OBJ) $(LDFLAGS)
+
+check: check-c check-snap check-python
 
 # The half that needs nothing but a compiler, and so runs anywhere: the fp16
 # converter and every kernel against ref. Neither reads a model.
@@ -204,6 +212,19 @@ check-python: pinfer
 	done; \
 	[ $$ran = 1 ] || echo "check: no model in $(MODELS) has a checkpoint to compare against - skipping"
 
+# Snapshot / restore, on one model per architecture family, because the state
+# a snapshot has to hold is exactly what differs between them. Skipped with a
+# line when the files are not here: models/ is not in the repository.
+SNAP_MODELS := lfm2.5-350m.pnf qwen3.5-0.8b.pnf spark-1.7b.pnf
+
+check-snap: tests/snapcheck
+	@set -e; ran=0; \
+	for f in $(SNAP_MODELS); do \
+	  [ -f "$(MODELS)/$$f" ] || continue; ran=1; \
+	  ./tests/snapcheck "$(MODELS)/$$f"; \
+	done; \
+	[ $$ran = 1 ] || echo "check: no model in $(MODELS) to snapshot - skipping check-snap"
+
 check-native: check tests/membw
 	@echo "run ./tests/membw <model.pnf> and ./pinfer bench <model.pnf> on the board"
 
@@ -212,12 +233,12 @@ check-native: check tests/membw
 remote:
 	@test -n "$(HOST)" || (echo "make remote HOST=<ssh host>"; exit 1)
 	rsync -a --delete --exclude '*.o' --exclude '*.d' --exclude pinfer --exclude models \
-	      --exclude .git --exclude tests/fp16check --exclude tests/kcheck --exclude tests/membw ./ $(HOST):pinfer/
+	      --exclude .git --exclude tests/fp16check --exclude tests/kcheck --exclude tests/membw --exclude tests/snapcheck ./ $(HOST):pinfer/
 	ssh $(HOST) 'cd pinfer && make -s && ./pinfer bench $(MODEL)'
 
 clean:
 	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d \
-	      pinfer tests/fp16check tests/kcheck tests/membw
+	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck
 
 -include $(wildcard core/*.d arch/*.d backend/*/*.d)
-.PHONY: clean check check-c check-python check-native remote
+.PHONY: clean check check-c check-snap check-python check-native remote

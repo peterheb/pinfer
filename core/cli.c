@@ -116,15 +116,24 @@ static void wrap_done(wrapper *w) { wrap_word(w); fflush(stdout); }
 
 /* -------------------------------------------------------------- files -- */
 
+/* Read until EOF into a growing buffer rather than seeking to find the size:
+ * `--file /dev/stdin` is how a prompt arrives from a pipe, and a pipe has no
+ * size to ask for. */
 static char *read_file(const char *path, size_t *len) {
     FILE *f = fopen(path, "rb");
     if (!f) pn_die("cannot open %s", path);
-    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-    char *buf = pn_alloc((size_t)sz + 1);
-    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) pn_die("short read %s", path);
-    buf[sz] = 0;
+    size_t cap = 65536, n = 0;
+    char *buf = pn_alloc(cap);
+    for (;;) {
+        size_t k = fread(buf + n, 1, cap - n - 1, f);
+        n += k;
+        if (n + 1 < cap) break;                  /* short read: EOF or error */
+        if (!(buf = realloc(buf, cap *= 2))) pn_die("out of memory reading %s", path);
+    }
+    if (ferror(f)) pn_die("short read %s", path);
+    buf[n] = 0;
     fclose(f);
-    *len = (size_t)sz;
+    *len = n;
     return buf;
 }
 
@@ -134,6 +143,7 @@ typedef struct {
     const char *model, *steer, *lora;
     const char *ids, *dump, *nll;     /* logits and ppl */
     const char *file, *msgs;          /* prompt bytes, or a whole conversation */
+    const char *system;               /* a system turn ahead of the user's */
     int   ctx, n_predict, stats, raw, thinking, warm, dump_prompt, show_top;
     int   top, all, json, verbose;
     float steer_scale;
@@ -141,9 +151,12 @@ typedef struct {
 } opts;
 
 static opts default_opts(void) {
-    opts o = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-               8192, 512, 1, 0, 0, 1, 0, 0, 10, 0, 0, 0, 1.0f,
-               { 0.7f, 0.95f, 0, 1.05f, 256, 0 } };
+    opts o = {
+        .ctx = 8192, .n_predict = -1, .stats = 1, .warm = 1, .top = 10,
+        .steer_scale = 1.0f,
+        .samp = { .temperature = 0.7f, .top_p = 0.95f, .repeat_penalty = 1.05f,
+                  .repeat_last_n = 256 },
+    };
     return o;
 }
 
@@ -163,13 +176,17 @@ static void usage(void) {
 "The model may be left out if there is exactly one .pnf in ./models or ./\n"
 "\n"
 "  -c N        context window (default 8192, clamped to the file's)\n"
-"  -n N        tokens to generate (default 512, -1 = until the model stops)\n"
+"  -n N        tokens to generate (default -1: until the model stops, with\n"
+"              the context as the bound)\n"
 "  -t N        threads (default: every online core; PN_THREADS overrides)\n"
 "  --temp F    temperature (default 0.7, 0 = greedy)\n"
 "  --top-p F   nucleus sampling (default 0.95)\n"
 "  --top-k N   top-k cutoff (default off)\n"
-"  --repeat F  repetition penalty (default 1.05)\n"
+"  --min-p F   drop anything under F times the best token (default off)\n"
+"  --repeat F  repetition penalty over the last 256 tokens (default 1.05)\n"
+"  --presence F  penalty on every token generated so far (default 0)\n"
 "  --seed N    RNG seed\n"
+"  --system TEXT  a system turn ahead of the conversation\n"
 "  --raw       feed the prompt verbatim, no chat template\n"
 "  --think     let the model reason first, where the template has a block\n"
 "  --show-top K  print the K best alternatives under each generated token\n"
@@ -188,6 +205,11 @@ static void usage(void) {
 "position, for a paired comparison between two files.\n",
             pn_backend_name, pn_arch_list());
     exit(1);
+}
+
+static int ends_with(const char *s, const char *suffix) {
+    size_t n = strlen(s), k = strlen(suffix);
+    return n >= k && !strcmp(s + n - k, suffix);
 }
 
 /* Shared by every command that loads a model. Returns the first argument it
@@ -210,8 +232,11 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "--temp")) o->samp.temperature = (float)atof(NEXT());
         else if (!strcmp(a, "--top-p")) o->samp.top_p = (float)atof(NEXT());
         else if (!strcmp(a, "--top-k")) o->samp.top_k = atoi(NEXT());
+        else if (!strcmp(a, "--min-p")) o->samp.min_p = (float)atof(NEXT());
         else if (!strcmp(a, "--repeat")) o->samp.repeat_penalty = (float)atof(NEXT());
+        else if (!strcmp(a, "--presence")) o->samp.presence_penalty = (float)atof(NEXT());
         else if (!strcmp(a, "--seed")) o->samp.seed = strtoull(NEXT(), NULL, 10);
+        else if (!strcmp(a, "--system")) o->system = NEXT();
         else if (!strcmp(a, "--raw")) o->raw = 1;
         else if (!strcmp(a, "--think")) o->thinking = 1;
         else if (!strcmp(a, "--show-top")) o->show_top = atoi(NEXT());
@@ -234,8 +259,11 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) usage();
         else if (a[0] == '-') { fprintf(stderr, "pinfer: unknown option %s\n", a); usage(); }
         /* the first bare word is the model if it names a file, otherwise it is
-         * the prompt - so both `pinfer m.pnf "hi"` and `pinfer "hi"` work */
+         * the prompt - so both `pinfer m.pnf "hi"` and `pinfer "hi"` work.
+         * A word ending in .pnf was meant as a file whether or not it opens,
+         * and saying so beats explaining that the prompt has too many words. */
         else if (!o->model && !prompt && access(a, R_OK) == 0) o->model = a;
+        else if (!o->model && !prompt && ends_with(a, ".pnf")) pn_die("cannot open %s", a);
         else if (!prompt) prompt = a;
         else if (!extra) extra = a;
         #undef NEXT
@@ -301,11 +329,6 @@ static void load(pn_model *m, pn_ctx **c, const opts *o) {
     }
 }
 
-static int is_eos(const pn_model *m, int32_t tok) {
-    for (uint32_t i = 0; i < m->n_eos; i++) if (m->eos[i] == tok) return 1;
-    return 0;
-}
-
 /* ---------------------------------------------------------- generation -- */
 
 typedef struct {
@@ -330,48 +353,47 @@ static void show_alternatives(runner *r, const float *logits) {
 
 /* Streams generated tokens to stdout. Returns the number generated. */
 static int generate(runner *r, const int32_t *prompt, int n_prompt) {
-    double t0 = pn_time_ms();
-    float *logits = pn_forward(r->c, prompt, (uint32_t)n_prompt, NULL);
-    double t_prefill = pn_time_ms() - t0;
+    pn_gen *g = pn_gen_new(r->c, r->s, r->n_predict, r->show_top > 0);
+    pn_gen_prompt(g, prompt, n_prompt);
 
     char piece[512];
-    int n = 0;
     wrapper wrp;
     wrap_init(&wrp);
-    double t1 = pn_time_ms();
 
     for (;;) {
-        if (r->n_predict >= 0 && n >= r->n_predict) break;
+        int32_t tok[PN_CHUNK];
+        int got = pn_gen_step(g, tok, PN_CHUNK);
+        for (int i = 0; i < got; i++) {
+            if (r->show_top > 0) show_alternatives(r, pn_gen_logits(g, i));
+            if (r->print && !pn_tok_is_control(r->m->tok, tok[i])) {
+                int len = pn_tok_decode_piece(r->m->tok, tok[i], piece, sizeof piece);
+                wrap_put(&wrp, piece, len);
+            }
+        }
+        if (!got) {
+            /* the stop token has its own distribution, and --show-top exists
+             * to be told which token was about to come next */
+            if (r->show_top > 0 && g->finish == PN_FINISH_STOP)
+                show_alternatives(r, pn_gen_logits(g, 0));
+            break;
+        }
         if (g_interrupt) break;
-        if (r->c->pos + 1 >= r->c->max_ctx) {
-            fprintf(stderr, "\n[context full]\n");
-            break;
-        }
-        if (r->show_top > 0) show_alternatives(r, logits);
-        int32_t tok = pn_sample(r->s, logits);
-        pn_sampler_accept(r->s, tok);
-        if (is_eos(r->m, tok)) {
-            /* feed the stop token through before stopping, so the KV cache
-             * really does hold the whole transcript and the next turn of a
-             * chat can prefill only its own text */
-            logits = pn_forward(r->c, &tok, 1, NULL);
-            break;
-        }
-        if (r->print && !pn_tok_is_control(r->m->tok, tok)) {
-            int len = pn_tok_decode_piece(r->m->tok, tok, piece, sizeof piece);
-            wrap_put(&wrp, piece, len);
-        }
-        n++;
-        logits = pn_forward(r->c, &tok, 1, NULL);
     }
     if (r->print) wrap_done(&wrp);
-    double t_decode = pn_time_ms() - t1;
+
+    /* Why the answer ended, when it was not the model's own decision. */
+    if (g->finish == PN_FINISH_CTX) fprintf(stderr, "\n[context full]\n");
+    else if (g->finish == PN_FINISH_LENGTH) fprintf(stderr, "\n[length]\n");
 
     if (r->stats)
         fprintf(stderr,
                 "\n[prefill %d tok in %.0f ms = %.1f tok/s | decode %d tok in %.0f ms = %.1f tok/s]\n",
-                n_prompt, t_prefill, n_prompt * 1000.0 / (t_prefill > 0 ? t_prefill : 1),
-                n, t_decode, n * 1000.0 / (t_decode > 0 ? t_decode : 1));
+                n_prompt, g->ms_prefill,
+                n_prompt * 1000.0 / (g->ms_prefill > 0 ? g->ms_prefill : 1),
+                g->n_tokens, g->ms_decode,
+                g->n_tokens * 1000.0 / (g->ms_decode > 0 ? g->ms_decode : 1));
+    int n = g->n_tokens;
+    pn_gen_free(g);
     return n;
 }
 
@@ -407,6 +429,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
                 pn_die("%s: expected a JSON array of {\"role\", \"content\"}", o.msgs);
             ch = pn_chat_new(m.chat_id);
             pn_chat_set_thinking(ch, o.thinking);
+            if (o.system) pn_chat_add(ch, "system", o.system);
             for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next)
                 pn_chat_add(ch, pn_json_str(&d, &d.nodes[i], "role", "user"),
                                 pn_json_str(&d, &d.nodes[i], "content", ""));
@@ -415,6 +438,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
         } else if (!o.raw) {
             ch = pn_chat_new(m.chat_id);
             pn_chat_set_thinking(ch, o.thinking);
+            if (o.system) pn_chat_add(ch, "system", o.system);
             pn_chat_add(ch, "user", prompt);
             text = pn_chat_render(ch, 1);
         }
@@ -458,7 +482,11 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             }
             if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) break;
 
+            /* The transcript is rebuilt from the system turn every time: only
+             * the rendered tail is fed to the model, so what the buffer holds
+             * matters only for where that tail starts. */
             pn_chat_reset(ch);
+            if (o.system) pn_chat_add(ch, "system", o.system);
             pn_chat_add(ch, "user", line);
             const char *rendered = pn_chat_render(ch, 1);
             const char *feed = first ? rendered : pn_chat_render_tail(ch);
