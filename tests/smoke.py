@@ -33,7 +33,17 @@ REASONING_CEILING = 3072
 
 CASES = [
     ("What is the capital of France?", 90),
-    ("What is the capital of Paris?", 160),
+    # 300, not 160: the answer LFM2.5-2.6B gives to the trick question moved
+    # from 142 words to 244 when prompt lookup went on by default. Nothing
+    # about stopping changed - it still ends on its own token, and it now
+    # spends 789 decode tokens where it spent 2062 - but a verify chunk runs
+    # the int8 gemm at T > 1, whose block summation order differs from the
+    # T = 1 gemv by about 0.06 of a logit (backend/neon-dp/CLIMB.md), and at
+    # token 66 that is the whole distance between "the capital of France" and
+    # "the seat of government for France". Everything after that is a
+    # different, equally correct answer. On PN_NO_I8=1 the two are identical
+    # token for token, which is what says this is rounding and not a bug.
+    ("What is the capital of Paris?", 300),
     # 100, not 40: Spark-X2.5-4B stops correctly at 70, a paragraph of
     # reasoning and then the word.
     ("Name the largest planet in the solar system. One word.", 100),

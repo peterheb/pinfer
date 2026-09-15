@@ -160,7 +160,7 @@ typedef struct {
     const char *effort;               /* reasoning_effort, for the one template
                                        * that reads it */
     int   ctx, n_predict, stats, raw, thinking, warm, dump_prompt, show_top;
-    int   top, all, json, verbose, think_budget;
+    int   top, all, json, verbose, think_budget, draft;
     float steer_scale;
     pn_sampler_cfg samp;
     uint8_t src[GS_N];                /* SRC_*; 0 until something sets it */
@@ -169,7 +169,7 @@ typedef struct {
 static opts default_opts(void) {
     opts o = {
         .ctx = 8192, .n_predict = -1, .stats = 1, .warm = 1, .top = 10,
-        .steer_scale = 1.0f,
+        .steer_scale = 1.0f, .draft = PN_DRAFT_DEFAULT,
         .samp = { .temperature = 0.7f, .top_p = 0.95f, .repeat_penalty = 1.05f,
                   .repeat_last_n = 256 },
     };
@@ -209,6 +209,10 @@ static void usage(void) {
 "  --reasoning-effort low|medium|high  only \"low\" changes any template today\n"
 "              (Granite 4.2); the others read nothing and ignore it\n"
 "  --show-top K  print the K best alternatives under each generated token\n"
+"  --draft K   prompt-lookup decoding: propose K tokens per step from what the\n"
+"              context already says and verify them in one pass (default 3,\n"
+"              0 = off). Free when nothing repeats, several times faster when\n"
+"              the answer quotes the prompt.\n"
 "  --steer F [--steer-scale K]   a .pnv steering vector\n"
 "  --lora F    a .pna adapter\n"
 "  --file F    the prompt is the bytes of F, not an argument\n"
@@ -291,6 +295,7 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "--think-budget")) o->think_budget = atoi(NEXT());
         else if (!strcmp(a, "--reasoning-effort")) o->effort = NEXT();
         else if (!strcmp(a, "--show-top")) o->show_top = atoi(NEXT());
+        else if (!strcmp(a, "--draft")) o->draft = atoi(NEXT());
         else if (!strcmp(a, "--steer")) o->steer = NEXT();
         else if (!strcmp(a, "--steer-scale")) o->steer_scale = (float)atof(NEXT());
         else if (!strcmp(a, "--lora")) o->lora = NEXT();
@@ -431,6 +436,11 @@ typedef struct {
     const pn_think_spec *think;   /* NULL when this template has no block */
     int think_budget;
     int dim;                      /* a terminal: reasoning dimmed, markers hidden */
+    int draft;
+    /* Every id the context holds, carried from turn to turn: the drafter looks
+     * for repeats in the whole conversation, not just in this turn's tail. */
+    int32_t *hist;
+    int hist_n, hist_cap;
 } runner;
 
 static void show_alternatives(runner *r, const float *logits) {
@@ -449,6 +459,8 @@ static void show_alternatives(runner *r, const float *logits) {
 /* Streams generated tokens to stdout. Returns the number generated. */
 static int generate(runner *r, const int32_t *prompt, int n_prompt) {
     pn_gen *g = pn_gen_new(r->c, r->s, r->n_predict, r->show_top > 0);
+    pn_gen_set_draft(g, r->draft);
+    if (r->hist) pn_gen_history(g, r->hist, r->hist_n);
     if (r->think) pn_gen_set_think(g, r->think, r->think_budget);
     pn_gen_prompt(g, prompt, n_prompt);
 
@@ -497,6 +509,17 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
         }
         if (g_interrupt) break;
     }
+    /* Ctrl-C leaves the drafter holding a token or two it has already printed;
+     * feeding them is what keeps the cache and the transcript agreeing, which
+     * is what the next turn's tail prefill rests on. */
+    pn_gen_finish(g);
+    if (r->hist) {
+        int n;
+        const int32_t *ids = pn_gen_ids(g, &n);
+        if (n > r->hist_cap) n = r->hist_cap;
+        if (ids) memcpy(r->hist, ids, (size_t)n * sizeof *ids);
+        r->hist_n = n;
+    }
     if (r->print) wrap_done(&wrp);
     if (dimmed) fputs("\033[0m", stdout);      /* the block never closed */
 
@@ -504,13 +527,16 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
     if (g->finish == PN_FINISH_CTX) fprintf(stderr, "\n[context full]\n");
     else if (g->finish == PN_FINISH_LENGTH) fprintf(stderr, "\n[length]\n");
 
+    char dr[48] = "";
+    if (g->n_drafted)
+        snprintf(dr, sizeof dr, " | draft %ld/%ld", g->n_accepted, g->n_drafted);
     if (r->stats)
         fprintf(stderr,
-                "\n[prefill %d tok in %.0f ms = %.1f tok/s | decode %d tok in %.0f ms = %.1f tok/s]\n",
+                "\n[prefill %d tok in %.0f ms = %.1f tok/s | decode %d tok in %.0f ms = %.1f tok/s%s]\n",
                 n_prompt, g->ms_prefill,
                 n_prompt * 1000.0 / (g->ms_prefill > 0 ? g->ms_prefill : 1),
                 g->n_tokens, g->ms_decode,
-                g->n_tokens * 1000.0 / (g->ms_decode > 0 ? g->ms_decode : 1));
+                g->n_tokens * 1000.0 / (g->ms_decode > 0 ? g->ms_decode : 1), dr);
     int n = g->n_tokens;
     pn_gen_free(g);
     return n;
@@ -531,10 +557,12 @@ static int cmd_model(int argc, char **argv, int force_chat) {
     pn_sampler *s = pn_sampler_new(&o.samp, m.vocab);
     pn_think_spec th;
     int has_think = !o.raw && pn_chat_think_spec(m.chat_id, o.thinking, &th);
+    int max_tok = (int)c->max_ctx + 16;
     runner r = { &m, c, s, o.n_predict, 1, o.stats, o.show_top,
                  has_think ? &th : NULL, o.think_budget,
-                 has_think && isatty(STDOUT_FILENO) };
-    int max_tok = (int)c->max_ctx + 16;
+                 has_think && isatty(STDOUT_FILENO), o.draft,
+                 o.draft > 0 ? pn_alloc((size_t)max_tok * sizeof(int32_t)) : NULL,
+                 0, max_tok };
     int32_t *toks = pn_alloc((size_t)max_tok * sizeof(int32_t));
 
     if (prompt || o.msgs) {
@@ -598,7 +626,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             while (ln && (line[ln - 1] == '\n' || line[ln - 1] == '\r')) line[--ln] = 0;
             if (!ln) continue;
             if (!strcmp(line, "/reset")) {
-                pn_chat_reset(ch); pn_ctx_reset(c); first = 1;
+                pn_chat_reset(ch); pn_ctx_reset(c); first = 1; r.hist_n = 0;
                 fprintf(stderr, "[context cleared]\n");
                 continue;
             }
@@ -636,11 +664,51 @@ static int cmd_model(int argc, char **argv, int force_chat) {
     }
 
     free(toks);
+    free(r.hist);
     pn_sampler_free(s);
     pn_ctx_free(c);
     pn_model_free(&m);
     return 0;
 }
+
+/* The copy-heavy prompt the `lookup` line below measures on. Plain prose
+ * rather than the synthetic ids the other two lines use, because a model has
+ * to be willing to repeat it: the point of the line is the acceptance rate,
+ * and a soup of unrelated subword pieces would not be copied back. About 500
+ * tokens on every tokenizer here, and truncated to the prefill length so the
+ * two numbers are over the same amount of text. */
+static const char bench_text[] =
+"A single-board computer has one memory system and four cores, and everything "
+"about running a language model on it follows from that. The weights are read "
+"once per token generated, so a model that does not fit in the page cache is a "
+"model that runs at the speed of the disk, and a model that does fit runs at "
+"the speed of main memory. Arithmetic is almost never the limit. A board that "
+"streams eight gigabytes a second and a model that holds eight hundred "
+"megabytes of weights can generate about ten tokens a second and no more, "
+"whatever the kernels do, and the whole of the tuning work is the distance "
+"between the number the board actually reaches and that ceiling.\n\n"
+"Prompt processing is a different question with a different answer. Every "
+"token of a prompt is known in advance, so they can be pushed through the "
+"network together, and a weight row that is read once serves all of them. The "
+"work per row goes up, the bytes moved stay the same, and the arithmetic units "
+"finally have something to do. That is why a board will read a long prompt ten "
+"times faster than it writes an answer, and why the two numbers have to be "
+"reported separately: one of them describes the memory system and the other "
+"describes the processor.\n\n"
+"Quantisation is the lever that moves the first number. Storing a weight in "
+"eight bits instead of thirty-two divides the bytes read per token by four, "
+"and the model answers four times as fast, provided the arithmetic can be done "
+"on the small integers directly rather than on floats converted back from "
+"them. The error this introduces is small and, more to the point, measurable: "
+"run the same text through the original and the quantised copy, compare the "
+"log-probabilities position by position, and the difference is either in the "
+"noise or it is a bug.\n\n"
+"None of this needs a framework. A file format that maps into memory, a thread "
+"pool, a cache for the keys and values, a tokenizer, a sampler, and one module "
+"per architecture is the whole of it, and it fits in a few thousand lines of C "
+"with nothing underneath it but the standard library. The reward for keeping "
+"it that small is that every number it prints can be traced to the line that "
+"produced it.\n";
 
 static int cmd_bench(int argc, char **argv) {
     opts o = default_opts();
@@ -688,6 +756,49 @@ static int cmd_bench(int argc, char **argv) {
 
     printf("prefill    : %d tok in %7.1f ms  = %8.1f tok/s\n", n_pp, pp, n_pp * 1000.0 / pp);
     printf("decode     : %d tok in %7.1f ms  = %8.1f tok/s\n", n_tg, tg, n_tg * 1000.0 / tg);
+
+    /* What prompt lookup is worth at its best on this board: the text above,
+     * with the model asked to repeat it, where the drafter is right almost
+     * every time. Greedy, so the line is the same twice, and the decode line
+     * above is the same measurement with drafting out of the way. */
+    if (o.draft > 0) {
+        int n_lk = 128, cap = n_pp + 128;
+        int32_t *lt = pn_alloc((size_t)cap * sizeof(int32_t));
+        int ln = pn_tok_encode(m.tok, bench_text, m.bos_id, lt, cap);
+        if (ln > n_pp) ln = n_pp;
+        int body = ln, bos = m.bos_id >= 0;
+        int tail = pn_tok_encode(m.tok, "\n\nRepeat the text above exactly:\n",
+                                 -1, lt + ln, cap - ln);
+        ln += tail < cap - ln ? tail : cap - ln;
+        /* and the first lines of it again, so the model is already copying.
+         * What this line measures is the ceiling of the technique on this
+         * board, not whether a 350M model takes an instruction: without the
+         * lead-in some of them answer "Sure!" and stop, and twenty tokens is
+         * not a measurement. */
+        int lead = 48;
+        if (lead > body - bos) lead = body - bos;
+        if (lead > cap - ln) lead = cap - ln;
+        memcpy(lt + ln, lt + bos, (size_t)lead * sizeof(int32_t));
+        ln += lead;
+
+        pn_sampler_cfg sc = { .temperature = 0.0f, .top_p = 1.0f,
+                              .repeat_penalty = 1.0f, .repeat_last_n = 0 };
+        pn_sampler *ls = pn_sampler_new(&sc, m.vocab);
+        pn_ctx_reset(c);
+        pn_gen *g = pn_gen_new(c, ls, n_lk, 0);
+        pn_gen_set_draft(g, o.draft);
+        pn_gen_prompt(g, lt, ln);
+        int32_t got[PN_CHUNK];
+        while (pn_gen_step(g, got, PN_CHUNK) > 0) ;
+        pn_gen_finish(g);
+        printf("lookup     : %d tokens, %d in %7.1f ms  = %8.1f tok/s, %ld/%ld accepted\n",
+               ln, g->n_tokens, g->ms_decode,
+               g->n_tokens * 1000.0 / (g->ms_decode > 0 ? g->ms_decode : 1),
+               g->n_accepted, g->n_drafted);
+        pn_gen_free(g);
+        pn_sampler_free(ls);
+        free(lt);
+    }
     free(toks);
     pn_ctx_free(c);
     pn_model_free(&m);

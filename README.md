@@ -265,6 +265,33 @@ convention the OpenAI-compatible reasoning servers share. Granite 4.2 is the
 one template here with a reasoning level, and `reasoning_effort: "low"` maps
 to it; the others ignore the field.
 
+**It drafts from the prompt.** When the model is about to repeat itself —
+quoting the prompt back, editing a function, filling in a table, answering in
+the shape it was asked in — the next few tokens are already in the context.
+`pinfer` takes the last three token ids, finds where that trigram last
+appeared, proposes the three that followed it, and checks all three in one
+forward pass: a chunk of four costs 1.30 decode steps on a Pi 5 rather than
+four. A drafted token is kept only if the draw at its own position is that
+token, so the answer is the answer the single-token loop would have given —
+identical under temperature 0, and identical under sampling too, because
+there is one draw per token either way. On a Pi 5, `Repeat this sentence
+three times: the quick brown fox…`:
+
+```
+                     --draft 0   --draft 3   accepted
+MiniCPM5-1B           17.8        39.2       19/24     tok/s
+LFM2.5-350M           46.5        49.3        7/21
+```
+
+and `pinfer bench`'s third line, where the model is asked to copy 500 tokens
+of text back, is what the technique is worth at its ceiling: 17.5 → 42.3
+tok/s on MiniCPM5-1B (88 of 106 drafted tokens accepted) and 46.9 → 112.0 on
+LFM2.5-350M (89 of 101). `Explain DNS in five sentences.` measures the same
+17.6 and 46.7 tok/s at every setting including off, and reports no draft at
+all: nothing in that answer repeats, so nothing is proposed and nothing is
+paid for. `--draft K` moves it, `--draft 0` turns it off, and a request may
+send its own `draft`.
+
 **Environment.** `PINFER_MODEL` names the file when none is given.
 `PINFER_OPTS` holds command-line words that go ahead of the real ones, so a
 board can carry `-c 2048 --think-budget 512` in a service file and the

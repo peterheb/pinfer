@@ -8,10 +8,11 @@
  * to be identical, because a chat that ends a turn differently from the way
  * the server ends a completion is a bug nobody finds.
  *
- * A step reports how many tokens it produced rather than returning one, which
- * today is always 0 or 1. Speculative decoding drafts a run of tokens, runs
- * them through one forward pass and keeps the prefix that verifies; it returns
- * that run from this same call, and neither caller has to learn about it.
+ * A step reports how many tokens it produced rather than returning one.
+ * Without drafting that is 0 or 1. With it a step drafts a run of tokens from
+ * what the context already says, runs them through one forward pass and keeps
+ * the prefix that verifies; it returns that run from this same call, and
+ * neither caller has to learn about it.
  */
 #include "pinfer.h"
 
@@ -150,6 +151,220 @@ static int emit_pending(pn_gen *g, int32_t *out, int max_out) {
     return n;
 }
 
+/* -------------------------------------------------------- prompt lookup -- */
+/*
+ * Drafting from what the context already says, and verifying a run of drafted
+ * tokens in one forward pass.
+ *
+ * The drafter is the cheapest one there is: no second model, no extra weights,
+ * nothing to convert. Take the last three ids, find where that same trigram
+ * last appeared earlier in the prompt or the answer, and propose the tokens
+ * that followed it. None of that is a prediction; it is a bet that the model
+ * is about to repeat itself, which is what it does when it quotes the prompt,
+ * edits a function, fills in a table or answers in the shape it was asked in.
+ * When there is no match - and in ordinary chat there usually is not - the
+ * step is the single-token step it always was and the feature costs nothing.
+ *
+ * The verify step is the M6 primitive. Forward [held..., d0 ... d(k-1)] as
+ * one chunk asking for every position's logits, then walk the chunk sampling
+ * from each in turn: a draft token survives only if the draw at its position
+ * is that token. Every token handed back is therefore a draw from the model's
+ * own distribution at its own position, so this is exact under sampling, not
+ * an approximation of it; under temperature zero it is the same argmax the
+ * single-token loop would have taken. It even draws the same random numbers,
+ * because there is exactly one pn_sample call per token produced either way.
+ *
+ * What makes it pay is that a chunk of T costs far less than T decode steps -
+ * the weights are read once either way. Measured on a Pi 5, one verify chunk
+ * against one decode step (tests/chunkbench, neon-dp, the `verify` column,
+ * which runs the per-position lm_head a verifier needs and costs 0.05 to 0.07
+ * of a step more than the plain chunk does):
+ *
+ *   T                     2      3      4      5      8
+ *   MiniCPM5-1B         1.16   1.21   1.30   1.46   1.91
+ *   LFM2.5-350M         1.16   1.21   1.35   1.53   1.99
+ *
+ * so a chunk of four - the token this step had to feed anyway plus three
+ * drafted - buys up to four tokens for a third of a step more than one.
+ * `--draft K` moves k; K = 0 turns the whole thing off. The default is three
+ * because of the measurement at the bottom of this comment.
+ *
+ * The one invariant:
+ *
+ *   The last token a step returns has been sampled, accepted and counted, but
+ *   not forwarded. It is `hold`, and it is the head of the next chunk, where
+ *   it is fed for free. Every path that leaves the step loop - the token cap,
+ *   the context bound, a forced think close, the end of a generation,
+ *   pn_gen_finish - feeds the held run first, so a caller that keeps its own
+ *   copy of what the context holds (core/serve.c's prefix reuse) still finds
+ *   pn_gen's tokens and the context's positions agreeing when it is over.
+ *
+ * Why the held run can be longer than one token: a rejected draft has to come
+ * back out of the context. Where every layer is full attention that is a pos
+ * rewind and costs nothing, and the run stays one token long. Where it is not
+ * - a conv carry, a delta state, a window ring - all a snapshot can restore is
+ * the position it was taken at, which is the head of the chunk, so the tokens
+ * that did verify come out with the ones that did not. Re-forwarding them on
+ * the spot would cost a second chunk for nothing; holding them instead puts
+ * them at the head of the next chunk, which has to be forwarded anyway. The
+ * run cannot grow without bound because a chunk is never longer than k + 1
+ * positions: once the held run reaches that, the step drafts nothing, feeds
+ * what it holds, and the state is committed again.
+ *
+ * `--draft K` on the Pi 5, the `Repeat this sentence three times: the quick
+ * brown fox...` prompt at --temp 0, decode tokens/s, median of three:
+ *
+ *   K                     0      2      3      4
+ *   MiniCPM5-1B        17.8   34.9   39.2   40.4      accepted 17/20, 19/24, 20/28
+ *   LFM2.5-350M        46.5   48.8   49.3   48.2      accepted  6/16,  7/21,  7/28
+ *
+ * Four is worth another 3% on the 1B and costs 2% on the 350M, which is what
+ * the chunk table above says it should be, so the default stays at three.
+ * `Explain DNS in five sentences.` on the same two models measures 17.6 and
+ * 46.7 tok/s at every K including zero, and the drafter reports no draft at
+ * all on it: nothing in that answer repeats, so nothing is proposed and there
+ * is nothing to pay for. That is the whole bargain.
+ */
+
+/* Two tables of 16384 slots: 128 KB per generation, which is nothing beside a
+ * vocabulary, and enough that a few thousand tokens of context collide rarely.
+ * A collision is not a correctness question - see look_push. */
+#define LK_BITS 14
+#define LK_SIZE (1u << LK_BITS)
+
+typedef struct pn_look {
+    int32_t *hist;                    /* every id the context holds */
+    int      hist_n, hist_cap;
+    int32_t *t3, *t2;                 /* n-gram -> 1 + index of its last token */
+    int32_t  m3, m2;                  /* where the n-gram ending at the last id
+                                       * was last seen before it, or -1 */
+    int32_t  draft[PN_DRAFT_MAX];
+    int32_t  hold[PN_DRAFT_MAX + 2];  /* returned, accepted, not yet forwarded */
+    int      n_hold;
+    float   *all;                     /* [k + 1][vocab], the verify logits */
+    pn_snap *snap;
+    int      need_snap;
+    int      stop_row;                /* keep[] row the stop token came from */
+} pn_look;
+
+static uint32_t ng_hash(const int32_t *t, int n) {
+    uint32_t h = 2166136261u;                      /* FNV-1a over n ids */
+    for (int i = 0; i < n; i++) { h ^= (uint32_t)t[i]; h *= 16777619u; }
+    return h & (LK_SIZE - 1);
+}
+
+/* One id onto the history, and one table write per n-gram length. A table
+ * holds 1 + the index of the n-gram's last token, so a zeroed table is an
+ * empty one; reading the old value out before overwriting it is what makes
+ * the search O(1) per step rather than a scan over the context - by the time
+ * the drafter asks, the answer is already in m3 and m2.
+ *
+ * A collision hands back a position whose n-gram is a different one, which
+ * the comparison in look_draft throws out. Nothing downstream can be wrong
+ * because of it; at worst a step drafts nothing. */
+static void look_push(pn_gen *g, int32_t tok) {
+    pn_look *L = g->lk;
+    if (!L) return;
+    if (L->hist_n == L->hist_cap) {
+        L->hist_cap = L->hist_cap ? L->hist_cap * 2 : 1024;
+        L->hist = realloc(L->hist, (size_t)L->hist_cap * sizeof *L->hist);
+        if (!L->hist) pn_die("out of memory for the lookup history");
+    }
+    int i = L->hist_n++;
+    L->hist[i] = tok;
+    L->m3 = L->m2 = -1;
+    if (i >= 2) { uint32_t h = ng_hash(L->hist + i - 2, 3);
+                  L->m3 = L->t3[h] - 1; L->t3[h] = i + 1; }
+    if (i >= 1) { uint32_t h = ng_hash(L->hist + i - 1, 2);
+                  L->m2 = L->t2[h] - 1; L->t2[h] = i + 1; }
+}
+
+/* Does the n-gram ending at p really equal the one ending at the last id? */
+static int ngram_at(const pn_look *L, int p, int n) {
+    int i = L->hist_n - 1;
+    if (p < n - 1 || p >= i) return 0;
+    for (int d = 0; d < n; d++) if (L->hist[p - d] != L->hist[i - d]) return 0;
+    return 1;
+}
+
+/* The k ids that followed the last earlier occurrence of the last n. Three
+ * first and two as a fallback: a trigram repeat is usually a real one and a
+ * bigram repeat often is not, so the shorter n-gram is only asked when the
+ * longer one has nothing at all. */
+static int look_draft(pn_gen *g, int k) {
+    pn_look *L = g->lk;
+    int i = L->hist_n - 1;
+    int p = ngram_at(L, L->m3, 3) ? L->m3 : (ngram_at(L, L->m2, 2) ? L->m2 : -1);
+    if (p < 0) return 0;
+    int n = i - p;                     /* ids that exist after the match */
+    if (n > k) n = k;
+    for (int d = 0; d < n; d++) L->draft[d] = L->hist[p + 1 + d];
+    return n;
+}
+
+/* Feed what the drafter is holding back. Those tokens have been returned to
+ * the caller and accepted by the sampler already; this is what puts them in
+ * the context. Nothing is drafted over them, so there is nothing to verify
+ * and nothing to take back. */
+static void look_commit(pn_gen *g) {
+    pn_look *L = g->lk;
+    if (!L || !L->n_hold) return;
+    double t0 = pn_time_ms();
+    g->logits = pn_forward(g->ctx, L->hold, (uint32_t)L->n_hold, NULL);
+    g->ms_decode += pn_time_ms() - t0;
+    L->n_hold = 0;
+}
+
+void pn_gen_finish(pn_gen *g) { look_commit(g); }
+
+void pn_gen_history(pn_gen *g, const int32_t *toks, int n) {
+    pn_look *L = g->lk;
+    if (!L) return;
+    L->hist_n = 0;
+    memset(L->t3, 0, LK_SIZE * sizeof *L->t3);
+    memset(L->t2, 0, LK_SIZE * sizeof *L->t2);
+    for (int i = 0; i < n; i++) look_push(g, toks[i]);
+}
+
+const int32_t *pn_gen_ids(const pn_gen *g, int *n) {
+    if (!g->lk) { *n = 0; return NULL; }
+    *n = g->lk->hist_n;
+    return g->lk->hist;
+}
+
+void pn_gen_set_draft(pn_gen *g, int k) {
+    if (k < 0) k = 0;
+    if (k > PN_DRAFT_MAX) k = PN_DRAFT_MAX;
+    if (g->lk && k != g->draft_k) { free(g->lk->all); g->lk->all = NULL; }
+    g->draft_k = k;
+    if (k && !g->lk) {
+        pn_look *L = pn_alloc(sizeof *L);
+        L->t3 = pn_alloc(LK_SIZE * sizeof *L->t3);
+        L->t2 = pn_alloc(LK_SIZE * sizeof *L->t2);
+        L->m3 = L->m2 = -1;
+        L->stop_row = -1;
+        /* The question a snapshot answers is "can this model be rewound by
+         * moving pos alone", and pn_ctx_rewind to where the context already
+         * is answers it without changing anything. */
+        L->need_snap = !pn_ctx_rewind(g->ctx, g->ctx->pos);
+        g->lk = L;
+    }
+    if (!k && g->lk) {
+        look_commit(g);
+        free(g->lk->hist); free(g->lk->t3); free(g->lk->t2); free(g->lk->all);
+        pn_snap_free(g->lk->snap);
+        free(g->lk);
+        g->lk = NULL;
+    }
+    if (g->keep) {
+        /* one vector per token a step can return: the one sampled from the
+         * live logits, then one per verified position */
+        g->keep_cap = k + 2;
+        free(g->keep);
+        g->keep = pn_alloc((size_t)g->keep_cap * g->ctx->m->vocab * sizeof(float));
+    }
+}
+
 pn_gen *pn_gen_new(pn_ctx *c, pn_sampler *s, int max_tokens, int keep_logits) {
     pn_gen *g = pn_alloc(sizeof *g);
     g->ctx = c;
@@ -161,12 +376,18 @@ pn_gen *pn_gen_new(pn_ctx *c, pn_sampler *s, int max_tokens, int keep_logits) {
         g->keep_cap = 1;
         g->keep = pn_alloc((size_t)g->keep_cap * c->m->vocab * sizeof(float));
     }
+    pn_gen_set_draft(g, PN_DRAFT_DEFAULT);
     return g;
 }
 
 void pn_gen_free(pn_gen *g) {
     if (!g) return;
     think_free(g->th);
+    if (g->lk) {
+        free(g->lk->hist); free(g->lk->t3); free(g->lk->t2); free(g->lk->all);
+        pn_snap_free(g->lk->snap);
+        free(g->lk);
+    }
     free(g->keep);
     free(g);
 }
@@ -176,6 +397,7 @@ int pn_gen_prompt(pn_gen *g, const int32_t *toks, int n) {
     g->logits = pn_forward(g->ctx, toks, (uint32_t)n, NULL);
     g->ms_prefill += pn_time_ms() - t0;
     g->n_prompt += n;
+    for (int i = 0; i < n; i++) look_push(g, toks[i]);
     return n;
 }
 
@@ -189,45 +411,171 @@ const float *pn_gen_logits(const pn_gen *g, int i) {
     return g->keep + (size_t)i * g->ctx->m->vocab;
 }
 
-int pn_gen_step(pn_gen *g, int32_t *out, int max_out) {
-    pn_ctx *c = g->ctx;
-    pn_think *t = g->th;
-    g->n_keep = 0;
-    if (max_out > PN_CHUNK) max_out = PN_CHUNK;       /* one kind per token */
-    if (g->finish != PN_FINISH_NONE || max_out < 1) return 0;
-    if (t && t->n_pend) return emit_pending(g, out, max_out);
-    if (!g->logits) pn_die("pn_gen_step before the prompt");
-    if (g->max_tokens >= 0 && g->n_tokens >= g->max_tokens) {
-        g->finish = PN_FINISH_LENGTH;
+/* ------------------------------------------------------------- the step -- */
+
+/* Sample the next token from the live logits, hand it to the caller, and hold
+ * it back: it heads the next chunk, where feeding it costs nothing. Returns 0
+ * when the generation ended on it, which is the stop token's one difference -
+ * it is fed, so the cache holds the whole transcript, and never returned. */
+static int hold_one(pn_gen *g, int32_t *out, int *n_out) {
+    pn_look  *L = g->lk;
+    pn_model *m = g->ctx->m;
+    if (g->keep) {
+        memcpy(g->keep + (size_t)*n_out * m->vocab, g->logits,
+               (size_t)m->vocab * sizeof(float));
+        g->n_keep = *n_out + 1;        /* set before sampling: pn_sample works in place */
+    }
+    int32_t s = pn_sample(g->samp, g->logits);
+    pn_sampler_accept(g->samp, s);
+    look_push(g, s);
+    g->last_tok = s;
+    L->hold[L->n_hold++] = s;
+    if (is_eos(m, s)) {
+        L->stop_row = *n_out;
+        look_commit(g);
+        g->finish = PN_FINISH_STOP;
+        if (g->keep) g->n_keep = *n_out ? *n_out : 1;
         return 0;
     }
-    /* The budget ran out: close the block for the model and let it answer.
-     * The closing text is fed as if it had written it, which is the only way
-     * the answer that follows is conditioned on a block that is actually
-     * closed. */
-    if (t && t->budget > 0 && t->in_block && t->n_block >= t->budget) {
-        if (c->pos + (uint32_t)t->n_force + 1 >= c->max_ctx) {
-            g->finish = PN_FINISH_CTX;
-            return 0;
+    out[*n_out] = s;
+    if (g->th) g->th->kind[*n_out] = (int8_t)classify(g->th, s);
+    g->n_tokens++;
+    (*n_out)++;
+    return 1;
+}
+
+/* Positions left before the context is full, counting the held run that still
+ * has to be fed. */
+static int room(const pn_gen *g, int extra) {
+    return g->lk->n_hold + extra <= (int)(g->ctx->max_ctx - g->ctx->pos);
+}
+
+/* How many tokens to propose, and what they are. Everything that bounds the
+ * step is applied here, so the walk below has nothing left to check: the
+ * chunk length, the context, the token cap, the room in the caller's buffer,
+ * and the reasoning budget, which a drafted step must not overshoot any more
+ * than a single-token step would. */
+static int plan_draft(pn_gen *g, int out_left, int P) {
+    int k = g->draft_k;
+    if (k <= 0) return 0;
+    if (P + k > g->draft_k + 1) k = g->draft_k + 1 - P;
+    int ctx_left = (int)(g->ctx->max_ctx - g->ctx->pos) - P - 1;
+    if (k > ctx_left) k = ctx_left;
+    if (k > out_left - 1) k = out_left - 1;
+    if (g->max_tokens >= 0 && k > g->max_tokens - g->n_tokens - 1)
+        k = g->max_tokens - g->n_tokens - 1;
+    if (g->th && g->th->budget > 0 && g->th->in_block
+        && k > g->th->budget - g->th->n_block - 1)
+        k = g->th->budget - g->th->n_block - 1;
+    if (k <= 0) return 0;
+    return look_draft(g, k);
+}
+
+/* One drafted step: hold, draft, verify, keep the prefix that survived. */
+static int step_look(pn_gen *g, int32_t *out, int max_out) {
+    pn_ctx   *c = g->ctx;
+    pn_look  *L = g->lk;
+    pn_model *m = c->m;
+    pn_think *t = g->th;
+    int n_out = 0;
+
+    L->stop_row = -1;
+    g->n_steps++;
+    if (!room(g, 2)) { look_commit(g); g->finish = PN_FINISH_CTX; return 0; }
+    /* Right after the prompt, and after a forced think close, nothing is held
+     * and there is no chunk to head. */
+    if (!L->n_hold && !hold_one(g, out, &n_out)) return n_out;
+
+    int P = L->n_hold;
+    int nd = plan_draft(g, max_out - n_out, P);
+    if (!nd) {
+        look_commit(g);                        /* a plain step, today's cost */
+        if (g->max_tokens >= 0 && g->n_tokens >= g->max_tokens) {
+            g->finish = PN_FINISH_LENGTH;
+            return n_out;
         }
-        double tf = pn_time_ms();
-        for (int i = 0; i < t->n_force; i++) pn_sampler_accept(g->samp, t->force[i]);
-        g->logits = pn_forward(c, t->force, (uint32_t)t->n_force, NULL);
-        g->ms_decode += pn_time_ms() - tf;
-        t->in_block = 0; t->n_block = 0; t->n_recent = 0;
-        g->n_tokens += t->n_force;
-        memcpy(t->pend, t->force, (size_t)t->n_force * sizeof *t->pend);
-        memcpy(t->pend_kind, t->force_kind, (size_t)t->n_force * sizeof *t->pend_kind);
-        t->n_pend = t->n_force; t->i_pend = 0;
-        return emit_pending(g, out, max_out);
+        if (!room(g, 2)) { g->finish = PN_FINISH_CTX; return n_out; }
+        if (n_out < max_out) hold_one(g, out, &n_out);
+        return n_out;
     }
+
+    if (!L->all)
+        L->all = pn_alloc((size_t)(g->draft_k + 1) * m->vocab * sizeof(float));
+    if (L->need_snap && !L->snap) L->snap = pn_snap_new(c, 0);
+
+    int32_t chunk[PN_DRAFT_MAX + 2];
+    memcpy(chunk, L->hold, (size_t)P * sizeof *chunk);
+    memcpy(chunk + P, L->draft, (size_t)nd * sizeof *chunk);
+
+    uint32_t p0 = c->pos;
+    /* Light is enough: the rewind below is at most k + 1 positions, and a
+     * window ring carries PN_CHUNK slots of slack for exactly this. */
+    if (L->need_snap) pn_snap_take(L->snap, c);
+    double t0 = pn_time_ms();
+    g->logits = pn_forward(c, chunk, (uint32_t)(P + nd), L->all);
+    g->ms_decode += pn_time_ms() - t0;
+    g->n_drafted += nd;
+
+    /* The walk. Row P-1+j is the distribution for the position d[j] sits at,
+     * so a draft token is accepted exactly when the draw there is that token
+     * and the next row becomes the one to draw from. The final draw - at the
+     * divergence, or off the end of a draft that verified whole - is a token
+     * the chunk never fed, and it is the one this step holds. */
+    int j = 0, eos = 0, hit = 0;
+    int32_t s = 0;
+    for (;;) {
+        float *lg = L->all + (size_t)(P - 1 + j) * m->vocab;
+        if (g->keep) {
+            memcpy(g->keep + (size_t)n_out * m->vocab, lg,
+                   (size_t)m->vocab * sizeof(float));
+            g->n_keep = n_out + 1;
+        }
+        s = pn_sample(g->samp, lg);
+        pn_sampler_accept(g->samp, s);
+        look_push(g, s);
+        g->last_tok = s;
+        hit = j < nd && s == L->draft[j];
+        if (hit) { g->n_accepted++; j++; }
+        if (is_eos(m, s)) { eos = 1; L->stop_row = n_out; break; }
+        out[n_out] = s;
+        if (t) t->kind[n_out] = (int8_t)classify(t, s);
+        g->n_tokens++;
+        n_out++;
+        if (!hit) break;
+    }
+
+    /* Take the rejected tail back out. `want` is the position after the last
+     * token that survived - the held run plus j drafted, plus the stop token
+     * if the draft happened to contain it. */
+    uint32_t want = p0 + (uint32_t)(P + j);
+    if (c->pos == want || pn_ctx_rewind(c, want)) {
+        L->n_hold = 0;
+    } else {
+        pn_snap_restore(c, L->snap);           /* all it can reach is p0 */
+        for (int i = 0; i < j; i++) L->hold[P + i] = L->draft[i];
+        L->n_hold = P + j;
+    }
+    /* `hit` on the way out means the chunk fed the stop token itself, so it is
+     * already in the context or already back in the held run. */
+    if (!eos || !hit) L->hold[L->n_hold++] = s;
+    if (eos) {
+        look_commit(g);
+        g->finish = PN_FINISH_STOP;
+    }
+    if (g->keep) g->n_keep = n_out ? n_out : (eos ? 1 : 0);
+    return n_out;
+}
+
+/* Today's single-token step, and what `--draft 0` asks for: sample from the
+ * current logits, feed the token back, look at what came out. */
+static int step_plain(pn_gen *g, int32_t *out) {
+    pn_ctx *c = g->ctx;
     /* one position for the token about to be generated, and one for feeding it
      * back, which is what makes the answer usable as the next turn's prefix */
     if (c->pos + 1 >= c->max_ctx) {
         g->finish = PN_FINISH_CTX;
         return 0;
     }
-
     double t0 = pn_time_ms();
     if (g->keep) {
         memcpy(g->keep, g->logits, (size_t)c->m->vocab * sizeof(float));
@@ -242,9 +590,69 @@ int pn_gen_step(pn_gen *g, int32_t *out, int max_out) {
     g->logits = pn_forward(c, &tok, 1, NULL);
     g->ms_decode += pn_time_ms() - t0;
 
+    g->n_steps++;
     if (is_eos(c->m, tok)) { g->finish = PN_FINISH_STOP; return 0; }
     g->n_tokens++;
-    if (t) t->kind[0] = (int8_t)classify(t, tok);
+    if (g->th) g->th->kind[0] = (int8_t)classify(g->th, tok);
     out[0] = tok;
     return 1;
+}
+
+/* A step that returned tokens and then saw the stop token has to hand its
+ * distribution to the caller on the next call, which is where the caller
+ * looks for it. */
+static void stop_logits(pn_gen *g) {
+    pn_look *L = g->lk;
+    if (!g->keep || !L || L->stop_row < 0) return;
+    if (L->stop_row > 0)
+        memmove(g->keep, g->keep + (size_t)L->stop_row * g->ctx->m->vocab,
+                (size_t)g->ctx->m->vocab * sizeof(float));
+    L->stop_row = 0;
+    g->n_keep = 1;
+}
+
+int pn_gen_step(pn_gen *g, int32_t *out, int max_out) {
+    pn_ctx *c = g->ctx;
+    pn_think *t = g->th;
+    g->n_keep = 0;
+    if (max_out > PN_CHUNK) max_out = PN_CHUNK;       /* one kind per token */
+    if (g->finish != PN_FINISH_NONE) {
+        if (g->finish == PN_FINISH_STOP) stop_logits(g);
+        return 0;
+    }
+    if (max_out < 1) return 0;
+    if (t && t->n_pend) return emit_pending(g, out, max_out);
+    if (!g->logits) pn_die("pn_gen_step before the prompt");
+    if (g->max_tokens >= 0 && g->n_tokens >= g->max_tokens) {
+        look_commit(g);
+        g->finish = PN_FINISH_LENGTH;
+        return 0;
+    }
+    /* The budget ran out: close the block for the model and let it answer.
+     * The closing text is fed as if it had written it, which is the only way
+     * the answer that follows is conditioned on a block that is actually
+     * closed. It is fed, not sampled, so the drafter has nothing to do with
+     * it and hands back whatever it was holding first. */
+    if (t && t->budget > 0 && t->in_block && t->n_block >= t->budget) {
+        look_commit(g);
+        if (c->pos + (uint32_t)t->n_force + 1 >= c->max_ctx) {
+            g->finish = PN_FINISH_CTX;
+            return 0;
+        }
+        double tf = pn_time_ms();
+        for (int i = 0; i < t->n_force; i++) {
+            pn_sampler_accept(g->samp, t->force[i]);
+            look_push(g, t->force[i]);
+        }
+        g->logits = pn_forward(c, t->force, (uint32_t)t->n_force, NULL);
+        g->ms_decode += pn_time_ms() - tf;
+        t->in_block = 0; t->n_block = 0; t->n_recent = 0;
+        g->n_tokens += t->n_force;
+        memcpy(t->pend, t->force, (size_t)t->n_force * sizeof *t->pend);
+        memcpy(t->pend_kind, t->force_kind, (size_t)t->n_force * sizeof *t->pend_kind);
+        t->n_pend = t->n_force; t->i_pend = 0;
+        return emit_pending(g, out, max_out);
+    }
+    if (g->lk) return step_look(g, out, max_out);
+    return step_plain(g, out);
 }

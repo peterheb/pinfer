@@ -349,6 +349,13 @@ float pn_topk_logprobs(const float *logits, uint32_t vocab, int k, int32_t *idx,
  * caller changing. Zero means generation is over and `finish` says why. */
 enum { PN_FINISH_NONE = 0, PN_FINISH_STOP, PN_FINISH_LENGTH, PN_FINISH_CTX };
 
+/* Prompt-lookup decoding: how many tokens the drafter proposes per step, and
+ * the most it will take. A chunk of 1 + PN_DRAFT_DEFAULT is where the verify
+ * forward still costs about a quarter more than a decode step on a Pi 5; the
+ * table core/generate.c carries is the reason for the number. */
+#define PN_DRAFT_DEFAULT 3
+#define PN_DRAFT_MAX     8
+
 typedef struct pn_gen {
     pn_ctx     *ctx;
     pn_sampler *samp;
@@ -367,6 +374,11 @@ typedef struct pn_gen {
     int      n_keep, keep_cap;
     float   *logits;          /* live, owned by the context */
     struct pn_think *th;      /* the reasoning-block watcher, or NULL */
+
+    /* prompt lookup: the drafter and the verify step (core/generate.c) */
+    struct pn_look *lk;       /* NULL when drafting is off */
+    int      draft_k;         /* tokens proposed per step; 0 = off */
+    long     n_steps, n_drafted, n_accepted;
 } pn_gen;
 
 /* A template's reasoning block, as it appears on the generated token stream:
@@ -393,6 +405,22 @@ int     pn_gen_prompt(pn_gen *g, const int32_t *toks, int n);
  * path prefills in its own chunk loop to collect every position's logits). */
 void    pn_gen_prefilled(pn_gen *g, float *logits, int n_prompt);
 int     pn_gen_step(pn_gen *g, int32_t *out, int max_out);
+/* Prompt-lookup decoding: propose the k tokens that followed the last earlier
+ * occurrence of the last few ids, and verify them in one forward pass. On by
+ * default at PN_DRAFT_DEFAULT; 0 turns it off and restores the single-token
+ * step exactly. Changing k reallocates what a step can keep, so it is set
+ * before the first step and not between them. */
+void    pn_gen_set_draft(pn_gen *g, int k);
+/* The ids the context already held when this generator was made - the server's
+ * reused prefix, a chat loop's earlier turns - so the drafter can look for
+ * repeats in them. Replaces anything recorded so far, so it comes before the
+ * prompt is run; pn_gen_ids hands the whole lot back for the next generator. */
+void    pn_gen_history(pn_gen *g, const int32_t *toks, int n);
+const int32_t *pn_gen_ids(const pn_gen *g, int *n);
+/* The drafter holds the last token or two back so the next chunk can start
+ * with them. A caller that stops generating before pn_gen_step says it is over
+ * calls this, and the context is left holding exactly the tokens it was given. */
+void    pn_gen_finish(pn_gen *g);
 /* The vector that produced out[i] of the last step, or NULL. Valid also at
  * i = 0 after a step that returned 0 with finish == PN_FINISH_STOP: that is
  * the distribution the stop token came from. */

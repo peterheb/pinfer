@@ -72,6 +72,7 @@ typedef struct {
     pn_ctx   *c;
     int       n_predict;
     int       reuse;              /* --no-cache turns prefix reuse off */
+    int       draft;              /* prompt lookup, unless a request says otherwise */
 
     /* What the context holds, exactly: the last prompt, then what was
      * generated from it, then the stop token pn_gen fed through. prev_n is
@@ -201,7 +202,7 @@ static void send_error(int fd, const char *status, const char *extra, const char
 
 typedef struct {
     int stream, echo, want_lp, top_lp, full_logits, thinking, max_tok, n_stop;
-    int think_budget;
+    int think_budget, draft;
     const char *stop[MAX_STOP];
     const char *steer, *lora, *effort;
     float steer_scale;
@@ -238,6 +239,8 @@ static void req_parse(pn_json_doc *d, pn_json_node *root, const server *sv, req 
     r->effort      = pn_json_str(d, root, "reasoning_effort", NULL);
     /* past this many reasoning tokens the block is closed for the model */
     r->think_budget = (int)pn_json_num(d, root, "think_budget", 0);
+    /* prompt lookup, per request: 0 turns it off for this one answer */
+    r->draft = (int)pn_json_num(d, root, "draft", sv->draft);
 
     /* A field the request leaves out falls back to what the file asks for -
      * its gen.think.* set when this request is thinking - and only then to the
@@ -558,6 +561,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
 
     pn_sampler *s = pn_sampler_new(&r.sc, m->vocab);
     pn_gen *g = pn_gen_new(c, s, r.max_tok, r.want_lp);
+    pn_gen_set_draft(g, r.draft);
     /* Watching the reasoning block is what splits reasoning_content from
      * content, and what a think_budget needs; /v1/completions has no template
      * and so no block. */
@@ -582,6 +586,9 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         kept = prefix_prefill(sv, g, toks, n, snap_at);
     }
     cache_prompt(sv, toks, n);
+    /* The drafter looks for repeats in everything the context holds, which
+     * after prefix reuse is more than this request prefilled. */
+    pn_gen_history(g, toks, n);
 
     float *full = NULL;
     if (r.full_logits) {
@@ -692,6 +699,9 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         }
         if (finish) break;
     }
+    /* whatever the drafter was holding back goes through the forward pass, so
+     * that `prev` and the context agree below even on a stop string */
+    pn_gen_finish(g);
     int produced = g->n_tokens;
 
     sbuf out = {0};
@@ -738,10 +748,12 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         send_body(fd, "200 OK", NULL, out.p, out.n);
     }
 
+    char dr[48] = "";
+    if (g->n_drafted) snprintf(dr, sizeof dr, ", draft %ld/%ld", g->n_accepted, g->n_drafted);
     fprintf(stderr, "pinfer: %s prefix %d of %d tokens, prefill %d tok in %.0f ms, "
-                    "decode %d tok in %.0f ms, finish %s\n",
+                    "decode %d tok in %.0f ms%s, finish %s\n",
             chat_mode ? "/v1/chat/completions" : "/v1/completions",
-            kept, n, n - kept, g->ms_prefill, produced, g->ms_decode, finish);
+            kept, n, n - kept, g->ms_prefill, produced, g->ms_decode, dr, finish);
 
     /* The one invariant the reuse rests on: what `prev` says the context holds
      * is what it holds. Anything that broke it costs a re-prefill, not a wrong
@@ -969,6 +981,7 @@ static void serve_head(server *sv) {
 int pn_serve_main(int argc, char **argv) {
     const char *model_path = NULL, *host = "127.0.0.1";
     int port = 8000, ctx = 4096, n_predict = -1, warm = 1, reuse = 1;
+    int draft = PN_DRAFT_DEFAULT;
 
     for (int i = 1; i < argc; i++) {    /* argv[0] is the subcommand */
         const char *a = argv[i];
@@ -980,17 +993,21 @@ int pn_serve_main(int argc, char **argv) {
         else if (!strcmp(a, "-t")) pn_set_nthreads(atoi(NEXT()));
         else if (!strcmp(a, "--no-warm")) warm = 0;
         else if (!strcmp(a, "--no-cache")) reuse = 0;
+        else if (!strcmp(a, "--draft")) draft = atoi(NEXT());
         else if (a[0] != '-' && !model_path) model_path = a;
         #undef NEXT
     }
     if (!model_path) model_path = pn_find_model();
     if (!model_path) {
         fprintf(stderr, "usage: pinfer serve <model.pnf> [-p port] [-c ctx] [-t threads]"
-                        " [-n max] [--no-warm] [--no-cache]\n"
+                        " [-n max] [--no-warm] [--no-cache] [--draft K]\n"
                         "\n-n is the default cap on a request without max_tokens; the default\n"
                         "is -1, meaning whatever is left of the context.\n"
                         "--no-cache prefills every request from zero instead of reusing the\n"
-                        "prefix the context already holds.\n");
+                        "prefix the context already holds.\n"
+                        "--draft is prompt-lookup decoding, K tokens proposed per step and\n"
+                        "verified in one pass (default 3, 0 = off); a request may send its\n"
+                        "own `draft` field.\n");
         return 1;
     }
 
@@ -1006,6 +1023,7 @@ int pn_serve_main(int argc, char **argv) {
     server sv;
     memset(&sv, 0, sizeof sv);
     sv.m = &m; sv.c = c; sv.n_predict = n_predict; sv.reuse = reuse;
+    sv.draft = draft;
     sv.prev_cap = (int)c->max_ctx + 8;
     sv.prev = pn_alloc((size_t)sv.prev_cap * sizeof(int32_t));
     /* full, because a divergence inside a long answer is exactly the case a
