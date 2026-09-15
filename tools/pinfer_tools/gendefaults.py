@@ -47,13 +47,19 @@ JSON_NAMES = {"temperature": "temperature", "top_p": "top_p", "top_k": "top_k",
 # family whose card says nothing at all is simply absent from this table.
 CARDS = {
     # Qwen3.5 "Best Practices". The cards give a row per task kind; these are
-    # the text rows, since this engine has no vision tower to feed. The 4B and
-    # 9B cards phrase the non-thinking row as temperature 0.7 / top_p 0.8 /
-    # presence 1.5 for general tasks where the 0.8B and 2B give the numbers
-    # below for text; the thinking row is the same on all four.
+    # the text rows, since this engine has no vision tower to feed. These are
+    # the 0.8B and 2B cards' numbers; the 4B and 9B have their own row below.
     "qwen3.5": {
         "base": {"temperature": 1.0, "top_p": 1.0, "top_k": 20, "min_p": 0.0,
                  "presence": 2.0, "repeat": 1.0},
+        "think": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
+                  "presence": 1.5, "repeat": 1.0},
+    },
+    # The 4B and 9B cards: the same thinking row, a cooler non-thinking one.
+    # Nothing in the config separates the sizes, so the name does.
+    "qwen3.5-large": {
+        "base": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0,
+                 "presence": 1.5, "repeat": 1.0},
         "think": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
                   "presence": 1.5, "repeat": 1.0},
     },
@@ -103,7 +109,7 @@ def family(arch, chat, name=""):
     """
     hint = (name or "").lower()
     if arch == "qwen35":
-        return "qwen3.5"
+        return "qwen3.5-large" if ("-4b" in hint or "-9b" in hint) else "qwen3.5"
     if arch == "spark":
         return "spark"
     if arch == "lfm2":
