@@ -356,3 +356,158 @@ and on `avx2` and `ref` on the dev host, with new cases for both kernels.
    against 67 / 7.9 warm, and the per-tensor bandwidths in that run all read
    about half — which looks exactly like a kernel regression. Run once and
    throw it away before pairing anything on a file this size.
+
+---
+
+# Small T: the verify chunk
+
+Prompt-lookup decoding (SPEC.md section 17, M9) verifies k drafted tokens as
+one forward of 1+k tokens at a decode position. That chunk reads the weights
+once, exactly as a decode step does, and does T times the dot products, so its
+floor ought to be near a decode step and not the 1.42x (T=4) and 1.58x (T=5)
+the engine charged. Same board and the same rules as every section above:
+quiet board, `performance` governor, 2.4 GHz, `throttled=0x0`, medians of
+twelve `pn_forward` calls at position 256 from the new `tests/chunkbench`,
+driven by `tests/climb-chunk.sh`. `tests/membw` in this window: 13.33 / 12.89 /
+12.48 / 12.01 GB/s at one to four threads.
+
+Baseline, `models/minicpm5-1b.pnf`:
+
+| T | 1 | 2 | 3 | 4 | 5 | 6 | 8 |
+|---|---|---|---|---|---|---|---|
+| ms/call | 55.2 | 69.9 | 77.8 | 79.2 | 87.6 | 93.7 | 105.8 |
+| x T=1 | 1.00 | 1.27 | 1.41 | 1.43 | 1.59 | 1.70 | 1.92 |
+
+## The profile first
+
+Temporary timers around every op in `core/forward.c` (removed again; the
+numbers are what they were for). MiniCPM5-1B, position 256, ms per
+`pn_forward` call, mean of twelve:
+
+| op | T=1 | T=2 | T=3 | T=4 | T=5 | T=6 | T=8 |
+|---|---|---|---|---|---|---|---|
+| matmul (168 layer calls) | 37.04 | 49.21 | 53.98 | 54.75 | 59.64 | 65.08 | 72.38 |
+| lm_head (1 call) | 16.12 | 16.15 | 16.15 | 16.10 | 16.08 | 16.08 | 16.10 |
+| attn | 1.45 | 2.72 | 5.43 | 5.59 | 8.53 | 8.71 | 12.15 |
+| quantise | 0.25 | 0.45 | 0.69 | 0.91 | 1.12 | 1.34 | 1.80 |
+| swiglu | 0.45 | 0.50 | 0.78 | 0.94 | 1.23 | 1.40 | 1.85 |
+| add | 0.05 | 0.22 | 0.31 | 0.32 | 0.34 | 0.39 | 0.49 |
+| rmsnorm | 0.11 | 0.17 | 0.17 | 0.18 | 0.24 | 0.25 | 0.26 |
+| rope + kv store + embed | 0.06 | 0.07 | 0.09 | 0.13 | 0.14 | 0.15 | 0.17 |
+| **sum** | **55.5** | **69.5** | **77.6** | **78.9** | **87.3** | **93.4** | **105.2** |
+
+Three facts come out of it and they set the whole section:
+
+1. **The lm_head is already free of T.** `pn_forward` with `all == NULL` norms
+   and projects only the last column, so the biggest matrix in the model is a
+   T=1 gemv whatever the chunk is: 16.1 ms, 213 MB, 13.2 GB/s, flat to two
+   decimal places across the row. 29% of a T=1 step is therefore *already* at
+   the chunk's floor, and any ratio target has to come out of the other 39 ms.
+   (A verifier that wants a logit for every drafted position will call
+   `pn_forward` with `all` and pay a T-column lm_head instead; this table is
+   the `all == NULL` shape the benchmark asks for.)
+2. **The layer matmuls are the cost**: +17.7 ms of the +23.3 at T=4 and +22.6
+   of the +31.8 at T=5. And the shape of that row is the tell —
+   49.2 / 54.0 / **54.8** / 59.6 / 65.1: T=4 is nearly free over T=3, then T=5
+   costs 5 ms again. That is `panel_gemm`'s four-column group. Columns outside
+   a group of four run its tail loop, which re-loads all eight weight vectors
+   of every block for one column, so T=2 and T=3 pay two and three times the
+   panel's load traffic for two and three columns.
+3. **Attention is the other 18%**: 1.45 -> 5.59 ms at T=4. A work item in
+   `attn_worker` is one (column, kv head) pair; MiniCPM5-1B has two kv heads,
+   so a chunk of T is 2T items over four threads and T=3, 5 and 7 leave half
+   the pool idle for a whole round.
+
+## What the two regimes actually are
+
+Two calibrations worth having before any hypothesis:
+
+- **The memory floor.** The same 168 matmuls with nothing but a T=1 dot in
+  them, `PN_GEMV_THREADS` 1 / 2 / 3 / 4: 46.61 / **37.02** / 37.74 / 39.26 ms
+  for 463 MB. So four readers cost 6% as usual, and **39.3 ms is the floor a
+  four-thread chunk is working against**.
+- **Which side of it a chunk is on.** The small-T kernel below at two threads
+  against four: T=2 44.2 / 41.3, T=4 72.0 / 44.5, T=5 87.8 / 53.0, T=8 142.7 /
+  75.0. Nearly 2x from the third and fourth core at T>=4, i.e. **a chunk of
+  four or more is compute bound, not memory bound** — which is why the answer
+  is not fewer readers but fewer instructions.
+
+## Hypotheses tried
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| s1 | At T <= 8 the prefill panel is the wrong kernel — not because it is slow per column (per column it is the faster of the two) but because it repacks four rows into scratch first, so its DRAM read has no arithmetic to hide under and its arithmetic has no DRAM left to overlap. Its cost fits 37.1 + 4.41*T ms, an intercept at the memory floor with a full column price stacked on top. Walk one row instead, unpack four blocks of nibbles into registers, and run every column of the chunk against them before dropping them, so nothing is written, no weight is read twice, and each column sits on top of the same row's cache miss | **yes, and it is the whole of the T<=4 win.** Layer matmuls 49.2 -> 41.1 (T=2), 54.8 -> 44.3 (T=4), 59.6 -> 52.8 (T=5), 72.4 -> 74.6 (T=8, worse before s4 below). T=4 goes 1.43 -> 1.24x | **kept** (`gemm_small`) |
+| s1b | Then hold eight columns against one register-load of weights rather than four | **half.** T=5 52.8 -> 50.3 and T=6 58.9 -> 56.5, but `-S` says the NC=7 and NC=8 clones open 512- and 528-byte stack frames and T=8 gets *worse*, 74.6 -> 75.7. Six is the widest that does not spill (15 vector registers of state plus one accumulator per column), and column groups of equal width (3+2, 4+4) beat a full group and a remainder (4+1, 6+2) because a group is a whole re-load of the row either way | kept at `PN_SMALL_C` 6 |
+| s2 | Four readers lose 8% of the bandwidth, so a chunk should use `pn_k_gemv_threads` like decode does | **rejected by measurement**, and it is the calibration above: two threads take T=5 from 53.0 to 87.8 ms and T=8 from 75.0 to 142.7. Only T=2 is close (41.3 four, 44.2 two) and it is not close enough to be worth a special case. A chunk does T times the arithmetic for the same bytes, so it wants every core | unchanged |
+| s3 | The panel's per-column advantage is that four rows share one activation register — eight SDOTs and *two* activation loads per 128 MACs where a one-row dot needs eight and eight. Keep that and drop the scratch: build the four-row panel in registers, unpacking, transposing 4x4 and gathering the scales without ever storing, then run the columns against it | **rejected.** T=4 52.8 against the one-row kernel's 44.5, T=5 58.7 against 53.0. Sixteen live vectors during the transpose plus one accumulator per column is past what the register file holds, and what the shared activation loads save the transpose and the scale gather spend twice over. (It also needs true k order, which is the other half of why it is not compatible with `pn_k_act_deinterleave` being on for the whole small-T range) | reverted |
+| s4 | The one-row kernel is memory bound below T=5 and still leaves 10 ms of the 39.3 exposed above it, because the out-of-order window is about one four-block group wide and cannot run ahead of a DRAM miss. Prefetch the same block of a later row, one line per group, which is exactly the rate the group consumes them at | **yes.** Rows ahead 1 / 2 / 3 / 4 / 6 on the layer matmuls: T=5 52.2 / 50.2 / **49.6** / 50.3 / 51.2, T=8 68.3 / 67.2 / **66.7** / 67.2 / 67.8. But a narrow chunk is still memory bound and reaching further only adds pressure: T=2 reads 41.4 at one row ahead and 42.8 at three. So one row below T=4 and three at or above it | **kept** |
+| s4b | The locality hint matters: these weights are streamed and never re-read, so PLDL1STRM should beat PLDL1KEEP | **no.** T=5 layer matmuls at hints 0 / 1 / 2 / 3: 49.2 / 50.2 / 49.7 / 51.2, which is the run-to-run spread of that number. Left as the plain `__builtin_prefetch` | unchanged |
+| s5 | The block scales sit at the head of the row, a second stream the quant prefetch never touches, and a cold miss on them at every row start would be worth 10 ms. Prefetch the row header too | **rejected by measurement**: T=5 49.72 without against 49.13 with, T=4 43.75 against 44.57, T=8 66.94 against 67.72 — inside the spread in both directions. The hardware prefetcher already has that stream; it is a constant stride like any other | reverted |
+| s6 | Attention at T=3, 5 and 7 is not slow, it is *unbalanced*: with two kv heads a chunk is 2T work items over four threads, so ten items at T=5 is three rounds for two and a half rounds of work. Split the query heads once more when the item count does not divide by the pool | **yes.** attn 5.42 -> 4.26 ms at T=3 and 8.50 -> 7.39 at T=5; T=2, 4, 6 and 8 already divide evenly and do not move. The extra pass over the same kv head's cache is free for the reason c5 above gives — this loop is issue bound, not bandwidth bound | **kept** (one `while` in `core/forward.c`) |
+| s7 | Two rows in flight, so the core has two outstanding lines instead of one — the memory-level parallelism s4's prefetch only partly bought | **rejected.** Layer matmuls T=3 43.8 against 41.6, T=4 44.3 against 43.5(*), T=6 58.1 against 55.6, T=8 71.0 against 67.1. Two rows' packed quants plus one row unpacked plus two accumulators per column is 19 + 2*NC vector registers and it spills. (*) the paired T=4 sample was taken through a scheduler hiccup; its best-of-eleven agrees with the kept build | reverted |
+
+## Where it ended up
+
+MiniCPM5-1B, medians of twelve, quiet board:
+
+| T | 1 | 2 | 3 | 4 | 5 | 6 | 8 |
+|---|---|---|---|---|---|---|---|
+| before ms | 55.2 | 69.9 | 77.8 | 79.2 | 87.6 | 93.7 | 105.8 |
+| after ms | 55.6 | 61.8 | 64.1 | **68.0** | **75.6** | 84.1 | 100.0 |
+| before x | 1.00 | 1.27 | 1.41 | 1.43 | 1.59 | 1.70 | 1.92 |
+| after x | 1.00 | 1.11 | 1.15 | **1.22** | **1.36** | 1.51 | 1.80 |
+| target x | | | | 1.25 | 1.30 | | |
+
+Qwen3.5-0.8B: 54.5 / 60.9 / 63.6 / 69.1 / 75.1 / 81.6 / 91.3 ms, i.e. 1.00 /
+1.12 / 1.17 / **1.27** / **1.38** / 1.50 / 1.68 against 1.00 / 1.17 / 1.25 /
+1.28 / 1.41 / 1.50 / 1.66 before. It gains least because eighteen of its
+twenty-four layers are Gated DeltaNet, whose matrices are 1.3-3.9 MB and whose
+`pn_gated_delta` is a per-column state walk that this kernel does not touch.
+
+LFM2.5-350M: 20.7 / 24.0 / 24.9 / 27.1 / 30.5 / 33.7 / 39.7 ms, i.e. 1.00 /
+1.16 / 1.20 / **1.31** / **1.47** / 1.63 / 1.92 against 1.00 / 1.27 / 1.39 /
+1.44 / 1.58 / 1.72 / 1.93 before.
+
+**T=4 lands on its target on the 1B (1.22 against 1.25) and T=5 does not
+(1.36 against 1.30).** What is left of the T=5 gap is one number: the layer
+matmuls take 49.6 ms against the 39.3 ms floor the same bytes read at in the
+calibration above, and 28.8 ms of arithmetic that should have hidden under
+them does not. Four hypotheses went at that 10 ms — fewer readers (s2), a
+register panel (s3), a deeper or differently-hinted prefetch (s4b, s5) and two
+rows in flight (s7) — and only the plain one-line-per-group prefetch moved it,
+by 3.4 ms. The stopping rule was three consecutive hypotheses failing to move
+the number beyond the spread: s5 and s7 both did, with s6 (a different op) in
+between, and there is no fifth idea for it that is not a rewrite of how
+`mm_worker` hands rows to threads.
+
+The other half of the T=5 budget, for whoever picks this up: attention is
+7.4 ms of the 75.6, and it is 5x off its own FMA peak because a cache position
+costs a `pn_k_attn_scores`, a `pn_k_attn_accum`, a slot in the `scores` array
+and an `expf` per query head. Batching the T columns against one pass over the
+cache — a `pn_k_attn_scores` that takes T query rows — is worth maybe 2 ms of
+it and needs a new kernel entry point and a loop-nest change in `attn_worker`.
+
+## No regression, and what did move
+
+- `tests/kcheck` passes on `neon-dp` against all three model files and on
+  `ref` and `avx2` on the dev host, with T = 2 and 8 added to its sweep so the
+  new path's boundaries are covered (T = 1, 2, 3, 4, 7, 8, 64; the 32-, 64-
+  and 96-wide cases have fewer than four blocks and exercise its tail).
+- `pinfer bench models/minicpm5-1b.pnf --no-warm`, the two builds alternating
+  in one window, five pairs: prefill 134.9 -> 134.2 tok/s (-0.5%), decode
+  17.5 -> 17.5. Prefill runs at PN_CHUNK = 64 and never enters the new path.
+- **T=1 logits are byte-identical** (`pinfer logits --ids 0`, same md5), which
+  is the decode path and the acceptance number.
+- **T=2..8 logits move, and this is the one thing in this file that is not bit
+  exact.** The per-block integer sums are identical — a deinterleaved SDOT
+  chunk is a permutation of the same products and int32 cannot round — but the
+  block *contributions* are summed in a different order, four blocks into four
+  lanes and the lanes folded at the end. Against the `PN_NO_I8=1` fp32 path on
+  the same four tokens: the panel reads max 0.543 / rms 0.076, the small-T
+  kernel max 0.664 / rms 0.082, and the two int8 paths differ from each other
+  by rms 0.058, i.e. by less than either differs from fp32. Same argmax. The
+  int8 activation quantiser is the error term here and the summation order is
+  not, so this is a different but equally good answer rather than a worse one.
+  A perplexity check would not say more than that: `pinfer ppl` runs in chunks
+  of 64 and only its last partial chunk would take the new path at all.
+

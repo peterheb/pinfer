@@ -147,6 +147,12 @@ tests/kcheck: tests/kcheck.c $(KCHECK_OBJ)
 tests/membw: tests/membw.c
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/membw.c $(LDFLAGS)
 
+# The verify-chunk bench: a whole forward of T tokens at a decode position.
+# It drives the engine, so it links everything but core/cli.o, which holds the
+# engine's own main.
+tests/chunkbench: tests/chunkbench.c $(OBJ)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/chunkbench.c $(filter-out core/cli.o,$(OBJ)) $(LDFLAGS)
+
 check: check-c check-python
 
 # The half that needs nothing but a compiler, and so runs anywhere: the fp16
@@ -217,7 +223,7 @@ remote:
 
 clean:
 	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d \
-	      pinfer tests/fp16check tests/kcheck tests/membw
+	      pinfer tests/fp16check tests/kcheck tests/membw tests/chunkbench
 
 -include $(wildcard core/*.d arch/*.d backend/*/*.d)
 .PHONY: clean check check-c check-python check-native remote
