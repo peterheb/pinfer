@@ -3,7 +3,8 @@
 One module, used in three places that must not be allowed to drift:
 
   * the converter, to decide what a checkpoint's `rope_scaling` /
-    `rope_parameters` means and to refuse what the engine cannot build;
+    `rope_parameters` - or a GGUF's `<arch>.rope.scaling.*` - means, and to
+    refuse what the engine cannot build;
   * `ref_llama.py` and the other references, to build the frequency table
     the float64 forward rotates with;
   * `tests/kcheck`, which holds the same arithmetic written a third time in
@@ -295,6 +296,74 @@ def cos_sin(spec, theta, dim, n, p0=0):
     ang = (np.arange(p0, p0 + n, dtype=np.float64))[:, None] * f[None, :]
     a = spec.get("attn_factor", 1.0)
     return np.cos(ang) * a, np.sin(ang) * a
+
+
+# ------------------------------------------------------------------ GGUF ---
+
+# What llama.cpp calls the same settings. Two spellings are live for the four
+# YaRN-only keys - the older bare one and the `yarn_` one a 2025 llama.cpp
+# writes - so both are read; the K2-Horizon GGUFs use the `yarn_` set.
+GGUF_SCALING = {
+    "type": "rope_type",
+    "factor": "factor",
+    "original_context_length": "original_max_position_embeddings",
+    "attn_factor": "attention_factor",
+    "yarn_attn_factor": "attention_factor",
+    "beta_fast": "beta_fast",
+    "yarn_beta_fast": "beta_fast",
+    "beta_slow": "beta_slow",
+    "yarn_beta_slow": "beta_slow",
+    "low_freq_factor": "low_freq_factor",
+    "high_freq_factor": "high_freq_factor",
+    "finetuned": None,                  # a provenance flag, not a band setting
+}
+
+
+def spec_from_gguf(kv, prefix, where=""):
+    """The scaling spec a GGUF asks for, or raise `Unsupported`.
+
+    The settings are rewritten into the shape a config.json has and handed to
+    `spec_from_config`, rather than interpreted here. That is the point: the
+    GGUF path and the checkpoint path cannot decide two different things about
+    one band, which is the disagreement `ref --hf-config` exists to find.
+
+    A `rope.scaling.*` key that is not in the table above is refused rather
+    than read past. llama.cpp's `yarn_ext_factor` is the one that matters -
+    it mixes the YaRN ramp away towards plain interpolation, and a file
+    converted as though it were absent rotates differently at every position
+    while still producing fluent text.
+
+    llama.cpp has no key for `truncate`; its own YaRN rounds the two ends of
+    the ramp outwards unconditionally, which is what truncate=1 means here,
+    and that is `spec_from_config`'s default."""
+    nest, unknown = {}, []
+    tag = "%s.rope.scaling." % prefix
+    for key, val in kv.items():
+        if not key.startswith(tag):
+            continue
+        name = key[len(tag):]
+        if name not in GGUF_SCALING:
+            unknown.append(key)
+            continue
+        field = GGUF_SCALING[name]
+        if field is None:
+            continue
+        nest[field] = str(val) if field == "rope_type" else float(val)
+    if unknown:
+        raise Unsupported(
+            "%s: rope scaling key(s) this reader does not know: %s. Each one "
+            "reshapes the band some way, and adding it means deciding what it "
+            "does to inv_freq - not giving it a name."
+            % (where or prefix, ", ".join(sorted(unknown))))
+    if "original_max_position_embeddings" in nest:
+        nest["original_max_position_embeddings"] = int(nest["original_max_position_embeddings"])
+    if not nest.get("rope_type"):
+        return spec_from_config({}, where)
+    cfg = {"rope_scaling": nest}
+    ctx = kv.get("%s.context_length" % prefix)
+    if ctx is not None:
+        cfg["max_position_embeddings"] = int(ctx)   # what `orig_ctx` falls back on
+    return spec_from_config(cfg, where or prefix)
 
 
 # ----------------------------------------------------------- .pnf params ---

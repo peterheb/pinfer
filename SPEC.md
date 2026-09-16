@@ -96,11 +96,22 @@ merge loop. Pre-tokenizer is hand-coded per model (3-stage for MiniCPM5,
 
 **Converter lessons that must survive the move to Python**
 (`pi5cpm5/README.md` "Checking it, rather than believing it"):
-- llama.cpp permutes q/k rows when writing GGUF (adjacent-lane vs split-half
-  RoPE). Undo it on the way in if the engine follows HuggingFace's convention.
+- llama.cpp permutes q/k rows when writing a `llama` GGUF (adjacent-lane vs
+  split-half RoPE). Undo it on the way in if the engine follows HuggingFace's
+  convention. Whether it permuted is per-architecture and not per-file: the
+  NEOX arches are written unpermuted, and the K2-Horizon GGUFs are among them
+  (`convert.py`'s `GGUF_LLAMA_ARCHS`). Dequantize one tensor and measure it
+  against the checkpoint; the wrong choice reads as ~1.39 relative rms, which
+  is uncorrelated, and still generates fluent text.
 - Repack, don't requantise: carry the authors' Q4_K integers into q4_1 and
   Q6_K into q8_0 exactly; only the scale is rewritten. Q4_K_M's mixed
-  allocation is worth 5% perplexity over a uniform q4_1 from bf16.
+  allocation is worth 5% perplexity over a uniform q4_1 from bf16, and 9.69%
+  (t 6.62) on K2-Horizon-0.9B. It is not free in bytes: q4_1 is 5.0 bits
+  against Q4_K's 4.5 and q8_0 is 8.5 against Q6_K's 6.5625, so the repacked
+  file is larger than the GGUF it came from.
+- A GGUF's RoPE band is metadata like any other (`<arch>.rope.scaling.*`) and
+  has to be read. K2-Horizon-0.9B's YaRN band moves 26 of its 32 inverse
+  frequencies, the worst by 94%.
 - fp16 subnormals: ggml Q6_K stores its super-scale as one. numpy's
   `astype(np.float16)` makes this bug class go away, which is one of the
   reasons conversion moves to Python.
