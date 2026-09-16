@@ -158,6 +158,9 @@ tests/streambw: tests/streambw.c
 tests/rowbw: tests/rowbw.c
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/rowbw.c $(LDFLAGS)
 
+tests/resident: tests/resident.c
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/resident.c $(LDFLAGS)
+
 # One decode step's matmuls and nothing else, over a real file.
 tests/gemvbench: tests/gemvbench.c $(KCHECK_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/gemvbench.c $(KCHECK_OBJ) $(LDFLAGS)
@@ -276,14 +279,14 @@ check-native: check tests/membw
 remote:
 	@test -n "$(HOST)" || (echo "make remote HOST=<ssh host>"; exit 1)
 	rsync -a --delete --exclude '*.o' --exclude '*.d' --exclude pinfer --exclude models \
-	      --exclude .git --exclude tests/fp16check --exclude tests/kcheck --exclude tests/membw --exclude tests/snapcheck ./ $(HOST):pinfer/
+	      --exclude .git --exclude tests/fp16check --exclude tests/kcheck --exclude tests/membw --exclude tests/snapcheck --exclude tests/resident ./ $(HOST):pinfer/
 	ssh $(HOST) 'cd pinfer && make -s && ./pinfer bench $(MODEL)'
 
 clean:
 	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d \
 	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/chunkbench \
 	      tests/jsoncheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
-	      tests/isabench
+	      tests/isabench tests/resident
 
 -include $(wildcard core/*.d arch/*.d backend/*/*.d)
 .PHONY: clean check check-c check-snap check-json check-python check-native remote

@@ -319,6 +319,35 @@ typedef struct {
     int use_i8;
 } mm_job;
 
+/* Quantising the chunk's activations is O(T*cols) against the row loop's
+ * O(rows*cols), so it looked small enough to leave on the calling thread when
+ * it was written. It is not: it is the last serial block left in prefill, and
+ * a serial block costs as many times its own share of wall clock as there are
+ * cores. Every other per-token step here - rmsnorm, rope, the cache write,
+ * swiglu - already went onto the pool for exactly this reason; the quantiser
+ * was missed because its cost is charged to the matmul it precedes rather
+ * than to a step of its own. Rows are independent and write disjoint memory,
+ * so this is bit-exact: the same q, d and sum bytes, computed on four cores
+ * instead of one. T=1 falls through pn_parallel_for's n<2 guard, so decode,
+ * where the barrier would cost more than the one row saves, is untouched. */
+typedef struct {
+    pn_ctx *c;
+    const float *x;
+    uint32_t cols;
+    int deint;
+} quant_job;
+
+static void quant_rows(void *ud, uint32_t t0, uint32_t t1) {
+    quant_job *j = ud;
+    pn_ctx *c = j->c;
+    for (uint32_t t = t0; t < t1; t++)
+        pn_k_quantize_row_i8(j->x   + (size_t)t * j->cols,
+                             c->xq  + (size_t)t * c->xq_stride,
+                             c->xqd + (size_t)t * c->xqb_stride,
+                             c->xqs + (size_t)t * c->xqb_stride,
+                             j->cols, j->deint);
+}
+
 static void mm_worker(void *ud, int idx, int nth) {
     mm_job *j = ud;
     pn_ctx *c = j->c;
@@ -363,11 +392,8 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
         int deint = pn_k_act_deinterleave(w->type, T);
         if (c->xq_src != x || c->xq_cols != cols || c->xq_T != T
                            || c->xq_deint != deint) {
-            for (uint32_t t = 0; t < T; t++)
-                pn_k_quantize_row_i8(x + (size_t)t * cols,
-                                     c->xq  + (size_t)t * c->xq_stride,
-                                     c->xqd + (size_t)t * c->xqb_stride,
-                                     c->xqs + (size_t)t * c->xqb_stride, cols, deint);
+            quant_job q = { c, x, cols, deint };
+            pn_parallel_for(T, T * cols, quant_rows, &q);
             c->xq_src = x; c->xq_cols = cols; c->xq_T = T; c->xq_deint = deint;
         }
     } else {
