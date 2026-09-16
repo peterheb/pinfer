@@ -95,9 +95,11 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < h->n_tensors; i++) {
         if (d[i].n_dims != 2) continue;
         if (d[i].type != PN_Q8_0 && d[i].type != PN_Q4_1
-                                 && d[i].type != PN_Q4_K) continue;
+                                 && d[i].type != PN_Q4_K
+                                 && d[i].type != PN_Q6_K) continue;
         uint32_t cols = (uint32_t)d[i].dims[1], rows = (uint32_t)d[i].dims[0];
-        if (cols % (d[i].type == PN_Q4_K ? PN_QK_K : PN_QK) || rows < 4) continue;
+        int sup = (d[i].type == PN_Q4_K || d[i].type == PN_Q6_K);
+        if (cols % (sup ? PN_QK_K : PN_QK) || rows < 4) continue;
         /* a tied lm_head is the embedding matrix under a second name; count
          * and read it once, as a decode step does */
         int dup = 0;

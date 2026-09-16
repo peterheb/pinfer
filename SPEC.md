@@ -72,6 +72,15 @@ measured, not assumed; the measurement is in the cited README.
   work threshold): a serial 4% costs 16% of wall clock at four cores.
 - Prefault the weights sequentially at load and report MB/s, because an SD
   card at 90 MB/s makes lazy faulting look like a slow model.
+- **q6_k is PAST the crossover and still worth it.** Its 26.25 bytes per 32
+  was the one cell of the old table that was right, but the rejection rested
+  on the same one-reader-at-a-time comparison: at two readers the budget is
+  twice the memory term, and q6_k needs 4.68 ns against 3.94. It is therefore
+  arithmetic bound where q8_0 is memory bound, and still **-7.9%** against it
+  at two readers (-22.5% at three, where it is memory bound and collects the
+  whole byte ratio). On a mixed q4_k/q6_k file at two readers that is -3.9%
+  of a decode token; the reader count would have to become per-type to get
+  the rest, which is measured and not done.
 - **q4_1 is near the crossover on the A76 and q4_k is on it.** The table that
   rejected Q4_K-at-source-width scored it at q6_k's 26.25 bytes per 32
   weights; Q4_K is 144/256 = 18.00, so it reads 10% *fewer* bytes than q4_1
@@ -294,11 +303,13 @@ backend; the layout is chosen for 16-byte loads on all of them.
 - **Tensor names are canonical** (`l12.wq`, `l12.ffn_norm`, `embedding`,
   `lm_head`, `final_norm`), assigned by the converter. The engine never sees
   a HuggingFace or ggml name.
-- **Runtime weight types: `f32`, `q8_0`, `q4_1`, `q4_k`.** Row layouts
-  exactly as in `pix.h` for the first three; `q4_k` is ggml's `block_q4_K`
-  copied whole, 144 bytes per 256 weights, because 144 = 16*9 already gives
-  the alignment the repack exists to buy. `bf16` is reserved. Q6_K at source
-  width is still *not* carried over - that one was never re-measured.
+- **Runtime weight types: `f32`, `q8_0`, `q4_1`, `q4_k`, `q6_k`.** Row
+  layouts exactly as in `pix.h` for the first three; the two K-quants are
+  ggml's `block_q4_K` and `block_q6_K` copied whole, 144 and 210 bytes per
+  256 weights. 144 = 16*9 already gives the alignment the repack exists to
+  buy; 210 does not, and that was measured rather than assumed - the
+  2-byte-aligned layout holds the two-reader membw plateau at every width.
+  `bf16` is reserved.
 - **Tied embeddings** via a param flag; otherwise `lm_head` is its own tensor
   and its type is chosen independently (`--lmhead q8_0` is the measured
   quality/speed lever on MiniCPM5: 31% of decode bytes).

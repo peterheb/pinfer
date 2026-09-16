@@ -49,6 +49,15 @@ static void ref_dequant(double *out, const void *row, uint32_t type, uint32_t n)
             for (uint32_t k = 0; k < PN_QK; k++)
                 out[b * PN_QK + k] = (double)q[b * PN_QK + k]
                                    * (double)pn_f16_to_f32_portable(d[b]);
+    } else if (type == PN_Q6_K) {
+        const unsigned char *b = row;
+        for (uint32_t sb = 0; sb < pn_nsuper(n); sb++, b += PN_Q6K_BB) {
+            double d = pn_f16_to_f32_portable((uint16_t)(b[208] | (b[209] << 8)));
+            const signed char *sc = (const signed char *)(b + 192);
+            for (int i = 0; i < PN_QK_K; i++)
+                out[(size_t)sb * PN_QK_K + i] = d * sc[i / 16]
+                                              * (double)pn_q6k_quant(b, i);
+        }
     } else if (type == PN_Q4_K) {
         const unsigned char *b = row;
         for (uint32_t sb = 0; sb < pn_nsuper(n); sb++, b += PN_Q4K_BB) {
@@ -81,6 +90,23 @@ static void ref_dequant(double *out, const void *row, uint32_t type, uint32_t n)
 static void make_row(void *row, uint32_t type, uint32_t cols) {
     uint32_t nb = cols / PN_QK;
     memset(row, 0, pn_row_bytes(type, cols));
+    if (type == PN_Q6_K) {
+        /* the int8 scale runs to +/-127 and the six-bit value to +/-32, so d
+         * is ~1/64 of q4_1's to keep |out| in the same range as the rest. Both
+         * scale signs are generated: a sign-extension bug in a backend's
+         * widen cannot hide behind all-positive scales. */
+        unsigned char *b = row;
+        for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++, b += PN_Q6K_BB) {
+            for (int i = 0; i < 192; i++)
+                b[i] = (unsigned char)(int)((frand() + 1.0f) * 127.9f);
+            for (int i = 0; i < 16; i++)
+                b[192 + i] = (unsigned char)(signed char)(int)(frand() * 60.0f);
+            uint16_t d = pn_f32_to_f16_portable(0.0004f * (frand() + 1.2f));
+            b[208] = (unsigned char)(d & 0xFF);
+            b[209] = (unsigned char)(d >> 8);
+        }
+        return;
+    }
     if (type == PN_Q4_K) {
         /* d*sc and dmin*m are the effective scale and min, and sc/m run to
          * 63, so the super-scales are ~1/32 of q4_1's to keep |out| in the
@@ -622,9 +648,11 @@ static void check_file(const char *path) {
     for (uint32_t i = 0; i < h->n_tensors && tested < 6; i++) {
         if (d[i].n_dims != 2) continue;
         if (d[i].type != PN_Q8_0 && d[i].type != PN_Q4_1
-                                 && d[i].type != PN_Q4_K) continue;
+                                 && d[i].type != PN_Q4_K
+                                 && d[i].type != PN_Q6_K) continue;
         uint32_t cols = (uint32_t)d[i].dims[1];
-        if (cols % (d[i].type == PN_Q4_K ? PN_QK_K : PN_QK)) continue;
+        int sup = (d[i].type == PN_Q4_K || d[i].type == PN_Q6_K);
+        if (cols % (sup ? PN_QK_K : PN_QK)) continue;
         const char *w = map + h->data_off + d[i].offset;
         size_t rb = pn_row_bytes(d[i].type, cols);
         uint32_t rows = (uint32_t)d[i].dims[0] < 16 ? (uint32_t)d[i].dims[0] : 16;
@@ -1041,12 +1069,16 @@ int main(int argc, char **argv) {
      * multiples of 256 only - llama.cpp cannot emit a Q4_K tensor that is
      * not one, and pn_matmul falls back to the f32 path if it ever sees one. */
     for (unsigned w = 0; w < sizeof kwidths / sizeof kwidths[0]; w++)
-        for (unsigned t = 0; t < sizeof Ts / sizeof Ts[0]; t++)
+        for (unsigned t = 0; t < sizeof Ts / sizeof Ts[0]; t++) {
             gemm_case(PN_Q4_K, kwidths[w], 13, Ts[t]);
+            gemm_case(PN_Q6_K, kwidths[w], 13, Ts[t]);
+        }
     check_dequant(PN_Q8_0, 1536);
     check_dequant(PN_Q4_1, 1536);
     check_dequant(PN_Q4_K, 1536);
     check_dequant(PN_Q4_K, 256);
+    check_dequant(PN_Q6_K, 1536);
+    check_dequant(PN_Q6_K, 256);
     check_attn(64, 1);
     check_attn(128, 4);
     check_attn(96, 8);

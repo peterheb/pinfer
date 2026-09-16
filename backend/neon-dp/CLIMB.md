@@ -3940,3 +3940,231 @@ rather than merely detectable.
   MiniCPM5-1B and Qwen3.5 have Q4_K_M GGUFs in `pinfer-models/dl` and none
   of them has been converted with `--type q4_k`.
 
+
+---
+
+# q6_k: the cell was right and the rejection still was not — 2026-09-16
+
+The q4_k section found q6_k's byte count intact — 210/256·32 = 26.25 is real —
+and left it there. But the cell being right does not make the rejection right:
+the old model compared a per-32 memory term against a per-32 arithmetic term
+**one reader at a time**, and decode runs two. That reframing is the whole of
+what turned q4_k around, and nothing had applied it to q6_k.
+
+Board: pi5c, the usual discipline — caches dropped, both files 100.00%
+resident before and after, `membw` at signature at both ends, `throttled=0x0`
+and 2400000 on every reading, ABBA quads, milliseconds.
+
+## The five-minute calculation, which did not settle it
+
+Counting the kernel before writing it, per 256-weight super-block: 32 loads,
+142 ALU of which 9 are converts (76 of the 142 are the unpack — four ql
+extracts, seven qh extracts, four ORs and four SUBs per 64 weights). At four
+SDOT slots per convert,
+
+    cycles ~ (ALU - conv + 4*conv)/2 + overhead = (133 + 36)/2 + 7 = 91.5
+
+which the same formula puts at 40.5 for q4_1 and 53.4 for q4_k, both of which
+measured exactly that. So **4.77 ns per 32 weights of issue** against a
+two-reader budget of 2 x 1.97 = **3.94 ns** — outside by 21%, where q4_k
+landed on its budget at 2.78 against 2.70.
+
+Outside the budget is not the same as losing, because what q6_k replaces is
+q8_0 at 34 bytes, which has issue to spare:
+
+    wall per 32 weights = max(bytes/BW(R), issue/R)
+    q8_0 @2  max(2.55, 0.76) = 2.55   memory bound
+    q6_k @2  max(1.97, 2.39) = 2.39   ARITHMETIC bound   -6%
+    q6_k @3  max(2.04, 1.59) = 2.04   memory bound      -20%
+
+Not hopeless, not a slam dunk, and +/-20% on the estimate. So: probe it.
+
+## `tests/q4kbench` grew a second family, and the model was right to 1%
+
+The probe from the q4_k section takes `[family]` now: `q6` synthesises
+`block_q6_K` and its exact q8_0 repack — the two 16-weight scales of a
+32-block collapsed into one, which is what the converter does today — and
+runs both kernels over the same weights. ns per thousand weights, cols 2048,
+best of five, run twice:
+
+| readers | q8_0 | q6_k | q6_k, scale widen deleted | q6_k loads only | vs q8_0 |
+|---|---|---|---|---|---|
+| 1 | 78.5 | 143.6 | 126.8 | 61.3 | **+83%** |
+| **2** | **79.9** | **73.6** | 64.7 | 61.5 | **-7.9%** |
+| 3 | 82.9 | **64.2** | 64.6 | 64.7 | **-22.5%** |
+| 4 | 86.9 | 67.0 | 66.6 | 66.9 | -22.9% |
+
+Predicted 73.1 / 63.9 / 79.5; measured 73.6 / 64.2 / 79.9. **The hand count
+was right to under 1%** — which is worth recording because it means the
+budget arithmetic at the top of this section is a real instrument and not a
+rationalisation.
+
+The diagnosis is in the last three columns. At two readers q6_k is
+**arithmetic bound**: full 73.6, unpack-only 64.7, loads-only 61.5, all
+different. At three and four they collapse into each other — memory bound,
+and 64.2 against 61.5 of loads is the byte ratio 26.25/34 = -22.8% almost
+exactly. q8_0 is memory bound everywhere (full 79.9 against loads 79.5).
+
+Also measured rather than assumed: **210 is not a multiple of 16**, so unlike
+q4_k these blocks are only 2-byte aligned. It costs nothing — `q6_k loads`
+holds 13.22-13.32 GB/s at cols 1536, 2048 and 5120 against this board's
+13.37 two-reader membw — so the passthrough layout stands.
+
+## The format work, and the one place it stops
+
+Same ladder as q4_k: `PN_Q6_K` in `core/pnf.h` with `pn_q6k_quant` as the one
+scalar definition every backend and `quant.py` agree with; ref; kcheck on ref
+(8 widths x 7 T, plus the real-file pass); neon-dp; neon and avx2 as the ref
+loop. `--type` is now a ladder of how much of a GGUF's own quantization the
+file carries: `q4_1` repacks both K-quants down, `q4_k` keeps Q4_K whole,
+`q6_k` keeps Q6_K as well. Both are passthroughs and refuse cleanly; there is
+still no quantiser.
+
+**q6_k does not go through the prefill panel, on purpose.** The panel carries
+one scale per 32 weights per row and q6_k has two, so it would need a second
+accumulator and a second epilogue inside `PN_PANEL_COL` — which is
+hand-scheduled asm, gated per compiler, and priced at 17.17 against 15.43
+MAC/cycle for that exact instruction order. Changing it for one weight type
+means re-pricing it on four compilers, which is a whole climb of its own. So
+T > 1 unpacks the row **once** into int8 lanes plus its sixteen scales and
+runs every column of the chunk against that — the expensive part off the
+per-column loop, the panel untouched. What it gives up is the panel's
+four-row by-element amortisation, and the prefill column below is the bill.
+
+## Quality: the most faithful build yet, and for once it is not a tie
+
+Q4_K -> q4_k was a tie because the fp16 rounding it removes is 2^-11 against
+a quantisation step of 1/15. Q6_K -> q8_0 is a different rounding: **two
+16-weight scales collapse into one 32-weight scale** and the integers are
+re-derived. q8_0 is finer (255 levels against 63), which is why this was
+always thought free — but the collapse is not.
+
+| K2-Horizon-0.9B, all from the same GGUF | file | ppl | vs f32 |
+|---|---|---|---|
+| f32 | 4315 MB | 10.9870 | — |
+| `--type q4_1` | 771.9 MB | 11.2158 | +2.08% |
+| `--type q4_k` | 718.3 MB | 11.2265 | +2.18% |
+| **`--type q6_k`** | **665.1 MB** | **11.2032** | **+1.97%** |
+
+paired against the q4_k build: **-0.21%, t 1.78** — the right sign, still
+inside the noise, and the first of the three that is not a tie in the wrong
+direction. The headline is not the 0.21%: it is that **665.1 MB is 663.5 MB
+of tensors, which is the GGUF's own tensor bytes to the byte.** The converter
+now prints *100.0% of the weight bytes carry the source's own quantization*.
+
+## The combined ledger, which is not the sum of two measurements
+
+A decode step of the q4_k build is 759.7 M weights of q4_k and 219.8 M of
+q8_0 (lm_head, and half of `attn_v` and `ffn_down`). Putting the probe's
+per-type numbers against those counts:
+
+| | q4_k part | q6_k/q8_0 part | matmul total | |
+|---|---|---|---|---|
+| q4_k + q8_0, 2 readers (today) | 759.7k x 43.1 = 32.74 ms | 219.8k x 79.9 = 17.56 | **50.30 ms** | |
+| q4_k + q6_k, 2 readers | 32.74 | 219.8k x 73.6 = 16.18 | **48.92 ms** | **-2.7%** |
+| q4_k + q6_k, 3 readers | 759.7k x 46.2 = 35.10 | 219.8k x 64.2 = 14.11 | **49.21 ms** | -2.2% |
+| q4_k @2 + q6_k @3 | 32.74 | 14.11 | **46.85 ms** | **-6.9%** |
+
+**Three readers for the whole file buys nothing**: q6_k's -22.5% on 22% of
+the weights is cancelled almost exactly by q4_k's +7.2% on the other 78%.
+That is why the ledger is not additive, and it is why `pn_k_gemv_threads`
+returning n/2 for everything leaves 4% of a decode step on the floor. The
+reader count would have to become **per weight type** — the call site in
+`pn_matmul` already knows the type and `pn_pool_run_n` already takes a count
+per call. That is a three-line change and it is NOT in this commit, because
+it is a separate claim that wants its own window.
+
+## The engine's own clock, and prefill is where it hurt
+
+`--type q6_k` against `--type q4_k`, same GGUF, ABBA x3, both files 100.00%
+resident at both ends, `membw` 13.84/13.42/12.92/12.43 to 13.85/13.34/12.95/
+12.42, 49.4 to 48.3 C, `throttled=0x0`, 2400000 throughout. Medians of six:
+
+| | decode ms | | prefill ms | |
+|---|---|---|---|---|
+| `--type q4_k`, 718.3 MB | 3634.2 | | **4021.4** | |
+| `--type q6_k`, 665.1 MB, one unpack per row | **3502.6** | **-3.62%** | 4618.2 | **+14.84%** |
+| by quad | -2.75 / -4.36 / -4.66% | 3/3 | +16.5 / +14.2 / +13.9% | 3/3 |
+
+Decode came in where the ledger put it: the probe's per-width numbers
+(-9.2% at cols 1536, -11.2% at 5120 — these tensors are `lm_head` and `wv` at
+1536 and `w2` at 5120) on 22% of the weights predict -3.5% of the matmul, and
+the clock says -3.9% of a token. **Prefill cost 15%**, which is the bill for
+not being in the panel, and 15% of prefill for 4% of decode is not a trade
+worth shipping.
+
+### So q6_k got a panel of its own, and that was the whole 15%
+
+Not by touching the one that exists. `pack_q6k_panel` and `panel_gemm_q6k`
+are the same shape over **16-weight units**: four by-element SDOTs against one
+activation vector where the 32-weight block does eight against two, so the
+SDOTs per weight are identical and the float epilogue is paid twice as often.
+`PN_PANEL_COL` and its gated asm are untouched.
+
+Two binaries, one model file, ABBA x3, `membw` 13.85/13.38/12.87/12.53 to
+13.84/13.29/12.89/12.44, 49.4 to 48.8 C, 100.00% resident at both ends:
+
+| | prefill ms (6) | median | |
+|---|---|---|---|
+| one unpack per row | 4571.9 4604.1 4605.7 4609.5 4647.1 4659.8 | 4606.8 | |
+| 16-weight panel | 4152.4 4152.4 4152.5 4166.6 4166.9 4173.4 | **4159.6** | **-9.70%** |
+| by quad | | -9.13 / -9.86 / -10.62% | **3/3** |
+
+and the decode column is the control — T = 1 never reaches either path, both
+binaries run the identical `dot_q6k_i8` — at 3481.6 against 3541.1, **+1.7%
+from nothing at all**, which is this window's instrument.
+
+
+## What ships: `--type q6_k` against `--type q4_k`, panel and all
+
+Same GGUF, ABBA x3, both files 100.00% resident at both ends, `membw`
+13.84/13.26/12.82/12.14 to 13.85/13.32/12.96/12.37, 49.9 C at both ends,
+`throttled=0x0`, 2400000 throughout. Medians of six:
+
+| | decode ms | | prefill ms | | file |
+|---|---|---|---|---|---|
+| `--type q4_k` | 3688.1 | | **4047.3** | | 718.3 MB |
+| `--type q6_k` | **3553.0** | **-3.66%** | 4148.4 | **+2.50%** | **665.1 MB** |
+| by quad | -2.53 / -3.65 / -4.44% | 3/3 | +1.47 / +2.84 / +2.38% | 3/3 | |
+
+So the trade `--type q6_k` offers over `--type q4_k` is **7.4% of the file,
+3.7% of a decode token, 0.21% of perplexity in the right direction, and 2.5%
+of prefill against it.** Before the panel that prefill column read +14.8%,
+which is the difference between a flag worth having and one nobody would use.
+
+The ledger said -2.7% of the matmul at two readers using the probe's cols-2048
+numbers, and -3.5% using its per-width ones (these tensors are `lm_head` and
+`wv` at cols 1536 and `w2` at 5120, where q6_k measured -9.2% and -11.2%
+rather than -7.9%). The clock says -3.5% mean pair. The ledger holds for the
+third time this session, and the per-width correction is what made it exact.
+
+## Hypotheses tried
+
+| | | |
+|---|---|---|
+| h1 | q6_k's byte cell was right, so the rejection was right | **refuted** — the cell was right and the *comparison* was not: one reader at a time against a two-reader engine. Same flaw that hid q4_k |
+| h2 | q6_k is arithmetic bound at two readers | **held, and it is the whole story** — 4.68 ns of issue against a 3.94 ns budget, so it collects a third of its byte saving at two readers and all of it at three |
+| h3 | a hand count cannot price a kernel that does not exist | **refuted** — 73.1 / 63.9 / 79.5 predicted against 73.6 / 64.2 / 79.9 measured, under 1%. The budget arithmetic is an instrument |
+| h4 | 210-byte blocks being 2-byte aligned will cost | **refuted** — loads-only holds the two-reader membw plateau at cols 1536, 2048 and 5120 |
+| h5 | three readers is the answer for a q4_k/q6_k file | **refuted** — q6_k's -22.5% on 22% of the weights is cancelled by q4_k's +7.2% on the other 78%. Per-type is the answer, and it is not done |
+| h6 | one unpack per row is good enough for prefill | **refuted at 15%** — and a 16-weight panel took 9.9% of it back, 3/3 |
+
+## What is left
+
+- **The per-type reader count**, worth a further ~3% of a decode step on this
+  file by the ledger above. Three lines in `pn_matmul`, one signature in
+  `backend/kernels.h`, and its own window. This is the single biggest thing
+  left in either K-quant.
+- **q6_k's unpack is still 76 ALU ops a super-block** and the two cheapest
+  reductions are unmeasured: the -32 bias could come off the activation side
+  if the engine stored a per-16 activation sum (it stores per-32), and the
+  four `UCVTF` of the scale widen could be `isabench`'s bias trick. Together
+  the count says ~130 ns/kw against 146 — still outside the two-reader
+  budget, which is why neither was worth doing before the panel.
+- **The q6_k panel has not been through `isabench`.** The asm question the
+  header poses — does hand-scheduling `PN_PANEL_COL_Q6`'s four SDOTs beat
+  what gcc emits — has not been asked. The 32-weight block needed it; the
+  16-weight one may not, and nobody has priced it.
+- **neon and avx2 are the ref loop** for both K-quants now.
+- **One board, one model.** MiniCPM5-1B and Qwen3.5-4B have Q4_K_M GGUFs and
+  neither has been through `--type q6_k`.

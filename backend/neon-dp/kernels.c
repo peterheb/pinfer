@@ -509,6 +509,153 @@ static float dot_q4k_i8(const void *row, uint32_t cols,
 }
 #undef PN_Q4K_GRP
 
+/* ------------------------------------------------------------- q6_k ----- */
+/*
+ * ggml's block_q6_K: ql[128], qh[64], int8 scales[16], fp16 d = 210 bytes per
+ * 256 weights. value(i) = d * scales[i/16] * (q6(i) - 32).
+ *
+ * Two things make it a different shape from q4_k, and both cost. The scale is
+ * per SIXTEEN weights where the activation's is per thirty-two, so a run is
+ * exactly one SDOT into its own accumulator and two runs share an activation
+ * scale - a zip instead of a broadcast. And the value carries a -32 bias that
+ * has to come off the weights, because sum((q-32)a) needs a per-16 activation
+ * sum this engine does not store; that is one SUB per run q4_k never pays.
+ *
+ * Per 128-weight half, l in 0..31, is = l/16 - llama.cpp's own loop:
+ *   y[l+ 0] = (ql[l   ]&0xF) | ((qh[l]<<4)&0x30) - 32    scale is+0
+ *   y[l+32] = (ql[l+32]&0xF) | ((qh[l]<<2)&0x30) - 32    scale is+2
+ *   y[l+64] = (ql[l   ]>>4 ) | ((qh[l]   )&0x30) - 32    scale is+4
+ *   y[l+96] = (ql[l+32]>>4 ) | ((qh[l]>>2)&0x30) - 32    scale is+6
+ * so the scale of output k is scales[k/16] and each 16-lane vector is one run
+ * with one scale.
+ *
+ * tests/q4kbench prices it: 146.1 ns per thousand weights of pure issue
+ * against q8_0's 52.1, which is 4.68 ns per 32 weights against a two-reader
+ * budget of 3.94 - so unlike q4_k this one is ARITHMETIC bound at two
+ * readers and collects only a third of its byte saving there (-7.9% against
+ * q8_0), all of it at three (-22.5%). CLIMB.md has the sweep and the ledger.
+ */
+#define PN_Q6K_LOAD(h)                                                         \
+    const uint8_t *ql = blk + 64 * (h), *qh = blk + 128 + 32 * (h);            \
+    uint8x16_t a0 = vld1q_u8(ql),      a1 = vld1q_u8(ql + 16);                 \
+    uint8x16_t a2 = vld1q_u8(ql + 32), a3 = vld1q_u8(ql + 48);                 \
+    uint8x16_t g0 = vld1q_u8(qh),      g1 = vld1q_u8(qh + 16)
+
+/* the eight 16-weight runs of one half, as signed int8 lanes in k order */
+#define PN_Q6K_RUNS(V)                                                         \
+    V[0] = PN_Q6K_V(vandq_u8(a0, m4),  vandq_u8(vshlq_n_u8(g0, 4), m30));      \
+    V[1] = PN_Q6K_V(vandq_u8(a1, m4),  vandq_u8(vshlq_n_u8(g1, 4), m30));      \
+    V[2] = PN_Q6K_V(vandq_u8(a2, m4),  vandq_u8(vshlq_n_u8(g0, 2), m30));      \
+    V[3] = PN_Q6K_V(vandq_u8(a3, m4),  vandq_u8(vshlq_n_u8(g1, 2), m30));      \
+    V[4] = PN_Q6K_V(vshrq_n_u8(a0, 4), vandq_u8(g0, m30));                     \
+    V[5] = PN_Q6K_V(vshrq_n_u8(a1, 4), vandq_u8(g1, m30));                     \
+    V[6] = PN_Q6K_V(vshrq_n_u8(a2, 4), vandq_u8(vshrq_n_u8(g0, 2), m30));      \
+    V[7] = PN_Q6K_V(vshrq_n_u8(a3, 4), vandq_u8(vshrq_n_u8(g1, 2), m30))
+#define PN_Q6K_V(qlex, hex)                                                    \
+    vsubq_s8(vreinterpretq_s8_u8(vorrq_u8((qlex), (hex))), bias)
+
+/* the sixteen int8 scales of a super-block, times d, as four float vectors */
+static inline void q6k_scales(const unsigned char *blk, float d,
+                              float32x4_t *sc) {
+    int8x16_t s8 = vld1q_s8((const int8_t *)blk + 192);
+    int16x8_t lo = vmovl_s8(vget_low_s8(s8)), hi = vmovl_s8(vget_high_s8(s8));
+    sc[0] = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo))),  d);
+    sc[1] = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo))), d);
+    sc[2] = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi))),  d);
+    sc[3] = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi))), d);
+}
+
+static inline float q6k_d(const unsigned char *blk) {
+    return pn_k_f16_to_f32((uint16_t)(blk[208] | (blk[209] << 8)));
+}
+
+/* q6_k, fused: unpack each run straight into its SDOT. Decode, one column. */
+static float dot_q6k_i8(const void *row, uint32_t cols,
+                        const int8_t *xq, const float *xd) {
+    const unsigned char *blk = (const unsigned char *)row;
+    const uint8x16_t m4 = vdupq_n_u8(0x0F), m30 = vdupq_n_u8(0x30);
+    const int8x16_t bias = vdupq_n_s8(32);
+    float32x4_t accv = vdupq_n_f32(0);
+    for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++) {
+        float32x4_t sc[4];
+        q6k_scales(blk, q6k_d(blk), sc);
+        for (int h = 0; h < 2; h++) {
+            const int8_t *ap = xq + 128 * h;
+            int8x16_t V[8];
+            { PN_Q6K_LOAD(h); PN_Q6K_RUNS(V); }
+            int32x4_t r0 = vdotq_s32(vdupq_n_s32(0), V[0], vld1q_s8(ap));
+            int32x4_t r1 = vdotq_s32(vdupq_n_s32(0), V[1], vld1q_s8(ap + 16));
+            int32x4_t r2 = vdotq_s32(vdupq_n_s32(0), V[2], vld1q_s8(ap + 32));
+            int32x4_t r3 = vdotq_s32(vdupq_n_s32(0), V[3], vld1q_s8(ap + 48));
+            int32x4_t r4 = vdotq_s32(vdupq_n_s32(0), V[4], vld1q_s8(ap + 64));
+            int32x4_t r5 = vdotq_s32(vdupq_n_s32(0), V[5], vld1q_s8(ap + 80));
+            int32x4_t r6 = vdotq_s32(vdupq_n_s32(0), V[6], vld1q_s8(ap + 96));
+            int32x4_t r7 = vdotq_s32(vdupq_n_s32(0), V[7], vld1q_s8(ap + 112));
+            float32x4_t xv = vld1q_f32(xd + 4 * h);
+            accv = vfmaq_f32(accv, vmulq_f32(sc[2 * h], vzip1q_f32(xv, xv)),
+                             vcvtq_f32_s32(pn_fold4(r0, r1, r2, r3)));
+            accv = vfmaq_f32(accv, vmulq_f32(sc[2 * h + 1], vzip2q_f32(xv, xv)),
+                             vcvtq_f32_s32(pn_fold4(r4, r5, r6, r7)));
+        }
+        blk += PN_Q6K_BB; xq += PN_QK_K; xd += 8;
+    }
+    return vaddvq_f32(accv);
+}
+
+/* q6_k, unpacked: the row's int8 lanes in true k order and its per-16 scales,
+ * written once so a chunk of T columns can reuse them.
+ *
+ * This is why q6_k does not go through the prefill panel. The panel carries
+ * ONE scale per 32 weights per row and q6_k has two, so it would need a
+ * second accumulator and a second epilogue inside PN_PANEL_COL - which is
+ * hand-scheduled asm, gated per compiler, and priced at 17.17 against 15.43
+ * MAC/cycle for that exact instruction order. Changing it for one weight type
+ * would mean re-pricing it on four compilers. Unpacking once per row instead
+ * keeps the expensive part off the per-column loop and leaves the panel
+ * alone; what it gives up is the panel's four-row by-element amortisation. */
+static void unpack_q6k_row(int8_t *dst, float *sc, const void *row,
+                           uint32_t cols) {
+    const unsigned char *blk = (const unsigned char *)row;
+    const uint8x16_t m4 = vdupq_n_u8(0x0F), m30 = vdupq_n_u8(0x30);
+    const int8x16_t bias = vdupq_n_s8(32);
+    for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++) {
+        float32x4_t sv[4];
+        q6k_scales(blk, q6k_d(blk), sv);
+        for (int i = 0; i < 4; i++) vst1q_f32(sc + sb * 16 + 4 * i, sv[i]);
+        for (int h = 0; h < 2; h++) {
+            int8x16_t V[8];
+            { PN_Q6K_LOAD(h); PN_Q6K_RUNS(V); }
+            int8_t *o = dst + (size_t)sb * PN_QK_K + 128 * h;
+            for (int i = 0; i < 8; i++) vst1q_s8(o + 16 * i, V[i]);
+        }
+        blk += PN_Q6K_BB;
+    }
+}
+
+/* one column against an unpacked q6_k row */
+static float dot_q6k_unpacked(const int8_t *w, const float *sc, uint32_t cols,
+                              const int8_t *xq, const float *xd) {
+    float32x4_t accv = vdupq_n_f32(0);
+    for (uint32_t u = 0; u + 8 <= cols / 16; u += 8) {       /* one super-block */
+        const int8_t *w8 = w + (size_t)u * 16;
+        const int8_t *a8 = xq + (size_t)u * 16;
+        int32x4_t r0 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w8),       vld1q_s8(a8));
+        int32x4_t r1 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w8 + 16),  vld1q_s8(a8 + 16));
+        int32x4_t r2 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w8 + 32),  vld1q_s8(a8 + 32));
+        int32x4_t r3 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w8 + 48),  vld1q_s8(a8 + 48));
+        int32x4_t r4 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w8 + 64),  vld1q_s8(a8 + 64));
+        int32x4_t r5 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w8 + 80),  vld1q_s8(a8 + 80));
+        int32x4_t r6 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w8 + 96),  vld1q_s8(a8 + 96));
+        int32x4_t r7 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w8 + 112), vld1q_s8(a8 + 112));
+        float32x4_t xv = vld1q_f32(xd + u / 2);
+        accv = vfmaq_f32(accv, vmulq_f32(vld1q_f32(sc + u), vzip1q_f32(xv, xv)),
+                         vcvtq_f32_s32(pn_fold4(r0, r1, r2, r3)));
+        accv = vfmaq_f32(accv, vmulq_f32(vld1q_f32(sc + u + 4), vzip2q_f32(xv, xv)),
+                         vcvtq_f32_s32(pn_fold4(r4, r5, r6, r7)));
+    }
+    return vaddvq_f32(accv);
+}
+
 /* --------------------------------------------- the verify chunk (T<=8) -- */
 /*
  * Prompt-lookup decoding verifies k drafted tokens as one forward of 1+k, so
@@ -1115,6 +1262,99 @@ static void panel_gemm_q8(float *out, uint32_t out_stride, uint32_t r0, uint32_t
     }
 }
 
+/* ---------------------------------------------------- the q6_k panel --- */
+/*
+ * The same idea as the panel above with the unit halved, because q6_k carries
+ * a scale per SIXTEEN weights and the panel above carries one per thirty-two.
+ * Rather than put a second accumulator and a second epilogue inside
+ * PN_PANEL_COL - which is hand-scheduled asm, gated per compiler, and priced
+ * at 17.17 against 15.43 MAC/cycle for that exact order - this is a separate
+ * block over 16-weight units that leaves all of that alone.
+ *
+ * Per unit: four by-element SDOTs against one 16-byte activation vector,
+ * where the 32-weight block does eight against two. So the SDOTs per weight
+ * are the same and the epilogue is paid twice as often - five float ops per
+ * sixteen weights per column instead of per thirty-two. That is the whole
+ * price of q6_k's finer scale, and it is why this is the shape rather than
+ * the one-unpack-per-row loop it replaces: that one paid the epilogue at the
+ * same rate AND gave up the four-row by-element amortisation entirely.
+ */
+#define PN_PANEL_LOADW_Q6()                                                    \
+    const int8_t *W = pq + (size_t)u * (PN_PR * 16);                           \
+    int8x16_t w0 = vld1q_s8(W),      w1 = vld1q_s8(W + 16);                    \
+    int8x16_t w2 = vld1q_s8(W + 32), w3 = vld1q_s8(W + 48);                    \
+    float32x4_t d4 = vld1q_f32(pd + (size_t)u * PN_PR)
+
+#define PN_PANEL_COL_Q6(acc, xqp, xdp)                                         \
+    do {                                                                       \
+        int8x16_t av = vld1q_s8((xqp) + (size_t)u * 16);                       \
+        int32x4_t sa = vdotq_laneq_s32(vdupq_n_s32(0), w0, av, 0);             \
+        sa = vdotq_laneq_s32(sa, w1, av, 1);                                   \
+        sa = vdotq_laneq_s32(sa, w2, av, 2);                                   \
+        sa = vdotq_laneq_s32(sa, w3, av, 3);                                   \
+        (acc) = vfmaq_f32((acc), vmulq_n_f32(d4, (xdp)[u >> 1]),               \
+                          vcvtq_f32_s32(sa));                                  \
+    } while (0)
+
+/* four q6_k rows into the 16-weight panel. The rows are unpacked into the
+ * caller's scratch first and transposed out of it: one unit's four rows are
+ * four 16-byte reads a long way apart, and doing that straight out of the
+ * packed blocks would re-load every ql and qh vector four times. */
+static void pack_q6k_panel(int8_t *pq, float *pd, int8_t *w8, float *sc,
+                           const char *base, size_t row_bytes, uint32_t cols) {
+    uint32_t nu = cols / 16;
+    for (uint32_t r = 0; r < PN_PR; r++)
+        unpack_q6k_row(w8 + (size_t)r * cols, sc + (size_t)r * nu,
+                       base + (size_t)r * row_bytes, cols);
+    for (uint32_t u = 0; u < nu; u++) {
+        uint32x4_t v[PN_PR];
+        float f[PN_PR];
+        for (uint32_t r = 0; r < PN_PR; r++) {
+            v[r] = vreinterpretq_u32_s8(vld1q_s8(w8 + (size_t)r * cols + (size_t)u * 16));
+            f[r] = sc[(size_t)r * nu + u];
+        }
+        vst1q_f32(pd + (size_t)u * PN_PR, vld1q_f32(f));
+        pn_transpose4(pq + (size_t)u * (PN_PR * 16), v);
+    }
+}
+
+static void panel_gemm_q6k(float *out, uint32_t out_stride, uint32_t r0,
+                           uint32_t nu, const int8_t *pq, const float *pd,
+                           const pn_act8 *a) {
+    const uint32_t T = a->T;
+    uint32_t t = 0;
+    for (; t + 4 <= T; t += 4) {
+        const int8_t *q0 = a->q + (size_t)t * a->q_stride;
+        const int8_t *q1 = q0 + a->q_stride, *q2 = q1 + a->q_stride,
+                     *q3 = q2 + a->q_stride;
+        const float *d0 = a->d + (size_t)t * a->b_stride;
+        const float *d1 = d0 + a->b_stride, *d2 = d1 + a->b_stride,
+                    *d3 = d2 + a->b_stride;
+        float32x4_t a0 = vdupq_n_f32(0), a1 = a0, a2 = a0, a3 = a0;
+        for (uint32_t u = 0; u < nu; u++) {
+            PN_PANEL_LOADW_Q6();
+            PN_PANEL_COL_Q6(a0, q0, d0);
+            PN_PANEL_COL_Q6(a1, q1, d1);
+            PN_PANEL_COL_Q6(a2, q2, d2);
+            PN_PANEL_COL_Q6(a3, q3, d3);
+        }
+        vst1q_f32(out + (size_t)(t + 0) * out_stride + r0, a0);
+        vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
+        vst1q_f32(out + (size_t)(t + 2) * out_stride + r0, a2);
+        vst1q_f32(out + (size_t)(t + 3) * out_stride + r0, a3);
+    }
+    for (; t < T; t++) {
+        const int8_t *q0 = a->q + (size_t)t * a->q_stride;
+        const float  *d0 = a->d + (size_t)t * a->b_stride;
+        float32x4_t a0 = vdupq_n_f32(0);
+        for (uint32_t u = 0; u < nu; u++) {
+            PN_PANEL_LOADW_Q6();
+            PN_PANEL_COL_Q6(a0, q0, d0);
+        }
+        vst1q_f32(out + (size_t)t * out_stride + r0, a0);
+    }
+}
+
 /* ------------------------------------------------------------ scratch --- */
 
 /* [ 4 rows of quants | their interleaved fp32 scale and min ] then, on a
@@ -1127,7 +1367,12 @@ static inline size_t pn_panel_bytes(uint32_t widest) {
 }
 
 size_t pn_k_scratch_bytes(uint32_t widest_cols) {
-    return pn_panel_bytes(widest_cols) + (((size_t)widest_cols + 63) & ~(size_t)63);
+    /* the panel, then the unpacked rows. q4_1's leftover path wants one row;
+     * q6_k's packer wants PN_PR of them plus a scale per sixteen weights,
+     * which is the larger of the two and sizes the block. */
+    size_t unpacked = (size_t)PN_PR * widest_cols
+                    + (size_t)PN_PR * (widest_cols / 16) * sizeof(float);
+    return pn_panel_bytes(widest_cols) + ((unpacked + 63) & ~(size_t)63);
 }
 
 /* ---------------------------------------------------------- int8 gemm --- */
@@ -1139,7 +1384,39 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
     const char *wd = (const char *)w;
     const int q4 = (type == PN_Q4_1);
     const int qk = (type == PN_Q4_K);
+    const int q6 = (type == PN_Q6_K);
     const uint32_t nb = cols / PN_QK;
+
+    /* q6_k: one column straight out of the packed row, more than one through
+     * a single unpack per row. It never reaches the panel - see
+     * unpack_q6k_row for why the panel is left alone. */
+    if (q6) {
+        if (a->T == 1) {
+            for (uint32_t r = r0; r < r1; r++)
+                out[r] = dot_q6k_i8(wd + (size_t)r * row_bytes, cols,
+                                    a->q, a->d);
+            return;
+        }
+        int8_t *pq = (int8_t *)scratch;
+        float  *pd = (float *)(pq + (size_t)PN_PR * cols);
+        int8_t *w8 = (int8_t *)scratch + pn_panel_bytes(cols);
+        float  *sc = (float *)(w8 + (size_t)PN_PR * cols);
+        uint32_t nu = cols / 16, r = r0;
+        for (; r + PN_PR <= r1; r += PN_PR) {
+            pack_q6k_panel(pq, pd, w8, sc, wd + (size_t)r * row_bytes,
+                           row_bytes, cols);
+            panel_gemm_q6k(out, out_stride, r, nu, pq, pd, a);
+        }
+        for (; r < r1; r++) {          /* at most three rows, as above */
+            unpack_q6k_row(w8, sc, wd + (size_t)r * row_bytes, cols);
+            for (uint32_t t = 0; t < a->T; t++)
+                out[(size_t)t * out_stride + r] =
+                    dot_q6k_unpacked(w8, sc, cols,
+                                     a->q + (size_t)t * a->q_stride,
+                                     a->d + (size_t)t * a->b_stride);
+        }
+        return;
+    }
 
     /* Decode: one column, so nothing can amortise an unpack — mask the
      * nibbles inside the dot and keep the row in registers. */
@@ -1241,6 +1518,17 @@ static inline float dotf(const float *a, const float *b, uint32_t n) {
  * and the PN_NO_I8 fallback go through this; the big matmuls never leave
  * int8. */
 void pn_k_dequant_row(float *out, const void *row, uint32_t type, uint32_t n) {
+    if (type == PN_Q6_K) {
+        const unsigned char *b = row;
+        for (uint32_t sb = 0; sb < pn_nsuper(n); sb++, b += PN_Q6K_BB) {
+            float d = q6k_d(b);
+            const signed char *sc = (const signed char *)(b + 192);
+            for (int i = 0; i < PN_QK_K; i++)
+                out[(size_t)sb * PN_QK_K + i] =
+                    d * (float)sc[i / 16] * (float)pn_q6k_quant(b, i);
+        }
+        return;
+    }
     if (type == PN_Q4_K) {
         const unsigned char *b = row;
         for (uint32_t sb = 0; sb < pn_nsuper(n); sb++, b += PN_Q4K_BB) {

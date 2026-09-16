@@ -480,10 +480,10 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
     /* q4_k's row is whole 256-weight super-blocks; the other two are 32s. A
      * width that does not divide falls through to the f32 path, which
      * dequantises the row - correct, and nothing real takes it. */
-    uint32_t blk = w->type == PN_Q4_K ? PN_QK_K : PN_QK;
+    uint32_t blk = (w->type == PN_Q4_K || w->type == PN_Q6_K) ? PN_QK_K : PN_QK;
     int use_i8 = i8_enabled() && (cols % blk) == 0
                  && (w->type == PN_Q8_0 || w->type == PN_Q4_1
-                                        || w->type == PN_Q4_K);
+                     || w->type == PN_Q4_K || w->type == PN_Q6_K);
     if (use_i8) {
         /* Quantise the activations once for the whole matmul - O(T*cols)
          * against the row loop's O(rows*cols) - and once for the whole *run*

@@ -608,15 +608,23 @@ source spent 4.5. `--type q4_k` copies the 144-byte blocks whole:
 |---|---|---|---|
 | q4_1 from bf16 | 719 MB | 655.4 MB | +12.34% |
 | Q4_K_M → q4_1 (`--type q4_1`) | 772 MB | 708.3 MB | **+2.08%** |
-| Q4_K_M → q4_k (`--type q4_k`) | **718 MB** | **660.8 MB** | **+2.18%** |
+| Q4_K_M → q4_k (`--type q4_k`) | 718 MB | 660.8 MB | **+2.18%** |
+| Q4_K_M → q6_k (`--type q6_k`) | **665 MB** | **607.6 MB** | **+1.97%** |
 
-So the authors' quantization stops costing 7.4% more file than requantizing
-ourselves: it is the same size as the flat build with a tenth of its
-quantization loss. `q4_k` is a **passthrough and not a quantiser** — it takes
-a GGUF that already has Q4_K tensors and there is no bf16 → Q4_K path here,
-because what makes Q4_K worth having is llama.cpp's iterative per-sub-block
-scale search rather than the block layout. The Q6_K half of `attn_v` and
-`ffn_down` and the output projection still go to q8_0.
+So `--type` is a ladder of how much of the source's own quantization the file
+carries: `q4_1` repacks both K-quants down, `q4_k` keeps Q4_K super-blocks
+whole, **`q6_k` keeps Q6_K as well and carries the GGUF across entire** —
+665 MB against a 666 MB GGUF, and the converter prints *100.0% of the weight
+bytes carry the source's own quantization*. Q6_K → q8_0 was never free the
+way Q4_K → q4_1 was: q8_0 is finer (255 levels against 63), but the two
+16-weight scales of a 32-block **collapse into one**, and removing that
+collapse is the only step of the three that moves perplexity in the right
+direction.
+
+Both K-quants are **passthroughs and not quantisers** — they take a GGUF that
+already has those tensors, and there is no bf16 → K-quant path here, because
+what makes a K-quant worth having is llama.cpp's iterative per-sub-block
+scale search rather than the block layout.
 
 ### Could narrower weights be faster? — reopened, and the old table was wrong
 
@@ -698,8 +706,20 @@ decision](#the-quantization-decision): the fp16 rounding the repack does is
 two orders of magnitude below the quantisation step it rounds, and the two
 builds are indistinguishable at t 0.95. q4_k buys the authors' quantization
 at the flat build's size instead of 7.4% above it.
-`backend/neon-dp/CLIMB.md` has the measurement, the kernel and the four
-things it did not settle.
+**And the same reframing reopened q6_k**, whose 26.25 bytes per 32 weights was
+the one cell of the old table that was *right*. The rejection was not: q6_k
+needs 4.68 ns of issue against a two-reader budget of 3.94, so it is
+arithmetic bound where q8_0 is memory bound — and still −7.9% against it
+there, −22.5% at three readers where it is memory bound and collects the
+whole 23% byte ratio. `--type q6_k` against `--type q4_k` on the engine's own
+clock: **decode −3.7%, prefill +2.5%, file −7.4%**, three ABBA quads each,
+3/3 both ways.
+
+Three readers for the *whole* file buys nothing — q6_k's −22.5% on 22% of the
+weights is cancelled by q4_k's +7.2% on the other 78% — so the combined
+ledger is not the sum of two measurements, and the ~3% still on the floor
+needs `pn_k_gemv_threads` to become per-weight-type. That is measured and not
+done. `backend/neon-dp/CLIMB.md` has all of it.
 
 The lever that does work is the output projection: 213.1 MB of MiniCPM5-1B's
 677.3, **31% of a decode step**, and unlike the embedding beside it every row is
@@ -741,6 +761,11 @@ One file, mmap'd read-only, nothing copied, identical on every backend.
 - **Tensor names are canonical** — `l12.wq`, `l12.ffn_norm`, `embedding`,
   `lm_head`, `final_norm` — assigned by the converter. The engine never sees a
   HuggingFace or a ggml name.
+- **`q6_k` likewise**, at ggml's `block_q6_K`: 210 bytes per 256 weights,
+  one int8 scale per *sixteen*. 210 is **not** a multiple of 16, so its blocks
+  are only 2-byte aligned — measured rather than waved past, and it costs
+  nothing: a loads-only walk of the layout holds this board's two-reader
+  `membw` plateau at every width the fleet uses.
 - **Row layout.** The obvious `{fp16 scale, int8 q[32]}` struct gives 34-byte
   blocks that are 2-byte aligned, so every kernel loads a byte at a time.
   Instead a row puts all of its scales up front and its quants in one
