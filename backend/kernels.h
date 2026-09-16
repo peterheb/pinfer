@@ -101,8 +101,8 @@ void pn_k_softmax_row(float *x, uint32_t n, float mx);
  * positions before the chunk come from `state`, which is the last K-1 rows of
  * the *input* and is updated in place - that is what makes a chunk boundary
  * invisible. `x` is [T][stride], `out` and `state` are [.][C]. K is at most
- * PN_K_CONV_MAX. The SiLU is x/(1+expf(-x)) through the platform's expf, so
- * it is the same float the portable loop in core/ produces.
+ * PN_K_CONV_MAX. Its SiLU is the same one pn_k_swiglu below computes, on the
+ * same backend, so a gate does not depend on which kernel reached it.
  *
  * It is a kernel because the loop nest core would write for it - taps per
  * channel, a rolling history, a sequence inside a channel - is one gcc will
@@ -111,6 +111,15 @@ void pn_k_softmax_row(float *x, uint32_t n, float mx);
 void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
                     const float *w, float *state, uint32_t C, uint32_t K,
                     uint32_t c0, uint32_t c1);
+
+/* SwiGLU over a run of activations: a[i] = silu(a[i]) * b[i], where silu is
+ * x/(1+exp(-x)). A kernel and not a loop in core/ because the exponential is
+ * the whole of its cost - about twenty cycles an element scalar - and a
+ * vector exp is a per-backend answer, not a portable one. Qwen3.5-4B does
+ * 393216 of these a decode token and about 25 million a 512-token prefill.
+ * A backend may answer to a few ulp rather than to the platform's expf; the
+ * one that does says so in its own CLIMB.md with the ppl t that clears it. */
+void pn_k_swiglu(float *a, const float *b, uint32_t n);
 
 /* One token of the gated delta rule for one value head. A Gated DeltaNet
  * layer's whole memory is a [dk][dv] fp32 state, updated in place:

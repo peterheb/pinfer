@@ -1812,3 +1812,345 @@ nothing else touched.
   `MOVI` stops being a zero idiom in context. The instruction counts are
   identical and the emitted `MOVI` is there, so the mix is not what changed —
   but "the scheduler" is an inference, not a measurement.
+
+---
+
+# Qwen3.5-4B: a vector SiLU and an fp16 delta state — 2026-09-16
+
+Two changes were written for this model in an earlier session, cleared a
+perplexity gate, and were never measured: a vectorised SiLU and an fp16
+gated-delta state. They sit unmerged on `climb/qwen`, on a `main` four merges
+stale and on a board that has since been replaced. This section ports both
+onto current `main`, prices them on the board that ships, and **keeps one and
+reverts the other**.
+
+The reverted one is the more interesting. It does exactly what its byte budget
+says it will do at decode — to within 4% of the prediction — and still loses,
+because of what it costs somewhere the byte budget does not look.
+
+It also closes q6 and q11 of the Qwen3.5 section above, both recorded there as
+"not tried" because the contract for that work was bit-exactness. That is not
+the contract here; a paired perplexity gate is, and **the last part of this
+section is about that gate being a weaker instrument than the tree assumes.**
+
+## The board, which is not the board the abandoned work used
+
+**Raspberry Pi 5 Model B Rev 1.0, 8 GB**, 4x Cortex-A76 @ 2.4 GHz, official
+plastic case, root on SD card, eth0 at .91. Kernel 6.12.25+rpt-rpi-2712, gcc
+12.2.0, `getconf PAGESIZE` **16384**, no `/sys/kernel/mm/transparent_hugepage`,
+`performance` governor.
+
+**Its hostname still reads `pi5-4gb` and that name is wrong** — it is the 8 GB
+replacement for the 4 GB machine, and nothing measured on that machine may be
+paired with a number here.
+
+**Its bootloader was updated to 2025/05/08 immediately before this session**
+(`vcgencmd bootloader_version`), which recovered 7-12% of its memory
+bandwidth: it had shipped on April 2024 firmware, predating Raspberry Pi's
+SDRAM refresh-timing tuning for the 8 GB parts. `tests/membw` on the model
+file, at the start and end of the session, now reads **13.85 / 13.36 / 12.92 /
+11.98** and **13.85 / 13.34 / 12.95 / 12.45 GB/s** at one to four readers —
+the same to 0.2% except at four threads, where the first reading was taken
+with `/proc/loadavg` at 1.15 and is the one to distrust. That matches the
+4 GB boards in the sections above to 0.3%. **Anything measured on this board
+before that bootloader update is void**, including everything in the abandoned
+`climb/qwen` section.
+
+Residency, a live question on 4 GB, is not one here. `/usr/bin/time -v` over a
+whole bench: **major page faults 0**, minor 73892, max RSS 3,325,984 KB
+against 7775 MB available and 3097 MB of buff/cache. The medians below are not
+measuring the SD card.
+
+## Byte budget and ceiling
+
+32 layers, hidden 2560, vocab 248070, **tied embeddings**, 16 q heads over 4
+kv (G = 4) at head_dim 256, intermediate 9216, rope over 64 of 256 lanes,
+conv_width 4, `lin_v_heads` 32 at 128x128. Layers 3, 7, 11, ..., 31 are
+attention; the other 24 are Gated DeltaNet.
+
+| group | type | MB |
+|---|---|---|
+| **weights read per token** (embedding = lm_head, tied, so read in full) | | **2923.2** |
+| gated-delta state, 24 x 32x128x128 fp32, read AND written | f32 | **100.7** |
+| KV at the bench's mean decode position 544 | fp16 | 17.4 |
+| **honest total** | | **3041** |
+
+At 13.17 GB/s — 98.6% of `membw`'s two-reader 13.36, which is what the q4_1
+decode gemv sustains — that is 230.9 ms, a **4.33 tok/s decode ceiling**. The
+baseline below is 87.1% of it.
+
+**Write down 1.654% before measuring anything.** The fp16 state removes 50.3 MB
+of those 3041, and that is the whole of what the byte count predicts. If the
+measured decode gain is 1.65% the change bought its bytes and nothing else; if
+it is much more, it also unclogged the matmul behind it the way q2 of the
+Qwen3.5 section saw on the 0.8B. That one number decides which story is true,
+and — unusually — **both turned out to be true, of different changes.**
+
+## Baseline, and it supersedes the abandoned one
+
+The abandoned section's 27.80 prefill / 3.90 decode was taken on the 4 GB
+board on April-2024 firmware and is void. (Its "Score = 7.10" is also simply
+wrong arithmetic: 27.80^0.25 x 3.90^0.75 is 6.37, not 7.10. Nothing was built
+on it.)
+
+Taken here on `main` at `285a73e`, five runs, first discarded, `GAP` 15 s:
+
+| | prefill tok/s | decode tok/s | score |
+|---|---|---|---|
+| min | 29.77 | 3.767 | |
+| **median** | **30.14** | **3.776** | **6.3473** |
+| max | 30.45 | 3.797 | |
+
+and the same build measured again inside the five-way window below reads
+30.04 / 3.786 / 6.3544, i.e. the two agree to 0.3% on prefill and 0.26% on
+decode. Peak 79.8 C, `scaling_cur_freq` 2400000 on every 1 Hz sample.
+
+## Pricing the SiLU before porting it
+
+An ablation build with the SiLU deleted outright — `silu(x) = x` in
+`pn_k_conv_silu`, `a[i] * b[i]` in `ew_swiglu` — measured in the same
+alternating window as everything else. **This is the whole prize and no row
+below can beat it: prefill +2.62%, decode +0.50%, score +1.03%.**
+
+Worth doing first because CLIMB.md's own q11 says "~6% of prefill" for this
+op on the 0.8B, and that number does not survive the move to a 4B: the SiLU
+count per token is 3.6x larger but the step it sits in is five times longer,
+so the share more than halves.
+
+## One exponential in the file, not two
+
+The abandoned branch brought its own `expf4`: two-sided, clamped to [-87, 88],
+degree-6 Taylor, worst 4.24 ulp. `main` has since grown `pn_k_exp4` from the
+attention climb — narrower (**x <= 0 only**), 1.2e-7 relative, with a kcheck
+case — backing `pn_k_softmax_row`. **Two vector exponentials in one file is
+not a thing to merge**, so the port had to pick one, and the narrower one is
+the one to keep.
+
+SiLU can use it, because the sigmoid has a reflected form that keeps the
+argument non-positive on both branches. With `e = exp(-|x|)`:
+
+```
+x >= 0    sigmoid(x) = 1 / (1 + e)        because e = exp(-x)
+x <  0    sigmoid(x) = e / (1 + e)        because e = exp(x)
+```
+
+Only the numerator differs, so one `vcltzq_f32` select covers both halves and
+the exponential is called once. Checked rather than assumed:
+
+- **The branch boundary is not a discontinuity.** At x = 0 both halves read
+  e = 1 and sigmoid = 1/2. `tests/kcheck` walks 2001 points on a 1e-6 grid
+  through zero and the largest step between neighbours is **5.01e-7**, which
+  is the grid spacing and not a jump. `-0.0f` is not less than zero, so it
+  takes the upper half and returns `-0.0f`; the test asserts the sign bit.
+- **It is not more accurate than the `expf4` it replaces, and the handover's
+  expectation that it would be is wrong.** Against a double reference over
+  [-60, 60] the reflected form is worst **3.5e-7** relative and the two-sided
+  one **2.9e-7**, with the same 1.3e-6 absolute. They are the same to within a
+  factor of 1.2. The reason to take it is one exponential instead of two.
+- **The large-magnitude end is where it breaks, and the new test caught it.**
+  `pn_k_exp4` pins at exp(-87) = 1.6e-38 rather than continuing down, so below
+  -87 the product `x * e` stops shrinking with x and starts *growing* with it.
+  The first build read **silu(-3.4e38) = -5.6** where the true function has
+  long since underflowed to zero. The fix is one `vmaxq_f32` clamping the
+  *factor* to -88 as well, after which the whole negative tail reads 1.4e-36;
+  a one-sided clamp cannot bind above zero, so silu(1e10) is still exactly
+  1e10. **The naive `x / (1 + exp(-x))` has the identical hole from the other
+  side** — its denominator saturates at exp(88) — so this was not a defect of
+  the reflected form, it was a defect nobody had tested for. `check_silu_points`
+  is in `tests/kcheck` so that it stays tested.
+
+## What one A76 core issues, for the instructions this section turns on
+
+`tests/isabench`, extended here with three rows it did not have. One core,
+2400 MHz confirmed at both ends, 2 reps x 6M iterations:
+
+| instruction | cyc/ins | ins/cycle | |
+|---|---|---|---|
+| `fmul v.s[i]`, `ldr q` | 0.500 | 2 | for scale |
+| `scvtf v.4s` | 2.001 | 0.5 | from the panel section |
+| `fcvtl v.4s, v.4h` | 2.002 | 0.5 | fp16 -> fp32, from the panel section |
+| **`fcvtn v.4h, v.4s`** | **2.001** | **0.5** | fp32 -> fp16, the other direction |
+| **`fdiv v.4s`** | **6.003** | **0.167** | |
+| **`frecpe v.4s`** | **2.001** | **0.5** | |
+
+Two facts fall straight out, and they are the two results of this section:
+
+- **A convert costs the same in both directions**, so the panel section's "a
+  convert is four SDOT slots" applies to `fcvtn` as well as `fcvtl`. An fp16
+  state pays **three converts per vector** — widen on load, narrow on store,
+  widen again to accumulate from what was stored — against an fp32 state's
+  zero. That is Q5's whole story.
+- **A vector divide is twelve `fmla` slots**, and it is the most expensive
+  instruction left in `silu4`. That is Q4's whole remainder. `frecpe` at
+  2.001 says a Newton-Raphson reciprocal would cost about 4 cycles against
+  `fdiv`'s 6, i.e. it would buy 2 cycles of a ~16-cycle `silu4` for a lost ulp
+  and another quality gate. Priced, not built.
+
+## Hypotheses tried
+
+Rows Q2-Q8 are one window on `main` at `285a73e`: five builds alternating,
+five rounds, the order reversed at round 4, the first round discarded, medians
+of four on the **millisecond** field (hazard 6). Run-to-run spread 1.1-3.6% on
+prefill and 0.02-0.6% on decode.
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| Q1 | Residency first: 2.93 GB of model on a board whose hostname claims 4 GB | **not a question, and the hostname is a lie.** 8063 MB total, 7775 available, **majflt 0**, max RSS 3.17 GB. The 4 GB section's Q1 had to argue this; here it is free | — |
+| Q2 | Price the SiLU by ablation before porting anything | **prefill +2.62%, decode +0.50%, score +1.03%.** That is the ceiling for every SiLU row below. CLIMB.md's q11 "~6% of prefill" did not transfer — the third model tonight for which it did not | — |
+| Q3 | Two vector exponentials in one file is wrong; build `silu4` on `main`'s `pn_k_exp4` through the reflected sigmoid rather than merging the branch's `expf4` | **yes, and it also found a bug.** One exponential, one `vcltzq_f32` select, no second clamp — and `check_silu_points`, written to test the claim, caught `silu(-3.4e38) = -5.6`. See above | **kept** |
+| Q4 | The vector SiLU itself (q11 at this model's size): `pn_k_swiglu` as a backend seam so `pn_swiglu` stops going through the platform's `expf`, plus the SiLU inside `pn_k_conv_silu`, which `main` still had scalar | **yes. prefill +2.47%, which is 94% of Q2's ceiling; decode +0.00%, which is 0% of it; score +0.61%.** ref, neon and avx2 keep the scalar form, so only this backend's arithmetic moves | **kept** |
+| Q4b | Why decode gets nothing when the ablation says there is 0.50% there | **it is at the instrument's resolution and stays there.** Two independent windows read +0.00% and +0.54% for the same change, against a decode spread of 0.35-0.6%. The ablation's 0.50% is real — its slowest run is faster than the baseline's fastest — but the vector form's share of it cannot be resolved by `pinfer bench`. Claimed as "positive and under 0.6%", not as a number | — |
+| Q5 | fp16 gated-delta state (q6 above): 100.7 MB a token becomes 50.3 | **no. decode +1.59%, prefill -7.24%, score -0.69%.** Reverted | **reverted** |
+| Q5a | Is Q5's decode gain its bytes, or the dirty-line drain as well? | **exactly its bytes, and this is the load-bearing number.** The prediction written down before measuring was 1.654%; measured +1.59% and +1.70% (with Q4). There is no drain component in it | — |
+| Q5b | Then where does the 7.24% of prefill go? At decode this loop is DRAM bound, but a prefill chunk keeps the state in cache and the loop is issue bound | **three converts per vector, at 2.0 cyc/ins each while holding a pipe.** Per 8 lanes the fp32 body is 12 instructions at 0.5 = 6 cycles; the fp16 body adds 6 converts = 12 cycles on one pipe, with the original 12 instructions hiding in the other. The inner loop roughly doubles, in both passes. `isabench` above measures the instruction; the -7.24% is the loop | — |
+| Q5c | Accumulate from the unrounded fp32 value instead of re-reading what was stored: two converts per vector instead of three, all four backends still agreeing bit for bit | **written and quality-checked, not benched, and the arithmetic says not to.** It removes one convert of three, so at best it takes prefill from -7.24% to about -4.8%, which is 0.25 x -4.8 + 0.75 x +1.6 = **-0.0%** — a wash, for a second quality gate and a weaker contract ("memory is what the next read sees" becomes "memory is what the next *pass* sees"). Code is on `tmp/q5b` if anyone wants it | **not taken** |
+| Q6 | So how much *is* the delta-state write stream worth, if fp16 only reaches its byte count? | **4.03% of decode, and 59% of that is not bytes.** An ablation that deletes the stores to S outright (reads and arithmetic intact) on pinned `main`: decode **+4.03%**, score +2.61%. Its byte count is the same 1.654% Q5's was. So the delta state's prize is two and a half times its bytes, the rest is the dirty-line drain q2 measured on the 0.8B — and **narrowing the state does not touch that part.** That is the whole reason Q5 underdelivers | — |
+| Q7 | `PN_GEMV_THREADS` at 4B sizes, and the `w_gate`/`w_up` single-dispatch idea the abandoned section listed as Q6 and Q8 | not run — the window went to Q6, which was the larger unknown | not tried |
+| Q8 | `tests/climb.sh` rsyncs host-built `gemvbench`, `rowbw`, `snapcheck` and `jsoncheck` to the board, where they are the wrong architecture and look newer than their sources | one line of excludes, the same fix the file already carries for five other binaries | **kept** |
+
+## Before and after
+
+`main` moved three times during this session, so the deliverable was rebased
+and re-measured on a pinned commit: **`487c7db`** (`Merge climb/attn2`).
+Three builds alternating, five rounds, order reversed at round 4, first round
+discarded, medians of four, 40 s between runs and a cool-to-62 C gate every
+five runs.
+
+| build | prefill tok/s | decode tok/s | score | |
+|---|---|---|---|---|
+| `main` 487c7db | 31.78 | 3.773 | 6.4276 | |
+| **+ the vector SiLU (this commit)** | **32.35** | **3.793** | **6.4826** | prefill **+1.81%**, decode +0.54%, **score +0.86%** |
+| delta-state stores deleted (ablation, not shippable) | 31.29 | 3.925 | 6.5953 | decode +4.03%, score +2.61% |
+
+Spreads: prefill 1.93 / 2.96 / 2.84%, decode 0.59 / 0.55 / 0.35%. The
+ablation's prefill column is noise — deleting stores cannot slow prefill — and
+is shown only because the batch produced it.
+
+Prefill reads +1.81% here against +2.47% in the `285a73e` window, because the
+panel and attention merges in between made the rest of prefill faster and the
+SiLU a smaller share of it. Both windows are internally paired; neither
+number is transferable to the other's base, which is the point of re-measuring
+rather than carrying the old one forward.
+
+## Quality
+
+`tests/kcheck` passes on **neon-dp on the board** and on **ref and avx2 on the
+desktop**, with two new cases:
+
+- `check_swiglu` at 9216 / 4096 / 23 elements and spreads 12 and 40, against a
+  double reference, plus a `5 + n-5` split that must be **bit-identical** to
+  the uncut run so the answer cannot depend on where `pn_parallel_for` cut it.
+  neon-dp reads **max relative 1.5e-7 to 3.1e-7**; ref, which uses the
+  platform's `expf`, reads 1.0e-7 to 1.9e-7.
+- `check_silu_points`: the branch boundary, both signed zeros, and both ends
+  of the range. This is the case that caught the -3.4e38 bug.
+
+The paired-nll gate on the shipping neon-dp build, `ppl --dump-nll` over 4096
+positions of the same text, `nllcmp`'s statistic:
+
+| | perplexity | difference | t | |
+|---|---|---|---|---|
+| vector SiLU | 4.8643 -> 4.8677 | +0.00070 nats | **+1.57** | passes |
+| fp16 state | 4.8643 -> 4.8674 | +0.00064 nats | **+1.19** | passes |
+| both | 4.8643 -> 4.8668 | +0.00051 nats | **+0.99** | passes |
+
+which is what was owed, and it is also where this section has to add a caveat
+that applies to the whole tree.
+
+### The paired-nll gate is a weak instrument for an ulp-level change
+
+The vector SiLU moves `pn_swiglu`, which llama, lfm2 and qwen3.5 all use, so
+it was checked on two more families. It does not read as "indistinguishable"
+on either:
+
+| model | perplexity | t |
+|---|---|---|
+| qwen3.5-4b | 4.8643 -> 4.8677 | +1.57 |
+| minicpm5-1b | 10.3691 -> 10.3891 | **+2.25** |
+| lfm2.5-350m | 38.9518 -> 38.7892 | **-2.87** |
+
+Opposite signs, both past the |t| = 2 line, and the largest move on the
+smallest and noisiest model. The decisive check is the same model and the same
+two builds on an **independent 4096-token slice** of the same corpus:
+
+| lfm2.5-350m | perplexity | per-token sd | t |
+|---|---|---|---|
+| text A | 38.9518 -> 38.7892 | 0.0931 | **-2.87** |
+| text B | 201.8843 -> 201.7687 | 0.1256 | **-0.29** |
+
+**It does not reproduce.** `nllcmp`'s docstring justifies its tight error bars
+by "both models find the same tokens easy and hard, so the variance largely
+cancels in the difference". That holds for a quantisation change, where the
+per-token difference is a small consistent shift. It does **not** hold here:
+a few-ulp perturbation of every SiLU is amplified through 24-32 layers into a
+per-token difference with a standard deviation of **0.09-0.13 nats** — as
+large as the between-model differences the test exists to detect — and of
+random sign. The `se` still looks small because n is 4096, so the t statistic
+is a draw from that scatter and will cross 2 in either direction about as
+often as chance says.
+
+So: **an isolated |t| > 2 from this gate is not evidence of a quality change
+for a transcendental-accuracy patch**, and the +1.57 above is not evidence of
+its absence either. What the gate is good for here is bounding the size of the
+move — 0.05% to 0.4% of perplexity across three families and four texts, with
+no consistent direction. The evidence that actually carries the decision is
+the direct one: `kcheck`'s **3.1e-7 worst relative error against a double
+reference**, three orders below the int8 activation quantiser the value feeds.
+Whoever gates the next few-ulp change should quote both, and should not read
+a single t as a verdict. `pn_k_exp4`'s own t = 0.04 in the attention section
+was measured on one model and one text and is subject to exactly the same
+caveat.
+
+`tests/snapcheck` passes both sizes on `qwen3.5-0.8b` and `lfm2.5-350m`, the
+two families this change reaches that carry per-layer recurrent state. It was
+also run against the fp16-state build before that change was reverted, where
+it was the thing most likely to break, and it passed there too.
+
+## An eighth board hazard
+
+8. **This board crosses the 80 C soft limit and the register that says so is
+   useless afterwards.** It is the official plastic case, not the fan, which
+   verifiably ramps to 6600 rpm; the all-metal `pi5c` peaks 65.9-71.4 C under
+   comparable load and this one reaches 82.3.
+
+   - `vcgencmd get_throttled` bit 19 (`0x80000`) is **latched for the rest of
+     the uptime** once the limit is crossed, so after the first crossing it is
+     not a per-run check. Its **low nibble is live**: `0x8` means soft-limited
+     *right now*. This board read `0x80008` during a perplexity window.
+   - **Gate on `scaling_cur_freq` instead**, sampled at 1 Hz for the whole of
+     every run, and report the minimum with the medians. Every one of the 40
+     bench runs in this section held **2400000 on every sample**, including
+     runs whose peak was 80.4 C, so nothing here was taken through a throttle
+     and nothing was discarded for it.
+   - **What actually cooks it is back-to-back work with no gaps, not the
+     individual run.** A 25-run bench batch at 30 s spacing plateaued at
+     78-80 C. Four `ppl -c 4096` runs at 20 s spacing — which are 136 s of
+     unbroken four-thread prefill each, with no decode phase to idle in —
+     took it to **82.3 C** and set the latch. Perplexity is bit-deterministic
+     and does not depend on the clock, so those four results stand; but the
+     board was left too hot for whatever came next.
+   - What works: 40 s between runs, and a **cool-to-62 C gate every five
+     runs** (it falls from 79 to 61 C in about 20 s once the load stops, so
+     this is nearly free). Do not gate below its ~51 C idle floor.
+
+## What is left
+
+- **The delta-state write stream is the biggest single thing left on this
+  model: 4.03% of decode, of which only 1.65 points is bytes.** Q5 proves that
+  narrowing the state reaches the byte part and nothing else, and pays more
+  than that back in prefill converts. The remaining ~2.4 points is the cost of
+  handing the memory system 50.3 MB of dirty lines a token, and the instrument
+  for attacking it is a non-temporal store (`STNP`) on the second pass, not a
+  narrower type. **LDNP was tried elsewhere tonight and did nothing, but that
+  was loads; the stores are a different question and were not tried.**
+- **`silu4`'s `fdiv` is 6 of its ~16 cycles per four lanes.** `frecpe` at 2.0
+  bounds a Newton-Raphson replacement at 2 cycles saved, i.e. ~12% of the
+  SiLU, i.e. ~0.3% of prefill and ~0.1% of score, for a lost ulp. Priced so
+  nobody has to build it to find out.
+- **Q4's decode share is unresolved and `pinfer bench` cannot resolve it.**
+  The ablation says 0.50% is there; two windows of the real change read
+  +0.00% and +0.54%. A `tests/`-level microbench of `pn_k_swiglu` and
+  `pn_k_conv_silu` at T = 1, in the shape `attnbench` has, would settle it.
+- Everything the abandoned section listed as Q6-Q8 (`PN_GEMV_THREADS` at 4B
+  sizes, `PN_PROF` to localise F, fusing `w_gate` and `w_up` into one
+  dispatch) is still untried, and F is still the 11% of the step it was.

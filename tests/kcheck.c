@@ -431,6 +431,98 @@ static void check_conv_silu(uint32_t C, uint32_t K, uint32_t T) {
     free(w); free(x); free(out); free(split); free(state); free(want); free(hist);
 }
 
+/* --------------------------------------------------------- swiglu ----- */
+
+/* Same contract as check_softmax_row: report the error against a double
+ * reference rather than assert bit-equality, because a backend is allowed to
+ * answer this one with a vector exponential and the gate for that is a
+ * perplexity run. Fail only on something that is a bug rather than a
+ * polynomial - a few times fp32 epsilon relative, and an absolute floor for
+ * the region where silu itself underflows.
+ *
+ * Two things here are not tolerances and are checked exactly. Cutting the run
+ * where pn_parallel_for would cut it must give the same bits, or the answer
+ * depends on the thread count; and silu(-0.0f) must stay -0.0f, which is what
+ * says the sign of the branch select is the right way round. */
+static void check_swiglu(uint32_t n, float spread) {
+    float *a = pn_alloc((size_t)n * sizeof(float));
+    float *c = pn_alloc((size_t)n * sizeof(float));
+    float *b = pn_alloc((size_t)n * sizeof(float));
+    double *want = pn_alloc((size_t)n * sizeof(double));
+    for (uint32_t i = 0; i < n; i++) {
+        a[i] = frand() * spread; b[i] = frand() * 2.0f; c[i] = a[i];
+        double x = a[i];
+        want[i] = x / (1.0 + exp(-x)) * (double)b[i];
+    }
+    int bad0 = g_bad;
+    pn_k_swiglu(a, b, n);
+    double worst = 0, wabs = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        double d = fabs((double)a[i] - want[i]);
+        if (d > wabs) wabs = d;
+        if (fabs(want[i]) > 1e-30 && d / fabs(want[i]) > worst) worst = d / fabs(want[i]);
+    }
+    if (worst > 1e-5) { printf("  FAIL swiglu rel %.3g\n", worst); g_bad++; }
+    if (wabs > 1e-4 * spread) { printf("  FAIL swiglu abs %.3g\n", wabs); g_bad++; }
+
+    /* a cut that is not a multiple of any backend's vector width */
+    uint32_t cut = n > 5 ? 5 : 1;
+    pn_k_swiglu(c, b, cut);
+    pn_k_swiglu(c + cut, b + cut, n - cut);
+    for (uint32_t i = 0; i < n; i++)
+        if (memcmp(&c[i], &a[i], sizeof(float)) != 0) {
+            printf("  FAIL swiglu split at %u: %.9g vs %.9g\n", i, c[i], a[i]);
+            g_bad++; break;
+        }
+    printf("swiglu n=%-5u spread %-5.1f max rel %.3g  max abs %.3g  (%u+%u split) %s\n",
+           n, (double)spread, worst, wabs, cut, n - cut, g_bad == bad0 ? "ok" : "FAIL");
+    free(a); free(b); free(c); free(want);
+}
+
+/* The points a random sweep will not land on: the branch boundary of a
+ * reflected sigmoid, the sign of zero, and both ends of the range where the
+ * exponential saturates. `b` is 1 throughout so this reads silu directly. */
+static void check_silu_points(void) {
+    static const float x[] = {
+        0.0f, -0.0f, 1e-8f, -1e-8f, 1e-6f, -1e-6f, 0.5f, -0.5f,
+        1.0f, -1.0f, -1.2784645f,                 /* the minimum of silu */
+        8.0f, -8.0f, 20.0f, -20.0f, 60.0f, -60.0f,
+        86.9f, -86.9f, 87.0f, -87.0f, 88.0f, -88.0f,
+        100.0f, -100.0f, 1e10f, -1e10f, 3.4e38f, -3.4e38f,
+    };
+    enum { N = (int)(sizeof x / sizeof *x) };
+    float a[N], b[N];
+    int bad0 = g_bad;
+    for (int i = 0; i < N; i++) { a[i] = x[i]; b[i] = 1.0f; }
+    pn_k_swiglu(a, b, N);
+    double worst = 0;
+    for (int i = 0; i < N; i++) {
+        double w = (double)x[i] / (1.0 + exp(-(double)x[i]));
+        double d = fabs((double)a[i] - w);
+        /* below -87 the exponential is clamped, so silu is a number near
+         * 1e-36 where the true function has underflowed; both are zero to
+         * anything downstream, and the absolute floor is what says so. */
+        if (fabs(w) > 1e-30 && d / fabs(w) > worst) worst = d / fabs(w);
+        if (d > 1e-30 && fabs(w) <= 1e-30) {
+            printf("  FAIL silu(%g) = %.9g, want ~0\n", x[i], a[i]); g_bad++;
+        }
+    }
+    if (worst > 1e-5) { printf("  FAIL silu points rel %.3g\n", worst); g_bad++; }
+    if (a[0] != 0.0f || signbit(a[0])) { printf("  FAIL silu(+0) = %.9g\n", a[0]); g_bad++; }
+    if (a[1] != 0.0f || !signbit(a[1])) { printf("  FAIL silu(-0) = %.9g\n", a[1]); g_bad++; }
+    /* continuity across the branch: 2001 points either side of zero, no step
+     * bigger than the spacing itself */
+    float g[2001], gb[2001];
+    for (int i = 0; i < 2001; i++) { g[i] = (float)(i - 1000) * 1e-6f; gb[i] = 1.0f; }
+    pn_k_swiglu(g, gb, 2001);
+    double jump = 0;
+    for (int i = 1; i < 2001; i++) if (fabs((double)g[i] - g[i-1]) > jump)
+        jump = fabs((double)g[i] - g[i-1]);
+    if (jump > 1e-6) { printf("  FAIL silu step across zero %.3g\n", jump); g_bad++; }
+    printf("silu specials  max rel %.3g  max step across 0 %.3g  %s\n",
+           worst, jump, g_bad == bad0 ? "ok" : "FAIL");
+}
+
 /* ------------------------------------------------------ gated delta --- */
 
 /* The delta rule from its definition, in double, with the state kept apart
@@ -608,6 +700,10 @@ int main(int argc, char **argv) {
     check_conv_silu(6144, 4, 5);   /* the Qwen3.5 geometry */
     check_conv_silu(13, 4, 7);     /* a channel tail past the group */
     check_conv_silu(9, 3, 4);      /* and a three-tap width */
+    check_swiglu(9216, 12.0f);  /* the Qwen3.5-4B MLP width */
+    check_swiglu(4096, 40.0f);  /* the gated norm, and a spread that saturates */
+    check_swiglu(23, 12.0f);    /* a run with a remainder at both ends */
+    check_silu_points();
     check_delta(128, 128);   /* the Qwen3.5 geometry */
     check_delta(5, 12);      /* a tail past the 8-lane unroll */
     check_delta(3, 10);      /* and one past the 4-lane one */

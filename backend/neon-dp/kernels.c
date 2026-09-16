@@ -64,6 +64,108 @@ void pn_k_store_f16(uint16_t *dst, const float *src, uint32_t n) {
     for (; i < n; i++) dst[i] = pn_k_f32_to_f16(src[i]);
 }
 
+/* -------------------------------------------------------- exp and silu -- */
+
+/*
+ * exp(x) for x <= 0, four lanes, and the only exponential in this file:
+ * pn_k_softmax_row and the SiLU below both go through it. Cody-Waite
+ * reduction x = n*ln2 + r with ln2 split in two so the reduction stays
+ * exact, then a degree-6 Taylor on r in [-ln2/2, ln2/2] - the next term is
+ * r^7/5040, which is 1.2e-7 of the result at the end of the range, i.e. one
+ * ulp - and the exponent pasted on. Below -87 the result is flushed to the
+ * smallest normal, which is why the exponent field never leaves [1, 254].
+ *
+ * Only non-positive arguments: the clamp is one-sided and the Taylor is not
+ * asked to reach past 2^127. Both callers arrange for that - softmax subtracts
+ * the row maximum, silu4 below reflects the negative half - so a positive
+ * argument is a bug in the caller, not a case this handles.
+ *
+ * This is the one answer in this file that differs from the scalar path: max
+ * relative error against expf over [-87, 0] is 1.2e-7 (tests/kcheck prints
+ * it). Gated on perplexity rather than on bit-exactness, once per caller:
+ * softmax over 8192 positions gives a paired t of 0.04 (the attention
+ * section), and the SiLU below over 4096 positions of Qwen3.5-4B gives 1.57
+ * (the Qwen3.5-4B section). Both are indistinguishable.
+ */
+static inline float32x4_t pn_k_exp4(float32x4_t x) {
+    x = vmaxq_f32(x, vdupq_n_f32(-87.0f));
+    float32x4_t y  = vmulq_f32(x, vdupq_n_f32(1.44269504088896341f));
+    float32x4_t nf = vrndnq_f32(y);
+    float32x4_t r  = vfmsq_f32(x, nf, vdupq_n_f32(0.693145751953125f));
+    r = vfmsq_f32(r, nf, vdupq_n_f32(1.42860676533018694e-06f));
+    float32x4_t p = vdupq_n_f32(1.0f / 720.0f);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 120.0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 24.0f),  p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 6.0f),  p, r);
+    p = vfmaq_f32(vdupq_n_f32(0.5f),         p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f),         p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f),         p, r);
+    int32x4_t e = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(nf), vdupq_n_s32(127)), 23);
+    return vmulq_f32(p, vreinterpretq_f32_s32(e));
+}
+
+/* x * sigmoid(x), four lanes, on the one exponential above.
+ *
+ * The naive x / (1 + exp(-x)) would hand exp a positive argument for every
+ * negative x, which is exactly what pn_k_exp4 does not do. The reflected form
+ * avoids it without a second exponential: with e = exp(-|x|),
+ *
+ *     x >= 0   sigmoid(x) = 1 / (1 + e)          because e = exp(-x)
+ *     x <  0   sigmoid(x) = e / (1 + e)          because e = exp(x)
+ *
+ * so the only thing that differs between the halves is the numerator, and a
+ * select over vcltzq_f32 covers it. The two halves meet at x = 0, where
+ * e = 1 and both read 1/2, so the branch boundary is not a discontinuity and
+ * -0.0f - which is not less than zero - takes the upper half and returns
+ * -0.0f.
+ *
+ * The factor carries the same one-sided clamp the exponential has, and it is
+ * not cosmetic. Below -87 the exponential is pinned at exp(-87) = 1.6e-38
+ * rather than continuing down, so the product x*e stops shrinking with x and
+ * starts *growing* with it: at x = -3.4e38 it reads -5.6 where silu has long
+ * since underflowed to zero. tests/kcheck's silu-specials case is what found
+ * that, and the naive x/(1+exp(-x)) form has the same hole from the other
+ * side - its denominator saturates at exp(88). Clamping the factor to -88
+ * costs one FMAX and makes the whole negative tail read 1.4e-36, which is
+ * zero to anything downstream. The positive half is untouched: the clamp
+ * cannot bind above zero, so silu(1e10) is still exactly 1e10.
+ *
+ * Measured against a double reference over [-60, 60]: worst 3.5e-7 relative,
+ * 1.3e-6 absolute, i.e. three to four ulp of the result - the same as the
+ * two-sided form it replaces, for one exponential instead of two. */
+static inline float32x4_t silu4(float32x4_t x) {
+    float32x4_t one = vdupq_n_f32(1.0f);
+    float32x4_t xc  = vmaxq_f32(x, vdupq_n_f32(-88.0f));
+    float32x4_t e   = pn_k_exp4(vnegq_f32(vabsq_f32(xc)));
+    float32x4_t num = vbslq_f32(vcltzq_f32(xc), e, one);
+    return vdivq_f32(vmulq_f32(xc, num), vaddq_f32(one, e));
+}
+
+/* the same silu for a lane on its own, so a channel or an activation that
+ * falls in a remainder gets the same answer as one that does not */
+static inline float silu1(float x) {
+    float t[4] = { x, 0, 0, 0 };
+    vst1q_f32(t, silu4(vld1q_f32(t)));
+    return t[0];
+}
+
+/* a = silu(a) * b over a run of activations. Qwen3.5-4B does 393216 of these
+ * a decode token - 32 MLPs of 9216 and 24 gated norms of 4096 - and the
+ * scalar form spends about twenty cycles an element in expf and its divide.
+ * The tail goes through a zero-padded vector rather than scalar expf so that
+ * the answer does not depend on where pn_parallel_for cut the run. */
+void pn_k_swiglu(float *a, const float *b, uint32_t n) {
+    uint32_t i = 0;
+    for (; i + 4 <= n; i += 4)
+        vst1q_f32(a + i, vmulq_f32(silu4(vld1q_f32(a + i)), vld1q_f32(b + i)));
+    if (i < n) {
+        float t[4] = { 0, 0, 0, 0 }, u[4] = { 0, 0, 0, 0 };
+        for (uint32_t j = 0; i + j < n; j++) { t[j] = a[i + j]; u[j] = b[i + j]; }
+        vst1q_f32(t, vmulq_f32(silu4(vld1q_f32(t)), vld1q_f32(u)));
+        for (uint32_t j = 0; i + j < n; j++) a[i + j] = t[j];
+    }
+}
+
 /* --------------------------------------------------------- gemv policy -- */
 
 /* A decode-step matmul reads every weight once and uses it once, so it goes
@@ -933,11 +1035,10 @@ void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
  * for the length of the chunk and the sequence loop touches memory only for
  * the input and the output.
  *
- * The SiLU stays scalar and goes through the platform's expf, because the
- * point of this kernel is the loop and not the transcendental: it is the same
- * float core's portable loop computes, so the logits do not move. Dropping
- * the SiLU entirely measured 500 -> 404 ms of a 512-token prefill, i.e. the
- * exp and its divide are a fifth of this op and the scalar walk was the rest.
+ * The SiLU rides the same four lanes through silu4 at the top of the file.
+ * Dropping it entirely measured 500 -> 404 ms of a 512-token prefill, i.e.
+ * the exp and its divide are a fifth of this op and the scalar walk was the
+ * rest, and that fifth is what the vector form is after.
  */
 void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
                     const float *w, float *state, uint32_t C, uint32_t K,
@@ -961,10 +1062,7 @@ void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
             float32x4_t cur = vld1q_f32(x + (size_t)t * stride + ch);
             float32x4_t y = vmulq_f32(tap[K - 1], cur);
             for (uint32_t r = 0; r + 1 < K; r++) y = vfmaq_f32(y, tap[r], h[r]);
-            float yy[4];
-            vst1q_f32(yy, y);
-            float *o = out + (size_t)t * C + ch;
-            for (int l = 0; l < 4; l++) o[l] = yy[l] * (1.0f / (1.0f + expf(-yy[l])));
+            vst1q_f32(out + (size_t)t * C + ch, silu4(y));
             for (uint32_t r = 0; r + 2 < K; r++) h[r] = h[r + 1];
             if (K > 1) h[K - 2] = cur;
         }
@@ -978,7 +1076,7 @@ void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
             float cur = x[(size_t)t * stride + ch];
             float y = wc[K - 1] * cur;
             for (uint32_t r = 0; r + 1 < K; r++) y += wc[r] * hist[r];
-            out[(size_t)t * C + ch] = y * (1.0f / (1.0f + expf(-y)));
+            out[(size_t)t * C + ch] = silu1(y);
             for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
             if (K > 1) hist[K - 2] = cur;
         }
@@ -1417,39 +1515,11 @@ void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
 }
 
 /* ------------------------------------------------------------- softmax ---- */
-/*
- * exp(x) for x <= 0, four lanes. Cody-Waite reduction x = n*ln2 + r with
- * ln2 split in two so the reduction stays exact, then a
- * degree-6 Taylor on r in [-ln2/2, ln2/2] - the next term is r^7/5040, which
- * is 1.2e-7 of the result at the end of the range, i.e. one ulp - and the
- * exponent pasted on. Inputs are
- * x - rowmax, so the range is (-inf, 0]; below -87 the result is flushed to
- * the smallest normal, which after normalisation is a weight under 1e-38 in
- * a sum that always contains exp(0) = 1.
- *
- * This is the one place in this file whose answer differs from the scalar
- * path: max relative error against expf over [-87, 0] is 1.2e-7 (tests/kcheck
- * prints it), and the sum is folded in float rather than double. Gated on
- * perplexity rather than on bit-exactness: `pinfer ppl --dump-nll` over 8192
- * positions and `pinfer-tools nllcmp` give a paired t of 0.04.
- */
-static inline float32x4_t pn_k_exp4(float32x4_t x) {
-    x = vmaxq_f32(x, vdupq_n_f32(-87.0f));
-    float32x4_t y  = vmulq_f32(x, vdupq_n_f32(1.44269504088896341f));
-    float32x4_t nf = vrndnq_f32(y);
-    float32x4_t r  = vfmsq_f32(x, nf, vdupq_n_f32(0.693145751953125f));
-    r = vfmsq_f32(r, nf, vdupq_n_f32(1.42860676533018694e-06f));
-    float32x4_t p = vdupq_n_f32(1.0f / 720.0f);
-    p = vfmaq_f32(vdupq_n_f32(1.0f / 120.0f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(1.0f / 24.0f),  p, r);
-    p = vfmaq_f32(vdupq_n_f32(1.0f / 6.0f),  p, r);
-    p = vfmaq_f32(vdupq_n_f32(0.5f),         p, r);
-    p = vfmaq_f32(vdupq_n_f32(1.0f),         p, r);
-    p = vfmaq_f32(vdupq_n_f32(1.0f),         p, r);
-    int32x4_t e = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(nf), vdupq_n_s32(127)), 23);
-    return vmulq_f32(p, vreinterpretq_f32_s32(e));
-}
 
+/* exp() comes from pn_k_exp4 at the top of the file; the row it is handed
+ * is x - rowmax, so every argument is already <= 0 and the reduction is
+ * the one that function is built for. The sum is folded in float rather
+ * than double. */
 void pn_k_softmax_row(float *x, uint32_t n, float mx) {
     float32x4_t vmx = vdupq_n_f32(mx), acc = vdupq_n_f32(0);
     uint32_t i = 0;
