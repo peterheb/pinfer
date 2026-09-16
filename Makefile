@@ -188,6 +188,11 @@ tests/gemvbench: tests/gemvbench.c $(KCHECK_OBJ)
 tests/attnbench: tests/attnbench.c $(KCHECK_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/attnbench.c $(KCHECK_OBJ) $(LDFLAGS)
 
+# What a q4_k decode dot costs against q4_1, on synthesised blocks: no file
+# format work needed to price the kernel.
+tests/q4kbench: tests/q4kbench.c $(KCHECK_OBJ)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/q4kbench.c $(KCHECK_OBJ) $(LDFLAGS)
+
 # What one core issues per cycle: SDOT, FMLA, the loads, and the panel's own
 # inner block, all in inline asm so the compiler cannot change the question.
 tests/isabench: tests/isabench.c
@@ -345,7 +350,7 @@ clean:
 	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d \
 	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/chunkbench \
 	      tests/jsoncheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
-	      tests/isabench tests/resident
+	      tests/isabench tests/resident tests/q4kbench
 
 -include $(wildcard core/*.d arch/*.d backend/*/*.d)
 .PHONY: clean check check-c check-inline check-snap check-json check-python check-native remote
