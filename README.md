@@ -596,6 +596,28 @@ Q4_0 is `d·(q−8)` and q4_1 is `q·D + M`, so `D = d`, `M = −8d`, and the re
 is exact rather than close. `models/lfm2.5-350m.pnf` is the authors' QAD
 weights, bit for bit, in this engine's row layout.
 
+**`--type q4_k` keeps the super-block instead, and that is about bytes.** Q4_K
+carries eight 6-bit scales and eight 6-bit mins per 256 weights; unpacking
+them into q4_1's fp16 pairs costs nothing in quality — paired nll over 2048
+positions puts the two builds of K2-Horizon-0.9B **indistinguishable** (+0.10%,
+t 0.95), because 2^-11 of relative rounding sits well under a quantisation
+step of 1/15 of the block range — but it costs 5.0 bits a weight where the
+source spent 4.5. `--type q4_k` copies the 144-byte blocks whole:
+
+| K2-Horizon-0.9B | file | read/token | vs f32 |
+|---|---|---|---|
+| q4_1 from bf16 | 719 MB | 655.4 MB | +12.34% |
+| Q4_K_M → q4_1 (`--type q4_1`) | 772 MB | 708.3 MB | **+2.08%** |
+| Q4_K_M → q4_k (`--type q4_k`) | **718 MB** | **660.8 MB** | **+2.18%** |
+
+So the authors' quantization stops costing 7.4% more file than requantizing
+ourselves: it is the same size as the flat build with a tenth of its
+quantization loss. `q4_k` is a **passthrough and not a quantiser** — it takes
+a GGUF that already has Q4_K tensors and there is no bf16 → Q4_K path here,
+because what makes Q4_K worth having is llama.cpp's iterative per-sub-block
+scale search rather than the block layout. The Q6_K half of `attn_v` and
+`ffn_down` and the output projection still go to q8_0.
+
 ### Could narrower weights be faster? — reopened, and the old table was wrong
 
 They read fewer bytes, so it looks obvious. It was built and measured on this
@@ -643,14 +665,41 @@ nothing at two readers or above, so the six-bit unpack — the thing the old
 paragraph rejected it for — is not on the critical path. It is only arithmetic
 bound at one reader, which is not a count this engine uses.
 
-So this is reopened, and `.pnf` has two quantized types because nobody has
-done the format work yet, not because a third loses. On K2-Horizon-0.9B a
-q4_k build would read 8.4% fewer bytes a decode token, ship 53 MB smaller,
-and — this is the larger half — keep the 9.7% of perplexity that repacking
-Q4_K into q4_1's fp16 scales currently throws away. What it needs is
-`PN_Q4_K` in `core/pnf.h`, a converter that copies Q4_K blocks whole, the
-kernel in all four backends and a `kcheck` case.
-`backend/neon-dp/CLIMB.md` has the measurement and the kernel.
+**So `.pnf` has a third quantized type**, `PN_Q4_K` — ggml's `block_q4_K`
+copied whole, in all four backends, and `--type q4_k` in the converter, built
+and measured on K2-Horizon-0.9B:
+
+| K2-Horizon-0.9B | file | decode ms | prefill ms | ppl vs f32 |
+|---|---|---|---|---|
+| `--type q4_1`, same GGUF | 771.9 MB | 3922.0 | **3938.2** | +2.08% |
+| `--type q4_k`, same GGUF | **718.3 MB** | **3627.8** | 4100.1 | +2.18% |
+| | −6.9% | **−7.5%** | +4.1% | t 0.95, a tie |
+| | | | | |
+| q4_1 from bf16 (what ships) | 719.0 MB | 3713.0 | **3942.8** | +12.34% |
+| `--type q4_k` | **718.3 MB** | 3699.2 | 4051.4 | **+2.18%** |
+| | −0.1% | −0.4% | +2.8% | **−9.05%, t 6.78** |
+
+Twelve alternating `pinfer bench` runs per pair on a quiet board, medians in
+milliseconds. The decode win over the repack is the byte ledger and nothing
+else: 660.8 MB of decode-step matmul against 708.3, −6.7%, which at 91%
+matmul predicts −6.1% of a token and measured −6.6% mean over three ABBA
+quads, 3/3. **Prefill pays** — it is compute bound, the panel packer unpacks
+sixteen 6-bit fields per super-block where q4_1 loads eight fp16 pairs, and
+no byte saving helps a kernel that is not waiting on memory.
+
+Against the file that actually ships the shape is different and it is the
+one to read: **the same size, the same decode speed, 2.8% of prefill, and
+9.05% of perplexity.** The two files being the same size is not a
+coincidence — q4_k's 4.5 bits on Q4_K_M's 169 tensors buys back what its
+Q6_K promotion spends on the other 29.
+
+What q4_k is *not* is a quality win over the repack. See [the quantization
+decision](#the-quantization-decision): the fp16 rounding the repack does is
+two orders of magnitude below the quantisation step it rounds, and the two
+builds are indistinguishable at t 0.95. q4_k buys the authors' quantization
+at the flat build's size instead of 7.4% above it.
+`backend/neon-dp/CLIMB.md` has the measurement, the kernel and the four
+things it did not settle.
 
 The lever that does work is the output projection: 213.1 MB of MiniCPM5-1B's
 677.3, **31% of a decode step**, and unlike the embedding beside it every row is
@@ -696,7 +745,12 @@ One file, mmap'd read-only, nothing copied, identical on every backend.
   blocks that are 2-byte aligned, so every kernel loads a byte at a time.
   Instead a row puts all of its scales up front and its quants in one
   contiguous run starting on a 16-byte boundary: `q8_0: [d·nb][pad][q·32nb]`,
-  `q4_1: [d·nb][m·nb][pad][q·16nb]`.
+  `q4_1: [d·nb][m·nb][pad][q·16nb]`. **`q4_k` is the exception and needs no
+  repack at all**: ggml's `block_q4_K` is 144 bytes per 256 weights and
+  144 = 16·9, so an array of them is already 16-byte aligned block by block
+  with every quant run on a 16-byte boundary. The converter copies the
+  tensor. Its price is that `cols` must be a multiple of 256, which every
+  Q4_K tensor is by construction.
 - The header is versioned, and `core/pnf.h` `_Static_assert`s every structure
   size because `tools/pinfer_tools/pnf.py` mirrors them in Python: one byte of
   compiler padding is a silent format change, which is what a `u64` after three

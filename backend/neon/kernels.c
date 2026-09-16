@@ -164,6 +164,25 @@ void pn_k_quantize_row_i8(const float *x, int8_t *q, float *d, float *sum,
 /* --------------------------------------------------------- dequantise -- */
 
 void pn_k_dequant_row(float *out, const void *row, uint32_t type, uint32_t n) {
+    if (type == PN_Q4_K) {
+        const unsigned char *b = row;
+        for (uint32_t sb = 0; sb < pn_nsuper(n); sb++, b += PN_Q4K_BB) {
+            float d  = pn_k_f16_to_f32((uint16_t)(b[0] | (b[1] << 8)));
+            float dm = pn_k_f16_to_f32((uint16_t)(b[2] | (b[3] << 8)));
+            for (int s = 0; s < 8; s++) {
+                int sc, mn;
+                pn_q4k_scale_min(b + 4, s, &sc, &mn);
+                const unsigned char *q = b + 16 + 32 * (s / 2);
+                float ds = d * (float)sc, ms = dm * (float)mn;
+                float *o = out + (size_t)sb * PN_QK_K + 32 * s;
+                for (int k = 0; k < PN_QK; k++) {
+                    unsigned nib = (s & 1) ? (q[k] >> 4) : (q[k] & 15);
+                    o[k] = ds * (float)nib - ms;
+                }
+            }
+        }
+        return;
+    }
     switch (type) {
     case PN_F32:
         memcpy(out, row, (size_t)n * 4);
@@ -496,6 +515,47 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
     const char *wb = w;
     const uint32_t nb = cols / PN_QK;
     const int q4 = (type == PN_Q4_1);
+
+    /* q4_k: correct, not fast. A 144-byte super-block is eight sub-blocks of
+     * 32 with a 6-bit scale and a 6-bit min, so the per-block identity above
+     * holds with wd = d*sc[s] and wm = -dmin*m[s], and ggml's nibbles are
+     * already in true k order - which is why pn_k_act_deinterleave says no
+     * for this type. The format was measured on neon-dp and the vector
+     * kernel lives there; this is a plain loop so that a q4_k file loads and
+     * computes the right answer on every backend. */
+    if (type == PN_Q4_K) {
+        for (uint32_t r = r0; r < r1; r++) {
+            const unsigned char *base =
+                (const unsigned char *)wb + (size_t)r * row_bytes;
+            for (uint32_t t = 0; t < a->T; t++) {
+                const int8_t *xq = a->q + (size_t)t * a->q_stride;
+                const float  *xd = a->d + (size_t)t * a->b_stride;
+                const float  *xs = a->s + (size_t)t * a->b_stride;
+                float acc = 0;
+                const unsigned char *bp = base;
+                for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++, bp += PN_Q4K_BB) {
+                    float d  = pn_k_f16_to_f32((uint16_t)(bp[0] | (bp[1] << 8)));
+                    float dm = pn_k_f16_to_f32((uint16_t)(bp[2] | (bp[3] << 8)));
+                    for (int s = 0; s < 8; s++) {
+                        int sc, mn;
+                        pn_q4k_scale_min(bp + 4, s, &sc, &mn);
+                        const unsigned char *q = bp + 16 + 32 * (s / 2);
+                        uint32_t blk = sb * 8 + (uint32_t)s;
+                        const int8_t *xb = xq + (size_t)blk * PN_QK;
+                        int32_t isum = 0;
+                        for (int k = 0; k < PN_QK; k++) {
+                            unsigned nib = (s & 1) ? (q[k] >> 4) : (q[k] & 15);
+                            isum += (int32_t)nib * (int32_t)xb[k];
+                        }
+                        acc += d * (float)sc * xd[blk] * (float)isum
+                             - dm * (float)mn * xs[blk];
+                    }
+                }
+                out[(size_t)t * out_stride + r] = acc;
+            }
+        }
+        return;
+    }
 
     /* Decode: one column, nothing to amortise an unpack over. */
     if (a->T == 1) {

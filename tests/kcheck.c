@@ -49,6 +49,22 @@ static void ref_dequant(double *out, const void *row, uint32_t type, uint32_t n)
             for (uint32_t k = 0; k < PN_QK; k++)
                 out[b * PN_QK + k] = (double)q[b * PN_QK + k]
                                    * (double)pn_f16_to_f32_portable(d[b]);
+    } else if (type == PN_Q4_K) {
+        const unsigned char *b = row;
+        for (uint32_t sb = 0; sb < pn_nsuper(n); sb++, b += PN_Q4K_BB) {
+            double d  = pn_f16_to_f32_portable((uint16_t)(b[0] | (b[1] << 8)));
+            double dm = pn_f16_to_f32_portable((uint16_t)(b[2] | (b[3] << 8)));
+            for (int s = 0; s < 8; s++) {
+                int sc, mn;
+                pn_q4k_scale_min(b + 4, s, &sc, &mn);
+                const unsigned char *q = b + 16 + 32 * (s / 2);
+                for (int k = 0; k < PN_QK; k++) {
+                    unsigned nib = (s & 1) ? (q[k] >> 4) : (q[k] & 15);
+                    out[(size_t)sb * PN_QK_K + 32 * s + k] =
+                        d * sc * (double)nib - dm * mn;
+                }
+            }
+        }
     } else {
         const uint16_t *d = row, *m = d + nb;
         const uint8_t *q = (const uint8_t *)row + pn_q4_qoff(n);
@@ -65,6 +81,23 @@ static void ref_dequant(double *out, const void *row, uint32_t type, uint32_t n)
 static void make_row(void *row, uint32_t type, uint32_t cols) {
     uint32_t nb = cols / PN_QK;
     memset(row, 0, pn_row_bytes(type, cols));
+    if (type == PN_Q4_K) {
+        /* d*sc and dmin*m are the effective scale and min, and sc/m run to
+         * 63, so the super-scales are ~1/32 of q4_1's to keep |out| in the
+         * same range as every other case here. */
+        unsigned char *b = row;
+        for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++, b += PN_Q4K_BB) {
+            uint16_t d  = pn_f32_to_f16_portable(0.0007f * (frand() + 1.2f));
+            uint16_t dm = pn_f32_to_f16_portable(0.01f * frand());
+            b[0] = (unsigned char)(d & 0xFF);  b[1] = (unsigned char)(d >> 8);
+            b[2] = (unsigned char)(dm & 0xFF); b[3] = (unsigned char)(dm >> 8);
+            for (int i = 0; i < 12; i++)
+                b[4 + i] = (unsigned char)(int)((frand() + 1.0f) * 127.9f);
+            for (int i = 0; i < 128; i++)
+                b[16 + i] = (unsigned char)(int)((frand() + 1.0f) * 127.9f);
+        }
+        return;
+    }
     if (type == PN_Q8_0) {
         uint16_t *d = row;
         int8_t *q = (int8_t *)row + pn_q8_qoff(cols);
@@ -588,9 +621,10 @@ static void check_file(const char *path) {
     int tested = 0;
     for (uint32_t i = 0; i < h->n_tensors && tested < 6; i++) {
         if (d[i].n_dims != 2) continue;
-        if (d[i].type != PN_Q8_0 && d[i].type != PN_Q4_1) continue;
+        if (d[i].type != PN_Q8_0 && d[i].type != PN_Q4_1
+                                 && d[i].type != PN_Q4_K) continue;
         uint32_t cols = (uint32_t)d[i].dims[1];
-        if (cols % PN_QK) continue;
+        if (cols % (d[i].type == PN_Q4_K ? PN_QK_K : PN_QK)) continue;
         const char *w = map + h->data_off + d[i].offset;
         size_t rb = pn_row_bytes(d[i].type, cols);
         uint32_t rows = (uint32_t)d[i].dims[0] < 16 ? (uint32_t)d[i].dims[0] : 16;
@@ -992,6 +1026,7 @@ static void check_rope_all(void) {
 
 int main(int argc, char **argv) {
     const uint32_t widths[] = { 32, 64, 96, 128, 1536, 2048, 4096, 6144, 8192 };
+    const uint32_t kwidths[] = { 256, 512, 768, 1536, 2048, 4096, 6144, 8192 };
     /* 2 and 8 bracket the small-T gemm a backend may switch to for a verify
      * chunk; 7 straddles its column grouping and 64 is the prefill panel. */
     const uint32_t Ts[] = { 1, 2, 3, 4, 7, 8, 64 };
@@ -1002,8 +1037,16 @@ int main(int argc, char **argv) {
             gemm_case(PN_Q8_0, widths[w], 13, Ts[t]);
             gemm_case(PN_Q4_1, widths[w], 13, Ts[t]);
         }
+    /* q4_k's row is whole 256-weight super-blocks, so its widths are the
+     * multiples of 256 only - llama.cpp cannot emit a Q4_K tensor that is
+     * not one, and pn_matmul falls back to the f32 path if it ever sees one. */
+    for (unsigned w = 0; w < sizeof kwidths / sizeof kwidths[0]; w++)
+        for (unsigned t = 0; t < sizeof Ts / sizeof Ts[0]; t++)
+            gemm_case(PN_Q4_K, kwidths[w], 13, Ts[t]);
     check_dequant(PN_Q8_0, 1536);
     check_dequant(PN_Q4_1, 1536);
+    check_dequant(PN_Q4_K, 1536);
+    check_dequant(PN_Q4_K, 256);
     check_attn(64, 1);
     check_attn(128, 4);
     check_attn(96, 8);

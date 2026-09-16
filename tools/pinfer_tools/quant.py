@@ -134,6 +134,14 @@ def quantize_rows(x: np.ndarray, type_: int) -> np.ndarray:
         return quantize_q8_0(x)
     if type_ == pnf.Q4_1:
         return quantize_q4_1(x)
+    if type_ == pnf.Q4_K:
+        raise SystemExit(
+            "q4_k is a passthrough type: a Q4_K tensor in a GGUF is copied "
+            "whole, and there is no quantiser here that produces one. What "
+            "makes Q4_K worth having is llama.cpp's iterative per-sub-block "
+            "scale search, not the block layout, and guessing at it would be "
+            "a different question with its own risk. Use --type q4_1 for a "
+            "tensor that has to be quantized here.")
     raise SystemExit("cannot quantize to %s" % pnf.TYPE_NAMES.get(type_, type_))
 
 
@@ -160,6 +168,10 @@ def dequantize_rows(buf, type_: int, rows: int, cols: int) -> np.ndarray:
         q[:, :, 0::2] = p & 0x0F
         q[:, :, 1::2] = p >> 4
         return (q * d[:, :, None] + m[:, :, None]).reshape(rows, cols)
+    if type_ == pnf.Q4_K:
+        # ggml's own block, so ggml's own reader: the .pnf row and the GGUF
+        # tensor are byte-identical and dequantize_ggml is the definition.
+        return dequantize_ggml(a.reshape(-1), GGML_Q4_K, rows, cols)
     raise SystemExit("cannot dequantize type %r" % (type_,))
 
 
@@ -268,6 +280,18 @@ def repack(src: np.ndarray, ggml_type: int, dst_type: int, rows: int, cols: int)
         out[:, :2 * nb] = blk[:, :, 0:2].reshape(rows, 2 * nb)
         out[:, pnf.q8_qoff(cols):] = blk[:, :, 2:34].reshape(rows, nb * 32)
         return out
+
+    if ggml_type == GGML_Q4_K and dst_type == pnf.Q4_K:
+        # Nothing to do, and that is the point. ggml's block_q4_K is 144 bytes
+        # per 256 weights and 144 = 16*9, so an array of them is already
+        # 16-byte aligned block by block and every quant run starts on a
+        # 16-byte boundary. pinfer's usual "scales up front" repack exists to
+        # buy that alignment; here it is free, so the tensor is copied. The
+        # point is the 4.5 bits a weight, not the precision: rounding the
+        # effective scales into fp16 on the way to q4_1 is measurably free
+        # (paired nll, t 0.95), spending 5.0 bits to do it is not.
+        nsb = cols // 256
+        return src.reshape(rows, nsb * 144)
 
     if ggml_type == GGML_Q4_K and dst_type == pnf.Q4_1:
         # A Q4_K super-block is eight sub-blocks of 32 with a 6-bit scale and a

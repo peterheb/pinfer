@@ -72,10 +72,13 @@ measured, not assumed; the measurement is in the cited README.
   work threshold): a serial 4% costs 16% of wall clock at four cores.
 - Prefault the weights sequentially at load and report MB/s, because an SD
   card at 90 MB/s makes lazy faulting look like a slow model.
-- **q4_1 is the crossover point on the A76**: narrower formats (Q4_K, Q6_K
-  kept at source width) read fewer bytes and run 15% *slower*, because the
-  unpack arithmetic no longer hides under the loads ("Could narrower weights
-  be faster?"). Don't reopen this without a new board's numbers.
+- **q4_1 is near the crossover on the A76 and q4_k is on it.** The table that
+  rejected Q4_K-at-source-width scored it at q6_k's 26.25 bytes per 32
+  weights; Q4_K is 144/256 = 18.00, so it reads 10% *fewer* bytes than q4_1
+  rather than 31% more. Measured 2026-09-16: `--type q4_k` is **-7.5% of a
+  decode token** against the same GGUF repacked to q4_1, and **+4.1% of
+  prefill**, which is compute bound and pays for the six-bit unpack. Q6_K at
+  source width is still only a prediction and nobody has built it.
 
 **Thread pool** (`pi5cpm5/src/model.c` lines ~35–180): generation counter,
 spin-then-park workers, single atomic done-counter as the barrier,
@@ -105,10 +108,15 @@ merge loop. Pre-tokenizer is hand-coded per model (3-stage for MiniCPM5,
   is uncorrelated, and still generates fluent text.
 - Repack, don't requantise: carry the authors' Q4_K integers into q4_1 and
   Q6_K into q8_0 exactly; only the scale is rewritten. Q4_K_M's mixed
-  allocation is worth 5% perplexity over a uniform q4_1 from bf16, and 9.69%
-  (t 6.62) on K2-Horizon-0.9B. It is not free in bytes: q4_1 is 5.0 bits
+  allocation is worth 5% perplexity over a uniform q4_1 from bf16, and 9.05%
+  (t 6.78) on K2-Horizon-0.9B. It is not free in bytes: q4_1 is 5.0 bits
   against Q4_K's 4.5 and q8_0 is 8.5 against Q6_K's 6.5625, so the repacked
-  file is larger than the GGUF it came from.
+  file is larger than the GGUF it came from. **`--type q4_k` removes the
+  Q4_K half of that cost** by keeping the super-blocks whole - same quality
+  (paired nll, +0.10%, t 0.95, indistinguishable), 6.9% fewer bytes. It is a
+  passthrough and not a quantiser: there is no bf16 -> Q4_K path, because
+  what Q4_K_M is worth lives in llama.cpp's per-sub-block scale search and
+  not in the block layout.
 - A GGUF's RoPE band is metadata like any other (`<arch>.rope.scaling.*`) and
   has to be read. K2-Horizon-0.9B's YaRN band moves 26 of its 32 inverse
   frequencies, the worst by 94%.
@@ -286,11 +294,11 @@ backend; the layout is chosen for 16-byte loads on all of them.
 - **Tensor names are canonical** (`l12.wq`, `l12.ffn_norm`, `embedding`,
   `lm_head`, `final_norm`), assigned by the converter. The engine never sees
   a HuggingFace or ggml name.
-- **Runtime weight types: `f32`, `q8_0`, `q4_1`.** Row layouts exactly as in
-  `pix.h`. `bf16` is reserved. Q4_K/Q6_K-at-source-width are *not* carried
-  over: measured slower on the A76, and every other target here has less
-  compute per byte, not more. Keep `pi5cpm5`'s `--q4k`/`--q6` experiment in
-  the README as the reason.
+- **Runtime weight types: `f32`, `q8_0`, `q4_1`, `q4_k`.** Row layouts
+  exactly as in `pix.h` for the first three; `q4_k` is ggml's `block_q4_K`
+  copied whole, 144 bytes per 256 weights, because 144 = 16*9 already gives
+  the alignment the repack exists to buy. `bf16` is reserved. Q6_K at source
+  width is still *not* carried over - that one was never re-measured.
 - **Tied embeddings** via a param flag; otherwise `lm_head` is its own tensor
   and its type is chosen independently (`--lmhead q8_0` is the measured
   quality/speed lever on MiniCPM5: 31% of decode bytes).
@@ -459,7 +467,8 @@ pinfer-tools template-check x.pnf               render pinfer's C template vs HF
 ```
 
 Converter rules, carried from `pi5cpm5`: repack official quants rather than
-requantise (Q4_K→q4_1, Q6_K→q8_0, exact integers, scale rewritten); undo
+requantise (Q4_K→q4_1 or, with `--type q4_k`, Q4_K→q4_k whole; Q6_K→q8_0;
+exact integers, scale rewritten or not rewritten at all); undo
 llama.cpp's q/k row permutation; recover every stop token from the vocab and
 config; resolve the tokenizer into the sTOK blob; record provenance; write
 tensors sequentially, deterministic bytes (so a future C converter, if anyone

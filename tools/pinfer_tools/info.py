@@ -31,6 +31,9 @@ def tensor_digests(p: pnf.Pnf, d):
     rows, cols = d.rows, d.cols
     rb = pnf.row_bytes(d.type, cols)
     nb = cols // pnf.QK
+    # q4_k keeps its scales inside each 144-byte block rather than in a run
+    # up front, so it has no scale/quant split to digest separately: nsc 0
+    # makes the quants digest the whole row, which is the honest answer.
     nsc = {pnf.Q8_0: 2 * nb, pnf.Q4_1: 4 * nb}.get(d.type, 0)
     qoff = (nsc + 15) & ~15
     q, s, whole = hashlib.sha256(), hashlib.sha256(), hashlib.sha256()
