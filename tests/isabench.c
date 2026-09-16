@@ -96,6 +96,9 @@ static double name(uint64_t iters, const void *p) {                           \
 #define I_MOVI(n)    "movi v" #n ".4s, #0\n"
 #define I_SCVTF(n)   "scvtf v" #n ".4s, v2.4s\n"
 #define I_FCVTL(n)   "fcvtl v" #n ".4s, v2.4h\n"
+#define I_FCVTN(n)   "fcvtn v" #n ".4h, v2.4s\n"
+#define I_FDIV(n)    "fdiv v" #n ".4s, v0.4s, v1.4s\n"
+#define I_FRECPE(n)  "frecpe v" #n ".4s, v1.4s\n"
 #define I_TRN(n)     "trn1 v" #n ".4s, v0.4s, v1.4s\n"
 
 BENCH(b_sdot_v, "", R16(I_SDOT_V))
@@ -109,6 +112,9 @@ BENCH(b_add_v,  "", R16(I_ADD_V))
 BENCH(b_movi,   "", R16(I_MOVI))
 BENCH(b_scvtf,  "", R16(I_SCVTF))
 BENCH(b_fcvtl,  "", R16(I_FCVTL))
+BENCH(b_fcvtn,  "fmov v2.4s, #1.0\n", R16(I_FCVTN))
+BENCH(b_fdiv,   "fmov v0.4s, #2.0\n fmov v1.4s, #1.0\n", R16(I_FDIV))
+BENCH(b_frecpe, "fmov v1.4s, #1.0\n", R16(I_FRECPE))
 BENCH(b_trn,    "", R16(I_TRN))
 
 /* loads, from 256 L1-resident bytes: four cache lines, sixteen offsets */
@@ -414,6 +420,9 @@ static const test tests[] = {
     { "movi  v.4s, #0 ", b_movi,    32, 0 },
     { "scvtf v.4s     ", b_scvtf,   32, 0 },
     { "fcvtl v.4s,.4h ", b_fcvtl,   32, 0 },
+    { "fcvtn v.4h,.4s ", b_fcvtn,   32, 0 },
+    { "fdiv  v.4s     ", b_fdiv,    32, 0 },
+    { "frecpe v.4s    ", b_frecpe,  32, 0 },
     { "trn1  v.4s     ", b_trn,     32, 0 },
     { "ldr   q (128b) ", b_ldrq,    32, 0 },
     { "ldr   d (64b)  ", b_ldrd,    32, 0 },

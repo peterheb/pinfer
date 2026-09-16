@@ -191,6 +191,13 @@ void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
 /* ------------------------------------------------------- short conv --- */
 
 /* Tap order and carry exactly as backend/kernels.h describes them. */
+/* The scalar SwiGLU: the platform's expf, one element at a time. Only
+ * neon-dp has a measurement that says a vector exp is worth its ulp. */
+void pn_k_swiglu(float *a, const float *b, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++)
+        a[i] = a[i] * (1.0f / (1.0f + expf(-a[i]))) * b[i];
+}
+
 void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
                     const float *w, float *state, uint32_t C, uint32_t K,
                     uint32_t c0, uint32_t c1) {

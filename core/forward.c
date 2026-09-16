@@ -26,7 +26,6 @@
 
 /* exact float sigmoid, matching a numpy reference's expf path */
 static inline float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
-static inline float siluf(float x) { return x * sigmoidf(x); }
 /* the erf form of GELU, not the tanh approximation: the two differ by up to
  * 1e-3 of the activation, which is larger than the quantisation error the
  * whole file is trying to keep track of */
@@ -562,7 +561,7 @@ static void ew_add(void *ud, uint32_t i0, uint32_t i1) {
 }
 static void ew_swiglu(void *ud, uint32_t i0, uint32_t i1) {
     pair_job *j = ud;
-    for (uint32_t i = i0; i < i1; i++) j->a[i] = siluf(j->a[i]) * j->b[i];
+    pn_k_swiglu(j->a + i0, j->b + i0, i1 - i0);
 }
 static void ew_geglu(void *ud, uint32_t i0, uint32_t i1) {
     pair_job *j = ud;
