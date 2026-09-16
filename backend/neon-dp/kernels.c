@@ -584,22 +584,29 @@ static void pack_q8_panel(int8_t *pq, uint16_t *pd,
     }
 }
 
-/* one column against a packed panel: eight by-element SDOTs per block, split
- * over two accumulators so the chain does not stall on SDOT latency */
+/* one column against a packed panel: eight by-element SDOTs per block, into
+ * ONE accumulator. Two accumulators, which is what this was, keep the SDOT
+ * chain from stalling on its own latency - but the four columns of a group
+ * already supply four independent chains, and the second accumulator costs a
+ * zeroing MOV and a vector ADD per column, two of the fifteen vector ops that
+ * are not the SDOTs. One accumulator: the panel over the whole of spark-4b
+ * goes 117.0 -> 124.4 GMAC/s (+6.3%) and prefill 19075 -> 18211 ms (-4.5%,
+ * six alternating pairs, all six of them). int32 addition is exact, so the
+ * block sum is the same integer either way and the logits do not move. */
 #define PN_PANEL_COL(acc, xqp, xdp, xsp)                                       \
     do {                                                                       \
         const int8_t *A = (xqp) + (size_t)b * PN_QK;                           \
         int8x16_t av0 = vld1q_s8(A), av1 = vld1q_s8(A + 16);                   \
         int32x4_t sa = vdotq_laneq_s32(vdupq_n_s32(0), w0, av0, 0);            \
-        int32x4_t sb = vdotq_laneq_s32(vdupq_n_s32(0), w1, av0, 1);            \
+        sa = vdotq_laneq_s32(sa, w1, av0, 1);                                  \
         sa = vdotq_laneq_s32(sa, w2, av0, 2);                                  \
-        sb = vdotq_laneq_s32(sb, w3, av0, 3);                                  \
+        sa = vdotq_laneq_s32(sa, w3, av0, 3);                                  \
         sa = vdotq_laneq_s32(sa, w4, av1, 0);                                  \
-        sb = vdotq_laneq_s32(sb, w5, av1, 1);                                  \
+        sa = vdotq_laneq_s32(sa, w5, av1, 1);                                  \
         sa = vdotq_laneq_s32(sa, w6, av1, 2);                                  \
-        sb = vdotq_laneq_s32(sb, w7, av1, 3);                                  \
+        sa = vdotq_laneq_s32(sa, w7, av1, 3);                                  \
         (acc) = vfmaq_f32((acc), vmulq_n_f32(d4, (xdp)[b]),                    \
-                          vcvtq_f32_s32(vaddq_s32(sa, sb)));                   \
+                          vcvtq_f32_s32(sa));                                  \
         (acc) = vfmaq_n_f32((acc), m4, (xsp)[b]);                              \
     } while (0)
 
@@ -617,15 +624,15 @@ static void pack_q8_panel(int8_t *pq, uint16_t *pd,
         const int8_t *A = (xqp) + (size_t)b * PN_QK;                           \
         int8x16_t av0 = vld1q_s8(A), av1 = vld1q_s8(A + 16);                   \
         int32x4_t sa = vdotq_laneq_s32(vdupq_n_s32(0), w0, av0, 0);            \
-        int32x4_t sb = vdotq_laneq_s32(vdupq_n_s32(0), w1, av0, 1);            \
+        sa = vdotq_laneq_s32(sa, w1, av0, 1);                                  \
         sa = vdotq_laneq_s32(sa, w2, av0, 2);                                  \
-        sb = vdotq_laneq_s32(sb, w3, av0, 3);                                  \
+        sa = vdotq_laneq_s32(sa, w3, av0, 3);                                  \
         sa = vdotq_laneq_s32(sa, w4, av1, 0);                                  \
-        sb = vdotq_laneq_s32(sb, w5, av1, 1);                                  \
+        sa = vdotq_laneq_s32(sa, w5, av1, 1);                                  \
         sa = vdotq_laneq_s32(sa, w6, av1, 2);                                  \
-        sb = vdotq_laneq_s32(sb, w7, av1, 3);                                  \
+        sa = vdotq_laneq_s32(sa, w7, av1, 3);                                  \
         (acc) = vfmaq_f32((acc), vmulq_n_f32(d4, (xdp)[b]),                    \
-                          vcvtq_f32_s32(vaddq_s32(sa, sb)));                   \
+                          vcvtq_f32_s32(sa));                                  \
     } while (0)
 
 #define PN_PANEL_LOADW_Q8()                                                    \
