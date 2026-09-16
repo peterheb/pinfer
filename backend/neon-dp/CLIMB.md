@@ -193,7 +193,7 @@ not the code.
 | # | hypothesis | result | kept |
 |---|---|---|---|
 | c1 | The backend seam costs what the old engine saved by being one file: `pn_k_gemm_i8`, `pn_k_attn_scores` and `pn_k_attn_accum` are cross-module calls, made once per weight row and once per cached position. Build with `-flto`. | **yes.** Prefill 126.0 -> 134.0 tok/s (+6%), decode +0.3, logits bit-identical. The old engine's advantage was never an algorithm, it was one translation unit. | **kept** (Makefile `LTOFLAGS`) |
-| c2 | LTO is not enough on its own: the two attention kernels are ~1000 instructions each and sit just past the default inline budget, so whether they land *inside* the attention loop is a coin toss that moves with the size of unrelated files. | **yes, and it bites.** A day's commits elsewhere in `core/` grew the LTO unit and the kernels stopped being inlined: prefill fell 133.4 -> 128.1 with no change to any file in this directory. `nm -S` tells you which build you have — if `pn_k_attn_scores` is a symbol, it is not inlined. Fixed with `-finline-limit=3000`, probed. | **kept** (Makefile) |
+| c2 | LTO is not enough on its own: the two attention kernels are ~1000 instructions each and sit just past the default inline budget, so whether they land *inside* the attention loop is a coin toss that moves with the size of unrelated files. | **yes, and it bites.** A day's commits elsewhere in `core/` grew the LTO unit and the kernels stopped being inlined: prefill fell 133.4 -> 128.1 with no change to any file in this directory. `nm -S` tells you which build you have — if `pn_k_attn_scores` is a symbol, it is not inlined. Fixed with `-finline-limit=3000`, probed. | **kept** (Makefile), but **this row's mechanism and its check are both superseded** - see "What `-finline-limit=3000` actually is" at the end of this file. The flag is one parameter (`max-inline-insns-auto`), it is not the attention kernels, `nm -S` cannot detect it, and on gcc 14.2 it is worth 0.6% of score and not 4-6% of prefill. `make check-inline` is the check. |
 | c3 | Quantise an activation once per *run* of matmuls that share it, not once per matmul: q/k/v read one normed row and gate/up read another, so a llama layer quantises four times instead of seven and a spark layer three. | Removes 30% of the quantiser (163.5 -> 114.0 ms per 512-token prefill) for output that is bit-identical, but end to end that is 1.3% of prefill and 0.17% of decode — inside the run-to-run spread. Kept for the work it demonstrably removes, not for a median that moved. | kept |
 | c4 | Group sizes outside {1,2,4,8,16} walk the K row once per query head. Add `case 3` and a fours-plus-remainder path for the rest. | No effect here (MiniCPM5 and Spark both give G of 2 or 4) but it is 3x fewer passes for a 15-over-5 geometry. **The first version recursed into itself, which gave it three callers, which stopped LTO inlining it — 4% of prefill.** The cold path has to be a separate function. | kept, carefully |
 | c5 | Attention duplicates KV reads: with `splits`=2 each of two threads reads the whole cache for its kv head, 28.3 MB per token instead of 14.2. Force `splits`=1. | **rejected.** 16.2 vs 17.2 decode. Two threads reading half as much is slower than four reading twice as much, so the loop is issue-bound, not bandwidth-bound, and splitting is right. `splits`=4 (16.3) and 8 (16.2) are also worse, so 2 is a maximum and not a floor. | current policy kept |
@@ -2459,3 +2459,411 @@ This is why two of Job 1's four windows had to be re-taken.
 - That qwen3.5-2b's −0.57% decode (t = −4.85, 0/6) is the attention rewrite's
   fixed cost on a model with almost no attention to amortise it over. It is
   the only regression in the night and it was not chased.
+
+---
+
+# What `-finline-limit=3000` actually is, and a check that can see it — 2026-09-16
+
+Board: syl-demo, Raspberry Pi 5, 4 GB, 4x Cortex-A76 @ 2.4 GHz, 16 KB pages,
+gcc 14.2, `performance` governor, desktop session stopped. Tree: `main` at
+`642b0b0`, worktree `climb/inline`. `gcc-12` (12.4.0) was installed on the
+board for one window of this section and nothing else uses it.
+
+Health, every batch: `throttled=0x0` on **all 54 readings**, start to finish.
+Idle 47-49 C; 49.4-51.6 C between runs; **peak 59.8 C**, well under the 67.5 C
+this board's previous section recorded. `scaling_cur_freq` **2400000 on every
+one of the 54 readings**. `tests/resident` 100.00% on the model file before and
+after every window, `Swap used 0` throughout. Nothing to report.
+
+The section "`-finline-limit=3000` is still load-bearing, for a reason c2 does
+not give" closed with three open items, and this section answers all three and
+disagrees with the first:
+
+> removing `-finline-limit=3000` costs prefill -1.85%, decode -3.11%, score
+> **-2.80%**, 0/10 rounds either way ... **What the flag protects now is
+> unidentified** ... **`nm -S` on those three symbols is no longer a
+> sufficient check for it.**
+
+**The 2.80% does not reproduce on this board, on either compiler, on either
+tree.** What the flag *is*, on the other hand, turned out to be answerable
+exactly and without a bench run at all.
+
+## What the flag is: one parameter, and the proof is a checksum
+
+`-finline-limit=n` is a legacy spelling that gcc turns into two `--param`s. Ask
+the compiler rather than the manual (`gcc -O3 [flag] -Q --help=params`):
+
+| build | `max-inline-insns-auto` | `max-inline-insns-single` |
+|---|---|---|
+| default at `-O3` | **30** | 200 |
+| `-finline-limit=3000` | **1500** | 1500 |
+
+`max-inline-insns-auto` is the budget for inlining a function that is **not**
+declared `inline` — which is nearly every helper in this tree — and 30 is a
+very small number. `max-inline-insns-single` governs the ones that are. Build
+each half on its own and checksum the result:
+
+| build | `.text` | md5 of `./pinfer` |
+|---|---|---|
+| default | 355,519 | `f33a9e629744` |
+| `-finline-limit=3000` | 356,699 | `f24561d55c2a` |
+| **`--param=max-inline-insns-auto=1500` alone** | **356,699** | **`f24561d55c2a`** |
+| `--param=max-inline-insns-single=1500` alone | 356,375 | `5c4fe865a77b` |
+
+**The `auto` half on its own is byte-identical to the whole flag.** The
+`single` half changes the binary on its own and adds nothing once `auto` is
+raised. The same holds on **gcc 12.4** (`c73de45c3cae` both ways), and gcc 15
+on the dev host maps the flag to the same 1500. So:
+
+> **`-finline-limit=3000` in this Makefile *is*
+> `--param=max-inline-insns-auto=1500`, and nothing else.**
+
+That is a bit-for-bit result, not a measurement, and it is the answer to "what
+does the flag protect": not two named kernels, but the whole class of `static`
+helpers with more than one call site — `pn_parallel_for`, `pn_rope`,
+`pn_k_dequant_row`, `forward_chunk`, `run_n` and about thirty others whose
+symbols appear in the default build and not in the flagged one. A function with
+exactly one call site is inlined at either budget (gcc does that regardless of
+`auto`), which is why the kernels c2 named are inlined either way and why
+`nm -S` on them cannot see this flag.
+
+## The budget is a plateau, and `.text` is not monotone in it
+
+Sweeping `max-inline-insns-auto` alone, rebuilding and checksumming at each
+step — 21 builds, no bench:
+
+| auto | 30 | 35 | 40 | 45 | 50 | 55 | 60 | 70 | 80 | 90 | 100 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `.text` | 355519 | 356603 | 356487 | 357203 | 358147 | 358083 | 358523 | 359855 | 357359 | 358987 | **362279** |
+
+| auto | 120 | 150 | 200 | 250 | 300 | 400 | 500 | 750 | 1000 | 1500 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `.text` | 358371 | 360399 | 359515 | 362795 | **363271** | 356571 | 356571 | 356627 | 356699 | 356699 |
+
+Two things fall out, and the second kills an obvious check:
+
+- **Every value up to 1000 produces a different binary; from 1000 to 1500 (and
+  to the flag's 1500) they are identical.** The shipped setting is not on a
+  knife edge, it is 500 past the last change the inliner makes.
+- **`.text` is not monotone in the budget.** It peaks at 363,271 bytes at
+  auto=300 — 7.6 KB *above* the value the flag produces — and the flagged build
+  is only 1,180 bytes (0.33%) larger than the default one. **No `.text` bound
+  separates a good build from a bad one**, in either direction.
+
+## Reproduction: it does not reproduce
+
+`pinfer bench <model> --no-warm --draft 0`, milliseconds (hazard 6), builds
+alternating in one window, order reversed at the half, first round discarded,
+15 s between runs. MiniCPM5-1B, the model the 2.80% was taken on, 100.00%
+resident, `membw` 13.84-13.85 / 13.21-13.42 GB/s at the head of every window.
+
+| window | builds | pairs | prefill mean Δ | t | decode mean Δ | t |
+|---|---|---|---|---|---|---|
+| A | none vs `-finline-limit=3000` | 10 | **−1.13%** | −2.33 | −0.47% | −1.13 |
+| B | the same, inside a four-build window | 10 | **−0.84%** | −1.53 | −0.49% | −1.53 |
+| C | the same, inside the budget sweep | 8 | **−0.66%** | −2.09 | +0.13% | +0.38 |
+| **pooled** | | **28** | **−0.89%**, se 0.27 | **−3.31** | −0.30%, se 0.21 | −1.44 |
+
+Pooled, 22/28 pairs favour the flag on prefill and 17/28 on decode.
+
+| | prefill | decode | **score** |
+|---|---|---|---|
+| this section, gcc 14.2, 28 pairs | **+0.89% tok/s** | +0.30% (t = −1.44) | **+0.45%** |
+| the section above, pi5c, gcc 12.2 | +1.85% | **+3.11%** | **+2.80%** |
+
+**Prefill reproduces in direction and roughly half in size. Decode does not
+reproduce at all** — it is the half the previous section called the larger and
+more surprising one (-3.11%, 0/10), and here it is 0.30% with t = -1.44 over
+28 pairs. The flag is still worth keeping; it is worth about **a sixth** of
+what the record says.
+
+## The second model says the same thing
+
+`spark-4b` (2,725.6 MB, 100.00% resident before and after, page cache dropped
+and swap cycled first per hazard 9, `membw` 13.85 / 13.36), four builds
+alternating in one window, 7 rounds, first discarded, 20 s between runs:
+
+| build | prefill ms | decode ms | prefill tok/s | decode tok/s | score |
+|---|---|---|---|---|---|
+| gcc 14.2, no flag | 17351.5 | 15274.1 | 29.51 | 4.190 | 6.8258 |
+| gcc 14.2, `-finline-limit=3000` | **17237.3** | 15275.9 | 29.70 | 4.190 | **6.8365** |
+| gcc 12.4, no flag | **16007.5** | 15294.3 | 31.99 | 4.185 | **6.9578** |
+| gcc 12.4, `-finline-limit=3000` | **15928.5** | 15357.6 | 32.14 | 4.167 | 6.9449 |
+
+| comparison | prefill mean Δ | t | wins | decode mean Δ | t | score |
+|---|---|---|---|---|---|---|
+| the flag, on gcc 14.2 | −0.81% | −1.51 | 5/6 | +0.07% | +0.19 | **+0.16%** |
+| the flag, on gcc 12.4 | −0.53% | −1.98 | 5/6 | +0.33% | +1.60 | −0.19% |
+| **gcc 12.4 vs 14.2, no flag** | **−8.02%** | **−27.0** | **6/6** | +0.41% | +1.55 | **+1.94%** |
+| **gcc 12.4 vs 14.2, flagged** | **−8.51%** | **−22.7** | **6/6** | +0.75% | +3.33 | +1.75% |
+
+**The 4B agrees with the 1B on both counts.** The flag is a small prefill win
+and nothing on decode — score +0.16% here against +0.45% on MiniCPM5-1B, and
+on a 2.7 GB model whose prefill is 17 s rather than 3.2 s. And the compiler
+gap reproduces at the same size, 6/6 with t of 22-27.
+
+One thing goes the other way and is recorded rather than explained: on this
+model **gcc 12.4's decode is slightly slower**, +0.41% and +0.75% of
+milliseconds with t = 1.55 and 3.33. It is a fifth of what the prefill win is
+worth and it did not appear on MiniCPM5-1B (t = +0.06), but it is not nothing
+and whoever takes the compiler question further should price decode as well as
+prefill.
+
+## Three explanations for the gap, two of them tested and dead
+
+The previous measurement differs from this one in three ways at once: a
+different board (`pi5c`), a different compiler (gcc 12.2 against 14.2) and a
+tree two merges older. Two of those are controllable on this board.
+
+**The compiler is not it.** `gcc-12` (12.4.0) was installed and the same two
+builds made with it, then all four binaries run in **one** window, 10 pairs
+each:
+
+| comparison | prefill mean Δ | t | wins | decode mean Δ | t |
+|---|---|---|---|---|---|
+| gcc 14.2, flag on vs off | −0.84% | −1.53 | 8/10 | −0.49% | −1.53 |
+| **gcc 12.4, flag on vs off** | **−0.39%** | −0.97 | 7/10 | −0.16% | −0.44 |
+
+On the older compiler the flag is worth **less**, not more — score +0.22%
+against gcc 14.2's +0.58% in the same window. Whatever made it 2.80% on pi5c,
+it was not gcc 12.
+
+**The tree is not it either.** `487c7db` (`Merge climb/attn2`) is the commit
+the previous section's work landed as, and it was checked out, built both ways
+with gcc 14.2 and run for 10 pairs on the same model in the same conditions:
+
+| tree | prefill mean Δ | t | wins | decode mean Δ | t | wins | score |
+|---|---|---|---|---|---|---|---|
+| `main` 642b0b0 | −0.89% | −3.31 | 22/28 | −0.30% | −1.44 | 17/28 | **+0.45%** |
+| **`487c7db`** | **−0.21%** | −0.52 | 7/10 | **+0.27%** | +0.70 | 3/10 | **−0.13%** |
+
+On the older tree the flag measures **nothing at all** on this board. So the
+two merges in between did not destroy a 2.80%; there was no 2.80% here to
+destroy.
+
+**What is left is the board**, and this brief forbids benching on pi5c (another
+job owns it), so it was not tested and this is where the trail stops. Recorded
+as an open item and not as a conclusion. The one thing that can be said against
+the old number without touching pi5c is that it claimed **0/10 rounds either
+way** — an unambiguous separation — where every window here splits 6-8 out of
+10. Two boards of the same model, the same weights and the same source should
+not disagree by a factor of six on a compiler flag, and one of the two readings
+is probably a window rather than a build.
+
+## The accident: gcc 12.4 builds this tree's prefill 7.9% faster than gcc 14.2
+
+The gcc window above was run to price a flag and priced something much larger.
+Same source, same `-O3 -flto=auto -mcpu=cortex-a76`, same board, same window,
+10 pairs each:
+
+| comparison | prefill mean Δ | se | t | wins | decode mean Δ | t |
+|---|---|---|---|---|---|---|
+| gcc 12.4 vs 14.2, neither flagged | **−7.91%** | 0.46 | **−17.4** | **10/10** | +0.03% | +0.06 |
+| gcc 12.4 vs 14.2, both flagged | **−7.48%** | 0.29 | **−25.7** | **10/10** | +0.35% | +1.06 |
+
+| build | prefill ms | decode ms | prefill tok/s | decode tok/s | score |
+|---|---|---|---|---|---|
+| gcc 14.2, flagged | 3192.0 | 3590.1 | 160.40 | 17.827 | 30.875 |
+| **gcc 12.4, flagged** | **2961.1** | 3598.9 | **172.91** | 17.783 | **31.402** |
+| | **+7.8% tok/s** | unchanged | | | **+1.7%** |
+
+**Decode does not move** (t = +0.06 and +1.06), which is the right shape:
+decode is DRAM-bound and prefill is instruction-bound, so a code-generation
+difference should land entirely on prefill, and it does. **This is worth three
+to four times what the flag this section was sent to investigate is worth**,
+it is 10/10 and 20/20 with t of 17 and 26, and nothing in the tree mentions it.
+
+It also reframes every cross-board comparison in this file: **pi5c and pi5b run
+gcc 12, syl-demo runs gcc 14.2, and they have not been building the same
+program.** A 7.9% prefill difference between compilers is larger than most of
+the wins recorded in the eight sections above, and any number carried from one
+board to another without noting the compiler is suspect. It was **not** chased
+further here — this section had a different job — and what it costs is not
+known: gcc 12.4 is two releases behind, and no quality, warning or
+`kcheck` difference was looked for beyond the ones below.
+
+## Is 3000 the right number?
+
+Never swept before; swept here, in one window, four builds alternating, 8 pairs
+each, on MiniCPM5-1B:
+
+| `-finline-limit` | auto / single | prefill mean Δ vs default | t | decode mean Δ | t | score |
+|---|---|---|---|---|---|---|
+| (none) | 30 / 200 | — | — | — | — | — |
+| **1000** | 500 / 500 | −0.59% | −1.68 | −0.12% | −0.40 | +0.34% |
+| **3000** | 1500 / 1500 | −0.66% | −2.09 | +0.13% | +0.38 | +0.04% |
+| **10000** | 5000 / 5000 | −0.86% | −1.64 | +0.37% | +0.99 | +0.07% |
+
+**The three budgets are indistinguishable from each other**; every difference
+between them is smaller than its own standard error. That is the answer, and
+the checksum staircase above is the stronger form of it: **the binary stops
+changing at auto=1000 and 3000 is already on the flat.** A larger budget is not
+a free win and a smaller one is not a loss — anywhere from 1000 up is the same
+program. Leave the number alone.
+
+(Note that the staircase varies `auto` only; `-finline-limit=10000` also raises
+`single` to 5000 and so is not one of the staircase's builds. It measured the
+same as the other two.)
+
+## The check that replaces `nm -S`, because the value here is the check
+
+The old check was
+
+    nm -S ./pinfer | grep pn_k_attn_scores     # absent = inlined = good
+
+and the section above already showed it passes on a build that has lost the
+flag. This section can say why it must: those kernels have one call site each,
+and gcc inlines a single-call-site static regardless of `max-inline-insns-auto`.
+The symbol test was never testing the parameter; it was testing something the
+parameter does not control, and it happened to correlate once.
+
+Three candidate replacements were considered and two rejected:
+
+- **A `.text` bound.** Rejected by the staircase: `.text` is not monotone in
+  the budget and the flagged build is 0.33% larger than the default one while
+  an intermediate budget is 2.2% larger than either.
+- **A different symbol.** `forward_chunk`, `pn_rope`, `pn_k_dequant_row` and
+  `run_n` are symbols in the default build and are gone in the flagged one, so
+  any of them would work *today*. Rejected because that is exactly the property
+  c2's check had: it is an accident of where the inliner's greedy ordering
+  happened to stop, it moves with the size of unrelated files, and the next
+  person would be back here. A check should test the thing, not a correlate.
+- **The parameter itself**, which the checksum result above proves *is* the
+  thing. Taken.
+
+`make check-inline`, wired into `make check-c` so it runs with every `make
+check` on every host:
+
+    check-inline: max-inline-insns-auto=1500 ok
+
+and when the budget is gone:
+
+    check-inline: FAIL - max-inline-insns-auto=30, want >= 1000
+      This build has lost its inline budget: CFLAGS no longer
+      carries -finline-limit=3000 or an equivalent --param.
+      ...
+    make: *** [Makefile:234: check-inline] Error 1
+
+It reads the value out of `$(CC) $(CFLAGS) -Q --help=params`, so it tests the
+flags this tree will actually build with rather than the flags someone meant to
+pass. The bound is **1000**, which is where the staircase says the binary stops
+changing, so it is a statement about the program and not about the spelling of
+a flag. Three cases are handled deliberately:
+
+- `LTO=0` is a documented escape hatch, so the check skips with a line.
+- A compiler that will not report `--param` values at all (clang, or a future
+  gcc that renames them) skips with a line rather than blocking a port.
+- Everything else fails the build.
+
+**The failure this catches is the realistic one and is otherwise silent**: the
+Makefile discovers `-finline-limit` with a `-Werror` probe, so the day a
+compiler drops the legacy spelling the probe fails, `LTOFLAGS` quietly loses
+it, every test still passes and the tree is slower with nothing to say so. That
+is now a hard build failure with the reason printed. The Makefile also gained a
+fallback to `--param=max-inline-insns-auto=1500` for exactly that day, which
+the checksum result shows is the same binary.
+
+## Hypotheses tried
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| i1 | The flag is not "an inline budget" in general — find out which parameters it moves and whether both matter | **`max-inline-insns-auto` 30 -> 1500 is the whole of it.** `--param=max-inline-insns-auto=1500` alone builds a **byte-identical** `./pinfer` on gcc 14.2 *and* on gcc 12.4. `max-inline-insns-single` (200 -> 1500) changes the binary on its own and adds nothing once `auto` is up. A checksum, not a measurement | **this is the section's result** |
+| i2 | What it protects is therefore not the two attention kernels: it is every `static` helper with more than one call site | **consistent with the symbol tables** — `pn_parallel_for`, `pn_rope`, `pn_k_dequant_row`, `forward_chunk` and `run_n` are out-of-line at the default budget and gone at 1500, while `pn_k_gemm_i8`, `pn_k_attn_scores` and `pn_k_attn_accum` are inlined at **both**, because a single-call-site static is inlined regardless of `auto`. That is why a2's `nm -S` test cannot see this flag | — |
+| i3 | Reproduce the recorded prefill -1.85% / decode -3.11% / score -2.80% | **no.** 28 pairs over three windows on the same model: prefill **-0.89% ms** (se 0.27, t = -3.31, 22/28), decode **-0.30%** (se 0.21, t = -1.44, 17/28), **score +0.45%**. Prefill reproduces in direction at about half the size; **decode, which was the larger half of the old number, does not reproduce at all** | flag kept, number corrected |
+| i4 | The gap is the compiler (pi5c is gcc 12.2, this board 14.2) | **no, and it is the wrong way round.** `gcc-12` 12.4 installed, all four builds in one window: on gcc 12.4 the flag is worth **+0.22%** of score against gcc 14.2's +0.58% in the same window | ruled out |
+| i5 | The gap is the tree (this `main` is two merges past the commit that measurement landed as) | **no.** `487c7db` checked out and built both ways: prefill -0.21% (t = -0.52), decode +0.27% (t = +0.70), **score -0.13%**, 10 pairs. The flag measures *nothing* on the older tree on this board | ruled out |
+| i6 | Then it is the board, and `pi5c` would show it | **not tested — the brief forbids benching on pi5c.** Recorded as the one live explanation and not as a finding. Against it stands only that the old reading was 0/10 both ways where every window here is 6-8/10 | open |
+| i7 | A `.text` size bound is the cheap mechanical check | **no.** 21 rebuilds sweeping the parameter: `.text` is **not monotone**, peaking 7.6 KB *above* the flagged value at auto=300, and the flagged and default builds differ by 0.33%. No bound separates them | rejected |
+| i8 | A different symbol (`forward_chunk`, `pn_rope`, ...) is the cheap mechanical check | works today and rejected anyway: it is a correlate of the inliner's greedy ordering, which is the same property that made c2's check rot. Testing the parameter tests the thing | rejected on purpose |
+| i9 | Check the parameter, out of the CFLAGS the tree will really build with | **taken.** `make check-inline`, in `make check-c`, bound at auto >= 1000 because that is where the staircase says the binary stops changing. Skips with a line on `LTO=0` and on a compiler that will not report params; fails the build otherwise | **kept** |
+| i10 | 3000 is a guess; a bigger budget may be a free win, or 3000 may be a knife edge | **it is a plateau and the sweep cannot separate the three budgets.** 1000 / 3000 / 10000 all read prefill -0.6 to -0.9% against the default and decode inside noise, with every difference between them smaller than its own se. The checksum staircase is the sharper statement: **the binary is identical for every auto >= 1000**, so 3000 is 500 past the last change. Do not fiddle with it | unchanged, now with a reason |
+| i11 | (accident) the gcc window prices the compiler as well as the flag | **gcc 12.4 builds this tree's prefill 7.9% faster than gcc 14.2**, 10/10 and t = -17.4 unflagged, 10/10 and t = -25.7 flagged, with **decode unchanged** (t = +0.06). Score +1.6 to +2.0%, i.e. three to four times the flag. Not chased | **recorded, not acted on** |
+
+## A tenth board hazard, and it cost this session a window
+
+10. **A build not named `pinfer` is invisible to `pgrep -x pinfer`, and
+    `ps -eo comm` shows a shell script as `sh`.** Hazard 5 says to use
+    `pgrep -x pinfer` rather than `pgrep -f`, and that is still right — but
+    this session first built its variants as `bin/pinfer.none` and
+    `bin/pinfer.3000`, whose `comm` is `pinfer.none`, which `pgrep -x pinfer`
+    does not match. A running batch was therefore reported as an idle board,
+    `ps -eo pid,pcpu,etime,comm` showed its driver script only as `sh`, the
+    batch was declared dead, and a second batch was started on top of it.
+
+    **The two ran concurrently for ten minutes.** The numbers were prefill
+    6935 / 6899 / 6774 ms and decode 7318 / 7425 / 7544 ms against the same
+    builds' clean 3200 / 3590 — a clean factor of two on both halves, with
+    `throttled=0x0`, 49-53 C and `scaling_cur_freq` 2400000 throughout. Every
+    health check this file asks for passed on a window that was pure
+    contention. What gave it away was that the *absolute* numbers were twice
+    the previous section's, not anything within the batch.
+
+    Fixes, all cheap: keep every build at `bin/<tag>/pinfer` so `comm` is
+    always `pinfer`; use `ps -eo pid,args` and not `-eo comm` when looking for
+    a driver script; and check the absolute milliseconds against the last
+    section's before trusting a window, because a 2x contention error is
+    invisible in a paired comparison — **both** builds were slowed equally and
+    the ratio would have looked perfectly respectable.
+
+## Quality
+
+Nothing in this section changes a line of C. It changes which functions the
+inliner folds together, and this tree builds with `-ffp-contract=fast`, so the
+question "can an inlining decision move a float" is a real one and was checked
+rather than assumed.
+
+- **`tests/kcheck` passes with 0 failures on every build in this section** —
+  `none`, `-finline-limit=1000/3000/10000`, each `--param` half on its own, the
+  two gcc 12.4 builds and the two `487c7db` builds — against
+  `models/minicpm5-1b.pnf` on the board.
+- **No float moves, at any budget, on either compiler.** `pinfer logits --ids
+  <70 ids> --all` over **eight** builds - default, 1000, 3000, 10000, each
+  `--param` half alone, and the two gcc 12.4 builds - gives **one md5 per model
+  per path**, on `spark-4b` (`12dcb1fa2246` int8, `e01e487f5b23` `PN_NO_I8`)
+  and on `minicpm5-1b` (`d17dc54afc95`, `3dd60d1546bd`). Thirty-two runs, two
+  distinct digests each, exactly as many as there are (model, path) pairs.
+
+  This was worth checking and not assuming: the tree builds with
+  `-ffp-contract=fast`, so whether a multiply and an add contract into an FMA
+  can in principle depend on whether they ended up in the same function. On
+  this tree they do not, and **that includes the gcc 12.4 build**, which is the
+  stronger result of the two - the compiler swap in the section above is
+  bit-exact on both models and both paths.
+- No perplexity gate applies and none was run: nothing here alters arithmetic,
+  and the byte-identical logits are the proof rather than the assertion.
+
+## What is left, and what I believe but did not prove
+
+- **The 2.80% is unexplained and the board is the only suspect left.** The
+  compiler and the tree were both tested on this board and both are dead. What
+  was not tested is `pi5c`, because this brief forbids it, and until somebody
+  re-runs the flag there with the four builds alternating in one window, "it is
+  the board" is a guess. **Whoever has pi5c should spend ten minutes on it**:
+  `bin/none/pinfer` and `bin/il3000/pinfer` alternating for ten rounds on
+  `minicpm5-1b` is the whole experiment.
+- **I believe the old 2.80% was a window, not a build**, and this is an
+  inference and not a measurement. The reasons: it reads 0/10 both ways where
+  three independent windows here read 6-8/10; its decode half (-3.11%) is four
+  times anything decode does in any window here and decode is the half of the
+  step a code-generation change has the least purchase on; and the same flag on
+  the same commit measures zero on this board. Against that, it was taken by
+  the same protocol this section uses and its prefill half does reproduce in
+  direction. **The honest statement is that the flag is worth about +0.45% of
+  score on this board and that the record's 2.80% could not be reproduced.**
+- **I did not identify a single function that carries the flag's 0.45%**, and
+  I do not think there is one. The parameter it moves governs a whole class of
+  inlines at once, the `.text` staircase shows the inliner reshuffling
+  continuously from 30 to 1000, and the effect is prefill-weighted, which is
+  where thirty small call-sites-per-chunk would show up. A per-translation-unit
+  bisection (`--param` on `core/` only, then `backend/` only) was built and not
+  run: at 0.45% of score the effect is at the instrument's resolution, and
+  splitting it three ways puts every piece under it. That is the reason to stop,
+  and it is also why the check tests the parameter rather than a symbol.
+- **The gcc 12.4 prefill win is the largest thing this session found and it is
+  not understood at all.** 7.5-8.5% of prefill, 20/20 and 12/12 across two
+  models, decode flat or very slightly worse (spark-4b reads decode +0.41 to
+  +0.75% ms against gcc 14.2, t up to 3.3, which is small and real and against
+  it). Nobody has looked at what gcc 14 emits differently in `panel_gemm`.
+  **This is worth a section of its own** and it should start with `perf stat`
+  on the two prefills and a disassembly diff of the panel block, not with a
+  bench batch.
