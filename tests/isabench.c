@@ -268,6 +268,42 @@ BENCH(b_mix_sdote_add, "", M_SDOTE_ADD)
     "fmla v" #acc ".4s, v3.4s, v2.4s\n" \
     "ldr s4, [%[p], #148]\n" "fmla v" #acc ".4s, v25.4s, v4.s[0]\n"
 
+/*
+ * The same 80 instructions, reordered: the four columns' SDOT chains round
+ * robin, then the four float epilogues. That is what gcc 12.4 and 13.3 emit
+ * for `panel_gemm` and gcc 14.2 does not - gcc 14 keeps the epilogue of each
+ * column next to its own chain, which is the order `P_BLOCK` above already
+ * had. Instruction for instruction identical to `P_BLOCK`: twelve panel
+ * loads, eight activation loads, four MOVI seeds, thirty-two SDOTs and four
+ * six-instruction epilogues. Only the order differs, so the difference the
+ * two read is the order and nothing else.
+ */
+#define P_RR_ACT \
+    "ldr q0, [%[p], #160]\n"  "ldr q1, [%[p], #176]\n" \
+    "ldr q4, [%[p], #160]\n"  "ldr q5, [%[p], #176]\n" \
+    "ldr q6, [%[p], #160]\n"  "ldr q7, [%[p], #176]\n" \
+    "ldr q20, [%[p], #160]\n" "ldr q21, [%[p], #176]\n" \
+    "movi v2.4s, #0\n"  "movi v3.4s, #0\n" \
+    "movi v26.4s, #0\n" "movi v27.4s, #0\n"
+#define P_RR_STEP(w, a0, a1, a2, a3, lane) \
+    "sdot v2.4s,  v" #w ".16b, v" #a0 ".4b[" #lane "]\n" \
+    "sdot v3.4s,  v" #w ".16b, v" #a1 ".4b[" #lane "]\n" \
+    "sdot v26.4s, v" #w ".16b, v" #a2 ".4b[" #lane "]\n" \
+    "sdot v27.4s, v" #w ".16b, v" #a3 ".4b[" #lane "]\n"
+#define P_RR_SDOTS \
+    P_RR_STEP(8,  0, 4, 6, 20, 0) P_RR_STEP(9,  0, 4, 6, 20, 1) \
+    P_RR_STEP(10, 0, 4, 6, 20, 2) P_RR_STEP(11, 0, 4, 6, 20, 3) \
+    P_RR_STEP(12, 1, 5, 7, 21, 0) P_RR_STEP(13, 1, 5, 7, 21, 1) \
+    P_RR_STEP(14, 1, 5, 7, 21, 2) P_RR_STEP(15, 1, 5, 7, 21, 3)
+#define P_RR_EPI(acc, sa) \
+    "ldr s22, [%[p], #144]\n" "fmul v22.4s, v24.4s, v22.s[0]\n" \
+    "scvtf v" #sa ".4s, v" #sa ".4s\n" \
+    "fmla v" #acc ".4s, v22.4s, v" #sa ".4s\n" \
+    "ldr s23, [%[p], #148]\n" "fmla v" #acc ".4s, v25.4s, v23.s[0]\n"
+#define P_BLOCK_RR \
+    P_LOADW P_RR_ACT P_RR_SDOTS \
+    P_RR_EPI(16, 2) P_RR_EPI(17, 3) P_RR_EPI(18, 26) P_RR_EPI(19, 27)
+
 #define P_BLOCK      P_LOADW P_COL(16)      P_COL(17)      P_COL(18)      P_COL(19)
 #define P_BLOCK_Q8   P_LOADW P_COL_Q8(16)   P_COL_Q8(17)   P_COL_Q8(18)   P_COL_Q8(19)
 #define P_BLOCK_BARE P_LOADW P_COL_BARE(16) P_COL_BARE(17) P_COL_BARE(18) P_COL_BARE(19)
@@ -395,6 +431,7 @@ BENCH(b_panel_f32s,    "", P_BLOCK_F32S)
 BENCH(b_panel_f32s_q8, "", P_BLOCK_F32S_Q8)
 BENCH(b_panel_nocvt,   "", P_BLOCK_NOCVT)
 BENCH(b_panel,      "", P_BLOCK)
+BENCH(b_panel_rr,   "", P_BLOCK_RR)
 BENCH(b_panel_q8,   "", P_BLOCK_Q8)
 BENCH(b_panel_bare, "", P_BLOCK_BARE)
 BENCH(b_panel8,     "", P_BLOCK8)
@@ -446,6 +483,7 @@ static const test tests[] = {
     { "8 sdot + 8 ldrq", b_mix_sdot_ldq,  32, 0 },
     { "8 sdot[i]+8 add", b_mix_sdote_add, 32, 0 },
     { "PANEL q4_1 blk ", b_panel,      160, 2 * 512 },
+    { "PANEL q4_1 rr  ", b_panel_rr,   160, 2 * 512 },
     { "PANEL q8_0 blk ", b_panel_q8,   144, 2 * 512 },
     { "PANEL sdots only",b_panel_bare, 108, 2 * 512 },
     { "PANEL 8-row blk", b_panel8,     248, 2 * 1024 },

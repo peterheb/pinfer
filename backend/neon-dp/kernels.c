@@ -728,6 +728,91 @@ static void pack_q8_panel(int8_t *pq, float *pd,
         (acc) = vfmaq_n_f32((acc), m4, (xsp)[b]);                              \
     } while (0)
 
+/* The thirty-two SDOTs of a block as one asm statement, the four columns
+ * round robin, with the loads, the addressing, the float epilogue and the
+ * loop all left to the compiler.
+ *
+ * The order is the whole of it. `tests/isabench` prices these eighty
+ * instructions round robin against the same eighty column at a time -
+ * L1-resident panel, no memory system, no loop - at **17.17 against 15.43
+ * MAC/cycle**. Source order cannot ask for it: column at a time,
+ * dot-then-epilogue and round robin all compile to a byte-identical inner
+ * loop, and none of sixty optimisation flags moves it either.
+ *
+ * Which compilers want it is measured, not guessed:
+ *
+ *   gcc 14.2    runs each column's chain in fours. This is the one it is for:
+ *               +4.15% of prefill on minicpm5-1b and on spark-4b, 11/11
+ *               rounds, and a gcc 14 build then scores what a gcc 12 one does
+ *   gcc 12.4    already emit this order. Forcing the asm on them costs
+ *   gcc 13.3    1.8-2.2% of prefill, because it materialises all eight
+ *               activation vectors before the block where they schedule four
+ *               of them inside it. They keep PN_PANEL_COL, and get exactly
+ *               the object file this tree built before - checked byte for
+ *               byte, not assumed
+ *   clang 19.1  runs the chains in fours like gcc 14 and is 3.3% of prefill
+ *               SLOWER with the asm (t = +8.6, 0/6 rounds). The disassembly
+ *               predicted the opposite sign; the clock decided. It keeps
+ *               PN_PANEL_COL. The asm does assemble under clang, which was
+ *               checked, and is not used
+ *
+ * See CLIMB.md, "gcc 12.4 against gcc 14.2", for all four.
+ *
+ * `w0`..`w7` come from PN_PANEL_LOADW, as they do for PN_PANEL_COL. */
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 14
+#define PN_PANEL_ASM 1
+#endif
+
+#define PN_PANEL_SDOT4(S0, S1, S2, S3, A0, A1, A2, A3, B0, B1, B2, B3)         \
+    __asm__(                                                                   \
+        "movi %[o0].4s, #0\n\t" "movi %[o1].4s, #0\n\t"                        \
+        "movi %[o2].4s, #0\n\t" "movi %[o3].4s, #0\n\t"                        \
+        "sdot %[o0].4s, %[k0].16b, %[a0].4b[0]\n\t"                            \
+        "sdot %[o1].4s, %[k0].16b, %[a1].4b[0]\n\t"                            \
+        "sdot %[o2].4s, %[k0].16b, %[a2].4b[0]\n\t"                            \
+        "sdot %[o3].4s, %[k0].16b, %[a3].4b[0]\n\t"                            \
+        "sdot %[o0].4s, %[k1].16b, %[a0].4b[1]\n\t"                            \
+        "sdot %[o1].4s, %[k1].16b, %[a1].4b[1]\n\t"                            \
+        "sdot %[o2].4s, %[k1].16b, %[a2].4b[1]\n\t"                            \
+        "sdot %[o3].4s, %[k1].16b, %[a3].4b[1]\n\t"                            \
+        "sdot %[o0].4s, %[k2].16b, %[a0].4b[2]\n\t"                            \
+        "sdot %[o1].4s, %[k2].16b, %[a1].4b[2]\n\t"                            \
+        "sdot %[o2].4s, %[k2].16b, %[a2].4b[2]\n\t"                            \
+        "sdot %[o3].4s, %[k2].16b, %[a3].4b[2]\n\t"                            \
+        "sdot %[o0].4s, %[k3].16b, %[a0].4b[3]\n\t"                            \
+        "sdot %[o1].4s, %[k3].16b, %[a1].4b[3]\n\t"                            \
+        "sdot %[o2].4s, %[k3].16b, %[a2].4b[3]\n\t"                            \
+        "sdot %[o3].4s, %[k3].16b, %[a3].4b[3]\n\t"                            \
+        "sdot %[o0].4s, %[k4].16b, %[b0].4b[0]\n\t"                            \
+        "sdot %[o1].4s, %[k4].16b, %[b1].4b[0]\n\t"                            \
+        "sdot %[o2].4s, %[k4].16b, %[b2].4b[0]\n\t"                            \
+        "sdot %[o3].4s, %[k4].16b, %[b3].4b[0]\n\t"                            \
+        "sdot %[o0].4s, %[k5].16b, %[b0].4b[1]\n\t"                            \
+        "sdot %[o1].4s, %[k5].16b, %[b1].4b[1]\n\t"                            \
+        "sdot %[o2].4s, %[k5].16b, %[b2].4b[1]\n\t"                            \
+        "sdot %[o3].4s, %[k5].16b, %[b3].4b[1]\n\t"                            \
+        "sdot %[o0].4s, %[k6].16b, %[b0].4b[2]\n\t"                            \
+        "sdot %[o1].4s, %[k6].16b, %[b1].4b[2]\n\t"                            \
+        "sdot %[o2].4s, %[k6].16b, %[b2].4b[2]\n\t"                            \
+        "sdot %[o3].4s, %[k6].16b, %[b3].4b[2]\n\t"                            \
+        "sdot %[o0].4s, %[k7].16b, %[b0].4b[3]\n\t"                            \
+        "sdot %[o1].4s, %[k7].16b, %[b1].4b[3]\n\t"                            \
+        "sdot %[o2].4s, %[k7].16b, %[b2].4b[3]\n\t"                            \
+        "sdot %[o3].4s, %[k7].16b, %[b3].4b[3]\n\t"                            \
+        : [o0] "=&w"(S0), [o1] "=&w"(S1), [o2] "=&w"(S2), [o3] "=&w"(S3)       \
+        : [k0] "w"(w0), [k1] "w"(w1), [k2] "w"(w2), [k3] "w"(w3),              \
+          [k4] "w"(w4), [k5] "w"(w5), [k6] "w"(w6), [k7] "w"(w7),              \
+          [a0] "w"(A0), [a1] "w"(A1), [a2] "w"(A2), [a3] "w"(A3),              \
+          [b0] "w"(B0), [b1] "w"(B1), [b2] "w"(B2), [b3] "w"(B3))
+
+/* the float epilogue of PN_PANEL_COL, on a sum the block above has produced */
+#define PN_PANEL_EPI(acc, sa, xdp, xsp)                                        \
+    do {                                                                       \
+        (acc) = vfmaq_f32((acc), vmulq_n_f32(d4, (xdp)[b]),                    \
+                          vcvtq_f32_s32(sa));                                  \
+        (acc) = vfmaq_n_f32((acc), m4, (xsp)[b]);                              \
+    } while (0)
+
 #define PN_PANEL_LOADW()                                                       \
     const int8_t *W = pq + (size_t)b * (PN_PR * PN_QK);                        \
     int8x16_t w0 = vld1q_s8(W),      w1 = vld1q_s8(W + 16),                    \
@@ -782,10 +867,24 @@ static void panel_gemm(float *out, uint32_t out_stride, uint32_t r0, uint32_t nb
         float32x4_t a0 = vdupq_n_f32(0), a1 = a0, a2 = a0, a3 = a0;
         for (uint32_t b = 0; b < nb; b++) {
             PN_PANEL_LOADW();
+#ifdef PN_PANEL_ASM
+            const size_t o = (size_t)b * PN_QK;
+            int8x16_t x0 = vld1q_s8(q0 + o), x1 = vld1q_s8(q1 + o),
+                      x2 = vld1q_s8(q2 + o), x3 = vld1q_s8(q3 + o);
+            int8x16_t y0 = vld1q_s8(q0 + o + 16), y1 = vld1q_s8(q1 + o + 16),
+                      y2 = vld1q_s8(q2 + o + 16), y3 = vld1q_s8(q3 + o + 16);
+            int32x4_t sa0, sa1, sa2, sa3;
+            PN_PANEL_SDOT4(sa0, sa1, sa2, sa3, x0, x1, x2, x3, y0, y1, y2, y3);
+            PN_PANEL_EPI(a0, sa0, d0, s0);
+            PN_PANEL_EPI(a1, sa1, d1, s1);
+            PN_PANEL_EPI(a2, sa2, d2, s2);
+            PN_PANEL_EPI(a3, sa3, d3, s3);
+#else
             PN_PANEL_COL(a0, q0, d0, s0);
             PN_PANEL_COL(a1, q1, d1, s1);
             PN_PANEL_COL(a2, q2, d2, s2);
             PN_PANEL_COL(a3, q3, d3, s3);
+#endif
         }
         vst1q_f32(out + (size_t)(t + 0) * out_stride + r0, a0);
         vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
