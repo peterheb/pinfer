@@ -4466,11 +4466,8 @@ written: **79.5 / 73.1 / 63.9** ns/kw at one, two and three readers against
 
 ## What it is good to, and where it stops
 
-- **Order of magnitude on a shape it has not seen; a few percent on a shape
-  it has.** The overhead term is fitted, and it came out 5.5 to 8.4 across
-  four kernels of the same family. Quote a new format at **+/-20%** and let
-  the probe decide anything inside that; q6_k was inside it (21% over its
-  budget) and that is exactly why it got a probe rather than a build.
+- **+/- 2 cycles per super-block, not +/- 20%** - see the amendment at the
+  end of this section. The percentage figure was the wrong shape.
 - **It prices issue, not wall clock.** Half two is what turns it into a time,
   and half two needs a real `membw` sweep from the board in question.
 - **It assumes the loads are free**, which stops being true if the kernel's
@@ -4493,10 +4490,78 @@ written: **79.5 / 73.1 / 63.9** ns/kw at one, two and three readers against
   bound** - that is what it got right about q4_k and q6_k - and do not use it
   to pick a thread count. That needs `PN_GEMV_THREADS` on the real model.
 
+## Amendment: what the +/-20% should have said — 2026-09-16
+
+The figure above was first written as "+/-20% on a shape it has not seen",
+quoted while the reader half was still inside the model and before anyone
+asked which half the four successes belonged to. They were all half one. So
+half one was re-scored on its own, and the honest figure is not a percentage.
+
+**Every issue prediction this session made, against a single fixed overhead
+of 7** rather than the per-kernel value that was fitted at the time - which
+promotes q4_1 and q4_k from calibration points to two more data points:
+
+| | predicted | measured | error |
+|---|---|---|---|
+| q4_1 decode dot | 42.0 | 40.6 | **+1.4** cyc, +3.6% |
+| q4_k decode dot | 52.0 | 53.5 | **-1.5** cyc, -2.7% |
+| q8_0 decode dot | 30.0 | 32.0 | **-2.0** cyc, -6.3% |
+| q6_k decode dot | 91.5 | 89.8 | **+1.7** cyc, +1.9% |
+| q4_k six-bit unpack | 14.5 | 16.2 | **-1.7** cyc, -10.6% |
+| q6_k scale widen | 11.0 | 9.7 | **+1.3** cyc, +13.0% |
+
+**Six for six inside +/- 2.0 cycles, rms 1.6, mean -0.1.** The percentage
+column is not a property of the formula at all - it is 2 cycles divided by
+however big the thing is. +1.9% on a 90-cycle kernel and +13.0% on a 10-cycle
+component are the same error.
+
+So the figure to quote is **+/- 2 cycles per super-block on the issue
+estimate**, which is:
+
+    a whole decode dot, 30-90 cycles      +/- 2 to 7%
+    one phase of one, 10-16 cycles        +/- 13 to 20%
+
+and the old +/-20% was right only for the smallest thing anyone would use it
+on. Two other things fall out of scoring it this way:
+
+- **The overhead does not need fitting per kernel.** One constant, 7, covers
+  a 30-cycle kernel and a 90-cycle one. It was fitted twice before because
+  nobody had checked whether it needed to be.
+- **The error is unbiased** (mean -0.1 cycles), so it is scatter and not a
+  systematic lean. There is no correction to apply, only a band.
+
+### The part the band does not cover, which is the part that matters
+
+All six predictions above are of an instruction count that was either already
+compiled or that the same person wrote immediately afterwards. **The formula's
+input is a guess about a kernel that does not exist, and nothing here bounds
+the error in that guess.** q6_k's 142 was right because it was a count of the
+kernel that then got written; a count of a kernel you end up writing
+differently - with `SLI` instead of shift-and-or, with eight accumulators
+instead of sixteen - is wrong by 10-20% before the formula sees it, and the
+formula will faithfully convert that into a 10-20% wrong answer.
+
+That is the honest version of the old +/-20%: it was never the formula's
+error, it was the instruction count's, and it belongs on the count.
+
+### And what the band is for
+
+Not the size of a win. Four-times-right was four times at classifying a
+format as memory or arithmetic bound - the `max()` of half two - and the
+margin there is usually large. q6_k's was 4.77 ns of issue against a 3.94 ns
+budget, 21%, against a band of +/-2 cycles on 91.5 which is 2.2%: the
+classification was safe by ten times over, and it was right. What was *not*
+safe was the consequence, which is why q6_k got a probe. **The formula
+decides the classification. It has never once been asked for the size of a
+win and been right about it** - the reader-count section is what happens when
+you try.
+
 The honest summary: this is not a model of the machine, it is four measured
-constants and a max(). It has been right four times because the kernels it
-was pointed at are all the same shape. Point it at a different shape and
-check it against a probe before spending a board-hour on the answer.
+constants and a max(). Half one has been right six times, within +/- 2 cycles
+each, because the kernels it was pointed at are all the same shape - int8
+SDOT gemv over a 256-weight super-block on one A76 core. Half two classifies
+and does not size. Point either at a different shape and check it against a
+probe before spending a board-hour on the answer.
 
 ---
 
