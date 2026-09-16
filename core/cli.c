@@ -532,9 +532,12 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
     if (g->finish == PN_FINISH_CTX) fprintf(stderr, "\n[context full]\n");
     else if (g->finish == PN_FINISH_LENGTH) fprintf(stderr, "\n[length]\n");
 
-    char dr[48] = "";
+    char dr[96] = "";
+    int cut, len = 0;
+    long nth = pn_gen_reasoning(g, &cut);
+    if (nth) len = snprintf(dr, sizeof dr, " | think %ld%s", nth, cut ? " (cut)" : "");
     if (g->n_drafted)
-        snprintf(dr, sizeof dr, " | draft %ld/%ld", g->n_accepted, g->n_drafted);
+        snprintf(dr + len, sizeof dr - (size_t)len, " | draft %ld/%ld", g->n_accepted, g->n_drafted);
     if (r->stats)
         fprintf(stderr,
                 "\n[prefill %d tok in %.0f ms = %.1f tok/s | decode %d tok in %.0f ms = %.1f tok/s%s]\n",

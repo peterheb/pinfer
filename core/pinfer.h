@@ -426,6 +426,8 @@ void    pn_gen_finish(pn_gen *g);
  * i = 0 after a step that returned 0 with finish == PN_FINISH_STOP: that is
  * the distribution the stop token came from. */
 const float *pn_gen_logits(const pn_gen *g, int i);
+/* reasoning tokens so far; *cut set when the think budget closed the block */
+long    pn_gen_reasoning(const pn_gen *g, int *cut);
 /* Watch the token stream for `sp`'s markers, so a caller can tell reasoning
  * from the answer, and close the block for the model once it has spent
  * `budget` tokens inside one (0: never). The closing text goes through the

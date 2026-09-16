@@ -49,6 +49,8 @@ typedef struct pn_think {
     int     n_open, n_close;
     int     budget;
     int     in_block, n_block;
+    long    n_think;              /* reasoning tokens over the whole generation */
+    int     cut;                  /* the budget closed a block the model had not */
     int32_t recent[MARK_MAX];
     int     n_recent;
     int32_t *force;            /* the closing text, and what each token is */
@@ -85,7 +87,7 @@ static int classify(pn_think *t, int32_t tok) {
         t->in_block = 0; t->n_recent = 0;
         return PN_TOK_MARK;
     }
-    t->n_block++;
+    t->n_block++; t->n_think++;
     return PN_TOK_THINK;
 }
 
@@ -670,7 +672,7 @@ int pn_gen_step(pn_gen *g, int32_t *out, int max_out) {
         }
         g->logits = pn_forward(c, t->force, (uint32_t)t->n_force, NULL);
         g->ms_decode += pn_time_ms() - tf;
-        t->in_block = 0; t->n_block = 0; t->n_recent = 0;
+        t->in_block = 0; t->n_block = 0; t->n_recent = 0; t->cut = 1;
         g->n_tokens += t->n_force;
         memcpy(t->pend, t->force, (size_t)t->n_force * sizeof *t->pend);
         memcpy(t->pend_kind, t->force_kind, (size_t)t->n_force * sizeof *t->pend_kind);
@@ -679,4 +681,13 @@ int pn_gen_step(pn_gen *g, int32_t *out, int max_out) {
     }
     if (g->lk) return step_look(g, out, max_out);
     return step_plain(g, out);
+}
+
+/* How much of the generation was reasoning, and whether the budget ended it
+ * rather than the model. Nothing else says so: the closing text is fed as if
+ * the model had written it, which is right for the answer that follows and
+ * wrong for anyone reading the transcript. */
+long pn_gen_reasoning(const pn_gen *g, int *cut) {
+    if (cut) *cut = g->th ? g->th->cut : 0;
+    return g->th ? g->th->n_think : 0;
 }

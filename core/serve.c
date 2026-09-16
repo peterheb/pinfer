@@ -725,15 +725,25 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     int produced = g->n_tokens;
 
     sbuf out = {0};
+    /* OpenAI's shape for it: how many of the completion tokens were
+     * reasoning. That the budget cut the block is not a field OpenAI has, so
+     * it is in the log line and nowhere else. */
+    int think_cut;
+    long n_think = pn_gen_reasoning(g, &think_cut);
+    char usage_details[80] = "";
+    if (n_think)
+        snprintf(usage_details, sizeof usage_details,
+                 ",\"completion_tokens_details\":{\"reasoning_tokens\":%ld}", n_think);
+
     if (!strcmp(finish, "abort")) {
         /* the client is gone; there is nobody to send the closing frame to */
     } else if (r.stream) {
         sb_printf(&out,
             "data: {\"id\":\"%s\",\"object\":\"%s\",\"created\":%ld,\"model\":\"%s\",\"choices\":"
             "[{\"index\":0,%s,\"logprobs\":null,\"finish_reason\":\"%s\"}],\"usage\":"
-            "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}\n\ndata: [DONE]\n\n",
+            "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d%s}}\n\ndata: [DONE]\n\n",
             id, sobj, created, m->hdr.name, chat_mode ? "\"delta\":{}" : "\"text\":\"\"",
-            finish, n, produced, n + produced);
+            finish, n, produced, n + produced, usage_details);
         send_all(fd, out.p, out.n);
     } else {
         sb_printf(&out, "{\"id\":\"%s\",\"object\":\"%s\",\"created\":%ld,\"model\":\"%s\","
@@ -757,8 +767,8 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         else if (!chat_mode)  lp_json(&la, &out);
         else { sb_puts(&out, "{\"content\":["); sb_cat(&out, &content); sb_puts(&out, "]}"); }
         sb_printf(&out, ",\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,"
-                        "\"completion_tokens\":%d,\"total_tokens\":%d}",
-                  finish, n, produced, n + produced);
+                        "\"completion_tokens\":%d,\"total_tokens\":%d%s}",
+                  finish, n, produced, n + produced, usage_details);
         if (full) {
             sb_puts(&out, ",\"full_logits\":[");
             for (uint32_t i = 0; i < m->vocab; i++) { if (i) sb_puts(&out, ","); sb_num(&out, full[i]); }
@@ -768,8 +778,10 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         send_body(fd, "200 OK", NULL, out.p, out.n);
     }
 
-    char dr[48] = "";
-    if (g->n_drafted) snprintf(dr, sizeof dr, ", draft %ld/%ld", g->n_accepted, g->n_drafted);
+    char dr[96] = "";
+    int dl = 0;
+    if (n_think) dl = snprintf(dr, sizeof dr, ", think %ld%s", n_think, think_cut ? " (cut)" : "");
+    if (g->n_drafted) snprintf(dr + dl, sizeof dr - (size_t)dl, ", draft %ld/%ld", g->n_accepted, g->n_drafted);
     fprintf(stderr, "pinfer: %s prefix %d of %d tokens, prefill %d tok in %.0f ms, "
                     "decode %d tok in %.0f ms%s, finish %s\n",
             chat_mode ? "/v1/chat/completions" : "/v1/completions",
