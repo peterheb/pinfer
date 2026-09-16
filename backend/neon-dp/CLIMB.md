@@ -511,3 +511,150 @@ it and needs a new kernel entry point and a loop-nest change in `attn_worker`.
   A perplexity check would not say more than that: `pinfer ppl` runs in chunks
   of 64 and only its last partial chunk would take the new path at all.
 
+
+---
+
+# Granite 4.2-3B on a Pi 5 — 2026-09-16
+
+Board: `pi5c`, Raspberry Pi 5, 4 GB, 4x Cortex-A76 @ 2.4 GHz, **NVMe** where
+the sections above are SD-card boards, Debian 6.12.25-rpi-2712, **gcc 12.2**
+where everything above was measured on gcc 14.2, 5A supply. `performance`
+governor and `scaling_cur_freq` 2400000 checked before every batch,
+`/proc/loadavg` under 0.5, first run of each window thrown away.
+`vcgencmd get_throttled` read after every batch and **read `0x0` every time**:
+45.5 / 47.2 / 62.6 / 62.0 / 62.0 / 53.2 / 62.6 / 62.6 / 65.9 C, peak 65.9.
+Nothing here was measured through a throttle.
+
+Model: `models/granite-4.2-3b.pnf`, 2,402,822,592 bytes, `llama` arch, 40
+layers, hidden 2560, vocab 100352, untied embeddings, **40 q heads over 8 kv
+heads (G = 5)**, head_dim 64, intermediate 8192.
+
+## The budget this model sets
+
+| tensor group | type | MB |
+|---|---|---|
+| w_gate + w_up | q4_1 | 1048.6 |
+| w_down | q4_1 | 524.3 |
+| wq + wo | q4_1 | 327.7 |
+| lm_head | q8_0 | 273.0 |
+| wk + wv | q4_1 | 65.5 |
+| norms | f32 | 0.8 |
+| **read per decode step** | | **2239.9** |
+| embedding (one row per token) | q4_1 | 160.6 |
+
+`pinfer bench` prints the same 2239.9 MB. At the 13.04 GB/s the decode gemv
+sustains in isolation that is 171.8 ms, a **5.82 tok/s ceiling**. KV is
+81.9 KB/token over 40 layers, another 44.6 MB a token at the bench's
+positions. `tests/membw` in these windows: 13.84 / 13.35-13.40 / 12.90 /
+12.49 GB/s at one to four threads, stable to 0.4% across four hours.
+
+## Baseline
+
+`tests/climb.sh HOST models/granite-4.2-3b.pnf 5`, cold run discarded first.
+The physical thermal arrangement of the boards changed mid-session, so the
+baseline was taken twice, once either side of it:
+
+| | prefill tok/s | decode tok/s | score |
+|---|---|---|---|
+| before the change | 31.30 / **31.80** / 32.00 | 5.20 / **5.20** / 5.30 | 8.17 |
+| after, and the one built on | 31.40 / **31.70** / 31.90 | 5.20 / **5.20** / 5.30 | **8.17** |
+
+The two agree well inside the spread; the rearrangement moved nothing.
+
+**Decode 5.20 tok/s is 192.3 ms a token against the byte budget's 171.8, so
+F = 20.5 ms** - against 4.6 ms for MiniCPM5-1B in the section above. Four
+hypotheses below went at that F and none of them moved it. See "What F is
+not" at the end; it is the most useful thing in this section.
+
+**A note on the instrument.** `pinfer bench` prints tok/s to one decimal, and
+at this speed that is a 1.9% quantisation step: 5.2 and 5.3 are adjacent
+prints, not a measurement of a 1.9% change. Every sub-3% claim below is
+therefore decided on the **millisecond** field of the same line, with the two
+builds run alternately in one window. Where the two disagree, the paired
+milliseconds are the authority and the tok/s table is reported for continuity
+with the sections above.
+
+## Answered without spending a bench run
+
+| | question | answer |
+|---|---|---|
+| a1 | Is the run paging? 2.4 GB on a 4 GB board | **no.** `majflt` 0 at t=20 s and t=45 s of a warm run, `buff/cache` 2786 MB. This is the NVMe board; hazard 4 above is an SD-card finding and does not reproduce here |
+| a2 | Did LTO and `-finline-limit=3000` take on gcc 12.2? | **yes.** `nm -S ./pinfer` finds no `pn_k_attn_scores`, `pn_k_attn_accum` or `pn_k_gemm_i8`. No 4% of prefill lying on the floor |
+| a3 | `MADV_HUGEPAGE` for the TLB (2.2 GB over 4 KB pages) | **not applicable, do not spend a run on it.** `/sys/kernel/mm/transparent_hugepage/` does not exist on this kernel, and `getconf PAGESIZE` is **16384** - four times the TLB reach the idea assumes. 2239.9 MB / 16 KB is 137k walks, well under 1 ms/token |
+
+## Hypotheses tried
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| g1 | 40 q heads over 8 kv heads gives G = 5, which `scores_wide`/`accum_wide` serve as a `dotx4` plus a `dotx1` - two passes over the fp16 K and V rows where one would do. Give G = 5 its own case (c9 above parked this for "a model that actually has the awkward geometry"; this is that model) | **yes, and it is the only thing that moved a number today.** One decode token's worth of this model's attention, single threaded over a realistic 44.6 MB cache, the two paths alternating in one binary: **16.0 ms against 18.3, -12.3%**, spread under 1%, and `0 rows differ` - `PN_DOTX_BODY(5)` folds its lanes with the identical expression `dotx4` and `dotx1` use, so it is bit-exact and needs no ppl gate. End to end, five alternating pairs: **prefill 16100.2 -> 15873.6 ms (+1.43%)**, with all five G=5 runs faster than all five base runs; **decode 12116.3 -> 12131.5 ms, i.e. nothing** (-0.13%, spreads overlapping). Score +0.26%. `nm` confirms `case 5:` did not push either entry point past the inline budget, so c4's trap is avoided | **kept** |
+| g1b | The size of g1's win says what the loop is bound by | **12.3% is the op-count saving, not the byte saving.** Halving the cache traffic would have been worth far more if this loop were DRAM bound; it is not, because the *query* loads dominate the inner body and they do not halve (scores drop ~11%, accum ~8%). This is c5's "issue bound, not bandwidth bound" confirmed independently, on a geometry c5 never saw | — |
+| g2 | `w_gate` and `w_up` are byte-adjacent, 13.1 MB each, and read the same normed activation; `wq`/`wk`/`wv` likewise. Run each group as ONE dispatch so that at `pn_k_gemv_threads` = 2 a core walks one unbroken 13.1 MB run instead of the front half of each matrix, with one barrier where there were two or three. 1277.9 MB of the 2239.9 MB budget, 57% | **rejected by measurement, and this is the most informative row here.** Five alternating pairs: decode 12153.0 -> 12149.0 ms, **-0.03% against a 1.8% spread**; prefill flat. Verified with a trace on the real file that both fusions fire on every layer at T=1 (`FUSED n=3 rows=2560`, `FUSED n=2 rows=8192`), so this is a refutation and not a silent fallback. **Doubling each core's contiguous run and removing 40 barriers a token buys nothing on this board** | reverted |
+| g2b | Then `pn_k_gemm_i8` losing its inlining must cost prefill, as it did for the attention kernels in c2 | **no.** g2's build had `pn_k_gemm_i8` as a 21 KB symbol where the baseline had it inlined, and prefill was flat to -0.26%. It is called about 560 times a token, not once per cached position, so the call is free. The inline budget is load-bearing for the attention kernels and not for this one | — |
+| g3 | `pn_k_gemv_threads` = n/2 was tuned at 0.8-1.7B; these matrices are 3x larger and the stream far longer | **still n/2, no edit.** Decode ms, three runs each: 1 thread 16717.9, **2 threads 12092.6**, 3 threads 12416.0 (+2.7%), 4 threads 12785.1 (+5.7%). Prefill flat at 16058-16129 across the knob, as it should be since it never consults it. The curve has *flattened* with size - c7's 1B put four readers 14% behind two, here they are 5.7% behind - but not enough to move the policy | unchanged |
+| g4 | A vectorised `expf` (prize q11): `siluf` feeds `pn_swiglu`, and `pn_softmax_inplace` runs 40 layers x 40 query heads x ~544 positions per decode token | **measured as a ceiling and not taken.** `expf` removed from both consumers at once (q7's ablation method; the arithmetic is deliberately wrong, the timing is not), four alternating pairs: prefill 15933.1 -> 15565.8 ms and decode 12121.3 -> 11969.3 ms, both cleanly separated. **The ceiling with `expf` made free is +2.36% prefill, +1.27% decode, +1.54% score.** A vector `expf` is 3-5x faster than scalar rather than free, so the realistic capture is about +1% of score, against a new kernel in `backend/kernels.h` and all four backends, a `core/` change, new `kcheck` cases and a ppl gate because every vector `expf` within reach is 1-4 ulp. **q11 recorded ~6% of prefill on a 0.8B; on Granite it is 2.36%** - about three quarters of the calls are softmax, and attention is only ~5% of a decode step, which caps what any of it can return | not taken |
+
+## Before and after
+
+`tests/climb.sh HOST models/granite-4.2-3b.pnf 5`, cold run discarded, quiet
+board, min / median / max:
+
+| | prefill tok/s | decode tok/s | score |
+|---|---|---|---|
+| before | 31.40 / **31.70** / 31.90 | 5.20 / **5.20** / 5.30 | **8.17** |
+| after | 32.10 / **32.20** / 32.30 | 5.30 / **5.30** / 5.30 | **8.32** |
+
+**That decode column is one print step and is not evidence.** The paired
+alternating measurement of the same two builds, in milliseconds, is:
+
+| | prefill | decode | score |
+|---|---|---|---|
+| before | 16100.2 ms = 31.80 tok/s | 12116.3 ms = 5.282 tok/s | 8.274 |
+| after | 15873.6 ms = **32.25 tok/s** | 12131.5 ms = 5.276 tok/s | 8.296 |
+| | **+1.43%** | **-0.13%, i.e. unchanged** | **+0.26%** |
+
+**The honest claim for this section is +1.43% of prefill and no change to
+decode.** The `climb.sh` table's apparent decode gain is 5.2 and 5.3 being
+adjacent prints of numbers 0.1% apart.
+
+Nothing above changes an output bit. The kept change is bit-exact by
+construction and measured to be so (`0 rows differ` over 512 cache rows
+against the `dotx4`+`dotx1` path it replaces), and `tests/kcheck` passes on
+the board against the 3B file with three new G=5 shapes - `check_attn(64, 5)`
+as the model has it, `(68, 5)` for a head_dim past the 8-lane unroll and
+`(5, 5)` for a group with no vector iteration at all - and on `ref` and
+`avx2` on the dev host.
+
+## What F is not
+
+Decode did not move all session, and F stayed at 18-20 ms of a ~190 ms token.
+Four independent measurements say where it is *not*, which is worth more than
+the one place it might be:
+
+- **not the barriers, and not the length of the run a core walks.** g2 moved
+  57% of the byte budget into half as many, twice-as-long per-core runs and
+  removed 40 barriers a token: 0.03%.
+- **not the reader count.** g3: two is already the optimum and the curve is
+  flatter at this size than at 1B.
+- **not the transcendentals.** g4: deleting every `expf` in the model is
+  worth 1.27% of decode.
+- **not attention.** g1 took 12.3% out of the attention kernel and decode did
+  not move, which puts attention's whole share of a decode step at the few
+  percent the profile above implies.
+
+What is left is the gemv itself: 2239.9 MB at 11.8 GB/s end to end against
+the 13.04 the same kernel sustains in isolation on one long matrix. q12 above
+found the same shape of thing - a 1.31 MB matrix reads 10.2 GB/s where a
+270 MB one reads 13.4 - and attributed it to the size of the stream. g2 rules
+out the obvious mechanism for that (short per-core runs), so **the cause of
+the small-matrix bandwidth deficit is still unexplained, and on this model it
+is worth about 18 ms a token, 9% of decode.** That is the open question and
+it is the whole of the remaining gap.
+
+## A fifth board hazard
+
+5. **`pinfer bench`'s tok/s print is too coarse to hill-climb on at 3B.** At
+   5.2 tok/s one decimal is a 1.9% step, so a build that is 0.1% faster can
+   print a 1.9% gain and a real 1.5% gain can print as nothing. Two of the
+   rows above would have been read backwards from the tok/s column alone.
+   Use the millisecond field on the same line, and run the two builds
+   alternately in one window.
