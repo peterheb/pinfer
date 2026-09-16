@@ -1113,7 +1113,7 @@ baseline token divides scores 12.08 / softmax 7.15 / accum 9.56 = 31.2 ms.
 | h3 | Give the kernels the whole run of positions (`pn_k_attn_scores_n`, `pn_k_attn_accum_n`) so each picks its own traversal. The accumulate then puts head_dim outside and positions inside: at G = 5, head_dim 64 the old order re-loads and re-stores the whole 5 x 64 output block for *every* position — 80 loads and 80 stores against 96 vector ops of arithmetic, so it runs against the single store port rather than the two ASIMD pipes | **yes.** Single threaded, medians of five: **accum 9.56 -> 5.59 ms (-42%)**, scores 12.08 -> 10.43 (-14%, from dropping the per-position `PN_MAX_GROUP` stack array and folding the scale into the kernel), attention 31.2 -> 23.2. **Bit-identical**: for a given output element the FMAs happen in the same ascending order with the same operands, and a position whose weights are all zero contributes an exact zero instead of being skipped. `PN_ACC_DB`, the head_dim slice held in registers, at 4 / 8 / 16 / 32: 10.15 / 6.81 / **5.59** / 6.16 ms — 32 spills 40 accumulators and 4 walks V sixteen times | **kept** |
 | h3b | The V rows are then walked head_dim/`PN_ACC_DB` times instead of once, which is free at head_dim 64 and is not at 256 | **caught by measuring another geometry before keeping it.** A Spark-shaped 36 x 4 kv x G=4 x head_dim 256 read **+7.4% slower**, because 16 passes over a 278 KB run of V rows is 16 trips to L2. Fixed by chunking the position loop so the V footprint held across the passes is `PN_ACC_KB`. At 8 / 16 / 32 / 64 / 1024 KB the three geometries read: granite -28.8 / -28.8 / **-30.0** / -30.3 / -30.4%, spark -11.4 / -10.6 / **-9.7** / -6.5 / **+5.4**%, qwen -9.9 / -11.2 / **-10.7** / -0.1 / +1.8%. 32 KB is the compromise | **kept** |
 | h4 | The head_dim loop inside the scores body has a runtime trip count, so an eight-iteration loop spends as much on its own bookkeeping and address arithmetic as on arithmetic. Specialise it on `head_dim == 64` so it is fully unrolled with constant offsets | **yes, and it is the largest single row here.** scores **10.43 -> 6.53 ms (-37%)**, bit-identical. It is the *literal* that does it and not the unrolling: `#pragma GCC unroll` 2 / 4 / 8 on the runtime loop reads 9.65 / 9.75 / 10.31 ms, and a literal 64-lane block inside a runtime outer loop — the general form, which would have covered every head_dim — reads 11.17. gcc needs the whole nest bounded at compile time before it will use immediate offsets. `vld1q_f32_x2` for the two halves of the query row was tried on top and is worse (attention 20.16 against 19.32 ms). Affordable because these entry points are called once per (layer, kv head) rather than once per position, so unlike the pair they replace they do not have to fit the inline budget | **kept** |
-| h4b | Then the same literal treatment for head_dim 128 and 256, which is what the other two models in the fleet use | **measured and not kept.** At head_dim 256 it is worth **-25% of scores at G = 4** (12.65 -> 9.51 ms, a Spark-shaped geometry) and **+20% at G = 8** (1.98 -> 2.37), where 32 unrolled chunks against 16 accumulators spill. It also takes `pn_k_attn_scores_n` from 22 KB of text to 123 KB. Worth having for a model that is G <= 4 at head_dim 256, and not worth it unconditionally — recorded here rather than guessed at by whoever owns those models | not taken |
+| h4b | Then the same literal treatment for head_dim 128 and 256, which is what the other two models in the fleet use | **measured and not kept.** At head_dim 256 it is worth **-25% of scores at G = 4** (12.65 -> 9.51 ms, a Spark-shaped geometry) and **+20% at G = 8** (1.98 -> 2.37), where 32 unrolled chunks against 16 accumulators spill. It also takes `pn_k_attn_scores_n` from 22 KB of text to 123 KB. Worth having for a model that is G <= 4 at head_dim 256, and not worth it unconditionally — recorded here rather than guessed at by whoever owns those models. **Taken in the section below, and neither negative reproduced: without the `#pragma GCC unroll 8` that came with the literal, G = 8 is -46.7% rather than +20% and the symbol grows to 35 KB rather than 123 KB. Read the -25% as sound and the +20% and the 123 KB as not reproduced.** | superseded |
 | h4c | And the same for the accumulate | **no.** `head_dim == 64` as a literal there: attention 18.88 against 18.98 ms and accum 5.82 against 5.85, i.e. nothing. Its inner loop is over *positions* — hundreds of them — so the head_dim loop's bookkeeping is already amortised. The win in h4 is specific to a loop whose whole trip count is eight | reverted |
 | h5 | Fold the row maximum into the scores kernel: it has every score in a register as it writes it, so the softmax's first pass over the row is redundant | **yes.** softmax 7.14 -> 6.32 ms and scores 6.53 -> 6.87 (the compare is not free), attention 20.4 -> 18.9 ms, **-7%**, bit-identical. An ablation that deletes the max pass outright prices it at 1.19 ms, so the fold captures two thirds of it; vectorising the max pass in place instead would have captured 1.03 ms and needed a kernel of its own | **kept** |
 | h6 | What is left of softmax is the exponential. A NEON `expf` — Cody-Waite range reduction and a degree-6 Taylor, one ulp at the end of the reduced range — as `pn_k_softmax_row`, with the sum and the normalise pass vectorised along with it | **yes, and gated.** softmax **6.32 -> 1.82 ms (-71%)**, which is *below* the 1.73 ms an ablation that deletes `expf` outright measures, because the normalise pass vectorises too. Attention 18.9 -> 14.57 ms. Not bit-exact: `tests/kcheck` measures max relative error **2.6e-7** against a double reference (the scalar path's own is 1.1e-7) and the microbench max absolute error 6.0e-8 over 102400 attention outputs. **`pinfer ppl --dump-nll` over 8192 positions, `pinfer-tools nllcmp`: difference +0.0000 nats, paired standard error 0.0009, `t = 0.04`, indistinguishable.** A degree-5 polynomial was 0.13 ms faster and 25 ulp, which is not a trade worth making | **kept** |
@@ -1227,3 +1227,305 @@ After this, one token's attention is scores 6.87 / softmax 1.82 / accum 5.85 =
   for group sizes with no case and as what `tests/kcheck` checks the new pair
   against. Whether `-finline-limit=3000` is still load-bearing now that they
   are not inlined into the attention loop (c2) was not re-measured.
+  **It was, in the section below: it is worth 2.80% of score on minicpm5-1b,
+  and `nm -S` on those two symbols no longer detects what it protects.**
+
+---
+
+# Attention on Spark-X2.5 4B: h4b, on the model it was recorded for — 2026-09-16
+
+The section above rewrote attention run-at-a-time on one model and left one
+thing measured but not taken: **h4b**, the `head_dim == 256` literal, recorded
+as "-25% of scores at G = 4 and **+20% at G = 8**, `pn_k_attn_scores_n` from
+22 KB of text to **123 KB**, worth having for a model that is G <= 4 at
+head_dim 256 and not worth it unconditionally". This section puts that model
+in front of it.
+
+Three answers, and the second and third are the useful ones:
+
+1. The run-at-a-time rewrite **transfers**, but it is worth much less here
+   than on the model it was built for: **+1.91% of prefill and nothing at all
+   on decode**, against Granite's +5.53% and +1.07%. Spark's attention is a
+   smaller share of its step, and the reason is in the file's own metadata.
+2. **h4b's two negatives did not reproduce.** Neither the +20% at G = 8 nor
+   the 123 KB of text appears in any of the six builds tried here. With the
+   literal and nothing else, **G = 8 is the biggest winner of all (-46.7% of
+   scores)**, so there is nothing to key on but `head_dim`, and the symbol
+   grows 25,820 -> 35,264 bytes rather than to 123 KB.
+3. The same treatment at **head_dim 128** is worth more than at 256 and was
+   never on anyone's list: **+5.32% of prefill and +0.95% of decode on
+   MiniCPM5-1B, +2.02% of score**, ten rounds out of ten.
+
+Board: `pi5c`, Raspberry Pi 5, 4 GB, 4x Cortex-A76 @ 2.4 GHz, NVMe, Debian
+6.12.25-rpi-2712, gcc 12.2, 16 KB pages, 5A supply, all-metal case.
+`performance` governor and `scaling_cur_freq` 2400000 checked with every
+batch, the first run of every window thrown away. `vcgencmd get_throttled`
+read after every round of every batch — **thirty consecutive reads of `0x0`**
+— and `scaling_cur_freq` 2400000 on all thirty. Temperatures: 49.4 (idle) /
+51.0 / 51.6 / 56.5 / 65.9 C in the microbench and logits windows, then
+65.9-68.1 C across the spark batch, 65.3 C across the minicpm batch and
+65.9-68.1 C across the granite batch. **Peak 68.1 C**, against the 71.4 C the
+section above recorded on this board. Nothing to report.
+
+Models. `models/spark-4b.pnf` landed on this board during the session, so it
+was checked both ways before it was benched: **2,725,565,312 bytes**, stable
+across a 20-second re-stat, and `pinfer info` digest
+`0c238c72f061b0ceb71b34b4a48349192a11a08d1a86ddbc4d52ee4a5b07ffb8` identical
+to the desktop copy's. 36 layers, 16 q heads over 4 kv (**G = 4**),
+**head_dim 256**, 27 sliding layers capped at a 512-position window and 9
+full, KV **36.0 KB/token**. `models/granite-4.2-3b.pnf` (G = 5, head_dim 64,
+KV 81.9 KB/token) is the control. `models/minicpm5-1b.pnf` (805,718,912
+bytes, G = 8, **head_dim 128**) was brought over because it is the model c2's
+inline-budget measurement was taken on, and it turned out to be the biggest
+prize here.
+
+`tests/membw` on the model file at the start and end of every window, which
+is this board's "the file is resident" signature (hazard 7):
+
+| window | start | end |
+|---|---|---|
+| spark-4b | 13.85 / 13.41 / 12.99 / 12.48 | 13.82 / 13.36 / 13.00 / 12.46 |
+| minicpm5-1b | 13.85 / 13.20 / 12.63 / 12.01 | 13.82 / 13.26 / 12.71 / 12.13 |
+| granite-4.2-3b | 13.83 / 13.40 / 12.82 / 12.47 | 13.84 / 13.36 / 12.82 / 12.35 |
+
+Every one-thread figure is 13.82-13.85 against the 13.84-13.85 the section
+above recorded, i.e. **0.2%**, and each window was re-warmed with
+`cat model.pnf > /dev/null` after the previous model had been walked thirty
+times. The minicpm column sits lower at two to four threads because the file
+is 805 MB rather than 2.4-2.7 GB, not because anything was evicted; the
+one-thread figure is the one that moves when it is.
+
+## Why Spark has less to give than Granite did
+
+Before touching anything: the same ratio that made attention worth 6.1% of
+Granite's score makes it worth less here, and it is readable off the two
+files. Granite carries **81.9 KB of KV per token** over 40 full-attention
+layers; Spark carries **36.0 KB** over 36 layers of which 27 never look back
+further than 512 positions. At the bench's decode position (512-576) a
+Granite token's attention walks 544 positions in every one of its 40 layers,
+and a Spark token walks 512 in 27 of its 36 and ~545 in the other 9 — but
+over a cache row that is four times narrower per kv head, and with 4 kv heads
+rather than 8.
+
+So the prediction before the first bench was that the rewrite transfers in
+kind and not in size, and that is what happened. Recorded here because it is
+the cheap half of "does it transfer": the answer was available from
+`pinfer info` and cost no bench time.
+
+## The instrument, and one change to it
+
+`tests/attnbench` as the section above left it, plus **`PN_AB_PREPS`**, which
+repeats the profiled pass and reports **medians** of scores / softmax / accum
+instead of a single pass. One profiled pass spreads 2-4%, which is the size
+of several of the differences weighed against each other below. Every scores
+figure here is a median of nine, and every comparison was taken three times
+with the builds alternating inside one window; the three windows agree to
+under 0.5%.
+
+Six builds, all from this tree, differing only in flags:
+
+| build | what it is |
+|---|---|
+| `off` | `-DPN_HD_LIT=0`. **Reproduces `main` exactly**: 341,097 bytes of text and `pn_k_attn_scores_n` at 25,820, both identical to a plain `main` build |
+| `cand` | the default, i.e. what this section keeps |
+| `u0` / `u8` / `u32` | head_dim 256 for G <= 4 only, with no pragma / `unroll 8` / `unroll 32` |
+| `p8` | `cand` with `PN_UNROLL8` added back at head_dim 256, to try to reproduce h4b as recorded |
+| `noil` | `cand` built with `LTOFLAGS=-flto=auto`, i.e. without `-finline-limit=3000` |
+
+`tests/climb.sh`'s measurement, but with the builds alternating inside one
+window on the **millisecond** field and the order reversed at the halfway
+round (hazard 6), ten rounds, first round discarded.
+
+## Hypotheses tried
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| h4b2 | Take h4b as recorded and give head_dim 256 the literal | **yes, and it is worth what the handover guessed on Spark and much more elsewhere.** scores at G = 4, head_dim 256, n = 512: **12.64 -> 8.96 ms, -29.1%**, against the -25% recorded. Bit-identical | **kept** |
+| h4b2a | The `#pragma GCC unroll 8` that the head_dim-64 case carries should come along | **no, and at 256 it is not even the same instruction.** At 64 the pragma asks for a *full* unroll of an eight-iteration loop; at 256 it asks for a partial unroll of a 32-iteration one. Measured, head_dim 256 at G = 4 with only G <= 4 instantiated: no pragma **8.99**, `unroll 8` 9.23, `unroll 32` 9.48, text 344,285 / 347,497 / 354,025. gcc's own choice beats both forcings and forcing the full 32 is the worst | **kept (no pragma)** |
+| h4b2b | h4b's **+20% at G = 8** means the specialisation has to be keyed on G as well as head_dim, or Qwen-shaped models regress | **did not reproduce, and the opposite is true.** With every group size instantiated at 256, **G = 8 goes 2.27 -> 1.21 ms, -46.7%** — the *biggest* win in the table. `head_dim` alone is the key and the `switch (G)` the file already has covers the rest | **kept** |
+| h4b2c | Then the same for head_dim 128, which six files in the fleet use and which nobody had asked about | **yes, and it is the larger prize.** G = 4 **7.45 -> 5.07 (-32.0%)**, G = 8 (MiniCPM5) **4.81 -> 2.66 (-44.7%)**. End to end on minicpm5-1b: **+5.32% prefill, +0.95% decode, +2.02% of score**, 10/10 rounds on prefill | **kept** |
+| h4b2d | Drop the pragma at head_dim 64 too, so there is one rule instead of two | **no, and this is probably why h4b read the way it did.** scores **6.66 -> 7.67 ms, +15%**. The pragma stays at 64 and is absent at 128 and 256; the rule is not "literals want unrolling", it is "gcc will not fully unroll eight iterations unasked and will not be told what to do with thirty-two" | reverted |
+| h4b2e | The **22 KB -> 123 KB** growth makes this the LTO-unit growth c2 prices at 4% of prefill | **did not reproduce.** `pn_k_attn_scores_n` 25,820 -> **35,264** bytes, whole binary 341,097 -> **353,189 (+3.5%)** — for head_dim 128 *and* 256 at *every* group size, i.e. more specialisation than h4b described, at a fifth of the cost. And `nm -S` finds no `pn_k_attn_scores`, `pn_k_attn_accum`, `pn_k_gemm_i8`, `dotx*`, `axpyx*`, `scores_wide` or `accum_wide` in either build, so nothing lost its inlining | **kept** |
+| h4b2f | Then reproduce h4b's build directly: `cand` with `PN_UNROLL8` restored at 256 (`p8`), which should show the spill and the 123 KB | **could not reproduce it.** `p8` has *byte-identical text size* to `cand` (353,189, `scores_n` 35,264) and is indistinguishable in time at every geometry (G=4 hd256 8.96 vs 8.96; G=8 hd256 1.21-1.22 vs 1.21-1.22; G=8 hd128 2.65-2.66 vs 2.65-2.66). At this loop shape gcc already picks what the pragma asks for and ignores it. **Whatever produced +20% and 123 KB is not any of the six builds here, and h4b's two negatives should be treated as not reproduced rather than as facts about the literal** | — |
+| h4b2g | The head_dim-64 control must not regress | **it does not.** The one place it moves is the scores microbench, 6.66 -> 6.76 ms (+1.5%), on a path where **not one instruction changed** — head_dim 64 returns from its own branch before anything added here. The same build measures granite's whole attention token *faster* (14.36/14.39/14.37 against 14.52/14.49/14.47 ms), so the two timers disagree in sign on a 0.1 ms effect. End to end on granite-4.2-3b, ten rounds: prefill -0.39% and decode +0.07%, 5/10 and 3/10 rounds, against spreads of 7.7% and 1.4%. **No change** | **kept** |
+
+## What the kernel change is worth, measured where it happens
+
+`tests/attnbench`, one decode token's attention, single threaded,
+`PN_AB_KSOFT=1`, **scores** in core-ms as medians of nine, three windows.
+Only `pn_k_attn_scores_n` is touched; softmax and accumulate are unchanged in
+every row and are not reprinted.
+
+| geometry | files with it | before | after | |
+|---|---|---|---|---|
+| G=4, hd 256, n=512 | **spark-4b**, qwen3.5-4b/9b | 12.63 / 12.64 / 12.64 | **8.96 / 8.96 / 8.97** | **-29.1%** |
+| G=2, hd 256, n=544 | qwen3.5-0.8b/2b, spark-1.7b *at decode* | 2.45 / 2.45 | **2.13 / 2.14** | **-13.1%** |
+| G=8, hd 256, n=544 | none — synthetic | 2.27 / 2.28 / 2.27 | **1.21 / 1.21 / 1.22** | **-46.7%** |
+| G=4, hd 128, n=544 | granite-4.0-1b, smollm3-3b, granite-4.2-8b | 7.45 / 7.44 / 7.45 | **5.07 / 5.07 / 5.08** | **-32.0%** |
+| G=8, hd 128, n=544 | **minicpm5-1b**, minicpm5-2b | 4.80 / 4.80 / 4.83 | **2.66 / 2.65 / 2.65** | **-44.7%** |
+| G=5, hd 64, n=544 | granite-4.2-3b — **the control** | 6.66 / 6.66 / 6.66 | 6.75 / 6.76 / 6.76 | +1.5% |
+
+The last row is layout, not code — see h4b2g. Whole attention token, same
+instrument: spark geometry **22.65 -> 19.72 ms (-12.9%)**, minicpm geometry
+**7.62 -> 5.89 ms (-22.7%)**, granite geometry 14.49 -> 14.38 ms.
+
+## A correction to the record: nothing in the fleet is G = 8 at head_dim 256
+
+The handover for this section said the +20% G = 8 case "is Qwen3.5's attention
+geometry", which would have made keying on head_dim alone a regression for a
+shipping model. It is not. `n_heads / n_kv_heads` from `pinfer info` over
+every converted file:
+
+| head_dim | files | n_heads / n_kv | G |
+|---|---|---|---|
+| 256 | qwen3.5-0.8b, qwen3.5-2b, spark-1.7b | 8 / 2 | **4** |
+| 256 | qwen3.5-4b, qwen3.5-9b, **spark-4b** | 16 / 4 | **4** |
+| 128 | granite-4.0-1b, smollm3-3b | 16 / 4 | 4 |
+| 128 | granite-4.2-8b | 32 / 8 | 4 |
+| 128 | llama-3.2-3b | 24 / 8 | 3 |
+| 128 | minicpm5-1b, minicpm5-2b | 16 / 2 | **8** |
+
+**Every head_dim-256 file in the fleet is G = 4**, at all four Qwen3.5 sizes
+and both Spark sizes, so the "qwen-attn-shaped 6 x 2 kv, G = 8, hd 256" row
+in the section above is a geometry no model has. G = 8 at head_dim 256 was
+never a shipping risk. G = 8 at head_dim **128** is one, it is MiniCPM5, and
+it is a 45% win.
+
+One thing that *does* move G below `n_heads / n_kv_heads`, and that anything
+keyed on the metadata would get wrong: `attn_worker` splits the query heads
+when there are fewer (column, kv head) pairs than pool threads. At decode
+T = 1 on four threads a model with 2 kv heads gets `splits` = 2, so
+**qwen3.5-0.8b, qwen3.5-2b and spark-1.7b call the kernel with G = 2 at
+head_dim 256**, not the G = 4 their headers advertise. That is why the switch
+has to cover the small group sizes, and it is the row that is worth -13.1%.
+
+## Before and after
+
+`tests/climb.sh`'s measurement with the builds alternating in one window on
+the millisecond field, order reversed at round 6, ten rounds, cold round
+discarded. `pre` is `main` at 476a01d, i.e. **before** the attention rewrite.
+
+**spark-4b** — the assignment:
+
+| | prefill ms | decode ms | prefill tok/s | decode tok/s | score |
+|---|---|---|---|---|---|
+| before the rewrite (`pre`) | 17355.8 | 15062.7 | 29.500 | 4.2489 | 6.8971 |
+| `main` | 17030.8 | 15049.0 | 30.063 | 4.2528 | 6.9344 |
+| **+ h4b2** | **16854.2** | 15066.3 | **30.378** | 4.2479 | **6.9465** |
+
+| | prefill | decode | score |
+|---|---|---|---|
+| rewrite (`pre` -> `main`) | **-1.87% ms (+1.91% tok/s)**, 10/10 rounds | -0.09%, 5/10 — **nothing** | +0.54% |
+| h4b2 (`main` -> this) | **-1.04% ms (+1.05% tok/s)**, 10/10 rounds | +0.11%, 1/10 — **nothing** | **+0.17%** |
+| both (`pre` -> this) | **-2.89% ms (+2.98% tok/s)** | +0.02% — nothing | **+0.72%** |
+
+Prefill's ten runs do not overlap at any step: `pre` 17279.0-17504.1, `main`
+16952.1-17082.1, this 16788.3-16934.9 — the *slowest* run of each build is
+faster than the *fastest* run of the one before it. Decode's overlap
+completely (15011.7-15262.8 across all thirty runs, spreads 0.7-1.5%) and the
+honest claim for decode on this model is **zero**, for either change.
+
+**minicpm5-1b** — head_dim 128, G = 8, and the larger prize:
+
+| | prefill ms | decode ms | prefill tok/s | decode tok/s | score |
+|---|---|---|---|---|---|
+| `main` | 3522.8 | 3705.7 | 145.34 | 17.271 | 29.416 |
+| **+ h4b2** | **3344.8** | **3670.9** | **153.07** | **17.434** | **30.011** |
+| | **-5.05% ms (+5.32%)** | **-0.94% ms (+0.95%)** | | | **+2.02%** |
+
+10/10 rounds on prefill and 8/10 on decode, and every `main` run is slower
+than every candidate run on prefill (3442.4-4021.3 against 3324.0-3421.5).
+
+**granite-4.2-3b** — the control, which must not move:
+
+| | prefill ms | decode ms | prefill tok/s | decode tok/s | score |
+|---|---|---|---|---|---|
+| `main` | 14518.6 | 12278.5 | 35.265 | 5.2123 | 8.4064 |
+| + h4b2 | 14461.7 | 12287.0 | 35.404 | 5.2088 | 8.4104 |
+| | -0.39%, 5/10 | +0.07%, 3/10 | | | +0.05% |
+
+Both medians moved by far less than the spread (7.7% and 1.4%) and the rounds
+split evenly. **Granite did not move**, which is the right answer: its
+head_dim-64 path is untouched.
+
+## `-finline-limit=3000` is still load-bearing, for a reason c2 does not give
+
+The section above left this open: c2 attributed 4-6% of prefill to keeping
+the two per-position attention kernels inlined, and those kernels are no
+longer on the hot path. So the flag was re-measured, on **minicpm5-1b, the
+model c2 measured on**, same code both sides, in the same window as the rows
+above:
+
+| | prefill ms | decode ms | score |
+|---|---|---|---|
+| with `-finline-limit=3000` | 3344.8 | 3670.9 | **30.011** |
+| without | 3407.9 | 3788.8 | 29.171 |
+| removing it costs | **+1.89% ms (-1.85% tok/s)** | **+3.21% ms (-3.11% tok/s)** | **-2.80%** |
+
+**0/10 rounds on prefill and 0/10 on decode** favour the build without it.
+The flag keeps its place.
+
+What has changed is the *reason*, and it matters for whoever prices this
+next. `nm -S` on the build **without** the flag still finds no
+`pn_k_attn_scores`, `pn_k_attn_accum` and no `pn_k_gemm_i8` — the three
+symbols c2 and a2 watch. The kernels c2 named are inlined either way on
+gcc 12.2 with this tree; the 2.8% is somewhere else in the LTO unit, and it
+is now mostly **decode** (-3.11%) where c2's was prefill. So:
+
+- **the flag is worth keeping and the measurement above is the evidence**;
+- **`nm -S` on those three symbols is no longer a sufficient check for it.**
+  A build can pass a2's test and still be 2.8% down. Whatever it protects now
+  has not been identified, and finding it is a job of its own.
+
+## Quality
+
+Everything in this section is **bit-exact**. The literal changes only the
+trip count the compiler can see: for a given output element the same FMAs
+happen on the same operands in the same ascending order, and 128 and 256 are
+both multiples of the eight-lane step, so the scalar tail is empty on both
+sides.
+
+- `tests/kcheck` compares `pn_k_attn_scores_n` and `pn_k_attn_accum_n`
+  against the per-position pair and asserts **bit-equality**. This section
+  adds **fourteen** cases so that every body it creates is covered: head_dim
+  256 and 128 crossed with G = 1, 2, 3, 4, 5, 8 and 16, at position counts on
+  both sides of the accumulate's chunk (1, 63, 64, 65, 127, 128, 129, 130 and
+  512, Spark's sliding-window cap). **23 `attn_n` cases, 0 failures**, on
+  `neon-dp` against all three model files on the board.
+- `pinfer logits --ids <64 positions> --all` is **md5-identical** between the
+  before and after builds on **both** the int8 and the `PN_NO_I8` paths, on
+  **three** models covering both touched head dims and the untouched one:
+
+| model | head_dim | int8 | `PN_NO_I8` |
+|---|---|---|---|
+| spark-4b | 256 | `9065be4e74fa` both | `c37f652eed13` both |
+| minicpm5-1b | 128 | `2aeac2ee9034` both | `f10bc2786030` both |
+| granite-4.2-3b | 64 | `84fb3a21be22` both | `ae603612775d` both |
+
+No perplexity gate is needed and none was run: nothing here alters
+arithmetic. While in the file, the `t = TBD` the section above left in the
+`pn_k_exp4` comment was filled in with the value that section measured
+(t = 0.04).
+
+## What is left in attention, for whoever is next
+
+- **The accumulate has no head_dim literal and does not want one.** h4c
+  priced it at nothing at head_dim 64, and the reason — its inner loop is
+  over hundreds of positions, so the head_dim bookkeeping is already
+  amortised — gets *stronger* at 128 and 256, not weaker. It was not
+  re-measured here and it is the obvious thing to try next; the prediction
+  from h4c is that it is worth nothing, and that is a cheap prediction to
+  falsify.
+- **The scores kernel's two open ideas are now worth more**, because scores
+  is a larger share of a head_dim-256 token than of a head_dim-64 one:
+  zeroing the accumulators with the first chunk's `fmul` instead of the
+  `movi`s (bit-exact, maybe 5% of scores) and folding four accumulators
+  through a 4x4 transpose instead of four `vaddvq` (not bit-exact, maybe 8%).
+- **Spark's decode did not move for either change and is unlikely to.** Its
+  36.0 KB/token of KV over a 512-position window is a small enough share of a
+  2,722 MB weight read that the whole attention op could be free and decode
+  would barely notice; the measured decode here is 4.25 tok/s against the
+  4.79 tok/s the weights alone set, i.e. **89% of its ceiling**. Prefill is
+  where Spark's remaining attention money is.
+- **What `-finline-limit=3000` actually protects is unknown** and `nm -S` on
+  the three usual symbols no longer detects it. See the section above.

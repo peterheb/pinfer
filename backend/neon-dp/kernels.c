@@ -1199,10 +1199,9 @@ void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
  * literal that does that and not the unrolling: `#pragma GCC unroll` 2/4/8 on
  * the runtime loop reads 9.65 / 9.75 / 10.31 ms against 6.53 for the literal,
  * and so does a literal 64-lane block inside a runtime outer loop (11.17).
- * head_dim 128 and 256 have no case because at 256 the same treatment measured
- * -25% of scores at G = 4 and +20% at G = 8, where 32 unrolled chunks against
- * 16 accumulators spill; it is worth having for a model that is G <= 4 at
- * head_dim 256 and it is not worth 100 KB of text to have it unconditionally.
+ * head_dim 128 and 256 have cases of their own too, added a climb later and
+ * without the pragma; the comment on pn_k_attn_scores_n below is where the
+ * difference between the literal and the pragma is priced.
  * `vld1q_f32_x2` for the two halves of the query row is worse (attention 20.16
  * against 19.32 ms).
  *
@@ -1215,6 +1214,12 @@ void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
 #define PN_ACC_DB 16    /* head_dim slice held in registers: G*DB/4 accumulators */
 
 #define PN_UNROLL8 _Pragma("GCC unroll 8")
+
+/* PN_HD_LIT=0 builds the head_dim 128 and 256 cases out, which is what the
+ * before column of h4b2's table is. */
+#ifndef PN_HD_LIT
+#define PN_HD_LIT 1
+#endif
 
 #define PN_SCORES_N_BODY(G, HD, UNR)                                           \
     do {                                                                       \
@@ -1345,10 +1350,36 @@ static void accum_n_wide(float *o, uint32_t os, uint32_t G, const float *w,
     default: break;                                                            \
     }
 
+/* h4 again for the other two head dims in the fleet. The literal trip count
+ * is the whole effect at 128 and 256 and no pragma goes with it, which is the
+ * opposite of the head_dim-64 case above, where `GCC unroll 8` is
+ * load-bearing: dropping it there costs scores 6.66 -> 7.67 ms. At 64 the
+ * pragma asks for a full unroll of an eight-iteration loop and gcc will not
+ * choose one on its own; at 256 the loop is 32 iterations, gcc already picks
+ * what the pragma would ask for, and adding it changes neither the text size
+ * nor the time by anything measurable.
+ *
+ *   scores, one decode token, single threaded, medians of nine x 3 runs
+ *   G=4 hd 256 (Spark, Qwen3.5)   12.64 -> 8.96 ms   -29.1%
+ *   G=8 hd 256                     2.27 -> 1.21       -46.7%
+ *   G=4 hd 128 (SmolLM3, Llama)    7.45 -> 5.07       -32.0%
+ *   G=8 hd 128 (MiniCPM5)          4.81 -> 2.66       -44.7%
+ *
+ * Every group size gets a case because the widest one is the biggest winner,
+ * so there is nothing to key on but head_dim. Cost: `pn_k_attn_scores_n`
+ * 25,820 -> 35,264 bytes of text and the whole binary 341,097 -> 353,189
+ * (+3.5%), which does not cost any other kernel its inlining - `nm -S` still
+ * finds no `pn_k_attn_scores`, `pn_k_attn_accum` or `pn_k_gemm_i8`. The
+ * +20%-at-G=8 and 123 KB this was recorded as costing did not reproduce; see
+ * CLIMB.md h4b2. */
 void pn_k_attn_scores_n(float *out, uint32_t os, const float *q, uint32_t qs,
                         uint32_t G, const uint16_t *k, uint32_t ks,
                         uint32_t n, uint32_t hd, float scale, float *rowmax) {
-    if (hd == 64) { PN_SCORES_N_SW(64, PN_UNROLL8) }
+    if (hd == 64)  { PN_SCORES_N_SW(64, PN_UNROLL8) }
+#if PN_HD_LIT
+    if (hd == 128) { PN_SCORES_N_SW(128, ) }
+    if (hd == 256) { PN_SCORES_N_SW(256, ) }
+#endif
     PN_SCORES_N_SW(hd, )
     scores_n_wide(out, os, q, qs, G, k, ks, n, hd, scale, rowmax);
 }
@@ -1383,7 +1414,8 @@ void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
  * This is the one place in this file whose answer differs from the scalar
  * path: max relative error against expf over [-87, 0] is 1.2e-7 (tests/kcheck
  * prints it), and the sum is folded in float rather than double. Gated on
- * perplexity rather than on bit-exactness: t = TBD.
+ * perplexity rather than on bit-exactness: `pinfer ppl --dump-nll` over 8192
+ * positions and `pinfer-tools nllcmp` give a paired t of 0.04.
  */
 static inline float32x4_t pn_k_exp4(float32x4_t x) {
     x = vmaxq_f32(x, vdupq_n_f32(-87.0f));
