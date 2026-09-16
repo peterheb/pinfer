@@ -2154,3 +2154,308 @@ it was the thing most likely to break, and it passed there too.
 - Everything the abandoned section listed as Q6-Q8 (`PN_GEMV_THREADS` at 4B
   sizes, `PN_PROF` to localise F, fusing `w_gate` and `w_up` into one
   dispatch) is still untried, and F is still the 11% of the step it was.
+
+---
+
+# The night's five climbs, end to end; and the activation quantiser — 2026-09-16
+
+Board: syl-demo, Raspberry Pi 5, 4 GB, 4x Cortex-A76 @ 2.4 GHz, 16 KB pages,
+gcc 14.2, `performance` governor, desktop session stopped. Two jobs: measure
+what the five climbs above are worth **together**, and climb the one region
+that had never been climbed.
+
+Health, every batch: `throttled=0x0` at every reading, start to finish. Idle
+47.7 C; 51-58 C at the start of each window; **peak 70.3 C**, in the one
+window that was voided for swapping (below) and where the board was working
+much harder than the kernel asked. Every other batch peaked 64-67.5 C.
+`scaling_cur_freq` 2400000 on all 28 readings.
+
+## Job 1: what the five climbs bought, measured once
+
+`ae2003e` (the session's start) against `main` at `cf9c342`, both trees built
+on the board, alternating in one window, milliseconds (hazard 6), first run
+discarded, order reversed at the half. Six pairs per model, each model warmed
+and residency-checked in its own window.
+
+What is in the difference: a G=5 attention case; attention rewritten
+run-at-a-time with a NEON `expf` softmax; one redundant accumulator removed
+from the prefill panel; one redundant fp16→fp32 convert hoisted out of the
+panel's block loop.
+
+| model | file | prefill ms | | decode ms | |
+|---|---|---|---|---|---|
+| lfm2.5-1.2b | 792 MB | 5354.5 → **4943.6** | **+7.67%** | 4362.9 → 4373.9 | −0.25% |
+| qwen3.5-2b | 1411 MB | 7425.9 → **6984.5** | **+5.94%** | 8171.4 → 8218.0 | −0.57% |
+| granite-4.2-3b | 2403 MB | 16611.7 → **14654.6** | **+11.78%** | 12823.9 → 12679.5 | +1.13% |
+| spark-4b | 2726 MB | 18989.5 → **17547.8** | **+7.59%** | 15243.8 → 15271.3 | −0.18% |
+
+Medians. The paired statistics, which are the honest form:
+
+| model | prefill mean pair Δ | se | t | wins | decode mean pair Δ | t | wins |
+|---|---|---|---|---|---|---|---|
+| lfm2.5-1.2b | **+7.75%** | 0.77 | +10.1 | **6/6** | −0.46% | −1.3 | 2/6 |
+| qwen3.5-2b | **+6.66%** | 0.92 | +7.3 | **6/6** | −0.57% | **−4.9** | 0/6 |
+| granite-4.2-3b | **+10.63%** | 1.13 | +9.4 | **6/6** | **+1.23%** | +4.8 | **6/6** |
+| spark-4b | **+7.91%** | 0.38 | **+21.1** | **6/6** | −0.10% | −0.3 | 3/6 |
+
+And the objective:
+
+| model | prefill tok/s | decode tok/s | score | |
+|---|---|---|---|---|
+| lfm2.5-1.2b | 95.6 → **103.6** | 14.67 → 14.63 | 23.44 → **23.87** | **+1.82%** |
+| qwen3.5-2b | 68.9 → **73.3** | 7.83 → 7.79 | 13.49 → **13.64** | **+1.11%** |
+| granite-4.2-3b | 30.8 → **34.9** | 4.99 → **5.05** | 7.87 → **8.19** | **+4.06%** |
+| spark-4b | 27.0 → **29.2** | 4.20 → 4.19 | 6.68 → **6.81** | **+1.86%** |
+
+**Prefill is 6-12% faster on every model tested, 24 pairs out of 24.** Decode
+moved only on Granite (+1.23%, t = 4.8, 6/6), which is the model the attention
+rewrite was measured on and the only one here with full attention over 40
+heads; on the other three it is flat, and on qwen3.5-2b it is **0.57% slower**
+with t = −4.85 and 0/6 — small, real, and the one thing in the night that went
+the wrong way. Qwen3.5 is the hybrid recurrence, so it has the least attention
+per token of the four and pays the rewrite's fixed cost without the win.
+
+Cumulative score: **+1.1% to +4.1%**, and it is prefill that carries it.
+
+### Quality: the softmax `expf` did not move anything
+
+Four of the five changes are bit-exact; the NEON `expf` in the softmax is 1
+ulp and every model's attention runs it, so there is no model for which a
+byte-comparison is the right test. Instead, on `lfm2.5-1.2b`:
+
+- **The argmax is unchanged at all 70 positions** of `pinfer logits --ids <70
+  ids> --all --top 1`, on the int8 path *and* on `PN_NO_I8=1` — same md5 of
+  the top-1 column in all four runs.
+- **Paired ppl over 8192 positions**, `--dump-nll` + `nllcmp`: 3.4844 against
+  3.4848 nats (ppl 32.6018 / 32.6158), difference **+0.0004 nats**, paired
+  standard error 0.0005, **t = 0.80, indistinguishable**. The attention
+  section gated the same kernel at t = 0.04 on Granite; this is the whole
+  session's arithmetic measured at once and it is still inside the noise.
+
+## Job 2: `pn_k_quantize_row_i8`, the last unclimbed region
+
+### Pricing it first, because the old number is stale and wrong twice over
+
+The "core" section above measured the activation quantiser at **4.2% of
+prefill** on MiniCPM5 1B with temporary timers. That was before LTO, the panel
+rewrite and the attention rewrite, so the expectation going in was that the
+*share* had grown. It has not; it has shrunk, and the old number was measured
+on a model this board no longer benches.
+
+A temporary timer around the quantise call in `pn_matmul` (throwaway build,
+never committed), over **one 512-token prefill and nothing else**. This last
+part matters: `pinfer bench` also runs a prompt-lookup phase whose chunks go
+through the same code, and timing inside `bench` charges the quantiser with
+1153 calls where a prefill makes 512. `pinfer logits --ids <512 ids>` is one
+prefill, one lm_head and nothing more.
+
+| model | prefill wall | quantiser | share | calls |
+|---|---|---|---|---|
+| lfm2.5-1.2b | 4.89 s | 110.1 ms | **2.25%** | 512 |
+| granite-4.2-3b | 14.44 s | 304.0 ms | **2.11%** | 1280 |
+| spark-4b | 17.57 s | 350.1 ms | **1.99%** | 1152 |
+
+Three reps each, spread under 1%. **So the whole region is 2.0-2.3% of
+prefill, i.e. 0.50-0.56% of score if it were deleted outright**, and the
+quantiser is *smaller* on bigger models, because its work is O(T·cols) against
+the row loop's O(rows·cols·T) and big models have more rows. lfm2.5-1.2b is
+the best case in the models on this board and it is 2.25%.
+
+That is the answer to the question this section was sent to ask, and
+everything below is the third of it that was reachable.
+
+### How much of prefill is even serial: 4%
+
+`/usr/bin/time` on the same prefill-only run, four cores:
+
+| build | %CPU of 400 |
+|---|---|
+| main | **383-390%** |
+| with the quantiser on the pool | **388-396%** |
+
+**Prefill already runs at 96% of four cores.** There is about 0.8 s of
+idle-core time in a 17.6 s prefill and the quantiser is most of it. Any future
+hypothesis of the form "there is serial work left in prefill" is bounded by
+that 4% before it is written, and this is one cheap number.
+
+### Hypotheses tried
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| q1 | **The quantiser is the last serial block in prefill.** `pn_matmul` quantises the chunk's T activation rows in a bare loop on the calling thread while three cores wait; rmsnorm, rope, the KV store, swiglu and the conv all went onto `pn_parallel_for` long ago for exactly this reason, and the quantiser was missed because its cost is charged to the matmul it precedes rather than to a step of its own. Rows are independent and write disjoint memory | **yes, and it is this section's only win.** The timer, three reps: lfm2.5-1.2b **110.1 → 77.5 ms**, granite-4.2-3b **304.0 → 194.3 ms**, spark-4b **350.1 → 268.4 ms** — a third of the region, not the three quarters four cores would suggest, because 512-1280 dispatches per prefill is 512-1280 extra barriers and the rows are short. %CPU 386 → 394. End to end: **prefill +0.58% (lfm, t = 1.4), +1.05% (granite, t = 2.3), +0.63% (spark)**, pooled over lfm and granite **+0.82%, se 0.30, t = 2.68, 8/12**; decode untouched, because T = 1 falls through `pn_parallel_for`'s `n < 2` guard. **Byte-identical logits** on spark-4b, granite-4.2-3b and lfm2.5-1.2b, int8 and `PN_NO_I8` | **kept** |
+| q2 | **The two scalar `FDIV`s per block are on the critical path.** A block is eight loads → an abs/max tree → `FMAXV` (~6 cycles) → `amax/127` → `1/dd` → the first `FCVTAS`; `isabench` prices the cheap ops at 2/cycle and `FCVTAS` at one per two, so the block's issue cost is ~30 cycles and its dependency chain ~50. Blocks are independent, so lift the body into a `static inline` and call it twice per iteration: two chains interleave and each one's divide latency hides under the other's converts. Bit-exact by construction | **no. gcc was already doing it.** spark-4b **270.1 → 269.1 ms**, lfm2.5-1.2b 71.3 → 70.1 ms — 0.4% and 1.7%, both inside the timer's own spread, on an instrument that separates 110 from 77.5 without difficulty. The premise was not tested before it was written and it was wrong: at `-O3` with the body inlined the scheduler already has the next block's loads in flight. **The quantiser is not latency-bound** | reverted |
+| q3 | **Transpose the activation scales to `[block][column]`** (the panel section's h5, the "largest remaining identified item" at +2.9% of the block and about +0.2% of score) | **not taken, and its price has fallen.** h5's +2.9% comes from `isabench`'s synthetic block, and this section measures the transfer from that instrument to the engine at **0.33** (below). +2.9% of the block is therefore about +1.0% of the engine's gemm, +0.85% of prefill, **+0.21% of score at the block and +0.07% in the engine** — against changing `pn_act8`'s layout under `pn_k_act_deinterleave`, the decode kernel, the small-T kernel, `kcheck` and `gemvbench`, or adding a scratch transpose and a `T` argument to `pn_k_scratch_bytes`. **It is no longer the largest remaining item and it does not pay for its blast radius** | not written |
+| q4 | Cheapen `dd = amax/127` and `id = 1/dd` (two unpipelined scalar divides per 32 values) by multiplying by `1/127.0f` and by a Newton-refined reciprocal | **not attempted, on purpose.** `backend/ref` defines those two expressions and `kcheck` holds every backend to the same integers, so this is not a NEON change — it is a change to what "correct" means, in all four backends, for every matmul in the engine, to buy part of a region worth 0.5% of score. q2 having shown the quantiser is not latency-bound removes the reason to want it | not tried |
+
+### The quantiser, now that it is priced
+
+- **2.0-2.3% of prefill**, 0.5% of score if deleted outright. The "core"
+  section's 4.2% was a different model on a much slower engine; the share went
+  *down* as prefill got faster, because prefill's other work got faster than
+  the quantiser did and the quantiser was never the point.
+- **q1 takes a third of it** and is bit-exact. What stops it taking three
+  quarters is barrier count, not scaling: a prefill makes 512-1280 separate
+  quantise calls, and at ~0.3 ms of work each a pool dispatch is a real
+  fraction. Removing that needs the quantise folded into `mm_worker` behind a
+  mid-job barrier the pool does not have — worth about +0.3% of score, and it
+  is the only thing left in this region above noise.
+- **The arithmetic is not the problem** (q2), and the layout item is the
+  panel's, not the quantiser's (q3), and it has got smaller.
+- So: **the region is closed.** It was 2% of prefill and there was a third of
+  that in it.
+
+## The probe and the engine: not the page cache, and it is inside the kernel
+
+The panel section ended on an unresolved disagreement — `gemvbench` said the
+FCVTL hoist was worth +4.8% of a kernel `perf` attributes 87% of prefill to,
+and prefill moved 1.23% — and offered page-cache pressure as the reading,
+with the previous section's 0.71 on the same file standing against it. This
+section can settle it, because it has an instrument that section did not.
+
+**Step 1: `membw` is not a residency check, so the page-cache evidence was
+never measured.** `tests/resident` (committed with this section) is mmap +
+mincore, touches nothing and warms nothing. Three `cat` passes over
+`granite-4.2-3b` on this board left it **51.1% resident** while `tests/membw`
+on the same file read **13.75 / 13.29 GB/s** — this board's documented
+"resident" signature, to 0.7%. Two discarded bench runs took it to 96.1%. The
+batch taken before that had a 24% prefill spread; the batch after had 0.67%.
+Every residency claim in the sections above rests on `membw` and none of them
+is evidence.
+
+**Step 2: with residency actually verified, the ratio does not move.**
+`spark-4b`, page cache dropped and swap cycled first, file **100.00%
+resident** before and after, swap **0**, `membw` 13.85 / 13.39:
+
+| | probe (`gemvbench` T=64, whole file, 4 reps each order) | engine prefill, 6 pairs |
+|---|---|---|
+| `285a73e` (hoist out) | 1992.6 ms / **131.9 GMAC/s** | 17745.2 ms |
+| `cf9c342` (hoist in) | 1908.1 ms / **137.9 GMAC/s** | 17477.8 ms |
+| | **+4.55%** | **−1.51%**, mean pair −1.30%, **6/6**, spreads 1.0% / 1.1% |
+
+**ratio 0.33**, against the panel section's 0.26 in a window it suspected of
+cache pressure. Residency was not the mechanism. The hypothesis is refuted,
+not merely unsupported.
+
+**Step 3: it is not `perf`'s attribution and it is not prefill's other 14%.**
+A temporary timer around `pn_pool_run_n(mm_worker, ...)` in `pn_matmul`, on
+spark-4b, 512-token prefill:
+
+| | ms | share of prefill |
+|---|---|---|
+| matmul dispatch | 15181 / 2305 calls | **85.9%** |
+| activation quantiser | 350 / 1153 calls | 2.0% |
+| lora hook | 0.2 | 0.001% |
+| everything else (attention, norms, rope, elementwise, load) | 2149 | 12.2% |
+
+`perf`'s 86-88% was right. And putting that same timer in **both** panel
+builds takes prefill's other 14% out of the question entirely — four
+alternating pairs, spread under 0.7%:
+
+| | matmul-dispatch ms | |
+|---|---|---|
+| `285a73e` | 15319.6 | median of 4 |
+| `cf9c342` | **15089.5** | |
+| | **−1.50%**, 4/4 | against the probe's +4.55% |
+
+**The same ratio, 0.33, on the gemm alone.** So the disagreement is not in
+prefill's composition, not in the profiler and not in the page cache: it is
+between two measurements of `pn_k_gemm_i8` itself.
+
+**Step 4: where it is.** Eight `gemvbench` passes against one prefill's
+dispatch time, same weights, same T, same row split:
+
+| build | 8 x probe pass | engine gemm | probe's deficit |
+|---|---|---|---|
+| `285a73e` | 15941 ms | 15319.6 ms | **−3.9%** |
+| `cf9c342` | 15265 ms | 15089.5 ms | **−1.2%** |
+
+`gemvbench` runs the *older* kernel 3.9% slower than the engine does and the
+newer one 1.2% slower. Whatever constant offset there is between "eight probe
+passes" and "one prefill's matmuls" is common to both rows, so the **2.7
+points of difference is real, and 2.7 is the whole of the missing 3.05.** The
+probe does not measure the engine's win badly; it measures the *baseline*
+badly, and by a build-dependent amount.
+
+I did not isolate why. The candidates left are the things `gemvbench` does
+that the engine does not — `pthread_create` per rep instead of a persistent
+pool, and 253 matrices back to back with nothing between them where the engine
+puts attention, norms and the quantiser between every pair and arrives at each
+panel with colder caches. Both would plausibly hurt a kernel with two `FCVTL`
+in its block more than one with none.
+
+### The rule, which is sharper than the warning it replaces
+
+> `tests/gemvbench` in panel mode tells you **whether** an instruction stream
+> got faster and in **which direction**. It does not tell you by how much, and
+> its error is build-dependent, so its *ratios* do not transfer either. On
+> this board it overstated a panel win by three times, on a fully resident
+> file, twice, with different baselines.
+>
+> Take the size of a panel win from the engine's own clock. **A temporary
+> timer around `pn_pool_run_n(mm_worker, ...)` in `pn_matmul` separates the
+> two panel builds at 1.50% with a 0.7% spread in eight runs**, where
+> `pinfer bench` needed six pairs to see 1.30% and `climb.sh`'s one-decimal
+> tok/s cannot see it at all. It is three lines, it is thrown away
+> afterwards, and it is now the right instrument for anything inside
+> `pn_k_gemm_i8`.
+
+## Two more board hazards
+
+**Hazard 8: `tests/membw` on the model file is not a residency check.** It
+reads 13.75 / 13.29 GB/s — indistinguishable from this board's resident
+signature — on a file the kernel is holding 51% of. Use `tests/resident`
+before a window and again after it, and want 99%+. Three `cat` passes are not
+enough on a 2.4 GB file; two discarded bench runs are what actually got it
+there.
+
+**Hazard 9: on a 4 GB board, hazard 7 is not only the page cache.** A
+`spark-4b` window read prefill **24.6 / 23.9 / 24.4 s** against the same
+build's 17.5 s in a clean window, with the model file **99.96% resident**,
+`free` showing 3.4 GB of cache and `membw` reading 13.40 GB/s. What had moved
+was **swap**: `pswpout` climbing and 190 MB of the engine's own anonymous
+pages — KV, scratch, the 33 MB `logits_all` — paged out, faulting back every
+run. Nothing in the page-cache instruments sees it. Before a 2.4 GB+ window:
+
+    sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
+    sudo swapoff -a && sudo swapon -a
+
+and check `free` for `Swap used 0` afterwards as well as before. The window
+taken that way had a **0.48% prefill spread**; the one before it had 45.8%.
+This is why two of Job 1's four windows had to be re-taken.
+
+## No regression
+
+- `tests/kcheck` passes on the board against `spark-4b`, `granite-4.2-3b` and
+  `lfm2.5-1.2b`, and on `ref` and `avx2` on the dev host. q1 changes no
+  kernel, only who calls it, so no new case was needed and none would have
+  caught anything.
+- **Byte-identical logits.** `pinfer logits --ids <70 ids> --all` gives the
+  same md5 before and after on **spark-4b, granite-4.2-3b and lfm2.5-1.2b**,
+  on the int8 path and on `PN_NO_I8`. Quantising row *t* does not read or
+  write anything row *t'* touches, so this is the proof rather than the
+  assertion; no ppl gate applies and none was run for q1.
+- `nm -S ./pinfer` still finds no `pn_k_gemm_i8`, so LTO and
+  `-finline-limit=3000` still take. `mm_worker` is unchanged at 0x19a0 bytes
+  and `.text` is the same 350283 either way: the loop moved into `quant_rows`,
+  which the pool takes the address of, rather than growing anything.
+- Decode is untouched by construction and measured so: −0.22% (lfm, t = −0.8),
+  +0.76% (granite, t = +1.3), both spanning zero.
+
+## What I believe and could not prove
+
+- That `gemvbench`'s build-dependent deficit is cache state between matrices
+  rather than its threading. Step 4 localises the disagreement to within
+  `pn_k_gemm_i8` and shows the deficit is 2.7 points larger on the build with
+  the two `FCVTL`s, which is the shape a cold-cache explanation predicts —
+  but "colder caches hurt a convert-heavy block more" is an inference, not a
+  measurement. A `gemvbench` that interleaved a fake attention read between
+  matrices would settle it in one run.
+- That folding the quantise into `mm_worker` behind a mid-job barrier is worth
+  the remaining two thirds of q1's region, ~+0.3% of score. The arithmetic is
+  512-1280 pool dispatches replaced by 512-1280 spin barriers among threads
+  already awake; the trap is that `mm_worker` returns early when a thread's
+  row range is empty, so the barrier has to sit above that return or it
+  deadlocks. Not attempted tonight.
+- That qwen3.5-2b's −0.57% decode (t = −4.85, 0/6) is the attention rewrite's
+  fixed cost on a model with almost no attention to amortise it over. It is
+  the only regression in the night and it was not chased.
