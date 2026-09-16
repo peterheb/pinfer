@@ -30,6 +30,25 @@
  *      dot  = wd*xd*SDOT(wq,xq) + wm*(xd*sum(xq))
  * so the caller hands over the activation scale and the dequantised block sum
  * alongside the int8 quants, and no weight is ever widened to float.
+ *
+ * On inline asm in here. This backend targets a handful of known cores, so the
+ * usual reason to leave codegen alone - portability across machines nobody can
+ * enumerate - mostly does not apply, and an asm block is a reasonable tool when
+ * it pulls its weight. What it has to clear is `tests/isabench`: price the
+ * block against what the compiler actually emits, same instruction count, no
+ * loop and no memory system, and keep it only if the asm wins there. That is
+ * how PN_PANEL_SDOT4 below got in - 17.17 against 15.43 MAC/cycle for the same
+ * eighty instructions in a different order, which no source spelling and no
+ * optimisation flag could reach.
+ *
+ * The bill, all of it paid to get that one block right: every target compiler
+ * has to be benched, because they disagree - gcc 12.4 and 13.3 are 1.8-2.2% of
+ * prefill SLOWER with that asm and clang 19.1 is 3.3% slower, which is why it
+ * is gated. Reading the disassembly is not a substitute for running it; clang's
+ * listing predicted the opposite sign. A block also freezes a schedule against
+ * future cores and future compilers, and register allocation around it stays
+ * the compiler's, so a block can win inside and lose at its boundary. Check
+ * that the output is bit-identical rather than assuming it.
  */
 #if !defined(__aarch64__) || !defined(__ARM_FEATURE_DOTPROD)
 #error "backend neon-dp needs aarch64 with the dot-product extension: build with -mcpu=cortex-a76 or -march=armv8.2-a+fp16+dotprod"
