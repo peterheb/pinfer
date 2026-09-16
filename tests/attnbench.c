@@ -30,6 +30,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+
+#if !defined(__aarch64__)
+#error "tests/attnbench times the NEON attention kernels: build it on the board"
+#endif
 #include <arm_neon.h>
 
 static uint32_t L = 40, NKV = 8, GRP = 5, HD = 64, NPOS = 544, CAP = 608;

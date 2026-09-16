@@ -27,6 +27,10 @@
  * is what one core issues.
  */
 #define _GNU_SOURCE
+#if !defined(__aarch64__)
+#error "tests/isabench is A76 inline asm: build it on the board"
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
