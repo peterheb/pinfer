@@ -474,6 +474,45 @@ template is the eleventh, one of the two here that write today's date into
 the prompt (Llama 3.2 is the other) and the only one that never closes its
 system turn.
 
+**K2-Horizon-3.7B** (IFM, Apache-2.0) advertises a "mixture of value
+attention", and in this size it is switched off: `K2HorizonMoVAAttention` is
+instantiated only for a layer that is both outside `mlp_only_layers` and has
+`mova_num_experts > 0`, and this checkpoint lists all 36 layers and sets both
+expert counts to 0. Every layer is therefore plain GQA — 32 query heads over 8
+key/value heads at head_dim 128, `attention_bias` false, no q/k norm, no
+attention gate — with a SwiGLU MLP. That is arch/llama.c's block exactly, and
+the converter refuses a sibling that turns any of those switches back on
+rather than writing a file that would load and answer confidently with the
+wrong layer body.
+
+What is new is the **norm**. `K2HorizonRMSNorm` reshapes the row into
+`layernorm_num_groups` chunks, takes the mean square of each chunk on its own,
+and scales it by its own reciprocal square root; the weight stays full width
+and is applied after the chunks are put back together. So `pn_rmsnorm_g` takes
+a group count, `pn_rmsnorm` is that function with `groups = 1`, and the three
+hidden-width norms — the two in each layer and the final one — pass the file's
+`norm_groups`. A per-head q/k norm never does: that row is already one group
+per head. A file that does not record the param reads as 1 and is computed bit
+for bit as it was before, which was checked rather than assumed: `pinfer
+logits --all --json`, `ppl` and greedy generation are byte-identical across
+SmolLM2-135M, LFM2.5-230M and Qwen3.5-0.8B, on the int8 path and on
+`PN_NO_I8`. Ignoring the grouping is not a rounding error — forcing the
+reference to `norm_groups = 1` moves the same logits by up to 16.4 and changes
+the argmax at 4 of 14 positions.
+
+Its tokenizer needed a **sixth pre-tokenizer flavour**. The alternation is
+LFM2's, digit rule and symbol class included, but the word branch is
+`(?:\p{L}|\p{M}|\u200C|\u200D)+` and there is an NFC normalizer — so
+combining marks join their letter the way Qwen3.5's do while still being able
+to open a symbol run the way LFM2's do. Classified as LFM2 it would have been
+right on everything the project routinely reads and wrong on text carrying
+marks or a zero-width joiner. `tokcheck` is 0 mismatches over 20,442 strings.
+Its chat template is the twelfth: ChatML's shape spelled `<|ifm|im_start|>`,
+no newline between turns, and a generation prompt that always opens a
+reasoning block, whose marker is one of three that `reasoning_effort` picks
+between. `template-check` is 0 mismatches over 9 cases, and over 12 with the
+effort cases added.
+
 ## The quantization decision
 
 **Repack, do not requantize.** When a model's authors publish a quantized

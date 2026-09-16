@@ -591,7 +591,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
      * content, and what a think_budget needs; /v1/completions has no template
      * and so no block. */
     pn_think_spec th;
-    if (chat_mode && pn_chat_think_spec(m->chat_id, r.thinking, &th))
+    if (chat_mode && pn_chat_think_spec(m->chat_id, r.thinking, r.effort, &th))
         pn_gen_set_think(g, &th, r.think_budget);
     if (r.json_mode) {
         if (!sv->jm) {

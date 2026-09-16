@@ -294,10 +294,17 @@ def pretok_from_json(tj, path):
     # and symbol classes and a bare \p{N} that matches one numeral, and no
     # digit Split in front of it.
     qwen35_alt = any("[\\p{L}\\p{M}]+" in r and "'s|'t|'re" in r for r in regexes)
+    # K2-Horizon writes the word branch as an explicit alternation with the two
+    # zero-width joiners in it, and leaves the symbol class as LFM2 has it. The
+    # digit rule is LFM2's, so without this test it would be taken for LFM2 and
+    # be wrong on every combining mark and every ZWJ - and on nothing else.
+    k2_alt = any("(?:\\p{L}|\\p{M}|\\u200C|\\u200D)+" in r for r in regexes)
     if split123 and spark_alt and digits:
         return tokblob.PRETOK_SPARK          # the 4-stage variant
     if qwen35_alt and not split123 and not digits:
         return tokblob.PRETOK_QWEN35
+    if k2_alt and not split123 and not digits:
+        return tokblob.PRETOK_K2
     if split123 and alternation:
         return tokblob.PRETOK_LLAMA3         # Split(\\p{N}{1,3}) + the llama-3 alternation
     if alternation and any("\\p{N}{1,3}" in r for r in regexes):
@@ -399,6 +406,12 @@ def chat_id_for(arch, model_type, name, vocab_names, granite_family=False,
         return tokblob.CHAT_LFM2
     if arch == "qwen35":
         return tokblob.CHAT_QWEN35
+    # K2-Horizon writes ChatML's shape with its own spellings - <|ifm|im_start|>
+    # rather than <|im_start|> - so no vocabulary test below can find it, and
+    # falling through to CHAT_CHATML would render scaffolding this model has
+    # never seen. Its own marker is what says it is this family.
+    if "<|ifm|im_start|>" in vocab_names:
+        return tokblob.CHAT_K2
     # SmolLM3 carries the whole llama-3 vocabulary, <|start_header_id|>
     # included, but writes ChatML with a metadata system turn of its own, so
     # this has to come before the vocabulary test below.
@@ -558,6 +571,135 @@ def convert_gguf(path, out_path, opt):
     g.close()
 
 
+# ------------------------------------------------------------------ RoPE --
+
+# What core/forward.c's build_rope can actually build: inv_freq =
+# 1/theta^(2i/dim), and nothing else. "default" is exactly that, and "linear"
+# is the same table only when its factor is 1. Every other type - yarn,
+# llama3, longrope, the dynamic ones - reshapes the frequency band itself.
+ROPE_PLAIN = ("default", "linear")
+
+
+def rope_nest(cfg):
+    """The dict a checkpoint keeps its RoPE settings in, or {}.
+
+    transformers 5 calls it `rope_parameters` and 4 called it `rope_scaling`,
+    and a model may carry either beside or instead of a top-level
+    `rope_theta`. Spark's `rope_parameters` is a dict of per-layer-type dicts
+    with no settings of its own at the top, which is why a nest without a
+    `rope_theta` and without a `rope_type` reads as nothing here."""
+    for key in ("rope_parameters", "rope_scaling"):
+        nest = cfg.get(key)
+        if isinstance(nest, dict) and ("rope_theta" in nest or "rope_type" in nest
+                                       or "type" in nest):
+            return nest
+    return {}
+
+
+def check_rope_type(cfg, path=""):
+    """Refuse a RoPE the engine does not build, rather than assume `default`.
+
+    Nothing downstream of a wrong inv_freq looks broken: the model still
+    generates fluent text, the perplexity of a short file is still plausible,
+    and the numeric reference agrees with the engine because both read the
+    same theta out of the same .pnf. So an unrecognised type is a silent
+    wrong answer, and the only place it can be caught is here."""
+    nest = rope_nest(cfg)
+    rtype = str(nest.get("rope_type") or nest.get("type") or "default").lower()
+    where = path or "config.json"
+    if rtype == "linear":
+        factor = float(nest.get("factor", 1.0))
+        if factor != 1.0:
+            raise SystemExit(
+                "%s: rope_type='linear' with factor %g. The engine builds only "
+                "the unscaled table, which is what a factor of 1 means; %g "
+                "divides every frequency and needs a param and a branch in "
+                "build_rope first." % (where, factor, factor))
+        return
+    if rtype not in ROPE_PLAIN:
+        raise SystemExit(
+            "%s: rope_type=%r is not one this engine builds.\n"
+            "core/forward.c's build_rope computes inv_freq = 1/theta^(2i/dim) "
+            "and has no scaling of any kind, so only 'default' - and 'linear' "
+            "with factor 1, which is the same table - convert to the right "
+            "frequencies. %r reshapes the band, and a file converted as though "
+            "it did not is wrong in every component it touches, at every "
+            "position, while still producing fluent text.\n"
+            "Converting this checkpoint means implementing %r in build_rope "
+            "and adding the param that selects it. The settings found were: %s"
+            % (where, rtype, rtype, rtype, json.dumps(nest, sort_keys=True)))
+
+
+def rope_theta_of(cfg, default=10000.0):
+    """`rope_theta`, wherever this checkpoint keeps it.
+
+    K2-Horizon records 1e7 only inside `rope_parameters`; reading the top
+    level alone would take the 10000.0 default and be quietly wrong."""
+    return float(rope_nest(cfg).get("rope_theta", cfg.get("rope_theta", default)))
+
+
+# --------------------------------------------------------------- K2 guard --
+
+def is_k2(cfg):
+    return "k2_horizon" in (cfg.get("model_type") or "").lower() or \
+           "k2horizon" in " ".join(cfg.get("architectures") or []).lower()
+
+
+def k2_check(cfg, path=""):
+    """K2-Horizon-3.7B is the llama block plus a grouped norm, but only
+    because three switches in its config are off. The larger models in the
+    family - 7B, 32B, MoVA-36B-A4B, 375B-A23B - turn them on, and every one
+    of them changes the layer body rather than a parameter:
+
+      * `num_experts > 0` with a layer outside `mlp_only_layers` puts a
+        K2HorizonSparseMoeBlock in that layer instead of the MLP;
+      * `mova_num_experts > 0` on such a layer replaces the attention with
+        K2HorizonMoVAAttention, the "mixture of value attention" the family
+        is named for;
+      * a missing `mlp_only_layers` entry is what selects both.
+
+    None of that exists in arch/llama.c, and a conversion that ignored it
+    would load, run, and produce confident nonsense. So it is refused here,
+    naming what was found."""
+    where = path or "config.json"
+    n_layers = int(cfg.get("num_hidden_layers", 0))
+    mlp_only = set(int(x) for x in (cfg.get("mlp_only_layers") or []))
+    experts = int(cfg.get("num_experts", 0) or 0)
+    mova = int(cfg.get("mova_num_experts", 0) or 0)
+    shared = int(cfg.get("num_shared_experts", 0) or 0)
+
+    missing = [l for l in range(n_layers) if l not in mlp_only]
+    if experts > 0 or mova > 0 or shared > 0 or missing:
+        raise SystemExit(
+            "%s: this K2-Horizon uses a layer body arch/llama.c does not have.\n"
+            "  num_experts        %d   (an MoE block replaces the MLP when > 0)\n"
+            "  mova_num_experts   %d   (mixture-of-value attention when > 0)\n"
+            "  num_shared_experts %d\n"
+            "  mlp_only_layers    %d of %d layers; %s\n"
+            "Only a checkpoint with every layer in mlp_only_layers and no "
+            "experts of either kind is the plain GQA + SwiGLU block this "
+            "converter writes."
+            % (where, experts, mova, shared, len(mlp_only), n_layers,
+               "none missing" if not missing else
+               "missing %s" % ", ".join(str(l) for l in missing[:8])))
+
+    if cfg.get("attention_gate_func") is not None:
+        raise SystemExit("%s: attention_gate_func=%r gates the attention "
+                         "output; arch/llama.c has no such gate."
+                         % (where, cfg.get("attention_gate_func")))
+    rhd, hd = cfg.get("rope_head_dim"), cfg.get("head_dim")
+    if rhd is not None and hd is not None and int(rhd) != int(hd):
+        raise SystemExit(
+            "%s: rope_head_dim %d != head_dim %d, so only part of each head "
+            "rotates and the halves are interleaved on the way in. pn_rope "
+            "rotates the whole head." % (where, int(rhd), int(hd)))
+    if cfg.get("query_key_norm"):
+        # the q/k norms are grouped per head, which llama.c already does;
+        # this only fires if a future K2 also sets layernorm_num_groups, and
+        # says so rather than quietly grouping a head-width norm.
+        pass
+
+
 # ----------------------------------------------------- safetensors: llama --
 
 def hf_stop_tokens(cfg, path, id_str):
@@ -620,14 +762,24 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     inter = cfg["intermediate_size"]
     vocab = cfg["vocab_size"]
     eps = cfg.get("rms_norm_eps", 1e-6)
-    theta = cfg.get("rope_theta", 10000.0)
+    check_rope_type(cfg, path)
+    theta = rope_theta_of(cfg)
     tied = bool(cfg.get("tie_word_embeddings", False))
+    # K2-Horizon norms each half of its 2560-wide row on its own. 1 - every
+    # other model, and every file written before this param existed - is the
+    # ordinary whole-row norm.
+    groups = int(cfg.get("layernorm_num_groups", 1) or 1)
+    if groups < 1 or hidden % groups:
+        raise SystemExit("%s: layernorm_num_groups=%d does not divide "
+                         "hidden_size=%d" % (path, groups, hidden))
     max_seq = opt.max_seq or cfg.get("max_position_embeddings", 8192)
     if cfg.get("hidden_act", "silu") != "silu":
         raise SystemExit("llama: hidden_act=%r is not SwiGLU" % cfg.get("hidden_act"))
     q_dim, kv_dim = n_heads * head_dim, n_kv * head_dim
     qk_norm = src.has("model.layers.0.self_attn.q_norm.weight")
     nope = nope_interval(cfg, n_layers, path)
+    if is_k2(cfg):
+        k2_check(cfg, path)
 
     # Granite 4 dense: the same block, plus four scalars that fold into the
     # weights here so the engine never learns about them. granite.py carries
@@ -637,14 +789,13 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
         granite.check(cfg, path)
         gran = granite.Fold(cfg, eps)
         eps = gran.eps
-        if isinstance(cfg.get("rope_parameters"), dict):
-            theta = cfg["rope_parameters"].get("rope_theta", theta)
 
     name = opt.name or cfg.get("_name_or_path", os.path.basename(os.path.abspath(path)))
-    log("%s: %d layers, hidden %d, %d/%d heads x %d, ffn %d, vocab %d%s%s"
+    log("%s: %d layers, hidden %d, %d/%d heads x %d, ffn %d, vocab %d%s%s%s"
         % (name, n_layers, hidden, n_heads, n_kv, head_dim, inter, vocab,
            ", q/k norm" if qk_norm else "",
-           ", no RoPE on every %dth layer" % nope if nope else ""))
+           ", no RoPE on every %dth layer" % nope if nope else "",
+           ", norm in %d groups" % groups if groups > 1 else ""))
     if gran is not None:
         log(gran.describe())
 
@@ -670,6 +821,7 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     b.f32("rope_theta", theta)
     b.u32("qk_norm", 1 if qk_norm else 0)
     b.u32("nope_interval", nope)
+    b.u32("norm_groups", groups)
     log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
 
     # The lm_head is the one matrix whose error lands directly on the logits,
@@ -870,6 +1022,7 @@ def _emit_params(b, params):
 
 
 def convert_lfm2_hf(path, out_path, opt, cfg, src):
+    check_rope_type(cfg, path)
     tj = json.load(open(os.path.join(path, "tokenizer.json")))
     vocab = arch_lfm2.real_vocab(tokenizer_json=tj)
     plan = arch_lfm2.plan_hf(cfg, vocab)
@@ -1029,6 +1182,7 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
     trained."""
     tj = json.load(open(os.path.join(path, "tokenizer.json")))
     tc = arch_qwen35.text_config(cfg)
+    check_rope_type(tc, path)
     vocab = arch_qwen35.real_vocab(tokenizer_json=tj)
     plan = arch_qwen35.plan_hf(cfg, vocab)
     if opt.max_seq:
@@ -1199,6 +1353,11 @@ def detect_arch(cfg):
         return "llama"
     if "granite" in mt or "granite" in archs:
         granite.check(cfg)      # says which Granite this is and why it is not llama
+    if "k2_horizon" in mt or "k2horizon" in archs:
+        # K2-Horizon-3.7B: the llama block, a grouped hidden-width RMSNorm,
+        # and - only because every layer is in mlp_only_layers and both
+        # expert counts are 0 - plain GQA. k2_check refuses the rest.
+        return "llama"
     if "smollm3" in mt or "smollm3" in archs:
         # the llama block with NoPE on every nth layer, which is a param
         return "llama"

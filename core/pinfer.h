@@ -83,6 +83,11 @@ typedef struct pn_model {
     /* geometry, filled by arch->bind() */
     uint32_t n_layers, hidden, vocab, max_seq_len;
     float    rms_eps;
+    /* How many equal chunks a hidden-width RMSNorm splits its row into, each
+     * with its own scale (K2-Horizon's layernorm_num_groups). 1 - what every
+     * file without the param reads as - is the ordinary whole-row norm. Only
+     * the hidden-width norms are grouped; a per-head q/k norm never is. */
+    uint32_t norm_groups;
     pn_layer_geom geom[PN_MAX_LAYERS];
     pn_rope_spec  rope[PN_MAX_ROPE];
     uint32_t n_rope;
@@ -244,6 +249,15 @@ const char *pn_arch_list(void);
 /* out[r] = rmsnorm(x[r]) * w for `rows` rows of n contiguous floats */
 void pn_rmsnorm(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
                 uint32_t rows, uint32_t n);
+/* The same, with the row cut into `groups` equal chunks that are each scaled
+ * by their own RMS; the weight stays full width. `groups` must divide n.
+ * groups == 1 is pn_rmsnorm, bit for bit. */
+void pn_rmsnorm_g(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
+                  uint32_t rows, uint32_t n, uint32_t groups);
+/* One row of it, with no context and no pool. This is the whole of the norm's
+ * arithmetic and it is what tests/kcheck checks against a double reference. */
+void pn_rmsnorm_row(float *out, const float *x, const float *w,
+                    uint32_t n, uint32_t groups, float eps);
 /* out[T][w->rows] = x[T][w->cols] . W^T; applies a LoRA target if bound */
 void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32_t T);
 /* in-place rotary on T rows of n_heads heads, positions p0.., table `spec` */
@@ -487,7 +501,11 @@ int         pn_chat_thinking(const pn_chat *c);
 void        pn_chat_set_effort(pn_chat *c, const char *effort);
 /* The reasoning block this template writes, or 0 when it has none with
  * thinking in this state. */
-int         pn_chat_think_spec(uint32_t chat_id, int thinking, pn_think_spec *out);
+/* `effort` is OpenAI's reasoning_effort, or NULL. K2-Horizon opens a
+ * different marker for each level, so the spec the generation loop watches
+ * has to know which one the prompt wrote. */
+int         pn_chat_think_spec(uint32_t chat_id, int thinking,
+                               const char *effort, pn_think_spec *out);
 /* Renders the whole transcript, with the generation prompt if asked. */
 const char *pn_chat_render(pn_chat *c, int add_generation_prompt);
 /* The tail of the last render starting at the latest user turn, so a chat

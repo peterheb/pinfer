@@ -136,7 +136,8 @@ pinfer/
     serve.c        OpenAI-compatible HTTP, as-is
     cli.c          chat / run / serve / bench / ppl / logits / info
   arch/            one file per model family; ≤300 lines each
-    llama.c        RMSNorm, GQA, full RoPE, SwiGLU  (MiniCPM5, Llama-3.2-class, SmolLM-class)
+    llama.c        RMSNorm, GQA, full RoPE, SwiGLU  (MiniCPM5, Llama-3.2-class, SmolLM-class,
+                   K2-Horizon; `norm_groups` splits the hidden-width norms)
     spark.c        3:1 sliding/full, per-type RoPE, head gate, GeGLU (from pixmini)
     lfm2.c         10 gated short-conv + 6 GQA blocks, tied embeddings (LFM2 / LFM2.5)
     (later) qwen3.c  llama + q/k norm;  gemma3.c  sliding/full + GeGLU + q/k norm

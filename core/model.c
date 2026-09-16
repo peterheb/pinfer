@@ -156,6 +156,10 @@ void pn_model_load(pn_model *m, const char *path) {
     m->vocab       = pn_param_u32(m, "vocab");
     m->max_seq_len = pn_param_u32(m, "max_seq_len");
     m->rms_eps     = pn_param_f32(m, "rms_eps");
+    m->norm_groups = pn_param_u32_or(m, "norm_groups", 1);
+    if (m->norm_groups == 0 || m->hidden % m->norm_groups)
+        pn_die("%s: norm_groups=%u does not divide hidden=%u",
+               path, m->norm_groups, m->hidden);
     if (m->n_layers > PN_MAX_LAYERS)
         pn_die("%s: %u layers, this build holds %u", path, m->n_layers, PN_MAX_LAYERS);
 

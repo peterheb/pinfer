@@ -35,13 +35,23 @@ static inline float geluf(float x) { return 0.5f * x * (1.0f + erff(x * 0.707106
  * `hidden` adds against a matmul's millions - and it makes the norm the one
  * step in the layer that is identical on every backend and in the numpy
  * reference, which is worth having when a logit is off by 1e-2 and the
- * question is where. */
-static void rmsnorm_row(float *out, const float *x, const float *w,
-                        uint32_t n, float eps) {
-    double ss = 0;
-    for (uint32_t i = 0; i < n; i++) ss += (double)x[i] * (double)x[i];
-    float scale = 1.0f / sqrtf((float)(ss / (double)n) + eps);
-    for (uint32_t i = 0; i < n; i++) out[i] = x[i] * scale * w[i];
+ * question is where.
+ *
+ * `groups` cuts the row into that many equal chunks and gives each chunk its
+ * own scale, which is what K2-Horizon's layernorm_num_groups asks for. The
+ * weight stays full width and is applied after, exactly as the reference
+ * does it. groups == 1 is the ordinary whole-row norm and runs the same three
+ * lines over the same range in the same order, so a file that records no
+ * group count computes the identical bits it did before this existed. */
+void pn_rmsnorm_row(float *out, const float *x, const float *w,
+                    uint32_t n, uint32_t groups, float eps) {
+    uint32_t g = n / groups;
+    for (uint32_t k = 0; k < n; k += g) {
+        double ss = 0;
+        for (uint32_t i = k; i < k + g; i++) ss += (double)x[i] * (double)x[i];
+        float scale = 1.0f / sqrtf((float)(ss / (double)g) + eps);
+        for (uint32_t i = k; i < k + g; i++) out[i] = x[i] * scale * w[i];
+    }
 }
 
 /* ------------------------------------------------------------ context -- */
@@ -283,20 +293,29 @@ void pn_snap_free(pn_snap *s) {
 
 /* ------------------------------------------------------------ rmsnorm -- */
 
-typedef struct { float *out; const float *in, *w; uint32_t n; float eps; } norm_job;
+typedef struct {
+    float *out; const float *in, *w; uint32_t n, groups; float eps;
+} norm_job;
 
 static void norm_rows(void *ud, uint32_t r0, uint32_t r1) {
     norm_job *j = ud;
     for (uint32_t r = r0; r < r1; r++)
-        rmsnorm_row(j->out + (size_t)r * j->n, j->in + (size_t)r * j->n,
-                    j->w, j->n, j->eps);
+        pn_rmsnorm_row(j->out + (size_t)r * j->n, j->in + (size_t)r * j->n,
+                       j->w, j->n, j->groups, j->eps);
+}
+
+void pn_rmsnorm_g(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
+                  uint32_t rows, uint32_t n, uint32_t groups) {
+    if (groups == 0 || n % groups)
+        pn_die("rmsnorm: %u lanes do not divide into %u groups", n, groups);
+    pn_act_drop(c);
+    norm_job j = { out, x, (const float *)w->data, n, groups, c->m->rms_eps };
+    pn_parallel_for(rows, rows * n, norm_rows, &j);
 }
 
 void pn_rmsnorm(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
                 uint32_t rows, uint32_t n) {
-    pn_act_drop(c);
-    norm_job j = { out, x, (const float *)w->data, n, c->m->rms_eps };
-    pn_parallel_for(rows, rows * n, norm_rows, &j);
+    pn_rmsnorm_g(c, out, x, w, rows, n, 1);
 }
 
 /* ------------------------------------------------------------- matmul -- */
@@ -850,7 +869,7 @@ static void chunk_logits(pn_ctx *c, uint32_t T) {
     pn_model *m = c->m;
     if (!c->logits_all)
         c->logits_all = pn_alloc((size_t)PN_CHUNK * m->vocab * sizeof(float));
-    pn_rmsnorm(c, c->xn, c->x, &m->final_norm, T, m->hidden);
+    pn_rmsnorm_g(c, c->xn, c->x, &m->final_norm, T, m->hidden, m->norm_groups);
     pn_matmul(c, c->logits_all, c->xn, &m->lm_head, T);
 }
 
@@ -881,9 +900,10 @@ float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all) {
         return c->logits;
     }
     uint32_t last = (n - 1) % PN_CHUNK;
-    pn_act_drop(c);         /* rmsnorm_row writes c->xn behind pn_rmsnorm's back */
-    rmsnorm_row(c->xn, c->x + (size_t)last * m->hidden,
-                (const float *)m->final_norm.data, m->hidden, m->rms_eps);
+    pn_act_drop(c);     /* pn_rmsnorm_row writes c->xn behind pn_rmsnorm's back */
+    pn_rmsnorm_row(c->xn, c->x + (size_t)last * m->hidden,
+                   (const float *)m->final_norm.data, m->hidden, m->norm_groups,
+                   m->rms_eps);
     pn_matmul(c, c->logits, c->xn, &m->lm_head, 1);
     return c->logits;
 }
