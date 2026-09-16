@@ -4,6 +4,24 @@ Board: Raspberry Pi 5, 4 GB, 4x Cortex-A76 @ 2.4 GHz, Debian 6.18, gcc 14.2.
 Model: `models/minicpm5-1b.pnf` — MiniCPM5 1B, official Q4_K_M repacked,
 802.6 MB on disk.
 
+## Reading absolute prefill numbers across boards (2026-09-16)
+
+**Every within-board before/after delta in this file is unaffected by what
+follows, which is most of what is in it.** But an *absolute* prefill figure
+carries the compiler that produced it, and the boards here do not agree:
+before `PN_PANEL_SDOT4` landed, a gcc 12 build ran prefill **7.3-8.6% faster**
+than a gcc 14 build of the same source, bit-identical output, the whole
+difference in one basic block's instruction order. See "gcc 12.4 against
+gcc 14.2" at the end of this file.
+
+So: absolute prefill from **pi5c** (gcc 12.2) and the **8 GB board** (gcc 12)
+runs ~8% ahead of the same tree on **syl-demo** (gcc 14.2), and the sections
+"Granite 4.2-3B on a Pi 5", "Attention on Granite 4.2-3B", "Attention on
+Spark-X2.5 4B: h4b" and "Qwen3.5-4B: a vector SiLU and an fp16 delta state"
+are gcc-12 numbers. Decode is not affected — it did not move in any window
+(t = +0.8 to +1.2) — so **decode ceilings and every "% of ceiling" claim
+stand as written**.
+
 ## Byte budget (what decode actually reads)
 
 The bench line "weights: 803 MB read per token" counts the whole tensor
@@ -1558,6 +1576,15 @@ at **98.7%** of what its own instruction stream can issue. The whole of the
 gap to 32 is the forty-nine instructions per block that are not SDOTs, and
 none of it is a stall.
 
+> **Superseded in part, see "gcc 12.4 against gcc 14.2" below (2026-09-16).**
+> The 98.7% is true and stays true: the panel really did issue at 98.7% of
+> what *that instruction stream* could. What is wrong is this section's next
+> step, which treats that stream as the bound. It was measured on gcc 14.2,
+> and gcc 14.2 schedules the block's four SDOT chains in fours; the same
+> eighty instructions in gcc 12.4's round-robin order issue **11.3% faster**
+> on the same core. The bound below is a compiler's schedule, not the
+> machine's.
+
 ## A fourth instrument: `tests/isabench`
 
 Nothing in the tree could answer "how many SDOTs per cycle", so the first
@@ -1654,6 +1681,16 @@ the throughput of its exact instruction stream, measured with no memory
 system, no pack and no loop around it. There is no stall to find, no prefetch
 to add, no scheduling to fix. Every remaining percent is an instruction that
 has to stop being issued.
+
+> **The last two sentences are wrong, and the section below them says so.**
+> There *was* a scheduling fix, and it was worth 11.3% of this block and 4.15%
+> of prefill: reissuing the same thirty-two SDOTs round robin instead of four
+> chains at a time. It is not reachable from source — three spellings compile
+> to a byte-identical loop — which is why this section could not see it and
+> concluded there was nothing there. The right reading of the 98.7% is
+> narrower than the one taken here: the kernel is at the throughput of the
+> schedule it was given, and on gcc 12.4 and 13.3 it was given a better one
+> all along. See "gcc 12.4 against gcc 14.2".
 
 The block is 81 instructions for 512 MACs — 6.3 MACs per instruction where
 `SDOT` alone gives 16. The 49 that are not SDOTs are: 8 weight loads (128
@@ -1789,6 +1826,9 @@ nothing else touched.
   dual-issues, in both forms, with accumulator latency 1.
 - **The panel's instruction mix allows 14.6 of those 32**, and the panel
   achieves **14.4** — 98.4% of it. There is no stall left in this kernel.
+  *(Amended: 14.6 is what that mix allows **in gcc 14.2's order**. The same
+  mix round robin reaches 17.17 — the bound is the schedule, not the mix. See
+  "gcc 12.4 against gcc 14.2".)*
 - **The only lever left is the instruction count**, 81 per 512 MACs. The 32
   SDOTs and the 16 weight-and-activation loads are irreducible for this data
   layout. That leaves the float epilogue, 30 instructions, of which the
