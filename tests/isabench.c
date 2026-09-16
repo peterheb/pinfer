@@ -304,6 +304,120 @@ BENCH(b_mix_sdote_add, "", M_SDOTE_ADD)
     P_LOADW P_RR_ACT P_RR_SDOTS \
     P_RR_EPI(16, 2) P_RR_EPI(17, 3) P_RR_EPI(18, 26) P_RR_EPI(19, 27)
 
+/*
+ * Load placement, which is the one variable `blk` and `rr` above do not
+ * separate: `blk` issues its eight activation loads inside the SDOT stream,
+ * two at the head of each column, and `rr` hoists all eight to the top. The
+ * asm block in `panel_gemm` is the hoisted shape, because an `__asm__`
+ * statement's inputs all have to be live when it starts; gcc 12's intrinsic
+ * loop is the distributed one. So the pair above measured order *and*
+ * placement together.
+ *
+ * These five separate them, and they fix a second thing while they are at it.
+ * `blk` and `rr` read every column's activations from the SAME address, so
+ * the load unit sees one cache line where the real panel walks four rows and
+ * sees four. That is harmless for a question about issue order and is exactly
+ * the wrong simplification for a question about loads, so the five below give
+ * each column its own 32 bytes: 160, 192, 224, 256 in the 512-byte buffer,
+ * three distinct lines. `rr4` is `rr` with nothing else changed and is the
+ * control for that.
+ *
+ * All five are eighty instructions and the same multiset of them. Only where
+ * the loads sit moves: `_alate` sinks the four second-half activation loads
+ * into the first sixteen SDOTs, `_wlate` sinks the four second-half weight
+ * loads, `_late` does both. Every load still precedes its first use.
+ */
+#define P4_W_LO \
+    "ldr q8,  [%[p], #0]\n"   "ldr q9,  [%[p], #16]\n" \
+    "ldr q10, [%[p], #32]\n"  "ldr q11, [%[p], #48]\n" \
+    "ldr d24, [%[p], #128]\n" "fcvtl v24.4s, v24.4h\n" \
+    "ldr d25, [%[p], #136]\n" "fcvtl v25.4s, v25.4h\n"
+#define P4_W_HI \
+    "ldr q12, [%[p], #64]\n"  "ldr q13, [%[p], #80]\n" \
+    "ldr q14, [%[p], #96]\n"  "ldr q15, [%[p], #112]\n"
+#define P4_ACT_A \
+    "ldr q0,  [%[p], #160]\n" "ldr q4,  [%[p], #192]\n" \
+    "ldr q6,  [%[p], #224]\n" "ldr q20, [%[p], #256]\n"
+#define P4_ACT_B \
+    "ldr q1,  [%[p], #176]\n" "ldr q5,  [%[p], #208]\n" \
+    "ldr q7,  [%[p], #240]\n" "ldr q21, [%[p], #272]\n"
+#define P4_SEED \
+    "movi v2.4s, #0\n"  "movi v3.4s, #0\n" \
+    "movi v26.4s, #0\n" "movi v27.4s, #0\n"
+#define P4_B0 "ldr q1,  [%[p], #176]\n"
+#define P4_B1 "ldr q5,  [%[p], #208]\n"
+#define P4_B2 "ldr q7,  [%[p], #240]\n"
+#define P4_B3 "ldr q21, [%[p], #272]\n"
+#define P4_H0 "ldr q12, [%[p], #64]\n"
+#define P4_H1 "ldr q13, [%[p], #80]\n"
+#define P4_H2 "ldr q14, [%[p], #96]\n"
+#define P4_H3 "ldr q15, [%[p], #112]\n"
+/* the four steps that use the first-half activations, then the four that use
+ * the second half; a load sunk after step n is live well before step 4 */
+#define P4_LO(x0, x1, x2, x3) \
+    P_RR_STEP(8,  0, 4, 6, 20, 0) x0 \
+    P_RR_STEP(9,  0, 4, 6, 20, 1) x1 \
+    P_RR_STEP(10, 0, 4, 6, 20, 2) x2 \
+    P_RR_STEP(11, 0, 4, 6, 20, 3) x3
+#define P4_HI \
+    P_RR_STEP(12, 1, 5, 7, 21, 0) P_RR_STEP(13, 1, 5, 7, 21, 1) \
+    P_RR_STEP(14, 1, 5, 7, 21, 2) P_RR_STEP(15, 1, 5, 7, 21, 3)
+#define P4_EPI \
+    P_RR_EPI(16, 2) P_RR_EPI(17, 3) P_RR_EPI(18, 26) P_RR_EPI(19, 27)
+
+#define P_BLOCK_RR4 \
+    P4_W_LO P4_W_HI P4_ACT_A P4_ACT_B P4_SEED P4_LO("","","","") P4_HI P4_EPI
+#define P_BLOCK_RR4_ALATE \
+    P4_W_LO P4_W_HI P4_ACT_A P4_SEED \
+    P4_LO(P4_B0, P4_B1, P4_B2, P4_B3) P4_HI P4_EPI
+#define P_BLOCK_RR4_WLATE \
+    P4_W_LO P4_ACT_A P4_ACT_B P4_SEED \
+    P4_LO(P4_H0, P4_H1, P4_H2, P4_H3) P4_HI P4_EPI
+#define P_BLOCK_RR4_LATE \
+    P4_W_LO P4_ACT_A P4_SEED \
+    P4_LO(P4_B0 P4_H0, P4_B1 P4_H1, P4_B2 P4_H2, P4_B3 P4_H3) P4_HI P4_EPI
+
+/* And the one the ladder above does not reach: *every* load spread through
+ * the SDOT stream, which is what gcc 12 actually emits. `_alate` and `_wlate`
+ * sink four loads each and leave nine or ten at the top; this sinks fourteen
+ * of the eighteen and leaves two weights, the four first-half activations and
+ * the seeds. Each load is issued one four-SDOT step before its first use, so
+ * nothing waits on L1 latency. Still eighty instructions and still the same
+ * multiset. */
+#define P_BLOCK_RR4_SPREAD \
+    "ldr q8,  [%[p], #0]\n"   "ldr q9,  [%[p], #16]\n" \
+    P4_ACT_A P4_SEED \
+    P_RR_STEP(8,  0, 4, 6, 20, 0) \
+        "ldr q10, [%[p], #32]\n"  "ldr q1,  [%[p], #176]\n" \
+    P_RR_STEP(9,  0, 4, 6, 20, 1) \
+        "ldr q11, [%[p], #48]\n"  "ldr q5,  [%[p], #208]\n" \
+    P_RR_STEP(10, 0, 4, 6, 20, 2) \
+        "ldr q12, [%[p], #64]\n"  "ldr q7,  [%[p], #240]\n" \
+    P_RR_STEP(11, 0, 4, 6, 20, 3) \
+        "ldr q13, [%[p], #80]\n"  "ldr q21, [%[p], #272]\n" \
+    P_RR_STEP(12, 1, 5, 7, 21, 0) \
+        "ldr q14, [%[p], #96]\n"   "ldr d24, [%[p], #128]\n" \
+        "fcvtl v24.4s, v24.4h\n" \
+    P_RR_STEP(13, 1, 5, 7, 21, 1) \
+        "ldr q15, [%[p], #112]\n"  "ldr d25, [%[p], #136]\n" \
+        "fcvtl v25.4s, v25.4h\n" \
+    P_RR_STEP(14, 1, 5, 7, 21, 2) \
+    P_RR_STEP(15, 1, 5, 7, 21, 3) \
+    P4_EPI
+
+/* and column at a time over the same four addresses, so the order question
+ * gets asked again on a panel that is not all one cache line */
+#define P4_COL(acc, o0, o1) \
+    "ldr q0, [%[p], #" #o0 "]\n" "ldr q1, [%[p], #" #o1 "]\n" \
+    P_SDOTS \
+    "ldr s3, [%[p], #144]\n" "fmul v3.4s, v24.4s, v3.s[0]\n" \
+    "scvtf v2.4s, v2.4s\n" \
+    "fmla v" #acc ".4s, v3.4s, v2.4s\n" \
+    "ldr s4, [%[p], #148]\n" "fmla v" #acc ".4s, v25.4s, v4.s[0]\n"
+#define P_BLOCK_BLK4 \
+    P_LOADW P4_COL(16, 160, 176) P4_COL(17, 192, 208) \
+            P4_COL(18, 224, 240) P4_COL(19, 256, 272)
+
 #define P_BLOCK      P_LOADW P_COL(16)      P_COL(17)      P_COL(18)      P_COL(19)
 #define P_BLOCK_Q8   P_LOADW P_COL_Q8(16)   P_COL_Q8(17)   P_COL_Q8(18)   P_COL_Q8(19)
 #define P_BLOCK_BARE P_LOADW P_COL_BARE(16) P_COL_BARE(17) P_COL_BARE(18) P_COL_BARE(19)
@@ -418,6 +532,103 @@ BENCH(b_mix_sdote_add, "", M_SDOTE_ADD)
     "ldr d25, [%[p], #136]\n" "fcvtl v25.4s, v25.4h\n"
 #define P_BLOCK_GCC0 P_LOADW_LDP P_COL_MOV(16) P_COL_MOV(17) P_COL_MOV(18) P_COL_MOV(19)
 
+/* ---- the same questions on the base the kernel actually has -------------- */
+/*
+ * Everything above named `blk`, `rr` or `4addr` is built on `P_LOADW`, whose
+ * two `LDR d` + `FCVTL` pairs the pack stopped emitting when the fp32-scale
+ * change landed. The shipped `PN_PANEL_LOADW` loads its scale and min as two
+ * `LDR q` and converts nothing, so those rows price a block this tree has not
+ * had for a day. These re-ask the order, load-placement and h3/h5 questions on
+ * `P_LOADW32`, which is the block that is really in there, and on four column
+ * addresses rather than one.
+ */
+#define P_RRS(s0, s1, s2, s3, w, a0, a1, a2, a3, lane) \
+    "sdot v" #s0 ".4s, v" #w ".16b, v" #a0 ".4b[" #lane "]\n" \
+    "sdot v" #s1 ".4s, v" #w ".16b, v" #a1 ".4b[" #lane "]\n" \
+    "sdot v" #s2 ".4s, v" #w ".16b, v" #a2 ".4b[" #lane "]\n" \
+    "sdot v" #s3 ".4s, v" #w ".16b, v" #a3 ".4b[" #lane "]\n"
+
+/* what gcc emits: LDP-paired weights, a MOV seed, column at a time */
+#define P4_COL_MOV(acc, o0, o1) \
+    "ldr q0, [%[p], #" #o0 "]\n" "ldr q1, [%[p], #" #o1 "]\n" \
+    "mov v2.16b, v7.16b\n" \
+    "sdot v2.4s, v8.16b,  v0.4b[0]\n" "sdot v2.4s, v9.16b,  v0.4b[1]\n" \
+    "sdot v2.4s, v10.16b, v0.4b[2]\n" "sdot v2.4s, v11.16b, v0.4b[3]\n" \
+    "sdot v2.4s, v12.16b, v1.4b[0]\n" "sdot v2.4s, v13.16b, v1.4b[1]\n" \
+    "sdot v2.4s, v14.16b, v1.4b[2]\n" "sdot v2.4s, v15.16b, v1.4b[3]\n" \
+    "ldr s3, [%[p], #144]\n" "fmul v3.4s, v24.4s, v3.s[0]\n" \
+    "scvtf v2.4s, v2.4s\n" \
+    "fmla v" #acc ".4s, v3.4s, v2.4s\n" \
+    "ldr s4, [%[p], #148]\n" "fmla v" #acc ".4s, v25.4s, v4.s[0]\n"
+#define P_BLOCK_F_GCC4 P_LOADW32_LDP \
+    P4_COL_MOV(16, 160, 176) P4_COL_MOV(17, 192, 208) \
+    P4_COL_MOV(18, 224, 240) P4_COL_MOV(19, 256, 272)
+/* h3's hand form: separate LDRs and a fresh MOVI, still column at a time */
+#define P_BLOCK_F_BLK4 P_LOADW32 \
+    P4_COL(16, 160, 176) P4_COL(17, 192, 208) \
+    P4_COL(18, 224, 240) P4_COL(19, 256, 272)
+/* what the shipped build really is: PN_PANEL_SDOT4 fixes the SDOT order and
+ * the MOVI seeds, but the weight loads stay the compiler's and gcc 14 pairs
+ * them into four LDPs. This is the block that is in `./pinfer` today. */
+#define P_BLOCK_F_RR4_LDP P_LOADW32_LDP \
+    P4_ACT_A P4_ACT_B P4_SEED \
+    P4_LO("","","","") P4_HI P4_EPI
+/* round robin, every load hoisted: what PN_PANEL_SDOT4 makes gcc emit */
+#define P_BLOCK_F_RR4 P_LOADW32 \
+    P4_ACT_A P4_ACT_B P4_SEED \
+    P4_LO("","","","") P4_HI P4_EPI
+/* round robin with the loads spread through the SDOTs, which is what gcc 12
+ * emits from the intrinsics and what eight small asm statements ask for */
+#define P_BLOCK_F_RR4S \
+    "ldr q8,  [%[p], #0]\n"   "ldr q9,  [%[p], #16]\n" \
+    P4_ACT_A P4_SEED \
+    P_RR_STEP(8,  0, 4, 6, 20, 0) \
+        "ldr q10, [%[p], #32]\n"  "ldr q1,  [%[p], #176]\n" \
+    P_RR_STEP(9,  0, 4, 6, 20, 1) \
+        "ldr q11, [%[p], #48]\n"  "ldr q5,  [%[p], #208]\n" \
+    P_RR_STEP(10, 0, 4, 6, 20, 2) \
+        "ldr q12, [%[p], #64]\n"  "ldr q7,  [%[p], #240]\n" \
+    P_RR_STEP(11, 0, 4, 6, 20, 3) \
+        "ldr q13, [%[p], #80]\n"  "ldr q21, [%[p], #272]\n" \
+    P_RR_STEP(12, 1, 5, 7, 21, 0) \
+        "ldr q14, [%[p], #96]\n"  "ldr q24, [%[p], #128]\n" \
+    P_RR_STEP(13, 1, 5, 7, 21, 1) \
+        "ldr q15, [%[p], #112]\n" "ldr q25, [%[p], #144]\n" \
+    P_RR_STEP(14, 1, 5, 7, 21, 2) \
+    P_RR_STEP(15, 1, 5, 7, 21, 3) \
+    P4_EPI
+/* and h5 composed with it: the activation scales transposed to
+ * [block][column], so the epilogue's eight 32-bit loads become two 128-bit
+ * ones and four by-element multiplies. Sums move to v28/v29 to leave v26/v27
+ * for the transposed scales. */
+#define P4_EPI_DI(acc, sa, c) \
+    "fmul v22.4s, v24.4s, v26.s[" #c "]\n" \
+    "scvtf v" #sa ".4s, v" #sa ".4s\n" \
+    "fmla v" #acc ".4s, v22.4s, v" #sa ".4s\n" \
+    "fmla v" #acc ".4s, v25.4s, v27.s[" #c "]\n"
+#define P_BLOCK_F_RR4DI \
+    "ldr q8,  [%[p], #0]\n"   "ldr q9,  [%[p], #16]\n" \
+    P4_ACT_A \
+    "movi v2.4s, #0\n"  "movi v3.4s, #0\n" \
+    "movi v28.4s, #0\n" "movi v29.4s, #0\n" \
+    P_RRS(2,3,28,29, 8,  0, 4, 6, 20, 0) \
+        "ldr q10, [%[p], #32]\n"  "ldr q1,  [%[p], #176]\n" \
+    P_RRS(2,3,28,29, 9,  0, 4, 6, 20, 1) \
+        "ldr q11, [%[p], #48]\n"  "ldr q5,  [%[p], #208]\n" \
+    P_RRS(2,3,28,29, 10, 0, 4, 6, 20, 2) \
+        "ldr q12, [%[p], #64]\n"  "ldr q7,  [%[p], #240]\n" \
+    P_RRS(2,3,28,29, 11, 0, 4, 6, 20, 3) \
+        "ldr q13, [%[p], #80]\n"  "ldr q21, [%[p], #272]\n" \
+    P_RRS(2,3,28,29, 12, 1, 5, 7, 21, 0) \
+        "ldr q14, [%[p], #96]\n"  "ldr q24, [%[p], #128]\n" \
+    P_RRS(2,3,28,29, 13, 1, 5, 7, 21, 1) \
+        "ldr q15, [%[p], #112]\n" "ldr q25, [%[p], #144]\n" \
+    P_RRS(2,3,28,29, 14, 1, 5, 7, 21, 2) \
+        "ldr q26, [%[p], #288]\n" "ldr q27, [%[p], #304]\n" \
+    P_RRS(2,3,28,29, 15, 1, 5, 7, 21, 3) \
+    P4_EPI_DI(16, 2, 0) P4_EPI_DI(17, 3, 1) \
+    P4_EPI_DI(18, 28, 2) P4_EPI_DI(19, 29, 3)
+
 BENCH(b_panel_gcc0, "movi v7.4s, #0\n", P_BLOCK_GCC0)
 BENCH(b_panel_mov, "movi v7.4s, #0\n", P_BLOCK_MOV)
 BENCH(b_panel_ldp, "movi v7.4s, #0\n", P_BLOCK_LDP)
@@ -432,6 +643,18 @@ BENCH(b_panel_f32s_q8, "", P_BLOCK_F32S_Q8)
 BENCH(b_panel_nocvt,   "", P_BLOCK_NOCVT)
 BENCH(b_panel,      "", P_BLOCK)
 BENCH(b_panel_rr,   "", P_BLOCK_RR)
+BENCH(b_panel_blk4,  "", P_BLOCK_BLK4)
+BENCH(b_panel_rr4,   "", P_BLOCK_RR4)
+BENCH(b_panel_rr4a,  "", P_BLOCK_RR4_ALATE)
+BENCH(b_panel_rr4w,  "", P_BLOCK_RR4_WLATE)
+BENCH(b_panel_rr4l,  "", P_BLOCK_RR4_LATE)
+BENCH(b_panel_rr4s,  "", P_BLOCK_RR4_SPREAD)
+BENCH(b_pf_gcc4,  "movi v7.4s, #0\n", P_BLOCK_F_GCC4)
+BENCH(b_pf_blk4,  "", P_BLOCK_F_BLK4)
+BENCH(b_pf_rr4,   "", P_BLOCK_F_RR4)
+BENCH(b_pf_rr4p,  "", P_BLOCK_F_RR4_LDP)
+BENCH(b_pf_rr4s,  "", P_BLOCK_F_RR4S)
+BENCH(b_pf_rr4di, "", P_BLOCK_F_RR4DI)
 BENCH(b_panel_q8,   "", P_BLOCK_Q8)
 BENCH(b_panel_bare, "", P_BLOCK_BARE)
 BENCH(b_panel8,     "", P_BLOCK8)
@@ -484,6 +707,18 @@ static const test tests[] = {
     { "8 sdot[i]+8 add", b_mix_sdote_add, 32, 0 },
     { "PANEL q4_1 blk ", b_panel,      160, 2 * 512 },
     { "PANEL q4_1 rr  ", b_panel_rr,   160, 2 * 512 },
+    { "PANEL 4addr blk ", b_panel_blk4, 160, 2 * 512 },
+    { "PANEL 4addr rr  ", b_panel_rr4,  160, 2 * 512 },
+    { "PANEL 4a rr+actl", b_panel_rr4a, 160, 2 * 512 },
+    { "PANEL 4a rr+wl  ", b_panel_rr4w, 160, 2 * 512 },
+    { "PANEL 4a rr+both", b_panel_rr4l, 160, 2 * 512 },
+    { "PANEL 4a rr+all ", b_panel_rr4s, 160, 2 * 512 },
+    { "FP32 gcc  col   ", b_pf_gcc4,  148, 2 * 512 },
+    { "FP32 h3   col   ", b_pf_blk4,  156, 2 * 512 },
+    { "FP32 rr LDP wts ", b_pf_rr4p,  148, 2 * 512 },
+    { "FP32 rr hoisted ", b_pf_rr4,   156, 2 * 512 },
+    { "FP32 rr spread  ", b_pf_rr4s,  156, 2 * 512 },
+    { "FP32 rr+h5 sprd ", b_pf_rr4di, 144, 2 * 512 },
     { "PANEL q8_0 blk ", b_panel_q8,   144, 2 * 512 },
     { "PANEL sdots only",b_panel_bare, 108, 2 * 512 },
     { "PANEL 8-row blk", b_panel8,     248, 2 * 1024 },

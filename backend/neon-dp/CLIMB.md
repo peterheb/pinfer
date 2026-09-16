@@ -1581,9 +1581,10 @@ none of it is a stall.
 > what *that instruction stream* could. What is wrong is this section's next
 > step, which treats that stream as the bound. It was measured on gcc 14.2,
 > and gcc 14.2 schedules the block's four SDOT chains in fours; the same
-> eighty instructions in gcc 12.4's round-robin order issue **11.3% faster**
-> on the same core. The bound below is a compiler's schedule, not the
-> machine's.
+> instructions in gcc 12.4's round-robin order issue **13.0% faster** on the
+> same core, on this kernel's own mix (the +11.3% first published for this was
+> measured on a pre-h2 pack and understated it — see "The panel table
+> re-based"). The bound below is a compiler's schedule, not the machine's.
 
 ## A fourth instrument: `tests/isabench`
 
@@ -1662,11 +1663,20 @@ That is the panel's instruction-issue bound with everything else removed.
 | the 32 SDOTs + the weight loads only, whole epilogue gone | 23.67 | |
 | **exactly what gcc emitted, before this section** | **13.92** | LDP-paired loads, MOV seed, 2 FCVTL |
 | **exactly what gcc emits now** | **14.63** | the two FCVTLs gone |
-| by hand: separate LDRs and a fresh `MOVI` seed | 15.86 | gcc will not emit this, see h3 |
-| + the activation scales transposed to `[block][column]` | 16.32 | not implemented, see h5 |
+| by hand: separate LDRs and a fresh `MOVI` seed | 15.86 | **gcc will not emit this** — and asm now does; **re-priced, and it is two items, not one**: the `MOVI` seed is +6.8% and `PN_PANEL_SDOT4` already takes it, the separate `LDR`s are +2.7% on top of round robin and are still on the table. See h3 and the re-basing section |
+| + the activation scales transposed to `[block][column]` | 16.32 | not implemented, see h5. **Re-priced at +1.8%** composed with round robin, not the +2.9% it reads alone here |
 | + `SCVTF` deleted outright (not implementable) | 16.32 | |
 | + the activation loads deleted too (not implementable) | 16.54 | |
 | q8_0 block, before / after | 16.88 / 17.63 | no per-block min to pay for |
+
+> **Re-measured and re-based, see "The panel table re-based" at the end of this
+> file (2026-09-16).** Every row above reproduces inside 0.7% a day later, so
+> none of them is stale. What they need is their base written down: the
+> "before" row is `P_LOADW` (fp16 scale and min, two `FCVTL`) and every row
+> under it is `P_LOADW32`, and **all of them read the four columns'
+> activations from one address**, where the real panel walks four rows. On the
+> shipped mix with four addresses, gcc 14.2's block is **14.69** and the
+> shipped `PN_PANEL_SDOT4` build is **17.65**.
 
 And the real kernel, `tests/gemvbench` at T = 64 over the whole of
 `spark-4b`, four threads, the engine's own row split, 2715.8 MB a pass:
@@ -1683,7 +1693,7 @@ to add, no scheduling to fix. Every remaining percent is an instruction that
 has to stop being issued.
 
 > **The last two sentences are wrong, and the section below them says so.**
-> There *was* a scheduling fix, and it was worth 11.3% of this block and 4.15%
+> There *was* a scheduling fix, and it was worth 13.0% of this block and 4.15%
 > of prefill: reissuing the same thirty-two SDOTs round robin instead of four
 > chains at a time. It is not reachable from source — three spellings compile
 > to a byte-identical loop — which is why this section could not see it and
@@ -3341,6 +3351,7 @@ same L1-resident panel, no loop around it, no memory system. Only the order.
 |---|---|---|
 | `PANEL q4_1 blk` — column at a time, gcc 14's order | **15.43** | what this file has measured since the panel section |
 | **`PANEL q4_1 rr` — round robin, gcc 12/13's order** | **17.17** | **+11.3%** |
+| | | *and see the note below: this pair is on the wrong base* |
 | `PANEL q8_0 blk` | 16.77 | |
 | `PANEL sdots only` | 23.58 | |
 
@@ -3355,6 +3366,16 @@ range; the third digit of 11.3% is not load-bearing.
 
 **+11.3% of the block, against +11% of cycles in the engine's own loop and
 −8.6% of prefill end to end.** The three numbers are the same number.
+
+> **Re-based, see "The panel table re-based" at the end of this file
+> (2026-09-16).** `P_BLOCK` and `P_BLOCK_RR` are built on `P_LOADW`, which
+> loads the four-row scale and min as two `LDR d` and `FCVTL`s each — the mix
+> the pack emitted **before** h2 landed, and not what `PN_PANEL_LOADW` has
+> done since. They also read all four columns' activations from one address.
+> The conclusion stands and the number was **too small**: on the kernel's own
+> mix, with four addresses, the same comparison at equal instruction count and
+> equal load form reads **15.62 against 17.65, +13.0%**. The two `FCVTL`s were
+> masking part of the effect.
 
 ## 5. Source order is not the source's to choose
 
@@ -3634,7 +3655,12 @@ compiler written next to it.
   once, and I did not sweep run length between 1 and 4 to show the cost is
   monotone in it. **An inference with the right size and sign, not a
   measurement.**
-- **That the remaining 4.1% of prefill on gcc 14 is the loads.** With the asm
+- **That the remaining 4.1% of prefill on gcc 14 is the loads.** *(Answered,
+  and this guess was wrong — see "The panel table re-based" below. On the
+  kernel's real instruction mix the load placement is worth +1.8% of the
+  block, not the +4.8% the pre-h2 block says, and an eight-statement asm that
+  captures part of it cannot be resolved from zero end to end. Where the rest
+  of the 4.1% is, is still unknown.)* With the asm
   block in, gcc 14's loop is still not gcc 12's: the asm forces all eight
   activation vectors to be materialised before the block, where gcc 12 issues
   four of them inside it, and gcc 14 pairs one more load into an `LDP`. Both
@@ -3940,3 +3966,209 @@ rather than merely detectable.
   MiniCPM5-1B and Qwen3.5 have Q4_K_M GGUFs in `pinfer-models/dl` and none
   of them has been converted with `--type q4_k`.
 
+---
+
+# The panel table re-based: what every row sits on, and what is left — 2026-09-16
+
+Board: syl-demo, Raspberry Pi 5, 4 GB, 4x Cortex-A76 @ 2.4 GHz, 16 KB pages,
+`performance` governor, desktop session stopped. Tree: `main` at `1fba84c`,
+worktree `climb/loads`. `tests/isabench` built by gcc 12.4 for every number
+below; it pins itself to cpu0 and voids its own run if `scaling_cur_freq`
+moves between its first and last test, and it never did.
+
+Health, every batch: `throttled=0x0` on all readings, idle 46.1-52.1 C, peak
+**57.6 C** in the one engine window, `scaling_cur_freq` 2400000 throughout,
+`tests/resident` 100.00% and `Swap used 0` for that window, `tests/membw`
+13.84-13.85 / 13.22-13.39 GB/s at its head. `tests/kcheck` passes with 0
+failures on gcc 12.4, 13.3, 14.2 and clang 19.1, and all four still build
+`./pinfer` to the byte-identical binaries the section above benched.
+
+This section was sent to find the other half of the gcc 14 gap. It found
+instead that **two different blocks in this file have been called "the panel"**,
+and that the table in "Is the prefill panel at its instruction bound?" and the
+table in "gcc 12.4 against gcc 14.2" are not on the same footing. Sorting that
+out is the section, and it changes the answer to the loads question on the way
+past.
+
+## The discrepancy is a base, not drift
+
+First the reassuring half: **every row of the panel section's table reproduces
+today**, on the same board a day later, three passes each, inside 0.7%:
+
+| row as recorded | recorded | today |
+|---|---|---|
+| raw `SDOT`, nothing else | 32.00 | 31.98 |
+| the 32 SDOTs + weight loads only | 23.67 | **23.67** |
+| exactly what gcc emitted, before that section | 13.92 | **13.95** |
+| exactly what gcc emits now | 14.63 | **14.63** |
+| by hand: separate LDRs and a fresh `MOVI` seed (h3) | 15.86 | **15.89** |
+| + the activation scales transposed (h5) | 16.32 | 16.21 |
+| + the activation loads deleted too | 16.54 | **16.54** |
+| q8_0 block, before / after | 16.88 / 17.63 | 16.91 / 17.64 |
+
+Nothing is stale and no row gets struck. What is wrong is that the section
+above quoted **`PANEL q4_1 blk` = 15.43 and `PANEL q4_1 rr` = 17.17** as though
+they belonged in that table, and they do not. `P_BLOCK` is built on `P_LOADW`,
+which loads the four-row scale and min as two `LDR d` and converts each with an
+`FCVTL` — the mix the pack emitted **before** h2 landed. The shipped
+`PN_PANEL_LOADW` has loaded them as two `LDR q` with no convert since then. So
+`blk` and `rr` carry two converts the kernel has not had for a day, and on this
+core a convert holds a pipe for two cycles and is worth four SDOT slots.
+
+That is not a small bookkeeping point. It changes numbers this file has
+published, in both directions, and section 5 below is the list.
+
+## The shipped block, and the whole ladder above it
+
+Re-asked on `P_LOADW32` — the mix that is really in `./pinfer` — and with the
+four columns reading **four different addresses** rather than one, because the
+real panel walks four rows and the load unit sees three cache lines where the
+old tests gave it one. Three passes, every number inside 0.5%:
+
+| block | instructions | MAC/cycle | |
+|---|---|---|---|
+| **what gcc 14.2 emits**: `LDP`-paired weights, `MOV` seed, column at a time | 74 | **14.69** | the baseline the tree started from |
+| + a fresh `MOVI` seed instead of `MOV` | 74 | 15.62 | **+6.3%** |
+| + separate `LDR`s instead of `LDP` (this is h3, whole) | 78 | 15.92 | +1.9% |
+| **the shipped `PN_PANEL_SDOT4` build**: `MOVI` seed, round robin, weights still `LDP` | 74 | **17.65** | **+20.1% over gcc** |
+| + separate `LDR`s for the weights | 78 | 18.13 | +2.7% |
+| + every load spread through the SDOTs | 78 | 18.46 | +1.8% |
+| + the activation scales transposed (this is h5) | 72 | **18.78** | +1.8% |
+
+Read down the middle and the shipped asm's +20.1% decomposes cleanly into two
+things it took at once:
+
+- **the `MOVI` seed, +6.3%** — which is *half of h3*. h3 was recorded as one
+  item, "separate LDRs and a fresh MOVI seed", and the two halves are not worth
+  the same: the seed is +6.3% and the load form is +1.9%.
+- **the chain order, +13.0%** — `LDP`+`MOVI` column at a time reads 15.62 and
+  `LDP`+`MOVI` round robin reads 17.65, same instructions, same load form.
+
+1.063 x 1.130 = 1.201 against the 1.201 measured from 14.69 to 17.65, so the
+decomposition closes exactly. (The `MOVI` and `LDP` rows are taken from the
+one-address tests, which is legitimate here and only here: column at a time is
+insensitive to it — `blk` reads 15.42 at one address and 15.41 at four, and
+`h3 col` 15.89 against 15.92. It is the **hoisted** forms that care, and every
+one of those is measured at four addresses.)
+
+**And the order number the section above published was too small, not too
+large.** On the fp16 base it read +11.3%; on the base the kernel actually has
+it is **+13.0%**. The two FCVTLs were masking part of it.
+
+## So h3 and h5 are alive, and here is what they are worth
+
+h3 was parked because "gcc will not emit this" and h5 because it was not
+implemented. Neither is superseded by round robin — they compose with it:
+
+- **h3's `MOVI` half is already taken**, by `PN_PANEL_SDOT4`, which emits
+  `movi` seeds. Nobody noticed, because the asm was written to fix the order.
+- **h3's separate-`LDR` half is not taken and is worth +2.7%** of the block on
+  top of round robin. It needs the asm to do its own weight loads.
+- **h5 is not taken and is worth +1.8%** on top of round robin with the loads
+  spread — less than the +2.9% it was recorded at, because round robin has
+  already absorbed some of what it was going to buy.
+
+**Total left in the block: 17.65 -> 18.78, +6.4%.**
+
+## What +6.4% of the block is worth in the engine, which is the part that matters
+
+Not 6.4% of anything. This board has a measured exchange rate now and it is
+poor. `PN_PANEL_SDOT4` moved the block **+20.1%** and moved prefill **+4.15%**
+on two models. `perf` this session puts the panel's inner loop at 63% of
+prefill, so a +20.1% block predicts +10.5% of prefill and delivered +4.15% —
+**the block over-predicts by about 2.5x**, which is the same direction and
+roughly the same size as the "`gemvbench` overstated a panel win by three
+times" already recorded in this file.
+
+At that exchange rate the **+6.4% of block left is about +1.6% of prefill and
++0.4% of score**, for three separate changes, two of which need the asm block
+to swallow the loads and one of which needs the activation quantiser's output
+layout changed. **None of it was taken here**, and the reason is the size, not
+the difficulty.
+
+## The loads, which is what this section was sent to do
+
+The answer changed when the base did, and that is the whole lesson of it.
+
+On the **fp16** base the ladder said the loads were worth a lot: hoisting all
+of them costs 16.87 against 17.68 for spreading them, **+4.8%**. On the
+**fp32** base — the kernel's actual mix — the same change is **+1.8%** (18.13
+-> 18.46). The two converts were inflating it: a block with a pipe tied up for
+four cycles has more to gain from loads issuing early, and the kernel does not
+have those converts.
+
+The engine agrees with the smaller number. An eight-statement form of
+`PN_PANEL_SDOT4` — the same 32 SDOTs in the same order, split into eight asm
+statements of four so the compiler can place the loads between them — puts
+**9 of 22 loads inside the SDOT stream** where the single statement puts 0 and
+gcc 12 puts 14. Built, `kcheck` clean, `pinfer logits` bit-identical, and
+measured against the shipped build in one window on minicpm5-1b, six pairs:
+
+| | prefill ms | decode ms | score |
+|---|---|---|---|
+| gcc 14.2, shipped single asm | 3110.4 | 3616.6 | 30.886 |
+| gcc 14.2, eight asm statements | **3087.6** | 3619.4 | 30.919 |
+| | −1.49%, se 1.18, **t = −1.26, 4/6** | +0.40%, t = +0.8 | +0.11% |
+| gcc 12.4, for reference | 2980.6 | 3610.6 | 31.263 |
+
+**Not resolved from zero**, in a window whose spreads were 2.6-4.8% — worse
+than this board's usual 2-3% and the reason the t is what it is. It is the
+right sign and about the size the fp32 block predicts (+1.8% of block x 0.39 =
++0.7% of prefill, against −1.49% measured with an se of 1.18). **Not taken**:
+a change that needs a better window to see is not a change this file should
+carry on one window's word, and it is worth a third of a percent of score if
+it is real.
+
+## Hypotheses tried
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| L1 | The panel section's table has drifted and its rows need re-measuring | **no. Every row reproduces inside 0.7%** a day later on the same board. Nothing to strike | — |
+| L2 | Then the discrepancy with `blk`/`rr` is real: find it | **found, and it is a base.** `P_BLOCK` and `P_BLOCK_RR` are built on `P_LOADW`, two `LDR d` + `FCVTL`, which is the pre-h2 pack. The shipped kernel loads fp32 scales and converts nothing. The two tables were never comparable | **this is the section's result** |
+| L3 | Re-ask order, loads, h3 and h5 on `P_LOADW32` and on four column addresses | the ladder above. gcc's block **14.69**, shipped **17.65**, ceiling as priced **18.78** | **kept (five new tests)** |
+| L4 | The order effect published as +11.3% is wrong | **yes, and low.** On the kernel's own mix it is **+13.0%** at equal instruction count and equal load form | record corrected |
+| L5 | h3 is superseded by round robin | **no, and half of it was already taken without anyone saying so.** The `MOVI` seed is +6.8% and `PN_PANEL_SDOT4` emits it; the separate-`LDR` half is +2.7% and is still on the table | h3 re-priced, split in two |
+| L6 | h5 is superseded by round robin | **no.** +1.8% composed with round robin and spread loads, against the +2.9% it was recorded at alone | h5 re-priced |
+| L7 | The loads are the other half of the gcc 14 gap | **no, on the base that counts.** +4.8% on the fp16 block and **+1.8%** on the fp32 one; the converts were inflating it | rejected |
+| L8 | Eight asm statements instead of one, so the compiler places the loads | **builds, bit-exact, 9 of 22 loads land inside, and it does not resolve from zero end to end**: −1.49% of prefill, se 1.18, t = −1.26, 4/6 | **not taken** |
+| L9 | Take the +6.4% that is left | **not attempted, and priced instead.** At this board's measured block-to-prefill exchange rate (~0.39, from the one change that has been measured both ways) it is about +1.6% of prefill and +0.4% of score, for three changes, two of which need the asm to take over the loads | priced, not taken |
+
+## Marks on earlier rows
+
+Written into the two sections concerned rather than left here:
+
+1. **"Is the prefill panel at its instruction bound?"** — its table gets a note
+   naming the base every row sits on (`P_LOADW` fp16 for the "before" row,
+   `P_LOADW32` for the rest, one activation address for all of them), and the
+   h3 and h5 rows get their re-prices and the note that "gcc will not emit
+   this" stopped being a wall when `PN_PANEL_SDOT4` went in.
+2. **"gcc 12.4 against gcc 14.2"** — its `PANEL q4_1 blk` / `PANEL q4_1 rr`
+   pair and the **+11.3%** it draws from them get the note that they are on the
+   pre-h2 fp16 base, with the +13.0% that replaces it. The same two numbers are
+   quoted in `backend/neon-dp/kernels.c`'s header and are corrected there.
+3. That section's open item "**the remaining 4.1% of prefill on gcc 14 is the
+   loads**" gets marked **answered and wrong**: the loads are +1.8% of the
+   block, the engine cannot resolve the change that captures part of them, and
+   where the rest of the 4.1% is remains unknown.
+
+## What I believe and could not prove
+
+- **That the exchange rate is ~0.39 and not something else.** It rests on one
+  change measured both ways — `PN_PANEL_SDOT4`, +20.1% of block against +4.15%
+  of prefill — and on `perf`'s 63% for the panel loop's share. Two points would
+  make it a rate; one makes it an observation with the right order of
+  magnitude. Everything in section 4 that converts block percent to prefill
+  percent inherits that, and I have written the block percent next to it every
+  time so a better rate can be applied later.
+- **That the 2.5x over-prediction is the loop and the memory system rather
+  than the block being wrong.** The synthetic has no outer loop, no pack
+  between panels, no thread barrier and an L1-resident 512-byte buffer; the
+  engine has all four. Which of them eats the difference is not measured here
+  and this file has wanted to know for two sections now.
+- **Where the rest of gcc 14's remaining 4.1% of prefill is.** Not the loads.
+  `perf` says 63% of what is left is still inside the panel loop, and the
+  block says the shipped order is within 6.4% of everything I know how to ask
+  for. Those two do not add up, and the honest statement is that the block and
+  the engine disagree about this loop by more than the effects being chased.
+  **That disagreement is now the most interesting thing in this file**, and it
+  is bigger than any of the three prizes above.
