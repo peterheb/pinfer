@@ -10,17 +10,27 @@ promotes attn_v, ffn_down and the output projection on roughly half the layers
 to Q6_K. That allocation was chosen with information we do not have, so this
 reproduces it (Q4_K -> q4_1 with the nibbles untouched, Q6_K -> q8_0 which is
 finer than what it came from) rather than inventing its own. Measured at ~5%
-perplexity over a uniform q4_1 quantized here from bf16.
+perplexity over a uniform q4_1 quantized here from bf16, and at 9.69% (t 6.62,
+2048 paired positions) on K2-Horizon-0.9B, whose weights are unusually
+quantisation-sensitive: q4_1 from bf16 is +12.15% over f32 where the same
+model's repacked Q4_K_M is +2.24%.
+
+The repack is not free in bytes. Q4_K is 4.5 bits a weight and q4_1 is 5.0;
+Q6_K is 6.5625 and q8_0 is 8.5. K2-Horizon-0.9B goes from a 666 MB GGUF at
+4.923 bits to a 772 MB .pnf at 5.716 - 7.4% larger than the flat q4_1 build
+it beats.
 
 Three things have to be right for the result to be usable, and all three have
 been wrong at some point in this converter's history:
 
-  * llama.cpp permutes q_proj and k_proj rows when it writes a GGUF, because
-    ggml rotates adjacent lanes where HuggingFace rotates the two halves of a
-    head against each other. Undo it on the way in. Getting this wrong is not
-    subtle in the weights and *is* subtle in the output: the model still writes
-    fluent sentences. `pinfer-tools compare` against a safetensors conversion
-    is what catches it.
+  * llama.cpp permutes q_proj and k_proj rows when it writes a `llama` GGUF,
+    because ggml rotates adjacent lanes there where HuggingFace rotates the two
+    halves of a head against each other. Undo it on the way in. Whether it
+    permuted at all is per-architecture and is the `GGUF_LLAMA_ARCHS` flag --
+    the K2-Horizon GGUFs are written with the NEOX rotation and are not
+    permuted. Getting this wrong is not subtle in the weights and *is* subtle
+    in the output: the model still writes fluent sentences. `pinfer-tools
+    compare` against a safetensors conversion is what catches it.
   * fp16 subnormals: ggml stores a Q6_K super-scale as one, and an exponent
     that is off by one halves a whole tensor. numpy's float16 is correct here.
   * stop tokens. A GGUF carries one eos id; a ChatML model ends its turn with
@@ -391,7 +401,8 @@ def tokenizer_from_gguf(g: Gguf, n_vocab):
 GGUF_PRETOK = {"llama-bpe": tokblob.PRETOK_LLAMA3, "smaug-bpe": tokblob.PRETOK_LLAMA3,
                "minicpm5": tokblob.PRETOK_LLAMA3,
                "lfm2": tokblob.PRETOK_LFM2, "gpt-2": tokblob.PRETOK_GPT2,
-               "smollm": tokblob.PRETOK_GPT2, "qwen35": tokblob.PRETOK_QWEN35}
+               "smollm": tokblob.PRETOK_GPT2, "qwen35": tokblob.PRETOK_QWEN35,
+               "k2-horizon": tokblob.PRETOK_K2}
 
 
 def chat_id_for(arch, model_type, name, vocab_names, granite_family=False,
@@ -453,10 +464,17 @@ def hf_chat_template(path):
     return None
 
 
-# End-of-turn tokens a checkpoint's config sometimes forgets to list. Both are
+# End-of-turn tokens a checkpoint's config sometimes forgets to list. Each is
 # structural: without them generation runs straight into the next turn, and
 # because they are control tokens nothing is printed to show it happened.
-END_OF_TURN = ("<|im_end|>", "<|eot_id|>")
+#
+# K2-Horizon-0.9B is the case that shows why the list and not the config is
+# authoritative. Its config and its GGUF both name eos 1 <|endoftext|>, its
+# chat_template.jinja closes every turn with <|ifm|im_end|> (64019) and never
+# writes <|eot_id|>, and 64024 <|eot_id|> is in its vocabulary only as an
+# unused reserved token. Scanning for the two ChatML spellings alone found
+# the one the template does not use and missed the one it does.
+END_OF_TURN = ("<|im_end|>", "<|eot_id|>", "<|ifm|im_end|>")
 
 
 def scan_stop_tokens(id_str):
@@ -470,6 +488,60 @@ def scan_stop_tokens(id_str):
 
 # ------------------------------------------------------------ GGUF: llama --
 
+# The GGUF architectures whose layer body is the one arch/llama.c builds, and
+# whether the writer permuted their q and k rows. llama.cpp writes the same
+# tensor names for all of them and the same metadata keys under the
+# architecture's own prefix, so a new one costs an entry here and a guard, not
+# a map: K2-Horizon's 255 tensors are llama's names exactly, and its band, its
+# group count and its expert count are three more keys read below. An
+# architecture that needs a different *tensor* map - lfm2's conv layers,
+# qwen35's interleaved heads - gets an arch_*.py instead.
+#
+# The permutation is the entry that cannot be guessed. It is a property of the
+# architecture, not of the file: llama.cpp rotates adjacent lanes for `llama`
+# and permutes q/k to suit, and rotates the two halves of a head for the NEOX
+# arches and does not. The K2-Horizon GGUFs come from an MBZUAI-IFM fork that
+# registered it the second way. Dequantized from the Q6_K file and measured
+# against the bf16 checkpoint, blk.0.attn_q matches at 0.0179 relative rms
+# taken straight and 1.3889 - uncorrelated - unpermuted; blk.0.attn_v, which
+# is never permuted by anyone, gives the same 1.39 when the index is applied
+# to it, so 1.39 is what a wrong answer here looks like. Nothing downstream
+# would have said so: the model still writes fluent sentences.
+GGUF_LLAMA_ARCHS = {"llama": True, "k2-horizon": False}
+
+# The tensors the map below consumes, per layer and once. Anything a GGUF
+# carries that is not here is refused rather than ignored, because the two
+# things that show up as extra tensors are both silent wrong answers: a
+# llama-3.1 GGUF's `rope_freqs.weight` holds the llama3 band as a per-dimension
+# factor, and an MoE checkpoint's `blk.N.ffn_*_exps.weight` holds the experts
+# the MLP was replaced by.
+GGUF_LLAMA_GLOBAL = ("token_embd.weight", "output.weight", "output_norm.weight")
+GGUF_LLAMA_LAYER = ("attn_norm", "attn_q", "attn_k", "attn_v", "attn_output",
+                    "ffn_norm", "ffn_gate", "ffn_up", "ffn_down")
+
+
+def gguf_leftovers(g, n_layers):
+    want = set(GGUF_LLAMA_GLOBAL)
+    for l in range(n_layers):
+        want |= {"blk.%d.%s.weight" % (l, s) for s in GGUF_LLAMA_LAYER}
+    return sorted(t.name for t in g.tensors if t.name not in want)
+
+
+def log_rope(spec, theta, head_dim):
+    """The band, and how far it moves the table it would have had without one.
+    The second line is the one worth reading, because dropping the scaling
+    prints a plausible first line and nothing else: K2-Horizon-0.9B moves 26
+    of its 32 inverse frequencies, the worst of them by 94%."""
+    log("  rope: %s" % rope.describe(spec, theta))
+    if spec["kind"] == rope.NONE:
+        return
+    base = rope.base_inv_freq(theta, head_dim)
+    got = rope.inv_freq(spec, theta, head_dim)
+    moved = np.abs(got - base) / base
+    log("  rope: %d of %d inverse frequencies change, worst by %.1f%%"
+        % (int((moved > 1e-12).sum()), len(base), 100.0 * moved.max()))
+
+
 def convert_gguf(path, out_path, opt):
     g = Gguf(path)
     opt.card = cardmeta.from_gguf(g)
@@ -479,29 +551,80 @@ def convert_gguf(path, out_path, opt):
         return convert_lfm2_gguf(g, path, out_path, opt)
     if arch == "qwen35":
         return convert_qwen35_gguf(g, path, out_path, opt)
-    if arch != "llama":
-        raise SystemExit("%s: GGUF architecture %r — only llama and lfm2 are wired up on "
-                         "the GGUF path. Adding one is a tensor-name map and a param "
-                         "block; see arch_lfm2.py for the shape of it." % (path, arch))
+    if arch not in GGUF_LLAMA_ARCHS:
+        raise SystemExit("%s: GGUF architecture %r — only %s, lfm2 and qwen35 are "
+                         "wired up on the GGUF path. Adding one is a tensor-name map "
+                         "and a param block; see arch_lfm2.py for the shape of it, or "
+                         "GGUF_LLAMA_ARCHS if it is llama's block under another name."
+                         % (path, arch, ", ".join(sorted(GGUF_LLAMA_ARCHS))))
+    return convert_llama_gguf(g, path, out_path, opt)
 
-    n_layers = g.u64("llama.block_count")
-    hidden = g.u64("llama.embedding_length")
-    n_heads = g.u64("llama.attention.head_count")
-    n_kv = g.u64("llama.attention.head_count_kv", n_heads)
-    head_dim = g.u64("llama.attention.key_length") or hidden // n_heads
-    inter = g.u64("llama.feed_forward_length")
-    vocab = g.u64("llama.vocab_size") or len(g.kv["tokenizer.ggml.tokens"])
-    eps = g.f32("llama.attention.layer_norm_rms_epsilon", 1e-6)
-    theta = g.f32("llama.rope.freq_base", 10000.0)
-    max_seq = opt.max_seq or g.u64("llama.context_length", 4096)
+
+def convert_llama_gguf(g, path, out_path, opt):
+    p = g.arch                  # llama.cpp keys every metadata entry by it
+    perm = GGUF_LLAMA_ARCHS[p]
+    n_layers = g.u64("%s.block_count" % p)
+    hidden = g.u64("%s.embedding_length" % p)
+    n_heads = g.u64("%s.attention.head_count" % p)
+    n_kv = g.u64("%s.attention.head_count_kv" % p, n_heads)
+    head_dim = g.u64("%s.attention.key_length" % p) or hidden // n_heads
+    inter = g.u64("%s.feed_forward_length" % p)
+    vocab = g.u64("%s.vocab_size" % p) or len(g.kv["tokenizer.ggml.tokens"])
+    eps = g.f32("%s.attention.layer_norm_rms_epsilon" % p, 1e-6)
+    theta = g.f32("%s.rope.freq_base" % p, 10000.0)
+    max_seq = opt.max_seq or g.u64("%s.context_length" % p, 4096)
     q_dim, kv_dim = n_heads * head_dim, n_kv * head_dim
 
+    # K2-Horizon norms each group of a row on its own; llama writes no such
+    # key and gets 1, the ordinary whole-row norm.
+    groups = g.u64("%s.attention.group_norm_groups" % p, 1) or 1
+    if groups < 1 or hidden % groups:
+        raise SystemExit("%s: group_norm_groups=%d does not divide embedding_length=%d"
+                         % (path, groups, hidden))
+    # Every larger K2 replaces the MLP with an MoE block and the attention with
+    # MoVA; neither exists in arch/llama.c. `expert_count` is what a GGUF says
+    # instead of `mlp_only_layers`, and `gguf_leftovers` below catches a fork
+    # that spelled it some other way but still wrote the expert tensors.
+    experts = g.u64("%s.expert_count" % p, 0) or 0
+    used = g.u64("%s.expert_used_count" % p, 0) or 0
+    if experts or used:
+        raise SystemExit("%s: expert_count %d, expert_used_count %d. An MoE block "
+                         "replaces the MLP in the layers that have one, and "
+                         "arch/llama.c has only the plain GQA + SwiGLU body."
+                         % (path, experts, used))
+    # The YaRN or llama3 band the file carries, read through the same module
+    # the checkpoint path reads config.json with - so that `ref --hf-config`
+    # is comparing two readings and not one reading with itself. A GGUF whose
+    # band this cannot express raises rather than converting unscaled: on
+    # K2-Horizon-0.9B the band moves 26 of 32 inverse frequencies, the worst
+    # by 94%.
+    try:
+        rspec = rope.spec_from_gguf(g.kv, p, path)
+    except rope.Unsupported as e:
+        raise SystemExit(str(e))
+    rot = g.u64("%s.rope.dimension_count" % p, head_dim)
+    if rot != head_dim:
+        raise SystemExit("%s: rope.dimension_count %d != head_dim %d, so only part "
+                         "of each head rotates. pn_rope rotates the whole head."
+                         % (path, rot, head_dim))
+    extra = gguf_leftovers(g, n_layers)
+    if extra:
+        raise SystemExit(
+            "%s: %d tensor(s) this map does not carry: %s. Each one is a layer "
+            "body or a frequency table arch/llama.c does not have, and a file "
+            "converted without it loads, runs, and is quietly a different model."
+            % (path, len(extra), ", ".join(extra[:6])))
+
     ft = g.u64("general.file_type", -1)
-    label = {0: "F32", 1: "F16", 7: "Q8_0", 15: "Q4_K_M"}.get(ft, "GGUF")
+    label = {0: "F32", 1: "F16", 2: "Q4_0", 7: "Q8_0", 15: "Q4_K_M",
+             18: "Q6_K"}.get(ft, "GGUF")
     name = opt.name or "%s (%s)" % (g.str("general.name", os.path.basename(path)), label)
-    log("%s: %d layers, hidden %d, %d/%d heads x %d, ffn %d, vocab %d"
-        % (name, n_layers, hidden, n_heads, n_kv, head_dim, inter, vocab))
-    log("  rope theta %.1f, rms eps %.3g, max_seq %d" % (theta, eps, max_seq))
+    log("%s: %d layers, hidden %d, %d/%d heads x %d, ffn %d, vocab %d%s"
+        % (name, n_layers, hidden, n_heads, n_kv, head_dim, inter, vocab,
+           ", norm in %d groups" % groups if groups > 1 else ""))
+    log("  rms eps %.3g, max_seq %d, q/k rows %s"
+        % (eps, max_seq, "un-permuted on the way in" if perm else "taken straight"))
+    log_rope(rspec, theta, head_dim)
 
     tok_blob, id_str = tokenizer_from_gguf(g, vocab)
     pre = g.str("tokenizer.ggml.pre", "")
@@ -510,7 +633,7 @@ def convert_gguf(path, out_path, opt):
                          "(see core/tokdata.h)" % pre)
 
     tied = "output.weight" not in g.by_name
-    chat = chat_id_for("llama", "", name, set(id_str),
+    chat = chat_id_for(p, "", name, set(id_str),
                        template=g.str("tokenizer.chat_template", ""))
     b = Build("llama", name, opt.wtype, pnf.SRC_GGUF, opt)
     b.u32("n_layers", n_layers)
@@ -530,7 +653,9 @@ def convert_gguf(path, out_path, opt):
     b.u32("head_dim", head_dim)
     b.u32("intermediate", inter)
     b.f32("rope_theta", theta)
+    rope.write_params(b, rspec)
     b.u32("qk_norm", 0)
+    b.u32("norm_groups", groups)
     log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
 
     census = {}
@@ -556,8 +681,10 @@ def convert_gguf(path, out_path, opt):
         add("lm_head", "output.weight", vocab, hidden, lmh_forced)
     for l in range(n_layers):
         add("l%d.attn_norm" % l, "blk.%d.attn_norm.weight" % l, 1, hidden, pnf.F32)
-        add("l%d.wq" % l, "blk.%d.attn_q.weight" % l, q_dim, hidden, perm_heads=n_heads)
-        add("l%d.wk" % l, "blk.%d.attn_k.weight" % l, kv_dim, hidden, perm_heads=n_kv)
+        add("l%d.wq" % l, "blk.%d.attn_q.weight" % l, q_dim, hidden,
+            perm_heads=n_heads if perm else 0)
+        add("l%d.wk" % l, "blk.%d.attn_k.weight" % l, kv_dim, hidden,
+            perm_heads=n_kv if perm else 0)
         add("l%d.wv" % l, "blk.%d.attn_v.weight" % l, kv_dim, hidden)
         add("l%d.wo" % l, "blk.%d.attn_output.weight" % l, hidden, q_dim)
         add("l%d.ffn_norm" % l, "blk.%d.ffn_norm.weight" % l, 1, hidden, pnf.F32)
@@ -784,13 +911,7 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
            ", q/k norm" if qk_norm else "",
            ", no RoPE on every %dth layer" % nope if nope else "",
            ", norm in %d groups" % groups if groups > 1 else ""))
-    log("  rope: %s" % rope.describe(rspec, theta))
-    if rspec["kind"] != rope.NONE:
-        base = rope.base_inv_freq(theta, head_dim)
-        got = rope.inv_freq(rspec, theta, head_dim)
-        moved = np.abs(got - base) / base
-        log("  rope: %d of %d inverse frequencies change, worst by %.1f%%"
-            % (int((moved > 1e-12).sum()), len(base), 100.0 * moved.max()))
+    log_rope(rspec, theta, head_dim)
     if gran is not None:
         log(gran.describe())
 
