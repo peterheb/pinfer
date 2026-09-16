@@ -22,6 +22,8 @@
  * PN_AB_SMODE    a deliberately wrong softmax, run only to price a ceiling:
  *                1 sum in float, 2 no max pass, 3 no normalise pass,
  *                4 no exponential, 5 vector max pass, 6 the kernel's rowmax
+ * PN_AB_PREPS    profiled passes per path; the scores/softmax/accum line is
+ *                then medians rather than one pass (default 1)
  */
 #include "pinfer.h"
 #include "kernels.h"
@@ -147,14 +149,27 @@ static int cmpd(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
+/* Medians of PREPS profiled passes rather than one: a single pass separates
+ * scores from accum but spreads 2-4%, which is the size of some of the
+ * effects being weighed against each other. */
+static int PREPS = 1;
+
 static void prof_line(const char *tag, int path, int nth) {
-    memset(t_sc, 0, sizeof t_sc); memset(t_sm, 0, sizeof t_sm);
-    memset(t_ac, 0, sizeof t_ac);
-    run(path, 1);
-    double a = 0, b = 0, c = 0;
-    for (int i = 0; i < nth; i++) { a += t_sc[i]; b += t_sm[i]; c += t_ac[i]; }
-    printf("%-5s scores %7.2f  softmax %7.2f  accum %7.2f ms  (core-ms, %d threads)\n",
-           tag, a, b, c, nth);
+    double sc[64], sm[64], ac[64];
+    int r = PREPS > 64 ? 64 : PREPS;
+    for (int k = 0; k < r; k++) {
+        memset(t_sc, 0, sizeof t_sc); memset(t_sm, 0, sizeof t_sm);
+        memset(t_ac, 0, sizeof t_ac);
+        run(path, 1);
+        double a = 0, b = 0, c = 0;
+        for (int i = 0; i < nth; i++) { a += t_sc[i]; b += t_sm[i]; c += t_ac[i]; }
+        sc[k] = a; sm[k] = b; ac[k] = c;
+    }
+    qsort(sc, (size_t)r, sizeof(double), cmpd);
+    qsort(sm, (size_t)r, sizeof(double), cmpd);
+    qsort(ac, (size_t)r, sizeof(double), cmpd);
+    printf("%-5s scores %7.2f  softmax %7.2f  accum %7.2f ms  (core-ms, %d threads,"
+           " medians of %d)\n", tag, sc[r / 2], sm[r / 2], ac[r / 2], nth, r);
 }
 
 int main(int argc, char **argv) {
@@ -170,6 +185,8 @@ int main(int argc, char **argv) {
     if (SROW < NPOS + 64) SROW = NPOS + 64;
     SMODE = (e = getenv("PN_AB_SMODE")) ? atoi(e) : 0;
     KSOFT = getenv("PN_AB_KSOFT") != NULL;
+    PREPS = (e = getenv("PN_AB_PREPS")) ? atoi(e) : 1;
+    if (PREPS < 1) PREPS = 1;
     pn_pool_start(nth);
     nth = pn_pool_size();
     if (nth > 8) nth = 8;

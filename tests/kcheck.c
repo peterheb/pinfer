@@ -578,8 +578,24 @@ int main(int argc, char **argv) {
     check_attn_n(64, 5, 256);
     check_attn_n(64, 5, 257);
     check_attn_n(64, 8, 1);
+    /* head_dim 128 and 256 now have a literal case of their own for every
+     * group size (CLIMB.md h4b2), so every one of those bodies is checked
+     * against the per-position pair, either side of the accumulate's chunk. */
     check_attn_n(256, 4, 130);  /* head_dim 256: chunk 64, so three of them */
+    check_attn_n(256, 4, 512);  /* Spark-X2.5 4B, a sliding layer at the cap */
+    check_attn_n(256, 8, 65);
+    check_attn_n(256, 16, 64);
+    check_attn_n(256, 5, 63);
+    check_attn_n(256, 3, 1);
+    check_attn_n(256, 2, 129);
+    check_attn_n(256, 1, 128);
     check_attn_n(128, 3, 70);
+    check_attn_n(128, 4, 128);
+    check_attn_n(128, 8, 129);
+    check_attn_n(128, 16, 1);
+    check_attn_n(128, 5, 127);
+    check_attn_n(128, 2, 63);
+    check_attn_n(128, 1, 64);
     check_attn_n(68, 5, 33);    /* head_dim past the 16-wide accumulate slice */
     check_attn_n(5, 5, 9);      /* and one with no vector iteration at all */
     check_attn_n(96, 7, 40);    /* a group with no case of its own */
