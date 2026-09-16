@@ -1040,6 +1040,15 @@ void pn_k_delta_step(float *S, uint32_t dk, uint32_t dv,
  * what makes attention cheap: the fp16->fp32 conversion costs more than the
  * multiply-add it feeds. A 16-head / 2-kv-head model gives G = 8; the switch
  * makes G a literal so the accumulator array lives in registers.
+ *
+ * G = 5 (40 q heads over 8 kv, Granite 4.2-3B) is a case here rather than in
+ * the fours-plus-remainder path below, which served it as a dotx4 plus a
+ * dotx1 and so walked the row twice: one token's attention over a 44.6 MB
+ * cache 18.3 -> 16.0 ms, prefill 31.80 -> 32.25 tok/s. Bit-identical to the
+ * two calls it replaces - same lanes, same fold - and it does not cost either
+ * entry point its inlining (nm -S finds no pn_k_attn_scores). Decode did not
+ * move: this loop is issue bound, so what it saves is the op count and not
+ * the halved cache read.
  */
 #define PN_DOTX_BODY(G)                                                        \
     do {                                                                       \
@@ -1125,6 +1134,7 @@ void pn_k_attn_scores(float *out, const float *q, uint32_t qs, uint32_t G,
     switch (G) {
     case 16: PN_DOTX_BODY(16); return;
     case 8:  PN_DOTX_BODY(8);  return;
+    case 5:  PN_DOTX_BODY(5);  return;
     case 4:  PN_DOTX_BODY(4);  return;
     case 3:  PN_DOTX_BODY(3);  return;
     case 2:  PN_DOTX_BODY(2);  return;
@@ -1138,6 +1148,7 @@ void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
     switch (G) {
     case 16: PN_AXPYX_BODY(16); return;
     case 8:  PN_AXPYX_BODY(8);  return;
+    case 5:  PN_AXPYX_BODY(5);  return;
     case 4:  PN_AXPYX_BODY(4);  return;
     case 3:  PN_AXPYX_BODY(3);  return;
     case 2:  PN_AXPYX_BODY(2);  return;

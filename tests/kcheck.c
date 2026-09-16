@@ -455,10 +455,12 @@ int main(int argc, char **argv) {
     check_attn(64, 1);
     check_attn(128, 4);
     check_attn(96, 8);
-    /* group counts that are not one of the specialised sizes: 3 is its own
-     * case, 5 and 7 go through the fours-plus-remainder path */
+    /* group counts that are not one of the specialised sizes: 3 and 5 are
+     * their own cases, 7 goes through the fours-plus-remainder path */
     check_attn(128, 3);
-    check_attn(64, 5);
+    check_attn(64, 5);    /* 40 q heads over 8 kv heads */
+    check_attn(68, 5);    /* and the same group with a head_dim past the 8-lane unroll */
+    check_attn(5, 5);     /* G=5 with no vector iteration at all */
     check_attn(96, 7);
     check_store_f16();
     check_shortconv();
