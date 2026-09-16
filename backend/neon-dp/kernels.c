@@ -536,24 +536,38 @@ static inline void pn_transpose4(int8_t *dst, const uint32x4_t v[PN_PR]) {
 }
 
 /* pq gets [block][8 groups][4 rows][4 k]; pd/pm get the four rows' scales
- * side by side so one load feeds the whole accumulator. */
-static void pack_q4_panel(int8_t *pq, uint16_t *pd, uint16_t *pm,
+ * side by side so one load feeds the whole accumulator.
+ *
+ * The scales are widened to fp32 here rather than in the inner loop. Stored as
+ * fp16 they cost two FCVTLs per block per column group, and on the A76 an
+ * FCVTL is not an ordinary vector op: tests/isabench measures it at one every
+ * two cycles, where SDOT, FMLA, ADD and a 128-bit load all sustain two per
+ * cycle. Two of them sit against thirty-two SDOTs. Converting in the pack
+ * instead costs one FCVTL per block per *panel* rather than one per block per
+ * column group - for a 64-column chunk, sixteen times fewer - and the inner
+ * loop gets a plain 128-bit load. It is one net instruction out of the block's
+ * eighty-one and it is worth 4.8% of the panel. fp16 to fp32 is exact either
+ * way, so the logits do not move. */
+static void pack_q4_panel(int8_t *pq, float *pd, float *pm,
                           const char *base, size_t row_bytes, uint32_t cols) {
     const uint32_t nb = cols / PN_QK;
     const uint8x16_t mask = vdupq_n_u8(0x0F);
     for (uint32_t b = 0; b < nb; b++) {
         uint32x4_t k0[PN_PR], k1[PN_PR];
+        uint16_t hd[PN_PR], hm[PN_PR];
         for (uint32_t r = 0; r < PN_PR; r++) {
             const char *row = base + (size_t)r * row_bytes;
             const uint16_t *wd = (const uint16_t *)row;
             const uint8_t *wq = (const uint8_t *)row + pn_q4_qoff(cols);
-            pd[b * PN_PR + r] = wd[b];
-            pm[b * PN_PR + r] = wd[nb + b];
+            hd[r] = wd[b];
+            hm[r] = wd[nb + b];
             uint8x16_t p  = vld1q_u8(wq + (size_t)b * (PN_QK / 2));
             uint8x16_t lo = vandq_u8(p, mask), hi = vshrq_n_u8(p, 4);
             k0[r] = vreinterpretq_u32_u8(vzip1q_u8(lo, hi));   /* k =  0..15 */
             k1[r] = vreinterpretq_u32_u8(vzip2q_u8(lo, hi));   /* k = 16..31 */
         }
+        vst1q_f32(pd + b * PN_PR, vcvt_f32_f16(vld1_f16((const __fp16 *)hd)));
+        vst1q_f32(pm + b * PN_PR, vcvt_f32_f16(vld1_f16((const __fp16 *)hm)));
         int8_t *o = pq + (size_t)b * (PN_PR * PN_QK);
         pn_transpose4(o,      k0);
         pn_transpose4(o + 64, k1);
@@ -565,19 +579,21 @@ static void pack_q4_panel(int8_t *pq, uint16_t *pd, uint16_t *pm,
  * unpacking removed — but it needs no per-block min, and paying for a zero
  * min in the inner loop would cost an FMA per 32 weights per column. So the
  * min term is compiled out rather than zeroed. */
-static void pack_q8_panel(int8_t *pq, uint16_t *pd,
+static void pack_q8_panel(int8_t *pq, float *pd,
                           const char *base, size_t row_bytes, uint32_t cols) {
     const uint32_t nb = cols / PN_QK;
     for (uint32_t b = 0; b < nb; b++) {
         uint32x4_t k0[PN_PR], k1[PN_PR];
+        uint16_t hd[PN_PR];
         for (uint32_t r = 0; r < PN_PR; r++) {
             const char *row = base + (size_t)r * row_bytes;
             const uint16_t *wd = (const uint16_t *)row;
             const int8_t *wq = (const int8_t *)row + pn_q8_qoff(cols);
-            pd[b * PN_PR + r] = wd[b];
+            hd[r] = wd[b];
             k0[r] = vreinterpretq_u32_s8(vld1q_s8(wq + (size_t)b * PN_QK));
             k1[r] = vreinterpretq_u32_s8(vld1q_s8(wq + (size_t)b * PN_QK + 16));
         }
+        vst1q_f32(pd + b * PN_PR, vcvt_f32_f16(vld1_f16((const __fp16 *)hd)));
         int8_t *o = pq + (size_t)b * (PN_PR * PN_QK);
         pn_transpose4(o,      k0);
         pn_transpose4(o + 64, k1);
@@ -616,8 +632,8 @@ static void pack_q8_panel(int8_t *pq, uint16_t *pd,
               w2 = vld1q_s8(W + 32), w3 = vld1q_s8(W + 48),                    \
               w4 = vld1q_s8(W + 64), w5 = vld1q_s8(W + 80),                    \
               w6 = vld1q_s8(W + 96), w7 = vld1q_s8(W + 112);                   \
-    float32x4_t d4 = vcvt_f32_f16(vld1_f16((const __fp16 *)(pd + b * PN_PR))); \
-    float32x4_t m4 = vcvt_f32_f16(vld1_f16((const __fp16 *)(pm + b * PN_PR)))
+    float32x4_t d4 = vld1q_f32(pd + b * PN_PR);                                \
+    float32x4_t m4 = vld1q_f32(pm + b * PN_PR)
 
 #define PN_PANEL_COL_Q8(acc, xqp, xdp)                                         \
     do {                                                                       \
@@ -641,13 +657,13 @@ static void pack_q8_panel(int8_t *pq, uint16_t *pd,
               w2 = vld1q_s8(W + 32), w3 = vld1q_s8(W + 48),                    \
               w4 = vld1q_s8(W + 64), w5 = vld1q_s8(W + 80),                    \
               w6 = vld1q_s8(W + 96), w7 = vld1q_s8(W + 112);                   \
-    float32x4_t d4 = vcvt_f32_f16(vld1_f16((const __fp16 *)(pd + b * PN_PR)))
+    float32x4_t d4 = vld1q_f32(pd + b * PN_PR)
 
 /* four rows x every column of the chunk. Four columns at a time: the panel
  * load is the expensive part of the block and four independent accumulators
  * amortise it while keeping the FMA chains apart. */
 static void panel_gemm(float *out, uint32_t out_stride, uint32_t r0, uint32_t nb,
-                       const int8_t *pq, const uint16_t *pd, const uint16_t *pm,
+                       const int8_t *pq, const float *pd, const float *pm,
                        const pn_act8 *a) {
     const uint32_t T = a->T;
     uint32_t t = 0;
@@ -688,7 +704,7 @@ static void panel_gemm(float *out, uint32_t out_stride, uint32_t r0, uint32_t nb
 }
 
 static void panel_gemm_q8(float *out, uint32_t out_stride, uint32_t r0, uint32_t nb,
-                          const int8_t *pq, const uint16_t *pd,
+                          const int8_t *pq, const float *pd,
                           const pn_act8 *a) {
     const uint32_t T = a->T;
     uint32_t t = 0;
@@ -726,12 +742,12 @@ static void panel_gemm_q8(float *out, uint32_t out_stride, uint32_t r0, uint32_t
 
 /* ------------------------------------------------------------ scratch --- */
 
-/* [ 4 rows of quants | their interleaved fp16 scale and min ] then, on a
+/* [ 4 rows of quants | their interleaved fp32 scale and min ] then, on a
  * fresh cache line, one unpacked row for the leftovers after the panels.
  * Both live in the one per-thread block the caller hands over. */
 static inline size_t pn_panel_bytes(uint32_t widest) {
     size_t nbmax = (size_t)widest / PN_QK + 1;
-    return ((size_t)PN_PR * widest + 2 * PN_PR * nbmax * sizeof(uint16_t) + 63)
+    return ((size_t)PN_PR * widest + 2 * PN_PR * nbmax * sizeof(float) + 63)
            & ~(size_t)63;
 }
 
@@ -768,9 +784,9 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
 
     /* Prefill: repack four rows at a time into the by-element SDOT panel,
      * then run every column of the chunk against it. */
-    int8_t   *pq = (int8_t *)scratch;
-    uint16_t *pd = (uint16_t *)(pq + (size_t)PN_PR * cols);
-    uint16_t *pm = pd + (size_t)nb * PN_PR;
+    int8_t *pq = (int8_t *)scratch;
+    float  *pd = (float *)(pq + (size_t)PN_PR * cols);   /* 4*cols is 128-aligned */
+    float  *pm = pd + (size_t)nb * PN_PR;
     uint32_t r = r0;
     if (q4) {
         for (; r + PN_PR <= r1; r += PN_PR) {

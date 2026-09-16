@@ -1043,3 +1043,284 @@ run-to-run spread.
    threads is this board's "the file is resident" signature. Re-warm with
    `cat model.pnf > /dev/null` (0.34 s warm, tens of seconds cold) and throw
    the window away.
+
+# Is the prefill panel at its instruction bound? — 2026-09-16
+
+Board: syl-demo, the same Pi 5 and the same conditions as the three sections
+above — desktop session stopped, `performance` governor, `scaling_cur_freq`
+2400000 read before and after every batch, 16 KB pages, gcc 14.2.
+
+Health, every batch: `throttled=0x0` at every reading, start to finish. Idle
+48.3 C, 51-65 C between batches, **peak 67.5 C** — 1.6 C above the previous
+section's peak and still not a throttle. `scaling_cur_freq` 2400000 on every
+reading, and `tests/isabench` refuses its own run if the frequency moves
+between its first and last test; it never did.
+
+The previous section closed with a number it did not believe:
+
+> The panel is still at ~66% of its own instruction-issue bound (124.4 GMAC/s
+> = 12.96 MAC/cycle/core against ~19.7 for 13 vector ops per 128 MACs at
+> 2/cycle). I could not attribute the rest — likely SDOT issue restrictions
+> rather than the mix.
+
+Both halves of that are wrong, and they are wrong in opposite directions. The
+A76 *does* issue two SDOTs per cycle, so the arithmetic ceiling is 32
+MAC/cycle/core and not 19.7. And the panel is not at 66% of its bound: it is
+at **98.7%** of what its own instruction stream can issue. The whole of the
+gap to 32 is the forty-nine instructions per block that are not SDOTs, and
+none of it is a stall.
+
+## A fourth instrument: `tests/isabench`
+
+Nothing in the tree could answer "how many SDOTs per cycle", so the first
+thing written was a microbenchmark that asks the core directly. Each test is a
+loop of sixteen *independent* instructions — sixteen destination registers, so
+no chain ever waits on its own latency — written in inline asm so that no
+compiler decides what is emitted. It pins itself to cpu0, reads
+`scaling_cur_freq` before and after and voids the run if it moved, and prints
+cycles per instruction at 2.4 GHz.
+
+    ./tests/isabench [reps] [Miters]
+
+One core, on purpose: the question is what one core issues. Three reps, best
+of, and every number below reproduced to better than 0.5% across six runs
+spread over two hours.
+
+| instruction | cyc/ins | per cycle | |
+|---|---|---|---|
+| `SDOT v.16b` | **0.500** | **2** | 32.0 MAC/cycle |
+| `SDOT v.4b[i]` (by element) | **0.500** | **2** | 32.0 MAC/cycle — the same |
+| `UDOT v.16b` | 0.500 | 2 | |
+| `FMLA v.4s` / `FMLA v.s[i]` | 0.500 | 2 | |
+| `FMUL v.s[i]`, `ADD v.4s`, `TRN1 v.4s` | 0.500 | 2 | |
+| `LDR q` (128-bit), `LDR d`, `LDR s` | 0.500 | 2 | from L1 |
+| `LDP q,q` | 1.001 | 1 | same bytes, half the instructions |
+| `MOVI v.4s, #0` | **0.281** | **3.55** | a zero idiom, renamed |
+| `SCVTF v.4s` | **2.002** | **0.5** | |
+| `FCVTL v.4s, v.4h` | **2.001** | **0.5** | |
+| `MLA v.4s` (integer) | 2.001 | 0.5 | |
+
+So the assumption this section was sent to test is **false**: `SDOT` is not
+restricted to one pipe on the A76. Both the vector and the by-element form
+sustain two per cycle, and the by-element form — which is what the panel uses
+and which nobody had measured separately — is not one cycle slower.
+
+**`SDOT`'s accumulator latency is 1.** Sweeping the number of independent
+chains, sixteen SDOTs per iteration spread over N accumulators:
+
+| chains | 1 | 2 | 3 | 4 | 5 | 6 | 8 |
+|---|---|---|---|---|---|---|---|
+| cyc/ins | **1.001** | 0.501 | 0.500 | 0.501 | 0.500 | 0.501 | 0.500 |
+
+A dependent chain of SDOTs runs at one per cycle and *two* independent chains
+already saturate both pipes. That kills the obvious hypothesis before it costs
+a bench batch: the panel's four columns are four chains of eight, and the
+chain is not what is holding it. (`FMLA` is the opposite — latency 2, one
+chain 2.001 cyc/ins, four chains 0.500. The panel's four column accumulators
+are exactly the four it needs.)
+
+**The converts are the expensive instructions, and they own a pipe.** Mixing
+eight SDOTs with eight of something else, sixteen instructions per iteration:
+
+| mix | cyc/ins | reading |
+|---|---|---|
+| 8 `SDOT` + 8 `ADD` | 0.500 | free: both pipes, 2/cycle throughout |
+| 8 `SDOT` + 8 `LDR q` | **0.266** | 3.76 ins/cycle — loads and SDOTs fully co-issue |
+| 8 `SDOT` + 8 `FMLA` | 0.530 | very nearly free |
+| 8 `SDOT` + 8 `SCVTF` | **1.000** | the SCVTFs take 32 cycles; the SDOTs hide inside |
+| 8 `SDOT` + 8 `FCVTL` | **1.001** | the same |
+| 8 `SDOT` + 8 `MLA` | 1.110 | |
+
+A convert holds one pipe for two cycles and the other pipe stays open — so a
+convert is not "one instruction", it is four SDOT slots.
+
+## The panel's own block, in isolation
+
+`isabench` then runs the panel's actual inner block as asm over an
+L1-resident panel: `PN_PANEL_LOADW` plus four `PN_PANEL_COL`s, 512 MACs (four
+rows, thirty-two k, four columns), no pack, no memory system, no outer loop.
+That is the panel's instruction-issue bound with everything else removed.
+
+| block | MAC/cycle | |
+|---|---|---|
+| raw `SDOT`, nothing else | **32.00** | the arithmetic ceiling |
+| the 32 SDOTs + the weight loads only, whole epilogue gone | 23.67 | |
+| **exactly what gcc emitted, before this section** | **13.92** | LDP-paired loads, MOV seed, 2 FCVTL |
+| **exactly what gcc emits now** | **14.63** | the two FCVTLs gone |
+| by hand: separate LDRs and a fresh `MOVI` seed | 15.86 | gcc will not emit this, see h3 |
+| + the activation scales transposed to `[block][column]` | 16.32 | not implemented, see h5 |
+| + `SCVTF` deleted outright (not implementable) | 16.32 | |
+| + the activation loads deleted too (not implementable) | 16.54 | |
+| q8_0 block, before / after | 16.88 / 17.63 | no per-block min to pay for |
+
+And the real kernel, `tests/gemvbench` at T = 64 over the whole of
+`spark-4b`, four threads, the engine's own row split, 2715.8 MB a pass:
+
+| | GMAC/s | MAC/cycle/core | vs its own block |
+|---|---|---|---|
+| before | 131.9 | 13.74 | **98.7%** of 13.92 |
+| after | 138.2 | 14.40 | **98.4%** of 14.63 |
+
+**That is the answer to this section's question.** The panel is within 1.5% of
+the throughput of its exact instruction stream, measured with no memory
+system, no pack and no loop around it. There is no stall to find, no prefetch
+to add, no scheduling to fix. Every remaining percent is an instruction that
+has to stop being issued.
+
+The block is 81 instructions for 512 MACs — 6.3 MACs per instruction where
+`SDOT` alone gives 16. The 49 that are not SDOTs are: 8 weight loads (128
+bytes of packed quants, irreducible), 8 activation loads (4 columns x 32
+bytes, irreducible), 2 scale loads, 8 scalar activation-scale loads, 4 `MOVI`,
+4 `SCVTF`, 4 `FMUL`, 8 `FMLA`, 2 `FCVTL` and 4 address adds. The float
+epilogue is 30 of the 81.
+
+## Hypotheses tried
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| h1 | **Measure the machine before arguing about it.** Establish `SDOT` (both forms), `FMLA`, `ADD`, the loads and the converts on a real A76 | `tests/isabench`, the tables above. **SDOT dual-issues, accumulator latency 1, and the converts run at one per two cycles and occupy a pipe.** The panel's assumed 19.7 MAC/cycle bound was wrong; the real arithmetic ceiling is 32.0 and the real bound *for this instruction mix* is 13.92 | **kept (instrument)** |
+| h2 | **Widen the fp16 scales to fp32 in the pack.** `PN_PANEL_LOADW` did `LDR d` + `FCVTL` twice per block per column group. The pack runs once per panel and the block loop once per column group, so for a 64-column chunk the same convert was being done sixteen times over | **yes, and it is this section's win.** Block 13.92 -> 14.63 MAC/cycle; `gemvbench` over the whole of spark-4b, builds alternating, **131.9 -> 138.2 GMAC/s (+4.8%)**, and +3.5% on lfm2.5-1.2b, +5.5% on granite-4.2-3b. One net instruction out of 81 (`perf`: 131.59 -> 130.21 G instructions a pass, -1.04%) buys 3.3% of the cycles, because the instruction removed was worth four SDOT slots. fp16 to fp32 is exact either way, so **`pinfer logits` over 70 ids is byte-identical on spark-4b, granite-4.2-3b and lfm2.5-1.2b, on the int8 path and on `PN_NO_I8`** | **kept** |
+| h3 | **Ask for `MOVI` by name.** The SDOT seed is a zero, and `MOVI v.4s, #0` is a renamed zero idiom at 3.55/cycle while gcc hoists the constant and issues `MOV vd.16b, vz.16b` per column — a real vector op at the head of the chain. In isolation that is worth 7% (15.86 against 14.74 MAC/cycle) | **no — rejected by the real kernel, 4 rounds, unambiguous.** An `asm volatile("movi %0.4s, #0")` produces the wanted instruction: the emitted loop is 80 instructions either way, `MOVI` in place of `MOV`, nothing else changed. It measured **129.2 GMAC/s against 138.4 for the same build without it, and 131.9 for the baseline** — a 7% loss where the block said a 7% win. A `volatile` asm cannot be moved, and pinning four of them per block costs the scheduler more than the zero idiom returns. **The synthetic block is a valid instrument for the cost of an instruction mix and not for the cost of a barrier on what the compiler may schedule** | reverted |
+| h4 | **The 1.5 x 2^23 bias trick instead of `SCVTF`.** Seed the SDOT chain at `0x4B400000` rather than zero; the int32 sum then *is* `12582912.0 + dot` as a float with no convert at all, and one `FSUB` at 0.5 cyc/ins takes the bias off where `SCVTF` costs 2. Exact for \|dot\| < 2^22, which a 32-product block cannot approach | **no, and the block says why.** 14.47 MAC/cycle against 15.42, and 15.34 against 15.86 with the fp32 scales. The trick trades a 2-cycle `SCVTF` for a 0.5-cycle `FSUB`, but it also trades the free `MOVI` seed for a real `MOV` from the constant register — h3's instruction, and h3's cost. The two cancel and then some. Not written into the kernel | not written |
+| h5 | **Transpose the activation scales to `[block][column]`.** The epilogue loads `xd[b]` and `xs[b]` as eight 32-bit scalars per block; with the four columns of a group adjacent they would be two 128-bit loads and two by-element multiplies | **measured at +2.9% of the block (15.86 -> 16.32) and not taken.** It needs the quantiser's output layout changed, which `pn_k_act_deinterleave`, the decode kernel and the small-T kernel all read, or a transpose into scratch that `pn_k_scratch_bytes` cannot size because it is not told T. +2.9% of the panel is about +0.2% of score. **This is the largest remaining identified item and its number is on the table for whoever wants it** | not written |
+| h6 | **`PN_PR = 8`** — eight rows per panel, two accumulators per column, halving the activation re-reads per weight byte. Never swept | **not reachable on this register file, and the arithmetic says so before a line is written.** Eight rows need sixteen weight vectors live; four columns then need eight accumulators; that is 24 of 32 before the two activation vectors, the two int32 sums, four scale vectors and a temp. Eight rows x *two* columns fits, but it spends the sixteen weight loads over two columns instead of four, which is the opposite of what the previous section's group-width sweep found. A synthetic 8-row block that cheats on registers reads 16.35 MAC/cycle against 15.42 — a real one would spill, and spills are loads | not written |
+| h7 | gcc pairs the eight weight loads into four `LDP q,q`; separate `LDR q`s are 1.6% better in the block (15.86 against 15.61) | true and not actionable: `LDP` moves the same bytes in half the instructions and there is no clean way to refuse it. Recorded so nobody measures it twice | — |
+
+## Before and after
+
+Fifteen pairs of the two builds alternating in one window on `spark-4b`, which
+is the only end-to-end measurement here with any authority. Milliseconds
+(hazard 6), first run discarded, `tests/membw` on the model file 13.84 / 12.89
+GB/s at the start.
+
+| | prefill ms | decode ms | |
+|---|---|---|---|
+| before | 18174.4 | 15295.6 | medians of 15 |
+| after | **17951.4** | 15302.5 | |
+| median delta | **-1.23%** | +0.05% | |
+| mean of the 15 pair deltas | **-1.36%**, se 0.33, **t = -4.10**, new wins **13/15** | -0.03%, se 0.19, t = -0.16 | |
+| within-batch spread | 3.33% / 2.91% | 3.07% / 0.99% | |
+
+| | prefill | decode | score |
+|---|---|---|---|
+| before | 18174.4 ms = 28.17 tok/s | 15295.6 ms = 4.1842 tok/s | 6.7400 |
+| after | **17951.4 ms = 28.52 tok/s** | 15302.5 ms = 4.1823 tok/s | **6.7586** |
+| | **-1.23%** | unchanged (t = -0.16) | **+0.28%** |
+
+Holding decode at the paired value, which is the honest reading of a change
+that cannot enter the decode kernel, the claim is **prefill +1.24% tok/s,
+decode unchanged, score +0.31%**.
+
+Two other models, each file warmed twice and `membw`-checked before its own
+window, six pairs each:
+
+| model | prefill before -> after | decode | panel probe |
+|---|---|---|---|
+| lfm2.5-1.2b (792 MB) | 5172.6 -> **5021.8 ms (-2.92%)**, mean pair -2.39%, t = -3.64, **6/6** | 4505.8 -> 4454.6 ms (-1.14%, t = -2.27, and the change cannot enter the decode kernel) | 133.1 -> 137.8 GMAC/s (+3.5%) |
+| granite-4.2-3b (2403 MB) | 15615.1 -> **15390.8 ms (-1.44%)**, mean pair -2.53%, t = -2.18, **6/6** | 12912.1 -> 12882.0 ms (-0.23%, t = -0.41) | 133.6 -> 141.0 GMAC/s (+5.5%) |
+
+Scores, holding decode at the paired value: lfm2.5-1.2b **+0.74%**,
+granite-4.2-3b **+0.36%**, spark-4b **+0.31%**.
+
+## The probe and the engine disagree, and only on the 4B
+
+This is the part of the section that is not resolved, and it is worth more
+than the win.
+
+`tests/gemvbench` runs `pn_k_gemm_i8` at T = 64 over the model's real weights
+with the engine's real row split — the same 2715.8 MB, the same four threads,
+the same T the engine uses (`PN_CHUNK` is 64) — and says **+4.8%**. The
+engine's prefill, fifteen alternating pairs, says **-1.23%**. `perf` says
+mm_worker is 86-88% of a prefill-dominated run, so those two cannot both be
+right: +4.8% of 87% is -4.2% of prefill.
+
+What was checked, and closes:
+
+- **The two binaries run the same loop.** Disassembling `mm_worker` out of
+  the shipped `./pinfer` finds the q4_1 four-column panel loop at 81
+  instructions with 2 `FCVTL` before and **80 instructions with none** after —
+  identical to the standalone compile and to what `gemvbench` links.
+- **The instruction accounting closes.** `perf stat` on the engine, prefill
+  only: 399.94 -> 396.29 G instructions, **-0.91%**. Predicted from the loop:
+  1 instruction out of 81, times the panel's 87.8% share, is -1.08%.
+- **The cycle accounting closes for the probe and not for the engine.**
+  `gemvbench`: 57.97 -> 56.05 G cycles, -3.3%, for a -1.04% instruction
+  change — superlinear exactly as a convert-pipe instruction should be. The
+  engine: 169.85 -> 167.99 G cycles, **-1.10%**. Same loop, same removal, a
+  third of the payoff.
+
+What the ratio does across models:
+
+| model | file | probe | prefill (median of 6-15 pairs) | ratio |
+|---|---|---|---|---|
+| lfm2.5-1.2b | 792 MB | +3.5% | -2.92% | **0.83** |
+| granite-4.2-3b | 2403 MB | +5.5% | -1.44% | **0.26** |
+| spark-4b | 2726 MB | +4.8% | -1.23% | **0.26** |
+| (previous section, spark-4b) | 2726 MB | +6.3% | -4.5% | 0.71 |
+
+**The two files that do not comfortably fit the page cache give 0.26 and the
+one that does gives 0.83**, which is the reading: on a 2.4-2.7 GB file against
+a 3.3 GB cache the engine's prefill is partly paying to move the weights, and
+a compute win is partly absorbed, while `gemvbench` reads the same bytes and
+does nothing else with them. Against that reading stands the previous
+section's 0.71, on the same file with the same instrument, unexplained. So it
+is recorded as a pattern, not a mechanism. **Weigh a `gemvbench` panel number
+against end-to-end pairs before believing it; on this board the panel probe
+overstated the 4B's prefill win by about four times.**
+
+The first granite batch was **voided and re-taken**: run in a window where
+`pinfer logits` had already walked the file twice, it read prefill 22918 /
+15912 / 17806 / 17397 / 16429 ms for the *same* build — a 44% spread, hazard 7
+exactly as the previous section describes it. The numbers in the table above
+are from a second window, re-warmed with `cat`, `membw` 13.82 / 13.41 GB/s,
+nothing else touched.
+
+## No regression
+
+- `tests/kcheck` passes on the board against `spark-4b`, `granite-4.2-3b` and
+  `lfm2.5-1.2b`. No new case was needed: the change is inside the panel pack
+  and `PN_PANEL_LOADW`, which kcheck already covers at T = 64 and at every row
+  split it makes. `tests/isabench` is a measurement, not a kernel, and has no
+  kcheck case to add.
+- **Byte-identical logits.** `pinfer logits --ids <70 ids> --all` gives the
+  same md5 before and after on **spark-4b, granite-4.2-3b and lfm2.5-1.2b**,
+  on the int8 path and on `PN_NO_I8=1`. T = 70 is past `PN_SMALL_T`, so it is
+  the panel that ran. fp16 to fp32 is exact in either place, so no ppl gate is
+  needed and none was run.
+- `nm -S ./pinfer` still finds no `pn_k_gemm_i8`, `pn_k_attn_scores` or
+  `pn_k_attn_accum`, so LTO and `-finline-limit=3000` still take. `mm_worker`
+  grew 6368 -> 6560 bytes and `.text` 323178 -> 323306, which is the pack's
+  two vector converts and two vector stores.
+- `pn_k_scratch_bytes` grows by `2 * PN_PR * (cols/32 + 1) * 2` bytes per
+  thread — 5 KB at the widest row in these models, against a panel that was
+  already 40 KB.
+
+## What the panel is, now that it is measured
+
+- **The arithmetic ceiling on this core is 32 MAC/cycle**, not 19.7: `SDOT`
+  dual-issues, in both forms, with accumulator latency 1.
+- **The panel's instruction mix allows 14.6 of those 32**, and the panel
+  achieves **14.4** — 98.4% of it. There is no stall left in this kernel.
+- **The only lever left is the instruction count**, 81 per 512 MACs. The 32
+  SDOTs and the 16 weight-and-activation loads are irreducible for this data
+  layout. That leaves the float epilogue, 30 instructions, of which the
+  per-block min FMA is the 8 the previous section already priced as
+  arithmetically required by the q4_1 format, and the scalar activation-scale
+  loads are the 8 that h5 measured at +2.9% and did not take.
+- **So the honest ceiling on any further work inside `panel_gemm` is about
+  13%** — the block at 16.5 MAC/cycle with the epilogue's loads and converts
+  deleted outright, against 14.6 now — and reaching even half of that needs
+  the activation quantiser's output layout changed, not the kernel.
+
+## What I believe and did not prove
+
+- That the probe-versus-engine gap is page-cache pressure on a file that does
+  not comfortably fit. Two files that do not fit give 0.26 and one that does
+  gives 0.83, which is suggestive and is three points. The previous section's
+  0.71 on `spark-4b` contradicts it outright, and nothing here separates the
+  two — a run of `gemvbench` and `pinfer bench` at several file sizes on a
+  board with more RAM would.
+- That h3 failed because `asm volatile` pins the schedule rather than because
+  `MOVI` stops being a zero idiom in context. The instruction counts are
+  identical and the emitted `MOVI` is there, so the mix is not what changed —
+  but "the scheduler" is an inference, not a measurement.
