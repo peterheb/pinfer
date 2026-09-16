@@ -4400,3 +4400,232 @@ third time this session, and the per-width correction is what made it exact.
 - **neon and avx2 are the ref loop** for both K-quants now.
 - **One board, one model.** MiniCPM5-1B and Qwen3.5-4B have Q4_K_M GGUFs and
   neither has been through `--type q6_k`.
+
+---
+
+# Pricing a weight type before anyone writes its kernel — 2026-09-16
+
+Four sections above used the same arithmetic to decide whether a format was
+worth building, and it was right four times: q4_1 and q4_k against kernels
+that already existed, q6_k and q8_0 against kernels that did not. It is
+currently spread across two of those sections. This is it in one place, in
+the form the next person needs, with what it is good to.
+
+It answers one question: **given a block layout and a sketch of the kernel,
+how fast will a decode gemv of it run, and at how many readers?** It does not
+need the kernel to exist.
+
+## The two halves
+
+**Half one: what one core can issue.** Count the inner loop for one
+super-block (or any fixed run of weights) and split it three ways:
+
+    loads       every LDR, of weights and of activations
+    converts    SCVTF, UCVTF, FCVTL, FCVTN, and integer MLA
+    ALU         everything else - SDOT, AND, SHR, ORR, SUB, ADDP, TBL, USHL,
+                MOVI, FMUL, FMLA, FMLS, ZIP, MOVL
+
+then
+
+    cycles ~ (ALU + 3 * converts) / 2 + overhead          overhead 6 to 9
+
+Two things make that work and both are `tests/isabench` measurements, not
+assumptions. **Loads do not appear**: 8 SDOT + 8 LDR q issue at 3.76 per
+cycle, so a kernel with fewer than about two loads per ALU op gets them free.
+**A convert is four SDOT slots, not one**: 2.001 cyc/ins holding one pipe
+while the other stays open, which is where `+ 3 * converts` comes from (one
+slot it would have had, plus three more). `MOVI` is a renamed zero idiom at
+0.281 cyc/ins and counting it as one is already pessimistic.
+
+**Half two: whether that is what you get.** Decode reads every weight once,
+so with R readers
+
+    wall per 32 weights = max( bytes_per_32 / BW(R) , issue_per_32 / R )
+
+and the format's best R is the one that minimises it. `tests/membw` gives
+BW(R). **This is the half the old table got wrong**, and it got it wrong the
+same way twice: it compared a per-32 memory term against a per-32 arithmetic
+term *at one reader*, with no R in it at all. Decode runs two. Each core's
+issue budget is therefore **twice** the memory term, and a format that looks
+2x over at one reader is on the line at two.
+
+## What it has predicted
+
+ns per thousand weights on pi5c at 2.4 GHz, `tests/q4kbench`:
+
+| kernel | ALU | conv | predicted | measured | |
+|---|---|---|---|---|---|
+| q4_1 decode dot | 52 | 6 | 40.5 cyc/256w | 40.5 | existed |
+| q4_k decode dot | 69 | 7 | 53.4 cyc/256w | 53.4 | existed |
+| q8_0 decode dot | 34 | 4 | 29 cyc/256w | 31 | existed |
+| **q6_k decode dot** | **142** | **9** | **91.5 cyc/256w** | **~91** | **did not exist** |
+
+and the wall-time half, q6_k against q8_0, predicted before either kernel was
+written: **79.5 / 73.1 / 63.9** ns/kw at one, two and three readers against
+**79.9 / 73.6 / 64.2** measured. Under 1% on all three.
+
+## What it is good to, and where it stops
+
+- **Order of magnitude on a shape it has not seen; a few percent on a shape
+  it has.** The overhead term is fitted, and it came out 5.5 to 8.4 across
+  four kernels of the same family. Quote a new format at **+/-20%** and let
+  the probe decide anything inside that; q6_k was inside it (21% over its
+  budget) and that is exactly why it got a probe rather than a build.
+- **It prices issue, not wall clock.** Half two is what turns it into a time,
+  and half two needs a real `membw` sweep from the board in question.
+- **It assumes the loads are free**, which stops being true if the kernel's
+  load count approaches twice its ALU count, or if the row layout defeats the
+  prefetcher. Both are measurable: a loads-only variant of the kernel in
+  `tests/q4kbench` is four lines and tells you the floor directly.
+- **It has no standing off the A76**, and none outside int8 SDOT gemv. Every
+  constant in it - the 2 per cycle, the four slots a convert costs, the free
+  loads - is an `isabench` number from one core.
+- **It says nothing about prefill.** Prefill is compute bound through a
+  different kernel, and q6_k is the case in point: the formula got its decode
+  dot right to 1% and had nothing to say about the 15% its first prefill path
+  cost. Price that separately or measure it.
+- **Half two's R does not transfer to the engine, and half one's bytes do.**
+  This is the sharpest limit and it was found the hard way; the section after
+  next has it. Picking the R that minimises the max() is right in the probe,
+  where a reader sweeps 460 MB contiguous, and about three times too strong
+  in the engine, where a decode matmul is 0.65 to 81 MB with attention
+  between. Use half two to decide **whether a format is memory or arithmetic
+  bound** - that is what it got right about q4_k and q6_k - and do not use it
+  to pick a thread count. That needs `PN_GEMV_THREADS` on the real model.
+
+The honest summary: this is not a model of the machine, it is four measured
+constants and a max(). It has been right four times because the kernels it
+was pointed at are all the same shape. Point it at a different shape and
+check it against a probe before spending a board-hour on the answer.
+
+---
+
+# The reader count per weight type: the ledger said 4%, the engine says nothing — 2026-09-16
+
+The q6_k section ended by naming this as the biggest thing left in either
+K-quant: q6_k wants three readers and q4_k wants two, `pn_k_gemv_threads`
+answered n/2 for everything, and the ledger put ~3% of a decode step on the
+floor. This is that change, measured, and it does not deliver.
+
+Board: pi5c, the usual discipline. `tests/resident` 100.00% and `membw`
+13.85 / 13.43 / 12.96 / 12.48 immediately after the window (the script that
+ran it had not built the two probes, so the bookends are after rather than
+side by side - noted because it is a gap, not because it changed the answer).
+47.7 to 49.4 C, `throttled=0x0`, 2400000 throughout.
+
+## The change, and why it is not three lines but is still small
+
+`pn_k_gemv_threads(n_pool)` becomes `pn_k_gemv_threads(uint32_t type, int
+n_pool)`. Two callers: `pn_matmul`, which has the type, and
+`pn_gated_delta`, which does not - it is streaming an f32 recurrent state,
+not a quantized matrix, so it passes `PN_F32` and gets the backend's plain
+memory-bound answer. ref, neon and avx2 ignore the type; neon-dp returns
+`n_pool * 3 / 4` for `PN_Q6_K` and `n_pool / 2` for everything else.
+
+**The pool does not care**, and that is worth writing down because it was the
+obvious thing to be afraid of. `pn_pool_run_n` bumps one generation counter
+and broadcasts to *all* n workers whatever `nact` is; a worker with
+`id >= nact` wakes, skips the job and increments `done` like everyone else,
+and the caller waits for `done >= n - 1` either way. So varying the count
+between matmuls costs nothing at the barrier - the wake pattern is identical.
+That is from the code, and the measurement below agrees.
+
+## Control: the output does not move, and it cannot
+
+Each `out[r]` is computed start to finish by one thread whatever the row
+split, so a different reader count cannot change a single float. `pinfer
+logits` on three models, before and after, md5 of the full distribution:
+
+| model | | |
+|---|---|---|
+| k2-0.9b-q6k (readers change: 2 -> 3 on 29 tensors) | 0dca8fd0703923f4 | **identical** |
+| k2-0.9b-q4k (no q6_k tensor; nothing changes) | f0d3c4dfb8843910 | **identical** |
+| k2-0.9b-q41 (no q6_k tensor; nothing changes) | 1c08cd86c1f817e3 | **identical** |
+
+## The measurement: the ledger says -3.9% of a decode token, the engine says nothing
+
+Two binaries, one model, ABBA x3, `--no-warm`, milliseconds. Prefill is a
+**control** here - a chunk never reaches `pn_k_gemv_threads`, so it cannot
+move, and what it reads is the instrument.
+
+| | decode ms (6) | median | prefill ms (6), control | median |
+|---|---|---|---|---|
+| n/2 for everything | 3449.1 3477.5 3500.4 3509.4 3532.0 3580.7 | 3504.9 | 4106.5 4115.0 4140.6 4157.7 4161.1 4216.4 | 4149.2 |
+| 3n/4 for q6_k | 3375.9 3436.3 3480.4 3502.6 3531.4 3541.0 | **3491.5** | 4120.7 4138.5 4159.0 4165.4 4165.7 4228.8 | 4162.2 |
+| | | **-0.38%** | | +0.31% |
+
+| quad | decode | prefill (control) |
+|---|---|---|
+| 1 | +0.61% | +0.79% |
+| 2 | -1.01% | -0.51% |
+| 3 | -2.19% | +0.71% |
+| | **mean -0.86%, 2/3** | **mean +0.33%, 2/3** |
+
+**-0.86% against a control that reads +0.33% from nothing at all.** The
+predicted -3.9% would have been visible; this is not.
+
+## Why, and it is not the pool
+
+The obvious suspect was the barrier, and the code rules it out before the
+clock does: `pn_pool_run_n` bumps one generation and broadcasts to all n
+workers whatever `nact` is, a worker with `id >= nact` skips the job and
+increments `done` like the others, and the caller waits for `done >= n - 1`
+either way. Alternating 2 and 3 changes which workers do work, not how many
+wake. The prefill control agrees - if entering the pool had got more
+expensive, prefill would have paid it too.
+
+So the reader count itself was swept, globally, on the same model and binary:
+`PN_GEMV_THREADS` 2/3/4, two reps of a palindrome (2 3 4 4 3 2) so position
+bias cancels without ABBA, same window discipline, 100.00% resident, `membw`
+13.85 / 13.31 / 12.90 / 12.47:
+
+| readers | decode, four runs | mean | vs 2 | **ledger said** |
+|---|---|---|---|---|
+| 2 | 3483.8 3663.3 3590.4 3484.1 | 3555.4 | — | — |
+| 3 | 3518.1 3486.1 3560.2 3502.2 | **3516.7** | **-1.09%** | **+0.6%** |
+| 4 | 3657.7 3591.9 3786.8 3601.7 | 3659.5 | **+2.93%** | **+6.8%** |
+
+and prefill across all three is 4134.9 / 4158.5 / 4160.9, a 0.6% spread from
+a quantity that cannot move.
+
+**The reader half of the budget model does not transfer to the engine.** Its
+byte half has now been right four times, including two kernels that did not
+exist. Its reader half predicted +0.6% and +6.8% and the engine returned
+-1.1% and +2.9% - right in sign for four readers, wrong in sign for three,
+and about three times too large throughout. The per-type change is the same
+story: -4.2% of the matmul predicted, -0.9% of a token measured.
+
+The mechanism is the shape of the work, not the arithmetic.
+`tests/q4kbench` sweeps **460 MB contiguous per reader** and measures the
+asymptotic bandwidth each count reaches. A decode step's matmuls are
+**0.65 MB (`wv`), 3.2 MB (`w2`) and 81 MB (`lm_head`)**, each its own
+`pn_pool_run_n`, with attention and norms between them. A third core's
+marginal bandwidth over a 200 microsecond burst it enters with cold caches is
+not its marginal bandwidth over a 35 millisecond sweep, and the probe only
+knows the second number.
+
+## So the change is reverted, and what is left is the number
+
+`pn_k_gemv_threads` keeps its old signature. Reverting rather than keeping it
+is the point: it is byte-identical in output, free at the pool, correct in
+principle and **worth less than this instrument can see**, and a type
+parameter that no measurement justifies is a permanent cost on a call site
+every arch and every weight type goes through.
+
+What the sweep does establish, and it is worth having:
+
+- **n/2 is right, and its content is "not four".** Four readers is +2.9% on
+  this model; two and three are within 1% of each other. The original
+  justification for n/2 was a `membw` curve, and on a real decode step the
+  2-vs-3 part of that curve is not there.
+- **A q6_k-heavy file is untested.** K2-Horizon-0.9B is 22% q6_k by weight,
+  so the most the per-type count could have bought is 22% of q6_k's own
+  -12.8%, and the engine delivers about a third of any reader effect. A file
+  that is *mostly* q6_k - a Q6_K GGUF rather than a Q4_K_M one - is where
+  this would be worth re-asking, and `k2-horizon-0.9b-Q6_K.gguf` is sitting
+  in `pinfer-models/dl` unconverted.
+- **`pinfer bench`'s decode half on this model spreads 5%** run to run
+  (3483.8 to 3663.3 at one fixed setting). Three ABBA quads resolve about 1%
+  of it. Anything smaller needs a different instrument, and the timer around
+  `pn_pool_run_n` that the gemvbench section recommends is the one to reach
+  for next.
