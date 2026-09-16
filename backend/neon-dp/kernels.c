@@ -37,9 +37,11 @@
  * it pulls its weight. What it has to clear is `tests/isabench`: price the
  * block against what the compiler actually emits, same instruction count, no
  * loop and no memory system, and keep it only if the asm wins there. That is
- * how PN_PANEL_SDOT4 below got in - 17.17 against 15.43 MAC/cycle for the same
- * eighty instructions in a different order, which no source spelling and no
- * optimisation flag could reach.
+ * how PN_PANEL_SDOT4 below got in - 17.65 against 15.62 MAC/cycle for the same
+ * instructions in a different order, which no source spelling and no
+ * optimisation flag could reach. And price it against the block the kernel
+ * really has: that pair was first quoted as 17.17/15.43, measured on a block
+ * two FCVTLs out of date, which understated it.
  *
  * The bill, all of it paid to get that one block right: every target compiler
  * has to be benched, because they disagree - gcc 12.4 and 13.3 are 1.8-2.2% of
@@ -751,10 +753,13 @@ static void pack_q8_panel(int8_t *pq, float *pd,
  * round robin, with the loads, the addressing, the float epilogue and the
  * loop all left to the compiler.
  *
- * The order is the whole of it. `tests/isabench` prices these eighty
- * instructions round robin against the same eighty column at a time -
- * L1-resident panel, no memory system, no loop - at **17.17 against 15.43
- * MAC/cycle**. Source order cannot ask for it: column at a time,
+ * The order is the whole of it. `tests/isabench` prices these instructions
+ * round robin against the same instructions column at a time - L1-resident
+ * panel, no memory system, no loop - at **17.65 against 15.62 MAC/cycle** on
+ * the block this kernel actually has. (First quoted as 17.17 against 15.43,
+ * which was the pre-h2 block with two FCVTLs still in it; that pair
+ * understated the order. See CLIMB.md, "The panel table re-based".)
+ * Source order cannot ask for it: column at a time,
  * dot-then-epilogue and round robin all compile to a byte-identical inner
  * loop, and none of sixty optimisation flags moves it either.
  *
