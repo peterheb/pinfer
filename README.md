@@ -86,6 +86,16 @@ once per token and is bound by the memory system, whose ceiling is
     ./tests/membw models/minicpm5-1b.pnf 4   # the ceiling, swept 1..4 readers
     ./pinfer bench models/minicpm5-1b.pnf    # three times, take the median
 
+**On an 8 GB Pi 5, check the bootloader date before believing a slow number.**
+Raspberry Pi's 2024 SDRAM tuning lets 8 GB parts use the 4 GB refresh timing
+rather than the slower JEDEC one, and it ships in the bootloader rather than
+the kernel. An 8 GB board here, still on the April 2024 firmware, read
+13.63 / 12.44 / 11.60 / 11.16 GB/s at one to four readers; after
+`sudo rpi-eeprom-update -a` the same board read 13.85 / 13.35 / 12.93 / 12.47,
+which is where all three 4 GB boards already sat, to 0.3%. None of the loss
+shows at one reader and all of it at two or more — so a single-threaded
+benchmark will not find it, and decode runs on two.
+
 **Raspberry Pi 5** (4 GB, 4× Cortex-A76, `performance` governor, quiet board).
 `tests/membw` reads 13.2 GB/s at two threads — one reader gets 13.8, four lose
 about 10%, which is why decode runs on half the pool. Medians of five runs
