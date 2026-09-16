@@ -1,0 +1,183 @@
+<!doctype html>
+<!-- Open this file straight from disk: the server answers the preflight with
+     Access-Control-Allow-Origin: *. If a browser refuses file:// requests,
+     `python3 -m http.server` in this directory serves it just as well. -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pinfer</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #fff; --fg: #111; --dim: #6b6b6b; --line: #d8d8d8; --mine: #e7eefc;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #16181c; --fg: #e6e6e6; --dim: #8b8f96; --line: #2c3037;
+          --mine: #232b3a; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; }
+main { max-width: 46rem; margin: 0 auto; padding: .75rem; }
+h1 { font-size: 1rem; margin: .25rem 0 .75rem; font-weight: 600; }
+h1 span { color: var(--dim); font-weight: 400; }
+fieldset { border: 1px solid var(--line); border-radius: 6px; margin: 0 0 .75rem; padding: .6rem; }
+label { display: inline-flex; align-items: center; gap: .35rem; margin-right: .9rem; }
+input, textarea, button { font: inherit; color: inherit; background: var(--bg);
+  border: 1px solid var(--line); border-radius: 5px; padding: .35rem .5rem; }
+input[type=checkbox] { padding: 0; }
+input[type=range] { border: 0; padding: 0; width: 7rem; }
+#url { width: 100%; margin-bottom: .5rem; }
+#temp { vertical-align: middle; }
+#log { min-height: 8rem; }
+.turn { border: 1px solid var(--line); border-radius: 6px; padding: .5rem .6rem; margin-bottom: .6rem; }
+.turn.user { background: var(--mine); }
+.who { color: var(--dim); font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; }
+.think, .meta { color: var(--dim); }
+.think { font-size: .9rem; white-space: pre-wrap; border-left: 2px solid var(--line);
+  padding-left: .6rem; margin: .35rem 0; }
+.body { white-space: pre-wrap; }
+.meta { font-size: .8rem; margin-top: .35rem; }
+.err { color: #c0392b; }
+#tempv { cursor: pointer; }
+form { display: flex; gap: .5rem; }
+#ask { flex: 1; resize: vertical; }
+@media (max-width: 30rem) { label { margin-right: .6rem; } form { flex-direction: column; } }
+</style>
+
+<main>
+<h1>pinfer <span>— a page that talks to <code>pinfer serve</code></span></h1>
+
+<fieldset>
+  <input id="url" value="http://127.0.0.1:8000" spellcheck="false" aria-label="server URL">
+  <label><input type="checkbox" id="think"> thinking</label>
+  <label>budget <input type="number" id="budget" value="256" min="0" step="64" style="width:5.5rem"></label>
+  <label><input type="checkbox" id="json"> JSON mode</label>
+  <label>temp <input type="range" id="temp" min="0" max="2" step="0.05"> <span id="tempv" class="meta" title="click to go back to the file's default">file default</span></label>
+  <button id="clear" type="button">new chat</button>
+</fieldset>
+
+<div id="log"></div>
+
+<form id="f">
+  <textarea id="ask" rows="2" placeholder="ask something" autofocus></textarea>
+  <button id="send">send</button>
+</form>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const log = $("log");
+let msgs = [];          // the whole conversation, resent every turn
+let tempSet = false;    // until the slider moves, the file's own default applies
+
+$("temp").addEventListener("input", () => {
+  tempSet = true;
+  $("tempv").textContent = Number($("temp").value).toFixed(2);
+});
+$("tempv").addEventListener("click", () => {   // click the readout to go back
+  tempSet = false;
+  $("tempv").textContent = "file default";
+});
+$("clear").addEventListener("click", () => { msgs = []; log.textContent = ""; });
+
+function turn(who, cls) {
+  const d = document.createElement("div");
+  d.className = "turn " + cls;
+  d.innerHTML = '<div class="who"></div><div class="think" hidden></div>' +
+                '<div class="body"></div><div class="meta"></div>';
+  d.querySelector(".who").textContent = who;
+  log.appendChild(d);
+  d.scrollIntoView({ block: "end" });
+  return { think: d.querySelector(".think"), body: d.querySelector(".body"),
+           meta: d.querySelector(".meta") };
+}
+
+function request() {
+  const b = {
+    messages: msgs,
+    stream: true,
+    enable_thinking: $("think").checked,
+    max_tokens: 1024
+  };
+  if ($("think").checked) b.think_budget = Number($("budget").value) | 0;
+  if ($("json").checked) b.response_format = { type: "json_object" };
+  // a field left out falls back to what the .pnf asks for, which is the point
+  // of the slider starting unset
+  if (tempSet) b.temperature = Number($("temp").value);
+  return b;
+}
+
+async function ask(text) {
+  msgs.push({ role: "user", content: text });
+  turn("you", "user").body.textContent = text;
+  const out = turn("assistant", "");
+  const send = $("send");
+  send.disabled = true;
+
+  let answer = "", reasoning = "", chunks = 0, first = 0, last = 0, usage = null;
+  try {
+    const r = await fetch($("url").value.replace(/\/+$/, "") + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request())
+    });
+    if (!r.ok) throw new Error("HTTP " + r.status + " " + (await r.text()).slice(0, 300));
+
+    // SSE by hand: frames are "data: {...}\n\n", and the last one is [DONE]
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = "", done = false;
+    while (!done) {
+      const { value, done: end } = await reader.read();
+      if (end) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const frame = buf.slice(0, i).trim();
+        buf = buf.slice(i + 2);
+        if (!frame.startsWith("data:")) continue;
+        const payload = frame.slice(5).trim();
+        if (payload === "[DONE]") { done = true; break; }
+        const j = JSON.parse(payload);
+        const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
+        if (d.reasoning_content) reasoning += d.reasoning_content;
+        if (d.content) answer += d.content;
+        if (j.usage) usage = j.usage;
+        // one frame per generated token, so their arrival is the decode rate
+        const now = performance.now();
+        if (!chunks++) first = now;
+        last = now;
+        out.think.hidden = !reasoning;
+        out.think.textContent = reasoning;
+        out.body.textContent = answer.replace(/^\s+/, "");
+      }
+    }
+    msgs.push({ role: "assistant", content: answer });
+
+    const secs = (last - first) / 1000;
+    const rate = secs > 0 ? ((chunks - 1) / secs).toFixed(1) + " tok/s" : "—";
+    // How many of those tokens were reasoning. Whether the budget cut the block
+    // short is in the server's log and nowhere else - OpenAI has no field for it.
+    const det = usage && usage.completion_tokens_details;
+    const think = det && det.reasoning_tokens ? " · think " + det.reasoning_tokens : "";
+    // The server also logs how much of the prompt it reused ("prefix 56 of 73")
+    // but does not put that in the response, so this is the prompt it was sent.
+    out.meta.textContent = rate + " · " + chunks + " chunks" + think + " · prompt " +
+      (usage ? usage.prompt_tokens : "?") + " tokens (the reused prefix is in the server's log, not the reply)";
+  } catch (e) {
+    msgs.pop();                 // an unanswered user turn would go out twice
+    out.meta.className = "meta err";
+    out.meta.textContent = String(e);
+  }
+  send.disabled = false;
+}
+
+$("f").addEventListener("submit", e => {
+  e.preventDefault();
+  const t = $("ask").value.trim();
+  if (!t || $("send").disabled) return;   // one generation at a time
+  $("ask").value = "";
+  ask(t);
+});
+$("ask").addEventListener("keydown", e => {   // enter sends, shift-enter is a newline
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("f").requestSubmit(); }
+});
+</script>

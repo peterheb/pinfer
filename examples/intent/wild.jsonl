@@ -1,0 +1,60 @@
+{"user": "it's getting stuffy in here, put the fan on", "expected": {"steps": [{"action": "on", "device": "fan"}]}}
+{"user": "kill the pump, it's overflowing", "expected": {"steps": [{"action": "off", "device": "pump"}]}}
+{"user": "I need the red one flashing four times so I can find the board", "expected": {"steps": [{"action": "blink", "device": "led_red", "count": 4}]}}
+{"user": "give the green led about a quarter brightness", "expected": {"steps": [{"action": "set", "device": "led_green", "level": 25}]}}
+{"user": "how warm is it in there?", "expected": {"steps": [{"action": "query", "device": "temp"}]}}
+{"user": "is the door shut?", "expected": {"steps": [{"action": "query", "device": "door"}]}}
+{"user": "pump on for ninety seconds please", "expected": {"steps": [{"action": "on", "device": "pump", "duration_s": 90}]}}
+{"user": "run the fan for the next ten minutes", "expected": {"steps": [{"action": "on", "device": "fan", "duration_s": 600}]}}
+{"user": "buzz once", "expected": {"steps": [{"action": "blink", "device": "buzzer", "count": 1}]}}
+{"user": "sound the alarm three times then stop the fan", "expected": {"steps": [{"action": "blink", "device": "buzzer", "count": 3}, {"action": "off", "device": "fan"}]}}
+{"user": "swap the red led over", "expected": {"steps": [{"action": "toggle", "device": "led_red"}]}}
+{"user": "hold on a minute, then turn the green one off", "expected": {"steps": [{"action": "wait", "duration_s": 60}, {"action": "off", "device": "led_green"}]}}
+{"user": "can you dim the red led right down to 5", "expected": {"steps": [{"action": "set", "device": "led_red", "level": 5}]}}
+{"user": "turn the red led on, wait half a minute, and turn it off again", "expected": {"steps": [{"action": "on", "device": "led_red"}, {"action": "wait", "duration_s": 30}, {"action": "off", "device": "led_red"}]}}
+{"user": "what temperature is it", "expected": {"steps": [{"action": "query", "device": "temp"}]}}
+{"user": "I want the buzzer going for 5 seconds", "expected": {"steps": [{"action": "on", "device": "buzzer", "duration_s": 5}]}}
+{"user": "flash both leds three times", "expected": {"steps": [{"action": "blink", "device": "led_red", "count": 3}, {"action": "blink", "device": "led_green", "count": 3}]}}
+{"user": "shut the water off", "expected": {"steps": [{"action": "off", "device": "pump"}]}}
+{"user": "the fan is too loud, stop it", "expected": {"steps": [{"action": "off", "device": "fan"}]}}
+{"user": "set the green led at full", "expected": {"steps": [{"action": "set", "device": "led_green", "level": 100}]}}
+{"user": "green led to zero", "expected": {"steps": [{"action": "set", "device": "led_green", "level": 0}]}}
+{"user": "start the pump for two minutes and then beep twice", "expected": {"steps": [{"action": "on", "device": "pump", "duration_s": 120}, {"action": "blink", "device": "buzzer", "count": 2}]}}
+{"user": "read me the thermometer", "expected": {"steps": [{"action": "query", "device": "temp"}]}}
+{"user": "toggle the extractor", "expected": {"steps": [{"action": "toggle", "device": "fan"}]}}
+{"user": "blink the green led ten times, one every two seconds", "expected": {"steps": [{"action": "blink", "device": "led_green", "count": 10, "interval_s": 2}]}}
+{"user": "make some noise", "expected": {"steps": [{"action": "on", "device": "buzzer"}]}}
+{"user": "both lights off", "expected": {"steps": [{"action": "off", "device": "led_red"}, {"action": "off", "device": "led_green"}]}}
+{"user": "put the red led at 75 percent and the green one at 25", "expected": {"steps": [{"action": "set", "device": "led_red", "level": 75}, {"action": "set", "device": "led_green", "level": 25}]}}
+{"user": "check the door contact for me", "expected": {"steps": [{"action": "query", "device": "door"}]}}
+{"user": "start the pump, wait 30 seconds, stop the pump, then tell me the temperature", "expected": {"steps": [{"action": "on", "device": "pump"}, {"action": "wait", "duration_s": 30}, {"action": "off", "device": "pump"}, {"action": "query", "device": "temp"}]}}
+{"user": "flash red 5 times quickly", "expected": {"steps": [{"action": "blink", "device": "led_red", "count": 5}]}}
+{"user": "leave the fan running for a quarter of an hour", "expected": {"steps": [{"action": "on", "device": "fan", "duration_s": 900}]}}
+{"user": "pause for ten seconds", "expected": {"steps": [{"action": "wait", "duration_s": 10}]}}
+{"user": "buzzer off", "expected": {"steps": [{"action": "off", "device": "buzzer"}]}}
+{"user": "red light on please", "expected": {"steps": [{"action": "on", "device": "led_red"}]}}
+{"user": "I'd like the green led at half", "expected": {"steps": [{"action": "set", "device": "led_green", "level": 50}]}}
+{"user": "cut power to the fan", "expected": {"steps": [{"action": "off", "device": "fan"}]}}
+{"user": "give me a temperature reading", "expected": {"steps": [{"action": "query", "device": "temp"}]}}
+{"user": "door status", "expected": {"steps": [{"action": "query", "device": "door"}]}}
+{"user": "flip the pump", "expected": {"steps": [{"action": "toggle", "device": "pump"}]}}
+{"user": "get the buzzer to beep 4 times with a second between each", "expected": {"steps": [{"action": "blink", "device": "buzzer", "count": 4, "interval_s": 1}]}}
+{"user": "the red led should be off", "expected": {"steps": [{"action": "off", "device": "led_red"}]}}
+{"user": "set red to sixty percent", "expected": {"steps": [{"action": "set", "device": "led_red", "level": 60}]}}
+{"user": "wait two minutes", "expected": {"steps": [{"action": "wait", "duration_s": 120}]}}
+{"user": "switch the green lamp on for 20 seconds", "expected": {"steps": [{"action": "on", "device": "led_green", "duration_s": 20}]}}
+{"user": "buzz me in 5 minutes", "expected": {"steps": [{"action": "wait", "duration_s": 300}, {"action": "on", "device": "buzzer"}]}}
+{"user": "blink red twice, blink green twice, then buzz once", "expected": {"steps": [{"action": "blink", "device": "led_red", "count": 2}, {"action": "blink", "device": "led_green", "count": 2}, {"action": "blink", "device": "buzzer", "count": 1}]}}
+{"user": "how's the temp sensor doing", "expected": {"steps": [{"action": "query", "device": "temp"}]}}
+{"user": "power the fan up and dim the red led to a third", "expected": {"steps": [{"action": "on", "device": "fan"}, {"action": "set", "device": "led_red", "level": 33}]}}
+{"user": "toggle the buzzer", "expected": {"steps": [{"action": "toggle", "device": "buzzer"}]}}
+{"user": "thirty seconds of the green led", "expected": {"steps": [{"action": "on", "device": "led_green", "duration_s": 30}]}}
+{"user": "pulse the buzzer 3 times then wait 5 seconds then pulse it 3 more times", "expected": {"steps": [{"action": "blink", "device": "buzzer", "count": 3}, {"action": "wait", "duration_s": 5}, {"action": "blink", "device": "buzzer", "count": 3}]}}
+{"user": "sound the buzzer for half a minute while the pump runs", "expected": {"steps": [{"action": "on", "device": "buzzer", "duration_s": 30}, {"action": "on", "device": "pump"}]}}
+{"user": "what's the weather doing tomorrow", "expected": {"error": "unsupported"}}
+{"user": "tell me a joke about raspberry pi", "expected": {"error": "unsupported"}}
+{"user": "turn the oven on", "expected": {"error": "unsupported"}}
+{"user": "play some jazz", "expected": {"error": "unsupported"}}
+{"user": "how many gpio pins does a pi 5 have", "expected": {"error": "unsupported"}}
+{"user": "shut down the pi", "expected": {"error": "unsupported"}}
+{"user": "open the blinds and make coffee", "expected": {"error": "unsupported"}}

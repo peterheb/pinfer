@@ -358,6 +358,10 @@ static const char *src_of(int s) {
 static void sampling_defaults(opts *o, const pn_model *m) {
     float v[GS_N] = { o->samp.temperature, o->samp.top_p, (float)o->samp.top_k,
                       o->samp.min_p, o->samp.presence_penalty, o->samp.repeat_penalty };
+    /* JSON repeats its keys by construction, so the penalty that keeps prose
+     * from looping flips near-ties there (core/serve.c has the number); the
+     * built-in default steps aside and the file's own value still wins. */
+    if (o->json && !o->src[GS_REPEAT]) v[GS_REPEAT] = 1.0f;
     for (int i = 0; i < GS_N; i++) {
         if (o->src[i]) continue;                 /* argv or PINFER_OPTS said so */
         int src;

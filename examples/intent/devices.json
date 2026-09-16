@@ -1,0 +1,28 @@
+{
+  "devices": {
+    "led_red":   {"kind": "led",    "pin": 17},
+    "led_green": {"kind": "led",    "pin": 27},
+    "fan":       {"kind": "relay",  "pin": 22},
+    "pump":      {"kind": "relay",  "pin": 23},
+    "buzzer":    {"kind": "buzzer", "pin": 24},
+    "temp":      {"kind": "sensor"},
+    "door":      {"kind": "sensor"}
+  },
+
+  "actions": {
+    "on":     {"fields": ["device"]},
+    "off":    {"fields": ["device"]},
+    "toggle": {"fields": ["device"]},
+    "set":    {"fields": ["device", "level"], "kinds": ["led"]},
+    "blink":  {"fields": ["device", "count"], "optional": ["interval_s"]},
+    "wait":   {"fields": ["duration_s"]},
+    "query":  {"fields": ["device"]}
+  },
+
+  "notes": [
+    "Every step may carry duration_s: do it, wait that long, undo it.",
+    "level is 0-100. count is a whole number. interval_s and duration_s are seconds.",
+    "A reply is {\"steps\": [...]} or {\"error\": \"unsupported\"}.",
+    "A sensor answers query only; it has no pin because nothing is driven."
+  ]
+}

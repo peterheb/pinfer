@@ -73,6 +73,9 @@ If there is exactly one `.pnf` in `./models` you can leave it out, and
 `make remote HOST=pi MODEL=models/x.pnf` rsyncs the tree to a board, builds it
 there and benches it — the loop everyone actually runs.
 
+**Examples.** A terminal chat, a one-file web page against the server, JSON
+extraction in stock Python, the board bench loop as a table: `examples/`.
+
 ## What to expect
 
 `pinfer bench`: 512-token prompt, 64 tokens generated, page cache warm.
@@ -273,9 +276,11 @@ the shape it was asked in — the next few tokens are already in the context.
 appeared, proposes the three that followed it, and checks all three in one
 forward pass: a chunk of four costs 1.30 decode steps on a Pi 5 rather than
 four. A drafted token is kept only if the draw at its own position is that
-token, so the answer is the answer the single-token loop would have given —
-identical under temperature 0, and identical under sampling too, because
-there is one draw per token either way. On a Pi 5, `Repeat this sentence
+token, so the answer is the answer the single-token loop would have given:
+identical in fp32, under temperature 0 and under sampling alike, because
+there is one draw per token either way. In int8 the verify chunk sums a row's
+blocks in a different order from the decode kernel, and a near-tie can land
+the other way — the intent example sees 1 to 3 of 60 answers move. On a Pi 5, `Repeat this sentence
 three times: the quick brown fox…`:
 
 ```
