@@ -3128,3 +3128,500 @@ smaller, a decode token ~7.6% faster and 9.7% of K2-Horizon's quality that
 repacking currently throws away; the honest floor, if the end-to-end
 disagrees with the ledger, is the quality and the size, which do not depend on
 the kernel at all.
+
+---
+
+# gcc 12.4 against gcc 14.2: the same eighty instructions in a worse order — 2026-09-16
+
+Board: syl-demo, Raspberry Pi 5, 4 GB, 4x Cortex-A76 @ 2.4 GHz, 16 KB pages,
+`performance` governor, desktop session stopped. Tree: `main` at `dc92734`,
+worktree `climb/gcc`. Compilers: `gcc-12` 12.4.0, `gcc-13` 13.3.0 and `clang`
+19.1.7 (both installed for this section), `gcc-14` 14.2.0, all Debian, all
+building the same source with the same `CFLAGS`.
+
+Health, every batch: `throttled=0x0` on **all 114 runs**, start to finish.
+Idle 48.8-49.9 C; 54.9-57.6 C through every MiniCPM5-1B window and 58.7-61.5 C
+through the Spark-4B one, with a **peak of 66.4 C** on a spot reading during
+the 4B window — under the 67.5 C this board's panel section recorded.
+`scaling_cur_freq` **2400000 on every one of the 114 runs**, sampled at 1 Hz
+for the whole of each run and reported as that run's minimum.
+`tests/resident` 100.00% on the model file before and after every window,
+`Swap used 0` throughout, `tests/membw` 13.84-13.85 / 13.27-13.50 GB/s on
+minicpm5-1b and 13.85 / 13.32 on spark-4b at the head of each window.
+`tests/kcheck` passes with 0 failures on **every one of the eleven builds** in
+this section. Nothing to report.
+
+The section above found this by accident and left it with a sentence:
+
+> **The gcc 12.4 prefill win is the largest thing this session found and it is
+> not understood at all.** ... Nobody has looked at what gcc 14 emits
+> differently in `panel_gemm`. **This is worth a section of its own** and it
+> should start with `perf stat` on the two prefills and a disassembly diff of
+> the panel block, not with a bench batch.
+
+It is understood now. It is **one basic block, eighty instructions, and the
+order they are in**: gcc 12 and 13 interleave the block's four independent
+SDOT chains and gcc 14 does not, and `tests/isabench` prices those two orders
+of the same eighty instructions at **17.17 against 15.43 MAC/cycle** with no
+compiler anywhere near the measurement. Writing the order down in one asm
+statement takes **+4.15% of prefill** back on gcc 14, on both models, and
+leaves a gcc 14 build scoring what a gcc 12 build scores. It is gated to
+gcc 14+ because gcc 12, gcc 13 and clang are each measurably worse with it,
+and the clang half of that is not what the disassembly predicted.
+
+## 1. It reproduces, at −8.6% of prefill
+
+`pinfer bench --draft 0 -c 2048`, milliseconds (hazard 6), the two builds
+alternating in one window at `bin/<tag>/pinfer` (hazard 10), order reversed at
+the half, first round discarded, 20 s between runs. MiniCPM5-1B, 100.00%
+resident.
+
+| | prefill ms | decode ms | prefill tok/s | decode tok/s | score |
+|---|---|---|---|---|---|
+| gcc 14.2 | 3261.3 | 3610.6 | 157.0 | 17.726 | 30.481 |
+| **gcc 12.4** | **2972.4** | 3641.3 | **172.3** | 17.576 | **31.091** |
+| | **−8.86%** | +0.85% | | | **+2.00%** |
+
+Medians of nine pairs. The paired form, which is the honest one:
+
+| | mean pair Δ (gcc 12.4 vs 14.2) | se | t | gcc 12 wins |
+|---|---|---|---|---|
+| prefill | **−8.62%** | 0.66 | **−13.0** | **9/9** |
+| decode | +0.51% | 0.67 | +0.8 | 3/9 |
+| score | **+1.91%** | 0.38 | **+5.0** | 8/9 |
+
+And Spark-X2.5-4B, in its own window after a `drop_caches`, 100.00% resident,
+five pairs, within-batch spreads of **0.28% and 0.81%**:
+
+| | prefill ms | decode ms | prefill tok/s | decode tok/s | score |
+|---|---|---|---|---|---|
+| gcc 14.2 | 17265.5 | 15153.2 | 29.65 | 4.2235 | 6.8748 |
+| **gcc 12.4** | **16024.8** | 15301.1 | **31.95** | 4.1827 | **6.9542** |
+| | **−7.19%** | +0.98% | | | **+1.16%** |
+
+| | mean pair Δ (gcc 12.4 vs 14.2) | se | t | gcc 12 wins |
+|---|---|---|---|---|
+| prefill | **−7.31%** | 0.15 | **−47.9** | **5/5** |
+| decode | **+1.01%** | 0.22 | **+4.7** | **0/5** |
+| score | **+1.16%** | 0.18 | **+6.3** | 5/5 |
+
+Direction and size both match the accident's reading (−7.9% and −8.5%,
+t = −17.4 and −25.7) on both of the models it used. These are independent
+windows, on a tree two commits further on, with the first round discarded, and
+the **absolute** numbers agree with the record: gcc 14.2 reads 17265 ms on
+spark-4b against the five-climbs section's 17548 ms on gcc 14.2 at a different
+commit, 1.6% apart, which is hazard 10's check that a window is not contended
+(that hazard's contaminated window was a clean factor of two out).
+
+**Decode does not move on the 1B**, which is the shape a code-generation
+difference has to have. On the 4B it moves 1.0% **against** gcc 12 (t = +4.7,
+0/5) — small, real, reproducing the accident's +0.4 to +0.75%, and the only
+thing anywhere in this section that favours gcc 14.
+
+## 2. All of it is in `mm_worker`, and 87% of that is one loop
+
+`perf stat` on a prefill-only run (`PN_BENCH_TG=1`), three alternating reps
+each, medians:
+
+| | instructions | cycles | IPC | branch misses | backend-stalled cycles |
+|---|---|---|---|---|---|
+| gcc 12.4 | **68.93 G** | **28.27 G** | **2.44** | 2.07 M | 9.66 G |
+| gcc 14.2 | 67.98 G | 30.56 G | 2.22 | 1.59 M | **12.59 G** |
+| | **−1.4%** | **+8.1%** | **−9.0%** | | **+30.3%** |
+
+**gcc 14 retires 1.4% fewer instructions and takes 8.1% more cycles.** It is
+not the instruction count, it is not branches, and the whole of the extra
+2.29 G cycles is backend stall (+2.93 G). That is the signature of an issue
+problem, not of more work.
+
+`perf record` of the same run, cycles, flat:
+
+| symbol | gcc 12.4 | gcc 14.2 | cycles 12.4 | cycles 14.2 | Δ |
+|---|---|---|---|---|---|
+| `mm_worker` | 82.57% | 83.90% | 23.28 G | 25.58 G | **+2.30 G** |
+| `pn_k_attn_scores_n` | 5.80% | 5.01% | 1.63 G | 1.53 G | −0.10 G |
+| `pn_k_attn_accum_n` | 5.38% | 5.08% | 1.52 G | 1.55 G | +0.03 G |
+| `ew_swiglu` | 2.06% | 1.72% | 0.58 G | 0.52 G | −0.06 G |
+| `quant_rows` | 1.29% | 1.30% | 0.36 G | 0.40 G | +0.03 G |
+| | | | | **these five** | **+2.20 G** |
+
+of a whole-run difference of **+2.30 G**. **The regression is inside
+`mm_worker` and nothing else moves.**
+
+`perf annotate`, summed over the addresses of the panel's inner block loop,
+puts 78.6% of `mm_worker` in it on gcc 12 and 79.3% on gcc 14 — 18.30 G
+against 20.29 G cycles, **+1.99 G, which is 87% of the whole difference**.
+The loop is 11% slower and there is nothing else to find.
+
+## 3. The two loops are the same instructions
+
+The q4_1 panel block, `PN_PANEL_LOADW` + four `PN_PANEL_COL`s, as emitted:
+
+| | instructions | sdot | ldr | ldp | ldur | mov/movi | fmul | scvtf | fmla |
+|---|---|---|---|---|---|---|---|---|---|
+| gcc 12.4 | **81** | 32 | 19 | 3 | 1 | 4 | 4 | 4 | 8 |
+| gcc 13.3 | **81** | 32 | 19 | 3 | 1 | 4 | 4 | 4 | 8 |
+| gcc 14.2 | **80** | 32 | 18 | 4 | — | 4 | 4 | 4 | 8 |
+
+Twenty-two load instructions either way for the same twenty-six loads; gcc 14
+pairs one more of them. Nothing here explains 11%.
+
+What differs is the **order and the register assignment of the four SDOT
+chains**. Each column accumulates eight dependent SDOTs into one int32
+register, and the four columns are four independent chains:
+
+| | accumulator registers | longest run of consecutive same-chain SDOTs |
+|---|---|---|
+| gcc 12.4 | 4 | **1** — perfect round robin, all 32 |
+| gcc 13.3 | 4 | **1** |
+| gcc 14.2 | **3** (one reused) | **4**, four times over |
+| clang 19.1 | 4 | **4** — and section 8 is what that turned out to be worth |
+
+gcc 14 writes each column's chain out largely in a run, with that column's
+float epilogue next to it, and reuses one register for two of the four chains.
+gcc 12 and 13 interleave all four chains one SDOT at a time and put the four
+epilogues at the end.
+
+The mechanism is already measured in this file, in the panel section's chain
+sweep: **a dependent chain of `SDOT`s issues at one per cycle and two
+independent chains issue at two.** A run of four same-chain SDOTs is four
+cycles where two would do, and the A76's window does not always reach past the
+column's epilogue to find the next chain.
+
+## 4. `tests/isabench`: the order alone is worth 11.3%
+
+The inference above is testable without a compiler. `tests/isabench` gained
+one test, `PANEL q4_1 rr`: the existing `PANEL q4_1 blk` block **instruction
+for instruction** — twelve panel loads, eight activation loads, four zero
+seeds, thirty-two SDOTs and four six-instruction epilogues — with the four
+chains round robin and the epilogues at the end. Same opcodes, same operands,
+same L1-resident panel, no loop around it, no memory system. Only the order.
+
+| block | MAC/cycle | |
+|---|---|---|
+| `PANEL q4_1 blk` — column at a time, gcc 14's order | **15.43** | what this file has measured since the panel section |
+| **`PANEL q4_1 rr` — round robin, gcc 12/13's order** | **17.17** | **+11.3%** |
+| `PANEL q8_0 blk` | 16.77 | |
+| `PANEL sdots only` | 23.58 | |
+
+Five runs of three reps each: `blk` reads 15.38-15.43 and `rr` 17.11-17.19
+every time. `isabench` voids its own run if `scaling_cur_freq` moves between
+its first and last test, and it never did. One caveat on the instrument: a
+**clang**-built `isabench` reads the same 15.38 for `blk` and **16.85** for
+`rr`, so which compiler builds the harness around the asm moves the gap
+between **9.6% and 11.4%**. The direction and the order of magnitude do not
+move, and the engine's own +11% of cycles in the same loop is inside that
+range; the third digit of 11.3% is not load-bearing.
+
+**+11.3% of the block, against +11% of cycles in the engine's own loop and
+−8.6% of prefill end to end.** The three numbers are the same number.
+
+## 5. Source order is not the source's to choose
+
+Three spellings of the same loop were compiled with both compilers:
+
+- column at a time, as the tree has it (`PN_PANEL_COL` x 4);
+- dot-then-epilogue, the four SDOT chains written out first and the four
+  epilogues after (`PN_PANEL_DOT` + `PN_PANEL_EPI`);
+- round robin, the thirty-two SDOTs written k-step at a time across the four
+  columns, which is exactly what gcc 12 emits.
+
+**All three produce a byte-identical inner loop on each compiler** — md5 of
+the extracted basic block, gcc 12 `658426f95f8f` for all three, gcc 14
+`598ed4f22249` for all three. gcc re-derives the order from the dataflow
+graph and the source's order contributes nothing. Rewriting the panel macros,
+which is where this investigation was told to look first, cannot reach it.
+
+**Sixty optimisation flags cannot reach it either.** Every scheduling flag
+(`-fno-schedule-insns2`, `-fschedule-insns`, all five `-fno-sched-*-heuristic`,
+`-fsched-pressure`, `--param=sched-autopref-queue-depth`,
+`--param=max-sched-ready-insns`, `--param=sched-mem-true-dep-cost`), every
+register-allocation flag (`-fira-algorithm=priority`, `-fira-region=one`,
+`-fno-rename-registers`, `-fno-caller-saves`, `-fno-web`, `-fno-ree`), the
+whole tree-optimiser list, `-O2`, `-funroll-loops`, every `-mtune=` the
+compiler knows and `-march=armv8.2-a+fp16+dotprod` instead of
+`-mcpu=cortex-a76`: the q4_1 panel loop is the same eighty instructions in the
+same order in all of them. The only flag that changes it at all is
+`-fno-tree-slp-vectorize`, and **it does not recover the time**: +0.53% of
+prefill (t = +0.76, 3/6) in the four-way window below, on a build whose loop
+really is different (84 instructions, chains interleaved). That is this
+file's own lesson about proxies, repeating: a schedule that looks right is not
+a schedule that is fast, and only the clock says which.
+
+## 6. Which release: gcc 13.3 is on gcc 12's side
+
+`gcc-13` 13.3.0 was installed for one window. Its q4_1 panel loop is gcc 12's
+— 81 instructions, four accumulators, round robin — and it benches as gcc 12
+does. Four builds alternating in one window on MiniCPM5-1B, six pairs, first
+round discarded:
+
+| build | prefill ms | vs gcc 14.2 | t | wins | decode ms | vs 14.2 | score vs 14.2 |
+|---|---|---|---|---|---|---|---|
+| gcc 12.4 | **2950.7** | **−8.00%** | **−10.6** | **6/6** | 3650.6 | +0.61% | **+1.67%** |
+| **gcc 13.3** | **2957.2** | **−7.97%** | **−11.7** | **6/6** | 3627.4 | +0.34% | **+1.85%** |
+| gcc 14.2 | 3223.8 | — | — | — | 3612.8 | — | — |
+| gcc 14.2 `-fno-tree-slp-vectorize` | 3244.4 | +0.53% | +0.8 | 3/6 | 3583.8 | −0.33% | +0.15% |
+
+**The regression is gcc 13 → gcc 14**, not gcc 12 → gcc 14, and it is a clean
+step: 12.4 and 13.3 are indistinguishable from each other and both are 8%
+ahead of 14.2.
+
+## 7. The fix: the thirty-two SDOTs as one asm statement
+
+If the order is the whole of it and no source order and no flag reaches it,
+the only thing left is to write the order down. `PN_PANEL_SDOT4` is the
+block's thirty-two `SDOT`s and four zero seeds as a single `__asm__`
+statement, round robin, with the eight weight vectors and eight activation
+vectors as `"w"` inputs and the four sums as `"=&w"` outputs. **Every load,
+all the addressing, the whole float epilogue and the loop stay the
+compiler's**; the asm is the arithmetic core and nothing else. It is one
+statement, not a barrier per instruction — h3 in the panel section rejected
+the latter and its reason does not apply here.
+
+gcc 14.2 then emits the interleaved loop: 80 instructions, four accumulators,
+longest same-chain run **1**. gcc 12.4 emits it too, one instruction shorter
+than its intrinsic version (`movi` where it had `mov`).
+
+It is gated `#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 14`,
+with `PN_PANEL_COL` as the fallback, and **every clause of that gate is a
+bench result** rather than a guess about who needs it — section 8 has the
+three measurements that produced it, including the one that is not what the
+disassembly predicted.
+
+## 8. Before and after
+
+Four builds alternating in one window per model, at `bin/<tag>/pinfer`, order
+rotated every round, first round discarded, 20 s between runs; milliseconds.
+MiniCPM5-1B 100.00% resident, seven rounds; Spark-X2.5-4B 100.00% resident in
+its own window after a `drop_caches`, six rounds, within-batch spreads
+**0.28-2.36%**.
+
+**On gcc 14.2**, which is what `make` gives on this board and on current
+Debian:
+
+| model | prefill ms | | decode ms | | score | |
+|---|---|---|---|---|---|---|
+| minicpm5-1b | 3203.9 → **3085.8** | **−4.15%**, se 0.59, **t = −7.0, 6/6** | 3626.7 → 3589.8 | −0.49%, t = −0.6 | 30.512 → **31.006** | **+1.47%**, t = +2.2 |
+| spark-4b | 17265.5 → **16525.5** | **−4.15%**, se 0.13, **t = −30.9, 5/5** | 15153.2 → 15152.3 | +0.01%, t = +0.1 | 6.8748 → **6.9497** | **+1.06%**, t = +9.7 |
+
+**On gcc 12.4 and 13.3: nothing changes**, by construction — the gate leaves
+them on `PN_PANEL_COL` and the object file is byte-identical to the one this
+tree built before. That is checked rather than assumed: `objdump` of
+`kernels.o` built by gcc 12.4 from this commit and from `main` at `dc92734`
+differ in no instruction.
+
+The reason for the gate is the fourth build in each window. The asm block was
+measured on gcc 12.4 as well, and **it costs gcc 12 a little**:
+
+| model | gcc 12.4, asm block vs not | prefill | decode | score |
+|---|---|---|---|---|
+| minicpm5-1b | 2962.1 → 3018.1 ms | **+1.82%**, t = +3.4, 0/6 | −0.40%, t = −0.7 | −0.13%, t = −0.3 |
+| spark-4b | 16024.8 → 16319.5 ms | **+2.18%**, t = +6.9, 0/5 | −0.16%, t = −0.5 | −0.41%, t = −1.7 |
+
+gcc 12 already schedules the block round robin, so the asm gives it nothing
+and takes away the freedom to issue four of the eight activation loads inside
+the block. Small, real, and avoidable by asking for the asm only where it
+helps.
+
+**clang wants it even less, and that is the surprise.** clang 19.1 emits the
+same defect as gcc 14 — chains in runs of four, longest run 4 — so the asm
+looked like an obvious win for it, and the asm assembles under clang without
+a change. It is **slower**: `clbase` (the tree's existing code) against
+`clasm` (the asm block), six pairs in one window on minicpm5-1b, 100.00%
+resident:
+
+| | prefill ms | decode ms | score |
+|---|---|---|---|
+| clang 19.1, `PN_PANEL_COL` | **3182.7** | 3588.8 | **30.893** |
+| clang 19.1, asm block | 3295.2 | 3610.3 | 30.506 |
+| | **+3.32%**, se 0.39, **t = +8.6, 0/6** | +0.64%, t = +1.2 | **−1.28%**, t = −3.8 |
+
+Whatever clang is doing with the rest of the block, the chain order is not its
+problem, and the emitted schedule predicted the opposite of the result. That
+is the third time in this section that a static reading of the assembly points
+the wrong way, and the reason the gate names gcc 14 and not "every compiler
+whose loop looks like this". clang keeps `PN_PANEL_COL`.
+
+(clang's own prefill sits at 3182.7 ms against gcc 12.4's 2962.1 and gcc
+14.2's 3203.9 in the adjacent window, so **clang is about 7% behind gcc 12
+here too** and this section has no fix for it.)
+
+The whole picture against a gcc 12.4 baseline, which is the number the fleet
+question turns on:
+
+| build | minicpm5-1b score | spark-4b score |
+|---|---|---|
+| gcc 12.4 (this commit, gate off) | — | — |
+| gcc 14.2, before | **−1.68%** (t = −4.5) | **−1.14%** (t = −6.4) |
+| **gcc 14.2, after** | **−0.24%** (t = −0.4) | **−0.10%** (t = −0.6) |
+
+**A gcc 14.2 build now scores what a gcc 12.4 build scores**, on both models,
+with the difference inside its own standard error. Prefill is still 3.4-4.1%
+behind and that is the part that is not finished.
+
+## 9. Hypotheses tried
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| G1 | Reproduce the accident's −7.9% before explaining anything | **yes.** MiniCPM5-1B, nine pairs in one window, prefill **−8.62%** (se 0.66, **t = −13.0, 9/9**), decode +0.51% (t = +0.8), score **+1.91%**. Spark-X2.5-4B in its own window agrees. The accident's direction and size are both right | **the section's premise stands** |
+| G2 | It is the instruction count — LTO, inlining, something emitting more work | **no, and backwards.** gcc 14 retires **1.4% fewer** instructions and takes **8.1% more cycles**; IPC 2.44 → 2.22. Backend-stalled cycles +30.3%, which is +2.93 G against a +2.29 G cycle difference | ruled out |
+| G3 | Localise it: `perf record` both prefills | **`mm_worker` is 100% of it.** +2.30 G cycles there against +2.29 G in the whole run; attention, swiglu and the quantiser are flat or slightly favour gcc 14. `perf annotate` puts **87% of the difference in the panel's inner block loop** | — |
+| G4 | The panel block's instruction *mix* differs | **no.** 81 instructions against 80, same 32 SDOTs, same 22 load instructions, same 4 `MOVI`/`MOV`, 4 `FMUL`, 4 `SCVTF`, 8 `FMLA`. gcc 14 pairs one more load into an `LDP`. Nothing in the mix is worth 11% | ruled out |
+| G5 | It is the **order**: gcc 12/13 interleave the four SDOT chains one instruction at a time, gcc 14 runs them in fours with each column's float epilogue beside it and one accumulator register serving two chains | **yes, and `tests/isabench` prices it with no compiler in the way.** The same eighty instructions round robin instead of column at a time: **17.17 against 15.43 MAC/cycle, +11.3%**, three runs inside 0.5%. This file's own chain sweep already says why — one dependent SDOT chain issues at 1/cycle, two independent chains at 2/cycle | **this is the section's result** |
+| G6 | Rewrite the panel macros so the source says what gcc 12 emits | **no, and it cannot work.** Column at a time, dot-then-epilogue and round robin all compile to a **byte-identical** inner loop on each compiler (md5 of the block: `658426f95f8f` x3 on gcc 12, `598ed4f22249` x3 on gcc 14). The scheduler re-derives the order from the dataflow graph. **This was the first thing the brief asked for and it is dead** | rejected, with a checksum |
+| G7 | A flag recovers it | **no.** ~60 flags screened on the emitted loop: every `-fsched-*`, every `-fira-*`, the tree-optimiser list, `-O2`, `-funroll-loops`, every `-mtune=`, `-march=` instead of `-mcpu=`. Only `-fno-tree-slp-vectorize` changes the loop, and it buys **+0.53% of prefill (t = +0.76, 3/6)** — nothing. A better-looking schedule that is not faster | rejected |
+| G8 | Which release? | **gcc 13 → 14.** `gcc-13` 13.3.0 emits gcc 12's loop and benches as gcc 12 does: prefill −7.97% against 14.2, t = −11.7, 6/6. 12.4 and 13.3 are indistinguishable from each other | — |
+| G9 | Write the order down: the 32 SDOTs as one asm statement, loads and epilogue left to the compiler | **yes, and it is the fix.** gcc 14.2 emits the interleaved loop again | **kept** |
+| G10 | Does the q8_0 panel need it too? | **no.** gcc 14 already emits `panel_gemm_q8` round robin, four accumulators, longest run 1. The q4_1 block is the one it gets wrong, and the difference between them is the q4_1 epilogue's second `FMLA` and its scalar load — two more instructions per column between one chain and the next | not changed |
+| G13 | clang has the same defect in its emitted loop (runs of four, longest run 4), so give it the asm too | **no, and the disassembly predicted the wrong sign.** `clang` 19.1.7 installed on the board, the asm assembles under it unchanged, and it is **3.32% of prefill slower** with it (t = +8.6, **0/6**), score −1.28%. Measured rather than assumed, which is the only reason the gate is right | **rejected on measurement** |
+| G11 | Pin or prefer `gcc-12` in the Makefile | **no** — see below. With G9 in, what is left between the compilers is 0.24% of score with t = −0.44 | rejected |
+| G12 | Warn at build time on a compiler known to be slower | **no** — see below. After G9 there is nothing to warn about, and a mechanical check on the emitted schedule would have passed the `-fno-tree-slp-vectorize` build, which was slow | rejected |
+
+## 10. What the tree should do, and what it should not
+
+The brief offered four options. The recommendation is **one source change and
+no Makefile change at all**, and the evidence for each rejection is above.
+
+- **Take the asm block (G9).** It is worth **+4.1% of prefill on gcc 14.2** and
+  costs **1.8% of prefill on gcc 12.4**, which on the objective is **−0.24%**
+  and **−0.13%** of score against a gcc 12.4 baseline — both inside their own
+  standard error. So it hands gcc 14 back the 1.7% of score the compiler was
+  taking and charges gcc 12 and 13 nothing that this instrument can see. It is
+  bit-exact (section 11), it is 40 lines including its comment, and it leaves
+  the loads, the addressing and the epilogue where they were.
+- **Do not pin or prefer `gcc-12` in the Makefile.** With the asm block in,
+  what is left between the two compilers is 0.24% of score at t = −0.44.
+  `CC ?= gcc` respecting what the user has is worth more than a quarter of a
+  percent, gcc 12.4 is two releases behind on warnings and fixes, and a
+  Makefile that silently reaches for an older compiler is a surprise that
+  outlives the compiler release that justified it. Someone who cares about
+  prefill specifically is still 4.1% better off with `make CC=gcc-13`, and
+  that sentence is the whole of what needs saying.
+- **Do not warn at build time.** There is nothing left to warn about at the
+  score level, and the two mechanical checks that could carry a warning both
+  rot: a `-mcpu`/version test would be a statement about a compiler release
+  rather than about the program, and a check on the emitted schedule —
+  "no run of same-chain SDOTs longer than one" — **would have passed the
+  `-fno-tree-slp-vectorize` build**, which has that property and is slow. That
+  is `nm -S`'s failure mode exactly, and this file has now been bitten by it
+  twice. The right place for this is the comment on the macro and this
+  section.
+- **`make check-c` passes on gcc 12.4, 13.3, 14.2 and clang 19.1.7 on the
+  board, and on gcc 15.2 on the dev host** (avx2 backend). The gate is
+  measured on all four, and the binaries it produces are **byte-identical to
+  the binaries that were benched**: `make CC=gcc-12` gives `bb0c3df89172`,
+  `CC=gcc-13` `ea808fd88398`, `CC=gcc-14` `8ec276d42a1a`, `CC=clang`
+  `8d4fdd445b8b`, which are the four builds in the tables above. There is no
+  configuration in this section that was reasoned about rather than run.
+
+## 11. Quality
+
+- **`tests/kcheck` passes with 0 failures on every build in this section** —
+  gcc 12.4, 13.3, 14.2, the two `-fno-tree-slp-vectorize` builds and the two
+  asm-block builds — against `models/minicpm5-1b.pnf` on the board.
+- **No float moves.** `pinfer logits --ids <70 ids> --all` gives **one md5 per
+  model per path** over all of them: minicpm5-1b `453c10f5a615` (int8) and
+  `e5849010687a` (`PN_NO_I8`), spark-4b `caf32293fc64` and `7e075dc44f64`.
+  Eighteen runs, four distinct digests, exactly as many as there are
+  (model, path) pairs. This is not an assumption worth skipping: the tree
+  builds with `-ffp-contract=fast`, and the asm block moves the SDOTs out of
+  the compiler's reach while leaving the `FMUL`/`FMLA` epilogue inside it.
+  Integer addition is exact and the block computes the same four int32 sums in
+  the same order per chain, so the epilogue is handed identical inputs — and
+  the digests are the proof rather than the assertion.
+- No perplexity gate applies and none was run: nothing here alters arithmetic.
+- `make check-inline` passes on all three compilers; the inline budget is
+  untouched.
+
+## 12. The fleet has not been building the same program, and which claims that touches
+
+`pi5c` and the 8 GB board run gcc 12; `syl-demo` runs gcc 14.2. Everything in
+this section says that is an **8% difference in prefill and nothing at all in
+decode**, so the annotation needed is narrow and specific rather than general.
+
+**Unaffected, and worth saying first:** every *within-board* before/after
+delta in this file. Both builds of a pair were built by the same compiler on
+the same board, so a percentage in a "Before and after" table is what it says
+it is. That is most of the file.
+
+**Affected:**
+
+1. **"Is the prefill panel at its instruction bound?" (the panel section) is
+   the one with real consequences.** It concluded that the panel is at
+   **98.7% / 98.4% of its own instruction-issue bound**, that "there is no
+   stall to find, no prefetch to add, no scheduling to fix", and that "every
+   remaining percent is an instruction that has to stop being issued". The
+   first clause is still true and the rest is not. The bound it measured —
+   `P_BLOCK`, column at a time — **is gcc 14's order**, and the same eighty
+   instructions in gcc 12's order issue **11.3% faster**. So: the engine is at
+   ~98% of *whatever order its compiler chose*, the order was a free variable
+   nobody had varied, and there was 11% of the panel sitting in it. Its h7
+   ("gcc pairs the eight weight loads into `LDP`... not actionable") and its
+   "what is left" list should both carry the note. `tests/isabench` now has
+   `PANEL q4_1 rr` and the two numbers side by side.
+2. **Absolute prefill numbers taken on `pi5c` are gcc 12.2 numbers** and run
+   about 8% faster than the same tree on `syl-demo` would: "Granite 4.2-3B on
+   a Pi 5", "Attention on Granite 4.2-3B" and "Attention on Spark-X2.5 4B:
+   h4b". Same for "Qwen3.5-4B: a vector SiLU and an fp16 delta state", which
+   is the 8 GB board and also gcc 12. Their internal deltas stand; their
+   prefill tok/s do not transfer to a syl-demo section's.
+3. **The `-finline-limit` section's pi5c-vs-syl-demo row** (`+1.85%` on pi5c
+   against `+0.89%` here) already flagged the compiler difference and ruled it
+   out as the *flag's* explanation. Nothing here changes that: the flag is
+   small on both compilers. Its open item i6 — "then it is the board" — is
+   still open and this section does not touch it.
+4. **The decode ceilings and every "% of ceiling" claim are not affected.**
+   Decode moved in no window here: t = +0.8, +0.9, +0.8 and +1.1 on four
+   windows across two models. The one reading anywhere that is not noise is
+   spark-4b's decode being **0.4-0.8% slower** on gcc 12, which is against
+   gcc 12 and is inside a percent.
+
+After this section's fix lands, the fleet's prefill difference is 4.1% rather
+than 8.6%, and its score difference is inside noise — but **the boards still
+do not run the same program** and a cross-board prefill number still needs the
+compiler written next to it.
+
+## 13. What I believe and could not prove
+
+- **That the mechanism is SDOT chain issue and not something else about the
+  order.** What is measured is that the two orders of the same eighty
+  instructions differ by 11.3% in isolation and that the fast one has all four
+  chains interleaved while the slow one runs them in fours. The chain sweep in
+  the panel section (one chain 1.001 cyc/ins, two chains 0.501) says a run of
+  four costs four cycles where two would do, and the arithmetic of that —
+  about sixteen SDOTs per block issuing at half rate, +8 cycles on a ~35-cycle
+  block — is the right size for the effect. But an order is many things at
+  once, and I did not sweep run length between 1 and 4 to show the cost is
+  monotone in it. **An inference with the right size and sign, not a
+  measurement.**
+- **That the remaining 4.1% of prefill on gcc 14 is the loads.** With the asm
+  block in, gcc 14's loop is still not gcc 12's: the asm forces all eight
+  activation vectors to be materialised before the block, where gcc 12 issues
+  four of them inside it, and gcc 14 pairs one more load into an `LDP`. Both
+  cost issue slots in the wrong place. I did not build the isabench variant
+  that would price it, and until somebody does, "the loads" is a guess with a
+  plausible shape. It is the obvious next thing and it is worth about 4% of
+  prefill on every gcc-14 host.
+- **That gcc 15 and 16 behave like 14.** Not tested — the board's Debian has
+  12, 13 and 14 and nothing newer, and a many-core dev host is not a valid
+  instrument for this. If a later gcc fixes the scheduler, the asm block
+  becomes a no-op rather than a regression: it emits the order the fixed
+  compiler would emit anyway.
+- **That there is nothing in the panel for clang.** clang 19.1.7 builds this
+  tree, passes `kcheck`, and its prefill is about 7% behind gcc 12.4's on the
+  same board — so it very probably *has* the same 8% sitting somewhere. Its
+  loop even has the same visible defect. But the asm block makes it slower,
+  and I did not go on to find out why: no `perf` run was done on a clang
+  build, and `tests/isabench` was not rebuilt under clang. **The clang result
+  here is a negative one and nothing more.** The board's clang is not Apple's,
+  either; an M-series is a different core with a different issue width, and
+  nothing in this section transfers to it. Someone with one should run
+  `tests/isabench` before assuming either way.
+
+- **That `-fno-tree-slp-vectorize`'s failure is the whole answer about flags.**
+  ~60 flags were screened by looking at the emitted loop, and only one of them
+  changed it — but a flag could in principle change the *schedule* in a way my
+  extraction metric does not see. The metric found the loop by "the innermost
+  loop with 32 `SDOT`s and 8 `FMLA`s", which is unambiguous, so I think this
+  is safe; but it is a screen, and only the one candidate it produced was
+  benched.
