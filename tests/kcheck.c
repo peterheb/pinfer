@@ -212,6 +212,114 @@ static void check_attn(uint32_t hd, uint32_t G) {
     free(q); free(o); free(wt); free(kv); free(got);
 }
 
+/* The run-at-a-time entry points replace a loop of the per-position pair, and
+ * the claim made for them is bit-for-bit identity, not a tolerance: a kernel
+ * that chooses its own traversal must still accumulate each output element
+ * from the same operands in the same order. Zero weights are included because
+ * the loop that was replaced skipped a position whose weights were all zero
+ * and the kernel multiplies by it instead. */
+static void check_attn_n(uint32_t hd, uint32_t G, uint32_t n) {
+    uint32_t os = n + 7;   /* core's stride is not n either */
+    float scale = 1.0f / sqrtf((float)hd);
+    float *q  = pn_alloc((size_t)G * hd * sizeof(float));
+    uint16_t *kv = pn_alloc((size_t)n * hd * sizeof(uint16_t));
+    float *sA = pn_alloc((size_t)G * os * sizeof(float));
+    float *sB = pn_alloc((size_t)G * os * sizeof(float));
+    float *oA = pn_alloc((size_t)G * hd * sizeof(float));
+    float *oB = pn_alloc((size_t)G * hd * sizeof(float));
+    for (uint32_t i = 0; i < G * hd; i++) q[i] = frand();
+    for (size_t i = 0; i < (size_t)n * hd; i++) kv[i] = pn_f32_to_f16_portable(frand());
+    int bad0 = g_bad;
+
+    for (uint32_t j = 0; j < n; j++) {
+        float tmp[PN_MAX_GROUP];
+        pn_k_attn_scores(tmp, q, hd, G, kv + (size_t)j * hd, hd);
+        for (uint32_t g = 0; g < G; g++) sA[(size_t)g * os + j] = tmp[g] * scale;
+    }
+    float mxA[PN_MAX_GROUP], mxB[PN_MAX_GROUP];
+    for (uint32_t g = 0; g < G; g++) {
+        mxA[g] = sA[(size_t)g * os];
+        for (uint32_t j = 1; j < n; j++)
+            if (sA[(size_t)g * os + j] > mxA[g]) mxA[g] = sA[(size_t)g * os + j];
+        mxB[g] = -INFINITY;
+    }
+    pn_k_attn_scores_n(sB, os, q, hd, G, kv, hd, n, hd, scale, mxB);
+    for (uint32_t g = 0; g < G; g++)
+        if (mxA[g] != mxB[g]) {
+            printf("  FAIL attn_scores_n rowmax[%u]: %.9g vs %.9g\n",
+                   g, (double)mxB[g], (double)mxA[g]);
+            g_bad++;
+        }
+    for (uint32_t g = 0; g < G && g_bad < bad0 + 5; g++)
+        for (uint32_t j = 0; j < n; j++)
+            if (sA[(size_t)g * os + j] != sB[(size_t)g * os + j]) {
+                printf("  FAIL attn_scores_n[%u][%u]: %.9g vs %.9g\n",
+                       g, j, (double)sB[(size_t)g * os + j],
+                       (double)sA[(size_t)g * os + j]);
+                if (++g_bad >= bad0 + 5) break;
+            }
+
+    for (uint32_t g = 0; g < G; g++)
+        for (uint32_t j = 0; j < n; j++)
+            sA[(size_t)g * os + j] = (j % 7 == 3) ? 0.0f : fabsf(frand());
+    memset(oA, 0, (size_t)G * hd * sizeof(float));
+    memset(oB, 0, (size_t)G * hd * sizeof(float));
+    for (uint32_t j = 0; j < n; j++) {
+        float w[PN_MAX_GROUP];
+        int any = 0;
+        for (uint32_t g = 0; g < G; g++) {
+            w[g] = sA[(size_t)g * os + j];
+            any |= w[g] != 0.0f;
+        }
+        if (any) pn_k_attn_accum(oA, hd, G, w, kv + (size_t)j * hd, hd);
+    }
+    pn_k_attn_accum_n(oB, hd, G, sA, os, kv, hd, n, hd);
+    for (uint32_t g = 0; g < G && g_bad < bad0 + 10; g++)
+        for (uint32_t d = 0; d < hd; d++)
+            if (oA[g * hd + d] != oB[g * hd + d]) {
+                printf("  FAIL attn_accum_n[%u][%u]: %.9g vs %.9g\n",
+                       g, d, (double)oB[g * hd + d], (double)oA[g * hd + d]);
+                if (++g_bad >= bad0 + 10) break;
+            }
+    printf("attn_n head_dim %u G %u n %u  %s\n",
+           hd, G, n, g_bad == bad0 ? "ok" : "FAIL");
+    free(q); free(kv); free(sA); free(sB); free(oA); free(oB);
+}
+
+/* The softmax row kernel is the one place a backend is allowed to disagree
+ * with the reference: a vector exponential is a few ulp where libm's is
+ * correctly rounded. Report the error rather than assert bit-equality - the
+ * gate for it is a perplexity run, not this test - but fail if it is worse
+ * than a few times fp32 epsilon, which would mean a bug and not a polynomial. */
+static void check_softmax_row(uint32_t n, float spread) {
+    float *x = pn_alloc((size_t)n * sizeof(float));
+    double *ref = pn_alloc((size_t)n * sizeof(double));
+    for (uint32_t i = 0; i < n; i++) x[i] = frand() * spread;
+    float mx = x[0];
+    for (uint32_t i = 1; i < n; i++) if (x[i] > mx) mx = x[i];
+    double sum = 0;
+    for (uint32_t i = 0; i < n; i++) { ref[i] = exp((double)x[i] - mx); sum += ref[i]; }
+    for (uint32_t i = 0; i < n; i++) ref[i] /= sum;
+    int bad0 = g_bad;
+    pn_k_softmax_row(x, n, mx);
+    /* relative error only where the weight is representable at all: below
+     * 1e-30 the kernel's -87 clamp leaves a denormal-sized weight where the
+     * reference has an underflow, and the two differ by 1e-38 of a sum of 1. */
+    double worst = 0, wabs = 0, got = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        double d = fabs((double)x[i] - ref[i]);
+        if (d > wabs) wabs = d;
+        if (ref[i] > 1e-30 && d / ref[i] > worst) worst = d / ref[i];
+        got += x[i];
+    }
+    if (worst > 1e-5) { printf("  FAIL softmax_row rel %.3g\n", worst); g_bad++; }
+    if (wabs > 1e-6)  { printf("  FAIL softmax_row abs %.3g\n", wabs); g_bad++; }
+    if (fabs(got - 1.0) > 1e-4) { printf("  FAIL softmax_row sum %.9g\n", got); g_bad++; }
+    printf("softmax_row n %-5u spread %-5.1f max rel %.3g  max abs %.3g  sum %.7f  %s\n",
+           n, (double)spread, worst, wabs, got, g_bad == bad0 ? "ok" : "FAIL");
+    free(x); free(ref);
+}
+
 static void check_store_f16(void) {
     enum { N = 1000 };
     float *src = pn_alloc(N * sizeof(float));
@@ -462,6 +570,23 @@ int main(int argc, char **argv) {
     check_attn(68, 5);    /* and the same group with a head_dim past the 8-lane unroll */
     check_attn(5, 5);     /* G=5 with no vector iteration at all */
     check_attn(96, 7);
+    /* and the same geometries through the run-at-a-time pair. The position
+     * counts straddle the accumulate's position chunk (32 KB of V rows: 256
+     * positions at head_dim 64, 64 at 256) and the head_dim tail. */
+    check_attn_n(64, 5, 544);   /* Granite 4.2-3B at the bench's position */
+    check_attn_n(64, 5, 255);
+    check_attn_n(64, 5, 256);
+    check_attn_n(64, 5, 257);
+    check_attn_n(64, 8, 1);
+    check_attn_n(256, 4, 130);  /* head_dim 256: chunk 64, so three of them */
+    check_attn_n(128, 3, 70);
+    check_attn_n(68, 5, 33);    /* head_dim past the 16-wide accumulate slice */
+    check_attn_n(5, 5, 9);      /* and one with no vector iteration at all */
+    check_attn_n(96, 7, 40);    /* a group with no case of its own */
+    check_softmax_row(544, 8.0f);     /* the attention row Granite 4.2-3B runs */
+    check_softmax_row(544, 60.0f);    /* a spread that pushes the tail to zero */
+    check_softmax_row(7, 1.0f);       /* shorter than one vector step */
+    check_softmax_row(13, 200.0f);    /* and one that underflows most of the row */
     check_store_f16();
     check_shortconv();
     check_conv_silu(6144, 4, 5);   /* the Qwen3.5 geometry */

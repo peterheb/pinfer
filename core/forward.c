@@ -24,15 +24,6 @@
 
 /* ----------------------------------------------------------- numerics -- */
 
-void pn_softmax_inplace(float *x, uint32_t n) {
-    float mx = x[0];
-    for (uint32_t i = 1; i < n; i++) if (x[i] > mx) mx = x[i];
-    double sum = 0;
-    for (uint32_t i = 0; i < n; i++) { x[i] = expf(x[i] - mx); sum += x[i]; }
-    float inv = (float)(1.0 / sum);
-    for (uint32_t i = 0; i < n; i++) x[i] *= inv;
-}
-
 /* exact float sigmoid, matching a numpy reference's expf path */
 static inline float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 static inline float siluf(float x) { return x * sigmoidf(x); }
@@ -515,30 +506,36 @@ static void attn_worker(void *ud, int idx, int nth) {
         const uint16_t *kbase = kv->k + (size_t)kvh * cap * hd;
         const uint16_t *vbase = kv->v + (size_t)kvh * cap * hd;
 
+        /* The whole run in one call rather than one call per position: the
+         * kernel then picks its own traversal, which with the head_dim
+         * specialisation and the vector softmax under it is worth 53% of this
+         * loop on this geometry (backend/neon-dp/CLIMB.md h3-h6). A ring that
+         * wraps is two runs, and the split is exact because for a given
+         * output element the two calls accumulate the same positions in the
+         * same ascending order. */
         uint32_t slot = jlo % cap;
-        float tmp[PN_MAX_GROUP];
-        for (uint32_t jj = 0; jj < n; jj++) {
-            pn_k_attn_scores(tmp, q, hd, G, kbase + (size_t)slot * hd, hd);
-            for (uint32_t gi = 0; gi < G; gi++)
-                scores[(size_t)gi * srow + jj] = tmp[gi] * scale;
-            if (++slot == cap) slot = 0;
-        }
+        uint32_t run = cap - slot < n ? cap - slot : n;
+
+        float rowmax[PN_MAX_GROUP];
+        for (uint32_t gi = 0; gi < G; gi++) rowmax[gi] = -INFINITY;
+        pn_k_attn_scores_n(scores, srow, q, hd, G,
+                           kbase + (size_t)slot * hd, hd, run, hd, scale, rowmax);
+        if (run < n)
+            pn_k_attn_scores_n(scores + run, srow, q, hd, G,
+                               kbase, hd, n - run, hd, scale, rowmax);
+        /* the scores kernel found each row's maximum as it wrote it, so the
+         * softmax does not walk the row to look for one: 1.19 ms of a 19.5 ms
+         * single-threaded token's attention on this model */
         for (uint32_t gi = 0; gi < G; gi++)
-            pn_softmax_inplace(scores + (size_t)gi * srow, n);
+            pn_k_softmax_row(scores + (size_t)gi * srow, n, rowmax[gi]);
 
         float *o = a->out + (size_t)t * g->n_heads * hd + (size_t)(kvh * grp + g0) * hd;
         memset(o, 0, (size_t)G * hd * sizeof(float));
-        slot = jlo % cap;
-        for (uint32_t jj = 0; jj < n; jj++) {
-            float w[PN_MAX_GROUP];
-            int any = 0;
-            for (uint32_t gi = 0; gi < G; gi++) {
-                w[gi] = scores[(size_t)gi * srow + jj];
-                any |= w[gi] != 0.0f;
-            }
-            if (any) pn_k_attn_accum(o, hd, G, w, vbase + (size_t)slot * hd, hd);
-            if (++slot == cap) slot = 0;
-        }
+        pn_k_attn_accum_n(o, hd, G, scores, srow,
+                          vbase + (size_t)slot * hd, hd, run, hd);
+        if (run < n)
+            pn_k_attn_accum_n(o, hd, G, scores + run, srow,
+                              vbase, hd, n - run, hd);
     }
 }
 

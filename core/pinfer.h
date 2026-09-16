@@ -222,9 +222,6 @@ float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all);
 void   pn_forward_logprobs(pn_ctx *c, const int32_t *tokens, const int32_t *target,
                            uint32_t n, float *out);
 
-/* max, exp, normalise; shared by attention, the sampler and the server. */
-void   pn_softmax_inplace(float *x, uint32_t n);
-
 /* ----------------------------------------------------------------- arch -- */
 
 typedef struct pn_arch {

@@ -1043,3 +1043,187 @@ run-to-run spread.
    threads is this board's "the file is resident" signature. Re-warm with
    `cat model.pnf > /dev/null` (0.34 s warm, tens of seconds cold) and throw
    the window away.
+
+---
+
+# Attention on Granite 4.2-3B — 2026-09-16
+
+Board: `pi5c`, Raspberry Pi 5, 4 GB, 4x Cortex-A76 @ 2.4 GHz, NVMe, Debian
+6.12.25-rpi-2712, gcc 12.2, 16 KB pages, 5A supply. `performance` governor and
+`scaling_cur_freq` 2400000 checked before every batch, `/proc/loadavg` under
+0.5 at the start of every window, the first run of each window thrown away.
+`vcgencmd get_throttled` read after every batch and **read `0x0` every time**:
+46.1 (idle) / 64.8 / 51.0 / 49.4 / 71.4 / 67.0 / 67.5 / 63.7 / 69.2 / 69.7 /
+71.4 / 54.9 / 68.1 / 68.1 / 66.4 C. **Peak 71.4 C**, against the 65.9 C the
+Granite section above recorded on the same board; this session ran longer
+back-to-back batches. Still well under where this board throttles, and the
+register never moved.
+
+Model: `models/granite-4.2-3b.pnf`, 2,402,822,592 bytes, 40 layers, 40 q heads
+over 8 kv (G = 5), head_dim 64, full attention, KV 81.9 KB/token. `main`
+already carries the G = 5 attention case from the Granite section (g1), so
+that build is the baseline here.
+
+`tests/membw` in these windows: 13.84-13.85 / 13.34-13.36 / 12.90-12.91 /
+12.43-12.48 GB/s at one to four threads, the same to 0.4% as the previous
+session. `nm -S ./pinfer` finds no `pn_k_attn_scores`, `pn_k_attn_accum` or
+`pn_k_gemm_i8`, so LTO and `-finline-limit=3000` still take on gcc 12.2.
+
+## Pricing the prize before touching anything
+
+g1 concluded "not attention" because taking 12.3% out of the attention kernel
+moved decode by nothing. That is a statement about the size of the cut, not
+about the size of attention, so the first measurement here is the share
+itself: a temporary timer around `pn_pool_run(attn_worker, &a)` in `pn_attn`
+(removed again; `--draft 0`, so the prompt-lookup phase is not in the count).
+
+| | attention ms | phase ms | share |
+|---|---|---|---|
+| prefill, 512 tokens | 1713.8 | 15802.7 | **11.0%** |
+| decode, 64 tokens at position 512-576 | 548.2 | 12132.9 | **4.5%** |
+| decode, 64 tokens at position 2048-2112 | ~2065 | 13680.3 | ~15% |
+
+So **attention made free is worth 0.25 x 11.0 + 0.75 x 4.5 = 6.1% of score**
+on this model, and no more. That is the ceiling every row below is measured
+against, and it also says where the leverage is: attention is two and a half
+times bigger a share of prefill than of decode, so under this objective the
+two halves of the prize are about equal.
+
+## The instrument
+
+`tests/attnbench` is committed with this section. It is one decode token's
+attention — 40 layers x 8 kv heads x 544 cached positions, 49.8 MB of fp16
+cache, the pool splitting (layer, kv head) items exactly as `attn_worker`
+splits them, the score row stride the engine's 8256 rather than something
+convenient — with the old and the new path alternating in one process and a
+float-by-float comparison of the two outputs, so bit-exactness is settled for
+free. Single threaded its spread is under 0.5% against 0.9-1.8% end to end,
+and it separates scores, softmax and accumulate. **At four threads its medians
+are worth much less** (spread 20-30%: four pool threads on four cores against
+the same machine's ssh and daemons), so every row below is decided on the
+single-threaded figure and then confirmed end to end. Single threaded, the
+baseline token divides scores 12.08 / softmax 7.15 / accum 9.56 = 31.2 ms.
+
+## Hypotheses tried
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| h1 | `pn_softmax_inplace` accumulates the sum in `double`, which stops gcc vectorising the exp pass; make it `float` | **rejected, and the premise is wrong.** `-fopt-info-vec` on the board, gcc 12.2: of the three loops in that function only the third (`x[i] *= inv`) vectorises, and the exp pass cannot vectorise with *either* accumulator because it contains a call to `expf`. Measured anyway: softmax 7.26 -> 6.97 ms of a 31.2 ms token's attention, i.e. **0.9% of attention and 0.04% of a decode step**, for a change that alters arithmetic and would need a ppl gate of its own. The right fix for that loop is h6 | not taken |
+| h2 | Batch the query heads against one pass over the cache | **already done, one level down.** `PN_DOTX_BODY(G)` loads the K row once and runs all G query heads against it, and g1 added the G = 5 case. There is nothing left at that level. What is left is one level *up*: both kernels are called once per cached position, so the traversal order is fixed from outside, and it is the wrong order for the accumulate | — |
+| h3 | Give the kernels the whole run of positions (`pn_k_attn_scores_n`, `pn_k_attn_accum_n`) so each picks its own traversal. The accumulate then puts head_dim outside and positions inside: at G = 5, head_dim 64 the old order re-loads and re-stores the whole 5 x 64 output block for *every* position — 80 loads and 80 stores against 96 vector ops of arithmetic, so it runs against the single store port rather than the two ASIMD pipes | **yes.** Single threaded, medians of five: **accum 9.56 -> 5.59 ms (-42%)**, scores 12.08 -> 10.43 (-14%, from dropping the per-position `PN_MAX_GROUP` stack array and folding the scale into the kernel), attention 31.2 -> 23.2. **Bit-identical**: for a given output element the FMAs happen in the same ascending order with the same operands, and a position whose weights are all zero contributes an exact zero instead of being skipped. `PN_ACC_DB`, the head_dim slice held in registers, at 4 / 8 / 16 / 32: 10.15 / 6.81 / **5.59** / 6.16 ms — 32 spills 40 accumulators and 4 walks V sixteen times | **kept** |
+| h3b | The V rows are then walked head_dim/`PN_ACC_DB` times instead of once, which is free at head_dim 64 and is not at 256 | **caught by measuring another geometry before keeping it.** A Spark-shaped 36 x 4 kv x G=4 x head_dim 256 read **+7.4% slower**, because 16 passes over a 278 KB run of V rows is 16 trips to L2. Fixed by chunking the position loop so the V footprint held across the passes is `PN_ACC_KB`. At 8 / 16 / 32 / 64 / 1024 KB the three geometries read: granite -28.8 / -28.8 / **-30.0** / -30.3 / -30.4%, spark -11.4 / -10.6 / **-9.7** / -6.5 / **+5.4**%, qwen -9.9 / -11.2 / **-10.7** / -0.1 / +1.8%. 32 KB is the compromise | **kept** |
+| h4 | The head_dim loop inside the scores body has a runtime trip count, so an eight-iteration loop spends as much on its own bookkeeping and address arithmetic as on arithmetic. Specialise it on `head_dim == 64` so it is fully unrolled with constant offsets | **yes, and it is the largest single row here.** scores **10.43 -> 6.53 ms (-37%)**, bit-identical. It is the *literal* that does it and not the unrolling: `#pragma GCC unroll` 2 / 4 / 8 on the runtime loop reads 9.65 / 9.75 / 10.31 ms, and a literal 64-lane block inside a runtime outer loop — the general form, which would have covered every head_dim — reads 11.17. gcc needs the whole nest bounded at compile time before it will use immediate offsets. `vld1q_f32_x2` for the two halves of the query row was tried on top and is worse (attention 20.16 against 19.32 ms). Affordable because these entry points are called once per (layer, kv head) rather than once per position, so unlike the pair they replace they do not have to fit the inline budget | **kept** |
+| h4b | Then the same literal treatment for head_dim 128 and 256, which is what the other two models in the fleet use | **measured and not kept.** At head_dim 256 it is worth **-25% of scores at G = 4** (12.65 -> 9.51 ms, a Spark-shaped geometry) and **+20% at G = 8** (1.98 -> 2.37), where 32 unrolled chunks against 16 accumulators spill. It also takes `pn_k_attn_scores_n` from 22 KB of text to 123 KB. Worth having for a model that is G <= 4 at head_dim 256, and not worth it unconditionally — recorded here rather than guessed at by whoever owns those models | not taken |
+| h4c | And the same for the accumulate | **no.** `head_dim == 64` as a literal there: attention 18.88 against 18.98 ms and accum 5.82 against 5.85, i.e. nothing. Its inner loop is over *positions* — hundreds of them — so the head_dim loop's bookkeeping is already amortised. The win in h4 is specific to a loop whose whole trip count is eight | reverted |
+| h5 | Fold the row maximum into the scores kernel: it has every score in a register as it writes it, so the softmax's first pass over the row is redundant | **yes.** softmax 7.14 -> 6.32 ms and scores 6.53 -> 6.87 (the compare is not free), attention 20.4 -> 18.9 ms, **-7%**, bit-identical. An ablation that deletes the max pass outright prices it at 1.19 ms, so the fold captures two thirds of it; vectorising the max pass in place instead would have captured 1.03 ms and needed a kernel of its own | **kept** |
+| h6 | What is left of softmax is the exponential. A NEON `expf` — Cody-Waite range reduction and a degree-6 Taylor, one ulp at the end of the reduced range — as `pn_k_softmax_row`, with the sum and the normalise pass vectorised along with it | **yes, and gated.** softmax **6.32 -> 1.82 ms (-71%)**, which is *below* the 1.73 ms an ablation that deletes `expf` outright measures, because the normalise pass vectorises too. Attention 18.9 -> 14.57 ms. Not bit-exact: `tests/kcheck` measures max relative error **2.6e-7** against a double reference (the scalar path's own is 1.1e-7) and the microbench max absolute error 6.0e-8 over 102400 attention outputs. **`pinfer ppl --dump-nll` over 8192 positions, `pinfer-tools nllcmp`: difference +0.0000 nats, paired standard error 0.0009, `t = 0.04`, indistinguishable.** A degree-5 polynomial was 0.13 ms faster and 25 ulp, which is not a trade worth making | **kept** |
+| h7 | c9's position split rather than a head split, for geometries whose item count does not divide by the pool | **not applicable to this model, and the arithmetic says why.** A work item is one (column, kv head) pair. At decode T = 1 over 8 kv heads and 4 threads that is 8 items and two full rounds, so `splits` stays 1 and no thread idles; at prefill T = 64 it is 512 items. The round-robin `it += nth` also spreads the columns evenly, so the `n` per item is balanced to within one chunk. There is nothing here for it to fix; it still wants the model c9 describes | not tried |
+
+## What the kernel change is worth, measured where it happens
+
+One decode token's attention, single threaded, medians of five, `tests/attnbench`:
+
+| geometry | scores | softmax | accum | total | |
+|---|---|---|---|---|---|
+| **granite** 40 x 8 kv, G=5, hd 64 | 12.08 -> **6.87** | 7.15 -> **1.82** | 9.56 -> **5.85** | 31.20 -> **14.57** | **-53.3%** |
+| spark-shaped 36 x 4 kv, G=4, hd 256 | 13.32 -> 12.57 | 2.58 -> 0.66 | 12.59 -> 10.76 | 31.38 -> 24.05 | -23.4% |
+| minicpm-shaped 24 x 2 kv, G=8, hd 64 | 2.66 -> 1.87 | 1.71 -> 0.44 | 2.26 -> 1.39 | 7.46 -> 3.68 | -50.7% |
+| qwen-attn-shaped 6 x 2 kv, G=8, hd 256 | 2.06 -> 2.00 | 0.43 -> 0.11 | 2.05 -> 1.62 | 5.12 -> 3.76 | -26.7% |
+| granite at 64 cached positions | 1.48 -> 0.97 | 0.93 -> 0.24 | 1.20 -> 0.76 | 3.86 -> **1.93** | -50.0% |
+
+The two head_dim-256 rows gain half as much because h4 does not apply to them
+(see h4b) — their scores kernel is unchanged apart from dropping the stack
+round-trip.
+
+And in the engine, with the timer back in (`--draft 0`, two runs each, which
+agree to 0.8%):
+
+| | attention ms | share of the phase | |
+|---|---|---|---|
+| prefill, before / after | 1713.8 / **879.1** | 11.0% -> 5.9% | **-48.7%** |
+| decode, before / after | 548.2 / **366.9** | 4.5% -> 3.1% | **-33.1%** |
+
+-834.7 ms of prefill and -181.3 ms of decode, against -833 and -128 measured
+end to end below. The prefill numbers agree to 0.2%; decode's paired median
+moved less than the timer says the op did, which is what a 1% effect against a
+1.5% spread looks like.
+
+## Before and after
+
+`tests/climb.sh HOST models/granite-4.2-3b.pnf 6`, cold run discarded, quiet
+board, min / median / max:
+
+| | prefill tok/s | decode tok/s | score |
+|---|---|---|---|
+| before | 32.10 / **32.30** / 32.50 | 5.30 / **5.30** / 5.30 | **8.33** |
+| after | 33.70 / **34.10** / 34.20 | 5.30 / **5.40** / 5.40 | **8.53** |
+
+Hazard 6 still applies to that decode column: 5.3 and 5.4 are adjacent prints.
+The authority is the paired alternating measurement in milliseconds — **ten
+pairs**, five with the baseline first and five with it second, so that neither
+a warming board nor the order within a pair can be the effect:
+
+| | prefill | decode | score |
+|---|---|---|---|
+| before | 15893.0 ms = 32.215 tok/s | 12055.8 ms = 5.3087 tok/s | 8.332 |
+| after | 15059.8 ms = **33.997 tok/s** | 11928.0 ms = **5.3655 tok/s** | **8.513** |
+| | **-5.24% (+5.53% tok/s)** | **-1.06% (+1.07% tok/s)** | **+2.18%** |
+
+Prefill's ten runs do not overlap at all (before 15756.6-15987.4, after
+14963.2-15218.9). Decode's do (before 12004.8-12215.9, after
+11883.0-12059.5), but nine of the ten pairs favour the new build and the
+reversed-order batch on its own separates completely (after 11883.0-11989.1
+against before 12004.8-12212.6). **The honest claim for decode is about 1%**,
+which is what a 33% cut in something that is 4.5% of the step should give.
+
+That is 2.18% of a 6.1% ceiling, i.e. a little over a third of everything
+attention has to give on this model.
+
+## Quality
+
+Everything through h5 is bit-identical, by construction and by measurement
+(`tests/attnbench` reports 0 of 102400 output floats differing; `tests/kcheck`
+compares the run-at-a-time kernels against the per-position pair directly,
+including the ring-wrap split and the zero weights the old loop skipped). h6
+is not, and it is the only thing in this section that moves an output:
+
+- `pn_k_softmax_row` max relative error against a double reference: **2.6e-7**,
+  where the scalar path it replaces measures 1.1e-7 on the same test.
+- Attention outputs: max absolute error **6.0e-8** over 102400 of them.
+- Logits: `pinfer logits --ids 0,1000,...,7000 --all` moves in the third and
+  fourth significant figure (largest among the printed top-ten: 10.4022 ->
+  10.4521) and the argmax does not move at any of the eight positions. The
+  amplifier is not the softmax, it is the int8 activation quantiser: a change
+  of 1e-7 in an activation occasionally lands on the other side of a bucket,
+  which is the same effect the "Small T" section above measured.
+- **The gate: `pinfer ppl` over 8192 positions of 197 KB of prose, both builds
+  on the same text, `pinfer-tools nllcmp`: 2.7926 against 2.7926 nats,
+  difference +0.0000, paired standard error 0.0009, `t = 0.04`.**
+
+`tests/kcheck` passes on `neon-dp` against the 3B file on the board and on
+`ref` and `avx2` on the dev host, with ten new `check_attn_n` cases (position
+counts either side of the accumulate's 256-position chunk, head dims past the
+16-wide slice, and group sizes with no case of their own) and four
+`check_softmax_row` cases.
+
+## What is left in attention, for whoever is next
+
+After this, one token's attention is scores 6.87 / softmax 1.82 / accum 5.85 =
+14.57 ms single threaded, and it is 5.9% of prefill and 3.1% of decode — a
+3.8% ceiling on the score if the rest of it were free.
+
+- **scores is 6.87 ms for 174,080 cache positions = 95 cycles each, against a
+  59-cycle floor** (111 ASIMD ops over two pipes). The remaining 36 is not the
+  operands: the ablation in h4's row says pinning both of them is worth 17%.
+  Two things in it were not tried — zeroing the accumulators with the first
+  chunk's `fmul` instead of ten `movi` (bit-exact, maybe 5%), and folding four
+  accumulators through a 4x4 transpose instead of four `vaddvq` (not
+  bit-exact, maybe 8% of scores).
+- **accum is 5.85 ms = 80 cycles a position against a 48-cycle floor.**
+- **softmax is 1.82 ms and 1.73 of that is not the exponential any more**, so
+  there is nothing left in it.
+- The two per-position entry points `pn_k_attn_scores` and `pn_k_attn_accum`
+  are no longer on the engine's hot path; they survive as the cold fallback
+  for group sizes with no case and as what `tests/kcheck` checks the new pair
+  against. Whether `-finline-limit=3000` is still load-bearing now that they
+  are not inlined into the attention loop (c2) was not re-measured.

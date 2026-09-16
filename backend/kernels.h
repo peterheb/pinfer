@@ -66,6 +66,31 @@ void pn_k_attn_scores(float *out, const float *q, uint32_t qs, uint32_t G,
 void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
                      const uint16_t *v, uint32_t n);
 
+/* The same two operations over a whole run of cached positions, which is the
+ * form that lets the kernel choose its own traversal order.
+ *   scores_n: out[g*os + j] = scale * dot(q + g*qs, k + j*ks)
+ *   accum_n:  o[g*os + d]  += sum_j w[g*ws + j] * v[j*vs + d]
+ * scores_n also raises rowmax[g] to the largest value it wrote in row g: it
+ * has every score in a register already, so the softmax below it does not
+ * need a pass of its own to find them. The caller seeds rowmax, which is what
+ * lets a wrapped ring be two calls.
+ * `n` is the number of positions and `hd` the head dimension; a caller with a
+ * ring buffer calls each once per contiguous run. */
+void pn_k_attn_scores_n(float *out, uint32_t os, const float *q, uint32_t qs,
+                        uint32_t G, const uint16_t *k, uint32_t ks,
+                        uint32_t n, uint32_t hd, float scale, float *rowmax);
+void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
+                       const float *w, uint32_t ws,
+                       const uint16_t *v, uint32_t vs,
+                       uint32_t n, uint32_t hd);
+
+/* One attention row's softmax, given the row maximum the scores kernel found:
+ *   x[i] = exp(x[i] - mx) / sum_j exp(x[j] - mx)
+ * A backend that has no vector exponential leaves this the scalar loop the
+ * core used to run; the whole reason it is here is that on a machine which
+ * does, the exponential is three quarters of it. */
+void pn_k_softmax_row(float *x, uint32_t n, float mx);
+
 /* The widest depthwise convolution along the sequence any backend holds taps
  * for. Three for LFM2, four for Qwen3.5; core checks a model against it. */
 #define PN_K_CONV_MAX 8

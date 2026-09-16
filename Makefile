@@ -162,6 +162,11 @@ tests/rowbw: tests/rowbw.c
 tests/gemvbench: tests/gemvbench.c $(KCHECK_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/gemvbench.c $(KCHECK_OBJ) $(LDFLAGS)
 
+# One decode token's attention over a realistic cache, two paths alternating
+# in one process: the instrument the attention kernels are climbed on.
+tests/attnbench: tests/attnbench.c $(KCHECK_OBJ)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/attnbench.c $(KCHECK_OBJ) $(LDFLAGS)
+
 # snapcheck and chunkbench are the other kind of test: they want real models
 # and the whole engine, everything but the command line's own main().
 ENGINE_OBJ := $(filter-out core/cli.o,$(OBJ))
@@ -272,7 +277,7 @@ remote:
 clean:
 	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d \
 	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/chunkbench \
-	      tests/jsoncheck
+	      tests/jsoncheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench
 
 -include $(wildcard core/*.d arch/*.d backend/*/*.d)
 .PHONY: clean check check-c check-snap check-json check-python check-native remote

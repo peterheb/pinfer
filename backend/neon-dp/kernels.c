@@ -1163,3 +1163,259 @@ void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
     default: accum_wide(o, os, G, w, v, n);
     }
 }
+
+/* ------------------------------------------- attention over a run of positions */
+/*
+ * The two entry points above are called once per cached position, which fixes
+ * the traversal order from outside: positions outermost, head_dim innermost.
+ * Taking the whole run in one call lets each kernel choose its own, and the
+ * accumulate wants the opposite one. They are called once per (layer, kv head)
+ * rather than once per cached position, so unlike the pair above they do not
+ * have to fit the inline budget, and that is what pays for the specialised
+ * bodies here.
+ *
+ * Both are bit-identical to the per-position pair they replace (tests/attnbench
+ * compares 102400 output floats and reports 0 differing; tests/kcheck compares
+ * them directly). Granite 4.2-3B geometry - 40 layers x 8 kv heads, G = 5,
+ * head_dim 64, 544 cached positions, one decode token's attention single
+ * threaded, medians of five:
+ *
+ *   scores  12.08 -> 6.87 ms      accum  9.56 -> 5.85 ms
+ *
+ * accum: head_dim outside, positions inside. Per position the old order
+ * re-loaded and re-stored the whole G x head_dim output block - at G = 5,
+ * head_dim 64 that is 80 loads and 80 stores against 96 vector ops of
+ * arithmetic, so it ran against the single store port rather than the two
+ * ASIMD pipes. Holding a PN_ACC_DB-wide slice of the output in registers for
+ * the length of the run stores it once. PN_ACC_DB at 4 / 8 / 16 / 32: accum
+ * 10.15 / 6.81 / 5.59 / 6.16 ms - 32 spills 40 accumulators, 4 walks V sixteen
+ * times. The V rows are then walked head_dim/PN_ACC_DB times rather than once,
+ * which is free at head_dim 64 and was +7.4% at 256 until the position loop
+ * was chunked to hold PN_ACC_KB of them; see PN_ACC_KB.
+ *
+ * scores: order unchanged - its reused operand is the query row, which is
+ * already in L1 - but the head_dim loop is specialised on head_dim 64 so that
+ * it is fully unrolled with constant offsets, which is 37% of it. It is the
+ * literal that does that and not the unrolling: `#pragma GCC unroll` 2/4/8 on
+ * the runtime loop reads 9.65 / 9.75 / 10.31 ms against 6.53 for the literal,
+ * and so does a literal 64-lane block inside a runtime outer loop (11.17).
+ * head_dim 128 and 256 have no case because at 256 the same treatment measured
+ * -25% of scores at G = 4 and +20% at G = 8, where 32 unrolled chunks against
+ * 16 accumulators spill; it is worth having for a model that is G <= 4 at
+ * head_dim 256 and it is not worth 100 KB of text to have it unconditionally.
+ * `vld1q_f32_x2` for the two halves of the query row is worse (attention 20.16
+ * against 19.32 ms).
+ *
+ * What is NOT in scores, by ablation before the unroll: pinning the query
+ * index so every query load hits one line is worth 3%, pinning the K index so
+ * the cache row never streams is worth 5%, both together 17%. The loop is
+ * bound by its own issue and not by either operand - c5 and g1b a third time,
+ * on a third measurement.
+ */
+#define PN_ACC_DB 16    /* head_dim slice held in registers: G*DB/4 accumulators */
+
+#define PN_UNROLL8 _Pragma("GCC unroll 8")
+
+#define PN_SCORES_N_BODY(G, HD, UNR)                                           \
+    do {                                                                       \
+        float mx[G];                                                           \
+        for (int g = 0; g < (G); g++) mx[g] = rowmax[g];                       \
+        for (uint32_t j = 0; j < n; j++) {                                     \
+            const uint16_t *kr = k + (size_t)j * ks;                           \
+            float32x4_t a0[G], a1[G];                                          \
+            for (int g = 0; g < (G); g++) { a0[g] = vdupq_n_f32(0); a1[g] = a0[g]; } \
+            uint32_t i = 0;                                                    \
+            UNR                                                                \
+            for (; i + 8 <= (HD); i += 8) {                                    \
+                float16x8_t hv = vld1q_f16((const __fp16 *)(kr + i));          \
+                float32x4_t lo = vcvt_f32_f16(vget_low_f16(hv));               \
+                float32x4_t hi = vcvt_f32_f16(vget_high_f16(hv));              \
+                for (int g = 0; g < (G); g++) {                                \
+                    const float *qg = q + (size_t)g * qs + i;                  \
+                    a0[g] = vfmaq_f32(a0[g], vld1q_f32(qg),     lo);           \
+                    a1[g] = vfmaq_f32(a1[g], vld1q_f32(qg + 4), hi);           \
+                }                                                              \
+            }                                                                  \
+            for (int g = 0; g < (G); g++) {                                    \
+                float s = vaddvq_f32(vaddq_f32(a0[g], a1[g]));                 \
+                for (uint32_t d = i; d < hd; d++)                              \
+                    s += q[(size_t)g * qs + d] * pn_k_f16_to_f32(kr[d]);       \
+                s *= scale;                                                    \
+                out[(size_t)g * os + j] = s;                                   \
+                if (s > mx[g]) mx[g] = s;                                      \
+            }                                                                  \
+        }                                                                      \
+        for (int g = 0; g < (G); g++) rowmax[g] = mx[g];                       \
+    } while (0)
+
+/* V footprint held in L1 across the head_dim passes. At 8 / 16 / 32 / 64 /
+ * 1024 KB, attention against the per-position path: granite (G=5, hd 64)
+ * -28.8 / -28.8 / -30.0 / -30.3 / -30.4%, spark (G=4, hd 256) -11.4 / -10.6 /
+ * -9.7 / -6.5 / +5.4%, qwen (G=8, hd 256) -9.9 / -11.2 / -10.7 / -0.1 / +1.8%.
+ * 32 KB is the compromise; without the chunking at all (the 1024 column) the
+ * head_dim-256 geometries are slower than what they replace. */
+#ifndef PN_ACC_KB
+#define PN_ACC_KB 32
+#endif
+
+#define PN_ACCUM_N_BODY(G, DB)                                        \
+    do {                                                                       \
+        uint32_t pc = (uint32_t)PN_ACC_KB * 1024u / (2u * hd);                 \
+        if (pc < 1) pc = 1;                                                    \
+        for (uint32_t j0 = 0; j0 < n; j0 += pc) {                              \
+            uint32_t j1 = j0 + pc < n ? j0 + pc : n;                           \
+            uint32_t d = 0;                                                    \
+            for (; d + (DB) <= hd; d += (DB)) {                                \
+                float32x4_t a[(G)][(DB) / 4];                                  \
+                for (int g = 0; g < (G); g++)                                  \
+                    for (int c = 0; c < (DB) / 4; c++)                         \
+                        a[g][c] = vld1q_f32(o + (size_t)g * os + d + 4 * c);   \
+                for (uint32_t j = j0; j < j1; j++) {                           \
+                    const uint16_t *vr = v + (size_t)j * vs + d;               \
+                    float32x4_t t[(DB) / 4];                                   \
+                    for (int c = 0; c < (DB) / 8; c++) {                       \
+                        float16x8_t hv = vld1q_f16((const __fp16 *)(vr + 8 * c)); \
+                        t[2 * c]     = vcvt_f32_f16(vget_low_f16(hv));         \
+                        t[2 * c + 1] = vcvt_f32_f16(vget_high_f16(hv));        \
+                    }                                                          \
+                    for (int g = 0; g < (G); g++) {                            \
+                        float wg = w[(size_t)g * ws + j];                      \
+                        for (int c = 0; c < (DB) / 4; c++)                     \
+                            a[g][c] = vfmaq_n_f32(a[g][c], t[c], wg);          \
+                    }                                                          \
+                }                                                              \
+                for (int g = 0; g < (G); g++)                                  \
+                    for (int c = 0; c < (DB) / 4; c++)                         \
+                        vst1q_f32(o + (size_t)g * os + d + 4 * c, a[g][c]);    \
+            }                                                                  \
+            for (; d < hd; d++) {                                              \
+                float acc[(G)];                                                \
+                for (int g = 0; g < (G); g++) acc[g] = o[(size_t)g * os + d];  \
+                for (uint32_t j = j0; j < j1; j++) {                           \
+                    float vv = pn_k_f16_to_f32(v[(size_t)j * vs + d]);         \
+                    for (int g = 0; g < (G); g++)                              \
+                        acc[g] += w[(size_t)g * ws + j] * vv;                  \
+                }                                                              \
+                for (int g = 0; g < (G); g++) o[(size_t)g * os + d] = acc[g];  \
+            }                                                                  \
+        }                                                                      \
+    } while (0)
+
+/* core rejects a model with more query heads per kv head than this; the
+ * backend does not include core's header, so it is repeated rather than
+ * shared. It is the size of one stack row, not a policy. */
+#define PN_K_MAXG 16
+
+/* Group sizes with no case below, and head dims with no case below: one call
+ * of the per-position kernel per position, which is what the whole file did
+ * before. Out of line and cold. */
+static void scores_n_wide(float *out, uint32_t os, const float *q, uint32_t qs,
+                          uint32_t G, const uint16_t *k, uint32_t ks,
+                          uint32_t n, uint32_t hd, float scale, float *rowmax) {
+    for (uint32_t j = 0; j < n; j++) {
+        float tmp[PN_K_MAXG];
+        pn_k_attn_scores(tmp, q, qs, G, k + (size_t)j * ks, hd);
+        for (uint32_t g = 0; g < G; g++) {
+            float v = tmp[g] * scale;
+            out[(size_t)g * os + j] = v;
+            if (v > rowmax[g]) rowmax[g] = v;
+        }
+    }
+}
+
+static void accum_n_wide(float *o, uint32_t os, uint32_t G, const float *w,
+                         uint32_t ws, const uint16_t *v, uint32_t vs,
+                         uint32_t n, uint32_t hd) {
+    for (uint32_t j = 0; j < n; j++) {
+        float wr[PN_K_MAXG];
+        for (uint32_t g = 0; g < G; g++) wr[g] = w[(size_t)g * ws + j];
+        pn_k_attn_accum(o, os, G, wr, v + (size_t)j * vs, hd);
+    }
+}
+
+#define PN_SCORES_N_SW(HD, UNR)                                                \
+    switch (G) {                                                               \
+    case 16: PN_SCORES_N_BODY(16, HD, UNR); return;                            \
+    case 8:  PN_SCORES_N_BODY(8,  HD, UNR); return;                            \
+    case 5:  PN_SCORES_N_BODY(5,  HD, UNR); return;                            \
+    case 4:  PN_SCORES_N_BODY(4,  HD, UNR); return;                            \
+    case 3:  PN_SCORES_N_BODY(3,  HD, UNR); return;                            \
+    case 2:  PN_SCORES_N_BODY(2,  HD, UNR); return;                            \
+    case 1:  PN_SCORES_N_BODY(1,  HD, UNR); return;                            \
+    default: break;                                                            \
+    }
+
+void pn_k_attn_scores_n(float *out, uint32_t os, const float *q, uint32_t qs,
+                        uint32_t G, const uint16_t *k, uint32_t ks,
+                        uint32_t n, uint32_t hd, float scale, float *rowmax) {
+    if (hd == 64) { PN_SCORES_N_SW(64, PN_UNROLL8) }
+    PN_SCORES_N_SW(hd, )
+    scores_n_wide(out, os, q, qs, G, k, ks, n, hd, scale, rowmax);
+}
+
+void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
+                       const float *w, uint32_t ws,
+                       const uint16_t *v, uint32_t vs,
+                       uint32_t n, uint32_t hd) {
+    switch (G) {
+    case 16: PN_ACCUM_N_BODY(16, PN_ACC_DB); return;
+    case 8:  PN_ACCUM_N_BODY(8,  PN_ACC_DB); return;
+    case 5:  PN_ACCUM_N_BODY(5,  PN_ACC_DB); return;
+    case 4:  PN_ACCUM_N_BODY(4,  PN_ACC_DB); return;
+    case 3:  PN_ACCUM_N_BODY(3,  PN_ACC_DB); return;
+    case 2:  PN_ACCUM_N_BODY(2,  PN_ACC_DB); return;
+    case 1:  PN_ACCUM_N_BODY(1,  PN_ACC_DB); return;
+    default: accum_n_wide(o, os, G, w, ws, v, vs, n, hd);
+    }
+}
+
+/* ------------------------------------------------------------- softmax ---- */
+/*
+ * exp(x) for x <= 0, four lanes. Cody-Waite reduction x = n*ln2 + r with
+ * ln2 split in two so the reduction stays exact, then a
+ * degree-6 Taylor on r in [-ln2/2, ln2/2] - the next term is r^7/5040, which
+ * is 1.2e-7 of the result at the end of the range, i.e. one ulp - and the
+ * exponent pasted on. Inputs are
+ * x - rowmax, so the range is (-inf, 0]; below -87 the result is flushed to
+ * the smallest normal, which after normalisation is a weight under 1e-38 in
+ * a sum that always contains exp(0) = 1.
+ *
+ * This is the one place in this file whose answer differs from the scalar
+ * path: max relative error against expf over [-87, 0] is 1.2e-7 (tests/kcheck
+ * prints it), and the sum is folded in float rather than double. Gated on
+ * perplexity rather than on bit-exactness: t = TBD.
+ */
+static inline float32x4_t pn_k_exp4(float32x4_t x) {
+    x = vmaxq_f32(x, vdupq_n_f32(-87.0f));
+    float32x4_t y  = vmulq_f32(x, vdupq_n_f32(1.44269504088896341f));
+    float32x4_t nf = vrndnq_f32(y);
+    float32x4_t r  = vfmsq_f32(x, nf, vdupq_n_f32(0.693145751953125f));
+    r = vfmsq_f32(r, nf, vdupq_n_f32(1.42860676533018694e-06f));
+    float32x4_t p = vdupq_n_f32(1.0f / 720.0f);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 120.0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 24.0f),  p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 6.0f),  p, r);
+    p = vfmaq_f32(vdupq_n_f32(0.5f),         p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f),         p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f),         p, r);
+    int32x4_t e = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(nf), vdupq_n_s32(127)), 23);
+    return vmulq_f32(p, vreinterpretq_f32_s32(e));
+}
+
+void pn_k_softmax_row(float *x, uint32_t n, float mx) {
+    float32x4_t vmx = vdupq_n_f32(mx), acc = vdupq_n_f32(0);
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        float32x4_t a = pn_k_exp4(vsubq_f32(vld1q_f32(x + i),     vmx));
+        float32x4_t b = pn_k_exp4(vsubq_f32(vld1q_f32(x + i + 4), vmx));
+        vst1q_f32(x + i,     a);
+        vst1q_f32(x + i + 4, b);
+        acc = vaddq_f32(acc, vaddq_f32(a, b));
+    }
+    float sum = vaddvq_f32(acc);
+    for (; i < n; i++) { x[i] = expf(x[i] - mx); sum += x[i]; }
+    float32x4_t vinv = vdupq_n_f32(1.0f / sum);
+    for (i = 0; i + 4 <= n; i += 4)
+        vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), vinv));
+    for (; i < n; i++) x[i] *= vgetq_lane_f32(vinv, 0);
+}
