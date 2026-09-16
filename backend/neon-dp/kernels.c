@@ -297,6 +297,54 @@ void pn_k_quantize_row_i8(const float *x, int8_t *q, float *d, float *sum,
  * latency. Everything in the decode path is built on that four-block group.
  */
 
+/* A q4_1 row is three ascending runs — wd, wm and the quants — and the decode
+ * group loop walks all three at once. Past about 2 KB of row that costs a core
+ * most of its bandwidth: one reader reads a real .pnf's rows at 7.9 GB/s of a
+ * 13.8 plateau at cols 4096 and 9.5 at cols 5120, and at the two readers
+ * decode uses it is 11% and 5% down (CLIMB.md, "the row hole"). Pulling the
+ * short scale runs in first, one load per 64-byte line, leaves the group loop
+ * with a single demand stream and puts every width back on the plateau. It
+ * reads bytes and throws them away, so it cannot move a result.
+ *
+ * The two runs are touched a line of each at a time rather than one run and
+ * then the other: same loads, and it measured 0.5-1.2% of decode better on
+ * both models it was paired on.
+ *
+ *   PN_Q4_HDR  0 off   1 demand loads   2 __builtin_prefetch
+ *              3 demand loads, one whole run and then the other
+ *   PN_Q8_HDR  the same for the q8_0 row's one scale run
+ */
+#ifndef PN_Q4_HDR
+#define PN_Q4_HDR 1
+#endif
+#ifndef PN_Q8_HDR
+#define PN_Q8_HDR 1
+#endif
+static inline void pn_pull1(const void *a, size_t n) {
+#if PN_Q4_HDR == 1 || PN_Q4_HDR == 3
+    const volatile char *p = a;
+    if (!n) return;                 /* nb >= 1 for every real row; be safe */
+    for (size_t o = 0; o < n; o += 64) (void)p[o];
+    (void)p[n - 1];
+#elif PN_Q4_HDR == 2
+    const char *p = a;
+    for (size_t o = 0; o < n; o += 64) __builtin_prefetch(p + o);
+    __builtin_prefetch(p + n - 1);
+#else
+    (void)a; (void)n;
+#endif
+}
+static inline void pn_pull_hdr(const void *a, const void *b, size_t n) {
+#if PN_Q4_HDR == 1
+    const volatile char *p = a, *q = b;
+    if (!n) return;
+    for (size_t o = 0; o < n; o += 64) { (void)p[o]; (void)q[o]; }
+    (void)p[n - 1]; (void)q[n - 1];
+#else
+    pn_pull1(a, n); pn_pull1(b, n);
+#endif
+}
+
 /* the four lane-sums of s0..s3, packed into one vector */
 static inline int32x4_t pn_fold4(int32x4_t s0, int32x4_t s1,
                                  int32x4_t s2, int32x4_t s3) {
@@ -349,6 +397,9 @@ static inline float pn_dot_i8(const int8_t *w, const uint16_t *wd,
 /* q8_0: the quants are already int8 lanes in row order */
 static float dot_q8_i8(const void *row, uint32_t cols,
                        const int8_t *xq, const float *xd) {
+#if PN_Q8_HDR
+    pn_pull1(row, (size_t)(cols / PN_QK) * 2);   /* same idea, one scale run */
+#endif
     return pn_dot_i8((const int8_t *)row + pn_q8_qoff(cols), row, NULL, 0,
                      cols / PN_QK, xq, xd, NULL);
 }
@@ -364,6 +415,7 @@ static float dot_q4_i8(const void *row, uint32_t cols,
     const uint16_t *wd = row, *wm = wd + nb;
     const uint8_t *wq = (const uint8_t *)row + pn_q4_qoff(cols);
     const uint8x16_t mask = vdupq_n_u8(0x0F);
+    pn_pull_hdr(wd, wm, (size_t)nb * 2);
     float32x4_t accv = vdupq_n_f32(0);
     uint32_t b = 0;
     for (; b + 4 <= nb; b += 4) {

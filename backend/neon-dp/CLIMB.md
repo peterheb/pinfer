@@ -4694,3 +4694,500 @@ What the sweep does establish, and it is worth having:
   of it. Anything smaller needs a different instrument, and the timer around
   `pn_pool_run_n` that the gemvbench section recommends is the one to reach
   for next.
+
+---
+
+# The row hole: three streams in a q4_1 row — 2026-09-16
+
+Board: **pi5-4gb at .91** — and the name is still a lie, it is the 8 GB Pi 5
+Model B Rev 1.0 the Qwen3.5-4B section describes, official plastic case, root
+on SD card, kernel 6.12.25+rpt-rpi-2712, **gcc 12.2.0**, 16 KB pages,
+`performance` governor, zram swap configured (10.1 GB, **0 used at every
+reading**). Its bootloader was updated to 2025/05/08 in that session and this
+is the first climb taken after it.
+
+Health, every batch: `throttled=0x0` and `scaling_cur_freq` **2400000** at
+every one of the 100+ readings, start to finish — one per bench run and one
+either side of every probe batch. Idle 41.1-46.1 C; 46-55 C between probe
+batches; **peak 56.0 C** over the bench batches, which were run at 12-15 s
+spacing with a cool-to-62 C gate (hazard 8) that therefore never fired. This
+board reached 82.3 C in the Qwen3.5-4B section and set the latch; a 512/64
+bench on a 0.25-0.8 GB model is a much gentler load than four `ppl -c 4096`
+runs. `/proc/loadavg` under 0.7 at the head of every window and never above
+1.7 inside one, which is the probe's own threads plus the driver.
+`tests/resident` **100.00%** on every model file before its window.
+
+`tests/membw` on the model file, this board's signature:
+
+| threads | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| GB/s | **13.83** | **13.36** | 12.93 | 12.51 |
+
+which is `pi5c`'s 13.84 / 13.33 / 12.83 / 12.41 to 0.4% and syl-demo's
+13.84 / 13.36 / 12.89 / 12.44 to 0.2%. The three boards are the same
+instrument.
+
+Tree: `main` at **`10284c4`** (`Merge feat/gemv-readers`), worktree
+`climb/rowhole`. The branch was started on `49ca4e6` and main moved four merges
+under it during the session, so **every engine number below was re-taken on
+`10284c4` after the rebase**, eight pairs a model, and the `rowbw`
+reproduction with it. The anatomy sweeps were taken on `49ca4e6` and were not:
+`tests/rowhole` links nothing out of `backend/` or `core/`, so no merge can
+reach it, and the `rowbw` re-run on the new base agrees with the old one to
+0.4%. Where an earlier window is quoted for an engine figure it says so.
+
+Model: `models/k2-horizon-0.9b.pnf`, 718,951,296 bytes, digest
+`220b7fcc…a56446`, 28 layers, hidden 1536, intermediate 5120, 655.7 MB read
+per decode step. Its q4_1 widths are cols 1536 (row 960 B), 2048 (1280 B) and
+**5120 (3200 B)**, the last being `w_down` — 137.6 MB, 21% of the decode read.
+
+## It reproduces, on a different board
+
+`tests/rowbw` exactly as the q4_k section ran it — the real file, two readers,
+three reps, first (cold) rep discarded:
+
+| cols | row bytes | linear | grouped | | pi5c's grouped |
+|---|---|---|---|---|---|
+| 1536 | 960 | 13.42 / 13.28 | 13.37 / 13.37 | | 13.38 |
+| 2048 | 1280 | 13.26 / 13.19 | 13.26 / 13.23 | | 13.33 |
+| 3072 | 1920 | 13.31 / 13.32 | 13.19 / 13.38 | | 13.38 |
+| **4096** | **2560** | 13.21 / 13.17 | **11.68 / 11.71** | **−11.5%** | **11.79** |
+| **5120** | **3200** | 13.27 / 13.30 | **12.65 / 12.62** | **−4.8%** | **12.79** |
+| 6144 | 3840 | 13.38 / 13.31 | 13.13 / 13.23 | | 13.24 |
+| 8192 | 5120 | 13.36 / 13.31 | 13.39 / 13.11 | | 13.28 |
+| 10240 | 6400 | 13.37 / 13.27 | 13.22 / 13.22 | | 13.39 |
+
+and it is still there after the rebase: on `10284c4`, cols 4096 grouped
+11.79 / 11.75 against linear 13.30 / 13.35, cols 5120 12.80 / 12.73 against
+13.39 / 13.34, cols 2048 13.34 / 13.20 against 13.26 / 13.30. Four merges of
+other people's work moved nothing about it.
+
+**Same hole, same two widths, same size**, on a board that is not `pi5c` — a
+different SoC stepping, a different case, 8 GB rather than 4, SD rather than
+NVMe, and a bootloader from a different year. It is a property of the kernel's
+traversal, not of one board's memory configuration.
+
+It also survives the four merges main took during the session. Re-run on
+`10284c4` after the rebase: cols 4096 grouped **11.79 / 11.75** against linear
+13.30 / 13.35, cols 5120 **12.80 / 12.73** against 13.39 / 13.34, cols 2048
+13.34 / 13.20 against 13.26 / 13.30.
+
+## Its shape, and the hole is the small end of a cliff
+
+`tests/rowhole` is committed with this section. It is `rowbw` with every
+quantity the hole could track on its own knob — the row stride (`pitch=`), the
+three stream offsets (`perm=`), how many streams are in flight (`mode=`) and
+the reader count (`th=`) — so one can be moved without the others. Medians of
+five passes over the whole file.
+
+Sweeping cols at the **two readers decode uses**, step 128 (row bytes step 80),
+1024 to 12288, grouped as a fraction of linear:
+
+| row bytes | 640-2320 | 2400 | 2480 | **2560** | 2640 | 2880 | 3120 | 3200 | 3280 | 3360-7680 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| grouped / linear | 0.99-1.02 | 0.978 | 0.980 | **0.888** | 0.951 | 0.933 | 0.967 | 0.951 | 0.989 | 0.99-1.01 |
+
+So at two readers it is a **band, not two points**: every width from row bytes
+2400 to 3200 — cols 3840 to 5120 — is 2 to 11% down, the floor is at 2560, and
+it is over by 3280. (One point in that sweep, row bytes 5120, printed 0.952 and
+did not reproduce: three further pairs read 13.02-13.15 grouped against
+13.27-13.36 linear. The two-reader sweep's per-point spread is 1-2% and a
+single `<<` in it is not a finding.)
+
+At **one** reader the same sweep is a different picture entirely, and it is the
+one that says what is going on:
+
+| row bytes | 640-1840 | 1920 | 2240 | 2400 | **2560** | 2880 | 3200 | 3840 | 5120 | 6400-7680 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| linear GB/s | 13.8 | 13.82 | 13.83 | 13.83 | **13.83** | 13.84 | 13.83 | 13.83 | 13.82 | 13.8 |
+| grouped GB/s | 13.8 | 12.89 | 12.69 | 10.97 | **7.91** | 9.42 | 9.51 | 10.94 | 10.80 | 11.2 |
+| ratio | 1.00 | 0.93 | 0.92 | 0.79 | **0.57** | 0.68 | 0.69 | 0.79 | 0.78 | 0.81 |
+
+**The grouped traversal is broken for every row wider than about 1900 bytes**,
+by 18 to 43%, and it never recovers — it settles at 0.81 and stays there out to
+cols 12288. What the two-reader table calls a hole is the part of that cliff
+that survives two cores sharing a memory system which is already at 96% of its
+plateau: a core only has to deliver 6.7 GB/s of the two-reader 13.36, so a core
+capable of 11.2 solo still saturates and one capable of 7.9 does not. The
+two-reader deficit is monotone in the one-reader ratio across every width
+measured, which is the check that the two tables are the same effect.
+
+## What it tracks, and what it does not
+
+Four knobs, one at a time, at cols 4096 (row 2560 B) unless said otherwise.
+
+**Not the bytes.** The same bytes read front to back are at the plateau at
+every width in both sweeps. Whatever this is, it is the order.
+
+**Not the row stride, and not page or bank aliasing.** Padding the stride
+while leaving the row's content and the three stream offsets exactly as they
+are, one reader, pad 16 to 240 bytes in steps of 16: grouped reads 0.56-0.72 of
+linear at **every** pad, with no pad that recovers it. 2560 bytes against a
+4 KB page was the obvious first guess and it is dead. (Past 256 bytes of pad
+the instrument stops working — skipping that much of every row breaks the
+*linear* control too, which falls from 13.8 to 7.0-9.4 GB/s. The useful range
+of this knob is a pad under one cache line's worth of rows, and inside it the
+answer is unambiguous.)
+
+**Not simply the stream offsets.** Permuting which of `wd`, `wm` and the
+quants sits where in the row, same stride, same bytes, two readers:
+
+| perm | off d | off m | off q | g/l at cols 4096 | g/l at cols 5120 |
+|---|---|---|---|---|---|
+| `dmq` (the shipping layout) | 0 | 256 | 512 | **0.880** | 0.950 |
+| `dqm` | 0 | 2304 | 256 | 0.936 | 0.930 |
+| `mdq` | 256 | 0 | 512 | 0.888 | 0.956 |
+| `mqd` | 2304 | 0 | 256 | 0.974 | 0.953 |
+| `qdm` | 2048 | 2304 | 0 | 0.987 | **0.882** |
+| `qmd` | 2304 | 2048 | 0 | 0.975 | **0.862** |
+
+Every permutation is holed at one width or the other, and the two widths
+disagree about which one is worst. **Reordering the streams in the file moves
+the hole; it does not remove it**, which kills the cheapest of the format
+changes before it is written.
+
+**It is the three streams being in flight together, and that is the whole of
+it.** Same bytes, same row, same file, one reader:
+
+| mode | what it does | cols 2048 | cols 4096 | cols 5120 | cols 8192 |
+|---|---|---|---|---|---|
+| `lin` | the row front to back | 13.82 | 13.48 | 13.83 | 13.83 |
+| `grp` | `dot_q4_i8`'s order | 13.80 | **7.91** | **9.50** | **10.66** |
+| `seq` | all of `wd`, then all of `wm`, then the quants | 13.81 | **13.83** | **13.83** | **13.82** |
+| `pre` | touch `wd` and `wm` one load per line, then `grp` | 13.83 | **13.83** | **13.83** | **13.77** |
+| `prf` | the same with `__builtin_prefetch` | 13.84 | **13.84** | 13.77 | 13.33 |
+| `chk` | `pre` in chunks of 16 groups | 13.84 | 7.59 | 9.84 | 11.36 |
+
+`seq` is the same bytes in three per-row runs instead of one interleaved walk
+and it is at the plateau at every width. `pre` is **the kernel's exact loop**
+with the two short runs pulled in first, one load per 64-byte line, so that the
+`wd` and `wm` loads inside the group loop hit L1 and the only demand misses
+left are the quants: also at the plateau, at every width. `chk` — the same pull
+but every 16 groups, so the streams still alternate every 16 cache lines —
+recovers almost nothing.
+
+So the rule is **one ascending run of misses per core**, which is c8's finding
+(interleaved row chunks, −15%), t4's (two rows in lockstep, −8.6%) and s1's
+(stream length does not matter, stream *shape* does) for the third time, now
+inside a single row. The A76 does not care how many *loads* are in flight; it
+cares that the misses form one run. Why the threshold sits at about 1900 bytes
+of row, and not at 1 KB or 4 KB, is not identified here.
+
+`prf` is worth its own line: **this is the one place in this file where PRFM
+does something.** The record is PRFM 1-5% slower at every distance (the source
+measurement), s4b's hint sweep flat, s5 reverted, t8 reverted, t3's `LDNP`
+exactly nothing — and here a prefetch of ten cache lines at the head of a row
+takes a single reader from 7.91 to 13.84 GB/s. The difference is that every
+earlier attempt prefetched *ahead in a stream the hardware was already
+following*; this one is the only stream the hardware is **not** following.
+
+## Pricing the four candidates before writing one
+
+The brief listed five. The probe above prices four of them without a build:
+
+| candidate | what the probe says | cost |
+|---|---|---|
+| pad the row stride when it lands in the hole | **dead.** No pad from 16 to 240 bytes recovers anything, and past 256 the pad breaks the linear read too | a format change, for nothing |
+| reorder the three streams in the row | **dead.** Every permutation is holed at one width or the other, and the best order at cols 4096 is the worst at cols 5120 | a format change, for a hole that moves |
+| interleave the scales with the quants | **works** — it is exactly the `lin` row, which is at the plateau everywhere | a format change: `pn_q4_qoff`, the converter, all four backends, `pn_k_act_deinterleave`, the panel pack, `gemm_small`, `kcheck`, and every `.pnf` in the fleet re-converted |
+| do not have the three streams in flight at once | **works** — `seq` and `pre` are both at the plateau at every width | **six lines in one kernel, no format change, no arithmetic** |
+| prefetch | **works here**, uniquely in this file | the same six lines with `__builtin_prefetch` instead of a load |
+
+The last two are the same change with two spellings, and they dominate the
+format change: they reach the same plateau and cost nothing outside
+`backend/neon-dp/kernels.c`. So the format change is **priced and not taken**,
+and the thing to build is the pull.
+
+## The change
+
+Six lines at the head of `dot_q4_i8`, and the same one line at the head of
+`dot_q8_i8`:
+
+```c
+static inline void pn_pull1(const void *a, size_t n) {
+    const volatile char *p = a;
+    for (size_t o = 0; o < n; o += 64) (void)p[o];
+    (void)p[n - 1];
+}
+```
+
+`volatile` rather than an `asm volatile` with a register input, because h3 of
+the panel section measured the latter costing 7% where the block predicted a
+7% win: a `volatile` load cannot be elided or reordered against another
+volatile load, and does not pin everything around it. The trailing load covers
+the last line when `nb * 2` is not a multiple of 64 and the run does not start
+on a line boundary.
+
+It is `PN_Q4_HDR` / `PN_Q8_HDR` so the three spellings can be alternated in one
+window; the shipping value is 1 for both.
+
+## What this does not show
+
+- **No q4_k weight has been through anything here**, and this section says
+  nothing about the format question the q4_k section left open. What it does
+  say is that the q4_k section's aside — "note that q4_k does not have it: one
+  Q4_K block is one contiguous 144-byte run, so there is only ever one stream"
+  — is exactly the mechanism measured above, from the other side. A native
+  q4_k dot is `lin`-shaped by construction; q4_1 now behaves like it.
+- **The probe's `cols` is a synthetic geometry, not the file's tensor shapes.**
+  `rowbw` and `rowhole` stride over the whole 719 MB file treating it as rows
+  of the width they are given, which is what makes a fine sweep possible and is
+  also why the sweep tables above are a property of the *access pattern* rather
+  than of K2-Horizon. The engine numbers are the ones that come from real
+  tensors.
+- **Prefill is untouched and unmeasured.** `panel_gemm` packs four rows through
+  `pack_q4_panel`, which walks the same three streams over four rows at once —
+  twelve runs rather than three. Whether it has the same cliff was not
+  measured; the pull is not in it, and every prefill figure below is a control
+  that must not move, not a result.
+- **`gemm_small` is untouched.** The verify-chunk kernel (T <= `PN_SMALL_T`)
+  walks one row exactly as the decode kernel does and should have the identical
+  hole. It was not measured and not changed, and the bench runs here all use
+  `--draft 0` so they never enter it. That is the cheapest remaining follow-up.
+- **The threshold is unexplained.** The cliff starts at about 1900 bytes of row
+  and the reason is not identified. It is not the page size (16 KB here), not
+  the stride, and not any alignment the pitch knob can move.
+- **One board, one compiler.** gcc 12.2 on .91. The compiler section above
+  measured gcc 12.4 building this tree's prefill 7.9% faster than gcc 14.2 with
+  decode flat, so a decode-only, memory-bound result should carry — but it was
+  not checked on a gcc 14.2 board, and syl-demo and pi5c were both off limits.
+
+## Where the fleet sits, from the file headers and no bench time
+
+Row bytes for a q4_1 tensor are `4*cols/32 + cols/2`, so the two-reader band
+(2400-3200 B) is **cols 3840 to 5120** and the one-reader cliff starts at about
+cols 3040. `pinfer info -v` over every converted file, layer 0:
+
+| model | tensors in the two-reader band | share of the decode read |
+|---|---|---|
+| **granite-4.2-8b** | `wq wk wv wo w_gate w_up` at cols 4096 | most of it |
+| **qwen3.5-9b** | `lin_qkv lin_z lin_out w_gate w_up` at cols 4096 | most of it |
+| **granite-4.0-1b** | `w_down` at cols 4096 | the largest single group |
+| **lfm2.5-350m** | `w_down` at cols 4608 | |
+| **k2-horizon-0.9b** | `w_down` at cols 5120 | 21% |
+| **k2-horizon-3.7b** | `wo` at cols 4096 | |
+| **qwen3.5-4b** | `lin_out` at cols 4096 | |
+| **spark-4b** | `wo` at cols 4096 | |
+| minicpm5-1b/2b, granite-4.0-350m, smollm2-*, llama-3.2-1b | none — every width is 1280 B or under | — |
+
+and the one-reader cliff, which the two-reader plateau mostly hides, covers
+every `w_down` in the fleet: cols 6144 to 12800 at 3840 to 8000 bytes a row.
+
+**minicpm5-1b has nothing in the band**, which makes it the control this
+section needs: if the change is the hole, minicpm must not move.
+
+## What it is worth: the probe first, then the engine's own clock
+
+`tests/rowhole`, two readers, seven reps, the shipping geometry against the
+same geometry with the pull — this is the row-hole band and nothing else:
+
+| cols | 3968 | **4096** | 4224 | 4352 | 4480 | 4608 | 4736 | 4864 | 4992 | **5120** | 5248 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| grouped / linear | 0.977 | **0.892** | 0.964 | 0.958 | 0.948 | 0.950 | 0.956 | 0.963 | 0.971 | **0.954** | 0.984 |
+| with the pull | 1.007 | **1.002** | 1.010 | 1.009 | 1.005 | 1.003 | 1.003 | 1.004 | 1.007 | **1.000** | 0.998 |
+
+and at one reader, where the effect is four times larger, the same: 0.856 /
+0.764 / 0.722 / 0.697 / 0.692 / 0.714 / 0.752 / 0.780 becomes 1.004-1.007 at
+every one of them. **The pull puts every width on the linear plateau.**
+
+`tests/gemvbench` — one decode step's matmuls over the real file with
+`mm_worker`'s row split — two readers, five reps, the builds alternating
+`off pull pull off`, twice:
+
+| model | off | with the pull |
+|---|---|---|
+| k2-horizon-0.9b | 12.56 | **13.02** (+3.7%) |
+| minicpm5-1b | 12.89 | **13.09** (+1.6%) |
+
+**+3.7% and +1.6% of the decode gemv**, against a two-reader `membw` of 13.41,
+and the same on `49ca4e6` before the rebase (12.52 → 13.07 and 12.87 → 13.15).
+K2 gains more because 21% of its read is a width in the band; MiniCPM5 has
+nothing in the band at all and still gains 1.6%, which is the first sign that
+the engine's threshold is lower than the pure-read probe's.
+
+## The engine's own clock
+
+`pinfer bench <model> --no-warm --draft 0`, milliseconds (hazard 6), the two
+builds alternating `off pull pull off` inside one window, four rounds, the file
+`cat`-warmed and `tests/resident` 100.00% before the window, 12-15 s between
+runs. Eight pairs per model, medians and the paired statistics.
+
+| model | | prefill ms | decode ms | decode tok/s | |
+|---|---|---|---|---|---|
+| **k2-horizon-0.9b** | off | 3913.1 | 3726.0 | 17.18 | `w_down` cols 5120, 21% of the read |
+| | **pull** | 3903.9 | **3565.4** | **17.95** | **−4.31% ms, mean pair −4.72%, t = −18.2, 8/8** |
+| **minicpm5-1b** | off | 2961.9 | 3607.1 | 17.74 | **nothing in the band** — the control |
+| | **pull** | 2949.9 | **3509.1** | **18.24** | **−2.72% ms, mean pair −2.69%, t = −12.6, 8/8** |
+| **lfm2.5-350m** | off | 1269.1 | 1355.9 | 47.20 | `w_down` cols 4608, in the band |
+| | **pull** | 1265.7 | **1292.9** | **49.50** | **−4.64% ms, mean pair −5.24%, t = −9.6, 8/8** |
+
+**Decode +4.5%, +2.8% and +4.9% of tok/s, 24 pairs out of 24.** `tests/membw`
+on the model file at the head and the foot of the batch: 13.85 / 13.41 and
+13.84 / 13.38 GB/s, so the board did not move under it, and
+`scaling_cur_freq` read 2400000 and `get_throttled` `0x0` on every one of the
+48 runs.
+
+Two earlier windows on `49ca4e6` agree: k2 −3.25 to −4.41%, minicpm −1.69 to
+−2.96%, lfm −3.69 to −4.36%, 6/6 or 8/8 every time. Four independent windows,
+three models, one direction.
+
+**The control moved, and that is the most interesting number here.**
+MiniCPM5-1B has nothing in the two-reader band — every q4_1 width it has is
+1280 bytes or under — and gains 2.8% of decode anyway. The pure-read probe says
+grouped equals linear at those widths at two readers; the engine says
+otherwise, and the reason it can is that the engine's core is not idle between
+misses. It is issuing SDOTs, masking nibbles and reading the activation out of
+L1, so it has less slack to absorb an interrupted miss stream than a probe that
+does nothing but load. **The probe locates the mechanism and understates its
+size.** Read the band table as where the effect is *largest*, not as where it
+exists.
+
+### Prefill did not move, and here is the control that says so
+
+Prefill reads −0.23%, −0.41% and −0.27% here and **+0.29%, +0.49% and +0.07%**
+in the windows on `49ca4e6` — both signs, for a change that cannot enter
+`panel_gemm`. It is the schedule, and this section can prove that rather than
+assert it, because one batch accidentally ran **two byte-identical binaries**
+against each other: a `-DPN_Q8_HDR=1` build whose source had not yet reached
+the board compiled to the same `md5 226600e63e6e` as the `-DPN_Q8_HDR=0` build
+beside it (hazard 12 below). In one window, on one model, those two binaries
+measured **prefill +0.16% (3/6) and +1.04% (t = +4.13, 0/6)** and **decode
+−4.41% and −4.62%**. So this protocol's prefill bias is about ±1% with a t of
+4, and its decode resolution is about ±0.2%. That is hazard 11 measured
+directly, and it is worth more than the run it came from: **a 0.5% prefill
+difference out of an alternating schedule is not a measurement**, and the
+decode numbers above, which are 5 to 20 times the same bias, are.
+
+## Hypotheses tried
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| r1 | **Does it reproduce off pi5c at all?** The finding is one board's, and "the hole does not reproduce here" would make it a property of pi5c's memory configuration | **yes, to the decimal.** `tests/rowbw` on the same file: cols 4096 grouped 11.68/11.71 against pi5c's 11.79, cols 5120 12.65/12.62 against 12.79, everything else at the plateau. Different board, different case, 8 GB rather than 4, SD rather than NVMe, a bootloader from a different year | — |
+| r2 | It is DRAM page or bank aliasing: 2560 and 3200 bytes against a 4 KB page | **refuted.** Padding the row stride 16 to 240 bytes, content and stream offsets untouched, leaves it at 0.56-0.72 of linear at every pad. Nothing about the stride matters | — |
+| r3 | It is the two widths the q4_k section found | **no, it is a band and then a cliff.** At two readers every row from 2400 to 3200 bytes is 2-11% down. At **one** reader every row over ~1900 bytes is 18-43% down and never recovers. The two-reader hole is the part of a much bigger single-core effect that survives two cores sharing a saturated memory system | — |
+| r4 | Reorder the three streams in the row | **refuted, and this is the cheapest format change dying.** All six permutations measured at both widths: every one is holed at one width or the other, and the best order at cols 4096 (`qdm`, 0.987) is the worst at cols 5120 (0.882) | not written |
+| r5 | Interleave the scales with the quants — the repack the second-pass section said would buy nothing | **it would work**, and the `lin` row is the measurement of it: at the plateau at every width, at one reader and at two. It is also **dominated**: r6 reaches the same plateau for six lines in one file | **priced, not taken** |
+| r6 | **Do not have the three streams in flight at once.** Pull the two short scale runs into L1 at the head of the row, one load per 64-byte line, then run the group loop unchanged — so the only demand misses left are the quants, one ascending run | **yes, and it is the whole of this section.** Probe: every width in the band goes from 0.89-0.98 to 1.00-1.01 of linear at two readers and from 0.69-0.86 to 1.004-1.007 at one. `gemvbench`: 12.56 → 13.02 GB/s on k2, 12.89 → 13.09 on minicpm. End to end, eight pairs each: **decode −4.31% (k2, t = −18), −2.72% (minicpm, t = −13), −4.64% (lfm2.5-350m, t = −9.6), 8/8 rounds on all three**. Byte-identical logits | **kept** |
+| r6b | Touch one whole run and then the other, rather than a line of each | **the interleaved form is better, on both models it was paired on**: k2 −0.70% median (mean pair −0.48%, t = −2.0, 4/6), minicpm −0.53% (mean pair −1.15%, t = −2.3, 5/6). Each is inside its own window's noise and the two agree in sign, so it is kept on the pooled reading and not on either alone | **kept (interleaved)** |
+| r7 | `__builtin_prefetch` instead of a demand load — and CLIMB.md's record is that PRFM does nothing on this core | **it works here, and it is the only place in this file where it does.** Probe: 13.84 / 13.77 / 13.33 GB/s at cols 4096 / 5120 / 8192 against grouped's 7.91 / 9.50 / 10.66. End to end on k2 it was indistinguishable from the demand load (−3.49% against −3.36% in the first window). Not kept because the demand load is at least as good, is uniform across widths where the prefetch falls off at cols 8192, and does not depend on a hint the hardware may ignore | reverted, recorded |
+| r8 | The same pull for the q8_0 row, which is two streams (one fp16 scale run and the quants) | **positive on all three models and under the instrument on any one of them**: decode mean pair −0.33% (k2, t = −1.8), −0.32% (minicpm, t = −1.8), −0.19% (lfm, t = −0.2), 13 of 18 rounds. `gemvbench` reads it as neutral. Kept because it is four loads per row, never measured the wrong way, and the widest q8_0 row in the fleet (granite's lm_head at cols 2560 is 2720 bytes) sits inside the band | **kept, with the number as it is** |
+| r9 | Chunk the pull — touch the scales for 16 groups, run 16 groups, repeat — so the warm set is L1-sized however wide the row is | **refuted, and it is the control that pins the mechanism.** 7.59 GB/s at cols 4096 against the unpulled 7.91 and the whole-row pull's 13.83. Alternating the streams every 16 cache lines is as bad as alternating every one: it is not the working-set size, it is that the miss stream is interrupted at all | reverted |
+| r10 | The same pull in `gemm_small` (the verify-chunk kernel, T <= 8) and in `pack_q4_panel` (prefill), which walk the same row layout | **not tried.** `gemm_small` walks one row exactly as the decode kernel does and should have the identical cliff; the panel walks four rows at once, which is twelve runs rather than three, and may be a different problem. Neither is on the path any measurement here took (`--draft 0`, `PN_CHUNK` 64). This is the cheapest thing left | not tried |
+
+## No regression
+
+- **`tests/kcheck` passes with 0 failures** on the board against
+  `k2-horizon-0.9b`, `minicpm5-1b` and `lfm2.5-350m-qad`, on every build in
+  this section — off, the demand load in both spellings, the prefetch, and with
+  and without the q8_0 pull — and on `ref` and `avx2` on the dev host. No new
+  case was added and none would catch anything: the change reads bytes and
+  discards them, so there is no arithmetic for a test to check.
+- **Byte-identical logits, and that is the proof rather than the assertion.**
+  `pinfer logits --ids <20 ids> --all` gives the same md5 as the unmodified
+  build on all three models, on the int8 path **and** on `PN_NO_I8=1`:
+
+| model | int8 | `PN_NO_I8` |
+|---|---|---|
+| k2-horizon-0.9b | `73c95fac6c41` both | `56bda5e5c5d4` both |
+| minicpm5-1b | `75b10f0d5f67` both | `2e219894a220` both |
+| lfm2.5-350m | `6550a50ade0f` both | `d3d8056d8297` both |
+
+  and the same six digests before and after the rebase, i.e. across four
+  merges of other people's work as well as across this change.
+
+  **No perplexity gate applies and none was run.** The change adds loads whose
+  results are discarded; it does not touch an operand, an order or a rounding.
+  The tree's own caveat about the paired-nll gate being weak for few-ulp
+  changes is beside the point here — there is no ulp.
+- **The shipping build is the binary the numbers were taken on**
+  (`md5 a53775fd0dce`, checked after the defaults were set). `pn_pull1` and
+  `pn_pull_hdr` also carry a `n == 0` early return, which cannot happen for a
+  real row (`nb >= 1` for every matrix, and kcheck's narrowest is cols 32) but
+  would otherwise read `p[SIZE_MAX]`; it was added after the first batch and
+  paired against the build without it, four rounds on k2-horizon-0.9b:
+  **decode mean pair −0.00% (t = −0.01, 4/8), prefill −0.08% (t = −0.40)**. The
+  guard costs nothing, and the record is exact rather than nearly exact.
+- `make check-inline` reads `max-inline-insns-auto=1500 ok`.
+- `tests/membw` on the model file at the start and the end of the final
+  batch: 13.85 / 13.41 / 12.85 / 12.32 and 13.84 / 13.38 GB/s — 0.1% at one
+  reader and 0.2% at two, so the board did not move under it.
+- **Prefill is untouched by construction and measured so**, with the
+  byte-identical-binary control above as the yardstick for what "so" means.
+
+## What is left
+
+- **`gemm_small` has the same cliff and nobody has looked.** Three lines, the
+  same three lines, and `tests/chunkbench` is the instrument. A verify chunk
+  reads the weights once exactly as a decode step does, so whatever fraction of
+  a chunk is `dot_q4_multi`'s row walk is subject to the same 18-43%.
+- **The prefill panel is the open question, and it is bigger.** `pack_q4_panel`
+  walks four rows at once — twelve ascending runs against the decode kernel's
+  three — and prefill is 25% of the objective. t8 of the second-pass section
+  prefetched the *next panel's* quants and got nothing; nobody has tried
+  pulling the four rows' *scale runs*, which is a different stream and is the
+  one the hardware is not following. The panel is at 98.4% of its own
+  instruction-issue bound, so if there is anything there it is in the pack, not
+  the block.
+- **The threshold is unexplained.** ~1900 bytes of row at one reader, lower
+  than that in the engine (MiniCPM5's widest q4_1 row is 1280 bytes and it
+  gains 2.5%). Neither figure matches a page, a way, a line or an L1 size on
+  this core. `tests/isabench` cannot reach it; it would want PMU counters
+  (`L1D_PREFETCH`, `L2D_CACHE_REFILL`) and nothing in the tree reads them yet.
+- **The fleet's exposure is in the table above and is not evenly spread.**
+  granite-4.2-8b and qwen3.5-9b carry *most* of their decode read at cols 4096,
+  the deepest point of the band; neither has been converted onto a board yet.
+  If they land, this is worth more on them than on anything measured here.
+- **Two other boards run gcc 14.2 and this one runs gcc 12.2.** The compiler
+  section measured an 8% prefill difference between them with decode flat, so a
+  decode-only memory result should carry — but "should" is not a measurement,
+  and the cheapest confirmation is ten minutes of `bin/off` against `bin/mix`
+  on syl-demo.
+
+## A twelfth board hazard
+
+12. **A `-D` for source that has not reached the board compiles, links, runs
+    and reads as a null result.** This session built `-DPN_Q8_HDR=1` against a
+    tree whose `kernels.c` predated the macro: the flag matched no `#if`, the
+    build succeeded with no warning, the binary was **byte-identical** to the
+    one without it, and the whole batch — kcheck, logits, `gemvbench`, eighteen
+    bench runs — dutifully reported the q8_0 pull as worth nothing. It is the
+    same shape as hazard 3 (a host-built binary the board's `make` leaves
+    alone) and hazard 10 (a build that `pgrep` cannot see): the experiment ran
+    and measured something other than what it was asked to.
+
+    The check is one line and it is free: **print `md5sum` of every variant
+    binary as you build it and refuse a batch in which two of them match.**
+    `tests/climb.sh` rsyncs before it builds and is immune; anything driven by
+    hand from a worktree is not. (The accident was worth having once — two
+    byte-identical binaries alternating in one window is the same-file control
+    hazard 11 asks for, and it is what prices the prefill bias above — but it
+    was luck, not design.)
+
+## A note for the q4_k sections, and a number of theirs that has moved
+
+The first q4_k section's aside — "note that q4_k does not have it: one Q4_K
+block is one contiguous 144-byte run, so there is only ever one stream" — is
+this section's mechanism stated from the other side, and it is right. **q4_k
+has no row hole, and it cannot gain from the pull.** That is the good news for
+it and it is also the problem with its headline.
+
+`The engine's own clock: q4_k against the q4_1 repack of the same GGUF` above
+measures **decode −7.50% (mean pair −6.6%, 3/3)** for q4_k against q4_1 on the
+same weights, and closes the ledger at −6.7% of the read predicted against
+−6.6% measured. That pair was taken on a `main` whose **q4_1 side did not carry
+this change**, on a K2-Horizon-0.9B whose `w_down` is cols 5120 — inside the
+band — and whose decode the pull moves by 4.3%.
+
+So arithmetically the margin shrinks: the q4_1 baseline of 3922.0 ms becomes
+about 3753 ms with the pull, against q4_k's 3627.8, i.e. **about −3.3% rather
+than −7.5%**. The byte ledger is untouched — q4_k still reads 6.7% fewer bytes
+and still ships a file 53 MB smaller with the quality the repack throws away —
+but **about half of the measured decode win was q4_1 reading its rows badly**,
+not q4_k reading fewer of them.
+
+That last paragraph is arithmetic, not a measurement, and it should not be
+carried as one. **The pair wants re-taking against a `main` that has this
+change**, and it is three ABBA quads. The prediction to falsify is that q4_k
+comes out about −3% of decode rather than −7.5%, and that the ledger's −6.7%
+of bytes no longer closes on decode because the q4_1 side has stopped losing
+bandwidth to its layout.

@@ -16,7 +16,7 @@ rsync -a --delete --exclude '*.o' --exclude '*.d' --exclude pinfer --exclude mod
       --exclude tests/kcheck --exclude tests/membw --exclude tests/fp16check \
       --exclude tests/chunkbench --exclude tests/streambw --exclude tests/attnbench \
       --exclude tests/gemvbench --exclude tests/rowbw --exclude tests/snapcheck \
-      --exclude tests/jsoncheck --exclude tests/q4kbench \
+      --exclude tests/jsoncheck --exclude tests/q4kbench --exclude tests/rowhole \
       --exclude .git "$(dirname "$0")/../" "$HOST:pinfer/"
 ssh "$HOST" "cd pinfer && make -s && make -s tests/kcheck tests/membw && ./tests/kcheck $MODEL && \
   ./tests/membw $MODEL && \

@@ -176,6 +176,11 @@ tests/streambw: tests/streambw.c
 tests/rowbw: tests/rowbw.c
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/rowbw.c $(LDFLAGS)
 
+# rowhole is rowbw with every quantity the hole could track on its own knob:
+# the row stride, the three stream offsets, how many streams are in flight.
+tests/rowhole: tests/rowhole.c
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/rowhole.c $(LDFLAGS)
+
 tests/resident: tests/resident.c
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/resident.c $(LDFLAGS)
 
@@ -350,7 +355,7 @@ clean:
 	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d \
 	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/chunkbench \
 	      tests/jsoncheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
-	      tests/isabench tests/resident tests/q4kbench
+	      tests/isabench tests/resident tests/q4kbench tests/rowhole
 
 -include $(wildcard core/*.d arch/*.d backend/*/*.d)
 .PHONY: clean check check-c check-inline check-snap check-json check-python check-native remote
