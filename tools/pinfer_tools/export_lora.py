@@ -36,6 +36,56 @@ SUFFIX = {
 
 LAYER_RE = re.compile(r"^(?:.*\.)?layers\.(\d+)\.(.+)$")
 
+# Which spelling of SUFFIX each architecture uses, in the order a checkpoint
+# lists them. A name belongs here only if SUFFIX maps it and the canonical
+# tensor it maps to is one the base holds as a whole matrix, so every module
+# `lora-targets` prints is a module a .pna can carry. What is deliberately
+# absent is anything the converter fused, split or permuted on the way in -
+# Spark's q_k_v_proj, Qwen3.5's interleaved gate, Granite's shared_mlp - since
+# PEFT would happily attach to those and the export would then be partial.
+ARCH_MODULES = {
+    "llama": ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
+              "self_attn.o_proj",
+              "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"],
+    "lfm2": ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
+             "self_attn.out_proj", "conv.in_proj", "conv.out_proj",
+             "feed_forward.w1", "feed_forward.w2", "feed_forward.w3"],
+}
+
+
+def lora_targets(base_path):
+    """The PEFT target_modules for this .pnf: every module this file's
+    architecture spells and this file actually holds, and nothing else."""
+    base = pnf.Pnf(base_path)
+    try:
+        mods = ARCH_MODULES.get(base.arch)
+        if mods is None:
+            raise SystemExit("lora-targets: arch %r fuses or permutes its "
+                             "projections on the way into a .pnf, so a PEFT "
+                             "adapter on the checkpoint's modules cannot be "
+                             "carried tensor for tensor" % base.arch)
+        n = int(base.params["n_layers"])
+        out = []
+        for m in mods:
+            suffix = SUFFIX[m]
+            if not any(base.has("l%d.%s" % (l, suffix)) for l in range(n)):
+                continue
+            # PEFT matches the tail of a module path, and LFM2 spells both the
+            # attention's and the short conv's output projection `out_proj`:
+            # one entry attaches to both, and both are carried.
+            leaf = m.split(".")[-1]
+            if leaf not in out:
+                out.append(leaf)
+        return out
+    finally:
+        base.close()
+
+
+def targets_run(base_path):
+    for m in lora_targets(base_path):
+        print(m)
+    return 0
+
 
 def canonical(module: str):
     """An HF module path -> the base's canonical tensor name, or None."""

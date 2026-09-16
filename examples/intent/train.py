@@ -31,8 +31,21 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 from gen_data import system_prompt            # noqa: E402  (same directory)
 
-TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj",
-           "gate_proj", "up_proj", "down_proj"]
+
+def targets_for(model_pnf, override):
+    """Which modules the LoRA attaches to.
+
+    Not a list in this file: `pinfer-tools lora-targets` reads the .pnf and
+    answers for its architecture, so what trains is exactly what `export-lora`
+    can carry and an adapter is never silently half-exported. --targets wins
+    where someone wants something else.
+    """
+    if override:
+        return [t.strip() for t in override.split(",") if t.strip()]
+    sys.path.insert(0, os.path.join(ROOT, "tools"))     # the tree's own copy
+    from pinfer_tools.export_lora import lora_targets
+    return lora_targets(model_pnf if os.path.isabs(model_pnf)
+                        else os.path.join(ROOT, model_pnf))
 
 
 def load(path):
@@ -43,14 +56,13 @@ def load(path):
 def encode(tok, rows, max_len):
     """(prompt ids, answer ids) per row, dropped if it does not fit."""
     out, dropped = [], 0
-    eos = tok.convert_tokens_to_ids("<|im_end|>")
+    eos = tok.eos_token_id      # the token the engine stops on, per checkpoint
     for r in rows:
         m = r["messages"]
         text = tok.apply_chat_template(m[:2], tokenize=False, add_generation_prompt=True)
         p = tok(text, add_special_tokens=False)["input_ids"]
-        # the answer, then the token the engine stops on. The newline the
-        # template puts after <|im_end|> belongs to the next turn, and the
-        # engine never generates it.
+        # the answer, then that stop token. The newline the template puts
+        # after it belongs to the next turn, and the engine never generates it.
         a = tok(m[2]["content"], add_special_tokens=False)["input_ids"] + [eos]
         if len(p) + len(a) > max_len:
             dropped += 1
@@ -148,6 +160,9 @@ def main(argv=None):
     ap.add_argument("--device", default="auto")
     ap.add_argument("--model", default=os.path.join("models", "smollm2-360m.pnf"))
     ap.add_argument("--pinfer", default="./pinfer")
+    ap.add_argument("--targets", default=None,
+                    help="comma-separated module names; the default is "
+                         "what `pinfer-tools lora-targets` prints for --model")
     ap.add_argument("--no-verify", action="store_true")
     a = ap.parse_args(argv)
 
@@ -166,6 +181,8 @@ def main(argv=None):
     print("device %s, %s" % (device, dtype))
 
     tok = AutoTokenizer.from_pretrained(a.hf_dir)
+    targets = targets_for(a.model, a.targets)
+    print("targets: %s" % " ".join(targets))
     train_rows, val_rows = load(a.train), load(a.val)
     if not a.no_verify:
         verify_template(tok, train_rows[0], a.model, a.pinfer)
@@ -183,7 +200,7 @@ def main(argv=None):
     base.config.use_cache = False
     model = get_peft_model(base, LoraConfig(
         r=a.rank, lora_alpha=a.alpha, lora_dropout=a.dropout, bias="none",
-        target_modules=TARGETS, task_type="CAUSAL_LM"))
+        target_modules=targets, task_type="CAUSAL_LM"))
     # the adapter trains in float32 even where the base is bf16: 16 bits of
     # mantissa under a 2e-4 step loses most of the update.
     for p in model.parameters():

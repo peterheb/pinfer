@@ -77,7 +77,7 @@ class HfWeights(ref_llama.HfWeights):
             return super().mat(name)
         # nn.Conv1d holds the taps as [channels, 1, width]; the reader indexes
         # by the second axis, so read it flat and give it its real shape.
-        hf = self._hf(name)
+        hf = self._hf(name)[0]          # _hf answers (name, row0, rows)
         shape = self.st.shape(hf)
         ch, width = shape[0], shape[-1]
         a = self.st.rows(hf, 0, ch * width).astype(np.float64).reshape(ch, width)

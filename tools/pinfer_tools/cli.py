@@ -173,6 +173,17 @@ def main(argv=None):
     el.add_argument("-o", "--output", required=True)
     el.add_argument("--type", default="q8_0", help="q8_0 (default) or f32 for A and B")
 
+    lt = sub.add_parser("lora-targets",
+                        help="the PEFT target_modules a .pna can carry for this model")
+    lt.add_argument("model", help="the base .pnf")
+
+    eh = sub.add_parser("export-hf", help="a .pnf -> a bf16 HuggingFace directory")
+    eh.add_argument("model", help="the .pnf to dequantize")
+    eh.add_argument("out_dir")
+    eh.add_argument("--ref", required=True,
+                    help="the checkpoint directory to take config.json and the "
+                         "tokenizer from")
+
     mg = sub.add_parser("merge", help="fold a PEFT adapter into a bf16 checkpoint")
     mg.add_argument("hf_dir")
     mg.add_argument("adapter")
@@ -260,6 +271,12 @@ def main(argv=None):
     if a.cmd == "export-lora":
         from . import export_lora
         return export_lora.run(a.base, a.adapter, a.output, _type(a.type))
+    if a.cmd == "lora-targets":
+        from . import export_lora
+        return export_lora.targets_run(a.model)
+    if a.cmd == "export-hf":
+        from . import export_hf
+        return export_hf.run(a.model, a.out_dir, a.ref)
     if a.cmd == "merge":
         from . import merge
         return merge.run(a.hf_dir, a.adapter, a.output)
