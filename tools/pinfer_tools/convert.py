@@ -20,23 +20,31 @@ Q6_K is 6.5625 and q8_0 is 8.5. K2-Horizon-0.9B goes from a 666 MB GGUF at
 4.923 bits to a 772 MB .pnf at 5.716 - 7.4% larger than the flat q4_1 build
 it beats.
 
-`--type q4_k` is the way out of that, and only that: it keeps the Q4_K
-super-blocks whole instead of unpacking their 6-bit scales into fp16 ones, so
-the same K2-Horizon-0.9B comes out at **718 MB** - the same size as the flat
-q4_1 build, with Q4_K_M's quality. It is not a better *number*: paired nll
-over 2048 positions puts the q4_k build and the q4_1 repack of the same GGUF
-indistinguishable (+0.10%, t 0.95), because the fp16 rounding of an effective
-scale is 2^-11 against a quantisation step of 1/15 of the block range. It is
-the same quality for 6.9% fewer bytes, and on a Pi 5 that measured **-7.5% of
-a decode token** and +4.1% of prefill, which is compute bound and pays for
-the six-bit unpack rather than saving on the read.
+`--type` is the way out of that, as a ladder of how much of the source's own
+quantization the file carries:
 
-q4_k is a **passthrough type and not a quantiser**. It takes a GGUF that
-already carries Q4_K tensors; there is no bf16 -> Q4_K path here and there is
-not going to be one in this converter, because what makes Q4_K worth having is
-llama.cpp's iterative per-sub-block scale search and not the block layout.
-Anything else in the file - the Q6_K half of attn_v and ffn_down, and the
-output projection - takes the same route it always did, to q8_0.
+    --type q4_1   both K-quants repacked down     772 MB   +2.08% over f32
+    --type q4_k   Q4_K super-blocks kept whole    718 MB   +2.18%
+    --type q6_k   Q6_K kept as well               665 MB   +1.97%
+
+(K2-Horizon-0.9B, from a 666 MB GGUF, paired nll over 2048 positions.) The
+last of those carries the GGUF across entire - the converter prints *100.0%
+of the weight bytes carry the source's own quantization* - and it is the only
+step of the three that moves quality in the right direction, because
+Q4_K -> q4_1 rounds an effective scale into fp16 at 2^-11 against a
+quantisation step of 1/15 (a tie, t 0.95) while Q6_K -> q8_0 collapses two
+16-weight scales into one 32-weight scale, which is not free however many
+levels q8_0 has.
+
+On a Pi 5, q4_k measured -7.5% of a decode token against the q4_1 repack and
++4.1% of prefill; q6_k a further -3.9% of decode against q4_k. See
+backend/neon-dp/CLIMB.md for the prefill side, which is the interesting half.
+
+Both K-quants are **passthrough types and not quantisers**. They take a GGUF
+that already carries those tensors; there is no bf16 -> K-quant path here and
+there is not going to be one in this converter, because what makes a K-quant
+worth having is llama.cpp's iterative per-sub-block scale search and not the
+block layout.
 
 Three things have to be right for the result to be usable, and all three have
 been wrong at some point in this converter's history:
@@ -273,7 +281,7 @@ class Build:
 
 def parse_type(s):
     if s not in pnf.TYPE_IDS or s == "bf16":
-        raise SystemExit("unknown type %r (want q4_1, q4_k, q8_0 or f32)" % s)
+        raise SystemExit("unknown type %r (want q4_1, q4_k, q6_k, q8_0 or f32)" % s)
     return pnf.TYPE_IDS[s]
 
 
@@ -282,20 +290,25 @@ def gguf_pick(ggml_type, wtype):
     pinfer has a type that can hold it exactly."""
     if ggml_type == quant.GGML_F32:
         return pnf.F32
-    if ggml_type == quant.GGML_Q4_K and wtype == pnf.Q4_K:
+    # --type is a ladder of how much of the source's own quantization the
+    # file is willing to carry: q4_1 repacks both K-quants down, q4_k keeps
+    # Q4_K whole, q6_k keeps both. Nothing below q4_k is ever a quantiser.
+    if ggml_type == quant.GGML_Q4_K and wtype in (pnf.Q4_K, pnf.Q6_K):
         return pnf.Q4_K        # copied whole, six-bit scales and all
+    if ggml_type == quant.GGML_Q6_K and wtype == pnf.Q6_K:
+        return pnf.Q6_K        # likewise, 6.5625 bits instead of q8_0's 8.5
     if ggml_type in (quant.GGML_Q4_K, quant.GGML_Q4_0, quant.GGML_Q4_1):
         return pnf.Q4_1
     if ggml_type == quant.GGML_Q8_0:
         return pnf.Q8_0
     if ggml_type == quant.GGML_Q6_K:
-        return pnf.Q8_0        # finer than what it came from; q6_k is measured slower
-    if wtype == pnf.Q4_K:
+        return pnf.Q8_0        # finer than what it came from, and 8.5 bits
+    if wtype in (pnf.Q4_K, pnf.Q6_K):
         raise SystemExit(
-            "--type q4_k: this GGUF has a %s tensor, which has to be "
-            "quantized here, and there is no bf16 -> Q4_K quantiser. Use a "
-            "Q4_K_M GGUF, or --type q4_1."
-            % quant.GGML_NAMES.get(ggml_type, ggml_type))
+            "--type %s: this GGUF has a %s tensor, which has to be quantized "
+            "here, and there is no quantiser for a K-quant. Use a Q4_K_M "
+            "GGUF, or --type q4_1."
+            % (pnf.TYPE_NAMES[wtype], quant.GGML_NAMES.get(ggml_type, ggml_type)))
     return wtype               # f16/bf16: nothing to keep
 
 
@@ -303,6 +316,7 @@ def values_preserved(ggml_type, dst):
     """Did the source's integers survive, or were they decoded and re-rounded?
     Q6_K -> q8_0 involves a rounding, and the percentage printed should say so."""
     return ((ggml_type == quant.GGML_Q4_K and dst == pnf.Q4_K) or
+            (ggml_type == quant.GGML_Q6_K and dst == pnf.Q6_K) or
             (ggml_type == quant.GGML_Q4_K and dst == pnf.Q4_1) or
             (ggml_type == quant.GGML_Q4_0 and dst == pnf.Q4_1) or
             (ggml_type == quant.GGML_Q8_0 and dst == pnf.Q8_0) or
@@ -1518,17 +1532,18 @@ def detect_arch(cfg):
 
 
 def convert(src_path, out_path, opt):
-    # q4_k is a passthrough type, not a quantiser. The quality it is for lives
+    # q4_k and q6_k are passthrough types, not quantisers. The quality lives
     # in llama.cpp's iterative per-sub-block scale search, which this tree
     # does not have and is not going to guess at; so a q4_k build carries
     # somebody else's Q4_K tensors across and there is no bf16 -> Q4_K path.
-    if opt.wtype == pnf.Q4_K and not os.path.isfile(src_path):
+    if opt.wtype in (pnf.Q4_K, pnf.Q6_K) and not os.path.isfile(src_path):
         raise SystemExit(
-            "--type q4_k takes a GGUF that already carries Q4_K tensors and "
-            "copies them whole; there is no bf16 -> Q4_K quantiser here, "
-            "because what makes Q4_K worth having is llama.cpp's scale "
+            "--type %s takes a GGUF that already carries K-quant tensors and "
+            "copies them whole; there is no bf16 -> K-quant quantiser here, "
+            "because what makes a K-quant worth having is llama.cpp's scale "
             "search and not the block layout. Convert the published "
-            "Q4_K_M GGUF, or use --type q4_1 for this checkpoint.")
+            "Q4_K_M GGUF, or use --type q4_1 for this checkpoint."
+            % pnf.TYPE_NAMES[opt.wtype])
     if os.path.isfile(src_path):
         with open(src_path, "rb") as f:
             if f.read(4) != b"GGUF":

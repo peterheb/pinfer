@@ -296,14 +296,16 @@ def recipe(weight_type, quant_source, types):
 
     A file repacked from a GGUF gets no types. They were the source's choices
     and not this converter's, and `--type q4_1` would misdescribe a file whose
-    matrices came across as whatever they already were. `--type q4_k` is the
-    exception and has to be written down: it is the one flag that changes what
-    a GGUF repack produces (Q4_K stays Q4_K instead of becoming q4_1), and
-    without it the recipe cannot tell a 718 MB file from a 772 MB one.
+    matrices came across as whatever they already were. The K-quant
+    passthroughs are the exception and have to be written down: they are the
+    flags that change what a GGUF repack produces (`q4_k` keeps Q4_K whole,
+    `q6_k` keeps Q6_K too), and without them the recipe cannot tell a 665 MB
+    file from a 718 MB one from a 772 MB one.
     """
     if quant_source == pnf.SRC_GGUF:
-        return ("convert --type q4_k (GGUF repack)"
-                if weight_type == pnf.Q4_K else "convert (GGUF repack)")
+        if weight_type in (pnf.Q4_K, pnf.Q6_K):
+            return "convert --type %s (GGUF repack)" % pnf.TYPE_NAMES[weight_type]
+        return "convert (GGUF repack)"
     tn = pnf.TYPE_NAMES
     emb = types.get("embedding")
     head = types.get("lm_head", emb)        # tied: the embedding is the lm_head

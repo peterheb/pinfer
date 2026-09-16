@@ -134,14 +134,15 @@ def quantize_rows(x: np.ndarray, type_: int) -> np.ndarray:
         return quantize_q8_0(x)
     if type_ == pnf.Q4_1:
         return quantize_q4_1(x)
-    if type_ == pnf.Q4_K:
+    if type_ in (pnf.Q4_K, pnf.Q6_K):
         raise SystemExit(
-            "q4_k is a passthrough type: a Q4_K tensor in a GGUF is copied "
+            "%s is a passthrough type: a K-quant tensor in a GGUF is copied "
             "whole, and there is no quantiser here that produces one. What "
-            "makes Q4_K worth having is llama.cpp's iterative per-sub-block "
-            "scale search, not the block layout, and guessing at it would be "
-            "a different question with its own risk. Use --type q4_1 for a "
-            "tensor that has to be quantized here.")
+            "makes a K-quant worth having is llama.cpp's iterative "
+            "per-sub-block scale search, not the block layout, and guessing "
+            "at it would be a different question with its own risk. Use "
+            "--type q4_1 or q8_0 for a tensor that has to be quantized here."
+            % pnf.TYPE_NAMES[type_])
     raise SystemExit("cannot quantize to %s" % pnf.TYPE_NAMES.get(type_, type_))
 
 
@@ -168,10 +169,12 @@ def dequantize_rows(buf, type_: int, rows: int, cols: int) -> np.ndarray:
         q[:, :, 0::2] = p & 0x0F
         q[:, :, 1::2] = p >> 4
         return (q * d[:, :, None] + m[:, :, None]).reshape(rows, cols)
-    if type_ == pnf.Q4_K:
+    if type_ in (pnf.Q4_K, pnf.Q6_K):
         # ggml's own block, so ggml's own reader: the .pnf row and the GGUF
         # tensor are byte-identical and dequantize_ggml is the definition.
-        return dequantize_ggml(a.reshape(-1), GGML_Q4_K, rows, cols)
+        return dequantize_ggml(a.reshape(-1),
+                               GGML_Q4_K if type_ == pnf.Q4_K else GGML_Q6_K,
+                               rows, cols)
     raise SystemExit("cannot dequantize type %r" % (type_,))
 
 
@@ -292,6 +295,15 @@ def repack(src: np.ndarray, ggml_type: int, dst_type: int, rows: int, cols: int)
         # (paired nll, t 0.95), spending 5.0 bits to do it is not.
         nsb = cols // 256
         return src.reshape(rows, nsb * 144)
+
+    if ggml_type == GGML_Q6_K and dst_type == pnf.Q6_K:
+        # Same deal as Q4_K above, with one difference worth writing down:
+        # 210 is NOT a multiple of 16, so this layout's blocks are only
+        # 2-byte aligned where q4_k's are 16. It was measured rather than
+        # waved past - a loads-only walk of it holds the two-reader membw
+        # plateau at every width the fleet uses - so the tensor is copied.
+        nsb = cols // 256
+        return src.reshape(rows, nsb * 210)
 
     if ggml_type == GGML_Q4_K and dst_type == pnf.Q4_1:
         # A Q4_K super-block is eight sub-blocks of 32 with a 6-bit scale and a

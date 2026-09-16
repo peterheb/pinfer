@@ -538,6 +538,37 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
      * for this type. The format was measured on neon-dp and the vector
      * kernel lives there; this is a plain loop so that a q4_k file loads and
      * computes the right answer on every backend. */
+    /* q6_k: correct, not fast, same reasoning as the q4_k loop above. The
+     * scale is per sixteen weights where the activation's is per thirty-two,
+     * so the integer sum is taken a half-block at a time, and the -32 bias
+     * comes off the weights. */
+    if (type == PN_Q6_K) {
+        for (uint32_t r = r0; r < r1; r++) {
+            const unsigned char *base =
+                (const unsigned char *)wb + (size_t)r * row_bytes;
+            for (uint32_t t = 0; t < a->T; t++) {
+                const int8_t *xq = a->q + (size_t)t * a->q_stride;
+                const float  *xd = a->d + (size_t)t * a->b_stride;
+                float acc = 0;
+                const unsigned char *bp = base;
+                for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++, bp += PN_Q6K_BB) {
+                    float d = pn_k_f16_to_f32((uint16_t)(bp[208] | (bp[209] << 8)));
+                    const signed char *sc = (const signed char *)(bp + 192);
+                    const int8_t *xbk = xq + (size_t)sb * PN_QK_K;
+                    for (int run = 0; run < 16; run++) {
+                        int32_t isum = 0;
+                        for (int k = 0; k < 16; k++)
+                            isum += pn_q6k_quant(bp, 16 * run + k)
+                                  * (int32_t)xbk[16 * run + k];
+                        acc += d * (float)sc[run] * xd[sb * 8 + run / 2]
+                             * (float)isum;
+                    }
+                }
+                out[(size_t)t * out_stride + r] = acc;
+            }
+        }
+        return;
+    }
     if (type == PN_Q4_K) {
         for (uint32_t r = r0; r < r1; r++) {
             const unsigned char *base =
@@ -624,6 +655,17 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
  * and the PN_NO_I8 fallback go through this; the big matmuls never leave
  * int8. */
 void pn_k_dequant_row(float *out, const void *row, uint32_t type, uint32_t n) {
+    if (type == PN_Q6_K) {
+        const unsigned char *b = row;
+        for (uint32_t sb = 0; sb < pn_nsuper(n); sb++, b += PN_Q6K_BB) {
+            float d = pn_k_f16_to_f32((uint16_t)(b[208] | (b[209] << 8)));
+            const signed char *sc = (const signed char *)(b + 192);
+            for (int i = 0; i < PN_QK_K; i++)
+                out[(size_t)sb * PN_QK_K + i] =
+                    d * (float)sc[i / 16] * (float)pn_q6k_quant(b, i);
+        }
+        return;
+    }
     if (type == PN_Q4_K) {
         const unsigned char *b = row;
         for (uint32_t sb = 0; sb < pn_nsuper(n); sb++, b += PN_Q4K_BB) {

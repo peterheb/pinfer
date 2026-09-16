@@ -36,6 +36,7 @@ enum {
     PN_Q8_0 = 2,   /* 32 weights / block, fp16 scale, symmetric int8       */
     PN_Q4_1 = 3,   /* 32 weights / block, fp16 scale + fp16 min, uint4     */
     PN_Q4_K = 4,   /* 256 weights / super-block, ggml's block_q4_K verbatim */
+    PN_Q6_K = 5,   /* 256 weights / super-block, ggml's block_q6_K verbatim */
     PN_TYPE_COUNT
 };
 
@@ -83,10 +84,27 @@ enum {
  * cols must be a multiple of 256; llama.cpp cannot produce a Q4_K tensor
  * whose row is not, so no real file fails this.
  * backend/neon-dp/CLIMB.md has the measurement.
+ *
+ * q6_k is the same idea one step wider: ggml's `block_q6_K`, 210 bytes per
+ * 256 weights,
+ *
+ *   [0..127]   ql[128]     the low nibble of every weight
+ *   [128..191] qh[64]      two more bits each, four weights to a byte
+ *   [192..207] scales[16]  int8, one per SIXTEEN weights
+ *   [208..209] fp16 d      super-scale
+ *
+ * value(i) = d * scales[i/16] * (q6(i) - 32), six bits from a nibble of ql
+ * and two bits of qh. 210 is NOT a multiple of 16, so unlike q4_k the blocks
+ * are only 2-byte aligned - that was measured rather than assumed, and it
+ * costs nothing: a loads-only walk of this layout reaches 13.22-13.32 GB/s at
+ * every width the fleet uses, which is this board's two-reader membw. It
+ * replaces q6_k -> q8_0, which spends 8.5 bits to carry 6.5625 and re-rounds
+ * on the way (the two 16-weight scales of a 32-block collapse into one).
  */
 #define PN_QK 32
-#define PN_QK_K   256   /* weights in a q4_k super-block */
-#define PN_Q4K_BB 144   /* bytes in one */
+#define PN_QK_K   256   /* weights in a q4_k or q6_k super-block */
+#define PN_Q4K_BB 144   /* bytes in a q4_k one */
+#define PN_Q6K_BB 210   /* bytes in a q6_k one */
 
 static inline uint32_t pn_nblocks(uint32_t cols) { return cols / PN_QK; }
 static inline uint32_t pn_q8_qoff(uint32_t cols) { return (2u * pn_nblocks(cols) + 15u) & ~15u; }
@@ -107,6 +125,18 @@ static inline void pn_q4k_scale_min(const unsigned char *sc, int j,
     }
 }
 
+/* ggml's dequantize_row_q6_K, one weight at a time: super-block `sb`, index
+ * `i` in 0..255. Six bits out of ql and qh, biased by -32; the scale of
+ * output i is simply scales[i/16]. The four outputs that share a qh byte are
+ * i, i+32, i+64, i+96 within a 128-weight half. */
+static inline int pn_q6k_quant(const unsigned char *blk, int i) {
+    int half = i >> 7, l = (i >> 5) & 3, o = i & 31;   /* i = 128*half+32*l+o */
+    const unsigned char *ql = blk + 64 * half, *qh = blk + 128 + 32 * half;
+    int lo = (l & 1) ? ql[o + 32] : ql[o];
+    lo = (l < 2) ? (lo & 0x0F) : (lo >> 4);
+    return (lo | (((qh[o] >> (2 * l)) & 3) << 4)) - 32;
+}
+
 static inline size_t pn_row_bytes(uint32_t type, uint32_t cols) {
     uint32_t nb = pn_nblocks(cols);
     switch (type) {
@@ -114,6 +144,7 @@ static inline size_t pn_row_bytes(uint32_t type, uint32_t cols) {
     case PN_Q8_0: return pn_q8_qoff(cols) + (size_t)nb * PN_QK;
     case PN_Q4_1: return pn_q4_qoff(cols) + (size_t)nb * (PN_QK / 2);
     case PN_Q4_K: return (size_t)pn_nsuper(cols) * PN_Q4K_BB;
+    case PN_Q6_K: return (size_t)pn_nsuper(cols) * PN_Q6K_BB;
     default:      return 0;
     }
 }
@@ -125,6 +156,7 @@ static inline const char *pn_type_name(uint32_t type) {
     case PN_Q8_0: return "q8_0";
     case PN_Q4_1: return "q4_1";
     case PN_Q4_K: return "q4_k";
+    case PN_Q6_K: return "q6_k";
     default:      return "?";
     }
 }
