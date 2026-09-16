@@ -4,6 +4,7 @@
 /models/
 /tests/fp16check
 /tests/kcheck
+/tests/isabench
 /tests/membw
 /tests/snapcheck
 /tests/chunkbench
