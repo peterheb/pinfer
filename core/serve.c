@@ -657,7 +657,8 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
             int kind = pn_gen_kind(g, j);
             int len = piece_of(m, tok[j], piece, sizeof piece);
             if (len && kind != PN_TOK_MARK && !pn_tok_is_control(m->tok, tok[j]))
-                sb_write(kind == PN_TOK_THINK ? &racc : &acc, piece, (size_t)len);
+                sb_write(kind == PN_TOK_THINK || kind == PN_TOK_FORCE ? &racc : &acc,
+                         piece, (size_t)len);
 
             lpj.n = 0;
             if (lgt && chat_mode) {

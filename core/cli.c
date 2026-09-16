@@ -472,7 +472,7 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
     char piece[512];
     wrapper wrp;
     wrap_init(&wrp);
-    int dimmed = 0, skip_ws = 0;
+    int dimmed = 0, forced = 0, skip_ws = 0;
 
     for (;;) {
         int32_t tok[PN_CHUNK];
@@ -488,14 +488,19 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
              * and no markers at all. A pipe gets exactly the bytes the model
              * produced, because that is what the tools downstream read. */
             if (r->dim) {
-                if (kind == PN_TOK_THINK && !dimmed) { fputs("\033[2m", stdout); dimmed = 1; }
-                else if (kind != PN_TOK_THINK && dimmed) {
+                int think = kind == PN_TOK_THINK || kind == PN_TOK_FORCE;
+                /* the budget's own sentence: dim like the block, and italic so
+                 * it does not pass for something the model decided to say */
+                if (kind != PN_TOK_FORCE && forced) { fputs("\033[23m", stdout); forced = 0; }
+                if (think && !dimmed) { fputs("\033[2m", stdout); dimmed = 1; }
+                else if (!think && dimmed) {
                     wrap_done(&wrp);
                     fputs("\033[0m\n\n", stdout);
                     wrp.col = 0;
                     dimmed = 0;
                     skip_ws = 1;         /* that blank line is ours, not the model's */
                 }
+                if (kind == PN_TOK_FORCE && !forced) { fputs("\033[3m", stdout); forced = 1; }
                 if (kind == PN_TOK_MARK) continue;
             }
             int len = pn_tok_decode_piece(r->m->tok, tok[i], piece, sizeof piece);

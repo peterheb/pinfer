@@ -396,7 +396,9 @@ typedef struct {
 
 /* What a generated token is. A marker is scaffolding: it belongs in the cache
  * and in nobody's output. */
-enum { PN_TOK_ANSWER = 0, PN_TOK_THINK, PN_TOK_MARK };
+/* FORCE: the sentence a think budget feeds in the model's voice - reasoning
+ * for every purpose but the reader's, who is owed the difference */
+enum { PN_TOK_ANSWER = 0, PN_TOK_THINK, PN_TOK_MARK, PN_TOK_FORCE };
 
 /* `keep_logits` makes pn_gen_logits work, at one vocab-sized copy per token. */
 pn_gen *pn_gen_new(pn_ctx *c, pn_sampler *s, int max_tokens, int keep_logits);

@@ -124,7 +124,7 @@ void pn_gen_set_think(pn_gen *g, const pn_think_spec *sp, int budget) {
     t->in_block = sp->prompt_opens;
     t->budget = budget;
     if (budget > 0) {
-        force_append(t, tk, sp->force_pre, PN_TOK_THINK);
+        force_append(t, tk, sp->force_pre, PN_TOK_FORCE);
         force_append(t, tk, sp->close, PN_TOK_MARK);
         force_append(t, tk, sp->force_post, PN_TOK_ANSWER);
         t->pend = pn_alloc((size_t)t->n_force * sizeof *t->pend);
