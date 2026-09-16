@@ -8,6 +8,7 @@
 #   make ARCH="llama lfm2"        only these architectures (default: all)
 #   make check                    host-side tests on the ref backend
 #   make check-c / check-python   just the compiler half / just the model half
+#   make check-inline             the inline budget is still on (see LTOFLAGS)
 #   make check-snap               snapshot / restore over the model files
 #   make check-json               JSON mode: the automaton, then real answers
 #   make check-native             the rest, on the board
@@ -102,14 +103,31 @@ LTO     ?= 1
 ifeq ($(LTO),1)
   LTOFLAGS := $(shell $(CC) -flto=auto -E -x c /dev/null >/dev/null 2>&1 \
                       && echo -flto=auto || echo -flto)
-  # And an inline budget to go with it. The two attention kernels are about a
-  # thousand instructions each and are called once per cached position, so
-  # they have to end up inside the attention loop rather than beside it; at
-  # the default budget they are just over the line, and whether they make it
-  # moves with the size of the rest of the program. The day an unrelated file
-  # grew and they stopped being inlined, prefill went 133.4 -> 128.1 tok/s.
+  # And an inline budget to go with it. What this flag does is written down
+  # here rather than guessed at, because it was guessed at twice and both
+  # guesses were wrong. On gcc 12.4 and 14.2 `-finline-limit=3000` moves
+  # exactly two parameters: max-inline-insns-auto 30 -> 1500, which is the
+  # budget for inlining a function that is *not* declared `inline` - nearly
+  # every helper in this tree - and max-inline-insns-single 200 -> 1500, which
+  # changes nothing once the first is raised. On both compilers
+  # `--param=max-inline-insns-auto=1500` alone builds a **byte-identical**
+  # ./pinfer, so that one parameter is the whole of the flag.
+  #
+  # It is worth **+0.45% of score** on MiniCPM5-1B and +0.16% on Spark-X2.5-4B
+  # on a Pi 5 - prefill +0.9% (t = -3.3 over 28 paired rounds in three
+  # windows), decode not resolved from zero - not the 2.8% an earlier
+  # section of backend/neon-dp/CLIMB.md recorded on a different board, a
+  # different compiler and an older tree. c2 in that file blames the two
+  # per-position attention kernels; that stopped being the reason when
+  # attention was rewritten run-at-a-time, and those kernels are now inlined
+  # at the default budget too. **`nm -S` cannot see this flag at all** and
+  # neither can .text, which is not monotone in the budget. `make
+  # check-inline` below is what sees it.
   LTOFLAGS += $(shell $(CC) -Werror -finline-limit=3000 -E -x c /dev/null \
-                      >/dev/null 2>&1 && echo -finline-limit=3000)
+                      >/dev/null 2>&1 && echo -finline-limit=3000 \
+                   || { $(CC) -Werror --param=max-inline-insns-auto=1500 \
+                        -E -x c /dev/null >/dev/null 2>&1 \
+                        && echo --param=max-inline-insns-auto=1500 ; })
 endif
 
 CFLAGS  ?= $(OPT) $(LTOFLAGS) $(BFLAGS) -std=gnu11 -ffp-contract=fast \
@@ -193,9 +211,46 @@ check: check-c check-snap check-json check-python
 
 # The half that needs nothing but a compiler, and so runs anywhere: the fp16
 # converter and every kernel against ref. Neither reads a model.
-check-c: tests/fp16check tests/kcheck
+check-c: check-inline tests/fp16check tests/kcheck
 	./tests/fp16check
 	./tests/kcheck
+
+# Is the inline budget still on? The old check for this was
+#
+#     nm -S ./pinfer | grep pn_k_attn_scores    # absent = inlined = good
+#
+# and it stopped working: those kernels are inlined at the default budget too
+# now, so a build passes that test and is still down. .text is no better - it
+# is not monotone in the budget (355.5 KB at auto=30, 363.3 KB at 300, 356.7
+# KB at 1500), so no size bound separates the two either.
+#
+# What can be checked is the parameter, because the parameter is the whole of
+# what the flag does (see LTOFLAGS above). The realistic failure is silent:
+# the probe up there rejects -finline-limit on some future compiler, LTOFLAGS
+# quietly loses it, everything still builds, and the tree is slower with
+# nothing to say so. A compiler that will not report its parameters at all
+# says so and the check passes rather than blocking a port.
+INLINE_AUTO_MIN ?= 1000
+
+check-inline:
+	@if [ "$(LTO)" != "1" ]; then \
+	  echo "check-inline: LTO=0, so the inline budget is off on purpose - skipped"; \
+	  exit 0; fi; \
+	v=`$(CC) $(CFLAGS) -Q --help=params 2>/dev/null \
+	    | awk '/max-inline-insns-auto=/ { print $$2; exit }'`; \
+	case "$$v" in \
+	  ''|*[!0-9]*) \
+	    echo "check-inline: $(CC) does not report --param values - skipped" ;; \
+	  *) if [ "$$v" -lt $(INLINE_AUTO_MIN) ]; then \
+	       echo "check-inline: FAIL - max-inline-insns-auto=$$v, want >= $(INLINE_AUTO_MIN)"; \
+	       echo "  This build has lost its inline budget: CFLAGS no longer"; \
+	       echo "  carries -finline-limit=3000 or an equivalent --param."; \
+	       echo "  That is 0.2-0.5% of score on a Pi 5 and nothing else in"; \
+	       echo "  the tree will tell you - see backend/neon-dp/CLIMB.md,"; \
+	       echo "  'What -finline-limit=3000 actually is'."; \
+	       exit 1; \
+	     else echo "check-inline: max-inline-insns-auto=$$v ok"; fi ;; \
+	esac
 
 # The half that needs Python and model files: the tokenizer, the chat
 # templates and the stop tokens, each against the checkpoint they came from.
@@ -289,4 +344,4 @@ clean:
 	      tests/isabench tests/resident
 
 -include $(wildcard core/*.d arch/*.d backend/*/*.d)
-.PHONY: clean check check-c check-snap check-json check-python check-native remote
+.PHONY: clean check check-c check-inline check-snap check-json check-python check-native remote
