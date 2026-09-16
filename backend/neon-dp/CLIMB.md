@@ -2912,3 +2912,219 @@ Decode read 1.2% slower on the new file and — worse — it read slower in
 With the control subtracted there is nothing to see, which is the expected
 answer: same weights, same kernels, same number of operations, and the band is
 built once into a table at context creation rather than per token.
+
+---
+
+# Is q4_k really slower? The rejected table had q6_k's bytes in it — 2026-09-16
+
+Board: pi5c, Raspberry Pi 5, 4 GB, all-metal case, `performance` governor,
+`throttled=0x0` and `scaling_cur_freq` 2400000 at every reading, 45.0 C idle
+and 52.1 C at the end of the longest batch, `/proc/loadavg` below 0.8
+throughout. No swap configured on this board, so hazard 9 does not apply.
+`tests/membw` read **13.84 / 13.33 / 12.83 / 12.41 GB/s** at one to four
+threads at the start, the middle and the end of the session — this board's
+signature to 0.2% — and `tests/resident` put `k2-0.9b-q41.pnf` at 100.00%
+before the one window that used a real file.
+
+README's *Could narrower weights be faster?* rejects a `q4_k` weight type on a
+build that measured 15% slower, and explains it with a crossover table. This
+section re-opens it, and the first thing it does is check the table.
+
+## The cell is wrong, and it is the one the whole argument rests on
+
+    | q4_k | 26.25 bytes / 32 weights | 1.91 ns memory |
+
+A Q4_K super-block is **144 bytes per 256 weights** — `ggml_half d`,
+`ggml_half dmin`, `uint8_t scales[12]`, `uint8_t qs[128]` — which is **18.00**
+bytes per 32 and 4.5 bits a weight, exactly what the row above it in the same
+README says. 26.25 is 210/256·32, which is **q6_k**'s figure; the q4_k row
+carries it. The tree has had the right number in
+`tools/pinfer_tools/quant.py` since the repack was written:
+
+    GGML_Q4_1: (32, 20), GGML_Q4_K: (256, 144), GGML_Q6_K: (256, 210)
+
+So the memory term is **1.35 ns** per 32 weights at this board's two-reader
+13.33 GB/s, not 1.91, and q4_k reads **10% fewer** bytes than q4_1 rather
+than 31% more. Everything the old paragraph concludes follows from having
+scored it as the wider format.
+
+## The kernel, and a probe that does not need the file format
+
+`tests/q4kbench` is committed with this section. It synthesises q4_k
+super-blocks in ggml's own layout, repacks each one into the q4_1 row the
+converter would have produced — same integers, `D = d*sc`, `M = -dmin*m` — and
+runs both kernels over **the same weights**, with `mm_worker`'s row split, so
+the only difference between two timings is the bytes and the instructions.
+No `.pnf` has to carry q4_k to learn what it costs. `verify` checks both
+against a float reference: q4_k lands at 1.6e-7 relative and the q4_1 repack
+at 4.3e-5, which is the fp16 rounding of the effective scale — the quality
+this format loses, visible in miniature.
+
+144 = 16·9, so an array of Q4_K blocks is 16-byte aligned block by block and
+every block's quant run starts on a 16-byte boundary. **Nothing needs
+repacking**; the converter can copy the tensor. That is not true of any
+unpacked-scale variant: a 20-byte header pads to 32 and the block becomes 160
+bytes, which is q4_1 again.
+
+The body is the q4_1 body with twice the group. ggml packs byte *k* of group
+*j* as index *k* of sub-blocks 2*j* (low nibble) and 2*j*+1 (high), both in
+true k order — so q4_k wants the **plain** activation order, not the
+`[even][odd]` one `pn_k_act_deinterleave` produces for q4_1. Eight quant
+loads, eight `AND`, eight `USHR`, sixteen `SDOT` into eight accumulators.
+
+The epilogue is the whole difference between the formats, and it is the thing
+the old paragraph rejected q4_k for. All sixteen 6-bit fields come out of the
+16-byte header in **seven instructions**:
+
+    ta = TBL(hdr, [4 5 6 7 | 12 13 14 15 | 8 9 10 11 | 12 13 14 15])
+    ta = USHL(ta, [0 x12 | -4 x4])              high nibble of scales[8..11]
+    ta = AND (ta, [3F x4 | 0F x4 | 3F x4 | 0F x4])
+    tb = TBL(hdr, [-- x4 | 4 5 6 7 | -- x4 | 8 9 10 11])   out of range -> 0
+    tb = SHL(USHR(tb, 6), 4)                    the two high bits, moved up
+    t  = ta | tb            lanes 0..7 scales, lanes 8..15 mins
+
+## What it costs to issue, measured
+
+`tests/q4kbench l1`, cols 2048, one core, an L1-resident row, so there is no
+memory system in it at all. ns per thousand weights, best of five, run twice,
+2.4 GHz:
+
+| kernel | ns/kw | cycles / 256 weights | |
+|---|---|---|---|
+| q4_1, the engine's own `pn_k_gemm_i8` | **66.0 / 66.1** | 40.6 | |
+| q4_k | **87.0 / 87.0** | 53.5 | **+31.7%** |
+| q4_k, the six-bit unpack deleted | **62.1 / 62.2** | 38.2 | **−5.9%** |
+| q4_1, loads only | 47.0 / 46.9 | 28.9 | |
+| q4_k, loads only | 42.2 / 42.2 | 26.0 | |
+
+**The six-bit unpack costs 24.9 ns/kw — 15.3 cycles per super-block, 29% of
+the whole kernel** — and everything else about q4_k is 6% *cheaper* to issue
+than q4_1, because q4_1 pays eight fp16 scale/min pairs per 256 weights (eight
+`FCVTL` and eight 64-bit loads) where q4_k pays two.
+
+15.3 cycles is more than seven instructions, and the section above this one
+says why: the seven-instruction TBL sequence is followed by six widening ops
+and **four `UCVTF`**, and `isabench` measured a convert at 2.001 cyc/ins
+holding a pipe — four SDOT slots each. The four converts are 16 of the ~37
+slots. If this ever needs to be cheaper there are two known moves, neither
+implemented: the bias trick `isabench` already prices (`ORR` into the mantissa
+of 1.5·2^23 and one `FSUB`, 8 slots for 16), and putting the scales in the
+file as bytes, which costs 4 bytes a super-block and saves the seven TBL ops.
+
+## Against q4_1 at 2 and 4 readers, which is the question
+
+819.2 M weights, 512.0 MB of q4_1 against 460.8 MB of q4_k, `mm_worker`'s row
+split, best of five, **run twice** — both passes below, cols 2048 (row 1280 B):
+
+| readers | q4_1 | q4_k | q4_k, unpack deleted | q4_k vs q4_1 |
+|---|---|---|---|---|
+| 1 | 62.08 / 62.05 | 81.85 / 82.43 | 56.50 / 56.46 | **+32%** |
+| **2** | **48.72 / 48.86** | **43.16 / 43.04** | 43.20 / 43.61 | **−11.4% / −11.9%** |
+| 3 | 51.80 / 51.81 | 46.26 / 46.22 | 45.88 / 46.02 | −10.7% |
+| 4 | 55.03 / 52.48 | 49.01 / 49.70 | 49.40 / 49.35 | −11.0% / −5.3% |
+
+and at cols 8192 (row 5120 B), 2 readers: q4_1 52.02, q4_k 42.76, **−17.8%**.
+In GB/s at two readers q4_k reaches **13.03-13.15** against `membw`'s 13.33,
+and q4_1 **12.79-12.91**.
+
+**The reader count does not open anything, because the premise is false.**
+The idea this section was sent to test was that q4_k might be arithmetic
+bound at two readers and memory bound at four, and that doubling the
+arithmetic for a 6% bandwidth loss would be the trade it wants. It is not
+arithmetic bound at two readers: deleting its entire unpack moves it by
+nothing at two, three or four readers, and four readers is 14% *slower* than
+two for both formats, exactly as `pn_k_gemv_threads` already says. q4_k is
+arithmetic bound only at one reader, and one reader is not a count this engine
+uses. **`pn_k_gemv_threads` = n/2 stands for q4_k as it does for q4_1.**
+
+What does decide it is the bytes, and at two readers the win is the byte ratio
+160/144 = 11.1% almost exactly. That is the number to plan on.
+
+## A correction to this file: `rowbw`'s "the layout is free" is not general
+
+Building the probe turned up something that is not about q4_k at all. The
+first cols the probe used was 4096, and q4_1 read **9.2 GB/s** there against
+12.8 at every other width — a 28% hole. It is not the probe:
+`tests/rowbw` reproduces it on the real `k2-0.9b-q41.pnf`, two readers, three
+reps each, and shows it is the *kernel's* interleaved order and not the bytes:
+
+| cols | row bytes | linear | grouped (`dot_q4_i8`'s order) |
+|---|---|---|---|
+| 1536 | 960 | 13.35 | 13.38 |
+| 2048 | 1280 | 13.35 | 13.33 |
+| 3072 | 1920 | 13.38 | 13.38 |
+| **4096** | **2560** | 13.33 | **11.79** |
+| **5120** | **3200** | 13.36 | **12.79** |
+| 6144 | 3840 | 13.33 | 13.24 |
+| 8192 | 5120 | 13.30 | 13.28 |
+| 10240 | 6400 | 13.29 | 13.39 |
+
+The second-pass section above concluded "identical, and both at the two-thread
+membw plateau — repacking the format to interleave the scales with the quants
+would buy nothing". It measured cols 2560 and 10240. **Both are outside the
+hole**, and the conclusion is true there and false at 4096 and 5120. This
+model's down projection is cols 5120 — 137.6 MB, 21% of its decode matmul,
+reading 4.3% slow — and cols 4096 is the `wo` width of every 4096-hidden
+model in the fleet's future. That is worth about 0.9% of this model's decode
+matmul and more elsewhere, and it is a separate climb. Note that q4_k does
+not have it: one Q4_K block is one contiguous 144-byte run, so there is only
+ever one stream.
+
+The narrow lesson for anyone using this file: **do not baseline q4_1 at cols
+4096 or 5120.** Every comparison above is at 2048 and 8192 for that reason.
+
+## What the prize is, and what it would cost
+
+`k2-0.9b-q41.pnf`, decode-step matmul bytes, from `pinfer info -v`:
+
+| | bytes | |
+|---|---|---|
+| q4_1 (wq, wk, wv, wo, w1, w2, w3) | 550.5 MB | 84% |
+| q8_0 (lm_head) | 104.9 MB | 16% |
+| total | **655.4 MB** | |
+
+At 4.5 bits those 550.5 MB become 495.5 MB and the total 600.3 MB, **−8.4% of
+a decode step's read**. Decode is ~91% matmul, so about **−7.6% of a decode
+token** — and the file ships 53 MB smaller. Beside that, the paired-perplexity
+run this session was given: Q4_K_M repacked is +2.24% over f32 where q4_1 from
+bf16 is +12.15%, so **q4_1's fp16 scales are throwing away 9.69% of this
+model's quality (t 6.62)** and a native q4_k build keeps it. That model is
+unusually quantisation-sensitive — the same test puts Qwen3.5-0.8B at +6.52% —
+so do not carry 9.69% to the fleet.
+
+## Hypotheses tried
+
+| | | |
+|---|---|---|
+| h1 | q4_k's 26.25 bytes/32 is right | **refuted** — 144/256 = 18.00; 26.25 is q6_k |
+| h2 | the six-bit unpack is what sinks q4_k | **refuted at 2+ readers** — deleting it moves nothing; it costs 29% of issue and the kernel still has issue headroom |
+| h3 | q4_k is arithmetic bound at 2 readers and wants 4 | **refuted** — memory bound at 2; 4 readers is 14% slower for both formats |
+| h4 | q4_1's three-stream row is free (this file, earlier) | **refuted at two widths** — 11.6% at cols 4096, 4.3% at cols 5120, on the real file |
+| h5 | q4_k wins by the byte ratio at the shipping reader count | **held** — 11.4/11.9% measured against 11.1% predicted |
+
+## What this does not show
+
+The probe is a probe. It runs the engine's own `pn_k_gemm_i8` as the q4_1
+baseline and reproduces `gemvbench` on the real file at the plateau widths
+(12.79-12.91 GB/s here against `gemvbench`'s 12.55 over `k2-0.9b-q41.pnf`),
+which is the strongest cross-check available without the format work — but
+**no q4_k weight has been through the engine**. The end-to-end number is a
+prediction from the byte ledger, not a measurement, and the rule three
+sections up applies: take the size of a win from the engine's own clock.
+
+Nothing in the tree changed except `tests/q4kbench`, the Makefile rule for it
+and the README section it refutes. `tests/kcheck` passes.
+
+## Recommendation
+
+**The rejection does not stand.** Do the format work: `PN_Q4_K` in
+`core/pnf.h` (144-byte super-blocks, copied whole, `pn_row_bytes` =
+cols/256·144), a converter path that copies Q4_K tensors instead of repacking
+them, `pn_k_act_deinterleave` returning 0 for it, the dot in all four
+backends — `tests/q4kbench`'s is the neon-dp one and it is correct against a
+float reference — and a `kcheck` case. Then re-measure decode on the engine's
+own clock and re-run the paired perplexity. The predicted prize is a file 53 MB
+smaller, a decode token ~7.6% faster and 9.7% of K2-Horizon's quality that
+repacking currently throws away; the honest floor, if the end-to-end
+disagrees with the ledger, is the quality and the size, which do not depend on
+the kernel at all.

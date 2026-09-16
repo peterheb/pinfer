@@ -596,11 +596,11 @@ Q4_0 is `d·(q−8)` and q4_1 is `q·D + M`, so `D = d`, `M = −8d`, and the re
 is exact rather than close. `models/lfm2.5-350m.pnf` is the authors' QAD
 weights, bit for bit, in this engine's row layout.
 
-### Could narrower weights be faster?
+### Could narrower weights be faster? — reopened, and the old table was wrong
 
 They read fewer bytes, so it looks obvious. It was built and measured on this
-board, and both candidates came out **15% slower** — `pinfer-tools decodefit
---1b` prints the fit and both counterexamples:
+board once and both candidates came out **15% slower** — `pinfer-tools
+decodefit --1b` still prints that fit and both counterexamples:
 
 | | bits/weight | MB read/token | predicted | measured | |
 |---|---|---|---|---|---|
@@ -608,27 +608,49 @@ board, and both candidates came out **15% slower** — `pinfer-tools decodefit
 | Q4_K kept at its own 4.5 bits | 4.5 | 640.4 | 18.1 | **14.6** | −15.6% |
 | Q6_K kept at its own 6.5625 bits | 6.5625 | 607.7 | 18.9 | **14.8** | −14.5% |
 
-Neither cost any quality — paired perplexity put both within noise of the
-shipped build — so this is purely about the kernel. Taking the 13.7 GB/s that
-board measured as the wall and fitting the sustainable instruction rate from
-q4_1, which sits exactly on the crossover:
+**The model that explained it had q6_k's byte count in q4_k's row.** A Q4_K
+super-block is 144 bytes per 256 weights — `tools/pinfer_tools/quant.py` has
+had `GGML_Q4_K: (256, 144)` all along — which is **18.00** bytes per 32, not
+26.25. 26.25 is 210/256·32, which is q6_k. So the memory term was 45% too
+large and q4_k was being scored as if it read *more* than q4_1 when it reads
+**10% less**. Rebuilt with the right figure and with the issue cost measured
+rather than fitted (`tests/q4kbench`, one core, an L1-resident row; the
+memory column is bytes over this board's two-thread `membw` of 13.33 GB/s):
 
-| type | bytes / 32 weights | instructions / 32 weights | memory | arithmetic |
-|---|---|---|---|---|
-| q8_0 | 34.00 | 4 | 2.48 ns | 0.60 ns |
-| q4_1 | 20.00 | 9.8 | 1.46 ns | 1.46 ns |
-| q4_k | 26.25 | 21 | 1.91 ns | 3.12 ns |
-| q6_k | 26.25 | 26 | 1.91 ns | 3.86 ns |
+| type | bytes / 32 weights | memory, per reader | measured issue, one core |
+|---|---|---|---|
+| q8_0 | 34.00 | 2.55 ns | not measured |
+| q4_1 | 20.00 | 1.50 ns | **2.11 ns** |
+| q4_k | 18.00 | 1.35 ns | **2.78 ns** (2.00 without the six-bit unpack) |
+| q6_k | 26.25 | 1.97 ns | not measured |
 
-**The arithmetic budget shrinks with the bytes.** Removing a byte per weight
-also removes the time to do about a third of an instruction with it, and no
-4-bit-or-narrower format unpacks itself that cheaply: q4_k's six-bit scales
-have to be mask-and-shifted out of twelve packed bytes, q6_k's high bits walked
-up with a per-lane variable shift. q4_1 is not merely reasonable, it is
-balanced on the crossover, which is why everything under it comes out behind —
-hence `.pnf`'s two quantized types and no more. Every other board here has
-*less* compute per byte, not more, so this does not reopen without a board
-whose `membw` is above about 10 GB/s and a fresh table.
+Decode runs two readers, so each core's issue budget is *twice* the memory
+term: 3.00 ns for q4_1 and 2.70 ns for q4_k. q4_1 has 30% of issue headroom
+there; q4_k lands on the crossover, which is where q4_1 was claimed to be.
+And on the crossover the bytes decide. Measured over 819 M weights with
+`mm_worker`'s row split, best of five, twice:
+
+| readers | q4_1 | q4_k | q4_k, unpack deleted |
+|---|---|---|---|
+| 1 | 62.1 | 82.1 | 56.5 |
+| **2** | **48.8** | **43.1** | 43.4 |
+| 3 | 51.8 | 46.2 | 46.0 |
+| 4 | 53.8 | 49.4 | 49.4 |
+
+**q4_k is nearly 12% faster than q4_1 at the two readers decode already uses**, and
+17.8% faster on the widest rows; deleting its arithmetic entirely changes
+nothing at two readers or above, so the six-bit unpack — the thing the old
+paragraph rejected it for — is not on the critical path. It is only arithmetic
+bound at one reader, which is not a count this engine uses.
+
+So this is reopened, and `.pnf` has two quantized types because nobody has
+done the format work yet, not because a third loses. On K2-Horizon-0.9B a
+q4_k build would read 8.4% fewer bytes a decode token, ship 53 MB smaller,
+and — this is the larger half — keep the 9.7% of perplexity that repacking
+Q4_K into q4_1's fp16 scales currently throws away. What it needs is
+`PN_Q4_K` in `core/pnf.h`, a converter that copies Q4_K blocks whole, the
+kernel in all four backends and a `kcheck` case.
+`backend/neon-dp/CLIMB.md` has the measurement and the kernel.
 
 The lever that does work is the output projection: 213.1 MB of MiniCPM5-1B's
 677.3, **31% of a decode step**, and unlike the embedding beside it every row is
