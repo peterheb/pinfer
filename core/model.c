@@ -106,15 +106,64 @@ pn_tensor pn_bind_layer(pn_model *m, uint32_t l, const char *suffix) {
     return pn_bind(m, nm);
 }
 
-/* RoPE tables are per (theta, dim) pair, not per layer: an architecture with
- * a different base for its sliding and full layers wants two tables, and one
- * with a uniform base wants one however many layers it has. */
+/* RoPE tables are per spec, not per layer: an architecture with a different
+ * base for its sliding and full layers wants two tables, and one with a
+ * uniform base wants one however many layers it has.
+ *
+ * The scaling half of the spec is read from the model's params rather than
+ * passed in, because a checkpoint states it once for the whole model. That
+ * does mean an architecture with two thetas gets the same scaling on both;
+ * no checkpoint in the family this engine reads does otherwise, and the
+ * converter refuses a per-layer-type `rope_parameters` that carries one, so
+ * the case cannot arrive silently.
+ *
+ * Every param below is optional and absent means "no scaling", which is what
+ * every file written before they existed says, and what makes the table it
+ * builds identical to the bit. */
+static void rope_scaling(const pn_model *m, pn_rope_spec *s) {
+    s->kind = pn_param_u32_or(m, "rope_scale", PN_ROPE_NONE);
+    if (s->kind == PN_ROPE_NONE) return;
+    s->factor      = pn_param_f32_or(m, "rope_factor", 1.0f);
+    s->low_freq    = pn_param_f32_or(m, "rope_low_freq", 0.0f);
+    s->high_freq   = pn_param_f32_or(m, "rope_high_freq", 0.0f);
+    s->beta_fast   = pn_param_f32_or(m, "rope_beta_fast", 0.0f);
+    s->beta_slow   = pn_param_f32_or(m, "rope_beta_slow", 0.0f);
+    s->attn_factor = pn_param_f32_or(m, "rope_attn_factor", 1.0f);
+    s->orig_ctx    = pn_param_u32_or(m, "rope_orig_ctx", 0);
+    s->truncate    = pn_param_u32_or(m, "rope_truncate", 1);
+    if (s->kind > PN_ROPE_YARN)
+        pn_die("rope_scale=%u is not a scaling this build knows", s->kind);
+    if (s->factor <= 0.0f)
+        pn_die("rope_factor=%g must be positive", (double)s->factor);
+    if (s->kind == PN_ROPE_LLAMA3 && !(s->high_freq > s->low_freq))
+        pn_die("rope_high_freq=%g must exceed rope_low_freq=%g",
+               (double)s->high_freq, (double)s->low_freq);
+    if (s->kind != PN_ROPE_LINEAR && s->orig_ctx == 0)
+        pn_die("rope_orig_ctx is 0; %s measures its band against it",
+               s->kind == PN_ROPE_YARN ? "yarn" : "llama3");
+}
+
+static int same_rope(const pn_rope_spec *a, const pn_rope_spec *b) {
+    return a->theta == b->theta && a->dim == b->dim && a->kind == b->kind
+        && a->factor == b->factor && a->low_freq == b->low_freq
+        && a->high_freq == b->high_freq && a->beta_fast == b->beta_fast
+        && a->beta_slow == b->beta_slow && a->attn_factor == b->attn_factor
+        && a->orig_ctx == b->orig_ctx && a->truncate == b->truncate;
+}
+
 uint32_t pn_add_rope(pn_model *m, float theta, uint32_t dim) {
+    pn_rope_spec s;
+    memset(&s, 0, sizeof s);
+    s.theta = theta;
+    s.dim   = dim;
+    s.factor = 1.0f;
+    s.attn_factor = 1.0f;
+    s.truncate = 1;
+    rope_scaling(m, &s);
     for (uint32_t i = 0; i < m->n_rope; i++)
-        if (m->rope[i].theta == theta && m->rope[i].dim == dim) return i;
+        if (same_rope(&m->rope[i], &s)) return i;
     if (m->n_rope == PN_MAX_ROPE) pn_die("too many rope tables");
-    m->rope[m->n_rope].theta = theta;
-    m->rope[m->n_rope].dim   = dim;
+    m->rope[m->n_rope] = s;
     return m->n_rope++;
 }
 

@@ -105,6 +105,12 @@ def main(argv=None):
                    help="llama, spark, lfm2 or qwen35 (default: the .pnf's arch)")
     r.add_argument("--hf-dir", default=None, help="run from the bf16 checkpoint instead "
                    "of the .pnf's quantized weights")
+    r.add_argument("--hf-config", default=None, metavar="DIR",
+                   help="take the RoPE band from this checkpoint's config.json "
+                        "rather than from the .pnf, and fail if the two "
+                        "disagree. Without it the reference rotates with what "
+                        "the converter wrote, which cannot catch a converter "
+                        "that read the config wrong")
     r.add_argument("--save-logits", default=None, help="write the final logits as .npy")
     r.add_argument("--all", dest="all_logits", action="store_true",
                    help="--save-logits writes every position, not just the last")
@@ -256,7 +262,8 @@ def main(argv=None):
         if arch not in (None, "llama"):
             raise SystemExit("ref: no reference forward for arch %r yet" % arch)
         return ref_llama.run(a.model, a.ids, a.top, a.arch, a.hf_dir, a.save_logits,
-                             a.steer, a.steer_scale, a.lora, a.hidden, a.all_logits)
+                             a.steer, a.steer_scale, a.lora, a.hidden, a.all_logits,
+                             a.hf_config)
     if a.cmd == "steer":
         from . import steer
         return steer.run(a.model, a.output, a.pairs, a.from_npy, a.layer, a.layers,

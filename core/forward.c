@@ -54,23 +54,105 @@ void pn_rmsnorm_row(float *out, const float *x, const float *w,
     }
 }
 
-/* ------------------------------------------------------------ context -- */
+/* --------------------------------------------------------------- RoPE -- */
+
+/* One inverse frequency, after whatever the checkpoint does to the band.
+ *
+ * The unscaled form, 1/theta^(2i/dim), gives dimension i a wavelength of
+ * 2*pi/freq positions. The low-i dimensions turn fast and are seen many
+ * times over during training; the high-i ones turn so slowly that across the
+ * whole pretraining window they never complete a turn, so a position past
+ * that window puts them somewhere the model has never seen. All three
+ * scalings below are the same idea - divide the slow end by `factor` so it
+ * stretches instead of extrapolating, leave the fast end alone, and join the
+ * two smoothly. They differ only in where the join is and how it is
+ * measured.
+ *
+ * `factor` divides the *low* frequencies, so this is not a long-context-only
+ * correction. On Llama-3.2, llama3 scaling moves 17 of 32 frequencies, one
+ * of them by 96.9%, and cos(p*freq) differs from the unscaled table by 0.023
+ * at position 128 and 1.607 at position 2048. A file converted as though the
+ * band were plain is wrong from the first sentence and still fluent, which
+ * is why the converter refuses a type it cannot build rather than assuming
+ * `default`. */
+double pn_rope_freq(const pn_rope_spec *s, uint32_t i) {
+    const double two_pi = 6.283185307179586476925286766559;
+    double dim = (double)s->dim;
+    double f = 1.0 / pow((double)s->theta, (double)(2 * i) / dim);
+    if (s->kind == PN_ROPE_NONE) return f;
+    if (s->kind == PN_ROPE_LINEAR) return f / (double)s->factor;
+
+    double factor = (double)s->factor, orig = (double)s->orig_ctx;
+    if (s->kind == PN_ROPE_LLAMA3) {
+        /* Llama 3.1/3.2. The join is measured in wavelengths: shorter than
+         * orig/high_freq is left alone, longer than orig/low_freq is divided
+         * outright, and between them the two are mixed linearly in the
+         * number of turns the frequency makes across the window. Written
+         * with the comparisons this way round - `> low` first, then "not
+         * shorter than high" - so that a wavelength landing exactly on
+         * either end takes the same branch transformers takes. */
+        double lo = (double)s->low_freq, hi = (double)s->high_freq;
+        double wavelen = two_pi / f;
+        if (wavelen > orig / lo) return f / factor;
+        if (wavelen < orig / hi) return f;
+        double smooth = (orig / wavelen - lo) / (hi - lo);
+        return (1.0 - smooth) * (f / factor) + smooth * f;
+    }
+
+    /* YaRN (arXiv:2309.00071). Same split, but the join is measured in
+     * *rotations*: beta_fast turns across the pretraining window is where
+     * extrapolating is still safe and beta_slow turns is where interpolating
+     * must have taken over, and the dimension indices those counts fall at
+     * come from inverting the wavelength formula. The ramp then runs over
+     * the index rather than over the wavelength.
+     *
+     * Two details come from the reference implementation rather than the
+     * paper and both change the answer: the range is clamped to [0, dim - 1]
+     * although there are only dim/2 frequencies, and `truncate` rounds the
+     * two ends outwards to whole indices before that clamp. */
+    double lg = 2.0 * log((double)s->theta);
+    double low  = dim * log(orig / ((double)s->beta_fast * two_pi)) / lg;
+    double high = dim * log(orig / ((double)s->beta_slow * two_pi)) / lg;
+    if (s->truncate) { low = floor(low); high = ceil(high); }
+    if (low < 0.0) low = 0.0;
+    if (high > dim - 1.0) high = dim - 1.0;
+    if (low == high) high += 0.001;                 /* no zero-width ramp */
+    double ramp = ((double)i - low) / (high - low);
+    if (ramp < 0.0) ramp = 0.0;
+    if (ramp > 1.0) ramp = 1.0;
+    /* ramp 0 at the fast end is pure extrapolation - the unscaled
+     * frequency; ramp 1 at the slow end is pure interpolation. */
+    return f / factor * ramp + f * (1.0 - ramp);
+}
 
 /* cos in the first half of a row, sin in the second, so one position is one
  * contiguous run of `dim` floats. Built in double: at position 8000 with
- * theta 5e6 the float rounding of p*freq is already visible in the logits. */
-static void build_rope(float *dst, uint32_t max_ctx, uint32_t dim, float theta) {
-    uint32_t half = dim / 2;
-    for (uint32_t p = 0; p < max_ctx; p++) {
-        float *row = dst + (size_t)p * dim;
+ * theta 5e6 the float rounding of p*freq is already visible in the logits.
+ *
+ * YaRN's attention_factor is folded into cos and sin here, which is where
+ * transformers puts it (`cos = emb.cos() * attention_scaling`). That scales
+ * the rotated q and the rotated k alike, so an attention logit carries its
+ * *square* - folding it into wq at convert time, the obvious alternative,
+ * would apply the square root of the intended correction. */
+void pn_build_rope(float *dst, uint32_t n, const pn_rope_spec *s) {
+    uint32_t half = s->dim / 2;
+    double freq[PN_MAX_HEAD_DIM / 2], a_scale = (double)s->attn_factor;
+    if (half > PN_MAX_HEAD_DIM / 2) pn_die("rope dim %u too wide", s->dim);
+    /* The band once, then the positions: yarn's ramp costs a log and two
+     * roundings per frequency, and the rows below want to be written in
+     * order because the table is tens of megabytes at a long context. */
+    for (uint32_t i = 0; i < half; i++) freq[i] = pn_rope_freq(s, i);
+    for (uint32_t p = 0; p < n; p++) {
+        float *row = dst + (size_t)p * s->dim;
         for (uint32_t i = 0; i < half; i++) {
-            double freq = 1.0 / pow((double)theta, (double)(2 * i) / (double)dim);
-            double a = (double)p * freq;
-            row[i]        = (float)cos(a);
-            row[i + half] = (float)sin(a);
+            double a = (double)p * freq[i];
+            row[i]        = (float)(cos(a) * a_scale);
+            row[i + half] = (float)(sin(a) * a_scale);
         }
     }
 }
+
+/* ------------------------------------------------------------ context -- */
 
 pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
     pn_ctx *c = pn_alloc(sizeof *c);
@@ -81,7 +163,7 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
 
     for (uint32_t i = 0; i < m->n_rope; i++) {
         c->rope_cs[i] = pn_alloc((size_t)max_ctx * m->rope[i].dim * sizeof(float));
-        build_rope(c->rope_cs[i], max_ctx, m->rope[i].dim, m->rope[i].theta);
+        pn_build_rope(c->rope_cs[i], max_ctx, &m->rope[i]);
     }
 
     for (uint32_t l = 0; l < m->n_layers; l++) {

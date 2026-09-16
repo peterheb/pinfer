@@ -30,7 +30,7 @@ import sys
 
 import numpy as np
 
-from . import granite, pnf, quant, tokblob
+from . import granite, pnf, quant, rope, tokblob
 
 ROW_CHUNK = 8192      # rows of a big matrix held in float64 at once
 
@@ -89,7 +89,8 @@ class PnfWeights:
         into the weights and the epsilon, which is exactly the claim this
         reference is here to check, so the file is read as plain llama."""
         c = geometry(pr)
-        c.update(theta=pr["rope_theta"], qk_norm=bool(pr.get("qk_norm", 0)),
+        c.update(theta=pr["rope_theta"], rope=rope.spec_from_params(pr),
+                 qk_norm=bool(pr.get("qk_norm", 0)),
                  nope=int(pr.get("nope_interval", 0)),
                  norm_groups=int(pr.get("norm_groups", 1)),
                  mu_e=1.0, attn_scale=1.0 / np.sqrt(float(c["head_dim"])),
@@ -149,6 +150,8 @@ class HfWeights:
                         head_dim=head_dim,
                         eps=cfg.get("rms_norm_eps", 1e-6),
                         theta=theta,
+                        # straight from config.json, never from the .pnf
+                        rope=rope.spec_from_config(cfg, path),
                         qk_norm=self.st.has("model.layers.0.self_attn.q_norm.weight"),
                         nope=nope_interval(cfg, cfg["num_hidden_layers"]),
                         norm_groups=int(cfg.get("layernorm_num_groups", 1) or 1),
@@ -246,11 +249,17 @@ def rmsnorm(x, w, eps, groups=1):
     return g.reshape(shape) * w
 
 
-def rope_table(n, head_dim, theta):
-    half = head_dim // 2
-    inv = 1.0 / (theta ** (np.arange(half, dtype=np.float64) * 2.0 / head_dim))
-    ang = np.arange(n, dtype=np.float64)[:, None] * inv[None, :]
-    return np.cos(ang), np.sin(ang)
+def rope_table(n, head_dim, theta, spec=None):
+    """cos and sin for positions [0, n).
+
+    `spec` is what `rope.spec_from_config` read out of the *checkpoint*. That
+    is the point of this argument: an unscaled band is the only thing this
+    function used to be able to build, so a `llama3` checkpoint converted as
+    though it were plain agreed with the reference perfectly - both of them
+    were wrong in the same way, and there was nothing in the tree that could
+    have said so. `spec=None` is the unscaled band and computes the identical
+    float64 array it always did."""
+    return rope.cos_sin(spec or rope.spec_from_config({}), theta, head_dim, n)
 
 
 def apply_rope(x, cos, sin):
@@ -287,7 +296,7 @@ def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True):
     # else, which is the plain llama block.
     mu_e, mu_r = c.get("mu_e", 1.0), c.get("mu_r", 1.0)
     x = W.embed(ids) * mu_e
-    cos, sin = rope_table(T, hd, c["theta"])
+    cos, sin = rope_table(T, hd, c["theta"], c.get("rope"))
     scale = c.get("attn_scale", 1.0 / np.sqrt(float(hd)))
     nope = int(c.get("nope", 0))
     # how many groups a hidden-width norm splits into; 1 everywhere but
@@ -367,8 +376,44 @@ def load_adapters(model, steer_path=None, steer_scale=1.0, lora_path=None, pnf_f
     return steer, lora
 
 
+def rope_from_checkpoint(hf_dir, cfg, verbose=True):
+    """The RoPE band this checkpoint asks for, checked against what the .pnf
+    claims, and returned so the forward below rotates with it.
+
+    This is what makes the reference able to fail. Read the band out of the
+    .pnf and the reference is checking the engine against the converter's
+    arithmetic, which is how `models/llama-3.2-*.pnf` carried an unscaled
+    `llama3` table past every check in the tree: the file said theta 500000
+    and no scaling, the reference built theta 500000 and no scaling, and the
+    two agreed to the last bit while both were wrong. Read it out of
+    `config.json` instead and a converter that dropped the scaling, an engine
+    that ignored it, and a .pnf written before either was fixed all fail
+    here."""
+    path = hf_dir if os.path.isfile(hf_dir) else os.path.join(hf_dir, "config.json")
+    hf = json.load(open(path))
+    want = rope.spec_from_config(hf, path)
+    theta = rope.theta_of(hf)
+    if abs(theta - float(cfg["theta"])) > 1e-6 * max(1.0, abs(theta)):
+        raise SystemExit("ref: %s says rope_theta %g, the file says %g"
+                         % (path, theta, cfg["theta"]))
+    have = cfg.get("rope") or rope.spec_from_config({})
+    if not rope.same(have, want):
+        raise SystemExit(
+            "ref: the file's RoPE band is not the checkpoint's.\n"
+            "  %s: %s\n  the file:    %s\n"
+            "Every component of every rotation differs, at every position. "
+            "Re-convert."
+            % (os.path.basename(os.path.dirname(os.path.abspath(path))) or path,
+               rope.describe(want, theta), rope.describe(have, theta)))
+    if verbose:
+        sys.stderr.write("ref: rope from %s: %s\n"
+                         % (path, rope.describe(want, theta)))
+    return want
+
+
 def run(model, ids_s, top, arch=None, hf_dir=None, save_logits=None,
-        steer=None, steer_scale=1.0, lora=None, save_hidden=None, all_logits=False):
+        steer=None, steer_scale=1.0, lora=None, save_hidden=None,
+        all_logits=False, hf_config=None):
     ids = [int(t) for t in ids_s.split(",") if t.strip() != ""]
     if hf_dir or os.path.isdir(model):
         W = HfWeights(hf_dir or model)
@@ -382,6 +427,17 @@ def run(model, ids_s, top, arch=None, hf_dir=None, save_logits=None,
             raise SystemExit("%s is arch %r, not %r" % (model, W.p.arch, arch))
         if W.p.arch != "llama":
             raise SystemExit("ref: arch %r has no reference yet (llama only)" % W.p.arch)
+    if hf_config:
+        W.cfg["rope"] = rope_from_checkpoint(hf_config, W.cfg)
+    elif W.cfg.get("rope", {}).get("kind"):
+        # Not fatal, but say it: without --hf-config the band comes from the
+        # file being checked, so this run cannot catch a converter that read
+        # the checkpoint's rope_scaling wrong - only an engine that built the
+        # band wrong.
+        sys.stderr.write(
+            "ref: rope from the .pnf (%s). Pass --hf-config <checkpoint> to "
+            "take it from config.json instead.\n"
+            % rope.describe(W.cfg["rope"], W.cfg["theta"]))
     sv, lv = load_adapters(model, steer, steer_scale, lora, base)
     out = forward(W, ids, hidden_states=save_hidden is not None, steer=sv, lora=lv)
     if save_hidden is not None:

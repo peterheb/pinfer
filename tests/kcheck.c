@@ -729,6 +729,267 @@ static void check_rmsnorm_ungrouped(uint32_t n) {
     free(x); free(w); free(out); free(ref);
 }
 
+/* --------------------------------------------------------------- rope --- */
+
+/* The frequency band, from the definition, in double, written a second time
+ * and deliberately not the same way core/forward.c writes it.
+ *
+ * llama3 is expressed here in *turns across the pretraining window* rather
+ * than in wavelengths - turns = orig / wavelen = orig * freq / 2pi - which is
+ * the same three regions reached by different algebra, so a sign or a swapped
+ * bound in either copy shows up as a disagreement rather than as two files
+ * agreeing on the same mistake. yarn's correction range is written as a
+ * logarithm in base theta for the same reason.
+ *
+ * `default` is the one case held to the last bit: it is what every model in
+ * the tree but Llama-3.2 and K2-Horizon-0.9B uses, and the claim being made
+ * is that adding the scalings moved nothing for them. */
+static double ref_rope_freq(const pn_rope_spec *s, uint32_t i) {
+    const double two_pi = 6.283185307179586476925286766559;
+    double dim = (double)s->dim, half = dim / 2.0;
+    double f = 1.0 / pow((double)s->theta, (double)(2 * i) / dim);
+    double factor = (double)s->factor, orig = (double)s->orig_ctx;
+
+    switch (s->kind) {
+    case PN_ROPE_NONE:
+        return f;
+    case PN_ROPE_LINEAR:
+        return f / factor;
+    case PN_ROPE_LLAMA3: {
+        double lo = (double)s->low_freq, hi = (double)s->high_freq;
+        double turns = orig * f / two_pi;     /* rotations across the window */
+        if (turns < lo) return f / factor;    /* too slow to complete one */
+        if (turns > hi) return f;             /* many turns: already trained */
+        double t = (turns - lo) / (hi - lo);
+        return f * ((1.0 - t) / factor + t);
+    }
+    default: {
+        /* the index at which a frequency makes `rot` turns across the window */
+        double lt = log((double)s->theta);
+        double low  = half * log(orig / ((double)s->beta_fast * two_pi)) / lt;
+        double high = half * log(orig / ((double)s->beta_slow * two_pi)) / lt;
+        if (s->truncate) { low = floor(low); high = ceil(high); }
+        if (low < 0.0) low = 0.0;
+        if (high > dim - 1.0) high = dim - 1.0;
+        if (low == high) high += 0.001;
+        double t = ((double)i - low) / (high - low);
+        if (t < 0.0) t = 0.0;
+        if (t > 1.0) t = 1.0;
+        return f * (t / factor + (1.0 - t));
+    }
+    }
+}
+
+static const char *rope_kind_name(uint32_t k) {
+    switch (k) {
+    case PN_ROPE_NONE:   return "default";
+    case PN_ROPE_LINEAR: return "linear";
+    case PN_ROPE_LLAMA3: return "llama3";
+    default:             return "yarn";
+    }
+}
+
+/* One spec's table against that reference, plus the three things about it
+ * that are structural rather than numeric: how many frequencies each region
+ * holds, that cos and sin carry the attention factor and nothing else, and -
+ * for an unscaled band - that every float is the one the plain formula gives. */
+static void check_rope(const char *what, const pn_rope_spec *s, uint32_t n) {
+    uint32_t half = s->dim / 2;
+    float *tbl = pn_alloc((size_t)n * s->dim * sizeof(float));
+    int bad0 = g_bad;
+    double worst = 0, a = (double)s->attn_factor;
+    uint32_t kept = 0, scaled = 0, ramp = 0;
+
+    pn_build_rope(tbl, n, s);
+
+    for (uint32_t i = 0; i < half; i++) {
+        double want = ref_rope_freq(s, i);
+        double plain = 1.0 / pow((double)s->theta, (double)(2 * i) / (double)s->dim);
+        double rel = fabs(want - plain) / plain;
+        if (rel < 1e-12) kept++;
+        else if (fabs(want - plain / (double)s->factor) < 1e-12 * plain) scaled++;
+        else ramp++;
+
+        for (uint32_t p = 0; p < n; p++) {
+            const float *row = tbl + (size_t)p * s->dim;
+            double ang = (double)p * want;
+            double wc = cos(ang) * a, ws = sin(ang) * a;
+            if (s->kind == PN_ROPE_NONE) {
+                /* the unscaled band has to be the same bits it always was */
+                float ec = (float)cos((double)p * plain);
+                float es = (float)sin((double)p * plain);
+                if (memcmp(&row[i], &ec, sizeof ec) ||
+                    memcmp(&row[i + half], &es, sizeof es)) {
+                    if (++g_bad < bad0 + 5)
+                        printf("  FAIL %s: p=%u i=%u cos %.9g/%.9g sin %.9g/%.9g\n",
+                               what, p, i, (double)row[i], (double)ec,
+                               (double)row[i + half], (double)es);
+                }
+            }
+            double dc = fabs((double)row[i] - wc), ds = fabs((double)row[i + half] - ws);
+            if (dc > worst) worst = dc;
+            if (ds > worst) worst = ds;
+        }
+        /* cos^2 + sin^2 is the attention factor squared and nothing else:
+         * that multiplier is on the table, so it reaches the rotated q and
+         * the rotated k alike and an attention logit carries its square. */
+        for (uint32_t p = 0; p < n; p += 7) {
+            const float *row = tbl + (size_t)p * s->dim;
+            double r = (double)row[i] * row[i] + (double)row[i + half] * row[i + half];
+            if (fabs(r - a * a) > 1e-6 * a * a) {
+                printf("  FAIL %s: cos^2+sin^2 = %.9g, want %.9g at p=%u i=%u\n",
+                       what, r, a * a, p, i);
+                g_bad++;
+                break;
+            }
+        }
+    }
+    if (worst > 2e-6) {
+        printf("  FAIL %s: worst cos/sin error %.3g\n", what, worst);
+        g_bad++;
+    }
+    printf("rope %-30s %-7s dim %3u  %2u kept / %2u ramp / %2u scaled  "
+           "worst %.2g  %s\n", what, rope_kind_name(s->kind), s->dim,
+           kept, ramp, scaled, worst, g_bad == bad0 ? "ok" : "FAIL");
+    free(tbl);
+}
+
+static pn_rope_spec rope_spec(float theta, uint32_t dim) {
+    pn_rope_spec s;
+    memset(&s, 0, sizeof s);
+    s.theta = theta; s.dim = dim;
+    s.factor = 1.0f; s.attn_factor = 1.0f; s.truncate = 1;
+    return s;
+}
+
+/* The band boundaries, walked in fine steps.
+ *
+ * The cases above name geometries; this one exists because the mistakes that
+ * survive review in this kind of code are at the joins - a `<` that should be
+ * `<=`, a bound compared in the wrong units, a ramp that runs the other way -
+ * and those only show at the one setting that puts a boundary on a dimension
+ * index. So both scalings are swept across their boundary parameter finely
+ * enough that every index is crossed many times, and every frequency of every
+ * spec is held against the same reference. One line out, because 20,000 ok
+ * lines say nothing. */
+static void check_rope_sweep(void) {
+    int bad0 = g_bad;
+    uint32_t specs = 0, freqs = 0;
+    double worst = 0;
+
+    for (int d = 0; d < 2; d++) {
+        uint32_t dim = d ? 128 : 64;
+        for (int hi = 101; hi <= 6400; hi++) {
+            pn_rope_spec s = rope_spec(500000.0f, dim);
+            s.kind = PN_ROPE_LLAMA3; s.factor = 32.0f; s.orig_ctx = 8192;
+            s.low_freq = 1.0f; s.high_freq = (float)hi / 100.0f;
+            specs++;
+            for (uint32_t i = 0; i < dim / 2; i++, freqs++) {
+                double want = ref_rope_freq(&s, i);
+                double got = pn_rope_freq(&s, i);
+                double rel = fabs(got - want) / want;
+                if (rel > worst) worst = rel;
+                if (rel > 1e-9 && ++g_bad < bad0 + 6)
+                    printf("  FAIL llama3 sweep dim %u high %g i %u: "
+                           "%.17g vs %.17g\n", dim, (double)s.high_freq, i, got, want);
+            }
+        }
+        for (int t = 0; t < 2; t++)
+            for (int bs = 10; bs <= 6400; bs++) {
+                pn_rope_spec s = rope_spec(1000000.0f, dim);
+                s.kind = PN_ROPE_YARN; s.factor = 16.0f; s.orig_ctx = 8192;
+                s.beta_fast = 128.0f; s.beta_slow = (float)bs / 100.0f;
+                s.truncate = (uint32_t)t;
+                specs++;
+                for (uint32_t i = 0; i < dim / 2; i++, freqs++) {
+                    double want = ref_rope_freq(&s, i);
+                    double got = pn_rope_freq(&s, i);
+                    double rel = fabs(got - want) / want;
+                    if (rel > worst) worst = rel;
+                    if (rel > 1e-9 && ++g_bad < bad0 + 6)
+                        printf("  FAIL yarn sweep dim %u beta_slow %g t %d i %u: "
+                               "%.17g vs %.17g\n", dim, (double)s.beta_slow, t, i,
+                               got, want);
+                }
+            }
+    }
+    printf("rope boundary sweep               %u specs, %u frequencies, "
+           "worst rel %.2g  %s\n", specs, freqs, worst,
+           g_bad == bad0 ? "ok" : "FAIL");
+}
+
+static void check_rope_all(void) {
+    /* default: every model in the tree but two, and the case that has to
+     * build the bits it built before any of this existed */
+    pn_rope_spec s = rope_spec(10000.0f, 64);
+    check_rope("SmolLM2 / MiniCPM5", &s, 64);
+    s = rope_spec(500000.0f, 128);
+    check_rope("SmolLM3", &s, 64);
+    s = rope_spec(10000000.0f, 128);
+    check_rope("K2-Horizon-3.7B", &s, 64);
+
+    /* linear: one divide, no boundary to get wrong */
+    s = rope_spec(10000.0f, 64); s.kind = PN_ROPE_LINEAR; s.factor = 8.0f;
+    check_rope("linear factor 8", &s, 64);
+
+    /* llama3 as Llama-3.2 ships it, at both head widths in the family */
+    pn_rope_spec l3 = rope_spec(500000.0f, 64);
+    l3.kind = PN_ROPE_LLAMA3; l3.factor = 32.0f;
+    l3.low_freq = 1.0f; l3.high_freq = 4.0f; l3.orig_ctx = 8192;
+    check_rope("Llama-3.2-1B", &l3, 64);
+    l3.dim = 128;
+    check_rope("Llama-3.2-3B", &l3, 64);
+
+    /* the ramp, widened and narrowed. 1/32 puts most of the band inside it;
+     * 3.999/4 is narrow enough that one index either side of the boundary is
+     * a different region, which is where an off-by-one lives. */
+    l3.dim = 128; l3.low_freq = 1.0f; l3.high_freq = 32.0f;
+    check_rope("llama3 wide ramp 1/32", &l3, 64);
+    l3.low_freq = 3.999f; l3.high_freq = 4.0f;
+    check_rope("llama3 ramp one index wide", &l3, 64);
+    /* a band whose ends fall outside it altogether: every frequency kept,
+     * and every frequency scaled */
+    l3.low_freq = 1e-4f; l3.high_freq = 2e-4f;
+    check_rope("llama3 band above the top", &l3, 64);
+    l3.low_freq = 1e6f; l3.high_freq = 2e6f;
+    check_rope("llama3 band below the bottom", &l3, 64);
+    /* a factor of 1, which is the identity through the whole ramp */
+    l3.low_freq = 1.0f; l3.high_freq = 4.0f; l3.factor = 1.0f;
+    check_rope("llama3 factor 1", &l3, 64);
+
+    /* yarn as K2-Horizon-0.9B ships it, then the same band untruncated -
+     * the rounding of the two ends is the difference, and it moves the ramp */
+    pn_rope_spec y = rope_spec(1000000.0f, 64);
+    y.kind = PN_ROPE_YARN; y.factor = 16.0f;
+    y.beta_fast = 128.0f; y.beta_slow = 4.0f; y.orig_ctx = 8192;
+    y.attn_factor = 1.2772588722239782f; y.truncate = 1;
+    check_rope("K2-Horizon-0.9B", &y, 64);
+    y.truncate = 0;
+    check_rope("yarn untruncated", &y, 64);
+    y.truncate = 1;
+    /* the low end of the correction range pushed below zero, so the ramp
+     * starts at the very first frequency and none is left unscaled */
+    y.beta_fast = 2000.0f; y.beta_slow = 17.4f;
+    check_rope("yarn range clamped at 0", &y, 64);
+    /* and the high end pushed past the top. It clamps to dim - 1 and not to
+     * dim/2 - 1, although there are only dim/2 frequencies, so the ramp runs
+     * out over an index the band never reaches and *nothing* is fully
+     * interpolated. That asymmetry is in the reference implementation and
+     * not in the paper, and it is worth a case of its own because it is the
+     * kind of thing a careful reading would "fix". */
+    y.beta_fast = 1.0f; y.beta_slow = 2e-9f;
+    check_rope("yarn range clamped at dim-1", &y, 64);
+    /* the paper's defaults, at the wider head */
+    y.dim = 128; y.beta_fast = 32.0f; y.beta_slow = 1.0f; y.attn_factor = 1.0f;
+    check_rope("yarn beta 32/1", &y, 64);
+    /* and a range that collapses to a single index, which is the divide by
+     * zero the 0.001 nudge exists to stop */
+    y.dim = 64; y.beta_fast = 100.0f; y.beta_slow = 99.0f; y.truncate = 0;
+    check_rope("yarn zero-width range", &y, 64);
+
+    check_rope_sweep();
+}
+
 int main(int argc, char **argv) {
     const uint32_t widths[] = { 32, 64, 96, 128, 1536, 2048, 4096, 6144, 8192 };
     /* 2 and 8 bracket the small-T gemm a backend may switch to for a verify
@@ -811,6 +1072,7 @@ int main(int argc, char **argv) {
     check_delta(128, 128);   /* the Qwen3.5 geometry */
     check_delta(5, 12);      /* a tail past the 8-lane unroll */
     check_delta(3, 10);      /* and one past the 4-lane one */
+    check_rope_all();
     if (argc > 1) check_file(argv[1]);
 
     printf("%s: %d failures\n", g_bad ? "FAIL" : "ok", g_bad);

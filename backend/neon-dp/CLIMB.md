@@ -2867,3 +2867,48 @@ rather than assumed.
   **This is worth a section of its own** and it should start with `perf stat`
   on the two prefills and a disassembly diff of the panel block, not with a
   bench batch.
+
+---
+
+# An eleventh board hazard, found while checking a correctness change — 2026-09-16
+
+Board: pi5c, Raspberry Pi 5, 4 GB, NVMe, all-metal case, `performance`
+governor, `throttled=0x0` at every reading, 48.3 C idle and 64.2 C at the end
+of the batch. Caches dropped and swap cycled before each window (hazards 7 and
+9). Model: `models/llama-3.2-1b.pnf`, 892,392,064 bytes, and the file it
+replaces, which has the *same weights* and differs only in the RoPE band
+written into its params — so the arithmetic per token is identical and any
+difference is instrumental.
+
+Alternating the two files new/old, new/old, four pairs, milliseconds
+(hazard 6), first run discarded:
+
+| | prefill median (ms) | decode median (ms) |
+|---|---|---|
+| re-converted (llama3 band) | 4185.6 | 4639.1 |
+| the file it replaces | 4214.9 | 4585.2 |
+| ratio | 0.993 | 1.012 |
+
+Decode read 1.2% slower on the new file and — worse — it read slower in
+**all four pairs**, which is the pattern a consistent regression makes.
+
+11. **In an A/B alternation the first run of a pair reads slow, and four
+    consistent pairs are not evidence.** Running the *same file under two
+    names* in the same alternation reproduces it exactly: 4719.5/4603.0,
+    4675.1/4627.1, 4664.5/4635.0, 4650.1/4646.9 — first position slower in
+    four pairs out of four, medians 4670 against 4631, a 0.8% bias with
+    nothing whatever between the two runs. Prefill shows the same sign at
+    0.4%. So an ABAB schedule assigns its own bias to whichever build is
+    first, and repeating the pair does not average it out because the bias is
+    not random.
+
+    The fix is ABBA, or a same-file control run in the same window. The
+    control costs one extra batch and is the only thing here that could
+    distinguish a 1% regression from the schedule. Hazard 10's lesson was
+    that a paired comparison hides a 2x error in the absolute numbers; this
+    is the other half — a paired comparison can also *manufacture* a 1%
+    difference that is not in either build.
+
+With the control subtracted there is nothing to see, which is the expected
+answer: same weights, same kernels, same number of operations, and the band is
+built once into a table at context creation rather than per token.

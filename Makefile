@@ -274,7 +274,9 @@ CHECK_MODELS := \
   minicpm5-2b.pnf:MiniCPM5-2B:--think \
   lfm2.5-2.6b.pnf:LFM2.5-2.6B: \
   llama-3.2-1b.pnf:Llama-3.2-1B-Instruct: \
-  smollm3-3b.pnf:SmolLM3-3B:--think
+  smollm3-3b.pnf:SmolLM3-3B:--think \
+  llama-3.2-3b.pnf:Llama-3.2-3B-Instruct: \
+  k2-horizon-0.9b.pnf:K2-Horizon-0.9B:
 
 check-python: pinfer
 	@set -e; py="$(PYTHON)"; \
@@ -283,6 +285,8 @@ check-python: pinfer
 	if ! "$$py" -c 'import tokenizers, transformers' >/dev/null 2>&1; then \
 	  echo "check: $$py has no tokenizers/transformers - skipping the Python checks"; \
 	  echo "       (try: make check-python PYTHON=/path/to/venv/bin/python)"; exit 0; fi; \
+	echo "== ropecheck"; \
+	"$$py" tests/ropecheck.py $(foreach d,$(HFDIRS),$(wildcard $(d)/*/)) || exit 1; \
 	ran=0; \
 	for c in $(CHECK_MODELS); do \
 	  m="$(MODELS)/$${c%%:*}"; rest="$${c#*:}"; name="$${rest%%:*}"; flags="$${rest#*:}"; \

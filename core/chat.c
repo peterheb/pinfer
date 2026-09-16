@@ -683,9 +683,14 @@ static void render_llama3(pn_chat *c, int gen) {
  *   - no newline separates turns. Every other ChatML template here writes
  *     "<|im_end|>\n"; this one's Jinja closes the turn and starts the next
  *     immediately.
- *   - the template opens with bos, which is <|ifm|begin_of_text|>. It comes
- *     from the template rather than from the tokenizer, the same way
- *     MiniCPM5's <s> does.
+ *   - the 3.7B's template opens with bos, which is <|ifm|begin_of_text|>. It
+ *     comes from the template rather than from the tokenizer, the same way
+ *     MiniCPM5's <s> does. The 0.9B is the same family with a 64k vocabulary
+ *     that has no such token - its id 0 is spelled <|begin_of_text|> - and
+ *     its Jinja opens with no bos at all, so it renders as
+ *     PN_CHAT_K2_NOBOS. Emitting the 3.7B's spelling there would byte-encode
+ *     seven tokens of text the model has never seen in front of every
+ *     prompt, which is what this variant exists to avoid.
  *   - every assistant turn carries a reasoning block, and there is no switch
  *     in the Jinja that removes it: the generation prompt always ends
  *     "<|ifm|im_start|>assistant\n<ifm|think>\n". So --think is not a mode for
@@ -730,6 +735,57 @@ static void k2_markers(const char *effort, const char **open, const char **close
     }
 }
 
+/* A past assistant turn, for the 0.9B.
+ *
+ * The 3.7B's Jinja replays the stored string verbatim behind the opening
+ * marker. The 0.9B's does not: it splits at the closing marker, strips the
+ * newlines either side of both halves, and writes the block back in normal
+ * form - "<tag>\n{think}\n</tag>\n{content}", or "<tag>\n</tag>\n{content}"
+ * when the reasoning is empty. A turn the model itself produced is already
+ * in that form and comes back unchanged; one assembled anywhere else - a
+ * saved transcript, an API client - is not, and replaying it verbatim would
+ * differ by exactly those newlines and by nothing a reader would notice.
+ *
+ * Which of the three markers is used comes from the content here rather than
+ * from reasoning_effort, again following the Jinja: a turn generated at
+ * medium effort carries </ifm|think_fast> and is replayed with that tag. */
+static const char *const K2_CLOSE[3] = {
+    "</ifm|think>", "</ifm|think_fast>", "</ifm|think_faster>"
+};
+static const char *const K2_OPEN[3] = {
+    "<ifm|think>", "<ifm|think_fast>", "<ifm|think_faster>"
+};
+
+static void app_k2_assistant(pn_chat *c, const char *m) {
+    int t = -1;
+    const char *close = NULL;
+    for (int i = 0; i < 3 && t < 0; i++)
+        if ((close = strstr(m, K2_CLOSE[i])) != NULL) t = i;
+    if (t < 0) { t = 0; close = NULL; }
+
+    app(c, K2_OPEN[t]); app(c, "\n");
+    if (close) {
+        /* the reasoning: after the last opening marker before `close`, with
+         * the newlines on both ends taken off */
+        const char *b = m, *p = m;
+        while ((p = strstr(p, K2_OPEN[t])) != NULL && p < close) {
+            b = p + strlen(K2_OPEN[t]);
+            p = b;
+        }
+        while (*b == '\n') b++;
+        size_t n = b < close ? (size_t)(close - b) : 0;
+        while (n && b[n - 1] == '\n') n--;
+        if (n) { app_n(c, b, n); app(c, "\n"); }
+        /* the answer: after the *last* closing marker */
+        const char *last = close;
+        while ((p = strstr(last + 1, K2_CLOSE[t])) != NULL) last = p;
+        m = last + strlen(K2_CLOSE[t]);
+    }
+    app(c, K2_CLOSE[t]); app(c, "\n");
+    while (*m == '\n') m++;
+    app(c, m);
+}
+
 /* one "<|ifm|im_start|>{role}\n{content}<|ifm|im_end|>" turn, no separator */
 static void app_k2_turn(pn_chat *c, const char *role, const char *content) {
     app(c, K2_START); app(c, role); app(c, "\n");
@@ -737,8 +793,11 @@ static void app_k2_turn(pn_chat *c, const char *role, const char *content) {
     app(c, K2_END);
 }
 
-static void render_k2(pn_chat *c, int gen) {
-    app(c, "<|ifm|begin_of_text|>");
+static void render_k2(pn_chat *c, int gen, int bos) {
+    /* the two variants differ in the opening bos and in whether a past
+     * assistant turn is replayed verbatim or normalised; nothing else */
+    int normalise = !bos;
+    if (bos) app(c, "<|ifm|begin_of_text|>");
     /* the lead system turn is lifted out of the message list; the Jinja emits
      * it whenever the first message is a system one, empty content included */
     int has_sys = c->n > 0 && !strcmp(c->msgs[0].role, "system");
@@ -747,9 +806,14 @@ static void render_k2(pn_chat *c, int gen) {
         if (i == 0 && has_sys) continue;
         const char *r = c->msgs[i].role, *m = c->msgs[i].content;
         if (!strcmp(r, "assistant")) {
-            app(c, K2_START); app(c, "assistant\n"); app(c, K2_THINK_OPEN); app(c, "\n");
-            if (!strstr(m, K2_THINK_CLOSE)) app(c, K2_THINK_CLOSE);
-            app(c, m);
+            app(c, K2_START); app(c, "assistant\n");
+            if (normalise) {
+                app_k2_assistant(c, m);
+            } else {
+                app(c, K2_THINK_OPEN); app(c, "\n");
+                if (!strstr(m, K2_THINK_CLOSE)) app(c, K2_THINK_CLOSE);
+                app(c, m);
+            }
             app(c, K2_END);
         } else if (!strcmp(r, "user") || !strcmp(r, "system")) {
             app_k2_turn(c, r, m);
@@ -770,7 +834,8 @@ static const char *user_open(uint32_t id) {
     case PN_CHAT_SPARK:   return SPARK_SOS "<|User|>";
     case PN_CHAT_LLAMA3:  return "<|start_header_id|>user<|end_header_id|>";
     case PN_CHAT_GRANITE: return GRANITE_SOR "user" GRANITE_EOR;
-    case PN_CHAT_K2:      return K2_START "user";
+    case PN_CHAT_K2:
+    case PN_CHAT_K2_NOBOS: return K2_START "user";
     default:              return IM_START "user";
     }
 }
@@ -789,6 +854,7 @@ const char *pn_chat_name(uint32_t chat_id) {
     case PN_CHAT_LFM2_THINK:   return "lfm2+think";
     case PN_CHAT_SMOLLM3:      return "smollm3";
     case PN_CHAT_K2:           return "k2";
+    case PN_CHAT_K2_NOBOS:     return "k2-nobos";
     default:                   return "?";
     }
 }
@@ -821,6 +887,7 @@ int pn_chat_think_spec(uint32_t chat_id, int thinking, const char *effort,
     /* K2-Horizon always reasons too, and which of its three markers the
      * prompt opened depends on the effort */
     case PN_CHAT_K2:
+    case PN_CHAT_K2_NOBOS:
         k2_markers(effort, &sp->open, &sp->close);
         sp->prompt_opens = 1;
         return 1;
@@ -861,7 +928,8 @@ const char *pn_chat_render(pn_chat *c, int add_generation_prompt) {
     case PN_CHAT_CHATML_THINK_ALL: render_chatml_think_all(c, add_generation_prompt); break;
     case PN_CHAT_LFM2_THINK:   render_lfm2_think(c, add_generation_prompt); break;
     case PN_CHAT_SMOLLM3:      render_smollm3(c, add_generation_prompt); break;
-    case PN_CHAT_K2:           render_k2(c, add_generation_prompt); break;
+    case PN_CHAT_K2:           render_k2(c, add_generation_prompt, 1); break;
+    case PN_CHAT_K2_NOBOS:     render_k2(c, add_generation_prompt, 0); break;
     default: pn_die("chat template %u is not one this build knows", c->id);
     }
     return c->buf;

@@ -255,6 +255,23 @@ backend; the layout is chosen for 16-byte loads on all of them.
   record `sliding_window`, `rope_theta_full`, `partial_rotary_full`,
   `layer_types` and `llama` can not, without either arch seeing the other's
   fields. The arch's `bind` reads the keys it wants and dies on a missing one.
+- **The RoPE band is a param, and its absence means the unscaled band.**
+  `rope_scale` is 0 `default`, 1 `linear`, 2 `llama3`, 3 `yarn`; `rope_factor`,
+  `rope_low_freq`, `rope_high_freq`, `rope_beta_fast`, `rope_beta_slow`,
+  `rope_attn_factor`, `rope_orig_ctx` and `rope_truncate` carry the rest.
+  `pn_add_rope` reads them and dedupes a table on all of them, and every one
+  is optional, so a file written before they existed builds the table it
+  always built, bit for bit. They are stated once for the whole model rather
+  than per rope spec: no checkpoint in the families here scales one layer type
+  and not another, and the converter refuses a per-layer-type
+  `rope_parameters` that tries to.
+
+  The compatibility runs one way only. A new engine reads an old file
+  correctly; an **older engine reads a scaled file silently wrong**, because
+  it ignores params it does not know and builds the unscaled band from a file
+  that asked for `llama3`. The engine has no version gate and cannot grow one
+  retroactively, so this is an operational rule and not a check: do not leave
+  a `.pnf` carrying `rope_scale` beside a binary built before it existed.
 - **Tensor names are canonical** (`l12.wq`, `l12.ffn_norm`, `embedding`,
   `lm_head`, `final_norm`), assigned by the converter. The engine never sees
   a HuggingFace or ggml name.

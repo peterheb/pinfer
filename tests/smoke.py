@@ -31,6 +31,16 @@ import sys
 # of the engine's 1.05. It stops on its own, which is all this ceiling asks.
 REASONING_CEILING = 3072
 
+# The closing reasoning marker, whichever family wrote it. Every template here
+# but K2-Horizon's spells it </think>; K2 spells it </ifm|think> and moves the
+# word with `reasoning_effort`, so all three of its spellings are listed. A
+# model whose marker is not here is read as one that does not reason, and its
+# reasoning is counted against the short-answer limit - which is how
+# K2-Horizon-0.9B first read as a failure at 566 tokens for a one-word answer
+# it had in fact already given.
+THINK_CLOSE = ("</think>", "</ifm|think>", "</ifm|think_fast>",
+               "</ifm|think_faster>")
+
 CASES = [
     ("What is the capital of France?", 90),
     # 300, not 160: the answer LFM2.5-2.6B gives to the trick question moved
@@ -101,8 +111,9 @@ def main():
         # is held against the answer after </think>, counted in words, which
         # never exceeds its tokens. The reasoning gets a separate, generous
         # ceiling: a model that does not stop blows through it.
-        if "</think>" in text:
-            answer = text.rsplit("</think>", 1)[1]
+        close = next((c for c in THINK_CLOSE if c in text), None)
+        if close:
+            answer = text.rsplit(close, 1)[1]
             excerpt = answer.strip().replace("\n", " ")[:60]
             if n > REASONING_CEILING:
                 print("FAIL  %-50s %4d tokens (reasoning ceiling %d)" % (repr(prompt)[:50], n, REASONING_CEILING))
