@@ -658,3 +658,142 @@ it is the whole of the remaining gap.
    rows above would have been read backwards from the tok/s column alone.
    Use the millisecond field on the same line, and run the two builds
    alternately in one window.
+
+---
+
+# Spark-X2.5 4B on a Pi 5 — 2026-09-16
+
+Board: syl-demo, Raspberry Pi 5, 4 GB, 4x Cortex-A76 @ 2.4 GHz, kernel
+6.18.39+rpt-rpi-2712, gcc 14.2, `performance` governor, **16 KB pages**.
+Model: `models/spark-4b.pnf`, 2,725,565,312 bytes.
+
+**The desktop session was stopped for this climb** (`systemctl stop lightdm`),
+so these numbers are not comparable with any earlier syl-demo measurement,
+including the Ollama head-to-head. It bought 17 MB of RAM and 33 MB of page
+cache — nothing — but it made the board a much quieter instrument: prefill's
+spread over five runs went from 11% to 0.5%. `ollama` is still resident as an
+idle service at 16 MB.
+
+Health, every batch: `throttled=0x0` at every single reading, start to finish.
+Idle 46.1 C; 56.0-63.1 C between back-to-back batches; **peak 71.9 C** over a
+sustained five-run batch (87 samples at 2 s).
+
+## Byte budget and ceiling
+
+36 layers, hidden 2560, 16 q heads over 4 kv, head_dim 256, intermediate
+10240, vocab 131072, tied embeddings, layers [sliding, sliding, sliding, full]
+with a 512 window. The MLP is GeGLU through `erff`.
+
+| group | type | MB |
+|---|---|---|
+| w_gate / w_up / w_down | q4_1 | 589.8 each |
+| lm_head (= embedding, tied) | q8_0 | 356.5 |
+| wq / wo | q4_1 | 235.9 each |
+| wk + wv | q4_1 | 118.0 |
+| **weights per decode step** | | **2722.5** |
+
+The weight budget is not the whole traffic. A decode step also walks the KV
+cache: 4 kv heads x 256 x 2 bytes x (k and v) = 4 KB per position per layer,
+so at the bench's positions 512-576 it is 27 x 512 + 9 x ~544 positions =
+**73.1 MB a token**. The honest figure is **2795.6 MB**, and at the 13.04 GB/s
+the q4_1 decode gemv sustains in isolation that is **214.4 ms**, a 4.66 tok/s
+ceiling rather than the 4.79 the weights alone suggest.
+
+`tests/membw` in this window: 13.84 / 13.34 / 12.88 / 12.41 GB/s at one to
+four threads.
+
+## Baseline, and it is also the final result
+
+`tests/climb.sh HOST models/spark-4b.pnf 5`, quiet board, `--draft 0`,
+milliseconds rather than the tok/s field (hazard 6):
+
+| | min | median | max | spread |
+|---|---|---|---|---|
+| prefill ms (512 tok) | 18932.6 | **18973.0** | 19025.8 | 0.5% |
+| decode ms (64 tok) | 15260.7 | **15299.2** | 15470.1 | 1.4% |
+
+**prefill 26.99 tok/s, decode 4.183 tok/s, 239.05 ms a token, score 6.667.**
+`tests/kcheck` passes. Decode is at 89.7% of the 214.4 ms honest ceiling.
+The protocol run printed `decode 4.20` for all five runs — one print step is
+2.4% here, which is why every row below is milliseconds.
+
+**Nothing in this section was kept.** Six hypotheses, five of them measured on
+the board, and the two that were real were smaller than the spread. The
+baseline is the final number. What follows is what the 24.7 ms of F is not.
+
+## Where the decode step goes
+
+`perf record` on a decode-dominated run (`PN_BENCH_PP=8 PN_BENCH_TG=96`), no
+code change: LTO leaves `mm_worker`, `attn_worker` and `ew_geglu` as symbols,
+so the split is free. `nm -S` finds no `pn_k_attn_scores`, `pn_k_attn_accum`
+or `pn_k_gemm_i8`, i.e. LTO and `-finline-limit=3000` both take on gcc 14.2.
+
+| symbol | share | what it is |
+|---|---|---|
+| `mm_worker` | 91.2% | the matmul, ~212.5 ms a token = **12.81 GB/s** |
+| `gemm_small` | 3.3% | the T=8 prefill of this configuration, not decode |
+| `pool_worker` | 2.9% | idle spin, not cost — see s2 |
+| `attn_worker` | 0.7% | almost nothing at position 8-72 |
+| `erff32` + `ew_geglu` | 0.8% | the GeGLU, ~1.8 ms a token |
+
+Position dependence, measured directly by moving the decode window:
+`PN_BENCH_PP=8` gives 226.98 ms a token against 239.05 at `PN_BENCH_PP=512`,
+so **attention over the KV cache is 12.07 ms** and everything else is flat.
+73.1 MB in 12.07 ms is 6.1 GB/s, half of what four readers manage on a pure
+stream — this loop is issue bound, which is what c5 concluded and is still the
+largest single identified piece of F.
+
+## Hypotheses tried
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| s1 | **Fuse w_gate and w_up into one decode matmul.** They are byte-adjacent (gap 0, checked for all 36 layers of spark-4b and all 28 of spark-1.7b) and share one normed row, so at T=1 the pair can run as a single dispatch over 20480 rows; at `pn_k_gemv_threads` = 2 the split lands exactly on the boundary and each reader walks 16.38 MB unbroken instead of 8.19. That is 65% of the byte budget. | **probe-rejected before a single bench run.** `tests/streambw` sweeps per-core run length on the real file with `mm_worker`'s exact row split: at two readers the curve is 12.7-13.3 GB/s from 0.41 MB to 262 MB with no trend, and a first pass that appeared to show a knee at 8.19 MB did **not reproduce** on a second (12.69 -> 13.24 at the same point). Stream length does not matter on this board at any size this model uses. The granite climber implemented the same idea end to end on its model and got -0.03% against a 1.8% spread, independently. | **not written** |
+| s1b | The same fusion for wq/wk/wv (also gap 0, also one shared activation; wk and wv are 1.64 MB each, the size q12 measured at 10.2 GB/s) | written and proved bit-identical off-board, then **not measured**: s1's probe rejects the mechanism for both. Kept in the log because the adjacency fact is worth having and the patch was free | **not written** |
+| s2 | **The barrier waits for workers it did not invite.** A decode matmul runs on 2 of 4 (`pn_k_gemv_threads`), but `pn_pool_run_n` counted to `n - 1`, so both idle workers were dragged through all ~400 dispatches a token. Lead: a 2-worker pool beat a 4-worker pool at the same `nact` by 1.0% (`PN_THREADS=2` 14678 ms against 14823). Fix: count to `nact - 1` and let an uninvited worker take the generation and nothing else. | **rejected by measurement.** Five alternating pairs: decode 15302.2 -> 15294.5 ms, **-0.05% against a 1.2% spread**; prefill +0.3%. `kcheck` passes and logits are bit-identical, so it is a real test of a real change. The `PN_THREADS` lead did not survive pairing — that batch had a 5% spread. c6's "barriers are not the gap" holds at 4B. | reverted |
+| s3 | **GeGLU goes through `erff`, which is far more expensive than `expf`.** Replace it with Abramowitz & Stegun 7.1.28 — degree-6 Horner, four squarings, one divide, `copysignf`, **no exponential at all** — so that gcc vectorises `ew_geglu` whole instead of leaving it scalar around a libm call. | **measured, gated, and still reverted — the prize is not there.** `-fopt-info-vec` on the board confirms the mechanism exactly: "loop vectorized using 16 byte vectors" for `ew_geglu` appears only in the polynomial build. Five alternating pairs: **prefill -0.7%** (and erf won 9 of 9 pairs, so the effect is real), **decode +0.3% slower**. Score +0.03%. GELU max absolute error 9.54e-7 against `erff` over [-30,30]; `ppl --dump-nll` on 8192 positions gives **t = 1.17, indistinguishable** — it passes the quality gate and fails the speed one. | reverted |
+| s3b | Then bound it: what is the whole GeGLU worth? `geluf` replaced by the identity — a deliberately wrong answer, run only to price the ceiling. | **0.91% of prefill and 0.43% of decode, total, for making GeGLU free.** Four three-way alternating passes: prefill 19049.5 (base) / 18876.4 (identity) / 18921.8 (erf); decode 15311.9 / 15246.5 / 15294.8. So s3 captures 74% of an available prefill prize that is itself under 1%, and the ceiling on the whole idea is +0.55% of score. **This refutes q11's recorded "~6% of prefill" for this model and board** — and q11 was measured on a 0.8B where the matmul is a fifth of the size. A host (avx2, 32 cores) reported +6.8% prefill for the same patch: with 32 cores the matmul is ~8x faster relative to fixed elementwise work, which inflates every transcendental's share. **A many-core host is not a valid instrument for the share of a scalar loop on a 4-core board.** | — |
+| s4 | `pn_k_gemv_threads` = n/2 at 4B shapes, where the matrices are 2-4x the size the policy was tuned on | **unchanged, confirmed.** Decode ms at 1/2/3/4 readers: 19213.9 / **14823.4** / 14945.2 / 16053.3. Two readers win by 30% over one, 0.8% over three and 8.3% over four. `tests/streambw` agrees on pure reads: 13.3-13.8 / 12.7-13.3 / 12.7 / 12.2-12.4 GB/s. | unchanged |
+| s5 | **Residency.** 2.7 GB of weights plus 368 MB of KV on a 4 GB board with zram already in use — prove the bench is not paging before trusting any median. | **clean, and the worry was unfounded.** `/usr/bin/time -v` over a decode run: **major faults 0**, max RSS 3.06 GB, minor faults 66,385. zram 58 -> 61 MB across the run, buff/cache flat at 3.2 GB. Also: `pn_alloc` memsets, so the nine full-attention layers hold 304 MB of ring the bench never reaches at the default ctx 8192 — it is resident and idle, but with 3.7 GB available it costs nothing here. It would matter on a smaller board or a longer model. | — |
+
+## Not applicable on this board
+
+- **`MADV_HUGEPAGE` / TLB pressure.** The seed hypothesis assumed 4 KB pages
+  and ~700k page walks over a 2.7 GB stream. This kernel uses **16 KB pages**
+  (`getconf PAGESIZE` = 16384), four times that TLB reach, and
+  `/sys/kernel/mm/transparent_hugepage/` does not exist, so `MADV_HUGEPAGE`
+  has nothing to act on. A fact about the kernel, not a measurement.
+
+## Before and after
+
+| | prefill tok/s | decode tok/s | score |
+|---|---|---|---|
+| before | 26.99 | 4.183 | **6.667** |
+| after | 26.99 | 4.183 | **6.667** |
+
+No change was kept. The honest summary is that this file is closer to done on
+this model than the 86%-of-ceiling figure suggests: the matmul already runs at
+12.81 GB/s against 13.34 for a pure two-thread read of the same file, so
+**only ~4% of the decode step is recoverable from the matmul at all**, and
+s1-s4 could not find a mechanism that recovers any of it. What is left of the
+24.7 ms of F is 12.07 ms of issue-bound attention, ~1.8 ms of GeGLU worth at
+most 1.0 ms, and about 10 ms spread across the quantiser, the norms, the rope,
+the gate and 289 dispatch boundaries, none of which is individually larger
+than this board's run-to-run spread.
+
+## A fifth board hazard, and a note on instruments
+
+5. **`pgrep -f "pinfer|..."` matches its own command line**, and so does the
+   ssh whose remote command embeds the pattern. A wait-for-quiet poll built on
+   it never returns and reads as a permanently busy board; the same bug in
+   `pkill -f` kills the ssh session running it. Use `pgrep -x pinfer` or the
+   bracket trick `'[p]infer bench'`, and corroborate with temperature: an idle
+   Pi 5 sits near 46-50 C and one mid-bench is 60 C+. Temperature cannot lie
+   about whether a board is working.
+
+`tests/streambw.c` is committed with this section because it is what rejected
+s1 and s1b in 8 seconds rather than two bench batches. It reproduces
+`mm_worker`'s row split — thread i takes run i of each group of `nth` runs,
+group after group in file order — over the real model file with no arithmetic,
+and sweeps the per-core run length. Run it twice: the first pass here showed a
+4% knee that the second did not reproduce, and a single pass would have sent
+this climb down a dead end.
