@@ -797,3 +797,249 @@ group after group in file order — over the real model file with no arithmetic,
 and sweeps the per-core run length. Run it twice: the first pass here showed a
 4% knee that the second did not reproduce, and a single pass would have sent
 this climb down a dead end.
+
+---
+
+# Spark-X2.5 4B on a Pi 5, second pass: the gemv's last 4% — 2026-09-16
+
+Board: syl-demo, the same one and the same conditions as the section above —
+desktop session stopped (`systemctl stop lightdm`), `performance` governor,
+`scaling_cur_freq` 2400000 checked before and after every batch, 16 KB pages,
+gcc 14.2. Model `models/spark-4b.pnf`, 2,725,565,312 bytes.
+
+Health, every batch: `throttled=0x0` at every reading, start to finish. Idle
+47.2 C, 54-62 C between batches, peak 65.9 C. Nothing here was measured
+through a throttle.
+
+The previous section ended with a number and a question: the decode matmul
+runs at 12.81 GB/s where a pure two-thread read of the same file runs at
+13.34, so about 4% of 91% of a decode step is the only thing left in the
+kernel — and nothing it tried recovered any of it. This section prices that
+4%, finds it is smaller than it looks and mostly not removable, and then
+takes 6.3% out of the *prefill* panel instead.
+
+## Two instruments, because `pinfer bench` cannot answer this
+
+`pinfer bench` measures a whole token. 91% of it is the matmul and the other
+9% — attention, GeGLU, softmax — moves with the *values* the matmul produces,
+which makes it useless as a control for an ablation that deliberately returns
+the wrong answer. Two probes are committed with this section:
+
+- **`tests/gemvbench`** runs only `pn_k_gemm_i8`, over every q4_1/q8_0 matrix
+  of a real `.pnf`, with `mm_worker`'s exact row split and a barrier per
+  matrix. At T=1 a pass is one decode step's weights and takes 217 ms, so a
+  five-rep sweep costs a second rather than a bench batch; at T>1 it runs the
+  prefill panel over the same file and prints GMAC/s. It reproduces the real
+  engine: 12.51 GB/s against the 12.81 `perf` attributes to `mm_worker`, the
+  0.3 GB/s being its pthread barriers where the engine has a spin pool.
+- **`tests/rowbw`** reads the same bytes two ways — each q4_1 row front to
+  back, and in the order `dot_q4_i8` consumes it — to ask whether the row's
+  three interleaved streams cost bandwidth.
+
+Every number below was taken twice. `tests/membw` in these windows: 13.84 /
+13.36 / 12.89-12.95 / 12.44-12.49 GB/s at one to four threads.
+
+## Baseline
+
+`tests/climb.sh`-equivalent, five runs, first discarded, milliseconds
+(hazard 6 — one tok/s print step is 2.4% here):
+
+| | min | median | max | spread |
+|---|---|---|---|---|
+| prefill ms (512 tok) | 18951.5 | **18967.4** | 19130.1 | 0.94% |
+| decode ms (64 tok) | 15244.8 | **15293.8** | 15314.5 | 0.46% |
+
+**prefill 26.99 tok/s, decode 4.185 tok/s, score 6.669** — the previous
+section's baseline to three digits.
+
+## Pricing the decode gemv's arithmetic, before writing anything
+
+An ablation ladder in `dot_q4_i8`/`dot_q8_i8`: the same bytes in the same
+order with parts of the arithmetic removed. `tests/gemvbench`, two readers,
+2715.8 MB a pass, four reps, run twice:
+
+| | ms | GB/s | vs real |
+|---|---|---|---|
+| the kernel as it is | 217.0 | 12.51 | — |
+| **loads only** — no SDOT, no unpack, no scales | **211.0** | **12.87** | **-2.8%** |
+| no nibble unpack (SDOT the packed byte) | 213.2 | 12.75 | -1.7% |
+| no fp16 scale convert, no fold, no FMAs | 216.3 | 12.56 | -0.3% |
+| as it is, quant loads issued as `LDNP` | 217.2 | 12.50 | +0.1% |
+
+End to end the same ablation says the same thing: three alternating triples of
+`pinfer bench`, decode 15306 -> 14953 ms, **-2.3%** of a decode step, prefill
+flat across every level as it must be (the panel is a different kernel).
+
+**So the whole arithmetic of the decode matmul is 2.8% of the matmul, 2.3% of
+a decode step and 1.7% of score — and that is the ceiling with every
+instruction deleted.** Two thirds of it is the nibble unpack, which is one
+`vandq_u8` and one `vshrq_n_u8` per sixteen bytes of quants: one instruction
+per operand produced, which is the floor for producing them at all. The whole
+fp16-scale epilogue — two `pn_ld4h`, the `pn_fold4`, the convert, the multiply
+and two FMAs — is 0.3%.
+
+There is no 3.6% in this kernel. There is 0.3% that could be restructured and
+1.7% that is arithmetically necessary.
+
+## Where the rest of the 4% is, and it is not the layout
+
+`tests/rowbw` on the real file, two readers, cols 2560 (row 1600 B) and cols
+10240 (row 6400 B), three reps each, run twice — first rep of each pair is
+cold and discarded:
+
+| | GB/s |
+|---|---|
+| linear (each row front to back) | 13.30 / 13.32 / 13.35 / 13.37 |
+| grouped (`dot_q4_i8`'s order) | 13.30 / 13.34 / 13.36 / 13.37 |
+| `tests/membw`, two threads, same window | 13.35 |
+
+**Identical, and both at the two-thread membw plateau.** A q4_1 row is three
+ascending streams — `wd`, `wm` and the quants — consumed 64 bytes of quants
+and 8+8 bytes of scales at a time, and two readers make that six streams for
+the prefetcher. It costs nothing. Repacking the format to interleave the
+scales with the quants would buy nothing, and that is worth knowing because
+it is the expensive idea this layout invites.
+
+That leaves the gap as: 2.8% arithmetic, ~1.5% barriers (253 of them in a
+gemvbench pass; the engine's spin pool is cheaper), and per-row overhead.
+
+## Hypotheses tried
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| t1 | **Bound the prize first.** Strip the arithmetic out of `dot_q4_i8`/`dot_q8_i8` and leave the loads, then put it back one layer at a time | the table above. **2.8% of the matmul, 2.3% of decode, 1.7% of score is the whole prize with every instruction deleted**, and 68% of it is an unpack that is already one instruction per operand. This is the answer to the question the previous section left open | — |
+| t2 | The row's three interleaved streams cost bandwidth; a repacked layout would read them as one | **no.** `tests/rowbw`: grouped and linear both read 13.30-13.37 GB/s, equal to two-thread `membw`. Twice. The layout is free | not written |
+| t3 | **`LDNP`.** A decode weight is read once and never re-read, so 2.7 GB of it streams through L1 and L2 evicting the activation and the KV rows. No intrinsic reaches `LDNP`; inline asm does | **exactly nothing**: 217.2 ms against 217.0, twice, spread 0.3%. This is the last untried item of the seed list and it is now tried. The A76's memory system does not reward being told about non-temporality any more than it rewarded `PRFM` | reverted |
+| t4 | **Two rows against one pass over the activation.** At T=1 nothing amortises the activation: the whole quantised row is re-read for every weight row, eight 16-byte L1 loads per four-block group. Two rows share them — 22 loads per group-pair where two independent rows cost 32 — with the same operations in the same order per row, so it is bit-exact by construction | **rejected, and badly: 11.43 GB/s against 12.50, -8.6%**, reproduced in two alternating pairs. Two rows 1600 bytes apart advancing in lockstep is not one ascending run per core, and this is c8's finding again on a geometry c8 never saw. The A76 prefetcher's preference for a single stream per core costs more than a third of the load slots are worth | reverted |
+| t5 | Then the barriers, with the arithmetic already priced | ~1.5% of a `gemvbench` pass for 253 `pthread_barrier`s — and the engine's spin pool is cheaper than that. Consistent with c6, g2 and s2; not re-litigated | — |
+
+## So the gemv is done, and prefill was not
+
+With the decode matmul priced at 1.7% of score in total, the rest of the
+session went to prefill, which is 25% of the objective and had been tuned on
+1B-shaped matrices. `perf record` on a prefill-dominated run
+(`PN_BENCH_TG=1`), no code change:
+
+| symbol | share |
+|---|---|
+| `mm_worker` | **86.4%** |
+| `attn_worker` | 8.6% |
+| `erff32` + `expf` + `ew_geglu` | 2.8% |
+| `pn_matmul` (the activation quantiser) | 0.5% |
+| everything else | 1.7% |
+
+The same ablation method on the panel — `tests/gemvbench` at T=64, four
+threads, a quarter of each matrix's rows so a pass stays near a second, five
+reps, run twice:
+
+| | GMAC/s | vs real |
+|---|---|---|
+| the panel as it was | 116.5 | — |
+| the four-row pack skipped entirely | 125.3 | +7.6% |
+| the q4_1 min FMA dropped | 126.8 | +8.8% |
+| the whole float epilogue dropped | 146.3 | +25.6% |
+
+and with the working set small enough to stay in cache (one thread, four rows
+per matrix) the pack costs 4.4% rather than 7.6% — so 4.4% of it is its
+instructions and 3.2% is the DRAM miss it has nothing to overlap with.
+
+The `-S` output is what the win came out of. Per column per block the panel
+issues eight `SDOT`s and seven other vector ops, and two of the seven are the
+second accumulator: a `MOV` to zero it and an `ADD` to fold it back in.
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| t6 | **One int32 accumulator per column, not two.** Two keep the SDOT chain off its own latency, but the four columns of a group already supply four independent chains, and the second accumulator costs a zeroing MOV and a vector ADD out of the fifteen vector ops per column that are not SDOTs | **yes, and it is the whole of this section's win.** `gemvbench` over the whole of spark-4b, the two builds alternating, seven reps each, twice: **117.0 -> 124.4 GMAC/s, +6.3%**, spread under 1%. End to end, six alternating pairs: **prefill 19075.1 -> 18211.1 ms, -4.5%, and the new build won all six pairs**; decode 15593.3 -> 15566.1 ms, i.e. nothing (-0.17%), which is right because decode does not enter the panel. int32 addition is exact, so the block sum is the same integer and **`pinfer logits` over 70 tokens is byte-identical on both the int8 and the `PN_NO_I8` path, on spark-4b and granite-4.2-3b** | **kept** |
+| t7 | The panel's four-column group was chosen against 1B shapes; 4B matrices want a wider one | **unchanged, confirmed.** GMAC/s at group widths 2 / 3 / 4 / 5 / 6 / 8: 110.9 / 114.4 / **116.5** / 114.4 / 114.1 / 114.5 with two accumulators, and 124.4 / — / **124.4** / — / 121.3 / 119.8 with one. Four is the maximum in both, and past it the accumulators and the eight weight vectors stop fitting. The sweep was written as a `switch` over six clones of `panel_gemm` and then **reverted with the rest of the scaffolding**, because six clones of a kernel that big is exactly the LTO-unit growth c2 records as costing 4% of prefill | reverted |
+| t8 | The pack is the only place a prefill weight is read from DRAM and it has nothing to overlap the miss with, so prefetch the next panel's four rows during the current one — one line per four blocks, which is the rate the pack consumes them at, and a full panel of `panel_gemm` for them to arrive in | **no.** 122.8 GMAC/s against 123.5, twice, i.e. inside the spread and on the wrong side of it. The four rows of a panel are contiguous and ascending and the hardware prefetcher is already following them into the next panel; the 3.2% the hot/cold pair attributes to memory is not reachable this way. s4's prefetch works in the small-T kernel and does not work here | reverted |
+
+## Before and after
+
+Six pairs of the two builds alternating in one window, which is the only
+measurement here with any authority: the board drifted about 2% between the
+baseline window at 02:00 and the last window at 04:00, so the two standalone
+batches are NOT comparable with each other and the paired table is.
+
+| | prefill | decode | score |
+|---|---|---|---|
+| before | 19075.1 ms = 26.84 tok/s | 15593.3 ms = 4.104 tok/s | 6.563 |
+| after | **18211.1 ms = 28.12 tok/s** | 15566.1 ms = 4.112 tok/s | 6.649 |
+| | **-4.5%, six pairs of six** | **-0.17%, i.e. unchanged** | **+1.32%** |
+
+Holding decode fixed at the paired value, which is the honest reading of it,
+the claim is **prefill +4.8% tok/s, decode unchanged, score +1.17%**.
+
+The standalone batches, five runs each, first discarded, for continuity with
+the sections above — and as an illustration of hazard 6 and of drift:
+
+| | prefill ms min/med/max | decode ms min/med/max |
+|---|---|---|
+| before, 02:00 window | 18951.5 / **18967.4** / 19130.1 | 15244.8 / **15293.8** / 15314.5 |
+| after, 04:00 window | 18164.9 / **18201.5** / 19171.9 | 15573.4 / **15580.3** / 15681.2 |
+
+The "after" decode column is 1.9% worse than the "before" one for a change
+that cannot touch decode, and the paired run of the same two builds says
+-0.17%. Whatever the board is doing between 02:00 and 04:00, it is not the
+kernel — read the paired table, not this one.
+
+Two other models, same method, three and four pairs, each file warmed twice
+before the window:
+
+| model | prefill before -> after | decode before -> after |
+|---|---|---|
+| lfm2.5-1.2b | 5504.0 -> 5160.1 ms (**-6.2%**) | 4540.4 -> 4498.6 ms (-0.9%, inside spread) |
+| granite-4.2-3b | 16277.2 -> 15647.8 ms (**-3.9%**) | 12989.5 -> 12919.3 ms (-0.5%, inside spread) |
+
+## No regression
+
+- `tests/kcheck` passes on the board against `spark-4b`, `granite-4.2-3b` and
+  `lfm2.5-1.2b`, and on `ref` and `avx2` on the dev host. No new case was
+  needed: the change is inside `panel_gemm`, which kcheck already covers at
+  T = 64 and at every row split it makes.
+- **Byte-identical logits.** `pinfer logits --ids <70 ids> --all` gives the
+  same md5 before and after on `spark-4b` and `granite-4.2-3b`, on the int8
+  path and on `PN_NO_I8=1`. T = 70 is past `PN_SMALL_T`, so it is the panel
+  that ran. This is the proof rather than the assertion that reassociating an
+  int32 sum is exact; no ppl gate is needed and none was run.
+- `nm -S ./pinfer` still finds no `pn_k_attn_scores`, `pn_k_attn_accum` or
+  `pn_k_gemm_i8`, so LTO and `-finline-limit=3000` still take with the change
+  in. t7's `switch` over six clones of `panel_gemm` was reverted partly for
+  that reason.
+
+## What the decode gemv is, now that it is priced
+
+The previous section's open question was where the 4% between 12.81 GB/s and
+13.34 goes. The answer, measured three ways:
+
+- **2.8% of the matmul is all of its arithmetic** — every SDOT, every mask,
+  every shift, every scale. Two thirds of that is the nibble unpack, at one
+  instruction per operand produced.
+- **0% is the row layout.** Three interleaved streams read exactly as fast as
+  one linear one, at the two-thread `membw` plateau.
+- **~1.5% is the barriers** in the probe, and the engine's spin pool is
+  cheaper than the probe's `pthread_barrier`s.
+
+So `dot_q4_i8` is within about 1% of what its own instruction stream allows,
+and the ceiling on any rewrite of it is **1.7% of score with the arithmetic
+deleted entirely**. That is the number to weigh the next idea against, and it
+is small enough that the answer for this backend on this board is: the decode
+gemv is done. What remains of a decode step is 12.07 ms of issue-bound
+attention (s2 above) and about 10 ms spread over the quantiser, the norms, the
+rope and 289 dispatch boundaries, none of them individually larger than the
+run-to-run spread.
+
+## A seventh board hazard
+
+7. **Benching a second big model between two runs of the first voids the
+   window.** A batch taken right after `pinfer logits` had walked
+   `granite-4.2-3b` read `membw` 11.98 GB/s at one thread instead of 13.84,
+   prefill 20.1-28.7 s instead of 19.0, and every number in it was junk: two
+   2.4-2.7 GB files do not both fit in a 3.2 GB page cache, so the batch was
+   re-reading the model off the SD card. It looks exactly like a kernel
+   regression, and the run-to-run spread within the batch (19.8 to 28.7 s)
+   is the only thing that says otherwise. **Run `tests/membw` on the model
+   file at the start of every window** - it reads the file, so it prices the
+   page cache as well as the memory system, and 13.8/13.4 at one and two
+   threads is this board's "the file is resident" signature. Re-warm with
+   `cat model.pnf > /dev/null` (0.34 s warm, tens of seconds cold) and throw
+   the window away.

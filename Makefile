@@ -149,6 +149,19 @@ tests/kcheck: tests/kcheck.c $(KCHECK_OBJ)
 tests/membw: tests/membw.c
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/membw.c $(LDFLAGS)
 
+# Two probes that read a real model file with no arithmetic: streambw sweeps
+# the per-core run length, rowbw asks whether a q4_1 row's three interleaved
+# streams cost anything against reading the same bytes front to back.
+tests/streambw: tests/streambw.c
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/streambw.c $(LDFLAGS)
+
+tests/rowbw: tests/rowbw.c
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/rowbw.c $(LDFLAGS)
+
+# One decode step's matmuls and nothing else, over a real file.
+tests/gemvbench: tests/gemvbench.c $(KCHECK_OBJ)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/gemvbench.c $(KCHECK_OBJ) $(LDFLAGS)
+
 # snapcheck and chunkbench are the other kind of test: they want real models
 # and the whole engine, everything but the command line's own main().
 ENGINE_OBJ := $(filter-out core/cli.o,$(OBJ))
