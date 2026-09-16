@@ -636,8 +636,25 @@ static int cmd_model(int argc, char **argv, int force_chat) {
         pn_chat_set_effort(ch, o.effort);
         char line[65536];
         int first = 1;
-        fprintf(stderr, "\nChat with %s. /reset clears, /think toggles reasoning,\n"
-                        "/quit or Ctrl-D quits, Ctrl-C stops generating.\n\n", m.hdr.name);
+        /* What /think will do depends on where it started, and whether this
+         * template has a block at all: asking with thinking on says the family
+         * has one, asking with it off says the family reasons regardless
+         * (LFM2.5-2.6B). Advertising a command that cannot change anything is
+         * worse than leaving it out. */
+        pn_think_spec probe;
+        int can_think = pn_chat_think_spec(m.chat_id, 1, &probe);
+        int always    = pn_chat_think_spec(m.chat_id, 0, &probe);
+        int tty = isatty(STDERR_FILENO);
+        #define CMD(s) (tty ? "\033[36m" s "\033[0m" : s)
+        char thk[64] = "";
+        if (can_think && !always)
+            snprintf(thk, sizeof thk, " %s %s reasoning,", CMD("/think"),
+                     o.thinking ? "disables" : "enables");
+        fprintf(stderr, "\nChat with %s. %s clears,%s\n"
+                        "%s or %s quits, %s stops generating.%s\n\n",
+                m.hdr.name, CMD("/reset"), thk, CMD("/quit"), CMD("Ctrl-D"),
+                CMD("Ctrl-C"), always ? " This model always reasons." : "");
+        #undef CMD
         for (;;) {
             fputs("> ", stderr);
             fflush(stderr);
