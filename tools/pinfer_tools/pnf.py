@@ -15,16 +15,18 @@ import struct
 MAGIC = 0x01464E50          # "PNF\1" little-endian
 VERSION = 1
 
-F32, BF16, Q8_0, Q4_1 = 0, 1, 2, 3
+F32, BF16, Q8_0, Q4_1, Q4_K = 0, 1, 2, 3, 4
 SRC_BF16, SRC_GGUF, SRC_MERGED = 0, 1, 2
 
-TYPE_NAMES = {F32: "f32", BF16: "bf16", Q8_0: "q8_0", Q4_1: "q4_1"}
+TYPE_NAMES = {F32: "f32", BF16: "bf16", Q8_0: "q8_0", Q4_1: "q4_1", Q4_K: "q4_k"}
 TYPE_IDS = {v: k for k, v in TYPE_NAMES.items()}
 SRC_NAMES = {SRC_BF16: "bf16-requantized", SRC_GGUF: "gguf-repacked", SRC_MERGED: "lora-merged"}
 
 PARAM_U32, PARAM_I32, PARAM_F32 = 0, 1, 2
 
 QK = 32
+QK_K = 256          # weights in a q4_k super-block
+Q4K_BB = 144        # bytes in one: ggml's block_q4_K, copied whole
 
 # pn_header: 256 bytes, every field little-endian, no implicit padding.
 HEADER_FMT = "<II32s64sIIQQQQQII32sQQ48s"   # ..., digest, meta_off, meta_size, pad
@@ -59,6 +61,10 @@ def row_bytes(type_: int, cols: int) -> int:
         return q8_qoff(cols) + nb * QK
     if type_ == Q4_1:
         return q4_qoff(cols) + nb * (QK // 2)
+    if type_ == Q4_K:
+        if cols % QK_K:
+            raise ValueError("q4_k needs cols a multiple of %d, got %d" % (QK_K, cols))
+        return (cols // QK_K) * Q4K_BB
     raise ValueError("no row layout for type %r" % (type_,))
 
 

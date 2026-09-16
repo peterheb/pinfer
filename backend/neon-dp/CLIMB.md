@@ -3128,3 +3128,278 @@ smaller, a decode token ~7.6% faster and 9.7% of K2-Horizon's quality that
 repacking currently throws away; the honest floor, if the end-to-end
 disagrees with the ledger, is the quality and the size, which do not depend on
 the kernel at all.
+
+---
+
+# q4_k, shipped: the format, four backends, and what the engine says — 2026-09-16
+
+The section above priced a q4_k weight type with a probe and recommended the
+format work. This is the format work, the engine's own number for it, and a
+correction: the probe's speed prediction held and its *quality* prediction
+did not.
+
+Board: pi5c, Raspberry Pi 5, 4 GB, all-metal case, `performance` governor.
+Every window below: caches dropped and both files re-read first, `tests/resident`
+100.00% before **and** after, `tests/membw` at this board's signature at both
+ends, `throttled=0x0` and `scaling_cur_freq` 2400000 throughout, ABBA
+alternation (hazard 11) three quads deep, `--no-warm`, milliseconds and not
+tok/s (hazard 6). No swap is configured on this board.
+
+## What a `--type q4_k` file actually contains, because the name is ambiguous
+
+Q4_K_M is a mix and "a q4_k build" means three different things unless it is
+written down. `K2-Horizon-0.9B-Q4_K_M.gguf`, 663.5 MB:
+
+| ggml | tensors | MB | which |
+|---|---|---|---|
+| q4_k | 169 | 482.8 | `token_embd`, every `attn_q`/`attn_k`/`attn_output`, every `ffn_gate`/`ffn_up`, and **14 of 28** `attn_v` and `ffn_down` |
+| q6_k | 29 | 180.3 | `output.weight`, and the **other 14** `attn_v` and `ffn_down` |
+| f32 | 57 | 0.4 | the norms |
+
+and what `--type q4_k` writes:
+
+    ggml  -> pnf    tensors
+    f32   -> f32    57
+    q4_k  -> q4_k   169        copied whole, 4.5 bits
+    q6_k  -> q8_0   29         unchanged policy: finer than the source, 8.5 bits
+
+So **the Q6_K half keeps going to q8_0** and the output projection with it;
+this type changes the Q4_K tensors and nothing else. 718.3 MB against the
+`--type q4_1` build's 771.9 and the flat q4_1-from-bf16 build's 719.0.
+
+## Quality: the repack was not throwing anything away, and that matters
+
+The section above guessed that the q4_1 repack's fp16 rounding of `d*sc` and
+`-dmin*m` was costing quality and that q4_k would get it back. **It is not and
+it does not.** `pinfer ppl --dump-nll` over the same 2048 positions, then
+`nllcmp`:
+
+| K2-Horizon-0.9B | ppl | vs f32 | t |
+|---|---|---|---|
+| f32 | 10.9870 | — | |
+| Q4_K_M -> q4_k (new) | 11.2265 | +2.18% | 3.85 |
+| Q4_K_M -> q4_1 (the repack) | 11.2158 | +2.08% | 3.70 |
+| q4_1 from bf16 (what ships) | 12.3430 | +12.34% | 8.43 |
+
+| paired | difference | t | verdict |
+|---|---|---|---|
+| q4_k against the q4_1 repack | +0.10% | **0.95** | **indistinguishable** |
+| q4_k against q4_1 from bf16 | **-9.05%** | **6.78** | the bf16 build is worse |
+
+`pinfer-tools compare` says the same thing in the weights: mean relative rms
+**0.0004**, worst 0.0009, which is 2^-11 — the fp16 mantissa — against a
+quantisation step of 1/15 of a sub-block's range. The rounding is real and it
+is two orders of magnitude below the thing being rounded.
+
+**So the prize is not quality, it is bytes at constant quality.** Q4_K_M's
+9% was already reachable through the existing repack; it cost 7.4% more file
+than requantizing ourselves, which is why `models/k2-horizon-0.9b.pnf` is the
+bf16 build. q4_k removes the 7.4% and the choice with it. Saying it any other
+way overstates it, and the section above did.
+
+## The engine's own clock: q4_k against the q4_1 repack of the same GGUF
+
+The controlled pair — same weights, same Q4_K_M allocation, the only
+difference is whether the 169 Q4_K tensors kept their six-bit scales.
+`pinfer bench`, ABBA x3, `--no-warm`, milliseconds; both files 100.00%
+resident before and after; `membw` 13.85 / 13.20 / 12.88 / 12.47 at the start
+and 13.84 / 13.21 / 12.85 / 12.50 at the end; 49.4 C at both ends,
+`throttled=0x0`, 2400000 on every reading.
+
+| | decode ms (6 runs) | median | prefill ms (6 runs) | median |
+|---|---|---|---|---|
+| `--type q4_k`, 718.3 MB | 3585.9 3598.0 3614.7 3640.8 3726.7 3804.1 | **3627.8** | 4063.8 4081.4 4096.4 4103.8 4115.5 4150.7 | **4100.1** |
+| `--type q4_1`, 771.9 MB | 3865.5 3872.3 3908.0 3936.0 3943.2 4006.5 | **3922.0** | 3888.4 3893.5 3934.9 3941.4 3942.6 4031.4 | **3938.2** |
+| | | **-7.50%** | | **+4.11%** |
+
+By ABBA quad, which is the number hazard 11 says to quote:
+
+| quad | decode q4_k | decode q4_1 | | prefill q4_k | prefill q4_1 | |
+|---|---|---|---|---|---|---|
+| 1 | 3600.3 | 3939.4 | -8.6% | 4088.9 | 3962.5 | +3.2% |
+| 2 | 3765.4 | 3925.6 | -4.1% | 4089.7 | 3915.5 | +4.4% |
+| 3 | 3619.4 | 3900.8 | -7.2% | 4127.3 | 3938.2 | +4.8% |
+| | | **mean -6.6%, 3/3** | | | **mean +4.1%, 3/3** |
+
+**The byte ledger predicted it.** Decode-step matmul bytes, from
+`pinfer info -v`: 427.3 MB of q4_k plus 233.5 MB of q8_0 is **660.8 MB**,
+against the repack's 474.8 + 233.5 = **708.3 MB**, so **-6.7%** of the read.
+Decode is ~91% matmul, so -6.1% of a token predicted against -6.6% measured.
+That is the ledger and the engine agreeing to half a point, which is what the
+section above asked for and did not have.
+
+**Prefill pays 4.1%, and it should.** Prefill is compute bound; the panel
+packer unpacks sixteen 6-bit fields per super-block where q4_1 loads eight
+fp16 pairs, and a byte saving buys nothing in a kernel that is not waiting on
+memory. The whole difference is in the pack: `pack_q4k_panel` writes exactly
+the panel `pack_q4_panel` writes, so `panel_gemm` is shared, unchanged and
+common to both columns of this table.
+
+### The panel packer, and a decode control that prices this instrument
+
+The obvious fix for the prefill 4% is to unpack a super-block's sixteen 6-bit
+fields **once per super-block** instead of once per sub-block — the first
+`pack_q4k_panel` called `pn_q4k_scale_min` 32 times per super-block per panel
+and converted `d` and `dmin` eight times per row. Hoisting it is strictly less
+work for the same bytes out. Two binaries, one model file, ABBA x2, same
+window (`membw` 13.85/13.34/12.92/12.41 to 13.84/13.39/12.89/12.39, 50.5 to
+49.9 C, 100.00% resident at both ends):
+
+| | prefill ms | median | |
+|---|---|---|---|
+| per sub-block | 4080.0 4061.0 4044.3 4044.2 | 4052.7 | |
+| hoisted | 4032.6 4128.7 3988.4 3988.2 | 4010.5 | **-1.0%**, and 1/2 quads |
+
+**It is a wash.** Quad 1 says +0.25% and quad 2 says -1.38%; the pack is not
+where prefill's time is, or not enough of it to see. The hoisted version is
+kept because it is the same code doing less, not because it measured faster,
+and the +4.1% in the table above stands.
+
+What the run is really worth is the **decode column**, which is a control:
+both binaries run the identical `dot_q4k_i8` over the identical file, so any
+difference is instrument and not code.
+
+| | decode ms | median |
+|---|---|---|
+| per sub-block | 3797.3 3712.6 3652.8 3620.8 | 3682.7 |
+| hoisted | 3619.1 3645.7 3599.3 3693.3 | 3632.4 |
+| | | **-1.4% from nothing at all** |
+
+So this board and this schedule manufacture about **1.4% of decode** between
+two builds that cannot differ — hazard 11's bias, measured rather than
+assumed. The -7.5% above is five times that; the -1.0% here is not.
+
+
+## Against what actually ships, which is a different question
+
+`models/k2-horizon-0.9b.pnf` is not the repack — it is **q4_1 from bf16**,
+719.0 MB, chosen because the repack cost 7.4% more file for its 9% of
+quality. So the question a user has is q4_k against *that*, and the answer is
+not the same shape as the one above. Same window discipline, ABBA x3
+(`membw` 13.84/13.28/12.95/12.44 to 13.85/13.31/12.93/12.39, 49.9 to 49.4 C,
+both files 100.00% resident at both ends):
+
+| | decode ms (6) | median | prefill ms (6) | median |
+|---|---|---|---|---|
+| q4_k, 718.3 MB | 3625.2 3644.7 3669.0 3729.3 3752.0 3772.0 | **3699.2** | 3991.5 4019.2 4048.8 4053.9 4092.8 4094.8 | **4051.4** |
+| q4_1 from bf16, 719.0 MB | 3680.8 3683.5 3701.5 3724.5 3753.2 3868.9 | **3713.0** | 3907.8 3928.4 3942.5 3943.0 3956.4 4007.9 | **3942.8** |
+| | | **-0.4%** | | **+2.8%** |
+
+| quad | decode | | prefill | |
+|---|---|---|---|---|
+| 1 | 3740.7 / 3704.0 | +1.0% | 4057.0 / 3925.2 | +3.4% |
+| 2 | 3635.0 / 3727.4 | -2.5% | 4042.2 / 3949.7 | +2.3% |
+| 3 | 3720.5 / 3774.9 | -1.4% | 4051.4 / 3968.2 | +2.1% |
+| | **mean -1.0%, 2/3** | | **mean +2.6%, 3/3** | |
+
+**Decode is a wash and the ledger says it should be.** The two files are the
+same size for a reason that is not a coincidence: q4_k's 4.5 bits on 169
+tensors buys back exactly what Q4_K_M's Q6_K promotion spends on the other
+29. Decode-step matmul: **660.8 MB against 655.4**, +0.8%, and the measured
+-1.0% sits inside the 1.4% the window above says this instrument
+manufactures between identical builds. Prefill is 2.6% worse, 3/3, which is
+outside it.
+
+**So the trade against the shipping build is: the same file size, the same
+decode speed, 2.6% of prefill, and 9.05% of perplexity (t 6.78).** That is a
+straight win for anything decode-shaped and a judgement call for a
+prefill-heavy one, which is not a call this file gets to make — but it is
+the first time the choice has not also cost 53 MB.
+
+## The format work, in the order that kept a wrong answer cheap
+
+1. **`PN_Q4_K` in `core/pnf.h`**, `pn_row_bytes` = cols/256 * 144, plus
+   `pn_q4k_scale_min` — ggml's `get_scale_min_k4` as one static inline that
+   every backend and `tools/pinfer_tools/quant.py` are checked against. 144 =
+   16*9, so an array of blocks is 16-byte aligned block by block and every
+   quant run starts on a 16-byte boundary: **nothing is repacked, the
+   converter copies the tensor.** No unpacked-scale variant can do that — a
+   20-byte header pads to 32 and the block is 160 bytes, which is q4_1 again.
+   cols must be a multiple of 256; llama.cpp cannot emit a Q4_K tensor whose
+   row is not, and `pn_matmul` falls through to the f32 path if one ever
+   appears.
+2. **`backend/ref` first**, plain C, because it is the definition and
+   everything else is checked against it.
+3. **`tests/kcheck` before any optimised dot existed** — 8 widths x 7 values
+   of T on synthesised rows, and the real-file pass taught to look at q4_k
+   tensors (it filtered on `PN_Q8_0 || PN_Q4_1` and would have walked straight
+   past every q4_k tensor in the file it was handed).
+4. **neon-dp**: `dot_q4k_i8` lifted from `tests/q4kbench`, where it was
+   already verified against a float reference, plus `pack_q4k_panel` for
+   T > 1. T in 2..8 takes the panel rather than a third six-column kernel;
+   correct, and the one shape here that is not measured.
+5. **neon and avx2**: the ref loop, verbatim. Correct, not fast, and said so
+   in the comment.
+6. `pn_k_dequant_row` in all four (the embedding lookup and the f32 fallback
+   reach it), `pn_k_act_deinterleave` already answers 0 for anything that is
+   not q4_1 — which is the right answer, because ggml's nibbles are in true k
+   order where pinfer's q4_1 byte holds 2k and 2k+1.
+7. Converter: `gguf_pick` keeps Q4_K when `--type q4_k`, `repack` returns the
+   bytes unchanged, `values_preserved` says so, and three separate places
+   refuse cleanly rather than producing a wrong file — a non-GGUF source, a
+   GGUF with no Q4_K in it, and any forced `--lmhead q4_k`.
+   `quant.dequantize_rows` learned the type too, which is what `compare` and
+   `export_hf` go through.
+
+**Deliberately not done: a bf16 -> Q4_K quantiser.** What makes Q4_K worth
+having is llama.cpp's iterative per-sub-block scale search, not the block
+layout, and the table above is the evidence for that reading: the layout is
+worth 0.10% of nll and the search is worth 9%. `--type q4_k` is a passthrough
+and the three refusals say so to the user's face.
+
+### Hazard 10 again, from the other end: killing the ssh does not kill the batch
+
+Recorded because it cost this session a window and the file's existing
+hazard 10 does not quite cover it. A batch was started as
+`ssh board '/tmp/win.sh ...'`; the local end was stopped, which killed the
+ssh and nothing else. The remote `win.sh` kept running and kept spawning
+`pinfer bench`, and a second batch was started on top of it — hazard 10's
+two-concurrent-batches failure, reached by a different door. What gave it
+away was `membw` reading **11.48 / 11.48 / 10.51 / 10.84** where this board's
+signature is 13.84 / 13.33 / 12.83 / 12.41, on a board that `ps | grep` had
+just been asked about and answered "idle" (the grep landed in one of the
+script's twelve-second sleeps).
+
+Three things that would have caught it, in order of cheapness: run the batch
+**detached on the board** (`nohup ... &`) and poll its log, so there is no
+ssh to kill; kill it by name on the board (`pkill -f '[w]in.sh'`) and check
+`ps` twice, not once, because a one-shot `ps` samples the sleep as often as
+the run; and **gate the batch on the board itself** — every window below
+waits for `pgrep -x pinfer` to be empty *and* `/proc/loadavg` under 0.6
+before it drops caches, which is what makes a contaminated window impossible
+rather than merely detectable.
+
+## Hypotheses tried
+
+| | | |
+|---|---|---|
+| h1 | the probe's per-weight -11% carries to the engine | **held** — the probe compared equal weights; a whole decode step also reads 233.5 MB of q8_0 that does not change, so the ledger says -6.7% of the read and the clock says -6.6% of the token. Agreeing to half a point is the strongest thing here |
+| h2 | q4_k is a quality win over the q4_1 repack | **refuted** — +0.10%, t 0.95, indistinguishable. It is a *byte* win at constant quality |
+| h3 | the six-bit unpack is free in prefill too | **refuted** — prefill is compute bound and pays 4.1% for it, 3/3 quads |
+| h4 | Q4_K_M is "the 4-bit build" | **refuted by the census** — 169 of 198 matrices, 482.8 of 663.5 MB; the other 180.3 MB is Q6_K and still goes to q8_0 |
+
+## What is left, for whoever is next
+
+- **Prefill's 4%**, and the obvious fix is already spent. `pack_q4k_panel`
+  writes exactly the panel `pack_q4_panel` writes, so `panel_gemm` is shared
+  and the whole difference is in the pack — but hoisting the scale unpack out
+  of the sub-block loop measured as a wash, so the 4% is not (only) the
+  unpack. What has not been tried: the bias trick `tests/isabench` prices, in
+  place of the four `UCVTF`s; and an `isabench` block for the two packers, to
+  find out where the 4% is before spending another batch on it. That is the
+  order this file's own rule asks for and this session did it backwards.
+- **T in 2..8** takes the panel rather than a `dot_q4k_multi`. Correct,
+  unmeasured, and the q4_1 table above `gemm_small` says the panel is 15-20%
+  worse there.
+- **neon and avx2 are the ref loop.** A q4_k file runs everywhere and is
+  slow on two of the four backends. avx2 in particular has the registers for
+  the same eight-accumulator shape.
+- **q6_k.** The same table cell that was wrong about q4_k gives q6_k 26.25
+  bytes per 32, and that one is *right*. But it is 6.5625 bits against
+  q8_0's 8.5, which on this model is 180.3 MB of source becoming 233.5, and
+  nothing in this session touched it. The 29 Q6_K tensors are 35% of the
+  decode read.
+- **One board, one model.** Everything here is pi5c and K2-Horizon-0.9B.
+  MiniCPM5-1B and Qwen3.5 have Q4_K_M GGUFs in `pinfer-models/dl` and none
+  of them has been converted with `--type q4_k`.
+

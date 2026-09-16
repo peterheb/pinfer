@@ -35,6 +35,7 @@ enum {
     PN_BF16 = 1,   /* reserved; the numbering is part of the format */
     PN_Q8_0 = 2,   /* 32 weights / block, fp16 scale, symmetric int8       */
     PN_Q4_1 = 3,   /* 32 weights / block, fp16 scale + fp16 min, uint4     */
+    PN_Q4_K = 4,   /* 256 weights / super-block, ggml's block_q4_K verbatim */
     PN_TYPE_COUNT
 };
 
@@ -61,12 +62,50 @@ enum {
  * Row sizes stay 34 and 20 bytes per block. A q4_1 byte holds weights 2k in
  * its low nibble and 2k+1 in its high nibble; value = q * d + m. A q8_0
  * value = q * d.
+ *
+ * q4_k is the exception, and deliberately: it is ggml's `block_q4_K` copied
+ * whole, 144 bytes per 256 weights,
+ *
+ *   [0..1]    fp16 d      super-scale
+ *   [2..3]    fp16 dmin   super-min
+ *   [4..15]   scales[12]  eight 6-bit scales and eight 6-bit mins, packed
+ *   [16..143] qs[128]     group j (32 bytes) is sub-block 2j in the low
+ *                         nibbles and 2j+1 in the high, both in true k order
+ *
+ * value(s,k) = d*sc[s] * q - dmin*m[s], for sub-block s of 32 and index k.
+ * 144 = 16*9, so an array of them is 16-byte aligned block by block and every
+ * block's quant run starts on a 16-byte boundary - there is nothing to move,
+ * so the converter copies a Q4_K tensor instead of unpacking its eight 6-bit
+ * scales into eight fp16 ones. That is 4.5 bits a weight against q4_1's 5.0,
+ * and it is what the type is *for*: the repack's fp16 rounding costs no
+ * measurable quality (paired nll over 2048 positions puts the two
+ * indistinguishable, t 0.95), it costs 11% of the bytes. The price is that
+ * cols must be a multiple of 256; llama.cpp cannot produce a Q4_K tensor
+ * whose row is not, so no real file fails this.
+ * backend/neon-dp/CLIMB.md has the measurement.
  */
 #define PN_QK 32
+#define PN_QK_K   256   /* weights in a q4_k super-block */
+#define PN_Q4K_BB 144   /* bytes in one */
 
 static inline uint32_t pn_nblocks(uint32_t cols) { return cols / PN_QK; }
 static inline uint32_t pn_q8_qoff(uint32_t cols) { return (2u * pn_nblocks(cols) + 15u) & ~15u; }
 static inline uint32_t pn_q4_qoff(uint32_t cols) { return (4u * pn_nblocks(cols) + 15u) & ~15u; }
+static inline uint32_t pn_nsuper(uint32_t cols) { return cols / PN_QK_K; }
+
+/* ggml's get_scale_min_k4: the eight 6-bit scales and eight 6-bit mins out of
+ * `scales[12]`. Bytes 0..3 carry scales 0..3 and bytes 4..7 mins 0..3 in
+ * their low six bits; bytes 8..11 carry the low nibbles of scales 4..7 and
+ * mins 4..7, and the high two bits of bytes 0..7 carry their top bits. Every
+ * backend and tools/pinfer_tools/quant.py agree with this function. */
+static inline void pn_q4k_scale_min(const unsigned char *sc, int j,
+                                    int *d, int *m) {
+    if (j < 4) { *d = sc[j] & 63; *m = sc[j + 4] & 63; }
+    else {
+        *d = (sc[j + 4] & 0x0F) | ((sc[j - 4] >> 6) << 4);
+        *m = (sc[j + 4] >> 4)   | ((sc[j    ] >> 6) << 4);
+    }
+}
 
 static inline size_t pn_row_bytes(uint32_t type, uint32_t cols) {
     uint32_t nb = pn_nblocks(cols);
@@ -74,6 +113,7 @@ static inline size_t pn_row_bytes(uint32_t type, uint32_t cols) {
     case PN_F32:  return (size_t)cols * 4;
     case PN_Q8_0: return pn_q8_qoff(cols) + (size_t)nb * PN_QK;
     case PN_Q4_1: return pn_q4_qoff(cols) + (size_t)nb * (PN_QK / 2);
+    case PN_Q4_K: return (size_t)pn_nsuper(cols) * PN_Q4K_BB;
     default:      return 0;
     }
 }
@@ -84,6 +124,7 @@ static inline const char *pn_type_name(uint32_t type) {
     case PN_BF16: return "bf16";
     case PN_Q8_0: return "q8_0";
     case PN_Q4_1: return "q4_1";
+    case PN_Q4_K: return "q4_k";
     default:      return "?";
     }
 }
