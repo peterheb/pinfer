@@ -846,3 +846,40 @@ int pn_k_gemv_threads(int n_pool) {
     }
     return v;
 }
+
+/* The same two operations over a run of cached positions. This backend has no
+ * reason to traverse the run differently from the caller, so each is the loop
+ * the caller used to run. */
+void pn_k_attn_scores_n(float *out, uint32_t os, const float *q, uint32_t qs,
+                        uint32_t G, const uint16_t *k, uint32_t ks,
+                        uint32_t n, uint32_t hd, float scale, float *rowmax) {
+    for (uint32_t j = 0; j < n; j++) {
+        float tmp[16];   /* core caps the group at PN_MAX_GROUP = 16 */
+        pn_k_attn_scores(tmp, q, qs, G, k + (size_t)j * ks, hd);
+        for (uint32_t g = 0; g < G; g++) {
+            float v = tmp[g] * scale;
+            out[(size_t)g * os + j] = v;
+            if (v > rowmax[g]) rowmax[g] = v;
+        }
+    }
+}
+
+void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
+                       const float *w, uint32_t ws,
+                       const uint16_t *v, uint32_t vs,
+                       uint32_t n, uint32_t hd) {
+    for (uint32_t j = 0; j < n; j++) {
+        float wr[16];    /* core caps the group at PN_MAX_GROUP = 16 */
+        for (uint32_t g = 0; g < G; g++) wr[g] = w[(size_t)g * ws + j];
+        pn_k_attn_accum(o, os, G, wr, v + (size_t)j * vs, hd);
+    }
+}
+
+/* No vector exponential here: the scalar loop the core used to run, sum in
+ * double so that this backend and the reference agree exactly. */
+void pn_k_softmax_row(float *x, uint32_t n, float mx) {
+    double sum = 0;
+    for (uint32_t i = 0; i < n; i++) { x[i] = expf(x[i] - mx); sum += x[i]; }
+    float inv = (float)(1.0 / sum);
+    for (uint32_t i = 0; i < n; i++) x[i] *= inv;
+}
