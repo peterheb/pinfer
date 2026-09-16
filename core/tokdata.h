@@ -61,7 +61,8 @@ enum {
     PN_CHAT_CHATML_THINK_ALL = 8, /* chatml+think, every past assistant turn keeps its block (MiniCPM5-2B) */
     PN_CHAT_LFM2_THINK   = 9,   /* lfm2 whose generation prompt opens <think>; always reasons (LFM2.5-2.6B) */
     PN_CHAT_SMOLLM3      = 10,  /* ChatML, an unclosed metadata system turn, /think or /no_think (SmolLM3) */
-    PN_CHAT_K2           = 11,  /* bos + ChatML spelled <|ifm|im_start|>, always opens <ifm|think> (K2-Horizon) */
+    PN_CHAT_K2           = 11,  /* bos + ChatML spelled <|ifm|im_start|>, always opens <ifm|think> (K2-Horizon 3.7B) */
+    PN_CHAT_K2_NOBOS     = 12,  /* the same, without the opening bos          (K2-Horizon 0.9B) */
     PN_CHAT_COUNT
 };
 

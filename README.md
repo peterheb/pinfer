@@ -454,6 +454,44 @@ Granite 4.0's tokenizer is the LFM2 flavour bit for bit; 4.2's is the GPT-2
 alternation without the digit split, a sixth flavour one line long. Two chat
 templates, and `tokcheck` is 0 mismatches over 20,442 strings on each.
 
+**RoPE scaling is not a long-context feature.** The converter used to read
+`rope_theta` and nothing else, which is right for every model here except two
+and silently wrong for those. Llama-3.2 carries `rope_type: "llama3"`, and what
+that does is divide the **low**-frequency half of the band by 32: 17 of the
+1B's 32 inverse frequencies change, one of them by 96.9%. Nothing about that
+waits for a long prompt. `models/llama-3.2-1b.pnf` as first published and the
+same file re-converted — identical weights, only the band differs — answer
+"name three rivers in France" with byte-identical text, and differ in logits by
+0.54 at 64 positions, 1.71 at 256, 4.61 at 1024, changing the argmax at 1 of
+64 positions and 169 of 2048. A wrong band is fluent.
+
+So `pn_build_rope` now builds four: `default`, `linear`, `llama3` and `yarn`,
+selected by one param the converter writes and every earlier file omits. The
+band is where the whole difference lives — `llama3` measures its ramp in
+wavelengths, `yarn` in rotations across the pretraining window — and the two
+details that matter in `yarn` are in the reference implementation rather than
+the paper: the correction range clamps to `dim - 1` although there are only
+`dim/2` frequencies, and `truncate` rounds its ends outwards first.
+`attention_factor` is *not* part of the band; it multiplies cos and sin, so it
+reaches the rotated q and the rotated k alike and an attention logit carries
+its square. Folding it into `wq` at convert time, which looks equivalent,
+would apply the square root of it.
+
+What let this ship was that the numeric reference agreed. `ref_llama.py` read
+the same `rope_theta` out of the same `.pnf` and built the same unscaled
+table, so engine and reference were wrong together and every check passed.
+`tools/pinfer_tools/rope.py` is now the one implementation, `ref` takes
+`--hf-config` to read the band from the checkpoint rather than from the file
+under test, and it refuses to run when the two disagree — pointed at the
+published file it says so in one line. Forcing the engine back to no scaling
+moves the reference's verdict from 0.011 to 1.70 on Llama-3.2-1B and from
+0.013 to 13.3 on K2-Horizon-0.9B, which is the test that the reference can
+now fail. `tests/ropecheck.py` holds `rope.py` against `transformers`'
+`ROPE_INIT_FUNCTIONS` on every checkpoint in `dl/` and on 340 synthetic
+configs that walk the band boundaries; `tests/kcheck` holds the C against a
+double reference written a second time, over 38,164 specs and 1.8 M
+frequencies, worst relative disagreement 6.6e-16.
+
 **SmolLM3** (HuggingFace, Apache-2.0) is the llama block with one bit changed:
 every fourth layer is trained with **no positional encoding at all**. Layers
 3, 7, ... 35 leave q and k unrotated, so their only sense of order is what the
@@ -512,6 +550,23 @@ no newline between turns, and a generation prompt that always opens a
 reasoning block, whose marker is one of three that `reasoning_effort` picks
 between. `template-check` is 0 mismatches over 9 cases, and over 12 with the
 effort cases added.
+
+**K2-Horizon-0.9B** is the same block with the same switches off —
+`mlp_only_layers` lists all 28 layers, both expert counts are 0, there is no
+attention gate, `rope_head_dim` equals `head_dim`, and `layernorm_num_groups`
+is 1, so the grouped norm the 3.7B needed is inert here and computes the same
+bits the ungrouped one does. What is new is **YaRN**: `rope_theta` 1e6, factor
+16, beta 128/4 over an 8192 pretraining window, which leaves 6 of 32 inverse
+frequencies alone, ramps 8 and divides 18 by 16, plus an `attention_factor` of
+1.2772588722 on cos and sin. Checked against the checkpoint's own modeling
+code rather than against itself: the float64 reference on the bf16 weights and
+`transformers`' own fp32 forward over 256 positions differ by **3.1e-5**. It
+also needs a *thirteenth* chat template, because its 64k vocabulary spells
+token 0 `<|begin_of_text|>` and not `<|ifm|begin_of_text|>` and its Jinja opens
+with no bos at all, while normalising a past assistant turn's reasoning block
+instead of replaying it. Rendering it as the 3.7B would byte-encode seven
+tokens of unseen text in front of every prompt; `template-check` is 0
+mismatches over 9 cases with the variant, 9 without it.
 
 ## The quantization decision
 
@@ -784,6 +839,14 @@ the int8 path disabled, so the only thing under test is the arithmetic:
 | engine vs numpy reference, SmolLM3-3B (32 positions) | 5.6e-3 |
 | numpy reference vs the checkpoint's own modeling code, Spark | 5e-5 |
 | numpy reference vs `transformers`, LFM2.5 (hidden-state hook) | ~2e-5 |
+| engine vs numpy reference, Llama-3.2-1B (256 positions, llama3 band) | 1.1e-2 |
+| engine vs numpy reference, K2-Horizon-0.9B (256 positions, yarn band) | 1.3e-2 |
+| numpy reference vs `transformers`, K2-Horizon-0.9B (256 positions) | 3.1e-5 |
+
+The reference takes `--hf-config <checkpoint>` to build the RoPE band from the
+checkpoint rather than from the `.pnf` it is checking, which is the difference
+between a reference and a second opinion; with the engine deliberately forced
+to ignore scaling the two rows above read 1.70 and 13.3 instead.
 
 **The converter.** Repacked tensor bytes were compared against an independent
 converter written in C: MiniCPM5 Q4_K_M, 218 of 219 tensors byte-identical

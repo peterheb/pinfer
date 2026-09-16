@@ -25,6 +25,11 @@
 #define PN_MAX_LAYERS 64
 #define PN_MAX_ROPE   4
 #define PN_MAX_GROUP  16     /* query heads per kv head */
+#define PN_MAX_HEAD_DIM 256  /* widest rotary width this build handles; it is
+                              * exactly Spark-X2.5-4B's, which rotates all
+                              * 256 lanes of its sliding layers. pn_build_rope
+                              * holds that many frequencies on the stack and
+                              * dies rather than overrun */
 #define PN_MAX_EOS    4
 
 /* Prompt tokens are processed in chunks so each weight row is read once and
@@ -65,7 +70,28 @@ typedef struct {
     uint32_t lin_k_heads, lin_v_heads, lin_k_dim, lin_v_dim;
 } pn_layer_geom;
 
-typedef struct { float theta; uint32_t dim; } pn_rope_spec;
+/* How a checkpoint reshapes its frequency band. `default` is the original
+ * inv_freq = 1/theta^(2i/dim); the other three divide some part of the band
+ * by `factor` so that positions past the pretraining window still land
+ * somewhere the model has seen. Which part, and how the two ends are joined,
+ * is the whole of the difference between them - see pn_build_rope. */
+enum { PN_ROPE_NONE = 0, PN_ROPE_LINEAR = 1, PN_ROPE_LLAMA3 = 2, PN_ROPE_YARN = 3 };
+
+typedef struct {
+    float    theta;
+    uint32_t dim;
+    uint32_t kind;          /* PN_ROPE_* ; NONE is what a file without the
+                             * params reads as, and builds the table every
+                             * file built before they existed */
+    float    factor;        /* linear, llama3, yarn: the divisor */
+    float    low_freq, high_freq;    /* llama3: the ends of the ramp */
+    float    beta_fast, beta_slow;   /* yarn: rotations across orig_ctx */
+    float    attn_factor;   /* yarn: multiplies cos and sin, so it lands on
+                             * the rotated q *and* k and an attention logit
+                             * ends up carrying its square */
+    uint32_t orig_ctx;      /* llama3, yarn: the pretraining window */
+    uint32_t truncate;      /* yarn: round the correction range outwards */
+} pn_rope_spec;
 
 struct pn_arch;
 struct pn_tokenizer;
@@ -133,7 +159,20 @@ float pn_gen_default(const pn_model *m, int thinking, const char *name,
 pn_tensor pn_bind(pn_model *m, const char *name);                    /* dies if missing */
 pn_tensor pn_bind_layer(pn_model *m, uint32_t l, const char *suffix); /* "l<l>.<suffix>" */
 int      pn_has_tensor(const pn_model *m, const char *name);
-uint32_t pn_add_rope(pn_model *m, float theta, uint32_t dim);        /* returns its index */
+/* `theta` and `dim` come from the arch, which is the only thing that knows
+ * them; the scaling comes from the model's own rope_* params, because it is
+ * one setting for the whole checkpoint and reading it in four arch files
+ * would be four places for it to go missing. Returns the spec's index,
+ * reusing an identical one. */
+uint32_t pn_add_rope(pn_model *m, float theta, uint32_t dim);
+
+/* Inverse frequency `i` of a spec's band, in double, and the cos/sin table it
+ * builds: [n][dim], cos in the first half of a row and sin in the second.
+ * Both are exposed so tests/kcheck can hold them against a reference written
+ * from the definition - the band is where the whole of the difference between
+ * the scalings lives, and it is worth being able to check it on its own. */
+double pn_rope_freq(const pn_rope_spec *s, uint32_t i);
+void   pn_build_rope(float *dst, uint32_t n, const pn_rope_spec *s);
 
 /* -------------------------------------------------------------- context -- */
 

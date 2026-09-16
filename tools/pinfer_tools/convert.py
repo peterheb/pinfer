@@ -34,7 +34,7 @@ import sys
 
 import numpy as np
 
-from . import arch_lfm2, arch_qwen35, cardmeta, gendefaults, granite, pnf, quant, tokblob
+from . import arch_lfm2, arch_qwen35, cardmeta, gendefaults, granite, pnf, quant, rope, tokblob
 from .gguf_reader import Gguf
 
 CHUNK_BYTES = 1 << 26          # rows per pass, in source bytes: cache-friendly, not clever
@@ -411,7 +411,13 @@ def chat_id_for(arch, model_type, name, vocab_names, granite_family=False,
     # falling through to CHAT_CHATML would render scaffolding this model has
     # never seen. Its own marker is what says it is this family.
     if "<|ifm|im_start|>" in vocab_names:
-        return tokblob.CHAT_K2
+        # The 3.7B opens every prompt with <|ifm|begin_of_text|>; the 0.9B's
+        # 64k vocabulary has no such token - its id 0 is <|begin_of_text|> -
+        # and its Jinja opens with no bos at all. The vocabulary decides,
+        # because a renderer that emitted a string this tokenizer does not
+        # know would byte-encode it and say nothing.
+        return tokblob.CHAT_K2 if "<|ifm|begin_of_text|>" in vocab_names \
+            else tokblob.CHAT_K2_NOBOS
     # SmolLM3 carries the whole llama-3 vocabulary, <|start_header_id|>
     # included, but writes ChatML with a metadata system turn of its own, so
     # this has to come before the vocabulary test below.
@@ -573,69 +579,51 @@ def convert_gguf(path, out_path, opt):
 
 # ------------------------------------------------------------------ RoPE --
 
-# What core/forward.c's build_rope can actually build: inv_freq =
-# 1/theta^(2i/dim), and nothing else. "default" is exactly that, and "linear"
-# is the same table only when its factor is 1. Every other type - yarn,
-# llama3, longrope, the dynamic ones - reshapes the frequency band itself.
-ROPE_PLAIN = ("default", "linear")
-
-
-def rope_nest(cfg):
-    """The dict a checkpoint keeps its RoPE settings in, or {}.
-
-    transformers 5 calls it `rope_parameters` and 4 called it `rope_scaling`,
-    and a model may carry either beside or instead of a top-level
-    `rope_theta`. Spark's `rope_parameters` is a dict of per-layer-type dicts
-    with no settings of its own at the top, which is why a nest without a
-    `rope_theta` and without a `rope_type` reads as nothing here."""
-    for key in ("rope_parameters", "rope_scaling"):
-        nest = cfg.get(key)
-        if isinstance(nest, dict) and ("rope_theta" in nest or "rope_type" in nest
-                                       or "type" in nest):
-            return nest
-    return {}
-
-
-def check_rope_type(cfg, path=""):
-    """Refuse a RoPE the engine does not build, rather than assume `default`.
+def check_rope_type(cfg, path="", scaled=False):
+    """Refuse a RoPE the engine does not build, rather than assume `default`,
+    and return the spec so the caller can write it into the file.
 
     Nothing downstream of a wrong inv_freq looks broken: the model still
     generates fluent text, the perplexity of a short file is still plausible,
-    and the numeric reference agrees with the engine because both read the
-    same theta out of the same .pnf. So an unrecognised type is a silent
-    wrong answer, and the only place it can be caught is here."""
-    nest = rope_nest(cfg)
-    rtype = str(nest.get("rope_type") or nest.get("type") or "default").lower()
+    and the numeric reference used to agree with the engine because both read
+    the same theta out of the same .pnf. So an unrecognised type is a silent
+    wrong answer, and this is where it gets caught.
+
+    `scaled=False` - what every converter but the llama one passes - refuses
+    even the types the engine *can* build, because those converters do not
+    emit the rope_* params and would drop the scaling on the floor. Widening
+    one of them means teaching it `rope.write_params` first."""
     where = path or "config.json"
-    if rtype == "linear":
-        factor = float(nest.get("factor", 1.0))
-        if factor != 1.0:
-            raise SystemExit(
-                "%s: rope_type='linear' with factor %g. The engine builds only "
-                "the unscaled table, which is what a factor of 1 means; %g "
-                "divides every frequency and needs a param and a branch in "
-                "build_rope first." % (where, factor, factor))
-        return
-    if rtype not in ROPE_PLAIN:
+    try:
+        spec = rope.spec_from_config(cfg, where)
+    except rope.Unsupported as e:
+        raise SystemExit(str(e))
+    if not scaled and spec["kind"] != rope.NONE:
         raise SystemExit(
-            "%s: rope_type=%r is not one this engine builds.\n"
-            "core/forward.c's build_rope computes inv_freq = 1/theta^(2i/dim) "
-            "and has no scaling of any kind, so only 'default' - and 'linear' "
-            "with factor 1, which is the same table - convert to the right "
-            "frequencies. %r reshapes the band, and a file converted as though "
-            "it did not is wrong in every component it touches, at every "
-            "position, while still producing fluent text.\n"
-            "Converting this checkpoint means implementing %r in build_rope "
-            "and adding the param that selects it. The settings found were: %s"
-            % (where, rtype, rtype, rtype, json.dumps(nest, sort_keys=True)))
+            "%s: rope_type=%r reshapes the frequency band, and this "
+            "architecture's converter does not write the rope_* params that "
+            "select it. arch/llama.c's does; teach this one "
+            "rope.write_params before converting the checkpoint."
+            % (where, rope.type_of(cfg)))
+    return spec
+
+
+def check_rope_types(nests, path=""):
+    """Spark keeps a separate nest per layer type. Each one has to be plain,
+    and this says which is not rather than reading past it."""
+    for label, n in nests:
+        rtype = rope.type_of_nest(n) if n else "default"
+        if rtype != "default":
+            raise SystemExit(
+                "%s: rope_type=%r on the %s layers. The engine keeps one "
+                "scaling for the whole model, so a checkpoint that reshapes "
+                "one layer type's band and not the other's has no honest "
+                "conversion here." % (path or "config.json", rtype, label))
 
 
 def rope_theta_of(cfg, default=10000.0):
-    """`rope_theta`, wherever this checkpoint keeps it.
-
-    K2-Horizon records 1e7 only inside `rope_parameters`; reading the top
-    level alone would take the 10000.0 default and be quietly wrong."""
-    return float(rope_nest(cfg).get("rope_theta", cfg.get("rope_theta", default)))
+    """`rope_theta`, wherever this checkpoint keeps it."""
+    return rope.theta_of(cfg, default)
 
 
 # --------------------------------------------------------------- K2 guard --
@@ -762,7 +750,7 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     inter = cfg["intermediate_size"]
     vocab = cfg["vocab_size"]
     eps = cfg.get("rms_norm_eps", 1e-6)
-    check_rope_type(cfg, path)
+    rspec = check_rope_type(cfg, path, scaled=True)
     theta = rope_theta_of(cfg)
     tied = bool(cfg.get("tie_word_embeddings", False))
     # K2-Horizon norms each half of its 2560-wide row on its own. 1 - every
@@ -796,6 +784,13 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
            ", q/k norm" if qk_norm else "",
            ", no RoPE on every %dth layer" % nope if nope else "",
            ", norm in %d groups" % groups if groups > 1 else ""))
+    log("  rope: %s" % rope.describe(rspec, theta))
+    if rspec["kind"] != rope.NONE:
+        base = rope.base_inv_freq(theta, head_dim)
+        got = rope.inv_freq(rspec, theta, head_dim)
+        moved = np.abs(got - base) / base
+        log("  rope: %d of %d inverse frequencies change, worst by %.1f%%"
+            % (int((moved > 1e-12).sum()), len(base), 100.0 * moved.max()))
     if gran is not None:
         log(gran.describe())
 
@@ -819,6 +814,7 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     b.u32("head_dim", head_dim)
     b.u32("intermediate", inter)
     b.f32("rope_theta", theta)
+    rope.write_params(b, rspec)
     b.u32("qk_norm", 1 if qk_norm else 0)
     b.u32("nope_interval", nope)
     b.u32("norm_groups", groups)
@@ -916,6 +912,10 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
     rp = cfg.get("rope_parameters", {})
     full = rp.get("full_attention", {})
     slid = rp.get("sliding_attention", {})
+    # Spark states its RoPE once per layer type. Neither nest may reshape the
+    # band: the engine keeps one scaling for the whole model, so a checkpoint
+    # that scaled only its full-attention layers has no honest conversion.
+    check_rope_types([("full-attention", full), ("sliding", slid)], path)
     q_dim, kv_dim = n_heads * head_dim, n_kv * head_dim
     if cfg.get("hidden_act", "gelu") != "gelu":
         raise SystemExit("spark: hidden_act=%r is not GeGLU" % cfg.get("hidden_act"))
