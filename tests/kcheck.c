@@ -638,6 +638,97 @@ static void check_file(const char *path) {
     close(fd);
 }
 
+/* ---------------------------------------------------------- rmsnorm --- */
+/*
+ * The grouped RMSNorm, against the definition in double. `groups` cuts the
+ * row into that many equal chunks, each chunk gets its own scale from its own
+ * mean square, and the weight stays full width across the whole row - which is
+ * the part that is easy to get wrong, because it is the one place the two
+ * reshapes in K2-Horizon's forward() do not bracket.
+ *
+ * Two things here are checked exactly rather than to a tolerance.
+ *
+ *   - groups == 1 must be bit-identical to the ungrouped norm. That is the
+ *     claim every existing .pnf rests on, since none of them records a group
+ *     count and all of them read as 1.
+ *   - a group must not see outside itself: normalising one chunk on its own,
+ *     as a row of its own with one group, must give the same bits as
+ *     normalising it as part of the whole row. If it does not, the scale is
+ *     leaking across the chunk boundary.
+ */
+static void check_rmsnorm(uint32_t n, uint32_t groups, float spread) {
+    const float eps = 1e-6f;
+    uint32_t g = n / groups;
+    float *x = pn_alloc((size_t)n * sizeof(float));
+    float *w = pn_alloc((size_t)n * sizeof(float));
+    float *out = pn_alloc((size_t)n * sizeof(float));
+    float *one = pn_alloc((size_t)n * sizeof(float));
+    double *want = pn_alloc((size_t)n * sizeof(double));
+    int bad0 = g_bad;
+
+    for (uint32_t i = 0; i < n; i++) {
+        x[i] = frand() * spread;
+        w[i] = 0.5f + frand() * 0.5f;
+    }
+    /* the reference, all in double: sum of squares over the chunk, its mean,
+     * the reciprocal square root, then the full-width weight */
+    for (uint32_t k = 0; k < n; k += g) {
+        double ss = 0;
+        for (uint32_t i = k; i < k + g; i++) ss += (double)x[i] * (double)x[i];
+        double sc = 1.0 / sqrt(ss / (double)g + (double)eps);
+        for (uint32_t i = k; i < k + g; i++) want[i] = (double)x[i] * sc * (double)w[i];
+    }
+
+    pn_rmsnorm_row(out, x, w, n, groups, eps);
+
+    double worst = 0, wabs = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        double d = fabs((double)out[i] - want[i]);
+        if (d > wabs) wabs = d;
+        if (fabs(want[i]) > 1e-30 && d / fabs(want[i]) > worst) worst = d / fabs(want[i]);
+    }
+    if (worst > 1e-5) { printf("  FAIL rmsnorm rel %.3g\n", worst); g_bad++; }
+
+    /* each chunk alone, as its own single-group row, must give the same bits */
+    for (uint32_t k = 0; k < n; k += g)
+        pn_rmsnorm_row(one + k, x + k, w + k, g, 1, eps);
+    for (uint32_t i = 0; i < n; i++)
+        if (memcmp(&one[i], &out[i], sizeof(float)) != 0) {
+            printf("  FAIL rmsnorm group %u leaks at lane %u: %.9g vs %.9g\n",
+                   i / g, i, (double)one[i], (double)out[i]);
+            g_bad++; break;
+        }
+
+    printf("rmsnorm n=%-5u groups=%-3u max rel %.3g  max abs %.3g  %s\n",
+           n, groups, worst, wabs, g_bad == bad0 ? "ok" : "FAIL");
+    free(x); free(w); free(out); free(one); free(want);
+}
+
+/* groups == 1 against the whole-row norm written out here separately, on the
+ * geometries every existing file actually runs. This is the regression test
+ * for "the grouped path cost nothing": if these ever differ, a .pnf with no
+ * norm_groups is being computed differently than it was. */
+static void check_rmsnorm_ungrouped(uint32_t n) {
+    const float eps = 1e-6f;
+    float *x = pn_alloc((size_t)n * sizeof(float));
+    float *w = pn_alloc((size_t)n * sizeof(float));
+    float *out = pn_alloc((size_t)n * sizeof(float));
+    float *ref = pn_alloc((size_t)n * sizeof(float));
+    for (uint32_t i = 0; i < n; i++) { x[i] = frand() * 8.0f; w[i] = 0.5f + frand() * 0.5f; }
+
+    double ss = 0;
+    for (uint32_t i = 0; i < n; i++) ss += (double)x[i] * (double)x[i];
+    float scale = 1.0f / sqrtf((float)(ss / (double)n) + eps);
+    for (uint32_t i = 0; i < n; i++) ref[i] = x[i] * scale * w[i];
+
+    pn_rmsnorm_row(out, x, w, n, 1, eps);
+    int ok = memcmp(ref, out, (size_t)n * sizeof(float)) == 0;
+    if (!ok) { g_bad++; }
+    printf("rmsnorm n=%-5u groups=1   bit-identical to the ungrouped row  %s\n",
+           n, ok ? "ok" : "FAIL");
+    free(x); free(w); free(out); free(ref);
+}
+
 int main(int argc, char **argv) {
     const uint32_t widths[] = { 32, 64, 96, 128, 1536, 2048, 4096, 6144, 8192 };
     /* 2 and 8 bracket the small-T gemm a backend may switch to for a verify
@@ -704,6 +795,19 @@ int main(int argc, char **argv) {
     check_swiglu(4096, 40.0f);  /* the gated norm, and a spread that saturates */
     check_swiglu(23, 12.0f);    /* a run with a remainder at both ends */
     check_silu_points();
+    /* The grouped norm. 2560/2 is K2-Horizon-3.7B's own geometry; the rest
+     * are group counts and chunk sizes that are not a vector width, so a
+     * hand-unrolled version of this would have to get its tail right. */
+    check_rmsnorm(2560, 2, 8.0f);      /* K2-Horizon-3.7B */
+    check_rmsnorm(2560, 1, 8.0f);      /* the same row, ungrouped */
+    check_rmsnorm(2560, 5, 40.0f);     /* a chunk of 512, and a wide spread */
+    check_rmsnorm(2048, 16, 8.0f);     /* a non-trivial group count */
+    check_rmsnorm(105, 7, 8.0f);       /* chunks of 15: no vector width divides it */
+    check_rmsnorm(12, 3, 1e-3f);       /* small values, where eps decides the scale */
+    check_rmsnorm(7, 7, 8.0f);         /* one lane per group */
+    check_rmsnorm_ungrouped(2048);     /* SmolLM2-135M / Llama-3.2 hidden */
+    check_rmsnorm_ungrouped(2560);
+    check_rmsnorm_ungrouped(576);
     check_delta(128, 128);   /* the Qwen3.5 geometry */
     check_delta(5, 12);      /* a tail past the 8-lane unroll */
     check_delta(3, 10);      /* and one past the 4-lane one */

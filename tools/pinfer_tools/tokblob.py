@@ -25,6 +25,7 @@ assert HDR_SIZE == 64
 # pre-tokenizer flavours (tok.pretok)
 PRETOK_LLAMA3, PRETOK_SPARK, PRETOK_LFM2, PRETOK_GPT2, PRETOK_QWEN35 = 0, 1, 2, 3, 4
 PRETOK_GRANITE42 = 5
+PRETOK_K2 = 6
 # chat templates (tok.chat)
 CHAT_CHATML_THINK, CHAT_SPARK, CHAT_CHATML, CHAT_LFM2, CHAT_LLAMA3, CHAT_QWEN35 = \
     0, 1, 2, 3, 4, 5
@@ -32,16 +33,17 @@ CHAT_GRANITE, CHAT_GRANITE42 = 6, 7
 CHAT_CHATML_THINK_ALL = 8
 CHAT_LFM2_THINK = 9
 CHAT_SMOLLM3 = 10
+CHAT_K2 = 11
 
 PRETOK_NAMES = {PRETOK_LLAMA3: "llama3", PRETOK_SPARK: "spark",
                 PRETOK_LFM2: "lfm2", PRETOK_GPT2: "gpt2", PRETOK_QWEN35: "qwen35",
-                PRETOK_GRANITE42: "granite42"}
+                PRETOK_GRANITE42: "granite42", PRETOK_K2: "k2"}
 CHAT_NAMES = {CHAT_CHATML_THINK: "chatml+think", CHAT_SPARK: "spark",
               CHAT_CHATML: "chatml", CHAT_LFM2: "lfm2", CHAT_LLAMA3: "llama3",
               CHAT_QWEN35: "qwen35", CHAT_GRANITE: "granite",
               CHAT_GRANITE42: "granite42",
               CHAT_CHATML_THINK_ALL: "chatml+think-all", CHAT_LFM2_THINK: "lfm2+think",
-              CHAT_SMOLLM3: "smollm3"}
+              CHAT_SMOLLM3: "smollm3", CHAT_K2: "k2"}
 
 
 def bytelevel_map():

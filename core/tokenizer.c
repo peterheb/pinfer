@@ -11,7 +11,7 @@
  * predicates; and run BPE inside each pre-token with a heap, so a long CJK run
  * does not degrade into a quadratic merge scan.
  *
- * Five pre-tokenizer flavours are recorded in the file (tok.pretok):
+ * Six pre-tokenizer flavours are recorded in the file (tok.pretok):
  *
  *   PN_PRETOK_LLAMA3  Split(\p{N}{1,3}) -> the llama-3 alternation
  *   PN_PRETOK_LFM2    the same alternation alone, with \p{N}{1,3} inside it
@@ -38,11 +38,21 @@
  * does: "  1" is ["  ", "1"] under llama-3 and [" ", " ", "1"] under LFM2.
  * They are separate flavours because they are separate tokenizers.
  *
- * One flavour also normalises. Qwen3.5's tokenizer.json declares an NFC
+ * K2-Horizon sits between LFM2 and Qwen3.5 and is neither. It takes LFM2's
+ * `\p{N}{1,3}` and LFM2's `[^\s\p{L}\p{N}]+` symbol class, but writes its
+ * word branch as `(?:\p{L}|\p{M}|\u200C|\u200D)+`. So a combining mark
+ * joins its letter the way Qwen3.5's does, while still being able to start a
+ * symbol run the way LFM2's does, and the two zero-width joiners hold a
+ * grapheme together. Converted as LFM2 it differs on text carrying marks or a
+ * joiner and on nothing else, which reaches a reader as one bad answer in a
+ * script nobody on the project writes.
+ *
+ * Two flavours also normalise. Qwen3.5's tokenizer.json declares an NFC
  * normalizer, and skipping it is not a rounding error: "e" + U+0301 and "é"
  * are different token sequences. So PN_PRETOK_QWEN35 runs the input through
  * nfc_utf8() below before anything else touches it, against the tables in
- * core/nfc.h. Which flavours normalise is decided here rather than recorded in
+ * core/nfc.h. K2-Horizon declares the same normalizer and gets the same
+ * treatment. Which flavours normalise is decided here rather than recorded in
  * the file, for the same reason the alternations are: the flavour *is* the
  * tokenizer, normalizer included.
  *
@@ -219,6 +229,11 @@ static int p_other(uint32_t c)  { return !p_space(c) && !p_letter(c) && !p_num(c
 static int p_lm(uint32_t c)     { uint8_t k = pnu_class(c); return k == PNU_L || k == PNU_M; }
 /* [^\s\p{L}\p{M}\p{N}] — the same, with combining marks excluded too */
 static int p_other_m(uint32_t c) { return p_other(c) && pnu_class(c) != PNU_M; }
+/* (?:\p{L}|\p{M}|\u200C|\u200D) — K2-Horizon's word class. The two joiners
+ * are format characters and not marks, so they are named one at a time:
+ * without them an emoji ZWJ sequence or a Persian ZWNJ ends the word and
+ * starts a run of punctuation in the middle of a grapheme. */
+static int p_lmz(uint32_t c) { return p_lm(c) || c == 0x200C || c == 0x200D; }
 static int p_ps(uint32_t c)     { uint8_t k = pnu_class(c); return k == PNU_P || k == PNU_S; }
 static int p_alpha(uint32_t c)  { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
 /* the leading ASCII punctuation class of the Spark alternation's first branch */
@@ -267,7 +282,7 @@ static int space_tail(const char *s, int n) {
     return last > 0 ? last : p; /* drop the final whitespace character */
 }
 
-enum { ALT_LLAMA3, ALT_LFM2, ALT_SPARK, ALT_GPT2, ALT_QWEN35 };
+enum { ALT_LLAMA3, ALT_LFM2, ALT_SPARK, ALT_GPT2, ALT_QWEN35, ALT_K2 };
 
 /* (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+|
  *  ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
@@ -275,14 +290,17 @@ enum { ALT_LLAMA3, ALT_LFM2, ALT_SPARK, ALT_GPT2, ALT_QWEN35 };
  * runs into threes), 3 for LFM2 (which does the cutting here) and 1 for
  * Qwen3.5, whose `\p{N}` matches exactly one numeral.
  *
- * `marks` is Qwen3.5's other difference: its word branch is `[\p{L}\p{M}]+`
- * and its symbol branch is `[^\s\p{L}\p{M}\p{N}]+`, so a combining mark
- * joins the letter it follows instead of ending the word and starting a run of
- * punctuation. The *optional* character in front of the word branch is
- * `[^\r\n\p{L}\p{N}]` in both, marks included — that class is unchanged. */
-static int alt_llama3(const char *s, int n, int num_max, int marks) {
-    cp_pred p_word = marks ? p_lm : p_letter;
-    cp_pred p_sym  = marks ? p_other_m : p_other;
+ * `p_word` and `p_sym` are the other axis, and the two move independently.
+ * llama-3 and LFM2 write `\p{L}+` and `[^\s\p{L}\p{N}]+`. Qwen3.5 moves
+ * combining marks into the word and out of the symbols — `[\p{L}\p{M}]+` and
+ * `[^\s\p{L}\p{M}\p{N}]+` — so a mark joins the letter it follows instead
+ * of ending the word and starting a run of punctuation. K2-Horizon takes the
+ * first half of that and not the second: `(?:\p{L}|\p{M}|\u200C|\u200D)+`
+ * with the symbol class left as LFM2 has it. That is why this is two
+ * predicates and not one flag. The *optional* character in front of the word
+ * branch is `[^\r\n\p{L}\p{N}]` in all of them, marks included: unchanged. */
+static int alt_llama3(const char *s, int n, int num_max,
+                      cp_pred p_word, cp_pred p_sym) {
     int l; uint32_t cp = u8cp(s, n, &l);
 
     { int m = contraction_len(s, n, 1); if (m) return m; }
@@ -380,9 +398,10 @@ static int alt_gpt2(const char *s, int n) {
 
 static int alt_match(const char *s, int n, int mode) {
     switch (mode) {
-    case ALT_LLAMA3: return alt_llama3(s, n, 0, 0);
-    case ALT_LFM2:   return alt_llama3(s, n, 3, 0);
-    case ALT_QWEN35: return alt_llama3(s, n, 1, 1);
+    case ALT_LLAMA3: return alt_llama3(s, n, 0, p_letter, p_other);
+    case ALT_LFM2:   return alt_llama3(s, n, 3, p_letter, p_other);
+    case ALT_QWEN35: return alt_llama3(s, n, 1, p_lm,     p_other_m);
+    case ALT_K2:     return alt_llama3(s, n, 3, p_lmz,    p_other);
     case ALT_SPARK:  return alt_spark(s, n);
     default:         return alt_gpt2(s, n);
     }
@@ -542,6 +561,7 @@ static void pre_llama3(enc_state *e, const char *s, int n) { split_runs(e, s, n,
 static void pre_lfm2(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_LFM2, bpe); }
 
 static void pre_qwen35(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_QWEN35, bpe); }
+static void pre_k2(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_K2, bpe); }
 
 static void st_g2_alt(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_GPT2, bpe); }
 static void pre_gpt2(enc_state *e, const char *s, int n) { split_runs(e, s, n, p_num, 1, st_g2_alt); }
@@ -560,6 +580,7 @@ static void encode_text(enc_state *e, const char *s, int n) {
     case PN_PRETOK_SPARK:  pre_spark(e, s, n);  break;
     case PN_PRETOK_LFM2:   pre_lfm2(e, s, n);   break;
     case PN_PRETOK_QWEN35: pre_qwen35(e, s, n); break;
+    case PN_PRETOK_K2:     pre_k2(e, s, n);     break;
     case PN_PRETOK_GRANITE42: pre_granite42(e, s, n); break;
     default:               pre_gpt2(e, s, n);   break;
     }
@@ -707,7 +728,7 @@ int pn_tok_encode(pn_tokenizer *t, const char *text, int32_t bos,
      * `tokenizers` does too, since none of the added tokens is a sequence NFC
      * would touch. */
     char *norm = NULL;
-    if (t->pretok == PN_PRETOK_QWEN35) {
+    if (t->pretok == PN_PRETOK_QWEN35 || t->pretok == PN_PRETOK_K2) {
         norm = nfc_utf8(text, strlen(text));
         if (norm) text = norm;
     }

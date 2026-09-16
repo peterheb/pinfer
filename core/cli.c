@@ -209,7 +209,8 @@ static void usage(void) {
 "              (on `pinfer logits` the same word means JSON output instead)\n"
 "  --think     let the model reason first, where the template has a block\n"
 "  --think-budget N  close the reasoning block after N tokens and answer\n"
-"  --reasoning-effort low|medium|high  only \"low\" changes any template today\n"
+"  --reasoning-effort low|medium|high  read by Granite 4.2 (\"low\" only) and\n"
+"              by K2-Horizon, which opens a different reasoning block for each\n"
 "              (Granite 4.2); the others read nothing and ignore it\n"
 "  --show-top K  print the K best alternatives under each generated token\n"
 "  --draft K   prompt-lookup decoding: propose K tokens per step from what the\n"
@@ -573,7 +574,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
     sampling_defaults(&o, &m);
     pn_sampler *s = pn_sampler_new(&o.samp, m.vocab);
     pn_think_spec th;
-    int has_think = !o.raw && pn_chat_think_spec(m.chat_id, o.thinking, &th);
+    int has_think = !o.raw && pn_chat_think_spec(m.chat_id, o.thinking, o.effort, &th);
     /* One table for the whole session: it is built over the vocabulary, not
      * over the answer, so a chat pays for it once at startup. */
     pn_json_mode *jm = o.json ? pn_json_mode_new(m.tok, m.vocab, m.eos, m.n_eos) : NULL;
@@ -646,8 +647,8 @@ static int cmd_model(int argc, char **argv, int force_chat) {
          * (LFM2.5-2.6B). Advertising a command that cannot change anything is
          * worse than leaving it out. */
         pn_think_spec probe;
-        int can_think = pn_chat_think_spec(m.chat_id, 1, &probe);
-        int always    = pn_chat_think_spec(m.chat_id, 0, &probe);
+        int can_think = pn_chat_think_spec(m.chat_id, 1, o.effort, &probe);
+        int always    = pn_chat_think_spec(m.chat_id, 0, o.effort, &probe);
         int tty = isatty(STDERR_FILENO);
         #define CMD(s) (tty ? "\033[36m" s "\033[0m" : s)
         char thk[64] = "";
@@ -690,7 +691,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
 
             /* /think toggles mid-conversation, so which block to watch for is
              * asked again each turn rather than once at startup */
-            has_think = pn_chat_think_spec(m.chat_id, pn_chat_thinking(ch), &th);
+            has_think = pn_chat_think_spec(m.chat_id, pn_chat_thinking(ch), o.effort, &th);
             r.think = has_think ? &th : NULL;
             r.dim = has_think && isatty(STDOUT_FILENO);
 

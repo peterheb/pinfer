@@ -6,6 +6,12 @@
  * or may not be tied to the lm_head, and q and k may carry their own RMSNorm.
  * All three are read from the file.
  *
+ * A fifth is how many groups a hidden-width RMSNorm splits into. K2-Horizon
+ * norms each half of its 2560-wide row separately (layernorm_num_groups 2);
+ * `norm_groups` is that count, 1 for everything else, and it is read by core
+ * because the final norm is core's. The per-head q/k norms above are never
+ * grouped by it.
+ *
  * A fourth is which layers rotate at all. SmolLM3 trains every fourth layer
  * with no positional encoding on q and k (NoPE): the layer still attends
  * causally, so its only sense of order is what the rotated layers below it
@@ -100,7 +106,7 @@ static void llama_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
     const llama_cfg *g = &g_cfg;
     float *q = c->s[0], *k = c->s[1], *v = c->s[2], *att = c->s[3];
 
-    pn_rmsnorm(c, c->xn, c->x, &L->attn_norm, T, m->hidden);
+    pn_rmsnorm_g(c, c->xn, c->x, &L->attn_norm, T, m->hidden, m->norm_groups);
     pn_matmul(c, q, c->xn, &L->wq, T);
     pn_matmul(c, k, c->xn, &L->wk, T);
     pn_matmul(c, v, c->xn, &L->wv, T);
@@ -109,6 +115,8 @@ static void llama_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
          * T*n_heads rows of head_dim is exactly the same memory */
         pn_rmsnorm(c, q, q, &L->q_norm, T * g->n_heads, g->head_dim);
         pn_rmsnorm(c, k, k, &L->k_norm, T * g->n_kv_heads, g->head_dim);
+        /* never m->norm_groups: that count divides the *hidden* row, and a
+         * per-head norm is already one group per head. */
     }
     if (!nope(g, l)) {
         pn_rope(c, q, T, p0, g->rope, g->n_heads, g->head_dim, g->q_dim);
@@ -118,7 +126,7 @@ static void llama_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
     pn_matmul(c, c->xn, att, &L->wo, T);
     pn_add(c, c->x, c->xn, (size_t)T * m->hidden);
 
-    pn_rmsnorm(c, c->xn, c->x, &L->ffn_norm, T, m->hidden);
+    pn_rmsnorm_g(c, c->xn, c->x, &L->ffn_norm, T, m->hidden, m->norm_groups);
     pn_matmul(c, c->s[4], c->xn, &L->w_gate, T);
     pn_matmul(c, c->s[5], c->xn, &L->w_up, T);
     pn_swiglu(c, c->s[4], c->s[5], (size_t)T * g->intermediate);

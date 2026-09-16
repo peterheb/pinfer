@@ -96,6 +96,14 @@ CARDS = {
     "lfm2": {
         "base": {"temperature": 0.3, "min_p": 0.15, "repeat": 1.05},
     },
+    # K2-Horizon's card: "Recommended settings: reasoning_effort='high',
+    # temperature=1.0, top_p=0.95, and at least 32,768 output tokens", said
+    # again under its own "Sampling parameters" heading. Its
+    # generation_config.json carries only the token ids, so the card is all
+    # there is. The model always reasons, so there is one set and no "think".
+    "k2-horizon": {
+        "base": {"temperature": 1.0, "top_p": 0.95},
+    },
 }
 
 
@@ -120,7 +128,8 @@ def family(arch, chat, name=""):
         if "lfm2.5" not in hint and "lfm2" in hint:
             return "lfm2"
         return "lfm2.5"
-    return {tokblob.CHAT_GRANITE42: "granite4.2",
+    return {tokblob.CHAT_K2: "k2-horizon",
+            tokblob.CHAT_GRANITE42: "granite4.2",
             tokblob.CHAT_SMOLLM3: "smollm3",
             tokblob.CHAT_CHATML_THINK: "minicpm5-1b",
             tokblob.CHAT_CHATML_THINK_ALL: "minicpm5-2b"}.get(chat, "")

@@ -42,6 +42,29 @@ import tempfile
 
 THINK_REPLY = "<think>\nThe user said hello. Keep it short.\n</think>\n\nHello!"
 
+# K2-Horizon's Jinja refuses an assistant message that carries no reasoning
+# field - `raise_exception("Assistant message is missing a thinking field")` -
+# because its assistant turn is always a reasoning block followed by an
+# answer, and the field is where the reasoning goes. pinfer keeps the whole
+# thing in `content`, which is what the model actually generated, so the split
+# is made here at the one marker both sides agree on. A turn with no marker in
+# it never reasoned and gets an empty field, which is what the Jinja renders
+# as an empty block.
+K2_THINK_CLOSE = "</ifm|think>"
+
+
+def split_think(msgs, close):
+    """Assistant `content` split into (think, content) at `close`."""
+    out = []
+    for m in msgs:
+        if m.get("role") != "assistant":
+            out.append(m)
+            continue
+        think, marker, rest = (m.get("content") or "").partition(close)
+        out.append(dict(m, think=think if marker else "",
+                        content=rest if marker else (m.get("content") or "")))
+    return out
+
 MULTILINE = """Here is a list:
 
   1. first
@@ -147,6 +170,9 @@ class Reference:
         rejects an unknown keyword on some versions and silently ignores it on
         others, so each is passed only where it appears in the template."""
         kw = {}
+        # the one template here that takes reasoning as its own field
+        if self.reads("message.think"):
+            msgs = split_think(msgs, K2_THINK_CLOSE)
         if self.reads("enable_thinking"):
             kw["enable_thinking"] = bool(think)
         if effort is not None and self.reads("reasoning_effort"):

@@ -671,6 +671,98 @@ static void render_llama3(pn_chat *c, int gen) {
     if (gen) app(c, "<|start_header_id|>assistant<|end_header_id|>\n\n");
 }
 
+/* ------------------------------------------------------------------ k2 -- */
+/*
+ * K2-Horizon. ChatML's shape with IFM's spellings and one structural
+ * difference, and each of the four details below changes the ids.
+ *
+ *   - the markers are <|ifm|im_start|> and <|ifm|im_end|>, each a single
+ *     token in this vocabulary. The ChatML spellings are not in it at all, so
+ *     rendering this family with the plain ChatML template would feed the
+ *     model text it has never seen, byte by byte, and nothing would say so.
+ *   - no newline separates turns. Every other ChatML template here writes
+ *     "<|im_end|>\n"; this one's Jinja closes the turn and starts the next
+ *     immediately.
+ *   - the template opens with bos, which is <|ifm|begin_of_text|>. It comes
+ *     from the template rather than from the tokenizer, the same way
+ *     MiniCPM5's <s> does.
+ *   - every assistant turn carries a reasoning block, and there is no switch
+ *     in the Jinja that removes it: the generation prompt always ends
+ *     "<|ifm|im_start|>assistant\n<ifm|think>\n". So --think is not a mode for
+ *     this family, exactly as it is not for LFM2.5-2.6B.
+ *
+ * The Jinja takes an assistant turn's reasoning as a separate `think` field
+ * and writes "<ifm|think>\n{think}</ifm|think>{content}". What the model
+ * generated, and what pn_chat holds, is the one string after the opening
+ * marker - "{think}</ifm|think>{content}" - so replaying it verbatim behind a
+ * "<ifm|think>\n" reproduces the Jinja exactly. A turn with no closing marker
+ * in it never reasoned, and gets the empty block the Jinja writes for an
+ * empty field rather than having its answer swallowed into the reasoning.
+ *
+ * reasoning_effort picks the marker the generation prompt opens with:
+ * <ifm|think> for high (the Jinja's default), <ifm|think_fast> for medium and
+ * <ifm|think_faster> for low. It is the second template here to read the
+ * keyword and the first to change the ids for every value of it, so the
+ * closing marker the generation loop watches for has to move with it - see
+ * k2_markers below, which both this renderer and pn_chat_think_spec call.
+ */
+#define K2_START "<|ifm|im_start|>"
+#define K2_END   "<|ifm|im_end|>"
+#define K2_THINK_OPEN  "<ifm|think>"
+#define K2_THINK_CLOSE "</ifm|think>"
+
+/* K2-Horizon's three reasoning_effort levels are three different reasoning
+ * markers, and the generation loop has to watch for the closing one that
+ * matches the marker the prompt opened. So the effort reaches both this
+ * renderer and pn_chat_think_spec, and the mapping lives in one place.
+ * An unset or unrecognised effort is the Jinja's own default, "high".
+ *
+ * Only the *generation prompt* varies: the Jinja picks a past assistant
+ * turn's marker from which reasoning field that message carries, not from
+ * reasoning_effort, so a replayed turn is always <ifm|think>. */
+static void k2_markers(const char *effort, const char **open, const char **close) {
+    if (effort && !strcmp(effort, "medium")) {
+        *open = "<ifm|think_fast>";   *close = "</ifm|think_fast>";
+    } else if (effort && !strcmp(effort, "low")) {
+        *open = "<ifm|think_faster>"; *close = "</ifm|think_faster>";
+    } else {
+        *open = K2_THINK_OPEN;        *close = K2_THINK_CLOSE;
+    }
+}
+
+/* one "<|ifm|im_start|>{role}\n{content}<|ifm|im_end|>" turn, no separator */
+static void app_k2_turn(pn_chat *c, const char *role, const char *content) {
+    app(c, K2_START); app(c, role); app(c, "\n");
+    app(c, content);
+    app(c, K2_END);
+}
+
+static void render_k2(pn_chat *c, int gen) {
+    app(c, "<|ifm|begin_of_text|>");
+    /* the lead system turn is lifted out of the message list; the Jinja emits
+     * it whenever the first message is a system one, empty content included */
+    int has_sys = c->n > 0 && !strcmp(c->msgs[0].role, "system");
+    if (has_sys) app_k2_turn(c, "system", c->msgs[0].content);
+    for (int i = 0; i < c->n; i++) {
+        if (i == 0 && has_sys) continue;
+        const char *r = c->msgs[i].role, *m = c->msgs[i].content;
+        if (!strcmp(r, "assistant")) {
+            app(c, K2_START); app(c, "assistant\n"); app(c, K2_THINK_OPEN); app(c, "\n");
+            if (!strstr(m, K2_THINK_CLOSE)) app(c, K2_THINK_CLOSE);
+            app(c, m);
+            app(c, K2_END);
+        } else if (!strcmp(r, "user") || !strcmp(r, "system")) {
+            app_k2_turn(c, r, m);
+        }
+    }
+    if (gen) {
+        const char *open, *close;
+        k2_markers(c->effort, &open, &close);
+        app(c, K2_START); app(c, "assistant\n");
+        app(c, open); app(c, "\n");
+    }
+}
+
 /* ------------------------------------------------------------ dispatch -- */
 
 static const char *user_open(uint32_t id) {
@@ -678,6 +770,7 @@ static const char *user_open(uint32_t id) {
     case PN_CHAT_SPARK:   return SPARK_SOS "<|User|>";
     case PN_CHAT_LLAMA3:  return "<|start_header_id|>user<|end_header_id|>";
     case PN_CHAT_GRANITE: return GRANITE_SOR "user" GRANITE_EOR;
+    case PN_CHAT_K2:      return K2_START "user";
     default:              return IM_START "user";
     }
 }
@@ -695,6 +788,7 @@ const char *pn_chat_name(uint32_t chat_id) {
     case PN_CHAT_CHATML_THINK_ALL: return "chatml+think-all";
     case PN_CHAT_LFM2_THINK:   return "lfm2+think";
     case PN_CHAT_SMOLLM3:      return "smollm3";
+    case PN_CHAT_K2:           return "k2";
     default:                   return "?";
     }
 }
@@ -711,7 +805,8 @@ const char *pn_chat_name(uint32_t chat_id) {
     "\n\nConsidering the limited time by the user, I have to give the solution " \
     "based on the thinking directly now.\n"
 
-int pn_chat_think_spec(uint32_t chat_id, int thinking, pn_think_spec *sp) {
+int pn_chat_think_spec(uint32_t chat_id, int thinking, const char *effort,
+                       pn_think_spec *sp) {
     memset(sp, 0, sizeof *sp);
     sp->open = "<think>";
     sp->close = "</think>";
@@ -721,6 +816,12 @@ int pn_chat_think_spec(uint32_t chat_id, int thinking, pn_think_spec *sp) {
     /* LFM2.5-2.6B always reasons: there is no switch in its Jinja, so the
      * block is open whatever --think says */
     case PN_CHAT_LFM2_THINK:
+        sp->prompt_opens = 1;
+        return 1;
+    /* K2-Horizon always reasons too, and which of its three markers the
+     * prompt opened depends on the effort */
+    case PN_CHAT_K2:
+        k2_markers(effort, &sp->open, &sp->close);
         sp->prompt_opens = 1;
         return 1;
     case PN_CHAT_CHATML_THINK:
@@ -760,6 +861,7 @@ const char *pn_chat_render(pn_chat *c, int add_generation_prompt) {
     case PN_CHAT_CHATML_THINK_ALL: render_chatml_think_all(c, add_generation_prompt); break;
     case PN_CHAT_LFM2_THINK:   render_lfm2_think(c, add_generation_prompt); break;
     case PN_CHAT_SMOLLM3:      render_smollm3(c, add_generation_prompt); break;
+    case PN_CHAT_K2:           render_k2(c, add_generation_prompt); break;
     default: pn_die("chat template %u is not one this build knows", c->id);
     }
     return c->buf;

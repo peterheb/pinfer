@@ -91,6 +91,7 @@ class PnfWeights:
         c = geometry(pr)
         c.update(theta=pr["rope_theta"], qk_norm=bool(pr.get("qk_norm", 0)),
                  nope=int(pr.get("nope_interval", 0)),
+                 norm_groups=int(pr.get("norm_groups", 1)),
                  mu_e=1.0, attn_scale=1.0 / np.sqrt(float(c["head_dim"])),
                  mu_r=1.0, logits_scaling=1.0, fused_mlp=False, inter=0)
         return c
@@ -129,15 +130,13 @@ class HfWeights:
     """The bf16 checkpoint, converted to float64 exactly (bf16 -> f32 is a shift)."""
 
     def __init__(self, path):
-        from .convert import Safetensors, nope_interval
+        from .convert import Safetensors, nope_interval, rope_theta_of
         self.st = Safetensors(path)
         cfg = json.load(open(os.path.join(path, "config.json")))
         hidden = cfg["hidden_size"]
         n_heads = cfg["num_attention_heads"]
         head_dim = cfg.get("head_dim") or hidden // n_heads
-        theta = cfg.get("rope_theta", 10000.0)
-        if isinstance(cfg.get("rope_parameters"), dict):
-            theta = cfg["rope_parameters"].get("rope_theta", theta)
+        theta = rope_theta_of(cfg)
         # The checkpoint is the *unfolded* model, so the four Granite scalars
         # are applied here exactly where modeling_granite.py applies them. That
         # is the point of this comparison: the .pnf has them folded into its
@@ -152,6 +151,7 @@ class HfWeights:
                         theta=theta,
                         qk_norm=self.st.has("model.layers.0.self_attn.q_norm.weight"),
                         nope=nope_interval(cfg, cfg["num_hidden_layers"]),
+                        norm_groups=int(cfg.get("layernorm_num_groups", 1) or 1),
                         tied=bool(cfg.get("tie_word_embeddings", False)),
                         mu_e=gs["mu_e"] if gs else 1.0,
                         attn_scale=(gs["alpha"] if gs
@@ -230,8 +230,20 @@ class HfWeights:
 
 # --------------------------------------------------------------- forward ---
 
-def rmsnorm(x, w, eps):
-    return (x / np.sqrt((x * x).mean(-1, keepdims=True) + eps)) * w
+def rmsnorm(x, w, eps, groups=1):
+    """RMSNorm over the last axis, or over each of `groups` equal slices of it.
+
+    K2-Horizon splits the hidden row into `layernorm_num_groups` chunks and
+    gives each its own scale; the weight stays full width and is applied after
+    the chunks are put back together. `groups == 1` is left as the single
+    expression it always was, so every other model's reference is unchanged
+    down to the last bit."""
+    if groups == 1:
+        return (x / np.sqrt((x * x).mean(-1, keepdims=True) + eps)) * w
+    shape = x.shape
+    g = x.reshape(*shape[:-1], groups, shape[-1] // groups)
+    g = g / np.sqrt((g * g).mean(-1, keepdims=True) + eps)
+    return g.reshape(shape) * w
 
 
 def rope_table(n, head_dim, theta):
@@ -278,6 +290,9 @@ def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True):
     cos, sin = rope_table(T, hd, c["theta"])
     scale = c.get("attn_scale", 1.0 / np.sqrt(float(hd)))
     nope = int(c.get("nope", 0))
+    # how many groups a hidden-width norm splits into; 1 everywhere but
+    # K2-Horizon. The per-head q/k norms below are never grouped by it.
+    ng = int(c.get("norm_groups", 1))
     mask = np.triu(np.full((T, T), -np.inf), k=1)
     hs = [x.copy()] if hidden_states else None
 
@@ -289,7 +304,7 @@ def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True):
         return y
 
     for l in range(c["n_layers"]):
-        h = rmsnorm(x, W.vec("l%d.attn_norm" % l), eps)
+        h = rmsnorm(x, W.vec("l%d.attn_norm" % l), eps, ng)
         q = lin("l%d.wq" % l, h).reshape(T, n_heads, hd)
         k = lin("l%d.wk" % l, h).reshape(T, n_kv, hd)
         v = lin("l%d.wv" % l, h).reshape(T, n_kv, hd)
@@ -314,7 +329,7 @@ def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True):
         o = np.transpose(p @ vh, (1, 0, 2)).reshape(T, n_heads * hd)
         x = x + mu_r * lin("l%d.wo" % l, o)
 
-        h = rmsnorm(x, W.vec("l%d.ffn_norm" % l), eps)
+        h = rmsnorm(x, W.vec("l%d.ffn_norm" % l), eps, ng)
         g = lin("l%d.w_gate" % l, h)
         u = lin("l%d.w_up" % l, h)
         act = (g / (1.0 + np.exp(-g))) * u                 # silu(gate) * up
@@ -328,7 +343,7 @@ def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True):
 
     if not head:
         return (None, np.stack(hs)) if hidden_states else None
-    x = rmsnorm(x, W.vec("final_norm"), eps)
+    x = rmsnorm(x, W.vec("final_norm"), eps, ng)
     logits = linear(W.mat("embedding" if c["tied"] else "lm_head"), x)
     logits = logits / c.get("logits_scaling", 1.0)
     return (logits, np.stack(hs)) if hidden_states else logits

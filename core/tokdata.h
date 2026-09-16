@@ -44,6 +44,7 @@ enum {
     PN_PRETOK_GPT2   = 3,   /* Digits(individual) + the GPT-2 alternation      (SmolLM2) */
     PN_PRETOK_QWEN35 = 4,   /* the llama-3 alternation with marks and single digits (Qwen3.5) */
     PN_PRETOK_GRANITE42 = 5,/* the GPT-2 alternation alone, no digit Split      (Granite 4.2) */
+    PN_PRETOK_K2     = 6,   /* LFM2's digits and symbols, marks and joiners in the word, NFC (K2-Horizon) */
     PN_PRETOK_COUNT
 };
 
@@ -60,6 +61,7 @@ enum {
     PN_CHAT_CHATML_THINK_ALL = 8, /* chatml+think, every past assistant turn keeps its block (MiniCPM5-2B) */
     PN_CHAT_LFM2_THINK   = 9,   /* lfm2 whose generation prompt opens <think>; always reasons (LFM2.5-2.6B) */
     PN_CHAT_SMOLLM3      = 10,  /* ChatML, an unclosed metadata system turn, /think or /no_think (SmolLM3) */
+    PN_CHAT_K2           = 11,  /* bos + ChatML spelled <|ifm|im_start|>, always opens <ifm|think> (K2-Horizon) */
     PN_CHAT_COUNT
 };
 
