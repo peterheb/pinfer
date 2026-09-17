@@ -35,7 +35,9 @@ from . import gendefaults, pnf
 ORDER = ("family", "params", "source", "source_file", "revision", "source_sha256",
          "source_url", "card", "homepage",
          "license", "license_name", "license_link", "credit", "notice",
-         "recipe", "converter", "converted", "pinfer_min")
+         "recipe", "imatrix", "converter", "converted", "pinfer_min")
+# `imatrix` is the importance-matrix file a K-quant build from bf16 used; it is
+# not derivable from the tensor table the way `recipe` is, so it rides here.
 
 # Front-matter fields that name who made the model. HuggingFace has no standard
 # one, so this is the short list of what cards actually use; a card with none of

@@ -6,6 +6,7 @@
     "release_date": "The vendor repo's HuggingFace createdAt, date part, UTC. A proxy for the announcement, not the announcement: repos are sometimes created days early.",
     "source.kind": "official GGUF = the vendor's own quantized file; third-party GGUF = someone else's repack; bf16 checkpoint = safetensors, quantized by our converter.",
     "build.weight_type": "The .pnf header's type. q4_1 files may still hold q8_0 tensors; bytes_by_type is the honest breakdown.",
+    "build.imatrix": "For a K-quant build from bf16, the importance-matrix file (pinfer-tools imatrix) the encoder used; null = scale search only, or not a K build.",
     "pi5": "syl-demo, 4 GB Pi 5, 5 A supply, performance governor, lightdm stopped. `measured` says which batch: 2026-09-15 rows are README's table, taken BEFORE the row-hole fix (+5.5% decode on rows wider than ~1900 B) and stale low; 2026-09-16 rows are medians of three alternating pairs on the current build. null = does not fit 4 GB.",
     "pi5_8gb": "the 8 GB Pi 5 at 192.168.86.91, metal case, EEPROM 2025-05-08, performance governor, -c 2048. Present only on the files that do not fit 4 GB.",
     "quality.reference_max_logit_diff": "Max absolute logit difference, engine vs the float64 numpy reference on the same .pnf. null = not run for this model.",
@@ -39,19 +40,20 @@
       },
       "build": {
         "file": "granite-4.0-1b.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0 --promote w_down,wv",
-        "size_bytes": 1277862272,
-        "size_mb": 1277.9,
+        "recipe": "convert --type q4_k --lmhead q6_k",
+        "size_bytes": 1071128960,
+        "size_mb": 1071.1,
         "bytes_by_type": {
           "f32": 663552,
-          "q4_1": 655360000,
-          "q8_0": 619446272
+          "q4_k": 589824000,
+          "q6_k": 478248960
         },
-        "payload_sha256": "5dd9df1b0084c4fbbf78680aa3a482a4b056556f91e72a0430747a31ddf540b1",
-        "converter": "pinfer-tools 0.2.0 7065ba1",
-        "converted": "2026-09-16",
+        "imatrix": "granite-4.0-1b.npz",
+        "payload_sha256": "84da16aeb8c8746d7f6c7f99a81e37a61c6f56958eac27bbf82a7cf11c8ede04",
+        "converter": "pinfer-tools 0.2.0 2cdbf8d",
+        "converted": "2026-09-17",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -62,18 +64,18 @@
         "kv_kb_per_token": 80.0
       },
       "pi5": {
-        "read_mb_per_token": 1275.5,
+        "read_mb_per_token": 1068.7,
         "prefill_tok_s": null,
         "decode_tok_s": null,
         "context": 4096,
-        "measured": "pending: file changed 2026-09-16"
+        "measured": "pending: file changed 2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
-        "ppl_vs_f32_pct": 4.49
+        "ppl_vs_f32_pct": 2.11
       },
-      "notes": "Ships as q4_1 with wv and w_down at q8_0 (--promote wv,w_down) since 2026-09-16: +17.03% -> +4.49% of perplexity against q8_0 (t 2.82) for +14.9% of bytes, measured on the Pi 5 as +15.0% of decode time. Scalars folded at conversion; the fold was tested and is NOT what makes Granite sensitive (folded and raw quantize to identical error)."
+      "notes": "Ships as --type q4_k with an importance matrix (2026-09-17): 1071.1 MB, +2.11% vs q8_0, t 2.09 - smaller than the q4_1 (1112.7, +17.03%) and the promoted q4_1 (1277.9, +4.49%) it replaces. q6_k is 1341.5 MB at +0.78%. Its first q4_k build was perplexity 1760 from the fold bug; fixed."
     },
     {
       "id": "granite-4.0-350m",
@@ -102,18 +104,19 @@
       },
       "build": {
         "file": "granite-4.0-350m.pnf",
-        "weight_type": "q8_0",
+        "weight_type": "q6_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q8_0 --lmhead q8_0",
-        "size_bytes": 376954560,
-        "size_mb": 377.0,
+        "recipe": "convert --type q6_k --lmhead q6_k",
+        "size_bytes": 291626752,
+        "size_mb": 291.6,
         "bytes_by_type": {
           "f32": 233472,
-          "q8_0": 374341632
+          "q6_k": 289013760
         },
-        "payload_sha256": "04a25151d3babfbcebfb4b32a6556c5d29c8f49659b964ceea7c7a31357ea5f0",
-        "converter": "pinfer-tools 0.2.0 bfcae00",
-        "converted": "2026-09-16",
+        "imatrix": "granite-4.0-350m.npz",
+        "payload_sha256": "2ffc0c2e28fcedc0a394e86641c5bf44f309c189a7d69f55d2554d1488e5fbd2",
+        "converter": "pinfer-tools 0.2.0 2cdbf8d",
+        "converted": "2026-09-17",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -124,18 +127,18 @@
         "kv_kb_per_token": 28.0
       },
       "pi5": {
-        "read_mb_per_token": 374.6,
-        "prefill_tok_s": 395.4,
-        "decode_tok_s": 29.6,
+        "read_mb_per_token": 289.2,
+        "prefill_tok_s": null,
+        "decode_tok_s": null,
         "context": 4096,
-        "measured": "2026-09-16"
+        "measured": "pending: file changed 2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
-        "ppl_vs_f32_pct": 0.33
+        "ppl_vs_f32_pct": -0.08
       },
-      "notes": "Promoted to --type q8_0 on 2026-09-16, and the clearest case in the fleet: q4_1 from bf16 cost +44.81% of perplexity against f32 (t 14.82) - 3.3x what SmolLM2-360M pays at the same size, which points at Granite 4's scalar fold changing the magnitudes a per-32 scale must cover (hypothesis, unconfirmed). syl-demo: decode 42.0 -> 29.6 tok/s (-29.5%), prefill unchanged, file 267.8 -> 377.0 MB. q8_0 vs f32 on this model is +0.33%, t 1.28, indistinguishable."
+      "notes": "Ships as --type q6_k from bf16 with an importance matrix (2026-09-17): 291.6 MB, -0.08% vs f32, t -0.17 - indistinguishable - at 77% of q8_0's bytes. Its q4_k+imatrix is 244.3 MB at +3.91%. A fold bug (the tied rescale put the K-quants' fp16 super-scales in subnormals) was found and fixed on this model; the README has the whole story. The scalar fold now lives in the final norm weight; the residual stream is HF's own."
     },
     {
       "id": "granite-4.2-3b",
@@ -174,6 +177,7 @@
           "q4_1": 1569587200,
           "q8_0": 1219952640
         },
+        "imatrix": null,
         "payload_sha256": "9eee4924808bd531b167bb57bf4ee8ce24d6c01fa02941aad07097310782841b",
         "converter": "pinfer-tools 0.2.0 7065ba1",
         "converted": "2026-09-16",
@@ -237,6 +241,7 @@
           "q4_1": 5237637120,
           "q8_0": 436731904
         },
+        "imatrix": null,
         "payload_sha256": "71ca3ea60c29f138360e13a85c3de8c41dc2a16be138f442108fefd29475a7bd",
         "converter": "pinfer-tools 0.2.0 5cfa283",
         "converted": "2026-09-15",
@@ -301,6 +306,7 @@
           "q4_k": 482844672,
           "q6_k": 180311040
         },
+        "imatrix": null,
         "payload_sha256": "0a2283364131fc473f3197fc5ebd666e40909be0e192b3bab995e18b397b209b",
         "converter": "pinfer-tools 0.2.0 1509150",
         "converted": "2026-09-16",
@@ -357,6 +363,7 @@
           "f32": 747520,
           "q4_1": 3161292800
         },
+        "imatrix": null,
         "payload_sha256": "f91db0500d65f8c66eef1f9a1ffde1474793200a6e548a1c2749d6bf26f68bf0",
         "converter": "pinfer-tools 0.2.0 642b0b0",
         "converted": "2026-09-16",
@@ -414,6 +421,7 @@
           "q4_1": 647495680,
           "q8_0": 142606336
         },
+        "imatrix": null,
         "payload_sha256": "22d35b97caf9ebc947fc05abd8cff98cc1ad998da55b8809181a681ead5393d6",
         "converter": "pinfer-tools 0.2.0 5cfa283",
         "converted": "2026-09-15",
@@ -477,6 +485,7 @@
           "q4_1": 1521745920,
           "q8_0": 278528000
         },
+        "imatrix": null,
         "payload_sha256": "4fd36f8879129ed6610c960e5c99fe829ada2caafb21259b4b5e295dd61501f1",
         "converter": "pinfer-tools 0.2.0 5cfa283",
         "converted": "2026-09-15",
@@ -540,6 +549,7 @@
           "q4_1": 101580800,
           "q8_0": 71303168
         },
+        "imatrix": null,
         "payload_sha256": "16ea6be93c5625b6f27643846f1f77bedc496939da9cd65695ef05b90110642c",
         "converter": "pinfer-tools 0.2.0 5cfa283",
         "converted": "2026-09-15",
@@ -603,6 +613,7 @@
           "q4_1": 179568640,
           "q8_0": 71303168
         },
+        "imatrix": null,
         "payload_sha256": "573f046eecbe69574ee17c34883c6be66bb551d75472a8fa339d1db05b9707db",
         "converter": "pinfer-tools 0.2.0 5cfa283",
         "converted": "2026-09-15",
@@ -656,19 +667,20 @@
       },
       "build": {
         "file": "llama-3.2-1b.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0 --promote w_down,wv",
-        "size_bytes": 1017172672,
-        "size_mb": 1017.2,
+        "recipe": "convert --type q4_k --lmhead q6_k",
+        "size_bytes": 841491072,
+        "size_mb": 841.5,
         "bytes_by_type": {
           "f32": 270336,
-          "q4_1": 429916160,
-          "q8_0": 582123520
+          "q4_k": 386924544,
+          "q6_k": 449433600
         },
-        "payload_sha256": "f9e40e3930d0214941386598250a176ca6567dbfd0e4bd4f5784f1feaa5c93f1",
-        "converter": "pinfer-tools 0.2.0 7065ba1",
-        "converted": "2026-09-16",
+        "imatrix": "llama-3.2-1b.npz",
+        "payload_sha256": "80563b0fe8b6b3caa65095babb324438884f2588be2d629dc99b7ecd63531ef5",
+        "converter": "pinfer-tools 0.2.0 2cdbf8d",
+        "converted": "2026-09-17",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -679,18 +691,18 @@
         "kv_kb_per_token": 32.0
       },
       "pi5": {
-        "read_mb_per_token": 1012.3,
+        "read_mb_per_token": 836.6,
         "prefill_tok_s": null,
         "decode_tok_s": null,
         "context": 4096,
-        "measured": "pending: file changed 2026-09-16"
+        "measured": "pending: file changed 2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": 0.011,
-        "ppl_vs_f32_pct": 3.76
+        "ppl_vs_f32_pct": 2.29
       },
-      "notes": "Gated: needs a HuggingFace account with access. llama3.2 licence, not Apache-2.0. Ships promoted (wv, w_down at q8_0) since 2026-09-16: +10.63% -> +3.76% (t 5.38) for +14% of bytes. A 2024 model kept where it is easy."
+      "notes": "Gated: needs a HuggingFace account with access. llama3.2 licence, not Apache-2.0. Ships as --type q4_k with an importance matrix (2026-09-17): 841.5 MB, +2.29% vs q8_0, t 3.32 - smaller than both the q4_1 (892.4, +10.63%) and the promoted q4_1 (1017.2, +3.76%). q6_k is 1018.8 MB at +0.48%."
     },
     {
       "id": "llama-3.2-3b",
@@ -729,6 +741,7 @@
           "q4_1": 1266155520,
           "q8_0": 1260896256
         },
+        "imatrix": null,
         "payload_sha256": "dab189b4bad8909d982bf1fedac1472fc72cbfeace6afaddad4a1440c0917b38",
         "converter": "pinfer-tools 0.2.0 7065ba1",
         "converted": "2026-09-16",
@@ -792,6 +805,7 @@
           "q4_k": 444579840,
           "q6_k": 238049280
         },
+        "imatrix": null,
         "payload_sha256": "2ff2bc1c4908f089d7fad366f3b68f04834f8127392e3ba9fa43a351e11133b4",
         "converter": "pinfer-tools 0.2.0 a297c5d",
         "converted": "2026-09-16",
@@ -855,6 +869,7 @@
           "q4_k": 1110343680,
           "q6_k": 445132800
         },
+        "imatrix": null,
         "payload_sha256": "0fb3f04ba775f2f8e88d1c41a0a6a4a993b76be7f38e5d76acc002405db027f2",
         "converter": "pinfer-tools 0.2.0 a297c5d",
         "converted": "2026-09-16",
@@ -908,19 +923,19 @@
       },
       "build": {
         "file": "qwen3.5-0.8b.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q6_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0",
-        "size_bytes": 591263424,
-        "size_mb": 591.3,
+        "recipe": "convert --type q6_k --lmhead q6_k",
+        "size_bytes": 626755328,
+        "size_mb": 626.8,
         "bytes_by_type": {
           "f32": 4353280,
-          "q4_1": 310640640,
-          "q8_0": 270172160
+          "q6_k": 616304640
         },
-        "payload_sha256": "e64776a2560cff302f63872d5468f123d61ba0f4214f85c074edac198c88ec15",
-        "converter": "pinfer-tools 0.2.0 5cfa283",
-        "converted": "2026-09-15",
+        "imatrix": null,
+        "payload_sha256": "de78b37a136ed58a2cea0e93cd90840d85eb904b7541d65fbb3ff74a1bbab1d4",
+        "converter": "pinfer-tools 0.2.0 2cdbf8d",
+        "converted": "2026-09-17",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -931,18 +946,18 @@
         "kv_kb_per_token": 12.0
       },
       "pi5": {
-        "read_mb_per_token": 584.9,
-        "prefill_tok_s": 147.4,
-        "decode_tok_s": 17.0,
+        "read_mb_per_token": 620.7,
+        "prefill_tok_s": null,
+        "decode_tok_s": null,
         "context": 4096,
-        "measured": "2026-09-15"
+        "measured": "pending: file changed 2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": 0.0027,
-        "ppl_vs_f32_pct": 6.52
+        "ppl_vs_f32_pct": 0.31
       },
-      "notes": "q4_1 from bf16 costs +6.52% perplexity against f32 on the same text that puts K2-Horizon-0.9B at +12.15% \u2014 the one control we have on how model-specific that cost is. No vendor GGUF, so there is nothing to repack. Eighteen of 24 layers keep a [16][128][128] fp32 recurrent state: 37.8 MB read and written every token, on top of the weight bytes, that no weight format changes."
+      "notes": "Ships as --type q6_k from bf16 (2026-09-17): 626.8 MB, +0.31% vs q8_0, t 0.93 - lossless, 6% larger than the q4_1 (591.3, +6.52%) it replaces. No importance matrix: the qwen35 arch has no numpy reference, so the K-quants use the scale search alone (its q4_k is 522.1 MB at +3.39%). Eighteen of 24 layers keep a [16][128][128] fp32 recurrent state: 37.8 MB read and written every token that no weight format changes."
     },
     {
       "id": "qwen3.5-2b",
@@ -981,6 +996,7 @@
           "q4_1": 857210880,
           "q8_0": 540344320
         },
+        "imatrix": null,
         "payload_sha256": "dbb72b6f439be787e9d8bf3b16c4c0a59a2815d3f6c95a0be7ddaf65c3311ea0",
         "converter": "pinfer-tools 0.2.0 5cfa283",
         "converted": "2026-09-15",
@@ -1044,6 +1060,7 @@
           "q4_1": 2228224000,
           "q8_0": 675430400
         },
+        "imatrix": null,
         "payload_sha256": "079abc678376e6a431b4a771fd6bd7513a0592ca6165b5b461ab6dce137e3abf",
         "converter": "pinfer-tools 0.2.0 5cfa283",
         "converted": "2026-09-15",
@@ -1107,6 +1124,7 @@
           "q4_1": 4320133120,
           "q8_0": 1080688640
         },
+        "imatrix": null,
         "payload_sha256": "d4a90a541d49bb31149eb36e30f41ca2b775b264e9e402a2908c2cc3e9995601",
         "converter": "pinfer-tools 0.2.0 5cfa283",
         "converted": "2026-09-15",
@@ -1161,19 +1179,20 @@
       },
       "build": {
         "file": "smollm2-1.7b.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0 --promote w_down,wv",
-        "size_bytes": 1335383040,
-        "size_mb": 1335.4,
+        "recipe": "convert --type q4_k --lmhead q6_k",
+        "size_bytes": 1119900736,
+        "size_mb": 1119.9,
         "bytes_by_type": {
           "f32": 401408,
-          "q4_1": 692060160,
-          "q8_0": 641728512
+          "q4_k": 622854144,
+          "q6_k": 495452160
         },
-        "payload_sha256": "50721db4d95689ad5781fc4dff4dc8a928ab785249f5b6483f50255f50815b13",
-        "converter": "pinfer-tools 0.2.0 7065ba1",
-        "converted": "2026-09-16",
+        "imatrix": "smollm2-1.7b.npz",
+        "payload_sha256": "40763b04448eb12c5dd8b537211b15e5fe316cc73ec75a55def0ca84d840dbbc",
+        "converter": "pinfer-tools 0.2.0 2cdbf8d",
+        "converted": "2026-09-17",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1184,18 +1203,18 @@
         "kv_kb_per_token": 192.0
       },
       "pi5": {
-        "read_mb_per_token": 1334.2,
+        "read_mb_per_token": 1118.7,
         "prefill_tok_s": null,
         "decode_tok_s": null,
         "context": 2048,
-        "measured": "pending: file changed 2026-09-16"
+        "measured": "pending: file changed 2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
-        "ppl_vs_f32_pct": 4.11
+        "ppl_vs_f32_pct": 2.42
       },
-      "notes": "Ships promoted since 2026-09-16: +13.56% -> +4.11% (t 4.88) for +20% of bytes. A 2024 model kept where it is easy."
+      "notes": "Ships as --type q4_k with an importance matrix (2026-09-17): 1119.9 MB, +2.42% vs q8_0, t 2.63 - the size of the q4_1 it started from (1115.2, +13.56%) at a fifth of the cost, and 16% smaller than the promoted q4_1 (1335.4, +4.11%). A 2024 model kept where it is easy."
     },
     {
       "id": "smollm2-135m",
@@ -1233,6 +1252,7 @@
           "f32": 140544,
           "q8_0": 145133568
         },
+        "imatrix": null,
         "payload_sha256": "90f962eb0ee5fd302acd9e3893b200235bec4830fc5ca390f4d8d8271456cd9e",
         "converter": "pinfer-tools 0.2.0 bfcae00",
         "converted": "2026-09-16",
@@ -1295,6 +1315,7 @@
           "f32": 249600,
           "q8_0": 385548288
         },
+        "imatrix": null,
         "payload_sha256": "818276721cfc35619094a0ac5939956a1afcf80a11c05a442ec0546a9e18a511",
         "converter": "pinfer-tools 0.2.0 bfcae00",
         "converted": "2026-09-16",
@@ -1348,19 +1369,20 @@
       },
       "build": {
         "file": "smollm3-3b.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0 --promote w_down,wv",
-        "size_bytes": 2413831360,
-        "size_mb": 2413.8,
+        "recipe": "convert --type q4_k --lmhead q6_k",
+        "size_bytes": 2021831936,
+        "size_mb": 2021.8,
         "bytes_by_type": {
           "f32": 598016,
-          "q4_1": 1226833920,
-          "q8_0": 1181515776
+          "q4_k": 1104150528,
+          "q6_k": 912199680
         },
-        "payload_sha256": "06437fc3806ae422c20fa486e40202438e9b211d6fed76c3352719cc9381dddd",
-        "converter": "pinfer-tools 0.2.0 7065ba1",
-        "converted": "2026-09-16",
+        "imatrix": "smollm3-3b.npz",
+        "payload_sha256": "44bcb7344aac1d2de73f41c2913ad838995a7c376b6065adf51deb2bc3be2300",
+        "converter": "pinfer-tools 0.2.0 2cdbf8d",
+        "converted": "2026-09-17",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1371,18 +1393,18 @@
         "kv_kb_per_token": 72.0
       },
       "pi5": {
-        "read_mb_per_token": 2408.9,
+        "read_mb_per_token": 2016.9,
         "prefill_tok_s": null,
         "decode_tok_s": null,
         "context": 2048,
-        "measured": "pending: file changed 2026-09-16"
+        "measured": "pending: file changed 2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": 0.0056,
-        "ppl_vs_f32_pct": 0.72
+        "ppl_vs_f32_pct": 1.08
       },
-      "notes": "NoPE is one parameter on the llama arch (nope_interval). Ships promoted since 2026-09-16: +5.60% -> +0.72%, t 0.84 - within noise of q8_0 - for +18% of bytes. Writes today's date into the system turn."
+      "notes": "NoPE is one parameter on the llama arch (nope_interval). Ships as --type q4_k with an importance matrix (2026-09-17): 2021.8 MB, +1.08% vs q8_0, t 1.25 - within noise - 1% smaller than the q4_1 it started from (2042.2, +5.60%) and 16% smaller than the promoted q4_1 (2413.8, +0.72%). Writes today's date into the system turn. -c 2048 on a 4 GB board."
     },
     {
       "id": "spark-x2.5-1.7b",
@@ -1411,19 +1433,19 @@
       },
       "build": {
         "file": "spark-x2.5-1.7b.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q6_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0",
-        "size_bytes": 1189766144,
-        "size_mb": 1189.8,
+        "recipe": "convert --type q6_k --lmhead q6_k",
+        "size_bytes": 1405740032,
+        "size_mb": 1405.7,
         "bytes_by_type": {
           "f32": 2301952,
-          "q4_1": 899153920,
-          "q8_0": 285212672
+          "q6_k": 1400340480
         },
-        "payload_sha256": "cd958e7856c6ac716fc415a691bc757fe08f9c9273f529049e0022e56dea3a8f",
-        "converter": "pinfer-tools 0.2.0 5cfa283",
-        "converted": "2026-09-15",
+        "imatrix": null,
+        "payload_sha256": "fb7255697d14026c10cbe197ff97fea0f5f2793afc2b9b07dbfc14e62638c05b",
+        "converter": "pinfer-tools 0.2.0 2cdbf8d",
+        "converted": "2026-09-17",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1434,18 +1456,18 @@
         "kv_kb_per_token": 14.0
       },
       "pi5": {
-        "read_mb_per_token": 1186.7,
-        "prefill_tok_s": 68.8,
-        "decode_tok_s": 10.0,
+        "read_mb_per_token": 1402.6,
+        "prefill_tok_s": null,
+        "decode_tok_s": null,
         "context": 4096,
-        "measured": "2026-09-15"
+        "measured": "pending: file changed 2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": 0.008,
-        "ppl_vs_f32_pct": 5.73
+        "ppl_vs_f32_pct": 0.75
       },
-      "notes": "Three layers in four are a 512-position sliding ring and stop growing."
+      "notes": "Ships as --type q6_k from bf16 (2026-09-17): 1405.7 MB, +0.75% vs q8_0, t 1.45 - lossless-class, +18% over the q4_1 (1189.8, +5.73%) it replaces. No importance matrix yet: the collector runs the llama reference only, though ref_spark exists. Its q4_k is an open anomaly: +9.62% (and +12.06% with wv at Q6_K), worse than q4_1, with normal per-tensor weight error, engine matching the float64 reference to 1e-3, and the int8 activation path exonerated (+11.99% with it off) - the sensitivity structure the K-quant's shared super-scale hits, which an imatrix should address. Three layers in four are a 512-position sliding ring and stop growing."
     },
     {
       "id": "spark-x2.5-4b",
@@ -1484,6 +1506,7 @@
           "q4_1": 2359296000,
           "q8_0": 356515840
         },
+        "imatrix": null,
         "payload_sha256": "0c238c72f061b0ceb71b34b4a48349192a11a08d1a86ddbc4d52ee4a5b07ffb8",
         "converter": "pinfer-tools 0.2.0 5cfa283",
         "converted": "2026-09-15",

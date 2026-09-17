@@ -205,11 +205,28 @@ def quantize_q6_k(x: np.ndarray, qw: np.ndarray | None = None) -> np.ndarray:
     return out.reshape(rows, nsb * 210)
 
 
+# The search is vectorised over every sub-block of what it is handed, and it
+# keeps six to eight [N, 32] float32 temporaries alive: on a 128k x 3072
+# embedding that is 1.6 GB each and a 13 GB peak, which is what a desktop's
+# memory watchdog kills a converter for. Rows are independent - a super-block
+# never crosses one - so the encoders take the tensor in row chunks of about
+# this many weights and the output is byte-identical to the whole-tensor call.
+CHUNK_WEIGHTS = 8 << 20
+
+
+def _by_rows(fn, x, qw):
+    rows, cols = x.shape
+    step = max(1, CHUNK_WEIGHTS // cols)
+    if rows <= step:
+        return fn(x, qw)
+    return np.concatenate([fn(x[r:r + step], qw) for r in range(0, rows, step)], axis=0)
+
+
 def quantize_rows(x: np.ndarray, type_: int, qw: np.ndarray | None = None) -> np.ndarray:
     if type_ == pnf.Q4_K:
-        return quantize_q4_k(x, qw)
+        return _by_rows(quantize_q4_k, x, qw)
     if type_ == pnf.Q6_K:
-        return quantize_q6_k(x, qw)
+        return _by_rows(quantize_q6_k, x, qw)
     return quant.quantize_rows(x, type_)
 
 
