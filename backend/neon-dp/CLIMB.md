@@ -5260,6 +5260,193 @@ of five, both engines on `LFM2.5-350M-QAD-Q4_0.gguf`: **pinfer 387.0 prefill /
 132.5 / 14.3**. We win decode by 6-9% while reading 15% more bytes, and lose
 prefill. The decode column is where this change lands.
 
+## The row layout, decided before the kernel
+
+The entry left this open and it is the one design choice in the change. A
+q4_0 block in ggml is 18 bytes — fp16 `d`, then sixteen nibble bytes — and an
+array of them is what the source file holds. Two ways to put it in a row:
+
+  1. copy the blocks whole, as q4_k and q6_k do. 18 is not a multiple of 16,
+     so this is q6_k's 2-byte alignment, which q6_k measured as free.
+  2. split the row into the two ascending runs this format already uses —
+     `[fp16 d * nb][pad to 16][uint8 q * nb*16]` — which is q8_0's scale run
+     with q4_1's quant run behind it.
+
+It is (2), and not because of the alignment. The alignment is a side effect:
+`pn_q40_qoff` IS `pn_q8_qoff`, so the quants start 16-byte aligned and the row
+length is 16-aligned too, which makes every row aligned. **The pad that buys
+it is zero bytes at every width the fleet runs** — it is `(-2*nb) mod 16`, and
+nb is a multiple of 8 at every LFM2.5 width (1024, 2048, 4608, 8192, 10752),
+so the four files came out at exactly the 164.4 / 234.7 / 727.4 / 1654.1 MB
+the entry's table priced, to the tenth of a megabyte. The alignment cost
+nothing, and unlike q6_k's it did not have to be measured to find that out.
+
+The reason is the decode kernel, and it is the row-hole section's. A row of
+whole 18-byte blocks interleaves the scales with the quants, so the group
+loop would take a 2-byte load every 18 bytes inside the SDOT stream — and the
+row-hole section is 2,000 words about what a second demand stream does to this
+memory system. Splitting gives q4_0 the same shape q8_0 has: one short scale
+run, pulled in a line at a time by `pn_pull1` before the group loop, and then
+a single ascending quant stream. A q4_1 row is three runs and this is two;
+the hole that section measured is partly a q4_1-only artefact, and q4_0 is the
+version with one fewer of them.
+
+The second decision is the nibble order, and it goes the other way — **q4_0
+keeps ggml's**. q4_1's repack de-interleaves byte j from (j, j+16) to
+(2k, 2k+1), which is why `pn_k_act_deinterleave` exists: the fused kernel's
+two masked registers are the even and odd weights and the activation has to
+match. Keep ggml's order and the two masked registers are k = 0..15 and
+16..31, which is *plain* order. So q4_0 needs no de-interleave, the prefill
+panel packer needs no zip, and the converter copies the sixteen quant bytes
+instead of permuting them. The cheaper choice was the one that changes
+nothing.
+
+## The pricing, on this board, before the kernel was written
+
+`tests/q4kbench` at the four LFM2.5 widths — 1024 and 2048 are the hidden
+sizes, 4608 and 8192 the two `ffn_down` widths. pi5c, `performance`,
+`throttled=0x0`, 45–51 C. `tests/membw` on this board: 13.83 / 13.51 GB/s at
+one and two readers.
+
+`l1`, one core, L1-resident, pure instruction issue, ns per thousand weights:
+
+| cols | q4_1 kernel | loads only | q4_1's own 2-reader read budget | q4_0's |
+|---|---|---|---|---|
+| 1024 | 77.77 | 59.02 | 94.0 | 84.6 |
+| 2048 | 67.71 | 47.34 | 94.0 | 84.6 |
+| 4608 | 61.66 | 41.04 | 94.0 | 84.6 |
+| 8192 | 59.68 | 38.99 | 94.0 | 84.6 |
+
+(the budget is bytes per thousand weights over one core's share of the
+two-reader plateau: 625 B and 562.5 B over 6.65 GB/s.)
+
+`dram`, 512 MB of weights, two readers, five reps — the decisive one:
+
+| cols | q4_1 kernel | loads only | q4_k, at q4_0's 18 B/block |
+|---|---|---|---|
+| 1024 | 13.21 GB/s | 12.95 | 12.92, **−8.0%** of a dot |
+| 2048 | 13.37 | 13.13 | 13.28, **−9.4%** |
+| 4608 | 13.26 | 11.83 | 13.54, **−11.9%** |
+| 8192 | 12.83 | 12.33 | 13.35, **−13.5%** |
+
+**The question the entry asked is answered no: q4_1's decode kernel is memory
+bound, not issue bound, at every LFM2.5 width.** It holds 12.8–13.4 GB/s at
+two readers, which is this board's plateau, and it is at or *above* a
+loads-only walk of the same layout. The bytes convert. q4_k, which reads the
+same 18 bytes per 32 weights q4_0 will, already measures −8 to −13.5% of a
+decode dot at these widths against q4_1, which brackets the −10% the byte
+ratio asks for.
+
+The one cell that is tight is cols 1024. q4_1's issue there is 83% of its own
+read budget, and q4_0's budget is 10% smaller, so the same issue is **92%** of
+it. At 2048 it is 80%, at 8192 71%. If any file collects less than the ledger,
+it is the one whose hidden width is 1024.
+
+## Measured, pi5c, 2026-09-17 16:05–16:20
+
+`performance`, `throttled=0x0`, `scaling_cur_freq 2400000` on every reading,
+45.0 → 64.2 C over the whole run. ABBA, three quads a pair, `--no-warm`, the
+page cache dropped and **both** files read once before each quad, paired on
+the millisecond fields. A is the `--type q4_0` build, B the shipping q4_1
+repack of the same GGUF. Predictions restated: decode −5 to −8%, prefill
+unchanged or better, output identical.
+
+**Gate.** `tests/kcheck` 0 failures on all four backends, on synthesised rows
+(9 widths × 7 values of T) and on both real q4_0 files. `pinfer logits --all`
+is **md5-identical** between the two builds at both sizes, on neon-dp and on
+avx2 — not merely the same top-K. Paired nll over 2048 positions of the same
+text: **+0.00%, t 0.00** at both sizes, which is what identical integers and
+an exactly-representable `-8d` have to give. `make check` passes.
+
+**LFM2.5-350M**, 252.6 → 234.7 MB file, 249.9 → 231.9 MB read per token
+(−7.20%). Decode ms, 64 tokens:
+
+| | quad 1 | quad 2 | quad 3 | median |
+|---|---|---|---|---|
+| A q4_0 | 1217.0 1220.2 | 1217.3 1222.0 | 1222.8 1228.3 | **1221.1** |
+| B q4_1 | 1279.9 1295.5 | 1296.2 1283.3 | 1292.4 1287.5 | 1290.0 |
+
+**−5.34% on medians**, mean pair −5.26%, 3/3 quads. Prefill ms, 512 tokens:
+
+| | quad 1 | quad 2 | quad 3 | median |
+|---|---|---|---|---|
+| A q4_0 | 1251.9 1252.5 | 1251.0 1255.0 | 1250.5 1254.4 | **1252.2** |
+| B q4_1 | 1264.6 1269.5 | 1271.0 1277.0 | 1270.5 1273.8 | 1270.8 |
+
+**−1.46%**, 3/3 quads.
+
+**LFM2.5-1.2B-Instruct**, 792.1 → 727.4 MB file, 788.2 → 723.4 MB read per
+token (−8.22%). Decode ms:
+
+| | quad 1 | quad 2 | quad 3 | median |
+|---|---|---|---|---|
+| A q4_0 | 3629.0 3687.8 | 3631.5 3632.8 | 3647.5 3751.1 | **3640.2** |
+| B q4_1 | 3941.1 3941.0 | 3970.4 3957.1 | 3963.6 3935.4 | 3949.1 |
+
+**−7.82% on medians**, mean pair −7.29%, 3/3 quads. Prefill ms:
+
+| | quad 1 | quad 2 | quad 3 | median |
+|---|---|---|---|---|
+| A q4_0 | 4379.9 4269.0 | 4288.2 4252.5 | 4319.0 4268.0 | **4278.6** |
+| B q4_1 | 4356.3 4382.9 | 4338.3 4344.3 | 4358.7 4421.7 | 4357.5 |
+
+**−1.81%**, 3/3 quads.
+
+## What the two rows say
+
+The prediction holds at both sizes and **the spread between them is the
+pricing table, not noise**. The ledger is −7.20% of bytes at 350M and −8.22%
+at 1.2B; decode came back at −5.34% and −7.82%, which is **74%** of the 350M's
+ledger and **95%** of the 1.2B's. At the 91%-matmul figure the q4_k section
+established, the ledger predicts −6.55% and −7.48%, so the 1.2B is *slightly
+ahead* of its ledger and the 350M is 1.2 points behind it.
+
+That is the cols-1024 cell of the `l1` table, and it was on the page before
+the kernel existed. Standing q4_1's issue in for q4_0's — which overstates it,
+by the one 64-bit load and one FCVTL per four blocks q4_0 does not do — a
+q4_0 dot has **8% of headroom** over its own two-reader read at cols 1024,
+20% at 2048 and 29% at 8192. And the two files have the same *shape*: **74%
+of the 350M's q4_0 bytes are cols 1024 and 74% of the 1.2B's are cols 2048**,
+the rest being one `ffn_down` width each. The only thing that differs between
+these two rows is which width three quarters of the bytes sit at.
+
+**A narrower model collects less of a byte saving on this board**, and the way
+to see it coming is to price the kernel's issue against a per-core share of
+membw at the widths the model actually has, which is what `tests/q4kbench l1`
+is for.
+
+Prefill was predicted "unchanged or better" and is better, 6/6 quads at both
+sizes. It is compute bound, so this is not the read: the panel packer does one
+fewer 64-bit load and one fewer FCVTL per block per panel, and the min it
+writes is a broadcast multiply outside the sub-block loop instead of a second
+fp16 stream. q4_k paid +4.1% of prefill for its six-bit unpack; q4_0 has no
+unpack to pay for — its inner loop is q4_1's with a register removed.
+
+**Kept.** pi5c tok/s from the quad medians, q4_1 → q4_0: LFM2.5-350M decode
+49.6 → **52.4**, prefill 402.9 → **408.9**; LFM2.5-1.2B decode 16.2 → **17.6**,
+prefill 117.5 → **119.7**. The 230M and 2.6B builds exist and were not benched
+on a board; their ledgers are −5.9% and −8.5% of read per token, and the
+reading above says the 230M (77% of its q4_0 bytes at cols 1024) should land
+nearer the 350M's fraction of that and the 2.6B (73% at cols 2048) nearer the
+1.2B's.
+
+## What it did not cost
+
+- **Alignment: nothing**, and by construction rather than by measurement —
+  see the row-layout section above. q6_k's 210 had to be measured because it
+  kept ggml's blocks whole; q4_0 does not.
+- **A quantiser: there is none, deliberately.** `--type q4_0` is a passthrough
+  for a Q4_0 GGUF and refuses in four places — a checkpoint source, a forced
+  `--lmhead`/`--embed q4_0` on one, a GGUF tensor that would have to be
+  quantized here, and (this is the new one) a GGUF that carries no Q4_0 at
+  all, which the K rungs cannot get wrong but this one could: q4_0 takes
+  Q6_K → q8_0 and F32 → f32 exactly as today, so nothing on the per-tensor
+  path would have noticed. `check_carries` looks at the census instead.
+- **A verify-chunk kernel: it has one.** q4_k was left on the panel at T ≤ 8
+  because writing a third six-column kernel was a measurement that session
+  had not made; q4_0's is `dot_q4_multi` with the min register deleted, so it
+  is the same kernel and it got one.
+
 ---
 
 # The reader count per file: three all-q6_k files now ship, and each wants three readers — 2026-09-17

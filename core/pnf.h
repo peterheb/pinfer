@@ -37,6 +37,7 @@ enum {
     PN_Q4_1 = 3,   /* 32 weights / block, fp16 scale + fp16 min, uint4     */
     PN_Q4_K = 4,   /* 256 weights / super-block, ggml's block_q4_K verbatim */
     PN_Q6_K = 5,   /* 256 weights / super-block, ggml's block_q6_K verbatim */
+    PN_Q4_0 = 6,   /* 32 weights / block, fp16 scale, uint4 biased by -8     */
     PN_TYPE_COUNT
 };
 
@@ -59,10 +60,36 @@ enum {
  *
  *   q8_0:  [fp16 d * nb][pad to 16]              [int8  q * nb*32]
  *   q4_1:  [fp16 d * nb][fp16 m * nb][pad to 16] [uint8 q * nb*16]
+ *   q4_0:  [fp16 d * nb][pad to 16]              [uint8 q * nb*16]
  *
- * Row sizes stay 34 and 20 bytes per block. A q4_1 byte holds weights 2k in
- * its low nibble and 2k+1 in its high nibble; value = q * d + m. A q8_0
+ * Row sizes stay 34, 20 and 18 bytes per block. A q4_1 byte holds weights 2k
+ * in its low nibble and 2k+1 in its high nibble; value = q * d + m. A q8_0
  * value = q * d.
+ *
+ * q4_0 is ggml's block_q4_0 in value - one fp16 scale per 32, a nibble each,
+ * value = d * (q - 8) - and two ascending runs where q4_1 has three: the min
+ * is a fixed multiple of the scale beside it, so it is computed rather than
+ * stored. 18 bytes per block against q4_1's 20, for the same integers and the
+ * same d, which is the whole point: LFM2.5's QAD files are Q4_0 and repacking
+ * them to q4_1 spent an fp16 per block on -8d.
+ *
+ * Two decisions the layout makes, both read off the q4_1 code:
+ *
+ *   - the scale run is q8_0's, not q4_1's, so `pn_q40_qoff` IS `pn_q8_qoff`
+ *     and the quant run starts on a 16-byte boundary. 18 is not a multiple of
+ *     16 and an array of ggml's blocks would be 2-byte aligned; splitting the
+ *     row into the two runs this format already uses makes the alignment free
+ *     rather than something to measure, and costs at most 14 bytes of pad per
+ *     row (nothing: every width the fleet runs has nb a multiple of 8).
+ *   - the nibbles keep GGML'S order - byte j holds weight j in its low nibble
+ *     and weight j+16 in its high - where the q4_1 repack de-interleaves them
+ *     to 2k/2k+1. That order is what makes the converter a copy, and it also
+ *     makes the fused decode kernel want the activation in TRUE k order (the
+ *     low nibbles are k = 0..15, the high ones k = 16..31), so q4_0 is not in
+ *     `pn_k_act_deinterleave` and pays nothing for not being.
+ *
+ * The dot is q4_1's with the min computed: sum(q*a)*d - 8d*sum(a), and the
+ * activation sum is already stored for q4_1's M term. No new unpack.
  *
  * q4_k is the exception, and deliberately: it is ggml's `block_q4_K` copied
  * whole, 144 bytes per 256 weights,
@@ -109,6 +136,9 @@ enum {
 static inline uint32_t pn_nblocks(uint32_t cols) { return cols / PN_QK; }
 static inline uint32_t pn_q8_qoff(uint32_t cols) { return (2u * pn_nblocks(cols) + 15u) & ~15u; }
 static inline uint32_t pn_q4_qoff(uint32_t cols) { return (4u * pn_nblocks(cols) + 15u) & ~15u; }
+/* q4_0 carries one fp16 per block, as q8_0 does, so its quant run starts at
+ * the same offset; the name exists so a kernel says which layout it means. */
+static inline uint32_t pn_q40_qoff(uint32_t cols) { return pn_q8_qoff(cols); }
 static inline uint32_t pn_nsuper(uint32_t cols) { return cols / PN_QK_K; }
 
 /* ggml's get_scale_min_k4: the eight 6-bit scales and eight 6-bit mins out of
@@ -143,6 +173,7 @@ static inline size_t pn_row_bytes(uint32_t type, uint32_t cols) {
     case PN_F32:  return (size_t)cols * 4;
     case PN_Q8_0: return pn_q8_qoff(cols) + (size_t)nb * PN_QK;
     case PN_Q4_1: return pn_q4_qoff(cols) + (size_t)nb * (PN_QK / 2);
+    case PN_Q4_0: return pn_q40_qoff(cols) + (size_t)nb * (PN_QK / 2);
     case PN_Q4_K: return (size_t)pn_nsuper(cols) * PN_Q4K_BB;
     case PN_Q6_K: return (size_t)pn_nsuper(cols) * PN_Q6K_BB;
     default:      return 0;
@@ -155,6 +186,7 @@ static inline const char *pn_type_name(uint32_t type) {
     case PN_BF16: return "bf16";
     case PN_Q8_0: return "q8_0";
     case PN_Q4_1: return "q4_1";
+    case PN_Q4_0: return "q4_0";
     case PN_Q4_K: return "q4_k";
     case PN_Q6_K: return "q6_k";
     default:      return "?";

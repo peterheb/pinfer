@@ -121,10 +121,10 @@ one file each: the publisher's own quantized GGUF repacked where there is one
 | K2-Horizon-3.7B, **`q4_k`** from bf16 § ¶, `-c 2048` | 3285 MB | 2918.1 MB | 29.8 tok/s | 4.0 tok/s |
 | Spark-X2.5-1.7B, **`q6_k`** from bf16 § | 1406 MB | 1402.6 MB | 67.6 tok/s | 8.2 tok/s |
 | Spark-X2.5-4B, q4_1 from bf16, `-c 2048` | 2726 MB | 2722.5 MB | 19.8 tok/s | 3.2 tok/s |
-| LFM2.5-230M, official QAD-Q4_0 repacked | 175 MB | 171.9 MB | 524.6 tok/s | 65.9 tok/s |
-| LFM2.5-350M, official QAD-Q4_0 repacked | 253 MB | 249.9 MB | 317.8 tok/s | 44.3 tok/s |
-| LFM2.5-1.2B-Instruct, official QAD-Q4_0 repacked | 792 MB | 788.2 MB | 95.6 tok/s | 14.8 tok/s |
-| LFM2.5-2.6B, official QAD-Q4_0 repacked | 1806 MB | 1794.8 MB | 43.2 tok/s | 6.3 tok/s |
+| LFM2.5-230M, official QAD-Q4_0 at `--type q4_0` ‡ | 164 MB | 161.7 MB | 524.6 tok/s | 65.9 tok/s |
+| LFM2.5-350M, official QAD-Q4_0 at `--type q4_0` ‡ | 235 MB | 231.9 MB | 317.8 tok/s | 44.3 tok/s |
+| LFM2.5-1.2B-Instruct, official QAD-Q4_0 at `--type q4_0` ‡ | 727 MB | 723.4 MB | 95.6 tok/s | 14.8 tok/s |
+| LFM2.5-2.6B, official QAD-Q4_0 at `--type q4_0` ‡ | 1654 MB | 1642.7 MB | 43.2 tok/s | 6.3 tok/s |
 | Qwen3.5-0.8B, **`q6_k`** from bf16 § | 627 MB | 620.4 MB (+37.8 state) | 153.4 tok/s | 15.9 tok/s |
 | Qwen3.5-2B, q4_1 from bf16 | 1411 MB | 1403.9 MB (+37.8 state) | 68.7 tok/s | 7.9 tok/s |
 | Qwen3.5-4B, q4_1 from bf16, `-c 2048` | 2929 MB | 2922.5 MB (+100.6 state) | 27.0 tok/s | 3.8 tok/s |
@@ -144,6 +144,15 @@ metal case, same EEPROM, `tests/membw` within 0.3% of this one at every
 thread count), because a 2–3.3 GB file on a 4 GB board is the page-cache
 regime described below the table and its prefill cannot be read there.
 K2-Horizon-3.7B has not been tried on a 4 GB board at all.
+‡ **the four ‡ rows name a file whose two speed columns have not been
+re-benched.** `--type q4_0` landed on 2026-09-17 and the file and read/token
+columns are the `q4_0` builds; `prefill` and `decode` are still the `q4_1`
+repacks' syl-demo medians, because the build that measured `q4_0` was pi5c and
+promoting the files is a separate step. The change cannot move the *answer* —
+`pinfer logits --all` is md5-identical between the two builds at both sizes
+that were benched — and on pi5c, ABBA ×3 with the page cache dropped, decode
+measured **−5.3% at 350M and −7.8% at 1.2B** with prefill 1.5–1.8% faster.
+Read those two columns as a floor until the row is re-benched.
 † **the rows marked † were re-measured on 2026-09-16** against the build
 that is here, three alternating pairs, and all five name a different file from
 the one that shipped before: the two MiniCPM5 rows are `--type q6_k` repacks of
@@ -642,6 +651,22 @@ Q4_0 is `d·(q−8)` and q4_1 is `q·D + M`, so `D = d`, `M = −8d`, and the re
 is exact rather than close. `models/lfm2.5-350m.pnf` is the authors' QAD
 weights, bit for bit, in this engine's row layout.
 
+**Exact in value was not free in bytes, and `--type q4_0` is what that cost
+was.** `M = −8d` is an fp16 per block that is a fixed multiple of the `d`
+beside it: q4_1 spends **20 bytes per 32 weights where the publisher spent
+18**. A `q4_0` file carries the same integers and the same `d` with that
+redundancy removed — 18 bytes, 4.5 bits a weight — and the engine computes the
+min instead of loading it, which is one fp16 load and one FCVTL fewer per four
+blocks in the decode dot. The four LFM2.5 files lose 5.9–8.5% of their read
+per token for **bit-identical logits**: `pinfer logits --all` is md5-identical
+between the two builds, and paired nll over 2048 positions is +0.00%, t 0.00.
+On a Pi 5 that measured **−5.3% of a decode token at 350M and −7.8% at 1.2B**,
+with prefill 1.5–1.8% *faster* — the narrower model collects less of its
+ledger because a 1024-wide `q4_0` dot has only 8% of instruction-issue
+headroom over its own two-reader read where a 2048-wide one has 20%.
+`backend/neon-dp/CLIMB.md` has the pricing that predicted that and the board
+tables that confirmed it.
+
 **And QAD is not a quantization of the published model — it is a different
 model, and choosing the wrong publisher file costs more than any format
 does.** LiquidAI's repos carry a Q4_K_M beside the QAD-Q4_0, and it is 8–10%
@@ -694,6 +719,23 @@ Both K-quants are **passthroughs and not quantisers** — they take a GGUF that
 already has those tensors, and there is no bf16 → K-quant path here, because
 what makes a K-quant worth having is llama.cpp's iterative per-sub-block
 scale search rather than the block layout.
+
+`--type q4_0` is a rung of its own, for the other kind of publisher file. It
+is the same idea one format down — keep what the source wrote instead of
+repacking it — applied to a Q4_0 GGUF, and it is the one type where pinfer had
+been spending *more* bytes than the publisher:
+
+| LFM2.5 | file at `--type q4_1` | at `--type q4_0` | read/token | |
+|---|---|---|---|---|
+| 230M | 174.6 MB | **164.4 MB** | 171.9 → 161.7 MB | −5.9% |
+| 350M | 252.6 | **234.7** | 249.9 → 231.9 | **−7.2%** |
+| 1.2B | 792.1 | **727.4** | 788.2 → 723.4 | **−8.2%** |
+| 2.6B | 1806.3 | **1654.1** | 1794.8 → 1642.7 | −8.5% |
+
+It is a passthrough with no encoder at all — not even a K-quant's — and it
+refuses a checkpoint source, a `--lmhead`/`--embed q4_0` on one, a GGUF tensor
+it would have to quantize, and a GGUF that carries no Q4_0 in the first place.
+A Q6_K or F32 tensor in a Q4_0 GGUF takes the route it always did.
 
 ### What each model is quantized to, and why
 
@@ -1133,16 +1175,31 @@ One file, mmap'd read-only, nothing copied, identical on every backend.
   are only 2-byte aligned — measured rather than waved past, and it costs
   nothing: a loads-only walk of the layout holds this board's two-reader
   `membw` plateau at every width the fleet uses.
+- **`q4_0` is ggml's `block_q4_0` in value** — one fp16 scale per 32 weights,
+  a nibble each, `value = d·(q−8)` — at **18 bytes per 32 weights**, which is
+  what the publisher of a Q4_0 GGUF actually wrote. The min a `q4_1` repack
+  stores is always `−8d`, so `q4_0` computes it instead of spending an fp16
+  per block on it.
 - **Row layout.** The obvious `{fp16 scale, int8 q[32]}` struct gives 34-byte
   blocks that are 2-byte aligned, so every kernel loads a byte at a time.
   Instead a row puts all of its scales up front and its quants in one
   contiguous run starting on a 16-byte boundary: `q8_0: [d·nb][pad][q·32nb]`,
-  `q4_1: [d·nb][m·nb][pad][q·16nb]`. **`q4_k` is the exception and needs no
-  repack at all**: ggml's `block_q4_K` is 144 bytes per 256 weights and
-  144 = 16·9, so an array of them is already 16-byte aligned block by block
-  with every quant run on a 16-byte boundary. The converter copies the
-  tensor. Its price is that `cols` must be a multiple of 256, which every
-  Q4_K tensor is by construction.
+  `q4_1: [d·nb][m·nb][pad][q·16nb]`, `q4_0: [d·nb][pad][q·16nb]`. **`q4_k` is
+  the exception and needs no repack at all**: ggml's `block_q4_K` is 144 bytes
+  per 256 weights and 144 = 16·9, so an array of them is already 16-byte
+  aligned block by block with every quant run on a 16-byte boundary. The
+  converter copies the tensor. Its price is that `cols` must be a multiple of
+  256, which every Q4_K tensor is by construction.
+- **18 is not a multiple of 16, and `q4_0` pays nothing for it** because of
+  that split: its scale run is `q8_0`'s, so the quant run and the row length
+  are both 16-aligned, and the pad that buys it is `(−2·nb) mod 16` — **zero
+  bytes at every width the fleet runs**. It is `q6_k`, which keeps ggml's
+  210-byte blocks whole, that is 2-byte aligned and had to be measured.
+  `q4_0` also keeps ggml's nibble order (byte *j* holds weights *j* and
+  *j*+16, where a `q4_1` row holds 2*k* and 2*k*+1), which is what makes the
+  converter copy the quant bytes rather than permute them — and, because the
+  two masked halves of a load are then k = 0..15 and 16..31, what lets the
+  fused decode kernel read the activation in plain order.
 - The header is versioned, and `core/pnf.h` `_Static_assert`s every structure
   size because `tools/pinfer_tools/pnf.py` mirrors them in Python: one byte of
   compiler padding is a silent format change, which is what a `u64` after three

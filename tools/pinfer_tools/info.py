@@ -34,7 +34,8 @@ def tensor_digests(p: pnf.Pnf, d):
     # q4_k keeps its scales inside each 144-byte block rather than in a run
     # up front, so it has no scale/quant split to digest separately: nsc 0
     # makes the quants digest the whole row, which is the honest answer.
-    nsc = {pnf.Q8_0: 2 * nb, pnf.Q4_1: 4 * nb}.get(d.type, 0)
+    # q4_0's run is one fp16 a block, like q8_0's.
+    nsc = {pnf.Q8_0: 2 * nb, pnf.Q4_1: 4 * nb, pnf.Q4_0: 2 * nb}.get(d.type, 0)
     qoff = (nsc + 15) & ~15
     q, s, whole = hashlib.sha256(), hashlib.sha256(), hashlib.sha256()
     whole.update(raw)

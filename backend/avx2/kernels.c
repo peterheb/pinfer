@@ -543,6 +543,38 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
      * scale is per sixteen weights where the activation's is per thirty-two,
      * so the integer sum is taken a half-block at a time, and the -32 bias
      * comes off the weights. */
+    /* q4_0: correct, not fast, same reasoning. Two runs rather than q4_1's
+     * three - the min is -8d and is computed - and ggml's nibbles, so byte j
+     * of a block is weights j and j+16 against a plain-order activation. */
+    if (type == PN_Q4_0) {
+        const uint32_t nb0 = cols / PN_QK;
+        for (uint32_t r = r0; r < r1; r++) {
+            const char *row = wb + (size_t)r * row_bytes;
+            const uint16_t *wd = (const uint16_t *)row;
+            const uint8_t *wq = (const uint8_t *)row + pn_q40_qoff(cols);
+            for (uint32_t t = 0; t < a->T; t++) {
+                const int8_t *xq = a->q + (size_t)t * a->q_stride;
+                const float  *xd = a->d + (size_t)t * a->b_stride;
+                const float  *xs = a->s + (size_t)t * a->b_stride;
+                float acc = 0;
+                for (uint32_t b = 0; b < nb0; b++) {
+                    const uint8_t *qb = wq + (size_t)b * (PN_QK / 2);
+                    const int8_t *xb = xq + (size_t)b * PN_QK;
+                    int32_t isum = 0;
+                    for (int k = 0; k < PN_QK / 2; k++) {
+                        isum += (int32_t)(qb[k] & 15) * (int32_t)xb[k];
+                        isum += (int32_t)(qb[k] >> 4) * (int32_t)xb[k + 16];
+                    }
+                    float d = pn_k_f16_to_f32(wd[b]);
+                    acc += (float)(d * xd[b]) * (float)isum;
+                    acc += (-8.0f * d) * xs[b];
+                }
+                out[(size_t)t * out_stride + r] = acc;
+            }
+        }
+        return;
+    }
+
     if (type == PN_Q6_K) {
         for (uint32_t r = r0; r < r1; r++) {
             const unsigned char *base =
@@ -656,6 +688,23 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
  * and the PN_NO_I8 fallback go through this; the big matmuls never leave
  * int8. */
 void pn_k_dequant_row(float *out, const void *row, uint32_t type, uint32_t n) {
+    if (type == PN_Q4_0) {
+        /* ggml's order: byte j of a block holds weights j and j+16, and the
+         * value is d*(q-8). Scalar, like the K-quant loops below. */
+        uint32_t nb = pn_nblocks(n);
+        const uint16_t *d = row;
+        const uint8_t *q = (const uint8_t *)row + pn_q40_qoff(n);
+        for (uint32_t b = 0; b < nb; b++) {
+            float dd = pn_k_f16_to_f32(d[b]);
+            const uint8_t *qb = q + (size_t)b * (PN_QK / 2);
+            float *o = out + (size_t)b * PN_QK;
+            for (int j = 0; j < PN_QK / 2; j++) {
+                o[j]      = ((float)(qb[j] & 15) - 8.0f) * dd;
+                o[j + 16] = ((float)(qb[j] >> 4)  - 8.0f) * dd;
+            }
+        }
+        return;
+    }
     if (type == PN_Q6_K) {
         const unsigned char *b = row;
         for (uint32_t sb = 0; sb < pn_nsuper(n); sb++, b += PN_Q6K_BB) {
