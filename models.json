@@ -75,7 +75,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 2.11
       },
-      "notes": "Ships as --type q4_k with an importance matrix (2026-09-17): 1071.1 MB, +2.11% vs q8_0, t 2.09 - smaller than the q4_1 (1112.7, +17.03%) and the promoted q4_1 (1277.9, +4.49%) it replaces. q6_k is 1341.5 MB at +0.78%. Its first q4_k build was perplexity 1760 from the fold bug; fixed."
+      "notes": "Ships as --type q4_k with an importance matrix (2026-09-17): 1071.1 MB, +2.11% vs q8_0, t 2.09 - smaller than the q4_1 (1112.7, +17.03%) and the promoted q4_1 (1277.9, +4.49%) it replaces. q6_k is 1341.5 MB at +0.78%. Its first q4_k build was perplexity 1760 from the fold bug; fixed. Rebuilt 2026-09-17 with the imatrix reaching the fused gate/up: q4_k +1.14% vs this file (t 1.20), q6_k 1341.5 MB +0.72% vs q8_0 - noise; this file stands."
     },
     {
       "id": "granite-4.0-350m",
@@ -138,7 +138,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": -0.08
       },
-      "notes": "Ships as --type q6_k from bf16 with an importance matrix (2026-09-17): 291.6 MB, -0.08% vs f32, t -0.17 - indistinguishable - at 77% of q8_0's bytes. Its q4_k+imatrix is 244.3 MB at +3.91%. A fold bug (the tied rescale put the K-quants' fp16 super-scales in subnormals) was found and fixed on this model; the README has the whole story. The scalar fold now lives in the final norm weight; the residual stream is HF's own."
+      "notes": "Ships as --type q6_k from bf16 with an importance matrix (2026-09-17): 291.6 MB, -0.08% vs f32, t -0.17 - indistinguishable - at 77% of q8_0's bytes. Its q4_k+imatrix is 244.3 MB at +3.91%. A fold bug (the tied rescale put the K-quants' fp16 super-scales in subnormals) was found and fixed on this model; the README has the whole story. The scalar fold now lives in the final norm weight; the residual stream is HF's own. Rebuilt 2026-09-17 with the imatrix reaching the fused gate/up: q6_k +0.23% vs this file (t 0.76), q4_k 244.3 MB +2.82% vs f32 - noise; this file stands."
     },
     {
       "id": "granite-4.2-3b",

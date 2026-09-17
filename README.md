@@ -882,7 +882,7 @@ measured, the smaller taken wherever it costs under about 3%:
 
 | | shipped before | ships now | vs `q8_0`/f32 | t | the rung not taken |
 |---|---|---|---|---|---|
-| Granite 4.0-350m | `q8_0` 377.0 MB, +0.15% | **`q6_k`+im 291.6 MB** | −0.08% | −0.17 | `q4_k`+im 244.3, +3.91% |
+| Granite 4.0-350m | `q8_0` 377.0 MB, +0.15% | **`q6_k`+im 291.6 MB** | −0.08% | −0.17 | `q4_k`+im 244.3, +3.91% (+2.82% rebuilt, below) |
 | Qwen3.5-0.8B | `q4_1` 591.3, +6.52% | **`q6_k` 626.8** | +0.31% | 0.93 | `q4_k` 522.1, +3.39% |
 | Granite 4.0-1b | promoted 1277.9, +4.49% | **`q4_k`+im 1071.1** | +2.11% | 2.09 | `q6_k`+im 1341.5, +0.78% |
 | Llama-3.2-1B | promoted 1017.2, +3.76% | **`q4_k`+im 841.5** | +2.29% | 3.32 | `q6_k`+im 1018.8, +0.48% |
@@ -922,6 +922,15 @@ get no importance matrix yet because the reference that collects it is the
 llama one; Spark's `q4_k` is the one open result — worse than `q4_1`, with
 normal per-tensor error and the engine agreeing with the float64 reference,
 so it is real sensitivity to the shared super-scale and wants its own imatrix.
+
+One more rebuild that changed nothing, recorded because it was owed: the two
+Granite files above were built before the fused gate/up producer was made to
+take the imatrix, so their `w_gate`/`w_up` had been quantized without it. Both
+rebuilt with the imatrix recollected under the fixed fold and reaching every
+tensor: against the builds that ship, 350m `q4_k` −1.05% (t −1.01), `q6_k`
++0.23% (t 0.76); 1b `q4_k` +1.14% (t 1.20), `q6_k` −0.39% (t −1.36). Noise
+on all four, so the shipping files stand — on Granite the imatrix's whole
+gain was already in `wv` and `w_down`, the two classes the splice had named.
 
 ### The fold and the K-quants: a bug the first fleet run found
 
