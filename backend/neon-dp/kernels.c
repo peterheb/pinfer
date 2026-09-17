@@ -1395,21 +1395,37 @@ static void panel_gemm_q8(float *out, uint32_t out_stride, uint32_t r0, uint32_t
  * the one-unpack-per-row loop it replaces: that one paid the epilogue at the
  * same rate AND gave up the four-row by-element amortisation entirely.
  */
+/* Two units at a time, because both of them meet the same activation scale:
+ * the 32-weight block the quantiser works in holds exactly two of q6_k's
+ * 16-weight scales, so
+ *     (da*xd)*Sa + (db*xd)*Sb   becomes   (da*Sa + db*Sb)*xd
+ * and one FMUL and one scalar load per 32 weights per column go with it -
+ * sixteen vector ops per block become fifteen, against q8_0's twelve. NOT
+ * bit-exact: xd multiplies the pair once instead of each half. */
 #define PN_PANEL_LOADW_Q6()                                                    \
     const int8_t *W = pq + (size_t)u * (PN_PR * 16);                           \
     int8x16_t w0 = vld1q_s8(W),      w1 = vld1q_s8(W + 16);                    \
     int8x16_t w2 = vld1q_s8(W + 32), w3 = vld1q_s8(W + 48);                    \
-    float32x4_t d4 = vld1q_f32(pd + (size_t)u * PN_PR)
+    int8x16_t w4 = vld1q_s8(W + 64), w5 = vld1q_s8(W + 80);                    \
+    int8x16_t w6 = vld1q_s8(W + 96), w7 = vld1q_s8(W + 112);                   \
+    float32x4_t da = vld1q_f32(pd + (size_t)u * PN_PR);                        \
+    float32x4_t db = vld1q_f32(pd + (size_t)u * PN_PR + PN_PR)
 
 #define PN_PANEL_COL_Q6(acc, xqp, xdp)                                         \
     do {                                                                       \
-        int8x16_t av = vld1q_s8((xqp) + (size_t)u * 16);                       \
-        int32x4_t sa = vdotq_laneq_s32(vdupq_n_s32(0), w0, av, 0);             \
-        sa = vdotq_laneq_s32(sa, w1, av, 1);                                   \
-        sa = vdotq_laneq_s32(sa, w2, av, 2);                                   \
-        sa = vdotq_laneq_s32(sa, w3, av, 3);                                   \
-        (acc) = vfmaq_f32((acc), vmulq_n_f32(d4, (xdp)[u >> 1]),               \
-                          vcvtq_f32_s32(sa));                                  \
+        const int8_t *A = (xqp) + (size_t)u * 16;                              \
+        int8x16_t av0 = vld1q_s8(A), av1 = vld1q_s8(A + 16);                   \
+        int32x4_t sa = vdotq_laneq_s32(vdupq_n_s32(0), w0, av0, 0);            \
+        sa = vdotq_laneq_s32(sa, w1, av0, 1);                                  \
+        sa = vdotq_laneq_s32(sa, w2, av0, 2);                                  \
+        sa = vdotq_laneq_s32(sa, w3, av0, 3);                                  \
+        int32x4_t sb = vdotq_laneq_s32(vdupq_n_s32(0), w4, av1, 0);            \
+        sb = vdotq_laneq_s32(sb, w5, av1, 1);                                  \
+        sb = vdotq_laneq_s32(sb, w6, av1, 2);                                  \
+        sb = vdotq_laneq_s32(sb, w7, av1, 3);                                  \
+        float32x4_t p = vmulq_f32(da, vcvtq_f32_s32(sa));                      \
+        p = vfmaq_f32(p, db, vcvtq_f32_s32(sb));                               \
+        (acc) = vfmaq_n_f32((acc), p, (xdp)[u >> 1]);                          \
     } while (0)
 
 /* four q6_k rows into the 16-weight panel. The rows are unpacked into the
@@ -1447,7 +1463,7 @@ static void panel_gemm_q6k(float *out, uint32_t out_stride, uint32_t r0,
         const float *d1 = d0 + a->b_stride, *d2 = d1 + a->b_stride,
                     *d3 = d2 + a->b_stride;
         float32x4_t a0 = vdupq_n_f32(0), a1 = a0, a2 = a0, a3 = a0;
-        for (uint32_t u = 0; u < nu; u++) {
+        for (uint32_t u = 0; u < nu; u += 2) {
             PN_PANEL_LOADW_Q6();
             PN_PANEL_COL_Q6(a0, q0, d0);
             PN_PANEL_COL_Q6(a1, q1, d1);
@@ -1463,7 +1479,7 @@ static void panel_gemm_q6k(float *out, uint32_t out_stride, uint32_t r0,
         const int8_t *q0 = a->q + (size_t)t * a->q_stride;
         const float  *d0 = a->d + (size_t)t * a->b_stride;
         float32x4_t a0 = vdupq_n_f32(0);
-        for (uint32_t u = 0; u < nu; u++) {
+        for (uint32_t u = 0; u < nu; u += 2) {
             PN_PANEL_LOADW_Q6();
             PN_PANEL_COL_Q6(a0, q0, d0);
         }

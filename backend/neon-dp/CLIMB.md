@@ -5491,3 +5491,98 @@ against the decode gain's 5.0%.
 | k4 | `pn_cvt_bias` in the q4_k decode dot and the q4_k packer | **half held** — the packer is -1.1% of the panel path, 6/6 pairs; the decode dot is 82.1 against 82.0, 2/6 pairs, and was reverted |
 | k6 | the int32 fold | **refuted before writing**, `mla v.4s` at 2.001 cycles |
 | k7 | AND+ORR is one BIF against a constant mask | **held, and it is the whole win** — 87.4 → 83.9, **-4.0%**, additive with k3 |
+
+## k5: q6_k's prefill panel pays its epilogue twice, and half of that is free
+
+Written before the edit. `granite-4.0-350m` is all-q6_k and prefills 17%
+under the same model built at q8_0 (338.7 against 395.4 tok/s), and the whole
+of that is one count. Per 32 weights per column, the vector ops that are not
+loads:
+
+| | movi | sdot | scvtf | fmul | fma | total |
+|---|---|---|---|---|---|---|
+| `PN_PANEL_COL_Q8` | 1 | 8 | 1 | 1 | 1 | **12** |
+| `PN_PANEL_COL_Q6` x2 units | 2 | 8 | 2 | 2 | 2 | **16** |
+
+16/12 is +33% of the inner loop, and 17% of prefill is what that comes to
+once the packer and everything that is not the panel is in the average.
+
+**k5**: the activation's 32-weight block holds exactly two of q6_k's
+16-weight scales, so both units multiply by the same `xd`. Factor it out -
+`(da*Sa + db*Sb)*xd` for `(da*xd)*Sa + (db*xd)*Sb` - and one FMUL and one
+scalar load go, 16 ops to 15. It is not bit-exact (`xd` multiplies the pair
+once instead of each half), so it is perplexity gated.
+
+### k5 measured: the panel takes it, the engine takes a third of it
+
+`tests/gemvbench` at T = 64 over every matrix of granite-4.0-350m, four
+threads, five passes each, alternating:
+
+| | ms | |
+|---|---|---|
+| k3+k7+k4 | 104.18 104.29 104.31 104.57 104.85 | **104.31** |
+| + k5 | 97.96 98.07 98.13 98.38 98.61 | **98.13**, **-5.9%**, 5/5 |
+
+Perplexity, `--dump-nll` over the same 2048 positions, `nllcmp`:
+
+| | difference | t | |
+|---|---|---|---|
+| granite-4.0-350m | **-0.46%** | **-2.12** | the *paired* form is the better one |
+| granite-4.0-1b | +0.14% | 0.70 | indistinguishable |
+
+The sign is not luck: three roundings per 32 weights instead of four, and the
+pair's sum is accumulated before it meets `xd`. There is no quality to trade.
+
+Engine, ABBA x3, base against k3+k7+k4+k5, granite-4.0-350m, 47.7 → 58.2 C,
+`throttled=0x0`, `membw` 13.84/13.47/12.80/12.40 to 13.84/13.61/12.77/12.40:
+
+| | prefill ms (6) | median | decode ms (6) | median |
+|---|---|---|---|---|
+| base | 1505.2 1506.4 1506.8 1507.2 1509.5 1513.8 | **1507.0** | 1657.8 1658.5 1660.4 1668.3 1701.7 1743.0 | 1664.4 |
+| all four | 1480.0 1480.0 1480.5 1485.1 1488.4 1549.2 | **1482.8** | 1670.1 1673.0 1675.1 1680.8 1693.8 1761.1 | 1677.9 |
+| | **-1.61%**, and the two ranges do not overlap | | +0.81%, inside a 5% spread | |
+
+**-5.9% of the panel is -1.6% of prefill, because the panel is about a
+quarter of this file's prefill** — 512 tokens is 128 GMAC of layer weights
+against a measured 85 GMAC/s of whole-prefill throughput, so attention, the
+norms, the activation quantiser and the packer are the other three quarters.
+On granite-4.0-1b, where the q6_k tensors are `wv` and `w_down` and the
+q6_k lm_head runs once per chunk rather than per token, k5 is a wash: prefill
+6637.9 → 6680.7 ms and decode 5755.0 → 5679.6, both inside their spreads.
+
+Kept: it is faster on the kernel it changes, 5/5, it is not worse on either
+file, and the perplexity moves the right way.
+
+## The thing this session did not change, and somebody should
+
+**The reader count for an all-q6_k file was measured yesterday and the kernel
+under it is not the same kernel today.** `pn_k_gemv_threads` answers
+`n_pool * 3 / 4` for a q6_k file because q6_k's unpack was issue bound at two
+readers — 4.68 ns against a 3.94 ns budget. k7 took sixteen instructions out
+of that unpack. `tests/gemvbench` on granite-4.0-350m, one decode step's
+matmuls, medians of three:
+
+| readers | base | with k3+k7+k4+k5 | |
+|---|---|---|---|
+| 2 | 26.10 | **22.79** | -12.7%, and the memory floor at 13.47 GB/s is 21.5 |
+| 3 | 24.22 | 24.25 | unchanged, as a memory-bound number should be |
+| 4 | 26.42 | 27.46 | |
+
+**The comparison has inverted.** Three readers beat two by 7.2% before and
+lose to them by 6.0% now. The engine says the same, `PN_GEMV_THREADS=2`
+against the binary's own default of 3, ABBA x3, prefill flat as the control:
+
+| granite-4.0-350m | decode ms (6) | median | |
+|---|---|---|---|
+| default, 3 readers | 1671.2 1681.9 1693.4 1696.0 1696.1 1700.3 | **1694.7** | 37.8 tok/s |
+| `PN_GEMV_THREADS=2` | 1570.4 1571.4 1572.7 1573.4 1575.1 1726.7 | **1573.1** | **40.7 tok/s** |
+| by quad | -2.1 / -7.3 / -6.9% | **3/3** | **-7.2%** |
+
+(the 1726.7 is the first B run of the window and the only reading over 1580.)
+
+That is **7% of a decode token on every all-q6_k file that ships** —
+Granite 4.0-350m, Qwen3.5-0.8B and Spark-X2.5-1.7B — and it is one predicate
+in `pn_k_gemv_threads`. It is NOT in this branch: the reader-count policy was
+settled in its own window this morning and is not this climb's to move. It
+wants a window of its own, on the three files, and this section is the reason
+to open one.
