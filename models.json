@@ -202,7 +202,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "Scalars folded at conversion (into the final norm since 2026-09-17). Ships as --type q4_k from bf16 (2026-09-17), scale search only: 2357.7 MB, -7.11% of perplexity against its own plain q4_1 (t -4.06) and 16% smaller than the promoted q4_1 it replaces (2792.8, which was -4.16% vs plain). No q8_0 baseline exists for it (a 3.5 GB build the workstation's watchdog kills), so the absolute cost is not known; but its q6_k (3005.2 MB) measures +0.55% AGAINST the q4_k, t 0.55, so the 4.5-bit rung already sits at the 6.5-bit floor. -c 2048. --reasoning-effort applies to this family only."
+      "notes": "Scalars folded at conversion (into the final norm since 2026-09-17). Ships as --type q4_k from bf16 (2026-09-17), scale search only: 2357.7 MB, -7.11% of perplexity against its own plain q4_1 (t -4.06) and 16% smaller than the promoted q4_1 it replaces (2792.8, which was -4.16% vs plain). No q8_0 baseline exists for it (a 3.5 GB build the workstation's watchdog kills), so the absolute cost is not known; but its q6_k (3005.2 MB) measures +0.55% AGAINST the q4_k, t 0.55, so the 4.5-bit rung already sits at the 6.5-bit floor. An imatrix build at the same bytes measured +0.67% against this one (t 0.67, within noise) and was not taken. pi5-8gb, -c 2048: 35.6 prefill / 5.3 decode tok/s. -c 2048. --reasoning-effort applies to this family only."
     },
     {
       "id": "granite-4.2-8b",

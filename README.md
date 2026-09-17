@@ -890,7 +890,7 @@ measured, the smaller taken wherever it costs under about 3%:
 | Spark-X2.5-1.7B | `q4_1` 1189.8, +5.73% | **`q6_k` 1405.7** | +0.75% | 1.45 | `q4_k` 1133.2, +9.62% (open: worse than `q4_1`) |
 | SmolLM3-3B | promoted 2413.8, +0.72% | **`q4_k`+im 2021.8** | +1.08% | 1.25 | `q6_k`+im 2527.9, −0.14% |
 | Llama-3.2-3B | promoted 2532.6, +1.45% | **`q4_k`+im 2118.6** | +0.29% | 0.53 | `q6_k` 2640.9, −0.39%; scale search only, same bytes: +0.99% |
-| Granite 4.2-3b | promoted 2792.8 | **`q4_k` 2357.7** | −7.11% vs its plain `q4_1` | −4.06 | `q6_k` 3005.2: +0.55% *against* the `q4_k`, t 0.55 |
+| Granite 4.2-3b | promoted 2792.8 | **`q4_k` 2357.7** | −7.11% vs its plain `q4_1` | −4.06 | `q6_k` 3005.2: +0.55% *against* the `q4_k`, t 0.55; `q4_k`+im, same bytes: +0.67%, t 0.67 |
 | K2-Horizon-3.7B | `q4_1` 3168.3 | **`q4_k`+im 3285.3** | −12.89% vs its plain `q4_1` | −9.58 | `q6_k` 4156.2: +0.24% *against* it, t 0.41 — 8 GB board only |
 
 "+im" is the importance matrix, and it reached every llama-arch model up to
@@ -904,7 +904,10 @@ each rebuilt. Two had already come in at the floor: Llama-3.2-3B's scale
 search alone was +0.99% against its `q8_0` and the imatrix took it to +0.29%
 (t 0.53; the two builds are within noise of each other), and Granite 4.2-3b,
 which has no `q8_0` baseline (the same watchdog), cannot be told from its own
-`q6_k`. K2-Horizon-3.7B was where the missing imatrix showed: without one
+`q6_k` — and its imatrix build cannot be told from the scale search either
+(+0.67%, t 0.67, on the wrong side of zero), so the scale-search file stays:
+a model already at its floor has nothing left for an imatrix to buy.
+K2-Horizon-3.7B was where the missing imatrix showed: without one
 its `q6_k` was 4.2% better than its `q4_k` (t −5.23). The imatrix was then
 collected in a plain terminal, where no watchdog runs and the reference's
 memory is a few hundred MB because it streams the checkpoint, and the rebuilt
