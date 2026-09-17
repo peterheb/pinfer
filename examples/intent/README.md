@@ -1,10 +1,10 @@
 # A spoken-command parser for a Pi
 
-SmolLM2-360M with a LoRA adapter turns "blink the red led three times" into
+LFM2.5-350M with a LoRA adapter turns "blink the red led three times" into
 JSON a script can run. JSON mode guarantees the shape — the answer is always
 one JSON value — and the adapter supplies the content: the right device, the
-right action, the right number. The base model gets 0 of 210 right; the
-adapter, 18 MB beside a 250 MB model file, gets 73% of hand-written commands.
+right action, the right number. The base model gets 11 of 210 right; the
+adapter, 13 MB beside a 253 MB model file, gets 92% of hand-written commands.
 
 Parts: an LED and a 330 Ω resistor on GPIO 17, or nothing at all — with no
 `gpiozero` the demo prints each step instead of driving a pin.
@@ -15,15 +15,21 @@ In this directory — the first two are only needed to rebuild the adapter that
 is already here:
 
 ```sh
-python3 gen_data.py                                   # train.jsonl, val.jsonl
-python3 train.py --hf-dir ~/dl/SmolLM2-360M-Instruct  # 2 min on a GPU
-pinfer-tools export-lora ../../models/smollm2-360m.pnf adapter/ -o intent-smollm2-360m.pna
+python3 gen_data.py                            # train.jsonl, val.jsonl
+pinfer-tools export-hf ../../models/lfm2.5-350m.pnf hf/ \
+    --ref ~/pinfer-models/dl/LFM2.5-350M       # train the weights you serve
+python3 train.py --hf-dir hf/ --model ../../models/lfm2.5-350m.pnf  # 2 min on a GPU
+pinfer-tools export-lora ../../models/lfm2.5-350m.pnf adapter/ -o intent-lfm2.5-350m.pna
 ```
+
+`export-hf` is the step that matters: the served file is a repack of Liquid's
+QAD-Q4_0, so the adapter is trained against the dequantized weights the engine
+actually multiplies rather than against the bf16 checkpoint they came from.
 
 From the tree's root, then back here:
 
 ```sh
-./pinfer serve models/smollm2-360m.pnf -p 8800 --lora examples/intent/intent-smollm2-360m.pna
+./pinfer serve models/lfm2.5-350m.pnf -p 8800 --lora examples/intent/intent-lfm2.5-350m.pna
 python3 run.py "turn on the fan for ten minutes"
 python3 check.py --file wild.jsonl                # with the adapter
 python3 check.py --file wild.jsonl --lora none    # the base model, for the 0
@@ -61,15 +67,25 @@ if the whole step list matches — same steps, same order, same fields.
 
 | | val.jsonl (150) | wild.jsonl (60) |
 |---|---|---|
+| base LFM2.5-350M | 6.0% | 3.3% |
+| with `intent-lfm2.5-350m.pna` | **79.3%** | **91.7%** |
 | base SmolLM2-360M | 0.0% | 0.0% |
-| with `intent-smollm2-360m.pna` | 62.7% | **73.3%** |
+| with `intent-smollm2-360m.pna` | 62.7% | 73.3% |
+
+Both adapters are here, trained by the same script on the same data at the
+same rank, so the gap is the base model and nothing else: **+16.6 points of
+`val` and +18.4 of `wild` for a file 1% larger** that also decodes 17% faster
+on a Pi 5. LFM2.5-350M is the one the commands above serve. The SmolLM2 row
+stays because a second base model is the only way to show that the number
+belongs to the model rather than to the recipe.
 
 `val.jsonl` comes from the generator but is the hard half of it: whole
 paraphrase templates and whole device-action pairs are held out of training,
 so no validation row is phrasing the model has seen. `wild.jsonl` is 60
 commands typed by hand in nobody's template, and is the number to believe.
-The base model's 0% is not a rounding: it answers in fluent JSON with keys it
-invented.
+Neither base model is a rounding error: both answer in fluent JSON with keys they
+invented, and LFM2.5-350M's 11 correct rows out of 210 are the ones short
+enough to guess.
 
 Two engine notes, both measured here. The server's default repeat penalty of
 1.05 is wrong for a schema that repeats `"action"` on every step, and

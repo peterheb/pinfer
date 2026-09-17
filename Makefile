@@ -275,7 +275,7 @@ HFDIRS  ?= $(HOME)/pinfer-models/dl $(HOME)/pi5cpm5/dl
 # <model file>:<checkpoint directory name>:<template-check flags>
 CHECK_MODELS := \
   minicpm5-1b.pnf:MiniCPM5-1B:--think \
-  spark-1.7b.pnf:Spark-X2.5-1.7B:--think \
+  spark-x2.5-1.7b.pnf:Spark-X2.5-1.7B:--think \
   smollm2-360m.pnf:SmolLM2-360M-Instruct: \
   lfm2.5-350m.pnf:LFM2.5-350M: \
   qwen3.5-0.8b.pnf:Qwen3.5-0.8B:--think \
@@ -318,7 +318,7 @@ check-python: pinfer
 # Snapshot / restore, on one model per architecture family, because the state
 # a snapshot has to hold is exactly what differs between them. Skipped with a
 # line when the files are not here: models/ is not in the repository.
-SNAP_MODELS := lfm2.5-350m.pnf qwen3.5-0.8b.pnf spark-1.7b.pnf
+SNAP_MODELS := lfm2.5-350m.pnf qwen3.5-0.8b.pnf spark-x2.5-1.7b.pnf
 
 check-snap: tests/snapcheck
 	@set -e; ran=0; \

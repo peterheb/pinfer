@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Say something to the Pi; the model turns it into steps and this runs them.
 
-    ./pinfer serve models/smollm2-360m.pnf -p 8800      # in another shell
-    python3 run.py --lora intent-smollm2-360m.pna "blink the red led 3 times"
-    python3 run.py --lora intent-smollm2-360m.pna       # a prompt loop
+    ./pinfer serve models/lfm2.5-350m.pnf -p 8800 \
+        --lora examples/intent/intent-lfm2.5-350m.pna   # in another shell
+    python3 run.py "blink the red led 3 times"
+    python3 run.py                                      # a prompt loop
 
 With gpiozero importable the steps drive real pins. Without it — a desktop,
 no pins — every step is printed with its timing instead, sensors answer with a
@@ -133,7 +134,7 @@ def ask(server, system, user, lora):
             # on every step by design, and penalising that costs answers.
             "repeat_penalty": 1.0}
     if lora:
-        body["lora"] = lora
+        body["lora"] = "" if lora == "none" else lora   # "" = no adapter at all
     req = urllib.request.Request(server.rstrip("/") + "/v1/chat/completions",
                                  data=json.dumps(body).encode("utf-8"),
                                  headers={"Content-Type": "application/json"})
@@ -199,18 +200,20 @@ def handle(ex, devices, server, system, lora, line):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--server", default="http://127.0.0.1:8800")
-    ap.add_argument("--lora", default=os.path.join(HERE, "intent-smollm2-360m.pna"))
-    ap.add_argument("--no-lora", action="store_true", help="the base model, for contrast")
+    ap.add_argument("--lora", default=None,
+                    help="a .pna; the default is whatever the server was started "
+                         "with, and none is the base model, for contrast")
     ap.add_argument("command", nargs="*")
     a = ap.parse_args(argv)
 
     dev = load_devices()
     devices = dev["devices"]
     system = system_prompt(dev)
-    lora = None if a.no_lora else a.lora
     ex, how = executor(devices)
-    print("%s, %s mode%s" % (a.server, how, ", lora %s" % os.path.basename(lora)
-                             if lora else ""))
+    said = ("" if not a.lora else ", base model" if a.lora == "none"
+            else ", lora %s" % os.path.basename(a.lora))
+    print("%s, %s mode%s" % (a.server, how, said))
+    lora = a.lora
     try:
         if a.command:
             handle(ex, devices, a.server, system, lora, " ".join(a.command))
