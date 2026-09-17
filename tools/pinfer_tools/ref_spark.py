@@ -9,6 +9,15 @@ Same contract as ref_llama.py, and the same two modes:
     pinfer-tools ref model.pnf --hf-dir dl/Spark-X2.5-1.7B --ids ... --top 5
         from the bf16 checkpoint, which says what the quantization cost.
 
+and `collect_imatrix` below, which the `imatrix` command reaches for a spark
+.pnf: the mean squared input activation per column of every matrix, over a
+calibration text, for the K-quant encoders' `qw`. Measured on Spark-X2.5-1.7B
+against q8_0 on 2048 positions: q6_k +0.75% without it and +0.19% with it
+(t 1.45 -> 0.31), q4_k +12.06% without and +16.45% with (t 6.83 -> 7.91). It
+pays at six bits and costs at four; the four-bit sensitivity is not one class
+- with only the MLP at Q6_K the file is +12.02% and with only attention at
+Q6_K it is +7.01%.
+
 Three things separate this from a llama block, and all three are per layer
 rather than per model:
 
@@ -111,7 +120,7 @@ class HfWeights(ref_llama.HfWeights):
         q_dim, kv_dim = self.cfg["n_heads"] * hd, self.cfg["n_kv_heads"] * hd
         off, rows = {"wq": (0, q_dim), "wk": (q_dim, kv_dim),
                      "wv": (q_dim + kv_dim, kv_dim)}[leaf]
-        hf = self._hf(name)
+        hf = self._hf(name)[0]
         return Mat(rows, self.cfg["hidden"],
                    lambda r0, r1: self.st.rows(hf, off + r0, off + r1).astype(np.float64))
 
@@ -136,13 +145,22 @@ def apply_partial_rope(x, table):
     return np.concatenate([apply_rope(x[..., :width], cos, sin), x[..., width:]], -1)
 
 
-def attention(W, l, h, c, table, mask):
+def lin(W, name, h, imatrix=None):
+    """h @ W(name).T, and, when an importance matrix is being collected, the
+    mean square of h per column into it under `name` - the .pnf's own tensor
+    name, which is the key convert.py's Options.qw() looks up."""
+    if imatrix is not None:
+        ref_llama._imatrix_add(imatrix, name, h)
+    return linear(W.mat(name), h)
+
+
+def attention(W, l, h, c, table, mask, imatrix=None):
     n_heads, n_kv, hd = c["n_heads"], c["n_kv_heads"], c["head_dim"]
     T = h.shape[0]
-    q = apply_partial_rope(linear(W.mat("l%d.wq" % l), h).reshape(T, n_heads, hd), table)
-    k = apply_partial_rope(linear(W.mat("l%d.wk" % l), h).reshape(T, n_kv, hd), table)
-    v = linear(W.mat("l%d.wv" % l), h).reshape(T, n_kv, hd)
-    g = linear(W.mat("l%d.gate" % l), h)                   # [T, n_heads]
+    q = apply_partial_rope(lin(W, "l%d.wq" % l, h, imatrix).reshape(T, n_heads, hd), table)
+    k = apply_partial_rope(lin(W, "l%d.wk" % l, h, imatrix).reshape(T, n_kv, hd), table)
+    v = lin(W, "l%d.wv" % l, h, imatrix).reshape(T, n_kv, hd)
+    g = lin(W, "l%d.gate" % l, h, imatrix)                 # [T, n_heads]
 
     rep = n_heads // n_kv
     kh = np.transpose(np.repeat(k, rep, axis=1), (1, 0, 2))
@@ -154,10 +172,13 @@ def attention(W, l, h, c, table, mask):
     o = np.transpose((e / e.sum(-1, keepdims=True)) @ vh, (1, 0, 2))
     # one sigmoid per head per token, on that head's output and nothing else
     o = o * (1.0 / (1.0 + np.exp(-g)))[:, :, None]
-    return linear(W.mat("l%d.wo" % l), o.reshape(T, n_heads * hd))
+    return lin(W, "l%d.wo" % l, o.reshape(T, n_heads * hd), imatrix)
 
 
-def forward(W, ids):
+def forward(W, ids, imatrix=None):
+    """`imatrix` is the accumulator of ref_llama._imatrix_add: pass a dict and
+    every linear adds the squared input activation summed over positions, plus
+    the position count, under the .pnf tensor name."""
     c = W.cfg
     T = len(ids)
     eps = c["eps"]
@@ -175,14 +196,36 @@ def forward(W, ids):
     for l in range(c["n_layers"]):
         kind = 1 if c["kinds"][l] else 0
         h = rmsnorm(x, W.vec("l%d.attn_norm" % l), eps)
-        x = x + attention(W, l, h, c, tables[kind], masks[kind])
+        x = x + attention(W, l, h, c, tables[kind], masks[kind], imatrix)
         h = rmsnorm(x, W.vec("l%d.ffn_norm" % l), eps)
-        g = linear(W.mat("l%d.w_gate" % l), h)
-        u = linear(W.mat("l%d.w_up" % l), h)
-        x = x + linear(W.mat("l%d.w_down" % l), gelu(g) * u)
+        g = lin(W, "l%d.w_gate" % l, h, imatrix)
+        u = lin(W, "l%d.w_up" % l, h, imatrix)
+        x = x + lin(W, "l%d.w_down" % l, gelu(g) * u, imatrix)
 
     x = rmsnorm(x, W.vec("final_norm"), eps)
-    return linear(W.mat("embedding" if c["tied"] else "lm_head"), x)
+    return lin(W, "embedding" if c["tied"] else "lm_head", x, imatrix)
+
+
+def collect_imatrix(model, ids, hf_dir=None, chunk=512, max_chunks=32, hf_config=None,
+                    log=None):
+    """{tensor name: float32 [cols]}, the mean squared input activation per
+    column over `ids` - llama.cpp's imatrix definition, and what
+    kquant.py's encoders take as `qw`. Run from the bf16 checkpoint
+    (`hf_dir`) so the statistics are the unquantized model's."""
+    if hf_config:
+        # spark states its RoPE per layer type inside config.json, and
+        # convert.py's check_rope_types refuses any checkpoint that reshapes
+        # the band, so there is no second config to take it from.
+        raise SystemExit("imatrix: spark takes its RoPE from --hf-dir's config.json;"
+                         " --hf-config has nothing to add")
+    W = HfWeights(hf_dir) if hf_dir else PnfWeights(model)
+    acc = {}
+    n = min(max_chunks, len(ids) // chunk)
+    for i in range(n):
+        forward(W, ids[i * chunk:(i + 1) * chunk], imatrix=acc)
+        if log:
+            log("  imatrix chunk %d/%d (%d tokens)" % (i + 1, n, (i + 1) * chunk))
+    return {k: (v[0] / max(v[1], 1)).astype(np.float32) for k, v in acc.items()}
 
 
 # ------------------------------------------------------------------- run ---
