@@ -121,10 +121,10 @@ one file each: the publisher's own quantized GGUF repacked where there is one
 | K2-Horizon-3.7B, **`q4_k`** from bf16 § ¶, `-c 2048` | 3285 MB | 2918.1 MB | 29.8 tok/s | 4.0 tok/s |
 | Spark-X2.5-1.7B, **`q6_k`** from bf16 § | 1406 MB | 1402.6 MB | 67.6 tok/s | 8.2 tok/s |
 | Spark-X2.5-4B, q4_1 from bf16, `-c 2048` | 2726 MB | 2722.5 MB | 19.8 tok/s | 3.2 tok/s |
-| LFM2.5-230M, official QAD-Q4_0 at `--type q4_0` ‡ | 164 MB | 161.7 MB | 524.6 tok/s | 65.9 tok/s |
-| LFM2.5-350M, official QAD-Q4_0 at `--type q4_0` ‡ | 235 MB | 231.9 MB | 317.8 tok/s | 44.3 tok/s |
-| LFM2.5-1.2B-Instruct, official QAD-Q4_0 at `--type q4_0` ‡ | 727 MB | 723.4 MB | 95.6 tok/s | 14.8 tok/s |
-| LFM2.5-2.6B, official QAD-Q4_0 at `--type q4_0` ‡ | 1654 MB | 1642.7 MB | 43.2 tok/s | 6.3 tok/s |
+| LFM2.5-230M, official QAD-Q4_0 at `--type q4_0` ‡ | 164 MB | 161.7 MB | 648.6 tok/s | **73.9 tok/s** |
+| LFM2.5-350M, official QAD-Q4_0 at `--type q4_0` ‡ | 235 MB | 231.9 MB | 389.3 tok/s | 51.4 tok/s |
+| LFM2.5-1.2B-Instruct, official QAD-Q4_0 at `--type q4_0` ‡ | 727 MB | 723.4 MB | 114.9 tok/s | 17.1 tok/s |
+| LFM2.5-2.6B, official QAD-Q4_0 at `--type q4_0` ‡ | 1654 MB | 1642.7 MB | 50.8 tok/s | 7.6 tok/s |
 | Qwen3.5-0.8B, **`q6_k`** from bf16 § | 627 MB | 620.4 MB (+37.8 state) | 153.4 tok/s | 15.9 tok/s |
 | Qwen3.5-2B, q4_1 from bf16 | 1411 MB | 1403.9 MB (+37.8 state) | 68.7 tok/s | 7.9 tok/s |
 | Qwen3.5-4B, q4_1 from bf16, `-c 2048` | 2929 MB | 2922.5 MB (+100.6 state) | 27.0 tok/s | 3.8 tok/s |
@@ -144,15 +144,14 @@ metal case, same EEPROM, `tests/membw` within 0.3% of this one at every
 thread count), because a 2–3.3 GB file on a 4 GB board is the page-cache
 regime described below the table and its prefill cannot be read there.
 K2-Horizon-3.7B has not been tried on a 4 GB board at all.
-‡ **the four ‡ rows name a file whose two speed columns have not been
-re-benched.** `--type q4_0` landed on 2026-09-17 and the file and read/token
-columns are the `q4_0` builds; `prefill` and `decode` are still the `q4_1`
-repacks' syl-demo medians, because the build that measured `q4_0` was pi5c and
-promoting the files is a separate step. The change cannot move the *answer* —
-`pinfer logits --all` is md5-identical between the two builds at both sizes
-that were benched — and on pi5c, ABBA ×3 with the page cache dropped, decode
-measured **−5.3% at 350M and −7.8% at 1.2B** with prefill 1.5–1.8% faster.
-Read those two columns as a floor until the row is re-benched.
+‡ **the four ‡ rows are `--type q4_0` since 2026-09-17**, the publisher's 18
+bytes per block instead of the 20 a `q4_1` repack spent, and were re-benched
+that day with the same protocol as the § rows. The change cannot move the
+answer — `pinfer logits --all` is md5-identical between the two builds — and
+against the corrected 2026-09-16 `q4_1` pairs on this board it is decode
+**+7.3% at 350M and +9.6% at 1.2B** with prefill flat to +4%, the byte ledger
+delivered. The two builds side by side on pi5c, ABBA ×3, are in
+`backend/neon-dp/CLIMB.md`.
 † **the rows marked † were re-measured on 2026-09-16** against the build
 that is here, three alternating pairs, and all five name a different file from
 the one that shipped before: the two MiniCPM5 rows are `--type q6_k` repacks of

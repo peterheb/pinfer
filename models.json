@@ -402,13 +402,13 @@
       "status": "shipping",
       "source": {
         "kind": "official GGUF",
-        "repo": "LiquidAI/LFM2.5-1.2B-Instruct-GGUF",
+        "repo": "",
         "vendor_repo": "LiquidAI/LFM2.5-1.2B-Instruct",
         "file": "LFM2.5-1.2B-Instruct-QAD-Q4_0.gguf",
         "revision": "6767265158422fb8a19c62ceb45f16f05363615b",
         "sha256": "bb741ebb106d543e9de114b843a3d3d73d51c74b5801e69da2abde821a0cb3e1",
-        "url": "https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF/blob/6767265158422fb8a19c62ceb45f16f05363615b/LFM2.5-1.2B-Instruct-QAD-Q4_0.gguf",
-        "card": "https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF",
+        "url": "",
+        "card": "",
         "gated": false
       },
       "license": {
@@ -418,20 +418,19 @@
       },
       "build": {
         "file": "lfm2.5-1.2b.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q4_0",
         "quant_source": "gguf-repacked",
-        "recipe": "convert (GGUF repack)",
-        "size_bytes": 792123904,
-        "size_mb": 792.1,
+        "recipe": "convert --type q4_0 (GGUF repack)",
+        "size_bytes": 727374080,
+        "size_mb": 727.4,
         "bytes_by_type": {
           "f32": 519168,
-          "q4_1": 647495680,
           "q8_0": 142606336
         },
         "imatrix": null,
-        "payload_sha256": "22d35b97caf9ebc947fc05abd8cff98cc1ad998da55b8809181a681ead5393d6",
-        "converter": "pinfer-tools 0.2.0 5cfa283",
-        "converted": "2026-09-15",
+        "payload_sha256": "710b3e4ef02358483454bffa240dced2d49fc1bd0d38c8feb80a81411fd60837",
+        "converter": "pinfer-tools 0.2.0 d19c6b4",
+        "converted": "2026-09-17",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -442,18 +441,18 @@
         "kv_kb_per_token": 12.0
       },
       "pi5": {
-        "read_mb_per_token": 788.2,
-        "prefill_tok_s": 95.6,
-        "decode_tok_s": 14.8,
+        "read_mb_per_token": 723.4,
+        "prefill_tok_s": 114.9,
+        "decode_tok_s": 17.1,
         "context": 4096,
-        "measured": "2026-09-15"
+        "measured": "2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "Shipping build is the QAD-Q4_0 repack. Measured and rejected 2026-09-16: the same repo's Q4_K_M at --type q6_k is 7.8% smaller and costs +3.60% of perplexity, t 2.60. Real, modest, and not worth the bytes - where the 350M's version of the same trade was +283%."
+      "notes": "Shipping build is the QAD-Q4_0 repack. Measured and rejected 2026-09-16: the same repo's Q4_K_M at --type q6_k is 7.8% smaller and costs +3.60% of perplexity, t 2.60. Real, modest, and not worth the bytes - where the 350M's version of the same trade was +283%. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 727.4 MB (was 792.1), identical logits. syl-demo: 114.9 prefill / 17.1 decode tok/s, +9.6% decode over the q4_1 repack; pi5c ABBA x3 -7.82% of a decode token."
     },
     {
       "id": "lfm2.5-2.6b",
@@ -466,13 +465,13 @@
       "status": "shipping",
       "source": {
         "kind": "official GGUF",
-        "repo": "LiquidAI/LFM2.5-2.6B-GGUF",
+        "repo": "",
         "vendor_repo": "LiquidAI/LFM2.5-2.6B",
         "file": "LFM2.5-2.6B-QAD-Q4_0.gguf",
         "revision": "84022ce711b28455e8c4fc364ce68c00cf995875",
         "sha256": "a247afd6414918eac8e520a9e6137dc271235461ecbe1180462221d5b8d40b03",
-        "url": "https://huggingface.co/LiquidAI/LFM2.5-2.6B-GGUF/blob/84022ce711b28455e8c4fc364ce68c00cf995875/LFM2.5-2.6B-QAD-Q4_0.gguf",
-        "card": "https://huggingface.co/LiquidAI/LFM2.5-2.6B-GGUF",
+        "url": "",
+        "card": "",
         "gated": false
       },
       "license": {
@@ -482,20 +481,19 @@
       },
       "build": {
         "file": "lfm2.5-2.6b.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q4_0",
         "quant_source": "gguf-repacked",
-        "recipe": "convert (GGUF repack)",
-        "size_bytes": 1806302592,
-        "size_mb": 1806.3,
+        "recipe": "convert --type q4_0 (GGUF repack)",
+        "size_bytes": 1654127808,
+        "size_mb": 1654.1,
         "bytes_by_type": {
           "f32": 1044480,
-          "q4_1": 1521745920,
           "q8_0": 278528000
         },
         "imatrix": null,
-        "payload_sha256": "4fd36f8879129ed6610c960e5c99fe829ada2caafb21259b4b5e295dd61501f1",
-        "converter": "pinfer-tools 0.2.0 5cfa283",
-        "converted": "2026-09-15",
+        "payload_sha256": "63e782cb4174419acb20c694ca9e20d729999b5472225cab5260d5989a4d78ba",
+        "converter": "pinfer-tools 0.2.0 d19c6b4",
+        "converted": "2026-09-17",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -506,18 +504,18 @@
         "kv_kb_per_token": 16.0
       },
       "pi5": {
-        "read_mb_per_token": 1794.8,
-        "prefill_tok_s": 43.2,
-        "decode_tok_s": 6.3,
+        "read_mb_per_token": 1642.7,
+        "prefill_tok_s": 50.8,
+        "decode_tok_s": 7.6,
         "context": 4096,
-        "measured": "2026-09-15"
+        "measured": "2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "QAD-Q4_0 repacked. Always reasons; opens <think> in its own generation prompt."
+      "notes": "QAD-Q4_0 repacked. Always reasons; opens <think> in its own generation prompt. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 1654.1 MB (was 1806.3), identical logits. syl-demo: 50.8 prefill / 7.6 decode tok/s."
     },
     {
       "id": "lfm2.5-230m",
@@ -530,13 +528,13 @@
       "status": "shipping",
       "source": {
         "kind": "official GGUF",
-        "repo": "LiquidAI/LFM2.5-230M-GGUF",
+        "repo": "",
         "vendor_repo": "LiquidAI/LFM2.5-230M",
         "file": "LFM2.5-230M-QAD-Q4_0.gguf",
         "revision": "cdf97bd8205908758f44aec508d68ac1aef98f5c",
         "sha256": "e75f83268de11b2a1bcfab5f3b5c5c0c97569ddbbc0990aad88437e45b8ba292",
-        "url": "https://huggingface.co/LiquidAI/LFM2.5-230M-GGUF/blob/cdf97bd8205908758f44aec508d68ac1aef98f5c/LFM2.5-230M-QAD-Q4_0.gguf",
-        "card": "https://huggingface.co/LiquidAI/LFM2.5-230M-GGUF",
+        "url": "",
+        "card": "",
         "gated": false
       },
       "license": {
@@ -546,20 +544,19 @@
       },
       "build": {
         "file": "lfm2.5-230m.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q4_0",
         "quant_source": "gguf-repacked",
-        "recipe": "convert (GGUF repack)",
-        "size_bytes": 174604800,
-        "size_mb": 174.6,
+        "recipe": "convert --type q4_0 (GGUF repack)",
+        "size_bytes": 164446528,
+        "size_mb": 164.4,
         "bytes_by_type": {
           "f32": 220160,
-          "q4_1": 101580800,
           "q8_0": 71303168
         },
         "imatrix": null,
-        "payload_sha256": "16ea6be93c5625b6f27643846f1f77bedc496939da9cd65695ef05b90110642c",
-        "converter": "pinfer-tools 0.2.0 5cfa283",
-        "converted": "2026-09-15",
+        "payload_sha256": "49e188d896387d3d5f09224a307e565a980b1e926cc7b39e9eeab2ecf3751cd1",
+        "converter": "pinfer-tools 0.2.0 d19c6b4",
+        "converted": "2026-09-17",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -570,18 +567,18 @@
         "kv_kb_per_token": 12.0
       },
       "pi5": {
-        "read_mb_per_token": 171.9,
-        "prefill_tok_s": 524.6,
-        "decode_tok_s": 65.9,
+        "read_mb_per_token": 161.7,
+        "prefill_tok_s": 648.6,
+        "decode_tok_s": 73.9,
         "context": 4096,
-        "measured": "2026-09-15"
+        "measured": "2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "QAD-Q4_0 repacked exactly. Smallest file that runs on a 512 MB Pi Zero 2 W at -c 1024."
+      "notes": "QAD-Q4_0 repacked exactly. Smallest file that runs on a 512 MB Pi Zero 2 W at -c 1024. Since 2026-09-17 at --type q4_0 (PN_Q4_0): the publisher's 18 bytes per block, identical logits, 164.4 MB (was 174.6). syl-demo: 648.6 prefill / 73.9 decode tok/s."
     },
     {
       "id": "lfm2.5-350m",
@@ -594,13 +591,13 @@
       "status": "shipping",
       "source": {
         "kind": "official GGUF",
-        "repo": "LiquidAI/LFM2.5-350M-GGUF",
+        "repo": "",
         "vendor_repo": "LiquidAI/LFM2.5-350M",
         "file": "LFM2.5-350M-QAD-Q4_0.gguf",
         "revision": "9969000761ce34de907bf20017cbfc3d52d6eaf9",
         "sha256": "3d10b6ab8fc91a919534b9558e266255aca0bbc7f6d015963599aa9e74e05b1d",
-        "url": "https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF/blob/9969000761ce34de907bf20017cbfc3d52d6eaf9/LFM2.5-350M-QAD-Q4_0.gguf",
-        "card": "https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF",
+        "url": "",
+        "card": "",
         "gated": false
       },
       "license": {
@@ -610,20 +607,19 @@
       },
       "build": {
         "file": "lfm2.5-350m.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q4_0",
         "quant_source": "gguf-repacked",
-        "recipe": "convert (GGUF repack)",
-        "size_bytes": 252635584,
-        "size_mb": 252.6,
+        "recipe": "convert --type q4_0 (GGUF repack)",
+        "size_bytes": 234678528,
+        "size_mb": 234.7,
         "bytes_by_type": {
           "f32": 261120,
-          "q4_1": 179568640,
           "q8_0": 71303168
         },
         "imatrix": null,
-        "payload_sha256": "573f046eecbe69574ee17c34883c6be66bb551d75472a8fa339d1db05b9707db",
-        "converter": "pinfer-tools 0.2.0 5cfa283",
-        "converted": "2026-09-15",
+        "payload_sha256": "4d5a5fd741721cc55b93c0484193cdc3447daa48284f85379d4bc331dead342c",
+        "converter": "pinfer-tools 0.2.0 d19c6b4",
+        "converted": "2026-09-17",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -634,18 +630,18 @@
         "kv_kb_per_token": 12.0
       },
       "pi5": {
-        "read_mb_per_token": 249.9,
-        "prefill_tok_s": 317.8,
-        "decode_tok_s": 44.3,
+        "read_mb_per_token": 231.9,
+        "prefill_tok_s": 389.3,
+        "decode_tok_s": 51.4,
         "context": 4096,
-        "measured": "2026-09-15"
+        "measured": "2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": 0.003,
         "ppl_vs_f32_pct": null
       },
-      "notes": "Shipping build is Liquid's quantization-aware-distilled Q4_0, repacked exactly (Q4_0 is d(q-8), q4_1 is qD+M, so D=d and M=-8d). The alternative was MEASURED AND REJECTED on 2026-09-16: the same repo's Q4_K_M at --type q6_k is 9.6% smaller and scores ppl 172.53 against QAD's 45.03, +283.18% at t 24.47. The vendor's own Q8_0 GGUF scores 57.88, 28.56% WORSE than QAD at t 10.74, so QAD is a distilled model rather than a quantization of the same weights and there is no common f32 ancestor to ladder against."
+      "notes": "Shipping build is Liquid's quantization-aware-distilled Q4_0, repacked exactly (Q4_0 is d(q-8), q4_1 is qD+M, so D=d and M=-8d). The alternative was MEASURED AND REJECTED on 2026-09-16: the same repo's Q4_K_M at --type q6_k is 9.6% smaller and scores ppl 172.53 against QAD's 45.03, +283.18% at t 24.47. The vendor's own Q8_0 GGUF scores 57.88, 28.56% WORSE than QAD at t 10.74, so QAD is a distilled model rather than a quantization of the same weights and there is no common f32 ancestor to ladder against. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 234.7 MB (was 252.6), identical logits (md5, paired nll +0.00% t 0.00). syl-demo: 389.3 prefill / 51.4 decode tok/s, +7.3% decode over the q4_1 repack on the same board; pi5c ABBA x3 -5.34% of a decode token."
     },
     {
       "id": "llama-3.2-1b",
