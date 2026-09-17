@@ -65,8 +65,8 @@
       },
       "pi5": {
         "read_mb_per_token": 1068.7,
-        "prefill_tok_s": 75.8,
-        "decode_tok_s": 10.3,
+        "prefill_tok_s": 76.9,
+        "decode_tok_s": 11.0,
         "context": 4096,
         "measured": "2026-09-17"
       },
@@ -128,8 +128,8 @@
       },
       "pi5": {
         "read_mb_per_token": 289.2,
-        "prefill_tok_s": 328.7,
-        "decode_tok_s": 37.4,
+        "prefill_tok_s": 352.9,
+        "decode_tok_s": 39.9,
         "context": 4096,
         "measured": "2026-09-17"
       },
@@ -192,8 +192,8 @@
       },
       "pi5": {
         "read_mb_per_token": 2210.8,
-        "prefill_tok_s": 35.6,
-        "decode_tok_s": 5.3,
+        "prefill_tok_s": 36.3,
+        "decode_tok_s": 5.7,
         "context": 2048,
         "measured": "2026-09-17 on pi5-8gb"
       },
@@ -202,7 +202,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "Scalars folded at conversion (into the final norm since 2026-09-17). Ships as --type q4_k from bf16 (2026-09-17), scale search only: 2357.7 MB, -7.11% of perplexity against its own plain q4_1 (t -4.06) and 16% smaller than the promoted q4_1 it replaces (2792.8, which was -4.16% vs plain). No q8_0 baseline exists for it (a 3.5 GB build the workstation's watchdog kills), so the absolute cost is not known; but its q6_k (3005.2 MB) measures +0.55% AGAINST the q4_k, t 0.55, so the 4.5-bit rung already sits at the 6.5-bit floor. An imatrix build at the same bytes measured +0.67% against this one (t 0.67, within noise) and was not taken. pi5-8gb, -c 2048: 35.6 prefill / 5.3 decode tok/s. -c 2048. --reasoning-effort applies to this family only."
+      "notes": "Scalars folded at conversion (into the final norm since 2026-09-17). Ships as --type q4_k from bf16 (2026-09-17), scale search only: 2357.7 MB, -7.11% of perplexity against its own plain q4_1 (t -4.06) and 16% smaller than the promoted q4_1 it replaces (2792.8, which was -4.16% vs plain). No q8_0 baseline exists for it (a 3.5 GB build the workstation's watchdog kills), so the absolute cost is not known; but its q6_k (3005.2 MB) measures +0.55% AGAINST the q4_k, t 0.55, so the 4.5-bit rung already sits at the 6.5-bit floor. An imatrix build at the same bytes measured +0.67% against this one (t 0.67, within noise) and was not taken. pi5-8gb, -c 2048: 36.3 prefill / 5.7 decode tok/s. -c 2048. --reasoning-effort applies to this family only."
     },
     {
       "id": "granite-4.2-8b",
@@ -379,8 +379,8 @@
       },
       "pi5": {
         "read_mb_per_token": 2918.1,
-        "prefill_tok_s": 29.8,
-        "decode_tok_s": 4.0,
+        "prefill_tok_s": 30.5,
+        "decode_tok_s": 4.4,
         "context": 2048,
         "measured": "2026-09-17 on pi5-8gb"
       },
@@ -389,7 +389,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "bf16 path: the vendor publishes no GGUF at this size and llama.cpp's converter will not tile its V rows at a 32:16 head ratio. Ships as --type q4_k --imatrix from bf16 (2026-09-17): 3285.3 MB, -12.89% of perplexity against its own plain q4_1 (t -9.58) for +3.7% of bytes, where --promote wv,w_down had measured -10.63% at +23% (3903 MB, never shipped). The imatrix was worth -4.01% (t -4.99) over the same build without one, and the result is +0.24% against the q6_k (4156.2 MB, 8 GB board only), t 0.41 - indistinguishable. No q8_0 baseline. The 250k-token untied vocabulary is 641M parameters and the K build carries the head at q6_k (526 MB), which is why the file is larger than the q4_1. pi5-8gb, -c 2048: 29.8 prefill / 4.0 decode tok/s (taken on the scale-search build of identical size and types). Not tried on a 4 GB board."
+      "notes": "bf16 path: the vendor publishes no GGUF at this size and llama.cpp's converter will not tile its V rows at a 32:16 head ratio. Ships as --type q4_k --imatrix from bf16 (2026-09-17): 3285.3 MB, -12.89% of perplexity against its own plain q4_1 (t -9.58) for +3.7% of bytes, where --promote wv,w_down had measured -10.63% at +23% (3903 MB, never shipped). The imatrix was worth -4.01% (t -4.99) over the same build without one, and the result is +0.24% against the q6_k (4156.2 MB, 8 GB board only), t 0.41 - indistinguishable. No q8_0 baseline. The 250k-token untied vocabulary is 641M parameters and the K build carries the head at q6_k (526 MB), which is why the file is larger than the q4_1. pi5-8gb, -c 2048: 30.5 prefill / 4.4 decode tok/s (evening re-bench on the climbed kernels). Not tried on a 4 GB board."
     },
     {
       "id": "lfm2.5-1.2b",
@@ -695,8 +695,8 @@
       },
       "pi5": {
         "read_mb_per_token": 836.6,
-        "prefill_tok_s": 110.1,
-        "decode_tok_s": 13.5,
+        "prefill_tok_s": 113.4,
+        "decode_tok_s": 14.4,
         "context": 4096,
         "measured": "2026-09-17"
       },
@@ -759,8 +759,8 @@
       },
       "pi5": {
         "read_mb_per_token": 2113.7,
-        "prefill_tok_s": 40.1,
-        "decode_tok_s": 5.5,
+        "prefill_tok_s": 40.9,
+        "decode_tok_s": 6.0,
         "context": 2048,
         "measured": "2026-09-17 on pi5-8gb"
       },
@@ -769,7 +769,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 0.29
       },
-      "notes": "Gated. llama3.2 licence, not Apache-2.0. Ships as --type q4_k --imatrix from bf16 (2026-09-17): 2118.6 MB, +0.29% vs q8_0, t 0.53 - within noise - 16% smaller than the promoted q4_1 it replaces (2532.6, +1.45%). The same build with the scale search alone was +0.99% (t 1.75); the imatrix, collected in a plain terminal after the workstation's watchdog had killed it four times, is worth -0.69% (t -1.36) at identical bytes. Its q6_k (2640.9 MB, -0.39%) was not taken. pi5-8gb, -c 2048: 40.1 prefill / 5.5 decode tok/s. Writes today's date into the system turn. -c 2048 on a 4 GB board."
+      "notes": "Gated. llama3.2 licence, not Apache-2.0. Ships as --type q4_k --imatrix from bf16 (2026-09-17): 2118.6 MB, +0.29% vs q8_0, t 0.53 - within noise - 16% smaller than the promoted q4_1 it replaces (2532.6, +1.45%). The same build with the scale search alone was +0.99% (t 1.75); the imatrix, collected in a plain terminal after the workstation's watchdog had killed it four times, is worth -0.69% (t -1.36) at identical bytes. Its q6_k (2640.9 MB, -0.39%) was not taken. pi5-8gb, -c 2048: 40.9 prefill / 6.0 decode tok/s. Writes today's date into the system turn. -c 2048 on a 4 GB board."
     },
     {
       "id": "minicpm5-1b",
@@ -950,8 +950,8 @@
       },
       "pi5": {
         "read_mb_per_token": 620.4,
-        "prefill_tok_s": 153.4,
-        "decode_tok_s": 15.9,
+        "prefill_tok_s": 160.5,
+        "decode_tok_s": 17.5,
         "context": 4096,
         "measured": "2026-09-17"
       },
@@ -1207,8 +1207,8 @@
       },
       "pi5": {
         "read_mb_per_token": 1118.7,
-        "prefill_tok_s": 59.7,
-        "decode_tok_s": 9.4,
+        "prefill_tok_s": 61.3,
+        "decode_tok_s": 9.9,
         "context": 4096,
         "measured": "2026-09-17"
       },
@@ -1397,8 +1397,8 @@
       },
       "pi5": {
         "read_mb_per_token": 2016.9,
-        "prefill_tok_s": 41.2,
-        "decode_tok_s": 5.9,
+        "prefill_tok_s": 42.0,
+        "decode_tok_s": 6.3,
         "context": 2048,
         "measured": "2026-09-17 on pi5-8gb"
       },
@@ -1445,9 +1445,9 @@
           "f32": 2301952,
           "q6_k": 1400340480
         },
-        "imatrix": null,
-        "payload_sha256": "fb7255697d14026c10cbe197ff97fea0f5f2793afc2b9b07dbfc14e62638c05b",
-        "converter": "pinfer-tools 0.2.0 2cdbf8d",
+        "imatrix": "spark-x2.5-1.7b.npz",
+        "payload_sha256": "8474638a9a90a4a875a8fbc1af8622e52175dd4359a7086516ee692c10d023c7",
+        "converter": "pinfer-tools 0.2.0 d91d6ca",
         "converted": "2026-09-17",
         "pinfer_min": "0.2.0"
       },
@@ -1460,17 +1460,17 @@
       },
       "pi5": {
         "read_mb_per_token": 1402.6,
-        "prefill_tok_s": 67.6,
-        "decode_tok_s": 8.2,
+        "prefill_tok_s": 72.0,
+        "decode_tok_s": 8.6,
         "context": 4096,
         "measured": "2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": 0.008,
-        "ppl_vs_f32_pct": 0.75
+        "ppl_vs_f32_pct": 0.19
       },
-      "notes": "Ships as --type q6_k from bf16 (2026-09-17): 1405.7 MB, +0.75% vs q8_0, t 1.45 - lossless-class, +18% over the q4_1 (1189.8, +5.73%) it replaces. No importance matrix yet: the collector runs the llama reference only, though ref_spark exists. Its q4_k is an open anomaly: +9.62% (and +12.06% with wv at Q6_K), worse than q4_1, with normal per-tensor weight error, engine matching the float64 reference to 1e-3, and the int8 activation path exonerated (+11.99% with it off) - the sensitivity structure the K-quant's shared super-scale hits, which an imatrix should address. Three layers in four are a 512-position sliding ring and stop growing."
+      "notes": "Three layers in four are a 512-position sliding ring and stop growing. Ships as --type q6_k --imatrix from bf16 (2026-09-17): 1405.7 MB, +0.19% vs q8_0, t 0.31 - indistinguishable - at +18% over the q4_1 (1189.8, +5.73%) it replaced. The spark reference collects its own imatrix now (ref_spark). No 4-bit Spark is shippable: q4_k without the imatrix is +9.62%/+12.06%, WITH it +16.45% (t 2.45 worse than without), and a class splice puts +12.02% on attention alone and +7.01% on the MLP alone, nearly additive - broad sensitivity to 16 levels, not one class, and not an engine bug (engine matches the float64 reference; PN_NO_I8 reproduces it). syl-demo: see pi5."
     },
     {
       "id": "spark-x2.5-4b",

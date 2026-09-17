@@ -111,30 +111,32 @@ one file each: the publisher's own quantized GGUF repacked where there is one
 | MiniCPM5-2B, official Q4_K_M at `--type q6_k` † | 1559 MB | 1405.8 MB | 57.3 tok/s | 8.2 tok/s |
 | SmolLM2-135M, **q8_0** from bf16 † | 147 MB | 145.3 MB | 816.6 tok/s | **71.0 tok/s** |
 | SmolLM2-360M, **q8_0** from bf16 † | 387 MB | 385.8 MB | 317.2 tok/s | 28.7 tok/s |
-| SmolLM2-1.7B, **`q4_k`** + imatrix § | 1120 MB | 1118.7 MB | 59.7 tok/s | 9.4 tok/s |
-| SmolLM3-3B, **`q4_k`** + imatrix § ¶, `-c 2048` | 2022 MB | 2016.9 MB | 41.2 tok/s | 5.9 tok/s |
-| Llama-3.2-1B, **`q4_k`** + imatrix § | 842 MB | 836.6 MB | 110.1 tok/s | 13.5 tok/s |
-| Llama-3.2-3B, **`q4_k`** + imatrix § ¶, `-c 2048` | 2119 MB | 2113.7 MB | 40.1 tok/s | 5.5 tok/s |
-| Granite 4.0-350m, **`q6_k`** + imatrix § | 292 MB | 289.2 MB | 328.7 tok/s | 37.4 tok/s |
-| Granite 4.0-1b, **`q4_k`** + imatrix § | 1071 MB | 1068.7 MB | 75.8 tok/s | 10.3 tok/s |
-| Granite 4.2-3b, **`q4_k`** from bf16 § ¶, `-c 2048` | 2358 MB | 2210.8 MB | 35.6 tok/s | 5.3 tok/s |
-| K2-Horizon-3.7B, **`q4_k`** from bf16 § ¶, `-c 2048` | 3285 MB | 2918.1 MB | 29.8 tok/s | 4.0 tok/s |
-| Spark-X2.5-1.7B, **`q6_k`** from bf16 § | 1406 MB | 1402.6 MB | 67.6 tok/s | 8.2 tok/s |
+| SmolLM2-1.7B, **`q4_k`** + imatrix § | 1120 MB | 1118.7 MB | 61.3 tok/s | 9.9 tok/s |
+| SmolLM3-3B, **`q4_k`** + imatrix § ¶, `-c 2048` | 2022 MB | 2016.9 MB | 42.0 tok/s | 6.3 tok/s |
+| Llama-3.2-1B, **`q4_k`** + imatrix § | 842 MB | 836.6 MB | 113.4 tok/s | 14.4 tok/s |
+| Llama-3.2-3B, **`q4_k`** + imatrix § ¶, `-c 2048` | 2119 MB | 2113.7 MB | 40.9 tok/s | 6.0 tok/s |
+| Granite 4.0-350m, **`q6_k`** + imatrix § | 292 MB | 289.2 MB | 352.9 tok/s | 39.9 tok/s |
+| Granite 4.0-1b, **`q4_k`** + imatrix § | 1071 MB | 1068.7 MB | 76.9 tok/s | 11.0 tok/s |
+| Granite 4.2-3b, **`q4_k`** from bf16 § ¶, `-c 2048` | 2358 MB | 2210.8 MB | 36.3 tok/s | 5.7 tok/s |
+| K2-Horizon-3.7B, **`q4_k`** + imatrix § ¶, `-c 2048` | 3285 MB | 2918.1 MB | 30.5 tok/s | 4.4 tok/s |
+| Spark-X2.5-1.7B, **`q6_k`** + imatrix § | 1406 MB | 1402.6 MB | 72.0 tok/s | 8.6 tok/s |
 | Spark-X2.5-4B, q4_1 from bf16, `-c 2048` | 2726 MB | 2722.5 MB | 19.8 tok/s | 3.2 tok/s |
 | LFM2.5-230M, official QAD-Q4_0 at `--type q4_0` ‡ | 164 MB | 161.7 MB | 648.6 tok/s | **73.9 tok/s** |
 | LFM2.5-350M, official QAD-Q4_0 at `--type q4_0` ‡ | 235 MB | 231.9 MB | 389.3 tok/s | 51.4 tok/s |
 | LFM2.5-1.2B-Instruct, official QAD-Q4_0 at `--type q4_0` ‡ | 727 MB | 723.4 MB | 114.9 tok/s | 17.1 tok/s |
 | LFM2.5-2.6B, official QAD-Q4_0 at `--type q4_0` ‡ | 1654 MB | 1642.7 MB | 50.8 tok/s | 7.6 tok/s |
-| Qwen3.5-0.8B, **`q6_k`** from bf16 § | 627 MB | 620.4 MB (+37.8 state) | 153.4 tok/s | 15.9 tok/s |
+| Qwen3.5-0.8B, **`q6_k`** from bf16 § | 627 MB | 620.4 MB (+37.8 state) | 160.5 tok/s | 17.5 tok/s |
 | Qwen3.5-2B, q4_1 from bf16 | 1411 MB | 1403.9 MB (+37.8 state) | 68.7 tok/s | 7.9 tok/s |
 | Qwen3.5-4B, q4_1 from bf16, `-c 2048` | 2929 MB | 2922.5 MB (+100.6 state) | 27.0 tok/s | 3.8 tok/s |
 
 § **the rows marked § are K-quant builds from bf16** (see [a quantiser of our
 own](#a-quantiser-of-our-own-and-what-it-changes)), promoted on 2026-09-17 and
-benched on 2026-09-17: the page cache dropped and the file read once before
-five `--no-warm` runs, medians, spread under 1.5% on every row (the three
-all-q6_k files decode on three readers since that day; their decode is the
-median of four runs of that binary). Seven of the
+benched on the evening of 2026-09-17, after that day's K-quant kernel climb
+(q6_k's unpack is one `BIF` and its bias moved to the activations: every one
+of these rows gained 5–10% of decode, see [the kernel
+hill-climb](#the-kernel-hill-climb)): the page cache dropped and the file
+read once before five `--no-warm` runs, medians, spread under 1.5% on every
+row. Seven of the
 ten are smaller than the file they replaced; Qwen3.5-0.8B and Spark-X2.5-1.7B
 are 6% and 18% larger, each for a fifth of the quality cost, and K2-Horizon-3.7B
 is 4% larger for 9% of it. The table of what every one measured is in
@@ -928,7 +930,7 @@ measured, the smaller taken wherever it costs under about 3%:
 | Granite 4.0-1b | promoted 1277.9, +4.49% | **`q4_k`+im 1071.1** | +2.11% | 2.09 | `q6_k`+im 1341.5, +0.78% |
 | Llama-3.2-1B | promoted 1017.2, +3.76% | **`q4_k`+im 841.5** | +2.29% | 3.32 | `q6_k`+im 1018.8, +0.48% |
 | SmolLM2-1.7B | promoted 1335.4, +4.11% | **`q4_k`+im 1119.9** | +2.42% | 2.63 | `q6_k`+im 1405.4, +1.83% |
-| Spark-X2.5-1.7B | `q4_1` 1189.8, +5.73% | **`q6_k` 1405.7** | +0.75% | 1.45 | `q4_k` 1133.2, +9.62% (open: worse than `q4_1`) |
+| Spark-X2.5-1.7B | `q4_1` 1189.8, +5.73% | **`q6_k`+im 1405.7** | +0.19% | 0.31 | `q4_k`+im 1140.8, **+16.45%** — no 4-bit Spark is shippable, below |
 | SmolLM3-3B | promoted 2413.8, +0.72% | **`q4_k`+im 2021.8** | +1.08% | 1.25 | `q6_k`+im 2527.9, −0.14% |
 | Llama-3.2-3B | promoted 2532.6, +1.45% | **`q4_k`+im 2118.6** | +0.29% | 0.53 | `q6_k` 2640.9, −0.39%; scale search only, same bytes: +0.99% |
 | Granite 4.2-3b | promoted 2792.8 | **`q4_k` 2357.7** | −7.11% vs its plain `q4_1` | −4.06 | `q6_k` 3005.2: +0.55% *against* the `q4_k`, t 0.55; `q4_k`+im, same bytes: +0.67%, t 0.67 |
@@ -958,11 +960,19 @@ the same bytes as before. That is the file that ships, 13% better than the
 plain `q4_1` for 4% more bytes where the promoted `q4_1` had wanted 23%.
 Under 1B, `q6_k` is lossless and still small, so
 that is the rung there; SmolLM2-135M and 360M cannot take a K type at all
-(their columns are not a multiple of 256) and stay `q8_0`. Qwen3.5 and Spark
-get no importance matrix yet because the reference that collects it is the
-llama one; Spark's `q4_k` is the one open result — worse than `q4_1`, with
-normal per-tensor error and the engine agreeing with the float64 reference,
-so it is real sensitivity to the shared super-scale and wants its own imatrix.
+(their columns are not a multiple of 256) and stay `q8_0`. Qwen3.5 gets no
+importance matrix yet because the reference that collects it is the llama
+one. Spark got its own that evening, through `ref_spark` (which also fixed a
+bug that had stopped the spark reference reading any checkpoint), and it
+answered the open question the wrong way round: **the imatrix makes Spark's
+`q4_k` worse**, +12.06% → +16.45% against q8_0 (t 2.45 between the two
+builds), while the same matrix takes its `q6_k` from +0.75% to **+0.19%** at
+identical bytes. A class splice says why no promotion had helped: with all of
+attention at 4 bits and the MLP at Q6_K the cost is +12.02%, the other way
+round +7.01%, and the two are nearly additive in nats — Spark is broadly
+sensitive to sixteen levels, not to one tensor class, and at sixty-four it is
+fine. So it ships `q6_k`+im and is the one model in the fleet with no 4-bit
+build worth having.
 
 One more rebuild that changed nothing, recorded because it was owed: the two
 Granite files above were built before the fused gate/up producer was made to
@@ -1042,6 +1052,17 @@ decodefit --1b` still prints that fit and both counterexamples:
 | Q4_K→q4_1, Q6_K→q8_0 (what shipped until 2026-09-16) | — | 677.3 | 17.3 | 17.3 | |
 | Q4_K kept at its own 4.5 bits | 4.5 | 640.4 | 18.1 | **14.6** | −15.6% |
 | Q6_K kept at its own 6.5625 bits | 6.5625 | 607.7 | 18.9 | **14.8** | −14.5% |
+
+(And a coda from the evening of 2026-09-17, once K-quant files were most of
+the fleet: a climb on the 8 GB board took q6_k's six-bit unpack from an AND
+and an ORR to one `BIF` and moved its −32 bias onto the activation side, one
+int32 per sixteen activations computed once per matmul. Granite 4.0-1b's
+decode matmuls went from 87.4 to 81.5 ms against a 79.8 ms memory floor —
+**97.9% of what two readers can fetch** — and its decode token −6.25%, 3/3
+quads. The lesson the climb wrote down is that on the A76 an int→float
+convert sits on its own port and is free under SDOT; the old cost model had
+priced it at four issue slots, and every "save a convert" idea measured
+nothing while the one that cut ordinary vector ops paid.)
 
 **The model that explained it had q6_k's byte count in q4_k's row.** A Q4_K
 super-block is 144 bytes per 256 weights — `tools/pinfer_tools/quant.py` has
@@ -1124,16 +1145,17 @@ Three readers for the *whole* file buys nothing — q6_k's −22.5% on 22% of th
 weights is cancelled by q4_k's +7.2% on the other 78% — so the combined
 ledger is not the sum of two measurements. Per weight *type* was measured
 and does nothing (−0.86% against a control that reads +0.33% from nothing).
-**Per file does**: the three all-q6_k files the quantiser now ships — Granite
-4.0-350m, Qwen3.5-0.8B, Spark-X2.5-1.7B — each measured faster on three
-readers, so since 2026-09-17 the loader marks a file whose matrix bytes are
-at least 90% q6_k and neon-dp decodes it on three of four cores. Same binary,
-default against two forced, four pairs each, pre-warmed: **Spark −6.6%,
-Granite 4.0-350m −7.0%, 4/4 both**; Qwen −1.0%, within noise, because its
-recurrent state and delta kernel are outside the knob. A `q4_k` file with
-`wv`/`w_down` at Q6_K is 31% q6_k and stays at two, and its numbers did not
-move — the control. `pinfer bench` prints the count it chose.
-`backend/neon-dp/CLIMB.md` has all of it.
+**Per file did, for one day.** The three all-q6_k files the quantiser ships
+— Granite 4.0-350m, Qwen3.5-0.8B, Spark-X2.5-1.7B — each measured faster on
+three readers on the morning of 2026-09-17 (Spark −6.6%, Granite 4.0-350m
+−7.0%, 4/4 pairs), because q6_k's six-bit unpack was issue bound at two and a
+third reader bought it slots at 3% of `membw`. That afternoon's climb cut
+sixteen ops out of that unpack, and the same measurement on the new kernel
+went the other way on all three: **two readers −6.9%, −6.0%, −5.8%, 4/4
+each**, prefill flat as the control. So every file decodes on two readers
+again; the loader still marks an all-q6_k file and `pinfer bench` prints the
+count, because the question will be asked again the next time the kernel
+moves. `backend/neon-dp/CLIMB.md` has both windows.
 
 The lever that does work is the output projection: on the file that ships
 today it is 164.5 MB of MiniCPM5-1B's 570.1, **29% of a decode step**, and

@@ -196,17 +196,21 @@ void pn_k_swiglu(float *a, const float *b, uint32_t n) {
  * four 12.5. So decode is faster on half the cores than on all four. Prefill
  * reuses each row across the whole chunk and is compute bound, so it still
  * gets everything. PN_GEMV_THREADS overrides; read once and cached, because
- * this is on the path of every matmul of every token. The one file shape
- * that wants more is an all-q6_k file: its sub-block unpack is issue bound
- * at two readers, and three measured -5.3% / -5.6% on two such files where
- * a per-type count on a 22% q6_k file measured nothing (CLIMB.md). */
+ * this is on the path of every matmul of every token. An all-q6_k file
+ * wanted three readers for one day (2026-09-17: -5.3% / -7.0% on two such
+ * files, because q6_k's unpack was issue bound at two); the BIF unpack the
+ * same day's climb landed took sixteen ops out of it and two readers won
+ * again on all three shipping all-q6_k files, -5.8% to -6.9%, 4/4 pairs each
+ * (CLIMB.md, the reader count per file). The flag stays so the question can
+ * be re-asked with one line when the kernel changes again. */
 int pn_k_gemv_threads(int n_pool, int q6k_file) {
     static int env = -1;              /* the getenv happens once, not per matmul */
     if (env < 0) {
         const char *e = getenv("PN_GEMV_THREADS");
         env = e ? atoi(e) : 0;
     }
-    int dflt = n_pool > 2 ? (q6k_file ? n_pool * 3 / 4 : n_pool / 2) : n_pool;
+    (void)q6k_file;               /* measured: two readers for every file, see above */
+    int dflt = n_pool > 2 ? n_pool / 2 : n_pool;
     int v = env > 0 ? env : dflt;
     if (v < 1) v = 1;
     return v > n_pool ? n_pool : v;

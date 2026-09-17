@@ -5795,3 +5795,28 @@ granite-4.0-350m, same discipline (the table under k5): **prefill 339.7 →
 column is noise in a kernel k5 never reaches and k7 cannot help at three
 readers, where the file is already memory bound. What that file actually
 wants is the reader count, above, and that is 7%.
+
+
+---
+
+# The reader count per file, re-asked after the BIF unpack: two readers win again — 2026-09-17, 17:00
+
+The climb section above ends by saying the all-q6_k policy had inverted under
+it and deserved its own window. This is that window: pi5-8gb, the merged tree
+(q4_0 + climb/kquant), page cache dropped and the file read once, `--no-warm`,
+D/2/2/D/D/2/2/D where D is the binary's default of three readers and 2 is
+`PN_GEMV_THREADS=2`, 48.8 → 63.1 C, `throttled=0x0`, kcheck 0 failures on
+granite-4.0-350m, granite-4.0-1b and lfm2.5-350m first. Decode ms; prefill is
+the control.
+
+| | D, 3 readers | 2 readers | decode | prefill (control) |
+|---|---|---|---|---|
+| Granite 4.0-350m | 1709.1 1707.4 1671.6 1766.9 | 1651.0 1575.1 1579.7 1576.6 | **−6.9%, 4/4** | 344.9–346.4 vs 330.1–346.1 tok/s |
+| Qwen3.5-0.8B | 3822.5 3819.8 3911.9 3980.9 | 3754.5 3656.8 3583.1 3601.4 | **−6.0%, 4/4** | 154.4–161.8 vs 158.5–161.1 |
+| Spark-X2.5-1.7B | 7627.6 7577.4 7638.1 7583.1 | 7188.5 7186.7 7210.3 7082.7 | **−5.8%, 4/4** | 70.9–71.1 vs 70.5–71.2 |
+
+Yesterday's measurement was right and today's kernel made it wrong: three
+readers paid 3% of membw to buy issue slots q6_k's unpack needed, and the
+unpack no longer needs them. **Reverted to two readers for every file.** The
+`q6k_file` flag and the `bench` line stay, because this is the second time
+the answer has flipped in two days and the next kernel change will ask again.
