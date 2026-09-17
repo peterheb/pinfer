@@ -7,6 +7,7 @@ the same package does the validation tooling the engine is checked against.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 from . import pnf
@@ -26,6 +27,12 @@ def _meta(items, **named):
         if v:
             out.setdefault(k, v)
     return out
+
+
+def _load_imatrix(path):
+    import numpy as np
+    z = np.load(path)
+    return {k: z[k] for k in z.files}
 
 
 def _type(s):
@@ -62,6 +69,9 @@ def main(argv=None):
     c.add_argument("--lmhead", default=None, help="type for the output projection "
                    "(default q8_0 in a q4_1 build; from a GGUF, whatever the source chose)")
     c.add_argument("--embed", default=None, help="type for the token embedding")
+    c.add_argument("--imatrix", default=None, metavar="FILE.npz",
+                   help="importance matrix from `pinfer-tools imatrix`, used by the "
+                        "Q4_K/Q6_K encoders (--type q4_k from a checkpoint)")
     c.add_argument("--promote", default=None, metavar="CLASSES",
                    help="per-layer matrix classes a q4_1 build carries at q8_0, "
                         "comma-separated: --promote wv,w_down. Those two carry most "
@@ -104,6 +114,17 @@ def main(argv=None):
     cm.add_argument("a")
     cm.add_argument("b")
     cm.add_argument("--rows", type=int, default=64, help="rows per tensor to compare")
+
+    im = sub.add_parser("imatrix", help="importance matrix for the K-quant encoders: the mean "
+                        "squared input activation per column of every matrix, over a text")
+    im.add_argument("model", help="a .pnf (its tokenizer is used); weights come from --hf-dir")
+    im.add_argument("text", help="the calibration text (NOT the text you measure perplexity on)")
+    im.add_argument("-o", "--out", required=True, help="output .npz")
+    im.add_argument("--hf-dir", required=True, help="the bf16 checkpoint to run the reference on")
+    im.add_argument("--hf-config", default=None, help="checkpoint dir for the RoPE band (see ref)")
+    im.add_argument("--chunk", type=int, default=512)
+    im.add_argument("--chunks", type=int, default=32, help="how many chunks of --chunk tokens")
+    im.add_argument("--pinfer", default="./pinfer", help="the engine binary, for tokenizing")
 
     r = sub.add_parser("ref", help="the float64 numpy reference forward")
     r.add_argument("model", help="a .pnf, or an HF directory with --arch")
@@ -239,8 +260,27 @@ def main(argv=None):
                       name=a.name, max_seq=a.max_seq,
                       meta=_meta(a.meta, revision=a.revision), source=a.source,
                       promote=[x.strip() for x in a.promote.split(",") if x.strip()]
-                      if a.promote else None)
+                      if a.promote else None,
+                      imatrix=_load_imatrix(a.imatrix) if a.imatrix else None)
+        if a.imatrix:
+            opt.meta.setdefault("imatrix", os.path.basename(a.imatrix))
         convert(a.input, a.output, opt)
+        return 0
+    if a.cmd == "imatrix":
+        import subprocess
+        import numpy as np
+        from . import ref_llama
+        r = subprocess.run([a.pinfer, "tokenize", a.model, "--raw", "--file", a.text],
+                           capture_output=True, text=True)
+        if r.returncode:
+            raise SystemExit("tokenize failed: %s" % r.stderr.strip())
+        ids = [int(t) for t in r.stdout.split()]
+        sys.stderr.write("  %d tokens, %d chunks of %d\n" % (len(ids), min(a.chunks, len(ids) // a.chunk), a.chunk))
+        im = ref_llama.collect_imatrix(a.model, ids, hf_dir=a.hf_dir, chunk=a.chunk,
+                                       max_chunks=a.chunks, hf_config=a.hf_config,
+                                       log=lambda s: sys.stderr.write(s + "\n"))
+        np.savez(a.out, **im)
+        print("wrote %s: %d tensors" % (a.out, len(im)))
         return 0
     if a.cmd == "retag":
         from . import retag
