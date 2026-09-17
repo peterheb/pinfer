@@ -990,6 +990,7 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     emb = opt.embed if opt.embed is not None else (lmh if tied else opt.wtype)
 
     def add(our, src_name, type_, rows, cols, scale=1.0):
+        type_ = opt.pick(our, type_)
         shape = src.shape(src_name)
         got = (shape[0], shape[1]) if len(shape) > 1 else (1, shape[0])
         if got != (rows, cols):
@@ -1116,6 +1117,7 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
     emb = opt.embed if opt.embed is not None else (lmh if tied else opt.wtype)
 
     def add(our, src_name, type_, rows, cols):
+        type_ = opt.pick(our, type_)
         shape = src.shape(src_name)
         got = (shape[0], shape[1]) if len(shape) > 1 else (1, shape[0])
         if got != (rows, cols):
@@ -1220,7 +1222,7 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
             n *= x
         if n != rows * cols:
             raise SystemExit("%s: %d elements, expected %dx%d" % (e.src, n, rows, cols))
-        ty = _lfm2_types(e.role, opt)
+        ty = opt.pick(e.name, _lfm2_types(e.role, opt))
         dims = (rows, cols) if rows > 1 else (cols,)
         b.tensor(e.name, ty, dims,
                  st_producer(src, e.src, rows, cols, ty, flat=True))
@@ -1390,7 +1392,7 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
                                                arch_qwen35.X_DEINT_G) else 1)
         if n != want:
             raise SystemExit("%s: %d elements, expected %d" % (e.src, n, want))
-        ty = _qwen35_type(e.role, opt)
+        ty = opt.pick(e.name, _qwen35_type(e.role, opt))
         dims = (rows, cols) if rows > 1 else (cols,)
         b.tensor(e.name, ty, dims, _qwen35_st_producer(src, e, ty, head_dim))
     b.gen(gendefaults.resolve("qwen35", arch_qwen35.CHAT_QWEN35, name, path))
@@ -1474,8 +1476,19 @@ def convert_qwen35_gguf(g, path, out_path, opt):
 
 class Options:
     def __init__(self, wtype=pnf.Q4_1, lmhead=None, embed=None, name=None, max_seq=0,
-                 meta=None, source=None):
+                 meta=None, source=None, promote=None):
         self.wtype, self.lmhead, self.embed = wtype, lmhead, embed
+        # --promote: tensor classes ("wv", "w_down", ...) that a q4_1 build
+        # carries at q8_0. Measured 2026-09-16 on seven families: the cost of
+        # q4_1 is not spread evenly over a layer, wv and w_down carry most of it
+        # (on Granite 4.0-350m, each class alone at q4_1 with the rest q8_0:
+        # wo -0.2%, w_gate +0.8%, wq +2.7%, w_up +3.2%, wk +3.4%, wv +8.4%,
+        # w_down +11.2% of perplexity), and promoting those two costs 11-15% of
+        # the bytes for Granite 4.0-1b +17.0% -> +4.5%, Llama-3.2-1B +10.6% ->
+        # +3.8%, SmolLM2-360M +14.0% -> +5.0%. It is Q4_K_M's own allocation,
+        # found again by splicing. Checkpoint sources only: a GGUF repack
+        # carries the source's choices, which already made this call.
+        self.promote = frozenset(promote or ())
         self.name, self.max_seq = name, max_seq
         self.meta = dict(meta or {})     # str -> str, written verbatim after the tokenizer
         self.source = source             # --source: the org/name this came from
@@ -1483,6 +1496,13 @@ class Options:
         # on disk is, filled in by whichever entry point below opened it.
         self.card = {}
         self.src_info = {}
+
+    def pick(self, name, ty):
+        """The type a matrix ends up as: `ty`, unless its class is promoted."""
+        if self.promote and ty == self.wtype == pnf.Q4_1 \
+                and name.rsplit(".", 1)[-1] in self.promote:
+            return pnf.Q8_0
+        return ty
 
     def metadata(self, b):
         """The metadata table: what the source said about itself, what this

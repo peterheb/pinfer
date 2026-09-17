@@ -62,6 +62,11 @@ def main(argv=None):
     c.add_argument("--lmhead", default=None, help="type for the output projection "
                    "(default q8_0 in a q4_1 build; from a GGUF, whatever the source chose)")
     c.add_argument("--embed", default=None, help="type for the token embedding")
+    c.add_argument("--promote", default=None, metavar="CLASSES",
+                   help="per-layer matrix classes a q4_1 build carries at q8_0, "
+                        "comma-separated: --promote wv,w_down. Those two carry most "
+                        "of what q4_1 costs (measured; see Options.promote) for "
+                        "11-15%% of the bytes. Checkpoint sources only")
     c.add_argument("--name", default=None)
     c.add_argument("--max-seq", type=int, default=0, help="override max_seq_len")
     c.add_argument("--revision", default=None, metavar="SHA",
@@ -232,7 +237,9 @@ def main(argv=None):
                       lmhead=_type(a.lmhead) if a.lmhead else None,
                       embed=_type(a.embed) if a.embed else None,
                       name=a.name, max_seq=a.max_seq,
-                      meta=_meta(a.meta, revision=a.revision), source=a.source)
+                      meta=_meta(a.meta, revision=a.revision), source=a.source,
+                      promote=[x.strip() for x in a.promote.split(",") if x.strip()]
+                      if a.promote else None)
         convert(a.input, a.output, opt)
         return 0
     if a.cmd == "retag":

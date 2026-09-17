@@ -111,13 +111,13 @@ one file each: the publisher's own quantized GGUF repacked where there is one
 | MiniCPM5-2B, official Q4_K_M at `--type q6_k` † | 1559 MB | 1405.8 MB | 57.3 tok/s | 8.2 tok/s |
 | SmolLM2-135M, **q8_0** from bf16 † | 147 MB | 145.3 MB | 816.6 tok/s | **71.0 tok/s** |
 | SmolLM2-360M, **q8_0** from bf16 † | 387 MB | 385.8 MB | 317.2 tok/s | 28.7 tok/s |
-| SmolLM2-1.7B, q4_1 from bf16, `-c 2048` | 1115 MB | 1114.0 MB | 56.2 tok/s | 9.5 tok/s |
-| SmolLM3-3B, q4_1 from bf16, `-c 2048` | 2042 MB | 2037.4 MB | 35.9 tok/s | 5.7 tok/s |
-| Llama-3.2-1B, q4_1 from bf16 | 892 MB | 887.5 MB | 95.4 tok/s | 12.5 tok/s |
-| Llama-3.2-3B, q4_1 from bf16, `-c 2048` | 2186 MB | 2180.9 MB | 30.6 tok/s | 5.2 tok/s |
+| SmolLM2-1.7B, q4_1 `--promote wv,w_down` ‡, `-c 2048` | 1335 MB | 1334.2 MB | — | — |
+| SmolLM3-3B, q4_1 `--promote wv,w_down` ‡, `-c 2048` | 2414 MB | 2408.9 MB | — | — |
+| Llama-3.2-1B, q4_1 `--promote wv,w_down` ‡ | 1017 MB | 1012.3 MB | — | — |
+| Llama-3.2-3B, q4_1 `--promote wv,w_down` ‡, `-c 2048` | 2533 MB | 2527.8 MB | — | — |
 | Granite 4.0-350m, **q8_0** from bf16 † | 377 MB | 374.6 MB | 395.4 tok/s | 29.6 tok/s |
-| Granite 4.0-1b, q4_1 from bf16 | 1113 MB | 1110.3 MB | 65.6 tok/s | 9.6 tok/s |
-| Granite 4.2-3b, q4_1 from bf16, `-c 2048` | 2403 MB | 2239.9 MB | 23.6 tok/s | 4.8 tok/s |
+| Granite 4.0-1b, q4_1 `--promote wv,w_down` ‡ | 1278 MB | 1275.5 MB | — | — |
+| Granite 4.2-3b, q4_1 `--promote wv,w_down` ‡, `-c 2048` | 2793 MB | 2629.8 MB | — | — |
 | Spark-X2.5-1.7B, q4_1 from bf16 | 1190 MB | 1186.7 MB | 68.8 tok/s | 10.0 tok/s |
 | Spark-X2.5-4B, q4_1 from bf16, `-c 2048` | 2726 MB | 2722.5 MB | 19.8 tok/s | 3.2 tok/s |
 | LFM2.5-230M, official QAD-Q4_0 repacked | 175 MB | 171.9 MB | 524.6 tok/s | 65.9 tok/s |
@@ -131,7 +131,14 @@ one file each: the publisher's own quantized GGUF repacked where there is one
 † **the five rows marked † were re-measured on 2026-09-16** against the build
 that is here, three alternating pairs, and all five name a different file from
 the one that shipped before: the two MiniCPM5 rows are `--type q6_k` repacks of
-the same GGUFs, and the three small rows are `q8_0` instead of `q4_1` — see
+the same GGUFs, and the three small rows are `q8_0` instead of `q4_1`.
+‡ **the six rows marked ‡ changed file on 2026-09-16 and have not been
+re-benched**: `wv` and `w_down` are carried at `q8_0`, which reads 14–20% more
+bytes a token, and on this board decode costs the byte ratio and prefill is
+unchanged (measured on Granite 4.0-1b: +15.0% of decode time for +14.9% of
+bytes). The old numbers are not shown because they describe a file that no
+longer exists; the new ones are a batch job that alternates 1–3 GB files and
+wants the 8 GB board. Both marks are explained in
 [what each model is quantized to](#what-each-model-is-quantized-to-and-why). Every other row is the 2026-09-15 batch and **reads low**: it predates
 the row-hole fix and a run of kept kernel changes, and the same MiniCPM5-1B
 file that row said 133.0 tok/s for benches 164.8 on today's build. Rows are
@@ -701,10 +708,38 @@ same text, against a `q8_0` or `f32` build of the *same* checkpoint
 
 Two effects, separated on purpose. **Size**: within Granite, the 1b pays 17%
 where the 350m pays 45%. **And something that is not size**: at the same size,
-Granite 4.0-350m pays 3.3× what SmolLM2-360M does. The suspect is Granite 4's
-scalar fold — four multipliers folded into the weights at conversion, which
-changes the magnitudes a per-32 scale has to cover — but that is a hypothesis
-and nobody has tested it.
+Granite 4.0-350m pays 3.3× what SmolLM2-360M does.
+
+The obvious suspect was Granite 4's scalar fold — four multipliers folded into
+the weights at conversion — and it is **not that, and not the weights either**.
+The same `quantize_q4_1` the converter runs, applied in numpy to the raw bf16
+checkpoints: q4_1's relative rms weight error is **0.0803 on Granite 4.0-350m,
+0.0800 on SmolLM2-360M, 0.0802 on Qwen3.5-0.8B**, with the same per-block
+outlier ratio (absmax/rms 2.4) and no tensor class standing out in any of
+them; and folding Granite's tensors before quantizing changes its error by
++0.0000, which is what `granite.py` said would happen (a per-tensor scalar
+moves `d` and `m` and not the integers). Identical weight error, a 7× spread
+in what it costs. So the mechanism is downstream of the weights: **which
+weights the network amplifies** — which is the quantity an importance matrix
+measures, and why an imatrix Q4_K_M beat this converter's q4_1 by 5× on
+K2-Horizon with the same block format.
+
+**And the sensitivity has a shape, and the shape is the same in every model.**
+Splicing q4_1 and q8_0 tensors by class — each class *alone* at q4_1 with the
+rest of the body at q8_0, on Granite 4.0-350m:
+
+| class | costs | | class | costs |
+|---|---|---|---|---|
+| `wo` | −0.20% (free) | | `wk` | +3.42% |
+| `w_gate` | +0.77% | | **`wv`** | **+8.38%** |
+| `wq` | +2.67% | | **`w_down`** | **+11.17%** |
+| `w_up` | +3.17% | | | |
+
+Two classes carry it, and `wv` is 7M of the model's 352M parameters. The
+costs compound (the seven sum to 29%; together they are 45%), so the
+combinations were measured rather than added. This is exactly the allocation
+Q4_K_M makes — `attn_v` and `ffn_down` promoted — found again from the other
+direction.
 
 `q8_0` is not the same trade. Against `f32` on the same weights it is **+0.33%
 on Granite 4.0-350m (t 1.28, indistinguishable)**, +0.45% on SmolLM2-360M and
@@ -720,8 +755,41 @@ So the rule, in order:
 2. **No GGUF, and the model is small enough that `q8_0` still fits the board
    it is *for* → `q8_0`.** A 135M model exists to be tiny; doubling 99 MB to
    remove 23% of its perplexity is not a close call.
-3. **Otherwise `q4_1`**, with the cost measured and written into
-   `models.json` rather than assumed.
+3. **Otherwise `q4_1`, with `wv` and `w_down` carried at `q8_0` where the
+   model is sensitive enough to pay for it** — `--promote wv,w_down`, 11–18%
+   of the bytes — and the cost measured and written into `models.json` rather
+   than assumed. What the promotion buys, seven families, same instrument:
+
+   | | `q4_1` | `--promote wv,w_down` | bytes |
+   |---|---|---|---|
+   | Granite 4.0-1b | +17.03% | **+4.49%** | +15% |
+   | Llama-3.2-1B | +10.63% | **+3.76%** | +14% |
+   | SmolLM3-3B | +5.60% | **+0.72%**, t 0.84 | +18% |
+   | SmolLM2-1.7B | +13.56% | **+4.11%** | +20% |
+   | Llama-3.2-3B | +5.74% | **+1.45%** | +16% |
+   | Qwen3.5-0.8B | +6.52% | +4.35% | +7% |
+   | Spark-X2.5-1.7B | +5.73% | +4.11% | +15% |
+   | *(Granite 4.0-350m)* | *+44.81%* | *+12.48%* | *+11%* |
+   | *(SmolLM2-360M)* | *+13.96%* | *+5.00%* | *+15%* |
+
+   Two more were measured against their own plain `q4_1` rather than a
+   baseline, because building a q8_0 of a 3–4B on the desktop is what trips
+   its memory watchdog: **Granite 4.2-3b −4.16%** (t −3.07, +16% bytes) and
+   **K2-Horizon-3.7B −10.63%** (t −9.28) — the latter at +23% bytes, which
+   makes it a 3.9 GB file and moves it off the 4 GB board, so it is not
+   promoted here.
+
+   The last two rows ship at `q8_0` outright. Qwen and Spark are left plain:
+   they were already in the good regime and 7–15% of bytes for two points is
+   not a trade worth making. Everything else in this tier ships promoted.
+
+   **What it costs is the byte ratio, and nothing else.** Granite 4.0-1b on
+   the Pi 5, alternating pairs: decode 6117 → 7033 ms, **+15.0% of time for
+   +14.9% of bytes**. (Prefill could not be read from that batch — alternating
+   two 1.1–1.3 GB files on a 4 GB board is the page-cache regime the table
+   above warns about — and wants the 8 GB board.) The converter reads the
+   promotion back off the tensor table into the file's `recipe`, so `retag`
+   reconstructs the same line.
 
 What rule 2 costs, measured on the Pi 5, three alternating pairs each:
 

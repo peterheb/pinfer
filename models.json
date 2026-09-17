@@ -41,17 +41,17 @@
         "file": "granite-4.0-1b.pnf",
         "weight_type": "q4_1",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0",
-        "size_bytes": 1112711424,
-        "size_mb": 1112.7,
+        "recipe": "convert --type q4_1 --lmhead q8_0 --promote w_down,wv",
+        "size_bytes": 1277862272,
+        "size_mb": 1277.9,
         "bytes_by_type": {
           "f32": 663552,
-          "q4_1": 891289600,
-          "q8_0": 218365952
+          "q4_1": 655360000,
+          "q8_0": 619446272
         },
-        "payload_sha256": "7e69d363eb2a247622ad6949021c814e2e8bc660f45b13b8774dcdd91458dc93",
-        "converter": "pinfer-tools 0.2.0 5cfa283",
-        "converted": "2026-09-15",
+        "payload_sha256": "5dd9df1b0084c4fbbf78680aa3a482a4b056556f91e72a0430747a31ddf540b1",
+        "converter": "pinfer-tools 0.2.0 7065ba1",
+        "converted": "2026-09-16",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -62,18 +62,18 @@
         "kv_kb_per_token": 80.0
       },
       "pi5": {
-        "read_mb_per_token": 1110.3,
-        "prefill_tok_s": 65.6,
-        "decode_tok_s": 9.6,
+        "read_mb_per_token": 1275.5,
+        "prefill_tok_s": null,
+        "decode_tok_s": null,
         "context": 4096,
-        "measured": "2026-09-15"
+        "measured": "pending: file changed 2026-09-16"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
-        "ppl_vs_f32_pct": 17.03
+        "ppl_vs_f32_pct": 4.49
       },
-      "notes": "q4_1 from bf16 costs +17.03% (t 6.75) - high, but q8_0 would be ~1.75 GB against 1.11, which changes which board it is for. Deliberately left at q4_1 on 2026-09-16 pending a bf16 -> K-quant quantiser, which is the right fix for this size."
+      "notes": "Ships as q4_1 with wv and w_down at q8_0 (--promote wv,w_down) since 2026-09-16: +17.03% -> +4.49% of perplexity against q8_0 (t 2.82) for +14.9% of bytes, measured on the Pi 5 as +15.0% of decode time. Scalars folded at conversion; the fold was tested and is NOT what makes Granite sensitive (folded and raw quantize to identical error)."
     },
     {
       "id": "granite-4.0-350m",
@@ -166,17 +166,17 @@
         "file": "granite-4.2-3b.pnf",
         "weight_type": "q4_1",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0",
-        "size_bytes": 2402822592,
-        "size_mb": 2402.8,
+        "recipe": "convert --type q4_1 --lmhead q8_0 --promote w_down,wv",
+        "size_bytes": 2792761920,
+        "size_mb": 2792.8,
         "bytes_by_type": {
           "f32": 829440,
-          "q4_1": 2126643200,
-          "q8_0": 272957440
+          "q4_1": 1569587200,
+          "q8_0": 1219952640
         },
-        "payload_sha256": "11b98bac23acef1f71e1816150c9d97034271be5b92fef53a43b7a54559d63c1",
-        "converter": "pinfer-tools 0.2.0 5cfa283",
-        "converted": "2026-09-15",
+        "payload_sha256": "9eee4924808bd531b167bb57bf4ee8ce24d6c01fa02941aad07097310782841b",
+        "converter": "pinfer-tools 0.2.0 7065ba1",
+        "converted": "2026-09-16",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -187,18 +187,18 @@
         "kv_kb_per_token": 80.0
       },
       "pi5": {
-        "read_mb_per_token": 2239.9,
-        "prefill_tok_s": 23.6,
-        "decode_tok_s": 4.8,
+        "read_mb_per_token": 2629.8,
+        "prefill_tok_s": null,
+        "decode_tok_s": null,
         "context": 2048,
-        "measured": "2026-09-15"
+        "measured": "pending: file changed 2026-09-16"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "Scalars folded at conversion. -c 2048. --reasoning-effort applies to this family only."
+      "notes": "Scalars folded at conversion. Ships promoted since 2026-09-16: -4.16% of perplexity against its own plain q4_1 (t -3.07) for +16% of bytes; no q8_0 baseline was built for it (desktop memory), so its absolute cost is not on file. -c 2048; --reasoning-effort applies to this family only."
     },
     {
       "id": "granite-4.2-8b",
@@ -375,7 +375,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "bf16 path: the vendor publishes no GGUF at this size and llama.cpp's converter will not tile its V rows at a 32:16 head ratio. So this one carries q4_1's full quantisation cost, which on the 0.9B of the same family measured +12.34%."
+      "notes": "bf16 path: no vendor GGUF at this size and llama.cpp will not tile its V rows at a 32:16 head ratio, so it carries q4_1's full cost (the 0.9B of the family measured +12.34%). --promote wv,w_down measured -10.63% (t -9.28) but at +23% bytes = 3.9 GB, which is 8 GB-board only; deliberately NOT promoted, the user's call."
     },
     {
       "id": "lfm2.5-1.2b",
@@ -658,16 +658,16 @@
         "file": "llama-3.2-1b.pnf",
         "weight_type": "q4_1",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0",
-        "size_bytes": 892392064,
-        "size_mb": 892.4,
+        "recipe": "convert --type q4_1 --lmhead q8_0 --promote w_down,wv",
+        "size_bytes": 1017172672,
+        "size_mb": 1017.2,
         "bytes_by_type": {
           "f32": 270336,
-          "q4_1": 608174080,
-          "q8_0": 279085056
+          "q4_1": 429916160,
+          "q8_0": 582123520
         },
-        "payload_sha256": "707ea25f3e800c9069a2c24f8fe7c11d59cfdcf772950e1ab3b8ebd80dc55ac2",
-        "converter": "pinfer-tools 0.2.0 dc92734",
+        "payload_sha256": "f9e40e3930d0214941386598250a176ca6567dbfd0e4bd4f5784f1feaa5c93f1",
+        "converter": "pinfer-tools 0.2.0 7065ba1",
         "converted": "2026-09-16",
         "pinfer_min": "0.2.0"
       },
@@ -679,18 +679,18 @@
         "kv_kb_per_token": 32.0
       },
       "pi5": {
-        "read_mb_per_token": 887.5,
-        "prefill_tok_s": 95.4,
-        "decode_tok_s": 12.5,
+        "read_mb_per_token": 1012.3,
+        "prefill_tok_s": null,
+        "decode_tok_s": null,
         "context": 4096,
-        "measured": "2026-09-15"
+        "measured": "pending: file changed 2026-09-16"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": 0.011,
-        "ppl_vs_f32_pct": 10.63
+        "ppl_vs_f32_pct": 3.76
       },
-      "notes": "Gated: needs a HuggingFace account with access. llama3.2 licence, not Apache-2.0, so redistribution of a converted file has terms. q4_1 from bf16 costs +10.63% (t 8.84); left at q4_1 deliberately - a 2024 model where the fix is the quantiser, not a 1.4 GB q8_0 file."
+      "notes": "Gated: needs a HuggingFace account with access. llama3.2 licence, not Apache-2.0. Ships promoted (wv, w_down at q8_0) since 2026-09-16: +10.63% -> +3.76% (t 5.38) for +14% of bytes. A 2024 model kept where it is easy."
     },
     {
       "id": "llama-3.2-3b",
@@ -721,16 +721,16 @@
         "file": "llama-3.2-3b.pnf",
         "weight_type": "q4_1",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0",
-        "size_bytes": 2185811264,
-        "size_mb": 2185.8,
+        "recipe": "convert --type q4_1 --lmhead q8_0 --promote w_down,wv",
+        "size_bytes": 2532627776,
+        "size_mb": 2532.6,
         "bytes_by_type": {
           "f32": 700416,
-          "q4_1": 1761607680,
-          "q8_0": 418627584
+          "q4_1": 1266155520,
+          "q8_0": 1260896256
         },
-        "payload_sha256": "0c75937e4ab8a62bc015b0322046689d381873bd6b66159aac5411eb60f740d6",
-        "converter": "pinfer-tools 0.2.0 dc92734",
+        "payload_sha256": "dab189b4bad8909d982bf1fedac1472fc72cbfeace6afaddad4a1440c0917b38",
+        "converter": "pinfer-tools 0.2.0 7065ba1",
         "converted": "2026-09-16",
         "pinfer_min": "0.2.0"
       },
@@ -742,18 +742,18 @@
         "kv_kb_per_token": 112.0
       },
       "pi5": {
-        "read_mb_per_token": 2180.9,
-        "prefill_tok_s": 30.6,
-        "decode_tok_s": 5.2,
+        "read_mb_per_token": 2527.8,
+        "prefill_tok_s": null,
+        "decode_tok_s": null,
         "context": 2048,
-        "measured": "2026-09-15"
+        "measured": "pending: file changed 2026-09-16"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
-        "ppl_vs_f32_pct": null
+        "ppl_vs_f32_pct": 1.45
       },
-      "notes": "Gated. llama3.2 licence, not Apache-2.0. Writes today's date into the system turn."
+      "notes": "Gated; llama3.2 licence. Ships promoted since 2026-09-16: +5.74% -> +1.45% (t 2.75) for +16% of bytes. -c 2048 on a 4 GB board."
     },
     {
       "id": "minicpm5-1b",
@@ -1163,17 +1163,17 @@
         "file": "smollm2-1.7b.pnf",
         "weight_type": "q4_1",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0",
-        "size_bytes": 1115182016,
-        "size_mb": 1115.2,
+        "recipe": "convert --type q4_1 --lmhead q8_0 --promote w_down,wv",
+        "size_bytes": 1335383040,
+        "size_mb": 1335.4,
         "bytes_by_type": {
           "f32": 401408,
-          "q4_1": 1006632960,
-          "q8_0": 106954752
+          "q4_1": 692060160,
+          "q8_0": 641728512
         },
-        "payload_sha256": "52a4d857d398d11f6b6efeb0b85583a60f114bedf76774f27efb67f55224e7d0",
-        "converter": "pinfer-tools 0.2.0 5cfa283",
-        "converted": "2026-09-15",
+        "payload_sha256": "50721db4d95689ad5781fc4dff4dc8a928ab785249f5b6483f50255f50815b13",
+        "converter": "pinfer-tools 0.2.0 7065ba1",
+        "converted": "2026-09-16",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1184,18 +1184,18 @@
         "kv_kb_per_token": 192.0
       },
       "pi5": {
-        "read_mb_per_token": 1114.0,
-        "prefill_tok_s": 56.2,
-        "decode_tok_s": 9.5,
+        "read_mb_per_token": 1334.2,
+        "prefill_tok_s": null,
+        "decode_tok_s": null,
         "context": 2048,
-        "measured": "2026-09-15"
+        "measured": "pending: file changed 2026-09-16"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
-        "ppl_vs_f32_pct": null
+        "ppl_vs_f32_pct": 4.11
       },
-      "notes": ""
+      "notes": "Ships promoted since 2026-09-16: +13.56% -> +4.11% (t 4.88) for +20% of bytes. A 2024 model kept where it is easy."
     },
     {
       "id": "smollm2-135m",
@@ -1350,17 +1350,17 @@
         "file": "smollm3-3b.pnf",
         "weight_type": "q4_1",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0",
-        "size_bytes": 2042242176,
-        "size_mb": 2042.2,
+        "recipe": "convert --type q4_1 --lmhead q8_0 --promote w_down,wv",
+        "size_bytes": 2413831360,
+        "size_mb": 2413.8,
         "bytes_by_type": {
           "f32": 598016,
-          "q4_1": 1757675520,
-          "q8_0": 279085056
+          "q4_1": 1226833920,
+          "q8_0": 1181515776
         },
-        "payload_sha256": "867249e50d317758ee807ea3a6cafeaac4d212dfc40b97a58563f4308a3369a5",
-        "converter": "pinfer-tools 0.2.0 5cfa283",
-        "converted": "2026-09-15",
+        "payload_sha256": "06437fc3806ae422c20fa486e40202438e9b211d6fed76c3352719cc9381dddd",
+        "converter": "pinfer-tools 0.2.0 7065ba1",
+        "converted": "2026-09-16",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1371,18 +1371,18 @@
         "kv_kb_per_token": 72.0
       },
       "pi5": {
-        "read_mb_per_token": 2037.4,
-        "prefill_tok_s": 35.9,
-        "decode_tok_s": 5.7,
+        "read_mb_per_token": 2408.9,
+        "prefill_tok_s": null,
+        "decode_tok_s": null,
         "context": 2048,
-        "measured": "2026-09-15"
+        "measured": "pending: file changed 2026-09-16"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": 0.0056,
-        "ppl_vs_f32_pct": 5.6
+        "ppl_vs_f32_pct": 0.72
       },
-      "notes": "NoPE is one parameter on the llama arch (nope_interval). Writes today's date into the system turn."
+      "notes": "NoPE is one parameter on the llama arch (nope_interval). Ships promoted since 2026-09-16: +5.60% -> +0.72%, t 0.84 - within noise of q8_0 - for +18% of bytes. Writes today's date into the system turn."
     },
     {
       "id": "spark-x2.5-1.7b",
