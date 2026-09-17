@@ -656,9 +656,9 @@ static int cmd_model(int argc, char **argv, int force_chat) {
         if (can_think && !always)
             snprintf(thk, sizeof thk, " %s %s reasoning,", CMD("/think"),
                      o.thinking ? "disables" : "enables");
-        fprintf(stderr, "\nChat with %s. %s clears,%s\n"
+        fprintf(stderr, "\nChat with %s. %s starts a new conversation,%s\n"
                         "%s or %s quits, %s stops generating.%s\n\n",
-                m.hdr.name, CMD("/reset"), thk, CMD("/quit"), CMD("Ctrl-D"),
+                m.hdr.name, CMD("/new"), thk, CMD("/quit"), CMD("Ctrl-D"),
                 CMD("Ctrl-C"), always ? " This model always reasons." : "");
         #undef CMD
         for (;;) {
@@ -668,17 +668,26 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             size_t ln = strlen(line);
             while (ln && (line[ln - 1] == '\n' || line[ln - 1] == '\r')) line[--ln] = 0;
             if (!ln) continue;
-            if (!strcmp(line, "/reset")) {
-                pn_chat_reset(ch); pn_ctx_reset(c); first = 1; r.hist_n = 0;
-                fprintf(stderr, "[context cleared]\n");
+            /* Slash commands. /new is the name most harnesses settled on;
+             * /reset and /clear are accepted because the others use them. A
+             * slash the table does not know is an error, not a prompt: a
+             * typo should never reach the model as a message. */
+            if (line[0] == '/') {
+                if (!strcmp(line, "/new") || !strcmp(line, "/reset") || !strcmp(line, "/clear")) {
+                    pn_chat_reset(ch); pn_ctx_reset(c); first = 1; r.hist_n = 0;
+                    fprintf(stderr, "[new conversation]\n");
+                    continue;
+                }
+                if (!strcmp(line, "/think")) {
+                    pn_chat_set_thinking(ch, !pn_chat_thinking(ch));
+                    fprintf(stderr, "[thinking %s]\n", pn_chat_thinking(ch) ? "on" : "off");
+                    continue;
+                }
+                if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) break;
+                fprintf(stderr, "unknown command %s. Commands: /new (/reset, /clear), %s/quit (/exit).\n",
+                        line, can_think && !always ? "/think, " : "");
                 continue;
             }
-            if (!strcmp(line, "/think")) {
-                pn_chat_set_thinking(ch, !pn_chat_thinking(ch));
-                fprintf(stderr, "[thinking %s]\n", pn_chat_thinking(ch) ? "on" : "off");
-                continue;
-            }
-            if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) break;
 
             /* The transcript is rebuilt from the system turn every time: only
              * the rendered tail is fed to the model, so what the buffer holds
