@@ -111,14 +111,14 @@ one file each: the publisher's own quantized GGUF repacked where there is one
 | MiniCPM5-2B, official Q4_K_M at `--type q6_k` † | 1559 MB | 1405.8 MB | 57.3 tok/s | 8.2 tok/s |
 | SmolLM2-135M, **q8_0** from bf16 † | 147 MB | 145.3 MB | 816.6 tok/s | **71.0 tok/s** |
 | SmolLM2-360M, **q8_0** from bf16 † | 387 MB | 385.8 MB | 317.2 tok/s | 28.7 tok/s |
-| SmolLM2-1.7B, q4_1 `--promote wv,w_down` ‡, `-c 2048` | 1335 MB | 1334.2 MB | — | — |
-| SmolLM3-3B, q4_1 `--promote wv,w_down` ‡, `-c 2048` | 2414 MB | 2408.9 MB | — | — |
+| SmolLM2-1.7B, **`q4_k`** + imatrix §, `-c 2048` | 1120 MB | 1118.7 MB | — | — |
+| SmolLM3-3B, **`q4_k`** + imatrix §, `-c 2048` | 2022 MB | 2016.9 MB | — | — |
 | Llama-3.2-1B, **`q4_k`** + imatrix § | 842 MB | 836.6 MB | — | — |
 | Llama-3.2-3B, q4_1 `--promote wv,w_down` ‡, `-c 2048` | 2533 MB | 2527.8 MB | — | — |
 | Granite 4.0-350m, **`q6_k`** + imatrix § | 292 MB | 289.2 MB | — | — |
 | Granite 4.0-1b, **`q4_k`** + imatrix § | 1071 MB | 1068.7 MB | — | — |
 | Granite 4.2-3b, q4_1 `--promote wv,w_down` ‡, `-c 2048` | 2793 MB | 2629.8 MB | — | — |
-| Spark-X2.5-1.7B, q4_1 from bf16 | 1190 MB | 1186.7 MB | 68.8 tok/s | 10.0 tok/s |
+| Spark-X2.5-1.7B, **`q6_k`** from bf16 § | 1406 MB | 1402.6 MB | — | — |
 | Spark-X2.5-4B, q4_1 from bf16, `-c 2048` | 2726 MB | 2722.5 MB | 19.8 tok/s | 3.2 tok/s |
 | LFM2.5-230M, official QAD-Q4_0 repacked | 175 MB | 171.9 MB | 524.6 tok/s | 65.9 tok/s |
 | LFM2.5-350M, official QAD-Q4_0 repacked | 253 MB | 249.9 MB | 317.8 tok/s | 44.3 tok/s |

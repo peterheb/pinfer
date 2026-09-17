@@ -1030,9 +1030,11 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
                 raise SystemExit("%s: shape %s != expected [%d,%d]"
                                  % (gu, shape, 2 * inter, hidden))
             for nm in ("w_gate", "w_up"):
-                b.tensor("l%d.%s" % (l, nm), opt.wtype, (inter, hidden),
+                our = "l%d.%s" % (l, nm)
+                ty = opt.pick(our, opt.wtype, hidden)
+                b.tensor(our, ty, (inter, hidden),
                          _slice_producer(src, gu, granite.FUSED_HALF[nm] * inter,
-                                         inter, hidden, opt.wtype))
+                                         inter, hidden, ty, qw=opt.qw(our)))
             add("l%d.w_down" % l, p + granite.FUSED_DOWN, opt.wtype, hidden, inter, s_res)
         else:
             add("l%d.w_gate" % l, p + "mlp.gate_proj.weight", opt.wtype, inter, hidden)
@@ -1140,8 +1142,10 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
                              % (qkv, shape, q_dim + 2 * kv_dim, hidden))
         for nm, r0, nrows in (("wq", 0, q_dim), ("wk", q_dim, kv_dim),
                               ("wv", q_dim + kv_dim, kv_dim)):
-            b.tensor("l%d.%s" % (l, nm), opt.wtype, (nrows, hidden),
-                     _slice_producer(src, qkv, r0, nrows, hidden, opt.wtype))
+            our = "l%d.%s" % (l, nm)
+            ty = opt.pick(our, opt.wtype, hidden)      # wv is a promoted class
+            b.tensor(our, ty, (nrows, hidden),
+                     _slice_producer(src, qkv, r0, nrows, hidden, ty, qw=opt.qw(our)))
         # one row per head into a sigmoid: tiny, and f32 keeps the gate exact
         add("l%d.gate" % l, p + "self_attn.g_proj.weight", pnf.F32, n_heads, hidden)
         add("l%d.wo" % l, p + "self_attn.out_proj.weight", opt.wtype, hidden, q_dim)
@@ -1154,10 +1158,10 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
     b.write(out_path, tok_blob)
 
 
-def _slice_producer(src, name, row0, rows, cols, dst_type, scale=1.0):
+def _slice_producer(src, name, row0, rows, cols, dst_type, scale=1.0, qw=None):
     def fill(r0, r1):
         a = src.rows(name, row0 + r0, row0 + r1)
-        return kquant.quantize_rows(a if scale == 1.0 else a * scale, dst_type)
+        return kquant.quantize_rows(a if scale == 1.0 else a * scale, dst_type, qw)
     return lambda: _chunked(rows, cols, dst_type, fill)
 
 
