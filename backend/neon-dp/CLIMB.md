@@ -5586,3 +5586,25 @@ in `pn_k_gemv_threads`. It is NOT in this branch: the reader-count policy was
 settled in its own window this morning and is not this climb's to move. It
 wants a window of its own, on the three files, and this section is the reason
 to open one.
+
+## Baseline against the branch, both files, one window each
+
+granite-4.0-1b, ABBA x3, `--no-warm`, page cache dropped and the file read
+once first. 48.8 → 61.5 C, `throttled=0x0`, 2400000 on every reading,
+`membw` 13.84/13.31/12.87/12.42 to 13.82/13.33/12.92/12.49.
+
+| | decode ms (6) | median | prefill ms (6) | median |
+|---|---|---|---|---|
+| `main` | 5964.1 5971.7 6003.8 6029.7 6059.5 6128.7 | **6016.8** | 6576.9 6581.0 6585.0 6589.2 6595.8 6638.6 | **6587.1** |
+| `climb/kquant` | 5606.8 5621.0 5637.8 5643.7 5721.5 5741.6 | **5640.8** | 6581.7 6586.9 6596.9 6619.0 6632.1 6639.3 | **6608.0** |
+| by quad | -7.21 / -5.24 / -5.67% | **3/3** | -0.04 / +0.70 / +0.02% | 1/3 |
+
+**decode 10.64 → 11.35 tok/s, prefill 77.73 → 77.48, score +4.87%.** The
+prefill column has gone back inside its own spread against the +0.9% the
+first of the two commits read alone, which is what a layout effect does.
+
+granite-4.0-350m, same discipline (the table under k5): **prefill 339.7 →
+345.3 tok/s, decode 38.45 → 38.14, score -0.20%** — flat, and the decode
+column is noise in a kernel k5 never reaches and k7 cannot help at three
+readers, where the file is already memory bound. What that file actually
+wants is the reader count, above, and that is 7%.
