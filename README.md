@@ -109,13 +109,13 @@ one file each: the publisher's own quantized GGUF repacked where there is one
 |---|---|---|---|---|
 | MiniCPM5-1B, official Q4_K_M at `--type q6_k` † | 686 MB | 570.1 MB | 157.7 tok/s | **19.9 tok/s** |
 | MiniCPM5-2B, official Q4_K_M at `--type q6_k` † | 1559 MB | 1405.8 MB | 57.3 tok/s | 8.2 tok/s |
-| SmolLM2-135M, q4_1 from bf16 | 99 MB | 98.3 MB | 561.8 tok/s | **87.1 tok/s** |
-| SmolLM2-360M, q4_1 from bf16 | 250 MB | 249.2 MB | 237.5 tok/s | 37.9 tok/s |
+| SmolLM2-135M, **q8_0** from bf16 † | 147 MB | 145.3 MB | 816.6 tok/s | **71.0 tok/s** |
+| SmolLM2-360M, **q8_0** from bf16 † | 387 MB | 385.8 MB | 317.2 tok/s | 28.7 tok/s |
 | SmolLM2-1.7B, q4_1 from bf16, `-c 2048` | 1115 MB | 1114.0 MB | 56.2 tok/s | 9.5 tok/s |
 | SmolLM3-3B, q4_1 from bf16, `-c 2048` | 2042 MB | 2037.4 MB | 35.9 tok/s | 5.7 tok/s |
 | Llama-3.2-1B, q4_1 from bf16 | 892 MB | 887.5 MB | 95.4 tok/s | 12.5 tok/s |
 | Llama-3.2-3B, q4_1 from bf16, `-c 2048` | 2186 MB | 2180.9 MB | 30.6 tok/s | 5.2 tok/s |
-| Granite 4.0-350m, q4_1 from bf16 | 268 MB | 265.4 MB | 286.2 tok/s | 39.3 tok/s |
+| Granite 4.0-350m, **q8_0** from bf16 † | 377 MB | 374.6 MB | 395.4 tok/s | 29.6 tok/s |
 | Granite 4.0-1b, q4_1 from bf16 | 1113 MB | 1110.3 MB | 65.6 tok/s | 9.6 tok/s |
 | Granite 4.2-3b, q4_1 from bf16, `-c 2048` | 2403 MB | 2239.9 MB | 23.6 tok/s | 4.8 tok/s |
 | Spark-X2.5-1.7B, q4_1 from bf16 | 1190 MB | 1186.7 MB | 68.8 tok/s | 10.0 tok/s |
@@ -128,10 +128,11 @@ one file each: the publisher's own quantized GGUF repacked where there is one
 | Qwen3.5-2B, q4_1 from bf16 | 1411 MB | 1403.9 MB (+37.8 state) | 68.7 tok/s | 7.9 tok/s |
 | Qwen3.5-4B, q4_1 from bf16, `-c 2048` | 2929 MB | 2922.5 MB (+100.6 state) | 27.0 tok/s | 3.8 tok/s |
 
-† **the two rows marked † were re-measured on 2026-09-16** against the build
-that is here, three alternating pairs, and the files they name are `--type
-q6_k` repacks of the same GGUFs rather than the `q4_1` ones that shipped
-before. Every other row is the 2026-09-15 batch and **reads low**: it predates
+† **the five rows marked † were re-measured on 2026-09-16** against the build
+that is here, three alternating pairs, and all five name a different file from
+the one that shipped before: the two MiniCPM5 rows are `--type q6_k` repacks of
+the same GGUFs, and the three small rows are `q8_0` instead of `q4_1` — see
+[what each model is quantized to](#what-each-model-is-quantized-to-and-why). Every other row is the 2026-09-15 batch and **reads low**: it predates
 the row-hole fix and a run of kept kernel changes, and the same MiniCPM5-1B
 file that row said 133.0 tok/s for benches 164.8 on today's build. Rows are
 comparable down a column within a batch, not across the two.
@@ -677,6 +678,70 @@ Both K-quants are **passthroughs and not quantisers** — they take a GGUF that
 already has those tensors, and there is no bf16 → K-quant path here, because
 what makes a K-quant worth having is llama.cpp's iterative per-sub-block
 scale search rather than the block layout.
+
+### What each model is quantized to, and why
+
+There is no house format. Each file gets the type its own measurement asks
+for, because **what `q4_1` costs is not a property of `q4_1`** — it ranges
+over an order of magnitude across the fleet. Paired nll, 2048 positions of the
+same text, against a `q8_0` or `f32` build of the *same* checkpoint
+(`pinfer ppl --dump-nll` then `pinfer-tools nllcmp`):
+
+| model | what `q4_1` from bf16 costs | t |
+|---|---|---|
+| SmolLM3-3B | +5.60% | 4.59 |
+| Spark-X2.5-1.7B | +5.73% | 2.72 |
+| Qwen3.5-0.8B | +6.52% | 5.39 |
+| Llama-3.2-1B | +10.63% | 8.84 |
+| K2-Horizon-0.9B | +12.34% | 6.78 |
+| SmolLM2-360M | +13.44% | 8.79 |
+| Granite 4.0-1b | +17.03% | 6.75 |
+| SmolLM2-135M | +23.24% | 11.62 |
+| **Granite 4.0-350m** | **+44.81%** | 14.82 |
+
+Two effects, separated on purpose. **Size**: within Granite, the 1b pays 17%
+where the 350m pays 45%. **And something that is not size**: at the same size,
+Granite 4.0-350m pays 3.3× what SmolLM2-360M does. The suspect is Granite 4's
+scalar fold — four multipliers folded into the weights at conversion, which
+changes the magnitudes a per-32 scale has to cover — but that is a hypothesis
+and nobody has tested it.
+
+`q8_0` is not the same trade. Against `f32` on the same weights it is **+0.33%
+on Granite 4.0-350m (t 1.28, indistinguishable)**, +0.45% on SmolLM2-360M and
++0.61% on SmolLM2-135M, which agrees with the +0.29% the K2-Horizon ladder
+measured. So for a model this fragile the choice is not "4 bits or 8 bits", it
+is **45% of quality or 0.3%**.
+
+So the rule, in order:
+
+1. **The authors published a quantized GGUF → repack it**, at the highest
+   `--type` rung the file supports. Their allocation was chosen with an
+   importance matrix and an evaluation we do not have.
+2. **No GGUF, and the model is small enough that `q8_0` still fits the board
+   it is *for* → `q8_0`.** A 135M model exists to be tiny; doubling 99 MB to
+   remove 23% of its perplexity is not a close call.
+3. **Otherwise `q4_1`**, with the cost measured and written into
+   `models.json` rather than assumed.
+
+What rule 2 costs, measured on the Pi 5, three alternating pairs each:
+
+| | decode | prefill | file |
+|---|---|---|---|
+| SmolLM2-135M | 94.4 → 71.0 (−24.8%) | 812 → 817 (**unchanged**) | 99.5 → 146.5 MB |
+| SmolLM2-360M | 40.0 → 28.7 (−28.2%) | 319 → 317 (unchanged) | 250.4 → 387.0 MB |
+| Granite 4.0-350m | 42.0 → 29.6 (−29.5%) | 391 → 395 (unchanged) | 267.8 → 377.0 MB |
+
+**Prefill pays nothing** — it is compute bound and `q8_0`'s unpack is a sign
+extension — and decode pays about the byte ratio, as it must. SmolLM2-360M is
+the weakest of the three and is the one to revisit first: −28% of decode for
++13.4% of quality, where the other two buy 23% and 45% for the same price.
+
+Rule 3 is the one that wants replacing rather than tuning. Every model in it
+has **tied embeddings already at `q8_0`**, so all of that cost is in the
+`q4_1` body, and this converter has nothing between 5.0 bits and 8.5. That gap
+is the whole case for a bf16 → K-quant quantiser: 4.5 bits with a real scale
+search would be *smaller than `q4_1` and better*, which dissolves the table
+above instead of trading against it.
 
 ### Could narrower weights be faster? — reopened, and the old table was wrong
 

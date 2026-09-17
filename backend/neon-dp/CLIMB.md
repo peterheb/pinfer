@@ -5191,3 +5191,71 @@ change**, and it is three ABBA quads. The prediction to falsify is that q4_k
 comes out about −3% of decode rather than −7.5%, and that the ledger's −6.7%
 of bytes no longer closes on decode because the q4_1 side has stopped losing
 bandwidth to its layout.
+
+---
+
+# PN_Q4_0: the one type where we spend more bytes than the publisher — 2026-09-16
+
+Priced, not built. Written before the edit, as the procedure asks.
+
+## The claim
+
+`--type q4_1` on a Q4_0 GGUF is **exact in value and lossy in bytes**. Q4_0 is
+`d(q-8)` and q4_1 is `qD + M`, so the repack sets `D = d`, `M = -8d` and no
+integer moves - the README's quantization section already says so, and that is
+why LFM2.5's QAD files are the authors' weights bit for bit. What it does not
+say is the cost: **q4_1 spends 20 bytes per 32 weights where Q4_0 spent 18**,
+because it stores an fp16 `M` per block that is a fixed multiple of the `D`
+beside it. Every LFM2.5 file we ship carries that redundancy.
+
+| | file now | file at q4_0 | | read/token now | at q4_0 | |
+|---|---|---|---|---|---|---|
+| lfm2.5-230m | 174.6 MB | 164.4 | -5.8% | 173.1 MB | 162.9 | **-5.9%** |
+| lfm2.5-350m | 252.6 | 234.7 | -7.1% | 251.1 | 233.1 | **-7.2%** |
+| lfm2.5-1.2b | 792.1 | 727.4 | -8.2% | 790.6 | 725.9 | **-8.2%** |
+| lfm2.5-2.6b | 1806.3 | 1654.1 | -8.4% | 1801.3 | 1649.1 | **-8.4%** |
+
+Decode on these files is ~91% matmul and the byte half of the budget model has
+now been right four times, so the prediction to falsify is **-5 to -8% of a
+decode token**, largest on the 2.6B. That is larger than any single kernel
+change in this log.
+
+## Why it is cheap, and where it is not
+
+A q4_0 block IS a q4_1 block whose min is computed rather than loaded. The
+dot product needs `sum(q_i * a_i) * d - 8d * sum(a_i)`, and the activation sum
+is already formed for q4_1's `M` term - so the inner loop is the q4_1 loop
+with **one fewer fp16 load per block** and one multiply moved outside it. No
+new unpack, no new shuffle, no six-bit anything. This is not q4_k.
+
+Where it will actually cost work:
+- 18 bytes per block is **not** a multiple of 16, like q6_k's 210 and unlike
+  q4_k's 144, so rows are 2-byte aligned. q6_k measured that as free at cols
+  1536/2048/5120 (`loads only` held the two-reader plateau); LFM2.5's widths
+  want the same check rather than the same assumption.
+- The row layout question is the row-hole section's, and it is the reason to
+  expect *more* than the byte ratio rather than less: a q4_1 row is three
+  ascending streams (scales, mins, quants) and a q4_0 row is **two**. The
+  hole this log spent a section on is partly a q4_1-only artefact.
+- `pn_q4_1` appears in four backends, `kcheck`, the panel packer and the
+  converter. The q4_k commit is the template for the order: ref, then kcheck,
+  then neon-dp, then neon and avx2 as the ref loop.
+
+## What would make this not worth doing
+
+If the engine's q4_1 kernel is issue-bound rather than memory-bound at two
+readers on these widths, the bytes do not convert. `tests/q4kbench` prices
+that directly and should be run on an LFM2.5 width **before** the kernel is
+written - the q6_k section established that counting the kernel first is worth
+the hour, and the q4_k section is what happens when the table has the wrong
+number in one cell.
+
+## The second reason to want it
+
+`pinfer` cannot be compared like for like against llama.cpp on any Q4_0 source
+while this is true: on the QAD files, ollama reads 18 bytes per block and we
+read 20 for the identical integers. Measured on syl-demo 2026-09-16, medians
+of five, both engines on `LFM2.5-350M-QAD-Q4_0.gguf`: **pinfer 387.0 prefill /
+47.9 decode against ollama 420.0 / 45.0**, and at 1.2B **110.4 / 15.6 against
+132.5 / 14.3**. We win decode by 6-9% while reading 15% more bytes, and lose
+prefill. The decode column is where this change lands.
