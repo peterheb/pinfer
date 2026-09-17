@@ -272,7 +272,7 @@ def apply_rope(x, cos, sin):
     return np.concatenate([a * co - b * si, b * co + a * si], axis=-1)
 
 
-def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True):
+def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True, imatrix=None):
     """Logits [T, vocab], and optionally the residual stream at every hook
     point, [n_layers + 1][T][hidden] — hs[0] is the embedding output and
     hs[l + 1] is the stream after layer l's FFN residual add, which is the
@@ -306,6 +306,8 @@ def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True):
     hs = [x.copy()] if hidden_states else None
 
     def lin(name, h):
+        if imatrix is not None:
+            _imatrix_add(imatrix, name, h)
         y = linear(W.mat(name), h)
         if lora and name in lora:
             A, B, s = lora[name]
@@ -353,9 +355,40 @@ def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True):
     if not head:
         return (None, np.stack(hs)) if hidden_states else None
     x = rmsnorm(x, W.vec("final_norm"), eps, ng)
+    if imatrix is not None:
+        _imatrix_add(imatrix, "embedding" if c["tied"] else "lm_head", x)
     logits = linear(W.mat("embedding" if c["tied"] else "lm_head"), x)
     logits = logits / c.get("logits_scaling", 1.0)
     return (logits, np.stack(hs)) if hidden_states else logits
+
+
+def _imatrix_add(acc, name, h):
+    """Accumulate the mean square of the activation that multiplies each
+    column of `name`: sum over positions of h^2, and the count."""
+    e = acc.get(name)
+    if e is None:
+        acc[name] = [np.zeros(h.shape[1], np.float64), 0]
+        e = acc[name]
+    e[0] += (h * h).sum(axis=0)
+    e[1] += h.shape[0]
+
+
+def collect_imatrix(model, ids, hf_dir=None, chunk=512, max_chunks=32, hf_config=None, log=None):
+    """Run `ids` through the reference in chunks and return {tensor name:
+    float32 [cols]} - the importance an imatrix-weighted K-quant takes,
+    exactly llama.cpp's definition (mean of the squared input activation per
+    column, over a calibration text). Run from the bf16 checkpoint (`hf_dir`)
+    so the statistics are the unquantized model's."""
+    W = HfWeights(hf_dir) if hf_dir else PnfWeights(model)
+    if hf_config:
+        W.cfg["rope"] = rope_from_checkpoint(hf_config, W.cfg, verbose=False)
+    acc = {}
+    n = min(max_chunks, len(ids) // chunk)
+    for i in range(n):
+        forward(W, ids[i * chunk:(i + 1) * chunk], imatrix=acc)
+        if log:
+            log("  imatrix chunk %d/%d (%d tokens)" % (i + 1, n, (i + 1) * chunk))
+    return {k: (v[0] / max(v[1], 1)).astype(np.float32) for k, v in acc.items()}
 
 
 def load_adapters(model, steer_path=None, steer_scale=1.0, lora_path=None, pnf_for_lora=None):

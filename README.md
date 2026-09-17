@@ -811,6 +811,58 @@ is the whole case for a bf16 → K-quant quantiser: 4.5 bits with a real scale
 search would be *smaller than `q4_1` and better*, which dissolves the table
 above instead of trading against it.
 
+### A quantiser of our own, and what it changes
+
+The section above ended by saying rule 3 wanted replacing, and the case for a
+K-quant encoder was that 4.5 bits with a real scale search would be smaller
+than `q4_1` and better. It was built the same day (`tools/pinfer_tools/kquant.py`:
+llama.cpp's `make_qkx2_quants` and `make_qx_quants`, vectorised over every
+sub-block of a tensor in numpy) and it is gated the way everything here is —
+against a file whose answer we already know. K2-Horizon-0.9B is the one model
+with an f32 baseline *and* a vendor Q4_K_M made with an importance matrix:
+
+| K2-Horizon-0.9B | file | vs f32 | t |
+|---|---|---|---|
+| our `q4_1` from bf16 | 719.0 MB | +12.34% | 6.78 |
+| **ours, `--type q4_k`**, scale search only | 696.3 MB | +3.33% | 4.51 |
+| **ours, `--type q4_k --imatrix`** | 696.3 MB | **+1.24%** | 2.49 |
+| the vendor's imatrix Q4_K_M, kept whole | 665.1 MB | +2.05% | 3.64 |
+
+Paired against the vendor's file directly, ours is **−0.79%, t −1.73:
+indistinguishable.** The encoder matches llama.cpp plus their calibration on
+their own model. The 31 MB it spends over them is a choice, not a cost: we
+carry `wv` and `w_down` at Q6_K on every layer where Q4_K_M does half of them.
+
+The importance matrix is `pinfer-tools imatrix`: the mean squared input
+activation per column of every matrix, collected by the float64 reference
+running the *bf16 checkpoint* over a calibration text (32 chunks of 512 tokens
+of wikitext-2 — never the text perplexity is measured on). It is where the
+sensitivity the class splice found actually lives: on K2's `l0.w_down` the
+most important input column carries **286× the median**, which a per-block
+absmax scale cannot see and an activation-weighted search can. It is also
+llama-arch only, because that is the arch the reference has; Qwen3.5 and
+Spark get the scale search without it, which on K2 was three quarters of the
+gain.
+
+**And it settles Granite 4.0-350m**, the model that started all of this:
+
+| Granite 4.0-350m | file | vs f32 | t |
+|---|---|---|---|
+| `q4_1` from bf16 | 267.8 MB | +44.81% | 14.82 |
+| `q4_1 --promote wv,w_down` | 296.7 MB | +12.48% | 7.72 |
+| `--type q4_k --imatrix` | **244.3 MB** | +9.78% | 6.70 |
+| **`--type q6_k --imatrix`** | **291.6 MB** | **+1.97%** | **1.93** |
+| `q8_0` | 377.0 MB | +0.33% | 1.28 |
+
+Granite is about 3.5× as sensitive as K2 at *every* bit rate — 45% against
+12% at `q4_1`, 10% against 1.2% at the 4.5-bit mix — so its 4.5-bit floor is
+simply high, and the rung between is the one that fits: **all-Q6_K from bf16
+is within noise of f32 at 77% of `q8_0`'s bytes**, and it strictly dominates
+the promoted `q4_1` build, being smaller *and* six times better. That is the
+file that should ship for it, and the ladder every remaining `q4_1` model is
+being measured against: `q4_k`+imatrix, `q6_k`+imatrix, `q8_0` — pick the
+smallest whose cost is acceptable, per model, never by format.
+
 ### Could narrower weights be faster? — reopened, and the old table was wrong
 
 They read fewer bytes, so it looks obvious. It was built and measured on this

@@ -136,11 +136,9 @@ def quantize_rows(x: np.ndarray, type_: int) -> np.ndarray:
         return quantize_q4_1(x)
     if type_ in (pnf.Q4_K, pnf.Q6_K):
         raise SystemExit(
-            "%s is a passthrough type: a K-quant tensor in a GGUF is copied "
-            "whole, and there is no quantiser here that produces one. What "
-            "makes a K-quant worth having is llama.cpp's iterative "
-            "per-sub-block scale search, not the block layout, and guessing "
-            "at it would be a different question with its own risk. Use "
+            "%s: quant.quantize_rows does not produce K-quant blocks; "
+            "kquant.quantize_rows does (llama.cpp's scale search, optional "
+            "importance), and the converter routes through it. Use "
             "--type q4_1 or q8_0 for a tensor that has to be quantized here."
             % pnf.TYPE_NAMES[type_])
     raise SystemExit("cannot quantize to %s" % pnf.TYPE_NAMES.get(type_, type_))

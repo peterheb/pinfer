@@ -40,9 +40,11 @@ On a Pi 5, q4_k measured -7.5% of a decode token against the q4_1 repack and
 +4.1% of prefill; q6_k a further -3.9% of decode against q4_k. See
 backend/neon-dp/CLIMB.md for the prefill side, which is the interesting half.
 
-Both K-quants are **passthrough types and not quantisers**. They take a GGUF
-that already carries those tensors; there is no bf16 -> K-quant path here and
-there is not going to be one in this converter, because what makes a K-quant
+Both K-quants started as **passthrough types and not quantisers**, taking a
+GGUF that already carried those tensors. That changed on 2026-09-16, when the
+fleet-wide cost of q4_1 was measured (README: "What each model is quantized
+to"): kquant.py is a bf16 -> Q4_K/Q6_K encoder with llama.cpp's own scale
+search and an optional importance matrix, because what makes a K-quant
 worth having is llama.cpp's iterative per-sub-block scale search and not the
 block layout.
 
@@ -70,7 +72,7 @@ import sys
 
 import numpy as np
 
-from . import arch_lfm2, arch_qwen35, cardmeta, gendefaults, granite, pnf, quant, rope, tokblob
+from . import kquant, arch_lfm2, arch_qwen35, cardmeta, gendefaults, granite, pnf, quant, rope, tokblob
 from .gguf_reader import Gguf
 
 CHUNK_BYTES = 1 << 26          # rows per pass, in source bytes: cache-friendly, not clever
@@ -175,7 +177,7 @@ def _chunked(rows, cols, dst_type, fill):
 
 
 def st_producer(src: Safetensors, name, rows, cols, dst_type, col0=0, col1=None,
-                flat=False, scale=1.0):
+                flat=False, scale=1.0, qw=None):
     """`scale` multiplies every element on the way through. It is there for
     Granite, whose four config scalars fold into the weights (granite.py), and
     it is free: a uniform factor moves a quantized row's own scale and leaves
@@ -183,7 +185,7 @@ def st_producer(src: Safetensors, name, rows, cols, dst_type, col0=0, col1=None,
     def fill(r0, r1):
         n = cols if flat else None
         a = src.rows(name, r0, r1, col0, col1, n)
-        return quant.quantize_rows(a if scale == 1.0 else a * scale, dst_type)
+        return kquant.quantize_rows(a if scale == 1.0 else a * scale, dst_type, qw)
     return lambda: _chunked(rows, cols, dst_type, fill)
 
 
@@ -194,7 +196,7 @@ def gguf_producer(g: Gguf, t, rows, cols, dst_type, index=None):
         n = r1 - r0
         packed = quant.repack(raw, t.type, dst_type, n, cols)
         if packed is None:
-            packed = quant.quantize_rows(quant.dequantize_ggml(raw, t.type, n, cols), dst_type)
+            packed = kquant.quantize_rows(quant.dequantize_ggml(raw, t.type, n, cols), dst_type)
         return packed
     return lambda: _chunked(rows, cols, dst_type, fill)
 
@@ -985,19 +987,18 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     # The lm_head is the one matrix whose error lands directly on the logits,
     # and in a q4_1 build it is ~26% of a 1B decode step's reads, so it defaults
     # to q8_0. A tied embedding *is* the lm_head, so it inherits that default.
-    lmh = opt.lmhead if opt.lmhead is not None else \
-        (pnf.Q8_0 if opt.wtype == pnf.Q4_1 else opt.wtype)
+    lmh = opt.lmhead if opt.lmhead is not None else opt.head_default()
     emb = opt.embed if opt.embed is not None else (lmh if tied else opt.wtype)
 
     def add(our, src_name, type_, rows, cols, scale=1.0):
-        type_ = opt.pick(our, type_)
+        type_ = opt.pick(our, type_, cols)
         shape = src.shape(src_name)
         got = (shape[0], shape[1]) if len(shape) > 1 else (1, shape[0])
         if got != (rows, cols):
             raise SystemExit("%s: shape %s != expected [%d,%d]" % (src_name, got, rows, cols))
         dims = (rows, cols) if rows > 1 else (cols,)
         b.tensor(our, type_, dims,
-                 st_producer(src, src_name, rows, cols, type_, scale=scale))
+                 st_producer(src, src_name, rows, cols, type_, scale=scale, qw=opt.qw(our)))
 
     # every one of these is 1.0 unless the checkpoint is a Granite
     s_emb = gran.embedding if gran else 1.0
@@ -1112,18 +1113,17 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
         b.u32("l%d.kind" % l, 0 if t == "full_attention" else 1)
     log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
 
-    lmh = opt.lmhead if opt.lmhead is not None else \
-        (pnf.Q8_0 if opt.wtype == pnf.Q4_1 else opt.wtype)
+    lmh = opt.lmhead if opt.lmhead is not None else opt.head_default()
     emb = opt.embed if opt.embed is not None else (lmh if tied else opt.wtype)
 
     def add(our, src_name, type_, rows, cols):
-        type_ = opt.pick(our, type_)
+        type_ = opt.pick(our, type_, cols)
         shape = src.shape(src_name)
         got = (shape[0], shape[1]) if len(shape) > 1 else (1, shape[0])
         if got != (rows, cols):
             raise SystemExit("%s: shape %s != expected [%d,%d]" % (src_name, got, rows, cols))
         dims = (rows, cols) if rows > 1 else (cols,)
-        b.tensor(our, type_, dims, st_producer(src, src_name, rows, cols, type_))
+        b.tensor(our, type_, dims, st_producer(src, src_name, rows, cols, type_, qw=opt.qw(our)))
 
     add("embedding", "model.embedding.weight", emb, vocab, hidden)
     if not tied:
@@ -1156,7 +1156,7 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
 def _slice_producer(src, name, row0, rows, cols, dst_type, scale=1.0):
     def fill(r0, r1):
         a = src.rows(name, row0 + r0, row0 + r1)
-        return quant.quantize_rows(a if scale == 1.0 else a * scale, dst_type)
+        return kquant.quantize_rows(a if scale == 1.0 else a * scale, dst_type)
     return lambda: _chunked(rows, cols, dst_type, fill)
 
 
@@ -1177,7 +1177,7 @@ def _lfm2_types(role, opt):
         return opt.embed
     if opt.lmhead is not None:
         return opt.lmhead
-    return pnf.Q8_0 if opt.wtype == pnf.Q4_1 else opt.wtype
+    return opt.head_default()
 
 
 def _emit_params(b, params):
@@ -1222,10 +1222,10 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
             n *= x
         if n != rows * cols:
             raise SystemExit("%s: %d elements, expected %dx%d" % (e.src, n, rows, cols))
-        ty = opt.pick(e.name, _lfm2_types(e.role, opt))
+        ty = opt.pick(e.name, _lfm2_types(e.role, opt), cols)
         dims = (rows, cols) if rows > 1 else (cols,)
         b.tensor(e.name, ty, dims,
-                 st_producer(src, e.src, rows, cols, ty, flat=True))
+                 st_producer(src, e.src, rows, cols, ty, flat=True, qw=opt.qw(e.name)))
     b.gen(gendefaults.resolve("lfm2", chat, name, path))
     b.write(out_path, tok_blob)
 
@@ -1301,7 +1301,7 @@ def _qwen35_type(role, opt):
         return opt.embed
     if opt.lmhead is not None:
         return opt.lmhead
-    return pnf.Q8_0 if opt.wtype == pnf.Q4_1 else opt.wtype
+    return opt.head_default()
 
 
 def _deint_index(rows, head_dim, half):
@@ -1322,7 +1322,7 @@ def _qwen35_st_producer(src, e, dst_type, head_dim):
             h0, h1 = r0 // head_dim, -(-r1 // head_dim)
             a = src.rows(e.src, h0 * 2 * head_dim, h1 * 2 * head_dim)
             a = a.reshape(h1 - h0, 2, head_dim, cols)[:, half].reshape(-1, cols)
-            return quant.quantize_rows(a[r0 - h0 * head_dim:r1 - h0 * head_dim],
+            return kquant.quantize_rows(a[r0 - h0 * head_dim:r1 - h0 * head_dim],
                                        dst_type)
     else:
         def fill(r0, r1):
@@ -1331,7 +1331,7 @@ def _qwen35_st_producer(src, e, dst_type, head_dim):
                 a = a + 1.0
             elif e.xform == arch_qwen35.X_NEGEXP:
                 a = -np.exp(a)
-            return quant.quantize_rows(a, dst_type)
+            return kquant.quantize_rows(a, dst_type)
     return lambda: _chunked(rows, cols, dst_type, fill)
 
 
@@ -1392,7 +1392,7 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
                                                arch_qwen35.X_DEINT_G) else 1)
         if n != want:
             raise SystemExit("%s: %d elements, expected %d" % (e.src, n, want))
-        ty = opt.pick(e.name, _qwen35_type(e.role, opt))
+        ty = opt.pick(e.name, _qwen35_type(e.role, opt), cols)
         dims = (rows, cols) if rows > 1 else (cols,)
         b.tensor(e.name, ty, dims, _qwen35_st_producer(src, e, ty, head_dim))
     b.gen(gendefaults.resolve("qwen35", arch_qwen35.CHAT_QWEN35, name, path))
@@ -1476,8 +1476,12 @@ def convert_qwen35_gguf(g, path, out_path, opt):
 
 class Options:
     def __init__(self, wtype=pnf.Q4_1, lmhead=None, embed=None, name=None, max_seq=0,
-                 meta=None, source=None, promote=None):
+                 meta=None, source=None, promote=None, imatrix=None):
         self.wtype, self.lmhead, self.embed = wtype, lmhead, embed
+        # --imatrix: {tensor name: float32 [cols]} from `pinfer-tools imatrix`,
+        # the mean squared input activation per column over a calibration
+        # text. Only the K-quant encoders take it (kquant.py).
+        self.imatrix = imatrix or {}
         # --promote: tensor classes ("wv", "w_down", ...) that a q4_1 build
         # carries at q8_0. Measured 2026-09-16 on seven families: the cost of
         # q4_1 is not spread evenly over a layer, wv and w_down carry most of it
@@ -1488,6 +1492,11 @@ class Options:
         # +3.8%, SmolLM2-360M +14.0% -> +5.0%. It is Q4_K_M's own allocation,
         # found again by splicing. Checkpoint sources only: a GGUF repack
         # carries the source's choices, which already made this call.
+        # A K build promotes the same two classes by default - it is Q4_K_M's
+        # own allocation, and the measurement that found it again is in the
+        # README - and carries them at Q6_K rather than q8_0.
+        if promote is None and wtype == pnf.Q4_K:
+            promote = ("wv", "w_down")
         self.promote = frozenset(promote or ())
         self.name, self.max_seq = name, max_seq
         self.meta = dict(meta or {})     # str -> str, written verbatim after the tokenizer
@@ -1497,12 +1506,24 @@ class Options:
         self.card = {}
         self.src_info = {}
 
-    def pick(self, name, ty):
-        """The type a matrix ends up as: `ty`, unless its class is promoted."""
-        if self.promote and ty == self.wtype == pnf.Q4_1 \
-                and name.rsplit(".", 1)[-1] in self.promote:
-            return pnf.Q8_0
+    def head_default(self):
+        """The output projection when --lmhead is not given: q8_0 in a q4_1
+        build, Q6_K in a Q4_K build (what Q4_K_M does), --type otherwise."""
+        return {pnf.Q4_1: pnf.Q8_0, pnf.Q4_K: pnf.Q6_K}.get(self.wtype, self.wtype)
+
+    def pick(self, name, ty, cols=None):
+        """The type a matrix ends up as: `ty`, unless its class is promoted;
+        and a K type falls back to the 32-block equivalent on a row that is
+        not a multiple of 256, which the K formats cannot hold."""
+        if self.promote and ty == self.wtype and name.rsplit(".", 1)[-1] in self.promote:
+            ty = {pnf.Q4_1: pnf.Q8_0, pnf.Q4_K: pnf.Q6_K}.get(self.wtype, ty)
+        if cols is not None and cols % pnf.QK_K and ty in (pnf.Q4_K, pnf.Q6_K):
+            ty = pnf.Q4_1 if ty == pnf.Q4_K else pnf.Q8_0
         return ty
+
+    def qw(self, name):
+        """The importance vector for `name`, or None."""
+        return self.imatrix.get(name)
 
     def metadata(self, b):
         """The metadata table: what the source said about itself, what this
@@ -1556,14 +1577,9 @@ def convert(src_path, out_path, opt):
     # in llama.cpp's iterative per-sub-block scale search, which this tree
     # does not have and is not going to guess at; so a q4_k build carries
     # somebody else's Q4_K tensors across and there is no bf16 -> Q4_K path.
-    if opt.wtype in (pnf.Q4_K, pnf.Q6_K) and not os.path.isfile(src_path):
-        raise SystemExit(
-            "--type %s takes a GGUF that already carries K-quant tensors and "
-            "copies them whole; there is no bf16 -> K-quant quantiser here, "
-            "because what makes a K-quant worth having is llama.cpp's scale "
-            "search and not the block layout. Convert the published "
-            "Q4_K_M GGUF, or use --type q4_1 for this checkpoint."
-            % pnf.TYPE_NAMES[opt.wtype])
+    # A K build from a checkpoint goes through kquant.py (llama.cpp's scale
+    # search, --imatrix for the importance weights); from a GGUF the K-quant
+    # tensors are still copied whole.
     if os.path.isfile(src_path):
         with open(src_path, "rb") as f:
             if f.read(4) != b"GGUF":
