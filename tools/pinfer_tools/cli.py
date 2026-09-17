@@ -269,16 +269,23 @@ def main(argv=None):
     if a.cmd == "imatrix":
         import subprocess
         import numpy as np
-        from . import ref_llama
+        # one reference forward per architecture, the same dispatch `ref` makes
+        arch = _arch_of(a.model)
+        if arch == "spark":
+            from . import ref_spark as ref_fwd
+        elif arch in (None, "llama"):
+            from . import ref_llama as ref_fwd
+        else:
+            raise SystemExit("imatrix: no reference forward for arch %r yet" % arch)
         r = subprocess.run([a.pinfer, "tokenize", a.model, "--raw", "--file", a.text],
                            capture_output=True, text=True)
         if r.returncode:
             raise SystemExit("tokenize failed: %s" % r.stderr.strip())
         ids = [int(t) for t in r.stdout.split()]
         sys.stderr.write("  %d tokens, %d chunks of %d\n" % (len(ids), min(a.chunks, len(ids) // a.chunk), a.chunk))
-        im = ref_llama.collect_imatrix(a.model, ids, hf_dir=a.hf_dir, chunk=a.chunk,
-                                       max_chunks=a.chunks, hf_config=a.hf_config,
-                                       log=lambda s: sys.stderr.write(s + "\n"))
+        im = ref_fwd.collect_imatrix(a.model, ids, hf_dir=a.hf_dir, chunk=a.chunk,
+                                     max_chunks=a.chunks, hf_config=a.hf_config,
+                                     log=lambda s: sys.stderr.write(s + "\n"))
         np.savez(a.out, **im)
         print("wrote %s: %d tensors" % (a.out, len(im)))
         return 0
