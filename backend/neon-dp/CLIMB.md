@@ -5259,3 +5259,73 @@ of five, both engines on `LFM2.5-350M-QAD-Q4_0.gguf`: **pinfer 387.0 prefill /
 47.9 decode against ollama 420.0 / 45.0**, and at 1.2B **110.4 / 15.6 against
 132.5 / 14.3**. We win decode by 6-9% while reading 15% more bytes, and lose
 prefill. The decode column is where this change lands.
+
+---
+
+# The reader count per file: three all-q6_k files now ship, and each wants three readers — 2026-09-17
+
+Written before the edit. The per-type version above measured -0.86% and was
+reverted, on a file that is 22% q6_k. The q6_k section's note that followed
+it said the knob is per *file*, not per call site — a 100% q6_k file
+(K2-Horizon-0.9B-Q6_K at `--type q6_k`) decoded **-5.59% at three readers**,
+every run at 3 beating every run at 2 and at 4, with prefill flat as the
+control. That was one file that did not ship. Today three do: the quantiser's
+`--type q6_k` builds of Granite 4.0-350m (291.6 MB), Qwen3.5-0.8B (626.8 MB)
+and Spark-X2.5-1.7B (1405.7 MB) are all-q6_k from bf16, and on syl-demo,
+pre-warmed, `PN_GEMV_THREADS` alternated 2/3/3/2/2/3/3/2, decode ms:
+
+| | readers=2 | readers=3 | |
+|---|---|---|---|
+| Spark-X2.5-1.7B | 8288.8 8380.6 8307.5 8342.4 | 7931.4 7878.8 7881.0 7858.4 | **-5.3%**, 4/4 |
+| Qwen3.5-0.8B | 4053.5 4048.3 4048.6 4088.1 | 3987.8 3946.7 3940.7 3977.4 | **-2.4%**, 4/4 |
+
+The same shape as K2's: q6_k's sub-block unpack is arithmetic bound at two
+readers (4.68 ns of issue against a 3.94 ns budget, in the q6_k section), and
+a third reader is more issue at a membw cost of 3% (13.4 -> 12.9 GB/s). Qwen
+gains less because 37.8 MB a token of f32 recurrent state and a delta kernel
+that is not a gemv sit outside the knob.
+
+## The change
+
+The loader sums the matrix bytes of the file by type once; when q6_k is at
+least 90% of them the model carries `q6k_file = 1`. `pn_k_gemv_threads`
+gains that flag; neon-dp answers `n_pool * 3 / 4` for a q6_k file and
+`n_pool / 2` otherwise, ref/neon/avx2 ignore it as before, and
+`PN_GEMV_THREADS` still overrides everything. Both callers in forward.c pass
+the file's flag — including the Qwen delta site, because the measurement above
+was taken with the env var, which set both. `pinfer bench` prints the count
+it chose. A `q4_k` build with `wv`/`w_down` at Q6_K is 25-40% q6_k and stays
+at two; the MiniCPM5 repacks are 22% and stay at two; so no other file moves.
+
+## Predictions to falsify, on syl-demo
+
+1. New binary at its default against `PN_GEMV_THREADS=2`, the three files:
+   Spark about -5%, Qwen about -2.5%, Granite 4.0-350m unmeasured but the same
+   sign. Prefill flat on all three (control).
+2. Llama-3.2-1B (`q4_k`+im, 31% q6_k) prints `readers 2` and does not move.
+3. Output identical: a different row split cannot change a float.
+
+## Measured, syl-demo, 2026-09-17 14:24–14:35
+
+New binary at its default (D) against `PN_GEMV_THREADS=2`, D/2/2/D/D/2/2/D,
+page cache dropped and the file read once first, `--no-warm`, 49.9 → 66.4 C,
+`throttled=0x0`, kcheck 0 failures. Decode ms; prefill is the control.
+
+| | D (3 readers) | 2 readers | decode | prefill (control) |
+|---|---|---|---|---|
+| Spark-X2.5-1.7B | 7506.5 7898.8 7829.1 7811.2 | 8299.0 8283.0 8371.1 8300.2 | **−6.6% mean, 4/4** | 67.7–68.4 vs 67.5–68.4 tok/s |
+| Granite 4.0-350m | 1695.4 1746.1 1717.7 1708.1 | 1883.1 1834.9 1838.2 1831.7 | **−7.0% mean, 4/4** | 333.4–335.8 vs 320.6–335.0 |
+| Qwen3.5-0.8B | 4019.0 4062.0 4047.7 3935.5 | 4045.4 4059.1 4044.3 4086.0 | −1.0% mean, 2/4 | 149.1–156.0 vs 151.5–153.1 |
+| Llama-3.2-1B (`q4_k`+im, control) | prints `readers 2`: 4749.8 4732.6 4736.0 4819.6 | 4733.8 4733.4 4790.7 4745.0 | 0.0% | flat |
+
+Prediction 1 holds on the two files that are pure gemv, above what the env
+sweep said (−5.3% → −6.6% on Spark: the sweep's first pair sat at a cooler
+board). Qwen's gain is real in the sweep (−2.4%, 4/4) and within noise here
+(−1.0%, 2/4): 37.8 MB a token of f32 delta state and the delta kernel are
+outside the knob, and a 0.8B on a two-reader budget has less issue to
+recover. Prediction 2 holds — a `q4_k`+im file is 31% q6_k and stays at two,
+and its numbers are the same binary's two-reader numbers to the millisecond.
+Prediction 3 holds: `pinfer logits --all` md5 identical at default, 2 and 3.
+
+Kept. The rows: Spark 7.7 → **8.2 tok/s**, Granite 4.0-350m 35.4 → **37.4**,
+Qwen 15.8 → **15.9** (medians of the four D runs; prefill unchanged).

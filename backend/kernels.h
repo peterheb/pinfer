@@ -151,6 +151,6 @@ uint16_t pn_k_f32_to_f16(float f);
 
 /* How many of n_pool threads a memory-bound decode gemv should use. A Pi 5
  * saturates its DRAM with two readers and loses 8% with four. */
-int pn_k_gemv_threads(int n_pool);
+int pn_k_gemv_threads(int n_pool, int q6k_file);
 
 #endif /* PN_KERNELS_H */

@@ -196,14 +196,18 @@ void pn_k_swiglu(float *a, const float *b, uint32_t n) {
  * four 12.5. So decode is faster on half the cores than on all four. Prefill
  * reuses each row across the whole chunk and is compute bound, so it still
  * gets everything. PN_GEMV_THREADS overrides; read once and cached, because
- * this is on the path of every matmul of every token. */
-int pn_k_gemv_threads(int n_pool) {
+ * this is on the path of every matmul of every token. The one file shape
+ * that wants more is an all-q6_k file: its sub-block unpack is issue bound
+ * at two readers, and three measured -5.3% / -5.6% on two such files where
+ * a per-type count on a 22% q6_k file measured nothing (CLIMB.md). */
+int pn_k_gemv_threads(int n_pool, int q6k_file) {
     static int env = -1;              /* the getenv happens once, not per matmul */
     if (env < 0) {
         const char *e = getenv("PN_GEMV_THREADS");
         env = e ? atoi(e) : 0;
     }
-    int v = env > 0 ? env : (n_pool > 2 ? n_pool / 2 : n_pool);
+    int dflt = n_pool > 2 ? (q6k_file ? n_pool * 3 / 4 : n_pool / 2) : n_pool;
+    int v = env > 0 ? env : dflt;
     if (v < 1) v = 1;
     return v > n_pool ? n_pool : v;
 }
