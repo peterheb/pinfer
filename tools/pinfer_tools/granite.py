@@ -48,15 +48,26 @@ what makes `mu_e` and `s` movable at all. Matching term by term:
                  this would leave eps 9216x too large against a stream whose
                  mean square is ~1e-5: not a rounding error, a different model.
 
-The tied-embedding case
------------------------
-`c` is free when the lm_head is its own matrix: take c = 1, and the fold is
-E' = mu_e*E, lm_head' = lm_head/s, wo' = mu_r*wo, eps' = eps.
+The tied-embedding case, and where `s` goes
+-------------------------------------------
+Take c = 1 always. The logits divisor `s` folds into the FINAL NORM WEIGHT
+rather than into the head: the head reads `rmsnorm(x, w_final) = x_hat *
+w_final`, so `w_final' = w_final / s` divides every logit by `s` exactly and
+leaves the head matrix untouched. When `tie_word_embeddings` is true the one
+matrix must be the embedding, E' = mu_e * E, and the head reads through
+`w_final' = w_final / (mu_e * s)`, which cancels the mu_e on the way out:
 
-When `tie_word_embeddings` is true the same matrix has to be both, so
-E' = lm_head' forces
+    lm_head'(x_hat * w_final') = (mu_e*E)(x_hat * w_final/(mu_e*s)) = E(x_hat*w_final)/s.
 
-    c * mu_e * E = E / s      ->      c = 1 / (mu_e * s)
+Exact, and the residual stream is the checkpoint's own. (The first version of
+this fold rescaled the stream by c = 1/(mu_e*s) instead, which is also exact
+in float and was fine for q4_1 - a per-tensor scalar moves d and m, not the
+integers - but it put wo and w_down at c*mu_r, 0.0055 on the 350m and 0.0023
+on the 1b, and a K-quant's fp16 super-scale sits a further 63x (Q4_K) or
+4096x (Q6_K) below the weights. Every super-scale of both models landed in
+fp16's subnormals with single-digit representable steps; granite-4.0-1b at
+q4_k measured perplexity 1760. The norm vector was the degree of freedom the
+algebra overlooked.)
 
 and there is exactly one fold: E' = E/s, wo' = w_down' = mu_r/(mu_e*s) * w,
 eps' = eps/(mu_e*s)^2. It is exact, so the tie survives; untying and writing a
@@ -65,11 +76,10 @@ q8_0 on granite-4.0-1b) and buy nothing. Every scale here is uniform over a
 whole matrix, and both quantized row layouts carry a per-row scale, so folding
 costs no precision either: `d` and `m` move, the integers do not.
 
-One consequence worth stating, since it is the only thing the fold changes
-that is visible from outside: the .pnf's residual stream is `c` times
-HuggingFace's. A steering vector recomputed at the hook point from `transformers`
-hidden states on a tied Granite has to be multiplied by `c` before it is used
-against the converted file.
+With c = 1 the .pnf's residual stream is HuggingFace's own, so a steering
+vector taken from `transformers` hidden states applies to the converted file
+as it is. (Files converted before 2026-09-16 with the old tied fold carried a
+stream `1/(mu_e*s)` times HF's; a vector for one of those needs that factor.)
 
 What the models are
 -------------------
@@ -178,23 +188,36 @@ class Fold:
         self.mu_e, self.alpha = sc["mu_e"], sc["alpha"]
         self.mu_r, self.s = sc["mu_r"], sc["s"]
         self.tied = bool(cfg.get("tie_word_embeddings", False))
-        # the residual-stream rescale: forced when the lm_head is the embedding,
-        # and taken as 1 when it is not.
-        self.c = 1.0 / (self.mu_e * self.s) if self.tied else 1.0
-        self.embedding = self.c * self.mu_e
-        self.lm_head = 1.0 / self.s
+        # The residual stream is NOT rescaled (c = 1), for every model. The
+        # logits divisor `s` - and, when the lm_head is the embedding, the
+        # `mu_e` the embedding rows must carry - go into the FINAL NORM
+        # WEIGHT, an f32 vector the head reads through:
+        #   logits = lm_head'(x_hat * w_final')
+        #          = (mu_e*E)(x_hat * w_final / (mu_e*s))   [tied]
+        #          = E(x_hat * w_final) / s                    exactly.
+        # Until 2026-09-16 the tied case rescaled the whole stream by
+        # c = 1/(mu_e*s) instead, which put wo and w_down at c*mu_r = 0.0055
+        # (350m) and 0.0023 (1b). Exact in float, invariant for q4_1 - and
+        # ruinous for the K-quants, whose fp16 super-scale is a further 63x
+        # (Q4_K) or 4096x (Q6_K) below the weights: every super-scale of both
+        # models landed in fp16's subnormals with single-digit representable
+        # steps, and granite-4.0-1b at q4_k measured perplexity 1760. The
+        # norm vector is the degree of freedom the old algebra overlooked.
+        self.c = 1.0
+        self.embedding = self.mu_e
+        self.lm_head = self.mu_e if self.tied else 1.0     # the tied head IS the embedding
+        self.final_norm = 1.0 / (self.mu_e * self.s) if self.tied else 1.0 / self.s
         self.wq = self.alpha * math.sqrt(sc["head_dim"])
-        self.wo = self.w_down = self.c * self.mu_r
-        self.eps = self.c * self.c * eps
+        self.wo = self.w_down = self.mu_r
+        self.eps = eps
 
     def describe(self):
         return ("  granite scalars: embedding x%g, attention x%g, residual x%g, "
                 "logits /%g\n"
                 "  folded: embedding x%.6g, wq x%.6g, wo and w_down x%.6g, "
-                "lm_head x%.6g, rms_eps x%.6g%s"
+                "lm_head x%.6g, final_norm x%.6g, rms_eps unchanged%s"
                 % (self.mu_e, self.alpha, self.mu_r, self.s,
-                   self.embedding, self.wq, self.wo, self.lm_head,
-                   self.c * self.c,
+                   self.embedding, self.wq, self.wo, self.lm_head, self.final_norm,
                    "  (tied: the lm_head is the embedding)" if self.tied else ""))
 
 

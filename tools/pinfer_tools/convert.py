@@ -1038,7 +1038,8 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
             add("l%d.w_gate" % l, p + "mlp.gate_proj.weight", opt.wtype, inter, hidden)
             add("l%d.w_up" % l, p + "mlp.up_proj.weight", opt.wtype, inter, hidden)
             add("l%d.w_down" % l, p + "mlp.down_proj.weight", opt.wtype, hidden, inter, s_res)
-    add("final_norm", "model.norm.weight", pnf.F32, 1, hidden)
+    add("final_norm", "model.norm.weight", pnf.F32, 1, hidden,
+        gran.final_norm if gran is not None else 1.0)
     b.gen(gendefaults.resolve("llama", chat, name, path))
     b.write(out_path, tok_blob)
 

@@ -80,9 +80,13 @@ def header_params(path):
     return out
 
 
-def run(pinfer, model, prompt):
-    """Returns (text, tokens generated)."""
-    p = subprocess.run([pinfer, model, prompt, "-n", "-1", "--no-warm", "--temp", "0"],
+def run(pinfer, model, prompt, cap):
+    """Returns (text, tokens generated). `cap` bounds the generation itself:
+    a file that never emits a stop token (a broken quantization does exactly
+    this, fluently) would otherwise run to the end of the context, which on a
+    1B is half an hour; every limit below is checked against a run that was
+    allowed a little more than it."""
+    p = subprocess.run([pinfer, model, prompt, "-n", str(cap), "--no-warm", "--temp", "0"],
                        capture_output=True, text=True, timeout=1800)
     m = re.search(r"decode (\d+) tok", p.stderr)
     return p.stdout.strip(), (int(m.group(1)) if m else -1)
@@ -104,7 +108,7 @@ def main():
     print()
 
     for prompt, limit in CASES:
-        text, n = run(pinfer, model, prompt)
+        text, n = run(pinfer, model, prompt, max(limit, REASONING_CEILING) + 64)
         excerpt = text.replace("\n", " ")[:60]
         # A model that always reasons (LFM2.5-2.6B opens <think> in its own
         # generation prompt) spends its tokens before the answer, so the limit

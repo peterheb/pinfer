@@ -113,10 +113,10 @@ one file each: the publisher's own quantized GGUF repacked where there is one
 | SmolLM2-360M, **q8_0** from bf16 † | 387 MB | 385.8 MB | 317.2 tok/s | 28.7 tok/s |
 | SmolLM2-1.7B, q4_1 `--promote wv,w_down` ‡, `-c 2048` | 1335 MB | 1334.2 MB | — | — |
 | SmolLM3-3B, q4_1 `--promote wv,w_down` ‡, `-c 2048` | 2414 MB | 2408.9 MB | — | — |
-| Llama-3.2-1B, q4_1 `--promote wv,w_down` ‡ | 1017 MB | 1012.3 MB | — | — |
+| Llama-3.2-1B, **`q4_k`** + imatrix § | 842 MB | 836.6 MB | — | — |
 | Llama-3.2-3B, q4_1 `--promote wv,w_down` ‡, `-c 2048` | 2533 MB | 2527.8 MB | — | — |
-| Granite 4.0-350m, **q8_0** from bf16 † | 377 MB | 374.6 MB | 395.4 tok/s | 29.6 tok/s |
-| Granite 4.0-1b, q4_1 `--promote wv,w_down` ‡ | 1278 MB | 1275.5 MB | — | — |
+| Granite 4.0-350m, **`q6_k`** + imatrix § | 292 MB | 289.2 MB | — | — |
+| Granite 4.0-1b, **`q4_k`** + imatrix § | 1071 MB | 1068.7 MB | — | — |
 | Granite 4.2-3b, q4_1 `--promote wv,w_down` ‡, `-c 2048` | 2793 MB | 2629.8 MB | — | — |
 | Spark-X2.5-1.7B, q4_1 from bf16 | 1190 MB | 1186.7 MB | 68.8 tok/s | 10.0 tok/s |
 | Spark-X2.5-4B, q4_1 from bf16, `-c 2048` | 2726 MB | 2722.5 MB | 19.8 tok/s | 3.2 tok/s |
@@ -124,11 +124,15 @@ one file each: the publisher's own quantized GGUF repacked where there is one
 | LFM2.5-350M, official QAD-Q4_0 repacked | 253 MB | 249.9 MB | 317.8 tok/s | 44.3 tok/s |
 | LFM2.5-1.2B-Instruct, official QAD-Q4_0 repacked | 792 MB | 788.2 MB | 95.6 tok/s | 14.8 tok/s |
 | LFM2.5-2.6B, official QAD-Q4_0 repacked | 1806 MB | 1794.8 MB | 43.2 tok/s | 6.3 tok/s |
-| Qwen3.5-0.8B, q4_1 from bf16 | 591 MB | 584.9 MB (+37.8 state) | 147.4 tok/s | 17.0 tok/s |
+| Qwen3.5-0.8B, **`q6_k`** from bf16 § | 627 MB | 620.7 MB (+37.8 state) | — | — |
 | Qwen3.5-2B, q4_1 from bf16 | 1411 MB | 1403.9 MB (+37.8 state) | 68.7 tok/s | 7.9 tok/s |
 | Qwen3.5-4B, q4_1 from bf16, `-c 2048` | 2929 MB | 2922.5 MB (+100.6 state) | 27.0 tok/s | 3.8 tok/s |
 
-† **the five rows marked † were re-measured on 2026-09-16** against the build
+§ **the rows marked § are K-quant builds from bf16** (see [a quantiser of our
+own](#a-quantiser-of-our-own-and-what-it-changes)), promoted on 2026-09-17 and
+not yet benched on the board; every one of them is smaller than the file it
+replaced, or within 6% of it, at a measured fraction of the quality cost.
+† **the rows marked † were re-measured on 2026-09-16** against the build
 that is here, three alternating pairs, and all five name a different file from
 the one that shipped before: the two MiniCPM5 rows are `--type q6_k` repacks of
 the same GGUFs, and the three small rows are `q8_0` instead of `q4_1`.
@@ -850,18 +854,79 @@ gain.
 |---|---|---|---|
 | `q4_1` from bf16 | 267.8 MB | +44.81% | 14.82 |
 | `q4_1 --promote wv,w_down` | 296.7 MB | +12.48% | 7.72 |
-| `--type q4_k --imatrix` | **244.3 MB** | +9.78% | 6.70 |
-| **`--type q6_k --imatrix`** | **291.6 MB** | **+1.97%** | **1.93** |
-| `q8_0` | 377.0 MB | +0.33% | 1.28 |
+| `--type q4_k --imatrix` | **244.3 MB** | +3.91% | 3.24 |
+| **`--type q6_k --imatrix`** | **291.6 MB** | **−0.08%** | **−0.17** |
+| `q8_0` | 377.0 MB | +0.15% | 0.57 |
 
-Granite is about 3.5× as sensitive as K2 at *every* bit rate — 45% against
-12% at `q4_1`, 10% against 1.2% at the 4.5-bit mix — so its 4.5-bit floor is
-simply high, and the rung between is the one that fits: **all-Q6_K from bf16
-is within noise of f32 at 77% of `q8_0`'s bytes**, and it strictly dominates
-the promoted `q4_1` build, being smaller *and* six times better. That is the
-file that should ship for it, and the ladder every remaining `q4_1` model is
-being measured against: `q4_k`+imatrix, `q6_k`+imatrix, `q8_0` — pick the
-smallest whose cost is acceptable, per model, never by format.
+(The first pass of this table read +9.78% and +1.97% for the two K rows and
++0.33% for `q8_0`; those were taken with the fold bug described in the next
+section, and these are the rebuilt numbers.) Granite is still about 3× as
+sensitive as K2 at 4.5 bits — 3.9% against 1.2% — so its floor there is
+higher, and the rung between is the one that fits: **all-Q6_K from bf16 is
+indistinguishable from f32 at 77% of `q8_0`'s bytes**, and it strictly
+dominates the promoted `q4_1` build, being smaller *and* better by two orders
+of magnitude. That is the file that ships for it now, and the ladder every
+remaining `q4_1` model is measured against: `q4_k`+imatrix, `q6_k`+imatrix,
+`q8_0` — pick the smallest whose cost is acceptable, per model, never by
+format.
+
+### The fold and the K-quants: a bug the first fleet run found
+
+The fleet run's first model, Granite 4.0-1b at `--type q4_k`, came back at
+**perplexity 1760 — +12156%** — and passed `tests/smoke.py`, fluent and wrong,
+which is exactly what that test cannot see and the README says so. The 350m
+had worked at the same rung, so it was something the 1b has more of.
+
+It was the fold. The tied-Granite fold rescaled the whole residual stream by
+`c = 1/(mu_e·s)` so that one matrix could be both embedding and head, which
+put `wo` and `w_down` at `c·mu_r` = **0.0055 on the 350m and 0.0023 on the
+1b**. Exact in float, and invariant for `q4_1` — the class-splice section
+measured that: a per-tensor scalar moves `d` and `m` and not the integers.
+But a K-quant's scale is two-level, an fp16 super-scale that sits a further
+**63× (Q4_K, `d = max_scale/63`) or 4096× (Q6_K)** below the weights, and
+counted on the real tensors, **every Q4_K super-scale of both models was an
+fp16 subnormal** — median 6.2e-7 on the 350m and 2.4e-7 on the 1b against a
+spacing of 6e-8, about ten and four representable steps for a typical block
+and single digits for the small ones. The same round trip that was invariant
+for `q4_1`:
+
+| rel-rms error, `l0.w_down` | raw | folded (old) | | raw | folded (old) |
+|---|---|---|---|---|---|
+| **Granite 4.0-350m** | `q4_1` 0.0802 | 0.0802 | | `q6_k` 0.0183 | **0.1173** |
+| | `q4_k` 0.0733 | 0.0808 | | | |
+| **Granite 4.0-1b** | `q4_1` 0.0832 | 0.0832 | | `q6_k` 0.0191 | **0.4011** |
+| | `q4_k` 0.0761 | 0.0944 | | | |
+
+The 1b's `q4_k` moved only 0.076 → 0.094 and produced perplexity 1760: the
+error is not rounding noise, it is whole super-blocks with the wrong gain, on
+the class the splice found costs most. The vendor never sees any of this,
+because llama.cpp quantizes the unfolded checkpoint.
+
+The fix is in the fold, not the encoder, and it is exact. The final norm
+weight is an f32 vector the head reads through, so `1/(mu_e·s)` goes there —
+`w_final' = w_final/(mu_e·s)` when tied, `/s` when not — and `c` is 1 for
+every model: `wo` and `w_down` carry `mu_r` alone, the epsilon stops moving,
+and the `.pnf`'s residual stream is the checkpoint's own. Under the new
+constants every K-quant error matches the raw weights within 3%. Gated the
+way the original fold was: an f32 build reproduces the old fold's perplexity
+(18.7498 against 18.7489, +0.00%, t 1.33) and its logits match the HF
+checkpoint through the float64 reference to **1.9e-6**.
+
+Rebuilt with the fixed fold, both Granites at every rung — the 350m against
+its f32, the 1b against a new-fold `q8_0` because no f32 of it exists:
+
+| | `q4_k`+imatrix | `q6_k`+imatrix | `q8_0` | shipped before |
+|---|---|---|---|---|
+| Granite 4.0-350m | 244.3 MB, +3.91% | **291.6 MB, −0.08%, t −0.17** | 377.0 MB, +0.15% | `q8_0`, 377 MB |
+| Granite 4.0-1b | **1071.1 MB, +2.11%, t 2.09** | 1341.5 MB, +0.78% | 1736.6 MB | `q4_1` promoted, 1278 MB, +4.49% |
+
+Before the fix the 1b's `q4_k` was perplexity 1760 and the 350m's was +9.78%;
+even the shipping `q8_0` 350m had carried a little of it (its `d` sat at ~30
+subnormal steps, +0.33% then, +0.15% now). The 350m ships at `q6_k` and the
+1b at `q4_k`. And a
+steering vector taken from `transformers` hidden states now applies to a
+converted Granite as it is, where files converted before this carried a
+stream `1/(mu_e·s)` times HF's.
 
 ### Could narrower weights be faster? — reopened, and the old table was wrong
 
