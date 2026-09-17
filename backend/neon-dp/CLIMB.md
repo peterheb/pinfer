@@ -5329,3 +5329,165 @@ Prediction 3 holds: `pinfer logits --all` md5 identical at default, 2 and 3.
 
 Kept. The rows: Spark 7.7 → **8.2 tok/s**, Granite 4.0-350m 35.4 → **37.4**,
 Qwen 15.8 → **15.9** (medians of the four D runs; prefill unchanged).
+
+---
+
+# The K-quant converts: what an integer costs to make a float — 2026-09-17
+
+Board: **pi5-8gb** (192.168.86.91; its hostname prints `pi5-4gb`, it is the
+8 GB Rev 1.0 board). `performance`, `tests/membw` 13.84 / 13.31 / 13.00 /
+12.40 GB/s at 1-4 readers, gcc 12.2, so `PN_PANEL_ASM` is **not** compiled in
+here and every panel below is the intrinsic one. Two files:
+
+| file | recipe | MB/token | readers | today |
+|---|---|---|---|---|
+| `granite-4.0-1b.pnf` | `--type q4_k --lmhead q6_k` + imatrix | 1068.7 | 2 of 4 | 75.8 pp / 10.3 tg |
+| `granite-4.0-350m.pnf` | `--type q6_k` + imatrix | 289.2 | 3 of 4 (all-q6_k) | 328.7 pp / 37.4 tg |
+
+## The census the brief did not have: the q4_k file is 45% q6_k
+
+`pinfer info -v`, per layer: `wq`+`wk`+`wo`+`w_gate`+`w_up` = 14.75 MB of
+q4_k, `wv`+`w_down` = 7.74 MB of q6_k, and the tied `embedding`/lm_head is
+168.6 MB of **q6_k**. Over 40 layers that is 590.0 MB of q4_k against 478.2 MB
+of q6_k — **55/45**, not "the q4_k file". It is 45% q6_k, which is under the
+90% the reader-count policy wants, so it decodes on two readers, and
+**q6_k on two readers is the arithmetic-bound one**: 4.68 ns of issue per 32
+weights against a 3.94 ns two-reader budget (21% over), where q4_k is 2.78
+against 2.70 (3% over). So the biggest arithmetic-bound block in this file is
+the kernel the brief did not name.
+
+The ledger for a decode step of this file, `max(bytes/BW(R), issue/R)` per 32
+weights at R=2, using this board's 13.31 GB/s at two readers:
+
+| | n(32-weight units) | memory | issue/2 | wall | |
+|---|---|---|---|---|---|
+| q4_k | 32.8 M | 1.352 ns | 1.390 | **1.390** | arithmetic, by 3% |
+| q6_k | 18.2 M | 1.972 | 2.340 | **2.340** | arithmetic, by 19% |
+| | | | matmul | **88.2 ms** | floor 80.3 ms |
+
+**9% of this file's matmul is issue over the memory floor and 6.7 of the 7.9
+ms is q6_k's.** That is the size of the prize and where it sits.
+
+## `tests/isabench` on this board, and the one number that decides the shape
+
+    sdot v.16b   0.500 cyc   movi v.4s,#0  0.281   add/orr/sub v.4s  0.500
+    mla  v.4s    2.001       scvtf v.4s    2.001   fcvtl v.4s,.4h    2.001
+    8 sdot + 8 scvtf  1.000 cyc/ins      8 sdot + 8 add  0.500 cyc/ins
+    8 sdot + 8 mla    1.110               8 sdot + 8 ldrq 0.266
+
+Two things fall out. **Integer multiply is as expensive as a convert** — 2.0
+cycles, four times an ADD — so the obvious "fold the sub-block scale into the
+int32 sum and convert once" is a wash before it is written, and it is not
+attempted below. And **a convert costs four cheap ops**, which is what makes
+the bias trick worth trying again: an integer with a known bound becomes a
+float by ORing it into the mantissa of 2^23 and subtracting 2^23, which is
+one ORR and one FSUB — 1.0 cycle against 2.0, and **exact**, so the logits do
+not move and there is no perplexity gate to argue about.
+
+Counting `dot_q6k_i8` per super-block: 142 ALU of which **9 are converts**
+(4 SCVTF widening the sixteen int8 scales, 4 SCVTF on the four folded sums,
+1 FCVTL on `d`), plus 76 ALU of unpack of which **16 are the `-32` bias**.
+At 2 ops/cycle and 2 cycles a convert that is 66.5 + 18 = 84.5 cycles, and
+the probe's 4.68 ns is 11.2 cycles per 32 weights = 89.9 per super-block, so
+the count is good to 6%.
+
+## Hypotheses, written before the edit
+
+| | | |
+|---|---|---|
+| k1 | `dot_q6k_i8`'s four SCVTFs on the folded sums can be seeded away: `pn_fold4` sums four lanes, so a `vdupq_n_s32(1<<20)` seed instead of zero puts `1<<22` in the result for free, and ORR+FSUB then converts it exactly. **-4 cycles of 84.5** |
+| k2 | `q6k_scales`' four SCVTFs likewise: EOR 0x80 turns the int8 scale into a uint8, and the widened lanes go through ORR+FSUB. **-3.5 cycles** |
+| k3 | the `-32` of q6_k's value is 16 int8 SUBs per super-block per row; `sum((q-32)a) = sum(qa) - 32*sum(a)` moves it to the activation side, where a per-16 int sum computed once per matmul costs nothing. Four int32 ADDs replace sixteen int8 SUBs. **-6 cycles**. Decode only — in the panel the correction is per column and would cost more than it saves |
+| k4 | k1+k2 in `dot_q4k_i8` (4 UCVTF on the scales and mins, 2 SCVTF on the sums) is **-6 cycles of 53.4** and takes q4_k under its own budget |
+| k5 | `panel_gemm_q6k` pays its float epilogue twice per 32 weights because its unit is 16 weights. Factoring `xd` out of the pair — `(d_a*Sa + d_b*Sb)*xd` instead of `(d_a*xd)*Sa + (d_b*xd)*Sb` — drops one FMUL and one scalar load per 32 weights per column, 90 instructions to 82. NOT bit-exact; perplexity gated |
+| k6 | the int32 fold (`sa*sc_a + sb*sc_b` in the integer domain, one convert instead of two) | **refuted before writing** by `mla v.4s` at 2.001 cycles: two MLAs cost exactly what the convert they save costs, and the block gets longer |
+
+## What the board said, and the model above was wrong about converts
+
+`tests/gemvbench` is the instrument for all of this: one decode step's
+matmuls and nothing else, a pass a second, and on this file it reproduces to
+0.4%. Medians of three passes at two readers, granite-4.0-1b, 1068 MB:
+
+| build | ms | vs base | |
+|---|---|---|---|
+| base | **87.36** | | 12.23 GB/s |
+| k1+k2+k3 | 85.31 | -2.3% | the first binary, and the whole 2.3% is k3 |
+| k1+k3+k4, k2 out | 82.04 | | |
+| k3+k4, k1 and k2 out | **81.57** | | k1 and k2 are worth *nothing* |
+| **k3 + k4 + BIF** | **81.54** | **-6.7%** | 13.10 GB/s, memory floor 79.8 |
+
+and the attribution, same window, medians of three:
+
+| | ms | |
+|---|---|---|
+| base | 87.36 | |
+| BIF unpack alone | 83.86 | **-4.0%** |
+| k3 alone (+k4) | 84.69 | **-3.1%** |
+| both | 81.54 | -6.7%, so they are additive |
+
+**k1 and k2 are refuted, and the reason is the model at the top of this
+section.** It priced a convert at four issue slots. `8 sdot + 8 scvtf` at
+1.000 cyc/ins says something else: the eight SDOTs *hide completely* under
+the eight SCVTFs, so converts sit on their own port at one per two cycles and
+do not take general slots at all. A kernel is convert-bound only when
+`2 * converts > other_ops / 2`, and q6_k's decode super-block has nine
+converts against 133 other ops — 18 cycles of convert port against 66 of
+vector issue. They were already free. Trading them for ORR+FSUB *adds* to the
+side that is full, and the two changes cancelled to within the instrument.
+
+Which leaves **the count of ordinary vector ops as the only lever**, and the
+unpack is where they are: 76 of q6_k's 142.
+
+### k7, which is where the decode win actually came from
+
+Written after k1-k3 measured 2.3% and the reason was understood. **The AND
+that masks a shifted `qh` to its two bits and the ORR that joins it to the
+nibble are one bit-select against a constant 0x30.** gcc emits BIF, whose
+destination is the nibble register — dead after — so the mask register
+survives and nothing is copied. In the object file, `unpack_q6k_row`'s
+super-block goes from `24 and + 16 orr` to `16 bif + 8 and`: **sixteen of
+seventy-six instructions out**, and `dot_q6k_i8`'s unpack from 60 to 44.
+
+### The two kept, on the engine's own clock
+
+`pinfer bench`, ABBA x3, `--no-warm`, milliseconds, page cache dropped and
+the file read once first. 46.1 → 59.3 C, `throttled=0x0`, 2400000 on every
+reading, `membw` 13.85/13.30/13.00/12.41 to 13.84/13.24/12.88/12.48,
+`tests/kcheck` 0 failures on both files.
+
+| granite-4.0-1b | decode ms (6) | median | prefill ms (6) | median |
+|---|---|---|---|---|
+| base | 5950.3 6044.1 6074.6 6080.5 6088.8 6189.3 | **6077.6** | 6572.4 6583.2 6590.3 6615.9 6646.1 6649.9 | **6603.1** |
+| k3 + k7 + k4 | 5638.5 5656.5 5677.6 5715.4 5715.9 5823.3 | **5696.5** | 6590.5 6660.4 6667.2 6712.9 6715.2 6741.8 | **6663.8** |
+| by quad | -6.52 / -4.95 / -6.65% | **3/3** | +1.00 / +0.81 / +1.44% | 3/3 |
+
+**decode 10.53 → 11.23 tok/s (+6.7%), prefill 77.54 → 76.83 (-0.9%),
+score +4.70%.** Kept.
+
+Bit-exact, and checked rather than argued: `pinfer ... --temp 0 -n 48
+--draft 0` md5 identical on both files, which is 48 decode steps of the
+changed kernel. Both changes are integer identities — `sum((q-32)a) =
+sum(qa) - 32*sum(a)` and a bit-select for a mask-and-or — and `pn_cvt_bias`
+is exact for every integer it is handed.
+
+**The prefill -0.9% is real (3/3) and is not in any prefill code.** Every
+prefill path in this binary is the same or shorter: `pack_q6k_panel` gets the
+BIF unpack and measures -0.85% on the all-q6_k file, `pack_q4k_panel` gets
+`pn_cvt_bias` and measures -1.1% over six pairs. What changed around it is
+inlining: `q6k_act_bias` is a new call inside `pn_k_gemm_i8`, which LTO
+inlines into `mm_worker` along with both panel loops. Marking it `noinline`
+read 107.55 against 108.01 ms of the panel path where the base reads 107.77 —
+inside an instrument whose outliers reach 130 ms, so it is not a claim. The
+0.9% is recorded and not chased; at the objective's weights it costs 0.23%
+against the decode gain's 5.0%.
+
+## Hypotheses, settled
+
+| | | |
+|---|---|---|
+| k1 | seed the fold away and convert the sums with ORR+FSUB | **refuted** — 82.0 against 81.9 ms. The converts were never on the critical port |
+| k2 | the same for `q6k_scales`' four SCVTFs | **refuted** — same window, same nothing. Reverted |
+| k3 | the -32 moves to the activation side, once per matmul | **held** — 87.4 → 84.7 ms, **-3.1%**, and exactly |
+| k4 | `pn_cvt_bias` in the q4_k decode dot and the q4_k packer | **half held** — the packer is -1.1% of the panel path, 6/6 pairs; the decode dot is 82.1 against 82.0, 2/6 pairs, and was reverted |
+| k6 | the int32 fold | **refuted before writing**, `mla v.4s` at 2.001 cycles |
+| k7 | AND+ORR is one BIF against a constant mask | **held, and it is the whole win** — 87.4 → 83.9, **-4.0%**, additive with k3 |

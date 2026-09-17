@@ -359,6 +359,29 @@ static inline float32x4_t pn_ld4h(const uint16_t *p) {
     return vcvt_f32_f16(vld1_f16((const __fp16 *)p));
 }
 
+/* An integer whose magnitude is known small becomes a float without a
+ * convert: OR it into the mantissa of 2^23 and subtract the bias back off.
+ * tests/isabench on this core: SCVTF and UCVTF are 2.001 cycles where ORR and
+ * FSUB are 0.500 each. It is EXACT for any x with 0 <= x + bias < 2^23 -
+ * every such integer is representable - so nothing downstream moves a bit.
+ *
+ * It pays only where the convert port is the thing that is full, which on
+ * this board is one place in four. `pack_q4k_panel` runs four of these per
+ * row per super-block against a short block: 108.0 -> 106.8 ms of the panel
+ * path, 6/6 pairs. The same substitution in q6_k's decode dot (82.0 against
+ * 81.9) and in q4_k's (82.1 against 82.0, 2/6 pairs) measured nothing and was
+ * reverted in both - a decode row has 44 to 60 ALU ops of unpack standing
+ * between its converts, and they hide there.
+ *
+ * `k` is 2^23 plus whatever the caller folded into the lane: 2^23 for a plain
+ * 0..255, 2^23 + 2^22 for a sum the caller pre-offset by 2^22. Callers hoist
+ * it; gcc keeps both constants in registers across the loop. */
+#define PN_MANT_U 0x4B000000u            /* fp32 bits of 2^23 */
+static inline float32x4_t pn_cvt_bias(uint32x4_t v, float32x4_t k) {
+    return vsubq_f32(vreinterpretq_f32_u32(vorrq_u32(v, vdupq_n_u32(PN_MANT_U))),
+                     k);
+}
+
 /* dot of a plain int8 row (q8_0 weights, or an unpacked q4_1 row) against a
  * pre-quantised int8 activation. `wm` is the q4_1 per-block min, NULL for
  * q8_0; has_min is a compile-time constant at every call site so the branch
@@ -599,20 +622,34 @@ static float dot_q4k_i8(const void *row, uint32_t cols,
     uint8x16_t a2 = vld1q_u8(ql + 32), a3 = vld1q_u8(ql + 48);                 \
     uint8x16_t g0 = vld1q_u8(qh),      g1 = vld1q_u8(qh + 16)
 
-/* the eight 16-weight runs of one half, as signed int8 lanes in k order */
-#define PN_Q6K_RUNS(V)                                                         \
-    V[0] = PN_Q6K_V(vandq_u8(a0, m4),  vandq_u8(vshlq_n_u8(g0, 4), m30));      \
-    V[1] = PN_Q6K_V(vandq_u8(a1, m4),  vandq_u8(vshlq_n_u8(g1, 4), m30));      \
-    V[2] = PN_Q6K_V(vandq_u8(a2, m4),  vandq_u8(vshlq_n_u8(g0, 2), m30));      \
-    V[3] = PN_Q6K_V(vandq_u8(a3, m4),  vandq_u8(vshlq_n_u8(g1, 2), m30));      \
-    V[4] = PN_Q6K_V(vshrq_n_u8(a0, 4), vandq_u8(g0, m30));                     \
-    V[5] = PN_Q6K_V(vshrq_n_u8(a1, 4), vandq_u8(g1, m30));                     \
-    V[6] = PN_Q6K_V(vshrq_n_u8(a2, 4), vandq_u8(vshrq_n_u8(g0, 2), m30));      \
-    V[7] = PN_Q6K_V(vshrq_n_u8(a3, 4), vandq_u8(vshrq_n_u8(g1, 2), m30))
-#define PN_Q6K_V(qlex, hex)                                                    \
-    vsubq_s8(vreinterpretq_s8_u8(vorrq_u8((qlex), (hex))), bias)
+/* the eight 16-weight runs of one half, in k order. F is how a run's six bits
+ * become lanes: PN_Q6K_V carries the -32 into the weights, which is what the
+ * panel's unpack wants; PN_Q6K_RAW leaves the quants at 0..63 for the decode
+ * dot, which takes the bias off the activation side instead. */
+#define PN_Q6K_RUNS(V, F)                                                      \
+    V[0] = F(vshlq_n_u8(g0, 4), vandq_u8(a0, m4));                             \
+    V[1] = F(vshlq_n_u8(g1, 4), vandq_u8(a1, m4));                             \
+    V[2] = F(vshlq_n_u8(g0, 2), vandq_u8(a2, m4));                             \
+    V[3] = F(vshlq_n_u8(g1, 2), vandq_u8(a3, m4));                             \
+    V[4] = F(g0,                vshrq_n_u8(a0, 4));                            \
+    V[5] = F(g1,                vshrq_n_u8(a1, 4));                            \
+    V[6] = F(vshrq_n_u8(g0, 2), vshrq_n_u8(a2, 4));                            \
+    V[7] = F(vshrq_n_u8(g1, 2), vshrq_n_u8(a3, 4))
+/* One instruction does the AND that masked the shifted qh to its two bits and
+ * the OR that joined it to the nibble: a bit select against the 0x30 mask.
+ * gcc emits BIF, which writes into the nibble register - dead after - so the
+ * constant mask survives the loop and nothing is copied. In the object file
+ * `unpack_q6k_row`'s super-block goes from 24 AND + 16 ORR to 16 BIF + 8 AND,
+ * sixteen instructions of seventy-six out. One decode step's matmuls on
+ * granite-4.0-1b: 87.4 -> 83.9 ms, and -4.0% again on top of the bias move. */
+#define PN_Q6K_RAW(hx, ql) vreinterpretq_s8_u8(vbslq_u8(m30, (hx), (ql)))
+#define PN_Q6K_V(hx, ql)   vsubq_s8(PN_Q6K_RAW(hx, ql), bias)
 
-/* the sixteen int8 scales of a super-block, times d, as four float vectors */
+/* the sixteen int8 scales of a super-block, times d, as four float vectors.
+ * Its four SCVTFs look expensive at 2.0 cycles each and are not: they sit on
+ * their own port and hide under the unpack's ALU. Widening them with
+ * pn_cvt_bias instead measured 82.0 against 81.9 ms of one decode step's
+ * matmuls, which is nothing, so this stayed as it was. */
 static inline void q6k_scales(const unsigned char *blk, float d,
                               float32x4_t *sc) {
     int8x16_t s8 = vld1q_s8((const int8_t *)blk + 192);
@@ -627,12 +664,22 @@ static inline float q6k_d(const unsigned char *blk) {
     return pn_k_f16_to_f32((uint16_t)(blk[208] | (blk[209] << 8)));
 }
 
+/* The -32, moved to the side of the product that is O(cols) instead of
+ * O(rows*cols): sum((q-32)*a) = sum(q*a) - 32*sum(a), so one int32 per
+ * sixteen activations replaces sixteen int8 SUBs per super-block per row.
+ * Four int32 ADDs after pn_fold4 pay for all sixteen. Exact - both sides are
+ * integers and |sum| stays under 16*63*128 + 32*16*128 - so the logits do not
+ * move. One decode step's matmuls on granite-4.0-1b: 87.4 -> 84.7 ms. */
+static void q6k_act_bias(int32_t *b, const int8_t *xq, uint32_t cols) {
+    for (uint32_t u = 0; u < cols / 16; u++)
+        b[u] = -32 * (int32_t)vaddlvq_s8(vld1q_s8(xq + 16 * u));
+}
+
 /* q6_k, fused: unpack each run straight into its SDOT. Decode, one column. */
-static float dot_q6k_i8(const void *row, uint32_t cols,
+static float dot_q6k_i8(const void *row, uint32_t cols, const int32_t *ab,
                         const int8_t *xq, const float *xd) {
     const unsigned char *blk = (const unsigned char *)row;
     const uint8x16_t m4 = vdupq_n_u8(0x0F), m30 = vdupq_n_u8(0x30);
-    const int8x16_t bias = vdupq_n_s8(32);
     float32x4_t accv = vdupq_n_f32(0);
     for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++) {
         float32x4_t sc[4];
@@ -640,7 +687,7 @@ static float dot_q6k_i8(const void *row, uint32_t cols,
         for (int h = 0; h < 2; h++) {
             const int8_t *ap = xq + 128 * h;
             int8x16_t V[8];
-            { PN_Q6K_LOAD(h); PN_Q6K_RUNS(V); }
+            { PN_Q6K_LOAD(h); PN_Q6K_RUNS(V, PN_Q6K_RAW); }
             int32x4_t r0 = vdotq_s32(vdupq_n_s32(0), V[0], vld1q_s8(ap));
             int32x4_t r1 = vdotq_s32(vdupq_n_s32(0), V[1], vld1q_s8(ap + 16));
             int32x4_t r2 = vdotq_s32(vdupq_n_s32(0), V[2], vld1q_s8(ap + 32));
@@ -649,13 +696,17 @@ static float dot_q6k_i8(const void *row, uint32_t cols,
             int32x4_t r5 = vdotq_s32(vdupq_n_s32(0), V[5], vld1q_s8(ap + 80));
             int32x4_t r6 = vdotq_s32(vdupq_n_s32(0), V[6], vld1q_s8(ap + 96));
             int32x4_t r7 = vdotq_s32(vdupq_n_s32(0), V[7], vld1q_s8(ap + 112));
+            int32x4_t t0 = vaddq_s32(pn_fold4(r0, r1, r2, r3),
+                                     vld1q_s32(ab + 8 * h));
+            int32x4_t t1 = vaddq_s32(pn_fold4(r4, r5, r6, r7),
+                                     vld1q_s32(ab + 8 * h + 4));
             float32x4_t xv = vld1q_f32(xd + 4 * h);
             accv = vfmaq_f32(accv, vmulq_f32(sc[2 * h], vzip1q_f32(xv, xv)),
-                             vcvtq_f32_s32(pn_fold4(r0, r1, r2, r3)));
+                             vcvtq_f32_s32(t0));
             accv = vfmaq_f32(accv, vmulq_f32(sc[2 * h + 1], vzip2q_f32(xv, xv)),
-                             vcvtq_f32_s32(pn_fold4(r4, r5, r6, r7)));
+                             vcvtq_f32_s32(t1));
         }
-        blk += PN_Q6K_BB; xq += PN_QK_K; xd += 8;
+        blk += PN_Q6K_BB; xq += PN_QK_K; xd += 8; ab += 16;
     }
     return vaddvq_f32(accv);
 }
@@ -682,7 +733,7 @@ static void unpack_q6k_row(int8_t *dst, float *sc, const void *row,
         for (int i = 0; i < 4; i++) vst1q_f32(sc + sb * 16 + 4 * i, sv[i]);
         for (int h = 0; h < 2; h++) {
             int8x16_t V[8];
-            { PN_Q6K_LOAD(h); PN_Q6K_RUNS(V); }
+            { PN_Q6K_LOAD(h); PN_Q6K_RUNS(V, PN_Q6K_V); }
             int8_t *o = dst + (size_t)sb * PN_QK_K + 128 * h;
             for (int i = 0; i < 8; i++) vst1q_s8(o + 16 * i, V[i]);
         }
@@ -1033,7 +1084,10 @@ static void pack_q4k_panel(int8_t *pq, float *pd, float *pm,
     for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++) {
         /* the four rows' sixteen 6-bit fields, once per super-block rather
          * than once per sub-block: d*sc and dmin*m straight to fp32, the same
-         * trade pack_q4_panel makes for its FCVTLs */
+         * trade pack_q4_panel makes for its FCVTLs. The four widenings go
+         * through pn_cvt_bias rather than UCVTF, which is the one place in
+         * either K-quant where that trade paid: one decode step's q4_k
+         * matmuls through the panel at T=64, 108.0 -> 106.8 ms, 6/6 pairs. */
         for (uint32_t r = 0; r < PN_PR; r++) {
             const unsigned char *blk = (const unsigned char *)base
                                      + (size_t)r * row_bytes
@@ -1043,14 +1097,15 @@ static void pack_q4k_panel(int8_t *pq, float *pd, float *pm,
             uint8x16_t t = q4k_scales(hdr);
             uint16x8_t s16 = vmovl_u8(vget_low_u8(t));
             uint16x8_t m16 = vmovl_u8(vget_high_u8(t));
+            const float32x4_t ku = vdupq_n_f32(8388608.0f);   /* 2^23 */
             vst1q_f32(sc[r], vmulq_laneq_f32(
-                vcvtq_f32_u32(vmovl_u16(vget_low_u16(s16))), dd, 0));
+                pn_cvt_bias(vmovl_u16(vget_low_u16(s16)), ku), dd, 0));
             vst1q_f32(sc[r] + 4, vmulq_laneq_f32(
-                vcvtq_f32_u32(vmovl_u16(vget_high_u16(s16))), dd, 0));
+                pn_cvt_bias(vmovl_u16(vget_high_u16(s16)), ku), dd, 0));
             vst1q_f32(mn[r], vmulq_laneq_f32(
-                vcvtq_f32_u32(vmovl_u16(vget_low_u16(m16))), dd, 1));
+                pn_cvt_bias(vmovl_u16(vget_low_u16(m16)), ku), dd, 1));
             vst1q_f32(mn[r] + 4, vmulq_laneq_f32(
-                vcvtq_f32_u32(vmovl_u16(vget_high_u16(m16))), dd, 1));
+                pn_cvt_bias(vmovl_u16(vget_high_u16(m16)), ku), dd, 1));
         }
         for (int sblk = 0; sblk < 8; sblk++) {
             uint32_t b = sb * 8 + (uint32_t)sblk;
@@ -1453,8 +1508,10 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
      * unpack_q6k_row for why the panel is left alone. */
     if (q6) {
         if (a->T == 1) {
+            int32_t *ab = (int32_t *)scratch;    /* cols/16 words of the block */
+            q6k_act_bias(ab, a->q, cols);
             for (uint32_t r = r0; r < r1; r++)
-                out[r] = dot_q6k_i8(wd + (size_t)r * row_bytes, cols,
+                out[r] = dot_q6k_i8(wd + (size_t)r * row_bytes, cols, ab,
                                     a->q, a->d);
             return;
         }
