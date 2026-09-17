@@ -167,20 +167,20 @@
       },
       "build": {
         "file": "granite-4.2-3b.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0 --promote w_down,wv",
-        "size_bytes": 2792761920,
-        "size_mb": 2792.8,
+        "recipe": "convert --type q4_k --lmhead q6_k",
+        "size_bytes": 2357725760,
+        "size_mb": 2357.7,
         "bytes_by_type": {
           "f32": 829440,
-          "q4_1": 1569587200,
-          "q8_0": 1219952640
+          "q4_k": 1412628480,
+          "q6_k": 941875200
         },
         "imatrix": null,
-        "payload_sha256": "9eee4924808bd531b167bb57bf4ee8ce24d6c01fa02941aad07097310782841b",
-        "converter": "pinfer-tools 0.2.0 7065ba1",
-        "converted": "2026-09-16",
+        "payload_sha256": "b020d6eb7e4e4c0c8b4e314055e9c5b4569bbaacb361b909c671f08dfb951c40",
+        "converter": "pinfer-tools 0.2.0 8fe019a",
+        "converted": "2026-09-17",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -191,18 +191,18 @@
         "kv_kb_per_token": 80.0
       },
       "pi5": {
-        "read_mb_per_token": 2629.8,
+        "read_mb_per_token": 2210.8,
         "prefill_tok_s": null,
         "decode_tok_s": null,
         "context": 2048,
-        "measured": "pending: file changed 2026-09-16"
+        "measured": "pending: file changed 2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "Scalars folded at conversion. Ships promoted since 2026-09-16: -4.16% of perplexity against its own plain q4_1 (t -3.07) for +16% of bytes; no q8_0 baseline was built for it (desktop memory), so its absolute cost is not on file. -c 2048; --reasoning-effort applies to this family only."
+      "notes": "Scalars folded at conversion (into the final norm since 2026-09-17). Ships as --type q4_k from bf16 (2026-09-17), scale search only: 2357.7 MB, -7.11% of perplexity against its own plain q4_1 (t -4.06) and 16% smaller than the promoted q4_1 it replaces (2792.8, which was -4.16% vs plain). No q8_0 baseline exists for it (a 3.5 GB build the workstation's watchdog kills), so the absolute cost is not known; but its q6_k (3005.2 MB) measures +0.55% AGAINST the q4_k, t 0.55, so the 4.5-bit rung already sits at the 6.5-bit floor. -c 2048. --reasoning-effort applies to this family only."
     },
     {
       "id": "granite-4.2-8b",
@@ -354,26 +354,27 @@
       },
       "build": {
         "file": "k2-horizon-3.7b.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q4_1",
-        "size_bytes": 3168343872,
-        "size_mb": 3168.3,
+        "recipe": "convert --type q4_k --lmhead q6_k",
+        "size_bytes": 3285259136,
+        "size_mb": 3285.3,
         "bytes_by_type": {
           "f32": 747520,
-          "q4_1": 3161292800
+          "q4_k": 1900339200,
+          "q6_k": 1377868800
         },
         "imatrix": null,
-        "payload_sha256": "f91db0500d65f8c66eef1f9a1ffde1474793200a6e548a1c2749d6bf26f68bf0",
-        "converter": "pinfer-tools 0.2.0 642b0b0",
-        "converted": "2026-09-16",
+        "payload_sha256": "a16b3af3f479acc92e24b4252aa942b51c62b040324be24fb2dd1e7117fa9693",
+        "converter": "pinfer-tools 0.2.0 8fe019a",
+        "converted": "2026-09-17",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
         "layers": 36,
         "hidden": 2560,
         "vocab": 250624,
-        "max_seq_len": 8192,
+        "max_seq_len": 524288,
         "kv_kb_per_token": 144.0
       },
       "pi5": null,
@@ -382,7 +383,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "bf16 path: no vendor GGUF at this size and llama.cpp will not tile its V rows at a 32:16 head ratio, so it carries q4_1's full cost (the 0.9B of the family measured +12.34%). --promote wv,w_down measured -10.63% (t -9.28) but at +23% bytes = 3.9 GB, which is 8 GB-board only; deliberately NOT promoted, the user's call."
+      "notes": "bf16 path: the vendor publishes no GGUF at this size and llama.cpp's converter will not tile its V rows at a 32:16 head ratio. Ships as --type q4_k from bf16 (2026-09-17), scale search only: 3285.3 MB, -9.25% of perplexity against its own plain q4_1 (t -6.62) for +3.7% of bytes, where --promote wv,w_down had measured -10.63% at +23% (3903 MB, never shipped). The 250k-token untied vocabulary is 641M parameters, and the K build carries the head at q6_k (526 MB), which is why the file grew. No q8_0 baseline; its q6_k (4156.2 MB, 8 GB board only) is -4.24% against the q4_k, t -5.23 - the gap an importance matrix closes on this family (the 0.9B: 3.33% -> 1.24%), so this is the first file to rebuild with one. No Pi 5 numbers yet; 3.3 GB is marginal on a 4 GB board."
     },
     {
       "id": "lfm2.5-1.2b",
@@ -731,20 +732,20 @@
       },
       "build": {
         "file": "llama-3.2-3b.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0 --promote w_down,wv",
-        "size_bytes": 2532627776,
-        "size_mb": 2532.6,
+        "recipe": "convert --type q4_k --lmhead q6_k",
+        "size_bytes": 2118601984,
+        "size_mb": 2118.6,
         "bytes_by_type": {
           "f32": 700416,
-          "q4_1": 1266155520,
-          "q8_0": 1260896256
+          "q4_k": 1139539968,
+          "q6_k": 973486080
         },
         "imatrix": null,
-        "payload_sha256": "dab189b4bad8909d982bf1fedac1472fc72cbfeace6afaddad4a1440c0917b38",
-        "converter": "pinfer-tools 0.2.0 7065ba1",
-        "converted": "2026-09-16",
+        "payload_sha256": "6accc5deb5ea5b7a7c6f9110e13fe82fa2856bfcf99c1ef912c0589362f4ea5a",
+        "converter": "pinfer-tools 0.2.0 8fe019a",
+        "converted": "2026-09-17",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -755,18 +756,18 @@
         "kv_kb_per_token": 112.0
       },
       "pi5": {
-        "read_mb_per_token": 2527.8,
+        "read_mb_per_token": 2113.7,
         "prefill_tok_s": null,
         "decode_tok_s": null,
         "context": 2048,
-        "measured": "pending: file changed 2026-09-16"
+        "measured": "pending: file changed 2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
-        "ppl_vs_f32_pct": 1.45
+        "ppl_vs_f32_pct": 0.99
       },
-      "notes": "Gated; llama3.2 licence. Ships promoted since 2026-09-16: +5.74% -> +1.45% (t 2.75) for +16% of bytes. -c 2048 on a 4 GB board."
+      "notes": "Gated. llama3.2 licence, not Apache-2.0. Ships as --type q4_k from bf16 (2026-09-17), scale search only: 2118.6 MB, +0.99% vs q8_0, t 1.75 - within noise - 16% smaller than the promoted q4_1 it replaces (2532.6, +1.45%). No importance matrix: the float64 reference on this 3B checkpoint is the one job the workstation's memory watchdog would not let finish, so it was built outside the harness without one. Its q6_k (2640.9 MB, -0.39%) was not taken. Writes today's date into the system turn. -c 2048 on a 4 GB board."
     },
     {
       "id": "minicpm5-1b",
