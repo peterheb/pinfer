@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Score a jsonl file against a running pinfer server.
 
-    ./pinfer serve models/smollm2-360m.pnf -p 8800
-    python3 check.py --file wild.jsonl --lora intent-smollm2-360m.pna
+    ./pinfer serve models/lfm2.5-350m.pnf -p 8800 \
+        --lora examples/intent/intent-lfm2.5-350m.pna
+    python3 check.py --file wild.jsonl
 
 Every request is temperature 0 and JSON mode, so the answer is always a JSON
 value and the run is repeatable. A row counts only if its canonical form is

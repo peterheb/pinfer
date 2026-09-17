@@ -2,3 +2,4 @@ adapter/
 train.jsonl
 val.jsonl
 !intent-smollm2-360m.pna
+!intent-lfm2.5-350m.pna

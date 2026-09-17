@@ -107,8 +107,8 @@ one file each: the publisher's own quantized GGUF repacked where there is one
 
 | model | file | read/token | prefill | decode |
 |---|---|---|---|---|
-| MiniCPM5-1B, official Q4_K_M repacked | 806 MB | 677.3 MB | 133.0 tok/s | **17.2 tok/s** |
-| MiniCPM5-2B, official Q4_K_M repacked | 1814 MB | 1643.8 MB | 48.6 tok/s | 6.7 tok/s |
+| MiniCPM5-1B, official Q4_K_M at `--type q6_k` † | 686 MB | 570.1 MB | 157.7 tok/s | **19.9 tok/s** |
+| MiniCPM5-2B, official Q4_K_M at `--type q6_k` † | 1559 MB | 1405.8 MB | 57.3 tok/s | 8.2 tok/s |
 | SmolLM2-135M, q4_1 from bf16 | 99 MB | 98.3 MB | 561.8 tok/s | **87.1 tok/s** |
 | SmolLM2-360M, q4_1 from bf16 | 250 MB | 249.2 MB | 237.5 tok/s | 37.9 tok/s |
 | SmolLM2-1.7B, q4_1 from bf16, `-c 2048` | 1115 MB | 1114.0 MB | 56.2 tok/s | 9.5 tok/s |
@@ -128,15 +128,44 @@ one file each: the publisher's own quantized GGUF repacked where there is one
 | Qwen3.5-2B, q4_1 from bf16 | 1411 MB | 1403.9 MB (+37.8 state) | 68.7 tok/s | 7.9 tok/s |
 | Qwen3.5-4B, q4_1 from bf16, `-c 2048` | 2929 MB | 2922.5 MB (+100.6 state) | 27.0 tok/s | 3.8 tok/s |
 
-The sizes that are not in the table are not in the table because they do not
-fit: Granite 4.2-8b (5.68 GB) and Qwen3.5-9B (5.44 GB) convert and run on the
-desktop and sit on the board's disk, and would need the 8 GB Pi 5, which was
-not measured. Llama 3.2 needs a HuggingFace account with access to the gated
-checkpoints; everything else is a plain download.
+† **the two rows marked † were re-measured on 2026-09-16** against the build
+that is here, three alternating pairs, and the files they name are `--type
+q6_k` repacks of the same GGUFs rather than the `q4_1` ones that shipped
+before. Every other row is the 2026-09-15 batch and **reads low**: it predates
+the row-hole fix and a run of kept kernel changes, and the same MiniCPM5-1B
+file that row said 133.0 tok/s for benches 164.8 on today's build. Rows are
+comparable down a column within a batch, not across the two.
 
-677.3 MB at the 13.04 GB/s the decode kernel sustains in isolation is 51.9 ms
-against a measured 58.1 ms per token, so **F = 6.2 ms** goes on attention,
-norms and pool barriers, which no weight format touches. The kernel is at
+The sizes that are not in the table are not in the table because they do not
+fit a 4 GB board. Llama 3.2 needs a HuggingFace account with access to the
+gated checkpoints; everything else is a plain download.
+
+**The two that need 8 GB now have their own numbers.** Same engine, an 8 GB
+Pi 5 in a metal case on bootloader 2025-05-08, `performance`, `-c 2048`,
+three runs each — the first of each is a cold page cache off the SD card and
+is given separately because it is the card and not the model:
+
+| model | file | read/token | prefill | decode | peak RSS |
+|---|---|---|---|---|---|
+| Granite 4.2-8b, q4_1 from bf16 | 5678 MB | 5418.8 MB | 16.2 tok/s (12.0 cold) | **2.3 tok/s** | 5.94 GB |
+| Qwen3.5-9B, q4_1 from bf16 | 5436 MB | 5430.2 MB | 17.7 tok/s (10.3 cold) | **2.2 tok/s** | 5.58 GB |
+
+Nothing surprising happens at this size, which is the result. `tests/membw`
+on that board reads 13.83/13.40/12.99/12.34 GB/s at one to four readers, and
+Granite's 5418.8 MB in 442.1 ms is **12.26 GB/s, 91.5% of the two-reader
+figure decode actually uses** — a *higher* fraction than MiniCPM5-1B's 86% on
+the 4 GB board, because F is a fixed cost per layer and a 5.4 GB file
+amortises it over eight times the bytes. The 9.8 GB of zram swap is touched
+for 65 MB and then left alone. Peak RSS is the whole file plus the cache, so 8 GB is
+the requirement and not a recommendation. Prompt-lookup still pays: 4.7 tok/s
+on Granite and 3.1 on Qwen against 2.2–2.3 straight, on repeating text.
+Qwen prefilling *faster* than a slightly larger Granite is its eighteen
+gated-DeltaNet layers, which do not attend.
+
+That arithmetic is easiest to see on the file that row used to name, the
+`q4_1` repack: 677.3 MB at the 13.04 GB/s the decode kernel sustains in
+isolation is 51.9 ms against a measured 58.1 ms per token, so **F = 6.2 ms**
+goes on attention, norms and pool barriers, which no weight format touches. The kernel is at
 **98.6%** of the board (13.04 of 13.22 GB/s, `backend/neon-dp/CLIMB.md`):
 nothing is left in it but bytes per weight. The rest of the table is that
 same line: decode is bytes per token over 13 GB/s, plus a fixed cost per layer
@@ -596,6 +625,29 @@ Q4_0 is `d·(q−8)` and q4_1 is `q·D + M`, so `D = d`, `M = −8d`, and the re
 is exact rather than close. `models/lfm2.5-350m.pnf` is the authors' QAD
 weights, bit for bit, in this engine's row layout.
 
+**And QAD is not a quantization of the published model — it is a different
+model, and choosing the wrong publisher file costs more than any format
+does.** LiquidAI's repos carry a Q4_K_M beside the QAD-Q4_0, and it is 8–10%
+smaller once `--type q6_k` keeps it whole, so it was built at both sizes and
+measured. Paired nll over 2048 positions, QAD against Q4_K_M → q6_k:
+
+| | file | ppl | vs QAD | t |
+|---|---|---|---|---|
+| LFM2.5-350M QAD-Q4_0 → q4_1 | 253 MB | **45.03** | — | — |
+| LFM2.5-350M Q4_K_M → q6_k | 228 MB | 172.53 | **+283.18%** | 24.47 |
+| LFM2.5-350M **Q8_0**, the vendor's own | 378 MB | 57.88 | +28.56% | 10.74 |
+| LFM2.5-1.2B QAD-Q4_0 → q4_1 | 792 MB | **23.91** | — | — |
+| LFM2.5-1.2B Q4_K_M → q6_k | 730 MB | 24.77 | +3.60% | 2.60 |
+
+Both were rejected; the QAD repacks still ship. The row that explains the
+other two is the third: **the vendor's own eight-bit file is 28.56% worse than
+its four-bit one**, which cannot be a quantization effect, so QAD-350M is a
+distilled model in its own right and there is no f32 ancestor to put a ladder
+against. The 1.2B's +3.60% is the ordinary shape of this trade — real,
+modest, not worth 7.8% of file. The 350M's +283% is what happens when a
+generic K-quant is applied to a model whose vendor went to the trouble of
+distilling one. `models/experiments/` keeps both rejected builds.
+
 **`--type q4_k` keeps the super-block instead, and that is about bytes.** Q4_K
 carries eight 6-bit scales and eight 6-bit mins per 256 weights; unpacking
 them into q4_1's fp16 pairs costs nothing in quality — paired nll over 2048
@@ -634,7 +686,7 @@ decodefit --1b` still prints that fit and both counterexamples:
 
 | | bits/weight | MB read/token | predicted | measured | |
 |---|---|---|---|---|---|
-| Q4_K→q4_1, Q6_K→q8_0 (what ships) | — | 677.3 | 17.3 | 17.3 | |
+| Q4_K→q4_1, Q6_K→q8_0 (what shipped until 2026-09-16) | — | 677.3 | 17.3 | 17.3 | |
 | Q4_K kept at its own 4.5 bits | 4.5 | 640.4 | 18.1 | **14.6** | −15.6% |
 | Q6_K kept at its own 6.5625 bits | 6.5625 | 607.7 | 18.9 | **14.8** | −14.5% |
 
@@ -721,10 +773,13 @@ ledger is not the sum of two measurements, and the ~3% still on the floor
 needs `pn_k_gemv_threads` to become per-weight-type. That is measured and not
 done. `backend/neon-dp/CLIMB.md` has all of it.
 
-The lever that does work is the output projection: 213.1 MB of MiniCPM5-1B's
-677.3, **31% of a decode step**, and unlike the embedding beside it every row is
-read every token. `--lmhead q4_1` buys speed and pays in perplexity; the
-default `--lmhead q8_0` is what the authors chose. `pinfer-tools bytebudget`
+The lever that does work is the output projection: on the file that ships
+today it is 164.5 MB of MiniCPM5-1B's 570.1, **29% of a decode step**, and
+unlike the embedding beside it every row is read every token. That is already
+the cheapest it gets from this GGUF — `--type q6_k` is what took it there,
+from 213.1 MB of 677.3 at q8_0 — and going below it means `--lmhead q4_1`,
+which buys speed and pays in perplexity where the authors' own choice does
+not. `pinfer-tools bytebudget`
 prints the ledger, and a claim about that trade needs `ppl --dump-nll` and
 `nllcmp`, not an eyeball.
 

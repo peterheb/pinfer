@@ -1,0 +1,1517 @@
+{
+  "schema": "pinfer.models/1",
+  "generated": "2026-09-16",
+  "about": "Every model pinfer converts, one entry each. Hand-maintainable: the .pnf header supplies source/build/geometry, the rest is curated.",
+  "fields": {
+    "release_date": "The vendor repo's HuggingFace createdAt, date part, UTC. A proxy for the announcement, not the announcement: repos are sometimes created days early.",
+    "source.kind": "official GGUF = the vendor's own quantized file; third-party GGUF = someone else's repack; bf16 checkpoint = safetensors, quantized by our converter.",
+    "build.weight_type": "The .pnf header's type. q4_1 files may still hold q8_0 tensors; bytes_by_type is the honest breakdown.",
+    "pi5": "syl-demo, 4 GB Pi 5, 5 A supply, performance governor, lightdm stopped. `measured` says which batch: 2026-09-15 rows are README's table, taken BEFORE the row-hole fix (+5.5% decode on rows wider than ~1900 B) and stale low; 2026-09-16 rows are medians of three alternating pairs on the current build. null = does not fit 4 GB.",
+    "pi5_8gb": "the 8 GB Pi 5 at 192.168.86.91, metal case, EEPROM 2025-05-08, performance governor, -c 2048. Present only on the files that do not fit 4 GB.",
+    "quality.reference_max_logit_diff": "Max absolute logit difference, engine vs the float64 numpy reference on the same .pnf. null = not run for this model.",
+    "quality.ppl_vs_f32_pct": "Perplexity cost of this quantization against an f32 build of the same weights. null = never measured for this model."
+  },
+  "models": [
+    {
+      "id": "granite-4.0-1b",
+      "name": "granite-4.0-1b",
+      "family": "Granite 4",
+      "vendor": "IBM",
+      "parameters": "1.6B",
+      "arch": "llama",
+      "release_date": "2025-10-07",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "ibm-granite/granite-4.0-1b",
+        "vendor_repo": "ibm-granite/granite-4.0-1b",
+        "file": "model.safetensors",
+        "revision": "6a7381ba1f54d684ff508d991aeb7dc580157103",
+        "sha256": "cc2def9a94efd3a18b21080b053fa64a3f0c329eef357233f0392940179058f4",
+        "url": "https://huggingface.co/ibm-granite/granite-4.0-1b/blob/6a7381ba1f54d684ff508d991aeb7dc580157103/model.safetensors",
+        "card": "https://huggingface.co/ibm-granite/granite-4.0-1b",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "IBM"
+      },
+      "build": {
+        "file": "granite-4.0-1b.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_1 --lmhead q8_0",
+        "size_bytes": 1112711424,
+        "size_mb": 1112.7,
+        "bytes_by_type": {
+          "f32": 663552,
+          "q4_1": 891289600,
+          "q8_0": 218365952
+        },
+        "payload_sha256": "7e69d363eb2a247622ad6949021c814e2e8bc660f45b13b8774dcdd91458dc93",
+        "converter": "pinfer-tools 0.2.0 5cfa283",
+        "converted": "2026-09-15",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 40,
+        "hidden": 2048,
+        "vocab": 100352,
+        "max_seq_len": 131072,
+        "kv_kb_per_token": 80.0
+      },
+      "pi5": {
+        "read_mb_per_token": 1110.3,
+        "prefill_tok_s": 65.6,
+        "decode_tok_s": 9.6,
+        "context": 4096,
+        "measured": "2026-09-15"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "Scalars folded at conversion (4.8e-6 against the unfolded reference)."
+    },
+    {
+      "id": "granite-4.0-350m",
+      "name": "granite-4.0-350m",
+      "family": "Granite 4",
+      "vendor": "IBM",
+      "parameters": "352M",
+      "arch": "llama",
+      "release_date": "2025-10-07",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "ibm-granite/granite-4.0-350m",
+        "vendor_repo": "ibm-granite/granite-4.0-350m",
+        "file": "model.safetensors",
+        "revision": "bd8a1497065c0d6ba1ef19af6b0d2b14bacf71c2",
+        "sha256": "21bc1ccaf0eb6a8a503addd93cb7422df71129de0a641a5525e4a665813b6dfc",
+        "url": "https://huggingface.co/ibm-granite/granite-4.0-350m/blob/bd8a1497065c0d6ba1ef19af6b0d2b14bacf71c2/model.safetensors",
+        "card": "https://huggingface.co/ibm-granite/granite-4.0-350m",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "IBM"
+      },
+      "build": {
+        "file": "granite-4.0-350m.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_1 --lmhead q8_0",
+        "size_bytes": 267771520,
+        "size_mb": 267.8,
+        "bytes_by_type": {
+          "f32": 233472,
+          "q4_1": 155975680,
+          "q8_0": 109182976
+        },
+        "payload_sha256": "82f9efcaf50aacb738d56b2e775de5c46498e335ef8234497d242d2ff145051f",
+        "converter": "pinfer-tools 0.2.0 5cfa283",
+        "converted": "2026-09-15",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 28,
+        "hidden": 1024,
+        "vocab": 100352,
+        "max_seq_len": 32768,
+        "kv_kb_per_token": 28.0
+      },
+      "pi5": {
+        "read_mb_per_token": 265.4,
+        "prefill_tok_s": 286.2,
+        "decode_tok_s": 39.3,
+        "context": 4096,
+        "measured": "2026-09-15"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "Granite 4's four scalar multipliers fold into the weights at conversion, exact to 4.8e-6 against the unfolded reference."
+    },
+    {
+      "id": "granite-4.2-3b",
+      "name": "granite-4.2-3b",
+      "family": "Granite 4",
+      "vendor": "IBM",
+      "parameters": "3.7B",
+      "arch": "llama",
+      "release_date": "2026-08-07",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "ibm-granite/granite-4.2-3b",
+        "vendor_repo": "ibm-granite/granite-4.2-3b",
+        "file": "model-*-of-00002.safetensors",
+        "revision": "e459acceac81e5fe67c07d9cfc72329a332e7eb1",
+        "sha256": "db39eb2776b5404dbfd0696cf7fe5ec671f0dad0e0918c62c5aea9e2eb5825d7,8fba6ea17551d5d129eac519dbd70237139221c7fd0b89623ef54d9711062505",
+        "url": "https://huggingface.co/ibm-granite/granite-4.2-3b",
+        "card": "https://huggingface.co/ibm-granite/granite-4.2-3b",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "IBM"
+      },
+      "build": {
+        "file": "granite-4.2-3b.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_1 --lmhead q8_0",
+        "size_bytes": 2402822592,
+        "size_mb": 2402.8,
+        "bytes_by_type": {
+          "f32": 829440,
+          "q4_1": 2126643200,
+          "q8_0": 272957440
+        },
+        "payload_sha256": "11b98bac23acef1f71e1816150c9d97034271be5b92fef53a43b7a54559d63c1",
+        "converter": "pinfer-tools 0.2.0 5cfa283",
+        "converted": "2026-09-15",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 40,
+        "hidden": 2560,
+        "vocab": 100352,
+        "max_seq_len": 131072,
+        "kv_kb_per_token": 80.0
+      },
+      "pi5": {
+        "read_mb_per_token": 2239.9,
+        "prefill_tok_s": 23.6,
+        "decode_tok_s": 4.8,
+        "context": 2048,
+        "measured": "2026-09-15"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "Scalars folded at conversion. -c 2048. --reasoning-effort applies to this family only."
+    },
+    {
+      "id": "granite-4.2-8b",
+      "name": "granite-4.2-8b",
+      "family": "Granite 4",
+      "vendor": "IBM",
+      "parameters": "8.8B",
+      "arch": "llama",
+      "release_date": "2026-08-07",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "ibm-granite/granite-4.2-8b",
+        "vendor_repo": "ibm-granite/granite-4.2-8b",
+        "file": "model-*-of-00004.safetensors",
+        "revision": "f8de16cdcdbc6c779ca517604e050d82cc119e44",
+        "sha256": "baed4f3128d1f2e3792ad896ac5621124929bb4f658722f132e614108751e96c,69e7a59b810f4c029339b7a208b4dac0c1eee6b88a66e830e74882cbd191803c,c2c52fd2baa6ec5003d3ac9842bfd782c0a5a80fc9a1b406a007cae6af008a89,0dfcc074193c1cb81270fd6e99cace27d4b0461e8739691c2a347b657c030ffc",
+        "url": "https://huggingface.co/ibm-granite/granite-4.2-8b",
+        "card": "https://huggingface.co/ibm-granite/granite-4.2-8b",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "IBM"
+      },
+      "build": {
+        "file": "granite-4.2-8b.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_1 --lmhead q8_0",
+        "size_bytes": 5678088768,
+        "size_mb": 5678.1,
+        "bytes_by_type": {
+          "f32": 1327104,
+          "q4_1": 5237637120,
+          "q8_0": 436731904
+        },
+        "payload_sha256": "71ca3ea60c29f138360e13a85c3de8c41dc2a16be138f442108fefd29475a7bd",
+        "converter": "pinfer-tools 0.2.0 5cfa283",
+        "converted": "2026-09-15",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 40,
+        "hidden": 4096,
+        "vocab": 100352,
+        "max_seq_len": 131072,
+        "kv_kb_per_token": 160.0
+      },
+      "pi5": null,
+      "pi5_8gb": {
+        "read_mb_per_token": 5418.8,
+        "prefill_tok_s": 16.2,
+        "decode_tok_s": 2.3,
+        "context": 2048,
+        "peak_rss_kb": 5942416,
+        "measured": "2026-09-16"
+      },
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "Does not fit a 4 GB Pi 5 (5.68 GB). Desktop only; no board numbers."
+    },
+    {
+      "id": "k2-horizon-0.9b",
+      "name": "K2-Horizon 0.9B",
+      "family": "K2-Horizon",
+      "vendor": "MBZUAI IFM",
+      "parameters": "1.1B",
+      "arch": "llama",
+      "release_date": "2026-09-01",
+      "status": "shipping",
+      "source": {
+        "kind": "third-party GGUF",
+        "repo": "NANI-Nithin/K2-Horizon-0.9B-GGUF",
+        "vendor_repo": "IFM/K2-Horizon-0.9B",
+        "file": "K2-Horizon-0.9B-Q4_K_M.gguf",
+        "revision": "d0655fdf8065e5f5d80e1d9e30189dee5efef771",
+        "sha256": "08c4baf06554edee1846d0490ace73d73e70f6cb02c02143c8283a98a1ea43ea",
+        "url": "https://huggingface.co/NANI-Nithin/K2-Horizon-0.9B-GGUF/blob/d0655fdf8065e5f5d80e1d9e30189dee5efef771/K2-Horizon-0.9B-Q4_K_M.gguf",
+        "card": "https://huggingface.co/NANI-Nithin/K2-Horizon-0.9B-GGUF",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "MBZUAI IFM"
+      },
+      "build": {
+        "file": "k2-horizon-0.9b.pnf",
+        "weight_type": "q6_k",
+        "quant_source": "gguf-repacked",
+        "recipe": "convert --type q6_k (GGUF repack)",
+        "size_bytes": 665053056,
+        "size_mb": 665.1,
+        "bytes_by_type": {
+          "f32": 350208,
+          "q4_k": 482844672,
+          "q6_k": 180311040
+        },
+        "payload_sha256": "0a2283364131fc473f3197fc5ebd666e40909be0e192b3bab995e18b397b209b",
+        "converter": "pinfer-tools 0.2.0 1509150",
+        "converted": "2026-09-16",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 28,
+        "hidden": 1536,
+        "vocab": 64256,
+        "max_seq_len": 131072,
+        "kv_kb_per_token": 56.0
+      },
+      "pi5": null,
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": 0.013,
+        "ppl_vs_f32_pct": 1.97
+      },
+      "notes": "The only model with a full f32 baseline: f32 ppl 10.9870, --type q4_1 +2.08%, q4_k +2.18%, q6_k +1.97%, and a q4_1-from-bf16 build +12.34%. Unusually quantisation-sensitive (fp32-trained, 5120 FFN on 1536 hidden), so its ladder is an upper bound on the rest of the fleet, not a median. First file at 100.0% of the source's own weight bytes. Licence is the vendor repo's; the third-party GGUF repo declares none."
+    },
+    {
+      "id": "k2-horizon-3.7b",
+      "name": "K2-Horizon 3.7B",
+      "family": "K2-Horizon",
+      "vendor": "MBZUAI IFM",
+      "parameters": "5.1B",
+      "arch": "llama",
+      "release_date": "2026-09-01",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "IFM/K2-Horizon-3.7B",
+        "vendor_repo": "IFM/K2-Horizon-3.7B",
+        "file": "pytorch_model-*-of-00036.safetensors",
+        "revision": "9395c67c0624b832876436a6c6fd962eb185013b",
+        "sha256": "d110e6762cf85f674fafa94cadbf3fb07b970fff3d2253eeddcfd9fa679c9b10,219394d503b95ea4973c92b97afb24ab76dcb18911edccf824fd84bd166657fe,b1ddbe4ff8c50178a50babf808a662e2b5062161e368d1fcd6445814de0dcbc4,ef32e974a0a8ac08c2e42dd729a29a539fcedbcd54fc3b5d20ec8016c061fcd1,ab173ae7f0e15552083a4357337b6db221c8b39368896cf87954a6ca8112834e,04800ffb44ae333db31acebabbd3b6479d922e70815d2a980095c692802bfd3b,58283718bb60434d34558195aaf8a500102ea8b6900313a526bb2000e39fec5a,07ea6dcc528a1c8aa40629b1ac82f1f4709af27c7bfbba463e09322ac54ffbbd,1c7ca45ab209e907cd0870434ce250a45d2f2fcabee172863acb7f4347d591f7,72630d27e7473b133a4d0bfd06698c38d3e59e91d966ff33faf0ee0dfed45aac,b79b48f5cb1ba86dab068c136b6bdba5a89227ea8da77efd9b11cefee4daa042,555adf66a051ed26ff2f62b7225e66c66e337d8d17883215467c50b3067a01c0,88c0309e67230e0b46969c03ef1d38f7c5a1c64338618c948a03cb88f5fc1125,741024e7349d3f7da3830daaba44652b29bc376d5a1b798e544251ce08f750b6,109a4b90c9196f1efc85a6c37ca493b51417af36fbf5c04435a8efb1caeb0721,233aba62372d793e5fe0049c8bafb5e84030a177e90db7c7870dd49c523ed55a,1c7a72eb7ab4ec07fb50a1f39e6ed1699ed9d4d8eee1a97fef67f915cb860a6c,a6f037b8abb77be356c85c84135c35dd6e638c92d1cf6b99851301d44dc5b266,c93b7417584fe5f0df966a7e35c2d81eee2c3bd3a2211a3581fdd9330ece1033,42f887f37c4568d975d84d64d15ecf8b811c3e06fd4c5642ab083b77c6079400,9180c84c2765b1195a93fcbf2b91842c3aa48b5a93d9c21a5f5186743e84b85c,779922fd3ddd1d521637897f989b896fe088da27e84f8de41cbadfabc45559bf,7ec024d9567112f7c678176f6a7ff096d7e6adc680dcb9943c719ca1c40d0697,c1f47068a96f74316ad78d1f61a747af075fc551e46affd4565e32735649018f,69cb586f3870597d9b9406813d3b114bb597139ed7e4290ca4727d385f308ae8,db3c9ca402ce5641a0931f54e2708310b4def9b5339fc9f2498731ba49f90559,a213216658c5f60061b05f68c28ef2c2ad8b707e512d2ca59dcc83cbebd6c855,ca2eecbadf94ef6823166cb5621c016f6924c132d038feda2f98603dc43c64a9,18014f073dfffc8778dee79ebdb4a10fe6a17e19ac5ce165f42ee6d9a7241422,52017c4e7a7622caf41b5638c9f5670cdbe683ca158c650c102dee7db77a21a0,595d6832ae7c0bc602f09db5085d1ffb6d3d0eefde5334b038174d9a679e14c6,ce282ec1948eae29b6766b717b5ef61f9e70ce67b4f3eb941f801b2a59526b65,d54819763862df5da76be25d1e25a8366407add31bf749a098ca9265c0a6e4bc,5db1fc8429dd8b14759068c0026ea84e3476ce44f2d7f715792f28da4a4e59d7,9e151f279a2b3fcfc13dd8a5b52609dbbb3d35c454b1371d044ed7df08d3bef7,80ed9da7581f3f6226e9dfd701210b6d61fd7461343b45883eeb0271d39eca06",
+        "url": "https://huggingface.co/IFM/K2-Horizon-3.7B",
+        "card": "https://huggingface.co/IFM/K2-Horizon-3.7B",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "MBZUAI IFM"
+      },
+      "build": {
+        "file": "k2-horizon-3.7b.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_1 --lmhead q4_1",
+        "size_bytes": 3168343872,
+        "size_mb": 3168.3,
+        "bytes_by_type": {
+          "f32": 747520,
+          "q4_1": 3161292800
+        },
+        "payload_sha256": "f91db0500d65f8c66eef1f9a1ffde1474793200a6e548a1c2749d6bf26f68bf0",
+        "converter": "pinfer-tools 0.2.0 642b0b0",
+        "converted": "2026-09-16",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 36,
+        "hidden": 2560,
+        "vocab": 250624,
+        "max_seq_len": 8192,
+        "kv_kb_per_token": 144.0
+      },
+      "pi5": null,
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "bf16 path: the vendor publishes no GGUF at this size and llama.cpp's converter will not tile its V rows at a 32:16 head ratio. So this one carries q4_1's full quantisation cost, which on the 0.9B of the same family measured +12.34%."
+    },
+    {
+      "id": "lfm2.5-1.2b",
+      "name": "LFM2.5-1.2B-Instruct-QAD-Q4_0 (Q4_0)",
+      "family": "LFM2.5",
+      "vendor": "Liquid AI",
+      "parameters": "1.2B",
+      "arch": "lfm2",
+      "release_date": "2026-01-06",
+      "status": "shipping",
+      "source": {
+        "kind": "official GGUF",
+        "repo": "LiquidAI/LFM2.5-1.2B-Instruct-GGUF",
+        "vendor_repo": "LiquidAI/LFM2.5-1.2B-Instruct",
+        "file": "LFM2.5-1.2B-Instruct-QAD-Q4_0.gguf",
+        "revision": "6767265158422fb8a19c62ceb45f16f05363615b",
+        "sha256": "bb741ebb106d543e9de114b843a3d3d73d51c74b5801e69da2abde821a0cb3e1",
+        "url": "https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF/blob/6767265158422fb8a19c62ceb45f16f05363615b/LFM2.5-1.2B-Instruct-QAD-Q4_0.gguf",
+        "card": "https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF",
+        "gated": false
+      },
+      "license": {
+        "id": "other",
+        "name": "lfm1.0",
+        "credit": "Liquid AI"
+      },
+      "build": {
+        "file": "lfm2.5-1.2b.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "gguf-repacked",
+        "recipe": "convert (GGUF repack)",
+        "size_bytes": 792123904,
+        "size_mb": 792.1,
+        "bytes_by_type": {
+          "f32": 519168,
+          "q4_1": 647495680,
+          "q8_0": 142606336
+        },
+        "payload_sha256": "22d35b97caf9ebc947fc05abd8cff98cc1ad998da55b8809181a681ead5393d6",
+        "converter": "pinfer-tools 0.2.0 5cfa283",
+        "converted": "2026-09-15",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 16,
+        "hidden": 2048,
+        "vocab": 64402,
+        "max_seq_len": 128000,
+        "kv_kb_per_token": 12.0
+      },
+      "pi5": {
+        "read_mb_per_token": 788.2,
+        "prefill_tok_s": 95.6,
+        "decode_tok_s": 14.8,
+        "context": 4096,
+        "measured": "2026-09-15"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "Shipping build is the QAD-Q4_0 repack. Measured and rejected 2026-09-16: the same repo's Q4_K_M at --type q6_k is 7.8% smaller and costs +3.60% of perplexity, t 2.60. Real, modest, and not worth the bytes - where the 350M's version of the same trade was +283%."
+    },
+    {
+      "id": "lfm2.5-2.6b",
+      "name": "LFM2.5-2.6B-QAD-Q4_0 (Q4_0)",
+      "family": "LFM2.5",
+      "vendor": "Liquid AI",
+      "parameters": "2.7B",
+      "arch": "lfm2",
+      "release_date": "2026-07-28",
+      "status": "shipping",
+      "source": {
+        "kind": "official GGUF",
+        "repo": "LiquidAI/LFM2.5-2.6B-GGUF",
+        "vendor_repo": "LiquidAI/LFM2.5-2.6B",
+        "file": "LFM2.5-2.6B-QAD-Q4_0.gguf",
+        "revision": "84022ce711b28455e8c4fc364ce68c00cf995875",
+        "sha256": "a247afd6414918eac8e520a9e6137dc271235461ecbe1180462221d5b8d40b03",
+        "url": "https://huggingface.co/LiquidAI/LFM2.5-2.6B-GGUF/blob/84022ce711b28455e8c4fc364ce68c00cf995875/LFM2.5-2.6B-QAD-Q4_0.gguf",
+        "card": "https://huggingface.co/LiquidAI/LFM2.5-2.6B-GGUF",
+        "gated": false
+      },
+      "license": {
+        "id": "other",
+        "name": "lfm1.0",
+        "credit": "Liquid AI"
+      },
+      "build": {
+        "file": "lfm2.5-2.6b.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "gguf-repacked",
+        "recipe": "convert (GGUF repack)",
+        "size_bytes": 1806302592,
+        "size_mb": 1806.3,
+        "bytes_by_type": {
+          "f32": 1044480,
+          "q4_1": 1521745920,
+          "q8_0": 278528000
+        },
+        "payload_sha256": "4fd36f8879129ed6610c960e5c99fe829ada2caafb21259b4b5e295dd61501f1",
+        "converter": "pinfer-tools 0.2.0 5cfa283",
+        "converted": "2026-09-15",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 30,
+        "hidden": 2048,
+        "vocab": 125017,
+        "max_seq_len": 128000,
+        "kv_kb_per_token": 16.0
+      },
+      "pi5": {
+        "read_mb_per_token": 1794.8,
+        "prefill_tok_s": 43.2,
+        "decode_tok_s": 6.3,
+        "context": 4096,
+        "measured": "2026-09-15"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "QAD-Q4_0 repacked. Always reasons; opens <think> in its own generation prompt."
+    },
+    {
+      "id": "lfm2.5-230m",
+      "name": "LFM2.5-230M-QAD-Q4_0 (Q4_0)",
+      "family": "LFM2.5",
+      "vendor": "Liquid AI",
+      "parameters": "230M",
+      "arch": "lfm2",
+      "release_date": "2026-06-24",
+      "status": "shipping",
+      "source": {
+        "kind": "official GGUF",
+        "repo": "LiquidAI/LFM2.5-230M-GGUF",
+        "vendor_repo": "LiquidAI/LFM2.5-230M",
+        "file": "LFM2.5-230M-QAD-Q4_0.gguf",
+        "revision": "cdf97bd8205908758f44aec508d68ac1aef98f5c",
+        "sha256": "e75f83268de11b2a1bcfab5f3b5c5c0c97569ddbbc0990aad88437e45b8ba292",
+        "url": "https://huggingface.co/LiquidAI/LFM2.5-230M-GGUF/blob/cdf97bd8205908758f44aec508d68ac1aef98f5c/LFM2.5-230M-QAD-Q4_0.gguf",
+        "card": "https://huggingface.co/LiquidAI/LFM2.5-230M-GGUF",
+        "gated": false
+      },
+      "license": {
+        "id": "other",
+        "name": "lfm1.0",
+        "credit": "Liquid AI"
+      },
+      "build": {
+        "file": "lfm2.5-230m.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "gguf-repacked",
+        "recipe": "convert (GGUF repack)",
+        "size_bytes": 174604800,
+        "size_mb": 174.6,
+        "bytes_by_type": {
+          "f32": 220160,
+          "q4_1": 101580800,
+          "q8_0": 71303168
+        },
+        "payload_sha256": "16ea6be93c5625b6f27643846f1f77bedc496939da9cd65695ef05b90110642c",
+        "converter": "pinfer-tools 0.2.0 5cfa283",
+        "converted": "2026-09-15",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 14,
+        "hidden": 1024,
+        "vocab": 64402,
+        "max_seq_len": 128000,
+        "kv_kb_per_token": 12.0
+      },
+      "pi5": {
+        "read_mb_per_token": 171.9,
+        "prefill_tok_s": 524.6,
+        "decode_tok_s": 65.9,
+        "context": 4096,
+        "measured": "2026-09-15"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "QAD-Q4_0 repacked exactly. Smallest file that runs on a 512 MB Pi Zero 2 W at -c 1024."
+    },
+    {
+      "id": "lfm2.5-350m",
+      "name": "LFM2.5-350M-QAD-Q4_0 (Q4_0)",
+      "family": "LFM2.5",
+      "vendor": "Liquid AI",
+      "parameters": "354M",
+      "arch": "lfm2",
+      "release_date": "2026-03-31",
+      "status": "shipping",
+      "source": {
+        "kind": "official GGUF",
+        "repo": "LiquidAI/LFM2.5-350M-GGUF",
+        "vendor_repo": "LiquidAI/LFM2.5-350M",
+        "file": "LFM2.5-350M-QAD-Q4_0.gguf",
+        "revision": "9969000761ce34de907bf20017cbfc3d52d6eaf9",
+        "sha256": "3d10b6ab8fc91a919534b9558e266255aca0bbc7f6d015963599aa9e74e05b1d",
+        "url": "https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF/blob/9969000761ce34de907bf20017cbfc3d52d6eaf9/LFM2.5-350M-QAD-Q4_0.gguf",
+        "card": "https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF",
+        "gated": false
+      },
+      "license": {
+        "id": "other",
+        "name": "lfm1.0",
+        "credit": "Liquid AI"
+      },
+      "build": {
+        "file": "lfm2.5-350m.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "gguf-repacked",
+        "recipe": "convert (GGUF repack)",
+        "size_bytes": 252635584,
+        "size_mb": 252.6,
+        "bytes_by_type": {
+          "f32": 261120,
+          "q4_1": 179568640,
+          "q8_0": 71303168
+        },
+        "payload_sha256": "573f046eecbe69574ee17c34883c6be66bb551d75472a8fa339d1db05b9707db",
+        "converter": "pinfer-tools 0.2.0 5cfa283",
+        "converted": "2026-09-15",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 16,
+        "hidden": 1024,
+        "vocab": 64402,
+        "max_seq_len": 128000,
+        "kv_kb_per_token": 12.0
+      },
+      "pi5": {
+        "read_mb_per_token": 249.9,
+        "prefill_tok_s": 317.8,
+        "decode_tok_s": 44.3,
+        "context": 4096,
+        "measured": "2026-09-15"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": 0.003,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "Shipping build is Liquid's quantization-aware-distilled Q4_0, repacked exactly (Q4_0 is d(q-8), q4_1 is qD+M, so D=d and M=-8d). The alternative was MEASURED AND REJECTED on 2026-09-16: the same repo's Q4_K_M at --type q6_k is 9.6% smaller and scores ppl 172.53 against QAD's 45.03, +283.18% at t 24.47. The vendor's own Q8_0 GGUF scores 57.88, 28.56% WORSE than QAD at t 10.74, so QAD is a distilled model rather than a quantization of the same weights and there is no common f32 ancestor to ladder against."
+    },
+    {
+      "id": "llama-3.2-1b",
+      "name": "Llama-3.2-1B-Instruct",
+      "family": "Llama 3.2",
+      "vendor": "Meta",
+      "parameters": "1.2B",
+      "arch": "llama",
+      "release_date": "2024-09-18",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "meta-llama/Llama-3.2-1B-Instruct",
+        "vendor_repo": "meta-llama/Llama-3.2-1B-Instruct",
+        "file": "model.safetensors",
+        "revision": "9213176726f574b556790deb65791e0c5aa438b6",
+        "sha256": "1ff795ff6a07e6a68085d206fb84417da2f083f68391c2843cd2b8ac6df8538f",
+        "url": "https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct/blob/9213176726f574b556790deb65791e0c5aa438b6/model.safetensors",
+        "card": "https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct",
+        "gated": true
+      },
+      "license": {
+        "id": "llama3.2",
+        "name": "",
+        "credit": "Meta"
+      },
+      "build": {
+        "file": "llama-3.2-1b.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_1 --lmhead q8_0",
+        "size_bytes": 892392064,
+        "size_mb": 892.4,
+        "bytes_by_type": {
+          "f32": 270336,
+          "q4_1": 608174080,
+          "q8_0": 279085056
+        },
+        "payload_sha256": "707ea25f3e800c9069a2c24f8fe7c11d59cfdcf772950e1ab3b8ebd80dc55ac2",
+        "converter": "pinfer-tools 0.2.0 dc92734",
+        "converted": "2026-09-16",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 16,
+        "hidden": 2048,
+        "vocab": 128256,
+        "max_seq_len": 131072,
+        "kv_kb_per_token": 32.0
+      },
+      "pi5": {
+        "read_mb_per_token": 887.5,
+        "prefill_tok_s": 95.4,
+        "decode_tok_s": 12.5,
+        "context": 4096,
+        "measured": "2026-09-15"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": 0.011,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "Gated: needs a HuggingFace account with access. llama3.2 licence, not Apache-2.0, so redistribution of a converted file has terms."
+    },
+    {
+      "id": "llama-3.2-3b",
+      "name": "Llama-3.2-3B-Instruct",
+      "family": "Llama 3.2",
+      "vendor": "Meta",
+      "parameters": "3.2B",
+      "arch": "llama",
+      "release_date": "2024-09-18",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "meta-llama/Llama-3.2-3B-Instruct",
+        "vendor_repo": "meta-llama/Llama-3.2-3B-Instruct",
+        "file": "model-*-of-00002.safetensors",
+        "revision": "0cb88a4f764b7a12671c53f0838cd831a0843b95",
+        "sha256": "13cbd6d16e927a0c5bad54102514e6e18b4a47b3a6eb911e39d678d328d19f55,7b770216613ac5c34d7c54bdff1fa616bc4e338a9d0b20af6303e48c295ee23c",
+        "url": "https://huggingface.co/meta-llama/Llama-3.2-3B-Instruct",
+        "card": "https://huggingface.co/meta-llama/Llama-3.2-3B-Instruct",
+        "gated": true
+      },
+      "license": {
+        "id": "llama3.2",
+        "name": "",
+        "credit": "Meta"
+      },
+      "build": {
+        "file": "llama-3.2-3b.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_1 --lmhead q8_0",
+        "size_bytes": 2185811264,
+        "size_mb": 2185.8,
+        "bytes_by_type": {
+          "f32": 700416,
+          "q4_1": 1761607680,
+          "q8_0": 418627584
+        },
+        "payload_sha256": "0c75937e4ab8a62bc015b0322046689d381873bd6b66159aac5411eb60f740d6",
+        "converter": "pinfer-tools 0.2.0 dc92734",
+        "converted": "2026-09-16",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 28,
+        "hidden": 3072,
+        "vocab": 128256,
+        "max_seq_len": 131072,
+        "kv_kb_per_token": 112.0
+      },
+      "pi5": {
+        "read_mb_per_token": 2180.9,
+        "prefill_tok_s": 30.6,
+        "decode_tok_s": 5.2,
+        "context": 2048,
+        "measured": "2026-09-15"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "Gated. llama3.2 licence, not Apache-2.0. Writes today's date into the system turn."
+    },
+    {
+      "id": "minicpm5-1b",
+      "name": "MiniCPM5 1B (Q4_K_M)",
+      "family": "MiniCPM5",
+      "vendor": "OpenBMB",
+      "parameters": "1.1B",
+      "arch": "llama",
+      "release_date": "2026-05-21",
+      "status": "shipping",
+      "source": {
+        "kind": "official GGUF",
+        "repo": "openbmb/MiniCPM5-1B-GGUF",
+        "vendor_repo": "openbmb/MiniCPM5-1B",
+        "file": "MiniCPM5-1B-Q4_K_M.gguf",
+        "revision": "",
+        "sha256": "81b64d05a23b17b34c475f42b3e72fbde62d4b92cc34541f7a8031d0752deafa",
+        "url": "https://huggingface.co/openbmb/MiniCPM5-1B-GGUF",
+        "card": "https://huggingface.co/openbmb/MiniCPM5-1B-GGUF",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "OpenBMB"
+      },
+      "build": {
+        "file": "minicpm5-1b.pnf",
+        "weight_type": "q6_k",
+        "quant_source": "gguf-repacked",
+        "recipe": "convert --type q6_k (GGUF repack)",
+        "size_bytes": 686040000,
+        "size_mb": 686.0,
+        "bytes_by_type": {
+          "f32": 301056,
+          "q4_k": 444579840,
+          "q6_k": 238049280
+        },
+        "payload_sha256": "2ff2bc1c4908f089d7fad366f3b68f04834f8127392e3ba9fa43a351e11133b4",
+        "converter": "pinfer-tools 0.2.0 a297c5d",
+        "converted": "2026-09-16",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 24,
+        "hidden": 1536,
+        "vocab": 130560,
+        "max_seq_len": 131072,
+        "kv_kb_per_token": 24.0
+      },
+      "pi5": {
+        "read_mb_per_token": 570.1,
+        "prefill_tok_s": 157.7,
+        "decode_tok_s": 19.9,
+        "context": 4096,
+        "measured": "2026-09-16"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": 0.0015,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "Promoted to --type q6_k on 2026-09-16: 686.0 MB against the q4_1 repack's 805.7, -14.9% of file and -15.8% of bytes per token, for no measurable quality (paired nll over 2048 positions: -0.07%, t -0.47) and +8.3% decode on a Pi 5. Same GGUF, same integers, more of the source's own quantization kept."
+    },
+    {
+      "id": "minicpm5-2b",
+      "name": "MiniCPM5 2.6B (Q4_K_M)",
+      "family": "MiniCPM5",
+      "vendor": "OpenBMB",
+      "parameters": "2.5B",
+      "arch": "llama",
+      "release_date": "2026-09-06",
+      "status": "shipping",
+      "source": {
+        "kind": "official GGUF",
+        "repo": "openbmb/MiniCPM5-2B-GGUF",
+        "vendor_repo": "openbmb/MiniCPM5-2B",
+        "file": "MiniCPM5-2B-Q4_K_M.gguf",
+        "revision": "2079a22f3beaa4e306449978533478fe0522f4b3",
+        "sha256": "ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd",
+        "url": "https://huggingface.co/openbmb/MiniCPM5-2B-GGUF/blob/2079a22f3beaa4e306449978533478fe0522f4b3/MiniCPM5-2B-Q4_K_M.gguf",
+        "card": "https://huggingface.co/openbmb/MiniCPM5-2B-GGUF",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "OpenBMB"
+      },
+      "build": {
+        "file": "minicpm5-2b.pnf",
+        "weight_type": "q6_k",
+        "quant_source": "gguf-repacked",
+        "recipe": "convert --type q6_k (GGUF repack)",
+        "size_bytes": 1559302144,
+        "size_mb": 1559.3,
+        "bytes_by_type": {
+          "f32": 696320,
+          "q4_k": 1110343680,
+          "q6_k": 445132800
+        },
+        "payload_sha256": "0fb3f04ba775f2f8e88d1c41a0a6a4a993b76be7f38e5d76acc002405db027f2",
+        "converter": "pinfer-tools 0.2.0 a297c5d",
+        "converted": "2026-09-16",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 42,
+        "hidden": 2048,
+        "vocab": 130560,
+        "max_seq_len": 131072,
+        "kv_kb_per_token": 42.0
+      },
+      "pi5": {
+        "read_mb_per_token": 1405.8,
+        "prefill_tok_s": 57.3,
+        "decode_tok_s": 8.2,
+        "context": 2048,
+        "measured": "2026-09-16"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "Chat template keeps every past think block (chatml+think-all). A --type q6_k build measures 1559.3 MB against 1814.1 (-14.0%) at the same quality (paired nll -0.08%, t -0.61); it is built and awaiting a board decode measurement before promotion."
+    },
+    {
+      "id": "qwen3.5-0.8b",
+      "name": "Qwen3.5-0.8B",
+      "family": "Qwen3.5",
+      "vendor": "Alibaba Qwen",
+      "parameters": "752M",
+      "arch": "qwen35",
+      "release_date": "2026-02-28",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "Qwen/Qwen3.5-0.8B",
+        "vendor_repo": "Qwen/Qwen3.5-0.8B",
+        "file": "model.safetensors-00001-of-00001.safetensors",
+        "revision": "2fc06364715b967f1860aea9cf38778875588b17",
+        "sha256": "04b1c301231dd422b8860db31311ab2721511346a32cb1e079c4c4e5f1fe4696",
+        "url": "https://huggingface.co/Qwen/Qwen3.5-0.8B/blob/2fc06364715b967f1860aea9cf38778875588b17/model.safetensors-00001-of-00001.safetensors",
+        "card": "https://huggingface.co/Qwen/Qwen3.5-0.8B",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "Alibaba Qwen"
+      },
+      "build": {
+        "file": "qwen3.5-0.8b.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_1 --lmhead q8_0",
+        "size_bytes": 591263424,
+        "size_mb": 591.3,
+        "bytes_by_type": {
+          "f32": 4353280,
+          "q4_1": 310640640,
+          "q8_0": 270172160
+        },
+        "payload_sha256": "e64776a2560cff302f63872d5468f123d61ba0f4214f85c074edac198c88ec15",
+        "converter": "pinfer-tools 0.2.0 5cfa283",
+        "converted": "2026-09-15",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 24,
+        "hidden": 1024,
+        "vocab": 248070,
+        "max_seq_len": 262144,
+        "kv_kb_per_token": 12.0
+      },
+      "pi5": {
+        "read_mb_per_token": 584.9,
+        "prefill_tok_s": 147.4,
+        "decode_tok_s": 17.0,
+        "context": 4096,
+        "measured": "2026-09-15"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": 0.0027,
+        "ppl_vs_f32_pct": 6.52
+      },
+      "notes": "q4_1 from bf16 costs +6.52% perplexity against f32 on the same text that puts K2-Horizon-0.9B at +12.15% \u2014 the one control we have on how model-specific that cost is. No vendor GGUF, so there is nothing to repack. Eighteen of 24 layers keep a [16][128][128] fp32 recurrent state: 37.8 MB read and written every token, on top of the weight bytes, that no weight format changes."
+    },
+    {
+      "id": "qwen3.5-2b",
+      "name": "Qwen3.5-2B",
+      "family": "Qwen3.5",
+      "vendor": "Alibaba Qwen",
+      "parameters": "1.9B",
+      "arch": "qwen35",
+      "release_date": "2026-02-28",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "Qwen/Qwen3.5-2B",
+        "vendor_repo": "Qwen/Qwen3.5-2B",
+        "file": "model.safetensors-00001-of-00001.safetensors",
+        "revision": "15852e8c16360a2fea060d615a32b45270f8a8fc",
+        "sha256": "aa33250c4fc64891ddfaba3a314fd9542ea371843c387178b425fbcc5ed680b1",
+        "url": "https://huggingface.co/Qwen/Qwen3.5-2B/blob/15852e8c16360a2fea060d615a32b45270f8a8fc/model.safetensors-00001-of-00001.safetensors",
+        "card": "https://huggingface.co/Qwen/Qwen3.5-2B",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "Alibaba Qwen"
+      },
+      "build": {
+        "file": "qwen3.5-2b.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_1 --lmhead q8_0",
+        "size_bytes": 1410565824,
+        "size_mb": 1410.6,
+        "bytes_by_type": {
+          "f32": 6913280,
+          "q4_1": 857210880,
+          "q8_0": 540344320
+        },
+        "payload_sha256": "dbb72b6f439be787e9d8bf3b16c4c0a59a2815d3f6c95a0be7ddaf65c3311ea0",
+        "converter": "pinfer-tools 0.2.0 5cfa283",
+        "converted": "2026-09-15",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 24,
+        "hidden": 2048,
+        "vocab": 248070,
+        "max_seq_len": 262144,
+        "kv_kb_per_token": 12.0
+      },
+      "pi5": {
+        "read_mb_per_token": 1403.9,
+        "prefill_tok_s": 68.7,
+        "decode_tok_s": 7.9,
+        "context": 4096,
+        "measured": "2026-09-15"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "37.8 MB/token of fp32 recurrent state on top of the weight bytes."
+    },
+    {
+      "id": "qwen3.5-4b",
+      "name": "Qwen3.5-4B",
+      "family": "Qwen3.5",
+      "vendor": "Alibaba Qwen",
+      "parameters": "4.2B",
+      "arch": "qwen35",
+      "release_date": "2026-02-27",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "Qwen/Qwen3.5-4B",
+        "vendor_repo": "Qwen/Qwen3.5-4B",
+        "file": "model.safetensors-*-of-00002.safetensors",
+        "revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+        "sha256": "26a93f066e1916adb13453dae5a0c707c0fbc71299ed98779571a907b8e74c61,cb544bd9bfae93dc59b0f22b292f5933573854a7f9b97835c67060d7d910e188",
+        "url": "https://huggingface.co/Qwen/Qwen3.5-4B",
+        "card": "https://huggingface.co/Qwen/Qwen3.5-4B",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "Alibaba Qwen"
+      },
+      "build": {
+        "file": "qwen3.5-4b.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_1 --lmhead q8_0",
+        "size_bytes": 2929339776,
+        "size_mb": 2929.3,
+        "bytes_by_type": {
+          "f32": 19574784,
+          "q4_1": 2228224000,
+          "q8_0": 675430400
+        },
+        "payload_sha256": "079abc678376e6a431b4a771fd6bd7513a0592ca6165b5b461ab6dce137e3abf",
+        "converter": "pinfer-tools 0.2.0 5cfa283",
+        "converted": "2026-09-15",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 32,
+        "hidden": 2560,
+        "vocab": 248070,
+        "max_seq_len": 262144,
+        "kv_kb_per_token": 32.0
+      },
+      "pi5": {
+        "read_mb_per_token": 2922.5,
+        "prefill_tok_s": 27.0,
+        "decode_tok_s": 3.8,
+        "context": 2048,
+        "measured": "2026-09-15"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "100.6 MB/token of fp32 recurrent state on top of the weight bytes. -c 2048; 2.87 GiB resident on a 4 GB board, so decode holds only while the file stays cached."
+    },
+    {
+      "id": "qwen3.5-9b",
+      "name": "Qwen3.5-9B",
+      "family": "Qwen3.5",
+      "vendor": "Alibaba Qwen",
+      "parameters": "7.9B",
+      "arch": "qwen35",
+      "release_date": "2026-02-27",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "Qwen/Qwen3.5-9B",
+        "vendor_repo": "Qwen/Qwen3.5-9B",
+        "file": "model.safetensors-*-of-00004.safetensors",
+        "revision": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+        "sha256": "db6f444b43d318c92f360a13a25561a6a65b10c0631b8ed305a426dbaa6c380e,31c7d7e2dd5d207840b31cc59083c8f4c4718959149e0358c0364052bb9a0330,7ec36ba3a4176a44c3c0876ad80c56a2f70c84bf008d82e9501df642f17dadec,b62b0c4cd7e44edee103ee8f4fe225f246d5e768e07bfd5f25b63a8aa1fdd0c6",
+        "url": "https://huggingface.co/Qwen/Qwen3.5-9B",
+        "card": "https://huggingface.co/Qwen/Qwen3.5-9B",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "Alibaba Qwen"
+      },
+      "build": {
+        "file": "qwen3.5-9b.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_1 --lmhead q8_0",
+        "size_bytes": 5436343808,
+        "size_mb": 5436.3,
+        "bytes_by_type": {
+          "f32": 29411328,
+          "q4_1": 4320133120,
+          "q8_0": 1080688640
+        },
+        "payload_sha256": "d4a90a541d49bb31149eb36e30f41ca2b775b264e9e402a2908c2cc3e9995601",
+        "converter": "pinfer-tools 0.2.0 5cfa283",
+        "converted": "2026-09-15",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 32,
+        "hidden": 4096,
+        "vocab": 248070,
+        "max_seq_len": 262144,
+        "kv_kb_per_token": 32.0
+      },
+      "pi5": null,
+      "pi5_8gb": {
+        "read_mb_per_token": 5430.2,
+        "prefill_tok_s": 17.7,
+        "decode_tok_s": 2.2,
+        "context": 2048,
+        "peak_rss_kb": 5580944,
+        "measured": "2026-09-16"
+      },
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "Does not fit a 4 GB Pi 5 (5.44 GB). Desktop only; no board numbers."
+    },
+    {
+      "id": "smollm2-1.7b",
+      "name": "SmolLM2-1.7B-Instruct",
+      "family": "SmolLM2",
+      "vendor": "Hugging Face",
+      "parameters": "1.7B",
+      "arch": "llama",
+      "release_date": "2024-10-31",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+        "vendor_repo": "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+        "file": "model.safetensors",
+        "revision": "31b70e2e869a7173562077fd711b654946d38674",
+        "sha256": "f55217be716b6a997b97b9d8d7eb6fad02e00858f5010ec24f64603c3a98a0e8",
+        "url": "https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct/blob/31b70e2e869a7173562077fd711b654946d38674/model.safetensors",
+        "card": "https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "Hugging Face"
+      },
+      "build": {
+        "file": "smollm2-1.7b.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_1 --lmhead q8_0",
+        "size_bytes": 1115182016,
+        "size_mb": 1115.2,
+        "bytes_by_type": {
+          "f32": 401408,
+          "q4_1": 1006632960,
+          "q8_0": 106954752
+        },
+        "payload_sha256": "52a4d857d398d11f6b6efeb0b85583a60f114bedf76774f27efb67f55224e7d0",
+        "converter": "pinfer-tools 0.2.0 5cfa283",
+        "converted": "2026-09-15",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 24,
+        "hidden": 2048,
+        "vocab": 49152,
+        "max_seq_len": 8192,
+        "kv_kb_per_token": 192.0
+      },
+      "pi5": {
+        "read_mb_per_token": 1114.0,
+        "prefill_tok_s": 56.2,
+        "decode_tok_s": 9.5,
+        "context": 2048,
+        "measured": "2026-09-15"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": ""
+    },
+    {
+      "id": "smollm2-135m",
+      "name": "SmolLM2-135M-Instruct",
+      "family": "SmolLM2",
+      "vendor": "Hugging Face",
+      "parameters": "135M",
+      "arch": "llama",
+      "release_date": "2024-10-31",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "HuggingFaceTB/SmolLM2-135M-Instruct",
+        "vendor_repo": "HuggingFaceTB/SmolLM2-135M-Instruct",
+        "file": "model.safetensors",
+        "revision": "12fd25f77366fa6b3b4b768ec3050bf629380bac",
+        "sha256": "5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c",
+        "url": "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/blob/12fd25f77366fa6b3b4b768ec3050bf629380bac/model.safetensors",
+        "card": "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "Hugging Face"
+      },
+      "build": {
+        "file": "smollm2-135m.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_1 --lmhead q8_0",
+        "size_bytes": 99471872,
+        "size_mb": 99.5,
+        "bytes_by_type": {
+          "f32": 140544,
+          "q4_1": 67461120,
+          "q8_0": 30670848
+        },
+        "payload_sha256": "88973a5cd4dd55e29cee4a0b601ad4e9beb2f548959323f7b8bd60cbf4219fb4",
+        "converter": "pinfer-tools 0.2.0 5cfa283",
+        "converted": "2026-09-15",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 30,
+        "hidden": 576,
+        "vocab": 49152,
+        "max_seq_len": 8192,
+        "kv_kb_per_token": 22.5
+      },
+      "pi5": {
+        "read_mb_per_token": 98.3,
+        "prefill_tok_s": 561.8,
+        "decode_tok_s": 87.1,
+        "context": 4096,
+        "measured": "2026-09-15"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": ""
+    },
+    {
+      "id": "smollm2-360m",
+      "name": "SmolLM2-360M-Instruct",
+      "family": "SmolLM2",
+      "vendor": "Hugging Face",
+      "parameters": "362M",
+      "arch": "llama",
+      "release_date": "2024-10-31",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "HuggingFaceTB/SmolLM2-360M-Instruct",
+        "vendor_repo": "HuggingFaceTB/SmolLM2-360M-Instruct",
+        "file": "model.safetensors",
+        "revision": "a10cc1512eabd3dde888204e902eca88bddb4951",
+        "sha256": "e6bffe7435d7ddc10fd3b9a9efd429dafbacb1cb17015fb5562664e7532bf86e",
+        "url": "https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct/blob/a10cc1512eabd3dde888204e902eca88bddb4951/model.safetensors",
+        "card": "https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "Hugging Face"
+      },
+      "build": {
+        "file": "smollm2-360m.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_1 --lmhead q8_0",
+        "size_bytes": 250356864,
+        "size_mb": 250.4,
+        "bytes_by_type": {
+          "f32": 249600,
+          "q4_1": 198574080,
+          "q8_0": 50331648
+        },
+        "payload_sha256": "276330857f8566d21d26da857c59717b656c4e50cf16dd0a0011ba2e724ea68d",
+        "converter": "pinfer-tools 0.2.0 5cfa283",
+        "converted": "2026-09-15",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 32,
+        "hidden": 960,
+        "vocab": 49152,
+        "max_seq_len": 8192,
+        "kv_kb_per_token": 40.0
+      },
+      "pi5": {
+        "read_mb_per_token": 249.2,
+        "prefill_tok_s": 237.5,
+        "decode_tok_s": 37.9,
+        "context": 4096,
+        "measured": "2026-09-15"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": ""
+    },
+    {
+      "id": "smollm3-3b",
+      "name": "SmolLM3-3B",
+      "family": "SmolLM3",
+      "vendor": "Hugging Face",
+      "parameters": "3.1B",
+      "arch": "llama",
+      "release_date": "2025-07-08",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "HuggingFaceTB/SmolLM3-3B",
+        "vendor_repo": "HuggingFaceTB/SmolLM3-3B",
+        "file": "model-*-of-00002.safetensors",
+        "revision": "a07cc9a04f16550a088caea529712d1d335b0ac1",
+        "sha256": "e5eed4113a925264c33e3cdf76cd9f547c06a207ef2270914a7274a2bf685ffd,6c3ad90646457295723e4da5ee8afac47006e20407b122df5174693dd8d68a43",
+        "url": "https://huggingface.co/HuggingFaceTB/SmolLM3-3B",
+        "card": "https://huggingface.co/HuggingFaceTB/SmolLM3-3B",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "Hugging Face"
+      },
+      "build": {
+        "file": "smollm3-3b.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_1 --lmhead q8_0",
+        "size_bytes": 2042242176,
+        "size_mb": 2042.2,
+        "bytes_by_type": {
+          "f32": 598016,
+          "q4_1": 1757675520,
+          "q8_0": 279085056
+        },
+        "payload_sha256": "867249e50d317758ee807ea3a6cafeaac4d212dfc40b97a58563f4308a3369a5",
+        "converter": "pinfer-tools 0.2.0 5cfa283",
+        "converted": "2026-09-15",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 36,
+        "hidden": 2048,
+        "vocab": 128256,
+        "max_seq_len": 65536,
+        "kv_kb_per_token": 72.0
+      },
+      "pi5": {
+        "read_mb_per_token": 2037.4,
+        "prefill_tok_s": 35.9,
+        "decode_tok_s": 5.7,
+        "context": 2048,
+        "measured": "2026-09-15"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": 0.0056,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "NoPE is one parameter on the llama arch (nope_interval). Writes today's date into the system turn."
+    },
+    {
+      "id": "spark-x2.5-1.7b",
+      "name": "Spark-X2.5-1.7B",
+      "family": "Spark-X2.5",
+      "vendor": "XHToken",
+      "parameters": "1.7B",
+      "arch": "spark",
+      "release_date": "2026-08-24",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "XHToken/Spark-X2.5-1.7B",
+        "vendor_repo": "XHToken/Spark-X2.5-1.7B",
+        "file": "model-*-of-00002.safetensors",
+        "revision": "448e61eb392c00f2c403185c5b56d5e0665bfaab",
+        "sha256": "b1629719b3f6de5de922abb3c90e45927550dd6f790f43030dc812cafce1af87,3537675bfb657cb6d1f70bb1fab9b83fcb79ce5693f2557992548eb6d2bf13a0",
+        "url": "https://huggingface.co/XHToken/Spark-X2.5-1.7B",
+        "card": "https://huggingface.co/XHToken/Spark-X2.5-1.7B",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "XHToken"
+      },
+      "build": {
+        "file": "spark-x2.5-1.7b.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_1 --lmhead q8_0",
+        "size_bytes": 1189766144,
+        "size_mb": 1189.8,
+        "bytes_by_type": {
+          "f32": 2301952,
+          "q4_1": 899153920,
+          "q8_0": 285212672
+        },
+        "payload_sha256": "cd958e7856c6ac716fc415a691bc757fe08f9c9273f529049e0022e56dea3a8f",
+        "converter": "pinfer-tools 0.2.0 5cfa283",
+        "converted": "2026-09-15",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 28,
+        "hidden": 2048,
+        "vocab": 131072,
+        "max_seq_len": 1048576,
+        "kv_kb_per_token": 14.0
+      },
+      "pi5": {
+        "read_mb_per_token": 1186.7,
+        "prefill_tok_s": 68.8,
+        "decode_tok_s": 10.0,
+        "context": 4096,
+        "measured": "2026-09-15"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": 0.008,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "Three layers in four are a 512-position sliding ring and stop growing."
+    },
+    {
+      "id": "spark-x2.5-4b",
+      "name": "Spark-X2.5-4.0B",
+      "family": "Spark-X2.5",
+      "vendor": "XHToken",
+      "parameters": "4.1B",
+      "arch": "spark",
+      "release_date": "2026-08-24",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "XHToken/Spark-X2.5-4B",
+        "vendor_repo": "XHToken/Spark-X2.5-4B",
+        "file": "model-*-of-00005.safetensors",
+        "revision": "b97100a6c9c92fe4fdfedfa6653f5d26350cb619",
+        "sha256": "cc36bfe9ca2b839df89fd8c0c94f566f6717bd07ae859dfad074b303f90bdf5b,d98ea6b9059433181042c1ff9fbec167ae2f0850029787c82520d04a04942952,0ba22891378cf0ef3d9bf1f73c3159df3fc3dab8aa6e17679a9ffe7e9d867526,6aae0314fdf8fc3801677c017f296bcb14bc16095286c3bd1e7ce27e0398a113,ffe48ea1c2ee668407dd6ded0c02529da9c54580a8c38f6e53cf902b85a1bd95",
+        "url": "https://huggingface.co/XHToken/Spark-X2.5-4B",
+        "card": "https://huggingface.co/XHToken/Spark-X2.5-4B",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "XHToken"
+      },
+      "build": {
+        "file": "spark-x2.5-4b.pnf",
+        "weight_type": "q4_1",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_1 --lmhead q8_0",
+        "size_bytes": 2725565312,
+        "size_mb": 2725.6,
+        "bytes_by_type": {
+          "f32": 6645760,
+          "q4_1": 2359296000,
+          "q8_0": 356515840
+        },
+        "payload_sha256": "0c238c72f061b0ceb71b34b4a48349192a11a08d1a86ddbc4d52ee4a5b07ffb8",
+        "converter": "pinfer-tools 0.2.0 5cfa283",
+        "converted": "2026-09-15",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 36,
+        "hidden": 2560,
+        "vocab": 131072,
+        "max_seq_len": 1048576,
+        "kv_kb_per_token": 36.0
+      },
+      "pi5": {
+        "read_mb_per_token": 2722.5,
+        "prefill_tok_s": 19.8,
+        "decode_tok_s": 3.2,
+        "context": 2048,
+        "measured": "2026-09-15"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": ""
+    }
+  ]
+}
