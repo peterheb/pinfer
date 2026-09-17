@@ -48,6 +48,18 @@ search and an optional importance matrix, because what makes a K-quant
 worth having is llama.cpp's iterative per-sub-block scale search and not the
 block layout.
 
+`--type q4_0` is a rung of its own, for the other kind of publisher file.
+LFM2.5's QAD GGUFs are Q4_0, and Q4_0 is `d*(q-8)` where q4_1 is `q*D + M`, so
+`D = d`, `M = -8d` and the q4_1 repack is exact - it just spends an fp16 per
+block on a min that is a fixed multiple of the scale beside it. 20 bytes per
+32 weights where the publisher used 18. `--type q4_0` keeps the 18: same
+integers, same d, the scales split out to the front of the row so the quant
+run stays 16-byte aligned, and ggml's nibble order untouched. It is a
+passthrough and nothing else - a Q4_0 GGUF at `--type q4_0` keeps its Q4_0
+tensors and takes every other tensor the route it always did (Q6_K -> q8_0,
+F32 -> f32) - and there is no bf16 -> Q4_0 encoder, because a 4-bit encoder
+with a scale search is what `--type q4_k` already is.
+
 Three things have to be right for the result to be usable, and all three have
 been wrong at some point in this converter's history:
 
@@ -283,7 +295,8 @@ class Build:
 
 def parse_type(s):
     if s not in pnf.TYPE_IDS or s == "bf16":
-        raise SystemExit("unknown type %r (want q4_1, q4_k, q6_k, q8_0 or f32)" % s)
+        raise SystemExit(
+            "unknown type %r (want q4_1, q4_0, q4_k, q6_k, q8_0 or f32)" % s)
     return pnf.TYPE_IDS[s]
 
 
@@ -299,6 +312,10 @@ def gguf_pick(ggml_type, wtype):
         return pnf.Q4_K        # copied whole, six-bit scales and all
     if ggml_type == quant.GGML_Q6_K and wtype == pnf.Q6_K:
         return pnf.Q6_K        # likewise, 6.5625 bits instead of q8_0's 8.5
+    # q4_0 is not on that ladder: it is the same four bits the source already
+    # has, kept at 18 bytes a block instead of repacked into q4_1's 20.
+    if ggml_type == quant.GGML_Q4_0 and wtype == pnf.Q4_0:
+        return pnf.Q4_0        # same d, same nibbles, the min recomputed
     if ggml_type in (quant.GGML_Q4_K, quant.GGML_Q4_0, quant.GGML_Q4_1):
         return pnf.Q4_1
     if ggml_type == quant.GGML_Q8_0:
@@ -311,7 +328,29 @@ def gguf_pick(ggml_type, wtype):
             "here, and there is no quantiser for a K-quant. Use a Q4_K_M "
             "GGUF, or --type q4_1."
             % (pnf.TYPE_NAMES[wtype], quant.GGML_NAMES.get(ggml_type, ggml_type)))
+    if wtype == pnf.Q4_0:
+        raise SystemExit(
+            "--type q4_0: this GGUF has a %s tensor, which has to be quantized "
+            "here, and q4_0 is a passthrough for a Q4_0 source - there is no "
+            "encoder. Use --type q4_1, or --type q4_k for a K-quant GGUF."
+            % quant.GGML_NAMES.get(ggml_type, ggml_type))
     return wtype               # f16/bf16: nothing to keep
+
+
+def check_carries(wtype, census, path):
+    """`--type q4_0` on a GGUF with no Q4_0 in it would silently produce a
+    q4_1 file whose header says q4_0. The K rungs cannot make that mistake -
+    they refuse per tensor on anything they cannot hold - but q4_0 takes
+    Q6_K -> q8_0 and F32 -> f32 exactly as today, so nothing on the per-tensor
+    path notices. The census does."""
+    if wtype != pnf.Q4_0:
+        return
+    if not any(dst == pnf.Q4_0 for _, dst in census):
+        raise SystemExit(
+            "--type q4_0: %s carries no Q4_0 tensor, so this would be an "
+            "ordinary q4_1 file with q4_0 in its header. q4_0 is a "
+            "passthrough for a Q4_0 GGUF (LFM2.5's QAD files); use --type "
+            "q4_1, or --type q4_k for a K-quant GGUF." % path)
 
 
 def values_preserved(ggml_type, dst):
@@ -321,6 +360,7 @@ def values_preserved(ggml_type, dst):
             (ggml_type == quant.GGML_Q6_K and dst == pnf.Q6_K) or
             (ggml_type == quant.GGML_Q4_K and dst == pnf.Q4_1) or
             (ggml_type == quant.GGML_Q4_0 and dst == pnf.Q4_1) or
+            (ggml_type == quant.GGML_Q4_0 and dst == pnf.Q4_0) or
             (ggml_type == quant.GGML_Q8_0 and dst == pnf.Q8_0) or
             (ggml_type == quant.GGML_F32 and dst == pnf.F32))
 
@@ -739,6 +779,7 @@ def convert_llama_gguf(g, path, out_path, opt):
 
     # Say out loud what happened to the authors' per-tensor choices, because
     # not silently discarding them is the whole reason for this path.
+    check_carries(opt.wtype, census, path)
     log("  %-5s -> %-5s  tensors" % ("ggml", "pnf"))
     for (src_t, dst), n in sorted(census.items()):
         log("  %-5s -> %-5s  %d" % (quant.GGML_NAMES.get(src_t, src_t),
@@ -1283,6 +1324,7 @@ def convert_lfm2_gguf(g, path, out_path, opt):
         b.tensor(e.name, ty, dims, gguf_producer(g, t, rows, cols, ty),
                  values_preserved(t.type, ty))
     b.gen(gendefaults.resolve("lfm2", chat, name))
+    check_carries(opt.wtype, census, path)
     log("  %-5s -> %-5s  tensors" % ("ggml", "pnf"))
     for (src_t, dst), n in sorted(census.items()):
         log("  %-5s -> %-5s  %d" % (quant.GGML_NAMES.get(src_t, src_t),
@@ -1469,6 +1511,7 @@ def convert_qwen35_gguf(g, path, out_path, opt):
         b.tensor(e.name, ty, dims, gguf_producer(g, t, rows, cols, ty, index),
                  values_preserved(t.type, ty) and not deint)
     b.gen(gendefaults.resolve("qwen35", arch_qwen35.CHAT_QWEN35, name))
+    check_carries(opt.wtype, census, path)
     log("  %-5s -> %-5s  tensors" % ("ggml", "pnf"))
     for (src_t, dst), n in sorted(census.items()):
         log("  %-5s -> %-5s  %d" % (quant.GGML_NAMES.get(src_t, src_t),
@@ -1578,6 +1621,15 @@ def detect_arch(cfg):
 
 
 def convert(src_path, out_path, opt):
+    # q4_0 is a passthrough and only that: it exists so a Q4_0 GGUF keeps the
+    # 18 bytes a block its publisher wrote instead of the 20 a q4_1 repack
+    # spends, and a bf16 -> 4-bit encoder with a scale search is --type q4_k.
+    if pnf.Q4_0 in (opt.wtype, opt.lmhead, opt.embed) and not os.path.isfile(src_path):
+        raise SystemExit(
+            "q4_0 takes a GGUF that already carries Q4_0 tensors and copies "
+            "their integers across; there is no bf16 -> Q4_0 quantiser here. "
+            "Convert the published Q4_0 GGUF, or use --type q4_1 or q4_k for "
+            "this checkpoint.")
     # q4_k and q6_k are passthrough types, not quantisers. The quality lives
     # in llama.cpp's iterative per-sub-block scale search, which this tree
     # does not have and is not going to guess at; so a q4_k build carries

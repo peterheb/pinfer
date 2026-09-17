@@ -110,6 +110,21 @@ void pn_k_dequant_row(float *out, const void *row, uint32_t type, uint32_t n) {
         }
         return;
     }
+    case PN_Q4_0: {
+        uint32_t nb = pn_nblocks(n);
+        const uint16_t *d = row;
+        const uint8_t *q = (const uint8_t *)row + pn_q40_qoff(n);
+        for (uint32_t b = 0; b < nb; b++) {
+            float dd = pn_f16_to_f32_portable(d[b]);
+            for (uint32_t k = 0; k < PN_QK; k++) {
+                /* ggml's order: byte j holds weight j low and j+16 high */
+                uint8_t byte = q[b * (PN_QK / 2) + (k & 15)];
+                uint32_t nib = (k < 16) ? (byte & 15) : (byte >> 4);
+                out[b * PN_QK + k] = ((float)nib - 8.0f) * dd;
+            }
+        }
+        return;
+    }
     case PN_Q4_K: {
         const unsigned char *b = row;
         for (uint32_t sb = 0; sb < pn_nsuper(n); sb++, b += PN_Q4K_BB) {
@@ -225,6 +240,38 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                         acc += d * (float)sc[run] * xd[sb * 8 + run / 2]
                              * (float)isum;
                     }
+                }
+                out[(size_t)t * out_stride + r] = acc;
+            }
+        }
+        return;
+    }
+
+    /* q4_0: the same per-block identity with wd = d and wm = -8d, which is
+     * why there is no min run to read. Its nibbles are ggml's - byte j is
+     * weights j and j+16 of the block - and the activation is in plain k
+     * order, so the two halves of a block index it directly. */
+    if (type == PN_Q4_0) {
+        for (uint32_t r = r0; r < r1; r++) {
+            const char *row = (const char *)w + (size_t)r * row_bytes;
+            const uint16_t *wd = (const uint16_t *)row;
+            const uint8_t *wq = (const uint8_t *)row + pn_q40_qoff(cols);
+            for (uint32_t t = 0; t < a->T; t++) {
+                const int8_t *xq = a->q + (size_t)t * a->q_stride;
+                const float  *xd = a->d + (size_t)t * a->b_stride;
+                const float  *xs = a->s + (size_t)t * a->b_stride;
+                float acc = 0;
+                for (uint32_t b = 0; b < nb; b++) {
+                    const uint8_t *qb = wq + (size_t)b * (PN_QK / 2);
+                    const int8_t *xb = xq + (size_t)b * PN_QK;
+                    int32_t isum = 0;
+                    for (int k = 0; k < PN_QK / 2; k++) {
+                        isum += (int32_t)(qb[k] & 15) * (int32_t)xb[k];
+                        isum += (int32_t)(qb[k] >> 4) * (int32_t)xb[k + 16];
+                    }
+                    float d = pn_f16_to_f32_portable(wd[b]);
+                    acc += (float)(d * xd[b]) * (float)isum;
+                    acc += (-8.0f * d) * xs[b];   /* q4_1's wm, computed */
                 }
                 out[(size_t)t * out_stride + r] = acc;
             }

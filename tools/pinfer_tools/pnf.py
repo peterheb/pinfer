@@ -15,11 +15,11 @@ import struct
 MAGIC = 0x01464E50          # "PNF\1" little-endian
 VERSION = 1
 
-F32, BF16, Q8_0, Q4_1, Q4_K, Q6_K = 0, 1, 2, 3, 4, 5
+F32, BF16, Q8_0, Q4_1, Q4_K, Q6_K, Q4_0 = 0, 1, 2, 3, 4, 5, 6
 SRC_BF16, SRC_GGUF, SRC_MERGED = 0, 1, 2
 
 TYPE_NAMES = {F32: "f32", BF16: "bf16", Q8_0: "q8_0", Q4_1: "q4_1",
-              Q4_K: "q4_k", Q6_K: "q6_k"}
+              Q4_K: "q4_k", Q6_K: "q6_k", Q4_0: "q4_0"}
 TYPE_IDS = {v: k for k, v in TYPE_NAMES.items()}
 SRC_NAMES = {SRC_BF16: "bf16-requantized", SRC_GGUF: "gguf-repacked", SRC_MERGED: "lora-merged"}
 
@@ -54,6 +54,12 @@ def q4_qoff(cols: int) -> int:
     return (4 * nblocks(cols) + 15) & ~15
 
 
+def q40_qoff(cols: int) -> int:
+    """q4_0 carries one fp16 per block, like q8_0, so the quant run starts
+    where q8_0's does - 18 B/block with the row's alignment still free."""
+    return q8_qoff(cols)
+
+
 def row_bytes(type_: int, cols: int) -> int:
     """Bytes in one row: scales up front, the quant run 16-byte aligned."""
     nb = nblocks(cols)
@@ -63,6 +69,8 @@ def row_bytes(type_: int, cols: int) -> int:
         return q8_qoff(cols) + nb * QK
     if type_ == Q4_1:
         return q4_qoff(cols) + nb * (QK // 2)
+    if type_ == Q4_0:
+        return q40_qoff(cols) + nb * (QK // 2)
     if type_ in (Q4_K, Q6_K):
         if cols % QK_K:
             raise ValueError("%s needs cols a multiple of %d, got %d"

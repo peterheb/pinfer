@@ -4,7 +4,7 @@ Two jobs, and the difference between them is the whole reason this converter
 exists:
 
   * quantize   a bf16 checkpoint into q8_0 / q4_1
-  * repack     an official GGUF's own integers into q8_0 / q4_1 without
+  * repack     an official GGUF's own integers into q8_0 / q4_1 / q4_0 without
                re-rounding them. Q4_K_M's mixed allocation (attn_v, ffn_down
                and the output projection promoted to Q6_K on about half the
                layers) was chosen with information we do not have; carrying it
@@ -134,6 +134,12 @@ def quantize_rows(x: np.ndarray, type_: int) -> np.ndarray:
         return quantize_q8_0(x)
     if type_ == pnf.Q4_1:
         return quantize_q4_1(x)
+    if type_ == pnf.Q4_0:
+        raise SystemExit(
+            "q4_0 is a passthrough for a Q4_0 GGUF, not a quantiser: the type "
+            "exists to stop spending an fp16 per block on a min that is always "
+            "-8d, and a bf16 -> 4-bit encoder is what --type q4_k is for. Use "
+            "--type q4_1 or q4_k for a tensor that has to be quantized here.")
     if type_ in (pnf.Q4_K, pnf.Q6_K):
         raise SystemExit(
             "%s: quant.quantize_rows does not produce K-quant blocks; "
@@ -167,6 +173,13 @@ def dequantize_rows(buf, type_: int, rows: int, cols: int) -> np.ndarray:
         q[:, :, 0::2] = p & 0x0F
         q[:, :, 1::2] = p >> 4
         return (q * d[:, :, None] + m[:, :, None]).reshape(rows, cols)
+    if type_ == pnf.Q4_0:
+        d = f16_to_f32(a[:, :2 * nb].copy().view(np.uint16))
+        p = a[:, pnf.q40_qoff(cols):].reshape(rows, nb, 16)
+        q = np.empty((rows, nb, pnf.QK), F32)
+        q[:, :, :16] = p & 0x0F          # ggml's order: byte j is j and j+16
+        q[:, :, 16:] = p >> 4
+        return ((q - F32(8.0)) * d[:, :, None]).reshape(rows, cols)
     if type_ in (pnf.Q4_K, pnf.Q6_K):
         # ggml's own block, so ggml's own reader: the .pnf row and the GGUF
         # tensor are byte-identical and dequantize_ggml is the definition.
@@ -282,6 +295,18 @@ def repack(src: np.ndarray, ggml_type: int, dst_type: int, rows: int, cols: int)
         out[:, pnf.q8_qoff(cols):] = blk[:, :, 2:34].reshape(rows, nb * 32)
         return out
 
+    if ggml_type == GGML_Q4_0 and dst_type == pnf.Q4_0:
+        # The whole point of the type: same d, same nibbles, same order. All
+        # that moves is the stream split this format wants - the scales to the
+        # front so the quant run starts 16-byte aligned - which is why the
+        # nibbles keep ggml's j / j+16 order rather than q4_1's 2k / 2k+1.
+        # 18 bytes a block against the q4_1 repack's 20, for identical values.
+        blk = src.reshape(rows, nb, 18)
+        out = np.zeros((rows, pnf.row_bytes(pnf.Q4_0, cols)), np.uint8)
+        out[:, :2 * nb] = blk[:, :, 0:2].reshape(rows, 2 * nb)
+        out[:, pnf.q40_qoff(cols):] = blk[:, :, 2:18].reshape(rows, nb * 16)
+        return out
+
     if ggml_type == GGML_Q4_K and dst_type == pnf.Q4_K:
         # Nothing to do, and that is the point. ggml's block_q4_K is 144 bytes
         # per 256 weights and 144 = 16*9, so an array of them is already
@@ -338,7 +363,10 @@ def repack(src: np.ndarray, ggml_type: int, dst_type: int, rows: int, cols: int)
     if ggml_type == GGML_Q4_0 and dst_type == pnf.Q4_1:
         # q4_0 is value = d*(q-8); q4_1 is q*D + M, so D = d, M = -8d and the
         # nibbles are unchanged. Exact. ggml packs byte j as indices j and
-        # j+16 of the block, pinfer packs byte j as 2j and 2j+1.
+        # j+16 of the block, pinfer's q4_1 packs byte j as 2j and 2j+1, hence
+        # the de-interleave. Exact in value and lossy in bytes: 20 a block
+        # where the source wrote 18, all of it the fp16 M that is always -8
+        # times the D beside it. `--type q4_0` above is the way not to.
         blk = src.reshape(rows, nb, 18)
         d = f16_to_f32(blk[:, :, 0:2].copy().view(np.uint16)).reshape(rows, nb)
         q = blk[:, :, 2:18]

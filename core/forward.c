@@ -483,6 +483,7 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
     uint32_t blk = (w->type == PN_Q4_K || w->type == PN_Q6_K) ? PN_QK_K : PN_QK;
     int use_i8 = i8_enabled() && (cols % blk) == 0
                  && (w->type == PN_Q8_0 || w->type == PN_Q4_1
+                     || w->type == PN_Q4_0
                      || w->type == PN_Q4_K || w->type == PN_Q6_K);
     if (use_i8) {
         /* Quantise the activations once for the whole matmul - O(T*cols)

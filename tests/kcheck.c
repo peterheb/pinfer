@@ -49,6 +49,17 @@ static void ref_dequant(double *out, const void *row, uint32_t type, uint32_t n)
             for (uint32_t k = 0; k < PN_QK; k++)
                 out[b * PN_QK + k] = (double)q[b * PN_QK + k]
                                    * (double)pn_f16_to_f32_portable(d[b]);
+    } else if (type == PN_Q4_0) {
+        const uint16_t *d = row;
+        const uint8_t *q = (const uint8_t *)row + pn_q40_qoff(n);
+        for (uint32_t b = 0; b < nb; b++)
+            for (uint32_t k = 0; k < PN_QK; k++) {
+                /* ggml's nibble order: byte j is weights j and j+16 */
+                uint8_t byte = q[b * (PN_QK / 2) + (k & 15)];
+                uint32_t nib = (k < 16) ? (byte & 15) : (byte >> 4);
+                out[b * PN_QK + k] = ((double)nib - 8.0)
+                                   * (double)pn_f16_to_f32_portable(d[b]);
+            }
     } else if (type == PN_Q6_K) {
         const unsigned char *b = row;
         for (uint32_t sb = 0; sb < pn_nsuper(n); sb++, b += PN_Q6K_BB) {
@@ -122,6 +133,18 @@ static void make_row(void *row, uint32_t type, uint32_t cols) {
             for (int i = 0; i < 128; i++)
                 b[16 + i] = (unsigned char)(int)((frand() + 1.0f) * 127.9f);
         }
+        return;
+    }
+    if (type == PN_Q4_0) {
+        /* the nibble is 0..15 biased by -8, so |value| is at most 8d: d is
+         * twice q4_1's to keep |out| in the range the rest of these use */
+        uint16_t *d = row;
+        uint8_t *q = (uint8_t *)row + pn_q40_qoff(cols);
+        for (uint32_t b = 0; b < nb; b++)
+            d[b] = pn_f32_to_f16_portable(0.04f * (frand() + 1.2f));
+        for (uint32_t i = 0; i < nb * PN_QK / 2; i++)
+            q[i] = (uint8_t)((int)((frand() + 1.0f) * 7.9f) & 15)
+                 | (uint8_t)(((int)((frand() + 1.0f) * 7.9f) & 15) << 4);
         return;
     }
     if (type == PN_Q8_0) {
@@ -648,6 +671,7 @@ static void check_file(const char *path) {
     for (uint32_t i = 0; i < h->n_tensors && tested < 6; i++) {
         if (d[i].n_dims != 2) continue;
         if (d[i].type != PN_Q8_0 && d[i].type != PN_Q4_1
+                                 && d[i].type != PN_Q4_0
                                  && d[i].type != PN_Q4_K
                                  && d[i].type != PN_Q6_K) continue;
         uint32_t cols = (uint32_t)d[i].dims[1];
@@ -1064,6 +1088,7 @@ int main(int argc, char **argv) {
         for (unsigned t = 0; t < sizeof Ts / sizeof Ts[0]; t++) {
             gemm_case(PN_Q8_0, widths[w], 13, Ts[t]);
             gemm_case(PN_Q4_1, widths[w], 13, Ts[t]);
+            gemm_case(PN_Q4_0, widths[w], 13, Ts[t]);
         }
     /* q4_k's row is whole 256-weight super-blocks, so its widths are the
      * multiples of 256 only - llama.cpp cannot emit a Q4_K tensor that is
@@ -1075,6 +1100,8 @@ int main(int argc, char **argv) {
         }
     check_dequant(PN_Q8_0, 1536);
     check_dequant(PN_Q4_1, 1536);
+    check_dequant(PN_Q4_0, 1536);
+    check_dequant(PN_Q4_0, 32);
     check_dequant(PN_Q4_K, 1536);
     check_dequant(PN_Q4_K, 256);
     check_dequant(PN_Q6_K, 1536);

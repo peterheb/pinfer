@@ -61,11 +61,13 @@ def main(argv=None):
     c = sub.add_parser("convert", help="checkpoint or GGUF -> .pnf")
     c.add_argument("input", help="an HF checkpoint directory or a .gguf file")
     c.add_argument("output")
-    c.add_argument("--type", default="q4_1", help="q4_1 (default), q8_0, q4_k or "
-                   "q6_k: how much of a GGUF's own quantization to carry. q4_1 repacks "
-                   "both K-quants down; q4_k keeps Q4_K super-blocks whole; q6_k keeps "
-                   "Q6_K as well. Both K-quants are passthroughs - there is no "
-                   "bf16 -> K-quant quantiser here")
+    c.add_argument("--type", default="q4_1", help="q4_1 (default), q8_0, q4_k, "
+                   "q6_k or q4_0: how much of a GGUF's own quantization to carry. "
+                   "q4_1 repacks both K-quants down; q4_k keeps Q4_K super-blocks "
+                   "whole; q6_k keeps Q6_K as well; q4_0 keeps a Q4_0 source's blocks "
+                   "at 18 bytes per 32 weights instead of q4_1's 20, for the identical "
+                   "integers. q4_0 is a passthrough with no encoder at all; the "
+                   "K-quants have one (kquant.py) for a checkpoint source")
     c.add_argument("--lmhead", default=None, help="type for the output projection "
                    "(default q8_0 in a q4_1 build; from a GGUF, whatever the source chose)")
     c.add_argument("--embed", default=None, help="type for the token embedding")

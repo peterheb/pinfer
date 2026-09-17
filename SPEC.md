@@ -126,6 +126,14 @@ merge loop. Pre-tokenizer is hand-coded per model (3-stage for MiniCPM5,
   passthrough and not a quantiser: there is no bf16 -> Q4_K path, because
   what Q4_K_M is worth lives in llama.cpp's per-sub-block scale search and
   not in the block layout.
+- The same cost runs the other way on a **Q4_0** source, and further: Q4_0 is
+  `d*(q-8)` and q4_1 is `q*D + M` with `D = d`, `M = -8d`, so the repack is
+  exact in value and spends 20 bytes per 32 weights where the publisher spent
+  18 - an fp16 per block on a min that is a fixed multiple of the scale
+  beside it. **`--type q4_0` keeps the 18.** Bit-identical logits, 5.9-8.5%
+  off the read per token of the four LFM2.5 QAD files, and measured -5.3%
+  (350M) to -7.8% (1.2B) of a decode token on a Pi 5. Passthrough with no
+  encoder at all.
 - A GGUF's RoPE band is metadata like any other (`<arch>.rope.scaling.*`) and
   has to be read. K2-Horizon-0.9B's YaRN band moves 26 of its 32 inverse
   frequencies, the worst by 94%.
@@ -303,13 +311,21 @@ backend; the layout is chosen for 16-byte loads on all of them.
 - **Tensor names are canonical** (`l12.wq`, `l12.ffn_norm`, `embedding`,
   `lm_head`, `final_norm`), assigned by the converter. The engine never sees
   a HuggingFace or ggml name.
-- **Runtime weight types: `f32`, `q8_0`, `q4_1`, `q4_k`, `q6_k`.** Row
-  layouts exactly as in `pix.h` for the first three; the two K-quants are
+- **Runtime weight types: `f32`, `q8_0`, `q4_1`, `q4_0`, `q4_k`, `q6_k`.**
+  Row layouts exactly as in `pix.h` for the first three; the two K-quants are
   ggml's `block_q4_K` and `block_q6_K` copied whole, 144 and 210 bytes per
   256 weights. 144 = 16*9 already gives the alignment the repack exists to
   buy; 210 does not, and that was measured rather than assumed - the
   2-byte-aligned layout holds the two-reader membw plateau at every width.
-  `bf16` is reserved.
+  `q4_0` is ggml's `block_q4_0` in value (18 bytes per 32 weights,
+  `d*(q-8)`) but NOT copied whole: it takes the same two-run split the other
+  32-block types take - `[fp16 d * nb][pad][uint8 q * nb*16]`, the scale run
+  of q8_0 with the quant run of q4_1 - which keeps the alignment free where
+  an array of 18-byte blocks would be 2-byte aligned, and leaves the decode
+  loop one demand stream rather than two. Its nibble order stays ggml's
+  (byte j = weights j and j+16), so the converter copies the quant bytes and
+  the fused kernel reads the activation in plain k order. `bf16` is
+  reserved.
 - **Tied embeddings** via a param flag; otherwise `lm_head` is its own tensor
   and its type is chosen independently (`--lmhead q8_0` is the measured
   quality/speed lever on MiniCPM5: 31% of decode bytes).
@@ -479,7 +495,8 @@ pinfer-tools template-check x.pnf               render pinfer's C template vs HF
 
 Converter rules, carried from `pi5cpm5`: repack official quants rather than
 requantise (Q4_K→q4_1 or, with `--type q4_k`, Q4_K→q4_k whole; Q6_K→q8_0;
-exact integers, scale rewritten or not rewritten at all); undo
+Q4_0→q4_1 or, with `--type q4_0`, Q4_0→q4_0 at the source's own 18 bytes a
+block; exact integers, scale rewritten or not rewritten at all); undo
 llama.cpp's q/k row permutation; recover every stop token from the vocab and
 config; resolve the tokenizer into the sTOK blob; record provenance; write
 tensors sequentially, deterministic bytes (so a future C converter, if anyone

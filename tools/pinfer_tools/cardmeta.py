@@ -301,11 +301,12 @@ def recipe(weight_type, quant_source, types):
     matrices came across as whatever they already were. The K-quant
     passthroughs are the exception and have to be written down: they are the
     flags that change what a GGUF repack produces (`q4_k` keeps Q4_K whole,
-    `q6_k` keeps Q6_K too), and without them the recipe cannot tell a 665 MB
-    file from a 718 MB one from a 772 MB one.
+    `q6_k` keeps Q6_K too, `q4_0` keeps a Q4_0 source at 18 bytes a block
+    rather than repacking it to q4_1's 20), and without them the recipe cannot
+    tell a 665 MB file from a 718 MB one from a 772 MB one.
     """
     if quant_source == pnf.SRC_GGUF:
-        if weight_type in (pnf.Q4_K, pnf.Q6_K):
+        if weight_type in (pnf.Q4_K, pnf.Q6_K, pnf.Q4_0):
             return "convert --type %s (GGUF repack)" % pnf.TYPE_NAMES[weight_type]
         return "convert (GGUF repack)"
     tn = pnf.TYPE_NAMES

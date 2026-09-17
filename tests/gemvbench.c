@@ -95,6 +95,7 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < h->n_tensors; i++) {
         if (d[i].n_dims != 2) continue;
         if (d[i].type != PN_Q8_0 && d[i].type != PN_Q4_1
+                                 && d[i].type != PN_Q4_0
                                  && d[i].type != PN_Q4_K
                                  && d[i].type != PN_Q6_K) continue;
         uint32_t cols = (uint32_t)d[i].dims[1], rows = (uint32_t)d[i].dims[0];
