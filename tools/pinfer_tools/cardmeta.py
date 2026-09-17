@@ -319,6 +319,17 @@ def recipe(weight_type, quant_source, types):
     # whose two halves of one tensor disagree.
     if "lm_head" in types and emb is not None and emb != weight_type:
         out += " --embed %s" % tn.get(emb, "?")
+    # --promote: a class of per-layer matrix ("wv", "w_down") whose every
+    # member is q8_0 in a q4_1 build. Read off the table like --lmhead, so a
+    # retag reconstructs the same line the conversion printed.
+    if weight_type == pnf.Q4_1:
+        by_class = {}
+        for k, t in types.items():
+            if k.startswith("l") and "." in k and k.split(".", 1)[0][1:].isdigit():
+                by_class.setdefault(k.rsplit(".", 1)[-1], set()).add(t)
+        promoted = sorted(c for c, ts in by_class.items() if ts == {pnf.Q8_0})
+        if promoted:
+            out += " --promote %s" % ",".join(promoted)
     return out
 
 
