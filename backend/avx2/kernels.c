@@ -121,7 +121,8 @@ void pn_k_store_f16(uint16_t *dst, const float *src, uint32_t n) {
  * PN_GEMV_THREADS overrides. The getenv happens once, not per matmul, and
  * n_pool is re-read every call so the first caller's pool size is not frozen
  * for the process. */
-int pn_k_gemv_threads(int n_pool) {
+int pn_k_gemv_threads(int n_pool, int q6k_file) {
+    (void)q6k_file;               /* measured on neon-dp only; here the plain policy */
     static int env = -1;
     if (env < 0) {
         const char *e = getenv("PN_GEMV_THREADS");

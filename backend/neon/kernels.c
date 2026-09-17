@@ -945,7 +945,8 @@ void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
  * PN_GEMV_THREADS=1..n, and record the numbers in backend/neon/CLIMB.md
  * before changing the default.
  */
-int pn_k_gemv_threads(int n_pool) {
+int pn_k_gemv_threads(int n_pool, int q6k_file) {
+    (void)q6k_file;               /* measured on neon-dp only; here the plain policy */
     static int v = 0;
     if (!v) {
         const char *e = getenv("PN_GEMV_THREADS");

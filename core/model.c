@@ -191,6 +191,16 @@ void pn_model_load(pn_model *m, const char *path) {
         pn_die("%s: metadata table runs past the end of the file", path);
     m->params = (const pn_param *)((const char *)m->map + m->hdr.params_off);
     m->descs  = (const pn_tensor_desc *)((const char *)m->map + m->hdr.tensors_off);
+    {   /* the decode reader count is per file: see pn_model.q6k_file */
+        double q6 = 0, all = 0;
+        for (uint32_t i = 0; i < m->hdr.n_tensors; i++) {
+            const pn_tensor_desc *d = &m->descs[i];
+            if (d->n_dims < 2) continue;
+            all += (double)d->nbytes;
+            if (d->type == PN_Q6_K) q6 += (double)d->nbytes;
+        }
+        m->q6k_file = all > 0 && q6 >= 0.9 * all;
+    }
 
     m->arch = pn_arch_lookup(m->hdr.arch);
     if (!m->arch)

@@ -65,10 +65,10 @@
       },
       "pi5": {
         "read_mb_per_token": 1068.7,
-        "prefill_tok_s": null,
-        "decode_tok_s": null,
+        "prefill_tok_s": 75.8,
+        "decode_tok_s": 10.3,
         "context": 4096,
-        "measured": "pending: file changed 2026-09-17"
+        "measured": "2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
@@ -128,10 +128,10 @@
       },
       "pi5": {
         "read_mb_per_token": 289.2,
-        "prefill_tok_s": null,
-        "decode_tok_s": null,
+        "prefill_tok_s": 328.7,
+        "decode_tok_s": 37.4,
         "context": 4096,
-        "measured": "pending: file changed 2026-09-17"
+        "measured": "2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
@@ -192,10 +192,10 @@
       },
       "pi5": {
         "read_mb_per_token": 2210.8,
-        "prefill_tok_s": null,
-        "decode_tok_s": null,
+        "prefill_tok_s": 35.6,
+        "decode_tok_s": 5.3,
         "context": 2048,
-        "measured": "pending: file changed 2026-09-17"
+        "measured": "2026-09-17 on pi5-8gb"
       },
       "pi5_8gb": null,
       "quality": {
@@ -364,9 +364,9 @@
           "q4_k": 1900339200,
           "q6_k": 1377868800
         },
-        "imatrix": null,
-        "payload_sha256": "a16b3af3f479acc92e24b4252aa942b51c62b040324be24fb2dd1e7117fa9693",
-        "converter": "pinfer-tools 0.2.0 8fe019a",
+        "imatrix": "k2-horizon-3.7b.npz",
+        "payload_sha256": "de633053d2d2595c9d161b7a3bd5c99b52e8733c7d89dc699575e3ee8b2c9abe",
+        "converter": "pinfer-tools 0.2.0 fa4c201",
         "converted": "2026-09-17",
         "pinfer_min": "0.2.0"
       },
@@ -377,13 +377,19 @@
         "max_seq_len": 524288,
         "kv_kb_per_token": 144.0
       },
-      "pi5": null,
+      "pi5": {
+        "read_mb_per_token": 2918.1,
+        "prefill_tok_s": 29.8,
+        "decode_tok_s": 4.0,
+        "context": 2048,
+        "measured": "2026-09-17 on pi5-8gb"
+      },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "bf16 path: the vendor publishes no GGUF at this size and llama.cpp's converter will not tile its V rows at a 32:16 head ratio. Ships as --type q4_k from bf16 (2026-09-17), scale search only: 3285.3 MB, -9.25% of perplexity against its own plain q4_1 (t -6.62) for +3.7% of bytes, where --promote wv,w_down had measured -10.63% at +23% (3903 MB, never shipped). The 250k-token untied vocabulary is 641M parameters, and the K build carries the head at q6_k (526 MB), which is why the file grew. No q8_0 baseline; its q6_k (4156.2 MB, 8 GB board only) is -4.24% against the q4_k, t -5.23 - the gap an importance matrix closes on this family (the 0.9B: 3.33% -> 1.24%), so this is the first file to rebuild with one. No Pi 5 numbers yet; 3.3 GB is marginal on a 4 GB board."
+      "notes": "bf16 path: the vendor publishes no GGUF at this size and llama.cpp's converter will not tile its V rows at a 32:16 head ratio. Ships as --type q4_k --imatrix from bf16 (2026-09-17): 3285.3 MB, -12.89% of perplexity against its own plain q4_1 (t -9.58) for +3.7% of bytes, where --promote wv,w_down had measured -10.63% at +23% (3903 MB, never shipped). The imatrix was worth -4.01% (t -4.99) over the same build without one, and the result is +0.24% against the q6_k (4156.2 MB, 8 GB board only), t 0.41 - indistinguishable. No q8_0 baseline. The 250k-token untied vocabulary is 641M parameters and the K build carries the head at q6_k (526 MB), which is why the file is larger than the q4_1. pi5-8gb, -c 2048: 29.8 prefill / 4.0 decode tok/s (taken on the scale-search build of identical size and types). Not tried on a 4 GB board."
     },
     {
       "id": "lfm2.5-1.2b",
@@ -693,10 +699,10 @@
       },
       "pi5": {
         "read_mb_per_token": 836.6,
-        "prefill_tok_s": null,
-        "decode_tok_s": null,
+        "prefill_tok_s": 110.1,
+        "decode_tok_s": 13.5,
         "context": 4096,
-        "measured": "pending: file changed 2026-09-17"
+        "measured": "2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
@@ -742,9 +748,9 @@
           "q4_k": 1139539968,
           "q6_k": 973486080
         },
-        "imatrix": null,
-        "payload_sha256": "6accc5deb5ea5b7a7c6f9110e13fe82fa2856bfcf99c1ef912c0589362f4ea5a",
-        "converter": "pinfer-tools 0.2.0 8fe019a",
+        "imatrix": "llama-3.2-3b.npz",
+        "payload_sha256": "c27ec7cacf30663f23e65b6544e219d8e582285707b3aca21470727f75e6f1b1",
+        "converter": "pinfer-tools 0.2.0 fa4c201",
         "converted": "2026-09-17",
         "pinfer_min": "0.2.0"
       },
@@ -757,17 +763,17 @@
       },
       "pi5": {
         "read_mb_per_token": 2113.7,
-        "prefill_tok_s": null,
-        "decode_tok_s": null,
+        "prefill_tok_s": 40.1,
+        "decode_tok_s": 5.5,
         "context": 2048,
-        "measured": "pending: file changed 2026-09-17"
+        "measured": "2026-09-17 on pi5-8gb"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
-        "ppl_vs_f32_pct": 0.99
+        "ppl_vs_f32_pct": 0.29
       },
-      "notes": "Gated. llama3.2 licence, not Apache-2.0. Ships as --type q4_k from bf16 (2026-09-17), scale search only: 2118.6 MB, +0.99% vs q8_0, t 1.75 - within noise - 16% smaller than the promoted q4_1 it replaces (2532.6, +1.45%). No importance matrix: the float64 reference on this 3B checkpoint is the one job the workstation's memory watchdog would not let finish, so it was built outside the harness without one. Its q6_k (2640.9 MB, -0.39%) was not taken. Writes today's date into the system turn. -c 2048 on a 4 GB board."
+      "notes": "Gated. llama3.2 licence, not Apache-2.0. Ships as --type q4_k --imatrix from bf16 (2026-09-17): 2118.6 MB, +0.29% vs q8_0, t 0.53 - within noise - 16% smaller than the promoted q4_1 it replaces (2532.6, +1.45%). The same build with the scale search alone was +0.99% (t 1.75); the imatrix, collected in a plain terminal after the workstation's watchdog had killed it four times, is worth -0.69% (t -1.36) at identical bytes. Its q6_k (2640.9 MB, -0.39%) was not taken. pi5-8gb, -c 2048: 40.1 prefill / 5.5 decode tok/s. Writes today's date into the system turn. -c 2048 on a 4 GB board."
     },
     {
       "id": "minicpm5-1b",
@@ -947,11 +953,11 @@
         "kv_kb_per_token": 12.0
       },
       "pi5": {
-        "read_mb_per_token": 620.7,
-        "prefill_tok_s": null,
-        "decode_tok_s": null,
+        "read_mb_per_token": 620.4,
+        "prefill_tok_s": 153.4,
+        "decode_tok_s": 15.9,
         "context": 4096,
-        "measured": "pending: file changed 2026-09-17"
+        "measured": "2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
@@ -1205,10 +1211,10 @@
       },
       "pi5": {
         "read_mb_per_token": 1118.7,
-        "prefill_tok_s": null,
-        "decode_tok_s": null,
-        "context": 2048,
-        "measured": "pending: file changed 2026-09-17"
+        "prefill_tok_s": 59.7,
+        "decode_tok_s": 9.4,
+        "context": 4096,
+        "measured": "2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
@@ -1395,10 +1401,10 @@
       },
       "pi5": {
         "read_mb_per_token": 2016.9,
-        "prefill_tok_s": null,
-        "decode_tok_s": null,
+        "prefill_tok_s": 41.2,
+        "decode_tok_s": 5.9,
         "context": 2048,
-        "measured": "pending: file changed 2026-09-17"
+        "measured": "2026-09-17 on pi5-8gb"
       },
       "pi5_8gb": null,
       "quality": {
@@ -1458,10 +1464,10 @@
       },
       "pi5": {
         "read_mb_per_token": 1402.6,
-        "prefill_tok_s": null,
-        "decode_tok_s": null,
+        "prefill_tok_s": 67.6,
+        "decode_tok_s": 8.2,
         "context": 4096,
-        "measured": "pending: file changed 2026-09-17"
+        "measured": "2026-09-17"
       },
       "pi5_8gb": null,
       "quality": {
