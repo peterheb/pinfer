@@ -71,9 +71,9 @@
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
-        "ppl_vs_f32_pct": null
+        "ppl_vs_f32_pct": 17.03
       },
-      "notes": "Scalars folded at conversion (4.8e-6 against the unfolded reference)."
+      "notes": "q4_1 from bf16 costs +17.03% (t 6.75) - high, but q8_0 would be ~1.75 GB against 1.11, which changes which board it is for. Deliberately left at q4_1 on 2026-09-16 pending a bf16 -> K-quant quantiser, which is the right fix for this size."
     },
     {
       "id": "granite-4.0-350m",
@@ -102,19 +102,18 @@
       },
       "build": {
         "file": "granite-4.0-350m.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q8_0",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0",
-        "size_bytes": 267771520,
-        "size_mb": 267.8,
+        "recipe": "convert --type q8_0 --lmhead q8_0",
+        "size_bytes": 376954560,
+        "size_mb": 377.0,
         "bytes_by_type": {
           "f32": 233472,
-          "q4_1": 155975680,
-          "q8_0": 109182976
+          "q8_0": 374341632
         },
-        "payload_sha256": "82f9efcaf50aacb738d56b2e775de5c46498e335ef8234497d242d2ff145051f",
-        "converter": "pinfer-tools 0.2.0 5cfa283",
-        "converted": "2026-09-15",
+        "payload_sha256": "04a25151d3babfbcebfb4b32a6556c5d29c8f49659b964ceea7c7a31357ea5f0",
+        "converter": "pinfer-tools 0.2.0 bfcae00",
+        "converted": "2026-09-16",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -125,18 +124,18 @@
         "kv_kb_per_token": 28.0
       },
       "pi5": {
-        "read_mb_per_token": 265.4,
-        "prefill_tok_s": 286.2,
-        "decode_tok_s": 39.3,
+        "read_mb_per_token": 374.6,
+        "prefill_tok_s": 395.4,
+        "decode_tok_s": 29.6,
         "context": 4096,
-        "measured": "2026-09-15"
+        "measured": "2026-09-16"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
-        "ppl_vs_f32_pct": null
+        "ppl_vs_f32_pct": 0.33
       },
-      "notes": "Granite 4's four scalar multipliers fold into the weights at conversion, exact to 4.8e-6 against the unfolded reference."
+      "notes": "Promoted to --type q8_0 on 2026-09-16, and the clearest case in the fleet: q4_1 from bf16 cost +44.81% of perplexity against f32 (t 14.82) - 3.3x what SmolLM2-360M pays at the same size, which points at Granite 4's scalar fold changing the magnitudes a per-32 scale must cover (hypothesis, unconfirmed). syl-demo: decode 42.0 -> 29.6 tok/s (-29.5%), prefill unchanged, file 267.8 -> 377.0 MB. q8_0 vs f32 on this model is +0.33%, t 1.28, indistinguishable."
     },
     {
       "id": "granite-4.2-3b",
@@ -318,7 +317,7 @@
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": 0.013,
-        "ppl_vs_f32_pct": 1.97
+        "ppl_vs_f32_pct": 2.05
       },
       "notes": "The only model with a full f32 baseline: f32 ppl 10.9870, --type q4_1 +2.08%, q4_k +2.18%, q6_k +1.97%, and a q4_1-from-bf16 build +12.34%. Unusually quantisation-sensitive (fp32-trained, 5120 FFN on 1536 hidden), so its ladder is an upper bound on the rest of the fleet, not a median. First file at 100.0% of the source's own weight bytes. Licence is the vendor repo's; the third-party GGUF repo declares none."
     },
@@ -689,9 +688,9 @@
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": 0.011,
-        "ppl_vs_f32_pct": null
+        "ppl_vs_f32_pct": 10.63
       },
-      "notes": "Gated: needs a HuggingFace account with access. llama3.2 licence, not Apache-2.0, so redistribution of a converted file has terms."
+      "notes": "Gated: needs a HuggingFace account with access. llama3.2 licence, not Apache-2.0, so redistribution of a converted file has terms. q4_1 from bf16 costs +10.63% (t 8.84); left at q4_1 deliberately - a 2024 model where the fix is the quantiser, not a 1.4 GB q8_0 file."
     },
     {
       "id": "llama-3.2-3b",
@@ -1225,19 +1224,18 @@
       },
       "build": {
         "file": "smollm2-135m.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q8_0",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0",
-        "size_bytes": 99471872,
-        "size_mb": 99.5,
+        "recipe": "convert --type q8_0 --lmhead q8_0",
+        "size_bytes": 146473600,
+        "size_mb": 146.5,
         "bytes_by_type": {
           "f32": 140544,
-          "q4_1": 67461120,
-          "q8_0": 30670848
+          "q8_0": 145133568
         },
-        "payload_sha256": "88973a5cd4dd55e29cee4a0b601ad4e9beb2f548959323f7b8bd60cbf4219fb4",
-        "converter": "pinfer-tools 0.2.0 5cfa283",
-        "converted": "2026-09-15",
+        "payload_sha256": "90f962eb0ee5fd302acd9e3893b200235bec4830fc5ca390f4d8d8271456cd9e",
+        "converter": "pinfer-tools 0.2.0 bfcae00",
+        "converted": "2026-09-16",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1248,18 +1246,18 @@
         "kv_kb_per_token": 22.5
       },
       "pi5": {
-        "read_mb_per_token": 98.3,
-        "prefill_tok_s": 561.8,
-        "decode_tok_s": 87.1,
+        "read_mb_per_token": 145.3,
+        "prefill_tok_s": 816.6,
+        "decode_tok_s": 71.0,
         "context": 4096,
-        "measured": "2026-09-15"
+        "measured": "2026-09-16"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
-        "ppl_vs_f32_pct": null
+        "ppl_vs_f32_pct": 0.61
       },
-      "notes": ""
+      "notes": "Promoted to --type q8_0 on 2026-09-16. q4_1 from bf16 cost +23.24% of perplexity against an f32 build of the same checkpoint (t 11.62), and this model exists to be small, not to be cheap per byte. syl-demo, three alternating pairs: decode 94.4 -> 71.0 tok/s (-24.8%), prefill UNCHANGED at 812 -> 817 (a compute-bound prefill pays nothing for q8_0's trivial unpack), file 99.5 -> 146.5 MB. Still the fastest file in the fleet by a wide margin."
     },
     {
       "id": "smollm2-360m",
@@ -1288,19 +1286,18 @@
       },
       "build": {
         "file": "smollm2-360m.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q8_0",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0",
-        "size_bytes": 250356864,
-        "size_mb": 250.4,
+        "recipe": "convert --type q8_0 --lmhead q8_0",
+        "size_bytes": 386999488,
+        "size_mb": 387.0,
         "bytes_by_type": {
           "f32": 249600,
-          "q4_1": 198574080,
-          "q8_0": 50331648
+          "q8_0": 385548288
         },
-        "payload_sha256": "276330857f8566d21d26da857c59717b656c4e50cf16dd0a0011ba2e724ea68d",
-        "converter": "pinfer-tools 0.2.0 5cfa283",
-        "converted": "2026-09-15",
+        "payload_sha256": "818276721cfc35619094a0ac5939956a1afcf80a11c05a442ec0546a9e18a511",
+        "converter": "pinfer-tools 0.2.0 bfcae00",
+        "converted": "2026-09-16",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1311,18 +1308,18 @@
         "kv_kb_per_token": 40.0
       },
       "pi5": {
-        "read_mb_per_token": 249.2,
-        "prefill_tok_s": 237.5,
-        "decode_tok_s": 37.9,
+        "read_mb_per_token": 385.8,
+        "prefill_tok_s": 317.2,
+        "decode_tok_s": 28.7,
         "context": 4096,
-        "measured": "2026-09-15"
+        "measured": "2026-09-16"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
-        "ppl_vs_f32_pct": null
+        "ppl_vs_f32_pct": 0.45
       },
-      "notes": ""
+      "notes": "Promoted to --type q8_0 on 2026-09-16, the least favourable of the three: -28.2% of decode (40.0 -> 28.7 tok/s) and +55% of file to buy back +13.44% of perplexity, where the 135M and the Granite 350M buy 23% and 45% for a similar cost. Prefill unchanged. Revisit first if the rule is ever tightened."
     },
     {
       "id": "smollm3-3b",
@@ -1383,7 +1380,7 @@
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": 0.0056,
-        "ppl_vs_f32_pct": null
+        "ppl_vs_f32_pct": 5.6
       },
       "notes": "NoPE is one parameter on the llama arch (nope_interval). Writes today's date into the system turn."
     },
@@ -1446,7 +1443,7 @@
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": 0.008,
-        "ppl_vs_f32_pct": null
+        "ppl_vs_f32_pct": 5.73
       },
       "notes": "Three layers in four are a 512-position sliding ring and stop growing."
     },
