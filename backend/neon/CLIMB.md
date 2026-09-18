@@ -393,3 +393,234 @@ The pieces, and why each is shaped the way it is:
 
 **Gate.** `tests/kcheck` 0 failures with all seven files on the command line,
 and the logits compared against the scalar-loop build on every type.
+
+## The codegen audit: what gcc 14.2 emits for these kernels on the A53
+
+`gcc -O3 -march=armv8-a -mtune=native -ffp-contract=fast --param=max-inline-insns-auto=1500`,
+`objdump -d` of `backend/neon/kernels.o` built without LTO so the functions are
+still named. The shipped binary is LTO'd into `pn_matmul`; spot checks there
+show the same loop bodies, and the counts below are the non-LTO ones because
+they can be attributed.
+
+Each row is ONE iteration of the innermost loop, so "weights" is the unit of
+work the row does. "budget" is how many cycles that many weight bytes buy at
+0.40 B/cycle/core, which is 2.24 GB/s (`membw` at four readers) over four
+cores at 1.4 GHz.
+
+| loop | weights | ins | MAC ops | load ins | 128-bit regs loaded | spills | MAC/ins | budget |
+|---|---|---|---|---|---|---|---|---|
+| q8_0 decode, four-block group | 128 | 49 | 24 | 10 | 18 | 0 | 2.61 | 340 |
+| q4_0 decode, four-block group | 128 | 52 | 20 | 9 | 15 | 0 | 2.46 | 180 |
+| q4_k decode, one super-block | 256 | 121 | 40 | 18 | 32 | 0 | 2.12 | 360 |
+| q6_k decode, one super-block | 256 | 180 | 48 | 21 | 36 | **7** | 1.42 | 525 |
+| q6_k row unpack (prefill) | 256 | 98 | — | 8 | 14 | 0 | — | once per 64 columns |
+| q6_k unpacked dot (prefill) | 128 | 57 | 24 | 10 | 19 | 0 | 2.25 | — |
+| **q8_0 prefill panel**, one block x four columns | 512 MACs | 149 | 96 | 20 | 24 | **5** | 3.44 | — |
+
+### Four things gcc got right, and they are the same four a hand scheduler wants
+
+1. **It round-robins the independent chains.** The q8_0 decode group is four
+   blocks against four accumulators, and gcc issues all four blocks' SMULLs,
+   then all four SMLAL2s, then the SADDLP/SADALP drains — not block by block.
+   On an in-order core that is exactly the schedule that hides SMULL's latency,
+   and it is the schedule the asm section below was written to test against.
+2. **It turns the zero-seeded first accumulate into SADDLP.** `vpadalq_s16(s,
+   p)` with `s` a compile-time zero becomes `SADDLP` — no MOVI to seed the
+   accumulator and no dependency on it. Four MOVIs and four false dependencies
+   per group, gone, for free, in every kernel here.
+3. **It pairs the 128-bit loads into LDP.** Eighteen registers arrive in ten
+   load instructions in the q8_0 group. One AGU means ten AGU slots instead of
+   eighteen; the L1D still has to move the same 288 bytes.
+4. **It found the one-instruction bit select.** The q6_k unpack's "mask the
+   shifted qh to its two bits, OR it onto the nibble" is 14 BIF + 2 BIT per
+   super-block, not 16 AND + 16 ORR.
+
+### Two things it got wrong, and only one of them matters
+
+5. **It spills.** The q6_k decode loop spills seven times a super-block and the
+   prefill panel five times a block. ARMv8.0 needs two int16 temporaries per 32
+   MACs where SDOT needs none, so the same kernel shape carries four to eight
+   more live registers here than on an A76, and 32 is not enough. The panel is
+   the one that matters, because it is the only loop in the file that is
+   instruction-bound rather than memory-bound.
+6. **It leaves 16 MAC ops per panel block on the table for the four-bit types.**
+   `PN_PANEL_COL` calls `pn_mac32`, which is the six-op q8_0 form, for every
+   type — but a q4_0, q4_1 or q4_k panel holds nibbles, 0..15, so four products
+   fit in an int16 lane and the five-op `pn_mac32_nib` would serve. gcc cannot
+   know the range; this is the compiler being told the wrong thing rather than
+   the compiler being wrong. It is h6 below.
+
+### And the finding that decides where asm can and cannot pay
+
+Divide `ins` into `budget`. **Every decode kernel in the table has between 2.9x
+and 6.9x more memory budget than it has instructions**, and that is before
+counting that a load and an ALU op can dual-issue on this core. A decode step on
+a Pi 3 is a memory stream with arithmetic hidden underneath it, and no
+instruction schedule can make a stream shorter. The scalar loops were 3-6x
+slower than the budget, which is why they cost 2-6x of decode; a vector kernel
+that is 3x inside it has nothing left to win.
+
+The prefill panel is the opposite: it reads each weight row once per 64 columns
+out of L1 and is bound by what it can issue. That is where the asm question is
+a real question, and it is where h6 and h7 below are aimed.
+
+### h5 measured — the three kernels
+
+One window per file: page cache dropped, the file read once, then the
+scalar-loop build once and the vector build two or three times. The delta is
+between 2x and 26x, so this is a window and not a pairing; every row below h5,
+where the delta is percent, is ABBA on one file with paired medians.
+
+At the bench's default shape, `-c 1024 --no-warm`, 512 prompt and 64 generated:
+
+| file | type | MB/token | prefill | decode | score | peak RSS |
+|---|---|---|---|---|---|---|
+| lfm2.5-230m | q4_0 | 161.7 | 9.9 -> **51.1** (+416%) | 7.1 -> **11.5** (+62%) | 7.72 -> **16.70** | 200 MB |
+| lfm2.5-350m | q4_0 | 231.9 | 5.4 -> **27.8** (+415%) | 4.3 -> **8.2** (+91%) | 4.55 -> **11.13** | 272 MB |
+
+The three K-quant files could not be measured at that shape, because the scalar
+loop makes their **prefill** 512 columns of `pn_q6k_quant` per weight per
+column and one baseline run takes 12 to 25 minutes. They are measured at
+`PN_BENCH_PP=64 PN_BENCH_TG=8` instead, which is the same code on a shorter
+prompt; the absolute numbers for these three at the standard shape are in the
+final table, on the vector build:
+
+| file | type | MB/token | prefill (64) | decode (8) | peak RSS |
+|---|---|---|---|---|---|
+| granite-4.0-350m | q6_k | 289.2 | 0.8 -> **22.2** (26x) | 0.6 -> **6.2** (10x) | 353 MB |
+| minicpm5-1b | q4_k | 570.1 | 1.4 -> **12.7** (9.1x) | 0.6 -> **3.6** (6.0x) | 639 MB |
+| qwen3.5-0.8b | q6_k | 620.4 | 0.4 -> **9.8** (24x) | 0.2 -> **2.9** (14.5x) | 753 MB |
+
+Kept, on every file. Spread over the repeated vector runs is about 3%: prefill
+50.8/51.1/52.5 and decode 11.5/11.5/10.9 on lfm2.5-230m, 27.8/27.8/28.6 and
+8.2/8.2/7.8 on lfm2.5-350m. That is this board's run-to-run at these lengths,
+which is why everything smaller than 3% below is ABBA.
+
+### h5 against the prediction, and the one place the prediction was wrong
+
+The prediction was "the q4_0 files return to at least their q4_1 numbers on 7%
+fewer bytes: lfm2.5-230m decode >= 11.7, prefill about 52", and "the q6_k and
+q4_k files reach the same fraction of the four-reader ceiling that q8_0 does".
+
+Prefill landed: 51.1 against the q4_1 file's 51.8 on the same board, same
+window. **Decode landed at 11.5 against the prediction's 11.7 and the q4_1
+file's 11.4** — 7% fewer bytes bought 1% — and the B/F fit at the top of this
+file said so before the fact:
+
+    t = bytes/B + F = 161.7/2100 + 10.7 = 77.0 + 10.7 = 87.7 ms -> 11.4 tok/s
+    measured                                            86.9 ms -> 11.5 tok/s
+
+**The new q4_0 decode dot is on the Pi 3's B/F line to within 1%**, which is all
+a decode kernel on this board can be. The prediction was wrong because it
+divided the byte saving into a token instead of into the 77 ms of a token that
+is bytes: F = 10.7 ms is 12% of a decode step here and does not care what
+format the weights are in. The same arithmetic on the other four files:
+
+| file | MB/token | predicted ms | measured ms | of the line |
+|---|---|---|---|---|
+| lfm2.5-230m q4_0 | 161.7 | 87.7 | 86.9 | 101% |
+| lfm2.5-350m q4_0 | 231.9 | 121.1 | 122.1 | 99% |
+| granite-4.0-350m q6_k | 289.2 | 148.4 | 160.5 | 92% |
+| minicpm5-1b q4_k | 570.1 | 282.2 | 277.0 | 102% |
+| qwen3.5-0.8b q6_k | 620.4 | 306.1 | 346.8 | 88% |
+
+Both q6_k files are the ones off the line, at 92% and 88%, and there are two
+candidates. The audit says the q6_k decode dot is the heaviest of the four —
+180 instructions a super-block against q4_k's 121, and the only one that
+spills — but it is still 2.9x inside its own byte budget, so issue slots are
+not what is missing. On qwen3.5-0.8b the likelier answer is that the byte
+budget is wrong rather than the kernel: that architecture carries a
+`[heads][128][128]` fp32 gated-delta state that a decode token reads AND
+writes, and `weights: 620.4 MB read per token` does not count it. Neither is
+chased here; the 8-12% is one file's decode against a 14.5x move.
+
+## What the A53 actually issues (`tests/isabench 3 10`, cpu0, 1400 MHz both ends)
+
+The tool did not build on this board at all before this branch — every sequence
+in it was made of SDOT. It builds now, and these are the ARMv8.0 rows.
+`ins/cyc` is sustained throughput over sixteen independent destinations.
+
+| | ins/cyc | cyc/ins | |
+|---|---|---|---|
+| `smull v.8h`, `smlal2 v.8h` | 0.965 | 1.04 | one 128-bit vector op a cycle |
+| `and`, `ushr`, `bsl`, `tbl`, `zip1`, `uzp1`, `addp`, `add v.16b` | 0.963-0.965 | 1.04 | the same, all of them |
+| `mla v.4s`, `fmla v.4s`, `fmla v.s[i]`, `scvtf`, `fcvtl`, `fcvtn`, `movi` | 0.963-0.965 | 1.04 | the same again |
+| **`sadalp v.4s, v.8h`** | **0.490** | **2.04** | **half rate, and it is in every block** |
+| `fdiv v.4s` | 0.099 | 10.1 | |
+| `add v.8b` (64-bit) | 1.769 | 0.57 | |
+| `mla v.2s` (64-bit) | **1.873** | 0.53 | |
+| `fmla v.2s` (64-bit) | 1.769 | 0.57 | |
+| `ldr q` (128-bit) | 0.490 | 2.04 | L1D hands over 8 bytes a cycle |
+| `ldr d` / `ldr s` | 0.995 | 1.01 | the same 8 bytes a cycle |
+| `ldp q, q` | 0.245 | 4.08 | two registers, one AGU slot, same 8 B/cycle |
+| `ldr q` post-increment | 0.349 | 2.87 | **+1 cycle a load** |
+| `ldr d` post-increment | 0.520 | 1.92 | **+1 cycle a load** |
+| `fmla` 1 / 4 / 8 chains | 0.249 / 0.965 / 0.965 | | four accumulators is enough |
+| `smlal` 1 / 2 / 4 / 8 chains | 0.910 / 0.498 / 0.965 / 0.964 | | accumulator forwarding, and a two-chain hole |
+| `sadalp` 1 / 2 / 4 chains | 0.490 / 0.490 / 0.490 | | half rate is throughput, not latency |
+| 8 `add v.16b` + 8 `ldr q` | 0.650 | | 49.2 cycles; 33.2 + 65.3/2 = 49.3 apart |
+| 8 `add v.8b` + 8 `ldr d` | 1.385 | | 23.1 cycles; 16.6/2 + 16.1/2 = 16.3 apart |
+| 16 `add v.16b` / 16 `add v.8b` | 0.965 / 1.872 | | |
+| 8 `add v.16b` + 8 `prfm` | 1.027 | | 31.1 cycles against 33.2 for sixteen adds |
+
+Five of those change how a kernel is written on this core, and three of them are
+not what the microarchitecture write-ups say:
+
+1. **64-bit lanes issue 1.87 a cycle where 128-bit lanes issue 0.97.** They do
+   pair, exactly as advertised — and it is still a *loss*, because 1.87 ops of
+   half the width is 0.93 of the 128-bit rate. A 64-bit formulation of the dot
+   is not worth writing on this core, and that is now measured rather than
+   assumed.
+2. **SADALP is half rate.** Every other vector op in these kernels is one a
+   cycle and the pairwise accumulate is two. A 32-weight q8_0 block is four
+   one-cycle multiplies and two two-cycle drains: eight cycles, not six. The
+   five-op nibble form of the same block is four multiplies and ONE drain: six
+   cycles, not five. **The four-bit MAC is 25% cheaper than the instruction
+   count says, not 17%** — which is h6.
+3. **Post-increment addressing costs an extra cycle a load**, at both widths,
+   when sixteen loads walk one pointer: each address depends on the previous
+   load's writeback. The chipsandcheese note recommends post-increment for the
+   stream; on this core, off a single pointer, it is the slower of the two.
+4. **A load and a vector op do not dual-issue.** The two mixes cost exactly what
+   the two halves cost apart, to within 0.5%. The one AGU is not a second port
+   that arithmetic can hide behind — it is a slot that arithmetic gives up.
+5. **PRFM is nearly free**: eight of them in place of eight `add v.16b` cost 7.3
+   cycles rather than 8.3. It takes its AGU slot and never stalls, which makes
+   software prefetch cheap enough to be worth a row.
+
+### The kernels themselves, instruction for instruction
+
+`MAC/cyc` on an L1-resident block, with the pack, the memory system and the
+loop overhead all removed. "budget" is the cycles the same block's weight bytes
+buy at 0.40 B/cycle/core, which is `membw`'s four-reader 2.24 GB/s over four
+cores at 1.4 GHz.
+
+| block | ins | MAC/cyc | cycles | budget | inside by |
+|---|---|---|---|---|---|
+| q8_0 decode group, gcc order | 41 | 1.39 | 92 | 340 | 3.7x |
+| q8_0 decode group, hand order + post-inc LDP | 43 | 1.51 | 85 | 340 | 4.0x |
+| q4_0 decode group, gcc order | 42 | 1.36 | 94 | 180 | 1.9x |
+| q4_0 decode group, hand order + post-inc LDP | 44 | 1.54 | 83 | 180 | 2.2x |
+| q6_k half super-block, bias in the weights | 84 | 0.73 | 175 | 262 | **1.5x** |
+| q6_k half super-block, bias on the activations | 80 | 0.76 | 168 | 262 | 1.6x |
+| **prefill panel**, six-op MAC, temps reused | 150 | 1.90 | 270 | — | — |
+| prefill panel, six-op MAC, interleaved (gcc's order) | 150 | **2.15** | 238 | — | — |
+| prefill panel, five-op nibble MAC, temps reused | 134 | 2.02 | 253 | — | — |
+| **prefill panel, five-op nibble MAC, interleaved** | 134 | **2.49** | 206 | — | — |
+
+Three things fall out, and they set the rest of this climb:
+
+* **A hand order buys 9-13% of the decode dots and they are 1.9-4.0x inside
+  their memory budget, so it buys nothing at all.** That is the answer to the
+  question this exercise was set: on a Pi 3, asm cannot make a decode kernel
+  faster, because the decode kernel is not what is slow. The measured decode
+  rows agree — 99-102% of the B/F line on the q4 files.
+* **q6_k is the exception at 1.5x**, and it is the one kernel where the 4% that
+  moving the bias to the activation side buys is worth asking about. h7.
+* **The prefill panel is where the room is**: 1.90 -> 2.49 MAC/cycle between the
+  worst and the best of four orderings of the same 512 MACs. gcc already emits
+  the interleaved order (2.15) — the disassembly shows four distinct int16
+  temporaries and the four row groups' SMULLs round-robined against one
+  activation register — so the part that is left is the five-op nibble MAC,
+  **+16% of the panel's inner block**, and it is a C change and not an asm one.
+  h6.
