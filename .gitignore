@@ -6,6 +6,7 @@
 /tests/kcheck
 /tests/isabench
 /tests/membw
+/tests/gemvbench
 /tests/snapcheck
 /tests/chunkbench
 /tests/jsoncheck

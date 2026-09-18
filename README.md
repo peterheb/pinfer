@@ -302,12 +302,18 @@ is 3.4× the Pi 400's, which is what an in-order core costs.
 | Mac mini M4 Pro | `neon-dp` | granite-4.0-1b q4_1 | 394 tok/s | 48.2 tok/s |
 | Mac mini M4 Pro | `neon-dp` | granite-4.2-3b q4_1 | 208 tok/s | 39.4 tok/s |
 | x86-64, 32 cores, gcc | `ref` | MiniCPM5-1B | 146 tok/s | 68 tok/s |
-| Ryzen 9 9950X, 16 cores, WSL2, gcc 15 | `avx2` | MiniCPM5-1B | 1143 tok/s | 91.8 tok/s |
-| Ryzen 9 9950X | `avx2` | LFM2.5-1.2B QAD | 804 tok/s | 84.2 tok/s |
-| Ryzen 9 9950X | `avx2` | Spark-X2.5-1.7B | 569 tok/s | 50.8 tok/s |
+| Ryzen 9 9950X, 16 cores, WSL2, gcc 15 | `avx2` | MiniCPM5-1B q4_k/q6_k | 1321 tok/s | 103.2 tok/s |
+| Ryzen 9 9950X | `avx2` | LFM2.5-1.2B QAD q4_0 | 949 tok/s | 90.6 tok/s |
+| Ryzen 9 9950X | `avx2` | Spark-X2.5-1.7B q6_k | 611 tok/s | 44.2 tok/s |
 
-The `ref` row is not a benchmark: `ref` is the definition of correct, written
-to be obvious rather than fast, and gcc happens to auto-vectorise its int8 dot.
+The Ryzen rows are 2026-09-18, the day `avx2` got real kernels for q4_0, q4_k
+and q6_k — until then those three types ran a scalar loop there, as they had
+on the ARMv8.0 boards, and the K-quant files decoded at 6–14% of the box's
+bandwidth; they reach 73–94% now, and moving the prefill panel's adds into
+int16 bought every file, q4_1 included, 8–15% of prefill on top
+(`backend/avx2/CLIMB.md`). The `ref` row is not a benchmark: `ref` is the
+definition of correct, written to be obvious rather than fast, and gcc
+happens to auto-vectorise its int8 dot.
 It is what makes template, tokenizer, converter and adapter work possible on a
 laptop. The Pi 5 rows are the end of a hill-climb whose every step, kept or
 rejected, is in `backend/neon-dp/CLIMB.md`; the last 5% of prefill came from
