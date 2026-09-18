@@ -328,3 +328,120 @@ One note on a file that is not this backend's fault:
 backends, because 130072 is past that model's 64402-token vocabulary and the
 embedding lookup reads whatever follows the tensor. In-range ids agree to 1e-4
 on the fp32 path.
+
+---
+
+# Real kernels for q4_0, q4_k and q6_k — 2026-09-18
+
+Three of the five weight types this backend loads reach `pn_k_gemm_i8` and fall
+into a scalar "correct, not fast" loop: `q4_0` (every LFM2.5), `q4_k` and
+`q6_k` (every K-quant build and the MiniCPM5 repacks). `pn_k_dequant_row` is
+scalar for the same three. Only `q8_0` and `q4_1` have the
+VPMADDUBSW/VPMADDWD kernels. This section is the baseline, taken before a
+line of `kernels.c` was changed.
+
+## The box, in this window
+
+Same machine as the sections above (Ryzen 9 9950X, 16 cores / 32 threads,
+WSL2, gcc 15.2.0, `-mavx2 -mfma -mf16c`). `tests/membw` on
+`models/minicpm5-1b.pnf`, one sweep, this session:
+
+| threads | GB/s | | threads | GB/s |
+|---|---|---|---|---|
+| 1 | 50.96 | | 12 | 72.29 |
+| 2 | 59.47 | | 13 | 73.41 |
+| 4 | 62.98 | | **14** | **74.21** |
+| 8 | 63.60 | | 16 | 73.71 |
+| 10 | 68.19 | | 20 | 72.27 |
+
+and per file at 16 threads: lfm2.5-350m **78.74**, granite-4.0-350m 74.85,
+llama-3.2-1b 69.33, minicpm5-1b 74.29, lfm2.5-1.2b 74.88, qwen3.5-2b 73.26.
+That is the same 69–79 GB/s band the earlier sections measured (72.81 on
+minicpm5-1b then, 74.29 now), so the hazard section's 5% session drift is the
+right size and every ratio below is quoted against this window.
+
+## The files, and what they are made of
+
+`pinfer info -v`, bytes by tensor type:
+
+| file | q4_0 | q4_1 | q4_k | q6_k | q8_0 | read/token |
+|---|---|---|---|---|---|---|
+| lfm2.5-350m | 69.3% | | | | 30.6% | 231.9 MB |
+| lfm2.5-1.2b | 80.3% | | | | 19.6% | 723.4 MB |
+| granite-4.0-350m | | | | **99.9%** | | 289.2 MB |
+| llama-3.2-1b (+imatrix) | | | 46.2% | 53.7% | | 836.6 MB |
+| minicpm5-1b (Q4_K_M repack) | | | 65.1% | 34.9% | | 570.1 MB |
+| qwen3.5-2b (the yardstick) | | 61.0% | | | 38.5% | 1403.9 MB |
+
+`llama-3.2-1b` is 46/54 by file bytes rather than the 69/31 the brief quotes,
+because its 128256-row embedding is tied to the `lm_head` and is q6_k; by
+*layer* tensors it is 69% q4_k. Either way both types are load bearing, which
+is what the file was picked for.
+
+## Baseline
+
+`./pinfer bench <file> --no-warm -t 16`, five runs each, one process at a
+time, file read once first so `--no-warm` measures DRAM and not the disk.
+Medians, and the spread as (max − min) / median:
+
+| file | prefill tok/s | spread | decode tok/s | spread |
+|---|---|---|---|---|
+| lfm2.5-350m (q4_0) | **450.2** | 8.8% | **244.5** | 4.6% |
+| lfm2.5-1.2b (q4_0) | **146.5** | 2.5% | **80.4** | 2.1% |
+| granite-4.0-350m (q6_k) | **26.0** | 1.5% | **16.3** | 1.8% |
+| llama-3.2-1b (q4_k/q6_k) | **21.0** | 0.5% | **10.7** | 0.9% |
+| minicpm5-1b (q4_k/q6_k) | **56.1** | 0.9% | **17.9** | 2.2% |
+| qwen3.5-2b (q4_1, yardstick) | **620.7** | 2.5% | **43.1** | 0.9% |
+
+and the same runs in milliseconds, which is what the ABBA comparisons below
+are paired on:
+
+| file | prefill ms (5) | median | decode ms (5) | median |
+|---|---|---|---|---|
+| lfm2.5-350m | 1093.0 1132.2 1137.4 1163.4 1193.5 | **1137.4** | 255.1 258.5 261.7 266.4 267.0 | **261.7** |
+| lfm2.5-1.2b | 3438.4 3481.6 3494.0 3504.1 3524.2 | **3494.0** | 794.3 795.3 796.2 796.8 810.9 | **796.2** |
+| granite-4.0-350m | 19378.7 19670.7 19683.8 19684.4 19696.3 | **19683.8** | 3896.4 3922.1 3934.1 3944.7 3971.1 | **3934.1** |
+| llama-3.2-1b | 24254.1 24287.0 24335.5 24370.7 24389.3 | **24335.5** | 5950.2 5951.8 5994.2 6004.3 6008.2 | **5994.2** |
+| minicpm5-1b | 9062.8 9096.4 9119.4 9124.0 9148.3 | **9119.4** | 3529.3 3548.3 3567.6 3580.5 3622.5 | **3567.6** |
+| qwen3.5-2b | 817.2 821.1 824.8 827.7 837.7 | **824.8** | 1474.4 1480.9 1483.4 1484.8 1486.8 | **1483.4** |
+
+**How far off the floor the three scalar types are.** Decode reads every
+weight once, so `read/token ÷ ms/token` is the rate the kernel achieves and
+`membw` on the same file is the ceiling:
+
+| file | MB/token | ms/token | implied GB/s | `membw` | of ceiling |
+|---|---|---|---|---|---|
+| qwen3.5-2b (q4_1, has a kernel) | 1403.9 | 23.18 | 63.5 | 73.26 | **87%** |
+| lfm2.5-350m (q4_0) | 231.9 | 4.09 | 59.5 | 78.74 | 76% |
+| lfm2.5-1.2b (q4_0) | 723.4 | 12.44 | 60.9 | 74.88 | 81% |
+| minicpm5-1b (q4_k/q6_k) | 570.1 | 55.74 | **10.7** | 74.29 | **14%** |
+| llama-3.2-1b (q4_k/q6_k) | 836.6 | 93.66 | **9.4** | 69.33 | **13%** |
+| granite-4.0-350m (q6_k) | 289.2 | 61.47 | **4.9** | 74.85 | **6%** |
+
+The two q4_0 files are *not* the disaster the K-quants are, and that is worth
+knowing before writing anything: gcc auto-vectorises the q4_0 scalar loop
+(sixteen `uint8` lanes, a mask, a shift, two widening multiplies) well enough
+to reach 76–81% of `membw` on decode. Prefill is where q4_0 is broken — 450
+tok/s on lfm2.5-350m where the same model as q4_1 measured 2698 in the
+section above, and 146 against 804 on lfm2.5-1.2b, because prefill is
+compute bound and the scalar loop never reaches the panel.
+
+The K-quants are broken in both directions. `tests/gemvbench` on
+granite-4.0-350m, one decode step's matmuls, 16 readers, three passes:
+**2.81 / 2.51 / 2.68 GB/s** against a 74.85 GB/s ceiling — **26× off**.
+
+So the prize, stated before the edit:
+
+* **q4_0 prefill** should reach the q4_1 panel's rate once the type gets into
+  the panel: ~2700 tok/s on lfm2.5-350m and ~800 on lfm2.5-1.2b, i.e. **5–6×**.
+* **q4_0 decode** has 19–24% of headroom to `membw`, no more.
+* **q4_k and q6_k decode** should land where q4_1's does, 85–95% of `membw`:
+  granite-4.0-350m **16.3 → ~140 tok/s**, llama-3.2-1b **10.7 → ~70**,
+  minicpm5-1b **17.9 → ~100**. That is **6–9×**.
+* **q4_k and q6_k prefill** should land where the panel puts q4_1, which on
+  this box is 8–9× `ref`: **20–40×** on these three files.
+
+`tests/gemvbench` builds here and is the fast instrument (a pass a second at
+T = 1, one decode step's matmuls and nothing else). `tests/isabench` does
+not — it is aarch64 inline asm and `#error`s on x86 — so the op counts below
+are read off the object file and the ISA tables, not measured on this box.
