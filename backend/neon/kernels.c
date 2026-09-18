@@ -847,15 +847,22 @@ static void pn_unpack_q4_row(int8_t *dst, const void *row, uint32_t cols) {
     float32x4_t d4 = vld1q_f32(pd + b * PN_PR);                                \
     float32x4_t m4 = has_min ? vld1q_f32(pm + b * PN_PR) : vdupq_n_f32(0)
 
+/* One block of one panel row against the column, in whichever of the two MAC
+ * forms the panel's contents allow. `nib` is a literal at the call site. */
+#define PN_PANEL_MAC(wa, wb_)                                                  \
+    (nib ? pn_mac32_nib(z, vreinterpretq_u8_s8(wa), vreinterpretq_u8_s8(wb_),  \
+                        va0, va1)                                              \
+         : pn_mac32(z, wa, wb_, va0, va1))
+
 /* one column against the four panel rows: lane r of acc is output row r */
 #define PN_PANEL_COL(acc, qp, dp, sp)                                          \
     do {                                                                       \
         const int8_t *A = (qp) + (size_t)b * PN_QK;                            \
         int8x16_t va0 = vld1q_s8(A), va1 = vld1q_s8(A + 16);                   \
-        int32x4_t ps0 = pn_mac32(z, w0, w1, va0, va1);                         \
-        int32x4_t ps1 = pn_mac32(z, w2, w3, va0, va1);                         \
-        int32x4_t ps2 = pn_mac32(z, w4, w5, va0, va1);                         \
-        int32x4_t ps3 = pn_mac32(z, w6, w7, va0, va1);                         \
+        int32x4_t ps0 = PN_PANEL_MAC(w0, w1);                                  \
+        int32x4_t ps1 = PN_PANEL_MAC(w2, w3);                                  \
+        int32x4_t ps2 = PN_PANEL_MAC(w4, w5);                                  \
+        int32x4_t ps3 = PN_PANEL_MAC(w6, w7);                                  \
         (acc) = vfmaq_f32((acc), vmulq_n_f32(d4, (dp)[b]),                     \
                           vcvtq_f32_s32(pn_fold4(ps0, ps1, ps2, ps3)));        \
         if (has_min) (acc) = vfmaq_n_f32((acc), m4, (sp)[b]);                  \
@@ -865,8 +872,8 @@ static void pn_unpack_q4_row(int8_t *dst, const void *row, uint32_t cols) {
  * the eight panel loads are amortised; that is 20 live vectors, which fits. */
 static inline void pn_panel_gemm(float *out, uint32_t out_stride, uint32_t r0,
                                  const int8_t *pq, const float *pd,
-                                 const float *pm, int has_min, uint32_t nb,
-                                 const pn_act8 *a) {
+                                 const float *pm, int has_min, int nib,
+                                 uint32_t nb, const pn_act8 *a) {
     const int32x4_t z = vdupq_n_s32(0);
     const uint32_t T = a->T;
     uint32_t t = 0;
@@ -973,8 +980,11 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
     uint32_t r = r0;
     for (; r + PN_PR <= r1; r += PN_PR) {
         pn_pack_panel(pq, pd, pm, wb + (size_t)r * row_bytes, row_bytes, type, cols);
-        if (type == PN_Q8_0) pn_panel_gemm(out, out_stride, r, pq, pd, pm, 0, nb, a);
-        else                 pn_panel_gemm(out, out_stride, r, pq, pd, pm, 1, nb, a);
+        /* q8_0 is the only type whose panel holds a full int8; the three
+         * four-bit types hand it 0..15 and get the five-op MAC. Both flags are
+         * literals here, so each call specialises. */
+        if (type == PN_Q8_0) pn_panel_gemm(out, out_stride, r, pq, pd, pm, 0, 0, nb, a);
+        else                 pn_panel_gemm(out, out_stride, r, pq, pd, pm, 1, 1, nb, a);
     }
 
     /* whatever is left over after the panels. q4_0 and q4_k read the packed

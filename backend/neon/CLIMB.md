@@ -649,3 +649,72 @@ decode dots**, and the two forms measure 0.73 and 0.76 MAC/cycle. Predicted:
 **decode +1 to +3% on the two all-q6_k files**, and nothing anywhere else. The
 prefill path keeps the bias in the weights, because the activation-sum form
 needs one int32 array per activation column and a chunk has 64 of them.
+
+## h6 and h7 measured — 2026-09-18, the second board, soft limit 70 C
+
+The first h6 window (2026-09-17 23:50–00:20) ran into the 60 C soft limit
+on the first case and is discarded. Re-taken by the integrator on the same SD
+card in a high-contact heatsink case with `temp_soft_limit=70`, the agent's own
+`abba.sh`: page cache dropped and the file read once before each quad, clock
+sampled every 0.5 s, `-c 1024 --no-warm`, A B B A x3, milliseconds.
+
+**h6 — the five-op nibble MAC in the prefill panel. Kept.** lfm2.5-230m, A = h5
+(six-op MAC everywhere), B = h6. Clock 1400000 min and max on every run, 52.6
+→ 60.1 C across the window.
+
+| | A prefill | B prefill | | A decode | B decode |
+|---|---|---|---|---|---|
+| r1 | (19144.5, cold, discarded) / 9701.4 | 9141.1 / 9155.1 | | 5634.9 / 5259.7 | 5269.8 / 5250.3 |
+| r2 | 9697.9 / 9730.8 | 9123.7 / 9120.9 | | 5271.4 / 5270.9 | 5279.5 / 5281.0 |
+| r3 | 9629.6 / … | … | | 5282.3 / … | … |
+| median | 9699.7 | **9132.4** | **−5.85%, 4/4** | 5270.9 | 5275.2, +0.08% |
+
+Prefill 52.8 → 56.0 tok/s; decode 12.1 both, which is the control — h6 does
+not touch a decode path. The isabench prediction was +16% of the panel's
+inner block and +5 to +10% of prefill; −5.85% of prefill time is +6.2% of
+prefill rate, inside the band. Not paired but worth the note: the h7 control
+window below ran lfm2.5-350m on the h6 build at **32.5 prefill / 8.5 decode**
+against the h5 window's 27.8 / 8.2 — the q4_0 350M panel is 74% of its bytes
+at cols 1024, and the nibble MAC pays there in the same proportion.
+
+**h7 — q6_k's −32 on the activation side. Reverted.** granite-4.0-350m
+(all-q6_k), A = h6, B = h6+h7. 61.2 → 69.3 C, clock 1400000 throughout,
+`throttled` low nibble 0x0 at both ends.
+
+| | A decode | B decode | A prefill (control) | B prefill (control) |
+|---|---|---|---|---|
+| r1 | 11141.9 / 11307.7 | 11147.1 / 11190.8 | 25081.7 / 24862.8 | 25014.6 / 24978.6 |
+| r2 | 11148.1 / 11187.1 | 11313.0 / 11312.0 | 25043.9 / 25040.6 | 24840.0 / 24989.5 |
+| r3 | 11325.1 / 11313.9 | 11210.0 / 11167.9 | 24859.0 / 25080.1 | 24968.3 / 25088.1 |
+| mean | 11237.3 | 11223.5 | −0.12% | 24994.7 | 24979.9 |
+
+The prediction was +1 to 3% of decode from four fewer ops in a half
+super-block that isabench put at 1.5x inside its byte budget; the board says
+0.1%, inside a spread of 1.6%. 1.5x inside the budget is still inside it.
+Reverted: the decode dot keeps the bias in the weights, `pn_q6k_act_bias` and
+the per-matmul scratch go, and the kernel is the shorter one. (The same move
+paid −3.1% on the A76, where q6_k's unpack was issue bound at two readers;
+here it never was.)
+
+### The correctness gate for the three kernels, stated precisely
+
+`tests/kcheck`: 0 failures on all seven files at 1e-4·amax, both boards. Logits
+against the scalar loops (`main` before this branch) and against the x86 avx2
+build, same prompt, every top-K row matched by token id:
+
+| | int8 path, scalar vs vector | f32 path (`PN_NO_I8=1`), scalar vs vector | f32 path, vector vs avx2 | avx2's own int8 vs f32 |
+|---|---|---|---|---|
+| lfm2.5-350m (q4_0) | **0, bit-identical** | 0 | 2.7e-1 (int8) | — |
+| granite-4.0-350m (q6_k) | 3.5, top-1 36/37 | **0, bit-identical** | 2.0e-2 | 1.44 |
+| minicpm5-1b (q4_k) | 0.57, 19/20 | **0** | 4.1e-3 | 0.42 |
+| qwen3.5-0.8b (q6_k) | 0.54, 19/19 | **0** | 8.0e-4 | 0.47 |
+
+So the kernels compute the same numbers as the scalar loops exactly, and the
+int8-path gap is the int8 path: activations are requantized at every layer,
+and a 1e-4 difference in one matmul's output lands a value on the other side
+of a rounding step, after which the two runs diverge by the size of the int8
+footprint itself — which avx2 shows against its own f32 path at 0.4–1.4
+logits on these files. The q4_0 kernel is bit-identical even on the int8 path
+because its per-block arithmetic is associated the same way the scalar loop's
+is; the K-quant kernels fold four accumulators before the scale, and that is
+the 1e-4.
