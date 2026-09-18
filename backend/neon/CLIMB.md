@@ -624,3 +624,28 @@ Three things fall out, and they set the rest of this climb:
   activation register — so the part that is left is the five-op nibble MAC,
   **+16% of the panel's inner block**, and it is a C change and not an asm one.
   h6.
+
+## h6 and h7, stated before the edit
+
+**h6 — the panel's MAC is the six-op q8_0 one at every type, and three of the
+four types hand it nibbles.** A q4_0, q4_1 or q4_k panel row holds 0..15, so
+four products fit in an int16 lane and one drain serves where two were used.
+That is 16 of the block's 96 MAC ops, and because SADALP is half rate on this
+core it is 32 of its 270 cycles rather than 16. isabench prices the block at
+2.15 MAC/cycle in gcc's order and **2.49 in the same order with the five-op
+MAC, +16%**. Prefill is not all panel — attention, the conv, the norms and the
+activation quantiser are in it too — so predicted: **prefill +5 to +10% on the
+three four-bit files, decode unchanged** (decode never touches the panel).
+`backend/neon/CLIMB.md` H3 measured the same idea on an A72 at +2.5% of the
+panel rate and +1.3% of prefill and reverted it as not worth a second helper;
+the A53 answers differently because SADALP costs it double.
+
+**h7 — q6_k's -32 on the activation side rather than in the weights.** The
+first commit of this branch put it in the weights and predicted the difference
+would be below the noise, because it is one issue slot per 32 weights out of
+fifteen. isabench disagrees with the denominator: the q6_k half super-block is
+**175 cycles against a 262-cycle byte budget, 1.5x, the tightest of the four
+decode dots**, and the two forms measure 0.73 and 0.76 MAC/cycle. Predicted:
+**decode +1 to +3% on the two all-q6_k files**, and nothing anywhere else. The
+prefill path keeps the bias in the weights, because the activation-sum form
+needs one int32 array per activation column and a chunk has 64 of them.
