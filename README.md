@@ -11,7 +11,7 @@ $ ./pinfer models/minicpm5-1b.pnf "why is the sky blue?"
 
 On a Raspberry Pi 5 that answers at **17.2 tokens a second**, quicker than you
 read, on a computer with no network connection and no account anywhere. On a
-Pi 3 from 2016 a 230M model answers at 10.4 tok/s in 195 MB of RAM.
+Pi 3 from 2016 a 230M model answers at 11.6 tok/s in 195 MB of RAM.
 
 ## What this is
 
@@ -224,25 +224,73 @@ processes averaged. SmolLM3-3B at 2.04 GB is just under the line and held
 5.7 tok/s in all five runs, 89% of its byte ceiling; below that none of this
 happens and the spread is the 1% quoted above.
 
-**The older boards**, backend `neon`, four threads, medians of three. Peak RSS
-decides whether a file runs on the Pi 3 at all.
+**The older boards**, backend `neon`, all four cores, re-benched 2026-09-18 on
+the files that ship: the page cache dropped and the file read once, then five
+`--no-warm` runs, medians, the clock sampled through every run and never
+below its nominal (1.8 GHz on the Pi 400, 1.4 on the Pi 3 with
+`temp_soft_limit=70` in a heatsink case). Peak RSS decides whether a file
+runs on the Pi 3 at all.
 
-| board | `membw` | model | read/token | prefill | decode | RSS |
-|---|---|---|---|---|---|---|
-| Pi 400 (4× A72) | 3.65 GB/s | LFM2.5-350M QAD-Q4_0 | 249.9 MB | 64.7 tok/s | 12.0 tok/s | |
-| | | SmolLM2-360M q4_1 | 249.2 MB | 53.6 tok/s | 10.4 tok/s | |
-| | | MiniCPM5-1B Q4_K_M | 677.3 MB | 27.3 tok/s | 4.4 tok/s | |
-| Pi 3 (4× A53, `-c 1024`) | 2.60 GB/s | LFM2.5-230M q4_1 | 179.2 MB | 44.4 tok/s | 10.4 tok/s | 195 MB |
-| | | LFM2.5-350M QAD-Q4_0 | 249.9 MB | 25.4 tok/s | 7.7 tok/s | 265 MB |
+| Pi 400 (4× A72), `membw` 3.64 GB/s | read/token | prefill | decode | RSS |
+|---|---|---|---|---|
+| LFM2.5-230M q4_0 | 161.7 MB | 115.8 tok/s | **18.4 tok/s** | 233 MB |
+| LFM2.5-350M q4_0 | 231.9 MB | 70.0 | 12.9 | 302 MB |
+| SmolLM2-135M q8_0 | 145.3 MB | 144.7 | 18.0 | 253 MB |
+| SmolLM2-360M q8_0 | 385.8 MB | 56.4 | 6.7 | 555 MB |
+| Granite 4.0-350m q6_k | 289.2 MB | 38.9 | 10.1 | 430 MB |
+| MiniCPM5-1B q4_k/q6_k | 570.1 MB | 26.8 | 5.3 | 704 MB |
+| Qwen3.5-0.8B q6_k | 620.4 MB | 19.6 | 4.5 | 773 MB |
+
+| Pi 3B+ (4× A53), `membw` 2.58 GB/s, `-c 1024` | read/token | prefill | decode | RSS |
+|---|---|---|---|---|
+| LFM2.5-230M q4_0 | 161.7 MB | 56.0 tok/s | **11.6 tok/s** | 195 MB |
+| LFM2.5-350M q4_0 | 231.9 MB | 33.0 | 8.5 | 265 MB |
+| SmolLM2-135M q8_0 | 145.3 MB | 66.5 | 10.8 | 184 MB |
+| SmolLM2-360M q8_0 | 385.8 MB | 27.0 | 4.4 | 433 MB |
+| Granite 4.0-350m q6_k | 289.2 MB | 20.5 | 5.7 | 345 MB |
+| MiniCPM5-1B q4_k/q6_k | 570.1 MB | 12.8 | 3.3 | 630 MB |
+| Qwen3.5-0.8B q6_k | 620.4 MB | 10.4 | 2.8 | 735 MB |
+
+Two things behind those tables. **Until 2026-09-18 this backend had no
+vector kernel for q4_0, q4_k or q6_k** — each ran a scalar loop that was
+correct and 2–26× slow, so the week's move to those types had made every
+such file slower on a Pi 3 or Pi 4 on fewer bytes (LFM2.5-230M at 9.9 / 7.1
+tok/s on the Pi 3, Granite 4.0-350m at 0.8 / 0.6). The kernels exist now, in
+the four-block SMULL/SMLAL/SADALP shape the q4_1 one uses, and the q4_0 rows
+sit exactly where the byte ledger puts them: on the Pi 3 the q4_1 repack of
+the same 230M reads 55.8 / 11.2 in the same window, so 7% fewer bytes bought
+3.6% of decode, because the 10.7 ms of a Pi 3 token that is not weight bytes
+does not care what format the weights are in.
+
+**And the A53 was audited, instruction for instruction**, which is what the
+Pi 3 was for. `tests/isabench` now builds on ARMv8.0 and prices what the core
+actually issues: `SADALP` is half rate where every other vector op is one a
+cycle; a 128-bit op occupies both FP ports and 64-bit lanes pair but still
+lose (1.87 ops of half the width is 0.93 of the rate); a load and a vector op
+do not dual-issue at all; post-increment addressing costs a cycle a load off
+one pointer; `PRFM` is nearly free. Against that, gcc 14.2 got the four things
+a hand scheduler wants — it round-robins the four accumulator chains, seeds
+with `SADDLP`, pairs loads into `LDP`, finds the one-instruction bit select —
+and got two wrong, only one of which matters: it spills in the q6_k dot and
+the panel, and it cannot know a nibble panel holds 0..15, where four products
+fit an int16 lane and one `SADALP` drains a block instead of two. **Every
+decode kernel on this core sits 1.9–4× inside its memory budget, so a
+hand-ordered version that is 9–13% faster on an L1-resident block buys
+nothing in a token** — measured, on the B/F line to 1–2% on the q4 files —
+and the room is in the prefill panel, where the nibble MAC is a C change
+gcc could not make and measured −5.9% of prefill time on the Pi 3, 4/4
+pairs. The asm blocks were priced and not written; `backend/neon/CLIMB.md`
+has the audit, the isabench tables and every row.
 
 A least-squares fit of `t = bytes/B + F` over those files — the method
 `pinfer-tools decodefit` uses, run on each board's own numbers, arithmetic in
 `backend/neon/CLIMB.md` — gives **Pi 400: B = 3.32 GB/s (91% of `membw`),
-F = 3.5 ms** and **Pi 3: B = 2.10 GB/s, F = 10.7 ms**. The Pi 3's gemv gives up
-nothing: its 2.60 GB/s peak needs exactly two readers while the model needs
-more than two cores for everything that is not weight bytes, so 2.10 is 99% of
-the 2.12 GB/s four threads can reach. Its F is 3.4× the Pi 400's, which is what
-an in-order core costs.
+F = 3.5 ms** and **Pi 3: B = 2.10 GB/s, F = 10.7 ms**, and the new kernels
+land on it: 99–102% of the line on the q4 files, 88–92% on the two q6_k ones.
+The Pi 3's gemv gives up nothing: its 2.60 GB/s peak needs exactly two
+readers while the model needs more than two cores for everything that is not
+weight bytes, so 2.10 is 99% of the 2.12 GB/s four threads can reach. Its F
+is 3.4× the Pi 400's, which is what an in-order core costs.
 
 **Two hosts that are not the target**, for scale:
 
@@ -268,10 +316,12 @@ link-time optimisation across the backend seam, not from the kernels.
 ## Which model on which board
 
 Memory decides this, not the kernels. Resident set at `-c 1024`, measured with
-`/usr/bin/time -v ./pinfer bench`: **192 MB** for LFM2.5-230M, **270 MB** for
-the 350M and **790 MB** for the 1.2B at q4_1. So the Pi Zero 2 W (512 MB) runs
-the 230M at `-c 1024`, the Pi 3 (1 GB) the 230M and the 350M, a Pi 4 the 350M,
-the 1.2B, SmolLM2-360M and MiniCPM5-1B, and a Pi 5 anything up to about 4B.
+`/usr/bin/time -v ./pinfer bench`: **195 MB** for LFM2.5-230M, **265 MB** for
+the 350M, 345 MB for Granite 4.0-350m, 630 MB for MiniCPM5-1B and 735 MB for
+Qwen3.5-0.8B, all at `-c 1024` on the files that ship. So the Pi Zero 2 W
+(512 MB) runs the 230M and the 350M at `-c 1024`, the Pi 3 (1 GB, about
+760 MB free) everything up to Qwen3.5-0.8B, a Pi 4 those plus the 1.2B, and a
+Pi 5 anything up to about 4B.
 
 **The KV cache is the thing that grows**, and the architecture decides how
 fast. `pinfer info` prints the rate, counting only the layers whose cache
