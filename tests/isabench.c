@@ -28,7 +28,20 @@
  */
 #define _GNU_SOURCE
 #if !defined(__aarch64__)
-#error "tests/isabench is A76 inline asm: build it on the board"
+#error "tests/isabench is aarch64 inline asm: build it on the board"
+#endif
+
+/* The dot-product sequences are ARMv8.2 and the assembler rejects them on an
+ * ARMv8.0 target, which is every A53 and A72 board in the fleet. They are
+ * guarded rather than dropped: on a Pi 5 the file still asks the A76 every
+ * question it asked before, and on a Pi 3 it asks the ARMv8.0 questions
+ * instead — what SMULL/SMLAL/SADALP issue at, whether 64-bit lanes pair,
+ * which addressing mode the one AGU likes, and what the decode dots and the
+ * prefill panel cost in that instruction set. */
+#ifdef __ARM_FEATURE_DOTPROD
+#define PN_DOT 1
+#else
+#define PN_DOT 0
 #endif
 
 #include <stdio.h>
@@ -55,7 +68,7 @@ static double sys_mhz(void) {
 #define VCLOB \
     "v0","v1","v2","v3","v4","v5","v6","v7","v8","v9","v10","v11","v12","v13",\
     "v14","v15","v16","v17","v18","v19","v20","v21","v22","v23","v24","v25",  \
-    "v26","v27","v28","v29","v30","v31"
+    "v26","v27","v28","v29","v30","v31","x9","x10"
 
 /* sixteen independent destinations */
 #define R16(s) s(16) s(17) s(18) s(19) s(20) s(21) s(22) s(23) \
@@ -101,9 +114,12 @@ static double name(uint64_t iters, const void *p) {                           \
 #define I_FRECPE(n)  "frecpe v" #n ".4s, v1.4s\n"
 #define I_TRN(n)     "trn1 v" #n ".4s, v0.4s, v1.4s\n"
 
+#if PN_DOT
 BENCH(b_sdot_v, "", R16(I_SDOT_V))
 BENCH(b_sdot_e, "", R16(I_SDOT_E))
 BENCH(b_udot_v, "", R16(I_UDOT_V))
+#endif
+
 BENCH(b_mla_v,  "", R16(I_MLA_V))
 BENCH(b_fmla_v, "", R16(I_FMLA_V))
 BENCH(b_fmla_e, "", R16(I_FMLA_E))
@@ -179,6 +195,7 @@ BENCH(b_ldpq, "", LDP8Q)
 #define C8(s)  s(16) s(17) s(18) s(19) s(20) s(21) s(22) s(23) \
                s(16) s(17) s(18) s(19) s(20) s(21) s(22) s(23)
 
+#if PN_DOT
 BENCH(b_sdot_c1, "", C1(I_SDOT_E))
 BENCH(b_sdot_c2, "", C2(I_SDOT_E))
 BENCH(b_sdot_c3, "", C3(I_SDOT_E))
@@ -186,12 +203,15 @@ BENCH(b_sdot_c4, "", C4(I_SDOT_E))
 BENCH(b_sdot_c5, "", C5(I_SDOT_E))
 BENCH(b_sdot_c6, "", C6(I_SDOT_E))
 BENCH(b_sdot_c8, "", C8(I_SDOT_E))
+#endif
+
 BENCH(b_fmla_c1, "", C1(I_FMLA_V))
 BENCH(b_fmla_c4, "", C4(I_FMLA_V))
 BENCH(b_fmla_c8, "", C8(I_FMLA_V))
 
 /* ---- do they share a pipe? ---------------------------------------------- */
 
+#if PN_DOT
 #define M_SDOT_ADD  R8A(I_SDOT_V) R8B(I_ADD_V)
 #define M_SDOT_FMLA R8A(I_SDOT_V) R8B(I_FMLA_V)
 #define M_SDOT_MLA  R8A(I_SDOT_V) R8B(I_MLA_V)
@@ -202,10 +222,13 @@ BENCH(b_fmla_c8, "", C8(I_FMLA_V))
     "ldr q28, [%[p], #64]\n"  "ldr q29, [%[p], #80]\n"  \
     "ldr q30, [%[p], #96]\n"  "ldr q31, [%[p], #112]\n"
 #define M_SDOTE_ADD R8A(I_SDOT_E) R8B(I_ADD_V)
+#endif
+
 
 #define M_SDOT_SCVTF R8A(I_SDOT_V) R8B(I_SCVTF)
 #define M_SDOT_FCVTL R8A(I_SDOT_V) R8B(I_FCVTL)
 
+#if PN_DOT
 BENCH(b_mix_sdot_scvtf, "", M_SDOT_SCVTF)
 BENCH(b_mix_sdot_fcvtl, "", M_SDOT_FCVTL)
 BENCH(b_mix_sdot_add,  "", M_SDOT_ADD)
@@ -213,7 +236,10 @@ BENCH(b_mix_sdot_fmla, "", M_SDOT_FMLA)
 BENCH(b_mix_sdot_mla,  "", M_SDOT_MLA)
 BENCH(b_mix_sdot_ldq,  "", M_SDOT_LDQ)
 BENCH(b_mix_sdote_add, "", M_SDOTE_ADD)
+#endif
 
+
+#if PN_DOT
 /* ---- the panel's own block ---------------------------------------------- */
 /*
  * PN_PANEL_LOADW + four PN_PANEL_COLs, instruction for instruction, over an
@@ -658,6 +684,369 @@ BENCH(b_pf_rr4di, "", P_BLOCK_F_RR4DI)
 BENCH(b_panel_q8,   "", P_BLOCK_Q8)
 BENCH(b_panel_bare, "", P_BLOCK_BARE)
 BENCH(b_panel8,     "", P_BLOCK8)
+#endif
+
+
+/* ---- ARMv8.0: the instruction set backend/neon actually has -------------- */
+/*
+ * Everything above is the A76's. These are the questions an ARMv8.0 core has
+ * to answer, and they are different questions: there is no SDOT, so 32 int8
+ * MACs cost six ops through int16 (or five when both operands' magnitudes let
+ * four products share a lane), and on an in-order A53 a 128-bit vector op
+ * takes both FP ports while a 64-bit one can pair with another. One AGU
+ * allows one memory op a cycle and L1D hands over eight bytes of it, so `ldr
+ * q` against `ldr d` prices the port and not the instruction.
+ *
+ * The blocks at the end are the kernels themselves, instruction for
+ * instruction: the q8_0 and q4_0 decode groups and the prefill panel's inner
+ * block, each in the order gcc emits from the intrinsics (every load hoisted
+ * to the top of the block, two int16 temporaries reused down the chain) and
+ * in a hand order (the four row groups' multiplies interleaved so the SADALP
+ * drains have something to sit behind, the loads spread one per multiply,
+ * post-increment addressing). Same multiset of instructions in each pair;
+ * only the order and the addressing mode move.
+ */
+#define I_SMULL(n)   "smull  v" #n ".8h, v0.8b, v1.8b\n"
+#define I_SMLAL(n)   "smlal  v" #n ".8h, v0.8b, v1.8b\n"
+#define I_SMLAL2(n)  "smlal2 v" #n ".8h, v0.16b, v1.16b\n"
+#define I_SADALP(n)  "sadalp v" #n ".4s, v2.8h\n"
+#define I_ADDP(n)    "addp   v" #n ".4s, v0.4s, v1.4s\n"
+#define I_ADDV_B(n)  "add    v" #n ".16b, v0.16b, v1.16b\n"
+#define I_AND_V(n)   "and    v" #n ".16b, v0.16b, v1.16b\n"
+#define I_USHR_V(n)  "ushr   v" #n ".16b, v0.16b, #4\n"
+#define I_BSL_V(n)   "bsl    v" #n ".16b, v0.16b, v1.16b\n"
+#define I_TBL_V(n)   "tbl    v" #n ".16b, {v0.16b}, v1.16b\n"
+#define I_ZIP_V(n)   "zip1   v" #n ".16b, v0.16b, v1.16b\n"
+#define I_UZP_V(n)   "uzp1   v" #n ".16b, v0.16b, v1.16b\n"
+/* the same shapes on D registers: 64-bit ops are what can pair on this core */
+#define I_ADD_D(n)   "add    v" #n ".8b, v0.8b, v1.8b\n"
+#define I_MLA_D(n)   "mla    v" #n ".2s, v0.2s, v1.2s\n"
+#define I_FMLA_D(n)  "fmla   v" #n ".2s, v0.2s, v1.2s\n"
+
+BENCH(b_smull,  "", R16(I_SMULL))
+BENCH(b_smlal2, "", R16(I_SMLAL2))
+BENCH(b_sadalp, "", R16(I_SADALP))
+BENCH(b_addp,   "", R16(I_ADDP))
+BENCH(b_addb,   "", R16(I_ADDV_B))
+BENCH(b_andv,   "", R16(I_AND_V))
+BENCH(b_ushr,   "", R16(I_USHR_V))
+BENCH(b_bsl,    "", R16(I_BSL_V))
+BENCH(b_tbl,    "", R16(I_TBL_V))
+BENCH(b_zip,    "", R16(I_ZIP_V))
+BENCH(b_uzp,    "", R16(I_UZP_V))
+BENCH(b_add_d,  "", R16(I_ADD_D))
+BENCH(b_mla_d,  "", R16(I_MLA_D))
+BENCH(b_fmla_d, "", R16(I_FMLA_D))
+
+/* how many independent int16 accumulators the multiply chain needs */
+BENCH(b_smlal_c1, "", C1(I_SMLAL))
+BENCH(b_smlal_c2, "", C2(I_SMLAL))
+BENCH(b_smlal_c4, "", C4(I_SMLAL))
+BENCH(b_smlal_c8, "", C8(I_SMLAL))
+BENCH(b_sadalp_c1, "", C1(I_SADALP))
+BENCH(b_sadalp_c2, "", C2(I_SADALP))
+BENCH(b_sadalp_c4, "", C4(I_SADALP))
+
+/* does a vector op pair with a load, and does a 64-bit one pair with a
+ * 64-bit load? The mixes are eight and eight, so a pair that dual-issues
+ * finishes in eight cycles and one that does not in sixteen. */
+#define A_LDQ8 \
+    "ldr q24, [%[p], #0]\n"   "ldr q25, [%[p], #16]\n"  \
+    "ldr q26, [%[p], #32]\n"  "ldr q27, [%[p], #48]\n"  \
+    "ldr q28, [%[p], #64]\n"  "ldr q29, [%[p], #80]\n"  \
+    "ldr q30, [%[p], #96]\n"  "ldr q31, [%[p], #112]\n"
+#define A_LDD8 \
+    "ldr d24, [%[p], #0]\n"   "ldr d25, [%[p], #8]\n"   \
+    "ldr d26, [%[p], #16]\n"  "ldr d27, [%[p], #24]\n"  \
+    "ldr d28, [%[p], #32]\n"  "ldr d29, [%[p], #40]\n"  \
+    "ldr d30, [%[p], #48]\n"  "ldr d31, [%[p], #56]\n"
+#define A_PRFM8 \
+    "prfm pldl1keep, [%[p], #64]\n"  "prfm pldl1keep, [%[p], #128]\n" \
+    "prfm pldl1keep, [%[p], #192]\n" "prfm pldl1keep, [%[p], #256]\n" \
+    "prfm pldl1keep, [%[p], #320]\n" "prfm pldl1keep, [%[p], #384]\n" \
+    "prfm pldl1keep, [%[p], #448]\n" "prfm pldl1keep, [%[p], #0]\n"
+#define M_SMULL_LDQ R8A(I_SMULL) A_LDQ8
+#define M_ADDB_LDQ  R8A(I_ADDV_B) A_LDQ8
+#define M_ADDD_LDD  R8A(I_ADD_D) A_LDD8
+#define M_ADDB_ADDB R8A(I_ADDV_B) R8B(I_ADDV_B)
+#define M_ADDD_ADDD R8A(I_ADD_D) R8B(I_ADD_D)
+#define M_ADDB_PRFM R8A(I_ADDV_B) A_PRFM8
+BENCH(b_mix_smull_ldq, "", M_SMULL_LDQ)
+BENCH(b_mix_addb_ldq,  "", M_ADDB_LDQ)
+BENCH(b_mix_addd_ldd,  "", M_ADDD_LDD)
+BENCH(b_mix_addb_addb, "", M_ADDB_ADDB)
+BENCH(b_mix_addd_addd, "", M_ADDD_ADDD)
+BENCH(b_mix_addb_prfm, "", M_ADDB_PRFM)
+
+/* post-increment against a 12-bit immediate offset, same sixteen loads */
+#define A_LDQ16_PI \
+    "mov x9, %[p]\n" \
+    "ldr q16, [x9], #16\n" "ldr q17, [x9], #16\n" \
+    "ldr q18, [x9], #16\n" "ldr q19, [x9], #16\n" \
+    "ldr q20, [x9], #16\n" "ldr q21, [x9], #16\n" \
+    "ldr q22, [x9], #16\n" "ldr q23, [x9], #16\n" \
+    "ldr q24, [x9], #16\n" "ldr q25, [x9], #16\n" \
+    "ldr q26, [x9], #16\n" "ldr q27, [x9], #16\n" \
+    "ldr q28, [x9], #16\n" "ldr q29, [x9], #16\n" \
+    "ldr q30, [x9], #16\n" "ldr q31, [x9], #16\n"
+#define A_LDD16_PI \
+    "mov x9, %[p]\n" \
+    "ldr d16, [x9], #8\n" "ldr d17, [x9], #8\n" \
+    "ldr d18, [x9], #8\n" "ldr d19, [x9], #8\n" \
+    "ldr d20, [x9], #8\n" "ldr d21, [x9], #8\n" \
+    "ldr d22, [x9], #8\n" "ldr d23, [x9], #8\n" \
+    "ldr d24, [x9], #8\n" "ldr d25, [x9], #8\n" \
+    "ldr d26, [x9], #8\n" "ldr d27, [x9], #8\n" \
+    "ldr d28, [x9], #8\n" "ldr d29, [x9], #8\n" \
+    "ldr d30, [x9], #8\n" "ldr d31, [x9], #8\n"
+BENCH(b_ldrq_pi, "", A_LDQ16_PI)
+BENCH(b_ldrd_pi, "", A_LDD16_PI)
+
+/* ---- the ARMv8.0 kernels, instruction for instruction ------------------- */
+
+/* 32 int8 MACs is six ops here: two products per int16 lane is the limit
+ * (128*127*2 = 32512), so the pair of drains is not optional. A nibble panel
+ * gets five instead, because four products of a 0..15 nibble by a +-127
+ * activation are 7620 and fit in one lane. The `S` forms below are what gcc
+ * emits: it turns the zero-seeded first drain into SADDLP, which needs no
+ * MOVI to seed and carries no dependency on one.
+ */
+#define A_FOLD4 \
+    "addp v2.4s, v20.4s, v21.4s\n" \
+    "addp v3.4s, v22.4s, v23.4s\n" \
+    "addp v2.4s, v2.4s, v3.4s\n" \
+    "scvtf v2.4s, v2.4s\n"
+
+/* --- the prefill panel: PN_PANEL_LOADW + four PN_PANEL_COLs, in the shape
+ * gcc 14.2 actually emits from the intrinsics: the eight weight loads paired
+ * into four LDPs, the fp32 scale and min as two LDRs, and the zero-seeded
+ * first accumulate folded into SADDLP so there is no MOVI to seed and no
+ * dependency on it. v8..v15 the four rows' 32 weights, v6/v7 their scale and
+ * min, v16..v19 the four columns' float accumulators, 512 MACs a block.
+ *
+ * `6op` is what the shipped kernel asks for at every type: two products per
+ * int16 lane, so two drains. `5op` is the nibble form, valid for q4_0, q4_1
+ * and q4_k because their panels hold 0..15 and four products fit in a lane.
+ * `ilv` gives the four row groups a temporary each instead of reusing two,
+ * which is the only thing about the order a hand scheduler would change. */
+#define A_PLOADW \
+    "ldp q8,  q9,  [%[p], #0]\n"   "ldp q10, q11, [%[p], #32]\n" \
+    "ldp q12, q13, [%[p], #64]\n"  "ldp q14, q15, [%[p], #96]\n" \
+    "ldr q6,  [%[p], #128]\n" "ldr q7,  [%[p], #144]\n"
+#define A_M32S(acc, t0, t1, w0, w1, a0, a1) \
+    "smull  v" #t0 ".8h, v" #w0 ".8b,  v" #a0 ".8b\n"  \
+    "smlal2 v" #t0 ".8h, v" #w0 ".16b, v" #a0 ".16b\n" \
+    "smull  v" #t1 ".8h, v" #w1 ".8b,  v" #a1 ".8b\n"  \
+    "smlal2 v" #t1 ".8h, v" #w1 ".16b, v" #a1 ".16b\n" \
+    "saddlp v" #acc ".4s, v" #t0 ".8h\n" \
+    "sadalp v" #acc ".4s, v" #t1 ".8h\n"
+#define A_M32S_MUL(t0, t1, w0, w1, a0, a1) \
+    "smull  v" #t0 ".8h, v" #w0 ".8b,  v" #a0 ".8b\n"  \
+    "smlal2 v" #t0 ".8h, v" #w0 ".16b, v" #a0 ".16b\n" \
+    "smull  v" #t1 ".8h, v" #w1 ".8b,  v" #a1 ".8b\n"  \
+    "smlal2 v" #t1 ".8h, v" #w1 ".16b, v" #a1 ".16b\n"
+#define A_M32S_DRN(acc, t0, t1) \
+    "saddlp v" #acc ".4s, v" #t0 ".8h\n" \
+    "sadalp v" #acc ".4s, v" #t1 ".8h\n"
+#define A_M32NS(acc, t0, w0, w1, a0, a1) \
+    "smull  v" #t0 ".8h, v" #w0 ".8b,  v" #a0 ".8b\n"  \
+    "smlal2 v" #t0 ".8h, v" #w0 ".16b, v" #a0 ".16b\n" \
+    "smlal  v" #t0 ".8h, v" #w1 ".8b,  v" #a1 ".8b\n"  \
+    "smlal2 v" #t0 ".8h, v" #w1 ".16b, v" #a1 ".16b\n" \
+    "saddlp v" #acc ".4s, v" #t0 ".8h\n"
+#define A_M32NS_MUL(t0, w0, w1, a0, a1) \
+    "smull  v" #t0 ".8h, v" #w0 ".8b,  v" #a0 ".8b\n"  \
+    "smlal2 v" #t0 ".8h, v" #w0 ".16b, v" #a0 ".16b\n" \
+    "smlal  v" #t0 ".8h, v" #w1 ".8b,  v" #a1 ".8b\n"  \
+    "smlal2 v" #t0 ".8h, v" #w1 ".16b, v" #a1 ".16b\n"
+#define A_PEPI(acc) \
+    A_FOLD4 \
+    "ldr s4, [%[p], #288]\n" "fmul v5.4s, v6.4s, v4.s[0]\n" \
+    "fmla v" #acc ".4s, v5.4s, v2.4s\n" \
+    "ldr s4, [%[p], #292]\n" "fmla v" #acc ".4s, v7.4s, v4.s[0]\n"
+#define A_PEPI_Q8(acc) \
+    A_FOLD4 \
+    "ldr s4, [%[p], #288]\n" "fmul v5.4s, v6.4s, v4.s[0]\n" \
+    "fmla v" #acc ".4s, v5.4s, v2.4s\n"
+#define A_PACT(o0, o1) \
+    "ldr q0, [%[p], #" #o0 "]\n" "ldr q1, [%[p], #" #o1 "]\n"
+#define A_PCOL6(acc, o0, o1) A_PACT(o0, o1) \
+    A_M32S(20, 24, 25, 8,  9,  0, 1) A_M32S(21, 24, 25, 10, 11, 0, 1) \
+    A_M32S(22, 24, 25, 12, 13, 0, 1) A_M32S(23, 24, 25, 14, 15, 0, 1) \
+    A_PEPI(acc)
+#define A_PCOL6Q8(acc, o0, o1) A_PACT(o0, o1) \
+    A_M32S(20, 24, 25, 8,  9,  0, 1) A_M32S(21, 24, 25, 10, 11, 0, 1) \
+    A_M32S(22, 24, 25, 12, 13, 0, 1) A_M32S(23, 24, 25, 14, 15, 0, 1) \
+    A_PEPI_Q8(acc)
+#define A_PCOL6I(acc, o0, o1) A_PACT(o0, o1) \
+    A_M32S_MUL(24, 25, 8,  9,  0, 1) A_M32S_MUL(26, 27, 10, 11, 0, 1) \
+    A_M32S_MUL(28, 29, 12, 13, 0, 1) A_M32S_MUL(30, 31, 14, 15, 0, 1) \
+    A_M32S_DRN(20, 24, 25) A_M32S_DRN(21, 26, 27) \
+    A_M32S_DRN(22, 28, 29) A_M32S_DRN(23, 30, 31) \
+    A_PEPI(acc)
+#define A_PCOL5(acc, o0, o1) A_PACT(o0, o1) \
+    A_M32NS(20, 24, 8,  9,  0, 1) A_M32NS(21, 24, 10, 11, 0, 1) \
+    A_M32NS(22, 24, 12, 13, 0, 1) A_M32NS(23, 24, 14, 15, 0, 1) \
+    A_PEPI(acc)
+#define A_PCOL5I(acc, o0, o1) A_PACT(o0, o1) \
+    A_M32NS_MUL(24, 8,  9,  0, 1) A_M32NS_MUL(25, 10, 11, 0, 1) \
+    A_M32NS_MUL(26, 12, 13, 0, 1) A_M32NS_MUL(27, 14, 15, 0, 1) \
+    "saddlp v20.4s, v24.8h\n" "saddlp v21.4s, v25.8h\n" \
+    "saddlp v22.4s, v26.8h\n" "saddlp v23.4s, v27.8h\n" \
+    A_PEPI(acc)
+
+#define A_PANEL6   A_PLOADW A_PCOL6(16,160,176)   A_PCOL6(17,192,208) \
+                            A_PCOL6(18,224,240)   A_PCOL6(19,256,272)
+#define A_PANEL6Q8 A_PLOADW A_PCOL6Q8(16,160,176) A_PCOL6Q8(17,192,208) \
+                            A_PCOL6Q8(18,224,240) A_PCOL6Q8(19,256,272)
+#define A_PANEL6I  A_PLOADW A_PCOL6I(16,160,176)  A_PCOL6I(17,192,208) \
+                            A_PCOL6I(18,224,240)  A_PCOL6I(19,256,272)
+#define A_PANEL5   A_PLOADW A_PCOL5(16,160,176)   A_PCOL5(17,192,208) \
+                            A_PCOL5(18,224,240)   A_PCOL5(19,256,272)
+#define A_PANEL5I  A_PLOADW A_PCOL5I(16,160,176)  A_PCOL5I(17,192,208) \
+                            A_PCOL5I(18,224,240)  A_PCOL5I(19,256,272)
+BENCH(b_a_panel6,   "", A_PANEL6)
+BENCH(b_a_panel6q8, "", A_PANEL6Q8)
+BENCH(b_a_panel6i,  "", A_PANEL6I)
+BENCH(b_a_panel5,   "", A_PANEL5)
+BENCH(b_a_panel5i,  "", A_PANEL5I)
+
+/* --- the decode dots: one four-block group, 128 MACs, in the shape gcc emits
+ * (LDP-paired loads all hoisted to the top, SADDLP for the zero-seeded drain,
+ * the four blocks' multiplies round-robined - gcc already does that) and in a
+ * hand shape (post-increment addressing off two walking pointers, the loads
+ * for block b+1 issued inside block b's multiplies). Same instructions either
+ * way but for the two pointer setups.
+ * Weights at +0, activations at +128, the four fp16 weight scales at +288 and
+ * the four activation scales and block sums at +304 and +320. */
+#define A_DEPI_Q8 \
+    "ldr d28, [%[p], #288]\n" "fcvtl v28.4s, v28.4h\n" \
+    "ldr q29, [%[p], #304]\n" "fmul v29.4s, v28.4s, v29.4s\n" \
+    "fmla v16.4s, v29.4s, v2.4s\n"
+#define A_DEPI_Q40 \
+    "ldr q29, [%[p], #304]\n" "fmul v2.4s, v29.4s, v2.4s\n" \
+    "ldr q30, [%[p], #320]\n" "fmls v2.4s, v31.4s, v30.4s\n" \
+    "ldr d28, [%[p], #288]\n" "fcvtl v28.4s, v28.4h\n" \
+    "fmla v16.4s, v28.4s, v2.4s\n"
+#define A_DW8 \
+    "ldp q8,  q9,  [%[p], #0]\n"   "ldp q10, q11, [%[p], #32]\n" \
+    "ldp q12, q13, [%[p], #64]\n"  "ldp q14, q15, [%[p], #96]\n"
+#define A_DA8 \
+    "ldp q0, q1, [%[p], #128]\n"   "ldp q2, q3, [%[p], #160]\n" \
+    "ldp q4, q5, [%[p], #192]\n"   "ldp q6, q7, [%[p], #224]\n"
+#define A_DOT_Q8 \
+    A_DW8 A_DA8 \
+    A_M32S(20, 24, 25, 8,  9,  0, 1) \
+    A_M32S(21, 24, 25, 10, 11, 2, 3) \
+    A_M32S(22, 24, 25, 12, 13, 4, 5) \
+    A_M32S(23, 24, 25, 14, 15, 6, 7) \
+    A_FOLD4 A_DEPI_Q8
+#define A_DOT_Q8_PI \
+    "mov x9, %[p]\n" "add x10, %[p], #128\n" \
+    "ldp q8,  q9,  [x9], #32\n"  "ldp q0, q1, [x10], #32\n" \
+    A_M32S_MUL(24, 25, 8, 9, 0, 1) \
+    "ldp q10, q11, [x9], #32\n"  "ldp q2, q3, [x10], #32\n" \
+    A_M32S_MUL(26, 27, 10, 11, 2, 3) \
+    "ldp q12, q13, [x9], #32\n"  "ldp q4, q5, [x10], #32\n" \
+    A_M32S_MUL(28, 29, 12, 13, 4, 5) \
+    "ldp q14, q15, [x9], #32\n"  "ldp q6, q7, [x10], #32\n" \
+    A_M32S_MUL(30, 31, 14, 15, 6, 7) \
+    A_M32S_DRN(20, 24, 25) A_M32S_DRN(21, 26, 27) \
+    A_M32S_DRN(22, 28, 29) A_M32S_DRN(23, 30, 31) \
+    A_FOLD4 A_DEPI_Q8
+/* q4_0: half the weight loads, an AND and a USHR a block, and the five-op
+ * nibble MAC. v26 is the 0x0F mask, v31 the constant 8.0. */
+#define A_DW4 \
+    "ldp q8, q10, [%[p], #0]\n"   "ldp q12, q14, [%[p], #32]\n"
+#define A_NIB(w, e, o) \
+    "and  v" #e ".16b, v" #w ".16b, v26.16b\n" \
+    "ushr v" #o ".16b, v" #w ".16b, #4\n"
+#define A_DOT_Q40 \
+    A_DW4 A_DA8 \
+    A_NIB(8,  17, 18) A_M32NS(20, 24, 17, 18, 0, 1) \
+    A_NIB(10, 17, 18) A_M32NS(21, 24, 17, 18, 2, 3) \
+    A_NIB(12, 17, 18) A_M32NS(22, 24, 17, 18, 4, 5) \
+    A_NIB(14, 17, 18) A_M32NS(23, 24, 17, 18, 6, 7) \
+    A_FOLD4 A_DEPI_Q40
+#define A_DOT_Q40_PI \
+    "mov x9, %[p]\n" "add x10, %[p], #128\n" \
+    "ldp q8, q10, [x9], #32\n"   "ldp q0, q1, [x10], #32\n" \
+    A_NIB(8, 17, 18) A_M32NS_MUL(24, 17, 18, 0, 1) \
+    "ldp q2, q3, [x10], #32\n" \
+    A_NIB(10, 19, 27) A_M32NS_MUL(25, 19, 27, 2, 3) \
+    "ldp q12, q14, [x9], #32\n"  "ldp q4, q5, [x10], #32\n" \
+    A_NIB(12, 28, 29) A_M32NS_MUL(30, 28, 29, 4, 5) \
+    "ldp q6, q7, [x10], #32\n" \
+    A_NIB(14, 9, 11) A_M32NS_MUL(13, 9, 11, 6, 7) \
+    "saddlp v20.4s, v24.8h\n" "saddlp v21.4s, v25.8h\n" \
+    "saddlp v22.4s, v30.8h\n" "saddlp v23.4s, v13.8h\n" \
+    A_FOLD4 A_DEPI_Q40
+BENCH(b_a_dot_q8,     "", A_DOT_Q8)
+BENCH(b_a_dot_q8_pi,  "", A_DOT_Q8_PI)
+BENCH(b_a_dot_q40,    "movi v26.16b, #15\n fmov v31.4s, #8.0\n", A_DOT_Q40)
+BENCH(b_a_dot_q40_pi, "movi v26.16b, #15\n fmov v31.4s, #8.0\n", A_DOT_Q40_PI)
+
+/* q6_k, one 128-weight half: six packed loads, eight runs of sixteen each
+ * with an accumulator of its own because the scale is per sixteen, and the
+ * -32 carried either in the weights (a SUB a run) or on the activation side
+ * (four int32 loads and four adds a super-block, so two of each over this
+ * half). The unpack is the bit-select form: BIF writes into the shifted qh
+ * register, which is dead after, so the 0x30 mask survives the loop.
+ * v26 is 0x0F, v27 0x30, v30 the 32 bias, v31 the float accumulator. */
+#define A_Q6_LOAD \
+    "ldr q8,  [%[p], #0]\n"   "ldr q9,  [%[p], #16]\n" \
+    "ldr q10, [%[p], #32]\n"  "ldr q11, [%[p], #48]\n" \
+    "ldr q12, [%[p], #64]\n"  "ldr q13, [%[p], #80]\n"
+#define A_Q6_ACT \
+    "ldr q0, [%[p], #128]\n"  "ldr q1, [%[p], #144]\n"  \
+    "ldr q2, [%[p], #160]\n"  "ldr q3, [%[p], #176]\n"  \
+    "ldr q4, [%[p], #192]\n"  "ldr q5, [%[p], #208]\n"  \
+    "ldr q6, [%[p], #224]\n"  "ldr q7, [%[p], #240]\n"
+#define A_Q6_SEED \
+    "movi v14.4s, #0\n" "movi v15.4s, #0\n" "movi v16.4s, #0\n" \
+    "movi v17.4s, #0\n" "movi v18.4s, #0\n" "movi v19.4s, #0\n" \
+    "movi v20.4s, #0\n" "movi v21.4s, #0\n"
+/* one run: the shifted qh into v22, the nibble into v23, BIF, the bias, then
+ * three ops of multiply-accumulate into this run's own int32 accumulator */
+#define A_Q6_RUN(acc, t, sh, nib, a, SUB) \
+    sh nib \
+    "bif  v22.16b, v23.16b, v27.16b\n" \
+    SUB \
+    "smull  v" #t ".8h, v22.8b,  v" #a ".8b\n"  \
+    "smlal2 v" #t ".8h, v22.16b, v" #a ".16b\n" \
+    "sadalp v" #acc ".4s, v" #t ".8h\n"
+#define A_Q6_SUB   "sub v22.16b, v22.16b, v30.16b\n"
+#define A_Q6_NOSUB ""
+#define A_Q6_BODY(SUB) \
+    A_Q6_RUN(14, 24, "shl  v22.16b, v12.16b, #4\n", "and  v23.16b, v8.16b,  v26.16b\n", 0, SUB) \
+    A_Q6_RUN(15, 25, "shl  v22.16b, v13.16b, #4\n", "and  v23.16b, v9.16b,  v26.16b\n", 1, SUB) \
+    A_Q6_RUN(16, 24, "shl  v22.16b, v12.16b, #2\n", "and  v23.16b, v10.16b, v26.16b\n", 2, SUB) \
+    A_Q6_RUN(17, 25, "shl  v22.16b, v13.16b, #2\n", "and  v23.16b, v11.16b, v26.16b\n", 3, SUB) \
+    A_Q6_RUN(18, 24, "mov  v22.16b, v12.16b\n",     "ushr v23.16b, v8.16b,  #4\n",      4, SUB) \
+    A_Q6_RUN(19, 25, "mov  v22.16b, v13.16b\n",     "ushr v23.16b, v9.16b,  #4\n",      5, SUB) \
+    A_Q6_RUN(20, 24, "ushr v22.16b, v12.16b, #2\n", "ushr v23.16b, v10.16b, #4\n",      6, SUB) \
+    A_Q6_RUN(21, 25, "ushr v22.16b, v13.16b, #2\n", "ushr v23.16b, v11.16b, #4\n",      7, SUB)
+#define A_Q6_FOLD \
+    "addp v2.4s, v14.4s, v15.4s\n" "addp v3.4s, v16.4s, v17.4s\n" \
+    "addp v2.4s, v2.4s, v3.4s\n" \
+    "addp v4.4s, v18.4s, v19.4s\n" "addp v5.4s, v20.4s, v21.4s\n" \
+    "addp v4.4s, v4.4s, v5.4s\n"
+#define A_Q6_SCALE \
+    "scvtf v2.4s, v2.4s\n" "scvtf v4.4s, v4.4s\n" \
+    "ldr q6, [%[p], #304]\n" "zip1 v7.4s, v6.4s, v6.4s\n" \
+    "zip2 v6.4s, v6.4s, v6.4s\n" \
+    "ldr q24, [%[p], #336]\n" "fmul v7.4s, v24.4s, v7.4s\n" \
+    "ldr q25, [%[p], #352]\n" "fmul v6.4s, v25.4s, v6.4s\n" \
+    "fmla v31.4s, v7.4s, v2.4s\n" "fmla v31.4s, v6.4s, v4.4s\n"
+#define A_Q6_BIAS \
+    "ldr q8, [%[p], #368]\n" "add v2.4s, v2.4s, v8.4s\n" \
+    "ldr q9, [%[p], #384]\n" "add v4.4s, v4.4s, v9.4s\n"
+#define A_Q6K \
+    A_Q6_LOAD A_Q6_ACT A_Q6_SEED A_Q6_BODY(A_Q6_SUB) A_Q6_FOLD A_Q6_SCALE
+#define A_Q6K_AB \
+    A_Q6_LOAD A_Q6_ACT A_Q6_SEED A_Q6_BODY(A_Q6_NOSUB) A_Q6_FOLD A_Q6_BIAS A_Q6_SCALE
+BENCH(b_a_q6k,    "movi v26.16b, #15\n movi v27.16b, #48\n movi v30.16b, #32\n", A_Q6K)
+BENCH(b_a_q6k_ab, "movi v26.16b, #15\n movi v27.16b, #48\n movi v30.16b, #32\n", A_Q6K_AB)
 
 /* ------------------------------------------------------------------------- */
 
@@ -669,9 +1058,11 @@ typedef struct {
 } test;
 
 static const test tests[] = {
+#if PN_DOT
     { "sdot  v.16b    ", b_sdot_v,  32, 32 * 16 },
     { "sdot  v.4b[i]  ", b_sdot_e,  32, 32 * 16 },
     { "udot  v.16b    ", b_udot_v,  32, 32 * 16 },
+#endif
     { "mla   v.4s     ", b_mla_v,   32, 32 * 4  },
     { "fmla  v.4s     ", b_fmla_v,  32, 32 * 4  },
     { "fmla  v.s[i]   ", b_fmla_e,  32, 32 * 4  },
@@ -688,6 +1079,7 @@ static const test tests[] = {
     { "ldr   d (64b)  ", b_ldrd,    32, 0 },
     { "ldr   s (32b)  ", b_ldrs,    32, 0 },
     { "ldp   q,q      ", b_ldpq,    16, 0 },
+#if PN_DOT
     { "sdot 1 chain  ", b_sdot_c1, 32, 32 * 16 },
     { "sdot 2 chains ", b_sdot_c2, 32, 32 * 16 },
     { "sdot 3 chains ", b_sdot_c3, 32, 32 * 16 },
@@ -695,9 +1087,11 @@ static const test tests[] = {
     { "sdot 5 chains ", b_sdot_c5, 32, 32 * 16 },
     { "sdot 6 chains ", b_sdot_c6, 32, 32 * 16 },
     { "sdot 8 chains ", b_sdot_c8, 32, 32 * 16 },
+#endif
     { "fmla 1 chain  ", b_fmla_c1, 32, 0 },
     { "fmla 4 chains ", b_fmla_c4, 32, 0 },
     { "fmla 8 chains ", b_fmla_c8, 32, 0 },
+#if PN_DOT
     { "8 sdot + 8 scvtf",b_mix_sdot_scvtf,32, 0 },
     { "8 sdot + 8 fcvtl",b_mix_sdot_fcvtl,32, 0 },
     { "8 sdot + 8 add ", b_mix_sdot_add,  32, 0 },
@@ -734,6 +1128,49 @@ static const test tests[] = {
     { "PANEL bias trick", b_panel_magic,     160, 2 * 512 },
     { "PANEL bias+fp32 ", b_panel_magic32,   156, 2 * 512 },
     { "PANEL bias+fp32 q8",b_panel_magic32q8,140, 2 * 512 },
+#endif
+#if !PN_DOT
+    { "smull v.8h      ", b_smull,   32, 32 * 8 },
+    { "smlal2 v.8h     ", b_smlal2,  32, 32 * 8 },
+    { "sadalp v.4s,.8h ", b_sadalp,  32, 0 },
+    { "addp  v.4s      ", b_addp,    32, 0 },
+    { "add   v.16b     ", b_addb,    32, 0 },
+    { "and   v.16b     ", b_andv,    32, 0 },
+    { "ushr  v.16b, #4 ", b_ushr,    32, 0 },
+    { "bsl   v.16b     ", b_bsl,     32, 0 },
+    { "tbl   v.16b     ", b_tbl,     32, 0 },
+    { "zip1  v.16b     ", b_zip,     32, 0 },
+    { "uzp1  v.16b     ", b_uzp,     32, 0 },
+    { "add   v.8b  (64)", b_add_d,   32, 0 },
+    { "mla   v.2s  (64)", b_mla_d,   32, 0 },
+    { "fmla  v.2s  (64)", b_fmla_d,  32, 0 },
+    { "smlal 1 chain  ", b_smlal_c1,  32, 0 },
+    { "smlal 2 chains ", b_smlal_c2,  32, 0 },
+    { "smlal 4 chains ", b_smlal_c4,  32, 0 },
+    { "smlal 8 chains ", b_smlal_c8,  32, 0 },
+    { "sadalp 1 chain ", b_sadalp_c1, 32, 0 },
+    { "sadalp 2 chains", b_sadalp_c2, 32, 0 },
+    { "sadalp 4 chains", b_sadalp_c4, 32, 0 },
+    { "8 smull+8 ldr q", b_mix_smull_ldq, 32, 0 },
+    { "8 add.16b+8 ldq", b_mix_addb_ldq,  32, 0 },
+    { "8 add.8b +8 ldd", b_mix_addd_ldd,  32, 0 },
+    { "16 add.16b     ", b_mix_addb_addb, 32, 0 },
+    { "16 add.8b  (64)", b_mix_addd_addd, 32, 0 },
+    { "8 add.16b+8prfm", b_mix_addb_prfm, 32, 0 },
+    { "ldr q post-inc ", b_ldrq_pi, 34, 0 },
+    { "ldr d post-inc ", b_ldrd_pi, 34, 0 },
+    { "A53 panel q4 6op", b_a_panel6,   150, 2 * 512 },
+    { "A53 panel q4 5op", b_a_panel5,   134, 2 * 512 },
+    { "A53 panel q4 6 i", b_a_panel6i,  150, 2 * 512 },
+    { "A53 panel q4 5 i", b_a_panel5i,  134, 2 * 512 },
+    { "A53 panel q8_0  ", b_a_panel6q8, 142, 2 * 512 },
+    { "A53 dot q8_0   ", b_a_dot_q8,      41, 2 * 128 },
+    { "A53 dot q8_0 pi", b_a_dot_q8_pi,   43, 2 * 128 },
+    { "A53 dot q4_0   ", b_a_dot_q40,     42, 2 * 128 },
+    { "A53 dot q4_0 pi", b_a_dot_q40_pi,  44, 2 * 128 },
+    { "A53 q6_k half  ", b_a_q6k,         84, 2 * 128 },
+    { "A53 q6_k bias-a", b_a_q6k_ab,      80, 2 * 128 },
+#endif
 };
 
 int main(int argc, char **argv) {
