@@ -445,3 +445,107 @@ So the prize, stated before the edit:
 T = 1, one decode step's matmuls and nothing else). `tests/isabench` does
 not — it is aarch64 inline asm and `#error`s on x86 — so the op counts below
 are read off the object file and the ISA tables, not measured on this box.
+
+## Hypotheses, written before the edit
+
+| | | predicted |
+|---|---|---|
+| h1 | **q4_0 is q4_1's decode dot with the min computed.** ggml's nibbles put k = 0..15 in the low nibbles of the sixteen packed bytes and k = 16..31 in the high, which is exactly what `pn_nib32` already returns, and `pn_k_act_deinterleave` already says no for this type — so the activation is loaded straight and the only change is `-8d` computed instead of a second fp16 run loaded | decode inside the spread (it is already at 76–81% of `membw`); prefill 5–6× once the type reaches the panel |
+| h2 | **the panel's scales go from fp16 to fp32.** q4_k's effective scale is `d*sc[s]` and q4_0's min is `-8d`; neither is an fp16 quantity, so widening at pack time is what lets all five types share one panel. It also moves 32 `VCVTPH2PS` per block per 64-column chunk down to 8 | q8_0 and q4_1 prefill unmoved or slightly up, and bit-identical, since fp16 → fp32 is exact |
+| h3 | **q4_k is the q4_1 identity with a 6-bit unpack per super-block.** Four 32-byte loads, four ANDs, four shifts, eight `pn_dot32`s into eight accumulators — one per sub-block — and two `pn_fold4`s put the eight block sums in the eight lanes of one ymm where the eight scales are waiting, so 256 weights get ONE 8-wide float epilogue | decode to 85–95% of `membw`, i.e. 6–9× |
+| h4 | **q6_k's −32 belongs on the activation side on this ISA, and it is not close.** `VPMADDUBSW` needs one unsigned operand; the raw six bits are 0..63 and `63*127*2 = 16002` fits, but `q−32` is signed and forces q8_0's `VPSIGNB` pair. On the panel only one of the two hoists out of the column loop, so the weight side costs 8 ops per 32 weights per column against the identity's 2 | the activation side, by ~15% of the panel's inner loop |
+| h5 | **q6_k's two scales per activation block are nearly free on this panel.** The accumulator lane here is a ROW, so halving the unit from 32 weights to 16 does not change a single `VPMADDUBSW`; it only doubles the float epilogue, which is 6 of the 38 ops a block spends per column. neon-dp measured +33% for the same change because SDOT does four MACs an op | 38 → 40 ops per 256 MACs, +5%, so q6_k goes through the same panel rather than round a one-unpack-per-row loop |
+| h6 | **`pn_k_dequant_row` vectorised for the three types.** Not a hot path — the fp32 fallback, the embedding lookup and the small f32 tensors — but it is what the `PN_NO_I8` logits gate compares, so it has to be **bit-identical** to the scalar loops it replaces. With `-ffp-contract=fast` that is a question, not an assumption | the object file of the version before this one has four `vfmsub132ss` in `pn_k_dequant_row`, so q4_k's `ds*nib − ms` IS fused and the vector form must use `_mm256_fmsub_ps`; q4_0's `(nib − 8) * d` is `vsubss` + `vmulss` and must stay two operations |
+| h7 | **where q6_k's panel gets its per-16 activation sums.** The bias table is `T × cols/16` int32, built once per `pn_k_gemm_i8` call into the thread's scratch, and read as a `VPBROADCASTD` seed for each unit's accumulator rather than added afterwards. It is the only new scratch this section asks for and it is why `pn_k_scratch_bytes` grows | +12% of the panel's L1 traffic, 2 ops per 32 weights per column |
+
+h4 and h5 are the two the brief asked to be priced both ways, and both are
+priced by op count rather than by a sweep, because `tests/isabench` — the
+instrument the ARM backends use for exactly this — is aarch64 inline asm and
+does not build here.
+
+## What the kernels are worth, measured
+
+`./pinfer bench <file> --no-warm -t 16`, **A B B A x3 in one window per
+file** — A the scalar-loop build of `main`, B this branch, both built first
+and run alternately, six readings each, medians. A = B for the control file,
+which is what says the window is honest.
+
+| file | A prefill ms | B prefill ms | **prefill** | A decode ms | B decode ms | **decode** |
+|---|---|---|---|---|---|---|
+| lfm2.5-350m (q4_0) | 1177.8 | 181.7 | **6.48×** | 253.3 | 219.6 | **1.15×** |
+| lfm2.5-1.2b (q4_0) | 3558.1 | 622.5 | **5.72×** | 786.5 | 704.0 | **1.12×** |
+| granite-4.0-350m (q6_k) | 19546.3 | 209.7 | **93.2×** | 3944.2 | 337.6 | **11.68×** |
+| llama-3.2-1b (q4_k/q6_k) | 24722.3 | 622.3 | **39.7×** | 5983.2 | 821.9 | **7.28×** |
+| minicpm5-1b (q4_k/q6_k) | 8897.2 | 435.1 | **20.5×** | 3477.4 | 609.7 | **5.70×** |
+| qwen3.5-2b (q4_1, control) | 819.6 | 829.3 | 0.99× | 1468.4 | 1472.0 | 1.00× |
+
+in tok/s, which is the table the README would want:
+
+| file | prefill | decode |
+|---|---|---|
+| lfm2.5-350m | 434.8 → **2818.2** | 252.7 → **291.4** |
+| lfm2.5-1.2b | 143.9 → **822.4** | 81.4 → **90.9** |
+| granite-4.0-350m | 26.1 → **2442.1** | 16.2 → **189.6** |
+| llama-3.2-1b | 20.7 → **822.8** | 10.7 → **77.8** |
+| minicpm5-1b | 57.5 → **1176.6** | 18.4 → **105.0** |
+| qwen3.5-2b | 624.7 → 617.4 | 43.6 → 43.5 |
+
+Spreads over the six readings were 0.9–5.6% on prefill and 0.7–4.6% on
+decode, so every one of these but the control is many spreads wide.
+
+**The control is the interesting row.** qwen3.5-2b is q4_1 and q8_0 only and
+touches none of the new kernels — but it does go through the rewritten panel,
+whose scales are now fp32 (h2) and whose packer is now five per-type
+functions rather than one branch. 0.99× and 1.00×, and the logits are
+byte-identical, so the panel rewrite costs nothing and h2 holds.
+
+**Where decode ends up against `membw`**, using the same `read/token` the
+bench line prints (which counts no KV cache, so these are lower bounds):
+
+| file | MB/token | ms/token | implied GB/s | `membw` | of ceiling | was |
+|---|---|---|---|---|---|---|
+| lfm2.5-350m | 231.9 | 3.43 | 67.6 | 78.74 | **86%** | 76% |
+| lfm2.5-1.2b | 723.4 | 11.00 | 65.8 | 74.88 | **88%** | 81% |
+| granite-4.0-350m | 289.2 | 5.28 | 54.8 | 74.85 | **73%** | 6% |
+| llama-3.2-1b | 836.6 | 12.84 | 65.2 | 69.33 | **94%** | 13% |
+| minicpm5-1b | 570.1 | 9.53 | 59.8 | 74.29 | **81%** | 14% |
+| qwen3.5-2b | 1403.9 | 23.00 | 61.0 | 73.26 | 83% | 83% |
+
+h1 predicted q4_0 decode would not move because it was already at 76–81%;
+it moved 12–15%, which is the whole of the gap it had, so the prediction was
+right about the ceiling and wrong about there being nothing to collect. h3
+predicted 85–95% of `membw` for the K-quants and llama-3.2-1b landed at 94%;
+granite-4.0-350m at 73% is the one that did not, and §"granite is the one
+that is not at the ceiling" below is what that is.
+
+## The gate
+
+* **`tests/kcheck`, 0 failures**, on the synthetic sweep (every type, `cols`
+  32…512, `T` 1,2,3,4,7,8,64, every `(r0, r1)` cut, so the 1-to-7-row tail
+  that falls off an 8-row panel is checked at every width) and on real weight
+  rows of all six files.
+* **`PN_NO_I8=1 pinfer logits <file> "<170 chars>" --all --json --top 10`,
+  md5 IDENTICAL** between the scalar-loop build and this one on all six
+  files. That is `pn_k_dequant_row` bit for bit, which is what h6 was about:
+  q4_k needed `_mm256_fmsub_ps` because the scalar `ds*nib - ms` was already
+  one `VFMSUB`, and q4_0 needed a separate subtract and multiply because
+  `(nib - 8) * d` is not an FMA shape.
+* **the int8 path differs, and by the size of the quantisation itself.**
+  Matching on `(position, token id)` over the same prompt, largest `|Δlogit|`:
+
+  | file | this build vs the scalar build | this build vs its own fp32 answer |
+  |---|---|---|
+  | lfm2.5-350m | **0.0000** (byte-identical) | 0.42 |
+  | lfm2.5-1.2b | **0.0000** (byte-identical) | 0.33 |
+  | qwen3.5-2b | **0.0000** (byte-identical) | 0.80 |
+  | minicpm5-1b | 0.45 | 0.41 |
+  | llama-3.2-1b | 1.55 | 1.03 |
+  | granite-4.0-350m | 2.63 | 2.89 |
+
+  The three unchanged-or-q4_0 files are byte-identical, which is worth
+  stating: q4_0's new dot happens to sum its blocks in the order gcc had
+  already auto-vectorised the scalar loop into, and q4_1/q8_0 only changed the
+  *representation* of a panel scale. On the three K-quant files the two
+  backends' int8 answers are as far apart as each is from the exact fp32
+  answer — 24-40 layers of fp32 rounding accumulated in a different order, not
+  a different set of integers. `kcheck` proves the integers.

@@ -344,6 +344,237 @@ static float dot_q8_i8(const void *row, uint32_t cols,
     return r;
 }
 
+/* ------------------------------------------------------------- q4_0 ----- */
+
+/* q4_0 decode: q4_1's kernel with the min computed instead of loaded.
+ *
+ * ggml's nibble order is the one pn_nib32 already produces — byte j of a
+ * block holds weight j in its low nibble and j+16 in its high, so the mask
+ * gives k = 0..15 in the low half of the ymm and k = 16..31 in the high, and
+ * that IS true k order. pn_k_act_deinterleave says no for this type, so the
+ * activation is loaded straight.
+ *
+ * A q4_0 row is two ascending runs where q4_1 is three: the min is -8d and is
+ * computed here rather than read, which drops one 64-bit load and one
+ * VCVTPH2PS per four blocks and adds one VFNMADD. */
+static float dot_q40_i8(const void *row, uint32_t cols,
+                        const int8_t *xq, const float *xd, const float *xs) {
+    const uint32_t nb = cols / PN_QK;
+    const uint16_t *wd = row;
+    const uint8_t *wq = (const uint8_t *)row + pn_q40_qoff(cols);
+    const __m128 eight = _mm_set1_ps(8.0f);
+    __m128 acc = _mm_setzero_ps();
+    uint32_t b = 0;
+    for (; b + 4 <= nb; b += 4) {
+        const uint8_t *w4 = wq + (size_t)b * (PN_QK / 2);
+        const int8_t *a4 = xq + (size_t)b * PN_QK;
+        __builtin_prefetch(w4 + PN_PF, 0, 0);
+        #define PN_NB0(j) pn_dot32(pn_nib32(w4 + (j) * 16),                    \
+                                   _mm256_loadu_si256((const __m256i *)(a4 + (j) * 32)))
+        __m128i f = pn_fold4(PN_NB0(0), PN_NB0(1), PN_NB0(2), PN_NB0(3));
+        #undef PN_NB0
+        __m128 t = _mm_mul_ps(_mm_loadu_ps(xd + b), _mm_cvtepi32_ps(f));
+        t = _mm_fnmadd_ps(eight, _mm_loadu_ps(xs + b), t);
+        acc = _mm_fmadd_ps(pn_ld4h(wd + b), t, acc);
+    }
+    float r = pn_hsum128(acc);
+    for (; b < nb; b++) {           /* nb is a multiple of 4 for every real
+                                     * matrix; this is here for safety only */
+        const uint8_t *w1 = wq + (size_t)b * (PN_QK / 2);
+        const int8_t *a1 = xq + (size_t)b * PN_QK;
+        int32_t isum = 0;
+        for (int j = 0; j < PN_QK / 2; j++)
+            isum += (int32_t)(w1[j] & 15) * a1[j] + (int32_t)(w1[j] >> 4) * a1[j + 16];
+        float d = pn_k_f16_to_f32(wd[b]);
+        r += d * (xd[b] * (float)isum - 8.0f * xs[b]);
+    }
+    return r;
+}
+
+/* ------------------------------------------------------------- q4_k ----- */
+/*
+ * ggml's block_q4_K copied whole: fp16 d, fp16 dmin, twelve bytes holding
+ * eight 6-bit scales and eight 6-bit mins, then 128 packed nibbles. Group g
+ * of 32 bytes is sub-block 2g in its low nibbles and 2g+1 in its high, both
+ * in true k order — so the body is four 32-byte loads and eight pn_dot32s
+ * into eight accumulators, one per sub-block, and the q4_1 identity holds per
+ * sub-block with wd = d*sc[s] and wm = -dmin*m[s]. 15*127*2 = 3810, nowhere
+ * near VPMADDUBSW's 32767.
+ *
+ * Two pn_fold4s put the eight sub-block sums in the eight lanes of one ymm,
+ * which is where the eight scales are waiting, so the whole super-block has
+ * ONE 8-wide float epilogue: four VMULPS, one VFMADD and one VFNMADD against
+ * 256 weights.
+ */
+
+/* The sixteen 6-bit fields out of the 16-byte header, lanes 0..7 the scales
+ * and 8..15 the mins. It is core/pnf.h's pn_q4k_scale_min for all sixteen at
+ * once, and tests/kcheck holds it to that function on real rows:
+ *
+ *   ta = PSHUFB(hdr, [4 5 6 7 | 12 13 14 15 | 8 9 10 11 | 12 13 14 15])
+ *   ta = PBLENDVB(ta & [3F x4 | 0F x4 | 3F x4 | 0F x4], ta >> 4, lanes 12..15)
+ *   tb = PSHUFB(hdr, [-- x4 | 4 5 6 7 | -- x4 | 8 9 10 11]) & C0  (-- -> 0)
+ *   t  = ta | (tb >> 2)                     the two high bits, landed at 4..5
+ *
+ * The blend stands in for NEON's variable USHL: AVX2 has no per-byte shift
+ * amount, and one VPBLENDVB is cheaper than building one. */
+static inline __m128i pn_q4k_scales(__m128i hdr) {
+    const __m128i ia = _mm_setr_epi8(4, 5, 6, 7, 12, 13, 14, 15,
+                                     8, 9, 10, 11, 12, 13, 14, 15);
+    const __m128i ib = _mm_setr_epi8(-1, -1, -1, -1, 4, 5, 6, 7,
+                                     -1, -1, -1, -1, 8, 9, 10, 11);
+    const __m128i mk = _mm_setr_epi8(0x3F, 0x3F, 0x3F, 0x3F, 0x0F, 0x0F, 0x0F, 0x0F,
+                                     0x3F, 0x3F, 0x3F, 0x3F, 0x0F, 0x0F, 0x0F, 0x0F);
+    const __m128i up = _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0,
+                                     0, 0, 0, 0, -128, -128, -128, -128);
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    __m128i ta = _mm_shuffle_epi8(hdr, ia);
+    ta = _mm_blendv_epi8(_mm_and_si128(ta, mk),
+                         _mm_and_si128(_mm_srli_epi16(ta, 4), m4), up);
+    __m128i tb = _mm_and_si128(_mm_shuffle_epi8(hdr, ib), _mm_set1_epi8((char)0xC0));
+    return _mm_or_si128(ta, _mm_srli_epi16(tb, 2));
+}
+
+static float dot_q4k_i8(const void *row, uint32_t cols,
+                        const int8_t *xq, const float *xd, const float *xs) {
+    const unsigned char *blk = (const unsigned char *)row;
+    const __m256i m4 = _mm256_set1_epi8(0x0F);
+    __m256 acc = _mm256_setzero_ps();
+    for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++) {
+        __builtin_prefetch(blk + PN_PF, 0, 0);
+        __m128i hdr = _mm_loadu_si128((const __m128i *)blk);
+        const unsigned char *q = blk + 16;
+        __m256i s[8];
+        for (int g = 0; g < 4; g++) {
+            __m256i p = _mm256_loadu_si256((const __m256i *)(q + 32 * g));
+            const int8_t *ap = xq + 64 * g;
+            s[2 * g]     = pn_dot32(_mm256_and_si256(p, m4),
+                                    _mm256_loadu_si256((const __m256i *)ap));
+            s[2 * g + 1] = pn_dot32(_mm256_and_si256(_mm256_srli_epi16(p, 4), m4),
+                                    _mm256_loadu_si256((const __m256i *)(ap + 32)));
+        }
+        __m256i S = _mm256_set_m128i(pn_fold4(s[4], s[5], s[6], s[7]),
+                                     pn_fold4(s[0], s[1], s[2], s[3]));
+        __m128i t = pn_q4k_scales(hdr);
+        __m256 sc = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(t));
+        __m256 mn = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(t, 8)));
+        __m256 d  = _mm256_set1_ps(pn_k_f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8))));
+        __m256 dm = _mm256_set1_ps(pn_k_f16_to_f32((uint16_t)(blk[2] | (blk[3] << 8))));
+        acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_mul_ps(d, sc), _mm256_loadu_ps(xd)),
+                              _mm256_cvtepi32_ps(S), acc);
+        acc = _mm256_fnmadd_ps(_mm256_mul_ps(dm, mn), _mm256_loadu_ps(xs), acc);
+        blk += PN_Q4K_BB; xq += PN_QK_K; xd += 8; xs += 8;
+    }
+    return pn_hsum256(acc);
+}
+
+/* ------------------------------------------------------------- q6_k ----- */
+/*
+ * ggml's block_q6_K: ql[128], qh[64], int8 scales[16], fp16 d = 210 bytes per
+ * 256 weights, value(i) = d * scales[i/16] * (q6(i) - 32). Per 128-weight
+ * half, l in 0..31 — llama.cpp's own loop:
+ *
+ *   y[l+ 0] = (ql[l   ]&0xF) | ((qh[l]<<4)&0x30) - 32    scale is+0
+ *   y[l+32] = (ql[l+32]&0xF) | ((qh[l]<<2)&0x30) - 32    scale is+2
+ *   y[l+64] = (ql[l   ]>>4 ) | ((qh[l]   )&0x30) - 32    scale is+4
+ *   y[l+96] = (ql[l+32]>>4 ) | ((qh[l]>>2)&0x30) - 32    scale is+6
+ *
+ * so a 256-bit vector is one whole 32-weight block and the four of a half are
+ * the four lines above. **The -32 stays off the weights on this ISA and that
+ * is not a close call**: VPMADDUBSW needs one unsigned operand, the raw six
+ * bits are 0..63 and 63*127*2 = 16002 fits, but q-32 is signed and would
+ * force q8_0's VPSIGNB pair — two more ops per 32 weights, and in the panel
+ * only one of the two hoists out of the column loop. The identity
+ * sum((q-32)a) = sum(q*a) - 32*sum(a) costs one int32 per sixteen
+ * activations, computed once per matmul, and is exact.
+ *
+ * The scale is per SIXTEEN weights where the activation's is per thirty-two,
+ * so a 32-byte dot has to keep its two halves apart. VPMADDWD leaves bytes
+ * 0..15 in int32 lanes 0..3 and 16..31 in lanes 4..7 — the two 128-bit halves
+ * — so three VPHADDDs over four blocks land the eight 16-weight sums of a
+ * half in one ymm, low lanes the even runs and high lanes the odd ones. The
+ * scales and the activation scales are built in that same de-interleaved
+ * order, so nothing is shuffled back.
+ */
+#define PN_Q6K_LOAD(h)                                                         \
+    const uint8_t *ql = blk + 64 * (h), *qh = blk + 128 + 32 * (h);            \
+    __m256i a0 = _mm256_loadu_si256((const __m256i *)ql);                      \
+    __m256i a1 = _mm256_loadu_si256((const __m256i *)(ql + 32));               \
+    __m256i g0 = _mm256_loadu_si256((const __m256i *)qh)
+
+/* one run: the nibble, already masked, with two bits of qh dropped in at
+ * 4..5. AVX2 has no bit-select, so it is the AND and the OR. */
+#define PN_Q6K_J(lo, hx) _mm256_or_si256((lo), _mm256_and_si256((hx), m30))
+
+/* the four 32-weight blocks of one half, in k order, quants at 0..63 */
+#define PN_Q6K_RUNS(V)                                                         \
+    V[0] = PN_Q6K_J(_mm256_and_si256(a0, m4), _mm256_slli_epi16(g0, 4));       \
+    V[1] = PN_Q6K_J(_mm256_and_si256(a1, m4), _mm256_slli_epi16(g0, 2));       \
+    V[2] = PN_Q6K_J(_mm256_and_si256(_mm256_srli_epi16(a0, 4), m4), g0);       \
+    V[3] = PN_Q6K_J(_mm256_and_si256(_mm256_srli_epi16(a1, 4), m4),            \
+                    _mm256_srli_epi16(g0, 2))
+
+/* the sixteen int8 scales times d, de-interleaved into the order the VPHADDD
+ * tree produces: [0 2 4 6 1 3 5 7] of each half. */
+static inline void q6k_scales(const unsigned char *blk, __m256 *sc) {
+    const __m128i iz = _mm_setr_epi8(0, 2, 4, 6, 1, 3, 5, 7,
+                                     8, 10, 12, 14, 9, 11, 13, 15);
+    __m256 d = _mm256_set1_ps(pn_k_f16_to_f32((uint16_t)(blk[208] | (blk[209] << 8))));
+    __m128i s8 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(blk + 192)), iz);
+    sc[0] = _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s8)));
+    sc[1] = _mm256_mul_ps(d, _mm256_cvtepi32_ps(
+                _mm256_cvtepi8_epi32(_mm_srli_si128(s8, 8))));
+}
+
+/* -32 times the sum of every sixteen activations, once per matmul. PSADBW
+ * against a zeroed vector sums eight unsigned bytes at a time, so flipping
+ * the sign bit turns an int8 run into a uint8 one and 8*128 comes back off
+ * each half. Exact: both sides are integers and the largest magnitude a run
+ * can reach is 32*16*127 = 65024. */
+static void q6k_act_bias(int32_t *b, const int8_t *xq, uint32_t cols) {
+    const __m128i sgn = _mm_set1_epi8((char)0x80), z = _mm_setzero_si128();
+    for (uint32_t u = 0; u < cols / 16; u++) {
+        __m128i s = _mm_sad_epu8(_mm_xor_si128(
+            _mm_loadu_si128((const __m128i *)(xq + (size_t)u * 16)), sgn), z);
+        b[u] = -32 * (_mm_cvtsi128_si32(s) + _mm_extract_epi32(s, 2) - 2048);
+    }
+}
+
+/* the eight 16-weight sums of one half, low lanes the even runs */
+#define PN_Q6K_TREE(r0, r1, r2, r3)                                            \
+    _mm256_hadd_epi32(_mm256_hadd_epi32((r0), (r1)),                           \
+                      _mm256_hadd_epi32((r2), (r3)))
+
+/* q6_k decode: unpack each block straight into its multiply. */
+static float dot_q6k_i8(const void *row, uint32_t cols, const int32_t *ab,
+                        const int8_t *xq, const float *xd) {
+    const unsigned char *blk = (const unsigned char *)row;
+    const __m256i m4 = _mm256_set1_epi8(0x0F), m30 = _mm256_set1_epi8(0x30);
+    const __m256i iz = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+    __m256 acc = _mm256_setzero_ps();
+    for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++) {
+        __builtin_prefetch(blk + PN_PF, 0, 0);
+        __m256 sc[2];
+        q6k_scales(blk, sc);
+        for (int h = 0; h < 2; h++) {
+            const int8_t *ap = xq + 128 * h;
+            __m256i V[4];
+            { PN_Q6K_LOAD(h); PN_Q6K_RUNS(V); }
+            #define PN_Q6B(j) pn_dot32(V[j],                                   \
+                _mm256_loadu_si256((const __m256i *)(ap + (j) * 32)))
+            __m256i S = PN_Q6K_TREE(PN_Q6B(0), PN_Q6B(1), PN_Q6B(2), PN_Q6B(3));
+            #undef PN_Q6B
+            S = _mm256_add_epi32(S, _mm256_permutevar8x32_epi32(
+                    _mm256_loadu_si256((const __m256i *)(ab + 8 * h)), iz));
+            acc = _mm256_fmadd_ps(
+                _mm256_mul_ps(sc[h], _mm256_broadcast_ps((const __m128 *)(xd + 4 * h))),
+                _mm256_cvtepi32_ps(S), acc);
+        }
+        blk += PN_Q6K_BB; xq += PN_QK_K; xd += 8; ab += 16;
+    }
+    return pn_hsum256(acc);
+}
+
 /* q4_1 to unsigned bytes in true k order, once per row, so a chunk's worth of
  * columns reuses the unpack instead of re-masking per column. Used for the
  * rows left over after the panels below. */
@@ -416,52 +647,161 @@ static inline float pn_dot_row(const uint8_t *w8, const uint16_t *wd, const uint
  * 2486.0 on lfm2.5-350m, paired runs, medians of four (CLIMB.md H6).
  */
 
-/* pq gets [block][8 groups of 4 k][8 rows][4 bytes]; pd/pm get the eight
- * rows' scales side by side so one load fills the accumulator. q4_1 nibbles
- * are unpacked to unsigned bytes here, once per chunk instead of once per
- * column. The scatter of the sixty-four four-byte groups is left to the
- * compiler: a hand-written 8x8 dword transpose out of 24 AVX2 shuffles
+/* pq gets [group of 4 k][8 rows][4 bytes], so a 32-weight block is eight
+ * consecutive groups and q6_k's 16-weight unit is four — one layout, two
+ * units. pd/pm get the eight rows' scales side by side so one load fills the
+ * accumulator. Nibbles are unpacked to unsigned bytes here, once per chunk
+ * instead of once per column. The scatter of the four-byte groups is left to
+ * the compiler: a hand-written 8x8 dword transpose out of 24 AVX2 shuffles
  * measured identical (1141.0 against 1136.0 tok/s of prefill, CLIMB.md H8),
- * so packing is not where the time is. */
-static void pack_panel(uint8_t *pq, uint16_t *pd, uint16_t *pm, const char *base,
-                       size_t row_bytes, uint32_t cols, int q4) {
+ * so packing is not where the time is.
+ *
+ * **The scales are fp32 here, not fp16.** q4_k's effective scale is d*sc[s]
+ * and its min -dmin*m[s]; q4_0's min is -8d and is not stored at all. Neither
+ * is an fp16 quantity, so widening at pack time is what lets all five types
+ * share one panel. It also moves the conversion off the inner loop: two
+ * VCVTPH2PS per block per four-column group become one per block per row, and
+ * for a 64-column chunk that is 32 converts a block down to 8. fp16 to fp32
+ * is exact, so q8_0's and q4_1's prefill logits do not move. */
+#define PN_PACK_SLOT(g0) (pq + (size_t)(g0) * (PN_PR * 4) + (size_t)r * 4)
+
+/* one 32-weight block's unsigned bytes into the panel's eight groups */
+static inline void pack_blk(uint8_t *pq, uint32_t r, uint32_t b, const uint8_t *blk) {
+    uint8_t *o = PN_PACK_SLOT(b * (PN_QK / 4));
+    for (int g = 0; g < PN_QK / 4; g++)
+        memcpy(o + (size_t)g * (PN_PR * 4), blk + g * 4, 4);
+}
+
+static void pack_row_q8(uint8_t *pq, float *pd, const char *row,
+                        uint32_t cols, uint32_t r) {
+    const uint16_t *wd = (const uint16_t *)row;
+    const uint8_t *wq = (const uint8_t *)row + pn_q8_qoff(cols);
+    for (uint32_t b = 0; b < cols / PN_QK; b++) {
+        pd[b * PN_PR + r] = pn_k_f16_to_f32(wd[b]);
+        pack_blk(pq, r, b, wq + (size_t)b * PN_QK);
+    }
+}
+
+/* a packed q4_1 byte holds weights 2k and 2k+1, so the unpack interleaves */
+static void pack_row_q41(uint8_t *pq, float *pd, float *pm, const char *row,
+                         uint32_t cols, uint32_t r) {
     const uint32_t nb = cols / PN_QK;
-    const uint32_t qoff = q4 ? pn_q4_qoff(cols) : pn_q8_qoff(cols);
+    const uint16_t *wd = (const uint16_t *)row;
+    const uint8_t *wq = (const uint8_t *)row + pn_q4_qoff(cols);
     const __m128i lom = _mm_set1_epi8(0x0F);
-    for (uint32_t r = 0; r < PN_PR; r++) {
-        const char *row = base + (size_t)r * row_bytes;
-        const uint16_t *wd = (const uint16_t *)row;
-        const uint8_t *wq = (const uint8_t *)row + qoff;
-        for (uint32_t b = 0; b < nb; b++) {
-            pd[b * PN_PR + r] = wd[b];
-            if (q4) pm[b * PN_PR + r] = wd[nb + b];
+    for (uint32_t b = 0; b < nb; b++) {
+        uint8_t blk[PN_QK];
+        pd[b * PN_PR + r] = pn_k_f16_to_f32(wd[b]);
+        pm[b * PN_PR + r] = pn_k_f16_to_f32(wd[nb + b]);
+        __m128i p = _mm_loadu_si128((const __m128i *)(wq + (size_t)b * (PN_QK / 2)));
+        __m128i lo = _mm_and_si128(p, lom);
+        __m128i hi = _mm_and_si128(_mm_srli_epi16(p, 4), lom);
+        _mm_storeu_si128((__m128i *)blk, _mm_unpacklo_epi8(lo, hi));
+        _mm_storeu_si128((__m128i *)(blk + 16), _mm_unpackhi_epi8(lo, hi));
+        pack_blk(pq, r, b, blk);
+    }
+}
+
+/* q4_0: ggml's nibbles are already k order, so the two masked halves ARE
+ * k = 0..15 and 16..31 and there is no interleave; the min is -8d, computed
+ * once per block per panel rather than read per block. */
+static void pack_row_q40(uint8_t *pq, float *pd, float *pm, const char *row,
+                         uint32_t cols, uint32_t r) {
+    const uint16_t *wd = (const uint16_t *)row;
+    const uint8_t *wq = (const uint8_t *)row + pn_q40_qoff(cols);
+    const __m128i lom = _mm_set1_epi8(0x0F);
+    for (uint32_t b = 0; b < cols / PN_QK; b++) {
+        uint8_t blk[PN_QK];
+        float d = pn_k_f16_to_f32(wd[b]);
+        pd[b * PN_PR + r] = d;
+        pm[b * PN_PR + r] = -8.0f * d;
+        __m128i p = _mm_loadu_si128((const __m128i *)(wq + (size_t)b * (PN_QK / 2)));
+        _mm_storeu_si128((__m128i *)blk, _mm_and_si128(p, lom));
+        _mm_storeu_si128((__m128i *)(blk + 16),
+                         _mm_and_si128(_mm_srli_epi16(p, 4), lom));
+        pack_blk(pq, r, b, blk);
+    }
+}
+
+/* q4_k: the low nibbles of a 32-byte group are sub-block 2j and the high ones
+ * 2j+1, both already in k order. The header goes through core/pnf.h's scalar
+ * pn_q4k_scale_min rather than the decode dot's shuffle: this runs once per
+ * row per chunk where the dot runs once per row per column, and the eight
+ * results are wanted as eight separate floats rather than one vector. */
+static void pack_row_q4k(uint8_t *pq, float *pd, float *pm, const char *row,
+                         uint32_t cols, uint32_t r) {
+    const unsigned char *bp = (const unsigned char *)row;
+    const __m128i lom = _mm_set1_epi8(0x0F);
+    for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++, bp += PN_Q4K_BB) {
+        float d  = pn_k_f16_to_f32((uint16_t)(bp[0] | (bp[1] << 8)));
+        float dm = pn_k_f16_to_f32((uint16_t)(bp[2] | (bp[3] << 8)));
+        for (int s = 0; s < 8; s++) {
             uint8_t blk[PN_QK];
-            if (q4) {
-                __m128i p = _mm_loadu_si128((const __m128i *)(wq + (size_t)b * (PN_QK / 2)));
-                __m128i lo = _mm_and_si128(p, lom);
-                __m128i hi = _mm_and_si128(_mm_srli_epi16(p, 4), lom);
-                _mm_storeu_si128((__m128i *)blk, _mm_unpacklo_epi8(lo, hi));
-                _mm_storeu_si128((__m128i *)(blk + 16), _mm_unpackhi_epi8(lo, hi));
+            int sv, mv;
+            pn_q4k_scale_min(bp + 4, s, &sv, &mv);
+            uint32_t b = sb * 8 + (uint32_t)s;
+            pd[b * PN_PR + r] = d * (float)sv;
+            pm[b * PN_PR + r] = -dm * (float)mv;   /* the panel adds m*xs */
+            const unsigned char *q = bp + 16 + 32 * (s / 2);
+            __m128i p0 = _mm_loadu_si128((const __m128i *)q);
+            __m128i p1 = _mm_loadu_si128((const __m128i *)(q + 16));
+            if (s & 1) {
+                p0 = _mm_and_si128(_mm_srli_epi16(p0, 4), lom);
+                p1 = _mm_and_si128(_mm_srli_epi16(p1, 4), lom);
             } else {
-                memcpy(blk, wq + (size_t)b * PN_QK, PN_QK);
+                p0 = _mm_and_si128(p0, lom);
+                p1 = _mm_and_si128(p1, lom);
             }
-            uint8_t *o = pq + (size_t)b * (PN_PR * PN_QK) + (size_t)r * 4;
-            for (int g = 0; g < PN_QK / 4; g++)
-                memcpy(o + (size_t)g * (PN_PR * 4), blk + g * 4, 4);
+            _mm_storeu_si128((__m128i *)blk, p0);
+            _mm_storeu_si128((__m128i *)(blk + 16), p1);
+            pack_blk(pq, r, b, blk);
         }
     }
 }
 
-/* eight consecutive fp16 scales as one float vector */
-static inline __m256 pn_ld8h(const uint16_t *p) {
-    return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)p));
+/* q6_k: the quants at 0..63, unsigned, and one scale per SIXTEEN weights, so
+ * the unit is four groups rather than eight and pd is twice as long. The -32
+ * is not here — it is on the activation side; see dot_q6k_i8. */
+static void pack_row_q6k(uint8_t *pq, float *pd, const char *row,
+                         uint32_t cols, uint32_t r) {
+    const unsigned char *blk = (const unsigned char *)row;
+    const __m256i m4 = _mm256_set1_epi8(0x0F), m30 = _mm256_set1_epi8(0x30);
+    for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++, blk += PN_Q6K_BB) {
+        float d = pn_k_f16_to_f32((uint16_t)(blk[208] | (blk[209] << 8)));
+        const signed char *s8 = (const signed char *)(blk + 192);
+        for (int u = 0; u < 16; u++)
+            pd[(size_t)(sb * 16 + (uint32_t)u) * PN_PR + r] = d * (float)s8[u];
+        for (int h = 0; h < 2; h++) {
+            __m256i V[4];
+            { PN_Q6K_LOAD(h); PN_Q6K_RUNS(V); }
+            for (int j = 0; j < 4; j++) {
+                uint8_t bk[PN_QK];
+                _mm256_storeu_si256((__m256i *)bk, V[j]);
+                pack_blk(pq, r, sb * 8 + (uint32_t)(4 * h + j), bk);
+            }
+        }
+    }
+}
+
+static void pack_panel(uint8_t *pq, float *pd, float *pm, const char *base,
+                       size_t row_bytes, uint32_t type, uint32_t cols) {
+    for (uint32_t r = 0; r < PN_PR; r++) {
+        const char *row = base + (size_t)r * row_bytes;
+        switch (type) {
+        case PN_Q4_1: pack_row_q41(pq, pd, pm, row, cols, r); break;
+        case PN_Q4_0: pack_row_q40(pq, pd, pm, row, cols, r); break;
+        case PN_Q4_K: pack_row_q4k(pq, pd, pm, row, cols, r); break;
+        case PN_Q6_K: pack_row_q6k(pq, pd, row, cols, r);     break;
+        default:      pack_row_q8(pq, pd, row, cols, r);      break;
+        }
+    }
 }
 
 /* PN_PC columns against one packed panel. q4 is a compile-time constant at
  * both call sites, so the sign ops and the min FMA exist only where they are
  * needed. */
 static inline void panel_gemm(float *out, uint32_t out_stride, uint32_t r0, uint32_t nb,
-                              const uint8_t *pq, const uint16_t *pd, const uint16_t *pm,
+                              const uint8_t *pq, const float *pd, const float *pm,
                               const pn_act8 *a, int q4) {
     const uint32_t T = a->T;
     uint32_t t = 0;
@@ -483,8 +823,9 @@ static inline void panel_gemm(float *out, uint32_t out_stride, uint32_t r0, uint
                 __m256i wv[PN_QK / 4];                                         \
                 for (int g = 0; g < PN_QK / 4; g++)                            \
                     wv[g] = _mm256_loadu_si256((const __m256i *)(W + g * (PN_PR * 4))); \
-                __m256 d8 = pn_ld8h(pd + b * PN_PR);                           \
-                __m256 m8 = q4 ? pn_ld8h(pm + b * PN_PR) : _mm256_setzero_ps(); \
+                __m256 d8 = _mm256_loadu_ps(pd + b * PN_PR);                   \
+                __m256 m8 = q4 ? _mm256_loadu_ps(pm + b * PN_PR)               \
+                               : _mm256_setzero_ps();                          \
                 for (int c = 0; c < (NC); c++) {                               \
                     const int8_t *A = qc[c] + (size_t)b * PN_QK;               \
                     __m256i s = _mm256_setzero_si256();                        \
@@ -509,18 +850,107 @@ static inline void panel_gemm(float *out, uint32_t out_stride, uint32_t r0, uint
     #undef PN_GRP
 }
 
+/* The same panel with the unit halved, because q6_k carries a scale per
+ * SIXTEEN weights. On this backend that is nearly free, which is the opposite
+ * of what it costs on a dot-product ISA: the accumulator lane here is a ROW,
+ * so halving the unit does not change a single VPMADDUBSW — it only doubles
+ * the float epilogue, and that is six of the thirty-eight ops a 32-weight
+ * block spends per column. neon-dp measured +33% for the same change because
+ * SDOT does four MACs an op and its epilogue is a third of the block.
+ *
+ * Two units at a time, because both meet the same activation scale: the
+ * 32-weight block the quantiser works in holds exactly two of q6_k's
+ * 16-weight scales, so (da*xd)*Sa + (db*xd)*Sb becomes (da*Sa + db*Sb)*xd and
+ * one VMULPS and one VBROADCASTSS per 32 weights per column go with it.
+ * Thirty-eight ops for q4, forty for q6_k. NOT bit-exact against multiplying
+ * each half by xd separately; the paired form is the better-rounded one.
+ *
+ * The -32 arrives as a seed: `ab` holds -32*sum(a) per sixteen activations
+ * for every column of the chunk, so the accumulator starts there instead of
+ * at zero and the correction costs one VPBROADCASTD per unit per column
+ * rather than a pair of VPSIGNBs per group. */
+static inline void panel_gemm_q6k(float *out, uint32_t out_stride, uint32_t r0,
+                                  uint32_t nu, const uint8_t *pq, const float *pd,
+                                  const int32_t *ab, uint32_t ab_stride,
+                                  const pn_act8 *a) {
+    const uint32_t T = a->T;
+    uint32_t t = 0;
+    #define PN_Q6_UNIT(s, g0, A0)                                              \
+        do {                                                                   \
+            for (int g = 0; g < 4; g++) {                                      \
+                int32_t av;                                                    \
+                memcpy(&av, (A0) + g * 4, 4);                                  \
+                (s) = _mm256_add_epi32((s), pn_dot32(wv[(g0) + g],             \
+                          _mm256_set1_epi32(av)));                             \
+            }                                                                  \
+        } while (0)
+    #define PN_Q6_BODY(NC)                                                     \
+        do {                                                                   \
+            const int8_t *qc[NC]; const float *dc[NC]; const int32_t *bc[NC];  \
+            __m256 acc[NC];                                                    \
+            for (int c = 0; c < (NC); c++) {                                   \
+                qc[c] = a->q + (size_t)(t + c) * a->q_stride;                  \
+                dc[c] = a->d + (size_t)(t + c) * a->b_stride;                  \
+                bc[c] = ab + (size_t)(t + c) * ab_stride;                      \
+                acc[c] = _mm256_setzero_ps();                                  \
+            }                                                                  \
+            for (uint32_t u = 0; u < nu; u += 2) {                             \
+                const uint8_t *W = pq + (size_t)u * (PN_PR * 16);              \
+                __m256i wv[8];                                                 \
+                for (int g = 0; g < 8; g++)                                    \
+                    wv[g] = _mm256_loadu_si256((const __m256i *)(W + g * (PN_PR * 4))); \
+                __m256 da = _mm256_loadu_ps(pd + (size_t)u * PN_PR);           \
+                __m256 db = _mm256_loadu_ps(pd + (size_t)(u + 1) * PN_PR);     \
+                for (int c = 0; c < (NC); c++) {                               \
+                    const int8_t *A = qc[c] + (size_t)u * 16;                  \
+                    __m256i sa = _mm256_set1_epi32(bc[c][u]);                  \
+                    __m256i sb = _mm256_set1_epi32(bc[c][u + 1]);              \
+                    PN_Q6_UNIT(sa, 0, A);                                      \
+                    PN_Q6_UNIT(sb, 4, A + 16);                                 \
+                    __m256 p = _mm256_mul_ps(da, _mm256_cvtepi32_ps(sa));      \
+                    p = _mm256_fmadd_ps(db, _mm256_cvtepi32_ps(sb), p);        \
+                    acc[c] = _mm256_fmadd_ps(p,                                \
+                        _mm256_set1_ps(dc[c][u >> 1]), acc[c]);                \
+                }                                                              \
+            }                                                                  \
+            for (int c = 0; c < (NC); c++)                                     \
+                _mm256_storeu_ps(out + (size_t)(t + c) * out_stride + r0, acc[c]); \
+        } while (0)
+    for (; t + PN_PC <= T; t += PN_PC) PN_Q6_BODY(PN_PC);
+    for (; t < T; t++) PN_Q6_BODY(1);
+    #undef PN_Q6_BODY
+    #undef PN_Q6_UNIT
+}
+
 /* ------------------------------------------------------------ scratch --- */
 
-/* [ 4 rows of quants | their interleaved fp16 scale and min ] then, on a
- * fresh cache line, one unpacked row for the leftovers after the panels. */
+/* [ 8 rows of quants | their interleaved fp32 scale and min ], then on a
+ * fresh cache line one unpacked row for the leftovers after the panels, then
+ * q6_k's activation-bias table.
+ *
+ * The scale run is sized for q6_k's unit of sixteen weights, which is twice
+ * as many slots as the other four types' thirty-two need; their `pm` fits in
+ * the same allocation. */
 static inline size_t pn_panel_bytes(uint32_t widest) {
-    size_t nbmax = (size_t)widest / PN_QK + 1;
-    return ((size_t)PN_PR * widest + 2 * PN_PR * nbmax * sizeof(uint16_t) + 63)
+    size_t numax = (size_t)widest / 16 + 1;
+    return ((size_t)PN_PR * widest + 2 * PN_PR * numax * sizeof(float) + 63)
+           & ~(size_t)63;
+}
+
+/* Columns of one prefill chunk whose activation bias the scratch holds at
+ * once. core/pinfer.h's PN_CHUNK is 64, so the gemm below never tiles; it
+ * loops anyway so that nothing in core/ can make this file read past its
+ * buffer. */
+#define PN_BT 64
+
+static inline size_t pn_bias_bytes(uint32_t widest) {
+    return (((size_t)PN_BT * ((size_t)widest / 16 + 1) * sizeof(int32_t)) + 63)
            & ~(size_t)63;
 }
 
 size_t pn_k_scratch_bytes(uint32_t widest_cols) {
-    return pn_panel_bytes(widest_cols) + (((size_t)widest_cols + 63) & ~(size_t)63);
+    return pn_panel_bytes(widest_cols) + (((size_t)widest_cols + 63) & ~(size_t)63)
+         + pn_bias_bytes(widest_cols);
 }
 
 /* ---------------------------------------------------------- int8 gemm --- */
@@ -530,154 +960,101 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                   const pn_act8 *a, void *scratch) {
     if (r0 >= r1) return;
     const char *wb = (const char *)w;
-    const int q4 = (type == PN_Q4_1);
-
-    /* q4_k: correct, not fast. A 144-byte super-block is eight sub-blocks of
-     * 32 with a 6-bit scale and a 6-bit min, so the per-block identity above
-     * holds with wd = d*sc[s] and wm = -dmin*m[s], and ggml's nibbles are
-     * already in true k order - which is why pn_k_act_deinterleave says no
-     * for this type. The format was measured on neon-dp and the vector
-     * kernel lives there; this is a plain loop so that a q4_k file loads and
-     * computes the right answer on every backend. */
-    /* q6_k: correct, not fast, same reasoning as the q4_k loop above. The
-     * scale is per sixteen weights where the activation's is per thirty-two,
-     * so the integer sum is taken a half-block at a time, and the -32 bias
-     * comes off the weights. */
-    /* q4_0: correct, not fast, same reasoning. Two runs rather than q4_1's
-     * three - the min is -8d and is computed - and ggml's nibbles, so byte j
-     * of a block is weights j and j+16 against a plain-order activation. */
-    if (type == PN_Q4_0) {
-        const uint32_t nb0 = cols / PN_QK;
-        for (uint32_t r = r0; r < r1; r++) {
-            const char *row = wb + (size_t)r * row_bytes;
-            const uint16_t *wd = (const uint16_t *)row;
-            const uint8_t *wq = (const uint8_t *)row + pn_q40_qoff(cols);
-            for (uint32_t t = 0; t < a->T; t++) {
-                const int8_t *xq = a->q + (size_t)t * a->q_stride;
-                const float  *xd = a->d + (size_t)t * a->b_stride;
-                const float  *xs = a->s + (size_t)t * a->b_stride;
-                float acc = 0;
-                for (uint32_t b = 0; b < nb0; b++) {
-                    const uint8_t *qb = wq + (size_t)b * (PN_QK / 2);
-                    const int8_t *xb = xq + (size_t)b * PN_QK;
-                    int32_t isum = 0;
-                    for (int k = 0; k < PN_QK / 2; k++) {
-                        isum += (int32_t)(qb[k] & 15) * (int32_t)xb[k];
-                        isum += (int32_t)(qb[k] >> 4) * (int32_t)xb[k + 16];
-                    }
-                    float d = pn_k_f16_to_f32(wd[b]);
-                    acc += (float)(d * xd[b]) * (float)isum;
-                    acc += (-8.0f * d) * xs[b];
-                }
-                out[(size_t)t * out_stride + r] = acc;
-            }
-        }
-        return;
-    }
-
-    if (type == PN_Q6_K) {
-        for (uint32_t r = r0; r < r1; r++) {
-            const unsigned char *base =
-                (const unsigned char *)wb + (size_t)r * row_bytes;
-            for (uint32_t t = 0; t < a->T; t++) {
-                const int8_t *xq = a->q + (size_t)t * a->q_stride;
-                const float  *xd = a->d + (size_t)t * a->b_stride;
-                float acc = 0;
-                const unsigned char *bp = base;
-                for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++, bp += PN_Q6K_BB) {
-                    float d = pn_k_f16_to_f32((uint16_t)(bp[208] | (bp[209] << 8)));
-                    const signed char *sc = (const signed char *)(bp + 192);
-                    const int8_t *xbk = xq + (size_t)sb * PN_QK_K;
-                    for (int run = 0; run < 16; run++) {
-                        int32_t isum = 0;
-                        for (int k = 0; k < 16; k++)
-                            isum += pn_q6k_quant(bp, 16 * run + k)
-                                  * (int32_t)xbk[16 * run + k];
-                        acc += d * (float)sc[run] * xd[sb * 8 + run / 2]
-                             * (float)isum;
-                    }
-                }
-                out[(size_t)t * out_stride + r] = acc;
-            }
-        }
-        return;
-    }
-    if (type == PN_Q4_K) {
-        for (uint32_t r = r0; r < r1; r++) {
-            const unsigned char *base =
-                (const unsigned char *)wb + (size_t)r * row_bytes;
-            for (uint32_t t = 0; t < a->T; t++) {
-                const int8_t *xq = a->q + (size_t)t * a->q_stride;
-                const float  *xd = a->d + (size_t)t * a->b_stride;
-                const float  *xs = a->s + (size_t)t * a->b_stride;
-                float acc = 0;
-                const unsigned char *bp = base;
-                for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++, bp += PN_Q4K_BB) {
-                    float d  = pn_k_f16_to_f32((uint16_t)(bp[0] | (bp[1] << 8)));
-                    float dm = pn_k_f16_to_f32((uint16_t)(bp[2] | (bp[3] << 8)));
-                    for (int s = 0; s < 8; s++) {
-                        int sc, mn;
-                        pn_q4k_scale_min(bp + 4, s, &sc, &mn);
-                        const unsigned char *q = bp + 16 + 32 * (s / 2);
-                        uint32_t blk = sb * 8 + (uint32_t)s;
-                        const int8_t *xb = xq + (size_t)blk * PN_QK;
-                        int32_t isum = 0;
-                        for (int k = 0; k < PN_QK; k++) {
-                            unsigned nib = (s & 1) ? (q[k] >> 4) : (q[k] & 15);
-                            isum += (int32_t)nib * (int32_t)xb[k];
-                        }
-                        acc += d * (float)sc * xd[blk] * (float)isum
-                             - dm * (float)mn * xs[blk];
-                    }
-                }
-                out[(size_t)t * out_stride + r] = acc;
-            }
-        }
-        return;
-    }
+    const int q4 = (type != PN_Q8_0);      /* unsigned nibbles and a min term */
     const uint32_t nb = cols / PN_QK;
+
+    uint8_t *pq = (uint8_t *)scratch;
+    float   *pd = (float *)(pq + (size_t)PN_PR * cols);
+    int32_t *ab = (int32_t *)((char *)scratch + pn_panel_bytes(cols)
+                              + (((size_t)cols + 63) & ~(size_t)63));
+
+    /* q6_k takes the other road at every T, because its scale is per sixteen
+     * weights: the -32 comes off the activation side, which needs one int32
+     * per sixteen of them and is why this type touches `ab` at all. */
+    if (type == PN_Q6_K) {
+        const uint32_t nu = cols / 16;
+        if (a->T == 1) {
+            q6k_act_bias(ab, a->q, cols);
+            for (uint32_t r = r0; r < r1; r++)
+                out[r] = dot_q6k_i8(wb + (size_t)r * row_bytes, cols, ab, a->q, a->d);
+            return;
+        }
+        float *pd6 = pd;
+        for (uint32_t t0 = 0; t0 < a->T; t0 += PN_BT) {
+            uint32_t tn = a->T - t0 < PN_BT ? a->T - t0 : PN_BT;
+            pn_act8 sub = *a;
+            sub.q = a->q + (size_t)t0 * a->q_stride;
+            sub.d = a->d + (size_t)t0 * a->b_stride;
+            sub.s = a->s + (size_t)t0 * a->b_stride;
+            sub.T = tn;
+            for (uint32_t t = 0; t < tn; t++)
+                q6k_act_bias(ab + (size_t)t * nu, sub.q + (size_t)t * sub.q_stride, cols);
+            float *o = out + (size_t)t0 * out_stride;
+            uint32_t r = r0;
+            for (; r + PN_PR <= r1; r += PN_PR) {
+                pack_panel(pq, pd6, NULL, wb + (size_t)r * row_bytes,
+                           row_bytes, PN_Q6_K, cols);
+                panel_gemm_q6k(o, out_stride, r, nu, pq, pd6, ab, nu, &sub);
+            }
+            /* the rows a split leaves over: the decode dot per column, which
+             * reads the packed row and wants nothing unpacked */
+            for (; r < r1; r++) {
+                const void *row = wb + (size_t)r * row_bytes;
+                for (uint32_t t = 0; t < tn; t++)
+                    o[(size_t)t * out_stride + r] =
+                        dot_q6k_i8(row, cols, ab + (size_t)t * nu,
+                                   sub.q + (size_t)t * sub.q_stride,
+                                   sub.d + (size_t)t * sub.b_stride);
+            }
+        }
+        return;
+    }
 
     /* Decode: one column, so nothing can amortise an unpack — mask the
      * nibbles inside the multiply and keep the row in registers. */
     if (a->T == 1) {
         for (uint32_t r = r0; r < r1; r++) {
             const void *row = wb + (size_t)r * row_bytes;
-            out[r] = q4 ? dot_q4_i8(row, cols, a->q, a->d, a->s)
-                        : dot_q8_i8(row, cols, a->q, a->d);
+            out[r] = type == PN_Q4_1 ? dot_q4_i8(row, cols, a->q, a->d, a->s)
+                   : type == PN_Q4_0 ? dot_q40_i8(row, cols, a->q, a->d, a->s)
+                   : type == PN_Q4_K ? dot_q4k_i8(row, cols, a->q, a->d, a->s)
+                                     : dot_q8_i8(row, cols, a->q, a->d);
         }
         return;
     }
 
-    /* Prefill: repack four rows into the panel, then run every column of the
+    /* Prefill: repack eight rows into the panel, then run every column of the
      * chunk against it. */
-    uint8_t  *pq = (uint8_t *)scratch;
-    uint16_t *pd = (uint16_t *)(pq + (size_t)PN_PR * cols);
-    uint16_t *pm = pd + (size_t)nb * PN_PR;
+    float *pm = pd + (size_t)nb * PN_PR;
     uint32_t r = r0;
     for (; r + PN_PR <= r1; r += PN_PR) {
-        pack_panel(pq, pd, pm, wb + (size_t)r * row_bytes, row_bytes, cols, q4);
+        pack_panel(pq, pd, pm, wb + (size_t)r * row_bytes, row_bytes, type, cols);
         if (q4) panel_gemm(out, out_stride, r, nb, pq, pd, pm, a, 1);
         else    panel_gemm(out, out_stride, r, nb, pq, pd, pm, a, 0);
     }
 
-    /* Whatever is left over after the panels: unpack the row once and walk
-     * the columns. A split that is not a multiple of four leaves at most
-     * three rows here — but a vocab like LFM2.5's 64402 does, on the last
-     * thread of the lm_head, so the path is real and kcheck covers it. */
+    /* Whatever is left over after the panels. A split that is not a multiple
+     * of eight leaves at most seven rows here — but a vocab like LFM2.5's
+     * 64402 does, on the last thread of the lm_head, so the path is real and
+     * kcheck covers it. q4_0 and q4_k read the packed row directly at any T,
+     * because their nibbles are in k order, which is the order the
+     * activations are in; q4_1's are not, so its row is unpacked once. */
     uint8_t *wbuf = (uint8_t *)scratch + pn_panel_bytes(cols);
     for (; r < r1; r++) {
         const char *row = wb + (size_t)r * row_bytes;
         const uint16_t *wd = (const uint16_t *)row;
-        const uint8_t *w8;
-        if (q4) { unpack_q4_row(wbuf, row, cols); w8 = wbuf; }
-        else      w8 = (const uint8_t *)row + pn_q8_qoff(cols);
+        const uint8_t *w8 = NULL;
+        if (type == PN_Q4_1) { unpack_q4_row(wbuf, row, cols); w8 = wbuf; }
+        else if (type == PN_Q8_0) w8 = (const uint8_t *)row + pn_q8_qoff(cols);
         for (uint32_t t = 0; t < a->T; t++) {
             const int8_t *xq = a->q + (size_t)t * a->q_stride;
             const float  *xd = a->d + (size_t)t * a->b_stride;
             const float  *xs = a->s + (size_t)t * a->b_stride;
             out[(size_t)t * out_stride + r] =
-                q4 ? pn_dot_row(w8, wd, wd + nb, 1, nb, xq, xd, xs)
-                   : pn_dot_row(w8, wd, NULL,    0, nb, xq, xd, NULL);
+                  type == PN_Q4_1 ? pn_dot_row(w8, wd, wd + nb, 1, nb, xq, xd, xs)
+                : type == PN_Q4_0 ? dot_q40_i8(row, cols, xq, xd, xs)
+                : type == PN_Q4_K ? dot_q4k_i8(row, cols, xq, xd, xs)
+                                  : pn_dot_row(w8, wd, NULL, 0, nb, xq, xd, NULL);
         }
     }
 }
@@ -688,36 +1065,68 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
  * and the PN_NO_I8 fallback go through this; the big matmuls never leave
  * int8. */
 void pn_k_dequant_row(float *out, const void *row, uint32_t type, uint32_t n) {
+    /* Bit-identical to the scalar loops these replace, which is not free: with
+     * -ffp-contract=fast gcc fuses q4_k's `ds*nib - ms` into one VFMSUB (four
+     * of them in the object file of the version before this one) and leaves
+     * q4_0's `(nib - 8) * d` as a separate VSUBSS and VMULSS, because that one
+     * is not an FMA shape. So q4_k gets _mm256_fmsub_ps and q4_0 gets a
+     * subtract and a multiply, and the PN_NO_I8 logits do not move. */
     if (type == PN_Q4_0) {
-        /* ggml's order: byte j of a block holds weights j and j+16, and the
-         * value is d*(q-8). Scalar, like the K-quant loops below. */
+        /* ggml's order: byte j of a block holds weights j and j+16, so the two
+         * masked halves store straight, biased by -8. */
         uint32_t nb = pn_nblocks(n);
         const uint16_t *d = row;
         const uint8_t *q = (const uint8_t *)row + pn_q40_qoff(n);
+        const __m128i lom = _mm_set1_epi8(0x0F);
+        const __m256 eight = _mm256_set1_ps(8.0f);
+        uint8_t tmp[PN_QK];
         for (uint32_t b = 0; b < nb; b++) {
-            float dd = pn_k_f16_to_f32(d[b]);
-            const uint8_t *qb = q + (size_t)b * (PN_QK / 2);
+            __m256 dv = _mm256_set1_ps(pn_k_f16_to_f32(d[b]));
+            __m128i p = _mm_loadu_si128((const __m128i *)(q + (size_t)b * (PN_QK / 2)));
+            _mm_storeu_si128((__m128i *)tmp, _mm_and_si128(p, lom));
+            _mm_storeu_si128((__m128i *)(tmp + 16),
+                             _mm_and_si128(_mm_srli_epi16(p, 4), lom));
             float *o = out + (size_t)b * PN_QK;
-            for (int j = 0; j < PN_QK / 2; j++) {
-                o[j]      = ((float)(qb[j] & 15) - 8.0f) * dd;
-                o[j + 16] = ((float)(qb[j] >> 4)  - 8.0f) * dd;
-            }
+            for (int k = 0; k < PN_QK; k += 8)
+                _mm256_storeu_ps(o + k, _mm256_mul_ps(_mm256_sub_ps(
+                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(
+                        _mm_loadl_epi64((const __m128i *)(tmp + k)))), eight), dv));
         }
         return;
     }
     if (type == PN_Q6_K) {
-        const unsigned char *b = row;
-        for (uint32_t sb = 0; sb < pn_nsuper(n); sb++, b += PN_Q6K_BB) {
-            float d = pn_k_f16_to_f32((uint16_t)(b[208] | (b[209] << 8)));
-            const signed char *sc = (const signed char *)(b + 192);
-            for (int i = 0; i < PN_QK_K; i++)
-                out[(size_t)sb * PN_QK_K + i] =
-                    d * (float)sc[i / 16] * (float)pn_q6k_quant(b, i);
+        /* the same unpack the dot uses, with the -32 back in the weights
+         * where a dequantised row wants it, and the scale of output i is
+         * scales[i/16] — two per 32-weight vector. */
+        const unsigned char *blk = row;
+        const __m256i m4 = _mm256_set1_epi8(0x0F), m30 = _mm256_set1_epi8(0x30);
+        const __m256i b32 = _mm256_set1_epi8(32);
+        int8_t tmp[PN_QK];
+        for (uint32_t sb = 0; sb < pn_nsuper(n); sb++, blk += PN_Q6K_BB) {
+            float d = pn_k_f16_to_f32((uint16_t)(blk[208] | (blk[209] << 8)));
+            const signed char *s8 = (const signed char *)(blk + 192);
+            for (int h = 0; h < 2; h++) {
+                __m256i V[4];
+                { PN_Q6K_LOAD(h); PN_Q6K_RUNS(V); }
+                for (int j = 0; j < 4; j++) {
+                    _mm256_storeu_si256((__m256i *)tmp,
+                                        _mm256_sub_epi8(V[j], b32));
+                    float *o = out + (size_t)sb * PN_QK_K + 128 * h + 32 * j;
+                    __m256 da = _mm256_set1_ps(d * (float)s8[8 * h + 2 * j]);
+                    __m256 db = _mm256_set1_ps(d * (float)s8[8 * h + 2 * j + 1]);
+                    for (int k = 0; k < PN_QK; k += 8)
+                        _mm256_storeu_ps(o + k, _mm256_mul_ps(k < 16 ? da : db,
+                            _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+                                _mm_loadl_epi64((const __m128i *)(tmp + k))))));
+                }
+            }
         }
         return;
     }
     if (type == PN_Q4_K) {
         const unsigned char *b = row;
+        const __m128i lom = _mm_set1_epi8(0x0F);
+        uint8_t tmp[PN_QK];
         for (uint32_t sb = 0; sb < pn_nsuper(n); sb++, b += PN_Q4K_BB) {
             float d  = pn_k_f16_to_f32((uint16_t)(b[0] | (b[1] << 8)));
             float dm = pn_k_f16_to_f32((uint16_t)(b[2] | (b[3] << 8)));
@@ -725,12 +1134,24 @@ void pn_k_dequant_row(float *out, const void *row, uint32_t type, uint32_t n) {
                 int sc, mn;
                 pn_q4k_scale_min(b + 4, s, &sc, &mn);
                 const unsigned char *q = b + 16 + 32 * (s / 2);
-                float ds = d * (float)sc, ms = dm * (float)mn;
-                float *o = out + (size_t)sb * PN_QK_K + 32 * s;
-                for (int k = 0; k < PN_QK; k++) {
-                    unsigned nib = (s & 1) ? (q[k] >> 4) : (q[k] & 15);
-                    o[k] = ds * (float)nib - ms;
+                __m256 ds = _mm256_set1_ps(d * (float)sc);
+                __m256 ms = _mm256_set1_ps(dm * (float)mn);
+                __m128i p0 = _mm_loadu_si128((const __m128i *)q);
+                __m128i p1 = _mm_loadu_si128((const __m128i *)(q + 16));
+                if (s & 1) {
+                    p0 = _mm_and_si128(_mm_srli_epi16(p0, 4), lom);
+                    p1 = _mm_and_si128(_mm_srli_epi16(p1, 4), lom);
+                } else {
+                    p0 = _mm_and_si128(p0, lom);
+                    p1 = _mm_and_si128(p1, lom);
                 }
+                _mm_storeu_si128((__m128i *)tmp, p0);
+                _mm_storeu_si128((__m128i *)(tmp + 16), p1);
+                float *o = out + (size_t)sb * PN_QK_K + 32 * s;
+                for (int k = 0; k < PN_QK; k += 8)
+                    _mm256_storeu_ps(o + k, _mm256_fmsub_ps(ds,
+                        _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(
+                            _mm_loadl_epi64((const __m128i *)(tmp + k)))), ms));
             }
         }
         return;
