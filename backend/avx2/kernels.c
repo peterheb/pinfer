@@ -797,17 +797,71 @@ static void pack_panel(uint8_t *pq, float *pd, float *pm, const char *base,
     }
 }
 
+/* One four-byte activation group, broadcast to all eight rows. */
+static inline __m256i pn_bc4(const int8_t *p) {
+    int32_t v;
+    memcpy(&v, p, 4);
+    return _mm256_set1_epi32(v);
+}
+
+/* A whole 32-weight block of a four-bit type against one column, as eight
+ * int32 row sums.
+ *
+ * **The adds belong in the int16 domain.** VPMADDUBSW's output lane is the
+ * sum of two products, so for a nibble type it is bounded by 2*15*127 = 3810
+ * and all eight groups of a block sum to at most 30480 — inside int16 — and
+ * ONE VPMADDWD drains the lot. Eight VPMADDWD and eight VPADDD become seven
+ * VPADDW and one VPMADDWD: 38 ops a block per column down to 30, and on the
+ * resource that is actually scarce it is nearly half, because VPMADDUBSW and
+ * VPMADDWD share the two vector multiply pipes where VPADDW does not — 16
+ * multiply-pipe ops a block become 9.
+ *
+ * VNNI has no int16 stage to exploit, so the guarded path keeps the shape it
+ * had: VPDPBUSD accumulates into int32 by itself and is one op per group. */
+static inline __m256i pn_blk_nib(const __m256i *wv, const int8_t *A) {
+#ifdef __AVXVNNI__
+    __m256i s = _mm256_setzero_si256();
+    for (int g = 0; g < PN_QK / 4; g++)
+        s = _mm256_dpbusd_avx_epi32(s, wv[g], pn_bc4(A + g * 4));
+    return s;
+#else
+    __m256i p = _mm256_maddubs_epi16(wv[0], pn_bc4(A));
+    for (int g = 1; g < PN_QK / 4; g++)
+        p = _mm256_add_epi16(p, _mm256_maddubs_epi16(wv[g], pn_bc4(A + g * 4)));
+    return _mm256_madd_epi16(p, _mm256_set1_epi16(1));
+#endif
+}
+
+/* The same for one of q6_k's 16-weight units, seeded with its activation
+ * bias. Its quants reach 63, so a VPMADDUBSW lane reaches 2*63*127 = 16002
+ * and only TWO of them fit in an int16 (32004 < 32767): two pairs, two
+ * VPMADDWD, and the seed folds into one of the two int32 adds. Sixteen ops a
+ * 32-weight block become thirteen. */
+static inline __m256i pn_unit_q6(const __m256i *wv, const int8_t *A, __m256i seed) {
+#ifdef __AVXVNNI__
+    for (int g = 0; g < 4; g++)
+        seed = _mm256_dpbusd_avx_epi32(seed, wv[g], pn_bc4(A + g * 4));
+    return seed;
+#else
+    const __m256i one = _mm256_set1_epi16(1);
+    __m256i p0 = _mm256_add_epi16(_mm256_maddubs_epi16(wv[0], pn_bc4(A)),
+                                  _mm256_maddubs_epi16(wv[1], pn_bc4(A + 4)));
+    __m256i p1 = _mm256_add_epi16(_mm256_maddubs_epi16(wv[2], pn_bc4(A + 8)),
+                                  _mm256_maddubs_epi16(wv[3], pn_bc4(A + 12)));
+    return _mm256_add_epi32(_mm256_add_epi32(seed, _mm256_madd_epi16(p0, one)),
+                            _mm256_madd_epi16(p1, one));
+#endif
+}
+
 /* PN_PC columns against one packed panel. q4 is a compile-time constant at
- * both call sites, so the sign ops and the min FMA exist only where they are
- * needed. */
+ * both call sites, so q8_0's sign ops and the min FMA exist only where they
+ * are needed — and q8_0 keeps the per-group VPMADDWD, because |w| reaches 128
+ * and 2*128*127 = 32512 already fills an int16 lane on its own. */
 static inline void panel_gemm(float *out, uint32_t out_stride, uint32_t r0, uint32_t nb,
                               const uint8_t *pq, const float *pd, const float *pm,
                               const pn_act8 *a, int q4) {
     const uint32_t T = a->T;
     uint32_t t = 0;
-    #define PN_GRP(w, ab) (q4 ? pn_dot32((w), (ab))                            \
-                              : pn_dot32(_mm256_sign_epi8((w), (w)),           \
-                                         _mm256_sign_epi8((ab), (w))))
     #define PN_PANEL_BODY(NC)                                                  \
         do {                                                                   \
             const int8_t *qc[NC]; const float *dc[NC], *sc[NC];                \
@@ -828,12 +882,16 @@ static inline void panel_gemm(float *out, uint32_t out_stride, uint32_t r0, uint
                                : _mm256_setzero_ps();                          \
                 for (int c = 0; c < (NC); c++) {                               \
                     const int8_t *A = qc[c] + (size_t)b * PN_QK;               \
-                    __m256i s = _mm256_setzero_si256();                        \
-                    for (int g = 0; g < PN_QK / 4; g++) {                      \
-                        int32_t av;                                            \
-                        memcpy(&av, A + g * 4, 4);                             \
-                        s = _mm256_add_epi32(s, PN_GRP(wv[g],                  \
-                            _mm256_set1_epi32(av)));                           \
+                    __m256i s;                                                 \
+                    if (q4) s = pn_blk_nib(wv, A);                             \
+                    else {                                                     \
+                        s = _mm256_setzero_si256();                            \
+                        for (int g = 0; g < PN_QK / 4; g++) {                  \
+                            __m256i av = pn_bc4(A + g * 4);                    \
+                            s = _mm256_add_epi32(s, pn_dot32(                  \
+                                _mm256_sign_epi8(wv[g], wv[g]),                \
+                                _mm256_sign_epi8(av, wv[g])));                 \
+                        }                                                      \
                     }                                                          \
                     acc[c] = _mm256_fmadd_ps(                                  \
                         _mm256_mul_ps(d8, _mm256_set1_ps(dc[c][b])),           \
@@ -847,43 +905,28 @@ static inline void panel_gemm(float *out, uint32_t out_stride, uint32_t r0, uint
     for (; t + PN_PC <= T; t += PN_PC) PN_PANEL_BODY(PN_PC);
     for (; t < T; t++) PN_PANEL_BODY(1);
     #undef PN_PANEL_BODY
-    #undef PN_GRP
 }
 
 /* The same panel with the unit halved, because q6_k carries a scale per
  * SIXTEEN weights. On this backend that is nearly free, which is the opposite
  * of what it costs on a dot-product ISA: the accumulator lane here is a ROW,
  * so halving the unit does not change a single VPMADDUBSW — it only doubles
- * the float epilogue, and that is six of the thirty-eight ops a 32-weight
- * block spends per column. neon-dp measured +33% for the same change because
- * SDOT does four MACs an op and its epilogue is a third of the block.
+ * the float epilogue, and that is six of the thirty ops a 32-weight block
+ * spends per column. neon-dp measured +33% for the same change because SDOT
+ * does four MACs an op and its epilogue is a third of the block.
  *
  * Two units at a time, because both meet the same activation scale: the
  * 32-weight block the quantiser works in holds exactly two of q6_k's
  * 16-weight scales, so (da*xd)*Sa + (db*xd)*Sb becomes (da*Sa + db*Sb)*xd and
- * one VMULPS and one VBROADCASTSS per 32 weights per column go with it.
- * Thirty-eight ops for q4, forty for q6_k. NOT bit-exact against multiplying
- * each half by xd separately; the paired form is the better-rounded one.
- *
- * The -32 arrives as a seed: `ab` holds -32*sum(a) per sixteen activations
- * for every column of the chunk, so the accumulator starts there instead of
- * at zero and the correction costs one VPBROADCASTD per unit per column
- * rather than a pair of VPSIGNBs per group. */
+ * one VMULPS and one VBROADCASTSS per 32 weights per column go with it. NOT
+ * bit-exact against multiplying each half by xd separately; the paired form
+ * is the better-rounded one. */
 static inline void panel_gemm_q6k(float *out, uint32_t out_stride, uint32_t r0,
                                   uint32_t nu, const uint8_t *pq, const float *pd,
                                   const int32_t *ab, uint32_t ab_stride,
                                   const pn_act8 *a) {
     const uint32_t T = a->T;
     uint32_t t = 0;
-    #define PN_Q6_UNIT(s, g0, A0)                                              \
-        do {                                                                   \
-            for (int g = 0; g < 4; g++) {                                      \
-                int32_t av;                                                    \
-                memcpy(&av, (A0) + g * 4, 4);                                  \
-                (s) = _mm256_add_epi32((s), pn_dot32(wv[(g0) + g],             \
-                          _mm256_set1_epi32(av)));                             \
-            }                                                                  \
-        } while (0)
     #define PN_Q6_BODY(NC)                                                     \
         do {                                                                   \
             const int8_t *qc[NC]; const float *dc[NC]; const int32_t *bc[NC];  \
@@ -903,10 +946,10 @@ static inline void panel_gemm_q6k(float *out, uint32_t out_stride, uint32_t r0,
                 __m256 db = _mm256_loadu_ps(pd + (size_t)(u + 1) * PN_PR);     \
                 for (int c = 0; c < (NC); c++) {                               \
                     const int8_t *A = qc[c] + (size_t)u * 16;                  \
-                    __m256i sa = _mm256_set1_epi32(bc[c][u]);                  \
-                    __m256i sb = _mm256_set1_epi32(bc[c][u + 1]);              \
-                    PN_Q6_UNIT(sa, 0, A);                                      \
-                    PN_Q6_UNIT(sb, 4, A + 16);                                 \
+                    __m256i sa = pn_unit_q6(wv, A,                             \
+                                     _mm256_set1_epi32(bc[c][u]));             \
+                    __m256i sb = pn_unit_q6(wv + 4, A + 16,                    \
+                                     _mm256_set1_epi32(bc[c][u + 1]));         \
                     __m256 p = _mm256_mul_ps(da, _mm256_cvtepi32_ps(sa));      \
                     p = _mm256_fmadd_ps(db, _mm256_cvtepi32_ps(sb), p);        \
                     acc[c] = _mm256_fmadd_ps(p,                                \
@@ -919,7 +962,6 @@ static inline void panel_gemm_q6k(float *out, uint32_t out_stride, uint32_t r0,
     for (; t + PN_PC <= T; t += PN_PC) PN_Q6_BODY(PN_PC);
     for (; t < T; t++) PN_Q6_BODY(1);
     #undef PN_Q6_BODY
-    #undef PN_Q6_UNIT
 }
 
 /* ------------------------------------------------------------ scratch --- */

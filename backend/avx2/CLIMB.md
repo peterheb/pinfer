@@ -549,3 +549,58 @@ that is not at the ceiling" below is what that is.
   backends' int8 answers are as far apart as each is from the exact fp32
   answer — 24-40 layers of fp32 rounding accumulated in a different order, not
   a different set of integers. `kcheck` proves the integers.
+
+## The climb: the prefill panel
+
+Decode is done — 86–94% of `membw` on four of the five files, and the B and F
+section above says there is nothing in this file for it. Prefill is a sixteen
+core desktop's compute-bound half, so that is where the climb is.
+
+**The instrument is `pinfer bench`, and `tests/gemvbench` is not.** It builds
+here, unlike `tests/isabench` and `tests/q4kbench` which are aarch64 asm, but
+its per-matrix `pthread_barrier` at sixteen threads is a much larger fraction
+of a pass than it is on a four-core Pi. On qwen3.5-2b it reports 44.5 ms for
+one decode step's matmuls where the engine does the whole token in 23.0; on
+granite-4.0-350m, whose 197 matrices average 1.5 MB, it reports 45 ms against
+the engine's 5.3. It is usable *paired*, as a same-file A/B, and the panel
+numbers below were sanity-checked against it — but every verdict here is
+`bench`, A B B A x3, medians of six.
+
+| # | hypothesis | prefill, paired | decode | kept |
+|---|---|---|---|---|
+| c1 | the panel's adds belong in the int16 domain | **+8 to +15%** on all five files | unmoved | **kept** |
+
+**c1 — eight VPMADDWD and eight VPADDD become seven VPADDW and one
+VPMADDWD.** `VPMADDUBSW`'s output lane is the sum of two products, so for a
+nibble type it is bounded by `2*15*127 = 3810` and all eight groups of a
+32-weight block sum to at most 30480 — inside int16 — so one `VPMADDWD` at
+the end drains the lot instead of one per group. A block's cost per column
+goes from 38 ops to 30, and on the resource that is actually scarce it is
+nearly half: `VPMADDUBSW` and `VPMADDWD` both want the two vector multiply
+pipes and `VPADDW` does not, so 16 multiply-pipe ops a block become 9.
+
+q6_k gets the same treatment with the pairing halved, because its quants
+reach 63 and `2*63*127 = 16002` means only two fit in an int16 lane; sixteen
+ops a 32-weight block become thirteen. q8_0 is left alone: `|w|` reaches 128
+and `2*128*127 = 32512` fills a lane on its own.
+
+`bench --no-warm -t 16`, A = the commit above, B = c1, A B B A x3, medians:
+
+| file | A prefill ms | B prefill ms | | A decode ms | B decode ms |
+|---|---|---|---|---|---|
+| granite-4.0-350m (q6_k) | 210.9 | **195.2** | **+8.0%** | 334.5 | 335.9 |
+| minicpm5-1b (q4_k/q6_k) | 429.8 | **381.8** | **+12.6%** | 606.9 | 604.0 |
+| llama-3.2-1b (q4_k/q6_k) | 622.6 | **546.4** | **+13.9%** | 833.3 | 829.9 |
+| lfm2.5-350m (q4_0) | 179.4 | **158.7** | **+13.0%** | 219.5 | 219.8 |
+| qwen3.5-2b (q4_1) | 835.4 | **727.0** | **+14.9%** | 1466.8 | 1451.1 |
+
+**The last row is not a control any more, it is a finding.** qwen3.5-2b is
+q4_1 and q8_0, the two types this backend has had a kernel for since it was
+written, and it gains 14.9% of prefill from a change that was made for the
+three new ones. Every q4_1 file in the fleet gets it.
+
+Integer addition is exact and associative, so summing the int16 partials and
+draining once is the same int32 as draining eight times and summing — the
+bound is what makes it legal, not an approximation. Measured rather than
+argued: `logits --all --json --top 10` is **md5-identical** on both the int8
+and the fp32 path, on all five files. `kcheck` 0 failures.
