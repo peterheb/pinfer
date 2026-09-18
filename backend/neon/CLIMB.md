@@ -287,3 +287,109 @@ chat answer is correct. The earlier trace was against a copy of the file that
 predates its final conversion. Kept here so the symptom is on record; the
 quantiser's NaN-propagating `FMAX` stays, because a NaN that reaches it should
 be visible rather than turned into a zero block.
+
+---
+
+# 2026-09-17 — the A53 climb (Pi 3B+, `pi3`): the missing kernels first
+
+The board for everything below is a **Raspberry Pi 3 Model B+ Rev 1.3**, 4x
+Cortex-A53 at 1.4 GHz, 905 MB, gcc 14.2 on the board, `-march=armv8-a
+-mtune=native`, governor `performance`, passive heatsink case: 32-44 C across a
+batch, `get_throttled` 0x0 throughout, `scaling_cur_freq` sampled every 0.5 s
+and its minimum printed with every row. `tests/membw` reads 2.36 / **2.60** /
+2.39 / 2.24 GB/s at one to four readers. Benches are `-c 1024 --no-warm`, page
+cache dropped and the file read once before each window, and where two builds
+are compared they alternate A B B A on **one** file inside one window — the
+board cannot hold two model files in 905 MB of page cache.
+
+## What the file did not have
+
+`pn_k_gemm_i8` had vector kernels for q8_0 and q4_1 only. q4_0, q4_k and q6_k
+each ran a scalar "correct, not fast" loop, added when the types were so that
+every backend would load every file. The fleet then moved its small files to
+q4_0 and its K-quants to q4_k/q6_k, and on this board that turned into a 2-6x
+regression against the q4_1 files they replaced, on **fewer** bytes.
+
+So the exercise starts here and the compiler/asm comparison follows, because
+comparing gcc's scheduling against hand-written asm is only meaningful once the
+C kernel is the kernel a reasonable person would write.
+
+## Why the A53 makes this the whole game (the numbers the design is drawn from)
+
+Per core, per 32 weights, at 2.6 GB/s shared four ways and 1.4 GHz:
+
+    0.464 bytes/cycle/core  ->  q8_0 (34 B/32w): 73 cycles     q4_1 (20 B): 43
+                                q4_0 (18 B):     39 cycles     q4_k (18 B): 39
+                                q6_k (26.25 B):  57 cycles
+
+A 128-bit NEON op occupies both FP ports on this core, so it issues one per
+cycle and never beside another vector op; the one AGU allows one memory op per
+cycle and L1D delivers 8 bytes of it, so a 128-bit load costs two cycles of L1D
+throughput. The four-block group in this file costs, per 32 weights:
+
+| type | unpack | multiply/accumulate | loads | ~cycles | budget |
+|---|---|---|---|---|---|
+| q8_0 | — | 6 (SMULL, SMLAL2, x2, 2 SADALP) | 4 x 128b | 6 + 8 | 73 |
+| q4_0/q4_1/q4_k | 2 (AND, USHR) | 5 | 3 x 128b | 7 + 6 | 39 |
+| q6_k | ~2.5 | 6 (two 16-weight runs) | ~3.5 x 128b | 8.5 + 7 | 57 |
+
+Every one of them is two to four times inside its memory budget, which is the
+finding that decides the design: **on this core a decode kernel does not have to
+be clever, it has to exist.** A scalar loop is 100-300 cycles per 32 weights
+and misses the budget by 3-6x, which is exactly the factor the baseline shows.
+
+## H5 — real NEON kernels for q4_0, q6_k and q4_k
+
+**Hypothesis, stated before the edit.** Writing the three missing decode dots in
+the existing four-block SMULL/SMLAL/SADALP shape, and giving the prefill panel
+q4_0 and q4_k packers, puts all five quantised types at the same fraction of
+`membw` that q8_0 already reaches. Predicted: the q4_0 files return to at least
+their q4_1 numbers on 7% fewer bytes (lfm2.5-230m decode >= 11.7 tok/s, prefill
+about 52), and the q6_k and q4_k files reach the same fraction of the 2.1-2.2
+GB/s four-reader ceiling that q8_0 does.
+
+The pieces, and why each is shaped the way it is:
+
+* **q4_0 decode** is `pn_dot_q4`'s loop with the min computed instead of loaded.
+  ggml's nibble order — byte j of a block is weights j and j+16 — means the two
+  masked registers index the activation block directly at +0 and +16, which is
+  what `pn_mac32_q4` already takes, so the existing five-op nibble MAC is
+  reused unchanged and only the epilogue differs: `d*(xd*S - 8*xs)` is three
+  vector ops against q4_1's three plus a 64-bit load and an FCVTL.
+* **q4_k decode** is the same five-op MAC twice per 64 weights: the low nibbles
+  of 32 packed bytes are sub-block 2s and the high nibbles sub-block 2s+1, both
+  in true k order. The eight 6-bit scales and eight 6-bit mins come out of the
+  12-byte header with one TBL/USHL/AND/TBL/USHR/SHL/ORR sequence instead of
+  eight scalar extractions and eight scalar-to-vector moves, which on an
+  in-order core with no store-forwarding tricks is the difference that matters.
+* **q6_k decode** carries the -32 **in the weights** here, not on the activation
+  side. That is the opposite of what `backend/neon-dp` does, and deliberately:
+  the activation-sum form saves 16 SUBs per super-block and costs 4 loads and 4
+  int32 adds, i.e. 8 issue slots per 256 weights = 1 slot per 32 weights, and
+  this core has 57 cycles of budget per 32 weights against ~15 of work. Buying
+  1 slot in 15 with a second activation array plumbed through `pn_k_gemm_i8` is
+  not a trade this board can see. Predicted: below the noise; it is a cheap A/B
+  later if anything says otherwise.
+  The six-bit unpack is the bit-select form (BIF against a 0x30 mask), 2 ops a
+  run rather than 3.
+* **The prefill panel now carries fp32 scales instead of fp16.** One 128-bit
+  load replaces a 64-bit load plus an FCVTL — on this core an even trade on
+  issue slots and a better one on the L1D port — and it is what lets q4_k into
+  the panel at all, because `d*sc[s]` and `-dmin*m[s]` are not fp16 quantities.
+  The values are identical for q8_0 and q4_1 (the same `f16_to_f32`, hoisted to
+  pack time), so those two types' prefill stays bit for bit what it was.
+* **q4_0 into the panel** is `-8*d` stored as the min, exact in fp32, and a
+  nibble unpack with no zip: ggml's order already puts weights 0..15 and 16..31
+  in the two masked registers.
+* **q6_k does not go through the panel.** It carries a scale per sixteen
+  weights where the panel carries one per thirty-two. On an A76 the panel is
+  worth a lot because SDOT-by-element removes the horizontal fold; here it is
+  worth much less, and the arithmetic says how much: a 16-weight four-row panel
+  costs 21 issue slots per 64 MACs (3.05 MACs/slot) against 6 slots per 16 MACs
+  (2.67) for unpacking the row once per chunk and running the columns against
+  it — 14%, of a prefill term that enters the score at the fourth root. So
+  q6_k prefill unpacks a row to int8 and per-16 fp32 scales once per chunk of
+  64 columns and runs the chunk against that, and the panel is left alone.
+
+**Gate.** `tests/kcheck` 0 failures with all seven files on the command line,
+and the logits compared against the scalar-loop build on every type.
