@@ -604,3 +604,189 @@ draining once is the same int32 as draining eight times and summing — the
 bound is what makes it legal, not an approximation. Measured rather than
 argued: `logits --all --json --top 10` is **md5-identical** on both the int8
 and the fp32 path, on all five files. `kcheck` 0 failures.
+
+### The three that were rejected
+
+| # | hypothesis | result |
+|---|---|---|
+| c2 | `PN_PC` again, now that a block is 30 ops instead of 38 | **4, unchanged** |
+| c3 | the q6_k panel holds four weight vectors, not eight | **rejected**, inside the spread |
+| c4 | load the panel's eight vectors inside the column loop, so gcc has registers left for the four accumulators | **rejected, and badly**: −20 to −34% |
+
+**c2 — `PN_PC` is still 4.** Four variants built and run interleaved,
+four readings each, prefill ms, medians:
+
+| file | **4** | 2 | 6 | 8 |
+|---|---|---|---|---|
+| granite-4.0-350m | **194.6** | 204.9 | 219.1 | 218.9 |
+| minicpm5-1b | **386.1** | 416.7 | 396.5 | 456.4 |
+| llama-3.2-1b | **554.1** | 593.2 | 586.9 | 648.9 |
+| lfm2.5-350m | **158.3** | 171.4 | 158.8 | 190.1 |
+| qwen3.5-2b | **728.2** | 791.4 | 724.8 | 898.2 |
+
+6 ties on the two files whose panels are narrowest and loses on the other
+three; 8 is 8–23% worse everywhere. Same answer as H9, for a different inner
+loop.
+
+**c4 — and this is the useful one, because it says what the panel is bound
+by.** The object file says gcc spills all four column accumulators to the
+stack and read-modify-writes them once a block, while reloading the eight
+panel vectors for each of the four columns. Both are symptoms of sixteen ymm
+not being enough for `8 wv + 4 acc + d8 + m8 + temporaries`. Writing the
+weight loads *inside* the column loop — telling gcc to stop trying to hoist
+them, and freeing the registers the accumulators want — made prefill
+**worse**, by 20% on llama-3.2-1b, 21% on minicpm5-1b, 23% on lfm2.5-350m and
+34% on qwen3.5-2b, and did nothing on granite-4.0-350m. So the accumulator
+spill is not the bottleneck and the H7 hoist is: a store-forwarded
+accumulator costs less than eight extra L1 loads a column.
+
+That also settles where the panel sits. Per 32-weight block per column it now
+issues 8 `VPBROADCASTD`, 8 `VPMADDUBSW`, 7 `VPADDW`, 1 `VPMADDWD` and a
+six-op float epilogue — **9 multiply-pipe ops for 256 MACs**, where the AVX2
+ceiling without VNNI is 8 (one `VPMADDUBSW` covers 32 byte products and
+nothing covers more). The inner loop is at **89% of what the ISA allows**,
+and the co-critical resource is the load ports: 8 broadcasts plus two
+amortised vector loads plus the two `VBROADCASTSS` of the epilogue.
+
+**c3 — the q6_k panel's register pressure is real and does not cost.** Its
+body holds eight weight vectors, two scale vectors, four accumulators and
+eight int32 partials, and has the most stack traffic of the three panel
+bodies in the object file. Splitting it so unit `u`'s four vectors run
+against all four columns before unit `u+1`'s are loaded reads 193.1 ms
+against 194.8 on granite-4.0-350m, 385.9 against 391.6 on minicpm5-1b, and is
+a wash or slightly worse on the other three — every one of them inside the
+run-to-run spread, so the rule rejects it. Recorded because the sign is
+consistent and somebody with a sharper instrument may be able to collect it.
+
+**Not tried, with the arithmetic.** A 16-row panel would let the eight
+activation broadcasts serve 512 MACs instead of 256 — 64 ops per 512 MACs
+against 2 x 32, **−12.5%** — but it needs sixteen weight vectors live where
+AVX2 has sixteen registers in total, and c4 has just measured what happens
+when the panel vectors stop being hoisted. Holding the eight broadcasts
+instead and streaming the weights past them costs 16 loads a column where
+there are now 2, which c4 prices at −20% and more.
+
+## Where decode ends up, and what the last 5–18% is
+
+Decode at `PN_BENCH_PP=8`, so the KV cache is nearly out of the picture, `-t
+16`, against `membw` on the same file in the same window:
+
+| file | MB/token | ms/token | implied GB/s | `membw` | of ceiling | matmuls/token |
+|---|---|---|---|---|---|---|
+| llama-3.2-1b | 836.6 | 12.69 | 65.9 | 69.33 | **95%** | 112 |
+| minicpm5-1b | 570.1 | 8.82 | 64.6 | 74.29 | **87%** | ~130 |
+| granite-4.0-350m | 289.2 | 4.70 | 61.5 | 74.85 | **82%** | 196 |
+
+The residual is not the kernel and it is not the reader count. In absolute
+terms it is 0.62 ms on llama-3.2-1b and 0.84 ms on granite-4.0-350m, which is
+**5.5 and 4.3 microseconds per matmul** — the same number on both files, and
+what differs is only how many matmuls a token has. granite-4.0-350m is a
+28-layer 350M model whose 196 matmuls each end in a pool barrier; llama-3.2-1b
+is 16 layers. That is `core/`'s dispatch, not this file's, and it is why the
+B and F section above could not resolve F on files with fewer, larger
+matrices.
+
+**The reader count was re-measured on the file that most wanted it changed.**
+`PN_GEMV_THREADS` against the default (the whole 16-thread pool) on
+granite-4.0-350m, which is 99.9% q6_k, three readings each, decode ms:
+
+| readers | 6 | 8 | 10 | 12 | 14 | 16 | **default** |
+|---|---|---|---|---|---|---|---|
+| decode ms | 379.6 | 371.1 | 360.8 | 352.1 | 341.0 | 339.2 | **337.7** |
+
+Monotone: every reader helps, right up to the whole pool. neon-dp's
+`n_pool * 3 / 4` answer for an all-q6_k file was a property of a board where
+q6_k's unpack was issue bound at two readers; here one Zen 5 core has a 7.5x
+compute margin over the 4.7 GB/s it has to supply, so `pn_k_gemv_threads`
+keeps ignoring `q6k_file` and H1's answer stands.
+
+## The instrument, and a warning for the next person
+
+`tests/gemvbench` builds on x86 and `tests/isabench` and `tests/q4kbench` do
+not (both are aarch64 inline asm and `#error` out). But **gemvbench is not
+usable here as an absolute number**: it puts a `pthread_barrier` between
+every matrix, and at sixteen threads on 197 matrices averaging 1.5 MB that
+barrier is most of the pass. It reports 45 ms for one decode step's matmuls
+on granite-4.0-350m where the engine does the whole token in 5.3, and 44.5 ms
+on qwen3.5-2b against the engine's 23.0.
+
+Worse, it is not even a clean *paired* instrument for the panel: c1 measured
++5.4 to +8.9% through gemvbench and +8.0 to +14.9% through `bench`, so the
+barrier dilutes the very change it is supposed to isolate. On a four-core Pi
+neon-dp's CLIMB.md says it reproduces to 0.4%; on a sixteen-core desktop it
+does not. **`pinfer bench`, paired A B B A, is the instrument on this box**,
+and every number in this section is one.
+
+## Before and after
+
+The whole branch against a build of `main`, one window per file, A B B A x3,
+`--no-warm -t 16`, six readings each, medians. `membw` at the start of the
+window read 73.71 GB/s on minicpm5-1b and 74.29 at the end of it.
+
+| file | prefill tok/s | | decode tok/s | |
+|---|---|---|---|---|
+| lfm2.5-350m (q4_0) | 437.6 → **3177.3** | **7.26x** | 251.2 → **285.9** | **1.14x** |
+| lfm2.5-1.2b (q4_0) | 142.5 → **942.0** | **6.61x** | 79.1 → **87.3** | **1.10x** |
+| granite-4.0-350m (q6_k) | 26.2 → **2587.9** | **98.9x** | 16.2 → **186.8** | **11.50x** |
+| llama-3.2-1b (q4_k/q6_k) | 20.9 → **910.2** | **43.5x** | 10.6 → **75.3** | **7.06x** |
+| minicpm5-1b (q4_k/q6_k) | 57.0 → **1301.0** | **22.8x** | 18.1 → **101.5** | **5.59x** |
+| qwen3.5-2b (q4_1/q8_0) | 612.9 → **694.5** | **1.13x** | 43.0 → 43.0 | 1.00x |
+
+and in milliseconds, which is what the medians are taken on:
+
+| file | A prefill ms (6) | B prefill ms (6) | A decode ms | B decode ms |
+|---|---|---|---|---|
+| lfm2.5-350m | 1169.8 | 161.2 | 254.8 | 223.8 |
+| lfm2.5-1.2b | 3593.6 | 543.6 | 809.8 | 733.0 |
+| granite-4.0-350m | 19562.8 | 197.8 | 3939.4 | 342.5 |
+| llama-3.2-1b | 24463.3 | 562.6 | 6002.6 | 850.1 |
+| minicpm5-1b | 8981.0 | 393.6 | 3524.9 | 630.2 |
+| qwen3.5-2b | 835.3 | 737.2 | 1491.5 | 1487.5 |
+
+Spreads were 0.8–13.4% on prefill and 0.8–5.5% on decode, and the 13.4% is
+one slow first reading of the scalar build on lfm2.5-1.2b.
+
+**The last row is the one to notice.** qwen3.5-2b touches none of the three
+new kernels — and it is 13% faster at prefill with byte-identical logits,
+because c1 changed the panel every type shares.
+
+## Quality
+
+* **`tests/kcheck`, 0 failures.** The synthetic sweep covers every type at
+  `cols` 32…512 and `T` 1,2,3,4,7,8,64 over every `(r0, r1)` cut in
+  `{0,1,3,4,7,rows/2,rows}`, so the 1-to-7-row tail that falls off an 8-row
+  panel is checked at every width; and real weight rows of all six files.
+* **`PN_NO_I8=1 pinfer logits --all --json --top 10`, md5 IDENTICAL** to the
+  scalar-loop build on all six files: `pn_k_dequant_row` is bit for bit what
+  it replaced.
+* **the int8 path is byte-identical on three of the six** — lfm2.5-350m,
+  lfm2.5-1.2b and qwen3.5-2b — and on the three K-quant files differs by as
+  much as each differs from its own fp32 answer (2.63 against 2.89 on
+  granite-4.0-350m, 1.55 against 1.03 on llama-3.2-1b, 0.45 against 0.41 on
+  minicpm5-1b). Different summation order across blocks, not different
+  integers; `kcheck` proves the integers.
+* **paired perplexity, 2048 positions of `ppl.txt`, `--dump-nll` +
+  `pinfer-tools nllcmp` against the scalar build:**
+
+  | file | difference | t | verdict |
+  |---|---|---|---|
+  | granite-4.0-350m | **−0.09%** | **−0.41** | indistinguishable |
+  | lfm2.5-350m | +0.00% | 0.00 | identical |
+  | lfm2.5-1.2b | +0.00% | 0.00 | identical |
+  | qwen3.5-2b | +0.00% | 0.00 | identical |
+  | minicpm5-1b | −0.06% | −0.53 | indistinguishable |
+  | llama-3.2-1b | +0.14% | 1.47 | indistinguishable |
+
+  All six inside |t| < 2, and the paired standard error is 0.0010–0.0021 nats
+  against an unpaired 0.066–0.087, which is the whole reason the comparison is
+  paired.
+* **`make check`: one failure, and it is the known one.** `tests/smoke.py` on
+  `k2-horizon-0.9b.pnf`, "What is the capital of Paris?", over the 300-token
+  limit. The scalar build writes 311 tokens and this one writes 337 — that
+  file is a q6_k repack, so its int8 logits move by the requantisation
+  footprint, greedy decoding at `--temp 0` is chaotic, and the two answers
+  diverge after the first token they disagree on. Both fail; the case was
+  failing before this branch. Everything else is clean: `fp16check`,
+  `kcheck`, `jsoncheck` and `ropecheck` 0 failures, `tokcheck` 0 mismatches
+  over ~950 strings on every tokenizer flavour, `template-check` 9 or 12 of 9
+  or 12 on every model, and `smoke` PASS on the other twelve.
