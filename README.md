@@ -61,6 +61,7 @@ is and copy the one file across.
 ./pinfer bench  models/minicpm5-1b.pnf           # prefill / decode throughput
 ./pinfer ppl    models/minicpm5-1b.pnf text.txt  # perplexity
 ./pinfer info   models/minicpm5-1b.pnf           # header, params, tensors
+./pinfer embed  models/qwen3-embedding-0.6b.pnf "a sentence"   # one unit vector
 ```
 
 A file is named for the model and nothing else, because the quantization was
@@ -74,7 +75,8 @@ If there is exactly one `.pnf` in `./models` you can leave it out, and
 there and benches it — the loop everyone actually runs.
 
 **Examples.** A terminal chat, a one-file web page against the server, JSON
-extraction in stock Python, the board bench loop as a table: `examples/`.
+extraction in stock Python, nearest sentences and which passage answers a
+question over `/v1/embeddings`, the board bench loop as a table: `examples/`.
 
 ## What to expect
 
@@ -435,6 +437,28 @@ temperature 1.0 and parses each with the tree's own `json.c`. What it does
 not do is match a schema: a small model with a one-line system turn gets the
 keys right and this stops it wrapping them in prose, which is the failure
 that actually happens.
+
+**Embeddings.** `/v1/embeddings` answers when the file is an embedding
+model and 400s when it is not. Qwen3-Embedding-0.6B is a Qwen3 decoder with
+its lm_head left off and a rule for reading it — append `<|endoftext|>`, take
+that position's final-normed state, unit length — so it runs on the llama
+arch with nothing new in the arithmetic: the converter finds the
+sentence-transformers modules beside the checkpoint and writes the rule as
+`embed.*` params, and the server and `pinfer embed` follow it. `dimensions`
+truncates and renormalises (Matryoshka, 32–1024 for this model),
+`encoding_format: "base64"` is the float32 bytes, and a batch is embedded in
+order on the one context, after which the chat cache is dropped. The query
+side of an asymmetric model is the client's: the model's own instruction
+prefix is in the file's metadata (`pinfer info`, `embed.query_prompt`) and
+`examples/rag.py` prepends it. Against the checkpoint run in fp32 by
+`transformers`, the q8_0 file's vectors sit at cosine 0.9985–0.9994 — of
+which the weights alone are 0.9992 and the int8 activations the rest; with
+`PN_NO_I8=1` the engine matches a float64 pass over the same quantised
+weights to six digits. `tests/embedcheck.py` is that comparison. Throughput
+is prefill: the 20-passage corpus in `examples/rag.py`, 383 tokens, takes
+1.79 s on a Pi 5 (214 tok/s) and 0.30 s on the Ryzen. `npx llmprobe` scores
+the surface 4/4; run the server with `-n 32` for that, because its chat
+probes come first and an embedder never emits a stop token on its own.
 
 **Environment.** `PINFER_MODEL` names the file when none is given.
 `PINFER_OPTS` holds command-line words that go ahead of the real ones, so a
@@ -1468,7 +1492,15 @@ Spark, 281 of 282, same bug. `pinfer-tools compare a.pnf b.pnf` is the tool.
 checkpoint's own `tokenizers` on a corpus that lives on the seams — contraction
 suffixes, digit runs, CJK, emoji, whitespace runs, added tokens spelled out
 inside text — plus fuzz. **0 mismatches over ~20k strings per flavour**, four
-flavours.
+flavours; the Qwen2/Qwen3 flavour that Qwen3-Embedding brought, 842 strings
+and the same fuzz, 0.
+
+**The embeddings.** `tests/embedcheck.py` runs the checkpoint in fp32 through
+`transformers` with the model card's own pooling and diffs every vector
+against `pinfer embed`, then the pairwise cosine matrix and each text's
+nearest neighbour, counting a neighbour only where the reference prefers it
+by a clear margin. Qwen3-Embedding-0.6B at q8_0: min cosine 0.9985, every
+clear neighbour the same.
 
 **The chat templates.** `pinfer-tools template-check` renders the same
 conversations through HuggingFace's Jinja and through `pinfer --dump-prompt

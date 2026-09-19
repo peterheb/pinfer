@@ -45,6 +45,7 @@ enum {
     PN_PRETOK_QWEN35 = 4,   /* the llama-3 alternation with marks and single digits (Qwen3.5) */
     PN_PRETOK_GRANITE42 = 5,/* the GPT-2 alternation alone, no digit Split      (Granite 4.2) */
     PN_PRETOK_K2     = 6,   /* LFM2's digits and symbols, marks and joiners in the word, NFC (K2-Horizon) */
+    PN_PRETOK_QWEN2  = 7,   /* the llama-3 alternation with single digits and no marks, NFC (Qwen2/Qwen3) */
     PN_PRETOK_COUNT
 };
 

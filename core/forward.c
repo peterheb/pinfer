@@ -996,6 +996,26 @@ float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all) {
     return c->logits;
 }
 
+void pn_embed(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
+    pn_model *m = c->m;
+    if (n == 0) pn_die("embed: no tokens");
+    if (n > c->max_ctx) pn_die("embed: %u tokens > context %u", n, c->max_ctx);
+    pn_ctx_reset(c);
+    uint32_t done = 0;
+    while (done < n) {
+        uint32_t T = n - done;
+        if (T > PN_CHUNK) T = PN_CHUNK;
+        forward_chunk(c, tokens + done, T, done);
+        done += T;
+    }
+    c->pos = n;
+    /* the same norm pn_forward feeds the lm_head, into the caller's row */
+    uint32_t last = (n - 1) % PN_CHUNK;
+    pn_rmsnorm_row(out, c->x + (size_t)last * m->hidden,
+                   (const float *)m->final_norm.data, m->hidden, m->norm_groups,
+                   m->rms_eps);
+}
+
 /* Perplexity support: the same forward pass, but the lm_head runs for every
  * column of the chunk and only the target token's log-probability survives,
  * so this never holds more than one chunk of logits. */

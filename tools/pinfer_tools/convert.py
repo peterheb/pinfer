@@ -148,6 +148,15 @@ class Safetensors:
                     continue
                 self.index[name] = (m, meta["dtype"], tuple(meta["shape"]),
                                     base + meta["data_offsets"][0])
+        # A checkpoint saved from the bare body rather than the *ForCausalLM
+        # wrapper - Qwen3-Embedding is one - names its tensors without the
+        # `model.` the converters ask for, and has no lm_head at all. The
+        # names are the same otherwise, so they are entered a second time
+        # under the prefix and nothing downstream learns the difference.
+        if not any(n.startswith("model.") for n in self.index):
+            for n in list(self.index):
+                self.index["model." + n] = self.index[n]
+            log("  bare-body checkpoint: tensors carry no `model.` prefix")
         log("  %d safetensors shard(s), %d tensors" % (len(files), len(self.index)))
 
     def has(self, name):
@@ -223,6 +232,7 @@ class Build:
         self.weight_type, self.quant_source = weight_type, quant_source
         self.opt = opt              # asked for the metadata table once it is filled
         self.meta = {}
+        self.derived_meta = {}      # keys a converter learns from the checkpoint
         self.params = []
         self.tensors = []
         self.preserved = 0
@@ -274,6 +284,8 @@ class Build:
         # Late, because the parameter count and the types the two big matrices
         # ended up as are only known now that the table is complete.
         self.meta = self.opt.metadata(self) if self.opt else {}
+        for k, v in self.derived_meta.items():
+            self.meta.setdefault(k, v)
 
         def progress(i, n, d):
             if i % 16 == 0 or i == n - 1:
@@ -392,12 +404,17 @@ def pretok_from_json(tj, path):
     # digit rule is LFM2's, so without this test it would be taken for LFM2 and
     # be wrong on every combining mark and every ZWJ - and on nothing else.
     k2_alt = any("(?:\\p{L}|\\p{M}|\\u200C|\\u200D)+" in r for r in regexes)
+    # Qwen2/Qwen3 write the same alternation as Qwen3.5 but without the marks:
+    # `\p{L}+` and a bare `\p{N}` that takes one numeral, no digit Split.
+    qwen2_alt = any("\\p{L}+|\\p{N}|" in r and "'s|'t|'re" in r for r in regexes)
     if split123 and spark_alt and digits:
         return tokblob.PRETOK_SPARK          # the 4-stage variant
     if qwen35_alt and not split123 and not digits:
         return tokblob.PRETOK_QWEN35
     if k2_alt and not split123 and not digits:
         return tokblob.PRETOK_K2
+    if qwen2_alt and not qwen35_alt and not split123 and not digits:
+        return tokblob.PRETOK_QWEN2
     if split123 and alternation:
         return tokblob.PRETOK_LLAMA3         # Split(\\p{N}{1,3}) + the llama-3 alternation
     if alternation and any("\\p{N}{1,3}" in r for r in regexes):
@@ -485,7 +502,7 @@ GGUF_PRETOK = {"llama-bpe": tokblob.PRETOK_LLAMA3, "smaug-bpe": tokblob.PRETOK_L
                "minicpm5": tokblob.PRETOK_LLAMA3,
                "lfm2": tokblob.PRETOK_LFM2, "gpt-2": tokblob.PRETOK_GPT2,
                "smollm": tokblob.PRETOK_GPT2, "qwen35": tokblob.PRETOK_QWEN35,
-               "k2-horizon": tokblob.PRETOK_K2}
+               "k2-horizon": tokblob.PRETOK_K2, "qwen2": tokblob.PRETOK_QWEN2}
 
 
 def chat_id_for(arch, model_type, name, vocab_names, granite_family=False,
@@ -918,6 +935,77 @@ def hf_stop_tokens(cfg, path, id_str):
     return eos + scan_stop_tokens(id_str)
 
 
+# An embedding checkpoint is a sentence-transformers directory: modules.json
+# names a Pooling module whose 1_Pooling/config.json says which token is
+# read, and a Normalize module when the vectors leave at unit length. Both are
+# properties of how the file was trained, so they go into the .pnf as params
+# and core/serve.c's /v1/embeddings reads them there rather than guessing.
+#
+#   embed.pool      1 last token, 2 first (CLS), 3 mean; absent = not an
+#                   embedding model, and the endpoint says so
+#   embed.normalize 1 when a Normalize module follows the pooling
+#   embed.bos/eos   what the tokenizer's post-processor wraps a single
+#                   sequence in (-1 = nothing). Qwen3-Embedding appends
+#                   <|endoftext|> and reads that position, so the wrap is
+#                   the pooling and not decoration.
+#
+# The query prompt from config_sentence_transformers.json goes into the
+# metadata table: the API has no field for it, so a client prepends it, and
+# `pinfer info` is where the client learns the wording.
+POOL_MODES = (("pooling_mode_lasttoken", 1), ("pooling_mode_cls_token", 2),
+              ("pooling_mode_mean_tokens", 3))
+
+
+def embed_params(b, path, tj, id_str, log_fn=None):
+    mods = os.path.join(path, "modules.json")
+    if not os.path.exists(mods):
+        return None
+    modules = json.load(open(mods))
+    pool = norm = None
+    for mod in modules:
+        t = mod.get("type", "")
+        if t.endswith(".Pooling"):
+            pc = json.load(open(os.path.join(path, mod.get("path", "1_Pooling"), "config.json")))
+            pool = next((v for k, v in POOL_MODES if pc.get(k)), None)
+        elif t.endswith(".Normalize"):
+            norm = 1
+    if pool is None:
+        return None
+    if pool != 1:
+        raise SystemExit("%s: pooling mode %d needs the encoder driver; only "
+                         "last-token pooling runs on a decoder body" % (path, pool))
+    bos = eos = -1
+    # the template is the post-processor, or one stage of a Sequence of them
+    # (Qwen's puts a ByteLevel stage in front of it)
+    pp = tj.get("post_processor") or {}
+    stages = pp.get("processors", []) if pp.get("type") == "Sequence" else [pp]
+    single = next((s.get("single") for s in stages if s.get("single")), [])
+    seen_seq = False
+    for item in single:
+        if "Sequence" in item:
+            seen_seq = True
+        elif "SpecialToken" in item:
+            name = item["SpecialToken"]["id"]
+            tid = id_str.index(name) if name in id_str else -1
+            if seen_seq: eos = tid
+            else:        bos = tid
+    b.u32("embed.pool", pool)
+    b.u32("embed.normalize", norm or 0)
+    b.i32("embed.bos", bos)
+    b.i32("embed.eos", eos)
+    cst = os.path.join(path, "config_sentence_transformers.json")
+    prompt = ""
+    if os.path.exists(cst):
+        prompt = (json.load(open(cst)).get("prompts") or {}).get("query", "") or ""
+        if prompt:
+            b.derived_meta["embed.query_prompt"] = prompt
+    if log_fn:
+        log_fn("  embedding model: last-token pooling, %s, wrap %d/%d%s"
+               % ("unit norm" if norm else "raw norm", bos, eos,
+                  ", query prompt %r" % prompt if prompt else ""))
+    return pool
+
+
 def nope_interval(cfg, n_layers, path=""):
     """SmolLM3's NoPE period: every layer l with (l+1) % interval == 0 leaves
     q and k unrotated. 0 for everything else, which rotates every layer.
@@ -1024,6 +1112,7 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     b.u32("nope_interval", nope)
     b.u32("norm_groups", groups)
     log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
+    embed_params(b, path, json.load(open(os.path.join(path, "tokenizer.json"))), id_str, log)
 
     # The lm_head is the one matrix whose error lands directly on the logits,
     # and in a q4_1 build it is ~26% of a 1B decode step's reads, so it defaults

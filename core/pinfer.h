@@ -267,6 +267,15 @@ void     pn_snap_free(pn_snap *s);
  * every position's logits, [n][vocab]. */
 float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all);
 
+/* The embedding forward: the whole input from an empty context, and the
+ * final-normed hidden state of its last position into out[hidden] - the
+ * lm_head never runs. This is last-token pooling, which is what a decoder
+ * turned embedder (Qwen3-Embedding) does: the token the tokenizer appends is
+ * the one whose state is read, so the caller appends it. Everything after -
+ * the unit norm, a Matryoshka truncation - is the caller's, because it is a
+ * property of how the file was trained and core/serve.c reads that from the
+ * file's embed.* params. */
+void   pn_embed(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out);
 /* Same forward, reporting log p(target[t] | tokens[..t]) per position. */
 void   pn_forward_logprobs(pn_ctx *c, const int32_t *tokens, const int32_t *target,
                            uint32_t n, float *out);

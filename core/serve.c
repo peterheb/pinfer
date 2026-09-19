@@ -8,7 +8,8 @@
  * endpoints and inside every streaming chunk; /v1/completions also takes
  * `echo` for the prompt's own log-probs and `full_logits` for the whole
  * final-position logit vector. `steer` and `lora` name adapter files to apply
- * for the duration of one request.
+ * for the duration of one request. /v1/embeddings answers when the file is an
+ * embedding model - it carries the embed.* params - and 400s when it is not.
  *
  * Serialised does not mean one at a time on the wire. There is one thread and
  * a poll() loop over the listen socket and up to MAX_CONN clients; a request
@@ -959,6 +960,172 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
 }
 
 
+/* ---------------------------------------------------------- embeddings -- */
+
+/* The vector as OpenAI's "base64" encoding_format: the float32 bytes,
+ * little-endian whatever the host is, base64 in place of the array. */
+static void sb_b64_floats(sbuf *b, const float *v, int n) {
+    static const char a[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t nb = (size_t)n * 4;
+    for (size_t i = 0; i < nb; i += 3) {
+        unsigned char t[3] = { 0, 0, 0 };
+        for (size_t j = 0; j < 3 && i + j < nb; j++) {
+            uint32_t u;
+            memcpy(&u, &v[(i + j) / 4], sizeof u);
+            t[j] = (unsigned char)(u >> (8 * ((i + j) % 4)));
+        }
+        char q[4] = { a[t[0] >> 2], a[(t[0] & 3) << 4 | t[1] >> 4],
+                      i + 1 < nb ? a[(t[1] & 15) << 2 | t[2] >> 6] : '=',
+                      i + 2 < nb ? a[t[2] & 63] : '=' };
+        sb_write(b, q, 4);
+    }
+}
+
+/* One input, from the text to the vector the endpoint returns: encode, append
+ * the token whose position is pooled, run, unit norm, Matryoshka truncation.
+ * Returns the tokens fed, or -1 with why in `err` - an input that does not fit
+ * the context is this request's 400 and not a reason to take the server down,
+ * which is what pn_embed does with one. */
+static int embed_one(pn_model *m, pn_ctx *c, const char *text, int idx, int dims,
+                     float *out, char *err, size_t errn) {
+    int32_t bos = pn_has_param(m, "embed.bos") ? pn_param_i32(m, "embed.bos") : -1;
+    int32_t eos = pn_has_param(m, "embed.eos") ? pn_param_i32(m, "embed.eos") : -1;
+    int cap = (int)c->max_ctx + 1;
+    int32_t *toks = pn_alloc((size_t)cap * sizeof(int32_t));
+    /* pn_tok_encode counts past max_out without writing there, so the length
+     * in the message below is the real one however long the input was */
+    int n = pn_tok_encode(m->tok, text, bos, toks, cap);
+    if (eos >= 0) { if (n < cap) toks[n] = eos; n++; }
+    if (n < 1 || n > (int)c->max_ctx) {
+        snprintf(err, errn, "input %d is %d tokens, the context is %u", idx, n, c->max_ctx);
+        free(toks);
+        return -1;
+    }
+    pn_embed(c, toks, (uint32_t)n, out);
+    free(toks);
+
+    /* Normalising the first `dims` components alone is exactly what
+     * normalising the whole vector and then truncating it leaves: the
+     * full-length norm is a scalar that the second normalisation divides out
+     * again. That pair is what truncate_dim + Normalize hands back. */
+    if (pn_param_u32_or(m, "embed.normalize", 0)) {
+        int nd = dims ? dims : (int)m->hidden;
+        double s = 0;
+        for (int i = 0; i < nd; i++) s += (double)out[i] * out[i];
+        if (s > 0.0) {
+            float inv = (float)(1.0 / sqrt(s));
+            for (int i = 0; i < nd; i++) out[i] *= inv;
+        }
+    }
+    return n;
+}
+
+static void handle_embeddings(server *sv, int fd, char *body) {
+    pn_model *m = sv->m;
+    pn_json_doc d;
+    if (pn_json_parse(&d, body, 0) < 0 || !pn_json_root(&d) || pn_json_root(&d)->kind != PNJ_OBJ) {
+        pn_json_free(&d);
+        send_error(fd, "400 Bad Request", NULL, "invalid JSON");
+        return;
+    }
+    pn_json_node *root = pn_json_root(&d);
+    char msg[256];
+
+    /* A chat model has no pooling module and no training for one, so the only
+     * honest answer is that this is the wrong file - not a vector read off the
+     * last position of a model that never learned to put meaning there. */
+    uint32_t pool = pn_param_u32_or(m, "embed.pool", 0);
+    if (!pn_has_param(m, "embed.pool") || pool != 1) {
+        if (!pn_has_param(m, "embed.pool"))
+            snprintf(msg, sizeof msg, "not an embedding model: %s carries no embed.pool "
+                     "param; convert a sentence-transformers checkpoint", m->hdr.name);
+        else
+            snprintf(msg, sizeof msg, "embed.pool %u is not last-token pooling; only a "
+                     "decoder body runs here", pool);
+        pn_json_free(&d);
+        send_error(fd, "400 Bad Request", NULL, msg);
+        return;
+    }
+
+    /* OpenAI takes token ids and arrays of them here as well; this takes text,
+     * and says so rather than embedding something else. */
+    const char *bad = NULL;
+    int n_in = 0;
+    pn_json_node *in = pn_json_get(&d, root, "input");
+    if (in && in->kind == PNJ_STR) {
+        n_in = 1;
+        if (!*in->v.str) bad = "input must not be empty";
+    } else if (in && in->kind == PNJ_ARR) {
+        for (int i = in->first; i >= 0; i = d.nodes[i].next) {
+            if (d.nodes[i].kind != PNJ_STR) { bad = "input must be a string or an array of strings"; break; }
+            if (!*d.nodes[i].v.str) { bad = "input must not be empty"; break; }
+            n_in++;
+        }
+        if (!bad && !n_in) bad = "input must not be empty";
+    } else bad = "input must be a string or an array of strings";
+
+    int dims = 0;
+    pn_json_node *dn = bad ? NULL : pn_json_get(&d, root, "dimensions");
+    if (dn) {
+        double want = dn->kind == PNJ_NUM ? dn->v.num : -1.0;
+        if (want < 1.0 || want > (double)m->hidden || want != (double)(int)want) {
+            snprintf(msg, sizeof msg, "dimensions must be a whole number in 1..%u", m->hidden);
+            bad = msg;
+        } else dims = (int)want;
+    }
+    /* No quote in any of these: send_error writes the message into a JSON
+     * string without escaping it. */
+    const char *fmt = pn_json_str(&d, root, "encoding_format", "float");
+    int b64 = !strcmp(fmt, "base64");
+    if (!bad && !b64 && strcmp(fmt, "float")) bad = "encoding_format must be float or base64";
+    if (bad) { pn_json_free(&d); send_error(fd, "400 Bad Request", NULL, bad); return; }
+
+    double t0 = pn_time_ms();
+    int nd = dims ? dims : (int)m->hidden;
+    float *v = pn_alloc((size_t)m->hidden * sizeof(float));
+    sbuf out = {0};
+    sb_puts(&out, "{\"object\":\"list\",\"data\":[");
+    int total = 0, fail = 0, node = in->kind == PNJ_ARR ? in->first : -1;
+    for (int idx = 0; idx < n_in; idx++) {
+        const char *text = in->kind == PNJ_ARR ? d.nodes[node].v.str : in->v.str;
+        if (node >= 0) node = d.nodes[node].next;
+        int n = embed_one(m, sv->c, text, idx, dims, v, msg, sizeof msg);
+        if (n < 0) { fail = 1; break; }
+        total += n;
+        sb_printf(&out, "%s{\"object\":\"embedding\",\"index\":%d,\"embedding\":",
+                  idx ? "," : "", idx);
+        if (b64) {
+            sb_puts(&out, "\"");
+            sb_b64_floats(&out, v, nd);
+            sb_puts(&out, "\"");
+        } else {
+            sb_puts(&out, "[");
+            for (int i = 0; i < nd; i++) { if (i) sb_puts(&out, ","); sb_num(&out, v[i]); }
+            sb_puts(&out, "]");
+        }
+        sb_puts(&out, "}");
+    }
+    /* pn_embed resets the context, so what the chat cache says it holds is no
+     * longer what it holds */
+    cache_drop(sv);
+    free(v);
+
+    if (fail) {
+        sb_free(&out);
+        pn_json_free(&d);
+        send_error(fd, "400 Bad Request", NULL, msg);
+        return;
+    }
+    sb_printf(&out, "],\"model\":\"%s\",\"usage\":{\"prompt_tokens\":%d,\"total_tokens\":%d}}",
+              m->hdr.name, total, total);
+    send_body(fd, "200 OK", NULL, out.p, out.n);
+    fprintf(stderr, "pinfer: /v1/embeddings %d input%s, %d tokens, %d dims, %.1f ms\n",
+            n_in, n_in == 1 ? "" : "s", total, nd, pn_time_ms() - t0);
+    sb_free(&out);
+    pn_json_free(&d);
+}
+
+
 /* --------------------------------------------------------- connections -- */
 
 /* The request line, rather than a strstr over the whole request: a body that
@@ -1125,6 +1292,8 @@ static void route(server *sv, int fd, char *rq, size_t body_off) {
         handle_completion(sv, fd, rq + body_off, 1);
     else if (post && !strcmp(path, "/v1/completions"))
         handle_completion(sv, fd, rq + body_off, 0);
+    else if (post && !strcmp(path, "/v1/embeddings"))
+        handle_embeddings(sv, fd, rq + body_off);
     else if (!strcmp(path, "/v1/models")) {
         char b[512];
         snprintf(b, sizeof b, "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\","

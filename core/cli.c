@@ -7,6 +7,7 @@
  *   pinfer logits model.pnf ...     the distribution, for comparing against a
  *                                   reference implementation
  *   pinfer tokenize model.pnf "x"   ids and pieces
+ *   pinfer embed  model.pnf "x"     one embedding vector per input, as JSON
  *   pinfer info   model.pnf         what is actually in the file
  *
  * Everything that prints numbers exists because a number was once wrong and
@@ -162,6 +163,11 @@ typedef struct {
                                        * that reads it */
     int   ctx, n_predict, stats, raw, thinking, warm, dump_prompt, show_top;
     int   top, all, json, verbose, think_budget, draft;
+    int   dims;                       /* embed: keep the first D components */
+    /* `embed` takes a list of inputs where every other command takes one
+     * prompt, so its bare words are collected instead of being an error. */
+    const char **inputs;
+    int   n_inputs, cap_inputs, multi;
     float steer_scale;
     pn_sampler_cfg samp;
     uint8_t src[GS_N];                /* SRC_*; 0 until something sets it */
@@ -188,6 +194,7 @@ static void usage(void) {
 "  pinfer ppl      <model.pnf> t.txt perplexity of a text file\n"
 "  pinfer logits   <model.pnf> \"x\"   the next-token distribution\n"
 "  pinfer tokenize <model.pnf> \"x\"   token ids and their pieces\n"
+"  pinfer embed    <model.pnf> \"x\"   an embedding vector per input, as JSON\n"
 "  pinfer info     <model.pnf>       header, params, tensors, tokenizer\n"
 "\n"
 "The model may be left out if there is exactly one .pnf in ./models or ./\n"
@@ -220,7 +227,10 @@ static void usage(void) {
 "              the answer quotes the prompt.\n"
 "  --steer F [--steer-scale K]   a .pnv steering vector\n"
 "  --lora F    a .pna adapter\n"
-"  --file F    the prompt is the bytes of F, not an argument\n"
+"  --file F    the prompt is the bytes of F, not an argument; on `embed` it is\n"
+"              one input per line\n"
+"  --dims D    embed: keep the first D components of each vector, renormalised\n"
+"              when the file's vectors are unit length (Matryoshka)\n"
 "  --messages F  a whole conversation instead of one user turn: an\n"
 "              OpenAI-style JSON array of {\"role\", \"content\"} objects\n"
 "  --dump-prompt  print the rendered template and exit, plus one newline\n"
@@ -267,6 +277,24 @@ static char **argv_with_env(int argc, char **argv, int *n_all, int *n_env) {
     return all;
 }
 
+/* A bare word: the prompt, for every command but `embed`, which embeds each
+ * of them in turn and so keeps the list. `prompt` is still set there, because
+ * it is what says the first word was already taken and the next one is not a
+ * model path. */
+static void take_word(opts *o, const char **prompt, const char **extra, const char *a) {
+    if (!o->multi) {
+        if (!*prompt) *prompt = a; else if (!*extra) *extra = a;
+        return;
+    }
+    if (o->n_inputs == o->cap_inputs) {
+        o->cap_inputs = o->cap_inputs ? o->cap_inputs * 2 : 8;
+        if (!(o->inputs = realloc(o->inputs, (size_t)o->cap_inputs * sizeof *o->inputs)))
+            pn_die("out of memory");
+    }
+    o->inputs[o->n_inputs++] = a;
+    if (!*prompt) *prompt = a;
+}
+
 /* Shared by every command that loads a model. Returns the first argument it
  * did not consume, which is the prompt if there is one. */
 static const char *parse_opts(int argc, char **argv, opts *o) {
@@ -280,9 +308,7 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         #define SET(f) (o->src[f] = (uint8_t)(i < n_env ? SRC_ENV : SRC_ARGV))
         /* A prompt may legitimately start with a dash - "-42" is a question
          * about a number, not a flag - so there has to be a way to say so. */
-        if (bare) {
-            if (!prompt) prompt = a; else if (!extra) extra = a;
-        }
+        if (bare) take_word(o, &prompt, &extra, a);
         else if (!strcmp(a, "--")) bare = 1;
         else if (!strcmp(a, "-c") || !strcmp(a, "--ctx")) o->ctx = atoi(NEXT());
         else if (!strcmp(a, "-n")) o->n_predict = atoi(NEXT());
@@ -308,6 +334,7 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "--dump")) o->dump = NEXT();
         else if (!strcmp(a, "--dump-nll")) o->nll = NEXT();
         else if (!strcmp(a, "--top")) o->top = atoi(NEXT());
+        else if (!strcmp(a, "--dims")) o->dims = atoi(NEXT());
         else if (!strcmp(a, "--all")) o->all = 1;
         else if (!strcmp(a, "--json")) o->json = 1;
         else if (!strcmp(a, "--file")) o->file = NEXT();
@@ -325,14 +352,25 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
          * and saying so beats explaining that the prompt has too many words. */
         else if (!o->model && !prompt && access(a, R_OK) == 0) o->model = a;
         else if (!o->model && !prompt && ends_with(a, ".pnf")) pn_die("cannot open %s", a);
-        else if (!prompt) prompt = a;
-        else if (!extra) extra = a;
+        else take_word(o, &prompt, &extra, a);
         #undef NEXT
         #undef SET
     }
     /* A prompt that contains newlines, control tokens or a leading dash is
      * awkward as an argument, so it can arrive as a file instead. */
-    if (o->file) {
+    if (o->file && o->multi) {
+        /* one input per line, so a text that starts with a dash - or is long
+         * enough to be awkward as an argument - is still an input */
+        size_t len;
+        if (o->n_inputs) pn_die("--file and a text argument are both given");
+        char *buf = read_file(o->file, &len);
+        for (char *q = buf; q < buf + len; ) {
+            char *e = strchr(q, '\n');
+            if (e) { *e = 0; if (e > q && e[-1] == '\r') e[-1] = 0; }
+            if (*q) take_word(o, &prompt, &extra, q);
+            q = e ? e + 1 : buf + len;
+        }
+    } else if (o->file) {
         size_t len;
         if (prompt) pn_die("--file and a prompt argument are both given");
         prompt = read_file(o->file, &len);
@@ -1105,6 +1143,89 @@ static int cmd_tokenize(int argc, char **argv) {
     return 0;
 }
 
+/* --------------------------------------------------------------- embed -- */
+
+/* One JSON array per input, in the order given, which is what a shell
+ * pipeline or a notebook can read a line at a time. The eos / normalise /
+ * truncate arithmetic below is the same fifteen lines as core/serve.c's
+ * /v1/embeddings and is repeated rather than called: reaching across from
+ * that file to this one means a declaration in pinfer.h, and this is
+ * front-end glue, not engine API.
+ *
+ * An empty text is embedded here rather than refused the way the endpoint
+ * refuses it: what comes back is the pooled token on its own, which is a
+ * vector a reference run can be diffed against, and nobody types it by
+ * accident on a command line. */
+static int cmd_embed(int argc, char **argv) {
+    opts o = default_opts();
+    o.warm = 0;
+    o.multi = 1;
+    parse_opts(argc, argv, &o);
+    if (!o.n_inputs) {
+        fprintf(stderr,
+            "usage: pinfer embed <model.pnf> \"text\" [\"text\" ...] [--dims D] [-c N]\n"
+            "       pinfer embed <model.pnf> --file F [--dims D]\n"
+            "\n--file reads one input per line, so a text that looks like an option is\n"
+            "still an input. Each vector is one JSON array on stdout.\n");
+        return 1;
+    }
+
+    pn_model m; pn_ctx *c;
+    load(&m, &c, &o);
+    /* The file says whether it was trained to put meaning in the pooled
+     * position; without that it is a chat model and the vector would mean
+     * nothing. */
+    if (!pn_has_param(&m, "embed.pool"))
+        pn_die("not an embedding model: %s carries no embed.pool param; convert a "
+               "sentence-transformers checkpoint", m.hdr.name);
+    uint32_t pool = pn_param_u32_or(&m, "embed.pool", 0);
+    if (pool != 1) pn_die("embed.pool %u is not last-token pooling; only a decoder "
+                          "body runs here", pool);
+    if (o.dims < 0 || o.dims > (int)m.hidden)
+        pn_die("--dims %d is outside 1..%u", o.dims, m.hidden);
+
+    int32_t bos = pn_has_param(&m, "embed.bos") ? pn_param_i32(&m, "embed.bos") : -1;
+    int32_t eos = pn_has_param(&m, "embed.eos") ? pn_param_i32(&m, "embed.eos") : -1;
+    int norm = pn_param_u32_or(&m, "embed.normalize", 0) != 0;
+    int nd = o.dims ? o.dims : (int)m.hidden;
+    int cap = (int)c->max_ctx + 1;
+    int32_t *toks = pn_alloc((size_t)cap * sizeof(int32_t));
+    float *v = pn_alloc((size_t)m.hidden * sizeof(float));
+    double t0 = pn_time_ms();
+    int total = 0;
+
+    for (int k = 0; k < o.n_inputs; k++) {
+        /* pn_tok_encode counts past max_out without writing there, so an input
+         * that does not fit still reports its real length */
+        int n = pn_tok_encode(m.tok, o.inputs[k], bos, toks, cap);
+        if (eos >= 0) { if (n < cap) toks[n] = eos; n++; }
+        if (n < 1 || n > (int)c->max_ctx)
+            pn_die("input %d is %d tokens, the context is %u", k, n, c->max_ctx);
+        pn_embed(c, toks, (uint32_t)n, v);
+        total += n;
+        /* Normalising the first nd components alone is exactly what
+         * normalising the whole vector and then truncating it leaves: the
+         * full-length norm is a scalar the second normalisation divides out. */
+        if (norm) {
+            double s = 0;
+            for (int i = 0; i < nd; i++) s += (double)v[i] * v[i];
+            if (s > 0.0) {
+                float inv = (float)(1.0 / sqrt(s));
+                for (int i = 0; i < nd; i++) v[i] *= inv;
+            }
+        }
+        for (int i = 0; i < nd; i++) printf("%s%.8g", i ? "," : "[", (double)v[i]);
+        printf("]\n");
+    }
+    fprintf(stderr, "pinfer: %d input%s, %d tokens, %d dims, %.1f ms\n",
+            o.n_inputs, o.n_inputs == 1 ? "" : "s", total, nd, pn_time_ms() - t0);
+
+    free(v); free(toks); free(o.inputs);
+    pn_ctx_free(c);
+    pn_model_free(&m);
+    return 0;
+}
+
 /* ---------------------------------------------------------------- info -- */
 
 /* Forty lines, and the first thing to run on a file that will not load. */
@@ -1179,6 +1300,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "ppl"))      return cmd_ppl(argc - 2, argv + 2);
     if (!strcmp(argv[1], "logits"))   return cmd_logits(argc - 2, argv + 2);
     if (!strcmp(argv[1], "tokenize")) return cmd_tokenize(argc - 2, argv + 2);
+    if (!strcmp(argv[1], "embed"))    return cmd_embed(argc - 2, argv + 2);
     if (!strcmp(argv[1], "info"))     return cmd_info(argc - 2, argv + 2);
     if (!strcmp(argv[1], "chat"))     return cmd_model(argc - 2, argv + 2, 1);
     if (!strcmp(argv[1], "run"))      return cmd_model(argc - 2, argv + 2, 0);

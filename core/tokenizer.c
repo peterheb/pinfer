@@ -27,6 +27,13 @@
  * run reaches BPE whole and merges: "1234567" is ['123','45','67'] here and
  * seven separate pre-tokens there.
  *
+ * Qwen2 and Qwen3 - and so Qwen3-Embedding - write Qwen3.5's alternation
+ * without the marks: `\p{L}+` for the word and `[^\s\p{L}\p{N}]+` for the
+ * symbols, the same bare `\p{N}` that takes one numeral at a time, and the
+ * same NFC in front. It is llama-3's alternation with `num_max` 1, and it is
+ * a flavour of its own because Qwen3.5's would join a combining mark to its
+ * letter where this one ends the word at it.
+ *
  * The trailing ByteLevel(use_regex=false) stage every one of these files ends
  * with only performs the byte mapping the converter already undid: a no-op.
  *
@@ -282,13 +289,13 @@ static int space_tail(const char *s, int n) {
     return last > 0 ? last : p; /* drop the final whitespace character */
 }
 
-enum { ALT_LLAMA3, ALT_LFM2, ALT_SPARK, ALT_GPT2, ALT_QWEN35, ALT_K2 };
+enum { ALT_LLAMA3, ALT_LFM2, ALT_SPARK, ALT_GPT2, ALT_QWEN35, ALT_K2, ALT_QWEN2 };
 
 /* (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+|
  *  ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
  * `num_max` is 0 for llama-3 (a preceding Split has already cut the digit
  * runs into threes), 3 for LFM2 (which does the cutting here) and 1 for
- * Qwen3.5, whose `\p{N}` matches exactly one numeral.
+ * Qwen3.5 and Qwen2, whose `\p{N}` matches exactly one numeral.
  *
  * `p_word` and `p_sym` are the other axis, and the two move independently.
  * llama-3 and LFM2 write `\p{L}+` and `[^\s\p{L}\p{N}]+`. Qwen3.5 moves
@@ -402,6 +409,7 @@ static int alt_match(const char *s, int n, int mode) {
     case ALT_LFM2:   return alt_llama3(s, n, 3, p_letter, p_other);
     case ALT_QWEN35: return alt_llama3(s, n, 1, p_lm,     p_other_m);
     case ALT_K2:     return alt_llama3(s, n, 3, p_lmz,    p_other);
+    case ALT_QWEN2:  return alt_llama3(s, n, 1, p_letter, p_other);
     case ALT_SPARK:  return alt_spark(s, n);
     default:         return alt_gpt2(s, n);
     }
@@ -562,6 +570,7 @@ static void pre_lfm2(enc_state *e, const char *s, int n) { split_alt(e, s, n, AL
 
 static void pre_qwen35(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_QWEN35, bpe); }
 static void pre_k2(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_K2, bpe); }
+static void pre_qwen2(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_QWEN2, bpe); }
 
 static void st_g2_alt(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_GPT2, bpe); }
 static void pre_gpt2(enc_state *e, const char *s, int n) { split_runs(e, s, n, p_num, 1, st_g2_alt); }
@@ -581,6 +590,7 @@ static void encode_text(enc_state *e, const char *s, int n) {
     case PN_PRETOK_LFM2:   pre_lfm2(e, s, n);   break;
     case PN_PRETOK_QWEN35: pre_qwen35(e, s, n); break;
     case PN_PRETOK_K2:     pre_k2(e, s, n);     break;
+    case PN_PRETOK_QWEN2:  pre_qwen2(e, s, n);  break;
     case PN_PRETOK_GRANITE42: pre_granite42(e, s, n); break;
     default:               pre_gpt2(e, s, n);   break;
     }
@@ -728,7 +738,8 @@ int pn_tok_encode(pn_tokenizer *t, const char *text, int32_t bos,
      * `tokenizers` does too, since none of the added tokens is a sequence NFC
      * would touch. */
     char *norm = NULL;
-    if (t->pretok == PN_PRETOK_QWEN35 || t->pretok == PN_PRETOK_K2) {
+    if (t->pretok == PN_PRETOK_QWEN35 || t->pretok == PN_PRETOK_K2
+                                       || t->pretok == PN_PRETOK_QWEN2) {
         norm = nfc_utf8(text, strlen(text));
         if (norm) text = norm;
     }

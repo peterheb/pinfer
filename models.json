@@ -900,6 +900,71 @@
       "notes": "Chat template keeps every past think block (chatml+think-all). A --type q6_k build measures 1559.3 MB against 1814.1 (-14.0%) at the same quality (paired nll -0.08%, t -0.61); it is built and awaiting a board decode measurement before promotion."
     },
     {
+      "id": "qwen3-embedding-0.6b",
+      "name": "Qwen3-Embedding-0.6B",
+      "family": "Qwen3 Embedding",
+      "vendor": "Alibaba Qwen",
+      "parameters": "596M",
+      "arch": "llama",
+      "release_date": "2025-06-03",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "Qwen/Qwen3-Embedding-0.6B",
+        "vendor_repo": "Qwen/Qwen3-Embedding-0.6B",
+        "file": "model.safetensors",
+        "revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+        "sha256": "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd",
+        "url": "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B/blob/97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3/model.safetensors",
+        "card": "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "Alibaba Qwen"
+      },
+      "build": {
+        "file": "qwen3-embedding-0.6b.pnf",
+        "weight_type": "q8_0",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q8_0 --lmhead q8_0",
+        "size_bytes": 636795456,
+        "size_mb": 636.8,
+        "bytes_by_type": {
+          "f32": 118784,
+          "q8_0": 633167872
+        },
+        "imatrix": null,
+        "payload_sha256": "f6b6ccdf5d55d3757925e8355f86cef6521e1d70d504e7cdd08f231490df7db2",
+        "converter": "pinfer-tools 0.2.0 0cb5731",
+        "converted": "2026-09-19",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 28,
+        "hidden": 1024,
+        "vocab": 151669,
+        "max_seq_len": 32768,
+        "kv_kb_per_token": 112.0
+      },
+      "pi5": {
+        "read_mb_per_token": null,
+        "prefill_tok_s": null,
+        "decode_tok_s": null,
+        "embed_tok_s": 214.0,
+        "context": 4096,
+        "measured": "2026-09-19"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null,
+        "embed_min_cosine_vs_fp32": 0.9985
+      },
+      "notes": "An embedding model, not a chat model: the Qwen3-0.6B body without its lm_head (the file's is the tied embedding, never read), last-token pooling on an appended <|endoftext|>, unit norm, Matryoshka 32-1024. q8_0 because the vectors are the output: min cosine 0.9985 to the fp32 checkpoint over tests/embedcheck.py's texts, of which the weights are 0.9992 and the int8 activations the rest. pi5.embed_tok_s is examples/rag.py's 20 passages (383 tokens) through `pinfer embed`, 1.79 s; prefill and decode are not the workload and are not measured. Query side needs the instruction prefix in embed.query_prompt; passages go bare."
+    },
+    {
       "id": "qwen3.5-0.8b",
       "name": "Qwen3.5-0.8B",
       "family": "Qwen3.5",

@@ -26,6 +26,7 @@ assert HDR_SIZE == 64
 PRETOK_LLAMA3, PRETOK_SPARK, PRETOK_LFM2, PRETOK_GPT2, PRETOK_QWEN35 = 0, 1, 2, 3, 4
 PRETOK_GRANITE42 = 5
 PRETOK_K2 = 6
+PRETOK_QWEN2 = 7
 # chat templates (tok.chat)
 CHAT_CHATML_THINK, CHAT_SPARK, CHAT_CHATML, CHAT_LFM2, CHAT_LLAMA3, CHAT_QWEN35 = \
     0, 1, 2, 3, 4, 5
@@ -38,7 +39,8 @@ CHAT_K2_NOBOS = 12
 
 PRETOK_NAMES = {PRETOK_LLAMA3: "llama3", PRETOK_SPARK: "spark",
                 PRETOK_LFM2: "lfm2", PRETOK_GPT2: "gpt2", PRETOK_QWEN35: "qwen35",
-                PRETOK_GRANITE42: "granite42", PRETOK_K2: "k2"}
+                PRETOK_GRANITE42: "granite42", PRETOK_K2: "k2",
+                PRETOK_QWEN2: "qwen2"}
 CHAT_NAMES = {CHAT_CHATML_THINK: "chatml+think", CHAT_SPARK: "spark",
               CHAT_CHATML: "chatml", CHAT_LFM2: "lfm2", CHAT_LLAMA3: "llama3",
               CHAT_QWEN35: "qwen35", CHAT_GRANITE: "granite",
