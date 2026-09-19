@@ -149,6 +149,38 @@ static void sb_esc(sbuf *b, const char *s, size_t n) {
     }
 }
 
+/* Re-emit a parsed node as JSON text. A request's schema arrives parsed and
+ * its strings unescaped in place, so there is no source span left to quote;
+ * printing the tree back out is how a json_schema reaches the prompt. */
+static void sb_json(sbuf *b, pn_json_doc *d, pn_json_node *n) {
+    switch (n->kind) {
+    case PNJ_OBJ:
+    case PNJ_ARR: {
+        int obj = n->kind == PNJ_OBJ, k = 0;
+        sb_puts(b, obj ? "{" : "[");
+        for (int i = n->first; i >= 0; i = d->nodes[i].next, k++) {
+            if (k) sb_puts(b, ",");
+            if (obj && d->nodes[i].key) {
+                sb_puts(b, "\"");
+                sb_esc(b, d->nodes[i].key, strlen(d->nodes[i].key));
+                sb_puts(b, "\":");
+            }
+            sb_json(b, d, &d->nodes[i]);
+        }
+        sb_puts(b, obj ? "}" : "]");
+        break;
+    }
+    case PNJ_STR:
+        sb_puts(b, "\"");
+        sb_esc(b, n->v.str, strlen(n->v.str));
+        sb_puts(b, "\"");
+        break;
+    case PNJ_NUM:  sb_printf(b, "%.17g", n->v.num);              break;
+    case PNJ_BOOL: sb_puts(b, n->v.bool_ ? "true" : "false");    break;
+    default:       sb_puts(b, "null");                           break;
+    }
+}
+
 /* The length at which `s` ends on a whole UTF-8 sequence: a codepoint split
  * across two tokens is held back for the next streaming chunk. */
 static size_t utf8_safe(const char *s, size_t n) {
@@ -211,6 +243,7 @@ static void send_error(int fd, const char *status, const char *extra, const char
 typedef struct {
     int stream, echo, want_lp, top_lp, full_logits, thinking, max_tok, n_stop;
     int think_budget, draft, json_mode;
+    pn_json_node *schema;     /* response_format.json_schema.schema, or NULL */
     const char *stop[MAX_STOP];
     const char *steer, *lora, *effort;
     float steer_scale;
@@ -223,8 +256,13 @@ static void req_parse(pn_json_doc *d, pn_json_node *root, const server *sv, req 
     r->echo        = (int)pn_json_num(d, root, "echo", 0);
     r->thinking    = (int)pn_json_num(d, root, "enable_thinking", 0);
     r->full_logits = (int)pn_json_num(d, root, "full_logits", 0);
-    /* absent means the remaining context, which is what -1 asks pn_gen for */
+    /* absent means the remaining context, which is what -1 asks pn_gen for.
+     * OpenAI renamed max_tokens to max_completion_tokens in 2024 and every
+     * current SDK sends the new name, so both are read and the new one wins.
+     * Ignoring it is not a small bug on a slow board: a client that asks for
+     * eight tokens and is given a whole answer waits for all of it. */
     r->max_tok     = (int)pn_json_num(d, root, "max_tokens", sv->n_predict);
+    r->max_tok     = (int)pn_json_num(d, root, "max_completion_tokens", r->max_tok);
 
     /* chat sends logprobs: true with top_logprobs: N; the older completions
      * form is logprobs: N */
@@ -242,18 +280,55 @@ static void req_parse(pn_json_doc *d, pn_json_node *root, const server *sv, req 
                 r->stop[r->n_stop++] = d->nodes[i].v.str;
 
     /* OpenAI's response_format. json_object is exactly what core/jsonmode.c
-     * enforces - any valid JSON value, nothing around it - and json_schema is
-     * a different feature, so anything but json_object is left as text. */
+     * enforces: any valid JSON value, nothing around it.
+     *
+     * json_schema asks for more than that - the value has to match the
+     * schema - and the automaton that would guarantee it is not written. What
+     * is written guarantees the half that matters most: the answer parses,
+     * and the schema is put in front of the model so that the shape is likely
+     * even though it is not forced. Before this a json_schema request was left
+     * as text and came back as prose with markdown headings, which no client
+     * can use at all.
+     *
+     * `strict: true` is accepted and not honoured, and that is the one place
+     * this file knowingly overclaims. It is not the same as the silent no-ops
+     * fixed elsewhere here only in degree: a caller can still validate the
+     * answer, but `strict` is precisely the promise that lets them skip
+     * validating, so the honest fix is the schema-derived automaton and this
+     * is a stop-gap until there is a use case to build it for. */
     pn_json_node *rf = pn_json_get(d, root, "response_format");
-    if (rf && rf->kind == PNJ_OBJ)
-        r->json_mode = !strcmp(pn_json_str(d, rf, "type", "text"), "json_object");
+    if (rf && rf->kind == PNJ_OBJ) {
+        const char *ty = pn_json_str(d, rf, "type", "text");
+        r->json_mode = !strcmp(ty, "json_object") || !strcmp(ty, "json_schema");
+        pn_json_node *js = pn_json_get(d, rf, "json_schema");
+        if (js && js->kind == PNJ_OBJ) r->schema = pn_json_get(d, js, "schema");
+    }
 
     r->steer       = pn_json_str(d, root, "steer", NULL);
     r->lora        = pn_json_str(d, root, "lora", NULL);
     r->steer_scale = (float)pn_json_num(d, root, "steer_scale", 1.0);
     r->effort      = pn_json_str(d, root, "reasoning_effort", NULL);
+    /* enable_thinking is ours and predates the spec; reasoning_effort is what
+     * an OpenAI client sends. Without this, a standards-compliant client can
+     * never turn thinking on at all - the reasoning_content it gets back is
+     * always null - so any effort but the two "off" spellings turns it on,
+     * and an explicit enable_thinking still wins. */
+    if (r->effort && strcmp(r->effort, "none") && strcmp(r->effort, "minimal")
+        && !pn_json_get(d, root, "enable_thinking"))
+        r->thinking = 1;
     /* past this many reasoning tokens the block is closed for the model */
     r->think_budget = (int)pn_json_num(d, root, "think_budget", 0);
+    /* A reasoning_effort that turned thinking on above also has to bound it.
+     * Left unbounded, a small model spends the whole cap inside <think> and
+     * the client gets an empty content with finish_reason "length" - which is
+     * spec-legal and useless. llmprobe measured exactly that: turning thinking
+     * on from reasoning_effort alone took engine fidelity 91.78 -> 86.67 and
+     * the run from 9.9k output tokens to 94.5k. An explicit think_budget from
+     * the client still wins; these are only the defaults for a request that
+     * asked for an effort level and nothing else. */
+    if (!r->think_budget && r->thinking && r->effort)
+        r->think_budget = !strcmp(r->effort, "low")  ? 192
+                        : !strcmp(r->effort, "high") ? 768 : 384;
     /* prompt lookup, per request: 0 turns it off for this one answer */
     r->draft = (int)pn_json_num(d, root, "draft", sv->draft);
 
@@ -499,6 +574,17 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
 
     const char *bad = NULL;
     if (r.top_lp > MAX_TOPLP) bad = "top_logprobs must be 20 or less";
+    /* n > 1 would cost a whole extra decode per choice, which is the wrong
+     * trade on a board that decodes at twenty tokens a second. Say so rather
+     * than accept the field and quietly return one choice: a silent no-op
+     * leaves the client believing it got what it asked for. */
+    if (pn_json_num(&d, root, "n", 1) > 1) bad = "n > 1 is not supported";
+    /* messages present but not an array used to fall through to the `prompt`
+     * branch and answer an empty turn with HTTP 200. */
+    {
+        pn_json_node *ms = chat_mode ? pn_json_get(&d, root, "messages") : NULL;
+        if (ms && ms->kind != PNJ_ARR) bad = "messages must be an array";
+    }
     if (r.full_logits && (chat_mode || r.stream))
         bad = "full_logits is a non-streaming /v1/completions field";
     if (bad) { pn_json_free(&d); send_error(fd, "400 Bad Request", NULL, bad); return; }
@@ -512,10 +598,50 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         pn_chat_set_thinking(ch, r.thinking);
         pn_chat_set_effort(ch, r.effort);
         pn_json_node *msgs = pn_json_get(&d, root, "messages");
+        /* The schema goes on the last user turn rather than in a system turn
+         * of its own. A second system message is not portable across these
+         * templates - render_qwen35 drops it outright ("a later one the Jinja
+         * rejects"), and LFM2 lifts system turns out of the list upstream, so
+         * rendering one in place would diverge from the checkpoint - and a
+         * mid-conversation system turn is off-distribution for models this
+         * size even where it does render. */
+        int last_user = -1;
         if (msgs && msgs->kind == PNJ_ARR)
             for (int i = msgs->first; i >= 0; i = d.nodes[i].next)
-                pn_chat_add(ch, pn_json_str(&d, &d.nodes[i], "role", "user"),
-                                pn_json_str(&d, &d.nodes[i], "content", ""));
+                if (!strcmp(pn_json_str(&d, &d.nodes[i], "role", "user"), "user"))
+                    last_user = i;
+
+        if (msgs && msgs->kind == PNJ_ARR)
+            for (int i = msgs->first; i >= 0; i = d.nodes[i].next) {
+                const char *role = pn_json_str(&d, &d.nodes[i], "role", "user");
+                /* content is a string, or OpenAI's content-parts array - which
+                 * is what most SDKs send even for plain text, not only for the
+                 * multimodal case. Reading it with pn_json_str gave "" for the
+                 * whole message, so the model answered an empty turn and the
+                 * client got HTTP 200 and a non-answer. There is no vision
+                 * here, so the text parts are joined and any image part is
+                 * dropped; losing the picture is honest, losing the question
+                 * was not. */
+                pn_json_node *ct = pn_json_get(&d, &d.nodes[i], "content");
+                sbuf body = {0};
+                if (!ct || ct->kind != PNJ_ARR)
+                    sb_puts(&body, pn_json_str(&d, &d.nodes[i], "content", ""));
+                else
+                    for (int j = ct->first; j >= 0; j = d.nodes[j].next) {
+                        const char *t = pn_json_str(&d, &d.nodes[j], "text", "");
+                        if (!*t) continue;
+                        if (body.n) sb_puts(&body, "\n");
+                        sb_puts(&body, t);
+                    }
+                if (i == last_user && r.schema) {
+                    if (body.n) sb_puts(&body, "\n\n");
+                    sb_puts(&body, "Answer with a single JSON value matching this "
+                                   "JSON Schema, and nothing else:\n");
+                    sb_json(&body, &d, r.schema);
+                }
+                pn_chat_add(ch, role, body.p ? body.p : "");
+                sb_free(&body);
+            }
         else
             pn_chat_add(ch, "user", pn_json_str(&d, root, "prompt", ""));
         text = pn_chat_render(ch, 1);
