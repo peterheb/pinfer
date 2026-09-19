@@ -146,7 +146,8 @@ OBJ := $(SRC:.c=.o)
 pinfer: $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-DEFS := $(PLATFLAGS) $(ARCH_DEFS) -DPN_BACKEND=\"$(BACKEND)\"
+DEFS := $(PLATFLAGS) $(ARCH_DEFS) -DPN_BACKEND=\"$(BACKEND)\" \
+        -DPN_BFLAGS='"$(BFLAGS)"'
 
 %.o: %.c
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -MMD -MP -c $< -o $@

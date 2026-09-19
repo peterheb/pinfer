@@ -598,6 +598,8 @@ int    pn_nthreads(void);
 void   pn_set_nthreads(int n);
 const char *pn_find_model(void);    /* the one .pnf in ./models or ./, or NULL */
 extern const char *pn_backend_name; /* set by the linked backend */
+extern const char *pn_build_cc;     /* compiler that built this binary */
+extern const char *pn_build_flags;  /* that backend's -m flags, or "" */
 
 int pn_serve_main(int argc, char **argv);
 

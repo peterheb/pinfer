@@ -12,6 +12,28 @@
 
 const char *pn_backend_name = PN_BACKEND;
 
+/* What built this binary, so that one in the wild can say. The backend seam
+ * is a build-time choice and so is the compiler, and the compiler moves the
+ * kernels as much as the flags do: backend/neon-dp's inline-asm SDOT panel is
+ * gated on gcc >= 14 and everything older gets the intrinsics instead, which
+ * tests/isabench prices at 15.62 against 17.65 MAC/cycle. "Prefill is slow on
+ * my Pi 5" and "which compiler built it" are therefore one question, and the
+ * bench banner should not have to be asked twice. PN_BFLAGS is the backend's
+ * code-generation flags exactly as the Makefile chose them; it is empty on
+ * the ref backend, which asks for none. */
+#define PN_STR_(x) #x
+#define PN_STR(x)  PN_STR_(x)
+#if defined(__clang__)
+const char *pn_build_cc = "clang " PN_STR(__clang_major__) "."
+                                   PN_STR(__clang_minor__) "."
+                                   PN_STR(__clang_patchlevel__);
+#elif defined(__GNUC__)
+const char *pn_build_cc = "gcc " __VERSION__;
+#else
+const char *pn_build_cc = "unknown compiler";
+#endif
+const char *pn_build_flags = PN_BFLAGS;
+
 void pn_die(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     fputs("pinfer: ", stderr);

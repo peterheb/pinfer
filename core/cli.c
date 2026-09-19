@@ -779,6 +779,8 @@ static int cmd_bench(int argc, char **argv) {
 
     printf("model      : %s (%s)\n", m.hdr.name, src_name(m.hdr.quant_source));
     printf("arch       : %s        backend: %s\n", m.arch->name, pn_backend_name);
+    printf("build      : %s%s%s\n", pn_build_cc,
+           *pn_build_flags ? ", " : "", pn_build_flags);
     /* A decode step streams every matrix except the token embedding, which
      * costs one row per token; when the lm_head is tied it is that matrix
      * read in full, so it counts. Padding rows past the vocab are never read. */
