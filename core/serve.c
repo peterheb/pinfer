@@ -54,6 +54,11 @@
 #define IDLE_MS    30000.0
 #define WRITE_S    30
 
+/* Reasoning tokens a request gets when it asked for an effort level, the file
+ * carries no gen.think.budget and the client named no think_budget of its own.
+ * Medium; low halves it and high doubles it. */
+#define PN_THINK_BUDGET 384
+
 typedef struct { char *p; size_t n, cap; } sbuf;
 
 /* One client socket and the request being read out of it. */
@@ -323,12 +328,20 @@ static void req_parse(pn_json_doc *d, pn_json_node *root, const server *sv, req 
      * the client gets an empty content with finish_reason "length" - which is
      * spec-legal and useless. llmprobe measured exactly that: turning thinking
      * on from reasoning_effort alone took engine fidelity 91.78 -> 86.67 and
-     * the run from 9.9k output tokens to 94.5k. An explicit think_budget from
-     * the client still wins; these are only the defaults for a request that
-     * asked for an effort level and nothing else. */
-    if (!r->think_budget && r->thinking && r->effort)
-        r->think_budget = !strcmp(r->effort, "low")  ? 192
-                        : !strcmp(r->effort, "high") ? 768 : 384;
+     * the run from 9.9k output tokens to 94.5k.
+     *
+     * How long a model wants to think is a property of the model, not of this
+     * file, so the number comes from `gen.think.budget` in the .pnf where the
+     * converter has written one - the same place and the same fallback rule as
+     * the temperature and top_p beside it. PN_THINK_BUDGET is what a file that
+     * says nothing gets, and it is the medium level: effort scales it, because
+     * the spec gives three words and the file gives one number. An explicit
+     * think_budget from the client still wins over both. */
+    if (!r->think_budget && r->thinking && r->effort) {
+        float base = pn_gen_default(sv->m, 1, "budget", PN_THINK_BUDGET, NULL);
+        r->think_budget = (int)(!strcmp(r->effort, "low")  ? base / 2
+                              : !strcmp(r->effort, "high") ? base * 2 : base);
+    }
     /* prompt lookup, per request: 0 turns it off for this one answer */
     r->draft = (int)pn_json_num(d, root, "draft", sv->draft);
 
