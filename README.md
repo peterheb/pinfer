@@ -391,9 +391,13 @@ the 22 files here got theirs without a reconversion.
 closes the block for the model after N reasoning tokens with the phrasing
 Qwen documents for it, and the answer follows. On a terminal the reasoning is
 dimmed; on the API it arrives as `reasoning_content` beside `content`, the
-convention the OpenAI-compatible reasoning servers share. Granite 4.2 is the
-one template here with a reasoning level, and `reasoning_effort: "low"` maps
-to it; the others ignore the field.
+convention the OpenAI-compatible reasoning servers share. `reasoning_effort`
+turns thinking on and scales the budget (low halves the file's `gen.think.budget`,
+high doubles it); on Granite 4.2 `"low"` also reaches the prompt, and on
+K2-Horizon each level opens a different marker. Which of the three a model
+is — no block, a switch, or always reasoning, as LFM2.5-thinking and K2 are
+— is in `/v1/models` as a `pinfer` block beside the OpenAI fields, with the
+medium budget; the web example reads it to draw the right control.
 
 **It drafts from the prompt.** When the model is about to repeat itself —
 quoting the prompt back, editing a function, filling in a table, answering in

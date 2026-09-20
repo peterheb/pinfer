@@ -1501,10 +1501,27 @@ static void route(server *sv, int fd, char *rq, size_t body_off) {
     else if (post && !strcmp(path, "/v1/rerank"))
         handle_rerank(sv, fd, rq + body_off);
     else if (!strcmp(path, "/v1/models")) {
-        char b[512];
+        /* The OpenAI shape, plus a `pinfer` block a client can read the
+         * reasoning controls off. `reasoning` is what the template does:
+         * "none" (no block), "switch" (enable_thinking turns it on) or
+         * "always" (the model reasons whatever the request says, as LFM2.5
+         * -think and K2-Horizon do). `effort` says what reasoning_effort
+         * reaches: "budget" scales think_budget around the file's default,
+         * "prompt" changes the prompt as well (K2's three markers, Granite
+         * 4.2's low line). `think_budget` is the medium level. */
+        pn_think_spec th;
+        uint32_t cid = sv->m->chat_id;
+        const char *mode = pn_chat_think_spec(cid, 0, NULL, &th) ? "always"
+                         : pn_chat_think_spec(cid, 1, NULL, &th) ? "switch" : "none";
+        int prompt_effort = pn_chat_effort_in_prompt(cid);
+        char b[768];
         snprintf(b, sizeof b, "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\","
-                              "\"created\":%ld,\"owned_by\":\"local\"}]}",
-                 sv->m->hdr.name, (long)time(NULL));
+                              "\"created\":%ld,\"owned_by\":\"local\",\"pinfer\":{"
+                              "\"arch\":\"%s\",\"chat\":\"%s\",\"reasoning\":\"%s\","
+                              "\"effort\":\"%s\",\"think_budget\":%d}}]}",
+                 sv->m->hdr.name, (long)time(NULL), sv->m->hdr.arch, pn_chat_name(cid),
+                 mode, prompt_effort ? "prompt" : "budget",
+                 (int)pn_gen_default(sv->m, 1, "budget", PN_THINK_BUDGET, NULL));
         send_json(fd, "200 OK", b);
     } else if (!strcmp(path, "/health"))
         send_json(fd, "200 OK", "{\"status\":\"ok\"}");

@@ -568,6 +568,9 @@ void        pn_chat_set_effort(pn_chat *c, const char *effort);
  * has to know which one the prompt wrote. */
 int         pn_chat_think_spec(uint32_t chat_id, int thinking,
                                const char *effort, pn_think_spec *out);
+/* 1 when reasoning_effort changes the prompt this template renders, not
+ * only the budget the server derives from it. */
+int         pn_chat_effort_in_prompt(uint32_t chat_id);
 /* Renders the whole transcript, with the generation prompt if asked. */
 const char *pn_chat_render(pn_chat *c, int add_generation_prompt);
 /* The tail of the last render starting at the latest user turn, so a chat

@@ -871,6 +871,17 @@ const char *pn_chat_name(uint32_t chat_id) {
     "\n\nConsidering the limited time by the user, I have to give the solution " \
     "based on the thinking directly now.\n"
 
+int pn_chat_effort_in_prompt(uint32_t chat_id) {
+    switch (chat_id) {
+    case PN_CHAT_K2:              /* one of three markers */
+    case PN_CHAT_K2_NOBOS:
+    case PN_CHAT_GRANITE42:       /* the "{reasoning effort: low}" line */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 int pn_chat_think_spec(uint32_t chat_id, int thinking, const char *effort,
                        pn_think_spec *sp) {
     memset(sp, 0, sizeof *sp);
