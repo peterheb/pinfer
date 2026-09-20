@@ -1,5 +1,6 @@
 *.o
 *.d
+/core/webpage.h
 /pinfer
 /models/
 /tests/fp16check

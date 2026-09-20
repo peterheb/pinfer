@@ -75,8 +75,9 @@ If there is exactly one `.pnf` in `./models` you can leave it out, and
 `make remote HOST=pi MODEL=models/x.pnf` rsyncs the tree to a board, builds it
 there and benches it — the loop everyone actually runs.
 
-**Examples.** A terminal chat, a one-file web page against the server, JSON
-extraction in stock Python, nearest sentences and which passage answers a
+**Examples.** A terminal chat, a one-file web page against the server (the
+server also serves it at `/`, so a phone on the same network needs nothing
+installed), JSON extraction in stock Python, nearest sentences and which passage answers a
 question over `/v1/embeddings` with a `/v1/rerank` second stage, the board
 bench loop as a table: `examples/`.
 

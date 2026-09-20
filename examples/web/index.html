@@ -1,7 +1,8 @@
 <!doctype html>
-<!-- A one-file chat against `pinfer serve`. Open it straight from disk: the
-     server answers the preflight with Access-Control-Allow-Origin: *. If a
-     browser refuses file:// requests, `python3 -m http.server` here works.
+<!-- A one-file chat against `pinfer serve`. The server serves it at / (the
+     Makefile embeds this file in the binary), and it also opens straight
+     from disk: the server answers the preflight with
+     Access-Control-Allow-Origin: *.
 
      Brand: everything that names or colours the product is in the two blocks
      marked BRAND below (one CSS, one JS) and nowhere else. -->
@@ -346,8 +347,10 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem("pinfer." + k); return v ? JSON.parse(v) : d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem("pinfer." + k, JSON.stringify(v)); } catch {} }
 };
+// served by `pinfer serve` itself, the server is wherever the page came from
+const here = /^https?:/.test(location.protocol) ? location.origin : "http://127.0.0.1:8000";
 const settings = Object.assign({
-  url: "http://127.0.0.1:8000", system: "", temp: null, maxtok: 1024, budget: null,
+  url: here, system: "", temp: null, maxtok: 1024, budget: null,
   json: false, level: "medium", theme: ""
 }, store.get("settings", {}));
 let chats = store.get("chats", []);      // [{id,title,created,msgs:[{role,content,reasoning?,meta?}]}]

@@ -152,6 +152,16 @@ DEFS := $(PLATFLAGS) $(ARCH_DEFS) -DPN_BACKEND=\"$(BACKEND)\" \
 %.o: %.c
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -MMD -MP -c $< -o $@
 
+# The web chat, embedded so `pinfer serve` answers GET / with it and a board
+# needs nothing but the binary. A byte array from od, which every POSIX host
+# has; xxd and C23's #embed are not something to count on.
+core/webpage.h: examples/web/index.html
+	( echo '/* generated from examples/web/index.html by the Makefile */'; \
+	  echo 'static const unsigned char pn_web_html[] = {'; \
+	  od -An -v -tx1 $< | sed 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g'; \
+	  echo '0 };' ) > $@
+core/serve.o: core/webpage.h
+
 # ---------------------------------------------------------------- tests ----
 
 # kcheck exercises the backend and the ops above it, and reads a .pnf through
@@ -353,7 +363,7 @@ remote:
 	ssh $(HOST) 'cd pinfer && make -s && ./pinfer bench $(MODEL)'
 
 clean:
-	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d \
+	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d core/webpage.h \
 	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/chunkbench \
 	      tests/jsoncheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
 	      tests/isabench tests/resident tests/q4kbench tests/rowhole
