@@ -8,6 +8,7 @@
  *                                   reference implementation
  *   pinfer tokenize model.pnf "x"   ids and pieces
  *   pinfer embed  model.pnf "x"     one embedding vector per input, as JSON
+ *   pinfer rerank model.pnf "doc"   documents scored against --query
  *   pinfer info   model.pnf         what is actually in the file
  *
  * Everything that prints numbers exists because a number was once wrong and
@@ -159,6 +160,8 @@ typedef struct {
     const char *ids, *dump, *nll;     /* logits and ppl */
     const char *file, *msgs;          /* prompt bytes, or a whole conversation */
     const char *system;               /* a system turn ahead of the user's */
+    const char *query, *instruction;  /* rerank: what the documents are scored
+                                       * against, and what relevance means */
     const char *effort;               /* reasoning_effort, for the one template
                                        * that reads it */
     int   ctx, n_predict, stats, raw, thinking, warm, dump_prompt, show_top;
@@ -195,6 +198,7 @@ static void usage(void) {
 "  pinfer logits   <model.pnf> \"x\"   the next-token distribution\n"
 "  pinfer tokenize <model.pnf> \"x\"   token ids and their pieces\n"
 "  pinfer embed    <model.pnf> \"x\"   an embedding vector per input, as JSON\n"
+"  pinfer rerank   <model.pnf> \"doc\" documents scored against --query\n"
 "  pinfer info     <model.pnf>       header, params, tensors, tokenizer\n"
 "\n"
 "The model may be left out if there is exactly one .pnf in ./models or ./\n"
@@ -227,10 +231,15 @@ static void usage(void) {
 "              the answer quotes the prompt.\n"
 "  --steer F [--steer-scale K]   a .pnv steering vector\n"
 "  --lora F    a .pna adapter\n"
-"  --file F    the prompt is the bytes of F, not an argument; on `embed` it is\n"
-"              one input per line\n"
+"  --file F    the prompt is the bytes of F, not an argument; on `embed` and\n"
+"              `rerank` it is one input per line\n"
 "  --dims D    embed: keep the first D components of each vector, renormalised\n"
 "              when the file's vectors are unit length (Matryoshka)\n"
+"  --query Q   rerank: the query every document is scored against\n"
+"  --instruction I  rerank: what relevance means here, in place of the\n"
+"              instruction the file was converted with\n"
+"  --top N     rerank: keep the N best (default: all); on `logits` it is how\n"
+"              many tokens of the distribution are printed\n"
 "  --messages F  a whole conversation instead of one user turn: an\n"
 "              OpenAI-style JSON array of {\"role\", \"content\"} objects\n"
 "  --dump-prompt  print the rendered template and exit, plus one newline\n"
@@ -335,6 +344,8 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "--dump-nll")) o->nll = NEXT();
         else if (!strcmp(a, "--top")) o->top = atoi(NEXT());
         else if (!strcmp(a, "--dims")) o->dims = atoi(NEXT());
+        else if (!strcmp(a, "--query")) o->query = NEXT();
+        else if (!strcmp(a, "--instruction")) o->instruction = NEXT();
         else if (!strcmp(a, "--all")) o->all = 1;
         else if (!strcmp(a, "--json")) o->json = 1;
         else if (!strcmp(a, "--file")) o->file = NEXT();
@@ -1226,6 +1237,151 @@ static int cmd_embed(int argc, char **argv) {
     return 0;
 }
 
+/* -------------------------------------------------------------- rerank -- */
+
+/* Best first, and ties in the order the documents were given, so two runs
+ * over the same input print the same list; --json sorts the survivors back
+ * into input order, which is what a diff against a reference reads. */
+typedef struct { int idx; double score; } rr_hit;
+static int rr_by_score(const void *a, const void *b) {
+    const rr_hit *x = a, *y = b;
+    if (x->score != y->score) return x->score < y->score ? 1 : -1;
+    return x->idx - y->idx;
+}
+static int rr_by_index(const void *a, const void *b) {
+    return ((const rr_hit *)a)->idx - ((const rr_hit *)b)->idx;
+}
+
+/* Qwen3's judge layout: the query and one document go through the model as a
+ * single chat turn, and the score is how much more likely `yes` is than `no`
+ * as the next token. The file carries the wrapper it was trained with -
+ * rerank.prefix is the system turn, rerank.suffix the assistant's opening:
+ *
+ *   prefix + "<Instruct>: " + instruction +
+ *            "\n<Query>: " + query + "\n<Document>: " + document + suffix
+ *
+ * The whole string is encoded at once. Encoding the parts and joining the ids
+ * gives a different sequence, because the merges that span a seam are never
+ * made, and the scores then drift from the reference implementation.
+ *
+ * The prompt and the prefix-reuse loop below are the same twenty lines as
+ * core/serve.c's /v1/rerank and are repeated rather than called: reaching
+ * across from that file to this one means a declaration in pinfer.h, and this
+ * is front-end glue, not engine API. */
+static int cmd_rerank(int argc, char **argv) {
+    opts o = default_opts();
+    o.warm = 0;
+    o.multi = 1;
+    o.top = 0;                        /* the whole list, unless --top cuts it */
+    parse_opts(argc, argv, &o);
+    if (!o.query || !o.n_inputs) {
+        fprintf(stderr,
+            "usage: pinfer rerank <model.pnf> --query \"q\" \"doc\" [\"doc\" ...] [--top N]\n"
+            "       pinfer rerank <model.pnf> --query \"q\" --file F [--top N]\n"
+            "\n  --instruction I  what relevance means here (default: the file's own)\n"
+            "  --top N          print only the N best\n"
+            "  --json           one {\"index\", \"relevance_score\"} object per line, in\n"
+            "                   the order the documents were given\n"
+            "\n--file reads one document per line, so a document that looks like an\n"
+            "option is still a document.\n");
+        return 1;
+    }
+
+    pn_model m; pn_ctx *c;
+    load(&m, &c, &o);
+    /* A model that was never trained to answer the judge prompt has no token
+     * that means yes, and a probability off an arbitrary row means nothing. */
+    if (!pn_has_param(&m, "rerank.yes"))
+        pn_die("not a reranker: %s carries no rerank.yes param", m.hdr.name);
+    if (o.top < 0 || o.top > o.n_inputs)
+        pn_die("--top %d is outside 1..%d", o.top, o.n_inputs);
+    int top = o.top ? o.top : o.n_inputs;
+
+    const char *meta = pn_model_meta(&m, "rerank.instruction");
+    const char *instr = o.instruction ? o.instruction : meta ? meta : "";
+    const char *prefix = pn_model_meta(&m, "rerank.prefix");
+    const char *suffix = pn_model_meta(&m, "rerank.suffix");
+    if (!prefix) prefix = "";
+    if (!suffix) suffix = "";
+    int32_t rows[2] = { (int32_t)pn_param_u32(&m, "rerank.no"),
+                        (int32_t)pn_param_u32(&m, "rerank.yes") };
+
+    size_t longest = 0;
+    for (int i = 0; i < o.n_inputs; i++) {
+        size_t l = strlen(o.inputs[i]);
+        if (l > longest) longest = l;
+    }
+    /* the head is written once and every document is spliced on after it */
+    size_t headcap = strlen(prefix) + strlen(instr) + strlen(o.query) + 64;
+    char *buf = pn_alloc(headcap + longest + strlen(suffix) + 1);
+    int head = snprintf(buf, headcap, "%s<Instruct>: %s\n<Query>: %s\n<Document>: ",
+                        prefix, instr, o.query);
+
+    int cap = (int)c->max_ctx + 1;
+    int32_t *ids = pn_alloc((size_t)cap * sizeof(int32_t));
+    int32_t *prev = pn_alloc((size_t)cap * sizeof(int32_t));
+    rr_hit *hits = pn_alloc((size_t)o.n_inputs * sizeof *hits);
+    double t0 = pn_time_ms();
+    int prev_n = 0, fed = 0, total = 0;
+
+    pn_ctx_reset(c);
+    for (int i = 0; i < o.n_inputs; i++) {
+        snprintf(buf + head, longest + strlen(suffix) + 1, "%s%s", o.inputs[i], suffix);
+        /* pn_tok_encode counts past max_out without writing there, so the
+         * length below is the real one however long the document was */
+        int n = pn_tok_encode(m.tok, buf, -1, ids, cap);
+        if (n < 1 || n > (int)c->max_ctx)
+            pn_die("document %d is %d tokens, the context is %u", i, n, c->max_ctx);
+        /* Every document shares the head, so only the tail is forwarded; at
+         * least one token must be, because pn_forward_rows reads the logits at
+         * the position it last ran. */
+        int k = 0;
+        while (k < prev_n && k < n - 1 && k < (int)c->pos && ids[k] == prev[k]) k++;
+        if (!pn_ctx_rewind(c, (uint32_t)k)) { pn_ctx_reset(c); k = 0; }
+        float lg[2];
+        pn_forward_rows(c, ids + k, (uint32_t)(n - k), rows, 2, lg);
+        /* log-softmax over the two logits, then exp: one logistic on their
+         * difference, in double because the gap runs to a dozen nats */
+        hits[i].score = 1.0 / (1.0 + exp((double)lg[0] - (double)lg[1]));
+        hits[i].idx = i;
+        memcpy(prev, ids, (size_t)n * sizeof(int32_t));
+        prev_n = n;
+        fed += n - k;
+        total += n;
+    }
+
+    qsort(hits, (size_t)o.n_inputs, sizeof *hits, rr_by_score);
+    if (o.json) qsort(hits, (size_t)top, sizeof *hits, rr_by_index);
+    for (int i = 0; i < top; i++) {
+        if (o.json) {
+            printf("{\"index\":%d,\"relevance_score\":%.8g}\n", hits[i].idx, hits[i].score);
+            continue;
+        }
+        printf("%.4f  [%d]  ", hits[i].score, hits[i].idx);
+        /* the text is there to recognise the document by: a hundred characters
+         * of it, on one line. The count is of characters, not bytes, so a cut
+         * never lands inside a UTF-8 sequence. */
+        const unsigned char *s = (const unsigned char *)o.inputs[hits[i].idx];
+        int shown = 0;
+        for (; *s && shown < 100; s++) {
+            if ((*s & 0xc0) != 0x80) shown++;
+            if (*s == '\n') fputs("\\n", stdout);
+            else if (*s == '\r') fputs("\\r", stdout);
+            else if (*s == '\t') fputs("\\t", stdout);
+            else putchar(*s);
+        }
+        if (*s) fputs("...", stdout);
+        putchar('\n');
+    }
+    fprintf(stderr, "pinfer: %d document%s, %d tokens (%d fed), %.1f ms\n",
+            o.n_inputs, o.n_inputs == 1 ? "" : "s", total, fed, pn_time_ms() - t0);
+
+    free(hits); free(prev); free(ids); free(buf); free(o.inputs);
+    pn_ctx_free(c);
+    pn_model_free(&m);
+    return 0;
+}
+
 /* ---------------------------------------------------------------- info -- */
 
 /* Forty lines, and the first thing to run on a file that will not load. */
@@ -1301,6 +1457,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "logits"))   return cmd_logits(argc - 2, argv + 2);
     if (!strcmp(argv[1], "tokenize")) return cmd_tokenize(argc - 2, argv + 2);
     if (!strcmp(argv[1], "embed"))    return cmd_embed(argc - 2, argv + 2);
+    if (!strcmp(argv[1], "rerank"))   return cmd_rerank(argc - 2, argv + 2);
     if (!strcmp(argv[1], "info"))     return cmd_info(argc - 2, argv + 2);
     if (!strcmp(argv[1], "chat"))     return cmd_model(argc - 2, argv + 2, 1);
     if (!strcmp(argv[1], "run"))      return cmd_model(argc - 2, argv + 2, 0);

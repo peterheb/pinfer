@@ -965,6 +965,71 @@
       "notes": "An embedding model, not a chat model: the Qwen3-0.6B body without its lm_head (the file's is the tied embedding, never read), last-token pooling on an appended <|endoftext|>, unit norm, Matryoshka 32-1024. q8_0 because the vectors are the output: min cosine 0.9985 to the fp32 checkpoint over tests/embedcheck.py's texts, of which the weights are 0.9992 and the int8 activations the rest. pi5.embed_tok_s is examples/rag.py's 20 passages (383 tokens) through `pinfer embed`, 1.79 s; prefill and decode are not the workload and are not measured. Query side needs the instruction prefix in embed.query_prompt; passages go bare."
     },
     {
+      "id": "qwen3-reranker-0.6b",
+      "name": "Qwen3-Reranker-0.6B",
+      "family": "Qwen3 Embedding",
+      "vendor": "Alibaba Qwen",
+      "parameters": "596M",
+      "arch": "llama",
+      "release_date": "2025-06-03",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "Qwen/Qwen3-Reranker-0.6B",
+        "vendor_repo": "Qwen/Qwen3-Reranker-0.6B",
+        "file": "model.safetensors",
+        "revision": "e61197ed45024b0ed8a2d74b80b4d909f1255473",
+        "sha256": "27cd75a405b9c1b46b59abfd88aaa209e6fed2a1972cde9b70e7659537c5e65b",
+        "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/blob/e61197ed45024b0ed8a2d74b80b4d909f1255473/model.safetensors",
+        "card": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "Alibaba Qwen"
+      },
+      "build": {
+        "file": "qwen3-reranker-0.6b.pnf",
+        "weight_type": "q8_0",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q8_0 --lmhead q8_0",
+        "size_bytes": 636795776,
+        "size_mb": 636.8,
+        "bytes_by_type": {
+          "f32": 118784,
+          "q8_0": 633167872
+        },
+        "imatrix": null,
+        "payload_sha256": "9ca96692d1e47c569dd15b2f3162f0358f0e714c378b831e82a77075b67cbf4c",
+        "converter": "pinfer-tools 0.2.0 26428cb",
+        "converted": "2026-09-19",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 28,
+        "hidden": 1024,
+        "vocab": 151669,
+        "max_seq_len": 40960,
+        "kv_kb_per_token": 112.0
+      },
+      "pi5": {
+        "read_mb_per_token": null,
+        "prefill_tok_s": null,
+        "decode_tok_s": null,
+        "rerank_ms_per_doc": 155.0,
+        "context": 4096,
+        "measured": "2026-09-19"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null,
+        "rerank_max_score_diff_vs_fp32": 0.0006
+      },
+      "notes": "A reranker, not a chat model: the Qwen3-0.6B body with its lm_head (tied), the judge prompt from the model card in the file's metadata (rerank.prefix/suffix/instruction), the yes/no token ids as params. Score = P(yes) from the two logits at the last position; only those two lm_head rows are dequantised. Documents in one request share the prompt head and rewind to the common token prefix: tests/rerankcheck.py's 8 documents are 801 tokens, 297 forwarded. pi5.rerank_ms_per_doc is that run, 1244 ms for 8, best of 3. Scores within 0.0006 of the fp32 checkpoint, same order."
+    },
+    {
       "id": "qwen3.5-0.8b",
       "name": "Qwen3.5-0.8B",
       "family": "Qwen3.5",

@@ -1006,6 +1006,41 @@ def embed_params(b, path, tj, id_str, log_fn=None):
     return pool
 
 
+# A Qwen3 reranker is the chat model's body and head with a fixed prompt: the
+# system turn says answer yes or no, the user turn lays out instruction, query
+# and document, and the score is P(yes) against P(no) from the two logits at
+# the last position. None of that is in config.json - it is the model card -
+# so the converter recognises the family by name and writes it down: the two
+# token ids as params and the three strings as metadata, which is where
+# core/serve.c's /v1/rerank and `pinfer rerank` read them from.
+QWEN3_RERANK_PREFIX = ("<|im_start|>system\nJudge whether the Document meets the "
+                       "requirements based on the Query and the Instruct provided. Note "
+                       "that the answer can only be \"yes\" or \"no\".<|im_end|>\n"
+                       "<|im_start|>user\n")
+QWEN3_RERANK_SUFFIX = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+QWEN3_RERANK_INSTRUCTION = "Given a web search query, retrieve relevant passages that answer the query"
+
+
+def rerank_params(b, cfg, name, id_str, log_fn=None):
+    if "rerank" not in (name + " " + str(cfg.get("_name_or_path", ""))).lower():
+        return None
+    if (cfg.get("model_type") or "") != "qwen3":
+        raise SystemExit("%s: a reranker of model_type %r; only the Qwen3 prompt is known here"
+                         % (name, cfg.get("model_type")))
+    try:
+        yes, no = id_str.index("yes"), id_str.index("no")
+    except ValueError:
+        raise SystemExit("%s: the vocabulary has no bare 'yes' / 'no' token" % name)
+    b.u32("rerank.yes", yes)
+    b.u32("rerank.no", no)
+    b.derived_meta["rerank.prefix"] = QWEN3_RERANK_PREFIX
+    b.derived_meta["rerank.suffix"] = QWEN3_RERANK_SUFFIX
+    b.derived_meta["rerank.instruction"] = QWEN3_RERANK_INSTRUCTION
+    if log_fn:
+        log_fn("  reranker: yes %d, no %d, the Qwen3 judge prompt" % (yes, no))
+    return yes, no
+
+
 def nope_interval(cfg, n_layers, path=""):
     """SmolLM3's NoPE period: every layer l with (l+1) % interval == 0 leaves
     q and k unrotated. 0 for everything else, which rotates every layer.
@@ -1113,6 +1148,7 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     b.u32("norm_groups", groups)
     log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
     embed_params(b, path, json.load(open(os.path.join(path, "tokenizer.json"))), id_str, log)
+    rerank_params(b, cfg, name, id_str, log)
 
     # The lm_head is the one matrix whose error lands directly on the logits,
     # and in a q4_1 build it is ~26% of a 1B decode step's reads, so it defaults

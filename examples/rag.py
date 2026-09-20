@@ -5,6 +5,8 @@
     examples/rag.py                                  # the corpus and questions below
     examples/rag.py --ask "what should I pack for the coast?"
     examples/rag.py --server http://pi5:8001 --file notes.txt   # one passage per line
+    ./pinfer serve models/qwen3-reranker-0.6b.pnf -p 8002 -n 32   # a second server
+    examples/rag.py --rerank http://127.0.0.1:8002               # ...and rerank the top 5
 
 Standard library only. Two things a retrieval demo does, both a cosine over
 /v1/embeddings vectors:
@@ -14,6 +16,11 @@ Standard library only. Two things a retrieval demo does, both a cosine over
   answer    for each question, the passages ranked by similarity - the top one
             is what a RAG prompt would quote, and the score gap under it says
             how sure the ranking is.
+  rerank    with --rerank, the top --top passages go to a reranker with the
+            question, which reads each pair together and answers P(yes) - a
+            second model and a second server, and the usual second stage of a
+            retrieval pipeline: the embedder is cheap and recalls, the
+            reranker is per pair and decides.
 
 Qwen3-Embedding is asymmetric: a *query* is prefixed with an instruction
 ("Instruct: ...\\nQuery: ") and a *passage* is not. The converter recorded the
@@ -74,6 +81,18 @@ def embed(server, texts):
     return vecs, out["usage"]["prompt_tokens"]
 
 
+def rerank(server, query, docs, top_n=None):
+    """/v1/rerank: results come back sorted by relevance_score, indexed into docs."""
+    body = {"model": "pinfer", "query": query, "documents": docs}
+    if top_n:
+        body["top_n"] = top_n
+    req = urllib.request.Request(server + "/v1/rerank", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=600) as r:
+        out = json.load(r)
+    return [(x["index"], x["relevance_score"]) for x in out["results"]], out["usage"]["total_tokens"]
+
+
 def cosine(a, b):
     """The vectors are unit length, so this is the dot product; the norms are
     divided out anyway so a server that returns raw vectors ranks the same."""
@@ -94,6 +113,7 @@ def main():
     ap.add_argument("--ask", action="append", help="a question (repeatable); default: the built-in ones")
     ap.add_argument("--top", type=int, default=3, help="passages shown per question")
     ap.add_argument("--no-prefix", action="store_true", help="send questions without the instruction")
+    ap.add_argument("--rerank", metavar="URL", help="a `pinfer serve` on a reranker; the top passages go through it")
     a = ap.parse_args()
 
     corpus = CORPUS
@@ -132,6 +152,14 @@ def main():
             mark = "->" if rank == 0 else "  "
             print("  %s %.3f  %s" % (mark, cosine(v, pv[k]), short(corpus[k])))
         print("     margin over the runner-up: %.3f" % gap)
+        if a.rerank:
+            # the reranker reads the bare question: its prompt carries its own
+            # instruction, and it never sees the embedder's prefix
+            res, ntok = rerank(a.rerank, q, [corpus[k] for k in top])
+            print("     reranked (%d tokens):" % ntok)
+            for rank, (i, s) in enumerate(res):
+                moved = "" if top[i] == top[rank] else "  (was #%d)" % (i + 1)
+                print("  %s %.3f  %s%s" % ("=>" if rank == 0 else "  ", s, short(corpus[top[i]]), moved))
 
 
 if __name__ == "__main__":

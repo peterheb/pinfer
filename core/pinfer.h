@@ -276,6 +276,15 @@ float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all);
  * property of how the file was trained and core/serve.c reads that from the
  * file's embed.* params. */
 void   pn_embed(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out);
+/* Run n tokens on from c->pos, no logits: the prefix of something a later
+ * call will finish. Dies on a context overflow. */
+void   pn_prefill(pn_ctx *c, const int32_t *tokens, uint32_t n);
+/* Run n tokens on from c->pos and answer with the logits of `nrows` named
+ * lm_head rows at the last position, out[i] = logit(rows[i]). A reranker
+ * wants two of the 151669 - "yes" and "no" - and the lm_head is 155 MB of
+ * the file, so it dequantises those rows and no others. n must be >= 1. */
+void   pn_forward_rows(pn_ctx *c, const int32_t *tokens, uint32_t n,
+                       const int32_t *rows, uint32_t nrows, float *out);
 /* Same forward, reporting log p(target[t] | tokens[..t]) per position. */
 void   pn_forward_logprobs(pn_ctx *c, const int32_t *tokens, const int32_t *target,
                            uint32_t n, float *out);

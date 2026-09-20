@@ -9,7 +9,8 @@
  * `echo` for the prompt's own log-probs and `full_logits` for the whole
  * final-position logit vector. `steer` and `lora` name adapter files to apply
  * for the duration of one request. /v1/embeddings answers when the file is an
- * embedding model - it carries the embed.* params - and 400s when it is not.
+ * embedding model - it carries the embed.* params - and 400s when it is not;
+ * /v1/rerank likewise, for a file that carries rerank.yes.
  *
  * Serialised does not mean one at a time on the wire. There is one thread and
  * a poll() loop over the listen socket and up to MAX_CONN clients; a request
@@ -1125,6 +1126,209 @@ static void handle_embeddings(server *sv, int fd, char *body) {
     pn_json_free(&d);
 }
 
+/* -------------------------------------------------------------- rerank -- */
+
+/* Qwen3's judge layout: the query and one document go through the model as a
+ * single chat turn, and the answer is how much more likely `yes` is than `no`
+ * as the next token. The file carries the wrapper it was trained with -
+ * rerank.prefix is the system turn, rerank.suffix the assistant's opening -
+ * and the three fragments between them are written here, once:
+ *
+ *   prefix + "<Instruct>: " + instruction +
+ *            "\n<Query>: " + query + "\n<Document>: " + document + suffix
+ *
+ * That whole string is what gets encoded. Encoding the parts and joining the
+ * ids gives a different sequence, because the merges that span a seam are
+ * never made, and the scores then drift from the reference implementation. */
+
+/* One document's answer, before the sort. */
+typedef struct { int idx; double score; } rr_hit;
+
+/* Best first, and ties in the order the documents were given: two runs over
+ * the same input then produce the same list. */
+static int rr_cmp(const void *a, const void *b) {
+    const rr_hit *x = a, *y = b;
+    if (x->score != y->score) return x->score < y->score ? 1 : -1;
+    return x->idx - y->idx;
+}
+
+/* One built prompt to P(yes). Every document in a request shares a long head -
+ * the system turn, the instruction, the query - so only the part the context
+ * does not already hold is forwarded; `prev` is the previous document's ids
+ * and holds max_ctx + 1 of them. Returns the prompt's length in tokens and
+ * adds what was actually forwarded to *fed, or -1 with why in `err`: a
+ * document that does not fit is this request's 400, not a reason to take the
+ * server down, which is what pn_prefill does with one. */
+static int rerank_one(pn_model *m, pn_ctx *c, const char *text, int idx,
+                      const int32_t *rows, int32_t *prev, int *prev_n,
+                      int *fed, double *score, char *err, size_t errn) {
+    int cap = (int)c->max_ctx + 1;
+    int32_t *ids = pn_alloc((size_t)cap * sizeof(int32_t));
+    /* pn_tok_encode counts past max_out without writing there, so the length
+     * in the message below is the real one however long the document was */
+    int n = pn_tok_encode(m->tok, text, -1, ids, cap);
+    if (n < 1 || n > (int)c->max_ctx) {
+        snprintf(err, errn, "document %d is %d tokens, the context is %u", idx, n, c->max_ctx);
+        free(ids);
+        return -1;
+    }
+    /* At least one token has to be forwarded: pn_forward_rows reads the logits
+     * at the position it last ran. */
+    int k = 0;
+    while (k < *prev_n && k < n - 1 && k < (int)c->pos && ids[k] == prev[k]) k++;
+    if (!pn_ctx_rewind(c, (uint32_t)k)) { pn_ctx_reset(c); k = 0; }
+
+    float lg[2];
+    pn_forward_rows(c, ids + k, (uint32_t)(n - k), rows, 2, lg);
+    *fed += n - k;
+    /* log-softmax over the two logits, then exp: one logistic on their
+     * difference, in double because the gap runs to a dozen nats */
+    *score = 1.0 / (1.0 + exp((double)lg[0] - (double)lg[1]));
+    memcpy(prev, ids, (size_t)n * sizeof(int32_t));
+    *prev_n = n;
+    free(ids);
+    return n;
+}
+
+static void handle_rerank(server *sv, int fd, char *body) {
+    pn_model *m = sv->m;
+    pn_json_doc d;
+    if (pn_json_parse(&d, body, 0) < 0 || !pn_json_root(&d) || pn_json_root(&d)->kind != PNJ_OBJ) {
+        pn_json_free(&d);
+        send_error(fd, "400 Bad Request", NULL, "invalid JSON");
+        return;
+    }
+    pn_json_node *root = pn_json_root(&d);
+    char msg[256];
+
+    /* Which token means yes is the file's, and a model that was never trained
+     * to answer the judge prompt has no such token: the only honest answer is
+     * that this is the wrong file, not a probability off an arbitrary row. */
+    if (!pn_has_param(m, "rerank.yes")) {
+        snprintf(msg, sizeof msg, "not a reranker: %s carries no rerank.yes param",
+                 m->hdr.name);
+        pn_json_free(&d);
+        send_error(fd, "400 Bad Request", NULL, msg);
+        return;
+    }
+
+    const char *bad = NULL;
+    pn_json_node *qn = pn_json_get(&d, root, "query");
+    if (!qn || qn->kind != PNJ_STR || !*qn->v.str) bad = "query must be a non-empty string";
+
+    /* Jina and Cohere both take a bare string or a {text} object here, and
+     * clients send either. */
+    pn_json_node *dl = bad ? NULL : pn_json_get(&d, root, "documents");
+    int n_doc = 0;
+    if (!bad && (!dl || dl->kind != PNJ_ARR))
+        bad = "documents must be an array of strings or of objects with a text field";
+    for (int i = bad ? -1 : dl->first; i >= 0; i = d.nodes[i].next) {
+        pn_json_node *e = &d.nodes[i];
+        pn_json_node *t = e->kind == PNJ_OBJ ? pn_json_get(&d, e, "text") : e;
+        if (!t || t->kind != PNJ_STR) {
+            bad = "each document must be a string or an object with a string text";
+            break;
+        }
+        n_doc++;
+    }
+    if (!bad && !n_doc) bad = "documents must not be empty";
+
+    int top_n = n_doc;
+    pn_json_node *tn = bad ? NULL : pn_json_get(&d, root, "top_n");
+    if (tn) {
+        double want = tn->kind == PNJ_NUM ? tn->v.num : -1.0;
+        if (want < 1.0 || want > (double)n_doc || want != (double)(int)want) {
+            snprintf(msg, sizeof msg, "top_n must be a whole number in 1..%d", n_doc);
+            bad = msg;
+        } else top_n = (int)want;
+    }
+    pn_json_node *rd = bad ? NULL : pn_json_get(&d, root, "return_documents");
+    int want_docs = 0;
+    if (rd) {
+        if (rd->kind != PNJ_BOOL) bad = "return_documents must be true or false";
+        else want_docs = rd->v.bool_;
+    }
+    pn_json_node *ins = bad ? NULL : pn_json_get(&d, root, "instruction");
+    if (ins && ins->kind != PNJ_STR) bad = "instruction must be a string";
+    /* No quote in any of these: send_error writes the message into a JSON
+     * string without escaping it. */
+    if (bad) { pn_json_free(&d); send_error(fd, "400 Bad Request", NULL, bad); return; }
+
+    const char *meta = pn_model_meta(m, "rerank.instruction");
+    const char *instr = ins ? ins->v.str : meta ? meta : "";
+    const char *prefix = pn_model_meta(m, "rerank.prefix");
+    const char *suffix = pn_model_meta(m, "rerank.suffix");
+    int32_t rows[2] = { (int32_t)pn_param_u32(m, "rerank.no"),
+                        (int32_t)pn_param_u32(m, "rerank.yes") };
+
+    double t0 = pn_time_ms();
+    sbuf p = {0};
+    sb_puts(&p, prefix ? prefix : "");
+    sb_puts(&p, "<Instruct>: ");
+    sb_puts(&p, instr);
+    sb_puts(&p, "\n<Query>: ");
+    sb_puts(&p, qn->v.str);
+    sb_puts(&p, "\n<Document>: ");
+    size_t head = p.n;                 /* everything the documents share */
+
+    const char **docs = pn_alloc((size_t)n_doc * sizeof *docs);
+    rr_hit *hits = pn_alloc((size_t)n_doc * sizeof *hits);
+    int32_t *prev = pn_alloc(((size_t)sv->c->max_ctx + 1) * sizeof(int32_t));
+    int node = dl->first;
+    for (int i = 0; i < n_doc; i++, node = d.nodes[node].next) {
+        pn_json_node *e = &d.nodes[node];
+        docs[i] = e->kind == PNJ_OBJ ? pn_json_get(&d, e, "text")->v.str : e->v.str;
+    }
+
+    pn_ctx_reset(sv->c);
+    int prev_n = 0, fed = 0, total = 0, fail = 0;
+    for (int i = 0; i < n_doc; i++) {
+        p.n = head;
+        sb_puts(&p, docs[i]);
+        sb_puts(&p, suffix ? suffix : "");
+        int n = rerank_one(m, sv->c, p.p, i, rows, prev, &prev_n, &fed,
+                           &hits[i].score, msg, sizeof msg);
+        if (n < 0) { fail = 1; break; }
+        hits[i].idx = i;
+        total += n;
+    }
+    /* what the context holds is now the last pair, not the chat transcript */
+    cache_drop(sv);
+    sb_free(&p);
+    free(prev);
+
+    if (fail) {
+        free(hits); free(docs);
+        pn_json_free(&d);
+        send_error(fd, "400 Bad Request", NULL, msg);
+        return;
+    }
+
+    qsort(hits, (size_t)n_doc, sizeof *hits, rr_cmp);
+    sbuf out = {0};
+    sb_puts(&out, "{\"model\":\"");
+    sb_esc(&out, m->hdr.name, strlen(m->hdr.name));
+    sb_puts(&out, "\",\"results\":[");
+    for (int i = 0; i < top_n; i++) {
+        sb_printf(&out, "%s{\"index\":%d,\"relevance_score\":", i ? "," : "", hits[i].idx);
+        sb_num(&out, hits[i].score);
+        if (want_docs) {
+            const char *t = docs[hits[i].idx];
+            sb_puts(&out, ",\"document\":{\"text\":\"");
+            sb_esc(&out, t, strlen(t));
+            sb_puts(&out, "\"}");
+        }
+        sb_puts(&out, "}");
+    }
+    sb_printf(&out, "],\"usage\":{\"total_tokens\":%d}}", total);
+    send_body(fd, "200 OK", NULL, out.p, out.n);
+    fprintf(stderr, "pinfer: /v1/rerank %d document%s, %d tokens (%d fed, %d reused), %.1f ms\n",
+            n_doc, n_doc == 1 ? "" : "s", total, fed, total - fed, pn_time_ms() - t0);
+    sb_free(&out);
+    free(hits); free(docs);
+    pn_json_free(&d);
+}
+
 
 /* --------------------------------------------------------- connections -- */
 
@@ -1294,6 +1498,8 @@ static void route(server *sv, int fd, char *rq, size_t body_off) {
         handle_completion(sv, fd, rq + body_off, 0);
     else if (post && !strcmp(path, "/v1/embeddings"))
         handle_embeddings(sv, fd, rq + body_off);
+    else if (post && !strcmp(path, "/v1/rerank"))
+        handle_rerank(sv, fd, rq + body_off);
     else if (!strcmp(path, "/v1/models")) {
         char b[512];
         snprintf(b, sizeof b, "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\","

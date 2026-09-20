@@ -1016,6 +1016,41 @@ void pn_embed(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
                    m->rms_eps);
 }
 
+void pn_prefill(pn_ctx *c, const int32_t *tokens, uint32_t n) {
+    if (c->pos + n > c->max_ctx)
+        pn_die("context overflow: %u + %u > %u", c->pos, n, c->max_ctx);
+    uint32_t done = 0;
+    while (done < n) {
+        uint32_t T = n - done;
+        if (T > PN_CHUNK) T = PN_CHUNK;
+        forward_chunk(c, tokens + done, T, c->pos + done);
+        done += T;
+    }
+    c->pos += n;
+}
+
+void pn_forward_rows(pn_ctx *c, const int32_t *tokens, uint32_t n,
+                     const int32_t *rows, uint32_t nrows, float *out) {
+    pn_model *m = c->m;
+    if (n == 0) pn_die("forward_rows: no tokens");
+    pn_prefill(c, tokens, n);
+    uint32_t last = (n - 1) % PN_CHUNK;
+    pn_act_drop(c);
+    pn_rmsnorm_row(c->xn, c->x + (size_t)last * m->hidden,
+                   (const float *)m->final_norm.data, m->hidden, m->norm_groups,
+                   m->rms_eps);
+    /* one dequantised row at a time into the f32 slab the gemm's own f32
+     * path uses; the dot is in double, as the norm's sum is */
+    size_t rb = pn_row_bytes(m->lm_head.type, m->hidden);
+    for (uint32_t i = 0; i < nrows; i++) {
+        pn_k_dequant_row(c->wrow, (const char *)m->lm_head.data + (size_t)rows[i] * rb,
+                         m->lm_head.type, m->hidden);
+        double s = 0;
+        for (uint32_t k = 0; k < m->hidden; k++) s += (double)c->wrow[k] * c->xn[k];
+        out[i] = (float)s;
+    }
+}
+
 /* Perplexity support: the same forward pass, but the lm_head runs for every
  * column of the chunk and only the target token's log-probability survives,
  * so this never holds more than one chunk of logits. */

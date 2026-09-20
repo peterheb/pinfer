@@ -62,6 +62,7 @@ is and copy the one file across.
 ./pinfer ppl    models/minicpm5-1b.pnf text.txt  # perplexity
 ./pinfer info   models/minicpm5-1b.pnf           # header, params, tensors
 ./pinfer embed  models/qwen3-embedding-0.6b.pnf "a sentence"   # one unit vector
+./pinfer rerank models/qwen3-reranker-0.6b.pnf --query "q" "doc" "doc"  # P(relevant) each
 ```
 
 A file is named for the model and nothing else, because the quantization was
@@ -76,7 +77,8 @@ there and benches it — the loop everyone actually runs.
 
 **Examples.** A terminal chat, a one-file web page against the server, JSON
 extraction in stock Python, nearest sentences and which passage answers a
-question over `/v1/embeddings`, the board bench loop as a table: `examples/`.
+question over `/v1/embeddings` with a `/v1/rerank` second stage, the board
+bench loop as a table: `examples/`.
 
 ## What to expect
 
@@ -459,6 +461,26 @@ is prefill: the 20-passage corpus in `examples/rag.py`, 383 tokens, takes
 1.79 s on a Pi 5 (214 tok/s) and 0.30 s on the Ryzen. `npx llmprobe` scores
 the surface 4/4; run the server with `-n 32` for that, because its chat
 probes come first and an embedder never emits a stop token on its own.
+
+**Reranking.** `/v1/rerank` (the Jina/Cohere shape: `query`, `documents`,
+`top_n`, `return_documents`) answers on a file that carries `rerank.yes`.
+Qwen3-Reranker-0.6B is the same body as the embedder with its lm_head kept
+and a fixed judge prompt — system turn, then `<Instruct>`, `<Query>`,
+`<Document>` in one user turn — and the score is P(`yes`) against P(`no`)
+from the two logits at the last position, so `pn_forward_rows` dequantises
+those two rows of the 151669 and no others. The prompt is the model card's,
+not the config's, so the converter recognises the family by name and writes
+the wrapper into the file's metadata; the engine reads it there. Every
+document in a request shares the head — system turn, instruction, query —
+and the context is rewound to the common token prefix rather than reset:
+the eight documents of `tests/rerankcheck.py` are 801 tokens and 297 are
+forwarded. Against the checkpoint in fp32 the q8_0 scores differ by at most
+0.0006 and the order is the same; on a Pi 5 those eight documents take
+1.24 s, on the Ryzen 0.23 s. `examples/rag.py --rerank` runs it as the
+second stage after the embedder's top five, which is where a reranker
+belongs: the embedder recalls at one pass over the corpus, the reranker reads
+each pair and decides, and in the demo it pulls the refund answer from
+0.53 against 0.44 by cosine to 0.82 against 0.25.
 
 **Environment.** `PINFER_MODEL` names the file when none is given.
 `PINFER_OPTS` holds command-line words that go ahead of the real ones, so a
@@ -943,6 +965,34 @@ has **tied embeddings already at `q8_0`**, so all of that cost is in the
 is the whole case for a bf16 → K-quant quantiser: 4.5 bits with a real scale
 search would be *smaller than `q4_1` and better*, which dissolves the table
 above instead of trading against it.
+
+### An embedding model is quantized differently, because its output is the vector
+
+For a language model the question is perplexity; for an embedding model the
+vector *is* the output and a quantization error lands in it directly. So the
+measurement is paired the same way but on the vectors: `tests/stsbcheck.py`
+embeds STS-B's 1379 test pairs (2552 sentences) with each file and with the
+fp32 checkpoint, and reports Spearman against the human score, the mean
+change in a pair's cosine against fp32, and the share of pair-orderings the
+fp32 model separates clearly (cosine gap over 0.02) that come out the other
+way — the number a retrieval user feels. Qwen3-Embedding-0.6B, four builds
+from the same bf16:
+
+| build | file | Spearman (fp32 0.8459) | mean \|Δcos\| vs fp32 | clear orderings flipped | Pi 5, 383 tokens |
+|---|---|---|---|---|---|
+| **q8_0** | 636.8 MB | 0.8468 | 0.0023 | **0.00%** | 1.77 s, 216 tok/s |
+| q6_k | 492.5 MB | 0.8464 | 0.0061 | 0.02% | 2.00 s, 191 tok/s |
+| q4_k | 409.3 MB | 0.8530 | 0.0150 | 1.04% | 2.05 s, 187 tok/s |
+| q4_1 | 444.1 MB | 0.8368 | 0.0322 | 2.34% | 1.61 s, 238 tok/s |
+
+Spearman alone would have picked q4_k — its +0.007 is inside the statistic's
+own noise on 1379 pairs, and the paired columns say what actually happened:
+q4_k moves one clear ordering in a hundred and q4_1 one in forty, while q6_k
+moves one in five thousand. And the bytes buy no speed: embedding is prefill,
+which is compute bound, so the K-quants' dequantisation makes them *slower*
+on the Pi than q8_0 and q4_1's fused kernel is 10% faster. q8_0 ships; q6_k
+is the one to take if 144 MB matters on a 4 GB board running a chat model
+beside it; below that the file is trading ranking quality for RAM alone.
 
 ### A quantiser of our own, and what it changes
 
@@ -1495,12 +1545,16 @@ inside text — plus fuzz. **0 mismatches over ~20k strings per flavour**, four
 flavours; the Qwen2/Qwen3 flavour that Qwen3-Embedding brought, 842 strings
 and the same fuzz, 0.
 
-**The embeddings.** `tests/embedcheck.py` runs the checkpoint in fp32 through
+**The embeddings.** `tests/stsbcheck.py` is the paired STS-B comparison in
+[the quantization decision](#an-embedding-model-is-quantized-differently-because-its-output-is-the-vector).
+`tests/embedcheck.py` runs the checkpoint in fp32 through
 `transformers` with the model card's own pooling and diffs every vector
 against `pinfer embed`, then the pairwise cosine matrix and each text's
 nearest neighbour, counting a neighbour only where the reference prefers it
 by a clear margin. Qwen3-Embedding-0.6B at q8_0: min cosine 0.9985, every
-clear neighbour the same.
+clear neighbour the same. `tests/rerankcheck.py` does the same for the
+reranker's P(yes) per pair and the order: max |diff| 0.0006, every clear
+pair in order.
 
 **The chat templates.** `pinfer-tools template-check` renders the same
 conversations through HuggingFace's Jinja and through `pinfer --dump-prompt
