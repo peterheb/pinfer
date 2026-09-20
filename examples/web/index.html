@@ -9,6 +9,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>p·infer</title>
+<!-- The page needs nothing but the server. What follows is optional: math
+     rendering, fetched from a CDN when there is a network and skipped when
+     there is not - a board with no uplink shows the model's $..$ as written.
+     Nothing else here loads from anywhere. -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
 <style>
 /* ---------------------------------------------------------------- BRAND -- */
 :root {
@@ -128,6 +135,7 @@ a { color: var(--accent); }
 .body table { border-collapse: collapse; margin: 0 0 .9em; font-size: .92em; }
 .body th, .body td { border: 1px solid var(--line); padding: .3em .6em; text-align: left; }
 .body th { background: var(--bg-2); }
+.body .katex-display { overflow-x: auto; overflow-y: hidden; margin: .5em 0 .9em; }
 .cursor::after { content: ""; display: inline-block; width: .55em; height: 1em; vertical-align: -.15em;
   background: var(--fg); border-radius: 2px; margin-left: 2px; animation: blink 1s steps(2) infinite; }
 @keyframes blink { to { visibility: hidden; } }
@@ -433,6 +441,7 @@ function paint(d, m, live) {
     : m.meta && m.meta.think ? `Thought for ${m.meta.think} tokens` : "Reasoning";
   th.querySelector(".t").textContent = m.reasoning || "";
   body.innerHTML = md(m.content.replace(/^\s+/, ""));
+  if (!live) math(body);            // once the reply is whole: a half-open $ would flicker
   body.classList.toggle("cursor", !!live);
   if (m.meta && m.meta.err) { meta.className = "meta err"; meta.textContent = m.meta.err; }
   else if (m.meta) {
@@ -442,6 +451,21 @@ function paint(d, m, live) {
       m.meta.prompt != null ? "prompt " + m.meta.prompt : null].filter(Boolean).join(" · ");
   } else meta.textContent = "";
 }
+// KaTeX, if the CDN answered; otherwise the text stays as the model wrote it
+function math(el) {
+  if (!window.renderMathInElement) return;
+  renderMathInElement(el, {
+    throwOnError: false,
+    errorColor: getComputedStyle(document.documentElement).getPropertyValue("--fg-2").trim(),
+    // KaTeX has no @{..} column glue, and models write it; {r@{\\quad}l} -> {rl}
+    preProcess: t => t.replace(/(\\begin\{array\}\{)([^}]*(?:@\{[^}]*\}[^}]*)+)\}/g,
+                               (_, a, cols) => a + cols.replace(/@\{[^}]*\}/g, "") + "}"),
+    delimiters: [
+    { left: "$$", right: "$$", display: true }, { left: "\\[", right: "\\]", display: true },
+    { left: "\\(", right: "\\)", display: false }, { left: "$", right: "$", display: false }] });
+}
+// the deferred scripts land after the history has been drawn
+addEventListener("load", () => { for (const b of document.querySelectorAll(".msg.assistant .body")) math(b); });
 function open(c) {
   cur = c;
   const t = $("thread"); t.innerHTML = "";
