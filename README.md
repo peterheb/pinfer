@@ -131,8 +131,8 @@ one file each: the publisher's own quantized GGUF repacked where there is one
 | LFM2.5-1.2B-Instruct, official QAD-Q4_0 at `--type q4_0` ‡ | 727 MB | 723.4 MB | 114.9 tok/s | 17.1 tok/s |
 | LFM2.5-2.6B, official QAD-Q4_0 at `--type q4_0` ‡ | 1654 MB | 1642.7 MB | 50.8 tok/s | 7.6 tok/s |
 | Qwen3.5-0.8B, **`q6_k`** from bf16 § | 627 MB | 620.4 MB (+37.8 state) | 160.5 tok/s | 17.5 tok/s |
-| Qwen3.5-2B, q4_1 from bf16 | 1411 MB | 1403.9 MB (+37.8 state) | 68.7 tok/s | 7.9 tok/s |
-| Qwen3.5-4B, q4_1 from bf16, `-c 2048` | 2929 MB | 2922.5 MB (+100.6 state) | 27.0 tok/s | 3.8 tok/s |
+| Qwen3.5-2B, **`q6_k`** from bf16 § ¶ | 1555 MB | 1548.8 MB (+37.8 state) | 71.8 tok/s | 8.0 tok/s |
+| Qwen3.5-4B, **`q4_k`** from bf16 § ¶, `-c 2048` | 2753 MB | 2746.0 MB (+100.6 state) | 30.8 tok/s | 4.4 tok/s |
 
 § **the rows marked § are K-quant builds from bf16** (see [a quantiser of our
 own](#a-quantiser-of-our-own-and-what-it-changes)), promoted on 2026-09-17 and
@@ -146,11 +146,18 @@ ten are smaller than the file they replaced; Qwen3.5-0.8B and Spark-X2.5-1.7B
 are 6% and 18% larger, each for a fifth of the quality cost, and K2-Horizon-3.7B
 is 4% larger for 9% of it. The table of what every one measured is in
 [what each model is quantized to](#what-each-model-is-quantized-to-and-why).
-¶ **the four rows marked ¶ were measured on the 8 GB board** (`pi5-8gb`,
+Qwen3.5-2B and 4B joined the § rows on 2026-09-22 and were benched that day
+on the same protocol: the 2B's `q6_k` is 10% more bytes than the `q4_1` it
+replaced and still 4% faster to prefill, the 4B's `q4_k` 6% fewer and 14–16%
+faster at both.
+¶ **the six rows marked ¶ were measured on the 8 GB board** (`pi5-8gb`,
 metal case, same EEPROM, `tests/membw` within 0.3% of this one at every
 thread count), because a 2–3.3 GB file on a 4 GB board is the page-cache
 regime described below the table and its prefill cannot be read there.
-K2-Horizon-3.7B has not been tried on a 4 GB board at all.
+K2-Horizon-3.7B has not been tried on a 4 GB board at all. Qwen3.5-2B is
+here for a different reason: on 2026-09-22 the 4 GB board reached 84.5 °C
+and throttled within five runs, its decode falling 7.5 → 6.2 tok/s, while the
+8 GB board held under 60 °C and under 1.5% spread.
 ‡ **the four ‡ rows are `--type q4_0` since 2026-09-17**, the publisher's 18
 bytes per block instead of the 20 a `q4_1` repack spent, and were re-benched
 that day with the same protocol as the § rows. The change cannot move the
@@ -217,11 +224,13 @@ of matrices small enough that a 1.3 MB stream reads 11 GB/s where the 270 MB
 lm_head reads 12.7. The measurement, and the ablation that separates the state
 reads from the state writes, are in `backend/neon-dp/CLIMB.md`.
 
-**Over 2 GB the board is the page cache, not the kernel.** Qwen3.5-4B is
-2.87 GiB resident at `-c 2048` with no swap, and the whole file has to stay
-cached for decode to hold 3.8 tok/s against a 4.5 tok/s byte ceiling; its tied
-embedding is 675 MB of q8_0, 23% of every token's bytes, which is the lever if
-it ever needs to be smaller. The other `-c 2048` rows are the same story one
+**Over 2 GB the board is the page cache, not the kernel.** Qwen3.5-4B's
+`q4_1` was 2.87 GiB resident at `-c 2048` with no swap, and the whole file had
+to stay cached for decode to hold 3.8 tok/s against a 4.5 tok/s byte ceiling;
+its tied embedding was 675 MB of q8_0, 23% of every token's bytes, which was
+the lever. The `q4_k` that replaced it pulled that lever: the embedding and head
+are 521 MB of `q6_k`, the file is 177 MB smaller, and the same model is 2.33%
+from its `q8_0` where the `q4_1` was 4.85%. The other `-c 2048` rows are the same story one
 step back from the edge, and it shows in the spread: the five runs behind
 Spark-X2.5-4B's median ran 0.5–4.1 tok/s, Granite 4.2-3b's 1.9–5.0 and
 Llama-3.2-3B's 2.5–5.3, because a 2.2–2.8 GB file does not reliably survive
@@ -912,11 +921,13 @@ same text, against a `q8_0` or `f32` build of the *same* checkpoint
 
 | model | what `q4_1` from bf16 costs | t |
 |---|---|---|
+| Qwen3.5-4B | +4.85% | 5.51 |
 | SmolLM3-3B | +5.60% | 4.59 |
 | Spark-X2.5-1.7B | +5.73% | 2.72 |
 | Qwen3.5-0.8B | +6.52% | 5.39 |
 | Qwen3.5-9B | +6.20% | 6.23 |
 | Granite 4.2-8b | +6.59% | 3.29 |
+| Qwen3.5-2B | +6.85% | 6.64 |
 | Llama-3.2-1B | +10.63% | 8.84 |
 | K2-Horizon-0.9B | +12.34% | 6.78 |
 | SmolLM2-360M | +13.44% | 8.79 |
@@ -1121,6 +1132,8 @@ measured, the smaller taken wherever it costs under about 3%:
 |---|---|---|---|---|---|
 | Granite 4.0-350m | `q8_0` 377.0 MB, +0.15% | **`q6_k`+im 291.6 MB** | −0.08% | −0.17 | `q4_k`+im 244.3, +3.91% (+2.82% rebuilt, below) |
 | Qwen3.5-0.8B | `q4_1` 591.3, +6.52% | **`q6_k` 626.8** | +0.31% | 0.93 | `q4_k` 522.1, +3.39% |
+| Qwen3.5-2B | `q4_1` 1410.6, +6.85% | **`q6_k` 1555.3** | +0.80% | 2.72 | `q4_k` 1281.2, +4.61%; no qwen35 imatrix |
+| Qwen3.5-4B | `q4_1` 2929.3, +4.85% | **`q4_k` 2752.6** | +2.33% | 3.06 | `q6_k` 3471.7, −0.01% — too big to stay cached on a 4 GB board; no qwen35 imatrix |
 | Granite 4.0-1b | promoted 1277.9, +4.49% | **`q4_k`+im 1071.1** | +2.11% | 2.09 | `q6_k`+im 1341.5, +0.78% |
 | Llama-3.2-1B | promoted 1017.2, +3.76% | **`q4_k`+im 841.5** | +2.29% | 3.32 | `q6_k`+im 1018.8, +0.48% |
 | SmolLM2-1.7B | promoted 1335.4, +4.11% | **`q4_k`+im 1119.9** | +2.42% | 2.63 | `q6_k`+im 1405.4, +1.83% |
@@ -1158,7 +1171,11 @@ Under 1B, `q6_k` is lossless and still small, so
 that is the rung there; SmolLM2-135M and 360M cannot take a K type at all
 (their columns are not a multiple of 256) and stay `q8_0`. Qwen3.5 gets no
 importance matrix yet because the reference that collects it is the llama
-one. Spark got its own that evening, through `ref_spark` (which also fixed a
+one. Without one, the four Qwen3.5 sizes put their scale-search `q4_k`
+at +3.39%, +4.61%, +2.33% and +3.17% from 0.8B to 9B, so the 0.8B and 2B
+take `q6_k`, the 4B's `q4_k` is under the line, and the 9B takes `q4_k` over
+it because 7.4 GB of `q6_k` leaves an 8 GB board no room.
+Spark got its own that evening, through `ref_spark` (which also fixed a
 bug that had stopped the spark reference reading any checkpoint), and it
 answered the open question the wrong way round: **the imatrix makes Spark's
 `q4_k` worse**, +12.06% → +16.45% against q8_0 (t 2.45 between the two

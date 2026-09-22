@@ -1119,20 +1119,19 @@
       },
       "build": {
         "file": "qwen3.5-2b.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q6_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0",
-        "size_bytes": 1410565824,
-        "size_mb": 1410.6,
+        "recipe": "convert --type q6_k --lmhead q6_k",
+        "size_bytes": 1555277568,
+        "size_mb": 1555.3,
         "bytes_by_type": {
           "f32": 6913280,
-          "q4_1": 857210880,
-          "q8_0": 540344320
+          "q6_k": 1542266880
         },
         "imatrix": null,
-        "payload_sha256": "dbb72b6f439be787e9d8bf3b16c4c0a59a2815d3f6c95a0be7ddaf65c3311ea0",
-        "converter": "pinfer-tools 0.2.0 5cfa283",
-        "converted": "2026-09-15",
+        "payload_sha256": "e14c5d7e3066f2c2cbe7eaa3248ef84ef98e84021222c4dc6fe11b5d447aab71",
+        "converter": "pinfer-tools 0.2.0 db211b3",
+        "converted": "2026-09-22",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1143,18 +1142,18 @@
         "kv_kb_per_token": 12.0
       },
       "pi5": {
-        "read_mb_per_token": 1403.9,
-        "prefill_tok_s": 68.7,
-        "decode_tok_s": 7.9,
+        "read_mb_per_token": 1548.8,
+        "prefill_tok_s": 71.8,
+        "decode_tok_s": 8.0,
         "context": 4096,
-        "measured": "2026-09-15"
+        "measured": "2026-09-22 on pi5-8gb"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
-        "ppl_vs_f32_pct": null
+        "ppl_vs_f32_pct": 0.8
       },
-      "notes": "37.8 MB/token of fp32 recurrent state on top of the weight bytes."
+      "notes": "Ships as --type q6_k from bf16 (2026-09-22): 1555.3 MB, +0.80% vs q8_0 (t 2.72), 10% larger than the q4_1 (1410.6, +6.85%, t 6.64) it replaces and -5.66% against it (t -5.65). The scale-search q4_k is 1281.2 MB at +4.61% (t 5.72), over the ~3% line; no importance matrix, the qwen35 arch has no numpy reference. Benched on pi5-8gb because syl-demo was thermally throttling that day (84.5 C, get_throttled 0xe0008); five --no-warm runs after a cold read, spread under 1.5%, faster than the q4_1 row (68.7 / 7.9) despite 10% more bytes. 37.8 MB/token of fp32 recurrent state on top of the weight bytes. The old q4_1 file, the avx2 CLIMB.md yardstick, is kept at models/experiments/qwen3.5-2b-q4_1.pnf."
     },
     {
       "id": "qwen3.5-4b",
@@ -1183,20 +1182,20 @@
       },
       "build": {
         "file": "qwen3.5-4b.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0",
-        "size_bytes": 2929339776,
-        "size_mb": 2929.3,
+        "recipe": "convert --type q4_k --lmhead q6_k",
+        "size_bytes": 2752607680,
+        "size_mb": 2752.6,
         "bytes_by_type": {
           "f32": 19574784,
-          "q4_1": 2228224000,
-          "q8_0": 675430400
+          "q4_k": 1568931840,
+          "q6_k": 1157990400
         },
         "imatrix": null,
-        "payload_sha256": "079abc678376e6a431b4a771fd6bd7513a0592ca6165b5b461ab6dce137e3abf",
-        "converter": "pinfer-tools 0.2.0 5cfa283",
-        "converted": "2026-09-15",
+        "payload_sha256": "5c4dae04680d4a0550044a4bf17d19541a4f8da3c6cd901223eee746756c5879",
+        "converter": "pinfer-tools 0.2.0 db211b3",
+        "converted": "2026-09-22",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1207,18 +1206,18 @@
         "kv_kb_per_token": 32.0
       },
       "pi5": {
-        "read_mb_per_token": 2922.5,
-        "prefill_tok_s": 27.0,
-        "decode_tok_s": 3.8,
+        "read_mb_per_token": 2746.0,
+        "prefill_tok_s": 30.8,
+        "decode_tok_s": 4.4,
         "context": 2048,
-        "measured": "2026-09-15"
+        "measured": "2026-09-22 on pi5-8gb"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
-        "ppl_vs_f32_pct": null
+        "ppl_vs_f32_pct": 2.33
       },
-      "notes": "100.6 MB/token of fp32 recurrent state on top of the weight bytes. -c 2048; 2.87 GiB resident on a 4 GB board, so decode holds only while the file stays cached."
+      "notes": "Ships as --type q4_k from bf16 (2026-09-22), scale search only: 2752.6 MB, +2.33% vs q8_0 (t 3.06), -2.40% vs the q4_1 (2929.3, +4.85%, t 5.51) it replaces at 6% fewer bytes. q6_k is 3471.7 MB and lossless (-0.01%) but was not taken: 3.5 GB of file does not stay cached on a 4 GB board. The tied embedding, which is also the head decode reads every token, is 521 MB of q6_k where it was 675 MB of q8_0. Benched on pi5-8gb, -c 2048, five --no-warm runs after a cold read, spread under 2%, peak RSS 2.95 GB; syl-demo was thermally throttling that day. 100.6 MB/token of fp32 recurrent state on top of the weight bytes."
     },
     {
       "id": "qwen3.5-9b",
