@@ -353,6 +353,14 @@ check-json: tests/jsoncheck
 	done; \
 	./tests/jsoncheck $$have
 
+# The whole shelf, not the sample: every models/*.pnf through smoke and a
+# perplexity read. TEXT is any page of English; the README's own excerpt is
+# what the quality tables use. Slow (a 9B reasons for minutes on the trick
+# question), so it is not part of `check`.
+sweep: pinfer
+	@[ -n "$(TEXT)" ] || { echo "usage: make sweep TEXT=path/to/page.txt"; exit 2; }
+	@PYTHON="$(PYTHON)" HFDIR="$(firstword $(HFDIRS))" tests/sweep.sh "$(TEXT)" "$(MODELS)"
+
 check-native: check tests/membw
 	@echo "run ./tests/membw <model.pnf> and ./pinfer bench <model.pnf> on the board"
 

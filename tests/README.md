@@ -54,6 +54,15 @@ honest.
 
     tools/pinfer-tools template-check models/minicpm5-1b.pnf DIR --think
 
+**`tests/sweep.sh`** — the whole shelf rather than the sample: every
+`models/*.pnf` through `smoke.py` and a perplexity read over one page of
+English (`make sweep TEXT=page.txt`). A file decoding through the wrong matrix
+reads in the hundreds of thousands and still stops on its own turn, which is
+how the Qwen3.5-9B that shipped without its head on 2026-09-15 passed every
+bench for a week: nothing had scored its tokens. Anything over 100 on a page
+of prose is flagged as broken, not as a quantization cost. Slow, and not part
+of `make check`.
+
 `make check-python` runs all three over every model in `CHECK_MODELS` that has
 a checkpoint on the machine: MiniCPM5-1B and 2B, Spark-X2.5-1.7B,
 SmolLM2-360M, LFM2.5-350M and 2.6B, Qwen3.5-0.8B, granite-4.0-1b,

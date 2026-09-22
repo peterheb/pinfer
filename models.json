@@ -265,9 +265,9 @@
       },
       "quality": {
         "reference_max_logit_diff": null,
-        "ppl_vs_f32_pct": null
+        "ppl_vs_f32_pct": 6.59
       },
-      "notes": "Does not fit a 4 GB Pi 5 (5.68 GB). Desktop only; no board numbers."
+      "notes": "Does not fit a 4 GB Pi 5 (5.68 GB); pi5-8gb only. Measured 2026-09-22 in the whole-shelf sweep: q4_1 from bf16 costs +6.59% of perplexity against a q8_0 build of the same checkpoint (t 3.29; 16.35 vs 15.34 on the README text). A rebuild with the 2026-09-22 converter is digest-identical to this file. It reads higher than its 3B sibling (12.60) on that page of prose - the model, not the build. No K-quant ladder yet; the 8 GB board is the only one it fits."
     },
     {
       "id": "k2-horizon-0.9b",
@@ -1247,19 +1247,19 @@
       },
       "build": {
         "file": "qwen3.5-9b.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0",
-        "size_bytes": 6072043200,
-        "size_mb": 6072.0,
+        "recipe": "convert --type q4_k --lmhead q6_k",
+        "size_bytes": 5754013376,
+        "size_mb": 5754.0,
         "bytes_by_type": {
           "f32": 29411328,
-          "q4_1": 4955832320,
-          "q8_0": 1080688640
+          "q4_k": 3535405056,
+          "q6_k": 2183086080
         },
         "imatrix": null,
-        "payload_sha256": "f0c6dc6363e5835ff54f5eb9686dda463153d2a3749d339972f2186a3ec5fd3b",
-        "converter": "pinfer-tools 0.2.0 6398cc8",
+        "payload_sha256": "b00c5cfa5f63cb9079b8bc85bd04726b6615c8b7c4b39a9e3827f63f0e97e2e3",
+        "converter": "pinfer-tools 0.2.0 d1c92a0",
         "converted": "2026-09-22",
         "pinfer_min": "0.2.0"
       },
@@ -1272,18 +1272,18 @@
       },
       "pi5": null,
       "pi5_8gb": {
-        "read_mb_per_token": 5429.1,
-        "prefill_tok_s": 18.0,
-        "decode_tok_s": 2.3,
+        "read_mb_per_token": 5174.9,
+        "prefill_tok_s": 17.0,
+        "decode_tok_s": 2.4,
         "context": 2048,
-        "peak_rss_kb": 5591088,
+        "peak_rss_kb": 5342592,
         "measured": "2026-09-22"
       },
       "quality": {
         "reference_max_logit_diff": null,
-        "ppl_vs_f32_pct": null
+        "ppl_vs_f32_pct": 3.17
       },
-      "notes": "Does not fit a 4 GB Pi 5 (6.07 GB); pi5-8gb only. REBUILT 2026-09-22: the file shipped on 2026-09-15 had no lm_head - the converter read tie_word_embeddings from text_config, where this config does not write it, and defaulted to tied, so the engine decoded through the input embedding (cosine 0.016 to the real head). Perplexity on the README text 727,604 against 7.88 for this build. Same recipe as before; the file grew by the 636 MB q4_1 embedding the old one had been using as its head, and read/token is unchanged because the q8_0 head is the same width as the q8_0 embedding it replaces. 100.6 MB/token of fp32 recurrent state on top. No K-quant ladder yet: q4_1 from bf16, cost unmeasured."
+      "notes": "Does not fit a 4 GB Pi 5; pi5-8gb only. REBUILT AND RE-QUANTIZED 2026-09-22. The file shipped on 2026-09-15 had no lm_head: the converter read tie_word_embeddings from text_config, where this config does not write it, and defaulted to tied, so the engine decoded through the input embedding (cosine 0.016 to the real head) - perplexity 727,604 on the README text against 7.88 rebuilt on the same q4_1 recipe. Then the K ladder, scale search only (no qwen35 imatrix): ships as --type q4_k, 5754.0 MB, +3.17% vs q8_0 (t 4.20), -2.86% vs the corrected q4_1 (t -3.09) at 5% fewer bytes; q6_k 7374.4 MB is +0.25% (t 0.96, lossless) and was not taken on an 8 GB board. Plain q4_1 costs this model +6.20% (t 6.23). The untied embedding rides at q4_k (read one row per token); the q6_k head is what decode reads. 100.6 MB/token of fp32 recurrent state on top."
     },
     {
       "id": "qwen3.5-9b-mimo26",

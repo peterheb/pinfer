@@ -182,7 +182,7 @@ protocol the § rows use:
 | model | file | read/token | prefill | decode | peak RSS |
 |---|---|---|---|---|---|
 | Granite 4.2-8b, q4_1 from bf16 | 5678 MB | 5418.8 MB | 16.2 tok/s (12.0 cold) | **2.3 tok/s** | 5.94 GB |
-| Qwen3.5-9B, q4_1 from bf16, rebuilt 2026-09-22 | 6072 MB | 5429.1 MB | 18.0 tok/s | **2.3 tok/s** | 5.59 GB |
+| Qwen3.5-9B, `q4_k` from bf16, rebuilt 2026-09-22 | 5754 MB | 5174.9 MB | 17.0 tok/s | **2.4 tok/s** | 5.34 GB |
 | MiMo-V2.6-Distill-Qwen-9B, `q4_k` from bf16, 2026-09-22 | 5754 MB | 5175.0 MB | 17.0 tok/s | **2.4 tok/s** | 5.34 GB |
 
 Nothing surprising happens at this size, which is the result. `tests/membw`
@@ -638,12 +638,20 @@ its build planned no head and the engine refused the file at load — the loud
 failure that found the silent one. The planner now asks the checkpoint
 whether it carries `lm_head.weight` rather than asking the flags, an untied
 embedding takes the body's type (it is read one row per token, never as a
-matrix), both 9B files are in `CHECK_MODELS`, and the rebuilt Qwen3.5-9B is
-6072 MB with its head at `q8_0` where the old file had none. That head is read
-every token, so its 8 GB row moved: 5429.1 MB per token, 18.0 tok/s prefill, 2.3 tok/s decode and 5.59 GB peak
-RSS, three pre-warmed runs on 2026-09-22 — the same bytes as before, because
-the `q8_0` head is the width of the `q8_0` embedding the old file had been
-reading in its place. What changed is only what the tokens say.
+matrix), both 9B files are in `CHECK_MODELS`, and every file on the shelf
+went through `tests/sweep.sh` the same day: smoke and a perplexity read, and
+nothing else was broken. Rebuilt on the old recipe the 9B was 6072 MB with
+its head at `q8_0` where the old file had none, and read the same 5429 MB per
+token — the head is the width of the embedding it had been reading in its
+place — at 18.0 / 2.3 tok/s on the 8 GB board; what changed was only what
+the tokens said. It then went through the K ladder like the rest of the
+fleet, below, and ships as `q4_k`: 5754 MB, +3.17% against its own `q8_0`
+(t 4.20) and −2.86% against the `q4_1` it replaces (t −3.09) at 5% fewer
+bytes, with `q6_k` at 7374 MB lossless (+0.25%, t 0.96) and not taken — on an
+8 GB board 7.4 GB of file is the difference between room and none. Its
+plain `q4_1` cost, +6.20%, is the 0.8B's +6.52% again at ten times the size.
+On the 8 GB board it now reads 5175 MB per token at 17.0 / 2.4 tok/s, the same
+bytes and the same speed as the MiMo file, which is the same shape.
 
 **Granite 4** (IBM, Apache-2.0) needed no new arithmetic. `GraniteForCausalLM`
 is the llama block exactly, plus four scalars applied at runtime: a multiplier
@@ -907,6 +915,8 @@ same text, against a `q8_0` or `f32` build of the *same* checkpoint
 | SmolLM3-3B | +5.60% | 4.59 |
 | Spark-X2.5-1.7B | +5.73% | 2.72 |
 | Qwen3.5-0.8B | +6.52% | 5.39 |
+| Qwen3.5-9B | +6.20% | 6.23 |
+| Granite 4.2-8b | +6.59% | 3.29 |
 | Llama-3.2-1B | +10.63% | 8.84 |
 | K2-Horizon-0.9B | +12.34% | 6.78 |
 | SmolLM2-360M | +13.44% | 8.79 |
@@ -1119,6 +1129,7 @@ measured, the smaller taken wherever it costs under about 3%:
 | Llama-3.2-3B | promoted 2532.6, +1.45% | **`q4_k`+im 2118.6** | +0.29% | 0.53 | `q6_k` 2640.9, −0.39%; scale search only, same bytes: +0.99% |
 | Granite 4.2-3b | promoted 2792.8 | **`q4_k` 2357.7** | −7.11% vs its plain `q4_1` | −4.06 | `q6_k` 3005.2: +0.55% *against* the `q4_k`, t 0.55; `q4_k`+im, same bytes: +0.67%, t 0.67 |
 | K2-Horizon-3.7B | `q4_1` 3168.3 | **`q4_k`+im 3285.3** | −12.89% vs its plain `q4_1` | −9.58 | `q6_k` 4156.2: +0.24% *against* it, t 0.41 — 8 GB board only |
+| Qwen3.5-9B | `q4_1` 6072.0, +6.20% (rebuilt with its head) | **`q4_k` 5754.0** | +3.17% | 4.20 | `q6_k` 7374.4, +0.25% — 8 GB board only; no qwen35 imatrix |
 | MiMo-V2.6-Distill-Qwen-9B | new, 2026-09-22 | **`q4_k` 5754.0** | +1.96% | 1.88 | `q6_k` 7374.4, −0.05% — 8 GB board only; no qwen35 imatrix |
 
 "+im" is the importance matrix, and it reached every llama-arch model up to
