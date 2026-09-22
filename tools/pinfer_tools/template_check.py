@@ -52,6 +52,29 @@ THINK_REPLY = "<think>\nThe user said hello. Keep it short.\n</think>\n\nHello!"
 # as an empty block.
 K2_THINK_CLOSE = "</ifm|think>"
 
+# MiMo's Jinja does the same with a `reasoning_content` field and, unlike
+# Qwen3.5's, never looks inside content for the markers: a content that still
+# carries "<think>..</think>" would be wrapped in a second, empty block. So
+# the split is made here, at the markers, and nothing is trimmed - the Jinja
+# writes the field between bare markers and pinfer replays the bytes the
+# model wrote between them.
+MIMO_SIGNATURE = "<think>' ~ reasoning ~ '</think>'"
+
+
+def split_reasoning(msgs):
+    """Assistant `content` split into (reasoning_content, content) at the
+    <think> markers, both verbatim; a turn without them gets no field."""
+    out = []
+    for m in msgs:
+        c = m.get("content") or ""
+        if m.get("role") != "assistant" or "</think>" not in c:
+            out.append(m)
+            continue
+        head, _, rest = c.rpartition("</think>")
+        _, _, reasoning = head.partition("<think>")
+        out.append(dict(m, reasoning_content=reasoning, content=rest))
+    return out
+
 
 def split_think(msgs, close):
     """Assistant `content` split into (think, content) at `close`."""
@@ -173,6 +196,8 @@ class Reference:
         # the one template here that takes reasoning as its own field
         if self.reads("message.think"):
             msgs = split_think(msgs, K2_THINK_CLOSE)
+        if self.reads(MIMO_SIGNATURE):
+            msgs = split_reasoning(msgs)
         if self.reads("enable_thinking"):
             kw["enable_thinking"] = bool(think)
         if effort is not None and self.reads("reasoning_effort"):

@@ -56,6 +56,21 @@ KIND_ATTN, KIND_LINEAR = 0, 3
 
 PRETOK_QWEN35 = 4     # tokdata.h PN_PRETOK_QWEN35
 CHAT_QWEN35 = 5       # tokdata.h PN_CHAT_QWEN35
+CHAT_MIMO = 13        # tokdata.h PN_CHAT_MIMO
+
+# MiMo-V2.6-Distill-Qwen-9B is Xiaomi's SFT of the 9B and ships with a Jinja
+# of Xiaomi's own. The one line of it no Qwen template has: an assistant turn
+# is a reasoning field between bare markers, nothing trimmed, no newlines.
+# template_check.py keys on the same line to hand the Jinja that field.
+MIMO_SIGNATURE = "<think>' ~ reasoning ~ '</think>'"
+
+
+def chat_id(template, name=""):
+    """Which of the two ChatML variants this checkpoint's Jinja is. A GGUF
+    carries no Jinja, so there the name has to say."""
+    if (template and MIMO_SIGNATURE in template) or "mimo" in (name or "").lower():
+        return CHAT_MIMO
+    return CHAT_QWEN35
 
 # No BOS: `add_bos_token` is false and the post-processor prepends nothing.
 # The two stop tokens disagree in the checkpoint - text_config says
@@ -300,11 +315,23 @@ def _params(g, vocab, max_seq):
 
 # ------------------------------------------------------------ safetensors --
 
-def plan_hf(cfg, vocab):
+def plan_hf(cfg, vocab, has_lm_head=None):
+    """`has_lm_head` is whether the checkpoint carries an lm_head.weight, which
+    is the fact the tie flags describe and the only reliable statement of it:
+    the 9B writes `tie_word_embeddings: false` at the top of its config and
+    nothing in text_config, where the flag was being read with a default of
+    tied, so the file went out decoding through its input embedding - a
+    matrix unrelated to its head (cosine 0.016 between the two). None keeps
+    the flag's word, for a caller with no checkpoint to ask."""
     tc = text_config(cfg)
     g = hf_geometry(tc)
+    if has_lm_head is not None:
+        g["tied"] = not has_lm_head
     p = _params(g, vocab, tc.get("max_position_embeddings", 262144))
     e = _entries(_HF_NAMES_TBL, g, int(tc["vocab_size"]), folded=False)
+    if not g["tied"]:
+        e.append(Entry("lm_head", _HF_NAMES_TBL["lm_head"], EMBED,
+                       (int(tc["vocab_size"]), g["hidden"])))
     return Plan(p, e, vocab, g["n_layers"])
 
 

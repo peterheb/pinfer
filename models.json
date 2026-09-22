@@ -1225,7 +1225,7 @@
       "name": "Qwen3.5-9B",
       "family": "Qwen3.5",
       "vendor": "Alibaba Qwen",
-      "parameters": "7.9B",
+      "parameters": "9.0B",
       "arch": "qwen35",
       "release_date": "2026-02-27",
       "status": "shipping",
@@ -1250,17 +1250,17 @@
         "weight_type": "q4_1",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_1 --lmhead q8_0",
-        "size_bytes": 5436343808,
-        "size_mb": 5436.3,
+        "size_bytes": 6072043200,
+        "size_mb": 6072.0,
         "bytes_by_type": {
           "f32": 29411328,
-          "q4_1": 4320133120,
+          "q4_1": 4955832320,
           "q8_0": 1080688640
         },
         "imatrix": null,
-        "payload_sha256": "d4a90a541d49bb31149eb36e30f41ca2b775b264e9e402a2908c2cc3e9995601",
-        "converter": "pinfer-tools 0.2.0 5cfa283",
-        "converted": "2026-09-15",
+        "payload_sha256": "f0c6dc6363e5835ff54f5eb9686dda463153d2a3749d339972f2186a3ec5fd3b",
+        "converter": "pinfer-tools 0.2.0 6398cc8",
+        "converted": "2026-09-22",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1272,18 +1272,83 @@
       },
       "pi5": null,
       "pi5_8gb": {
-        "read_mb_per_token": 5430.2,
-        "prefill_tok_s": 17.7,
-        "decode_tok_s": 2.2,
+        "read_mb_per_token": 5429.1,
+        "prefill_tok_s": 18.0,
+        "decode_tok_s": 2.3,
         "context": 2048,
-        "peak_rss_kb": 5580944,
-        "measured": "2026-09-16"
+        "peak_rss_kb": 5591088,
+        "measured": "2026-09-22"
       },
       "quality": {
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "Does not fit a 4 GB Pi 5 (5.44 GB). Desktop only; no board numbers."
+      "notes": "Does not fit a 4 GB Pi 5 (6.07 GB); pi5-8gb only. REBUILT 2026-09-22: the file shipped on 2026-09-15 had no lm_head - the converter read tie_word_embeddings from text_config, where this config does not write it, and defaulted to tied, so the engine decoded through the input embedding (cosine 0.016 to the real head). Perplexity on the README text 727,604 against 7.88 for this build. Same recipe as before; the file grew by the 636 MB q4_1 embedding the old one had been using as its head, and read/token is unchanged because the q8_0 head is the same width as the q8_0 embedding it replaces. 100.6 MB/token of fp32 recurrent state on top. No K-quant ladder yet: q4_1 from bf16, cost unmeasured."
+    },
+    {
+      "id": "qwen3.5-9b-mimo26",
+      "name": "MiMo-V2.6-Distill-Qwen-9B",
+      "family": "Qwen3.5",
+      "vendor": "Xiaomi MiMo",
+      "parameters": "9.0B",
+      "arch": "qwen35",
+      "release_date": "2026-09-21",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B",
+        "vendor_repo": "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B",
+        "file": "model-*-of-00004.safetensors",
+        "revision": "2367e865d009c13ac81713a2878291d33ab28177",
+        "sha256": "aab052180118aee34abc3029b54eaa49096aac606b97d703866b420dceb703c3,7a0486565f06d25ac4628e9dba470dc3f604353471d240d5a0bf7128f64df396,6c73207563d1879bfd6c143a028cc70be68edff56280458c71a43df4240300f4,1379a7cf8c0b8555a39ab65a47e830e0eb45e776b46045734da3afd73c09eea2",
+        "url": "https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B",
+        "card": "https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B",
+        "gated": false
+      },
+      "license": {
+        "id": "mit",
+        "name": "",
+        "credit": "Xiaomi MiMo"
+      },
+      "build": {
+        "file": "qwen3.5-9b-mimo26.pnf",
+        "weight_type": "q4_k",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_k --lmhead q6_k",
+        "size_bytes": 5754013184,
+        "size_mb": 5754.0,
+        "bytes_by_type": {
+          "f32": 29411328,
+          "q4_k": 3535405056,
+          "q6_k": 2183086080
+        },
+        "imatrix": null,
+        "payload_sha256": "5d2d4a131a04b1980b243e5ae87fddd947c2d33dc26a7a4597f59caca61f5069",
+        "converter": "pinfer-tools 0.2.0 6398cc8",
+        "converted": "2026-09-22",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 32,
+        "hidden": 4096,
+        "vocab": 248077,
+        "max_seq_len": 262144,
+        "kv_kb_per_token": 32.0
+      },
+      "pi5": null,
+      "pi5_8gb": {
+        "read_mb_per_token": 5175.0,
+        "prefill_tok_s": 17.0,
+        "decode_tok_s": 2.4,
+        "context": 2048,
+        "peak_rss_kb": 5343168,
+        "measured": "2026-09-22"
+      },
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": 1.96
+      },
+      "notes": "Xiaomi's SFT of Qwen3.5-9B (77B tokens, agentic/code/cyber/visual), MIT, released 2026-09-21; same tensors and shapes, so it rides the qwen35 arch. Ships as --type q4_k from bf16 (2026-09-22), scale search only (no qwen35 imatrix reference): 5754.0 MB, +1.96% vs q8_0 (t 1.88), +2.01% vs q6_k (t 1.99); q6_k (7374.4 MB) is -0.05% vs q8_0 and was not taken. Its own chat template, 'mimo' (tok.chat 13): ChatML tokens, no newline between turns, nothing trimmed, every assistant turn <think>..</think>answer, and with thinking on the model writes its own <think> (prompt stops at the role line); with thinking off the prompt closes an empty block. Sampling defaults are Xiaomi's generation_config alone (0.6 / 0.95 / 20). Its tokenizer.json drops the \\p{M} class from the pre-tokenizer regex (the Qwen2 pattern, flavour qwen2) and adds 7 audio/TTS tokens (vocab 248077); tokcheck 0 mismatches against it. Does not fit a 4 GB Pi 5; pi5-8gb only."
     },
     {
       "id": "smollm2-1.7b",

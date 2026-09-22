@@ -827,6 +827,55 @@ static void render_k2(pn_chat *c, int gen, int bos) {
     }
 }
 
+/* ----------------------------------------------------------------- mimo -- */
+/*
+ * MiMo-V2.6-Distill-Qwen-9B: Xiaomi's SFT of Qwen3.5-9B, shipped with a
+ * template of Xiaomi's own rather than Qwen's. ChatML's tokens, and then four
+ * differences from qwen35, each of which changes the ids:
+ *
+ *   - no newline follows <|im_end|> and nothing is trimmed: the turns are
+ *     "<|im_start|>role\ncontent<|im_end|>" back to back, content as given.
+ *   - every assistant turn, wherever it sits in the transcript, is
+ *     "<think>" reasoning "</think>" answer, with no newlines of the
+ *     template's own around either marker; a turn that never reasoned
+ *     renders the empty pair. The Jinja takes the reasoning from a field of
+ *     its own and never looks inside content for markers. pinfer keeps what
+ *     the model wrote in content, so the markers are found there and the
+ *     bytes between them are replayed as they were.
+ *   - no default system turn, and a leading one is rendered in place like
+ *     any other rather than lifted out.
+ *   - the generation prompt is "<|im_start|>assistant\n" and, with thinking
+ *     on, stops there: the model writes its own <think>. With thinking off
+ *     the prompt closes an empty block, "<think></think>", and the answer
+ *     follows it directly.
+ */
+static void render_mimo(pn_chat *c, int gen) {
+    for (int i = 0; i < c->n; i++) {
+        const char *r = c->msgs[i].role, *m = c->msgs[i].content;
+        app(c, IM_START); app(c, r); app(c, "\n");
+        if (!strcmp(r, "assistant")) {
+            const char *open = strstr(m, "<think>"), *close = last_str(m, "</think>");
+            app(c, "<think>");
+            if (close) {
+                const char *b = (open && open < close) ? open + 7 : m;
+                app_n(c, b, (size_t)(close - b));
+                app(c, "</think>");
+                app(c, close + 8);              /* strlen("</think>") */
+            } else {
+                app(c, "</think>");
+                app(c, m);
+            }
+        } else {
+            app(c, m);
+        }
+        app(c, IM_END);
+    }
+    if (gen) {
+        app(c, IM_START "assistant\n");
+        if (!c->thinking) app(c, "<think></think>");
+    }
+}
+
 /* ------------------------------------------------------------ dispatch -- */
 
 static const char *user_open(uint32_t id) {
@@ -855,6 +904,7 @@ const char *pn_chat_name(uint32_t chat_id) {
     case PN_CHAT_SMOLLM3:      return "smollm3";
     case PN_CHAT_K2:           return "k2";
     case PN_CHAT_K2_NOBOS:     return "k2-nobos";
+    case PN_CHAT_MIMO:         return "mimo";
     default:                   return "?";
     }
 }
@@ -919,6 +969,12 @@ int pn_chat_think_spec(uint32_t chat_id, int thinking, const char *effort,
     case PN_CHAT_SMOLLM3:
         if (!thinking) return 0;
         return 1;
+    /* MiMo's does the same, and its block has no newlines of its own on
+     * either side of the markers, so a forced close writes none after */
+    case PN_CHAT_MIMO:
+        if (!thinking) return 0;
+        sp->force_post = "";
+        return 1;
     default:
         return 0;                 /* no reasoning block in this family */
     }
@@ -941,6 +997,7 @@ const char *pn_chat_render(pn_chat *c, int add_generation_prompt) {
     case PN_CHAT_SMOLLM3:      render_smollm3(c, add_generation_prompt); break;
     case PN_CHAT_K2:           render_k2(c, add_generation_prompt, 1); break;
     case PN_CHAT_K2_NOBOS:     render_k2(c, add_generation_prompt, 0); break;
+    case PN_CHAT_MIMO:         render_mimo(c, add_generation_prompt); break;
     default: pn_die("chat template %u is not one this build knows", c->id);
     }
     return c->buf;

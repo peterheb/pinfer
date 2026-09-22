@@ -66,7 +66,10 @@ FAMILY_NAMES = {"qwen3.5": "Qwen3.5", "qwen3.5-large": "Qwen3.5",
                 "spark": "Spark-X2.5", "granite4.2": "Granite 4",
                 "smollm3": "SmolLM3", "minicpm5-1b": "MiniCPM5",
                 "minicpm5-2b": "MiniCPM5", "lfm2": "LFM2",
-                "lfm2.5": "LFM2.5", "lfm2.5-think": "LFM2.5"}
+                "lfm2.5": "LFM2.5", "lfm2.5-think": "LFM2.5",
+                # Xiaomi's distill is the 9B with more training: Qwen3.5's
+                # family, its own vendor, template and licence
+                "mimo": "Qwen3.5"}
 
 # Matched against the model name in order, so the longer prefix of a pair wins:
 # every LFM2.5 name contains "lfm2", and Granite 4.0 is not in the table above.

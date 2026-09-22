@@ -516,7 +516,7 @@ def chat_id_for(arch, model_type, name, vocab_names, granite_family=False,
     if arch == "lfm2":
         return tokblob.CHAT_LFM2
     if arch == "qwen35":
-        return tokblob.CHAT_QWEN35
+        return arch_qwen35.chat_id(template, name)
     # K2-Horizon writes ChatML's shape with its own spellings - <|ifm|im_start|>
     # rather than <|im_start|> - so no vocabulary test below can find it, and
     # falling through to CHAT_CHATML would render scaffolding this model has
@@ -1461,7 +1461,7 @@ def convert_lfm2_gguf(g, path, out_path, opt):
 # The architecture itself - names, shapes, params, which layer is which, and
 # which source needs which transform - is described in arch_qwen35.py.
 
-def _qwen35_type(role, opt):
+def _qwen35_type(role, opt, body_embed=False):
     if role == arch_qwen35.F32:
         return pnf.F32
     if role == arch_qwen35.MATRIX:
@@ -1471,6 +1471,12 @@ def _qwen35_type(role, opt):
     # per decoded token
     if opt.embed is not None:
         return opt.embed
+    # untied (the 9B and its MiMo distill), the embedding is read one row per
+    # token and never as a matrix, so it takes the body's type as the llama
+    # path gives it - 834 MB of q6_k that decode never touches was 470 MB
+    # more file than a q4_k of the same rows
+    if body_embed:
+        return opt.wtype
     if opt.lmhead is not None:
         return opt.lmhead
     return opt.head_default()
@@ -1520,7 +1526,9 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
     tc = arch_qwen35.text_config(cfg)
     check_rope_type(tc, path)
     vocab = arch_qwen35.real_vocab(tokenizer_json=tj)
-    plan = arch_qwen35.plan_hf(cfg, vocab)
+    untied = arch_qwen35.HF_NAMES["lm_head"] in src.index
+    plan = arch_qwen35.plan_hf(cfg, vocab, has_lm_head=untied)
+    log("  lm_head: %s" % ("its own matrix" if untied else "the embedding, tied"))
     if opt.max_seq:
         plan.params["max_seq_len"] = opt.max_seq
     n_lin = sum(1 for l in range(plan.n_layers)
@@ -1545,7 +1553,9 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
     b = Build("qwen35", name, opt.wtype, pnf.SRC_BF16, opt)
     _emit_params(b, plan.params)
     b.u32("tok.pretok", pretok)
-    b.u32("tok.chat", arch_qwen35.CHAT_QWEN35)
+    chat = arch_qwen35.chat_id(hf_chat_template(path), name)
+    b.u32("tok.chat", chat)
+    log("  chat template: %s" % tokblob.CHAT_NAMES[chat])
     # No bos: add_bos_token is false and the post-processor prepends nothing.
     # Two eos: text_config says <|endoftext|> and tokenizer_config says
     # <|im_end|>, and a turn can end with either.
@@ -1564,10 +1574,11 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
                                                arch_qwen35.X_DEINT_G) else 1)
         if n != want:
             raise SystemExit("%s: %d elements, expected %d" % (e.src, n, want))
-        ty = opt.pick(e.name, _qwen35_type(e.role, opt), cols)
+        ty = opt.pick(e.name, _qwen35_type(e.role, opt,
+                                           untied and e.name == "embedding"), cols)
         dims = (rows, cols) if rows > 1 else (cols,)
         b.tensor(e.name, ty, dims, _qwen35_st_producer(src, e, ty, head_dim))
-    b.gen(gendefaults.resolve("qwen35", arch_qwen35.CHAT_QWEN35, name, path))
+    b.gen(gendefaults.resolve("qwen35", chat, name, path))
     b.write(out_path, tok_blob)
 
 
@@ -1603,7 +1614,8 @@ def convert_qwen35_gguf(g, path, out_path, opt):
         raise SystemExit("tokenizer.ggml.pre = %r is not a hand-coded "
                          "pre-tokenizer (see core/tokdata.h)" % pre)
     b.u32("tok.pretok", GGUF_PRETOK[pre])
-    b.u32("tok.chat", arch_qwen35.CHAT_QWEN35)
+    chat = arch_qwen35.chat_id(None, name)
+    b.u32("tok.chat", chat)
     eos = arch_qwen35.token_ids(id_str, arch_qwen35.EOS_NAMES)
     stops = b.stop_tokens(None, [g.u64("tokenizer.ggml.eos_token_id")] + eos)
     log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
@@ -1635,7 +1647,7 @@ def convert_qwen35_gguf(g, path, out_path, opt):
         census[(t.type, ty)] = census.get((t.type, ty), 0) + 1
         b.tensor(e.name, ty, dims, gguf_producer(g, t, rows, cols, ty, index),
                  values_preserved(t.type, ty) and not deint)
-    b.gen(gendefaults.resolve("qwen35", arch_qwen35.CHAT_QWEN35, name))
+    b.gen(gendefaults.resolve("qwen35", chat, name))
     check_carries(opt.wtype, census, path)
     log("  %-5s -> %-5s  tensors" % ("ggml", "pnf"))
     for (src_t, dst), n in sorted(census.items()):

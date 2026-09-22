@@ -63,6 +63,11 @@ CARDS = {
         "think": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
                   "presence": 1.5, "repeat": 1.0},
     },
+    # MiMo-V2.6-Distill-Qwen-9B (Xiaomi's SFT of Qwen3.5-9B) has no row on
+    # purpose: its card recommends nothing beyond its generation_config.json
+    # (temperature 0.6, top_p 0.95, top_k 20), and Qwen's presence penalty
+    # is Qwen's advice for Qwen's weights, not Xiaomi's for theirs. The json
+    # is all there is, so `family` names it "mimo" and the json fills it.
     # Spark-X2.5 evaluates in thinking mode only, so one set covers both.
     # Its generation_config says top_k -1, which is this file's 0.
     "spark": {
@@ -117,6 +122,8 @@ def family(arch, chat, name=""):
     """
     hint = (name or "").lower()
     if arch == "qwen35":
+        if chat == tokblob.CHAT_MIMO:
+            return "mimo"
         return "qwen3.5-large" if ("-4b" in hint or "-9b" in hint) else "qwen3.5"
     if arch == "spark":
         return "spark"

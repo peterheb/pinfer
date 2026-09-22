@@ -297,6 +297,8 @@ CHECK_MODELS := \
   llama-3.2-1b.pnf:Llama-3.2-1B-Instruct: \
   smollm3-3b.pnf:SmolLM3-3B:--think \
   llama-3.2-3b.pnf:Llama-3.2-3B-Instruct: \
+  qwen3.5-9b.pnf:Qwen3.5-9B:--think \
+  qwen3.5-9b-mimo26.pnf:MiMo-V2.6-Distill-Qwen-9B:--think \
   k2-horizon-0.9b.pnf:K2-Horizon-0.9B:
 
 check-python: pinfer

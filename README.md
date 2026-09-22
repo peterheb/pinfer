@@ -21,7 +21,7 @@ and produces a `.pnf`, which the engine mmaps and uses in place.
 
 | | |
 |---|---|
-| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5), `qwen35` (Qwen3.5) |
+| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B) |
 | backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `ref` (scalar C, any POSIX host) |
 | weight types | `q4_1`, `q8_0`, `f32` |
 
@@ -172,15 +172,18 @@ The sizes that are not in the table are not in the table because they do not
 fit a 4 GB board. Llama 3.2 needs a HuggingFace account with access to the
 gated checkpoints; everything else is a plain download.
 
-**The two that need 8 GB now have their own numbers.** Same engine, an 8 GB
+**The three that need 8 GB have their own numbers.** Same engine, an 8 GB
 Pi 5 in a metal case on bootloader 2025-05-08, `performance`, `-c 2048`,
-three runs each — the first of each is a cold page cache off the SD card and
-is given separately because it is the card and not the model:
+three runs each. The Granite row's first run was a cold page cache off the SD
+card and is given separately because it is the card and not the model; the
+two rows dated 2026-09-22 read the file once before the three runs, the
+protocol the § rows use:
 
 | model | file | read/token | prefill | decode | peak RSS |
 |---|---|---|---|---|---|
 | Granite 4.2-8b, q4_1 from bf16 | 5678 MB | 5418.8 MB | 16.2 tok/s (12.0 cold) | **2.3 tok/s** | 5.94 GB |
-| Qwen3.5-9B, q4_1 from bf16 | 5436 MB | 5430.2 MB | 17.7 tok/s (10.3 cold) | **2.2 tok/s** | 5.58 GB |
+| Qwen3.5-9B, q4_1 from bf16, rebuilt 2026-09-22 | 6072 MB | 5429.1 MB | 18.0 tok/s | **2.3 tok/s** | 5.59 GB |
+| MiMo-V2.6-Distill-Qwen-9B, `q4_k` from bf16, 2026-09-22 | 5754 MB | 5175.0 MB | 17.0 tok/s | **2.4 tok/s** | 5.34 GB |
 
 Nothing surprising happens at this size, which is the result. `tests/membw`
 on that board reads 13.83/13.40/12.99/12.34 GB/s at one to four readers, and
@@ -595,6 +598,52 @@ half bits of information. Over 8192 tokens of encyclopedic English the repack
 is 0.035 nats worse than our own q4_1 (paired standard error 0.0063,
 t = -5.5): small, but the first architecture here where the GGUF path is the
 worse of the two rather than the better.
+
+**MiMo-V2.6-Distill-Qwen-9B** (Xiaomi, MIT) is Qwen3.5-9B after 77B tokens
+of supervised fine-tuning on Xiaomi's agentic data, and tensor for tensor the
+same shape, so the `qwen35` path takes it unchanged. What Xiaomi changed is
+the chat template, and a fine-tune of that size is enough to re-teach a 9B
+where its markers go: ChatML's tokens in a shape that is not Qwen's — no
+newline between turns, nothing trimmed, every assistant turn spelled
+`<think>reasoning</think>answer` with no newlines of the template's own, and
+a generation prompt that stops at the role line so that the model writes its
+own `<think>` (SmolLM3's shape; Qwen's prompt opens the block for it). It is
+the fourteenth chat template, `mimo`, and the converter tells it from Qwen's
+by one line of the Jinja; `template-check` is 0 mismatches over 9 cases in
+each thinking mode. Its sampling defaults are Xiaomi's `generation_config`
+alone — temperature 0.6, top-p 0.95, top-k 20 — because Qwen's presence
+penalty is Qwen's advice for Qwen's weights.
+Quantized like the rest of the fleet, scale search only (the qwen35
+reference collects no importance matrix): **`q4_k`, 5754 MB, +1.96% against
+its own `q8_0`** (t 1.88), with `q6_k` at 7374 MB lossless (−0.05%) and not
+taken, and the untied 248k-row embedding at `q4_k` because decode reads it
+one row at a time. It needs the 8 GB board: 5175.0 MB per token, 17.0 tok/s
+prefill, 2.4 tok/s decode, 5.34 GB peak RSS at `-c 2048`, three pre-warmed
+runs — 255 MB per token fewer than the rebuilt Qwen3.5-9B reads, which is the
+`q6_k` head against its `q8_0` one.
+
+**Its build is also what found that the 9B had been decoding through the
+wrong matrix for a week.** Qwen3.5's 0.8B, 2B and 4B tie the output head to
+the input embedding; the 9B does not, and writes `tie_word_embeddings: false`
+at the top of its config and nothing inside `text_config`, which is where the
+converter read the flag, with a default of tied. So `qwen3.5-9b.pnf` shipped
+on 2026-09-15 with no `lm_head`, and the engine, told the file was tied,
+projected every hidden state onto the input embedding — a matrix with a
+cosine of 0.016 to the real head. Perplexity on the README text: **727,604**,
+against 7.88 for the rebuilt file. The model had been emitting noise at
+exactly the tok/s the table reported, and nothing noticed, because a 5.4 GB
+file was too large for `make check` and the 8 GB board had only ever
+benchmarked it. MiMo's config writes the flag where the converter looked, so
+its build planned no head and the engine refused the file at load — the loud
+failure that found the silent one. The planner now asks the checkpoint
+whether it carries `lm_head.weight` rather than asking the flags, an untied
+embedding takes the body's type (it is read one row per token, never as a
+matrix), both 9B files are in `CHECK_MODELS`, and the rebuilt Qwen3.5-9B is
+6072 MB with its head at `q8_0` where the old file had none. That head is read
+every token, so its 8 GB row moved: 5429.1 MB per token, 18.0 tok/s prefill, 2.3 tok/s decode and 5.59 GB peak
+RSS, three pre-warmed runs on 2026-09-22 — the same bytes as before, because
+the `q8_0` head is the width of the `q8_0` embedding the old file had been
+reading in its place. What changed is only what the tokens say.
 
 **Granite 4** (IBM, Apache-2.0) needed no new arithmetic. `GraniteForCausalLM`
 is the llama block exactly, plus four scalars applied at runtime: a multiplier
@@ -1070,6 +1119,7 @@ measured, the smaller taken wherever it costs under about 3%:
 | Llama-3.2-3B | promoted 2532.6, +1.45% | **`q4_k`+im 2118.6** | +0.29% | 0.53 | `q6_k` 2640.9, −0.39%; scale search only, same bytes: +0.99% |
 | Granite 4.2-3b | promoted 2792.8 | **`q4_k` 2357.7** | −7.11% vs its plain `q4_1` | −4.06 | `q6_k` 3005.2: +0.55% *against* the `q4_k`, t 0.55; `q4_k`+im, same bytes: +0.67%, t 0.67 |
 | K2-Horizon-3.7B | `q4_1` 3168.3 | **`q4_k`+im 3285.3** | −12.89% vs its plain `q4_1` | −9.58 | `q6_k` 4156.2: +0.24% *against* it, t 0.41 — 8 GB board only |
+| MiMo-V2.6-Distill-Qwen-9B | new, 2026-09-22 | **`q4_k` 5754.0** | +1.96% | 1.88 | `q6_k` 7374.4, −0.05% — 8 GB board only; no qwen35 imatrix |
 
 "+im" is the importance matrix, and it reached every llama-arch model up to
 SmolLM3-3B: all of them under 2.5% at 4.5 bits, each smaller than the promoted
@@ -1619,6 +1669,9 @@ licence it found on the model card into the file's metadata table, and
 `pinfer info` prints it.
 
 - **SmolLM2, SmolLM3, Granite 4, Qwen3.5** are Apache-2.0.
+- **MiMo-V2.6-Distill-Qwen-9B** is MIT: Xiaomi's fine-tune of Qwen3.5-9B,
+  published under its own licence rather than the base model's. The notice
+  travels in the file's metadata like every other.
 - **Llama 3.2** is under the Llama 3.2 Community License, which permits
   redistribution of derivatives with the licence and a "Built with Llama"
   notice attached; the checkpoints themselves are gated on Hugging Face.
