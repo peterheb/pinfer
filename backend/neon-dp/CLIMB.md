@@ -6571,3 +6571,66 @@ use and wants one timing-build sweep on the A72 before it is trusted. The
 Q1 result (a two-position scores loop that spills at head_dim 64 under full
 unrolling) is gcc 12's register allocation, not the A76's, and will repeat
 on any core built with it.
+
+# LFM2.5 and Spark-X2.5 on pi5c: the last layer of a prompt, in a conv stack — 2026-09-23
+
+Board: **pi5c** (4 GB Pi 5, NVMe, all-metal case), `performance`, gcc
+12.2.0 (so no `PN_PANEL_ASM`), tree `e62fe18` (P1, A1b and T1 above).
+`tests/membw` 13.83 / 13.35 / 12.80 / 12.31 GB/s at 1-4 readers. Files, the
+shipped builds (sizes checked against `models/`; the board's older
+`lfm2.5-1.2b.pnf`, `lfm2.5-350m.pnf` and `spark-4b.pnf` are pre-q4_0 /
+pre-release builds and are not used):
+
+| file | bytes | layers (conv / attn) | hidden | FFN | weights |
+|---|---|---|---|---|---|
+| `lfm2.5-230m.pnf` | 164446528 | 14 (7 / 7), last conv | 1024 | 2560 | q4_0, tied q8_0 head |
+| `lfm2.5-350m.pnf` | 234678528 | 16 (10 / 6), last conv | 1024 | 4608 | q4_0, tied q8_0 head |
+| `lfm2.5-1.2b.pnf` | 727374080 | 16 (10 / 6), last conv | 2048 | 8192 | q4_0, tied q8_0 head |
+| `lfm2.5-2.6b.pnf` | 1654127808 | 30 (22 / 8), last conv | 2048 | 10752 | q4_0, tied q8_0 head |
+| `spark-x2.5-1.7b.pnf` | 1405740032 | 28, 3:1 sliding, last full | | | all q6_k |
+| `spark-x2.5-4b.pnf` | 2676003712 | 36, 3:1 sliding, last full | | | |
+
+## Hypotheses, written before the edit
+
+| | | |
+|---|---|---|
+| L1 | T1 for lfm2. Every LFM2.5 file ends on a **conv** layer, which stores no K or V: what the next token needs from it is the carry, the gated input `B*x` at the last K-1 = 2 columns. Output t reads the input at t-2..t, so with only columns t0.. read the layer needs its operator norm and in_proj from t0-2 on, the conv over those columns (its first two outputs see the chunk's carry in place of their true history, and are columns before t0 that nothing reads), and conv_out and the whole FFN only from t0. For a chunk before the prompt's last (keep 0) that is two columns of in_proj and nothing else. An attention last layer takes llama's T1 shape (wk, wv over every column). Predict prefill **-5 to -6%** on the 16-layer files (the whole of one layer in 16, less a three-column in_proj and the one-column gemv stream of that layer's FFN), about -3% on the 30-layer 2.6B; decode untouched |
+| S1 | T1 for spark, as llama has it: the last layer (full attention) runs attn_norm, wk, wv and the k rope over every column and wq, the gate, attention, the head gate, wo and the FFN only over the kept ones. Predict prefill -3% (1.7B, 28 layers), -2.5% (4B, 36 layers); decode untouched |
+
+### L1 measured: prefill -6.0 to -7.0% on the 14- and 16-layer files, -3.6% on the 2.6B
+
+Output identity, `e62fe18` (base) against L1, on this board, every LFM2.5
+file: `logits --all` (a 350-token prompt, untrimmed) md5 identical; 40
+greedy tokens of a repetitive prompt and 32 of the prose prompt, each with
+`--draft 0` and with the drafter, md5 identical; last-position logits over a
+2-token and a 5-token prompt identical to the bit (those chunks run the kept
+column through the small-T kernel in both builds). The 350-token prompt's
+last logits differ, max 2e-6 on logits of 14-19 (one ulp), same top 50 in the
+same order: the kept column goes through the decode gemv where it went
+through the panel, as T1 found on llama. The conv carry is exercised by the
+five 64-column chunks before the last (keep 0: two columns of in_proj, no
+conv_out, no FFN), and the greedy continuations after them are identical.
+`tests/snapcheck` ok on lfm2.5-350m and spark-x2.5-1.7b (avx2); `make
+check` passes.
+
+ABBA, base (A) against L1 (B), 17:48-17:55, 46.1 -> 59.3 C, 0x0, 2.4 GHz
+every quad, 100.00% resident, membw 13.82/13.15/12.35/11.81 ->
+13.85/13.22/12.87/12.46, 512 prefill / 64 decode, `--no-warm --draft 0`:
+
+| | prefill ms, A (6) | B (6) | by quad | decode ms, A | B | score |
+|---|---|---|---|---|---|---|
+| lfm2.5-230m | 734.7 [733.6-738.8] = 696.9 tok/s | **685.8** [684.7-687.7] = **746.6** | -6.58 / -6.81 / -6.72% | 866.0 | 870.9 (+0.57%; quads +0.75 / -0.63 / +0.27) | +1.31% |
+| lfm2.5-350m | 1252.7 [1237.1-1259.0] = 408.7 | **1165.7** [1164.5-1176.0] = **439.2** | -7.20 / -6.19 / -6.44% | 1221.5 | 1226.5 (+0.41%; +3.14 / +2.50 / -0.34) | +1.50% |
+| lfm2.5-1.2b | 4144.2 [4131.9-4180.1] = 123.5 | **3896.7** [3873.2-3973.5] = **131.4** | -5.04 / -6.20 / -6.43% | 3687.7 | 3703.9 (+0.44%; +1.85 / -0.11 / +0.49) | +1.22% |
+| lfm2.5-2.6b | 9621.8 [9564.2-9671.4] = 53.2 | **9271.7** [9246.9-9334.3] = **55.2** | -3.72 / -3.24 / -3.67% | 8228.8 | 8239.0 (+0.13%; -0.51 / +0.78 / +0.33) | +0.84% |
+
+Every prefill range disjoint from its base, every quad the same sign.
+Decode cannot see L1 (a one-token chunk keeps its column); its medians read
++0.1 to +0.6% and its quads straddle zero on three of four files, which is
+the build-to-build spread the T1 section recorded. Against the prediction:
+the 16-layer files land at the -5 to -6% predicted and slightly past it
+(-6.0 / -7.0%), the 14-layer 230M at -6.7% (one layer in 14), the 30-layer
+2.6B at -3.6% against -3%, because a conv last layer skips everything but
+three columns of in_proj where a llama last layer keeps wk and wv over the
+whole chunk. **Kept.**
+
