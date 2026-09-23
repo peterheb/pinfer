@@ -698,7 +698,14 @@ static void attn_worker(void *ud, int idx, int nth) {
  * row max is a max over the same values, and every output element takes the
  * same FMAs in the same ascending position order, split at a different
  * place. Only full-attention layers: a window gives every column a different
- * first position and a ring that wraps, and those keep the item above. */
+ * first position and a ring that wraps, and those keep the item above.
+ *
+ * Only below four query heads per kv head, too. G rows keep 2G FMA chains in
+ * flight and the A76 wants eight (two pipes, four cycles), so from four up
+ * the item above is not latency bound and the block only adds its triangle:
+ * against the item above, prefill +0.7% slower on MiniCPM5 (G = 8, both
+ * files, 3/3 quads) and flat on K2-Horizon-0.9B (G = 4), where Qwen3 (G = 2)
+ * is 7-10% faster. backend/neon-dp/CLIMB.md, A1 and A1b. */
 #ifndef PN_ATTN_CB
 #define PN_ATTN_CB 8
 #endif
@@ -753,7 +760,8 @@ void pn_attn(pn_ctx *c, uint32_t l, const float *q, const float *k,
     pn_act_drop(c);
     attn_job a = { c, l, T, p0, q, k, v, q_stride, kv_stride, out };
     pn_parallel_for(T, T * kv_stride, attn_store, &a);
-    pn_pool_run(T > 1 && !g->window ? attn_block_worker : attn_worker, &a);
+    int block = T > 1 && !g->window && g->n_heads / g->n_kv_heads < 4;
+    pn_pool_run(block ? attn_block_worker : attn_worker, &a);
 }
 
 /* -------------------------------------------------------- elementwise -- */
