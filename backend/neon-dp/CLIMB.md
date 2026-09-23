@@ -6945,3 +6945,350 @@ measured here. D2's chunk entry is in `kernels.h` now and
 backend/neon answers it with a loop over its step; the fused slice is plain
 NEON (no SDOT, no fp16) and would port as written, but its win here came
 from the A76's store and V-pipe budget and needs its own measurement there.
+
+# LFM2.5 and Spark-X2.5 on pi5c: the last layer of a prompt, in a conv stack — 2026-09-23
+
+Board: **pi5c** (4 GB Pi 5, NVMe, all-metal case), `performance`, gcc
+12.2.0 (so no `PN_PANEL_ASM`), tree `e62fe18` (P1, A1b and T1 above).
+`tests/membw` 13.83 / 13.35 / 12.80 / 12.31 GB/s at 1-4 readers. Files, the
+shipped builds (sizes checked against `models/`; the board's older
+`lfm2.5-1.2b.pnf`, `lfm2.5-350m.pnf` and `spark-4b.pnf` are pre-q4_0 /
+pre-release builds and are not used):
+
+| file | bytes | layers (conv / attn) | hidden | FFN | weights |
+|---|---|---|---|---|---|
+| `lfm2.5-230m.pnf` | 164446528 | 14 (7 / 7), last conv | 1024 | 2560 | q4_0, tied q8_0 head |
+| `lfm2.5-350m.pnf` | 234678528 | 16 (10 / 6), last conv | 1024 | 4608 | q4_0, tied q8_0 head |
+| `lfm2.5-1.2b.pnf` | 727374080 | 16 (10 / 6), last conv | 2048 | 8192 | q4_0, tied q8_0 head |
+| `lfm2.5-2.6b.pnf` | 1654127808 | 30 (22 / 8), last conv | 2048 | 10752 | q4_0, tied q8_0 head |
+| `spark-x2.5-1.7b.pnf` | 1405740032 | 28, 3:1 sliding, last full | | | all q6_k |
+| `spark-x2.5-4b.pnf` | 2676003712 | 36, 3:1 sliding, last full | | | |
+
+## Hypotheses, written before the edit
+
+| | | |
+|---|---|---|
+| L1 | T1 for lfm2. Every LFM2.5 file ends on a **conv** layer, which stores no K or V: what the next token needs from it is the carry, the gated input `B*x` at the last K-1 = 2 columns. Output t reads the input at t-2..t, so with only columns t0.. read the layer needs its operator norm and in_proj from t0-2 on, the conv over those columns (its first two outputs see the chunk's carry in place of their true history, and are columns before t0 that nothing reads), and conv_out and the whole FFN only from t0. For a chunk before the prompt's last (keep 0) that is two columns of in_proj and nothing else. An attention last layer takes llama's T1 shape (wk, wv over every column). Predict prefill **-5 to -6%** on the 16-layer files (the whole of one layer in 16, less a three-column in_proj and the one-column gemv stream of that layer's FFN), about -3% on the 30-layer 2.6B; decode untouched |
+| S1 | T1 for spark, as llama has it: the last layer (full attention) runs attn_norm, wk, wv and the k rope over every column and wq, the gate, attention, the head gate, wo and the FFN only over the kept ones. Predict prefill -3% (1.7B, 28 layers), -2.5% (4B, 36 layers); decode untouched |
+
+### L1 measured: prefill -6.0 to -7.0% on the 14- and 16-layer files, -3.6% on the 2.6B
+
+Output identity, `e62fe18` (base) against L1, on this board, every LFM2.5
+file: `logits --all` (a 350-token prompt, untrimmed) md5 identical; 40
+greedy tokens of a repetitive prompt and 32 of the prose prompt, each with
+`--draft 0` and with the drafter, md5 identical; last-position logits over a
+2-token and a 5-token prompt identical to the bit (those chunks run the kept
+column through the small-T kernel in both builds). The 350-token prompt's
+last logits differ, max 2e-6 on logits of 14-19 (one ulp), same top 50 in the
+same order: the kept column goes through the decode gemv where it went
+through the panel, as T1 found on llama. The conv carry is exercised by the
+five 64-column chunks before the last (keep 0: two columns of in_proj, no
+conv_out, no FFN), and the greedy continuations after them are identical.
+`tests/snapcheck` ok on lfm2.5-350m and spark-x2.5-1.7b (avx2); `make
+check` passes.
+
+ABBA, base (A) against L1 (B), 17:48-17:55, 46.1 -> 59.3 C, 0x0, 2.4 GHz
+every quad, 100.00% resident, membw 13.82/13.15/12.35/11.81 ->
+13.85/13.22/12.87/12.46, 512 prefill / 64 decode, `--no-warm --draft 0`:
+
+| | prefill ms, A (6) | B (6) | by quad | decode ms, A | B | score |
+|---|---|---|---|---|---|---|
+| lfm2.5-230m | 734.7 [733.6-738.8] = 696.9 tok/s | **685.8** [684.7-687.7] = **746.6** | -6.58 / -6.81 / -6.72% | 866.0 | 870.9 (+0.57%; quads +0.75 / -0.63 / +0.27) | +1.31% |
+| lfm2.5-350m | 1252.7 [1237.1-1259.0] = 408.7 | **1165.7** [1164.5-1176.0] = **439.2** | -7.20 / -6.19 / -6.44% | 1221.5 | 1226.5 (+0.41%; +3.14 / +2.50 / -0.34) | +1.50% |
+| lfm2.5-1.2b | 4144.2 [4131.9-4180.1] = 123.5 | **3896.7** [3873.2-3973.5] = **131.4** | -5.04 / -6.20 / -6.43% | 3687.7 | 3703.9 (+0.44%; +1.85 / -0.11 / +0.49) | +1.22% |
+| lfm2.5-2.6b | 9621.8 [9564.2-9671.4] = 53.2 | **9271.7** [9246.9-9334.3] = **55.2** | -3.72 / -3.24 / -3.67% | 8228.8 | 8239.0 (+0.13%; -0.51 / +0.78 / +0.33) | +0.84% |
+
+Every prefill range disjoint from its base, every quad the same sign.
+Decode cannot see L1 (a one-token chunk keeps its column); its medians read
++0.1 to +0.6% and its quads straddle zero on three of four files, which is
+the build-to-build spread the T1 section recorded. Against the prediction:
+the 16-layer files land at the -5 to -6% predicted and slightly past it
+(-6.0 / -7.0%), the 14-layer 230M at -6.7% (one layer in 14), the 30-layer
+2.6B at -3.6% against -3%, because a conv last layer skips everything but
+three columns of in_proj where a llama last layer keeps wk and wv over the
+whole chunk. **Kept.**
+
+The two Spark rows of the file table, filled in: `spark-x2.5-1.7b` is hidden
+2048, 8 q heads / 2 kv x 256 (G 4), FFN 6656, all q6_k (`--type q6_k
+--lmhead q6_k`), tied, 1402.6 MB read a decode token; `spark-x2.5-4b` is
+hidden 2560, 16 / 4 x 256 (G 4), FFN 10240, `q4_k --lmhead q6_k` (wv and
+w_down q6_k), tied, 2672.9 MB a token. The per-head gate is an f32 matrix of
+n_heads rows in both. The 4B (2676 MB) is 100.00% resident on this 4 GB
+board after one read with no swap in use, at `-c 2048`, in every quad below.
+
+### S1 measured: prefill -2.6% (1.7B) and -2.7% (4B)
+
+Output identity on spark-x2.5-1.7b, base against S1, the same checks as L1:
+`logits --all` and the four greedy runs md5 identical; last-position logits
+differ on all three prompts by at most 3e-6 (same top 50, same order),
+because at q6_k the one kept column goes through the gemv rather than the
+small-T kernel or the panel. (On the desktop's avx2 build one 5-token
+prompt moved a logit by 1.3e-2 with the top 50 reordered, and by 0 on
+`PN_NO_I8`: a last-bit difference in an activation that the next int8
+quantisation rounded to a different step. The neon-dp build shows 2e-6 on
+the same prompt.)
+
+ABBA, base (A) against S1 (B), both files at `-c 2048`, 17:55-18:04, 52.1
+-> 57.6 C, 0x0, 2.4 GHz, 100.00% resident, membw 13.84/13.39/12.89/12.45 ->
+13.82/13.32/12.89/12.47:
+
+| | prefill ms, A (6) | B (6) | by quad | decode ms, A | B | score |
+|---|---|---|---|---|---|---|
+| spark-x2.5-1.7b | 7281.0 [7276.3-7326.0] = 70.3 tok/s | **7090.8** [7033.4-7151.0] = **72.2** | -2.20 / -3.00 / -3.21% | 7068.8 | 7109.0 (+0.57%; +2.31 / +0.10 / +0.87) | +0.24% |
+| spark-x2.5-4b | 16833.9 [16776.9-16896.3] = 30.4 | **16378.7** [16349.2-16513.8] = **31.3** | -2.11 / -2.87 / -2.72% | 13494.2 | 13478.8 (-0.11%; -0.22 / +0.05 / -0.11) | +0.77% |
+
+As predicted (-3% and -2.5%). The 1.7B's score reads +0.24% because its
+decode median drew +0.57% of noise that S1 cannot have caused (the quad
+spread is 2.2%). **Kept.**
+
+## Where a token goes, engine against instrument
+
+The timing build (`clock_gettime` around every op of the layer body, split
+by chunk width; not committed) with L1 and S1 in it, one bench each, against
+`tests/gemvbench` over the same role's matrices (a local name filter, not
+committed), 18:16-18:22, 0x0, 100.00% resident. Decode, ms a token:
+
+| | 350M engine | gemvbench | 1.2B engine | gemvbench | Spark-1.7B engine | gemvbench |
+|---|---|---|---|---|---|---|
+| conv in_proj / wq | 1.42 / 0.28 | 1.50 / 0.25 | 5.45 / 1.11 | 5.37 / 1.14 | wq 7.30 | 7.60 |
+| conv out_proj / wo | 0.45 / 0.30 | 0.45 / 0.27 | 1.96 / 1.21 | 1.90 / 1.15 | wo 7.56 | 7.71 |
+| wk + wv | 0.28 | 0.29 | 0.55 | 0.51 | 3.67 | 3.90 |
+| gate + up + down | 9.96 | 10.18 | 35.04 | 34.56 | 71.03 | 71.52 |
+| lm_head (tied q8_0 / q6_k) + final norm | ~5.4 | 5.55 | ~11.0 | 10.87 | ~16.5 | 16.48 |
+| attention | 0.69 | KV 0.54 | 0.83 | KV 0.54 | **3.22** | KV 2.46 |
+| conv / swiglu or geglu / norms, adds | 0.11 / 0.18 / 0.10 | | 0.19 / 0.29 / 0.14 | | - / **0.77** / 0.25 | |
+| bench decode | 19.16 | floor 17.37 | 57.76 | floor 54.19 | 110.62 | floor 105.07 |
+
+(floors: MB read a token over the two-reader membw, 13.35 GB/s; KV at the
+bench's positions 512-576 over the four-reader 12.4.) **Every matrix role is
+within 1-3% of `gemvbench` on the same matrices**, so the engine adds
+nothing to the gemv; what separates these files from their byte floor is
+the gemv itself at these widths. `gemvbench` over the whole of each file
+reads 12.6 ms (230M, 161.7 MB: 12.8 GB/s), 18.2 ms (350M, 231.9 MB: 12.7
+GB/s) and 55.0 ms (1.2B, 723.4 MB: 13.2 GB/s): the hidden-1024 files' q4_0
+rows at cols 1024 hold 12.5 GB/s where the 2048-wide ones hold 13.1, as the
+q4_0 section's `l1` table predicted (issue at 92% of the read budget at cols
+1024). Of a 350M token, 0.9 ms of the 1.8 ms over the floor is that, 0.15 ms
+is attention over its KV read and 0.4 ms elementwise work.
+
+| | | |
+|---|---|---|
+| R1 | the hidden-1024 files' q4_0 gemv is issue bound at two readers (92% of its budget), so a third reader could buy issue slots for 3% of membw | **refuted by probe, not built.** `gemvbench` over the whole file, 2 / 3 / 2 / 3 / 4 / 2 readers, medians of seven: 230M 12.62 / 13.41 / 12.73 / 13.50 / 14.43 / 12.60 ms; 350M 18.17 / 19.10 / 18.26 / 19.00 / 20.71 / 18.12; 1.2B 55.22 / 58.89 / 55.06 / 58.67 / 60.99 / 54.75. Three readers lose 5-7% on every file, and on the q4_0 FFN and in_proj alone (5.89 against 6.46 ms on the 230M). Two stays |
+
+Prefill, ms of the 512-token bench (the same runs):
+
+| | 230M | 350M | 1.2B | Spark-1.7B |
+|---|---|---|---|---|
+| matmuls | 548 (80%) | 1003 (86%) | 3446 (89%) | 6178 (88%) |
+| of which w_down, engine / gemvbench T=64 | 127 / 134 | 281 / 273 | 960 / 999 | **1667 / 1580** |
+| attention | 59 (8.6%) | 59 (5.1%) | 116 (3.0%) | 451 (6.4%) |
+| **short conv** | **36.8 (5.4%)** | **44.8 (3.8%)** | **104.6 (2.7%)** | - |
+| swiglu / **geglu** | 13.8 (2.0%) | 43.1 (3.7%) | 97.3 (2.5%) | **246.1 (3.5%)** |
+| norms, adds, rope, head gate | 16 | 17 | 43 | 90 |
+| total | 679 | 1168 | 3867 | 7001 |
+
+The panels run at `gemvbench`'s rate on every role except Spark's w_down,
+whose extra 5% is the activation quantiser re-reading the GeGLU output (the
+Llama section's item 3). Two ops stand out for what they are:
+
+- **The short conv** takes 0.56 ms a call on the 350M, 64 columns x 1024
+  channels x 3 taps: 0.35 GMAC/s. It is core's scalar loop (channel outer,
+  position inner, a rolling history in a small array), which gcc does not
+  vectorise; Qwen3.5's version of the same loop went to the backend for that
+  reason. Its data, 1 MB a call, would take 0.1 ms at DRAM speed.
+- **GeGLU** is core's scalar `erff`, 0.77 ms of a Spark-1.7B decode token
+  (27 us a call for 6656 elements, about 40 cycles an element on each of
+  four cores) and 3.5% of its prefill. SwiGLU, which went to the backend as
+  `pn_k_swiglu`, costs 0.18-0.29 ms a token on the LFM files.
+
+| | | |
+|---|---|---|
+| C1 | the short conv, bit-exact and in core: walk the chunk position by position over a tile of channels, with the tile's taps transposed onto the stack, so that every inner loop is one elementwise pass over contiguous channels that gcc vectorises. The history is the gated input of the previous K-1 rows, recomputed (`b*x` is one rounding either way) or read from the carry; the carry is written after the walk. Each output takes the same multiplies and the same fused multiply-adds in the same tap order, so the same bits. Predict the conv 0.56 -> ~0.12 ms a call on the 350M, prefill **-3% (350M), -4% (230M), -2% (1.2B, 2.6B)**; decode flat (0.1 ms a token) |
+
+### C1 measured: prefill -3.1 to -6.3%, bit-exact
+
+main moved to `1546a5a` (the qwen35 climb: `pn_k_delta_chunk`, the line-wide
+`pn_k_conv_silu`) during this section, so from here the base is `1546a5a`
+with L1 and S1 on it (the two arch files; main touches neither), built on
+the board as a tree rather than a merge. C1's output against that base, on
+this board, all four LFM2.5 files: every hash above identical (`logits
+--all`, the four greedy runs, last-position logits on the three prompts,
+max difference 0), `tests/kcheck` 0 failures, `tests/snapcheck` ok on the
+350M and 230M (avx2), `make check` passes. gcc 12.2 reports every inner
+loop of the tile vectorised at 16 bytes (`-fopt-info-vec`), each behind a
+runtime alias check.
+
+ABBA, base (A) against C1 (B), 18:34-18:40, 47.2 -> 58.7 C, 0x0 every quad,
+100.00% resident, membw 13.85/13.17/12.64/12.18 -> 13.84/13.14/12.86/12.44:
+
+| | prefill ms, A (6) | B (6) | by quad | decode ms, A | B | score |
+|---|---|---|---|---|---|---|
+| lfm2.5-230m | 703.9 [700.8-758.5] = 727.4 tok/s | **659.8** [659.0-662.0] = **776.1** | -6.40 / -5.79 / -9.66% | 866.2 | 865.9 (-0.04%) | **+1.66%** |
+| lfm2.5-350m | 1198.4 [1191.7-1319.0] = 427.2 | **1138.1** [1137.7-1142.1] = **449.9** | -5.05 / -10.87 / -4.58% | 1219.4 | 1221.1 (+0.14%) | **+1.20%** |
+| lfm2.5-1.2b | 3948.1 [3944.6-3990.3] = 129.7 | **3824.6** [3821.4-3874.6] = **133.9** | -2.49 / -3.62 / -3.17% | 3652.8 | 3644.1 (-0.24%) | **+0.98%** |
+| lfm2.5-2.6b | 9474.1 [9401.5-9514.4] = 54.0 | **9169.8** [9159.6-9234.7] = **55.8** | -2.96 / -2.84 / -3.04% | 8216.4 | 8218.5 (+0.02%) | **+0.80%** |
+
+Two A runs are outliers (1319.0 on the 350M, 758.5 on the 230M, both in the
+second half of a quad) and move the -10.9 and -9.7 quads; the medians and
+the other quads agree with each other. More than predicted on every file
+(-3 / -4 / -2 / -2%): the conv was 36.8 / 44.8 / 104.6 ms of the 230M /
+350M / 1.2B prefill in the timing build, and C1 took 44 / 60 / 124 ms off,
+so the old loop was costing more than its own time, most likely by leaving
+the chunk's 1-2 MB of gated input spread over other cores' caches for the
+out_proj that follows. Decode flat (control; the conv is 0.1 ms of a
+token). **Kept.**
+
+### What `1546a5a` did to the LFM2.5 prefill, which is not an LFM change
+
+The C1 window's base read 3-4% slower prefill than the L1 window's B side
+on every LFM file, on the same arch code. Same-window check, `e62fe18` + L1
+(A) against `1546a5a` + L1 (B), 18:41-18:43, 53.2 -> 59.3 C, 0x0:
+
+| | prefill ms, A | B | by quad | decode |
+|---|---|---|---|---|
+| lfm2.5-350m | 1165.8 | 1196.5 | **+2.68 / +2.58 / +2.02%** | +0.35% |
+| lfm2.5-230m | 685.0 | 703.9 | **+2.70 / +2.30 / +2.98%** | -0.62% |
+| lfm2.5-1.2b | 3882.7 | 3956.6 | **+3.46 / +1.17 / +1.69%** | +0.48% |
+
+Nothing `1546a5a` changed runs on an LFM2.5 file (the delta rule and
+`pn_k_conv_silu` are qwen35's; the q4_0 panel, `dot_q40_*` and `mm_worker`
+are the same source), and `panel_gemm` and `mm_worker` sit at the same
+address mod 64 in both binaries. The timing builds of the two trees,
+alternating three rounds on the 350M, read 1173.2 / 1215.7 / 1175.6 against
+1216.7 / 1198.0 / 1173.8 ms, per op within noise of each other. So this is
+the link-layout effect the Llama section's P3 recorded (a change's sign
+depending on where the linker put something else), here costing 2-3% of
+LFM prefill on gcc 12.2. Not chased further; recorded so the next window on
+these files knows its base moved, and so a later tree that "wins" 2-3% on
+LFM prefill without touching it is read with that in mind. C1 above is
+measured against `1546a5a`, so its gain is net of this.
+
+### A vector GeGLU, priced by a probe, not built
+
+GeGLU is core's scalar `erff` (3.5% of a Spark-1.7B prefill, 0.77 ms of a
+decode token in the timing build). A vector erf is a new `kernels.h` entry
+(ref, neon, neon-dp, avx2, kcheck) and a perplexity gate, so it was priced
+first: the same binary with `ew_geglu` calling `pn_k_swiglu` instead (wrong
+values, a vector activation's cost), ABBA against C1, 18:44-18:50, 0x0:
+
+| | prefill ms, A / B | decode ms, A / B |
+|---|---|---|
+| spark-x2.5-1.7b, quad 2 (quad 1 discarded: a build ran on the board during it) | 7027.8 7032.5 / 6982.3 6912.6: **-1.1%** | 7137.8 7147.2 / 7140.2 7119.7: -0.2% |
+| spark-x2.5-4b, two quads | 16346.5 16318.0 16530.8 16349.5 / 16104.2 16085.1 16141.7 16107.8: **-1.6%** | 13451.2 13556.5 13455.5 13632.6 / 13503.1 13476.8 13441.7 13419.6: -0.3% |
+
+So the whole of the prize is about +0.4% of score on the Spark files, less
+whatever a vector erf costs over a vector SiLU: GeGLU at prefill is a 1.7 MB
+elementwise pass as much as it is an `erff`. Left for whoever owns the
+kernel contract; it is not in this section's files.
+
+| | | |
+|---|---|---|
+| SW1 | SwiGLU on the LFM files is memory bound, not arithmetic bound: 0.36 ms a call on the 350M for 295k elements (3.5 MB of traffic, 10 GB/s), 0.80 ms on the 1.2B (7.9 GB/s), where the same vector SiLU does a 230M call at 15 GB/s. `pn_swiglu` splits the flat [T][I] run into four contiguous pieces, so each core reads columns the gate and up matmuls wrote on the other three. Split it the way `mm_worker` splits those matmuls' rows (each core the same column range of every row) and each core reads back what it wrote. Bit-exact (`pn_k_swiglu` is checked to give the same bits wherever the run is cut). Predict swiglu -40% and prefill -1.5% (350M), -1% (1.2B); decode untouched (T = 1 keeps the old split) |
+
+**SW1 measured: under what this compiler can resolve. Not kept.** A probe
+build (a `pn_swiglu_rows` beside `pn_swiglu`, called from `arch/lfm2.c`
+only), bit-exact against C1 (`logits --all` and last-position logits
+identical on the 350M). ABBA, C1 (A) against SW1 (B), 18:52-18:54, 51.6 ->
+59.8 C, 0x0, membw 13.84/13.09/12.98/12.33 -> 13.85/13.32/12.87/12.42:
+
+| | prefill ms, A | B | by quad | decode |
+|---|---|---|---|---|
+| lfm2.5-350m | 1140.4 | 1128.8 (-1.02%) | -1.02 / -1.83 / -1.98% | +0.39% |
+| lfm2.5-230m | 660.2 | 661.0 (+0.12%) | +0.23 / +0.31 / -1.31% | +0.01% |
+| lfm2.5-1.2b | 3829.3 | 3797.8 (-0.82%) | -0.74 / -0.74 / -0.45% | -0.39% |
+
+A third of the predicted -1.5% on the 350M, nothing on the 230M, and every
+number inside the 1.5% that link layout alone moves prefill by on gcc 12
+(the section above measured 2-3% from a commit that touched no LFM code).
+Keeping it would mean a second SwiGLU entry point or a signature change in
+every arch for a gain this clock cannot confirm. Reverted; the memory-bound
+SwiGLU stays priced at 1-2.5% of an LFM prefill, and the whole of it is
+more likely in fusing SiLU into the w_down quantiser's read (the Llama
+section's item 3) than in where the pass runs.
+
+The same objection was checked against the gemv before writing anything
+there: a q4_0 decode dot two rows at a time, which would share the
+activation's loads at the hidden-1024 widths where the gemv is issue bound,
+is `t4` in "Spark-X2.5 4B on a Pi 5, second pass" (-8.6%, two lockstep rows
+defeat the A76 prefetcher's one stream per core). Not retried.
+
+### The quality record for L1 and S1
+
+`ppl --dump-nll` cannot see L1 or S1 (it runs `pn_forward_logprobs`, which
+keeps every column), so the paired test is taken on the path that changed:
+24 prose prompts cut from this tree's README, 500-900 characters (two to
+four chunks, so the keep-0 chunks and the kept column both run), each
+prompt's last-position distribution from `1546a5a` (A) and from `1546a5a`
++ L1 + S1 + C1 (B), each scored as KL against the same file's fp32 path
+(`PN_NO_I8`) over the ids both top-500 lists share, renormalised. Paired t
+of B - A, on this board, `-c 2048`:
+
+| | mean KL, A | B | t | prompts bit-identical |
+|---|---|---|---|---|
+| spark-x2.5-4b | 6.59394e-4 | 6.59441e-4 | +0.40 | 0 / 24 |
+| spark-x2.5-1.7b | 1.13761e-3 | 1.13585e-3 | -0.28 | 0 / 24 |
+| lfm2.5-1.2b | 3.45673e-3 | 3.45785e-3 | +1.19 | 3 / 24 |
+
+(The avx2 build on the desktop, spark-x2.5-1.7b, the same 24: t = -0.66.)
+|t| < 2 on every file: the kept column's trip through the gemv rather than
+the panel moves the last bit and, once in a while, an int8 rounding step
+downstream of it (Spark-4B's 350-token prompt moved one logit by 1.1e-2),
+and neither direction is closer to fp32 than the other.
+
+## Where this leaves the six files
+
+The README protocol on the final tree (`1546a5a` + L1 + S1 + C1, the build
+this branch gives merged with main), 19:42-19:49, 55.4 -> 63.7 C, 0x0,
+100.00% resident and no swap on every file, five `--no-warm` runs, medians;
+membw at the end 13.86 / 13.38 / 12.76 / 12.41:
+
+| file | prefill tok/s | decode tok/s | MB/token | weights floor at 13.35 GB/s | decode of it | + KV at 512-576 |
+|---|---|---|---|---|---|---|
+| lfm2.5-230m | **774.2** (770.7-776.3) | 73.7 (72.5-74.1) | 161.7 | 12.11 ms | 89.3% | 93% |
+| lfm2.5-350m | **449.3** (449.0-450.1) | 52.4 (52.0-52.6) | 231.9 | 17.37 ms | 91.0% | 93% |
+| lfm2.5-1.2b | **133.5** (125.7-134.0) | 17.4 (17.2-17.7) | 723.4 | 54.19 ms | 94.3% | 95% |
+| lfm2.5-2.6b | **55.6** (55.4-55.9) | 7.8 (7.6-7.8) | 1642.7 | 123.05 ms | 96.0% | 96.5% |
+| spark-x2.5-1.7b | **72.7** (72.1-73.1) | 9.0 (8.8-9.0) | 1402.6 | 105.07 ms | 94.6% | 97% |
+| spark-x2.5-4b, `-c 2048` | **31.3** (31.3) | 4.7 (4.6-4.7) | 2672.9 | 200.22 ms | 94.1% | 97% |
+
+The score, `prefill^0.25 * decode^0.75`, chained through the ABBA windows
+from `e62fe18`: L1 then C1 on the LFM files +1.31 then +1.66% (230M), +1.50
+then +1.20% (350M), +1.22 then +0.98% (1.2B), +0.84 then +0.80% (2.6B);
+S1 on the Spark files +0.66% from prefill alone (the 1.7B's window read
++0.24% because its decode drew +0.57% of noise) and +0.77%. Net of the 2-3%
+of LFM prefill `1546a5a`'s layout took back, which C1's window already
+includes.
+
+What is left, priced and not built:
+
+- **Decode is the gemv.** Every matrix role is within 1-3% of `gemvbench`
+  on the same matrices. The 2.6B and the two Spark files sit at 94-96% of
+  their weight floor and 97% with the KV read; the hidden-1024 LFM files at
+  89-91%, because their q4_0 rows at cols 1024 hold 12.5 GB/s where every
+  other width holds 13.1 (issue at 92% of the two-reader budget, as the
+  q4_0 section's `l1` table said before the kernel existed). R1 and `t4`
+  close the two obvious doors on that: a third reader loses 5-7%, two rows
+  in lockstep lose 8.6%.
+- **A vector GeGLU**: about -1.1% (1.7B) and -1.6% (4B) of Spark prefill by
+  the probe above, 0.2-0.3% of decode; a `kernels.h` entry and a
+  perplexity gate.
+- **Spark-1.7B decode attention**: 3.22 ms a token against a 2.46 ms KV
+  read. Two kv heads over four cores make four items of two query rows,
+  four FMA chains where the A76 wants eight (the llama section's issue
+  story); splitting by position instead (G 4 on every core, a partial
+  softmax merged across items) is worth up to 0.7 ms, 0.7% of decode, and
+  is neither bit-exact nor small. The 4B already runs G 4 per item.
+- **SwiGLU and the w_down quantiser**: 1-2.5% of LFM prefill, 5% extra on
+  Spark's w_down; SW1 above says where the pass runs is not the lever, so
+  the fusion (SiLU inside the quantiser's read) is.
+- The chunk (the Llama section's O2) is still the largest prefill lever
+  on every file here, and still a policy beyond this file.
+
+`1546a5a`'s 2-3% on LFM prefill is a layout effect and not an LFM change;
+a later tree that moves LFM prefill by that much without touching it
+should be read with that in mind. How C1 took more off prefill than the
+conv's own time in the timing build (44 / 60 / 124 ms against 37 / 45 /
+105 ms on the 230M / 350M / 1.2B) is not established here; the explanation
+offered with C1 (the old loop's effect on the caches the out_proj reads)
+was not measured.
+
