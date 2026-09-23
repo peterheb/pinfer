@@ -135,7 +135,7 @@ one file each: the publisher's own quantized GGUF repacked where there is one
 | Granite 4.2-3b, **`q4_k`** from bf16 § ¶, `-c 2048` | 2358 MB | 2210.8 MB | 36.3 tok/s | 5.7 tok/s |
 | K2-Horizon-3.7B, **`q4_k`** + imatrix § ¶, `-c 2048` | 3285 MB | 2918.1 MB | 30.5 tok/s | 4.4 tok/s |
 | Spark-X2.5-1.7B, **`q6_k`** + imatrix § | 1406 MB | 1402.6 MB | 72.0 tok/s | 8.6 tok/s |
-| Spark-X2.5-4B, q4_1 from bf16, `-c 2048` | 2726 MB | 2722.5 MB | 19.8 tok/s | 3.2 tok/s |
+| Spark-X2.5-4B, **`q4_k`** + imatrix § ¶, `-c 2048` | 2676 MB | 2672.9 MB | 30.1 tok/s | 4.7 tok/s |
 | LFM2.5-230M, official QAD-Q4_0 at `--type q4_0` ‡ | 164 MB | 161.7 MB | 648.6 tok/s | **73.9 tok/s** |
 | LFM2.5-350M, official QAD-Q4_0 at `--type q4_0` ‡ | 235 MB | 231.9 MB | 389.3 tok/s | 51.4 tok/s |
 | LFM2.5-1.2B-Instruct, official QAD-Q4_0 at `--type q4_0` ‡ | 727 MB | 723.4 MB | 114.9 tok/s | 17.1 tok/s |
@@ -159,8 +159,10 @@ is 4% larger for 9% of it. The table of what every one measured is in
 Qwen3.5-2B and 4B joined the § rows on 2026-09-22 and were benched that day
 on the same protocol: the 2B's `q6_k` is 10% more bytes than the `q4_1` it
 replaced and still 4% faster to prefill, the 4B's `q4_k` 6% fewer and 14–16%
-faster at both.
-¶ **the six rows marked ¶ were measured on the 8 GB board** (`pi5-8gb`,
+faster at both. Spark-X2.5-4B joined them on 2026-09-23: its `q4_k`+im is
+the `q4_1`'s quality to the digit and 50 MB smaller, and benched beside it
+on the 8 GB board it decodes 3.1% faster and prefills 5.6% slower.
+¶ **the seven rows marked ¶ were measured on the 8 GB board** (`pi5-8gb`,
 metal case, same EEPROM, `tests/membw` within 0.3% of this one at every
 thread count), because a 2–3.3 GB file on a 4 GB board is the page-cache
 regime described below the table and its prefill cannot be read there.
@@ -191,20 +193,18 @@ gated checkpoints; everything else is a plain download.
 
 **The three that need 8 GB have their own numbers.** Same engine, an 8 GB
 Pi 5 in a metal case on bootloader 2025-05-08, `performance`, `-c 2048`,
-three runs each. The Granite row's first run was a cold page cache off the SD
-card and is given separately because it is the card and not the model; the
-two rows dated 2026-09-22 read the file once before the three runs, the
-protocol the § rows use:
+three runs each, the file read once first, the protocol the § rows use (the
+Granite row, rebuilt on 2026-09-23, is five runs):
 
 | model | file | read/token | prefill | decode | peak RSS |
 |---|---|---|---|---|---|
-| Granite 4.2-8b, q4_1 from bf16 | 5678 MB | 5418.8 MB | 16.2 tok/s (12.0 cold) | **2.3 tok/s** | 5.94 GB |
+| Granite 4.2-8b, `q4_k` + imatrix from bf16, 2026-09-23 | 5639 MB | 5405.1 MB | 15.3 tok/s | **2.4 tok/s** | 5.69 GB |
 | Qwen3.5-9B, `q4_k` from bf16, rebuilt 2026-09-22 | 5754 MB | 5174.9 MB | 17.0 tok/s | **2.4 tok/s** | 5.34 GB |
 | MiMo-V2.6-Distill-Qwen-9B, `q4_k` from bf16, 2026-09-22 | 5754 MB | 5175.0 MB | 17.0 tok/s | **2.4 tok/s** | 5.34 GB |
 
 Nothing surprising happens at this size, which is the result. `tests/membw`
 on that board reads 13.83/13.40/12.99/12.34 GB/s at one to four readers, and
-Granite's 5418.8 MB in 442.1 ms is **12.26 GB/s, 91.5% of the two-reader
+Granite's `q4_1`, 5418.8 MB in 442.1 ms, was **12.26 GB/s, 91.5% of the two-reader
 figure decode actually uses** — a *higher* fraction than MiniCPM5-1B's 86% on
 the 4 GB board, because F is a fixed cost per layer and a 5.4 GB file
 amortises it over eight times the bytes. The 9.8 GB of zram swap is touched
@@ -242,7 +242,7 @@ the lever. The `q4_k` that replaced it pulled that lever: the embedding and head
 are 521 MB of `q6_k`, the file is 177 MB smaller, and the same model is 2.33%
 from its `q8_0` where the `q4_1` was 4.85%. The other `-c 2048` rows are the same story one
 step back from the edge, and it shows in the spread: the five runs behind
-Spark-X2.5-4B's median ran 0.5–4.1 tok/s, Granite 4.2-3b's 1.9–5.0 and
+Spark-X2.5-4B's `q4_1` median on this board ran 0.5–4.1 tok/s, Granite 4.2-3b's 1.9–5.0 and
 Llama-3.2-3B's 2.5–5.3, because a 2.2–2.8 GB file does not reliably survive
 in the cache from one process to the next on a 4 GB board. The top of each
 range is what the board does with the weights resident — Spark-X2.5-4B at 4.1
@@ -931,6 +931,7 @@ same text, against a `q8_0` or `f32` build of the *same* checkpoint
 
 | model | what `q4_1` from bf16 costs | t |
 |---|---|---|
+| Spark-X2.5-4B | +4.26% | 3.27 |
 | Qwen3.5-4B | +4.85% | 5.51 |
 | SmolLM3-3B | +5.60% | 4.59 |
 | Spark-X2.5-1.7B | +5.73% | 2.72 |
@@ -1148,10 +1149,12 @@ measured, the smaller taken wherever it costs under about 3%:
 | Llama-3.2-1B | promoted 1017.2, +3.76% | **`q4_k`+im 841.5** | +2.29% | 3.32 | `q6_k`+im 1018.8, +0.48% |
 | SmolLM2-1.7B | promoted 1335.4, +4.11% | **`q4_k`+im 1119.9** | +2.42% | 2.63 | `q6_k`+im 1405.4, +1.83% |
 | Spark-X2.5-1.7B | `q4_1` 1189.8, +5.73% | **`q6_k`+im 1405.7** | +0.19% | 0.31 | `q4_k`+im 1140.8, **+16.45%** — no 4-bit Spark is shippable, below |
+| Spark-X2.5-4B | `q4_1` 2725.6, +4.26% | **`q4_k`+im 2676.0** | +4.33% | 3.95 | `q6_k`+im 3381.6, +0.64% — too big to stay cached on a 4 GB board; no 4-bit rung under 3%, and this one is the `q4_1` to the digit (t 0.05) |
 | SmolLM3-3B | promoted 2413.8, +0.72% | **`q4_k`+im 2021.8** | +1.08% | 1.25 | `q6_k`+im 2527.9, −0.14% |
 | Llama-3.2-3B | promoted 2532.6, +1.45% | **`q4_k`+im 2118.6** | +0.29% | 0.53 | `q6_k` 2640.9, −0.39%; scale search only, same bytes: +0.99% |
 | Granite 4.2-3b | promoted 2792.8 | **`q4_k` 2357.7** | −7.11% vs its plain `q4_1` | −4.06 | `q6_k` 3005.2: +0.55% *against* the `q4_k`, t 0.55; `q4_k`+im, same bytes: +0.67%, t 0.67 |
 | K2-Horizon-3.7B | `q4_1` 3168.3 | **`q4_k`+im 3285.3** | −12.89% vs its plain `q4_1` | −9.58 | `q6_k` 4156.2: +0.24% *against* it, t 0.41 — 8 GB board only |
+| Granite 4.2-8b | `q4_1` 5678.1, +6.59% | **`q4_k`+im 5638.7** | +4.38% | 3.55 | `q6_k` 7215.3, +1.95% — 8 GB board only; scale search alone +6.84%, the `q4_1` again |
 | Qwen3.5-9B | `q4_1` 6072.0, +6.20% (rebuilt with its head) | **`q4_k` 5754.0** | +3.17% | 4.20 | `q6_k` 7374.4, +0.25% — 8 GB board only; no qwen35 imatrix |
 | MiMo-V2.6-Distill-Qwen-9B | new, 2026-09-22 | **`q4_k` 5754.0** | +1.96% | 1.88 | `q6_k` 7374.4, −0.05% — 8 GB board only; no qwen35 imatrix |
 
@@ -1195,7 +1198,11 @@ attention at 4 bits and the MLP at Q6_K the cost is +12.02%, the other way
 round +7.01%, and the two are nearly additive in nats — Spark is broadly
 sensitive to sixteen levels, not to one tensor class, and at sixty-four it is
 fine. So it ships `q6_k`+im and is the one model in the fleet with no 4-bit
-build worth having.
+build worth having. Its 4B sibling, measured on 2026-09-23, says the same
+thing at a size where `q6_k` no longer fits the board: scale-search `q4_k` is
++5.24%, the imatrix brings it to +4.33% (here it helps, −0.87%), and that is
+the plain `q4_1`'s +4.26% to the digit — so it ships as the smaller file,
+3% faster to decode, and Spark's 4-bit floor is Spark's.
 
 One more rebuild that changed nothing, recorded because it was owed: the two
 Granite files above were built before the fused gate/up producer was made to

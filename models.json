@@ -231,20 +231,20 @@
       },
       "build": {
         "file": "granite-4.2-8b.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0",
-        "size_bytes": 5678088768,
-        "size_mb": 5678.1,
+        "recipe": "convert --type q4_k --lmhead q6_k",
+        "size_bytes": 5638701760,
+        "size_mb": 5638.7,
         "bytes_by_type": {
           "f32": 1327104,
-          "q4_1": 5237637120,
-          "q8_0": 436731904
+          "q4_k": 3439853568,
+          "q6_k": 2195128320
         },
-        "imatrix": null,
-        "payload_sha256": "71ca3ea60c29f138360e13a85c3de8c41dc2a16be138f442108fefd29475a7bd",
-        "converter": "pinfer-tools 0.2.0 5cfa283",
-        "converted": "2026-09-15",
+        "imatrix": "granite-4.2-8b.npz",
+        "payload_sha256": "e8d1bd809789c7883381f5c899b2714d9e9a7ba9490bc8af46800e69eae00fbf",
+        "converter": "pinfer-tools 0.2.0 dbd1882",
+        "converted": "2026-09-22",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -256,18 +256,18 @@
       },
       "pi5": null,
       "pi5_8gb": {
-        "read_mb_per_token": 5418.8,
-        "prefill_tok_s": 16.2,
-        "decode_tok_s": 2.3,
+        "read_mb_per_token": 5405.1,
+        "prefill_tok_s": 15.3,
+        "decode_tok_s": 2.4,
         "context": 2048,
-        "peak_rss_kb": 5942416,
-        "measured": "2026-09-16"
+        "peak_rss_kb": 5688624,
+        "measured": "2026-09-23"
       },
       "quality": {
         "reference_max_logit_diff": null,
-        "ppl_vs_f32_pct": 6.59
+        "ppl_vs_f32_pct": 4.38
       },
-      "notes": "Does not fit a 4 GB Pi 5 (5.68 GB); pi5-8gb only. Measured 2026-09-22 in the whole-shelf sweep: q4_1 from bf16 costs +6.59% of perplexity against a q8_0 build of the same checkpoint (t 3.29; 16.35 vs 15.34 on the README text). A rebuild with the 2026-09-22 converter is digest-identical to this file. It reads higher than its 3B sibling (12.60) on that page of prose - the model, not the build. No K-quant ladder yet; the 8 GB board is the only one it fits."
+      "notes": "Does not fit a 4 GB Pi 5; pi5-8gb only. Ships as --type q4_k --imatrix from bf16 (2026-09-23): 5638.7 MB, +4.38% vs q8_0 (t 3.55), -2.08% vs the q4_1 it replaces (t -1.05; +6.59% vs q8_0, t 3.29) at 0.7% fewer bytes. The scale search alone buys nothing on this model (q4_k +6.84%, the q4_1 plus 0.23%, t 0.12): all of the gain is the importance matrix, as on K2-Horizon-3.7B. q6_k is +1.95% (t 2.28) at 7215.3 MB, too much file for an 8 GB board. It still reads higher than its 3B sibling on the README text (16.01 vs 12.60): the model, not the build. pi5-8gb, five --no-warm runs after a cold read, spread under 1%, against the q4_1 benched alongside: decode 2.34 -> 2.37 tok/s, prefill 16.2 -> 15.3 (-6.1%), peak RSS 5.69 GB. The q4_1 is kept at models/experiments/granite-4.2-8b-q4_1.pnf. The imatrix (32 x 512 tokens of wikitext-2, float64 reference) took ~85 min on the CPU and 9.3 min on an RTX 5090 via pinfer-tools --device cuda, bit-identical."
     },
     {
       "id": "k2-horizon-0.9b",
@@ -1693,20 +1693,20 @@
       },
       "build": {
         "file": "spark-x2.5-4b.pnf",
-        "weight_type": "q4_1",
+        "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_1 --lmhead q8_0",
-        "size_bytes": 2725565312,
-        "size_mb": 2725.6,
+        "recipe": "convert --type q4_k --lmhead q6_k",
+        "size_bytes": 2676003712,
+        "size_mb": 2676.0,
         "bytes_by_type": {
           "f32": 6645760,
-          "q4_1": 2359296000,
-          "q8_0": 356515840
+          "q4_k": 1539440640,
+          "q6_k": 1126809600
         },
-        "imatrix": null,
-        "payload_sha256": "0c238c72f061b0ceb71b34b4a48349192a11a08d1a86ddbc4d52ee4a5b07ffb8",
-        "converter": "pinfer-tools 0.2.0 5cfa283",
-        "converted": "2026-09-15",
+        "imatrix": "spark-x2.5-4b.npz",
+        "payload_sha256": "42d64a5c65913e145cdafe07cbee2edbb592715d9ebb32d3516fbc1be43da87a",
+        "converter": "pinfer-tools 0.2.0 dbd1882",
+        "converted": "2026-09-22",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1717,18 +1717,18 @@
         "kv_kb_per_token": 36.0
       },
       "pi5": {
-        "read_mb_per_token": 2722.5,
-        "prefill_tok_s": 19.8,
-        "decode_tok_s": 3.2,
+        "read_mb_per_token": 2672.9,
+        "prefill_tok_s": 30.1,
+        "decode_tok_s": 4.7,
         "context": 2048,
-        "measured": "2026-09-15"
+        "measured": "2026-09-23 on pi5-8gb"
       },
       "pi5_8gb": null,
       "quality": {
         "reference_max_logit_diff": null,
-        "ppl_vs_f32_pct": null
+        "ppl_vs_f32_pct": 4.33
       },
-      "notes": ""
+      "notes": "Ships as --type q4_k --imatrix from bf16 (2026-09-23): 2676.0 MB, +4.33% vs q8_0 (t 3.95) - the plain q4_1 it replaces to the digit (+4.26%, t 3.27; the two paired +0.06%, t 0.05) at 50 MB less. Spark is sensitive at sixteen levels in every tensor class (see spark-x2.5-1.7b), so no 4-bit build gets under the ~3% line: scale-search q4_k is +5.24%. q6_k+imatrix is +0.64% (t 1.66) and q6_k +1.07%, but 3381.6 MB does not stay cached on a 4 GB board. The imatrix helps both K rungs here (-0.87% at q4_k, -0.43% at q6_k), where on the 1.7B it hurt q4_k. pi5-8gb, five --no-warm runs after a cold read, spread under 1.5%, against the q4_1 benched alongside: decode 4.59 -> 4.73 tok/s (+3.1%), prefill 31.9 -> 30.1 (-5.6%), peak RSS 2.81 GB. The q4_1 is kept at models/experiments/spark-x2.5-4b-q4_1.pnf."
     }
   ]
 }
