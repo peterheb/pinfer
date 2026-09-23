@@ -128,8 +128,8 @@ one file each: the publisher's own quantized GGUF repacked where there is one
 | SmolLM2-360M, **q8_0** from bf16 † | 387 MB | 385.8 MB | 317.2 tok/s | 28.7 tok/s |
 | SmolLM2-1.7B, **`q4_k`** + imatrix § | 1120 MB | 1118.7 MB | 61.3 tok/s | 9.9 tok/s |
 | SmolLM3-3B, **`q4_k`** + imatrix § ¶, `-c 2048` | 2022 MB | 2016.9 MB | 42.0 tok/s | 6.3 tok/s |
-| Llama-3.2-1B, **`q4_k`** + imatrix § | 842 MB | 836.6 MB | 113.4 tok/s | 14.4 tok/s |
-| Llama-3.2-3B, **`q4_k`** + imatrix § ¶, `-c 2048` | 2119 MB | 2113.7 MB | 40.9 tok/s | 6.0 tok/s |
+| Llama-3.2-1B, **`q4_k`** + imatrix § | 842 MB | 836.6 MB | 118.5 tok/s | 15.1 tok/s |
+| Llama-3.2-3B, **`q4_k`** + imatrix § ¶, `-c 2048` | 2119 MB | 2113.7 MB | 42.0 tok/s | 6.0 tok/s |
 | Granite 4.0-350m, **`q6_k`** + imatrix § | 292 MB | 289.2 MB | 352.9 tok/s | 39.9 tok/s |
 | Granite 4.0-1b, **`q4_k`** + imatrix § | 1071 MB | 1068.7 MB | 76.9 tok/s | 11.0 tok/s |
 | Granite 4.2-3b, **`q4_k`** from bf16 § ¶, `-c 2048` | 2358 MB | 2210.8 MB | 36.3 tok/s | 5.7 tok/s |
