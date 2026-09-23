@@ -226,6 +226,12 @@ typedef struct pn_ctx {
     uint32_t xq_stride, xqb_stride;
     const float *xq_src;  uint32_t xq_cols, xq_T; int xq_deint;
 
+    /* How many trailing columns of the chunk in flight the caller reads the
+     * final hidden state of: the whole chunk, or one (a prompt's last
+     * position), or none (a chunk before it). pn_first_out says what the
+     * last layer may therefore skip. */
+    uint32_t keep;
+
     /* adapters (core/adapters.c) */
     const struct pn_steer *steer;
     float steer_scale;
@@ -281,7 +287,8 @@ float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all);
  * file's embed.* params. */
 void   pn_embed(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out);
 /* Run n tokens on from c->pos, no logits: the prefix of something a later
- * call will finish. Dies on a context overflow. */
+ * call will finish. Dies on a context overflow. Of the final hidden state it
+ * leaves only the last position's in c->x, which is all a caller reads. */
 void   pn_prefill(pn_ctx *c, const int32_t *tokens, uint32_t n);
 /* Run n tokens on from c->pos and answer with the logits of `nrows` named
  * lm_head rows at the last position, out[i] = logit(rows[i]). A reranker
@@ -334,6 +341,16 @@ void pn_rope(pn_ctx *c, float *v, uint32_t T, uint32_t p0, uint32_t spec,
  * [T][n_kv_heads*head_dim]. */
 void pn_attn(pn_ctx *c, uint32_t l, const float *q, const float *k,
              const float *v, uint32_t T, uint32_t p0, float *out);
+/* The same, attending only columns t0..T-1: all T columns of k and v are
+ * stored, and q and out hold the T - t0 attended rows. t0 == T stores only. */
+void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
+                  const float *v, uint32_t T, uint32_t p0, uint32_t t0, float *out);
+/* The first column of a T-column chunk whose output layer l has to produce.
+ * 0 for every layer but the last; there, whatever the caller will not read
+ * (c->keep) can be skipped, as long as the layer still stores every column's
+ * K and V. An arch that ignores this computes columns nobody reads, which is
+ * correct and slower. */
+uint32_t pn_first_out(const pn_ctx *c, uint32_t l, uint32_t T);
 void pn_add(pn_ctx *c, float *a, const float *b, size_t n);        /* a += b */
 void pn_swiglu(pn_ctx *c, float *a, const float *b, size_t n);     /* a = silu(a) * b */
 void pn_geglu(pn_ctx *c, float *a, const float *b, size_t n);      /* a = gelu(a) * b, erf form */

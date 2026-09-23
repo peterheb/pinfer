@@ -99,31 +99,36 @@ static void llama_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
     llama_layer *L = (llama_layer *)m->layers + l;
     const llama_cfg *g = &g_cfg;
     float *q = c->s[0], *k = c->s[1], *v = c->s[2], *att = c->s[3];
+    /* Every column's K and V, but only columns t0.. onward past that: t0 is 0
+     * except on the last layer of a prompt, where nothing reads the others. */
+    uint32_t t0 = pn_first_out(c, l, T), n = T - t0;
+    float *x = c->x + (size_t)t0 * m->hidden, *xn = c->xn + (size_t)t0 * m->hidden;
 
     pn_rmsnorm_g(c, c->xn, c->x, &L->attn_norm, T, m->hidden, m->norm_groups);
-    pn_matmul(c, q, c->xn, &L->wq, T);
+    if (n) pn_matmul(c, q, xn, &L->wq, n);
     pn_matmul(c, k, c->xn, &L->wk, T);
     pn_matmul(c, v, c->xn, &L->wv, T);
     if (g->qk_norm) {
         /* per head, over head_dim: the heads are contiguous inside a row, so
          * T*n_heads rows of head_dim is exactly the same memory */
-        pn_rmsnorm(c, q, q, &L->q_norm, T * g->n_heads, g->head_dim);
+        pn_rmsnorm(c, q, q, &L->q_norm, n * g->n_heads, g->head_dim);
         pn_rmsnorm(c, k, k, &L->k_norm, T * g->n_kv_heads, g->head_dim);
     }
     if (!nope(g, l)) {
-        pn_rope(c, q, T, p0, g->rope, g->n_heads, g->head_dim, g->q_dim);
+        pn_rope(c, q, n, p0 + t0, g->rope, g->n_heads, g->head_dim, g->q_dim);
         pn_rope(c, k, T, p0, g->rope, g->n_kv_heads, g->head_dim, g->kv_dim);
     }
-    pn_attn(c, l, q, k, v, T, p0, att);
-    pn_matmul(c, c->xn, att, &L->wo, T);
-    pn_add(c, c->x, c->xn, (size_t)T * m->hidden);
+    pn_attn_from(c, l, q, k, v, T, p0, t0, att);
+    if (!n) return;
+    pn_matmul(c, xn, att, &L->wo, n);
+    pn_add(c, x, xn, (size_t)n * m->hidden);
 
-    pn_rmsnorm_g(c, c->xn, c->x, &L->ffn_norm, T, m->hidden, m->norm_groups);
-    pn_matmul(c, c->s[4], c->xn, &L->w_gate, T);
-    pn_matmul(c, c->s[5], c->xn, &L->w_up, T);
-    pn_swiglu(c, c->s[4], c->s[5], (size_t)T * g->intermediate);
-    pn_matmul(c, c->xn, c->s[4], &L->w_down, T);
-    pn_add(c, c->x, c->xn, (size_t)T * m->hidden);
+    pn_rmsnorm_g(c, xn, x, &L->ffn_norm, n, m->hidden, m->norm_groups);
+    pn_matmul(c, c->s[4], xn, &L->w_gate, n);
+    pn_matmul(c, c->s[5], xn, &L->w_up, n);
+    pn_swiglu(c, c->s[4], c->s[5], (size_t)n * g->intermediate);
+    pn_matmul(c, xn, c->s[4], &L->w_down, n);
+    pn_add(c, x, xn, (size_t)n * m->hidden);
 }
 
 const pn_arch pn_arch_llama = { "llama", llama_bind, llama_layer_fwd };

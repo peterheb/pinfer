@@ -681,8 +681,77 @@ static void attn_worker(void *ud, int idx, int nth) {
     }
 }
 
-void pn_attn(pn_ctx *c, uint32_t l, const float *q, const float *k,
-             const float *v, uint32_t T, uint32_t p0, float *out) {
+/* A prompt chunk, where the item above is the wrong shape. Its G rows are
+ * the query heads of one column, and a model with two of them per kv head
+ * (Qwen3) converts every K and V element from fp16 to feed two FMAs, on two
+ * dependent chains sixteen deep: 19.6 GMAC/s, a quarter of the fp32 peak and
+ * a fifth of an embedding pass. Here an item is one query head over a block
+ * of PN_ATTN_CB columns instead. That head's rows in consecutive columns sit
+ * q_stride apart in q and out alike, so the same two kernels take the whole
+ * block as their G, with nothing gathered: each converted element feeds
+ * PN_ATTN_CB rows.
+ *
+ * Column t of the block sees positions [0, p0+t], so the block's first
+ * column sets a run every row shares and each later row has up to CB-1 more.
+ * Those go through the same kernels as a triangle: position n+d-1 for rows d
+ * and after. Bit-exact against the item above: a score is its own dot, the
+ * row max is a max over the same values, and every output element takes the
+ * same FMAs in the same ascending position order, split at a different
+ * place. Only full-attention layers: a window gives every column a different
+ * first position and a ring that wraps, and those keep the item above.
+ *
+ * Only below four query heads per kv head, too. G rows keep 2G FMA chains in
+ * flight and the A76 wants eight (two pipes, four cycles), so from four up
+ * the item above is not latency bound and the block only adds its triangle:
+ * against the item above, prefill +0.7% slower on MiniCPM5 (G = 8, both
+ * files, 3/3 quads) and flat on K2-Horizon-0.9B (G = 4), where Qwen3 (G = 2)
+ * is 7-10% faster. backend/neon-dp/CLIMB.md, A1 and A1b. */
+#ifndef PN_ATTN_CB
+#define PN_ATTN_CB 8
+#endif
+
+static void attn_block_worker(void *ud, int idx, int nth) {
+    attn_job *a = ud;
+    pn_ctx *c = a->c;
+    const pn_layer_geom *g = &c->m->geom[a->l];
+    uint32_t hd = g->head_dim, nh = g->n_heads, grp = nh / g->n_kv_heads;
+    pn_kv *kv = &c->kv[a->l];
+    float scale = 1.0f / sqrtf((float)hd);
+    uint32_t nblk = (a->T + PN_ATTN_CB - 1) / PN_ATTN_CB, total = nblk * nh;
+    float *scores = c->scores + (size_t)idx * c->scores_stride;
+    uint32_t srow = c->max_ctx + 64;
+
+    for (uint32_t it = (uint32_t)idx; it < total; it += (uint32_t)nth) {
+        uint32_t h = it % nh, t0 = (it / nh) * PN_ATTN_CB;
+        uint32_t R = a->T - t0 < PN_ATTN_CB ? a->T - t0 : PN_ATTN_CB;
+        uint32_t n = a->p0 + t0 + 1;               /* what every row sees */
+        const float *q = a->q + (size_t)t0 * a->q_stride + (size_t)h * hd;
+        float *o = a->out + (size_t)t0 * nh * hd + (size_t)h * hd;
+        const uint16_t *kb = kv->k + (size_t)(h / grp) * kv->cap * hd;
+        const uint16_t *vb = kv->v + (size_t)(h / grp) * kv->cap * hd;
+
+        float rowmax[PN_ATTN_CB];
+        for (uint32_t r = 0; r < R; r++) rowmax[r] = -INFINITY;
+        pn_k_attn_scores_n(scores, srow, q, a->q_stride, R, kb, hd, n, hd, scale, rowmax);
+        for (uint32_t d = 1; d < R; d++)
+            pn_k_attn_scores_n(scores + (size_t)d * srow + n + d - 1, srow,
+                               q + (size_t)d * a->q_stride, a->q_stride, R - d,
+                               kb + (size_t)(n + d - 1) * hd, hd, 1, hd, scale,
+                               rowmax + d);
+        for (uint32_t r = 0; r < R; r++)
+            pn_k_softmax_row(scores + (size_t)r * srow, n + r, rowmax[r]);
+
+        for (uint32_t r = 0; r < R; r++) memset(o + (size_t)r * nh * hd, 0, hd * sizeof(float));
+        pn_k_attn_accum_n(o, nh * hd, R, scores, srow, vb, hd, n, hd);
+        for (uint32_t d = 1; d < R; d++)
+            pn_k_attn_accum_n(o + (size_t)d * nh * hd, nh * hd, R - d,
+                              scores + (size_t)d * srow + n + d - 1, srow,
+                              vb + (size_t)(n + d - 1) * hd, hd, 1, hd);
+    }
+}
+
+void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
+                  const float *v, uint32_t T, uint32_t p0, uint32_t t0, float *out) {
     const pn_layer_geom *g = &c->m->geom[l];
     uint32_t q_stride = g->n_heads * g->head_dim, kv_stride = g->n_kv_heads * g->head_dim;
     if (g->n_heads / g->n_kv_heads > PN_MAX_GROUP)
@@ -691,7 +760,18 @@ void pn_attn(pn_ctx *c, uint32_t l, const float *q, const float *k,
     pn_act_drop(c);
     attn_job a = { c, l, T, p0, q, k, v, q_stride, kv_stride, out };
     pn_parallel_for(T, T * kv_stride, attn_store, &a);
-    pn_pool_run(attn_worker, &a);
+    if (t0 >= T) return;
+    /* the workers attend a->T columns from a->p0, reading q and writing out
+     * from their first row, so the attended columns are just a shorter chunk */
+    a.T = T - t0;
+    a.p0 = p0 + t0;
+    int block = a.T > 1 && !g->window && g->n_heads / g->n_kv_heads < 4;
+    pn_pool_run(block ? attn_block_worker : attn_worker, &a);
+}
+
+void pn_attn(pn_ctx *c, uint32_t l, const float *q, const float *k,
+             const float *v, uint32_t T, uint32_t p0, float *out) {
+    pn_attn_from(c, l, q, k, v, T, p0, 0, out);
 }
 
 /* -------------------------------------------------------- elementwise -- */
@@ -942,9 +1022,26 @@ void pn_gated_delta(pn_ctx *c, uint32_t l, const float *q, const float *k,
 
 /* -------------------------------------------------------------- forward -- */
 
-static void forward_chunk(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t p0) {
+/* A prompt's prefill reads one column of the last layer's output, the last
+ * position's, and a chunk before the prompt's last reads none; the last layer
+ * still has to store every column's K and V for the tokens that follow.
+ * On a llama block that leaves wk and wv of the last layer's seven matmuls
+ * running over the whole chunk. A Pi 5, 512-token prefill: -3.7 to -4.6% on
+ * MiniCPM5-1B (24 layers), -3.8% on K2-Horizon-0.9B (28), -1.8% on
+ * MiniCPM5-2B (42); a Qwen3-Embedding batch -2.9% (backend/neon-dp/CLIMB.md,
+ * T1). The one column that is kept goes through the decode kernels rather
+ * than the panel, which on some shapes rounds differently in the last bit. */
+uint32_t pn_first_out(const pn_ctx *c, uint32_t l, uint32_t T) {
+    return l + 1 == c->m->n_layers && c->keep < T ? T - c->keep : 0;
+}
+
+/* `keep`: how many trailing columns of the chunk the caller will read the
+ * final hidden state of - T, 1 or 0. */
+static void forward_chunk(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t p0,
+                          uint32_t keep) {
     pn_model *m = c->m;
     size_t erow = pn_row_bytes(m->embedding.type, m->hidden);
+    c->keep = keep;
     pn_act_drop(c);
     for (uint32_t t = 0; t < T; t++)
         pn_k_dequant_row(c->x + (size_t)t * m->hidden,
@@ -978,7 +1075,7 @@ void pn_prefill(pn_ctx *c, const int32_t *tokens, uint32_t n) {
     while (done < n) {
         uint32_t T = n - done;
         if (T > PN_CHUNK) T = PN_CHUNK;
-        forward_chunk(c, tokens + done, T, c->pos + done);
+        forward_chunk(c, tokens + done, T, c->pos + done, done + T == n);
         done += T;
     }
     c->pos += n;
@@ -1009,7 +1106,7 @@ float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all) {
     while (done < n) {
         uint32_t T = n - done;
         if (T > PN_CHUNK) T = PN_CHUNK;
-        forward_chunk(c, tokens + done, T, c->pos + done);
+        forward_chunk(c, tokens + done, T, c->pos + done, T);
         chunk_logits(c, T);
         for (uint32_t t = 0; t < T; t++)
             memcpy(all + (size_t)(done + t) * m->vocab,
@@ -1063,7 +1160,7 @@ void pn_forward_logprobs(pn_ctx *c, const int32_t *tokens, const int32_t *target
     while (done < n) {
         uint32_t T = n - done;
         if (T > PN_CHUNK) T = PN_CHUNK;
-        forward_chunk(c, tokens + done, T, c->pos + done);
+        forward_chunk(c, tokens + done, T, c->pos + done, T);
         chunk_logits(c, T);
         for (uint32_t t = 0; t < T; t++) {
             float *lg = c->logits_all + (size_t)t * m->vocab;

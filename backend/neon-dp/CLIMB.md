@@ -6120,3 +6120,454 @@ Prefill, priced and not built, largest first:
 4. Anything under ~1.5% of prefill cannot be established on the engine's
    clock on this compiler, because P3 moved +1.5% in one link and -0.6% in
    another.
+
+# Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B on pi5c: the objective is a batch, not a token — 2026-09-23
+
+Board: **pi5c** (4 GB Pi 5, NVMe, all-metal case), EEPROM 2025-05-08,
+kernel 6.12.25+rpt-rpi-2712 (16 KB pages), `performance`, **gcc 12.2.0
+(Debian 12.2.0-14+deb12u1)**, so no `PN_PANEL_ASM`. Tree `16beb7e`.
+`tests/membw` 13.83 / 13.35 / 12.80 / 12.31 GB/s at 1-4 readers. Files, both
+llama arch, q8_0 throughout (`--lmhead q8_0`), 28 layers, hidden 1024, 16 q
+heads / 8 kv heads of 128, intermediate 3072, tied embedding:
+
+| file | bytes | serves |
+|---|---|---|
+| `qwen3-embedding-0.6b.pnf` | 636795456 | `pinfer embed`, `/v1/embeddings`: `pn_embed`, last-token pooling |
+| `qwen3-reranker-0.6b.pnf` | 636795776 | `pinfer rerank`, `/v1/rerank`: `pn_forward_rows`, two lm_head rows |
+
+## The objective, chosen before measuring
+
+Neither file ever decodes. `pn_embed` resets the context, runs the whole input
+through `pn_prefill` in `PN_CHUNK` = 64 column chunks, and final-norms the
+last position; `pn_forward_rows` does the same from wherever the shared
+rerank head left the context and dots two lm_head rows. So `pinfer bench`'s
+decode number measures a path these files never take, and its 512-token
+prefill is one clean multiple of the chunk where real inputs are not. What a
+user waits for is a whole request, and the three a RAG user actually makes
+are different shapes:
+
+| | workload | why this shape |
+|---|---|---|
+| **E1** index | `pinfer embed --file`, 24 passages of this tree's README prose, 850-1100 chars each, 7450 tokens (~310 a passage, so 4 full chunks + a 54-column tail) | building the index: throughput over typical RAG chunks (256-512 tokens) |
+| **E2** query | `pinfer embed`, 16 questions with the file's own instruction prefix, 446 tokens (~28 each, one short chunk) | the latency a user sees per question; one chunk shorter than 64, so the per-call costs (weights re-streamed from DRAM, pool barriers, the tail) weigh most here |
+| **R1** rerank | `pinfer rerank --query`, one query against 20 of the same passages, 7811 tokens of which 6403 fed (the ~70-token head is reused) | the reranker's real call: a head once, then a ~320-token tail per document |
+
+Measured on the command's own clock (the line it prints: model load and
+page-cache warming excluded, per-input tokenise, forward, pool and output
+included). The CLI and the server run the same `pn_embed` / `rerank_one`
+loop per input, so this is the server's number minus HTTP and JSON. Reported
+as ms and as tok/s at those lengths, which is the second number the brief
+asks for: prefill throughput at ~310 and ~28 tokens, not at 512.
+
+**Score**: the three wall times, each compared paired (ABBA, same window,
+page cache dropped, both files read once per quad). A change is kept if it
+moves E1 or R1 by more than the quad spread without costing E2, or E2 without
+costing the others. `tests/kcheck` must pass; output hashes (`embed` on the
+embedder, `rerank` on the reranker, `logits --all` on a llama chat file)
+decide whether a change is bit-exact; if it is not, `tests/embedcheck.py`,
+`tests/rerankcheck.py` and `tests/stsbcheck.py` against the fp32 checkpoint
+decide whether it is kept.
+
+A trial run of the three before any window, to size them: E1 31688 ms
+(235 tok/s), E2 1732 ms (108 ms a query, 258 tok/s), R1 30481 ms (1.52 s a
+document, 210 tok/s fed). Two things already show: E2's short chunk runs
+*faster* per token than E1's full ones, and a two-token `embed "hello"` takes
+47.9 ms, which is the weights streamed once at four readers (~440 MB of layer
+weights at 12.3 GB/s = 36 ms) plus 12 ms of everything else.
+
+## Baseline, one window, same binary on both sides
+
+`abwl.sh`: per quad the page cache dropped, both files read once, then the
+three workloads for binary A, B, B, A. A and B are copies of one build, so
+the quad deltas are the instrument's own spread.
+
+| 15:42-15:51, 47.7 -> 63.7 C, 0x0, membw 13.83/13.31/12.83/12.35 -> 13.84/13.37/12.86/12.44 | ms (8 runs) | median | per item | tok/s | control quad deltas |
+|---|---|---|---|---|---|
+| E1, 24 passages, 7450 tokens | 31244 .. 31629 | **31384** | 1308 ms a passage | **237.4** | -0.87 / +0.05% |
+| E2, 16 queries, 446 tokens | 1708 .. 1788 | **1712** | 107.0 ms a query | **260.5** | -0.18 / -2.16% |
+| R1, 20 documents, 6403 fed | 29592 .. 29897 | **29652** | 1483 ms a document | **215.9** | +0.15 / +0.24% |
+
+So a change has to clear about 1% on E1 and R1 and about 2% on E2.
+
+## Where a passage goes
+
+A timing build (`clock_gettime` around every op of `llama_layer_fwd`, and
+around the three phases of `attn_worker` on pool thread 0; not committed),
+E1 and eight of E2's queries:
+
+| | E1, 7450 tokens: ms | % | E2, 8 queries, 228 tokens: ms | % |
+|---|---|---|---|---|
+| wq (with the q/k/v quantise) | 2994 | 9.5 | 103.5 | 11.9 |
+| wk, wv | 1503 + 1504 | 9.6 | 52.0 + 51.1 | 11.9 |
+| **attention** | **6741** | **21.5** | 28.6 | 3.3 |
+| wo | 3158 | 10.1 | 109.5 | 12.6 |
+| gate, up | 4480 + 4448 | 28.5 | 154.2 + 151.2 | 35.0 |
+| swiglu | 680 | 2.2 | 15.5 | 1.8 |
+| w_down | 4982 | 15.9 | 180.7 | 20.7 |
+| norms, q/k norm, rope, adds | 896 | 2.9 | 26.9 | 3.1 |
+
+The matmuls run at **139 GMAC/s** on E1 (wk: 1M MACs a token x 28 layers x
+7450 tokens in 1503 ms), which is the panel's rate in `gemvbench` on the
+Llama section's q4_k. Attention does not: at ~310-token passages it is
+16 heads x 128 x 2 x ~155 positions = 0.64M MACs a token a layer, 132 GMAC
+over E1, in 6741 ms: **19.6 GMAC/s, a quarter of the 77 GMAC/s fp32 FMA peak
+of four A76s at 2.4 GHz**. Inside it, on pool thread 0: scores 3009 ms,
+softmax 330, accumulate 3115, the K/V store 207.
+
+Why, from the kernel: Qwen3 has **two** query heads per kv head. A work item
+is one (column, kv head) and hands `pn_k_attn_scores_n` G = 2 rows, so every
+K element converted from fp16 feeds two FMAs, and the two rows' four
+accumulator chains are sixteen FMAs deep at four cycles each: 64 cycles a
+position for 256 MACs, latency bound. `pn_k_attn_accum_n` at G = 2 does two
+FCVTLs and two loads for every eight FMAs. The Llama section priced this at
+7% of a 1B's prefill with G = 4; at G = 2, head_dim 128 and a hidden size
+of only 1024, it is a fifth of these files' work.
+
+## Hypotheses, written before the edit
+
+| | | |
+|---|---|---|
+| A1 | prefill attention, in core: a work item becomes (a block of CB columns, one query head) rather than (one column, one kv head). The CB columns' query rows for one head are `q_stride` apart and their output rows `n_heads*head_dim` apart, both uniform, so the existing `pn_k_attn_scores_n` / `pn_k_attn_accum_n` take all CB as their G with no gather and no new entry point: every K and V element converted feeds CB rows, and CB independent chains replace two. The positions the later columns of a block see beyond the first one's (at most CB-1) go through the same two kernels in a triangle of one-position calls. Bit-exact by construction: each score is its own dot, the row max is a max over the same set, and every output element takes the same FMAs in the same ascending position order. Decode (T = 1) and windowed layers keep the old item. Predict at CB = 8: scores and accumulate each ~1.6x faster, attention 6.7 -> ~4.3 s of E1, **E1 and R1 -7%**, E2 about -1% |
+| A2 | the last layer of a pooled forward (`pn_embed`, `pn_forward_rows`) needs every column's K and V but only the last column's output. Predict ~3% of E1/E2/R1 (13 of a layer's 15M MACs a token, of 28 layers), less the one-column stream of that layer's weights (~1 ms a call). Not built until A1 is settled; it changes arch code |
+
+### A1 measured: E1 -7.1%, R1 -9.9%, bit-exact
+
+Output identity, base (`16beb7e`) against A1: `embed` over six passages and
+over three short inputs, `rerank --json` over five documents, and
+`logits --all` over 1500 bytes of prose on minicpm5-1b, md5 identical on
+this board; the same four on the desktop's avx2 build (with smollm2-135m
+for the logits). `tests/kcheck` 0 failures. ABBA, base (A) against A1 (B):
+
+| 15:58-16:07, 51.6 -> 64.8 C, 0x0, membw 13.84/13.45/12.90/12.45 -> 13.85/13.40/12.92/12.45 | base ms (4) | A1 ms (4) | by quad | |
+|---|---|---|---|---|
+| E1, 7450 tokens | 31163 31206 31420 31507, med 31313 = 237.9 tok/s | 29043 29046 29135 29325, **med 29090 = 256.1 tok/s** | -7.18 / -6.78% | **-7.1%** |
+| E2, 446 tokens | med 1713.2 | med 1715.9 | +0.25 / +0.09% | flat |
+| R1, 6403 fed | 29591 29607 29635 29742, med 29621 = 216.2 tok/s | 26596 26646 26724 26786, **med 26685 = 239.9 tok/s** | -10.33 / -9.61% | **-9.9%** |
+
+R1 gains more than E1 because every document's tail attends from position
+~70, behind the shared head. E2 does not move: 28 positions of a query are
+3% of its time before and after.
+
+The block width, on the timing build (attention ms over E1, two rounds,
+alternating):
+
+| PN_ATTN_CB | 4 | **8** | 16 | 8, accumulate in fours |
+|---|---|---|---|---|
+| attention | 4812 / 4876 | **4341 / 4358** | 8619 / 8707 | 4462 / 4471 |
+
+Eight, where `pn_k_attn_scores_n` holds sixteen accumulators; at sixteen
+rows it holds thirty-two plus the converted K and spills, and attention is
+slower than before A1. Splitting the accumulate into two four-row calls,
+which keeps its accumulators out of the spill `PN_ACC_DB` warns about,
+reads the V run twice and loses 2.7%. **Kept at CB = 8.** Attention on E1
+6741 -> 4350 ms (-35%), 19.6 -> 30 GMAC/s.
+
+### Not built: A2, and what is left for these two files
+
+The brief changed scope here, to the llama arch as the chat models use it.
+Priced, for whoever returns to the embedders:
+
+- **A2**, the pooled forward's last layer on one column (hypothesis above):
+  ~3% of E1, E2 and R1. It needs `pn_attn` to store T columns of K/V but
+  attend only the trailing ones, and the layer body to know which layer is
+  last, so it touches every arch that has attention; the same trim applies
+  to a chat prompt's prefill (only the last column's logits are read), where
+  on a 16-layer 1B it would be worth up to ~5%, which is the better reason
+  to build it.
+- After A1, E1 is matmuls 79%, attention 15%, the rest 6%. The matmuls run
+  at the panel's own 139 GMAC/s, so what is left there is the chunk (O2 in
+  the Llama section) and the q8_0 panel itself.
+- E2's 28-token query is 92% matmul at 125 GMAC/s against E1's 139: at
+  T = 28 the 440 MB of layer weights (36 ms at four readers) are streamed
+  per query and only partly hidden behind 90 ms of arithmetic.
+
+# The llama arch as the chat models use it: MiniCPM5-2B, K2-Horizon-0.9B, MiniCPM5-1B on pi5c — 2026-09-23
+
+The same board and compiler as the section above (pi5c, gcc 12.2.0, no
+`PN_PANEL_ASM`), tree `8c2a4e1` (A1 above on top of `16beb7e`). The brief
+moved here from the embedders: a pass over `arch/llama.c` as the chat files
+run it, looking for what these files do that Llama-3.2 does not. Objective
+back to the skill's: `pinfer bench --no-warm --draft 0`, 512 prefill and 64
+decode tokens, score `prefill^0.25 * decode^0.75`, ABBA with the page cache
+dropped and the file read once per quad.
+
+| file | bytes | layers | hidden | heads / kv x head_dim (G) | FFN | head | bytes read a decode token |
+|---|---|---|---|---|---|---|---|
+| `minicpm5-2b.pnf` | 1559302144 | 42 | 2048 | 16 / 2 x 128 (8) | 6144 | untied, q6_k | 1405.1 MB |
+| `k2-horizon-0.9b.pnf` | 665053056 | 28 | 1536 | 32 / 8 x 64 (4) | 5120 | untied, q6_k | 607.6 MB |
+| `minicpm5-1b.pnf` | 686040000 | 24 | 1536 | 16 / 2 x 128 (8) | 4608 | untied, q6_k | 569.8 MB |
+
+All three are Q4_K_M GGUF repacks with the same per-role types as the
+Llama-3.2 files: wq, wk, wo, w_gate, w_up q4_k; wv, w_down and lm_head q6_k.
+What differs from Llama-3.2 is shape, not code: no file here takes a branch
+of `arch/llama.c` that Llama-3.2 does not. MiniCPM's muP scalars
+(scale_emb, scale_depth, dim_model_base) are folded into the weights by the
+converter, so they cost nothing at run time; K2-Horizon-0.9B records no
+`norm_groups` (the grouped RMSNorm is the 3.7B's), `qk_norm` is off on all
+three and every head is untied. The shapes that are new: hidden 1536 (six
+q4_k super-blocks a row, 864-byte rows), a q_dim wider than hidden on both
+MiniCPM5 files (wo is 2048 columns into 1536 or 2048 rows), eight query
+heads per kv head on MiniCPM5, and kv matrices of only 256 rows.
+
+## A1 on these files, and A1b
+
+A1 changes the prefill attention item for every llama-block file, so the
+first window here is `16beb7e` (A) against A1 (B), three quads a file,
+16:20-16:27, 46.6 -> 61.5 C, 0x0, membw 13.84-13.85 / 13.27-13.48 /
+12.84-12.96 / 12.38-12.51:
+
+| | prefill ms, A | B | by quad | decode ms, A | B | by quad |
+|---|---|---|---|---|---|---|
+| minicpm5-2b (G 8) | 8533.5 = 60.00 tok/s | 8594.6 | **+1.14 / +0.90 / +0.62%** | 7300.1 = 8.77 tok/s | 7276.2 | +0.43 / -1.30 / +0.53% |
+| k2-horizon-0.9b (G 4) | 4090.0 = 125.18 | 4093.1 | -0.80 / -0.24 / +0.18% | 3313.8 = 19.31 | 3325.4 | +0.85 / +0.13 / +1.12% |
+| minicpm5-1b (G 8) | 3101.8 = 165.07 | 3123.4 | **+0.76 / +0.62 / +0.67%** | 2940.6 = 21.76 | 2962.7 | +1.72 / -1.34 / +0.57% |
+
+Decode cannot see A1 (T = 1 keeps the old item), so its column is this
+window's control: about 1.5% of quad spread. Prefill says the block does
+nothing at G = 4 and costs 0.7% at G = 8, which is what the chain count
+predicts. Eight query heads per kv head already hand the old item eight rows
+and sixteen accumulator chains; a block only adds its triangle of
+one-position calls and a K run re-read per head. G rows keep 2G FMA chains
+in flight and the A76 wants eight (two pipes, four-cycle latency), so a
+group under four is latency bound and a group of four or more is not.
+
+| | | |
+|---|---|---|
+| A1b | the block only where the old item is latency bound: `n_heads / n_kv_heads < 4`. Qwen3 (G 2) keeps A1's gain, MiniCPM5 and K2 take the old item (their binaries' attention is then the base's line for line), and Llama-3.2-3B (G 3), the one shipping file in between, should gain | **kept**. Llama-3.2-3B on this board, `16beb7e` (A) against A1b (B), 16:32-16:37, 47.2 -> 59.8 C, 0x0: prefill 12156.3 -> **11925.2 ms (42.12 -> 42.93 tok/s, -1.90%, quads -2.18 / -2.00 / -1.45)**, decode 10725.2 -> 10758.9 (+0.31%, control). Embed and rerank hashes unchanged from A1 on avx2 |
+
+## Where a token goes, engine against instrument
+
+The timing build (per-op `clock_gettime` in `llama_layer_fwd`, the head
+timed in `pn_forward`; A1b in it, not committed), one `bench` each, against
+`tests/gemvbench` with a local name filter (the untied embedding is not a
+decode read and is left out), two readers, medians of nine, 16:38-16:45,
+all 0x0. Decode, ms a token:
+
+| | minicpm5-1b engine | gemvbench | floor | k2-0.9b engine | gemvbench | floor | minicpm5-2b engine | gemvbench | floor |
+|---|---|---|---|---|---|---|---|---|---|
+| wq | 3.53 | 3.42 | 3.19 | 3.95 | 3.98 | 3.71 | 7.76 | 7.75 | 7.43 |
+| wk + wv | 1.01 | 1.03 | 0.89 | 2.15 | 2.23 | 2.07 | 2.21 | 2.46 | 2.07 |
+| wo | 3.41 | 3.44 | 3.19 | 3.95 | 3.91 | 3.71 | **8.32** | 7.76 | 7.43 |
+| gate + up | 14.85 | 14.94 | 14.34 | 19.69 | 19.18 | 18.59 | 44.91 | 45.04 | 44.61 |
+| w_down | 9.23 | 9.10 | 8.81 | 11.50 | 11.63 | 11.42 | 27.96 | 27.73 | 27.41 |
+| lm_head (+ final norm) | 12.40 | 12.41 | 12.34 | 6.09 | 6.11 | 6.08 | 16.28 | 16.55 | 16.45 |
+| **attention** | **2.19** | | 1.08 (13.4 MB KV) | **3.65** | | 2.52 (31.2 MB) | **3.60** | | 1.89 (23.4 MB) |
+| swiglu, norms, adds, rope | 0.52 | | | 0.60 | | | 0.82 | | |
+
+(floors: bytes / 13.33 GB/s two-reader membw; KV at the bench's positions
+512-576, at the four-reader 12.4, since attention runs on the whole pool.)
+Every matmul role is within 1-4% of its floor and the engine within 1% of
+`gemvbench` on the same matrices, except MiniCPM5-2B's wo at +7%; the q6_k
+roles (wv, w_down, lm_head) are no further off than the q4_k ones, so the
+q6_k gemv at two readers is not where these files lose. Against the floor
+of weights plus KV at 13.33 GB/s, the bench's decode (A above) is 95.2% (1B), 92.5% (K2), 94.0% (2B). What
+Llama-3.2 did not show is **decode attention at 1.7-2.1x its KV read**: 1.1
+to 1.8 ms a token. MiniCPM5 has two kv heads, so decode splits each head's
+eight query heads over two items (G = 4 each) and two cores walk the same K
+and V; the loop is issue bound at that size, not DRAM bound.
+
+Prefill, ms of 512 tokens: attention is 356 of 3163 (11.3%, 1B), 532 of 4224
+(12.6%, K2) and 622 of 8658 (7.2%, 2B), at 36, 28 and 36 GMAC/s. The panels
+run at 121-133 GMAC/s (q4_k gate 133, q6_k w_down 121, on the 1B).
+
+The accumulate kernel's frame says why G = 8 is slow: `pn_k_attn_accum_n`
+has 283 q-register loads and stores against the stack in this binary. At
+`PN_ACC_DB` 16 a group of eight holds 8 x 4 = 32 accumulators, all of the
+register file before the converted V row, and the comment at `PN_ACC_DB`
+already records that 32 spill.
+
+| | | |
+|---|---|---|
+| K1 | the accumulate at G >= 8 with a head_dim slice of 8 rather than 16: sixteen accumulators, no spill, the V row walked sixteen times per chunk from L1 instead of eight. Bit-exact (the slice only partitions d; every element takes the same FMAs in the same order). Predict prefill attention -15 to -25% on MiniCPM5 (old item, G 8) and on Qwen3 (A1's block of 8): prefill +1.5% (1B, K2 unaffected at G 4), E1 +2%; decode unaffected (G 4 after the split) |
+
+**K1 measured: the kernel moves, the engine does not. Reverted.** `kcheck`
+0 failures; the spill count in `pn_k_attn_accum_n` drops 283 -> 233 q
+loads/stores (G = 16 keeps the rest). Timing build, two rounds alternating:
+MiniCPM5-1B prefill attention 355.4 / 355.9 -> 340.3 / 338.8 ms (-4.5%),
+Qwen3-Embedding E1 attention 4346 / 4385 -> 4271 / 4238 ms (-2.5%): a
+quarter of what the spill story predicted, so the accumulate at G = 8 was
+not mostly its spills. ABBA, A1b (A) against K1 (B), minicpm5-1b, four
+quads, 16:44-16:46, 52.7 -> 60.9 C, 0x0: prefill 3114.7 -> 3117.9 ms
+(+0.10%; quads +0.02 / -0.07 / +0.16 / +0.11), decode -0.19% (control).
+Fifteen milliseconds of a 3.1 s prefill is under what this compiler's link
+layout moves by itself (the Llama section's P3), and the engine says zero.
+
+## Decode attention: issue, not bytes
+
+The timing build with the three phases of `attn_worker` timed on pool
+thread 0, one bench each (ms over 64 decode tokens / over the 512-token
+prefill):
+
+| | decode: scores | softmax | accum | prefill: scores | softmax | accum |
+|---|---|---|---|---|---|---|
+| minicpm5-1b (decode G 4 after the split, prefill G 8) | 54.8 | 8.3 | 58.1 | 161.8 | 27.9 | 160.5 |
+| k2-horizon-0.9b (G 4) | 87.8 | 19.0 | 89.3 | 245.4 | 65.3 | 216.0 |
+| minicpm5-2b (decode G 4, prefill G 8) | 96.2 | 14.6 | 102.8 | 284.2 | 48.7 | 284.6 |
+
+MiniCPM5's two kv heads made it look as though decode attention paid its
+KV read twice (two items per kv head on two cores). A probe says no: the
+timing build with the head split turned off (one item per kv head, G = 8,
+two cores) takes scores 54.7 -> 86.5 ms and accumulate 58.5 -> 91.1, 1.57x
+the time for twice the rows on half the cores, and decode attention
+132 -> 197 ms. If the duplicated stream were the cost, halving it would have
+paid. So a decode attention item is issue bound: 4 rows x 544 positions x
+128 = 279k MACs in 35.6 us, 3.3 MACs a cycle on a core that issues eight.
+A scheme that splits the scores by position and the accumulate by head_dim
+(bit-exact, each byte read once) would buy the conversion amortisation of
+G = 8 on four cores, about 0.3 ms a token after its two extra barriers:
+priced, not built.
+
+The scores loop at G = 4, head_dim 128 is where the issue goes: each row
+has two accumulator chains sixteen FMAs deep, eight chains in all, so a
+position costs 64 cycles of FMA latency against about 50 of issue, and the
+out-of-order window (the next position's ~190 instructions) cannot cover it.
+
+| | | |
+|---|---|---|
+| Q1 | scores for G <= 4: two cache positions per iteration. Each position keeps its own two chains in the same order, so every score is the same float, bit-exact, but sixteen chains are in flight instead of eight and each query load feeds two positions' FMAs. Predict scores -25 to -35% on G 4 (MiniCPM5 and K2 decode, K2 and Llama-1B prefill), decode +0.5-1% (K2 most), K2 prefill +1-2% |
+
+**Q1 measured: bit-exact, and the wrong side of zero where it matters most.
+Reverted.** `kcheck` 0 failures; `logits --all` and 32 greedy tokens md5
+identical on k2-horizon-0.9b, minicpm5-1b and llama-3.2-3b. Timing build,
+thread-0 scores ms, two rounds alternating, both rounds agreeing to 1%:
+
+| | decode scores, base | Q1 | prefill scores, base | Q1 |
+|---|---|---|---|---|
+| minicpm5-1b (decode G 4, head_dim 128) | 54.8 | **49.9 (-9%)** | 162.9 (G 8, untouched) | 162.1 |
+| k2-horizon-0.9b (G 4, head_dim 64) | 100.7 | **120.7 (+20%)** | 246.2 | **338.6 (+38%)** |
+
+At head_dim 64 the loop is fully unrolled (`GCC unroll 8`, load-bearing for
+the one-position body per h4), and with two positions in it the eight query
+vectors per row stop fitting beside sixteen accumulators. At 128 it gains
+9% of scores, which is 0.08 ms of a 46 ms MiniCPM5-1B token: below anything
+the engine's clock resolves. The latency story was right in direction and
+small in size.
+
+## The last layer of a prompt
+
+What a chat prompt's prefill reads when it is done is one column: the last
+position's final hidden state, for its logits. Every layer below the last
+has to run every column, because the next layer's K and V come out of it;
+the last layer's K and V are needed (the next token attends to them) but its
+q, attention, wo and FFN matter only for the column that is read, and for a
+chunk that is not the prompt's last, for no column at all. On these files
+that is 13 of a llama layer's 15 matmul shares (all but wk and wv) of one
+layer in n_layers.
+
+| | | |
+|---|---|---|
+| T1 | `pn_prefill` tells the chunk how many trailing columns its caller reads (1 for the last chunk, 0 before it); the llama layer body, on the last layer, runs attn_norm, wk, wv, the k norm and rope over all T columns and everything else over only those; `pn_attn` gains a form that stores T columns of K and V and attends only the trailing ones. `pn_forward` with `all`, `pn_forward_logprobs` and every other arch keep every column. Bit-exact if the gemv (T = 1) and the panel produce the same float for a column, which `backend/ref` defining the int8 paths for both is supposed to guarantee; the hashes decide. Predict prefill -3.4% (MiniCPM5-1B, 24 layers; wk+wv are 1.4 of the layer's ~37 matmul-ms), -3.0% (K2, 28), -2.0% (MiniCPM5-2B, 42), and E1 / R1 / E2 on the embedders -2.5 to -3% (28 layers). Decode untouched (T = 1 keeps its one column) |
+
+### T1 measured: prefill -3.7 to -4.6% on the chat files, -3% on the embedders; last-bit rounding on one column
+
+**Not bit-exact everywhere, and why.** `logits` (the last position, which is
+the trimmed path), `logits --all` (untrimmed) and 24 greedy tokens: md5
+identical to A1b on minicpm5-1b and k2-horizon-0.9b on this board and on
+smollm2-135m and llama-3.2-1b on avx2. They differ on llama-3.2-3b's last
+logits and on the Qwen3 embed and rerank outputs, because the one kept
+column now goes through the decode gemv where it went through the panel, and
+on some shapes those two round the last bit differently. How far apart,
+this board, A1b against T1:
+
+| | | |
+|---|---|---|
+| embed, the 24 E1 passages | max abs diff 9e-8 on unit vectors, min cosine 1.0000000000 | q8_0 against fp32 is 0.9985-0.9994 |
+| rerank, the 20 R1 documents | max score diff 7.1e-8, same order | q8_0 against fp32 is 6e-4 |
+| llama-3.2-3b, last position, top 50 | same ids, same order, max logit diff 4e-6 on logits near 20 (1-2 ulp) | |
+| qwen3-reranker as an LM, top 50 | same, 6e-6 | |
+
+`ppl --dump-nll` cannot see this (it runs `pn_forward_logprobs`, which keeps
+every column), and a paired t over differences of 1e-7 is not a test of
+anything, so the table above is the quality record: three to four orders
+below the quantisation the files already carry, and the same arithmetic a
+one-token decode of the prompt's last position would have used.
+`tests/kcheck` 0 failures, `tests/snapcheck` on smollm2-135m and
+spark-x2.5-1.7b ok (the last layer's K and V still land for every position),
+`make check` passes.
+
+ABBA, A1b (A) against T1 (B), three quads a file, 17:06-17:13, 51.6 -> 62.6
+C, 0x0, membw 13.83-13.85 / 13.30-13.47 / 12.74-12.98 / 12.43-12.55:
+
+| | prefill ms, A | B | by quad | decode ms, A | B | by quad | score |
+|---|---|---|---|---|---|---|---|
+| minicpm5-1b | 3141.4 = 162.98 tok/s | **2998.6 = 170.75** | -6.52 / -3.68 / -4.82% | 2951.4 | 2976.8 | +1.64 / +2.54 / +0.38% | +0.52% |
+| minicpm5-1b, again, five quads, 17:21-17:23 | 3118.0 = 164.21 | **3002.9 = 170.50** | -4.51 / -3.96 / -3.50 / -3.41 / -4.04% | 2952.2 | 2951.1 | -0.96 / +0.09 / +0.64 / -1.53 / -0.29% | **+0.97%** |
+| k2-horizon-0.9b | 4129.2 = 123.99 | **3970.6 = 128.95** | -4.21 / -3.92 / -3.83% | 3319.6 | 3328.4 | +0.19 / +0.19 / +0.23% | **+0.78%** |
+| minicpm5-2b | 8542.3 = 59.94 | **8388.6 = 61.04** | -2.07 / -1.59 / -1.86% | 7239.8 | 7293.5 | +0.25 / -0.00 / +0.50% | -0.10% |
+
+Every prefill range is disjoint from its base. Decode cannot see T1 (a
+one-token chunk keeps its one column) and the second MiniCPM5-1B window,
+five quads, reads -0.04%: the first window's +0.86% was the build-to-build
+spread this compiler shows on decode (A1's window, where decode could not
+move either, read -0.33 to +0.75%). The embedders, 17:13-17:21, 60.9 ->
+65.9 C, 0x0:
+
+| | A1b ms | T1 ms | by quad | |
+|---|---|---|---|---|
+| E1, 7450 tokens | 29179.1 = 255.3 tok/s | **28321.7 = 263.0 tok/s** | -2.98 / -3.12% | **-2.9%** |
+| E2, 446 tokens | 1708.4 = 106.8 ms a query | **1679.1 = 104.9** | -2.72 / -1.70% | **-1.7%** |
+| R1, 6403 fed | 26730.4 | **25866.5 = 247.5 tok/s** | -2.96 / -3.48% | **-3.2%** |
+
+Against the predictions: MiniCPM5-1B beat its -3.4% because its last layer
+was also paying the prefill attention of 511 columns, K2 likewise; E2 gains
+least because a 28-token query now streams the last layer's wq, wo and FFN
+once at T = 1 (about 1 ms at two readers) instead of inside the panel.
+**Kept.**
+
+## Where this leaves the llama arch on a Pi 5
+
+| | prefill tok/s, `16beb7e` | now | decode tok/s | score |
+|---|---|---|---|---|
+| minicpm5-1b | 164.2-165.1 | **170.5-170.8** (T1) | 21.7, unchanged | +1.0% |
+| k2-horizon-0.9b | 124.0-125.2 | **129.0** (T1) | 19.3, unchanged | +0.8% |
+| minicpm5-2b | 59.9-60.0 | **61.0** (T1) | 8.8, unchanged | +0.4% (prefill only; the window read -0.1% on decode noise) |
+| llama-3.2-3b | 42.1 | 42.9 (A1b; T1 not benched on it) | 5.97, unchanged | |
+| Qwen3 embed E1 / query E2 / rerank R1 | 237.4 tok/s / 107.0 ms / 1483 ms a doc | **263.0 tok/s / 104.9 ms / 1293 ms a doc** (A1 + T1) | | |
+
+What these files do that Llama-3.2 does not, answered:
+
+- **The q6_k-heavy MiniCPM5 gemv at two readers is at its floor.** Every
+  q6_k role (wv, w_down, the untied q6_k head) is 1-4% off its byte floor,
+  no worse than the q4_k roles, and the engine is within 1% of
+  `gemvbench` on each. The prefill panel runs q6_k w_down at 121 GMAC/s
+  against q4_k's 133, as on Llama-3.2, and nothing here moved that.
+- **Nothing in `arch/llama.c` is file-specific on the engine's clock.**
+  MiniCPM's scalars are folded at convert time, K2-Horizon-0.9B has no
+  grouped norm (the 3.7B does, and it is the same two passes over the row,
+  cut in two), and tied against untied heads is a question of which
+  tensor `lm_head` names. The arch-level cost these files did show is the
+  one every llama file had: the last layer computing columns nobody reads,
+  now T1.
+- **The per-token F.** Decode sits at 95.2% (MiniCPM5-1B), 92.5% (K2),
+  94.0% (MiniCPM5-2B) of the weights-plus-KV floor. What is left is decode
+  attention at 1.4-2x its KV read (1.1-1.7 ms a token, issue bound, not
+  duplicated DRAM traffic: the head-split probe above), 1-4% of matrix
+  ramps, and 0.5-0.8 ms of elementwise work. K2 carries the largest KV of
+  the three (8 kv heads x 64 x 28 layers, 56 KB a position), which is why it
+  is furthest from its floor at the bench's position.
+
+Priced and not built, largest first:
+
+1. **The chunk** (the Llama section's O2), still the biggest prefill lever
+   and still a policy with a reach beyond the kernel file.
+2. **Decode attention for G <= 4**, scores split by position and the
+   accumulate by head_dim across the pool: bit-exact, each K/V byte read
+   once, eight-row conversion amortisation; ~0.3 ms of a 46 ms MiniCPM5-1B
+   token after two more barriers per layer.
+3. **Q1 at head_dim 128 only** would be 9% of decode scores there, 0.2% of
+   a token: under the clock.
+4. **SwiGLU and the w_down quantiser**, as priced in the Llama section, and
+   `vdivq_f32` in `silu4` (2.2% of prefill for swiglu on these files).
+5. **K2-Horizon-3.7B** (3285 MB) on this 4 GB board was not tried; whether
+   it stays resident with `-c 2048` wants `tests/resident` first.
+
+For the A72 (Pi 400, `backend/neon`): A1, A1b and T1 are all core, so they
+reach that backend as they are, and T1's saving is arithmetic the A72 is
+slower at, so it should be at least as large there in proportion. A1b's
+gate (G < 4) is argued from the A76's two FMA pipes and four-cycle latency;
+the A72 has the same two pipes and a longer FMA latency, so the same rule
+should hold, but the block's own width (8) was tuned on the A76's register
+use and wants one timing-build sweep on the A72 before it is trusted. The
+Q1 result (a two-position scores loop that spills at head_dim 64 under full
+unrolling) is gcc 12's register allocation, not the A76's, and will repeat
+on any core built with it.
