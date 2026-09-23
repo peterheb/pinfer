@@ -961,61 +961,6 @@ static void chunk_logits(pn_ctx *c, uint32_t T) {
     pn_matmul(c, c->logits_all, c->xn, &m->lm_head, T);
 }
 
-float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all) {
-    pn_model *m = c->m;
-    if (c->pos + n > c->max_ctx)
-        pn_die("context overflow: %u + %u > %u", c->pos, n, c->max_ctx);
-
-    uint32_t done = 0;
-    while (done < n) {
-        uint32_t T = n - done;
-        if (T > PN_CHUNK) T = PN_CHUNK;
-        forward_chunk(c, tokens + done, T, c->pos + done);
-        if (all) {
-            chunk_logits(c, T);
-            for (uint32_t t = 0; t < T; t++)
-                memcpy(all + (size_t)(done + t) * m->vocab,
-                       c->logits_all + (size_t)t * m->vocab,
-                       (size_t)m->vocab * sizeof(float));
-        }
-        done += T;
-    }
-    c->pos += n;
-
-    if (all) {
-        memcpy(c->logits, all + (size_t)(n - 1) * m->vocab,
-               (size_t)m->vocab * sizeof(float));
-        return c->logits;
-    }
-    uint32_t last = (n - 1) % PN_CHUNK;
-    pn_act_drop(c);     /* pn_rmsnorm_row writes c->xn behind pn_rmsnorm's back */
-    pn_rmsnorm_row(c->xn, c->x + (size_t)last * m->hidden,
-                   (const float *)m->final_norm.data, m->hidden, m->norm_groups,
-                   m->rms_eps);
-    pn_matmul(c, c->logits, c->xn, &m->lm_head, 1);
-    return c->logits;
-}
-
-void pn_embed(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
-    pn_model *m = c->m;
-    if (n == 0) pn_die("embed: no tokens");
-    if (n > c->max_ctx) pn_die("embed: %u tokens > context %u", n, c->max_ctx);
-    pn_ctx_reset(c);
-    uint32_t done = 0;
-    while (done < n) {
-        uint32_t T = n - done;
-        if (T > PN_CHUNK) T = PN_CHUNK;
-        forward_chunk(c, tokens + done, T, done);
-        done += T;
-    }
-    c->pos = n;
-    /* the same norm pn_forward feeds the lm_head, into the caller's row */
-    uint32_t last = (n - 1) % PN_CHUNK;
-    pn_rmsnorm_row(out, c->x + (size_t)last * m->hidden,
-                   (const float *)m->final_norm.data, m->hidden, m->norm_groups,
-                   m->rms_eps);
-}
-
 void pn_prefill(pn_ctx *c, const int32_t *tokens, uint32_t n) {
     if (c->pos + n > c->max_ctx)
         pn_die("context overflow: %u + %u > %u", c->pos, n, c->max_ctx);
@@ -1029,16 +974,60 @@ void pn_prefill(pn_ctx *c, const int32_t *tokens, uint32_t n) {
     c->pos += n;
 }
 
+/* The final norm of the last position a run of n tokens left in c->x, which
+ * holds only the last chunk, into dst[hidden]. */
+static void last_norm(pn_ctx *c, uint32_t n, float *dst) {
+    pn_model *m = c->m;
+    pn_act_drop(c);     /* pn_rmsnorm_row writes c->xn behind pn_rmsnorm's back */
+    pn_rmsnorm_row(dst, c->x + (size_t)((n - 1) % PN_CHUNK) * m->hidden,
+                   (const float *)m->final_norm.data, m->hidden, m->norm_groups,
+                   m->rms_eps);
+}
+
+float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all) {
+    pn_model *m = c->m;
+    if (!all) {
+        pn_prefill(c, tokens, n);
+        last_norm(c, n, c->xn);
+        pn_matmul(c, c->logits, c->xn, &m->lm_head, 1);
+        return c->logits;
+    }
+    if (c->pos + n > c->max_ctx)
+        pn_die("context overflow: %u + %u > %u", c->pos, n, c->max_ctx);
+
+    uint32_t done = 0;
+    while (done < n) {
+        uint32_t T = n - done;
+        if (T > PN_CHUNK) T = PN_CHUNK;
+        forward_chunk(c, tokens + done, T, c->pos + done);
+        chunk_logits(c, T);
+        for (uint32_t t = 0; t < T; t++)
+            memcpy(all + (size_t)(done + t) * m->vocab,
+                   c->logits_all + (size_t)t * m->vocab,
+                   (size_t)m->vocab * sizeof(float));
+        done += T;
+    }
+    c->pos += n;
+    memcpy(c->logits, all + (size_t)(n - 1) * m->vocab,
+           (size_t)m->vocab * sizeof(float));
+    return c->logits;
+}
+
+void pn_embed(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
+    if (n == 0) pn_die("embed: no tokens");
+    if (n > c->max_ctx) pn_die("embed: %u tokens > context %u", n, c->max_ctx);
+    pn_ctx_reset(c);
+    pn_prefill(c, tokens, n);
+    /* the same norm pn_forward feeds the lm_head, into the caller's row */
+    last_norm(c, n, out);
+}
+
 void pn_forward_rows(pn_ctx *c, const int32_t *tokens, uint32_t n,
                      const int32_t *rows, uint32_t nrows, float *out) {
     pn_model *m = c->m;
     if (n == 0) pn_die("forward_rows: no tokens");
     pn_prefill(c, tokens, n);
-    uint32_t last = (n - 1) % PN_CHUNK;
-    pn_act_drop(c);
-    pn_rmsnorm_row(c->xn, c->x + (size_t)last * m->hidden,
-                   (const float *)m->final_norm.data, m->hidden, m->norm_groups,
-                   m->rms_eps);
+    last_norm(c, n, c->xn);
     /* one dequantised row at a time into the f32 slab the gemm's own f32
      * path uses; the dot is in double, as the norm's sum is */
     size_t rb = pn_row_bytes(m->lm_head.type, m->hidden);
