@@ -93,6 +93,15 @@ against a numpy reference and against HuggingFace. Needs torch and peft, so it
 is not part of `make check`; run it by hand after touching `core/adapters.c`
 or the `.pnv`/`.pna` writers.
 
+**`kquantcheck.py`** — the CUDA K-quant encoder (`kquant_torch.py`) against
+the numpy one, byte for byte, at q4_k and q6_k with and without importance:
+zero, -0, constant, outlier, denormal and tie rows, plus a slice of a
+checkpoint's embedding and first layer. A file must not depend on the machine
+that built it. Skips without torch or CUDA, but finding out costs a torch
+import, so it is `make check-kquant` and not part of `make check`.
+
+    python3 tests/kquantcheck.py ~/pinfer-models/dl/Llama-3.2-1B-Instruct
+
 ## On the board
 
 **`membw.c`** — the memory bandwidth a decode step can actually reach, which
