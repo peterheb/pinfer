@@ -11,6 +11,7 @@
 #   make check-inline             the inline budget is still on (see LTOFLAGS)
 #   make check-snap               snapshot / restore over the model files
 #   make check-json               JSON mode: the automaton, then real answers
+#   make check-kquant             the CUDA K-quant encoder writes numpy's bytes
 #   make check-native             the rest, on the board
 #   make remote HOST=pi           rsync + make + bench over ssh
 #
@@ -361,6 +362,12 @@ sweep: pinfer
 	@[ -n "$(TEXT)" ] || { echo "usage: make sweep TEXT=path/to/page.txt"; exit 2; }
 	@PYTHON="$(PYTHON)" HFDIR="$(firstword $(HFDIRS))" tests/sweep.sh "$(TEXT)" "$(MODELS)"
 
+# The CUDA K-quant encoder against the numpy one, byte for byte, on edge
+# cases and a slice of Llama-3.2-1B when it is here. Not in `check`: it
+# skips at once without torch, but a torch without CUDA costs ~3 s to find out.
+check-kquant:
+	@"$(PYTHON)" tests/kquantcheck.py $(firstword $(foreach d,$(HFDIRS),$(wildcard $(d)/Llama-3.2-1B-Instruct)))
+
 check-native: check tests/membw
 	@echo "run ./tests/membw <model.pnf> and ./pinfer bench <model.pnf> on the board"
 
@@ -379,4 +386,4 @@ clean:
 	      tests/isabench tests/resident tests/q4kbench tests/rowhole
 
 -include $(wildcard core/*.d arch/*.d backend/*/*.d)
-.PHONY: clean check check-c check-inline check-snap check-json check-python check-native remote
+.PHONY: clean check check-c check-inline check-snap check-json check-kquant check-python check-native remote

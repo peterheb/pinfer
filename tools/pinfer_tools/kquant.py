@@ -14,12 +14,16 @@ per-weight weight is qw[col] * sqrt(sigma2 + x^2) with sigma2 = 2 * mean(x^2)
 over the 256-weight super-block, exactly as quantize_row_q4_K_impl does it.
 Without `qw`, Q4_K weights each value by av_x + |x| within its sub-block and
 Q6_K by x^2, which is what the no-imatrix reference paths do.
+
+This file is the reference. When accel.device() names a CUDA device,
+quantize_rows hands Q4_K and Q6_K to kquant_torch.py instead, which writes
+the same bytes (tests/kquantcheck.py) 20-40x faster over a whole convert.
 """
 from __future__ import annotations
 
 import numpy as np
 
-from . import pnf, quant
+from . import accel, pnf, quant
 
 F32 = np.float32
 QK_K = 256
@@ -223,6 +227,10 @@ def _by_rows(fn, x, qw):
 
 
 def quantize_rows(x: np.ndarray, type_: int, qw: np.ndarray | None = None) -> np.ndarray:
+    if type_ in (pnf.Q4_K, pnf.Q6_K) and accel.device() is not None:
+        from . import kquant_torch                     # the same bytes, on the card
+        accel.say("K-quant search")
+        return kquant_torch.quantize_rows(x, type_, qw, accel.device())
     if type_ == pnf.Q4_K:
         return _by_rows(quantize_q4_k, x, qw)
     if type_ == pnf.Q6_K:
