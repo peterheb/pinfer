@@ -79,6 +79,10 @@ def main(argv=None):
                         "comma-separated: --promote wv,w_down. Those two carry most "
                         "of what q4_1 costs (measured; see Options.promote) for "
                         "11-15%% of the bytes. Checkpoint sources only")
+    c.add_argument("--device", default=None, choices=("auto", "cpu", "cuda"),
+                   help="where the K-quant search runs: auto (default; CUDA if PyTorch "
+                   "has it, else numpy), cpu, or cuda. The bytes written are the same. "
+                   "Also PINFER_DEVICE")
     c.add_argument("--name", default=None)
     c.add_argument("--max-seq", type=int, default=0, help="override max_seq_len")
     c.add_argument("--revision", default=None, metavar="SHA",
@@ -127,6 +131,9 @@ def main(argv=None):
     im.add_argument("--chunk", type=int, default=512)
     im.add_argument("--chunks", type=int, default=32, help="how many chunks of --chunk tokens")
     im.add_argument("--pinfer", default="./pinfer", help="the engine binary, for tokenizing")
+    im.add_argument("--device", default=None, choices=("auto", "cpu", "cuda"),
+                    help="where the reference's float64 matmuls run: auto (default; CUDA "
+                    "if PyTorch has it, else numpy), cpu, or cuda. Also PINFER_DEVICE")
 
     r = sub.add_parser("ref", help="the float64 numpy reference forward")
     r.add_argument("model", help="a .pnf, or an HF directory with --arch")
@@ -253,6 +260,8 @@ def main(argv=None):
     df.add_argument("--model", default=None, help="price a .pnf against the fit")
 
     a = ap.parse_args(argv)
+    from . import accel
+    accel.configure(getattr(a, "device", None))
 
     if a.cmd == "convert":
         from .convert import convert, Options
