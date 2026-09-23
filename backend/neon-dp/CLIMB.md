@@ -5820,3 +5820,303 @@ readers paid 3% of membw to buy issue slots q6_k's unpack needed, and the
 unpack no longer needs them. **Reverted to two readers for every file.** The
 `q6k_file` flag and the `bench` line stay, because this is the second time
 the answer has flipped in two days and the next kernel change will ask again.
+
+---
+
+# Llama 3.2, 1B and 3B, on pi5-8gb: where the last six percent of decode is, and a prefill layout bug — 2026-09-23
+
+Board: **pi5-8gb** (192.168.86.91, all-metal case; its hostname prints
+`pi5-4gb`), EEPROM 2025-05-08, `performance`, gcc 12.2.0 (so no
+`PN_PANEL_ASM`), tree `35d21fa`. `tests/membw` 13.85 / 13.29 / 12.83 / 12.48
+GB/s at 1-4 readers. Files:
+
+| file | recipe | MB/token | kv/token/position |
+|---|---|---|---|
+| `llama-3.2-1b.pnf` (841491072 B) | `q4_k --lmhead q6_k` + imatrix | 836.6 | 32.0 KB (16 x 8 kv x 64, fp16) |
+| `llama-3.2-3b.pnf` (2118601984 B) | same | 2113.7 | 112 KB (28 x 8 kv x 128) |
+
+## Baseline, and the ceiling redone
+
+ABBA with the same binary on both sides (a same-file control, so the quad
+deltas are the instrument's spread), page cache dropped and the file read
+once, `--no-warm`, milliseconds for 512 prefill / 64 decode tokens.
+
+| 1B, 13:36-13:41, 46.6 -> 59.3 C, 0x0 | decode ms (8) | median | prefill ms (8) | median |
+|---|---|---|---|---|
+| base | 4229.8 4237.1 4250.2 4265.1 4271.7 4282.7 4291.3 4299.0 | **4264** = **15.01 tok/s** | 4493.7 .. 4583.8 | **4518** = **113.3 tok/s** |
+| quad deltas (control) | -0.14 / -0.47% | | +0.33 / -0.15% | |
+
+| 3B, 13:41-13:45, 47.7 -> 60.9 C, 0x0 | decode ms (4) | median | prefill ms (4) | median |
+|---|---|---|---|---|
+| base | 10736.8 10742.0 10743.9 10832.2 | **10743** = **5.96 tok/s** | 12663.0 12675.0 12784.0 12842.3 | **12730** = **40.2 tok/s** |
+
+README's 14.4 for the 1B is stale by 4%; the 3B row stands. Against the
+two-reader membw of 13.29-13.37 GB/s (13.33 used below):
+
+| | weights/token | floor | + KV read at the bench's position 512-576 | measured | of weights floor | of weights+KV floor |
+|---|---|---|---|---|---|---|
+| 1B | 836.6 MB | 62.8 ms | +17.4 MB at 4 readers -> 64.1 ms | 66.6 ms | **94.2%** | 96.2% |
+| 3B | 2113.7 MB | 158.6 ms | +61 MB -> 163.5 ms | 167.9 ms | **94.5%** | 97.4% |
+
+So the brief's 90% / 95% split is not today's: **both files sit at 94% of
+the weight floor**, and the 1B's apparent gap was the README row. The KV
+cache is not counted in "MB read per token" and at position 544 it is 2.1%
+(1B) and 2.9% (3B) of the bytes.
+
+## Where the 1B's 3.8 ms goes
+
+Three instruments, same window discipline:
+
+`tests/gemvbench` with a local type/shape filter, one decode step's matmuls
+only, two readers, medians of 8:
+
+| subset | MB | ms | GB/s | floor at 13.33 | over |
+|---|---|---|---|---|---|
+| all 113, barrier per matrix | 836.4 | 63.7 | 13.13 | 62.75 | +1.5% |
+| all 113, **no** barrier | 836.4 | 62.95 | 13.29 | | +0.3% |
+| lm_head (q6_k, 128256 x 2048) | 215.5 | 16.2 | 13.30 | 16.17 | 0 |
+| rows 8192 (gate, up; q4_k) | 302.0 | 23.08 | 13.08 | 22.66 | +1.9% |
+| rows 2048 (wq, wo q4_k; w_down q6_k) | 295.7 | 22.76 | 12.99 | 22.18 | +2.6% |
+| rows 512 (wk q4_k, wv q6_k) | 23.2 | 1.98 | 11.7 | 1.74 | +14% |
+
+and at 3 / 4 readers every subset is slower (all: 68.0 / 71.1 ms; q6_k alone
+18.0 / 18.9 / 20.0 at 2 / 3 / 4). **The q6_k gemv is at the floor at two
+readers, lm_head included**; the brief's suspicion that the q6_k head is
+arithmetic bound predates the BIF unpack and no longer holds. The reader count
+stays at two for both files: nothing measured wants three.
+
+Decode position sweep (`PN_BENCH_PP` 8 / 512 / 1536, 3 rounds interleaved):
+64.7 / 66.5 / 70.8 ms a token, so attention costs 3.6-4.2 us per cached
+position, 2.0 ms at the bench's position, where its 17.4 MB would take 1.4 ms
+at the four-reader membw.
+
+A timing build (`clock_gettime` around each call of `llama_layer_fwd`, not
+committed), `--draft 0`, per decode token:
+
+| | ms | floor | over |
+|---|---|---|---|
+| wq wk wv | 4.81 | 4.57 | +0.24 |
+| attention (store + pool run) | 2.13 | 1.40 (KV bytes) | +0.73 |
+| wo | 3.23 | 2.83 | **+0.40** |
+| gate, up | 23.28 | 22.66 | +0.62 |
+| swiglu, 2 norms, 2 adds, rope | 0.44 | | |
+| w_down | 16.90 | 16.51 | +0.39 |
+| lm_head + final norm + embed row | 16.05 | 16.17 | 0 |
+| | **66.8** | 64.1 | |
+
+So the decode gap is barriers and stream ramps at matrix boundaries (~1.6 ms,
+of which 0.8 ms is the barrier itself by the gemvbench pair above), attention
+0.7 ms over its own byte floor, and 0.4 ms of elementwise work. There is no
+kernel in this file standing more than 2% off its floor at two readers.
+
+## Prefill, and the number that does not add up
+
+The same timing build, per 64-token chunk of the 1B's prefill (8 chunks,
+4518 ms, so 565 ms a chunk):
+
+| | engine ms/chunk | `gemvbench` T=64, same matrices, 4 threads | |
+|---|---|---|---|
+| gate, up (cols 2048) | 262.3 | 245.5 | **+16.8, +6.8%** |
+| wq wk wv wo (cols 2048) | 86.6 | ~71 | **+15.6, +22%** |
+| w_down (cols 8192) | 153.2 | ~149 | +4, +3% |
+| attention | 37.7 | | |
+| swiglu | 13.3 | | |
+| norms, adds, rope | 5.7 | | |
+
+The panel is the same code in both and the bytes are the same, so a 7-22%
+gap on the cols-2048 matrices and 3% on the cols-8192 one is not the kernel.
+What differs is the activation's layout: gemvbench quantises each column at
+stride `cols`; the engine at `c->xq_stride`, which is the model's widest
+activation, 8192 on the 1B. A cols-2048 matrix's 64 columns then sit 8 KB
+apart, and on the A76's 512 KB 8-way L2 (1024 sets of 64 B, a 64 KB period)
+column t's line k lands in set `(128 t + k) mod 1024` - eight groups of 32
+sets, **a quarter of the L2 for 128 KB of activation that the panel re-reads
+for every four weight rows**, with the panel's weight stream and the output
+competing for the same ways. At stride = cols the same 128 KB spreads over
+every set. w_down's cols equal the stride, which is why it alone is close.
+
+## Hypotheses, written before the edit
+
+| | | |
+|---|---|---|
+| P1 | quantise the chunk's activations at the matmul's own width (stride `cols`) rather than the widest one. Bit-exact: the same bytes at different addresses. Predict prefill 565 -> ~535 ms a chunk on the 1B, **+5 to +6%**, the 3B (hidden 3072 at stride 8192, the same fold) by a similar amount, decode untouched (T = 1 has one column) |
+
+### P1 measured: +4.4% and +5.0% of prefill, bit-exact
+
+`pinfer logits --all`, `logits`, and 48 greedy tokens with and without the
+drafter: md5 identical to the base binary on the 1B. `tests/kcheck` 0
+failures. ABBA, base (A) against P1 (B), `--draft 0`, page cache dropped and
+the file read once:
+
+| 1B, 13:59-14:01, 47.2 -> 58.2 C, 0x0, membw 13.84/13.26/12.88/12.42 -> 13.83/13.30/12.94/12.45 | prefill ms (6) | median | decode ms (6) | median |
+|---|---|---|---|---|
+| base | 4489.8 4495.3 4507.7 4512.3 4521.7 4525.4 | 4510.0 = 113.5 tok/s | 4215.0 .. 4295.3 | 4235.2 |
+| P1 | 4309.7 4314.1 4318.2 4320.9 4323.1 4331.4 | **4319.5 = 118.5 tok/s** | 4222.2 .. 4298.6 | 4239.1 |
+| by quad | -4.11 / -4.39 / -4.08% | **3/3, ranges disjoint** | -0.09 / -0.82 / +1.13% | flat |
+
+| 3B, 14:02-14:06, 48.3 -> 57.6 C, 0x0, membw 13.84/13.41/12.90/12.45 -> 13.85/13.24/12.93/12.44 | prefill ms (4) | median | decode ms (4) | median |
+|---|---|---|---|---|
+| base | 12703.7 12766.7 12816.7 12827.7 | 12791.7 = 40.0 tok/s | 10691.6 .. 10848.8 | 10725.4 |
+| P1 | 12162.0 12181.5 12186.4 12345.1 | **12184.0 = 42.0 tok/s** | 10704.6 .. 10940.4 | 10745.2 |
+| by quad | -4.41 / -4.36% | **2/2** | +0.18 / +0.49% | flat |
+
+**Kept.** Score +1.0% (1B), +1.1% (3B). The timing build with P1 in it, per
+1B chunk: gate+up 262.3 -> **250.4 ms** (gemvbench 245.5), wq/wk/wv 52.3 ->
+49.7, wo 34.3 -> 32.1, w_down 153.2 -> 153.9. So the fold was most of the
+gate/up gap and about a third of the q/k/v/o one; the rest of that (about 11
+ms a chunk) is not the stride and is not chased here. Every file whose widest
+activation is wider than its hidden size has had this - every llama-block
+file in the fleet - so it is not a Llama result, only a Llama measurement.
+
+## The rest of prefill, priced before choosing
+
+The timing build with P1, per 512-token prefill of the 1B (4339 ms): gate+up
+1981, w_down 1240, wq 257 (with its quantise), wk 64, wv 76, wo 257,
+attention 302, swiglu 106, the activation quantiser 75 (inside the matmul
+figures), norms/adds/rope 55. So the matmuls are 89%, and the one q6_k
+matrix, w_down, is **27.6% of the MACs and 32% of the matmul time**. The
+panel rates in `gemvbench` T=64: q4_k 140 GMAC/s, q6_k 121.
+
+Three cheap probes, none of them kept:
+
+| | | |
+|---|---|---|
+| O1 | the panel's output tile is written at `out_stride = rows`, so a 64-column chunk's 16-byte stores fold onto one L1 set (rows 8192: 32 KB apart); pad the stride | **refuted by probe**: `gemvbench` T=64 with the output stride padded by 16 floats, alternating, rows 8192: 123.2 123.2 122.9 122.7 against 123.5 123.3 123.6 123.8 ms; rows 2048: 103.8 103.9 104.2 104.0 against 103.7 103.7 103.8 103.8. Nothing. Not written |
+| O2 | the chunk size: `gemvbench` over the layers at T = 32 / 64 / 128 reads 118 / 129 / 138 GMAC/s, so a fixed per-panel cost (the pack and the weight read) is about 9.5 columns' worth, 13% of a T=64 panel | **not pursued**: `PN_CHUNK` also sizes the sampler's undo ring, the light snapshot's reach, a window layer's ring and `ppl`'s `[PN_CHUNK][vocab]` logits (65 MB at 128 on a 128256 vocab, on boards with 512 MB). A policy with that reach is not a kernel climb's to move; recorded as the size of the prize |
+| O3 | `pn_k_quantize_row_i8` is latency bound on its two scalar divides: 2.19 cycles a float single-threaded in L1 (`qbench`, scratch), so 27 of the quantiser's 75 ms a prefill are its own arithmetic | **not pursued here**: the ceiling is 0.4% of prefill; the other 48 ms are cross-core traffic on `xq`, which the divides do not touch |
+
+## The convert, again, in the shape gcc 12 actually emits
+
+`objdump` of this build's `mm_worker`: the q6_k panel loop seeds each SDOT
+chain with `mov vN.16b, v7.16b` from a hoisted zero (eight per iteration) and
+converts each 16-weight sum with SCVTF (eight per iteration, 2.0 cycles each
+by isabench). h4 in the panel section refuted the 1.5 x 2^23 bias seed
+against a **MOVI** seed, because it turns a free zero idiom into a real MOV;
+gcc 12 already pays the MOV. `tests/isabench` on this board, the rows that
+compare like with like:
+
+| block (q4_1 panel, fp32 scales) | MAC/cycle |
+|---|---|
+| MOV seed + SCVTF (`PANEL fp32, MOV`) | 14.78 |
+| MOV-from-constant seed + FSUB (`PANEL bias+fp32`) | **15.34, +3.8%** |
+| MOVI seed + SCVTF (`PANEL fp32 scale`, gcc 14's asm path) | 15.97 |
+
+| | | |
+|---|---|---|
+| P2 | q6_k panel: seed both SDOT chains of a 32-weight pair at 0x4B400000 and take 12582912.0f off with FSUB instead of two SCVTFs. Exact for \|sum\| < 2^22 (a 16-weight unit is at most 16 x 32 x 127 = 65024), so bit-identical. Two SCVTF of the pair's ~17 issue slots go. Predict the q6_k panel 151 -> ~142 ms a chunk in `gemvbench`, prefill **+1.5 to +2.5%** |
+| P3 | the same in `PN_PANEL_COL` (q4_k, q4_1, q4_0; not the gcc-14 asm path, which has MOVI seeds and where h4 stands). One SCVTF of ~14 slots. Predict q4_k panel +2 to +4%, prefill **+1.5 to +3%** |
+
+### P2 and P3 on the real kernels
+
+Both bit-identical (the four hashes above match; kcheck 0 failures on both
+files). gcc 12.2 emits exactly the intended shape in both: the seed becomes a
+`mov` from a hoisted 0x4B400000 register where it was a `mov` from a hoisted
+zero, and each SCVTF becomes one `fadd` of -12582912. `gemvbench` T=64, four
+threads, whole matrices, three passes a build, builds alternating three times:
+
+| | base (P1) ms | with the seed | |
+|---|---|---|---|
+| P2, q6_k (w_down + wv) | 150.53 150.64 150.58 / 151.15 150.61 150.84 / 151.47 151.20 151.13 | 152.03 152.16 152.30 / 151.79 151.67 151.68 / 152.04 152.12 152.00 | **+0.8%, 3/3: refuted, reverted** |
+| P3, q4_k (the other five) | 313.58 314.26 313.68 / 316.73 314.05 313.87 / 314.18 313.88 314.04 | 308.31 307.68 307.26 / 308.69 308.14 307.82 / 307.39 307.32 307.33 | **-2.0%, 3/3, disjoint** |
+
+The same substitution loses on q6_k and wins on q4_k, and why is not
+established here: the q6_k loop's two converts each end a four-SDOT chain and
+feed an FMUL/FMLA pair, the q4_k loop's one ends an eight-SDOT chain. Only
+P3 goes forward to the engine.
+
+### P3 on the engine's own clock: the kernel wins, the binary does not
+
+ABBA, P1 (A) against P1+P3 (B), `--draft 0`, page cache dropped and the
+file read once:
+
+| | prefill ms, A (6) | B (6) | by quad | decode (control) |
+|---|---|---|---|---|
+| 1B, 14:19-14:21, 46.1 -> 58.2 C, 0x0 | 4319.2 .. 4339.8, median 4329.0 | 4324.9 .. 4337.0, median 4331.9 | +0.19 / +0.08 / -0.03% | -0.22 / -0.34 / -0.55% |
+| 3B, 14:23-14:26, 47.7 -> 57.6 C, 0x0 (4 each) | median 12198.4 | median 12144.8 | -0.79 / +0.15% | -0.30 / +0.48% |
+
+Flat. The timing build (the same kernels.c with timers in `arch/llama.c`)
+says otherwise, three rounds alternating: total layer time 4328 / 4323 ->
+4253 / 4277 ms, gate+up 1976 -> 1925 (-2.6%), wq and wo -4%. And the two
+binaries side by side, prefill ms, three rounds:
+
+| | round 1 | 2 | 3 |
+|---|---|---|---|
+| engine, P1 | 4317.8 | 4327.7 | 4315.5 |
+| engine, P1+P3 | 4334.8 | 4353.6 | 4354.7 |
+| timing build, P1+P3 | 4293.1 | 4279.5 | 4260.4 |
+| timing build, P1 | 4338.3 | 4341.7 | 4342.6 |
+
+**P3 is worth +1.5% of prefill in one link and -0.6% in another**, with
+`panel_gemm` itself the same 80-instruction loop in both (its loop head sits
+at 12 mod 64 in the fast one and 44 mod 64 in the slow one). A build with
+`-falign-loops=64` did not settle it (P1 4328.5 4325.1 4335.6 against P3
+4345.4 4300.7 4288.1). A change whose sign depends on where the linker put
+something else is not a kernel win. **Reverted.** Recorded because the
+next climb on this panel should expect the engine to disagree with
+`gemvbench` by about this much, in either direction.
+
+## The reader count on these files, on the engine's clock
+
+`gemvbench` above already has three and four readers slower on every subset;
+the engine agrees. P1 binary at its default (2 readers, A) against
+`PN_GEMV_THREADS=3` (B), 1B, ABBA x2, 14:34-14:36, 47.2 -> 56.0 C, 0x0,
+membw 13.84/13.34/12.88/12.45 -> 13.85/13.21/12.85/12.53:
+
+| | decode ms (4) | median | prefill (control) |
+|---|---|---|---|
+| 2 readers | 4216.3 4242.4 4258.1 4264.7 | 4250.2 = 15.06 tok/s | 4324.1 |
+| 3 readers | 4528.2 4567.4 4586.0 4603.3 | 4576.7 = 13.98 tok/s | 4319.2 |
+| by quad | **+7.75 / +7.60%** | | -0.08 / -0.17% |
+
+**Two readers stays**, for both files; the policy does not move.
+
+## Output identity for P1 beyond Llama
+
+P1 changes where every int8 activation lives, for every architecture, so
+the hashes were taken wider than the two files being climbed. Base binary
+against P1 on this board, `logits --all` over a 30-token prompt and 24 greedy
+tokens: identical on qwen3.5-0.8b (qwen35), lfm2.5-350m (lfm2),
+granite-4.0-350m (llama, all-q6_k), spark-x2.5-1.7b (spark) and
+llama-3.2-3b. On the desktop's avx2 build: `embed` on
+qwen3-embedding-0.6b, `rerank` on qwen3-reranker-0.6b and `logits --all` on
+smollm2-135m, identical. `make check` passes.
+
+## Where this leaves the two files
+
+| | prefill | decode | of the weights floor | of weights + KV |
+|---|---|---|---|---|
+| 1B, 35d21fa | 113.3 tok/s | 15.01 tok/s | 94.2% | 96.2% |
+| 1B, with P1 | **118.5** | 15.10 | 94.8% | 96.8% |
+| 3B, 35d21fa | 40.0-40.2 | 5.96 | 94.5% | 97.4% |
+| 3B, with P1 | **42.0** | 5.96 | | |
+
+Decode is not in this file any more. What is left of a 1B token over its
+byte floor is 1.0 ms of matrix-boundary ramps spread over 113 matrices (no
+single matrix more than 2.4% off its own floor, and fusing the boundaries
+was refuted as g2 and s1), 0.7 ms of attention over its KV read at position
+544, and 0.65 ms of quantiser, SwiGLU, norms and adds. The only large lever
+on decode is bytes, which is the quant choice, and at longer contexts the
+fp16 KV cache (at position 1536 attention is 6.1 ms a token, 9%, against a
+4.0 ms read).
+
+Prefill, priced and not built, largest first:
+
+1. **The chunk.** `gemvbench` over the layers reads 129 GMAC/s at T=64 and
+   138 at T=128 (+6.7%), because the four-row pack and the weight read are a
+   fixed cost per panel per chunk. See O2 for why that is not this climb's
+   to change.
+2. **Prefill attention** is 7% of the 1B's prefill (302 ms) at 28.5 GMAC/s,
+   about a third of the fp32 FMA peak of four A76s: each (column, kv head)
+   item reloads its queries per cached position and converts every K and V
+   row from fp16 once per column. A blocked kernel (K and V converted once
+   per chunk, a query x position register tile) is a new entry point in
+   `kernels.h` and so in every backend; worth perhaps 3% of prefill.
+3. **SwiGLU and the w_down quantiser** are memory bound together: the wide
+   quantise costs 458 us a call against 120 us of its own arithmetic
+   (`QPROF`, 128 calls, 58 ms a prefill), because it re-reads the 2 MB that
+   SwiGLU (106 ms a prefill, 6.9 cycles an element in cache on its
+   `vdivq_f32`) has just written. Computing silu(g)*u inside the quantiser
+   saves the re-read, about 1% of prefill, at the cost of a new core op.
+4. Anything under ~1.5% of prefill cannot be established on the engine's
+   clock on this compiler, because P3 moved +1.5% in one link and -0.6% in
+   another.
