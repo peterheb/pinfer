@@ -750,8 +750,8 @@ static void attn_block_worker(void *ud, int idx, int nth) {
     }
 }
 
-void pn_attn(pn_ctx *c, uint32_t l, const float *q, const float *k,
-             const float *v, uint32_t T, uint32_t p0, float *out) {
+void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
+                  const float *v, uint32_t T, uint32_t p0, uint32_t t0, float *out) {
     const pn_layer_geom *g = &c->m->geom[l];
     uint32_t q_stride = g->n_heads * g->head_dim, kv_stride = g->n_kv_heads * g->head_dim;
     if (g->n_heads / g->n_kv_heads > PN_MAX_GROUP)
@@ -760,8 +760,18 @@ void pn_attn(pn_ctx *c, uint32_t l, const float *q, const float *k,
     pn_act_drop(c);
     attn_job a = { c, l, T, p0, q, k, v, q_stride, kv_stride, out };
     pn_parallel_for(T, T * kv_stride, attn_store, &a);
-    int block = T > 1 && !g->window && g->n_heads / g->n_kv_heads < 4;
+    if (t0 >= T) return;
+    /* the workers attend a->T columns from a->p0, reading q and writing out
+     * from their first row, so the attended columns are just a shorter chunk */
+    a.T = T - t0;
+    a.p0 = p0 + t0;
+    int block = a.T > 1 && !g->window && g->n_heads / g->n_kv_heads < 4;
     pn_pool_run(block ? attn_block_worker : attn_worker, &a);
+}
+
+void pn_attn(pn_ctx *c, uint32_t l, const float *q, const float *k,
+             const float *v, uint32_t T, uint32_t p0, float *out) {
+    pn_attn_from(c, l, q, k, v, T, p0, 0, out);
 }
 
 /* -------------------------------------------------------- elementwise -- */
@@ -1012,9 +1022,26 @@ void pn_gated_delta(pn_ctx *c, uint32_t l, const float *q, const float *k,
 
 /* -------------------------------------------------------------- forward -- */
 
-static void forward_chunk(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t p0) {
+/* A prompt's prefill reads one column of the last layer's output, the last
+ * position's, and a chunk before the prompt's last reads none; the last layer
+ * still has to store every column's K and V for the tokens that follow.
+ * On a llama block that leaves wk and wv of the last layer's seven matmuls
+ * running over the whole chunk. A Pi 5, 512-token prefill: -3.7 to -4.6% on
+ * MiniCPM5-1B (24 layers), -3.8% on K2-Horizon-0.9B (28), -1.8% on
+ * MiniCPM5-2B (42); a Qwen3-Embedding batch -2.9% (backend/neon-dp/CLIMB.md,
+ * T1). The one column that is kept goes through the decode kernels rather
+ * than the panel, which on some shapes rounds differently in the last bit. */
+uint32_t pn_first_out(const pn_ctx *c, uint32_t l, uint32_t T) {
+    return l + 1 == c->m->n_layers && c->keep < T ? T - c->keep : 0;
+}
+
+/* `keep`: how many trailing columns of the chunk the caller will read the
+ * final hidden state of - T, 1 or 0. */
+static void forward_chunk(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t p0,
+                          uint32_t keep) {
     pn_model *m = c->m;
     size_t erow = pn_row_bytes(m->embedding.type, m->hidden);
+    c->keep = keep;
     pn_act_drop(c);
     for (uint32_t t = 0; t < T; t++)
         pn_k_dequant_row(c->x + (size_t)t * m->hidden,
@@ -1048,7 +1075,7 @@ void pn_prefill(pn_ctx *c, const int32_t *tokens, uint32_t n) {
     while (done < n) {
         uint32_t T = n - done;
         if (T > PN_CHUNK) T = PN_CHUNK;
-        forward_chunk(c, tokens + done, T, c->pos + done);
+        forward_chunk(c, tokens + done, T, c->pos + done, done + T == n);
         done += T;
     }
     c->pos += n;
@@ -1079,7 +1106,7 @@ float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all) {
     while (done < n) {
         uint32_t T = n - done;
         if (T > PN_CHUNK) T = PN_CHUNK;
-        forward_chunk(c, tokens + done, T, c->pos + done);
+        forward_chunk(c, tokens + done, T, c->pos + done, T);
         chunk_logits(c, T);
         for (uint32_t t = 0; t < T; t++)
             memcpy(all + (size_t)(done + t) * m->vocab,
@@ -1133,7 +1160,7 @@ void pn_forward_logprobs(pn_ctx *c, const int32_t *tokens, const int32_t *target
     while (done < n) {
         uint32_t T = n - done;
         if (T > PN_CHUNK) T = PN_CHUNK;
-        forward_chunk(c, tokens + done, T, c->pos + done);
+        forward_chunk(c, tokens + done, T, c->pos + done, T);
         chunk_logits(c, T);
         for (uint32_t t = 0; t < T; t++) {
             float *lg = c->logits_all + (size_t)t * m->vocab;
