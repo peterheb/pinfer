@@ -718,3 +718,166 @@ logits on these files. The q4_0 kernel is bit-identical even on the int8 path
 because its per-block arithmetic is associated the same way the scalar loop's
 is; the K-quant kernels fold four accumulators before the scale, and that is
 the 1e-4.
+
+---
+
+# 2026-09-23 — the A72 again (Pi 400, `pi4`): Debian 13, gcc 14.2, llama and qwen35
+
+Board: **Raspberry Pi 400** (`pi4`, 192.168.86.57), 4x Cortex-A72 at 1.8 GHz,
+4 GB, re-imaged the same day: Debian 13 (trixie), kernel 6.18.50, **gcc
+14.2.0** (the rows above were gcc 12.2), EEPROM 2026-05-17, `performance`
+governor forced at boot. `-march=armv8-a -mtune=native`. Tree `16beb7e`, then
+`e62fe18` (main, merged before the kept changes were measured). `tests/membw`
+**3.97 / 3.98 / 3.79 / 3.84 GB/s** at one to four readers; `tests/streambw`
+is flat from 0.41 MB to 262 MB runs at 3.98-4.01 (two readers) and 3.80-3.84
+(four). Every number above this section is a different OS, compiler and
+memory figure, so nothing here is compared against them.
+
+Files (all on the board at once; each window drops the page cache and reads
+its one file first):
+
+| file | arch | recipe | MB read/token | kv KB/token |
+|---|---|---|---|---|
+| `llama-3.2-1b.pnf` | llama | q4_k, lm_head q6_k (54% of bytes are q6_k) | 836.6 | 32.0 |
+| `k2-horizon-0.9b.pnf` | llama | q4_k + q6_k (GGUF repack) | 608.0 | 56.0 |
+| `minicpm5-2b.pnf` | llama | q4_k + q6_k (GGUF repack) | 1405.8 | 42.0 |
+| `qwen3.5-0.8b.pnf` | qwen35 | all q6_k | 620.4 | 12.0 |
+| `lfm2.5-1.2b.pnf` | lfm2 | q4_0 + q8_0 | 723.4 | 12.0 |
+| `spark-x2.5-1.7b.pnf` | spark | all q6_k | 1402.6 | 14.0 |
+
+lfm2 and spark were baselined here and then handed to the gcc-12 Pi 4B
+(`pi4b`); their rows are kept for the record and nothing below climbs them.
+
+## a0. The A72 issues one 128-bit multiply-class op a cycle, full stop
+
+`tests/isabench` alone says SMULL, SMLAL2, SADALP, USHR, FMLA each issue once
+a cycle and AND/ADD/ZIP/ADDP 1.48 a cycle. What it does not ask is whether
+they share. A scratch probe (sixteen independent SMLAL2 plus eight of
+something else, cpu2, 1.8 GHz, cycles per iteration):
+
+| mix | cycles | if they overlapped | |
+|---|---|---|---|
+| 16 smlal2 | 16.0 | | |
+| + 8 sadalp | **23.0** | 16 | serialised |
+| + 8 ushr #4 | **23.0** | 16 | serialised |
+| + 8 fmla .4s | **24.0** | 16 | serialised |
+| + 4 scvtf .4s | **24.0** | 16 | serialised, 2 cycles each |
+| + 8 and | 20.6 | 16 | partly |
+| 4 / 8 five-op nibble chains (smull, smlal2, smlal, smlal2, sadalp) | 19.5 / 38.9 | | one op a cycle |
+| 16 mul .8h / mla .16b | 32.0 | | half rate |
+
+So on this core the Q-form multiply, the pairwise drain, the shift, the FP
+multiply-add and the convert all come out of **one op per cycle** between
+them, and only plain logic and adds get a second slot. The cost model for a
+kernel here is the count of those ops, not the instruction count.
+
+Measured against it, one core with L1-resident rows (scratch `dotbench`:
+real rows of the file copied into a buffer, `pn_k_gemm_i8` over them):
+
+| kernel | cycles / 256 weights | GB/s of weights per core |
+|---|---|---|
+| q4_k decode dot | 114-118 | 2.20-2.26 |
+| q4_k decode dot, header/scale epilogue deleted (wrong answer) | 71.9 | 3.60 |
+| q6_k decode dot | 156.7 | 2.41 |
+| q4_0 decode dot | 103.2 | 2.51 |
+| q4_k prefill panel, T=64 | 69.3 (3.69 MAC/cycle) | |
+| q6_k prefill (unpacked row), T=64 | 98.3 (2.61 MAC/cycle) | |
+| q4_0 prefill panel, T=64 | 68.5 (3.74 MAC/cycle) | |
+
+At two readers a core has to supply 2.0 GB/s. **The decode dots are only
+1.1-1.25x inside that**, not the 2.9-6.9x the A53 audit found — the A53
+table's conclusion does not carry to the A72 at two readers. At four readers
+(0.96 GB/s a core) they are 2.3-2.6x inside it.
+
+## Hypotheses, written before the edit
+
+**a1 — drain the int16 products with ADDP, not one SADALP per scale.** A
+nibble block's int16 lane holds four products (4 x 15 x 127 = 7620), and a
+q6_k run's holds two (2 x 32 x 127 = 8128). An int16 lane can hold sixteen
+of the first (30480) and eight of the second (32512), so four blocks' (or
+four runs') int16 sums can be folded *in int16* with two levels of ADDP and
+widened once with SADDLP, landing in the same four int32 lanes `pn_fold4`
+produced — the same integers, bit for bit. Per four blocks that is 3 ADDP +
+1 SADDLP where it was 4 SADALP + 3 ADDP, and by a0 the SADALPs are the
+expensive ones (one-a-cycle class) while ADDP is the 1.48-a-cycle kind.
+Applies to the q4_k, q4_0, q4_1 and q6_k decode dots, the q6_k unpacked
+prefill dot, and the nibble prefill panel. Predict: q4_k decode dot 114 ->
+~102 cycles/256w and q6_k 157 -> ~140 in `dotbench`; the panel 3.69 -> ~4.0
+MAC/cycle; **prefill +4 to +8%** on every file in scope; decode by whatever
+the extra headroom buys at the reader count in use (a0 says little at four
+readers).
+
+**a2 — the int-to-float convert by magic number.** SCVTF is a two-cycle op
+in the one slot (a0). Accumulating the widening pairwise add onto
+0x4B400000 (1.5 x 2^23) and subtracting 12582912.0 gives the same float
+exactly for |sum| < 2^22, for one SADALP (which replaces the SADDLP) and one
+one-cycle FSUB. Bit-exact. One convert per 128 panel MACs, so predict the
+nibble panel +3 to +4% and prefill +1 to +2%; nothing on decode.
+
+**a3 — a four-row panel for q6_k prefill.** q6_k prefill unpacks one row
+and runs every column against it, so each column's activation block is
+loaded once per row and each row's runs are reduced on their own. Unpack
+four rows instead, interleave their per-16 scales [run][row], and let one
+activation load feed all four rows; a run's four int16 product registers
+then fold (pn_fold4_i16) into one vector of the four rows' run sums, and the
+two runs that share an activation scale combine in two FP ops. By a0's count
+that is ~15 one-slot ops per 64 MACs against ~23 now. Changes the float
+summation order (runs are summed per row in a different association), so it
+needs the nll check. Predict the q6_k prefill kernel +25 to +40% in
+`dotbench` (2.8 -> ~3.6 MAC/cycle), qwen3.5-0.8b prefill **+15 to +25%**
+(all q6_k), llama-3.2-1b +5 to +8% (w_down and wv are q6_k, 29% of the
+prefill MACs), decode untouched.
+
+**a4 — two decode readers.** `pn_k_gemv_threads` takes all four cores on
+this backend, from the gcc-12 measurement above ("two, three and four within
+3%"). a0 changes the premise: a core supplies only 2.2-2.7 GB/s of q4_k or
+q6_k weights, so two readers need 1.1x of it and four need 0.45x, and
+`tests/gemvbench` on minicpm5-2b's q4_k matrices reads 3.1-3.5 GB/s at four
+readers, 3.56 at three and 3.5-3.9 at two. Predict two readers faster by
+3-5% of decode on every file in scope, prefill untouched (it takes the whole
+pool regardless).
+
+## Window discipline for everything below
+
+`abba.sh` on the board under `nohup`: governor checked, page cache dropped,
+the file read once, `get_throttled` and temperature at both ends, cpu0's
+clock sampled every 0.5 s (its minimum is printed; it was 1800000 in every
+window), then A B B A quads of `pinfer bench --no-warm --draft 0`,
+milliseconds. From r4 on, one discarded run opens each window: in the first
+windows the second run of a window read ~10% slow on prefill
+(28679/29161/28810 ms against ~26000 on llama-3.2-1b) whichever binary it
+was. Llama-3.2-1B prefill still throws a ~28.5 s run about one time in five
+after that, in either arm, so its quad deltas are noisier than its medians;
+qwen3.5-0.8b does not. Windows started at 49-54 C and ended at 60-64 C,
+throttled 0x0 throughout.
+
+## a1 measured: kept
+
+Bit-exact: `pinfer logits --all` over a three-chunk prompt and 32 greedy
+tokens hash identically to the base binary on llama-3.2-1b, qwen3.5-0.8b and
+k2-horizon-0.9b; `tests/kcheck` 0 failures with four real files on the
+command line; `dotbench` checksums identical.
+
+`dotbench`, one core, L1-resident rows, cycles per 256 weights (two
+alternations each):
+
+| kernel | before | a1 |
+|---|---|---|
+| q4_k decode dot | 115.5 / 116.5 | 110.2 / 110.5 |
+| q6_k decode dot (cols 1024) | 148.4 / 144.7 | 141.2 / 141.0 |
+| q4_k panel, T=64 | 68.6 / 69.0 (3.73 MAC/c) | **62.3 / 62.1 (4.11)** |
+| q6_k unpacked prefill, T=64 (cols 1024) | 98.2 / 98.2 | **91.1 / 91.1** |
+
+The decode dots moved 4-5%, less than predicted: their SADALPs were not the
+binding ops (the q4_k epilogue is, below). The prefill kernels moved 7-10%.
+
+Engine, `e62fe18` against `e62fe18` + a1, ms:
+
+| window | file | prefill A -> B (median) | quads | decode (control) |
+|---|---|---|---|---|
+| 17:47, 53 -> 63 C, n=4 | qwen3.5-0.8b | 20064 -> **19228, -4.2%** | -4.41 / -2.69 | 12917 -> 12916 |
+| 17:41, 50 -> 61 C, n=4 | llama-3.2-1b | 26133 -> 25482, -2.5% | +5.43 / -6.21 | 16308 -> 16454 |
+| 18:19, 54 -> 64 C, n=6, tg 16 | llama-3.2-1b | 26473 -> **25680, -3.0%** | +3.14 / -4.83 / -2.38 | flat |
+
+The llama quads carry the ~28.5 s outliers above (one in each positive
+quad); the medians agree with each other and with the kernel. Kept.
