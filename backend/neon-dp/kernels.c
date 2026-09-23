@@ -201,8 +201,10 @@ void pn_k_swiglu(float *a, const float *b, uint32_t n) {
  * files, because q6_k's unpack was issue bound at two); the BIF unpack the
  * same day's climb landed took sixteen ops out of it and two readers won
  * again on all three shipping all-q6_k files, -5.8% to -6.9%, 4/4 pairs each
- * (CLIMB.md, the reader count per file). The flag stays so the question can
- * be re-asked with one line when the kernel changes again. */
+ * (CLIMB.md, the reader count per file). Llama-3.2-1B, whose q6_k lm_head is
+ * a quarter of its bytes, re-asked it on 2026-09-23: three readers +7.7% of
+ * decode ms, 2/2 quads (CLIMB.md, Llama 3.2 on pi5-8gb). The flag stays so
+ * the question can be re-asked with one line when the kernel changes again. */
 int pn_k_gemv_threads(int n_pool, int q6k_file) {
     static int env = -1;              /* the getenv happens once, not per matmul */
     if (env < 0) {

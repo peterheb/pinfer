@@ -205,7 +205,7 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
     if (c->kscratch_stride == 0) c->kscratch_stride = 64;
     c->kscratch = pn_alloc((size_t)nt * c->kscratch_stride);
 
-    c->xq_stride  = wide;
+    c->xq_stride  = wide;             /* the capacity; pn_matmul packs at cols */
     c->xqb_stride = wide / PN_QK + 1;
     c->xq  = pn_alloc((size_t)PN_CHUNK * c->xq_stride);
     c->xqd = pn_alloc((size_t)PN_CHUNK * c->xqb_stride * sizeof(float));
@@ -498,6 +498,16 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
         int deint = pn_k_act_deinterleave(w->type, T);
         if (c->xq_src != x || c->xq_cols != cols || c->xq_T != T
                            || c->xq_deint != deint) {
+            /* Columns are packed at this matmul's own width, not the widest
+             * one the buffer was sized for. The prefill panel re-reads all T
+             * columns for every four weight rows, and at the widest stride a
+             * 2048-wide matmul's 64 columns sat 8 KB apart: on the A76's L2
+             * (8-way, 64 KB set period) that folds 128 KB of activation onto
+             * a quarter of the sets. Llama-3.2-1B, one 64-token chunk:
+             * gate+up 262 -> 250 ms, and prefill +4.4% (3B +5.0%), bit-exact
+             * (backend/neon-dp/CLIMB.md, Llama 3.2 on pi5-8gb, P1). */
+            c->xq_stride  = cols;
+            c->xqb_stride = cols / PN_QK + 1;
             quant_job q = { c, x, cols, deint };
             pn_parallel_for(T, T * cols, quant_rows, &q);
             c->xq_src = x; c->xq_cols = cols; c->xq_T = T; c->xq_deint = deint;
