@@ -870,3 +870,45 @@ ADDPs that remain are the kind isabench issues at 1.48 a cycle where SADDLP
 issues at one. The change is in
 `PN_PANEL_COL`, so it reaches every q4_0, q4_1 and q4_k panel in the tree,
 llama and qwen3.5 files included, with the same integers.
+
+| | | |
+|---|---|---|
+| H9 | **q6_k prefill gets a four-row panel, folded in int16.** Spark-X2.5-1.7B is all q6_k, and 95% of its prefill is `pn_dot_q6k_unpacked`: one row against one column, three ops per 16 MACs plus a fold, SCVTF and two FP ops per 64 - about 3.2 MAC/cycle by the one-op-a-cycle count above. The A53 section priced a 16-weight panel at +14% and left it, because a q6_k run carries its own scale and the fold was four SADALPs deep. H8's fold removes that: a run's int16 lane holds two products of at most 32 x 127 = 4064, and two ADDP.8h levels put eight in a lane, 32512 < 32767 - exactly inside. So per run and column: four rows x (SMULL, SMLAL2), three ADDP.8h, one SADDLP, then per 32-block two SCVTF, FMUL, FMLA and one FMLA by the activation scale: ~31 ops per 128 MACs, **4.1 MAC/cycle**. Not bit-exact (the float sums associate by row instead of by run lane), so paired nll. Predict Spark prefill **+15 to +25%**, decode untouched. This path is shared with every q6_k file (Granite, Qwen3.5, the q6_k matrices of the K-quant files) |
+
+### H9 measured: Spark prefill +68%, quality indistinguishable
+
+`tests/kcheck` 0 failures (the q6_k cases run T = 1, 2, 3, 4, 7, 8, 64 at
+every width, 13 rows, so four-row panels plus a leftover row), and with
+spark-x2.5-1.7b and lfm2.5-350m on the command line. `gemvbench` T=64,
+rowdiv 8, four threads, spark-x2.5-1.7b, builds alternating three times:
+
+| | passes, ms | GMAC/s |
+|---|---|---|
+| H8 tree (one-row q6_k path) | 1009.9 1006.7 / 1006.3 1003.6 / 1005.5 1003.9 | 13.5-13.6 |
+| H9 (four-row q6_k panel) | 586.4 582.2 / 583.4 596.6 / 573.3 563.9 | **23.1-24.2** |
+
+On the engine's clock, A = `e62fe18`, B = H9 (which contains H8; Spark has
+no nibble matrix, so H8 does not reach it), 18:15-18:25, 50.6 -> 57.4 C, 0x0:
+
+| spark-x2.5-1.7b | prefill ms (4) | median | decode ms (4) | median |
+|---|---|---|---|---|
+| A | 57200.2 57315.7 57344.6 57380.5 | 57330.1 = 8.93 tok/s | 24189.2 .. 24263.8 | 24220.8 |
+| B | 33102.1 33706.5 34704.0 34762.0 | **34205.2 = 14.97 tok/s** | 24214.0 .. 24400.6 | 24349.2 (+0.53%) |
+| by quad | **-39.42 / -41.69%** | | +0.32 / +0.55% | |
+
+Paired nll, `pinfer ppl -c 4096 --dump-nll` on wikitext-2 test, `nllcmp`:
+2.6808 -> 2.6807 nats, difference -0.0001, paired se 0.0008, **t = -0.14,
+indistinguishable**. The logits are not bit-identical (position 0's top
+logit -1.4507 against -1.6526, the same top ten in the same order), which is
+the int8 path's requantisation carrying a last-bit change in one matmul
+through 28 layers, as the h5 correctness table above found for the q6_k
+kernels against the scalar loops.
+
+**Kept.** The model said 3.2 -> 4.1 MAC/cycle, +28%; the kernel moved 1.72x.
+What the count did not see: the one-row loop re-read all 64 activation
+columns - 426 KB for a 6656-wide w_down row - for every weight row, and the
+panel reads them once per four rows. That is the likelier reason, and it is
+not measured separately here. Score on this file, decode held: 8.93^0.25 x
+4.13^0.75 -> 14.97^0.25 x 4.11^0.75, **+13.3%**. This path is every q6_k
+matrix's prefill on this backend: Granite, Qwen3.5, and the q6_k heads and
+w_down of the K-quant files.
