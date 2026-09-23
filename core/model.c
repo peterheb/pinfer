@@ -106,6 +106,12 @@ pn_tensor pn_bind_layer(pn_model *m, uint32_t l, const char *suffix) {
     return pn_bind(m, nm);
 }
 
+uint32_t pn_param_layer_u32(const pn_model *m, uint32_t l, const char *suffix) {
+    char key[32];
+    snprintf(key, sizeof key, "l%u.%s", l, suffix);
+    return pn_param_u32(m, key);
+}
+
 /* RoPE tables are per spec, not per layer: an architecture with a different
  * base for its sliding and full layers wants two tables, and one with a
  * uniform base wants one however many layers it has.
@@ -215,10 +221,7 @@ void pn_model_load(pn_model *m, const char *path) {
     m->vocab       = pn_param_u32(m, "vocab");
     m->max_seq_len = pn_param_u32(m, "max_seq_len");
     m->rms_eps     = pn_param_f32(m, "rms_eps");
-    m->norm_groups = pn_param_u32_or(m, "norm_groups", 1);
-    if (m->norm_groups == 0 || m->hidden % m->norm_groups)
-        pn_die("%s: norm_groups=%u does not divide hidden=%u",
-               path, m->norm_groups, m->hidden);
+    m->norm_groups = 1;
     if (m->n_layers > PN_MAX_LAYERS)
         pn_die("%s: %u layers, this build holds %u", path, m->n_layers, PN_MAX_LAYERS);
 
@@ -237,6 +240,16 @@ void pn_model_load(pn_model *m, const char *path) {
                          m->pretok_id);
 
     m->arch->bind(m);
+
+    m->embedding  = pn_bind(m, "embedding");
+    m->final_norm = pn_bind(m, "final_norm");
+    m->lm_head    = pn_param_u32_or(m, "tie_embeddings", 0)
+                        ? m->embedding : pn_bind(m, "lm_head");
+    /* Some embeddings are padded past the tokenizer's last token - to a power
+     * of two, or to a round 248320 - and those rows were never trained.
+     * Trimming the lm_head to the vocab is what keeps them out of the softmax,
+     * and it is also the width c->logits is allocated at. */
+    if (m->lm_head.rows > m->vocab) m->lm_head.rows = m->vocab;
 
     /* Advise the kernel we will stream the weights; the page cache holds the
      * whole model after the first pass. */

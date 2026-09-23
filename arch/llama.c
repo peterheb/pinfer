@@ -4,15 +4,15 @@
  * SmolLM2, Qwen3 - and the differences between them are parameters rather than
  * code: head_dim is its own quantity and not hidden/n_heads, the embedding may
  * or may not be tied to the lm_head, and q and k may carry their own RMSNorm.
- * All three are read from the file.
+ * All three are read from the file, and so are two more.
  *
- * A fifth is how many groups a hidden-width RMSNorm splits into. K2-Horizon
- * norms each half of its 2560-wide row separately (layernorm_num_groups 2);
- * `norm_groups` is that count, 1 for everything else, and it is read by core
- * because the final norm is core's. The per-head q/k norms above are never
- * grouped by it.
+ * How many groups a hidden-width RMSNorm splits into. K2-Horizon norms each
+ * half of its 2560-wide row separately (layernorm_num_groups 2); `norm_groups`
+ * is that count and 1 for everything else. It goes in m->norm_groups because
+ * the final norm, which is core's, is grouped too. The per-head q/k norms are
+ * never grouped by it: a per-head norm is already one group per head.
  *
- * A fourth is which layers rotate at all. SmolLM3 trains every fourth layer
+ * And which layers rotate at all. SmolLM3 trains every fourth layer
  * with no positional encoding on q and k (NoPE): the layer still attends
  * causally, so its only sense of order is what the rotated layers below it
  * put in the residual stream, and the long context is that pattern rather
@@ -47,13 +47,6 @@ static int nope(const llama_cfg *g, uint32_t l) {
     return g->nope_interval && (l + 1) % g->nope_interval == 0;
 }
 
-static uint32_t max4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-    if (b > a) a = b;
-    if (c > a) a = c;
-    if (d > a) a = d;
-    return a;
-}
-
 static void llama_bind(pn_model *m) {
     llama_cfg *g = &g_cfg;
     g->n_heads       = pn_param_u32(m, "n_heads");
@@ -65,6 +58,10 @@ static void llama_bind(pn_model *m) {
     g->q_dim         = g->n_heads * g->head_dim;
     g->kv_dim        = g->n_kv_heads * g->head_dim;
     g->rope = pn_add_rope(m, pn_param_f32(m, "rope_theta"), g->head_dim);
+    m->norm_groups = pn_param_u32_or(m, "norm_groups", 1);
+    if (m->norm_groups == 0 || m->hidden % m->norm_groups)
+        pn_die("%s: norm_groups=%u does not divide hidden=%u",
+               m->hdr.name, m->norm_groups, m->hidden);
 
     llama_layer *L = pn_alloc((size_t)m->n_layers * sizeof(llama_layer));
     m->layers = L;
@@ -91,13 +88,10 @@ static void llama_bind(pn_model *m) {
         m->geom[l].rope       = g->rope;
     }
 
-    m->embedding  = pn_bind(m, "embedding");
-    m->final_norm = pn_bind(m, "final_norm");
-    m->lm_head    = pn_param_u32_or(m, "tie_embeddings", 0)
-                        ? m->embedding : pn_bind(m, "lm_head");
-
-    m->max_act = max4(g->intermediate, g->q_dim, m->hidden, g->kv_dim);
-    m->widest  = max4(m->hidden, g->q_dim, g->intermediate, g->kv_dim);
+    /* the same three widths bound both: each is some matmul's output and
+     * another's input (kv_dim is never wider than q_dim) */
+    m->max_act = pn_max_u32(pn_max_u32(m->hidden, g->q_dim), g->intermediate);
+    m->widest  = m->max_act;
 }
 
 static void llama_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
@@ -115,14 +109,12 @@ static void llama_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
          * T*n_heads rows of head_dim is exactly the same memory */
         pn_rmsnorm(c, q, q, &L->q_norm, T * g->n_heads, g->head_dim);
         pn_rmsnorm(c, k, k, &L->k_norm, T * g->n_kv_heads, g->head_dim);
-        /* never m->norm_groups: that count divides the *hidden* row, and a
-         * per-head norm is already one group per head. */
     }
     if (!nope(g, l)) {
         pn_rope(c, q, T, p0, g->rope, g->n_heads, g->head_dim, g->q_dim);
         pn_rope(c, k, T, p0, g->rope, g->n_kv_heads, g->head_dim, g->kv_dim);
     }
-    pn_attn(c, l, q, g->q_dim, k, v, g->kv_dim, T, p0, att);
+    pn_attn(c, l, q, k, v, T, p0, att);
     pn_matmul(c, c->xn, att, &L->wo, T);
     pn_add(c, c->x, c->xn, (size_t)T * m->hidden);
 

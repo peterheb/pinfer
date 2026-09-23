@@ -22,12 +22,9 @@
  */
 #include "pinfer.h"
 
-#include <stdio.h>
-
 typedef struct {
     pn_tensor attn_norm, wq, wk, wv, gate, wo;
     pn_tensor ffn_norm, w_gate, w_up, w_down;
-    uint32_t  rope;          /* index of this layer's table in m->rope */
 } spark_layer;
 
 typedef struct {
@@ -35,13 +32,6 @@ typedef struct {
 } spark_cfg;
 
 static spark_cfg g_cfg;
-
-static uint32_t max4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-    if (b > a) a = b;
-    if (c > a) a = c;
-    if (d > a) a = d;
-    return a;
-}
 
 /* A partial rotary factor names a fraction of the head. The rotation pairs
  * lane i with lane i + dim/2, so the count has to be even. */
@@ -82,26 +72,24 @@ static void spark_bind(pn_model *m) {
         L[l].w_up      = pn_bind_layer(m, l, "w_up");
         L[l].w_down    = pn_bind_layer(m, l, "w_down");
 
-        char key[32];
-        snprintf(key, sizeof key, "l%u.kind", l);
-        int sliding = pn_param_u32(m, key) != 0;
-        L[l].rope = sliding ? rope_slide : rope_full;
+        uint32_t kind = pn_param_layer_u32(m, l, "kind");
+        if (kind != PN_KIND_ATTN && kind != PN_KIND_SLIDING)
+            pn_die("%s: layer %u has kind %u, spark knows 0 (full) and 1 (sliding)",
+                   m->hdr.name, l, kind);
+        int sliding = kind == PN_KIND_SLIDING;
 
         m->geom[l].kind       = PN_LAYER_ATTN;
         m->geom[l].n_heads    = g->n_heads;
         m->geom[l].n_kv_heads = g->n_kv_heads;
         m->geom[l].head_dim   = g->head_dim;
         m->geom[l].window     = sliding ? window : 0;
-        m->geom[l].rope       = L[l].rope;
+        m->geom[l].rope       = sliding ? rope_slide : rope_full;
     }
 
-    m->embedding  = pn_bind(m, "embedding");
-    m->final_norm = pn_bind(m, "final_norm");
-    m->lm_head    = pn_param_u32_or(m, "tie_embeddings", 0)
-                        ? m->embedding : pn_bind(m, "lm_head");
-
-    m->max_act = max4(g->intermediate, g->q_dim, m->hidden, g->kv_dim);
-    m->widest  = max4(m->hidden, g->q_dim, g->intermediate, g->kv_dim);
+    /* the same three widths bound both: each is some matmul's output and
+     * another's input (kv_dim is never wider than q_dim) */
+    m->max_act = pn_max_u32(pn_max_u32(m->hidden, g->q_dim), g->intermediate);
+    m->widest  = m->max_act;
 }
 
 static void spark_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
@@ -118,9 +106,9 @@ static void spark_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
     pn_matmul(c, k, c->xn, &L->wk, T);
     pn_matmul(c, v, c->xn, &L->wv, T);
     pn_matmul(c, gate, c->xn, &L->gate, T);
-    pn_rope(c, q, T, p0, L->rope, g->n_heads, g->head_dim, g->q_dim);
-    pn_rope(c, k, T, p0, L->rope, g->n_kv_heads, g->head_dim, g->kv_dim);
-    pn_attn(c, l, q, g->q_dim, k, v, g->kv_dim, T, p0, att);
+    pn_rope(c, q, T, p0, m->geom[l].rope, g->n_heads, g->head_dim, g->q_dim);
+    pn_rope(c, k, T, p0, m->geom[l].rope, g->n_kv_heads, g->head_dim, g->kv_dim);
+    pn_attn(c, l, q, k, v, T, p0, att);
     pn_head_gate(c, att, gate, T, g->n_heads, g->head_dim);
     pn_matmul(c, c->xn, att, &L->wo, T);
     pn_add(c, c->x, c->xn, (size_t)T * m->hidden);

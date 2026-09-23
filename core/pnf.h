@@ -217,6 +217,10 @@ typedef struct {
 
 enum { PN_PARAM_U32 = 0, PN_PARAM_I32 = 1, PN_PARAM_F32 = 2 };
 
+/* `l<N>.kind`: what a layer is, numbered once across every arch so that a
+ * family can mix the kinds it needs without renumbering another's. */
+enum { PN_KIND_ATTN = 0, PN_KIND_SLIDING = 1, PN_KIND_CONV = 2, PN_KIND_LINEAR = 3 };
+
 typedef struct {
     char     key[32];
     uint32_t kind;
@@ -238,6 +242,7 @@ typedef struct {
  *   common:  n_layers hidden vocab max_seq_len rms_eps tie_embeddings
  *            tok.pretok tok.chat tok.bos tok.n_eos tok.eos0..tok.eos3
  *   llama:   n_heads n_kv_heads head_dim intermediate rope_theta [qk_norm]
+ *            [nope_interval] [norm_groups]
  *   spark:   n_heads n_kv_heads head_dim intermediate sliding_window
  *            rope_theta_full rope_theta_sliding rotary_full rotary_sliding
  *            l<N>.kind   (0 full attention, 1 sliding)

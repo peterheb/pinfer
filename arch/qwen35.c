@@ -29,8 +29,6 @@
  */
 #include "pinfer.h"
 
-#include <stdio.h>
-
 typedef struct {
     pn_tensor attn_norm;                                  /* both kinds */
     pn_tensor wq, wk, wv, wo, q_norm, k_norm, attn_gate;  /* attention layers */
@@ -42,21 +40,14 @@ typedef struct {
 typedef struct {
     uint32_t n_heads, n_kv_heads, head_dim, intermediate, q_dim, kv_dim;
     uint32_t lin_k_heads, lin_v_heads, lin_k_dim, lin_v_dim;
-    uint32_t key_dim, val_dim, conv_dim, conv_width, rope;
+    uint32_t key_dim, val_dim, conv_dim, rope;
 } qwen35_cfg;
 
 static qwen35_cfg g_cfg;
 
-/* The kinds the file speaks, which are not the kinds core caches by: the
- * format numbers attention 0 and gated-delta linear attention 3, because 1 and
- * 2 are already spoken for by sliding attention and the LFM2 short conv. */
-enum { QWEN35_KIND_ATTN = 0, QWEN35_KIND_LINEAR = 3 };
-
 /* l2norm's epsilon, which is the kernel's and not the model's rms_norm_eps;
  * they happen to be the same number here and are not the same quantity. */
 #define QWEN35_L2_EPS 1e-6f
-
-static uint32_t max_u32(uint32_t a, uint32_t b) { return a > b ? a : b; }
 
 static void qwen35_bind(pn_model *m) {
     qwen35_cfg *g = &g_cfg;
@@ -68,7 +59,6 @@ static void qwen35_bind(pn_model *m) {
     g->lin_v_heads  = pn_param_u32(m, "lin_v_heads");
     g->lin_k_dim    = pn_param_u32(m, "lin_k_dim");
     g->lin_v_dim    = pn_param_u32(m, "lin_v_dim");
-    g->conv_width   = pn_param_u32(m, "conv_width");
     g->q_dim   = g->n_heads * g->head_dim;
     g->kv_dim  = g->n_kv_heads * g->head_dim;
     g->key_dim = g->lin_k_heads * g->lin_k_dim;
@@ -77,21 +67,17 @@ static void qwen35_bind(pn_model *m) {
     if (g->lin_v_heads % g->lin_k_heads)
         pn_die("%s: %u value heads do not divide into %u key heads",
                m->hdr.name, g->lin_v_heads, g->lin_k_heads);
-    /* Partial rotary: the first `rope_dim` lanes of a 256-lane head are
-     * rotated and the rest pass through, which is what pn_rope does with a
-     * table narrower than the head. */
     g->rope = pn_add_rope(m, pn_param_f32(m, "rope_theta"),
                           pn_param_u32(m, "rope_dim"));
+    uint32_t conv_width = pn_param_u32(m, "conv_width");
 
     qwen35_layer *L = pn_alloc((size_t)m->n_layers * sizeof(qwen35_layer));
     m->layers = L;
     for (uint32_t l = 0; l < m->n_layers; l++) {
-        char key[32];
-        snprintf(key, sizeof key, "l%u.kind", l);
-        uint32_t kind = pn_param_u32(m, key);
+        uint32_t kind = pn_param_layer_u32(m, l, "kind");
 
         L[l].attn_norm = pn_bind_layer(m, l, "attn_norm");
-        if (kind == QWEN35_KIND_ATTN) {
+        if (kind == PN_KIND_ATTN) {
             L[l].wq        = pn_bind_layer(m, l, "wq");
             L[l].wk        = pn_bind_layer(m, l, "wk");
             L[l].wv        = pn_bind_layer(m, l, "wv");
@@ -106,7 +92,7 @@ static void qwen35_bind(pn_model *m) {
             m->geom[l].head_dim   = g->head_dim;
             m->geom[l].window     = 0;   /* the attention layers are global */
             m->geom[l].rope       = g->rope;
-        } else if (kind == QWEN35_KIND_LINEAR) {
+        } else if (kind == PN_KIND_LINEAR) {
             L[l].lin_qkv  = pn_bind_layer(m, l, "lin_qkv");
             L[l].lin_z    = pn_bind_layer(m, l, "lin_z");
             L[l].lin_b    = pn_bind_layer(m, l, "lin_b");
@@ -118,7 +104,7 @@ static void qwen35_bind(pn_model *m) {
             L[l].lin_out  = pn_bind_layer(m, l, "lin_out");
 
             m->geom[l].kind          = PN_LAYER_LINEAR;
-            m->geom[l].conv_width    = g->conv_width;
+            m->geom[l].conv_width    = conv_width;
             m->geom[l].conv_channels = g->conv_dim;
             m->geom[l].lin_k_heads   = g->lin_k_heads;
             m->geom[l].lin_v_heads   = g->lin_v_heads;
@@ -135,20 +121,11 @@ static void qwen35_bind(pn_model *m) {
         L[l].w_down   = pn_bind_layer(m, l, "w_down");
     }
 
-    m->embedding  = pn_bind(m, "embedding");
-    m->final_norm = pn_bind(m, "final_norm");
-    m->lm_head    = pn_param_u32_or(m, "tie_embeddings", 0)
-                        ? m->embedding : pn_bind(m, "lm_head");
-    /* The embedding has 248320 rows and the tokenizer reaches far fewer; the
-     * rows past its last token were never trained. Trimming the lm_head here
-     * is what keeps them out of the softmax. */
-    m->lm_head.rows = m->vocab;
-
     /* The linear layers' qkv projection is the widest output in the model:
      * q, k and v stacked, produced in one matmul. */
-    m->max_act = max_u32(g->conv_dim, max_u32(g->intermediate, g->q_dim));
-    m->widest  = max_u32(max_u32(m->hidden, g->intermediate),
-                         max_u32(g->q_dim, g->val_dim));
+    m->max_act = pn_max_u32(g->conv_dim, pn_max_u32(g->intermediate, g->q_dim));
+    m->widest  = pn_max_u32(pn_max_u32(m->hidden, g->intermediate),
+                            pn_max_u32(g->q_dim, g->val_dim));
 }
 
 /* Both operators leave their result in c->xn, which the residual add then
@@ -173,7 +150,7 @@ static void qwen35_attn(pn_ctx *c, const qwen35_layer *L, uint32_t l,
     pn_rmsnorm(c, k, k, &L->k_norm, T * g->n_kv_heads, g->head_dim);
     pn_rope(c, q, T, p0, g->rope, g->n_heads, g->head_dim, g->q_dim);
     pn_rope(c, k, T, p0, g->rope, g->n_kv_heads, g->head_dim, g->kv_dim);
-    pn_attn(c, l, q, g->q_dim, k, v, g->kv_dim, T, p0, att);
+    pn_attn(c, l, q, k, v, T, p0, att);
     /* per channel, not per head: head_dim 1 is what makes it so */
     pn_head_gate(c, att, gate, T, g->q_dim, 1);
     pn_matmul(c, c->xn, att, &L->wo, T);
@@ -191,9 +168,9 @@ static void qwen35_linear(pn_ctx *c, const qwen35_layer *L, uint32_t l, uint32_t
     /* One convolution over all of q, k and v before they are split, so the
      * three views below are into one [T][conv_dim] buffer. */
     pn_conv_silu(c, l, &L->conv_w, qkv, g->conv_dim, T, y);
-    pn_l2norm_heads(c, y, T, g->lin_k_heads, g->lin_k_dim, g->conv_dim, QWEN35_L2_EPS);
-    pn_l2norm_heads(c, y + g->key_dim, T, g->lin_k_heads, g->lin_k_dim,
-                    g->conv_dim, QWEN35_L2_EPS);
+    /* q and k are adjacent in each row, so their heads normalise as one run */
+    pn_l2norm_heads(c, y, T, 2 * g->lin_k_heads, g->lin_k_dim, g->conv_dim,
+                    QWEN35_L2_EPS);
     pn_gated_delta(c, l, y, y + g->key_dim, y + 2 * g->key_dim, g->conv_dim,
                    a, b, &L->lin_A, &L->lin_dt, T, o);
     /* The gated RMSNorm, in two ops: normalise per value head with a weight

@@ -1471,18 +1471,19 @@ Exactly two, both resolved at link time: no vtables, no dispatch in the hot
 loop, no plugin loader. A missing architecture is a link that never happened,
 and the load error names the `make` flag that brings it back.
 
-**An architecture module** (`arch/*.c`, 112–163 lines each) supplies `bind` —
-read the params, bind the tensors, declare each layer's geometry — and `layer`,
-one block of the forward pass written in the op set `core/` provides:
+**An architecture module** (`arch/*.c`, 124–201 lines each) supplies `bind` —
+read the params, bind the layers' tensors, declare each layer's geometry — and
+`layer`, one block of the forward pass written in the op set `core/` provides:
 
 ```
-pn_rmsnorm   pn_matmul   pn_rope   pn_attn
+pn_rmsnorm   pn_rmsnorm_g   pn_matmul   pn_rope   pn_attn
 pn_add   pn_swiglu   pn_geglu   pn_head_gate   pn_shortconv
+pn_conv_silu   pn_l2norm_heads   pn_gated_delta
 ```
 
 Everything else — the chunk loop, the KV cache, the RoPE tables, the scratch,
-the adapters, the final norm and the lm_head — is `core/forward.c`, the same
-for all of them. Anything not on that list is not an op until a second arch
+the adapters, the embedding, the final norm and the lm_head — is `core/`, the
+same for all of them. Anything not on that list is not an op until a second arch
 needs it: Spark's per-head sigmoid gate is one elementwise function, not a new
 abstraction, and LFM2's short conv is a few dozen lines whose "KV cache" is two
 rows of carried state.
@@ -1586,7 +1587,7 @@ that is the model, and everything above them exists to make one of their lines
 fast — then one `arch/*.c` to see what a family actually contributes.
 
 `wc -l` on this tree: `core/*.c` 7,291 and `core/*.h` 2,267 (1,310 of those
-are generated Unicode and tokenizer tables), `arch/*.c` 652 across four
+are generated Unicode and tokenizer tables), `arch/*.c` 592 across four
 families, and the backends 261 (`ref`), 1,147 (`neon-dp`), 848 (`neon`), 882
 (`avx2`) — one of which is linked. The engine a Pi 5 runs is about 9,000
 lines. SPEC.md asked for a core under 4k and it was, at M5; what took it past

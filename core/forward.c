@@ -671,10 +671,10 @@ static void attn_worker(void *ud, int idx, int nth) {
     }
 }
 
-void pn_attn(pn_ctx *c, uint32_t l, const float *q, uint32_t q_stride,
-             const float *k, const float *v, uint32_t kv_stride,
-             uint32_t T, uint32_t p0, float *out) {
+void pn_attn(pn_ctx *c, uint32_t l, const float *q, const float *k,
+             const float *v, uint32_t T, uint32_t p0, float *out) {
     const pn_layer_geom *g = &c->m->geom[l];
+    uint32_t q_stride = g->n_heads * g->head_dim, kv_stride = g->n_kv_heads * g->head_dim;
     if (g->n_heads / g->n_kv_heads > PN_MAX_GROUP)
         pn_die("layer %u: %u query heads per kv head, this build holds %u",
                l, g->n_heads / g->n_kv_heads, PN_MAX_GROUP);

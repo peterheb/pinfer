@@ -13,8 +13,6 @@
  */
 #include "pinfer.h"
 
-#include <stdio.h>
-
 typedef struct {
     pn_tensor op_norm;                          /* both kinds */
     pn_tensor wq, wk, wv, wo, q_norm, k_norm;   /* attention layers */
@@ -23,22 +21,10 @@ typedef struct {
 } lfm2_layer;
 
 typedef struct {
-    uint32_t n_heads, n_kv_heads, head_dim, intermediate;
-    uint32_t conv_width, q_dim, kv_dim, rope;
+    uint32_t n_heads, n_kv_heads, head_dim, intermediate, q_dim, kv_dim, rope;
 } lfm2_cfg;
 
 static lfm2_cfg g_cfg;
-
-/* The kinds the file speaks, which are not the kinds core caches by: the
- * format numbers attention 0 and short conv 2 so that a sliding-window
- * attention can keep 1 across every architecture. */
-enum { LFM2_KIND_ATTN = 0, LFM2_KIND_CONV = 2 };
-
-static uint32_t max3(uint32_t a, uint32_t b, uint32_t c) {
-    if (b > a) a = b;
-    if (c > a) a = c;
-    return a;
-}
 
 static void lfm2_bind(pn_model *m) {
     lfm2_cfg *g = &g_cfg;
@@ -46,22 +32,20 @@ static void lfm2_bind(pn_model *m) {
     g->n_kv_heads   = pn_param_u32(m, "n_kv_heads");
     g->head_dim     = pn_param_u32(m, "head_dim");
     g->intermediate = pn_param_u32(m, "intermediate");
-    g->conv_width   = pn_param_u32(m, "conv_width");
     g->q_dim        = g->n_heads * g->head_dim;
     g->kv_dim       = g->n_kv_heads * g->head_dim;
     g->rope = pn_add_rope(m, pn_param_f32(m, "rope_theta"), g->head_dim);
+    uint32_t conv_width = pn_param_u32(m, "conv_width");
 
     lfm2_layer *L = pn_alloc((size_t)m->n_layers * sizeof(lfm2_layer));
     m->layers = L;
     for (uint32_t l = 0; l < m->n_layers; l++) {
-        char key[32];
-        snprintf(key, sizeof key, "l%u.kind", l);
-        uint32_t kind = pn_param_u32(m, key);
+        uint32_t kind = pn_param_layer_u32(m, l, "kind");
 
         /* The operator norm carries the attention layers' name on every layer:
          * one canonical name for the thing in that position of the block. */
         L[l].op_norm = pn_bind_layer(m, l, "attn_norm");
-        if (kind == LFM2_KIND_ATTN) {
+        if (kind == PN_KIND_ATTN) {
             L[l].wq     = pn_bind_layer(m, l, "wq");
             L[l].wk     = pn_bind_layer(m, l, "wk");
             L[l].wv     = pn_bind_layer(m, l, "wv");
@@ -75,13 +59,13 @@ static void lfm2_bind(pn_model *m) {
             m->geom[l].head_dim   = g->head_dim;
             m->geom[l].window     = 0;    /* the attention layers see everything */
             m->geom[l].rope       = g->rope;
-        } else if (kind == LFM2_KIND_CONV) {
+        } else if (kind == PN_KIND_CONV) {
             L[l].conv_in  = pn_bind_layer(m, l, "conv_in");
             L[l].conv_w   = pn_bind_layer(m, l, "conv_w");
             L[l].conv_out = pn_bind_layer(m, l, "conv_out");
 
             m->geom[l].kind          = PN_LAYER_CONV;
-            m->geom[l].conv_width    = g->conv_width;
+            m->geom[l].conv_width    = conv_width;
             m->geom[l].conv_channels = m->hidden;
         } else {
             pn_die("%s: layer %u has kind %u, lfm2 knows 0 (attention) and 2 (conv)",
@@ -94,19 +78,10 @@ static void lfm2_bind(pn_model *m) {
         L[l].w_down   = pn_bind_layer(m, l, "w_down");
     }
 
-    m->embedding  = pn_bind(m, "embedding");
-    m->final_norm = pn_bind(m, "final_norm");
-    m->lm_head    = pn_param_u32_or(m, "tie_embeddings", 0)
-                        ? m->embedding : pn_bind(m, "lm_head");
-    /* The embedding is padded out to a power of two and the rows past the
-     * tokenizer's last token were never trained. Trimming the lm_head here is
-     * what keeps them out of the softmax. */
-    m->lm_head.rows = m->vocab;
-
     /* The conv's in_proj is the widest output in the model: three gates at
      * hidden width, produced in one matmul. */
-    m->max_act = max3(3 * m->hidden, g->intermediate, g->q_dim);
-    m->widest  = max3(m->hidden, g->intermediate, g->q_dim);
+    m->max_act = pn_max_u32(pn_max_u32(3 * m->hidden, g->intermediate), g->q_dim);
+    m->widest  = pn_max_u32(pn_max_u32(m->hidden, g->intermediate), g->q_dim);
 }
 
 /* Both operators leave their result in c->xn, which the residual add then
@@ -127,7 +102,7 @@ static void lfm2_attn(pn_ctx *c, const lfm2_layer *L, uint32_t l,
     pn_rmsnorm(c, k, k, &L->k_norm, T * g->n_kv_heads, g->head_dim);
     pn_rope(c, q, T, p0, g->rope, g->n_heads, g->head_dim, g->q_dim);
     pn_rope(c, k, T, p0, g->rope, g->n_kv_heads, g->head_dim, g->kv_dim);
-    pn_attn(c, l, q, g->q_dim, k, v, g->kv_dim, T, p0, att);
+    pn_attn(c, l, q, k, v, T, p0, att);
     pn_matmul(c, c->xn, att, &L->wo, T);
 }
 

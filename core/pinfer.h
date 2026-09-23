@@ -53,6 +53,8 @@ typedef struct pn_tensor {
 
 /* ---------------------------------------------------------------- model -- */
 
+static inline uint32_t pn_max_u32(uint32_t a, uint32_t b) { return a > b ? a : b; }
+
 /* What core needs to know about a layer to give it a cache: the arch fills
  * one of these per layer in bind(). */
 enum { PN_LAYER_ATTN = 0, PN_LAYER_CONV = 1, PN_LAYER_LINEAR = 2 };
@@ -110,9 +112,10 @@ typedef struct pn_model {
     uint32_t n_layers, hidden, vocab, max_seq_len;
     float    rms_eps;
     /* How many equal chunks a hidden-width RMSNorm splits its row into, each
-     * with its own scale (K2-Horizon's layernorm_num_groups). 1 - what every
-     * file without the param reads as - is the ordinary whole-row norm. Only
-     * the hidden-width norms are grouped; a per-head q/k norm never is. */
+     * with its own scale (K2-Horizon's layernorm_num_groups). Core sets 1, the
+     * ordinary whole-row norm, and an arch whose files carry the param reads it
+     * in bind(); core's final norm honours it either way. Only the hidden-width
+     * norms are grouped; a per-head q/k norm never is. */
     uint32_t norm_groups;
     pn_layer_geom geom[PN_MAX_LAYERS];
     pn_rope_spec  rope[PN_MAX_ROPE];
@@ -163,6 +166,7 @@ float pn_gen_default(const pn_model *m, int thinking, const char *name,
                      float dflt, int *src);
 pn_tensor pn_bind(pn_model *m, const char *name);                    /* dies if missing */
 pn_tensor pn_bind_layer(pn_model *m, uint32_t l, const char *suffix); /* "l<l>.<suffix>" */
+uint32_t  pn_param_layer_u32(const pn_model *m, uint32_t l, const char *suffix);
 int      pn_has_tensor(const pn_model *m, const char *name);
 /* `theta` and `dim` come from the arch, which is the only thing that knows
  * them; the scaling comes from the model's own rope_* params, because it is
@@ -293,8 +297,8 @@ void   pn_forward_logprobs(pn_ctx *c, const int32_t *tokens, const int32_t *targ
 
 typedef struct pn_arch {
     const char *name;
-    /* Read params, bind tensors, fill m->geom / m->rope / m->max_act /
-     * m->widest / m->embedding / m->final_norm / m->lm_head. */
+    /* Read params, bind the layers' tensors, fill m->geom / m->rope /
+     * m->max_act / m->widest. The embedding and the head are core's. */
     void (*bind)(pn_model *m);
     /* One layer of the forward pass over T tokens at positions p0..p0+T-1:
      * reads and updates c->x in place, using the ops below. */
@@ -326,11 +330,10 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
 void pn_rope(pn_ctx *c, float *v, uint32_t T, uint32_t p0, uint32_t spec,
              uint32_t n_heads, uint32_t head_dim, uint32_t stride);
 /* store k/v (already roped) into layer l's cache, then attend q against it.
- * q: [T][q_stride] holding n_heads*head_dim; k, v: [T][kv_stride];
- * out: [T][n_heads*head_dim] */
-void pn_attn(pn_ctx *c, uint32_t l, const float *q, uint32_t q_stride,
-             const float *k, const float *v, uint32_t kv_stride,
-             uint32_t T, uint32_t p0, float *out);
+ * The shapes are layer l's geometry: q and out [T][n_heads*head_dim], k and v
+ * [T][n_kv_heads*head_dim]. */
+void pn_attn(pn_ctx *c, uint32_t l, const float *q, const float *k,
+             const float *v, uint32_t T, uint32_t p0, float *out);
 void pn_add(pn_ctx *c, float *a, const float *b, size_t n);        /* a += b */
 void pn_swiglu(pn_ctx *c, float *a, const float *b, size_t n);     /* a = silu(a) * b */
 void pn_geglu(pn_ctx *c, float *a, const float *b, size_t n);      /* a = gelu(a) * b, erf form */
