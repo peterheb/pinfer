@@ -881,3 +881,72 @@ Engine, `e62fe18` against `e62fe18` + a1, ms:
 
 The llama quads carry the ~28.5 s outliers above (one in each positive
 quad); the medians agree with each other and with the kernel. Kept.
+
+## a3 measured (on the a2-carrying scratch build): +44% of qwen3.5 prefill
+
+`tests/kcheck` 0 failures on three files. `dotbench`, one core, T=64,
+cycles per 256 weights: q6_k prefill **91.1 -> 65.7** (cols 1024, 24 rows),
+90.8 -> 68.1 / 73.2 (cols 3584, 8 rows), 88.4 -> 74-82 (cols 6144, 4 rows):
+2.8 -> 3.5-3.9 MAC/cycle, inside the predicted band. The same build carried
+a2's convert in the decode dots and the nibble panel; a2 alone moved the
+q4_k panel 4.03/4.11 -> 4.36/4.21 MAC/cycle and nothing else outside the
+noise, so a2 is not pursued further on its own and only the panel's use of
+it (pn_fold4_f32) goes in with a3.
+
+Engine, a1 (A) against a1 + a2 + a3 (B), `PN_BENCH_TG=16`, ms:
+
+| window | file | prefill A -> B (median) | quads | decode (control) |
+|---|---|---|---|---|
+| 18:08, 50 -> 64 C, n=6 | qwen3.5-0.8b | 19410 -> **13494, -30.5%** | -30.31 / -31.58 / -30.83 | +0.1% |
+| 18:13, 53 -> 63 C, n=6 | llama-3.2-1b | 25664 -> **23219, -9.5%** | -6.48 / -9.34 / -13.22 | -1.4% |
+
+Paired nll, `pinfer ppl -c 4096 --dump-nll` over the first 22 KB of
+wikitext-2 test (4096 positions), a1 against a3, the `nllcmp` statistic:
+
+| file | ppl a1 -> a3 | difference | se | t |
+|---|---|---|---|---|
+| qwen3.5-0.8b | 15.0078 -> 15.0010 | -0.00045 nats | 0.00071 | **-0.63** |
+| llama-3.2-1b | 12.6930 -> 12.6819 | -0.00087 nats | 0.00054 | **-1.62** |
+
+Both inside |t| < 2. The float association changed and nothing else.
+
+## More hypotheses, stated before each went into kernels.c
+
+**a5 — neon-dp's vector exp (pn_k_exp4, silu4) for SwiGLU, the conv SiLU and
+the softmax.** All three call scalar `expf` per element here. Arithmetic
+change (1.2e-7 relative on exp, 3-4 ulp on silu, the softmax sum in float
+rather than double), so nll-gated. Predict prefill +1 to +3% on llama and
+qwen35 (SwiGLU ~1%, softmax part of attention's 3-7%, conv 2%).
+
+**a6 — neon-dp's column-slice walk of the delta rule for a prompt chunk**,
+now that `pn_k_delta_chunk` hands the backend T tokens (main 1546a5a). A
+16-column slice of a 128 x 128 head state is 8 KB and stays in L1 for the
+whole chunk; the per-token step walks all 64 KB, twice the A72's L1.
+Bit-exact. Predict qwen3.5 prefill -2 to -4%.
+
+**a7 — neon-dp's line-per-row conv walk with a four-row prefetch**
+(`pn_k_conv_silu`, K = 4). Bit-exact. A qwen3.5-0.8b conv row is 6144
+channels, 24 KB. Predict -1 to -2% of qwen3.5 prefill.
+
+**a8 — the q4_k decode epilogue.** With the SADALPs gone (a1) the header
+chain (two TBLs, shifts, widen, four UCVTFs, multiplies) trails the MACs and
+costs ~40 of ~110 cycles per super-block (deleting it: 71.9). Start it before
+the MACs, convert the six-bit scales by the magic number (OR onto 2^23, FSUB)
+and the sums through pn_fold4_f32. Bit-exact. Predict the q4_k decode dot
+-8 to -10% in `dotbench`; in the engine only if decode runs at two readers
+(a4), where a core has to supply 2.0 GB/s against the dot's 2.3.
+
+## a6 and a7 measured
+
+Both bit-exact (hashes above identical to a1). `PN_BENCH_TG=16`, ms,
+a1 on `1546a5a` (A) against the same plus one change (B):
+
+| window | change | qwen3.5-0.8b prefill A -> B | quads | decode |
+|---|---|---|---|---|
+| 19:01, 54 -> 65 C, n=6 | a6 delta slice | 19184 -> 18854, **-1.7%** | -2.28 / -0.94 / -0.30 | +0.1% |
+| 19:06, 56 -> 66 C, n=6 | a7 conv line walk | 18802 -> 18904, +0.5% | +1.90 / -0.48 / ... | -0.1% |
+
+a7 is **refuted on this board**: the A76's page-crossing penalty that it
+fixed does not show at 24 KB rows on the A72. Not taken. a6 is the right
+sign in every quad but under the A-arm's own 4% range; it is re-asked in the
+combined window below rather than kept on this alone.
