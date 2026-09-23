@@ -53,6 +53,9 @@ CASES = [
     # "the seat of government for France". Everything after that is a
     # different, equally correct answer. On PN_NO_I8=1 the two are identical
     # token for token, which is what says this is rounding and not a bug.
+    # K2-Horizon-0.9B fails it (337 tokens on avx2, 2026-09-23): verbosity on
+    # a trick question, not a regression, and the right shape for this check
+    # is still open.
     ("What is the capital of Paris?", 300),
     # 100, not 40: Spark-X2.5-4B stops correctly at 70, a paragraph of
     # reasoning and then the word.

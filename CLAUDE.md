@@ -44,8 +44,9 @@ CPU, never as a requirement.
 - Comments explain *why* and carry the number that justified it. Say where the
   number came from (a `CLIMB.md` row, a test), because a bare figure goes stale
   when the kernel under it changes.
-- Comments and commit messages don't retell the session that produced the
-  code ("we found", "this session").
+- Comments and commit messages describe the code and its measurements as they
+  stand. A reader has the tree, not the conversation that produced it, so
+  "we found" and "this session" tell them nothing they can check.
 - Dated measurement logs (`backend/*/CLIMB.md`, experiment READMEs) are
   records. Append to them and don't rewrite old entries, even when a name or a
   conclusion has since changed. Rejected hypotheses stay in them.
@@ -66,22 +67,18 @@ CPU, never as a requirement.
 - A quant choice comes from paired nll against a q8_0 or f32 build of the same
   checkpoint. It is recorded in README and `models.json` with its reason.
 - A finding is true of the file, board, compiler and kernel it was measured
-  on. When one of those changes, re-measure before relying on it: the reader
-  count, for one, has flipped once already.
+  on. When one of those changes, re-measure before relying on it.
 
 ## Checking
 
 - `make check` before every commit. Engine refactors should also compare
   output hashes before and after (logits, embed, rerank) on real models.
-- Known failure as of 2026-09-23: `tests/smoke.py` on k2-horizon-0.9b, "What
-  is the capital of Paris?", runs past its 300-token limit. It is the model's
-  verbosity, not a regression, and the right shape for that check is still
-  open.
 
 ## Working
 
 - Commit at milestones, with the numbers in the message.
-- Parallel work goes to subagents in their own worktrees. Their brief repeats
-  the comment rules above and says which board, if any, each one owns.
+- Parallel work goes to subagents in their own worktrees. Their brief points
+  them at this file rather than restating it, and says which board, if any,
+  each one owns.
 - When a request comes with a reason, weigh the reason. If it points somewhere
   other than the literal ask, say so.
