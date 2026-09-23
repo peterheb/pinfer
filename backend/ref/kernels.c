@@ -369,10 +369,10 @@ void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
 /* The delta rule, written the way the definition reads. Two passes over S:
  * the first folds the decay into the k^T S read, the second folds the rank-1
  * update into the q^T S read. */
-void pn_k_delta_step(float *S, uint32_t dk, uint32_t dv,
-                     const float *q, const float *k, const float *v,
-                     float decay, float beta, float qscale,
-                     float *out, float *kv) {
+static void delta_step(float *S, uint32_t dk, uint32_t dv,
+                       const float *q, const float *k, const float *v,
+                       float decay, float beta, float qscale,
+                       float *out, float *kv) {
     for (uint32_t d = 0; d < dv; d++) kv[d] = 0.0f;
     for (uint32_t i = 0; i < dk; i++) {
         float *row = S + (size_t)i * dv, ki = k[i];
@@ -391,6 +391,19 @@ void pn_k_delta_step(float *S, uint32_t dk, uint32_t dv,
             out[d] += qi * row[d];
         }
     }
+}
+
+/* A chunk is its tokens in order; this backend has no reason to do more. */
+void pn_k_delta_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
+                      const float *q, const float *k, uint32_t qk_stride,
+                      const float *v, uint32_t v_stride,
+                      const float *decay, const float *beta, float qscale,
+                      float *out, uint32_t out_stride, float *scratch) {
+    for (uint32_t t = 0; t < T; t++)
+        delta_step(S, dk, dv, q + (size_t)t * qk_stride,
+                   k + (size_t)t * qk_stride, v + (size_t)t * v_stride,
+                   decay[t], beta[t], qscale, out + (size_t)t * out_stride,
+                   scratch);
 }
 
 /* --------------------------------------------------------- attention --- */

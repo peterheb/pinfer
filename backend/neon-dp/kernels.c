@@ -1989,11 +1989,57 @@ void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
  * Dropping it entirely measured 500 -> 404 ms of a 512-token prefill, i.e.
  * the exp and its divide are a fifth of this op and the scalar walk was the
  * rest, and that fifth is what the vector form is after.
+ *
+ * The walk is down T rows `stride` floats apart, and for the four-tap case it
+ * takes a whole 64-byte line of channels (four groups of four) per row rather
+ * than a quarter of one. At Qwen3.5-9B's 8192 channels a row is 32 KB, so
+ * every row is a new 16 KB page: the hardware prefetcher does not follow
+ * across pages, the L1 TLB does not hold a chunk's rows, and a quarter-line
+ * walk fetched each line four times at full latency. A line per row, and a
+ * software prefetch four rows ahead - the one shape in this file where PRFM
+ * pays, because the hardware is not following - took the op from 650 to 309
+ * to 212 ms of a 512-token prefill on a Pi 5; ahead by 8 read 216, by 16 244
+ * (CLIMB.md, "MiMo-V2.6-Distill-Qwen-9B", C1 and C2). Same arithmetic per
+ * channel, so the same bits.
  */
+#define PN_CONV_LINE  4     /* groups of four channels: one line */
+#define PN_CONV_AHEAD 4     /* rows prefetched ahead */
 void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
                     const float *w, float *state, uint32_t C, uint32_t K,
                     uint32_t c0, uint32_t c1) {
     uint32_t ch = c0;
+    if (K == 4) {
+        for (; ch + 4 * PN_CONV_LINE <= c1; ch += 4 * PN_CONV_LINE) {
+            float32x4_t tap[PN_CONV_LINE][4], h[PN_CONV_LINE][3];
+            for (int g = 0; g < PN_CONV_LINE; g++) {
+                float32x4x4_t t4 = vld4q_f32(w + (size_t)(ch + 4 * g) * 4);
+                tap[g][0] = t4.val[0]; tap[g][1] = t4.val[1];
+                tap[g][2] = t4.val[2]; tap[g][3] = t4.val[3];
+                for (uint32_t r = 0; r < 3; r++)
+                    h[g][r] = vld1q_f32(state + (size_t)r * C + ch + 4 * g);
+            }
+            for (uint32_t t = 0; t < T; t++) {
+                const float *xt = x + (size_t)t * stride + ch;
+                float *ot = out + (size_t)t * C + ch;
+                if (t + PN_CONV_AHEAD < T) {
+                    __builtin_prefetch(xt + (size_t)PN_CONV_AHEAD * stride, 0, 3);
+                    __builtin_prefetch(ot + (size_t)PN_CONV_AHEAD * C, 1, 3);
+                }
+                for (int g = 0; g < PN_CONV_LINE; g++) {
+                    float32x4_t cur = vld1q_f32(xt + 4 * g);
+                    float32x4_t y = vmulq_f32(tap[g][3], cur);
+                    y = vfmaq_f32(y, tap[g][0], h[g][0]);
+                    y = vfmaq_f32(y, tap[g][1], h[g][1]);
+                    y = vfmaq_f32(y, tap[g][2], h[g][2]);
+                    vst1q_f32(ot + 4 * g, silu4(y));
+                    h[g][0] = h[g][1]; h[g][1] = h[g][2]; h[g][2] = cur;
+                }
+            }
+            for (int g = 0; g < PN_CONV_LINE; g++)
+                for (uint32_t r = 0; r < 3; r++)
+                    vst1q_f32(state + (size_t)r * C + ch + 4 * g, h[g][r]);
+        }
+    }
     for (; ch + 4 <= c1; ch += 4) {
         float32x4_t tap[PN_K_CONV_MAX], h[PN_K_CONV_MAX];
         if (K == 4) {
@@ -2050,10 +2096,10 @@ void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
  *
  * Lane by lane the arithmetic is the scalar loop in backend/ref, fused
  * multiply-add for fused multiply-add, so the two agree bit for bit. */
-void pn_k_delta_step(float *S, uint32_t dk, uint32_t dv,
-                     const float *q, const float *k, const float *v,
-                     float decay, float beta, float qscale,
-                     float *out, float *kv) {
+static void delta_step(float *S, uint32_t dk, uint32_t dv,
+                       const float *q, const float *k, const float *v,
+                       float decay, float beta, float qscale,
+                       float *out, float *kv) {
     const float32x4_t vdec = vdupq_n_f32(decay);
     const uint32_t n4 = dv & ~3u;
 
@@ -2102,6 +2148,109 @@ void pn_k_delta_step(float *S, uint32_t dk, uint32_t dv,
         }
         for (; d < dv; d++) { row[d] += ki * kv[d]; out[d] += qi * row[d]; }
     }
+}
+
+/* A prompt chunk is a different machine. The state is in cache, not DRAM, and
+ * the two-pass step above is bound by its loads and stores: per four lanes of
+ * a row it writes the row twice and its kv and out accumulators once each.
+ * But lane d of the delta rule reads only column d of S, so a 16-lane column
+ * slice can be taken through every token of the chunk on its own, with kv
+ * and out in registers from the first token to the last. And the second pass
+ * of token t and the first pass of token t+1 touch each element back to back,
+ * so they fuse:
+ *
+ *     r = S + k_t * u_t;  out_t += q_t * r;  S = r * decay_{t+1};  kv += k_{t+1} * S
+ *
+ * one load and one store an element a token, where the step pays three of
+ * each. Every lane still sees the same operations in the same order, so this
+ * is bit-identical to T calls of delta_step. Qwen3.5-9B, one 512-token
+ * prefill: the recurrence 1067 -> 683 ms on a Pi 5. The loop is 13.5 cycles a
+ * row-slice-token with the slice in L1, against ~10.5 of vector-pipe work
+ * (17 FP ops and the stores' data), and copying the slice to a contiguous
+ * tile bought nothing (D3). The same slicing
+ * one token at a time (the step's contract) lost 2-4 ms a decode token to
+ * the strided walk - which is why T == 1 keeps the ascending passes (CLIMB.md,
+ * "MiMo-V2.6-Distill-Qwen-9B", D1 and D2). */
+#define PN_DSL 4                    /* vectors in a column slice: one line */
+static inline __attribute__((always_inline))
+void delta_slice(float *S, uint32_t dk, uint32_t dv, uint32_t T, int nvec,
+                 const float *q, const float *k, uint32_t qks,
+                 const float *v, uint32_t vs, const float *decay,
+                 const float *beta, float qscale, float *out, uint32_t os) {
+    float32x4_t kv[PN_DSL], o[PN_DSL];
+    const float32x4_t vd0 = vdupq_n_f32(decay[0]);
+    for (int j = 0; j < nvec; j++) kv[j] = vdupq_n_f32(0);
+    for (uint32_t i = 0; i < dk; i++) {             /* token 0, first pass */
+        float *row = S + (size_t)i * dv;
+        const float32x4_t vk = vdupq_n_f32(k[i]);
+        for (int j = 0; j < nvec; j++) {
+            float32x4_t r = vmulq_f32(vld1q_f32(row + 4 * j), vd0);
+            vst1q_f32(row + 4 * j, r);
+            kv[j] = vfmaq_f32(kv[j], vk, r);
+        }
+    }
+    for (uint32_t t = 0; t < T; t++) {
+        const float *qt = q + (size_t)t * qks, *kt = k + (size_t)t * qks;
+        const float32x4_t vb = vdupq_n_f32(beta[t]);
+        for (int j = 0; j < nvec; j++) {
+            kv[j] = vmulq_f32(vsubq_f32(vld1q_f32(v + (size_t)t * vs + 4 * j), kv[j]), vb);
+            o[j] = vdupq_n_f32(0);
+        }
+        if (t + 1 < T) {
+            const float *kn = kt + qks;
+            const float32x4_t vdn = vdupq_n_f32(decay[t + 1]);
+            float32x4_t kn_acc[PN_DSL];
+            for (int j = 0; j < nvec; j++) kn_acc[j] = vdupq_n_f32(0);
+            for (uint32_t i = 0; i < dk; i++) {
+                float *row = S + (size_t)i * dv;
+                const float32x4_t vk = vdupq_n_f32(kt[i]);
+                const float32x4_t vq = vdupq_n_f32(qt[i] * qscale);
+                const float32x4_t vkn = vdupq_n_f32(kn[i]);
+                for (int j = 0; j < nvec; j++) {
+                    float32x4_t r = vfmaq_f32(vld1q_f32(row + 4 * j), vk, kv[j]);
+                    o[j] = vfmaq_f32(o[j], vq, r);
+                    r = vmulq_f32(r, vdn);
+                    vst1q_f32(row + 4 * j, r);
+                    kn_acc[j] = vfmaq_f32(kn_acc[j], vkn, r);
+                }
+            }
+            for (int j = 0; j < nvec; j++) kv[j] = kn_acc[j];
+        } else {
+            for (uint32_t i = 0; i < dk; i++) {
+                float *row = S + (size_t)i * dv;
+                const float32x4_t vk = vdupq_n_f32(kt[i]);
+                const float32x4_t vq = vdupq_n_f32(qt[i] * qscale);
+                for (int j = 0; j < nvec; j++) {
+                    float32x4_t r = vfmaq_f32(vld1q_f32(row + 4 * j), vk, kv[j]);
+                    vst1q_f32(row + 4 * j, r);
+                    o[j] = vfmaq_f32(o[j], vq, r);
+                }
+            }
+        }
+        for (int j = 0; j < nvec; j++) vst1q_f32(out + (size_t)t * os + 4 * j, o[j]);
+    }
+}
+
+void pn_k_delta_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
+                      const float *q, const float *k, uint32_t qk_stride,
+                      const float *v, uint32_t v_stride,
+                      const float *decay, const float *beta, float qscale,
+                      float *out, uint32_t out_stride, float *scratch) {
+    if (T == 1 || dv % 4) {
+        for (uint32_t t = 0; t < T; t++)
+            delta_step(S, dk, dv, q + (size_t)t * qk_stride,
+                       k + (size_t)t * qk_stride, v + (size_t)t * v_stride,
+                       decay[t], beta[t], qscale, out + (size_t)t * out_stride,
+                       scratch);
+        return;
+    }
+    uint32_t d = 0;
+    for (; d + 4 * PN_DSL <= dv; d += 4 * PN_DSL)
+        delta_slice(S + d, dk, dv, T, PN_DSL, q, k, qk_stride, v + d, v_stride,
+                    decay, beta, qscale, out + d, out_stride);
+    for (; d < dv; d += 4)
+        delta_slice(S + d, dk, dv, T, 1, q, k, qk_stride, v + d, v_stride,
+                    decay, beta, qscale, out + d, out_stride);
 }
 
 /* --------------------------------------------------------- attention ---- */

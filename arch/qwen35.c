@@ -131,38 +131,48 @@ static void qwen35_bind(pn_model *m) {
 /* Both operators leave their result in c->xn, which the residual add then
  * folds back into the stream. */
 
+/* Both take t0 from pn_first_out: every column feeds the K/V cache or the
+ * recurrent state, but only columns t0.. onward need an output, and t0 is 0
+ * except on a prompt's last layer. The output lands at c->xn + t0 rows. */
+
 static void qwen35_attn(pn_ctx *c, const qwen35_layer *L, uint32_t l,
-                        uint32_t T, uint32_t p0) {
+                        uint32_t T, uint32_t p0, uint32_t t0) {
     const qwen35_cfg *g = &g_cfg;
     float *q = c->s[0], *k = c->s[1], *v = c->s[2], *att = c->s[3];
     /* the gate is as wide as the attention output and is consumed before the
      * MLP needs this buffer back */
     float *gate = c->s[4];
+    uint32_t n = T - t0;
+    float *xn = c->xn + (size_t)t0 * c->m->hidden;
 
-    pn_matmul(c, q, c->xn, &L->wq, T);
+    if (n) pn_matmul(c, q, xn, &L->wq, n);
     pn_matmul(c, k, c->xn, &L->wk, T);
     pn_matmul(c, v, c->xn, &L->wv, T);
-    pn_matmul(c, gate, c->xn, &L->attn_gate, T);
+    if (n) pn_matmul(c, gate, xn, &L->attn_gate, n);
     /* One weight of head_dim floats, shared by every head and applied before
      * the rotation: T*n_heads rows of head_dim is the same memory as T rows of
      * n_heads*head_dim, so no gather is needed. */
-    pn_rmsnorm(c, q, q, &L->q_norm, T * g->n_heads, g->head_dim);
+    pn_rmsnorm(c, q, q, &L->q_norm, n * g->n_heads, g->head_dim);
     pn_rmsnorm(c, k, k, &L->k_norm, T * g->n_kv_heads, g->head_dim);
-    pn_rope(c, q, T, p0, g->rope, g->n_heads, g->head_dim, g->q_dim);
+    pn_rope(c, q, n, p0 + t0, g->rope, g->n_heads, g->head_dim, g->q_dim);
     pn_rope(c, k, T, p0, g->rope, g->n_kv_heads, g->head_dim, g->kv_dim);
-    pn_attn(c, l, q, k, v, T, p0, att);
+    pn_attn_from(c, l, q, k, v, T, p0, t0, att);
+    if (!n) return;
     /* per channel, not per head: head_dim 1 is what makes it so */
-    pn_head_gate(c, att, gate, T, g->q_dim, 1);
-    pn_matmul(c, c->xn, att, &L->wo, T);
+    pn_head_gate(c, att, gate, n, g->q_dim, 1);
+    pn_matmul(c, xn, att, &L->wo, n);
 }
 
-static void qwen35_linear(pn_ctx *c, const qwen35_layer *L, uint32_t l, uint32_t T) {
+static void qwen35_linear(pn_ctx *c, const qwen35_layer *L, uint32_t l,
+                          uint32_t T, uint32_t t0) {
     const qwen35_cfg *g = &g_cfg;
     float *qkv = c->s[0], *y = c->s[1], *z = c->s[2];
     float *a = c->s[3], *b = c->s[4], *o = c->s[5];
+    uint32_t n = T - t0;
+    float *xn = c->xn + (size_t)t0 * c->m->hidden;
 
     pn_matmul(c, qkv, c->xn, &L->lin_qkv, T);
-    pn_matmul(c, z, c->xn, &L->lin_z, T);
+    if (n) pn_matmul(c, z, xn, &L->lin_z, n);
     pn_matmul(c, a, c->xn, &L->lin_a, T);
     pn_matmul(c, b, c->xn, &L->lin_b, T);
     /* One convolution over all of q, k and v before they are split, so the
@@ -171,31 +181,37 @@ static void qwen35_linear(pn_ctx *c, const qwen35_layer *L, uint32_t l, uint32_t
     /* q and k are adjacent in each row, so their heads normalise as one run */
     pn_l2norm_heads(c, y, T, 2 * g->lin_k_heads, g->lin_k_dim, g->conv_dim,
                     QWEN35_L2_EPS);
+    /* the state has to see every column; its output is only read from t0 */
     pn_gated_delta(c, l, y, y + g->key_dim, y + 2 * g->key_dim, g->conv_dim,
                    a, b, &L->lin_A, &L->lin_dt, T, o);
+    if (!n) return;
+    o += (size_t)t0 * g->val_dim;
     /* The gated RMSNorm, in two ops: normalise per value head with a weight
      * that is *not* zero-centred, then z = silu(z) * normed. */
-    pn_rmsnorm(c, o, o, &L->lin_norm, T * g->lin_v_heads, g->lin_v_dim);
-    pn_swiglu(c, z, o, (size_t)T * g->val_dim);
-    pn_matmul(c, c->xn, z, &L->lin_out, T);
+    pn_rmsnorm(c, o, o, &L->lin_norm, n * g->lin_v_heads, g->lin_v_dim);
+    pn_swiglu(c, z, o, (size_t)n * g->val_dim);
+    pn_matmul(c, xn, z, &L->lin_out, n);
 }
 
 static void qwen35_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
     pn_model *m = c->m;
     qwen35_layer *L = (qwen35_layer *)m->layers + l;
     const qwen35_cfg *g = &g_cfg;
+    uint32_t t0 = pn_first_out(c, l, T), n = T - t0;
+    float *x = c->x + (size_t)t0 * m->hidden, *xn = c->xn + (size_t)t0 * m->hidden;
 
     pn_rmsnorm(c, c->xn, c->x, &L->attn_norm, T, m->hidden);
-    if (m->geom[l].kind == PN_LAYER_ATTN) qwen35_attn(c, L, l, T, p0);
-    else                                  qwen35_linear(c, L, l, T);
-    pn_add(c, c->x, c->xn, (size_t)T * m->hidden);
+    if (m->geom[l].kind == PN_LAYER_ATTN) qwen35_attn(c, L, l, T, p0, t0);
+    else                                  qwen35_linear(c, L, l, T, t0);
+    if (!n) return;
+    pn_add(c, x, xn, (size_t)n * m->hidden);
 
-    pn_rmsnorm(c, c->xn, c->x, &L->ffn_norm, T, m->hidden);
-    pn_matmul(c, c->s[4], c->xn, &L->w_gate, T);
-    pn_matmul(c, c->s[5], c->xn, &L->w_up, T);
-    pn_swiglu(c, c->s[4], c->s[5], (size_t)T * g->intermediate);
-    pn_matmul(c, c->xn, c->s[4], &L->w_down, T);
-    pn_add(c, c->x, c->xn, (size_t)T * m->hidden);
+    pn_rmsnorm(c, xn, x, &L->ffn_norm, n, m->hidden);
+    pn_matmul(c, c->s[4], xn, &L->w_gate, n);
+    pn_matmul(c, c->s[5], xn, &L->w_up, n);
+    pn_swiglu(c, c->s[4], c->s[5], (size_t)n * g->intermediate);
+    pn_matmul(c, xn, c->s[4], &L->w_down, n);
+    pn_add(c, x, xn, (size_t)n * m->hidden);
 }
 
 const pn_arch pn_arch_qwen35 = { "qwen35", qwen35_bind, qwen35_layer_fwd };

@@ -600,10 +600,11 @@ table. `core/nfc.h` is 78 KB of generated tables. The 0.8B is the first model
 in this tree whose embedding is a third of it (248,320 x 1,024 rows, tied).
 
 Two of those three new ops turned out to want the backend rather than core.
-`pn_k_delta_step` walks the state for one head of one token, because at decode
-that walk is a DRAM read-modify-write stream and not arithmetic — dropping its
-whole second pass moves decode by 0.6%, dropping only its *stores* moves it by
-10% — and because at prefill it is the opposite and wants every core;
+`pn_k_delta_chunk` walks the state for one head over a chunk of tokens,
+because at decode that walk is a DRAM read-modify-write stream and not
+arithmetic — dropping its whole second pass moves decode by 0.6%, dropping
+only its *stores* moves it by 10% — and because at prefill it is the opposite
+and wants every core, and a slice of the state held in cache across the chunk;
 `pn_k_conv_silu` takes the four-tap convolution four channels at a time, which
 gcc will not do for a loop nest with taps per channel and a rolling history
 inside a sequence, and which was 15% of a Qwen3.5 prefill. Both are lane for

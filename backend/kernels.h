@@ -121,8 +121,14 @@ void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
  * one that does says so in its own CLIMB.md with the ppl t that clears it. */
 void pn_k_swiglu(float *a, const float *b, uint32_t n);
 
-/* One token of the gated delta rule for one value head. A Gated DeltaNet
- * layer's whole memory is a [dk][dv] fp32 state, updated in place:
+/* T tokens of the gated delta rule for one value head, in order: token t
+ * reads q and k at t*qk_stride, v at t*v_stride, decay[t] and beta[t], and
+ * writes its dv outputs at t*out_stride. The answer is exactly T one-token
+ * steps; a chunk is one call so that a backend can keep a slice of the state
+ * in registers and cache across the whole chunk (neon-dp does).
+ *
+ * A Gated DeltaNet layer's whole memory is a [dk][dv] fp32 state, updated in
+ * place, one token at a time:
  *
  *     S   <- decay * S
  *     u    = (v - k^T S) * beta
@@ -139,10 +145,11 @@ void pn_k_swiglu(float *a, const float *b, uint32_t n);
  * backend/neon-dp/CLIMB.md - and the loop that walks it wants to be the
  * machine's own.
  */
-void pn_k_delta_step(float *S, uint32_t dk, uint32_t dv,
-                     const float *q, const float *k, const float *v,
-                     float decay, float beta, float qscale,
-                     float *out, float *scratch);
+void pn_k_delta_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
+                      const float *q, const float *k, uint32_t qk_stride,
+                      const float *v, uint32_t v_stride,
+                      const float *decay, const float *beta, float qscale,
+                      float *out, uint32_t out_stride, float *scratch);
 
 /* fp32 <-> fp16, bit-identical to the portable versions in pnf.h */
 void     pn_k_store_f16(uint16_t *dst, const float *src, uint32_t n);
