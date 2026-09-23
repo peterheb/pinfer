@@ -287,7 +287,8 @@ static inline int32x4_t pn_mac32(int32x4_t s, int8x16_t w0, int8x16_t w1,
 }
 
 /* 32 nibble MACs into s: `w0` and `w1` are sixteen unpacked nibbles each,
- * `a0`/`a1` their activations. A nibble is 0..15, so a product is at most 1905
+ * `a0`/`a1` their activations. A nibble is 0..15 (or -8..7, the q4_0 panel's
+ * centred form, which the lanes read as signed), so a product is at most 1905
  * and four fit in an int16 lane: one SADALP does the whole block and a
  * four-bit block costs five ops where q8_0 costs six. Every four-bit type in
  * the file — q4_1's even/odd halves, q4_0's j and j+16 halves, q4_k's two
@@ -869,21 +870,23 @@ static void pn_pack_row_q41(int8_t *pq, float *pd, float *pm, const char *row,
     }
 }
 
-/* q4_0: ggml's order is already k order, so there is no zip, and the min is
- * -8*d, exact in fp32 for every scale a file can hold. */
-static void pn_pack_row_q40(int8_t *pq, float *pd, float *pm, const char *row,
+/* q4_0: ggml's order is already k order, so there is no zip, and the -8 is
+ * taken off here, once per chunk, rather than paid as a min FMA by every
+ * column of every block: the panel then holds -8..7 and runs without a min.
+ * That is still a nibble for the int16 fold (four products of at most
+ * 8 x 127 a lane). LFM2.5 on a Pi 4B: CLIMB.md, H10. */
+static void pn_pack_row_q40(int8_t *pq, float *pd, const char *row,
                             uint32_t cols, uint32_t r) {
     const uint16_t *wd = (const uint16_t *)row;
     const uint8_t *wq = (const uint8_t *)row + pn_q40_qoff(cols);
     const uint8x16_t mask = vdupq_n_u8(0x0F);
+    const int8x16_t eight = vdupq_n_s8(8);
     for (uint32_t b = 0; b < cols / PN_QK; b++) {
         PN_PANEL_SLOT(b);
-        float d = pn_k_f16_to_f32(wd[b]);
-        pd[b * PN_PR + r] = d;
-        pm[b * PN_PR + r] = -8.0f * d;
+        pd[b * PN_PR + r] = pn_k_f16_to_f32(wd[b]);
         uint8x16_t p = vld1q_u8(wq + (size_t)b * (PN_QK / 2));
-        vst1q_s8(o,      vreinterpretq_s8_u8(vandq_u8(p, mask)));
-        vst1q_s8(o + 16, vreinterpretq_s8_u8(vshrq_n_u8(p, 4)));
+        vst1q_s8(o,      vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p, mask)), eight));
+        vst1q_s8(o + 16, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p, 4)), eight));
     }
 }
 
@@ -926,7 +929,7 @@ static void pn_pack_panel(int8_t *pq, float *pd, float *pm, const char *base,
         const char *row = base + (size_t)r * row_bytes;
         switch (type) {
         case PN_Q4_1: pn_pack_row_q41(pq, pd, pm, row, cols, r); break;
-        case PN_Q4_0: pn_pack_row_q40(pq, pd, pm, row, cols, r); break;
+        case PN_Q4_0: pn_pack_row_q40(pq, pd, row, cols, r);     break;
         case PN_Q4_K: pn_pack_row_q4k(pq, pd, pm, row, cols, r); break;
         default:      pn_pack_row_q8(pq, pd, row, cols, r);      break;
         }
@@ -1098,10 +1101,12 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
     for (; r + PN_PR <= r1; r += PN_PR) {
         pn_pack_panel(pq, pd, pm, wb + (size_t)r * row_bytes, row_bytes, type, cols);
         /* q8_0 is the only type whose panel holds a full int8; the three
-         * four-bit types hand it 0..15 and get the five-op MAC. Both flags are
-         * literals here, so each call specialises. */
-        if (type == PN_Q8_0) pn_panel_gemm(out, out_stride, r, pq, pd, pm, 0, 0, nb, a);
-        else                 pn_panel_gemm(out, out_stride, r, pq, pd, pm, 1, 1, nb, a);
+         * four-bit types hand it nibbles and get the five-op MAC, and q4_0's
+         * are already centred, so it has no min. Both flags are literals
+         * here, so each call specialises. */
+        if (type == PN_Q8_0)      pn_panel_gemm(out, out_stride, r, pq, pd, pm, 0, 0, nb, a);
+        else if (type == PN_Q4_0) pn_panel_gemm(out, out_stride, r, pq, pd, pm, 0, 1, nb, a);
+        else                      pn_panel_gemm(out, out_stride, r, pq, pd, pm, 1, 1, nb, a);
     }
 
     /* whatever is left over after the panels. q4_0 and q4_k read the packed

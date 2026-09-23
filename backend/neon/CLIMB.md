@@ -912,3 +912,92 @@ not measured separately here. Score on this file, decode held: 8.93^0.25 x
 4.13^0.75 -> 14.97^0.25 x 4.11^0.75, **+13.3%**. This path is every q6_k
 matrix's prefill on this backend: Granite, Qwen3.5, and the q6_k heads and
 w_down of the K-quant files.
+
+## Hypotheses, second round (tree `2efeb16`: H8, H9 and main at `1546a5a`)
+
+| | | |
+|---|---|---|
+| R2 | **R's small files are the pool, not the memory.** With two readers the other two workers finish a decode matmul at once, outlast `PN_POOL_SPIN` (20000 polls, tens of microseconds) while a 0.2-1.5 ms matmul runs, and park on the condvar; the next op pays a futex wake. The 1.2B's matmuls are long enough that this is small against the 8% `gemvbench` gains, the 230M's and 350M's are not. Probe, not a change: a build with `PN_POOL_SPIN` 1000000 and two readers against the shipping four. Predict the 350m and 230m then gain what `gemvbench` said (-5 to -6% of decode ms), the 1.2B keeps its -5% |
+| H10 | **q4_0's panel carries the -8 in the weights.** The panel's q4_0 rows are stored as 0..15 with `-8*d` as a per-block min, so every column pays an FMLA by the activation sum per block. Unpacking to -8..7 at pack time (once per 64 columns) drops it: 24 ops a column per block where H8 left 25. The int16 fold's contract holds (four products of at most 8 x 127 = 1016 a lane). Not bit-exact (the -8 moves from a float FMA into the integer sum), so paired nll. Predict LFM2 prefill **+2 to +4%**, decode untouched (the decode dot keeps its own form) |
+| H11 | **The SwiGLU's scalar `expf` and divide.** `pn_k_swiglu` is the platform's `expf` one element at a time: 179 ms of the 350m's prefill (2.8% after H8) and 0.38 ms of a decode token. `backend/neon-dp`'s `silu4` (Cody-Waite exp, one divide per four lanes; 3.1e-7 worst relative error, gated there on three families) is ARMv8.0 code. `fdiv v.4s` is 13 cycles here, so the vector form is maybe 8 cycles an element against 30-40. Predict 350m prefill **+1.5 to +2.5%**, decode +0.3 to +0.5%; paired nll, with neon-dp's caveat that a single t from an ulp-level change is a draw from a wide scatter |
+
+### R measured: two readers win on the larger files only, and R2 says why
+
+`PN_GEMV_THREADS=2` (B) against the shipping four (A), same binary
+(`e62fe18`), 17:41-18:13, 44.3 -> 55.0 C, 0x0, decode ms:
+
+| file | A | B | by quad |
+|---|---|---|---|
+| lfm2.5-230m (4 each) | 2896.2 .. 2933.8, median 2904.5 | 2835.0 .. 3042.8, median 2953.2 | -0.99 / +3.50% |
+| lfm2.5-350m (4 each) | 4083.7 .. 4123.4, median 4103.8 | 4082.8 .. 4142.6, median 4111.2 | +0.03 / +0.38% |
+| lfm2.5-1.2b (4 each) | 12810.5 .. 12892.5, median 12860.5 | 12085.7 .. 12342.8, median **12190.3** | **-5.28 / -4.89%** |
+| lfm2.5-2.6b (2 each) | 28651.5 / 28665.2 | 27649.7 / 27688.0 | **-3.45%** |
+| spark-x2.5-1.7b (2 each) | 24254.8 / 24297.3 | 23998.9 / 24656.9 | +0.21% |
+| lfm2.5-1.2b, **three** readers (2 each) | 12768.5 / 12865.9 | 12601.8 / 12620.8 | -1.61% |
+
+So `gemvbench`'s 6-9% arrives on the two big LFM2 files and not on the two
+small ones, although the small ones' matmuls gained as much in isolation.
+Prefill is the control (the reader count is decode-only) and moved +0.3 to
++1.6% in noise.
+
+**R2, the pool.** `core/pool.c`'s workers spin `PN_POOL_SPIN` = 20000 polls
+before parking on the condvar, and one poll (an acquire load and a YIELD) is
+**3.9 ns** on this A72 (a copy of the loop, 10M polls, three runs 3.90-3.96),
+so the spin is 78 us. A 350m decode matmul at two readers takes 0.64 ms on
+average, so the two workers a matmul does not use park during every one of
+them and the next op pays two futex wakes. At four readers nobody is idle
+long enough to park. A build with `PN_POOL_SPIN` 1000000 (3.9 ms) and
+`PN_GEMV_THREADS=2` (B) against the shipping build (A, four readers, 78 us),
+18:44-19:28, 48.2 -> 56.0 C, 0x0, tree `2efeb16`:
+
+| file | decode A | decode B | by quad | prefill (control) |
+|---|---|---|---|---|
+| lfm2.5-230m (6 each) | median 2904.1 | **2825.1** | **-2.68 / -2.78 / -2.65%** | +0.62% |
+| lfm2.5-350m (6 each) | median 4129.0 | **3946.2** | **-5.37 / -6.07 / -3.19%** | +1.31% |
+| lfm2.5-1.2b (4 each) | median 12826.4 | **11918.3** | **-7.44 / -6.15%** | +1.00% |
+| lfm2.5-2.6b (2 each) | 28549.8 | **27380.6** | **-4.10%** | -1.37% |
+| spark-x2.5-1.7b (4 each) | median 24320.3 | 24091.4 | -1.41 / -2.96% | +1.38% |
+| lfm2.5-350m, both at two readers: spin 78 us (A) against 3.9 ms (B), 4 each | 4092.8 | **3914.7** | **-4.10 / -6.51%** | +0.58% |
+
+The last row isolates the spin: at two readers the parking alone costs the
+350m 4-6% of a decode token. With it gone two readers win on every file,
+most on the 1.2B (-7.1%), least on the all-q6_k Spark, whose q6_k decode dot
+is near its issue limit at two readers (`gemvbench` 362.9 against 369.9 ms,
+-1.9%, where the q4_0 files gained 6-9%). Prefill moved +0.6 to +1.4% slower
+on four of five files with the long-spin build, which is not established as
+the spin: the long-spin binary is a different build of a different core file.
+It is under the 3% line either way.
+
+### H10 measured: prefill another +8 to +10% on the q4_0 files
+
+`tests/kcheck` 0 failures (lfm2.5-350m and lfm2.5-1.2b on the command line).
+A = `2efeb16`, B = H10, 19:03-19:11, 53.0 -> 55.5 C, 0x0:
+
+| | prefill ms, A | B | by quad | decode (control) |
+|---|---|---|---|---|
+| lfm2.5-230m (6 each) | median 3821.4 | **3546.3** | **-8.84 / -5.91 / -5.58%** | +0.01% |
+| lfm2.5-350m (6 each) | median 6479.1 | **5970.2** | **-7.65 / -7.95 / -7.47%** | +0.32% |
+| lfm2.5-1.2b (4 each) | median 23806.3 | **21606.9** | **-10.70 / -6.78%** | -0.01% |
+
+Three times the prediction
+of one op in 25; the per-block min load and its register are gone too, and
+gcc's schedule of the four-column loop is not examined here.
+
+Paired nll, `ppl -c 4096 --dump-nll`, `nllcmp`, four texts x files:
+
+| | ppl A -> B | difference | t |
+|---|---|---|---|
+| lfm2.5-350m, wikitext-2 test from byte 0 | 415.30 -> 416.92 | +0.0039 nats | +2.01 |
+| lfm2.5-350m, wikitext-2 test from byte 600000 | 561.21 -> 558.39 | -0.0050 | **-2.59** |
+| lfm2.5-230m, from byte 0 | 44.78 -> 44.70 | -0.0018 | **-2.27** |
+| lfm2.5-1.2b, from byte 0 | 14.118 -> 14.121 | +0.0002 | +0.30 |
+
+Three of four past |t| = 2 and in both directions, which is the scatter
+`backend/neon-dp/CLIMB.md` documented for an ulp-level change on the int8
+path (a last-bit difference in one matmul, requantised through every layer
+after it) rather than a quality move; the mean of the four is -0.0007 nats.
+(The 350m's 415 on wikitext is the model on that text, not this backend: the
+x86 `avx2` build reads 415.94.) The direct argument is the stronger one: the
+old form rounded the activation sum `xd * sum(q)` and then an FMA by `-8d`,
+and the new one folds the -8 into the integer sum, which is exact, so H10
+removes two roundings and adds none. **Kept.**
