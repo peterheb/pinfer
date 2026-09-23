@@ -54,6 +54,16 @@ files for the supported models are **to be published**, so the bare-board story
 becomes `curl` and no Python at all; until then, convert where the checkpoint
 is and copy the one file across.
 
+**A GPU is optional and only ever faster.** If PyTorch with CUDA happens to be
+installed, the two slow steps of a K-quant build use it; if not, they run in
+numpy as before, and nothing needs installing either way (`--device
+cpu|cuda|auto` or `PINFER_DEVICE` to choose). The K-quant search writes the
+same bytes on either device — 217 real tensors and three whole converts,
+`make check-kquant` — and on an RTX 5090 a Llama-3.2-1B convert goes 610 s →
+36 s at `q4_k`. `pinfer-tools imatrix` keeps its float64 on the card and
+agrees with numpy to about 1e-12: Granite 4.2-8b's matrix took 9.3 min
+there against ~85 on the CPU, and came out bit-identical.
+
 ```sh
 ./pinfer models/minicpm5-1b.pnf                  # chat
 ./pinfer models/minicpm5-1b.pnf "explain DNS"    # one answer

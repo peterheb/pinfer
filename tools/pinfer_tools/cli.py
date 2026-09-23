@@ -159,6 +159,10 @@ def main(argv=None):
     r.add_argument("--steer", default=None, help="a .pnv to apply")
     r.add_argument("--steer-scale", type=float, default=1.0)
     r.add_argument("--lora", default=None, help="a .pna to apply")
+    r.add_argument("--device", default=None, choices=("auto", "cpu", "cuda"),
+                   help="where the float64 matmuls and attention run: auto (default; "
+                   "CUDA if PyTorch has it, else numpy), cpu, or cuda. Results agree "
+                   "to ~1e-14. Also PINFER_DEVICE")
 
     sv = sub.add_parser("steer", help="contrastive prompt pairs -> a .pnv steering vector")
     sv.add_argument("model", help="the .pnf the vector is for")

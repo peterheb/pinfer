@@ -5,7 +5,12 @@ nothing above them knows which ran.
 
 Everything stays float64 on the card, so what changes is the summation order
 and nothing else: an importance matrix agrees with numpy's to ~1e-12 before
-its float32 cast and bit for bit after it. TF32 and the reduced-precision
+its float32 cast, and the four full 32-chunk matrices checked (granite-4.0-1b,
+4.2-3b, 4.2-8b, spark-x2.5-4b) came out bit for bit after it. That is not a
+guarantee: a 1e-15 difference can land on a float32 rounding boundary, and
+granite-4.0-350m's 100352 saved logits differ in one element, by one ulp.
+Close to rounding, not bit-exact - unlike kquant_torch, whose bytes are.
+TF32 and the reduced-precision
 reduction flags only reach float32/half matmuls; checked: flipping them all
 changes no bit of a float64 product.
 
