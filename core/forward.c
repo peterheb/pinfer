@@ -935,8 +935,13 @@ void pn_l2norm_heads(pn_ctx *c, float *x, uint32_t T, uint32_t n_heads,
  *     S  <- S + k (x) ((v - k^T S) * beta)
  *     o   = q^T S
  *
- * The walk over S is pn_k_delta_step in the backend; what is left here is the
- * per-head scalars - the softplus, the decay, the gate - and the split.
+ * The walk over S is pn_k_delta_chunk in the backend; what is left here is the
+ * per-head scalars - the softplus, the decay, the gate - and the split. A
+ * head's tokens go to the backend as one chunk rather than one call each:
+ * the answer is the same, and a chunk lets the backend keep a slice of S in
+ * registers from the first token to the last, which on a Pi 5 took a
+ * Qwen3.5-9B prefill's recurrence from 1067 to 683 ms (backend/neon-dp/CLIMB.md,
+ * "MiMo-V2.6-Distill-Qwen-9B", D2).
  *
  * Heads are independent, so the parallel split is over heads and not over the
  * sequence - the sequence is the one axis this cannot be split on, because the
@@ -963,17 +968,22 @@ static void delta_heads(void *ud, uint32_t h0, uint32_t h1) {
         float *S = base + (size_t)h * dk * dv;
         uint32_t kh = h / j->rep;          /* the key head this value head reads */
         float decay_a = j->A[h], dt_b = j->dt[h];
-        for (uint32_t t = 0; t < T; t++) {
-            const float *kt = j->k + (size_t)t * st + (size_t)kh * dk;
-            const float *qt = j->q + (size_t)t * st + (size_t)kh * dk;
-            const float *vt = j->v + (size_t)t * st + (size_t)h * dv;
-            float *ot = j->out + ((size_t)t * nv + h) * dv;
-            /* softplus, by the identity that keeps a large argument finite */
-            float x = j->a[(size_t)t * nv + h] + dt_b;
-            float sp = x > 20.0f ? x : logf(1.0f + expf(x));
-            float decay = expf(decay_a * sp);
-            float beta = sigmoidf(j->b[(size_t)t * nv + h]);
-            pn_k_delta_step(S, dk, dv, qt, kt, vt, decay, beta, qscale, ot, kv);
+        for (uint32_t t0 = 0; t0 < T; t0 += PN_CHUNK) {
+            uint32_t n = T - t0 < PN_CHUNK ? T - t0 : PN_CHUNK;
+            float decay[PN_CHUNK], beta[PN_CHUNK];
+            for (uint32_t t = 0; t < n; t++) {
+                /* softplus, by the identity that keeps a large argument finite */
+                float x = j->a[(size_t)(t0 + t) * nv + h] + dt_b;
+                float sp = x > 20.0f ? x : logf(1.0f + expf(x));
+                decay[t] = expf(decay_a * sp);
+                beta[t]  = sigmoidf(j->b[(size_t)(t0 + t) * nv + h]);
+            }
+            pn_k_delta_chunk(S, dk, dv, n,
+                             j->q + (size_t)t0 * st + (size_t)kh * dk,
+                             j->k + (size_t)t0 * st + (size_t)kh * dk, st,
+                             j->v + (size_t)t0 * st + (size_t)h * dv, st,
+                             decay, beta, qscale,
+                             j->out + ((size_t)t0 * nv + h) * dv, nv * dv, kv);
         }
     }
 }

@@ -1337,10 +1337,10 @@ void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
  * why the shape is two long ascending passes with the accumulators in L1: on
  * a memory-bound board that walk is the whole cost, and on a desktop it is
  * small either way. Lane by lane it is backend/ref's scalar loop. */
-void pn_k_delta_step(float *S, uint32_t dk, uint32_t dv,
-                     const float *q, const float *k, const float *v,
-                     float decay, float beta, float qscale,
-                     float *out, float *kv) {
+static void delta_step(float *S, uint32_t dk, uint32_t dv,
+                       const float *q, const float *k, const float *v,
+                       float decay, float beta, float qscale,
+                       float *out, float *kv) {
     const __m256 vdec = _mm256_set1_ps(decay);
     const uint32_t n8 = dv & ~7u;
 
@@ -1389,6 +1389,19 @@ void pn_k_delta_step(float *S, uint32_t dk, uint32_t dv,
         }
         for (; d < dv; d++) { row[d] += ki * kv[d]; out[d] += qi * row[d]; }
     }
+}
+
+/* A chunk is its tokens in order; this backend has no reason to do more. */
+void pn_k_delta_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
+                      const float *q, const float *k, uint32_t qk_stride,
+                      const float *v, uint32_t v_stride,
+                      const float *decay, const float *beta, float qscale,
+                      float *out, uint32_t out_stride, float *scratch) {
+    for (uint32_t t = 0; t < T; t++)
+        delta_step(S, dk, dv, q + (size_t)t * qk_stride,
+                   k + (size_t)t * qk_stride, v + (size_t)t * v_stride,
+                   decay[t], beta[t], qscale, out + (size_t)t * out_stride,
+                   scratch);
 }
 
 /* --------------------------------------------------------- attention ---- */

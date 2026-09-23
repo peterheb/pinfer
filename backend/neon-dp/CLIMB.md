@@ -6571,3 +6571,377 @@ use and wants one timing-build sweep on the A72 before it is trusted. The
 Q1 result (a two-position scores loop that spills at head_dim 64 under full
 unrolling) is gcc 12's register allocation, not the A76's, and will repeat
 on any core built with it.
+
+---
+
+# MiMo-V2.6-Distill-Qwen-9B (qwen35) on pi5-8gb: the state, not the panel — 2026-09-23
+
+Board: **pi5-8gb** (192.168.86.91, all-metal case; hostname prints
+`pi5-4gb`), EEPROM 2025-05-08, `performance`, **gcc 12.2.0** (no
+`PN_PANEL_ASM`), tree **`16beb7e`** (with P1 of the Llama section, the
+activations packed at the matmul's width). File
+`qwen3.5-9b-mimo26.pnf`, 5754013184 B, `convert --type q4_k --lmhead q6_k`:
+32 layers (24 Gated DeltaNet, 8 attention), hidden 4096, intermediate 12288,
+`lin_v_heads` 32 at 128x128, 16 q heads over 4 kv at head_dim 256. Every
+matrix is q4_k at cols 4096 except `w_down` (q6_k, cols 12288), `wv` (q6_k)
+and the q6_k lm_head; `lin_a`/`lin_b` are f32 32x4096.
+
+Protocol for every row below: `pinfer bench --no-warm -c 2048 --draft 0`
+(the brief's `-c 2048`; `--draft 0` because the lookup line after decode
+doubles the run for nothing measured here), ABBA quads, page cache dropped
+and the file read once per window, `tests/resident` 100.00% at both ends of
+every window, `get_throttled` and temperature logged per run, a cool-to-60 C
+gate armed at 70 C.
+
+## Baseline, and the ceiling redone
+
+Same binary on both arms (the control), two quads, 15:40-15:56, 43.9 -> 61.5
+C, 0x0 throughout, membw 13.85/13.30/12.91/12.45 -> 13.85/13.33/12.91/12.48
+(this window alone ran without `--draft 0`, which does not touch the two
+lines):
+
+| 8 runs | ms | median | tok/s |
+|---|---|---|---|
+| prefill (512) | 29319.9 29359.5 29474.4 29549.2 29554.4 29599.8 29838.4 29877.2 | 29551.8 | **17.33** |
+| decode (64) | 26319.1 26357.3 26435.1 26520.2 26529.7 26540.2 26574.7 27004.8 | 26525.0 | **2.413** (414.5 ms) |
+| quad deltas (control) | prefill +1.01 / -0.14%, decode -1.13 / +0.58% | | |
+
+So this protocol resolves about **1% on either line per quad** on this
+file, and anything smaller needs more quads or a per-op instrument.
+
+| per decode token | MB | floor at 13.315 GB/s |
+|---|---|---|
+| weights (bench's "read per token") | 5175.0 | 388.7 ms = 2.573 tok/s |
+| gated-delta state, 24 x 32 x 128 x 128 fp32, read **and** written | 100.7 | 7.6 ms |
+| KV at the bench's mean decode position 544 (8 layers x 4 kv x 256, fp16) | 17.8 | 1.3 ms |
+| honest total | 5293.5 | 397.6 ms = 2.515 tok/s |
+
+Decode at 414.5 ms is **93.8% of the weight floor and 95.9% of the honest
+one**: the brief's 388 ms / 93% stands. Prefill: 6.913 GMAC a token in the
+layers (5.235 in the 24 linear layers, 1.678 in the 8 attention ones), so
+512 tokens are 3.54 TMAC at **119.8 GMAC/s** end to end.
+
+## Where the time goes: a timing build against `gemvbench`
+
+A timing build (`clock_gettime` around every call in `qwen35_layer_fwd`,
+prefill and decode apart; not committed), two runs, and `tests/gemvbench`
+(a local copy with a shape filter) at T=64 on four threads over the same
+matrices of the same file, 15:58-16:00, 48.3 -> 66.4 C, 0x0:
+
+| prefill, ms per 512 tokens | engine (2 runs) | `gemvbench` x 8 chunks | over |
+|---|---|---|---|
+| lin_qkv (8192x4096 q4_k, 24) | 2896 / 2901 | 2852 (144.5 GMAC/s) | +1.6% |
+| cols-4096 square q4_k (lin_z, lin_out, wq, attn_gate, wo; 72) | 4373 / 4412 | 4296 (144.0) | +2.2% |
+| w_gate + w_up (12288x4096 q4_k, 64) | 11484 / 11495 | 11472 (143.5) | +0.1% |
+| wk (q4_k) / wv (q6_k) | 120 / 145 | 122 / 141 (141 / 122) | 0 |
+| **w_down (4096x12288 q6_k, 32)** | 7311 / 7346 | 6985 (**118.0**) | **+4.9%** |
+| lin_a + lin_b (f32) | 228 / 221 | | |
+| **gated_delta** | **1063 / 1071** | | 3.6% of prefill |
+| conv_silu | 631 / 536 | | |
+| swiglu (MLP) | 299 / 309 | | |
+| attention | 286 / 287 | | |
+| adds / norms / z-gate / head-gate / l2norm / q-k norms / rope | 171 / 85 / 77 / 38 / 26 / 43 / 2 | | |
+| **layers total** | **29275 / 29284** | matmuls 25867 | |
+
+So the engine loses to the instrument by 2.0% over the matmuls, and all but
+a few tenths of that is the quantise each first-of-a-run matmul pays inside
+its own timer (w_down's is the wide one: 64 x 12288 out of the SwiGLU's
+3 MB). **P1 already took what the stride was costing.** The panel rates are
+the known ones (q4_k 144, q6_k 118-122 GMAC/s) and the q6_k gap is its
+second SCVTF, which the Llama section's P2 priced and lost. 91% of prefill is
+the panel at its instruction bound; what is left is 2.7 s of other ops, and
+the largest by far is the recurrence.
+
+| decode, ms per token | engine | floor at 13.315 GB/s | over |
+|---|---|---|---|
+| w_gate + w_up | 137.2 | 136.1 | +0.8% |
+| w_down | 99.9 | 99.2 | +0.7% |
+| lin_qkv | 34.5 | 34.0 | +1.3% |
+| lin_z | 17.1 | 17.0 | 0 |
+| **lin_out** (same shape and bytes as lin_z) | **23.6 / 26.1** | 17.0 | **+6.6 to +9.1 ms** |
+| **gated_delta** | **8.4 / 10.3** | 3.8 (read) + 3.8 (write back) | |
+| wq, attn_gate, wo, wk, wv | 23.1 | 22.4 | |
+| lm_head (outside the layers) | ~62.5 | 62.7 | 0 |
+
+The decode gap is where the Qwen3.5 sections put it on the smaller files:
+**lin_out runs at 9.6 GB/s against lin_z's 13.3 on the same bytes**, because
+it follows the recurrence and streams while 2 MB a layer of dirty state
+drains. Delta plus lin_out's excess is 15-19 ms a token against the state's
+7.6 ms byte floor, i.e. **8-12 ms (2-3%) of a decode token is the state's
+write-back pattern, not its bytes.** Everything else in decode is inside 1.3%
+of its floor.
+
+## Hypotheses, written before the edit
+
+| | | |
+|---|---|---|
+| D1 | `pn_k_delta_step` walks S twice per token, each pass storing the row *and* re-loading and re-storing a 128-float accumulator (`kv`, `out`) in L1: 5 loads and 4 stores per 4 lanes, store-bound at about 16K cycles a head-token where the FMAs need 8K. The lanes of the delta rule are independent (kv[d] and out[d] read only column d of S), so walk S in **16-lane column slices** with kv and out in registers: pass 1 and pass 2 of one slice back to back (the 8 KB slice stays in L1 between them), 2 loads and 2 stores per 4 lanes. Every lane sees the same operations in the same order, so it is **bit-identical**. Predict prefill gated_delta 1067 -> ~600 ms (**+1.5% prefill**). Decode is the risk: a pass becomes eight strided walks of one line per 512-byte row where it was one ascending walk, which the kernel's own comment says to keep; predict decode flat to -1% |
+
+### D1 measured: the op wins where predicted, and decode pays for the walk
+
+Bit-identical: `logits --all`, `logits` and 48 greedy tokens hash the same
+as the base binary on this file and on qwen3.5-0.8b; `tests/kcheck` 0
+failures. ABBA, base (A) against D1 (B), two quads, 16:07-16:15, 48.3 ->
+57.6 C, 0x0, membw 13.85/13.28/12.93/12.46 -> 13.84/13.33/12.89/12.46:
+
+| | prefill ms (4) | median | decode ms (4) | median |
+|---|---|---|---|---|
+| base | 29326.6 29419.9 29422.8 29565.8 | 29421.3 | 26435.7 26448.9 26463.9 26469.5 | 26456.4 |
+| D1 | 29565.1 29589.2 29714.0 29720.4 | 29651.6 (**+0.78%**) | 26555.0 26613.3 26745.6 26874.6 | 26679.4 (**+0.84%**) |
+| by quad | +0.95 / +0.50% | | +0.86 / +0.98% | |
+
+and the timing build with D1 in it, one run: prefill gated_delta **1067 ->
+733 ms** (-31%, the prediction's direction and two thirds of its size),
+layers total 29280 -> 29056 ms; decode gated_delta **8.4-10.3 -> 12.2 ms a
+token**. So:
+
+- **Decode: the walk matters, as the kernel's comment says.** Eight strided
+  walks of one line per 512-byte row lose 2-4 ms a token to one ascending
+  walk, and that is the +0.84%. The slice cannot be the decode path.
+- **Prefill: the op is 334 ms faster on the timing build's clock and the
+  engine's clock reads +0.78% slower.** The same shape as P3 in the Llama
+  section: a sub-1.5% prefill move on gcc 12 is not resolvable on the
+  engine's clock, and here it is not even the right sign. Recorded, not
+  claimed.
+
+**Reverted as the shipping form.** What it establishes is that the
+recurrence at prefill is store- and L2-bound and responds to keeping the
+accumulators in registers; it needs the kernel to know it is in a chunk,
+which `pn_k_delta_step`'s one-token contract does not tell it.
+
+| | | |
+|---|---|---|
+| E1 | The decode drain (lin_out at 9.6 GB/s after the recurrence) is the dirty state being written back while lin_out streams. **Non-temporal stores (`STNP`) on the second pass**, the one untried item in the Qwen3.5-4B section's "what is left", write the state past the caches so the drain happens inside the delta rather than under lin_out. Instrument first, on both the ascending and the sliced kernels: predict decode -1 to -2%, and prefill badly worse (the next token re-reads what was pushed out), which would make it a decode-only path |
+| E2 | Or the recurrence's decode split is wrong for this file: 2 MB of state a layer rather than the 0.8B's 1 MB, where q5 of the Qwen3.5 section picked two threads. Predict three or four threads no better (q5's 0.8B curve), i.e. a control |
+| C1 | `pn_k_conv_silu` walks four channels (16 bytes) down T rows 32 KB apart, in and out. At that stride every row maps to one L1 set (4-way, 16 KB period) and two L2 sets, so each 64-byte line is fetched four times, once per 4-channel group. Walk **16 channels (a whole line) per group** for the four-tap case. Same arithmetic per channel, bit-identical. Prefill conv_silu is 536-631 ms, 3 ms a call for 0.5M outputs, ten times its arithmetic; predict it to about half, **+1% of prefill** |
+
+### E1 and E2 measured: neither touches the drain, and a free control on the prefill clock
+
+Six builds in one window, arms in order then reversed, twice (four runs
+each), 16:20-16:43, 48.8 -> 59.8 C, 0x0, membw 13.85/13.31/12.94/12.48 ->
+13.85/13.32/12.93/12.45. `old` is byte-identical to the base binary
+(`0e0fd51e4d6a`, rebuilt), `oldnt` is it with STNP on the second pass,
+`d1nt` is D1 with STNP, and `olddt` is `old` with an environment override on
+the recurrence's decode thread count (in `core/forward.c`, not kept):
+
+| arm | prefill ms median [range] | vs old | decode ms median [range] | vs old |
+|---|---|---|---|---|
+| old | 29443.6 [29292.1..29724.7] | | 26414.7 [26358.9..26520.6] | |
+| oldnt (E1) | 29258.9 [29167.6..29273.9] | -0.63% | 26367.1 [26330.3..26434.5] | **-0.18%** |
+| d1 | 29699.7 [29532.8..29728.2] | +0.87% | 26666.8 [26473.1..26695.7] | +0.95% |
+| d1nt | 29135.5 [29054.2..29319.8] | -1.05% | 26691.4 [26606.3..26887.8] | +1.05% |
+| olddt, 3 threads (E2) | 29960.2 [29813.8..30086.1] | +1.75% | 26435.8 [26340.1..26601.7] | **+0.08%** |
+| olddt, 4 threads (E2) | 29842.0 [29776.7..29925.4] | +1.35% | 26545.4 [26467.9..26717.5] | +0.49% |
+
+- **E1 refuted**: STNP on the second pass moves decode by -0.18%, inside the
+  spread, on either kernel. The A76 does not turn this hint into an earlier
+  or cheaper write-back. It did not cost prefill either, which says the core
+  does not treat STNP as cache-bypassing for a line it is about to re-read.
+  Not kept.
+- **E2 refuted, as predicted**: three or four threads on the recurrence at
+  decode are no better than two. q5 holds at 2 MB a layer.
+- D1 reproduces its decode loss (+0.95%) in a second window.
+- **The olddt rows are the prefill control this file needed.** Their prefill
+  path is instruction for instruction the base's - the edit is inside
+  `T == 1 ?` - and they read **+1.35% and +1.75%**, 4/4 runs each outside
+  the base's range. So on this file and compiler, relinking moves the
+  engine's prefill clock by up to 1.75% with no change to what prefill runs.
+  Any prefill claim below that size needs the timing build's per-op clock
+  behind it, and gets it.
+
+Where decode stands after this: every matmul within 1.3% of its floor except
+lin_out, and lin_out's 7-9 ms is the state's 50 MB of write-back arriving
+under it. Neither the write hint nor the thread count moves it; the only
+lever left on it is the state's width (the Qwen3.5-4B section's Q5, fp16,
+which prices a file-format and quality question, not a kernel one).
+
+| | | |
+|---|---|---|
+| D2 | D1's lesson, applied where it belongs: the kernel needs to know it has a chunk. `pn_k_delta_step` (one token) becomes **`pn_k_delta_chunk`** (T tokens of one head, strided in and out, a decay and beta per token); ref, neon and avx2 answer it with a loop over their unchanged step, and neon-dp keeps the ascending two-pass step for T = 1 (so decode is the base binary's walk, instruction for instruction) and for T > 1 takes each 16-lane column slice through **the whole chunk**: the 8 KB slice stays in L1 from the first token to the last, and token t's second pass fuses with token t+1's first (`r = S + k_t u_t; out_t += q_t r; S = r decay_{t+1}; kv += k_{t+1} S`), **one load and one store an element a token** against the step's three and three. Bit-identical to T one-token calls - a new kcheck case asserts it with memcmp. Written before measuring: predict prefill gated_delta 1067 -> 350-450 ms (the FMA bound is 4 ops per 4 lanes, ~8K cycles a head-token, 334 ms), **+2 to +2.4% of prefill**, decode unchanged |
+
+### D2 and C1 on the timing build's clock, and the output
+
+Both bit-identical: `logits --all`, `logits` and 48 greedy tokens hash the
+same as the base binary on this file (`ea623843fb1f` / `c4ba94a8c386` /
+`dc97430a9b9d`) and on qwen3.5-0.8b; `tests/kcheck` 0 failures on the board
+with the five new chunk cases. Timing builds of base, D2 and D2+C1,
+alternated, two runs each, 16:51-16:57, 48.3 -> 60.4 C, 0x0, membw 13.85/13.34
+-> 13.85/13.31, resident 100.00% both ends:
+
+| ms per 512-token prefill | base | D2 | D2+C1 |
+|---|---|---|---|
+| gated_delta | 1060.6 / 1067.6 | **681.8 / 683.6** | 686.5 / 692.0 |
+| conv_silu | 642.9 / 656.0 | 557.6 / 516.5 | **310.1 / 307.9** |
+| layers total | 29417.1 / 29344.4 | 29007.3 / 28836.9 | 28980.0 / 28834.7 |
+| engine prefill (these binaries) | 29419.3 / 29491.5 | -1.56% | -1.61% |
+
+- **D2: the recurrence 1064 -> 683 ms (-36%)**, short of the 350-450
+  predicted. At 683 ms a head-token costs about 16.7K cycles a core against
+  the ~8.5K its FMAs and stores need. The slice is 128 rows at a 512-byte
+  stride, which on a 4-way, 256-set L1 lands in 32 sets and fills all four
+  ways of each: any other line the loop touches (q, k, v, out) evicts slice
+  lines. That is D3 below.
+- **C1: conv_silu 650 -> 309 ms (-52%)**, the prediction's size: a line
+  walked once rather than four times. D2 alone reads 517-558 against the
+  base's 643-656 on the same conv code, which is the next op seeing a warmer
+  cache, not this one.
+- Decode's recurrence is the base's code at T = 1 and reads so: 534-661 ms
+  over 64 tokens on all three builds.
+
+| | | |
+|---|---|---|
+| D3 | Give the chunk's slice a **contiguous tile**: copy the 128 x 16 slice into an aligned 8 KB stack buffer, run the chunk on it at stride 16, copy it back. 128 consecutive lines take 128 sets, one way each, so nothing the loop streams can evict it; the copies are 2 x 8 KB against the chunk's 64 x 8 KB of loads and stores. Bit-identical (a copy). Predict gated_delta 683 -> ~450 ms, **+0.8% of prefill** |
+| F1 | `lin_a` and `lin_b` are f32 32x4096 and go through `pn_k_gemm_f32`, which takes a row and walks all 64 columns with `dotf`: every row re-reads the chunk's whole 1 MB of activation, and each dot is four FMA chains at latency, about 4 MAC a cycle. 225 ms a prefill for 3.2 GMAC, 14 GMAC/s. **Four rows against each column** (`dotf4`, each row's accumulators, tail and fold exactly `dotf`'s, so bit-identical): a quarter of the activation traffic and sixteen chains. Predict 225 -> ~80 ms, **+0.5% of prefill** |
+
+### D2 + C1 on the engine's clock
+
+ABBA, base (A) against D2+C1 (B), three quads, 16:59-17:11, 49.9 -> 59.3 C,
+0x0, membw 13.85/13.41/12.88/12.48 -> 13.85/13.35/12.89/12.47, resident
+100.00% both ends:
+
+| | prefill ms (6) | median | decode ms (6) | median |
+|---|---|---|---|---|
+| base | 29324.8 29344.2 29364.1 29375.8 29386.8 29627.2 | 29369.9 = 17.43 tok/s | 26377.5 .. 26643.6 | 26406.5 = 2.424 |
+| D2+C1 | 28768.8 28859.1 28862.6 28876.6 28963.1 29036.7 | **28869.6 = 17.73 tok/s** | 26302.8 .. 26552.7 | 26439.7 = 2.421 |
+| by quad | **-1.59 / -1.73 / -1.87%** | **3/3, ranges disjoint** | -0.16 / -0.06 / -0.10% | flat |
+
+Score +0.34%. The size is inside the 1.75% the relink control above can
+move on its own, so it does not stand on this table alone: it stands on
+this table **and** the timing build, a different link of the same source,
+reading -1.56/-1.61% with the saving located in the two ops that changed
+(-381 and -340 ms, against a total of -500 ms end to end here).
+
+### D3 and F1 measured on the timing build: one refuted, one too small to carry
+
+Timing builds of D2+C1, +D3, +F1 and +both, one round each way (two runs a
+build), 17:15-17:23, 49.4 -> 59.8 C, 0x0, resident 100.00% both ends; all
+four hash identically to the base binary on this file and qwen3.5-0.8b.
+
+| ms per 512-token prefill | D2+C1 | +D3 (tile) | +F1 (`dotf4`) | +both |
+|---|---|---|---|---|
+| gated_delta | 693.6 / 688.1 | 690.5 / 690.6 | 694.1 / 689.3 | 691.7 / 693.2 |
+| lin_a + lin_b | 233.5 / 219.8 | 228.3 / 220.8 | **172.0 / 167.4** | **166.7 / 167.8** |
+
+- **D3 refuted**: the tile moves the recurrence by nothing. So the 690 ms is
+  not the slice being evicted. A single-thread probe of one head (scratch
+  `dbench`, the kernel linked alone, the slice L1-resident with H = 1) reads
+  **13.5 cycles a row-slice-token**; gcc 12's loop is the intended one - two
+  LDP Q, two STP Q, three scalar loads feeding by-element FMLAs, 17 FP ops,
+  no DUPs - so the loop is at about 1.5x its FP-pipe count (8.5 cycles, and
+  the A76's vector stores take a V-pipe slot for their data, which makes it
+  nearer 10.5). The engine's 16.5 is that plus the pool. Nothing cheap is
+  left in it. Reverted.
+- **F1 works and is too small to keep**: lin_a + lin_b 227 -> 169 ms (-26%,
+  4/4 runs apart), which is 0.2% of prefill, a tenth of the relink noise,
+  for thirty lines of the dense file. Short of its prediction (80 ms)
+  because at four rows a thread-share of 8 rows is only two blocks. Reverted,
+  and the number is here for whoever next finds an f32 matrix in a prefill.
+
+| | | |
+|---|---|---|
+| C2 | conv_silu is still 309 ms, 1.6 ms a call for 0.5M outputs whose arithmetic is ~0.14 ms on four cores. Its walk goes down T rows 32 KB apart, and with **16 KB pages every row is a new page**: the hardware prefetcher does not cross pages and the 48-entry L1 TLB does not hold 64 input and 64 output pages, so each line is a demand miss at full latency. This is the one shape where the row-hole section's r7 found PRFM works (the hardware is not following). **Prefetch x and out D rows ahead** inside the 16-channel walk. Bit-identical (hints). Predict 309 -> ~150 ms at the best D, +0.5% of prefill |
+
+### C2 measured, on the timing build
+
+Timing builds of D2+C1 and of it with the prefetch 4, 8 and 16 rows ahead,
+arms in order then reversed, 17:27-17:35, 48.3 -> 58.2 C, 0x0; hashes as
+the base:
+
+| ms per 512-token prefill | none | 4 ahead | 8 ahead | 16 ahead |
+|---|---|---|---|---|
+| conv_silu | 309.4 / 309.8 | **207.2 / 216.5** | 220.8 / 210.7 | 259.9 / 227.9 |
+
+**Kept at 4 rows ahead: conv_silu 310 -> 212 ms**, -0.33% of prefill for
+two hints. Four is enough because the loop is short: sixteen channels of
+arithmetic a row cover the latency of about four rows' misses. Taken with C1,
+the op is 650 -> 212 ms, a third of what it was.
+
+## Rebased onto e62fe18, and T1 for qwen35
+
+`main` moved during the climb (blocked prefill attention, and T1: a prompt's
+last layer computes only the columns its caller reads, used by llama). The
+branch is rebased and everything from here is measured against `e62fe18`.
+
+| | | |
+|---|---|---|
+| T1q | MiMo's last layer (l31) is an attention layer, so T1 applies as it does to llama: wk, wv, the k norm and rope over every column (the cache needs them), and wq, attn_gate, the q norm, rope, the attention itself, the gate, wo and the whole FFN over only the kept columns. A linear last layer (none in the shipped qwen35 files, but the code has to be right for one) runs lin_qkv, lin_a/b, the convolution and the recurrence over every column - the state has to see them all - and lin_z, the gated norm and lin_out over only the kept ones. The last layer is 209.7M of the 6.913 GMAC a token, so skipping 63 of 64 columns on the final chunk and all of them before it is **about -3% of prefill** predicted. `logits --all` and `ppl` keep every column and must hash as before; the last-token logits go through the decode gemv instead of the panel and may move in the last bit, as they did for llama-3.2-3b |
+
+### T1q: the output
+
+Hashes on the board, `e62fe18` against the branch without T1q (the kernel
+changes alone) and with it: `logits --all`, last-token `logits`, and 48
+greedy tokens with `--draft 0` and with the drafter:
+
+| file | without T1q | with T1q |
+|---|---|---|
+| qwen3.5-9b-mimo26 | all four identical | `--all`, both generations identical; last logits max \|d\| **4e-6**, top 50 in the same order |
+| qwen3.5-4b | all four identical | `--all`, both generations identical; last logits max \|d\| **0.0107** (mean 0.0019), top 1 the same, top 50 the same set, one swap at rank 35 where the two logits were 0.003 apart |
+| qwen3.5-0.8b | all four identical | all four identical |
+| llama-3.2-1b, lfm2.5-350m | (T1q does not reach them) | all four identical |
+
+With `PN_NO_I8=1` the 4B's last logits are **identical** (max \|d\| 0.0), so
+the arch code computes the same thing and the whole difference is the one
+kept column going through the int8 decode gemv instead of the panel, as T1
+says of llama-3.2-3b; the 4B's residual carries larger values than the 9B's
+and shows it more. `ppl` and `--all` keep every column and do not move. On
+the desktop's avx2 build, qwen3.5-0.8b and qwen3.5-2b: `--all` and 32 greedy
+tokens identical, last logits differ in the same way; llama-3.2-1b identical
+throughout. `tests/snapcheck` passes on qwen3.5-0.8b and qwen3.5-4b on the
+board (neon-dp) and on qwen3.5-0.8b and lfm2.5-350m on the desktop (avx2).
+
+## Before and after, on `e62fe18`
+
+Three builds in one window, arms in order then reversed, three rounds (six
+runs each), 17:58-18:15, 47.7 -> 59.3 C, 0x0 on every run, the cool gate
+never armed, membw 13.85/13.28/12.92/12.48 -> 13.85/13.25/12.90/12.48,
+resident 100.00% both ends:
+
+| build | prefill ms, in schedule order | median | decode ms | median |
+|---|---|---|---|---|
+| `e62fe18` | 29655.2 29398.0 29456.8 29710.0 29397.8 29471.9 | 29464.3 = **17.38 tok/s** | 26531.0 26549.7 26578.4 26425.5 26655.2 26666.8 | 26564.1 = **2.409 tok/s** |
+| + D2, C1, C2 | 28624.1 28679.2 28748.7 28656.2 28729.7 28638.6 | 28667.7 (**-2.70%**) | 26738.9 26427.4 26407.1 26389.5 26496.1 26432.6 | 26430.0 (-0.50%) |
+| + T1q | 27763.4 27836.6 27843.8 27698.1 27735.5 27858.7 | 27800.0 = **18.42 tok/s (-5.65%)** | 26395.7 26543.9 26648.8 26476.5 26378.3 26659.9 | 26510.2 = 2.414 tok/s (-0.20%) |
+
+Every prefill range is disjoint from the next, and all six paired rounds
+put the final build under the base (-5.31 to -6.77%). Decode is flat, as it
+has to be: nothing on its path changed but the call shape of the
+recurrence. **Score +1.62%** (prefill 17.38 -> 18.42 tok/s, decode 2.409 ->
+2.414). T1q alone is -3.03% of prefill, its prediction; the kernel changes
+read -2.70% here against -1.70% (D2+C1) plus the timing build's -0.33% (C2)
+in earlier windows, which is the relink spread again and not a claim of
+more.
+
+## Where this leaves the file
+
+| | prefill | decode | of the weight floor | of weights + state + KV |
+|---|---|---|---|---|
+| 16beb7e | 17.33 tok/s | 2.413 tok/s | 93.8% | 95.9% |
+| e62fe18 | 17.38 | 2.409 | | |
+| branch | **18.42** | 2.414 | 93.8% | 96.0% |
+
+Decode's remainder, largest first: lin_out's 7-9 ms a token of state
+write-back arriving under it (E1 and E2 say neither the store hint nor the
+thread count moves it; the state's width is the only lever, and that is a
+format and quality question), about 1% spread over the matmuls' ramps and
+barriers, and ~4 ms a token of small ops (adds, norms, the SwiGLUs, the
+convolution) most of which is pool dispatch: `PN_PAR_MIN` (3072 scalar ops,
+unmeasured since M0) sends a 4096-float add to four threads at 16 us a call
+where one thread would take about 2. That is ~1 ms a token, 0.25% of
+decode, a core policy that reaches every model, and it was not measured
+here.
+
+Prefill's remainder: the panel is 91% and at its known rates (q4_k 144,
+q6_k 118 GMAC/s at T=64); the recurrence 690 ms at 13.5 cycles a
+row-slice-token; the MLP SwiGLU 300 ms and the wide w_down quantise behind
+it (the Llama section's item 3, a fused silu-quantise, ~1%); attention 286
+ms; lin_a/lin_b 227 ms (F1 has the 58 ms that is there).
+
+For the A72 (Pi 400, backend/neon): C1 and C2 are about the walk, not the
+ISA, and backend/neon's `pn_k_conv_silu` has the same four-channel walk
+down 32 KB rows; the A72's L1 is 32 KB and 2-way, so the quarter-line
+refetch should cost it at least as much, and whether PRFM pays there (and at
+what distance) depends on its page size and prefetcher, which were not
+measured here. D2's chunk entry is in `kernels.h` now and
+backend/neon answers it with a loop over its step; the fused slice is plain
+NEON (no SDOT, no fp16) and would port as written, but its win here came
+from the A76's store and V-pipe budget and needs its own measurement there.

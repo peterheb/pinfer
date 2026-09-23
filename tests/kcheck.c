@@ -637,7 +637,8 @@ static void check_delta(uint32_t dk, uint32_t dv) {
             want[d] += (double)q[i] * (double)qscale * R[(size_t)i * dv + d];
         }
 
-    pn_k_delta_step(S, dk, dv, q, k, v, decay, beta, qscale, out, scratch);
+    pn_k_delta_chunk(S, dk, dv, 1, q, k, 0, v, 0, &decay, &beta, qscale,
+                     out, 0, scratch);
 
     int bad0 = g_bad;
     double amax = 0;
@@ -650,6 +651,48 @@ static void check_delta(uint32_t dk, uint32_t dv) {
 
     free(S); free(q); free(k); free(v); free(out); free(scratch);
     free(R); free(kv); free(want);
+}
+
+/* A chunk of T tokens against the same T tokens one call at a time, with
+ * strided inputs and outputs the way core lays them out. The contract says
+ * the two are the same answer, and the backends that walk a chunk
+ * differently (neon-dp slices the state by columns across the chunk) are
+ * held to it bit for bit: state and every output. */
+static void check_delta_chunk(uint32_t dk, uint32_t dv, uint32_t T) {
+    uint32_t qs = 2 * dk + 3, vs = dv + 5, os = dv + 7;   /* not packed */
+    size_t ns = (size_t)dk * dv;
+    float *S1 = pn_alloc(ns * sizeof(float)), *S2 = pn_alloc(ns * sizeof(float));
+    float *qk = pn_alloc((size_t)T * qs * sizeof(float));
+    float *v = pn_alloc((size_t)T * vs * sizeof(float));
+    float *o1 = pn_alloc((size_t)T * os * sizeof(float));
+    float *o2 = pn_alloc((size_t)T * os * sizeof(float));
+    float *decay = pn_alloc(T * sizeof(float)), *beta = pn_alloc(T * sizeof(float));
+    float *scratch = pn_alloc(dv * sizeof(float));
+    for (size_t i = 0; i < ns; i++) S1[i] = S2[i] = frand();
+    for (size_t i = 0; i < (size_t)T * qs; i++) qk[i] = frand();
+    for (size_t i = 0; i < (size_t)T * vs; i++) v[i] = frand();
+    for (uint32_t t = 0; t < T; t++) {
+        decay[t] = 0.9f + 0.01f * (float)t;
+        beta[t] = 0.3f + 0.05f * (float)t;
+    }
+    memset(o1, 0, (size_t)T * os * sizeof(float));
+    memset(o2, 0, (size_t)T * os * sizeof(float));
+    float qscale = 1.0f / sqrtf((float)dk);
+    const float *q = qk, *k = qk + dk + 1;
+
+    pn_k_delta_chunk(S1, dk, dv, T, q, k, qs, v, vs, decay, beta, qscale,
+                     o1, os, scratch);
+    for (uint32_t t = 0; t < T; t++)
+        pn_k_delta_chunk(S2, dk, dv, 1, q + (size_t)t * qs, k + (size_t)t * qs, 0,
+                         v + (size_t)t * vs, 0, decay + t, beta + t, qscale,
+                         o2 + (size_t)t * os, 0, scratch);
+    int same = !memcmp(S1, S2, ns * sizeof(float))
+            && !memcmp(o1, o2, (size_t)T * os * sizeof(float));
+    if (!same) g_bad++;
+    printf("gated delta chunk dk=%-3u dv=%-3u T=%-2u  %s\n", dk, dv, T,
+           same ? "ok (bit-identical to one token at a time)" : "FAIL");
+    free(S1); free(S2); free(qk); free(v); free(o1); free(o2);
+    free(decay); free(beta); free(scratch);
 }
 
 /* ------------------------------------------------------- a real file --- */
@@ -1174,6 +1217,11 @@ int main(int argc, char **argv) {
     check_delta(128, 128);   /* the Qwen3.5 geometry */
     check_delta(5, 12);      /* a tail past the 8-lane unroll */
     check_delta(3, 10);      /* and one past the 4-lane one */
+    check_delta_chunk(128, 128, 64);   /* a whole prefill chunk */
+    check_delta_chunk(128, 128, 2);
+    check_delta_chunk(7, 20, 5);       /* a slice and a one-vector tail */
+    check_delta_chunk(5, 12, 3);
+    check_delta_chunk(3, 10, 4);       /* lanes past the last vector */
     check_rope_all();
     if (argc > 1) check_file(argv[1]);
 
