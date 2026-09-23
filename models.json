@@ -897,7 +897,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "Chat template keeps every past think block (chatml+think-all). A --type q6_k build measures 1559.3 MB against 1814.1 (-14.0%) at the same quality (paired nll -0.08%, t -0.61); it is built and awaiting a board decode measurement before promotion."
+      "notes": "Chat template keeps every past think block (chatml+think-all). Promoted to --type q6_k on 2026-09-16: 1559.3 MB against the q4_1 repack's 1814.1, -14.0% of file and -14.5% of bytes per token (1643.8 -> 1405.8), for no measurable quality (paired nll over 2048 positions: -0.08%, t -0.61) and +11.0% decode on a Pi 5 (7.4 -> 8.2 tok/s, three alternating pairs; prefill 59.2 -> 57.3, -3.2%). Same GGUF, same integers, more of the source's own quantization kept."
     },
     {
       "id": "qwen3-embedding-0.6b",
