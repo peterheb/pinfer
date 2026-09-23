@@ -49,8 +49,8 @@ import sys
 
 import numpy as np
 
-from . import ref_llama
-from .ref_llama import Mat, apply_rope, linear, rmsnorm, rope_table
+from . import accel, ref_llama
+from .ref_llama import apply_rope, attend, linear, rmsnorm, rope_table
 
 _erf = np.frompyfunc(math.erf, 1, 1)
 
@@ -59,6 +59,9 @@ def gelu(x):
     """The exact gelu, which is what ACT2FN["gelu"] and the engine's geluf
     both are. The tanh approximation differs from it by ~1e-3 at the knee,
     which is larger than the agreement this reference is here to assert."""
+    if accel.device() is not None:
+        from . import ref_gpu                   # imports torch
+        return ref_gpu.gelu(x)
     return 0.5 * x * (1.0 + _erf(x / np.sqrt(2.0)).astype(np.float64))
 
 
@@ -120,9 +123,7 @@ class HfWeights(ref_llama.HfWeights):
         q_dim, kv_dim = self.cfg["n_heads"] * hd, self.cfg["n_kv_heads"] * hd
         off, rows = {"wq": (0, q_dim), "wk": (q_dim, kv_dim),
                      "wv": (q_dim + kv_dim, kv_dim)}[leaf]
-        hf = self._hf(name)[0]
-        return Mat(rows, self.cfg["hidden"],
-                   lambda r0, r1: self.st.rows(hf, off + r0, off + r1).astype(np.float64))
+        return ref_llama.hf_mat(self, self._hf(name)[0], off, rows, self.cfg["hidden"])
 
 
 # ---------------------------------------------------------------- blocks ---
@@ -162,23 +163,17 @@ def attention(W, l, h, c, table, mask, imatrix=None):
     v = lin(W, "l%d.wv" % l, h, imatrix).reshape(T, n_kv, hd)
     g = lin(W, "l%d.gate" % l, h, imatrix)                 # [T, n_heads]
 
-    rep = n_heads // n_kv
-    kh = np.transpose(np.repeat(k, rep, axis=1), (1, 0, 2))
-    vh = np.transpose(np.repeat(v, rep, axis=1), (1, 0, 2))
-    s = (np.transpose(q, (1, 0, 2)) @ np.transpose(kh, (0, 2, 1))) / np.sqrt(float(hd))
-    s = s + mask
-    s = s - s.max(-1, keepdims=True)
-    e = np.exp(s)
-    o = np.transpose((e / e.sum(-1, keepdims=True)) @ vh, (1, 0, 2))
+    o = attend(q, k, v, mask, lambda s: s / np.sqrt(float(hd))).reshape(T, n_heads, hd)
     # one sigmoid per head per token, on that head's output and nothing else
     o = o * (1.0 / (1.0 + np.exp(-g)))[:, :, None]
     return lin(W, "l%d.wo" % l, o.reshape(T, n_heads * hd), imatrix)
 
 
-def forward(W, ids, imatrix=None):
+def forward(W, ids, imatrix=None, head=True):
     """`imatrix` is the accumulator of ref_llama._imatrix_add: pass a dict and
     every linear adds the squared input activation summed over positions, plus
-    the position count, under the .pnf tensor name."""
+    the position count, under the .pnf tensor name. `head=False` records the
+    output projection's input and returns None without the vocab-wide matmul."""
     c = W.cfg
     T = len(ids)
     eps = c["eps"]
@@ -203,7 +198,12 @@ def forward(W, ids, imatrix=None):
         x = x + lin(W, "l%d.w_down" % l, gelu(g) * u, imatrix)
 
     x = rmsnorm(x, W.vec("final_norm"), eps)
-    return lin(W, "embedding" if c["tied"] else "lm_head", x, imatrix)
+    out = "embedding" if c["tied"] else "lm_head"
+    if not head:
+        if imatrix is not None:
+            ref_llama._imatrix_add(imatrix, out, x)
+        return None
+    return lin(W, out, x, imatrix)
 
 
 def collect_imatrix(model, ids, hf_dir=None, chunk=512, max_chunks=32, hf_config=None,
@@ -222,7 +222,7 @@ def collect_imatrix(model, ids, hf_dir=None, chunk=512, max_chunks=32, hf_config
     acc = {}
     n = min(max_chunks, len(ids) // chunk)
     for i in range(n):
-        forward(W, ids[i * chunk:(i + 1) * chunk], imatrix=acc)
+        forward(W, ids[i * chunk:(i + 1) * chunk], imatrix=acc, head=False)
         if log:
             log("  imatrix chunk %d/%d (%d tokens)" % (i + 1, n, (i + 1) * chunk))
     return {k: (v[0] / max(v[1], 1)).astype(np.float32) for k, v in acc.items()}

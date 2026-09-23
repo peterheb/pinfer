@@ -30,17 +30,22 @@ import sys
 
 import numpy as np
 
-from . import granite, pnf, quant, rope, tokblob
+from . import accel, granite, pnf, quant, rope, tokblob
 
 ROW_CHUNK = 8192      # rows of a big matrix held in float64 at once
 
 
 class Mat:
     """A weight matrix, fetched in row ranges so the 130k-row ones never land
-    in float64 all at once."""
+    in float64 all at once.
 
-    def __init__(self, rows, cols, get):
+    `get32` is the same rows as stored, before the float64 conversion, and
+    `key` names the matrix across calls; a Mat that has both can be held on a
+    GPU by ref_gpu. One built without them always runs in numpy."""
+
+    def __init__(self, rows, cols, get, key=None, get32=None):
         self.rows, self.cols, self._get = rows, cols, get
+        self.key, self.get32 = key, get32
 
     def get(self, r0=0, r1=None):
         return self._get(r0, self.rows if r1 is None else r1)
@@ -51,6 +56,9 @@ class Mat:
 
 def linear(W: Mat, x: np.ndarray) -> np.ndarray:
     """x [T, cols] @ W.T -> [T, rows], in float64, W read in row chunks."""
+    if W.key is not None and accel.device() is not None:
+        from . import ref_gpu                   # imports torch
+        return ref_gpu.linear(W, x, ROW_CHUNK)
     out = np.empty((x.shape[0], W.rows), np.float64)
     for r0 in range(0, W.rows, ROW_CHUNK):
         r1 = min(W.rows, r0 + ROW_CHUNK)
@@ -75,6 +83,7 @@ class PnfWeights:
 
     def __init__(self, path):
         self.p = pnf.Pnf(path)
+        self.path = os.path.abspath(path)
         self.name = self.p.name
         self.source = pnf.SRC_NAMES.get(self.p.quant_source, "?")
         self.cfg = self.config(self.p.params)
@@ -106,10 +115,10 @@ class PnfWeights:
         rb = pnf.row_bytes(d.type, cols)
         raw = self.p.raw(d)
 
-        def get(r0, r1):
-            return quant.dequantize_rows(raw[r0 * rb:r1 * rb], d.type, r1 - r0,
-                                         cols).astype(np.float64)
-        return Mat(rows, cols, get)
+        def get32(r0, r1):
+            return quant.dequantize_rows(raw[r0 * rb:r1 * rb], d.type, r1 - r0, cols)
+        return Mat(rows, cols, lambda r0, r1: get32(r0, r1).astype(np.float64),
+                   (self.path, name), get32)
 
     def vec(self, name):
         return self.mat(name).all().reshape(-1)
@@ -206,8 +215,7 @@ class HfWeights:
         rows, cols = (shape[0], shape[1]) if len(shape) > 1 else (1, shape[0])
         if nrows is not None:
             rows = nrows
-        return Mat(rows, cols,
-                   lambda r0, r1: self.st.rows(hf, off + r0, off + r1).astype(np.float64))
+        return hf_mat(self, hf, off, rows, cols)
 
     def vec(self, name):
         return self.mat(name).all().reshape(-1)
@@ -229,6 +237,14 @@ class HfWeights:
         s = self._vocab.get(i, "")
         raw = tokblob.bytelevel_decode(s)
         return (raw.decode("utf-8", "replace") if raw is not None else s)
+
+
+def hf_mat(W, hf, off, rows, cols):
+    """Rows [off, off + rows) of checkpoint tensor `hf` as a Mat."""
+    def get32(r0, r1):
+        return W.st.rows(hf, off + r0, off + r1)
+    return Mat(rows, cols, lambda r0, r1: get32(r0, r1).astype(np.float64),
+               (W.path, hf, off, rows), get32)
 
 
 # --------------------------------------------------------------- forward ---
@@ -272,6 +288,26 @@ def apply_rope(x, cos, sin):
     return np.concatenate([a * co - b * si, b * co + a * si], axis=-1)
 
 
+def attend(q, k, v, mask, scaled):
+    """softmax(scaled(q k^T) + mask) v for every head: q [T, H, D], k and v
+    [T, KV, D], each k/v head shared by H/KV query heads. `scaled` applies
+    the score scale as the architecture writes it (a multiply here, a divide
+    in spark), so each keeps its own rounding. -> [T, H * D]."""
+    if accel.device() is not None:
+        from . import ref_gpu                   # imports torch
+        return ref_gpu.attend(q, k, v, mask, scaled)
+    T, H, D = q.shape
+    rep = H // k.shape[1]
+    kh = np.transpose(np.repeat(k, rep, axis=1), (1, 0, 2))
+    vh = np.transpose(np.repeat(v, rep, axis=1), (1, 0, 2))
+    qh = np.transpose(q, (1, 0, 2))
+    s = scaled(qh @ np.transpose(kh, (0, 2, 1))) + mask
+    s = s - s.max(-1, keepdims=True)
+    e = np.exp(s)
+    p = e / e.sum(-1, keepdims=True)
+    return np.transpose(p @ vh, (1, 0, 2)).reshape(T, H * D)
+
+
 def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True, imatrix=None):
     """Logits [T, vocab], and optionally the residual stream at every hook
     point, [n_layers + 1][T][hidden] — hs[0] is the embedding output and
@@ -286,7 +322,9 @@ def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True, imatr
     that hook point. `lora` is {canonical name: (A, B, alpha / rank)}, added
     after the matmul that tensor names — the same two places the engine
     applies them. `head=False` stops before the output projection, which is
-    most of the work when only the hidden states are wanted.
+    most of the work when only the hidden states are wanted, or only the
+    importance matrix: `imatrix` is _imatrix_add's accumulator, and the
+    head's entry in it is the head's input.
     """
     c = W.cfg
     T = len(ids)
@@ -329,15 +367,7 @@ def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True, imatr
             q = apply_rope(q, cos, sin)
             k = apply_rope(k, cos, sin)
 
-        rep = n_heads // n_kv
-        kh = np.transpose(np.repeat(k, rep, axis=1), (1, 0, 2))
-        vh = np.transpose(np.repeat(v, rep, axis=1), (1, 0, 2))
-        qh = np.transpose(q, (1, 0, 2))
-        s = (qh @ np.transpose(kh, (0, 2, 1))) * scale + mask
-        s = s - s.max(-1, keepdims=True)
-        e = np.exp(s)
-        p = e / e.sum(-1, keepdims=True)
-        o = np.transpose(p @ vh, (1, 0, 2)).reshape(T, n_heads * hd)
+        o = attend(q, k, v, mask, lambda s: s * scale)
         x = x + mu_r * lin("l%d.wo" % l, o)
 
         h = rmsnorm(x, W.vec("l%d.ffn_norm" % l), eps, ng)
@@ -352,12 +382,13 @@ def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True, imatr
         if hidden_states:
             hs.append(x.copy())
 
-    if not head:
-        return (None, np.stack(hs)) if hidden_states else None
+    out = "embedding" if c["tied"] else "lm_head"
     x = rmsnorm(x, W.vec("final_norm"), eps, ng)
     if imatrix is not None:
-        _imatrix_add(imatrix, "embedding" if c["tied"] else "lm_head", x)
-    logits = linear(W.mat("embedding" if c["tied"] else "lm_head"), x)
+        _imatrix_add(imatrix, out, x)
+    if not head:
+        return (None, np.stack(hs)) if hidden_states else None
+    logits = linear(W.mat(out), x)
     logits = logits / c.get("logits_scaling", 1.0)
     return (logits, np.stack(hs)) if hidden_states else logits
 
@@ -385,7 +416,7 @@ def collect_imatrix(model, ids, hf_dir=None, chunk=512, max_chunks=32, hf_config
     acc = {}
     n = min(max_chunks, len(ids) // chunk)
     for i in range(n):
-        forward(W, ids[i * chunk:(i + 1) * chunk], imatrix=acc)
+        forward(W, ids[i * chunk:(i + 1) * chunk], head=False, imatrix=acc)
         if log:
             log("  imatrix chunk %d/%d (%d tokens)" % (i + 1, n, (i + 1) * chunk))
     return {k: (v[0] / max(v[1], 1)).astype(np.float32) for k, v in acc.items()}
