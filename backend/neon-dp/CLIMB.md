@@ -6667,3 +6667,100 @@ As predicted (-3% and -2.5%). The 1.7B's score reads +0.24% because its
 decode median drew +0.57% of noise that S1 cannot have caused (the quad
 spread is 2.2%). **Kept.**
 
+## Where a token goes, engine against instrument
+
+The timing build (`clock_gettime` around every op of the layer body, split
+by chunk width; not committed) with L1 and S1 in it, one bench each, against
+`tests/gemvbench` over the same role's matrices (a local name filter, not
+committed), 18:16-18:22, 0x0, 100.00% resident. Decode, ms a token:
+
+| | 350M engine | gemvbench | 1.2B engine | gemvbench | Spark-1.7B engine | gemvbench |
+|---|---|---|---|---|---|---|
+| conv in_proj / wq | 1.42 / 0.28 | 1.50 / 0.25 | 5.45 / 1.11 | 5.37 / 1.14 | wq 7.30 | 7.60 |
+| conv out_proj / wo | 0.45 / 0.30 | 0.45 / 0.27 | 1.96 / 1.21 | 1.90 / 1.15 | wo 7.56 | 7.71 |
+| wk + wv | 0.28 | 0.29 | 0.55 | 0.51 | 3.67 | 3.90 |
+| gate + up + down | 9.96 | 10.18 | 35.04 | 34.56 | 71.03 | 71.52 |
+| lm_head (tied q8_0 / q6_k) + final norm | ~5.4 | 5.55 | ~11.0 | 10.87 | ~16.5 | 16.48 |
+| attention | 0.69 | KV 0.54 | 0.83 | KV 0.54 | **3.22** | KV 2.46 |
+| conv / swiglu or geglu / norms, adds | 0.11 / 0.18 / 0.10 | | 0.19 / 0.29 / 0.14 | | - / **0.77** / 0.25 | |
+| bench decode | 19.16 | floor 17.37 | 57.76 | floor 54.19 | 110.62 | floor 105.07 |
+
+(floors: MB read a token over the two-reader membw, 13.35 GB/s; KV at the
+bench's positions 512-576 over the four-reader 12.4.) **Every matrix role is
+within 1-3% of `gemvbench` on the same matrices**, so the engine adds
+nothing to the gemv; what separates these files from their byte floor is
+the gemv itself at these widths. `gemvbench` over the whole of each file
+reads 12.6 ms (230M, 161.7 MB: 12.8 GB/s), 18.2 ms (350M, 231.9 MB: 12.7
+GB/s) and 55.0 ms (1.2B, 723.4 MB: 13.2 GB/s): the hidden-1024 files' q4_0
+rows at cols 1024 hold 12.5 GB/s where the 2048-wide ones hold 13.1, as the
+q4_0 section's `l1` table predicted (issue at 92% of the read budget at cols
+1024). Of a 350M token, 0.9 ms of the 1.8 ms over the floor is that, 0.15 ms
+is attention over its KV read and 0.4 ms elementwise work.
+
+| | | |
+|---|---|---|
+| R1 | the hidden-1024 files' q4_0 gemv is issue bound at two readers (92% of its budget), so a third reader could buy issue slots for 3% of membw | **refuted by probe, not built.** `gemvbench` over the whole file, 2 / 3 / 2 / 3 / 4 / 2 readers, medians of seven: 230M 12.62 / 13.41 / 12.73 / 13.50 / 14.43 / 12.60 ms; 350M 18.17 / 19.10 / 18.26 / 19.00 / 20.71 / 18.12; 1.2B 55.22 / 58.89 / 55.06 / 58.67 / 60.99 / 54.75. Three readers lose 5-7% on every file, and on the q4_0 FFN and in_proj alone (5.89 against 6.46 ms on the 230M). Two stays |
+
+Prefill, ms of the 512-token bench (the same runs):
+
+| | 230M | 350M | 1.2B | Spark-1.7B |
+|---|---|---|---|---|
+| matmuls | 548 (80%) | 1003 (86%) | 3446 (89%) | 6178 (88%) |
+| of which w_down, engine / gemvbench T=64 | 127 / 134 | 281 / 273 | 960 / 999 | **1667 / 1580** |
+| attention | 59 (8.6%) | 59 (5.1%) | 116 (3.0%) | 451 (6.4%) |
+| **short conv** | **36.8 (5.4%)** | **44.8 (3.8%)** | **104.6 (2.7%)** | - |
+| swiglu / **geglu** | 13.8 (2.0%) | 43.1 (3.7%) | 97.3 (2.5%) | **246.1 (3.5%)** |
+| norms, adds, rope, head gate | 16 | 17 | 43 | 90 |
+| total | 679 | 1168 | 3867 | 7001 |
+
+The panels run at `gemvbench`'s rate on every role except Spark's w_down,
+whose extra 5% is the activation quantiser re-reading the GeGLU output (the
+Llama section's item 3). Two ops stand out for what they are:
+
+- **The short conv** takes 0.56 ms a call on the 350M, 64 columns x 1024
+  channels x 3 taps: 0.35 GMAC/s. It is core's scalar loop (channel outer,
+  position inner, a rolling history in a small array), which gcc does not
+  vectorise; Qwen3.5's version of the same loop went to the backend for that
+  reason. Its data, 1 MB a call, would take 0.1 ms at DRAM speed.
+- **GeGLU** is core's scalar `erff`, 0.77 ms of a Spark-1.7B decode token
+  (27 us a call for 6656 elements, about 40 cycles an element on each of
+  four cores) and 3.5% of its prefill. SwiGLU, which went to the backend as
+  `pn_k_swiglu`, costs 0.18-0.29 ms a token on the LFM files.
+
+| | | |
+|---|---|---|
+| C1 | the short conv, bit-exact and in core: walk the chunk position by position over a tile of channels, with the tile's taps transposed onto the stack, so that every inner loop is one elementwise pass over contiguous channels that gcc vectorises. The history is the gated input of the previous K-1 rows, recomputed (`b*x` is one rounding either way) or read from the carry; the carry is written after the walk. Each output takes the same multiplies and the same fused multiply-adds in the same tap order, so the same bits. Predict the conv 0.56 -> ~0.12 ms a call on the 350M, prefill **-3% (350M), -4% (230M), -2% (1.2B, 2.6B)**; decode flat (0.1 ms a token) |
+
+### C1 measured: prefill -3.1 to -6.3%, bit-exact
+
+main moved to `1546a5a` (the qwen35 climb: `pn_k_delta_chunk`, the line-wide
+`pn_k_conv_silu`) during this section, so from here the base is `1546a5a`
+with L1 and S1 on it (the two arch files; main touches neither), built on
+the board as a tree rather than a merge. C1's output against that base, on
+this board, all four LFM2.5 files: every hash above identical (`logits
+--all`, the four greedy runs, last-position logits on the three prompts,
+max difference 0), `tests/kcheck` 0 failures, `tests/snapcheck` ok on the
+350M and 230M (avx2), `make check` passes. gcc 12.2 reports every inner
+loop of the tile vectorised at 16 bytes (`-fopt-info-vec`), each behind a
+runtime alias check.
+
+ABBA, base (A) against C1 (B), 18:34-18:40, 47.2 -> 58.7 C, 0x0 every quad,
+100.00% resident, membw 13.85/13.17/12.64/12.18 -> 13.84/13.14/12.86/12.44:
+
+| | prefill ms, A (6) | B (6) | by quad | decode ms, A | B | score |
+|---|---|---|---|---|---|---|
+| lfm2.5-230m | 703.9 [700.8-758.5] = 727.4 tok/s | **659.8** [659.0-662.0] = **776.1** | -6.40 / -5.79 / -9.66% | 866.2 | 865.9 (-0.04%) | **+1.66%** |
+| lfm2.5-350m | 1198.4 [1191.7-1319.0] = 427.2 | **1138.1** [1137.7-1142.1] = **449.9** | -5.05 / -10.87 / -4.58% | 1219.4 | 1221.1 (+0.14%) | **+1.20%** |
+| lfm2.5-1.2b | 3948.1 [3944.6-3990.3] = 129.7 | **3824.6** [3821.4-3874.6] = **133.9** | -2.49 / -3.62 / -3.17% | 3652.8 | 3644.1 (-0.24%) | **+0.98%** |
+| lfm2.5-2.6b | 9474.1 [9401.5-9514.4] = 54.0 | **9169.8** [9159.6-9234.7] = **55.8** | -2.96 / -2.84 / -3.04% | 8216.4 | 8218.5 (+0.02%) | **+0.80%** |
+
+Two A runs are outliers (1319.0 on the 350M, 758.5 on the 230M, both in the
+second half of a quad) and move the -10.9 and -9.7 quads; the medians and
+the other quads agree with each other. More than predicted on every file
+(-3 / -4 / -2 / -2%): the conv was 36.8 / 44.8 / 104.6 ms of the 230M /
+350M / 1.2B prefill in the timing build, and C1 took 44 / 60 / 124 ms off,
+so the old loop was costing more than its own time, most likely by leaving
+the chunk's 1-2 MB of gated input spread over other cores' caches for the
+out_proj that follows. Decode flat (control; the conv is 0.1 ms of a
+token). **Kept.**
+
