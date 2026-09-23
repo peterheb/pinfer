@@ -300,14 +300,29 @@ static inline int32x4_t pn_mac32(int32x4_t s, int8x16_t w0, int8x16_t w1,
  * saves on an out-of-order core with four block groups already in flight. An
  * in-order A53 may well answer the other way; backend/neon/CLIMB.md says so
  * and says how to check. */
-static inline int32x4_t pn_mac32_nib(int32x4_t s, uint8x16_t w0, uint8x16_t w1,
+static inline int16x8_t pn_mul32_nib(uint8x16_t w0, uint8x16_t w1,
                                      int8x16_t a0, int8x16_t a1) {
     int8x16_t e = vreinterpretq_s8_u8(w0), o = vreinterpretq_s8_u8(w1);
     int16x8_t t = vmull_s8(vget_low_s8(e), vget_low_s8(a0));
     t = vmlal_high_s8(t, e, a0);
     t = vmlal_s8(t, vget_low_s8(o), vget_low_s8(a1));
-    t = vmlal_high_s8(t, o, a1);
-    return vpadalq_s16(s, t);
+    return vmlal_high_s8(t, o, a1);
+}
+
+static inline int32x4_t pn_mac32_nib(int32x4_t s, uint8x16_t w0, uint8x16_t w1,
+                                     int8x16_t a0, int8x16_t a1) {
+    return vpadalq_s16(s, pn_mul32_nib(w0, w1, a0, a1));
+}
+
+/* Four rows' nibble blocks, t0..t3 straight from pn_mul32_nib, to the four
+ * row sums in one int32x4: lane r is row r, as pn_fold4 gives. A t lane holds
+ * four products of at most 1905, so the first two pairwise adds can stay in
+ * int16 - after them a lane holds sixteen, at most 30480 < 32767 - and one
+ * SADDLP widens the result. Four ops where four SADDLPs and pn_fold4's three
+ * ADDPs were seven, and the same integers. */
+static inline int32x4_t pn_fold4_nib(int16x8_t t0, int16x8_t t1,
+                                     int16x8_t t2, int16x8_t t3) {
+    return vpaddlq_s16(vpaddq_s16(vpaddq_s16(t0, t1), vpaddq_s16(t2, t3)));
 }
 
 /* the same with the two halves masked out of one packed register, which is
@@ -847,24 +862,26 @@ static void pn_unpack_q4_row(int8_t *dst, const void *row, uint32_t cols) {
     float32x4_t d4 = vld1q_f32(pd + b * PN_PR);                                \
     float32x4_t m4 = has_min ? vld1q_f32(pm + b * PN_PR) : vdupq_n_f32(0)
 
-/* One block of one panel row against the column, in whichever of the two MAC
- * forms the panel's contents allow. `nib` is a literal at the call site. */
-#define PN_PANEL_MAC(wa, wb_)                                                  \
-    (nib ? pn_mac32_nib(z, vreinterpretq_u8_s8(wa), vreinterpretq_u8_s8(wb_),  \
-                        va0, va1)                                              \
-         : pn_mac32(z, wa, wb_, va0, va1))
+/* One block of the four panel rows against the column, as the four row sums,
+ * in whichever of the two MAC forms the panel's contents allow. `nib` is a
+ * literal at the call site. The nibble form folds in int16 (pn_fold4_nib):
+ * on an A72 every 128-bit op here costs a cycle, so the three it saves are
+ * three of the ~28 a column spends on a block. CLIMB.md, H8. */
+#define PN_NIB(wa, wb_)                                                        \
+    pn_mul32_nib(vreinterpretq_u8_s8(wa), vreinterpretq_u8_s8(wb_), va0, va1)
+#define PN_PANEL_SUMS()                                                        \
+    (nib ? pn_fold4_nib(PN_NIB(w0, w1), PN_NIB(w2, w3),                        \
+                        PN_NIB(w4, w5), PN_NIB(w6, w7))                        \
+         : pn_fold4(pn_mac32(z, w0, w1, va0, va1), pn_mac32(z, w2, w3, va0, va1), \
+                    pn_mac32(z, w4, w5, va0, va1), pn_mac32(z, w6, w7, va0, va1)))
 
 /* one column against the four panel rows: lane r of acc is output row r */
 #define PN_PANEL_COL(acc, qp, dp, sp)                                          \
     do {                                                                       \
         const int8_t *A = (qp) + (size_t)b * PN_QK;                            \
         int8x16_t va0 = vld1q_s8(A), va1 = vld1q_s8(A + 16);                   \
-        int32x4_t ps0 = PN_PANEL_MAC(w0, w1);                                  \
-        int32x4_t ps1 = PN_PANEL_MAC(w2, w3);                                  \
-        int32x4_t ps2 = PN_PANEL_MAC(w4, w5);                                  \
-        int32x4_t ps3 = PN_PANEL_MAC(w6, w7);                                  \
         (acc) = vfmaq_f32((acc), vmulq_n_f32(d4, (dp)[b]),                     \
-                          vcvtq_f32_s32(pn_fold4(ps0, ps1, ps2, ps3)));        \
+                          vcvtq_f32_s32(PN_PANEL_SUMS()));                     \
         if (has_min) (acc) = vfmaq_n_f32((acc), m4, (sp)[b]);                  \
     } while (0)
 
