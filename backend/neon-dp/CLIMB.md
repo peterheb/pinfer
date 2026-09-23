@@ -6634,3 +6634,36 @@ the 16-layer files land at the -5 to -6% predicted and slightly past it
 three columns of in_proj where a llama last layer keeps wk and wv over the
 whole chunk. **Kept.**
 
+The two Spark rows of the file table, filled in: `spark-x2.5-1.7b` is hidden
+2048, 8 q heads / 2 kv x 256 (G 4), FFN 6656, all q6_k (`--type q6_k
+--lmhead q6_k`), tied, 1402.6 MB read a decode token; `spark-x2.5-4b` is
+hidden 2560, 16 / 4 x 256 (G 4), FFN 10240, `q4_k --lmhead q6_k` (wv and
+w_down q6_k), tied, 2672.9 MB a token. The per-head gate is an f32 matrix of
+n_heads rows in both. The 4B (2676 MB) is 100.00% resident on this 4 GB
+board after one read with no swap in use, at `-c 2048`, in every quad below.
+
+### S1 measured: prefill -2.6% (1.7B) and -2.7% (4B)
+
+Output identity on spark-x2.5-1.7b, base against S1, the same checks as L1:
+`logits --all` and the four greedy runs md5 identical; last-position logits
+differ on all three prompts by at most 3e-6 (same top 50, same order),
+because at q6_k the one kept column goes through the gemv rather than the
+small-T kernel or the panel. (On the desktop's avx2 build one 5-token
+prompt moved a logit by 1.3e-2 with the top 50 reordered, and by 0 on
+`PN_NO_I8`: a last-bit difference in an activation that the next int8
+quantisation rounded to a different step. The neon-dp build shows 2e-6 on
+the same prompt.)
+
+ABBA, base (A) against S1 (B), both files at `-c 2048`, 17:55-18:04, 52.1
+-> 57.6 C, 0x0, 2.4 GHz, 100.00% resident, membw 13.84/13.39/12.89/12.45 ->
+13.82/13.32/12.89/12.47:
+
+| | prefill ms, A (6) | B (6) | by quad | decode ms, A | B | score |
+|---|---|---|---|---|---|---|
+| spark-x2.5-1.7b | 7281.0 [7276.3-7326.0] = 70.3 tok/s | **7090.8** [7033.4-7151.0] = **72.2** | -2.20 / -3.00 / -3.21% | 7068.8 | 7109.0 (+0.57%; +2.31 / +0.10 / +0.87) | +0.24% |
+| spark-x2.5-4b | 16833.9 [16776.9-16896.3] = 30.4 | **16378.7** [16349.2-16513.8] = **31.3** | -2.11 / -2.87 / -2.72% | 13494.2 | 13478.8 (-0.11%; -0.22 / +0.05 / -0.11) | +0.77% |
+
+As predicted (-3% and -2.5%). The 1.7B's score reads +0.24% because its
+decode median drew +0.57% of noise that S1 cannot have caused (the quad
+spread is 2.2%). **Kept.**
+
