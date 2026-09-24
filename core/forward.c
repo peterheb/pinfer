@@ -804,13 +804,16 @@ void pn_add(pn_ctx *c, float *a, const float *b, size_t n) {
     pn_act_drop(c); pair_job j = { a, b };
     pn_parallel_for((uint32_t)n, (uint32_t)n, ew_add, &j);
 }
+/* The work each is worth handing to the pool, in float adds (core/pool.c):
+ * on one Pi 5 core a SwiGLU element is 3.1 ns (the backend's vector expf)
+ * and a GELU element 10.8 ns (erff), against 0.55 for an add. */
 void pn_swiglu(pn_ctx *c, float *a, const float *b, size_t n) {
     pn_act_drop(c); pair_job j = { a, b };
-    pn_parallel_for((uint32_t)n, (uint32_t)n, ew_swiglu, &j);
+    pn_parallel_for((uint32_t)n, (uint32_t)n * 6, ew_swiglu, &j);
 }
 void pn_geglu(pn_ctx *c, float *a, const float *b, size_t n) {
     pn_act_drop(c); pair_job j = { a, b };
-    pn_parallel_for((uint32_t)n, (uint32_t)n, ew_geglu, &j);
+    pn_parallel_for((uint32_t)n, (uint32_t)n * 20, ew_geglu, &j);
 }
 
 /* A per-head sigmoid gate on the attention output. One elementwise op, not a
@@ -831,7 +834,8 @@ void pn_head_gate(pn_ctx *c, float *attn, const float *gate, uint32_t T,
                   uint32_t n_heads, uint32_t head_dim) {
     pn_act_drop(c);
     gate_job j = { attn, gate, n_heads, head_dim };
-    pn_parallel_for(T * n_heads, T * n_heads * head_dim, ew_gate, &j);
+    /* a sigmoid per head, 8.9 ns on a Pi 5 core: about 17 adds (core/pool.c) */
+    pn_parallel_for(T * n_heads, T * n_heads * (head_dim + 17), ew_gate, &j);
 }
 
 /* ---------------------------------------------------------- short conv -- */

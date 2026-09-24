@@ -639,7 +639,8 @@ void pn_pool_stop(void);
 int  pn_pool_size(void);
 void pn_pool_run(pn_job_fn fn, void *ud);
 void pn_pool_run_n(pn_job_fn fn, void *ud, int nact);
-/* Split [0, n) across the pool if the total `work` is worth a barrier. */
+/* Split [0, n) across the pool if the total `work`, counted in float adds
+ * (core/pool.c says why), is worth a barrier. */
 void pn_parallel_for(uint32_t n, uint32_t work,
                      void (*fn)(void *ud, uint32_t i0, uint32_t i1), void *ud);
 

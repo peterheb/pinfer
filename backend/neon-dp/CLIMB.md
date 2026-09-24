@@ -7610,3 +7610,88 @@ lfm2.5-230m 181952 / 193648 -> 181440 / 193664, qwen3.5-0.8b 663696 /
 720512 -> 663248 / 720528, minicpm5-1b 600752 / 731232 -> 600688 / 731216,
 and every output hash identical on lfm2.5-350m and qwen3.5-0.8b. README's
 Pi 3 and Zero 2 W fit claims do not move.
+
+## The parallel floor: what a dispatch costs, and what each op is worth
+
+The pointer first: a build that counts `pn_pool_run_n` calls and times every
+`pn_parallel_for` by (n, work, parallel or not), over 32 decode tokens after
+a 64-token prompt, at the floor (3072) and with no floor at all (65536: no
+decode op splits), same tree, one run each:
+
+| file | dispatches a token, floor / none | the ops the floor splits at decode | us a call, 4 threads / 1 thread |
+|---|---|---|---|
+| llama-3.2-1b | 145 / 129 | SwiGLU 8192, 16 a token | 25.0 (13.9 in another run) / 25.5 |
+| qwen3.5-0.8b | 259 / 217 | conv 6144 x 4 taps, 18; SwiGLU 3584, 24 | 23.2 / 32.2; 10.6 / 11.4 |
+| lfm2.5-350m | 125 / 99 | conv 1024 x 3, 10; SwiGLU 4608, 16 | 18.8 (9.6) / 6.1; 28.0 (11.9) / 14.2 |
+| spark-x2.5-1.7b | 281 / 253 | GELU 6656, 28 | 26.8 / **71.6** |
+| llama-3.2-3b | 309 / 225 | **add 3072, 56**; SwiGLU 8192, 28 | **12.9 / 1.6**; 19.7 / 25.2 |
+| qwen3.5-9b-mimo26 | 473 / 289 | **add 4096, 64**; conv 8192 x 4, 24; l2 norm 32 x 128, 24; SwiGLU 12288, 32; SwiGLU 4096 and the gate, 32; q/k norm 16 x 256, 8 | **~12.7 / 2.2**; 42.6 / 43.6; 14.4 / 5.7; 25.3 / 36.6; ~13 / ~19; 12.4 / 5.8 |
+
+So a parallel call costs about 10-13 us on this board whatever it carries
+(the MiMo section's 16 us was one of the noisier samples), and what one
+core takes for the same op runs from 1.6 us (an add) to 72 us (GELU with
+`erff`): per element, an add is 0.55 ns, a norm 1.4, a conv tap 1.3-2.0,
+SwiGLU 3.1 (the backend's vector exp), a sigmoid 8.9, GELU 10.8. A floor on
+"scalar operations" treats all of those alike, so no value of it is right
+for both ends. P1 was half right: the dispatches it names exist, but most
+of what the floor splits at decode is an activation that *should* split.
+
+Measured, in ABCD DCBA windows at 128 + 128 tokens (decode ms median of
+six, paired per-quad range), first on `1546a5a` against a same-binary copy
+(`c64b`) and then on `de40d9f` against the relinked control:
+
+| file | 1024 | 8192 | 16384 | 65536 | never at T = 1 | control |
+|---|---|---|---|---|---|---|
+| llama-3.2-1b, `1546a5a` | **+1.18%** [+0.6..+2.4] | -0.31% | **+1.35%** [+1.5..+2.0] | **+1.00%** | **+1.02%** | -0.14% |
+| qwen3.5-0.8b, `1546a5a` | -0.23% | -0.76% | -0.16% | -0.98% | -1.31% | -0.94% |
+| lfm2.5-350m, `1546a5a` | **+2.54%** [+1.7..+4.3] | +1.14% | +0.92% | +0.99% | +0.60% | +0.58% |
+| spark-x2.5-1.7b, `1546a5a` | +0.13% | **+1.79%** [+0.9..+2.0] | **+1.75%** | **+1.04%** | **+1.68%** | -0.21% |
+| llama-3.2-1b, `de40d9f` | **+1.04%** [+0.4..+1.2] | +0.06% | | | | -0.37% |
+| qwen3.5-0.8b, `de40d9f` | +0.23% | +1.40% [+0.5..+2.0] | | | | +0.68% |
+| lfm2.5-350m, `de40d9f` | **+1.64%** | -0.12% | | | | -0.44% |
+| spark-x2.5-1.7b, `de40d9f` | +0.03% | **+1.63%** [+0.8..+2.6] | | | | -0.49% |
+
+Every direction loses somewhere: down to 1024 splits the norms and small
+adds (+1.0 to +2.5% on Llama and LFM2), up to 8192 and past it sends
+Spark's GELU and Llama's SwiGLU back to one core (+1.0 to +1.8%). The
+spread of the controls is 0.2-0.9% on the small files, so qwen3.5-0.8b's
+column is noise.
+
+What the pointer says instead: count work in float adds and let an
+activation say what its element costs. Probe `addq` (an add counts a
+quarter, nothing else changed) and then `wt` (work in adds: SwiGLU x 6,
+GELU x 20, the head gate's sigmoid +6 an item; the floor 16384 adds, about
+9 us on one core, about one dispatch), `de40d9f`, n64 / probe / n64r:
+
+| file | decode ms n64 | probe | control |
+|---|---|---|---|
+| llama-3.2-3b, `addq` | 21001.4 | 20792.8 **-0.99%** [-1.0..-0.5] | -0.11% [-0.6..+1.3] |
+| qwen3.5-9b-mimo26, `addq` | 52952.2 | 52461.8 **-0.93%** [-1.0..-0.7] | -0.42% [-0.6..-0.1] |
+| llama-3.2-1b, `wt` | 8332.6 | +0.52% [-1.0..+1.7] | -0.19% |
+| qwen3.5-0.8b, `wt` | 7047.9 | -0.07% | +0.62% |
+| lfm2.5-350m, `wt` | 2377.6 | +0.25% | +0.21% |
+| spark-x2.5-1.7b, `wt` | 13995.9 | -0.60% [-0.7..-0.2] | -0.69% |
+| llama-3.2-3b, `wt` | 20989.7 | 20795.4 **-0.93%** [-1.1..-0.8] | -0.24% [-0.6..-0.2] |
+| qwen3.5-9b-mimo26, `wt` | 52836.5 | 52636.9 **-0.38%** [-0.5..-0.5] | +0.37% |
+
+The two files whose hidden-size add reached the old floor (3072 and 4096
+wide) lose 56 and 64 dispatches a token and gain 0.4-1.0% of decode, about
+twice what the pointer's per-call difference predicted (0.38% and 0.22%):
+a dispatch also costs the workers' wakeup and a cache line of the result on
+another core, which a stopwatch around the call does not see. Every other
+file is flat within its control, which is what the pointer says it should
+be: their decode dispatches are all activations, which split either way.
+
+**Chosen: work in float adds, floor 16384.** `pn_parallel_for`'s `work` is
+now what the op costs in adds: `pn_swiglu` passes 6 per element,
+`pn_geglu` 20, `pn_head_gate` its head_dim plus 17 per head for the
+sigmoid (8.9 ns, measured in the qwen3.5-0.8b pointer run of the probe;
+`wt` had +6 there, which changes the split of one op on one file here,
+Qwen3.5-0.8B's six 2048-wide attention gates, to parallel). Everything
+else - adds, norms, rope, the conv taps, the cache store - is within 3x of
+an add and counts as one. The committed form is `f1` in the spin window
+below: Llama-3.2-3B **-0.97%** [-1.9..-0.8] again (its third window, all
+three -0.9 to -1.0%), the 9B -0.13% there (so across its three windows -0.1
+to -0.9%, beyond its control in two), the rest within their controls.
+Dispatches a token at decode: 309 -> 253 (Llama-3.2-3B), 473 -> 377 (9B),
+125 -> 115 (LFM2.5-350M, its conv), unchanged on the other three.

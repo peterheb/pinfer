@@ -143,10 +143,27 @@ static void par_worker(void *ud, int idx, int nth) {
     if (i0 < i1) p->fn(p->ud, i0, i1);
 }
 
-/* Below this much total work the barrier costs more than it saves. `n` is the
- * number of splittable items, `work` the scalar operations they cover. */
+/* Below this much work the barrier costs more than it saves. `n` is the
+ * number of splittable items and `work` what they cost, counted in float adds:
+ * one add is about 0.55 ns on a Pi 5 core, and a parallel call costs about
+ * 10 us whatever it holds (the cheapest measured at decode, a 3072-float add,
+ * 12.9 us on four threads against 1.6 on one). So the floor is about 9 us of
+ * adds. Most ops cost within 3x of an add per element and say so by their
+ * size; the activations, whose element is a transcendental, count what they
+ * cost (pn_swiglu, pn_geglu, pn_head_gate in core/forward.c).
+ *
+ * Counted as scalar ops instead, one floor could not be right for both kinds:
+ * at 3072 a hidden-size add went to four threads for 13 us where one takes
+ * 1.6, and raising it to 8192 or 16384 sent a 6656-wide GELU (72 us on one
+ * core, 27 on four) back to one thread, +1.6% of decode on Spark-X2.5-1.7B.
+ * In adds, 16384 against 3072: decode -1.0% on Llama-3.2-3B (three windows),
+ * -0.1 to -0.9% on MiMo-9B, whose adds are 4096 wide, and flat on the files
+ * whose decode splits only activations (backend/neon-dp/CLIMB.md, "The
+ * prefill chunk and the parallel floor"). Measured on a Pi 5 only; a slower
+ * core stretches both the dispatch and the adds, so the floor should move
+ * less than either. */
 #ifndef PN_PAR_MIN
-#define PN_PAR_MIN 3072
+#define PN_PAR_MIN 16384
 #endif
 
 void pn_parallel_for(uint32_t n, uint32_t work,
