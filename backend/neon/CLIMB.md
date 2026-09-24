@@ -1129,3 +1129,59 @@ also wander by ~5% between invocations (a fresh buffer is a fresh physical
 placement against a two-way L1), which is why every row above is three
 alternations. Reverted; the long-row gap is recorded, not explained: it is
 not the panel's L1 footprint, not the activation stride, and not the pack.
+
+## P1 (activations packed at the matmul's width) on the A72: not neutral
+
+`16beb7e` with c15fe84 reverted (A: every column at the widest stride) against
+`16beb7e` (B: at the matmul's own width), `PN_BENCH_TG=16`, prefill ms:
+
+| window | file | A -> B | quads |
+|---|---|---|---|
+| 21:21, 50 -> 62 C, n=4 | minicpm5-2b (widest 6144) | 50906 -> 52440, **+3.0%** | +3.28 / +2.65, ranges disjoint |
+| 21:16, 48 -> 61 C, n=4 | llama-3.2-1b (widest 8192) | 28202 -> 29462, +4.5% | -4.51 / +9.31 |
+
+On the Pi 5 the fix was +4.4 / +5.0% of prefill; on this board it **costs**
+MiniCPM5-2B 3.0% and Llama-3.2-1B is unresolved (its ~28.5 s outliers again).
+The A72's L2 is 16-way and 1 MB, so the A76's 8-way fold does not happen here,
+and what the wider stride may be buying instead is not established. It is a
+core/ layout shared by every backend, so it is reported here rather than
+changed; the stride sweep on the current tree is the next window.
+
+## Where the files stand: `de40d9f` (main) against this branch
+
+a1 + a3 + a4 on `de40d9f`, the standard 512 / 64 shape, ABBA, ms
+(membw 3.96 / 3.90 / 3.79 / 3.85 at the start of the window):
+
+| window | file | prefill main -> branch | quads | decode main -> branch | quads |
+|---|---|---|---|---|---|
+| 21:30, 54 -> 63 C, n=6 | qwen3.5-0.8b | 18997 -> 12912, **-32.0%** | -32.9 / -31.8 / -32.1 | 12878 -> 12774, -0.8% | -0.9 / -2.0 / -0.6 |
+| 21:37, 54 -> 61 C, n=6 | llama-3.2-1b | 26658 -> 22959, **-13.9%** | -16.8 / -15.3 / -16.5 | 16356 -> 15874, **-2.9%** | -4.1 / -0.2 / -3.2 |
+| 21:47, 55 -> 62 C, n=4 | k2-horizon-0.9b | 23454 -> 21585, **-8.0%** | -7.8 / -9.0 | 12187 -> 12234, +0.4% | +0.7 / +1.3 |
+| 21:52, 54 -> 62 C, n=4 | minicpm5-2b | 51416 -> 45896, **-10.7%** | -10.7 / -10.9 | 28811 -> 27047, **-6.1%** | -6.4 / -8.3 |
+
+| file | prefill tok/s | decode tok/s | score `pp^0.25 * tg^0.75` |
+|---|---|---|---|
+| qwen3.5-0.8b | 26.95 -> **39.65** | 4.97 -> 5.01 | **+10.8%** |
+| llama-3.2-1b | 19.21 -> **22.30** | 3.91 -> **4.03** | **+6.1%** |
+| k2-horizon-0.9b | 21.83 -> 23.72 | 5.25 -> 5.23 | +1.8% |
+| minicpm5-2b | 9.96 -> **11.16** | 2.22 -> **2.37** | **+7.9%** |
+
+Decode against its byte floor (bytes / 3.97 GB/s; the second figure adds the
+KV cache at positions 512-576 and, for qwen35, the 37.8 MB of delta state a
+token reads and writes):
+
+| file | MB/token | floor ms | branch ms/token | of weights floor | of weights + KV/state |
+|---|---|---|---|---|---|
+| llama-3.2-1b | 836.6 | 210.7 | 248.0 | 85.0% | 86.7% |
+| qwen3.5-0.8b | 620.4 | 156.3 | 199.6 | 78.3% | 83.9% |
+| k2-horizon-0.9b | 608.0 | 153.1 | 191.2 | 80.1% | 84.1% |
+| minicpm5-2b | 1405.8 | 354.1 | 422.6 | 83.8% | 85.2% |
+
+and the two handed-over files, from the first-look timing run on `16beb7e`
+(not re-measured): lfm2.5-1.2b 723.4 MB, 223.1 ms against 182.2 (81.7%);
+spark-x2.5-1.7b 1402.6 MB, 408.4 ms against 353.3 (86.5%).
+
+The rest of a decode token on this board is not in one place: at two
+readers every q4_k/q6_k gemv runs at 3.3-3.8 GB/s against streambw's 4.0
+(the dots are only 1.1-1.3x faster than the bus at two readers, a0), and
+qwen35's lm_head (248070 x 1024 q6_k, 208 MB) alone is 56 ms of its 200.
