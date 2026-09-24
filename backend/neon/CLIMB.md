@@ -1185,3 +1185,74 @@ The rest of a decode token on this board is not in one place: at two
 readers every q4_k/q6_k gemv runs at 3.3-3.8 GB/s against streambw's 4.0
 (the dots are only 1.1-1.3x faster than the bus at two readers, a0), and
 qwen35's lm_head (248070 x 1024 q6_k, 208 MB) alone is 56 ms of its 200.
+
+## The Pi 4B branch's kernels on this board, and what this branch keeps
+
+The gcc-12 Pi 4B climb (`worktree-agent-a2a734c22aaf6c13c`, LFM2.5 and
+Spark) landed H8 (the nibble panel folded in int16), H9 (a four-row q6_k
+panel folded in int16), H10 (q4_0's panel carries its -8), C1 (the pool
+spins 1000000 polls before parking) and C2 (half the pool at decode) the
+same afternoon. **H8 is a1's panel half, H9 is a3, C2 is a4.** Measured
+here, gcc 14.2, their tip `2a9aeb9` (B) against this branch's a1 + a3 + a4
+with C1 added (A), same `de40d9f` base:
+
+| window | file | prefill A -> B | quads | decode A -> B | quads |
+|---|---|---|---|---|---|
+| 22:12, 53 -> 63 C, n=6 | qwen3.5-0.8b | 12931 -> 12953, +0.2% | +0.61 / -2.07 / +0.43 | 12796 -> 12513, -2.2% | -0.49 / -0.55 / -2.14 |
+| 22:18, 55 -> 64 C, n=6 | llama-3.2-1b | 22983 -> 22074, **-4.0%** | -1.42 / -3.33 / -6.42 | 16144 -> 16085, -0.4% | -2.38 / -0.95 / -1.30 |
+
+`logits --all` and 32 greedy tokens hash **identically** between the two
+builds on llama-3.2-1b, qwen3.5-0.8b and minicpm5-2b: H9 and a3 do the same
+float arithmetic in the same order (a run pair's two converted sums, an FMUL,
+an FMLA, one FMLA by the activation scale), and a1's extra decode-dot folds
+are integer-exact. So **H9's paired nll on q6_k-heavy files is a3's**:
+t = -0.63 on qwen3.5-0.8b and -1.62 on llama-3.2-1b (above). Where they
+differ is layout: H9 packs the four rows [run][row][16], which on this board
+is 4% faster on llama-3.2-1b's 8192-wide w_down and level on qwen3.5's
+narrow rows; a1's decode folds bought nothing measurable in the engine (a1
+row: decode flat). **So this branch goes back to main's kernels and the
+merge should take H8 + H9 + C2 rather than a1 + a3 + a4.** H10 touches only
+q4_0 panels, which no file in this scope has.
+
+**C1 (spin 1000000)** on this board, a1 + a3 + a4 without (A) and with (B):
+
+| window | file | decode A -> B | quads | prefill |
+|---|---|---|---|---|
+| 22:27, 56 -> 62 C, n=4 | qwen3.5-0.8b | 12837 -> 12845, +0.1% | -2.20 / +1.40 | +0.4% |
+| 22:31, 55 -> 61 C, n=4 | llama-3.2-1b | 15607 -> 15666, +0.4% | +0.72 / -0.51 | -0.2% |
+
+Level on both: no parking cost to remove at these files' matmul lengths,
+and no harm.
+
+**C2's reader sweep with C1 in**, `PN_BENCH_PP=256`, four readers (A)
+against the default two (B):
+
+| window | file | decode A -> B | quads |
+|---|---|---|---|
+| 22:37, 54 -> 63 C | qwen3.5-0.8b | 12883 -> 12585, **-2.3%** | -1.40 / -2.40 |
+| 22:41, 54 -> 62 C | llama-3.2-1b | 16196 -> 16071, -0.8% | +0.49 / -4.19 |
+| 22:45, 54 -> 63 C | k2-horizon-0.9b | 11777 -> 11442, **-2.8%** | -3.39 / -2.31 |
+| 22:49, 54 -> 63 C | minicpm5-2b | 28379 -> 27057, **-4.7%** | -5.44 / -4.44 |
+
+With the spin, two readers win on all four files, including k2, which was
+level without it (+0.3%). C2 holds on the Pi 400 at gcc 14.2.
+
+**The activation stride once more**, on the a1 + a3 + a4 tree,
+minicpm5-2b, `PN_BENCH_TG=16`: at the matmul's width (A) against the
+widest (B) 45667 -> 46078, +0.9% (-1.38 / +3.29), and against cols + 64
+bytes (B) 46978 -> 45542, **-3.1%** (-3.20 / -0.99), decode -1.5%. The P1
+cost measured on `16beb7e`'s kernels does not reproduce on these; a padded
+stride is the better-looking of the three and is a core/ question, left for
+whoever owns `pn_matmul`.
+
+## The boards, as of this section
+
+| | Pi 400 (`pi4`) |
+|---|---|
+| cores | 4 x Cortex-A72, 1.8 GHz |
+| OS, kernel | Debian 13, 6.18.50 |
+| gcc | **14.2** |
+| `membw` 1-4 readers | **3.97 / 3.98 / 3.79 / 3.84 GB/s** |
+| `streambw`, 0.4-262 MB runs | 3.98-4.01 (2 readers), 3.80-3.84 (4) |
+| one core, L1-resident (dotbench) | q4_k decode 110-116 cyc/256w, q6_k 141-157; q4_k panel 4.0-4.1 MAC/cyc, q6_k panel 3.5-3.9 |
+| decode readers | half the pool (C2) |
