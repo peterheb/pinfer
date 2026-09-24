@@ -44,6 +44,10 @@ int pn_k_gemv_threads(int n_pool, uint32_t main_type) { (void)main_type; return 
 /* The chunk every backend had before any measured another. */
 uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 64; }
 
+/* The spin measured best on a Pi 5 (backend/neon-dp/kernels.c); this
+ * backend makes no claim of its own. */
+double pn_k_spin_ms(void) { return 1.0; }
+
 /* -------------------------------------------------- activation quant --- */
 
 /* Symmetric int8, one scale per 32 values. The rounding is nearest with ties

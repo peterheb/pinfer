@@ -137,6 +137,12 @@ int pn_k_gemv_threads(int n_pool, uint32_t main_type) {
  * measured here (backend/neon-dp/CLIMB.md has what 128 does on a Pi 5). */
 uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 64; }
 
+/* Not measured on a desktop. Its DRAM is several times a Pi 5's, so its
+ * decode waits are shorter, and the Pi 5's 1 ms is the longest that is
+ * known not to cost anything (backend/neon-dp/CLIMB.md, "The pool's spin
+ * as a time budget"). */
+double pn_k_spin_ms(void) { return 1.0; }
+
 /* ------------------------------------------------ activation quantiser -- */
 
 /* A packed q4_1 byte holds weights 2k and 2k+1, so one mask and one shift of

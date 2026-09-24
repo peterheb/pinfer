@@ -1509,6 +1509,18 @@ int pn_k_gemv_threads(int n_pool, uint32_t main_type) {
  * and on the Pi 3 only for what it costs: 4-15 MiB of a chat's peak RSS. */
 uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 64; }
 
+/* 4 ms, the time both of this backend's cores measured best: 1000000 polls,
+ * 3.9 ms on a Pi 4B's A72 and 3.6 ms on a Pi 3's A53, against 20000 polls
+ * (78 and 72 us). LFM2.5-350M decode -4 to -6% at two readers on the Pi 4B,
+ * and -0.4 to -6.2% on the Pi 3 at every reader count; the price there was
+ * 1 C of peak over a 17-minute decode at its three readers (backend/neon/
+ * CLIMB.md, R2, C1 and "The spin's heat"). The idle waits in a decode step
+ * are bytes over bandwidth, and these boards have a third of a Pi 5's or
+ * less, so the Pi 5's 1 ms would end inside waits of 0.2-3 ms here. Nothing
+ * between 78 us and 3.6 ms has been measured on either core
+ * (backend/neon-dp/CLIMB.md, "The pool's spin as a time budget"). */
+double pn_k_spin_ms(void) { return 4.0; }
+
 /* The same two operations over a run of cached positions. This backend has no
  * reason to traverse the run differently from the caller, so each is the loop
  * the caller used to run. */
