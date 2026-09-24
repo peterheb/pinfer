@@ -847,26 +847,64 @@ typedef struct {
 
 /* The LFM2 shape: the input is multiplied by one projection and the output by
  * another. Qwen3.5's - no gates, a SiLU on the output instead - is
- * pn_k_conv_silu in the backend, because it is 12% of that model's prefill
- * and this loop nest is one gcc declines to vectorise. */
+ * pn_k_conv_silu in the backend, because it is 12% of that model's prefill.
+ *
+ * Written the obvious way - channel outer, a rolling history, positions
+ * inner - this is a loop nest gcc will not vectorise, and it ran at 0.35
+ * GMAC/s, 3-5% of an LFM2.5 prefill. So the walk goes position by position
+ * over a tile of channels instead, with the tile's taps turned tap-major on
+ * the stack: every inner loop is then one pass over contiguous channels,
+ * which gcc does vectorise. A tap that reaches back into the chunk recomputes
+ * that row's b * x (one rounding, the same float) rather than keeping it;
+ * one that reaches before the chunk reads the carry, which is rewritten only
+ * after the walk. Each output takes the same products and fused adds in the
+ * same tap order as the obvious loop, so the same bits
+ * (backend/neon-dp/CLIMB.md, "LFM2.5 and Spark-X2.5 on pi5c", C1). */
+#define PN_CONV_TILE 64
+
 static void conv_chans(void *ud, uint32_t c0, uint32_t c1) {
     conv_job *j = ud;
     float *state = j->c->kv[j->l].state;
     uint32_t K = j->K, C = j->C, T = j->T, st = j->stride;
-    for (uint32_t ch = c0; ch < c1; ch++) {
-        const float *w = j->w + (size_t)ch * K;
-        float hist[PN_MAX_CONV_W];
-        for (uint32_t r = 0; r + 1 < K; r++) hist[r] = state[(size_t)r * C + ch];
+    for (uint32_t a = c0; a < c1; a += PN_CONV_TILE) {
+        uint32_t n = c1 - a < PN_CONV_TILE ? c1 - a : PN_CONV_TILE;
+        float w[PN_MAX_CONV_W][PN_CONV_TILE];
+        for (uint32_t i = 0; i < n; i++)
+            for (uint32_t r = 0; r < K; r++) w[r][i] = j->w[(size_t)(a + i) * K + r];
+
         for (uint32_t t = 0; t < T; t++) {
-            size_t o = (size_t)t * st + ch;
-            float cur = j->b[o] * j->x[o];
-            float y = w[K - 1] * cur;
-            for (uint32_t r = 0; r + 1 < K; r++) y += w[r] * hist[r];
-            j->out[(size_t)t * C + ch] = j->cc[o] * y;
-            for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
-            if (K > 1) hist[K - 2] = cur;
+            const float *restrict b = j->b + (size_t)t * st + a;
+            const float *restrict x = j->x + (size_t)t * st + a;
+            const float *restrict cc = j->cc + (size_t)t * st + a;
+            float *restrict y = j->out + (size_t)t * C + a;
+            for (uint32_t i = 0; i < n; i++) y[i] = w[K - 1][i] * (b[i] * x[i]);
+            for (uint32_t r = 0; r + 1 < K; r++) {
+                /* tap r reads position t - (K-1) + r, as row p of the carry
+                 * when that is before the chunk */
+                if (t + r + 1 < K) {
+                    const float *restrict h = state + (size_t)(t + r) * C + a;
+                    for (uint32_t i = 0; i < n; i++) y[i] += w[r][i] * h[i];
+                } else {
+                    size_t back = (size_t)(K - 1 - r) * st;
+                    const float *restrict pb = b - back, *restrict px = x - back;
+                    for (uint32_t i = 0; i < n; i++) y[i] += w[r][i] * (pb[i] * px[i]);
+                }
+            }
+            for (uint32_t i = 0; i < n; i++) y[i] = cc[i] * y[i];
         }
-        for (uint32_t r = 0; r + 1 < K; r++) state[(size_t)r * C + ch] = hist[r];
+
+        /* the carry: the input at the chunk's last K-1 positions, or, for a
+         * chunk shorter than that, the old carry's later rows moved up */
+        for (uint32_t r = 0; r + 1 < K; r++) {
+            float *restrict s = state + (size_t)r * C + a;
+            if (T + r + 1 < K) {
+                const float *restrict h = state + (size_t)(T + r) * C + a;
+                for (uint32_t i = 0; i < n; i++) s[i] = h[i];
+            } else {
+                size_t o = (size_t)(T + r + 1 - K) * st + a;
+                for (uint32_t i = 0; i < n; i++) s[i] = j->b[o + i] * j->x[o + i];
+            }
+        }
     }
 }
 

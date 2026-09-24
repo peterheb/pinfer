@@ -134,12 +134,12 @@ one file each: the publisher's own quantized GGUF repacked where there is one
 | Granite 4.0-1b, **`q4_k`** + imatrix § | 1071 MB | 1068.7 MB | 76.9 tok/s | 11.0 tok/s |
 | Granite 4.2-3b, **`q4_k`** from bf16 § ¶, `-c 2048` | 2358 MB | 2210.8 MB | 36.3 tok/s | 5.7 tok/s |
 | K2-Horizon-3.7B, **`q4_k`** + imatrix § ¶, `-c 2048` | 3285 MB | 2918.1 MB | 30.5 tok/s | 4.4 tok/s |
-| Spark-X2.5-1.7B, **`q6_k`** + imatrix § | 1406 MB | 1402.6 MB | 72.0 tok/s | 8.6 tok/s |
-| Spark-X2.5-4B, **`q4_k`** + imatrix § ¶, `-c 2048` | 2676 MB | 2672.9 MB | 30.1 tok/s | 4.7 tok/s |
-| LFM2.5-230M, official QAD-Q4_0 at `--type q4_0` ‡ | 164 MB | 161.7 MB | 648.6 tok/s | **73.9 tok/s** |
-| LFM2.5-350M, official QAD-Q4_0 at `--type q4_0` ‡ | 235 MB | 231.9 MB | 389.3 tok/s | 51.4 tok/s |
-| LFM2.5-1.2B-Instruct, official QAD-Q4_0 at `--type q4_0` ‡ | 727 MB | 723.4 MB | 114.9 tok/s | 17.1 tok/s |
-| LFM2.5-2.6B, official QAD-Q4_0 at `--type q4_0` ‡ | 1654 MB | 1642.7 MB | 50.8 tok/s | 7.6 tok/s |
+| Spark-X2.5-1.7B, **`q6_k`** + imatrix § ‖ | 1406 MB | 1402.6 MB | 72.7 tok/s | 9.0 tok/s |
+| Spark-X2.5-4B, **`q4_k`** + imatrix § ‖, `-c 2048` | 2676 MB | 2672.9 MB | 31.3 tok/s | 4.7 tok/s |
+| LFM2.5-230M, official QAD-Q4_0 at `--type q4_0` ‡ ‖ | 164 MB | 161.7 MB | 774.2 tok/s | **73.7 tok/s** |
+| LFM2.5-350M, official QAD-Q4_0 at `--type q4_0` ‡ ‖ | 235 MB | 231.9 MB | 449.3 tok/s | 52.4 tok/s |
+| LFM2.5-1.2B-Instruct, official QAD-Q4_0 at `--type q4_0` ‡ ‖ | 727 MB | 723.4 MB | 133.5 tok/s | 17.4 tok/s |
+| LFM2.5-2.6B, official QAD-Q4_0 at `--type q4_0` ‡ ‖ | 1654 MB | 1642.7 MB | 55.6 tok/s | 7.8 tok/s |
 | Qwen3.5-0.8B, **`q6_k`** from bf16 § | 627 MB | 620.4 MB (+37.8 state) | 160.5 tok/s | 17.5 tok/s |
 | Qwen3.5-2B, **`q6_k`** from bf16 § ¶ | 1555 MB | 1548.8 MB (+37.8 state) | 71.8 tok/s | 8.0 tok/s |
 | Qwen3.5-4B, **`q4_k`** from bf16 § ¶, `-c 2048` | 2753 MB | 2746.0 MB (+100.6 state) | 30.8 tok/s | 4.4 tok/s |
@@ -162,7 +162,7 @@ replaced and still 4% faster to prefill, the 4B's `q4_k` 6% fewer and 14–16%
 faster at both. Spark-X2.5-4B joined them on 2026-09-23: its `q4_k`+im is
 the `q4_1`'s quality to the digit and 50 MB smaller, and benched beside it
 on the 8 GB board it decodes 3.1% faster and prefills 5.6% slower.
-¶ **the seven rows marked ¶ were measured on the 8 GB board** (`pi5-8gb`,
+¶ **the six rows marked ¶ were measured on the 8 GB board** (`pi5-8gb`,
 metal case, same EEPROM, `tests/membw` within 0.3% of this one at every
 thread count), because a 2–3.3 GB file on a 4 GB board is the page-cache
 regime described below the table and its prefill cannot be read there.
@@ -178,6 +178,19 @@ against the corrected 2026-09-16 `q4_1` pairs on this board it is decode
 **+7.3% at 350M and +9.6% at 1.2B** with prefill flat to +4%, the byte ledger
 delivered. The two builds side by side on pi5c, ABBA ×3, are in
 `backend/neon-dp/CLIMB.md`.
+‖ **the six rows marked ‖ were re-benched on 2026-09-23** on pi5c (the 4 GB
+board, gcc 12.2), after a prompt's last layer stopped computing the columns
+nobody reads (on LFM2.5 that is all of it but three columns of the conv's
+in_proj) and the LFM2 short conv was vectorised. Those two take 7-13% off
+an LFM2.5 prefill's time and 2.6% off a Spark one's, ABBA against the tree
+before them; the rest of the difference from the rows they replace is the
+kernel work since those rows were benched. Neither touches decode. The same
+protocol as the § rows (page cache dropped, the file read once, five
+`--no-warm` runs, medians); prefill spread under 1% except one 1.2B run at
+125.7, decode spread 1-3%.
+Spark-X2.5-4B was 100% resident at `-c 2048` on the 4 GB board with no swap
+in use, so it moved off the ¶ list. The windows are in
+`backend/neon-dp/CLIMB.md`, "LFM2.5 and Spark-X2.5 on pi5c".
 † **the rows marked † were re-measured on 2026-09-16** against the build
 that is here, three alternating pairs, and all five name a different file from
 the one that shipped before: the two MiniCPM5 rows are `--type q6_k` repacks of
