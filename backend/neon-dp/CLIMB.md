@@ -8397,3 +8397,55 @@ under 16384) back to one core, 10 dispatches a token as on the 350M, where
 against a 10-13 us dispatch) that is 8-12 us on one core against a dispatch
 of about the same, under 0.2% of a 57 ms token either way. Neither was
 built here.
+
+# The asm panel on the build a new Pi 5 user gets: gcc 14.2 on syl-demo — 2026-09-24
+
+Board: **syl-demo** (192.168.86.79), Pi 5 4 GB, 4 x Cortex-A76 at 2.4 GHz,
+SD card, re-cased with a working fan, **Debian 13.5 (trixie)**, kernel
+6.18.39+rpt-rpi-2712, 16 KB pages, GUI desktop session and an idle Ollama
+service left running. Compiler: **gcc 14.2.0** (Debian 14.2.0-19), what
+`make` gives on current Raspberry Pi OS; `gcc-12` 12.4.0 is installed
+alongside it and is the same-board reference. Tree: `38a1813`, whose code is
+`f3d843b`'s and `1e6ffaf`'s (only `.md` and `models.json` differ), so it is
+the tree README's Pi 5 rows were re-benched on.
+
+Every Pi 5 section dated 2026-09-23/24 above ran gcc 12.2 on pi5c or
+pi5-8gb, where the gate leaves `PN_PANEL_ASM` out. The last time the asm
+block was measured on the compiler it is for was "gcc 12.4 against gcc
+14.2" (2026-09-16, tree `dc92734`): +4.15% of prefill on two files that
+were q4_1 then, with gcc 14 + asm still 3.4-4.1% of prefill behind gcc 12.4.
+Since then P1 (activations at the matmul's width), the 128-column chunk,
+the cols + 64 pad, T1 (the last layer's one column) and the move of most
+files to q4_k / q6_k / q4_0 have all changed what surrounds the block.
+
+What reaches the asm, read from `pn_k_gemm_i8` before measuring: only
+`panel_gemm`, i.e. **q4_k, q4_1 and q4_0 weights at T > 8** (q4_k at T > 1).
+q6_k has its own panel (`panel_gemm_q6k`, compiler-scheduled on every
+compiler) and q8_0 its own (`panel_gemm_q8`). Decode (T = 1) never reaches
+any panel. The five files:
+
+| file | md5 | weights | reaches the asm |
+|---|---|---|---|
+| llama-3.2-1b | `a4c8baef` | q4_k 387 MB + q6_k 449 MB (w_down, wv, lm_head) | wq wk wo gate up: 71% of a layer's MACs |
+| minicpm5-1b | `38c09849` | q4_k 445 MB + q6_k 238 MB | the q4_k matrices |
+| lfm2.5-350m | `91b2f09c` | q4_0 + q8_0 71 MB | the q4_0 matrices |
+| qwen3.5-0.8b | `f7ff0235` | **q6_k only** | **nothing** |
+| spark-x2.5-1.7b | `23d47694` | **q6_k only** | **nothing** |
+
+Builds, each built on the board from this tree: **A** as shipped (`make`,
+gcc 14.2, asm in); **Ar** A relinked by an unused function (the same-code
+control); **N** gcc 14.2 with the `#define PN_PANEL_ASM 1` line deleted
+(the compiler's own `PN_PANEL_COL`); **Nr** N relinked; **G** `make
+CC=gcc-12` (12.4, gate off, as a gcc 12 user builds it); **Gr** G relinked.
+
+## Hypotheses, written before measuring
+
+| | |
+|---|---|
+| H1 | **The asm still earns its place on gcc 14.2 on the three files that reach it.** A against N, prefill ms: llama-3.2-1b **-2 to -4%** (q4_k is ~60% of its prefill time at the Llama section's 140 / 121 GMAC/s panel rates, against the q4_1 file's larger share that gave -4.15%), minicpm5-1b -2 to -4%, lfm2.5-350m -1 to -3% (its conv and attention are a larger share). Each outside Ar's and Nr's spread |
+| H2 | **On the two q6_k-only files A against N is a relink**: inside the controls' spread in prefill and decode, because no instruction of the asm executes |
+| H3 | Decode A against N flat on all five (T = 1 reaches no panel) |
+| H4 | `logits --all`, top-k `logits` and greedy text hash **identical across A, N and G** on all five files: the asm computes the same int32 sums in the same per-chain order, and the float epilogue is the same source on both paths. The 2026-09-16 section found one md5 per (file, path) across gcc 12.4, 13.3, 14.2 and clang |
+| H5 | **gcc 12.4 (G) still builds faster prefill than gcc 14.2 + asm (A)** on the q4 files, by 2-4% (the 2026-09-16 residual, 3.4-4.1%, shrunk by whatever share q6_k now has). On the q6_k-only files: open. `panel_gemm_q6k` was written after the gcc section and has only ever been benched on gcc 12. It has two four-SDOT chains a column, so gcc 14's column-at-a-time order still has two chains in flight: predict G ahead by **0-3%**, and if it is more than that, the q6_k block is gcc 14's defect again |
+| H6 | Decode G against A within 1% on all five |
+| H7 | syl-demo's G against README's pi5c rows (gcc 12.2, same tree): within 2% on prefill and decode, given `tests/membw` within 1% on both boards at one and two readers |
