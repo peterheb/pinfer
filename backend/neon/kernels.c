@@ -1502,11 +1502,17 @@ int pn_k_gemv_threads(int n_pool, uint32_t main_type) {
     return v > n_pool ? n_pool : v;
 }
 
-/* 64 columns. What a longer chunk is worth depends on the L2 the panel's
- * activations live in, and an A53's or an A72's one shared L2 (512 KB on a
- * Pi 3, 1 MB on a Pi 4) is not the Pi 5's; 128 was measured only there
- * (backend/neon-dp/CLIMB.md, "The prefill chunk and the parallel floor"),
- * and on the Pi 3 only for what it costs: 4-15 MiB of a chat's peak RSS. */
+/* 64 columns, whatever the width. On a Pi 400 (A72, one 1 MB L2 and no L3)
+ * 128 against 64 on a 512-token prompt reads +1.1 to +4.6% of prefill on
+ * four files of six, from Qwen3.5-0.8B (widest 3584) to LFM2.5-1.2B (8192),
+ * and ties on the other two inside a 2% layout effect; at 100 tokens it is
+ * level or -1.7 to -3.4% with passes of both signs, and 96 is no better. The
+ * wide matmuls and the fp32 activations between ops both outgrow that L2 at
+ * 128, where the Pi 5 had a 2 MB L3 behind it (backend/neon/CLIMB.md, "the
+ * chunk and the stride"; backend/neon-dp/CLIMB.md, "The prefill chunk and
+ * the parallel floor"). The A53's L2 is half the A72's, so it gets 64 too;
+ * there it was measured only for what 128 would cost, 4-15 MiB of a chat's
+ * peak RSS. */
 uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 64; }
 
 /* 4 ms, the time both of this backend's cores measured best: 1000000 polls,

@@ -150,6 +150,10 @@ void pn_build_rope(float *dst, uint32_t n, const pn_rope_spec *s) {
 
 /* ------------------------------------------------------------ context -- */
 
+/* Bytes between one packed int8 activation column and the next, past the
+ * matmul's width: one cache line (the reason is at the pack, in pn_matmul). */
+#define PN_XQ_PAD 64
+
 uint32_t pn_chunk_for(const pn_model *m) {
     uint32_t c = pn_k_chunk(m->widest);
     if (c > PN_CHUNK) c = PN_CHUNK;   /* what the fixed buffers hold */
@@ -209,7 +213,7 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
     if (c->kscratch_stride == 0) c->kscratch_stride = 64;
     c->kscratch = pn_alloc((size_t)nt * c->kscratch_stride);
 
-    c->xq_stride  = wide;             /* the capacity; pn_matmul packs at cols */
+    c->xq_stride  = wide + PN_XQ_PAD; /* the capacity; pn_matmul packs at cols + pad */
     c->xqb_stride = wide / PN_QK + 1;
     c->xq  = pn_alloc(C * c->xq_stride);
     c->xqd = pn_alloc(C * c->xqb_stride * sizeof(float));
@@ -510,8 +514,31 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
              * (8-way, 64 KB set period) that folds 128 KB of activation onto
              * a quarter of the sets. Llama-3.2-1B, one 64-token chunk:
              * gate+up 262 -> 250 ms, and prefill +4.4% (3B +5.0%), bit-exact
-             * (backend/neon-dp/CLIMB.md, Llama 3.2 on pi5-8gb, P1). */
-            c->xq_stride  = cols;
+             * (backend/neon-dp/CLIMB.md, Llama 3.2 on pi5-8gb, P1).
+             *
+             * And one cache line apart rather than touching. The panel reads
+             * four columns at once, and where cols is a multiple of 2048 two
+             * of the four start at the same offset in their 4 KB pages. The
+             * A72's L1D is 32 KB, two-way and physically indexed: its set is
+             * address bits 6-13, and 12-13 belong to the page frame. Whenever
+             * the kernel handed out frames that agree there, both share a set
+             * with the panel's weights passing through, a two-way set cannot
+             * hold all three, and a run's speed depends on its page
+             * placement. One line of pad puts the four at four offsets in any
+             * placement. On a Pi 400, 512-token prompt: Llama-3.2-1B -1.9 to
+             * -2.9% (two windows) and MiniCPM5-2B -1.3 to -3.7% (three),
+             * Spark-X2.5 and LFM2.5 the same sign inside the noise, flat on
+             * Qwen3.5-0.8B and K2-Horizon (widths 1024-5120, where no two of
+             * four columns share a page offset), bit-exact. The mechanism is
+             * the likely one, not a measured one (backend/neon/CLIMB.md, "the
+             * chunk and the stride"). The chunk stays contiguous but for the
+             * line, so P1's fold on the A76 does not come back, and a
+             * four-way L1D holds a pair and the weights: prefill -0.02 to
+             * -0.86% on five files of a Pi 5, +0.18 to +0.39% on four of a
+             * Pi 3, inside a relinked control each time, bit-exact
+             * (backend/neon-dp/CLIMB.md, "The activation pad (cols + 64) on
+             * pi5c"). */
+            c->xq_stride  = cols + PN_XQ_PAD;
             c->xqb_stride = cols / PN_QK + 1;
             quant_job q = { c, x, cols, deint };
             pn_parallel_for(T, T * cols, quant_rows, &q);

@@ -8130,3 +8130,90 @@ drafter, `ppl --dump-nll`) is identical, `c1` against `m1m`, and the
 board), on qwen3.5-0.8b and llama-3.2-1b. `tests/kcheck` 0 failures and
 `make check-c check-snap check-json` clean on the board; `make check` clean
 on x86 (avx2) with `ref` built.
+
+# The activation pad (cols + 64) on pi5c: checking the A72's argument — 2026-09-24
+
+Board: **pi5c** (192.168.86.114), Pi 5 4 GB, 4 x Cortex-A76 at 2.4 GHz,
+all-metal case, NVMe, `performance`, **gcc 12.2.0** (no `PN_PANEL_ASM`).
+The change under test: `db76925` (on main `1ab28ea` + the comment-only
+`5c4829c`), which makes `pn_matmul` pack the int8 activation columns at
+cols + 64 bytes (`PN_XQ_PAD`) instead of cols. On a Pi 400 it took 1.9-3.7%
+off prefill on the files whose hidden width is 2048 (backend/neon/CLIMB.md,
+"two activation-layout questions on the A72"), and its commit argued, without
+measuring, that it is neutral-or-better here. Files (hidden, widest; neon-dp
+packs 128 columns a chunk on all of them): llama-3.2-1b (2048, 8192),
+minicpm5-2b (2048, 6144), spark-x2.5-1.7b (2048, 6656), lfm2.5-1.2b (2048,
+8192), qwen3.5-0.8b (1024, 3584).
+
+## Hypotheses, written before measuring
+
+| | |
+|---|---|
+| V1 | **Prefill neutral on all five files**: the pad's effect against no pad sits inside the relinked control's spread. The A76's L1D is 64 KB four-way (16 KB a way, set bits 6-13, 12-13 from the frame, as on the A72): at stride 2048 the panel's columns meet at one page offset in pairs, so a set holds at most two activation streams and the weights, three of four ways, where the A72's two-way set could not. So the A72's mechanism has nothing to fix here |
+| V2 | **P1's L2 fold does not come back**: a chunk's 128 columns stay contiguous but for a line each, +3% of footprint at 2048 and +6% at 1024, which spreads over every L2 set as stride = cols does. No loss beyond the control on qwen3.5-0.8b, where the footprint grows most |
+| V3 | Decode flat (T = 1 packs one column), and `logits`, `logits --all` and greedy text hash the same with and without the pad: only addresses move |
+
+## Windows
+
+Four builds, each built on the board: **A** = `5c4829c` (packed at cols,
+the code on main), **Ar** = A relinked, **B** = `db76925` (cols + 64),
+**Br** = B relinked. The relink is an unused 1120-byte function (280 NOPs,
+marked `used`) appended to `core/cli.c`. It has to go there on gcc 12's LTO
+link: in `core/util.c`, `core/jsonmode.c` or `core/forward.c` it landed
+after the hot code and moved nothing that runs. In `core/cli.c` it moves
+`mm_worker` (the matmul job, which the four-column panels inline into) from
+0x11420 to 0x11880 and `panel_gemm` by +0x4e0; the pad itself moves
+`mm_worker` by +0x80 and the backend by -0x400.
+
+`win.sh` under `nohup` on the board, one window a file: `performance` set,
+page cache dropped, the file read once, `get_throttled` and temperature at
+both ends, the ARM clock sampled every 0.5 s, one discarded run, then three
+palindromic passes (A Ar B Br Br B Ar A) of `pinfer bench --no-warm --draft
+0`, 512-token prompt, 64 decode tokens, each run started below 62 C. Every
+window read 0x0 at both ends, 2400 MHz at every sample, and 57-66 C.
+Medians of six runs an arm, ms; brackets are the three per-pass ratios
+(the mean of an arm's two runs in a pass over the other arm's two). The
+last column pools both pad builds' twelve runs against both unpadded
+builds' twelve.
+
+| prefill, 512 tokens | A | Ar vs A (control) | B vs A | Br vs Ar | pooled pad vs none |
+|---|---|---|---|---|---|
+| llama-3.2-1b | 3980.5 | -0.18% [+1.08 / -0.45 / +0.79] | -0.75% [-0.92 / -0.10 / -0.48] | +0.51% [-0.99 / +0.95 / -0.15] | **-0.02%** |
+| minicpm5-2b | 8237.5 | -0.23% [-0.43 / +0.31 / -0.43] | -0.29% [-0.28 / +0.14 / -0.80] | -0.42% [-0.39 / -0.17 / -0.53] | **-0.49%** |
+| spark-x2.5-1.7b | 6766.0 | -0.16% [-0.51 / -0.07 / -0.21] | -0.79% [-0.23 / +0.01 / -1.50] | -0.77% [-0.44 / -0.46 / -0.94] | **-0.86%** |
+| lfm2.5-1.2b | 3825.4 | +0.48% [+0.26 / +0.05 / +0.93] | -0.01% [-0.12 / +0.12 / -0.50] | -0.98% [-0.00 / +0.37 / -1.57] | **-0.47%** |
+| qwen3.5-0.8b | 2843.6 | +0.25% [+0.76 / +0.54 / +1.93] | -0.39% [+0.64 / +0.17 / -0.67] | -0.60% [+0.24 / +0.42 / -2.31] | **-0.46%** |
+
+| decode, 64 tokens (control) | A | Ar vs A | B vs A | Br vs Ar | pooled |
+|---|---|---|---|---|---|
+| llama-3.2-1b | 4284.2 | +1.13% | -0.59% | -1.97% | -1.66% |
+| minicpm5-2b | 7356.5 | -0.74% | -0.19% | -0.33% | +0.30% |
+| spark-x2.5-1.7b | 7049.1 | +0.11% | +0.04% | -0.23% | -0.16% |
+| lfm2.5-1.2b | 3678.2 | +0.08% | +0.33% | -0.05% | +0.09% |
+| qwen3.5-0.8b | 3530.6 | -0.51% | +0.89% | -0.74% | +0.74% |
+
+(`lfm2.5-1.2b` here is the shipped file, md5 `5e30e2cd`, which this board
+keeps as `lfm2.5-1.2b-q40.pnf`; its `lfm2.5-1.2b.pnf` is an older build.)
+
+**V3 holds.** `logits` (top 5), `logits --all` and 32 greedy tokens with
+and without the drafter, `-c 1024`, over a 575-632-token prompt (the first
+1800 bytes of README, five 128-column chunks): md5 identical
+across A, Ar, B and Br on all five files. Decode moves with the layout,
+not the pad: llama's -1.97% same-layout pair sits beside a +1.13% control,
+and T = 1 packs one column.
+
+**V1 holds, and V2.** Every file's pooled prefill leans to the pad, -0.02 to
+-0.86%, and no pass of B against A or Br against Ar reads worse than +0.95%,
+where the control reads -0.51 to +1.93% on single passes. Nothing here is a
+win that clears the control; Spark-X2.5 comes closest (-0.77 and -0.79% on
+both layouts against a -0.16% control). The A72's 1.9-3.7% does not appear,
+as a four-way L1D predicts, and the extra line a column costs nothing on
+qwen3.5-0.8b, where it is 6% of the footprint. **Verdict on this board:
+neutral, so the pad in core is not a loss here.**
+
+The A53 (`pi3`, gcc 14.2) was measured in the same way the same day
+(backend/neon/CLIMB.md, "the activation pad (cols + 64) on the A53"):
+pooled +0.18 to +0.39% on four files, inside a control of -0.43 to +0.80%,
+hashes identical. Neither board loses beyond its control, so `PN_XQ_PAD`
+stays in core/forward.c for every backend and no backend answer
+(`pn_k_xq_pad`) was built.
