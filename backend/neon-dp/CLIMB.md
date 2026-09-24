@@ -8308,3 +8308,28 @@ RSS 3.22 GB, no swap to use; the file was 100% resident after the read and
 other `-c 2048` file (2.02-2.75 GB) was 100% before and after. So the
 page-cache edge on this board is between 2.75 and 3.29 GB, and K2 keeps its
 8 GB row.
+
+# The spin budget on LFM2.5 at pi5c: is 1 ms why the 1.2B lost 1% — 2026-09-24
+
+Board: **pi5c** (192.168.86.114), Pi 5 4 GB, NVMe, metal case,
+`performance`, **gcc 12.2.0**. Tree: main `f3d843b`. The question: the
+re-bench above read LFM2.5-1.2B's decode at 17.18-17.20 tok/s against its
+2026-09-23 row's 17.4 on the same board, and the one change since that row
+that touches every decode dispatch on this file without being aimed at it is
+the spin, 20000 polls (about 0.017 ms on the A76) to `pn_k_spin_ms()` = 1 ms,
+which was chosen on five files that include no LFM2.5. Files: the shipped
+`lfm2.5-1.2b.pnf` (md5 `5e30e2cd`) and `lfm2.5-350m.pnf` (`91b2f09c`).
+
+Builds, all from `f3d843b`, built on the board: **A** as main (1.0 ms),
+**Ar** A relinked by an unused ~1 KB function in `core/cli.c` (the pad
+section's control), **S** neon-dp's `pn_k_spin_ms()` returning 0.017 (the
+old 20000-poll wait, as a time), **M** returning 0.25.
+
+## Hypotheses, written before measuring
+
+| | |
+|---|---|
+| W1 | **S is A within Ar's spread on both files' decode.** LFM2.5-1.2B has Llama-3.2-1B's widths (hidden 2048, FFN 8192) and a similar 723 MB a token, so its two-reader matmul waits are the same 0.1-0.7 ms, and Llama-3.2-1B was flat at every budget from 0.08 to 4 ms ("The sweep" above); LFM2.5-350M was flat, 20000 against 1000000 polls, in "The pool's spin, measured beside the floor". So the spin does not explain the 1% |
+| W2 | M (0.25 ms) sits with A and S, whatever they read |
+| W3 | Prefill flat in every arm (<0.6%): its waits are barriers on four readers |
+| W4 | If W1 fails, S is faster than A by about the 1% the re-bench lost, **-0.8 to -1.2%** of the 1.2B's decode ms, and the 350M moves less (its 125 -> 115 dispatches and quarter-size matrices mean shorter waits, which 1 ms already covers) |
