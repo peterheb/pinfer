@@ -950,3 +950,119 @@ a7 is **refuted on this board**: the A76's page-crossing penalty that it
 fixed does not show at 24 KB rows on the A72. Not taken. a6 is the right
 sign in every quad but under the A-arm's own 4% range; it is re-asked in the
 combined window below rather than kept on this alone.
+
+## a5 and a8 measured: both refuted
+
+**a5 (vector exp).** a1 (A) against a1 + a5 (B), `PN_BENCH_TG=16`, ms:
+
+| window | file | prefill A -> B | quads | decode |
+|---|---|---|---|---|
+| 19:59, 55 -> 65 C, n=6 | qwen3.5-0.8b | 18799 -> 19046, **+1.3%** | +1.80 / +0.25 / -0.71 | -0.2% |
+| 20:04, 56 -> 65 C, n=6 | llama-3.2-1b | 25776 -> 25709, -0.3% | +9.92 / -11.33 / +2.49 | -0.2% |
+
+No gain on either file, and the reason is on the isabench sheet: `fdiv
+v.4s` is **8.0 cycles** on the A72 (`frecpe` 2.0), and silu4 ends in one, so
+the vector SiLU costs about what glibc's scalar `expf` plus a scalar divide
+does here. The Pi 5's gate for it was a 4-cycle divide. Not taken; the nll
+runs were stopped once the speed gate had failed.
+
+**a8 (q4_k decode epilogue first, magic-number scale convert).** `dotbench`,
+q4_k decode dot, cycles per 256 weights, two alternations: a3 111.5 / 112.5
+and 110.2 / 110.2 (two files' rows) against a8 109.9 / 108.3 and
+110.1 / 110.3. Nothing. A variant that also split the accumulator (the mins
+into their own vector, an arithmetic change) read 112.2 / 109.4 and
+111.5 / 111.3: nothing either. Before a1 the same split was worth 10%
+(114.4 -> 102.4); with the SADALPs gone, the out-of-order window already
+overlaps the header chain with the MACs, and ~110 cycles is what this mix of
+ops costs on the one slot. Not taken.
+
+## a4 measured, first pass: two readers win on two files of four
+
+`PN_GEMV_THREADS=2` (B) against the default four (A), same binary, standard
+512 / 64 shape, ms of decode (prefill is the control: it takes the whole
+pool either way):
+
+| window | file | decode A -> B | quads | prefill (control) |
+|---|---|---|---|---|
+| 17:57, 53 -> 63 C, n=4 | llama-3.2-1b | 16490 -> 15717, **-4.7%** | -4.52 / -5.01 | noise |
+| 19:47, 53 -> 62 C, n=4 | minicpm5-2b | 28710 -> 26841, **-6.5%** | -7.08 / -5.07 | +0.6% |
+| 19:37, 52 -> 63 C, n=4 | qwen3.5-0.8b | 12909 -> 12708, -1.6% | +0.34 / -2.91 | +0.1% |
+| 19:42, 55 -> 64 C, n=4 | k2-horizon-0.9b | 12170 -> 12210, +0.3% | +0.47 / +0.93 | -0.6% |
+
+and three readers on llama-3.2-1b: 16410 -> 16214, -1.2% (-1.25 / -1.40).
+So the answer is per file, which is what CLAUDE.md says the reader count
+should be: picked from the file at load. The three-reader column for every
+file is in the next window.
+
+## What main brought, on this board
+
+The coordinator's changes that reach this backend unchanged, each ABBA x3,
+`PN_BENCH_TG=16`, prefill ms (decode flat in every row):
+
+| change | file | A -> B | quads |
+|---|---|---|---|
+| T1 + blocked attention (`16beb7e` -> `e62fe18`) | k2-horizon-0.9b | 24667 -> 23127, **-6.2%** | -4.04 / -3.73 / -5.04 |
+| the same | llama-3.2-1b | 28363 -> 27894, -1.7% | -2.33 / -6.59 / -5.42 |
+| T1 for qwen35 (`e62fe18` -> `1546a5a`) | qwen3.5-0.8b | 20079 -> 19246, **-4.2%** | -1.79 / -4.04 / -5.90 |
+| `PN_ATTN_CB` 8 -> 4 | k2-horizon-0.9b | 22460 -> 21850, -2.7% | -0.29 / -0.08 / -3.66 |
+
+T1 wins here as on the A76. The blocked attention only gates in on k2
+(G = 3) among these files (llama-3.2-1b and qwen3.5-0.8b are G = 4,
+minicpm5-2b G = 8); the width sweep is not resolved: two of three quads read
+zero. The G < 4 gate is re-asked at G = 4 on llama-3.2-1b in the next window.
+
+## The merged tree (`de40d9f` + a1 + a3): a relink control, a6 again, the gate, a4's third column
+
+`PN_BENCH_TG=16` for the prefill rows, ms:
+
+| window | A -> B | file | prefill | quads | decode |
+|---|---|---|---|---|---|
+| 20:17, 52 -> 66 C, n=6 | same code, relinked (two unused functions appended to core/cli.c) | qwen3.5-0.8b | 12922 -> 12886, -0.3% | -0.54 / +1.23 / -1.01 | +0.1% |
+| 20:21, 55 -> 65 C, n=6 | the same | llama-3.2-1b | 23093 -> 23130, +0.2% | -0.38 / -0.37 / ... | -0.6% |
+| 20:28, 56 -> 65 C, n=6 | a6 delta slice | qwen3.5-0.8b | 12889 -> 12811, -0.6% | -0.00 / -2.25 / -0.51 | -0.2% |
+| 20:31, 56 -> 62 C, n=6 | blocked attention gated in at G = 4 (`< 5`) | llama-3.2-1b | 22876 -> 23249, **+1.6%** | +2.63 / +0.17 / ... | +1.0% |
+
+**The relink effect the gcc-12 Pi 5 showed (1.9-2.8% of prefill from layout
+alone) does not show here on gcc 14.2**: a same-code relink moved prefill
+-0.3% and +0.2%, with single quads out to 1.2%. So on this board a prefill
+change needs about 1.5% to be believed, not 3%.
+
+**a6 is not kept.** Two windows, -1.7% and -0.6%, five quads of six
+negative, both inside the A-arm's own range. It is bit-exact and the right
+sign, and the reason it is small is that the delta rule is a small share of
+a Qwen3.5-0.8B prefill once a3 has taken 30% out of the matmuls; the Pi 5's
+win came from its store budget at 9B. Recorded as the size of the prize.
+
+**The G < 4 gate holds on the A72**: blocking at G = 4 costs llama-3.2-1b
+1.6% of prefill.
+
+Three readers against four, `PN_BENCH_PP=256` (decode only moves):
+
+| window | file | decode 4 -> 3 | quads |
+|---|---|---|---|
+| 20:38, 56 -> 65 C | qwen3.5-0.8b | 12801 -> 12988, +1.5% | +1.39 / +1.56 |
+| 20:44, 54 -> 63 C | k2-horizon-0.9b | 11831 -> 12247, **+3.5%** | +3.42 / +3.51 |
+| 20:48, 53 -> 62 C | llama-3.2-1b | 16174 -> 15999, -1.1% | -0.86 / -1.20 |
+| 20:52, 53 -> 62 C | minicpm5-2b | 28067 -> 27302, -2.7% | -1.39 / -3.87 |
+
+and two against four once more on qwen3.5-0.8b at pp 256: 12828 -> 12652,
+-1.4% (+0.42 / -1.64).
+
+## a4: kept — half the pool
+
+| file | 2 of 4 | 3 of 4 |
+|---|---|---|
+| llama-3.2-1b | **-4.7%** | -1.1 / -1.2% |
+| minicpm5-2b | **-6.5%** | -2.7% |
+| qwen3.5-0.8b | -1.6 / -1.4% | +1.5% |
+| k2-horizon-0.9b | +0.3% | +3.5% |
+
+Two readers is best or level on every file and three is never the best, so
+the default is half the pool, the same rule neon-dp has on a Pi 5, and
+`pn_k_gemv_threads` no longer needs anything from the file. Before this the
+neon comment said "two, three and four within 3%, the winner not
+consistent" (gcc 12.2, the older kernels, a 3.65 GB/s membw): with the
+kernels as they are now and on this install, a core supplies 2.2-2.7 GB/s of
+dot, and two readers is where the bus saturates without the readers
+fighting over it. The A53 table at the top of this file is inside its noise
+at two and is not re-measured here.

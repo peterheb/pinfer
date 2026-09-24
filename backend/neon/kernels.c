@@ -1422,28 +1422,32 @@ void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
 /* ------------------------------------------------------ thread policy --- */
 
 /* A decode matmul reads every weight once and uses it once, so it runs at
- * whatever rate the DRAM will feed it and the answer is a property of the
- * memory system, not of this code. On a Pi 5 two readers already saturate the
- * controller and four lose 8%, so neon-dp halves the pool. A Pi 4 is a
- * different machine entirely — LPDDR4 on a narrower bus behind a slower
- * fabric, with four A72s that each sustain fewer outstanding misses — and a
- * Pi 3 more different still, so the starting point here is all cores, which
- * is the right answer whenever one core cannot saturate the bus on its own.
- *
- * THIS MUST BE MEASURED on the board: run tests/membw, then bench with
- * PN_GEMV_THREADS=1..n, and record the numbers in backend/neon/CLIMB.md
- * before changing the default.
- */
+ * whatever rate the DRAM will feed it - but on these cores only if the
+ * readers can issue fast enough, and on an A72 that is not a given. One core
+ * streams 3.97 GB/s through `tests/membw` and only 2.2-2.7 GB/s of q4_k or
+ * q6_k weights through the decode dots, because the multiply, the pairwise
+ * drain, the FMA and the convert all come out of one issue slot a cycle
+ * (CLIMB.md, a0). So two readers each need 1.1x of what a core can do and
+ * four need 0.45x, and it was measured rather than argued: on a Pi 400, gcc
+ * 14.2, half the pool against all of it, decode -4.7% on Llama-3.2-1B,
+ * -6.5% on MiniCPM5-2B, -1.5% on Qwen3.5-0.8B (two windows) and +0.3% on
+ * K2-Horizon-0.9B; three readers lost to both on K2 (+3.5%) and Qwen
+ * (+1.5%) (CLIMB.md, a4). The same half the pool neon-dp takes on a Pi 5.
+ * The A53's older answer (CLIMB.md's first reader table: 10.3 / 10.6 / 10.4
+ * tok/s at two to four readers on LFM2.5-230M, Pi 3) is inside its own noise
+ * at two, and wants re-asking on the current kernels.
+ * PN_GEMV_THREADS overrides; read once and cached, because this is on the
+ * path of every matmul of every token. */
 int pn_k_gemv_threads(int n_pool, int q6k_file) {
-    (void)q6k_file;               /* measured on neon-dp only; here the plain policy */
-    static int v = 0;
-    if (!v) {
+    (void)q6k_file;               /* measured: no file here wants other than half */
+    static int env = -1;
+    if (env < 0) {
         const char *e = getenv("PN_GEMV_THREADS");
-        v = e ? atoi(e) : n_pool;
-        if (v < 1) v = 1;
-        if (v > n_pool) v = n_pool;
+        env = e ? atoi(e) : 0;
     }
-    return v;
+    int v = env > 0 ? env : (n_pool > 2 ? n_pool / 2 : n_pool);
+    if (v < 1) v = 1;
+    return v > n_pool ? n_pool : v;
 }
 
 /* The same two operations over a run of cached positions. This backend has no
