@@ -605,6 +605,94 @@ static void check_silu_points(void) {
            worst, jump, g_bad == bad0 ? "ok" : "FAIL");
 }
 
+/* ----------------------------------------------------------- geglu ----- */
+
+/* GeGLU against gelu in double, with a tolerance in two parts, because the
+ * error has two sources that scale differently.
+ *
+ * erf's error reaches the output multiplied by x/2 (a = 0.5*x*(1 + erf)*b),
+ * so it is measured and bounded in units of 0.5*|x|*|b|. In those units a
+ * backend's error is its erf's error plus ref's own roundings around it: the
+ * product x/sqrt2 moves erf by at most 3e-8 and 1 + erf rounds by half an
+ * ulp of [1, 2), 6e-8. glibc's erff is under one ulp of 1 (6e-8), and the
+ * bound is 6e-7, ten ulp of 1: room for a vector erf a few ulp out, which a
+ * wrong coefficient or a lost saturation would blow through by orders.
+ * The two products after it each round by half an ulp of the result, which
+ * is the relative part, 2.4e-7 of |want| (twice what they can reach).
+ *
+ * Checked exactly, as swiglu is: the cut that pn_parallel_for would make
+ * gives the same bits. */
+static void check_geglu(uint32_t n, float spread) {
+    float *a = pn_alloc((size_t)n * sizeof(float));
+    float *c = pn_alloc((size_t)n * sizeof(float));
+    float *b = pn_alloc((size_t)n * sizeof(float));
+    double *want = pn_alloc((size_t)n * sizeof(double));
+    double *unit = pn_alloc((size_t)n * sizeof(double));
+    for (uint32_t i = 0; i < n; i++) {
+        a[i] = frand() * spread; b[i] = frand() * 2.0f; c[i] = a[i];
+        double x = a[i];
+        want[i] = 0.5 * x * (1.0 + erf(x * 0.70710678118654752)) * (double)b[i];
+        unit[i] = 0.5 * fabs(x) * fabs((double)b[i]);
+    }
+    int bad0 = g_bad;
+    pn_k_geglu(a, b, n);
+    double worst = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        double d = fabs((double)a[i] - want[i]);
+        double over = d - 2.4e-7 * fabs(want[i]);
+        if (unit[i] > 0 && over / unit[i] > worst) worst = over / unit[i];
+    }
+    if (worst > 6e-7) { printf("  FAIL geglu err %.3g of x/2\n", worst); g_bad++; }
+
+    uint32_t cut = n > 5 ? 5 : 1;
+    pn_k_geglu(c, b, cut);
+    pn_k_geglu(c + cut, b + cut, n - cut);
+    for (uint32_t i = 0; i < n; i++)
+        if (memcmp(&c[i], &a[i], sizeof(float)) != 0) {
+            printf("  FAIL geglu split at %u: %.9g vs %.9g\n", i, c[i], a[i]);
+            g_bad++; break;
+        }
+    printf("geglu n=%-5u spread %-5.1f max err %.3g of x*b/2  (%u+%u split) %s\n",
+           n, (double)spread, worst, cut, n - cut, g_bad == bad0 ? "ok" : "FAIL");
+    free(a); free(b); free(c); free(want); free(unit);
+}
+
+/* The points a random sweep will not land on, `b` = 1 so this reads gelu.
+ * Past |x/sqrt2| = 3.9192 erf is 1 to the float, so there the answer is
+ * exact, not a tolerance: gelu(x) = x above, and a signed zero below - the
+ * product 0.5*x*(1 - 1) - which is what says a backend's erf saturates to
+ * exactly +-1 rather than to the last value its polynomial reached. */
+static void check_gelu_points(void) {
+    static const float x[] = {
+        0.0f, -0.0f, 1e-20f, -1e-20f, 1e-6f, -1e-6f, 0.5f, -0.5f, 1.0f, -1.0f,
+        -0.7517916f,                                  /* the minimum of gelu */
+        2.0f, -2.0f, 3.0f, -3.0f, 4.0f, -4.0f, 5.0f, -5.0f,
+        5.54f, -5.54f, 5.55f, -5.55f,                 /* either side of the edge */
+        6.0f, -6.0f, 100.0f, -100.0f, 1e10f, -1e10f, 3.4e38f, -3.4e38f,
+    };
+    enum { N = (int)(sizeof x / sizeof *x) };
+    float a[N], b[N];
+    int bad0 = g_bad;
+    for (int i = 0; i < N; i++) { a[i] = x[i]; b[i] = 1.0f; }
+    pn_k_geglu(a, b, N);
+    double worst = 0;
+    for (int i = 0; i < N; i++) {
+        double xd = x[i], w = 0.5 * xd * (1.0 + erf(xd * 0.70710678118654752));
+        double d = fabs((double)a[i] - w) - 2.4e-7 * fabs(w);
+        if (xd != 0 && d / (0.5 * fabs(xd)) > worst) worst = d / (0.5 * fabs(xd));
+        if (fabsf(x[i]) >= 6.0f) {
+            float e = x[i] > 0 ? x[i] : -0.0f;
+            if (memcmp(&a[i], &e, sizeof(float)) != 0) {
+                printf("  FAIL gelu(%g) = %.9g, want %g exactly\n", x[i], a[i], e); g_bad++;
+            }
+        }
+    }
+    if (worst > 6e-7) { printf("  FAIL gelu points err %.3g of x/2\n", worst); g_bad++; }
+    if (a[0] != 0.0f || signbit(a[0])) { printf("  FAIL gelu(+0) = %.9g\n", a[0]); g_bad++; }
+    if (a[1] != 0.0f || !signbit(a[1])) { printf("  FAIL gelu(-0) = %.9g\n", a[1]); g_bad++; }
+    printf("gelu specials  max err %.3g of x/2  %s\n", worst, g_bad == bad0 ? "ok" : "FAIL");
+}
+
 /* ------------------------------------------------------ gated delta --- */
 
 /* The delta rule from its definition, in double, with the state kept apart
@@ -1201,6 +1289,10 @@ int main(int argc, char **argv) {
     check_swiglu(4096, 40.0f);  /* the gated norm, and a spread that saturates */
     check_swiglu(23, 12.0f);    /* a run with a remainder at both ends */
     check_silu_points();
+    check_geglu(10240, 6.0f);   /* the Spark-X2.5-4B MLP width */
+    check_geglu(6656, 16.0f);   /* the 1.7B's, and a spread past the edge */
+    check_geglu(23, 6.0f);      /* a run with a remainder at both ends */
+    check_gelu_points();
     /* The grouped norm. 2560/2 is K2-Horizon-3.7B's own geometry; the rest
      * are group counts and chunk sizes that are not a vector width, so a
      * hand-unrolled version of this would have to get its tail right. */

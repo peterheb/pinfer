@@ -187,6 +187,12 @@ void pn_k_swiglu(float *a, const float *b, uint32_t n) {
     }
 }
 
+/* The scalar GeGLU, ref's loop on the platform's erff. */
+void pn_k_geglu(float *a, const float *b, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++)
+        a[i] = 0.5f * a[i] * (1.0f + erff(a[i] * 0.70710678118654752f)) * b[i];
+}
+
 /* --------------------------------------------------------- gemv policy -- */
 
 /* A decode-step matmul reads every weight once and uses it once, so it goes

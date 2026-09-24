@@ -121,6 +121,22 @@ void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
  * one that does says so in its own CLIMB.md with the ppl t that clears it. */
 void pn_k_swiglu(float *a, const float *b, uint32_t n);
 
+/* GeGLU over a run of activations: a[i] = gelu(a[i]) * b[i], with gelu in its
+ * erf form, 0.5*x*(1 + erf(x/sqrt2)), and not the tanh approximation - the
+ * two differ by up to 1e-3 of the activation, which is larger than the
+ * quantisation error the rest of the tree keeps track of. A kernel for the
+ * reason pn_k_swiglu is one: erff is the whole cost, about forty cycles an
+ * element scalar (the Spark section of backend/neon-dp/CLIMB.md), and
+ * Spark-X2.5-4B runs 368640 of them a decode token and 189 million a
+ * 512-token prefill.
+ *
+ * ref is the platform's erff. A backend may answer with an approximation a
+ * few ulp of 1 from erf; the one that does says so in its own CLIMB.md with
+ * the error bound and the ppl t that clears it. The operations around erf -
+ * the 1/sqrt2, the 1 + erf, the half and the two products - stay ref's, in
+ * ref's order, so that erf is the only thing that differs. */
+void pn_k_geglu(float *a, const float *b, uint32_t n);
+
 /* T tokens of the gated delta rule for one value head, in order: token t
  * reads q and k at t*qk_stride, v at t*v_stride, decay[t] and beta[t], and
  * writes its dv outputs at t*out_stride. The answer is exactly T one-token

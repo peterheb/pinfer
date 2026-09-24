@@ -7292,3 +7292,17 @@ conv's own time in the timing build (44 / 60 / 124 ms against 37 / 45 /
 offered with C1 (the old loop's effect on the caches the out_proj reads)
 was not measured.
 
+
+# A vector GeGLU on pi5c: Spark-X2.5's erf as a rational — 2026-09-23
+
+Board: **pi5c** (4 GB Pi 5, NVMe, metal case), `performance`, gcc 12.2.0,
+glibc 2.36; tree `de40d9f` (the LFM2.5 / Spark section above merged). Files
+`spark-x2.5-1.7b.pnf` (all q6_k, FFN 6656 x 28 layers) and
+`spark-x2.5-4b.pnf` (q4_k, FFN 10240 x 36 layers, `-c 2048`). The only arch
+that calls `pn_geglu` is `arch/spark.c` (`grep -rn geglu arch core`).
+
+## Hypothesis, written before the edit
+
+| | | |
+|---|---|---|
+| G1 | GeGLU becomes a `kernels.h` entry, `pn_k_geglu`, the way `pn_k_swiglu` did: ref is core's scalar erf form on the platform's `erff`, neon and avx2 run that same loop, and neon-dp computes erf four lanes at a time as z*P(z^2)/Q(z^2), a (5,5) rational fitted minimax on [0, 3.9192] (past which `erff` itself rounds to 1) with P's constant pinned to 2/sqrt(pi), one divide like `silu4`, and 1 + erf, the half and the two products in ref's order so that only erf differs. The probe above (`ew_geglu` calling `pn_k_swiglu`) priced a vector activation at -1.1% (1.7B) and -1.6% (4B) of prefill and 0.2-0.3% of decode. Predict the `pn_geglu` op in the timing build 246 -> ~60 ms of a 1.7B 512-token prefill and 0.77 -> ~0.2 ms of a decode token; end to end prefill -1 to -1.5%, decode -0.3 to -0.5%, which is inside what a relink alone moves on gcc 12, so the per-op number carries it. Not bit-exact: the fp32-evaluated rational is ~3.6e-7 from erf at worst (a desktop exhaustive sweep, the next section), so it takes the paired nll on both files |
