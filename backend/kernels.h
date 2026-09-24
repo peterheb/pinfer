@@ -160,4 +160,11 @@ uint16_t pn_k_f32_to_f16(float f);
  * saturates its DRAM with two readers and loses 8% with four. */
 int pn_k_gemv_threads(int n_pool, int q6k_file);
 
+/* How many prompt columns one chunk carries for a file whose widest matmul
+ * input is `widest`: 1..PN_CHUNK. A longer chunk spreads each panel's repack
+ * over more columns, until the chunk's activations stop fitting the caches
+ * the panel reads them from; where that is depends on this backend's panel
+ * and the core under it, so the backend says. */
+uint32_t pn_k_chunk(uint32_t widest);
+
 #endif /* PN_KERNELS_H */

@@ -33,9 +33,17 @@
 #define PN_MAX_EOS    4
 
 /* Prompt tokens are processed in chunks so each weight row is read once and
- * reused across the chunk. Decoding is a chunk of 1. */
+ * reused across the chunk. Decoding is a chunk of 1. How long a chunk pays is
+ * a question about the backend's panel, the core's caches and the file's
+ * width, so the backend answers it per file at load (pn_k_chunk, into
+ * c->chunk): 128 on neon-dp below a width, 64 elsewhere. PN_CHUNK is the
+ * most any backend may ask for, and sizes only what is fixed at compile
+ * time: the sampler's undo, a step's token buffers, the delta rule's
+ * per-chunk gates. The scratch, a window ring's slack, a light snapshot's
+ * reach and `logits_all` ([chunk][vocab], which only `ppl` and
+ * `logits --all` allocate) follow c->chunk. */
 #ifndef PN_CHUNK
-#define PN_CHUNK 64
+#define PN_CHUNK 128
 #endif
 
 /* --------------------------------------------------------------- tensor -- */
@@ -187,7 +195,7 @@ void   pn_build_rope(float *dst, uint32_t n, const pn_rope_spec *s);
 
 typedef struct {
     uint16_t *k, *v;     /* attention: fp16, head-major [n_kv_heads][cap][head_dim] */
-    uint32_t  cap;       /* slots; a window layer is a ring of window + PN_CHUNK */
+    uint32_t  cap;       /* slots; a window layer is a ring of window + chunk */
     float    *state;     /* conv, linear: the last (conv_width - 1) input rows,
                           * [width-1][channels] */
     float    *lin;       /* linear: the delta-rule state, fp32
@@ -202,16 +210,18 @@ typedef struct pn_ctx {
     pn_model *m;
     uint32_t  max_ctx;
     uint32_t  pos;                 /* tokens consumed so far */
+    uint32_t  chunk;               /* prompt columns a forward carries at once,
+                                    * pn_k_chunk's answer for this file */
 
     pn_kv     kv[PN_MAX_LAYERS];
     float    *rope_cs[PN_MAX_ROPE]; /* [max_ctx][dim]: cos in the first half, sin in the second */
 
-    /* scratch, all [PN_CHUNK][...] fp32 */
+    /* scratch, all [chunk][...] fp32 */
     float *x;            /* [hidden]   the residual stream */
     float *xn;           /* [hidden]   normalised input to a block */
     float *s[6];         /* [max_act]  the arch's working buffers */
     float *logits;       /* [vocab]    final position */
-    float *logits_all;   /* [PN_CHUNK][vocab], allocated on first use */
+    float *logits_all;   /* [chunk][vocab], allocated on first use */
 
     /* per-thread slabs */
     float   *scores;      size_t scores_stride;   /* attention scores */
@@ -244,6 +254,9 @@ typedef struct pn_ctx {
  * one name and then read back under another. */
 static inline void pn_act_drop(pn_ctx *c) { c->xq_src = NULL; }
 
+/* The prompt chunk a context over this file uses: the backend's pn_k_chunk
+ * for the file's width, clamped to PN_CHUNK. */
+uint32_t pn_chunk_for(const pn_model *m);
 pn_ctx  *pn_ctx_new(pn_model *m, uint32_t max_ctx);
 void     pn_ctx_free(pn_ctx *c);
 void     pn_ctx_reset(pn_ctx *c);
@@ -263,7 +276,7 @@ int      pn_ctx_rewind(pn_ctx *c, uint32_t pos);
  *
  * A snapshot always holds pos, the carries and the delta states. A `full` one
  * also copies every window layer's ring and may be restored from any later
- * position; a light one may only be restored while c->pos - s->pos <= PN_CHUNK,
+ * position; a light one may only be restored while c->pos - s->pos <= c->chunk,
  * because that is exactly the slack a ring carries (see pn_ctx_new). */
 typedef struct pn_snap pn_snap;
 

@@ -535,7 +535,8 @@ static int step_look(pn_gen *g, int32_t *out, int max_out) {
 
     uint32_t p0 = c->pos;
     /* Light is enough: the rewind below is at most k + 1 positions, and a
-     * window ring carries PN_CHUNK slots of slack for exactly this. */
+     * window ring carries a chunk's slots of slack (64 or more) for exactly
+     * this. */
     if (L->need_snap) pn_snap_take(L->snap, c);
     double t0 = pn_time_ms();
     g->logits = pn_forward(c, chunk, (uint32_t)(P + nd), L->all);

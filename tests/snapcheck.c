@@ -12,9 +12,9 @@
  * Two sizes are checked separately, and both are checked from a position past
  * the end of the longest ring, where a window layer has begun overwriting
  * itself - before that point every snapshot is trivially right. A light one is
- * restored after exactly PN_CHUNK tokens, the boundary it claims to be good
- * for; a full one after 100, which is past it, so only the copied rings can
- * make that come out right.
+ * restored after exactly c->chunk tokens, the boundary it claims to be good
+ * for; a full one after N_DIVERGE, which is past the longest chunk any backend
+ * may ask for, so only the copied rings can make that come out right.
  */
 #include "pinfer.h"
 
@@ -25,7 +25,7 @@
 
 #define N_PROMPT  40
 #define N_GEN     20
-#define N_DIVERGE 100
+#define N_DIVERGE (PN_CHUNK + 72)
 #define CTX       2048
 
 static int g_bad = 0;
@@ -135,10 +135,10 @@ static void check_file(const char *path) {
     pn_ctx_reset(c);
     pn_forward(c, prompt, n_prompt, NULL);
 
-    /* PN_CHUNK is exactly the slack a ring carries, so this is the boundary a
-     * light snapshot claims to be good for and not a token inside it. */
-    round_trip("light, rewound PN_CHUNK", c, 0, PN_CHUNK);
-    round_trip("full, rewound 100", c, 1, N_DIVERGE);
+    /* a chunk is exactly the slack a ring carries, so this is the boundary a
+     * light snapshot claims to be good for and not a token inside it */
+    round_trip("light, rewound a chunk", c, 0, c->chunk);
+    round_trip("full, rewound past any chunk", c, 1, N_DIVERGE);
 
     /* And what each costs, which is the whole reason for having two sizes. */
     pn_snap *light = pn_snap_new(c, 0), *full = pn_snap_new(c, 1);

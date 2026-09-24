@@ -1345,6 +1345,13 @@ int pn_k_gemv_threads(int n_pool, int q6k_file) {
     return v;
 }
 
+/* 64 columns. What a longer chunk is worth depends on the L2 the panel's
+ * activations live in, and an A53's or an A72's one shared L2 (512 KB on a
+ * Pi 3, 1 MB on a Pi 4) is not the Pi 5's; 128 was measured only there
+ * (backend/neon-dp/CLIMB.md, "The prefill chunk and the parallel floor"),
+ * and on the Pi 3 only for what it costs: 4-15 MiB of a chat's peak RSS. */
+uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 64; }
+
 /* The same two operations over a run of cached positions. This backend has no
  * reason to traverse the run differently from the caller, so each is the loop
  * the caller used to run. */

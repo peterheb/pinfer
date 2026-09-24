@@ -133,6 +133,10 @@ int pn_k_gemv_threads(int n_pool, int q6k_file) {
     return v > n_pool ? n_pool : v;
 }
 
+/* 64 columns, the chunk this backend was tuned at; no other length has been
+ * measured here (backend/neon-dp/CLIMB.md has what 128 does on a Pi 5). */
+uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 64; }
+
 /* ------------------------------------------------ activation quantiser -- */
 
 /* A packed q4_1 byte holds weights 2k and 2k+1, so one mask and one shift of
@@ -980,8 +984,8 @@ static inline size_t pn_panel_bytes(uint32_t widest) {
 }
 
 /* Columns of one prefill chunk whose activation bias the scratch holds at
- * once. core/pinfer.h's PN_CHUNK is 64, so the gemm below never tiles; it
- * loops anyway so that nothing in core/ can make this file read past its
+ * once. pn_k_chunk below asks for 64 columns, so the gemm below never tiles;
+ * it loops anyway so that nothing in core/ can make this file read past its
  * buffer. */
 #define PN_BT 64
 

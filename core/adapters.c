@@ -173,9 +173,9 @@ struct pn_lora {
     uint32_t    n_desc;       /* entries in by_desc: the base's tensor count */
     int32_t    *by_desc;      /* descriptor index -> target, or -1 */
     lora_target *tg;
-    float *t;                 /* [PN_CHUNK][rank]      A x                 */
-    float *tp;                /* [PN_CHUNK][rank_pad]  the same, zero-padded */
-    float *u;                 /* [PN_CHUNK][rows_max]  B (A x)            */
+    float *t;                 /* [chunk][rank]      A x                 */
+    float *tp;                /* [chunk][rank_pad]  the same, zero-padded */
+    float *u;                 /* [chunk][rows_max]  B (A x)            */
 };
 
 static int32_t desc_index(const pn_model *m, const char *name) {
@@ -278,9 +278,10 @@ pn_lora *pn_lora_load(const char *path, pn_model *m) {
         if (rows > rows_max) rows_max = rows;
     }
 
-    a->t  = pn_alloc((size_t)PN_CHUNK * h.rank * sizeof(float));
-    a->tp = pn_alloc((size_t)PN_CHUNK * h.rank_pad * sizeof(float));  /* pad stays zero */
-    a->u  = pn_alloc((size_t)PN_CHUNK * rows_max * sizeof(float));
+    size_t C = pn_chunk_for(m);       /* the most columns a forward hands over */
+    a->t  = pn_alloc(C * h.rank * sizeof(float));
+    a->tp = pn_alloc(C * h.rank_pad * sizeof(float));  /* pad stays zero */
+    a->u  = pn_alloc(C * rows_max * sizeof(float));
     fprintf(stderr, "pinfer: %s: rank %u, alpha %g, %u targets\n",
             path, h.rank, (double)h.alpha, h.n_targets);
     return a;
