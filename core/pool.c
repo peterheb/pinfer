@@ -18,8 +18,14 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
+/* How many polls "long enough" is. The longest wait inside a step is a decode
+ * matmul that runs on fewer readers than the pool has workers: the rest are
+ * idle for all of it, 0.2 to 3 ms on a Pi 4, and one that has parked costs
+ * the next op a futex wake. A poll is 3.9 ns on a Pi 4's A72, so this is
+ * about 4 ms there. At 20000 polls (78 us) LFM2.5-350M at two readers of four
+ * lost 4-6% of its decode token to the wakes (backend/neon/CLIMB.md, R2). */
 #ifndef PN_POOL_SPIN
-#define PN_POOL_SPIN 20000
+#define PN_POOL_SPIN 1000000
 #endif
 
 /* A hint to the core that this is a spin loop, so it can let the other SMT

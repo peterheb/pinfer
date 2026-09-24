@@ -1001,3 +1001,53 @@ x86 `avx2` build reads 415.94.) The direct argument is the stronger one: the
 old form rounded the activation sum `xd * sum(q)` and then an FMA by `-8d`,
 and the new one folds the -8 into the integer sum, which is exact, so H10
 removes two roundings and adds none. **Kept.**
+
+| | | |
+|---|---|---|
+| H12 | **The decode dots fold in int16 too.** At two readers a core has to stream 2 GB/s, 1.1 bytes a cycle: a q6_k super-block (210 B) in ~190 cycles against a dot of ~180 instructions, a q4_0 four-block group (72 B) in ~65 against ~40. Spark's 1.9% where the q4_0 files gained 6-9% in `gemvbench` says q6_k is at that limit. `pn_fold4_s16` serves every decode dot but q8_0's: q6_k's eight runs a half (two products a lane, 8128), q4_0/q4_1's four blocks and q4_k's eight sub-blocks (four, 7620). Per q6_k half, 30 integer ops become 24; per q4_0 group, 31 become 28. Bit-exact. Predict `gemvbench` at two readers: spark 362.9 -> ~350 ms, q4_0 files -0 to -2%; engine decode at two readers the same. It also matters most where nothing here can measure it: the A53, whose decode dots were 1.5-1.9x inside their four-reader budget and would be at or past it at two |
+
+### H12 measured: slower, reverted
+
+Bit-exact as designed (`logits --all` and 48 greedy tokens with the top five
+under each, md5 identical to H10 on lfm2.5-350m and spark-x2.5-1.7b; kcheck
+0 failures). Both builds with the long spin and `PN_GEMV_THREADS=2`, A = H10,
+B = H10 + H12, 19:38-19:53, 47.7 -> 56.4 C, 0x0, decode ms:
+
+| file | A | B | by quad |
+|---|---|---|---|
+| spark-x2.5-1.7b (4 each) | 22709.5 23429.4 24097.6 24141.8 | 24237.9 24864.9 24939.8 25006.9 | **+4.70 / +5.21%** |
+| lfm2.5-1.2b (4 each) | median 11962.8 | 12289.9 | +2.17 / +2.20% |
+| lfm2.5-350m (6 each) | median 3958.4 | 4064.3 | -0.61 / +3.27 / +0.26% |
+
+`gemvbench` at two readers could not see either direction: its passes
+scatter 340-400 ms on Spark and 176-189 on the 1.2B, bimodal, for both
+builds. **Reverted.** Three fewer ops a group and slower on every file: the
+fold's ADDP-ADDP-SADDLP is a serial tail where the SADALPs were independent,
+and at two readers the dot may be latency- rather than issue-bound; that is
+a guess, not measured. The prefill control moved -1.1 / +1.6 / +0.1% with
+no prefill code changed, which is the size of this compiler's layout noise
+on the engine clock.
+
+## C1 and C2: the pool's spin, then two readers
+
+**C1 (`core/pool.c`): `PN_POOL_SPIN` 20000 -> 1000000**, 78 us -> 3.9 ms on
+this A72. Timing only, so the output cannot move, and does not:
+`logits --all` over 70 ids and 48 greedy tokens with the top five printed
+under each, md5 identical before and after on all five files
+(lfm2.5-230m a874e8e3692e / 07d43e3888e8, lfm2.5-350m f33a71fa0ff3 /
+7bdc708b875b, lfm2.5-1.2b f3e3ce204be7 / 80cd5c780ec2, lfm2.5-2.6b
+7b56e12b50ce / f81ee0eaaf33, spark-x2.5-1.7b 348a6955d4f7 / dd315ebb9d6f).
+At the shipping four readers it is worth a little on its own; A = H10
+(`71969e3`), B = H10 with the long spin, 19:56-20:03, 52.5 -> 55.0 C, 0x0:
+
+| | decode A | B | by quad | prefill (control) |
+|---|---|---|---|---|
+| lfm2.5-350m (6 each) | median 4111.4 | 4077.6 | -0.68 / -0.47 / -0.81% | -0.82% |
+| lfm2.5-1.2b (4 each) | median 12852.7 | 12766.1 | -0.16 / -1.32% | +2.08% (+2.09 / +3.40) |
+
+The 1.2B's prefill control moved +2% with no prefill code changed; the
+coordinator's note from the Pi 5 climb (gcc 12 moved LFM2.5 prefill 1.9-2.8%
+by link layout alone) is the likely reading, and the 350m moved the other way.
+What C1 is for is R2's last row: at two readers the parking costs the 350m
+4-6% of a decode token.
+
