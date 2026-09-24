@@ -1444,27 +1444,29 @@ void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
 
 /* A decode matmul reads every weight once and uses it once, so it runs at
  * whatever rate the DRAM will feed it and the answer is a property of the
- * memory system, not of this code. On a Pi 5 two readers already saturate the
- * controller and four lose 8%, so neon-dp halves the pool. A Pi 4 is a
- * different machine entirely — LPDDR4 on a narrower bus behind a slower
- * fabric, with four A72s that each sustain fewer outstanding misses — and a
- * Pi 3 more different still, so the starting point here is all cores, which
- * is the right answer whenever one core cannot saturate the bus on its own.
- *
- * THIS MUST BE MEASURED on the board: run tests/membw, then bench with
- * PN_GEMV_THREADS=1..n, and record the numbers in backend/neon/CLIMB.md
- * before changing the default.
- */
+ * memory system, not of this code. Every board this backend serves is
+ * saturated by two readers and slower with four (tests/membw: Pi 4B 4.27
+ * against 3.97 GB/s, Pi 400 3.65 against 3.40, Pi 3 2.60 against 2.12), so,
+ * as on neon-dp, half the pool reads. On a Pi 4B, with core/pool.c's workers
+ * spinning long enough not to park while they sit a matmul out, two readers
+ * against four take -2.8% (LFM2.5-230M), -4.1% (350M), -6.5% (1.2B) and
+ * -4.4% (2.6B) off a decode token, and leave the all-q6_k Spark-X2.5-1.7B
+ * where it was (backend/neon/CLIMB.md, C2). The Pi 400 and the Pi 3 measured
+ * two and four within 3% of each other, with the old 78 us spin that charged
+ * two readers a futex wake per matmul; they are to be re-asked, the Pi 3
+ * especially, whose A53 decode dots were 1.9-4x inside the four-reader byte
+ * budget and so near their issue limit at two. PN_GEMV_THREADS overrides;
+ * read once, because this is on the path of every matmul of every token. */
 int pn_k_gemv_threads(int n_pool, int q6k_file) {
-    (void)q6k_file;               /* measured on neon-dp only; here the plain policy */
-    static int v = 0;
-    if (!v) {
+    (void)q6k_file;   /* the all-q6_k file is flat either way (C2) */
+    static int env = -1;
+    if (env < 0) {
         const char *e = getenv("PN_GEMV_THREADS");
-        v = e ? atoi(e) : n_pool;
-        if (v < 1) v = 1;
-        if (v > n_pool) v = n_pool;
+        env = e ? atoi(e) : 0;
     }
-    return v;
+    int v = env > 0 ? env : (n_pool > 2 ? n_pool / 2 : n_pool);
+    if (v < 1) v = 1;
+    return v > n_pool ? n_pool : v;
 }
 
 /* The same two operations over a run of cached positions. This backend has no

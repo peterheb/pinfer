@@ -1051,3 +1051,23 @@ by link layout alone) is the likely reading, and the 350m moved the other way.
 What C1 is for is R2's last row: at two readers the parking costs the 350m
 4-6% of a decode token.
 
+**C2 (`pn_k_gemv_threads`): half the pool reads, as on neon-dp.** A = H10
+(four readers, 78 us spin), B = H10 + C1 + `PN_GEMV_THREADS=2`, which is
+C1 + C2; 20:03-20:24, 52.1 -> 55.5 C, 0x0, decode ms:
+
+| file | A | B | by quad | prefill (control) |
+|---|---|---|---|---|
+| lfm2.5-230m (6 each) | median 2902.9 | **2822.2** | **-1.96 / -2.71 / -3.35%** | -0.37% |
+| lfm2.5-350m (6 each) | median 4125.1 | **3957.6** | **-5.29 / -3.11 / -4.09%** | +0.49% |
+| lfm2.5-1.2b (4 each) | median 12865.5 | **12023.5** | **-6.77 / -6.26%** | +0.14% |
+| lfm2.5-2.6b (2 each) | 28487.5 | **27239.4** | **-4.38%** | +0.43% |
+| spark-x2.5-1.7b (4 each) | median 24228.7 | 24229.9 | +0.16 / -0.27% | +0.30% |
+
+Decode tok/s +2.9% (230m), +4.2% (350m), +7.0% (1.2B), +4.6% (2.6B), flat
+on Spark (-0.9% and -2.3% in the two earlier windows, 0.0% here: q6_k's
+dot does not stream faster at two, see H12 and the `gemvbench` rows).
+Four of five files gain and none loses, so the default is `n_pool / 2`
+for every file, as on neon-dp. **This is measured on the Pi 4B only.** The
+Pi 400's and Pi 3's own reader sweeps above predate C1, and the Pi 3's A53
+dots are close enough to their issue limit at two readers that it has to
+be re-asked there before this ships to that board.
