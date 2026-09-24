@@ -532,7 +532,12 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
              * four columns share a page offset), bit-exact. The mechanism is
              * the likely one, not a measured one (backend/neon/CLIMB.md, "the
              * chunk and the stride"). The chunk stays contiguous but for the
-             * line, so P1's fold on the A76 does not come back. */
+             * line, so P1's fold on the A76 does not come back, and a
+             * four-way L1D holds a pair and the weights: prefill -0.02 to
+             * -0.86% on five files of a Pi 5, +0.18 to +0.39% on four of a
+             * Pi 3, inside a relinked control each time, bit-exact
+             * (backend/neon-dp/CLIMB.md, "The activation pad (cols + 64) on
+             * pi5c"). */
             c->xq_stride  = cols + PN_XQ_PAD;
             c->xqb_stride = cols / PN_QK + 1;
             quant_job q = { c, x, cols, deint };

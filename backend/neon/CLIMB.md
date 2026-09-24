@@ -2268,3 +2268,83 @@ and the hashes above identical to `1ab28ea` on all six files.
 | the chunk (K1-K5) | 128 loses +1.1 to +4.6% of a 512-token prefill on four files of six and ties on two; 100 tokens level to -3.4% in passes of both signs; 96 no better | **nothing**: `pn_k_chunk` stays 64 on neon, its comment carries the numbers; the Pi 3 gets what it got, so no A53/A72 split was needed or built |
 | the stride (S1-S3) | cols + 64: MiniCPM5-2B -1.3 to -3.7%, Llama-3.2-1B -1.9 to -2.9%, Spark-X2.5 and LFM2.5 the same sign inside the noise, Qwen3.5 and K2-Horizon flat; bit-exact | **`pn_matmul` packs at cols + 64** (`PN_XQ_PAD`), every backend; neutral on the Pi 5 and the Pi 3 by argument, not measured |
 | the long-row gap | 20-25% slower panels at cols 6144-8192; the pad takes 1.5-2.9% of it | open |
+
+# 2026-09-24 — the activation pad (cols + 64) on the A53 (`pi3`): checking the A72's argument
+
+Board: `pi3`, Pi 3B+, 4 x Cortex-A53 at 1.4 GHz, 905 MB, heatsink case,
+Debian 13, **gcc 14.2**, `performance`, `-c 1024`. The change under test:
+`db76925` (on main `1ab28ea` + the comment-only `5c4829c`), `pn_matmul`
+packing the int8 activation columns at cols + 64 bytes (`PN_XQ_PAD`), which
+the section above measured on the A72 and argued, without measuring, to be
+neutral-or-better here. Files: lfm2.5-350m, granite-4.0-350m, smollm2-135m,
+minicpm5-1b; none has a hidden width that is a multiple of 2048.
+
+## Hypotheses, written before measuring
+
+| | |
+|---|---|
+| W1 | **Prefill neutral on all four files**: the pad's effect sits inside the relinked control's spread. The A53's L1D is 32 KB four-way (8 KB a way, set bits 6-12, bit 12 from the frame): two of the panel's four columns meet at one page offset only when 2 x cols is a multiple of 4096, which no width here is, and even then a set would hold two of them and the weights in four ways |
+| W2 | **The footprint costs nothing measurable**: +64/cols is +6% at 1024 and +11% at SmolLM2-135M's 576, on a 64-column chunk of 36-64 KB against a 512 KB L2. If anything loses it is smollm2-135m, by under 1% |
+| W3 | Decode flat, and `logits`, `logits --all` and greedy text hash the same with and without the pad |
+
+(W1's "none is a multiple of 2048" holds for the hidden widths, 576, 1024,
+1024 and 1536, but not for granite-4.0-350m's w_down, whose cols are its
+intermediate width, 2048. Noted before its window's numbers were read; the
+four-way argument covers it: two columns in a set, and the weights, in four
+ways.)
+
+## Windows
+
+Four builds, each built on the board with gcc 14.2: **A** = `5c4829c`
+(packed at cols, the code on main), **Ar** = A relinked, **B** = `db76925`
+(cols + 64), **Br** = B relinked. The relink is an unused 1120-byte
+function (280 NOPs, marked `used`) appended to `core/cli.c`, the one place
+where the LTO link puts it ahead of the hot code (on the Pi 5's gcc 12,
+`core/util.c` put it after): it moves `mm_worker`, which the panels inline
+into, from 0xfaac to 0xff0c; the pad itself moves it by 0x20.
+
+`win.sh` under `nohup` on the board, one window a file: `performance` set,
+page cache dropped, the file read once, `get_throttled` and temperature at
+both ends, the ARM clock (`vcgencmd measure_clock arm`) sampled every 0.5 s,
+one discarded run, then three palindromic passes (A Ar B Br Br B Ar A) of
+`pinfer bench --no-warm --draft 0 -c 1024`, 512-token prompt,
+`PN_BENCH_TG=16`, each run started below 55 C. Every window read 0x80000 at
+both ends (the soft-limit-has-occurred bit, already set before the first
+build; the live bits 0x4 and 0x8 never), ran 59-61 C, and the ARM clock
+read 1399-1400 MHz at every sample. Medians of six runs an arm, ms;
+brackets are the three per-pass ratios; the last column pools both pad
+builds' twelve runs against both unpadded builds' twelve.
+
+| prefill, 512 tokens | A | Ar vs A (control) | B vs A | Br vs Ar | pooled pad vs none |
+|---|---|---|---|---|---|
+| smollm2-135m (576, 1536) | 7268.9 | +0.51% [+0.07 / +3.17 / +1.59] | +0.27% [+0.06 / +0.50 / -0.03] | +0.20% [+0.51 / -2.25 / -0.24] | **+0.18%** |
+| lfm2.5-350m (1024, 4608) | 11131.8 | +0.80% [+1.36 / +0.69 / +0.74] | +0.54% [+1.55 / -1.26 / +0.48] | -0.28% [+0.03 / -1.46 / -0.18] | **+0.39%** |
+| granite-4.0-350m (1024, 2048) | 15324.7 | -0.43% [-1.57 / -0.57 / +0.59] | -0.05% [-0.45 / +0.32 / -0.54] | +1.03% [+0.51 / +2.76 / -0.52] | **+0.31%** |
+| minicpm5-1b (1536, 4608) | 34076.6 | -0.17% [+0.10 / -0.02 / -0.27] | +0.15% [+0.38 / -0.23 / +0.68] | +0.18% [-0.29 / -0.10 / +1.23] | **+0.20%** |
+
+| decode, 16 tokens (control) | A | Ar vs A | B vs A | Br vs Ar | pooled |
+|---|---|---|---|---|---|
+| smollm2-135m | 1320.0 | +0.11% | -0.24% | -0.38% | -0.25% |
+| lfm2.5-350m | 1819.8 | -0.20% | -0.28% | +0.03% | -0.08% |
+| granite-4.0-350m | 2708.9 | +3.65% | -0.76% | -4.43% | -0.82% |
+| minicpm5-1b | 4694.2 | -2.02% | -2.01% | -0.29% | -0.19% |
+
+Decode is bimodal here as on the A72 (granite-4.0-350m 2680-2690 or
+2920-2950 ms, minicpm5-1b 4570-4600 or 4790-4850, in every build), which is
+all its big medians are.
+
+**W3 holds.** `logits` (top 5), `logits --all` and 32 greedy tokens with
+and without the drafter, `-c 1024`, over a 575-659-token prompt (the first
+1800 bytes of README, nine to eleven 64-column chunks): md5 identical
+across A, Ar, B and Br on all four files.
+
+**W1 holds, W2 about.** No file's pad reads outside the control: B against
+A and Br against Ar run -0.28 to +1.03% on medians, and -2.25 to +2.76% on
+single passes, where the control runs -0.43 to +0.80% and -1.57 to +3.17%.
+All four pooled columns do lean the same way, +0.18 to +0.39%, and that is
+the size W2 gave the footprint; it is not separable from the layout at
+three passes a file, and a real +0.3% would take several times this many to
+show. **Verdict on this board: neutral within the control**, so by the
+brief's rule (neutral-or-better on both boards beyond the control) the pad
+stays in core; the Pi 5's windows are in backend/neon-dp/CLIMB.md, "The
+activation pad (cols + 64) on pi5c".
