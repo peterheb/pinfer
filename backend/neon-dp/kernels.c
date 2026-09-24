@@ -297,6 +297,14 @@ uint32_t pn_k_chunk(uint32_t widest) {
     return widest <= PN_CHUNK_WIDE_MAX ? 128 : 64;
 }
 
+/* 1 ms. On a Pi 5 the idle waits inside a decode step are 0.06-1 ms on the
+ * small files and up to 4 ms on MiMo-9B. Against 1000000 polls (0.83 ms),
+ * 0.08 and 0.25 ms cost Qwen3.5-0.8B and Spark-X2.5-1.7B +1.1% of decode;
+ * 2 and 4 ms are flat on four files and cost the 9B +0.5 and +0.9%, and
+ * 11-26% more CPU time on Llama-3.2-3B and the 9B for nothing
+ * (backend/neon-dp/CLIMB.md, "The pool's spin as a time budget"). */
+double pn_k_spin_ms(void) { return 1.0; }
+
 /* ------------------------------------------------ activation quantiser -- */
 
 /* Chunks up to this wide skip the prefill panel for the verify-chunk kernel

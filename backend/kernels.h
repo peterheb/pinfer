@@ -189,4 +189,10 @@ int pn_k_gemv_threads(int n_pool, uint32_t main_type);
  * and the core under it, so the backend says. */
 uint32_t pn_k_chunk(uint32_t widest);
 
+/* How many milliseconds an idle pool worker spins before it parks. Long
+ * enough to outlast the short waits inside a decode step, whose length is
+ * bytes over this machine's bandwidth; short enough not to spin through the
+ * long ones, which on a Pi 5 costs the readers time and every core power. */
+double pn_k_spin_ms(void);
+
 #endif /* PN_KERNELS_H */

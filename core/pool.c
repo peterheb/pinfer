@@ -5,33 +5,27 @@
  * Parking the workers on a condition variable costs a futex round trip each
  * time, which at this granularity is a real fraction of the step. So workers
  * spin on a generation counter first and only fall back to the condvar once
- * they have waited long enough that the model is probably idle between turns,
- * where burning every core would be worse than one wakeup.
+ * the wait has outlasted the short ones inside a step. Spinning through the
+ * long ones is not free either: on a Pi 5 it slowed the readers it waited
+ * on, and between turns it would burn every core for one wakeup saved.
  *
  * Nothing here is Linux-specific: pthreads, C11 atomics, and one pause
  * instruction that is optional.
  */
 #include "pinfer.h"
+#include "kernels.h"   /* pn_k_spin_ms */
 
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
 #include <stdatomic.h>
 
-/* How many polls "long enough" is. The longest wait inside a step is a decode
- * matmul that runs on fewer readers than the pool has workers: the rest are
- * idle for all of it, 0.2 to 3 ms on a Pi 4, and one that has parked costs
- * the next op a futex wake. A poll is 3.9 ns on a Pi 4's A72 and 3.6 on a
- * Pi 3's A53, so this is about 4 ms on either. At 20000 polls (78 us)
- * LFM2.5-350M at two readers of four lost 4-6% of its decode token to the
- * wakes on the Pi 4B, and on the Pi 3 the long spin is 0.4-6% faster at every
- * reader count. The price is heat, since an idle core spins instead of
- * parking: over 17 minutes of decode a heatsinked Pi 3 ran 6 C warmer at two
- * readers of four, and 1 C warmer than the short spin at four, at the three
- * it reads with (backend/neon/CLIMB.md, R2 and the A53 verification). */
-#ifndef PN_POOL_SPIN
-#define PN_POOL_SPIN 1000000
-#endif
+/* How long a worker spins before it parks is a time, and the backend says
+ * how long (pn_k_spin_ms): a spin counted in polls is a different wait on
+ * every core, 0.83 ns a poll on a Pi 5's A76, 3.9 ns on a Pi 4's A72 and 3.6
+ * on a Pi 3's A53. The clock is read once every PN_POOL_POLLS polls, because
+ * a read through the vDSO costs 39 ns on a Pi 5, about fifty polls. */
+#define PN_POOL_POLLS 64
 
 /* A hint to the core that this is a spin loop, so it can let the other SMT
  * thread run and drop out of the loop more cheaply. Absent on targets that
@@ -56,20 +50,33 @@ typedef struct {
     int             nact;       /* workers this job actually wants */
     _Atomic int     gen, done;
     int             quit;
+    double          spin_ms;    /* pn_k_spin_ms(), read once at start */
 } pn_pool;
 
 static pn_pool g_pool;
+
+/* One spin: true until the pool's spin_ms have passed. The clock starts at the
+ * first read rather than before the first poll, so a wait that ends within
+ * PN_POOL_POLLS polls, as most barriers do, never reads it at all. */
+typedef struct { unsigned polls; double start; } pn_spin;
+
+static inline int spin_on(pn_spin *s) {
+    cpu_relax();
+    if (++s->polls % PN_POOL_POLLS) return 1;
+    double t = pn_time_ms();
+    if (s->polls == PN_POOL_POLLS) s->start = t;
+    return t - s->start < g_pool.spin_ms;
+}
 
 static void *pool_worker(void *arg) {
     long id = (long)arg;
     int seen = 0;
     for (;;) {
         int g;
-        for (int i = 0; i < PN_POOL_SPIN; i++) {
-            g = atomic_load_explicit(&g_pool.gen, memory_order_acquire);
-            if (g != seen) goto have_work;
-            cpu_relax();
-        }
+        pn_spin sp = {0};
+        while ((g = atomic_load_explicit(&g_pool.gen, memory_order_acquire)) == seen
+               && spin_on(&sp)) {}
+        if (g != seen) goto have_work;
         pthread_mutex_lock(&g_pool.mu);
         while ((g = atomic_load_explicit(&g_pool.gen, memory_order_acquire)) == seen
                && !g_pool.quit)
@@ -93,6 +100,7 @@ void pn_pool_start(int n) {
     if (g_pool.n) return;
     if (n < 1) n = 1;
     g_pool.n = n;
+    g_pool.spin_ms = pn_k_spin_ms();
     pthread_mutex_init(&g_pool.mu, NULL);
     pthread_cond_init(&g_pool.cv_work, NULL);
     pthread_cond_init(&g_pool.cv_done, NULL);
@@ -123,10 +131,10 @@ void pn_pool_run_n(pn_job_fn fn, void *ud, int nact) {
 
     fn(ud, 0, nact);   /* the calling thread is worker 0 */
 
-    for (int i = 0; i < PN_POOL_SPIN; i++) {
-        if (atomic_load_explicit(&g_pool.done, memory_order_acquire) >= n - 1) return;
-        cpu_relax();
-    }
+    pn_spin sp = {0};
+    while (atomic_load_explicit(&g_pool.done, memory_order_acquire) < n - 1
+           && spin_on(&sp)) {}
+    if (atomic_load_explicit(&g_pool.done, memory_order_acquire) >= n - 1) return;
     pthread_mutex_lock(&g_pool.mu);
     while (atomic_load_explicit(&g_pool.done, memory_order_acquire) < n - 1)
         pthread_cond_wait(&g_pool.cv_done, &g_pool.mu);

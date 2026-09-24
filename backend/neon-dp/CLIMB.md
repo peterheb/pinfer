@@ -7903,3 +7903,230 @@ hurt a waiting server; it is worth taking. Its unit is polls, and a poll is
 where they buy an A72 3.9 ms: if the rule is "outlast a decode matmul", it
 wants stating in time, and on a Pi 5 that would be about 3-5 ms for the 9B.
 That was not measured here.
+
+# The pool's spin as a time budget, on pi5-8gb — 2026-09-24
+
+Board: **pi5-8gb** (192.168.86.91; hostname prints `pi5-4gb`), `performance`,
+**gcc 12.2.0**. Base: main `746baf2` with `6c9247c` cherry-picked (the
+1000000-poll spin, measured above at 0.83 ms here and 3.9 ms on a Pi 4's
+A72; its Pi 4B log lives on its own branch). The question the section
+above left open: a spin counted in polls is a different wait on every core,
+so if the rule is "outlast one decode matmul" it should be a time.
+
+The change: `core/pool.c` spins until `PN_POOL_SPIN_MS` have passed,
+reading `pn_time_ms()` (`clock_gettime(CLOCK_MONOTONIC)`, the vDSO) once
+every 64 polls, and starting the clock at the first read, so a barrier that
+ends within 64 polls never reads it. No intrinsic and nothing ARM-specific:
+the same code on avx2 and ref.
+
+Builds: `p1m` (the 1000000-poll base), `p1mr` (the same code relinked by an
+unused 1540-byte function in core/util.c, the layout control), `tenv` (the
+time budget read from an environment variable at pool start, measurement
+only, so that every budget is one binary and one layout), `thist` (`tenv`
+plus a histogram of every worker's wait, for the pointer), and the
+committed form with the budget compiled in.
+
+## Hypotheses, written before measuring
+
+| | |
+|---|---|
+| S1 | **0.83 ms is the 1000000-poll build** within the control's spread on every file: the same wait, counted differently. The clock read every 64 polls costs a few tens of ns a read and nothing a barrier can see |
+| S2 | **Short budgets lose where dispatches are many:** 0.08 ms against `p1m`, decode +1 to +3% on Qwen3.5-0.8B and +0.5 to +1.5% on Spark-X2.5-1.7B (back most of the way to the 17 us spin's numbers above, since a two-reader matmul on these files is 0.1-3 ms), 0.25 ms about half of that; Llama-3.2-1B flat at every budget, Llama-3.2-3B within 1% |
+| S3 | **Long budgets are flat on the small files and help the 9B:** at 2 and 4 ms the small files' decode sits within the control of 0.83 ms (their idle waits already end inside 0.83 ms); on Qwen3.5-9B-MiMo the workers stop parking inside the long matmuls, so 2-4 ms gains the 0.2-0.7% that 0.83 ms cost against 20000 polls, i.e. **-0.2 to -0.7% against `p1m`** |
+| S4 | **Prefill is flat** at every budget (<0.6%): its matmuls run on all four readers, so its waits are barriers, microseconds long |
+| S5 | **Idle:** a waiting `serve` burns about three workers x the budget once after an answer (6-12 ms of CPU at 2-4 ms), then every thread is asleep and the next 10 s cost what they did at 1000000 polls (~50 us) |
+| S6 | **A request every ~5 ms** cannot keep the pool spinning longer than the budget after each one: every wait is bounded by the budget, so the pool parks in any gap longer than it, and a client that polls a route that runs no model (`/health`) costs no spin at all |
+
+## The pointer: how long an idle worker waits, per file
+
+`thist` records, for every wait of every worker, how long it lasted and
+whether it parked, in power-of-two buckets of microseconds; one run per
+file and budget, 8 prompt tokens and 64 decoded at `-c 2048`, 01:46-01:53,
+0x0, 44-58 C. With the budget at 1000 ms nothing parks, so that run is the
+true distribution. The waits that matter are the long ones, and they come in
+three kinds: a barrier (under 64 us, most of them), a layer matmul that runs
+on two readers of four (the other two workers wait all through it), and the
+lm_head, also on two readers, 2 waits a token:
+
+| file | layer matmul waits, per token | how long | lm_head waits |
+|---|---|---|---|
+| qwen3.5-0.8b | ~320 | 0.13-0.5 ms, a handful to 1 ms | 8-16 ms |
+| llama-3.2-1b | ~160 | 0.13-0.5 ms (~100), **0.5-2 ms (~96)** | 8-32 ms |
+| spark-x2.5-1.7b | ~290 | 0.06-1 ms | 8-32 ms |
+| llama-3.2-3b | ~390 | 0.13-0.5 ms (~220), **1-2 ms (~168)** | 16-32 ms |
+| qwen3.5-9b-mimo26 | ~470 | up to 2 ms (~280), **2-4 ms (~192)** | 32-128 ms |
+
+Parks a decode token, by budget (the lm_head's two left out, since they
+park at every budget below 8 ms):
+
+| file | 0.08 ms | 0.25 ms | 0.83 ms (= 1000000 polls) | 2 ms | 4 ms |
+|---|---|---|---|---|---|
+| qwen3.5-0.8b | 325 | 80 | 0 | 0 | 0 |
+| llama-3.2-1b | 161 | 96 | **32** | 0 | 0 |
+| spark-x2.5-1.7b | 288 | 230 | **69** | 0 | 0 |
+| llama-3.2-3b | 392 | 281 | **168** | 0 | 0.5 |
+| qwen3.5-9b-mimo26 | 472 | 453 | **293** | **192** | 0 |
+
+So 1000000 polls stop the parking on Qwen3.5-0.8B only, which is the file
+where they measured the largest gain; 2 ms stops it on every file but the
+9B, and 4 ms on all five. A layer matmul's wait is its bytes over two
+readers' bandwidth, so the budget that covers a file grows with its widest
+matrix. On the same runs a poll is **0.833 ns** and a `clock_gettime` read
+**39 ns** (timed over a million of each), so the clock every 64 polls adds
+45% to the loop's period and nothing to how fast a worker sees its job.
+
+A revised prediction from this, before the sweep's numbers: a park costs
+the next dispatch a futex wake, a few us. At 4 us a park (the 0.08 ms run on
+Qwen3.5-0.8B lost 80 ms over 20778 parks, one run), 0.83 -> 2 ms is worth
+about 0.4% on Llama-3.2-3B, 0.2% on Spark and Llama-3.2-1B, and 2 -> 4 ms
+0.2% on the 9B: **small, near the controls' spread**. The lm_head waits (8
+to 128 ms) are the reason not to go past about 4 ms: a spin through them saves
+2 wakes a token and keeps two cores busy for a third of every Qwen3.5-0.8B
+token.
+
+## The sweep: five budgets against 1000000 polls
+
+`pinfer bench -c 2048 --no-warm --draft 0`, 128 prompt tokens and 128
+decoded, seven arms in ABCDEFG GFEDCBA quads, three quads a file, the page
+cache dropped and the file read once per window, 0x0 and 2400 MHz at both
+ends of every window, 50-64 C, membw 13.84-13.85 / 13.19-13.51 /
+12.84-12.96 / 12.43-12.50. 01:53-03:17. Medians of six; the bracket is the
+range of the three per-quad paired ratios against `p1m`. The budgets are
+all `tenv` (one binary) and `p1mr` is `p1m` relinked.
+
+Decode ms:
+
+| file | `p1m` (1000000 polls) | `p1mr` (control) | 0.08 ms | 0.25 ms | 0.83 ms | 2 ms | 4 ms |
+|---|---|---|---|---|---|---|---|
+| qwen3.5-0.8b | 6931.8 | +0.40% [-0.2..+0.7] | **+1.15%** [+0.9..+2.0] | **+1.14%** [+0.0..+1.9] | -0.70% [-0.8..-0.1] | +0.32% | +0.07% |
+| llama-3.2-1b | 8330.8 | +0.53% [+0.3..+0.5] | -0.41% | -0.13% | +0.08% | +0.31% | +0.11% |
+| spark-x2.5-1.7b | 13644.9 | +0.48% [+0.1..+0.7] | **+1.15%** [+0.9..+1.4] | **+1.10%** [+0.9..+1.3] | +0.06% | -0.21% | +0.06% |
+| llama-3.2-3b | 20873.4 | -0.46% [-0.5..+0.4] | -0.36% | -0.72% [-0.6..-0.1] | -0.05% | -0.27% | -0.45% |
+| qwen3.5-9b-mimo26 | 52514.8 | -0.30% [-0.3..+0.5] | -0.22% | -0.27% | -0.25% | **+0.48%** [+0.3..+0.6] | **+0.92%** [+0.6..+1.3] |
+
+Prefill moved by less than 0.5% in every cell (the largest, +0.49% at
+0.08 ms on the 9B, inside its own quads' -0.7..+1.2).
+
+S1 holds: 0.83 ms is the 1000000-poll build within the control on every
+file. S2 holds for Qwen3.5-0.8B and Spark-X2.5-1.7B (+1.1% at 0.08 and
+0.25 ms, the files with 230-325 parks a token there) and for the two
+Llamas, which do not move at any budget. **S3 is wrong where it mattered:**
+the 9B, whose 2-4 ms waits stop parking at 4 ms, is not faster there but
+**slower, +0.9%**, and +0.5% at 2 ms, where half of them still park. So
+spinning through a long wait costs the two readers it waits on more than
+the wake it saves. That is the same sign as the section above (the 9B +0.2
+to +0.6% at 1000000 polls against 20000), now beyond the control in both
+windows. Why a core that polls an L1-resident line slows the other two is
+not measured here. And the Llamas lose nothing to 168 parks a token at
+0.83 ms (Llama-3.2-3B), so a park after a millisecond-long wait costs
+nothing measurable; what a park costs is its latency on the short waits.
+
+CPU time of one run (user + sys, `/usr/bin/time`, 128 + 128, one run per
+cell, 03:20-03:27; `p1m`'s wall time includes a cold read of the file, so
+compare its CPU seconds only):
+
+| file | `p1m` | 0.83 ms | 2 ms | 4 ms | 8 ms | never park |
+|---|---|---|---|---|---|---|
+| qwen3.5-0.8b | 26.99 s | 26.88 | 27.08 | 27.38 | 28.80 | 30.78 |
+| llama-3.2-3b | 83.29 s | 81.29 | 90.18 (+11%) | 91.18 | 91.72 | 96.02 |
+| qwen3.5-9b-mimo26 | 179.55 s | 178.88 | 213.83 (+20%) | 225.28 (+26%) | | |
+
+A longer budget buys no decode here and costs 11-26% more core time on
+the larger files: heat on a board that throttles (syl-demo does) and power
+on a battery.
+
+## Idle, a burst, and a client that polls
+
+`pinfer serve` on LFM2.5-350M, CPU from `schedstat` for the whole process
+and for the three workers alone, 03:17-03:21:
+
+| arm | 10 s before a request | the 1 s after an answer | the 10 s after | threads | 40 requests 5 ms apart: worker parks | /health every 5 ms for 10 s |
+|---|---|---|---|---|---|---|
+| `p1m` | 44 us, workers 0 | 14 us, 0 | 60 us, 0 | main in poll, 3 workers in futex_wait | 922 | ~700 polls, workers 0 us, 0 wakes |
+| 0.83 ms | 55 us, 0 | 12 us, 0 | 70 us, 0 | the same | 921 | 0 us, 0 wakes |
+| 2 ms | 56 us, 0 | 2777 us, 0 | 63 us, 0 | the same | 921 | 0 us, 0 wakes |
+| 4 ms | 75 us, 0 | 4535 us, 4520 | 68 us, 0 | the same | 923 | 0 us, 0 wakes |
+| 8 ms | 57 us, 0 | 7777 us, 5316 | 73 us, 0 | the same | **121** | 0 us, 0 wakes |
+
+(The second after an answer starts when `curl` returns, so part of each
+spin is before it; it is bounded by three workers x the budget either way.)
+S5 and S6 hold: every worker is asleep on its futex within a budget of the
+last op, and a route that runs no model never wakes the pool. A client that
+sends a request 5 ms after each answer (40 of them, about 9 s, so about 225
+ms a request with `curl`'s own start-up in the gap) costs the same 23 worker
+parks a request at every budget up to 4 ms, and 3 at 8 ms, where the waits
+inside a request stop parking; the three a request that remain are the three
+workers parking in the gap. The workers' CPU through the burst grows with
+the budget (21.2 s at 1000000 polls, 21.0 at 0.83 ms, 22.3 at 2, 24.0 at 4,
+26.0 at 8), and a second after the last request they are asleep at every
+budget. A client faster than the budget would keep them spinning for as
+long as it keeps sending, which is to say while the pool has work; it
+cannot outlast its last request by more than one budget.
+
+## Chosen: the backend says, 1 ms here; the committed build on main `fdb2431`
+
+On this board the curve has one edge that is measured and one side that
+costs: under 0.83 ms Qwen3.5-0.8B and Spark-X2.5-1.7B lose 1.1%, and from
+2 ms up the 9B loses 0.5-0.9% and the larger files burn 11-26% more core
+time; between them nothing moves. **1 ms** is the round number in that
+flat: long enough for every short wait the pointer found on the four small
+files (the longest a handful at 0.5-1 ms), short enough to park inside the
+9B's 2-4 ms waits and every lm_head.
+
+**Is one time right for the A72 and the A53 too? No.** The waits a spin
+has to outlast are a matmul's bytes over two or three readers' bandwidth,
+so they scale with the board's memory, not with a clock. The three
+measurements in hand: the A76 here, best from 0.83 to 1 ms and worse at 4
+ms (the 9B); the A72 (Pi 4B, backend/neon/CLIMB.md R2 and C1), 3.9 ms
+against 78 us, LFM2.5-350M -4 to -6% at two readers; the A53 (Pi 3, "The
+spin's heat" there), 3.6 ms against 72 us, -0.4 to -6.2% at every reader
+count, for 1 C of peak at its three readers. A Pi 4's bandwidth is under a
+third of a Pi 5's, so its 0.2-3 ms waits would park under a 1 ms budget,
+and 4 ms here costs the 9B 0.9% and the larger files a fifth more core
+time. No one number keeps all three winners, so the budget is the
+backend's, as the reader count is: **`pn_k_spin_ms()`**, read once at pool
+start. neon-dp says 1 ms (measured here); neon says **4 ms**, the time both
+of its cores measured best (3.9 and 3.6 ms), so the Pi 3, Pi 4 and Zero
+2 W keep exactly the wait they shipped with; avx2 and ref say 1 ms,
+unmeasured, a desktop's DRAM making its waits shorter than a Pi 5's. Open
+for the neon boards: nothing between 72-78 us and 3.6-3.9 ms has been
+measured there, and on the Pi 3, where heat is in the balance under a 60 C
+soft limit, 1-2 ms may keep the speed for less spin. That is a sweep of
+`pn_k_spin_ms` on the A53 and the A72, not this board's.
+
+The committed build `c1` (main `fdb2431` + this change) against main
+itself (`m1m`, 1000000 polls) and both relinked, `m1m c1 m1mr c1r` in
+ABCD DCBA, three quads (two on the 9B), 128 + 128 at `-c 2048`,
+04:23-05:03, 0x0 and 2400 MHz at both ends of every window, 51-64 C,
+membw 13.83-13.86 / 13.16-13.62 / 12.88-12.95 / 12.43-12.56. Decode ms,
+median of six (four), paired per-quad range against `m1m`:
+
+| file | `m1m` | `c1` (1 ms) | `m1mr` (control) | `c1r` |
+|---|---|---|---|---|
+| qwen3.5-0.8b | 6894.1 | -0.10% [-0.4..+0.4] | +0.12% [-0.4..+0.9] | +0.25% |
+| spark-x2.5-1.7b | 13688.8 | -0.33% [-0.2..-0.1] | -0.27% [-0.6..+0.2] | -0.27% |
+| llama-3.2-1b | 8369.6 | -0.47% [-0.8..-0.5] | -0.31% [-0.4..-0.1] | -0.47% |
+| llama-3.2-3b | 20728.4 | -0.01% [-0.1..+0.3] | -0.17% [-0.7..+0.1] | +0.05% |
+| qwen3.5-9b-mimo26 | 52381.6 | +0.26% [+0.2..+0.2] | -0.08% [-0.5..+0.2] | +0.13% |
+
+Prefill within 0.5% in every cell but `c1r` on the 9B (+0.9%, its own
+link; `c1` +0.2%). As it should be, 1 ms on this board is the 1000000-poll
+build within the control on every file: the change here is the unit, and
+what it buys is that a Pi 5 and a Pi 4 each get the wait their own
+measurement picked, whatever a poll costs. (A first confirmation window on
+`746baf2`, Qwen3.5-0.8B only, read `c1` +1.00% [+0.0..+1.2] and its relink
+`c1r` +0.19%: one link's layout, and it did not repeat on `fdb2431`.)
+
+Idle, `c1` beside `m1m`, 05:03-05:05: 75 / 45 us in the 10 s before a
+request, 11 / 14 us in the second after an answer, 61 / 43 us in the 10 s
+after, main thread in `poll` and all three workers in `futex_wait`; 40
+requests 5 ms apart, 923 / 928 worker parks and nothing a second later;
+/health every 5 ms for 10 s, 0 us of worker CPU and 0 wakes on both.
+
+Output: timing only. The `hashes.sh` set (logits `--ids` at 90, 200, 300
+and 1100 tokens, greedy and sampled generation with and without the
+drafter, `ppl --dump-nll`) is identical, `c1` against `m1m`, and the
+`neon` build of this change against main's `neon` build (both built on this
+board), on qwen3.5-0.8b and llama-3.2-1b. `tests/kcheck` 0 failures and
+`make check-c check-snap check-json` clean on the board; `make check` clean
+on x86 (avx2) with `ref` built.
