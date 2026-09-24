@@ -2348,3 +2348,87 @@ show. **Verdict on this board: neutral within the control**, so by the
 brief's rule (neutral-or-better on both boards beyond the control) the pad
 stays in core; the Pi 5's windows are in backend/neon-dp/CLIMB.md, "The
 activation pad (cols + 64) on pi5c".
+
+# 2026-09-24 — the README's older-board rows re-benched on `1e6ffaf`: Pi 400, Pi 4B, Pi 3
+
+Not a climb: no code changed. README's Pi 400 and Pi 3 rows were
+2026-09-18's and predate H8-H10, C1, C2, the A53 reader gate, the spin as a
+time and the activation pad (every section above from "the Pi 4B branch"
+on). One pass on main `1e6ffaf`, each board building in `~/rebench` with
+its own gcc: **`pi4`** (Pi 400, gcc 14.2), **`pi4b`** (Pi 4B, gcc 12.2,
+new to the README), **`pi3`** (Pi 3B+, gcc 14.2, `-c 1024`,
+`temp_soft_limit=70`, heatsink case). `tests/kcheck` 0 failures on each;
+every file md5-identical to the desktop's.
+
+`rb.sh` under `nohup`, one window a file: `performance`, the page cache
+dropped, the file read once, `tests/resident` (100% on every file, both
+ends), `get_throttled` and temperature at both ends, the ARM clock every
+0.5 s, one discarded run, five `pinfer bench --no-warm --draft 0` (512 /
+64), medians, peak RSS from `getrusage`. On the Pi 3 each run waited for
+55 C. Clocks: 1800 MHz at every sample on both A72s, 1399-1400 on the
+A53. `get_throttled` 0x0 throughout on the A72s; 0x80000 on the Pi 3 at
+both ends of every window (the sticky soft-limit bit, set before this
+pass; the live bits never). Temperatures 38-58 C (A72s), 45-61 C (Pi 3).
+Readers as `pn_k_gemv_threads` reports: 2 of 4 on the A72s, 3 of 4 on the
+A53 except 2 on the two q8_0 files.
+
+`tests/membw` over `minicpm5-1b.pnf`, 1-4 readers: Pi 400 4.17 / 4.11 /
+3.99 / 3.98, Pi 4B 4.22 / 4.20 / 4.06 / 3.99, Pi 3 2.37 / 2.60 / 2.42 /
+2.24 GB/s.
+
+Pi 400 against its 2026-09-18 rows (prefill tok/s, decode tok/s, RSS MB);
+RSS is one run at `-c 4096`, the speeds at the default `-c 8192`
+(SmolLM2-360M: 9.0 and 9.1 tok/s, 555 and 721 MB at the two, so the
+context moves RSS and not speed; 555 MB is the old row's figure exactly):
+
+| file | 09-18 | prefill | decode | RSS | pp | tg |
+|---|---|---|---|---|---|---|
+| lfm2.5-230m | 115.8 / 18.4, 233 | **158.0** (156.7-158.5) | **23.36** (21.80-23.57) | 221 | +36% | +27% |
+| lfm2.5-350m | 70.0 / 12.9, 302 | **92.8** (92.6-93.3) | **15.65** (15.54-16.77) | 292 | +33% | +21% |
+| smollm2-135m | 144.7 / 18.0, 253 | **165.3** (154.5-166.6) | **22.14** (21.89-22.34) | 245 | +14% | +23% |
+| smollm2-360m | 56.4 / 6.7, 555 | **62.9** (62.7-63.5) | **8.97** (8.95-8.97) | 555 | +12% | +34% |
+| granite-4.0-350m | 38.9 / 10.1, 430 | **78.3** (78.0-78.8) | **12.44** (11.69-12.52) | 413 | +101% | +23% |
+| minicpm5-1b | 26.8 / 5.3, 704 | **32.6** (32.6-33.0) | **6.44** (6.03-6.48) | 677 | +22% | +21% |
+| qwen3.5-0.8b | 19.6 / 4.5, 773 | **40.2** (39.3-40.4) | **5.29** (5.16-5.59) | 703 | +105% | +17% |
+
+Pi 4B (no earlier README rows; last two columns against the Pi 400 above):
+
+| file | prefill | decode | RSS | pp vs Pi 400 | tg vs Pi 400 |
+|---|---|---|---|---|---|
+| lfm2.5-230m | **160.3** (158.1-160.9) | **22.62** (22.46-23.15) | 221 | +1.5% | -3.1% |
+| lfm2.5-350m | **94.1** (93.6-94.8) | **15.99** (15.35-16.40) | 292 | +1.4% | +2.2% |
+| smollm2-135m | **153.8** (153.0-154.4) | **21.94** (21.65-22.42) | 245 | -7.0% | -0.9% |
+| smollm2-360m | **59.1** (58.9-59.5) | **8.92** (8.90-8.95) | 555 | -6.1% | -0.5% |
+| granite-4.0-350m | **78.3** (77.3-79.1) | **11.96** (11.91-12.68) | 413 | 0.0% | -3.9% |
+| minicpm5-1b | **33.7** (33.1-33.9) | **6.25** (6.22-6.65) | 677 | +3.4% | -3.0% |
+| qwen3.5-0.8b | **40.7** (40.0-40.9) | **5.54** (5.48-5.80) | 703 | +1.2% | +4.7% |
+
+The q8_0 prefill is 6-7% lower on the Pi 4B (gcc 12) on both q8_0 files, the
+largest and only consistent difference between the two; one window a file
+on two boards does not separate the compiler from the board, and it is the
+opposite sign to gcc 14's two extra q8_0 spills on the A53 (left-open item
+1 above). The decode differences go both ways by up to 4.7%, and
+several A72 decode windows have one run 5-8% off the others (the bimodal
+decode noted in the A72 sections above), so they are not read as a
+compiler effect from one window each.
+
+Pi 3, `-c 1024`, against its 2026-09-18 rows:
+
+| file | 09-18 | prefill | decode | RSS | pp | tg |
+|---|---|---|---|---|---|---|
+| lfm2.5-230m | 56.0 / 11.6, 195 | **77.2** (73.5-77.3) | **12.13** (11.28-12.21) | 182 | +38% | +5% |
+| lfm2.5-350m | 33.0 / 8.5, 265 | **46.5** (46.3-46.6) | **8.83** (8.79-8.85) | 253 | +41% | +4% |
+| smollm2-135m | 66.5 / 10.8, 184 | **69.9** (69.7-70.1) | **11.88** (11.83-11.91) | 174 | +5% | +10% |
+| smollm2-360m | 27.0 / 4.4, 433 | **28.2** (28.1-28.2) | **4.89** (4.88-4.91) | 430 | +4% | +11% |
+| granite-4.0-350m | 20.5 / 5.7, 345 | **33.7** (33.0-33.9) | **5.95** (5.91-5.96) | 325 | +65% | +4% |
+| minicpm5-1b | 12.8 / 3.3, 630 | **15.2** (15.2-15.3) | **3.47** (3.42-3.48) | 601 | +19% | +5% |
+| qwen3.5-0.8b | 10.4 / 2.8, 735 | **17.2** (17.2-17.2) | **2.94** (2.94-2.95) | 664 | +65% | +5% |
+
+Nothing on any of the three boards read slower than its old row. The Pi 3
+rows sit where the A53 verification's A B B A medians put them (LFM2.5-230M
+75.7 / 12.18 there, 77.2 / 12.13 here; SmolLM2-135M 68.5 / 11.80 and
+69.9 / 11.88), so its left-open item 2 (the README's Pi 3 rows) is closed.
+The B/F fit README quotes (Pi 400 B = 3.32 GB/s, F = 3.5 ms; Pi 3 2.10,
+10.7) is the 2026-09-18 one at four readers and was not redone: a plain
+least-squares line through these seven Pi 400 rows comes out with F < 0,
+because they mix three formats and the readers changed.

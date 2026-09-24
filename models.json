@@ -7,8 +7,8 @@
     "source.kind": "official GGUF = the vendor's own quantized file; third-party GGUF = someone else's repack; bf16 checkpoint = safetensors, quantized by our converter.",
     "build.weight_type": "The .pnf header's type. q4_1 files may still hold q8_0 tensors; bytes_by_type is the honest breakdown.",
     "build.imatrix": "For a K-quant build from bf16, the importance-matrix file (pinfer-tools imatrix) the encoder used; null = scale search only, or not a K build.",
-    "pi5": "syl-demo, 4 GB Pi 5, 5 A supply, performance governor, lightdm stopped. `measured` says which batch: 2026-09-15 rows are README's table, taken BEFORE the row-hole fix (+5.5% decode on rows wider than ~1900 B) and stale low; 2026-09-16 rows are medians of three alternating pairs on the current build. null = does not fit 4 GB.",
-    "pi5_8gb": "the 8 GB Pi 5 at 192.168.86.91, metal case, EEPROM 2025-05-08, performance governor, -c 2048. Present only on the files that do not fit 4 GB.",
+    "pi5": "pi5c, 4 GB Pi 5, NVMe, metal case, gcc 12.2, performance governor. `measured` names the batch: 2026-09-24 is README's table, one pass on tree 1e6ffaf (page cache dropped, the file read once, one discarded run then five `pinfer bench --no-warm --draft 0`, medians), at `context` (8192 is the engine's default). \"on pi5-8gb\" means the row was taken on the 8 GB board in the same pass. The embedding and reranker rows are 2026-09-19 and were not re-run. null = does not fit 4 GB.",
+    "pi5_8gb": "the 8 GB Pi 5 at 192.168.86.91, metal case, EEPROM 2025-05-08, gcc 12.2, performance governor, -c 2048, same protocol and pass as `pi5`. Present only on the files that do not fit 4 GB.",
     "quality.reference_max_logit_diff": "Max absolute logit difference, engine vs the float64 numpy reference on the same .pnf. null = not run for this model.",
     "quality.ppl_vs_f32_pct": "Perplexity cost of this quantization against an f32 build of the same weights. null = never measured for this model."
   },
@@ -65,10 +65,10 @@
       },
       "pi5": {
         "read_mb_per_token": 1068.7,
-        "prefill_tok_s": 76.9,
-        "decode_tok_s": 11.0,
-        "context": 4096,
-        "measured": "2026-09-17"
+        "prefill_tok_s": 80.9,
+        "decode_tok_s": 11.1,
+        "context": 8192,
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -128,10 +128,10 @@
       },
       "pi5": {
         "read_mb_per_token": 289.2,
-        "prefill_tok_s": 352.9,
-        "decode_tok_s": 39.9,
-        "context": 4096,
-        "measured": "2026-09-17"
+        "prefill_tok_s": 365.8,
+        "decode_tok_s": 41.1,
+        "context": 8192,
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -192,10 +192,10 @@
       },
       "pi5": {
         "read_mb_per_token": 2210.8,
-        "prefill_tok_s": 36.3,
-        "decode_tok_s": 5.7,
+        "prefill_tok_s": 39.0,
+        "decode_tok_s": 5.6,
         "context": 2048,
-        "measured": "2026-09-17 on pi5-8gb"
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -257,11 +257,11 @@
       "pi5": null,
       "pi5_8gb": {
         "read_mb_per_token": 5405.1,
-        "prefill_tok_s": 15.3,
+        "prefill_tok_s": 15.8,
         "decode_tok_s": 2.4,
         "context": 2048,
-        "peak_rss_kb": 5688624,
-        "measured": "2026-09-23"
+        "peak_rss_kb": 5650560,
+        "measured": "2026-09-24"
       },
       "quality": {
         "reference_max_logit_diff": null,
@@ -379,10 +379,10 @@
       },
       "pi5": {
         "read_mb_per_token": 2918.1,
-        "prefill_tok_s": 30.5,
-        "decode_tok_s": 4.4,
+        "prefill_tok_s": 32.3,
+        "decode_tok_s": 4.3,
         "context": 2048,
-        "measured": "2026-09-17 on pi5-8gb"
+        "measured": "2026-09-24 on pi5-8gb"
       },
       "pi5_8gb": null,
       "quality": {
@@ -442,10 +442,10 @@
       },
       "pi5": {
         "read_mb_per_token": 723.4,
-        "prefill_tok_s": 114.9,
-        "decode_tok_s": 17.1,
-        "context": 4096,
-        "measured": "2026-09-17"
+        "prefill_tok_s": 132.8,
+        "decode_tok_s": 17.2,
+        "context": 8192,
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -505,10 +505,10 @@
       },
       "pi5": {
         "read_mb_per_token": 1642.7,
-        "prefill_tok_s": 50.8,
-        "decode_tok_s": 7.6,
-        "context": 4096,
-        "measured": "2026-09-17"
+        "prefill_tok_s": 55.9,
+        "decode_tok_s": 7.7,
+        "context": 8192,
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -568,10 +568,10 @@
       },
       "pi5": {
         "read_mb_per_token": 161.7,
-        "prefill_tok_s": 648.6,
-        "decode_tok_s": 73.9,
-        "context": 4096,
-        "measured": "2026-09-17"
+        "prefill_tok_s": 782.6,
+        "decode_tok_s": 76.0,
+        "context": 8192,
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -631,10 +631,10 @@
       },
       "pi5": {
         "read_mb_per_token": 231.9,
-        "prefill_tok_s": 389.3,
-        "decode_tok_s": 51.4,
-        "context": 4096,
-        "measured": "2026-09-17"
+        "prefill_tok_s": 454.1,
+        "decode_tok_s": 52.1,
+        "context": 8192,
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -695,10 +695,10 @@
       },
       "pi5": {
         "read_mb_per_token": 836.6,
-        "prefill_tok_s": 113.4,
-        "decode_tok_s": 14.4,
-        "context": 4096,
-        "measured": "2026-09-17"
+        "prefill_tok_s": 127.6,
+        "decode_tok_s": 14.9,
+        "context": 8192,
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -759,10 +759,10 @@
       },
       "pi5": {
         "read_mb_per_token": 2113.7,
-        "prefill_tok_s": 40.9,
+        "prefill_tok_s": 44.7,
         "decode_tok_s": 6.0,
         "context": 2048,
-        "measured": "2026-09-17 on pi5-8gb"
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -823,10 +823,10 @@
       },
       "pi5": {
         "read_mb_per_token": 570.1,
-        "prefill_tok_s": 157.7,
-        "decode_tok_s": 19.9,
-        "context": 4096,
-        "measured": "2026-09-16"
+        "prefill_tok_s": 173.4,
+        "decode_tok_s": 21.6,
+        "context": 8192,
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -887,10 +887,10 @@
       },
       "pi5": {
         "read_mb_per_token": 1405.8,
-        "prefill_tok_s": 57.3,
-        "decode_tok_s": 8.2,
-        "context": 2048,
-        "measured": "2026-09-16"
+        "prefill_tok_s": 62.2,
+        "decode_tok_s": 8.7,
+        "context": 8192,
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -1080,10 +1080,10 @@
       },
       "pi5": {
         "read_mb_per_token": 620.4,
-        "prefill_tok_s": 160.5,
-        "decode_tok_s": 17.5,
-        "context": 4096,
-        "measured": "2026-09-17"
+        "prefill_tok_s": 178.9,
+        "decode_tok_s": 18.0,
+        "context": 8192,
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -1143,10 +1143,10 @@
       },
       "pi5": {
         "read_mb_per_token": 1548.8,
-        "prefill_tok_s": 71.8,
+        "prefill_tok_s": 78.5,
         "decode_tok_s": 8.0,
-        "context": 4096,
-        "measured": "2026-09-22 on pi5-8gb"
+        "context": 8192,
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -1207,10 +1207,10 @@
       },
       "pi5": {
         "read_mb_per_token": 2746.0,
-        "prefill_tok_s": 30.8,
+        "prefill_tok_s": 34.0,
         "decode_tok_s": 4.4,
         "context": 2048,
-        "measured": "2026-09-22 on pi5-8gb"
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -1272,11 +1272,11 @@
       "pi5": null,
       "pi5_8gb": {
         "read_mb_per_token": 5174.9,
-        "prefill_tok_s": 17.0,
+        "prefill_tok_s": 18.3,
         "decode_tok_s": 2.4,
         "context": 2048,
-        "peak_rss_kb": 5342592,
-        "measured": "2026-09-22"
+        "peak_rss_kb": 5211840,
+        "measured": "2026-09-24"
       },
       "quality": {
         "reference_max_logit_diff": null,
@@ -1337,11 +1337,11 @@
       "pi5": null,
       "pi5_8gb": {
         "read_mb_per_token": 5175.0,
-        "prefill_tok_s": 17.0,
+        "prefill_tok_s": 18.3,
         "decode_tok_s": 2.4,
         "context": 2048,
-        "peak_rss_kb": 5343168,
-        "measured": "2026-09-22"
+        "peak_rss_kb": 5212096,
+        "measured": "2026-09-24"
       },
       "quality": {
         "reference_max_logit_diff": null,
@@ -1401,10 +1401,10 @@
       },
       "pi5": {
         "read_mb_per_token": 1118.7,
-        "prefill_tok_s": 61.3,
-        "decode_tok_s": 9.9,
-        "context": 4096,
-        "measured": "2026-09-17"
+        "prefill_tok_s": 75.4,
+        "decode_tok_s": 10.2,
+        "context": 8192,
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -1464,10 +1464,10 @@
       },
       "pi5": {
         "read_mb_per_token": 145.3,
-        "prefill_tok_s": 816.6,
-        "decode_tok_s": 71.0,
-        "context": 4096,
-        "measured": "2026-09-16"
+        "prefill_tok_s": 913.8,
+        "decode_tok_s": 74.9,
+        "context": 8192,
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -1527,10 +1527,10 @@
       },
       "pi5": {
         "read_mb_per_token": 385.8,
-        "prefill_tok_s": 317.2,
-        "decode_tok_s": 28.7,
-        "context": 4096,
-        "measured": "2026-09-16"
+        "prefill_tok_s": 366.1,
+        "decode_tok_s": 28.9,
+        "context": 8192,
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -1591,10 +1591,10 @@
       },
       "pi5": {
         "read_mb_per_token": 2016.9,
-        "prefill_tok_s": 42.0,
+        "prefill_tok_s": 42.5,
         "decode_tok_s": 6.3,
         "context": 2048,
-        "measured": "2026-09-17 on pi5-8gb"
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -1654,10 +1654,10 @@
       },
       "pi5": {
         "read_mb_per_token": 1402.6,
-        "prefill_tok_s": 72.0,
-        "decode_tok_s": 8.6,
-        "context": 4096,
-        "measured": "2026-09-17"
+        "prefill_tok_s": 75.9,
+        "decode_tok_s": 9.1,
+        "context": 8192,
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {
@@ -1718,10 +1718,10 @@
       },
       "pi5": {
         "read_mb_per_token": 2672.9,
-        "prefill_tok_s": 30.1,
+        "prefill_tok_s": 31.8,
         "decode_tok_s": 4.7,
         "context": 2048,
-        "measured": "2026-09-23 on pi5-8gb"
+        "measured": "2026-09-24"
       },
       "pi5_8gb": null,
       "quality": {

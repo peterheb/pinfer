@@ -8217,3 +8217,94 @@ pooled +0.18 to +0.39% on four files, inside a control of -0.43 to +0.80%,
 hashes identical. Neither board loses beyond its control, so `PN_XQ_PAD`
 stays in core/forward.c for every backend and no backend answer
 (`pn_k_xq_pad`) was built.
+
+
+# The README's Pi 5 rows re-benched on one tree, `1e6ffaf` — 2026-09-24
+
+Not a climb: no code changed. Every Pi 5 row in README came from one of
+four batches (syl-demo 2026-09-16/17, pi5-8gb 2026-09-17/22/23, pi5c
+2026-09-23), each on its own tree. This is one pass on main `1e6ffaf`,
+which has the eight climbs of 2026-09-23/24 in it.
+
+Boards: **pi5c** (4 GB, NVMe, metal case, gcc 12.2.0, no swap, 349 MB in
+use at idle) for every row but one; **pi5-8gb** (EEPROM 2025-05-08, gcc
+12.2.0) for K2-Horizon-3.7B and the three 8 GB rows. Tree synced to
+`~/rebench` and built there; `tests/kcheck` 0 failures on each; every
+file md5-identical to the desktop's. `rb.sh` under `nohup`, one window a
+file: `performance`, wait under 60 C, page cache dropped, the file read
+once, `tests/resident` and `free` and `get_throttled` at both ends, the ARM
+clock sampled every 0.5 s, one discarded run, five `pinfer bench --no-warm
+--draft 0` (512 / 64), medians, peak RSS from `getrusage`. Every window:
+0x0 at both ends, 2400 MHz at every sample, 47-65 C (pi5c), 42-61 C
+(pi5-8gb). `-c 2048` where the row says so, the default 8192 otherwise.
+
+`tests/membw` depends on the file it streams: over `minicpm5-1b.pnf`
+(686 MB) pi5c reads 13.85 / 12.80-13.01 / 11.92-12.25 / 11.03-11.27 GB/s at
+1-4 readers in three runs, over `lfm2.5-2.6b.pnf` (1654 MB) 13.83 / 13.35 /
+12.68 / 12.30, and pi5-8gb over the same 1654 MB file 13.84 / 13.31 / 12.78
+/ 12.25. The larger file is the one that matches the boards' earlier
+figures; README quotes it.
+
+Old row (batch, board) against this pass; ranges are the five runs; `*`
+rows read under their old row on the first pass and got a second window
+20 minutes later, and for them the median is over both windows' ten runs:
+
+| file | old batch | old pp / tg | prefill | decode | pp | tg | peak RSS MB |
+|---|---|---|---|---|---|---|---|
+| minicpm5-1b | 09-16 syl-demo | 157.7 / 19.9 | **173.4** (172.5-175.1) | **21.59** (20.9-21.7) | +9.9% | +8.5% | 788 |
+| minicpm5-2b | 09-16 syl-demo | 57.3 / 8.2 | **62.2** (61.4-62.5) | **8.68** (8.61-8.73) | +8.6% | +5.9% | 1759 |
+| smollm2-135m | 09-16 syl-demo | 816.6 / 71.0 | **913.8** (859.6-920.7) | **74.85** (74.5-75.0) | +11.9% | +5.4% | 343 |
+| smollm2-360m | 09-16 syl-demo | 317.2 / 28.7 | **366.1** (356.9-366.2) | **28.93** (28.2-29.5) | +15.4% | +0.8% | 728 |
+| smollm2-1.7b | 09-17 syl-demo | 61.3 / 9.9 | **75.4** (75.0-75.8) | **10.17** (10.10-10.29) | +23.0% | +2.7% | 2727 |
+| smollm3-3b, -c 2048 | 09-17 pi5-8gb | 42.0 / 6.3 | **42.5** (42.4-42.6) | **6.28** (6.23-6.34) | +1.1% | -0.3% | 2162 |
+| llama-3.2-1b * | 09-23 pi5-8gb | 118.5 / 15.1 | **127.6** (126.8-129.3) | **14.87** (14.46-15.02) | +7.7% | -1.5% | 1135 |
+| llama-3.2-3b, -c 2048 | 09-17 pi5-8gb | 42.0 / 6.0 | **44.7** (44.4-45.1) | **5.98** (5.94-5.99) | +6.4% | -0.3% | 2358 |
+| granite-4.0-350m | 09-17 syl-demo | 352.9 / 39.9 | **365.8** (351.2-367.6) | **41.11** (39.8-41.7) | +3.6% | +3.0% | 535 |
+| granite-4.0-1b | 09-17 syl-demo | 76.9 / 11.0 | **80.9** (80.4-82.0) | **11.09** (11.06-11.26) | +5.2% | +0.9% | 1739 |
+| granite-4.2-3b, -c 2048 | 09-17 pi5-8gb | 36.3 / 5.7 | **39.0** (38.8-39.1) | **5.65** (5.63-5.68) | +7.5% | -0.9% | 2372 |
+| spark-x2.5-1.7b | 09-23 pi5c | 72.7 / 9.0 | **75.9** (75.5-76.1) | **9.07** (8.90-9.15) | +4.4% | +0.8% | 1556 |
+| spark-x2.5-4b, -c 2048 | 09-23 pi5c | 31.3 / 4.7 | **31.8** (31.6-31.9) | **4.72** (4.67-4.74) | +1.5% | +0.4% | 2804 |
+| lfm2.5-230m | 09-23 pi5c | 774.2 / 73.7 | **782.6** (718.5-786.7) | **75.96** (74.8-76.2) | +1.1% | +3.1% | 277 |
+| lfm2.5-350m * | 09-23 pi5c | 449.3 / 52.4 | **454.1** (439.9-454.7) | **52.09** (48.6-52.8) | +1.1% | -0.6% | 351 |
+| lfm2.5-1.2b * | 09-23 pi5c | 133.5 / 17.4 | **132.8** (130.0-133.9) | **17.18** (16.64-17.35) | -0.5% | -1.2% | 844 |
+| lfm2.5-2.6b * | 09-23 pi5c | 55.6 / 7.8 | **55.9** (55.1-56.1) | **7.73** (7.62-7.77) | +0.5% | -0.9% | 1778 |
+| qwen3.5-0.8b | 09-17 syl-demo | 160.5 / 17.5 | **178.9** (177.4-180.8) | **17.96** (17.80-18.09) | +11.4% | +2.6% | 764 |
+| qwen3.5-2b | 09-22 pi5-8gb | 71.8 / 8.0 | **78.5** (77.5-78.7) | **8.01** (7.93-8.03) | +9.3% | +0.1% | 1672 |
+| qwen3.5-4b, -c 2048 | 09-22 pi5-8gb | 30.8 / 4.4 | **34.0** (33.8-34.1) | **4.39** (4.36-4.42) | +10.3% | -0.3% | 2850 |
+
+pi5-8gb, `-c 2048`:
+
+| file | old pp / tg, RSS | prefill | decode | peak RSS |
+|---|---|---|---|---|
+| k2-horizon-3.7b | 30.5 / 4.4 (09-17) | **32.3** (32.2-32.4) | **4.34** (4.33-4.37) | 3.22 GB |
+| granite-4.2-8b | 15.3 / 2.4, 5.69 GB | **15.8** (15.6-15.9) | **2.37** (2.36-2.37) | 5.65 GB |
+| qwen3.5-9b | 17.0 / 2.4, 5.34 GB | **18.3** (18.2-18.3) | **2.42** (2.40-2.43) | 5.21 GB |
+| qwen3.5-9b-mimo26 | 17.0 / 2.4, 5.34 GB | **18.3** (18.2-18.4) | **2.42** (2.41-2.43) | 5.21 GB |
+
+What read under its old row, and why it is not a regression:
+
+- **Llama-3.2-1B decode, 15.1 -> 14.87.** The old row was pi5-8gb's
+  (the Llama section above, P1). The same pass on pi5-8gb reads
+  **129.0 / 15.00** (128.9-129.4, 14.92-15.05), and Llama-3.2-3B there
+  45.1 / 5.96 against pi5c's 44.7 / 5.98: the board is about 1% of prefill,
+  and 15.0 against 15.1 on the same board is 0.7%, inside that section's
+  own spread.
+- **LFM2.5-1.2B, -0.5% / -1.2%; 2.6B, +0.5% / -0.9%; 350M, +1.1% / -0.6%.**
+  Same board as their 2026-09-23 rows, whose decode spread was 1-3%. The
+  1.2B's decode repeated in the second window (17.20 and 17.18 medians), so
+  it is probably real at about 1%, and small against that spread; nothing
+  since `1546a5a` + L1 + S1 + C1 was aimed at it, and the spin budget (1 ms,
+  "The pool's spin as a time budget") was measured flat on the files that
+  section ran, not on this one.
+- **Granite 4.2-3b decode 5.7 -> 5.65; the 3B/4B rows -0.3%.** Board moved
+  from pi5-8gb to pi5c; inside the rounding of the old one-decimal rows.
+- **K2-Horizon-3.7B decode 4.4 -> 4.34** on the same board: inside the old
+  row's rounding plus 1%.
+
+**K2-Horizon-3.7B on the 4 GB board**, which README said had never been
+tried: `-c 2048` runs, **29.5 / 4.29 tok/s** (29.0-29.6, 4.27-4.31), peak
+RSS 3.22 GB, no swap to use; the file was 100% resident after the read and
+**97.0%** after the five runs, and prefill read 8.5% under pi5-8gb. Every
+other `-c 2048` file (2.02-2.75 GB) was 100% before and after. So the
+page-cache edge on this board is between 2.75 and 3.29 GB, and K2 keeps its
+8 GB row.

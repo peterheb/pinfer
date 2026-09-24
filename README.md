@@ -9,9 +9,9 @@ OpenAI-compatible server.
 $ ./pinfer models/minicpm5-1b.pnf "why is the sky blue?"
 ```
 
-On a Raspberry Pi 5 that answers at **17.2 tokens a second**, quicker than you
+On a Raspberry Pi 5 that answers at **21.6 tokens a second**, quicker than you
 read, on a computer with no network connection and no account anywhere. On a
-Pi 3 from 2016 a 230M model answers at 11.6 tok/s in 195 MB of RAM.
+Pi 3 from 2016 a 230M model answers at 12.1 tok/s in 182 MB of RAM.
 
 ## What this is
 
@@ -112,46 +112,50 @@ shows at one reader and all of it at two or more — so a single-threaded
 benchmark will not find it, and decode runs on two.
 
 **Raspberry Pi 5** (4 GB, 4× Cortex-A76, `performance` governor, quiet board).
-`tests/membw` reads 13.2 GB/s at two threads — one reader gets 13.8, four lose
-about 10%, which is why decode runs on half the pool. Medians of five runs
-(`tests/climb.sh syl-demo models/minicpm5-1b.pnf 5`), spread under 1% for
-every file under 2 GB; the rows marked `-c 2048` are the files over 2 GB and
-their spread is given below the table. Every size of every family is here,
+`tests/membw` reads 13.3 GB/s at two threads over a 1.65 GB file — one reader
+gets 13.8, four lose about 10%, which is why decode runs on half the pool.
+**Every row was re-benched on 2026-09-24 on tree `1e6ffaf`**, one pass, on
+`pi5c` (4 GB, NVMe, metal case, gcc 12.2) except the ¶ row: before each file
+the page cache dropped and the file read once, then one discarded run and
+five `pinfer bench --no-warm --draft 0` runs, medians. Every window read
+`get_throttled` 0x0 at both ends, 2400 MHz at every half-second sample, and
+under 65 °C. Spread (slowest to fastest over the median) is under 2.5% on
+thirteen of the twenty `pi5c` rows; the other seven are the smallest files,
+3–9%, mostly one run of five reading low. Rows marked `-c 2048` are the files
+over 2 GB. Every size of every family is here,
 one file each: the publisher's own quantized GGUF repacked where there is one
 (MiniCPM5's Q4_K_M, LFM2.5's QAD-Q4_0), q4_1 from bf16 otherwise.
 
 | model | file | read/token | prefill | decode |
 |---|---|---|---|---|
-| MiniCPM5-1B, official Q4_K_M at `--type q6_k` † | 686 MB | 570.1 MB | 157.7 tok/s | **19.9 tok/s** |
-| MiniCPM5-2B, official Q4_K_M at `--type q6_k` † | 1559 MB | 1405.8 MB | 57.3 tok/s | 8.2 tok/s |
-| SmolLM2-135M, **q8_0** from bf16 † | 147 MB | 145.3 MB | 816.6 tok/s | **71.0 tok/s** |
-| SmolLM2-360M, **q8_0** from bf16 † | 387 MB | 385.8 MB | 317.2 tok/s | 28.7 tok/s |
-| SmolLM2-1.7B, **`q4_k`** + imatrix § | 1120 MB | 1118.7 MB | 61.3 tok/s | 9.9 tok/s |
-| SmolLM3-3B, **`q4_k`** + imatrix § ¶, `-c 2048` | 2022 MB | 2016.9 MB | 42.0 tok/s | 6.3 tok/s |
-| Llama-3.2-1B, **`q4_k`** + imatrix § | 842 MB | 836.6 MB | 118.5 tok/s | 15.1 tok/s |
-| Llama-3.2-3B, **`q4_k`** + imatrix § ¶, `-c 2048` | 2119 MB | 2113.7 MB | 42.0 tok/s | 6.0 tok/s |
-| Granite 4.0-350m, **`q6_k`** + imatrix § | 292 MB | 289.2 MB | 352.9 tok/s | 39.9 tok/s |
-| Granite 4.0-1b, **`q4_k`** + imatrix § | 1071 MB | 1068.7 MB | 76.9 tok/s | 11.0 tok/s |
-| Granite 4.2-3b, **`q4_k`** from bf16 § ¶, `-c 2048` | 2358 MB | 2210.8 MB | 36.3 tok/s | 5.7 tok/s |
-| K2-Horizon-3.7B, **`q4_k`** + imatrix § ¶, `-c 2048` | 3285 MB | 2918.1 MB | 30.5 tok/s | 4.4 tok/s |
-| Spark-X2.5-1.7B, **`q6_k`** + imatrix § ‖ | 1406 MB | 1402.6 MB | 72.7 tok/s | 9.0 tok/s |
-| Spark-X2.5-4B, **`q4_k`** + imatrix § ‖, `-c 2048` | 2676 MB | 2672.9 MB | 31.3 tok/s | 4.7 tok/s |
-| LFM2.5-230M, official QAD-Q4_0 at `--type q4_0` ‡ ‖ | 164 MB | 161.7 MB | 774.2 tok/s | **73.7 tok/s** |
-| LFM2.5-350M, official QAD-Q4_0 at `--type q4_0` ‡ ‖ | 235 MB | 231.9 MB | 449.3 tok/s | 52.4 tok/s |
-| LFM2.5-1.2B-Instruct, official QAD-Q4_0 at `--type q4_0` ‡ ‖ | 727 MB | 723.4 MB | 133.5 tok/s | 17.4 tok/s |
-| LFM2.5-2.6B, official QAD-Q4_0 at `--type q4_0` ‡ ‖ | 1654 MB | 1642.7 MB | 55.6 tok/s | 7.8 tok/s |
-| Qwen3.5-0.8B, **`q6_k`** from bf16 § | 627 MB | 620.4 MB (+37.8 state) | 160.5 tok/s | 17.5 tok/s |
-| Qwen3.5-2B, **`q6_k`** from bf16 § ¶ | 1555 MB | 1548.8 MB (+37.8 state) | 71.8 tok/s | 8.0 tok/s |
-| Qwen3.5-4B, **`q4_k`** from bf16 § ¶, `-c 2048` | 2753 MB | 2746.0 MB (+100.6 state) | 30.8 tok/s | 4.4 tok/s |
+| MiniCPM5-1B, official Q4_K_M at `--type q6_k` † | 686 MB | 570.1 MB | 173.4 tok/s | **21.6 tok/s** |
+| MiniCPM5-2B, official Q4_K_M at `--type q6_k` † | 1559 MB | 1405.8 MB | 62.2 tok/s | 8.7 tok/s |
+| SmolLM2-135M, **q8_0** from bf16 † | 147 MB | 145.3 MB | 913.8 tok/s | **74.9 tok/s** |
+| SmolLM2-360M, **q8_0** from bf16 † | 387 MB | 385.8 MB | 366.1 tok/s | 28.9 tok/s |
+| SmolLM2-1.7B, **`q4_k`** + imatrix § | 1120 MB | 1118.7 MB | 75.4 tok/s | 10.2 tok/s |
+| SmolLM3-3B, **`q4_k`** + imatrix §, `-c 2048` | 2022 MB | 2016.9 MB | 42.5 tok/s | 6.3 tok/s |
+| Llama-3.2-1B, **`q4_k`** + imatrix § | 842 MB | 836.6 MB | 127.6 tok/s | 14.9 tok/s |
+| Llama-3.2-3B, **`q4_k`** + imatrix §, `-c 2048` | 2119 MB | 2113.7 MB | 44.7 tok/s | 6.0 tok/s |
+| Granite 4.0-350m, **`q6_k`** + imatrix § | 292 MB | 289.2 MB | 365.8 tok/s | 41.1 tok/s |
+| Granite 4.0-1b, **`q4_k`** + imatrix § | 1071 MB | 1068.7 MB | 80.9 tok/s | 11.1 tok/s |
+| Granite 4.2-3b, **`q4_k`** from bf16 §, `-c 2048` | 2358 MB | 2210.8 MB | 39.0 tok/s | 5.6 tok/s |
+| K2-Horizon-3.7B, **`q4_k`** + imatrix § ¶, `-c 2048` | 3285 MB | 2918.1 MB | 32.3 tok/s | 4.3 tok/s |
+| Spark-X2.5-1.7B, **`q6_k`** + imatrix § ‖ | 1406 MB | 1402.6 MB | 75.9 tok/s | 9.1 tok/s |
+| Spark-X2.5-4B, **`q4_k`** + imatrix § ‖, `-c 2048` | 2676 MB | 2672.9 MB | 31.8 tok/s | 4.7 tok/s |
+| LFM2.5-230M, official QAD-Q4_0 at `--type q4_0` ‡ ‖ | 164 MB | 161.7 MB | 782.6 tok/s | **76.0 tok/s** |
+| LFM2.5-350M, official QAD-Q4_0 at `--type q4_0` ‡ ‖ | 235 MB | 231.9 MB | 454.1 tok/s | 52.1 tok/s |
+| LFM2.5-1.2B-Instruct, official QAD-Q4_0 at `--type q4_0` ‡ ‖ | 727 MB | 723.4 MB | 132.8 tok/s | 17.2 tok/s |
+| LFM2.5-2.6B, official QAD-Q4_0 at `--type q4_0` ‡ ‖ | 1654 MB | 1642.7 MB | 55.9 tok/s | 7.7 tok/s |
+| Qwen3.5-0.8B, **`q6_k`** from bf16 § | 627 MB | 620.4 MB (+37.8 state) | 178.9 tok/s | 18.0 tok/s |
+| Qwen3.5-2B, **`q6_k`** from bf16 § | 1555 MB | 1548.8 MB (+37.8 state) | 78.5 tok/s | 8.0 tok/s |
+| Qwen3.5-4B, **`q4_k`** from bf16 §, `-c 2048` | 2753 MB | 2746.0 MB (+100.6 state) | 34.0 tok/s | 4.4 tok/s |
 
 § **the rows marked § are K-quant builds from bf16** (see [a quantiser of our
 own](#a-quantiser-of-our-own-and-what-it-changes)), promoted on 2026-09-17 and
-benched on the evening of 2026-09-17, after that day's K-quant kernel climb
-(q6_k's unpack is one `BIF` and its bias moved to the activations: every one
-of these rows gained 5–10% of decode, see [the kernel
-hill-climb](#the-kernel-hill-climb)): the page cache dropped and the file
-read once before five `--no-warm` runs, medians, spread under 1.5% on every
-row. Seven of the
+first benched that evening, after that day's K-quant kernel climb (q6_k's
+unpack is one `BIF` and its bias moved to the activations: every one of these
+rows gained 5–10% of decode, see [the kernel
+hill-climb](#the-kernel-hill-climb)). Seven of the
 ten are smaller than the file they replaced; Qwen3.5-0.8B and Spark-X2.5-1.7B
 are 6% and 18% larger, each for a fifth of the quality cost, and K2-Horizon-3.7B
 is 4% larger for 9% of it. The table of what every one measured is in
@@ -162,58 +166,60 @@ replaced and still 4% faster to prefill, the 4B's `q4_k` 6% fewer and 14–16%
 faster at both. Spark-X2.5-4B joined them on 2026-09-23: its `q4_k`+im is
 the `q4_1`'s quality to the digit and 50 MB smaller, and benched beside it
 on the 8 GB board it decodes 3.1% faster and prefills 5.6% slower.
-¶ **the six rows marked ¶ were measured on the 8 GB board** (`pi5-8gb`,
-metal case, same EEPROM, `tests/membw` within 0.3% of this one at every
-thread count), because a 2–3.3 GB file on a 4 GB board is the page-cache
-regime described below the table and its prefill cannot be read there.
-K2-Horizon-3.7B has not been tried on a 4 GB board at all. Qwen3.5-2B is
-here for a different reason: on 2026-09-22 the 4 GB board reached 84.5 °C
-and throttled within five runs, its decode falling 7.5 → 6.2 tok/s, while the
-8 GB board held under 60 °C and under 1.5% spread.
+¶ **the row marked ¶ was measured on the 8 GB board** (`pi5-8gb`, metal
+case, same EEPROM, gcc 12.2, `tests/membw` over the same 1.65 GB file within
+0.4% of `pi5c` at every thread count), in the same pass. K2-Horizon-3.7B does
+run on the 4 GB board at `-c 2048`: 29.5 / 4.3 tok/s, but the page cache held
+97% of the file after five runs and prefill read 8.5% under the 8 GB board,
+which is the page-cache regime described below the table. Until 2026-09-24
+five more rows carried ¶ (SmolLM3-3B, Llama-3.2-3B, Granite 4.2-3b,
+Qwen3.5-2B and 4B), for that regime or, for Qwen3.5-2B, because a plastic-cased
+4 GB board reached 84.5 °C and throttled within five runs; on `pi5c` all five
+were 100% resident before and after their runs with no swap, and no window
+passed 65 °C.
 ‡ **the four ‡ rows are `--type q4_0` since 2026-09-17**, the publisher's 18
-bytes per block instead of the 20 a `q4_1` repack spent, and were re-benched
-that day with the same protocol as the § rows. The change cannot move the
+bytes per block instead of the 20 a `q4_1` repack spent. The change cannot move the
 answer — `pinfer logits --all` is md5-identical between the two builds — and
 against the corrected 2026-09-16 `q4_1` pairs on this board it is decode
 **+7.3% at 350M and +9.6% at 1.2B** with prefill flat to +4%, the byte ledger
 delivered. The two builds side by side on pi5c, ABBA ×3, are in
 `backend/neon-dp/CLIMB.md`.
-‖ **the six rows marked ‖ were re-benched on 2026-09-23** on pi5c (the 4 GB
-board, gcc 12.2), after a prompt's last layer stopped computing the columns
-nobody reads (on LFM2.5 that is all of it but three columns of the conv's
-in_proj) and the LFM2 short conv was vectorised. Those two take 7-13% off
-an LFM2.5 prefill's time and 2.6% off a Spark one's, ABBA against the tree
-before them; the rest of the difference from the rows they replace is the
-kernel work since those rows were benched. Neither touches decode. The same
-protocol as the § rows (page cache dropped, the file read once, five
-`--no-warm` runs, medians); prefill spread under 1% except one 1.2B run at
-125.7, decode spread 1-3%.
-Spark-X2.5-4B was 100% resident at `-c 2048` on the 4 GB board with no swap
-in use, so it moved off the ¶ list. The windows are in
-`backend/neon-dp/CLIMB.md`, "LFM2.5 and Spark-X2.5 on pi5c".
+‖ **the six rows marked ‖ gained their prefill on 2026-09-23**, when a
+prompt's last layer stopped computing the columns nobody reads (on LFM2.5
+that is all of it but three columns of the conv's in_proj) and the LFM2 short
+conv was vectorised. Those two take 7-13% off an LFM2.5 prefill's time and
+2.6% off a Spark one's, ABBA against the tree before them, and touch no
+decode; the windows are in `backend/neon-dp/CLIMB.md`, "LFM2.5 and Spark-X2.5
+on pi5c". These are the only rows that were already on `pi5c` and close to
+this tree, and they moved least: within ±1.6% at both, except the 230M's
+decode (+3.1%) and Spark-X2.5-1.7B's prefill (+4.4%, which has had the
+vector GeGLU and the activation pad since). LFM2.5-1.2B, LFM2.5-2.6B, LFM2.5-350M and Llama-3.2-1B read
+under their old rows on the first pass and were given a second window twenty
+minutes later; for those four the table is the median of both windows' ten
+runs, and the 1.2B's decode stays 1.2% under its 2026-09-23 row in both.
 † **the rows marked † were re-measured on 2026-09-16** against the build
 that is here, three alternating pairs, and all five name a different file from
 the one that shipped before: the two MiniCPM5 rows are `--type q6_k` repacks of
 the same GGUFs, and the three small rows are `q8_0` instead of `q4_1`.
-Every other row is the 2026-09-15 batch and **reads low**: it predates
-the row-hole fix and a run of kept kernel changes, and the same MiniCPM5-1B
-file that row said 133.0 tok/s for benches 164.8 on today's build. Rows are
-comparable down a column within a batch, not across the two.
+Until 2026-09-24 the table held four batches of different dates, boards and
+trees, comparable only within a batch; every row is now one pass on one tree,
+so a column compares all the way down.
 
 The sizes that are not in the table are not in the table because they do not
 fit a 4 GB board. Llama 3.2 needs a HuggingFace account with access to the
 gated checkpoints; everything else is a plain download.
 
 **The three that need 8 GB have their own numbers.** Same engine, an 8 GB
-Pi 5 in a metal case on bootloader 2025-05-08, `performance`, `-c 2048`,
-three runs each, the file read once first, the protocol the § rows use (the
-Granite row, rebuilt on 2026-09-23, is five runs):
+Pi 5 in a metal case on bootloader 2025-05-08 (`pi5-8gb`), `performance`,
+`-c 2048`, gcc 12.2, re-benched on 2026-09-24 on tree `1e6ffaf` with the
+protocol above: one discarded run and five, medians, spread under 1.2%,
+0x0 and 2400 MHz throughout, under 61 °C:
 
 | model | file | read/token | prefill | decode | peak RSS |
 |---|---|---|---|---|---|
-| Granite 4.2-8b, `q4_k` + imatrix from bf16, 2026-09-23 | 5639 MB | 5405.1 MB | 15.3 tok/s | **2.4 tok/s** | 5.69 GB |
-| Qwen3.5-9B, `q4_k` from bf16, rebuilt 2026-09-22 | 5754 MB | 5174.9 MB | 17.0 tok/s | **2.4 tok/s** | 5.34 GB |
-| MiMo-V2.6-Distill-Qwen-9B, `q4_k` from bf16, 2026-09-22 | 5754 MB | 5175.0 MB | 17.0 tok/s | **2.4 tok/s** | 5.34 GB |
+| Granite 4.2-8b, `q4_k` + imatrix from bf16, 2026-09-23 | 5639 MB | 5405.1 MB | 15.8 tok/s | **2.4 tok/s** | 5.65 GB |
+| Qwen3.5-9B, `q4_k` from bf16, rebuilt 2026-09-22 | 5754 MB | 5174.9 MB | 18.3 tok/s | **2.4 tok/s** | 5.21 GB |
+| MiMo-V2.6-Distill-Qwen-9B, `q4_k` from bf16, 2026-09-22 | 5754 MB | 5175.0 MB | 18.3 tok/s | **2.4 tok/s** | 5.21 GB |
 
 Nothing surprising happens at this size, which is the result. `tests/membw`
 on that board reads 13.83/13.40/12.99/12.34 GB/s at one to four readers, and
@@ -234,15 +240,15 @@ goes on attention, norms and pool barriers, which no weight format touches. The 
 **98.6%** of the board (13.04 of 13.22 GB/s, `backend/neon-dp/CLIMB.md`):
 nothing is left in it but bytes per weight. The rest of the table is that
 same line: decode is bytes per token over 13 GB/s, plus a fixed cost per layer
-that shows most on the smallest files — SmolLM2-135M moves 98 MB a token, a
-7.5 ms read, and takes 11.5.
+that shows most on the smallest files — SmolLM2-135M moves 145 MB a token, an
+11.1 ms read, and takes 13.4.
 
 The three Qwen3.5 rows carry a second number because for them "read per token"
 is not only the weights. Eighteen of the twenty-four layers keep a
 `[16][128][128]` fp32 recurrent state instead of a KV cache, and a decode step
 reads all 18.9 MB of it and writes all 18.9 MB back: **37.8 MB a token that no
 weight format changes and no quantisation touches**. Counting it, the 0.8B
-moves 629 MB a token, and its 57.0 ms is 8.8 ms over that — which is the price
+moves 629 MB a token, and its 55.7 ms is 7.5 ms over that — which is the price
 of matrices small enough that a 1.3 MB stream reads 11 GB/s where the 270 MB
 lm_head reads 12.7. The measurement, and the ablation that separates the state
 reads from the state writes, are in `backend/neon-dp/CLIMB.md`.
@@ -262,34 +268,65 @@ range is what the board does with the weights resident — Spark-X2.5-4B at 4.1
 is 85% of its 4.8 tok/s byte ceiling — and the median is what five fresh
 processes averaged. SmolLM3-3B at 2.04 GB is just under the line and held
 5.7 tok/s in all five runs, 89% of its byte ceiling; below that none of this
-happens and the spread is the 1% quoted above.
+happens. Those ranges were another 4 GB board (`syl-demo`), on the `q4_1`
+files. `pi5c`, with 349 MB in use at idle and no swap, kept all five `-c 2048`
+files up to Qwen3.5-4B's 2.75 GB 100% resident through every run on
+2026-09-24, and their spreads were 0.6–1.9%: on that board the edge is past
+2.75 GB. K2-Horizon-3.7B, at 3.29 GB, is where it starts (the ¶ note above).
 
-**The older boards**, backend `neon`, all four cores, re-benched 2026-09-18 on
-the files that ship: the page cache dropped and the file read once, then five
-`--no-warm` runs, medians, the clock sampled through every run and never
-below its nominal (1.8 GHz on the Pi 400, 1.4 on the Pi 3 with
-`temp_soft_limit=70` in a heatsink case). Peak RSS decides whether a file
-runs on the Pi 3 at all.
+**The older boards**, backend `neon`, all four cores for prefill, **re-benched
+on 2026-09-24 on tree `1e6ffaf`** on the files that ship, each board on its
+own compiler: the page cache dropped and the file read once, then one
+discarded run and five `pinfer bench --no-warm --draft 0` runs, medians, the
+clock sampled every half second and never below its nominal (1.8 GHz on the
+two A72 boards, 1.4 on the Pi 3 with `temp_soft_limit=70` in a heatsink case,
+where each run waited for 55 °C and the board read under 62 at every start
+and end). Decode reads with two
+of the four cores on an A72 and three on an A53, two there for a q8_0 file
+([how it is fast](#how-it-is-fast)). The Pi 400 and the Pi 4B are the same
+core and clock on different compilers and land within 8% of each other,
+neither ahead on every file. Peak RSS decides whether a file runs on the Pi 3
+at all; on the two 4 GB boards it is one run at `-c 4096` (which reproduces
+the old SmolLM2-360M row's 555 MB to the megabyte), while the speeds are at
+the default `-c 8192`, which a 576-token bench does not feel (SmolLM2-360M
+9.0 / 9.1 tok/s at the two, 555 / 721 MB).
 
-| Pi 400 (4× A72), `membw` 3.64 GB/s | read/token | prefill | decode | RSS |
+| Pi 400 (4× A72), gcc 14.2, `membw` 4.17 GB/s | read/token | prefill | decode | RSS |
 |---|---|---|---|---|
-| LFM2.5-230M q4_0 | 161.7 MB | 115.8 tok/s | **18.4 tok/s** | 233 MB |
-| LFM2.5-350M q4_0 | 231.9 MB | 70.0 | 12.9 | 302 MB |
-| SmolLM2-135M q8_0 | 145.3 MB | 144.7 | 18.0 | 253 MB |
-| SmolLM2-360M q8_0 | 385.8 MB | 56.4 | 6.7 | 555 MB |
-| Granite 4.0-350m q6_k | 289.2 MB | 38.9 | 10.1 | 430 MB |
-| MiniCPM5-1B q4_k/q6_k | 570.1 MB | 26.8 | 5.3 | 704 MB |
-| Qwen3.5-0.8B q6_k | 620.4 MB | 19.6 | 4.5 | 773 MB |
+| LFM2.5-230M q4_0 | 161.7 MB | 158.0 tok/s | **23.4 tok/s** | 221 MB |
+| LFM2.5-350M q4_0 | 231.9 MB | 92.8 | 15.6 | 292 MB |
+| SmolLM2-135M q8_0 | 145.3 MB | 165.3 | 22.1 | 245 MB |
+| SmolLM2-360M q8_0 | 385.8 MB | 62.9 | 9.0 | 555 MB |
+| Granite 4.0-350m q6_k | 289.2 MB | 78.3 | 12.4 | 413 MB |
+| MiniCPM5-1B q4_k/q6_k | 570.1 MB | 32.6 | 6.4 | 677 MB |
+| Qwen3.5-0.8B q6_k | 620.4 MB | 40.2 | 5.3 | 703 MB |
 
-| Pi 3B+ (4× A53), `membw` 2.58 GB/s, `-c 1024` | read/token | prefill | decode | RSS |
+| Pi 4B (4× A72), gcc 12.2, `membw` 4.22 GB/s | read/token | prefill | decode | RSS |
 |---|---|---|---|---|
-| LFM2.5-230M q4_0 | 161.7 MB | 56.0 tok/s | **11.6 tok/s** | 195 MB |
-| LFM2.5-350M q4_0 | 231.9 MB | 33.0 | 8.5 | 265 MB |
-| SmolLM2-135M q8_0 | 145.3 MB | 66.5 | 10.8 | 184 MB |
-| SmolLM2-360M q8_0 | 385.8 MB | 27.0 | 4.4 | 433 MB |
-| Granite 4.0-350m q6_k | 289.2 MB | 20.5 | 5.7 | 345 MB |
-| MiniCPM5-1B q4_k/q6_k | 570.1 MB | 12.8 | 3.3 | 630 MB |
-| Qwen3.5-0.8B q6_k | 620.4 MB | 10.4 | 2.8 | 735 MB |
+| LFM2.5-230M q4_0 | 161.7 MB | 160.4 tok/s | **22.6 tok/s** | 221 MB |
+| LFM2.5-350M q4_0 | 231.9 MB | 94.1 | 16.0 | 292 MB |
+| SmolLM2-135M q8_0 | 145.3 MB | 153.8 | 21.9 | 245 MB |
+| SmolLM2-360M q8_0 | 385.8 MB | 59.1 | 8.9 | 555 MB |
+| Granite 4.0-350m q6_k | 289.2 MB | 78.3 | 12.0 | 413 MB |
+| MiniCPM5-1B q4_k/q6_k | 570.1 MB | 33.7 | 6.2 | 677 MB |
+| Qwen3.5-0.8B q6_k | 620.4 MB | 40.7 | 5.5 | 703 MB |
+
+| Pi 3B+ (4× A53), gcc 14.2, `membw` 2.60 GB/s, `-c 1024` | read/token | prefill | decode | RSS |
+|---|---|---|---|---|
+| LFM2.5-230M q4_0 | 161.7 MB | 77.2 tok/s | **12.1 tok/s** | 182 MB |
+| LFM2.5-350M q4_0 | 231.9 MB | 46.5 | 8.8 | 253 MB |
+| SmolLM2-135M q8_0 | 145.3 MB | 69.9 | 11.9 | 174 MB |
+| SmolLM2-360M q8_0 | 385.8 MB | 28.2 | 4.9 | 430 MB |
+| Granite 4.0-350m q6_k | 289.2 MB | 33.7 | 5.9 | 325 MB |
+| MiniCPM5-1B q4_k/q6_k | 570.1 MB | 15.2 | 3.5 | 601 MB |
+| Qwen3.5-0.8B q6_k | 620.4 MB | 17.2 | 2.9 | 664 MB |
+
+Against the 2026-09-18 rows these replace, the Pi 400 is 12–105% faster at
+prefill and 17–34% at decode, the Pi 3 4–65% and 4–11%; the largest prefill
+gains are the q6_k files (Granite, Qwen3.5), whose panel now packs four rows.
+The changes are the prefill panels (H8–H10), the pool's spin (C1) and the
+reader counts (C2), all in `backend/neon/CLIMB.md` after that date. The
+paragraphs below that quote 2026-09-18 numbers are a record of that day.
 
 Two things behind those tables. **Until 2026-09-18 this backend had no
 vector kernel for q4_0, q4_k or q6_k** — each ran a scalar loop that was
@@ -330,7 +367,11 @@ land on it: 99–102% of the line on the q4 files, 88–92% on the two q6_k ones
 The Pi 3's gemv gives up nothing: its 2.60 GB/s peak needs exactly two
 readers while the model needs more than two cores for everything that is not
 weight bytes, so 2.10 is 99% of the 2.12 GB/s four threads can reach. Its F
-is 3.4× the Pi 400's, which is what an in-order core costs.
+is 3.4× the Pi 400's, which is what an in-order core costs. That fit is the
+2026-09-18 one, when decode read on four threads everywhere, and has not been
+redone at the reader counts above: a naive line through the seven 2026-09-24
+Pi 400 rows comes out with a negative F, so one line over files of three
+formats read at two cores is not the instrument it was.
 
 **Two hosts that are not the target**, for scale:
 
@@ -362,9 +403,10 @@ link-time optimisation across the backend seam, not from the kernels.
 ## Which model on which board
 
 Memory decides this, not the kernels. Resident set at `-c 1024`, measured with
-`/usr/bin/time -v ./pinfer bench`: **195 MB** for LFM2.5-230M, **265 MB** for
-the 350M, 345 MB for Granite 4.0-350m, 630 MB for MiniCPM5-1B and 735 MB for
-Qwen3.5-0.8B, all at `-c 1024` on the files that ship. So the Pi Zero 2 W
+`/usr/bin/time -v ./pinfer bench` on the Pi 3 (2026-09-24): **182 MB** for
+LFM2.5-230M, **253 MB** for the 350M, 325 MB for Granite 4.0-350m, 601 MB for
+MiniCPM5-1B and 664 MB for Qwen3.5-0.8B, all at `-c 1024` on the files that
+ship. So the Pi Zero 2 W
 (512 MB) runs the 230M and the 350M at `-c 1024`, the Pi 3 (1 GB, about
 760 MB free) everything up to Qwen3.5-0.8B, a Pi 4 those plus the 1.2B, and a
 Pi 5 anything up to about 4B.
@@ -539,12 +581,18 @@ the memory does. Everything here exists to keep the arithmetic under the loads.
   `PN_NO_I8=1` turns the path off and runs in fp32, which is how the engine is
   compared against a float64 reference.
 
-- **Decode uses half the cores on the Pi 5, all of them on a Pi 4.** That is a
-  property of the board, so `pn_k_gemv_threads` is a backend function and was
-  measured on both: on the Pi 5 half the pool is worth 14% over one reader and
-  7% over three; on the A72 and A53 two, three and four threads are within 3%
-  of each other and the winner is not consistent, so those keep the whole pool.
-  `PN_GEMV_THREADS` overrides. Prefill is compute bound and takes every core.
+- **Decode uses half the cores on a Pi 5 and a Pi 4, three of four on a Pi 3.**
+  That is a property of the core and the file, so `pn_k_gemv_threads` is a
+  backend function that takes the file's main type, read once at load, and
+  was measured on each: on the Pi 5 half the pool is worth 14% over one
+  reader and 7% over three. On the A72 (Pi 4B) two readers against four take
+  2.8–6.5% off an LFM2.5 decode token and leave the all-q6_k files level, and
+  the Pi 400 agrees. The in-order A53 (Pi 3, Zero 2 W) cannot keep up with
+  half the bytes on two cores when its dot has an unpack to do: three readers
+  against two take 11.5–12.8% off a q4_k or q6_k token there, while a q8_0
+  file still wants two (`backend/neon/CLIMB.md`, C2 and the A53
+  verification). `PN_GEMV_THREADS` overrides. Prefill is compute bound and
+  takes every core.
 
 - **Prefill interleaves four weight rows** so by-element `SDOT` puts one row in
   each lane of the accumulator: no horizontal reduction, and each weight load
@@ -650,9 +698,9 @@ Quantized like the rest of the fleet, scale search only (the qwen35
 reference collects no importance matrix): **`q4_k`, 5754 MB, +1.96% against
 its own `q8_0`** (t 1.88), with `q6_k` at 7374 MB lossless (−0.05%) and not
 taken, and the untied 248k-row embedding at `q4_k` because decode reads it
-one row at a time. It needs the 8 GB board: 5175.0 MB per token, 17.0 tok/s
-prefill, 2.4 tok/s decode, 5.34 GB peak RSS at `-c 2048`, three pre-warmed
-runs — 255 MB per token fewer than the rebuilt Qwen3.5-9B reads, which is the
+one row at a time. It needs the 8 GB board: 5175.0 MB per token, 18.3 tok/s
+prefill, 2.4 tok/s decode, 5.21 GB peak RSS at `-c 2048` (the 2026-09-24
+table above; 17.0 / 2.4 and 5.34 GB on the day it shipped) — 255 MB per token fewer than the rebuilt Qwen3.5-9B reads, which is the
 `q6_k` head against its `q8_0` one.
 
 **Its build is also what found that the 9B had been decoding through the
@@ -683,7 +731,7 @@ fleet, below, and ships as `q4_k`: 5754 MB, +3.17% against its own `q8_0`
 bytes, with `q6_k` at 7374 MB lossless (+0.25%, t 0.96) and not taken — on an
 8 GB board 7.4 GB of file is the difference between room and none. Its
 plain `q4_1` cost, +6.20%, is the 0.8B's +6.52% again at ten times the size.
-On the 8 GB board it now reads 5175 MB per token at 17.0 / 2.4 tok/s, the same
+On the 8 GB board it now reads 5175 MB per token at 18.3 / 2.4 tok/s, the same
 bytes and the same speed as the MiMo file, which is the same shape.
 
 **Granite 4** (IBM, Apache-2.0) needed no new arithmetic. `GraniteForCausalLM`
