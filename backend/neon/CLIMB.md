@@ -1071,3 +1071,80 @@ for every file, as on neon-dp. **This is measured on the Pi 4B only.** The
 Pi 400's and Pi 3's own reader sweeps above predate C1, and the Pi 3's A53
 dots are close enough to their issue limit at two readers that it has to
 be re-asked there before this ships to that board.
+
+## Main at `de40d9f` on this board: L1, S1 and the vectorised short conv
+
+`main` brought three changes from the Pi 5 LFM2/Spark climb that reach the
+A72 unchanged: L1 (`arch/lfm2.c`, a prompt's last layer computes only what is
+read and what the conv carries), S1 (`arch/spark.c`, the same trim) and C1
+there (`core/forward.c`, the LFM2 short conv walked position by position over
+a 64-channel tile so gcc vectorises it). Builds, all from this branch:
+x0 = `186bb2a` (C2, before the merge), x0p = x0 with a 2 KB never-called
+function linked early in `core/cli.c` (a same-code relink control), x1 = the
+merge with `core/forward.c` from x0 (L1 and S1 without the conv), x2 = the
+merge. Output: `logits --all` and the 48 greedy tokens md5-identical x0 against
+x2 on all five files. 20:31-21:05, 50.6 -> 56.4 C, 0x0, ms:
+
+| | prefill A | prefill B | by quad | decode |
+|---|---|---|---|---|
+| 350m, x0 / x0p (layout control) | median 5960.0 | 5923.2 | +0.03 / -1.79 / +0.38% | +1.16% |
+| 1.2B, x0 / x0p (layout control) | median 21619.2 | 21802.8 | +2.44 / -0.18% | +0.20% |
+| 350m, x0 / x2 | median 5980.9 | **5508.2** | **-7.87 / -8.99 / -6.99%** | +0.26% |
+| 350m, x1 / x2 (the conv alone) | median 5578.6 | 5488.1 | -1.77 / -2.41 / -1.71% | +0.04% |
+| 1.2B, x0 / x2 | median 21690.5 | **19543.5** | **-7.79 / -12.06%** | -0.04% |
+| 1.2B, x1 / x2 (the conv alone) | median 20038.8 | 19942.1 | -2.49 / -0.08% | +0.08% |
+| 230M, x0 / x2 | median 3530.3 | **3186.3** | **-10.61 / -8.70 / -10.03%** | -0.89% |
+| 2.6B, x0 / x2 | 50509.4 | **47713.6** | **-5.54%** | -0.02% |
+| Spark 1.7B, x0 / x2 (S1) | median 33376.4 | 32460.4 | -1.29 / -3.24% | +1.76% (bimodal) |
+
+On the A72 the trim is most of it: L1 is -6 to -10% of LFM2 prefill (the
+Pi 5 measured -6.0 to -7.0% and -3.6% on the 2.6B). The vectorised conv
+reads -1.6% on the 350m (3/3 quads) and -0.5% on the 1.2B, which is the size
+of the relink control's own spread (+2.4 / -1.8%): real on the 350m perhaps,
+not established on the 1.2B. The conv was 2.8% of the 350m's prefill and
+3.1% of the 1.2B's in the timing build at `e62fe18`, so there was little to
+take on this board either way. S1 is -2.7% on Spark, as on the Pi 5, and
+inside what a relink can do. Decode does not move (x2 at two readers, the
+default since C2; Spark's decode at two readers is bimodal, 22.6 or 24.2 s,
+in both builds).
+
+### What gcc 12 emits for the decode dots, and H13
+
+`objdump` of `backend/neon/kernels.c` built on the board without LTO (the
+same flags otherwise). The q6_k decode loop, one super-block: **204
+instructions**, 16 SMULL + 16 SMLAL2 + 16 SADALP, 15 BIF + 1 BIT, 16 SUB,
+**16 MOV**, 12 ADDP, 8 SCVTF, 7 stack accesses. The q4_0 group has the same
+MOVs, one per block. Each MOV copies a hoisted zero into a fresh register so
+that SADALP can accumulate into it: every accumulator in these dots starts
+at zero, and gcc 14 turns `vpadalq_s16(zero, t)` into one SADDLP (the A53
+audit above, point 2) where **gcc 12 does not**.
+
+| | | |
+|---|---|---|
+| H13 | **Say SADDLP where the seed is zero.** Every MAC helper in the file is called with a zero accumulator, so each drops its `s` and widens with `vpaddlq_s16` (SADDLP) instead of `vpadalq_s16(z, .)`: the same integers by construction, and one instruction fewer per block on gcc 12 (16 of 204 in a q6_k super-block, 4 of about 45 in a q4_0 group), nothing on gcc 14. The chains keep their shape, which is what H12 changed. Predict decode at two readers -1 to -3% on Spark, flat to -1% on the q4_0 files; the panels' q8_0 form loses one MOV per block too, and no file here uses it |
+
+### H13 measured: fewer instructions, slower again, reverted
+
+The build did what it said: 80 fewer `mov vN.16b` in the object file (188 ->
+108) and 77 more SADDLP, kcheck 0 failures, all ten output hashes identical
+to x2. At the default two readers, A = x2 (the merge), B = x2 + H13,
+21:10-21:29, 48.2 -> 57.4 C, 0x0, decode ms:
+
+| file | A | B | by quad |
+|---|---|---|---|
+| spark-x2.5-1.7b (6 each) | 22608.3 22636.0 23156.8 23243.1 23873.9 24279.8 | 22719.7 23504.8 24835.9 24863.8 25037.2 25053.8 | **+3.53 / +3.71 / +6.08%** |
+| lfm2.5-1.2b (4 each) | median 12103.5 | 12070.7 | -0.27 / -0.17% |
+| lfm2.5-350m (6 / 5) | median 3951.8 | 4059.7 | +2.97 / +2.50% |
+
+`gemvbench` at two readers is bimodal for both builds (Spark: 341-348 or
+362-379 ms a pass, switching between consecutive passes of one process), so
+it cannot referee. **Reverted.** H12 and H13 took work out of the decode
+dots in two different ways and both made two-reader decode slower on Spark
+and the 350m and no faster on the 1.2B. Whatever bounds a two-reader decode
+here, it is not the dot's instruction count, and a shorter dot can land the
+two streams in the slower of the two modes more often. The modes are not a
+core placement (`taskset` over {0,1}, {2,3}, {0,2}, {1,3} and all four gave
+the same 181-189 ms on the 1.2B, with no second mode that time). The row
+split puts the two readers half a matrix apart, and whether two concurrent
+streams that far apart share DRAM banks is the next thing to ask of
+`tests/streambw`; that is a core question and is not taken here.
