@@ -840,3 +840,55 @@ read once (`PN_X_GEGLU`, `PN_X_SILU`, `PN_X_SMAX`, `PN_X_Q40`, `PN_X_CHUNK`,
 term. A candidate the probe prices outside its spread is then built on its
 own, and measured shipping-binary A (main) against B, A B B A, with the
 probe's off-switch against A as the relinked control.
+
+## The spread on this box, tonight
+
+Same binary against itself (`pinfer-P` twice, 8 rounds, minicpm5-1b):
+single readings spread 12-15% on prefill and 6-7% on decode, and the two
+medians of eight agree to **+0.3% (prefill) and -0.4% (decode)**. Pinning
+the sixteen threads to one per core (`taskset -c 0,2,...,30`; siblings are
+0-1, 2-3, ...) did not narrow it (10-27% prefill), so nothing is pinned. A
+verdict below is a median of six to eight paired rounds that also moves the
+same way in (nearly) every round, against a control that does not.
+
+## K1 measured: chunk 128 is -6% of prefill on every file
+
+Probe, same binary, `PN_X_CHUNK=128` against 64, 8 rounds, prefill ms:
+
+| file | widest | 64 | 128 | | rounds faster |
+|---|---|---|---|---|---|
+| minicpm5-1b | 4096 | 375.7 | 342.0 | **-9.0%** | 8/8 |
+| llama-3.2-1b | 8192 | 491.1 | 456.3 | **-7.1%** | 7/8 |
+| qwen3.5-0.8b | 3584 | 325.1 | 309.9 | **-4.7%** | 7/8 |
+| lfm2.5-1.2b | 8192 | 475.1 | 431.4 | **-9.2%** | 8/8 |
+| spark-x2.5-1.7b | 6656 | 768.2 | 723.9 | **-5.8%** | 8/8 |
+| granite-4.0-350m | 2048 | 186.3 | 172.8 | **-7.2%** | 7/8 |
+| lfm2.5-2.6b (4 rounds) | 10752 | 1105.5 | 1094.7 | -1.0% | 4/4 |
+| smollm3-3b (4) | 11008 | 1392.2 | 1356.7 | -2.6% | 4/4 |
+| granite-4.2-8b (4) | 12800 | 3945.2 | 3600.7 | **-8.7%** | 4/4 |
+| qwen3.5-9b (4) | 12288 | 3399.8 | 3189.1 | **-6.2%** | 4/4 |
+
+Decode moved -4.8 to +2.5%, inside its spread, as it should: the chunk is
+a prefill quantity. No width turns it over, unlike neon-dp's 10240 line: at
+128 x 12800 the int8 activations are 1.6 MB against Zen 5's 1 MB L2, and
+the 32 MB L3 behind it is close enough.
+
+**Output**: `logits --all --json --top 10` over a 449-token prompt is
+md5-identical at 64 and 128 on five files, both paths. On spark-x2.5-1.7b
+the int8 path differs **at position 448 only** (max |dlogit| 0.128, top-1
+the same): 449 = 7x64 + 1, so at 64 the last column is a chunk of one and
+goes through the q6_k decode dot, whose fp32 epilogue sums in another order
+than the panel's. Not an arithmetic change of either path; `ppl` over 4096
+tokens of lfm2.5-1.2b reads 14.8684 at both.
+
+**Shipping**, A = main `38a1813`, K = `pn_k_chunk` 128 and `PN_BT` 128, C =
+the probe with every switch off (main's arithmetic, another link), 6 rounds
+A K C / C K A, 19:56-19:59:
+
+| file | A prefill ms | K | | C (control) | A decode ms | K | C |
+|---|---|---|---|---|---|---|---|
+| minicpm5-1b | 372.2 | 349.8 | **-6.0%** (6/6) | -1.0% | 611.8 | +2.6% | +0.8% |
+| lfm2.5-1.2b | 477.6 | 447.9 | **-6.2%** (6/6) | -1.0% | 710.5 | +1.1% | +0.2% |
+| spark-x2.5-1.7b | 774.8 | 727.9 | **-6.1%** (6/6) | +1.7% | 1428.2 | +1.6% | -0.1% |
+
+**Kept.** `tests/kcheck` 0 failures.

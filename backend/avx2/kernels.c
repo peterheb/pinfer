@@ -133,9 +133,14 @@ int pn_k_gemv_threads(int n_pool, uint32_t main_type) {
     return v > n_pool ? n_pool : v;
 }
 
-/* 64 columns, the chunk this backend was tuned at; no other length has been
- * measured here (backend/neon-dp/CLIMB.md has what 128 does on a Pi 5). */
-uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 64; }
+/* 128 columns, the most core/ allows (PN_CHUNK), at every width. The panel's
+ * repack is spread over twice the columns and Zen 5's 1 MB L2 still holds a
+ * 128-column chunk of the widest activations this tree ships. On the 9950X,
+ * 128 against 64, a 512-token prompt, same binary A B A B: prefill -4.7 to
+ * -9.2% of ms on six files at widths 3584-8192, and -1.0 to -8.7% on four
+ * wider ones up to 12800 (backend/avx2/CLIMB.md, 2026-09-24, K1). Unlike
+ * neon-dp's there is no width past which it turns over. */
+uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 128; }
 
 /* Not measured on a desktop. Its DRAM is several times a Pi 5's, so its
  * decode waits are shorter, and the Pi 5's 1 ms is the longest that is
@@ -990,10 +995,10 @@ static inline size_t pn_panel_bytes(uint32_t widest) {
 }
 
 /* Columns of one prefill chunk whose activation bias the scratch holds at
- * once. pn_k_chunk below asks for 64 columns, so the gemm below never tiles;
+ * once. pn_k_chunk above asks for 128 columns, so the gemm below never tiles;
  * it loops anyway so that nothing in core/ can make this file read past its
  * buffer. */
-#define PN_BT 64
+#define PN_BT 128
 
 static inline size_t pn_bias_bytes(uint32_t widest) {
     return (((size_t)PN_BT * ((size_t)widest / 16 + 1) * sizeof(int32_t)) + 63)
