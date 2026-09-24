@@ -7292,3 +7292,162 @@ conv's own time in the timing build (44 / 60 / 124 ms against 37 / 45 /
 offered with C1 (the old loop's effect on the caches the out_proj reads)
 was not measured.
 
+
+# A vector GeGLU on pi5c: Spark-X2.5's erf as a rational — 2026-09-23
+
+Board: **pi5c** (4 GB Pi 5, NVMe, metal case), `performance`, gcc 12.2.0,
+glibc 2.36; tree `de40d9f` (the LFM2.5 / Spark section above merged). Files
+`spark-x2.5-1.7b.pnf` (all q6_k, FFN 6656 x 28 layers) and
+`spark-x2.5-4b.pnf` (q4_k, FFN 10240 x 36 layers, `-c 2048`). The only arch
+that calls `pn_geglu` is `arch/spark.c` (`grep -rn geglu arch core`).
+
+## Hypothesis, written before the edit
+
+| | | |
+|---|---|---|
+| G1 | GeGLU becomes a `kernels.h` entry, `pn_k_geglu`, the way `pn_k_swiglu` did: ref is core's scalar erf form on the platform's `erff`, neon and avx2 run that same loop, and neon-dp computes erf four lanes at a time as z*P(z^2)/Q(z^2), a (5,5) rational fitted minimax on [0, 3.9192] (past which `erff` itself rounds to 1) with P's constant pinned to 2/sqrt(pi), one divide like `silu4`, and 1 + erf, the half and the two products in ref's order so that only erf differs. The probe above (`ew_geglu` calling `pn_k_swiglu`) priced a vector activation at -1.1% (1.7B) and -1.6% (4B) of prefill and 0.2-0.3% of decode. Predict the `pn_geglu` op in the timing build 246 -> ~60 ms of a 1.7B 512-token prefill and 0.77 -> ~0.2 ms of a decode token; end to end prefill -1 to -1.5%, decode -0.3 to -0.5%, which is inside what a relink alone moves on gcc 12, so the per-op number carries it. Not bit-exact: the fp32-evaluated rational is ~3.6e-7 from erf at worst (a desktop exhaustive sweep, the next section), so it takes the paired nll on both files |
+
+Prior art, found in this log after G1 was written: s3 in "Spark-X2.5 4B on a
+Pi 5" (2026-09-16, gcc 14.2, the pre-release `spark-4b`) vectorised an
+Abramowitz & Stegun 7.1.28 erf inside core, measured prefill -0.7% and
+decode +0.3%, and was reverted; s3b priced the whole GeGLU there at 0.91%
+of prefill. G1 differs in the instrument (the per-op timing build, which
+s3 did not have), the board, compiler and file (GeGLU is 3.5% of a
+Spark-X2.5-1.7B prefill on this tree, per the section above, after the
+panels got faster), and in living in the backend with ref's operations
+around it. The approximation is of the same order: s3 measured 9.5e-7
+absolute against `erff` over [-30, 30]; this one is at most 1.4e-6
+absolute there (2.7e-7 of |x| at x = 5.38, below).
+
+## The erf question
+
+ref is the platform's `erff`, and that is not one function. Exhaustive
+sweeps of every float (scratch harnesses, not committed):
+
+| | max error | where |
+|---|---|---|
+| desktop glibc 2.43 `erff` against erf in double | 2.98e-8 = half an ulp of 1 | correctly rounded, as far as the sweep can see |
+| pi5c glibc 2.36 `erff` against erf in double | 5.1e-8, 0.86 ulp | z = 0.814 (fdlibm's form) |
+| the rational in fp32 (fma Horner, one divide) against erf, desktop | **3.84e-7**, 6 ulp of 1 | z = 3.64 |
+| the same coefficients evaluated in double | 3.3e-8 | the fit itself |
+
+So a vector erf that is bit-exact against ref on the desktop is wrong on the
+Pi and the other way round, and a Pi-exact one means reproducing fdlibm's
+five branches, two of which call `expf` twice, together with glibc 2.36's
+table-driven double `expf` and whatever fused multiply-adds its build
+chose: every branch computed for every vector, well over twice the work of
+the rational, and wrong again on a newer glibc. Not built. The rational's
+own floor is the fp32 evaluation (a quotient of two sums near 110 at z =
+3.6), not the fit; getting under it needs erfc through an exponential above
+z = 1, about twice the operations. The per-op numbers below suggest that
+might cost little (prefill GeGLU now runs at two thirds of membw), but
+nothing downstream can see 3.8e-7, and the nll below says so, so it is
+priced here and not built.
+
+The shipped kernel, swept over every float x on pi5c with b = 1 against
+ref's loop on the board's own `erff` (`tests/gsweep`, scratch): 0.66% of
+all floats differ in any bit (most floats are too small or too large for
+erf to matter); worst **5.31e-7 of |x|/2** (x = 5.384, where 1 + erf also
+rounds), i.e. the activation is within 2.7e-7 of |x| of ref's everywhere;
+4.64e-7 of |x|/2 from gelu in double, where ref itself is 2.17e-7 from it.
+kcheck's metric (error against double, less 2.4e-7 of |want| for the two
+products) reads 3.84e-7 at worst over every float against its bound of
+6e-7. gelu(+-0), the saturation (exactly x, and -0, at kcheck's points past
+|x| = 6), inf, -inf (NaN, as ref: -inf * 0) and NaN all match ref.
+
+## G1 measured
+
+**Output**: the plumbing commit (neon, avx2, ref and neon-dp all on ref's
+loop) is md5-identical to `de40d9f` on both Spark files (`logits --all`
+over a README prompt, last-position logits on two prompts, two greedy
+continuations), on the desktop's avx2 build and on pi5c's neon-dp build;
+the `neon` backend built on pi5c with the vector kernel in the tree is
+identical to its base as well. With the vector erf on neon-dp, every logit
+hash moves (it is not bit-exact) and both greedy continuations stay
+identical on both files. How far the last-position distribution of a
+5-token prompt ("The capital of France is", top 50) moves, max |d logprob|:
+
+| | 1.7B | 4B |
+|---|---|---|
+| base against G1, the shipping int8 path | 0.295 | 0.633 |
+| base, int8 path against its own fp32 path (`PN_NO_I8`) | 0.221 | 0.430 |
+| base against G1, both on the fp32 path | 0.0026 | 0.0022 |
+
+A 3e-7 change amplifies to 2e-3 even on the fp32 path (the fp16 KV cache
+rounds it to a step of 2^-11 somewhere), and on the int8 path it moves an
+activation across a quantisation step and the answer by as much as
+quantisation itself moves it. So a short prompt's logits are not the
+instrument for a change this size; the paired nll over 8192 positions is. `tests/kcheck` 0 failures on pi5c (geglu at the
+4B and 1.7B widths: 2.4e-7 and 2.3e-7 of x*b/2; the points 1.0e-7).
+
+**Quality**: `pinfer ppl --dump-nll` over 8192 positions of the pinfer
+design brief (`~/ppl.txt`), `-c 8192`, base (A) against G1 (B),
+`pinfer-tools nllcmp`:
+
+| | ppl A | ppl B | difference | paired s.e. | t |
+|---|---|---|---|---|---|
+| spark-x2.5-1.7b | 14.5172 | 14.5061 | -0.0008 nats | 0.0007 | **-1.03** |
+| spark-x2.5-4b | 9.6304 | 9.6325 | +0.0002 nats | 0.0006 | **+0.36** |
+
+|t| < 2 on both: indistinguishable.
+
+**Per op**: the timing build (`clock_gettime` around `pn_geglu`, split by
+width; not committed) of `de40d9f` (At) and G1 (Bt), two ABBA quads a
+file, 21:37-21:44, 52.7 -> 63.1 C, 0x0, 100.00% resident, `--no-warm
+--draft 0`. Prefill is the 216 (1.7B) / 280 (4B) chunk-wide calls of one
+512-token bench, decode the 64-token run's calls (plus the prompt's last
+column on the last layer):
+
+| ms, median of 4 [range] | At | Bt | change |
+|---|---|---|---|
+| 1.7B GeGLU, 512-token prefill | 247.1 [246.4-250.6] | **130.0** [127.5-132.7] | **-117 ms, -47%** |
+| 1.7B GeGLU, a decode token | 0.881 [0.863-0.947] | **0.436** [0.401-0.450] | -0.45 ms, -51% |
+| 1.7B bench prefill / decode | 7054.6 / 7153.4 | 6926.1 / 7088.0 | **-1.82%** / -0.91% |
+| 4B GeGLU, 512-token prefill | 497.2 [492.7-501.4] | **284.4** [280.7-289.1] | **-213 ms, -43%** |
+| 4B GeGLU, a decode token | 1.448 [1.431-1.518] | **0.683** [0.633-0.717] | -0.77 ms, -53% |
+| 4B bench prefill / decode | 16500.9 / 13560.8 | 16209.2 / 13598.2 | **-1.77%** / +0.28% |
+
+Every Bt run is below every At run on both ops of both files. Prefill
+GeGLU now moves 92.0 M (1.7B) and 183.5 M (4B) elements at 12 bytes each
+(read a, read b, write a) in 130 and 284 ms: 8.5 and 7.7 GB/s, two
+thirds of the four-reader membw for a pass whose 5-8 MB chunk does not fit
+the 2 MB L3, so most likely the memory and not the erf is most of what it
+costs now; the prediction of ~60 ms assumed it would stay compute bound. Decode is 6656 / 10240 elements a call, 15-19 us
+a call on four cores, most of which is the dispatch.
+
+**End to end**: the shipping build, ABBA x3 on each file, with a relinked
+same-code control: C is G1's tree with neon-dp's `pn_k_geglu` put back to
+ref's scalar loop, which links byte-identical to the plumbing commit
+(`7f22481`, md5 of the binary e7639eca2c48 both): the same bits as A,
+checked by hash, and a different link.
+21:44-22:04, 52.7 -> 63.1 C, 0x0 every quad, 2.4 GHz, 100.00% resident
+both ends, `-c 2048 --no-warm --draft 0`, membw 13.83/13.27/12.89/12.41
+-> 13.82/13.45/12.97/12.34:
+
+| | prefill ms, A (6) | B (6) | by quad | decode ms, A | B | by quad | score |
+|---|---|---|---|---|---|---|---|
+| 1.7B, A vs G1 | 7032.6 [7022.4-7164.1] | 7017.0 [6992.7-7044.6] | -0.26 / -0.24 / -1.26% | 7136.9 | 7158.2 (+0.30%) | +0.99 / +0.35 / -0.18 | -0.17% |
+| 1.7B, A vs control | 7095.0 [7023.6-7143.6] | 7084.6 [7029.0-7180.3] | -1.07 / +0.83 / +0.40% | 7118.5 | 7132.4 (+0.20%) | +1.39 / -2.28 / +1.28 | -0.11% |
+| 4B, A vs G1 | 16362.4 [16329.2-16466.3] | **16151.9** [16128.9-16236.8] | **-1.50 / -1.14 / -1.21%** | 13658.0 | **13529.2 (-0.94%)** | -1.11 / -1.36 / -0.64 | **+1.04%** |
+| 4B, A vs control | 16423.2 [16303.3-16617.5] | 16409.8 [16371.7-16441.5] | -0.23 / -0.60 / -0.09% | 13618.3 | 13582.2 (-0.27%) | -0.21 / -0.67 / -0.55 | +0.22% |
+
+- **4B**: prefill -1.29%, every quad -1.1 to -1.5%, ranges disjoint, where
+  the control's quads read -0.1 to -0.6%. Outside the control. Decode
+  -0.94% is more than the op's 0.77 ms (0.36% of a token) accounts for;
+  the rest is the -0.2 to -0.7% the control shows on decode.
+- **1.7B**: prefill -0.22%, decode +0.30%, **inside the control's spread**
+  (its quads read -1.1 to +0.8% prefill and -2.3 to +1.4% decode on the
+  same code). The per-op saving, 117 ms, is 1.7% of this prefill, and the
+  timing build (another link of the same source) shows all of it end to
+  end (-1.82%); this link of G1 does not. That is the gcc 12 layout
+  effect the section above measured at 2-3% on LFM, in the other
+  direction here: in the shipping binaries `mm_worker` sits at 0 mod 64 in
+  A and C and at 32 in G1, but also at 32 in the timing G1 that shows the
+  full gain, so that alone is not it. Not chased further.
+
+**Kept.** The per-op win is unambiguous on both files (-43 to -47% of the
+op at prefill, -51 to -53% at decode, no overlap in any range), the nll
+is indistinguishable on both (t -1.03, +0.36), the 4B moves outside its
+control by +1.04% of score, and the kernel is 60 lines in the one file
+allowed to be dense, next to the `silu4` it mirrors. The 1.7B's
+end-to-end number is inside the control and is recorded as that.

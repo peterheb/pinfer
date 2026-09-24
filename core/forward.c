@@ -26,10 +26,6 @@
 
 /* exact float sigmoid, matching a numpy reference's expf path */
 static inline float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
-/* the erf form of GELU, not the tanh approximation: the two differ by up to
- * 1e-3 of the activation, which is larger than the quantisation error the
- * whole file is trying to keep track of */
-static inline float geluf(float x) { return 0.5f * x * (1.0f + erff(x * 0.70710678118654752f)); }
 
 /* The sum of squares is accumulated in double. It costs nothing - one norm is
  * `hidden` adds against a matmul's millions - and it makes the norm the one
@@ -788,7 +784,7 @@ static void ew_swiglu(void *ud, uint32_t i0, uint32_t i1) {
 }
 static void ew_geglu(void *ud, uint32_t i0, uint32_t i1) {
     pair_job *j = ud;
-    for (uint32_t i = i0; i < i1; i++) j->a[i] = geluf(j->a[i]) * j->b[i];
+    pn_k_geglu(j->a + i0, j->b + i0, i1 - i0);
 }
 
 void pn_add(pn_ctx *c, float *a, const float *b, size_t n) {

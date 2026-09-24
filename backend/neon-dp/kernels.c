@@ -187,6 +187,67 @@ void pn_k_swiglu(float *a, const float *b, uint32_t n) {
     }
 }
 
+/*
+ * erf(z), four lanes, as z*P(z^2)/Q(z^2): a (5,5) rational fitted minimax on
+ * [0, 3.9192059] with P's constant pinned to 2/sqrt(pi), so that erf(z) goes
+ * to z*2/sqrt(pi) at zero as it should. Past 3.9192059 = 0x407ad444, erf is
+ * within half an ulp of 1 and erff itself returns 1, so this returns +-1
+ * there by a select, not by the rational's own value (which reads 0.99999994
+ * at the edge, and 1 - s left at that would make gelu(-1e6) = -0.03 instead
+ * of -0). NaN is not selected and comes through.
+ *
+ * Error, by exhaustive sweeps of every float (the GeGLU section of CLIMB.md):
+ * at most 3.8e-7 from erf, 6 ulp of 1, near z = 3.6. That is the fp32
+ * evaluation, not the fit: the same coefficients in double are 3.3e-8 from
+ * erf, and a quotient of two sums near 110 cannot come out closer than a
+ * few of their ulp. Getting under it means erfc through an exponential
+ * above z = 1, about twice the work. Through gelu the error is scaled by
+ * x/2: pn_k_geglu is at most 2.7e-7 of |x| from ref's answer on the Pi's
+ * glibc, for every float x - four orders under the int8 step the w_down
+ * quantiser rounds it to next - and the paired nll on both Spark files is
+ * the gate (t in CLIMB.md).
+ */
+static inline float32x4_t erf4(float32x4_t z) {
+    float32x4_t t = vmulq_f32(z, z);
+    float32x4_t p = vdupq_n_f32(2.050024970e-06f);
+    p = vfmaq_f32(vdupq_n_f32(2.845951194e-04f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(3.758504464e-03f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(5.272922157e-02f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(1.902540957e-01f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(1.128379226e+00f), p, t);
+    float32x4_t q = vdupq_n_f32(3.807507288e-05f);
+    q = vfmaq_f32(vdupq_n_f32(1.160507130e-03f), q, t);
+    q = vfmaq_f32(vdupq_n_f32(1.495621507e-02f), q, t);
+    q = vfmaq_f32(vdupq_n_f32(1.140461536e-01f), q, t);
+    q = vfmaq_f32(vdupq_n_f32(5.019414441e-01f), q, t);
+    q = vfmaq_f32(vdupq_n_f32(1.0f), q, t);
+    float32x4_t r = vdivq_f32(vmulq_f32(z, p), q);
+    float32x4_t one = vbslq_f32(vdupq_n_u32(0x80000000u), z, vdupq_n_f32(1.0f));
+    return vbslq_f32(vcageq_f32(z, vdupq_n_f32(3.9192059040069580078125f)), one, r);
+}
+
+/* gelu(x) * b, four lanes: ref's expression with erf4 in place of erff */
+static inline float32x4_t geglu4(float32x4_t x, float32x4_t b) {
+    float32x4_t s = vaddq_f32(vdupq_n_f32(1.0f),
+                              erf4(vmulq_f32(x, vdupq_n_f32(0.70710678118654752f))));
+    return vmulq_f32(vmulq_f32(vmulq_f32(vdupq_n_f32(0.5f), x), s), b);
+}
+
+/* a = gelu(a) * b over a run of activations, with the tail through a
+ * zero-padded vector as pn_k_swiglu has it, so that where pn_parallel_for
+ * cuts the run does not change a bit. */
+void pn_k_geglu(float *a, const float *b, uint32_t n) {
+    uint32_t i = 0;
+    for (; i + 4 <= n; i += 4)
+        vst1q_f32(a + i, geglu4(vld1q_f32(a + i), vld1q_f32(b + i)));
+    if (i < n) {
+        float t[4] = { 0, 0, 0, 0 }, u[4] = { 0, 0, 0, 0 };
+        for (uint32_t j = 0; i + j < n; j++) { t[j] = a[i + j]; u[j] = b[i + j]; }
+        vst1q_f32(t, geglu4(vld1q_f32(t), vld1q_f32(u)));
+        for (uint32_t j = 0; i + j < n; j++) a[i + j] = t[j];
+    }
+}
+
 /* --------------------------------------------------------- gemv policy -- */
 
 /* A decode-step matmul reads every weight once and uses it once, so it goes
