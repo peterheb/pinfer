@@ -130,8 +130,12 @@ void pn_k_swiglu(float *a, const float *b, uint32_t n);
  * Spark-X2.5-4B runs 368640 of them a decode token and 189 million a
  * 512-token prefill.
  *
- * ref is the platform's erff. A backend may answer with an approximation a
- * few ulp of 1 from erf; the one that does says so in its own CLIMB.md with
+ * ref is the platform's erff, which is not one function everywhere: the
+ * desktop's glibc 2.43 answers within half an ulp of erf over the whole float
+ * range and the Pi's 2.36 within one (the exhaustive sweep in the GeGLU
+ * section of backend/neon-dp/CLIMB.md). So no vector erf can be bit-exact
+ * against ref on every board, and a backend may answer with an approximation
+ * a few ulp of 1 from erf; the one that does says so in its own CLIMB.md with
  * the error bound and the ppl t that clears it. The operations around erf -
  * the 1/sqrt2, the 1 + erf, the half and the two products - stay ref's, in
  * ref's order, so that erf is the only thing that differs. */

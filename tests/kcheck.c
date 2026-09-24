@@ -614,9 +614,10 @@ static void check_silu_points(void) {
  * so it is measured and bounded in units of 0.5*|x|*|b|. In those units a
  * backend's error is its erf's error plus ref's own roundings around it: the
  * product x/sqrt2 moves erf by at most 3e-8 and 1 + erf rounds by half an
- * ulp of [1, 2), 6e-8. glibc's erff is under one ulp of 1 (6e-8), and the
- * bound is 6e-7, ten ulp of 1: room for a vector erf a few ulp out, which a
- * wrong coefficient or a lost saturation would blow through by orders.
+ * ulp of [1, 2), 6e-8. neon-dp's rational is 3.8e-7 from erf at worst (an
+ * exhaustive sweep, backend/neon-dp/CLIMB.md), glibc's erff under one ulp of
+ * 1 (6e-8), so the sum is under 4.7e-7 and the bound is 6e-7: ten ulp of 1,
+ * which a wrong coefficient or a lost select would blow through by orders.
  * The two products after it each round by half an ulp of the result, which
  * is the relative part, 2.4e-7 of |want| (twice what they can reach).
  *
