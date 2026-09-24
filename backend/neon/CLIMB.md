@@ -1066,3 +1066,66 @@ kernels as they are now and on this install, a core supplies 2.2-2.7 GB/s of
 dot, and two readers is where the bus saturates without the readers
 fighting over it. The A53 table at the top of this file is inside its noise
 at two and is not re-measured here.
+
+## Where a prefill goes now (`de40d9f` + a1 + a3 + a4)
+
+A timing build (`clock_gettime` around each core op, not committed), one
+512-token prefill, `--draft 0`, per matrix shape (rows x cols, type), ms, and
+the MAC rate per core that implies:
+
+| file | matrix | ms | share | MAC/cycle/core |
+|---|---|---|---|---|
+| llama-3.2-1b (22.0 s) | gate, up 8192 x 2048 q4_k | 9495 | 43% | 4.03 |
+| | **w_down 2048 x 8192 q6_k** | **7525** | **34%** | **2.53** |
+| | wq, wo 2048 x 2048 q4_k | 2427 | 11% | 3.9 |
+| | attention | 1400 | 6.4% | |
+| minicpm5-2b (46.7 s) | gate, up 6144 x 2048 q4_k | 20823 | 45% | 4.0 |
+| | **w_down 2048 x 6144 q4_k** | **6713** | 14% | **2.8** |
+| | **w_down 2048 x 6144 q6_k** | **6354** | 14% | **2.9** |
+| | attention | 3583 | 7.7% | |
+| k2-horizon-0.9b (20.8 s) | gate, up 5120 x 1536 q4_k | 8475 | 41% | 3.7 |
+| | **w_down 1536 x 5120 q4_k / q6_k** | 2453 / 2390 | 23% | 3.2 / 3.3 |
+| | attention | 2518 | 12% | |
+| qwen3.5-0.8b (12.8 s) | 3584 x 1024 q6_k | 3455 | 27% | 3.8 |
+| | 1024 x 3584 q6_k | 1905 | 15% | 3.4 |
+| | gated delta / conv SiLU | 1199 / 479 | 9.4% / 3.7% | |
+
+The same kernel runs a third slower on the long rows. `dotbench` says the
+same thing on one core: the q6_k panel reads 3.9 MAC/cycle at cols 1024 and
+3.1-3.5 at cols 6144. A four-row panel of an 8192-wide row is 32 KB of int8
+plus 8 KB of scales, and the A72's L1D is 32 KB and two-way, so every
+four-column pass over it comes back from L2.
+
+**a10 — slice the panels along k.** Run the panel over a slice of the row
+(a few thousand weights) for every column of the chunk, park the four rows'
+partial sums in `out`, and pick them up for the next slice. The FMA chain
+into each accumulator is the same sequence in the same order — a float
+stored and reloaded is the same float — so it is bit-exact. Predict the
+long-row matmuls at the short-row rate: llama-3.2-1b w_down 7.5 -> ~5.3 s,
+**prefill -8 to -10%**; minicpm5-2b and k2 **-4 to -6%**; qwen3.5-0.8b
+(3584 wide) -1 to -3%; decode untouched.
+
+## a10 measured on one core: refuted, and the long-row gap is not L1 capacity
+
+`dotbench`, T = 64, cycles per 256 weights, three alternations of the
+committed kernel (A) against a k-sliced one (B; PN_KSLICE = 2048 weights,
+the first slice's accumulators a literal zero so a short row runs its old
+loop):
+
+| rows x cols | A | B |
+|---|---|---|
+| q6_k, 8 x 8192 | 88.5 / 92.7 / 91.5 | 91.6 / 92.4 / 87.9 |
+| q4_k, 8 x 6144 | 74.0 / 73.3 / 68.7 | 81.8 / 71.3 / 72.0 |
+| q4_k, 12 x 2048 | 62.6 - 64.1 | **70.5 - 73.4** |
+| q6_k, 24 x 1024 | 67.5 - 67.8 | **74.1 - 74.7** |
+
+Slicing buys nothing on the long rows, and splitting each panel into an
+always-inline pass with a `first` flag costs the short rows 10-12% of
+codegen they did not need to lose. Two side probes, same tool: interleaving
+the q6_k panel's four rows [run][row] so no two rows sit 8 KB apart made
+cols 8192 2.8 -> 3.1 MAC/cycle and cols 1024 **3.77 -> 3.47**; padding the
+activation stride by 64 or 256 bytes moved nothing. `dotbench` single runs
+also wander by ~5% between invocations (a fresh buffer is a fresh physical
+placement against a two-way L1), which is why every row above is three
+alternations. Reverted; the long-row gap is recorded, not explained: it is
+not the panel's L1 footprint, not the activation stride, and not the pack.
