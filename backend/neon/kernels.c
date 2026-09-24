@@ -36,6 +36,7 @@
 #endif
 
 #include <arm_neon.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -1451,20 +1452,45 @@ void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
  * spinning long enough not to park while they sit a matmul out, two readers
  * against four take -2.8% (LFM2.5-230M), -4.1% (350M), -6.5% (1.2B) and
  * -4.4% (2.6B) off a decode token, and leave the all-q6_k Spark-X2.5-1.7B
- * where it was (backend/neon/CLIMB.md, C2). The Pi 400 and the Pi 3 measured
- * two and four within 3% of each other, with the old 78 us spin that charged
- * two readers a futex wake per matmul; they are to be re-asked, the Pi 3
- * especially, whose A53 decode dots were 1.9-4x inside the four-reader byte
- * budget and so near their issue limit at two. PN_GEMV_THREADS overrides;
- * read once, because this is on the path of every matmul of every token. */
-int pn_k_gemv_threads(int n_pool, int q6k_file) {
-    (void)q6k_file;   /* the all-q6_k file is flat either way (C2) */
-    static int env = -1;
+ * where it was (backend/neon/CLIMB.md, C2). The Pi 400 agrees on four llama
+ * and qwen3.5 files, the all-q6_k Qwen3.5-0.8B included (-2.3%).
+ *
+ * One core answers differently. The A53 (Pi 3, Zero 2 W) is in order, and
+ * its decode dots sit only 1.5x (q6_k) and 1.9x (q4_0) inside their byte
+ * budget at four readers (CLIMB.md, "What the A53 actually issues"), so at
+ * two a core cannot keep up with its half of the bytes. Three of four is the
+ * answer there for every type with an unpack, and q8_0, 3.7x inside, still
+ * wants two. On a Pi 3, against two readers: Granite 4.0-350m (q6_k) -12.8%
+ * of a decode token, Qwen3.5-0.8B (q6_k) -12.0%, MiniCPM5-1B (q4_k) -11.5%,
+ * LFM2.5-350M (q4_0) -2.8%, LFM2.5-230M (q4_0) +0.6%; SmolLM2-135M (q8_0)
+ * would lose 4.7% at three (CLIMB.md, the A53 verification). The core is
+ * read from MIDR_EL1, which Linux exposes; where it cannot be read the answer
+ * is the A72's. PN_GEMV_THREADS overrides; all of this is read once, because
+ * this is on the path of every matmul of every token. */
+static int pn_cpu_is_a53(void) {
+#ifdef __linux__
+    FILE *f = fopen("/sys/devices/system/cpu/cpu0/regs/identification/midr_el1", "r");
+    if (!f) return 0;
+    unsigned long long midr = 0;
+    int ok = fscanf(f, "%llx", &midr) == 1;
+    fclose(f);
+    /* implementer 0x41 (Arm), part number 0xd03 (Cortex-A53) */
+    return ok && ((midr >> 24) & 0xff) == 0x41 && ((midr >> 4) & 0xfff) == 0xd03;
+#else
+    return 0;
+#endif
+}
+
+int pn_k_gemv_threads(int n_pool, uint32_t main_type) {
+    static int env = -1, a53 = 0;
     if (env < 0) {
         const char *e = getenv("PN_GEMV_THREADS");
         env = e ? atoi(e) : 0;
+        a53 = pn_cpu_is_a53();
     }
-    int v = env > 0 ? env : (n_pool > 2 ? n_pool / 2 : n_pool);
+    int half = n_pool > 2 ? n_pool / 2 : n_pool;
+    int dflt = a53 && main_type != PN_Q8_0 ? n_pool - n_pool / 4 : half;
+    int v = env > 0 ? env : dflt;
     if (v < 1) v = 1;
     return v > n_pool ? n_pool : v;
 }

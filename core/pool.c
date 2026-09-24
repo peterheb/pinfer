@@ -21,9 +21,14 @@
 /* How many polls "long enough" is. The longest wait inside a step is a decode
  * matmul that runs on fewer readers than the pool has workers: the rest are
  * idle for all of it, 0.2 to 3 ms on a Pi 4, and one that has parked costs
- * the next op a futex wake. A poll is 3.9 ns on a Pi 4's A72, so this is
- * about 4 ms there. At 20000 polls (78 us) LFM2.5-350M at two readers of four
- * lost 4-6% of its decode token to the wakes (backend/neon/CLIMB.md, R2). */
+ * the next op a futex wake. A poll is 3.9 ns on a Pi 4's A72 and 3.6 on a
+ * Pi 3's A53, so this is about 4 ms on either. At 20000 polls (78 us)
+ * LFM2.5-350M at two readers of four lost 4-6% of its decode token to the
+ * wakes on the Pi 4B, and on the Pi 3 the long spin is 0.4-6% faster at every
+ * reader count. The price is heat, since an idle core spins instead of
+ * parking: over 17 minutes of decode a heatsinked Pi 3 ran 6 C warmer at two
+ * readers of four, and 1 C warmer than the short spin at four, at the three
+ * it reads with (backend/neon/CLIMB.md, R2 and the A53 verification). */
 #ifndef PN_POOL_SPIN
 #define PN_POOL_SPIN 1000000
 #endif

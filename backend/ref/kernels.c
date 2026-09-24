@@ -39,7 +39,7 @@ size_t pn_k_scratch_bytes(uint32_t widest_cols) { (void)widest_cols; return 0; }
 /* Memory policy is a property of a machine, and this backend has none: it is
  * the one that runs everywhere, so it makes no claim about how many readers
  * the DRAM wants. */
-int pn_k_gemv_threads(int n_pool, int q6k_file) { (void)q6k_file; return n_pool; }
+int pn_k_gemv_threads(int n_pool, uint32_t main_type) { (void)main_type; return n_pool; }
 
 /* -------------------------------------------------- activation quant --- */
 

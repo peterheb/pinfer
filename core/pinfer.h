@@ -121,11 +121,12 @@ typedef struct pn_model {
     pn_rope_spec  rope[PN_MAX_ROPE];
     uint32_t n_rope;
     uint32_t max_act;         /* widest matmul output per token (scratch rows) */
-    /* 1 when at least 90% of the file's matrix bytes are q6_k. Such a file
-     * decodes fastest on three readers of four where every other file wants
-     * two (backend/neon-dp/CLIMB.md, the reader count per file); the backend's
-     * pn_k_gemv_threads takes it as a hint. */
-    int      q6k_file;
+    /* The weight type that holds most of the file's matrix bytes. A decode
+     * dot's work per byte depends on it, and a core too slow to stream its
+     * share from half the pool wants more readers: on a Pi 3's A53 every
+     * type with an unpack does, and q8_0 does not (backend/neon/kernels.c,
+     * pn_k_gemv_threads). The backend takes it as a hint. */
+    uint32_t main_type;
     uint32_t widest;          /* widest matmul input (cols) */
     pn_tensor embedding, final_norm, lm_head;
     void     *layers;         /* the arch's own per-layer tensor slots */
