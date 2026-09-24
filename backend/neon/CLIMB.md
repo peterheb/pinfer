@@ -8,13 +8,13 @@ are the cheapest thing to hand the next person.
 
 ## The boards
 
-| | Pi 400 (`pi4`) | Pi 3 (`pi3`) | Pi 5 (`syl-demo`) |
-|---|---|---|---|
-| cores | 4 x Cortex-A72 | 4 x Cortex-A53 | 4 x Cortex-A76 |
-| ISA | ARMv8.0, `fp asimd` | ARMv8.0, `fp asimd` | ARMv8.2 + dotprod + fp16 |
-| RAM | 4 GB | 905 MB | 8 GB |
-| gcc | 12.2 | 14.2 | 14.2 |
-| `membw` peak | **3.65 GB/s** | **2.60 GB/s** | 13.4 GB/s |
+| | Pi 400 (`pi4`) | Pi 3 (`pi3`) | Pi 5 (`syl-demo`) | Pi 4B (`pi4b`) |
+|---|---|---|---|---|
+| cores | 4 x Cortex-A72 | 4 x Cortex-A53 | 4 x Cortex-A76 | 4 x Cortex-A72, 1.8 GHz |
+| ISA | ARMv8.0, `fp asimd` | ARMv8.0, `fp asimd` | ARMv8.2 + dotprod + fp16 | ARMv8.0, `fp asimd` |
+| RAM | 4 GB | 905 MB | 8 GB | 4 GB, USB SSD |
+| gcc | 12.2 | 14.2 | 14.2 | 12.2 (Debian 12) |
+| `membw` peak | **3.65 GB/s** | **2.60 GB/s** | 13.4 GB/s | **4.27 GB/s** (2026-09-23) |
 
 The first two are the targets. The Pi 5 appears only where it was used to
 develop against before a board existed; it runs this code at `-march=armv8-a`,
@@ -721,6 +721,520 @@ the 1e-4.
 
 ---
 
+# 2026-09-23 — LFM2.5 and Spark-X2.5 on a Pi 4B (`pi4b`)
+
+Board: **Raspberry Pi 4 Model B Rev 1.5** (hostname `pi4argon`), 4x Cortex-A72
+at 1.8 GHz, 4 GB, Argon case, USB SSD. Debian 12 bookworm, kernel 6.12.109,
+EEPROM 2026-05-17, **gcc 12.2.0**, `-march=armv8-a -mtune=native`, governor
+`performance` (forced by `cpu-performance.service`, checked before every
+window). Tree `16beb7e` for the first baselines, `e62fe18` for everything
+after. `tests/membw` reads **4.24 / 4.27 / 4.06 / 3.97 GB/s** at 1-4 readers
+at 39 C, and 4.16 / 4.11 / 3.95 / 3.88 after a 16-minute bench batch at 53 C.
+This is a different board from the Pi 400 above (older OS, 3.65 GB/s): none of
+that section's numbers carry over.
+
+Files, all copied from the fleet's `models/`:
+
+| file | type | MB read/token | kv/token/pos | G (q heads / kv head) |
+|---|---|---|---|---|
+| `lfm2.5-230m.pnf` | q4_0, q8_0 tied head | 161.7 | 12.0 KB | 2 |
+| `lfm2.5-350m.pnf` | q4_0, q8_0 tied head (70 MB of the 232) | 231.9 | 12.0 KB | 2 |
+| `lfm2.5-1.2b.pnf` | q4_0, q8_0 tied head | 723.4 | 12.0 KB | 4 |
+| `lfm2.5-2.6b.pnf` | q4_0, q8_0 tied head | 1642.7 | 16.0 KB | 4 |
+| `spark-x2.5-1.7b.pnf` | all q6_k (1406 MB file) | 1402.6 | 14.0 KB (hd 256) | 4 |
+
+Window discipline for every row below: governor checked, cooled under 55 C,
+page cache dropped, the file read once and `tests/resident` at 100%, then A B B
+A with `--no-warm --draft 0`, 512 prefill / 64 decode, `get_throttled` and
+`measure_temp` at both ends and `scaling_cur_freq` sampled every 0.5 s (never
+below 1.8 GHz in any window here). Milliseconds.
+
+## Baseline at `16beb7e`, and the ceiling
+
+One quad per file with the **same binary on both sides**, so its spread is the
+instrument's: 17:17-17:33, 39.9 -> 54.0 C, 0x0.
+
+| file | prefill ms (4) | decode ms (4) | prefill tok/s | decode tok/s |
+|---|---|---|---|---|
+| lfm2.5-230m | 4216.7 .. 4336.5 | 2877.9 .. 2889.4 | 119.4 | 22.2 |
+| lfm2.5-350m | 7214.6 .. 7467.4 | 4096.7 .. 4154.3 | 70.2 | 15.5 |
+| lfm2.5-1.2b | 25719.0 .. 26735.4 | 12773.0 .. 12904.7 | 19.2 | 5.0 |
+| spark-x2.5-1.7b | 57025.1 .. 58892.0 | 24203.6 .. 24301.2 | 8.9 | 2.6 |
+| lfm2.5-2.6b | 59618.2 .. 61842.4 | 28625.5 .. 28766.7 | 8.4 | 2.2 |
+
+Prefill's run-to-run is 2-4% on one binary; decode's is under 1%.
+
+`bytes / membw`, against the four-reader 3.97 GB/s the engine runs at and the
+two-reader 4.27 peak:
+
+| file | decode ms/token | floor at 3.97 | of it | floor at 4.27 | of it |
+|---|---|---|---|---|---|
+| lfm2.5-230m | 45.0 | 40.7 | 90.5% | 37.9 | 84.2% |
+| lfm2.5-350m | 64.5 | 58.4 | 90.5% | 54.3 | 84.2% |
+| lfm2.5-1.2b | 200.4 | 182.2 | 90.9% | 169.4 | 84.5% |
+| lfm2.5-2.6b | 448.1 | 413.8 | 92.3% | 384.7 | 85.8% |
+| spark-x2.5-1.7b | 378.7 | 353.3 | 93.3% | 328.5 | 86.7% |
+
+The KV cache at the bench's positions (512-576) adds 6.5 MB a token on LFM2
+and about 29 MB on Spark (7 full layers x 544 positions and 21 sliding layers
+x 512, 2 KB each), which is 7 ms of Spark's 25 ms gap.
+
+## The engine against the instruments
+
+`tests/gemvbench` (one decode step's matmuls and nothing else, the engine's
+row split, barrier per matrix, medians of the last four of five passes):
+
+| file | 4 readers | 3 | 2 | 4, no barrier |
+|---|---|---|---|---|
+| lfm2.5-350m (93 matrices, 232.9 MB) | 63.2 ms, 3.69 GB/s | 62.1 | **59.6, 3.91** | 62.7 |
+| lfm2.5-1.2b (93, 725.4 MB) | 198.5 ms, 3.66 GB/s | 188.7 | **181.8, 3.99** | 191.4 |
+| spark-x2.5-1.7b (197, 1400.3 MB) | 369.9 ms, 3.79 GB/s | 364.8 | 362.9 | 364.7 |
+
+**On the q4_0 files two readers stream 6-9% faster than four**, which is
+`membw`'s shape (4.27 against 3.97). The all-q6_k file barely moves.
+
+A timing build (`clock_gettime` around every op in `arch/lfm2.c` and
+`arch/spark.c`, not committed), `e62fe18`, one run each:
+
+| per decode token, ms | 350m | 1.2b | spark-1.7b |
+|---|---|---|---|
+| bench decode | 63.6 | 198.0 | 375.8 |
+| layer matmuls | 42.6 | 188.2 | 305.7 |
+| lm_head + embed row (the remainder) | 18.2 | 36.1 | 57.5 |
+| attention | 2.04 | 2.49 | **10.55** |
+| shortconv | 0.15 | 0.37 | — |
+| SwiGLU / GeGLU | 0.38 | 0.89 | 1.18 |
+| norms, adds, rope, head gate | 0.23 | 0.45 | 0.83 |
+
+The 350m's tied head is q8_0 (70 MB, 30% of its bytes) and reads at 3.9 GB/s,
+on its floor. Decode on these files is the matmuls and their reader count;
+Spark adds 10.6 ms of attention against a ~7 ms KV read.
+
+| per 512-token prefill, ms | 350m | 1.2b | spark-1.7b |
+|---|---|---|---|
+| total | 7305 | 26834 | 58422 |
+| matmuls | 6547 (90%) | 24390 (91%) | 55303 (95%) |
+| attention | 332 | 580 | 2297 |
+| shortconv | 183 | 665 | — |
+| SwiGLU / GeGLU | 179 | 309 | 509 |
+| norms, adds, rope | 64 | 143 | 314 |
+
+Prefill is the panel (q4_0) or the unpacked-row q6_k path, and nothing else is
+over 4%.
+
+## What the A72 issues (`tests/isabench 3 10`, cpu0, 1800 MHz both ends)
+
+| | ins/cyc | |
+|---|---|---|
+| `smull v.8h`, `smlal2 v.8h`, `sadalp v.4s` | 1.00 | one a cycle, and accumulate forwarding: one `smlal` chain also runs at 1.00 |
+| `add`/`and`/`zip1`/`addp v.16b`, `movi` | 1.48 | |
+| `add v.8b`, `fmla v.2s` (64-bit) | 2.00 | |
+| `fmla v.4s` | 1.00 | the 128-bit FP op takes both halves |
+| `scvtf v.4s`, `fcvtl`, `fcvtn`, `mla v.4s` | **0.50** | two cycles each |
+| `tbl v.16b` | 0.66 | |
+| `ldr q`, `ldr d` | 1.00; mixed with 8 `smull` the loads are free | |
+| `fdiv v.4s` | 0.076 | 13 cycles |
+| panel block, five-op nibble MAC (1024 MACs) | | **3.90 MAC/cycle** (six-op: 3.32) |
+
+So on this core a 128-bit vector op costs about one cycle whichever it is,
+with SCVTF and FCVTL at two, and the loads hide. The prefill panel is bound by
+the number of vector instructions it issues per MAC, and every op taken out of
+the inner block is worth its share.
+
+## Hypotheses, written before the edit
+
+| | | |
+|---|---|---|
+| H8 | **The panel's nibble MAC drains each row's int16 products with its own SADDLP and then folds the four rows' int32 lanes with three ADDP.4s.** A nibble product is at most 15 x 127 = 1905 and a row's int16 lane holds four, so the fold can happen in int16 first: ADDP.8h (t0,t1), ADDP.8h (t2,t3), ADDP.8h of those - each lane then carries sixteen products, at most 30480 < 32767 - and one SADDLP gives the four row sums. Seven ops become four per column per block, of about 28. Integer sums are exact, so bit-identical. Predict the q4_0 panel **+8 to +11%** in `gemvbench` T=64 and LFM2 prefill **+6 to +9%**; decode untouched |
+| R | **Two decode readers instead of four** (`PN_GEMV_THREADS=2`, no code yet): `gemvbench` says -6 to -9% of the matmul time on the q4_0 files. The Pi 400 measured 2/3/4 within 3% of each other on an older OS, and the engine's other ops take the pool as well, so the engine may not see it. Predict decode **+4 to +7%** on the LFM2 files, flat on Spark, prefill untouched |
+
+### H8 measured: prefill +10 to +13% on the three q4_0 files, bit-identical
+
+`pinfer logits --all` over 70 ids on lfm2.5-350m: md5 identical to `e62fe18`.
+`tests/kcheck` 0 failures with lfm2.5-350m, lfm2.5-1.2b and spark-x2.5-1.7b on
+the command line. `gemvbench` T=64, rowdiv 4, four threads, lfm2.5-350m,
+builds alternating three times: **22.0-22.3 GMAC/s -> 22.8-25.1** (the H8
+build's passes are the noisier of the two). On the engine's clock, A = `e62fe18`,
+B = H8, 17:57-18:06, 49.6 -> 55.0 C, 0x0:
+
+| | prefill ms, A | B | by quad | decode ms (control) |
+|---|---|---|---|---|
+| lfm2.5-230m (6 each) | 4171.3 .. 4282.5, median 4261.4 | 3734.5 .. 3827.4, median **3782.4** | **-10.56 / -10.64 / -11.22%** | 2905.2 -> 2896.1 (-0.31%) |
+| lfm2.5-350m (6 each) | 7164.9 .. 7362.9, median 7239.2 | 6384.2 .. 6609.5, median **6492.2** | **-9.79 / -11.54 / -10.32%** | 4126.5 -> 4118.3 (-0.20%) |
+| lfm2.5-1.2b (4 each) | 25665.4 .. 26944.1, median 26695.2 | 23545.9 .. 24455.0, median **24273.2** | **-10.73 / -7.06%** | 12865.0 -> 12832.2 (-0.26%) |
+
+**Kept.** Prefill tok/s +12.7% (230m), +11.5% (350m), +10.0% (1.2b); every
+quad, ranges disjoint; decode, which never enters the panel, flat. That is
+more than three ops in 28 predicted, and why is not established here; the
+ADDPs that remain are the kind isabench issues at 1.48 a cycle where SADDLP
+issues at one. The change is in
+`PN_PANEL_COL`, so it reaches every q4_0, q4_1 and q4_k panel in the tree,
+llama and qwen3.5 files included, with the same integers.
+
+| | | |
+|---|---|---|
+| H9 | **q6_k prefill gets a four-row panel, folded in int16.** Spark-X2.5-1.7B is all q6_k, and 95% of its prefill is `pn_dot_q6k_unpacked`: one row against one column, three ops per 16 MACs plus a fold, SCVTF and two FP ops per 64 - about 3.2 MAC/cycle by the one-op-a-cycle count above. The A53 section priced a 16-weight panel at +14% and left it, because a q6_k run carries its own scale and the fold was four SADALPs deep. H8's fold removes that: a run's int16 lane holds two products of at most 32 x 127 = 4064, and two ADDP.8h levels put eight in a lane, 32512 < 32767 - exactly inside. So per run and column: four rows x (SMULL, SMLAL2), three ADDP.8h, one SADDLP, then per 32-block two SCVTF, FMUL, FMLA and one FMLA by the activation scale: ~31 ops per 128 MACs, **4.1 MAC/cycle**. Not bit-exact (the float sums associate by row instead of by run lane), so paired nll. Predict Spark prefill **+15 to +25%**, decode untouched. This path is shared with every q6_k file (Granite, Qwen3.5, the q6_k matrices of the K-quant files) |
+
+### H9 measured: Spark prefill +68%, quality indistinguishable
+
+`tests/kcheck` 0 failures (the q6_k cases run T = 1, 2, 3, 4, 7, 8, 64 at
+every width, 13 rows, so four-row panels plus a leftover row), and with
+spark-x2.5-1.7b and lfm2.5-350m on the command line. `gemvbench` T=64,
+rowdiv 8, four threads, spark-x2.5-1.7b, builds alternating three times:
+
+| | passes, ms | GMAC/s |
+|---|---|---|
+| H8 tree (one-row q6_k path) | 1009.9 1006.7 / 1006.3 1003.6 / 1005.5 1003.9 | 13.5-13.6 |
+| H9 (four-row q6_k panel) | 586.4 582.2 / 583.4 596.6 / 573.3 563.9 | **23.1-24.2** |
+
+On the engine's clock, A = `e62fe18`, B = H9 (which contains H8; Spark has
+no nibble matrix, so H8 does not reach it), 18:15-18:25, 50.6 -> 57.4 C, 0x0:
+
+| spark-x2.5-1.7b | prefill ms (4) | median | decode ms (4) | median |
+|---|---|---|---|---|
+| A | 57200.2 57315.7 57344.6 57380.5 | 57330.1 = 8.93 tok/s | 24189.2 .. 24263.8 | 24220.8 |
+| B | 33102.1 33706.5 34704.0 34762.0 | **34205.2 = 14.97 tok/s** | 24214.0 .. 24400.6 | 24349.2 (+0.53%) |
+| by quad | **-39.42 / -41.69%** | | +0.32 / +0.55% | |
+
+Paired nll, `pinfer ppl -c 4096 --dump-nll` on wikitext-2 test, `nllcmp`:
+2.6808 -> 2.6807 nats, difference -0.0001, paired se 0.0008, **t = -0.14,
+indistinguishable**. The logits are not bit-identical (position 0's top
+logit -1.4507 against -1.6526, the same top ten in the same order), which is
+the int8 path's requantisation carrying a last-bit change in one matmul
+through 28 layers, as the h5 correctness table above found for the q6_k
+kernels against the scalar loops.
+
+**Kept.** The model said 3.2 -> 4.1 MAC/cycle, +28%; the kernel moved 1.72x.
+What the count did not see: the one-row loop re-read all 64 activation
+columns - 426 KB for a 6656-wide w_down row - for every weight row, and the
+panel reads them once per four rows. That is the likelier reason, and it is
+not measured separately here. Score on this file, decode held: 8.93^0.25 x
+4.13^0.75 -> 14.97^0.25 x 4.11^0.75, **+13.3%**. This path is every q6_k
+matrix's prefill on this backend: Granite, Qwen3.5, and the q6_k heads and
+w_down of the K-quant files.
+
+## Hypotheses, second round (tree `2efeb16`: H8, H9 and main at `1546a5a`)
+
+| | | |
+|---|---|---|
+| R2 | **R's small files are the pool, not the memory.** With two readers the other two workers finish a decode matmul at once, outlast `PN_POOL_SPIN` (20000 polls, tens of microseconds) while a 0.2-1.5 ms matmul runs, and park on the condvar; the next op pays a futex wake. The 1.2B's matmuls are long enough that this is small against the 8% `gemvbench` gains, the 230M's and 350M's are not. Probe, not a change: a build with `PN_POOL_SPIN` 1000000 and two readers against the shipping four. Predict the 350m and 230m then gain what `gemvbench` said (-5 to -6% of decode ms), the 1.2B keeps its -5% |
+| H10 | **q4_0's panel carries the -8 in the weights.** The panel's q4_0 rows are stored as 0..15 with `-8*d` as a per-block min, so every column pays an FMLA by the activation sum per block. Unpacking to -8..7 at pack time (once per 64 columns) drops it: 24 ops a column per block where H8 left 25. The int16 fold's contract holds (four products of at most 8 x 127 = 1016 a lane). Not bit-exact (the -8 moves from a float FMA into the integer sum), so paired nll. Predict LFM2 prefill **+2 to +4%**, decode untouched (the decode dot keeps its own form) |
+| H11 | **The SwiGLU's scalar `expf` and divide.** `pn_k_swiglu` is the platform's `expf` one element at a time: 179 ms of the 350m's prefill (2.8% after H8) and 0.38 ms of a decode token. `backend/neon-dp`'s `silu4` (Cody-Waite exp, one divide per four lanes; 3.1e-7 worst relative error, gated there on three families) is ARMv8.0 code. `fdiv v.4s` is 13 cycles here, so the vector form is maybe 8 cycles an element against 30-40. Predict 350m prefill **+1.5 to +2.5%**, decode +0.3 to +0.5%; paired nll, with neon-dp's caveat that a single t from an ulp-level change is a draw from a wide scatter |
+
+### R measured: two readers win on the larger files only, and R2 says why
+
+`PN_GEMV_THREADS=2` (B) against the shipping four (A), same binary
+(`e62fe18`), 17:41-18:13, 44.3 -> 55.0 C, 0x0, decode ms:
+
+| file | A | B | by quad |
+|---|---|---|---|
+| lfm2.5-230m (4 each) | 2896.2 .. 2933.8, median 2904.5 | 2835.0 .. 3042.8, median 2953.2 | -0.99 / +3.50% |
+| lfm2.5-350m (4 each) | 4083.7 .. 4123.4, median 4103.8 | 4082.8 .. 4142.6, median 4111.2 | +0.03 / +0.38% |
+| lfm2.5-1.2b (4 each) | 12810.5 .. 12892.5, median 12860.5 | 12085.7 .. 12342.8, median **12190.3** | **-5.28 / -4.89%** |
+| lfm2.5-2.6b (2 each) | 28651.5 / 28665.2 | 27649.7 / 27688.0 | **-3.45%** |
+| spark-x2.5-1.7b (2 each) | 24254.8 / 24297.3 | 23998.9 / 24656.9 | +0.21% |
+| lfm2.5-1.2b, **three** readers (2 each) | 12768.5 / 12865.9 | 12601.8 / 12620.8 | -1.61% |
+
+So `gemvbench`'s 6-9% arrives on the two big LFM2 files and not on the two
+small ones, although the small ones' matmuls gained as much in isolation.
+Prefill is the control (the reader count is decode-only) and moved +0.3 to
++1.6% in noise.
+
+**R2, the pool.** `core/pool.c`'s workers spin `PN_POOL_SPIN` = 20000 polls
+before parking on the condvar, and one poll (an acquire load and a YIELD) is
+**3.9 ns** on this A72 (a copy of the loop, 10M polls, three runs 3.90-3.96),
+so the spin is 78 us. A 350m decode matmul at two readers takes 0.64 ms on
+average, so the two workers a matmul does not use park during every one of
+them and the next op pays two futex wakes. At four readers nobody is idle
+long enough to park. A build with `PN_POOL_SPIN` 1000000 (3.9 ms) and
+`PN_GEMV_THREADS=2` (B) against the shipping build (A, four readers, 78 us),
+18:44-19:28, 48.2 -> 56.0 C, 0x0, tree `2efeb16`:
+
+| file | decode A | decode B | by quad | prefill (control) |
+|---|---|---|---|---|
+| lfm2.5-230m (6 each) | median 2904.1 | **2825.1** | **-2.68 / -2.78 / -2.65%** | +0.62% |
+| lfm2.5-350m (6 each) | median 4129.0 | **3946.2** | **-5.37 / -6.07 / -3.19%** | +1.31% |
+| lfm2.5-1.2b (4 each) | median 12826.4 | **11918.3** | **-7.44 / -6.15%** | +1.00% |
+| lfm2.5-2.6b (2 each) | 28549.8 | **27380.6** | **-4.10%** | -1.37% |
+| spark-x2.5-1.7b (4 each) | median 24320.3 | 24091.4 | -1.41 / -2.96% | +1.38% |
+| lfm2.5-350m, both at two readers: spin 78 us (A) against 3.9 ms (B), 4 each | 4092.8 | **3914.7** | **-4.10 / -6.51%** | +0.58% |
+
+The last row isolates the spin: at two readers the parking alone costs the
+350m 4-6% of a decode token. With it gone two readers win on every file,
+most on the 1.2B (-7.1%), least on the all-q6_k Spark, whose q6_k decode dot
+is near its issue limit at two readers (`gemvbench` 362.9 against 369.9 ms,
+-1.9%, where the q4_0 files gained 6-9%). Prefill moved +0.6 to +1.4% slower
+on four of five files with the long-spin build, which is not established as
+the spin: the long-spin binary is a different build of a different core file.
+It is under the 3% line either way.
+
+### H10 measured: prefill another +8 to +10% on the q4_0 files
+
+`tests/kcheck` 0 failures (lfm2.5-350m and lfm2.5-1.2b on the command line).
+A = `2efeb16`, B = H10, 19:03-19:11, 53.0 -> 55.5 C, 0x0:
+
+| | prefill ms, A | B | by quad | decode (control) |
+|---|---|---|---|---|
+| lfm2.5-230m (6 each) | median 3821.4 | **3546.3** | **-8.84 / -5.91 / -5.58%** | +0.01% |
+| lfm2.5-350m (6 each) | median 6479.1 | **5970.2** | **-7.65 / -7.95 / -7.47%** | +0.32% |
+| lfm2.5-1.2b (4 each) | median 23806.3 | **21606.9** | **-10.70 / -6.78%** | -0.01% |
+
+Three times the prediction
+of one op in 25; the per-block min load and its register are gone too, and
+gcc's schedule of the four-column loop is not examined here.
+
+Paired nll, `ppl -c 4096 --dump-nll`, `nllcmp`, four texts x files:
+
+| | ppl A -> B | difference | t |
+|---|---|---|---|
+| lfm2.5-350m, wikitext-2 test from byte 0 | 415.30 -> 416.92 | +0.0039 nats | +2.01 |
+| lfm2.5-350m, wikitext-2 test from byte 600000 | 561.21 -> 558.39 | -0.0050 | **-2.59** |
+| lfm2.5-230m, from byte 0 | 44.78 -> 44.70 | -0.0018 | **-2.27** |
+| lfm2.5-1.2b, from byte 0 | 14.118 -> 14.121 | +0.0002 | +0.30 |
+
+Three of four past |t| = 2 and in both directions, which is the scatter
+`backend/neon-dp/CLIMB.md` documented for an ulp-level change on the int8
+path (a last-bit difference in one matmul, requantised through every layer
+after it) rather than a quality move; the mean of the four is -0.0007 nats.
+(The 350m's 415 on wikitext is the model on that text, not this backend: the
+x86 `avx2` build reads 415.94.) The direct argument is the stronger one: the
+old form rounded the activation sum `xd * sum(q)` and then an FMA by `-8d`,
+and the new one folds the -8 into the integer sum, which is exact, so H10
+removes two roundings and adds none. **Kept.**
+
+| | | |
+|---|---|---|
+| H12 | **The decode dots fold in int16 too.** At two readers a core has to stream 2 GB/s, 1.1 bytes a cycle: a q6_k super-block (210 B) in ~190 cycles against a dot of ~180 instructions, a q4_0 four-block group (72 B) in ~65 against ~40. Spark's 1.9% where the q4_0 files gained 6-9% in `gemvbench` says q6_k is at that limit. `pn_fold4_s16` serves every decode dot but q8_0's: q6_k's eight runs a half (two products a lane, 8128), q4_0/q4_1's four blocks and q4_k's eight sub-blocks (four, 7620). Per q6_k half, 30 integer ops become 24; per q4_0 group, 31 become 28. Bit-exact. Predict `gemvbench` at two readers: spark 362.9 -> ~350 ms, q4_0 files -0 to -2%; engine decode at two readers the same. It also matters most where nothing here can measure it: the A53, whose decode dots were 1.5-1.9x inside their four-reader budget and would be at or past it at two |
+
+### H12 measured: slower, reverted
+
+Bit-exact as designed (`logits --all` and 48 greedy tokens with the top five
+under each, md5 identical to H10 on lfm2.5-350m and spark-x2.5-1.7b; kcheck
+0 failures). Both builds with the long spin and `PN_GEMV_THREADS=2`, A = H10,
+B = H10 + H12, 19:38-19:53, 47.7 -> 56.4 C, 0x0, decode ms:
+
+| file | A | B | by quad |
+|---|---|---|---|
+| spark-x2.5-1.7b (4 each) | 22709.5 23429.4 24097.6 24141.8 | 24237.9 24864.9 24939.8 25006.9 | **+4.70 / +5.21%** |
+| lfm2.5-1.2b (4 each) | median 11962.8 | 12289.9 | +2.17 / +2.20% |
+| lfm2.5-350m (6 each) | median 3958.4 | 4064.3 | -0.61 / +3.27 / +0.26% |
+
+`gemvbench` at two readers could not see either direction: its passes
+scatter 340-400 ms on Spark and 176-189 on the 1.2B, bimodal, for both
+builds. **Reverted.** Three fewer ops a group and slower on every file: the
+fold's ADDP-ADDP-SADDLP is a serial tail where the SADALPs were independent,
+and at two readers the dot may be latency- rather than issue-bound; that is
+a guess, not measured. The prefill control moved -1.1 / +1.6 / +0.1% with
+no prefill code changed, which is the size of this compiler's layout noise
+on the engine clock.
+
+## C1 and C2: the pool's spin, then two readers
+
+**C1 (`core/pool.c`): `PN_POOL_SPIN` 20000 -> 1000000**, 78 us -> 3.9 ms on
+this A72. Timing only, so the output cannot move, and does not:
+`logits --all` over 70 ids and 48 greedy tokens with the top five printed
+under each, md5 identical before and after on all five files
+(lfm2.5-230m a874e8e3692e / 07d43e3888e8, lfm2.5-350m f33a71fa0ff3 /
+7bdc708b875b, lfm2.5-1.2b f3e3ce204be7 / 80cd5c780ec2, lfm2.5-2.6b
+7b56e12b50ce / f81ee0eaaf33, spark-x2.5-1.7b 348a6955d4f7 / dd315ebb9d6f).
+At the shipping four readers it is worth a little on its own; A = H10
+(`71969e3`), B = H10 with the long spin, 19:56-20:03, 52.5 -> 55.0 C, 0x0:
+
+| | decode A | B | by quad | prefill (control) |
+|---|---|---|---|---|
+| lfm2.5-350m (6 each) | median 4111.4 | 4077.6 | -0.68 / -0.47 / -0.81% | -0.82% |
+| lfm2.5-1.2b (4 each) | median 12852.7 | 12766.1 | -0.16 / -1.32% | +2.08% (+2.09 / +3.40) |
+
+The 1.2B's prefill control moved +2% with no prefill code changed; the
+coordinator's note from the Pi 5 climb (gcc 12 moved LFM2.5 prefill 1.9-2.8%
+by link layout alone) is the likely reading, and the 350m moved the other way.
+What C1 is for is R2's last row: at two readers the parking costs the 350m
+4-6% of a decode token.
+
+**C2 (`pn_k_gemv_threads`): half the pool reads, as on neon-dp.** A = H10
+(four readers, 78 us spin), B = H10 + C1 + `PN_GEMV_THREADS=2`, which is
+C1 + C2; 20:03-20:24, 52.1 -> 55.5 C, 0x0, decode ms:
+
+| file | A | B | by quad | prefill (control) |
+|---|---|---|---|---|
+| lfm2.5-230m (6 each) | median 2902.9 | **2822.2** | **-1.96 / -2.71 / -3.35%** | -0.37% |
+| lfm2.5-350m (6 each) | median 4125.1 | **3957.6** | **-5.29 / -3.11 / -4.09%** | +0.49% |
+| lfm2.5-1.2b (4 each) | median 12865.5 | **12023.5** | **-6.77 / -6.26%** | +0.14% |
+| lfm2.5-2.6b (2 each) | 28487.5 | **27239.4** | **-4.38%** | +0.43% |
+| spark-x2.5-1.7b (4 each) | median 24228.7 | 24229.9 | +0.16 / -0.27% | +0.30% |
+
+Decode tok/s +2.9% (230m), +4.2% (350m), +7.0% (1.2B), +4.6% (2.6B), flat
+on Spark (-0.9% and -2.3% in the two earlier windows, 0.0% here: q6_k's
+dot does not stream faster at two, see H12 and the `gemvbench` rows).
+Four of five files gain and none loses, so the default is `n_pool / 2`
+for every file, as on neon-dp. **This is measured on the Pi 4B only.** The
+Pi 400's and Pi 3's own reader sweeps above predate C1, and the Pi 3's A53
+dots are close enough to their issue limit at two readers that it has to
+be re-asked there before this ships to that board.
+
+## Main at `de40d9f` on this board: L1, S1 and the vectorised short conv
+
+`main` brought three changes from the Pi 5 LFM2/Spark climb that reach the
+A72 unchanged: L1 (`arch/lfm2.c`, a prompt's last layer computes only what is
+read and what the conv carries), S1 (`arch/spark.c`, the same trim) and C1
+there (`core/forward.c`, the LFM2 short conv walked position by position over
+a 64-channel tile so gcc vectorises it). Builds, all from this branch:
+x0 = `186bb2a` (C2, before the merge), x0p = x0 with a 2 KB never-called
+function linked early in `core/cli.c` (a same-code relink control), x1 = the
+merge with `core/forward.c` from x0 (L1 and S1 without the conv), x2 = the
+merge. Output: `logits --all` and the 48 greedy tokens md5-identical x0 against
+x2 on all five files. 20:31-21:05, 50.6 -> 56.4 C, 0x0, ms:
+
+| | prefill A | prefill B | by quad | decode |
+|---|---|---|---|---|
+| 350m, x0 / x0p (layout control) | median 5960.0 | 5923.2 | +0.03 / -1.79 / +0.38% | +1.16% |
+| 1.2B, x0 / x0p (layout control) | median 21619.2 | 21802.8 | +2.44 / -0.18% | +0.20% |
+| 350m, x0 / x2 | median 5980.9 | **5508.2** | **-7.87 / -8.99 / -6.99%** | +0.26% |
+| 350m, x1 / x2 (the conv alone) | median 5578.6 | 5488.1 | -1.77 / -2.41 / -1.71% | +0.04% |
+| 1.2B, x0 / x2 | median 21690.5 | **19543.5** | **-7.79 / -12.06%** | -0.04% |
+| 1.2B, x1 / x2 (the conv alone) | median 20038.8 | 19942.1 | -2.49 / -0.08% | +0.08% |
+| 230M, x0 / x2 | median 3530.3 | **3186.3** | **-10.61 / -8.70 / -10.03%** | -0.89% |
+| 2.6B, x0 / x2 | 50509.4 | **47713.6** | **-5.54%** | -0.02% |
+| Spark 1.7B, x0 / x2 (S1) | median 33376.4 | 32460.4 | -1.29 / -3.24% | +1.76% (bimodal) |
+
+On the A72 the trim is most of it: L1 is -6 to -10% of LFM2 prefill (the
+Pi 5 measured -6.0 to -7.0% and -3.6% on the 2.6B). The vectorised conv
+reads -1.6% on the 350m (3/3 quads) and -0.5% on the 1.2B, which is the size
+of the relink control's own spread (+2.4 / -1.8%): real on the 350m perhaps,
+not established on the 1.2B. The conv was 2.8% of the 350m's prefill and
+3.1% of the 1.2B's in the timing build at `e62fe18`, so there was little to
+take on this board either way. S1 is -2.7% on Spark, as on the Pi 5, and
+inside what a relink can do. Decode does not move (x2 at two readers, the
+default since C2; Spark's decode at two readers is bimodal, 22.6 or 24.2 s,
+in both builds).
+
+### What gcc 12 emits for the decode dots, and H13
+
+`objdump` of `backend/neon/kernels.c` built on the board without LTO (the
+same flags otherwise). The q6_k decode loop, one super-block: **204
+instructions**, 16 SMULL + 16 SMLAL2 + 16 SADALP, 15 BIF + 1 BIT, 16 SUB,
+**16 MOV**, 12 ADDP, 8 SCVTF, 7 stack accesses. The q4_0 group has the same
+MOVs, one per block. Each MOV copies a hoisted zero into a fresh register so
+that SADALP can accumulate into it: every accumulator in these dots starts
+at zero, and gcc 14 turns `vpadalq_s16(zero, t)` into one SADDLP (the A53
+audit above, point 2) where **gcc 12 does not**.
+
+| | | |
+|---|---|---|
+| H13 | **Say SADDLP where the seed is zero.** Every MAC helper in the file is called with a zero accumulator, so each drops its `s` and widens with `vpaddlq_s16` (SADDLP) instead of `vpadalq_s16(z, .)`: the same integers by construction, and one instruction fewer per block on gcc 12 (16 of 204 in a q6_k super-block, 4 of about 45 in a q4_0 group), nothing on gcc 14. The chains keep their shape, which is what H12 changed. Predict decode at two readers -1 to -3% on Spark, flat to -1% on the q4_0 files; the panels' q8_0 form loses one MOV per block too, and no file here uses it |
+
+### H13 measured: fewer instructions, slower again, reverted
+
+The build did what it said: 80 fewer `mov vN.16b` in the object file (188 ->
+108) and 77 more SADDLP, kcheck 0 failures, all ten output hashes identical
+to x2. At the default two readers, A = x2 (the merge), B = x2 + H13,
+21:10-21:29, 48.2 -> 57.4 C, 0x0, decode ms:
+
+| file | A | B | by quad |
+|---|---|---|---|
+| spark-x2.5-1.7b (6 each) | 22608.3 22636.0 23156.8 23243.1 23873.9 24279.8 | 22719.7 23504.8 24835.9 24863.8 25037.2 25053.8 | **+3.53 / +3.71 / +6.08%** |
+| lfm2.5-1.2b (4 each) | median 12103.5 | 12070.7 | -0.27 / -0.17% |
+| lfm2.5-350m (6 / 5) | median 3951.8 | 4059.7 | +2.97 / +2.50% |
+
+`gemvbench` at two readers is bimodal for both builds (Spark: 341-348 or
+362-379 ms a pass, switching between consecutive passes of one process), so
+it cannot referee. **Reverted.** H12 and H13 took work out of the decode
+dots in two different ways and both made two-reader decode slower on Spark
+and the 350m and no faster on the 1.2B. Whatever bounds a two-reader decode
+here, it is not the dot's instruction count, and a shorter dot can land the
+two streams in the slower of the two modes more often. The modes are not a
+core placement (`taskset` over {0,1}, {2,3}, {0,2}, {1,3} and all four gave
+the same 181-189 ms on the 1.2B, with no second mode that time). The row
+split puts the two readers half a matrix apart, and whether two concurrent
+streams that far apart share DRAM banks is the next thing to ask of
+`tests/streambw`; that is a core question and is not taken here.
+
+## Where this leaves the five files (tree `9cc540d`, 21:29-21:45)
+
+Five `--no-warm` runs a file, page cache dropped and the file read once
+(`tests/resident` 100.00% every time), medians, 49.1 -> 57.9 C, 0x0, clock
+never below 1.8 GHz. Peak RSS is `getrusage`'s, file pages included.
+
+| file | MB/token | prefill | decode | RSS | `16beb7e` | score |
+|---|---|---|---|---|---|---|
+| lfm2.5-230m | 161.7 | **159.6 tok/s** (3208.1 ms) | **22.6** (2827.9) | 266 MB | 119.1 / 22.2 | +9.1% |
+| lfm2.5-350m | 231.9 | **94.0** (5449.1) | **16.2** (3957.0) | 335 MB | 70.2 / 15.5 | +11.1% |
+| lfm2.5-1.2b | 723.4 | **26.0** (19689.8) | **5.34** (11974.4) | 810 MB | 19.2 / 5.0 | +13.6% |
+| lfm2.5-2.6b | 1642.7 | **10.8** (47589.9) | **2.34** (27384.9) | 1737 MB | 8.4 / 2.23 | +10.3% |
+| spark-x2.5-1.7b | 1402.6 | **15.8** (32490.1) | **2.65** (24128.3) | 1506 MB | 8.9 / 2.6 | +15.9% |
+
+Score is `prefill^0.25 x decode^0.75` against the `16beb7e` baseline at the
+top of this section, whose medians of four are 4298.8 / 2881.8 ms (230m; the
+119.4 in that table is a slip for 119.1), 7293.9 / 4130.9, 26691.7 / 12824.0,
+61230.4 / 28679.4 and 57747.9 / 24237.2. Where it came from, by the windows above: prefill H8
+(+10 to +13%), H10 (+8 to +10%), H9 (Spark +68%), and from `main` the
+attention block (`e62fe18`, not measured separately here), L1 (-6 to -10% of
+LFM2 prefill ms) and S1 (-2.7%); decode C1 + C2 (+3 to +7% on LFM2, Spark
+flat).
+
+Against the ceiling now (two readers, 4.27 GB/s):
+
+| file | decode ms/token | floor | of it |
+|---|---|---|---|
+| lfm2.5-230m | 44.2 | 37.9 | 85.7% |
+| lfm2.5-350m | 61.8 | 54.3 | 87.8% |
+| lfm2.5-1.2b | 187.1 | 169.4 | 90.5% |
+| lfm2.5-2.6b | 427.9 | 384.7 | 89.9% |
+| spark-x2.5-1.7b | 377.0 | 328.5 (+ ~29 MB of KV: 335) | 87.1% (88.9%) |
+
+The timing build on this tree (core's ops wrapped in timers, not committed),
+one run each:
+
+| | 350m | 1.2b | spark-1.7b |
+|---|---|---|---|
+| prefill: matmuls | 4993 ms (89%) | 17892 (94%) | 28735 (90%) |
+| prefill: attention | 344 (6.2%) | 579 (3.1%) | 2211 (7.0%) |
+| prefill: SwiGLU / GeGLU | 164 (2.9%) | 307 (1.6%) | 484 (1.5%) |
+| prefill: short conv | 27 (was 183) | 63 (was 665) | — |
+| decode: matmuls, ms/token | 58.7 of 61.6 | 182.9 of 186.7 | 363.0 of 375.7 |
+| decode: attention, ms/token | 2.0 | 2.5 | 10.5 |
+
+## What is left, priced and not built
+
+1. **Two-reader decode is bimodal on this board**, in `gemvbench` as well as
+   in the engine: Spark's passes read 341-348 or 362-379 ms, switching
+   between consecutive passes, and H12/H13 showed that a cheaper dot does
+   not move it and can make it worse. The two readers stream half a matrix
+   apart; whether they collide in DRAM banks, and whether an interleaved
+   row split (a `core/` change to `mm_worker`) settles them in the fast
+   mode, is worth ~5% of Spark's decode and 1-3% of the LFM2 files'.
+2. **Spark's decode attention** is 10.5 ms a token against ~7 ms of KV read:
+   two kv heads, so `attn_worker` keeps two of four cores busy. Splitting a
+   head's positions across workers is `core/`.
+3. **H11, the vector SiLU**, priced at +2% of the 350m's prefill and +0.5%
+   of its decode, less on the larger files. Not built here: `kernels.h`
+   ties `pn_k_conv_silu`'s SiLU to `pn_k_swiglu`'s, so it would change the
+   arithmetic of every llama and Qwen3.5 file on this backend while those
+   are being climbed on the Pi 400. Worth doing after that climb lands, with
+   neon-dp's `silu4` as is.
+4. The q4_0 panel after H8 and H10 is 24 vector ops per column per block,
+   16 of them the multiplies ARMv8.0 has no way around; the next op out of
+   it is the SCVTF (two cycles here).
+5. `core/adapters.c:188` (and `:104`): gcc 12's maybe-uninitialized warning
+   on `size` is not real. `map_file` sets `*size` on every path that returns
+   non-NULL and `afail` always returns NULL, but `afail` is a varargs
+   function gcc 12 does not look through. Left alone; one `*size = 0` at the
+   top of `map_file` would silence it if a clean gcc 12 build is wanted.
+
+### Spark-X2.5-4B fits
+
+`spark-x2.5-4b.pnf` (2676.0 MB, q4_k with a q6_k head) on the same tree,
+21:52-21:59, 45.7 -> 53.0 C, 0x0: read twice after the cache drop,
+`tests/resident` 100.00% before the first run and after each of three,
+swap unchanged at 15 MB, `free` 3568 MB available with the file cached, peak
+RSS 2938 MB. So its numbers can be trusted on a 4 GB board: prefill
+86149.5 / 88247.7 / 90053.0 ms, **5.80 tok/s**; decode 45891.4 / 46100.2 /
+46309.1 ms, **1.39 tok/s** (2672.9 MB/token: 720 ms against a 626 ms floor at
+4.27 GB/s, 86.9%). No baseline was taken for it, so it is not scored; H8
+reaches its q4_k panels and H9 only its head.
+
+---
+
 # 2026-09-23 — the A72 again (Pi 400, `pi4`): Debian 13, gcc 14.2, llama and qwen35
 
 Board: **Raspberry Pi 400** (`pi4`, 192.168.86.57), 4x Cortex-A72 at 1.8 GHz,
@@ -1256,3 +1770,246 @@ whoever owns `pn_matmul`.
 | `streambw`, 0.4-262 MB runs | 3.98-4.01 (2 readers), 3.80-3.84 (4) |
 | one core, L1-resident (dotbench) | q4_k decode 110-116 cyc/256w, q6_k 141-157; q4_k panel 4.0-4.1 MAC/cyc, q6_k panel 3.5-3.9 |
 | decode readers | half the pool (C2) |
+
+---
+
+# 2026-09-24 — Verifying the Pi 4B branch: H10's quality on `pi4b`, and all of it on the A53 (`pi3`)
+
+The section above landed H8, H9, H10, C1 and C2 on an A72 with gcc 12. This
+one settles what it left open, on two boards: H10's paired nll, which read
+t = +2.01, -2.59, -2.27, +0.30 over four text x file pairs and so failed
+`|t| < 2` as recorded; and everything on the Pi 3's A53 with gcc 14, where
+none of it had been measured. H9's paired nll on q6_k-heavy files is the
+Pi 400 section's a3 (hash-identical outputs; t = -0.63 on qwen3.5-0.8b,
+-1.62 on llama-3.2-1b) and is not repeated here.
+
+## H10's paired nll, settled on `pi4b`
+
+**Texts.** 24 slices of about 12 KB each, cut at line boundaries, every one
+scored as its own `ppl -c 2048 --dump-nll` window (2048 positions): 13 from
+wikitext-2 test at byte offsets 60k to 1.1M, avoiding the two windows the
+first run used (bytes 0 and 600000); 3 from this README, 2 from `SPEC.md`,
+1 from `docs/steering.md`, 4 of C (`core/forward.c`, `serve.c`, `chat.c`,
+`tokenizer.c`) and 2 of Python (`tools/pinfer_tools/convert.py`). The 1.2B
+used the first 16, the 2.6B the first 12 (the list interleaves the kinds, so
+each file sees all five). A = `2efeb16` (the tree just before H10), B =
+`71969e3` (H10), both built on the board, gcc 12.2. A repeated run of one
+binary on one slice is md5-identical, so every difference below is the
+change's.
+
+**Sign convention** (`tools/pinfer_tools/nllcmp.py`): d = nll(B) - nll(A)
+per position, so a positive difference and a positive t mean **H10 has the
+higher loss**; its verdict reads "b is worse" past t = +2 and "a is worse"
+past -2.
+
+| file | positions | nll A -> B, nats | d | `nllcmp` t (positions) | slice-level t (k slices) | slices past \|t\| = 2 |
+|---|---|---|---|---|---|---|
+| lfm2.5-230m | 49152 | 3.41747 -> 3.41665 | -0.00083 | **-3.56** | -1.64 (24) | 7 (1 +, 6 -) |
+| lfm2.5-350m | 49152 | 5.46755 -> 5.46920 | +0.00165 | **+2.88** | +0.64 (24) | 10 (6 +, 4 -) |
+| lfm2.5-1.2b | 32768 | 2.84430 -> 2.84326 | -0.00104 | **-3.35** | -1.59 (16) | 4 (1 +, 3 -) |
+| lfm2.5-2.6b | 24576 | 3.03885 -> 3.03830 | -0.00055 | -1.20 | -0.31 (12) | 6 (3 +, 3 -) |
+| **all four, pooled** | 155648 | | **-0.00005** (-0.00%) | **-0.21** | -0.05 (76) | 27 of 76 |
+
+The slice-level t takes each slice's mean difference as one observation, so
+it does not assume that 2048 positions of one text are independent. They are
+not: if they were, the per-slice t would scatter as a unit normal, and its
+standard deviation across slices is **2.15 (230m), 4.59 (350m), 1.99 (1.2B)
+and 3.56 (2.6B)**. A last-bit change in one matmul is carried through every
+layer after it and shifts a whole slice one way: on the 350m, `docs/steering.md`
+reads +0.048 nats in every 256-position eighth of its window (t = +18.35) and
+`SPEC.md`'s first slice -0.023 in every eighth (t = -7.53).
+
+**A null control** says how large that scatter is for a change with no
+direction at all: A against A built with `-ffp-contract=off` (no FMA
+contraction anywhere in the engine, the kernels' intrinsics untouched), the
+same slices.
+
+| null, A -> A without FMA contraction | d | `nllcmp` t | slice-level t | slices past \|t\| = 2 | sd of slice t |
+|---|---|---|---|---|---|
+| lfm2.5-230m (24) | -0.00047 | **-2.06** | -1.21 | 7 (2 +, 5 -) | 1.66 |
+| lfm2.5-350m (24) | -0.00013 | -0.24 | -0.08 | **13** (5 +, 8 -) | 2.77 |
+
+The null crosses `|t| = 2` on the 230m with 49152 positions, and puts more
+single slices past it on the 350m than H10 does. So `nllcmp`'s t on one text
+or one file is not a verdict for an ulp-level change on these models, which
+is what `backend/neon-dp/CLIMB.md` found for the vector SiLU; what does hold
+is the pooled number over enough independent text.
+
+**Verdict: H10 kept, with this evidence.** Over all four files and 155,648
+positions `nllcmp` reads **-0.0000 nats, t = -0.21, indistinguishable**, and
+the slice-level t is -0.05 over 76 slices. No file reaches `|t| = 2` at the
+slice level. The per-file position-level t is past 2 on three files, two of
+them in H10's favour; an inverse-variance combination of the four per-file
+slice estimates is -0.00083 +- 0.00039 nats (t = -2.16), also in H10's
+favour, which is the direction the arithmetic predicts (the -8 folded into an
+exact integer sum instead of a float product of the rounded activation sum,
+added to an accumulator of the opposite sign). Nothing measured here says
+H10 is worse on any file.
+
+## The A53 (`pi3`): Pi 3B+, 905 MB, gcc 14.2, `temp_soft_limit=70`, heatsink case
+
+Trees, each built on the board with `make -j4`: **M** = main `de40d9f`; **Mp**
+= M plus a 2 KB never-called function linked into `core/cli.c` (`.text`
++0x840), the same-code relink control; **K** = the branch tip `2a9aeb9` with
+`core/pool.c` from main and C2's hunk reversed, which is main + H8 + H9 + H10;
+**T** = the tip, which is K + C1 + C2; **T20** = T with `PN_POOL_SPIN` 20000,
+which is C1 alone taken out. `tests/kcheck` on T: 0 failures (lfm2.5-230m,
+granite-4.0-350m, smollm2-135m, and the synthetic q6_k cases at T = 1, 2, 3,
+4, 7, 8, 64). Window discipline for every row: nothing else running (checked
+before each file), governor `performance`, cache dropped and the file read
+once (`tests/resident` 100.00%), cooled below 52 C before every run, `bench
+-c 1024 --no-warm --draft 0` (512 prefill / 64 decode), and the real ARM clock
+(`vcgencmd measure_clock arm`) sampled every 0.5 s with a run marked
+throttled if it fell under 1390 MHz. **No run in any window was.**
+`get_throttled` read 0x80000 at both ends of every window, the sticky
+"soft limit has occurred" bit from before this section, never 0x8 (active).
+A poll of `core/pool.c`'s spin is **3.59-3.60 ns** on this core (the
+`spintime` loop, three runs, cpu1), so 1000000 polls is 3.6 ms.
+
+### H8 + H9 + H10 together: M against K, 22:13-23:20, 47.2 -> 56.9 C
+
+| file | prefill ms M -> K | by quad | prefill tok/s | decode (control) |
+|---|---|---|---|---|
+| lfm2.5-230m (q4_0) | 7779.4 -> **6762.5** | -13.06 / -13.03 / -12.79% | 65.8 -> 75.7, **+15.0%** | +0.14% |
+| lfm2.5-350m (q4_0) | 13325.9 -> **11310.0** | -15.15 / -15.17 / -15.10% | 38.4 -> 45.3, **+17.8%** | +0.08% |
+| granite-4.0-350m (q6_k) | 22377.2 -> **15184.9** | -32.23 / -32.23 / -31.78% | 22.9 -> 33.7, **+47.4%** | +0.46% |
+| smollm2-135m (q8_0) | 7348.6 -> 7476.2 | **+1.57 / +1.37 / +2.13%** | 69.7 -> 68.5, **-1.7%** | +0.20% |
+| relink control, M -> Mp, 2 quads each | | +0.35 / +0.18, -0.37 / +0.79, +0.05 / +0.40, +0.19 / -0.51% | | +0.55 / +0.14 / +0.11 / -0.01% |
+
+Medians of six; the relink control's spread is under 0.8% on every file, so
+the three wins are the kernels and the q8_0 loss is real. H9 does not reach
+the q4_0 files, so their -13 to -15% is H8 and H10 together (on the A72 they
+were -10 to -11% and -6 to -8% of what was left); Granite's -32% is H9.
+
+**The q8_0 panel lost 1.7% without its code changing.** H8-H10 do not touch
+q8_0's arithmetic (`logits --all` md5-identical, M against K, on
+smollm2-135m), and H8 left its path the same operations in the same order,
+now written as one expression. What moved is gcc 14's LTO: in M
+`pn_k_gemm_i8` is inlined into `mm_worker` (9.6 KB), in K it has grown to
+10.9 KB and stays out of line, and the q8_0 four-column inner loop goes from
+149 instructions with 5 stack accesses to 151 with 7 (`objdump`, the loop
+with 32 SMULL + 16 SADALP + 16 SADDLP per block). Two more stack accesses a
+block on an in-order core is the likely reading, not isolated here. Not
+chased: it
+is a register-allocation question for the next climb on this file, and q8_0
+is two of the Pi 3's seven files.
+
+### C1 and C2: the reader sweep, with the spin and without, 23:25-00:44
+
+Decode ms, medians of three, the T/T20 order flipped each rep; T is the tip
+(1000000 polls), T20 the same tree at 20000. Same two binaries at every
+reader count, set by `PN_GEMV_THREADS`.
+
+| file | readers | T (C1) | T20 | C1, by rep |
+|---|---|---|---|---|
+| lfm2.5-230m (q4_0) | 1 / 2 / 3 / 4 | 8349.8 / **5221.9** / 5252.5 / 5355.4 | 8445.1 / 5345.8 / 5323.7 / 5446.6 | -0.8..-1.9 / **-1.7..-2.4** / -1.1..-1.9 / -1.6..-1.8% |
+| lfm2.5-350m (q4_0) | 1 / 2 / 3 / 4 | 12724.7 / 7507.5 / **7294.9** / 7395.9 | 12833.9 / 7693.2 / 7411.8 / 7543.5 | -0.9..-1.1 / -2.2..-2.6 / -1.3..-3.9 / -1.4..-3.0% |
+| granite-4.0-350m (q6_k) | 1 / 2 / 3 / 4 | 21331.1 / 12554.2 / 10944.5 / **10902.7** | 21405.8 / 12843.8 / 11391.9 / 11427.0 | -0.4..-0.6 / -1.9..-2.9 / -3.8..-4.3 / -4.4..-6.2% |
+| smollm2-135m (q8_0) | 1 / 2 / 3 / 4 | 6828.1 / **5421.7** / 5675.2 / 5904.7 | 6960.8 / 5723.6 / 5837.5 / 6053.5 | -1.7..-1.9 / -4.7..-5.5 / -1.7..-3.8 / -2.3..-2.6% |
+
+And the two other Pi 3 files on T alone, two runs a count (02:33-03:03):
+
+| file | 2 readers | 3 | 4 |
+|---|---|---|---|
+| qwen3.5-0.8b (q6_k) | 25428.9 / 25349.1 | 22653.6 / 22054.0 | 22231.2 / 22234.1 |
+| minicpm5-1b (q4_k) | 21292.5 / 21008.3 | **18734.6 / 18710.2** | 19035.9 / 19006.2 |
+
+**C1 is kept on the A53**: faster at every reader count on every file, 16
+of 16 file x count cells and every rep in them, -0.4 to -6.2%; prefill (the
+control) within 0.7%.
+
+**C2 is not right for the A53 as it stands.** Two readers against four:
+-2.5% (230m), +1.5% (350m), **+15.1% (Granite)**, -8.2% (SmolLM2), +14.2%
+(Qwen3.5-0.8B), +11.2% (MiniCPM5-1B). The branch's own warning was the
+right one: this core's decode dots are 1.5x (q6_k) and 1.9x (q4_0) inside
+their four-reader byte budget (the A53 isabench table above), so a core
+asked to stream half the bytes cannot, and every type with an unpack wants
+three readers (four is within 0.5% of three on the two q6_k files). q8_0,
+3.7x inside, still wants two by 4.7%.
+
+### The gate: C2 per core, from the machine and the file
+
+`pn_k_gemv_threads` now reads the core from MIDR_EL1
+(`/sys/devices/system/cpu/cpu0/regs/identification/midr_el1`: 0x410fd034 on
+the Pi 3, part 0xd03, Cortex-A53; 0x410fd083 on the Pi 4B, part 0xd08) once,
+and on an A53 reads with three of four for every file whose main weight type
+is not q8_0; everywhere else, and wherever MIDR cannot be read, half the pool
+as before. The file's side of it is `pn_model.main_type`, the type holding
+most of its matrix bytes, which replaces the all-q6_k flag in the same slot
+(`neon-dp`, `avx2` and `ref` ignore it, as they ignored the flag). No user
+flag; `PN_GEMV_THREADS` still overrides.
+
+Built on the board as G, 03:04-03:23: `logits --all` md5-identical to T on
+smollm2-135m, lfm2.5-230m and granite-4.0-350m; `bench` prints three readers
+for the two q4_0 files, the two q6_k files and MiniCPM5-1B (q4_k), two for
+SmolLM2 (q8_0). T (two) against G, A B B A x 2:
+
+| file | decode T -> G | by quad | prefill (control) |
+|---|---|---|---|
+| granite-4.0-350m | 12612.8 -> **10950.9** | -13.52 / -12.91% | +0.00% |
+| smollm2-135m (both two: relink control) | 5367.5 -> 5361.3 | -0.09 / -0.30% | +0.21% |
+
+On the Pi 4B the same build prints two readers for all eight files there
+(the four LFM2.5, Spark-X2.5-1.7B, Qwen3.5-0.8B, Granite 4.0-350m,
+Llama-3.2-1B), so the A72 keeps C2 exactly.
+
+### The spin's heat
+
+A decode batch back to back with no cooling between runs: lfm2.5-350m, 64
+prompt tokens and 896 decoded at `-c 1024`, ten runs (about 17.5 minutes),
+from 50 C, temperature and the real clock every 2 s.
+
+| configuration | decode, 896 tokens (median of ten) | temperature after run 1 / 5 / 10 | peak | clock |
+|---|---|---|---|---|
+| main's (four readers, 20000 polls: T20 at 4) | 104.5 s | 56.9 / 61.8 / 63.4 C | 64.5 C | 1400 MHz throughout |
+| C2 without C1 (two readers, 20000 polls), two batches | 106.7 s | 53.7-56.4 / 58.5-59.1 / 60.1-61.2 C | 60.7 / 61.2 C | 1400 |
+| the branch tip (two readers, 1000000 polls) | 104.1 s | 57.5 / 63.4 / 66.6 C | **67.1 C** | 1400 |
+| **G, the gate (three readers, 1000000 polls)** | **101.4 s** | 56.9 / 62.3 / 65.0 C | **65.5 C** | 1400 |
+
+At two readers the long spin keeps the two idle cores busy and the board
+runs **6 C warmer** than the same readers with the short spin, 3 C over
+main. It never reached this board's 70 C soft limit and the clock never
+moved, but on a Pi 3B+ at the firmware's default 60 C limit every
+configuration here would throttle, main's included. The gate
+reads with three, so one core spins where the tip had two: 1 C over main's
+peak for a batch 3.0% faster than main's and 2.6% faster than the tip's.
+That is the configuration this board ships with, and C1 stays.
+
+## Verdicts
+
+| change | A72 (Pi 4B, gcc 12; Pi 400, gcc 14) | A53 (Pi 3, gcc 14) | verdict |
+|---|---|---|---|
+| H8 (nibble panel in int16) | prefill +10 to +13% | with H9 and H10: q4_0 prefill +15.0 / +17.8% | **keep** |
+| H9 (q6_k four-row panel) | Spark prefill +68%; nll t = -0.14 (Spark), -0.63, -1.62 (Pi 400) | Granite prefill +47.4% | **keep** |
+| H10 (q4_0 panel carries its -8) | prefill +8 to +10%; nll pooled over four files t = -0.21 | in the +15 to +18% above | **keep, with this section's nll** |
+| H8-H10, side effect | — | q8_0 prefill -1.7% (gcc 14 spills two more registers in the panel loop) | recorded, open |
+| C1 (spin 1000000) | decode level to -6% (Pi 4B), level (Pi 400) | decode -0.4 to -6.2% at every reader count; with the gate, 1 C over main's peak in a 17-minute decode | **keep** |
+| C2 (half the pool) | decode +3 to +7% (LFM2.5), level on q6_k | right for q8_0 only; +12 to +15% slower on q4_k and q6_k | **gate: three of four on an A53 unless the file is q8_0** |
+
+Against main on this board, with the gate (decode from the sweep, prefill
+from M against K; the two come from different windows an hour apart, which
+the relink control bounds at under 1%):
+
+| Pi 3B+, `-c 1024` | prefill tok/s, main -> gate | decode tok/s, main -> gate |
+|---|---|---|
+| LFM2.5-230M (q4_0) | 65.8 -> 75.7 (+15.0%) | 11.79 -> 12.18 (+3.3%) |
+| LFM2.5-350M (q4_0) | 38.4 -> 45.3 (+17.8%) | 8.52 -> 8.77 (+3.0%) |
+| Granite 4.0-350m (q6_k) | 22.9 -> 33.7 (+47.4%) | 5.64 -> 5.85 (+3.6%) |
+| SmolLM2-135M (q8_0) | 69.7 -> 68.5 (-1.7%) | 10.58 -> 11.80 (+11.6%) |
+
+The decode column is 3.0-3.6% on the three files with an unpack and 11.6%
+on SmolLM2: C1 and the reader count, since no decode kernel changed.
+
+## Left open
+
+1. **The q8_0 panel's two extra spills** on gcc 14 (above): -1.7% of
+   SmolLM2's prefill on the A53. Whether a `noinline` on the q8_0
+   specialisation, or a panel written so `pn_k_gemm_i8` inlines again, gets
+   it back is a question for `tests/isabench` and a relink control.
+2. **The README's Pi 3 rows** (2026-09-18) predate every change here. The
+   rows above are A B B A medians against main, not the README's five fresh
+   `--no-warm` runs, so they were not copied into it.
+3. **The A53's decode sits at three readers** because its dots are too slow
+   for two. H12 and H13 (the decode dots folded in int16, and SADDLP for zero
+   seeds) were slower on the A72 at two readers; on the A53 at three, where
+   the dot is the limit, they are worth asking again.

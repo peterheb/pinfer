@@ -524,7 +524,7 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
     /* Only the int8 decode path is pure streaming, and the memory system
      * saturates before every core is busy. Prefill reuses each row across the
      * chunk and is compute bound, so it still gets everything. */
-    int nact = (T == 1 && use_i8) ? pn_k_gemv_threads(pn_pool_size(), c->m->q6k_file) : pn_pool_size();
+    int nact = (T == 1 && use_i8) ? pn_k_gemv_threads(pn_pool_size(), c->m->main_type) : pn_pool_size();
     pn_pool_run_n(mm_worker, &j, nact);
 
     /* Unconditional: adapters.c returns on the first word when no adapter is
@@ -1068,7 +1068,7 @@ void pn_gated_delta(pn_ctx *c, uint32_t l, const float *q, const float *k,
                     q, k, v, a, b, (const float *)A->data, (const float *)dt->data,
                     out };
     int pool = pn_pool_size();
-    int nact = T == 1 ? pn_k_gemv_threads(pool, c->m->q6k_file) : pool;
+    int nact = T == 1 ? pn_k_gemv_threads(pool, c->m->main_type) : pool;
     if (nact < 1 || g->lin_v_heads < 2) {
         delta_heads(&j, 0, g->lin_v_heads);
     } else {

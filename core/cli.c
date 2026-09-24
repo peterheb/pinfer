@@ -846,9 +846,9 @@ static int cmd_bench(int argc, char **argv) {
         }
         printf("weights    : %.1f MB read per token\n", bytes / 1e6);
     }
-    printf("readers    : %d of %d threads for decode%s\n",
-           pn_k_gemv_threads(pn_pool_size(), m.q6k_file), pn_pool_size(),
-           m.q6k_file ? " (all-q6_k file)" : "");
+    printf("readers    : %d of %d threads for decode (%s file)\n",
+           pn_k_gemv_threads(pn_pool_size(), m.main_type), pn_pool_size(),
+           pn_type_name(m.main_type));
     printf("kv / token : %.1f KB over %u layers\n",
            pn_kv_bytes_per_token(&m) / 1024.0, m.n_layers);
     printf("chunk      : %u prompt columns at a time\n", c->chunk);

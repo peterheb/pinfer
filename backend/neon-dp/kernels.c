@@ -264,15 +264,16 @@ void pn_k_geglu(float *a, const float *b, uint32_t n) {
  * again on all three shipping all-q6_k files, -5.8% to -6.9%, 4/4 pairs each
  * (CLIMB.md, the reader count per file). Llama-3.2-1B, whose q6_k lm_head is
  * a quarter of its bytes, re-asked it on 2026-09-23: three readers +7.7% of
- * decode ms, 2/2 quads (CLIMB.md, Llama 3.2 on pi5-8gb). The flag stays so
- * the question can be re-asked with one line when the kernel changes again. */
-int pn_k_gemv_threads(int n_pool, int q6k_file) {
+ * decode ms, 2/2 quads (CLIMB.md, Llama 3.2 on pi5-8gb). The file's main
+ * type still arrives, so the question can be re-asked with one line when the
+ * kernel changes again. */
+int pn_k_gemv_threads(int n_pool, uint32_t main_type) {
     static int env = -1;              /* the getenv happens once, not per matmul */
     if (env < 0) {
         const char *e = getenv("PN_GEMV_THREADS");
         env = e ? atoi(e) : 0;
     }
-    (void)q6k_file;               /* measured: two readers for every file, see above */
+    (void)main_type;              /* measured: two readers for every file, see above */
     int dflt = n_pool > 2 ? n_pool / 2 : n_pool;
     int v = env > 0 ? env : dflt;
     if (v < 1) v = 1;

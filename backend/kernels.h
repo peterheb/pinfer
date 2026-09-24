@@ -177,8 +177,10 @@ float    pn_k_f16_to_f32(uint16_t h);
 uint16_t pn_k_f32_to_f16(float f);
 
 /* How many of n_pool threads a memory-bound decode gemv should use. A Pi 5
- * saturates its DRAM with two readers and loses 8% with four. */
-int pn_k_gemv_threads(int n_pool, int q6k_file);
+ * saturates its DRAM with two readers and loses 8% with four. `main_type` is
+ * the type holding most of the file's matrix bytes (pn_model.main_type), for
+ * a core whose dot cannot keep up with the bytes on every type. */
+int pn_k_gemv_threads(int n_pool, uint32_t main_type);
 
 /* How many prompt columns one chunk carries for a file whose widest matmul
  * input is `widest`: 1..PN_CHUNK. A longer chunk spreads each panel's repack

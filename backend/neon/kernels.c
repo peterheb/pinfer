@@ -36,6 +36,7 @@
 #endif
 
 #include <arm_neon.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -287,7 +288,8 @@ static inline int32x4_t pn_mac32(int32x4_t s, int8x16_t w0, int8x16_t w1,
 }
 
 /* 32 nibble MACs into s: `w0` and `w1` are sixteen unpacked nibbles each,
- * `a0`/`a1` their activations. A nibble is 0..15, so a product is at most 1905
+ * `a0`/`a1` their activations. A nibble is 0..15 (or -8..7, the q4_0 panel's
+ * centred form, which the lanes read as signed), so a product is at most 1905
  * and four fit in an int16 lane: one SADALP does the whole block and a
  * four-bit block costs five ops where q8_0 costs six. Every four-bit type in
  * the file — q4_1's even/odd halves, q4_0's j and j+16 halves, q4_k's two
@@ -300,14 +302,30 @@ static inline int32x4_t pn_mac32(int32x4_t s, int8x16_t w0, int8x16_t w1,
  * saves on an out-of-order core with four block groups already in flight. An
  * in-order A53 may well answer the other way; backend/neon/CLIMB.md says so
  * and says how to check. */
-static inline int32x4_t pn_mac32_nib(int32x4_t s, uint8x16_t w0, uint8x16_t w1,
+static inline int16x8_t pn_mul32_nib(uint8x16_t w0, uint8x16_t w1,
                                      int8x16_t a0, int8x16_t a1) {
     int8x16_t e = vreinterpretq_s8_u8(w0), o = vreinterpretq_s8_u8(w1);
     int16x8_t t = vmull_s8(vget_low_s8(e), vget_low_s8(a0));
     t = vmlal_high_s8(t, e, a0);
     t = vmlal_s8(t, vget_low_s8(o), vget_low_s8(a1));
-    t = vmlal_high_s8(t, o, a1);
-    return vpadalq_s16(s, t);
+    return vmlal_high_s8(t, o, a1);
+}
+
+static inline int32x4_t pn_mac32_nib(int32x4_t s, uint8x16_t w0, uint8x16_t w1,
+                                     int8x16_t a0, int8x16_t a1) {
+    return vpadalq_s16(s, pn_mul32_nib(w0, w1, a0, a1));
+}
+
+/* Four rows' int16 products, t0..t3, to the four row sums in one int32x4:
+ * lane r is row r, as pn_fold4 gives. The first two pairwise adds stay in
+ * int16, so a lane of the result sums four lanes of each t, and every t lane
+ * has to be within +-8191 for that to fit. A nibble block (pn_mul32_nib) is
+ * four products of at most 1905 a lane, 7620; a q6_k run (pn_mul16) is two
+ * of at most 32 x 127 = 4064, 8128. One SADDLP then widens: four ops where
+ * four SADDLPs and pn_fold4's three ADDPs were seven, and the same integers. */
+static inline int32x4_t pn_fold4_s16(int16x8_t t0, int16x8_t t1,
+                                     int16x8_t t2, int16x8_t t3) {
+    return vpaddlq_s16(vpaddq_s16(vpaddq_s16(t0, t1), vpaddq_s16(t2, t3)));
 }
 
 /* the same with the two halves masked out of one packed register, which is
@@ -322,10 +340,12 @@ static inline int32x4_t pn_mac32_q4(int32x4_t s, uint8x16_t p, uint8x16_t mask,
  * clamped to +-127, so two products (8128) fit in an int16 lane and the SADALP
  * comes once per run — three ops per sixteen weights, the same rate per weight
  * as q8_0's six per thirty-two. */
+static inline int16x8_t pn_mul16(int8x16_t w, int8x16_t a) {
+    return vmlal_high_s8(vmull_s8(vget_low_s8(w), vget_low_s8(a)), w, a);
+}
+
 static inline int32x4_t pn_mac16(int32x4_t s, int8x16_t w, int8x16_t a) {
-    int16x8_t t = vmull_s8(vget_low_s8(w), vget_low_s8(a));
-    t = vmlal_high_s8(t, w, a);
-    return vpadalq_s16(s, t);
+    return vpadalq_s16(s, pn_mul16(w, a));
 }
 
 /* Dot of a plain int8 row (q8_0 quants, or an unpacked q4_1 row) against a
@@ -652,12 +672,9 @@ static float pn_dot_q6k(const void *row, uint32_t cols,
     return vaddvq_f32(accv);
 }
 
-/* q6_k prefill: the row's int8 lanes in true k order and its per-16 scales,
- * written once per chunk so that PN_CHUNK columns reuse them. q6_k does not
- * go through the four-row panel — the panel carries one scale per 32 weights
- * and this format has two — and CLIMB.md prices the 16-weight panel that
- * would: 3.05 MACs per issue slot against this loop's 2.67, 14% of a term
- * that enters the score at the fourth root. */
+/* q6_k prefill, one row: its int8 lanes in true k order and its per-16
+ * scales, written once per chunk so that PN_CHUNK columns reuse them. Only
+ * the rows left over after the four-row panels below take this road. */
 static void pn_unpack_q6k_row(int8_t *dst, float *sc, const void *row,
                               uint32_t cols) {
     const unsigned char *blk = (const unsigned char *)row;
@@ -691,6 +708,100 @@ static float pn_dot_q6k_unpacked(const int8_t *w, const float *sc, uint32_t cols
     }
     return vaddvq_f32(accv);
 }
+
+/* q6_k prefill, four rows at a time. The rows are unpacked once per chunk to
+ * int8 in k order, laid out [run][row][16] so that one 16-weight run of all
+ * four rows is four consecutive vectors, and their d*scale as [run][row]
+ * floats, one load a run. A column then runs the four rows of a run against
+ * one activation vector and folds them in int16 (pn_fold4_s16): eight
+ * multiplies, three ADDPs and a SADDLP per 64 MACs where the one-row loop
+ * above spends twelve multiplies and drains, plus its fold, per the same 64.
+ * The two runs of a 32-block share the activation scale, so the float side is
+ * two converts, an FMUL, an FMLA and one FMLA by that scale per 128 MACs.
+ * Spark-X2.5-1.7B (all q6_k) on a Pi 4B: CLIMB.md, H9. */
+static void pn_pack_panel_q6k(int8_t *pq, float *ps, const char *base,
+                              size_t row_bytes, uint32_t cols) {
+    const uint8x16_t m4 = vdupq_n_u8(0x0F), m30 = vdupq_n_u8(0x30);
+    const int8x16_t bias = vdupq_n_s8(32);
+    for (uint32_t r = 0; r < PN_PR; r++) {
+        const unsigned char *blk = (const unsigned char *)(base + (size_t)r * row_bytes);
+        for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++, blk += PN_Q6K_BB) {
+            float32x4_t sv[4];
+            float s16[16];
+            pn_q6k_scales(blk, pn_q6k_d(blk), sv);
+            for (int i = 0; i < 4; i++) vst1q_f32(s16 + 4 * i, sv[i]);
+            for (int j = 0; j < 16; j++) ps[((size_t)sb * 16 + j) * PN_PR + r] = s16[j];
+            for (int h = 0; h < 2; h++) {
+                int8x16_t V[8];
+                { PN_Q6K_LOAD(h); PN_Q6K_RUNS(V); }
+                for (int i = 0; i < 8; i++)
+                    vst1q_s8(pq + (((size_t)sb * 16 + 8 * h + i) * PN_PR + r) * 16, V[i]);
+            }
+        }
+    }
+}
+
+/* one column against the panel's two runs u and u+1: lane r of acc is row r */
+#define PN_Q6P_COL(acc, qp, dp)                                                \
+    do {                                                                       \
+        const int8_t *A = (qp) + (size_t)u * 16;                               \
+        int8x16_t va0 = vld1q_s8(A), va1 = vld1q_s8(A + 16);                   \
+        int32x4_t sa = pn_fold4_s16(pn_mul16(w0, va0), pn_mul16(w1, va0),      \
+                                    pn_mul16(w2, va0), pn_mul16(w3, va0));     \
+        int32x4_t sb = pn_fold4_s16(pn_mul16(w4, va1), pn_mul16(w5, va1),      \
+                                    pn_mul16(w6, va1), pn_mul16(w7, va1));     \
+        float32x4_t f = vmulq_f32(vcvtq_f32_s32(sa), s4a);                     \
+        f = vfmaq_f32(f, vcvtq_f32_s32(sb), s4b);                              \
+        (acc) = vfmaq_n_f32((acc), f, (dp)[u / 2]);                            \
+    } while (0)
+
+#define PN_Q6P_LOADW()                                                         \
+    const int8_t *W = pq + (size_t)u * (PN_PR * 16);                           \
+    int8x16_t w0 = vld1q_s8(W),       w1 = vld1q_s8(W + 16),                   \
+              w2 = vld1q_s8(W + 32),  w3 = vld1q_s8(W + 48),                   \
+              w4 = vld1q_s8(W + 64),  w5 = vld1q_s8(W + 80),                   \
+              w6 = vld1q_s8(W + 96),  w7 = vld1q_s8(W + 112);                  \
+    float32x4_t s4a = vld1q_f32(ps + (size_t)u * PN_PR),                       \
+                s4b = vld1q_f32(ps + (size_t)u * PN_PR + PN_PR)
+
+static void pn_panel_q6k(float *out, uint32_t out_stride, uint32_t r0,
+                         const int8_t *pq, const float *ps, uint32_t cols,
+                         const pn_act8 *a) {
+    const uint32_t nrun = cols / 16, T = a->T;
+    uint32_t t = 0;
+    for (; t + 4 <= T; t += 4) {
+        const int8_t *q0 = a->q + (size_t)t * a->q_stride;
+        const int8_t *q1 = q0 + a->q_stride, *q2 = q1 + a->q_stride,
+                     *q3 = q2 + a->q_stride;
+        const float *d0 = a->d + (size_t)t * a->b_stride;
+        const float *d1 = d0 + a->b_stride, *d2 = d1 + a->b_stride,
+                    *d3 = d2 + a->b_stride;
+        float32x4_t c0 = vdupq_n_f32(0), c1 = c0, c2 = c0, c3 = c0;
+        for (uint32_t u = 0; u < nrun; u += 2) {
+            PN_Q6P_LOADW();
+            PN_Q6P_COL(c0, q0, d0);
+            PN_Q6P_COL(c1, q1, d1);
+            PN_Q6P_COL(c2, q2, d2);
+            PN_Q6P_COL(c3, q3, d3);
+        }
+        vst1q_f32(out + (size_t)(t + 0) * out_stride + r0, c0);
+        vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, c1);
+        vst1q_f32(out + (size_t)(t + 2) * out_stride + r0, c2);
+        vst1q_f32(out + (size_t)(t + 3) * out_stride + r0, c3);
+    }
+    for (; t < T; t++) {
+        const int8_t *q0 = a->q + (size_t)t * a->q_stride;
+        const float  *d0 = a->d + (size_t)t * a->b_stride;
+        float32x4_t c0 = vdupq_n_f32(0);
+        for (uint32_t u = 0; u < nrun; u += 2) {
+            PN_Q6P_LOADW();
+            PN_Q6P_COL(c0, q0, d0);
+        }
+        vst1q_f32(out + (size_t)t * out_stride + r0, c0);
+    }
+}
+#undef PN_Q6P_COL
+#undef PN_Q6P_LOADW
 
 /* No software prefetch. Weight rows are walked strictly ascending and a
  * thread's rows are contiguous, which is the case a hardware prefetcher
@@ -760,21 +871,23 @@ static void pn_pack_row_q41(int8_t *pq, float *pd, float *pm, const char *row,
     }
 }
 
-/* q4_0: ggml's order is already k order, so there is no zip, and the min is
- * -8*d, exact in fp32 for every scale a file can hold. */
-static void pn_pack_row_q40(int8_t *pq, float *pd, float *pm, const char *row,
+/* q4_0: ggml's order is already k order, so there is no zip, and the -8 is
+ * taken off here, once per chunk, rather than paid as a min FMA by every
+ * column of every block: the panel then holds -8..7 and runs without a min.
+ * That is still a nibble for the int16 fold (four products of at most
+ * 8 x 127 a lane). LFM2.5 on a Pi 4B: CLIMB.md, H10. */
+static void pn_pack_row_q40(int8_t *pq, float *pd, const char *row,
                             uint32_t cols, uint32_t r) {
     const uint16_t *wd = (const uint16_t *)row;
     const uint8_t *wq = (const uint8_t *)row + pn_q40_qoff(cols);
     const uint8x16_t mask = vdupq_n_u8(0x0F);
+    const int8x16_t eight = vdupq_n_s8(8);
     for (uint32_t b = 0; b < cols / PN_QK; b++) {
         PN_PANEL_SLOT(b);
-        float d = pn_k_f16_to_f32(wd[b]);
-        pd[b * PN_PR + r] = d;
-        pm[b * PN_PR + r] = -8.0f * d;
+        pd[b * PN_PR + r] = pn_k_f16_to_f32(wd[b]);
         uint8x16_t p = vld1q_u8(wq + (size_t)b * (PN_QK / 2));
-        vst1q_s8(o,      vreinterpretq_s8_u8(vandq_u8(p, mask)));
-        vst1q_s8(o + 16, vreinterpretq_s8_u8(vshrq_n_u8(p, 4)));
+        vst1q_s8(o,      vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p, mask)), eight));
+        vst1q_s8(o + 16, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p, 4)), eight));
     }
 }
 
@@ -817,7 +930,7 @@ static void pn_pack_panel(int8_t *pq, float *pd, float *pm, const char *base,
         const char *row = base + (size_t)r * row_bytes;
         switch (type) {
         case PN_Q4_1: pn_pack_row_q41(pq, pd, pm, row, cols, r); break;
-        case PN_Q4_0: pn_pack_row_q40(pq, pd, pm, row, cols, r); break;
+        case PN_Q4_0: pn_pack_row_q40(pq, pd, row, cols, r);     break;
         case PN_Q4_K: pn_pack_row_q4k(pq, pd, pm, row, cols, r); break;
         default:      pn_pack_row_q8(pq, pd, row, cols, r);      break;
         }
@@ -847,24 +960,26 @@ static void pn_unpack_q4_row(int8_t *dst, const void *row, uint32_t cols) {
     float32x4_t d4 = vld1q_f32(pd + b * PN_PR);                                \
     float32x4_t m4 = has_min ? vld1q_f32(pm + b * PN_PR) : vdupq_n_f32(0)
 
-/* One block of one panel row against the column, in whichever of the two MAC
- * forms the panel's contents allow. `nib` is a literal at the call site. */
-#define PN_PANEL_MAC(wa, wb_)                                                  \
-    (nib ? pn_mac32_nib(z, vreinterpretq_u8_s8(wa), vreinterpretq_u8_s8(wb_),  \
-                        va0, va1)                                              \
-         : pn_mac32(z, wa, wb_, va0, va1))
+/* One block of the four panel rows against the column, as the four row sums,
+ * in whichever of the two MAC forms the panel's contents allow. `nib` is a
+ * literal at the call site. The nibble form folds in int16 (pn_fold4_s16):
+ * on an A72 every 128-bit op here costs a cycle, so the three it saves are
+ * three of the ~28 a column spends on a block. CLIMB.md, H8. */
+#define PN_NIB(wa, wb_)                                                        \
+    pn_mul32_nib(vreinterpretq_u8_s8(wa), vreinterpretq_u8_s8(wb_), va0, va1)
+#define PN_PANEL_SUMS()                                                        \
+    (nib ? pn_fold4_s16(PN_NIB(w0, w1), PN_NIB(w2, w3),                        \
+                        PN_NIB(w4, w5), PN_NIB(w6, w7))                        \
+         : pn_fold4(pn_mac32(z, w0, w1, va0, va1), pn_mac32(z, w2, w3, va0, va1), \
+                    pn_mac32(z, w4, w5, va0, va1), pn_mac32(z, w6, w7, va0, va1)))
 
 /* one column against the four panel rows: lane r of acc is output row r */
 #define PN_PANEL_COL(acc, qp, dp, sp)                                          \
     do {                                                                       \
         const int8_t *A = (qp) + (size_t)b * PN_QK;                            \
         int8x16_t va0 = vld1q_s8(A), va1 = vld1q_s8(A + 16);                   \
-        int32x4_t ps0 = PN_PANEL_MAC(w0, w1);                                  \
-        int32x4_t ps1 = PN_PANEL_MAC(w2, w3);                                  \
-        int32x4_t ps2 = PN_PANEL_MAC(w4, w5);                                  \
-        int32x4_t ps3 = PN_PANEL_MAC(w6, w7);                                  \
         (acc) = vfmaq_f32((acc), vmulq_n_f32(d4, (dp)[b]),                     \
-                          vcvtq_f32_s32(pn_fold4(ps0, ps1, ps2, ps3)));        \
+                          vcvtq_f32_s32(PN_PANEL_SUMS()));                     \
         if (has_min) (acc) = vfmaq_n_f32((acc), m4, (sp)[b]);                  \
     } while (0)
 
@@ -935,16 +1050,22 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
     float *pd = (float *)(pq + (size_t)PN_PR * cols);
     float *pm = pd + (size_t)nb * PN_PR;
 
-    /* q6_k has a scale per sixteen weights where the panel carries one per
-     * thirty-two, so it takes the other road: the packed row straight for one
-     * column, and one unpack per chunk for more. */
+    /* q6_k has a scale per sixteen weights where the q4 panel carries one
+     * per thirty-two, so it has a panel of its own: the packed row straight
+     * for one column, four rows unpacked per chunk for more, and the rows
+     * left over one at a time. */
     if (type == PN_Q6_K) {
         if (T == 1) {
             for (uint32_t r = r0; r < r1; r++)
                 out[r] = pn_dot_q6k(wb + (size_t)r * row_bytes, cols, a->q, a->d);
             return;
         }
-        for (uint32_t r = r0; r < r1; r++) {
+        uint32_t r = r0;
+        for (; r + PN_PR <= r1; r += PN_PR) {
+            pn_pack_panel_q6k(pq, pd, wb + (size_t)r * row_bytes, row_bytes, cols);
+            pn_panel_q6k(out, out_stride, r, pq, pd, cols, a);
+        }
+        for (; r < r1; r++) {
             pn_unpack_q6k_row(pq, pd, wb + (size_t)r * row_bytes, cols);
             for (uint32_t t = 0; t < T; t++)
                 out[(size_t)t * out_stride + r] =
@@ -981,10 +1102,12 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
     for (; r + PN_PR <= r1; r += PN_PR) {
         pn_pack_panel(pq, pd, pm, wb + (size_t)r * row_bytes, row_bytes, type, cols);
         /* q8_0 is the only type whose panel holds a full int8; the three
-         * four-bit types hand it 0..15 and get the five-op MAC. Both flags are
-         * literals here, so each call specialises. */
-        if (type == PN_Q8_0) pn_panel_gemm(out, out_stride, r, pq, pd, pm, 0, 0, nb, a);
-        else                 pn_panel_gemm(out, out_stride, r, pq, pd, pm, 1, 1, nb, a);
+         * four-bit types hand it nibbles and get the five-op MAC, and q4_0's
+         * are already centred, so it has no min. Both flags are literals
+         * here, so each call specialises. */
+        if (type == PN_Q8_0)      pn_panel_gemm(out, out_stride, r, pq, pd, pm, 0, 0, nb, a);
+        else if (type == PN_Q4_0) pn_panel_gemm(out, out_stride, r, pq, pd, pm, 0, 1, nb, a);
+        else                      pn_panel_gemm(out, out_stride, r, pq, pd, pm, 1, 1, nb, a);
     }
 
     /* whatever is left over after the panels. q4_0 and q4_k read the packed
@@ -1329,27 +1452,54 @@ void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
 
 /* A decode matmul reads every weight once and uses it once, so it runs at
  * whatever rate the DRAM will feed it and the answer is a property of the
- * memory system, not of this code. On a Pi 5 two readers already saturate the
- * controller and four lose 8%, so neon-dp halves the pool. A Pi 4 is a
- * different machine entirely — LPDDR4 on a narrower bus behind a slower
- * fabric, with four A72s that each sustain fewer outstanding misses — and a
- * Pi 3 more different still, so the starting point here is all cores, which
- * is the right answer whenever one core cannot saturate the bus on its own.
+ * memory system, not of this code. Every board this backend serves is
+ * saturated by two readers and slower with four (tests/membw: Pi 4B 4.27
+ * against 3.97 GB/s, Pi 400 3.65 against 3.40, Pi 3 2.60 against 2.12), so,
+ * as on neon-dp, half the pool reads. On a Pi 4B, with core/pool.c's workers
+ * spinning long enough not to park while they sit a matmul out, two readers
+ * against four take -2.8% (LFM2.5-230M), -4.1% (350M), -6.5% (1.2B) and
+ * -4.4% (2.6B) off a decode token, and leave the all-q6_k Spark-X2.5-1.7B
+ * where it was (backend/neon/CLIMB.md, C2). The Pi 400 agrees on four llama
+ * and qwen3.5 files, the all-q6_k Qwen3.5-0.8B included (-2.3%).
  *
- * THIS MUST BE MEASURED on the board: run tests/membw, then bench with
- * PN_GEMV_THREADS=1..n, and record the numbers in backend/neon/CLIMB.md
- * before changing the default.
- */
-int pn_k_gemv_threads(int n_pool, int q6k_file) {
-    (void)q6k_file;               /* measured on neon-dp only; here the plain policy */
-    static int v = 0;
-    if (!v) {
+ * One core answers differently. The A53 (Pi 3, Zero 2 W) is in order, and
+ * its decode dots sit only 1.5x (q6_k) and 1.9x (q4_0) inside their byte
+ * budget at four readers (CLIMB.md, "What the A53 actually issues"), so at
+ * two a core cannot keep up with its half of the bytes. Three of four is the
+ * answer there for every type with an unpack, and q8_0, 3.7x inside, still
+ * wants two. On a Pi 3, against two readers: Granite 4.0-350m (q6_k) -12.8%
+ * of a decode token, Qwen3.5-0.8B (q6_k) -12.0%, MiniCPM5-1B (q4_k) -11.5%,
+ * LFM2.5-350M (q4_0) -2.8%, LFM2.5-230M (q4_0) +0.6%; SmolLM2-135M (q8_0)
+ * would lose 4.7% at three (CLIMB.md, the A53 verification). The core is
+ * read from MIDR_EL1, which Linux exposes; where it cannot be read the answer
+ * is the A72's. PN_GEMV_THREADS overrides; all of this is read once, because
+ * this is on the path of every matmul of every token. */
+static int pn_cpu_is_a53(void) {
+#ifdef __linux__
+    FILE *f = fopen("/sys/devices/system/cpu/cpu0/regs/identification/midr_el1", "r");
+    if (!f) return 0;
+    unsigned long long midr = 0;
+    int ok = fscanf(f, "%llx", &midr) == 1;
+    fclose(f);
+    /* implementer 0x41 (Arm), part number 0xd03 (Cortex-A53) */
+    return ok && ((midr >> 24) & 0xff) == 0x41 && ((midr >> 4) & 0xfff) == 0xd03;
+#else
+    return 0;
+#endif
+}
+
+int pn_k_gemv_threads(int n_pool, uint32_t main_type) {
+    static int env = -1, a53 = 0;
+    if (env < 0) {
         const char *e = getenv("PN_GEMV_THREADS");
-        v = e ? atoi(e) : n_pool;
-        if (v < 1) v = 1;
-        if (v > n_pool) v = n_pool;
+        env = e ? atoi(e) : 0;
+        a53 = pn_cpu_is_a53();
     }
-    return v;
+    int half = n_pool > 2 ? n_pool / 2 : n_pool;
+    int dflt = a53 && main_type != PN_Q8_0 ? n_pool - n_pool / 4 : half;
+    int v = env > 0 ? env : dflt;
+    if (v < 1) v = 1;
+    return v > n_pool ? n_pool : v;
 }
 
 /* 64 columns. What a longer chunk is worth depends on the L2 the panel's
