@@ -279,6 +279,23 @@ int pn_k_gemv_threads(int n_pool, int q6k_file) {
     return v > n_pool ? n_pool : v;
 }
 
+/* 128 columns a prompt chunk where 64 used to be, until the file is wide.
+ * The panel repacks four weight rows and then runs every column of the chunk
+ * against them, so the repack is spread over 128 columns instead of 64; but
+ * every column also carries a row of int8 activations the panel re-reads for
+ * each four rows, 128 x widest bytes of them, and by 1.25-1.6 MB that stops
+ * paying. On a Pi 5, 128 against 64, a 512-token prompt: -0.8 to -3.2% on
+ * eleven files at widest 2560-10240 and flat on LFM2.5-1.2B (8192); past
+ * 10240, +1.2 to +2.2% on LFM2.5-2.6B (10752), +1.4% on MiMo-9B (12288),
+ * +1.9 to +2.3% on Granite 4.2-8b (12800). SmolLM3-3B (11008) would have
+ * gained 1.2%, the one file the line leaves something on
+ * (backend/neon-dp/CLIMB.md, "The prefill chunk and the parallel floor"). */
+#define PN_CHUNK_WIDE_MAX 10240
+
+uint32_t pn_k_chunk(uint32_t widest) {
+    return widest <= PN_CHUNK_WIDE_MAX ? 128 : 64;
+}
+
 /* ------------------------------------------------ activation quantiser -- */
 
 /* Chunks up to this wide skip the prefill panel for the verify-chunk kernel

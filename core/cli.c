@@ -851,6 +851,7 @@ static int cmd_bench(int argc, char **argv) {
            m.q6k_file ? " (all-q6_k file)" : "");
     printf("kv / token : %.1f KB over %u layers\n",
            pn_kv_bytes_per_token(&m) / 1024.0, m.n_layers);
+    printf("chunk      : %u prompt columns at a time\n", c->chunk);
 
     double t0 = pn_time_ms();
     pn_forward(c, toks, (uint32_t)n_pp, NULL);

@@ -475,10 +475,11 @@ static void lp_acc_free(lpacc *a) {
  * the final position's logits. */
 static float *prefill_echo(server *sv, const int32_t *toks, int n, int k, lpacc *a) {
     pn_model *m = sv->m;
-    float *all = pn_alloc((size_t)PN_CHUNK * m->vocab * sizeof(float)), *logits = NULL;
+    int C = (int)sv->c->chunk;
+    float *all = pn_alloc((size_t)C * m->vocab * sizeof(float)), *logits = NULL;
     lp_add(a, m, toks[0], NULL, k);
-    for (int i = 0; i < n; i += PN_CHUNK) {
-        uint32_t T = (uint32_t)(n - i < PN_CHUNK ? n - i : PN_CHUNK);
+    for (int i = 0; i < n; i += C) {
+        uint32_t T = (uint32_t)(n - i < C ? n - i : C);
         logits = pn_forward(sv->c, toks + i, T, all);
         for (uint32_t t = 0; t < T && i + (int)t + 1 < n; t++)
             lp_add(a, m, toks[i + t + 1], all + (size_t)t * m->vocab, k);

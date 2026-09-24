@@ -6,7 +6,7 @@
  *   decode  - one token at a time, so every weight is read once and used
  *             once. Pure DRAM streaming; the memory system is the whole speed
  *             limit and the kernels only have to keep up with it.
- *   prefill - a prompt runs in chunks of PN_CHUNK columns, so each weight row
+ *   prefill - a prompt runs in chunks of c->chunk columns, so each weight row
  *             is read once and reused across the chunk. Everything comes out
  *             of cache and the cost is instructions, not bytes.
  *
@@ -150,12 +150,19 @@ void pn_build_rope(float *dst, uint32_t n, const pn_rope_spec *s) {
 
 /* ------------------------------------------------------------ context -- */
 
+uint32_t pn_chunk_for(const pn_model *m) {
+    uint32_t c = pn_k_chunk(m->widest);
+    if (c > PN_CHUNK) c = PN_CHUNK;   /* what the fixed buffers hold */
+    return c < 1 ? 1 : c;
+}
+
 pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
     pn_ctx *c = pn_alloc(sizeof *c);
     c->m = m;
     if (max_ctx == 0) max_ctx = 4096;
     if (max_ctx > m->max_seq_len) max_ctx = m->max_seq_len;
     c->max_ctx = max_ctx;
+    c->chunk = pn_chunk_for(m);
 
     for (uint32_t i = 0; i < m->n_rope; i++) {
         c->rope_cs[i] = pn_alloc((size_t)max_ctx * m->rope[i].dim * sizeof(float));
@@ -176,11 +183,11 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
                                    * g->lin_v_dim * sizeof(float));
             continue;
         }
-        /* PN_CHUNK slots of headroom: a whole chunk's K/V is written before
+        /* A chunk's worth of headroom: a whole chunk's K/V is written before
          * any token in it attends, so without the slack the first tokens of a
          * chunk near the end of a window would have been overwritten by the
          * last ones. */
-        kv->cap = (g->window ? g->window : max_ctx) + PN_CHUNK;
+        kv->cap = (g->window ? g->window : max_ctx) + c->chunk;
         size_t n = (size_t)g->n_kv_heads * kv->cap * g->head_dim;
         kv->k = pn_alloc(n * sizeof(uint16_t));
         kv->v = pn_alloc(n * sizeof(uint16_t));
@@ -188,10 +195,11 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
 
     int nt = pn_nthreads();
     uint32_t act = m->max_act, wide = m->widest;
-    c->x  = pn_alloc((size_t)PN_CHUNK * m->hidden * sizeof(float));
-    c->xn = pn_alloc((size_t)PN_CHUNK * m->hidden * sizeof(float));
+    size_t C = c->chunk;
+    c->x  = pn_alloc(C * m->hidden * sizeof(float));
+    c->xn = pn_alloc(C * m->hidden * sizeof(float));
     for (int i = 0; i < 6; i++)
-        c->s[i] = pn_alloc((size_t)PN_CHUNK * act * sizeof(float));
+        c->s[i] = pn_alloc(C * act * sizeof(float));
 
     c->scores_stride = (size_t)PN_MAX_GROUP * (max_ctx + 64);
     c->scores = pn_alloc((size_t)nt * c->scores_stride * sizeof(float));
@@ -203,9 +211,9 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
 
     c->xq_stride  = wide;             /* the capacity; pn_matmul packs at cols */
     c->xqb_stride = wide / PN_QK + 1;
-    c->xq  = pn_alloc((size_t)PN_CHUNK * c->xq_stride);
-    c->xqd = pn_alloc((size_t)PN_CHUNK * c->xqb_stride * sizeof(float));
-    c->xqs = pn_alloc((size_t)PN_CHUNK * c->xqb_stride * sizeof(float));
+    c->xq  = pn_alloc(C * c->xq_stride);
+    c->xqd = pn_alloc(C * c->xqb_stride * sizeof(float));
+    c->xqs = pn_alloc(C * c->xqb_stride * sizeof(float));
 
     c->logits = pn_alloc((size_t)m->vocab * sizeof(float));
     c->logits_all = NULL;      /* only `ppl` and `logits --all` pay for this */
@@ -273,13 +281,14 @@ void pn_ctx_free(pn_ctx *c) {
  *
  *   conv carry    [width-1][channels] per conv and linear layer
  *   delta state   [lin_v_heads][lin_k_dim][lin_v_dim] per linear layer
- *   window ring   [n_kv_heads][window + PN_CHUNK][head_dim] fp16 k and v,
+ *   window ring   [n_kv_heads][window + chunk][head_dim] fp16 k and v,
  *                 `full` only
  *
  * A light snapshot leaves the rings alone and is good for a rewind of at most
- * PN_CHUNK positions, because a ring holds PN_CHUNK slots more than the window
- * (the comment in pn_ctx_new says why they are there): after D positions the
- * oldest slot still wanted is D - PN_CHUNK - 1 slots from being clobbered.
+ * c->chunk positions, because a ring holds that many slots more than the
+ * window (the comment in pn_ctx_new says why they are there): after D
+ * positions the oldest slot still wanted is D - chunk - 1 slots from being
+ * clobbered.
  *
  * On this tree, and this is the whole reason for having two sizes:
  *
@@ -345,9 +354,9 @@ void pn_snap_restore(pn_ctx *c, const pn_snap *s) {
     if (c->m != s->m) pn_die("snapshot restored into a different model");
     if (c->pos < s->pos)
         pn_die("snapshot is from position %u, ahead of the context's %u", s->pos, c->pos);
-    if (!s->full && c->pos - s->pos > PN_CHUNK)
-        pn_die("light snapshot cannot rewind %u positions (at most %d); "
-               "take it with full = 1", c->pos - s->pos, PN_CHUNK);
+    if (!s->full && c->pos - s->pos > c->chunk)
+        pn_die("light snapshot cannot rewind %u positions (at most %u); "
+               "take it with full = 1", c->pos - s->pos, c->chunk);
     for (uint32_t l = 0; l < c->m->n_layers; l++) {
         pn_kv *kv = &c->kv[l];
         if (s->state[l]) memcpy(kv->state, s->state[l], s->n_state[l] * sizeof(float));
@@ -791,13 +800,16 @@ void pn_add(pn_ctx *c, float *a, const float *b, size_t n) {
     pn_act_drop(c); pair_job j = { a, b };
     pn_parallel_for((uint32_t)n, (uint32_t)n, ew_add, &j);
 }
+/* The work each is worth handing to the pool, in float adds (core/pool.c):
+ * on one Pi 5 core a SwiGLU element is 3.1 ns (the backend's vector expf)
+ * and a GELU element 10.8 ns (erff), against 0.55 for an add. */
 void pn_swiglu(pn_ctx *c, float *a, const float *b, size_t n) {
     pn_act_drop(c); pair_job j = { a, b };
-    pn_parallel_for((uint32_t)n, (uint32_t)n, ew_swiglu, &j);
+    pn_parallel_for((uint32_t)n, (uint32_t)n * 6, ew_swiglu, &j);
 }
 void pn_geglu(pn_ctx *c, float *a, const float *b, size_t n) {
     pn_act_drop(c); pair_job j = { a, b };
-    pn_parallel_for((uint32_t)n, (uint32_t)n, ew_geglu, &j);
+    pn_parallel_for((uint32_t)n, (uint32_t)n * 20, ew_geglu, &j);
 }
 
 /* A per-head sigmoid gate on the attention output. One elementwise op, not a
@@ -818,7 +830,8 @@ void pn_head_gate(pn_ctx *c, float *attn, const float *gate, uint32_t T,
                   uint32_t n_heads, uint32_t head_dim) {
     pn_act_drop(c);
     gate_job j = { attn, gate, n_heads, head_dim };
-    pn_parallel_for(T * n_heads, T * n_heads * head_dim, ew_gate, &j);
+    /* a sigmoid per head, 8.9 ns on a Pi 5 core: about 17 adds (core/pool.c) */
+    pn_parallel_for(T * n_heads, T * n_heads * (head_dim + 17), ew_gate, &j);
 }
 
 /* ---------------------------------------------------------- short conv -- */
@@ -1107,7 +1120,7 @@ static void forward_chunk(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t
 static void chunk_logits(pn_ctx *c, uint32_t T) {
     pn_model *m = c->m;
     if (!c->logits_all)
-        c->logits_all = pn_alloc((size_t)PN_CHUNK * m->vocab * sizeof(float));
+        c->logits_all = pn_alloc((size_t)c->chunk * m->vocab * sizeof(float));
     pn_rmsnorm_g(c, c->xn, c->x, &m->final_norm, T, m->hidden, m->norm_groups);
     pn_matmul(c, c->logits_all, c->xn, &m->lm_head, T);
 }
@@ -1118,7 +1131,7 @@ void pn_prefill(pn_ctx *c, const int32_t *tokens, uint32_t n) {
     uint32_t done = 0;
     while (done < n) {
         uint32_t T = n - done;
-        if (T > PN_CHUNK) T = PN_CHUNK;
+        if (T > c->chunk) T = c->chunk;
         forward_chunk(c, tokens + done, T, c->pos + done, done + T == n);
         done += T;
     }
@@ -1130,7 +1143,7 @@ void pn_prefill(pn_ctx *c, const int32_t *tokens, uint32_t n) {
 static void last_norm(pn_ctx *c, uint32_t n, float *dst) {
     pn_model *m = c->m;
     pn_act_drop(c);     /* pn_rmsnorm_row writes c->xn behind pn_rmsnorm's back */
-    pn_rmsnorm_row(dst, c->x + (size_t)((n - 1) % PN_CHUNK) * m->hidden,
+    pn_rmsnorm_row(dst, c->x + (size_t)((n - 1) % c->chunk) * m->hidden,
                    (const float *)m->final_norm.data, m->hidden, m->norm_groups,
                    m->rms_eps);
 }
@@ -1149,7 +1162,7 @@ float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all) {
     uint32_t done = 0;
     while (done < n) {
         uint32_t T = n - done;
-        if (T > PN_CHUNK) T = PN_CHUNK;
+        if (T > c->chunk) T = c->chunk;
         forward_chunk(c, tokens + done, T, c->pos + done, T);
         chunk_logits(c, T);
         for (uint32_t t = 0; t < T; t++)
@@ -1203,7 +1216,7 @@ void pn_forward_logprobs(pn_ctx *c, const int32_t *tokens, const int32_t *target
     uint32_t done = 0;
     while (done < n) {
         uint32_t T = n - done;
-        if (T > PN_CHUNK) T = PN_CHUNK;
+        if (T > c->chunk) T = c->chunk;
         forward_chunk(c, tokens + done, T, c->pos + done, T);
         chunk_logits(c, T);
         for (uint32_t t = 0; t < T; t++) {

@@ -41,6 +41,9 @@ size_t pn_k_scratch_bytes(uint32_t widest_cols) { (void)widest_cols; return 0; }
  * the DRAM wants. */
 int pn_k_gemv_threads(int n_pool, int q6k_file) { (void)q6k_file; return n_pool; }
 
+/* The chunk every backend had before any measured another. */
+uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 64; }
+
 /* -------------------------------------------------- activation quant --- */
 
 /* Symmetric int8, one scale per 32 values. The rounding is nearest with ties

@@ -7451,3 +7451,455 @@ is indistinguishable on both (t -1.03, +0.36), the 4B moves outside its
 control by +1.04% of score, and the kernel is 60 lines in the one file
 allowed to be dense, next to the `silu4` it mirrors. The 1.7B's
 end-to-end number is inside the control and is recorded as that.
+
+---
+
+# The prefill chunk and the parallel floor: two engine-wide constants, on pi5-8gb — 2026-09-23
+
+Board: **pi5-8gb** (192.168.86.91, all-metal case; hostname prints
+`pi5-4gb`), `performance`, **gcc 12.2.0**, tree **`1546a5a`**. The two
+numbers are core's, not this backend's: `PN_CHUNK` (core/pinfer.h, the
+prompt chunk, 64) and `PN_PAR_MIN` (core/pool.c, the work below which
+`pn_parallel_for` stays on the calling thread, 3072, set at M0 and never
+measured). They are logged here because this is the board they were
+measured on; the Pi 3 (192.168.86.155, backend `neon`) was used for memory
+fit only.
+
+## What the chunk sizes, priced from the code
+
+`grep -rn PN_CHUNK core arch backend tools tests`, and what each use costs
+per column of chunk:
+
+| use | size | touched when |
+|---|---|---|
+| `c->x`, `c->xn` | 2 x hidden x 4 B | every prompt |
+| `c->s[0..5]` | 6 x max_act x 4 B (upper bound: each arch writes q, k, v, att at their own widths and the two MLP buffers at intermediate) | every prompt |
+| `c->xq`, `xqd`, `xqs` | widest + 8 x (widest/32 + 1) B | every prompt |
+| a **window** layer's ring headroom | n_kv x head_dim x 2 x 2 B per window layer | once the ring wraps |
+| a full-attention layer's headroom | the same, per full layer | **never**: slot = pos mod (max_ctx + C) and pos < max_ctx, so it is address space only |
+| `c->logits_all` | vocab x 4 B | `ppl`, `logits --all`, the drafter's verify never (it has its own `[k+1][vocab]`) |
+| `serve`'s echo-logprobs buffer | vocab x 4 B | `/v1/completions` with `echo` and `logprobs` only |
+| adapters `t`, `tp`, `u` | rank, rank_pad, rows_max floats | a LoRA is loaded |
+| sampler `undo`/`save`, `pn_think.kind`, the delta rule's `decay`/`beta` | C ints/floats on the stack or in a struct | always; under 1 KB |
+
+Per file (`pn_model` fields read by a scratch program linked against the
+engine; MB = 1e6 B):
+
+| file | hidden / max_act / widest / vocab | scratch + ring, C = 64 / 96 / 128 / 256 | `logits_all`, C = 64 / 128 / 256 |
+|---|---|---|---|
+| smollm2-135m | 576 / 1536 / 1536 / 49152 | 2.8 / 4.2 / 5.6 / 11.1 | 12.6 / 25.2 / 50.3 |
+| lfm2.5-230m | 1024 / 3072 / 2560 / 64402 | 5.4 / 8.2 / 10.9 / 21.8 | 16.5 / 33.0 / 65.9 |
+| lfm2.5-350m | 1024 / 4608 / 4608 / 64402 | 8.0 / 12.0 / 15.9 / 31.9 | 16.5 / 33.0 / 65.9 |
+| granite-4.0-350m | 1024 / 2048 / 2048 / 100352 | 3.8 / 5.8 / 7.7 / 15.3 | 25.7 / 51.4 / 102.8 |
+| smollm2-360m | 960 / 2560 / 2560 / 49152 | 4.6 / 6.9 / 9.3 / 18.5 | 12.6 / 25.2 / 50.3 |
+| minicpm5-1b | 1536 / 4608 / 4608 / 130560 | 8.2 / 12.4 / 16.5 / 32.9 | 33.4 / 66.8 / 133.7 |
+| qwen3.5-0.8b | 1024 / 6144 / 3584 / 248070 | 10.2 / 15.4 / 20.5 / 41.0 | **63.5 / 127.0 / 254.0** |
+| llama-3.2-1b | 2048 / 8192 / 8192 / 128256 | 14.3 / 21.4 / 28.6 / 57.1 | 32.8 / 65.7 / 131.3 |
+| lfm2.5-1.2b | 2048 / 8192 / 8192 / 64402 | 14.3 / 21.4 / 28.6 / 57.1 | 16.5 / 33.0 / 65.9 |
+| spark-x2.5-1.7b (21 window layers) | 2048 / 6656 / 6656 / 131072 | 14.6 / 21.8 / 29.1 / 58.2 | 33.6 / 67.1 / 134.2 |
+| spark-x2.5-4b (27 window layers) | 2560 / 10240 / 10240 / 131072 | 24.9 / 37.4 / 49.9 / 99.7 | 33.6 / 67.1 / 134.2 |
+| qwen3.5-9b-mimo26 | 4096 / 12288 / 12288 / 248077 | 22.0 / 32.9 / 43.9 / 87.8 | 63.5 / 127.0 / 254.0 |
+
+So the chunk costs a small file under 16 MB more at 128 for a chat or
+bench (the scratch column, an upper bound), and the one use that is large
+is `logits_all`, which only `ppl` and `logits --all` touch: 63.5 MB more at
+128 on a 248k-vocab Qwen3.5. That buffer does not have to follow the prompt
+chunk at all; the lm_head could run in 64-column slices of it.
+
+What the chunk means rather than costs: it bounds the sampler's undo
+(`pn_sampler_rewind`), a light snapshot's reach and a window ring's slack.
+The only caller of all three is the drafter, which rewinds at most
+`PN_DRAFT_MAX + 1` positions, so a larger chunk only lengthens a reach
+nothing uses.
+
+## Hypotheses, written before measuring
+
+| | | |
+|---|---|---|
+| C1 | **128 is faster on a 512-token prompt.** `gemvbench` over the llama layers read 129 GMAC/s at T = 64 and 138 at T = 128 (the Llama section, O2): a fixed per-panel cost (pack plus the weight read) of about 9.5 columns. Matmuls are 89% of a 1B prefill, so predict **prefill -5 to -6% on llama-3.2-1b**, a little less where the panel is a smaller share (qwen35: the recurrence and conv; lfm2: the conv), about -3% at 96, and **decode flat** (T = 1 never sees C). 256: the same fit gives another -3%, but `xq` at T = 256 x 8192 is 2 MB, four times an A76's L2, so predict it gains less than that or loses |
+| C2 | **A 64-token prompt is flat** at every C (one chunk of 64 either way; only allocation sizes differ). A 100-token prompt is one chunk at 128 where it is 64 + 36 at 64: predict it is **faster** at 128, not slower |
+| C3 | **Every output hash is identical** at every C: an int8 dot is exact whatever kernel computes it and the column split only changes which kernel (panel, `gemm_small` at T <= 8, the decode dot for the kept column), attention's block worker is bit-exact against the item worker by construction, and a delta-rule chunk boundary is invisible. If a hash moves, one of those claims is wrong |
+| C4 | **Peak RSS of a chat or bench** grows by the touched part of the scratch column only: under the table's upper bound (llama-3.2-1b +14 MB at 128) |
+| P1 | `PN_PAR_MIN`: at decode every row-wise op (norm, rope, quantise, cache store) already stays serial (n = T = 1); what the threshold moves is the elementwise ops (the adds, SwiGLU, the gate, the conv) whose n is elements. The MiMo section priced a 4096-float add at 16 us on four threads against about 2 on one. Predict raising the floor until no T = 1 op splits removes **tens of dispatches a token** and moves decode by **0.1-0.3%**, likely inside the spread on the small files; prefill does not move while the floor stays below a T = 64 op (64 x 576 = 36864 on the narrowest file) |
+
+## Output identity: C3 holds on four files and fails on the q4_0 one, for a reason older than the chunk
+
+`hashes.sh` per file per build: `logits --ids` over synthetic prompts of
+90, 200 and 300 tokens, both the whole `[n][vocab]` dump (the `all` path)
+and the last position's top 40 in JSON (the prefill path, T1 included);
+the last position after 1100 tokens at `-c 2048` (past Spark's 512-token
+window and its ring's wrap); 48 and 160 greedy tokens with and without the
+drafter; 160 sampled tokens with and without it; `ppl -c 1024 --dump-nll`.
+Builds C = 64, 96, 128, 256, plus the floor's two extremes below.
+
+| file | 96 | 128 | 256 | `PN_PAR_MIN` 65536, "never at T = 1" |
+|---|---|---|---|---|
+| llama-3.2-1b (q4_k) | identical | identical | identical | identical |
+| qwen3.5-0.8b (q6_k) | identical | identical | identical | identical |
+| spark-x2.5-1.7b (q6_k) | identical | identical | identical | identical |
+| minicpm5-1b (q4_k/q6_k) | identical | identical | identical | identical |
+| lfm2.5-350m (**q4_0**) | identical | **the 200-token prompt differs** | the same | identical |
+
+The one difference is the 200-token prompt, which is 64 + 64 + 64 + **8**
+at C = 64 and 128 + 72 at 128. Eight columns is `PN_SMALL_T`: for q4_0,
+q4_1 and q8_0, `pn_k_gemm_i8` sends T <= 8 to `gemm_small` (the verify
+kernel) and anything wider to the panel, and the two sum the per-block
+float products in different orders. The proof is a build with `PN_SMALL_T`
+set to 1 (every T > 1 through the panel): at C = 64 it gives exactly the
+128 build's hashes for the 200-token prompt. So the chunk does not change
+arithmetic; it changes which prompt lengths end in a tail short enough for
+the other kernel, and that is already true at 64 for every prompt of 64k + 1
+.. 64k + 8 tokens. q4_k and q6_k have no second kernel below the panel,
+which is why the other four files cannot tell the builds apart.
+
+How far the two kernels disagree, `ppl -c 200 --dump-nll` (the eight tail
+positions are the only ones that differ): |d nll| 0.0004 to 0.120, mean
+0.038 nats. For scale, the same file on the same text, per position against
+`ref`: avx2 mean |d| 0.068, neon-dp 0.066, max 0.50. The LFM2.5-350M logit
+is that sensitive to the last bit, and the tail sits inside the spread every
+backend already has against the definition.
+
+Snapshot reach, the sampler's undo and the drafter: a larger chunk only
+lengthens the reach, and the drafter's rewind is at most `PN_DRAFT_MAX + 1`;
+the drafter hashes above (greedy and sampled, with and without it) are
+identical at every C on every file.
+
+## First pass: 64 / 96 / 128 / 256 on `1546a5a`
+
+`pinfer bench --no-warm --draft 0` with `PN_BENCH_PP` / `PN_BENCH_TG`, the
+four builds in ABCD DCBA quads, three quads a window (two for 64 tokens),
+the page cache dropped and the file read once per window, 0x0 and 2400 MHz
+at both ends of every window, 50-64 C, membw 13.85/13.3/12.9/12.45 at both
+ends. Medians of six; the bracket is the range of the three per-quad paired
+ratios; decode after the prompt. RSS is `/usr/bin/time -v` peak of the same
+run.
+
+512-token prompt, 64 decoded (prefill ms / decode ms):
+
+| file | 64 | 128 | 96 | 256 |
+|---|---|---|---|---|
+| llama-3.2-1b | 4059.6 / 4257.4 (1092.9 MB) | 3968.0 **-2.26%** [-3.8..-1.1] / -0.25% (1108.5 MB) | 4001.8 **-1.42%** [-2.3..-0.8] / -0.73% (1100.4 MB) | 4256.1 **+4.84%** [+4.3..+5.1] / -0.10% (1140.0 MB) |
+| qwen3.5-0.8b | 2877.6 / 3567.3 (735.5 MB) | 2854.6 **-0.80%** [-0.9..-0.6] / +0.07% (746.2 MB) | 2873.8 -0.13% [-1.0..+1.3] / +0.45% (741.5 MB) | 2928.8 **+1.78%** [+1.6..+2.0] / +0.22% (767.4 MB) |
+| lfm2.5-350m | 1242.7 / 1258.7 (334.5 MB) | 1245.3 +0.21% [-2.7..+0.1] / -3.22% (343.0 MB) | 1238.2 -0.36% [-3.1..-0.2] / -3.17% (338.5 MB) | 1451.8 **+16.82%** [+15.9..+22.0] / -3.26% (359.9 MB) |
+| spark-x2.5-1.7b | 7318.4 / 7125.8 (1506.0 MB) | 7059.0 **-3.54%** [-4.0..-3.4] / -0.14% (1520.4 MB) | 7163.8 **-2.11%** [-2.2..-2.2] / +0.02% (1512.9 MB) | 7135.0 **-2.50%** [-3.0..-2.0] / +0.03% (1549.9 MB) |
+
+(LFM2.5's "decode -3.2%" is the 64 binary's alone: its six decode runs
+alternate 1212-1234 and 1283-1299 ms where every other build sits at
+1210-1226, a layout effect of that one link, which is why the final pass
+below carries a relinked control.)
+
+100-token prompt (one chunk at 128 and 256, 64 + 36 at 64, 96 + 4 at 96):
+
+| file | 64 | 128 | 96 | 256 |
+|---|---|---|---|---|
+| llama-3.2-1b | 787.5 | 756.7 **-3.92%** [-4.7..-3.8] | 812.2 **+3.13%** | 757.5 **-3.82%** |
+| qwen3.5-0.8b | 578.1 | 563.2 **-2.58%** [-2.9..-2.4] | 597.2 **+3.31%** | 564.8 **-2.31%** |
+| lfm2.5-350m | 241.2 | 240.1 -0.48% [-0.8..+0.1] | 249.8 **+3.54%** | 241.6 +0.17% |
+| spark-x2.5-1.7b | 1408.8 | 1343.3 **-4.65%** [-6.3..-3.7] | 1437.8 **+2.05%** | 1341.0 **-4.82%** |
+
+64-token prompt (one chunk of 64 at every C): llama +1.02% at 128 [+0.7..+4.7],
++1.21% at 256; qwen, lfm2 and spark within +0.08 .. +0.74% at every C.
+
+C1 half right: 128 is the fastest of the four on every file at 512 tokens,
+by less than predicted (-0.8 to -3.5%, not -5 to -6%). 256 loses on three
+files of four, by 17% on LFM2.5: at T = 256 the `[T][act]` fp32 buffers of
+a 1B are 8 MB each, and the elementwise passes between the matmuls go to
+DRAM. 96 is a trap for short prompts: 96 + 4 puts four columns through
+`gemm_small`, +2 to +3.5% at 100 tokens. C2 holds for 64 tokens and the
+100-token prompt is 0.5-4.7% faster at 128, as predicted.
+
+## Peak RSS, and whether the small files still fit
+
+The Pi 3B+ (192.168.86.155, backend `neon`, gcc 14.2, 905 MB, `-c 1024`
+as in README), one run of each build, `bench` (512 + 64) and `ppl` over a
+600-token text at `-c 512`, MiB:
+
+| file | bench, 64 -> 128 | ppl, 64 -> 128 |
+|---|---|---|
+| lfm2.5-230m | 177.8 -> 184.0 (+6.2) | 188.8 -> 210.4 (+21.6) |
+| smollm2-135m | 170.6 -> 174.8 (+4.2) | 171.5 -> 187.3 (+15.8) |
+| lfm2.5-350m | 247.4 -> 255.7 (+8.3) | 258.3 -> 282.2 (+23.9) |
+| granite-4.0-350m | 317.6 -> 323.0 (+5.4) | 328.0 -> 358.0 (+29.9) |
+| smollm2-360m | 420.3 -> 427.4 (+7.1) | 412.2 -> 431.3 (+19.1) |
+| minicpm5-1b | 587.0 -> 596.4 (+9.4) | 713.8 -> 755.0 (+41.2) |
+| qwen3.5-0.8b | 644.7 -> 659.2 (+14.6) | 703.3 -> 768.5 (+65.2) |
+
+Every file still runs at `-c 1024` on the Pi 3 at 128, and the two a 512 MB
+Zero 2 W is said to run stay under 256 MiB. C4 holds: a chat or bench pays
+4-15 MiB, well under the table's upper bound, and `ppl` pays the
+`logits_all` column, 16-65 MiB. On the Pi 5 (4 threads, default context):
++15.6 (llama-3.2-1b), +10.7 (qwen3.5-0.8b), +8.5 (lfm2.5-350m), +14.4 MiB
+(spark-x2.5-1.7b).
+
+These are memory measurements only. The Pi 3's prefill at 128 was not
+measured with any protocol, and nothing here says what 128 is worth on an
+A53 or an A72, whose one shared L2 (512 KB on the Pi 3, 1 MB on the Pi 4)
+is an eighth and a quarter of the Pi 5's four 512 KB L2s and 2 MB L3.
+
+## Final pass: 64 against 128 on `de40d9f`, with a relinked pair
+
+`de40d9f` (the LFM2 short conv that walks positions over a channel tile,
+and the lfm2/spark last-layer trims) landed during the first pass, so every
+number from here on is on it. Four builds: `n64` and `n128` (the branch's
+Makefile, `BDEFS=` for 64), and `n64r` / `n128r`, the same code with an
+unused 1540-byte function in core/util.c, which moves the panel kernel by
+0x640 bytes: a relinked same-code control for each side, because on gcc 12 a
+link layout alone has moved an LFM2.5 prefill by 2-3%. ABCD DCBA, three
+quads (two at 64 tokens), 20:29-20:47, 50-62 C, 0x0 and 2400 MHz at both
+ends of every window, membw 13.82-13.85 / 12.98-13.53 / 12.84-12.91 /
+12.38-12.48 across them.
+
+Prefill ms, median of six (four at 64 tokens), paired per-quad range in
+brackets:
+
+| prompt | file | n64 | n128 | n64r (control) | n128r |
+|---|---|---|---|---|---|
+| 512 | llama-3.2-1b | 4063.6 | 3961.8 **-2.51%** [-2.7..-2.0] | 4103.6 +0.98% | 3956.3 **-2.64%** [-2.8..-2.3] |
+| 512 | qwen3.5-0.8b | 2883.0 | 2845.2 **-1.31%** [-1.4..-1.1] | 2875.1 -0.28% | 2850.8 **-1.12%** [-1.5..-0.3] |
+| 512 | lfm2.5-350m | 1140.0 | 1131.3 **-0.76%** [-7.0..-0.4] | 1137.1 -0.26% | 1131.8 **-0.72%** [-4.6..-0.6] |
+| 512 | spark-x2.5-1.7b | 7031.9 | 6805.1 **-3.23%** [-3.5..-2.9] | 7040.6 +0.12% | 6805.2 **-3.22%** [-3.3..-2.8] |
+| 100 | llama-3.2-1b | 790.8 | 756.4 **-4.35%** | 801.8 +1.40% | 756.4 **-4.34%** |
+| 100 | qwen3.5-0.8b | 579.5 | 562.7 **-2.91%** | 579.0 -0.09% | 564.7 **-2.56%** |
+| 100 | lfm2.5-350m | 223.8 | 219.0 **-2.12%** [-2.2..-1.9] | 222.1 -0.72% | 218.8 **-2.21%** |
+| 100 | spark-x2.5-1.7b | 1366.1 | 1295.0 **-5.20%** [-5.4..-5.0] | 1364.9 -0.08% | 1295.3 **-5.18%** |
+| 64 | llama-3.2-1b | 502.9 | 504.4 +0.31% | 510.9 +1.59% | 505.5 +0.51% |
+| 64 | qwen3.5-0.8b | 372.4 | 373.1 +0.19% | 372.9 +0.12% | 373.0 +0.15% |
+| 64 | lfm2.5-350m | 144.3 | 144.1 -0.14% | 143.7 -0.42% | 144.4 +0.03% |
+| 64 | spark-x2.5-1.7b | 860.0 | 860.4 +0.05% | 861.7 +0.20% | 860.0 -0.01% |
+
+Decode after the 512-token prompt, n128 against n64: -1.34, -0.28, -0.13,
++0.19%, n128r -1.06 .. +0.32%, the control -1.50 .. +0.18%: flat, as it has
+to be. Peak RSS n64 -> n128: 1093.1 -> 1108.8, 735.5 -> 746.2, 335.0 ->
+343.3, 1505.9 -> 1520.5 MiB.
+
+Both 128 builds agree with each other to 0.4% on every row and both sit
+under both 64 builds, so the prefill gain is the chunk and not the link: the
+largest layout effect in these windows is `n64r` at +1.0 to +1.6% on
+Llama-3.2-1B, under half the gain. LFM2.5-350M gains now (-0.7%) where it
+was flat on `1546a5a`, which is its new conv walking a 128-position chunk
+per tile as cheaply as a 64-position one.
+
+Paired nll where the chunk changes arithmetic (C3's tails): LFM2.5-350M
+(q4_0), `ppl -c 200 --dump-nll` over 61 slices of README.md, 12200
+positions, 488 of which (the eight tail positions of each slice) differ:
+mean nll 6.4067 -> 6.4064, difference -0.0003 nats, paired standard error
+0.0002, **t = -1.58, indistinguishable**.
+
+Peak RSS where README states one on this board (`bench -c 2048`, KiB x 1024
+as README counts it), at 128: Qwen3.5-9B 5.337 -> 5.360 GB (+22.7 MB),
+Granite 4.2-8b +33 MB (warm, 64 / 128 / 64). Neither file ends up at 128
+(next section), so README's figures stand.
+
+The first reading of these four files was **128 for every neon-dp build,
+set at build time** (a Makefile `-DPN_CHUNK=128` in the neon-dp branch): the
+fastest of 64, 96, 128 and 256 on every file at 512 tokens and at 100, flat
+at 64 tokens and on decode, 8-16 MiB of peak RSS on a board with at least
+1 GB, and no measurement saying a neon-dp board wanted anything else. The
+wider files below say otherwise.
+
+## The wider files: the gain shrinks with width and turns over
+
+Same protocol (n64 / n128 / n64r / n128r, ABCD DCBA, two quads, 512-token
+prompt, 8 decoded), `de40d9f`, 23:36-01:20, 0x0 at both ends of every
+window, 49-64 C; `lfm2.5-1.2b`, `lfm2.5-230m` and `lfm2.5-2.6b` copied to
+the board for it:
+
+| file | widest (= max_act) | n64 prefill ms | n128 | n64r | n128r |
+|---|---|---|---|---|---|
+| lfm2.5-230m | 2560 (act 3072) | 661.2 | **-0.79%** [-1.1..-0.6] | -0.20% | **-0.81%** |
+| lfm2.5-350m (again) | 4608 | 1140.5 | **-0.90%** [-0.9..-0.4] | -0.36% | **-0.99%** |
+| qwen3.5-2b | 6144 | 6686.6 | **-2.95%** [-3.0..-2.9] | -0.36% | **-2.45%** |
+| minicpm5-2b | 6144 | 8360.8 | **-2.01%** [-2.1..-2.1] | +1.48% | **-2.13%** |
+| lfm2.5-1.2b | 8192 | 3844.7 | +0.80% [-0.3..+0.8] | -0.31% | -0.25% |
+| llama-3.2-3b | 8192 | 11550.1 | **-1.82%** [-2.2..-1.6] | +0.33% | **-1.65%** |
+| qwen3.5-4b | 9216 | 15139.7 | **-1.51%** [-1.8..-1.0] | +0.85% | **-1.07%** |
+| spark-x2.5-4b | 10240 | 16295.2 | **-0.83%** [-1.1..-0.9] | +0.80% | **-0.65%** |
+| k2-horizon-3.7b | 10240 | 16157.4 | **-1.16%** [-1.2..-0.8] | +0.85% | **-1.25%** |
+| lfm2.5-2.6b | 10752 | 9199.6 | **+2.15%** [+1.8..+3.3] | -0.53% | **+1.16%** |
+| smollm3-3b | 11008 | 11973.8 | **-1.09%** [-1.5..-0.9] | +1.36% | **-1.27%** |
+| qwen3.5-9b-mimo26 | 12288 | 27853.6 | **+1.36%** [+1.1..+1.9] | +0.34% | **+1.45%** |
+| granite-4.2-8b | 12800 | 32552.6 | **+1.92%** [+2.3..+2.3] | +0.18% | **+2.25%** |
+
+With the four small files (-0.7 to -3.2% at widest 3584-8192), the pattern
+is width, with LFM2 the weakest of the architectures: the gain is 1-3% up
+to 9216, under 1.3% at 10240, and a loss at 10752 (LFM2.5-2.6B), 12288 and
+12800; LFM2.5-1.2B is already flat at 8192 and SmolLM3-3B still gains at
+11008. What grows with width is the int8 activation block the panel
+re-reads for every four weight rows, chunk x widest bytes: at 128 columns
+0.75 MB at 6144, 1.25 MB at 10240, 1.4-1.6 MB past it, against the A76's
+512 KB L2 and the cluster's 2 MB L3. That is the likely reason, not a
+measured one; the line itself is measured.
+
+So the chunk is a function of the file as well as the backend, and it is
+chosen the way the reader count is: **the backend answers `pn_k_chunk(widest)`
+at load**, into `c->chunk`. neon-dp says 128 up to widest 10240 and 64
+above, which is right or flat on every file measured and leaves SmolLM3-3B's
+1.2% on the table (the only line that takes it also takes LFM2.5-2.6B's
+loss). `neon`, `avx2` and `ref` say 64, the only length measured on them
+(`neon` because the Pi 3 and Pi 4 are where 16-65 MiB matters and an A53's
+or A72's L2 is not an A76 cluster's). `PN_CHUNK` becomes the most any
+backend may ask for (128), sizing only what is fixed at compile time: the
+sampler's undo, a step's token buffers, the delta rule's per-chunk gates.
+The scratch, the window rings' slack, a light snapshot's reach,
+`logits_all`, serve's echo buffer and a LoRA's scratch follow the chunk, so
+a file that gets 64 costs what it did.
+
+The committed build (`g1`: the rule and the floor below, `de40d9f` under
+it) against `de40d9f` itself and against its own relink, 512 + 64 tokens,
+two quads, 00:52-01:14:
+
+| file | chunk | n64 prefill / decode ms | g1 | g1r |
+|---|---|---|---|---|
+| llama-3.2-1b | 128 | 4067.8 / 4245.8 | **-2.87%** [-3.0..-2.4] / -0.55% | **-2.18%** / +0.19% |
+| qwen3.5-0.8b | 128 | 2872.1 / 3563.7 | **-0.81%** [-0.9..-0.9] / -0.42% | **-0.58%** / +0.48% |
+| llama-3.2-3b | 128 | 11553.3 / 10771.3 | **-1.94%** [-2.0..-1.8] / **-1.31%** | **-2.22%** / **-1.36%** |
+| granite-4.2-8b | 64 | 32479.9 / 27116.9 | +0.11% / -0.37% | +0.30% / -0.45% |
+
+Output hashes of `g1` against `de40d9f` (the `hashes.sh` set above):
+identical on llama-3.2-1b, qwen3.5-0.8b and spark-x2.5-1.7b; on
+lfm2.5-350m the 200-token prompt differs and nothing else, the C3 tail.
+`tests/kcheck` 0 failures, `make check-c check-snap check-json` clean on the
+board with the build (snapcheck's light rewind is now a chunk, 128 here,
+and its full one PN_CHUNK + 72, past any chunk).
+
+And the `neon` build (the Pi 3 / Pi 4 / Zero 2 W backend), before and
+after, built with `BACKEND=neon` on this board because what it allocates
+does not depend on the core: peak RSS at `-c 1024`, `bench` / `ppl`, KiB,
+lfm2.5-230m 181952 / 193648 -> 181440 / 193664, qwen3.5-0.8b 663696 /
+720512 -> 663248 / 720528, minicpm5-1b 600752 / 731232 -> 600688 / 731216,
+and every output hash identical on lfm2.5-350m and qwen3.5-0.8b. README's
+Pi 3 and Zero 2 W fit claims do not move.
+
+## The parallel floor: what a dispatch costs, and what each op is worth
+
+The pointer first: a build that counts `pn_pool_run_n` calls and times every
+`pn_parallel_for` by (n, work, parallel or not), over 32 decode tokens after
+a 64-token prompt, at the floor (3072) and with no floor at all (65536: no
+decode op splits), same tree, one run each:
+
+| file | dispatches a token, floor / none | the ops the floor splits at decode | us a call, 4 threads / 1 thread |
+|---|---|---|---|
+| llama-3.2-1b | 145 / 129 | SwiGLU 8192, 16 a token | 25.0 (13.9 in another run) / 25.5 |
+| qwen3.5-0.8b | 259 / 217 | conv 6144 x 4 taps, 18; SwiGLU 3584, 24 | 23.2 / 32.2; 10.6 / 11.4 |
+| lfm2.5-350m | 125 / 99 | conv 1024 x 3, 10; SwiGLU 4608, 16 | 18.8 (9.6) / 6.1; 28.0 (11.9) / 14.2 |
+| spark-x2.5-1.7b | 281 / 253 | GELU 6656, 28 | 26.8 / **71.6** |
+| llama-3.2-3b | 309 / 225 | **add 3072, 56**; SwiGLU 8192, 28 | **12.9 / 1.6**; 19.7 / 25.2 |
+| qwen3.5-9b-mimo26 | 473 / 289 | **add 4096, 64**; conv 8192 x 4, 24; l2 norm 32 x 128, 24; SwiGLU 12288, 32; SwiGLU 4096 and the gate, 32; q/k norm 16 x 256, 8 | **~12.7 / 2.2**; 42.6 / 43.6; 14.4 / 5.7; 25.3 / 36.6; ~13 / ~19; 12.4 / 5.8 |
+
+So a parallel call costs about 10-13 us on this board whatever it carries
+(the MiMo section's 16 us was one of the noisier samples), and what one
+core takes for the same op runs from 1.6 us (an add) to 72 us (GELU with
+`erff`): per element, an add is 0.55 ns, a norm 1.4, a conv tap 1.3-2.0,
+SwiGLU 3.1 (the backend's vector exp), a sigmoid 8.9, GELU 10.8. A floor on
+"scalar operations" treats all of those alike, so no value of it is right
+for both ends. P1 was half right: the dispatches it names exist, but most
+of what the floor splits at decode is an activation that *should* split.
+
+Measured, in ABCD DCBA windows at 128 + 128 tokens (decode ms median of
+six, paired per-quad range), first on `1546a5a` against a same-binary copy
+(`c64b`) and then on `de40d9f` against the relinked control:
+
+| file | 1024 | 8192 | 16384 | 65536 | never at T = 1 | control |
+|---|---|---|---|---|---|---|
+| llama-3.2-1b, `1546a5a` | **+1.18%** [+0.6..+2.4] | -0.31% | **+1.35%** [+1.5..+2.0] | **+1.00%** | **+1.02%** | -0.14% |
+| qwen3.5-0.8b, `1546a5a` | -0.23% | -0.76% | -0.16% | -0.98% | -1.31% | -0.94% |
+| lfm2.5-350m, `1546a5a` | **+2.54%** [+1.7..+4.3] | +1.14% | +0.92% | +0.99% | +0.60% | +0.58% |
+| spark-x2.5-1.7b, `1546a5a` | +0.13% | **+1.79%** [+0.9..+2.0] | **+1.75%** | **+1.04%** | **+1.68%** | -0.21% |
+| llama-3.2-1b, `de40d9f` | **+1.04%** [+0.4..+1.2] | +0.06% | | | | -0.37% |
+| qwen3.5-0.8b, `de40d9f` | +0.23% | +1.40% [+0.5..+2.0] | | | | +0.68% |
+| lfm2.5-350m, `de40d9f` | **+1.64%** | -0.12% | | | | -0.44% |
+| spark-x2.5-1.7b, `de40d9f` | +0.03% | **+1.63%** [+0.8..+2.6] | | | | -0.49% |
+
+Every direction loses somewhere: down to 1024 splits the norms and small
+adds (+1.0 to +2.5% on Llama and LFM2), up to 8192 and past it sends
+Spark's GELU and Llama's SwiGLU back to one core (+1.0 to +1.8%). The
+spread of the controls is 0.2-0.9% on the small files, so qwen3.5-0.8b's
+column is noise.
+
+What the pointer says instead: count work in float adds and let an
+activation say what its element costs. Probe `addq` (an add counts a
+quarter, nothing else changed) and then `wt` (work in adds: SwiGLU x 6,
+GELU x 20, the head gate's sigmoid +6 an item; the floor 16384 adds, about
+9 us on one core, about one dispatch), `de40d9f`, n64 / probe / n64r:
+
+| file | decode ms n64 | probe | control |
+|---|---|---|---|
+| llama-3.2-3b, `addq` | 21001.4 | 20792.8 **-0.99%** [-1.0..-0.5] | -0.11% [-0.6..+1.3] |
+| qwen3.5-9b-mimo26, `addq` | 52952.2 | 52461.8 **-0.93%** [-1.0..-0.7] | -0.42% [-0.6..-0.1] |
+| llama-3.2-1b, `wt` | 8332.6 | +0.52% [-1.0..+1.7] | -0.19% |
+| qwen3.5-0.8b, `wt` | 7047.9 | -0.07% | +0.62% |
+| lfm2.5-350m, `wt` | 2377.6 | +0.25% | +0.21% |
+| spark-x2.5-1.7b, `wt` | 13995.9 | -0.60% [-0.7..-0.2] | -0.69% |
+| llama-3.2-3b, `wt` | 20989.7 | 20795.4 **-0.93%** [-1.1..-0.8] | -0.24% [-0.6..-0.2] |
+| qwen3.5-9b-mimo26, `wt` | 52836.5 | 52636.9 **-0.38%** [-0.5..-0.5] | +0.37% |
+
+The two files whose hidden-size add reached the old floor (3072 and 4096
+wide) lose 56 and 64 dispatches a token and gain 0.4-1.0% of decode, about
+twice what the pointer's per-call difference predicted (0.38% and 0.22%):
+a dispatch also costs the workers' wakeup and a cache line of the result on
+another core, which a stopwatch around the call does not see. Every other
+file is flat within its control, which is what the pointer says it should
+be: their decode dispatches are all activations, which split either way.
+
+**Chosen: work in float adds, floor 16384.** `pn_parallel_for`'s `work` is
+now what the op costs in adds: `pn_swiglu` passes 6 per element,
+`pn_geglu` 20, `pn_head_gate` its head_dim plus 17 per head for the
+sigmoid (8.9 ns, measured in the qwen3.5-0.8b pointer run of the probe;
+`wt` had +6 there, which changes the split of one op on one file here,
+Qwen3.5-0.8B's six 2048-wide attention gates, to parallel). Everything
+else - adds, norms, rope, the conv taps, the cache store - is within 3x of
+an add and counts as one. The committed form is `f1` in the spin window
+below: Llama-3.2-3B **-0.97%** [-1.9..-0.8] again (its third window, all
+three -0.9 to -1.0%), the 9B -0.13% there (so across its three windows -0.1
+to -0.9%, beyond its control in two), the rest within their controls.
+Dispatches a token at decode: 309 -> 253 (Llama-3.2-3B), 473 -> 377 (9B),
+125 -> 115 (LFM2.5-350M, its conv), unchanged on the other three.
+
+## The pool's spin, measured beside the floor
+
+`6c9247c` (another branch, from the A72 climb) raises `PN_POOL_SPIN` from
+20000 polls to 1000000, because on an A72 a poll is 3.9 ns and 20000 of them
+(78 us) end inside every two-reader decode matmul, so the idle workers park
+and the next op pays a futex wake for each. Here a poll (the pool's own
+loop, an acquire load and a `yield`) is **0.83 ns**: 20000 polls are 17 us,
+1000000 are 0.83 ms, timed three times on this board. A decode matmul on
+two readers of four takes 0.1-3 ms on these files, so at 20000 the other two
+workers park in nearly every one, and at 1000000 they stay up through the
+small files' matmuls and not the 9B's.
+
+Five builds in one window per file, all at the branch's chunk: `n128`
+(chunk only, the old floor), `f1` (+ the floor in adds), `n128s` and `f1s`
+(the same with 1000000 polls), `f1r` (f1 relinked). ABCDE EDCBA, three
+quads, 128 + 128 tokens, 22:32-23:34, 0x0, 50-64 C. Decode ms, median of
+six, paired per-quad range:
+
+| file | n128 | f1 | n128s | f1s | f1r |
+|---|---|---|---|---|---|
+| llama-3.2-1b | 8302.3 | +0.81% [-1.1..+1.3] | +0.94% [-0.4..+1.4] | +0.44% | -0.16% |
+| qwen3.5-0.8b | 7112.6 | -0.80% | **-2.76%** [-3.6..-1.7] | **-3.29%** [-3.6..-2.6] | -0.78% |
+| lfm2.5-350m | 2374.1 | +0.00% | +0.04% | -0.36% | +0.20% |
+| spark-x2.5-1.7b | 13900.5 | -0.05% | **-0.92%** [-1.0..-0.9] | **-1.37%** [-1.9..-0.2] | +0.39% |
+| llama-3.2-3b | 20980.2 | **-0.97%** [-1.9..-0.8] | **-1.08%** [-1.9..-0.6] | -0.50% | -0.74% |
+| qwen3.5-9b-mimo26 | 52656.8 | -0.13% | +0.60% [+0.4..+0.8] | +0.15% | -0.08% |
+
+Prefill moves by less than 0.6% in every column. So on this board the long
+spin is worth 1-3% of decode on the files that dispatch most per token
+(Qwen3.5-0.8B, 259 dispatches a token; Spark-X2.5-1.7B, 281), is flat on
+Llama-3.2-1B and LFM2.5-350M, and costs 0.2-0.7% on the 9B, whose matrices
+outlast even 0.83 ms of spinning, so the workers still park and the extra
+spin is only burnt. With the floor in adds the two are roughly additive on
+the small files and not on Llama-3.2-3B, where each alone is about -1% and
+both together -0.5%: both remove the same kind of cost, a wake per dispatch.
+
+Idle, `pinfer serve` on LFM2.5-350M (CPU time from `schedstat` over all
+four threads): 10 s before any request, 77 us (20000) and 56 us (1000000);
+the second after answering, 11 us and **684 us**; the next 10 s, 50 and 57
+us, every thread asleep (S). The long spin burns under a millisecond after
+the last op and then parks, so it costs nothing between requests.
+
+Verdict for the Pi 5: the change pays where it was built to and does not
+hurt a waiting server; it is worth taking. Its unit is polls, and a poll is
+4.7 times shorter here than on an A72, so 1000000 polls buy an A76 0.83 ms
+where they buy an A72 3.9 ms: if the rule is "outlast a decode matmul", it
+wants stating in time, and on a Pi 5 that would be about 3-5 ms for the 9B.
+That was not measured here.
