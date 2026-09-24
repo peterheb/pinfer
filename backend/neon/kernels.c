@@ -1171,6 +1171,13 @@ void pn_k_swiglu(float *a, const float *b, uint32_t n) {
         a[i] = a[i] * (1.0f / (1.0f + expf(-a[i]))) * b[i];
 }
 
+/* The scalar GeGLU, ref's loop on the platform's erff; see backend/kernels.h
+ * for why only neon-dp answers it with a polynomial. */
+void pn_k_geglu(float *a, const float *b, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++)
+        a[i] = 0.5f * a[i] * (1.0f + erff(a[i] * 0.70710678118654752f)) * b[i];
+}
+
 void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
                     const float *w, float *state, uint32_t C, uint32_t K,
                     uint32_t c0, uint32_t c1) {
