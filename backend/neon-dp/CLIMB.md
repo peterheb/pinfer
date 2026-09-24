@@ -8333,3 +8333,67 @@ old 20000-poll wait, as a time), **M** returning 0.25.
 | W2 | M (0.25 ms) sits with A and S, whatever they read |
 | W3 | Prefill flat in every arm (<0.6%): its waits are barriers on four readers |
 | W4 | If W1 fails, S is faster than A by about the 1% the re-bench lost, **-0.8 to -1.2%** of the 1.2B's decode ms, and the 350M moves less (its 125 -> 115 dispatches and quarter-size matrices mean shorter waits, which 1 ms already covers) |
+
+## Two windows a file
+
+The four binaries: Ar's filler moves `mm_worker` 0x114a0 -> 0x11900 and
+`pool_worker` 0x16170 -> 0x165d0. S and M lay out as A: M differs from A in
+one instruction (the `fmov` of the constant), and S, whose 0.017 is not an
+`fmov` immediate, puts it in `.rodata`, which shifts that section by 8 bytes
+and leaves every text address where A has it.
+
+`win.sh` under `nohup` on the board, one window a file: `performance`,
+page cache dropped, the file read once, `get_throttled` and temperature at
+both ends, the ARM clock sampled every 0.5 s, one discarded run, then
+palindromic passes of `pinfer bench --no-warm --draft 0`, 512 / 64, the
+default context, each run started below 62 C. Window 1 in the order
+A Ar S M M S Ar A, four passes a file; window 2 rotated to S M A Ar Ar A M S
+(four passes on the 1.2B, five on the 350M), so that no arm sits at the
+pass edges in both. 18:31-18:45, 0x0 at both ends of all four windows,
+2400 MHz at every sample, 46-64 C. The 1.2B read `readers 2 of 4` at decode.
+Decode ms, median of the window's runs; the bracket is the per-pass
+ratios (an arm's two runs in a pass over A's two), then their mean:
+
+| lfm2.5-1.2b decode | A | Ar (control) | S (0.017 ms) | M (0.25 ms) |
+|---|---|---|---|---|
+| window 1 | 3721.3 | -1.12% [-1.58 / -1.21 / -1.23 / +0.32] -0.93 | -1.08% [-1.72 / -0.39 / -1.33 / -0.54] -0.99 | -0.40% [+0.66 / -0.93 / -0.62 / -0.45] -0.34 |
+| window 2 (rotated) | 3694.4 | +0.06% [+0.49 / -0.45 / -1.25 / +2.23] +0.26 | +0.43% [+0.42 / +0.93 / +0.37 / -1.14] +0.14 | +1.33% [+0.87 / +1.20 / -1.35 / +1.16] +0.47 |
+| pooled, 16 runs an arm | 3717.2 (17.22 tok/s) | 3686.4 (17.36) | 3694.4 (17.32) | 3734.2 (17.14) |
+| S against Ar, per pass | | | [-0.14 / +0.83 / -0.10 / -0.85 / -0.07 / +1.38 / +1.64 / -3.30], mean **-0.08** | |
+
+| lfm2.5-350m decode | A | Ar (control) | S (0.017 ms) | M (0.25 ms) |
+|---|---|---|---|---|
+| window 1 | 1236.2 | -1.04% [-6.07 / -0.05 / -1.11 / -0.99] | +0.12% [-6.32 / +1.69 / -0.03 / +3.61] | +0.01% [-5.93 / +0.83 / -0.01 / +0.37] |
+| window 2 (rotated) | 1227.2 | +0.15% [+0.63 / -0.53 / +1.72 / -2.27 / -4.23] | +0.52% [+4.42 / +1.63 / +0.83 / -2.54 / -4.92] | +0.02% [+0.86 / -0.52 / -1.11 / -0.05 / -3.69] |
+| pooled, 18 runs an arm | 1227.8 (52.12 tok/s) | 1226.8 (52.17) | 1237.2 (51.73) | 1231.7 (51.96) |
+| S against Ar, per pass | | | mean **+1.25**, range -0.87..+4.64 | |
+
+(The 350M's 64 tokens take 1.2 s, and single runs of 1.32-1.35 s in four
+arms make its per-pass spread several percent; its medians are the reading.)
+
+Prefill, pooled against A: the 1.2B's arms +0.15 to +0.34% (A 3853.6 ms,
+132.9 tok/s), the 350M's +0.10 to +0.48% (A 1127.5, 454.1), every per-pass
+S-against-Ar mean within 0.6%. **W3 holds.**
+
+**W1 holds, and W4 did not happen.** In window 1 S read 1.1% faster than A,
+the size of the gap in question, but Ar, which has A's spin and only moves
+the code, read the same -1.1%: A was slow in that window, and it sat at both
+edges of every pass. With the order rotated, A is Ar within 0.1% and S reads
++0.4%. S against Ar over all eight passes is -0.08% on the 1.2B, with a
+per-pass spread of -3.3..+1.6, and on the 350M the short spin is if
+anything slower (+0.8% pooled median). M sits with the others on both files
+(W2). **The 1 ms spin is cleared as the cause** of the 1.2B's lower decode.
+
+What the windows say instead: the 1.2B's pooled decode at A is 17.22 tok/s,
+the re-bench's 17.18-17.20, and Ar, the same code relinked, 17.36, beside
+the 2026-09-23 row's 17.4 (whose own five runs spanned 17.2-17.7). A single
+window moved A against Ar by 1.1% in one order and 0.1% in the other. So the
+1% is the size of this board's window-to-window and layout spread at 64
+decode tokens, and of the old row's range; it is not established as a loss.
+Of the two remaining suspects the data point at layout over the parallel
+floor. The floor in adds takes the 1.2B's decode conv (2048 x 3 = 6144 adds,
+under 16384) back to one core, 10 dispatches a token as on the 350M, where
+`f1` measured +0.00%; at the pointer's prices (1.3-2.0 ns a tap on one core
+against a 10-13 us dispatch) that is 8-12 us on one core against a dispatch
+of about the same, under 0.2% of a 57 ms token either way. Neither was
+built here.
