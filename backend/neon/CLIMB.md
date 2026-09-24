@@ -2168,3 +2168,103 @@ exactly what it got (K5 is moot)**: no split between the A53 and the A72 is
 needed for this, and none was built. Were the A53 ever to want 128, it has
 half this L2 and no L3 either, so this section is the evidence against it,
 not for it.
+
+## S1 measured: a line of pad wins on the 2048-wide files, for a reason S1 did not give
+
+First pass, `746baf2` + picks: b64 (packed at cols), p64 (cols + 64 bytes),
+b64r (the relink control), p256 (cols + 256), 512-token prompt, prefill ms:
+
+| file (hidden, widest) | b64 | p64 | b64r (control) | p256 |
+|---|---|---|---|---|
+| qwen3.5-0.8b (1024, 3584) | 12821 | -0.10% [-0.79 / +0.85 / +2.12] | -0.99% | +0.36% |
+| k2-horizon-0.9b (1536, 5120) | 20687 | +0.41% [-0.62 / +0.09 / -1.64] | +0.81% | +0.11% |
+| minicpm5-2b (2048, 6144) | 45891 | **-1.66%** [-1.63 / -0.52 / -2.87] | -0.43% | -1.72% |
+| spark-x2.5-1.7b (2048, 6656) | 33171 | **-2.32%** [-2.43 / -1.42 / -1.89] | -0.90% | -0.67% |
+| llama-3.2-1b (2048, 8192) | 21880 | **-1.90%** [-1.90 / -3.15 / +1.07] | +0.87% | -0.89% |
+| lfm2.5-1.2b (2048, 8192) | 18950 | +0.55% [-0.68 / +2.13 / +0.72] | -0.09% | +1.68% |
+
+Final pass, on `1ab28ea`, with the pad relinked too: m64, mp64 (cols + 64),
+m64r, mp64r. The last column is the same-layout pair, mp64r against m64r:
+
+| file | m64 | mp64 | m64r (control) | mp64r | mp64r vs m64r | pooled pad vs none |
+|---|---|---|---|---|---|---|
+| minicpm5-2b | 45801 | -1.36% [-0.75 / -1.31 / -1.76] | -0.02% | -3.74% [-0.72 / -1.26 / -4.92] | -3.72% | **-2.68%** |
+| spark-x2.5-1.7b | 32647 | -0.21% [+0.58 / -0.02 / -1.70] | +2.00% | +0.39% | -1.58% | -1.51% |
+| llama-3.2-1b | 21827 | **-2.88%** [-2.61 / -1.91 / -3.25] | +1.05% | -1.87% [-2.38 / -1.93 / -2.05] | -2.89% | **-2.73%** |
+| lfm2.5-1.2b | 19470 | -2.51% [-2.44 / +0.66 / -2.26] | +0.41% | -0.21% | -0.61% | -1.82% |
+| qwen3.5-0.8b | 12721 | +0.53% [-0.16 / +0.88 / +0.58] | -0.47% | +0.29% | +0.76% | +0.71% |
+| k2-horizon-0.9b | 20664 | -0.77% [-1.83 / -0.44 / +0.73] | +1.67% | +0.74% | -0.94% | -0.67% |
+
+Decode flat in both passes (inside its two bands). Hashes identical on all
+six files (S2), as they have to be.
+
+Across the three windows (these two and the earlier section's -3.1% on the
+a1 tree), MiniCPM5-2B reads -1.3 to -3.7% and Llama-3.2-1B -1.9 to -2.9% on
+both layouts, every pass but one negative; Spark-X2.5-1.7B -0.2 to -2.3% and
+LFM2.5-1.2B +0.6 to -2.5%, the right sign more often than not and inside
+the 2% layout effect; Qwen3.5-0.8B and K2-Horizon flat every time. The pad
+never read as a loss past the control.
+
+**S1's mechanism is wrong in its detail.** It predicted a gain only on the
+8192-wide matmuls, and the timing build (the same A B C C B A windows as
+above, prof-b64 against prof-p64) puts it on the 2048-wide ones as well:
+
+| file | matmuls at cols 2048, ms | at the widest cols | prefill |
+|---|---|---|---|
+| minicpm5-2b | 28343 -> 26467 (**-6.6%**) | 6144: 12824 -> 12634 (-1.5%) | 45871 -> 43763 |
+| llama-3.2-1b | 13392 -> 13101 (-2.2%) | 8192: 6596 -> 6407 (-2.9%) | 21950 -> 21460 |
+| spark-x2.5-1.7b | 20747 -> 20665 (-0.4%) | 6656: 9120 -> 8943 (-1.9%) | 32848 -> 32582 |
+| lfm2.5-1.2b | 12351 -> 12656 (+2.5%) | 8192: 5301 -> 5358 (+1.1%) | 18777 -> 19148 |
+| qwen3.5-0.8b | (1024) 8195 -> 8220 | 3584: 1842 -> 1902 | 12685 -> 12779 |
+| k2-horizon-0.9b | (1536) 12844 -> 13092 | 5120: 4720 -> 4808 | 20746 -> 21100 |
+
+What S1 left out is that the A72's L1D is physically indexed. Its set is
+address bits 6-13, and on this kernel's 4 KB pages bits 12-13 belong to the
+page frame, not to the virtual offset S1 reasoned from. At a stride of cols
+bytes, the panel's four columns t .. t+3 start at the same page offset in
+pairs whenever 2 x cols is a multiple of 4096, which is every width that is
+a multiple of 2048 (2048, 6144, 8192), and never at 1024, 1536, 3584 or 5120.
+Such a pair shares a set whenever its two frames agree in bits 12-13, which
+depends on what the kernel handed out for that buffer, and a two-way set
+with both columns and the panel's weights in it cannot hold all three. So
+every file whose hidden width is 2048 has its fast and slow runs by page
+placement (the unpadded arms above are bimodal: minicpm5-2b 43.9-46.6 s,
+llama-3.2-1b 21.1-22.2 s), and a line of pad puts the four columns at four
+different page offsets whatever the frames are. That explains which files
+gain and which do not; it is the likely mechanism, not a measured one
+(no counter was read), and it does not explain why p256 (which separates
+them as well) did less on spark and llama in the one window it ran.
+
+**The long-row gap.** The q6_k panel at cols 6656 (Spark's w_down) runs at
+2.9 MAC a cycle a core against 3.5-3.6 at cols 2048, and minicpm5-2b's q4_k
+w_down (6144) at 2.8 against 3.6 for its gate and up: 20-25% slower. The pad
+takes 1.5-2.9% off those matmuls. **So the stride explains at most a tenth of
+the long-row gap**, and its cause is still open. Four packed rows of a
+6144-8192-wide row are 24-32 KB of int8 plus 3-8 KB of scales, all of the
+32 KB L1D, which is where a10 above looked; the k-slice there was measured
+on one core, and the gap is in the four-core engine as well.
+
+**Kept: `pn_matmul` packs at cols + 64 bytes.** One line, in core/, for
+every backend. The argument for the others, checked against the P1 section
+of backend/neon-dp/CLIMB.md (Llama 3.2 on pi5-8gb): P1's loss was the
+widest stride folding short columns onto a quarter of the A76 L2's sets;
+cols + 64 keeps a chunk's columns contiguous but for one line each (+64/cols
+of footprint: 3% at 2048, 6% at 1024, 11% at SmolLM2-135M's 576), so the
+fold does not come back. The A76's L1D is 64 KB and four-way and the Pi 5
+has four ways for the four panel columns (neon-dp's small-T path holds up to
+six), so the pad can only matter there where it helps. The A53's L1D is
+four-way as well. That makes it neutral-or-better on the Pi 5 and the Pi 3
+by argument; **neither was measured**, and a window on each is owed before
+anyone relies on it.
+
+The committed tree, built on the board: `tests/kcheck` 0 failures with
+llama-3.2-1b, minicpm5-2b, lfm2.5-1.2b and qwen3.5-0.8b on the command line,
+and the hashes above identical to `1ab28ea` on all six files.
+
+## Verdicts
+
+| question | A72 (Pi 400, gcc 14.2) | what changes |
+|---|---|---|
+| the chunk (K1-K5) | 128 loses +1.1 to +4.6% of a 512-token prefill on four files of six and ties on two; 100 tokens level to -3.4% in passes of both signs; 96 no better | **nothing**: `pn_k_chunk` stays 64 on neon, its comment carries the numbers; the Pi 3 gets what it got, so no A53/A72 split was needed or built |
+| the stride (S1-S3) | cols + 64: MiniCPM5-2B -1.3 to -3.7%, Llama-3.2-1B -1.9 to -2.9%, Spark-X2.5 and LFM2.5 the same sign inside the noise, Qwen3.5 and K2-Horizon flat; bit-exact | **`pn_matmul` packs at cols + 64** (`PN_XQ_PAD`), every backend; neutral on the Pi 5 and the Pi 3 by argument, not measured |
+| the long-row gap | 20-25% slower panels at cols 6144-8192; the pad takes 1.5-2.9% of it | open |
