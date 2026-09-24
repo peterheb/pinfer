@@ -2013,3 +2013,158 @@ on SmolLM2: C1 and the reader count, since no decode kernel changed.
    for two. H12 and H13 (the decode dots folded in int16, and SADDLP for zero
    seeds) were slower on the A72 at two readers; on the A53 at three, where
    the dot is the limit, they are worth asking again.
+
+# 2026-09-24 — two activation-layout questions on the A72 (Pi 400, `pi4`): the chunk and the stride
+
+Board as in the Pi 400 section above: `pi4`, 4 x Cortex-A72 at 1.8 GHz,
+Debian 13, gcc 14.2, `-march=armv8-a -mtune=native`, `performance` forced
+at boot. Tree: main `746baf2` with the Pi 4B branch's `b5b126f` (H8),
+`9fe8fb5` (H9), `71969e3` (H10), `6c9247c` (C1) and `186bb2a` (C2) picked
+onto it, which is what is to ship once the A53 check clears them. They
+merged as main `fdb2431` while these windows ran, with one more change
+(`5a0f46a`, three decode readers on an A53) whose branch an A72 never
+takes, so on this board the measured tree and `fdb2431` run the same code;
+the final windows below are on `1ab28ea`, main after the pool's spin became
+a time from the backend (4 ms on neon, which is what 1000000 polls came to
+here). Six files
+(widest matmul width, i.e. `intermediate`, in brackets): qwen3.5-0.8b
+(3584), k2-horizon-0.9b (5120), minicpm5-2b (6144), spark-x2.5-1.7b (6656),
+llama-3.2-1b (8192), lfm2.5-1.2b (8192).
+
+## Hypotheses, written before measuring
+
+The panel (pn_panel_gemm, pn_panel_q6k) packs four weight rows and then runs
+every column of the chunk against them, four columns at a time. So for each
+four rows it re-reads the chunk's whole activation block: T x cols int8 plus
+two fp32 per 32 (d and the sum), **1.25 x T x cols bytes**. All four cores
+read the same block, and on the A72 they share one 1 MB, 16-way L2 with no
+L3 behind it; the A76 has 512 KB of L2 per core and a 2 MB L3, which is
+where the Pi 5's line at 10240 (1.6 MB at 128) came from.
+
+| | |
+|---|---|
+| K1 | **The chunk, 512-token prompt, 128 against 64.** At T = 128 the w_down block is 573 KB (qwen3.5-0.8b), 800 KB (k2), 983 KB (minicpm5-2b), 1065 KB (spark), 1311 KB (llama, lfm2.5-1.2b); at 64, half. The A72's panel does ~4 MACs a cycle where the A76's SDOT panel does several times that, so the per-panel pack is a smaller share of a chunk here and 128 buys less than on the Pi 5. Predict **-0.5 to -1.5% on qwen3.5-0.8b and k2**, **flat to +1% on minicpm5-2b and spark** (near the L2), **+1 to +3% on llama-3.2-1b and lfm2.5-1.2b** (past it), decode flat. The A72's line, if there is one, at widest 5120-6144, well under the A76's 10240 |
+| K2 | **100-token prompt**: one chunk at 128 against 64 + 36 at 64. Saves a pass over the weights and a chunk's fixed work: **-1 to -3% where the block fits** (qwen, k2), flat to a loss on the 8192-wide files (100 x 8192 x 1.25 = 1.0 MB) |
+| K3 | 96, only if 128 is mixed: between the two, and at 100 tokens a 96 + 4 split, which on this backend costs no kernel change (neon has no small-T kernel below the panel) |
+| K4 | **Hashes identical at every chunk** on this backend: neon has no second kernel for short chunks (neon-dp's C3 tail came from `gemm_small`), and the four-column and one-column panel loops do the same arithmetic per column |
+| K5 | **The A53 wants a lower line, if any.** Its L2 is 512 KB: the same budget puts 128's line near widest 3000, where the A72's is predicted at 5120-6144, so a width-only rule that suits the A72 would move the Pi 3's qwen3.5-0.8b (3584), lfm2.5-350m and minicpm5-1b (4608) onto 128 against half the cache. Not measured here (`pi3` is another agent's) |
+| S1 | **The stride, cols + 64 bytes against cols.** The panel's four columns are four read streams `q_stride` apart. The A72's L1D is 32 KB, **2-way**: a 16 KB way, 256 sets. At stride 8192 the four streams sit at 0, 8, 16, 24 KB, i.e. on two sets, two streams a set plus the packed weights passing through: conflict misses, every block. At 2048, 3584, 5120, 6144 and 6656 the four land on four different sets. Predict a 64-byte pad helps **only the 8192-wide matmuls**: llama-3.2-1b and lfm2.5-1.2b prefill **-2 to -5%** (w_down is 34% of llama's prefill and runs at 2.5 MAC/cycle against 4.0 for the gate), every other file **flat within 1%**, so minicpm5-2b's -3.1% on the a1 tree does not reproduce. `dotbench` said a 64- or 256-byte pad moved nothing at 8 x 8192 q6_k (a10 above), which is the evidence against this |
+| S2 | Hashes identical: only addresses move |
+| S3 | **The Pi 5, by argument.** P1's problem was the widest stride folding 64 short columns onto a quarter of the A76 L2's sets; cols + 64 keeps the block contiguous but for one line a column (+64/cols of footprint: 3% at 2048, 6% at 1024), so it does not fold. The A76's L1D is 64 KB 4-way, so its four panel streams at 8192 fit their set's ways anyway. Predict neutral there, by argument; if the pad wins here and the argument is not good enough, the backend answers it |
+
+## Windows
+
+`win.sh` on the board under `nohup`: governor checked (`performance`), page
+cache dropped, the file read once, `get_throttled` and temperature at both
+ends, cpu0's lowest clock over the window (1800000 in every one), one
+discarded run, then palindromic passes (A B C D D C B A) of `pinfer bench
+--no-warm --draft 0`, three passes a window, `PN_BENCH_TG=16`. Every window
+here read 0x0 at both ends and ran 49-54 C to 61-66 C; `membw` read
+3.96 / 3.86 / 3.93 GB/s at two to four readers after the last one. Medians
+of six runs an arm; the bracket is the three per-pass ratios against the
+first arm (the mean of an arm's two runs in a pass over the first arm's
+two).
+
+Each question carries a **relinked same-code control**: the tree with an
+unused 1.1 KB function appended to `core/util.c` (marked `used`, so the link
+keeps it). On `746baf2` + picks it moves `mm_worker`, which the panels
+inline into, by 0x80 and later code by 0x5e0; on `1ab28ea` it moves
+`mm_worker` from 0xfaac to 0x4c00. Here that control reads **-2.2 to +2.2%
+of prefill** on single arms, more than the ±0.3% the Pi 400 section above
+measured on `de40d9f`: at these kernels a layout alone is worth about 2% on
+this board, and a change is believed only when it clears that on both
+layouts.
+
+Decode after the prompt is the control for everything here, and at 16
+tokens it is bimodal in every arm and every build (two bands 5-9% apart:
+qwen3.5-0.8b 2820-2850 or 3020-3090 ms), so a single decode median moves by
+up to 6% with nothing changed. None of the decode columns below moves
+outside that.
+
+## K4 holds: identical output at 64, 96 and 128
+
+`logits --all` (top 5 at every position) over a prompt of ~330 tokens
+(three chunks at 128 with a tail, six at 64) and 32 greedy tokens after it:
+every build (64, 96, 128, and both pads below) hashes the same as the tree
+on all six files, on `746baf2` + picks and again on `1ab28ea`. neon has no
+kernel below the panel for short chunks, so the chunk here changes where
+the chunk boundaries fall and nothing else.
+
+## K1 and K2 measured: 128 is not a win on the A72, so 64 stays
+
+`746baf2` + picks. Four builds: b64 (the tree), b128 (`pn_k_chunk` returns
+128), and a relinked copy of each (b64r, b128r). The pooled column is the
+median of both 128 builds' twelve runs against both 64 builds' twelve.
+
+512-token prompt, prefill ms:
+
+| file (widest) | b64 | b128 | b64r (control) | b128r | pooled 128 vs 64 |
+|---|---|---|---|---|---|
+| qwen3.5-0.8b (3584) | 12866 | +1.63% [+1.20 / +1.48 / +1.10] | -2.13% | +2.40% [+2.37 / +3.03 / +1.84] | **+2.25%** |
+| k2-horizon-0.9b (5120) | 20667 | -0.37% [-2.61 / +1.54 / -0.59] | +0.36% | -1.23% [-2.48 / -0.91 / +0.05] | -1.23% |
+| minicpm5-2b (6144) | 45664 | +4.73% [+4.67 / +4.37 / +4.36] | -0.14% | +3.00% [+2.63 / +4.58 / +3.39] | **+4.55%** |
+| spark-x2.5-1.7b (6656) | 34018 | -3.19% [-3.42 / -0.63 / +0.13] | -5.02% | -4.56% [-4.18 / +0.03 / -2.82] | -0.74% |
+| llama-3.2-1b (8192) | 22169 | +0.30% [+1.38 / +2.58 / -1.74] | -2.17% | +0.94% [+0.74 / +3.10 / +0.31] | +1.11% |
+| lfm2.5-1.2b (8192) | 19252 | +2.82% [+4.33 / +3.15 / -0.25] | -0.82% | +1.34% [+2.28 / +1.93 / -1.70] | **+2.56%** |
+
+100-token prompt (one chunk at 128, 64 + 36 at 64), prefill ms:
+
+| file | b64 | b128 | b64r (control) | b128r | pooled 128 vs 64 |
+|---|---|---|---|---|---|
+| qwen3.5-0.8b | 2523 | +0.48% [+0.07 / -0.61 / +0.63] | -1.19% | +0.33% | +0.68% |
+| k2-horizon-0.9b | 3729 | +0.09% [-3.12 / +1.33 / +1.26] | +2.15% | -2.58% [-4.00 / -1.15 / -1.78] | -1.68% |
+| minicpm5-2b | 8559 | -1.41% [-2.91 / +0.85 / -2.75] | +0.93% | -2.54% [-3.22 / +0.10 / -3.44] | -2.40% |
+| spark-x2.5-1.7b | 6349 | -1.30% [+2.52 / -1.86 / -4.10] | +0.22% | -4.39% [-2.15 / -5.61 / -1.52] | -3.36% |
+| llama-3.2-1b | 4205 | -0.21% [+0.52 / -1.12 / -0.13] | -0.73% | -2.67% [-3.24 / +0.10 / -3.31] | -0.47% |
+| lfm2.5-1.2b | 3773 | -0.56% [-1.74 / -2.13 / -0.27] | -2.12% | -1.34% | -0.01% |
+
+At 512 tokens 128 loses on four files of six (+1.1 to +4.6%, minicpm5-2b's
+every pass on both layouts) and ties on the other two inside the 2% layout
+effect; at 100 tokens it is level on three and -1.7 to -3.4% on k2,
+minicpm5-2b and spark, where the passes disagree in sign on both 128 builds.
+Nothing gains at both lengths. **K1 is refuted in its shape** (qwen3.5-0.8b,
+the narrowest file, loses where the L2 argument said it gains) and **K2
+holds only at the edge of the noise.**
+
+Where the time goes, from a timing build (wall clock around every
+`pn_matmul` with T > 1, keyed by shape; not committed), the mean of two runs
+of each build in one A B C C B A window a file, ms of a 512-token prefill:
+
+| file | matmuls at the widest cols, 64 -> 128 | narrower matmuls | the rest (norms, attention, conv, delta rule, elementwise) |
+|---|---|---|---|
+| qwen3.5-0.8b | 1842 -> 1973 (+7.1%) | 8195 -> 7939 (-3.1%) | 2648 -> 3047 (**+15.1%**) |
+| k2-horizon-0.9b | 4720 -> 5286 (**+12.0%**) | 12844 -> 11910 (**-7.3%**) | 3181 -> 3243 (+1.9%) |
+| minicpm5-2b | 12824 -> 13477 (+5.1%) | 28343 -> 29041 (+2.5%) | 4704 -> 4895 (+4.1%) |
+| spark-x2.5-1.7b | 9120 -> 9247 (+1.4%) | 20747 -> 20481 (-1.3%) | 2982 -> 3182 (+6.7%) |
+| llama-3.2-1b | 6596 -> 6520 (-1.2%) | 13392 -> 13270 (-0.9%) | 1962 -> 2034 (+3.7%) |
+| lfm2.5-1.2b | 5301 -> 5655 (+6.7%) | 12351 -> 12607 (+2.1%) | 1125 -> 1193 (+6.0%) |
+
+So the half of K1 that was about the L2 is right: the wide matmuls, whose
+activation block at 128 is 0.57-1.3 MB against a 1 MB L2 shared by all four
+cores, lose on five files of six. The narrow matmuls gain from the longer
+chunk where their block is small (k2, qwen3.5), which is the Pi 5's pack
+amortisation. What K1 did not price is everything that is not a matmul,
+which grows on every file, by 15% on qwen3.5-0.8b. The likely reason (not
+measured) is the fp32 activation each op hands the next, T x width x 4
+bytes: at 64 a 3584-wide one is 0.9 MB and can still be in the 1 MB L2 when
+the next op reads it, at 128 it is 1.8 MB and comes back from DRAM, and
+qwen3.5's 6144-wide projections are 1.5 and 3 MB. The Pi 5 had a 2 MB L3
+behind its L2 for the same buffers.
+
+**K3, 96**, on `1ab28ea`, m64 / m96 / m64r, ms:
+
+| prompt | file | m64 | m96 | m64r (control) |
+|---|---|---|---|---|
+| 512 | minicpm5-2b | 45911 | -0.84% [-2.78 / +1.32 / -1.24] | -0.21% |
+| 512 | llama-3.2-1b | 21579 | **+2.55%** [+1.28 / +3.94 / +2.38] | +0.36% |
+| 100 (96 + 4) | minicpm5-2b | 8588 | -2.86% [-1.91 / -0.97 / +0.92] | -0.29% |
+| 100 (96 + 4) | llama-3.2-1b | 4192 | +1.84% [+0.92 / -0.56 / +5.97] | +1.17% |
+
+96 loses on llama-3.2-1b at 512 and is otherwise inside the noise. **So 64
+stays for every file on the A72**: no line in `widest` is right on this
+core, since qwen3.5-0.8b (the narrowest) and lfm2.5-1.2b (the widest) both
+lose. `pn_k_chunk` is unchanged but for its comment, and so **the Pi 3 gets
+exactly what it got (K5 is moot)**: no split between the A53 and the A72 is
+needed for this, and none was built. Were the A53 ever to want 128, it has
+half this L2 and no L3 either, so this section is the evidence against it,
+not for it.
