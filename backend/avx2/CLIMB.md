@@ -790,3 +790,53 @@ because c1 changed the panel every type shares.
   `kcheck`, `jsoncheck` and `ropecheck` 0 failures, `tokcheck` 0 mismatches
   over ~950 strings on every tokenizer flavour, `template-check` 9 or 12 of 9
   or 12 on every model, and `smoke` PASS on the other twelve.
+
+---
+
+# Tonight's ARM wins, priced on the 9950X — 2026-09-24
+
+Tree `38a1813` (main). Same box as above: Ryzen 9 9950X, WSL2, gcc 15.2.0,
+glibc 2.43, `-mavx2 -mfma -mf16c`. Files: `minicpm5-1b` (q4_k/q6_k),
+`llama-3.2-1b` (q4_k/q6_k), `qwen3.5-0.8b` (q6_k, Qwen3.5: conv SiLU and
+gated norms), `lfm2.5-1.2b` (q4_0), `spark-x2.5-1.7b` (q6_k, GeGLU — the
+only arch that calls `pn_k_geglu`), `granite-4.0-350m` (q6_k). The
+instrument is `pinfer bench --no-warm -t 16` paired, per "The instrument,
+and a warning for the next person" above; gemvbench is not used.
+
+## Prices, before any edit
+
+A scalar microbench on one core (`-O3 -mavx2 -mfma`, 426k elements, ref's
+two expressions, less a copy loop): **`erff` GeGLU 3.95 ns an element,
+`expf` SwiGLU 1.42 ns** (glibc 2.43; about 22 and 8 cycles at 5.5 GHz).
+
+## Hypotheses, written before the edit
+
+| | | predicted |
+|---|---|---|
+| G1 | **Vector GeGLU**: neon-dp's (5,5) rational erf, eight lanes with FMA Horner and one `VDIVPS`, the saturation and sign by select, ref's operations around it in ref's order. A 512-token Spark-X2.5-1.7B prefill runs 6656 x 28 x 512 = 95.4M GeGLUs: 377 ms of CPU at 3.95 ns, **23.6 ms a prefill at 16 threads, 2.9% of ~820 ms** | spark prefill **+2 to +3%**; decode inside the spread (186k elements, 0.05 ms of a 23 ms token); every other file untouched. Not bit-exact: nll on spark |
+| S1 | **Vector SiLU** (neon's H11): neon-dp's Cody-Waite `exp` and reflected `silu4`, eight lanes, in `pn_k_swiglu` *and* `pn_k_conv_silu` (kernels.h ties the two). At 1.42 ns an element the SwiGLU is ~1% of a 1B prefill (llama-3.2-1b: 8192 x 16 x 512 = 67M, 6 ms of ~560) | prefill **+0.5 to +1.5%** on the SwiGLU files, most on qwen3.5-0.8b (conv SiLU too); decode inside the spread; possibly not resolvable on one file. Not bit-exact: nll on a llama and the Qwen3.5 |
+| X1 | **Vector softmax exp** (neon-dp's, sum in float): the same `exp`, over the attention rows. Prefill scores are heads x 512^2/2 per layer, the same order as the SwiGLU's count | prefill **+0.5 to +1%**; decode flat. Not bit-exact: nll |
+| K1 | **Chunk 128 against 64.** The panel repack is amortised over twice the columns, but the activations the panel re-reads per eight rows double too: 64 x 8192 = 512 KB fits Zen 5's 1 MB L2, 128 x 8192 does not. H8 above measured the packer as not where the time is | narrow files (widest <= 4096) **+0 to +2%**, 8192-wide files flat or worse. q6_k's bias tile `PN_BT` goes to 128 for the probe, or it re-tiles at 64 |
+| P1 | **Spin 0.25 / 1 / 4 ms.** A decode matmul here is 0.02-0.2 ms, so every wait inside a token is far below 0.25 ms | all three **inside the spread** on decode and prefill; keep 1 ms unless one of them wins |
+| Q1 | **q4_0's -8 on the activation side (H10's analogue).** H10 itself (weights stored as -8..7) has no AVX2 form: `VPMADDUBSW` needs the weight side unsigned, and signed weights cost q8_0's two `VPSIGNB` per group. But the -8 can leave the float epilogue anyway, the way q6_k's -32 did: an int32 seed of -8·Σxq per block per column, added after the `VPMADDWD`, replaces a `VBROADCASTSS` + `VFMADD` with a `VPBROADCASTD` + `VPADDD`, and the per-block `m8` load goes. Same op count, one fewer op on the FMA pipes (which `VPMADDUBSW` shares on Zen), two fewer roundings | lfm2.5-1.2b prefill **+0 to +4%**; decode untouched (the decode dot is not changed). Not bit-exact: nll |
+
+The ARM ideas with no work left here, with the evidence:
+
+* **H8 (nibble panel folded in int16)** is c1 above, kept 2026-09-18: seven
+  `VPADDW` and one `VPMADDWD` a block, md5-identical logits.
+* **H9 (a four-row q6_k panel folded in int16)**: the fold is c1's q6_k half
+  (pairs, because 2·63·127 = 16002). The four-row part is an A72 register
+  answer; this panel is eight rows, one per ymm lane, and c3 above measured
+  a four-vector q6_k body inside the spread.
+* **The q6_k -32 on the activation side** is h4/h7 above, since 2026-09-18.
+* **neon-dp's activation pad and last-layer-of-a-prompt work** are `core/`
+  and already on this tree for every backend.
+
+## Method
+
+One **probe build** carries every candidate behind an environment switch
+read once (`PN_X_GEGLU`, `PN_X_SILU`, `PN_X_SMAX`, `PN_X_Q40`, `PN_X_CHUNK`,
+`PN_X_SPIN`), so the price of each is a same-binary A/B with no link-layout
+term. A candidate the probe prices outside its spread is then built on its
+own, and measured shipping-binary A (main) against B, A B B A, with the
+probe's off-switch against A as the relinked control.
