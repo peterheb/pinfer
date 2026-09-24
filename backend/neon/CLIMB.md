@@ -1148,3 +1148,75 @@ the same 181-189 ms on the 1.2B, with no second mode that time). The row
 split puts the two readers half a matrix apart, and whether two concurrent
 streams that far apart share DRAM banks is the next thing to ask of
 `tests/streambw`; that is a core question and is not taken here.
+
+## Where this leaves the five files (tree `9cc540d`, 21:29-21:45)
+
+Five `--no-warm` runs a file, page cache dropped and the file read once
+(`tests/resident` 100.00% every time), medians, 49.1 -> 57.9 C, 0x0, clock
+never below 1.8 GHz. Peak RSS is `getrusage`'s, file pages included.
+
+| file | MB/token | prefill | decode | RSS | `16beb7e` | score |
+|---|---|---|---|---|---|---|
+| lfm2.5-230m | 161.7 | **159.6 tok/s** (3208.1 ms) | **22.6** (2827.9) | 266 MB | 119.1 / 22.2 | +9.1% |
+| lfm2.5-350m | 231.9 | **94.0** (5449.1) | **16.2** (3957.0) | 335 MB | 70.2 / 15.5 | +11.1% |
+| lfm2.5-1.2b | 723.4 | **26.0** (19689.8) | **5.34** (11974.4) | 810 MB | 19.2 / 5.0 | +13.6% |
+| lfm2.5-2.6b | 1642.7 | **10.8** (47589.9) | **2.34** (27384.9) | 1737 MB | 8.4 / 2.23 | +10.3% |
+| spark-x2.5-1.7b | 1402.6 | **15.8** (32490.1) | **2.65** (24128.3) | 1506 MB | 8.9 / 2.6 | +15.9% |
+
+Score is `prefill^0.25 x decode^0.75` against the `16beb7e` baseline at the
+top of this section, whose medians of four are 4298.8 / 2881.8 ms (230m; the
+119.4 in that table is a slip for 119.1), 7293.9 / 4130.9, 26691.7 / 12824.0,
+61230.4 / 28679.4 and 57747.9 / 24237.2. Where it came from, by the windows above: prefill H8
+(+10 to +13%), H10 (+8 to +10%), H9 (Spark +68%), and from `main` the
+attention block (`e62fe18`, not measured separately here), L1 (-6 to -10% of
+LFM2 prefill ms) and S1 (-2.7%); decode C1 + C2 (+3 to +7% on LFM2, Spark
+flat).
+
+Against the ceiling now (two readers, 4.27 GB/s):
+
+| file | decode ms/token | floor | of it |
+|---|---|---|---|
+| lfm2.5-230m | 44.2 | 37.9 | 85.7% |
+| lfm2.5-350m | 61.8 | 54.3 | 87.8% |
+| lfm2.5-1.2b | 187.1 | 169.4 | 90.5% |
+| lfm2.5-2.6b | 427.9 | 384.7 | 89.9% |
+| spark-x2.5-1.7b | 377.0 | 328.5 (+ ~29 MB of KV: 335) | 87.1% (88.9%) |
+
+The timing build on this tree (core's ops wrapped in timers, not committed),
+one run each:
+
+| | 350m | 1.2b | spark-1.7b |
+|---|---|---|---|
+| prefill: matmuls | 4993 ms (89%) | 17892 (94%) | 28735 (90%) |
+| prefill: attention | 344 (6.2%) | 579 (3.1%) | 2211 (7.0%) |
+| prefill: SwiGLU / GeGLU | 164 (2.9%) | 307 (1.6%) | 484 (1.5%) |
+| prefill: short conv | 27 (was 183) | 63 (was 665) | — |
+| decode: matmuls, ms/token | 58.7 of 61.6 | 182.9 of 186.7 | 363.0 of 375.7 |
+| decode: attention, ms/token | 2.0 | 2.5 | 10.5 |
+
+## What is left, priced and not built
+
+1. **Two-reader decode is bimodal on this board**, in `gemvbench` as well as
+   in the engine: Spark's passes read 341-348 or 362-379 ms, switching
+   between consecutive passes, and H12/H13 showed that a cheaper dot does
+   not move it and can make it worse. The two readers stream half a matrix
+   apart; whether they collide in DRAM banks, and whether an interleaved
+   row split (a `core/` change to `mm_worker`) settles them in the fast
+   mode, is worth ~5% of Spark's decode and 1-3% of the LFM2 files'.
+2. **Spark's decode attention** is 10.5 ms a token against ~7 ms of KV read:
+   two kv heads, so `attn_worker` keeps two of four cores busy. Splitting a
+   head's positions across workers is `core/`.
+3. **H11, the vector SiLU**, priced at +2% of the 350m's prefill and +0.5%
+   of its decode, less on the larger files. Not built here: `kernels.h`
+   ties `pn_k_conv_silu`'s SiLU to `pn_k_swiglu`'s, so it would change the
+   arithmetic of every llama and Qwen3.5 file on this backend while those
+   are being climbed on the Pi 400. Worth doing after that climb lands, with
+   neon-dp's `silu4` as is.
+4. The q4_0 panel after H8 and H10 is 24 vector ops per column per block,
+   16 of them the multiplies ARMv8.0 has no way around; the next op out of
+   it is the SCVTF (two cycles here).
+5. `core/adapters.c:188` (and `:104`): gcc 12's maybe-uninitialized warning
+   on `size` is not real. `map_file` sets `*size` on every path that returns
+   non-NULL and `afail` always returns NULL, but `afail` is a varargs
+   function gcc 12 does not look through. Left alone; one `*size = 0` at the
+   top of `map_file` would silence it if a clean gcc 12 build is wanted.
