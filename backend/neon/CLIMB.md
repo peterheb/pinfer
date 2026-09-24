@@ -1220,3 +1220,15 @@ one run each:
    non-NULL and `afail` always returns NULL, but `afail` is a varargs
    function gcc 12 does not look through. Left alone; one `*size = 0` at the
    top of `map_file` would silence it if a clean gcc 12 build is wanted.
+
+### Spark-X2.5-4B fits
+
+`spark-x2.5-4b.pnf` (2676.0 MB, q4_k with a q6_k head) on the same tree,
+21:52-21:59, 45.7 -> 53.0 C, 0x0: read twice after the cache drop,
+`tests/resident` 100.00% before the first run and after each of three,
+swap unchanged at 15 MB, `free` 3568 MB available with the file cached, peak
+RSS 2938 MB. So its numbers can be trusted on a 4 GB board: prefill
+86149.5 / 88247.7 / 90053.0 ms, **5.80 tok/s**; decode 45891.4 / 46100.2 /
+46309.1 ms, **1.39 tok/s** (2672.9 MB/token: 720 ms against a 626 ms floor at
+4.27 GB/s, 86.9%). No baseline was taken for it, so it is not scored; H8
+reaches its q4_k panels and H9 only its head.
