@@ -7695,3 +7695,52 @@ three -0.9 to -1.0%), the 9B -0.13% there (so across its three windows -0.1
 to -0.9%, beyond its control in two), the rest within their controls.
 Dispatches a token at decode: 309 -> 253 (Llama-3.2-3B), 473 -> 377 (9B),
 125 -> 115 (LFM2.5-350M, its conv), unchanged on the other three.
+
+## The pool's spin, measured beside the floor
+
+`6c9247c` (another branch, from the A72 climb) raises `PN_POOL_SPIN` from
+20000 polls to 1000000, because on an A72 a poll is 3.9 ns and 20000 of them
+(78 us) end inside every two-reader decode matmul, so the idle workers park
+and the next op pays a futex wake for each. Here a poll (the pool's own
+loop, an acquire load and a `yield`) is **0.83 ns**: 20000 polls are 17 us,
+1000000 are 0.83 ms, timed three times on this board. A decode matmul on
+two readers of four takes 0.1-3 ms on these files, so at 20000 the other two
+workers park in nearly every one, and at 1000000 they stay up through the
+small files' matmuls and not the 9B's.
+
+Five builds in one window per file, all at the branch's chunk: `n128`
+(chunk only, the old floor), `f1` (+ the floor in adds), `n128s` and `f1s`
+(the same with 1000000 polls), `f1r` (f1 relinked). ABCDE EDCBA, three
+quads, 128 + 128 tokens, 22:32-23:34, 0x0, 50-64 C. Decode ms, median of
+six, paired per-quad range:
+
+| file | n128 | f1 | n128s | f1s | f1r |
+|---|---|---|---|---|---|
+| llama-3.2-1b | 8302.3 | +0.81% [-1.1..+1.3] | +0.94% [-0.4..+1.4] | +0.44% | -0.16% |
+| qwen3.5-0.8b | 7112.6 | -0.80% | **-2.76%** [-3.6..-1.7] | **-3.29%** [-3.6..-2.6] | -0.78% |
+| lfm2.5-350m | 2374.1 | +0.00% | +0.04% | -0.36% | +0.20% |
+| spark-x2.5-1.7b | 13900.5 | -0.05% | **-0.92%** [-1.0..-0.9] | **-1.37%** [-1.9..-0.2] | +0.39% |
+| llama-3.2-3b | 20980.2 | **-0.97%** [-1.9..-0.8] | **-1.08%** [-1.9..-0.6] | -0.50% | -0.74% |
+| qwen3.5-9b-mimo26 | 52656.8 | -0.13% | +0.60% [+0.4..+0.8] | +0.15% | -0.08% |
+
+Prefill moves by less than 0.6% in every column. So on this board the long
+spin is worth 1-3% of decode on the files that dispatch most per token
+(Qwen3.5-0.8B, 259 dispatches a token; Spark-X2.5-1.7B, 281), is flat on
+Llama-3.2-1B and LFM2.5-350M, and costs 0.2-0.7% on the 9B, whose matrices
+outlast even 0.83 ms of spinning, so the workers still park and the extra
+spin is only burnt. With the floor in adds the two are roughly additive on
+the small files and not on Llama-3.2-3B, where each alone is about -1% and
+both together -0.5%: both remove the same kind of cost, a wake per dispatch.
+
+Idle, `pinfer serve` on LFM2.5-350M (CPU time from `schedstat` over all
+four threads): 10 s before any request, 77 us (20000) and 56 us (1000000);
+the second after answering, 11 us and **684 us**; the next 10 s, 50 and 57
+us, every thread asleep (S). The long spin burns under a millisecond after
+the last op and then parks, so it costs nothing between requests.
+
+Verdict for the Pi 5: the change pays where it was built to and does not
+hurt a waiting server; it is worth taking. Its unit is polls, and a poll is
+4.7 times shorter here than on an A72, so 1000000 polls buy an A76 0.83 ms
+where they buy an A72 3.9 ms: if the rule is "outlast a decode matmul", it
+wants stating in time, and on a Pi 5 that would be about 3-5 ms for the 9B.
+That was not measured here.
