@@ -1040,3 +1040,24 @@ spark. `tests/kcheck` 0 failures (swiglu 2.3e-7 relative, silu specials
 Both inside |t| < 2. **Kept.** `make check` passes whole, the K2 "capital
 of Paris" case included (76 tokens where it wrote 337): its greedy answer
 moved with the arithmetic, which says nothing about quality either way.
+
+## X1 measured: the vector softmax exp, rejected
+
+Neon-dp's softmax on `pn_exp8`, sum folded in float, built and measured
+four times. Prefill ms against the tree without it:
+
+| window | granite-4.0-350m | llama-3.2-1b | minicpm5-1b | qwen3.5-0.8b |
+|---|---|---|---|---|
+| probe, 64 / 1 ms, 6 rounds | | -1.1% | -2.5% | -0.5% |
+| probe, 128 / 0.25 ms, 8 rounds | **-14.6%** (6/8) | -5.0% | -1.6% | -3.1% |
+| shipping, 8 rounds (relinked control) | -4.0% (-4.1%) | -3.4% (-0.7%) | -2.2% (+6.1%) | +0.7% (+1.1%) |
+| probe again, 8 rounds | -1.8% | +0.8% | | |
+
+Decode flat throughout. The nll was clean (`-c 8192`, `ppl.txt`: llama
+t +0.84, minicpm t -1.66, granite t +0.54), `kcheck` 0 failures (2.3e-7
+relative). But granite's -14.6% did not repeat (-4.0% beside a control that
+read -4.1%, then -1.8%), and llama's sign changed between windows. The
+exponential is a small share of attention here - the scores and the
+weighted sum are the rest - and whatever it is worth is inside what a
+window of eight rounds resolves on this box. **Rejected**; the scalar loop
+with its double sum stays, still agreeing with ref exactly.
