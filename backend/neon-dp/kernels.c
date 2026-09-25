@@ -51,6 +51,13 @@
  * future cores and future compilers, and register allocation around it stays
  * the compiler's, so a block can win inside and lose at its boundary. Check
  * that the output is bit-identical rather than assuming it.
+ *
+ * The other asm here is two instructions, MOVI and SDOT (pn_sdot_z and its
+ * by-element twin), because every compiler turns vdotq(vdupq_n_s32(0), ...)
+ * into a MOV from one zero register, and on the A76 that MOV costs a
+ * vector-pipe slot a MOVI does not. It is gated per compiler like the panel,
+ * and for the same reason: gcc 12 and 13 took the prefill half and not the
+ * decode half.
  */
 #if !defined(__aarch64__) || !defined(__ARM_FEATURE_DOTPROD)
 #error "backend neon-dp needs aarch64 with the dot-product extension: build with -mcpu=cortex-a76 or -march=armv8.2-a+fp16+dotprod"
@@ -859,6 +866,34 @@ static inline int32x4_t pn_sdot_z(int8x16_t w, int8x16_t a) {
     return r;
 #else
     return vdotq_s32(vdupq_n_s32(0), w, a);
+#endif
+}
+
+/* The same, by element, lane 0: the head of each of the two chains a column
+ * in the q6_k prefill panel (PN_PANEL_COL_Q6), eight a loop iteration. There
+ * the seeds are what separates the loop from its issue bound on every
+ * compiler, not only on gcc 14: gcc 14.2's loop lifted into the same probe
+ * goes 36.37 -> 32.90 cycles an iteration, and prefill on a Pi 5, pooled over
+ * three layouts (CLIMB.md, "The asm panel on the build a new Pi 5 user gets"):
+ *
+ *                 spark-x2.5-1.7b  qwen3.5-0.8b  llama-3.2-1b  minicpm5-1b
+ *     gcc 14.2        -5.8%           -4.5%         -1.1%         -0.7%
+ *     gcc 13.3        -6.6%           -5.0%         -1.9%
+ *     gcc 12.4        -2.8%           -2.3%         -0.5%
+ *
+ * every pass on the all-q6_k files, decode untouched. So every gcc that was
+ * measured takes it; clang was not measured and keeps the intrinsic. */
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12
+#define PN_Q6K_PANEL_MOVI 1
+#endif
+static inline int32x4_t pn_sdot_z_lane0(int8x16_t w, int8x16_t a) {
+#ifdef PN_Q6K_PANEL_MOVI
+    int32x4_t r;
+    __asm__("movi %0.4s, #0\n\tsdot %0.4s, %1.16b, %2.4b[0]"
+            : "=&w"(r) : "w"(w), "w"(a));
+    return r;
+#else
+    return vdotq_laneq_s32(vdupq_n_s32(0), w, a, 0);
 #endif
 }
 
@@ -1711,11 +1746,11 @@ static void panel_gemm_q8(float *out, uint32_t out_stride, uint32_t r0, uint32_t
     do {                                                                       \
         const int8_t *A = (xqp) + (size_t)u * 16;                              \
         int8x16_t av0 = vld1q_s8(A), av1 = vld1q_s8(A + 16);                   \
-        int32x4_t sa = vdotq_laneq_s32(vdupq_n_s32(0), w0, av0, 0);            \
+        int32x4_t sa = pn_sdot_z_lane0(w0, av0);                               \
         sa = vdotq_laneq_s32(sa, w1, av0, 1);                                  \
         sa = vdotq_laneq_s32(sa, w2, av0, 2);                                  \
         sa = vdotq_laneq_s32(sa, w3, av0, 3);                                  \
-        int32x4_t sb = vdotq_laneq_s32(vdupq_n_s32(0), w4, av1, 0);            \
+        int32x4_t sb = pn_sdot_z_lane0(w4, av1);                               \
         sb = vdotq_laneq_s32(sb, w5, av1, 1);                                  \
         sb = vdotq_laneq_s32(sb, w6, av1, 2);                                  \
         sb = vdotq_laneq_s32(sb, w7, av1, 3);                                  \

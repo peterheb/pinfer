@@ -8730,3 +8730,111 @@ cannot set up safely, so it is not priced here; the engine decides it.)
 | | |
 |---|---|
 | P1 | **q6_k prefill panel: seed each of `PN_PANEL_COL_Q6`'s two chains with its own `MOVI`**, one `movi` + by-element `sdot` asm statement per chain head, the rest of the macro untouched. Bit-exact. Prefill is issue bound, so unlike D1 this should reach the engine at the panel's measured block-to-prefill rate (about 0.4, "The panel table re-based"): predict prefill **-2.5 to -4% on spark-x2.5-1.7b and qwen3.5-0.8b** (all q6_k), -1 to -1.5% on llama-3.2-1b (w_down, 32% of its matmul time), -0.3 to -1% on minicpm5-1b, flat on lfm2.5-350m and on every decode. On gcc 12.4 and 13.3, whose loop has the same eight MOV seeds: the same direction, size to be measured, and gated by what the windows say |
+
+### P1 built
+
+`pn_sdot_z_lane0()`, `movi` + `sdot ... .4b[0]` as one asm statement, at the
+head of each chain in `PN_PANEL_COL_Q6`. The q6_k panel loop inside
+`mm_worker`: gcc 14.2 88 -> **86 instructions, 10 -> 0 vector MOVs**, 8
+MOVIs; gcc 12.4 96 -> 95, 10 -> 1; gcc 13.3 88 -> 87, 10 -> 1 (gcc 12 and
+13 built with the gate forced on, for measuring). The q4 panel and the q8_0
+panel loops are untouched. `logits --all` over the 575-token prompt (which
+runs this panel), `--top 5` and greedy text: the same digests as every build
+above, on all five files and all three compilers; `tests/kcheck` 0 failures.
+
+### P1 on gcc 14.2
+
+Window 5 (21:58-22:32, five files, `F Fr Fs P Pr Ps Ps Pr P Fs Fr F`, three
+passes, D1 in every arm; 180 runs, 2400 MHz at every sample, 0x0 at both
+ends of all five windows, 53.8-68.6 C). Prefill ms, then the pooled change
+(P Pr Ps against F Fr Fs, eighteen runs a side) and the nine per-pass
+ratios against the same-layout F build:
+
+| file | F | Fr | Fs | P | Pr | Ps | **pooled** | per pass |
+|---|---|---|---|---|---|---|---|---|
+| spark-x2.5-1.7b | 6709.9 | 6699.7 | 6713.5 | 6337.7 | 6314.7 | 6305.8 | **-5.79%** | 9/9, -5.31 to -6.07% |
+| qwen3.5-0.8b | 2833.9 | 2824.6 | 2832.4 | 2699.8 | 2709.2 | 2702.6 | **-4.48%** | 9/9, -2.99 to -5.55% |
+| llama-3.2-1b | 4074.3 | 4066.4 | 4056.9 | 4021.8 | 4018.0 | 4044.4 | **-1.08%** | 9/9, -0.11 to -1.63% |
+| minicpm5-1b | 2976.0 | 2986.8 | 2973.9 | 2956.2 | 2955.9 | 2959.5 | **-0.71%** | 8/9 |
+| lfm2.5-350m (no q6_k) | 1174.3 | 1173.5 | 1169.1 | 1171.3 | 1170.7 | 1166.5 | -0.29% | the control |
+
+Controls Fr and Fs against F: -0.45 to +0.36% on prefill medians. Decode,
+pooled: -0.08, -0.85, -0.18, +0.05, +0.25%: flat. On the two all-q6_k files
+every P build's slowest run is faster than every F build's fastest.
+
+### P1 on gcc 12.4 and 13.3
+
+Window 6 (22:32-22:53, the three q6_k-heavy files, `G Gr GP M MP MP M GP Gr
+G`, three passes; 90 runs, 2400 MHz throughout, 0x0 at both ends, 53.2-68.1
+C). Prefill:
+
+| file | G | Gr | GP | GP, pooled vs G+Gr [per pass vs G] | M | MP | MP vs M [per pass] |
+|---|---|---|---|---|---|---|---|
+| spark-x2.5-1.7b | 6735.8 | 6736.8 | 6546.3 | **-2.83%** [-3.02 / -2.55 / -2.85] | 6677.1 | 6237.2 | **-6.59%** [-7.20 / -7.02 / -5.44] |
+| qwen3.5-0.8b | 2884.5 | 2893.7 | 2821.9 | **-2.34%** [-2.22 / -3.59 / -0.73] | 2826.2 | 2683.8 | **-5.04%** [-6.15 / -5.34 / -4.60] |
+| llama-3.2-1b | 4009.1 | 3988.6 | 3976.8 | -0.48% [-1.18 / -0.17 / -1.66] | 3978.0 | 3901.9 | **-1.91%** [-1.87 / -2.71 / -1.48] |
+
+Gr against G +0.01 / +0.32 / -0.51%. Decode, GP and MP against their base:
+-0.56 to +0.31% pooled, flat.
+
+**P1 holds on every compiler measured, and larger than predicted on gcc 14
+and 13**: prefill is issue bound, so the MOVs come straight off it, and the
+block-to-prefill rate on the all-q6_k files is about 0.6 here (-9.5% of
+block, -5.8% of prefill) where the q4 panel's asm gave about 0.4. gcc 12.4's
+q6_k loop was already scheduled better than gcc 14's (window 1: gcc 14 read
+2.0% faster on qwen3.5-0.8b prefill *despite* that loop; now it is -6.4%)
+and it gains half as much. **Kept, gated `__GNUC__ >= 12` (clang not
+measured)**. The committed source builds, on the board, gcc 14.2
+`f40ebf83`, gcc 12.4 `6a8ef62e` and gcc 13.3 `74a7d900`: **P, GP and MP,
+the binaries benched, byte for byte**.
+
+## Where this leaves the build a new Pi 5 user gets
+
+The shipped tree on gcc 14.2 (A, window 1) against this branch on gcc 14.2
+(P, window 5), syl-demo, tok/s from the medians:
+
+| file | prefill A -> P | decode A -> P |
+|---|---|---|
+| spark-x2.5-1.7b | 75.5 -> **80.8** (+7.0%) | 8.59 -> **8.75** (+1.9%) |
+| qwen3.5-0.8b | 181.4 -> **189.6** (+4.5%) | 17.18 -> **17.60** (+2.4%) |
+| llama-3.2-1b | 126.3 -> 127.3 (+0.8%) | 14.21 -> 14.32 (+0.8%) |
+| minicpm5-1b | 171.9 -> 173.2 (+0.8%) | 20.97 -> 21.08 (+0.5%) |
+| lfm2.5-350m | 436.2 -> 437.2 | 50.70 -> 50.54 |
+
+(Across windows, so each row carries about the windows' 0.5-1% drift; the
+within-window changes are the tables above.)
+
+Against gcc 12.4 on the same board and tree, which is what pi5c and the
+8 GB board build: **gcc 14 now leads prefill by about 6% on the all-q6_k
+files** (spark 6316 against GP's 6546 and G's 6736; qwen 2700 against 2822 /
+2885), decodes them within 0.6%, and still trails by what the q4 panel's
+asm leaves: prefill 2.5% on lfm2.5-350m (q4_0), 0.8% on minicpm5-1b and
+~0.5% on llama-3.2-1b, decode ~0.7% on llama-3.2-1b.
+
+## Not done, and why
+
+- **README's Pi 5 rows are not re-benched.** They are pi5c / gcc 12.2
+  numbers on `1e6ffaf`, and P1 moves gcc 12 prefill on every file with q6_k
+  weights, by up to 2.8% on the three measured here and presumably by their
+  q6_k share on the rest. A re-bench belongs to a headless board, not to
+  this section.
+- **syl-demo's decode sits ~3% under pi5c's at the same compiler**, and
+  `tests/membw` at two readers says the same. The desktop session is the
+  suspect (a display's scanout reads DRAM) and was not stopped to test it.
+- **The q4 panel's gcc 14 residual** (prefill -1.75 to -2.5% against gcc
+  12.4 on the q4 files) is `panel_gemm`, +2.7-3.1% of samples; "The panel
+  table re-based" (L7, L8, L9) priced what is left in that block, and
+  nothing here changes that pricing.
+- **Two more loops have MOV seeds**, found on the way and not measured: the
+  q8_0 panel (by its shape, the 71-instruction loop in gcc 14's `mm_worker`
+  with 32 by-element SDOTs and 4 MOV seeds; SmolLM2-135M/360M are q8_0
+  files) and gcc 12/13's `PN_PANEL_COL`
+  (one a column). The first is the same question as P1 on a smaller share
+  of the fleet. The second has history: the asm panel, which seeds with
+  MOVI, cost gcc 12 1.8% (the 2026-09-16 section), for its order and its
+  hoisted loads rather than its seeds, so it would need its own probe.
+- **`tests/gemvbench` does not measure the engine's q6_k decode loop**: LTO
+  schedules `dot_q6k_i8` separately into each binary's caller (152, 155 and
+  157 instructions in three binaries). A claim about that loop's speed needs
+  the engine's own instructions, as the lifted probe here does, or the
+  engine's own clock.
