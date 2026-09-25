@@ -892,3 +892,62 @@ A K C / C K A, 19:56-19:59:
 | spark-x2.5-1.7b | 774.8 | 727.9 | **-6.1%** (6/6) | +1.7% | 1428.2 | +1.6% | -0.1% |
 
 **Kept.** `tests/kcheck` 0 failures.
+
+## P1 measured: 0.25 ms, and a band with a cliff under it
+
+P1 predicted no difference. It is the largest number in this section.
+Probe, same binary, prefill / decode ms against 1 ms, 6 rounds each:
+
+| spin | chunk | lfm2.5-1.2b | qwen3.5-0.8b | minicpm5-1b | llama-3.2-1b | spark-x2.5-1.7b | granite-4.0-350m |
+|---|---|---|---|---|---|---|---|
+| 4 ms | 64 | +3.4 / +2.9% | +0.1 / -0.7% | -1.9 / -0.3% | | | -0.9 / -0.7% |
+| 0.5 ms | 64 | +1.6 / +0.2% | +0.9 / +0.9% | | | | |
+| 0.4 ms | 128 | -2.6 / -0.7% | -1.5 / +0.1% | -1.4 / +0.0% | -0.6 / -0.1% | -2.5 / -4.3% | -0.1 / +0.0% |
+| 0.3 ms | 128 | | -6.6 / +0.4% | **-18.1** / +0.5% | | | |
+| **0.25 ms** | 128 | **-16.6** / -2.0% | **-12.7** / +0.3% | **-16.8** / +0.1% | **-13.7** / -1.4% | **-14.9** / -3.7% | -2.5 / +0.8% |
+| 0.2 ms | 128 | | **-13.1** / +0.5% | **-12.9** / -2.0% | | | |
+| 0.15 ms | 128 | | +7.7 / **+21.7%** | +12.8 / **+25.8%** | | | |
+| 0.1 ms | 64 | +94 / **+64%** | +194 / **+114%** | | | | |
+
+Every 0.25 ms round of the five files was faster at prefill (29 of 30).
+At 64 columns the same 0.25 ms read -21% on lfm2.5-1.2b and -1% on
+qwen3.5-0.8b, so where the band sits depends on the chunk.
+
+Two things are measured and one is not. **Measured:** with 0.25 ms a
+prefill parks far more (`/usr/bin/time`, lfm2.5-1.2b: 5400-8000 voluntary
+context switches a bench against 400-2400) and spends less CPU (30.9-32.7 s
+user against 36.2-37.4), and the wall clock of `pinfer ppl` over 4096
+tokens, a second instrument, is -8 to -17% (5.28-5.71 s against 6.19-6.38,
+three pairs, perplexity identical). And a spinning thread costs a working
+one: a scratch test of one (four) threads running a fixed FMA loop beside
+fifteen (twelve) threads on `PAUSE` reads 3-10% slower than beside idle
+ones. Pinning one thread per core does not change the 0.25 ms result
+(-21.4% pinned, -21.7% not, lfm2.5-1.2b), so it is not SMT siblings.
+**Not measured:** why the gain is all of it at 0.3 ms and none of it at
+0.4. Prefill splits a matmul's rows evenly and static, so the workers that
+finish first wait out the others' tails, and those waits are the likely
+population between 0.25 and 0.4 ms; the 3-10% of the scratch test on its
+own is too small to be all of 13-17%, so WSL2's vCPU scheduling is the
+suspect for the rest. Under 0.2 ms the parks reach decode's waits between
+matmuls and each pays a wake: that is the cliff.
+
+The wide files could not be read in the window they got (qwen3.5-9b and
+granite-4.2-8b spread 20-87%, load average 17-18 from outside this run),
+except lfm2.5-2.6b: 0.25 ms -19.4% prefill / -4.2% decode, 0.3 ms -21.8 /
+-5.2%, 4 rounds.
+
+**Shipping**, K = the chunk commit, S = 0.25 ms, C = the probe at chunk
+128 and 1 ms (K's behaviour, another link), 6 rounds, 20:05-20:08:
+
+| file | K prefill ms | S | | C | K decode ms | S | C |
+|---|---|---|---|---|---|---|---|
+| qwen3.5-0.8b | 304.2 | 243.6 | **-19.9%** (6/6) | -1.6% | 678.1 | +0.3% | +0.3% |
+| llama-3.2-1b | 439.9 | 384.4 | **-12.6%** (5/6) | -1.6% | 808.6 | +0.1% | -0.2% |
+| granite-4.0-350m | 171.4 | 159.4 | **-7.0%** (5/6) | +0.2% | 330.1 | -0.2% | -0.6% |
+| lfm2.5-1.2b | 435.5 | 349.0 | **-19.9%** (6/6) | -2.3% | 681.2 | -0.9% | -0.3% |
+
+**Kept, at 0.25 ms**: the middle of the 0.2-0.3 band, 1.7x above the
+decode cliff. On a machine whose futex wake is cheaper (bare-metal Linux)
+the cliff moves down, not up; on one where spinning costs the workers
+nothing the band gives nothing and 0.25 ms is 1 ms. `make check`: the known
+K2 case only.
