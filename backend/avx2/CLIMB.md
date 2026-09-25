@@ -1061,3 +1061,37 @@ exponential is a small share of attention here - the scores and the
 weighted sum are the rest - and whatever it is worth is inside what a
 window of eight rounds resolves on this box. **Rejected**; the scalar loop
 with its double sum stays, still agreeing with ref exactly.
+
+## Q1 measured: q4_0's -8 as an integer, rejected on its nll
+
+Built as hypothesised: `q40_act_bias` writes -8*sum(xq) per block per
+column into the scratch's bias table (the XOR-and-SAD block sum
+`q6k_act_bias` uses), the panel adds it after the `VPMADDWD` and drops the
+min FMA and the `pm` load. `tests/kcheck` 0 failures, and a copy of kcheck
+that prints the worst |got - want| / |out|max reads the same 1e-7 level for
+this form and the float-min one on every q4_0 case.
+
+Prefill ms, lfm2.5-1.2b: probe -3.3% (6 rounds, 64 / 1 ms) and -5.8% (8
+rounds, the tree after S1), lfm2.5-350m -3.1%; but the shipping window (8
+rounds, L = the SiLU commit against Q = this) read **-0.6%** on the 1.2B
+and **+6.1%** on the 350M beside a control of +1.7% and -5.9%.
+
+And the nll, `ppl.txt`, `-c 8192`:
+
+| file | ppl L -> Q | difference | t |
+|---|---|---|---|
+| lfm2.5-1.2b | 20.0803 -> 20.0567 | -0.0012 | -2.25 |
+| lfm2.5-350m | 59.9195 -> 60.4668 | **+0.0091** | **+8.74** |
+| lfm2.5-350m, against its own fp32 path (59.7606) | L: +0.0027, Q: **+0.0117** | | L +2.63, Q +11.61 |
+
+The 350M's gap is spread evenly over the text (+0.003 to +0.013 nats in
+every 1024 positions), the same through the probe's independent
+implementation (60.4668 both, and at chunk 64 as at 128), and not a
+tolerance kcheck is loose enough to hide. The two forms differ only in
+where two float roundings fall — d*xd*isum + (-8d)*(xd*qsum) against
+d*xd*(isum - 8*qsum) — and yet the integer form is four times as far from
+the fp32 answer on this file and a little nearer on the 1.2B. Why is not
+settled here. What is settled is enough: no prefill gain in the shipping
+window and t = +8.74. **Rejected.** (neon's H10 moved the same -8 and read
+t from -2.59 to +2.01 on these files' siblings; the A72 kept it on a
+pooled t.)
