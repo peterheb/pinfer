@@ -133,14 +133,25 @@ int pn_k_gemv_threads(int n_pool, uint32_t main_type) {
     return v > n_pool ? n_pool : v;
 }
 
-/* 64 columns, the chunk this backend was tuned at; no other length has been
- * measured here (backend/neon-dp/CLIMB.md has what 128 does on a Pi 5). */
-uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 64; }
+/* 128 columns, the most core/ allows (PN_CHUNK), at every width. The panel's
+ * repack is spread over twice the columns and Zen 5's 1 MB L2 still holds a
+ * 128-column chunk of the widest activations this tree ships. On the 9950X,
+ * 128 against 64, a 512-token prompt, same binary A B A B: prefill -4.7 to
+ * -9.2% of ms on six files at widths 3584-8192, and -1.0 to -8.7% on four
+ * wider ones up to 12800 (backend/avx2/CLIMB.md, 2026-09-24, K1). Unlike
+ * neon-dp's there is no width past which it turns over. */
+uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 128; }
 
-/* Not measured on a desktop. Its DRAM is several times a Pi 5's, so its
- * decode waits are shorter, and the Pi 5's 1 ms is the longest that is
- * known not to cost anything (backend/neon-dp/CLIMB.md, "The pool's spin
- * as a time budget"). */
+/* 1 ms, the Pi 5's. On the 9950X under WSL2 at sixteen threads, 0.2-0.3 ms
+ * made a 512-token prompt 7-20% faster, and 0.15 ms made decode 22-26%
+ * slower on the small files: both are the idle tails of the prefill and
+ * decode matmuls, whose static row split leaves the early finishers waiting
+ * 0.1-1 ms (at sixteen threads, not at eight or four, where neither effect
+ * appears). A 0.25 ms budget sat 1.7x above that cliff on one box, and the
+ * cliff is set by how long those tails are and what a park costs, neither
+ * of which this file can know on a slower x86, so the budget that is known
+ * not to cost decode anywhere stays (backend/avx2/CLIMB.md, 2026-09-24,
+ * "The spin, re-measured"). */
 double pn_k_spin_ms(void) { return 1.0; }
 
 /* ------------------------------------------------ activation quantiser -- */
@@ -990,10 +1001,10 @@ static inline size_t pn_panel_bytes(uint32_t widest) {
 }
 
 /* Columns of one prefill chunk whose activation bias the scratch holds at
- * once. pn_k_chunk below asks for 64 columns, so the gemm below never tiles;
+ * once. pn_k_chunk above asks for 128 columns, so the gemm below never tiles;
  * it loops anyway so that nothing in core/ can make this file read past its
  * buffer. */
-#define PN_BT 64
+#define PN_BT 128
 
 static inline size_t pn_bias_bytes(uint32_t widest) {
     return (((size_t)PN_BT * ((size_t)widest / 16 + 1) * sizeof(int32_t)) + 63)
@@ -1288,25 +1299,137 @@ void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
 
 /* ------------------------------------------------------- short conv --- */
 
+/*
+ * exp(x) for x <= 0, eight lanes: backend/neon-dp's pn_k_exp4 with the same
+ * constants in the same order. Cody-Waite reduction x = n*ln2 + r with ln2
+ * split in two, a degree-6 Taylor on r in [-ln2/2, ln2/2] (the next term is
+ * one ulp at the end of the range), the exponent pasted on; 1.2e-7 relative
+ * from expf over [-87, 0]. The clamp is written max(-87, x) because VMAXPS
+ * returns its SECOND operand when either is NaN, so this way round a NaN
+ * comes through, as VMAXQ lets it on ARM. Only non-positive arguments: the
+ * SiLU below reflects the negative half, and that is its one caller.
+ */
+static inline __m256 pn_exp8(__m256 x) {
+    x = _mm256_max_ps(_mm256_set1_ps(-87.0f), x);
+    __m256 nf = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504088896341f)),
+                                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(nf, _mm256_set1_ps(0.693145751953125f), x);
+    r = _mm256_fnmadd_ps(nf, _mm256_set1_ps(1.42860676533018694e-06f), r);
+    __m256 p = _mm256_set1_ps(1.0f / 720.0f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 120.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 24.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 6.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    __m256i e = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(nf),
+                                                   _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(p, _mm256_castsi256_ps(e));
+}
+
+/* x * sigmoid(x), eight lanes: neon-dp's silu4. With e = exp(-|x|) the
+ * sigmoid is 1/(1+e) for x >= 0 and e/(1+e) below, so one exponential and a
+ * select cover both halves and exp never sees a positive argument; the
+ * factor is clamped at -88 so the negative tail reads ~1e-36 rather than
+ * growing again where exp stops shrinking. -0.0f is not less than zero and
+ * comes back -0.0f. tests/kcheck: 2.3e-7 relative at worst, silu specials
+ * 6.8e-8. */
+static inline __m256 pn_silu8(__m256 x) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    __m256 xc  = _mm256_max_ps(_mm256_set1_ps(-88.0f), x);
+    __m256 e   = pn_exp8(_mm256_or_ps(xc, _mm256_set1_ps(-0.0f)));   /* -|xc| */
+    __m256 num = _mm256_blendv_ps(one, e, _mm256_cmp_ps(xc, _mm256_setzero_ps(), _CMP_LT_OQ));
+    return _mm256_div_ps(_mm256_mul_ps(xc, num), _mm256_add_ps(one, e));
+}
+
+/* the same silu for a lane on its own, so a channel past the last group of
+ * eight gets the answer it would have had inside one */
+static inline float pn_silu1(float x) {
+    float t[8] = { x, 0, 0, 0, 0, 0, 0, 0 };
+    _mm256_storeu_ps(t, pn_silu8(_mm256_loadu_ps(t)));
+    return t[0];
+}
+
+/* a = silu(a) * b, the tail through a zero-padded vector so that where
+ * pn_parallel_for cuts the run does not change a bit. Scalar expf and its
+ * divide are 1.42 ns an element on this core. On the 9950X, a 512-token
+ * prompt: prefill -5.2% of ms on Qwen3.5-0.8B (whose conv SiLU below is the
+ * same function) and -3.1% on MiniCPM5-1B (backend/avx2/CLIMB.md,
+ * 2026-09-24, S1). */
+void pn_k_swiglu(float *a, const float *b, uint32_t n) {
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(a + i, _mm256_mul_ps(pn_silu8(_mm256_loadu_ps(a + i)),
+                                              _mm256_loadu_ps(b + i)));
+    if (i < n) {
+        float t[8] = { 0 }, u[8] = { 0 };
+        for (uint32_t j = 0; i + j < n; j++) { t[j] = a[i + j]; u[j] = b[i + j]; }
+        _mm256_storeu_ps(t, _mm256_mul_ps(pn_silu8(_mm256_loadu_ps(t)), _mm256_loadu_ps(u)));
+        for (uint32_t j = 0; i + j < n; j++) a[i + j] = t[j];
+    }
+}
+
+/*
+ * erf(z), eight lanes: backend/neon-dp's erf4, the same (5,5) rational
+ * z*P(z^2)/Q(z^2) fitted minimax on [0, 3.9192059] with the same constants,
+ * FMA Horner and one VDIVPS. Past 3.9192059 erff itself rounds to 1, so the
+ * answer there is +-1 by a select rather than the rational's 0.99999994;
+ * NaN fails the compare and comes through. The fp32 evaluation is 3.84e-7
+ * from erf at worst (neon-dp's exhaustive sweep of the same arithmetic),
+ * and through gelu that is scaled by x/2: tests/kcheck reads 2.43e-7 of
+ * x*b/2 against a bound of 6e-7. Scalar erff is 3.95 ns an element on this
+ * core (22 cycles); this is the whole of pn_k_geglu's cost on Spark.
+ */
+static inline __m256 pn_erf8(__m256 z) {
+    const __m256 sgn = _mm256_set1_ps(-0.0f);
+    __m256 t = _mm256_mul_ps(z, z);
+    __m256 p = _mm256_set1_ps(2.050024970e-06f);
+    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(2.845951194e-04f));
+    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(3.758504464e-03f));
+    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(5.272922157e-02f));
+    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(1.902540957e-01f));
+    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(1.128379226e+00f));
+    __m256 q = _mm256_set1_ps(3.807507288e-05f);
+    q = _mm256_fmadd_ps(q, t, _mm256_set1_ps(1.160507130e-03f));
+    q = _mm256_fmadd_ps(q, t, _mm256_set1_ps(1.495621507e-02f));
+    q = _mm256_fmadd_ps(q, t, _mm256_set1_ps(1.140461536e-01f));
+    q = _mm256_fmadd_ps(q, t, _mm256_set1_ps(5.019414441e-01f));
+    q = _mm256_fmadd_ps(q, t, _mm256_set1_ps(1.0f));
+    __m256 r = _mm256_div_ps(_mm256_mul_ps(z, p), q);
+    __m256 one = _mm256_or_ps(_mm256_and_ps(z, sgn), _mm256_set1_ps(1.0f));
+    __m256 big = _mm256_cmp_ps(_mm256_andnot_ps(sgn, z),
+                               _mm256_set1_ps(3.9192059040069580078125f), _CMP_GE_OQ);
+    return _mm256_blendv_ps(r, one, big);
+}
+
+/* gelu(x) * b, eight lanes: ref's expression with pn_erf8 in place of erff */
+static inline __m256 pn_geglu8(__m256 x, __m256 b) {
+    __m256 s = _mm256_add_ps(_mm256_set1_ps(1.0f),
+                             pn_erf8(_mm256_mul_ps(x, _mm256_set1_ps(0.70710678118654752f))));
+    return _mm256_mul_ps(_mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x), s), b);
+}
+
+/* a = gelu(a) * b, with the tail through a zero-padded vector so that where
+ * pn_parallel_for cuts the run does not change a bit. On the 9950X a
+ * 512-token Spark-X2.5-1.7B prefill is -2.5 to -2.9% of ms with it, and the
+ * paired nll is indistinguishable (backend/avx2/CLIMB.md, 2026-09-24, G1). */
+void pn_k_geglu(float *a, const float *b, uint32_t n) {
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(a + i, pn_geglu8(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+    if (i < n) {
+        float t[8] = { 0 }, u[8] = { 0 };
+        for (uint32_t j = 0; i + j < n; j++) { t[j] = a[i + j]; u[j] = b[i + j]; }
+        _mm256_storeu_ps(t, pn_geglu8(_mm256_loadu_ps(t), _mm256_loadu_ps(u)));
+        for (uint32_t j = 0; i + j < n; j++) a[i + j] = t[j];
+    }
+}
+
 /* Eight channels at a time; see backend/neon-dp/kernels.c for the shape. The
  * taps are stored per channel, so tap j of eight consecutive channels is a
  * gather - done once per group and amortised over the chunk - after which the
  * history lives in registers and the sequence loop touches only x and out.
- * The SiLU stays scalar on the platform's expf so the floats match core's. */
-/* The scalar SwiGLU: the platform's expf, one element at a time. Only
- * neon-dp has a measurement that says a vector exp is worth its ulp. */
-void pn_k_swiglu(float *a, const float *b, uint32_t n) {
-    for (uint32_t i = 0; i < n; i++)
-        a[i] = a[i] * (1.0f / (1.0f + expf(-a[i]))) * b[i];
-}
-
-/* The scalar GeGLU, ref's loop on the platform's erff; see backend/kernels.h
- * for why only neon-dp answers it with a polynomial. */
-void pn_k_geglu(float *a, const float *b, uint32_t n) {
-    for (uint32_t i = 0; i < n; i++)
-        a[i] = 0.5f * a[i] * (1.0f + erff(a[i] * 0.70710678118654752f)) * b[i];
-}
-
+ * The SiLU is pn_k_swiglu's, as backend/kernels.h asks. */
 void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
                     const float *w, float *state, uint32_t C, uint32_t K,
                     uint32_t c0, uint32_t c1) {
@@ -1323,10 +1446,7 @@ void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
             __m256 cur = _mm256_loadu_ps(x + (size_t)t * stride + ch);
             __m256 y = _mm256_mul_ps(tap[K - 1], cur);
             for (uint32_t r = 0; r + 1 < K; r++) y = _mm256_fmadd_ps(tap[r], h[r], y);
-            float yy[8];
-            _mm256_storeu_ps(yy, y);
-            float *o = out + (size_t)t * C + ch;
-            for (int l = 0; l < 8; l++) o[l] = yy[l] * (1.0f / (1.0f + expf(-yy[l])));
+            _mm256_storeu_ps(out + (size_t)t * C + ch, pn_silu8(y));
             for (uint32_t r = 0; r + 2 < K; r++) h[r] = h[r + 1];
             if (K > 1) h[K - 2] = cur;
         }
@@ -1340,7 +1460,7 @@ void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
             float cur = x[(size_t)t * stride + ch];
             float y = wc[K - 1] * cur;
             for (uint32_t r = 0; r + 1 < K; r++) y += wc[r] * hist[r];
-            out[(size_t)t * C + ch] = y * (1.0f / (1.0f + expf(-y)));
+            out[(size_t)t * C + ch] = pn_silu1(y);
             for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
             if (K > 1) hist[K - 2] = cur;
         }

@@ -790,3 +790,462 @@ because c1 changed the panel every type shares.
   `kcheck`, `jsoncheck` and `ropecheck` 0 failures, `tokcheck` 0 mismatches
   over ~950 strings on every tokenizer flavour, `template-check` 9 or 12 of 9
   or 12 on every model, and `smoke` PASS on the other twelve.
+
+---
+
+# Tonight's ARM wins, priced on the 9950X — 2026-09-24
+
+Tree `38a1813` (main). Same box as above: Ryzen 9 9950X, WSL2, gcc 15.2.0,
+glibc 2.43, `-mavx2 -mfma -mf16c`. Files: `minicpm5-1b` (q4_k/q6_k),
+`llama-3.2-1b` (q4_k/q6_k), `qwen3.5-0.8b` (q6_k, Qwen3.5: conv SiLU and
+gated norms), `lfm2.5-1.2b` (q4_0), `spark-x2.5-1.7b` (q6_k, GeGLU — the
+only arch that calls `pn_k_geglu`), `granite-4.0-350m` (q6_k). The
+instrument is `pinfer bench --no-warm -t 16` paired, per "The instrument,
+and a warning for the next person" above; gemvbench is not used.
+
+## Prices, before any edit
+
+A scalar microbench on one core (`-O3 -mavx2 -mfma`, 426k elements, ref's
+two expressions, less a copy loop): **`erff` GeGLU 3.95 ns an element,
+`expf` SwiGLU 1.42 ns** (glibc 2.43; about 22 and 8 cycles at 5.5 GHz).
+
+## Hypotheses, written before the edit
+
+| | | predicted |
+|---|---|---|
+| G1 | **Vector GeGLU**: neon-dp's (5,5) rational erf, eight lanes with FMA Horner and one `VDIVPS`, the saturation and sign by select, ref's operations around it in ref's order. A 512-token Spark-X2.5-1.7B prefill runs 6656 x 28 x 512 = 95.4M GeGLUs: 377 ms of CPU at 3.95 ns, **23.6 ms a prefill at 16 threads, 2.9% of ~820 ms** | spark prefill **+2 to +3%**; decode inside the spread (186k elements, 0.05 ms of a 23 ms token); every other file untouched. Not bit-exact: nll on spark |
+| S1 | **Vector SiLU** (neon's H11): neon-dp's Cody-Waite `exp` and reflected `silu4`, eight lanes, in `pn_k_swiglu` *and* `pn_k_conv_silu` (kernels.h ties the two). At 1.42 ns an element the SwiGLU is ~1% of a 1B prefill (llama-3.2-1b: 8192 x 16 x 512 = 67M, 6 ms of ~560) | prefill **+0.5 to +1.5%** on the SwiGLU files, most on qwen3.5-0.8b (conv SiLU too); decode inside the spread; possibly not resolvable on one file. Not bit-exact: nll on a llama and the Qwen3.5 |
+| X1 | **Vector softmax exp** (neon-dp's, sum in float): the same `exp`, over the attention rows. Prefill scores are heads x 512^2/2 per layer, the same order as the SwiGLU's count | prefill **+0.5 to +1%**; decode flat. Not bit-exact: nll |
+| K1 | **Chunk 128 against 64.** The panel repack is amortised over twice the columns, but the activations the panel re-reads per eight rows double too: 64 x 8192 = 512 KB fits Zen 5's 1 MB L2, 128 x 8192 does not. H8 above measured the packer as not where the time is | narrow files (widest <= 4096) **+0 to +2%**, 8192-wide files flat or worse. q6_k's bias tile `PN_BT` goes to 128 for the probe, or it re-tiles at 64 |
+| P1 | **Spin 0.25 / 1 / 4 ms.** A decode matmul here is 0.02-0.2 ms, so every wait inside a token is far below 0.25 ms | all three **inside the spread** on decode and prefill; keep 1 ms unless one of them wins |
+| Q1 | **q4_0's -8 on the activation side (H10's analogue).** H10 itself (weights stored as -8..7) has no AVX2 form: `VPMADDUBSW` needs the weight side unsigned, and signed weights cost q8_0's two `VPSIGNB` per group. But the -8 can leave the float epilogue anyway, the way q6_k's -32 did: an int32 seed of -8·Σxq per block per column, added after the `VPMADDWD`, replaces a `VBROADCASTSS` + `VFMADD` with a `VPBROADCASTD` + `VPADDD`, and the per-block `m8` load goes. Same op count, one fewer op on the FMA pipes (which `VPMADDUBSW` shares on Zen), two fewer roundings | lfm2.5-1.2b prefill **+0 to +4%**; decode untouched (the decode dot is not changed). Not bit-exact: nll |
+
+The ARM ideas with no work left here, with the evidence:
+
+* **H8 (nibble panel folded in int16)** is c1 above, kept 2026-09-18: seven
+  `VPADDW` and one `VPMADDWD` a block, md5-identical logits.
+* **H9 (a four-row q6_k panel folded in int16)**: the fold is c1's q6_k half
+  (pairs, because 2·63·127 = 16002). The four-row part is an A72 register
+  answer; this panel is eight rows, one per ymm lane, and c3 above measured
+  a four-vector q6_k body inside the spread.
+* **The q6_k -32 on the activation side** is h4/h7 above, since 2026-09-18.
+* **neon-dp's activation pad and last-layer-of-a-prompt work** are `core/`
+  and already on this tree for every backend.
+
+## Method
+
+One **probe build** carries every candidate behind an environment switch
+read once (`PN_X_GEGLU`, `PN_X_SILU`, `PN_X_SMAX`, `PN_X_Q40`, `PN_X_CHUNK`,
+`PN_X_SPIN`), so the price of each is a same-binary A/B with no link-layout
+term. A candidate the probe prices outside its spread is then built on its
+own, and measured shipping-binary A (main) against B, A B B A, with the
+probe's off-switch against A as the relinked control.
+
+## The spread on this box, tonight
+
+Same binary against itself (`pinfer-P` twice, 8 rounds, minicpm5-1b):
+single readings spread 12-15% on prefill and 6-7% on decode, and the two
+medians of eight agree to **+0.3% (prefill) and -0.4% (decode)**. Pinning
+the sixteen threads to one per core (`taskset -c 0,2,...,30`; siblings are
+0-1, 2-3, ...) did not narrow it (10-27% prefill), so nothing is pinned. A
+verdict below is a median of six to eight paired rounds that also moves the
+same way in (nearly) every round, against a control that does not.
+
+## K1 measured: chunk 128 is -6% of prefill on every file
+
+Probe, same binary, `PN_X_CHUNK=128` against 64, 8 rounds, prefill ms:
+
+| file | widest | 64 | 128 | | rounds faster |
+|---|---|---|---|---|---|
+| minicpm5-1b | 4096 | 375.7 | 342.0 | **-9.0%** | 8/8 |
+| llama-3.2-1b | 8192 | 491.1 | 456.3 | **-7.1%** | 7/8 |
+| qwen3.5-0.8b | 3584 | 325.1 | 309.9 | **-4.7%** | 7/8 |
+| lfm2.5-1.2b | 8192 | 475.1 | 431.4 | **-9.2%** | 8/8 |
+| spark-x2.5-1.7b | 6656 | 768.2 | 723.9 | **-5.8%** | 8/8 |
+| granite-4.0-350m | 2048 | 186.3 | 172.8 | **-7.2%** | 7/8 |
+| lfm2.5-2.6b (4 rounds) | 10752 | 1105.5 | 1094.7 | -1.0% | 4/4 |
+| smollm3-3b (4) | 11008 | 1392.2 | 1356.7 | -2.6% | 4/4 |
+| granite-4.2-8b (4) | 12800 | 3945.2 | 3600.7 | **-8.7%** | 4/4 |
+| qwen3.5-9b (4) | 12288 | 3399.8 | 3189.1 | **-6.2%** | 4/4 |
+
+Decode moved -4.8 to +2.5%, inside its spread, as it should: the chunk is
+a prefill quantity. No width turns it over, unlike neon-dp's 10240 line: at
+128 x 12800 the int8 activations are 1.6 MB against Zen 5's 1 MB L2, and
+the 32 MB L3 behind it is close enough.
+
+**Output**: `logits --all --json --top 10` over a 449-token prompt is
+md5-identical at 64 and 128 on five files, both paths. On spark-x2.5-1.7b
+the int8 path differs **at position 448 only** (max |dlogit| 0.128, top-1
+the same): 449 = 7x64 + 1, so at 64 the last column is a chunk of one and
+goes through the q6_k decode dot, whose fp32 epilogue sums in another order
+than the panel's. Not an arithmetic change of either path; `ppl` over 4096
+tokens of lfm2.5-1.2b reads 14.8684 at both.
+
+**Shipping**, A = main `38a1813`, K = `pn_k_chunk` 128 and `PN_BT` 128, C =
+the probe with every switch off (main's arithmetic, another link), 6 rounds
+A K C / C K A, 19:56-19:59:
+
+| file | A prefill ms | K | | C (control) | A decode ms | K | C |
+|---|---|---|---|---|---|---|---|
+| minicpm5-1b | 372.2 | 349.8 | **-6.0%** (6/6) | -1.0% | 611.8 | +2.6% | +0.8% |
+| lfm2.5-1.2b | 477.6 | 447.9 | **-6.2%** (6/6) | -1.0% | 710.5 | +1.1% | +0.2% |
+| spark-x2.5-1.7b | 774.8 | 727.9 | **-6.1%** (6/6) | +1.7% | 1428.2 | +1.6% | -0.1% |
+
+**Kept.** `tests/kcheck` 0 failures.
+
+## P1 measured: 0.25 ms, and a band with a cliff under it
+
+P1 predicted no difference. It is the largest number in this section.
+Probe, same binary, prefill / decode ms against 1 ms, 6 rounds each:
+
+| spin | chunk | lfm2.5-1.2b | qwen3.5-0.8b | minicpm5-1b | llama-3.2-1b | spark-x2.5-1.7b | granite-4.0-350m |
+|---|---|---|---|---|---|---|---|
+| 4 ms | 64 | +3.4 / +2.9% | +0.1 / -0.7% | -1.9 / -0.3% | | | -0.9 / -0.7% |
+| 0.5 ms | 64 | +1.6 / +0.2% | +0.9 / +0.9% | | | | |
+| 0.4 ms | 128 | -2.6 / -0.7% | -1.5 / +0.1% | -1.4 / +0.0% | -0.6 / -0.1% | -2.5 / -4.3% | -0.1 / +0.0% |
+| 0.3 ms | 128 | | -6.6 / +0.4% | **-18.1** / +0.5% | | | |
+| **0.25 ms** | 128 | **-16.6** / -2.0% | **-12.7** / +0.3% | **-16.8** / +0.1% | **-13.7** / -1.4% | **-14.9** / -3.7% | -2.5 / +0.8% |
+| 0.2 ms | 128 | | **-13.1** / +0.5% | **-12.9** / -2.0% | | | |
+| 0.15 ms | 128 | | +7.7 / **+21.7%** | +12.8 / **+25.8%** | | | |
+| 0.1 ms | 64 | +94 / **+64%** | +194 / **+114%** | | | | |
+
+Every 0.25 ms round of the five files was faster at prefill (29 of 30).
+At 64 columns the same 0.25 ms read -21% on lfm2.5-1.2b and -1% on
+qwen3.5-0.8b, so where the band sits depends on the chunk.
+
+Two things are measured and one is not. **Measured:** with 0.25 ms a
+prefill parks far more (`/usr/bin/time`, lfm2.5-1.2b: 5400-8000 voluntary
+context switches a bench against 400-2400) and spends less CPU (30.9-32.7 s
+user against 36.2-37.4), and the wall clock of `pinfer ppl` over 4096
+tokens, a second instrument, is -8 to -17% (5.28-5.71 s against 6.19-6.38,
+three pairs, perplexity identical). And a spinning thread costs a working
+one: a scratch test of one (four) threads running a fixed FMA loop beside
+fifteen (twelve) threads on `PAUSE` reads 3-10% slower than beside idle
+ones. Pinning one thread per core does not change the 0.25 ms result
+(-21.4% pinned, -21.7% not, lfm2.5-1.2b), so it is not SMT siblings.
+**Not measured:** why the gain is all of it at 0.3 ms and none of it at
+0.4. Prefill splits a matmul's rows evenly and static, so the workers that
+finish first wait out the others' tails, and those waits are the likely
+population between 0.25 and 0.4 ms; the 3-10% of the scratch test on its
+own is too small to be all of 13-17%, so WSL2's vCPU scheduling is the
+suspect for the rest. Under 0.2 ms the parks reach decode's waits between
+matmuls and each pays a wake: that is the cliff.
+
+The wide files could not be read in the window they got (qwen3.5-9b and
+granite-4.2-8b spread 20-87%, load average 17-18 from outside this run),
+except lfm2.5-2.6b: 0.25 ms -19.4% prefill / -4.2% decode, 0.3 ms -21.8 /
+-5.2%, 4 rounds.
+
+**Shipping**, K = the chunk commit, S = 0.25 ms, C = the probe at chunk
+128 and 1 ms (K's behaviour, another link), 6 rounds, 20:05-20:08:
+
+| file | K prefill ms | S | | C | K decode ms | S | C |
+|---|---|---|---|---|---|---|---|
+| qwen3.5-0.8b | 304.2 | 243.6 | **-19.9%** (6/6) | -1.6% | 678.1 | +0.3% | +0.3% |
+| llama-3.2-1b | 439.9 | 384.4 | **-12.6%** (5/6) | -1.6% | 808.6 | +0.1% | -0.2% |
+| granite-4.0-350m | 171.4 | 159.4 | **-7.0%** (5/6) | +0.2% | 330.1 | -0.2% | -0.6% |
+| lfm2.5-1.2b | 435.5 | 349.0 | **-19.9%** (6/6) | -2.3% | 681.2 | -0.9% | -0.3% |
+
+**Kept, at 0.25 ms**: the middle of the 0.2-0.3 band, 1.7x above the
+decode cliff. On a machine whose futex wake is cheaper (bare-metal Linux)
+the cliff moves down, not up; on one where spinning costs the workers
+nothing the band gives nothing and 0.25 ms is 1 ms. `make check`: the known
+K2 case only.
+
+## G1 measured: prefill -2.5 to -3.4% on Spark, and an nll that needs reading
+
+Probe, same binary, `PN_X_GEGLU=1` against 0, spark-x2.5-1.7b, 6 rounds,
+two windows at 64 columns and 1 ms: prefill **-2.9%** (805.5 -> 785.1 ms
+median, ranges disjoint) and **-2.5%** (5 of 6 rounds);
+decode -0.0 and -0.6%. The price said 2.9%.
+
+Shipping, S = the spin commit, G = this, C = the probe with every switch off
+at S's chunk and spin, 8 rounds, 20:39-20:41 (a first window at 20:16 was
+thrown away: another session's `make check` was running, load 19, spreads
+to 190%; `abba.py` now waits for an idle machine before every reading):
+
+| | S | G | | C (control) |
+|---|---|---|---|---|
+| prefill ms | 595.2 [572.2-640.4] | 574.6 [558.0-668.3] | **-3.4%** (5/8) | -1.1% |
+| decode ms | 1423.8 | 1411.2 | -0.9% | -0.6% |
+
+`logits --all` md5 moves on spark only, both paths, as it must; the other
+five files identical. `tests/kcheck` 0 failures (geglu 2.43e-7 of x*b/2
+against 6e-7; gelu specials 1.02e-7).
+
+**The nll**, `ppl -c 8192 --dump-nll`, S against G, `nllcmp`:
+
+| file, text | ppl S -> G | difference | paired s.e. | t |
+|---|---|---|---|---|
+| spark-x2.5-1.7b, `ppl.txt` (the pinfer brief) | 10.7728 -> 10.8038 | +0.0029 | 0.0012 | **+2.36** |
+| spark-x2.5-1.7b, wikitext-2 test | 16.7858 -> 16.7716 | -0.0008 | 0.0006 | -1.38 |
+| spark-x2.5-4b, `ppl.txt` | 8.1307 -> 8.1439 | +0.0016 | 0.0008 | **+2.10** |
+| spark-x2.5-1.7b, `ppl.txt`, **fp32 path** (`PN_NO_I8=1`) | 10.7956 -> 10.7958 | +0.0000 | 0.0000 | +0.86 |
+
+Two of the three int8 reads are past |t| = 2 on the worse side, one is on
+the better side, and the inverse-variance pool of the three is +0.00046 +-
+0.00045 nats, **t = +1.02**. The fp32 row is the one that isolates the
+change: without the int8 requantisation between layers the same 3e-7 erf
+error moves the mean nll by less than 5e-5 nats. On the int8 path a
+last-bit change in one activation crosses a quantisation step and the
+answer moves by as much as quantisation itself, which is the scatter
+neon-dp's CLIMB.md documents (and which read -1.03 and +0.36 there for this
+same rational). **Kept, with this evidence stated rather than a single t**:
+the rule's |t| < 2 is met by the pool and by the fp32 path, not by two of
+the three int8 reads, and the reader should weigh that.
+
+## S1 measured: the vector SiLU, prefill -2 to -10%
+
+Probe, same binary, `PN_X_SILU=1` against 0 (the SwiGLU and the conv SiLU
+together), prefill ms:
+
+| file | at 64 columns, 1 ms, 6 rounds | at 128, 0.25 ms, GeGLU on, 8 rounds |
+|---|---|---|
+| qwen3.5-0.8b | **-5.2%** (6/6) | **-10.2%** (8/8) |
+| minicpm5-1b | -3.1% (5/6) | -2.5% (5/8) |
+| llama-3.2-1b | -0.1% | -2.2% (5/8) |
+| lfm2.5-1.2b | -0.4% | |
+| granite-4.0-350m | | -1.9% (5/8) |
+
+Decode -1.5 to +1.3%, inside its spread. The second column is larger
+because the first two commits took 30% out of a prefill and the SiLU's
+share of what is left grew. Qwen3.5 gains most: its conv SiLU and gated
+norms are the same function, and `kernels.h` 's 12%-of-prefill for the
+conv is mostly the exponential.
+
+Shipping, G = the GeGLU commit, L = this, C = the probe at G's behaviour,
+6 rounds, 20:52-20:56:
+
+| file | G prefill ms | L | | C (control) | G decode ms | L | C |
+|---|---|---|---|---|---|---|---|
+| qwen3.5-0.8b | 250.2 | 244.3 | -2.4% (4/6) | +1.0% | 673.3 | +0.3% | +0.4% |
+| minicpm5-1b | 261.3 | 259.3 | -0.8% | +5.9% | 589.3 | -0.8% | +0.3% |
+| llama-3.2-1b | 376.8 | 363.0 | -3.7% (4/6) | +1.3% | 804.3 | -0.2% | +0.2% |
+| lfm2.5-1.2b | 359.8 | 363.2 | +1.0% | -4.5% | 673.2 | -0.0% | +0.5% |
+| granite-4.0-350m | 172.6 | 166.2 | -3.7% | -1.6% | 333.1 | **-4.6%** | -1.2% |
+
+This window's controls read -4.5 to +5.9% on prefill, as wide as the
+effect, so it is the same-binary column above that carries S1; the
+shipping window agrees in sign on four files of five.
+
+`logits --all` md5 moves on the five SwiGLU files, both paths, and not on
+spark. `tests/kcheck` 0 failures (swiglu 2.3e-7 relative, silu specials
+6.8e-8, conv+silu with its splits). Paired nll, `ppl.txt`, `-c 8192`:
+
+| file | ppl G -> L | difference | paired s.e. | t |
+|---|---|---|---|---|
+| llama-3.2-1b | 20.2877 -> 20.2836 | -0.0002 | 0.0005 | -0.42 |
+| qwen3.5-0.8b | 12.5185 -> 12.5302 | +0.0009 | 0.0005 | +1.85 |
+
+Both inside |t| < 2. **Kept.** `make check` passes whole, the K2 "capital
+of Paris" case included (76 tokens where it wrote 337): its greedy answer
+moved with the arithmetic, which says nothing about quality either way.
+
+## X1 measured: the vector softmax exp, rejected
+
+Neon-dp's softmax on `pn_exp8`, sum folded in float, built and measured
+four times. Prefill ms against the tree without it:
+
+| window | granite-4.0-350m | llama-3.2-1b | minicpm5-1b | qwen3.5-0.8b |
+|---|---|---|---|---|
+| probe, 64 / 1 ms, 6 rounds | | -1.1% | -2.5% | -0.5% |
+| probe, 128 / 0.25 ms, 8 rounds | **-14.6%** (6/8) | -5.0% | -1.6% | -3.1% |
+| shipping, 8 rounds (relinked control) | -4.0% (-4.1%) | -3.4% (-0.7%) | -2.2% (+6.1%) | +0.7% (+1.1%) |
+| probe again, 8 rounds | -1.8% | +0.8% | | |
+
+Decode flat throughout. The nll was clean (`-c 8192`, `ppl.txt`: llama
+t +0.84, minicpm t -1.66, granite t +0.54), `kcheck` 0 failures (2.3e-7
+relative). But granite's -14.6% did not repeat (-4.0% beside a control that
+read -4.1%, then -1.8%), and llama's sign changed between windows. The
+exponential is a small share of attention here - the scores and the
+weighted sum are the rest - and whatever it is worth is inside what a
+window of eight rounds resolves on this box. **Rejected**; the scalar loop
+with its double sum stays, still agreeing with ref exactly.
+
+## Q1 measured: q4_0's -8 as an integer, rejected on its nll
+
+Built as hypothesised: `q40_act_bias` writes -8*sum(xq) per block per
+column into the scratch's bias table (the XOR-and-SAD block sum
+`q6k_act_bias` uses), the panel adds it after the `VPMADDWD` and drops the
+min FMA and the `pm` load. `tests/kcheck` 0 failures, and a copy of kcheck
+that prints the worst |got - want| / |out|max reads the same 1e-7 level for
+this form and the float-min one on every q4_0 case.
+
+Prefill ms, lfm2.5-1.2b: probe -3.3% (6 rounds, 64 / 1 ms) and -5.8% (8
+rounds, the tree after S1), lfm2.5-350m -3.1%; but the shipping window (8
+rounds, L = the SiLU commit against Q = this) read **-0.6%** on the 1.2B
+and **+6.1%** on the 350M beside a control of +1.7% and -5.9%.
+
+And the nll, `ppl.txt`, `-c 8192`:
+
+| file | ppl L -> Q | difference | t |
+|---|---|---|---|
+| lfm2.5-1.2b | 20.0803 -> 20.0567 | -0.0012 | -2.25 |
+| lfm2.5-350m | 59.9195 -> 60.4668 | **+0.0091** | **+8.74** |
+| lfm2.5-350m, against its own fp32 path (59.7606) | L: +0.0027, Q: **+0.0117** | | L +2.63, Q +11.61 |
+
+The 350M's gap is spread evenly over the text (+0.003 to +0.013 nats in
+every 1024 positions), the same through the probe's independent
+implementation (60.4668 both, and at chunk 64 as at 128), and not a
+tolerance kcheck is loose enough to hide. The two forms differ only in
+where two float roundings fall — d*xd*isum + (-8d)*(xd*qsum) against
+d*xd*(isum - 8*qsum) — and yet the integer form is four times as far from
+the fp32 answer on this file and a little nearer on the 1.2B. Why is not
+settled here. What is settled is enough: no prefill gain in the shipping
+window and t = +8.74. **Rejected.** (neon's H10 moved the same -8 and read
+t from -2.59 to +2.01 on these files' siblings; the A72 kept it on a
+pooled t.)
+
+## Before and after, main `38a1813` against this branch
+
+`bench --no-warm -t 16`, 512-token prompt, 64 decoded, A = main, B = the
+SiLU commit (the last kernel change), A B / B A x4, eight readings each,
+medians, 21:23-21:29, `membw` at 16 threads 72.42 GB/s after the window:
+
+| file | prefill ms A -> B | | tok/s | decode ms A -> B | tok/s |
+|---|---|---|---|---|---|
+| minicpm5-1b | 360.5 -> 277.9 | **-22.9%** (7/8) | 1420 -> **1842** | 585.1 -> 587.2 (+0.4%) | 109.4 -> 109.0 |
+| llama-3.2-1b | 476.6 -> 367.0 | **-23.0%** (8/8) | 1074 -> **1395** | 801.0 -> 801.1 (+0.0%) | 79.9 -> 79.9 |
+| qwen3.5-0.8b | 326.1 -> 234.6 | **-28.1%** (8/8) | 1570 -> **2182** | 676.6 -> 675.7 (-0.1%) | 94.6 -> 94.7 |
+| lfm2.5-1.2b | 469.4 -> 352.0 | **-25.0%** (8/8) | 1091 -> **1455** | 672.8 -> 674.6 (+0.3%) | 95.1 -> 94.9 |
+| spark-x2.5-1.7b | 771.6 -> 570.2 | **-26.1%** (8/8) | 664 -> **898** | 1410.0 -> 1418.2 (+0.6%) | 45.4 -> 45.1 |
+| granite-4.0-350m | 182.8 -> 160.1 | **-12.4%** (8/8) | 2801 -> **3198** | 323.1 -> 322.9 (-0.1%) | 198.1 -> 198.2 |
+
+Prefill is 1.14-1.39x; decode does not move, as none of this was for it
+(the decode matmuls were already 82-95% of `membw`, the sections above).
+Single-reading spreads were 5-27% on prefill and 2-7% on decode.
+
+| | verdict | the number |
+|---|---|---|
+| K1 chunk 128 | **kept** | prefill -6.0 to -6.2% shipping, -4.7 to -9.2% probe on six files |
+| P1 spin 0.25 ms | **kept** | prefill -7 to -20%, decode flat; 0.15 ms is a +22-26% decode cliff |
+| G1 vector GeGLU | **kept** | Spark prefill -2.5 to -3.4%; nll pooled t +1.02, fp32-path t +0.86, two int8 reads past +2 |
+| S1 vector SiLU | **kept** | prefill -2 to -10% (probe), nll t -0.42 / +1.85 |
+| X1 vector softmax exp | rejected | -15% to +1% across windows, not resolvable |
+| Q1 q4_0 -8 as an integer | rejected | no shipping gain; nll t +8.74 on lfm2.5-350m |
+
+**Left open.** Why spinning costs a prefill 13-20% here and only between
+0.25 and 0.4 ms: the scratch test finds 3-10% of a working thread, and the
+rest is most likely WSL2's vCPU scheduling; bare-metal Linux on the same
+CPU would say. Whether a chunk past 128 pays: that is `PN_CHUNK` in
+`core/pinfer.h`, not this file's. Why Q1's integer min is four times as far
+from fp32 on lfm2.5-350m when it only moves two roundings.
+
+## G1's nll, settled on slices — 2026-09-24
+
+The three reads above put two of three past |t| = 2, and a pooled t does
+not settle that. So the method of `backend/neon/CLIMB.md`, "Verifying the
+Pi 4B branch": **24 slices of ~12 KB**, cut at line boundaries, each scored
+as its own `ppl -c 2048 --dump-nll` window (2048 positions): 13 from
+wikitext-2 test at byte offsets 80k to 1040k (not the 0-40 KB the run above
+used), 3 from README.md, 2 from SPEC.md, 4 of C (`core/forward.c`,
+`serve.c`, `chat.c`, `tokenizer.c`) and 2 of Python
+(`tools/pinfer_tools/convert.py`), interleaved. A = `8cc8b00` (the tree
+before G1), B = `6a733d2` (G1), and a **null**: A built with
+`-ffp-contract=off` across the whole engine (the kernels' intrinsics
+untouched), a change with no expected direction. A repeated run of one
+binary on one slice is md5-identical. d = nll(B) - nll(A); positive is B
+worse. Both Spark files, all 24 slices each.
+
+| | d, nats | `nllcmp`-style t (positions) | **slice-level t** (24) | slices past \|t\| = 2 | sd of slice t |
+|---|---|---|---|---|---|
+| spark-x2.5-1.7b, **G1** | -0.00005 | -0.19 | **-0.18** | 1 (1 +) | 1.05 |
+| spark-x2.5-1.7b, null | -0.00003 | -0.12 | -0.13 | 1 (1 -) | 0.99 |
+| spark-x2.5-4b, **G1** | -0.00015 | -0.50 | **-0.45** | 2 (1 +, 1 -) | 1.22 |
+| spark-x2.5-4b, null | -0.00059 | **-2.10** | -1.68 | 2 (2 -) | 1.32 |
+| both, **G1** (48) | -0.00010 | -0.50 | **-0.47** | 3 of 48 | |
+| both, null (48) | -0.00031 | -1.55 | -1.40 | 3 of 48 | |
+
+No file reaches |t| = 2 at the slice level; G1 reads nearer zero than the
+null on both files, and the null itself crosses |t| = 2 at the position
+level on the 4B. The single slice past 2 on the 1.7B is wikitext at 240k
+(+3.01); on the 4B, `core/serve.c` (+2.01) and wikitext at 560k (-2.37).
+The earlier +2.36 and +2.10 were one text (`ppl.txt`, the pinfer brief)
+read as 8192 correlated positions. **G1 stays.**
+
+## The spin, re-measured: back to 1 ms — 2026-09-24
+
+P1 kept 0.25 ms on sixteen threads of one box. The question it left: does
+the decode cliff (0.15 ms: +22-26%) move with the machine, and does 0.25 ms
+have a margin anywhere but here.
+
+**Fewer threads, same binary** (`PN_X_SPIN` read at pool start, 4 rounds,
+decode ms against 1 ms):
+
+| | qwen3.5-0.8b | spark-x2.5-1.7b | llama-3.2-1b |
+|---|---|---|---|
+| `-t 8`: 0.4 / 0.3 / 0.25 / 0.2 / 0.15 ms | -0.0 / +0.9 / +0.2 / +0.4 / +0.1% | -0.1 / -0.2 / -0.2 / +0.0 / -0.4% | -0.2 / +0.1 / -0.1 / +0.1 / -0.1% |
+| `-t 4`: same budgets | +0.2 / +0.4 / -0.4 / +0.1 / +0.0% | +0.2 / +0.1 / -0.0 / -0.1 / +0.1% | |
+
+No cliff at 8 or 4 threads, and **no prefill gain either**: at `-t 8`
+0.25-0.3 ms read +0.1 to +9.8% of prefill ms against 1 ms (llama +3.2 /
++3.8%, qwen +0.4 / +9.8%), at `-t 4` -0.6 to +1.2%. Both P1 effects are
+sixteen-thread effects.
+
+**Bigger files at sixteen threads** (8-token prompt, 4 rounds, decode ms
+against 1 ms, 0.4 / 0.25 / 0.15 ms): granite-4.2-8b -0.0 / +0.1 / +1.0%,
+llama-3.2-3b +0.6 / -1.1 / +1.5%, qwen3.5-9b -6.1 / -6.7 / -3.8% (its 1 ms
+arm spread 18%), and qwen3.5-0.8b +0.7 / +0.0 / **+24.7%**. The cliff is
+steepest on the small file, not the big ones.
+
+**What the waits are.** A pool built with a clock on every worker wait
+(measurement only, not committed): at `PN_X_SPIN=1000`, so nothing parks,
+decode-only waits a token (TG=128 minus TG=64), all workers, by lower edge:
+
+| | threads | total | 64-128 us | 128-256 | 256-512 | 0.5-1 ms | 1-2 ms |
+|---|---|---|---|---|---|---|---|
+| qwen3.5-0.8b | 16 | 3975 | 6.2 | 3.5 | 2.8 | 2.7 | 0.1 |
+| | 8 | 1855 | 0.2 | 0.0 | 0.3 | 0.0 | 0 |
+| | 4 | 795 | 0.4 | 0 | 0 | 0 | 0 |
+| llama-3.2-1b | 16 | 2175 | 29.9 | 4.5 | 4.0 | 2.4 | 0.7 |
+| | 8 | 1015 | 1.6 | 0.9 | 0 | 0 | 0 |
+| spark-x2.5-1.7b | 16 | 4215 | 62.3 | 2.5 | 2.5 | 2.2 | 0.3 |
+| | 8 | 1989 | 1.5 | 0 | 0 | 0 | 0 |
+| lfm2.5-1.2b | 16 | 1725 | 54.6 | 2.3 | 1.1 | 0.6 | 0 |
+| | 8 | 806 | 1.6 | 0.1 | 0 | 0 | 0.1 |
+
+The same pool with each wait of 128 us or more charged to the job the
+worker had just finished: **all but a few percent are `mm_worker`**.
+Decode, 64 tokens, sixteen threads: qwen3.5-0.8b 754 waits (321 ms of
+worker time), spark-x2.5-1.7b 973 (374 ms). A 512-token prefill: lfm2.5-1.2b
+2989 waits, **1642 ms** of worker time at `-t 16` in a 476 ms prefill
+(1111 / 1055 ms at `-t 8`), llama-3.2-1b 3075 / **1758 ms** (282 / 270 ms
+at `-t 8`); `attn_worker` 37-121 ms and `par_worker` under 11 ms. So at
+sixteen threads the workers that finish a matmul early wait 0.1-1 ms for
+the ones still on it, and in a prompt that is about a quarter of the
+pool's time. That is `core/forward.c`'s static row split (equal rows per
+worker), not this file.
+
+**What that says about the budget.** The cliff sits where the budget falls
+into those matmul tails, and a park there costs far more than a futex wake
+on this VM (0.15 ms adds ~2.5 ms a token on qwen3.5-0.8b over a few parks a
+token). The tails scale with matmul time and with how unevenly sixteen
+workers finish, and the park cost with the OS; this file knows none of it
+on another x86, and the one machine measured has 1.7x of margin at 0.25
+ms. The prefill gain is the same tails seen from the other side: parking
+the early finishers at 0.25 ms lets the late ones finish sooner under
+WSL2 (spinners cost a working thread 3-10%, the P1 section), and it is
+gone at eight threads.
+
+**Chosen: (c), back to 1 ms**, the budget measured not to cost decode on
+any file or thread count here or on the Pi 5. The prefill finding is
+logged as WSL2-observed and open, and the lead it points at is `core/`: a
+matmul split whose workers finish together would give the same prompt
+time back at any spin, on every backend.
+
+Main (A) against this tree at 1 ms (R) and at 0.25 ms (H), 6 rounds
+A R H / H R A, 22:09-22:14, `membw` 72.06 GB/s at the end:
+
+| file | A pp ms | R | H | A tg ms | R | H |
+|---|---|---|---|---|---|---|
+| minicpm5-1b | 355.9 | 332.8 (-6.5%) | 261.2 (-26.6%) | 588.2 | -1.5% | +1.2% |
+| llama-3.2-1b | 478.1 | 441.1 (-7.7%) | 391.4 (-18.1%) | 799.4 | -0.2% | +0.4% |
+| qwen3.5-0.8b | 328.8 | 290.9 (-11.5%) | 244.4 (-25.7%) | 679.9 | -2.0% | -1.6% |
+| lfm2.5-1.2b | 467.1 | 421.4 (-9.8%) | 356.6 (-23.7%) | 673.6 | -0.3% | -0.0% |
+| spark-x2.5-1.7b | 774.0 | 697.2 (-9.9%) | 567.0 (-26.8%) | 1405.7 | +0.1% | +0.5% |
+| granite-4.0-350m | 179.7 | 166.6 (-7.3%) | 168.1 (-6.4%) | 326.0 | -2.3% | -2.1% |
+
+So the branch as it stands (R) is prefill -6.5 to -11.5% against main,
+from the chunk, GeGLU and SiLU, with decode flat; the 0.25 ms spin was
+another 10-17 points of that on this box, left on the table on purpose.
+`tests/kcheck` 0 failures; `make check` passes whole.
