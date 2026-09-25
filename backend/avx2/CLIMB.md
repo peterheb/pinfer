@@ -1095,3 +1095,38 @@ settled here. What is settled is enough: no prefill gain in the shipping
 window and t = +8.74. **Rejected.** (neon's H10 moved the same -8 and read
 t from -2.59 to +2.01 on these files' siblings; the A72 kept it on a
 pooled t.)
+
+## Before and after, main `38a1813` against this branch
+
+`bench --no-warm -t 16`, 512-token prompt, 64 decoded, A = main, B = the
+SiLU commit (the last kernel change), A B / B A x4, eight readings each,
+medians, 21:23-21:29, `membw` at 16 threads 72.42 GB/s after the window:
+
+| file | prefill ms A -> B | | tok/s | decode ms A -> B | tok/s |
+|---|---|---|---|---|---|
+| minicpm5-1b | 360.5 -> 277.9 | **-22.9%** (7/8) | 1420 -> **1842** | 585.1 -> 587.2 (+0.4%) | 109.4 -> 109.0 |
+| llama-3.2-1b | 476.6 -> 367.0 | **-23.0%** (8/8) | 1074 -> **1395** | 801.0 -> 801.1 (+0.0%) | 79.9 -> 79.9 |
+| qwen3.5-0.8b | 326.1 -> 234.6 | **-28.1%** (8/8) | 1570 -> **2182** | 676.6 -> 675.7 (-0.1%) | 94.6 -> 94.7 |
+| lfm2.5-1.2b | 469.4 -> 352.0 | **-25.0%** (8/8) | 1091 -> **1455** | 672.8 -> 674.6 (+0.3%) | 95.1 -> 94.9 |
+| spark-x2.5-1.7b | 771.6 -> 570.2 | **-26.1%** (8/8) | 664 -> **898** | 1410.0 -> 1418.2 (+0.6%) | 45.4 -> 45.1 |
+| granite-4.0-350m | 182.8 -> 160.1 | **-12.4%** (8/8) | 2801 -> **3198** | 323.1 -> 322.9 (-0.1%) | 198.1 -> 198.2 |
+
+Prefill is 1.14-1.39x; decode does not move, as none of this was for it
+(the decode matmuls were already 82-95% of `membw`, the sections above).
+Single-reading spreads were 5-27% on prefill and 2-7% on decode.
+
+| | verdict | the number |
+|---|---|---|
+| K1 chunk 128 | **kept** | prefill -6.0 to -6.2% shipping, -4.7 to -9.2% probe on six files |
+| P1 spin 0.25 ms | **kept** | prefill -7 to -20%, decode flat; 0.15 ms is a +22-26% decode cliff |
+| G1 vector GeGLU | **kept** | Spark prefill -2.5 to -3.4%; nll pooled t +1.02, fp32-path t +0.86, two int8 reads past +2 |
+| S1 vector SiLU | **kept** | prefill -2 to -10% (probe), nll t -0.42 / +1.85 |
+| X1 vector softmax exp | rejected | -15% to +1% across windows, not resolvable |
+| Q1 q4_0 -8 as an integer | rejected | no shipping gain; nll t +8.74 on lfm2.5-350m |
+
+**Left open.** Why spinning costs a prefill 13-20% here and only between
+0.25 and 0.4 ms: the scratch test finds 3-10% of a working thread, and the
+rest is most likely WSL2's vCPU scheduling; bare-metal Linux on the same
+CPU would say. Whether a chunk past 128 pays: that is `PN_CHUNK` in
+`core/pinfer.h`, not this file's. Why Q1's integer min is four times as far
+from fp32 on lfm2.5-350m when it only moves two roundings.
