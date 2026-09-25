@@ -8609,3 +8609,98 @@ of them come off the pipes that bound this loop.
 | | |
 |---|---|
 | D1 | **q6_k decode dot: seed each SDOT with its own `MOVI`**, one small asm statement per SDOT (`movi` + `sdot`, early-clobber output; the loads and everything else left to the compiler), so no zero register is copied. Bit-exact: the same int32 sums. Predict the engine's q6_k loop near 64 cycles a super-block on gcc 14 in the probe, and decode **-2 to -3.5% on spark-x2.5-1.7b and qwen3.5-0.8b**, -1 to -2% on llama-3.2-1b, -0.5 to -1.5% on minicpm5-1b, flat on lfm2.5-350m (no q6_k); prefill flat everywhere. On gcc 12.4, nearer the memory edge already, -0.5 to -1.5% on the q6_k-only files. Either way gcc 14 should then decode at least as fast as gcc 12 does today |
+
+### D1 built: what each compiler emits
+
+`pn_sdot_z()`, one `movi` + `sdot` asm statement, in place of the eight
+`vdotq_s32(vdupq_n_s32(0), ...)` of each half of `dot_q6k_i8`. The q6_k
+decode loop inside `mm_worker`, per build:
+
+| build | instructions | vector MOV | MOVI | vector ops less MOVI | L1 probe, cycles a super-block |
+|---|---|---|---|---|---|
+| A, gcc 14.2 | 155 | 24 | 0 | 131 | 72.55 |
+| **F, gcc 14.2 + D1** | **151** | **4** | 16 | **111** | **62.4 (-14.0%)** |
+| G, gcc 12.4 | 155 | 18 | 0 | 125 | 68.95 |
+| GF, gcc 12.4 + D1 | 160 | 4 | 16 | 111 | 62.57 (-9.3%) |
+| M, gcc 13.3 | 155 | 18 | 0 | 125 | 68.91 |
+| MF, gcc 13.3 + D1 | 160 | 4 | 16 | 111 | 62.45 (-9.4%) |
+
+(The probe here lifts each loop out of its binary automatically, pointers
+and masks found from the loop itself; it reproduces the hand-set 72.57 /
+69.03 above to 0.1%. Three rounds, each loop inside 0.2%.) Besides the
+sixteen seeds, gcc 14 drops four of its other copies once the seeds stop
+tying up a zero register. All three compilers land within 0.3% of each
+other.
+
+Output: `logits --all`, `--top 5` and 32 greedy tokens with and without
+the drafter (which is what exercises `dot_q6k_i8`) give the digests above for
+F, GF, MF and M on all five files; `tests/kcheck` 0 failures on each.
+
+The relinks for this pair: **Ar** (280 NOPs) moves gcc 14's `mm_worker` by
++0x3c0, fifteen cache lines, so it leaves the q6_k loop at the same offset
+mod 64 (24) and is **not** an alignment control for it; **As** / **Fs** (284
+NOPs) move it +0x3e0, putting the loop at 56 (A) / 52 (F) mod 64. Both kinds
+are in the windows below.
+
+### D1 on gcc 14.2: two windows, the order rotated between them
+
+Window 2 (20:22-20:56, five files, `A Ar As F Fr Fs Fs Fr F As Ar A`) and
+window 4 (21:18-21:43, the three q6_k-heavy files, `F Fs As A Ar Fr Fr Ar A
+As Fs F`), each three passes, the same discipline as window 1: 288 runs,
+2400 MHz at every sample, `throttled=0x0` at both ends of all eight
+windows, 53.2-68.6 C, `tests/resident` 100.00% at both ends, membw at the
+head of window 2 13.46 / 12.91 / 12.57 / 12.13. Decode ms, medians over both
+windows (twelve runs an arm), then the pooled change (F Fr Fs against A Ar
+As, 36 runs a side) and every per-pass ratio of a D1 build against the
+same-layout A build:
+
+| file | A | Ar | As | F | Fr | Fs | **pooled** | per pass, both windows |
+|---|---|---|---|---|---|---|---|---|
+| spark-x2.5-1.7b | 7436.5 | 7440.9 | 7415.3 | 7320.4 | 7304.9 | 7305.9 | **-1.63%** | 18 of 18 below A, -0.94 to -3.12% |
+| qwen3.5-0.8b | 3686.9 | 3706.9 | 3693.9 | 3646.2 | 3647.1 | 3649.8 | **-1.18%** | 16 of 18 below, +1.09 to -2.88% |
+| llama-3.2-1b | 4499.6 | 4510.6 | 4538.5 | 4454.4 | 4462.9 | 4451.1 | **-1.18%** | 16 of 18 below, +0.53 to -2.68% |
+| minicpm5-1b (window 2) | 3058.6 | 3058.1 | 3057.6 | 3044.2 | 3046.9 | 3030.7 | -0.59% | 4 of 9 below |
+| lfm2.5-350m (window 2, no q6_k) | 1256.3 | 1264.2 | 1268.8 | 1273.3 | 1255.8 | 1260.3 | -0.03% | the control |
+
+Same-code controls, pooled per window: Ar and As against A -0.38 to +1.32%
+on decode medians, per-pass means -0.33 to +1.57%. Prefill, pooled D1
+against not: +0.05, +0.18, -0.22, -0.08, -0.16%: flat, as it must be (T > 1
+never reaches this dot but for one column of `lm_head`).
+
+**D1 holds on gcc 14, at about half the size predicted**: -1.6% on the
+all-q6_k spark, -1.2% on qwen3.5-0.8b and llama-3.2-1b, -0.6% on
+minicpm5-1b, nothing without q6_k, the order of the files' q6_k shares. The
+probe's -14% of issue turns into what gcc 14 was losing to the memory edge
+and no more: F's decode now sits with window 1's gcc 12.4 (spark 7305-7320
+against G's 7308; qwen 3646-3650 against 3601-3641; llama 4451-4463 against
+4405-4430, where gcc 12 keeps about 0.7%). On spark it clears the per-arm
+spread outright (F's twelve runs 7258-7406 against A's 7405-7501); on qwen
+and llama the ranges overlap by single slow runs, and the reading rests on
+the pooled change being the opposite sign to, and larger than, every
+same-code control, with 16 of 18 passes agreeing in each.
+
+### D1 on gcc 12.4 and 13.3: nothing to take
+
+Window 3 (20:57-21:18, the three q6_k-heavy files, `G Gr GF M MF MF M GF Gr
+G`, three passes; 90 runs, 2400 MHz throughout, 0x0 at both ends, 52.1-68.1
+C). Decode:
+
+| file | G | Gr | GF | GF, pooled vs G+Gr [per pass vs G] | M | MF | MF vs M |
+|---|---|---|---|---|---|---|---|
+| spark-x2.5-1.7b | 7298.0 | 7332.9 | 7314.6 | -0.19% [+0.35 / -0.11 / -0.18] | 7275.2 | 7305.9 | +0.42% [+0.36 / +1.27 / -0.48] |
+| qwen3.5-0.8b | 3640.6 | 3637.0 | 3623.8 | -0.41% [-0.02 / -0.38 / -0.48] | 3643.4 | 3650.8 | +0.20% [+0.90 / -0.14 / +0.27] |
+| llama-3.2-1b | 4405.4 | 4411.4 | 4444.0 | **+0.86%** [+0.11 / +0.04 / +1.03] | 4421.0 | 4442.4 | +0.49% [+1.29 / +0.53 / -1.23] |
+
+Prefill: GF against G and Gr -0.33 to +0.51%, MF against M -0.34 to +0.54%. The
+gcc 12 and gcc 13 loops were already under the memory edge (69 cycles
+against about 78 allowed), so 9% more issue buys them nothing, and on
+llama-3.2-1b gcc 12 reads slower with it on all six passes against G and
+Gr, by less than 1%. Which is what the rule about benching every compiler
+is for.
+
+**Kept, gated `__GNUC__ >= 14`** like `PN_PANEL_ASM`, with the reason in
+the comment. The committed source builds, on the board: gcc 14.2
+`d48d0f60` (**the F binary benched above, byte for byte**), gcc 12.4
+`54a39d66` and gcc 13.3 `6875f03b` (**G and M, the binaries main builds
+today**, byte for byte). clang was not measured and keeps the intrinsic.
+No paired nll: nothing here changes arithmetic, and the digests say so.

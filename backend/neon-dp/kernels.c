@@ -828,6 +828,40 @@ static void q6k_act_bias(int32_t *b, const int8_t *xq, uint32_t cols) {
         b[u] = -32 * (int32_t)vaddlvq_s8(vld1q_s8(xq + 16 * u));
 }
 
+/* One SDOT into a fresh zero, for the q6_k decode dot below.
+ *
+ * Spelt vdotq_s32(vdupq_n_s32(0), ...), every seed is CSE'd into one zeroed
+ * register that each SDOT's accumulator is then MOVed from, and on the A76
+ * that MOV takes a slot on one of the two vector pipes where a MOVI #0 does
+ * not. That loop is bound by those two pipes, has sixteen seeds a super-block,
+ * and on gcc 14.2 six more register copies besides: 131 vector ops against
+ * gcc 12.4's 125. Its instructions as each engine binary has them, lifted into
+ * a probe with no memory system, cycles a super-block: gcc 14.2 72.55, and
+ * 62.4 with this; gcc 12.4 68.95 -> 62.57; gcc 13.3 68.91 -> 62.45.
+ *
+ * Only gcc 14 keeps it, because only gcc 14's loop was past the memory edge:
+ * decode on a Pi 5 at two readers moves -1.6% on spark-x2.5-1.7b (all q6_k),
+ * -1.2% on qwen3.5-0.8b and llama-3.2-1b, -0.6% on minicpm5-1b, nothing on a
+ * file with no q6_k, prefill flat. gcc 12.4 and 13.3 already decode at the
+ * edge and it buys them nothing (-0.4 to +0.9%, the plus on llama-3.2-1b
+ * six passes of six), so they keep the intrinsic and the object file they
+ * had; clang was not measured and keeps it too. CLIMB.md, "The asm panel on
+ * the build a new Pi 5 user gets", has the windows.
+ *
+ * The asm is the two instructions and nothing else: the loads, the unpack and
+ * the order stay the compiler's. The sum is the same int32, and the logits
+ * and greedy text hash the same on five files. */
+static inline int32x4_t pn_sdot_z(int8x16_t w, int8x16_t a) {
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 14
+    int32x4_t r;
+    __asm__("movi %0.4s, #0\n\tsdot %0.4s, %1.16b, %2.16b"
+            : "=&w"(r) : "w"(w), "w"(a));
+    return r;
+#else
+    return vdotq_s32(vdupq_n_s32(0), w, a);
+#endif
+}
+
 /* q6_k, fused: unpack each run straight into its SDOT. Decode, one column. */
 static float dot_q6k_i8(const void *row, uint32_t cols, const int32_t *ab,
                         const int8_t *xq, const float *xd) {
@@ -841,14 +875,14 @@ static float dot_q6k_i8(const void *row, uint32_t cols, const int32_t *ab,
             const int8_t *ap = xq + 128 * h;
             int8x16_t V[8];
             { PN_Q6K_LOAD(h); PN_Q6K_RUNS(V, PN_Q6K_RAW); }
-            int32x4_t r0 = vdotq_s32(vdupq_n_s32(0), V[0], vld1q_s8(ap));
-            int32x4_t r1 = vdotq_s32(vdupq_n_s32(0), V[1], vld1q_s8(ap + 16));
-            int32x4_t r2 = vdotq_s32(vdupq_n_s32(0), V[2], vld1q_s8(ap + 32));
-            int32x4_t r3 = vdotq_s32(vdupq_n_s32(0), V[3], vld1q_s8(ap + 48));
-            int32x4_t r4 = vdotq_s32(vdupq_n_s32(0), V[4], vld1q_s8(ap + 64));
-            int32x4_t r5 = vdotq_s32(vdupq_n_s32(0), V[5], vld1q_s8(ap + 80));
-            int32x4_t r6 = vdotq_s32(vdupq_n_s32(0), V[6], vld1q_s8(ap + 96));
-            int32x4_t r7 = vdotq_s32(vdupq_n_s32(0), V[7], vld1q_s8(ap + 112));
+            int32x4_t r0 = pn_sdot_z(V[0], vld1q_s8(ap));
+            int32x4_t r1 = pn_sdot_z(V[1], vld1q_s8(ap + 16));
+            int32x4_t r2 = pn_sdot_z(V[2], vld1q_s8(ap + 32));
+            int32x4_t r3 = pn_sdot_z(V[3], vld1q_s8(ap + 48));
+            int32x4_t r4 = pn_sdot_z(V[4], vld1q_s8(ap + 64));
+            int32x4_t r5 = pn_sdot_z(V[5], vld1q_s8(ap + 80));
+            int32x4_t r6 = pn_sdot_z(V[6], vld1q_s8(ap + 96));
+            int32x4_t r7 = pn_sdot_z(V[7], vld1q_s8(ap + 112));
             int32x4_t t0 = vaddq_s32(pn_fold4(r0, r1, r2, r3),
                                      vld1q_s32(ab + 8 * h));
             int32x4_t t1 = vaddq_s32(pn_fold4(r4, r5, r6, r7),
