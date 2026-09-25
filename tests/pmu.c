@@ -15,8 +15,9 @@
  *     sweep=cols:1024:12288:256    ... at every width in the range
  *     mb=64                        a synthetic decode matrix's size
  *     gmac=1                       a synthetic prefill matrix's MACs per pass
- *     kslice=2048 tsub=32          the same work in another loop order
- *                                  (q4_k and q6_k only for kslice)
+ *     kslice=2048 tsub=32          the same work in another loop order: equal
+ *                                  slices of at most kslice weights, or
+ *                                  groups of tsub columns (kslice: q4_k, q6_k)
  *
  * `set` names an event group of this core (mem, wr on the A72; mem, more, rd
  * on the A76) or lists raw event numbers, `set=0x11,0x03,0x17`. A synthetic
@@ -95,17 +96,22 @@ static void *worker(void *arg) {
             uint32_t r0 = per * (uint32_t)id, r1 = r0 + per;
             if (r1 > m->rows) r1 = m->rows;
             if (r0 >= r1) goto next;
-            /* kslice: the row in slices of kslice weights, each slice over
-             * all of this reader's rows before the next (a q4_k/q6_k row is
-             * whole super-blocks, so a slice of it is a row of that width at
-             * the full row's stride); tsub: the chunk's columns in groups of
-             * tsub, each group over all the rows. Both only reorder the
-             * work, to price a loop order without writing it. */
-            uint32_t ks = g_kslice && g_kslice < m->cols && blk(m->type) == PN_QK_K
-                        ? g_kslice : m->cols;
+            /* kslice: the row in equal slices of at most kslice weights, whole
+             * super-blocks, as backend/neon's PN_KSLICE cuts them, each slice
+             * over all of this reader's rows before the next (a slice of a
+             * q4_k/q6_k row is a row of that width at the full row's stride);
+             * tsub: the chunk's columns in groups of tsub, each group over
+             * all the rows. Both only reorder the work, and each call writes
+             * `out` afresh, to price a loop order without writing it. */
+            uint32_t ks = m->cols;
+            if (g_kslice && g_kslice < m->cols && blk(m->type) == PN_QK_K) {
+                uint32_t nsl = (m->cols + g_kslice - 1) / g_kslice;
+                ks = ((m->cols + nsl - 1) / nsl + PN_QK_K - 1) / PN_QK_K * PN_QK_K;
+            }
             uint32_t ts = g_tsub && g_tsub < g_T ? g_tsub : g_T;
             for (uint32_t k0 = 0; k0 < m->cols; k0 += ks)
                 for (uint32_t t0 = 0; t0 < g_T; t0 += ts) {
+                    uint32_t kc = m->cols - k0 < ks ? m->cols - k0 : ks;
                     pn_act8 a = m->a;
                     a.q += (size_t)t0 * a.q_stride + k0;
                     a.d += (size_t)t0 * a.b_stride + k0 / PN_QK;
@@ -113,7 +119,7 @@ static void *worker(void *arg) {
                     a.T = t0 + ts <= g_T ? ts : g_T - t0;
                     pn_k_gemm_i8(g_out + (size_t)t0 * m->rows, m->rows, r0, r1,
                                  m->w + pn_row_bytes(m->type, k0), m->rb, m->type,
-                                 ks, &a, scratch);
+                                 kc, &a, scratch);
                 }
         next:
             if (g_n > 1) pthread_barrier_wait(&g_bar);

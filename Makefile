@@ -71,6 +71,13 @@ else ifeq ($(BACKEND),neon)
   else
     BFLAGS := -march=armv8-a
   endif
+  # An A53 (Pi 3, Zero 2 W) builds without the sliced prefill path, which
+  # gains nothing there and costs its gcc 14 build 2% of prefill by being
+  # present (backend/neon/kernels.c, PN_KSLICE). Asked of /proc/cpuinfo
+  # because gcc 14 resolves -mtune=native to nothing on this core.
+  ifneq ($(shell grep -m1 -c 'CPU part.*0xd03' /proc/cpuinfo 2>/dev/null),0)
+    BFLAGS += -DPN_NO_KSLICE
+  endif
 else ifeq ($(BACKEND),avx2)
   # The ISA the file asks for and nothing else: AVX2 + FMA for the int8 dot
   # and the fp32 paths, F16C for the KV cache. Pinned rather than -march=native

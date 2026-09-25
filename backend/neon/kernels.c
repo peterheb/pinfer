@@ -46,20 +46,32 @@
 
 #define PN_PR 4   /* weight rows per prefill panel: one per int32 lane */
 
-/* A prefill row wider than this is walked in slices of at most this many
- * weights, each slice over all of a thread's panels before the next. The
- * panel streams the chunk's whole activation block (1.25 x T x cols bytes)
- * past four packed rows (5 x cols bytes) once per four rows, and on the A72
- * past ~4096 the two stop fitting the 32 KB two-way L1 together and past
- * ~6144 the block stops staying in the shared 1 MB L2 between panels: at
- * 8192, T = 64, 30% more cycles per MAC than at 2048, with L1 read refills
- * 6.3 -> 9.2 and DRAM reads 0.14 -> 0.83 per 1024 MACs. Sliced, every width
- * runs at the 2048 rate, and a 512-token prefill on a Pi 4B (gcc 12.2) is
- * 7.3% faster on Llama-3.2-1B, 5.8% on MiniCPM5-2B, 4.7% on LFM2.5-1.2B and
- * 3.6% on Spark-X2.5-1.7B, bit-exact (tests/pmu and backend/neon/CLIMB.md,
- * "the A72's long-row gap under the PMU"). Not measured on an A53. A
- * multiple of PN_QK_K, so a q4_k or q6_k slice is whole super-blocks. */
-#define PN_KSLICE 2048
+/* A prefill row wider than PN_KSLICE_OVER is walked in equal slices of at
+ * most PN_KSLICE weights, each slice over all of a thread's panels before
+ * the next. The panel streams the chunk's whole activation block (1.25 x T
+ * x cols bytes) past four packed rows (5 x cols bytes) once per four rows,
+ * and on the A72 past ~4096 the two stop fitting the 32 KB two-way L1
+ * together and past ~6144 the block stops staying in the shared 1 MB L2
+ * between panels: at 8192, T = 64, 30% more cycles per MAC than at 2048,
+ * with L1 read refills 6.3 -> 9.2 and DRAM reads 0.14 -> 0.83 per 1024 MACs
+ * (tests/pmu; backend/neon/CLIMB.md, "the A72's long-row gap under the
+ * PMU"). Sliced, a 512-token prefill on a Pi 4B (gcc 12.2) is 7-10% faster
+ * on Llama-3.2-1B, 5.0-5.4% on MiniCPM5-2B, 5.5-6.5% on LFM2.5-1.2B and 4.5%
+ * on Spark-X2.5-1.7B, bit-exact ("PN_KSLICE on the A53" there, E and H). A
+ * multiple of PN_QK_K, so a q4_k or q6_k slice is whole super-blocks.
+ *
+ * Only past 4096: rows of 2560-3584, cut in two, fit the L1 whole and pay
+ * the slice's reload of `out` and a second pack loop for nothing (level to
+ * +5% of the panel on the A72). And not on the A53, where the Makefile
+ * defines PN_NO_KSLICE: its panel priced a gain at 4608, but in the engine
+ * MiniCPM5-1B and LFM2.5-350M (4608-wide w_down) gained nothing past the
+ * relinked control, and the sliced path's presence alone cost MiniCPM5-1B
+ * 2.4% of prefill through gcc 14's inlining of the unsliced one, so an A53
+ * build compiles without it (backend/neon/CLIMB.md, "PN_KSLICE on the A53"). */
+#define PN_KSLICE      2048
+#ifndef PN_KSLICE_OVER
+#define PN_KSLICE_OVER 4096
+#endif
 
 /* How many query heads the generic attention path holds accumulators for at
  * once. core/ caps a group at 16 today; the path loops over chunks of this
@@ -1008,11 +1020,15 @@ static void pn_unpack_q4_row(int8_t *dst, const void *row, uint32_t cols) {
     } while (0)
 
 /* out[t][r0 .. r0+3] for every column in the chunk. Four columns per pass so
- * the eight panel loads are amortised; that is 20 live vectors, which fits. */
-static inline void pn_panel_gemm(float *out, uint32_t out_stride, uint32_t r0,
-                                 const int8_t *pq, const float *pd,
-                                 const float *pm, int has_min, int nib,
-                                 uint32_t nb, const pn_act8 *a, int acc) {
+ * the eight panel loads are amortised; that is 20 live vectors, which fits.
+ * With `acc` the sums start from what `out` holds (the sliced path below).
+ * Always inlined: with call sites in two functions, gcc 12 made an
+ * out-of-line clone of the q8_0 instance, and SmolLM2-360M's prefill (all
+ * q8_0) ran 5.8% slower on the A72 (CLIMB.md, "PN_KSLICE on the A53"). */
+static inline __attribute__((always_inline))
+void pn_panel_gemm(float *out, uint32_t out_stride, uint32_t r0,
+                   const int8_t *pq, const float *pd, const float *pm,
+                   int has_min, int nib, uint32_t nb, const pn_act8 *a, int acc) {
     const int32x4_t z = vdupq_n_s32(0);
     const uint32_t T = a->T;
     uint32_t t = 0;
@@ -1079,6 +1095,46 @@ static inline pn_act8 pn_act_slice(const pn_act8 *a, uint32_t k0) {
     return s;
 }
 
+#ifndef PN_NO_KSLICE
+/* The panels of rows r0 .. rp - 1 of a row wider than PN_KSLICE_OVER, in
+ * equal slices of at most PN_KSLICE weights, whole super-blocks each, every
+ * slice over all the panels before the next. `out` is zeroed first and
+ * every slice's panel starts its sums from it: a +0.0f loaded is the +0.0f
+ * the unsliced panel starts from, and a float stored and reloaded is the
+ * same float, so each lane sees the same FMA chain in the same order and
+ * the result is bit-exact. Kept out of line, apart from pn_k_gemm_i8's own
+ * panels, which every row of PN_KSLICE_OVER or fewer takes: with first-slice
+ * and later-slice instances of all three panel types in one function, gcc 12
+ * cloned them out of line and the q8_0 panel ran 5-8% slower on the A72 at
+ * every width (CLIMB.md, "PN_KSLICE on the A53"). */
+static __attribute__((noinline)) void pn_gemm_sliced(
+        float *out, uint32_t out_stride, uint32_t r0, uint32_t rp,
+        const char *wb, size_t row_bytes, uint32_t type, uint32_t cols,
+        const pn_act8 *a, int8_t *pq, float *pd, float *pm) {
+    const uint32_t nsl = (cols + PN_KSLICE - 1) / PN_KSLICE;
+    const uint32_t ks = ((cols + nsl - 1) / nsl + PN_QK_K - 1) / PN_QK_K * PN_QK_K;
+    for (uint32_t t = 0; t < a->T; t++)
+        memset(out + (size_t)t * out_stride + r0, 0, (size_t)(rp - r0) * sizeof(float));
+    for (uint32_t k0 = 0; k0 < cols; k0 += ks) {
+        const uint32_t kc = cols - k0 < ks ? cols - k0 : ks, kb = kc / PN_QK;
+        const pn_act8 as = pn_act_slice(a, k0);
+        for (uint32_t p = r0; p < rp; p += PN_PR) {
+            if (type == PN_Q6_K) {
+                pn_pack_panel_q6k(pq, pd, wb + (size_t)pn_nsuper(k0) * PN_Q6K_BB
+                                              + (size_t)p * row_bytes, row_bytes, kc);
+                pn_panel_q6k(out, out_stride, p, pq, pd, kc, &as, 1);
+                continue;
+            }
+            pn_pack_panel(pq, pd, pm, wb + (size_t)p * row_bytes, row_bytes, type,
+                          cols, k0, kc);
+            if (type == PN_Q8_0)      pn_panel_gemm(out, out_stride, p, pq, pd, pm, 0, 0, kb, &as, 1);
+            else if (type == PN_Q4_0) pn_panel_gemm(out, out_stride, p, pq, pd, pm, 0, 1, kb, &as, 1);
+            else                      pn_panel_gemm(out, out_stride, p, pq, pd, pm, 1, 1, kb, &as, 1);
+        }
+    }
+}
+#endif
+
 void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                   const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
                   const pn_act8 *a, void *scratch) {
@@ -1090,15 +1146,13 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
     float *pd = (float *)(pq + (size_t)PN_PR * cols);
     float *pm = pd + (size_t)nb * PN_PR;
 
-    /* Prefill's slices (PN_KSLICE): equal ones, whole super-blocks each, and
-     * one slice - today's loop exactly - for a row of PN_KSLICE or fewer. A
-     * slice after the first starts each column's sums from `out`, which is
-     * the same FMA chain in the same order, so the result is bit-exact.
-     * Rows r0 .. rp - 1 are the panels'; the rest go one at a time. */
-    const uint32_t nsl = (cols + PN_KSLICE - 1) / PN_KSLICE;
-    const uint32_t ks = nsl == 1 ? cols
-                      : ((cols + nsl - 1) / nsl + PN_QK_K - 1) / PN_QK_K * PN_QK_K;
+    /* Rows r0 .. rp - 1 are the panels'; the rest go one at a time. A row
+     * wider than PN_KSLICE_OVER takes its panels in slices (pn_gemm_sliced),
+     * except in an A53 build. */
     const uint32_t rp = r0 + (r1 - r0) / PN_PR * PN_PR;
+#ifdef PN_NO_KSLICE
+    (void)rp;
+#endif
 
     /* q6_k has a scale per sixteen weights where the q4 panel carries one
      * per thirty-two, so it has a panel of its own: the packed row straight
@@ -1110,15 +1164,16 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                 out[r] = pn_dot_q6k(wb + (size_t)r * row_bytes, cols, a->q, a->d);
             return;
         }
-        uint32_t r = rp;
-        for (uint32_t k0 = 0; k0 < cols; k0 += ks) {
-            uint32_t kc = cols - k0 < ks ? cols - k0 : ks;
-            pn_act8 as = pn_act_slice(a, k0);
-            const char *wk = wb + (size_t)pn_nsuper(k0) * PN_Q6K_BB;
-            for (uint32_t p = r0; p < rp; p += PN_PR) {
-                pn_pack_panel_q6k(pq, pd, wk + (size_t)p * row_bytes, row_bytes, kc);
-                pn_panel_q6k(out, out_stride, p, pq, pd, kc, &as, k0 > 0);
-            }
+        uint32_t r = r0;
+#ifndef PN_NO_KSLICE
+        if (cols > PN_KSLICE_OVER) {
+            pn_gemm_sliced(out, out_stride, r0, rp, wb, row_bytes, type, cols, a, pq, pd, pm);
+            r = rp;
+        }
+#endif
+        for (; r + PN_PR <= r1; r += PN_PR) {
+            pn_pack_panel_q6k(pq, pd, wb + (size_t)r * row_bytes, row_bytes, cols);
+            pn_panel_q6k(out, out_stride, r, pq, pd, cols, a, 0);
         }
         for (; r < r1; r++) {
             pn_unpack_q6k_row(pq, pd, wb + (size_t)r * row_bytes, cols);
@@ -1153,22 +1208,22 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
         }
     }
 
-    uint32_t r = rp;
-    for (uint32_t k0 = 0; k0 < cols; k0 += ks) {
-        uint32_t kc = cols - k0 < ks ? cols - k0 : ks, kb = kc / PN_QK;
-        pn_act8 as = pn_act_slice(a, k0);
-        for (uint32_t p = r0; p < rp; p += PN_PR) {
-            pn_pack_panel(pq, pd, pm, wb + (size_t)p * row_bytes, row_bytes, type,
-                          cols, k0, kc);
-            /* q8_0 is the only type whose panel holds a full int8; the three
-             * four-bit types hand it nibbles and get the five-op MAC, and
-             * q4_0's are already centred, so it has no min. Both flags are
-             * literals here, so each call specialises. */
-            int acc = k0 > 0;
-            if (type == PN_Q8_0)      pn_panel_gemm(out, out_stride, p, pq, pd, pm, 0, 0, kb, &as, acc);
-            else if (type == PN_Q4_0) pn_panel_gemm(out, out_stride, p, pq, pd, pm, 0, 1, kb, &as, acc);
-            else                      pn_panel_gemm(out, out_stride, p, pq, pd, pm, 1, 1, kb, &as, acc);
-        }
+    uint32_t r = r0;
+#ifndef PN_NO_KSLICE
+    if (cols > PN_KSLICE_OVER) {
+        pn_gemm_sliced(out, out_stride, r0, rp, wb, row_bytes, type, cols, a, pq, pd, pm);
+        r = rp;
+    }
+#endif
+    for (; r + PN_PR <= r1; r += PN_PR) {
+        pn_pack_panel(pq, pd, pm, wb + (size_t)r * row_bytes, row_bytes, type, cols, 0, cols);
+        /* q8_0 is the only type whose panel holds a full int8; the three
+         * four-bit types hand it nibbles and get the five-op MAC, and q4_0's
+         * are already centred, so it has no min. The flags are literals
+         * here, so each call specialises. */
+        if (type == PN_Q8_0)      pn_panel_gemm(out, out_stride, r, pq, pd, pm, 0, 0, nb, a, 0);
+        else if (type == PN_Q4_0) pn_panel_gemm(out, out_stride, r, pq, pd, pm, 0, 1, nb, a, 0);
+        else                      pn_panel_gemm(out, out_stride, r, pq, pd, pm, 1, 1, nb, a, 0);
     }
 
     /* whatever is left over after the panels. q4_0 and q4_k read the packed

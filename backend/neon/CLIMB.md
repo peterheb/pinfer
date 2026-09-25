@@ -2698,3 +2698,204 @@ the gap was a wait.
   than at one (263 against 240 per 1024, q4_k), with `L2D_CACHE_RD` per
   core 10.9 against 6.2: the shared L2 serving four cores' L1 fills is the
   next limit on this core, at every width.
+
+# 2026-09-24 — `PN_KSLICE` on the A53 (`pi3`): the check the section above left open
+
+Board: `pi3` (192.168.86.155), Pi 3B+, 4 x Cortex-A53 (MIDR part 0xd03) at
+1.4 GHz, 905 MB, Debian 13, kernel 6.18.39+rpt-rpi-v8, 4 KB pages, **gcc
+14.2**, `performance`, `-c 1024`, `temp_soft_limit=70`; `get_throttled`
+carries the sticky 0x80000 from before this section, so only the live bits
+count. `perf_event_paranoid` 2, nothing changed or installed. Built in
+`~/pmuwork` on the board. The A53's L1D is 32 KB four-way, its L2 512 KB
+shared by the four cores, no L3; its PMU exposes the same common events
+as the A72's (`tests/pmu.h` has no A53 table, so the tool counts cycles and
+instructions there, which is what the pricing needs).
+
+The change under test is `469490d` above: prefill rows over 2048 weights
+walked in equal slices of at most 2048, each over all of a thread's
+panels. What reaches it on this board's files (share of a layer's MACs):
+lfm2.5-230m w_down 2560 (23%, two slices of 1280), smollm2-360m w_down 2560
+(25%, q8_0), lfm2.5-350m and minicpm5-1b w_down 4608 (26% and 24%, three
+of 1536), qwen3.5-0.8b 3584 (18%, two of 1792). smollm2-135m (1536) and
+granite-4.0-350m (2048) take one slice: they are the controls.
+
+## Hypotheses, written before measuring
+
+| | |
+|---|---|
+| A1 | **4608 gains.** A four-row panel of 4608 is 23 KB, beside 23 KB of a pass's activation streams: over the 32 KB L1, as on the A72 at 4096-6144; the chunk's block at T = 64 is 369 KB of a 512 KB L2 four cores share. Predict `tests/pmu kslice=2048` at cols 4608, T = 64, four readers: **-8 to -15% cycles per MAC**, and lfm2.5-350m and minicpm5-1b prefill **-2 to -4%** |
+| A2 | **2560 and 3584 are level to a small gain.** 2560: 12.8 + 12.8 KB fits the L1, so slicing buys nothing and pays a second pass's `out` reload and loop overhead; 3584: 18 + 18 KB is just over. Predict lfm2.5-230m and smollm2-360m within the control, qwen3.5-0.8b -0 to -2% |
+| A3 | **The A53 is in order, so the slice's cost is exposed**: each extra slice reloads four columns' sums from `out` per panel, and the pack's loop starts over. If the pricing shows the 2048-wide point paying more than 2% at `kslice=1024`, the same cost sits in every slice here and A2's files may lose |
+| A4 | Output hashes identical across all four builds on all seven files, as on the A72 |
+
+## The kernel priced, main against `PN_KSLICE` (21:15-21:27)
+
+A first pass used `tests/pmu kslice=2048` on the tree that already had
+`PN_KSLICE`, which prices nothing (the kernel slices the "plain" run
+itself), and the tool's last slice ran at the full slice width where the
+row left less: fixed in `tests/pmu.c` (equal slices, as the kernel cuts
+them; the A72 pricing above used only widths the slice divides, so it
+stands). What replaces it is the direct question: `tests/pmu` linked
+against main's `kernels.c` (**A**) and against `469490d`'s (**B**), a
+synthetic matrix of each type, T = 64, 1 GMAC a pass, the two builds
+alternating A B B A per point. Cycles per 1024 MACs, B against A:
+
+| A53 (`pi3`), 4 readers | 2048 (one slice) | 2560 (2 x 1280) | 3584 (2 x 1792) | 4608 (3 x 1536) | 6144 (3 x 2048) |
+|---|---|---|---|---|---|
+| q4_0 | +0.1% | **+5.5%** | +1.5% | -6.0% | **-24.8%** |
+| q4_k | +0.4% | **+4.8%** | +2.4% | **-15.3%** | **-40.9%** |
+| q6_k | **+3.6%** | **+6.8%** | +4.1% | -3.9% | **-26.3%** |
+| q8_0 | -0.4% | +4.5% | +1.7% | -8.8% | **-24.8%** |
+
+(one reader: the same shape, 2560 +3.8 to +6.6%, 4608 -1.6 to -11.3%,
+6144 -12 to -21%.) A second pass with q6_k's first-slice panel called with
+a literal flag (**B2**) took its one-slice cost from +3.6-4.2% to +1.8-2.3%
+at 1024 and 2048, and left the rest as it was.
+
+| A72 (`pi4b`), 4 readers | 2048 | 2560 | 3072 | 3584 | 4096 | 4608 |
+|---|---|---|---|---|---|---|
+| q4_0 | +6.2% | +2.5% | +2.8% | -3.5% | -9.8% | -5.7% |
+| q4_k | -2.6% | +1.9% | +0.7% | -5.9% | -3.1% | -10.6% |
+| q6_k | +4.0% | +1.6% | -1.1% | -5.2% | -3.6% | -4.4% |
+| **q8_0** | **+6.6%** | **+15.8%** | **+12.8%** | **+9.6%** | **+5.1%** | **+5.1%** |
+
+(one reader: q8_0 **+7.7 to +12.7% at every width**, the rest -5.8 to
++4.8%, 2560 +2.2 to +4.8%.) The A72's single-run spread at four readers is
+3-10% in this table (A's own two runs), so only q8_0's column and the signs
+at 2560 and 4608 are read from it.
+
+What that says, against A1-A4:
+
+- **A1 holds**: 4608 gains on the A53, and 6144 gains more (a width no Pi 3
+  file has today).
+- **A2 is refuted at 2560 and 3584**: two slices of rows that fit the L1
+  whole cost 2-7% on the A53, and on the A72 2560-3072 are level to +5%.
+  The in-order core pays the slice's reload of `out` and the second pack
+  loop, which is A3's cost, where there is nothing to buy.
+- **A regression the engine windows above did not see: q8_0.** `pn_panel_gemm`
+  takes the new start-from-`out` flag as a runtime value; for the q8_0
+  instance (the only one with `nib = 0`) gcc 12 on the A72 then compiles a
+  panel that is 7-16% slower even where there is one slice. No file in
+  those windows had a q8_0 matrix large enough to show it (lfm2.5-1.2b's
+  q8_0 is its embedding); smollm2-135m/360m are all q8_0 and were not in
+  them. On the A53 (gcc 14.2) q8_0 is level at one slice.
+
+**A5 — slice only rows over 4096, with the flag a literal at every call.**
+Every width at or under 4096 then takes main's loop and main's code on
+both cores, and every width that gained on both (4608 and up) keeps its
+slices; no per-core gate is needed, because the break-even is a width on
+both cores (2560-3584 lose or tie on both, 4608 gains on both). The price
+is the A72's 3584 (qwen3.5-0.8b's w_down, -0.8% of its prefill in the
+engine) and 4096 (no file on these boards). Predict with `tests/pmu`: every
+type at 2048, 2560 and 3584 within 1% of A on both cores (q8_0's +7-16% on
+the A72 gone), 4608 and 6144 as B. In the engine on the A53: lfm2.5-350m and
+minicpm5-1b (4608) **-2 to -4%**, the other five files level; hashes
+identical.
+
+## A5 priced, and the codegen under it (21:32-21:51)
+
+Same method, A (main) against each candidate, cycles per 1024 MACs, the
+two builds alternating A X X A per point, four readers (one reader in
+brackets where it differs):
+
+| candidate | A53: 2048-3584 (one slice) | A53: 4608 / 6144 | A72: 2048-3584 (one slice), q8_0 | A72: 6144 / 8192 |
+|---|---|---|---|---|
+| **C**: A5 as written (over 4096; literal flags at all six panel calls) | -4.6 to +2.5% | -3 to -24% / -24 to -42% | **+5.2 to +8.5%** | -6 to -18% / -13 to -20% |
+| **C2**: C with `pn_panel_gemm` forced inline | q4_0 **+3.2 to +6.4%**, q4_k 3584 +5.5% | as C | -1.9 to +2.0% | as C |
+| **D**: C, but the sliced panels in a `noinline` function of their own, the unsliced ones exactly main's code | **-1.9 to +2.1%** (q6_k one reader +2.1 to +3.0%; one A run of 511 makes a -6.7%) | **-6.6 to -13%** (one reader +2.5 to -4.0%) / **-12 to -38%** | **-1.2 to +1.1%** | **-3 to -19%** / **-16 to -29%** |
+
+`nm` says why. Main's `pn_k_gemm_i8` inlines into `mm_worker` with all
+three panel types in it. With first-slice and later-slice instances of
+each in one function (B, C), gcc 12 on the A72 moves `pn_k_gemm_i8` out of
+line and clones some panels out of line as well (`pn_panel_gemm.constprop`),
+and the q8_0 panel it gets is 5-16% slower. Forcing the panels inline (C2)
+fixes that on gcc 12 and costs q4_0 3-6% on the A53's gcc 14. D keeps the
+unsliced path's source exactly main's and puts every later-slice panel in
+`pn_gemm_sliced`, which zeroes the panel rows of `out` first and starts
+every slice from `out` (a +0.0f loaded is the +0.0f the unsliced panel
+starts from, so still bit-exact). D is the only candidate level at every
+unsliced width on both cores; the A72's four-reader points at 2048-3584
+read -6 to +9% in both directions on single runs here, where A's own two
+runs differ by up to 10%, so the engine is the judge of those.
+
+`tests/kcheck` 0 failures with D on both boards (the A72 with
+llama-3.2-1b, lfm2.5-1.2b, smollm2-360m and minicpm5-2b on the command
+line; the A53 with minicpm5-1b, lfm2.5-350m, smollm2-360m and
+qwen3.5-0.8b).
+
+## The engine: D, E, F, G, H on both boards (21:44 on the 24th to 01:47 on the 25th)
+
+Four-build palindromic windows as above (A = main `38a1813`, Ar = A relinked,
+X = the candidate, Xr = X relinked), 512-token prompt, `PN_BENCH_TG=16`, the
+Pi 3 at `-c 1024`; every window 0x0 (A72) or the sticky 0x80000 with no
+live bit (A53) at both ends, 1800 / 1400 MHz at every sample, 50-66 C.
+Prefill, X's and Xr's runs pooled against A's and Ar's (the relinked
+control, Ar against A, in brackets):
+
+| file (widest) | D | E = D + panel always inlined | H = E, and no sliced path in an A53 build |
+|---|---|---|---|
+| A72 llama-3.2-1b (8192) | -7.11% (-1.35) | -7.10% (-0.08) | -10.41% (-0.68)* |
+| A72 minicpm5-2b (6144) | -6.99% (-1.09) | -5.00% (+1.57) | **-5.44%** (+3.02) |
+| A72 lfm2.5-1.2b (8192) | -1.86% (+0.10) | -6.51% (-1.58) | -5.45% (+0.95)* |
+| A72 spark-x2.5-1.7b (6656) | -4.79% (+0.44) | -4.52% (-0.50) | |
+| A72 **smollm2-360m** (2560, all q8_0) | **+5.79%** (+0.23) | -0.50% (-0.24) | **-0.31%** (-0.18) |
+| A72 qwen3.5-0.8b (3584) | -0.42% (-1.22) | -1.93% (-0.61) | |
+| A53 minicpm5-1b (4608) | +0.63% (-0.18) | **+1.92%** (-0.34) | **-0.08%** (-0.25) |
+| A53 lfm2.5-350m (4608) | -1.53% (+0.30) | +0.71% (-0.11) | +0.09% (+0.38) |
+| A53 qwen3.5-0.8b (3584) | +1.12% (-0.48), one pass | +0.57% (-0.41) | +0.01% (-0.04) |
+| A53 smollm2-360m (2560) | | +0.29% (-0.33) | |
+| A53 lfm2.5-230m (2560) | | -1.44% (+0.44) | |
+
+(* G, which is E with the A53 gated off at run time by MIDR; on the A72 it
+runs E's code, and H on the A72 is byte-identical to it but for that
+check.) Decode, the control, inside its two bands in every window.
+
+What they say:
+
+- **D's q8_0 regression is real in the engine**: SmolLM2-360M, whose rows
+  are never sliced, +5.8% on the A72, from gcc 12 cloning the q8_0 panel
+  out of line. E forces the panel inline and it is gone (-0.3 to -0.5%).
+- **On the A53, slicing buys nothing in the engine.** The panel pricing
+  said 4608 gains 7-13% at four readers; MiniCPM5-1B and LFM2.5-350M, whose
+  w_down is 4608 wide, read +0.6% and -1.5% under D and +1.9% and +0.7%
+  under E. The pricing's synthetic matrix (~3400 rows a pass) is not the
+  engine's w_down (1536 rows, 384 a core), and on this core it was the
+  pricing that was wrong. **A1 is refuted in the engine.**
+- **And the sliced path costs the A53 by being there.** F (E built with
+  `-DPN_KSLICE_OVER=1000000`, so no row is ever sliced; md5 checked distinct
+  from E), minicpm5-1b, three passes: F against A **+2.43%** [+2.67 / +2.25 /
+  +2.08], E +1.76%, and A relinked against F -2.50%. The unsliced code
+  compiled beside the sliced one is 2.4% slower on gcc 14 for the A53, so a
+  run-time gate (G) would have kept the loss. The coordinator's suggested
+  gate reused `pn_cpu_is_a53`; the measurement says the gate has to be at
+  build time instead.
+- **H**: the Makefile adds `-DPN_NO_KSLICE` to an A53 build (it asks
+  `/proc/cpuinfo` for part 0xd03, because gcc 14 resolves `-mtune=native` to
+  nothing on this core), and `pn_gemm_sliced` and its two call sites
+  compile out. The A53 is then level on all three files it was measured on
+  (-0.08%, +0.09%, +0.01%, every per-pass ratio within 0.9%), and the A72
+  keeps E: MiniCPM5-2B -5.4%, SmolLM2-360M level.
+
+Output identity: `logits --all` over 70 ids and 48 greedy tokens with the
+top 5 are md5-identical across every build of every candidate on every file
+it ran: seven A53 files (granite-4.0-350m, lfm2.5-230m, lfm2.5-350m,
+minicpm5-1b, qwen3.5-0.8b, smollm2-135m, smollm2-360m) and six A72 files.
+`tests/kcheck` 0 failures with each candidate on both boards. **The
+committed source builds byte-identical to the measured H binaries on both
+boards** (A72 `65e6a9e9`, A53 `155f0d4c`, gcc 12.2 and 14.2).
+
+## Verdicts
+
+| | A72 (Pi 4B, gcc 12.2) | A53 (Pi 3B+, gcc 14.2) |
+|---|---|---|
+| rows over 4096 | sliced: prefill -5 to -10% on the four wide files | not sliced (`PN_NO_KSLICE`): level |
+| rows of 2560-4096 | not sliced (A5: two slices cost the panel 2-7%) | not sliced |
+| q8_0, never sliced | level once the panel is always inlined | level |
+| output | bit-identical on six files | bit-identical on seven |
+
+`PN_KSLICE` changes from `469490d` to here: slices only past 4096 (was
+2048), `pn_gemm_sliced` out of line with the unsliced path's source as
+main's, `pn_panel_gemm` always inlined, and none of it in an A53 build.
+The Llama-3.2-1B, MiniCPM5-2B, LFM2.5-1.2B and Spark numbers in `469490d`'s
+comment were taken with its 2048 line; every one of those files is over
+4096, and E/H re-measured them at -4.5 to -10.4%.
