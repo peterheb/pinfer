@@ -2432,3 +2432,269 @@ The B/F fit README quotes (Pi 400 B = 3.32 GB/s, F = 3.5 ms; Pi 3 2.10,
 10.7) is the 2026-09-18 one at four readers and was not redone: a plain
 least-squares line through these seven Pi 400 rows comes out with F < 0,
 because they mix three formats and the readers changed.
+
+# 2026-09-24 — the A72's long-row gap under the PMU (Pi 4B, `pi4b`)
+
+Board: **`pi4b`** (192.168.86.208), Pi 4B, 4 x Cortex-A72 r0p3 (MIDR part
+0xd08) at 1.8 GHz, Debian 12, kernel 6.12.109+rpt-rpi-v8, **4 KB pages**,
+**gcc 12.2**, `performance`. Tree: main `38a1813` plus `tests/pmu` (new) and
+`tests/pmu.h`, built in `~/pmuwork`. `kernel.perf_event_paranoid` is 2 (the
+OS default), which allows counting one's own threads in user space; nothing
+was changed or installed. The A72's PMU has six counters beside the cycle
+counter, no stall events and no prefetch event, and no L3 behind its 1 MB
+16-way L2, so `L2D_CACHE_REFILL_RD` (0x52) is a read from DRAM.
+
+The question: the prefill panel runs 20-25% slower per MAC on 6144-8192-wide
+rows than on 2048-wide ones (the timing build in "Where a prefill goes now":
+w_down 2.5-2.9 MAC/cycle a core against 3.6-4.0 for gate and up), on one
+core as well as four. Ruled out so far: the panel's L1 footprint by a
+k-slice (a10), the activation stride (the pad took 1.5-2.9%), the pack.
+
+What the panel does per four rows (`pn_panel_gemm`, `pn_panel_q6k`): it
+packs them into `5 x cols` bytes (four int8 rows plus their fp32 scales,
+and mins or the q6_k per-16 scales), then for each four columns streams that
+panel once and, beside it, the four columns' int8 activations and their
+d and sum: another `5 x cols` bytes, 16 x cols MACs. The L1D is 32 KB,
+two-way, LRU, 256 sets of 64 B, physically indexed.
+
+## Hypotheses, written before measuring
+
+| | |
+|---|---|
+| L1 | **The panel stops fitting in L1 beside the activation streams, and the gap is its refills.** At cols 2048 the panel is 10 KB and a pass's activations 10 KB: 0.6 lines of each per set, which two ways hold. At 4096 it is 1.25 + 1.25 lines a set, so every pass evicts panel lines, and from ~6144 every panel line comes back from L2 every pass. Predict `L1D_CACHE_REFILL_RD` (0x42) per 1024 MACs **about 5 at short rows (the activations) rising to about 10 (activations + panel)** between cols 3072 and 6144, the cycle count per MAC bending at the same widths, `L2D_CACHE_REFILL_RD` flat. If so, a10's null result was its codegen: the k-slice cost the short rows 10-12%, and a 10% gain on the long ones would read as level |
+| L2 | **Four cores overflow the shared L2.** The activation block at T = 64 is 1.25 x 64 x cols: 655 KB at 8192, beside four panels streaming through a 1 MB L2. Predict 0x52 per 1024 MACs flat with cols at one reader and rising past ~6144 at four. This cannot be the one-core half of the gap |
+| L3 | **The L1 DTLB.** At a stride of cols + 64 the four columns of a pass are on four different 4 KB pages from cols 4096 up, and the panel another 5 x cols / 4096 pages; the A72's L1 DTLB has 32 entries. Predict `L1D_TLB_REFILL_RD` (0x4C) per 1024 MACs rising past cols 4096, but each refill from the 1024-entry main TLB is a few cycles, so under 2% of the time |
+| L4 | **None of those, if the counts do not move where the time does.** Then the cost is on the hit path, which these counters cannot see |
+
+Method: `tests/pmu` with a synthetic q4_k and q6_k matrix (the file's bytes
+at each width; the same MACs at every point, 1 GMAC a pass), T = 64 as the
+engine's chunk, cols 1024 to 12288, at one reader and at four, each point
+under both of the A72's event sets; then the real matrices of
+`llama-3.2-1b.pnf` and `minicpm5-2b.pnf` by shape.
+
+## The sweep, first pass (19:10-19:13, 38.9 -> 47.7 C, 0x0, 1800 MHz)
+
+`tests/pmu` over a synthetic matrix from `llama-3.2-1b.pnf`'s bytes, T = 64,
+1 GMAC a pass at one reader (4 at four), five passes a point after a warm
+one. Per 1024 MACs, the reader's own counts (four readers: summed):
+
+| q4_k, one reader | cycles | `L1D_CACHE_REFILL_RD` | `L2D_CACHE_RD` (L1 fills, prefetch included) | `L2D_CACHE_REFILL_RD` (DRAM) | `L1D_TLB_REFILL_RD` |
+|---|---|---|---|---|---|
+| cols 1024 | 235 | 4.53 | 5.98 | 0.142 | 0.045 |
+| 2048 | 240 | 6.28 | 6.25 | 0.143 | 0.054 |
+| 4096 | 245 | 7.66 | 8.86 | 0.141 | 0.064 |
+| 6144 | 267 | 8.55 | 12.29 | 0.248 | 0.053 |
+| 8192 | 321 | 9.23 | 15.82 | 0.832 | 0.055 |
+| 10240 | 358 | 9.27 | 20.37 | 1.786 | 0.050 |
+| 12288 | 399 | 9.32 | 20.73 | 3.500 | 0.054 |
+
+(`L2D_CACHE_RD` is from the second event set, a second run of the same
+points; cycles agree with the first to 1-5%.) q6_k, one reader: cycles 260
+at 2048, 268 at 4096, 277 at 6144, **314 at 8192**, 375 at 12288; DRAM
+refills 0.206 flat to 5120, 0.49 at 8192, 1.98 at 12288; L1 read refills
+4.8 -> 7.8 by 6144 and flat after. q4_k at four readers: cycles 263 (2048),
+266 (4096), 314 (6144), **349 (8192)**, 390 (12288); DRAM refills 0.142 to
+5120, 0.585 at 8192, 1.15 at 12288; `L2D_CACHE_RD` per core 10.9 at 2048
+against 16.2 at 8192.
+
+Instructions per MAC are flat to 0.2% across every width (277-281 per
+1024), so the kernel does the same work at every width and every cycle of
+the gap is waiting. TLB refills are flat (L3 refuted). Three counts move,
+at two different places:
+
+- **L1 demand refills rise from 6.3 to ~9.2 between 2048 and 6144 and stop
+  rising there**: the panel falling out of L1 beside the activations, the
+  first half of L1, at the widths it predicted. But cycles rise only 11%
+  over that range, and keep rising past it where these refills are flat.
+- **L1 fills from L2 including the prefetcher's** keep rising, 8.9 at 4096 to
+  15.8 at 8192 and 20.7 at 12288, twice the demand refills: past 4096 the
+  L1 prefetcher is fetching about as many lines as demand does.
+- **DRAM reads**: flat at the weights' own 0.14 per 1024 MACs to 5632, then
+  0.25 (6144), 0.83 (8192), 1.8 (10240), 3.5 (12288), at **one reader**,
+  where L2 predicted nothing. The chunk's activations, 1.25 x 64 x cols, are
+  491 KB at 6144 and 655 KB at 8192: they fall out of a 1 MB L2 well before
+  they fill it, which is what a physically indexed L2 does with 4 KB pages
+  (16 page colours of 64 KB a way, so a buffer's pages land on the sets
+  unevenly) or a non-LRU replacement.
+
+## More hypotheses, before the loop-order runs
+
+| | |
+|---|---|
+| L5 | **Slice-major order removes both.** Walk the row in slices of 2048 weights, each slice over all of a reader's panels (pack four rows' slice, run all T columns, carry each column's four sums in `out` to the next slice), and a 8192-wide matmul is four 2048-wide ones: the panel slice is 10 KB in L1 beside 10 KB of activations, and the activations a slice needs are 160 KB of L2. Priced with `tests/pmu kslice=2048`, which makes exactly those calls with no kernel change. Predict q4_k at cols 8192: **321 -> ~245 cycles per 1024 MACs at one reader, 349 -> ~265 at four**; L1 refills ~6.3, DRAM reads ~0.15; q6_k 314 -> ~265. Carrying the sums in `out` is bit-exact: the FMA chain into each lane is the same sequence, and a float stored and reloaded is the same float (a10's argument) |
+| L6 | **Fewer columns per sweep fixes only the DRAM half.** `tsub=32` (the chunk's 64 columns in two halves, each over all the panels, each panel packed twice) halves the activation block: DRAM reads at 8192 back to ~0.2, L1 refills unchanged, cycles 321 -> ~290 at one reader, and it pays a second pack |
+| L7 | **Slices of 1024** do no better than 2048 at 8192 and pay more `out` traffic and packs' loop overhead |
+
+## The loop orders priced (19:20-19:23, 39.4 -> 48.2 C, 0x0, 1800 MHz)
+
+Same tool and matrices, each option a separate run under each event set;
+cycles are the mean of the two runs, against the same width's plain order:
+
+| cycles per 1024 MACs | q4_k, 1 reader | q4_k, 4 readers | q6_k, 1 reader | q6_k, 4 readers |
+|---|---|---|---|---|
+| cols 2048, plain | 246 | 265 | 260 | 273 |
+| 2048, `kslice=2048` (the same calls: the run-to-run spread) | -2.3% | +3.1% | -0.2% | +3.0% |
+| 4096, plain / `kslice=2048` | 248 / **-2.1%** | 282 / **-7.8%** | 272 / -1.2% | 297 / **-6.2%** |
+| 6144, plain / `kslice=2048` | 275 / **-12.7%** | 327 / **-17.9%** | 287 / **-7.8%** | 335 / **-15.1%** |
+| 8192, plain / `kslice=2048` | 325 / **-25.9%** | 353 / **-24.4%** | 323 / **-17.7%** | 379 / **-22.7%** |
+| 12288, plain / `kslice=2048` | 392 / **-38.3%** | 390 / **-33.5%** | 397 / **-32.1%** | 424 / **-34.8%** |
+| 8192, `kslice=1024` | -24.5% | -25.5% | -16.9% | -26.0% |
+| 8192, `tsub=32` | -14.4% | -4.0% | -7.1% | -3.2% |
+
+With slices of 2048 every width runs at the 2048-wide rate, 240-268
+cycles per 1024 MACs, and the counts go with it: at 8192, four readers, L1
+read refills 9.5 -> 6.5, L1 fills from L2 16.6 -> 10.7, DRAM reads 0.54 ->
+0.23 (q4_k). **L5 holds**, at the size it predicted, at one reader and at
+four. **L6 holds as the partial fix it predicted**: halving the columns
+takes the DRAM reads down at one reader (-14% at 8192) and does almost
+nothing at four (-3 to -4%), where the cost is the L1 fills. **L7 holds**:
+1024 is no better than 2048.
+
+So the long-row gap is two capacity effects the panel order creates, one
+per level, and both are the order's, not the kernel's: per four rows the
+panel streams the chunk's whole activation block, 1.25 x T x cols bytes,
+past a panel of 5 x cols bytes. Past ~4096 the panel and a pass's
+activation streams do not fit the two-way 32 KB L1 together (L1 refills
++50%, and the L1 prefetcher fetches as many lines again), and past ~6144
+the block does not stay in the 1 MB L2 between one panel and the next
+(DRAM reads 1.5-25x the weights' own). Four cores share that L2, so at
+four readers the L1 traffic, all of it served by the one L2, is the larger
+half. None of it is the stride, the pack or the TLB; a10's k-slice ran the
+slices inside each panel, which fixes neither: the whole block is still
+walked once per four rows.
+
+**L8 — slice-major prefill in `pn_k_gemm_i8`.** For T > 1 and cols over
+2048, walk the row in equal slices of at most 2048 weights (a multiple of
+256, so a q4_k/q6_k slice is whole super-blocks), each slice over all of the
+reader's panels: pack the four rows' slice, run every column against it, and
+start each column's four sums from `out` after the first slice. Bit-exact:
+the FMA chain into every lane is the same sequence, and a float stored and
+reloaded is the same float; rows of 2048 or fewer take exactly today's path.
+Predict from the pricing above and the timing build's shares ("Where a
+prefill goes now"): Llama-3.2-1B prefill **-6 to -8%** (w_down, 8192, q6_k,
+34% of it), LFM2.5-1.2B (w_down 8192, q4_0) -4 to -8%, MiniCPM5-2B (6144,
+28%) **-4 to -5%**, Spark-X2.5-1.7B (6656) -3 to -5%, Qwen3.5-0.8B (3584,
+15%) about -1%, decode and every 2048-wide file flat. Hashes identical.
+
+## L8 measured: prefill -3.6 to -7.3% on the wide files, bit-exact
+
+`tests/kcheck` 0 failures on the board with llama-3.2-1b, minicpm5-2b,
+lfm2.5-1.2b and qwen3.5-0.8b on the command line (its synthetic cases run
+widths 4096, 6144 and 8192 at T up to 64 for every type).
+
+Four builds on the board, gcc 12.2: **A** = main `38a1813` (md5 `3a7a50ba`),
+**Ar** = A relinked (an unused, `used` 280-NOP function appended to
+`core/cli.c`: `mm_worker` 0x10e90 -> 0x11300), **B** = A + L8 (`6ea00e41`),
+**Br** = B relinked. `logits --all` over 70 ids (a 64-column chunk and a
+tail) and 48 greedy tokens with the top 5 under each, md5: **identical across
+all four builds on all six files** (llama-3.2-1b `51d558fc`, minicpm5-2b
+`470cdb8e`, lfm2.5-1.2b `f3e3ce20`, spark-x2.5-1.7b `348a6955`,
+qwen3.5-0.8b `73fabcbf`, granite-4.0-350m `bf20f9c0`), so no nll check
+applies.
+
+`pal.sh` under `nohup`, one window a file: `performance`, the file read
+once, `get_throttled` and temperature at both ends, the ARM clock every
+0.5 s (1800 MHz lowest in every window), one discarded run, then
+palindromic passes A Ar B Br Br B Ar A of `pinfer bench --no-warm --draft
+0`, 512-token prompt, `PN_BENCH_TG=16`, each pass started below 55 C.
+19:36-20:33, 0x0 at both ends of every window, 48.7-58.9 C. The
+page cache was not dropped (no sysctl was touched); `tests/resident` after
+the read said 55-87% of minicpm5-2b, spark and llama were resident, and the
+discarded run brings the rest in. (The one run a rebuild on the board
+overlapped, 19:47:50-19:48:20, was lfm2.5-1.2b's discarded one.) Medians of
+the arm's runs, ms; brackets are the per-pass ratios; pooled is B and Br's
+runs against A and Ar's:
+
+| prefill, 512 tokens | A | Ar vs A (control) | B vs A | Br vs Ar | **pooled** |
+|---|---|---|---|---|---|
+| llama-3.2-1b (w_down 8192, q6_k) | 21553 | -0.26% [+0.15 / -0.75 / +0.55] | -7.96% [-10.12 / -7.45 / -5.48] | -6.88% [-10.32 / -3.94 / -6.65] | **-7.26%** |
+| minicpm5-2b (6144) | 44425 | -0.17% [+1.49 / -1.40] | -5.96% [-3.25 / -7.36] | -4.76% [-4.76 / -4.45] | **-5.80%** |
+| lfm2.5-1.2b (8192, q4_0) | 19356 | +0.98% [+2.44 / +1.58 / -1.06] | -4.24% [-2.21 / -4.45 / -5.37] | -5.13% [-4.43 / -6.45 / -3.46] | **-4.69%** |
+| spark-x2.5-1.7b (6656, q6_k) | 32574 | -0.40% [+0.68 / +0.58] | -3.41% [-4.99 / +0.40] | -3.41% [-4.30 / -3.44] | **-3.62%** |
+| qwen3.5-0.8b (3584) | 12760 | +0.30% [+0.50 / +1.75 / -0.08] | -0.64% [-0.24 / +1.40 / -1.21] | -1.01% [-1.75 / +0.78 / -1.08] | -0.81% |
+| granite-4.0-350m (2048: one slice) | 6615 | -0.03% | -0.23% | +0.31% | -0.08% |
+
+| decode, 16 tokens (control) | A | Ar vs A | B vs A | Br vs Ar | pooled |
+|---|---|---|---|---|---|
+| llama-3.2-1b | 3667 | -2.85% | -4.01% | +2.95% | -1.16% |
+| minicpm5-2b | 6236 | +0.17% | +1.97% | +0.62% | +1.12% |
+| lfm2.5-1.2b | 3114 | -1.97% | -2.57% | -0.34% | -1.50% |
+| **spark-x2.5-1.7b** | 5864 | -1.83% | **+6.52%** | **+7.01%** | **+6.86%** |
+| qwen3.5-0.8b | 2924 | +0.11% | -0.27% | +0.52% | +0.47% |
+| granite-4.0-350m | 1264 | +11.42% | +3.19% | -5.44% | -1.79% |
+
+Prefill lands where L8 put it: -7.3% on Llama-3.2-1B (predicted -6 to -8),
+-5.8% on MiniCPM5-2B (-4 to -5), -4.7% on LFM2.5-1.2B (-4 to -8), -3.6% on
+Spark-X2.5-1.7B (-3 to -5), -0.8% on Qwen3.5-0.8B (about -1), level on the
+2048-wide Granite; the relinked control reads -0.4 to +1.0%, and every pass
+of the four wide files is negative on both layouts but two (+0.40 on
+spark's second B pass, level against its own A).
+
+Decode, which L8 does not touch, is inside its known two bands on five
+files and **not on Spark**: B and Br ran 7 of 8 decode runs in the upper
+band (6120-6265 ms) and A and Ar 6 of 8 in the lower (5743-5915). Both
+builds with L8 are also the only ones in which `pn_k_gemm_i8` is not
+inlined into `mm_worker` by the LTO link (`nm`: an 11.5 KB function in B and
+Br, absent in A and Ar), which moves Spark's q6_k decode dot. Qwen3.5-0.8B,
+all q6_k too, is level.
+
+**L9 — Spark's decode reading is the two bands, not the change.** At 64
+decode tokens after a 64-token prompt (`PN_BENCH_PP=64 PN_BENCH_TG=64`),
+three palindromic passes: spark-x2.5-1.7b B against A within the relinked
+control's spread, and qwen3.5-0.8b and llama-3.2-1b the same. If spark reads
++3% or worse on both layouts, the de-inlining costs its q6_k decode and the
+change needs `pn_k_gemm_i8`'s prefill half moved out of line instead.
+
+## L9 holds: decode level at 64 tokens (20:34-21:00, 49.6 -> 56.4 C, 0x0, 1800 MHz)
+
+Same four builds and protocol, `PN_BENCH_PP=64 PN_BENCH_TG=64`, three passes:
+
+| | decode A (ms) | Ar vs A | B vs A | Br vs Ar | pooled | prefill (64 tokens), pooled |
+|---|---|---|---|---|---|---|
+| spark-x2.5-1.7b | 23931 | -0.83% [-3.28 / +3.11 / +0.59] | -0.64% [-0.93 / +0.76 / -2.00] | +1.52% [+0.92 / -0.69 / +1.31] | +1.09% | **-4.38%** |
+| qwen3.5-0.8b | 11684 | -0.21% | -1.31% | +0.26% | -0.03% | -0.65% |
+| llama-3.2-1b | 14470 | -3.09% | +0.10% | +2.68% | +0.25% | **-6.46%** |
+
+Spark's decode with L8 is inside the relinked control's own +-3% at 64
+tokens, so its +6.9% at 16 was the two bands; the de-inlined
+`pn_k_gemm_i8` costs decode nothing measurable. The 64-token prompt, one
+chunk, gains as the 512-token one did.
+
+## Verdicts
+
+| question | answer | what changes |
+|---|---|---|
+| L1, the panel beside the activations in L1 | right at its widths (read refills 6.3 -> 9.2 per 1024 MACs, 2048 -> 6144, flat after) but only part of the gap | - |
+| L2, the activation block in L2 | right, and at **one** reader as well as four: DRAM reads 0.14 -> 0.83 (8192) -> 3.5 (12288) per 1024 MACs | - |
+| L3, the DTLB | refuted: flat | - |
+| L5-L7, the loop orders priced | slices of 2048 put every width on the 2048 rate (-18 to -26% at 8192); column halves only fix the DRAM half; 1024 no better | - |
+| L8, slice-major prefill | prefill -7.3% (Llama-3.2-1B), -5.8% (MiniCPM5-2B), -4.7% (LFM2.5-1.2B), -3.6% (Spark-X2.5-1.7B), -0.8% (Qwen3.5-0.8B), level at 2048; bit-exact on six files | **kept**: `PN_KSLICE` in `pn_k_gemm_i8` |
+| L9, decode | level | - |
+
+The long-row gap was the panel's loop order meeting two capacities: each
+four rows' panel walks the chunk's whole activation block, so past ~4096
+weights a row the panel and its activation streams outgrow the A72's
+two-way 32 KB L1 (and its prefetcher fetches as many lines again from the
+shared L2, which four cores then queue on), and past ~6144 the block
+itself stops surviving in the 1 MB L2 from one panel to the next. It was
+invisible to a10 because a10 sliced inside each panel. Instructions per
+MAC are the same at every width to 0.2%, which is what says every cycle of
+the gap was a wait.
+
+## Left open
+
+- **The A53 runs this code and was not measured.** `backend/neon` is also
+  the Pi 3 and Zero 2 W's backend, and L8 applies wherever a row is over
+  2048 weights (lfm2.5-350m's and minicpm5-1b's 4608-wide w_down there).
+  By the same capacities (a 32 KB four-way L1, a 512 KB L2 shared by four
+  cores) it should gain there, possibly more; the in-order core's price for
+  the per-slice reload of `out` is unknown. `tests/pmu syn=q4_k T=64 th=4
+  gmac=1 cols=4608` with and without `kslice=2048` on `pi3` is a minute's
+  run, and the four-build window of this section is the check. It is
+  bit-exact, so the question is speed only.
+- README's Pi 4B and Pi 400 prefill rows predate L8, and the Pi 400
+  (gcc 14.2) was not measured here.
+- At four readers the 2048-wide panel itself runs ~10% more cycles per MAC
+  than at one (263 against 240 per 1024, q4_k), with `L2D_CACHE_RD` per
+  core 10.9 against 6.2: the shared L2 serving four cores' L1 fills is the
+  next limit on this core, at every width.

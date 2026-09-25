@@ -46,6 +46,21 @@
 
 #define PN_PR 4   /* weight rows per prefill panel: one per int32 lane */
 
+/* A prefill row wider than this is walked in slices of at most this many
+ * weights, each slice over all of a thread's panels before the next. The
+ * panel streams the chunk's whole activation block (1.25 x T x cols bytes)
+ * past four packed rows (5 x cols bytes) once per four rows, and on the A72
+ * past ~4096 the two stop fitting the 32 KB two-way L1 together and past
+ * ~6144 the block stops staying in the shared 1 MB L2 between panels: at
+ * 8192, T = 64, 30% more cycles per MAC than at 2048, with L1 read refills
+ * 6.3 -> 9.2 and DRAM reads 0.14 -> 0.83 per 1024 MACs. Sliced, every width
+ * runs at the 2048 rate, and a 512-token prefill on a Pi 4B (gcc 12.2) is
+ * 7.3% faster on Llama-3.2-1B, 5.8% on MiniCPM5-2B, 4.7% on LFM2.5-1.2B and
+ * 3.6% on Spark-X2.5-1.7B, bit-exact (tests/pmu and backend/neon/CLIMB.md,
+ * "the A72's long-row gap under the PMU"). Not measured on an A53. A
+ * multiple of PN_QK_K, so a q4_k or q6_k slice is whole super-blocks. */
+#define PN_KSLICE 2048
+
 /* How many query heads the generic attention path holds accumulators for at
  * once. core/ caps a group at 16 today; the path loops over chunks of this
  * size, so a larger group stays correct and only loses the sharing across the
@@ -766,7 +781,7 @@ static void pn_pack_panel_q6k(int8_t *pq, float *ps, const char *base,
 
 static void pn_panel_q6k(float *out, uint32_t out_stride, uint32_t r0,
                          const int8_t *pq, const float *ps, uint32_t cols,
-                         const pn_act8 *a) {
+                         const pn_act8 *a, int acc) {
     const uint32_t nrun = cols / 16, T = a->T;
     uint32_t t = 0;
     for (; t + 4 <= T; t += 4) {
@@ -777,6 +792,12 @@ static void pn_panel_q6k(float *out, uint32_t out_stride, uint32_t r0,
         const float *d1 = d0 + a->b_stride, *d2 = d1 + a->b_stride,
                     *d3 = d2 + a->b_stride;
         float32x4_t c0 = vdupq_n_f32(0), c1 = c0, c2 = c0, c3 = c0;
+        if (acc) {
+            c0 = vld1q_f32(out + (size_t)(t + 0) * out_stride + r0);
+            c1 = vld1q_f32(out + (size_t)(t + 1) * out_stride + r0);
+            c2 = vld1q_f32(out + (size_t)(t + 2) * out_stride + r0);
+            c3 = vld1q_f32(out + (size_t)(t + 3) * out_stride + r0);
+        }
         for (uint32_t u = 0; u < nrun; u += 2) {
             PN_Q6P_LOADW();
             PN_Q6P_COL(c0, q0, d0);
@@ -792,7 +813,8 @@ static void pn_panel_q6k(float *out, uint32_t out_stride, uint32_t r0,
     for (; t < T; t++) {
         const int8_t *q0 = a->q + (size_t)t * a->q_stride;
         const float  *d0 = a->d + (size_t)t * a->b_stride;
-        float32x4_t c0 = vdupq_n_f32(0);
+        float32x4_t c0 = acc ? vld1q_f32(out + (size_t)t * out_stride + r0)
+                             : vdupq_n_f32(0);
         for (uint32_t u = 0; u < nrun; u += 2) {
             PN_Q6P_LOADW();
             PN_Q6P_COL(c0, q0, d0);
@@ -840,10 +862,10 @@ static void pn_panel_q6k(float *out, uint32_t out_stride, uint32_t r0,
     int8_t *o = pq + (size_t)(b) * (PN_PR * PN_QK) + (size_t)r * PN_QK
 
 static void pn_pack_row_q8(int8_t *pq, float *pd, const char *row,
-                           uint32_t cols, uint32_t r) {
-    const uint16_t *wd = (const uint16_t *)row;
-    const int8_t *wq = (const int8_t *)row + pn_q8_qoff(cols);
-    for (uint32_t b = 0; b < cols / PN_QK; b++) {
+                           uint32_t cols, uint32_t k0, uint32_t kc, uint32_t r) {
+    const uint16_t *wd = (const uint16_t *)row + k0 / PN_QK;
+    const int8_t *wq = (const int8_t *)row + pn_q8_qoff(cols) + k0;
+    for (uint32_t b = 0; b < kc / PN_QK; b++) {
         PN_PANEL_SLOT(b);
         pd[b * PN_PR + r] = pn_k_f16_to_f32(wd[b]);
         const int8_t *s = wq + (size_t)b * PN_QK;
@@ -855,12 +877,12 @@ static void pn_pack_row_q8(int8_t *pq, float *pd, const char *row,
 /* a packed q4_1 byte holds weights 2j and 2j+1, so zip restores true k order
  * — which is what the activations are in for every T > 1 */
 static void pn_pack_row_q41(int8_t *pq, float *pd, float *pm, const char *row,
-                            uint32_t cols, uint32_t r) {
+                            uint32_t cols, uint32_t k0, uint32_t kc, uint32_t r) {
     const uint32_t nb = cols / PN_QK;
-    const uint16_t *wd = (const uint16_t *)row;
-    const uint8_t *wq = (const uint8_t *)row + pn_q4_qoff(cols);
+    const uint16_t *wd = (const uint16_t *)row + k0 / PN_QK;
+    const uint8_t *wq = (const uint8_t *)row + pn_q4_qoff(cols) + k0 / 2;
     const uint8x16_t mask = vdupq_n_u8(0x0F);
-    for (uint32_t b = 0; b < nb; b++) {
+    for (uint32_t b = 0; b < kc / PN_QK; b++) {
         PN_PANEL_SLOT(b);
         pd[b * PN_PR + r] = pn_k_f16_to_f32(wd[b]);
         pm[b * PN_PR + r] = pn_k_f16_to_f32(wd[nb + b]);
@@ -877,12 +899,12 @@ static void pn_pack_row_q41(int8_t *pq, float *pd, float *pm, const char *row,
  * That is still a nibble for the int16 fold (four products of at most
  * 8 x 127 a lane). LFM2.5 on a Pi 4B: CLIMB.md, H10. */
 static void pn_pack_row_q40(int8_t *pq, float *pd, const char *row,
-                            uint32_t cols, uint32_t r) {
-    const uint16_t *wd = (const uint16_t *)row;
-    const uint8_t *wq = (const uint8_t *)row + pn_q40_qoff(cols);
+                            uint32_t cols, uint32_t k0, uint32_t kc, uint32_t r) {
+    const uint16_t *wd = (const uint16_t *)row + k0 / PN_QK;
+    const uint8_t *wq = (const uint8_t *)row + pn_q40_qoff(cols) + k0 / 2;
     const uint8x16_t mask = vdupq_n_u8(0x0F);
     const int8x16_t eight = vdupq_n_s8(8);
-    for (uint32_t b = 0; b < cols / PN_QK; b++) {
+    for (uint32_t b = 0; b < kc / PN_QK; b++) {
         PN_PANEL_SLOT(b);
         pd[b * PN_PR + r] = pn_k_f16_to_f32(wd[b]);
         uint8x16_t p = vld1q_u8(wq + (size_t)b * (PN_QK / 2));
@@ -897,10 +919,10 @@ static void pn_pack_row_q40(int8_t *pq, float *pd, const char *row,
  * decode dot uses: this runs once per row per chunk of 64 columns, where the
  * dot runs once per row per column. */
 static void pn_pack_row_q4k(int8_t *pq, float *pd, float *pm, const char *row,
-                            uint32_t cols, uint32_t r) {
-    const unsigned char *bp = (const unsigned char *)row;
+                            uint32_t k0, uint32_t kc, uint32_t r) {
+    const unsigned char *bp = (const unsigned char *)row + (size_t)pn_nsuper(k0) * PN_Q4K_BB;
     const uint8x16_t mask = vdupq_n_u8(0x0F);
-    for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++, bp += PN_Q4K_BB) {
+    for (uint32_t sb = 0; sb < pn_nsuper(kc); sb++, bp += PN_Q4K_BB) {
         float d  = pn_k_f16_to_f32((uint16_t)(bp[0] | (bp[1] << 8)));
         float dm = pn_k_f16_to_f32((uint16_t)(bp[2] | (bp[3] << 8)));
         for (int s = 0; s < 8; s++) {
@@ -924,15 +946,17 @@ static void pn_pack_row_q4k(int8_t *pq, float *pd, float *pm, const char *row,
 }
 #undef PN_PANEL_SLOT
 
+/* four rows' weights k0 .. k0 + kc - 1, of rows `cols` wide */
 static void pn_pack_panel(int8_t *pq, float *pd, float *pm, const char *base,
-                          size_t row_bytes, uint32_t type, uint32_t cols) {
+                          size_t row_bytes, uint32_t type, uint32_t cols,
+                          uint32_t k0, uint32_t kc) {
     for (uint32_t r = 0; r < PN_PR; r++) {
         const char *row = base + (size_t)r * row_bytes;
         switch (type) {
-        case PN_Q4_1: pn_pack_row_q41(pq, pd, pm, row, cols, r); break;
-        case PN_Q4_0: pn_pack_row_q40(pq, pd, row, cols, r);     break;
-        case PN_Q4_K: pn_pack_row_q4k(pq, pd, pm, row, cols, r); break;
-        default:      pn_pack_row_q8(pq, pd, row, cols, r);      break;
+        case PN_Q4_1: pn_pack_row_q41(pq, pd, pm, row, cols, k0, kc, r); break;
+        case PN_Q4_0: pn_pack_row_q40(pq, pd, row, cols, k0, kc, r);     break;
+        case PN_Q4_K: pn_pack_row_q4k(pq, pd, pm, row, k0, kc, r);       break;
+        default:      pn_pack_row_q8(pq, pd, row, cols, k0, kc, r);      break;
         }
     }
 }
@@ -988,7 +1012,7 @@ static void pn_unpack_q4_row(int8_t *dst, const void *row, uint32_t cols) {
 static inline void pn_panel_gemm(float *out, uint32_t out_stride, uint32_t r0,
                                  const int8_t *pq, const float *pd,
                                  const float *pm, int has_min, int nib,
-                                 uint32_t nb, const pn_act8 *a) {
+                                 uint32_t nb, const pn_act8 *a, int acc) {
     const int32x4_t z = vdupq_n_s32(0);
     const uint32_t T = a->T;
     uint32_t t = 0;
@@ -1003,6 +1027,12 @@ static inline void pn_panel_gemm(float *out, uint32_t out_stride, uint32_t r0,
         const float *y1 = y0 + a->b_stride, *y2 = y1 + a->b_stride,
                     *y3 = y2 + a->b_stride;
         float32x4_t c0 = vdupq_n_f32(0), c1 = c0, c2 = c0, c3 = c0;
+        if (acc) {
+            c0 = vld1q_f32(out + (size_t)(t + 0) * out_stride + r0);
+            c1 = vld1q_f32(out + (size_t)(t + 1) * out_stride + r0);
+            c2 = vld1q_f32(out + (size_t)(t + 2) * out_stride + r0);
+            c3 = vld1q_f32(out + (size_t)(t + 3) * out_stride + r0);
+        }
         for (uint32_t b = 0; b < nb; b++) {
             PN_PANEL_LOADW();
             PN_PANEL_COL(c0, q0, d0, y0);
@@ -1019,7 +1049,8 @@ static inline void pn_panel_gemm(float *out, uint32_t out_stride, uint32_t r0,
         const int8_t *q0 = a->q + (size_t)t * a->q_stride;
         const float  *d0 = a->d + (size_t)t * a->b_stride;
         const float  *y0 = a->s + (size_t)t * a->b_stride;
-        float32x4_t c0 = vdupq_n_f32(0);
+        float32x4_t c0 = acc ? vld1q_f32(out + (size_t)t * out_stride + r0)
+                             : vdupq_n_f32(0);
         for (uint32_t b = 0; b < nb; b++) {
             PN_PANEL_LOADW();
             PN_PANEL_COL(c0, q0, d0, y0);
@@ -1039,6 +1070,15 @@ size_t pn_k_scratch_bytes(uint32_t widest_cols) {
     return (size_t)PN_PR * widest_cols + nb * PN_PR * 2 * sizeof(float) + 64;
 }
 
+/* the activations from weight k0 on: the same columns, strides and T */
+static inline pn_act8 pn_act_slice(const pn_act8 *a, uint32_t k0) {
+    pn_act8 s = *a;
+    s.q += k0;
+    s.d += k0 / PN_QK;
+    s.s += k0 / PN_QK;
+    return s;
+}
+
 void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                   const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
                   const pn_act8 *a, void *scratch) {
@@ -1050,6 +1090,16 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
     float *pd = (float *)(pq + (size_t)PN_PR * cols);
     float *pm = pd + (size_t)nb * PN_PR;
 
+    /* Prefill's slices (PN_KSLICE): equal ones, whole super-blocks each, and
+     * one slice - today's loop exactly - for a row of PN_KSLICE or fewer. A
+     * slice after the first starts each column's sums from `out`, which is
+     * the same FMA chain in the same order, so the result is bit-exact.
+     * Rows r0 .. rp - 1 are the panels'; the rest go one at a time. */
+    const uint32_t nsl = (cols + PN_KSLICE - 1) / PN_KSLICE;
+    const uint32_t ks = nsl == 1 ? cols
+                      : ((cols + nsl - 1) / nsl + PN_QK_K - 1) / PN_QK_K * PN_QK_K;
+    const uint32_t rp = r0 + (r1 - r0) / PN_PR * PN_PR;
+
     /* q6_k has a scale per sixteen weights where the q4 panel carries one
      * per thirty-two, so it has a panel of its own: the packed row straight
      * for one column, four rows unpacked per chunk for more, and the rows
@@ -1060,10 +1110,15 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                 out[r] = pn_dot_q6k(wb + (size_t)r * row_bytes, cols, a->q, a->d);
             return;
         }
-        uint32_t r = r0;
-        for (; r + PN_PR <= r1; r += PN_PR) {
-            pn_pack_panel_q6k(pq, pd, wb + (size_t)r * row_bytes, row_bytes, cols);
-            pn_panel_q6k(out, out_stride, r, pq, pd, cols, a);
+        uint32_t r = rp;
+        for (uint32_t k0 = 0; k0 < cols; k0 += ks) {
+            uint32_t kc = cols - k0 < ks ? cols - k0 : ks;
+            pn_act8 as = pn_act_slice(a, k0);
+            const char *wk = wb + (size_t)pn_nsuper(k0) * PN_Q6K_BB;
+            for (uint32_t p = r0; p < rp; p += PN_PR) {
+                pn_pack_panel_q6k(pq, pd, wk + (size_t)p * row_bytes, row_bytes, kc);
+                pn_panel_q6k(out, out_stride, p, pq, pd, kc, &as, k0 > 0);
+            }
         }
         for (; r < r1; r++) {
             pn_unpack_q6k_row(pq, pd, wb + (size_t)r * row_bytes, cols);
@@ -1098,16 +1153,22 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
         }
     }
 
-    uint32_t r = r0;
-    for (; r + PN_PR <= r1; r += PN_PR) {
-        pn_pack_panel(pq, pd, pm, wb + (size_t)r * row_bytes, row_bytes, type, cols);
-        /* q8_0 is the only type whose panel holds a full int8; the three
-         * four-bit types hand it nibbles and get the five-op MAC, and q4_0's
-         * are already centred, so it has no min. Both flags are literals
-         * here, so each call specialises. */
-        if (type == PN_Q8_0)      pn_panel_gemm(out, out_stride, r, pq, pd, pm, 0, 0, nb, a);
-        else if (type == PN_Q4_0) pn_panel_gemm(out, out_stride, r, pq, pd, pm, 0, 1, nb, a);
-        else                      pn_panel_gemm(out, out_stride, r, pq, pd, pm, 1, 1, nb, a);
+    uint32_t r = rp;
+    for (uint32_t k0 = 0; k0 < cols; k0 += ks) {
+        uint32_t kc = cols - k0 < ks ? cols - k0 : ks, kb = kc / PN_QK;
+        pn_act8 as = pn_act_slice(a, k0);
+        for (uint32_t p = r0; p < rp; p += PN_PR) {
+            pn_pack_panel(pq, pd, pm, wb + (size_t)p * row_bytes, row_bytes, type,
+                          cols, k0, kc);
+            /* q8_0 is the only type whose panel holds a full int8; the three
+             * four-bit types hand it nibbles and get the five-op MAC, and
+             * q4_0's are already centred, so it has no min. Both flags are
+             * literals here, so each call specialises. */
+            int acc = k0 > 0;
+            if (type == PN_Q8_0)      pn_panel_gemm(out, out_stride, p, pq, pd, pm, 0, 0, kb, &as, acc);
+            else if (type == PN_Q4_0) pn_panel_gemm(out, out_stride, p, pq, pd, pm, 0, 1, kb, &as, acc);
+            else                      pn_panel_gemm(out, out_stride, p, pq, pd, pm, 1, 1, kb, &as, acc);
+        }
     }
 
     /* whatever is left over after the panels. q4_0 and q4_k read the packed
