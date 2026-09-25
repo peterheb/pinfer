@@ -22,13 +22,13 @@ and produces a `.pnf`, which the engine mmaps and uses in place.
 | | |
 |---|---|
 | architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B) |
-| backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `ref` (scalar C, any POSIX host) |
-| weight types | `q4_1`, `q8_0`, `f32` |
+| backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `avx2` (x86-64 with AVX2 + FMA), `ref` (scalar C, any POSIX host) |
+| weight types | `q4_0`, `q4_1`, `q4_k`, `q6_k`, `q8_0`, `f32` |
 
 `make` picks the backend from the compiler's target; one binary still knows one
 machine, which is what keeps each backend a single file you can read. Every
-number below was measured on 2026-09-13/14 by a command in this tree, and the
-command is printed next to the number.
+number below was measured by a command in this tree, and the command or the
+protocol is printed next to the number with the date and tree it was taken on.
 
 ## Try it
 
@@ -383,11 +383,15 @@ formats read at two cores is not the instrument it was.
 | Mac mini M4 Pro | `neon-dp` | granite-4.0-1b q4_1 | 394 tok/s | 48.2 tok/s |
 | Mac mini M4 Pro | `neon-dp` | granite-4.2-3b q4_1 | 208 tok/s | 39.4 tok/s |
 | x86-64, 32 cores, gcc | `ref` | MiniCPM5-1B | 146 tok/s | 68 tok/s |
-| Ryzen 9 9950X, 16 cores, WSL2, gcc 15 | `avx2` | MiniCPM5-1B q4_k/q6_k | 1321 tok/s | 103.2 tok/s |
-| Ryzen 9 9950X | `avx2` | LFM2.5-1.2B QAD q4_0 | 949 tok/s | 90.6 tok/s |
-| Ryzen 9 9950X | `avx2` | Spark-X2.5-1.7B q6_k | 611 tok/s | 44.2 tok/s |
+| Ryzen 9 9950X, 16 cores, WSL2, gcc 15 | `avx2` | MiniCPM5-1B q4_k/q6_k | 1534 tok/s | 108.8 tok/s |
+| Ryzen 9 9950X | `avx2` | LFM2.5-1.2B QAD q4_0 | 1213 tok/s | 95.6 tok/s |
+| Ryzen 9 9950X | `avx2` | Spark-X2.5-1.7B q6_k | 731 tok/s | 45.4 tok/s |
 
-The Ryzen rows are 2026-09-18, the day `avx2` got real kernels for q4_0, q4_k
+The Ryzen rows are 2026-09-24 on tree `8e02a92` (`pinfer bench -t 16`, one
+warm-up then seven `--no-warm` runs, medians; WSL2 timing spreads 3-9% a run).
+They moved 15-28% of prefill since 2026-09-18 on a chunk of 128 columns and a
+vector SiLU and GeGLU (`backend/avx2/CLIMB.md`). 2026-09-18 was the day `avx2`
+got real kernels for q4_0, q4_k
 and q6_k — until then those three types ran a scalar loop there, as they had
 on the ARMv8.0 boards, and the K-quant files decoded at 6–14% of the box's
 bandwidth; they reach 73–94% now, and moving the prefill panel's adds into
