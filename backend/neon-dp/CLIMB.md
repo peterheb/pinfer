@@ -8704,3 +8704,29 @@ the comment. The committed source builds, on the board: gcc 14.2
 `54a39d66` and gcc 13.3 `6875f03b` (**G and M, the binaries main builds
 today**, byte for byte). clang was not measured and keeps the intrinsic.
 No paired nll: nothing here changes arithmetic, and the digests say so.
+
+## The q6_k prefill panel has the same seeds
+
+`panel_gemm_q6k`, inlined in `mm_worker`, runs two four-SDOT chains a
+column, each seeded by `vdotq_laneq_s32(vdupq_n_s32(0), ...)`: eight seeds
+per iteration (two 16-weight units, four rows, four columns: 512 MACs). gcc
+14.2 emits them as eight `mov vN.16b, v24.16b` from a zero register, in an
+88-instruction loop with ten vector MOVs; gcc 12.4's is 96 instructions with
+ten as well. The same lift-and-price probe on gcc 14's loop (one core, L1,
+64 iterations a call, four rounds), as emitted and with the eight seed MOVs
+rewritten as `MOVI #0`:
+
+| gcc 14.2's q6_k panel loop | cycles an iteration | MAC/cycle |
+|---|---|---|
+| as emitted | 36.37 | 14.1 |
+| MOVI seeds | **32.90** | 15.6 |
+| | **-9.5%** | |
+
+(gcc 12's loop builds its addresses through chains of ADDs that the lifter
+cannot set up safely, so it is not priced here; the engine decides it.)
+
+## Hypothesis, written before the edit
+
+| | |
+|---|---|
+| P1 | **q6_k prefill panel: seed each of `PN_PANEL_COL_Q6`'s two chains with its own `MOVI`**, one `movi` + by-element `sdot` asm statement per chain head, the rest of the macro untouched. Bit-exact. Prefill is issue bound, so unlike D1 this should reach the engine at the panel's measured block-to-prefill rate (about 0.4, "The panel table re-based"): predict prefill **-2.5 to -4% on spark-x2.5-1.7b and qwen3.5-0.8b** (all q6_k), -1 to -1.5% on llama-3.2-1b (w_down, 32% of its matmul time), -0.3 to -1% on minicpm5-1b, flat on lfm2.5-350m and on every decode. On gcc 12.4 and 13.3, whose loop has the same eight MOV seeds: the same direction, size to be measured, and gated by what the windows say |
