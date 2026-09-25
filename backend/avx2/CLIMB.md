@@ -993,3 +993,50 @@ neon-dp's CLIMB.md documents (and which read -1.03 and +0.36 there for this
 same rational). **Kept, with this evidence stated rather than a single t**:
 the rule's |t| < 2 is met by the pool and by the fp32 path, not by two of
 the three int8 reads, and the reader should weigh that.
+
+## S1 measured: the vector SiLU, prefill -2 to -10%
+
+Probe, same binary, `PN_X_SILU=1` against 0 (the SwiGLU and the conv SiLU
+together), prefill ms:
+
+| file | at 64 columns, 1 ms, 6 rounds | at 128, 0.25 ms, GeGLU on, 8 rounds |
+|---|---|---|
+| qwen3.5-0.8b | **-5.2%** (6/6) | **-10.2%** (8/8) |
+| minicpm5-1b | -3.1% (5/6) | -2.5% (5/8) |
+| llama-3.2-1b | -0.1% | -2.2% (5/8) |
+| lfm2.5-1.2b | -0.4% | |
+| granite-4.0-350m | | -1.9% (5/8) |
+
+Decode -1.5 to +1.3%, inside its spread. The second column is larger
+because the first two commits took 30% out of a prefill and the SiLU's
+share of what is left grew. Qwen3.5 gains most: its conv SiLU and gated
+norms are the same function, and `kernels.h` 's 12%-of-prefill for the
+conv is mostly the exponential.
+
+Shipping, G = the GeGLU commit, L = this, C = the probe at G's behaviour,
+6 rounds, 20:52-20:56:
+
+| file | G prefill ms | L | | C (control) | G decode ms | L | C |
+|---|---|---|---|---|---|---|---|
+| qwen3.5-0.8b | 250.2 | 244.3 | -2.4% (4/6) | +1.0% | 673.3 | +0.3% | +0.4% |
+| minicpm5-1b | 261.3 | 259.3 | -0.8% | +5.9% | 589.3 | -0.8% | +0.3% |
+| llama-3.2-1b | 376.8 | 363.0 | -3.7% (4/6) | +1.3% | 804.3 | -0.2% | +0.2% |
+| lfm2.5-1.2b | 359.8 | 363.2 | +1.0% | -4.5% | 673.2 | -0.0% | +0.5% |
+| granite-4.0-350m | 172.6 | 166.2 | -3.7% | -1.6% | 333.1 | **-4.6%** | -1.2% |
+
+This window's controls read -4.5 to +5.9% on prefill, as wide as the
+effect, so it is the same-binary column above that carries S1; the
+shipping window agrees in sign on four files of five.
+
+`logits --all` md5 moves on the five SwiGLU files, both paths, and not on
+spark. `tests/kcheck` 0 failures (swiglu 2.3e-7 relative, silu specials
+6.8e-8, conv+silu with its splits). Paired nll, `ppl.txt`, `-c 8192`:
+
+| file | ppl G -> L | difference | paired s.e. | t |
+|---|---|---|---|---|
+| llama-3.2-1b | 20.2877 -> 20.2836 | -0.0002 | 0.0005 | -0.42 |
+| qwen3.5-0.8b | 12.5185 -> 12.5302 | +0.0009 | 0.0005 | +1.85 |
+
+Both inside |t| < 2. **Kept.** `make check` passes whole, the K2 "capital
+of Paris" case included (76 tokens where it wrote 337): its greedy answer
+moved with the arithmetic, which says nothing about quality either way.

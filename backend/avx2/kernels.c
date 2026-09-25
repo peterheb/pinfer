@@ -1300,16 +1300,74 @@ void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
 
 /* ------------------------------------------------------- short conv --- */
 
-/* Eight channels at a time; see backend/neon-dp/kernels.c for the shape. The
- * taps are stored per channel, so tap j of eight consecutive channels is a
- * gather - done once per group and amortised over the chunk - after which the
- * history lives in registers and the sequence loop touches only x and out.
- * The SiLU stays scalar on the platform's expf so the floats match core's. */
-/* The scalar SwiGLU: the platform's expf, one element at a time. Only
- * neon-dp has a measurement that says a vector exp is worth its ulp. */
+/*
+ * exp(x) for x <= 0, eight lanes: backend/neon-dp's pn_k_exp4 with the same
+ * constants in the same order. Cody-Waite reduction x = n*ln2 + r with ln2
+ * split in two, a degree-6 Taylor on r in [-ln2/2, ln2/2] (the next term is
+ * one ulp at the end of the range), the exponent pasted on; 1.2e-7 relative
+ * from expf over [-87, 0]. The clamp is written max(-87, x) because VMAXPS
+ * returns its SECOND operand when either is NaN, so this way round a NaN
+ * comes through, as VMAXQ lets it on ARM. Only non-positive arguments: the
+ * SiLU below reflects the negative half, and that is its one caller.
+ */
+static inline __m256 pn_exp8(__m256 x) {
+    x = _mm256_max_ps(_mm256_set1_ps(-87.0f), x);
+    __m256 nf = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504088896341f)),
+                                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(nf, _mm256_set1_ps(0.693145751953125f), x);
+    r = _mm256_fnmadd_ps(nf, _mm256_set1_ps(1.42860676533018694e-06f), r);
+    __m256 p = _mm256_set1_ps(1.0f / 720.0f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 120.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 24.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 6.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    __m256i e = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(nf),
+                                                   _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(p, _mm256_castsi256_ps(e));
+}
+
+/* x * sigmoid(x), eight lanes: neon-dp's silu4. With e = exp(-|x|) the
+ * sigmoid is 1/(1+e) for x >= 0 and e/(1+e) below, so one exponential and a
+ * select cover both halves and exp never sees a positive argument; the
+ * factor is clamped at -88 so the negative tail reads ~1e-36 rather than
+ * growing again where exp stops shrinking. -0.0f is not less than zero and
+ * comes back -0.0f. tests/kcheck: 2.3e-7 relative at worst, silu specials
+ * 6.8e-8. */
+static inline __m256 pn_silu8(__m256 x) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    __m256 xc  = _mm256_max_ps(_mm256_set1_ps(-88.0f), x);
+    __m256 e   = pn_exp8(_mm256_or_ps(xc, _mm256_set1_ps(-0.0f)));   /* -|xc| */
+    __m256 num = _mm256_blendv_ps(one, e, _mm256_cmp_ps(xc, _mm256_setzero_ps(), _CMP_LT_OQ));
+    return _mm256_div_ps(_mm256_mul_ps(xc, num), _mm256_add_ps(one, e));
+}
+
+/* the same silu for a lane on its own, so a channel past the last group of
+ * eight gets the answer it would have had inside one */
+static inline float pn_silu1(float x) {
+    float t[8] = { x, 0, 0, 0, 0, 0, 0, 0 };
+    _mm256_storeu_ps(t, pn_silu8(_mm256_loadu_ps(t)));
+    return t[0];
+}
+
+/* a = silu(a) * b, the tail through a zero-padded vector so that where
+ * pn_parallel_for cuts the run does not change a bit. Scalar expf and its
+ * divide are 1.42 ns an element on this core. On the 9950X, a 512-token
+ * prompt: prefill -5.2% of ms on Qwen3.5-0.8B (whose conv SiLU below is the
+ * same function) and -3.1% on MiniCPM5-1B (backend/avx2/CLIMB.md,
+ * 2026-09-24, S1). */
 void pn_k_swiglu(float *a, const float *b, uint32_t n) {
-    for (uint32_t i = 0; i < n; i++)
-        a[i] = a[i] * (1.0f / (1.0f + expf(-a[i]))) * b[i];
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(a + i, _mm256_mul_ps(pn_silu8(_mm256_loadu_ps(a + i)),
+                                              _mm256_loadu_ps(b + i)));
+    if (i < n) {
+        float t[8] = { 0 }, u[8] = { 0 };
+        for (uint32_t j = 0; i + j < n; j++) { t[j] = a[i + j]; u[j] = b[i + j]; }
+        _mm256_storeu_ps(t, _mm256_mul_ps(pn_silu8(_mm256_loadu_ps(t)), _mm256_loadu_ps(u)));
+        for (uint32_t j = 0; i + j < n; j++) a[i + j] = t[j];
+    }
 }
 
 /*
@@ -1368,6 +1426,11 @@ void pn_k_geglu(float *a, const float *b, uint32_t n) {
     }
 }
 
+/* Eight channels at a time; see backend/neon-dp/kernels.c for the shape. The
+ * taps are stored per channel, so tap j of eight consecutive channels is a
+ * gather - done once per group and amortised over the chunk - after which the
+ * history lives in registers and the sequence loop touches only x and out.
+ * The SiLU is pn_k_swiglu's, as backend/kernels.h asks. */
 void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
                     const float *w, float *state, uint32_t C, uint32_t K,
                     uint32_t c0, uint32_t c1) {
@@ -1384,10 +1447,7 @@ void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
             __m256 cur = _mm256_loadu_ps(x + (size_t)t * stride + ch);
             __m256 y = _mm256_mul_ps(tap[K - 1], cur);
             for (uint32_t r = 0; r + 1 < K; r++) y = _mm256_fmadd_ps(tap[r], h[r], y);
-            float yy[8];
-            _mm256_storeu_ps(yy, y);
-            float *o = out + (size_t)t * C + ch;
-            for (int l = 0; l < 8; l++) o[l] = yy[l] * (1.0f / (1.0f + expf(-yy[l])));
+            _mm256_storeu_ps(out + (size_t)t * C + ch, pn_silu8(y));
             for (uint32_t r = 0; r + 2 < K; r++) h[r] = h[r + 1];
             if (K > 1) h[K - 2] = cur;
         }
@@ -1401,7 +1461,7 @@ void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
             float cur = x[(size_t)t * stride + ch];
             float y = wc[K - 1] * cur;
             for (uint32_t r = 0; r + 1 < K; r++) y += wc[r] * hist[r];
-            out[(size_t)t * C + ch] = y * (1.0f / (1.0f + expf(-y)));
+            out[(size_t)t * C + ch] = pn_silu1(y);
             for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
             if (K > 1) hist[K - 2] = cur;
         }
