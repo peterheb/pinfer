@@ -1312,11 +1312,60 @@ void pn_k_swiglu(float *a, const float *b, uint32_t n) {
         a[i] = a[i] * (1.0f / (1.0f + expf(-a[i]))) * b[i];
 }
 
-/* The scalar GeGLU, ref's loop on the platform's erff; see backend/kernels.h
- * for why only neon-dp answers it with a polynomial. */
+/*
+ * erf(z), eight lanes: backend/neon-dp's erf4, the same (5,5) rational
+ * z*P(z^2)/Q(z^2) fitted minimax on [0, 3.9192059] with the same constants,
+ * FMA Horner and one VDIVPS. Past 3.9192059 erff itself rounds to 1, so the
+ * answer there is +-1 by a select rather than the rational's 0.99999994;
+ * NaN fails the compare and comes through. The fp32 evaluation is 3.84e-7
+ * from erf at worst (neon-dp's exhaustive sweep of the same arithmetic),
+ * and through gelu that is scaled by x/2: tests/kcheck reads 2.43e-7 of
+ * x*b/2 against a bound of 6e-7. Scalar erff is 3.95 ns an element on this
+ * core (22 cycles); this is the whole of pn_k_geglu's cost on Spark.
+ */
+static inline __m256 pn_erf8(__m256 z) {
+    const __m256 sgn = _mm256_set1_ps(-0.0f);
+    __m256 t = _mm256_mul_ps(z, z);
+    __m256 p = _mm256_set1_ps(2.050024970e-06f);
+    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(2.845951194e-04f));
+    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(3.758504464e-03f));
+    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(5.272922157e-02f));
+    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(1.902540957e-01f));
+    p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(1.128379226e+00f));
+    __m256 q = _mm256_set1_ps(3.807507288e-05f);
+    q = _mm256_fmadd_ps(q, t, _mm256_set1_ps(1.160507130e-03f));
+    q = _mm256_fmadd_ps(q, t, _mm256_set1_ps(1.495621507e-02f));
+    q = _mm256_fmadd_ps(q, t, _mm256_set1_ps(1.140461536e-01f));
+    q = _mm256_fmadd_ps(q, t, _mm256_set1_ps(5.019414441e-01f));
+    q = _mm256_fmadd_ps(q, t, _mm256_set1_ps(1.0f));
+    __m256 r = _mm256_div_ps(_mm256_mul_ps(z, p), q);
+    __m256 one = _mm256_or_ps(_mm256_and_ps(z, sgn), _mm256_set1_ps(1.0f));
+    __m256 big = _mm256_cmp_ps(_mm256_andnot_ps(sgn, z),
+                               _mm256_set1_ps(3.9192059040069580078125f), _CMP_GE_OQ);
+    return _mm256_blendv_ps(r, one, big);
+}
+
+/* gelu(x) * b, eight lanes: ref's expression with pn_erf8 in place of erff */
+static inline __m256 pn_geglu8(__m256 x, __m256 b) {
+    __m256 s = _mm256_add_ps(_mm256_set1_ps(1.0f),
+                             pn_erf8(_mm256_mul_ps(x, _mm256_set1_ps(0.70710678118654752f))));
+    return _mm256_mul_ps(_mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x), s), b);
+}
+
+/* a = gelu(a) * b, with the tail through a zero-padded vector so that where
+ * pn_parallel_for cuts the run does not change a bit. On the 9950X a
+ * 512-token Spark-X2.5-1.7B prefill is -2.5 to -2.9% of ms with it, and the
+ * paired nll is indistinguishable (backend/avx2/CLIMB.md, 2026-09-24, G1). */
 void pn_k_geglu(float *a, const float *b, uint32_t n) {
-    for (uint32_t i = 0; i < n; i++)
-        a[i] = 0.5f * a[i] * (1.0f + erff(a[i] * 0.70710678118654752f)) * b[i];
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(a + i, pn_geglu8(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+    if (i < n) {
+        float t[8] = { 0 }, u[8] = { 0 };
+        for (uint32_t j = 0; i + j < n; j++) { t[j] = a[i + j]; u[j] = b[i + j]; }
+        _mm256_storeu_ps(t, pn_geglu8(_mm256_loadu_ps(t), _mm256_loadu_ps(u)));
+        for (uint32_t j = 0; i + j < n; j++) a[i + j] = t[j];
+    }
 }
 
 void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,

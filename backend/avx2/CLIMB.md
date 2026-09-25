@@ -951,3 +951,45 @@ decode cliff. On a machine whose futex wake is cheaper (bare-metal Linux)
 the cliff moves down, not up; on one where spinning costs the workers
 nothing the band gives nothing and 0.25 ms is 1 ms. `make check`: the known
 K2 case only.
+
+## G1 measured: prefill -2.5 to -3.4% on Spark, and an nll that needs reading
+
+Probe, same binary, `PN_X_GEGLU=1` against 0, spark-x2.5-1.7b, 6 rounds,
+two windows at 64 columns and 1 ms: prefill **-2.9%** (805.5 -> 785.1 ms
+median, ranges disjoint) and **-2.5%** (5 of 6 rounds);
+decode -0.0 and -0.6%. The price said 2.9%.
+
+Shipping, S = the spin commit, G = this, C = the probe with every switch off
+at S's chunk and spin, 8 rounds, 20:39-20:41 (a first window at 20:16 was
+thrown away: another session's `make check` was running, load 19, spreads
+to 190%; `abba.py` now waits for an idle machine before every reading):
+
+| | S | G | | C (control) |
+|---|---|---|---|---|
+| prefill ms | 595.2 [572.2-640.4] | 574.6 [558.0-668.3] | **-3.4%** (5/8) | -1.1% |
+| decode ms | 1423.8 | 1411.2 | -0.9% | -0.6% |
+
+`logits --all` md5 moves on spark only, both paths, as it must; the other
+five files identical. `tests/kcheck` 0 failures (geglu 2.43e-7 of x*b/2
+against 6e-7; gelu specials 1.02e-7).
+
+**The nll**, `ppl -c 8192 --dump-nll`, S against G, `nllcmp`:
+
+| file, text | ppl S -> G | difference | paired s.e. | t |
+|---|---|---|---|---|
+| spark-x2.5-1.7b, `ppl.txt` (the pinfer brief) | 10.7728 -> 10.8038 | +0.0029 | 0.0012 | **+2.36** |
+| spark-x2.5-1.7b, wikitext-2 test | 16.7858 -> 16.7716 | -0.0008 | 0.0006 | -1.38 |
+| spark-x2.5-4b, `ppl.txt` | 8.1307 -> 8.1439 | +0.0016 | 0.0008 | **+2.10** |
+| spark-x2.5-1.7b, `ppl.txt`, **fp32 path** (`PN_NO_I8=1`) | 10.7956 -> 10.7958 | +0.0000 | 0.0000 | +0.86 |
+
+Two of the three int8 reads are past |t| = 2 on the worse side, one is on
+the better side, and the inverse-variance pool of the three is +0.00046 +-
+0.00045 nats, **t = +1.02**. The fp32 row is the one that isolates the
+change: without the int8 requantisation between layers the same 3e-7 erf
+error moves the mean nll by less than 5e-5 nats. On the int8 path a
+last-bit change in one activation crosses a quantisation step and the
+answer moves by as much as quantisation itself, which is the scatter
+neon-dp's CLIMB.md documents (and which read -1.03 and +0.36 there for this
+same rational). **Kept, with this evidence stated rather than a single t**:
+the rule's |t| < 2 is met by the pool and by the fp32 path, not by two of
+the three int8 reads, and the reader should weigh that.
