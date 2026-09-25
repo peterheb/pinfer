@@ -1162,3 +1162,90 @@ level on the 4B. The single slice past 2 on the 1.7B is wikitext at 240k
 (+3.01); on the 4B, `core/serve.c` (+2.01) and wikitext at 560k (-2.37).
 The earlier +2.36 and +2.10 were one text (`ppl.txt`, the pinfer brief)
 read as 8192 correlated positions. **G1 stays.**
+
+## The spin, re-measured: back to 1 ms — 2026-09-24
+
+P1 kept 0.25 ms on sixteen threads of one box. The question it left: does
+the decode cliff (0.15 ms: +22-26%) move with the machine, and does 0.25 ms
+have a margin anywhere but here.
+
+**Fewer threads, same binary** (`PN_X_SPIN` read at pool start, 4 rounds,
+decode ms against 1 ms):
+
+| | qwen3.5-0.8b | spark-x2.5-1.7b | llama-3.2-1b |
+|---|---|---|---|
+| `-t 8`: 0.4 / 0.3 / 0.25 / 0.2 / 0.15 ms | -0.0 / +0.9 / +0.2 / +0.4 / +0.1% | -0.1 / -0.2 / -0.2 / +0.0 / -0.4% | -0.2 / +0.1 / -0.1 / +0.1 / -0.1% |
+| `-t 4`: same budgets | +0.2 / +0.4 / -0.4 / +0.1 / +0.0% | +0.2 / +0.1 / -0.0 / -0.1 / +0.1% | |
+
+No cliff at 8 or 4 threads, and **no prefill gain either**: at `-t 8`
+0.25-0.3 ms read +0.1 to +9.8% of prefill ms against 1 ms (llama +3.2 /
++3.8%, qwen +0.4 / +9.8%), at `-t 4` -0.6 to +1.2%. Both P1 effects are
+sixteen-thread effects.
+
+**Bigger files at sixteen threads** (8-token prompt, 4 rounds, decode ms
+against 1 ms, 0.4 / 0.25 / 0.15 ms): granite-4.2-8b -0.0 / +0.1 / +1.0%,
+llama-3.2-3b +0.6 / -1.1 / +1.5%, qwen3.5-9b -6.1 / -6.7 / -3.8% (its 1 ms
+arm spread 18%), and qwen3.5-0.8b +0.7 / +0.0 / **+24.7%**. The cliff is
+steepest on the small file, not the big ones.
+
+**What the waits are.** A pool built with a clock on every worker wait
+(measurement only, not committed): at `PN_X_SPIN=1000`, so nothing parks,
+decode-only waits a token (TG=128 minus TG=64), all workers, by lower edge:
+
+| | threads | total | 64-128 us | 128-256 | 256-512 | 0.5-1 ms | 1-2 ms |
+|---|---|---|---|---|---|---|---|
+| qwen3.5-0.8b | 16 | 3975 | 6.2 | 3.5 | 2.8 | 2.7 | 0.1 |
+| | 8 | 1855 | 0.2 | 0.0 | 0.3 | 0.0 | 0 |
+| | 4 | 795 | 0.4 | 0 | 0 | 0 | 0 |
+| llama-3.2-1b | 16 | 2175 | 29.9 | 4.5 | 4.0 | 2.4 | 0.7 |
+| | 8 | 1015 | 1.6 | 0.9 | 0 | 0 | 0 |
+| spark-x2.5-1.7b | 16 | 4215 | 62.3 | 2.5 | 2.5 | 2.2 | 0.3 |
+| | 8 | 1989 | 1.5 | 0 | 0 | 0 | 0 |
+| lfm2.5-1.2b | 16 | 1725 | 54.6 | 2.3 | 1.1 | 0.6 | 0 |
+| | 8 | 806 | 1.6 | 0.1 | 0 | 0 | 0.1 |
+
+The same pool with each wait of 128 us or more charged to the job the
+worker had just finished: **all but a few percent are `mm_worker`**.
+Decode, 64 tokens, sixteen threads: qwen3.5-0.8b 754 waits (321 ms of
+worker time), spark-x2.5-1.7b 973 (374 ms). A 512-token prefill: lfm2.5-1.2b
+2989 waits, **1642 ms** of worker time at `-t 16` in a 476 ms prefill
+(1111 / 1055 ms at `-t 8`), llama-3.2-1b 3075 / **1758 ms** (282 / 270 ms
+at `-t 8`); `attn_worker` 37-121 ms and `par_worker` under 11 ms. So at
+sixteen threads the workers that finish a matmul early wait 0.1-1 ms for
+the ones still on it, and in a prompt that is about a quarter of the
+pool's time. That is `core/forward.c`'s static row split (equal rows per
+worker), not this file.
+
+**What that says about the budget.** The cliff sits where the budget falls
+into those matmul tails, and a park there costs far more than a futex wake
+on this VM (0.15 ms adds ~2.5 ms a token on qwen3.5-0.8b over a few parks a
+token). The tails scale with matmul time and with how unevenly sixteen
+workers finish, and the park cost with the OS; this file knows none of it
+on another x86, and the one machine measured has 1.7x of margin at 0.25
+ms. The prefill gain is the same tails seen from the other side: parking
+the early finishers at 0.25 ms lets the late ones finish sooner under
+WSL2 (spinners cost a working thread 3-10%, the P1 section), and it is
+gone at eight threads.
+
+**Chosen: (c), back to 1 ms**, the budget measured not to cost decode on
+any file or thread count here or on the Pi 5. The prefill finding is
+logged as WSL2-observed and open, and the lead it points at is `core/`: a
+matmul split whose workers finish together would give the same prompt
+time back at any spin, on every backend.
+
+Main (A) against this tree at 1 ms (R) and at 0.25 ms (H), 6 rounds
+A R H / H R A, 22:09-22:14, `membw` 72.06 GB/s at the end:
+
+| file | A pp ms | R | H | A tg ms | R | H |
+|---|---|---|---|---|---|---|
+| minicpm5-1b | 355.9 | 332.8 (-6.5%) | 261.2 (-26.6%) | 588.2 | -1.5% | +1.2% |
+| llama-3.2-1b | 478.1 | 441.1 (-7.7%) | 391.4 (-18.1%) | 799.4 | -0.2% | +0.4% |
+| qwen3.5-0.8b | 328.8 | 290.9 (-11.5%) | 244.4 (-25.7%) | 679.9 | -2.0% | -1.6% |
+| lfm2.5-1.2b | 467.1 | 421.4 (-9.8%) | 356.6 (-23.7%) | 673.6 | -0.3% | -0.0% |
+| spark-x2.5-1.7b | 774.0 | 697.2 (-9.9%) | 567.0 (-26.8%) | 1405.7 | +0.1% | +0.5% |
+| granite-4.0-350m | 179.7 | 166.6 (-7.3%) | 168.1 (-6.4%) | 326.0 | -2.3% | -2.1% |
+
+So the branch as it stands (R) is prefill -6.5 to -11.5% against main,
+from the chunk, GeGLU and SiLU, with decode flat; the 0.25 ms spin was
+another 10-17 points of that on this box, left on the table on purpose.
+`tests/kcheck` 0 failures; `make check` passes whole.

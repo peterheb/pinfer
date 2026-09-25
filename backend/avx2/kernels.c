@@ -142,18 +142,17 @@ int pn_k_gemv_threads(int n_pool, uint32_t main_type) {
  * neon-dp's there is no width past which it turns over. */
 uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 128; }
 
-/* 0.25 ms, a quarter of the Pi 5's, and inside a narrow band. On the 9950X
- * under WSL2, same binary A B A B, a 512-token prompt at chunk 128: 0.25 ms
- * against 1 ms is prefill -12.7 to -16.8% of ms on five files (-2.5% on
- * granite-4.0-350m) and decode -3.7 to +0.8%, inside its spread. 0.2 and
- * 0.3 ms read the same; 0.4 ms gives the gain back; and 0.15 ms costs decode
- * +22 to +26%, 0.1 ms +64 to +114%, because a worker that parks between two
- * decode matmuls pays a futex wake this VM makes expensive. A prompt's pool
- * workers that finish a matmul early spin through the tail of the others'
- * rows, and spinning cores slow the working ones: 15 threads on PAUSE cost
- * one working thread 3-10% of a compute loop here (backend/avx2/CLIMB.md,
- * 2026-09-24, P1). */
-double pn_k_spin_ms(void) { return 0.25; }
+/* 1 ms, the Pi 5's. On the 9950X under WSL2 at sixteen threads, 0.2-0.3 ms
+ * made a 512-token prompt 7-20% faster, and 0.15 ms made decode 22-26%
+ * slower on the small files: both are the idle tails of the prefill and
+ * decode matmuls, whose static row split leaves the early finishers waiting
+ * 0.1-1 ms (at sixteen threads, not at eight or four, where neither effect
+ * appears). A 0.25 ms budget sat 1.7x above that cliff on one box, and the
+ * cliff is set by how long those tails are and what a park costs, neither
+ * of which this file can know on a slower x86, so the budget that is known
+ * not to cost decode anywhere stays (backend/avx2/CLIMB.md, 2026-09-24,
+ * "The spin, re-measured"). */
+double pn_k_spin_ms(void) { return 1.0; }
 
 /* ------------------------------------------------ activation quantiser -- */
 
