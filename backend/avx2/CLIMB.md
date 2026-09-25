@@ -1130,3 +1130,35 @@ rest is most likely WSL2's vCPU scheduling; bare-metal Linux on the same
 CPU would say. Whether a chunk past 128 pays: that is `PN_CHUNK` in
 `core/pinfer.h`, not this file's. Why Q1's integer min is four times as far
 from fp32 on lfm2.5-350m when it only moves two roundings.
+
+## G1's nll, settled on slices — 2026-09-24
+
+The three reads above put two of three past |t| = 2, and a pooled t does
+not settle that. So the method of `backend/neon/CLIMB.md`, "Verifying the
+Pi 4B branch": **24 slices of ~12 KB**, cut at line boundaries, each scored
+as its own `ppl -c 2048 --dump-nll` window (2048 positions): 13 from
+wikitext-2 test at byte offsets 80k to 1040k (not the 0-40 KB the run above
+used), 3 from README.md, 2 from SPEC.md, 4 of C (`core/forward.c`,
+`serve.c`, `chat.c`, `tokenizer.c`) and 2 of Python
+(`tools/pinfer_tools/convert.py`), interleaved. A = `8cc8b00` (the tree
+before G1), B = `6a733d2` (G1), and a **null**: A built with
+`-ffp-contract=off` across the whole engine (the kernels' intrinsics
+untouched), a change with no expected direction. A repeated run of one
+binary on one slice is md5-identical. d = nll(B) - nll(A); positive is B
+worse. Both Spark files, all 24 slices each.
+
+| | d, nats | `nllcmp`-style t (positions) | **slice-level t** (24) | slices past \|t\| = 2 | sd of slice t |
+|---|---|---|---|---|---|
+| spark-x2.5-1.7b, **G1** | -0.00005 | -0.19 | **-0.18** | 1 (1 +) | 1.05 |
+| spark-x2.5-1.7b, null | -0.00003 | -0.12 | -0.13 | 1 (1 -) | 0.99 |
+| spark-x2.5-4b, **G1** | -0.00015 | -0.50 | **-0.45** | 2 (1 +, 1 -) | 1.22 |
+| spark-x2.5-4b, null | -0.00059 | **-2.10** | -1.68 | 2 (2 -) | 1.32 |
+| both, **G1** (48) | -0.00010 | -0.50 | **-0.47** | 3 of 48 | |
+| both, null (48) | -0.00031 | -1.55 | -1.40 | 3 of 48 | |
+
+No file reaches |t| = 2 at the slice level; G1 reads nearer zero than the
+null on both files, and the null itself crosses |t| = 2 at the position
+level on the 4B. The single slice past 2 on the 1.7B is wikitext at 240k
+(+3.01); on the 4B, `core/serve.c` (+2.01) and wikitext at 560k (-2.37).
+The earlier +2.36 and +2.10 were one text (`ppl.txt`, the pinfer brief)
+read as 8192 correlated positions. **G1 stays.**
