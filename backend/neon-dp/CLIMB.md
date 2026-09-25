@@ -8838,3 +8838,165 @@ asm leaves: prefill 2.5% on lfm2.5-350m (q4_0), 0.8% on minicpm5-1b and
   157 instructions in three binaries). A claim about that loop's speed needs
   the engine's own instructions, as the lifted probe here does, or the
   engine's own clock.
+
+---
+
+# The row hole's threshold under the PMU, on pi5c — 2026-09-24
+
+Board: `pi5c` (192.168.86.114), Pi 5 4 GB, Cortex-A76 r4p1 (MIDR part
+0xd0b), kernel 6.12.25+rpt-rpi-2712, **16 KB pages**, gcc 12.2, `performance`.
+Tree: main `38a1813` plus `tests/pmu` (new) and `tests/rowhole`'s `set=`
+(counters in its cols sweep), both through `tests/pmu.h`. Built in
+`~/pmuwork` on the board. `kernel.perf_event_paranoid` is 2 (the OS default)
+and user-only counting of one's own threads needs nothing more, so no
+sysctl was changed and `perf` is not installed: the counters are opened by
+`perf_event_open(2)` from the tools themselves.
+
+The question the 2026-09-16 section ("The row hole") left: a one-reader q4_1
+row walk in `dot_q4_i8`'s grouped order falls off a cliff at about 1900
+bytes of row, matching no page, way, line or L1 size, and "would want PMU
+counters". The tree has since left q4_1: q4_k and q6_k rows are one
+contiguous run per super-block, q4_0 and q8_0 are a scale run plus a quant
+run, and their decode dots pull the scale run into L1 first (`pn_pull1`).
+
+**The instrument, checked before any hypothesis below was measured.** One
+`rowhole` call at cols 2048 and 4096 on `lfm2.5-1.2b.pnf`, one reader, to
+see that the counters count: on the plain front-to-back read (`lin`)
+`L3D_CACHE_REFILL` (0x2A) is **1.000 per 64-byte line read** and
+`BUS_ACCESS` (0x19) 8.00 (a 64-byte line in eight 8-byte beats, by the
+look of it), and `L1D_TLB_REFILL` 0.004 per line, one per 16 KB page. That
+call also printed the grouped walk at 4096 (it is `rowhole`'s default
+sweep), and its numbers are in the hypotheses' background below; it was one
+reading, and nothing is concluded from it alone.
+
+## Hypotheses, written before measuring
+
+| | |
+|---|---|
+| R11 | **The cliff is gone from today's decode kernels.** `tests/pmu`'s synthetic sweep, one reader, cols 1024 to 12288: q4_k, q6_k (one stream) and q4_0, q8_0 (the scale run pulled) read within 2% of flat GB/s at every width. q4_0 built with `-DPN_Q4_HDR=0` (its two streams in flight together) falls at some width, as q4_1 did; if it does not, two streams are not enough to make the hole |
+| R12 | **The hole is not extra traffic.** In `rowhole`'s grouped walk every line still comes from DRAM once (0x2A = 1.00 per line) and `BUS_ACCESS` is unchanged across the cliff, so the bytes are the same and what falls is how many of them are in flight: memory-level parallelism, i.e. the prefetchers, not the bus |
+| R13 | **Not the TLB.** `L1D_TLB_REFILL` and `DTLB_WALK` stay at one per 16 KB page read either side of the cliff |
+| R14 | **The bend is set by the scale runs' length in lines, not by the row's bytes.** A q4_1 row is d (cols/16 B), m (cols/16 B), q (cols/2 B), and the grouped walk touches d's and m's k-th lines only when q has reached its 8k-th line, i.e. **behind** the stream the prefetcher is following, which by then is a row's worth of lines ahead. While d and m are at most two lines (cols <= 2048, row <= 1280 B) every such touch is to a line the pass over the previous row's end already brought in; from three lines on (cols ~3072, row ~1920 B: the old "about 1900") a touch lands on a line nobody prefetched. Predict: the time and the demand counters (`L1D_CACHE_REFILL` 0x03 and its `_INNER` 0x44 / `_OUTER` 0x45 split, `L2D_CACHE_REFILL` 0x17) bend together at a width where the scale run crosses a line count, and `STALL_BACKEND` (0x24) per line rises with it |
+| R15 | **The A72's prefill finding, asked of the A76** (backend/neon/CLIMB.md, "the A72's long-row gap under the PMU": walking a wide row in 2048-weight slices, each over all of a reader's panels, took 18-26% off the A72's panel at cols 8192). The A76's L1D is 64 KB four-way and its L2 is 512 KB a core with a 2 MB L3 behind, so the panel beside a pass's activations fits L1 to about twice the A72's width, while the chunk's block (655 KB at 8192, T = 64) is past the L2 and inside the L3. Predict `tests/pmu kslice=2048` against the plain order at T = 64: **flat to 2048, -3 to -10% at 8192 and more at 12288**, the gain tracking `L2D_CACHE_REFILL` (0x17) rather than L1 refills |
+
+(R15 was added after R11-R14 had been measured and before its own run.)
+
+## R11: today's decode kernels have no cliff, and the pull is why (19:14-19:16, 47.2 -> 51.6 C)
+
+`tests/pmu`, one reader, a synthetic matrix of each type at every width from
+1024 to 12288 in steps of 256, 256 MB a pass, five passes after a warm one.
+`-DPN_Q4_HDR=0 -DPN_Q8_HDR=0` is the same tree with the scale-run pull
+compiled out (md5 checked distinct: `4f4da91b` against `cabc1f1b`). 0x0 and
+2400 MHz at both ends of every window here.
+
+| type (row bytes at 1024 / 12288) | GB/s, cols 1024-4608 | GB/s, 5120-12288 | L1 demand refills per line |
+|---|---|---|---|
+| q4_k (576 / 6912) | 7.38-7.51 | 7.33-7.51 | 0.06-0.08 |
+| q6_k (840 / 10080) | 7.05-7.13 | 7.00-7.09 | 0.07-0.08 |
+| q4_0, pulled (576 / 6912) | 8.98-9.48 | 9.05-9.51 (9.1-9.2 past 9216) | 0.07-0.13 |
+| **q4_0, not pulled** | 9.12-9.47 | **7.11-8.35** | 0.07 -> 0.15 -> 0.30 |
+| q8_0, pulled (1088 / 13056) | 13.28-13.46 | 12.77-13.30 | 0.85-0.94 |
+| **q8_0, not pulled** | 11.97-13.42, alternating | **10.26-11.62** | 0.92 -> 0.46 |
+
+**R11 holds.** The shipping kernels are flat across every width (q4_k 2.4%
+end to end, q6_k 1.9%), with a -2 to -4% taper past 6 KB rows on the two
+pulled types. Two things qualify it. At one reader q4_k, q6_k and q4_0 are
+bound by the dot, not the bus (7.0-9.5 GB/s against 13.8): a core that slow
+leaves the prefetcher every line in time (0.06-0.13 demand refills a line)
+and could not show a memory cliff whatever the pattern. q8_0 is the one
+decode kernel at the bus, and it is flat because of the pull: without it
+q8_0 falls 13-23% past 5 KB rows (cols 5120 on), and q4_0, a scale run and a quant run like
+q8_0, falls 12-25% from 2880-byte rows (cols 5120) on. **Two streams are
+enough to make the hole**, and the 2026-09-16 pull, measured then on q4_1
+and q8_0, is what keeps it out of q4_0 today.
+
+The verify chunk (`gemm_small`, T = 4, which has no pull): one reader, q8_0
+6.1-6.5 GB/s to 8 KB rows and 5.7-6.3 past (L1 refills 0.07 -> 4.1 per 1024
+MACs as four columns' activations and three rows of look-ahead outgrow the
+64 KB L1), q4_0 2.7-3.1 flat; four readers 9.8-15.4 GB/s with no trend in
+width (passes of ~20 ms: noisy). No cliff to find there, so the "What is
+left" item that expected one in `gemm_small` is answered no.
+
+## R12 and R13 hold; R14 is refuted; the threshold is the prefetcher's share
+
+`tests/rowhole set=mem` and `set=rd`, one reader, cols 1024 to 6144 in steps
+of 128, five passes over `lfm2.5-1.2b.pnf` (727 MB) a mode, counts per 64 B
+line read. The grouped walk (`grp`, the q4_1 kernel's order), and beside it
+the same bytes front to back (`lin`) and with the scale runs pulled first
+(`pre`):
+
+| cols (row B) | grp / lin | grp: L1 demand refills | of which from DRAM (0x45) / from L2-L3 (0x44) | L2 demand refills | `STALL_BACKEND` |
+|---|---|---|---|---|---|
+| 1024 (640) | 1.00 | 0.98 | 0.90 / 0.09 | 0.91 | 5.3 |
+| 2048 (1280) | 1.00 | 0.89 | 0.75 / 0.15 | 0.85 | 5.6 |
+| 2560 (1600) | 1.00 | 0.79 | 0.67 / 0.12 | 0.85 | 5.7 |
+| 2944 (1840) | 1.00 | 0.75 | 0.61 / 0.14 | 0.79 | 5.8 |
+| **3072 (1920)** | **0.94** | **0.61** | 0.42 / 0.19 | 0.58 | 6.6 |
+| 3584 (2240) | 0.91 | 0.58 | 0.41 / 0.17 | 0.54 | 7.0 |
+| 3840 (2400) | 0.81 | 0.49 | 0.31 / 0.18 | 0.43 | 8.6 |
+| **4096 (2560)** | **0.585** | **0.39** | 0.20 / 0.20 | 0.29 | 13.9 |
+| 5120 (3200) | 0.69 | 0.33 | 0.14 / 0.20 | 0.25 | 11.0 |
+| 6144 (3840) | 0.78 | 0.44 | 0.23 / 0.22 | 0.32 | 9.2 |
+| `lin`, every width | 1 | 0.96-1.00 | 0.83-0.89 / 0.11-0.13 | 0.87-0.91 | 6.3-7.2 |
+| `pre`, every width | 1.00 | 0.95-0.99 | 0.84-0.94 / 0.05-0.13 | 0.86-0.94 | 4.8-5.5 |
+
+In every mode and at every width `L3D_CACHE_REFILL` reads **1.000** per
+line (1.023 at most, on one plain read) and `BUS_ACCESS_RD` **4.002** (4.09), and `L2D_TLB_REFILL` 0.004 (one per
+16 KB page). **R12 holds**: the hole moves not one byte more or less over
+the bus. **R13 holds**: not the TLB.
+
+**R14 is refuted in its shape.** The bend is not a step at a scale-run line
+count. What the counts show instead is continuous. A demand refill is a
+line the core asked for before anything else did, so one minus that
+column is the share of the lines a prefetcher fetched first. On the plain
+read the core fetches 96-100% of its lines itself at every width, and with
+the scale runs pulled 95-99%. On the grouped walk the prefetcher's share grows
+smoothly with the row: **2% at 640-byte rows, 11% at 1280, 25% at 1840**,
+with the bandwidth unchanged at 13.8 GB/s all the way, and then the time
+breaks at 1920 bytes, where the share reaches 39%. Past that, grouped
+bandwidth falls in step with it: 61% at 2560 bytes, where the walk runs at
+0.585 of the plain read, and the cycles per line the core stalls on its
+back end (0x24) double. The slow runs are not reading more; the prefetcher
+is fetching more of what they read, and a core whose lines are the
+prefetcher's gets fewer of them per microsecond than one that misses on
+them itself. Two rows that start on a line boundary are the deepest points of their
+neighbourhoods: 1920 B (0.94 against 0.99-1.00 either side) and 2560 B
+(0.585 against 0.77 and 0.72); 2240 B is not (0.915 against 0.97 and 0.855).
+
+So the ~1900 bytes is not the size of any structure. It is where the
+prefetcher's share of a three-stream walk, rising with the row's length
+(longer runs give its stream detection longer to train before each row
+restarts them), passes about a third of the lines. A single stream (`lin`,
+`pre`, q4_k, q6_k) never hands it that share at any length, which is why
+the pull works and why a q4_k row "has no row hole". This is inference
+from the counts about a mechanism the A76's PMU does not count directly:
+there is no prefetch event in the A76's list (Linux's
+`pmu-events/arch/arm64/arm/cortex-a76`), so the share is read as the lines
+demand did not refill. Two readers, same sweep in steps of 256: the plain
+read already hands the prefetcher 48% of its lines at full bandwidth (each
+core needs only half of it), and the grouped walk's hole is the 3840-5120
+band (0.89-0.98), where its share is 52-65%, though 5376-6144 run level at
+54-61%: at two readers a core needs half the bus, and a high share is not
+by itself a loss there. The engine threshold
+lower than the probe's (MiniCPM5's 1280-byte rows gaining 2.5%) fits the
+same reading, since a core busy with the dot runs further behind its own
+misses, but it was not measured here.
+
+## R15 refuted: the A76 has no long-row prefill gap (19:29, 48.3 -> 58.7 C)
+
+`tests/pmu`, T = 64, 1 GMAC a pass (the passes are 2-8 ms here, so times are
+noisy and the cycles are the reading), seven passes:
+
+| cycles per 1024 MACs | q4_k, 1 reader | q4_k, 4 | q6_k, 1 | q6_k, 4 |
+|---|---|---|---|---|
+| cols 2048 | 68.3 | 68.8 | 80.0 | 80.7 |
+| 4096 | 67.9 | 67.9 | 79.4 | 79.5 |
+| 8192 | 69.2 | 69.7 | 78.4 | 78.9 |
+| 12288 | 69.1 | 70.9 | 79.2 | 82.8 |
+| 8192, `kslice=2048` | 70.3 (+1.7%) | 71.5 (+2.5%) | 83.6 (+6.7%) | 84.6 (+7.1%) |
+
+Flat within 6% from 2048 to 12288, with L1 refills 1.1-2.2 per 1024 MACs
+(the A72's were 6-9), and the slice order costs 2-7%. The A76's 64 KB
+four-way L1 holds a panel and its activation streams at every width here,
+and its L2 misses land in the L3. **neon-dp keeps its order**; the A72's
+fix does not carry.

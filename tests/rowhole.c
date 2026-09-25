@@ -19,6 +19,8 @@
  *     sweep=perm                       all six stream orders
  *     sweep=mode                       one, two and three streams in flight
  *     sweep=th                         one to four readers
+ *     set=mem                          and the core's event counters in the
+ *                                      cols sweep (tests/pmu.h), per 64 B read
  *
  * Modes (bytes counted are the bytes actually read):
  *   lin  whole row front to back            - the repacked/interleaved layout
@@ -47,6 +49,8 @@
 #include <sys/stat.h>
 #include <stdatomic.h>
 
+#include "pmu.h"
+
 enum { M_LIN, M_GRP, M_Q, M_QD, M_QM, M_DM, M_SEQ, M_PRE, M_CHK, M_PRF, M_N };
 static const char *m_name[M_N] = { "lin", "grp", "q", "qd", "qm", "dm", "seq", "pre", "chk", "prf" };
 
@@ -60,6 +64,9 @@ static int g_nth, g_mode;
 static uint32_t g_chunk = 16;
 static size_t g_rows, g_bytes;         /* bytes actually read in one pass */
 static _Atomic uint64_t g_acc;
+static pmu_ev g_ev[PMU_MAX];
+static int g_nev;
+static _Atomic uint64_t g_cnt[PMU_MAX];   /* summed over readers and reps */
 
 static double now_ms(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -78,6 +85,8 @@ static void *worker(void *arg) {
     size_t r0 = per * (size_t)id, r1 = r0 + per;
     if (r1 > g_rows) r1 = g_rows;
     uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+    pmu_group pg = { .n = 0 };
+    if (g_nev && pmu_open(&pg, g_ev, g_nev) == 0) pmu_start(&pg);
     for (size_t r = r0; r < r1; r++) {
         const char *row = g_map + r * g_pitch;
         const uint64_t *wd = (const uint64_t *)(const void *)(row + g_od);
@@ -182,6 +191,12 @@ static void *worker(void *arg) {
         }
     }
     atomic_fetch_add(&g_acc, a0 + a1 + a2 + a3);
+    if (pg.n) {
+        uint64_t c[PMU_MAX] = {0};
+        pmu_stop(&pg, c);
+        for (int e = 0; e < g_nev; e++) atomic_fetch_add(&g_cnt[e], c[e]);
+        pmu_close(&pg);
+    }
     return NULL;
 }
 
@@ -203,6 +218,7 @@ static double run(int mode, int reps) {
     if (reps > 64) reps = 64;
     g_mode = mode;
     g_bytes = mode_bytes(mode) * g_rows;
+    for (int e = 0; e < g_nev; e++) atomic_store(&g_cnt[e], 0);
     for (int i = 0; i < reps; i++) {
         pthread_t th[16];
         atomic_store(&g_acc, 0);
@@ -213,6 +229,15 @@ static double run(int mode, int reps) {
     }
     qsort(v, (size_t)reps, sizeof v[0], cmpd);
     return v[reps / 2];
+}
+
+/* the last run()'s counters, per 64 bytes read */
+static void print_counts(const char *mode, int reps) {
+    printf("    %-4s", mode);
+    for (int e = 0; e < g_nev; e++)
+        printf(" %s %.3f", g_ev[e].name,
+               (double)atomic_load(&g_cnt[e]) / reps / ((double)g_bytes / 64));
+    printf("\n");
 }
 
 /* geometry for a q4_1 row of `cols` columns, with an optional stride and a
@@ -266,6 +291,8 @@ int main(int argc, char **argv) {
     const char *perm  = kvs(argc, argv, "perm", "dmq");
     const char *mname = kvs(argc, argv, "mode", "grp");
     const char *sweep = kvs(argc, argv, "sweep", NULL);
+    const char *set   = kvs(argc, argv, "set", NULL);
+    if (set && !(g_nev = pmu_pick(set, g_ev))) { fprintf(stderr, "no event set %s\n", set); return 1; }
 
     int mode = M_GRP;
     for (int i = 0; i < M_N; i++) if (!strcmp(mname, m_name[i])) mode = i;
@@ -289,7 +316,12 @@ int main(int argc, char **argv) {
                "cols", "rowB", "linear", "grouped", "g/l", "pre", "p/l");
         for (long c = lo; c <= hi; c += step) {
             geometry((uint32_t)c, pitch, perm);
-            double l = run(M_LIN, reps), g = run(M_GRP, reps), p = run(M_PRE, reps);
+            double l = run(M_LIN, reps);
+            if (g_nev) print_counts("lin", reps);
+            double g = run(M_GRP, reps);
+            if (g_nev) print_counts("grp", reps);
+            double p = run(M_PRE, reps);
+            if (g_nev) print_counts("pre", reps);
             printf("%6ld %8zu %9.2f %9.2f %9.3f %9.2f %9.3f%s\n",
                    c, g_rowb, l, g, g / l, p, p / l, g / l < 0.97 ? "  <<" : "");
             fflush(stdout);

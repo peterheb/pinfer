@@ -71,6 +71,13 @@ else ifeq ($(BACKEND),neon)
   else
     BFLAGS := -march=armv8-a
   endif
+  # An A53 (Pi 3, Zero 2 W) builds without the sliced prefill path, which
+  # gains nothing there and costs its gcc 14 build 2% of prefill by being
+  # present (backend/neon/kernels.c, PN_KSLICE). Asked of /proc/cpuinfo
+  # because gcc 14 resolves -mtune=native to nothing on this core.
+  ifeq ($(shell grep -m1 -c 'CPU part.*0xd03' /proc/cpuinfo 2>/dev/null),1)
+    BFLAGS += -DPN_NO_KSLICE
+  endif
 else ifeq ($(BACKEND),avx2)
   # The ISA the file asks for and nothing else: AVX2 + FMA for the int8 dot
   # and the fp32 paths, F16C for the KV cache. Pinned rather than -march=native
@@ -190,11 +197,16 @@ tests/rowbw: tests/rowbw.c
 
 # rowhole is rowbw with every quantity the hole could track on its own knob:
 # the row stride, the three stream offsets, how many streams are in flight.
-tests/rowhole: tests/rowhole.c
+tests/rowhole: tests/rowhole.c tests/pmu.h
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/rowhole.c $(LDFLAGS)
 
 tests/resident: tests/resident.c
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/resident.c $(LDFLAGS)
+
+# gemvbench's call under the core's own event counters (perf_event_open):
+# cache, TLB and bus refills per byte or per MAC. Linux only.
+tests/pmu: tests/pmu.c tests/pmu.h $(KCHECK_OBJ)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/pmu.c $(KCHECK_OBJ) $(LDFLAGS)
 
 # One decode step's matmuls and nothing else, over a real file.
 tests/gemvbench: tests/gemvbench.c $(KCHECK_OBJ)
@@ -383,7 +395,7 @@ clean:
 	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d core/webpage.h \
 	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/chunkbench \
 	      tests/jsoncheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
-	      tests/isabench tests/resident tests/q4kbench tests/rowhole
+	      tests/isabench tests/resident tests/q4kbench tests/rowhole tests/pmu
 
 -include $(wildcard core/*.d arch/*.d backend/*/*.d)
 .PHONY: clean check check-c check-inline check-snap check-json check-kquant check-python check-native remote
