@@ -110,7 +110,6 @@ typedef struct pn_model {
     pn_header  hdr;
     void      *map;
     size_t     map_size;
-    int        fd;
     const pn_param       *params;
     const pn_tensor_desc *descs;
     const struct pn_arch *arch;
@@ -648,7 +647,8 @@ void pn_parallel_for(uint32_t n, uint32_t work,
 /* ---------------------------------------------------------------- utils -- */
 
 void   pn_die(const char *fmt, ...);
-void  *pn_alloc(size_t n);          /* 64-byte aligned, zeroed, or dies */
+void  *pn_alloc(size_t n);          /* zeroed, or dies; 64-byte aligned but
+                                     * on Windows (core/os_win.c says why) */
 double pn_time_ms(void);
 int    pn_nthreads(void);
 void   pn_set_nthreads(int n);

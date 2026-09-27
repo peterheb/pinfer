@@ -36,7 +36,15 @@ protocol is printed next to the number with the date and tree it was taken on.
 make                         # backend detected: neon-dp / neon / ref
 make BACKEND=ref             # scalar C, for a laptop
 make ARCH="llama lfm2"       # only these families (default: all three)
+make win_x64                 # build/win_x64/pinfer.exe   (avx2)
+make win_arm64               # build/win_arm64/pinfer.exe (neon-dp, Snapdragon)
 ```
+
+The Windows builds cross-compile from Linux or WSL with
+[llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on the `PATH`, and the
+result is one `.exe` that needs nothing but Windows 10 or later: copy it and a
+`.pnf` to the machine and run it. `make win_x64_check` runs kcheck, snapcheck
+and jsoncheck as `.exe` files through WSL.
 
 Then a model file. The converter is Python — numpy and nothing else:
 
@@ -1634,6 +1642,10 @@ core/generate.c     one generation step, shared by the chat loop and the server
 core/adapters.c     steering vectors and LoRA, and the two hook points
 core/serve.c        the HTTP server, including OpenAI `logprobs`
 core/cli.c          chat, run, serve, bench, ppl, logits, tokenize, info
+core/os.h           what the engine asks of the OS: map a file, count cores,
+                    the terminal, sockets
+core/os_posix.c     ... answered with mmap, sysconf and BSD sockets
+core/os_win.c       ... and with MapViewOfFile, the console API and Winsock
 arch/llama.c        RMSNorm, GQA, RoPE, SwiGLU
 arch/spark.c        3:1 sliding/full attention, per-type RoPE, head gate, GeGLU
 arch/lfm2.c         6 attention layers and 10 gated short-conv layers
@@ -1814,4 +1826,6 @@ Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
 - Conversion needs Python and a machine with the checkpoint on it. That is the
   price of not carrying a GGUF reader and a quantizer in C, and it is why the
   published `.pnf` files matter.
-- POSIX only. Windows users build under WSL.
+- Linux, macOS and Windows 10+ (x64 and arm64), and nothing that needs a
+  runtime beyond the C library. The Windows `.exe` is cross-built; there is no
+  MSVC build, because MSVC takes no inline asm on either target.

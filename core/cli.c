@@ -18,6 +18,7 @@
 #include "kernels.h"   /* pn_k_gemv_threads, for the readers line in bench */
 #include "tokdata.h"
 #include "json.h"
+#include "os.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -26,7 +27,6 @@
 #include <math.h>
 #include <signal.h>
 #include <unistd.h>
-#include <sys/ioctl.h>
 
 static volatile sig_atomic_t g_interrupt = 0;
 static void on_sigint(int s) { (void)s; g_interrupt = 1; }
@@ -39,16 +39,8 @@ static void on_sigint(int s) { (void)s; g_interrupt = 1; }
  * deciding whether it still fits on this line.
  *
  * Wrapping is off when stdout is not a terminal, so pipes and redirects get
- * exactly the bytes the model produced.
+ * exactly the bytes the model produced: pn_term_cols() says 0.
  */
-static int term_width(void) {
-    if (!isatty(STDOUT_FILENO)) return 0;
-    struct winsize ws;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 20) return ws.ws_col;
-    const char *c = getenv("COLUMNS");
-    if (c) { int n = atoi(c); if (n > 20) return n; }
-    return 80;
-}
 
 /* Columns a codepoint occupies. One, except for the CJK and emoji ranges,
  * which are two - these models write Chinese, so it matters. */
@@ -72,7 +64,7 @@ typedef struct {
     int      need;
 } wrapper;
 
-static void wrap_init(wrapper *w) { memset(w, 0, sizeof *w); w->width = term_width(); }
+static void wrap_init(wrapper *w) { memset(w, 0, sizeof *w); w->width = pn_term_cols(); }
 
 static void wrap_word(wrapper *w) {
     if (!w->wn) return;
@@ -90,7 +82,7 @@ static void wrap_put(wrapper *w, const char *s, int n) {
             wrap_word(w);
             fputc('\n', stdout);
             w->col = 0;
-            w->width = term_width();   /* the window may have been resized */
+            w->width = pn_term_cols();   /* the window may have been resized */
             continue;
         }
         if (b == ' ' || b == '\t') {
@@ -124,7 +116,8 @@ static void wrap_done(wrapper *w) { wrap_word(w); fflush(stdout); }
  * `--file /dev/stdin` is how a prompt arrives from a pipe, and a pipe has no
  * size to ask for. */
 static char *read_file(const char *path, size_t *len) {
-    FILE *f = fopen(path, "rb");
+    /* by name, because Windows has no /dev/stdin to open */
+    FILE *f = strcmp(path, "/dev/stdin") ? fopen(path, "rb") : stdin;
     if (!f) pn_die("cannot open %s", path);
     size_t cap = 65536, n = 0;
     char *buf = pn_alloc(cap);
@@ -701,19 +694,21 @@ static int cmd_model(int argc, char **argv, int force_chat) {
         int always    = pn_chat_think_spec(m.chat_id, 0, o.effort, &probe);
         int tty = isatty(STDERR_FILENO);
         #define CMD(s) (tty ? "\033[36m" s "\033[0m" : s)
+        char eof[32];
+        snprintf(eof, sizeof eof, tty ? "\033[36m%s\033[0m" : "%s", pn_eof_key);
         char thk[64] = "";
         if (can_think && !always)
             snprintf(thk, sizeof thk, " %s %s reasoning,", CMD("/think"),
                      o.thinking ? "disables" : "enables");
         fprintf(stderr, "\nChat with %s. %s starts a new conversation,%s\n"
                         "%s or %s quits, %s stops generating.%s\n\n",
-                m.hdr.name, CMD("/new"), thk, CMD("/quit"), CMD("Ctrl-D"),
+                m.hdr.name, CMD("/new"), thk, CMD("/quit"), eof,
                 CMD("Ctrl-C"), always ? " This model always reasons." : "");
         #undef CMD
         for (;;) {
             fputs("> ", stderr);
             fflush(stderr);
-            if (!fgets(line, sizeof line, stdin)) break;
+            if (!pn_read_line(line, sizeof line)) break;
             size_t ln = strlen(line);
             while (ln && (line[ln - 1] == '\n' || line[ln - 1] == '\r')) line[--ln] = 0;
             if (!ln) continue;
@@ -1451,6 +1446,7 @@ static int cmd_info(int argc, char **argv) {
 /* ---------------------------------------------------------------- main -- */
 
 int main(int argc, char **argv) {
+    pn_console_init();
     if (argc < 2) usage();
     if (!strcmp(argv[1], "serve"))    return pn_serve_main(argc - 1, argv + 1);
     if (!strcmp(argv[1], "bench"))    return cmd_bench(argc - 2, argv + 2);

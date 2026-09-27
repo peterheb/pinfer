@@ -1,0 +1,216 @@
+/* core/os.h on Windows 10 and later, x64 and arm64. Each function does what
+ * its twin in os_posix.c does; the comments here are only about where
+ * Windows differs. */
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <io.h>
+#include <fcntl.h>
+
+#include "pinfer.h"
+#include "os.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* The C runtime has no aligned allocation that plain free() can release
+ * (_aligned_malloc wants _aligned_free), and the tree frees and reallocs
+ * these with the plain calls. So Windows gets the runtime's own 16 bytes:
+ * no kernel reads these with an aligned load, and kcheck runs on the
+ * Windows build to keep it that way. */
+void *pn_alloc(size_t n) {
+    void *p = calloc(1, n ? n : 1);
+    if (!p) pn_die("out of memory (%zu)", n);
+    return p;
+}
+
+double pn_time_ms(void) {
+    static LARGE_INTEGER hz;
+    LARGE_INTEGER t;
+    if (!hz.QuadPart) QueryPerformanceFrequency(&hz);
+    QueryPerformanceCounter(&t);
+    return (double)t.QuadPart * 1e3 / (double)hz.QuadPart;
+}
+
+/* ------------------------------------------------------------ mapping -- */
+
+/* A view keeps its file open by itself, so both handles close here. */
+void *pn_map_file(const char *path, size_t *size, const char **why) {
+    static char msg[64];
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) *why = "No such file or directory";
+        else { snprintf(msg, sizeof msg, "cannot open (error %lu)", e); *why = msg; }
+        return NULL;
+    }
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 0) {
+        CloseHandle(f);
+        *why = "empty file";
+        return NULL;
+    }
+    HANDLE m = CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL);
+    void *p = m ? MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0) : NULL;
+    DWORD e = GetLastError();
+    if (m) CloseHandle(m);
+    CloseHandle(f);
+    if (!p) { snprintf(msg, sizeof msg, "cannot map (error %lu)", e); *why = msg; return NULL; }
+    *size = (size_t)sz.QuadPart;
+    return p;
+}
+
+void pn_unmap(void *p, size_t n) { (void)n; UnmapViewOfFile(p); }
+
+void pn_map_willneed(void *p, size_t n) {
+    WIN32_MEMORY_RANGE_ENTRY r = { p, n };
+    PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0);
+}
+
+/* ---------------------------------------------------------------- cpus -- */
+
+int pn_os_cores(void) {
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
+    char *buf = len ? malloc(len) : NULL;
+    int cores = 0;                  /* one RelationProcessorCore record each */
+    if (buf && GetLogicalProcessorInformationEx(RelationProcessorCore,
+                   (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)buf, &len))
+        for (DWORD at = 0; at < len;
+             at += ((SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(buf + at))->Size)
+            cores++;
+    free(buf);
+    return cores > 0 ? cores : 1;
+}
+
+/* ------------------------------------------------------------ terminal -- */
+
+const char *pn_eof_key = "Ctrl-Z";
+
+/* Bytes out as the model wrote them: UTF-8 to the console, no \r added to a
+ * pipe, and the colour escapes the chat prompt uses switched on. argv and
+ * file names arrive as UTF-8 because the manifest linked into the .exe
+ * (core/win.manifest) asks for that code page. */
+void pn_console_init(void) {
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+    HANDLE h[2] = { GetStdHandle(STD_OUTPUT_HANDLE), GetStdHandle(STD_ERROR_HANDLE) };
+    DWORD mode;
+    for (int i = 0; i < 2; i++)
+        if (GetConsoleMode(h[i], &mode))
+            SetConsoleMode(h[i], mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+}
+
+int pn_term_cols(void) {
+    CONSOLE_SCREEN_BUFFER_INFO ci;
+    if (!_isatty(_fileno(stdout))) return 0;
+    if (!GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &ci)) return 0;
+    int w = ci.srWindow.Right - ci.srWindow.Left + 1;
+    return w > 20 ? w : 80;
+}
+
+/* A console hands a byte reader its own code page, and even with that set to
+ * UTF-8 some hosts drop everything outside ASCII, so a console is read as
+ * UTF-16 and converted. A pipe is bytes, as everywhere. */
+char *pn_read_line(char *buf, int size) {
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode;
+    if (!GetConsoleMode(in, &mode)) return fgets(buf, size, stdin);
+    int at = 0;
+    wchar_t w[1024];
+    DWORD n = 0, keep = 0;          /* a high surrogate held for the next read */
+    while (at < size - 8) {
+        if (!ReadConsoleW(in, w + keep, 1023 - keep, &n, NULL) || !n) break;
+        n += keep;
+        if (!at && w[0] == 0x1A) return NULL;          /* Ctrl-Z, Enter */
+        keep = (w[n - 1] >= 0xD800 && w[n - 1] <= 0xDBFF);
+        int k = WideCharToMultiByte(CP_UTF8, 0, w, (int)(n - keep), buf + at,
+                                    size - 1 - at, NULL, NULL);
+        if (k <= 0) break;
+        at += k;
+        if (keep) w[0] = w[n - 1];
+        if (buf[at - 1] == '\n') break;
+    }
+    buf[at] = 0;
+    return at ? buf : NULL;
+}
+
+/* ------------------------------------------------------------- sockets -- */
+
+/* Winsock hands out SOCKETs, which are pointer-sized; the values fit in an
+ * int in practice and INVALID_SOCKET becomes -1 on the way through. It has
+ * its own error variable and no signals, so nothing here retries. */
+
+static const char *wsa_error(void) {
+    static char m[32];
+    snprintf(m, sizeof m, "Winsock error %d", WSAGetLastError());
+    return m;
+}
+
+int pn_sock_listen(const char *host, int port, int backlog, const char **why) {
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa)) { *why = "WSAStartup failed"; return -1; }
+    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) { *why = wsa_error(); return -1; }
+    /* TIME_WAIT does not block a restart here, and SO_REUSEADDR would let a
+     * second server share the port silently: ask for it exclusively instead. */
+    BOOL one = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof one);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((u_short)port);
+    sa.sin_addr.s_addr = inet_addr(host);
+    if (bind(s, (struct sockaddr *)&sa, sizeof sa) || listen(s, backlog)) {
+        *why = wsa_error();
+        closesocket(s);
+        return -1;
+    }
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    return (int)s;
+}
+
+int pn_sock_accept(int ls) {
+    SOCKET s = accept((SOCKET)ls, NULL, NULL);
+    if (s == INVALID_SOCKET) return -1;
+    BOOL one = TRUE;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    return (int)s;
+}
+
+int pn_sock_send(int fd, const char *b, size_t n) {
+    return send((SOCKET)fd, b, n > INT_MAX ? INT_MAX : (int)n, 0);
+}
+
+int pn_sock_recv(int fd, char *b, size_t n) {
+    return recv((SOCKET)fd, b, n > INT_MAX ? INT_MAX : (int)n, 0);
+}
+
+int pn_sock_would_block(void) { return WSAGetLastError() == WSAEWOULDBLOCK; }
+
+void pn_sock_blocking(int fd, int send_timeout_s) {
+    DWORD ms = (DWORD)send_timeout_s * 1000;     /* a DWORD of ms, not a timeval */
+    setsockopt((SOCKET)fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&ms, sizeof ms);
+    u_long nb = 0;
+    ioctlsocket((SOCKET)fd, FIONBIO, &nb);
+}
+
+void pn_sock_close(int fd) { closesocket((SOCKET)fd); }
+
+int pn_sock_wait(const int *fd, int *ready, int n, int ms) {
+    WSAPOLLFD pf[64];
+    if (n > 64) n = 64;
+    for (int i = 0; i < n; i++) { pf[i].fd = (SOCKET)fd[i]; pf[i].events = POLLRDNORM; pf[i].revents = 0; }
+    int r = WSAPoll(pf, (ULONG)n, ms);
+    for (int i = 0; i < n; i++) ready[i] = r > 0 && pf[i].revents != 0;
+    return r > 0 ? r : 0;
+}

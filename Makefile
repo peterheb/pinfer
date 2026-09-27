@@ -6,6 +6,7 @@
 #   make BACKEND=neon             ARMv8.0 NEON: Pi 4, Pi 3, Pi Zero 2 W
 #   make BACKEND=avx2             x86-64 AVX2 + FMA + F16C: desktops, WSL
 #   make ARCH="llama lfm2"        only these architectures (default: all)
+#   make win_x64 / win_arm64      build/win_*/pinfer.exe, cross-built with llvm-mingw
 #   make check                    host-side tests on the ref backend
 #   make check-c / check-python   just the compiler half / just the model half
 #   make check-inline             the inline budget is still on (see LTOFLAGS)
@@ -19,6 +20,22 @@
 
 CC ?= gcc
 
+# Where objects and binaries go: in the tree for a native build, under
+# build/<target>/ for a cross build, so the two never share a .o.
+B ?=
+
+# The operating system is the compiler's target, not the build host's, so a
+# Windows .exe can be built from Linux. core/os_posix.c or core/os_win.c.
+TRIPLE := $(shell $(CC) -dumpmachine 2>/dev/null)
+ifneq ($(findstring mingw,$(TRIPLE))$(findstring windows,$(TRIPLE)),)
+  OS  := win
+  EXE := .exe
+else
+  OS  := posix
+  EXE :=
+endif
+.DEFAULT_GOAL := $(B)pinfer$(EXE)
+
 ARCH ?= llama spark lfm2 qwen35
 
 # Backend detection: aarch64 with the dot-product extension gets neon-dp,
@@ -26,7 +43,17 @@ ARCH ?= llama spark lfm2 qwen35
 # avx2, everything else gets ref. The question is always asked of the compiler
 # rather than of /proc, because what matters is what it will emit.
 UNAME_M := $(shell uname -m)
-ifneq ($(filter aarch64 arm64,$(UNAME_M)),)
+ifeq ($(OS),win)
+  # Cross-built, so nothing native to ask. Every Windows 11 arm64 machine has
+  # SDOT and fp16 (Snapdragon 850 and later; the ARMv8.0 835 only ever ran
+  # Windows 10), and every x86-64 worth running this on has AVX2: the
+  # Celeron N95-N150 class does.
+  ifneq ($(filter aarch64%,$(TRIPLE)),)
+    BACKEND ?= neon-dp
+  else
+    BACKEND ?= avx2
+  endif
+else ifneq ($(filter aarch64 arm64,$(UNAME_M)),)
   DOTPROD := $(shell $(CC) -mcpu=native -dM -E - </dev/null 2>/dev/null | grep -c __ARM_FEATURE_DOTPROD)
   ifeq ($(DOTPROD),1)
     BACKEND ?= neon-dp
@@ -93,7 +120,11 @@ endif
 # _DEFAULT_SOURCE; macOS hides its equivalents behind _DARWIN_C_SOURCE. A file
 # that wants more than that says so itself, which is why this is not
 # _GNU_SOURCE: defining it here as well would clash with the ones that do.
-ifeq ($(shell uname -s),Darwin)
+ifeq ($(OS),win)
+  # Windows 10 for PrefetchVirtualMemory; mingw keeps localtime_r behind
+  # _POSIX_C_SOURCE as glibc does.
+  PLATFLAGS := -D_WIN32_WINNT=0x0A00 -D_POSIX_C_SOURCE=200809L
+else ifeq ($(shell uname -s),Darwin)
   PLATFLAGS := -D_DARWIN_C_SOURCE
 else
   PLATFLAGS := -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L
@@ -141,24 +172,53 @@ endif
 CFLAGS  ?= $(OPT) $(LTOFLAGS) $(BFLAGS) -std=gnu11 -ffp-contract=fast \
            -Wall -Wextra -Wno-unused-result
 LDFLAGS ?= -lm -lpthread
+ifeq ($(OS),win)
+  # Static, so the .exe needs no winpthread DLL beside it: one file to copy.
+  LDFLAGS += -lws2_32 -static
+endif
 
 ARCH_DEFS := $(foreach a,$(ARCH),-DPN_ARCH_$(shell echo $(a) | tr a-z A-Z))
 INC := -Icore -Ibackend
 
-CORE_SRC := $(wildcard core/*.c)
+CORE_SRC := $(filter-out core/os_%.c,$(wildcard core/*.c)) core/os_$(OS).c
 ARCH_SRC := $(foreach a,$(ARCH),arch/$(a).c)
 BACK_SRC := $(wildcard backend/$(BACKEND)/*.c)
 SRC := $(CORE_SRC) $(ARCH_SRC) $(BACK_SRC)
-OBJ := $(SRC:.c=.o)
+OBJ := $(SRC:%.c=$(B)%.o)
 
-pinfer: $(OBJ)
+# On Windows, a manifest that makes the process's code page UTF-8, so argv
+# and file names arrive the way every other file in core/ expects them.
+ifeq ($(OS),win)
+  WINDRES ?= $(subst clang,windres,$(CC))
+  OBJ += $(B)core/win.res.o
+$(B)core/win.res.o: core/win.rc core/win.manifest
+	@mkdir -p $(dir $@)
+	cd core && $(WINDRES) win.rc -o $(abspath $@)
+endif
+
+$(B)pinfer$(EXE): $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 DEFS := $(PLATFLAGS) $(ARCH_DEFS) -DPN_BACKEND=\"$(BACKEND)\" \
         -DPN_BFLAGS='"$(BFLAGS)"'
 
-%.o: %.c
+$(B)%.o: %.c
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -MMD -MP -c $< -o $@
+
+# Windows from Linux or WSL with llvm-mingw (github.com/mstorsjo/llvm-mingw):
+# one clang for both targets, GNU inline asm and all. WSL runs the result.
+WIN_X64_CC   ?= x86_64-w64-mingw32-clang
+WIN_ARM64_CC ?= aarch64-w64-mingw32-clang
+win_x64:
+	$(MAKE) CC=$(WIN_X64_CC) B=build/win_x64/ build/win_x64/pinfer.exe
+win_arm64:
+	$(MAKE) CC=$(WIN_ARM64_CC) B=build/win_arm64/ build/win_arm64/pinfer.exe
+# The compiler half and the model-file checks, as .exe files run through WSL's
+# interop; check-python wants a native ./pinfer and stays on the host.
+win_x64_check:
+	$(MAKE) CC=$(WIN_X64_CC) B=build/win_x64/ check-c check-snap check-json
+.PHONY: win_x64 win_arm64 win_x64_check
 
 # The web chat, embedded so `pinfer serve` answers GET / with it and a board
 # needs nothing but the binary. A byte array from od, which every POSIX host
@@ -168,19 +228,21 @@ core/webpage.h: examples/web/index.html
 	  echo 'static const unsigned char pn_web_html[] = {'; \
 	  od -An -v -tx1 $< | sed 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g'; \
 	  echo '0 };' ) > $@
-core/serve.o: core/webpage.h
+$(B)core/serve.o: core/webpage.h
 
 # ---------------------------------------------------------------- tests ----
 
 # kcheck exercises the backend and the ops above it, and reads a .pnf through
 # its descriptors rather than through pn_model_load, so it links neither the
 # tokenizer nor an architecture and can be run before either exists.
-KCHECK_OBJ := core/util.o core/pool.o core/forward.o core/adapters.o $(BACK_SRC:.c=.o)
+KCHECK_OBJ := $(addprefix $(B),core/util.o core/os_$(OS).o core/pool.o core/forward.o \
+                core/adapters.o $(BACK_SRC:.c=.o))
 
-tests/fp16check: tests/fp16check.c core/pnf.h
+$(B)tests/fp16check$(EXE): tests/fp16check.c core/pnf.h
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/fp16check.c -lm
 
-tests/kcheck: tests/kcheck.c $(KCHECK_OBJ)
+$(B)tests/kcheck$(EXE): tests/kcheck.c $(KCHECK_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/kcheck.c $(KCHECK_OBJ) $(LDFLAGS)
 
 tests/membw: tests/membw.c
@@ -229,25 +291,25 @@ tests/isabench: tests/isabench.c
 
 # snapcheck and chunkbench are the other kind of test: they want real models
 # and the whole engine, everything but the command line's own main().
-ENGINE_OBJ := $(filter-out core/cli.o,$(OBJ))
+ENGINE_OBJ := $(filter-out $(B)core/cli.o,$(OBJ))
 
-tests/snapcheck: tests/snapcheck.c $(ENGINE_OBJ)
+$(B)tests/snapcheck$(EXE): tests/snapcheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/snapcheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
 # The verify-chunk bench: a whole forward of T tokens at a decode position.
 tests/chunkbench: tests/chunkbench.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/chunkbench.c $(ENGINE_OBJ) $(LDFLAGS)
 
-tests/jsoncheck: tests/jsoncheck.c $(ENGINE_OBJ)
+$(B)tests/jsoncheck$(EXE): tests/jsoncheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/jsoncheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
 check: check-c check-snap check-json check-python
 
 # The half that needs nothing but a compiler, and so runs anywhere: the fp16
 # converter and every kernel against ref. Neither reads a model.
-check-c: check-inline tests/fp16check tests/kcheck
-	./tests/fp16check
-	./tests/kcheck
+check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/kcheck$(EXE)
+	./$(B)tests/fp16check$(EXE)
+	./$(B)tests/kcheck$(EXE)
 
 # Is the inline budget still on? The old check for this was
 #
@@ -346,11 +408,11 @@ check-python: pinfer
 # line when the files are not here: models/ is not in the repository.
 SNAP_MODELS := lfm2.5-350m.pnf qwen3.5-0.8b.pnf spark-x2.5-1.7b.pnf
 
-check-snap: tests/snapcheck
+check-snap: $(B)tests/snapcheck$(EXE)
 	@set -e; ran=0; \
 	for f in $(SNAP_MODELS); do \
 	  [ -f "$(MODELS)/$$f" ] || continue; ran=1; \
-	  ./tests/snapcheck "$(MODELS)/$$f"; \
+	  ./$(B)tests/snapcheck$(EXE) "$(MODELS)/$$f"; \
 	done; \
 	[ $$ran = 1 ] || echo "check: no model in $(MODELS) to snapshot - skipping check-snap"
 
@@ -359,12 +421,12 @@ check-snap: tests/snapcheck
 # needs no model and always runs.
 JSON_MODELS := smollm2-360m.pnf qwen3.5-0.8b.pnf lfm2.5-350m.pnf
 
-check-json: tests/jsoncheck
+check-json: $(B)tests/jsoncheck$(EXE)
 	@set -e; have=""; \
 	for f in $(JSON_MODELS); do \
 	  [ -f "$(MODELS)/$$f" ] && have="$$have $(MODELS)/$$f"; \
 	done; \
-	./tests/jsoncheck $$have
+	./$(B)tests/jsoncheck$(EXE) $$have
 
 # The whole shelf, not the sample: every models/*.pnf through smoke and a
 # perplexity read. TEXT is any page of English; the README's own excerpt is
@@ -396,6 +458,7 @@ clean:
 	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/chunkbench \
 	      tests/jsoncheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
 	      tests/isabench tests/resident tests/q4kbench tests/rowhole tests/pmu
+	rm -rf build
 
--include $(wildcard core/*.d arch/*.d backend/*/*.d)
+-include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d)
 .PHONY: clean check check-c check-inline check-snap check-json check-kquant check-python check-native remote

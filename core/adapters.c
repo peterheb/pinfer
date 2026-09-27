@@ -19,16 +19,12 @@
  * NULL rather than killing the process.
  */
 #include "pinfer.h"
+#include "os.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
-#include <errno.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 
 static void *afail(const char *path, const char *fmt, ...) {
     va_list ap;
@@ -41,18 +37,9 @@ static void *afail(const char *path, const char *fmt, ...) {
 }
 
 static void *map_file(const char *path, size_t *size) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return afail(path, "%s", strerror(errno));
-    struct stat st;
-    if (fstat(fd, &st) < 0 || st.st_size <= 0) {
-        close(fd);
-        return afail(path, "empty file");
-    }
-    void *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (p == MAP_FAILED) return afail(path, "mmap: %s", strerror(errno));
-    *size = (size_t)st.st_size;
-    return p;
+    const char *why = "";
+    void *p = pn_map_file(path, size, &why);
+    return p ? p : afail(path, "%s", why);
 }
 
 static void hex32(const uint8_t *d, char *out) {
@@ -78,7 +65,7 @@ pn_steer *pn_steer_load(const char *path, const pn_model *m) {
 
     pnv_header h;
     if (size < sizeof h) {
-        munmap(map, size);
+        pn_unmap(map, size);
         return afail(path, "%zu bytes, too short for a .pnv header", size);
     }
     memcpy(&h, map, sizeof h);
@@ -97,7 +84,7 @@ pn_steer *pn_steer_load(const char *path, const pn_model *m) {
                h.data_off + (uint64_t)h.n_entries * h.hidden * 4 > size) {
         why = "truncated: the vector data runs past the end of the file";
     }
-    if (why) { munmap(map, size); return afail(path, "%s", why); }
+    if (why) { pn_unmap(map, size); return afail(path, "%s", why); }
 
     pn_steer *s = pn_alloc(sizeof *s);
     s->map = map;
@@ -123,7 +110,7 @@ pn_steer *pn_steer_load(const char *path, const pn_model *m) {
 
 void pn_steer_free(pn_steer *s) {
     if (!s) return;
-    munmap(s->map, s->map_size);
+    pn_unmap(s->map, s->map_size);
     free(s);
 }
 
@@ -191,7 +178,7 @@ pn_lora *pn_lora_load(const char *path, pn_model *m) {
 
     pna_header h;
     if (size < sizeof h) {
-        munmap(map, size);
+        pn_unmap(map, size);
         return afail(path, "%zu bytes, too short for a .pna header", size);
     }
     memcpy(&h, map, sizeof h);
@@ -208,13 +195,13 @@ pn_lora *pn_lora_load(const char *path, pn_model *m) {
                  h.rank, h.rank_pad, (unsigned)PN_QK);
         why = msg;
     } else if (h.data_off < table || h.data_off > size) why = "truncated target table";
-    if (why) { munmap(map, size); return afail(path, "%s", why); }
+    if (why) { pn_unmap(map, size); return afail(path, "%s", why); }
 
     if (memcmp(h.base_digest, m->hdr.digest, 32) != 0) {
         char want[65], got[65];
         hex32(h.base_digest, want);
         hex32(m->hdr.digest, got);
-        munmap(map, size);
+        pn_unmap(map, size);
         return afail(path, "built against base digest %s, but %s has digest %s "
                            "(re-export the adapter, or convert the base again)",
                      want, m->hdr.name, got);
@@ -290,7 +277,7 @@ pn_lora *pn_lora_load(const char *path, pn_model *m) {
 void pn_lora_free(pn_lora *a, pn_model *m) {
     (void)m;
     if (!a) return;
-    munmap(a->map, a->map_size);
+    pn_unmap(a->map, a->map_size);
     free(a->by_desc);
     free(a->tg);
     free(a->t); free(a->tp); free(a->u);

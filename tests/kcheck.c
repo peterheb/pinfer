@@ -15,15 +15,12 @@
  */
 #include "pinfer.h"
 #include "kernels.h"
+#include "os.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 
 static int g_bad = 0;
 static uint64_t g_rng = 0x9E3779B97F4A7C15ull;
@@ -789,12 +786,10 @@ static void check_delta_chunk(uint32_t dk, uint32_t dv, uint32_t T) {
 /* Reads the descriptors straight out of the mapping rather than going through
  * pn_model_load, so the kernel test needs no tokenizer and no architecture. */
 static void check_file(const char *path) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) { printf("cannot open %s\n", path); g_bad++; return; }
-    struct stat st;
-    if (fstat(fd, &st) < 0) { close(fd); g_bad++; return; }
-    const char *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (map == MAP_FAILED) { close(fd); printf("mmap failed\n"); g_bad++; return; }
+    size_t size = 0;
+    const char *why = "";
+    const char *map = pn_map_file(path, &size, &why);
+    if (!map) { printf("%s: %s\n", path, why); g_bad++; return; }
     const pn_header *h = (const pn_header *)map;
     if (h->magic != PN_MAGIC) { printf("%s: not a .pnf\n", path); g_bad++; return; }
     const pn_tensor_desc *d = (const pn_tensor_desc *)(map + h->tensors_off);
@@ -852,8 +847,7 @@ static void check_file(const char *path) {
         free(x); free(xq); free(xd); free(xs); free(out); free(scratch); free(wd);
         tested++;
     }
-    munmap((void *)map, (size_t)st.st_size);
-    close(fd);
+    pn_unmap((void *)map, size);
 }
 
 /* ---------------------------------------------------------- rmsnorm --- */
