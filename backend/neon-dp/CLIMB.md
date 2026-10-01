@@ -9159,12 +9159,14 @@ Seven files, 84000 positions: with the guard no position loses a token of the
 nucleus, of the top-20 or the top-1. Without it the top-1 and top-20 are still
 never lost at vocab/16 (one top-20 on SmolLM2-135M) and the nucleus is, on
 0.02-3% of raw-text positions, by under 2% of its mass. A guard at 10 logits
-leaves one position (SmolLM2-135M, 3e-3 of the nucleus) and fires a fifth as
-often; at 14 it fires on 4-30% of chat tokens. N = vocab/8 fires less (0-0.3%
+leaves one position (SmolLM2-135M, 3e-3 of the nucleus) and fires on 1-19%
+of raw-text positions where 12 fires on 1-47%; at 14 it fires on 0.4-30% of
+chat tokens. N = vocab/8 fires less (0-0.3%
 of chat tokens, 3% on SmolLM2-135M) and reads 6% of the head more on every
 token, which is the worse trade everywhere but SmolLM2-135M, where it is even.
 A guard on estimated mass (the sketch scores outside the shortlist, summed as
-if exact) fires on 5-25% of chat tokens: the sketch's error inflates the sum.
+if exact, against 1e-3 of the mass inside) fires on 0.2-25% of chat tokens and
+35-82% of raw text: the sketch's error inflates the sum.
 
 What the sketch costs in bytes, per row: `cols/4` of codes, 32 int8, two
 fp32 scales. Against the head it shadows, with vocab/16 exact rows on top:
