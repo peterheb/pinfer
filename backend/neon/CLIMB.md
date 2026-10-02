@@ -3445,3 +3445,53 @@ windows and the pinned 512 / 64 pairs measured (`pinfer` md5 da8f700777b0
 on the Pi 400's gcc 14.2, 848bf0692d9d on the Pi 4B's gcc 12.2);
 `tests/kcheck` 0 failures with that build on both boards, every file on
 the command line.
+
+# 2026-10-02 — the claim size becomes a backend's answer (`pi4b`; the Pi 5 side is in backend/neon-dp/CLIMB.md)
+
+The Pi 5 check of `acf2792` (the commit above) read Llama-3.2-1B's decode
+-4% there. The A76 feeds every pair of cores evenly, and 32 KB claims cost
+its q6_k decode path a per-call pass (backend/neon-dp/CLIMB.md,
+2026-10-02). The claim size is now `pn_k_claim_bytes()` in
+`backend/kernels.h`: 32768 here, 0 (a static split) on neon-dp, ref and
+avx2. `core/forward.c` keeps one path: one cursor per thread, where a
+static split is a step of the whole run. That path now carries prefill too,
+at one atomic per thread per matmul.
+
+On this backend the claim is unchanged, so the question is whether the
+restructured code runs as `acf2792`'s did. Checked on `pi4b` (gcc 12.2),
+02:49-04:08, 41 -> 59 C, 0x0, 1800 MHz:
+
+- `kcheck` 0 failures; `logits --all` over 70 ids and 48 greedy tokens
+  with the top five md5-identical across main, `acf2792` and the final tree
+  on eight files.
+- The final source builds byte-identical to the binary measured here
+  (`pinfer` md5 077f1ff81abd).
+- The Pi 400 ran the same hash and pinned checks on the final code, 02:49-03:10: identical hashes on nine files, `kcheck` 0 failures, and pinned A B B A against `acf2792` of -1.1 to +0.6% on five files and two placements. It was then handed to another agent, so its prefill check was stopped after one file (Llama-3.2-1B 21578 -> 21085 ms, -2.3%, with `acf2792`'s four runs at 20894-22878).
+
+Decode, timing builds, readers pinned, pp 64 / 24 tokens, A B B A x 2,
+medians of four, `acf2792` -> the final tree, and the final tree against
+itself relinked (an unused 280-NOP function appended to `core/cli.c`):
+
+| Pi 4B | opposite (0,2), first pass | neighbours (0,1), first pass | opposite, second | neighbours, second | final vs relinked, opposite / neighbours |
+|---|---|---|---|---|---|
+| llama-3.2-1b | +0.12% | -0.49% | +1.35% | -1.18% | +0.22% / -0.46% |
+| minicpm5-1b | +0.35% | -0.03% | -0.19% | +1.42% | +1.29% / -0.37% |
+| granite-4.0-350m | +0.94% | +0.86% | +0.36% | -0.71% | +0.06% / +0.19% |
+| lfm2.5-350m | +0.39% | +0.26% | | | |
+| spark-x2.5-1.7b | 0.00% | -0.25% | | | |
+
+The first pass's Granite +0.9% did not reproduce (+0.4% and -0.7%), and the
+same code relinked moves -0.5 to +1.3%. **Decode is as `acf2792`'s within
+layout.**
+
+Prefill, 512-token prompt, `acf2792` (A) against the final tree (B), A B B A
+x 2 through `win.sh`, medians of four:
+
+| Pi 4B | A | B | B / A |
+|---|---|---|---|
+| llama-3.2-1b | 19741.6 (19107.0-20411.7) | 19456.6 (19221.5-19751.8) | -1.44% |
+| minicpm5-2b | 42058.6 (40696.5-42155.3) | 41483.3 (40680.4-42310.3) | -1.37% |
+| qwen3.5-0.8b | 12480.1 (12347.3-12570.7) | 12438.9 (12375.7-12618.6) | -0.33% |
+
+Prefill is level or slightly better, inside the A arm's own 2-7% range. The
+cursor is free at prefill.

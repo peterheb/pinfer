@@ -1582,8 +1582,8 @@ void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
  * cluster does not serve two streaming neighbours (cpu n and n+1, 3 and 0
  * included) equally, 144 ms of a MiniCPM5-1B token for the later core's half
  * against 162 for the other's, where cpus 0 and 2 or 1 and 3 take 150 each.
- * core/forward.c hands decode rows out by claim (PN_MM_CLAIM) so that the
- * matmul does not wait for the slower half. With that in, two readers are
+ * core/forward.c hands decode rows out by claim (pn_k_claim_bytes below) so
+ * that the matmul does not wait for the slower half. Two readers are
  * still the count: on a Pi 400 the decode matmuls of MiniCPM5-1B run at
  * 3.66 GB/s at two, 3.59 at three and 3.53 at four, Llama-3.2-1B's at
  * 3.76-3.84, 3.65-3.68 and 3.55 (CLIMB.md, 2026-10-01, G1b and G7).
@@ -1627,6 +1627,31 @@ int pn_k_gemv_threads(int n_pool, uint32_t main_type) {
     if (v < 1) v = 1;
     return v > n_pool ? n_pool : v;
 }
+
+/* 32 KB of weights a claim. The A72 cluster does not serve two streaming
+ * neighbours (cpu n and n+1, 3 and 0 included) equally: on a Pi 400 the
+ * later core's half of a MiniCPM5-1B token's matrices takes 144 ms and the
+ * other's 162, where cpus 0 and 2 or 1 and 3 take 150 each, with the same
+ * instructions and cache refills in every case (tests/pmu.h counters). Four
+ * reader placements of six are neighbours, and with static halves the matmul
+ * waits for the slower one: that was the slow one of decode's two bands.
+ * Claimed, both finish together. Readers pinned, a Pi 400 (gcc 14.2) and a
+ * Pi 4B (gcc 12.2), nine files: on neighbours a decode token is 2-6% shorter
+ * (Spark-X2.5-1.7B -6.2%, Llama-3.2-1B -5.7%, Qwen3.5-0.8B -5.6%,
+ * MiniCPM5-1B -4.7%; LFM2.5-1.2B -0.3 and -2.9%), on an opposite pair level.
+ * Unpinned, eight runs an arm, the median moves -1.9 to -5.4% on seven files
+ * of nine on the Pi 400 and six of eight on the Pi 4B, and by what each
+ * arm's placements were on the rest; a file's runs were in two bands 5-8%
+ * apart and are in two 2-3% apart (CLIMB.md, 2026-10-01 and 2026-10-02, G7
+ * and G7b).
+ *
+ * The size: 16, 32 and 64 KB read 158.8-160.3 ms a MiniCPM5-1B token on
+ * neighbours, 4 KB 159.6-160.2, 128 KB 159.9-160.0 and 256 KB 160.3-164.0,
+ * the small end paying in atomics and the large in the wait for the last
+ * claim. This file's T = 1 path does nothing per call, so a claim of four
+ * rows costs it nothing. Measured on the A72 only; the A53 gets the same
+ * until it is measured there. */
+size_t pn_k_claim_bytes(void) { return 32768; }
 
 /* 64 columns, whatever the width. On a Pi 400 (A72, one 1 MB L2 and no L3)
  * 128 against 64 on a 512-token prompt reads +1.1 to +4.6% of prefill on

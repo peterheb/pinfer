@@ -287,6 +287,22 @@ int pn_k_gemv_threads(int n_pool, uint32_t main_type) {
     return v > n_pool ? n_pool : v;
 }
 
+/* A static split. The A76 cluster feeds two streaming readers evenly
+ * whichever cores they are on: on a Pi 5, each reader's half of a
+ * Llama-3.2-1B token's matrices takes 63-64 ms on all six pairs of cores,
+ * where a Pi 4's neighbouring A72s take 144 and 162 and backend/neon claims
+ * 32 KB at a time to even them out. Here a claim has nothing to win, and it
+ * costs: Llama-3.2-1B, 64 decode tokens, four runs a size, median decode ms
+ * static 4262, 32 KB 4428 (+3.9%), 128 KB 4291 (+0.7%), 512 KB 4258, 2 MB
+ * 4286. The 32 KB loss is all in the q6_k matmuls (2170-2177 -> 2324-2339
+ * ms a run; q4_k 1867 -> 1876-1886) and shrinks as the claim grows, which is
+ * a per-call cost: pn_k_gemm_i8's q6_k decode path opens with q6k_act_bias,
+ * one pass over the activation column, and a 32 KB claim of the 8192-wide
+ * q6_k w_down is four rows (that pass was not timed on its own). No size beat
+ * the static split, so this is 0 rather than a large claim (CLIMB.md,
+ * 2026-10-02, "claimed decode rows on the A76"). */
+size_t pn_k_claim_bytes(void) { return 0; }
+
 /* 128 columns a prompt chunk where 64 used to be, until the file is wide.
  * The panel repacks four weight rows and then runs every column of the chunk
  * against them, so the repack is spread over 128 columns instead of 64; but

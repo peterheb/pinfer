@@ -228,6 +228,7 @@ typedef struct pn_ctx {
     float   *scores;      size_t scores_stride;   /* attention scores */
     float   *wrow;        size_t wrow_stride;     /* one dequantised row (f32 path) */
     void    *kscratch;    size_t kscratch_stride; /* backend gemm scratch */
+    _Atomic uint32_t *mm_next;                    /* a matmul's row cursors */
     /* int8 activations for the whole chunk, and what is currently in them:
      * q, k and v are three matmuls against one normed activation, and gate
      * and up are two more, so the quantiser runs four times per layer rather
