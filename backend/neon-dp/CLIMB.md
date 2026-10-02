@@ -9560,3 +9560,105 @@ The same change makes the server's and the chat loop's prefix reuse
 Spark file when the shared prefix is within a chunk of where the context
 has been; further back they fall to the snapshot or the reset as before.
 Not measured separately.
+
+---
+
+# The draft rule on gcc 14.2 — 2026-10-02
+
+Board `syl-demo` (Pi 5 4 GB, gcc 14.2.0, a desktop session running, the
+governor `ondemand`, recorded at every stamp with the current clock and the
+load). Trees: `~/hd-main` (0596bde plus `tests/draftbench` and its
+counter), `~/hd-branch` (3ff431d), `~/hd-kdot16` (3ff431d with `PN_KDOT_T`
+16, to see the whole per-column curve).
+
+G1 (before measuring): the `PN_KDOT_T` crossover rests on the fused q6_k
+decode dot, and gcc 14 compiles that loop differently (the MOVI note on
+`pn_sdot_z`: 72.55 against gcc 12's 68.95 cycles a super-block before the
+seeds, 62.4 with them, and this board's build has them). If gcc 14's
+per-column dot is dearer, the crossover moves down towards 2; if it is as
+cheap as gcc 12's, it stays between 3 and 4 and the constant stands.
+
+## G1 result (04:20-05:54): the crossover does not move, nothing to gate
+
+Every stamp `throttled=0x0`, 46.6 -> 70.3 C (65-70 C through the benches),
+governor `ondemand` with the current clock 2.0-2.4 GHz at the stamps, load
+about 4 (the benches themselves; the desktop session idle). `kcheck` 0
+failures on all three trees for MiniCPM5-1B, Llama-3.2-1B and
+Spark-X2.5-1.7B; `snapcheck` 0 failures on both trees, the branch's
+position-rewind case passing on Spark and MiniCPM5-1B. (`tests/membw` was
+not built in `hd-main`, so there is no ceiling row for this window.)
+
+`tests/chunkbench <file> 12`, `verify` ms. "Panel" is 0596bde, "per column"
+is `hd-kdot16`, and gcc 12.2 on pi5-8gb (2026-10-01) is beside them:
+
+| T | MiniCPM5-1B panel | per column | gcc 12: panel / per column | Llama-3.2-1B panel | per column | gcc 12: panel / per column |
+|---|---|---|---|---|---|---|
+| 1 | 45.5 | 45.4 | 44.4 / 44.4 | 65.7 | 66.1 | 65.8 / 65.8 |
+| 2 | 69.8 | **53.4** | 68.8 / 51.8 | 108.7 | **76.3** | 110.0 / 77.0 |
+| 3 | 77.5 | **70.0** | 76.5 / 71.5 | 117.0 | **99.1** | 118.9 / 101.9 |
+| 4 | **80.3** | 90.6 | 77.3 / 92.1 | **120.7** | 127.8 | 120.2 / 132.3 |
+| 5 | **87.1** | 112.4 | 85.9 / 114.8 | **128.5** | 157.9 | 128.5 / 164.1 |
+| 8 | **106.4** | 176.6 | 105.9 / 181.5 | **151.6** | 249.5 | 152.0 / 258.9 |
+
+Per column wins by 23-30% at T = 2 and 10-15% at T = 3, and loses by 6-13%
+at T = 4, on both compilers; gcc 14's per-column dot is if anything 1-3%
+cheaper than gcc 12's (the MOVI seeds). **`PN_KDOT_T` 3 stands on gcc 14.2;
+no compiler gate.** The branch build (`hd-branch`) reads 53.5 / 71.4 / 79.3
+at T = 2 / 3 / 4, the per-column numbers below 4 and the panel's at 4.
+
+`tests/draftbench -r 5`, one discarded run, medians, decode tok/s; spread
+under 1% in all but four cells (largest 2.5%):
+
+**MiniCPM5-1B**
+
+| prompt | main (three always) | branch | branch `-k 0` |
+|---|---|---|---|
+| code | 22.37 | 23.50 | 22.03 |
+| edit | 34.33 | **40.49** | 21.75 |
+| extract.json | 25.17 | 27.18 | 21.85 |
+| qa | 21.75 | 22.11 | 22.07 |
+| quote | 27.59 | 29.77 | 21.86 |
+| reason.think | 30.75 | 31.92 | 22.25 |
+| summary | 22.10 | 23.16 | 21.61 |
+| table | 24.11 | 23.39 | 21.72 |
+| **all** | **26.45** | **28.00** (+5.9%) | **21.91** |
+
+**Llama-3.2-1B**
+
+| prompt | main | branch | branch `-k 0` |
+|---|---|---|---|
+| code | 15.63 | 16.39 | 15.32 |
+| edit | 21.44 | **26.58** | 15.22 |
+| extract.json | 16.57 | 18.49 | 15.02 |
+| qa | 15.11 | 15.65 | 15.32 |
+| quote | 18.75 | 23.59 | 14.93 |
+| reason.think | 15.44 | 16.93 | 15.24 |
+| summary | **14.12** | 16.16 | 14.97 |
+| table | 17.69 | 17.95 | 15.07 |
+| **all** | **16.66** | **18.39** (+10.4%) | **15.16** |
+
+**Spark-X2.5-1.7B**
+
+| prompt | main | branch | branch `-k 0` |
+|---|---|---|---|
+| code | 8.81 | 10.16 | 9.18 |
+| edit | 16.36 | **27.54** | 9.12 |
+| extract.json | 10.58 | 13.03 | 9.11 |
+| qa | 9.60 | 10.29 | 9.06 |
+| quote | 12.40 | 13.79 | 9.02 |
+| reason.think | 12.25 | 14.58 | 9.21 |
+| summary | **8.29** | 9.34 | 9.03 |
+| table | **7.74** | 9.98 | 9.06 |
+| **all** | **10.41** | **12.75** (+22.5%) | **9.12** |
+
+On gcc 14 the branch is +5.9% / +10.4% / +22.5% over main, where gcc 12 on
+pi5-8gb measured +7.6% / +9.3% and (Spark, both commits) +8.1% over 98f2279
+plus 98f2279 over main, which this window measures in one step. Main is
+below `--draft 0` on Llama `summary` (-5.7%), Spark `summary` (-8.2%) and
+Spark `table` (-14.6%); no branch cell is below `--draft 0`. Several
+answers are different ids between builds (the hash column, README's int8
+caveat), so the `all` rows are the comparison and some answers differ in
+length (Llama: 1291 tokens on main, 1335 on the branch, 1309 at `-k 0`).
+This board's `--draft 0` on Spark reads 9.12 against pi5-8gb's 8.64; the
+boards differ, and nothing above is compared across them except the
+chunkbench crossover, which is a ratio within one window.
