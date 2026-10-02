@@ -69,6 +69,15 @@ void pn_sampler_free(pn_sampler *s) {
     free(s->hist); free(s->buf); free(s->seen); free(s->seen_list); free(s);
 }
 
+float pn_sampler_tail_temp(const pn_sampler *s, float *repeat, float *presence) {
+    const pn_sampler_cfg *c = &s->cfg;
+    *repeat = c->repeat_penalty;
+    *presence = c->presence_penalty;
+    if (c->temperature <= 0.0f) return 0.0f;
+    if (c->top_k > 0 && c->top_p >= 1.0f) return 0.0f;
+    return c->temperature;
+}
+
 void pn_sampler_accept(pn_sampler *s, int32_t tok) {
     if (tok >= 0 && (uint32_t)tok < s->vocab) {
         if (s->seen[tok] == 0) s->seen_list[s->seen_n++] = tok;

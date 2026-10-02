@@ -517,6 +517,8 @@ static void show_alternatives(runner *r, const float *logits) {
 
 /* Streams generated tokens to stdout. Returns the number generated. */
 static int generate(runner *r, const int32_t *prompt, int n_prompt) {
+    long two0, back0;
+    pn_head_stats(r->c, &two0, &back0);
     pn_gen *g = pn_gen_new(r->c, r->s, r->n_predict, r->show_top > 0);
     pn_gen_set_draft(g, r->draft);
     if (r->hist) pn_gen_history(g, r->hist, r->hist_n);
@@ -592,12 +594,20 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
     if (g->finish == PN_FINISH_CTX) fprintf(stderr, "\n[context full]\n");
     else if (g->finish == PN_FINISH_LENGTH) fprintf(stderr, "\n[length]\n");
 
-    char dr[96] = "";
+    char dr[160] = "";
     int cut, len = 0;
     long nth = pn_gen_reasoning(g, &cut);
     if (nth) len = snprintf(dr, sizeof dr, " | think %ld%s", nth, cut ? " (cut)" : "");
     if (g->n_drafted)
-        snprintf(dr + len, sizeof dr - (size_t)len, " | draft %ld/%ld", g->n_accepted, g->n_drafted);
+        len += snprintf(dr + len, sizeof dr - (size_t)len, " | draft %ld/%ld",
+                        g->n_accepted, g->n_drafted);
+    /* how many of this answer's heads the shortlist answered; the rest went
+     * back to the full head (core/head.c) */
+    long two, back;
+    pn_head_stats(r->c, &two, &back);
+    if (two + back > two0 + back0)
+        snprintf(dr + len, sizeof dr - (size_t)len, " | shortlist %ld/%ld",
+                 two - two0, two - two0 + back - back0);
     if (r->stats)
         fprintf(stderr,
                 "\n[prefill %d tok in %.0f ms = %.1f tok/s | decode %d tok in %.0f ms = %.1f tok/s%s]\n",
@@ -823,7 +833,7 @@ static int cmd_bench(int argc, char **argv) {
     const char *e_pp = getenv("PN_BENCH_PP"), *e_tg = getenv("PN_BENCH_TG");
     int n_pp = e_pp ? atoi(e_pp) : 512, n_tg = e_tg ? atoi(e_tg) : 64;
     if ((uint32_t)(n_pp + n_tg + 8) > c->max_ctx) n_pp = (int)c->max_ctx - n_tg - 8;
-    int32_t *toks = pn_alloc((size_t)n_pp * sizeof(int32_t));
+    int32_t *toks = pn_alloc((size_t)(n_pp + 1) * sizeof(int32_t));
     for (int i = 0; i < n_pp; i++) toks[i] = (int32_t)(1000 + (i % 5000)) % (int32_t)m.vocab;
 
     printf("model      : %s (%s)\n", m.hdr.name, src_name(m.hdr.quant_source));
@@ -864,6 +874,52 @@ static int cmd_bench(int argc, char **argv) {
 
     printf("prefill    : %d tok in %7.1f ms  = %8.1f tok/s\n", n_pp, pp, n_pp * 1000.0 / pp);
     printf("decode     : %d tok in %7.1f ms  = %8.1f tok/s\n", n_tg, tg, n_tg * 1000.0 / tg);
+
+    /* The two lines above are the stream every bench number in README and
+     * CLIMB.md was taken on: arbitrary ids, then token 42 sixty-four times,
+     * every logit exact. They stay that way so that history stays
+     * comparable. This line is decode the way a chat decodes: the prose
+     * above, repeated to the same length, and its greedy continuation, with
+     * the head answering in two stages (core/head.c). It needs a stream a
+     * model predicts, because how often the head's guard sends a token back
+     * to the full head is a property of the distribution: on the id stream
+     * LFM2.5-350M sent back 64 of 64. The sketch is built here, outside every
+     * timing. */
+    double sk_ms = 0;
+    size_t sk_bytes = pn_head_prepare(c, &sk_ms);
+    if (sk_bytes) {
+        /* what the head costs a token: the whole sketch and a sixteenth of
+         * its rows, where the weights line above counts all of them */
+        double head = (double)m.lm_head.rows * pn_row_bytes(m.lm_head.type, m.lm_head.cols);
+        printf("head       : two-stage, %.1f of its %.1f MB a token "
+               "(a %.1f MB sketch, built in %.0f ms)\n",
+               (sk_bytes + head / 16) / 1e6, head / 1e6, sk_bytes / 1e6, sk_ms);
+    } else {
+        printf("head       : exact\n");
+    }
+    for (int n = 0; n < n_pp; ) {
+        int got = pn_tok_encode(m.tok, bench_text, n ? -1 : m.bos_id, toks + n, n_pp - n);
+        if (got <= 0) pn_die("bench: the prompt did not tokenize");
+        n += got < n_pp - n ? got : n_pp - n;
+    }
+    pn_ctx_reset(c);
+    const float *lg = pn_forward(c, toks, (uint32_t)n_pp, NULL);
+    long two0, back0;
+    pn_head_stats(c, &two0, &back0);
+    c->shortlist = 1;                /* greedy: no temperature to pass */
+    c->shortlist_temp = 0;
+    t0 = pn_time_ms();
+    for (int i = 0; i < n_tg; i++) {
+        int32_t g = 0;
+        for (uint32_t v = 1; v < m.vocab; v++) if (lg[v] > lg[g]) g = (int32_t)v;
+        lg = pn_forward(c, &g, 1, NULL);
+    }
+    double tp = pn_time_ms() - t0;
+    c->shortlist = 0;
+    long two, back;
+    pn_head_stats(c, &two, &back);
+    printf("decode (prose): %d tok in %7.1f ms  = %8.1f tok/s, %ld through the shortlist, "
+           "%ld sent back\n", n_tg, tp, n_tg * 1000.0 / tp, two - two0, back - back0);
 
     /* What prompt lookup is worth at its best on this board: the text above,
      * with the model asked to repeat it, where the drafter is right almost
@@ -943,6 +999,13 @@ static int cmd_ppl(int argc, char **argv) {
 
     float *lp = pn_alloc((size_t)n * sizeof(float));
     fprintf(stderr, "pinfer: %d tokens, ctx %u\n", n, c->max_ctx);
+    /* PN_HEAD=sketch: score the text through the two-stage head, for a paired
+     * nll against the exact one. Never the default: perplexity is the number
+     * that says what a recipe cost, and it reads the tail the sketch only
+     * estimates. */
+    c->shortlist = pn_head_forced();
+    c->shortlist_temp = 1.0f;        /* a log-probability reads the whole distribution */
+    c->shortlist_repeat = 1.0f; c->shortlist_presence = 0;
     double t0 = pn_time_ms();
     pn_forward_logprobs(c, toks, toks + 1, (uint32_t)(n - 1), lp);
     double ms = pn_time_ms() - t0;
@@ -970,6 +1033,11 @@ static int cmd_ppl(int argc, char **argv) {
         fclose(g);
     }
     fprintf(stderr, "pinfer: %.1f s (%.1f tok/s)\n", ms / 1000.0, (n - 1) * 1000.0 / ms);
+    if (c->shortlist) {
+        long two, back;
+        pn_head_stats(c, &two, &back);
+        fprintf(stderr, "pinfer: two-stage head on %ld positions, %ld sent back\n", two, back);
+    }
 
     free(lp); free(toks);
     pn_ctx_free(c);

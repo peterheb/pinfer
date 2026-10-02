@@ -296,6 +296,7 @@ void pn_ctx_free(pn_ctx *c) {
     free(c->scores); free(c->wrow); free(c->kscratch); free(c->mm_next);
     free(c->xq); free(c->xqd); free(c->xqs);
     free(c->logits); free(c->logits_all);
+    pn_head_free(c->head);
     free(c);
 }
 
@@ -542,7 +543,9 @@ static void mm_worker(void *ud, int idx, int nth) {
     }
 }
 
-void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32_t T) {
+/* Whether this matmul takes the int8 path, and the chunk's activations
+ * quantised for it if it does. */
+static int act_prepare(pn_ctx *c, const float *x, const pn_tensor *w, uint32_t T) {
     uint32_t cols = w->cols;
     /* q4_k's row is whole 256-weight super-blocks; the other two are 32s. A
      * width that does not divide falls through to the f32 path, which
@@ -605,6 +608,12 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
     } else {
         pn_act_drop(c);
     }
+    return use_i8;
+}
+
+void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32_t T) {
+    int use_i8 = act_prepare(c, x, w, T);
+    uint32_t cols = w->cols;
     mm_job j = { c, out, x, w, T, use_i8, 0 };
     /* Only the int8 decode path is pure streaming, and the memory system
      * saturates before every core is busy. Prefill reuses each row across the
@@ -627,6 +636,42 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
      * bound, and keying off the tensor here would mean writing a per-model
      * back-pointer that a per-request adapter must not own. */
     pn_lora_apply(c, out, x, w, T);
+}
+
+/* One column against a list of rows: out[rows[i]] for i < n, each the value
+ * pn_matmul would have written there, from the same kernel. The two-stage
+ * head (core/head.c) is the caller: it has already decided which few thousand
+ * of the vocabulary's rows are worth an exact dot. The rows are scattered, so
+ * each is its own call into the backend, and the list is split evenly across
+ * the decode readers. A LoRA is not applied; the caller keeps to pn_matmul
+ * when one is bound. Returns 0, having written nothing, when the matrix does
+ * not take the int8 path. */
+typedef struct {
+    pn_ctx *c; float *out; const pn_tensor *w; const int32_t *rows; uint32_t n;
+} mmr_job;
+
+static void mmr_worker(void *ud, int idx, int nth) {
+    mmr_job *j = ud;
+    pn_ctx *c = j->c;
+    uint32_t per = (j->n + (uint32_t)nth - 1) / (uint32_t)nth;
+    uint32_t i0 = per * (uint32_t)idx, i1 = i0 + per;
+    if (i1 > j->n) i1 = j->n;
+    size_t rb = pn_row_bytes(j->w->type, j->w->cols);
+    pn_act8 a = { c->xq, c->xqd, c->xqs, c->xq_stride, c->xqb_stride, 1 };
+    void *scratch = (char *)c->kscratch + (size_t)idx * c->kscratch_stride;
+    for (uint32_t i = i0; i < i1; i++) {
+        uint32_t r = (uint32_t)j->rows[i];
+        pn_k_gemm_i8(j->out, j->w->rows, r, r + 1, j->w->data, rb, j->w->type,
+                     j->w->cols, &a, scratch);
+    }
+}
+
+int pn_matmul_rows(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
+                   const int32_t *rows, uint32_t n) {
+    if (!act_prepare(c, x, w, 1)) return 0;
+    mmr_job j = { c, out, w, rows, n };
+    pn_pool_run_n(mmr_worker, &j, pn_k_gemv_threads(pn_pool_size(), c->m->main_type));
+    return 1;
 }
 
 /* --------------------------------------------------------------- rope -- */
@@ -1249,7 +1294,7 @@ float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all) {
     if (!all) {
         pn_prefill(c, tokens, n);
         last_norm(c, n, c->xn);
-        pn_matmul(c, c->logits, c->xn, &m->lm_head, 1);
+        pn_head(c, c->xn, c->logits);
         return c->logits;
     }
     if (c->pos + n > c->max_ctx)
@@ -1315,6 +1360,12 @@ void pn_forward_logprobs(pn_ctx *c, const int32_t *tokens, const int32_t *target
         if (T > c->chunk) T = c->chunk;
         forward_chunk(c, tokens + done, T, c->pos + done, T);
         chunk_logits(c, T);
+        /* c->shortlist here is `PN_HEAD=sketch pinfer ppl`: every column
+         * again through the two-stage head, over the batched exact logits,
+         * so that its nll can be paired against theirs. */
+        for (uint32_t t = 0; c->shortlist && t < T; t++)
+            pn_head(c, c->xn + (size_t)t * m->hidden,
+                    c->logits_all + (size_t)t * m->vocab);
         for (uint32_t t = 0; t < T; t++) {
             float *lg = c->logits_all + (size_t)t * m->vocab;
             float mx = lg[0];

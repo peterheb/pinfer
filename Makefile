@@ -175,7 +175,7 @@ core/serve.o: core/webpage.h
 # kcheck exercises the backend and the ops above it, and reads a .pnf through
 # its descriptors rather than through pn_model_load, so it links neither the
 # tokenizer nor an architecture and can be run before either exists.
-KCHECK_OBJ := core/util.o core/pool.o core/forward.o core/adapters.o $(BACK_SRC:.c=.o)
+KCHECK_OBJ := core/util.o core/pool.o core/forward.o core/head.o core/adapters.o $(BACK_SRC:.c=.o)
 
 tests/fp16check: tests/fp16check.c core/pnf.h
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/fp16check.c -lm

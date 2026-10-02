@@ -206,6 +206,7 @@ typedef struct {
 
 struct pn_steer;
 struct pn_lora;
+struct pn_head;
 
 typedef struct pn_ctx {
     pn_model *m;
@@ -246,6 +247,20 @@ typedef struct pn_ctx {
      * position), or none (a chunk before it). pn_first_out says what the
      * last layer may therefore skip. */
     uint32_t keep;
+
+    /* The caller draws a token from the logits it is handed and reads nothing
+     * else of them, so the head may answer in two stages (core/head.c): exact
+     * on a shortlist, the sketch's estimate elsewhere. Off unless a caller
+     * sets it; the generation loop does, around its own forwards, when
+     * nobody asked it for log-probabilities or a JSON mask. */
+    int shortlist;
+    /* ...and the temperature it samples at when its draw depends on the
+     * distribution's total (a nucleus cut, or no cut at all): the head then
+     * also checks how much weight its estimates carry. 0 when it does not
+     * (greedy, or a top-k with no nucleus cut). Its penalties come along,
+     * because they lower the best token and nothing in the tail. */
+    float shortlist_temp, shortlist_repeat, shortlist_presence;
+    struct pn_head *head;          /* the sketch, built on first use */
 
     /* adapters (core/adapters.c) */
     const struct pn_steer *steer;
@@ -355,6 +370,21 @@ void pn_rmsnorm_row(float *out, const float *x, const float *w,
                     uint32_t n, uint32_t groups, float eps);
 /* out[T][w->rows] = x[T][w->cols] . W^T; applies a LoRA target if bound */
 void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32_t T);
+/* One column against `n` named rows: out[rows[i]], as pn_matmul would have
+ * written it. 0 and nothing written when `w` is not on the int8 path. */
+int  pn_matmul_rows(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
+                    const int32_t *rows, uint32_t n);
+
+/* The output head for one final-normed row `x`: logits into out[vocab].
+ * Every one exact, unless c->shortlist says the caller only samples - see
+ * core/head.c for what it gets then. */
+void   pn_head(pn_ctx *c, const float *x, float *out);
+void   pn_head_free(struct pn_head *h);
+/* Build the sketch now, not inside the first token: its bytes, 0 for none. */
+size_t pn_head_prepare(pn_ctx *c, double *build_ms);
+/* Tokens answered in two stages, and tokens the guard sent to the full head. */
+void   pn_head_stats(const pn_ctx *c, long *two, long *back);
+int    pn_head_forced(void);       /* PN_HEAD=sketch: `ppl` goes through it too */
 /* in-place rotary on T rows of n_heads heads, positions p0.., table `spec` */
 void pn_rope(pn_ctx *c, float *v, uint32_t T, uint32_t p0, uint32_t spec,
              uint32_t n_heads, uint32_t head_dim, uint32_t stride);
@@ -441,6 +471,12 @@ typedef struct pn_sampler pn_sampler;
 
 pn_sampler *pn_sampler_new(const pn_sampler_cfg *cfg, uint32_t vocab);
 void        pn_sampler_free(pn_sampler *s);
+/* The temperature at which this sampler's draw depends on the weight of the
+ * vocabulary's tail, or 0 when it does not: greedy picks the largest logit,
+ * and a top-k with no nucleus cut draws among k logits whose shares of each
+ * other no total changes. `repeat` and `presence` get the two penalties, which
+ * is how far the sampler may lower a logit before it weighs it. */
+float pn_sampler_tail_temp(const pn_sampler *s, float *repeat, float *presence);
 int32_t     pn_sample(pn_sampler *s, float *logits);
 void        pn_sampler_accept(pn_sampler *s, int32_t tok);
 /* Undo up to PN_CHUNK accepts: both the repetition ring and the presence
@@ -496,6 +532,9 @@ typedef struct pn_gen {
     long     n_steps, n_drafted, n_accepted;
     long     n_verify;        /* steps that ran a verify chunk */
     struct pn_json_mode *jm;  /* the JSON constraint, or NULL */
+    int exact;                /* the caller reads g->logits itself (the server's
+                               * full_logits), so every one of them is exact
+                               * and the head never answers in two stages */
 } pn_gen;
 
 /* A template's reasoning block, as it appears on the generated token stream:

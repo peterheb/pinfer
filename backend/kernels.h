@@ -54,6 +54,59 @@ void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                    const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
                    const float *x, uint32_t x_stride, uint32_t T, float *wrow);
 
+/* ------------------------------------------------ the head's sketch ---
+ *
+ * A decode token reads the whole output head to produce a vocabulary of
+ * logits of which the sampler uses a few dozen. core/head.c therefore keeps a
+ * coarse copy of the head in RAM, built at load from the file's own rows,
+ * scores every row from that, and runs the exact dot only on the rows that
+ * scored best. This is the scoring pass, and the layout it reads.
+ *
+ * A sketch row is cols/4 bytes of 2-bit codes, then PN_SK_WIDE int8 values,
+ * then two fp32 scales, in the order the kernel reads them so that a row is
+ * one ascending stream:
+ *
+ *   [uint8 q[cols/4]]    every column at 2 bits; 16 bytes hold 64 weights,
+ *                        byte i carrying weights i, i+16, i+32 and i+48 of
+ *                        its group in bits 0-1, 2-3, 4-5 and 6-7
+ *   [int8 w8[32]]        the PN_SK_WIDE columns the sketch keeps at 8 bits
+ *   [fp32 scale[2]]      of the codes, and of the wide values
+ *
+ * A code c stands for the weight (2c - 3) * scale[0], four levels a step
+ * apart; a wide value v for v * scale[1]. The grouping is ggml's nibble order
+ * one step further: a shift and a mask of one 16-byte load give the codes of
+ * sixteen consecutive weights, which is what a dot against activations in
+ * their natural order wants. cols is a multiple of 64, so a row is a multiple
+ * of 8 bytes and its scales are aligned.
+ *
+ * `a` is the activation as int8 with ONE scale for the row, zero in the wide
+ * columns, and `a8` the wide columns' own 32 values at theirs. For rows
+ * [r0, r1):
+ *
+ *   out[r] = k2 * scale(r)[0] * (2 * sum_k code(r,k) * a[k]  -  3 * sum_k a[k])
+ *          + k8 * scale(r)[1] *      sum_j w8(r,j)  * a8[j]
+ *
+ * The three sums are integers and every backend computes the same ones; the
+ * float expression is held to fp32 rounding (tests/kcheck.c).
+ * backend/neon-dp/CLIMB.md, 2026-10-01, has what the sketch is worth and why
+ * it is two bits, 32 columns and one scale. */
+#define PN_SK_WIDE  32
+#define PN_SK_GROUP 64
+static inline size_t pn_sk_row_bytes(uint32_t cols) {
+    return cols / 4 + PN_SK_WIDE + 2 * sizeof(float);
+}
+
+void pn_k_sketch(float *out, uint32_t r0, uint32_t r1, const void *sk,
+                 uint32_t cols, const int8_t *a, const int8_t *a8,
+                 float k2, float k8);
+
+/* How many of n_pool threads the sketch pass should use. It is a stream like
+ * a decode gemv, but its dot does twice the work per byte of a q4 row, and a
+ * core that cannot keep up with its share at the gemv's reader count wants
+ * one more: the A72 does, the A76 does not (each backend's comment has its
+ * number). */
+int  pn_k_sketch_threads(int n_pool);
+
 /* One stored row to fp32 (embedding lookups, norms). */
 void pn_k_dequant_row(float *out, const void *row, uint32_t type, uint32_t n);
 

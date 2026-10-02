@@ -2064,13 +2064,35 @@ static inline float dotf(const float *a, const float *b, uint32_t n) {
  * int8. */
 void pn_k_dequant_row(float *out, const void *row, uint32_t type, uint32_t n) {
     if (type == PN_Q6_K) {
-        const unsigned char *b = row;
-        for (uint32_t sb = 0; sb < pn_nsuper(n); sb++, b += PN_Q6K_BB) {
-            float d = q6k_d(b);
-            const signed char *sc = (const signed char *)(b + 192);
-            for (int i = 0; i < PN_QK_K; i++)
-                out[(size_t)sb * PN_QK_K + i] =
-                    d * (float)sc[i / 16] * (float)pn_q6k_quant(b, i);
+        /* The panel's unpack, widened to fp32: the sixteen runs of a
+         * super-block as int8, each times its own d * scale. The same two
+         * multiplies in the same order as the scalar definition in
+         * backend/ref, so the same floats. It was a scalar loop while one
+         * embedding row a token was all that came through here; the head's
+         * sketch (core/head.c) reads every row of the head through it once
+         * at load. */
+        const unsigned char *blk = row;
+        const uint8x16_t m4 = vdupq_n_u8(0x0F), m30 = vdupq_n_u8(0x30);
+        const int8x16_t bias = vdupq_n_s8(32);
+        for (uint32_t sb = 0; sb < pn_nsuper(n); sb++, blk += PN_Q6K_BB) {
+            float32x4_t sv[4];
+            float sc[16];
+            q6k_scales(blk, q6k_d(blk), sv);
+            for (int i = 0; i < 4; i++) vst1q_f32(sc + 4 * i, sv[i]);
+            for (int h = 0; h < 2; h++) {
+                int8x16_t V[8];
+                { PN_Q6K_LOAD(h); PN_Q6K_RUNS(V, PN_Q6K_V); }
+                float *o = out + (size_t)sb * PN_QK_K + 128 * h;
+                for (int i = 0; i < 8; i++, o += 16) {
+                    float dd = sc[8 * h + i];
+                    int16x8_t lo = vmovl_s8(vget_low_s8(V[i])),
+                              hi = vmovl_s8(vget_high_s8(V[i]));
+                    vst1q_f32(o,      vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo))),  dd));
+                    vst1q_f32(o + 4,  vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo))), dd));
+                    vst1q_f32(o + 8,  vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi))),  dd));
+                    vst1q_f32(o + 12, vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi))), dd));
+                }
+            }
         }
         return;
     }
@@ -2861,4 +2883,61 @@ void pn_k_softmax_row(float *x, uint32_t n, float mx) {
     for (i = 0; i + 4 <= n; i += 4)
         vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), vinv));
     for (; i < n; i++) x[i] *= vgetq_lane_f32(vinv, 0);
+}
+
+/* -------------------------------------------------- the head's sketch --- */
+
+/* The decode gemv's two readers. On a Pi 5 the pass moves Qwen3.5-0.8B's
+ * 73.4 MB sketch in 6.5 ms at two readers, 7.3 at three and 8.2 at four
+ * (CLIMB.md, 2026-10-01): the A76 keeps up with its half of the bus. */
+int pn_k_sketch_threads(int n_pool) { return pn_k_gemv_threads(n_pool, PN_Q8_0); }
+
+
+/* The first pass of the two-stage head (kernels.h has the layout, core/head.c
+ * the reason): a 2-bit dot over every column and an int8 one over 32. One
+ * 16-byte load is 64 weights in four runs of sixteen; a shift and a mask
+ * bring each run's codes down to 0..3, and each run is one SDOT against the
+ * activation in its natural order, into an accumulator of its own so that no
+ * SDOT waits on the one before it.
+ *
+ * On a Pi 5 this pass is bound by the memory system and not by these ten
+ * vector ops per 64 weights: two readers move Qwen3.5-0.8B's 73.4 MB sketch
+ * in 6.5 ms, 11.3 GB/s where tests/membw reads 13.1, one reader takes 9.4-10.7
+ * and three and four take 7.3 and 8.2. Masking the two middle runs in place
+ * and shifting their accumulators once per row instead (eight ops) took a
+ * lone reader from 10.7 to 9.4 ms and two readers nowhere, 6.61 against 6.47,
+ * so the plain form stayed (CLIMB.md, 2026-10-01). */
+void pn_k_sketch(float *out, uint32_t r0, uint32_t r1, const void *sk,
+                 uint32_t cols, const int8_t *a, const int8_t *a8,
+                 float k2, float k8) {
+    const size_t rb = pn_sk_row_bytes(cols);
+    const uint32_t ng = cols / PN_SK_GROUP;
+    const uint8x16_t m3 = vdupq_n_u8(3);
+    const int8x16_t a80 = vld1q_s8(a8), a81 = vld1q_s8(a8 + 16);
+    int32x4_t sv = vdupq_n_s32(0);
+    for (uint32_t k = 0; k < cols; k += 16)
+        sv = vpadalq_s16(sv, vpaddlq_s8(vld1q_s8(a + k)));
+    const int32_t asum3 = 3 * vaddvq_s32(sv);
+    for (uint32_t r = r0; r < r1; r++) {
+        const uint8_t *q  = (const uint8_t *)sk + (size_t)r * rb;
+        const int8_t  *w8 = (const int8_t *)q + cols / 4;
+        float sc[2];
+        memcpy(sc, w8 + PN_SK_WIDE, sizeof sc);
+        int32x4_t s0 = vdupq_n_s32(0), s1 = s0, s2 = s0, s3 = s0;
+        for (uint32_t g = 0; g < ng; g++) {
+            const uint8x16_t v = vld1q_u8(q + 16 * g);
+            const int8_t *ag = a + PN_SK_GROUP * g;
+            s0 = vdotq_s32(s0, vreinterpretq_s8_u8(vandq_u8(v, m3)), vld1q_s8(ag));
+            s1 = vdotq_s32(s1, vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(v, 2), m3)),
+                           vld1q_s8(ag + 16));
+            s2 = vdotq_s32(s2, vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(v, 4), m3)),
+                           vld1q_s8(ag + 32));
+            s3 = vdotq_s32(s3, vreinterpretq_s8_u8(vshrq_n_u8(v, 6)), vld1q_s8(ag + 48));
+        }
+        int32x4_t w = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w8), a80),
+                                vld1q_s8(w8 + 16), a81);
+        int32_t i2 = vaddvq_s32(vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3)));
+        out[r] = k2 * sc[0] * (float)(2 * i2 - asum3)
+               + k8 * sc[1] * (float)vaddvq_s32(w);
+    }
 }

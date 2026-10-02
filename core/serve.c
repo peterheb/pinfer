@@ -733,6 +733,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
 
     pn_sampler *s = pn_sampler_new(&r.sc, m->vocab);
     pn_gen *g = pn_gen_new(c, s, r.max_tok, r.want_lp);
+    g->exact = r.full_logits;
     pn_gen_set_draft(g, r.draft);
     /* Watching the reasoning block is what splits reasoning_content from
      * content, and what a think_budget needs; /v1/completions has no template

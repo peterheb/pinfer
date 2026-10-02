@@ -52,6 +52,36 @@ uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 64; }
  * backend makes no claim of its own. */
 double pn_k_spin_ms(void) { return 1.0; }
 
+/* -------------------------------------------------- the head's sketch --- */
+
+/* The definition of the sketch score (kernels.h has the layout): two integer
+ * dots a row, one over 2-bit codes and one over the 32 wide columns. */
+void pn_k_sketch(float *out, uint32_t r0, uint32_t r1, const void *sk,
+                 uint32_t cols, const int8_t *a, const int8_t *a8,
+                 float k2, float k8) {
+    size_t rb = pn_sk_row_bytes(cols);
+    int32_t asum = 0;
+    for (uint32_t k = 0; k < cols; k++) asum += a[k];
+    for (uint32_t r = r0; r < r1; r++) {
+        const uint8_t *q  = (const uint8_t *)sk + (size_t)r * rb;
+        const int8_t  *w8 = (const int8_t *)q + cols / 4;
+        float sc[2];
+        memcpy(sc, w8 + PN_SK_WIDE, sizeof sc);
+        int32_t s2 = 0, s8 = 0;
+        for (uint32_t g = 0; g < cols / PN_SK_GROUP; g++)
+            for (int m = 0; m < 4; m++)
+                for (int i = 0; i < 16; i++)
+                    s2 += ((q[16 * g + i] >> (2 * m)) & 3)
+                          * a[PN_SK_GROUP * g + 16 * m + i];
+        for (int j = 0; j < PN_SK_WIDE; j++) s8 += w8[j] * a8[j];
+        out[r] = k2 * sc[0] * (float)(2 * s2 - 3 * asum)
+               + k8 * sc[1] * (float)s8;
+    }
+}
+
+/* No claim about any machine's memory system, as pn_k_gemv_threads makes none. */
+int pn_k_sketch_threads(int n_pool) { return n_pool; }
+
 /* -------------------------------------------------- activation quant --- */
 
 /* Symmetric int8, one scale per 32 values. The rounding is nearest with ties
