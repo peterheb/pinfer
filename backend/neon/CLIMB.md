@@ -2899,3 +2899,33 @@ main's, `pn_panel_gemm` always inlined, and none of it in an A53 build.
 The Llama-3.2-1B, MiniCPM5-2B, LFM2.5-1.2B and Spark numbers in `469490d`'s
 comment were taken with its 2048 line; every one of those files is over
 4096, and E/H re-measured them at -4.5 to -10.4%.
+
+# 2026-10-02 — the two-stage output head on the A72 (Pi 4B, `pi4b`)
+
+`core/head.c` and `pn_k_sketch` are described in backend/neon-dp/CLIMB.md
+(2026-10-01 and 2026-10-02): a 2-bit sketch of the head scores every row,
+the exact dot runs on the best vocab/16, and two guards send a token back to
+the full head (a 12-logit gap, and a tail-weight check for nucleus
+samplers). Everything there was set on a Pi 5. Board: `pi4b`, Pi 4B 4 GB,
+Cortex-A72 at 1.8 GHz, gcc 12.2, USB SSD, performance governor; tree
+`93625f4`. `kcheck` with the sketch cases: 0 failures on this backend (the
+SDOT-less kernel, int16 sums of four products, at both extremes of
+code x activation).
+
+## Hypotheses, written before measuring
+
+- **A1.** The neon kernel keeps the sketch pass bandwidth-bound at two
+  readers. Its inner loop is 4 VMULL + 4 VMLAL + 2 VPADAL plus the unpack, about
+  twice neon-dp's instruction count per 64 weights, and the A72 has half the
+  A76's issue width; this may be the one place the A72 runs out of core
+  before bus.
+- **A2.** The scattered exact rows cost relatively more here than on the
+  A76: a q6_k row is 13 lines, every one a demand miss, and the A72's
+  prefetcher and memory latency are both worse. If so, a smaller shortlist
+  (vocab/32) could pay where it did not on the Pi 5; the guard's firing rate
+  is the price.
+- **A3.** Decode gains in the same order as on pi5c, in proportion to the
+  head share, smaller in absolute terms if A1 or A2 hold.
+- Protocol: decode on this board runs in two bands 5-9% apart (the K-section
+  above), so every comparison is the same binary, `PN_HEAD=exact` against
+  the default, in A B B A rounds, and both bands are reported where they show.
