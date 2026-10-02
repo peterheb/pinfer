@@ -18,7 +18,8 @@ reject (lfm2, qwen35, spark hold them into the next chunk), and the stop
 token's own step.
 
 The cost tables are the `verify` column of tests/chunkbench on a Pi 5
-(backend/neon-dp/CLIMB.md, 2026-10-01). Another board wants its own.
+(backend/neon-dp/CLIMB.md, 2026-10-01) and a Pi 400 (the `a72-` ones,
+backend/neon/CLIMB.md, 2026-10-02). Another board wants its own.
 """
 import argparse, os
 
@@ -36,6 +37,18 @@ COST = {
     # the same file with the panel at every T > 1, as the tree was at 0596bde
     "q6k-panel": {1: 1.00, 2: 1.56, 3: 1.73, 4: 1.75, 5: 1.94, 6: 2.11, 7: 2.32,
                   8: 2.40, 9: 2.59, 10: 2.74, 12: 2.98, 14: 3.36, 16: 3.66},
+    # A Pi 400 (Cortex-A72, backend/neon), where every chunk of T > 1 is the
+    # prefill panel on four threads against decode's two readers: a chunk of
+    # two is cheap, a long one dear (no SDOT). Two passes averaged, over the
+    # mean of four T = 1 cells (backend/neon/CLIMB.md, 2026-10-02).
+    "a72-minicpm5-1b": {1: 1.00, 2: 1.35, 3: 1.51, 4: 1.67, 5: 1.93, 6: 2.22, 7: 2.51,
+                        8: 2.63, 9: 2.92, 10: 3.24, 12: 3.65, 14: 4.30, 16: 4.78},
+    "a72-qwen3.5-0.8b": {1: 1.00, 2: 1.13, 3: 1.22, 4: 1.36, 5: 1.58, 6: 1.82, 7: 2.04,
+                         8: 2.11, 9: 2.35, 10: 2.56, 12: 2.89, 14: 3.41, 16: 3.66},
+    "a72-llama-3.2-1b": {1: 1.00, 2: 1.29, 3: 1.46, 4: 1.52, 5: 1.76, 6: 2.02, 7: 2.29,
+                         8: 2.36, 9: 2.65, 10: 2.94, 12: 3.32, 14: 3.93, 16: 4.32},
+    "a72-lfm2.5-350m": {1: 1.00, 2: 1.22, 3: 1.34, 4: 1.45, 5: 1.62, 6: 1.81, 7: 2.07,
+                        8: 2.13, 9: 2.41, 10: 2.60, 12: 2.90, 14: 3.41, 16: 3.70},
 }
 
 def cost_of(table, T):
