@@ -30,7 +30,22 @@ static int is_eos(const pn_model *m, int32_t tok) {
  * Three callers read more than a draw and keep the exact head: one that
  * asked for the distributions (`keep`: log-probabilities, --show-top), one
  * that reads g->logits itself (`exact`), and JSON mode, whose mask can leave
- * only tokens the shortlist never held. */
+ * only tokens the shortlist never held.
+ *
+ * Why only here. A perplexity run through the two stages does not pass the
+ * paired-nll test this tree holds arithmetic changes to (|t| < 2): over
+ * eleven files four fail it. LFM2.5-350M fails by +0.008 nats, all from 90 of
+ * 6144 targets the model gave e^-19, which were scored at their estimate.
+ * Three more fail at t -22 to -32 on a constant -2e-5 to -4e-5 nats, because
+ * the estimated tail weighs a little less than the true one. nll reads the
+ * tail, and the two stages do not hand the tail on exactly. So the test is
+ * read as satisfied by two things together. First, the token drawn is the
+ * exact head's: greedy and seeded answers byte-identical, 260/260 and
+ * 220/220 on a Pi 5, 60/60 and 60/60 on a Pi 4B. Second, everything that
+ * reports the tail - `ppl`, `logits`, logprobs, `full_logits` - keeps the
+ * exact head, and so its numbers do not move. That reading was a decision
+ * taken on 2026-10-02, recorded with the measurements in
+ * backend/neon-dp/CLIMB.md. A caller added here must only ever draw. */
 static float *gen_forward(pn_gen *g, const int32_t *toks, uint32_t n) {
     pn_ctx *c = g->ctx;
     c->shortlist = !g->keep && !g->exact && !g->jm;

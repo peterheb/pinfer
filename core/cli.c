@@ -833,18 +833,8 @@ static int cmd_bench(int argc, char **argv) {
     const char *e_pp = getenv("PN_BENCH_PP"), *e_tg = getenv("PN_BENCH_TG");
     int n_pp = e_pp ? atoi(e_pp) : 512, n_tg = e_tg ? atoi(e_tg) : 64;
     if ((uint32_t)(n_pp + n_tg + 8) > c->max_ctx) n_pp = (int)c->max_ctx - n_tg - 8;
-    /* The prompt is the prose above, repeated to length, and decode is its
-     * greedy continuation. Neither speed depends on what the tokens are as
-     * long as every logit is computed, but the two-stage head's does: how
-     * often its guard sends a token back to the full head is a property of
-     * the distribution being predicted, and a run of arbitrary ids predicts
-     * nothing a model was trained on (LFM2.5-350M sent back 64 of 64). */
     int32_t *toks = pn_alloc((size_t)(n_pp + 1) * sizeof(int32_t));
-    for (int n = 0; n < n_pp; ) {
-        int got = pn_tok_encode(m.tok, bench_text, n ? -1 : m.bos_id, toks + n, n_pp - n);
-        if (got <= 0) pn_die("bench: the prompt did not tokenize");
-        n += got < n_pp - n ? got : n_pp - n;
-    }
+    for (int i = 0; i < n_pp; i++) toks[i] = (int32_t)(1000 + (i % 5000)) % (int32_t)m.vocab;
 
     printf("model      : %s (%s)\n", m.hdr.name, src_name(m.hdr.quant_source));
     printf("arch       : %s        backend: %s\n", m.arch->name, pn_backend_name);
@@ -873,9 +863,28 @@ static int cmd_bench(int argc, char **argv) {
            pn_kv_bytes_per_token(&m) / 1024.0, m.n_layers);
     printf("chunk      : %u prompt columns at a time\n", c->chunk);
 
-    /* Decode is measured the way a chat decodes: the caller draws a token and
-     * reads nothing else, so the head may answer in two stages. The sketch is
-     * built here, outside both timings. */
+    double t0 = pn_time_ms();
+    pn_forward(c, toks, (uint32_t)n_pp, NULL);
+    double pp = pn_time_ms() - t0;
+
+    int32_t t = 42;
+    t0 = pn_time_ms();
+    for (int i = 0; i < n_tg; i++) pn_forward(c, &t, 1, NULL);
+    double tg = pn_time_ms() - t0;
+
+    printf("prefill    : %d tok in %7.1f ms  = %8.1f tok/s\n", n_pp, pp, n_pp * 1000.0 / pp);
+    printf("decode     : %d tok in %7.1f ms  = %8.1f tok/s\n", n_tg, tg, n_tg * 1000.0 / tg);
+
+    /* The two lines above are the stream every bench number in README and
+     * CLIMB.md was taken on: arbitrary ids, then token 42 sixty-four times,
+     * every logit exact. They stay that way so that history stays
+     * comparable. This line is decode the way a chat decodes: the prose
+     * above, repeated to the same length, and its greedy continuation, with
+     * the head answering in two stages (core/head.c). It needs a stream a
+     * model predicts, because how often the head's guard sends a token back
+     * to the full head is a property of the distribution: on the id stream
+     * LFM2.5-350M sent back 64 of 64. The sketch is built here, outside every
+     * timing. */
     double sk_ms = 0;
     size_t sk_bytes = pn_head_prepare(c, &sk_ms);
     if (sk_bytes) {
@@ -888,30 +897,29 @@ static int cmd_bench(int argc, char **argv) {
     } else {
         printf("head       : exact\n");
     }
-
-    double t0 = pn_time_ms();
+    for (int n = 0; n < n_pp; ) {
+        int got = pn_tok_encode(m.tok, bench_text, n ? -1 : m.bos_id, toks + n, n_pp - n);
+        if (got <= 0) pn_die("bench: the prompt did not tokenize");
+        n += got < n_pp - n ? got : n_pp - n;
+    }
+    pn_ctx_reset(c);
     const float *lg = pn_forward(c, toks, (uint32_t)n_pp, NULL);
-    double pp = pn_time_ms() - t0;
-
+    long two0, back0;
+    pn_head_stats(c, &two0, &back0);
     c->shortlist = 1;                /* greedy: no temperature to pass */
     c->shortlist_temp = 0;
     t0 = pn_time_ms();
     for (int i = 0; i < n_tg; i++) {
-        int32_t t = 0;
-        for (uint32_t v = 1; v < m.vocab; v++) if (lg[v] > lg[t]) t = (int32_t)v;
-        lg = pn_forward(c, &t, 1, NULL);
+        int32_t g = 0;
+        for (uint32_t v = 1; v < m.vocab; v++) if (lg[v] > lg[g]) g = (int32_t)v;
+        lg = pn_forward(c, &g, 1, NULL);
     }
-    double tg = pn_time_ms() - t0;
+    double tp = pn_time_ms() - t0;
     c->shortlist = 0;
-
-    printf("prefill    : %d tok in %7.1f ms  = %8.1f tok/s\n", n_pp, pp, n_pp * 1000.0 / pp);
-    printf("decode     : %d tok in %7.1f ms  = %8.1f tok/s\n", n_tg, tg, n_tg * 1000.0 / tg);
-    if (sk_bytes) {
-        long two, back;
-        pn_head_stats(c, &two, &back);
-        printf("           : %ld of %d through the shortlist, %ld sent back to the full head\n",
-               two, n_tg, back);
-    }
+    long two, back;
+    pn_head_stats(c, &two, &back);
+    printf("decode (prose): %d tok in %7.1f ms  = %8.1f tok/s, %ld through the shortlist, "
+           "%ld sent back\n", n_tg, tp, n_tg * 1000.0 / tp, two - two0, back - back0);
 
     /* What prompt lookup is worth at its best on this board: the text above,
      * with the model asked to repeat it, where the drafter is right almost

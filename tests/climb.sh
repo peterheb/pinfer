@@ -20,11 +20,11 @@ rsync -a --delete --exclude '*.o' --exclude '*.d' --exclude pinfer --exclude mod
       --exclude .git "$(dirname "$0")/../" "$HOST:pinfer/"
 ssh "$HOST" "cd pinfer && make -s && make -s tests/kcheck tests/membw && ./tests/kcheck $MODEL && \
   ./tests/membw $MODEL && \
-  for i in \$(seq $N); do ./pinfer bench $MODEL --no-warm 2>/dev/null | grep -E 'prefill|decode'; done" \
+  for i in \$(seq $N); do ./pinfer bench $MODEL --no-warm 2>/dev/null | grep -E '^(prefill|decode) +:'; done" \
 | awk '
   /GB\/s/ { print; next }
   /prefill/ { pp[np++] = $NF == "tok/s" ? $(NF-1) : $NF; next }
-  /decode/  { tg[ng++] = $NF == "tok/s" ? $(NF-1) : $NF; next }
+  /^decode +:/ { tg[ng++] = $NF == "tok/s" ? $(NF-1) : $NF; next }
   { print }
   function stats(a, n, name,   i, j, t) {
       for (i = 0; i < n; i++) for (j = i + 1; j < n; j++) if (a[j] < a[i]) { t = a[i]; a[i] = a[j]; a[j] = t }

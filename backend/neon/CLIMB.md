@@ -3042,3 +3042,27 @@ seed, exact head against two stages, answers compared byte for byte:
 The neon backend computes different exact logits from neon-dp (its own
 kernels, same integers, different float order), and the answers still match
 its own exact head on every prompt.
+
+## The bench's `decode` line against main (11:45-12:40, 46-58 C, 0x0)
+
+`pinfer bench`'s `decode` line is main's stream again (backend/neon-dp/
+CLIMB.md, "Two decisions taken on the gates"). This checks that the history
+stays comparable. Main `0596bde` against this branch, `PN_HEAD=exact` in both
+(main ignores it), A B B A after one discarded run each. Only the
+`decode     :` and `prefill    :` lines are read:
+
+| file | rounds | main decode | branch decode | change | prefill change |
+|---|---|---|---|---|---|
+| LFM2.5-350M | 3 | 16.24 (15.11-16.37) | 16.19 (16.00-16.33) | -0.3% | -0.7% |
+| Llama-3.2-1B | 3 | 4.42 (4.39-4.48) | 4.41 (4.36-4.60) | -0.1% | -1.1% |
+| Qwen3.5-0.8B | 3 | 5.62 (5.54-5.86) | 5.47 (5.41-5.49) | -2.7% | -0.4% |
+| Qwen3.5-0.8B, again | 5 | 5.57 (5.48-5.84) | 5.49 (5.44-5.84) | -1.3% | -0.8% |
+
+In its first window Qwen3.5-0.8B's arms do not overlap. In the second, both
+arms show this board's two decode bands, three runs of ten in the upper one
+each. Within a band, main against branch: lower 5.513 against 5.463
+(-0.9%), upper 5.822 against 5.826 (+0.1%). So the first window's -2.7% is
+mostly which band the runs fell into. What is left is under 1% on decode
+and 0.4-1.1% on prefill, inside the 2% this board's layout alone moves
+prefill (the K-section above). An old `decode` number and a new one on this
+board are comparable to about 1%.

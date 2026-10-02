@@ -9429,3 +9429,31 @@ one binary against itself.
 **Kept.** The only new setting is `PN_HEAD=exact|sketch`, an environment
 variable for measuring, as `PN_NO_I8` is; the engine sets the shortlist
 (vocab/16), both guards and the minimum width itself, from this log.
+
+## Two decisions taken on the gates (2026-10-02)
+
+**The paired-nll gate, read as satisfied.** Through the two stages the
+paired nll fails |t| < 2 on four of eleven files (the table above): on
+LFM2.5-350M from targets the model gave e^-19, and on three files from a
+constant 2e-5 to 4e-5 nats that the estimated tail is short. The user
+decided to read the gate as satisfied by two facts taken together. First,
+sampled-token identity: greedy and seeded answers are byte-identical to the
+exact head's, 260/260 and 220/220 here, and 60/60 and 60/60 on a Pi 4B
+(backend/neon/CLIMB.md, 2026-10-02). Second, every caller that reports the
+tail keeps the exact head (`ppl`, `logits`, logprobs, `full_logits`, JSON
+mode), so its numbers do not move. The reasoning: nll measures the whole
+distribution, and the two stages only claim the token drawn. The decision
+is also written where the two stages are restricted to the generation loop
+(`gen_forward` in core/generate.c), so a caller added there later knows it
+must only ever draw.
+
+**`pinfer bench` keeps its history.** The `decode` line is again main's
+stream (`0596bde`): arbitrary ids as the prompt, token 42 sixty-four times,
+every logit exact. A new `decode (prose)` line beside it prefills the prose
+`bench` carries, greedy-continues it through the two-stage head, and prints
+how many tokens went through the shortlist and how many were sent back. The
+sketch is built after the first two lines, so nothing before them differs
+from main. `tests/climb.sh` reads only the `decode     :` line. The two
+pi5c tables above (2026-10-02) were taken on the prose stream for both
+arms, before this change. The check that the old line still reads what main
+reads is in backend/neon/CLIMB.md.
