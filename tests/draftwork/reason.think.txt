@@ -1,0 +1,1 @@
+A train leaves at 09:40 and the journey takes 2 hours 35 minutes, but it is held at a signal for 18 minutes on the way. Another train leaves the same station at 10:15 and takes 1 hour 50 minutes with no delay. Which train arrives first, and by how many minutes?

@@ -1599,9 +1599,9 @@ int pn_serve_main(int argc, char **argv) {
                         "is -1, meaning whatever is left of the context.\n"
                         "--no-cache prefills every request from zero instead of reusing the\n"
                         "prefix the context already holds.\n"
-                        "--draft is prompt-lookup decoding, K tokens proposed per step and\n"
-                        "verified in one pass (default 3, 0 = off); a request may send its\n"
-                        "own `draft` field.\n"
+                        "--draft is prompt-lookup decoding, up to K tokens proposed per step\n"
+                        "and verified in one pass (default 15, 0 = off); a request may send\n"
+                        "its own `draft` field.\n"
                         "--lora and --steer apply to every request that names no adapter of\n"
                         "its own; a request's `lora` / `steer` field replaces them.\n");
         return 1;

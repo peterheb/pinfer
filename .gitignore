@@ -10,6 +10,7 @@
 /tests/gemvbench
 /tests/snapcheck
 /tests/chunkbench
+/tests/draftbench
 /tests/jsoncheck
 /tests/tokcheck
 __pycache__/

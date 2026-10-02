@@ -238,6 +238,10 @@ tests/snapcheck: tests/snapcheck.c $(ENGINE_OBJ)
 tests/chunkbench: tests/chunkbench.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/chunkbench.c $(ENGINE_OBJ) $(LDFLAGS)
 
+# The workload bench: tests/draftwork/*.txt through pn_gen, drafting on or off.
+tests/draftbench: tests/draftbench.c $(ENGINE_OBJ)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/draftbench.c $(ENGINE_OBJ) $(LDFLAGS)
+
 tests/jsoncheck: tests/jsoncheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/jsoncheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
@@ -393,7 +397,7 @@ remote:
 
 clean:
 	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d core/webpage.h \
-	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/chunkbench \
+	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/chunkbench tests/draftbench \
 	      tests/jsoncheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
 	      tests/isabench tests/resident tests/q4kbench tests/rowhole tests/pmu
 

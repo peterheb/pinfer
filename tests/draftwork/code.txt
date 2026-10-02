@@ -1,0 +1,1 @@
+Write a Python class Inventory that keeps a dictionary of item names to quantities, with methods add(name, qty), remove(name, qty), count(name) and report(). Each method needs a one-line docstring, and remove must raise ValueError if there is not enough stock. Output only the code.

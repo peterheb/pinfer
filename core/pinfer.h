@@ -456,12 +456,12 @@ float pn_topk_logprobs(const float *logits, uint32_t vocab, int k, int32_t *idx,
  * caller changing. Zero means generation is over and `finish` says why. */
 enum { PN_FINISH_NONE = 0, PN_FINISH_STOP, PN_FINISH_LENGTH, PN_FINISH_CTX };
 
-/* Prompt-lookup decoding: how many tokens the drafter proposes per step, and
- * the most it will take. A chunk of 1 + PN_DRAFT_DEFAULT is where the verify
- * forward still costs about a quarter more than a decode step on a Pi 5; the
- * table core/generate.c carries is the reason for the number. */
-#define PN_DRAFT_DEFAULT 3
-#define PN_DRAFT_MAX     8
+/* Prompt-lookup decoding: the most tokens the drafter proposes per step. How
+ * many it does propose is decided step by step from how much of the context
+ * agrees with the match, a chunk of 2, 4, 8 or 16; core/generate.c carries
+ * the tables that chose the rule and the cap. */
+#define PN_DRAFT_DEFAULT 15
+#define PN_DRAFT_MAX     15
 
 typedef struct pn_gen {
     pn_ctx     *ctx;
@@ -484,8 +484,9 @@ typedef struct pn_gen {
 
     /* prompt lookup: the drafter and the verify step (core/generate.c) */
     struct pn_look *lk;       /* NULL when drafting is off */
-    int      draft_k;         /* tokens proposed per step; 0 = off */
+    int      draft_k;         /* the most tokens proposed per step; 0 = off */
     long     n_steps, n_drafted, n_accepted;
+    long     n_verify;        /* steps that ran a verify chunk */
     struct pn_json_mode *jm;  /* the JSON constraint, or NULL */
 } pn_gen;
 
@@ -515,10 +516,10 @@ int     pn_gen_prompt(pn_gen *g, const int32_t *toks, int n);
  * path prefills in its own chunk loop to collect every position's logits). */
 void    pn_gen_prefilled(pn_gen *g, float *logits, int n_prompt);
 int     pn_gen_step(pn_gen *g, int32_t *out, int max_out);
-/* Prompt-lookup decoding: propose the k tokens that followed the last earlier
- * occurrence of the last few ids, and verify them in one forward pass. On by
- * default at PN_DRAFT_DEFAULT; 0 turns it off and restores the single-token
- * step exactly. Changing k reallocates what a step can keep, so it is set
+/* Prompt-lookup decoding: propose up to k of the tokens that followed the last
+ * earlier occurrence of the last few ids, and verify them in one forward
+ * pass. On by default at PN_DRAFT_DEFAULT; 0 turns it off and restores the
+ * single-token step exactly. Changing k reallocates what a step can keep, so it is set
  * before the first step and not between them. */
 void    pn_gen_set_draft(pn_gen *g, int k);
 /* The ids the context already held when this generator was made - the server's
