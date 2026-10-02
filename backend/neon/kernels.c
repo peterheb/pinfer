@@ -1649,8 +1649,15 @@ int pn_k_gemv_threads(int n_pool, uint32_t main_type) {
  * neighbours, 4 KB 159.6-160.2, 128 KB 159.9-160.0 and 256 KB 160.3-164.0,
  * the small end paying in atomics and the large in the wait for the last
  * claim. This file's T = 1 path does nothing per call, so a claim of four
- * rows costs it nothing. Measured on the A72 only; the A53 gets the same
- * until it is measured there. */
+ * rows costs it nothing.
+ *
+ * The A53 (Pi 3B+, gcc 14.2, three readers, two on q8_0) has no unequal
+ * placement: pinned to each set of cores, its readers agree within 1-3%. The
+ * claim is level or better there anyway, so it gets the same 32 KB. Main
+ * against this, A B B A x 2 with a relinked control: Granite 4.0-350m -1.2%
+ * of decode (control 0.0%), MiniCPM5-1B -0.4% (+0.3%), LFM2.5-350M +0.2%
+ * (+0.5%), SmolLM2-135M level inside its own two bands, prefill -1.1 to
+ * +0.4% (CLIMB.md, 2026-10-02, A1-A3). */
 size_t pn_k_claim_bytes(void) { return 32768; }
 
 /* 64 columns, whatever the width. On a Pi 400 (A72, one 1 MB L2 and no L3)

@@ -3495,3 +3495,78 @@ x 2 through `win.sh`, medians of four:
 
 Prefill is level or slightly better, inside the A arm's own 2-7% range. The
 cursor is free at prefill.
+
+## The claim on the A53 (`pi3`): hypotheses, written before measuring
+
+Board: `pi3`, Pi 3B+, 4 x Cortex-A53 at 1.4 GHz, 905 MB, gcc 14.2,
+`-DPN_NO_KSLICE` from the Makefile, `temp_soft_limit=70`, `-c 1024`, three
+decode readers of four except on q8_0 files (two). Until now
+`pn_k_claim_bytes` returned 32 KB here by inheritance from the A72.
+
+| | |
+|---|---|
+| A1 | **The A53 shows no unequal pair.** The A72's bands came from its cluster's arbitration for the shared L2 and the bus between two streaming neighbours. On the A53 the readers are not bus-limited: at three readers its q6_k and q4_k dots are the limit (a core supplies 1.5-1.9x its four-reader share and less than its two-reader share, the A53 isabench table above), and a core that is computing does not queue on the bus. Predict: readers pinned to each placement, per-reader busy times within 2% of each other, so the claim has nothing to even out. If one reader is consistently slower on some placements, A1 is wrong and the claim may pay here too |
+| A2 | **What the claim costs is per call, and this file's T = 1 path has none**: `pn_k_gemm_i8` at T = 1 goes straight to the row loop on every type (no activation pass, unlike neon-dp's q6_k). A claim adds one atomic and one call per 32 KB, against 20-40 ms of rows. Predict: main against `2c97c44`, decode level within the relinked-control spread (0.8% in the A53 sections above) on a q6_k, a q4_k, a q4_0 and a q8_0 file; prefill level (the cursor is one atomic per thread per matmul) |
+| A3 | **Bands on the A53 would be something else.** The pad's A53 windows saw decode bimodal on Granite (2680-2690 or 2920-2950 ms) and MiniCPM5-1B. If A1 holds, those bands are not reader placement, and the claim will not remove them. Recorded rather than chased: it is a question for a later window |
+
+Verdict rule: if A2 holds (level or better on all four files), the A53 keeps
+32 KB and the comment says so with these numbers. If the claim loses beyond
+the spread on any file, `pn_k_claim_bytes` returns 0 on an A53, read once
+through `pn_cpu_is_a53()` as `pn_k_gemv_threads` already does.
+
+## The claim on the A53 measured (04:24-05:16)
+
+`~/hill-a53` on the board, every binary built there with gcc 14.2 and
+`-DPN_NO_KSLICE`. Main `0596bde` (md5 155f0d4c5735, the same binary as
+"`PN_KSLICE` on the A53" above), main relinked (an unused 280-NOP function
+appended to `core/cli.c`, 1481a46096f8) and the branch tip `2c97c44`
+(65444d87e8dc). Throughout: `performance` governor, 1400 MHz at every
+0.5 s sample, `get_throttled` 0x80000 at both ends (the sticky bit from
+before these sections, no live bit).
+
+**A1 holds: no placement makes one reader slower.** The timing build,
+readers pinned to each set of cores, pp 64, 10 decode tokens, `-c 1024`,
+below 55 C before each run. Reader busy ms per token, for the static split
+and for a 32 KB claim:
+
+| file (readers) | placements | static: readers | static: token | claimed: readers | claimed: token |
+|---|---|---|---|---|---|
+| minicpm5-1b (3) | 0,1,2 / 1,2,3 / 2,3,0 / 3,0,1 | 243-251, no reader consistently last | 258-263 (one token of 28 at 338) | 248-254, equal within 1 ms | 257-264 |
+| granite-4.0-350m (3) | the same | 127-135, the last one changing token to token | **151-153** (two tokens of 0,1,2 excluded: 201 and 167) | 134-138, equal within 1 ms | **145-148** |
+| smollm2-135m (q8_0, 2) | 0,1 / 1,2 / 2,3 / 3,0 / 0,2 / 1,3 | 58-60 / 58-60 on every pair | 66-68 | 58-61 | 65-68 |
+
+None of the A72's 144-against-162 split shows up here. Granite still gains
+3.5% of its token from the claim. Its readers trade places from matmul to
+matmul, and a claim lets the early one finish the late one's rows.
+
+**A2 holds: level or better on all four files.** Main (M), the tip (G),
+main relinked (Mr), palindromic M G Mr Mr G M twice per file after one
+discarded run, `bench -c 1024 --no-warm --draft 0` (512 / 64), each run
+started below 55 C, page cache dropped and the file read once,
+`tests/resident` 100% at both ends. Medians of four, ms:
+
+| file (type, readers) | decode M | G | Mr (control) | G / M | Mr / M | prefill G / M | prefill Mr / M |
+|---|---|---|---|---|---|---|---|
+| minicpm5-1b (q4_k, 3) | 18575.8 | 18508.1 | 18639.0 | -0.36% | +0.34% | +0.40% | +0.45% |
+| granite-4.0-350m (q6_k, 3) | 10794.0 | 10669.4 | 10792.6 | **-1.15%** | -0.01% | -1.08% | +0.02% |
+| lfm2.5-350m (q4_0, 3) | 7288.7 | 7299.4 | 7322.7 | +0.15% | +0.47% | -1.07% | -0.12% |
+| smollm2-135m (q8_0, 2) | 5525.8 | 5380.8 | 5402.0 | -2.62% | -2.24% | +0.28% | +0.23% |
+
+All four of Granite's G runs (10506.8-10758.3) are under all four of
+main's (10779.2-11039.1), with the control at 0.0%. SmolLM2's decode is
+bimodal in every arm (5368-5419 or 5646-5688 ms; main drew two slow runs,
+G one, Mr none), so its -2.6% is the bands. The relinked control reads
+-2.2% on it. `kcheck` 0 failures on each file. `logits --all` over 70 ids
+and 48 greedy tokens with the top five md5-identical, main against the tip,
+on all four (minicpm5-1b 5ff8ae511375 / 8cd66821de6b, granite-4.0-350m
+bf20f9c0a58f / da40ee2ea4a5, lfm2.5-350m f33a71fa0ff3 / 7bdc708b875b,
+smollm2-135m 70516aa215e9 / bf22526484d2).
+
+**A3 holds as far as asked.** SmolLM2's two decode bands, 5% apart, are on
+the A53 too, and the pinned probe shows both its readers equal on every
+pair. On this core the bands are not reader placement, and the claim does
+not remove them. Not chased here.
+
+**Verdict: the A53 keeps the 32 KB claim**, level or better on every file
+measured. No A53 gate in `pn_k_claim_bytes`, and the comment there carries
+these numbers.
