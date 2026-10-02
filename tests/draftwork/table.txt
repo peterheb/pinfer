@@ -1,0 +1,11 @@
+These are notes from a weather station log:
+
+Monday: high 14 C, low 6 C, rain 2.5 mm, wind from the south-west.
+Tuesday: high 11 C, low 4 C, rain 0 mm, wind from the north.
+Wednesday: high 9 C, low 1 C, rain 7.1 mm, wind from the north-east.
+Thursday: high 12 C, low 3 C, rain 0.4 mm, wind from the west.
+Friday: high 16 C, low 8 C, rain 0 mm, wind from the south.
+Saturday: high 17 C, low 9 C, rain 1.2 mm, wind from the south-west.
+Sunday: high 13 C, low 7 C, rain 12.0 mm, wind from the west.
+
+Put them in a markdown table with the columns Day, High (C), Low (C), Rain (mm) and Wind. Output only the table.

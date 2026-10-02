@@ -1,0 +1,3 @@
+Extract every person mentioned in the text below as JSON: an object with one key "people" holding an array of objects, each with the keys "name", "role" and "city".
+
+Text: The meeting was chaired by Amara Okafor, the harbour master in Lagos. Notes were taken by Jonas Lindqvist, a shipping clerk from Gothenburg. Two visitors spoke: Mei Tanaka, a marine engineer based in Yokohama, and Rafael Duarte, a customs officer from Santos. The report was later reviewed by Priya Nair, an insurance assessor in Kochi.

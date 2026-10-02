@@ -9121,3 +9121,665 @@ tree is **level with main on all six files**. Llama-3.2-1B's -3.9% is gone.
 | D1, a per-call cost in the q6_k decode path, multiplied by the claim | 32 KB -4%, shrinking with size | +3.9% at 32 KB, +0.7% at 128 KB, level at 512 KB; all of it in the q6_k matmuls | holds (bias pass not timed alone) |
 | D2, atomics / the prefetcher at the claim boundary | not the cause | not needed: q4_k matmuls barely moved under the same claims | - |
 | D3, nothing to win on the A76 | readers within 1-2% on every pair | 63-64 ms each on all six pairs | holds; **neon-dp claims 0** |
+
+---
+
+# Tokens per weight pass: what is left in prompt-lookup drafting — 2026-10-01
+
+Board: `pi5-8gb` (Pi 5 8 GB, Cortex-A76, gcc 12.2.0, `performance` governor),
+tree at 0596bde built in `~/hill-draft`. Decode is at 93-98% of `tests/membw`,
+so the only number left to move is tokens per pass over the weights, and the
+one mechanism that moves it is the verify chunk of `core/generate.c`. This
+section prices what is left in it. The file that changes, if any does, is
+`core/generate.c` (and `backend/kernels.h` only if the right run length turns
+out to differ by backend).
+
+What the tree does today, read off the code before measuring anything:
+
+- Key: the last three ids, most recent earlier occurrence (a hash table that
+  keeps one position per trigram, so "most recent" is all it can answer);
+  **a bigram fallback is already there** (`look_draft`: three first, two when
+  three has nothing).
+- Source: every id the context holds, prompt and answer alike
+  (`look_push` on every sampled token, `pn_gen_history` for earlier turns), so
+  drafting from this same answer is not a thing to add.
+- Length: `PN_DRAFT_DEFAULT` 3, `PN_DRAFT_MAX` 8. `PN_SMALL_T` 8 only decides
+  the kernel for q4_0 / q4_1 / q8_0; **q6_k and q4_k take the prefill panel at
+  every T > 1** (`pn_k_gemm_i8`), and the "1.30 at T = 4" in `generate.c` and
+  README was measured when MiniCPM5-1B was a q4_1 file. It is q6_k today, so
+  that number is unverified on the shipped files.
+- JSON mode masks each row and draws; nothing asks the grammar whether the
+  next token is forced.
+
+## Hypotheses, written before the measurements
+
+| # | hypothesis |
+|---|---|
+| D1 | Coverage: on edit / quote / table / JSON-extraction prompts more than half the answer tokens arrive as accepted drafts; on summarise and plain Q&A almost nothing is drafted. The bigram fallback is the one that fires on prose, mostly wrongly, and each wrong chunk of four costs ~0.3 of a step, so prose pays 1-5% for it rather than the "nothing" README states |
+| D2 | Cost curve: on q6_k and q4_k (panel at every T) ms(T) is a line a + b·T through T = 16 with b about a tenth of a decode step; on q4_0 it has a step at T = 9 where `gemm_small` hands over to the panel. If b/step is ~0.1 an extra drafted token pays whenever its chance of being accepted, given everything before it was, is above ~0.1-0.15, and on a run that is already verifying that chance is far higher: the fixed K = 3 leaves most of a copy on the table |
+| D3 | Streak rule: K grows after a draft that verified whole (3 -> 7 -> 15) and falls back to 3 on a miss. Copy-shaped workloads gain 20-50% over fixed 3; prose is unchanged because a first draft is still 3 |
+| D4 | Match length is a better confidence signal than a streak: how far back the context agrees with the text before the match is known before the first verify, so a long match can draft long at once, and a bare bigram match should draft short (1-2) or not at all |
+| D5 | Longest match versus most recent: with one slot per n-gram the table answers "most recent"; a candidate whose agreement runs further back is right more often. Expect a small gain on documents with repeated boilerplate (tables, JSON keys), none elsewhere |
+| D6 | JSON forced tokens: with a schema-less JSON grammar almost no state allows exactly one token (whitespace is legal nearly everywhere, and strings and numbers are open), so the only forced token is the stop token after the value closes. Worth at most one step per answer |
+| D7 | Cost side: `verify` minus `plain` in chunkbench is the T-column lm_head; on a q6_k head through the panel it is no longer the 0.05-0.07 of a step it was. If the chunk's intercept (T -> 1 limit) is far above a decode step, a q6_k / q4_k small-T kernel is the cheap thing left |
+
+Instruments: `tests/chunkbench` extended to T = 16; `tests/draftbench`, which
+runs the workload set under `tests/draftwork/` greedy through the same
+`pn_gen` the chat loop uses and prints tokens, passes, drafted, accepted and
+tok/s per prompt; `tests/draftsim.py`, which replays a dumped token stream
+under a drafting policy and prices it with the measured cost curve, so a
+policy can be judged on every workload before it is written in C. Every kept
+change is then measured for real with draftbench; the simulator only ranks.
+
+## The cost curve first (19:30, 45.5 -> 63.7 C, `throttled=0x0` both ends)
+
+`tests/membw models/minicpm5-1b.pnf`: 13.85 / 13.38 / 12.80 / 12.45 GB/s at
+one to four readers. `tests/chunkbench <file> 12` (medians of twelve
+forwards at position 256), base tree, `verify` column (every position's
+logits, which is what a verify step calls), ms and multiples of that file's
+T = 1 decode step:
+
+| T | MiniCPM5-1B (q6_k) | | Llama-3.2-1B (q4_k, q6_k head) | | LFM2.5-1.2B (q4_0) | |
+|---|---|---|---|---|---|---|
+| 1 | 44.4 | 1.00 | 65.8 | 1.00 | 57.6 | 1.00 |
+| 2 | 68.8 | 1.56 | 110.0 | 1.67 | 69.0 | 1.20 |
+| 3 | 76.5 | 1.73 | 118.9 | 1.81 | 72.2 | 1.26 |
+| 4 | 77.3 | 1.75 | 120.2 | 1.83 | 82.1 | 1.43 |
+| 5 | 85.9 | 1.94 | 128.5 | 1.95 | 91.5 | 1.59 |
+| 6 | 93.3 | 2.11 | 137.8 | 2.10 | 103.3 | 1.80 |
+| 7 | 102.7 | 2.32 | 147.7 | 2.25 | 118.0 | 2.05 |
+| 8 | 105.9 | 2.40 | 152.0 | 2.31 | 131.8 | 2.29 |
+| 9 | 114.7 | 2.59 | 161.4 | 2.46 | 124.3 | 2.16 |
+| 10 | 121.2 | 2.74 | 170.7 | 2.60 | 134.5 | 2.34 |
+| 12 | 131.9 | 2.98 | 187.2 | 2.85 | 144.8 | 2.52 |
+| 14 | 148.3 | 3.36 | 205.7 | 3.13 | 162.8 | 2.83 |
+| 16 | 161.9 | 3.66 | 225.3 | 3.43 | 180.1 | 3.13 |
+
+`plain` (one lm_head column) for the same rows, T = 2 / 4 / 8 / 16:
+MiniCPM5 64.4 / 69.9 / 91.0 / 132.7, Llama 100.9 / 108.7 / 131.9 / 187.1,
+LFM 66.9 / 78.3 / 124.1 / 162.6.
+
+**D7 is confirmed and it is the largest thing in this section.** The chunk
+of four that `generate.c` and README price at 1.30 steps costs **1.75** on
+the q6_k file and **1.83** on the q4_k one. The 1.30 was true of the q4_1
+MiniCPM5 file and of `gemm_small`; the shipped K-quant files never reach
+`gemm_small`. Their curve is the panel's: an intercept of 1.1-1.5 steps that
+a single drafted token already pays (T = 2 is 1.56 / 1.67), then ~0.16 of a
+step a column. A wrong draft costs 0.75-0.83 of a step, not 0.3, and a fully
+accepted K = 3 is worth 4 / 1.75 = 2.3x, not 3.1x.
+
+**D2 holds in shape**: a line through T = 16 on the K-quants; q4_0 has its
+step, but the wrong way round from what PN_SMALL_T assumes on this file:
+T = 7 and 8 through `gemm_small` (118.0, 131.8) cost more than T = 9 through
+the panel (124.3). On 2048-column rows `gemm_small` loses to the panel from
+about T = 7.
+
+## K1 (hypothesis, before the edit): a K-quant chunk of a few columns should run the decode dot per column
+
+q6_k and q4_k have no verify-chunk kernel: T = 2 already takes the panel
+(q4_k) or the unpack-a-row-then-panel path (q6_k), written for 64-128
+columns. `dot_q6k_i8` and `dot_q4k_i8`, the decode kernels, read a packed row
+once and are memory bound with compute to spare; a row is 0.8-1.7 KB and is
+in L1 after the first column has walked it. So for a narrow chunk, walk each
+row once per column with the decode dot: the DRAM read happens once, columns
+two to T run out of L1, nothing is unpacked to scratch. Prediction: T = 2
+from 1.56 to ~1.2 and T = 4 from 1.75 to ~1.4 on MiniCPM5-1B, with a
+crossover back to the panel somewhere in T = 6-10 because the panel's
+per-column price (0.16 of a step, verify) is lower than a whole fused dot's.
+Arithmetic: each column's result is then exactly the decode kernel's, so a
+verified token's logits are the single-token loop's own bits on these two
+types, which is stricter than what the panel gives (README's int8 near-tie
+caveat would stop applying to K-quant files below the crossover). `kcheck`
+covers T = 2 and 8 for both types.
+
+### K1 result (19:35-19:55, 53 -> 66 C, `throttled=0x0`): kept at T <= 3
+
+`kcheck` 0 failures on MiniCPM5-1B, Llama-3.2-1B and LFM2.5-1.2B. First with
+the per-column decode dot at every T up to 16, to see the whole curve
+(`verify` ms; the panel's column is the table above):
+
+| T | MiniCPM5-1B panel | per-column dot | Llama-3.2-1B panel | per-column dot |
+|---|---|---|---|---|
+| 2 | 68.8 | **51.8** | 110.0 | **77.0** |
+| 3 | 76.5 | **71.5** | 118.9 | **101.9** |
+| 4 | 77.3 | 92.1 | 120.2 | 132.3 |
+| 5 | 85.9 | 114.8 | 128.5 | 164.1 |
+| 8 | 105.9 | 181.5 | 152.0 | 258.9 |
+| 16 | 161.9 | 356.7 | 225.3 | 508.2 |
+
+The prediction was right at T = 2 (1.56 -> 1.17 and 1.67 -> 1.19 of a step)
+and wrong about how far it carries: the fused dot is not memory bound with
+much to spare, a column of it costs 22 ms of arithmetic on four cores against
+a 44 ms step, so the line is 1 + 0.5 per column where the panel's is
+1.1 + 0.16. The crossover is between 3 and 4, not 6-10. With the hand-over at
+3 (`PN_KDOT_T`), the panel above it, and two more files:
+
+| T | MiniCPM5-1B | Llama-3.2-1B | Granite-4.0-1B (q4_k) | Qwen3.5-0.8B (q6_k) | Qwen3.5-2B (q6_k) |
+|---|---|---|---|---|---|
+| 1 | 44.7 (1.00) | 65.8 (1.00) | 88.7 (1.00) | 55.7 (1.00) | 127.5 (1.00) |
+| 2 | 51.9 (1.17) | 77.0 (1.18) | 110.8 (1.25) | 65.8 (1.19) | 147.9 (1.18) |
+| 3 | 71.1 (1.60) | 102.4 (1.58) | 137.8 (1.56) | 81.4 (1.47) | 191.9 (1.53) |
+| 4 | 79.8 (1.79) | 122.4 (1.88) | 159.0 (1.80) | 82.8 (1.49) | 202.5 (1.62) |
+| 8 | 106.4 (2.39) | 155.5 (2.39) | 206.0 (2.33) | 107.5 (1.94) | |
+| 16 | 166.2 (3.73) | 230.3 (3.54) | 312.8 (3.54) | 165.2 (2.98) | |
+
+The panel at T = 2 / 3 on the two Qwen files, same window: 0.8B 76.1 / 81.0,
+2B 190.9 / 202.1. So T = 2 gains 13-30% on every file and T = 3 gains 5-14%
+on four of five and is a tie on Qwen3.5-0.8B (81.4 against 81.0), whose
+1024-column rows and 248k-row head leave the least for the layers to save.
+**Kept: `PN_KDOT_T` 3.** A chunk of two is now a 0.17-0.25 bet instead of a
+0.56-0.67 one, which changes what the drafter should do with weak evidence
+(below).
+
+### S1 (the q4_0 hand-over to the panel): `PN_SMALL_T` 8 -> 5
+
+Prompted by the first table: T = 9 through the panel cost less than T = 8
+through `gemm_small` on LFM2.5-1.2B. Hypothesis: on the files that ship (q4_0
+with q8_0 tensors; no q4_1 file is left) the panel takes over before 8.
+`verify` ms, three builds in one window (19:46-19:53, 64-65 C):
+
+| T | 1.2B, `PN_SMALL_T` 8 | 6 | 4 | 350M, 8 | 6 | 4 |
+|---|---|---|---|---|---|---|
+| 4 | 82.0 | 82.0 | 81.8 | 27.6 | 27.6 | 27.9 |
+| 5 | 91.6 | 91.6 | 98.1 | 30.6 | 30.6 | 30.0 |
+| 6 | 103.5 | 103.1 | 105.3 | 35.4 | 35.2 | 32.9 |
+| 7 | 118.3 | 113.0 | 113.6 | 38.9 | 36.3 | 35.7 |
+| 8 | 132.1 | 115.5 | 116.4 | 42.0 | 36.8 | 36.0 |
+
+The panel wins by 4-13% at 7 and 8 on both, by 7% at 6 on the 350M (and
+loses 2% there on the 1.2B), and loses 7% at 5 on the 1.2B. **Kept:
+`PN_SMALL_T` 5**, the last width where `gemm_small` wins or ties on both.
+`kcheck` 0 failures.
+
+### K2 (hypothesis, before the edit): q6_k at 4 <= T <= 8, unpack one row and run the columns against it
+
+The q6_k chunk path packs four rows into a transposed panel before any
+column runs. `unpack_q6k_row` + `dot_q6k_unpacked` already exist for the
+leftover rows: one row unpacked to int8 in L1, each column a plain SDOT walk
+over it. That is `gemm_small`'s idea with L1 standing in for the registers.
+If the panel's 1.1-step intercept is mostly the four-row pack and transpose,
+this should bring T = 4 from 1.79 towards 1.4-1.5; if the per-column walk is
+as dear as the fused dot's (0.5 a column) it loses like K1 did past 3.
+
+### K2 result (20:05, 52.7 -> 66.4 C, `throttled=0x0`): rejected
+
+`kcheck` 0 failures. `verify` ms with the unpacked-row path at every
+3 < T <= 16, against the panel:
+
+| T | MiniCPM5-1B panel | unpacked row | Qwen3.5-0.8B panel | unpacked row |
+|---|---|---|---|---|
+| 4 | 79.8 | 79.1 | 82.8 | 88.1 |
+| 5 | 87.2 | 89.6 | 90.3 | 100.0 |
+| 6 | 94.3 | 99.8 | 96.9 | 112.3 |
+| 8 | 106.4 | 117.8 | 107.5 | 138.3 |
+| 16 | 166.2 | 196.2 | 165.2 | 246.9 |
+
+A tie at T = 4 on one file (0.9%, inside the 2% the same cell moved between
+two runs of the base build) and a loss everywhere else. The panel's
+intercept is not its pack: one row unpacked and four columns of plain SDOT
+walks cost what four rows packed and four panel columns do. Reverted. What
+would beat both at T = 4-8 is `gemm_small`'s shape for a K-quant row, the
+unpacked weights held in registers across the columns; q6_k's unpack already
+uses most of the register file (K1's fused dot is 125 vector ops a
+super-block) and that kernel was not written here. The simulator below
+prices it: a q4_0-shaped curve on the K-quant files (T = 4 at 1.42, 8 at
+2.0) would be worth +3 to +4% on the workload set.
+
+## The workload set
+
+`tests/draftwork/`, eight single-turn prompts: `edit` (change one function
+of two and print both), `quote` (answer from a pasted notice with quotes),
+`table` (seven log lines into a markdown table), `extract.json` (five people
+into JSON, JSON mode), `summary` (three sentences from 230 words), `qa`
+(one paragraph, nothing to copy), `code` (write a class from a description),
+`reason.think` (a word problem, reasoning on where the template has a
+block). `tests/draftbench` runs them through `pn_gen` greedy, repeat penalty
+as the command line would set it, 192 tokens at most, and prints tokens,
+forward passes, verify chunks, drafted, accepted, decode ms (median of `-r`
+runs after one discarded) and tok/s. `--dump DIR` writes each answer's ids.
+
+`tests/draftsim.py` replays those ids under a policy and charges each
+forward the chunkbench `verify` cost of its length. Against the board on
+MiniCPM5-1B (below): fixed three, simulated 1.22x over `--draft 0`, measured
+1.19x; the kept rule, simulated 1.31x, measured 1.28x; `edit` alone 1.58x /
+1.54x and 1.85x / 1.85x. It ranks policies; every kept number below is from
+the board.
+
+Forty streams (MiniCPM5-1B, Llama-3.2-1B, Granite-4.0-1B, LFM2.5-1.2B,
+Qwen3.5-2B, dumped on the desktop's avx2 build; the ids differ from the
+board's in places, as any two int8 backends' do). For every step that has a
+match, how many ids agree going back from it (L) and how many tokens of the
+continuation the model then really produced:
+
+| L | events | >= 1 | >= 2 | >= 3 | >= 4 | >= 8 | >= 16 |
+|---|---|---|---|---|---|---|---|
+| 2 (bigram only) | 760 | 0.49 | 0.24 | 0.15 | 0.11 | 0.07 | 0.03 |
+| 3 | 110 | 0.47 | 0.25 | 0.19 | 0.13 | 0.05 | 0.01 |
+| 4-7 | 411 | 0.65 | 0.51 | 0.35 | 0.30 | 0.16 | 0.09 |
+| 8-15 | 189 | 0.86 | 0.76 | 0.64 | 0.57 | 0.42 | 0.30 |
+| 16+ | 261 | 0.95 | 0.93 | 0.87 | 0.85 | 0.73 | 0.52 |
+
+**D4 holds.** A bare bigram or trigram match is a coin toss for one token
+and little after it, so today's three tokens on that evidence spend 0.75 of
+a step to win 0.88 of a token on average; sixteen ids of agreement is a copy
+in progress and three tokens leave most of it on the table.
+
+Policies, speed-up over `--draft 0` summed over each model's eight streams,
+Pi 5 cost curves as measured above (K-quants with `PN_KDOT_T` 3, q4_0 with
+`PN_SMALL_T` 5; past 16 extrapolated on the 12-16 slope); `(snap)` replays
+the held run a conv or delta-state architecture re-feeds after a reject:
+
+| policy | MiniCPM5-1B | Llama-3.2-1B | Granite-4.0-1B | LFM2.5-1.2B (snap) | Qwen3.5-2B (snap) |
+|---|---|---|---|---|---|
+| three, trigram else bigram (0596bde) | 1.222 | 1.079 | 1.125 | 1.141 | 1.049 |
+| three, trigram only | 1.208 | 1.084 | 1.125 | 1.120 | 1.082 |
+| seven, always | 1.174 | 1.049 | 1.102 | 1.060 | 0.980 |
+| **chunk = L rounded down to a power of two (K = 1 / 3 / 7 / 15)** | **1.312** | **1.173** | **1.235** | **1.165** | **1.158** |
+| the same, trigram only | 1.274 | 1.124 | 1.194 | 1.137 | 1.161 |
+| the same, capped at 7 | 1.300 | 1.170 | 1.227 | 1.163 | 1.151 |
+| the same, on to 31 at L >= 32 | 1.312 | 1.175 | 1.236 | 1.162 | 1.163 |
+| the same, longest of the last 4 occurrences | 1.331 | 1.164 | 1.235 | 1.170 | 1.165 |
+| the same, longest of the last 16 | 1.314 | 1.170 | 1.235 | 1.170 | 1.165 |
+| K = L - 1 | 1.295 | 1.168 | 1.231 | 1.165 | 1.140 |
+| best of a 5-threshold grid search | 1.316 | 1.178 | 1.232 | 1.166 | 1.162 |
+
+- **D3 is subsumed by D4.** A streak rule needs no state of its own: a
+  draft that verified whole *is* that many more ids of agreement at the next
+  step, so the match length doubles the chunk by itself (2, 4, 8, 16).
+- **The power-of-two rule is within 0.5% of the best table a grid search
+  finds** on every class, and it has no constants to tune beyond the cap.
+- **The bigram fallback earns its place now and did not before**: with a
+  one-token probe at 0.17-0.25 of a step it adds 3-5% on the rewindable
+  files and is neutral on the snapshot ones; at three tokens a time it was
+  -0.5 to +2%.
+- **D5 rejected**: the longest of several earlier occurrences against the
+  most recent is +1.5% on one model, -0.8% on another and nothing on three.
+  It would need a chain through the table for that.
+- **Past 15 is not worth its memory**: a 32-token chunk adds nothing on this
+  set (a 192-token answer rarely holds a 32-token run after the ramp), and
+  `all` would be 32 rows of a megabyte on a 248k vocabulary.
+- An oracle that drafts exactly the tokens that will be accepted, from the
+  same candidates, reaches 1.48 / 1.28 / 1.37 on the first three columns:
+  that is the ceiling for any length rule on this key, and the kept rule is
+  two thirds of the way from `--draft 0` to it.
+- The snapshot architectures get less (1.16) because a reject restores the
+  head of the chunk and re-feeds what it held. If lfm2 and qwen35 could
+  rewind by position the same rule would read 1.201 and 1.255.
+
+### D6 (JSON mode): confirmed, nothing to build
+
+A probe in `draw()` (not kept) counted the tokens the mask leaves on
+`extract.json`: MiniCPM5-1B 157 draws, Qwen3.5-0.8B 184, LFM2.5-1.2B 186,
+**none with exactly one token allowed**. The smallest set before the value
+closes is 157 tokens (a structural position: the closers, the comma and
+every token that is whitespace or starts with one); after it closes there
+are two, the model's two stop tokens. A schema-less JSON grammar forces
+nothing, so there is no forced run to ride in a chunk; treating the stop
+tokens as one would save one step an answer. A forced token would in any
+case be the same mechanism as a draft (propose it, let the masked draw at
+its position confirm it), which is where it should go if a schema-constrained
+mode ever exists. The drafter already works under the mask: `extract.json`
+is 47 of 79 accepted on MiniCPM5-1B below.
+
+## The rule on the board (20:16-22:19, 53.8 -> 65.3 C, `throttled=0x0` at every stamp)
+
+Three trees built side by side on `pi5-8gb`: `~/hill-draft-base` (0596bde
+plus `tests/draftbench` and its counter), `~/hill-draft-kern` (base plus
+this section's `kernels.c`), `~/hill-draft` (kernels plus the rule in
+`core/generate.c`: chunk = match length rounded down to a power of two,
+`PN_DRAFT_MAX` 15). `tests/draftbench MODEL -r 5`, one discarded run then
+five, medians; the largest spread of any cell was 1.9% and most are under
+1%. Decode tok/s:
+
+**MiniCPM5-1B (q6_k, llama arch)**
+
+| prompt | `-k 0` | base, three always | accepted/drafted in chunks | kernels only | rule | accepted/drafted in chunks |
+|---|---|---|---|---|---|---|
+| code | 22.34 | 22.44 | 22/84 in 28 | 22.46 | 23.77 | 15/40 in 28 |
+| edit | 22.09 | 34.09 | 95/120 in 40 | 34.11 | **40.90** | 111/156 in 24 |
+| extract.json | 22.16 | 25.04 | 47/111 in 37 | 25.10 | 27.56 | 47/79 in 37 |
+| qa | 22.44 | 21.95 | 2/15 in 5 | 21.85 | 22.43 | 1/7 in 5 |
+| quote | 22.07 | 27.53 | 70/119 in 40 | 27.58 | 30.19 | 69/107 in 39 |
+| reason.think | 22.42 | 30.69 | 75/89 in 30 | 30.71 | 32.30 | 76/99 in 17 |
+| summary | 21.74 | 22.02 | 11/39 in 13 | 22.10 | 23.47 | 9/23 in 15 |
+| table | 22.01 | 23.84 | 47/141 in 47 | 23.90 | 23.83 | 30/94 in 60 |
+| **all** | **22.18** | **26.38** | | 26.41 | **28.38** | |
+
+**Llama-3.2-1B (q4_k, q6_k head)**
+
+| prompt | `-k 0` | base | accepted/drafted in chunks | kernels only | rule | accepted/drafted in chunks |
+|---|---|---|---|---|---|---|
+| code | 15.19 | 15.52 | 27/81 in 27 | 15.52 | 16.33 | 22/48 in 32 |
+| edit | 15.07 | 20.88 | 92/129 in 43 | 21.06 | **26.26** | 108/151 in 27 |
+| extract.json | 15.10 | 16.16 | 51/132 in 44 | 16.27 | 18.30 | 50/89 in 45 |
+| qa | 15.16 | **14.86** | 5/39 in 13 | 14.78 | 15.48 | 5/13 in 11 |
+| quote | 14.87 | 16.53 | 24/54 in 18 | 16.61 | 18.33 | 23/39 in 19 |
+| reason.think | 15.33 | 15.62 | 33/96 in 32 | 15.64 | 15.64 | 14/45 in 31 |
+| summary | 14.93 | **13.92** | 13/69 in 23 | 13.95 | 16.03 | 12/28 in 24 |
+| table | 15.08 | 17.84 | 74/143 in 49 | 15.75 | 19.45 | 72/135 in 47 |
+| **all** | **15.12** | **16.35** | | 16.09 | **17.87** | |
+
+**LFM2.5-1.2B (q4_0, lfm2: restores a snapshot on a reject)**
+
+| prompt | `-k 0` | base | accepted/drafted in chunks | kernels only | rule | accepted/drafted in chunks |
+|---|---|---|---|---|---|---|
+| code | 17.58 | 18.86 | 31/100 in 35 | 18.82 | 18.77 | 27/59 in 39 |
+| edit | 17.41 | 33.80 | 100/127 in 45 | 33.64 | **38.97** | 120/155 in 25 |
+| extract.json | 17.51 | 21.86 | 58/114 in 45 | 19.64 | 22.30 | 59/84 in 41 |
+| qa | 17.29 | 17.47 | 4/20 in 7 | 17.33 | 17.44 | 3/10 in 8 |
+| quote | 17.24 | 24.83 | 53/82 in 28 | 24.78 | 22.95 | 50/83 in 29 |
+| reason.think | 17.44 | 18.27 | 23/85 in 29 | 18.27 | 17.83 | 17/55 in 35 |
+| summary | 17.10 | 17.78 | 5/15 in 5 | 17.68 | 17.74 | 4/8 in 6 |
+| table | 17.28 | **16.63** | 14/104 in 42 | 16.57 | 17.10 | 13/50 in 46 |
+| **all** | **17.39** | **20.43** | | 20.04 | **20.55** | |
+
+**Qwen3.5-0.8B (q6_k, qwen35: restores a snapshot on a reject)**
+
+| prompt | `-k 0` | base | accepted/drafted in chunks | kernels only | rule | accepted/drafted in chunks |
+|---|---|---|---|---|---|---|
+| code | 17.23 | 20.20 | 55/118 in 41 | 20.42 | 21.28 | 54/98 in 44 |
+| edit | 17.07 | 30.72 | 103/139 in 51 | 31.10 | **48.20** | 134/149 in 22 |
+| extract.json | 17.06 | 20.83 | 63/131 in 46 | 21.03 | 21.97 | 65/114 in 52 |
+| qa | 17.08 | **16.53** | 7/51 in 18 | 16.20 | 17.16 | 2/12 in 10 |
+| quote | 17.04 | 21.28 | 50/99 in 35 | 21.48 | 23.95 | 61/81 in 33 |
+| reason.think | 17.23 | 20.06 | 53/116 in 44 | 20.14 | 20.05 | 47/94 in 54 |
+| summary | 17.07 | 18.94 | 47/127 in 44 | 19.13 | 19.06 | 40/107 in 52 |
+| table | 17.07 | **16.38** | 34/160 in 68 | 16.49 | 17.51 | 33/95 in 75 |
+| **all** | **17.11** | **20.13** | | 20.26 | **21.75** | |
+
+Reading it:
+
+- **D1 confirmed.** The mechanism fires on every prompt, not only the copy
+  ones: even `qa` drafts 15-51 tokens. Where the answer copies (`edit`,
+  `quote`, `reason.think` on MiniCPM5, whose reasoning restates the
+  question) base is 1.2-1.8x; where it does not, base **loses**: Llama
+  `summary` -6.8% and `qa` -2.0%, Qwen `qa` -3.2% and `table` -4.0%, LFM
+  `table` -3.8%. README's "nothing is proposed and nothing is paid for" is
+  true of `Explain DNS` and not of prose in general.
+- **The rule is +7.6% / +9.3% / +8.0% over base on the three K-quant files
+  and +0.6% on LFM2.5-1.2B**, which is inside that file's noise taken as a
+  whole (its cells move both ways: `edit` +15%, `quote` -7.6%). With it no
+  cell on any of the four files is below `-k 0` by more than the spread
+  (the lowest are MiniCPM5 `qa` 22.43 against 22.44 and LFM `table` 17.10
+  against 17.28, -1.0%).
+- **The kernels alone change nothing at three-always** (26.41 against 26.38,
+  20.26 against 20.13), as they should: a draft of three is a chunk of four,
+  which is the panel either way. They pay through the rule, whose probes are
+  chunks of two. The two cells that moved in that column (Llama `table`, LFM
+  `extract.json`) are a different answer, not a different speed: the hash
+  column changed, see below.
+- **A cell is not always the same text.** The hash of the generated ids
+  differs between `-k 0`, base and the rule on some prompts (MiniCPM5: `qa`,
+  `quote`, `reason`, `table`), which is README's int8 caveat at work: a
+  verify chunk through the panel is not the decode kernel's float order, an
+  activation that rounds the other way moves a logit by more than an ulp,
+  and a greedy near-tie then takes the other branch. So the `all` row is the
+  fair comparison and a single cell can be a different answer of a different
+  length. With the rule fewer answers move than with base (Llama: 6 of 8
+  hashes equal `-k 0`'s against 4 of 8), because a chunk of two or three now
+  *is* the decode kernel.
+- The simulator had MiniCPM5 at 1.31x and Llama at 1.17x over `-k 0`; the
+  board says 1.28x and 1.18x. For LFM it said 1.165 against base's 1.141 and
+  the board says 1.182 against 1.175: it is good to about 2%, which is
+  enough to rank a family of rules and not enough to split the top few.
+
+## The final build: curves, ceiling, cap, identity (2026-10-01 22:18-23:11, 57.1 -> 66.4 C, `throttled=0x0`)
+
+`tests/membw`: 13.84 / 13.30 / 12.92 / 12.37 GB/s. `tests/chunkbench <file>
+12` on `~/hill-draft` (`PN_KDOT_T` 3, `PN_SMALL_T` 5), `verify` ms and
+multiples of the file's own decode step:
+
+| T | MiniCPM5-1B q6_k | Llama-3.2-1B q4_k | Qwen3.5-0.8B q6_k | LFM2.5-1.2B q4_0 | LFM2.5-350M q4_0 |
+|---|---|---|---|---|---|
+| 1 | 44.9 | 65.4 | 58.5 | 57.0 | 19.1 |
+| 2 | 52.5 (1.18) | 76.7 (1.16) | 68.3 (1.20) | 68.8 (1.20) | 22.8 (1.20) |
+| 3 | 71.5 (1.60) | 102.1 (1.55) | 83.4 (1.46) | 71.5 (1.25) | 24.2 (1.27) |
+| 4 | 81.3 (1.82) | 126.1 (1.91) | 85.7 (1.50) | 81.4 (1.42) | 27.2 (1.44) |
+| 5 | 88.1 (1.97) | 136.4 (2.07) | 92.5 (1.62) | 91.3 (1.59) | 30.4 (1.60) |
+| 6 | 96.2 (2.16) | 145.1 (2.20) | 99.6 (1.75) | 105.7 (1.84) | 33.1 (1.74) |
+| 8 | 108.3 (2.43) | 159.9 (2.42) | 111.6 (1.96) | 117.2 (2.04) | 36.3 (1.92) |
+| 12 | 136.6 (3.06) | 195.2 (2.96) | 139.5 (2.44) | 146.1 (2.55) | 46.6 (2.46) |
+| 16 | 168.4 (3.77) | 232.6 (3.52) | 171.9 (3.01) | 178.8 (3.12) | 55.6 (2.94) |
+
+**The "1.30 for a chunk of four" in README and `core/generate.c` is
+replaced by this table's row**: 1.82 (q6_k) and 1.91 (q4_k) on the llama
+files, 1.50 on Qwen3.5-0.8B, 1.42-1.44 on q4_0. The window-to-window spread
+of the T = 4 cell on the K-quants is about 3% (77.3 / 79.8 / 81.3 on
+MiniCPM5-1B in three windows of this section).
+
+**The ceiling** (`pinfer bench --no-warm`, the `lookup` line, six runs, the
+decode line beside it for scale; base is 0596bde):
+
+| file | decode | lookup, base | accepted | lookup, rule | accepted | |
+|---|---|---|---|---|---|---|
+| MiniCPM5-1B | 21.8 | 40.3 (40.2-40.6) | 88/106 | **62.8** (62.7-63.1) | 109/128 | +56% |
+| Llama-3.2-1B | 15.1 | 27.0 (26.9-27.4) | 91/107 | **57.3** (56.9-57.9) | 116/120 | +112% |
+| Qwen3.5-0.8B | 17.1 | 39.0 (38.6-39.8) | 90/103 | **84.2** (82.8-85.1) | 118/119 | +116% |
+| LFM2.5-1.2B | 17.4 | 34.2 (33.9-34.2) | 81/103 | **50.8** (50.7-50.9) | 105/131 | +49% |
+| LFM2.5-350M | 51.9 | 116.9 (116.1-117.4) | 89/101 | **261** (259-262) | 119/119 | +123% |
+
+A copy is now worth 2.9x to 5.0x a decode step where it was 1.8x to 2.6x.
+
+**The cap** (`-k`, the rule in force below it, eight prompts, three runs):
+MiniCPM5-1B 27.38 / 28.08 / 28.29 tok/s at 3 / 7 / 15; LFM2.5-1.2B 20.14 /
+20.52 / 20.66. Each doubling is worth less than the one before on a
+192-token answer (+2.6%, +0.7%), and on the ceiling line it is most of the
+gain. 15 stays; 31 was priced by the simulator at +0.0 to +0.2%.
+
+**A chunk of two or three is the decode kernel, bit for bit, on the K-quant
+files.** `tests/draftbench -k 0` against `-k 1` and `-k 2` (chunks of at most
+two and three): the id hash of all eight answers is identical on MiniCPM5-1B,
+Llama-3.2-1B and Qwen3.5-0.8B, 24 of 24 at each, with 29-106 tokens drafted
+per answer. Base at `-k 3` moved 4 of 8 on both llama files. So README's
+int8 caveat now needs a chunk of four or more on these files.
+
+## Exactness in fp32 (2026-10-02 02:05, 47.2 -> 58.7 C, `throttled=0x0`)
+
+Two f32 conversions made for this check (`pinfer-tools convert --type f32`
+of SmolLM2-135M-Instruct, llama arch, and LFM2.5-230M, lfm2, the snapshot
+path; in `~/hill-draft-f32` on the board, not in `models/`). The eight
+prompts with drafting off and at the default, (prompt, tokens out, id hash)
+compared:
+
+| file | greedy | `--temp 0.7 --seed 7` | `--temp 0.7 --seed 11` | drafted / accepted (greedy) |
+|---|---|---|---|---|
+| SmolLM2-135M f32 | identical | identical | identical | 494 / 253 in 246 chunks |
+| LFM2.5-230M f32 | identical | identical | identical | 450 / 249 in 217 chunks |
+
+The same six comparisons on the desktop's avx2 build: identical.
+`make check` on the host (ref backend): exit 0; `kcheck` 0 failures on the
+board for MiniCPM5-1B, Llama-3.2-1B and LFM2.5-1.2B.
+
+## Verdicts
+
+| # | | verdict |
+|---|---|---|
+| D1 | coverage; prose pays for wrong drafts | **confirmed**: three-always loses 2-7% on five prose / table cells |
+| D2 | the curve is a line on the K-quants, a step on q4_0 | **confirmed**, and the q4_0 step was on the wrong side: `PN_SMALL_T` 8 -> 5 kept |
+| D3 | a streak rule | **subsumed** by D4: the match length is the streak |
+| D4 | draft length from match length | **kept**: chunk = agreement rounded down to a power of two, cap 15 |
+| D5 | longest match over most recent | **rejected**, -0.8 to +1.5% |
+| D6 | JSON forced tokens | **nothing to build**: 0 forced of 157-186 draws |
+| D7 | the 1.30 is stale | **confirmed**: 1.75-1.83 at 0596bde on the K-quants |
+| K1 | decode dot per column on a narrow K-quant chunk | **kept at T <= 3**: T = 2 from 1.56-1.67 to 1.16-1.20 |
+| K2 | unpack one q6_k row, columns against it | **rejected**: a tie at 4, slower above |
+| S1 | `gemm_small` hands to the panel too late on q4_0 | **kept**: T = 7, 8 gain 4-13% |
+
+What is left, priced and not built:
+
+- A register-held small-T kernel for q6_k / q4_k rows (T = 4-8): +3 to +4%
+  on the workload set by the simulator if it reaches q4_0's curve.
+- Rewinding by position on the architectures that restore a snapshot: the
+  simulator reads lfm2 at 1.165 -> 1.201 and qwen35 at 1.158 -> 1.255 with
+  it. lfm2's conv carry could be rebuilt from a chunk's inputs; qwen35's
+  delta state is 18.9 MB a position and would have to be replayed.
+- `examples/intent/README.md` quotes 73.3% against 71.7% at `--draft 0`,
+  measured with three-always; not re-run here.
+
+---
+
+# A rejected draft on a window-ring model is a position rewind — 2026-10-02
+
+Board, tree and protocol as the section above (`pi5-8gb`, `~/hill-draft` at
+98f2279). The file that changes is `core/forward.c`.
+
+## W1 (hypothesis, before the edit)
+
+Spark's layers are all attention, some with a sliding window. `pn_ctx_rewind`
+refuses any model with a window layer, so the drafter treats Spark like lfm2:
+a reject restores the light snapshot taken at the head of the chunk and the
+tokens that did verify are fed again. But a light snapshot of Spark holds
+nothing except `pos`: a ring carries `c->chunk` slots more than its window,
+which is why a light restore is good for a chunk's distance, and the same
+argument covers a rewind to *any* position that close, not only to where a
+snapshot was taken. The distance has to be measured from the furthest
+position the context has reached, not from `pos`, because two rewinds of 40
+clobber what one rewind of 80 does. With that tracked, `pn_ctx_rewind` can
+say yes within the slack, the drafter's reject on Spark becomes a `pos` move,
+and the held run stays one token. The simulator on Spark-X2.5-1.7B's eight
+streams, q6_k costs: 1.271x with the snapshot path, 1.367x with a rewind
+(+7.5%). `tests/snapcheck` gets the case: rewind by position into the middle
+of a fed run after diverging a whole chunk, bits identical, and one position
+further refused.
+
+## W1 result (02:35-03:30, 56.5 -> 65.9 C, `throttled=0x0` at every stamp): kept
+
+`kcheck` 0 failures; `tests/snapcheck` on the board (neon-dp) and the desktop
+(avx2): the new case passes on both Spark files and MiniCPM5-1B, bits
+identical after a rewind into a fed run that had diverged a whole chunk,
+and lfm2 / qwen35 report "snapshot only" as they should. `make check` on the
+host: exit 0.
+
+Spark-X2.5-1.7B (q6_k), `tests/draftbench -r 5`, decode tok/s; `-k 0` from
+the same window, 02:23 (8.64 over all eight, every cell 8.55-8.72):
+
+| prompt | `-k 0` | 98f2279, snapshot on reject | rewind by position | same answer? |
+|---|---|---|---|---|
+| code | 8.71 | 9.09 | 9.31 | no (int8 near-tie) |
+| edit | 8.64 | 21.59 | **25.20** (+16.7%) | yes |
+| extract.json | 8.62 | 9.22 | 11.56 | no: 109 -> 192 tokens |
+| qa | 8.56 | 9.15 | 9.49 (+3.7%) | yes |
+| quote | 8.55 | 11.87 | 12.55 (+5.7%) | yes |
+| reason.think | 8.72 | 12.98 | 13.42 (+3.4%) | yes |
+| summary | 8.55 | 8.44 | 8.68 (+2.8%) | yes |
+| table | 8.59 | **7.99** | 8.90 (+11.4%) | yes |
+| **all** | **8.64** | **10.71** | **11.58** | |
+
+On the six prompts whose answer is the same ids in both builds every one is
+faster, +2.8% to +16.7%, and the two that were below `-k 0` with the
+snapshot path (`summary` -1.3%, `table` -7.0%: every partial reject re-fed
+its verified tokens) are above it now. The `all` row is +8.1%, close to the
+simulator's +7.5%. `-k 1` (probes only), same ids in all eight: 9.59 ->
+9.94, +3.6%. The copy ceiling does not move (`pinfer bench` lookup 42.4
+against 42.4, 119 of 119 accepted: with no reject there is nothing to
+rewind). Control: MiniCPM5-1B, which never took the snapshot path, 28.18
+against 28.29 in the 98f2279 window, -0.4%, inside its spread. fp32
+exactness on the rewind build: the six comparisons above, identical.
+
+The same change makes the server's and the chat loop's prefix reuse
+(`pn_ctx_rewind` in `core/serve.c` and `core/cli.c`) a position move on a
+Spark file when the shared prefix is within a chunk of where the context
+has been; further back they fall to the snapshot or the reset as before.
+Not measured separately.
+
+---
+
+# The draft rule on gcc 14.2 — 2026-10-02
+
+Board `syl-demo` (Pi 5 4 GB, gcc 14.2.0, a desktop session running, the
+governor `ondemand`, recorded at every stamp with the current clock and the
+load). Trees: `~/hd-main` (0596bde plus `tests/draftbench` and its
+counter), `~/hd-branch` (3ff431d), `~/hd-kdot16` (3ff431d with `PN_KDOT_T`
+16, to see the whole per-column curve).
+
+G1 (before measuring): the `PN_KDOT_T` crossover rests on the fused q6_k
+decode dot, and gcc 14 compiles that loop differently (the MOVI note on
+`pn_sdot_z`: 72.55 against gcc 12's 68.95 cycles a super-block before the
+seeds, 62.4 with them, and this board's build has them). If gcc 14's
+per-column dot is dearer, the crossover moves down towards 2; if it is as
+cheap as gcc 12's, it stays between 3 and 4 and the constant stands.
+
+## G1 result (04:20-05:54): the crossover does not move, nothing to gate
+
+Every stamp `throttled=0x0`, 46.6 -> 70.3 C (65-70 C through the benches),
+governor `ondemand` with the current clock 2.0-2.4 GHz at the stamps, load
+about 4 (the benches themselves; the desktop session idle). `kcheck` 0
+failures on all three trees for MiniCPM5-1B, Llama-3.2-1B and
+Spark-X2.5-1.7B; `snapcheck` 0 failures on both trees, the branch's
+position-rewind case passing on Spark and MiniCPM5-1B. (`tests/membw` was
+not built in `hd-main`, so there is no ceiling row for this window.)
+
+`tests/chunkbench <file> 12`, `verify` ms. "Panel" is 0596bde, "per column"
+is `hd-kdot16`, and gcc 12.2 on pi5-8gb (2026-10-01) is beside them:
+
+| T | MiniCPM5-1B panel | per column | gcc 12: panel / per column | Llama-3.2-1B panel | per column | gcc 12: panel / per column |
+|---|---|---|---|---|---|---|
+| 1 | 45.5 | 45.4 | 44.4 / 44.4 | 65.7 | 66.1 | 65.8 / 65.8 |
+| 2 | 69.8 | **53.4** | 68.8 / 51.8 | 108.7 | **76.3** | 110.0 / 77.0 |
+| 3 | 77.5 | **70.0** | 76.5 / 71.5 | 117.0 | **99.1** | 118.9 / 101.9 |
+| 4 | **80.3** | 90.6 | 77.3 / 92.1 | **120.7** | 127.8 | 120.2 / 132.3 |
+| 5 | **87.1** | 112.4 | 85.9 / 114.8 | **128.5** | 157.9 | 128.5 / 164.1 |
+| 8 | **106.4** | 176.6 | 105.9 / 181.5 | **151.6** | 249.5 | 152.0 / 258.9 |
+
+Per column wins by 23-30% at T = 2 and 10-15% at T = 3, and loses by 6-13%
+at T = 4, on both compilers; gcc 14's per-column dot is if anything 1-3%
+cheaper than gcc 12's (the MOVI seeds). **`PN_KDOT_T` 3 stands on gcc 14.2;
+no compiler gate.** The branch build (`hd-branch`) reads 53.5 / 71.4 / 79.3
+at T = 2 / 3 / 4, the per-column numbers below 4 and the panel's at 4.
+
+`tests/draftbench -r 5`, one discarded run, medians, decode tok/s; spread
+under 1% in all but four cells (largest 2.5%):
+
+**MiniCPM5-1B**
+
+| prompt | main (three always) | branch | branch `-k 0` |
+|---|---|---|---|
+| code | 22.37 | 23.50 | 22.03 |
+| edit | 34.33 | **40.49** | 21.75 |
+| extract.json | 25.17 | 27.18 | 21.85 |
+| qa | 21.75 | 22.11 | 22.07 |
+| quote | 27.59 | 29.77 | 21.86 |
+| reason.think | 30.75 | 31.92 | 22.25 |
+| summary | 22.10 | 23.16 | 21.61 |
+| table | 24.11 | 23.39 | 21.72 |
+| **all** | **26.45** | **28.00** (+5.9%) | **21.91** |
+
+**Llama-3.2-1B**
+
+| prompt | main | branch | branch `-k 0` |
+|---|---|---|---|
+| code | 15.63 | 16.39 | 15.32 |
+| edit | 21.44 | **26.58** | 15.22 |
+| extract.json | 16.57 | 18.49 | 15.02 |
+| qa | 15.11 | 15.65 | 15.32 |
+| quote | 18.75 | 23.59 | 14.93 |
+| reason.think | 15.44 | 16.93 | 15.24 |
+| summary | **14.12** | 16.16 | 14.97 |
+| table | 17.69 | 17.95 | 15.07 |
+| **all** | **16.66** | **18.39** (+10.4%) | **15.16** |
+
+**Spark-X2.5-1.7B**
+
+| prompt | main | branch | branch `-k 0` |
+|---|---|---|---|
+| code | 8.81 | 10.16 | 9.18 |
+| edit | 16.36 | **27.54** | 9.12 |
+| extract.json | 10.58 | 13.03 | 9.11 |
+| qa | 9.60 | 10.29 | 9.06 |
+| quote | 12.40 | 13.79 | 9.02 |
+| reason.think | 12.25 | 14.58 | 9.21 |
+| summary | **8.29** | 9.34 | 9.03 |
+| table | **7.74** | 9.98 | 9.06 |
+| **all** | **10.41** | **12.75** (+22.5%) | **9.12** |
+
+On gcc 14 the branch is +5.9% / +10.4% / +22.5% over main, where gcc 12 on
+pi5-8gb measured +7.6% / +9.3% and (Spark, both commits) +8.1% over 98f2279
+plus 98f2279 over main, which this window measures in one step. Main is
+below `--draft 0` on Llama `summary` (-5.7%), Spark `summary` (-8.2%) and
+Spark `table` (-14.6%); no branch cell is below `--draft 0`. Several
+answers are different ids between builds (the hash column, README's int8
+caveat), so the `all` rows are the comparison and some answers differ in
+length (Llama: 1291 tokens on main, 1335 on the branch, 1309 at `-k 0`).
+This board's `--draft 0` on Spark reads 9.12 against pi5-8gb's 8.64; the
+boards differ, and nothing above is compared across them except the
+chunkbench crossover, which is a ratio within one window.

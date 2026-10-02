@@ -169,8 +169,8 @@ static int emit_pending(pn_gen *g, int32_t *out, int max_out) {
  * that followed it. None of that is a prediction; it is a bet that the model
  * is about to repeat itself, which is what it does when it quotes the prompt,
  * edits a function, fills in a table or answers in the shape it was asked in.
- * When there is no match - and in ordinary chat there usually is not - the
- * step is the single-token step it always was and the feature costs nothing.
+ * When there is no match the step is the single-token step it always was and
+ * the feature costs nothing.
  *
  * The verify step is the M6 primitive. Forward [held..., d0 ... d(k-1)] as
  * one chunk asking for every position's logits, then walk the chunk sampling
@@ -183,18 +183,38 @@ static int emit_pending(pn_gen *g, int32_t *out, int max_out) {
  *
  * What makes it pay is that a chunk of T costs far less than T decode steps -
  * the weights are read once either way. Measured on a Pi 5, one verify chunk
- * against one decode step (tests/chunkbench, neon-dp, the `verify` column,
- * which runs the per-position lm_head a verifier needs and costs 0.05 to 0.07
- * of a step more than the plain chunk does):
+ * in decode steps of the same file (tests/chunkbench, neon-dp, the `verify`
+ * column, which runs the per-position lm_head a verifier needs;
+ * backend/neon-dp/CLIMB.md, 2026-10-01):
  *
- *   T                     2      3      4      5      8
- *   MiniCPM5-1B         1.16   1.21   1.30   1.46   1.91
- *   LFM2.5-350M         1.16   1.21   1.35   1.53   1.99
+ *   T                          2      4      8     16
+ *   MiniCPM5-1B   q6_k       1.18   1.82   2.43   3.77
+ *   Llama-3.2-1B  q4_k       1.16   1.91   2.42   3.52
+ *   Qwen3.5-0.8B  q6_k       1.20   1.50   1.96   3.01
+ *   LFM2.5-1.2B   q4_0       1.20   1.42   2.04   3.12
  *
- * so a chunk of four - the token this step had to feed anyway plus three
- * drafted - buys up to four tokens for a third of a step more than one.
- * `--draft K` moves k; K = 0 turns the whole thing off. The default is three
- * because of the measurement at the bottom of this comment.
+ * Two things in that table decide how many tokens to propose. A chunk of two
+ * is a fifth of a step more than the step that had to happen anyway, so one
+ * drafted token is nearly free to try. And a long chunk is three steps or
+ * more, so it has to be likely to verify. What says how likely is how far
+ * back the match goes. Over forty answers to tests/draftwork (five models,
+ * eight prompts), the share of matches whose continuation the model then
+ * really produced for at least r tokens:
+ *
+ *   ids that agree     r = 1      2      4      8     16
+ *   2 or 3              0.49   0.24   0.11   0.07   0.03
+ *   4 to 7              0.65   0.51   0.30   0.16   0.09
+ *   8 to 15             0.86   0.76   0.57   0.42   0.30
+ *   16 or more          0.95   0.93   0.85   0.73   0.52
+ *
+ * A bare trigram or bigram match is a coin toss for one token and little
+ * after it; sixteen ids of agreement is a copy in progress. So the chunk is
+ * as long as the agreement, rounded down to a power of two: 2, 4, 8, 16. A
+ * match starts as a one-token probe, and a copy that keeps verifying doubles
+ * its way up without any state to carry, because every accepted token is one
+ * more id of agreement at the next step. `--draft K` caps the draft at K
+ * tokens; K = 0 turns the whole thing off. The measurement that chose the
+ * rule is at the bottom of this comment.
  *
  * The one invariant:
  *
@@ -207,30 +227,36 @@ static int emit_pending(pn_gen *g, int32_t *out, int max_out) {
  *   pn_gen's tokens and the context's positions agreeing when it is over.
  *
  * Why the held run can be longer than one token: a rejected draft has to come
- * back out of the context. Where every layer is full attention that is a pos
- * rewind and costs nothing, and the run stays one token long. Where it is not
- * - a conv carry, a delta state, a window ring - all a snapshot can restore is
- * the position it was taken at, which is the head of the chunk, so the tokens
- * that did verify come out with the ones that did not. Re-forwarding them on
- * the spot would cost a second chunk for nothing; holding them instead puts
- * them at the head of the next chunk, which has to be forwarded anyway. The
+ * back out of the context. Where every layer is attention that is a pos
+ * rewind and costs nothing, and the run stays one token long (a window
+ * layer's ring has a chunk of slack, which covers a draft: pn_ctx_rewind).
+ * Where it is not - a conv carry, a delta state - all a snapshot can restore
+ * is the position it was taken at, which is the head of the chunk, so the
+ * tokens that did verify come out with the ones that did not. Re-forwarding
+ * them on the spot would cost a second chunk for nothing; holding them
+ * instead puts them at the head of the next chunk, which has to be forwarded
+ * anyway. The
  * run cannot grow without bound because a chunk is never longer than k + 1
  * positions: once the held run reaches that, the step drafts nothing, feeds
  * what it holds, and the state is committed again.
  *
- * `--draft K` on the Pi 5, the `Repeat this sentence three times: the quick
- * brown fox...` prompt at --temp 0, decode tokens/s, median of three:
+ * On a Pi 5, tests/draftbench over tests/draftwork, greedy, decode tokens/s
+ * over all eight answers, median of five runs each (CLIMB.md, 2026-10-01):
  *
- *   K                     0      2      3      4
- *   MiniCPM5-1B        17.8   34.9   39.2   40.4      accepted 17/20, 19/24, 20/28
- *   LFM2.5-350M        46.5   48.8   49.3   48.2      accepted  6/16,  7/21,  7/28
+ *                         --draft 0   three, always   this rule
+ *   MiniCPM5-1B   q6_k      22.2          26.4          28.4
+ *   Llama-3.2-1B  q4_k      15.1          16.4          17.9
+ *   Qwen3.5-0.8B  q6_k      17.1          20.1          21.8
+ *   LFM2.5-1.2B   q4_0      17.4          20.4          20.6
  *
- * Four is worth another 3% on the 1B and costs 2% on the 350M, which is what
- * the chunk table above says it should be, so the default stays at three.
- * `Explain DNS in five sentences.` on the same two models measures 17.6 and
- * 46.7 tok/s at every K including zero, and the drafter reports no draft at
- * all on it: nothing in that answer repeats, so nothing is proposed and there
- * is nothing to pay for. That is the whole bargain.
+ * "Three, always" is a draft of three on any match: the right length for
+ * four ids of agreement and the wrong one for two or for twenty. On the two
+ * prompts with nothing to copy (a summary, a plain question) it costs Llama
+ * 7% and 2% and Qwen 3% on the question, where the rule measures +7%, +2%
+ * and 0: a wrong one-token probe is a fifth of a step and a wrong chunk of
+ * four is up to nine tenths of one. On `edit`, which is the copy, the rule is 15 to 57%
+ * ahead of three. LFM2.5 gains least because its chunk of four is already
+ * cheap and because it cannot rewind, which is the held run above.
  */
 
 /* Two tables of 16384 slots: 128 KB per generation, which is nothing beside a
@@ -248,7 +274,8 @@ typedef struct pn_look {
     int32_t  draft[PN_DRAFT_MAX];
     int32_t  hold[PN_DRAFT_MAX + 2];  /* returned, accepted, not yet forwarded */
     int      n_hold;
-    float   *all;                     /* [k + 1][vocab], the verify logits */
+    float   *all;                     /* [all_rows][vocab], the verify logits */
+    int      all_rows;                /* the longest chunk verified so far */
     pn_snap *snap;
     int      need_snap;
     int      stop_row;                /* keep[] row the stop token came from */
@@ -294,15 +321,31 @@ static int ngram_at(const pn_look *L, int p, int n) {
     return 1;
 }
 
-/* The k ids that followed the last earlier occurrence of the last n. Three
- * first and two as a fallback: a trigram repeat is usually a real one and a
- * bigram repeat often is not, so the shorter n-gram is only asked when the
- * longer one has nothing at all. */
+/* How many ids ending at p agree with the ids ending at the last one, up to
+ * `cap`. The tables found p by its last three or two; this is how much
+ * further back the two places go on agreeing. */
+static int match_len(const pn_look *L, int p, int cap) {
+    int i = L->hist_n - 1, n = 0;
+    while (n < cap && n <= p && L->hist[p - n] == L->hist[i - n]) n++;
+    return n;
+}
+
+/* The ids that followed the last earlier occurrence of the last n, at most k
+ * of them. Three first and two as a fallback: a trigram repeat is usually a
+ * real one and a bigram repeat often is not, so the shorter n-gram is only
+ * asked when the longer one has nothing at all.
+ *
+ * How many is decided by how much evidence there is: a chunk no longer than
+ * the run of ids that already agree, rounded down to a power of two (the
+ * table at the top of this section is why). */
 static int look_draft(pn_gen *g, int k) {
     pn_look *L = g->lk;
     int i = L->hist_n - 1;
     int p = ngram_at(L, L->m3, 3) ? L->m3 : (ngram_at(L, L->m2, 2) ? L->m2 : -1);
     if (p < 0) return 0;
+    int len = match_len(L, p, PN_DRAFT_MAX + 1), chunk = 2;
+    while (chunk * 2 <= len) chunk *= 2;
+    if (k > chunk - 1) k = chunk - 1;
     int n = i - p;                     /* ids that exist after the match */
     if (n > k) n = k;
     for (int d = 0; d < n; d++) L->draft[d] = L->hist[p + 1 + d];
@@ -342,7 +385,6 @@ const int32_t *pn_gen_ids(const pn_gen *g, int *n) {
 void pn_gen_set_draft(pn_gen *g, int k) {
     if (k < 0) k = 0;
     if (k > PN_DRAFT_MAX) k = PN_DRAFT_MAX;
-    if (g->lk && k != g->draft_k) { free(g->lk->all); g->lk->all = NULL; }
     g->draft_k = k;
     if (k && !g->lk) {
         pn_look *L = pn_alloc(sizeof *L);
@@ -525,8 +567,14 @@ static int step_look(pn_gen *g, int32_t *out, int max_out) {
         return n_out;
     }
 
-    if (!L->all)
-        L->all = pn_alloc((size_t)(g->draft_k + 1) * m->vocab * sizeof(float));
+    /* A row per chunk position is up to a megabyte each, so the block is as
+     * long as the longest chunk so far and no longer: a chat that only ever
+     * probes holds two rows of it, not sixteen. */
+    if (P + nd > L->all_rows) {
+        free(L->all);
+        L->all_rows = P + nd;
+        L->all = pn_alloc((size_t)L->all_rows * m->vocab * sizeof(float));
+    }
     if (L->need_snap && !L->snap) L->snap = pn_snap_new(c, 0);
 
     int32_t chunk[PN_DRAFT_MAX + 2];
@@ -534,14 +582,14 @@ static int step_look(pn_gen *g, int32_t *out, int max_out) {
     memcpy(chunk + P, L->draft, (size_t)nd * sizeof *chunk);
 
     uint32_t p0 = c->pos;
-    /* Light is enough: the rewind below is at most k + 1 positions, and a
-     * window ring carries a chunk's slots of slack (64 or more) for exactly
-     * this. */
+    /* Light is enough: a model that needs the snapshot has no window ring,
+     * and a model that has one rewinds by position below. */
     if (L->need_snap) pn_snap_take(L->snap, c);
     double t0 = pn_time_ms();
     g->logits = pn_forward(c, chunk, (uint32_t)(P + nd), L->all);
     g->ms_decode += pn_time_ms() - t0;
     g->n_drafted += nd;
+    g->n_verify++;
 
     /* The walk. Row P-1+j is the distribution for the position d[j] sits at,
      * so a draft token is accepted exactly when the draw there is that token

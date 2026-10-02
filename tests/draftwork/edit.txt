@@ -1,0 +1,28 @@
+Here is a Python function:
+
+```python
+def moving_average(values, window):
+    """Return the moving average of values over the given window."""
+    result = []
+    total = 0.0
+    for i, v in enumerate(values):
+        total += v
+        if i >= window:
+            total -= values[i - window]
+        if i >= window - 1:
+            result.append(total / window)
+    return result
+
+
+def read_samples(path):
+    samples = []
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            samples.append(float(line))
+    return samples
+```
+
+Change moving_average so that it raises ValueError when window is less than 1, and rename the variable `result` to `averages`. Print both functions again in full, with no explanation.

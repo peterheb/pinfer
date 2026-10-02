@@ -16,8 +16,10 @@
  *           panel's repack for columns too few to amortise it. It has its own
  *           kernel now (PN_SMALL_T): one row walked once, its nibbles
  *           unpacked into registers, every column of the chunk run against
- *           them. MiniCPM5-1B at position 256, ms per forward: T=2 69.9 ->
- *           61.8, T=4 79.2 -> 68.0, T=5 87.6 -> 76.1, T=8 105.8 -> 100.0.
+ *           them. MiniCPM5-1B as a q4_1 file, position 256, ms per forward:
+ *           T=2 69.9 -> 61.8, T=4 79.2 -> 68.0, T=5 87.6 -> 76.1. The
+ *           K-quants have no such kernel: two or three columns of them run
+ *           the decode dot per column (PN_KDOT_T) and more take the panel.
  *
  * Those shapes are why the thread counts differ: two readers saturate this
  * memory system and four lose 8%, so decode takes half the pool
@@ -331,8 +333,36 @@ double pn_k_spin_ms(void) { return 1.0; }
 /* ------------------------------------------------ activation quantiser -- */
 
 /* Chunks up to this wide skip the prefill panel for the verify-chunk kernel
- * further down, which is also what decides the activation order. */
-#define PN_SMALL_T 8
+ * further down, which is also what decides the activation order. It was 8
+ * when gemm_small was written on a q4_1 file. On the q4_0 files that ship,
+ * tests/chunkbench's verify column on a Pi 5, ms, gemm_small against the
+ * panel (CLIMB.md, 2026-10-01):
+ *
+ *   T                  5              6              7              8
+ *   LFM2.5-1.2B    91.6 /  98.1  103.3 / 105.3  118.3 / 113.0  132.1 / 115.5
+ *   LFM2.5-350M    30.6 /  30.0   35.3 /  32.9   38.9 /  36.3   42.0 /  36.8
+ *
+ * so the panel has it from 7 on both and from 6 on the narrow one. */
+#define PN_SMALL_T 5
+
+/* q6_k and q4_k have no gemm_small: their decode dots unpack as they go and
+ * keep nothing in registers a second column could use. Up to this many
+ * columns a chunk runs the decode dot once per column instead of the panel:
+ * the row comes out of DRAM for the first column and out of L1 for the rest,
+ * and nothing is unpacked to scratch. Verify chunk on a Pi 5, ms, the panel
+ * against this (tests/chunkbench, CLIMB.md 2026-10-01):
+ *
+ *   T                       2               3               4
+ *   MiniCPM5-1B  (q6_k)   68.8 ->  51.8   76.5 ->  71.1   77.3 ->  92.1
+ *   Llama-3.2-1B (q4_k)  110.0 ->  77.0  118.9 -> 102.4  120.2 -> 132.3
+ *   Qwen3.5-2B   (q6_k)  190.9 -> 147.9  202.1 -> 191.9
+ *   Qwen3.5-0.8B (q6_k)   76.1 ->  65.8   81.0 ->  81.4
+ *
+ * A column of the fused dot costs half a decode step of arithmetic, so it
+ * pays for one extra column, about breaks even at two and loses at three.
+ * It also makes a chunk of two or three the decode kernel's own arithmetic,
+ * bit for bit, which the panel's is not. */
+#define PN_KDOT_T 3
 
 /* A packed q4_1 byte holds weights 2k and 2k+1 in its two nibbles, so masking
  * and shifting one 16-byte load already yields the even weights in one
@@ -1879,6 +1909,21 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                                     a->q, a->d);
             return;
         }
+        if (a->T <= PN_KDOT_T) {             /* a narrow chunk: see PN_KDOT_T */
+            int32_t *ab = (int32_t *)scratch;    /* T * cols/16 words */
+            for (uint32_t t = 0; t < a->T; t++)
+                q6k_act_bias(ab + (size_t)t * (cols / 16),
+                             a->q + (size_t)t * a->q_stride, cols);
+            for (uint32_t r = r0; r < r1; r++) {
+                const void *row = wd + (size_t)r * row_bytes;
+                for (uint32_t t = 0; t < a->T; t++)
+                    out[(size_t)t * out_stride + r] =
+                        dot_q6k_i8(row, cols, ab + (size_t)t * (cols / 16),
+                                   a->q + (size_t)t * a->q_stride,
+                                   a->d + (size_t)t * a->b_stride);
+            }
+            return;
+        }
         int8_t *pq = (int8_t *)scratch;
         float  *pd = (float *)(pq + (size_t)PN_PR * cols);
         int8_t *w8 = (int8_t *)scratch + pn_panel_bytes(cols);
@@ -1913,11 +1958,20 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
         return;
     }
 
+    if (qk && a->T <= PN_KDOT_T) {           /* a narrow chunk: see PN_KDOT_T */
+        for (uint32_t r = r0; r < r1; r++) {
+            const void *row = wd + (size_t)r * row_bytes;
+            for (uint32_t t = 0; t < a->T; t++)
+                out[(size_t)t * out_stride + r] =
+                    dot_q4k_i8(row, cols, a->q + (size_t)t * a->q_stride,
+                               a->d + (size_t)t * a->b_stride,
+                               a->s + (size_t)t * a->b_stride);
+        }
+        return;
+    }
+
     /* A verify chunk: too few columns for a panel to earn its repack. q4_k
-     * has no six-column kernel of its own and takes the panel instead — the
-     * panel is the slower of the two at T under nine (the table above
-     * gemm_small has the margin), and writing a third one is a measurement
-     * this session has not made. Correct either way. */
+     * has no six-column kernel of its own: past PN_KDOT_T it takes the panel. */
     if (!qk && a->T <= PN_SMALL_T) {
         gemm_small(out, out_stride, r0, r1, wd, row_bytes, type, cols, a);
         return;

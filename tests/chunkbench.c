@@ -1,4 +1,4 @@
-/* The cost of a forward of T tokens at a decode position, T = 1..8, per call
+/* The cost of a forward of T tokens at a decode position, T = 1..16, per call
  * and per token. Prompt-lookup decoding verifies k drafted tokens as one
  * chunk of 1+k, and is worth building only if that chunk costs about what one
  * decode step costs: the weights are read once either way, so the question
@@ -24,19 +24,20 @@ static int cmp_dbl(const void *a, const void *b) {
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: chunkbench <model.pnf> [reps]\n"); return 1; }
     int reps = argc > 2 ? atoi(argv[2]) : 16;
+    if (reps > 48) reps = 48;              /* 256 + 48 * 16 ids is what toks holds */
     pn_pool_start(pn_nthreads());
     pn_model m;
     pn_model_load(&m, argv[1]);
     pn_model_prefault(&m);
     pn_ctx *c = pn_ctx_new(&m, 2048);
 
-    int32_t toks[512];
-    for (int i = 0; i < 512; i++) toks[i] = (int32_t)((i * 7919 + 13) % (int)m.vocab);
-    const int Ts[] = { 1, 2, 3, 4, 5, 6, 8 };
+    int32_t toks[1024];
+    for (int i = 0; i < 1024; i++) toks[i] = (int32_t)((i * 7919 + 13) % (int)m.vocab);
+    const int Ts[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16 };
     const int nT = (int)(sizeof Ts / sizeof *Ts);
     double *ms = malloc((size_t)reps * sizeof *ms);
     float *all = malloc((size_t)PN_CHUNK * m.vocab * sizeof(float));
-    double med[2][8];
+    double med[2][16];
 
     for (int pass = 0; pass < 2; pass++) {
         float *av = pass ? all : NULL;

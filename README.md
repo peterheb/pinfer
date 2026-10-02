@@ -485,30 +485,41 @@ medium budget; the web example reads it to draw the right control.
 quoting the prompt back, editing a function, filling in a table, answering in
 the shape it was asked in — the next few tokens are already in the context.
 `pinfer` takes the last three token ids, finds where that trigram last
-appeared, proposes the three that followed it, and checks all three in one
-forward pass: a chunk of four costs 1.30 decode steps on a Pi 5 rather than
-four. A drafted token is kept only if the draw at its own position is that
+appeared, proposes the tokens that followed it, and checks them all in one
+forward pass. How many it proposes depends on how much of the context agrees
+with the match: one token on a bare trigram, three once four ids agree, then
+seven and fifteen, so a copy that keeps verifying doubles its way up and a
+false alarm costs a fifth of a step. On a Pi 5 a chunk of two costs 1.2 decode
+steps, a chunk of four 1.4 to 1.9 and a chunk of sixteen 3.0 to 3.8, depending
+on the file's weight type (`tests/chunkbench`; the 1.30 for a chunk of four
+quoted here before was measured on a q4_1 build of MiniCPM5-1B, and the q6_k
+and q4_k files that ship measure 1.82 and 1.91). A drafted token is kept only
+if the draw at its own position is that
 token, so the answer is the answer the single-token loop would have given:
 identical in fp32, under temperature 0 and under sampling alike, because
-there is one draw per token either way. In int8 the verify chunk sums a row's
-blocks in a different order from the decode kernel, and a near-tie can land
-the other way — the intent example sees 1 to 3 of 60 answers move. On a Pi 5, `Repeat this sentence
-three times: the quick brown fox…`:
+there is one draw per token either way. In int8 a verify chunk of four or
+more sums a row's blocks in a different order from the decode kernel, and a
+near-tie can land the other way — the intent example sees 1 to 3 of 60 answers
+move. Eight prompts of the kind a person types (`tests/draftwork`: edit a
+function, quote from a notice, fill a table, extract JSON, summarise, a plain
+question, write a class, reason then answer), greedy, on a Pi 5, decode tok/s
+over all eight and on the two ends of the range:
 
 ```
-                     --draft 0   --draft 3   accepted
-MiniCPM5-1B           17.8        39.2       19/24     tok/s
-LFM2.5-350M           46.5        49.3        7/21
+                 --draft 0   default    edit    plain question
+MiniCPM5-1B        22.2       28.4      40.9       22.4
+Llama-3.2-1B       15.1       17.9      26.3       15.5
+Qwen3.5-0.8B       17.1       21.8      48.2       17.2
+LFM2.5-1.2B        17.4       20.6      39.0       17.4
 ```
 
 and `pinfer bench`'s third line, where the model is asked to copy 500 tokens
-of text back, is what the technique is worth at its ceiling: 17.5 → 42.3
-tok/s on MiniCPM5-1B (88 of 106 drafted tokens accepted) and 46.9 → 112.0 on
-LFM2.5-350M (89 of 101). `Explain DNS in five sentences.` measures the same
-17.6 and 46.7 tok/s at every setting including off, and reports no draft at
-all: nothing in that answer repeats, so nothing is proposed and nothing is
-paid for. `--draft K` moves it, `--draft 0` turns it off, and a request may
-send its own `draft`.
+of text back, is what the technique is worth at its ceiling: 21.8 → 62.8
+tok/s on MiniCPM5-1B (109 of 128 drafted tokens accepted) and 51.9 → 261 on
+LFM2.5-350M (119 of 119). An answer with nothing to copy still gets the odd
+one-token probe, and measures within 2% of `--draft 0` either way.
+`--draft K` caps the draft at K tokens, `--draft 0` turns it off, and a
+request may send its own `draft`.
 
 **JSON mode.** `--json`, or `response_format: {"type": "json_object"}` on a
 request, is OpenAI's own definition: any valid JSON value and nothing else.
