@@ -3570,3 +3570,224 @@ not remove them. Not chased here.
 **Verdict: the A53 keeps the 32 KB claim**, level or better on every file
 measured. No A53 gate in `pn_k_claim_bytes`, and the comment there carries
 these numbers.
+
+---
+
+# 2026-10-02 — the length-from-agreement drafting rule on the A72 (Pi 400, `pi4`)
+
+The rule in `core/generate.c` at 3ff431d (chunk = how far back the match
+agrees, rounded down to a power of two, cap 15; a bare 2-3 id match is a
+one-token probe) was chosen from Pi 5 cost curves (backend/neon-dp/CLIMB.md,
+2026-10-01): a verify chunk of two at 1.16-1.20 decode steps, sixteen at
+3.0-3.8. Those cheap chunks of two come from `PN_KDOT_T` in neon-dp, which
+this backend does not have: here every K-quant and q4_0 chunk of T > 1 takes
+the prefill panel (`pn_k_gemm_i8`; there is no `gemm_small` either). This
+section checks the rule on the A72, where nothing of it was measured.
+
+Board: `pi4` (Pi 400, Cortex-A72 1.8 GHz, 4 GB, gcc 14.2, `performance`).
+Trees: `~/val-draft/main` (0596bde plus `tests/draftbench.c` and
+`tests/draftwork/` copied in, its verify counter printed as -1) and
+`~/val-draft/branch` (3ff431d).
+
+## Hypotheses, written before measuring
+
+From README's Pi 400 rows (a 64-column prefill panel at 0.13-0.20 of a
+decode step a column: MiniCPM5-1B 30.7 ms a column against a 156 ms step)
+and the panel's Pi 5 curve at 0596bde (T = 2 at 1.56-1.67, T = 4 at 1.75-1.83):
+
+| # | hypothesis |
+|---|---|
+| A1 | Cost curve: on the A72 a verify chunk of two costs 1.3-1.6 decode steps on all three types (panel, four threads against decode's two readers), four 1.7-2.0, eight 2.3-2.9, sixteen 3.5-4.5. The one-token probe is then a 0.3-0.6 step bet on a 0.49 chance of one token, so about break-even on prose |
+| A2 | `summary` and `qa` (little to copy): the branch is level with `--draft 0` within spread or up to 3% below it, and at or above main, whose wrong chunk of four costs 0.7-1.0 of a step |
+| A3 | Overall (the `all` row) the branch beats main by 3-10% on each of llama-3.2-1b, minicpm5-1b and lfm2.5-350m, carried by `edit`, `quote`, `table` and `extract.json`, where long chunks verify |
+| A4 | `tests/draftsim.py` with the A72's own tables: if T = 2 is above ~1.45 steps the best rule drops the bare bigram probe (probe only from three ids, or no draft below four); the cap of 15 stays, because the curve's slope past 8 is no steeper than the Pi 5's |
+| A5 | Correctness: `kcheck` 0 failures, `snapcheck` passes, and greedy and fixed-seed answers of an f32 file identical with drafting on and off; the branch's `kernels.c` change is neon-dp only, so nothing in this backend's arithmetic moves |
+
+## The cost curve (04:09-04:49, 51.6 -> 70.1 C, `throttled=0x0` at every stamp, 1800 MHz)
+
+`tests/chunkbench <file> 12` on the branch, two passes over the four files
+(`verify` column, ms, mean of the passes with both in brackets at the ends;
+the multiple is over the mean of that file's four T = 1 cells, plain and
+verify in both passes, because those alone moved 7% between passes on
+Qwen3.5-0.8B and Llama-3.2-1B: the decode readers' core placement):
+
+| T | MiniCPM5-1B (q4_k/q6_k) | Qwen3.5-0.8B (q6_k) | Llama-3.2-1B (q4_k, q6_k head) | LFM2.5-350M (q4_0) |
+|---|---|---|---|---|
+| 1 (step) | 150.5 | 182.6 | 225.9 | 64.4 |
+| 2 | 203 (194-211) **1.35** | 205 (201-210) **1.13** | 291 (289-293) **1.29** | 78 (77-79) **1.22** |
+| 3 | 227 1.51 | 223 1.22 | 329 1.46 | 87 1.34 |
+| 4 | 251 1.67 | 247 1.36 | 343 1.52 | 94 1.45 |
+| 5 | 290 1.93 | 289 1.58 | 398 1.76 | 105 1.62 |
+| 6 | 334 2.22 | 332 1.82 | 457 2.02 | 117 1.81 |
+| 7 | 378 2.51 | 372 2.04 | 517 2.29 | 133 2.07 |
+| 8 | 396 2.63 | 386 2.11 | 534 2.36 | 137 2.13 |
+| 9 | 439 2.92 | 429 2.35 | 598 2.65 | 155 2.41 |
+| 10 | 488 3.24 | 467 2.56 | 664 2.94 | 167 2.60 |
+| 12 | 549 3.65 | 528 2.89 | 750 3.32 | 187 2.90 |
+| 14 | 647 4.30 | 623 3.41 | 888 3.93 | 219 3.41 |
+| 16 | 719 (710-729) **4.78** | 668 (660-676) **3.66** | 977 (968-986) **4.32** | 238 (234-243) **3.70** |
+
+**A1 half holds.** The short end is cheaper than predicted: a chunk of two
+is 1.13-1.35 steps, about what neon-dp reaches only with `PN_KDOT_T`,
+because here a decode step reads with two of the four cores
+(`pn_k_gemv_threads`) and a chunk runs on all four, so the panel's work
+lands on cores the step leaves idle. The long end is dearer than the Pi 5's
+(sixteen at 3.7-4.8 against 3.0-3.8): past eight a column costs 0.19-0.27 of
+a step with no SDOT, and `verify` minus `plain` (the per-position lm_head)
+is 0.5-0.8 of a step at sixteen. So a probe is a 0.13-0.35 bet, and a chunk
+of sixteen needs about four accepted tokens before it pays.
+
+## The workload (04:49-10:51, 59.9 -> 66.7 C, `throttled=0x0` and 1800 MHz at every stamp)
+
+`tests/draftbench MODEL -r 5` over `tests/draftwork/*.txt` (one discarded
+run, medians of five), six windows a file in the order main, branch,
+`--draft 0`, `--draft 0`, branch, main; each cell is the mean of its two
+windows (the windows in brackets). main is 0596bde (a fixed draft of three),
+branch is 3ff431d (the rule, cap 15); `--draft 0` is the branch with drafting
+off. On MiniCPM5-1B and Llama-3.2-1B main and the branch generate the
+**same ids on all eight prompts**, so every cell between them is the same
+text; on LFM2.5-350M six of eight answers differ between the two (int8
+near-ties in the panel), so only `edit` and `quote` compare like with like
+there. Decode tok/s:
+
+**MiniCPM5-1B**
+
+| prompt | `--draft 0` | main, three | branch, the rule | branch / main | branch / `-k 0` | main acc/drafted | branch acc/drafted in chunks |
+|---|---|---|---|---|---|---|---|
+| code | 6.44 (6.68 / 6.19) | 6.41 (6.47 / 6.35) | 6.45 (6.38 / 6.52) | +0.6% | +0.2% | 21/93 | 18/48 in 34 |
+| edit | 6.35 (6.58 / 6.12) | 10.53 (10.81 / 10.24) | 10.76 (10.64 / 10.88) | +2.2% | +69% | 95/120 | 111/156 in 24 |
+| extract.json | 6.40 (6.16 / 6.64) | 7.59 (7.76 / 7.43) | 7.64 (7.53 / 7.75) | +0.6% | +19% | 47/111 | 47/79 in 37 |
+| qa | 6.20 (6.21 / 6.19) | 6.17 (6.18 / 6.16) | 6.15 (6.13 / 6.17) | -0.3% | -0.8% (other answer) | 2/18 | 1/9 in 7 |
+| quote | 6.08 (6.09 / 6.07) | 8.98 (9.24 / 8.71) | 8.43 (8.44 / 8.43) | **-6.0%** | +39% (other answer) | 82/125 | 78/123 in 45 |
+| reason.think | 6.22 (6.23 / 6.22) | 8.25 (8.31 / 8.20) | 9.02 (8.94 / 9.09) | **+9.2%** | +45% (other answer) | 62/86 | 72/93 in 19 |
+| summary | 6.04 (6.05 / 6.04) | 6.47 (6.53 / 6.42) | 6.45 (6.36 / 6.53) | -0.5% | +6.6% | 11/39 | 9/23 in 15 |
+| table | 6.35 (6.10 / 6.60) | 7.20 (7.32 / 7.07) | 6.73 (6.63 / 6.84) | **-6.4%** | +6.1% (other answer) | 45/144 | 34/101 in 59 |
+| **all** | **6.28** (6.29 / 6.26) | **7.76** (7.88 / 7.64) | **7.75** (7.68 / 7.83) | **-0.1%** | +23.6% | | |
+
+**Llama-3.2-1B**
+
+| prompt | `--draft 0` | main, three | branch, the rule | branch / main | branch / `-k 0` | main acc/drafted | branch acc/drafted in chunks |
+|---|---|---|---|---|---|---|---|
+| code | 4.33 (4.37 / 4.29) | 4.64 (4.67 / 4.62) | 4.55 (4.56 / 4.54) | -2.0% | +5.1% | 27/81 | 22/48 in 32 |
+| edit | 4.40 (4.55 / 4.26) | 6.79 (6.94 / 6.63) | 7.22 (7.14 / 7.31) | **+6.5%** | +64% | 92/129 | 108/151 in 27 |
+| extract.json | 4.24 (4.24 / 4.24) | 5.27 (5.46 / 5.08) | 5.36 (5.44 / 5.27) | +1.6% | +26% | 51/132 | 50/89 in 45 |
+| qa | 4.38 (4.29 / 4.46) | 4.30 (4.31 / 4.29) | 4.34 (4.35 / 4.33) | +0.9% | -0.8% (other answer) | 6/33 | 6/13 in 11 |
+| quote | 4.37 (4.21 / 4.53) | 5.36 (5.52 / 5.20) | 5.28 (5.18 / 5.37) | -1.6% | +21% (other answer) | 24/54 | 23/39 in 19 |
+| reason.think | 4.32 (4.36 / 4.28) | 4.75 (4.83 / 4.68) | 4.67 (4.59 / 4.74) | -1.9% | +8.0% (other answer) | 29/90 | 24/49 in 35 |
+| summary | 4.21 (4.21 / 4.20) | 4.42 (4.52 / 4.32) | 4.45 (4.45 / 4.44) | +0.6% | +5.7% | 15/69 | 14/34 in 24 |
+| table | 4.39 (4.23 / 4.55) | 4.84 (4.98 / 4.69) | 4.95 (4.90 / 4.99) | +2.3% | +12.6% (other answer) | 39/122 | 42/79 in 39 |
+| **all** | **4.33** (4.32 / 4.35) | **4.97** (5.07 / 4.88) | **5.01** (4.99 / 5.03) | **+0.7%** | +15.6% | | |
+
+**LFM2.5-350M (q4_0, lfm2: restores a snapshot on a reject)**
+
+| prompt | `--draft 0` | main, three | branch, the rule | branch / main | branch / `-k 0` | main acc/drafted | branch acc/drafted in chunks | main, branch same ids? |
+|---|---|---|---|---|---|---|---|---|
+| code | 15.25 (15.39 / 15.12) | 17.34 (17.64 / 17.05) | 17.27 (17.39 / 17.16) | -0.4% | +13% | 28/73 | 33/55 in 33 | no (137 / 176 tokens) |
+| edit | 15.13 (15.13 / 15.13) | 31.29 (30.68 / 31.90) | 33.71 (33.76 / 33.66) | **+7.7%** | +123% | 101/123 | 121/145 in 23 | yes |
+| extract.json | 15.90 (15.54 / 16.26) | 16.08 (15.88 / 16.28) | 17.02 (17.14 / 16.90) | +5.8% | +7.0% | 17/62 | 18/36 in 22 | no (105 / 106) |
+| qa | 15.94 (16.39 / 15.49) | 15.98 (16.11 / 15.85) | 15.38 (15.28 / 15.48) | -3.8% | -3.5% | 8/23 | 5/18 in 12 | no (112 / 118; `-k 0` 68) |
+| quote | 15.35 (15.84 / 14.86) | 17.20 (16.90 / 17.51) | 15.86 (15.53 / 16.19) | **-7.8%** | +3.3% | 11/32 | 8/20 in 14 | yes |
+| reason.think | 15.31 (15.33 / 15.29) | 16.88 (16.78 / 16.98) | 16.02 (16.20 / 15.85) | -5.1% | +4.7% | 35/97 | 20/53 in 39 | no |
+| summary | 15.59 (15.03 / 16.14) | 15.72 (15.79 / 15.66) | 15.12 (15.20 / 15.04) | -3.8% | -3.0% | 12/45 | 6/17 in 13 | no (97 / 75; `-k 0` 95) |
+| table | 15.23 (15.30 / 15.17) | 14.33 (14.21 / 14.45) | 14.80 (14.67 / 14.94) | +3.3% | -2.8% | 11/89 | 12/47 in 41 | no |
+| **all** | **15.39** (15.38 / 15.39) | **17.51** (17.46 / 17.56) | **17.45** (17.47 / 17.42) | **-0.4%** | +13.4% | | | |
+
+Reading it:
+
+- **A3 is refuted: on the A72 the rule is level with three-always**, -0.1%,
+  +0.7% and -0.4% over all eight answers, each inside its window-to-window
+  spread (Llama's two main windows alone are 5.07 and 4.88). On the Pi 5 the
+  same comparison read +7.6% / +9.3% on the K-quant files and +0.6% on
+  LFM2.5-1.2B. Both are well clear of `--draft 0` (+13 to +24%).
+- **It moves the gain between prompts rather than adding to it.** On the
+  same ids it wins `edit` by 2-8% and MiniCPM5's `reason.think` by 9%, and
+  loses MiniCPM5's `quote` by 6.0% and `table` by 6.4% and LFM's `quote` by
+  7.8%, each beyond the spread of its two windows (MiniCPM5 `quote`: main
+  9.24 / 8.71, the rule 8.44 / 8.43). On MiniCPM5's `table` it runs 59
+  chunks where three-always ran 47 and accepts 34 tokens to 45: the table's
+  cells repeat in runs of three to six ids after a bare bigram match, which a
+  probe of one takes a token at a time and a draft of three takes whole, and
+  on this board the chunk of four that three-always pays for is only 1.5-1.7
+  steps. LFM's `quote` lost 7.6% on the Pi 5 too (backend/neon-dp/CLIMB.md,
+  2026-10-01), so that one is the snapshot path, not this core.
+- **A2 holds**: `summary` and `qa`, where little repeats, are level with
+  main on the two files whose answers are the same text (-0.5% to +0.9%) and
+  at or above `--draft 0` wherever the answer is the same ids (the -0.8% and
+  the LFM -3.0 / -3.5% cells are different answers of different lengths).
+  The probe is cheap enough here not to cost prose.
+
+## The simulator with the A72's tables
+
+`tests/draftsim.py` now carries the four curves above (`--cost a72-<file>`).
+Speed-up over `--draft 0`; the first six columns are the forty desktop
+streams of backend/neon-dp/CLIMB.md (2026-10-01) priced on the A72 table
+nearest their type (lfm2 and qwen35 with `--snap 15`), the last three are
+this board's own `--draft 0` answers (`--dump`, window 3):
+
+| policy | MiniCPM5-1B | Llama-3.2-1B | Granite-4.0-1B | Spark-X2.5-1.7B | LFM2.5-1.2B (snap) | Qwen3.5-2B (snap) | A72 MiniCPM5-1B | A72 Llama-3.2-1B | A72 LFM2.5-350M (snap) |
+|---|---|---|---|---|---|---|---|---|---|
+| three, always (0596bde) | 1.248 | 1.150 | 1.208 | 1.230 | 1.117 | 1.167 | 1.23 | 1.19 | 1.112 |
+| **the rule, cap 15 (3ff431d)** | **1.255** | **1.162** | **1.222** | **1.282** | **1.147** | **1.245** | **1.23** | **1.20** | **1.151** |
+| the rule, cap 7 | 1.256 | 1.166 | 1.224 | 1.276 | 1.150 | 1.243 | 1.23 | 1.20 | 1.150 |
+| the rule, cap 3 | 1.241 | 1.159 | 1.211 | 1.251 | 1.142 | 1.226 | | | 1.138 |
+| probe only from a trigram | 1.232 | 1.124 | 1.187 | 1.283 | 1.126 | 1.216 | | | 1.142 |
+| no probe (draft from four ids) | 1.222 | 1.127 | 1.178 | 1.255 | 1.126 | 1.200 | | | 1.139 |
+| three from three ids, else the rule | | | | | | | 1.23 | 1.20 | |
+| at least three, growing to 7 / 15 | | | | | | | 1.23 | 1.20 | |
+| best of a 4-threshold grid | 1.267 | 1.168 | 1.224 | 1.284 | 1.152 | 1.249 | | | 1.151 |
+
+(The two-decimal cells are draftsim's own output.)
+
+**A4 is refuted.** The probe stays: dropping it costs 1-4% on every
+rewindable class, because a chunk of two is as cheap here as on any board.
+The cap does not matter: 7 and 15 are within 0.6% everywhere. No threshold
+table in the grid beats the rule by more than 1.0% on any class, and on this
+board's own MiniCPM5 and Llama answers every policy tried, three-always
+included, lands on the same 1.23x and 1.20x: the rule's `quote` and `table`
+losses (simulated 1.39 -> 1.34 and 1.14 -> 1.06 on MiniCPM5) and its `edit`
+and `reason` gains cancel, as they do on the board. Simulated against
+measured, the rule over `--draft 0`: MiniCPM5 1.23 / 1.24, Llama 1.20 /
+1.16, LFM 1.151 / 1.134. No length rule recovers `quote` and `table` without
+giving back `edit`, so there is no backend-chosen cap or probe threshold to
+add through `backend/kernels.h`.
+
+## Correctness on neon (03:59-11:38, `throttled=0x0`)
+
+- `tests/kcheck`: 0 failures without a file and with llama-3.2-1b,
+  minicpm5-1b, lfm2.5-350m and qwen3.5-0.8b.
+- `tests/snapcheck`: 0 failures on lfm2.5-350m and qwen3.5-0.8b ("snapshot
+  only" for the rewind by position, as they should), spark-x2.5-1.7b and
+  minicpm5-1b (rewind by position into a fed run that diverged a whole
+  chunk: 20 tokens and every logit identical).
+- fp32 exactness, two f32 conversions made on the desktop for this
+  (`pinfer-tools convert --type f32 --lmhead f32 --embed f32` of
+  SmolLM2-135M-Instruct and LFM2.5-230M; `~/val-draft/f32` on the board,
+  not in `models/`): `tests/draftbench -k 0` against the default, the eight
+  prompts, (prompt, tokens out, id hash) compared:
+
+| file | greedy | `--temp 0.7 --seed 7` | `--temp 0.7 --seed 11` | drafted / accepted in chunks (greedy) |
+|---|---|---|---|---|
+| SmolLM2-135M f32 (llama, rewinds by position) | 8/8 identical | 8/8 | 8/8 | 494 / 253 in 246 |
+| LFM2.5-230M f32 (lfm2, snapshot) | 8/8 identical | 8/8 | 8/8 | 450 / 249 in 217 |
+
+  The greedy draft counts are the Pi 5's to the token (backend/neon-dp/
+  CLIMB.md, "Exactness in fp32"). **A5 holds.**
+
+## Verdicts
+
+| # | | verdict |
+|---|---|---|
+| A1 | chunk costs on the A72 | **half**: a chunk of two is 1.13-1.35 steps (cheaper than predicted: decode leaves two of four cores idle), sixteen 3.7-4.8 (dearer than the Pi 5) |
+| A2 | prose costs nothing | **holds**: `summary` / `qa` level with main (-0.5 to +0.9%) and with `--draft 0` on the same ids |
+| A3 | the rule beats three-always by 3-10% | **refuted**: level, -0.1 / +0.7 / -0.4%; it wins `edit` 2-8% and loses `quote` / `table` 6-8% on the same ids |
+| A4 | a different rule or cap for the A72 | **refuted**: the simulator finds nothing more than 1% better; cap 7 and 15 tie; the probe earns its place |
+| A5 | exactness | **holds** |
+
+The branch is safe to merge for the A72: nothing in it is slower over the
+workload than 0596bde, prose is not taxed, every answer is exact, and the
+copy-shaped prompt (`edit`) is faster. It does not repeat the Pi 5's
++8% here, and no change to the rule or cap would, by the simulator: on this
+core a chunk of four is cheap enough that three-always was already about as
+good as a length rule gets on this key. What could move it is the cost of
+long chunks (0.19-0.27 of a step a column past eight, with the
+per-position lm_head half a step of it at sixteen), not the policy.
