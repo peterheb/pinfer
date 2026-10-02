@@ -9429,3 +9429,101 @@ one binary against itself.
 **Kept.** The only new setting is `PN_HEAD=exact|sketch`, an environment
 variable for measuring, as `PN_NO_I8` is; the engine sets the shortlist
 (vocab/16), both guards and the minimum width itself, from this log.
+
+# 2026-10-02: the two-stage head on gcc 14.2 (syl-demo)
+
+Board **syl-demo** (Pi 5 4 GB, gcc 14.2.0-19, kernel 6.18.39+rpt-rpi-2712, a
+desktop session running, governor `ondemand`), tree `93625f4`. The table
+above was measured with gcc 12.2 on pi5c, and gcc 14 schedules this file's
+loops differently (`PN_PANEL_ASM`, the MOVI seeds), so the sketch pass's
+speed and the decode gain are re-measured here, the same binary against
+itself with `PN_HEAD=exact` as the control.
+
+## Hypotheses, written before measuring
+
+- **G1 (the gain carries).** The sketch pass is bound by the memory system
+  at two readers (6.5 ms for 73.4 MB on pi5c, 87% of `membw`), and its inner
+  loop is ten vector ops per 16 bytes with no dependence a scheduler can
+  get wrong, so gcc 14's code streams it at the same share of the bus. The
+  relative decode gain on each of the eight files is within the larger of
+  the two boards' spreads of pi5c's (+28.3% LFM2.5-230M ... +7.6%
+  Spark-X2.5-1.7B). syl-demo's decode sits about 3% under pi5c's at one
+  compiler (2026-09-24 section), so absolute tok/s are not compared, only
+  the ratio.
+- **G2 (where it would fail).** If a file's gain falls short of G1, the
+  suspects in order: the sketch pass (gcc 14 spilling or reordering the four
+  SDOT chains, visible as more instructions per sketch byte in `perf`); the
+  exact rows (`pn_matmul_rows` goes through the q6_k / q8_0 decode dot,
+  whose gcc 14 form is the one the asm panel notes describe); the cutoff
+  and list (scalar code in `core/head.c`). The smallest files (LFM2.5-230M,
+  head 44% of the read) magnify any of them.
+- **G3 (agreement is a property of the arithmetic).** The sketch scores are
+  integer dots times two fp32 scales, and `pn_k_dequant_row` keeps ref's
+  multiply order, so a gcc 14 build gives the same shortlist and greedy and
+  seeded answers byte-identical to its own exact head: 20/20 greedy and
+  20/20 seeded on every file checked.
+
+## Checks
+
+`tests/kcheck` on syl-demo (gcc 14.2, neon-dp, the seven sketch cases
+576-4096 wide among them): 0 failures. `make check` on the desktop: passes.
+`tests/membw` on qwen3.5-0.8b.pnf: 13.83 GB/s one reader, 13.32 two.
+
+## The table on gcc 14.2 (syl-demo, 10:20-10:55)
+
+House protocol, with exact and two-stage alternated run by run inside each
+file's window rather than as two windows: page cache warm, one discarded run
+of each, five `pinfer bench --no-warm --draft 0` runs of each, medians,
+min-max, spread = (max - min) / median. Same binary, `PN_HEAD=exact` as the
+control. Temperature 43.9-51.0 C at the start of a window and 58.2-66.4 C at
+its end, `get_throttled` 0x0 at both ends of every window. `ondemand` reads
+1.5-1.6 GHz on the idle board between windows and 2.3-2.4 GHz at their end.
+Every two-stage run answered 320 of 320 heads through the shortlist.
+
+| file | exact tok/s (min-max) | two-stage tok/s (min-max) | gcc 14.2 change | gcc 12.2 change (pi5c, above) | spreads here |
+|---|---|---|---|---|---|
+| LFM2.5-230M | 73.62 (70.96-73.91) | 94.17 (93.44-94.76) | +27.9% | +28.3% | 4.0 / 1.4% |
+| LFM2.5-350M | 51.18 (50.69-51.38) | 60.15 (59.91-60.35) | +17.5% | +17.6% | 1.4 / 0.7% |
+| Granite 4.0-350m | 40.03 (39.59-40.18) | 44.95 (44.64-45.11) | +12.3% | +13.1% | 1.5 / 1.1% |
+| Qwen3.5-0.8B | 17.22 (17.02-17.56) | 19.77 (19.58-19.86) | +14.8% | +14.1% | 3.1 / 1.4% |
+| MiniCPM5-1B | 21.22 (21.17-21.32) | 24.28 (24.09-24.32) | +14.4% | +13.3% | 0.7 / 0.9% |
+| LFM2.5-1.2B | 17.15 (16.99-17.23) | 19.33 (19.20-19.37) | +12.7% | +12.2% | 1.4 / 0.9% |
+| Llama-3.2-1B | 14.85 (14.63-14.95) | 16.85 (16.72-16.95) | +13.5% | +11.9% | 2.2 / 1.4% |
+| Spark-X2.5-1.7B | 8.97 (8.85-9.00) | 9.63 (9.52-9.68) | +7.4% | +7.6% | 1.7 / 1.7% |
+
+**G1 holds.** The gains differ from pi5c's by -0.8 to +1.6 points, every one
+inside the larger of its two boards' spreads (the widest, Llama-3.2-1B's
++1.6, against spreads of 2.2% here and 1.8% there). Prefill is unchanged
+(largest median difference 1.0 of 128.6 tok/s, LFM2.5-1.2B and
+Llama-3.2-1B), and the sketch builds in 35-135 ms as on pi5c.
+
+**G2 was not needed.** No file falls short, so `perf` was not run. gcc
+14.2's code for the sketch loop (inlined into `sk_worker` under LTO) is the
+form the source asks for: per 16 sketch bytes one `ldr q`, two `ldp q` of
+activation, three `ushr` and three `and` against one `movi #3`, four `sdot`
+into four accumulators, then the pointer compare. Nothing spills and no
+chain waits on another.
+
+The control and tree `0596bde` on this board, Qwen3.5-0.8B, three runs each,
+alternated: 17.9 / 17.8 / 17.8 tok/s for 0596bde against 17.6 / 17.7 / 17.5
+for `93625f4` under `PN_HEAD=exact`, 1.2% apart. The two do not decode the
+same thing. 0596bde's bench feeds token 42 after arbitrary ids; `93625f4`'s
+greedy-continues prose and takes a scalar argmax over 248320 logits each
+token. So this is not a regression of the exact head. Both arms of the table
+above pay the argmax.
+
+**G3 holds.** `agree.sh` from pi5c, unchanged but for its output directory:
+twenty prompts, `-n 200 --draft 0`, greedy `--temp 0` and the file's own
+sampling at `--seed 100+i`, both heads.
+
+| file | greedy identical | seeded identical | heads through the shortlist (greedy + seeded) |
+|---|---|---|---|
+| LFM2.5-230M | 20/20 | 20/20 | 6369 / 6407 (99.4%) |
+| Qwen3.5-0.8B | 20/20 | 20/20 | 6478 / 6489 (99.8%) |
+| MiniCPM5-1B | 20/20 | 20/20 | 6643 / 6787 (97.9%) |
+| Llama-3.2-1B | 20/20 | 20/20 | 6484 / 6517 (99.5%) |
+| Spark-X2.5-1.7B | 20/20 | 20/20 | 5494 / 6379 (86.1%) |
+
+100 of 100 greedy and 100 of 100 seeded answers are byte-identical to the
+exact head in the same gcc 14.2 binary. The two-stage head needs no
+per-compiler change.
