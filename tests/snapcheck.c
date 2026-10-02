@@ -114,6 +114,43 @@ static void round_trip(const char *what, pn_ctx *c, int full, int diverge) {
     free(waste); free(l0); free(la); free(lb);
 }
 
+/* Rewind by position alone, into the middle of what was fed: K good tokens,
+ * then `diverge` wrong ones, then back to just after the good ones. That is
+ * what a rejected draft does (core/generate.c), and on a model with window
+ * layers it is sound for exactly c->chunk positions, so that is the distance
+ * checked and one more has to be refused. */
+static void rewind_trip(const char *what, pn_ctx *c, int diverge) {
+    enum { K = 8 };
+    pn_model *m = c->m;
+    uint32_t at = c->pos;
+    if (!pn_ctx_rewind(c, at)) {
+        printf("     %s: this model rewinds through a snapshot only\n", what);
+        return;
+    }
+    int32_t a[N_GEN], b[N_GEN], *waste = pn_alloc((size_t)diverge * sizeof(int32_t));
+    size_t vb = (size_t)m->vocab * sizeof(float);
+    float *l0 = pn_alloc(vb), *la = pn_alloc(vb), *lk = pn_alloc(vb), *lb = pn_alloc(vb);
+    memcpy(l0, c->logits, vb);
+
+    run(c, l0, N_GEN, a, la);
+    if (!pn_ctx_rewind(c, at)) fail(what, "a rewind of N_GEN positions was refused");
+
+    run(c, l0, K, b, lk);                 /* the same K tokens, and their logits */
+    run(c, la, diverge, waste, NULL);     /* a different continuation */
+    if (!pn_ctx_rewind(c, at + K)) fail(what, "a rewind into the fed run was refused");
+    run(c, lk, N_GEN - K, b + K, lb);
+    same(what, m, N_GEN, a, b, la, lb);
+
+    int windowed = ring_cap(c) != 0;
+    if (windowed) {
+        /* the context has now been diverge + K past `at`, which is further
+         * than a ring's slack whenever diverge is a whole chunk */
+        if (c->hi - at > c->chunk && pn_ctx_rewind(c, at))
+            fail(what, "a rewind past the ring's slack was allowed");
+    }
+    free(waste); free(l0); free(la); free(lk); free(lb);
+}
+
 static void check_file(const char *path) {
     pn_model m;
     pn_model_load(&m, path);
@@ -138,6 +175,9 @@ static void check_file(const char *path) {
     /* a chunk is exactly the slack a ring carries, so this is the boundary a
      * light snapshot claims to be good for and not a token inside it */
     round_trip("light, rewound a chunk", c, 0, c->chunk);
+    /* after the snapshot checks have put the context back, and before the
+     * full one, whose restore makes the rings whole again */
+    rewind_trip("by position, rewound a chunk", c, (int)c->chunk);
     round_trip("full, rewound past any chunk", c, 1, N_DIVERGE);
 
     /* And what each costs, which is the whole reason for having two sizes. */

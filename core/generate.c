@@ -227,13 +227,15 @@ static int emit_pending(pn_gen *g, int32_t *out, int max_out) {
  *   pn_gen's tokens and the context's positions agreeing when it is over.
  *
  * Why the held run can be longer than one token: a rejected draft has to come
- * back out of the context. Where every layer is full attention that is a pos
- * rewind and costs nothing, and the run stays one token long. Where it is not
- * - a conv carry, a delta state, a window ring - all a snapshot can restore is
- * the position it was taken at, which is the head of the chunk, so the tokens
- * that did verify come out with the ones that did not. Re-forwarding them on
- * the spot would cost a second chunk for nothing; holding them instead puts
- * them at the head of the next chunk, which has to be forwarded anyway. The
+ * back out of the context. Where every layer is attention that is a pos
+ * rewind and costs nothing, and the run stays one token long (a window
+ * layer's ring has a chunk of slack, which covers a draft: pn_ctx_rewind).
+ * Where it is not - a conv carry, a delta state - all a snapshot can restore
+ * is the position it was taken at, which is the head of the chunk, so the
+ * tokens that did verify come out with the ones that did not. Re-forwarding
+ * them on the spot would cost a second chunk for nothing; holding them
+ * instead puts them at the head of the next chunk, which has to be forwarded
+ * anyway. The
  * run cannot grow without bound because a chunk is never longer than k + 1
  * positions: once the held run reaches that, the step drafts nothing, feeds
  * what it holds, and the state is committed again.
@@ -580,9 +582,8 @@ static int step_look(pn_gen *g, int32_t *out, int max_out) {
     memcpy(chunk + P, L->draft, (size_t)nd * sizeof *chunk);
 
     uint32_t p0 = c->pos;
-    /* Light is enough: the rewind below is at most k + 1 positions, and a
-     * window ring carries a chunk's slots of slack (64 or more) for exactly
-     * this. */
+    /* Light is enough: a model that needs the snapshot has no window ring,
+     * and a model that has one rewinds by position below. */
     if (L->need_snap) pn_snap_take(L->snap, c);
     double t0 = pn_time_ms();
     g->logits = pn_forward(c, chunk, (uint32_t)(P + nd), L->all);

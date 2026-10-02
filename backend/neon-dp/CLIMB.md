@@ -9494,3 +9494,69 @@ What is left, priced and not built:
   delta state is 18.9 MB a position and would have to be replayed.
 - `examples/intent/README.md` quotes 73.3% against 71.7% at `--draft 0`,
   measured with three-always; not re-run here.
+
+---
+
+# A rejected draft on a window-ring model is a position rewind — 2026-10-02
+
+Board, tree and protocol as the section above (`pi5-8gb`, `~/hill-draft` at
+98f2279). The file that changes is `core/forward.c`.
+
+## W1 (hypothesis, before the edit)
+
+Spark's layers are all attention, some with a sliding window. `pn_ctx_rewind`
+refuses any model with a window layer, so the drafter treats Spark like lfm2:
+a reject restores the light snapshot taken at the head of the chunk and the
+tokens that did verify are fed again. But a light snapshot of Spark holds
+nothing except `pos`: a ring carries `c->chunk` slots more than its window,
+which is why a light restore is good for a chunk's distance, and the same
+argument covers a rewind to *any* position that close, not only to where a
+snapshot was taken. The distance has to be measured from the furthest
+position the context has reached, not from `pos`, because two rewinds of 40
+clobber what one rewind of 80 does. With that tracked, `pn_ctx_rewind` can
+say yes within the slack, the drafter's reject on Spark becomes a `pos` move,
+and the held run stays one token. The simulator on Spark-X2.5-1.7B's eight
+streams, q6_k costs: 1.271x with the snapshot path, 1.367x with a rewind
+(+7.5%). `tests/snapcheck` gets the case: rewind by position into the middle
+of a fed run after diverging a whole chunk, bits identical, and one position
+further refused.
+
+## W1 result (02:35-03:30, 56.5 -> 65.9 C, `throttled=0x0` at every stamp): kept
+
+`kcheck` 0 failures; `tests/snapcheck` on the board (neon-dp) and the desktop
+(avx2): the new case passes on both Spark files and MiniCPM5-1B, bits
+identical after a rewind into a fed run that had diverged a whole chunk,
+and lfm2 / qwen35 report "snapshot only" as they should. `make check` on the
+host: exit 0.
+
+Spark-X2.5-1.7B (q6_k), `tests/draftbench -r 5`, decode tok/s; `-k 0` from
+the same window, 02:23 (8.64 over all eight, every cell 8.55-8.72):
+
+| prompt | `-k 0` | 98f2279, snapshot on reject | rewind by position | same answer? |
+|---|---|---|---|---|
+| code | 8.71 | 9.09 | 9.31 | no (int8 near-tie) |
+| edit | 8.64 | 21.59 | **25.20** (+16.7%) | yes |
+| extract.json | 8.62 | 9.22 | 11.56 | no: 109 -> 192 tokens |
+| qa | 8.56 | 9.15 | 9.49 (+3.7%) | yes |
+| quote | 8.55 | 11.87 | 12.55 (+5.7%) | yes |
+| reason.think | 8.72 | 12.98 | 13.42 (+3.4%) | yes |
+| summary | 8.55 | 8.44 | 8.68 (+2.8%) | yes |
+| table | 8.59 | **7.99** | 8.90 (+11.4%) | yes |
+| **all** | **8.64** | **10.71** | **11.58** | |
+
+On the six prompts whose answer is the same ids in both builds every one is
+faster, +2.8% to +16.7%, and the two that were below `-k 0` with the
+snapshot path (`summary` -1.3%, `table` -7.0%: every partial reject re-fed
+its verified tokens) are above it now. The `all` row is +8.1%, close to the
+simulator's +7.5%. `-k 1` (probes only), same ids in all eight: 9.59 ->
+9.94, +3.6%. The copy ceiling does not move (`pinfer bench` lookup 42.4
+against 42.4, 119 of 119 accepted: with no reject there is nothing to
+rewind). Control: MiniCPM5-1B, which never took the snapshot path, 28.18
+against 28.29 in the 98f2279 window, -0.4%, inside its spread. fp32
+exactness on the rewind build: the six comparisons above, identical.
+
+The same change makes the server's and the chat loop's prefix reuse
+(`pn_ctx_rewind` in `core/serve.c` and `core/cli.c`) a position move on a
+Spark file when the shared prefix is within a chunk of where the context
+has been; further back they fall to the snapshot or the reset as before.
+Not measured separately.

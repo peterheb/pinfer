@@ -229,7 +229,7 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
 }
 
 void pn_ctx_reset(pn_ctx *c) {
-    c->pos = 0;
+    c->pos = c->hi = 0;
     /* a conv layer's carry is the only state that outlives a position, so it
      * is the only thing a reset has to clear; the ring slots are overwritten
      * before they are read */
@@ -244,18 +244,39 @@ void pn_ctx_reset(pn_ctx *c) {
     }
 }
 
-/* Every layer full attention? Then `pos` is the whole of the context's state:
- * slot p of a full-size ring belongs to token p until the context is reset,
- * and there is no conv carry, no delta state and no window ring to unwind.
- * Anything else has to go through a snapshot. */
-static int full_attention_only(const pn_model *m) {
-    for (uint32_t l = 0; l < m->n_layers; l++)
-        if (m->geom[l].kind != PN_LAYER_ATTN || m->geom[l].window) return 0;
-    return 1;
+/* Is `pos` the whole of what going back to `pos` has to restore?
+ *
+ * Every layer full attention: yes, always. Slot p of a full-size ring belongs
+ * to token p until the context is reset, and there is no conv carry and no
+ * delta state.
+ *
+ * Some layers windowed: yes, while the context has been no further than
+ * c->chunk positions past `pos`. A ring holds window + chunk slots, so the
+ * writes up to c->hi have clobbered the slots of positions below
+ * hi - window - chunk, and the first token fed at `pos` attends back to
+ * pos - window + 1. It is measured from c->hi and not from c->pos because a
+ * rewind does not give a clobbered slot back: two rewinds of 40 are a rewind
+ * of 80.
+ *
+ * A conv or a linear layer: no. Its state is overwritten in place and only a
+ * snapshot has the old one. */
+static int pos_is_state(const pn_ctx *c, uint32_t pos) {
+    int ring = 0;
+    for (uint32_t l = 0; l < c->m->n_layers; l++) {
+        if (c->m->geom[l].kind != PN_LAYER_ATTN) return 0;
+        if (c->m->geom[l].window) ring = 1;
+    }
+    return !ring || c->hi - pos <= c->chunk;
+}
+
+/* The one place pos moves forward, so the one place hi is kept. */
+static void advance(pn_ctx *c, uint32_t n) {
+    c->pos += n;
+    if (c->pos > c->hi) c->hi = c->pos;
 }
 
 int pn_ctx_rewind(pn_ctx *c, uint32_t pos) {
-    if (pos > c->pos || !full_attention_only(c->m)) return 0;
+    if (pos > c->pos || !pos_is_state(c, pos)) return 0;
     c->pos = pos;
     pn_act_drop(c);   /* the int8 copy describes an activation from the future */
     return 1;
@@ -288,11 +309,11 @@ void pn_ctx_free(pn_ctx *c) {
  *   window ring   [n_kv_heads][window + chunk][head_dim] fp16 k and v,
  *                 `full` only
  *
- * A light snapshot leaves the rings alone and is good for a rewind of at most
- * c->chunk positions, because a ring holds that many slots more than the
- * window (the comment in pn_ctx_new says why they are there): after D
- * positions the oldest slot still wanted is D - chunk - 1 slots from being
- * clobbered.
+ * A light snapshot leaves the rings alone and is good while the context has
+ * been at most c->chunk positions past it, because a ring holds that many
+ * slots more than the window (the comment in pn_ctx_new says why they are
+ * there): after D positions the oldest slot still wanted is D - chunk - 1
+ * slots from being clobbered.
  *
  * On this tree, and this is the whole reason for having two sizes:
  *
@@ -308,7 +329,7 @@ void pn_ctx_free(pn_ctx *c) {
  * would be affordable if it ever had to be. */
 struct pn_snap {
     const pn_model *m;
-    uint32_t pos;
+    uint32_t pos, hi;
     int      full;
     float    *state[PN_MAX_LAYERS];   /* conv carry */
     float    *lin[PN_MAX_LAYERS];     /* delta-rule state */
@@ -343,6 +364,7 @@ pn_snap *pn_snap_new(const pn_ctx *c, int full) {
 void pn_snap_take(pn_snap *s, const pn_ctx *c) {
     if (c->m != s->m) pn_die("snapshot taken from a different model");
     s->pos = c->pos;
+    s->hi = c->hi;
     for (uint32_t l = 0; l < c->m->n_layers; l++) {
         const pn_kv *kv = &c->kv[l];
         if (s->state[l]) memcpy(s->state[l], kv->state, s->n_state[l] * sizeof(float));
@@ -358,9 +380,9 @@ void pn_snap_restore(pn_ctx *c, const pn_snap *s) {
     if (c->m != s->m) pn_die("snapshot restored into a different model");
     if (c->pos < s->pos)
         pn_die("snapshot is from position %u, ahead of the context's %u", s->pos, c->pos);
-    if (!s->full && c->pos - s->pos > c->chunk)
+    if (!s->full && c->hi - s->pos > c->chunk)
         pn_die("light snapshot cannot rewind %u positions (at most %u); "
-               "take it with full = 1", c->pos - s->pos, c->chunk);
+               "take it with full = 1", c->hi - s->pos, c->chunk);
     for (uint32_t l = 0; l < c->m->n_layers; l++) {
         pn_kv *kv = &c->kv[l];
         if (s->state[l]) memcpy(kv->state, s->state[l], s->n_state[l] * sizeof(float));
@@ -371,6 +393,7 @@ void pn_snap_restore(pn_ctx *c, const pn_snap *s) {
         }
     }
     c->pos = s->pos;
+    if (s->full) c->hi = s->hi;       /* the rings are the snapshot's again */
     pn_act_drop(c);   /* the int8 copy describes an activation from the future */
 }
 
@@ -1162,7 +1185,7 @@ void pn_prefill(pn_ctx *c, const int32_t *tokens, uint32_t n) {
         forward_chunk(c, tokens + done, T, c->pos + done, done + T == n);
         done += T;
     }
-    c->pos += n;
+    advance(c, n);
 }
 
 /* The final norm of the last position a run of n tokens left in c->x, which
@@ -1198,7 +1221,7 @@ float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all) {
                    (size_t)m->vocab * sizeof(float));
         done += T;
     }
-    c->pos += n;
+    advance(c, n);
     memcpy(c->logits, all + (size_t)(n - 1) * m->vocab,
            (size_t)m->vocab * sizeof(float));
     return c->logits;
@@ -1256,5 +1279,5 @@ void pn_forward_logprobs(pn_ctx *c, const int32_t *tokens, const int32_t *target
         }
         done += T;
     }
-    c->pos += n;
+    advance(c, n);
 }

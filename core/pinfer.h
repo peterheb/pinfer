@@ -211,6 +211,9 @@ typedef struct pn_ctx {
     pn_model *m;
     uint32_t  max_ctx;
     uint32_t  pos;                 /* tokens consumed so far */
+    uint32_t  hi;                  /* the furthest pos has been since the window
+                                    * rings were last whole: what a rewind by
+                                    * position is measured from */
     uint32_t  chunk;               /* prompt columns a forward carries at once,
                                     * pn_k_chunk's answer for this file */
 
@@ -262,9 +265,12 @@ pn_ctx  *pn_ctx_new(pn_model *m, uint32_t max_ctx);
 void     pn_ctx_free(pn_ctx *c);
 void     pn_ctx_reset(pn_ctx *c);
 /* Rewind to an earlier position without a snapshot, the cheapest form of
- * reuse there is. Only sound when every layer is full attention, where `pos`
- * is the whole of the state; returns 0 for a model with a conv, a linear or a
- * window layer, which needs a pn_snap instead. */
+ * reuse there is. Sound when every layer is attention, where `pos` is the
+ * whole of the state: always if they all see the whole context, and within
+ * c->chunk positions of the furthest the context has been if some are
+ * windowed, because that is the slack a ring carries. Returns 0 otherwise -
+ * further back than that, or a model with a conv or a linear layer - and the
+ * caller needs a pn_snap instead. */
 int      pn_ctx_rewind(pn_ctx *c, uint32_t pos);
 
 /* ---------------------------------------------------------- snapshot -- */
@@ -277,8 +283,9 @@ int      pn_ctx_rewind(pn_ctx *c, uint32_t pos);
  *
  * A snapshot always holds pos, the carries and the delta states. A `full` one
  * also copies every window layer's ring and may be restored from any later
- * position; a light one may only be restored while c->pos - s->pos <= c->chunk,
- * because that is exactly the slack a ring carries (see pn_ctx_new). */
+ * position; a light one may only be restored while the context has been no
+ * further than c->chunk past s->pos, because that is exactly the slack a ring
+ * carries (see pn_ctx_new). */
 typedef struct pn_snap pn_snap;
 
 pn_snap *pn_snap_new(const pn_ctx *c, int full);
