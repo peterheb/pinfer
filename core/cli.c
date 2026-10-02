@@ -893,7 +893,8 @@ static int cmd_bench(int argc, char **argv) {
     const float *lg = pn_forward(c, toks, (uint32_t)n_pp, NULL);
     double pp = pn_time_ms() - t0;
 
-    c->shortlist = 1;
+    c->shortlist = 1;                /* greedy: no temperature to pass */
+    c->shortlist_temp = 0;
     t0 = pn_time_ms();
     for (int i = 0; i < n_tg; i++) {
         int32_t t = 0;
@@ -995,6 +996,8 @@ static int cmd_ppl(int argc, char **argv) {
      * that says what a recipe cost, and it reads the tail the sketch only
      * estimates. */
     c->shortlist = pn_head_forced();
+    c->shortlist_temp = 1.0f;        /* a log-probability reads the whole distribution */
+    c->shortlist_repeat = 1.0f; c->shortlist_presence = 0;
     double t0 = pn_time_ms();
     pn_forward_logprobs(c, toks, toks + 1, (uint32_t)(n - 1), lp);
     double ms = pn_time_ms() - t0;

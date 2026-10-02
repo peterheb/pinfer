@@ -34,6 +34,8 @@ static int is_eos(const pn_model *m, int32_t tok) {
 static float *gen_forward(pn_gen *g, const int32_t *toks, uint32_t n) {
     pn_ctx *c = g->ctx;
     c->shortlist = !g->keep && !g->exact && !g->jm;
+    c->shortlist_temp = pn_sampler_tail_temp(g->samp, &c->shortlist_repeat,
+                                             &c->shortlist_presence);
     float *logits = pn_forward(c, toks, n, NULL);
     c->shortlist = 0;
     return logits;

@@ -9267,3 +9267,165 @@ is four passes the compiler vectorises as written, with the two sums of
 squares held as sixteen partial sums (as one loop, gcc 12.2 vectorised none
 of it: 9 ns a weight against about 1). At 143 ms and 5.7 ms saved a token the
 sketch has paid for itself after 25 tokens.
+
+# 2026-10-02: the two-stage head's gates, a second guard, and the table
+
+Same board, tree `60a2d04` plus the edits below. Everything in this section
+was measured today, except where a line says 2026-10-01.
+
+## The seeded answers that differed, and why
+
+The agreement gate answers twenty prompts a file four ways: greedy and at the
+file's own sampling with one seed each, with the exact head and through the
+two stages. On 2026-10-01 (pi5c, before this section's edits), over 13 files:
+greedy was byte-identical 260 of 260; seeded was 20/20 on ten files, 18/20 on
+SmolLM2-135M and SmolLM2-360M, and **6/20 on Spark-X2.5-1.7B**.
+
+Traced on the desktop on SmolLM2-135M's prompt 15: the two runs draw the
+same 140 tokens and part at the 141st with the same top two logits and the
+same random number. What differs is the nucleus: top_p 0.95 kept 148 tokens
+from the exact distribution and 143 from the two-stage one. A nucleus cut is
+a cut on the *total*, and the gap guard bounds no total. The 12-logit gap
+makes any one left-out token weigh under e^-12 of the best one at
+temperature 1, but a hundred thousand of them at their estimates are a mass
+the sampler reads. Offline (the four-file states, temperature 1, chat
+tokens), with the gap guard alone, total variation between the exact and
+the two-stage distribution: mean 1.6e-4 to 3.8e-4, worst token 4e-3 to 6e-3.
+At temperature 0.7 it is 1e-6 to 4e-6, which is why the files sampling at
+0.7 or lower agreed and Spark (temperature 1, top_p 0.95, no top_k) did not.
+
+- **H5.** A second guard: send the token back when the rows left out, at
+  their estimates, weigh more than 1e-3 of the best token at the sampler's
+  temperature, after the sampler's own penalties on the best token. Only a
+  sampler whose draw reads the total asks for it (`pn_sampler_tail_temp`:
+  0 for greedy, and for a top-k with no nucleus cut). The weight comes from
+  the histogram that already sets the cutoff, so it costs nothing new.
+  Offline, at temperature 1, eps 1e-3: worst token's total variation 3.9e-4
+  to 7.4e-4 on four files, at the cost of the guard firing on 13-36% of chat
+  tokens; at temperature 0.7 it adds nothing (the gap guard's rate stands).
+- **Rejected on the way:** the same check against the best token before its
+  penalties (left SmolLM2-360M's prompt 19 different: a repetition penalty
+  of 1.05 lowers the best logit and so raises the tail's share); and a guard
+  scaled by the sketch's error measured per token (gap >= z * sd over the
+  shortlist): to bring the worst total variation under 1e-5 it fires on
+  34-99% of tokens.
+- **H6.** SmolLM2-135M and 360M still differed (2/20 and 1/20) with H5. Their
+  heads are 576 and 960 wide, the narrowest in the fleet, and a score is a sum
+  over the columns: sketch error sd 1.15-1.43 logits against 0.66-1.19 on the
+  1024-and-wider heads, the gap guard firing on 5-11% of chat tokens. A head
+  under 1024 wide gets no sketch (`PN_HEAD_MIN_COLS`). That gives up about 10%
+  of decode on SmolLM2-135M (70.5 -> 77.7 tok/s, one run each, 2026-10-01).
+
+With H5 and H6, seeded, pi5c, eleven files with a sketch: **20/20 on every
+file, 220 of 220**, Spark included. Greedy answers do not pass through H5,
+and H6 changes no file that has a sketch, so the 260/260 above stands. The
+share of heads the shortlist answered in those seeded runs:
+
+| file | sampling (file's own) | heads through the shortlist |
+|---|---|---|
+| LFM2.5-230M | T 0.1, top_k 50, repeat 1.05 | 3197 / 3217 (99.4%) |
+| LFM2.5-350M | same | 2686 / 2694 (99.7%) |
+| Granite 4.0-350m | engine default, T 0.7, top_p 0.95 | 2897 / 2897 |
+| Qwen3.5-0.8B | T 1, top_k 20, presence 2 | 3219 / 3223 (99.9%) |
+| K2-Horizon-0.9B | engine default | 3970 / 4020 (98.8%) |
+| MiniCPM5-1B | T 0.7, top_p 0.95 | 3355 / 3437 (97.6%) |
+| LFM2.5-1.2B | T 0.1, top_k 50 | 2972 / 2990 (99.4%) |
+| Llama-3.2-1B | engine default | 3314 / 3331 (99.5%) |
+| Granite 4.0-1b | engine default | 2980 / 2980 |
+| SmolLM2-1.7B | engine default | 3356 / 3427 (97.9%) |
+| Spark-X2.5-1.7B | T 1, top_p 0.95 | **2406 / 3240 (74.3%)** |
+
+Spark at its own sampling keeps about three quarters of the gain the greedy
+bench below shows.
+
+## Paired nll through the two stages (`PN_HEAD=sketch pinfer ppl`)
+
+`pinfer ppl` keeps the exact head; `PN_HEAD=sketch` sends every position
+through the two stages (with the H5 guard at temperature 1) so the
+distribution it hands on can be scored. 6144 positions a file (two wikitext-2
+test slices and the design brief, -c 2048), pi5c, against the exact head in
+the same binary:
+
+| file | diff (nats) | t | positions that moved > 0.01 | their exact nll | their diff |
+|---|---|---|---|---|---|
+| LFM2.5-230M | -0.00002 | -21.9 | 0 | | |
+| LFM2.5-350M | **+0.0079** | **4.71** | 90 (1.5%) | 19.35 | +0.544 |
+| Granite 4.0-350m | +0.0006 | 1.60 | 4 | 16.86 | +1.050 |
+| Qwen3.5-0.8B | +0.0003 | 0.96 | 1 | 19.98 | +1.967 |
+| K2-Horizon-0.9B | -0.00004 | -31.6 | 0 | | |
+| MiniCPM5-1B | +0.00000 | 0.98 | 1 | 16.73 | +0.296 |
+| LFM2.5-1.2B | +0.0005 | 1.21 | 4 | 17.21 | +0.809 |
+| Llama-3.2-1B | -0.00004 | -28.4 | 0 | | |
+| Granite 4.0-1b | -0.0001 | -1.55 | 2 | 18.23 | -0.323 |
+| SmolLM2-1.7B | -0.0001 | -1.13 | 4 | 20.75 | -0.099 |
+| Spark-X2.5-1.7B | +0.00000 | 0.53 | 1 | 19.05 | -0.238 |
+
+Seven files are inside |t| < 2. The other four fail it two ways, and neither
+is something a sampler sees:
+
+- **LFM2.5-350M, +0.8% perplexity.** All of it is 90 positions whose target
+  the model gave about e^-19 (exact nll 19.35): tokens left out of the
+  shortlist and scored at their estimate, half a nat low on average (a target
+  that was left out is one the sketch under-scored, so the estimate is biased
+  against exactly the tokens a perplexity run asks about). Over the other
+  6054 positions the difference is -5e-5 nats. This file's perplexity on raw
+  text is 279 (wikitext slices 379-955 on 2026-10-01), far above every other
+  file's 15-30, which is why it asks about the tail this often. At its own
+  sampling (temperature 0.1) such a token is drawn with probability about
+  e^-190.
+- **LFM2.5-230M, K2-Horizon-0.9B, Llama-3.2-1B: t -22 to -32, on a
+  difference of -2e-5 to -4e-5 nats** (-0.002% to -0.004% perplexity). No
+  position moves by 0.01; every position moves by the same tiny amount. A
+  desktop control separates the candidates: the exact T=1 decode kernel on
+  every row through the same path, against the batched head, is t -1.15
+  (Llama-3.2-1B) and 1.08 (LFM2.5-230M), so kernel rounding is not it; the
+  two-stage head against that control is t -19 and -13. It is the
+  normaliser: the rows left out are the ones the sketch scored low, so as a
+  set their estimates are low and the tail's weight a little short, and
+  every log-probability comes out a hair higher.
+
+So the claim is the narrow one: **the token drawn is the one the exact head
+would have given** (greedy 260/260, seeded 220/220 byte-identical answers,
+and the total variation held under 1e-3 at the files' temperatures), **and
+`ppl`, `logits`, logprobs, `full_logits` and JSON mode keep the exact head**,
+because what they report is the tail.
+
+## The table: decode, exact head against two stages (pi5c, about 03:00-03:40)
+
+House protocol: page cache warm, one discarded run, five `pinfer bench
+--no-warm --draft 0`, medians, spread = (max - min) / median. Same binary,
+`PN_HEAD=exact` as the control, each pair back to back, exact first.
+Temperature 62.6-72.5 C, `get_throttled` 0x0 at both ends of every window.
+The bench decodes greedily, so this is the shortlist on every token (320 of
+320 through it on every file with a sketch).
+
+| file | head share | exact tok/s | two-stage tok/s | change | spreads | sketch build |
+|---|---|---|---|---|---|---|
+| SmolLM2-135M (no sketch, 576 wide) | 21.1% | 72.84 | 72.79 | -0.1% | 3.5 / 3.5% | |
+| SmolLM2-360M (no sketch, 960 wide) | 13.0% | 28.66 | 28.63 | -0.1% | 3.0 / 2.0% | |
+| LFM2.5-230M | 43.8% | 74.64 | **95.77** | **+28.3%** | 3.0 / 4.1% | 34 ms |
+| LFM2.5-350M | 30.6% | 51.79 | **60.89** | **+17.6%** | 2.2 / 2.7% | 34 ms |
+| Granite 4.0-350m | 29.1% | 40.41 | **45.70** | **+13.1%** | 4.2 / 1.8% | 54 ms |
+| Qwen3.5-0.8B | 33.6% | 17.72 | **20.22** | **+14.1%** | 1.0 / 0.9% | 134 ms |
+| K2-Horizon-0.9B | 13.3% | 19.26 | 20.34 | +5.6% | 1.8 / 0.6% | 48 ms |
+| MiniCPM5-1B | 28.9% | 21.25 | **24.07** | **+13.3%** | 1.5 / 1.1% | 98 ms |
+| LFM2.5-1.2B | 19.6% | 16.70 | 18.74 | +12.2% | 1.7 / 1.2% | 63 ms |
+| Llama-3.2-1B | 25.8% | 14.33 | **16.03** | **+11.9%** | 1.8 / 1.6% | 124 ms |
+| Granite 4.0-1b | 15.8% | 10.75 | 11.63 | +8.2% | 1.7 / 0.8% | 98 ms |
+| SmolLM2-1.7B | 7.4% | 9.65 | 9.91 | +2.7% | 0.8 / 0.9% | 47 ms |
+| Spark-X2.5-1.7B | 15.7% | 8.87 | 9.54 | +7.6% | 0.4 / 0.2% | 127 ms |
+
+Every change on a file with a sketch is larger than both its spreads; the
+two files without one move 0.1%, inside theirs. Prefill is unchanged on every
+file (largest median difference 1.7 of 132 tok/s, K2-Horizon). Against what
+the bytes predicted (head share times 1 - 0.415 on the 2026-10-01 table, for
+the q6_k heads), they collect 55-65% of it: Qwen3.5-0.8B was +24.5% on bytes
+and got +14.1%. The sketch pass runs at 87% of the plain stream and the
+scattered exact rows at about a third of it. The exact-head numbers here sit
+1-4% under the README's 2026-09-24 table (Qwen3.5-0.8B 17.72 against 18.0,
+Llama-3.2-1B 14.33 against 14.9); not looked into, and every change above is
+one binary against itself.
+
+**Kept.** The only new setting is `PN_HEAD=exact|sketch`, an environment
+variable for measuring, as `PN_NO_I8` is; the engine sets the shortlist
+(vocab/16), both guards and the minimum width itself, from this log.

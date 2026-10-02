@@ -17,9 +17,11 @@
  * rest keep the sketch's estimate, which is off by about a logit (sd 0.7-1.4
  * over seven files) and is at least PN_HEAD_GAP below the best exact logit,
  * because when it is not the shortlist is not trusted and the token gets the
- * whole head after all. Nothing is ever excluded; a token the sketch
- * mis-scored can still be drawn, with the probability its estimate gives it,
- * which is under e^-12 of the best token's.
+ * whole head after all; so it does when a sampler that weighs the whole
+ * distribution would find more than a thousandth of the best token's weight
+ * in those estimates. Nothing is ever excluded; a token the sketch mis-scored
+ * can still be drawn, with the probability its estimate gives it, which is
+ * under e^-12 of the best token's.
  *
  * The sketch is built from the file's own rows when a context first asks for
  * it. Nothing in the .pnf changes, and nothing is written to disk.
@@ -63,6 +65,18 @@
  * 32 brought MiniCPM5-1B's top-20 from inside 23695 rows to inside 866. */
 #define PN_HEAD_SAMPLE 16
 
+/* And it goes back when the rows left out, at their estimates, would hold
+ * more than this share of the best token's weight at the temperature the
+ * caller samples at. A nucleus cut reads the distribution's total, so a
+ * sampler with one is only handed estimates it could not notice: at
+ * temperature 1 the gap alone left the two distributions 2e-4 to 4e-4 apart
+ * on chat tokens (total variation, worst token 7e-3), and 14 of 20 seeded
+ * answers of Spark-X2.5-1.7B came out different from the exact head's. A
+ * caller whose draw does not depend on the total (greedy, or a top-k with no
+ * nucleus cut) passes no temperature and is not asked (CLIMB.md, 2026-10-02). */
+#define PN_HEAD_TAIL 1e-3f
+
+#define PN_HEAD_MIN_COLS 1024
 #define PN_HEAD_BINS   1024
 #define PN_HEAD_STRIDE 15      /* odd, so the sample is not every 16th id */
 
@@ -192,11 +206,16 @@ static struct pn_head *head_build(pn_ctx *c) {
     const pn_tensor *w = &m->lm_head;
     struct pn_head *h = pn_alloc(sizeof *h);
     uint32_t cols = w->cols, rows = w->rows;
-    /* A head that is not quantised, or not on the int8 path, or too narrow
-     * for a row of codes, has no sketch, and neither has a vocabulary so
-     * small that a sixteenth of it is no shortlist. */
+    /* A head that is not quantised or not on the int8 path has no sketch,
+     * and neither has a vocabulary so small that a sixteenth of it is no
+     * shortlist. Nor has one under 1024 wide: a score is a sum over the
+     * columns and its error does not average out over as few as 576. The two
+     * such heads in the fleet (SmolLM2-135M and 360M) score with an error sd
+     * of 1.15-1.43 logits where the wider ones have 0.66-1.19, sent 5-11% of
+     * chat tokens back, and gave 4 of 40 seeded answers that were not the
+     * exact head's, for 10% of decode. */
     if (head_env() == 1 || getenv("PN_NO_I8") || w->type == PN_F32
-        || cols % PN_SK_GROUP || cols < 4 * PN_SK_WIDE || rows < 4096)
+        || cols % PN_SK_GROUP || cols < PN_HEAD_MIN_COLS || rows < 4096)
         return h;
 
     double t0 = pn_time_ms();
@@ -337,6 +356,24 @@ static int two_stage(pn_ctx *c, const float *x, float *out) {
     for (uint32_t i = 1; i < n; i++)
         if (out[h->list[i]] > best) best = out[h->list[i]];
     if (best - cut < PN_HEAD_GAP) { h->n_back++; return 0; }
+
+    /* The weight of what was left out, from the histogram that is already
+     * here: every bin under the cutoff, at its centre, times the stride. */
+    float T = c->shortlist_temp;
+    if (T > 0) {
+        /* against the best token as the sampler will weigh it: after its
+         * penalties, if it has been generated before (the repetition penalty
+         * moves a logit toward zero, the presence penalty down) */
+        float rep = c->shortlist_repeat > 0 ? c->shortlist_repeat : 1.0f;
+        best = (best > 0 ? best / rep : best * rep) - c->shortlist_presence;
+        float tail = 0;
+        for (int k = b - 1; k >= 0; k--) {
+            float d = (lo + ((float)k + 0.5f) / inv - best) / T;
+            if (d < -40.0f) break;          /* e^-40 of a bin: nothing below counts */
+            tail += (float)hist[k] * expf(d);
+        }
+        if (tail * (float)PN_HEAD_STRIDE > PN_HEAD_TAIL) { h->n_back++; return 0; }
+    }
     h->n_two++;
     return 1;
 }

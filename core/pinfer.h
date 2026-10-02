@@ -250,6 +250,12 @@ typedef struct pn_ctx {
      * sets it; the generation loop does, around its own forwards, when
      * nobody asked it for log-probabilities or a JSON mask. */
     int shortlist;
+    /* ...and the temperature it samples at when its draw depends on the
+     * distribution's total (a nucleus cut, or no cut at all): the head then
+     * also checks how much weight its estimates carry. 0 when it does not
+     * (greedy, or a top-k with no nucleus cut). Its penalties come along,
+     * because they lower the best token and nothing in the tail. */
+    float shortlist_temp, shortlist_repeat, shortlist_presence;
     struct pn_head *head;          /* the sketch, built on first use */
 
     /* adapters (core/adapters.c) */
@@ -457,6 +463,12 @@ typedef struct pn_sampler pn_sampler;
 
 pn_sampler *pn_sampler_new(const pn_sampler_cfg *cfg, uint32_t vocab);
 void        pn_sampler_free(pn_sampler *s);
+/* The temperature at which this sampler's draw depends on the weight of the
+ * vocabulary's tail, or 0 when it does not: greedy picks the largest logit,
+ * and a top-k with no nucleus cut draws among k logits whose shares of each
+ * other no total changes. `repeat` and `presence` get the two penalties, which
+ * is how far the sampler may lower a logit before it weighs it. */
+float pn_sampler_tail_temp(const pn_sampler *s, float *repeat, float *presence);
 int32_t     pn_sample(pn_sampler *s, float *logits);
 void        pn_sampler_accept(pn_sampler *s, int32_t tok);
 /* Undo up to PN_CHUNK accepts: both the repetition ring and the presence
