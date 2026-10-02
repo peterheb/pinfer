@@ -2899,3 +2899,549 @@ main's, `pn_panel_gemm` always inlined, and none of it in an A53 build.
 The Llama-3.2-1B, MiniCPM5-2B, LFM2.5-1.2B and Spark numbers in `469490d`'s
 comment were taken with its 2048 line; every one of those files is over
 4096, and E/H re-measured them at -4.5 to -10.4%.
+
+# 2026-10-01 — the A72's decode gap to its memory ceiling (Pi 400 `pi4`, Pi 4B `pi4b`)
+
+Boards: **`pi4`**, Pi 400, 4 x Cortex-A72 at 1.8 GHz, 4 GB, Debian 13,
+kernel 6.18.50, 4 KB pages, no THP in the kernel, **gcc 14.2**; **`pi4b`**,
+Pi 4B, the same core, Debian 12, kernel 6.12.109, **gcc 12.2**. Both
+`performance`, `-march=armv8-a -mtune=native`, built on the board in
+`~/hill-a72` from main `0596bde`. Two decode readers of four (C2), a 4 ms
+spin (C1), `perf_event_paranoid` 2.
+
+The question: the 2026-09-24 re-bench puts decode tok/s x bytes per token at
+3.2-3.4 GB/s on the q4_k/q6_k files against a `membw` of 4.1-4.2, where the
+Pi 5 runs at 93-98% of its own. How much of that is the gemv, how much is
+everything else in a token (F), and what moves either.
+
+## Hypotheses, written before measuring
+
+Stated after reading the 512 / 64 baseline's raw runs (table below) and
+before any instrument or variant ran.
+
+| | |
+|---|---|
+| G0 | **The split.** A timing build (the T = 1 matmuls wrapped in a clock, each reader's busy time and PMU counts beside it; not committed) says per file how a decode token divides into matmul wall time and the rest. Predict the matmuls are 88-95% of a token on the llama-arch files and ~75% on Qwen3.5-0.8B (its delta state is 37.8 MB a token), and that the gemv itself runs at 3.5-3.8 GB/s, so the kernel's share of the gap is about half of it |
+| G1 | **Three readers** on the q4_k/q6_k files. Asked before: a4 (Pi 400, before C1's spin) read Llama-3.2-1B -1.1% and MiniCPM5-2B -2.7% at three against -4.7% and -6.5% at two, and Qwen3.5-0.8B +1.5%; the Pi 4B's R row read LFM2.5-1.2B -1.6% at three against -5.3% at two. The only thing that changed since is the spin (a third reader no longer parks). Predict three is **level to +3% slower than two** on every file again: three streams give up 5% of `membw` (4.24 -> 4.01) and the dot's headroom at two is not what bounds it (H12, H13) |
+| G2 | **The two bands are a property of the process, not of the moment**: a run is fast or slow from its first decode token to its last, because what differs is where the kernel put the run's own pages (the int8 activation, its scales and sums, `out`, the readers' stacks) relative to each other in the A72's two-way, physically indexed L1D. A weight line passing through a set shares it with one activation line and that fits; where two of the run's own hot lines already share the set, the third evicts one and it comes back from L2 once a row. Predict the timing build shows (a) per-token times in one band for a whole process, (b) the readers on the same cores in both bands, (c) `L1D_CACHE_REFILL_RD` per 64 B of weights higher in the slow band by an amount that prices the 5-8% (a refill from L2 is ~15 cycles; 7% of ~55 cycles per 64 B is one extra refill per four lines), instructions equal. If (a) fails, the modes are scheduling or DRAM and G2 is wrong |
+| G3 | **If G2 holds, placement fixes it**: the per-matmul activation buffers and `out` laid out so that no two of them can share an L1 set whatever the frames (one allocation, the streams at distinct offsets within a page, as S1's pad did for the prefill columns), in `core/`. Predict the slow band disappears: the median moves 0-2% and the worst run of five 5-8%. Needs a Pi 5 check (its L1D is four-way, so by argument neutral) |
+| G4 | **The readers' split.** Rows are handed out as two contiguous halves; if one reader's half takes longer the other spins. The timing build's sum of abs(busy0 - busy1) over a token's matmuls is the prize for claiming rows dynamically. Predict it is **under 2% of matmul time** (both halves are the same bytes on the same bus), so no dynamic claim is built |
+| G5 | **Software prefetch across the page boundary, at two readers.** H4 (2026-09-18) tried PRFM 128-1024 B ahead in the q4_1 decode dot at four readers on gcc 12 and read nothing. Two things are different now: the readers are two, each asked for 2 GB/s by a q4_k/q6_k dot that supplies 2.2-2.4 (a0), and a super-block's dot is ~150-200 instructions against a 128-entry reorder window, so the window never holds the next line's load. The hardware prefetcher stops at every 4 KB page (frames are not contiguous) and has to see misses in the new page before it runs again; `membw`'s ten-instruction loop has six lines of loads in its window and hides that, the dot cannot. Predict `tests/pmu` on real q4_k matrices at one and two readers shows more cycles per 256 weights from DRAM than the L1-resident 110, and that one PRFM per super-block 4-8 lines ahead takes **3-6%** off q4_k/q6_k gemv time at two readers. If `tests/pmu` shows no gain at any distance, H4's verdict stands at two readers as well |
+| G6 | **The dot's mix against the one slot** (a0: SMULL/SMLAL, SADALP, shifts, FMLA, FMUL, SCVTF share one op a cycle). The q4_k super-block spends ~77 of its ~110 cycles on that slot by count: 32 multiplies, 8 SADALP, 4 USHR, 6 UXTL, 6 converts at two cycles, 10 FP multiplies. a8 (epilogue first, magic-number converts, a split accumulator) read nothing in `dotbench`, and H12/H13 (fewer ops) were slower in the engine at two readers. Only asked again if G0 and G5's counters say the gemv is compute-bound at two readers; then priced with `tests/isabench` first |
+
+## The two bands are the bus's arbitration between two cores (20:13-20:25, `pi4` and `pi4b`)
+
+The timing build: `core/forward.c` with each T = 1 matmul's wall time, each
+reader's time inside `mm_worker`, and a `tests/pmu.h` counter group per
+reader thread around it (user space only); `PN_PROF_PIN=a,b` pins reader 0
+and reader 1 to those CPUs. Not committed; it lives in `~/hill-a72-prof` on
+both boards. MiniCPM5-1B (q4_k, 570.1 MB a token), `PN_BENCH_PP=64`, 16
+decode tokens, eight unpinned processes on `pi4`, events per 64 B of each
+reader's half:
+
+| process | decode ms | matmul GB/s | reader 0: busy ms, cycles | reader 1: busy ms, cycles | idle (wall - busy), both readers |
+|---|---|---|---|---|---|
+| 1 | 2658.6 | 3.48 | 2658.1, 62.73 | 2333.9, 54.45 | 350.1 |
+| 2 | 2660.9 | 3.47 | 2660.1, 62.71 | 2339.7, 54.61 | 363.3 |
+| 3 | 2660.5 | 3.48 | 2356.7, 54.98 | 2656.5, 62.64 | 330.1 |
+| 4 | 2697.6 | 3.44 | 2336.1, 54.52 | 2657.8, 62.70 | 421.1 |
+| 5 | 2489.4 | 3.73 | 2466.7, 57.80 | 2465.5, 57.80 | 58.7 |
+| 6 | 2490.9 | 3.72 | 2449.7, 57.39 | 2478.6, 57.61 | 70.8 |
+| 7 | 2646.8 | 3.49 | 2641.6, 62.30 | 2384.9, 55.69 | 300.3 |
+| 8 | 2464.0 | 3.76 | 2442.9, 57.24 | 2453.8, 57.36 | 48.5 |
+
+Every other count is the same in every process and for both readers:
+52.333 instructions, 11.955 L1D reads, 0.09-0.19 `L1D_CACHE_REFILL_RD`,
+1.003-1.004 `L2D_CACHE_REFILL_RD`, 4.03 `BUS_ACCESS_RD`, 0.000-0.001
+`L1D_TLB_REFILL_RD` per 64 B. A band holds for the whole process, token
+after token (165.5-166.1 ms over 16 tokens in one process).
+
+**G2 is refuted**: (a) holds and (c) does not. The slow band has the same
+L1 refills as the fast one. What differs is that one reader takes 54.5
+cycles per line and the other 62.7, for the same instructions and the same
+misses, and the matmul waits for the slower one: the split is static, so
+the faster reader spins at the barrier for 11-14% of every matmul.
+
+Which reader is the slow one is a function of the two CPUs and nothing
+else. Each pair pinned, three tokens of each, reader busy ms per token
+(`pi4`, two passes, every token within 1.5 ms of these):
+
+| readers on | busy ms | token ms |
+|---|---|---|
+| cpu0, cpu2 (either order) | 150 / 150 (once 145 / 145 for two tokens) | 154-156 (149) |
+| cpu1, cpu3 (either order) | 150 / 150 | 153-157 |
+| cpu0, cpu1 | cpu0 **162**, cpu1 **144** | 165 |
+| cpu1, cpu2 | cpu1 **162**, cpu2 **143** | 166 |
+| cpu2, cpu3 | cpu2 **161**, cpu3 **145** | 165 |
+| cpu3, cpu0 | cpu3 **162**, cpu0 **144** | 165-166 |
+
+and on `pi4b` (kernel 6.12, gcc 12.2): opposite pairs 146 / 146 and a
+150 ms token, every adjacent pair 156 for cpu n against 141 for cpu n+1 and
+a 159-160 ms token. So of two streaming cores that are neighbours in the
+order 0-1-2-3-0, the later one is served first: the cluster's arbitration
+for the shared L2 and the bus behind it is a rotating priority, not a fair
+one, and two readers land on a neighbouring pair in four placements of six.
+That is the slow band, on both boards and both kernels, and it is why
+`taskset` to a pair in the Pi 4B section found one mode: a pair is either
+fair or not. The two rates add up to nearly the same throughput in both
+cases (1/144 + 1/162 against 2/150 ms: 1.3% apart); the unfair pair loses
+only because the halves are equal and the readers are not.
+
+**G4 is refuted in the other direction**: the readers' busy times differ by
+11-14% of the matmul in two placements of three, and that idle time is the
+whole of the band.
+
+## More hypotheses, written before the edit
+
+| | |
+|---|---|
+| G7 | **Claim the rows at decode instead of halving them** (`core/forward.c`, `mm_worker` at T = 1; the kernel is not the place, it is handed a row range). Each reader still owns a contiguous run of rows and walks it ascending, but takes it a chunk at a time from an atomic cursor, and when its own run is finished it takes chunks from the other readers' cursors. A fair pair then behaves as today plus one atomic add per chunk; an unfair pair ends each matmul together. Predict, MiniCPM5-1B at pp 64: neighbouring cores **165-166 -> 153-156 ms a token (-6 to -7%)**, opposite cores level within 1%, the timing build's idle 300-420 ms per 16 tokens -> under 60; five unpinned runs of a file in one band; output bit-identical (a row's dot does not depend on who computes it). Prefill keeps its static split: it is compute-bound on four cores, and `PN_KSLICE` walks a slice over all of a thread's panels. The neon-dp log's c8 (rows interleaved between threads in 4-64 row chunks, -2 to -15% on the A76) is the reason each reader keeps its own ascending run and only the leftover is shared; a Pi 5 and an A53 check are needed, since this is core |
+| G8 | **Or put the two readers on opposite cores.** Pinned to cpu0 and cpu2 the pair is fair on both boards (150 / 150). That is `sched_setaffinity` in a pool that is otherwise portable, a policy about CPU numbers the engine does not own, and wrong the moment something else runs on one of the two. Measured as the bound on what G7 leaves, not built unless G7 ends more than 2% behind it |
+| G1b | **Three readers again, after G7**: an unfair arbiter is a reason three could have lost for the wrong reason (one of three finishing late). Re-ask G1 on the G7 build, two against three |
+
+## One more, written before the kernel edit (21:10)
+
+| | |
+|---|---|
+| G6a | **H12 again, with a referee that can see it.** H12 (the decode dots' int16 products folded with ADDP.8h and one SADDLP per four, instead of one SADALP each and ADDP.4s) and H13 were judged by four to six unpinned engine runs an arm at two readers, and a run is in one of two bands 5-8% apart by which cores its readers landed on (above): those verdicts measured the placement. a1's `dotbench` read the same fold at -4 to -5% of the q4_k and q6_k decode dots L1-resident on gcc 14. Since then `tests/pmu` counts cycles per line per reader and the timing build pins the pair. The counts so far (`tests/pmu`, MiniCPM5-1B's real matrices, cycles per 64 B): q4_k 51.3 from L2, 53.8 one reader from DRAM, 57.8-59.5 at two; q6_k 45.9, 45.8, 55.5-57.2. Two readers sharing a 4.1-4.2 GB/s bus get 54.3-56.2 cycles a line each, so **q6_k is on the bus at two readers and q4_k is 3-6% over it for want of compute**. Predict the fold takes q4_k's dot from ~51 to ~48 cycles a line from L2 (six one-slot ops of ~77 a super-block) and **1-2% off q4_k gemv cycles at two readers**; q6_k's dot 4-5% from L2 and nothing at two readers (already on the bus). Bit-exact (integer sums, the lanes within pn_fold4_s16's +-8191: 7620 for a nibble block, 8128 for a q6_k run). Kept only if the pinned pair's token time moves by more than its 0.5% spread on a q4_k file on both compilers; the A53 (three readers, its dots the limit there) is the board this should matter on most and needs its own check |
+
+## The baseline, main `0596bde` (19:31-20:12, both boards)
+
+`win.sh` under `nohup`, one window a file: governor checked, page cache
+dropped, the file read once, `tests/resident` 100% at both ends,
+`get_throttled` 0x0 at both ends of every window on both boards, the ARM
+clock sampled every 0.5 s (1800.4-1800.5 MHz at every sample), one
+discarded run, five `pinfer bench --no-warm --draft 0` (512 / 64). Pi 400
+44 -> 65 C, Pi 4B 41 -> 61 C. `tests/membw` over `minicpm5-1b.pnf`, 1-4
+readers: Pi 400 4.16 / 4.24 / 4.01 / 4.00 GB/s before the windows (45 C)
+and 3.65 / 3.81 / 3.53 / 3.60 after them (64 C, the page cache full of
+nine models; 4.00 / 3.97-4.06 / 3.85 / 3.84 at 64-66 C two hours later, so
+that low reading is not the temperature alone); Pi 4B 4.18 / 4.11 / 3.99 /
+3.91 and 4.16 / 4.24 / 3.99 / 3.92. The floor below is bytes over
+4.24 GB/s, the best either board read at two readers.
+
+| Pi 400, gcc 14.2 | MB/token | prefill tok/s | decode ms/token, median (min-max of five) | tok/s | tok/s x MB = GB/s | floor ms | floor / median |
+|---|---|---|---|---|---|---|---|
+| llama-3.2-1b (q4_k, q6_k) | 836.6 | 24.6 | 224.3 (221.9-238.2) | 4.46 | 3.73 | 197.3 | 88.0% |
+| qwen3.5-0.8b (q6_k) | 620.4 | 37.2 | 188.2 (185.1-191.7) | 5.31 | 3.30 | 146.3 | 77.8% |
+| minicpm5-1b (q4_k, q6_k) | 570.1 | 32.5 | 162.6 (154.8-166.7) | 6.15 | 3.51 | 134.5 | 82.7% |
+| minicpm5-2b (q4_k, q6_k) | 1405.8 | 11.6 | 403.5 (392.3-404.0) | 2.48 | 3.48 | 331.6 | 82.2% |
+| k2-horizon-0.9b (q4_k, q6_k) | 608.0 | 24.8 | 176.5 (173.6-183.2) | 5.67 | 3.45 | 143.4 | 81.3% |
+| granite-4.0-350m (q6_k) | 289.2 | 72.0 | 88.1 (81.5-90.8) | 11.35 | 3.28 | 68.2 | 77.4% |
+| lfm2.5-1.2b (q4_0) | 723.4 | 27.9 | 198.3 (194.0-199.7) | 5.04 | 3.65 | 170.6 | 86.0% |
+| lfm2.5-350m (q4_0, q8_0 head) | 231.9 | 93.7 | 66.9 (62.9-67.2) | 14.95 | 3.47 | 54.7 | 81.8% |
+| spark-x2.5-1.7b (q6_k) | 1402.6 | 14.8 | 399.2 (371.0-400.3) | 2.50 | 3.51 | 330.8 | 82.9% |
+
+| Pi 4B, gcc 12.2 | MB/token | prefill tok/s | decode ms/token, median (min-max of five) | tok/s | GB/s | floor ms | floor / median |
+|---|---|---|---|---|---|---|---|
+| llama-3.2-1b | 836.6 | 26.0 | 227.5 (226.0-227.8) | 4.40 | 3.68 | 197.3 | 86.7% |
+| qwen3.5-0.8b | 620.4 | 41.2 | 181.6 (173.5-183.0) | 5.51 | 3.42 | 146.3 | 80.6% |
+| minicpm5-1b | 570.1 | 33.3 | 160.1 (151.9-160.8) | 6.24 | 3.56 | 134.5 | 84.0% |
+| minicpm5-2b | 1405.8 | 12.2 | 385.6 (369.9-389.3) | 2.59 | 3.65 | 331.6 | 86.0% |
+| granite-4.0-350m | 289.2 | 78.9 | 84.0 (78.6-84.1) | 11.90 | 3.44 | 68.2 | 81.2% |
+| lfm2.5-1.2b | 723.4 | 28.0 | 188.8 (186.8-193.8) | 5.30 | 3.83 | 170.6 | 90.4% |
+| lfm2.5-350m | 231.9 | 95.0 | 62.1 (61.2-62.4) | 16.11 | 3.74 | 54.7 | 88.1% |
+| spark-x2.5-1.7b | 1402.6 | 16.6 | 378.1 (374.4-380.5) | 2.64 | 3.71 | 330.8 | 87.5% |
+
+Every file has one or two runs of five 5-9% away from the others, in either
+direction, which is what the next section explains.
+
+## G0: where a decode token goes (22:56-23:27, both boards)
+
+The timing build with its counters off (`PN_PROF_SET=none`: two clock reads
+a reader a matmul and nothing else), 512 / 64, the 63 whole tokens after
+the first, the readers pinned to an opposite pair (cpu0, cpu2) and to a
+neighbouring one (cpu0, cpu1), the split static as on main. "Matmuls" is
+the wall time of the T = 1 `pn_matmul` dispatches, the lm_head included;
+"rest" is the token less that: attention over 512-576 cached positions, the
+norms, the activation quantiser, the sampler, Qwen3.5's delta state.
+
+| Pi 400, ms per token | floor (MB / 4.24) | matmuls, opposite pair | their GB/s | matmuls, neighbours | their GB/s | rest | rest, share of the token |
+|---|---|---|---|---|---|---|---|
+| llama-3.2-1b | 197.3 | 213.9 | 3.91 | 228.6 | 3.66 | 8.2 | 3.7% |
+| qwen3.5-0.8b | 146.3 | 164.3 | 3.75 | 175.7 | 3.51 | 14.9 | 8.3% |
+| minicpm5-1b | 134.5 | 145.1 | 3.93 | 155.7 | 3.66 | 9.9 | 6.4% |
+| minicpm5-2b | 331.6 | 357.3 | 3.93 | 378.7 | 3.71 | 17.9 | 4.8% |
+| k2-horizon-0.9b | 143.4 | 153.3 | 3.96 | 165.5 | 3.67 | 13.5 | 8.1% |
+| granite-4.0-350m | 68.2 | 73.8 | 3.92 | 79.6 | 3.63 | 7.6 | 9.3% |
+| lfm2.5-1.2b | 170.6 | 186.3 | 3.88 | 195.1 | 3.71 | 4.3 | 2.3% |
+| lfm2.5-350m | 54.7 | 58.3 | 3.98 | 63.1 | 3.67 | 3.2 | 5.3% |
+| spark-x2.5-1.7b | 330.8 | 349.0 | 4.01 | 383.1 | 3.66 | 14.0 | 3.8% |
+
+On the Pi 4B the same columns read 3.73-3.98 GB/s on the opposite pair
+(matmuls 215.3, 165.3, 145.3, 366.9, 73.2, 189.6, 59.8, 352.3 ms in the
+file order above without K2) and 3.50-3.77 on neighbours, rest 8.4, 14.8,
+10.1, 18.6, 7.8, 4.5, 3.3, 14.2 ms.
+
+**G0 holds in part.** The matmuls are 91-98% of a token, as predicted, and
+91.7% on Qwen3.5-0.8B too (predicted ~75%: its delta state and attention
+together are 14.9 ms of 179). The gemv on a fair pair runs at 3.75-4.01
+GB/s, 88-95% of a 4.24 `membw`, a little better than the 3.5-3.8 predicted;
+on neighbours it runs at 3.51-3.71. So the gap of the table above, 12-23% of
+a median token, is in three places: **5-10% of the matmuls is the pair of
+cores a run's readers landed on**, 6-13% is the gemv on a fair pair against
+`membw`, and 2-9% of the token is the rest (most of it attention over the cache at
+position 512: MiniCPM5-1B's rest is 9.9 ms here and 3.3 ms at a 64-token
+prompt).
+
+## G5, G1b and the spinners (20:40-21:35)
+
+**G5 (PRFM) is refuted at two readers; H4 stands.** A scratch copy of the
+tree (`~/hill-a72-pf` on `pi4b`, gcc 12.2) with one PRFM per line of each
+super-block in `pn_dot_q4k` and `pn_dot_q6k`, `PN_PF` bytes ahead of the
+block, `tests/pmu` over MiniCPM5-1B's real matrices (145 q4_k, 25 q6_k),
+two passes, user cycles per 64 B summed over readers and the wall rate:
+
+| PRFM distance | q4_k, 1 reader | q4_k, 2 readers (cpu0, cpu1) | q6_k, 1 reader | q6_k, 2 readers |
+|---|---|---|---|---|
+| none | 53.2-53.4, 2.09-2.11 GB/s | 57.8, 3.73-3.74 | 48.9-49.0, 2.33 | 55.5, 3.79-3.81 |
+| 256 B | 52.8, 2.09-2.16 | 57.6-57.7, 3.66-3.72 | 47.1-47.3, 2.39-2.41 | 54.9-55.1, 3.70-3.72 |
+| 512 B | 52.5-52.6, 2.15-2.17 | 57.5, 3.73-3.74 | 47.8-47.9, 2.37-2.39 | 55.4-55.5, 3.69-3.74 |
+| 1024 B | 52.5-52.6, 2.17 | 57.5, 3.73 | 47.9, 2.37-2.39 | 55.3-55.4, 3.69 |
+| 2048 B | 52.6-52.7, 2.15-2.16 | 57.5, 3.69-3.74 | 48.0-48.5, 2.38 | 55.4-55.5, 3.70-3.72 |
+| 4096 B | 53.0-53.1, 2.15 | 57.6-57.7, 3.76-3.78 | 48.7, 2.34-2.35 | 55.5-55.6, 3.75-3.77 |
+
+The premise was wrong at one reader already: from DRAM a lone reader takes
+53.1-53.8 cycles a line of q4_k against 51.3-53.2 from L2, and 45.8-50.6 of
+q6_k against 45.9-50.4 (both compilers), so the hardware prefetcher covers
+a single stream, page boundaries included, to within 0-5%. PRFM takes
+1-3% off the one-reader count and nothing measurable off two readers
+(57.8 -> 57.5, 55.5 -> 54.9-55.5 cycles; the wall rate no better at any
+distance). What two readers lose is the bus, not a late line.
+
+**G1b: two readers are still the count, with G7 in.** The G7 timing build
+(counters on), Pi 400, `PN_GEMV_THREADS` 2 / 3 / 4, pp 64, 12 tokens, three
+processes each, decode matmuls GB/s and ms per token:
+
+| readers | MiniCPM5-1B | Llama-3.2-1B |
+|---|---|---|
+| 2 | 3.65-3.66, 159.0-159.4 | 3.76-3.84, 221.0-225.6 |
+| 3 | 3.59-3.60, 161.8-162.5 | 3.65-3.68, 230.5-232.2 |
+| 4 | 3.53-3.54, 164.7-165.0 | 3.55, 238.2-238.6 |
+
+G1 as predicted: three is 1.5-4% slower than two and four 3.5-7%, with
+every reader busy the whole matmul in each case (idle 9-34 ms of ~1800).
+
+**The idle workers' spin is not the arbitration** (not a hypothesis written
+down beforehand; asked because the pool's two idle workers spin on the two
+cores between and beside the readers). The timing build with the spin cut
+to 0.02 ms, so the idle workers park through every matmul, `pi4b`,
+MiniCPM5-1B, pp 64, reader busy ms per token: neighbours 151-158 / 134
+parked against 149-150 / 134 spinning, opposite 139-145 / 140 against
+142-146 / 138; the token 0-8 ms longer parked (the wakes). The unfairness
+is the same with the other two cores asleep.
+
+## G7 measured: claimed rows (20:45-22:10, both boards)
+
+`core/forward.c`: at T = 1 on the int8 path, each reader takes its own
+contiguous run of rows 32 KB of weights at a time from an atomic cursor,
+then what is left of the other readers' runs. The measured build carried
+an environment switch (`PN_MM_CLAIM=0` is main's static split), so both
+arms are one binary; the committed source is that build without the
+switch.
+
+Bit-exact: `logits --all` over 70 ids and 48 greedy tokens with the top 5,
+md5 identical between main's binary and the committed build's on nine
+files on the Pi 400 and eight on the Pi 4B (llama-3.2-1b 51d558fc774d /
+a922fb4bdc71, qwen3.5-0.8b 73fabcbf5d38 / f22f0fd5ca0b, minicpm5-1b
+5ff8ae511375 / 8cd66821de6b, minicpm5-2b 470cdb8ee8b3 / 1749debf8b3b,
+k2-horizon-0.9b 10d3c3e303f5 / f2fa5863f0bd, granite-4.0-350m bf20f9c0a58f
+/ da40ee2ea4a5, lfm2.5-1.2b f3e3ce204be7 / 80cd5c780ec2, lfm2.5-350m
+f33a71fa0ff3 / 7bdc708b875b, spark-x2.5-1.7b 766d2a35cd67 on gcc 14 and
+348a6955d4f7 on gcc 12 / dd315ebb9d6f). `tests/kcheck` 0 failures on both
+boards with every file on the command line. `make check` on the desktop
+(avx2 host build, the tree as committed): PASS, exit 0, `kcheck` 0
+failures; the Python half skipped the checkpoints it has no config for, as
+on main.
+
+**Pinned first** (the timing build with counters, Pi 400, MiniCPM5-1B, pp
+64, ms per token): cpu0 + cpu2 static 156.4, claimed 155.7; cpu0 + cpu1
+167.8 -> 159.1 (**-5.2%**); cpu3 + cpu0 166.0 -> 158.9 (**-4.3%**). The
+readers' idle time, 203-240 ms per 11 tokens on a neighbouring pair,
+falls to 10. The claim size on cpu0 + cpu1, two passes: 4 KB 159.6-160.2,
+16 KB 158.8-160.3, **32 KB 158.8-158.9**, 64 KB 159.0-159.3, 128 KB
+159.9-160.0, 256 KB 160.3-164.0.
+
+**Unpinned, A B B A x 4**, `win.sh`, pp 64 / tg 64 (decode only moves; the
+64-token prefill is the control), A = static, B = claimed, eight runs an
+arm, decode ms median (min-max):
+
+| Pi 400, 20:45-21:33, 51 -> 68 C, 0x0, 1800 MHz | A static | B claimed | B / A | prefill B / A |
+|---|---|---|---|---|
+| minicpm5-1b | 9596.0 (9455.2-10153.0) | 9738.9 (9705.2-9898.5) | **+1.49%** | -0.84% |
+| llama-3.2-1b | 14578.9 (14190.0-14972.9) | 14099.9 (13825.7-14243.3) | **-3.29%** | +0.15% |
+| qwen3.5-0.8b | 12056.5 (11377.1-12257.6) | 11473.2 (11308.1-11567.7) | **-4.84%** | +0.13% |
+| k2-horizon-0.9b | 10950.6 (10144.5-11090.8) | 10399.2 (10165.1-10489.8) | **-5.04%** | -2.31% |
+| granite-4.0-350m | 5275.2 (4893.3-5347.0) | 5016.7 (4917.6-5035.1) | **-4.90%** | +0.85% |
+| lfm2.5-1.2b | 12303.4 (12102.8-12588.1) | 12370.3 (12144.4-12706.5) | +0.54% | +3.01% |
+| lfm2.5-350m | 4126.1 (3858.8-4172.0) | 3980.1 (3894.1-4007.2) | **-3.54%** | -0.30% |
+| minicpm5-2b | 24606.8 (23538.0-25016.6) | 24008.2 (23800.4-24705.6) | **-2.43%** | +0.29% |
+| spark-x2.5-1.7b | 24542.1 (23239.2-24839.9) | 23392.8 (23195.0-23558.7) | **-4.68%** | +1.86% |
+
+| Pi 4B, 21:33-22:10, 44 -> 61 C, 0x0, 1800 MHz | A static | B claimed | B / A | prefill B / A |
+|---|---|---|---|---|
+| minicpm5-1b | 9840.2 (9246.0-9889.4) | 9396.5 (9296.6-9494.1) | **-4.51%** | -0.15% |
+| llama-3.2-1b | 14208.6 (13582.0-14315.4) | 13649.2 (13460.5-13742.3) | **-3.94%** | -1.91% |
+| qwen3.5-0.8b | 11421.0 (10933.4-11702.4) | 10961.3 (10844.4-11466.2) | **-4.03%** | +0.17% |
+| granite-4.0-350m | 5125.7 (4693.3-5148.1) | 4849.5 (4756.4-4862.1) | **-5.39%** | -1.23% |
+| lfm2.5-1.2b | 11938.4 (11823.5-12178.1) | 11939.3 (11831.5-12071.7) | +0.01% | -0.42% |
+| lfm2.5-350m | 3880.8 (3821.9-4086.9) | 3863.8 (3809.7-3904.3) | -0.44% | +0.54% |
+| minicpm5-2b | 24658.0 (23088.1-25125.3) | 24187.0 (23125.4-24475.0) | **-1.91%** | +0.34% |
+| spark-x2.5-1.7b | 24036.6 (23103.0-25290.1) | 23526.3 (23153.9-23986.3) | **-2.12%** | +1.37% |
+
+The static arm's runs are in two bands (Granite on the Pi 400: 4893-4912
+or 5273-5347); the claimed arm's are in two much closer ones (4918-4926 or
+5015-5035). A median of eight is then a draw of placements as much as a
+measurement: where the static arm drew mostly opposite pairs its median is
+a fair pair's, which claimed rows do not beat. The two Pi 400 rows that
+read the wrong way are that, shown the next day below.
+
+**Pinned, 512 / 64, both builds** (the timing builds with counters off,
+22:56-23:27, the baseline's protocol, one run each, decode ms for 64
+tokens):
+
+| Pi 400 | opposite: static -> claimed | neighbours: static -> claimed | claimed, neighbours over opposite |
+|---|---|---|---|
+| llama-3.2-1b | 14208.8 -> 14049.2 (-1.1%) | 15150.8 -> 14289.3 (**-5.7%**) | +1.7% |
+| qwen3.5-0.8b | 11467.7 -> 11334.5 (-1.2%) | 12131.5 -> 11448.8 (**-5.6%**) | +1.0% |
+| minicpm5-1b | 9917.1 -> 9865.1 (-0.5%) | 10601.2 -> 10107.5 (**-4.7%**) | +2.5% |
+| minicpm5-2b | 24011.3 -> 24138.3 (+0.5%) | 25376.5 -> 24475.1 (**-3.6%**) | +1.4% |
+| k2-horizon-0.9b | 10674.1 -> 10676.6 (0.0%) | 11446.1 -> 11003.3 (**-3.9%**) | +3.1% |
+| granite-4.0-350m | 5207.3 -> 5189.6 (-0.3%) | 5571.5 -> 5304.8 (**-4.8%**) | +2.2% |
+| lfm2.5-1.2b | 12206.7 -> 12162.7 (-0.4%) | 12773.5 -> 12730.7 (-0.3%) | +4.7% |
+| lfm2.5-350m | 3937.5 -> 3945.1 (+0.2%) | 4242.1 -> 4061.0 (**-4.3%**) | +2.9% |
+| spark-x2.5-1.7b | 23225.7 -> 23362.0 (+0.6%) | 25414.3 -> 23849.0 (**-6.2%**) | +2.1% |
+
+| Pi 4B | opposite: static -> claimed | neighbours: static -> claimed | claimed, neighbours over opposite |
+|---|---|---|---|
+| llama-3.2-1b | 14307.1 -> 14199.8 (-0.7%) | 14946.2 -> 14468.1 (**-3.2%**) | +1.9% |
+| qwen3.5-0.8b | 11522.0 -> 11396.1 (-1.1%) | 12171.8 -> 11446.0 (**-6.0%**) | +0.4% |
+| minicpm5-1b | 9943.2 -> 9931.7 (-0.1%) | 10591.9 -> 10265.8 (**-3.1%**) | +3.4% |
+| minicpm5-2b | 24658.5 -> 24929.0 (+1.1%) | 25729.0 -> 24757.1 (**-3.8%**) | -0.7% |
+| granite-4.0-350m | 5180.7 -> 5255.8 (+1.4%) | 5593.2 -> 5339.8 (**-4.5%**) | +1.6% |
+| lfm2.5-1.2b | 12432.7 -> 12503.0 (+0.6%) | 12599.1 -> 12588.1 (-0.1%) | +0.7% |
+| lfm2.5-350m | 4036.7 -> 4020.8 (-0.4%) | 4144.4 -> 4060.7 (**-2.0%**) | +1.0% |
+| spark-x2.5-1.7b | 23453.3 -> 23536.2 (+0.4%) | 25326.8 -> 23891.8 (**-5.7%**) | +1.5% |
+
+Single runs, so the opposite-pair column's -1.2 to +1.4% is their spread:
+level. On neighbours claimed rows take 2-6% off every file but LFM2.5-1.2B
+(all q4_0, where the static split's neighbours cost only 1.3-4.6% to begin
+with and in these two runs the claim returned none of it; asked again the
+next day below).
+
+## The five-run windows again, the committed build (22:00-23:05)
+
+Same protocol and files as the baseline, two to three hours later, the
+boards warmer at the start (Pi 400 64 -> 66 C, `membw` 4.00 / 3.97 / 3.85
+/ 3.84 before and 4.00 / 4.06 / 3.85 / 3.86 after; Pi 4B 59 -> 61 C, 4.12
+/ 3.96 / 3.84 / 3.78 and 4.15 / 4.12 / 3.85 / 3.78), 0x0, 1800 MHz.
+Different binaries hours apart: the A B B A tables above are the claim,
+this is where the files stand.
+
+| Pi 400 | prefill tok/s | decode ms/token, median (min-max) | decode tok/s | worst run of five, ms/token | GB/s | floor / median |
+|---|---|---|---|---|---|---|
+| llama-3.2-1b | 24.6 -> 24.6 (0.0%) | 224.3 -> 225.2 (220.8-227.8) | 4.46 -> 4.44 (-0.4%) | 238.2 -> 227.8 (-4.3%) | 3.73 -> 3.71 | 88.0 -> 87.6% |
+| qwen3.5-0.8b | 37.2 -> 37.2 (0.0%) | 188.2 -> 180.1 (179.2-180.3) | 5.31 -> 5.55 (+4.5%) | 191.7 -> 180.3 (-5.9%) | 3.30 -> 3.44 | 77.8 -> 81.2% |
+| minicpm5-1b | 32.5 -> 32.7 (+0.6%) | 162.6 -> 158.9 (155.6-159.7) | 6.15 -> 6.29 (+2.4%) | 166.7 -> 159.7 (-4.2%) | 3.51 -> 3.59 | 82.7 -> 84.6% |
+| minicpm5-2b | 11.6 -> 11.6 (-0.4%) | 403.5 -> 386.2 (383.7-387.3) | 2.48 -> 2.59 (+4.5%) | 404.0 -> 387.3 (-4.1%) | 3.48 -> 3.64 | 82.2 -> 85.8% |
+| k2-horizon-0.9b | 24.8 -> 24.7 (-0.4%) | 176.5 -> 172.9 (168.6-173.1) | 5.67 -> 5.78 (+2.1%) | 183.2 -> 173.1 (-5.5%) | 3.45 -> 3.52 | 81.3 -> 82.9% |
+| granite-4.0-350m | 72.0 -> 71.6 (-0.6%) | 88.1 -> 82.4 (81.8-83.4) | 11.35 -> 12.14 (+6.9%) | 90.8 -> 83.4 (-8.1%) | 3.28 -> 3.51 | 77.4 -> 82.8% |
+| lfm2.5-1.2b | 27.9 -> 28.4 (+1.9%) | 198.3 -> 195.4 (193.3-197.7) | 5.04 -> 5.12 (+1.5%) | 199.7 -> 197.7 (-1.0%) | 3.65 -> 3.70 | 86.0 -> 87.3% |
+| lfm2.5-350m | 93.7 -> 94.6 (+1.0%) | 66.9 -> 63.8 (62.1-64.5) | 14.95 -> 15.66 (+4.7%) | 67.2 -> 64.5 (-4.0%) | 3.47 -> 3.63 | 81.8 -> 85.7% |
+| spark-x2.5-1.7b | 14.8 -> 14.8 (0.0%) | 399.2 -> 373.0 (369.2-374.7) | 2.50 -> 2.68 (+7.0%) | 400.3 -> 374.7 (-6.4%) | 3.51 -> 3.76 | 82.9 -> 88.7% |
+
+| Pi 4B | prefill tok/s | decode ms/token, median (min-max) | decode tok/s | worst run of five, ms/token | GB/s | floor / median |
+|---|---|---|---|---|---|---|
+| llama-3.2-1b | 26.0 -> 25.9 (-0.1%) | 227.5 -> 218.7 (216.7-221.9) | 4.40 -> 4.57 (+4.0%) | 227.8 -> 221.9 (-2.6%) | 3.68 -> 3.83 | 86.7 -> 90.2% |
+| qwen3.5-0.8b | 41.2 -> 41.3 (+0.4%) | 181.6 -> 173.3 (172.7-173.5) | 5.51 -> 5.77 (+4.8%) | 183.0 -> 173.5 (-5.2%) | 3.42 -> 3.58 | 80.6 -> 84.4% |
+| minicpm5-1b | 33.3 -> 34.0 (+1.9%) | 160.1 -> 154.6 (151.3-155.3) | 6.24 -> 6.47 (+3.6%) | 160.8 -> 155.3 (-3.5%) | 3.56 -> 3.69 | 84.0 -> 87.0% |
+| minicpm5-2b | 12.2 -> 12.6 (+3.4%) | 385.6 -> 383.9 (376.2-388.0) | 2.59 -> 2.60 (+0.4%) | 389.3 -> 388.0 (-0.3%) | 3.65 -> 3.66 | 86.0 -> 86.4% |
+| granite-4.0-350m | 78.9 -> 79.0 (0.0%) | 84.0 -> 80.7 (79.5-81.7) | 11.90 -> 12.39 (+4.1%) | 84.1 -> 81.7 (-2.9%) | 3.44 -> 3.58 | 81.2 -> 84.5% |
+| lfm2.5-1.2b | 28.0 -> 28.1 (+0.3%) | 188.8 -> 189.0 (185.8-189.9) | 5.30 -> 5.29 (-0.1%) | 193.8 -> 189.9 (-2.0%) | 3.83 -> 3.83 | 90.4 -> 90.3% |
+| lfm2.5-350m | 95.0 -> 95.0 (0.0%) | 62.1 -> 61.5 (61.0-62.6) | 16.11 -> 16.26 (+0.9%) | 62.4 -> 62.6 (+0.3%) | 3.74 -> 3.77 | 88.1 -> 88.9% |
+| spark-x2.5-1.7b | 16.6 -> 16.5 (-0.4%) | 378.1 -> 369.0 (354.3-373.7) | 2.64 -> 2.71 (+2.5%) | 380.5 -> 373.7 (-1.8%) | 3.71 -> 3.80 | 87.5 -> 89.7% |
+
+Prefill moved -0.6 to +3.4% with no prefill code changed (the Pi 4B's
+MiniCPM5-2B +3.4% and the Pi 400's LFM2.5-1.2B +1.9% are the largest; both
+have a 4-7% range within one arm). Llama-3.2-1B on the Pi 400 is level on
+medians because the baseline's median run was on a fair pair (three of its
+five at 221.9-224.3) and this window's first file ran at 64-65 C where the
+baseline's ran at 44-59; its worst run is 4.3% shorter.
+
+## G6a measured: the int16 fold, refereed (21:15-22:30)
+
+`kernels.c` built with the decode dots' products folded as H12 had them
+(`pn_mul32_nib` / `pn_mul16` into `pn_fold4_s16` in `pn_dot_q4k`,
+`pn_dot_q6k`, `pn_dot_q40`, `pn_dot_q4`) against the file as it is, same
+tree otherwise (claimed rows in both). `tests/kcheck` 0 failures on both
+boards. `tests/pmu`, two alternations, user cycles per 64 B summed over
+readers (L2: a 256-row synthetic matrix of 2048 columns; DRAM:
+MiniCPM5-1B's q4_k and q6_k and LFM2.5-1.2B's q4_0 matrices; two readers
+on cpu0 + cpu1, static halves):
+
+| | Pi 4B, gcc 12.2: L2 | 1 reader | 2 readers | Pi 400, gcc 14.2: L2 | 1 reader | 2 readers |
+|---|---|---|---|---|---|---|
+| q4_k | 53.1 -> 48.5 (**-8.7%**) | 53.3 -> 48.8 | 57.80 -> 56.76 (-1.8%) | 51.3 -> 49.6 (-3.3%) | 53.8 -> 52.1 | 59.48 -> 59.20 (-0.5%) |
+| q6_k | 49.9 -> 42.9 (**-14.0%**) | 49.7 -> 43.0 | 55.47 -> 54.35 (-2.0%) | 46.2 -> 42.8 (-7.4%) | 46.1 -> 43.2 | 57.09 -> 56.40 (-1.2%) |
+| q4_0 | 53.4 -> 48.6 (**-9.0%**) | 54.0 -> 50.1 | 57.34 -> 56.86 (-0.8%) | 45.7 -> 44.6 (-2.4%) | 49.7 -> 49.1 | 58.88 -> 57.83 (-1.8%) |
+
+One reader's wall rate follows the cycles (Pi 4B q4_k 2.13 -> 2.33 GB/s,
+q6_k 2.30 -> 2.65, q4_0 2.11 -> 2.28). Two readers' wall rate on the
+static neighbouring pair does not: Pi 4B q4_k 3.66 -> 3.61, q6_k 3.78 ->
+3.70, q4_0 3.88 -> 3.76 GB/s, lower with the shorter dot although the
+readers' summed cycles fell. That is H12's and H13's "fewer instructions,
+slower at two readers" reproduced and explained: on a neighbouring pair
+with static halves the wall is the disfavoured reader's, and a faster dot
+lets the favoured core take more of the bus from it.
+
+The engine, the timing builds with claimed rows and counters off, readers
+pinned, pp 64, 24 tokens, A B B A x 2, decode ms median of four an arm:
+
+| | Pi 4B, gcc 12.2: opposite (0,2) | neighbours (0,1) | neighbours (2,3) | Pi 400, gcc 14.2: opposite | neighbours (0,1) |
+|---|---|---|---|---|---|
+| minicpm5-1b (q4_k), first pass | 3522.4 -> 3428.3 (**-2.7%**) | 3545.6 -> 3519.0 (-0.8%) | | 3514.9 -> 3512.1 (-0.1%) | 3623.8 -> 3624.1 (0.0%) |
+| minicpm5-1b, second pass | 3614.2 -> 3534.6 (**-2.2%**) | 3634.9 -> 3620.5 (-0.4%) | 3633.2 -> 3618.0 (-0.4%) | | |
+| llama-3.2-1b (q4_k, q6_k) | 5179.6 -> 5070.7 (**-2.1%**) | 5268.2 -> 5247.2 (-0.4%) | 5250.3 -> 5226.7 (-0.5%) | 5169.1 -> 5142.3 (-0.5%) | 5259.2 -> 5264.0 (+0.1%) |
+| minicpm5-2b (q4_k, q6_k) | 9010.6 -> 8758.3 (**-2.8%**) | 9192.3 -> 9008.0 (-2.0%) | 9075.9 -> 9006.6 (-0.8%) | | |
+| granite-4.0-350m (q6_k) | 1768.9 -> 1761.1 (-0.4%) | 1805.6 -> 1808.9 (+0.2%) | | 1832.9 -> 1831.2 (-0.1%) | 1868.7 -> 1868.0 (0.0%) |
+| lfm2.5-1.2b (q4_0) | 4461.3 -> 4474.2 (+0.3%) | 4477.4 -> 4450.8 (-0.6%) | | 4555.2 -> 4485.0 (-1.5%) | 4572.7 -> 4562.1 (-0.2%) |
+
+An arm's four runs span 0.2-2.5% (the Pi 400's LFM2.5-1.2B opposite pair
+5.7%, which is all its -1.5% is). **Not kept.** G6a's prediction holds for
+the kernel (q4_k -3 to -9% from L2, q6_k -7 to -14%) and for q6_k and q4_0
+in the engine (nothing: on the bus at two readers), and for q4_k on gcc 12
+on an opposite pair, -2.1 to -2.8% in four windows. It fails the rule it
+was given: on gcc 14.2 the engine does not move (gcc 14 already emits
+SADDLP for the zero-seeded SADALPs, so there is less to take), and on gcc
+12 a neighbouring pair, four placements of six, reads -0.4 to -0.8% inside
+its spread in six windows of seven on the q4_k files (MiniCPM5-2B on cpu0 +
+cpu1 read -2.0%). The fold is worth what it does to q4_k
+on a fair pair with gcc 12 and no more on this core today.
+
+# 2026-10-02 — claimed rows: the two rows that read the wrong way, and the verdicts (Pi 400 `pi4`)
+
+Board and tree as the section above; the timing build with the
+environment switch (`PN_MM_CLAIM=0` is the static split), counters off
+unless said, 02:04-02:16, 46.7 -> 65.2 C, 0x0, 1800 MHz.
+
+## Hypothesis, written before the runs
+
+| | |
+|---|---|
+| G7b | **MiniCPM5-1B's +1.49% and LFM2.5-1.2B's +0.54% in the Pi 400's A B B A window are the draw of placements, not a cost of the claim.** A run's readers sit on an opposite pair in two placements of six; a median of eight unpinned runs compares whatever each arm drew. In that window MiniCPM5-1B's static arm had five runs of eight at 9455-9727 ms (a fair pair's band) and its claimed arm all eight at 9705-9899. Predict, recording the pair each run's readers sat on: on an opposite pair static and claimed within 1% of each other; on neighbours claimed **3-5% under static on MiniCPM5-1B** and 0-3% under on LFM2.5-1.2B (whose pinned 512 / 64 pair read -0.3%); and the claimed neighbours' band for MiniCPM5-1B at the 9705-9899 the window's claimed arm sat in. If claimed reads over static within a placement, the claim costs something and G7 is not kept as it is |
+
+## Measured: each unpinned run with its readers' cores
+
+`unpin.sh`: page cache dropped, the file read once, one discarded run, six
+quads of A B B A (A static, B claimed), pp 64 / tg 64, readers not pinned;
+each run prints its decode ms and the CPU pair its two readers were on for
+most of its 64 tokens (`sched_getcpu` at each matmul). Runs that changed
+pair part-way are marked with the tokens spent on the pair named.
+
+| MiniCPM5-1B, decode ms | opposite pair (0-2, 1-3) | neighbours |
+|---|---|---|
+| A static | 9426.5, 9471.8, 9733.7 (49 of 64) | 10089.5, 10096.2, 10104.1, 10108.7, 10129.0, 10145.4, 10176.6, 10258.5, 9576.7 (39 of 64) |
+| B claimed | 9359.2, 9363.8, 9431.0, 9476.0, 9579.1, 9528.5 (48), 9768.7 (35) | 9648.5, 9648.8, 9759.9, 9766.4, 9791.3 (41) |
+| median | 9471.8 -> 9476.0 (**0.0%**) | 10108.7 -> 9759.9 (**-3.5%**) |
+
+| LFM2.5-1.2B, decode ms | opposite pair | neighbours |
+|---|---|---|
+| A static | 12022.8, 12048.7, 12049.6, 12078.5, 12114.8, 12306.1, 12515.4 (57) | 12529.3, 12661.8, 12392.7 (54), 12540.8 (55), 12572.5 (49) |
+| B claimed | 12099.3, 12141.8, 12100.2 (56) | 12070.0, 12219.1, 12253.8, 12254.9, 12284.3, 12508.2, 12590.2, 12343.8 (53), 12645.7 (36) |
+| median | 12078.5 -> 12100.2 (+0.2%) | 12540.8 -> 12284.3 (**-2.0%**) |
+
+By arm, as the 10-01 window counted them: MiniCPM5-1B 10100.2 -> 9613.8,
+**-4.8%** (twelve runs each; the static arm drew three opposite pairs of
+twelve this time and the claimed arm seven); LFM2.5-1.2B 12349.4 ->
+12254.4, -0.8% (seven of twelve and three of twelve).
+
+**G7b holds.** Within a placement the claim never reads over the static
+split: level on opposite pairs (0.0%, +0.2%), -3.5% and -2.0% on
+neighbours. MiniCPM5-1B's claimed neighbours sit at 9648-9791 here; the
+10-01 window's claimed arm was 9705-9899, all eight on neighbours by that
+band, against a static arm with five of eight on a fair pair's 9455-9727:
+its +1.49% was a fair pair against claimed neighbours, which is the +3.0%
+between this table's 9476 and 9760. LFM2.5-1.2B is the same at a smaller
+size: its static neighbours cost 3.8% here, the claim returns 2.0 of it,
+and an arm's median moves by which pairs it drew (+0.5% on 10-01, -0.8%
+today).
+
+LFM2.5-1.2B with the counters on, readers on cpu0 + cpu1, pp 64, 12
+tokens: static 191.5 ms a token (q4_0 matrices 3.76 GB/s, the q8_0 head
+4.10), claimed 186.0 (3.90 and 4.11), claimed 256 KB at a time 193.3;
+`BUS_ACCESS_RD` 4.025, 4.024 and 4.025 per 64 B, so the claim does not make
+the two cores fetch a line twice. Llama-3.2-1B the same way: 229.2 ->
+215.4 ms (-6.0%), 4.025 both. The pinned 512 / 64 pair of 10-01 that read
+-0.3% on this file was one run an arm at 67 C; -2.9% here and -2.0%
+unpinned are what it does on neighbours.
+
+## Verdicts
+
+| | prediction | measured | verdict |
+|---|---|---|---|
+| G0, the split | matmuls 88-95% of a token, gemv 3.5-3.8 GB/s | matmuls 91-98%; gemv 3.75-4.01 GB/s on an opposite pair, 3.51-3.71 on neighbours; rest 2-9% of the token | the gap is the pair first, the gemv against `membw` second, the rest third |
+| G1, G1b, three readers | level to +3% slower than two | +1.5 to +4% (four: +3.5 to +7%), every reader busy throughout | refuted again; two stays |
+| G2, the bands are the run's own pages in a two-way L1 | L1 refills higher in the slow band | the same in both bands; one reader 54.5 cycles a line, the other 62.7 | **refuted**: the bands are which two cores read |
+| G3, placement of the activation buffers | - | not built (G2) | - |
+| G4, the readers' split is worth under 2% | under 2% of matmul time | 11-14% of every matmul idle on a neighbouring pair | **refuted, the other way** |
+| G5, PRFM across the page boundary | 3-6% off q4_k/q6_k gemv at two readers | -1 to -3% of one reader's cycles, 0 to -1% of two readers', wall no better | **refuted**; H4 stands |
+| G6, G6a, the dot's mix / the int16 fold | q4_k -1 to -2% of gemv cycles at two readers | kernel -3 to -14% from L2; engine: q4_k -2.1 to -2.8% on gcc 12 on an opposite pair, -0.4 to -0.8% on neighbours, 0 on gcc 14; q6_k and q4_0 0 | **not kept** (fails on gcc 14 and on four placements of six); H12's and H13's "slower" explained |
+| **G7, claimed rows at decode** | neighbours -6 to -7%, opposite level, one band | neighbours -2 to -6%, opposite level (-1.2 to +1.4% single runs, 0.0 / +0.2% medians), bands 5-8% apart become 2-3%; A B B A medians -1.9 to -5.4% on seven files of nine (Pi 400) and six of eight (Pi 4B), the others level or the draw of placements (G7b); bit-exact | **kept** (`core/forward.c`) |
+| G7b, the two wrong-way rows | placement | level within a placement, -3.5 / -2.0% on neighbours | holds |
+| G8, opposite cores for the two readers | bound on what G7 leaves | claimed neighbours 0.4-3.4% over an opposite pair on both boards (one pair of 17 at -0.7%, one at +4.7%) | **not built**; open, below |
+| the idle workers' spin | (not written beforehand) | the unfairness is the same with them parked | not the cause |
+
+## Where the files stand, and what is left
+
+After G7 a median decode token on these two boards is at 81-90% of bytes
+over a 4.24 GB/s `membw` (the tables above; 77-90% before), and a run of
+five no longer has a run 5-9% off. What remains, per token: the gemv on a
+fair pair reads 3.75-4.01 GB/s (88-95% of 4.24), a neighbouring pair with
+claimed rows about 2% under that, and 2-9% of the token is not a matmul.
+
+Left open:
+
+1. **The pair of cores (G8).** Four placements of six put the readers on
+   neighbours, and with claimed rows those run 0.4-3.4% behind an opposite
+   pair (a median near 2%). Getting it means the pool placing its two
+   decode readers two cores apart on this cluster: `sched_setaffinity` in
+   `core/pool.c`, Linux only, a statement about CPU numbers that is true of
+   the BCM2711's four A72s and unmeasured anywhere else, and wrong when
+   another process holds one of the two. Measured, not built; the numbers
+   are the "claimed, neighbours over opposite" columns above.
+2. **The int16 fold in the decode dots (G6a)** is bit-exact, 3-14% of the
+   dot from L2, and worth 2-3% of a q4_k file's decode on gcc 12 only where
+   the readers are on a fair pair. If item 1 is built it should be asked
+   again on gcc 12. **The A53** (three readers, where the dot and not the
+   bus is the limit) is the core it was always most likely to pay on, and
+   it has not been measured there with a referee that pins the readers.
+3. **The A53 and the Pi 5 have not run G7.** It is `core/` code, so it
+   reaches every backend. On the A53 the question is whether its decode
+   bands (Granite 4.0-350m 2680-2690 or 2920-2950 ms in the pad's windows
+   above) are the same arbitration at three readers, in which case claimed
+   rows should close them; on the Pi 5, whether the claim is level, since
+   its decode is already at 93-98% of its `membw`. `tests/kcheck` and the
+   output hashes are the same question on both: bit-exact by construction.
+4. **Qwen3.5's delta state and decode attention still split statically**
+   between the same two readers (`delta_split`, `attn_worker`): 14.9 ms of
+   a 179 ms Qwen3.5-0.8B token is not a matmul, and whatever part of it is
+   the 37.8 MB of state would get the same 5-10% on neighbours. Under 1%
+   of a token; not built.
+5. **q4_k is 3-6% over the bus at two readers for want of compute** (57.8-
+   59.5 cycles a line where q6_k, on the bus, takes 55.5-57.2), and the
+   fair-pair gemv is 5-12% under `membw`'s loop, which has nothing to
+   compute. PRFM does not close it (G5); a faster dot closes a little of it
+   on gcc 12 (G6a).
+6. `tests/membw` itself read 3.81 to 4.24 GB/s at two readers on the Pi 400
+   across this section (4.24 cold with the file alone in the page cache,
+   3.97-4.06 at 64-66 C, 3.81 once with the cache full), so a "share of the
+   ceiling" is good to about 5% unless the ceiling is read in the same
+   minute.
+7. README's Pi 400 and Pi 4B decode rows are 2026-09-24's and were not
+   rewritten here; the five-run tables above are the same protocol.
+
+The committed source builds byte-identical to the binaries the five-run
+windows and the pinned 512 / 64 pairs measured (`pinfer` md5 da8f700777b0
+on the Pi 400's gcc 14.2, 848bf0692d9d on the Pi 4B's gcc 12.2);
+`tests/kcheck` 0 failures with that build on both boards, every file on
+the command line.

@@ -1578,6 +1578,16 @@ void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
  * where it was (backend/neon/CLIMB.md, C2). The Pi 400 agrees on four llama
  * and qwen3.5 files, the all-q6_k Qwen3.5-0.8B included (-2.3%).
  *
+ * Which two cores is not this function's to say, and it matters: the A72
+ * cluster does not serve two streaming neighbours (cpu n and n+1, 3 and 0
+ * included) equally, 144 ms of a MiniCPM5-1B token for the later core's half
+ * against 162 for the other's, where cpus 0 and 2 or 1 and 3 take 150 each.
+ * core/forward.c hands decode rows out by claim (PN_MM_CLAIM) so that the
+ * matmul does not wait for the slower half. With that in, two readers are
+ * still the count: on a Pi 400 the decode matmuls of MiniCPM5-1B run at
+ * 3.66 GB/s at two, 3.59 at three and 3.53 at four, Llama-3.2-1B's at
+ * 3.76-3.84, 3.65-3.68 and 3.55 (CLIMB.md, 2026-10-01, G1b and G7).
+ *
  * One core answers differently. The A53 (Pi 3, Zero 2 W) is in order, and
  * its decode dots sit only 1.5x (q6_k) and 1.9x (q4_0) inside their byte
  * budget at four readers (CLIMB.md, "What the A53 actually issues"), so at
