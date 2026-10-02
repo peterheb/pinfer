@@ -313,7 +313,7 @@ static int two_stage(pn_ctx *c, const float *x, float *out) {
 
     /* stage one: every row's score, from the sketch */
     sk_job sj = { c, out, k2, k8 };
-    pn_pool_run_n(sk_worker, &sj, pn_k_gemv_threads(pn_pool_size(), c->m->main_type));
+    pn_pool_run_n(sk_worker, &sj, pn_k_sketch_threads(pn_pool_size()));
 
     /* The shortlist is every row scoring at or above a cutoff, and the cutoff
      * is read off a histogram of every 15th score rather than a sort of all

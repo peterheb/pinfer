@@ -75,6 +75,9 @@ void pn_k_sketch(float *out, uint32_t r0, uint32_t r1, const void *sk,
     }
 }
 
+/* No claim about any machine's memory system, as pn_k_gemv_threads makes none. */
+int pn_k_sketch_threads(int n_pool) { return n_pool; }
+
 /* -------------------------------------------------- activation quant --- */
 
 /* Symmetric int8, one scale per 32 values. The rounding is nearest with ties

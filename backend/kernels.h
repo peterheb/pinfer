@@ -100,6 +100,13 @@ void pn_k_sketch(float *out, uint32_t r0, uint32_t r1, const void *sk,
                  uint32_t cols, const int8_t *a, const int8_t *a8,
                  float k2, float k8);
 
+/* How many of n_pool threads the sketch pass should use. It is a stream like
+ * a decode gemv, but its dot does twice the work per byte of a q4 row, and a
+ * core that cannot keep up with its share at the gemv's reader count wants
+ * one more: the A72 does, the A76 does not (each backend's comment has its
+ * number). */
+int  pn_k_sketch_threads(int n_pool);
+
 /* One stored row to fp32 (embedding lookups, norms). */
 void pn_k_dequant_row(float *out, const void *row, uint32_t type, uint32_t n);
 

@@ -2817,6 +2817,12 @@ void pn_k_softmax_row(float *x, uint32_t n, float mx) {
 
 /* -------------------------------------------------- the head's sketch --- */
 
+/* The decode gemv's two readers. On a Pi 5 the pass moves Qwen3.5-0.8B's
+ * 73.4 MB sketch in 6.5 ms at two readers, 7.3 at three and 8.2 at four
+ * (CLIMB.md, 2026-10-01): the A76 keeps up with its half of the bus. */
+int pn_k_sketch_threads(int n_pool) { return pn_k_gemv_threads(n_pool, PN_Q8_0); }
+
+
 /* The first pass of the two-stage head (kernels.h has the layout, core/head.c
  * the reason): a 2-bit dot over every column and an int8 one over 32. One
  * 16-byte load is 64 weights in four runs of sixteen; a shift and a mask

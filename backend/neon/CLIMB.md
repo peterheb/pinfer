@@ -2929,3 +2929,116 @@ code x activation).
 - Protocol: decode on this board runs in two bands 5-9% apart (the K-section
   above), so every comparison is the same binary, `PN_HEAD=exact` against
   the default, in A B B A rounds, and both bands are reported where they show.
+
+## The stages on the A72 (04:30-05:10, 40-57 C, 0x0)
+
+A profiling copy of the tree (stage timers, not committed), Qwen3.5-0.8B,
+ms a token over 64 greedy tokens. `tests/membw` on this file: 4.16 / 4.19 /
+3.99 / 3.94 GB/s at one to four readers.
+
+| readers for the sketch pass | sketch pass (73.4 MB) | cutoff + list | exact rows (15957, 13.4 MB) |
+|---|---|---|---|
+| 2 (the decode gemv's) | 23.1 (3.18 GB/s, 76% of membw) | 0.74-0.81 | 6.3-6.8 (2.1 GB/s) |
+| 3 | 19.9-20.0 (3.68 GB/s, 88%) | 0.72-0.81 | 6.3-6.7 |
+| 4 | 19.8-19.9 | 0.73-0.81 | 6.5-6.8 |
+
+A token is 184 ms with the exact head and 153 ms in two stages at two
+sketch readers (11.78 and 9.77 s over 64).
+
+- **A1 holds.** At two readers the SDOT-less sketch dot is not keeping up
+  with the bus (76% of `membw`, where the A76 reached 87% with SDOT), and a
+  third reader buys 3.1 ms. That is the opposite of the A76, where a third
+  sketch reader cost 0.8 ms.
+- **A2 is refuted.** The scattered exact rows read at 2.1 GB/s, half this
+  board's stream rate, where the A76 got a third of its own. They cost
+  relatively less here, not more.
+
+## A4: three readers for the sketch pass, as a backend decision
+
+`PN_SKT=3` (the profiling copy's override, sketch pass only), against the
+default, same binary, A B B A, four rounds, eight runs an arm:
+
+| file | two readers | three readers | change |
+|---|---|---|---|
+| Qwen3.5-0.8B | 6.30 (6.29-6.56) | 6.46 (6.35-6.68) | +2.5% |
+| Llama-3.2-1B | 4.98 (4.92-5.19) | 5.16 (5.12-5.28) | +3.7% |
+
+Seven of eight three-reader runs sit above every two-reader run but one on
+each file. **Kept**, as `pn_k_sketch_threads` in `backend/kernels.h`: neon
+answers 3 of 4, neon-dp and avx2 answer their gemv count (two on a Pi 5,
+measured on 2026-10-01), ref answers the pool. The A53 is not measured; its
+gemv already wants three readers on every type with an unpack.
+
+## vocab/16 and the 12-logit gap on this board
+
+The gap guard is a bound on the sketch's error, which is a property of the
+file and not of the board; what the board changes is the price of each
+stage. Halving the shortlist halves the exact-row stage (3.2 against 6.3 ms
+on Qwen3.5-0.8B) and doubling it costs 5.6 ms (vocab/8: 11.9 ms). Measured,
+same binary, three sketch readers in both arms, A B B A, three rounds, six
+runs an arm, greedy bench:
+
+| file | vocab/16 | vocab/32 | change |
+|---|---|---|---|
+| Qwen3.5-0.8B | 6.42 (6.37-6.45) | 6.67 (6.48-6.77) | +3.9% |
+| MiniCPM5-1B | 7.36 (7.23-7.73) | 7.46 (7.36-7.62) | +1.3%, inside the range |
+
+The greedy bench never sends a token back (0 of 64 at both sizes). In chat
+the gap guard fires more at vocab/32: offline on 2026-10-01, 2.7% of
+Qwen3.5-0.8B's chat tokens against 0.3%, and 5.4% of MiniCPM5-1B's against
+1.8%. Each one costs the full head on top of the sketch, about 45 ms more
+than a two-stage token on Qwen3.5-0.8B here. Charged that way, vocab/32 nets
+about 2 ms a token on Qwen3.5-0.8B (1.3%) and about 1 ms on MiniCPM5-1B
+(0.6%). The tail-weight guard would also fire more, unmeasured, and every
+agreement run would have to be repeated. **vocab/16 stays on every core.**
+A per-backend shortlist is a reasonable next question for the A72 if a
+sampled-chat bench measures more than this arithmetic does.
+
+## A3 holds: the table (pi4b)
+
+Same binary, `PN_HEAD=exact` against the default, A B B A after one
+discarded run, page cache warm, medians with each arm's range. Rounds as
+listed. 39-59 C, `get_throttled` 0x0 at both ends of every window.
+
+Two sketch readers (tree `d2848cb`), three rounds, six runs an arm:
+
+| file | head share | exact | two-stage | change |
+|---|---|---|---|---|
+| LFM2.5-230M | 43.8% | 22.70 (22.48-23.15) | 28.54 (28.35-29.01) | +25.8% |
+| LFM2.5-350M | 30.6% | 16.30 (16.07-16.37) | 18.88 (18.35-19.02) | +15.8% |
+| Granite 4.0-350m, five rounds | 29.1% | 11.81 (11.26-12.83) | 13.44 (13.06-14.27) | +13.8% |
+| Qwen3.5-0.8B | 33.6% | 5.46 (5.41-5.83) | 6.32 (6.29-6.57) | +15.8% |
+| MiniCPM5-1B | 28.9% | 6.27 (6.17-6.65) | 7.09 (6.97-7.17) | +13.2% |
+| Llama-3.2-1B | 25.8% | 4.41 (4.37-4.60) | 5.03 (4.93-5.12) | +13.9% |
+
+Granite showed both of this board's bands in its first three rounds (exact
+11.65-11.76 and 12.67-12.74; one two-stage run at 11.65), so it got five
+more; the arms then do not overlap.
+
+The committed tree, with three sketch readers, three rounds:
+
+| file | exact | two-stage | change |
+|---|---|---|---|
+| Qwen3.5-0.8B | 5.47 (5.44-5.79) | 6.43 (6.40-6.47) | **+17.6%** |
+| Llama-3.2-1B | 4.40 (4.34-4.61) | 5.17 (5.12-5.32) | **+17.5%** |
+| LFM2.5-350M | 16.08 (15.65-16.34) | 19.15 (18.34-19.23) | **+19.1%** |
+
+Prefill unchanged in every pair (largest median difference 0.9 of 94 tok/s).
+The gains are larger than the Pi 5's on the same files (+14.1, +11.9, +17.6%
+there): this board's exact rows are relatively cheaper, and its head is the
+same share of a slower token.
+
+## The agreement gate on the A72
+
+Twenty prompts, 200 tokens, greedy and at the file's own sampling with one
+seed, exact head against two stages, answers compared byte for byte:
+
+| file | greedy identical | seeded identical | heads through the shortlist |
+|---|---|---|---|
+| LFM2.5-230M | 20/20 | 20/20 | 6157 / 6198 (99.3%) |
+| LFM2.5-350M | 20/20 | 20/20 | 5300 / 5320 (99.6%) |
+| Qwen3.5-0.8B | 20/20 | 20/20 | 6539 / 6548 (99.9%) |
+
+The neon backend computes different exact logits from neon-dp (its own
+kernels, same integers, different float order), and the answers still match
+its own exact head on every prompt.

@@ -1682,6 +1682,19 @@ void pn_k_softmax_row(float *x, uint32_t n, float mx) {
 
 /* -------------------------------------------------- the head's sketch --- */
 
+/* Three of four, one more than the decode gemv takes. This file's sketch dot
+ * has no SDOT and does about twice the vector work per byte of neon-dp's, and
+ * on a Pi 4B two A72 readers move Qwen3.5-0.8B's 73.4 MB sketch at 3.2 GB/s,
+ * 76% of tests/membw, where three reach 3.7 (88%). Decode, A B B A, eight
+ * runs an arm: Qwen3.5-0.8B +2.5%, Llama-3.2-1B +3.7% (backend/neon/CLIMB.md,
+ * 2026-10-02). The A53 was not measured; its gemv already wants three on
+ * every type with an unpack. */
+int pn_k_sketch_threads(int n_pool) {
+    int v = n_pool > 3 ? (3 * n_pool) / 4 : n_pool;
+    return v < 1 ? 1 : v;
+}
+
+
 /* The first pass of the two-stage head (kernels.h has the layout, core/head.c
  * the reason). No SDOT on this ISA: a code is 0..3 and an activation is an
  * int8, so the four products of a group's four runs sum inside an int16
