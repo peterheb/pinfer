@@ -1689,3 +1689,51 @@ void pn_k_softmax_row(float *x, uint32_t n, float mx) {
     float inv = (float)(1.0 / sum);
     for (uint32_t i = 0; i < n; i++) x[i] *= inv;
 }
+
+/* -------------------------------------------------- the head's sketch --- */
+
+/* The first pass of the two-stage head (kernels.h has the layout, core/head.c
+ * the reason). A group is 16 bytes, so this is the 128-bit form: maddubs
+ * multiplies the unsigned codes by the signed activations into int16 pairs
+ * (at most 2 * 3 * 127), the four runs of a group add inside an int16, and
+ * one madd widens them. Checked against ref by kcheck; not climbed. */
+void pn_k_sketch(float *out, uint32_t r0, uint32_t r1, const void *sk,
+                 uint32_t cols, const int8_t *a, const int8_t *a8,
+                 float k2, float k8) {
+    const size_t rb = pn_sk_row_bytes(cols);
+    const uint32_t ng = cols / PN_SK_GROUP;
+    const __m128i m3 = _mm_set1_epi8(3), one = _mm_set1_epi16(1);
+    const __m256i a8v = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)a8)),
+                  a8w = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(a8 + 16)));
+    int32_t asum = 0;
+    for (uint32_t k = 0; k < cols; k++) asum += a[k];
+    for (uint32_t r = r0; r < r1; r++) {
+        const uint8_t *q  = (const uint8_t *)sk + (size_t)r * rb;
+        const int8_t  *w8 = (const int8_t *)q + cols / 4;
+        float sc[2];
+        memcpy(sc, w8 + PN_SK_WIDE, sizeof sc);
+        __m128i s = _mm_setzero_si128();
+        for (uint32_t g = 0; g < ng; g++) {
+            const __m128i v = _mm_loadu_si128((const __m128i *)(q + 16 * g));
+            const __m128i *ag = (const __m128i *)(a + PN_SK_GROUP * g);
+            __m128i p = _mm_maddubs_epi16(_mm_and_si128(v, m3), _mm_loadu_si128(ag));
+            p = _mm_add_epi16(p, _mm_maddubs_epi16(
+                    _mm_and_si128(_mm_srli_epi16(v, 2), m3), _mm_loadu_si128(ag + 1)));
+            p = _mm_add_epi16(p, _mm_maddubs_epi16(
+                    _mm_and_si128(_mm_srli_epi16(v, 4), m3), _mm_loadu_si128(ag + 2)));
+            p = _mm_add_epi16(p, _mm_maddubs_epi16(
+                    _mm_and_si128(_mm_srli_epi16(v, 6), m3), _mm_loadu_si128(ag + 3)));
+            s = _mm_add_epi32(s, _mm_madd_epi16(p, one));
+        }
+        __m256i w = _mm256_add_epi32(
+            _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)w8)), a8v),
+            _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w8 + 16))), a8w));
+        __m128i w4 = _mm_add_epi32(_mm256_castsi256_si128(w), _mm256_extracti128_si256(w, 1));
+        s  = _mm_add_epi32(s,  _mm_shuffle_epi32(s,  0x4E));
+        s  = _mm_add_epi32(s,  _mm_shuffle_epi32(s,  0xB1));
+        w4 = _mm_add_epi32(w4, _mm_shuffle_epi32(w4, 0x4E));
+        w4 = _mm_add_epi32(w4, _mm_shuffle_epi32(w4, 0xB1));
+        out[r] = k2 * sc[0] * (float)(2 * _mm_cvtsi128_si32(s) - 3 * asum)
+               + k8 * sc[1] * (float)_mm_cvtsi128_si32(w4);
+    }
+}

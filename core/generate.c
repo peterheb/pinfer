@@ -24,6 +24,21 @@ static int is_eos(const pn_model *m, int32_t tok) {
     return 0;
 }
 
+/* Every forward whose logits the generation only draws a token from. That is
+ * what lets the head answer in two stages (core/head.c): the token drawn
+ * comes from exact logits and the tail of the vocabulary carries estimates.
+ * Three callers read more than a draw and keep the exact head: one that
+ * asked for the distributions (`keep`: log-probabilities, --show-top), one
+ * that reads g->logits itself (`exact`), and JSON mode, whose mask can leave
+ * only tokens the shortlist never held. */
+static float *gen_forward(pn_gen *g, const int32_t *toks, uint32_t n) {
+    pn_ctx *c = g->ctx;
+    c->shortlist = !g->keep && !g->exact && !g->jm;
+    float *logits = pn_forward(c, toks, n, NULL);
+    c->shortlist = 0;
+    return logits;
+}
+
 /* ------------------------------------------------------------ reasoning -- */
 /*
  * Telling the model's reasoning from its answer, and cutting the reasoning
@@ -317,7 +332,7 @@ static void look_commit(pn_gen *g) {
     pn_look *L = g->lk;
     if (!L || !L->n_hold) return;
     double t0 = pn_time_ms();
-    g->logits = pn_forward(g->ctx, L->hold, (uint32_t)L->n_hold, NULL);
+    g->logits = gen_forward(g, L->hold, (uint32_t)L->n_hold);
     g->ms_decode += pn_time_ms() - t0;
     L->n_hold = 0;
 }
@@ -401,7 +416,7 @@ void pn_gen_free(pn_gen *g) {
 
 int pn_gen_prompt(pn_gen *g, const int32_t *toks, int n) {
     double t0 = pn_time_ms();
-    g->logits = pn_forward(g->ctx, toks, (uint32_t)n, NULL);
+    g->logits = gen_forward(g, toks, (uint32_t)n);
     g->ms_prefill += pn_time_ms() - t0;
     g->n_prompt += n;
     for (int i = 0; i < n; i++) look_push(g, toks[i]);
@@ -614,7 +629,7 @@ static int step_plain(pn_gen *g, int32_t *out) {
     /* The stop token goes through the forward pass before anyone is told the
      * generation is over, so the cache really does hold the whole transcript
      * and the next turn of a chat prefills only its own text. */
-    g->logits = pn_forward(c, &tok, 1, NULL);
+    g->logits = gen_forward(g, &tok, 1);
     g->ms_decode += pn_time_ms() - t0;
 
     g->n_steps++;
@@ -671,7 +686,7 @@ int pn_gen_step(pn_gen *g, int32_t *out, int max_out) {
             pn_sampler_accept(g->samp, t->force[i]);
             look_push(g, t->force[i]);
         }
-        g->logits = pn_forward(c, t->force, (uint32_t)t->n_force, NULL);
+        g->logits = gen_forward(g, t->force, (uint32_t)t->n_force);
         g->ms_decode += pn_time_ms() - tf;
         t->in_block = 0; t->n_block = 0; t->n_recent = 0; t->cut = 1;
         g->n_tokens += t->n_force;

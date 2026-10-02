@@ -420,6 +420,67 @@ static void check_store_f16(void) {
     free(src); free(dst);
 }
 
+/* ------------------------------------------------- the head's sketch -- */
+
+/* pn_k_sketch against the layout comment in kernels.h, in double: weight k
+ * of a row is 2 bits of byte 16*(k/64) + k%16, shifted by 2*((k%64)/16);
+ * the wide values and the two scales follow the codes.
+ * `fill` 0 is random codes and activations; 1 and 2 are every code at 3
+ * against +127 and -127, the largest sums a backend's narrow intermediate
+ * (an int16 of four products on the SDOT-less ISAs) has to hold. */
+static void check_sketch(uint32_t cols, uint32_t rows, int fill) {
+    size_t rb = pn_sk_row_bytes(cols);
+    uint8_t *sk = pn_alloc(rb * rows);
+    int8_t *a = pn_alloc(cols), a8[PN_SK_WIDE];
+    float *out = pn_alloc((size_t)rows * sizeof(float));
+    for (size_t i = 0; i < rb * rows; i++)
+        sk[i] = fill ? 0xFF : (uint8_t)(int)(frand() * 127.0f);
+    for (uint32_t r = 0; r < rows; r++) {
+        int8_t *w8 = (int8_t *)sk + r * rb + cols / 4;
+        for (int i = 0; i < PN_SK_WIDE; i++)
+            w8[i] = fill ? (fill == 1 ? 127 : -127) : (int8_t)(frand() * 127.0f);
+        float sc[2] = { 0.01f + 0.01f * frand(), 0.01f + 0.01f * frand() };
+        memcpy(w8 + PN_SK_WIDE, sc, sizeof sc);
+    }
+    for (uint32_t k = 0; k < cols; k++)
+        a[k] = fill ? (fill == 1 ? 127 : -127) : (int8_t)(frand() * 127.0f);
+    for (int i = 0; i < PN_SK_WIDE; i++)
+        a8[i] = fill ? 127 : (int8_t)(frand() * 127.0f);
+    float k2 = 0.031f, k8 = 0.57f;
+
+    /* in two calls, so a backend that carries state across rows shows */
+    pn_k_sketch(out, 0, rows / 2, sk, cols, a, a8, k2, k8);
+    pn_k_sketch(out, rows / 2, rows, sk, cols, a, a8, k2, k8);
+
+    int bad0 = g_bad;
+    double worst = 0;
+    for (uint32_t r = 0; r < rows; r++) {
+        const uint8_t *q = sk + r * rb;
+        const int8_t *w8 = (const int8_t *)q + cols / 4;
+        float scale[2];
+        memcpy(scale, w8 + PN_SK_WIDE, sizeof scale);
+        double s2 = 0, s8 = 0, amax = 0;
+        for (uint32_t k = 0; k < cols; k++) {
+            int c = (q[16 * (k / 64) + k % 16] >> (2 * ((k % 64) / 16))) & 3;
+            s2 += (double)(2 * c - 3) * a[k];
+        }
+        for (int i = 0; i < PN_SK_WIDE; i++) s8 += (double)w8[i] * a8[i];
+        double want = (double)k2 * scale[0] * s2 + (double)k8 * scale[1] * s8;
+        amax = fabs((double)k2 * scale[0] * s2) + fabs((double)k8 * scale[1] * s8);
+        if (fabs(out[r] - want) > worst) worst = fabs(out[r] - want);
+        /* The sums are integers, so the only slack is the fp32 rounding of
+         * two products and an add. One count out in the 2-bit sum is
+         * 2 * k2 * scale, about 6e-4 here, and has to fail. */
+        if (fabs(out[r] - want) > 5e-7 * amax + 1e-6) {
+            printf("  FAIL sketch row %u: %.8g vs %.8g\n", r, (double)out[r], want);
+            g_bad++;
+        }
+    }
+    printf("sketch cols %-5u rows %-3u fill %d  max abs err %.3g  %s\n",
+           cols, rows, fill, worst, g_bad == bad0 ? "ok" : "FAIL");
+    free(sk); free(a); free(out);
+}
+
 /* ---------------------------------------------------------- shortconv -- */
 
 /* Two claims: the tap order is the one transformers' LFM2 uses (checked
@@ -1282,6 +1343,15 @@ int main(int argc, char **argv) {
     check_softmax_row(7, 1.0f);       /* shorter than one vector step */
     check_softmax_row(13, 200.0f);    /* and one that underflows most of the row */
     check_store_f16();
+    /* The head widths the fleet has: 576 is nine groups (SmolLM2-135M), 960
+     * fifteen, and 128 the narrowest a sketch is built for. */
+    check_sketch(576, 9, 0);
+    check_sketch(960, 5, 0);
+    check_sketch(1024, 8, 0);
+    check_sketch(4096, 3, 0);
+    check_sketch(128, 4, 0);
+    check_sketch(2048, 2, 1);
+    check_sketch(2048, 2, 2);
     check_shortconv();
     check_conv_silu(6144, 4, 5);   /* the Qwen3.5 geometry */
     check_conv_silu(13, 4, 7);     /* a channel tail past the group */

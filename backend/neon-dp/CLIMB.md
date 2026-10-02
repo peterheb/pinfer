@@ -9166,7 +9166,7 @@ of chat tokens, 3% on SmolLM2-135M) and reads 6% of the head more on every
 token, which is the worse trade everywhere but SmolLM2-135M, where it is even.
 A guard on estimated mass (the sketch scores outside the shortlist, summed as
 if exact, against 1e-3 of the mass inside) fires on 0.2-25% of chat tokens and
-35-82% of raw text: the sketch's error inflates the sum.
+24-78% of raw text: the sketch's error inflates the sum.
 
 What the sketch costs in bytes, per row: `cols/4` of codes, 32 int8, two
 fp32 scales. Against the head it shadows, with vocab/16 exact rows on top:
@@ -9200,3 +9200,70 @@ next measurement, on the board.
   Callers that need every logit exact keep the full head: `ppl`, `logits`,
   the server's logprobs and `full_logits`, JSON mode (its mask can leave only
   tokens the shortlist never held), a bound LoRA, a draft-verify chunk.
+
+## H4 on the board: the stages of a two-stage head (pi5c, 19:55-20:50, 49-66 C, 0x0)
+
+Built as written above: `core/head.c`, `pn_k_sketch` in every backend,
+`pn_matmul_rows` for the exact rows. `kcheck` 0 failures on neon-dp, ref and
+avx2 with the sketch cases in. `PN_HEAD=exact` turns the two stages off in
+the same binary and is the control everywhere below; it decodes what tree
+`0596bde` decodes (Qwen3.5-0.8B, three runs each: 16.3 / 16.4 / 16.6 against
+16.2 / 16.3 / 16.5 tok/s). Both are under the README's 18.0 for this file
+from 2026-09-24, and so is prefill (155-157 against 178.9); `membw` reads
+13.06 GB/s at two readers today against 13.3 then. Not looked into here: every
+comparison below is one binary against itself inside one window.
+
+`pinfer bench` changed with it, because it had to: its decode fed token 42
+sixty-four times after a prompt of arbitrary ids, and on that stream the
+guard sent LFM2.5-350M's head back 64 times of 64. The prompt is now the
+prose `bench` already carried for its lookup line, repeated to 512 tokens,
+and decode is its greedy continuation. With the exact head neither number
+depends on what the tokens are.
+
+Stage times, Qwen3.5-0.8B (248070 x 1024, head 208.4 MB, sketch 73.4 MB,
+15.5-16.0 thousand exact rows), ms a token over 64, two readers. The exact
+head is about 16 ms of a 60.6 ms token: 16.5 tok/s exact, and 18.5 tok/s is
+54.1 ms with a 9.9 ms two-stage head in it.
+
+| form | sketch pass | cutoff + list | exact rows | head total |
+|---|---|---|---|---|
+| scales in an array of their own, full histogram of the scores | 7.02 | 1.24 | 3.19 | 11.5 |
+| cutoff from a histogram of every 15th score, branch-free list | 6.96 | 0.33 | 3.16 | 10.5 |
+| scales inside the row: one ascending stream a reader | 6.65 | 0.32 | 3.13 | 10.1 |
+| the same, final code | 6.47 | 0.32 | 3.12 | 9.9 |
+
+Kept: the sampled cutoff (0.9 ms) and the one-stream row (0.4 ms; the same
+finding as the q4_1 row hole, a second stream costs a reader bandwidth).
+
+Tried and not kept, each against the row above it:
+
+- **More readers for the sketch pass.** 1 / 2 / 3 / 4 readers: 9.9 / 6.65 /
+  7.31 / 8.16 ms. Two, as for every other decode stream on this board. The
+  pass moves 73.4 MB in 6.5 ms, 11.3 GB/s where `membw` reads 13.06: it is the
+  memory system that bounds it, at 87% of the plain stream.
+- **Fewer vector ops.** Masking the two middle runs in place (SDOT against 4c
+  and 16c, the accumulators shifted once per row: eight ops per 64 weights for
+  ten) took one reader from 10.70 to 9.40 ms and two readers from 6.47 to
+  6.61. No gain where decode runs; the plain shift-and-mask stayed.
+- **Pulling the next rows in.** Demand loads 1 / 2 / 4 / 8 rows ahead: 6.50-6.55
+  / 6.51-6.53 / 6.75-7.00 / 7.71-7.77 ms against 6.62-6.64 with none. PRFM 2 /
+  4 / 8 rows ahead: 6.72-6.75 / 6.90 / 8.74-9.15. Nothing, then worse, as this
+  file's header says of every other stream.
+- **The exact rows on more threads, or prefetched.** The rows are scattered,
+  13 lines each, and read at 4.2 GB/s. Three or four threads: 2.77 / 2.78 ms
+  for 3.16. `__builtin_prefetch` of the row 1 / 2 / 4 ahead: 2.52 / 2.46 /
+  2.63. As decode, medians of five: 18.30 and 18.50 with neither (two
+  windows), 18.50 with the prefetch, 18.50 with four threads, 18.70 with
+  both, spreads 1.1-2.2%; Llama-3.2-1B 16.00 and 16.10 against 16.20 / 16.10 /
+  16.20, spreads 0.6-1.9%. Under one percent and inside the spread, and the
+  prefetch would have been one more kernel entry in four backends.
+
+The build, same file, page cache warm: 733 ms as first written, 143-155 ms
+now (Llama-3.2-1B 134-141, MiniCPM5-1B 104, LFM2.5-350M 39). Two things:
+`pn_k_dequant_row` for q6_k was a scalar loop on neon-dp (one embedding row a
+token was all that used it) and is now the panel's unpack widened to fp32,
+the same two multiplies in the same order; and the encode in `core/head.c`
+is four passes the compiler vectorises as written, with the two sums of
+squares held as sixteen partial sums (as one loop, gcc 12.2 vectorised none
+of it: 9 ns a weight against about 1). At 143 ms and 5.7 ms saved a token the
+sketch has paid for itself after 25 tokens.

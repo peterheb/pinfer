@@ -1679,3 +1679,59 @@ void pn_k_softmax_row(float *x, uint32_t n, float mx) {
     float inv = (float)(1.0 / sum);
     for (uint32_t i = 0; i < n; i++) x[i] *= inv;
 }
+
+/* -------------------------------------------------- the head's sketch --- */
+
+/* The first pass of the two-stage head (kernels.h has the layout, core/head.c
+ * the reason). No SDOT on this ISA: a code is 0..3 and an activation is an
+ * int8, so the four products of a group's four runs sum inside an int16
+ * (4 * 3 * 127 = 1524) and one widening add per half folds them into the
+ * int32 accumulator. Checked against ref by kcheck; not climbed on an A72 or
+ * an A53. */
+void pn_k_sketch(float *out, uint32_t r0, uint32_t r1, const void *sk,
+                 uint32_t cols, const int8_t *a, const int8_t *a8,
+                 float k2, float k8) {
+    const size_t rb = pn_sk_row_bytes(cols);
+    const uint32_t ng = cols / PN_SK_GROUP;
+    const uint8x16_t m3 = vdupq_n_u8(3);
+    const int8x16_t a80 = vld1q_s8(a8), a81 = vld1q_s8(a8 + 16);
+    int32x4_t sv = vdupq_n_s32(0);
+    for (uint32_t k = 0; k < cols; k += 16)
+        sv = vpadalq_s16(sv, vpaddlq_s8(vld1q_s8(a + k)));
+    const int32_t asum3 = 3 * vaddvq_s32(sv);
+    for (uint32_t r = r0; r < r1; r++) {
+        const uint8_t *q  = (const uint8_t *)sk + (size_t)r * rb;
+        const int8_t  *w8 = (const int8_t *)q + cols / 4;
+        float sc[2];
+        memcpy(sc, w8 + PN_SK_WIDE, sizeof sc);
+        int32x4_t s0 = vdupq_n_s32(0), s1 = s0;
+        for (uint32_t g = 0; g < ng; g++) {
+            const uint8x16_t v = vld1q_u8(q + 16 * g);
+            const int8_t *ag = a + PN_SK_GROUP * g;
+            const int8x16_t c0 = vreinterpretq_s8_u8(vandq_u8(v, m3)),
+                            c1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(v, 2), m3)),
+                            c2 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(v, 4), m3)),
+                            c3 = vreinterpretq_s8_u8(vshrq_n_u8(v, 6));
+            const int8x16_t x0 = vld1q_s8(ag),      x1 = vld1q_s8(ag + 16),
+                            x2 = vld1q_s8(ag + 32), x3 = vld1q_s8(ag + 48);
+            int16x8_t lo = vmull_s8(vget_low_s8(c0), vget_low_s8(x0));
+            int16x8_t hi = vmull_high_s8(c0, x0);
+            lo = vmlal_s8(lo, vget_low_s8(c1), vget_low_s8(x1));
+            hi = vmlal_high_s8(hi, c1, x1);
+            lo = vmlal_s8(lo, vget_low_s8(c2), vget_low_s8(x2));
+            hi = vmlal_high_s8(hi, c2, x2);
+            lo = vmlal_s8(lo, vget_low_s8(c3), vget_low_s8(x3));
+            hi = vmlal_high_s8(hi, c3, x3);
+            s0 = vpadalq_s16(s0, lo);
+            s1 = vpadalq_s16(s1, hi);
+        }
+        const int8x16_t w0 = vld1q_s8(w8), w1 = vld1q_s8(w8 + 16);
+        int32x4_t w = vpaddlq_s16(vmull_s8(vget_low_s8(w0), vget_low_s8(a80)));
+        w = vpadalq_s16(w, vmull_high_s8(w0, a80));
+        w = vpadalq_s16(w, vmull_s8(vget_low_s8(w1), vget_low_s8(a81)));
+        w = vpadalq_s16(w, vmull_high_s8(w1, a81));
+        int32_t i2 = vaddvq_s32(vaddq_s32(s0, s1));
+        out[r] = k2 * sc[0] * (float)(2 * i2 - asum3)
+               + k8 * sc[1] * (float)vaddvq_s32(w);
+    }
+}
