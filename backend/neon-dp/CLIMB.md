@@ -9000,3 +9000,124 @@ Flat within 6% from 2048 to 12288, with L1 refills 1.1-2.2 per 1024 MACs
 four-way L1 holds a panel and its activation streams at every width here,
 and its L2 misses land in the L3. **neon-dp keeps its order**; the A72's
 fix does not carry.
+
+# 2026-10-02 — claimed decode rows on the A76 (`syl-demo`): why `acf2792` cost Llama-3.2-1B 4%
+
+Board: `syl-demo`, Pi 5 4 GB, 4 x Cortex-A76 at 2.4 GHz, 16 KB pages, gcc
+14.2, neon-dp. `acf2792` (backend/neon/CLIMB.md, 2026-10-01, G7) made
+`pn_matmul` hand a decode matmul's rows out by claim, 32 KB of weights at a
+time from a cursor per reader, on every backend; it was measured on the
+A72 only. The lead's check here, main `0596bde` against `acf2792`, A B B A
+x 3, `bench --no-warm --draft 0`, 49 -> 69 C, 0x0, decode tok/s:
+llama-3.2-1b 15.0 15.0 15.0 15.0 15.0 14.9 against 14.5 14.4 14.4 14.4
+14.6 14.4 (**-4%**, six of six), minicpm5-1b 21.5-21.7 against 20.7-21.6
+(-1%), spark-x2.5-1.7b 8.9-9.1 against 8.9 x 6 (-1%), qwen3.5-0.8b,
+lfm2.5-350m and granite-4.0-350m level; prefill level; `kcheck` 0 failures
+and `logits --all` identical on all six (`~/val-g7/run.log`).
+
+## Hypotheses, written before measuring
+
+| | |
+|---|---|
+| D1 | **It is a per-call cost in this backend's q6_k decode path, multiplied by the claim.** `pn_k_gemm_i8` at T = 1 on a q6_k matrix starts with `q6k_act_bias`: one ADDLV per sixteen activations over the whole column, cols bytes read and cols / 16 words written, once per call. Dealt, that is once per reader per matmul. Claimed 32 KB at a time it is once per claim, and a claim is few rows where the rows are wide: Llama-3.2-1B's `w_down` is q6_k, 8192 wide, 6720 B a row, so a claim is **four rows** and the bias pass is 8 KB read for every 27 KB of weights. MiniCPM5-1B's q6_k `w_down` (4608 wide, 3780 B) and Spark's (6656 wide, 5460 B) claim eight rows; Qwen3.5-0.8B's and Granite's q6_k rows are 1024 wide for the most part (840 B, 40 rows a claim) and LFM2.5 has no q6_k. That is the order the six files lost in. Predict: with the readers timed, the loss sits in the q6_k matmuls and not the q4_k ones; and a claim-size sweep on llama-3.2-1b reads static = 15.0, 32 KB -4%, and each fourfold larger claim a quarter of the remaining loss (128 KB -1%, 512 KB level) |
+| D2 | **Not the atomics**: one fetch-add per 32 KB is under 0.01% of the bytes' time. **Not the prefetcher at the claim boundary**: a reader's claims are contiguous and ascending inside its own run, so its stream is the one the static split gave it; only what it takes from another reader's run is a second stream, and on a core pair that is served evenly that is at most the last claim. If D1's sweep does not close with size, this is what is left to ask, with `tests/pmu.h` counters around each reader |
+| D3 | **The A76 has nothing for the claim to win**: decode here is at 93-98% of `membw` and no file has shown two bands. Predict the two readers' busy times within 1-2% of each other whichever cores they sit on (the timing build of the A72 section, readers pinned to each pair), so no claim size beats the static split by more than the spread and the backend's answer is 0 |
+
+The decision moves to the backend whatever the sweep says: a
+`backend/kernels.h` entry that returns the claim in bytes, 0 for a static
+split, so that a number measured on one core does not reach another.
+
+## Measured (02:40-03:51)
+
+`~/hill-a76` on the board, built with its own gcc 14.2. The governor on
+this board is `ondemand` (the lead's check above ran under it too) and was
+left so; every comparison is A B B A or palindromic, so both arms ran under
+it alike, and 0x0 held at both ends of every window.
+
+**D3 holds: the A76 feeds every pair evenly.** The timing build of
+backend/neon/CLIMB.md (2026-10-01; each reader's time inside `mm_worker`),
+static split, readers pinned to each pair, Llama-3.2-1B, pp 64, reader busy
+ms for each of four tokens:
+
+| pair | 0,1 | 0,2 | 1,2 | 2,3 | 3,0 | 1,3 |
+|---|---|---|---|---|---|---|
+| reader a / reader b | 63-64 / 63 | 63-64 / 63-64 | 63 / 63 | 63-64 / 63-64 | 63 / 63-64 | 64 / 63-64 |
+
+The A72's neighbouring pairs read 144 against 162 in the same probe. There
+is nothing for a claim to even out here.
+
+**D1 holds as far as it was asked; D2 is not needed.** A build with the
+claim size read from the environment (not committed), Llama-3.2-1B,
+512 / 64, two palindromic passes over the sizes, decode ms for 64 tokens:
+
+| claim | runs | median | against static | prefill median |
+|---|---|---|---|---|
+| static | 4294.9, 4259.3, 4255.9, 4265.1 | 4262.2 | | 3939.9 |
+| 32 KB | 4418.3, 4429.4, 4427.1, 4428.9 | 4428.0 | **+3.9%** | 3935.3 |
+| 128 KB | 4335.1, 4301.3, 4280.9, 4276.4 | 4291.1 | +0.7% | 3950.7 |
+| 512 KB | 4254.9, 4298.1, 4255.9, 4260.5 | 4258.2 | -0.1% | 3943.9 |
+| 2 MB | 4281.3, 4253.8, 4290.7, 4289.8 | 4285.6 | +0.5% | 3985.3 |
+
+32 KB reproduces the lead's -4% of tok/s. The timing build splits it
+by type, two runs a size, ms for 64 tokens:
+
+| claim | q4_k matmuls | q6_k matmuls | decode |
+|---|---|---|---|
+| static | 1867.2, 1867.1 (13.07 GB/s) | 2170.2, 2176.7 (13.13) | 4242.9, 4246.7 |
+| 32 KB | 1876.3, 1886.0 | **2324.2, 2338.9** (12.20-12.28) | 4404.0, 4434.9 |
+| 128 KB | 1872.2, 1874.3 | 2188.6, 2192.6 | 4263.3, 4272.5 |
+
+The loss is in the q6_k matmuls, it is nearly gone at 128 KB, and the
+readers' busy times stay within 0.5% of each other in every arm. That
+matches a cost paid once per call, which this backend's q6_k decode path
+has: `q6k_act_bias` makes one pass over the activation column before the
+rows. At 32 KB a call to Llama's 8192-wide q6_k `w_down` (6720 B a row) is
+four rows. The q4_k decode path does no per-call work and barely moved. The
+bias pass was not timed on its own, so this is the reading the
+measurements fit rather than a measured mechanism. No size beats the static
+split, so the backend's answer is 0.
+
+**The decision moves to the backend.** `pn_k_claim_bytes()` in
+`backend/kernels.h` returns the claim in bytes, 0 meaning a static split:
+32768 on backend/neon (the A72 measurement), 0 on backend/neon-dp (this
+one), 0 on ref and avx2 (nothing measured). `core/forward.c` keeps one path:
+one cursor per thread, where a static split is a step of the whole run.
+
+**The final tree against main**, the lead's main binary (`0596bde`, md5
+f40ebf83b9c7) against the final tree's (3288b1b10cc5), 02:48-02:59,
+57 -> 69 C, 0x0, one discarded run, A B B A x 3, 512 / 64. `kcheck` 0
+failures on all six files, and `logits --all` over 70 ids plus 48 greedy
+tokens with the top five md5-identical between the two on all six.
+Medians of six, decode ms for 64 tokens (tok/s):
+
+| file | main | final tree | decode | prefill |
+|---|---|---|---|---|
+| llama-3.2-1b | 4266.9 (15.0) | 4273.0 (15.0) | +0.14% | -0.5% |
+| qwen3.5-0.8b | 3556.6 (18.0) | 3577.3 (17.9) | +0.58% | -0.7% |
+| minicpm5-1b | 2971.7 (21.5) | 2987.1 (21.4) | +0.52% | +0.3% |
+| lfm2.5-350m | 1202.3 (53.2) | 1206.4 (53.1) | +0.34% | -0.1% |
+| granite-4.0-350m | 1569.4 (40.8) | 1565.5 (40.9) | -0.25% | -0.6% |
+| spark-x2.5-1.7b | 7104.9 (9.0) | 7111.2 (9.0) | +0.09% | -1.3% |
+
+With `acf2792` the lead read Llama-3.2-1B at 14.4-14.6 tok/s against
+main's 14.9-15.0; the final tree reads 14.6-15.0 (five of six at 14.9-15.0).
+
+Three files read under +1%, which is under the line for a relinked control.
+The final tree relinked (an unused 280-NOP function appended to
+`core/cli.c`; md5 f1676a24d3dd), palindromic main / final / relinked x 2,
+03:45-03:51, 48 -> 65 C, 0x0, medians of four, decode ms:
+
+| file | main | final tree | relinked, same code |
+|---|---|---|---|
+| minicpm5-1b | 2976.5 | 2983.7 (+0.24%) | 3028.7 (+1.75%) |
+| qwen3.5-0.8b | 3607.6 | 3608.2 (+0.02%) | 3656.9 (+1.37%) |
+| llama-3.2-1b | 4268.8 | 4295.0 (+0.61%) | 4293.5 (+0.58%) |
+
+The relink alone moves decode by as much as anything above, so the final
+tree is **level with main on all six files**. Llama-3.2-1B's -3.9% is gone.
+
+| | prediction | measured | verdict |
+|---|---|---|---|
+| D1, a per-call cost in the q6_k decode path, multiplied by the claim | 32 KB -4%, shrinking with size | +3.9% at 32 KB, +0.7% at 128 KB, level at 512 KB; all of it in the q6_k matmuls | holds (bias pass not timed alone) |
+| D2, atomics / the prefetcher at the claim boundary | not the cause | not needed: q4_k matmuls barely moved under the same claims | - |
+| D3, nothing to win on the A76 | readers within 1-2% on every pair | 63-64 ms each on all six pairs | holds; **neon-dp claims 0** |

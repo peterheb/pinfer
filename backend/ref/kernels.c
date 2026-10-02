@@ -41,6 +41,10 @@ size_t pn_k_scratch_bytes(uint32_t widest_cols) { (void)widest_cols; return 0; }
  * the DRAM wants. */
 int pn_k_gemv_threads(int n_pool, uint32_t main_type) { (void)main_type; return n_pool; }
 
+/* A static split, for the same reason: nothing measured here says the
+ * readers are fed unequally. */
+size_t pn_k_claim_bytes(void) { return 0; }
+
 /* The chunk every backend had before any measured another. */
 uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 64; }
 

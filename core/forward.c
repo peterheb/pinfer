@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdatomic.h>
 
 /* ----------------------------------------------------------- numerics -- */
 
@@ -212,6 +213,7 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
     c->kscratch_stride = (pn_k_scratch_bytes(wide) + 63) & ~(size_t)63;
     if (c->kscratch_stride == 0) c->kscratch_stride = 64;
     c->kscratch = pn_alloc((size_t)nt * c->kscratch_stride);
+    c->mm_next = pn_alloc((size_t)nt * sizeof *c->mm_next);
 
     c->xq_stride  = wide + PN_XQ_PAD; /* the capacity; pn_matmul packs at cols + pad */
     c->xqb_stride = wide / PN_QK + 1;
@@ -270,7 +272,7 @@ void pn_ctx_free(pn_ctx *c) {
     for (uint32_t i = 0; i < c->m->n_rope; i++) free(c->rope_cs[i]);
     free(c->x); free(c->xn);
     for (int i = 0; i < 6; i++) free(c->s[i]);
-    free(c->scores); free(c->wrow); free(c->kscratch);
+    free(c->scores); free(c->wrow); free(c->kscratch); free(c->mm_next);
     free(c->xq); free(c->xqd); free(c->xqs);
     free(c->logits); free(c->logits_all);
     free(c);
@@ -419,6 +421,28 @@ static int i8_enabled(void) {
     return v;
 }
 
+/* A matmul's rows are handed out through one cursor per thread. Each thread
+ * owns a contiguous run of rows and walks it ascending, `step` rows at a
+ * time, and when its own run is finished it takes what is left of the
+ * others'. With a step of the whole run that is a static split, which is
+ * what prefill gets (it is compute-bound on every core, and a backend may
+ * walk a thread's rows more than once) and what decode gets wherever the
+ * backend's pn_k_claim_bytes says 0.
+ *
+ * Where it says a size, a decode reader takes its run that many bytes of
+ * weights at a time, so that two readers the memory system serves unequally
+ * finish together instead of the matmul waiting for the slower half. That is
+ * a property of the board, so each backend answers from its own measurement:
+ * 32 KB on backend/neon, from a Pi 400 and a Pi 4B (Cortex-A72: 2-6% of a
+ * decode token on four reader placements of six, level on the other two);
+ * 0 on backend/neon-dp, from a Pi 5 (Cortex-A76: every pair of cores is fed
+ * evenly, and 32 KB claims cost Llama-3.2-1B 3.9% of decode, all of it in
+ * the q6_k matmuls); 0 on ref and avx2, which have measured
+ * nothing. Bit-exact either way: a row's dot does not depend on who computes
+ * it. The numbers are beside each backend's pn_k_claim_bytes and in
+ * backend/neon/CLIMB.md (2026-10-01, G7) and backend/neon-dp/CLIMB.md
+ * (2026-10-02). */
+
 typedef struct {
     pn_ctx *c;
     float  *out;
@@ -426,6 +450,7 @@ typedef struct {
     const pn_tensor *w;
     uint32_t T;
     int use_i8;
+    uint32_t step;            /* rows a claim takes, a multiple of four */
 } mm_job;
 
 /* Quantising the chunk's activations is O(T*cols) against the row loop's
@@ -469,18 +494,28 @@ static void mm_worker(void *ud, int idx, int nth) {
      * of every thread starting mid-panel. */
     uint32_t per = (rows + (uint32_t)nth - 1) / (uint32_t)nth;
     per = (per + 3u) & ~3u;
-    uint32_t r0 = per * (uint32_t)idx, r1 = r0 + per;
-    if (r1 > rows) r1 = rows;
-    if (r0 >= r1) return;
-
     size_t rb = pn_row_bytes(j->w->type, cols);
-    if (j->use_i8) {
-        pn_act8 a = { c->xq, c->xqd, c->xqs, c->xq_stride, c->xqb_stride, j->T };
-        pn_k_gemm_i8(j->out, rows, r0, r1, j->w->data, rb, j->w->type, cols, &a,
-                     (char *)c->kscratch + (size_t)idx * c->kscratch_stride);
-    } else {
-        pn_k_gemm_f32(j->out, rows, r0, r1, j->w->data, rb, j->w->type, cols,
-                      j->x, cols, j->T, c->wrow + (size_t)idx * c->wrow_stride);
+    pn_act8 a = { c->xq, c->xqd, c->xqs, c->xq_stride, c->xqb_stride, j->T };
+
+    /* This thread's own run first, then the others' in turn. A cursor runs
+     * past its end by at most one step per thread, so it cannot wrap. */
+    for (int k = 0; k < nth; k++) {
+        uint32_t v = (uint32_t)((idx + k) % nth);
+        uint32_t end = per * (v + 1) < rows ? per * (v + 1) : rows;
+        for (;;) {
+            uint32_t r0 = atomic_fetch_add_explicit(&c->mm_next[v], j->step,
+                                                    memory_order_relaxed);
+            if (r0 >= end) break;
+            uint32_t r1 = end - r0 < j->step ? end : r0 + j->step;
+            if (j->use_i8)
+                pn_k_gemm_i8(j->out, rows, r0, r1, j->w->data, rb, j->w->type,
+                             cols, &a,
+                             (char *)c->kscratch + (size_t)idx * c->kscratch_stride);
+            else
+                pn_k_gemm_f32(j->out, rows, r0, r1, j->w->data, rb, j->w->type,
+                              cols, j->x, cols, j->T,
+                              c->wrow + (size_t)idx * c->wrow_stride);
+        }
     }
 }
 
@@ -547,11 +582,22 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
     } else {
         pn_act_drop(c);
     }
-    mm_job j = { c, out, x, w, T, use_i8 };
+    mm_job j = { c, out, x, w, T, use_i8, 0 };
     /* Only the int8 decode path is pure streaming, and the memory system
      * saturates before every core is busy. Prefill reuses each row across the
      * chunk and is compute bound, so it still gets everything. */
     int nact = (T == 1 && use_i8) ? pn_k_gemv_threads(pn_pool_size(), c->m->main_type) : pn_pool_size();
+    /* mm_worker's split, and the cursors it starts from */
+    uint32_t per = (w->rows + (uint32_t)nact - 1) / (uint32_t)nact;
+    per = (per + 3u) & ~3u;
+    for (int i = 0; i < nact; i++)
+        atomic_store_explicit(&c->mm_next[i], per * (uint32_t)i, memory_order_relaxed);
+    size_t claim = (T == 1 && use_i8) ? pn_k_claim_bytes() : 0;
+    j.step = per;
+    if (claim) {
+        size_t n = (claim / pn_row_bytes(w->type, cols) + 3u) & ~(size_t)3u;
+        if (n < per) j.step = n < 4 ? 4 : (uint32_t)n;
+    }
     pn_pool_run_n(mm_worker, &j, nact);
 
     /* Unconditional: adapters.c returns on the first word when no adapter is
