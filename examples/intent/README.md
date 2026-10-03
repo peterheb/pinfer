@@ -90,11 +90,17 @@ enough to guess.
 Two engine notes, both measured here. The server's default repeat penalty of
 1.05 is wrong for a schema that repeats `"action"` on every step, and
 `check.py` and `run.py` send 1.0 instead — 41 of 60 becomes 44.
-And prompt-lookup drafting moves one row of 60 either way (73.3% at the
-default, 71.7% at `--draft 0`): the prompt is identical, but a proposed chunk
-is verified in one forward pass whose arithmetic rounds differently from the
-single-token loop, and these answers have near-ties in them. Repeating a run
-at one setting is bit-identical.
+Prompt-lookup drafting moves none of the 60: with the LFM2.5-350M adapter,
+`wild.jsonl` gives the same 54 answers right and the same six wrong at the
+default and at `--draft 0`, run twice each on a Pi 5 (2026-10-02, against the
+`q4_1` base the adapter was exported from; one row under the table's 55,
+which an older tree measured). It could move one: a proposed chunk of four or
+more is verified in one forward pass whose arithmetic rounds differently from
+the single-token loop, and when the draft was always three tokens long one
+row of 60 moved on SmolLM2-360M (73.3% at the default, 71.7% at
+`--draft 0`). Since the draft is as long as the match, a chunk of two or three
+runs the decode kernel itself. Repeating a run at one setting is
+bit-identical.
 
 The system prompt is 135 tokens and never changes, so the server prefills it
 once: `prefix 135 of 160 tokens, prefill 25` on every request after the first,
