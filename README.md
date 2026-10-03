@@ -274,42 +274,62 @@ files up to Qwen3.5-4B's 2.75 GB 100% resident through every run on
 2026-09-24, and their spreads were 0.6–1.9%: on that board the edge is past
 2.75 GB. K2-Horizon-3.7B, at 3.29 GB, is where it starts (the ¶ note above).
 
-**The older boards**, backend `neon`, all four cores for prefill, **re-benched
-on 2026-09-24 on tree `1e6ffaf`** on the files that ship, each board on its
-own compiler: the page cache dropped and the file read once, then one
-discarded run and five `pinfer bench --no-warm --draft 0` runs, medians, the
-clock sampled every half second and never below its nominal (1.8 GHz on the
-two A72 boards, 1.4 on the Pi 3 with `temp_soft_limit=70` in a heatsink case,
-where each run waited for 55 °C and the board read under 62 at every start
-and end). Decode reads with two
+**The older boards**, backend `neon`, all four cores for prefill, on the files
+that ship, each board on its own compiler. **The Pi 400 and Pi 4B rows were
+re-benched on 2026-10-02 on tree `eeee68c`** (row claims at decode, the
+length-from-agreement draft, the two-stage head and `PN_KSLICE` all in); the
+Pi 3 rows are 2026-09-24's on tree `1e6ffaf`. The protocol is the same on
+all three: the page cache dropped and the file read once (100% resident at
+both ends), then one discarded run and five `pinfer bench --no-warm --draft
+0` runs, medians, the clock sampled every half second and never below its
+nominal (1.8 GHz on the two A72 boards, 1.4 on the Pi 3 with
+`temp_soft_limit=70` in a heatsink case, where each run waited for 55 °C and
+the board read under 62 at every start and end; `get_throttled` 0x0 at both
+ends on the A72s, which read 45–67 °C). Decode reads with two
 of the four cores on an A72 and three on an A53, two there for a q8_0 file
-([how it is fast](#how-it-is-fast)). The Pi 400 and the Pi 4B are the same
-core and clock on different compilers and land within 8% of each other,
-neither ahead on every file. Peak RSS decides whether a file runs on the Pi 3
-at all; on the two 4 GB boards it is one run at `-c 4096` (which reproduces
-the old SmolLM2-360M row's 555 MB to the megabyte), while the speeds are at
-the default `-c 8192`, which a 576-token bench does not feel (SmolLM2-360M
-9.0 / 9.1 tok/s at the two, 555 / 721 MB).
+([how it is fast](#how-it-is-fast)). On the A72s, `decode` is the bench's
+old stream through the exact output head, comparable with every older row;
+`two-stage` is the same 64 tokens the way a chat decodes them, a greedy
+prose continuation through the two-stage head (the Pi 5 table explains it):
+a 2-bit sketch of the head ranks the vocabulary and the exact dot runs on a
+sixteenth of it. It gains most where the head is most of the read, 18–29%
+on LFM2.5, 14–17% on Granite, MiniCPM5 and Qwen3.5, and nothing on SmolLM2,
+whose 576- and 960-wide heads are too narrow to get a sketch (that column
+is their exact head on the prose stream). The Pi 400 and the Pi 4B are the
+same core and clock on different compilers. Their decode lands within 4%,
+the Pi 4B ahead on six files of seven, its windows ending 5–8 °C cooler;
+their prefill within 9%, and there the compiler shows: gcc 14 on the Pi 400
+is 6% ahead on the two q8_0 files and 9% behind on the two q6_k files,
+mostly because on gcc 14 the `PN_KSLICE` path's presence costs the q6_k panel 5–8%
+on rows it never slices (an A72 build without it reads Granite 4.0-350m at
+76–77 tok/s against 72–73; `backend/neon/CLIMB.md`, 2026-10-02). Row claims
+narrowed the bimodal decode on the K-quant files, whose five runs now span
+0.6–4.4% where they spanned 6–8%; LFM2.5's q4_0 files still span 2–8%. Peak
+RSS decides whether a file runs on the Pi 3 at all; on the two 4 GB boards
+it is one run at `-c 4096`, while the speeds are at the default `-c 8192`,
+which a 576-token bench does not feel (SmolLM2-360M 9.0 / 9.1 tok/s at the
+two, 555 / 721 MB, on 2026-09-24). Since 2026-09-24 those rows grew by the
+head's sketch, 19–73 MB, built at load.
 
-| Pi 400 (4× A72), gcc 14.2, `membw` 4.17 GB/s | read/token | prefill | decode | RSS |
-|---|---|---|---|---|
-| LFM2.5-230M q4_0 | 161.7 MB | 158.0 tok/s | **23.4 tok/s** | 221 MB |
-| LFM2.5-350M q4_0 | 231.9 MB | 92.8 | 15.6 | 292 MB |
-| SmolLM2-135M q8_0 | 145.3 MB | 165.3 | 22.1 | 245 MB |
-| SmolLM2-360M q8_0 | 385.8 MB | 62.9 | 9.0 | 555 MB |
-| Granite 4.0-350m q6_k | 289.2 MB | 78.3 | 12.4 | 413 MB |
-| MiniCPM5-1B q4_k/q6_k | 570.1 MB | 32.6 | 6.4 | 677 MB |
-| Qwen3.5-0.8B q6_k | 620.4 MB | 40.2 | 5.3 | 703 MB |
+| Pi 400 (4× A72), gcc 14.2, `membw` 4.07 GB/s | read/token | prefill | decode | two-stage | RSS |
+|---|---|---|---|---|---|
+| LFM2.5-230M q4_0 | 161.7 MB | 161.1 tok/s | 22.6 tok/s | **28.6 tok/s** | 240 MB |
+| LFM2.5-350M q4_0 | 231.9 MB | 95.0 | 15.6 | 18.6 | 311 MB |
+| SmolLM2-135M q8_0 | 145.3 MB | 164.0 | 21.2 | 21.1 | 246 MB |
+| SmolLM2-360M q8_0 | 385.8 MB | 62.8 | 8.6 | 8.4 | 555 MB |
+| Granite 4.0-350m q6_k | 289.2 MB | 71.9 | 12.0 | 13.6 | 442 MB |
+| MiniCPM5-1B q4_k/q6_k | 570.1 MB | 32.6 | 6.3 | 7.4 | 740 MB |
+| Qwen3.5-0.8B q6_k | 620.4 MB | 37.3 | 5.5 | 6.4 | 776 MB |
 
-| Pi 4B (4× A72), gcc 12.2, `membw` 4.22 GB/s | read/token | prefill | decode | RSS |
-|---|---|---|---|---|
-| LFM2.5-230M q4_0 | 161.7 MB | 160.4 tok/s | **22.6 tok/s** | 221 MB |
-| LFM2.5-350M q4_0 | 231.9 MB | 94.1 | 16.0 | 292 MB |
-| SmolLM2-135M q8_0 | 145.3 MB | 153.8 | 21.9 | 245 MB |
-| SmolLM2-360M q8_0 | 385.8 MB | 59.1 | 8.9 | 555 MB |
-| Granite 4.0-350m q6_k | 289.2 MB | 78.3 | 12.0 | 413 MB |
-| MiniCPM5-1B q4_k/q6_k | 570.1 MB | 33.7 | 6.2 | 677 MB |
-| Qwen3.5-0.8B q6_k | 620.4 MB | 40.7 | 5.5 | 703 MB |
+| Pi 4B (4× A72), gcc 12.2, `membw` 4.01 GB/s | read/token | prefill | decode | two-stage | RSS |
+|---|---|---|---|---|---|
+| LFM2.5-230M q4_0 | 161.7 MB | 161.0 tok/s | 22.6 tok/s | **29.2 tok/s** | 240 MB |
+| LFM2.5-350M q4_0 | 231.9 MB | 95.0 | 16.0 | 19.0 | 311 MB |
+| SmolLM2-135M q8_0 | 145.3 MB | 154.2 | 22.0 | 21.9 | 245 MB |
+| SmolLM2-360M q8_0 | 385.8 MB | 59.0 | 8.9 | 8.8 | 555 MB |
+| Granite 4.0-350m q6_k | 289.2 MB | 78.3 | 12.5 | 14.1 | 443 MB |
+| MiniCPM5-1B q4_k/q6_k | 570.1 MB | 34.4 | 6.4 | 7.5 | 740 MB |
+| Qwen3.5-0.8B q6_k | 620.4 MB | 40.5 | 5.5 | 6.4 | 776 MB |
 
 | Pi 3B+ (4× A53), gcc 14.2, `membw` 2.60 GB/s, `-c 1024` | read/token | prefill | decode | RSS |
 |---|---|---|---|---|
@@ -321,9 +341,10 @@ the default `-c 8192`, which a 576-token bench does not feel (SmolLM2-360M
 | MiniCPM5-1B q4_k/q6_k | 570.1 MB | 15.2 | 3.5 | 601 MB |
 | Qwen3.5-0.8B q6_k | 620.4 MB | 17.2 | 2.9 | 664 MB |
 
-Against the 2026-09-18 rows these replace, the Pi 400 is 12–105% faster at
-prefill and 17–34% at decode, the Pi 3 4–65% and 4–11%; the largest prefill
-gains are the q6_k files (Granite, Qwen3.5), whose panel now packs four rows.
+Against the 2026-09-18 rows the 2026-09-24 pass replaced, the Pi 400 was
+12–105% faster at prefill and 17–34% at decode, the Pi 3 4–65% and 4–11%;
+the largest prefill gains are the q6_k files (Granite, Qwen3.5), whose panel
+now packs four rows.
 The changes are the prefill panels (H8–H10), the pool's spin (C1) and the
 reader counts (C2), all in `backend/neon/CLIMB.md` after that date. The
 paragraphs below that quote 2026-09-18 numbers are a record of that day.
