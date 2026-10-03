@@ -3958,3 +3958,137 @@ mostly which band the runs fell into. What is left is under 1% on decode
 and 0.4-1.1% on prefill, inside the 2% this board's layout alone moves
 prefill (the K-section above). An old `decode` number and a new one on this
 board are comparable to about 1%.
+
+# 2026-10-02 — README's Pi 400 and Pi 4B rows re-benched on `eeee68c`, and gcc 14's q6_k prefill under `PN_KSLICE`
+
+Not a climb: no code changed. README's Pi 400 and Pi 4B rows were
+2026-09-24's on `1e6ffaf` and predate `PN_KSLICE` (`0596bde`), row claims at
+decode (`ec5df8d`), the length-from-agreement draft (`44743bb`) and the
+two-stage head (`aa9e0a6`). One pass on main `eeee68c`, each board building
+in `~/rb-1002` with its own gcc: **`pi4`** (Pi 400, gcc 14.2, `pinfer` md5
+fe18622c8d2d) and **`pi4b`** (Pi 4B, gcc 12.2, c2b22e491ae5). `tests/kcheck`
+0 failures on both; the seven files md5-identical to the desktop's. The Pi 3
+rows are not part of this pass.
+
+Protocol as on 2026-09-24 (`rb.sh`, one window a file, under `nohup`):
+`performance`, the page cache dropped, the file read once, `tests/resident`
+100.00% at both ends of every window, `get_throttled` and temperature at both
+ends, the ARM clock every 0.5 s, one discarded run, five `pinfer bench
+--no-warm --draft 0` (512 / 64), medians with (min-max). Clock 1800 MHz at
+every sample on both boards, `get_throttled` 0x0 at every start and end.
+Temperatures start-end: Pi 400 46-55 C to 60-67 C, Pi 4B 45-58 C to 52-62 C.
+Readers 2 of 4 on every file on both. `bench` now prints three lines: the
+old `prefill` and `decode` (the token-42 stream, exact head, comparable with
+every row above) and `decode (prose)`, a greedy prose continuation through
+the two-stage head; every prose run on both boards sent 0 of 64 tokens back
+to the full head. SmolLM2's heads (576 and 960 wide) get no sketch, so its
+prose line is the exact head on the prose stream.
+
+`tests/membw` over `minicpm5-1b.pnf`, 1-4 readers, at the end of each pass:
+Pi 400 4.01 / 4.07 / 3.85 / 3.84, Pi 4B 4.01 / 3.97 / 3.84 / 3.76 GB/s
+(2026-09-24: 4.17 / 4.11 / 3.99 / 3.98 and 4.22 / 4.20 / 4.06 / 3.99).
+
+## Pi 400, gcc 14.2
+
+| file | 09-24 pp / tg | prefill | decode | prose (two-stage) | prose / decode | pp | tg |
+|---|---|---|---|---|---|---|---|
+| lfm2.5-230m | 158.0 / 23.36 | **161.1** (159.0-162.4) | **22.62** (21.42-23.33) | **28.56** (26.34-29.82) | +26.3% | +2.0% | -3.2% |
+| lfm2.5-350m | 92.8 / 15.65 | **95.0** (90.8-95.0) | **15.64** (15.03-16.09) | **18.56** (17.37-18.99) | +18.7% | +2.4% | -0.1% |
+| smollm2-135m | 165.3 / 22.14 | **164.0** (161.0-165.1) | **21.17** (20.11-21.67) | **21.07** (20.30-21.56) | -0.5% | -0.8% | -4.4% |
+| smollm2-360m | 62.9 / 8.97 | **62.8** (62.6-63.0) | **8.62** (8.59-8.73) | **8.44** (8.42-8.54) | -2.1% | -0.2% | -3.9% |
+| granite-4.0-350m | 78.3 / 12.44 | **71.9** (71.6-73.2) | **12.01** (12.00-12.12) | **13.64** (13.17-13.82) | +13.6% | **-8.2%** | -3.5% |
+| minicpm5-1b | 32.6 / 6.44 | **32.6** (31.7-32.9) | **6.30** (6.27-6.37) | **7.37** (7.17-7.43) | +17.0% | 0.0% | -2.2% |
+| qwen3.5-0.8b | 40.2 / 5.29 | **37.3** (37.1-37.7) | **5.55** (5.48-5.61) | **6.39** (6.31-6.44) | +15.1% | **-7.2%** | +4.9% |
+
+## Pi 4B, gcc 12.2
+
+| file | 09-24 pp / tg | prefill | decode | prose (two-stage) | prose / decode | pp | tg |
+|---|---|---|---|---|---|---|---|
+| lfm2.5-230m | 160.3 / 22.62 | **161.0** (159.4-161.5) | **22.64** (22.38-22.86) | **29.22** (29.14-29.32) | +29.1% | +0.4% | +0.1% |
+| lfm2.5-350m | 94.1 / 15.99 | **95.0** (92.4-95.2) | **16.01** (15.28-16.30) | **18.96** (18.08-19.13) | +18.4% | +1.0% | +0.1% |
+| smollm2-135m | 153.8 / 21.94 | **154.2** (148.2-155.7) | **21.98** (20.88-22.33) | **21.91** (21.50-22.41) | -0.3% | +0.3% | +0.2% |
+| smollm2-360m | 59.1 / 8.92 | **59.0** (58.4-59.1) | **8.92** (8.86-8.99) | **8.81** (8.76-8.97) | -1.2% | -0.2% | 0.0% |
+| granite-4.0-350m | 78.3 / 11.96 | **78.3** (76.3-79.6) | **12.45** (12.41-12.49) | **14.14** (13.97-14.17) | +13.6% | 0.0% | +4.1% |
+| minicpm5-1b | 33.7 / 6.25 | **34.4** (33.5-34.6) | **6.40** (6.29-6.57) | **7.45** (7.27-7.47) | +16.4% | +2.1% | +2.4% |
+| qwen3.5-0.8b | 40.7 / 5.54 | **40.5** (40.2-41.4) | **5.53** (5.49-5.57) | **6.38** (6.35-6.47) | +15.4% | -0.5% | -0.2% |
+
+Peak RSS, one run at `-c 4096`, MB, within 1 MB between the boards:
+lfm2.5-230m 240 (09-24: 221), lfm2.5-350m 311 (292), smollm2-135m 246 / 245
+(245), smollm2-360m 555 (555), granite-4.0-350m 442 / 443 (413),
+minicpm5-1b 740 (677), qwen3.5-0.8b 776 (703). The growth is the head's
+sketch, which `bench` builds like a chat does: 19.1 MB on both LFM2.5 files,
+29.7 on Granite, 55.4 on MiniCPM5, 73.4 on Qwen3.5 (built in 85-954 ms on
+the Pi 4B).
+
+Decode spread (max-min over median) on the three K-quant files, 09-24 ->
+today: Pi 400 Granite 6.7 -> 1.0%, MiniCPM5 7.0 -> 1.6%, Qwen3.5 8.1 ->
+2.3%; Pi 4B 6.4 -> 0.6%, 6.9 -> 4.4%, 5.8 -> 1.4%. The claims took the two
+bands out of those files. LFM2.5's q4_0 files still span 6.8-8.4% on the Pi
+400 and 2.1-6.4% on the Pi 4B, and SmolLM2-135M widened to 6.6-7.4% on one
+low run each.
+
+The Pi 4B is level with its 09-24 rows or above on every line (Granite
+decode +4.1%, MiniCPM5 +2.4% / prefill +2.1%). The Pi 400 has four lines
+below their 09-24 spreads, so they were taken apart.
+
+## The Pi 400's four slower lines: four trees, A B C D D C B A twice
+
+`~/rb-1002/ab` on `pi4`: `1e6ffaf` (the 09-24 tree), `0596bde`
+(`PN_KSLICE`), `ec5df8d` (row claims) and `eeee68c`, all gcc 14.2. One
+discarded run each, then the palindrome twice, every run started under 52 C
+(19:29-20:24, 0x0 throughout, 1800 MHz at every sample, files 100%
+resident). Medians of four:
+
+| file | | 1e6ffaf | 0596bde | ec5df8d | eeee68c |
+|---|---|---|---|---|---|
+| granite-4.0-350m | prefill | **77.2** (75.4-77.8) | 71.9 (71.1-72.6) | 72.6 (71.6-73.3) | 73.4 (72.1-73.6) |
+| | decode | 11.36 (11.30-11.49) | 11.34 (11.04-11.37) | **12.21** (11.95-12.31) | 12.00 (11.67-12.02) |
+| qwen3.5-0.8b | prefill | **40.0** (39.7-40.7) | 37.4 (37.3-37.7) | 37.2 (37.0-37.4) | 37.5 (37.2-38.4) |
+| | decode | 5.30 (5.16-5.50) | 5.25 (5.16-5.57) | **5.51** (5.46-5.54) | 5.53 (5.51-5.58) |
+| smollm2-360m | prefill | 62.9 (62.8-63.5) | 62.3 (61.3-62.9) | 62.7 (61.2-63.0) | 62.7 (61.9-63.8) |
+| | decode | 8.71 (8.57-8.83) | 8.65 (8.44-8.81) | 8.58 (8.45-8.63) | 8.73 (8.64-8.80) |
+| smollm2-135m | prefill | 165.1 (156.2-166.3) | 164.9 (164.2-165.5) | 164.7 (163.3-165.4) | 164.1 (163.9-165.0) |
+| | decode | 21.54 (20.50-22.00) | 21.55 (21.52-21.83) | 21.51 (21.34-21.64) | 21.42 (21.30-21.55) |
+
+- **The q6_k prefill loss is `0596bde`'s, on gcc 14**: Granite -6.9%,
+  Qwen3.5 -6.7% at that step, and nothing after it gives it back. Neither
+  file has a row over `PN_KSLICE_OVER` (4096): Granite's widest is 2048,
+  Qwen3.5's 3584 (`pinfer info`), so no row is sliced and this is the path's
+  presence moving gcc 14's code, the same class as gcc 12 cloning the q8_0
+  panel out of line before `00a33c8` made the sliced path its own noinline
+  function. `00a33c8` was measured on the Pi 4B's gcc 12 only (its table),
+  and the Pi 4B's q6_k prefill is level here.
+- **The claims are worth +7.7% (Granite) and +4.8% (Qwen3.5) of decode on
+  the Pi 400**, at `ec5df8d`, and level on both q8_0 files.
+- **The q8_0 decode lines are the board's day, not the code**: `1e6ffaf`
+  reads 8.71 and 21.54 in this window, where it read 8.97 and 22.14 on
+  09-24, the same 3-4% as the table. Its `membw` at two readers was 4.07
+  against 4.11, and its windows ended at 60-67 C where 09-24's two A72s
+  read 38-58 C throughout. LFM2.5-230M's -3.2% is the same: its five runs fell
+  monotonically with temperature (23.33 at 54.5 C to 21.42 at 58.9 C,
+  clock at 1800 throughout; the prose line too, 29.82 to 26.34).
+
+Then `eeee68c` against the same tree built with `-DPN_NO_KSLICE` (the A53's
+Makefile flag, given by hand), A B B A twice, 20:26-20:46, same conditions:
+
+| file | eeee68c prefill | `PN_NO_KSLICE` prefill | change | decode |
+|---|---|---|---|---|
+| granite-4.0-350m | 73.06 (72.40-73.13) | 76.54 (76.10-77.09) | **+4.8%** | 11.99 / 11.96 |
+| qwen3.5-0.8b | 37.04 (35.28-37.28) | 39.90 (39.61-40.75) | **+7.7%** | 5.55 / 5.55 |
+
+The arms do not overlap on either file. So on gcc 14 the A72 pays 5-8% of
+q6_k prefill for a path these two files never enter; the four wide files the
+path was kept for (Llama-3.2-1B, MiniCPM5-2B, LFM2.5-1.2B, Spark-X2.5-1.7B)
+were not measured on gcc 14 here, so whether gcc 14 still nets a gain is
+open. That is a kernel question for the hill-climb (gcc 14's q6_k panel
+with and without the sliced function, `tests/isabench` / objdump, and the
+four wide files on the Pi 400), not a README one. README carries the rows
+as measured and says why.
+
+Left open:
+1. `PN_KSLICE` on gcc 14 for the A72: the presence cost above, against the
+   wide files' gain, on the Pi 400. MiniCPM5-1B is one of the sliced files
+   (its `w_down` is 4608 wide) and its Pi 400 prefill is level with 09-24
+   (32.6 both) where the Pi 4B's rose 2.1%, which reads as gain and cost
+   cancelling on gcc 14; not measured apart.
+2. LFM2.5's q4_0 decode still spans 2-8% under claims on both boards.
