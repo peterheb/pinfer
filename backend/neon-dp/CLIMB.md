@@ -10534,3 +10534,248 @@ timing line. examples/intent/README.md's table says 55/60 (91.7%) for this
 adapter and its drafting note said one row of 60 moved (SmolLM2, fixed draft
 of three). Only the drafting note was changed; the adapters, the table and
 the serve command need a re-export that this pass did not do.
+
+
+# 2026-10-02: drafting against the two-stage head (pi5-8gb)
+
+The re-bench above found the length-from-agreement rule (`44743bb`) under
+`--draft 0` on `table` for three files (LFM2.5-1.2B -7.1%, Qwen3.5-0.8B
+-3.2%, MiniCPM5-1B -3.1%), where on 2026-10-01 no prompt lost. The rule was
+priced in decode steps that paid the whole exact head; a plain step now pays
+the two-stage head (`aa9e0a6`) and a verify chunk still computes every
+column's exact logits (`pn_forward` with `all` -> `chunk_logits` ->
+`pn_matmul(lm_head, T)`). Board **pi5-8gb** (8 GB, hostname `pi5-4gb`, gcc
+12.2.0), tree `6d73e74`.
+
+## Hypotheses, written before measuring or editing
+
+- **V1 (the instrument).** `tests/chunkbench` never sets `c->shortlist`, so
+  its T = 1 baseline and its `plain` column price the exact head, while
+  every plain step of a generation pays the two-stage one, and its ids are
+  arbitrary, where the head's guard is a property of the distribution
+  (`pinfer bench`'s comment: LFM2.5-350M sent back 64 of 64 on the id
+  stream). Fixed, with a prose stream and the base through the two stages,
+  every cell of the verify curve in new steps rises by the file's prose gain
+  (12-14% on these four, the re-bench table): T = 2 from ~1.2 to ~1.33-1.40,
+  T = 16 to 3.3-4.2.
+- **V2 (the rule alone, candidate a).** draftsim with the new tables will
+  still keep the one-token probe in the `all` rows: over draftwork a bare 2-3
+  id match verifies its first token 0.49 of the time, against a probe's
+  extra cost of ~0.35-0.4 of a new step. So a threshold or a shifted ladder
+  buys at most a point or two in `all` and removes `table`'s loss only by
+  giving up probes the other prompts win on. Expected: (a) alone does not
+  meet the gate.
+- **V3 (the head where the walk draws, candidate b).** The walk draws from
+  row P-1, then from the next row only if the previous draft token was
+  accepted, and every row it never reaches is a vocabulary of exact logits
+  thrown away: on a missed probe, half the head work of the chunk. Let the
+  verify forward return the chunk's final normed hidden states and the walk
+  compute each row's logits when it reaches it, through `pn_head` with the
+  same guards a plain step gets; past R rows drawn, the remaining rows go to
+  one batched exact `pn_matmul`, because a long copy is where the batched
+  head is cheap per column and the sketch pass is a whole sketch read per
+  row. Exactness: a drawn row's logits are what `pn_head` gives a plain step
+  for that hidden state (exact shortlist, estimates elsewhere, the full head
+  when either guard fires), and neither guard reads the sampler's history
+  (the best token is weighed as if already penalised), so a draw at a verify
+  row is the plain step's draw under the same argument and the same
+  identity tests. Predicted cost of a missed probe: from ~1.35 new steps to
+  body(2) + one two-stage head, ~1.10-1.15; `table`'s losses gone; `all`
+  +2-5% on every file. R is a backend number: the A72 note prices a
+  two-stage head per drafted position at 27 ms against 6-10 ms a batched
+  column on Qwen3.5-0.8B, so R there may be 0 or 1, which this pass cannot
+  measure.
+- **V4 (the held run).** On the snapshot architectures (LFM2.5's conv carry,
+  Qwen3.5's delta state) a chunk after a partial reject re-feeds the held
+  run, and rows 0..P-2 of its logits are computed and never read. V3 makes
+  them free; part of LFM2.5-1.2B's -7.1% on `table` is expected to be this.
+
+## V1: the cost curve in steps of the new decode step (22:33-23:06, 48.8 -> 64.8 C, `throttled=0x0` at every stamp)
+
+`tests/chunkbench` was as V1 says: `c->shortlist` never set, so its T = 1
+cell and its `plain` column ran the exact head, on arbitrary ids. It now
+tokenizes a prose paragraph, builds the sketch before timing, and its T = 1
+step is one token through the two-stage head with a greedy draw's guards;
+the line under the table counts the plain heads (169 of 169 through the
+shortlist on three files, 168 and 1 sent back on LFM2.5-1.2B, every run).
+The columns are `plain` (T tokens, one head at the end in two stages),
+`exact` (every row's exact logits in one batched head, which is what a
+verify chunk paid) and `exact head` (the batched head alone over T rows),
+and a line for one row in two stages. Page cache warm, one discarded run,
+five `chunkbench FILE 12`, medians of the five medians; every cell's
+min-max is within 0.11 of a step (widest: MiniCPM5-1B T = 16 exact,
+4.15-4.26).
+
+| file | step ms | exact T = 2 / 4 / 8 / 16 | same, re-bench (old step) | plain T = 2 / 4 / 8 / 16 | head over 2 / 4 / 8 / 16 rows | one row, two stages |
+|---|---|---|---|---|---|---|
+| MiniCPM5-1B q6_k | 39.12 | 1.34 / 2.03 / 2.74 / 4.18 | 1.18 / 1.76 / 2.36 / 3.70 | 1.15 / 1.71 / 2.23 / 3.30 | 0.35 / 0.45 / 0.60 / 0.90 | 0.173 |
+| Llama-3.2-1B q4_k | 57.92 | 1.33 / 2.10 / 2.63 / 3.90 | 1.24 / 1.88 / 2.37 / 3.46 | 1.14 / 1.78 / 2.15 / 3.08 | 0.32 / 0.41 / 0.53 / 0.79 | 0.146 |
+| Qwen3.5-0.8B q6_k | 47.60 | 1.31 / 1.68 / 2.22 / 3.39 | 1.25 / 1.50 / 1.92 / 2.87 | 1.12 / 1.38 / 1.73 / 2.51 | 0.36 / 0.46 / 0.62 / 0.94 | 0.193 |
+| LFM2.5-1.2B q4_0 | 50.61 | 1.30 / 1.58 / 2.25 / 3.45 | 1.21 / 1.42 / 2.05 / 3.09 | 1.15 / 1.37 / 1.98 / 2.99 | 0.24 / 0.27 / 0.29 / 0.39 | 0.086 |
+
+All thirteen T are in `tests/draftsim.py` as `CURVE`. **V1 holds**: a chunk
+of two is now 1.30-1.34 steps (V1 said 1.33-1.40), sixteen 3.39-4.18
+(3.3-4.2), and the exact head over T rows is a fifth to a third of the
+whole chunk. The batched head over two rows costs 0.24-0.36 of a step and
+one row through the two stages 0.09-0.19, so on every file a missed probe
+paid a second head for a row nothing read.
+
+## V2 and V3 in draftsim (dumps: `tests/draftbench -k 0 --dump`, 6d73e74, greedy, 192 tokens)
+
+`tests/draftsim.py` now prices a chunk in parts: body = exact - head, plus
+what the head mode costs. `--head exact` is every row of the chunk batched,
+`trailing` only the K + 1 rows the walk can draw from, batched, and `N`
+those rows one at a time in two stages, as many as the walk draws, when
+K + 1 <= N (trailing above). LFM2.5 and Qwen3.5 replay with `--snap 15`.
+`all` rows, speed-up over `--draft 0`, three policies: `rule` (today's,
+`recent3:0:2-1,4-3,8-7,16-15`), `noprobe` (nothing on a bare 2-3 id match),
+`tri` (a probe only on a trigram):
+
+| head | MiniCPM5-1B rule / noprobe / tri | Llama-3.2-1B | Qwen3.5-0.8B | LFM2.5-1.2B |
+|---|---|---|---|---|
+| exact | 1.21 / 1.17 / 1.19 | 1.15 / 1.12 / 1.12 | 1.19 / 1.18 / 1.19 | 1.14 / 1.13 / 1.13 |
+| trailing | 1.21 / 1.17 / 1.19 | 1.15 / 1.12 / 1.12 | 1.20 / 1.18 / 1.20 | 1.14 / 1.13 / 1.13 |
+| 2 | 1.22 / 1.17 / 1.20 | 1.17 / 1.12 / 1.13 | 1.22 / 1.18 / 1.21 | 1.17 / 1.13 / 1.14 |
+| 4 | 1.23 / 1.17 / 1.20 | 1.17 / 1.13 / 1.13 | 1.22 / 1.18 / 1.20 | 1.17 / 1.13 / 1.14 |
+| 8 | 1.22 / 1.17 / 1.20 | 1.17 / 1.12 / 1.13 | 1.21 / 1.17 / 1.19 | 1.17 / 1.13 / 1.14 |
+| 16 | 1.20 / 1.15 / 1.18 | 1.16 / 1.11 / 1.12 | 1.19 / 1.15 / 1.18 | 1.16 / 1.12 / 1.13 |
+
+`table` alone under the rule: exact 1.00 / 1.16 / 0.93 / 0.97, by row at 2
+1.03 / 1.18 / 1.00 / 1.00. `longest:8` with the same ladder (D5) read 1.24 /
+1.17 / 1.22 / 1.17 at N = 4, within 0.01 of the rule, and a later-starting
+ladder (`2-1,6-3,10-7,16-15`) read under the rule on three files.
+
+**V2 holds.** Under every head the rule beats both probe thresholds in `all`
+by 0.01-0.05x: the probe still pays on average, the costs moved too little
+to move the ladder, and no threshold fixes `table` without losing more
+elsewhere. The rule stays as it is. **V3 is the change**: drawing a short
+draft's rows one at a time moves every file's `all` by +0.01 to +0.03x and
+brings `table` to break-even where it lost. N = 2, 4 and 8 are within 0.01
+of each other; 16 loses, because a sixteen-row copy is cheaper batched.
+**V4** is the `trailing` row: +0.01 on Qwen3.5 alone, nothing measurable
+by itself.
+
+## V3 on the board: draftbench (23:14-00:50, 53.2 -> 66.4 C, `throttled=0x0` at every stamp)
+
+`tests/draftbench -r 5` (one discarded run, five, medians), the eight
+draftwork prompts, greedy, 192 tokens; per file the arms back to back, the
+board cooled under 55 C before each: `-k 0` and the default on `6d73e74`,
+then this tree with the line at 2 and, on the first two files, at 4. tok/s,
+with the spread draftbench prints:
+
+| file | prompt | `-k 0` | 6d73e74 | this tree | 6d73e74 vs `-k 0` | this tree vs `-k 0` | this tree vs 6d73e74 |
+|---|---|---|---|---|---|---|---|
+| MiniCPM5-1B | code | 25.25 (1.1%) | 25.93 (1.6%) | 26.51 (1.4%) | +2.7% | +5.0% | +2.2% |
+| | edit | 25.08 (0.6%) | 43.05 (1.7%) | 43.27 (0.3%) | +71.7% | +72.5% | +0.5% |
+| | extract.json | 21.97 (1.1%) | 27.37 (1.0%) | 27.30 (1.1%) | +24.6% | +24.3% | -0.3% |
+| | qa | 25.29 (1.7%) | 25.18 (2.5%) | 25.44 (0.3%) | -0.4% | +0.6% | +1.0% |
+| | quote | 24.97 (1.2%) | 31.98 (1.5%) | 32.12 (1.0%) | +28.1% | +28.6% | +0.4% |
+| | reason.think | 25.59 (1.5%) | 35.32 (1.7%) | 35.47 (1.4%) | +38.0% | +38.6% | +0.4% |
+| | summary | 24.71 (0.5%) | 25.37 (0.5%) | 25.85 (3.9%) | +2.7% | +4.6% | +1.9% |
+| | table | 24.90 (1.3%) | 24.61 (1.6%) | 25.23 (1.6%) | -1.2% | +1.3% | +2.5% |
+| | **all** | 24.66 | 30.10 | **30.41** | +22.1% | +23.3% | +1.0% |
+| Llama-3.2-1B | code | 17.19 (1.1%) | 17.75 (0.6%) | 18.10 (0.7%) | +3.3% | +5.3% | +2.0% |
+| | edit | 17.17 (1.1%) | 27.78 (1.3%) | 28.15 (0.9%) | +61.8% | +63.9% | +1.3% |
+| | extract.json | 15.07 (0.6%) | 18.23 (0.8%) | 18.13 (1.0%) | +21.0% | +20.3% | -0.5% |
+| | qa | 17.33 (0.4%) | 17.26 (0.6%) | 17.57 (0.6%) | -0.4% | +1.4% | +1.8% |
+| | quote | 16.99 (1.0%) | 24.17 (1.1%) | 24.48 (1.7%) | +42.3% | +44.1% | +1.3% |
+| | reason.think | 17.28 (0.7%) | 18.29 (0.5%) | 18.72 (0.8%) | +5.8% | +8.3% | +2.4% |
+| | summary | 16.90 (1.0%) | 17.38 (1.3%) | 17.94 (0.4%) | +2.8% | +6.2% | +3.2% |
+| | table | 16.96 (1.4%) | 19.08 (0.7%) | 19.45 (0.2%) | +12.5% | +14.7% | +1.9% |
+| | **all** | 16.85 | 19.51 | **19.83** | +15.8% | +17.7% | +1.6% |
+| Qwen3.5-0.8B | code | 20.73 (1.2%) | 24.23 (1.0%) | 24.40 (0.7%) | +16.9% | +17.7% | +0.7% |
+| | edit | 20.42 (1.4%) | 52.14 (1.8%) | 52.73 (1.3%) | +155.3% | +158.2% | +1.1% |
+| | extract.json | 18.10 (0.9%) | 23.31 (0.8%) | 23.28 (0.7%) | +28.8% | +28.6% | -0.1% |
+| | qa | 20.36 (2.2%) | 20.11 (1.5%) | 20.36 (0.5%) | -1.2% | 0.0% | +1.2% |
+| | quote | 20.49 (1.9%) | 26.92 (1.2%) | 27.43 (0.3%) | +31.4% | +33.9% | +1.9% |
+| | reason.think | 20.66 (2.0%) | 22.68 (1.5%) | 23.15 (0.9%) | +9.8% | +12.1% | +2.1% |
+| | summary | 20.29 (2.1%) | 21.61 (1.1%) | 22.02 (0.9%) | +6.5% | +8.5% | +1.9% |
+| | table | 20.35 (1.8%) | 19.20 (0.7%) | 20.54 (0.9%) | **-5.7%** | +0.9% | +7.0% |
+| | **all** | 20.11 | 24.30 | **24.80** | +20.8% | +23.3% | +2.1% |
+| LFM2.5-1.2B | code | 19.78 (0.7%) | 20.74 (0.9%) | 21.05 (0.2%) | +4.9% | +6.4% | +1.5% |
+| | edit | 19.63 (0.8%) | 41.26 (1.6%) | 41.75 (2.1%) | +110.2% | +112.7% | +1.2% |
+| | extract.json | 17.44 (1.1%) | 22.67 (0.9%) | 22.64 (0.9%) | +30.0% | +29.8% | -0.1% |
+| | qa | 19.60 (0.4%) | 19.55 (1.2%) | 19.67 (1.2%) | -0.3% | +0.4% | +0.6% |
+| | quote | 19.54 (1.2%) | 24.88 (0.5%) | 25.17 (1.9%) | +27.3% | +28.8% | +1.2% |
+| | reason.think | 19.81 (0.7%) | 19.70 (0.8%) | 20.10 (0.6%) | -0.6% | +1.5% | +2.0% |
+| | summary | 19.43 (0.1%) | 19.94 (0.1%) | 20.01 (0.6%) | +2.6% | +3.0% | +0.4% |
+| | table | 19.68 (1.7%) | 18.79 (1.4%) | 19.43 (0.6%) | **-4.5%** | -1.3% | +3.4% |
+| | **all** | 19.29 | 22.34 | **22.66** | +15.8% | +17.5% | +1.4% |
+
+Every hash of this tree equals 6d73e74's at the default, cell for cell: the
+answers did not move, only their cost. On this board 6d73e74 lost to `-k 0`
+beyond both spreads on `table` for Qwen3.5-0.8B (-5.7%) and LFM2.5-1.2B
+(-4.5%); MiniCPM5-1B's -1.2% sits inside its spreads here (pi5c read -3.1%,
+with a different answer). This tree has no cell under `-k 0` beyond its
+spread: the lowest is LFM2.5-1.2B's `table`, -1.3% against a `-k 0` spread
+of 1.7%. `all` rose on every file, +1.0% to +2.1%, and 28 of 32 cells rose;
+the four that fell (`extract.json`, -0.1 to -0.5%) are inside their
+spreads.
+
+Against V3's prediction: a missed probe is now plain(2), 1.12-1.15 steps
+(predicted 1.10-1.15); `table`'s losses are gone (predicted); `all` moved
++1.0-2.1%, under the +2-5% predicted, and in line with draftsim's
++0.01-0.03x on a 1.15-1.22x base. LFM2.5-1.2B keeps the largest share of its
+old loss because a missed probe on a snapshot architecture also puts the
+held token back at the head of the next chunk: it pays plain(2) on the next
+step as well.
+
+**The line at four changed answers.** At 4, MiniCPM5-1B read `all` 30.55
+with the same eight hashes. Llama-3.2-1B read `all` 19.31, and its greedy
+answers to `qa`, `quote`, `reason.think` and `table` differ from the
+default's (`quote` 19.95 tok/s, a different and less copyable answer). A
+draft of three is four rows; batched, Llama's q6_k head takes the panel at
+T = 4 (K1 above: the decode dot per column only to T = 3), and row by row
+it takes the decode dot, whose blocks sum in another order: the same
+integer sums, a different last bit, and greedy near-ties that land the
+other way. The by-row answer is the one a plain step's head gives that
+hidden state, but it is not the batched head's, and `PN_HEAD=exact`, which
+batches, would no longer reproduce the default. At two rows both are the
+decode dot. draftsim puts 2 and 4 within 0.01x of each other, so the line
+is **2**, `pn_k_verify_by_row` in backend/neon-dp/kernels.c. neon, ref and
+avx2 return 0, the batched head, because none of them is measured.
+
+**What the Pi 4 needs.** The sketch pass costs more per row on the A72 (no
+SDOT, three readers for 88% of the bus). A planning figure of 27 ms a row
+against 6-10 ms a batched column on Qwen3.5-0.8B is not a measurement in
+this tree. With this tree's `tests/chunkbench` on a Pi 4B or Pi 400, the
+`exact head` cells at 1 and 2 rows and the `one row in two stages` line
+make the comparison: by row is never worse on a probe while two rows in
+two stages cost no more than the batched head over two, and wins on a
+missed one while one row does. Then `tests/draftsim.py` with that board's
+curves at `--head trailing`, `2` and `4`, and draftbench to confirm, before
+backend/neon/kernels.c returns anything but 0.
+
+## Gates on the committed form (00:50-02:01, 56.0 -> 60.9 C, `throttled=0x0` both ends)
+
+The tree with `pn_k_verify_by_row` returning 2 (no environment override),
+built on pi5-8gb. draftbench over the eight prompts, (prompt, tokens out,
+id hash) compared:
+
+| file | greedy | `--temp 0.7 --seed 7` | `--temp 0.7 --seed 11` |
+|---|---|---|---|
+| SmolLM2-135M f32, `-k 0` vs default | identical (494 / 253 in 246) | identical | identical |
+| LFM2.5-230M f32, `-k 0` vs default | identical (450 / 249 in 217) | identical | identical |
+| MiniCPM5-1B, `PN_HEAD=exact` vs default, drafting on | identical | identical | identical |
+| Llama-3.2-1B, same | identical | identical | identical |
+| Qwen3.5-0.8B, same | identical | identical | identical |
+| LFM2.5-1.2B, same | identical | identical | identical |
+| each of the four, 6d73e74 vs this tree, drafting on | identical | identical | identical |
+
+The f32 files have no sketch (an f32 head is not on the int8 path), so they
+check the new forward (`pn_forward_hidden`, the last layer keeping only the
+rows the walk can draw from) and the batched head over those rows; drafted
+and accepted counts are the 2026-10-02 f32 section's to the token. The
+`PN_HEAD=exact` rows check the by-row head: 12 of 12 comparisons
+identical, 96 answers, with 433-750 tokens drafted per comparison. The
+6d73e74 rows say the change moved no answer at all on these files.
+`tests/snapcheck` (LFM2.5-350M, Qwen3.5-0.8B, Spark-X2.5-1.7B) and
+`tests/kcheck` (MiniCPM5-1B, Llama-3.2-1B, LFM2.5-1.2B) on the board: 0
+failures. `make check` on the desktop (avx2, where the line is 0): exit 0.
+
+Not explained here: on this board Qwen3.5-0.8B's `-k 0` row reads 20.11
+tok/s over the eight prompts, where pi5c read 17.35 on the same tree that
+afternoon (the re-bench section above already noted pi5c's Qwen `-k 0`
+gaining 1.4% where bench's prose line gains 12.7%). The other three files
+read 0.4-3.4% above pi5c. README's drafting table now carries this board's
+numbers, both columns from the same session.

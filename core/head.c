@@ -378,10 +378,13 @@ static int two_stage(pn_ctx *c, const float *x, float *out) {
     return 1;
 }
 
+int pn_head_two_stage(pn_ctx *c) {
+    if (!c->shortlist || c->lora) return 0;
+    if (!c->head) c->head = head_build(c);
+    return c->head->q != NULL;
+}
+
 void pn_head(pn_ctx *c, const float *x, float *out) {
-    if (c->shortlist && !c->lora) {
-        if (!c->head) c->head = head_build(c);
-        if (c->head->q && two_stage(c, x, out)) return;
-    }
+    if (pn_head_two_stage(c) && two_stage(c, x, out)) return;
     pn_matmul(c, out, x, &c->m->lm_head, 1);
 }

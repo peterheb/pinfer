@@ -15,6 +15,7 @@
  * neither caller has to learn about it.
  */
 #include "pinfer.h"
+#include "kernels.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -46,13 +47,17 @@ static int is_eos(const pn_model *m, int32_t tok) {
  * exact head, and so its numbers do not move. That reading was a decision
  * taken on 2026-10-02, recorded with the measurements in
  * backend/neon-dp/CLIMB.md. A caller added here must only ever draw. */
-static float *gen_forward(pn_gen *g, const int32_t *toks, uint32_t n) {
+static void gen_head_on(pn_gen *g) {
     pn_ctx *c = g->ctx;
     c->shortlist = !g->keep && !g->exact && !g->jm;
     c->shortlist_temp = pn_sampler_tail_temp(g->samp, &c->shortlist_repeat,
                                              &c->shortlist_presence);
-    float *logits = pn_forward(c, toks, n, NULL);
-    c->shortlist = 0;
+}
+
+static float *gen_forward(pn_gen *g, const int32_t *toks, uint32_t n) {
+    gen_head_on(g);
+    float *logits = pn_forward(g->ctx, toks, n, NULL);
+    g->ctx->shortlist = 0;
     return logits;
 }
 
@@ -205,30 +210,41 @@ static int emit_pending(pn_gen *g, int32_t *out, int max_out) {
  * the feature costs nothing.
  *
  * The verify step is the M6 primitive. Forward [held..., d0 ... d(k-1)] as
- * one chunk asking for every position's logits, then walk the chunk sampling
- * from each in turn: a draft token survives only if the draw at its position
- * is that token. Every token handed back is therefore a draw from the model's
- * own distribution at its own position, so this is exact under sampling, not
- * an approximation of it; under temperature zero it is the same argmax the
+ * one chunk, then walk it sampling from each drafted position's logits in
+ * turn: a draft token survives only if the draw at its position is that
+ * token. Every token handed back is therefore a draw from the model's own
+ * distribution at its own position, so this is exact under sampling, not an
+ * approximation of it; under temperature zero it is the same argmax the
  * single-token loop would have taken. It even draws the same random numbers,
  * because there is exactly one pn_sample call per token produced either way.
  *
  * What makes it pay is that a chunk of T costs far less than T decode steps -
- * the weights are read once either way. Measured on a Pi 5, one verify chunk
- * in decode steps of the same file (tests/chunkbench, neon-dp, the `verify`
- * column, which runs the per-position lm_head a verifier needs;
- * backend/neon-dp/CLIMB.md, 2026-10-01):
+ * the weights are read once either way. The head is the part that differs: a
+ * plain step's head answers in two stages (core/head.c), and a chunk's rows
+ * either go through that same head one at a time as the walk reaches them,
+ * or all through one batched exact head. Measured on a Pi 5, in decode steps
+ * as a generation pays them (tests/chunkbench, neon-dp; backend/neon-dp/
+ * CLIMB.md, 2026-10-02), a chunk with one row through the two stages, then
+ * with every row through the batched exact head, and what one more row costs
+ * in two stages:
  *
- *   T                          2      4      8     16
- *   MiniCPM5-1B   q6_k       1.18   1.82   2.43   3.77
- *   Llama-3.2-1B  q4_k       1.16   1.91   2.42   3.52
- *   Qwen3.5-0.8B  q6_k       1.20   1.50   1.96   3.01
- *   LFM2.5-1.2B   q4_0       1.20   1.42   2.04   3.12
+ *   T                       2          4          8          16       a row
+ *   MiniCPM5-1B   q6_k   1.15 1.34  1.71 2.03  2.23 2.74  3.30 4.18   0.17
+ *   Llama-3.2-1B  q4_k   1.14 1.33  1.78 2.10  2.15 2.63  3.08 3.90   0.15
+ *   Qwen3.5-0.8B  q6_k   1.12 1.31  1.38 1.68  1.73 2.22  2.51 3.39   0.19
+ *   LFM2.5-1.2B   q4_0   1.15 1.30  1.37 1.58  1.98 2.25  2.99 3.45   0.09
  *
- * Two things in that table decide how many tokens to propose. A chunk of two
- * is a fifth of a step more than the step that had to happen anyway, so one
- * drafted token is nearly free to try. And a long chunk is three steps or
- * more, so it has to be likely to verify. What says how likely is how far
+ * A one-token probe therefore goes row by row: when it misses it pays an
+ * eighth to a seventh of a step over the step that had to happen anyway, and
+ * when it hits, its two rows cost what the batched head over two would
+ * (0.17-0.39 of a step against 0.24-0.36). A longer draft is a copy that
+ * mostly verifies, where the batched head is cheaper per row than a sketch
+ * pass per row; where that line falls is a backend's own measurement
+ * (pn_k_verify_by_row).
+ *
+ * Two things in that table decide how many tokens to propose. One drafted
+ * token is nearly free to try. And a long chunk is three steps or more, so
+ * it has to be likely to verify. What says how likely is how far
  * back the match goes. Over forty answers to tests/draftwork (five models,
  * eight prompts), the share of matches whose continuation the model then
  * really produced for at least r tokens:
@@ -289,6 +305,14 @@ static int emit_pending(pn_gen *g, int32_t *out, int max_out) {
  * four is up to nine tenths of one. On `edit`, which is the copy, the rule is 15 to 57%
  * ahead of three. LFM2.5 gains least because its chunk of four is already
  * cheap and because it cannot rewind, which is the held run above.
+ *
+ * Those columns paid the exact head everywhere. With a plain step's head in
+ * two stages and a probe's rows drawn one at a time, the same bench on a
+ * Pi 5 (pi5-8gb, CLIMB.md, 2026-10-02) reads --draft 0 / this rule: 24.7 /
+ * 30.4, 16.9 / 19.8, 20.1 / 24.8 and 19.3 / 22.7, in the order above, and no
+ * prompt under --draft 0 by more than its spread. While a probe's two rows
+ * went through the batched exact head, `table` read 4.5-5.7% under it on
+ * LFM2.5 and Qwen3.5.
  */
 
 /* Two tables of 16384 slots: 128 KB per generation, which is nothing beside a
@@ -599,12 +623,14 @@ static int step_look(pn_gen *g, int32_t *out, int max_out) {
         return n_out;
     }
 
-    /* A row per chunk position is up to a megabyte each, so the block is as
-     * long as the longest chunk so far and no longer: a chat that only ever
+    /* A row per position the walk can draw from - the last held token's and
+     * each drafted one's - is up to a megabyte each, so the block is as long
+     * as the longest draft so far and no longer: a chat that only ever
      * probes holds two rows of it, not sixteen. */
-    if (P + nd > L->all_rows) {
+    int rows = nd + 1;
+    if (rows > L->all_rows) {
         free(L->all);
-        L->all_rows = P + nd;
+        L->all_rows = rows;
         L->all = pn_alloc((size_t)L->all_rows * m->vocab * sizeof(float));
     }
     if (L->need_snap && !L->snap) L->snap = pn_snap_new(c, 0);
@@ -618,12 +644,27 @@ static int step_look(pn_gen *g, int32_t *out, int max_out) {
      * and a model that has one rewinds by position below. */
     if (L->need_snap) pn_snap_take(L->snap, c);
     double t0 = pn_time_ms();
-    g->logits = pn_forward(c, chunk, (uint32_t)(P + nd), L->all);
-    g->ms_decode += pn_time_ms() - t0;
+    const float *xn = pn_forward_hidden(c, chunk, (uint32_t)(P + nd), (uint32_t)rows);
+    /* Which head the rows get. The walk below reads row j+1 only if the draw
+     * at row j accepted d[j], so a missed draft leaves most of its rows
+     * unread, and a short draft is a bet that misses half the time (the
+     * agreement table above). Its rows therefore go through the head one at
+     * a time as the walk reaches them, each in two stages with the guards a
+     * plain step's head has (core/head.c) - which read nothing of the
+     * sampler's history, so a row's draw is what a plain step would draw from
+     * that hidden state. A long draft is a copy that mostly verifies, and
+     * there one batched exact head over every row is cheaper than a sketch
+     * pass per row. Where the line falls is the backend's measurement
+     * (pn_k_verify_by_row). g->logits is left as it was: a verify ends
+     * holding a token or finished, so the next draw is from a row of the
+     * next verify or from what look_commit computes. */
+    gen_head_on(g);
+    int by_row = rows <= (int)pn_k_verify_by_row() && pn_head_two_stage(c);
+    if (!by_row) pn_matmul(c, L->all, xn, &m->lm_head, (uint32_t)rows);
     g->n_drafted += nd;
     g->n_verify++;
 
-    /* The walk. Row P-1+j is the distribution for the position d[j] sits at,
+    /* The walk. Row j is the distribution for the position d[j] sits at,
      * so a draft token is accepted exactly when the draw there is that token
      * and the next row becomes the one to draw from. The final draw - at the
      * divergence, or off the end of a draft that verified whole - is a token
@@ -631,7 +672,8 @@ static int step_look(pn_gen *g, int32_t *out, int max_out) {
     int j = 0, eos = 0, hit = 0;
     int32_t s = 0;
     for (;;) {
-        float *lg = L->all + (size_t)(P - 1 + j) * m->vocab;
+        float *lg = L->all + (size_t)j * m->vocab;
+        if (by_row) pn_head(c, xn + (size_t)j * m->hidden, lg);
         if (g->keep) {
             memcpy(g->keep + (size_t)n_out * m->vocab, lg,
                    (size_t)m->vocab * sizeof(float));
@@ -650,6 +692,8 @@ static int step_look(pn_gen *g, int32_t *out, int max_out) {
         n_out++;
         if (!hit) break;
     }
+    c->shortlist = 0;
+    g->ms_decode += pn_time_ms() - t0;      /* the forward and every head the walk ran */
 
     /* Take the rejected tail back out. `want` is the position after the last
      * token that survived - the held run plus j drafted, plus the stop token

@@ -313,6 +313,12 @@ void     pn_snap_free(pn_snap *s);
  * position's logits (owned by the context). If `all` is non-NULL it receives
  * every position's logits, [n][vocab]. */
 float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all);
+/* Run n tokens and hand back the final-normed hidden state of the last
+ * `keep` positions, [keep][hidden] in c->xn until the next forward, with no
+ * head run: the caller puts the rows it needs through pn_head (a verify
+ * chunk's walk). keep is at most the last chunk's length. */
+const float *pn_forward_hidden(pn_ctx *c, const int32_t *tokens, uint32_t n,
+                               uint32_t keep);
 
 /* The embedding forward: the whole input from an empty context, and the
  * final-normed hidden state of its last position into out[hidden] - the
@@ -379,6 +385,9 @@ int  pn_matmul_rows(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
  * Every one exact, unless c->shortlist says the caller only samples - see
  * core/head.c for what it gets then. */
 void   pn_head(pn_ctx *c, const float *x, float *out);
+/* Whether pn_head would try two stages now: c->shortlist set, no adapter
+ * bound, and the file has a sketch (built on this call if not yet). */
+int    pn_head_two_stage(pn_ctx *c);
 void   pn_head_free(struct pn_head *h);
 /* Build the sketch now, not inside the first token: its bytes, 0 for none. */
 size_t pn_head_prepare(pn_ctx *c, double *build_ms);

@@ -1736,6 +1736,12 @@ int pn_k_sketch_threads(int n_pool) {
     return v < 1 ? 1 : v;
 }
 
+/* Not measured on this backend: every verify keeps the batched exact head.
+ * The sketch pass is dearer per row here than on neon-dp (no SDOT, three
+ * readers for 88% of the bus), so the line neon-dp draws does not carry;
+ * tests/chunkbench's head line and tests/draftsim.py on a Pi 4 decide it. */
+uint32_t pn_k_verify_by_row(void) { return 0; }
+
 
 /* The first pass of the two-stage head (kernels.h has the layout, core/head.c
  * the reason). No SDOT on this ISA: a code is 0..3 and an activation is an

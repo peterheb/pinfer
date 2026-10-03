@@ -527,13 +527,15 @@ appeared, proposes the tokens that followed it, and checks them all in one
 forward pass. How many it proposes depends on how much of the context agrees
 with the match: one token on a bare trigram, three once four ids agree, then
 seven and fifteen, so a copy that keeps verifying doubles its way up and a
-false alarm costs a fifth of a step. On a Pi 5 a chunk of two costs 1.2 decode
-steps, a chunk of four 1.4 to 1.9 and a chunk of sixteen 2.9 to 3.7, depending
-on the file's weight type (`tests/chunkbench`, 2026-10-02; the 1.30 for a chunk
-of four quoted here before was measured on a q4_1 build of MiniCPM5-1B, and
-the q6_k and q4_k files that ship measure 1.76 and 1.88). A drafted token is kept only
-if the draw at its own position is that
-token, so the answer is the answer the single-token loop would have given:
+false alarm costs an eighth to a seventh of a step. A one-token probe's rows
+go through the same two-stage head a decode step uses, one at a time as the
+check reaches them, so a probe that misses pays for one row; a longer draft
+is a copy that mostly verifies, and its rows go through one batched exact
+head. On a Pi 5, in decode steps through the two-stage head, a missed probe
+costs 1.12 to 1.15, a chunk of four 1.6 to 2.1 and a chunk of sixteen 3.4 to
+4.2, depending on the file's weight type (`tests/chunkbench`, `pi5-8gb`,
+2026-10-02). A drafted token is kept only if the draw at its own position is
+that token, so the answer is the answer the single-token loop would have given:
 identical in fp32, under temperature 0 and under sampling alike, because
 there is one draw per token either way. In int8 a verify chunk of four or
 more sums a row's blocks in a different order from the decode kernel, and a
@@ -541,16 +543,16 @@ near-tie can land the other way — under the old fixed draft of three the
 intent example saw 1 to 3 of 60 answers move, and today its 60 come out the
 same with drafting on and off. Eight prompts of the kind a person types (`tests/draftwork`: edit a
 function, quote from a notice, fill a table, extract JSON, summarise, a plain
-question, write a class, reason then answer), greedy, on a Pi 5 (`pi5c`,
+question, write a class, reason then answer), greedy, on a Pi 5 (`pi5-8gb`,
 2026-10-02, `tests/draftbench -r 5`), decode tok/s over all eight and on the
 two ends of the range, both columns through the two-stage head:
 
 ```
                  --draft 0   default    edit    plain question
-MiniCPM5-1B        24.8       30.2      43.2       25.4
-Llama-3.2-1B       16.3       18.8      27.0       16.6
-Qwen3.5-0.8B       17.4       21.6      47.4       18.1
-LFM2.5-1.2B        18.7       21.3      39.5       18.7
+MiniCPM5-1B        24.7       30.4      43.3       25.4
+Llama-3.2-1B       16.9       19.8      28.2       17.6
+Qwen3.5-0.8B       20.1       24.8      52.7       20.4
+LFM2.5-1.2B        19.3       22.7      41.8       19.7
 ```
 
 and `pinfer bench`'s last line, where the model is asked to copy 500 tokens
@@ -558,11 +560,12 @@ of text back, is what the technique is worth at its ceiling: 62.9 tok/s on
 MiniCPM5-1B against 24.3 for the same head without a draft (109 of 128
 drafted tokens accepted), and 266 against 61.1 on LFM2.5-350M (119 of 119).
 An answer with nothing to copy still gets the odd one-token probe, and
-measures within 2.5% of `--draft 0` either way (−1.4% to +2.4% on the
-`plain question` prompt). The two-stage head made a decode step cheaper and
-not a verify chunk, which reads every column's exact logits, so a prompt the
-drafter keeps missing on can now lose: LFM2.5-1.2B's `table` writes the same
-answer 7% slower than at `--draft 0` (17.7 against 19.0 tok/s).
+measures 0.0% to +1.4% against `--draft 0` on the `plain question` prompt.
+No prompt of the eight is slower than at `--draft 0` by more than its
+run-to-run spread; the closest is LFM2.5-1.2B's `table`, −1.3% against a
+spread of 1.7%. While a probe's rows still went through the batched exact
+head, a missed one paid for two rows, and that `table` answer was 4.5% (Qwen3.5-0.8B
+5.7%) slower than at `--draft 0`.
 `--draft K` caps the draft at K tokens, `--draft 0` turns it off, and a
 request may send its own `draft`.
 
