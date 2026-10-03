@@ -1249,3 +1249,30 @@ So the branch as it stands (R) is prefill -6.5 to -11.5% against main,
 from the chunk, GeGLU and SiLU, with decode flat; the 0.25 ms spin was
 another 10-17 points of that on this box, left on the table on purpose.
 `tests/kcheck` 0 failures; `make check` passes whole.
+
+---
+
+# 2026-10-03 — README's Ryzen rows re-benched on `e8e8894`
+
+Not a climb. The 9950X (WSL2, gcc 15), `pinfer bench -t 16 --draft 0`, one
+warm-up and seven `--no-warm` runs, medians (min-max), tok/s:
+
+| file | prefill | decode (exact head) | decode (prose, two-stage) |
+|---|---|---|---|
+| minicpm5-1b | 1515.8 (1489.4-1542.8) | 104.9 (103.2-105.9) | 113.7 (112.4-115.3) |
+| lfm2.5-1.2b | 1165.4 (1133.5-1199.5) | 91.3 (86.6-92.1) | 100.1 (98.8-101.1) |
+| spark-x2.5-1.7b | 706.0 (702.9-711.2) | 44.2 (43.0-44.6) | 46.5 (45.7-46.9) |
+
+1-5% under the 2026-09-24 rows (1534 / 108.8, 1213 / 95.6, 731 / 45.4).
+`0596bde` (the pre-row-claims tree, `avx2` claim 0 then as now) alternated
+with `e8e8894` in one window, old new new old x3, two files:
+
+| file | prefill old / new | decode old / new |
+|---|---|---|
+| minicpm5-1b | 1540.5 (1506.5-1579.0) / 1525.0 (1510.8-1571.9) | 106.2 (105.5-108.1) / 104.0 (102.1-106.3) |
+| lfm2.5-1.2b | 1184.9 (1157.4-1193.8) / 1164.3 (1149.2-1211.3) | 91.2 (90.9-92.6) / 91.2 (86.0-91.9) |
+
+So most of the gap to 09-24 is the box on the day; MiniCPM5-1B's decode
+is 2% apart inside overlapping ranges, not established either way. Since
+`ec5df8d` every matmul on this backend runs through the per-thread cursor
+(a static split, claim 0); that path has not been priced on its own here.

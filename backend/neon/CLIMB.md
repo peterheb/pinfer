@@ -4445,3 +4445,24 @@ So the fix is one attribute: `pn_pack_panel_q6k` always inlined, like
 77.1 against the re-bench's 77.2 for `1e6ffaf`; Qwen3.5 39.9 against 40.0), adds
 3-10% on top to the wide files that take q6_k slices, and leaves the Pi 4B
 and the A53 build where they were.
+
+---
+
+# 2026-10-03 — the Pi 400's three q6_k rows re-benched on `e8e8894` (after the q6_k pack fix)
+
+Not a climb. README's Pi 400 Granite, MiniCPM5-1B and Qwen3.5 rows were
+taken on `eeee68c`, before the q6_k pack was always inlined. Re-run on
+`e8e8894` with the re-bench section's own `rb.sh` (copied to `~/rb-1003`):
+caches dropped, file read once, one discarded run and five
+`pinfer bench --no-warm --draft 0`, every run started at or under 52 C
+(`COOLFILE=52 COOLRUN=52`). 1800 MHz at every 0.5 s sample, `get_throttled`
+0x0 at both ends, 44.8-61.3 C. `tests/kcheck` 0 failures.
+
+| file | prefill (5 runs) | median | decode | two-stage | `eeee68c` prefill |
+|---|---|---|---|---|---|
+| granite-4.0-350m | 77.1 77.1 78.1 78.5 78.6 | **78.1** | 12.6 | 14.1 | 71.9 |
+| minicpm5-1b | 32.3 32.5 32.8 33.8 33.9 | **32.8** | 6.4 | 7.3 | 32.6 |
+| qwen3.5-0.8b | 37.1 39.7 39.9 40.0 40.8 | **39.9** | 5.6 | 6.4 | 37.3 |
+
+Granite and Qwen3.5 are back where `1e6ffaf` read them (78.3, 40.2);
+MiniCPM5-1B, whose q6_k rows are a smaller share, moved inside its spread.

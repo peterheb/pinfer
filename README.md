@@ -315,11 +315,14 @@ whose 576- and 960-wide heads are too narrow to get a sketch (that column
 is their exact head on the prose stream). The Pi 400 and the Pi 4B are the
 same core and clock on different compilers. Their decode lands within 4%,
 the Pi 4B ahead on six files of seven, its windows ending 5–8 °C cooler;
-their prefill within 9%, and there the compiler shows: gcc 14 on the Pi 400
-is 6% ahead on the two q8_0 files and 9% behind on the two q6_k files,
-mostly because on gcc 14 the `PN_KSLICE` path's presence costs the q6_k panel 5–8%
-on rows it never slices (an A72 build without it reads Granite 4.0-350m at
-76–77 tok/s against 72–73; `backend/neon/CLIMB.md`, 2026-10-02). Row claims
+their prefill within 5%, and there the compiler shows: gcc 14 on the Pi 400
+is 6% ahead on the two q8_0 files and 0-5% behind on the q6_k ones. The
+Granite, MiniCPM5-1B and Qwen3.5 rows of the Pi 400 table are from tree
+`e8e8894`, 2026-10-03, the same protocol: on `eeee68c` gcc 14 had read
+Granite 4.0-350m at 71.9 and Qwen3.5-0.8B at 37.3, because the `PN_KSLICE`
+path's second call kept the q6_k pack out of line and gcc 14 then built the
+panel's inner loop without its interleave; the pack is always inlined now
+(`backend/neon/CLIMB.md`, "gcc 14's q6_k prefill under `PN_KSLICE`"). Row claims
 narrowed the bimodal decode on the K-quant files, whose five runs now span
 0.6–4.4% where they spanned 6–8%; LFM2.5's q4_0 files still span 2–8%. Peak
 RSS decides whether a file runs on the Pi 3 at all; on the two 4 GB boards
@@ -334,9 +337,9 @@ head's sketch, 19–73 MB, built at load.
 | LFM2.5-350M q4_0 | 231.9 MB | 95.0 | 15.6 | 18.6 | 311 MB |
 | SmolLM2-135M q8_0 | 145.3 MB | 164.0 | 21.2 | 21.1 | 246 MB |
 | SmolLM2-360M q8_0 | 385.8 MB | 62.8 | 8.6 | 8.4 | 555 MB |
-| Granite 4.0-350m q6_k | 289.2 MB | 71.9 | 12.0 | 13.6 | 442 MB |
-| MiniCPM5-1B q4_k/q6_k | 570.1 MB | 32.6 | 6.3 | 7.4 | 740 MB |
-| Qwen3.5-0.8B q6_k | 620.4 MB | 37.3 | 5.5 | 6.4 | 776 MB |
+| Granite 4.0-350m q6_k | 289.2 MB | 78.1 | 12.6 | 14.1 | 442 MB |
+| MiniCPM5-1B q4_k/q6_k | 570.1 MB | 32.8 | 6.4 | 7.3 | 740 MB |
+| Qwen3.5-0.8B q6_k | 620.4 MB | 39.9 | 5.6 | 6.4 | 776 MB |
 
 | Pi 4B (4× A72), gcc 12.2, `membw` 4.01 GB/s | read/token | prefill | decode | two-stage | RSS |
 |---|---|---|---|---|---|
@@ -441,12 +444,20 @@ formats read at two cores is not the instrument it was.
 | Mac mini M4 Pro | `neon-dp` | granite-4.0-1b q4_1 | 394 tok/s | 48.2 tok/s |
 | Mac mini M4 Pro | `neon-dp` | granite-4.2-3b q4_1 | 208 tok/s | 39.4 tok/s |
 | x86-64, 32 cores, gcc | `ref` | MiniCPM5-1B | 146 tok/s | 68 tok/s |
-| Ryzen 9 9950X, 16 cores, WSL2, gcc 15 | `avx2` | MiniCPM5-1B q4_k/q6_k | 1534 tok/s | 108.8 tok/s |
-| Ryzen 9 9950X | `avx2` | LFM2.5-1.2B QAD q4_0 | 1213 tok/s | 95.6 tok/s |
-| Ryzen 9 9950X | `avx2` | Spark-X2.5-1.7B q6_k | 731 tok/s | 45.4 tok/s |
+| Ryzen 9 9950X, 16 cores, WSL2, gcc 15 | `avx2` | MiniCPM5-1B q4_k/q6_k | 1516 tok/s | 104.9 tok/s |
+| Ryzen 9 9950X | `avx2` | LFM2.5-1.2B QAD q4_0 | 1165 tok/s | 91.3 tok/s |
+| Ryzen 9 9950X | `avx2` | Spark-X2.5-1.7B q6_k | 706 tok/s | 44.2 tok/s |
 
-The Ryzen rows are 2026-09-24 on tree `8e02a92` (`pinfer bench -t 16`, one
-warm-up then seven `--no-warm` runs, medians; WSL2 timing spreads 3-9% a run).
+The Ryzen rows are 2026-10-03 on tree `e8e8894` (`pinfer bench -t 16 --draft 0`,
+one warm-up then seven `--no-warm` runs, medians; WSL2 timing spreads 3-9% a run).
+Decode is the exact head on the bench's old stream, like every decode column
+here; through the two-stage head (`decode (prose)`) the three read 113.7,
+100.1 and 46.5 tok/s. They are 1-5% under the 2026-09-24 rows, and most of
+that is the box on the day: the `8e02a92`-era binary (`0596bde`) alternated
+with this tree in one window, three rounds, read LFM2.5-1.2B's decode level
+(91.2 against 91.2) and MiniCPM5-1B's 2% apart inside overlapping ranges
+(104.0, 102.1-106.3, against 106.2, 105.5-108.1), prefill 1.0-1.3% apart
+inside each other's ranges.
 They moved 15-28% of prefill since 2026-09-18 on a chunk of 128 columns and a
 vector SiLU and GeGLU (`backend/avx2/CLIMB.md`). 2026-09-18 was the day `avx2`
 got real kernels for q4_0, q4_k
