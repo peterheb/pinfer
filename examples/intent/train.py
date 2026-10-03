@@ -44,8 +44,7 @@ def targets_for(model_pnf, override):
         return [t.strip() for t in override.split(",") if t.strip()]
     sys.path.insert(0, os.path.join(ROOT, "tools"))     # the tree's own copy
     from pinfer_tools.export_lora import lora_targets
-    return lora_targets(model_pnf if os.path.isabs(model_pnf)
-                        else os.path.join(ROOT, model_pnf))
+    return lora_targets(model_pnf)
 
 
 def load(path):
@@ -158,13 +157,17 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--threads", type=int, default=16, help="CPU only")
     ap.add_argument("--device", default="auto")
-    ap.add_argument("--model", default=os.path.join("models", "smollm2-360m.pnf"))
+    ap.add_argument("--model", default=os.path.join(ROOT, "models", "smollm2-360m.pnf"),
+                    help="the .pnf the adapter will be served on, relative to "
+                         "where you run this")
     ap.add_argument("--pinfer", default="./pinfer")
     ap.add_argument("--targets", default=None,
                     help="comma-separated module names; the default is "
                          "what `pinfer-tools lora-targets` prints for --model")
     ap.add_argument("--no-verify", action="store_true")
     a = ap.parse_args(argv)
+    # relative to the caller, as a shell user means it; the engine runs from ROOT
+    a.model = os.path.abspath(a.model)
 
     import torch
     from peft import LoraConfig, get_peft_model
@@ -240,7 +243,8 @@ def main(argv=None):
     model.save_pretrained(a.out)
     print("adapter -> %s  (%.0f s total)" % (a.out, time.time() - t0))
     print("next: pinfer-tools export-lora %s %s -o %s"
-          % (a.model, a.out, os.path.join(HERE, "intent-smollm2-360m.pna")))
+          % (a.model, a.out, os.path.join(HERE, "intent-%s.pna"
+                 % os.path.splitext(os.path.basename(a.model))[0])))
     return 0
 
 

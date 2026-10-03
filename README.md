@@ -1665,7 +1665,7 @@ that compares against HuggingFace at the hook point rather than assuming:
 | PEFT vs the numpy reference, f32 `A`/`B` | 1.2e-4 |
 | PEFT vs the numpy reference, q8_0 `A`/`B` | 1.4e-2 |
 
-    python3 tests/adapters_check.py --work /tmp/adapters
+    python3 tests/adapters_check.py --hf-dir path/to/SmolLM2-360M-Instruct --work /tmp/adapters
 
 `docs/steering.md` is the same machinery pointed at a question rather than a
 demo: antirez's conciseness direction from `ds4`, recomputed at the hook point
