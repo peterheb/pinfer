@@ -57,7 +57,9 @@
  * (tests/pmu; backend/neon/CLIMB.md, "the A72's long-row gap under the
  * PMU"). Sliced, a 512-token prefill on a Pi 4B (gcc 12.2) is 7-10% faster
  * on Llama-3.2-1B, 5.0-5.4% on MiniCPM5-2B, 5.5-6.5% on LFM2.5-1.2B and 4.5%
- * on Spark-X2.5-1.7B, bit-exact ("PN_KSLICE on the A53" there, E and H). A
+ * on Spark-X2.5-1.7B, bit-exact ("PN_KSLICE on the A53" there, E and H); on
+ * a Pi 400 (gcc 14.2) 7.4%, 4.5%, 6.1% and 4.2% ("gcc 14's q6_k prefill
+ * under PN_KSLICE", once the q6_k pack below is always inlined). A
  * multiple of PN_QK_K, so a q4_k or q6_k slice is whole super-blocks.
  *
  * Only past 4096: rows of 2560-3584, cut in two, fit the L1 whole and pay
@@ -745,9 +747,23 @@ static float pn_dot_q6k_unpacked(const int8_t *w, const float *sc, uint32_t cols
  * above spends twelve multiplies and drains, plus its fold, per the same 64.
  * The two runs of a 32-block share the activation scale, so the float side is
  * two converts, an FMUL, an FMLA and one FMLA by that scale per 128 MACs.
- * Spark-X2.5-1.7B (all q6_k) on a Pi 4B: CLIMB.md, H9. */
-static void pn_pack_panel_q6k(int8_t *pq, float *ps, const char *base,
-                              size_t row_bytes, uint32_t cols) {
+ * Spark-X2.5-1.7B (all q6_k) on a Pi 4B: CLIMB.md, H9.
+ *
+ * The pack is always inlined. With a second call in pn_gemm_sliced, gcc 14.2
+ * kept it out of line, and with that call in the loop over panels it built
+ * the panel's inner loop in the 24 caller-saved vector registers only: 143
+ * instructions without a spill, one column after another, against 156 with
+ * twelve stack accesses that interleave the four columns over all 32. On the
+ * A72 the first ran at 0.98 instructions a cycle and the second at 1.17
+ * (tests/pmu, 302.7 against 275.7 cycles per 1024 MACs), and a Pi 400 lost
+ * 7% of Granite 4.0-350m's and Qwen3.5-0.8B's prefill, files with no row
+ * ever sliced. Inlined, they get it back (+7.2%, +6.4%), and Spark-X2.5-1.7B,
+ * whose 6656-wide rows take the sliced copy, gains 10%. gcc 12.2 builds the
+ * same unsliced loop either way and its prefill is level on all eight files
+ * measured (CLIMB.md, "gcc 14's q6_k prefill under PN_KSLICE"). */
+static inline __attribute__((always_inline))
+void pn_pack_panel_q6k(int8_t *pq, float *ps, const char *base,
+                       size_t row_bytes, uint32_t cols) {
     const uint8x16_t m4 = vdupq_n_u8(0x0F), m30 = vdupq_n_u8(0x30);
     const int8x16_t bias = vdupq_n_s8(32);
     for (uint32_t r = 0; r < PN_PR; r++) {

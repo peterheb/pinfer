@@ -3958,3 +3958,224 @@ mostly which band the runs fell into. What is left is under 1% on decode
 and 0.4-1.1% on prefill, inside the 2% this board's layout alone moves
 prefill (the K-section above). An old `decode` number and a new one on this
 board are comparable to about 1%.
+
+# 2026-10-02 — gcc 14's q6_k prefill under `PN_KSLICE` (Pi 400 `pi4`, Pi 4B `pi4b`)
+
+The README re-bench of 2026-10-02 (its section in this file, on its own
+branch) found the Pi 400 (A72, gcc 14.2) prefilling Granite 4.0-350m and
+Qwen3.5-0.8B, both q6_k, 6.7-6.9% slower since `0596bde`, and `eeee68c`
+built with `-DPN_NO_KSLICE` 4.8% / 7.7% faster than `eeee68c` itself.
+Neither file has a row over 4096 (widest 2048 and 3584), so the sliced
+path never runs on them: its presence changes gcc 14's code for the
+unsliced one. Main `eeee68c`; `pi4` = Pi 400, gcc 14.2; `pi4b` = Pi 4B,
+gcc 12.2.
+
+## Hypotheses, written before the edit
+
+| | |
+|---|---|
+| K1 | **The cause is `pn_panel_q6k`'s second call site.** `pn_panel_gemm` was made `always_inline` for gcc 12's q8_0 clone (E above), but `pn_panel_q6k` is plain `static`: without the sliced path it has one call, `acc` = 0 literal, and is inlined into `pn_k_gemm_i8` (so into `mm_worker`) with the `out` reload folded away; with `pn_gemm_sliced` it has two, and gcc 14 keeps one out-of-line body taking `acc` at run time (or a clone whose hot loop is allocated differently). The A53 pricing above already saw the flag's cost on gcc 14 (B2: a literal flag took q6_k's one-slice cost from +3.6% to +1.8%). Predict in `nm`/objdump of the two gcc 14 binaries: a `pn_panel_q6k` symbol (or `.constprop`/`.isra`) in the KSLICE build and none in the `PN_NO_KSLICE` one, and a different inner loop (spills of `w0..w7`, `s4a`/`s4b` or the four accumulators to the stack) |
+| K2 | **`pn_pack_panel_q6k` likewise** (two call sites, `cols` vs `kc`): a smaller share, the pack runs once per four rows per chunk |
+| K3 | **Fix: force `pn_panel_q6k` inline, as `pn_panel_gemm` is.** The unsliced call site then gets main's literal-`acc` code again on both compilers; `pn_gemm_sliced` stays `noinline` and gets its own copy. Predict on gcc 14: Granite and Qwen3.5 prefill back within 1% of the `PN_NO_KSLICE` build; the four wide files keep their slicing gain; gcc 12 level (if gcc 12 already inlines it at the unsliced site, the binary's hot loop is unchanged) |
+| K4 | If K3 is not enough (gcc 14 still treats `pn_k_gemm_i8` differently because the q6_k branch grew), split the dispatch so the unsliced call site is exactly main's: the `cols > PN_KSLICE_OVER` test before the q6_k/other branch, one call, and the rest of the function main's source |
+| K5 | Fallback: if gcc 14 does not gain from slicing at all on the four wide files, gate `PN_KSLICE` off for gcc 14 (`__GNUC__ >= 14`) with the numbers, as neon-dp gates `PN_PANEL_ASM` |
+| K6 | Bit-exact: an inlining attribute changes no arithmetic; `logits --all` md5-identical and `kcheck` 0 failures on both boards |
+
+## The codegen, both compilers (20:52-21:20)
+
+Built on each board in `~/ks14` (`pi4`) and `~/ks12` (`pi4b`): **a** =
+`eeee68c`, **n** = `eeee68c` with `-DPN_NO_KSLICE` (the re-bench's two
+binaries, md5-identical to its `fe18622c` and `993757ae` on `pi4`, and
+`c2b22e49` on `pi4b`), and six variants that put `always_inline` or
+`noinline` on `pn_panel_q6k` and `pn_pack_panel_q6k` (v1-v5, below).
+`nm` on the gcc 14 binaries:
+
+| build | out-of-line q6_k symbols in `pinfer` |
+|---|---|
+| a | `pn_pack_panel_q6k`, `pn_panel_q6k.constprop.1` (the `acc` = 1 instance, called only from `pn_gemm_sliced.constprop.0`), `pn_gemm_sliced`, `pn_gemm_sliced.constprop.0` |
+| n | none: pack and panel inlined into `pn_k_gemm_i8` |
+
+So K1 as written is wrong about which function: the unsliced site still
+inlines `pn_panel_q6k` with `acc` = 0 in **a**. What moved out of line is
+the pack (K2), and with it the panel's inner loop changed shape. The q6_k
+panel's four-column inner loop (the one with 64 SMULL/SMLAL2, 8 SADDLP
+and 4 by-element FMLA), found by a script over `objdump -d`:
+
+| gcc 14.2 | pack at the unsliced site | inner loop | stack accesses | vector registers |
+|---|---|---|---|---|
+| a | call | 143 instructions | 0 | v0-v7, v16-v31 (the 24 caller-saved) |
+| n | inlined | 156 | 12 | all 32 |
+| v1: panel `always_inline` | call | 143 (the same text as a) | 0 | |
+| v2: pack `always_inline` | inlined | 156 | 12 | |
+| v3: both | inlined | 156 | 12 | |
+| v4: pack `noinline` | call | 143 (a's text) | 0 | |
+| v5: panel `noinline` | call, and the panel too | 142 | 0 | |
+
+Every build where the q6_k branch's loop over panels holds a call gets the
+143-instruction loop, which works one column after another in the 24
+registers a call clobbers; every build without the call gets the
+156-instruction loop, which interleaves the four columns over all 32
+registers and pays twelve spill and reload instructions a pass for it. Why
+gcc 14's allocator does this when the inner loop itself holds no call is
+not taken further: the effect is the observable one.
+
+`tests/pmu` (`T=64 th=2 reps=3`, the file's own matrices, built in the
+same trees; its binaries have the same two loops, a's and n's, byte for
+byte in the instruction text), Granite 4.0-350m, a against n:
+**302.7 against 275.7 cycles per 1024 MACs (+9.8%)**, at 296.9 against
+323.1 instructions: 0.98 against 1.17 instructions a cycle. The spill-free
+loop is the slow one. A reading, not measured apart: the A72 issues ASIMD
+integer multiplies on one pipe (F0, per its optimisation guide), and the
+column-serial order leaves each column's SMULL -> SMLAL2 -> ADDP -> ADDP ->
+SADDLP -> SCVTF -> FMUL -> FMLA chain exposed where the interleaved one
+overlaps four of them.
+
+Whole-matrix time, all variants, `n v0 v1 v2 v3 v4 v5` then reversed, each
+run started under 52 C, ms for the file's matrices at T = 64, two readers
+(v0 is a rebuilt with the variant switch at 0):
+
+| gcc 14.2 (`pi4`) | n | v0 (= a) | v1 | v2 | v3 | v4 | v5 |
+|---|---|---|---|---|---|---|---|
+| granite-4.0-350m | 1714.6 / 1700.1 | 1858.9 / 1859.5 | 1698.4 / 1707.7 | 1696.5 / 1696.6 | 1727.1 / 1711.6 | 1870.4 / 1850.1 | 1833.4 / 1865.4 |
+| qwen3.5-0.8b | 3627.9 / 3617.2 | 3967.4 / 3965.5 | 3640.7 / 3596.1 | 3622.5 / 3636.6 | 3616.9 / 3595.3 | 3978.2 / 3974.6 | 3926.6 / 3920.4 |
+
+| gcc 12.2 (`pi4b`) | n | v0 (= a) | v1 | v2 | v3 | v4 | v5 |
+|---|---|---|---|---|---|---|---|
+| granite-4.0-350m | 1664.1 / 1665.2 | 1655.5 / 1674.1 | 1667.0 / 1689.1 | 1693.5 / 1650.0 | 1675.5 / 1653.5 | 1635.2 / 1637.1 | 1645.1 / 1671.5 |
+| qwen3.5-0.8b | 3588.3 / 3556.7 | 3541.7 / 3493.4 | 3560.6 / 3563.0 | 3552.6 / 3556.4 | 3546.5 / 3553.5 | 3536.5 / 3514.1 | 3572.2 / 3560.3 |
+
+On gcc 14
+a is 8.9-9.5% slower than n and every variant that inlines the pack is
+level with n; v1 is level in `tests/pmu` only because that binary's
+inliner also took the pack in once the panel was forced (its `nm` shows no
+pack), where `pinfer`'s v1 keeps the pack out of line and a's loop. On gcc
+12 every variant is within the run-to-run spread (2-3%): gcc 12 builds a
+151-instruction loop with nine stack accesses at the unsliced site in a, n
+and v2 alike.
+
+**K2 holds and K3 is amended: the fix is `always_inline` on
+`pn_pack_panel_q6k`** (v2). The panel is already inlined at the unsliced
+site on both compilers without being told. `pn_gemm_sliced` gets its own
+copy of the pack, and with it gcc 14 builds its later-slice panel as a
+149-instruction loop (6 stack accesses) inline in `pn_gemm_sliced` where a
+called `pn_panel_q6k.constprop.1`'s 142; gcc 12 goes the other way there
+(148 with 7 in a's `constprop.1`, 142 with none inline in v2). That is the
+path Spark-X2.5-1.7B's 6656-wide rows take, so the engine has to say what
+it is worth on each compiler.
+
+## K7, written before measuring it (23:30)
+
+The first engine window (below) has gcc 12 on the Pi 4B reading b 1.0-1.7%
+under a on the two sliced q6_k files it had finished (Llama-3.2-1B,
+MiniCPM5-2B, b and its relink both under a), where gcc 14 on the Pi 400
+reads b 2.6% over a on Llama-3.2-1B. The one place gcc 12's code moved is
+the later-slice panel in `pn_gemm_sliced` (148 instructions, 7 stack
+accesses, out of line in a; 142, none, inline in b). **K7: b2 = b, but
+`pn_gemm_sliced` calls the pack through a `noinline` wrapper**, so the
+sliced path keeps a call in its loop over panels as in a, and only the
+unsliced site gets the inlined pack. Predict: on gcc 12 b2's sliced loop is
+a's again and Llama-3.2-1B / MiniCPM5-2B / Spark-X2.5-1.7B are level with
+a; on gcc 14 the unsliced gain stays (Granite, Qwen3.5 as b), and the sliced
+files read between a and b, since gcc 14's later-slice loop goes back to
+a's 142-instruction form.
+
+## The engine, both boards (21:25 on the 2nd to 05:31 on the 3rd)
+
+Builds, each on its own board: **a** = `eeee68c`; **b** = the fix
+(`always_inline` on `pn_pack_panel_q6k`, nothing else); **br** = b
+relinked (an unused 1120-byte function, 280 NOPs marked `used`, appended to
+`core/cli.c`, as in the sections above); **n** = `eeee68c` with
+`-DPN_NO_KSLICE`; **b2** = K7. `eng.sh` / `eng2.sh` under `nohup`, one
+window a file: the file read once, `tests/resident` at the start, one
+discarded run of each build, then the builds in order and reversed (a b br
+n n br b a), twice; `pinfer bench --no-warm --draft 0` (512 / 64), every
+run started at or under 52.x C (the Pi 400 idles at 50-52 C, so its runs
+started at 50.1-53.5 and the Pi 4B's at 49.6-53.0), `get_throttled` 0x0
+at both ends of every window, the ARM clock 1800 MHz at every 0.5 s sample
+on both. The Pi 400's first batch was stopped during MiniCPM5-2B to price
+K7, and the files it had not reached ran in later batches with the same
+protocol; its MiniCPM5-2B, Llama-3.2-1B, SmolLM2-360M and Granite numbers
+pool two windows, as do the Pi 4B's Llama-3.2-1B, MiniCPM5-2B and Spark.
+
+Prefill tok/s, median (min-max) over n runs, and the change against a:
+
+| Pi 400, gcc 14.2 (`pi4`) | widest row | a | b | br | n (`PN_NO_KSLICE`) | b2 |
+|---|---|---|---|---|---|---|
+| granite-4.0-350m (q6_k) | 2048 | 71.97 (67.34-73.27), 8 | **77.12** (75.66-78.27), 8, **+7.2%** | 77.00, 4, +7.0% | 78.43, 4, +9.0% | |
+| qwen3.5-0.8b (q6_k) | 3584 | 37.48 (37.18-38.07), 4 | **39.87** (39.00-40.05), 4, **+6.4%** | 40.20, 4, +7.2% | 39.75, 4, +6.1% | |
+| llama-3.2-1b (q4_k, w_down q6_k) | 8192 | 25.12 (23.69-25.21), 8 | **26.03** (25.44-26.15), 8, **+3.6%** | 25.52, 4, +1.6% | 24.11, 8, -4.0% | 25.04, 4, -0.3% |
+| minicpm5-2b (q4_k/q6_k) | 6144 | 11.57 (11.54-11.86), 8 | **11.88** (11.82-12.29), 8, **+2.7%** | 12.21, 4, +5.6% | 11.34, 4, -2.0% | 11.71, 4, +1.2% |
+| lfm2.5-1.2b (q4_0) | 8192 | 27.42 (26.95-28.83), 4 | **28.39** (26.99-29.09), 4, **+3.5%** | 28.44, 4, +3.7% | 26.67, 4, -2.8% | |
+| spark-x2.5-1.7b (q6_k) | 6656 | 14.81 (14.77-15.08), 4 | **16.29** (16.23-16.37), 4, **+10.0%** | | 15.60, 4, +5.4% | 15.71, 4, +6.1% |
+| lfm2.5-230m (q4_0, control) | 2560 | 160.38 (156.55-160.62), 4 | 159.47 (158.89-161.17), 4, -0.6% | 160.92, 4, +0.3% | 159.68, 4, -0.4% | |
+| smollm2-360m (q8_0, control) | 2560 | 63.33 (62.57-63.70), 8 | 62.86 (62.26-63.78), 8, -0.8% | 62.85, 4, -0.8% | 63.24, 4, -0.1% | |
+
+| Pi 4B, gcc 12.2 (`pi4b`) | a | b | br | n (`PN_NO_KSLICE`) | b2 |
+|---|---|---|---|---|---|
+| granite-4.0-350m | 78.34 (77.66-79.08), 4 | 78.25 (77.17-78.66), 4, -0.1% | 78.44, 4, +0.1% | 77.77, 4, -0.7% | |
+| qwen3.5-0.8b | 40.54 (40.48-40.84), 4 | 41.10 (39.89-41.17), 4, +1.4% | 40.40, 4, -0.3% | 40.28, 4, -0.6% | |
+| llama-3.2-1b | 26.03 (25.73-26.72), 8 | 25.90 (24.83-26.73), 8, -0.5% | 25.90, 4, -0.5% | 23.51, 8, -9.7% | 26.15, 4, +0.4% |
+| minicpm5-2b | 12.50 (12.07-12.58), 8 | 12.45 (12.11-12.63), 8, -0.4% | 12.28, 4, -1.8% | 11.69, 8, -6.5% | 12.32, 4, -1.5% |
+| lfm2.5-1.2b | 28.41 (28.02-28.45), 4 | 27.72 (27.20-28.72), 4, -2.4% | 28.57, 4, +0.6% | 26.58, 4, -6.4% | |
+| spark-x2.5-1.7b | 16.50 (16.35-17.02), 8 | 16.48 (16.31-17.01), 8, -0.1% | 16.33, 4, -1.0% | 15.72, 8, -4.7% | 16.57, 4, +0.5% |
+| lfm2.5-230m | 160.52 (160.23-160.75), 4 | 160.74 (159.93-162.89), 4, +0.1% | 160.86, 4, +0.2% | 160.46, 4, -0.0% | |
+| smollm2-360m | 58.91 (57.83-59.39), 4 | 58.78 (58.43-58.99), 4, -0.2% | 58.21, 4, -1.2% | 58.81, 4, -0.2% | |
+
+Decode, the control: every build within 2.1% of a on every file on both
+boards (b against a: -1.0% to +0.8% on the Pi 400, -0.4% to +1.7% on the
+Pi 4B, the largest SmolLM2-360M's, whose relinked build reads +2.0%).
+
+Output identity: `pinfer logits --dump` over a 1100-byte prompt (README's
+first lines, chat-templated: every prefill path at T > 4) is md5-identical
+across a, b, br and n on all eight files on each board (granite 3cb2a3fd,
+qwen3.5 c061cef1, llama 38d75b7d, minicpm5-2b 1cafbf02, lfm2.5-1.2b
+26f96dad, lfm2.5-230m 7c53ffce, smollm2-360m b7fd4d85 on both boards;
+spark-x2.5-1.7b 2d5095eb on the Pi 400 and 3de6bdaa on the Pi 4B, the same
+across that board's four builds). `tests/kcheck` with b: 0 failures on both
+boards (granite, qwen3.5, spark, llama, smollm2-360m, lfm2.5-230m on the
+command line). The committed source builds byte-identical to the measured
+b on both boards (`pinfer` md5 5705cec7 on the Pi 400, 6f6b54fd on the Pi
+4B).
+
+`tests/pmu` on the Pi 4B, the sliced q6_k files, builds in the order a b
+b2 b2 b a, ms for the file's matrices at T = 64, two readers:
+Spark a 7829 / 7777, b 8002 / 8034, b2 8111 / 8097; MiniCPM5-2B a 11245 /
+10985, b 11161 / 10873, b2 11129 / 11048; Llama-3.2-1B a 5541 / 5685, b
+5462 / 5737, b2 5546 / 5567. b2 has a's later-slice loop byte for byte and
+still reads 4% over a on Spark, so on gcc 12 these kernel-level gaps are
+the binaries' layout, not the loop forms.
+
+## Verdicts
+
+| | |
+|---|---|
+| K1 | **Refuted as written**: `pn_panel_q6k` stays inlined at the unsliced site in a; the out-of-line function that matters is the pack |
+| K2 | **Holds, and is the whole effect**: the pack's call in the loop over panels changes the panel's inner loop (24 registers, column-serial, 143 instructions) on gcc 14; with the pack inlined the loop is n's again, instruction for instruction |
+| K3 | **Amended to the pack and kept**: Granite +7.2% and Qwen3.5 +6.4% on the Pi 400, level with `PN_NO_KSLICE` (n's +9.0% and +6.1% are within b's and br's spread) |
+| K4 | Not needed |
+| K5 | **Refuted: gcc 14 gains from slicing.** With b, the four wide files read 4.2-8.0% faster than n on the Pi 400 (Llama-3.2-1B 26.03 against 24.11, MiniCPM5-2B 11.88 against 11.34, LFM2.5-1.2B 28.39 against 26.67, Spark 16.29 against 15.60; as times -7.4%, -4.5%, -6.1%, -4.2%). With a, Spark read 5.4% slower than n and MiniCPM5-2B only 2.0% faster: the unsliced q6_k rows' loss ate the slices' gain, which is how the re-bench came to see MiniCPM5-1B level with 09-24 |
+| K6 | **Holds**: bit-identical outputs, kcheck 0 failures, both boards |
+| K7 | **Refuted**: on the Pi 400 b2 gives back what b gains on the sliced files (Spark +6.1% against b's +10.0%, Llama-3.2-1B -0.3% against +3.6%): gcc 14's inlined later-slice loop (149 instructions, 6 stack accesses) is worth 3-4% of those prefills over a's out-of-line 142. On the Pi 4B b and b2 are both level with a; the 1-2% under a that the first window showed on Llama-3.2-1B and MiniCPM5-2B did not repeat in the second (+0.8% and +1.9%), and the pooled eight runs are -0.5% and -0.4% |
+
+On gcc 12, b against a pooled over every window: -2.4% to +1.4% across the
+eight files, br against a -1.8% to +0.6%, and the one file under -1.5%
+(LFM2.5-1.2B, q4_0, whose loops b does not touch) reads +0.6% relinked:
+nothing outside what a relink moves. On gcc 14 the two controls read -0.6%
+and -0.8% (SmolLM2-360M's q8_0 panel loop is the same 151 instructions
+with 7 stack accesses in a and b, register names apart; br reads the same
+-0.8%, and the arms overlap), and LFM2.5-1.2B, q4_0 throughout, +3.5% with
+b and +3.7% relinked, inside its 7% spread on a.
+
+**The A53 build** (`PN_NO_KSLICE`): `pn_pack_panel_q6k` has one caller
+there, which gcc already inlined, and gcc 14.2 with the A53's flags
+(`-march=armv8-a -DPN_NO_KSLICE`, no tune, which is what gcc 14 resolves
+`-mtune=native` to on that core) builds `pn_k_gemm_i8` and `mm_worker` the
+same size from a and b, `mm_worker` instruction for instruction and
+`pn_k_gemm_i8` with two branch conditions inverted and every inner loop
+identical. Built on the Pi 400; the Pi 3 was not run.
+
+So the fix is one attribute: `pn_pack_panel_q6k` always inlined, like
+`pn_panel_gemm`. It gives the Pi 400 its September q6_k prefill back (Granite
+77.1 against the re-bench's 77.2 for `1e6ffaf`; Qwen3.5 39.9 against 40.0), adds
+3-10% on top to the wide files that take q6_k slices, and leaves the Pi 4B
+and the A53 build where they were.
