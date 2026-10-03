@@ -10338,3 +10338,199 @@ sampling at `--seed 100+i`, both heads.
 100 of 100 greedy and 100 of 100 seeded answers are byte-identical to the
 exact head in the same gcc 14.2 binary. The two-stage head needs no
 per-compiler change.
+
+
+# The README's Pi 5 rows re-benched on `eeee68c`, with the two-stage head beside them — 2026-10-02
+
+Not a climb: no code changed. Three merges landed today after the
+2026-09-24 pass (`f3d843b`): claimed decode rows (`ec5df8d`; neon-dp keeps
+its static split, so Pi 5 decode should be level), length-from-agreement
+drafting (`44743bb`) and the two-stage output head (`aa9e0a6`). `pinfer
+bench` now prints the old `prefill` and `decode` lines (token 42 after
+arbitrary ids, every logit exact) and a `decode (prose)` line through the
+two-stage head; README's tables gain a column for the second.
+
+Boards: **pi5c** (4 GB, NVMe, metal case, gcc 12.2.0, no swap) for every
+4 GB row but K2-Horizon-3.7B; **pi5-8gb** (EEPROM 2025-05-08, gcc 12.2.0)
+for K2 and the three 8 GB rows. Tree `eeee68c` from `git archive` into
+`~/rb-1002` on each board, models symlinked; `tests/kcheck` 0 failures on
+both; every benched file md5-identical to the desktop's. `rb.sh` as on
+2026-09-24 (governor `performance`, cool to under 60 C, page cache dropped,
+the file read once, `tests/resident`, `free` and `get_throttled` at both
+ends, the ARM clock sampled every 0.5 s, one discarded run then five
+`pinfer bench --no-warm --draft 0`, medians), now also logging the `head`
+and `decode (prose)` lines. Every window: 0x0 at both ends, 2400 MHz at
+every sample, 47.7-69.7 C on pi5c, 46.6-62.0 C on pi5-8gb (the 2026-09-24
+pass stayed under 65 C on pi5c). Every file 100.00% resident before and
+after its window; no swap on pi5c.
+
+Old row (2026-09-24, same boards) against this pass; ranges are the five
+runs; `prose` is `decode (prose)`; the last three columns are prefill and
+exact decode against the old row, and the two-stage head's gain over the
+exact decode in the same runs:
+
+| file | old pp / tg | prefill | decode | prose | pp | tg | prose/tg | peak RSS MB |
+|---|---|---|---|---|---|---|---|---|
+| minicpm5-1b | 173.4 / 21.59 | **177.2** (173.8-177.5) | **21.82** (21.74-22.15) | **24.68** (23.94-24.91) | +2.2% | +1.1% | +13.1% | 851 |
+| minicpm5-2b | 62.2 / 8.68 | **63.1** (62.6-63.4) | **8.78** (8.53-8.81) | **9.41** (9.38-9.43) | +1.5% | +1.2% | +7.1% | 1839 |
+| smollm2-135m | 913.8 / 74.85 | **912.7** (892.1-914.0) | **74.90** (73.89-75.28) | **74.57** (74.09-74.83) | -0.1% | +0.1% | -0.4% | 343 |
+| smollm2-360m | 366.1 / 28.93 | **364.4** (363.6-365.5) | **29.36** (29.26-29.38) | **29.34** (29.03-29.40) | -0.5% | +1.5% | -0.0% | 728 |
+| smollm2-1.7b | 75.4 / 10.17 | **77.2** (76.2-77.3) | **10.31** (10.22-10.33) | **10.55** (10.52-10.68) | +2.4% | +1.3% | +2.4% | 2754 |
+| smollm3-3b | 42.5 / 6.28 | **43.0** (42.9-43.1) | **6.15** (6.05-6.20) | **6.46** (6.40-6.54) | +1.2% | -2.0% | +4.9% | 2232 |
+| llama-3.2-1b | 127.6 / 14.87 | **130.3** (129.7-131.1) | **15.00** (14.94-15.07) | **16.82** (16.78-16.94) | +2.2% | +0.9% | +12.2% | 1204 |
+| llama-3.2-3b | 44.7 / 5.98 | **45.5** (44.9-45.5) | **5.79** (5.72-5.81) | **6.18** (6.12-6.21) | +1.8% | -3.2% | +6.8% | 2460 |
+| granite-4.0-350m | 365.8 / 41.11 | **373.3** (372.4-374.7) | **41.53** (40.94-41.60) | **46.41** (46.34-46.54) | +2.0% | +1.0% | +11.8% | 564 |
+| granite-4.0-1b | 80.9 / 11.09 | **82.8** (80.7-82.9) | **11.33** (11.17-11.35) | **12.10** (12.02-12.13) | +2.4% | +2.1% | +6.9% | 1793 |
+| granite-4.2-3b | 39.0 / 5.65 | **39.4** (39.4-39.8) | **5.49** (5.40-5.52) | **5.69** (5.61-5.73) | +1.1% | -2.9% | +3.8% | 2448 |
+| spark-x2.5-1.7b | 75.9 / 9.07 | **78.8** (78.4-79.0) | **9.14** (9.13-9.19) | **9.82** (9.79-9.88) | +3.9% | +0.8% | +7.4% | 1628 |
+| spark-x2.5-4b | 31.8 / 4.72 | **32.3** (32.3-32.4) | **4.53** (4.48-4.55) | **4.72** (4.70-4.77) | +1.7% | -4.0% | +4.3% | 2892 |
+| lfm2.5-230m | 782.6 / 75.96 | **784.0** (779.9-785.5) | **75.90** (75.18-76.18) | **96.24** (95.95-97.47) | +0.2% | -0.1% | +26.8% | 296 |
+| lfm2.5-350m | 454.1 / 52.09 | **454.2** (451.4-455.0) | **52.61** (52.09-52.95) | **61.57** (61.45-61.75) | +0.0% | +1.0% | +17.0% | 370 |
+| lfm2.5-1.2b | 132.8 / 17.18 | **133.1** (133.0-134.9) | **17.44** (17.23-17.47) | **19.53** (19.49-19.59) | +0.2% | +1.5% | +12.0% | 879 |
+| lfm2.5-2.6b | 55.9 / 7.73 | **56.6** (55.8-56.6) | **7.82** (7.62-7.83) | **8.56** (8.41-8.58) | +1.2% | +1.1% | +9.5% | 1846 |
+| qwen3.5-0.8b | 178.9 / 17.96 | **183.6** (183.2-185.0) | **18.14** (17.79-18.31) | **20.44** (20.38-20.65) | +2.6% | +1.0% | +12.7% | 837 |
+| qwen3.5-2b | 78.5 / 8.01 | **81.3** (81.2-81.4) | **8.02** (7.84-8.05) | **9.02** (8.78-9.06) | +3.6% | +0.1% | +12.5% | 1807 |
+| qwen3.5-4b | 34.0 / 4.39 | **34.3** (34.2-34.5) | **4.22** (4.18-4.24) | **4.58** (4.54-4.60) | +0.7% | -4.0% | +8.7% | 3016 |
+
+pi5-8gb, `-c 2048`:
+
+| file | old pp / tg | prefill | decode | prose | pp | tg | prose/tg | peak RSS MB |
+|---|---|---|---|---|---|---|---|---|
+| k2-horizon-3.7b | 32.3 / 4.34 | **32.5** (32.4-32.5) | **4.38** (4.32-4.38) | **4.74** (4.67-4.76) | +0.5% | +0.9% | +8.2% | 3393 |
+| granite-4.2-8b | 15.8 / 2.37 | **15.6** (15.6-15.8) | **2.37** (2.37-2.37) | **2.44** (2.43-2.44) | -1.1% | -0.1% | +2.9% | 5764 |
+| qwen3.5-9b | 18.3 / 2.42 | **18.3** (18.2-18.4) | **2.41** (2.40-2.43) | **2.59** (2.58-2.61) | +0.0% | -0.4% | +7.3% | 5480 |
+| qwen3.5-9b-mimo26 | 18.3 / 2.42 | **18.3** (18.2-18.4) | **2.41** (2.40-2.43) | **2.60** (2.59-2.61) | -0.2% | -0.3% | +7.9% | 5480 |
+
+Peak RSS rose by the sketch on every file that has one (`pinfer bench`
+builds it after the `decode` line): MiniCPM5-1B 788 -> 851 MB, Qwen3.5-4B
+2850 -> 3016, Granite 4.2-8b 5.65 -> 5.76 GB (a 106.8 MB sketch), Qwen3.5-9B
+and MiMo 5.21 -> 5.48 GB (263.9 MB). SmolLM2-135M and 360M, whose heads are
+576 and 960 wide, print `head : exact` and their RSS did not move (343 and
+728 MB, as on 2026-09-24). The prose line on those two is the same exact head
+on a different stream: 74.57 and 29.34 against 74.90 and 29.36.
+
+Spread (slowest to fastest over the median): prefill 0.2-2.6%, decode
+0.3-3.1%, prose 0.3-4.0% (MiniCPM5-1B, one run of five at 23.94).
+
+## What read under its old row: the files over 2 GB
+
+The rows under 2 GB moved -0.5% to +3.9% at prefill and -0.1% to +2.1% at
+decode. All five `-c 2048` rows on pi5c read 2.0-4.0% under their old decode,
+outside both passes' spreads; K2 and the three 8 GB rows on pi5-8gb are
+level (-0.4% to +0.9%). A second window on pi5c an hour later, same
+protocol, read the same:
+
+| file | old pp / tg | prefill | decode | prose | pp | tg | prose/tg | peak RSS MB |
+|---|---|---|---|---|---|---|---|---|
+| smollm3-3b | 42.5 / 6.28 | **43.1** (42.8-43.2) | **6.11** (6.08-6.13) | **6.42** (6.38-6.47) | +1.3% | -2.7% | +5.0% | 2231 |
+| llama-3.2-3b | 44.7 / 5.98 | **45.5** (45.2-45.8) | **5.73** (5.70-5.81) | **6.16** (6.14-6.20) | +1.7% | -4.2% | +7.5% | 2460 |
+| granite-4.2-3b | 39.0 / 5.65 | **39.7** (39.4-39.9) | **5.43** (5.39-5.50) | **5.68** (5.67-5.75) | +1.8% | -3.9% | +4.6% | 2448 |
+| spark-x2.5-4b | 31.8 / 4.72 | **32.1** (32.1-32.2) | **4.57** (4.54-4.59) | **4.77** (4.75-4.81) | +1.1% | -3.3% | +4.4% | 2892 |
+| qwen3.5-4b | 34.0 / 4.39 | **34.4** (34.4-34.5) | **4.19** (4.16-4.22) | **4.57** (4.52-4.58) | +1.2% | -4.6% | +9.1% | 3016 |
+
+So the arms were run side by side. `ab.sh`: three binaries built on pi5c,
+**O** = `~/rebench/pinfer` (`1e6ffaf`, the tree of the 2026-09-24 rows;
+`core/forward.c`, `core/pool.c` and `backend/neon-dp/kernels.c`
+md5-identical to `git show 1e6ffaf:`), **M** = `0596bde` (main before the
+three merges), **N** = `eeee68c`. Per file: page cache dropped, the file
+read once, one discarded N run, then O M N N M O O M N N M O, `pinfer bench
+--no-warm --draft 0`, medians of four, 52.1-71.4 C, 0x0 at both ends:
+
+| file | O `1e6ffaf` pp / tg | M `0596bde` pp / tg | N `eeee68c` pp / tg |
+|---|---|---|---|
+| llama-3.2-3b, -c 2048 | 45.11 / **5.983** (5.904-6.019) | 45.44 / **5.914** (5.897-5.943) | 45.59 / **5.969** (5.913-6.005) |
+| qwen3.5-4b, -c 2048 | 34.18 / **4.248** (4.215-4.282) | 34.36 / **4.255** (4.241-4.261) | 34.37 / **4.222** (4.211-4.268) |
+| llama-3.2-1b | 128.89 / **14.583** (14.408-14.629) | 130.38 / **14.532** (14.303-14.607) | 130.47 / **14.506** (14.245-14.605) |
+
+Interleaved, the three trees decode within 1% of each other on all three
+files (N against O: -0.2%, -0.6%, -0.5%), and N prefills 0.6-1.2% faster.
+The 2026-09-24 binary itself reads Qwen3.5-4B at 4.25 tonight against the
+4.39 it read that day, and Llama-3.2-1B at 14.58 against 14.87. **The tree
+did not slow the big files; the board read lower this evening.** What
+about the board is not settled: the windows ran warmer (to 69.7 C against
+65), the board had been up 16 days, and the second window and the
+interleaved one disagree on Llama-3.2-3B (5.73 sequential against 5.97
+interleaved, same binary), which says a window's state matters by about 4%
+on a 2.1 GB file. A reboot was not tried. README keeps the first pass, as
+the protocol says, and says why the column reads low.
+
+## Drafting figures on today's tree (pi5c)
+
+`tests/draftbench -r 5` over `tests/draftwork`, one discarded run then five,
+medians, decode tok/s, `-k 0` and the default rule; every window 0x0, 2400
+MHz, 53.8-70.3 C. Both arms now draw through the two-stage head, which is
+why `-k 0` is above the bench `decode` column:
+
+| file | `-k 0` all | default all | edit | plain question (qa) | `-k 0` qa | on 2026-10-01 (pi5-8gb, exact head): `-k 0` / rule |
+|---|---|---|---|---|---|---|
+| MiniCPM5-1B | 24.77 | **30.23** | 43.24 | 25.38 | 25.73 | 22.18 / 28.38 |
+| Llama-3.2-1B | 16.30 | **18.80** | 27.02 | 16.60 | 16.78 | 15.12 / 17.87 |
+| Qwen3.5-0.8B | 17.35 | **21.63** | 47.41 (spread 8.1%) | 18.08 | 17.66 | 17.11 / 21.75 |
+| LFM2.5-1.2B | 18.74 | **21.29** | 39.46 | 18.73 | 18.99 | 17.39 / 20.55 |
+
+Cells where the default reads under `-k 0` by more than its spread, and
+whether the answer is the same (hash column):
+
+| file | prompt | `-k 0` | default | | hash |
+|---|---|---|---|---|---|
+| LFM2.5-1.2B | table | 19.03 | 17.68 | -7.1% | same (5e2c2d74) |
+| Qwen3.5-0.8B | table | 17.69 | 17.13 | -3.2% | same (73a4b8de) |
+| MiniCPM5-1B | table | 25.14 | 24.35 | -3.1% | differs |
+| LFM2.5-1.2B | reason.think | 19.22 | 18.85 | -1.9% | same (8b043604) |
+
+On 2026-10-01 no cell of the rule was under `-k 0` by more than its spread.
+The two-stage head is why that changed: it makes a T=1 step cheaper (12% on
+LFM2.5-1.2B in bench) and leaves a verify chunk as it was, because
+`pn_forward` with `all` computes every column's exact logits
+(`core/forward.c`; only the `all == NULL` path calls `pn_head`). A miss costs
+a larger fraction of a step than the rule was priced at. Not acted on here;
+the rule (and whether a verify chunk could take the two stages for the
+columns it only draws from) is a question for the next drafting climb.
+
+Qwen3.5-0.8B's `-k 0` gained 1.4% over 2026-10-01 where bench's prose line
+gains 12.7% on the same file; the other three gained 7.8-11.7%. Not
+investigated.
+
+`pinfer bench` without `--draft 0`, one discarded run then five, medians:
+
+| file | decode | decode (prose) | lookup | accepted |
+|---|---|---|---|---|
+| MiniCPM5-1B | 21.53 | 24.31 | **62.93** (61.45-64.01) | 109/128 |
+| LFM2.5-350M | 51.94 | 61.13 | **266.4** (264.1-268.0) | 119/119 |
+
+README said 21.8 -> 62.8 and 51.9 -> 261 (2026-10-01, exact head); it now
+compares the lookup line with the prose line, the same head without a
+draft. pi5-8gb, `-c 2048`, one discarded run then three: Granite 4.2-8b
+lookup **8.46** tok/s (112/116 accepted) against 2.37 / 2.44, Qwen3.5-9B
+**10.98** (118/119) against 2.41 / 2.59; README's 8 GB paragraph had said
+4.7 and 3.1 from the fixed draft of three.
+
+`tests/chunkbench`, verify cost in decode steps at T = 2 / 4 / 8 / 16,
+against the table in `core/generate.c` (2026-10-01):
+
+| file | today | `core/generate.c` |
+|---|---|---|
+| MiniCPM5-1B (q6_k) | 1.18 / 1.76 / 2.36 / 3.70 | 1.18 / 1.82 / 2.43 / 3.77 |
+| Llama-3.2-1B (q4_k) | 1.24 / 1.88 / 2.37 / 3.46 | 1.16 / 1.91 / 2.42 / 3.52 |
+| Qwen3.5-0.8B (q6_k) | 1.25 / 1.50 / 1.92 / 2.87 | 1.20 / 1.50 / 1.96 / 3.01 |
+| LFM2.5-1.2B (q4_0) | 1.21 / 1.42 / 2.05 / 3.09 | 1.20 / 1.42 / 2.04 / 3.12 |
+
+Within 0.08 of a step everywhere; README's ranges move to sixteen at 2.9 to
+3.7 and the shipped q6_k / q4_k chunk of four to 1.76 / 1.88. The
+`core/generate.c` table was left as it is.
+
+**The intent example.** Neither adapter loads on the shipped base files:
+`intent-lfm2.5-350m.pna` was exported against digest 573f046e..., the
+`q4_1` LFM2.5-350M that `--type q4_0` replaced on 2026-09-17 (now
+`models/experiments/lfm2.5-350m-prev.pnf` on the desktop, and
+`lfm2.5-350m.stale-q41.pnf` on pi5c, md5 c89fe06d... on both), and
+`intent-smollm2-360m.pna` against 27633085..., a SmolLM2-360M build that is
+no longer on any host (the shipped file is the 2026-09-16 `q8_0`,
+81827672...). `pinfer serve` refuses both with the digest message, so the
+example's own commands fail on today's `models/`. Served on the `q4_1` base,
+`check.py --file wild.jsonl`, default draft and `--draft 0`, twice each:
+**54/60 every time, the same six misses, outputs identical** apart from the
+timing line. examples/intent/README.md's table says 55/60 (91.7%) for this
+adapter and its drafting note said one row of 60 moved (SmolLM2, fixed draft
+of three). Only the drafting note was changed; the adapters, the table and
+the serve command need a re-export that this pass did not do.
