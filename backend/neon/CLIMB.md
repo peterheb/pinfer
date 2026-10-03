@@ -3958,3 +3958,135 @@ mostly which band the runs fell into. What is left is under 1% on decode
 and 0.4-1.1% on prefill, inside the 2% this board's layout alone moves
 prefill (the K-section above). An old `decode` number and a new one on this
 board are comparable to about 1%.
+
+---
+
+# 2026-10-02 — the two-stage head on the A53 (Pi 3B+, `pi3`)
+
+The two-stage head (`core/head.c`, backend/neon-dp/CLIMB.md 2026-10-01 and
+2026-10-02) was measured on this backend on the A72 only (the sections
+above): three sketch readers of four, +2.5 to +3.7% over two, and +17.5 to
++19.1% over the exact head. The A53 runs the same file and nothing of it was
+measured here. Board: `pi3`, Pi 3B+, 4 x Cortex-A53 at 1.4 GHz, 905 MB,
+gcc 14.2, `-DPN_NO_KSLICE` from the Makefile, `temp_soft_limit=70`,
+`performance`, `-c 1024`; tree `eeee68c`. `tests/membw` read 2.36 / 2.60 /
+2.39 / 2.24 GB/s at one to four readers on 2026-09-17.
+
+## Hypotheses, written before measuring
+
+The sketch dot's issue cost on this core, from the A53 rules above (a 128-bit
+vector op one a cycle and never beside another, `SADALP` half rate, a 128-bit
+load two cycles of L1D and no dual issue with vector ops). Per group of 64
+weights (16 code bytes): 6 unpack ops, 8 `SMULL`/`SMLAL`, 2 `SADALP` at two
+cycles, and five 128-bit loads (the codes and 64 activation bytes, reloaded
+every row) at ten cycles: about 28 cycles for 16 bytes, 0.57 B/cycle, 0.8 GB/s
+a core.
+
+| # | hypothesis |
+|---|---|
+| B1 | **The head pays on the A53, by less than on the A72.** The exact head is a q8_0 (the LFM2.5 files) or q6_k stream read at what the gemv gets (2.3-2.6 GB/s); the sketch is 27% of a q8_0 head's bytes and 35% of a q6_k's, read at the sketch dot's rate, plus vocab/16 scattered exact rows and a scalar cutoff and list that an in-order core runs slower than the A72. Predict decode +8 to +20% (`PN_HEAD=exact` against the default, same binary) on every file whose head is 1024 wide or more, largest on LFM2.5-230M (head share 43.8%), smallest on MiniCPM5-1B and Granite; SmolLM2 level (its heads get no sketch) |
+| B2 | **The sketch pass is core-bound at two readers and near the bus at three.** At 0.8 GB/s a core, two readers move about 1.6 GB/s (62% of `membw`'s 2.60), three about 2.4 (`membw` at three reads 2.39). Predict, on the stage timers: three readers at least 25% faster than two on the sketch pass; four level with three to within 5% either way (`membw` at four is 2.24, so a fourth core adds issue slots and costs bus) |
+| B3 | **Three stays the answer.** If B2 holds, the decode difference between three and four sketch readers is inside the run-to-run spread, and `pn_k_sketch_threads` needs no A53 gate. If four beats three by more than the spread on two or more files, the A53 gets four through `pn_cpu_is_a53()`, as `pn_k_gemv_threads` does |
+| B4 | **The answers do not change.** kcheck has the sketch cases and passes on this core; greedy and seeded answers through the two stages are byte-identical to the exact head's on the files checked, as on the A72 |
+
+## The table: exact head against two stages (19:02 on the 2nd to 01:06 on the 3rd)
+
+`~/head-a53/main` (tree `eeee68c`, built on the board) for the head on and
+off, `~/head-a53/prof` (the same tree plus stage timers in `core/head.c` and
+a `PN_SKT` override in `pn_k_sketch_threads`, neither committed) for the
+reader counts. One window a file: page cache dropped and the file read once,
+one discarded run, then `PN_HEAD=exact` against the default in A B B A, three
+rounds (six runs an arm), then sketch readers 2 3 4 4 3 2, two rounds (four
+runs an arm). Every run `bench -c 1024 --no-warm --draft 0` and started at
+55 C by the probe (54.8-56.4 at the first reading after it), ending at
+57-64 C. The ARM clock at 1399-1400 MHz and `scaling_cur_freq` at 1400000
+at every 0.5 s sample of every run; `get_throttled` 0x80000 at both ends of
+every window (the sticky soft-limit bit from before these sections, no live
+bit). The `decode (prose)` line is read, tok/s, median and range; it is the
+same greedy prose continuation in both arms.
+
+| file (head) | head share | exact | two-stage | change | `decode` line, the two arms |
+|---|---|---|---|---|---|
+| LFM2.5-230M (65536 x 1024 q8_0) | 43.8% | 12.26 (12.05-12.29) | 15.36 (15.30-15.38) | **+25.3%** | 12.26 / 12.28 |
+| LFM2.5-350M (same head) | 30.6% | 8.83 (8.76-8.85) | 10.35 (10.24-10.43) | **+17.2%** | 8.90 / 8.88 |
+| Granite 4.0-350m (100352 x 1024 q6_k) | 29.1% | 6.01 (6.00-6.02) | 6.72 (6.70-6.72) | **+11.7%** | 6.03 / 6.03 |
+| Qwen3.5-0.8B (248320 x 1024 q6_k) | 33.6% | 2.94 (2.93-2.95) | 3.35 (3.32-3.36) | **+13.8%** | 2.95 / 2.96 |
+| MiniCPM5-1B (130560 x 1536 q6_k) | 28.9% | 3.46 (3.45-3.46) | 3.91 (3.86-3.92) | **+13.2%** | 3.47 / 3.46 |
+
+Every two-stage run is above every exact run on every file. All 64 heads of
+every run went through the shortlist (0 sent back). Prefill and the exact
+`decode` line are level between the arms (largest median difference 0.1
+tok/s of prefill). Peak RSS grows by the sketch: 178 -> 196, 247 -> 266,
+317 -> 346, 648 -> 719, 595 -> 648 MB. SmolLM2-135M and 360M have heads
+under 1024 wide, get no sketch, and were not run.
+
+- **B1 holds**, within its range at both ends: +11.7 to +25.3%, largest on
+  LFM2.5-230M, smallest on Granite. The A72's gains on the same files were
+  +13.2 to +25.8% at two sketch readers, so this core keeps about as much of
+  the head's saving, not less: its exact head is as slow for its bus as its
+  sketch.
+
+## The stages and the reader count
+
+Stage times from the timing build, ms a token over the 64 prose tokens,
+medians of four (ranges within 2% of the median on every cell):
+
+| file | sketch MB | sketch, 2 readers | 3 | 4 | cutoff + list | exact rows |
+|---|---|---|---|---|---|---|
+| LFM2.5-230M | 19.1 | 14.68 (1.30 GB/s) | 10.17 (1.88) | 8.85 (2.16) | 0.44 | 3.04-3.17 |
+| LFM2.5-350M | 19.1 | 14.71 (1.30) | 10.27 (1.86) | 8.83 (2.16) | 0.44 | 3.11-3.24 |
+| Granite 4.0-350m | 29.7 | 22.90 (1.30) | 15.73 (1.89) | 13.84 (2.15) | 0.69 | 5.31-5.38 |
+| Qwen3.5-0.8B | 73.4 | 56.35 (1.30) | 38.89 (1.89) | 34.92 (2.10) | 1.81 | 13.50-13.60 |
+| MiniCPM5-1B | 55.4 | 43.21 (1.28) | 30.05 (1.84) | 26.07 (2.12) | 0.90 | 9.90-10.02 |
+
+Decode (`decode (prose)`, tok/s), the same runs:
+
+| file | 2 readers | 3 (the tree's) | 4 | 4 against 3 |
+|---|---|---|---|---|
+| LFM2.5-230M | 14.32 (14.23-14.37) | 15.32 (15.27-15.37) | 15.67 (15.64-15.69) | **+2.3%** |
+| LFM2.5-350M | 9.94 (9.76-9.95) | 10.33 (10.23-10.38) | 10.53 (10.41-10.54) | **+2.0%** |
+| Granite 4.0-350m | 6.40 (6.26-6.42) | 6.72 (6.70-6.73) | 6.80 (6.77-6.82) | **+1.2%** |
+| Qwen3.5-0.8B | 3.17 (3.14-3.17) | 3.35 (3.33-3.35) | 3.37 (3.33-3.40) | +0.6%, overlapping |
+| MiniCPM5-1B | 3.71 (3.68-3.72) | 3.92 (3.91-3.92) | 3.97 (3.96-3.99) | **+1.3%** |
+
+- **B2 is half right.** Two readers are core-bound (1.28-1.30 GB/s, half of
+  `membw`'s 2.60), and three are 31-32% faster on the pass. But the
+  estimate of the dot was optimistic: a core moves 0.63-0.66 GB/s, not 0.8,
+  so three readers reach 1.84-1.89 GB/s, under `membw`'s 2.39 at three,
+  and a fourth still adds 11-14% (2.10-2.16 GB/s, near `membw`'s 2.24 at four).
+- **B3 is refuted.** Four readers beat three by more than the spread on four
+  files of five (the arms' ranges do not touch), and the fifth leans the
+  same way. The decode gains are what the stage timer predicts: 1.3 / 1.4 /
+  1.9 / 4.0 / 4.0 ms of sketch saved against 65 / 97 / 149 / 299 / 255 ms
+  tokens, 2.0 / 1.5 / 1.3 / 1.3 / 1.6%, measured 2.3 / 2.0 / 1.2 / 0.6 /
+  1.3%. The cutoff and list are scalar and run 1.5-2.4x the A72's time
+  (0.44 ms for 65536 rows, 1.81 for 248320) but stay under 1% of a token;
+  the exact rows read at 1.0 GB/s, about 40% of this board's stream rate.
+
+**Decision: the A53 takes all four cores for the sketch pass.**
+`pn_k_sketch_threads` reads `pn_cpu_is_a53()` once, as `pn_k_gemv_threads`
+does, and answers the pool there; the A72 keeps three of four. No knob.
+A per-core cost of 0.65 GB/s says this dot has room on the A53 (the
+activations are reloaded for every row, 64 bytes against 16 of codes; two
+rows a pass would halve that), which is a kernel question for a later climb
+and is not taken here.
+
+## B4: kcheck and the agreement gate
+
+`tests/kcheck` on the board, the committed tree: 0 failures, the seven
+sketch cases among them (max abs err 1.1e-5 to 2.1e-5 against ref).
+
+`agree.sh` from the A72 section, unchanged but for its output directory,
+on the committed tree (four sketch readers): twenty prompts, `-n 200
+--draft 0`, greedy `--temp 0` and the file's own sampling at
+`--seed 100+i`, both heads, answers compared byte for byte (01:08-02:14):
+
+| file | greedy identical | seeded identical | heads through the shortlist |
+|---|---|---|---|
+| LFM2.5-230M | 20/20 | 20/20 | 6157 / 6198 (99.3%) |
+| LFM2.5-350M | 20/20 | 20/20 | 5300 / 5320 (99.6%) |
+| Granite 4.0-350m | 20/20 | 20/20 | 5761 / 5762 (99.98%) |
+
+**B4 holds.** The two LFM2.5 tallies are the A72's to the head: this core
+runs the same kernels in the same order, and the reader count only splits
+the rows.
