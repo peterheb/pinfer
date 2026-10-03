@@ -4016,8 +4016,8 @@ same greedy prose continuation in both arms.
 Every two-stage run is above every exact run on every file. All 64 heads of
 every run went through the shortlist (0 sent back). Prefill and the exact
 `decode` line are level between the arms (largest median difference 0.1
-tok/s of prefill). Peak RSS grows by the sketch: 178 -> 196, 247 -> 266,
-317 -> 346, 648 -> 719, 595 -> 648 MB. SmolLM2-135M and 360M have heads
+tok/s of prefill). Peak RSS (`time -v`, kB / 1000 as README's) grows by the
+sketch: 182 -> 201, 254 -> 273, 325 -> 355, 665 -> 737, 609 -> 664 MB. SmolLM2-135M and 360M have heads
 under 1024 wide, get no sketch, and were not run.
 
 - **B1 holds**, within its range at both ends: +11.7 to +25.3%, largest on

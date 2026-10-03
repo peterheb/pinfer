@@ -311,15 +311,35 @@ the default `-c 8192`, which a 576-token bench does not feel (SmolLM2-360M
 | MiniCPM5-1B q4_k/q6_k | 570.1 MB | 33.7 | 6.2 | 677 MB |
 | Qwen3.5-0.8B q6_k | 620.4 MB | 40.7 | 5.5 | 703 MB |
 
-| Pi 3B+ (4× A53), gcc 14.2, `membw` 2.60 GB/s, `-c 1024` | read/token | prefill | decode | RSS |
-|---|---|---|---|---|
-| LFM2.5-230M q4_0 | 161.7 MB | 77.2 tok/s | **12.1 tok/s** | 182 MB |
-| LFM2.5-350M q4_0 | 231.9 MB | 46.5 | 8.8 | 253 MB |
-| SmolLM2-135M q8_0 | 145.3 MB | 69.9 | 11.9 | 174 MB |
-| SmolLM2-360M q8_0 | 385.8 MB | 28.2 | 4.9 | 430 MB |
-| Granite 4.0-350m q6_k | 289.2 MB | 33.7 | 5.9 | 325 MB |
-| MiniCPM5-1B q4_k/q6_k | 570.1 MB | 15.2 | 3.5 | 601 MB |
-| Qwen3.5-0.8B q6_k | 620.4 MB | 17.2 | 2.9 | 664 MB |
+The Pi 3 rows are newer: **re-benched on 2026-10-03 on tree `ef474f7`**,
+the same protocol, with each run waiting for 55 °C and ending at 59–64 °C,
+the clock at 1.4 GHz at every sample and `get_throttled` showing no live bit
+at either end of any window; spreads 0–2.4%. `decode` is the exact head on
+the stream every older row was taken on; `decode (prose)` is a greedy prose
+continuation through the two-stage head (`core/head.c`), which reads all
+four cores for its sketch on this core (`backend/neon/CLIMB.md`, 2026-10-02).
+SmolLM2's heads are too narrow for a sketch, so its two columns agree. RSS
+is the peak, sketch included (19–73 MB of it on the five files that build
+one).
+
+| Pi 3B+ (4× A53), gcc 14.2, `membw` 2.57 GB/s, `-c 1024` | read/token | prefill | decode | decode (prose) | RSS |
+|---|---|---|---|---|---|
+| LFM2.5-230M q4_0 | 161.7 MB | 75.4 tok/s | **12.2 tok/s** | **15.6 tok/s** | 201 MB |
+| LFM2.5-350M q4_0 | 231.9 MB | 45.3 | 8.9 | 10.5 | 273 MB |
+| SmolLM2-135M q8_0 | 145.3 MB | 68.5 | 11.9 | 11.8 | 175 MB |
+| SmolLM2-360M q8_0 | 385.8 MB | 27.6 | 4.9 | 4.9 | 431 MB |
+| Granite 4.0-350m q6_k | 289.2 MB | 33.6 | 6.0 | 6.8 | 355 MB |
+| MiniCPM5-1B q4_k/q6_k | 570.1 MB | 15.1 | 3.5 | 4.0 | 664 MB |
+| Qwen3.5-0.8B q6_k | 620.4 MB | 17.1 | 3.0 | 3.4 | 737 MB |
+
+Against its 2026-09-24 rows (tree `1e6ffaf`) the Pi 3's `decode` is level
+(−1.4 to +2.4%) and its prefill 0.3–2.6% lower: on LFM2.5-230M, the two trees
+A B B A in one window, 1.6% of that is the tree and the rest the window
+(prefill 76.8 against 75.6 tok/s, decode 12.10 against 12.21). On the
+prose stream itself the two-stage head is 11.7–25.3% faster than the exact
+one (same binary, `PN_HEAD=exact` against the default, six runs an arm, at
+three sketch readers; the fourth adds 0.6–2.3%), for 19–73 MB of RSS; Qwen3.5-0.8B's 737 MB peak is the table's largest, 168 MB
+under the board's 905.
 
 Against the 2026-09-18 rows these replace, the Pi 400 is 12–105% faster at
 prefill and 17–34% at decode, the Pi 3 4–65% and 4–11%; the largest prefill
