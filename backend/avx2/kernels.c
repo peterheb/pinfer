@@ -1699,6 +1699,9 @@ void pn_k_softmax_row(float *x, uint32_t n, float mx) {
 /* The decode gemv's readers; not measured apart from it on x86. */
 int pn_k_sketch_threads(int n_pool) { return pn_k_gemv_threads(n_pool, PN_Q8_0); }
 
+/* Not measured on x86: every verify keeps the batched exact head. */
+uint32_t pn_k_verify_by_row(void) { return 0; }
+
 
 /* The first pass of the two-stage head (kernels.h has the layout, core/head.c
  * the reason). A group is 16 bytes, so this is the 128-bit form: maddubs

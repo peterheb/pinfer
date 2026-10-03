@@ -107,6 +107,13 @@ void pn_k_sketch(float *out, uint32_t r0, uint32_t r1, const void *sk,
  * number). */
 int  pn_k_sketch_threads(int n_pool);
 
+/* The most rows a verify chunk may put through the head one at a time, in
+ * two stages, as its walk reaches them (core/generate.c); a longer draft
+ * gets one batched exact head over all its rows. Which is cheaper is a
+ * sketch pass per row read against what the batched head pays per extra
+ * column, both this board's; 0 keeps every verify on the batched head. */
+uint32_t pn_k_verify_by_row(void);
+
 /* One stored row to fp32 (embedding lookups, norms). */
 void pn_k_dequant_row(float *out, const void *row, uint32_t type, uint32_t n);
 

@@ -2892,6 +2892,18 @@ void pn_k_softmax_row(float *x, uint32_t n, float mx) {
  * (CLIMB.md, 2026-10-01): the A76 keeps up with its half of the bus. */
 int pn_k_sketch_threads(int n_pool) { return pn_k_gemv_threads(n_pool, PN_Q8_0); }
 
+/* Two: the one-token probe. On a Pi 5 one row in two stages costs 0.09-0.19
+ * of a decode step and the batched exact head over two rows 0.24-0.36, so a
+ * probe pays at most what the batched head would, and a missed one (half of
+ * them) pays half. At four rows draftsim prices the line within 0.01x of two
+ * on all four files measured, and there the batched head is the q6_k panel
+ * where a row is the decode dot: Llama-3.2-1B's greedy answers changed on 4
+ * of 8 draftwork prompts against the batched head's, a rounding difference
+ * the `PN_HEAD=exact` identity test refuses. At two both are the decode dot
+ * (backend/neon-dp/CLIMB.md, 2026-10-02, drafting against the two-stage
+ * head). */
+uint32_t pn_k_verify_by_row(void) { return 2; }
+
 
 /* The first pass of the two-stage head (kernels.h has the layout, core/head.c
  * the reason): a 2-bit dot over every column and an int8 one over 32. One

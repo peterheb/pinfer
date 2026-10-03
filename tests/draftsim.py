@@ -17,9 +17,16 @@ leaves out: the tokens a snapshot architecture has to re-feed after a partial
 reject (lfm2, qwen35, spark hold them into the next chunk), and the stop
 token's own step.
 
-The cost tables are the `verify` column of tests/chunkbench on a Pi 5
-(backend/neon-dp/CLIMB.md, 2026-10-01) and a Pi 400 (the `a72-` ones,
-backend/neon/CLIMB.md, 2026-10-02). Another board wants its own.
+The COST tables are whole verify chunks in steps that paid the exact head,
+from tests/chunkbench on a Pi 5 (backend/neon-dp/CLIMB.md, 2026-10-01) and a
+Pi 400 (the `a72-` ones, backend/neon/CLIMB.md, 2026-10-02). The CURVE ones
+are in steps through the two-stage head and in parts, so that `--head` can
+price a verify whose rows go through the head one at a time
+(backend/neon-dp/CLIMB.md, 2026-10-02):
+
+    python3 tests/draftsim.py --cost qwen3.5-0.8b --head 2 --snap 15 DIR/*.ids
+
+Another board wants its own.
 """
 import argparse, os
 
@@ -50,6 +57,69 @@ COST = {
     "a72-lfm2.5-350m": {1: 1.00, 2: 1.22, 3: 1.34, 4: 1.45, 5: 1.62, 6: 1.81, 7: 2.07,
                         8: 2.13, 9: 2.41, 10: 2.60, 12: 2.90, 14: 3.41, 16: 3.70},
 }
+
+# Since the two-stage head (core/head.c) a plain step and a verify chunk no
+# longer pay the same head, so a chunk is priced in parts: `plain` is T
+# tokens with one head at the end in two stages, `exact` T tokens with every
+# row's exact logits, `head` the batched exact head alone over T rows, `row`
+# one row through the two stages; all in steps of a two-stage decode step
+# (tests/chunkbench). The body of a chunk is exact - head.
+# Pi 5 (pi5-8gb, gcc 12.2), tree 6d73e74, medians of five runs
+# (backend/neon-dp/CLIMB.md, 2026-10-02, drafting against the two-stage head).
+CURVE = {
+    "minicpm5-1b": {  # q6_k
+        "plain": {1: 1.00, 2: 1.15, 3: 1.51, 4: 1.71, 5: 1.85, 6: 1.98, 7: 2.18, 8: 2.23,
+                  9: 2.40, 10: 2.52, 12: 2.74, 14: 3.05, 16: 3.30},
+        "exact": {1: 1.14, 2: 1.34, 3: 1.85, 4: 2.03, 5: 2.25, 6: 2.43, 7: 2.66, 8: 2.74,
+                  9: 2.97, 10: 3.14, 12: 3.43, 14: 3.86, 16: 4.18},
+        "head":  {1: 0.31, 2: 0.35, 3: 0.49, 4: 0.45, 5: 0.50, 6: 0.54, 7: 0.58, 8: 0.60,
+                  9: 0.64, 10: 0.69, 12: 0.75, 14: 0.84, 16: 0.90},
+        "row": 0.173},
+    "llama-3.2-1b": {  # q4_k, q6_k head
+        "plain": {1: 1.00, 2: 1.14, 3: 1.47, 4: 1.78, 5: 1.87, 6: 1.98, 7: 2.11, 8: 2.15,
+                  9: 2.26, 10: 2.41, 12: 2.62, 14: 2.85, 16: 3.08},
+        "exact": {1: 1.13, 2: 1.33, 3: 1.79, 4: 2.10, 5: 2.23, 6: 2.39, 7: 2.57, 8: 2.63,
+                  9: 2.78, 10: 2.97, 12: 3.26, 14: 3.60, 16: 3.90},
+        "head":  {1: 0.28, 2: 0.32, 3: 0.43, 4: 0.41, 5: 0.44, 6: 0.48, 7: 0.52, 8: 0.53,
+                  9: 0.56, 10: 0.60, 12: 0.65, 14: 0.73, 16: 0.79},
+        "row": 0.146},
+    "qwen3.5-0.8b": {  # q6_k
+        "plain": {1: 1.00, 2: 1.12, 3: 1.35, 4: 1.38, 5: 1.48, 6: 1.57, 7: 1.69, 8: 1.73,
+                  9: 1.84, 10: 1.93, 12: 2.11, 14: 2.35, 16: 2.51},
+        "exact": {1: 1.15, 2: 1.31, 3: 1.67, 4: 1.68, 5: 1.83, 6: 1.98, 7: 2.15, 8: 2.22,
+                  9: 2.38, 10: 2.54, 12: 2.78, 14: 3.15, 16: 3.39},
+        "head":  {1: 0.33, 2: 0.36, 3: 0.49, 4: 0.46, 5: 0.51, 6: 0.55, 7: 0.60, 8: 0.62,
+                  9: 0.66, 10: 0.71, 12: 0.77, 14: 0.88, 16: 0.94},
+        "row": 0.193},
+    "lfm2.5-1.2b": {  # q4_0
+        "plain": {1: 1.00, 2: 1.15, 3: 1.20, 4: 1.37, 5: 1.57, 6: 1.79, 7: 1.94, 8: 1.98,
+                  9: 2.11, 10: 2.26, 12: 2.45, 14: 2.76, 16: 2.99},
+        "exact": {1: 1.12, 2: 1.30, 3: 1.36, 4: 1.58, 5: 1.79, 6: 2.04, 7: 2.22, 8: 2.25,
+                  9: 2.40, 10: 2.58, 12: 2.80, 14: 3.16, 16: 3.45},
+        "head":  {1: 0.21, 2: 0.24, 3: 0.24, 4: 0.27, 5: 0.26, 6: 0.28, 7: 0.29, 8: 0.29,
+                  9: 0.30, 10: 0.31, 12: 0.33, 14: 0.36, 16: 0.39},
+        "row": 0.086},
+}
+
+def chunk_cost(curve, P, K, drawn, head):
+    """A verify chunk of P held + K drafted ids whose walk drew from `drawn`
+    rows, under head mode `head`: "exact" (every row of the chunk, the tree
+    before rows were drawn one at a time), "trailing" (one batched exact head
+    over the K + 1 rows the walk can draw from) or an int N (those rows one at
+    a time in two stages when K + 1 <= N, else trailing)."""
+    if not isinstance(curve, dict) or "exact" not in curve:
+        return cost_of(curve, P + K)
+    C = P + K
+    if head == "exact": return cost_of(curve["exact"], C)
+    body = cost_of(curve["exact"], C) - cost_of(curve["head"], C)
+    if head != "trailing" and K + 1 <= head:
+        return body + drawn * curve["row"]
+    return body + cost_of(curve["head"], K + 1)
+
+def plain_cost(curve, P):
+    if not isinstance(curve, dict) or "plain" not in curve:
+        return cost_of(curve, P)
+    return cost_of(curve["plain"], P)
 
 def cost_of(table, T):
     if T in table: return table[T]
@@ -97,7 +167,7 @@ class Policy:
             if L >= lmin: k = kk
         return k
 
-def replay_snap(ids, n_prompt, pol, table, kmax):
+def replay_snap(ids, n_prompt, pol, table, kmax, head="exact"):
     """The same walk on an architecture that cannot rewind by position (lfm2's
     conv carry, qwen35's delta state): a reject restores the snapshot taken at
     the head of the chunk, so everything the chunk fed is held and fed again
@@ -116,23 +186,23 @@ def replay_snap(ids, n_prompt, pol, table, kmax):
             p = c[0]
             K = min(pol.k(c[1]), len(ix.h) - 1 - p, n - i, kmax + 1 - P)
         if K <= 0:
-            cost += cost_of(table, P)
+            cost += plain_cost(table, P)
             ix.push(out[i]); i += 1; P = 1
             continue
         draft = ix.h[p + 1 : p + 1 + K]
         j = 0
         while j < K and i + j < n and draft[j] == out[i + j]: j += 1
-        cost += cost_of(table, P + K)
+        cost += chunk_cost(table, P, K, j + 1 if i + j < n else j, head)
         verify += 1; drafted += K; accepted += j
         for t in out[i : i + j]: ix.push(t)
         i += j
         P = 1 if j == K else P + j + 1
         if i < n: ix.push(out[i]); i += 1
-    cost += cost_of(table, P) - 1 if P > 1 else 0      # what is still held at the end
+    cost += plain_cost(table, P) - 1 if P > 1 else 0   # what is still held at the end
     return dict(n=n, cost=cost, drafted=drafted, accepted=accepted, verify=verify)
 
-def replay(ids, n_prompt, pol, table, stats=None, snap=0):
-    if snap: return replay_snap(ids, n_prompt, pol, table, snap)
+def replay(ids, n_prompt, pol, table, stats=None, snap=0, head="exact"):
+    if snap: return replay_snap(ids, n_prompt, pol, table, snap, head)
     ix = Index()
     for t in ids[:n_prompt]: ix.push(t)
     out = ids[n_prompt:]
@@ -147,7 +217,7 @@ def replay(ids, n_prompt, pol, table, stats=None, snap=0):
             p = c[0]
             K = min(K, len(ix.h) - 1 - p, n - i)   # ids after the match; the cap
         if K <= 0:
-            cost += cost_of(table, 1)
+            cost += plain_cost(table, 1)
             ix.push(out[i]); i += 1
             continue
         draft = ix.h[p + 1 : p + 1 + K]
@@ -158,7 +228,7 @@ def replay(ids, n_prompt, pol, table, stats=None, snap=0):
             while (i + run < n and p + 1 + run < len(ix.h)
                    and ix.h[p + 1 + run] == out[i + run]): run += 1
             stats.append((c[1], run))
-        cost += cost_of(table, 1 + K)
+        cost += chunk_cost(table, 1, K, j + 1 if i + j < n else j, head)
         verify += 1; drafted += K; accepted += j
         for t in out[i : i + j]: ix.push(t)
         i += j
@@ -168,7 +238,10 @@ def replay(ids, n_prompt, pol, table, stats=None, snap=0):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ids", nargs="+")
-    ap.add_argument("--cost", default="q6k", choices=sorted(COST))
+    ap.add_argument("--cost", default="q6k", choices=sorted(COST) + sorted(CURVE))
+    ap.add_argument("--head", default="exact",
+                    help="with a CURVE cost: exact, trailing, or N (rows one at a "
+                         "time in two stages for drafts of up to N - 1)")
     ap.add_argument("--policy", action="append",
                     help="name=pick:chain:L-K,L-K,...  pick is recent3 or longest; "
                          "e.g. a=longest:8:2-1,4-3,8-7 drafts 1 on a bigram match, "
@@ -187,7 +260,8 @@ def main():
         pick, chain, kl = rest.split(":")
         pols.append(Policy(name, [tuple(int(x) for x in e.split("-")) for e in kl.split(",")],
                            pick, int(chain)))
-    table = COST[a.cost]
+    table = CURVE[a.cost] if a.cost in CURVE else COST[a.cost]
+    head = a.head if a.head in ("exact", "trailing") else int(a.head)
     cell = "  %5.2fx %4d/%4d in %3d"
     print("%-40s" % "stream" + "".join("%25s" % p.name for p in pols))
     tot = [dict(n=0, cost=0, drafted=0, accepted=0, verify=0) for _ in pols]
@@ -197,7 +271,7 @@ def main():
         row = "%-40s" % os.path.basename(f)[:-4]
         for pi, p in enumerate(pols):
             st = allstats if (a.stats and pi == len(pols) - 1) else None
-            r = replay(v[1:], v[0], p, table, st, a.snap)
+            r = replay(v[1:], v[0], p, table, st, a.snap, head)
             for k in tot[pi]: tot[pi][k] += r[k]
             row += cell % (r["n"] / r["cost"] if r["cost"] else 0, r["accepted"], r["drafted"], r["verify"])
         if not a.total: print(row)

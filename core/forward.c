@@ -1318,6 +1318,28 @@ float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all) {
     return c->logits;
 }
 
+/* A verify chunk: n tokens on from c->pos, and the final normed hidden state
+ * of the last `keep` of them, with no head run on any. The caller puts a row
+ * through the head when it gets to it (core/generate.c's walk), because most
+ * rows of a missed draft are never read. */
+const float *pn_forward_hidden(pn_ctx *c, const int32_t *tokens, uint32_t n,
+                               uint32_t keep) {
+    pn_model *m = c->m;
+    uint32_t last = n % c->chunk ? n % c->chunk : c->chunk;   /* the last chunk */
+    if (keep < 1 || keep > last) pn_die("forward_hidden: %u of %u rows", keep, n);
+    if (c->pos + n > c->max_ctx)
+        pn_die("context overflow: %u + %u > %u", c->pos, n, c->max_ctx);
+    for (uint32_t done = 0; done < n; ) {
+        uint32_t T = n - done < c->chunk ? n - done : c->chunk;
+        forward_chunk(c, tokens + done, T, c->pos + done, done + T == n ? keep : 0);
+        done += T;
+    }
+    advance(c, n);
+    pn_rmsnorm_g(c, c->xn, c->x + (size_t)(last - keep) * m->hidden, &m->final_norm,
+                 keep, m->hidden, m->norm_groups);
+    return c->xn;
+}
+
 void pn_embed(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
     if (n == 0) pn_die("embed: no tokens");
     if (n > c->max_ctx) pn_die("embed: %u tokens > context %u", n, c->max_ctx);
