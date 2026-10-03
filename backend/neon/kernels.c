@@ -1724,15 +1724,23 @@ void pn_k_softmax_row(float *x, uint32_t n, float mx) {
 
 /* -------------------------------------------------- the head's sketch --- */
 
-/* Three of four, one more than the decode gemv takes. This file's sketch dot
- * has no SDOT and does about twice the vector work per byte of neon-dp's, and
- * on a Pi 4B two A72 readers move Qwen3.5-0.8B's 73.4 MB sketch at 3.2 GB/s,
- * 76% of tests/membw, where three reach 3.7 (88%). Decode, A B B A, eight
- * runs an arm: Qwen3.5-0.8B +2.5%, Llama-3.2-1B +3.7% (backend/neon/CLIMB.md,
- * 2026-10-02). The A53 was not measured; its gemv already wants three on
- * every type with an unpack. */
+/* Three of four on an A72, one more than the decode gemv takes, and all four
+ * on an A53. This file's sketch dot has no SDOT and does about twice the
+ * vector work per byte of neon-dp's. On a Pi 4B two A72 readers move
+ * Qwen3.5-0.8B's 73.4 MB sketch at 3.2 GB/s, 76% of tests/membw, where three
+ * reach 3.7 (88%); decode, A B B A, eight runs an arm: Qwen3.5-0.8B +2.5%,
+ * Llama-3.2-1B +3.7%. The in-order A53 is further from its bus: on a Pi 3
+ * its sketch pass reads at 1.3 / 1.9 / 2.1-2.2 GB/s with two, three and four
+ * readers (membw: 2.60 / 2.39 / 2.24), so even a fourth core, past the bus's
+ * best, still buys 1.3-4 ms a token. Decode through the head, four readers
+ * against three, four runs an arm: LFM2.5-230M +2.3%, LFM2.5-350M +2.0%,
+ * MiniCPM5-1B +1.3%, Granite 4.0-350m +1.2% (each arm's range clear of the
+ * other's), Qwen3.5-0.8B +0.6% (overlapping). Both in backend/neon/CLIMB.md,
+ * 2026-10-02. */
 int pn_k_sketch_threads(int n_pool) {
-    int v = n_pool > 3 ? (3 * n_pool) / 4 : n_pool;
+    static int a53 = -1;
+    if (a53 < 0) a53 = pn_cpu_is_a53();
+    int v = n_pool > 3 && !a53 ? (3 * n_pool) / 4 : n_pool;
     return v < 1 ? 1 : v;
 }
 
