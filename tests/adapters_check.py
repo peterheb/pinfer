@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """M4 end to end on SmolLM2-360M: steering vectors, LoRA, and the merged path.
 
-    python3 tests/adapters_check.py --work /tmp/adapters
+    python3 tests/adapters_check.py --hf-dir path/to/SmolLM2-360M-Instruct \
+        --work /tmp/adapters
+
+The checkpoint directory can come from $HF_DIR instead of --hf-dir.
 
 Needs a build of `pinfer` with the llama arch (the numbers below are quoted
 for BACKEND=ref) and a python with numpy, torch, transformers and peft:
@@ -306,14 +309,18 @@ def merged(a, W):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--model", default=os.path.join(ROOT, "models", "smollm2-360m.pnf"))
-    ap.add_argument("--hf-dir",
-                    default="/home/phebert/pinfer-models/dl/SmolLM2-360M-Instruct")
+    ap.add_argument("--hf-dir", default=os.environ.get("HF_DIR"),
+                    help="the SmolLM2-360M-Instruct checkpoint directory "
+                         "(default: $HF_DIR)")
     ap.add_argument("--pinfer", default=os.path.join(ROOT, "pinfer"))
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--work", default=os.path.join(ROOT, "tests", ".adapters"))
     ap.add_argument("--steps", type=int, default=30, help="LoRA training steps")
     ap.add_argument("--only", default=None, choices=("steer", "lora", "merge"))
     a = ap.parse_args()
+    if not a.hf_dir:
+        raise SystemExit("adapters_check: name the SmolLM2-360M-Instruct "
+                         "checkpoint with --hf-dir or $HF_DIR")
 
     for p in (a.model, a.hf_dir, a.pinfer):
         if not os.path.exists(p):

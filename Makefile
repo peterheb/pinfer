@@ -245,7 +245,7 @@ tests/draftbench: tests/draftbench.c $(ENGINE_OBJ)
 tests/jsoncheck: tests/jsoncheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/jsoncheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
-check: check-c check-snap check-json check-python
+check: check-c check-snap check-json check-adapters check-python
 
 # The half that needs nothing but a compiler, and so runs anywhere: the fp16
 # converter and every kernel against ref. Neither reads a model.
@@ -370,6 +370,31 @@ check-json: tests/jsoncheck
 	done; \
 	./tests/jsoncheck $$have
 
+# The adapters the examples ship, each loaded by the engine onto the base it
+# names. A .pna records its base's payload digest and core/adapters.c refuses
+# any other file, so re-converting or repacking a base silently strands every
+# adapter built on it: both of these failed that way after the 2026-09-16/17
+# re-quantizations and nothing said so until a README re-bench. One token
+# each, well under a second; skipped per adapter when its base is not here.
+# <adapter>:<base model file>
+SHIPPED_ADAPTERS := \
+  examples/intent/intent-lfm2.5-350m.pna:lfm2.5-350m.pnf \
+  examples/intent/intent-smollm2-360m.pna:smollm2-360m.pnf
+
+check-adapters: pinfer
+	@set -e; ran=0; \
+	for c in $(SHIPPED_ADAPTERS); do \
+	  a="$${c%%:*}"; m="$(MODELS)/$${c#*:}"; \
+	  [ -f "$$m" ] || continue; ran=1; \
+	  if err=`./pinfer run "$$m" --lora "$$a" --no-warm --no-stats -n 1 hi 2>&1 >/dev/null`; \
+	  then echo "check-adapters: $$a loads on $$m"; \
+	  else echo "$$err"; \
+	       echo "check-adapters: FAIL - $$a does not load on $$m."; \
+	       echo "  Re-export it against this base (examples/intent/README.md says how)."; \
+	       exit 1; fi; \
+	done; \
+	[ $$ran = 1 ] || echo "check: no base model in $(MODELS) for a shipped adapter - skipping check-adapters"
+
 # The whole shelf, not the sample: every models/*.pnf through smoke and a
 # perplexity read. TEXT is any page of English; the README's own excerpt is
 # what the quality tables use. Slow (a 9B reasons for minutes on the trick
@@ -402,4 +427,4 @@ clean:
 	      tests/isabench tests/resident tests/q4kbench tests/rowhole tests/pmu
 
 -include $(wildcard core/*.d arch/*.d backend/*/*.d)
-.PHONY: clean check check-c check-inline check-snap check-json check-kquant check-python check-native remote
+.PHONY: clean check check-c check-inline check-snap check-json check-adapters check-kquant check-python check-native remote

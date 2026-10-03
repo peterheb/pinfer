@@ -93,6 +93,15 @@ against a numpy reference and against HuggingFace. Needs torch and peft, so it
 is not part of `make check`; run it by hand after touching `core/adapters.c`
 or the `.pnv`/`.pna` writers.
 
+**`make check-adapters`** — the adapters the examples ship, each loaded by the
+engine onto its base in `models/` for one token. Part of `make check`, and
+skipped per adapter when the base is not here. A `.pna` carries its base's
+payload digest, so a re-converted or repacked base strands every adapter built
+on it: both intent adapters failed that way after the 2026-09-16/17
+re-quantizations, and the first thing to say so was a README re-bench two
+weeks later. A failure here means re-export (or retrain) the adapter, which
+`examples/intent/README.md` walks through.
+
 **`kquantcheck.py`** — the CUDA K-quant encoder (`kquant_torch.py`) against
 the numpy one, byte for byte, at q4_k and q6_k with and without importance:
 zero, -0, constant, outlier, denormal and tie rows, plus a slice of a
