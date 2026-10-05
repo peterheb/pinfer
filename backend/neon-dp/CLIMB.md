@@ -10987,3 +10987,68 @@ on the other is not explained. The decode dot (`dot_q40_i8`) and
   cores). What is left is the epilogue itself, which a per-32 scale on both
   operands requires, and the activation-scale layout (h5), which is a
   `kernels.h` change.
+
+# 2026-10-05 — the q4_0 prefill branch under gcc 14.2 (syl-demo)
+
+Board: syl-demo (Pi 5 4 GB, A76 @ 2.4 GHz), gcc 14.2.0 (Debian 14.2.0-19),
+`performance` for the runs and `ondemand` put back after, desktop session
+and Ollama left running (idle), `throttled=0x0` at every run, 48-66 C.
+Trees: `main` `7701bd7` (A) and `climb/q40-prefill` `1b7ce3c` (B), each a
+`git archive` built with the default `make`, so B's q8_0 panel takes
+`PN_PANEL_SDOT4` and not Q4's LDRs (`PN_Q8_PANEL_LDR` is off under
+`PN_PANEL_ASM`). Model files md5-checked against the desktop copies, one at
+a time. `pinfer bench -c 2048 --draft 0 --no-warm`, page cache dropped and
+the file read once before every run, every run started below 55 C, one
+discarded run, then A B B A passes. Medians, tok/s, (min-max):
+
+| file | n | main prefill | branch prefill | change | decode main / branch |
+|---|---|---|---|---|---|
+| lfm2.5-230m (q4_0) | 6 | 762.05 (757.1-763.9) | **814.3** (812.3-820.3) | **+6.9%**, every B above every A | 75.8 / 75.8 |
+| lfm2.5-350m (q4_0) | 6 | 440.45 (423.6-443.1) | **478.8** (476.0-480.0) | **+8.7%**, every B above every A | 52.2 / 52.5 |
+| lfm2.5-1.2b (q4_0) | 4 | 129.5 (128.0-130.3) | **142.95** (142.7-143.7) | **+10.4%**, every B above every A | 17.5 / 17.5 |
+| smollm2-360m (q8_0) | 6 | 340.2 (337.9-342.0) | **353.25** (332.5-353.7) | **+3.8%**, 5/6 B above every A | 29.3 / 29.35 |
+| minicpm5-1b (q4_k) | 4 | 175.0 (174.0-175.8) | 174.9 (169.1-175.5) | -0.1%, inside spread | 21.9 / 21.95 |
+
+Smaller than gcc 12.2's +11.6-14.8% on the q4_0 files because gcc 14's
+`main` already ran q4_0 round robin (`PN_PANEL_ASM` in `panel_gemm`): what
+is left here is Q1's dropped min. The q8_0 file gains what it gained on gcc
+12 (+4.1% there). The K-quant file runs code the branch does not touch.
+
+**Correctness.** `tests/kcheck` on the B build: 0 failures bare and on
+lfm2.5-230m, lfm2.5-1.2b, smollm2-360m and minicpm5-1b. Greedy (`--temp 0
+-n 96`, one prose prompt) is byte-identical to A on smollm2-360m and
+minicpm5-1b, and `pinfer logits --all` md5-identical on smollm2-360m: on
+gcc 14 the SDOT4 q8_0 panel is bit-exact with the column form `main` ran.
+On the q4_0 files greedy diverges (lfm2.5-350m at the ninth word, "ideal"
+for "excellent"; lfm2.5-1.2b after ~70 words), as Q1's one-product block
+must. Over 835 positions of README.md, `logits --all`, the top-1 token
+differs A to B at 22 (350m) and 21 (1.2b) positions, mean |top-1 logit
+change| 0.10 / 0.08. For scale, the `ref` backend (identical on A and B)
+differs from A at 31 positions and from B at 30, mean 0.100 / 0.106: the
+branch moves no further from `ref` than `main` sits. The paired nll above
+(gcc 12, same arithmetic) stands.
+
+**Where gcc 14 leaves something.** B rebuilt with the q8_0 panel's asm
+taken out, every other line the same (C: column form, `vld1q` loads; D:
+column form with Q4's single LDRs, i.e. the gcc 12 path), and B with
+`PN_PANEL_ASM` undefined everywhere (N). C, D and N are md5-identical to B
+in `logits --all` on lfm2.5-350m, and kcheck passes on C and D. Rotations
+B C D D C B and N B B N, n=4:
+
+| file | B (SDOT4) | C (column) | D (column + LDR) | N (no asm anywhere) |
+|---|---|---|---|---|
+| lfm2.5-1.2b | 143.2 (142.9-143.2) | 141.15 (139.6-141.6), -1.4% | 144.2 (143.3-144.9), +0.7% | 145.05 (143.4-145.8), +1.3% against its own B 143.25 |
+| smollm2-360m | 353.15 (327.4-353.2) | 351.0 (350.0-351.6), -0.6% | 354.9 (345.8-357.6), +0.5% | 358.3 (358.1-358.7), +1.8% against its own B 351.8 |
+| lfm2.5-350m | | | | 482.95 (464.9-485.0), +0.8% against its own B 478.95 |
+
+So on gcc 14 the round-robin asm is worth more than the column form without
+LDRs (+1.4% / +0.6%), but the single LDRs are worth more again: the gcc 12
+path beats the asm by 0.5-0.7% (D), 0.8-1.8% in the N rotation, both near
+the run-to-run spread. lfm2.5-1.2b has only q4_0 and one q8_0 tensor, so
+N's further edge over D is not `panel_gemm`'s asm; it is spread or layout.
+**Lead, not kept**: drop `PN_PANEL_SDOT4` from `panel_gemm_q8` and let gcc
+14 take `PN_Q8_PANEL_LDR` (gate on `PN_Q6K_PANEL_MOVI` alone). It is
+bit-exact, about +0.5-1.5% of q4_0 and q8_0 prefill here, and should go
+through `tests/isabench` (LDR-split SDOT4 against the column form) and a
+quiet-board window before it replaces the asm. The branch as it stands
+loses nowhere on gcc 14 against `main`.
