@@ -10779,3 +10779,211 @@ afternoon (the re-bench section above already noted pi5c's Qwen `-k 0`
 gaining 1.4% where bench's prose line gains 12.7%). The other three files
 read 0.4-3.4% above pi5c. README's drafting table now carries this board's
 numbers, both columns from the same session.
+
+# 2026-10-05 — Q4_0 prefill against llama.cpp's 4x4 dotprod GEMM (pi5-8gb)
+
+Board: pi5-8gb (Pi 5 8 GB, A76 @ 2.4 GHz, hostname prints pi5-4gb), gcc
+12.2.0, `performance`, Ollama stopped. Tree: `main` at `7701bd7`, branch
+`climb/q40-prefill`. The one head-to-head this tree loses
+(~/pinfer-models/tmp/shipbench/pi5/summary.md, 2026-10-04): llama.cpp
+`11fe021` `llama-bench -t 4 -p 512` on the same QAD-Q4_0 bytes pinfer
+repacks reads **139.0 tok/s on LFM2.5-1.2B against pinfer's 134.2 (-3.5%)
+and 59.9 against 56.4 on the 2.6B (-6%)**, level on the 230M/350M, while
+every K-quant and q8_0 file prefills 1.25-1.9x faster here.
+
+## What ggml does, read from `ggml-cpu/arch/arm/repack.cpp` on the board
+
+`ggml_gemm_q4_0_4x4_q8_0` (dotprod, no i8mm on the A76) is one asm block:
+
+- **weights**: four rows interleaved four bytes at a time, as this panel
+  does, but kept as nibbles. The repack XORs every byte with 0x88, so
+  `sshl #4` and `and #0xF0` give `(q-8)*16` as a signed int8 directly: the
+  -8 is folded into the integer, there is **no min term and no activation
+  sum**, and the x16 comes back out of `scvtf ..., #4` (fixed-point convert,
+  same cost as a plain one). Two ALU ops unpack 32 weights per 16-byte load.
+- **tile**: 16 activation rows (our columns) x 4 weight rows, sixteen fp32
+  accumulators live, four int32 sums at a time. The eight unpacked weight
+  vectors are loaded and unpacked once per block and used by 16 columns.
+- **activation scales**: `block_q8_0x4` interleaves four rows' fp16 `d`, one
+  `ldr d` + `fcvtl` per four columns, multiplied by lane (`fmul v, d4, a.s[i]`).
+- **per block per column**: 8 SDOT, 1 MOVI seed, 1 SCVTF, 1 FMUL, 1 FMLA.
+
+Per 2048 MACs that is 128 SDOT + 8 unpack + 16 MOVI + 16 SCVTF (two slots
+each, CLIMB "What one A76 core issues") + 16 FMUL + 16 FMLA + 5 FCVTL (two
+each) = 226 vector slots, a bound of **18.1 MAC/cycle**. This panel's block
+per 512 MACs is 32 SDOT + 4 MOVI + 4 SCVTF + 4 FMUL + 4 FMLA + **4 FMLA for
+the min** = 56 slots, **18.3**. So on paper ggml's block is no better; what
+it does not pay is the min, and its 16-wide tile trades our L1 weight panel
+for an L1 activation tile (R15 above already says the A76 does not care which
+is resident).
+
+## Baseline (00:05-00:15, 46 C, `throttled=0x0`)
+
+`tests/gemvbench lfm2.5-1.2b.pnf 4 5 1 128 4`, two windows: **144.4 / 145.2
+GMAC/s**, i.e. 15.1 MAC/cycle a core, 47% of SDOT peak. `tests/pmu T=128
+th=4`: **66.9 cycles and 164.5 instructions per 1024 MACs**, l1d refills
+1.85, l2d refills 0.43, stall_backend 22.1. `tests/isabench` on this board:
+`PANEL fp32 scale` (q4_1/q4_0 mix, column at a time) **16.05**, `PANEL fp32
+q8_0` (the same block without the min FMLA and its scalar load) **17.62**,
+`PANEL 4a rr+all` 17.68, `PANEL sdots only` 23.66.
+
+## Hypotheses, written before the edit
+
+| # | hypothesis |
+|---|---|
+| Q1 | **Fold the -8 into the integer, as ggml does, and run q4_0 through the q8_0 panel.** `pack_q40_panel` writes `q-8` (int8 in [-8, 7]) and the q8_0 panel runs it: no `pm`, no `xs` load, one FMLA fewer per block per column. isabench prices the block 16.05 -> 17.62 (+9.8%); at the 0.35-0.39 block-to-prefill rate this log has measured, predict **prefill +3 to +4%** on LFM2.5-1.2B/2.6B, decode unchanged (T = 1 and T <= 5 do not enter the panel). Arithmetic changes: `d*xd*(S - 8*Sa)` in one product where the tree has `d*xd*S + (-8d)*xs`, so paired nll |
+
+### Q1 measured (00:10-00:50, 55-60 C, `throttled=0x0` at every run)
+
+`tests/kcheck lfm2.5-1.2b.pnf`: 0 failures. `gemvbench` T = 128, three
+alternating pairs: base 126.8 (first, cold) / 145.1 / 145.2 GMAC/s, Q1
+160.1 / 160.4 / 158.5: **+10.4%**, about the isabench block's +9.8%.
+
+The engine, `pinfer bench -c 2048 --draft 0 --no-warm`, page cache dropped
+and the file read once before every run, builds alternating (2.6B with
+`llama-bench -t 4 -p 512 -n 0 -r 1` in the same rotation, its GGUF dropped
+and read the same way):
+
+| file | base prefill | Q1 prefill | | llama.cpp pp512 | decode base / Q1 |
+|---|---|---|---|---|---|
+| lfm2.5-1.2b, n=4 | 134.35 (130.1-134.7) | **146.65** (144.5-149.0) | **+9.2%**, 4/4 | (139.0, 2026-10-04) | 17.4 / 17.5 |
+| lfm2.5-2.6b, n=3 | 56.70 (56.6-56.8) | **61.50** (61.5-61.6) | **+8.5%**, 3/3 | **60.30** (60.0-60.3) | 7.8 / 7.8 |
+
+The block-to-prefill rate is about **0.9**, not the 0.35-0.39 the asm order
+change gave: what came out here was an instruction and a load per block per
+column, not a reordering, and the q4_0 matrices are nearly all of these two
+files' prefill. Decode does not enter the panel and did not move.
+
+Paired nll, `ppl -c 2048 --dump-nll`, README.md and a 100 KB prose file,
+4096 positions: **+0.02%, t 0.31** (the two texts alone t -0.91 and +1.45).
+**Kept.**
+
+| # | hypothesis |
+|---|---|
+| Q2 | **MOVI seeds in the q8_0 panel.** gcc 12.2 emits `panel_gemm_q8` round robin already, but seeds each column's chain with `mov vN.16b, v3.16b` from a zero register, four per block: the same MOVs P1 ("The q6_k prefill panel has the same seeds") took out of the q6_k panel for -2.8% of prefill on gcc 12.4, and isabench prices MOV against MOVI at 14.79 / 15.61 on the column-at-a-time block. `pn_sdot_z_lane0` at the head of each chain in `PN_PANEL_COL_Q8`, bit-exact (the int32 sum does not change). Predict q4_0 and q8_0 prefill **-1.5 to -3%**, decode flat |
+
+### Q2 measured (00:55-01:20, 57-60 C, `throttled=0x0`)
+
+The q8_0 panel loop goes from four `mov vN.16b, v3.16b` seeds to four
+`movi`; kcheck 0 failures. `gemvbench` T = 128 on lfm2.5-1.2b, three pairs:
+Q1 160.0 / 158.5 / 160.3, Q2 **163.4 / 161.0 / 163.3 GMAC/s, +1.9%**. The
+engine, alternating, page cache dropped and the file read before each run:
+
+| file | Q1 prefill | Q2 prefill | | decode |
+|---|---|---|---|---|
+| lfm2.5-1.2b (q4_0), n=4 | 148.35 (147.8-149.0) | **150.35** (149.8-151.3) | **+1.35%**, 4/4, every Q2 run above every Q1 run | 17.4 / 17.35 |
+| smollm2-360m (q8_0), n=3 | 368.7 (368.0-369.2) | **374.7** (372.4-376.0) | **+1.6%**, 3/3 | 29.5 / 29.5 |
+
+(base on the 360M, the same rotation: 364.8 median, its first run 311.8 an
+outlier; Q1 does not touch a q8_0 file.) Bit-exact by construction. **Kept.**
+
+| # | hypothesis |
+|---|---|
+| Q3 | **Eight columns per weight load in the q8_0 panel.** Without the min, the block has room the q4_1 panel did not (t7 measured widths 6 and 8 as losses *with* `m4` and the min FMLA live): eight W + d4 + eight accumulators + one column's two activation vectors and sum at a time is ~22 registers, and the eight weight loads and `d4` are paid per eight columns instead of four. Predict `gemvbench` +2 to +4%, prefill +1.5 to +3% on q4_0 and q8_0; if gcc spills, it loses, and that is the answer |
+
+### Q3 measured: rejected
+
+`gemvbench` T = 128, lfm2.5-1.2b, three pairs: Q2 163.9 / 159.2 / 163.3, Q3
+157.7 / 153.1 / 158.0 GMAC/s, **-3.5%**. gcc 12.2 spills in the eight-column
+loop (21 stack references in `panel_gemm_q8` against the prologue's handful),
+and what the halved weight loads save the spills spend. t7's answer, four,
+holds without the min as well. Reverted.
+
+| # | hypothesis |
+|---|---|
+| Q4 | **Separate `LDR q` for the q8_0 panel's weights.** gcc 12.2 loads the eight weight vectors as three `LDP q` + two `LDR`; "The panel table re-based" priced separate LDRs at **+2.7%** of the round-robin block (17.65 -> 18.13), the half of h3 nobody took. Each load as its own non-volatile one-instruction asm with a memory operand, so gcc still places them. Bit-exact. Predict `gemvbench` +1.5 to +2.5%, prefill +1 to +2% on q4_0 and q8_0 |
+
+### Q4 measured (01:35-02:00, 58-61 C, `throttled=0x0`)
+
+The loop now has eight `ldr`/`ldur q` for the weights and no `ldp q`; gcc
+still spreads them through the SDOTs. kcheck 0 failures. `gemvbench` T =
+128, three pairs: Q2 163.4 / 160.3 / 161.6, Q4 **165.1 / 167.3 / 165.0
+GMAC/s, +2.4%**. The engine, lfm2.5-1.2b, alternating, n=4: Q2 150.10
+(149.2-152.0), Q4 **154.25** (151.7-154.7), **+2.8%, 4/4 pairs**; decode
+17.5 / 17.5. **Kept**, at the size "The panel table re-based" priced it
+(+2.7% of block): the block-to-prefill rate on these files is near 1.
+
+### gcc 14 and clang: what the kept changes do where they were not measured
+
+This board has gcc 12.2 only. Q1 sends q4_0 into `panel_gemm_q8`, which on
+gcc 14 compiled column at a time, the order `PN_PANEL_SDOT4` exists to fix
+in `panel_gemm` (+4.15% of prefill there). So under `PN_PANEL_ASM` the q8_0
+panel now takes the same asm block, with the q8_0 epilogue: a gcc 14 build
+gets q4_0 round robin *and* without the min, which is the pair Q1 measured
+here (gcc 12 emits round robin by itself). Forced on gcc 12 with
+`-DPN_PANEL_ASM=1`: kcheck 0 failures on lfm2.5-1.2b and smollm2-360m,
+`pinfer logits --all` md5-identical to the shipped path, and 158.9 against
+167.5 GMAC/s, the 2% gcc 12 has always lost to that asm ("gcc 12.4 against
+gcc 14.2"). Q4's single LDRs are gated to gcc 12/13 (`PN_Q8_PANEL_LDR`), and
+Q2's seed is `pn_sdot_z_lane0`, P1's gate. **None of this is benched on gcc
+13, 14 or clang; syl-demo's gcc 14.2 should run the before/after table below
+before a release relies on it.**
+
+## Before and after, and against llama.cpp (02:20-03:40, 57-62 C, `throttled=0x0` at every run)
+
+`main` `7701bd7` (base) against the branch (Q1 + Q2 + Q4), gcc 12.2, builds
+alternating with `llama-bench -t 4 -p 512 -n 0 -r 1` (`11fe021`) in the same
+rotation, the page cache dropped and the file read once before every run.
+Medians, tok/s, (min-max):
+
+| file | base prefill | branch prefill | | llama.cpp pp512 | branch vs llama.cpp | decode base / branch |
+|---|---|---|---|---|---|---|
+| lfm2.5-1.2b (q4_0), n=4 | 133.75 (132.7-134.1) | **153.55** (150.9-155.3) | **+14.8%** | 139.45 (139.2-140.0) | **+10.1%** | 17.4 / 17.5 |
+| lfm2.5-2.6b (q4_0), n=3 | 56.70 (56.6-56.7) | **63.90** (63.6-64.2) | **+12.7%** | 60.00 (60.0-60.0) | **+6.5%** | 7.8 / 7.8 |
+| lfm2.5-350m (q4_0), n=3 | 456.6 (456.1-457.7) | **514.7** (514.2-514.8) | **+12.7%** | 431.8 (430.8-432.4) | +19.2% | 52.6 / 52.6 |
+| lfm2.5-230m (q4_0), n=3 | 786.0 (784.4-786.4) | **877.5** (874.6-880.5) | **+11.6%** | 687.6 (683.5-688.7) | +27.6% | 76.0 / 76.2 |
+| smollm2-360m (q8_0), n=3 | 366.4 (364.7-366.4) | **381.4** (380.0-381.8) | **+4.1%** | | | 29.5 / 29.4 |
+| llama-3.2-1b (q4_k), n=3 then n=4 | 130.9 / 130.95 | 130.4 / 131.1 | -0.4% / +0.1% | | | 15.0 / 15.0 |
+| minicpm5-1b (q4_k), n=3 | 178.4 (177.8-178.7) | 177.7 (175.8-178.0) | -0.4%, inside spread | | | 22.0 / 21.9 |
+
+The K-quant files run code these changes do not touch, and read level over
+two windows. Decode does not enter the panel and is level on every file.
+
+**Quality.** Q2 and Q4 are bit-exact (`pinfer logits --all` md5-identical
+to Q1 on lfm2.5-1.2b). Q1, paired nll, `ppl -c 2048 --dump-nll`, base
+against branch:
+
+| file, text | positions | difference | t |
+|---|---|---|---|
+| lfm2.5-1.2b, README.md + 100 KB prose | 4096 | +0.02% | 0.31 |
+| lfm2.5-350m, README.md | 2048 | +0.21% | 1.01 |
+| lfm2.5-2.6b, 100 KB prose | 2048 | +0.08% | 0.50 |
+| lfm2.5-2.6b, README.md | 2048 | **-1.19%** | **-5.66** |
+
+Three of four inside |t| < 2; the fourth is outside it **in the branch's
+favour**, spread over the text (the 20 largest of 2044 changed positions
+carry 30% of it), not one flipped token. The mechanism is plausible and
+partly checked: the base formed each block as `d*xd*S + (-8d)*xs`, two
+terms about eight times the size of their sum, through two roundings into
+the accumulator; the branch rounds the exact integer `S - 8*Sa` once. A
+temporary `tests/kcheck` that printed relative RMS error against its double
+reference read the branch 10-30% closer on every panel case (cols 8192, T =
+64: 1.86e-7 -> 1.33e-7), and identical where the panel is not used. That is
+small on synthetic rows; why it is -1.2% on one text of the 2.6B and nothing
+on the other is not explained. The decode dot (`dot_q40_i8`) and
+`gemm_small` still use the two-term form.
+
+## Hypotheses, settled
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| Q1 | fold the -8 into the integer, q4_0 through the q8_0 panel | gemvbench +10.4%, prefill +9.2% (1.2B) / +8.5% (2.6B); nll above | **kept** |
+| Q2 | MOVI seeds in the q8_0 panel | +1.9% panel, prefill +1.35% (1.2B), +1.6% (360M q8_0), bit-exact | **kept** |
+| Q3 | eight columns per weight load | -3.5% panel, gcc 12 spills | reverted |
+| Q4 | separate LDRs for the q8_0 panel's weights | +2.4% panel, prefill +2.8% (1.2B), bit-exact | **kept** (gcc 12/13) |
+
+## Left on the table
+
+- `PN_SMALL_T` for q4_0 was set to 5 against the old panel (2026-10-01:
+  T = 5, gemm_small 91.6 ms against the panel's 98.1 on the 1.2B). The panel
+  is ~14% faster now, so the crossover has likely moved to 4 or 5; it is a
+  drafting (verify chunk) question, not pp512, and needs `tests/chunkbench`
+  and the draft rule's cost curve re-run.
+- The decode dot and `gemm_small` could fold the -8 the same way (the
+  activation sum would go, a `sub` per nibble vector would come); it is the
+  decode kernel, memory bound at 2 readers, and was not touched.
+- The block is now 32 SDOT + 4 MOVI + 4 SCVTF + 4 FMUL + 4 FMLA, a bound of
+  19.7 MAC/cycle against 17.4 measured in gemvbench (167 GMAC/s on four
+  cores). What is left is the epilogue itself, which a per-32 scale on both
+  operands requires, and the activation-scale layout (h5), which is a
+  `kernels.h` change.

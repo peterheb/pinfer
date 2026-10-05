@@ -1417,16 +1417,21 @@ static void pack_q8_panel(int8_t *pq, float *pd,
     }
 }
 
-/* q4_0 into the same panel. Two differences from pack_q4_panel, both of them
- * the format: ggml's nibbles are already in true k order, so the two masked
- * halves ARE k = 0..15 and 16..31 and there is no zip; and the min is -8d,
- * computed here once per block per panel rather than loaded per block, which
- * is where pack_q4_panel already widens its scales. `panel_gemm` then runs
- * over it unchanged. */
-static void pack_q40_panel(int8_t *pq, float *pd, float *pm,
+/* q4_0 into the q8_0 panel. ggml's nibbles are already in true k order, so
+ * the two masked halves ARE k = 0..15 and 16..31 and there is no zip. And
+ * the -8 goes into the integer here, as ggml's own repack does it: the panel
+ * holds q-8 as an int8 in [-8, 7], so the block is `d * xd * sum((q-8) a)`
+ * and the q8_0 panel runs it with no min term at all - one FMLA and one
+ * scalar load fewer per block per column than the q4_1 panel, which is what
+ * q4_0 ran through before. tests/isabench prices that block 16.05 -> 17.62
+ * MAC/cycle; CLIMB.md, "Q4_0 prefill against llama.cpp", has what the engine
+ * made of it. Not bit-exact with the q4_1 form: one product per block where
+ * it had `d*xd*S + (-8d)*xs`. */
+static void pack_q40_panel(int8_t *pq, float *pd,
                            const char *base, size_t row_bytes, uint32_t cols) {
     const uint32_t nb = cols / PN_QK;
     const uint8x16_t mask = vdupq_n_u8(0x0F);
+    const int8x16_t eight = vdupq_n_s8(8);
     for (uint32_t b = 0; b < nb; b++) {
         uint32x4_t k0[PN_PR], k1[PN_PR];
         uint16_t hd[PN_PR];
@@ -1436,12 +1441,12 @@ static void pack_q40_panel(int8_t *pq, float *pd, float *pm,
             const uint8_t *wq = (const uint8_t *)row + pn_q40_qoff(cols);
             hd[r] = wd[b];
             uint8x16_t p = vld1q_u8(wq + (size_t)b * (PN_QK / 2));
-            k0[r] = vreinterpretq_u32_u8(vandq_u8(p, mask));    /* k =  0..15 */
-            k1[r] = vreinterpretq_u32_u8(vshrq_n_u8(p, 4));     /* k = 16..31 */
+            k0[r] = vreinterpretq_u32_s8(vsubq_s8(                /* k =  0..15 */
+                        vreinterpretq_s8_u8(vandq_u8(p, mask)), eight));
+            k1[r] = vreinterpretq_u32_s8(vsubq_s8(                /* k = 16..31 */
+                        vreinterpretq_s8_u8(vshrq_n_u8(p, 4)), eight));
         }
-        float32x4_t dv = vcvt_f32_f16(vld1_f16((const __fp16 *)hd));
-        vst1q_f32(pd + b * PN_PR, dv);
-        vst1q_f32(pm + b * PN_PR, vmulq_n_f32(dv, -8.0f));
+        vst1q_f32(pd + b * PN_PR, vcvt_f32_f16(vld1_f16((const __fp16 *)hd)));
         int8_t *o = pq + (size_t)b * (PN_PR * PN_QK);
         pn_transpose4(o,      k0);
         pn_transpose4(o + 64, k1);
@@ -1636,11 +1641,15 @@ static void pack_q4k_panel(int8_t *pq, float *pd, float *pm,
     float32x4_t d4 = vld1q_f32(pd + b * PN_PR);                                \
     float32x4_t m4 = vld1q_f32(pm + b * PN_PR)
 
+/* The q8_0 block, which q4_0 also runs (see pack_q40_panel). Its chain head
+ * is a MOVI seed, the q6_k panel's P1: gcc 12.2 seeded each column with a
+ * `mov vN.16b, v3.16b` from a zero register, and the MOVI took prefill +1.35%
+ * on lfm2.5-1.2b and +1.6% on smollm2-360m (CLIMB.md, Q2). Bit-exact. */
 #define PN_PANEL_COL_Q8(acc, xqp, xdp)                                         \
     do {                                                                       \
         const int8_t *A = (xqp) + (size_t)b * PN_QK;                           \
         int8x16_t av0 = vld1q_s8(A), av1 = vld1q_s8(A + 16);                   \
-        int32x4_t sa = vdotq_laneq_s32(vdupq_n_s32(0), w0, av0, 0);            \
+        int32x4_t sa = pn_sdot_z_lane0(w0, av0);                               \
         sa = vdotq_laneq_s32(sa, w1, av0, 1);                                  \
         sa = vdotq_laneq_s32(sa, w2, av0, 2);                                  \
         sa = vdotq_laneq_s32(sa, w3, av0, 3);                                  \
@@ -1652,12 +1661,33 @@ static void pack_q4k_panel(int8_t *pq, float *pd, float *pm,
                           vcvtq_f32_s32(sa));                                  \
     } while (0)
 
+/* The q8_0 panel's eight weight vectors as eight single LDRs. gcc 12.2 pairs
+ * them into LDPs, and the round-robin block it emits runs faster with them
+ * apart: tests/isabench prices separate LDRs at +2.7% of that block ("The
+ * panel table re-based", h3's load half), and the engine took +2.8% of
+ * prefill on lfm2.5-1.2b (CLIMB.md, Q4). One non-volatile asm per load with
+ * a memory operand, so gcc still spreads them through the SDOTs. Measured on
+ * gcc 12.2 only; gcc 14 takes PN_PANEL_SDOT4 in this panel instead and keeps
+ * the intrinsic, and clang was not measured. */
+#if defined(PN_Q6K_PANEL_MOVI) && !defined(PN_PANEL_ASM)
+#define PN_Q8_PANEL_LDR 1
+#endif
+static inline int8x16_t pn_ldr_q(const int8_t *p) {
+#ifdef PN_Q8_PANEL_LDR
+    int8x16_t v;
+    __asm__("ldr %q0, %1" : "=w"(v) : "m"(*(const int8_t (*)[16])p));
+    return v;
+#else
+    return vld1q_s8(p);
+#endif
+}
+
 #define PN_PANEL_LOADW_Q8()                                                    \
     const int8_t *W = pq + (size_t)b * (PN_PR * PN_QK);                        \
-    int8x16_t w0 = vld1q_s8(W),      w1 = vld1q_s8(W + 16),                    \
-              w2 = vld1q_s8(W + 32), w3 = vld1q_s8(W + 48),                    \
-              w4 = vld1q_s8(W + 64), w5 = vld1q_s8(W + 80),                    \
-              w6 = vld1q_s8(W + 96), w7 = vld1q_s8(W + 112);                   \
+    int8x16_t w0 = pn_ldr_q(W),      w1 = pn_ldr_q(W + 16),                    \
+              w2 = pn_ldr_q(W + 32), w3 = pn_ldr_q(W + 48),                    \
+              w4 = pn_ldr_q(W + 64), w5 = pn_ldr_q(W + 80),                    \
+              w6 = pn_ldr_q(W + 96), w7 = pn_ldr_q(W + 112);                   \
     float32x4_t d4 = vld1q_f32(pd + b * PN_PR)
 
 /* four rows x every column of the chunk. Four columns at a time: the panel
@@ -1733,10 +1763,31 @@ static void panel_gemm_q8(float *out, uint32_t out_stride, uint32_t r0, uint32_t
         float32x4_t a0 = vdupq_n_f32(0), a1 = a0, a2 = a0, a3 = a0;
         for (uint32_t b = 0; b < nb; b++) {
             PN_PANEL_LOADW_Q8();
+#ifdef PN_PANEL_ASM
+            /* gcc 14 runs each column's chain in fours here as it does in
+             * panel_gemm, so it gets the same round-robin asm. Now that q4_0
+             * comes through this panel, without it a gcc 14 build would trade
+             * the order panel_gemm measured (+4.15% of prefill) for the min
+             * that Q1 drops. Not benched: the board Q1 was measured on has
+             * only gcc 12, where this path passes kcheck with PN_PANEL_ASM
+             * forced. */
+            const size_t o = (size_t)b * PN_QK;
+            int8x16_t x0 = vld1q_s8(q0 + o), x1 = vld1q_s8(q1 + o),
+                      x2 = vld1q_s8(q2 + o), x3 = vld1q_s8(q3 + o);
+            int8x16_t y0 = vld1q_s8(q0 + o + 16), y1 = vld1q_s8(q1 + o + 16),
+                      y2 = vld1q_s8(q2 + o + 16), y3 = vld1q_s8(q3 + o + 16);
+            int32x4_t sa0, sa1, sa2, sa3;
+            PN_PANEL_SDOT4(sa0, sa1, sa2, sa3, x0, x1, x2, x3, y0, y1, y2, y3);
+            a0 = vfmaq_f32(a0, vmulq_n_f32(d4, d0[b]), vcvtq_f32_s32(sa0));
+            a1 = vfmaq_f32(a1, vmulq_n_f32(d4, d1[b]), vcvtq_f32_s32(sa1));
+            a2 = vfmaq_f32(a2, vmulq_n_f32(d4, d2[b]), vcvtq_f32_s32(sa2));
+            a3 = vfmaq_f32(a3, vmulq_n_f32(d4, d3[b]), vcvtq_f32_s32(sa3));
+#else
             PN_PANEL_COL_Q8(a0, q0, d0);
             PN_PANEL_COL_Q8(a1, q1, d1);
             PN_PANEL_COL_Q8(a2, q2, d2);
             PN_PANEL_COL_Q8(a3, q3, d3);
+#endif
         }
         vst1q_f32(out + (size_t)(t + 0) * out_stride + r0, a0);
         vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
@@ -1995,8 +2046,8 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
         }
     } else if (q0) {
         for (; r + PN_PR <= r1; r += PN_PR) {
-            pack_q40_panel(pq, pd, pm, wd + (size_t)r * row_bytes, row_bytes, cols);
-            panel_gemm(out, out_stride, r, nb, pq, pd, pm, a);
+            pack_q40_panel(pq, pd, wd + (size_t)r * row_bytes, row_bytes, cols);
+            panel_gemm_q8(out, out_stride, r, nb, pq, pd, a);
         }
     } else {
         for (; r + PN_PR <= r1; r += PN_PR) {
