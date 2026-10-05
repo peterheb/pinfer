@@ -115,7 +115,8 @@ void pn_k_store_f16(uint16_t *dst, const float *src, uint32_t n) {
  * it). Gated on perplexity rather than on bit-exactness, once per caller:
  * softmax over 8192 positions gives a paired t of 0.04 (the attention
  * section), and the SiLU below over 4096 positions of Qwen3.5-4B gives 1.57
- * (the Qwen3.5-4B section). Both are indistinguishable.
+ * (the Qwen3.5-4B section). Both are indistinguishable. The short conv does
+ * not use it: see pn_k_conv_silu.
  */
 static inline float32x4_t pn_k_exp4(float32x4_t x) {
     x = vmaxq_f32(x, vdupq_n_f32(-87.0f));
@@ -169,14 +170,6 @@ static inline float32x4_t silu4(float32x4_t x) {
     float32x4_t e   = pn_k_exp4(vnegq_f32(vabsq_f32(xc)));
     float32x4_t num = vbslq_f32(vcltzq_f32(xc), e, one);
     return vdivq_f32(vmulq_f32(xc, num), vaddq_f32(one, e));
-}
-
-/* the same silu for a lane on its own, so a channel or an activation that
- * falls in a remainder gets the same answer as one that does not */
-static inline float silu1(float x) {
-    float t[4] = { x, 0, 0, 0 };
-    vst1q_f32(t, silu4(vld1q_f32(t)));
-    return t[0];
 }
 
 /* a = silu(a) * b over a run of activations. Qwen3.5-4B does 393216 of these
@@ -2233,10 +2226,19 @@ void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
  * for the length of the chunk and the sequence loop touches memory only for
  * the input and the output.
  *
- * The SiLU rides the same four lanes through silu4 at the top of the file.
- * Dropping it entirely measured 500 -> 404 ms of a 512-token prefill, i.e.
- * the exp and its divide are a fifth of this op and the scalar walk was the
- * rest, and that fifth is what the vector form is after.
+ * The SiLU is the platform's expf, one lane at a time, and not silu4: the
+ * conv's output is the delta rule's q, k and v, so its error rides a
+ * recurrence over the whole text rather than one FFN row. With silu4 here,
+ * Qwen3.5-0.8B and 2B read 0.07-0.09% higher nll than either scalar form,
+ * averaged over eight 2048-token slices (t 1.7-2.3 across slices), and a
+ * more accurate silu4 (a seventh Taylor term, which removes pn_k_exp4's
+ * small positive bias) did not close it. The divide stays a vector fdiv,
+ * which gives the same bits as the scalar one, so the SiLU is ref's
+ * y * (1 / (1 + expf(-y))) exactly; only the expf goes lane by lane. That
+ * keeps the price to +0.5% of a Qwen3.5-0.8B prefill (inside its 0.8%
+ * spread) and nothing on the 2B or at decode, where doing the divide lane by
+ * lane as well cost 1.8% (CLIMB.md, "the conv's SiLU on Qwen3.5-0.8B and
+ * 2B").
  *
  * The walk is down T rows `stride` floats apart, and for the four-tap case it
  * takes a whole 64-byte line of channels (four groups of four) per row rather
@@ -2250,6 +2252,13 @@ void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
  * (CLIMB.md, "MiMo-V2.6-Distill-Qwen-9B", C1 and C2). Same arithmetic per
  * channel, so the same bits.
  */
+static inline float32x4_t silu4_libm(float32x4_t y) {
+    float e[4];
+    vst1q_f32(e, vnegq_f32(y));
+    for (int l = 0; l < 4; l++) e[l] = expf(e[l]);
+    float32x4_t one = vdupq_n_f32(1.0f);
+    return vmulq_f32(y, vdivq_f32(one, vaddq_f32(one, vld1q_f32(e))));
+}
 #define PN_CONV_LINE  4     /* groups of four channels: one line */
 #define PN_CONV_AHEAD 4     /* rows prefetched ahead */
 void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
@@ -2279,7 +2288,7 @@ void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
                     y = vfmaq_f32(y, tap[g][0], h[g][0]);
                     y = vfmaq_f32(y, tap[g][1], h[g][1]);
                     y = vfmaq_f32(y, tap[g][2], h[g][2]);
-                    vst1q_f32(ot + 4 * g, silu4(y));
+                    vst1q_f32(ot + 4 * g, silu4_libm(y));
                     h[g][0] = h[g][1]; h[g][1] = h[g][2]; h[g][2] = cur;
                 }
             }
@@ -2306,7 +2315,7 @@ void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
             float32x4_t cur = vld1q_f32(x + (size_t)t * stride + ch);
             float32x4_t y = vmulq_f32(tap[K - 1], cur);
             for (uint32_t r = 0; r + 1 < K; r++) y = vfmaq_f32(y, tap[r], h[r]);
-            vst1q_f32(out + (size_t)t * C + ch, silu4(y));
+            vst1q_f32(out + (size_t)t * C + ch, silu4_libm(y));
             for (uint32_t r = 0; r + 2 < K; r++) h[r] = h[r + 1];
             if (K > 1) h[K - 2] = cur;
         }
@@ -2320,7 +2329,7 @@ void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
             float cur = x[(size_t)t * stride + ch];
             float y = wc[K - 1] * cur;
             for (uint32_t r = 0; r + 1 < K; r++) y += wc[r] * hist[r];
-            out[(size_t)t * C + ch] = silu1(y);
+            out[(size_t)t * C + ch] = y * (1.0f / (1.0f + expf(-y)));
             for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
             if (K > 1) hist[K - 2] = cur;
         }
