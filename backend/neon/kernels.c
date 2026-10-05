@@ -1312,17 +1312,90 @@ void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
  * for the length of the chunk and the sequence loop touches memory only for
  * the input and the output.
  *
- * The SiLU stays scalar and goes through the platform's expf, because the
- * point of this kernel is the loop and not the transcendental: it is the same
- * float core's portable loop computes, so the logits do not move. Dropping
- * the SiLU entirely measured 500 -> 404 ms of a 512-token prefill, i.e. the
- * exp and its divide are a fifth of this op and the scalar walk was the rest.
+ * The SiLU stays scalar and goes through the platform's expf. Dropping it
+ * entirely measured 500 -> 404 ms of a 512-token prefill, i.e. the exp and
+ * its divide are a fifth of this op and the scalar walk was the rest; and
+ * silu4 below in its place moved Qwen3.5-0.8B's nll by +0.26% (paired,
+ * t = 3.99), where the same silu4 in the SwiGLU alone did not (t = -0.14).
+ * The conv's output is the delta rule's q, k and v, so its error feeds a
+ * recurrence (backend/neon/CLIMB.md, 2026-10-05, P5).
  */
-/* The scalar SwiGLU: the platform's expf, one element at a time. Only
- * neon-dp has a measurement that says a vector exp is worth its ulp. */
+/* exp(x) for x <= 0, four lanes: neon-dp's pn_k_exp4, line for line (its
+ * comment there has the derivation). Cody-Waite reduction with ln2 split in
+ * two, a degree-6 Taylor on [-ln2/2, ln2/2], the exponent pasted on, flushed
+ * to the smallest normal below -87. Max relative error 1.2e-7 against expf
+ * over [-87, 0]. Only non-positive arguments: the softmax subtracts the row
+ * maximum first and silu4 reflects the negative half. */
+static inline float32x4_t pn_k_exp4(float32x4_t x) {
+    x = vmaxq_f32(x, vdupq_n_f32(-87.0f));
+    float32x4_t y  = vmulq_f32(x, vdupq_n_f32(1.44269504088896341f));
+    float32x4_t nf = vrndnq_f32(y);
+    float32x4_t r  = vfmsq_f32(x, nf, vdupq_n_f32(0.693145751953125f));
+    r = vfmsq_f32(r, nf, vdupq_n_f32(1.42860676533018694e-06f));
+    float32x4_t p = vdupq_n_f32(1.0f / 720.0f);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 120.0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 24.0f),  p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 6.0f),  p, r);
+    p = vfmaq_f32(vdupq_n_f32(0.5f),         p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f),         p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f),         p, r);
+    int32x4_t e = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(nf), vdupq_n_s32(127)), 23);
+    return vmulq_f32(p, vreinterpretq_f32_s32(e));
+}
+
+/* x * sigmoid(x), four lanes, on pn_k_exp4 above; neon-dp's, line for line.
+ *
+ * The naive x / (1 + exp(-x)) would hand exp a positive argument for every
+ * negative x, which is exactly what pn_k_exp4 does not do. The reflected form
+ * avoids it without a second exponential: with e = exp(-|x|),
+ *
+ *     x >= 0   sigmoid(x) = 1 / (1 + e)          because e = exp(-x)
+ *     x <  0   sigmoid(x) = e / (1 + e)          because e = exp(x)
+ *
+ * so the only thing that differs between the halves is the numerator, and a
+ * select over vcltzq_f32 covers it. The two halves meet at x = 0, where
+ * e = 1 and both read 1/2, so the branch boundary is not a discontinuity and
+ * -0.0f - which is not less than zero - takes the upper half and returns
+ * -0.0f.
+ *
+ * The factor carries the same one-sided clamp the exponential has, and it is
+ * not cosmetic. Below -87 the exponential is pinned at exp(-87) = 1.6e-38
+ * rather than continuing down, so the product x*e stops shrinking with x and
+ * starts *growing* with it: at x = -3.4e38 it reads -5.6 where silu has long
+ * since underflowed to zero. tests/kcheck's silu-specials case is what found
+ * that, and the naive x/(1+exp(-x)) form has the same hole from the other
+ * side - its denominator saturates at exp(88). Clamping the factor to -88
+ * costs one FMAX and makes the whole negative tail read 1.4e-36, which is
+ * zero to anything downstream. The positive half is untouched: the clamp
+ * cannot bind above zero, so silu(1e10) is still exactly 1e10.
+ *
+ * Measured against a double reference over [-60, 60]: worst 3.5e-7 relative,
+ * 1.3e-6 absolute, i.e. three to four ulp of the result - the same as the
+ * two-sided form it replaces, for one exponential instead of two. */
+static inline float32x4_t silu4(float32x4_t x) {
+    float32x4_t one = vdupq_n_f32(1.0f);
+    float32x4_t xc  = vmaxq_f32(x, vdupq_n_f32(-88.0f));
+    float32x4_t e   = pn_k_exp4(vnegq_f32(vabsq_f32(xc)));
+    float32x4_t num = vbslq_f32(vcltzq_f32(xc), e, one);
+    return vdivq_f32(vmulq_f32(xc, num), vaddq_f32(one, e));
+}
+
+/* a = silu(a) * b, on silu4. The tail goes through a zero-padded vector so
+ * the answer does not depend on where pn_parallel_for cut the run. The
+ * scalar expf and divide this replaces were 2.9% of a SmolLM2-135M prefill,
+ * and silu4 is worth +1.3% of it on a Pi 4B (gcc 12); on the Pi 400 (gcc 14)
+ * it bought nothing on two files where the SwiGLU is 1% (backend/neon/
+ * CLIMB.md, a5 and 2026-10-05 P5). */
 void pn_k_swiglu(float *a, const float *b, uint32_t n) {
-    for (uint32_t i = 0; i < n; i++)
-        a[i] = a[i] * (1.0f / (1.0f + expf(-a[i]))) * b[i];
+    uint32_t i = 0;
+    for (; i + 4 <= n; i += 4)
+        vst1q_f32(a + i, vmulq_f32(silu4(vld1q_f32(a + i)), vld1q_f32(b + i)));
+    if (i < n) {
+        float t[4] = { 0, 0, 0, 0 }, u[4] = { 0, 0, 0, 0 };
+        for (uint32_t j = 0; i + j < n; j++) { t[j] = a[i + j]; u[j] = b[i + j]; }
+        vst1q_f32(t, vmulq_f32(silu4(vld1q_f32(t)), vld1q_f32(u)));
+        for (uint32_t j = 0; i + j < n; j++) a[i + j] = t[j];
+    }
 }
 
 /* The scalar GeGLU, ref's loop on the platform's erff; see backend/kernels.h
@@ -1701,12 +1774,125 @@ uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 64; }
  * (backend/neon-dp/CLIMB.md, "The pool's spin as a time budget"). */
 double pn_k_spin_ms(void) { return 4.0; }
 
-/* The same two operations over a run of cached positions. This backend has no
- * reason to traverse the run differently from the caller, so each is the loop
- * the caller used to run. */
+/* The same two operations over a run of cached positions.
+ *
+ * scores_n: a register tile of R query rows x two positions. Each (row,
+ * position) keeps the two lane accumulators the per-position body above
+ * keeps and folds them the same way: vpaddq twice is vaddvq's
+ * ((l0+l1)+(l2+l3)), so every score is bit-identical to that body's, and
+ * kcheck compares them. What the tile changes is the loads: per eight lanes
+ * the per-position body loads every row's queries for one converted K chunk,
+ * one load per FMA on a core with one load pipe; here a query chunk feeds
+ * two positions and a K chunk four rows. Positions go in runs of PN_ATT_KB
+ * of cache rows (128 positions at head_dim 64) so that the rows the row
+ * tiles share stay in L1.
+ *
+ * Two details carry a third of it. The tile's query rows are packed into a
+ * stack copy once per run, so every query address is a constant offset from
+ * one register: with the run-time stride gcc 12 kept a pointer per row and
+ * offset and spilled them. And the lane loop is unrolled by four, not fully:
+ * at head_dim 64 a full unroll hoists all 32 conversions and spills the
+ * accumulators. One A72, a 256-position run at head_dim 64, G = 4: 1.78
+ * GMAC/s through the per-position body, 2.75 tiled, 2.95 packed, 3.54
+ * unrolled by four (by 2 / none / by 8: 3.57 / 3.49 / 2.88). Eight rows a
+ * position and an fp32 copy of the run's K shared by the row tiles were
+ * both slower here (3.31 and 3.26 against 3.56 at G = 8): this core's tile
+ * is not bound by its FCVTLs.
+ * backend/neon/CLIMB.md, 2026-10-05, P1-P1d. */
+#define PN_ATT_KB 16
+
+#define PN_SC_TILE(R, HD)                                                      \
+    do {                                                                       \
+        float32x4_t a0[R][2], a1[R][2];                                        \
+        for (int r = 0; r < (R); r++)                                          \
+            for (int p = 0; p < 2; p++) { a0[r][p] = vdupq_n_f32(0); a1[r][p] = a0[r][p]; } \
+        const uint16_t *k0 = k + (size_t)j * ks, *k1 = k0 + ks;                \
+        _Pragma("GCC unroll 4")                                                \
+        for (uint32_t i = 0; i + 8 <= (HD); i += 8) {                          \
+            float32x4_t l0 = pn_ld4h(k0 + i), h0 = pn_ld4h(k0 + i + 4);        \
+            float32x4_t l1 = pn_ld4h(k1 + i), h1 = pn_ld4h(k1 + i + 4);        \
+            for (int r = 0; r < (R); r++) {                                    \
+                float32x4_t ql = vld1q_f32(qp + r * (HD) + i);                 \
+                float32x4_t qh = vld1q_f32(qp + r * (HD) + i + 4);             \
+                a0[r][0] = vfmaq_f32(a0[r][0], ql, l0);                        \
+                a1[r][0] = vfmaq_f32(a1[r][0], qh, h0);                        \
+                a0[r][1] = vfmaq_f32(a0[r][1], ql, l1);                        \
+                a1[r][1] = vfmaq_f32(a1[r][1], qh, h1);                        \
+            }                                                                  \
+        }                                                                      \
+        for (int r = 0; r < (R); r++) {                                        \
+            float32x4_t z = vpaddq_f32(vaddq_f32(a0[r][0], a1[r][0]),          \
+                                       vaddq_f32(a0[r][1], a1[r][1]));         \
+            float32x2_t s = vmul_n_f32(vpadd_f32(vget_low_f32(z), vget_high_f32(z)), scale); \
+            vst1_f32(og + (size_t)r * os + j, s);                              \
+            mxv[r] = vmax_f32(mxv[r], s);                                      \
+        }                                                                      \
+    } while (0)
+
+/* one position, R rows: the per-position body's arithmetic, for the odd
+ * position at the end of a run */
+#define PN_SC_ONE(R, HD)                                                       \
+    do {                                                                       \
+        float32x4_t a0[R], a1[R];                                              \
+        for (int r = 0; r < (R); r++) { a0[r] = vdupq_n_f32(0); a1[r] = a0[r]; } \
+        const uint16_t *k0 = k + (size_t)j * ks;                               \
+        _Pragma("GCC unroll 4")                                                \
+        for (uint32_t i = 0; i + 8 <= (HD); i += 8) {                          \
+            float32x4_t l0 = pn_ld4h(k0 + i), h0 = pn_ld4h(k0 + i + 4);        \
+            for (int r = 0; r < (R); r++) {                                    \
+                a0[r] = vfmaq_f32(a0[r], vld1q_f32(qp + r * (HD) + i), l0);    \
+                a1[r] = vfmaq_f32(a1[r], vld1q_f32(qp + r * (HD) + i + 4), h0); \
+            }                                                                  \
+        }                                                                      \
+        for (int r = 0; r < (R); r++) {                                        \
+            float s = vaddvq_f32(vaddq_f32(a0[r], a1[r])) * scale;             \
+            og[(size_t)r * os + j] = s;                                        \
+            mxv[r] = vmax_f32(mxv[r], vdup_n_f32(s));                          \
+        }                                                                      \
+    } while (0)
+
+#define PN_SC_ROWS(R, HD)                                                      \
+    do {                                                                       \
+        float32x2_t mxv[R];                                                    \
+        float qp[(R) * (HD)];                                                  \
+        for (int r = 0; r < (R); r++)                                          \
+            memcpy(qp + r * (HD), qg + (size_t)r * qs, (HD) * sizeof(float));  \
+        for (int r = 0; r < (R); r++) mxv[r] = vdup_n_f32(mx[g0 + r]);         \
+        uint32_t j = j0;                                                       \
+        for (; j + 2 <= j1; j += 2) PN_SC_TILE(R, HD);                         \
+        if (j < j1) PN_SC_ONE(R, HD);                                          \
+        for (int r = 0; r < (R); r++) mx[g0 + r] = vmaxv_f32(mxv[r]);          \
+    } while (0)
+
+#define PN_SC_RUN(HD)                                                          \
+    do {                                                                       \
+        uint32_t pc = PN_ATT_KB * 512u / (HD) < 4 ? 4 : PN_ATT_KB * 512u / (HD); \
+        for (uint32_t j0 = 0; j0 < n; j0 += pc) {                              \
+            uint32_t j1 = j0 + pc < n ? j0 + pc : n;                           \
+            for (uint32_t g0 = 0; g0 < G; g0 += 4) {                           \
+                const float *qg = q + (size_t)g0 * qs;                         \
+                float *og = out + (size_t)g0 * os;                             \
+                switch (G - g0 < 4 ? G - g0 : 4) {                             \
+                case 4: PN_SC_ROWS(4, HD); break;                              \
+                case 3: PN_SC_ROWS(3, HD); break;                              \
+                case 2: PN_SC_ROWS(2, HD); break;                              \
+                default: PN_SC_ROWS(1, HD); break;                             \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+    } while (0)
+
 void pn_k_attn_scores_n(float *out, uint32_t os, const float *q, uint32_t qs,
                         uint32_t G, const uint16_t *k, uint32_t ks,
                         uint32_t n, uint32_t hd, float scale, float *rowmax) {
+    if (hd % 8 == 0 && G <= 16) {
+        float mx[16];
+        for (uint32_t g = 0; g < G; g++) mx[g] = rowmax[g];
+        if (hd == 64) PN_SC_RUN(64);
+        else          PN_SC_RUN(hd);
+        for (uint32_t g = 0; g < G; g++) rowmax[g] = mx[g];
+        return;
+    }
     for (uint32_t j = 0; j < n; j++) {
         float tmp[16];   /* core caps the group at PN_MAX_GROUP = 16 */
         pn_k_attn_scores(tmp, q, qs, G, k + (size_t)j * ks, hd);
@@ -1718,10 +1904,76 @@ void pn_k_attn_scores_n(float *out, uint32_t os, const float *q, uint32_t qs,
     }
 }
 
+/* accum_n: neon-dp's h3 order. A 16-lane slice of up to four rows' output
+ * lives in registers for a run of positions, so it is loaded and stored
+ * once per run instead of once per position (the per-position body re-loads
+ * and re-stores the whole G x head_dim block for every position, against the
+ * A72's one store pipe). Four positions' weights for a row come in one load
+ * and go to the FMAs by lane. Every output element takes the same FMAs in the
+ * same ascending position order as the per-position body, so it is
+ * bit-identical; kcheck compares them. Runs of PN_ATT_KB of V rows keep the
+ * rows the slices share in L1. One A72, the run above: 2.01 -> 3.95 GMAC/s
+ * at G = 4, 2.26 -> 3.98 at G = 8 (CLIMB.md, P2). */
+
+#define PN_AC_STEP(R, VJ, WL)                                                  \
+    do {                                                                       \
+        const uint16_t *vr = v + (size_t)(VJ) * vs + d;                        \
+        float32x4_t t0 = pn_ld4h(vr), t1 = pn_ld4h(vr + 4);                    \
+        float32x4_t t2 = pn_ld4h(vr + 8), t3 = pn_ld4h(vr + 12);               \
+        for (int r = 0; r < (R); r++) {                                        \
+            acc[r][0] = vfmaq_laneq_f32(acc[r][0], t0, wv[r], WL);             \
+            acc[r][1] = vfmaq_laneq_f32(acc[r][1], t1, wv[r], WL);             \
+            acc[r][2] = vfmaq_laneq_f32(acc[r][2], t2, wv[r], WL);             \
+            acc[r][3] = vfmaq_laneq_f32(acc[r][3], t3, wv[r], WL);             \
+        }                                                                      \
+    } while (0)
+
+#define PN_AC_ROWS(R)                                                          \
+    do {                                                                       \
+        for (uint32_t d = 0; d < hd; d += 16) {                                \
+            float32x4_t acc[R][4];                                             \
+            for (int r = 0; r < (R); r++)                                      \
+                for (int c = 0; c < 4; c++)                                    \
+                    acc[r][c] = vld1q_f32(og + (size_t)r * os + d + 4 * c);    \
+            uint32_t j = j0;                                                   \
+            for (; j + 4 <= j1; j += 4) {                                      \
+                float32x4_t wv[R];                                             \
+                for (int r = 0; r < (R); r++) wv[r] = vld1q_f32(wg + (size_t)r * ws + j); \
+                PN_AC_STEP(R, j, 0);     PN_AC_STEP(R, j + 1, 1);              \
+                PN_AC_STEP(R, j + 2, 2); PN_AC_STEP(R, j + 3, 3);              \
+            }                                                                  \
+            for (; j < j1; j++) {                                              \
+                float32x4_t wv[R];                                             \
+                for (int r = 0; r < (R); r++) wv[r] = vld1q_dup_f32(wg + (size_t)r * ws + j); \
+                PN_AC_STEP(R, j, 0);                                           \
+            }                                                                  \
+            for (int r = 0; r < (R); r++)                                      \
+                for (int c = 0; c < 4; c++)                                    \
+                    vst1q_f32(og + (size_t)r * os + d + 4 * c, acc[r][c]);     \
+        }                                                                      \
+    } while (0)
+
 void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
                        const float *w, uint32_t ws,
                        const uint16_t *v, uint32_t vs,
                        uint32_t n, uint32_t hd) {
+    if (hd % 16 == 0) {
+        uint32_t pc = PN_ATT_KB * 512u / hd < 4 ? 4 : PN_ATT_KB * 512u / hd;
+        for (uint32_t j0 = 0; j0 < n; j0 += pc) {
+            uint32_t j1 = j0 + pc < n ? j0 + pc : n;
+            for (uint32_t g0 = 0; g0 < G; g0 += 4) {
+                const float *wg = w + (size_t)g0 * ws;
+                float *og = o + (size_t)g0 * os;
+                switch (G - g0 < 4 ? G - g0 : 4) {
+                case 4: PN_AC_ROWS(4); break;
+                case 3: PN_AC_ROWS(3); break;
+                case 2: PN_AC_ROWS(2); break;
+                default: PN_AC_ROWS(1); break;
+                }
+            }
+        }
+        return;
+    }
     for (uint32_t j = 0; j < n; j++) {
         float wr[16];    /* core caps the group at PN_MAX_GROUP = 16 */
         for (uint32_t g = 0; g < G; g++) wr[g] = w[(size_t)g * ws + j];
@@ -1729,13 +1981,25 @@ void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
     }
 }
 
-/* No vector exponential here: the scalar loop the core used to run, sum in
- * double so that this backend and the reference agree exactly. */
+/* The softmax on pn_k_exp4, summed in float, as neon-dp has it. The scalar
+ * expf with a double sum this replaces was a quarter of a SmolLM2-135M
+ * prefill's attention once the scores and accumulate were tiled. */
 void pn_k_softmax_row(float *x, uint32_t n, float mx) {
-    double sum = 0;
-    for (uint32_t i = 0; i < n; i++) { x[i] = expf(x[i] - mx); sum += x[i]; }
-    float inv = (float)(1.0 / sum);
-    for (uint32_t i = 0; i < n; i++) x[i] *= inv;
+    float32x4_t vmx = vdupq_n_f32(mx), acc = vdupq_n_f32(0);
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        float32x4_t a = pn_k_exp4(vsubq_f32(vld1q_f32(x + i),     vmx));
+        float32x4_t b = pn_k_exp4(vsubq_f32(vld1q_f32(x + i + 4), vmx));
+        vst1q_f32(x + i,     a);
+        vst1q_f32(x + i + 4, b);
+        acc = vaddq_f32(acc, vaddq_f32(a, b));
+    }
+    float sum = vaddvq_f32(acc);
+    for (; i < n; i++) { x[i] = expf(x[i] - mx); sum += x[i]; }
+    float32x4_t vinv = vdupq_n_f32(1.0f / sum);
+    for (i = 0; i + 4 <= n; i += 4)
+        vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), vinv));
+    for (; i < n; i++) x[i] *= vgetq_lane_f32(vinv, 0);
 }
 
 /* -------------------------------------------------- the head's sketch --- */
