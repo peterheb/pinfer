@@ -7,7 +7,7 @@
     "source.kind": "official GGUF = the vendor's own quantized file; third-party GGUF = someone else's repack; bf16 checkpoint = safetensors, quantized by our converter.",
     "build.weight_type": "The .pnf header's type. q4_1 files may still hold q8_0 tensors; bytes_by_type is the honest breakdown.",
     "build.imatrix": "For a K-quant build from bf16, the importance-matrix file (pinfer-tools imatrix) the encoder used; null = scale search only, or not a K build.",
-    "pi5": "pi5c, 4 GB Pi 5, NVMe, metal case, gcc 12.2, performance governor. `measured` names the batch: 2026-10-02 is README's table, one pass on tree eeee68c (page cache dropped, the file read once, one discarded run then five `pinfer bench --no-warm --draft 0`, medians), at `context` (8192 is the engine's default). `decode_tok_s` is bench's `decode` line (token 42 after arbitrary ids, every logit exact: comparable with every older number); `decode_two_stage_tok_s` is its `decode (prose)` line, a greedy prose continuation through the two-stage head (core/head.c), which is what a generation gets; a head under 1024 wide has no sketch and carries the exact number. \"on pi5-8gb\" means the row was taken on the 8 GB board in the same pass. The embedding and reranker rows are 2026-09-19 and were not re-run. null = does not fit 4 GB.",
+    "pi5": "pi5c, 4 GB Pi 5, NVMe, metal case, gcc 12.2, performance governor. `measured` names the batch: 2026-10-02 is README's table, one pass on tree eeee68c (page cache dropped, the file read once, one discarded run then five `pinfer bench --no-warm --draft 0`, medians), at `context` (8192 is the engine's default); 2026-10-05 is README's eight rows marked ↻, tree df19a34, the page cache dropped and the file read before every run, two windows alternating with 7701bd7 as a control, medians of ten (that control read decode 0.3-3.6% under its 2026-10-02 rows, so those decode figures can read that much low against the 2026-10-02 batch). `decode_tok_s` is bench's `decode` line (token 42 after arbitrary ids, every logit exact: comparable with every older number); `decode_two_stage_tok_s` is its `decode (prose)` line, a greedy prose continuation through the two-stage head (core/head.c), which is what a generation gets; a head under 1024 wide has no sketch and carries the exact number. \"on pi5-8gb\" means the row was taken on the 8 GB board in the same pass. The embedding and reranker rows are 2026-09-19 and were not re-run. null = does not fit 4 GB.",
     "pi5_8gb": "the 8 GB Pi 5 at 192.168.86.91, metal case, EEPROM 2025-05-08, gcc 12.2, performance governor, -c 2048, same protocol, fields and pass as `pi5`; peak_rss_kb includes the two-stage head's sketch. Present only on the files that do not fit 4 GB.",
     "quality.reference_max_logit_diff": "Max absolute logit difference, engine vs the float64 numpy reference on the same .pnf. null = not run for this model.",
     "quality.ppl_vs_f32_pct": "Perplexity cost of this quantization against an f32 build of the same weights. null = never measured for this model."
@@ -447,11 +447,11 @@
       },
       "pi5": {
         "read_mb_per_token": 723.4,
-        "prefill_tok_s": 133.1,
-        "decode_tok_s": 17.4,
-        "decode_two_stage_tok_s": 19.5,
+        "prefill_tok_s": 153.3,
+        "decode_tok_s": 17.1,
+        "decode_two_stage_tok_s": 19.2,
         "context": 8192,
-        "measured": "2026-10-02"
+        "measured": "2026-10-05"
       },
       "pi5_8gb": null,
       "quality": {
@@ -511,11 +511,11 @@
       },
       "pi5": {
         "read_mb_per_token": 1642.7,
-        "prefill_tok_s": 56.6,
-        "decode_tok_s": 7.8,
-        "decode_two_stage_tok_s": 8.6,
+        "prefill_tok_s": 63.6,
+        "decode_tok_s": 7.5,
+        "decode_two_stage_tok_s": 8.3,
         "context": 8192,
-        "measured": "2026-10-02"
+        "measured": "2026-10-05"
       },
       "pi5_8gb": null,
       "quality": {
@@ -575,11 +575,11 @@
       },
       "pi5": {
         "read_mb_per_token": 161.7,
-        "prefill_tok_s": 784.0,
-        "decode_tok_s": 75.9,
-        "decode_two_stage_tok_s": 96.2,
+        "prefill_tok_s": 882.8,
+        "decode_tok_s": 75.8,
+        "decode_two_stage_tok_s": 96.7,
         "context": 8192,
-        "measured": "2026-10-02"
+        "measured": "2026-10-05"
       },
       "pi5_8gb": null,
       "quality": {
@@ -639,11 +639,11 @@
       },
       "pi5": {
         "read_mb_per_token": 231.9,
-        "prefill_tok_s": 454.2,
-        "decode_tok_s": 52.6,
-        "decode_two_stage_tok_s": 61.6,
+        "prefill_tok_s": 516.2,
+        "decode_tok_s": 51.8,
+        "decode_two_stage_tok_s": 61.1,
         "context": 8192,
-        "measured": "2026-10-02"
+        "measured": "2026-10-05"
       },
       "pi5_8gb": null,
       "quality": {
@@ -1093,11 +1093,11 @@
       },
       "pi5": {
         "read_mb_per_token": 620.4,
-        "prefill_tok_s": 183.6,
-        "decode_tok_s": 18.1,
-        "decode_two_stage_tok_s": 20.4,
+        "prefill_tok_s": 181.6,
+        "decode_tok_s": 17.7,
+        "decode_two_stage_tok_s": 19.9,
         "context": 8192,
-        "measured": "2026-10-02"
+        "measured": "2026-10-05"
       },
       "pi5_8gb": null,
       "quality": {
@@ -1157,11 +1157,11 @@
       },
       "pi5": {
         "read_mb_per_token": 1548.8,
-        "prefill_tok_s": 81.3,
-        "decode_tok_s": 8.0,
-        "decode_two_stage_tok_s": 9.0,
+        "prefill_tok_s": 80.8,
+        "decode_tok_s": 7.7,
+        "decode_two_stage_tok_s": 8.7,
         "context": 8192,
-        "measured": "2026-10-02"
+        "measured": "2026-10-05"
       },
       "pi5_8gb": null,
       "quality": {
@@ -1483,11 +1483,11 @@
       },
       "pi5": {
         "read_mb_per_token": 145.3,
-        "prefill_tok_s": 912.7,
-        "decode_tok_s": 74.9,
-        "decode_two_stage_tok_s": 74.9,
+        "prefill_tok_s": 954.5,
+        "decode_tok_s": 76.7,
+        "decode_two_stage_tok_s": 76.7,
         "context": 8192,
-        "measured": "2026-10-02"
+        "measured": "2026-10-05"
       },
       "pi5_8gb": null,
       "quality": {
@@ -1547,11 +1547,11 @@
       },
       "pi5": {
         "read_mb_per_token": 385.8,
-        "prefill_tok_s": 364.4,
-        "decode_tok_s": 29.4,
-        "decode_two_stage_tok_s": 29.4,
+        "prefill_tok_s": 383.3,
+        "decode_tok_s": 29.3,
+        "decode_two_stage_tok_s": 29.3,
         "context": 8192,
-        "measured": "2026-10-02"
+        "measured": "2026-10-05"
       },
       "pi5_8gb": null,
       "quality": {

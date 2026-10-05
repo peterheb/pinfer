@@ -115,7 +115,9 @@ benchmark will not find it, and decode runs on two.
 `tests/membw` reads 13.3 GB/s at two threads over a 1.65 GB file — one reader
 gets 13.8, four lose about 10%, which is why decode runs on half the pool.
 **Every row was re-benched on 2026-10-02 on tree `eeee68c`**, one pass, on
-`pi5c` (4 GB, NVMe, metal case, gcc 12.2) except the ¶ row: before each file
+`pi5c` (4 GB, NVMe, metal case, gcc 12.2) except the ¶ row and the eight ↻
+rows, which were re-benched on 2026-10-05 on tree `df19a34` (the ↻ note below
+the table): before each file
 the page cache dropped and the file read once, then one discarded run and
 five `pinfer bench --no-warm --draft 0` runs, medians. Every window read
 `get_throttled` 0x0 at both ends, 2400 MHz at every half-second sample, and
@@ -144,8 +146,8 @@ both columns.
 |---|---|---|---|---|---|
 | MiniCPM5-1B, official Q4_K_M at `--type q6_k` † | 686 MB | 570.1 MB | 177.2 tok/s | **21.8 tok/s** | **24.7 tok/s** |
 | MiniCPM5-2B, official Q4_K_M at `--type q6_k` † | 1559 MB | 1405.8 MB | 63.1 tok/s | 8.8 tok/s | 9.4 tok/s |
-| SmolLM2-135M, **q8_0** from bf16 † | 147 MB | 145.3 MB | 912.7 tok/s | **74.9 tok/s** | **74.9 tok/s** |
-| SmolLM2-360M, **q8_0** from bf16 † | 387 MB | 385.8 MB | 364.4 tok/s | 29.4 tok/s | 29.4 tok/s |
+| SmolLM2-135M, **q8_0** from bf16 † ↻ | 147 MB | 145.3 MB | 954.5 tok/s | **76.7 tok/s** | **76.7 tok/s** |
+| SmolLM2-360M, **q8_0** from bf16 † ↻ | 387 MB | 385.8 MB | 383.3 tok/s | 29.3 tok/s | 29.3 tok/s |
 | SmolLM2-1.7B, **`q4_k`** + imatrix § | 1120 MB | 1118.7 MB | 77.2 tok/s | 10.3 tok/s | 10.6 tok/s |
 | SmolLM3-3B, **`q4_k`** + imatrix §, `-c 2048` | 2022 MB | 2016.9 MB | 43.0 tok/s | 6.2 tok/s | 6.5 tok/s |
 | Llama-3.2-1B, **`q4_k`** + imatrix § | 842 MB | 836.6 MB | 130.3 tok/s | 15.0 tok/s | 16.8 tok/s |
@@ -156,12 +158,12 @@ both columns.
 | K2-Horizon-3.7B, **`q4_k`** + imatrix § ¶, `-c 2048` | 3285 MB | 2918.1 MB | 32.5 tok/s | 4.4 tok/s | 4.7 tok/s |
 | Spark-X2.5-1.7B, **`q6_k`** + imatrix § ‖ | 1406 MB | 1402.6 MB | 78.8 tok/s | 9.1 tok/s | 9.8 tok/s |
 | Spark-X2.5-4B, **`q4_k`** + imatrix § ‖, `-c 2048` | 2676 MB | 2672.9 MB | 32.3 tok/s | 4.5 tok/s | 4.7 tok/s |
-| LFM2.5-230M, official QAD-Q4_0 at `--type q4_0` ‡ ‖ | 164 MB | 161.7 MB | 784.0 tok/s | **75.9 tok/s** | **96.2 tok/s** |
-| LFM2.5-350M, official QAD-Q4_0 at `--type q4_0` ‡ ‖ | 235 MB | 231.9 MB | 454.2 tok/s | 52.6 tok/s | 61.6 tok/s |
-| LFM2.5-1.2B-Instruct, official QAD-Q4_0 at `--type q4_0` ‡ ‖ | 727 MB | 723.4 MB | 133.1 tok/s | 17.4 tok/s | 19.5 tok/s |
-| LFM2.5-2.6B, official QAD-Q4_0 at `--type q4_0` ‡ ‖ | 1654 MB | 1642.7 MB | 56.6 tok/s | 7.8 tok/s | 8.6 tok/s |
-| Qwen3.5-0.8B, **`q6_k`** from bf16 § | 627 MB | 620.4 MB (+37.8 state) | 183.6 tok/s | 18.1 tok/s | 20.4 tok/s |
-| Qwen3.5-2B, **`q6_k`** from bf16 § | 1555 MB | 1548.8 MB (+37.8 state) | 81.3 tok/s | 8.0 tok/s | 9.0 tok/s |
+| LFM2.5-230M, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 164 MB | 161.7 MB | 882.8 tok/s | **75.8 tok/s** | **96.7 tok/s** |
+| LFM2.5-350M, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 235 MB | 231.9 MB | 516.2 tok/s | 51.8 tok/s | 61.1 tok/s |
+| LFM2.5-1.2B-Instruct, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 727 MB | 723.4 MB | 153.3 tok/s | 17.1 tok/s | 19.2 tok/s |
+| LFM2.5-2.6B, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 1654 MB | 1642.7 MB | 63.6 tok/s | 7.5 tok/s | 8.3 tok/s |
+| Qwen3.5-0.8B, **`q6_k`** from bf16 § ↻ | 627 MB | 620.4 MB (+37.8 state) | 181.6 tok/s | 17.7 tok/s | 19.9 tok/s |
+| Qwen3.5-2B, **`q6_k`** from bf16 § ↻ | 1555 MB | 1548.8 MB (+37.8 state) | 80.8 tok/s | 7.7 tok/s | 8.7 tok/s |
 | Qwen3.5-4B, **`q4_k`** from bf16 §, `-c 2048` | 2753 MB | 2746.0 MB (+100.6 state) | 34.3 tok/s | 4.2 tok/s | 4.6 tok/s |
 
 § **the rows marked § are K-quant builds from bf16** (see [a quantiser of our
@@ -216,8 +218,45 @@ that is here, three alternating pairs, and all five name a different file from
 the one that shipped before: the two MiniCPM5 rows are `--type q6_k` repacks of
 the same GGUFs, and the three small rows are `q8_0` instead of `q4_1`.
 Until 2026-09-24 the table held four batches of different dates, boards and
-trees, comparable only within a batch; every row is now one pass on one tree,
-so a column compares all the way down.
+trees, comparable only within a batch; every row but the ↻ rows is one pass
+on one tree, so a column compares all the way down.
+↻ **the eight rows marked ↻ were re-benched on 2026-10-05 on tree
+`df19a34`**, after three merges moved them: Q4_0 prefill through the q8_0
+panel with the −8 folded into the integer weight, which takes every LFM2.5
+file, with the q8_0 panel's own loads tightened for SmolLM2; the short conv's
+SiLU back on `expf` for Qwen3.5; and, for SmolLM2, decode attention split by
+position where the kv heads do not divide the pool (135M has 3 of them, 360M
+5) and prefill attention as a register tile. The protocol is the one above
+with two changes: the page cache dropped and the file read before every run,
+not once per file, and two windows half an hour apart with `7701bd7`, the
+tree before the merges, alternating with it (O N N O… then N O O N…, five
+runs of each a window). A cell is the median of ten. Every window read 0x0
+at both ends and 2400 MHz at every half-second sample, under 73 °C. Spread
+over the ten is under 2.5% on every prefill cell, under 6% on decode and
+under 9.2% in the last column. Against the control in the same windows:
+
+| file | prefill | decode | two-stage head |
+|---|---|---|---|
+| LFM2.5-230M | **+12.6%** | +0.1% | 0.0% |
+| LFM2.5-350M | **+13.5%** | −0.5% | +0.5% |
+| LFM2.5-1.2B | **+14.8%** | −0.1% | 0.0% |
+| LFM2.5-2.6B | **+12.9%** | +0.1% | +0.4% |
+| SmolLM2-135M | **+6.3%** | **+5.8%** | **+5.7%** |
+| SmolLM2-360M | **+5.7%** | **+3.3%** | **+3.2%** |
+| Qwen3.5-0.8B | −0.8% | +1.0% | +0.1% |
+| Qwen3.5-2B | −0.4% | −0.5% | −0.3% |
+
+Qwen3.5 is level: the exact SiLU was priced at +0.5% of the 0.8B's prefill
+time, under this spread. The control read prefill within 1.6% of its own
+2026-10-02 rows but decode and the last column 0.3–3.6% under them
+(LFM2.5-2.6B 7.54 and 8.29 against 7.8 and 8.6), with `tests/membw`
+unchanged at 13.31 GB/s on two readers, so the ↻ decode cells compare with
+each other and with the control, and can read up to 3.6% low against the
+rows above them. On the 8 GB board, with llama.cpp `11fe021`'s `llama-bench
+-t 4 -p 512` alternating on the same QAD-Q4_0 bytes, the Q4_0 change puts
+LFM2.5-1.2B's prefill at 153.6 tok/s against llama.cpp's 139.5 and the
+2.6B's at 63.9 against 60.0: before it those two were the one head-to-head
+this engine lost, by 3.5% and 6% (`backend/neon-dp/CLIMB.md`, 2026-10-05).
 
 The sizes that are not in the table are not in the table because they do not
 fit a 4 GB board. Llama 3.2 needs a HuggingFace account with access to the
