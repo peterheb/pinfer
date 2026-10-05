@@ -31,7 +31,7 @@
  * thread run and drop out of the loop more cheaply. Absent on targets that
  * have no such instruction, where the spin is merely a spin. */
 static inline void cpu_relax(void) {
-#if defined(__aarch64__) || defined(__arm__)
+#if defined(__aarch64__) || (defined(__arm__) && __ARM_ARCH >= 7)
     __asm__ __volatile__("yield" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
     __builtin_ia32_pause();
