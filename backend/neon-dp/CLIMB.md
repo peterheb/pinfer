@@ -10951,3 +10951,43 @@ failures.
   the accumulate run at the FMA bound (about twice their rate now), it would
   be worth roughly 10% of SmolLM2-135M's prefill (attention is 26% of it);
   an estimate from the issue count, not a measurement. Not built here.
+
+---
+
+# 2026-10-05 — decode attention split by position: the Pi 5 rows
+
+Not a climb of this file; recorded here because it settles c9 / h7 and
+the "decode attention for G <= 4" item priced above. The change is in
+`core/forward.c` (`attn_decode_worker`) and its log, with the hypotheses,
+the bit-exactness evidence and the Pi 400 / Pi 3 rows, is
+backend/neon/CLIMB.md, 2026-10-05.
+
+At T = 1, where the kv heads do not split evenly over the pool, every thread
+scores a slice of the positions for every kv head at the whole G, the rows'
+softmaxes are dealt out, and every thread accumulates a run of 16-wide
+head_dim slices, with an in-job spin barrier (`pn_pool_sync`) between the
+three. Bit-exact: decode logits md5-identical to `7701bd7` at 3 and 4
+threads here (SmolLM2-135M, 360M, MiniCPM5-1B, Spark-X2.5-1.7B), `kcheck`
+0 failures.
+
+pi5-8gb, 2400 MHz, gcc 12.2, `performance`; caches dropped and the file
+read before every run, `--no-warm --draft 0`, A B B A x 3, decode ms for 64
+tokens, medians [range]:
+
+| file | pp | 7701bd7 | position split | |
+|---|---|---|---|---|
+| smollm2-135m (3 kv heads) | 8 | 732.9 [732.5-733.8] | 730.1 [727.1-782.4] | level |
+| smollm2-135m | 512 | 853.3 [851.6-930.6] | 802.5 [801.8-805.9] | **-6.0%** |
+| smollm2-360m (5 kv heads) | 512 | 2167.8 [2165-2176] | 2090.4 [2080-2103] | **-3.6%** |
+| smollm2-135m | 2000 | 1197.0 [1194-1203] | 1037.2 [1030-1040] | **-13.4%** |
+| smollm2-360m | 2000 | 2790.5 [2780-2808] | 2514.2 [2507-2565] | **-9.9%** |
+| minicpm5-1b (head split kept) | 512 | 2906.5 | 2900.0 | control |
+| granite-4.0-350m (head split kept) | 512 | 1536.3 | 1537.1 | control |
+
+A second window, `e40d88e` against `e40d88e` + the split (`e40d88e` does not
+change this backend's decode attention), read -5.5% / -3.5% at 512 and
+-13.5% / -8.6% at 2000. MiniCPM5-1B keeps the head split by rule (its four
+G = 4 items already fill four threads; by position it was 2-3% slower on
+the Pi 400 at 2000). Whether the G 8 conversion amortisation priced above
+(0.3 ms of a 46 ms token) would pay on this core was not measured: the rule
+sends MiniCPM5 to the head split on every backend.

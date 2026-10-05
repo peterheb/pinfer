@@ -208,6 +208,10 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
 
     c->scores_stride = (size_t)PN_MAX_GROUP * (max_ctx + 64);
     c->scores = pn_alloc((size_t)nt * c->scores_stride * sizeof(float));
+    uint32_t max_heads = 1;
+    for (uint32_t l = 0; l < m->n_layers; l++)
+        if (m->geom[l].n_heads > max_heads) max_heads = m->geom[l].n_heads;
+    c->amax = pn_alloc((size_t)nt * max_heads * sizeof(float));
     c->wrow_stride = wide + 64;
     c->wrow = pn_alloc((size_t)nt * c->wrow_stride * sizeof(float));
     c->kscratch_stride = (pn_k_scratch_bytes(wide) + 63) & ~(size_t)63;
@@ -293,7 +297,7 @@ void pn_ctx_free(pn_ctx *c) {
     for (uint32_t i = 0; i < c->m->n_rope; i++) free(c->rope_cs[i]);
     free(c->x); free(c->xn);
     for (int i = 0; i < 6; i++) free(c->s[i]);
-    free(c->scores); free(c->wrow); free(c->kscratch); free(c->mm_next);
+    free(c->scores); free(c->amax); free(c->wrow); free(c->kscratch); free(c->mm_next);
     free(c->xq); free(c->xqd); free(c->xqs);
     free(c->logits); free(c->logits_all);
     pn_head_free(c->head);
@@ -827,6 +831,98 @@ static void attn_worker(void *ud, int idx, int nth) {
     }
 }
 
+/* One decode column when the kv heads do not split evenly over the pool.
+ * The item above then splits the query heads, which on four threads leaves
+ * SmolLM2-135M (3 kv heads, G 3) with three cores doing three G = 1 items
+ * and the fourth idle, and SmolLM2-360M (5 kv heads) fifteen G = 1 items
+ * dealt 4, 4, 4, 3. Here every thread works on every kv head at the whole
+ * G instead, and what it takes is a share of the positions, then of the
+ * rows, then of head_dim, with a barrier (pn_pool_sync, not a dispatch)
+ * between:
+ *
+ *   1. scores for positions [j0, j1) of every row, into one shared score
+ *      row per query head, and this thread's maximum of each;
+ *   2. softmax of whole rows, dealt out, each with the max of the maxima;
+ *   3. the accumulate for 16-wide slices of head_dim, all positions.
+ *
+ * Bit-exact against the item above, and so at every thread count: a score
+ * is its own dot whoever computes it, a max is the same in any order, each
+ * row's softmax is one call over the whole row, and an output element takes
+ * the same FMAs over the same positions in the same ascending order, since
+ * the accumulate kernels walk head_dim in slices of 16 (or 8) and never
+ * mix lanes. Slices start on a multiple of 16, so an element in a scalar
+ * tail is in the tail either way.
+ *
+ * Decode against the head split, SmolLM2-135M / 360M, at ~540 and ~2060
+ * positions: Pi 3 -7.5 / -6.0% and -17.9 / -15.5%, Pi 400 -4.0 / -4.6% and
+ * -8.4 / -10.6%, Pi 5 -6.0 / -3.6% and -13.4 / -9.9%; level at 8 positions,
+ * where the two barriers are all that changes (backend/neon/CLIMB.md, D2). */
+#define PN_ATTN_DB 16
+
+static void attn_decode_worker(void *ud, int idx, int nth) {
+    attn_job *a = ud;
+    pn_ctx *c = a->c;
+    const pn_layer_geom *g = &c->m->geom[a->l];
+    uint32_t hd = g->head_dim, nh = g->n_heads, nkv = g->n_kv_heads, grp = nh / nkv;
+    pn_kv *kv = &c->kv[a->l];
+    uint32_t cap = kv->cap, srow = c->max_ctx + 64;
+    float scale = 1.0f / sqrtf((float)hd);
+    float *sc = c->scores;                     /* row h at sc + h*srow */
+
+    uint32_t pos = a->p0;
+    uint32_t jlo = (g->window && pos + 1 > g->window) ? pos + 1 - g->window : 0;
+    uint32_t n = pos + 1 - jlo, slot0 = jlo % cap;
+
+    /* 1. positions [j0, j1), cut on 16 so no two threads write one line */
+    uint32_t j0 = (uint32_t)(((uint64_t)n * idx / nth) & ~15u);
+    uint32_t j1 = idx + 1 == nth ? n : (uint32_t)(((uint64_t)n * (idx + 1) / nth) & ~15u);
+    float *mx = c->amax + (size_t)idx * nh;
+    for (uint32_t h = 0; h < nh; h++) mx[h] = -INFINITY;
+    for (uint32_t kvh = 0; kvh < nkv && j0 < j1; kvh++) {
+        const float *q = a->q + (size_t)kvh * grp * hd;
+        const uint16_t *kb = kv->k + (size_t)kvh * cap * hd;
+        float *row = sc + (size_t)kvh * grp * srow;
+        for (uint32_t j = j0; j < j1; ) {          /* a ring that wraps is two runs */
+            uint32_t s = (slot0 + j) % cap, run = cap - s < j1 - j ? cap - s : j1 - j;
+            pn_k_attn_scores_n(row + j, srow, q, hd, grp, kb + (size_t)s * hd, hd,
+                               run, hd, scale, mx + kvh * grp);
+            j += run;
+        }
+    }
+    pn_pool_sync(nth);
+
+    /* 2. whole rows */
+    for (uint32_t h = (uint32_t)idx; h < nh; h += (uint32_t)nth) {
+        float m = -INFINITY;
+        for (int t = 0; t < nth; t++)
+            if (c->amax[(size_t)t * nh + h] > m) m = c->amax[(size_t)t * nh + h];
+        pn_k_softmax_row(sc + (size_t)h * srow, n, m);
+    }
+    pn_pool_sync(nth);
+
+    /* 3. slices [u0, u1) of the nkv * hd/DB head_dim slices, the last slice
+     * of a head taking any remainder */
+    uint32_t per = hd / PN_ATTN_DB ? hd / PN_ATTN_DB : 1, U = nkv * per;
+    uint32_t u0 = U * (uint32_t)idx / (uint32_t)nth, u1 = U * (uint32_t)(idx + 1) / (uint32_t)nth;
+    while (u0 < u1) {
+        uint32_t kvh = u0 / per, ue = (kvh + 1) * per < u1 ? (kvh + 1) * per : u1;
+        uint32_t d0 = (u0 % per) * PN_ATTN_DB;
+        uint32_t d1 = ue == (kvh + 1) * per ? hd : (ue % per) * PN_ATTN_DB;
+        const uint16_t *vb = kv->v + (size_t)kvh * cap * hd + d0;
+        const float *w = sc + (size_t)kvh * grp * srow;
+        float *o = a->out + (size_t)kvh * grp * hd + d0;
+        for (uint32_t gi = 0; gi < grp; gi++)
+            memset(o + (size_t)gi * hd, 0, (d1 - d0) * sizeof(float));
+        for (uint32_t j = 0; j < n; ) {
+            uint32_t s = (slot0 + j) % cap, run = cap - s < n - j ? cap - s : n - j;
+            pn_k_attn_accum_n(o, hd, grp, w + j, srow, vb + (size_t)s * hd, hd,
+                              run, d1 - d0);
+            j += run;
+        }
+        u0 = ue;
+    }
+}
+
 /* A prompt chunk, where the item above is the wrong shape. Its G rows are
  * the query heads of one column, and a model with two of them per kv head
  * (Qwen3) converts every K and V element from fp16 to feed two FMAs, on two
@@ -911,6 +1007,18 @@ void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
      * from their first row, so the attended columns are just a shorter chunk */
     a.T = T - t0;
     a.p0 = p0 + t0;
+    /* A decode column goes by position only where the head split leaves the
+     * pool uneven: the kv heads neither fill it whole nor split into equal
+     * groups. MiniCPM5-1B (2 kv heads, G 8, four threads) splits evenly into
+     * four G = 4 items, and by position it read 2-3% slower on a Pi 400 at
+     * 2048 positions and level at 540 (backend/neon/CLIMB.md, D1/D2). The
+     * shared score rows live in the per-thread slabs, hence the head cap. */
+    uint32_t nth = (uint32_t)pn_pool_size(), nkv = g->n_kv_heads, grp = g->n_heads / nkv;
+    int even = nkv % nth == 0 || (nth % nkv == 0 && grp % (nth / nkv) == 0);
+    if (a.T == 1 && !even && g->n_heads <= nth * PN_MAX_GROUP) {
+        pn_pool_run(attn_decode_worker, &a);
+        return;
+    }
     int block = a.T > 1 && !g->window && g->n_heads / g->n_kv_heads < 4;
     pn_pool_run(block ? attn_block_worker : attn_worker, &a);
 }

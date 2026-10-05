@@ -4689,3 +4689,219 @@ positions, 3.3-3.8 -> 3.5 ms, level).
 - **Left**: Qwen3.5-0.8B's delta rule (a6 was the right sign at -0.6 to
   -1.7% on the Pi 400 and not kept; it is 9.7% of the prefill now), and the
   scores at 1.95 MAC/cycle against the 2.67 their issue count allows.
+
+---
+
+# 2026-10-05 — decode attention split by position (`core/forward.c`), Pi 400 and Pi 3
+
+Tree `7701bd7`. Boards: **pi4** (Pi 400, A72 1800 MHz, gcc 14.2, glibc
+2.41) and **pi3** (Pi 3B+, A53 1400 MHz, gcc 14.2, `-DPN_NO_KSLICE`).
+
+What the roofline pass (`7701bd7`, pp=8 against pp=512 decode) charges to
+attention plus the KV read at ~540 positions: SmolLM2-135M 22% of a Pi 3
+token, 14% on the Pi 400; SmolLM2-360M 17% / 12%; Granite 4.0-350m 12% /
+8%; MiniCPM5-1B 10% / 7%.
+
+Why, from `attn_worker`: decode is one column, so a work item is a kv head,
+and for a kv head count the pool does not divide it splits the query heads
+instead.
+- SmolLM2-135M (9 heads over 3 kv, head_dim 64), four threads: `splits`
+  goes to 4 against a group of 3, so twelve items of which three are empty,
+  and they are exactly thread 3's (`it = 3, 7, 11`). Three cores do three
+  G = 1 items each and the fourth idles.
+- SmolLM2-360M (15 over 5, head_dim 64): twenty items, fifteen real, at
+  G = 1; the threads take 4, 4, 4, 3.
+- MiniCPM5-1B (16 over 2, head_dim 128): four items of G = 4, each kv
+  head's cache read twice. neon-dp CLIMB.md's "Decode attention: issue,
+  not bytes" measured that this is issue bound at G = 4 on the A76.
+
+The position split has been priced twice and never built:
+- neon-dp CLIMB.md, "Decode attention: issue, not bytes" and the summary
+  after it (item 2): scores split by position and the accumulate by
+  head_dim across the pool, bit-exact, each K/V byte read once, "about
+  0.3 ms of a 46 ms MiniCPM5-1B token after its two extra barriers" on the
+  Pi 5.
+- neon-dp CLIMB.md, the LFM2.5/Spark summary: the other form, a partial
+  softmax merged across position items (flash-decoding), "worth up to
+  0.7 ms, 0.7% of decode [Spark-1.7B, Pi 5], and is neither bit-exact nor
+  small".
+- neon CLIMB.md "Still to do" item 1 (SmolLM2's kv heads, ~10% of its
+  decode on the Pi 400), and neon-dp c9 / h7, which deferred it to a model
+  with the awkward geometry. These three files are that model.
+
+Nothing was tried and rejected: both forms stopped at a price, taken on a
+board where attention is a smaller share of a token than here.
+
+The form here is the bit-exact one, because it is the only one that keeps
+decode, verify and prefill attention the same floats: the block worker is
+bit-exact against `attn_worker`, so speculative verify and plain decode
+agree today, and a merged softmax at T = 1 alone would end that. It needs
+no perplexity gate, since no arithmetic changes, and it is reproducible
+across thread counts by construction.
+
+**D1** (hypothesis): at T = 1, when the pool does not divide the kv heads,
+one pool job in three phases separated by in-job spin barriers (not pool
+dispatches): (1) every thread scores its slice of the positions for every
+kv head, at the file's whole G, into one shared score row per query head,
+keeping its own row maxima; (2) the rows' softmaxes, rows dealt out over
+the threads, each row's maximum the max of the threads' (a max is exact in
+any order); (3) the accumulate, each thread a run of 16-wide head_dim
+slices at the whole G, every position in ascending order. Every score is
+the same dot, every softmax the same row with the same maximum, and every
+output element the same FMAs in the same order: bit-exact against the
+head split, so `pinfer logits` / greedy output hashes must match.
+Predict on the Pi 3 SmolLM2-135M decode at ~540 -8 to -12% of a token
+(attention 22% of it, three cores at G = 1 becoming four at G = 3),
+SmolLM2-360M -5 to -8%, MiniCPM5-1B -1 to -3%; about half that on the
+Pi 400; more at 2048; level or slightly worse at pp=8, where the two
+barriers are the whole change. Granite (4 kv heads) and LFM2.5 (8) keep the
+head split and must not move.
+
+### D1 measured
+
+Bit-exact, as argued: decode logits (a scratch tool that prefills 300-700
+ids, then greedy-decodes 6-40 tokens one at a time and writes every step's
+logits) md5-identical against `7701bd7` on x86 (avx2) at 2, 3, 4, 5, 7 and
+16 threads for SmolLM2-135M/360M and MiniCPM5-1B, and at 3 and 4 threads for
+Spark-X2.5-1.7B past its 512-slot window (the ring-wrap runs), Qwen3.5-0.8B,
+MiniCPM5-2B, Granite 4.0-1b, K2-Horizon-0.9B and LFM2.5-350M; on the Pi 400
+(neon) at 2, 3 and 4 threads for the first three; on the Pi 5 (neon-dp, gcc
+12.2) at 3 and 4 threads for the first three and Spark. `tests/kcheck` 0
+failures on all three boards; `make check` passes on x86 with the model
+directory (snapcheck included).
+
+The Pi 400, first window (`ab.sh`: A B B A x 2, caches dropped and the file
+read once before every run, `--no-warm --draft 0`, each run started under
+52 C, 1800 MHz and 0x0 at both ends). tok/s, as the bench prints them:
+
+| file | pp | A (7701bd7) | B (D1) |
+|---|---|---|---|
+| smollm2-135m | 512 | 22.1 22.2 22.7 22.2 | 23.9 23.3 23.3 23.4 |
+| smollm2-360m | 512 | 8.8 8.8 8.9 8.7 | 9.2 9.2 9.2 9.2 |
+| minicpm5-1b | 512 | 6.3 6.3 6.4 6.5 | 6.3 6.3 6.2 6.2 |
+| smollm2-135m | 2000 | 15.0 15.0 14.6 14.7 | 16.4 15.0 15.8 16.5 |
+| smollm2-360m | 2000 | 6.6 6.6 6.6 6.5 | 7.4 7.4 7.4 (one B run overlapped a build and is left out) |
+| minicpm5-1b | 2000 | 5.6 5.6 | 5.5 5.4 (stopped there) |
+
+The SmolLM2 files move as predicted. **MiniCPM5-1B does not, and at 2000
+it reads 2-3% slower**: its head split was already even (four G = 4 items
+on four threads), so the position split adds two barriers and buys only
+the G 8 conversion amortisation, which on this core's per-position
+accumulate is nothing (the accumulate re-loads and re-stores the output
+block every position, so its store count is the same at G 4 and G 8).
+
+**D2** (hypothesis): take the position split only where the head split is
+uneven, i.e. unless the kv heads fill the pool whole (`nkv % nth == 0`) or
+split into equal groups (`nth % nkv == 0` and `G % (nth/nkv) == 0`).
+MiniCPM5-1B, Spark-X2.5-1.7B (2 kv, G 4) and Granite go back to the item
+above; SmolLM2-135M (3 kv) and 360M (5 kv) keep D1. Predict MiniCPM5 level
+with `7701bd7`, SmolLM2 as D1.
+
+### D2 measured (kept)
+
+The code path for MiniCPM5 and Granite is now `7701bd7`'s, so their rows
+are controls. `ab2.sh`: as above but times in ms, A B B A x 2 (Pi 400) or
+x 3 (Pi 5), start under 54 C (Pi 400) / 55 C (Pi 5). Medians, [range]:
+
+Pi 400 (A72, gcc 14.2), decode ms for 64 tokens:
+
+| file | pp | 7701bd7 | D2 | |
+|---|---|---|---|---|
+| smollm2-135m | 8 | 2502 [2450-2679] | 2517 [2463-2735] | +0.6%, noise |
+| smollm2-360m | 8 | 6515 [6450-6525] | 6470 [6397-6521] | -0.7%, noise |
+| smollm2-135m | 512 | 2960 [2923-3134] | 2841 [2834-2891] | **-4.0%** |
+| smollm2-360m | 512 | 7359 [7204-7557] | 7017 [7010-7025] | **-4.6%** |
+| smollm2-135m | 2000 | 4337 [4270-4339] | 3972 [3832-4196] | **-8.4%** |
+| smollm2-360m | 2000 | 9678 [9613-9753] | 8657 [8633-8765] | **-10.6%** |
+| minicpm5-1b | 512 | 10122 [9950-10174] | 10134 [10040-10322] | +0.1%, control |
+| granite-4.0-350m | 512 | 5285 [5230-5480] | 5308 [5293-5362] | +0.4%, control |
+
+Prefill in the same runs: SmolLM2-135M at 512 read 165.9 -> 161.1 tok/s
+with overlapping ranges ([161.9-166.8] against [155.8-165.2]), and Granite,
+whose binary differs only in layout, 77.7 -> 76.2; the D1 window had the
+same 135M prefill level (166.0 against 166.2), and no prefill code changed.
+
+Pi 5 (pi5-8gb, A76 2400 MHz, gcc 12.2, `neon-dp`, two windows), decode ms:
+
+| file | pp | 7701bd7 | D2 | second window (`e40d88e` vs + D2) |
+|---|---|---|---|---|
+| smollm2-135m | 8 | 732.9 [732.5-733.8] | 730.1 [727.1-782.4] | |
+| smollm2-135m | 512 | 853.3 [851.6-930.6] | 802.5 [801.8-805.9] **-6.0%** | 851.2 -> 804.3 **-5.5%** |
+| smollm2-360m | 512 | 2167.8 [2165-2176] | 2090.4 [2080-2103] **-3.6%** | 2171.3 -> 2096.1 **-3.5%** |
+| smollm2-135m | 2000 | 1197.0 [1194-1203] | 1037.2 [1030-1040] **-13.4%** | 1195.6 -> 1033.7 **-13.5%** |
+| smollm2-360m | 2000 | 2790.5 [2780-2808] | 2514.2 [2507-2565] **-9.9%** | 2784.8 -> 2545.5 **-8.6%** |
+| minicpm5-1b | 512 | 2906.5 | 2900.0 | control |
+| granite-4.0-350m | 512 | 1536.3 | 1537.1 | control |
+
+`e40d88e` (the prefill-attention climb) does not change neon-dp's decode
+attention (its decode logits are md5-identical to `7701bd7`'s there), so
+the second Pi 5 window is the same comparison taken again.
+
+Pi 3B+ (A53 1400 MHz, gcc 14.2, `-DPN_NO_KSLICE`), `ab2.sh` with a 53 C
+start, A B B A x 2 at 512 and x 1 at 2000, decode ms for 64 tokens. The
+first window (`ab.sh`, tok/s) read the same at 512 (135M 12.1 -> 13.1, 360M
+5.0 -> 5.3, MiniCPM5 under D1 3.5 -> 3.5, prose 4.1 -> 4.0); its log was
+lost to a second copy of the script started on top of it, and nothing from
+after that point is used.
+
+| file | pp | 7701bd7 | D2 | |
+|---|---|---|---|---|
+| smollm2-135m | 512 | 5303 [5295-5318] | 4904 [4892-4931] | **-7.5%** |
+| smollm2-360m | 512 | 12844 [12828-12864] | 12079 [12045-12093] | **-6.0%** |
+| smollm2-135m | 2000 | 8676 [8661-8692] | 7119 [7117-7122] | **-17.9%** |
+| smollm2-360m | 2000 | 18892 [18835-18949] | 15966 [15834-16099] | **-15.5%** |
+| minicpm5-1b | 512 | 18149 [18127-18171] | 18230 [18136-18324] | +0.4%, control |
+
+The 2000-position runs on the Pi 3 ended at 60-65 C, over the firmware's
+60 C soft limit, where the ARM clock can drop to 1200 MHz while cpufreq
+still reports 1400 (`~/lib.sh` on the board); both arms alternate and
+start at the same temperature, so the ratio stands and the absolute times
+are a little long.
+
+Against the roofline's attention shares (pp=8 against pp=512): on the Pi 3
+SmolLM2-135M's 22% became about 14% (the 7.5% saved), 360M's 17% about 11%.
+
+### On top of `e40d88e` (the prefill-attention climb)
+
+`e40d88e` changes the neon `_n` kernels that decode also calls (a bit-exact
+4 x 2 scores tile, an accumulate that holds the output in registers, a
+vector softmax), so the attention D2 divides is smaller there. It touches
+no core file, so D2 applies to it unchanged, and it stays bit-exact: decode
+logits md5-identical between `e40d88e` and `e40d88e` + D2 at 3 and 4
+threads on the Pi 400, the Pi 3 and the Pi 5 (SmolLM2-135M, 360M);
+`tests/kcheck` 0 failures with both on every board. Same protocol, decode ms:
+
+| board | file | pp | e40d88e | + D2 | |
+|---|---|---|---|---|---|
+| Pi 400 | smollm2-135m | 8 | 2495 [2474-2507] | 2503 [2483-2508] | +0.3%, noise |
+| Pi 400 | smollm2-135m | 512 | 2842 [2816-2846] | 2746 [2737-2760] | **-3.4%** |
+| Pi 400 | smollm2-360m | 512 | 7186 [7033-7296] | 6935 [6922-6936] | **-3.5%** |
+| Pi 400 | smollm2-135m | 2000 | 3796 [3683-4050] | 3582 [3532-3619] | **-5.6%** |
+| Pi 400 | smollm2-360m | 2000 | 8725 [8681-8857] | 8487 [8371-8626] | **-2.7%** |
+| Pi 3 | smollm2-135m | 512 | 4628 [4612-4998] | 4439 [4414-4826] | **-4.1%** |
+| Pi 3 | smollm2-360m | 512 | 11588 [11557-12036] | 11298 [11276-11355] | **-2.5%** |
+| Pi 3 | smollm2-135m | 2000 | 6545 [6349-6740] | 5946 [5904-5989] | **-9.1%** |
+| Pi 3 | smollm2-360m | 2000 | 14714 [14707-14722] | 14025 [14001-14048] | **-4.7%** |
+
+Prefill level in every row (the change is decode-only). D2 keeps about half
+of what it bought on `7701bd7`: `e40d88e` made each core's share of the
+attention faster, and D2's gain is the idle core and the unequal shares,
+which scale with it.
+
+### `e40d88e` against `7701bd7` on the A53
+
+Asked for because `e40d88e`'s tiles were sized on the A72. Pi 3, same
+protocol, A B B A x 2, 512-token prompt; `tests/kcheck` 0 failures with
+`e40d88e` (SmolLM2-135M, Granite 4.0-350m, LFM2.5-350M on the command line).
+
+| file | prefill tok/s, 7701bd7 | e40d88e | decode ms, 7701bd7 | e40d88e |
+|---|---|---|---|---|
+| smollm2-135m | 70.0 [69.6-70.2] | **95.7** [95.4-96.0] (+37%) | 5302 [5279-5653] | **4639** [4617-5213] (-12.5%) |
+| smollm2-360m | 28.0 [27.5-28.1] | **33.9** [33.3-34.7] (+21%) | 12848 [12836-13159] | **11619** [11571-11651] (-9.6%) |
+| granite-4.0-350m | 34.2 [34.1-34.2] | **42.9** [42.8-43.1] (+25%) | 10740 [10431-10764] | **10094** [9695-10112] (-6.0%) |
+| lfm2.5-350m | 46.1 [46.0-46.2] | **50.8** [49.2-50.9] (+10%) | 7085 [7044-7452] (3 runs) | **6935** [6926-6941] (-2.1%) |
+
+The A72-sized tiles hold on the A53, and its decode gains more than the
++2-5% `e40d88e` reports for the A72 (Pi 4B). That an in-order core cannot
+hide the old per-position accumulate's re-loads and re-stores is the
+likely reason; not measured. No other tile size was tried on the A53.
