@@ -1317,6 +1317,16 @@ int main(int argc, char **argv) {
     check_attn_n(64, 5, 256);
     check_attn_n(64, 5, 257);
     check_attn_n(64, 8, 1);
+    /* the A72's tiles (backend/neon): every row-tile remainder, both
+     * position parities, and either side of its 128-position run */
+    check_attn_n(64, 3, 1);
+    check_attn_n(64, 3, 129);
+    check_attn_n(64, 8, 258);
+    check_attn_n(64, 4, 127);
+    check_attn_n(64, 2, 131);
+    check_attn_n(64, 1, 64);
+    check_attn_n(64, 16, 33);
+    check_attn_n(128, 6, 77);
     /* head_dim 128 and 256 now have a literal case of their own for every
      * group size (CLIMB.md h4b2), so every one of those bodies is checked
      * against the per-position pair, either side of the accumulate's chunk. */

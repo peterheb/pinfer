@@ -230,6 +230,7 @@ typedef struct pn_ctx {
 
     /* per-thread slabs */
     float   *scores;      size_t scores_stride;   /* attention scores */
+    float   *amax;                                /* [thread][head] row maxima */
     float   *wrow;        size_t wrow_stride;     /* one dequantised row (f32 path) */
     void    *kscratch;    size_t kscratch_stride; /* backend gemm scratch */
     _Atomic uint32_t *mm_next;                    /* a matmul's row cursors */
@@ -697,6 +698,8 @@ void pn_pool_stop(void);
 int  pn_pool_size(void);
 void pn_pool_run(pn_job_fn fn, void *ud);
 void pn_pool_run_n(pn_job_fn fn, void *ud, int nact);
+/* Inside a job run on `nth` workers: wait until all of them reach it. */
+void pn_pool_sync(int nth);
 /* Split [0, n) across the pool if the total `work`, counted in float adds
  * (core/pool.c says why), is worth a barrier. */
 void pn_parallel_for(uint32_t n, uint32_t work,

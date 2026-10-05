@@ -2859,6 +2859,136 @@ static void accum_n_wide(float *o, uint32_t os, uint32_t G, const float *w,
     }
 }
 
+/* Eight rows and more at head_dim 64: the block path of core/forward.c,
+ * which hands this eight columns of one query head of a file under four
+ * query heads per kv head (SmolLM2, LFM2.5). On this core the K conversion,
+ * not the FMA, is what the scores pay for: FCVTL issues one every two cycles and
+ * owns a pipe (the isabench table above), and the per-position body converts
+ * every K chunk once per call while its rows fold one at a time. Here a run of
+ * PN_ATT_KB of K rows is converted to fp32 once into a stack buffer, and a
+ * register tile of four rows x two positions works from it: one query load
+ * feeds two positions, one K load four rows. Each (row, position) keeps the
+ * two lane accumulators the per-position body keeps and folds them the same
+ * way (vpaddq twice is vaddvq's ((l0+l1)+(l2+l3))), so every score is
+ * bit-identical; kcheck compares them. The tile's rows are packed into a
+ * stack copy first so that every query address is a constant offset from one
+ * register (gcc 12 spilled a pointer per row and offset otherwise), and the
+ * lane loop is unrolled by four, not fully: a full unroll hoists every load
+ * and spills the accumulators. One A76, a 256-position run at head_dim 64,
+ * G = 8: 7.73 GMAC/s through the body above, 8.11 tiled from fp16, 9.44
+ * from the converted run; G = 16 4.52 -> 10.92. Only at head_dim 64: the
+ * body's literal cases at 128 and 256 already run at 10.2 and 11.1 for
+ * G = 8, and the tile reads 10.4 and 10.6 there.
+ *
+ * Seven rows and fewer keep the body above. Read from DRAM, as a decode
+ * token's cache is, the conversion pass breaks the one stream the body
+ * walks: Granite 4.2-3B's G = 5 decode attention took 8.0 ms of scores
+ * through this path against 6.8 through the body (tests/attnbench), and at
+ * four rows and under the tile does not beat the body even from L1. So no
+ * shipping file's decode comes here: the one with eight query heads per kv
+ * head (MiniCPM5) is head_dim 128, and core splits its decode group into
+ * fours anyway.
+ * backend/neon-dp/CLIMB.md, 2026-10-05, T1b. */
+#define PN_ATT_KB 16
+
+#define PN_SC_TILE(R, HD)                                                      \
+    do {                                                                       \
+        float32x4_t a0[R][2], a1[R][2];                                        \
+        for (int r = 0; r < (R); r++)                                          \
+            for (int p = 0; p < 2; p++) { a0[r][p] = vdupq_n_f32(0); a1[r][p] = a0[r][p]; } \
+        const float *k0 = kbuf + (size_t)(j - j0) * (HD), *k1 = k0 + (HD);     \
+        _Pragma("GCC unroll 4")                                                \
+        for (uint32_t i = 0; i + 8 <= (HD); i += 8) {                          \
+            float32x4_t l0 = vld1q_f32(k0 + i), h0 = vld1q_f32(k0 + i + 4);    \
+            float32x4_t l1 = vld1q_f32(k1 + i), h1 = vld1q_f32(k1 + i + 4);    \
+            for (int r = 0; r < (R); r++) {                                    \
+                float32x4_t ql = vld1q_f32(qp + r * (HD) + i);                 \
+                float32x4_t qh = vld1q_f32(qp + r * (HD) + i + 4);             \
+                a0[r][0] = vfmaq_f32(a0[r][0], ql, l0);                        \
+                a1[r][0] = vfmaq_f32(a1[r][0], qh, h0);                        \
+                a0[r][1] = vfmaq_f32(a0[r][1], ql, l1);                        \
+                a1[r][1] = vfmaq_f32(a1[r][1], qh, h1);                        \
+            }                                                                  \
+        }                                                                      \
+        for (int r = 0; r < (R); r++) {                                        \
+            float32x4_t z = vpaddq_f32(vaddq_f32(a0[r][0], a1[r][0]),          \
+                                       vaddq_f32(a0[r][1], a1[r][1]));         \
+            float32x2_t s = vmul_n_f32(vpadd_f32(vget_low_f32(z), vget_high_f32(z)), scale); \
+            vst1_f32(og + (size_t)r * os + j, s);                              \
+            mxv[r] = vmax_f32(mxv[r], s);                                      \
+        }                                                                      \
+    } while (0)
+
+/* one position, R rows, for the odd position at the end of a run */
+#define PN_SC_ONE(R, HD)                                                       \
+    do {                                                                       \
+        float32x4_t a0[R], a1[R];                                              \
+        for (int r = 0; r < (R); r++) { a0[r] = vdupq_n_f32(0); a1[r] = a0[r]; } \
+        const float *k0 = kbuf + (size_t)(j - j0) * (HD);                      \
+        _Pragma("GCC unroll 4")                                                \
+        for (uint32_t i = 0; i + 8 <= (HD); i += 8) {                          \
+            float32x4_t l0 = vld1q_f32(k0 + i), h0 = vld1q_f32(k0 + i + 4);    \
+            for (int r = 0; r < (R); r++) {                                    \
+                a0[r] = vfmaq_f32(a0[r], vld1q_f32(qp + r * (HD) + i), l0);    \
+                a1[r] = vfmaq_f32(a1[r], vld1q_f32(qp + r * (HD) + i + 4), h0); \
+            }                                                                  \
+        }                                                                      \
+        for (int r = 0; r < (R); r++) {                                        \
+            float s = vaddvq_f32(vaddq_f32(a0[r], a1[r])) * scale;             \
+            og[(size_t)r * os + j] = s;                                        \
+            mxv[r] = vmax_f32(mxv[r], vdup_n_f32(s));                          \
+        }                                                                      \
+    } while (0)
+
+#define PN_SC_ROWS(R, HD)                                                      \
+    do {                                                                       \
+        float32x2_t mxv[R];                                                    \
+        float qp[(R) * (HD)];                                                  \
+        for (int r = 0; r < (R); r++)                                          \
+            memcpy(qp + r * (HD), qg + (size_t)r * qs, (HD) * sizeof(float));  \
+        for (int r = 0; r < (R); r++) mxv[r] = vdup_n_f32(mx[g0 + r]);         \
+        uint32_t j = j0;                                                       \
+        for (; j + 2 <= j1; j += 2) PN_SC_TILE(R, HD);                         \
+        if (j < j1) PN_SC_ONE(R, HD);                                          \
+        for (int r = 0; r < (R); r++) mx[g0 + r] = vmaxv_f32(mxv[r]);          \
+    } while (0)
+
+#define PN_SC_RUN(HD)                                                          \
+    do {                                                                       \
+        uint32_t pc = PN_ATT_KB * 256u / (HD) < 2 ? 2 : PN_ATT_KB * 256u / (HD); \
+        float kbuf[PN_ATT_KB * 256u];                                          \
+        for (uint32_t j0 = 0; j0 < n; j0 += pc) {                              \
+            uint32_t j1 = j0 + pc < n ? j0 + pc : n;                           \
+            for (uint32_t jj = j0; jj < j1; jj++)                              \
+                for (uint32_t i = 0; i < (HD); i += 8) {                       \
+                    float16x8_t hv = vld1q_f16((const __fp16 *)(k + (size_t)jj * ks + i)); \
+                    float *kd = kbuf + (size_t)(jj - j0) * (HD) + i;           \
+                    vst1q_f32(kd, vcvt_f32_f16(vget_low_f16(hv)));             \
+                    vst1q_f32(kd + 4, vcvt_high_f32_f16(hv));                  \
+                }                                                              \
+            for (uint32_t g0 = 0; g0 < G; g0 += 4) {                           \
+                const float *qg = q + (size_t)g0 * qs;                         \
+                float *og = out + (size_t)g0 * os;                             \
+                switch (G - g0 < 4 ? G - g0 : 4) {                             \
+                case 4: PN_SC_ROWS(4, HD); break;                              \
+                case 3: PN_SC_ROWS(3, HD); break;                              \
+                case 2: PN_SC_ROWS(2, HD); break;                              \
+                default: PN_SC_ROWS(1, HD); break;                             \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+    } while (0)
+
+static void scores_n_tiled(float *out, uint32_t os, const float *q, uint32_t qs,
+                           uint32_t G, const uint16_t *k, uint32_t ks,
+                           uint32_t n, uint32_t hd, float scale, float *rowmax) {
+    (void)hd;   /* 64: the one head_dim it is taken at */
+    float mx[PN_K_MAXG];
+    for (uint32_t g = 0; g < G; g++) mx[g] = rowmax[g];
+    PN_SC_RUN(64);
+    for (uint32_t g = 0; g < G; g++) rowmax[g] = mx[g];
+}
+
 #define PN_SCORES_N_SW(HD, UNR)                                                \
     switch (G) {                                                               \
     case 16: PN_SCORES_N_BODY(16, HD, UNR); return;                            \
@@ -2896,6 +3026,10 @@ static void accum_n_wide(float *o, uint32_t os, uint32_t G, const float *w,
 void pn_k_attn_scores_n(float *out, uint32_t os, const float *q, uint32_t qs,
                         uint32_t G, const uint16_t *k, uint32_t ks,
                         uint32_t n, uint32_t hd, float scale, float *rowmax) {
+    if (hd == 64 && G >= 8 && G <= PN_K_MAXG) {
+        scores_n_tiled(out, os, q, qs, G, k, ks, n, hd, scale, rowmax);
+        return;
+    }
     if (hd == 64)  { PN_SCORES_N_SW(64, PN_UNROLL8) }
 #if PN_HD_LIT
     if (hd == 128) { PN_SCORES_N_SW(128, ) }

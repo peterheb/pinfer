@@ -19,6 +19,7 @@
 #include <string.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <sched.h>
 
 /* How long a worker spins before it parks is a time, and the backend says
  * how long (pn_k_spin_ms): a spin counted in polls is a different wait on
@@ -49,6 +50,7 @@ typedef struct {
     void           *ud;
     int             nact;       /* workers this job actually wants */
     _Atomic int     gen, done;
+    _Atomic int     sync_gen, sync_n;   /* pn_pool_sync */
     int             quit;
     double          spin_ms;    /* pn_k_spin_ms(), read once at start */
 } pn_pool;
@@ -142,6 +144,28 @@ void pn_pool_run_n(pn_job_fn fn, void *ud, int nact) {
 }
 
 void pn_pool_run(pn_job_fn fn, void *ud) { pn_pool_run_n(fn, ud, g_pool.n); }
+
+/* A barrier inside one job, for a job in phases. Every worker is already
+ * running it, so this is a counter and a spin with no dispatch around it,
+ * which is what makes it cheaper than ending the job and starting another:
+ * the condvar broadcast and the wakeups are pn_pool_run's, not this. The
+ * last to arrive resets the count before it moves the generation on, so a
+ * worker that leaves and reaches the next barrier first cannot be counted
+ * twice. A worker that waits past the spin budget yields rather than parks:
+ * a job's phases are microseconds, and parking is for the gaps between
+ * jobs. */
+void pn_pool_sync(int nth) {
+    if (nth <= 1) return;
+    int g = atomic_load_explicit(&g_pool.sync_gen, memory_order_acquire);
+    if (atomic_fetch_add_explicit(&g_pool.sync_n, 1, memory_order_acq_rel) == nth - 1) {
+        atomic_store_explicit(&g_pool.sync_n, 0, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_pool.sync_gen, 1, memory_order_release);
+        return;
+    }
+    pn_spin sp = {0};
+    while (atomic_load_explicit(&g_pool.sync_gen, memory_order_acquire) == g)
+        if (!spin_on(&sp)) sched_yield();
+}
 
 /* The elementwise steps between matmuls - the activation function, the
  * residual adds, rmsnorm, rope, the cache write - are a couple of percent of

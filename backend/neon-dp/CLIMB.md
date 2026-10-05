@@ -11187,3 +11187,215 @@ A72 gate on it read t -0.14 on Qwen3.5-0.8B).
 **For whoever gates the next transcendental change**: quote the eight-slice
 table and a null control, not one nllcmp t. Two scalar forms of one SiLU
 read |t| up to 2.88 against each other.
+
+---
+
+# 2026-10-05 — prefill attention as a register tile (pi5c, A76, gcc 12.2)
+
+pi5c (Pi 5 4 GB, NVMe, `performance`, Ollama disabled), gcc 12.2.0 (no
+`PN_PANEL_ASM`), tree `7701bd7`. The A72 side of this climb, with the
+profile that started it, is in backend/neon/CLIMB.md under the same date.
+
+The same timing build there (per-op `clock_gettime` in the arch layer
+bodies, the attention item's phases on pool thread 0), `bench --no-warm
+--draft 0`, `PN_BENCH_TG=1`, two 512-token prefills summed, 58 C, 0x0:
+
+| | smollm2-135m | smollm2-360m | granite-4.0-350m | qwen3.5-0.8b |
+|---|---|---|---|---|
+| prefill tok/s (this build) | 922.6 | 366.9 | 381.5 | 187.2 |
+| attention, ms (share of layers) | 310 (27.5%) | 548 (19.3%) | 511 (19.0%) | 171 (3.1%) |
+| scores / softmax / accum, thread 0 | 153 / 38 / 112 | 271 / 67 / 197 | 235 / 63 / 200 | 83 / 6 / 76 |
+| swiglu | 38 (3.4%) | 96 (3.4%) | 51 (1.9%) | 180 (3.3%) |
+| gated delta / conv SiLU | | | | 521 (9.5%) / 325 (5.9%) |
+
+Granite's attention is 7.5 GMAC a prefill; thread 0's share of the scores
+half runs at 8.0 GMAC/s and of the accumulate at 9.4, 42% and 49% of one
+A76's 19.2 GFMA/s. h3/h4 made the run the kernel's to traverse, but the
+scores still fold every (row, position) on its own and load a query chunk
+per FMA, and the accumulate at G = 8 (SmolLM2's block of eight columns)
+holds 32 accumulators and spills (K1).
+
+| | |
+|---|---|
+| T1 | the A72's tiles here: scores as four rows x two positions with the per-position fold kept (bit-exact), accumulate as row tiles of four x a 16-lane slice with weights by lane (bit-exact; no spill at G = 8). Predict scores -30%, accumulate -25% on SmolLM2 (block path) and Granite (G = 4), prefill +5% on SmolLM2-135M, +3% on Granite and SmolLM2-360M; decode attention no worse |
+
+### T1 on this core: the kernels
+
+`tests/kcheck` 0 failures (bit-exact against the per-position pair, with the
+eight tile geometries added to it). A single-core instrument (a scratch
+`anb.c` linking `kernels.o`, a 256-position run at head_dim 64, best of
+seven, GMAC/s, `-O3 -mcpu=native`), and `tests/attnbench` for decode (one
+token over a 28-layer cache read from DRAM, one thread, core-ms):
+
+| | G 8 scores / accum | G 4 | G 3 | G 16 (64 pos) | G 4, hd 256 (64 pos) |
+|---|---|---|---|---|---|
+| base | 7.73 / 10.56 | 8.23 / 9.51 | 7.66 / 8.90 | 4.52 / 5.04 | 8.52 / 9.36 |
+| A72 tiles (packed rows, unroll 4) | 8.11 / 10.73 | 8.14 / 10.56 | 7.70 / 9.63 | 8.05 / 10.59 | 9.04 / 10.20 |
+| + the run's K converted to fp32 once, G > 4 (T1b) | **9.44** | | | **10.92** | |
+| + the same for V in the accumulate (T1c) | / 10.02 | | | / 11.58 | |
+
+The A76 sits at 8 GMAC/s, 3.4 MAC/cycle against its 8, whichever loop the
+scores use, and the isabench table above says why: FCVTL issues one per two
+cycles. The tile's extra FMAs per conversion buy nothing until the
+conversion is shared, and T1b, which converts each K row once per call
+rather than once per four-row tile, is the first thing that moves it: +17%
+at G 8, +35% at G 16. T1c does not carry to the accumulate (G 8 -5%).
+
+Decode is where the tiles lose. `attnbench`, Granite-4.0-350m's decode
+geometry (28 layers, 4 kv heads, G 4, head_dim 64, 544 positions) and the
+file's default (Granite 4.2-3B: 40 x 8, G 5):
+
+| | G 4: scores / accum | G 5: scores / accum |
+|---|---|---|
+| base | 1.97 / 1.88 | 6.77 / 5.81 |
+| A72 tiles | 1.99 / **2.44** | |
+| tiles, accumulate chunk 16 / 32 / 64 / 1024 KB | / 2.13 / 2.16-2.19 / 2.20-2.22 / 2.23-2.26 | |
+| T1b for every G > 4 | | **7.97-8.02** / 5.83 |
+| T1b for G >= 8 only, everything else the base | 1.96 / 1.88 | 6.70 / 5.83 |
+
+From DRAM the per-position walk streams K and V in one pass, and both the
+tiled accumulate (+30%) and the converted K run (+18% at G 5) break that
+stream. So what this file keeps is T1b alone, for eight rows and more: the
+block of eight columns core hands a G < 4 model in a prompt chunk, and a
+chunk's per-column item at G 8 (MiniCPM5); a decode token with eight query
+heads per kv head is split into fours before it gets here, so no shipping
+file's decode takes it. The accumulate stays the base's.
+
+First pass, A72 tiles and T1b everywhere (A = `7701bd7`), pi5c, ending 00:43,
+A B B A x 3, caches dropped and the file read before each run, every run
+started under 55 C, 2400 MHz and 0x0 at every stamp, 48-64 C, prefill tok/s:
+
+| file | A | B | | decode A | B |
+|---|---|---|---|---|---|
+| smollm2-135m | 907.2-914.0 | 932.8-938.8 | +2.8% | 75.2 | 75.2 |
+| smollm2-360m | 365.2-367.4 | 371.9-373.8 | +1.8% | 29.45 | 29.35 |
+| granite-4.0-350m | 372.0-379.0 | 383.8-386.5 | +2.0% | 41.7 | **41.35 (-0.8%)** |
+| qwen3.5-0.8b | 177.1-185.7 | 188.0-189.2 | +1.8% | 18.3 | 18.35 |
+
+Granite's decode loss is the tiled accumulate above; that window is why the
+kept form is T1b at G >= 8 and nothing else.
+
+The kept form against a control: `ctl` is this tree with the base's
+`backend/neon-dp/kernels.c` (its text is 526,870 bytes, the base binary's
+size to the byte), B is T1b at G >= 8 alone. pi5c, ending 01:07, A B B A x 3,
+the same protocol, 49-63 C, 0x0, 2400 MHz:
+
+| file | prefill ctl (6) | B (6) | | decode ctl | B |
+|---|---|---|---|---|---|
+| smollm2-135m | 902.5-916.4, med 912.9 | 930.5-938.6, med 937.4 | **+2.7%** | 75.15 | 75.35 |
+| granite-4.0-350m (G 4: no line of its path changed) | 372.9-377.4, med 375.5 | 379.6-387.4, med 386.2 | +2.8% | 41.7 | 41.5 (-0.5%) |
+
+Granite takes none of the new code: G = 4 returns into the same body before
+anything added here. But adding `scores_n_tiled` changed what gcc 12 made of
+`pn_k_attn_scores_n` around it (its `.constprop.0` clone, which served the
+block's one-position triangle calls, is gone, and the function is 596 bytes
+shorter), and Granite's prefill and decode both moved, consistently, by
+more than their spread. `tests/attnbench` at Granite's decode geometry reads
+1.96 / 1.88 ms of scores / accumulate in both builds, so the attention
+kernels themselves did not change speed; this is the layout effect the
+Llama section's P3 measured at +1.5% in one link and -0.6% in another, here
+on a file whose code did not change. SmolLM2-135M's +2.7% is therefore
+read as T1b's with the same caveat. It is about what the timing build
+predicts: thread 0's scores over the two prefills 152.5 -> 128.6 ms (that
+build had T1b for G > 4 and the tiled accumulate; the accumulate moved
+111.3 -> 111.9), 24 ms of the 1125 ms of layer time, 2.1%.
+
+The whole tree on this board (A = `7701bd7`, B = this file's T1b at G >= 8
+plus the neon backend's changes, which this build does not compile), pi5c,
+ending 01:22, A B B A x 2, 48-64 C, 0x0, 2400 MHz:
+
+| file | prefill A (4) | B (4) | | decode A | B |
+|---|---|---|---|---|---|
+| smollm2-135m | 911.1-913.5 | 935.6-941.1 | +2.9% | 75.15 | 75.35 |
+| smollm2-360m | 365.2-366.4 | 372.7-374.6 | +2.1% | 29.45 | 29.35 |
+| qwen3.5-0.8b (no new code taken) | 185.0-185.5 | 189.2-189.9 | +2.2% | 18.3 | 18.2 |
+| llama-3.2-1b (none) | 130.3-131.4 | 130.8-132.0 | +0.3% | 15.05 | 15.0 |
+| minicpm5-1b (G 8, head_dim 128) | 178.3-179.0 | 178.6-179.0 | 0.0% | 22.1 | **21.8 (-1.4%)** |
+
+MiniCPM5's prefill took the tile at head_dim 128 and did not move, and the
+single-core instrument says why: the base's literal head_dim-128 body
+already runs 10.2 GMAC/s at G 8 and the tile 10.4 (at 256, 11.1 against
+10.6). Its decode, which takes none of the new code, lost 1.4%, and Qwen3.5,
+which takes none either, gained 2.2%: the layout effect again, both signs
+in one window. **Kept: T1b at head_dim 64 only** (SmolLM2, LFM2.5), which
+is where the instrument says it pays. The final form's own window is below.
+
+The kept form (T1b at head_dim 64 and G >= 8), A = `7701bd7`, pi5c, ending
+02:29, A B B A x 2, 52-64 C, 0x0, 2400 MHz, medians of four:
+
+| file | prefill A | B | | decode A | B |
+|---|---|---|---|---|---|
+| smollm2-135m | 912.0 (910.2-915.7) | 935.1 (918.0-938.6) | **+2.5%** | 75.15 | 75.25 |
+| smollm2-360m | 366.3 (365.4-367.3) | 371.4 (370.5-371.9) | **+1.4%** | 29.5 | 29.5 |
+| lfm2.5-350m (G 2: its attention layers take it) | 457.3 (455.8-457.9) | 459.7 (458.9-460.5) | +0.5% | 52.65 | 52.45 |
+| granite-4.0-350m (none) | 377.1 | 376.8 | 0.0% | 41.7 | 41.7 |
+| minicpm5-1b (none) | 178.5 | 178.3 | -0.1% | 22.1 | 22.05 |
+
+The two controls are flat this time, prefill and decode. Logits
+(`pinfer logits --all --json`, a 24-token prompt) hash the same as the
+base's on SmolLM2-135M, LFM2.5-350M and MiniCPM5-1B; `tests/kcheck` 0
+failures.
+
+## Verdicts
+
+- **T1b kept, at head_dim 64 and eight rows or more**: +2.5% / +1.4% prefill
+  on SmolLM2-135M / 360M, +0.5% on LFM2.5-350M, nothing lost on decode or on
+  the files it does not touch. Bit-exact.
+- **Rejected on this core**: the A72's tiled accumulate (+30% slower from
+  DRAM at decode; +11% from L1 is not worth a decode loss), T1b for G 5-7
+  (+18% slower at Granite 4.2-3B's decode), T1b at head_dim 128 and 256
+  (+1.6% and -5%), T1c (V converted once: -5% at G 8).
+- **Not built, priced**: `PN_ATTN_CB` 16 and the block gate at G <= 4 (so
+  Granite's prompt chunks take the block with T1b): in the timing build
+  SmolLM2-135M's scores 128.7 -> 117.0 ms with CB 16 and Granite's 236 -> 192
+  with both, each about +1% of prefill in a single run. Both are core's,
+  shared with the A72, where neither moves the kernel (G 16 3.58 against
+  G 8 3.57 GMAC/s), so they would want a backend answer; under 1.5% is
+  under what this compiler's layout moves a prefill by itself.
+- What bounds A76 prefill attention is the FCVTL. The lever left is sharing
+  a K or V conversion across the columns and heads that read it, which needs
+  either a new entry point taking fp32 K/V or the caller converting a head's
+  cache run once per chunk: a kernels.h change. If it let the scores and
+  the accumulate run at the FMA bound (about twice their rate now), it would
+  be worth roughly 10% of SmolLM2-135M's prefill (attention is 26% of it);
+  an estimate from the issue count, not a measurement. Not built here.
+
+---
+
+# 2026-10-05 — decode attention split by position: the Pi 5 rows
+
+Not a climb of this file; recorded here because it settles c9 / h7 and
+the "decode attention for G <= 4" item priced above. The change is in
+`core/forward.c` (`attn_decode_worker`) and its log, with the hypotheses,
+the bit-exactness evidence and the Pi 400 / Pi 3 rows, is
+backend/neon/CLIMB.md, 2026-10-05.
+
+At T = 1, where the kv heads do not split evenly over the pool, every thread
+scores a slice of the positions for every kv head at the whole G, the rows'
+softmaxes are dealt out, and every thread accumulates a run of 16-wide
+head_dim slices, with an in-job spin barrier (`pn_pool_sync`) between the
+three. Bit-exact: decode logits md5-identical to `7701bd7` at 3 and 4
+threads here (SmolLM2-135M, 360M, MiniCPM5-1B, Spark-X2.5-1.7B), `kcheck`
+0 failures.
+
+pi5-8gb, 2400 MHz, gcc 12.2, `performance`; caches dropped and the file
+read before every run, `--no-warm --draft 0`, A B B A x 3, decode ms for 64
+tokens, medians [range]:
+
+| file | pp | 7701bd7 | position split | |
+|---|---|---|---|---|
+| smollm2-135m (3 kv heads) | 8 | 732.9 [732.5-733.8] | 730.1 [727.1-782.4] | level |
+| smollm2-135m | 512 | 853.3 [851.6-930.6] | 802.5 [801.8-805.9] | **-6.0%** |
+| smollm2-360m (5 kv heads) | 512 | 2167.8 [2165-2176] | 2090.4 [2080-2103] | **-3.6%** |
+| smollm2-135m | 2000 | 1197.0 [1194-1203] | 1037.2 [1030-1040] | **-13.4%** |
+| smollm2-360m | 2000 | 2790.5 [2780-2808] | 2514.2 [2507-2565] | **-9.9%** |
+| minicpm5-1b (head split kept) | 512 | 2906.5 | 2900.0 | control |
+| granite-4.0-350m (head split kept) | 512 | 1536.3 | 1537.1 | control |
+
+A second window, `e40d88e` against `e40d88e` + the split (`e40d88e` does not
+change this backend's decode attention), read -5.5% / -3.5% at 512 and
+-13.5% / -8.6% at 2000. MiniCPM5-1B keeps the head split by rule (its four
+G = 4 items already fill four threads; by position it was 2-3% slower on
+the Pi 400 at 2000). Whether the G 8 conversion amortisation priced above
+(0.3 ms of a 46 ms token) would pay on this core was not measured: the rule
+sends MiniCPM5 to the head split on every backend.
