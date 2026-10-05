@@ -11052,3 +11052,138 @@ bit-exact, about +0.5-1.5% of q4_0 and q8_0 prefill here, and should go
 through `tests/isabench` (LDR-split SDOT4 against the column form) and a
 quiet-board window before it replaces the asm. The branch as it stands
 loses nowhere on gcc 14 against `main`.
+
+---
+
+# 2026-10-05: the conv's SiLU on Qwen3.5-0.8B and 2B — the owed gate (pi5c)
+
+`silu4` went into `pn_k_conv_silu` in the Qwen3.5-4B section (Q4), gated
+by paired nll on the 4B only (t = +1.57, both SiLUs at once). On the A72,
+`backend/neon` tried the same silu4 in the conv and it failed on
+Qwen3.5-0.8B: +0.26%, t = +3.99 (backend/neon/CLIMB.md, "P5 measured", on
+`climb/prefill-attn-a72`), so neon kept its conv on scalar `expf`. The
+same check was owed here.
+
+**Board: pi5c**, Pi 5 4 GB, gcc 12.2.0 (`-mcpu=cortex-a76`), `performance`,
+0x0 and 2400 MHz at every stamp, 48-56 C. Tree `main` 0010050.
+
+Builds, all differing only in the conv's SiLU (the SwiGLU keeps silu4):
+
+- **main**: `silu4` (pn_k_exp4, degree-6 Taylor, reflected sigmoid).
+- **exact**: the platform's scalar form, lane by lane,
+  `y * (1.0f / (1.0f + expf(-y)))`, which is ref's form and what the 4B
+  gate compared against.
+- **exact2**: `y / (1.0f + expf(-y))`, the same `expf` with one rounding
+  fewer. A null control: nobody would call it a quality change.
+- **d7**: silu4 with a seventh Taylor term in its exponential, conv only.
+  A probe on the board (4M points a range, error in units of
+  |silu(x)| x 2^-23, against double) reads pn_k_exp4's mean signed error
+  at +0.02 to +0.06 over [-20, 0] where glibc's `expf` reads 0.000, and
+  silu4's at -0.02 to -0.07 over the negative half where the scalar form
+  reads 0.000. The seventh term takes the exponential's bias to within
+  +-0.015 and its mean |error| from 0.26 to 0.18. A bias, unlike rounding
+  noise, is something a recurrence could accumulate; d7 tests that.
+
+`pinfer ppl -c 2048 --dump-nll`, four 2048-token slices: README.md, ~120 KB
+of prose (`wikiA` + `wikiB`, WikiText), `wikiB` alone, and the design brief
+(`~/hill-text/brief.txt`, 197 KB). nllcmp's t, per slice:
+
+| | file | readme | prose | wikiB | brief |
+|---|---|---|---|---|---|
+| main vs exact | 0.8b | -0.07 | **+3.01** | -1.03 | +1.94 |
+| | 2b | +1.95 | +1.89 | -0.44 | -0.22 |
+| **exact2 vs exact (null)** | 0.8b | -0.23 | **+2.88** | **-2.73** | +0.89 |
+| | 2b | +1.07 | **+2.42** | **-2.37** | -0.45 |
+| main vs exact2 | 0.8b | +0.17 | +0.14 | +1.80 | +0.96 |
+| | 2b | +0.95 | -0.56 | +1.97 | +0.23 |
+| d7 vs exact | 0.8b | +0.73 | **+2.91** | -1.60 | +1.62 |
+| | 2b | +0.05 | **+2.34** | -0.21 | -0.16 |
+| d7 vs main | 0.8b | +0.80 | -0.08 | -0.63 | -0.25 |
+| | 2b | -1.90 | +0.48 | +0.21 | +0.06 |
+
+Perplexity on the 0.8B prose slice: exact 12.5808, exact2 12.6155, main
+12.6172, d7 12.6163.
+
+**By the letter, main fails**: on the brief's two texts Qwen3.5-0.8B prose
+reads t = +3.01 (+0.29%) and README -0.07; the 2B passes both (+1.95,
++1.89).
+
+**The null control fails on four slices of eight**, in both directions, at
+|t| 2.37-2.88. So for an ulp-level change in this op a per-slice |t| > 2 is
+a draw, as the Qwen3.5-4B section found for the SwiGLU on LFM2.5, and the
+one slice main fails on is the one where `exact` is the outlier (the other
+three builds agree to 0.01%). It is not autocorrelation: the per-position
+differences are white (lag 1-8 autocorrelation within +-0.05 on every
+slice), and batch means of 32 and 128 positions give the same t. The
+perturbation moves each text's mean by a real ~0.1-0.3% whose sign depends
+on the text, and nllcmp's se, being within one text, cannot see across
+texts.
+
+With the eight slices as the samples (mean of the slice differences, se
+from their spread, df 7):
+
+| | mean | t |
+|---|---|---|
+| main vs exact | +0.089% | +1.72 |
+| exact2 vs exact (null) | +0.019% | +0.27 |
+| main vs exact2 | +0.070% | **+2.32** |
+| d7 vs exact | +0.072% | +1.37 |
+| d7 vs exact2 | +0.053% | +1.63 |
+| d7 vs main | -0.017% | -0.56 |
+
+Both vector forms sit above both scalar forms on average, by 0.05-0.09%, at
+t 1.4-2.3, while the two scalar forms agree. That is weak evidence of a
+small real cost, and removing the exponential's bias (d7) does not remove
+it, so a more accurate silu4 is not the fix. The neon backend's +0.26% /
+t 3.99 on the A72 was one text and is the same kind of single draw.
+
+**Hypothesis C1**: put the conv back on the platform's `expf` (the exact
+form, which is what neon kept). The divide can stay a vector `fdiv`, since
+IEEE division gives the same bits in a lane as in a scalar register, so only
+the `expf` calls go scalar. Predict decode level (the conv at T = 1 is 110k
+SiLUs a token over four cores, ~0.3 ms of 54) and prefill 1-2% slower on the
+0.8B and under 1% on the 2B: the exact build in a first ABBA window read
+0.8B prefill 2770.9 -> 2821.9 ms (+1.8%) and 2B 6296.6 -> 6347.4 (+0.8%),
+decode level.
+
+## C1 measured: kept
+
+The build (`silu4_libm`: `expf` lane by lane through the stack, then
+`1 + e`, the `fdiv` and the multiply as vectors) gives the **same nll dump
+as `exact`, md5 identical** on the 0.8B prose slice, so every `exact` row
+above is its row. `tests/kcheck` on the board: 0 failures on qwen3.5-0.8b and
+qwen3.5-2b. `make check` on the desktop: exit 0.
+
+`main` (A) against C1 (B), A B B A x 3 per file, page cache dropped and the
+file read before every run, every run started under 55 C,
+`bench --no-warm`, 0x0 and 2400 MHz at every stamp, ms, medians of six
+with the range:
+
+| file | | main | C1 | |
+|---|---|---|---|---|
+| qwen3.5-0.8b | prefill 512 | 2767.1 (2757.5-2780.4) | 2780.6 (2772.8-2800.3) | **+0.49%** |
+| | decode 64 | 3490.8 (3468.6-3511.2) | 3499.9 (3472.2-3540.6) | +0.26% |
+| | decode (prose) | 3098.1 (3079.9-3118.5) | 3098.6 (3082.2-3132.2) | +0.02% |
+| qwen3.5-2b | prefill 512 | 6304.4 (6262.9-6391.1) | 6287.4 (6278.3-6357.7) | -0.27% |
+| | decode 64 | 7925.3 (7872.3-7959.9) | 7874.6 (7858.6-7943.9) | -0.64% |
+| | decode (prose) | 7033.6 (6962.9-7085.8) | 7007.2 (6962.6-7053.1) | -0.37% |
+
+In tok/s: 0.8B prefill 185.0 -> 184.1, decode 18.33 -> 18.29; 2B prefill
+81.2 -> 81.4, decode 8.08 -> 8.13. The 0.8B prefill cost is real in sign
+(every C1 run above the main median) but inside the 0.8% range of either
+arm; everything else is noise. The vector divide is what makes it cheap: the
+first `exact` build, which did the divide lane by lane as well, read +1.8%
+on the 0.8B and +0.8% on the 2B prefill in its own window.
+
+**Verdict.** By the gate's letter `main` failed (0.8B prose t = +3.01), but
+the per-slice gate is a coin for this kind of change: the null control fails
+it on four slices of eight. Over eight slices the vector forms read
+0.05-0.09% above the scalar ones at t 1.4-2.3, and a more accurate silu4 (d7)
+did not move that. C1 settles it for about half a percent of a 0.8B
+prefill, so neon-dp's conv and neon's now agree: the platform's `expf` in
+the conv, silu4 in the SwiGLU. The SwiGLU's silu4 is untouched here (neon's
+A72 gate on it read t -0.14 on Qwen3.5-0.8B).
+
+**For whoever gates the next transcendental change**: quote the eight-slice
+table and a null control, not one nllcmp t. Two scalar forms of one SiLU
+read |t| up to 2.88 against each other.
