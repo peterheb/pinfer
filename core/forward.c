@@ -194,6 +194,20 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
          * last ones. */
         kv->cap = (g->window && !m->bidir ? g->window : max_ctx) + c->chunk;
         size_t n = (size_t)g->n_kv_heads * kv->cap * g->head_dim;
+        /* An encoder is driven one layer at a time (encode(), below) and
+         * nothing reads a layer's K and V once the next layer starts, so
+         * every layer borrows the first one's cache, sized for the widest:
+         * EmbeddingGemma 2 at 4096 positions holds 8.6 MB instead of 207. */
+        if (m->bidir && l > 0) {
+            kv->k = c->kv[0].k;
+            kv->v = c->kv[0].v;
+            continue;
+        }
+        if (m->bidir)
+            for (uint32_t j = 1; j < m->n_layers; j++) {
+                size_t nj = (size_t)m->geom[j].n_kv_heads * kv->cap * m->geom[j].head_dim;
+                if (nj > n) n = nj;
+            }
         kv->k = pn_alloc(n * sizeof(uint16_t));
         kv->v = pn_alloc(n * sizeof(uint16_t));
     }
@@ -292,7 +306,8 @@ void pn_ctx_free(pn_ctx *c) {
     if (!c) return;
     pn_pool_stop();
     for (uint32_t l = 0; l < c->m->n_layers; l++) {
-        free(c->kv[l].k); free(c->kv[l].v); free(c->kv[l].state); free(c->kv[l].lin);
+        if (l == 0 || c->kv[l].k != c->kv[0].k) { free(c->kv[l].k); free(c->kv[l].v); }
+        free(c->kv[l].state); free(c->kv[l].lin);
     }
     for (uint32_t i = 0; i < c->m->n_rope; i++) free(c->rope_cs[i]);
     free(c->x); free(c->xn);
