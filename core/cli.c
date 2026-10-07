@@ -1204,7 +1204,9 @@ static int cmd_tokenize(int argc, char **argv) {
         feed = pn_chat_render(ch, 1);
     }
     int n = pn_tok_encode(m.tok, feed, -1, toks, 65536);
-    for (int i = 0; i < n; i++) {
+    /* encode counts every token even past the buffer, so print what fits */
+    int shown = n < 65536 ? n : 65536;
+    for (int i = 0; i < shown; i++) {
         if (o.raw) { printf("%d\n", toks[i]); continue; }
         printf("%6d  ", toks[i]);
         for (const unsigned char *p = (const unsigned char *)pn_tok_piece(m.tok, toks[i]); *p; p++) {
@@ -1216,7 +1218,8 @@ static int cmd_tokenize(int argc, char **argv) {
         }
         putchar('\n');
     }
-    fprintf(stderr, "pinfer: %d tokens\n", n);
+    if (shown < n) fprintf(stderr, "pinfer: %d tokens, the first %d shown\n", n, shown);
+    else fprintf(stderr, "pinfer: %d tokens\n", n);
     free(toks);
     if (ch) pn_chat_free(ch);
     pn_model_free(&m);
