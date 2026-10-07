@@ -1017,7 +1017,7 @@ static int embed_one(pn_model *m, pn_ctx *c, const char *text, int idx, int dims
      * full-length norm is a scalar that the second normalisation divides out
      * again. That pair is what truncate_dim + Normalize hands back. */
     if (pn_param_u32_or(m, "embed.normalize", 0)) {
-        int nd = dims ? dims : (int)m->hidden;
+        int nd = dims ? dims : (int)m->embed_dim;
         double s = 0;
         for (int i = 0; i < nd; i++) s += (double)out[i] * out[i];
         if (s > 0.0) {
@@ -1043,13 +1043,13 @@ static void handle_embeddings(server *sv, int fd, char *body) {
      * honest answer is that this is the wrong file - not a vector read off the
      * last position of a model that never learned to put meaning there. */
     uint32_t pool = pn_param_u32_or(m, "embed.pool", 0);
-    if (!pn_has_param(m, "embed.pool") || pool != 1) {
+    if (!pn_has_param(m, "embed.pool") || (pool != 1 && !(pool == 3 && m->bidir))) {
         if (!pn_has_param(m, "embed.pool"))
             snprintf(msg, sizeof msg, "not an embedding model: %s carries no embed.pool "
                      "param; convert a sentence-transformers checkpoint", m->hdr.name);
         else
-            snprintf(msg, sizeof msg, "embed.pool %u is not last-token pooling; only a "
-                     "decoder body runs here", pool);
+            snprintf(msg, sizeof msg, "embed.pool %u is not a pooling this build runs: "
+                     "last token, or the mean on an encoder", pool);
         pn_json_free(&d);
         send_error(fd, "400 Bad Request", NULL, msg);
         return;
@@ -1076,8 +1076,8 @@ static void handle_embeddings(server *sv, int fd, char *body) {
     pn_json_node *dn = bad ? NULL : pn_json_get(&d, root, "dimensions");
     if (dn) {
         double want = dn->kind == PNJ_NUM ? dn->v.num : -1.0;
-        if (want < 1.0 || want > (double)m->hidden || want != (double)(int)want) {
-            snprintf(msg, sizeof msg, "dimensions must be a whole number in 1..%u", m->hidden);
+        if (want < 1.0 || want > (double)m->embed_dim || want != (double)(int)want) {
+            snprintf(msg, sizeof msg, "dimensions must be a whole number in 1..%u", m->embed_dim);
             bad = msg;
         } else dims = (int)want;
     }
@@ -1089,8 +1089,8 @@ static void handle_embeddings(server *sv, int fd, char *body) {
     if (bad) { pn_json_free(&d); send_error(fd, "400 Bad Request", NULL, bad); return; }
 
     double t0 = pn_time_ms();
-    int nd = dims ? dims : (int)m->hidden;
-    float *v = pn_alloc((size_t)m->hidden * sizeof(float));
+    int nd = dims ? dims : (int)m->embed_dim;
+    float *v = pn_alloc((size_t)m->embed_dim * sizeof(float));
     sbuf out = {0};
     sb_puts(&out, "{\"object\":\"list\",\"data\":[");
     int total = 0, fail = 0, node = in->kind == PNJ_ARR ? in->first : -1;

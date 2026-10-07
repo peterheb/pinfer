@@ -1262,18 +1262,19 @@ static int cmd_embed(int argc, char **argv) {
         pn_die("not an embedding model: %s carries no embed.pool param; convert a "
                "sentence-transformers checkpoint", m.hdr.name);
     uint32_t pool = pn_param_u32_or(&m, "embed.pool", 0);
-    if (pool != 1) pn_die("embed.pool %u is not last-token pooling; only a decoder "
-                          "body runs here", pool);
-    if (o.dims < 0 || o.dims > (int)m.hidden)
-        pn_die("--dims %d is outside 1..%u", o.dims, m.hidden);
+    if (pool != 1 && !(pool == 3 && m.bidir))
+        pn_die("embed.pool %u is not a pooling this build runs: last token, or the "
+               "mean on an encoder", pool);
+    if (o.dims < 0 || o.dims > (int)m.embed_dim)
+        pn_die("--dims %d is outside 1..%u", o.dims, m.embed_dim);
 
     int32_t bos = pn_has_param(&m, "embed.bos") ? pn_param_i32(&m, "embed.bos") : -1;
     int32_t eos = pn_has_param(&m, "embed.eos") ? pn_param_i32(&m, "embed.eos") : -1;
     int norm = pn_param_u32_or(&m, "embed.normalize", 0) != 0;
-    int nd = o.dims ? o.dims : (int)m.hidden;
+    int nd = o.dims ? o.dims : (int)m.embed_dim;
     int cap = (int)c->max_ctx + 1;
     int32_t *toks = pn_alloc((size_t)cap * sizeof(int32_t));
-    float *v = pn_alloc((size_t)m.hidden * sizeof(float));
+    float *v = pn_alloc((size_t)m.embed_dim * sizeof(float));
     double t0 = pn_time_ms();
     int total = 0;
 

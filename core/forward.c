@@ -192,7 +192,7 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
          * any token in it attends, so without the slack the first tokens of a
          * chunk near the end of a window would have been overwritten by the
          * last ones. */
-        kv->cap = (g->window ? g->window : max_ctx) + c->chunk;
+        kv->cap = (g->window && !m->bidir ? g->window : max_ctx) + c->chunk;
         size_t n = (size_t)g->n_kv_heads * kv->cap * g->head_dim;
         kv->k = pn_alloc(n * sizeof(uint16_t));
         kv->v = pn_alloc(n * sizeof(uint16_t));
@@ -792,6 +792,14 @@ static void attn_worker(void *ud, int idx, int nth) {
         uint32_t pos = a->p0 + t;
         uint32_t jlo = (g->window && pos + 1 > g->window) ? pos + 1 - g->window : 0;
         uint32_t n = pos + 1 - jlo;
+        /* An encoder looks both ways: every position of the input, or
+         * `window` of them on either side of this one. Its cache keeps every
+         * slot (pn_ctx_new), so the run below never wraps. */
+        if (c->bidir_n) {
+            uint32_t w = g->window;
+            jlo = w && pos > w ? pos - w : 0;
+            n = (w && pos + w + 1 < c->bidir_n ? pos + w + 1 : c->bidir_n) - jlo;
+        }
 
         const float *q = a->q + (size_t)t * a->q_stride
                        + (size_t)(kvh * grp + g0) * hd;
@@ -1015,11 +1023,11 @@ void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
      * shared score rows live in the per-thread slabs, hence the head cap. */
     uint32_t nth = (uint32_t)pn_pool_size(), nkv = g->n_kv_heads, grp = g->n_heads / nkv;
     int even = nkv % nth == 0 || (nth % nkv == 0 && grp % (nth / nkv) == 0);
-    if (a.T == 1 && !even && g->n_heads <= nth * PN_MAX_GROUP) {
+    if (a.T == 1 && !even && g->n_heads <= nth * PN_MAX_GROUP && !c->bidir_n) {
         pn_pool_run(attn_decode_worker, &a);
         return;
     }
-    int block = a.T > 1 && !g->window && g->n_heads / g->n_kv_heads < 4;
+    int block = a.T > 1 && !g->window && g->n_heads / g->n_kv_heads < 4 && !c->bidir_n;
     pn_pool_run(block ? attn_block_worker : attn_worker, &a);
 }
 
@@ -1059,6 +1067,33 @@ void pn_swiglu(pn_ctx *c, float *a, const float *b, size_t n) {
 void pn_geglu(pn_ctx *c, float *a, const float *b, size_t n) {
     pn_act_drop(c); pair_job j = { a, b };
     pn_parallel_for((uint32_t)n, (uint32_t)n * 20, ew_geglu, &j);
+}
+
+/* GELU's tanh approximation, which is what Gemma trained with
+ * (gelu_pytorch_tanh) and is not the erf form above: the two differ by up to
+ * 1e-3 of a unit near x = -2. Plain C rather than a backend kernel until a
+ * board says the tanhf is worth one; the work figure is a guess from erff's. */
+static void ew_geglu_tanh(void *ud, uint32_t i0, uint32_t i1) {
+    pair_job *j = ud;
+    const float k = 0.7978845608028654f;   /* sqrt(2/pi) */
+    for (uint32_t i = i0; i < i1; i++) {
+        float x = j->a[i];
+        j->a[i] = 0.5f * x * (1.0f + tanhf(k * (x + 0.044715f * x * x * x))) * j->b[i];
+    }
+}
+void pn_geglu_tanh(pn_ctx *c, float *a, const float *b, size_t n) {
+    pn_act_drop(c); pair_job j = { a, b };
+    pn_parallel_for((uint32_t)n, (uint32_t)n * 20, ew_geglu_tanh, &j);
+}
+
+typedef struct { float *a; float s; } scale_job;
+static void ew_scale(void *ud, uint32_t i0, uint32_t i1) {
+    scale_job *j = ud;
+    for (uint32_t i = i0; i < i1; i++) j->a[i] *= j->s;
+}
+void pn_scale(pn_ctx *c, float *a, float s, size_t n) {
+    pn_act_drop(c); scale_job j = { a, s };
+    pn_parallel_for((uint32_t)n, (uint32_t)n, ew_scale, &j);
 }
 
 /* A per-head sigmoid gate on the attention output. One elementwise op, not a
@@ -1338,6 +1373,7 @@ void pn_gated_delta(pn_ctx *c, uint32_t l, const float *q, const float *k,
  * T1). The one column that is kept goes through the decode kernels rather
  * than the panel, which on some shapes rounds differently in the last bit. */
 uint32_t pn_first_out(const pn_ctx *c, uint32_t l, uint32_t T) {
+    if (c->kv_only) return T;
     return l + 1 == c->m->n_layers && c->keep < T ? T - c->keep : 0;
 }
 
@@ -1448,13 +1484,70 @@ const float *pn_forward_hidden(pn_ctx *c, const int32_t *tokens, uint32_t n,
     return c->xn;
 }
 
+/* An encoder's forward. A column attends to the columns after it, so no
+ * chunk can finish a layer before every chunk has stored that layer's K and
+ * V: the loop is layer by layer, with the whole input's residual stream held
+ * in X between layers, and each layer swept twice when the input is longer
+ * than a chunk - once storing K and V only (c->kv_only, which pn_first_out
+ * reports as "no column to produce"), then again attending over all of them.
+ * The second sweep recomputes K and V, about a tenth of an EmbeddingGemma 2
+ * layer's matmul work, rather than teach every arch a third mode. An input
+ * that fits one chunk stores before it attends anyway and is swept once.
+ * Returns X, [n][hidden], which the caller frees. */
+static float *encode(pn_ctx *c, const int32_t *tokens, uint32_t n) {
+    pn_model *m = c->m;
+    size_t H = m->hidden, erow = pn_row_bytes(m->embedding.type, m->hidden);
+    float *X = pn_alloc((size_t)n * H * sizeof(float));
+    for (uint32_t t = 0; t < n; t++)
+        pn_k_dequant_row(X + t * H, (const char *)m->embedding.data + (size_t)tokens[t] * erow,
+                         m->embedding.type, m->hidden);
+    c->bidir_n = n;
+    for (uint32_t l = 0; l < m->n_layers; l++) {
+        for (int sweep = n > c->chunk ? 0 : 1; sweep < 2; sweep++) {
+            c->kv_only = sweep == 0;
+            for (uint32_t p0 = 0; p0 < n; p0 += c->chunk) {
+                uint32_t T = n - p0 < c->chunk ? n - p0 : c->chunk;
+                memcpy(c->x, X + p0 * H, T * H * sizeof(float));
+                pn_act_drop(c);
+                c->keep = T;
+                m->arch->layer(c, l, T, p0);
+                if (sweep) memcpy(X + p0 * H, c->x, T * H * sizeof(float));
+            }
+        }
+    }
+    c->kv_only = 0;
+    c->bidir_n = 0;
+    return X;
+}
+
 void pn_embed(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
+    pn_model *m = c->m;
     if (n == 0) pn_die("embed: no tokens");
     if (n > c->max_ctx) pn_die("embed: %u tokens > context %u", n, c->max_ctx);
     pn_ctx_reset(c);
-    pn_prefill(c, tokens, n);
-    /* the same norm pn_forward feeds the lm_head, into the caller's row */
-    last_norm(c, n, out);
+    if (!m->bidir) {
+        pn_prefill(c, tokens, n);
+        /* the same norm pn_forward feeds the lm_head, into the caller's row */
+        last_norm(c, n, out);
+        return;
+    }
+    /* Mean pooling over every final-normed position, prompt included
+     * (sentence-transformers' include_prompt), summed in double; then the
+     * projection, which is linear and so commutes with the mean. */
+    float *X = encode(c, tokens, n);
+    size_t H = m->hidden;
+    double *acc = pn_alloc(H * sizeof(double));
+    float *row = pn_alloc(H * sizeof(float));
+    for (uint32_t t = 0; t < n; t++) {
+        pn_rmsnorm_row(row, X + t * H, (const float *)m->final_norm.data, m->hidden,
+                       m->norm_groups, m->rms_eps);
+        for (size_t i = 0; i < H; i++) acc[i] += row[i];
+    }
+    for (size_t i = 0; i < H; i++) c->xn[i] = (float)(acc[i] / n);
+    pn_act_drop(c);
+    if (m->embed_proj.data) pn_matmul(c, out, c->xn, &m->embed_proj, 1);
+    else memcpy(out, c->xn, H * sizeof(float));
+    free(row); free(acc); free(X);
 }
 
 void pn_forward_rows(pn_ctx *c, const int32_t *tokens, uint32_t n,

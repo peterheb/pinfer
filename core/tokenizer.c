@@ -63,6 +63,15 @@
  * the file, for the same reason the alternations are: the flavour *is* the
  * tokenizer, normalizer included.
  *
+ * Gemma 4's tokenizer is not byte-level at all (PN_PRETOK_GEMMA). It is a
+ * SentencePiece vocabulary run as `tokenizers` BPE: spaces become U+2581
+ * before anything else, there is no pre-tokenizer (its one Split, on " ",
+ * runs after the normalizer has removed every space, so it never cuts), and
+ * BPE starts from *characters* rather than bytes. A character with no token
+ * of its own falls back to one <0xHH> token per byte, and those never merge.
+ * The converter writes U+2581 back as a space in the pool, so the input
+ * needs no normalizer here, and marks the 256 byte tokens PN_TF_BYTE.
+ *
  * Every alternation follows leftmost-first (Perl/onig) semantics, matching
  * the `tokenizers` crate, not POSIX leftmost-longest. That is what makes
  * `\s+` give back all but the last space of a run before a word: the negative
@@ -92,6 +101,11 @@ struct pn_tokenizer {
                           that never appears as a merge left operand) */
     uint32_t *mv;      /* rank */
     uint32_t  mcap;
+
+    /* PN_PRETOK_GEMMA: codepoint -> the token that is that one character,
+     * open addressing, key cp + 1 (0 = empty) */
+    uint32_t *cp_key, *cp_id;
+    uint32_t  cp_cap;
 
     /* first-byte bucket index over added tokens, longest-first within bucket */
     int32_t   added_head[256];
@@ -136,6 +150,42 @@ static int mk_get(pn_tokenizer *t, uint32_t a, uint32_t b, uint32_t *rank) {
     return 0;
 }
 
+static inline int u8len(unsigned char c);
+static inline uint32_t u8cp(const char *s, int n, int *len);
+
+/* Every ordinary token that is exactly one character, by codepoint. */
+static void cp_index(pn_tokenizer *t) {
+    uint32_t count = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass) {
+            t->cp_cap = 1;
+            while (t->cp_cap < count * 2) t->cp_cap <<= 1;
+            t->cp_key = pn_alloc((size_t)t->cp_cap * 4);
+            t->cp_id  = pn_alloc((size_t)t->cp_cap * 4);
+        }
+        for (uint32_t id = 0; id < t->h->n_vocab; id++) {
+            if (t->flags[id] & (PN_TF_ADDED | PN_TF_BYTE)) continue;
+            uint32_t n; const uint8_t *b = tok_bytes(t, id, &n);
+            int l;
+            if (!n || u8len(b[0]) != (int)n) continue;
+            uint32_t cp = u8cp((const char *)b, (int)n, &l);
+            if (!pass) { count++; continue; }
+            uint32_t i = (cp * 0x9E3779B1u) & (t->cp_cap - 1);
+            while (t->cp_key[i] && t->cp_key[i] != cp + 1) i = (i + 1) & (t->cp_cap - 1);
+            if (!t->cp_key[i]) { t->cp_key[i] = cp + 1; t->cp_id[i] = id; }
+        }
+    }
+}
+
+static int cp_get(const pn_tokenizer *t, uint32_t cp) {
+    uint32_t i = (cp * 0x9E3779B1u) & (t->cp_cap - 1);
+    while (t->cp_key[i]) {
+        if (t->cp_key[i] == cp + 1) return (int)t->cp_id[i];
+        i = (i + 1) & (t->cp_cap - 1);
+    }
+    return -1;
+}
+
 pn_tokenizer *pn_tok_load(const void *blob, size_t size, uint32_t pretok_id) {
     const pn_tok_hdr *h = blob;
     if (size < sizeof *h || h->magic != PN_TOK_MAGIC) pn_die("bad tokenizer blob");
@@ -153,8 +203,11 @@ pn_tokenizer *pn_tok_load(const void *blob, size_t size, uint32_t pretok_id) {
     for (uint32_t id = 0; id < h->n_vocab; id++) {
         if (t->flags[id] & PN_TF_ADDED) continue;
         uint32_t n; const uint8_t *b = tok_bytes(t, id, &n);
+        /* a Gemma vocabulary falls back to its <0xHH> tokens only */
+        if (pretok_id == PN_PRETOK_GEMMA && !(t->flags[id] & PN_TF_BYTE)) continue;
         if (n == 1 && t->byte_id[b[0]] < 0) t->byte_id[b[0]] = (int32_t)id;
     }
+    if (pretok_id == PN_PRETOK_GEMMA) cp_index(t);
     /* Not every vocabulary covers all 256 bytes: SmolLM2 drops 21 of them
      * (six unused C0 controls and the byte values that cannot begin a
      * well-formed UTF-8 sequence). A vocabulary with an <unk> spends it on
@@ -192,7 +245,7 @@ pn_tokenizer *pn_tok_load(const void *blob, size_t size, uint32_t pretok_id) {
 
 void pn_tok_free(pn_tokenizer *t) {
     if (!t) return;
-    free(t->mk); free(t->mv); free(t->added_next); free(t);
+    free(t->mk); free(t->mv); free(t->added_next); free(t->cp_key); free(t->cp_id); free(t);
 }
 
 uint32_t pn_tok_vocab_size(pn_tokenizer *t) { return t->h->n_vocab; }
@@ -475,6 +528,8 @@ static void try_pair(enc_state *e, int32_t l, int32_t r) {
     heap_push(e, c);
 }
 
+static void bpe_merge(enc_state *e, int n);
+
 /* The last stage of every flavour: BPE over one pre-token's bytes. */
 static void bpe(enc_state *e, const char *s, int n) {
     if (n <= 0) return;
@@ -492,9 +547,42 @@ static void bpe(enc_state *e, const char *s, int n) {
         e->syms[ns].next = ns + 1;
         ns++;
     }
-    if (!ns) return;
-    e->syms[ns - 1].next = -1;
-    n = ns;
+    bpe_merge(e, ns);
+}
+
+/* Gemma's start: one symbol per character that has a token, one <0xHH> per
+ * byte of one that does not. */
+static void bpe_chars(enc_state *e, const char *s, int n) {
+    if (n <= 0) return;
+    if (n + 1 > e->sym_cap) {
+        e->sym_cap = n + 1;
+        e->syms = realloc(e->syms, (size_t)e->sym_cap * sizeof(sym));
+    }
+    int ns = 0;
+    for (int i = 0; i < n; ) {
+        int l;
+        int id = cp_get(e->t, u8cp(s + i, n - i, &l));
+        if (id >= 0) {
+            e->syms[ns].id = (uint32_t)id;
+            e->syms[ns].prev = ns - 1; e->syms[ns].next = ns + 1; ns++;
+        } else {
+            for (int k = 0; k < l; k++) {
+                int32_t b = e->t->byte_id[(unsigned char)s[i + k]];
+                if (b < 0) continue;
+                e->syms[ns].id = (uint32_t)b;
+                e->syms[ns].prev = ns - 1; e->syms[ns].next = ns + 1; ns++;
+            }
+        }
+        i += l;
+    }
+    bpe_merge(e, ns);
+}
+
+/* The merge loop both starts share: the best-ranked adjacent pair first,
+ * leftmost on a tie, until no pair has a rule. */
+static void bpe_merge(enc_state *e, int n) {
+    if (!n) return;
+    e->syms[n - 1].next = -1;
     e->heap_n = 0;
     for (int i = 0; i + 1 < n; i++) try_pair(e, i, i + 1);
 
@@ -592,6 +680,7 @@ static void encode_text(enc_state *e, const char *s, int n) {
     case PN_PRETOK_K2:     pre_k2(e, s, n);     break;
     case PN_PRETOK_QWEN2:  pre_qwen2(e, s, n);  break;
     case PN_PRETOK_GRANITE42: pre_granite42(e, s, n); break;
+    case PN_PRETOK_GEMMA:  bpe_chars(e, s, n);  break;
     default:               pre_gpt2(e, s, n);   break;
     }
 }

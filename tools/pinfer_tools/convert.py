@@ -381,7 +381,24 @@ def values_preserved(ggml_type, dst):
 
 # Pre-tokenizer flavours are hand-coded in the engine and chosen here by
 # inspecting what the checkpoint actually declares, not by model name.
+def is_sentencepiece_bpe(tj):
+    """Gemma's tokenizer.json: a Replace(" " -> U+2581) normalizer, BPE with
+    byte fallback, and at most a Split on " " that the normalizer has already
+    left nothing to cut."""
+    norm = tj.get("normalizer") or {}
+    model = tj.get("model") or {}
+    pre = tj.get("pre_tokenizer") or {}
+    return (norm.get("type") == "Replace"
+            and (norm.get("pattern") or {}).get("String") == " "
+            and norm.get("content") == "\u2581"
+            and model.get("type") == "BPE" and model.get("byte_fallback")
+            and (not pre or (pre.get("type") == "Split"
+                             and (pre.get("pattern") or {}).get("String") == " ")))
+
+
 def pretok_from_json(tj, path):
+    if is_sentencepiece_bpe(tj):
+        return tokblob.PRETOK_GEMMA
     pre = tj.get("pre_tokenizer") or {}
     stages = pre.get("pretokenizers", []) if pre.get("type") == "Sequence" else [pre]
     kinds = [s.get("type") for s in stages]
@@ -459,7 +476,8 @@ def tokenizer_from_json(path, n_vocab):
             a, _, b = m.partition(" ")
             if b:
                 merges.append((a, b))
-    blob = tokblob.build(n_vocab, id_str, flags, merges, log)
+    blob = tokblob.build(n_vocab, id_str, flags, merges, log,
+                         sentencepiece=is_sentencepiece_bpe(tj))
     return blob, id_str, pretok_from_json(tj, path)
 
 
@@ -967,13 +985,15 @@ def embed_params(b, path, tj, id_str, log_fn=None):
         if t.endswith(".Pooling"):
             pc = json.load(open(os.path.join(path, mod.get("path", "1_Pooling"), "config.json")))
             pool = next((v for k, v in POOL_MODES if pc.get(k)), None)
+            # sentence-transformers 6 writes one "pooling_mode" string
+            pool = pool or {"lasttoken": 1, "cls": 2, "mean": 3}.get(pc.get("pooling_mode"))
         elif t.endswith(".Normalize"):
             norm = 1
     if pool is None:
         return None
-    if pool != 1:
-        raise SystemExit("%s: pooling mode %d needs the encoder driver; only "
-                         "last-token pooling runs on a decoder body" % (path, pool))
+    if pool not in (1, 3):
+        raise SystemExit("%s: pooling mode %d is not one pinfer runs: last token, "
+                         "or the mean on an encoder" % (path, pool))
     bos = eos = -1
     # the template is the post-processor, or one stage of a Sequence of them
     # (Qwen's puts a ByteLevel stage in front of it)
@@ -1000,8 +1020,9 @@ def embed_params(b, path, tj, id_str, log_fn=None):
         if prompt:
             b.derived_meta["embed.query_prompt"] = prompt
     if log_fn:
-        log_fn("  embedding model: last-token pooling, %s, wrap %d/%d%s"
-               % ("unit norm" if norm else "raw norm", bos, eos,
+        log_fn("  embedding model: %s pooling, %s, wrap %d/%d%s"
+               % ("last-token" if pool == 1 else "mean",
+                  "unit norm" if norm else "raw norm", bos, eos,
                   ", query prompt %r" % prompt if prompt else ""))
     return pool
 
@@ -1321,6 +1342,119 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
         add("l%d.w_down" % l, p + "mlp.down_proj.weight", opt.wtype, hidden, inter)
     add("final_norm", "model.norm.weight", pnf.F32, 1, hidden)
     b.gen(gendefaults.resolve("spark", tokblob.CHAT_SPARK, name, path))
+    b.write(out_path, tok_blob)
+
+
+def convert_gemma4_hf(path, out_path, opt, cfg, src):
+    """EmbeddingGemma 2's text tower (SPIKE: the encoder only; Gemma 4 chat
+    checkpoints are refused).
+
+    Folded here so arch/gemma4.c never sees them:
+      * the sqrt(hidden) embedding scale, into the embedding - there is no
+        tied head in this file to want it unscaled;
+      * Gemma's attention logit has no 1/sqrt(head_dim); core's has, so q_norm
+        carries sqrt(head_dim) to cancel it;
+      * the 1/sqrt(hidden) PLE projection scale, into the projection, which is
+        also cut into one [ple_dim, hidden] slice per layer;
+      * v's RMSNorm has no weight; it is written as ones.
+    The vision and audio towers in the same safetensors are not read.
+    """
+    tc = cfg["text_config"]
+    n_layers, hidden = tc["num_hidden_layers"], tc["hidden_size"]
+    n_heads, inter, vocab = tc["num_attention_heads"], tc["intermediate_size"], tc["vocab_size"]
+    ple_dim, emb_dim = tc["hidden_size_per_layer_input"], tc["embedding_dim"]
+    hd_s, kv_s = tc["head_dim"], tc["num_key_value_heads"]
+    plc = tc.get("per_layer_config") or {}
+    full = [l for l, t in enumerate(tc["layer_types"]) if t == "full_attention"]
+    fl = plc.get("%02d" % full[0]) or plc.get(str(full[0])) or {}
+    hd_f, kv_f = fl.get("head_dim", 512), fl.get("num_key_value_heads", 1)
+    rp = tc["rope_parameters"]
+    for kind in ("full_attention", "sliding_attention"):
+        if rp[kind].get("rope_type", "default") != "default":
+            raise SystemExit("gemma4: %s rope_type %r is not converted yet"
+                             % (kind, rp[kind]["rope_type"]))
+    if tc.get("hidden_activation") != "gelu_pytorch_tanh":
+        raise SystemExit("gemma4: hidden_activation %r" % tc.get("hidden_activation"))
+    max_seq = opt.max_seq or 8192      # the model card's context, not the rope's 262144
+    name = opt.name or "EmbeddingGemma-2"
+    log("%s: %d layers, hidden %d, %d heads, kv %d x %d sliding / %d x %d full, ffn %d, "
+        "ple %d, out %d" % (name, n_layers, hidden, n_heads, kv_s, hd_s, kv_f, hd_f,
+                            inter, ple_dim, emb_dim))
+
+    tj = json.load(open(os.path.join(path, "tokenizer.json")))
+    tok_blob, id_str, pretok = tokenizer_from_json(os.path.join(path, "tokenizer.json"), vocab)
+    b = Build("gemma4", name, opt.wtype, pnf.SRC_BF16, opt)
+    b.u32("n_layers", n_layers)
+    b.u32("hidden", hidden)
+    b.u32("vocab", vocab)
+    b.u32("max_seq_len", max_seq)
+    b.f32("rms_eps", tc.get("rms_norm_eps", 1e-6))
+    b.u32("tie_embeddings", 1)         # no head; core binds lm_head to something
+    b.u32("tok.pretok", pretok)
+    b.u32("tok.chat", tokblob.CHAT_CHATML)
+    b.stop_tokens(tc.get("bos_token_id"), [tc.get("eos_token_id")])
+    b.u32("bidirectional", 1)
+    b.u32("n_heads", n_heads)
+    b.u32("head_dim", hd_s)
+    b.u32("n_kv_heads", kv_s)
+    b.u32("head_dim_full", hd_f)
+    b.u32("n_kv_heads_full", kv_f)
+    b.u32("intermediate", inter)
+    b.u32("ple_dim", ple_dim)
+    # HF's bidirectional window is a radius: |q - k| <= sliding_window
+    b.u32("sliding_window", tc["sliding_window"])
+    b.f32("rope_theta_full", rp["full_attention"]["rope_theta"])
+    b.f32("rope_theta_sliding", rp["sliding_attention"]["rope_theta"])
+    for l, t in enumerate(tc["layer_types"]):
+        b.u32("l%d.kind" % l, 0 if t == "full_attention" else 1)
+    embed_params(b, path, tj, id_str, log)
+
+    P = "language_model."
+
+    def add(our, src_name, type_, rows, cols, scale=1.0, row0=0):
+        type_ = opt.pick(our, type_, cols)
+        dims = (rows, cols) if rows > 1 else (cols,)
+        if row0:
+            b.tensor(our, type_, dims, _slice_producer(src, src_name, row0, rows, cols, type_,
+                                                       scale=scale, qw=opt.qw(our)))
+        else:
+            b.tensor(our, type_, dims, st_producer(src, src_name, rows, cols, type_,
+                                                   scale=scale, qw=opt.qw(our)))
+
+    def const(our, values):
+        a = np.asarray(values, np.float32)
+        b.tensor(our, pnf.F32, (a.size,), lambda a=a: a.tobytes())
+
+    emb = opt.embed if opt.embed is not None else opt.wtype
+    add("embedding", P + "embed_tokens.weight", emb, vocab, hidden, scale=hidden ** 0.5)
+    add("embed_proj", P + "embedding_projection.weight", pnf.F32, emb_dim, hidden)
+    add("ple_norm", P + "ple.per_layer_projection_norm.weight", pnf.F32, 1, ple_dim)
+    wt = opt.wtype
+    for l in range(n_layers):
+        p = P + "layers.%d." % l
+        hd, kv = (hd_f, kv_f) if l in full else (hd_s, kv_s)
+        add("l%d.attn_norm" % l, p + "input_layernorm.weight", pnf.F32, 1, hidden)
+        add("l%d.wq" % l, p + "self_attn.q_proj.weight", wt, n_heads * hd, hidden)
+        add("l%d.wk" % l, p + "self_attn.k_proj.weight", wt, kv * hd, hidden)
+        add("l%d.wv" % l, p + "self_attn.v_proj.weight", wt, kv * hd, hidden)
+        add("l%d.q_norm" % l, p + "self_attn.q_norm.weight", pnf.F32, 1, hd, scale=hd ** 0.5)
+        add("l%d.k_norm" % l, p + "self_attn.k_norm.weight", pnf.F32, 1, hd)
+        const("l%d.v_norm" % l, np.ones(hd))
+        add("l%d.wo" % l, p + "self_attn.o_proj.weight", wt, hidden, n_heads * hd)
+        add("l%d.post_attn_norm" % l, p + "post_attention_layernorm.weight", pnf.F32, 1, hidden)
+        add("l%d.ffn_norm" % l, p + "pre_feedforward_layernorm.weight", pnf.F32, 1, hidden)
+        add("l%d.w_gate" % l, p + "mlp.gate_proj.weight", wt, inter, hidden)
+        add("l%d.w_up" % l, p + "mlp.up_proj.weight", wt, inter, hidden)
+        add("l%d.w_down" % l, p + "mlp.down_proj.weight", wt, hidden, inter)
+        add("l%d.post_ffn_norm" % l, p + "post_feedforward_layernorm.weight", pnf.F32, 1, hidden)
+        add("l%d.ple_proj" % l, P + "ple.per_layer_model_projection.weight", wt, ple_dim, hidden,
+            scale=hidden ** -0.5, row0=l * ple_dim)
+        add("l%d.ple_gate" % l, p + "ple_block.per_layer_input_gate.weight", wt, ple_dim, hidden)
+        add("l%d.ple_up" % l, p + "ple_block.per_layer_projection.weight", wt, hidden, ple_dim)
+        add("l%d.post_ple_norm" % l, p + "ple_block.post_per_layer_input_norm.weight",
+            pnf.F32, 1, hidden)
+        add("l%d.scalar" % l, p + "layer_scalar", pnf.F32, 1, 1)
+    add("final_norm", P + "norm.weight", pnf.F32, 1, hidden)
     b.write(out_path, tok_blob)
 
 
@@ -1729,6 +1863,8 @@ def detect_arch(cfg):
     """From config.json. model_type first, then the architectures list."""
     mt = (cfg.get("model_type") or "").lower()
     archs = " ".join(cfg.get("architectures") or []).lower()
+    if mt == "embedding_gemma2":
+        return "gemma4"
     if "spark" in mt or "spark" in archs:
         return "spark"
     if "lfm2" in mt or "lfm2" in archs:
@@ -1788,4 +1924,5 @@ def convert(src_path, out_path, opt):
     opt.src_info = cardmeta.from_input(src_path, src.files, log)
     return {"llama": convert_llama_hf, "spark": convert_spark_hf,
             "lfm2": convert_lfm2_hf,
-            "qwen35": convert_qwen35_hf}[arch](src_path, out_path, opt, cfg, src)
+            "qwen35": convert_qwen35_hf,
+            "gemma4": convert_gemma4_hf}[arch](src_path, out_path, opt, cfg, src)
