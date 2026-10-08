@@ -1860,7 +1860,9 @@ class Options:
         descs = b.descs()
         auto["params"] = cardmeta.human_params(cardmeta.param_count(descs))
         auto["recipe"] = cardmeta.recipe(b.weight_type, b.quant_source,
-                                         {d.name: d.type for d in descs})
+                                         {d.name: d.type for d in descs},
+                                         encoder=any(p.key == "bidirectional" and p.value
+                                                     for p in b.params))
         return cardmeta.merge(auto, self.meta, self.source)
 
 
