@@ -755,6 +755,83 @@ static void check_gelu_points(void) {
     printf("gelu specials  max err %.3g of x/2  %s\n", worst, g_bad == bad0 ? "ok" : "FAIL");
 }
 
+/* ------------------------------------------------------ geglu, tanh --- */
+
+/* The tanh GeGLU against its expression in double, in the units the erf one
+ * uses and for the same reason: whatever the backend does to the factor
+ * 0.5*(1 + tanh u) reaches the output multiplied by x*b. ref's own error in
+ * those units is the 1 + tanhf, an ulp of [0, 2) at worst (1.2e-7, where u
+ * is negative and the sum cancels); a backend on the sigmoid identity adds
+ * pn_k_exp4's 1.2e-7 of e and the divide's half ulp. The bound is ref's:
+ * 6e-7, with the two trailing products as the relative part, 2.4e-7 of
+ * |want|. Then the cut pn_parallel_for would make, exactly. */
+static void check_geglu_tanh(uint32_t n, float spread) {
+    float *a = pn_alloc((size_t)n * sizeof(float));
+    float *c = pn_alloc((size_t)n * sizeof(float));
+    float *b = pn_alloc((size_t)n * sizeof(float));
+    double *want = pn_alloc((size_t)n * sizeof(double));
+    double *unit = pn_alloc((size_t)n * sizeof(double));
+    for (uint32_t i = 0; i < n; i++) {
+        a[i] = frand() * spread; b[i] = frand() * 2.0f; c[i] = a[i];
+        double x = a[i];
+        want[i] = 0.5 * x * (1.0 + tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))
+                * (double)b[i];
+        unit[i] = 0.5 * fabs(x) * fabs((double)b[i]);
+    }
+    int bad0 = g_bad;
+    pn_k_geglu_tanh(a, b, n);
+    double worst = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        double over = fabs((double)a[i] - want[i]) - 2.4e-7 * fabs(want[i]);
+        if (unit[i] > 0 && over / unit[i] > worst) worst = over / unit[i];
+    }
+    if (worst > 6e-7) { printf("  FAIL geglu_tanh err %.3g of x/2\n", worst); g_bad++; }
+
+    uint32_t cut = n > 5 ? 5 : 1;
+    pn_k_geglu_tanh(c, b, cut);
+    pn_k_geglu_tanh(c + cut, b + cut, n - cut);
+    for (uint32_t i = 0; i < n; i++)
+        if (memcmp(&c[i], &a[i], sizeof(float)) != 0) {
+            printf("  FAIL geglu_tanh split at %u: %.9g vs %.9g\n", i, c[i], a[i]);
+            g_bad++; break;
+        }
+    printf("geglu_tanh n=%-5u spread %-5.1f max err %.3g of x*b/2  (%u+%u split) %s\n",
+           n, (double)spread, worst, cut, n - cut, g_bad == bad0 ? "ok" : "FAIL");
+    free(a); free(b); free(c); free(want); free(unit);
+}
+
+/* The tails, b = 1: far below zero gelu is zero - a backend that pins its
+ * exponential must not let x*e grow back with |x| - and far above it is x;
+ * signed zeros keep their sign. Tolerances as above, plus an absolute 1e-30
+ * for the negative tail, where ref reads -0 and a pinned exponential may
+ * leave a denormal-sized remainder. */
+static void check_gelu_tanh_points(void) {
+    static const float x[] = {
+        0.0f, -0.0f, 1e-20f, -1e-20f, 1e-6f, -1e-6f, 0.5f, -0.5f, 1.0f, -1.0f,
+        -0.75f, 2.0f, -2.0f, 3.0f, -3.0f, 5.0f, -5.0f, 10.0f, -10.0f, 10.9f, -10.9f,
+        11.0f, -11.0f, 11.1f, -11.1f, 100.0f, -100.0f, 1e10f, -1e10f, 3.4e38f, -3.4e38f,
+    };
+    enum { N = (int)(sizeof x / sizeof *x) };
+    float a[N], b[N];
+    int bad0 = g_bad;
+    for (int i = 0; i < N; i++) { a[i] = x[i]; b[i] = 1.0f; }
+    pn_k_geglu_tanh(a, b, N);
+    double worst = 0;
+    for (int i = 0; i < N; i++) {
+        double xd = x[i], w;
+        if (xd > 20) w = xd;
+        else if (xd < -20) w = 0.0;
+        else w = 0.5 * xd * (1.0 + tanh(0.7978845608028654 * (xd + 0.044715 * xd * xd * xd)));
+        double d = fabs((double)a[i] - w) - 2.4e-7 * fabs(w) - 1e-30;
+        if (xd != 0 && d / (0.5 * fabs(xd)) > worst) worst = d / (0.5 * fabs(xd));
+        if (!isfinite(a[i])) { printf("  FAIL gelu_tanh(%g) = %g\n", x[i], a[i]); g_bad++; }
+    }
+    if (worst > 6e-7) { printf("  FAIL gelu_tanh points err %.3g of x/2\n", worst); g_bad++; }
+    if (a[0] != 0.0f || signbit(a[0])) { printf("  FAIL gelu_tanh(+0) = %.9g\n", a[0]); g_bad++; }
+    if (a[1] != 0.0f || !signbit(a[1])) { printf("  FAIL gelu_tanh(-0) = %.9g\n", a[1]); g_bad++; }
+    printf("gelu_tanh specials  max err %.3g of x/2  %s\n", worst, g_bad == bad0 ? "ok" : "FAIL");
+}
+
 /* ------------------------------------------------------ gated delta --- */
 
 /* The delta rule from its definition, in double, with the state kept apart
@@ -1374,6 +1451,10 @@ int main(int argc, char **argv) {
     check_geglu(6656, 16.0f);   /* the 1.7B's, and a spread past the edge */
     check_geglu(23, 6.0f);      /* a run with a remainder at both ends */
     check_gelu_points();
+    check_geglu_tanh(2048, 6.0f);  /* the EmbeddingGemma 2 MLP width */
+    check_geglu_tanh(512, 16.0f);  /* its PLE gate, and a spread past the clamp */
+    check_geglu_tanh(23, 6.0f);    /* a run with a remainder at both ends */
+    check_gelu_tanh_points();
     /* The grouped norm. 2560/2 is K2-Horizon-3.7B's own geometry; the rest
      * are group counts and chunk sizes that are not a vector width, so a
      * hand-unrolled version of this would have to get its tail right. */

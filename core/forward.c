@@ -1086,19 +1086,15 @@ void pn_geglu(pn_ctx *c, float *a, const float *b, size_t n) {
 
 /* GELU's tanh approximation, which is what Gemma trained with
  * (gelu_pytorch_tanh) and is not the erf form above: the two differ by up to
- * 1e-3 of a unit near x = -2. Plain C rather than a backend kernel until a
- * board says the tanhf is worth one; the work figure is a guess from erff's. */
+ * 1e-3 of a unit near x = -2. Its work figure is SwiGLU's, because the
+ * vector backends answer it on the same sigmoid (backend/kernels.h). */
 static void ew_geglu_tanh(void *ud, uint32_t i0, uint32_t i1) {
     pair_job *j = ud;
-    const float k = 0.7978845608028654f;   /* sqrt(2/pi) */
-    for (uint32_t i = i0; i < i1; i++) {
-        float x = j->a[i];
-        j->a[i] = 0.5f * x * (1.0f + tanhf(k * (x + 0.044715f * x * x * x))) * j->b[i];
-    }
+    pn_k_geglu_tanh(j->a + i0, j->b + i0, i1 - i0);
 }
 void pn_geglu_tanh(pn_ctx *c, float *a, const float *b, size_t n) {
     pn_act_drop(c); pair_job j = { a, b };
-    pn_parallel_for((uint32_t)n, (uint32_t)n * 20, ew_geglu_tanh, &j);
+    pn_parallel_for((uint32_t)n, (uint32_t)n * 6, ew_geglu_tanh, &j);
 }
 
 typedef struct { float *a; float s; } scale_job;

@@ -201,6 +201,20 @@ void pn_k_swiglu(float *a, const float *b, uint32_t n);
  * ref's order, so that erf is the only thing that differs. */
 void pn_k_geglu(float *a, const float *b, uint32_t n);
 
+/* GeGLU with GELU's tanh form, which is what Gemma trained with
+ * (gelu_pytorch_tanh): a[i] = 0.5*x*(1 + tanh(k*(x + 0.044715*x^3)))*b[i],
+ * k = sqrt(2/pi), x = a[i]. ref is that expression on the platform's tanhf.
+ * A kernel because tanhf is the whole cost and EmbeddingGemma 2 runs 12.6
+ * million of them a 517-token embedding: with ref's loop it was 25% of the
+ * embedding on a Pi 5 (backend/neon-dp/CLIMB.md, 2026-10-08).
+ *
+ * 0.5*(1 + tanh(u)) is sigmoid(2u), so a backend may answer x*sigmoid(2u)*b
+ * on the exponential its SiLU already has, a few ulp of x*b from ref - and
+ * no closer, since ref's own 1 + tanh(u) cancels for negative u. Bounded in
+ * tests/kcheck; the backend that does it says so in its CLIMB.md with the
+ * paired vector check that clears it. */
+void pn_k_geglu_tanh(float *a, const float *b, uint32_t n);
+
 /* T tokens of the gated delta rule for one value head, in order: token t
  * reads q and k at t*qk_stride, v at t*v_stride, decay[t] and beta[t], and
  * writes its dv outputs at t*out_stride. The answer is exactly T one-token

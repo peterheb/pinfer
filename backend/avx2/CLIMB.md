@@ -1276,3 +1276,19 @@ So most of the gap to 09-24 is the box on the day; MiniCPM5-1B's decode
 is 2% apart inside overlapping ranges, not established either way. Since
 `ec5df8d` every matmul on this backend runs through the per-thread cursor
 (a static split, claim 0); that path has not been priced on its own here.
+
+---
+
+# 2026-10-08 — tanh-GELU for EmbeddingGemma 2
+
+The desktop (9950X, WSL2), tree `gemma4`. `pn_k_geglu_tanh` as neon-dp's
+t1 (backend/neon-dp/CLIMB.md, this date): x*sigmoid(2u) on pn_silu8's
+reflected sigmoid and pn_exp8, in place of core's scalar `tanhf` loop.
+EmbeddingGemma 2 (`--type q8_0 --embed q6_k`), `pinfer embed --file` over
+examples/rag.py's 20 passages with the document prompt, 517 tokens, warm
+cache, seven A B pairs: **197.1 -> 187.1 ms median, -5%** (A 193.6-201.8,
+B 173.7-189.5). Small here for the reason s3b gives on neon-dp: 32 cores
+shrink the matmul against fixed elementwise work, so this host is not the
+instrument for the share; the boards are (Pi 5 -23%, Pi 4B -12%). kcheck
+0 failures, geglu_tanh 5.2e-9 of x*b/2; the paired retrieval check against
+fp32 is in the neon-dp entry (it ran here). Kept.

@@ -1405,6 +1405,36 @@ void pn_k_geglu(float *a, const float *b, uint32_t n) {
         a[i] = 0.5f * a[i] * (1.0f + erff(a[i] * 0.70710678118654752f)) * b[i];
 }
 
+/* gelu_tanh(x) * b, four lanes: neon-dp's geglu_tanh4, line for line (its
+ * comment has the derivation): x*sigmoid(z), z = 2u, on silu4's reflected
+ * sigmoid and pn_k_exp4, with x clamped at -11 so the negative tail reads
+ * zero. The scalar tanhf it replaces was 13% of an EmbeddingGemma 2
+ * embedding on a Pi 4B (CLIMB.md, 2026-10-08, t1). */
+static inline float32x4_t geglu_tanh4(float32x4_t x, float32x4_t b) {
+    float32x4_t one = vdupq_n_f32(1.0f);
+    x = vmaxq_f32(x, vdupq_n_f32(-11.0f));
+    float32x4_t x2  = vmulq_f32(x, x);
+    float32x4_t z   = vmulq_f32(x, vfmaq_f32(vdupq_n_f32(1.5957691216057308f), x2,
+                                             vdupq_n_f32(0.0713548162726009f)));
+    float32x4_t e   = pn_k_exp4(vnegq_f32(vabsq_f32(z)));
+    float32x4_t num = vbslq_f32(vcltzq_f32(z), e, one);
+    return vmulq_f32(vdivq_f32(vmulq_f32(x, num), vaddq_f32(one, e)), b);
+}
+
+/* a = gelu_tanh(a) * b, the tail through a zero-padded vector so the answer
+ * does not depend on where pn_parallel_for cut the run. */
+void pn_k_geglu_tanh(float *a, const float *b, uint32_t n) {
+    uint32_t i = 0;
+    for (; i + 4 <= n; i += 4)
+        vst1q_f32(a + i, geglu_tanh4(vld1q_f32(a + i), vld1q_f32(b + i)));
+    if (i < n) {
+        float t[4] = { 0, 0, 0, 0 }, u[4] = { 0, 0, 0, 0 };
+        for (uint32_t j = 0; i + j < n; j++) { t[j] = a[i + j]; u[j] = b[i + j]; }
+        vst1q_f32(t, geglu_tanh4(vld1q_f32(t), vld1q_f32(u)));
+        for (uint32_t j = 0; i + j < n; j++) a[i + j] = t[j];
+    }
+}
+
 void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
                     const float *w, float *state, uint32_t C, uint32_t K,
                     uint32_t c0, uint32_t c1) {

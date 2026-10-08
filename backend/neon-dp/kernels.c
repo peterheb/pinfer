@@ -250,6 +250,41 @@ void pn_k_geglu(float *a, const float *b, uint32_t n) {
     }
 }
 
+/* gelu_tanh(x) * b, four lanes. 0.5*(1 + tanh(u)) is sigmoid(2u), so with
+ * z = 2u = x*(2k + 2k*0.044715*x^2) the GELU is x*sigmoid(z): silu4's
+ * reflected sigmoid with x, not z, in the numerator - e = exp(-|z|), the
+ * numerator e below zero and 1 above, one divide. x is clamped at -11
+ * first, for silu4's reason: z(-11) = -112 is already past where
+ * pn_k_exp4 pins e at 1.6e-38, so below that the product x*e would grow
+ * with |x| (to -5.4 at -3.4e38) where gelu is zero; clamped, the whole
+ * negative tail reads -1.8e-37. Large positive x overflows the cube to
+ * +inf, e is then pinned and x comes through. 25% of an EmbeddingGemma 2
+ * embedding went to the scalar tanhf this replaces (CLIMB.md, 2026-10-08,
+ * t1). */
+static inline float32x4_t geglu_tanh4(float32x4_t x, float32x4_t b) {
+    float32x4_t one = vdupq_n_f32(1.0f);
+    x = vmaxq_f32(x, vdupq_n_f32(-11.0f));
+    float32x4_t x2  = vmulq_f32(x, x);
+    float32x4_t z   = vmulq_f32(x, vfmaq_f32(vdupq_n_f32(1.5957691216057308f), x2,
+                                             vdupq_n_f32(0.0713548162726009f)));
+    float32x4_t e   = pn_k_exp4(vnegq_f32(vabsq_f32(z)));
+    float32x4_t num = vbslq_f32(vcltzq_f32(z), e, one);
+    return vmulq_f32(vdivq_f32(vmulq_f32(x, num), vaddq_f32(one, e)), b);
+}
+
+/* a = gelu_tanh(a) * b, the tail through a zero-padded vector as above. */
+void pn_k_geglu_tanh(float *a, const float *b, uint32_t n) {
+    uint32_t i = 0;
+    for (; i + 4 <= n; i += 4)
+        vst1q_f32(a + i, geglu_tanh4(vld1q_f32(a + i), vld1q_f32(b + i)));
+    if (i < n) {
+        float t[4] = { 0, 0, 0, 0 }, u[4] = { 0, 0, 0, 0 };
+        for (uint32_t j = 0; i + j < n; j++) { t[j] = a[i + j]; u[j] = b[i + j]; }
+        vst1q_f32(t, geglu_tanh4(vld1q_f32(t), vld1q_f32(u)));
+        for (uint32_t j = 0; i + j < n; j++) a[i + j] = t[j];
+    }
+}
+
 /* --------------------------------------------------------- gemv policy -- */
 
 /* A decode-step matmul reads every weight once and uses it once, so it goes

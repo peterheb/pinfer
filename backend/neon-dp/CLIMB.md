@@ -11399,3 +11399,34 @@ G = 4 items already fill four threads; by position it was 2-3% slower on
 the Pi 400 at 2000). Whether the G 8 conversion amortisation priced above
 (0.3 ms of a 46 ms token) would pay on this core was not measured: the rule
 sends MiniCPM5 to the head split on every backend.
+
+---
+
+# 2026-10-08 — tanh-GELU for EmbeddingGemma 2
+
+pi5c (Pi 5 4 GB, NVMe, gcc 12.2, `performance`, throttled 0x0), tree
+`gemma4` 9c66f2b. File: EmbeddingGemma 2 at `--type q8_0 --embed q6_k`
+(266.4 MB). Workload: `pinfer embed --file` over examples/rag.py's 20
+passages with the document prompt, 517 tokens; page cache dropped, one
+discarded run, then seven timed runs, median of the ms `pinfer embed`
+prints (embedding only, load excluded).
+
+Gemma's MLP and its per-layer-embedding gate are GeGLU with the *tanh*
+GELU (`gelu_pytorch_tanh`), which core/forward.c had as a plain-C loop on
+`tanhf`. Pricing it first, the s3b way: the GELU factor replaced by the
+identity (wrong answers, timing only):
+
+| build | median ms | tok/s |
+|---|---|---|
+| base (scalar `tanhf`) | 975.3 [973.2-980.6] | 530 |
+| identity GELU (ceiling) | 735.6 [733.4-737.9] | 703 |
+
+**The tanh-GELU is 25% of an embedding on this board** (240 ms of 975) —
+12.6M elements per 517 tokens (24 layers x (2048 MLP + 512 PLE) wide), about
+19 ns each on one core. Unlike Spark's erf GeGLU (s3b: under 1%), this is
+worth a kernel: the body is 270M parameters spread thin, so the
+elementwise work is a large share.
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| t1 | `pn_k_geglu_tanh` as a kernel, through the identity 0.5(1 + tanh u) = sigmoid(2u): x*sigmoid(z) with z = x(c1 + c2 x^2), on silu4's reflected sigmoid and pn_k_exp4 — one exponential, one divide, no tanh. Error against ref (`tanhf`) a few ulp of x*b (ref's own 1 + tanh cancels for u < 0, so the sigmoid form is if anything the more accurate one); gate is kcheck's bound plus paired vectors (tests/stsbcheck.py --retrieval, tests/embedcheck.py) against the scalar build. | **977.7 / 974.5 -> 750.8 / 752.6 ms** (two windows, base then t1, cache dropped before each five), **530 -> 688 tok/s, -23%**; the identity ceiling was 735.6, so 94% of the prize. `tests/kcheck`: 5.2e-9 of x*b/2 on 2048 random activations, 3.4e-11 on the specials (bound 6e-7), split-exact. Vectors: with `PN_NO_I8=1` the old and new builds agree to cosine 1.0000000 on the 20 passages; with int8 activations (the shipping path) 0.99968, which is a re-draw of activation rounding, not GELU error - q8_0 against fp32 is the same size. Paired against the fp32 checkpoint (`stsbcheck --retrieval`, --tie 0.005, avx2, same arithmetic): top-1 = fp32 on 100% of 309 queries before and after, min cosine 0.99899 -> 0.99908, flipped 0.001% -> 0.000%; STS-B with the STS prompt, 0.00% flipped both. pi5c and pi4b give identical vectors. | **kept** |
