@@ -22,17 +22,17 @@ Standard library only. Two things a retrieval demo does, both a cosine over
             retrieval pipeline: the embedder is cheap and recalls, the
             reranker is per pair and decides.
 
-Qwen3-Embedding is asymmetric: a *query* is prefixed with an instruction
-("Instruct: ...\\nQuery: ") and a *passage* is not. The converter recorded the
-model's own default instruction in the file's metadata (`pinfer info` prints
-it under embed.query_prompt); it is repeated here because the API has no field
-for it and the client has to know. Passages go in bare. The vectors come back
-unit length, so the dot product is the cosine.
+Both embedders here are asymmetric: a *query* is prefixed with the model's
+instruction and a *passage* with its document prompt, if it has one.
+Qwen3-Embedding's query prompt is "Instruct: ...\\nQuery:" and its passages go
+bare; EmbeddingGemma 2's are "task: search result | query: " and "title: none
+| text: ". The converter records both in the file's metadata (`pinfer info`)
+and the server hands them out on /v1/models, which is where this reads them:
+the embeddings request has no field for which side a text is on, so the
+client prepends. The vectors come back unit length, so the dot product is the
+cosine.
 """
 import argparse, json, sys, urllib.request
-
-QUERY_PREFIX = ("Instruct: Given a web search query, retrieve relevant passages "
-                "that answer the query\nQuery:")
 
 CORPUS = [
     "The ferry to the island runs every two hours from the north pier, weather permitting.",
@@ -66,6 +66,15 @@ QUESTIONS = [
     "When did the Thirty Years' War end?",
     "How do I get a more open crumb in my bread?",
 ]
+
+
+def prompts(server):
+    """The model's query and document prompts, from /v1/models."""
+    with urllib.request.urlopen(server + "/v1/models", timeout=60) as r:
+        info = json.load(r)["data"][0].get("pinfer", {}).get("embed")
+    if info is None:
+        sys.exit("%s is not serving an embedding model" % server)
+    return info.get("query_prompt", ""), info.get("document_prompt", "")
 
 
 def embed(server, texts):
@@ -112,7 +121,7 @@ def main():
     ap.add_argument("--file", help="passages, one per line, instead of the built-in corpus")
     ap.add_argument("--ask", action="append", help="a question (repeatable); default: the built-in ones")
     ap.add_argument("--top", type=int, default=3, help="passages shown per question")
-    ap.add_argument("--no-prefix", action="store_true", help="send questions without the instruction")
+    ap.add_argument("--no-prefix", action="store_true", help="send questions and passages without the model's prompts")
     ap.add_argument("--rerank", metavar="URL", help="a `pinfer serve` on a reranker; the top passages go through it")
     a = ap.parse_args()
 
@@ -120,10 +129,10 @@ def main():
     if a.file:
         corpus = [l.strip() for l in open(a.file, encoding="utf-8") if l.strip()]
     questions = a.ask or QUESTIONS
-    prefix = "" if a.no_prefix else QUERY_PREFIX
+    qp, dp = ("", "") if a.no_prefix else prompts(a.server)
 
-    pv, ptok = embed(a.server, corpus)
-    qv, qtok = embed(a.server, [prefix + q for q in questions])
+    pv, ptok = embed(a.server, [dp + p for p in corpus])
+    qv, qtok = embed(a.server, [qp + q for q in questions])
     dims = len(pv[0])
     print("%d passages and %d questions embedded in %d dimensions (%d tokens)\n"
           % (len(corpus), len(questions), dims, ptok + qtok))

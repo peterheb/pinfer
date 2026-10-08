@@ -967,9 +967,12 @@ def hf_stop_tokens(cfg, path, id_str):
 #                   <|endoftext|> and reads that position, so the wrap is
 #                   the pooling and not decoration.
 #
-# The query prompt from config_sentence_transformers.json goes into the
-# metadata table: the API has no field for it, so a client prepends it, and
-# `pinfer info` is where the client learns the wording.
+# The query and document prompts from config_sentence_transformers.json go
+# into the metadata table: the API has no field for them, so a client
+# prepends them, and `pinfer info` and /v1/models are where it learns the
+# wording. Qwen3-Embedding has a query prompt and an empty document one, so
+# its passages go bare; EmbeddingGemma 2 has both ("task: search result |
+# query: " and "title: none | text: ").
 POOL_MODES = (("pooling_mode_lasttoken", 1), ("pooling_mode_cls_token", 2),
               ("pooling_mode_mean_tokens", 3))
 
@@ -1014,16 +1017,18 @@ def embed_params(b, path, tj, id_str, log_fn=None):
     b.i32("embed.bos", bos)
     b.i32("embed.eos", eos)
     cst = os.path.join(path, "config_sentence_transformers.json")
-    prompt = ""
+    prompts = {}
     if os.path.exists(cst):
-        prompt = (json.load(open(cst)).get("prompts") or {}).get("query", "") or ""
-        if prompt:
-            b.derived_meta["embed.query_prompt"] = prompt
+        cp = json.load(open(cst)).get("prompts") or {}
+        for side in ("query", "document"):
+            if cp.get(side):
+                prompts[side] = cp[side]
+                b.derived_meta["embed.%s_prompt" % side] = cp[side]
     if log_fn:
         log_fn("  embedding model: %s pooling, %s, wrap %d/%d%s"
                % ("last-token" if pool == 1 else "mean",
                   "unit norm" if norm else "raw norm", bos, eos,
-                  ", query prompt %r" % prompt if prompt else ""))
+                  "".join(", %s prompt %r" % kv for kv in prompts.items())))
     return pool
 
 

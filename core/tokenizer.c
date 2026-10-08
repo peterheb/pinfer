@@ -551,7 +551,9 @@ static void bpe(enc_state *e, const char *s, int n) {
 }
 
 /* Gemma's start: one symbol per character that has a token, one <0xHH> per
- * byte of one that does not. */
+ * byte of one that does not. A U+2581 typed in the text is a space: the
+ * reference turns every space into one before BPE, after which the two are
+ * the same character, and the pool spells that character as a space. */
 static void bpe_chars(enc_state *e, const char *s, int n) {
     if (n <= 0) return;
     if (n + 1 > e->sym_cap) {
@@ -561,7 +563,13 @@ static void bpe_chars(enc_state *e, const char *s, int n) {
     int ns = 0;
     for (int i = 0; i < n; ) {
         int l;
-        int id = cp_get(e->t, u8cp(s + i, n - i, &l));
+        uint32_t cp = u8cp(s + i, n - i, &l);
+        /* A byte that does not start a whole, well-formed sequence is a byte,
+         * not the Latin-1 character u8cp would read it as: one <0xHH>. */
+        int ok = (unsigned char)s[i] < 0x80 || (l > 1 && l <= n - i);
+        for (int k = 1; ok && k < l; k++) ok = ((unsigned char)s[i + k] & 0xC0) == 0x80;
+        if (!ok) l = 1;
+        int id = ok ? cp_get(e->t, cp == 0x2581 ? ' ' : cp) : -1;
         if (id >= 0) {
             e->syms[ns].id = (uint32_t)id;
             e->syms[ns].prev = ns - 1; e->syms[ns].next = ns + 1; ns++;

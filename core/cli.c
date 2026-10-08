@@ -1249,7 +1249,10 @@ static int cmd_embed(int argc, char **argv) {
             "usage: pinfer embed <model.pnf> \"text\" [\"text\" ...] [--dims D] [-c N]\n"
             "       pinfer embed <model.pnf> --file F [--dims D]\n"
             "\n--file reads one input per line, so a text that looks like an option is\n"
-            "still an input. Each vector is one JSON array on stdout.\n");
+            "still an input. Each vector is one JSON array on stdout. The texts go in\n"
+            "as given: a model trained with a query or document prompt keeps it in\n"
+            "its metadata (`pinfer info`, embed.query_prompt / embed.document_prompt)\n"
+            "for the caller to prepend.\n");
         return 1;
     }
 

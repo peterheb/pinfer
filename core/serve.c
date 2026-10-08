@@ -1521,15 +1521,36 @@ static void route(server *sv, int fd, char *rq, size_t body_off) {
         const char *mode = pn_chat_think_spec(cid, 0, NULL, &th) ? "always"
                          : pn_chat_think_spec(cid, 1, NULL, &th) ? "switch" : "none";
         int prompt_effort = pn_chat_effort_in_prompt(cid);
-        char b[768];
-        snprintf(b, sizeof b, "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\","
-                              "\"created\":%ld,\"owned_by\":\"local\",\"pinfer\":{"
-                              "\"arch\":\"%s\",\"chat\":\"%s\",\"reasoning\":\"%s\","
-                              "\"effort\":\"%s\",\"think_budget\":%d}}]}",
-                 sv->m->hdr.name, (long)time(NULL), sv->m->hdr.arch, pn_chat_name(cid),
-                 mode, prompt_effort ? "prompt" : "budget",
-                 (int)pn_gen_default(sv->m, 1, "budget", PN_THINK_BUDGET, NULL));
-        send_json(fd, "200 OK", b);
+        sbuf b = {0};
+        sb_printf(&b, "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\","
+                      "\"created\":%ld,\"owned_by\":\"local\",\"pinfer\":{"
+                      "\"arch\":\"%s\",\"chat\":\"%s\",\"reasoning\":\"%s\","
+                      "\"effort\":\"%s\",\"think_budget\":%d",
+                  sv->m->hdr.name, (long)time(NULL), sv->m->hdr.arch, pn_chat_name(cid),
+                  mode, prompt_effort ? "prompt" : "budget",
+                  (int)pn_gen_default(sv->m, 1, "budget", PN_THINK_BUDGET, NULL));
+        /* An embedder's prompts, which the client prepends because the
+         * OpenAI request has no field for which side a text is on: the
+         * query's, and the document's where the model wants one
+         * (EmbeddingGemma 2's "title: none | text: "; Qwen3-Embedding's
+         * passages go bare). examples/rag.py reads them here rather than
+         * carrying a copy per model. */
+        if (pn_has_param(sv->m, "embed.pool")) {
+            sb_printf(&b, ",\"embed\":{\"dims\":%u", sv->m->embed_dim);
+            static const char *const side[2] = { "query", "document" };
+            for (int i = 0; i < 2; i++) {
+                char key[32];
+                snprintf(key, sizeof key, "embed.%s_prompt", side[i]);
+                const char *p = pn_model_meta(sv->m, key);
+                sb_printf(&b, ",\"%s_prompt\":\"", side[i]);
+                if (p) sb_esc(&b, p, strlen(p));
+                sb_puts(&b, "\"");
+            }
+            sb_puts(&b, "}");
+        }
+        sb_puts(&b, "}}]}");
+        send_json(fd, "200 OK", b.p);
+        sb_free(&b);
     } else if (!strcmp(path, "/health"))
         send_json(fd, "200 OK", "{\"status\":\"ok\"}");
     /* the chat page, so a phone on the same network needs nothing installed */
