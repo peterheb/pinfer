@@ -17,6 +17,7 @@ import struct
 MAGIC = 0x4B4F5473          # "sTOK"
 TF_ADDED = 1
 TF_SPECIAL = 2
+TF_BYTE = 4                 # a SentencePiece byte-fallback token, <0xHH>
 
 HDR_FMT = "<IIII6Q"
 HDR_SIZE = struct.calcsize(HDR_FMT)
@@ -27,6 +28,7 @@ PRETOK_LLAMA3, PRETOK_SPARK, PRETOK_LFM2, PRETOK_GPT2, PRETOK_QWEN35 = 0, 1, 2, 
 PRETOK_GRANITE42 = 5
 PRETOK_K2 = 6
 PRETOK_QWEN2 = 7
+PRETOK_GEMMA = 8
 # chat templates (tok.chat)
 CHAT_CHATML_THINK, CHAT_SPARK, CHAT_CHATML, CHAT_LFM2, CHAT_LLAMA3, CHAT_QWEN35 = \
     0, 1, 2, 3, 4, 5
@@ -41,7 +43,7 @@ CHAT_MIMO = 13
 PRETOK_NAMES = {PRETOK_LLAMA3: "llama3", PRETOK_SPARK: "spark",
                 PRETOK_LFM2: "lfm2", PRETOK_GPT2: "gpt2", PRETOK_QWEN35: "qwen35",
                 PRETOK_GRANITE42: "granite42", PRETOK_K2: "k2",
-                PRETOK_QWEN2: "qwen2"}
+                PRETOK_QWEN2: "qwen2", PRETOK_GEMMA: "gemma"}
 CHAT_NAMES = {CHAT_CHATML_THINK: "chatml+think", CHAT_SPARK: "spark",
               CHAT_CHATML: "chatml", CHAT_LFM2: "lfm2", CHAT_LLAMA3: "llama3",
               CHAT_QWEN35: "qwen35", CHAT_GRANITE: "granite",
@@ -83,13 +85,25 @@ def bytelevel_decode(s: str):
     return bytes(out)
 
 
-def build(n_vocab, id_str, flags, merges, log=None):
+def sentencepiece_decode(s: str):
+    """A SentencePiece vocab string as raw bytes: U+2581 is the space the
+    normalizer turned it into, and <0xHH> is the byte it falls back to."""
+    if len(s) == 6 and s.startswith("<0x") and s.endswith(">"):
+        try:
+            return bytes([int(s[3:5], 16)]), True
+        except ValueError:
+            pass
+    return s.replace("\u2581", " ").encode("utf-8"), False
+
+
+def build(n_vocab, id_str, flags, merges, log=None, sentencepiece=False):
     """Pack the blob.
 
     id_str[id]  the source's string for that id (byte-level alphabet, or the
                 literal text of an added token)
     flags[id]   TF_ADDED / TF_SPECIAL as the source declares them
     merges      [(a, b), ...] token strings in rank order
+    sentencepiece  the vocab is SentencePiece's (Gemma), not byte-level
     """
     flags = bytearray(flags)
     index = {s: i for i, s in enumerate(id_str) if s is not None}
@@ -103,6 +117,12 @@ def build(n_vocab, id_str, flags, merges, log=None):
             continue
         if flags[i] & TF_ADDED:
             pool += s.encode("utf-8")
+            continue
+        if sentencepiece:
+            raw, is_byte = sentencepiece_decode(s)
+            if is_byte:
+                flags[i] |= TF_BYTE
+            pool += raw
             continue
         raw = bytelevel_decode(s)
         if raw is None:                 # not representable: match it literally

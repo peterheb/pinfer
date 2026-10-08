@@ -25,11 +25,12 @@
 #define PN_MAX_LAYERS 64
 #define PN_MAX_ROPE   4
 #define PN_MAX_GROUP  16     /* query heads per kv head */
-#define PN_MAX_HEAD_DIM 256  /* widest rotary width this build handles; it is
-                              * exactly Spark-X2.5-4B's, which rotates all
-                              * 256 lanes of its sliding layers. pn_build_rope
-                              * holds that many frequencies on the stack and
-                              * dies rather than overrun */
+#define PN_MAX_HEAD_DIM 512  /* widest rotary width this build handles; it is
+                              * exactly Gemma 4's full-attention layers, which
+                              * rotate all 512 lanes of their head (Spark-X2.5-4B
+                              * rotates 256). pn_build_rope holds that many
+                              * frequencies on the stack and dies rather than
+                              * overrun */
 #define PN_MAX_EOS    4
 
 /* Prompt tokens are processed in chunks so each weight row is read once and
@@ -138,6 +139,16 @@ typedef struct pn_model {
     uint32_t widest;          /* widest matmul input (cols) */
     pn_tensor embedding, final_norm, lm_head;
     void     *layers;         /* the arch's own per-layer tensor slots */
+    /* An encoder: every layer attends both ways, so a token sees the ones
+     * after it as well as before (EmbeddingGemma 2). A windowed layer then
+     * sees `window` positions on either side. Set from the `bidirectional`
+     * param; pn_embed drives such a file layer by layer (core/forward.c). */
+    uint32_t bidir;
+    /* What follows the pooling in a sentence-transformers file that projects
+     * its pooled vector (EmbeddingGemma 2: 512 -> 768): rows = embed_dim.
+     * embed_dim is the vector pn_embed returns, hidden when there is none. */
+    pn_tensor embed_proj;
+    uint32_t embed_dim;
 
     /* tokens, from the tok.* params */
     int32_t  bos_id;
@@ -248,6 +259,10 @@ typedef struct pn_ctx {
      * position), or none (a chunk before it). pn_first_out says what the
      * last layer may therefore skip. */
     uint32_t keep;
+    /* An encoder pass (m->bidir): how many positions every column of this
+     * input attends over, and whether this sweep only stores K and V. */
+    uint32_t bidir_n;
+    int      kv_only;
 
     /* The caller draws a token from the logits it is handed and reads nothing
      * else of them, so the head may answer in two stages (core/head.c): exact
@@ -325,7 +340,10 @@ const float *pn_forward_hidden(pn_ctx *c, const int32_t *tokens, uint32_t n,
  * final-normed hidden state of its last position into out[hidden] - the
  * lm_head never runs. This is last-token pooling, which is what a decoder
  * turned embedder (Qwen3-Embedding) does: the token the tokenizer appends is
- * the one whose state is read, so the caller appends it. Everything after -
+ * the one whose state is read, so the caller appends it. An encoder (m->bidir,
+ * EmbeddingGemma 2) instead takes the mean of every position's final-normed
+ * state and puts it through m->embed_proj when the file has one, so out
+ * holds m->embed_dim floats. Everything after -
  * the unit norm, a Matryoshka truncation - is the caller's, because it is a
  * property of how the file was trained and core/serve.c reads that from the
  * file's embed.* params. */
@@ -416,6 +434,9 @@ uint32_t pn_first_out(const pn_ctx *c, uint32_t l, uint32_t T);
 void pn_add(pn_ctx *c, float *a, const float *b, size_t n);        /* a += b */
 void pn_swiglu(pn_ctx *c, float *a, const float *b, size_t n);     /* a = silu(a) * b */
 void pn_geglu(pn_ctx *c, float *a, const float *b, size_t n);      /* a = gelu(a) * b, erf form */
+void pn_geglu_tanh(pn_ctx *c, float *a, const float *b, size_t n); /* a = gelu(a) * b, tanh form */
+/* a[i] *= s */
+void pn_scale(pn_ctx *c, float *a, float s, size_t n);
 /* attn[T][n_heads*head_dim] *= sigmoid(gate[T][n_heads]) per head */
 void pn_head_gate(pn_ctx *c, float *attn, const float *gate, uint32_t T,
                   uint32_t n_heads, uint32_t head_dim);

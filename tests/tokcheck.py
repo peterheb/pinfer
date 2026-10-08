@@ -82,7 +82,30 @@ def corpus():
     for n in range(1, 6):
         c += [" " * n + "word", "word" + " " * n, " " * n, "a" + " " * n + "b",
               "\n" * n + "word", "word" + "\n" * n, " " * n + "\n" + " " * n + "b"]
+    c += gemma_corpus()
     return c
+
+
+def gemma_corpus():
+    """The seams of a SentencePiece vocabulary run as BPE (Gemma): the space
+    is U+2581 before BPE, so a typed U+2581 must come out as a space would;
+    there is no pre-tokenizer, so a long run with no space is one BPE over
+    characters; a character with no token falls back to <0xHH> per byte, and
+    the text "<0x41>" is not that byte. Harmless on a byte-level vocabulary,
+    which has to agree on them too."""
+    return [
+        "▁", "▁▁", "a▁b", "▁word", "word▁", "a ▁ b",
+        "<0x41>", "<0x0A>", "<0xFF> literal", "<unk>", "▁▁▁   ▁",
+        "supercalifragilisticexpialidocious" * 4,
+        "nospacesatallinthisrunofwordsjusttoseewhatthemergesdowithit",
+        "\u0007bell \u001b[31mred\u001b[0m", "​‌‍﻿",
+        "𝔘𝔫𝔦𝔠𝔬𝔡𝔢 𝕞𝕒𝕥𝕙", "𓀀𓀁 hieroglyphs", "𠀀𠀁𪚥 ext-B", "\U0010fffd private",
+        "हिन्दी पाठ", "ภาษาไทย", "ქართული", "ᎠᏍᎦᏯ", "ꦗꦮ",
+        "task: search result | query: How often does the boat go?",
+        "title: none | text: The ferry runs every two hours.",
+        "  two leading", "trailing two  ", "\t\ttabs\t", "a\n\n\n\nb",
+        "    def f(x):\n        return x", "1234567890123456789",
+    ]
 
 
 def special_corpus(specials):
@@ -96,7 +119,7 @@ def special_corpus(specials):
 
 
 FUZZ_ALPHABET = (
-    "abcXY '\t\n\r" + "  " + "0159" + ".,!-?<|>_" + "汉語" + "🙂👍🏽" + "éß½→" + " 　"
+    "abcXY '\t\n\r" + "  " + "0159" + ".,!-?<|>_" + "▁" +"汉語" + "🙂👍🏽" + "éß½→" + " 　"
 )
 
 

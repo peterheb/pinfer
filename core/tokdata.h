@@ -20,6 +20,8 @@
 /* per-token flags */
 #define PN_TF_ADDED   1u   /* literal added/special token, matched before BPE */
 #define PN_TF_SPECIAL 2u   /* "special": scaffolding, not content */
+#define PN_TF_BYTE    4u   /* a byte-fallback token (<0xHH>): its one pool byte is
+                            * the byte it stands for, and BPE never merges it */
 
 typedef struct {
     uint32_t magic;
@@ -46,6 +48,7 @@ enum {
     PN_PRETOK_GRANITE42 = 5,/* the GPT-2 alternation alone, no digit Split      (Granite 4.2) */
     PN_PRETOK_K2     = 6,   /* LFM2's digits and symbols, marks and joiners in the word, NFC (K2-Horizon) */
     PN_PRETOK_QWEN2  = 7,   /* the llama-3 alternation with single digits and no marks, NFC (Qwen2/Qwen3) */
+    PN_PRETOK_GEMMA  = 8,   /* no pre-tokenizer: character-level BPE with byte fallback (Gemma 4) */
     PN_PRETOK_COUNT
 };
 

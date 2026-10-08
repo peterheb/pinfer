@@ -7,12 +7,80 @@
     "source.kind": "official GGUF = the vendor's own quantized file; third-party GGUF = someone else's repack; bf16 checkpoint = safetensors, quantized by our converter.",
     "build.weight_type": "The .pnf header's type. q4_1 files may still hold q8_0 tensors; bytes_by_type is the honest breakdown.",
     "build.imatrix": "For a K-quant build from bf16, the importance-matrix file (pinfer-tools imatrix) the encoder used; null = scale search only, or not a K build.",
-    "pi5": "pi5c, 4 GB Pi 5, NVMe, metal case, gcc 12.2, performance governor. `measured` names the batch: 2026-10-02 is README's table, one pass on tree eeee68c (page cache dropped, the file read once, one discarded run then five `pinfer bench --no-warm --draft 0`, medians), at `context` (8192 is the engine's default); 2026-10-05 is README's eight rows marked ↻, tree df19a34, the page cache dropped and the file read before every run, two windows alternating with 7701bd7 as a control, medians of ten (that control read decode 0.3-3.6% under its 2026-10-02 rows, so those decode figures can read that much low against the 2026-10-02 batch). `decode_tok_s` is bench's `decode` line (token 42 after arbitrary ids, every logit exact: comparable with every older number); `decode_two_stage_tok_s` is its `decode (prose)` line, a greedy prose continuation through the two-stage head (core/head.c), which is what a generation gets; a head under 1024 wide has no sketch and carries the exact number. \"on pi5-8gb\" means the row was taken on the 8 GB board in the same pass. The embedding and reranker rows are 2026-09-19 and were not re-run. null = does not fit 4 GB.",
+    "pi5": "pi5c, 4 GB Pi 5, NVMe, metal case, gcc 12.2, performance governor. `measured` names the batch: 2026-10-02 is README's table, one pass on tree eeee68c (page cache dropped, the file read once, one discarded run then five `pinfer bench --no-warm --draft 0`, medians), at `context` (8192 is the engine's default); 2026-10-05 is README's eight rows marked ↻, tree df19a34, the page cache dropped and the file read before every run, two windows alternating with 7701bd7 as a control, medians of ten (that control read decode 0.3-3.6% under its 2026-10-02 rows, so those decode figures can read that much low against the 2026-10-02 batch). `decode_tok_s` is bench's `decode` line (token 42 after arbitrary ids, every logit exact: comparable with every older number); `decode_two_stage_tok_s` is its `decode (prose)` line, a greedy prose continuation through the two-stage head (core/head.c), which is what a generation gets; a head under 1024 wide has no sketch and carries the exact number. \"on pi5-8gb\" means the row was taken on the 8 GB board in the same pass. The Qwen3 embedding and reranker rows are 2026-09-19 and were not re-run; EmbeddingGemma 2's is 2026-10-08, protocol in its notes. null = does not fit 4 GB.",
     "pi5_8gb": "the 8 GB Pi 5 at 192.168.86.91, metal case, EEPROM 2025-05-08, gcc 12.2, performance governor, -c 2048, same protocol, fields and pass as `pi5`; peak_rss_kb includes the two-stage head's sketch. Present only on the files that do not fit 4 GB.",
     "quality.reference_max_logit_diff": "Max absolute logit difference, engine vs the float64 numpy reference on the same .pnf. null = not run for this model.",
-    "quality.ppl_vs_f32_pct": "Perplexity cost of this quantization against an f32 build of the same weights. null = never measured for this model."
+    "quality.ppl_vs_f32_pct": "Perplexity cost of this quantization against an f32 build of the same weights. null = never measured for this model.",
+    "quality.retrieval_top1_same_as_fp32_pct": "An embedder: the share of tests/stsbcheck.py --retrieval queries whose top document is the fp32 checkpoint's."
   },
   "models": [
+    {
+      "id": "embeddinggemma-2",
+      "name": "EmbeddingGemma 2",
+      "family": "EmbeddingGemma",
+      "vendor": "Google DeepMind",
+      "parameters": "271M (text)",
+      "arch": "gemma4",
+      "release_date": "2026-09-14",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "google/embeddinggemma-2",
+        "vendor_repo": "google/embeddinggemma-2",
+        "file": "model.safetensors",
+        "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b",
+        "sha256": "197a32965d4b1105faf060417baa899e193fb73cd401f42ec9295234d5553d79",
+        "url": "https://huggingface.co/google/embeddinggemma-2/blob/914f7f89142e33e77833254d9c9b90c3cef7303b/model.safetensors",
+        "card": "https://huggingface.co/google/embeddinggemma-2",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "Google DeepMind"
+      },
+      "build": {
+        "file": "embeddinggemma-2.pnf",
+        "weight_type": "q8_0",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q8_0 --embed q6_k",
+        "size_bytes": 266432256,
+        "size_mb": 266.4,
+        "bytes_by_type": {
+          "f32": 1908832,
+          "q6_k": 110100480,
+          "q8_0": 144834560
+        },
+        "imatrix": null,
+        "payload_sha256": "7d4aa2d1247663383f25e24c5a408f55741c0d2979c43e18ed30b52971fe1fe8",
+        "converter": "pinfer-tools 0.2.0 9c66f2b",
+        "converted": "2026-10-08",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 24,
+        "hidden": 512,
+        "vocab": 262144,
+        "max_seq_len": 8192,
+        "kv_kb_per_token": 8.0
+      },
+      "pi5": {
+        "read_mb_per_token": null,
+        "prefill_tok_s": null,
+        "decode_tok_s": null,
+        "embed_tok_s": 688.0,
+        "context": 8192,
+        "measured": "2026-10-08"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null,
+        "embed_min_cosine_vs_fp32": 0.99963,
+        "retrieval_top1_same_as_fp32_pct": 100.0
+      },
+      "notes": "An embedding model, not a chat model: EmbeddingGemma 2's text tower (Gemma 4 block, bidirectional, 5 sliding layers of radius 512 to 1 full), mean pooling, a 512->768 projection, unit norm, Matryoshka 768/512/256/128. Vision and audio towers not converted. Prompts on both sides, in the file's metadata and on /v1/models: embed.query_prompt 'task: search result | query: ', embed.document_prompt 'title: none | text: '; the client prepends them. q8_0 body with the 262144-row embedding at q6_k because that is the smallest build indistinguishable from fp32 on tests/stsbcheck.py --retrieval (309 STS-B queries, query/document prompts): top-1 document the same as the fp32 checkpoint for 100% of queries, 0.001% of clear orderings flipped, min cosine 0.99899, against 99.35% / 0.064% for a q4_k table and 99.03% / 0.049% for a q6_k body; STS-B pair cosines flip 0.00% for every build down to q4_k and could not separate them. 33 MB smaller than plain q8_0 at the same speed. pi5.embed_tok_s is examples/rag.py's 20 passages with the document prompt (517 tokens) through `pinfer embed` on pi5c, tree 60b72a2, page cache dropped, median of seven: 751.7 ms; bare (401 tokens) 620.0 ms, against Qwen3-Embedding's 383 tokens in 1558.8 ms on the same board and tree. Pi 4B (pi4b, gcc 12.2): 3698.3 ms, 140 tok/s. Peak RSS 226 MB. embed_min_cosine_vs_fp32 is tests/embedcheck.py against sentence-transformers 6.1 fp32."
+    },
     {
       "id": "granite-4.0-1b",
       "name": "granite-4.0-1b",

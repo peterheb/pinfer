@@ -396,6 +396,15 @@ void pn_k_geglu(float *a, const float *b, uint32_t n) {
         a[i] = 0.5f * a[i] * (1.0f + erff(a[i] * 0.70710678118654752f)) * b[i];
 }
 
+/* The scalar tanh GeGLU, the definition: the platform's tanhf, in the order
+ * backend/kernels.h gives. */
+void pn_k_geglu_tanh(float *a, const float *b, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        float x = a[i];
+        a[i] = 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x))) * b[i];
+    }
+}
+
 void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
                     const float *w, float *state, uint32_t C, uint32_t K,
                     uint32_t c0, uint32_t c1) {

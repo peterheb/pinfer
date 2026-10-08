@@ -19,7 +19,7 @@
 
 CC ?= gcc
 
-ARCH ?= llama spark lfm2 qwen35
+ARCH ?= llama spark lfm2 qwen35 gemma4
 
 # Backend detection: aarch64 with the dot-product extension gets neon-dp,
 # aarch64 without gets neon, x86-64 whose native target has AVX2 and FMA gets
@@ -318,6 +318,15 @@ CHECK_MODELS := \
   qwen3.5-9b-mimo26.pnf:MiMo-V2.6-Distill-Qwen-9B:--think \
   k2-horizon-0.9b.pnf:K2-Horizon-0.9B:
 
+# Files with no chat turn to template or stop: the embedders and the
+# reranker. Their tokenizers are still checked, because two of the flavours
+# arrived with them (Qwen2/Qwen3 with Qwen3-Embedding, Gemma's SentencePiece
+# BPE with EmbeddingGemma 2) and no chat file here carries either.
+# <model file>:<checkpoint directory name>
+TOK_MODELS := \
+  qwen3-embedding-0.6b.pnf:Qwen3-Embedding-0.6B \
+  embeddinggemma-2.pnf:embeddinggemma-2
+
 check-python: pinfer
 	@set -e; py="$(PYTHON)"; \
 	if [ -z "$$py" ] || [ ! -x "$$py" ]; then \
@@ -342,6 +351,15 @@ check-python: pinfer
 	    "$$py" tools/pinfer-tools template-check "$$m" "$$hf" $$flags; fi; \
 	  echo "== smoke $$m"; \
 	  "$$py" tests/smoke.py "$$m"; \
+	done; \
+	for c in $(TOK_MODELS); do \
+	  m="$(MODELS)/$${c%%:*}"; name="$${c#*:}"; \
+	  [ -f "$$m" ] || continue; \
+	  hf=""; for d in $(HFDIRS); do [ -d "$$d/$$name" ] && hf="$$d/$$name" && break; done; \
+	  if [ -z "$$hf" ]; then echo "check: no checkpoint named $$name - skipping $$m"; continue; fi; \
+	  ran=1; \
+	  echo "== tokcheck $$m"; \
+	  "$$py" tests/tokcheck.py "$$m" "$$hf/tokenizer.json"; \
 	done; \
 	[ $$ran = 1 ] || echo "check: no model in $(MODELS) has a checkpoint to compare against - skipping"
 

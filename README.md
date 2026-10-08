@@ -15,13 +15,13 @@ Pi 3 from 2016 a 230M model answers at 16.4 tok/s in 201 MB of RAM.
 
 ## What this is
 
-Four model families, four CPU backends, one file format. The engine knows
+Five model families, four CPU backends, one file format. The engine knows
 nothing about HuggingFace, GGUF, Jinja or Python: conversion happens offline
 and produces a `.pnf`, which the engine mmaps and uses in place.
 
 | | |
 |---|---|
-| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B) |
+| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (EmbeddingGemma 2's text encoder) |
 | backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `avx2` (x86-64 with AVX2 + FMA), `ref` (scalar C, any POSIX host) |
 | weight types | `q4_0`, `q4_1`, `q4_k`, `q6_k`, `q8_0`, `f32` |
 
@@ -72,6 +72,7 @@ there against ~85 on the CPU, and came out bit-identical.
 ./pinfer ppl    models/minicpm5-1b.pnf text.txt  # perplexity
 ./pinfer info   models/minicpm5-1b.pnf           # header, params, tensors
 ./pinfer embed  models/qwen3-embedding-0.6b.pnf "a sentence"   # one unit vector
+./pinfer embed  models/embeddinggemma-2.pnf "title: none | text: a passage"  # its prompts: pinfer info
 ./pinfer rerank models/qwen3-reranker-0.6b.pnf --query "q" "doc" "doc"  # P(relevant) each
 ```
 
@@ -676,10 +677,14 @@ sentence-transformers modules beside the checkpoint and writes the rule as
 `embed.*` params, and the server and `pinfer embed` follow it. `dimensions`
 truncates and renormalises (Matryoshka, 32–1024 for this model),
 `encoding_format: "base64"` is the float32 bytes, and a batch is embedded in
-order on the one context, after which the chat cache is dropped. The query
-side of an asymmetric model is the client's: the model's own instruction
-prefix is in the file's metadata (`pinfer info`, `embed.query_prompt`) and
-`examples/rag.py` prepends it. Against the checkpoint run in fp32 by
+order on the one context, after which the chat cache is dropped. Which side
+of an asymmetric model a text is on is the client's to say, because the
+request has no field for it: the model's own prompts are in the file's
+metadata (`pinfer info`, `embed.query_prompt` and `embed.document_prompt`,
+the second empty for Qwen3-Embedding, whose passages go bare), `/v1/models`
+hands them out under `pinfer.embed`, and `examples/rag.py` reads them there
+and prepends them; the engine adds nothing to a text. Against the
+checkpoint run in fp32 by
 `transformers`, the q8_0 file's vectors sit at cosine 0.9985–0.9994 — of
 which the weights alone are 0.9992 and the int8 activations the rest; with
 `PN_NO_I8=1` the engine matches a float64 pass over the same quantised
@@ -688,6 +693,35 @@ is prefill: the 20-passage corpus in `examples/rag.py`, 383 tokens, takes
 1.79 s on a Pi 5 (214 tok/s) and 0.30 s on the Ryzen. `npx llmprobe` scores
 the surface 4/4; run the server with `-n 32` for that, because its chat
 probes come first and an embedder never emits a stop token on its own.
+
+EmbeddingGemma 2 (`arch/gemma4.c`) is the first encoder here: Gemma 4's
+text block, 24 layers of 512, with every layer attending both ways, then
+mean pooling and a 512 → 768 projection. It wants a prompt on both sides,
+`task: search result | query: ` and `title: none | text: ` (the card has
+others per task, `task: sentence similarity | query: ` among them), both in
+the file. A column attends to the columns after it, so no chunk can finish
+a layer before every chunk has stored that layer's K and V: `encode()` in
+`core/forward.c` runs the input layer by layer, sweeping a layer twice when
+the input is longer than a chunk, and since nothing reads a layer's cache
+once the next one starts, every layer borrows layer 0's: 8.6 MB of K/V at
+4096 positions instead of 207. Five layers in six see 512 positions either
+side and the sixth sees all of them, which matters past about a thousand
+tokens: on a 3,483-token input the window decides the vector (the
+reference run with the window opened lands at cosine 0.950 from its own
+answer). The tokenizer is a 262,144-entry SentencePiece vocabulary run as
+BPE over characters with byte fallback, the one flavour here that is not
+byte-level.
+Against sentence-transformers 6.1 run in fp32, an f32 file's vectors are
+cosine 1.0000000 on `tests/embedcheck.py`'s texts and on that long input;
+the shipped file's are 0.99963 at worst, and 0.99964 / 0.99967 / 0.99976
+truncated to 512 / 256 / 128, the Matryoshka sizes it was trained at.
+Throughput, `examples/rag.py`'s 20 passages with the document prompt (517
+tokens) through `pinfer embed`, page cache dropped, median of seven: **0.75 s
+on a Pi 5 (688 tok/s)** and 3.70 s on a Pi 4B (140 tok/s); bare, 401
+tokens, 0.62 s on the Pi 5, where Qwen3-Embedding's 383 take 1.56 s on the
+same board and tree (2026-10-08, `pi5c`, `60b72a2`). Peak RSS 226 MB. A
+quarter of that Pi 5 time was the tanh GELU until it became a kernel
+(`pn_k_geglu_tanh`, `backend/neon-dp/CLIMB.md`, 2026-10-08).
 
 **Reranking.** `/v1/rerank` (the Jina/Cohere shape: `query`, `documents`,
 `top_n`, `return_documents`) answers on a file that carries `rerank.yes`.
@@ -1288,6 +1322,40 @@ on the Pi than q8_0 and q4_1's fused kernel is 10% faster. q8_0 ships; q6_k
 is the one to take if 144 MB matters on a 4 GB board running a chat model
 beside it; below that the file is trading ranking quality for RAM alone.
 
+**EmbeddingGemma 2** is the other shape of the same question. Its body is
+small (270M parameters, 512 wide) and its token embedding is not: 262,144
+rows, 143 MB of the 299 MB q8_0 file, of which a passage reads one row per
+token. So the embedding table gets its own type (`--embed`), and the
+measurement had to get finer, because STS-B's pair cosines cannot tell
+these builds apart: with the model's STS prompt on both sides, every build
+from q8_0 down to q4_k flips 0.00% of the clear orderings (bare, q4_k
+0.05%). The finer instrument is `tests/stsbcheck.py --retrieval`: STS-B's
+309 pairs scored 4 or more become queries (with the query prompt) against
+all 1,337 second sentences (with the document prompt), and against the
+fp32 checkpoint each file reports the share of queries whose top document
+is fp32's, the lowest cosine of any vector to its fp32 twin, and the clear
+(query, doc, doc) orderings, gap over 0.005, that flip:
+
+| build | file | STS-B Spearman (fp32 0.8750) | top-1 = fp32 | min cos | flipped | Pi 5, 517 tokens |
+|---|---|---|---|---|---|---|
+| q8_0 | 298.9 MB | 0.8748 | 100.00% | 0.99826 | 0.000% | 977 ms |
+| **q8_0, q6_k embedding** | **266.4 MB** | 0.8748 | **100.00%** | 0.99899 | **0.001%** | 977 ms |
+| q8_0, q4_k embedding | 231.8 MB | 0.8743 | 99.35% | 0.99207 | 0.064% | 975 ms |
+| q6_k | 233.4 MB | 0.8744 | 99.03% | 0.99580 | 0.049% | 1140 ms |
+| q6_k, q4_k embedding | 198.8 MB | 0.8739 | 99.35% | 0.99268 | 0.177% | |
+| q4_k | 171.8 MB | 0.8711 | 98.71% | 0.97616 | 1.991% | |
+
+(2026-10-08, the desktop for the vectors; `pi5c` for the times, which were
+taken before the tanh-GELU kernel and give the relative cost of each type,
+not today's speed.) The q6_k table keeps every top document fp32 picks and
+flips one clear ordering in a hundred thousand, as q8_0 does, for 33 MB
+less; a 4-bit table or a q6_k body moves two or three of the 309 top
+documents. Recall happens to rise on those (0.8706 → 0.8770), which is the
+point of pairing: on 309 queries a two-query change is not a better model,
+it is a different one. The table's type buys no speed, since a passage
+reads a few hundred of its rows, and a q6_k body costs 17% because prefill
+is compute bound. **The file is q8_0 with a q6_k embedding**, 266.4 MB.
+
 ### A quantiser of our own, and what it changes
 
 The section above ended by saying rule 3 wanted replacing, and the case for a
@@ -1769,7 +1837,7 @@ core/pinfer.h       the model, the context, and the op set an arch is written in
 core/forward.c      the chunk loop, the KV cache, the ops. This is the engine.
 core/model.c        mmap, bind by canonical name, prefault, param lookup
 core/pool.c         the thread pool: spin, then park; one atomic as the barrier
-core/tokenizer.c    byte-level BPE and the hand-coded pre-tokenizer flavours
+core/tokenizer.c    BPE, byte-level or over characters, and the pre-tokenizer flavours
 core/chat.c         the chat templates, thirty lines of C each, no Jinja
 core/sampler.c      top-k / top-p / min-p / temperature / penalties, log-probs
 core/generate.c     one generation step, shared by the chat loop and the server
@@ -1780,6 +1848,7 @@ arch/llama.c        RMSNorm, GQA, RoPE, SwiGLU
 arch/spark.c        3:1 sliding/full attention, per-type RoPE, head gate, GeGLU
 arch/lfm2.c         6 attention layers and 10 gated short-conv layers
 arch/qwen35.c       Gated DeltaNet recurrence 3 layers in 4, gated attention
+arch/gemma4.c       an encoder: sandwich norms, per-layer embedding, tanh GeGLU
 backend/kernels.h   the seam: every function that touches a weight byte
 backend/ref/        scalar C, the definition of correct
 backend/neon-dp/    ARMv8.2: SDOT, fp16, the by-element panel
@@ -1852,7 +1921,13 @@ checkpoint's own `tokenizers` on a corpus that lives on the seams — contractio
 suffixes, digit runs, CJK, emoji, whitespace runs, added tokens spelled out
 inside text — plus fuzz. **0 mismatches over ~20k strings per flavour**, four
 flavours; the Qwen2/Qwen3 flavour that Qwen3-Embedding brought, 842 strings
-and the same fuzz, 0.
+and the same fuzz, 0. Gemma's, the SentencePiece vocabulary run as BPE over
+characters, 2,474 strings with 2,000 of fuzz, 0 (2026-10-08): its seams are
+in the corpus for every flavour now, and they are how a typed U+2581 was
+found tokenizing as bytes instead of as the space the reference turns
+every space into (548 misses before). `make check` runs tokcheck on the
+embedder files as well as the chat ones, since two flavours arrived with
+them.
 
 **The embeddings.** `tests/stsbcheck.py` is the paired STS-B comparison in
 [the quantization decision](#an-embedding-model-is-quantized-differently-because-its-output-is-the-vector).
@@ -1861,7 +1936,11 @@ and the same fuzz, 0.
 against `pinfer embed`, then the pairwise cosine matrix and each text's
 nearest neighbour, counting a neighbour only where the reference prefers it
 by a clear margin. Qwen3-Embedding-0.6B at q8_0: min cosine 0.9985, every
-clear neighbour the same. `tests/rerankcheck.py` does the same for the
+clear neighbour the same; EmbeddingGemma 2 as shipped, 0.99963, the same.
+`tests/stsbcheck.py --retrieval` is the asymmetric version, queries against
+documents each with its prompt, which is what separated EmbeddingGemma 2's
+builds where the STS-B pairs could not. `tests/rerankcheck.py` does the
+same for the
 reranker's P(yes) per pair and the order: max |diff| 0.0006, every clear
 pair in order.
 
@@ -1948,10 +2027,17 @@ Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
 - Two quantized weight types, `q4_1` and `q8_0`, for the reasons
   [above](#could-narrower-weights-be-faster); `bf16` is reserved and not
   implemented.
-- Byte-level BPE only. A SentencePiece/Unigram tokenizer is a second tokenizer
-  kind behind the same API and does not exist yet, which keeps Gemma and
-  Llama 2 out.
-- No vision, no audio, no tool calling, no JSON *schema* (JSON mode is
+- BPE only: byte-level, or over characters with byte fallback for a
+  SentencePiece vocabulary shipped as BPE (Gemma 4's, checked with
+  tokcheck). A Unigram model does not exist here; Llama 2's normalizer
+  prepends a U+2581 that this flavour does not, and older Gemmas'
+  tokenizers have not been checked.
+- Gemma 4 is its encoder only (EmbeddingGemma 2's text tower). The chat
+  models (E2B, E4B) need a per-layer token table, KV shared across layers
+  and a logit softcap that `arch/gemma4.c` does not have; EmbeddingGemma 2's
+  image and audio towers are not converted.
+- No vision, no audio (EmbeddingGemma 2 is text only here), no tool
+  calling, no JSON *schema* (JSON mode is
   permissive), no draft model (prompt lookup is the speculation here).
 - Conversion needs Python and a machine with the checkpoint on it. That is the
   price of not carrying a GGUF reader and a quantizer in C, and it is why the

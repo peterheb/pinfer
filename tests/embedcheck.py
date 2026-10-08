@@ -37,7 +37,33 @@ TEXTS = [
 ]
 
 
+def mean_pooled(hf_dir):
+    """Whether the checkpoint's sentence-transformers Pooling module takes the
+    mean (EmbeddingGemma 2), in either the old or the 6.x config spelling."""
+    p = os.path.join(hf_dir, "1_Pooling", "config.json")
+    if not os.path.exists(p):
+        return False
+    pc = json.load(open(p))
+    return pc.get("pooling_mode") == "mean" or bool(pc.get("pooling_mode_mean_tokens"))
+
+
+def reference_st(hf_dir, texts, dims):
+    """A mean-pooled encoder is checked against sentence-transformers itself,
+    which is the model card's recipe, with the vision and audio towers left
+    unloaded: pinfer converts the text tower only."""
+    import torch
+    from sentence_transformers import SentenceTransformer
+    model = SentenceTransformer(hf_dir, device="cpu", model_kwargs={"dtype": torch.float32},
+                                config_kwargs={"vision_config": None, "audio_config": None})
+    emb = model.encode(texts, batch_size=1, convert_to_numpy=True,
+                       truncate_dim=dims or None, normalize_embeddings=True)
+    ids = [model.tokenizer(t)["input_ids"] for t in texts]
+    return emb.astype("float64"), sum(len(i) for i in ids), ids[0]
+
+
 def reference(hf_dir, texts, dims):
+    if mean_pooled(hf_dir):
+        return reference_st(hf_dir, texts, dims)
     import torch
     import torch.nn.functional as F
     from transformers import AutoModel, AutoTokenizer

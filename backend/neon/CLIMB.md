@@ -4905,3 +4905,18 @@ The A72-sized tiles hold on the A53, and its decode gains more than the
 +2-5% `e40d88e` reports for the A72 (Pi 4B). That an in-order core cannot
 hide the old per-position accumulate's re-loads and re-stores is the
 likely reason; not measured. No other tile size was tried on the A53.
+
+---
+
+# 2026-10-08 — tanh-GELU for EmbeddingGemma 2
+
+pi4b (Pi 4B, A72, gcc 12.2, `performance`; Ollama installed and stopped),
+tree `gemma4` 9c66f2b. Same file, workload and protocol as the neon-dp log
+of this date (20 passages, 517 tokens, cache dropped, one discarded run,
+median of five). Hypothesis t1 is neon-dp's: `pn_k_geglu_tanh` as
+x*sigmoid(2u) on silu4 and pn_k_exp4, which this file already carries line
+for line.
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| t1 | `pn_k_geglu_tanh` on silu4's sigmoid (see the neon-dp log, 2026-10-08) in place of core's scalar `tanhf` loop | Priced first, identity GELU: 4208.1 -> 3643.3 ms, **the tanh-GELU is 13% here** (less than the Pi 5's 25%, because the A72's matmul is the slower part). t1: **4194.0 / 4198.3 -> 3687.1 / 3675.7 ms** (two windows), **123 -> 140.5 tok/s, -12.3%**, 91% of the ceiling. kcheck 0 failures, geglu_tanh 5.2e-9 of x*b/2; vectors identical to pi5c's (neon-dp) bit for bit on the 20 passages. | **kept** |

@@ -252,6 +252,13 @@ void pn_model_load(pn_model *m, const char *path) {
      * and it is also the width c->logits is allocated at. */
     if (m->lm_head.rows > m->vocab) m->lm_head.rows = m->vocab;
 
+    m->bidir = pn_param_u32_or(m, "bidirectional", 0);
+    m->embed_dim = m->hidden;
+    if (pn_has_tensor(m, "embed_proj")) {
+        m->embed_proj = pn_bind(m, "embed_proj");
+        m->embed_dim = m->embed_proj.rows;
+    }
+
     /* Advise the kernel we will stream the weights; the page cache holds the
      * whole model after the first pass. */
     madvise(m->map, m->map_size, MADV_WILLNEED);

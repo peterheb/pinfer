@@ -1429,6 +1429,36 @@ void pn_k_geglu(float *a, const float *b, uint32_t n) {
     }
 }
 
+/* gelu_tanh(x) * b, eight lanes: neon-dp's geglu_tanh4 (its comment has the
+ * derivation). x*sigmoid(z), z = 2u = x*(2k + 2k*0.044715*x^2), on
+ * pn_silu8's reflected sigmoid, x clamped at -11 so the negative tail reads
+ * zero. The max is written (-11, x) so that a NaN comes through. */
+static inline __m256 pn_geglu_tanh8(__m256 x, __m256 b) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    x = _mm256_max_ps(_mm256_set1_ps(-11.0f), x);
+    __m256 z   = _mm256_mul_ps(x, _mm256_fmadd_ps(_mm256_mul_ps(x, x),
+                                                  _mm256_set1_ps(0.0713548162726009f),
+                                                  _mm256_set1_ps(1.5957691216057308f)));
+    __m256 e   = pn_exp8(_mm256_or_ps(z, _mm256_set1_ps(-0.0f)));    /* -|z| */
+    __m256 num = _mm256_blendv_ps(one, e, _mm256_cmp_ps(z, _mm256_setzero_ps(), _CMP_LT_OQ));
+    return _mm256_mul_ps(_mm256_div_ps(_mm256_mul_ps(x, num), _mm256_add_ps(one, e)), b);
+}
+
+/* a = gelu_tanh(a) * b, the tail through a zero-padded vector as above.
+ * EmbeddingGemma 2 on the 9950X, `pinfer embed` over 517 tokens: see
+ * backend/avx2/CLIMB.md, 2026-10-08. */
+void pn_k_geglu_tanh(float *a, const float *b, uint32_t n) {
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(a + i, pn_geglu_tanh8(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+    if (i < n) {
+        float t[8] = { 0 }, u[8] = { 0 };
+        for (uint32_t j = 0; i + j < n; j++) { t[j] = a[i + j]; u[j] = b[i + j]; }
+        _mm256_storeu_ps(t, pn_geglu_tanh8(_mm256_loadu_ps(t), _mm256_loadu_ps(u)));
+        for (uint32_t j = 0; i + j < n; j++) a[i + j] = t[j];
+    }
+}
+
 /* Eight channels at a time; see backend/neon-dp/kernels.c for the shape. The
  * taps are stored per channel, so tap j of eight consecutive channels is a
  * gather - done once per group and amortised over the chunk - after which the
