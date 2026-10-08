@@ -1863,15 +1863,17 @@ Start with `forward_chunk` and `pn_forward` at the bottom of `core/forward.c` �
 that is the model, and everything above them exists to make one of their lines
 fast — then one `arch/*.c` to see what a family actually contributes.
 
-`wc -l` on this tree: `core/*.c` 7,291 and `core/*.h` 2,267 (1,310 of those
-are generated Unicode and tokenizer tables), `arch/*.c` 592 across four
-families, and the backends 261 (`ref`), 1,147 (`neon-dp`), 848 (`neon`), 882
-(`avx2`) — one of which is linked. The engine a Pi 5 runs is about 9,000
-lines. SPEC.md asked for a core under 4k and it was, at M5; what took it past
-is the server's connections and cache (1,076), the drafter and the verify
-step (682) and JSON mode (526), each a feature and not an abstraction, and
-each with its measurement in its header. Outside the engine,
-`tools/pinfer_tools/*.py` is 7,022 lines and `tests/` 2,012.
+`wc -l` on this tree: `core/*.c` 10,088 and `core/*.h` 2,587 (1,310 of those
+are generated Unicode and tokenizer tables), `arch/*.c` 819 across five
+families, and the backends 525 (`ref`), 3,184 (`neon-dp`), 2,116 (`neon`),
+1,780 (`avx2`) — one of which is linked. The engine a Pi 5 runs is about
+16,700 lines. SPEC.md asked for a core under 4k and it was, at M5; what took
+it past is the server's connections and cache (`serve.c`, 1,679), the
+drafter and the verify step (most of `generate.c`, 818), JSON mode (526), the
+two-stage output head (390) and adapters (332), each a feature and not an
+abstraction, and each with its measurement in its header. The backends grew
+the same way, one measured kernel at a time (their `CLIMB.md` logs). Outside
+the engine, `tools/pinfer_tools/*.py` is 9,650 lines and `tests/` 8,015.
 
 ## Checking it, rather than believing it
 
@@ -2024,9 +2026,10 @@ Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
 - One generation at a time. `serve` takes 16 connections and queues them; it
   is a personal API, not a serving stack: no batching, no paged attention, no
   continuous batching.
-- Two quantized weight types, `q4_1` and `q8_0`, for the reasons
-  [above](#could-narrower-weights-be-faster); `bf16` is reserved and not
-  implemented.
+- Five quantized weight types: `q4_0`, `q4_1`, `q4_k`, `q6_k` and `q8_0`,
+  each file at the one its own measurement picked (`models.json` gives the
+  reason per file; no shipped file uses `q4_1` any more). `bf16` is reserved
+  and not implemented.
 - BPE only: byte-level, or over characters with byte fallback for a
   SentencePiece vocabulary shipped as BPE (Gemma 4's, checked with
   tokcheck). A Unigram model does not exist here; Llama 2's normalizer
