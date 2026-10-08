@@ -1351,7 +1351,7 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
 
 
 def convert_gemma4_hf(path, out_path, opt, cfg, src):
-    """EmbeddingGemma 2's text tower (SPIKE: the encoder only; Gemma 4 chat
+    """EmbeddingGemma 2's text tower (the encoder only; Gemma 4 chat
     checkpoints are refused).
 
     Folded here so arch/gemma4.c never sees them:

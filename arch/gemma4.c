@@ -1,7 +1,7 @@
 /* The Gemma 4 block, as EmbeddingGemma 2's text tower has it.
  *
- * SPIKE: this is the encoder (bidirectional, every layer) and nothing of the
- * chat models yet. What Gemma 4 E2B/E4B add on top - a per-layer token
+ * This is the encoder (bidirectional, every layer) and nothing of the
+ * chat models. What Gemma 4 E2B/E4B add on top - a per-layer token
  * embedding table beside the projection below, KV shared across the last
  * layers, a double-wide MLP on those, a proportional rope on the full layers
  * and a final logit softcap - is not here.
