@@ -361,6 +361,12 @@ static int two_stage(pn_ctx *c, const float *x, float *out) {
      * here: every bin under the cutoff, at its centre, times the stride. */
     float T = c->shortlist_temp;
     if (T > 0) {
+        /* A softcap squeezes every gap, so the weight is taken where the
+         * sampler takes it, on capped logits. The gap guard above stays in
+         * raw units: it bounds the sketch's error, which is raw, and the cap
+         * is monotone, so it moves no row across the cutoff. */
+        float cap = c->m->softcap;
+        if (cap > 0) best = cap * tanhf(best / cap);
         /* against the best token as the sampler will weigh it: after its
          * penalties, if it has been generated before (the repetition penalty
          * moves a logit toward zero, the presence penalty down) */
@@ -368,7 +374,9 @@ static int two_stage(pn_ctx *c, const float *x, float *out) {
         best = (best > 0 ? best / rep : best * rep) - c->shortlist_presence;
         float tail = 0;
         for (int k = b - 1; k >= 0; k--) {
-            float d = (lo + ((float)k + 0.5f) / inv - best) / T;
+            float e = lo + ((float)k + 0.5f) / inv;
+            if (cap > 0) e = cap * tanhf(e / cap);
+            float d = (e - best) / T;
             if (d < -40.0f) break;          /* e^-40 of a bin: nothing below counts */
             tail += (float)hist[k] * expf(d);
         }
@@ -385,6 +393,29 @@ int pn_head_two_stage(pn_ctx *c) {
 }
 
 void pn_head(pn_ctx *c, const float *x, float *out) {
-    if (pn_head_two_stage(c) && two_stage(c, x, out)) return;
-    pn_matmul(c, out, x, &c->m->lm_head, 1);
+    if (!(pn_head_two_stage(c) && two_stage(c, x, out)))
+        pn_matmul(c, out, x, &c->m->lm_head, 1);
+    pn_softcap(c, out, 1);
+}
+
+/* -------------------------------------------------------------- softcap -- */
+
+/* Gemma's final logit softcap, cap * tanh(x / cap): it leaves a logit near
+ * zero alone and bends the large ones under +-cap. It is applied after the
+ * head because that is where the model was trained with it, and every logit
+ * leaves through here or chunk_logits (core/forward.c). */
+typedef struct { float *x; float cap; } cap_job;
+
+static void cap_range(void *ud, uint32_t i0, uint32_t i1) {
+    cap_job *j = ud;
+    for (uint32_t i = i0; i < i1; i++) j->x[i] = j->cap * tanhf(j->x[i] / j->cap);
+}
+
+void pn_softcap(pn_ctx *c, float *logits, uint32_t rows) {
+    float cap = c->m->softcap;
+    if (cap <= 0) return;
+    pn_act_drop(c);
+    cap_job j = { logits, cap };
+    uint32_t n = rows * c->m->vocab;
+    pn_parallel_for(n, n * 20, cap_range, &j);
 }

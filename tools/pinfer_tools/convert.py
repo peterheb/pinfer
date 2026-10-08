@@ -1463,6 +1463,202 @@ def convert_gemma4_hf(path, out_path, opt, cfg, src):
     b.write(out_path, tok_blob)
 
 
+def _rows_producer(src, name, index, cols, dst_type, scale=1.0, qw=None):
+    """Rows `index` of `name`, in that order: a permutation of a small matrix,
+    read whole and reindexed."""
+    def produce():
+        a = src.rows(name, 0, src.shape(name)[0])[np.asarray(index)]
+        return kquant.quantize_rows(a if scale == 1.0 else a * scale, dst_type, qw).tobytes()
+    return produce
+
+
+def proportional_lanes(head_dim, rot_dim):
+    """The lane order that turns transformers' "proportional" rope into core's
+    partial rotary. Proportional rotates pairs (i, i + head_dim/2) for
+    i < rot_dim/2 and leaves the rest; core rotates pairs (i, i + rot_dim/2) of
+    the first rot_dim lanes. So lanes head_dim/2 .. head_dim/2 + rot_dim/2
+    move down to rot_dim/2 .. rot_dim, and the unrotated lanes follow in
+    order. new lane j = old lane perm[j]; q and k both take it, so every
+    attention logit is the same sum in another order."""
+    half, rh = head_dim // 2, rot_dim // 2
+    return (list(range(rh)) + list(range(half, half + rh))
+            + list(range(rh, half)) + list(range(half + rh, head_dim)))
+
+
+def convert_gemma4_chat_hf(path, out_path, opt, cfg, src):
+    """Gemma 4 E2B (and E4B, which is the same block wider): the decoder.
+
+    Beside EmbeddingGemma 2's block (convert_gemma4_hf) this has
+      * a per-layer token table, embed_tokens_per_layer [vocab][layers*256],
+        written last as `ple_table` with its sqrt(256) and the 1/sqrt(2) that
+        averages it with the projection folded in (that 1/sqrt(2) also goes
+        on ple_norm, the other half of the average). --ple picks its type;
+      * KV sharing: the last num_kv_shared_layers layers carry k_proj/v_proj
+        in the checkpoint but transformers never loads them. Each reads the
+        cache of the last earlier layer of its own kind, written here as
+        l<i>.kv_from, and its k/v tensors are not written;
+      * proportional rope on the full layers, as core's partial rotary after
+        a lane permutation of q and k (proportional_lanes) and theta raised
+        to rot_dim/head_dim: 1/theta^(2i/head_dim) = 1/(theta^(rot/head))^(2i/rot);
+      * a tied head, so the sqrt(hidden) embedding scale cannot go into the
+        table and is the `embed_scale` param, and a final logit softcap
+        (`logit_softcap`).
+    The vision and audio towers in the same safetensors are not read.
+    """
+    tc = cfg["text_config"]
+    for key, ok in (("enable_moe_block", (False, None)), ("attention_k_eq_v", (False, None)),
+                    ("use_bidirectional_attention", (None, False))):
+        if tc.get(key) not in ok:
+            raise SystemExit("gemma4: %s=%r is not converted yet" % (key, tc.get(key)))
+    if tc.get("hidden_activation") != "gelu_pytorch_tanh":
+        raise SystemExit("gemma4: hidden_activation %r" % tc.get("hidden_activation"))
+    n_layers, hidden = tc["num_hidden_layers"], tc["hidden_size"]
+    n_heads, inter, vocab = tc["num_attention_heads"], tc["intermediate_size"], tc["vocab_size"]
+    ple_dim = tc["hidden_size_per_layer_input"]
+    hd_s, kv_s = tc["head_dim"], tc["num_key_value_heads"]
+    hd_f = tc.get("global_head_dim") or hd_s
+    kv_f = tc.get("num_global_key_value_heads") or kv_s
+    if tc.get("vocab_size_per_layer_input", vocab) != vocab:
+        raise SystemExit("gemma4: a per-layer vocabulary of %d against %d"
+                         % (tc["vocab_size_per_layer_input"], vocab))
+    types = tc["layer_types"]
+    full = [l for l, t in enumerate(types) if t == "full_attention"]
+    n_shared = tc.get("num_kv_shared_layers") or 0
+    first_shared = n_layers - n_shared
+    kv_from = list(range(n_layers))
+    for l in range(first_shared, n_layers):
+        kv_from[l] = max(i for i in range(first_shared) if types[i] == types[l])
+
+    rp = tc["rope_parameters"]
+    fr, sr = rp["full_attention"], rp["sliding_attention"]
+    for kind, r in (("full_attention", fr), ("sliding_attention", sr)):
+        if r.get("rope_type", "default") not in ("default", "proportional") \
+                or r.get("factor", 1.0) != 1.0:
+            raise SystemExit("gemma4: %s rope %r is not converted yet" % (kind, r))
+    if sr.get("rope_type", "default") != "default" or sr.get("partial_rotary_factor", 1.0) != 1.0:
+        raise SystemExit("gemma4: the sliding layers' rope %r is not converted yet" % sr)
+    rot_f = hd_f
+    if fr.get("rope_type") == "proportional":
+        rot_f = 2 * int(fr.get("partial_rotary_factor", 1.0) * hd_f // 2)
+    theta_f = fr["rope_theta"] ** (rot_f / hd_f)
+    perm = proportional_lanes(hd_f, rot_f) if rot_f != hd_f else None
+
+    max_seq = opt.max_seq or tc.get("max_position_embeddings", 131072)
+    name = opt.name or os.path.basename(os.path.normpath(path))
+    log("%s: %d layers, hidden %d, %d heads, kv %d x %d sliding / %d x %d full, ffn %d, "
+        "ple %d, %d layers share kv (from %s)"
+        % (name, n_layers, hidden, n_heads, kv_s, hd_s, kv_f, hd_f, inter, ple_dim,
+           n_shared, sorted(set(kv_from[first_shared:]))))
+    log("  full rope: %d of %d lanes, theta %.6g (= %.6g ** %d/%d)"
+        % (rot_f, hd_f, theta_f, fr["rope_theta"], rot_f, hd_f))
+
+    tok_blob, id_str, pretok = tokenizer_from_json(os.path.join(path, "tokenizer.json"), vocab)
+    b = Build("gemma4", name, opt.wtype, pnf.SRC_BF16, opt)
+    b.u32("n_layers", n_layers)
+    b.u32("hidden", hidden)
+    b.u32("vocab", vocab)
+    b.u32("max_seq_len", max_seq)
+    b.f32("rms_eps", tc.get("rms_norm_eps", 1e-6))
+    b.u32("tie_embeddings", 1)
+    b.f32("embed_scale", np.float32(hidden ** 0.5))
+    if tc.get("final_logit_softcapping"):
+        b.f32("logit_softcap", tc["final_logit_softcapping"])
+    b.u32("tok.pretok", pretok)
+    b.u32("tok.chat", tokblob.CHAT_GEMMA4)
+    stops = b.stop_tokens(tc.get("bos_token_id", 2), hf_stop_tokens(cfg, path, id_str))
+    log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
+    b.u32("n_heads", n_heads)
+    b.u32("head_dim", hd_s)
+    b.u32("n_kv_heads", kv_s)
+    b.u32("head_dim_full", hd_f)
+    b.u32("n_kv_heads_full", kv_f)
+    b.u32("ple_dim", ple_dim)
+    b.u32("sliding_window", tc["sliding_window"])
+    b.f32("rope_theta_full", theta_f)
+    b.u32("rope_dim_full", rot_f)
+    b.f32("rope_theta_sliding", sr["rope_theta"])
+    for l, t in enumerate(types):
+        b.u32("l%d.kind" % l, 0 if t == "full_attention" else 1)
+        if kv_from[l] != l:
+            b.u32("l%d.kv_from" % l, kv_from[l])
+
+    P = "model.language_model."
+
+    def add(our, src_name, type_, rows, cols, scale=1.0, row0=None, index=None):
+        type_ = opt.pick(our, type_, cols)
+        got = tuple(src.shape(src_name))
+        if index is None and row0 is None and got != ((rows, cols) if rows > 1 else (cols,)):
+            raise SystemExit("%s: shape %s != expected [%d,%d]" % (src_name, got, rows, cols))
+        dims = (rows, cols) if rows > 1 else (cols,)
+        if index is not None:
+            prod = _rows_producer(src, src_name, index, cols, type_, scale, opt.qw(our)) \
+                if rows > 1 else (lambda: (src.rows(src_name, 0, 1, cols=got[0])[0][index]
+                                           * scale).astype(np.float32).tobytes())
+        elif row0 is not None:
+            prod = _slice_producer(src, src_name, row0, rows, cols, type_, scale=scale,
+                                   qw=opt.qw(our))
+        else:
+            prod = st_producer(src, src_name, rows, cols, type_, scale=scale, qw=opt.qw(our))
+        b.tensor(our, type_, dims, prod)
+
+    def const(our, values):
+        a = np.asarray(values, np.float32)
+        b.tensor(our, pnf.F32, (a.size,), lambda a=a: a.tobytes())
+
+    def heads(n, hd):
+        """the permuted row order of n heads of hd lanes"""
+        return [h * hd + j for h in range(n) for j in perm]
+
+    lmh = opt.lmhead if opt.lmhead is not None else opt.head_default()
+    emb = opt.embed if opt.embed is not None else lmh
+    if emb != lmh:
+        raise SystemExit("gemma4: the embedding is the tied head; give --lmhead, not --embed")
+    add("embedding", P + "embed_tokens.weight", emb, vocab, hidden)
+    add("ple_norm", P + "per_layer_projection_norm.weight", pnf.F32, 1, ple_dim,
+        scale=2.0 ** -0.5)
+    wt = opt.wtype
+    for l in range(n_layers):
+        p = P + "layers.%d." % l
+        is_full = l in full
+        hd, kv = (hd_f, kv_f) if is_full else (hd_s, kv_s)
+        pq = heads(n_heads, hd) if is_full and perm else None
+        pk = heads(kv, hd) if is_full and perm else None
+        pn = perm if is_full and perm else None
+        own = kv_from[l] == l
+        f = src.shape(p + "mlp.gate_proj.weight")[0]
+        add("l%d.attn_norm" % l, p + "input_layernorm.weight", pnf.F32, 1, hidden)
+        add("l%d.wq" % l, p + "self_attn.q_proj.weight", wt, n_heads * hd, hidden, index=pq)
+        if own:
+            add("l%d.wk" % l, p + "self_attn.k_proj.weight", wt, kv * hd, hidden, index=pk)
+            add("l%d.wv" % l, p + "self_attn.v_proj.weight", wt, kv * hd, hidden)
+        add("l%d.q_norm" % l, p + "self_attn.q_norm.weight", pnf.F32, 1, hd,
+            scale=hd ** 0.5, index=pn)
+        if own:
+            add("l%d.k_norm" % l, p + "self_attn.k_norm.weight", pnf.F32, 1, hd, index=pn)
+            const("l%d.v_norm" % l, np.ones(hd))
+        add("l%d.wo" % l, p + "self_attn.o_proj.weight", wt, hidden, n_heads * hd)
+        add("l%d.post_attn_norm" % l, p + "post_attention_layernorm.weight", pnf.F32, 1, hidden)
+        add("l%d.ffn_norm" % l, p + "pre_feedforward_layernorm.weight", pnf.F32, 1, hidden)
+        add("l%d.w_gate" % l, p + "mlp.gate_proj.weight", wt, f, hidden)
+        add("l%d.w_up" % l, p + "mlp.up_proj.weight", wt, f, hidden)
+        add("l%d.w_down" % l, p + "mlp.down_proj.weight", wt, hidden, f)
+        add("l%d.post_ffn_norm" % l, p + "post_feedforward_layernorm.weight", pnf.F32, 1, hidden)
+        add("l%d.ple_proj" % l, P + "per_layer_model_projection.weight", wt, ple_dim, hidden,
+            scale=hidden ** -0.5, row0=l * ple_dim)
+        add("l%d.ple_gate" % l, p + "per_layer_input_gate.weight", wt, ple_dim, hidden)
+        add("l%d.ple_up" % l, p + "per_layer_projection.weight", wt, hidden, ple_dim)
+        add("l%d.post_ple_norm" % l, p + "post_per_layer_input_norm.weight", pnf.F32, 1, hidden)
+        add("l%d.scalar" % l, p + "layer_scalar", pnf.F32, 1, 1)
+    add("final_norm", P + "norm.weight", pnf.F32, 1, hidden)
+    # Last, so that the cold tensor is one run at the end of the file and the
+    # rest is one run that load advises the kernel to read ahead.
+    ple_t = opt.ple if opt.ple is not None else wt
+    add("ple_table", P + "embed_tokens_per_layer.weight", ple_t, vocab, n_layers * ple_dim,
+        scale=ple_dim ** 0.5 * 2.0 ** -0.5)
+    b.gen(gendefaults.resolve("gemma4", tokblob.CHAT_GEMMA4, name, path))
+    b.write(out_path, tok_blob)
+
+
 def _slice_producer(src, name, row0, rows, cols, dst_type, scale=1.0, qw=None):
     def fill(r0, r1):
         a = src.rows(name, row0 + r0, row0 + r1)
@@ -1800,8 +1996,11 @@ def convert_qwen35_gguf(g, path, out_path, opt):
 
 class Options:
     def __init__(self, wtype=pnf.Q4_1, lmhead=None, embed=None, name=None, max_seq=0,
-                 meta=None, source=None, promote=None, imatrix=None):
+                 meta=None, source=None, promote=None, imatrix=None, ple=None):
         self.wtype, self.lmhead, self.embed = wtype, lmhead, embed
+        # --ple: Gemma 4's per-layer token table, which is looked up a row at
+        # a time and stays on the card (arch/gemma4.c); --type when not given
+        self.ple = ple
         # --imatrix: {tensor name: float32 [cols]} from `pinfer-tools imatrix`,
         # the mean squared input activation per column over a calibration
         # text. Only the K-quant encoders take it (kquant.py).
@@ -1872,6 +2071,8 @@ def detect_arch(cfg):
     archs = " ".join(cfg.get("architectures") or []).lower()
     if mt == "embedding_gemma2":
         return "gemma4"
+    if mt == "gemma4":
+        return "gemma4-chat"
     if "spark" in mt or "spark" in archs:
         return "spark"
     if "lfm2" in mt or "lfm2" in archs:
@@ -1932,4 +2133,5 @@ def convert(src_path, out_path, opt):
     return {"llama": convert_llama_hf, "spark": convert_spark_hf,
             "lfm2": convert_lfm2_hf,
             "qwen35": convert_qwen35_hf,
-            "gemma4": convert_gemma4_hf}[arch](src_path, out_path, opt, cfg, src)
+            "gemma4": convert_gemma4_hf,
+            "gemma4-chat": convert_gemma4_chat_hf}[arch](src_path, out_path, opt, cfg, src)

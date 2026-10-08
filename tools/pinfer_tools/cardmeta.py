@@ -69,7 +69,7 @@ FAMILY_NAMES = {"qwen3.5": "Qwen3.5", "qwen3.5-large": "Qwen3.5",
                 "lfm2.5": "LFM2.5", "lfm2.5-think": "LFM2.5",
                 # Xiaomi's distill is the 9B with more training: Qwen3.5's
                 # family, its own vendor, template and licence
-                "mimo": "Qwen3.5"}
+                "mimo": "Qwen3.5", "gemma4": "Gemma 4"}
 
 # Matched against the model name in order, so the longer prefix of a pair wins:
 # every LFM2.5 name contains "lfm2", and Granite 4.0 is not in the table above.
@@ -328,6 +328,9 @@ def recipe(weight_type, quant_source, types, encoder=False):
     # whose two halves of one tensor disagree.
     if ("lm_head" in types or encoder) and emb is not None and emb != weight_type:
         out += " --embed %s" % tn.get(emb, "?")
+    # Gemma 4's per-layer token table, where it is not simply --type
+    if types.get("ple_table", weight_type) != weight_type:
+        out += " --ple %s" % tn.get(types["ple_table"], "?")
     # --promote: a class of per-layer matrix ("wv", "w_down") whose every
     # member is q8_0 in a q4_1 build. Read off the table like --lmhead, so a
     # retag reconstructs the same line the conversion printed.

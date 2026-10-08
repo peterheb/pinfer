@@ -69,10 +69,13 @@ static float *gen_forward(pn_gen *g, const int32_t *toks, uint32_t n) {
  * The block is watched on the token stream rather than on the decoded text,
  * because that is where it is unambiguous: in every template here the markers
  * are one token each - qwen3.5 248068/248069, minicpm5 8/9, smollm3
- * 128002/128003, lfm2.5 124901/124902, granite 4.2 100274/100275, spark 3/4
- * (`pinfer tokenize --raw`) - so a match is an id comparison and nothing can
- * split one across two tokens. A marker that needed several tokens would be
- * matched as a run, with only its last token flagged; none does.
+ * 128002/128003, lfm2.5 124901/124902, granite 4.2 100274/100275, spark 3/4,
+ * gemma 4 100/101 (`pinfer tokenize --raw`) - so a match is an id comparison
+ * and nothing can split one across two tokens. A marker that needed several
+ * tokens would be matched as a run, with only its last token flagged; none
+ * does. Gemma 4 writes a word after its open marker, "thought\n", before the
+ * reasoning starts; those tokens are flagged as scaffolding while they match
+ * (the spec's open_tail), and anything else ends the tail.
  *
  * Closing the block for the model is a forward pass over the closing text, not
  * a note to the caller. The tokens go into the cache, count as generated and
@@ -82,8 +85,9 @@ static float *gen_forward(pn_gen *g, const int32_t *toks, uint32_t n) {
 #define MARK_MAX 8
 
 typedef struct pn_think {
-    int32_t open[MARK_MAX], close[MARK_MAX];
-    int     n_open, n_close;
+    int32_t open[MARK_MAX], close[MARK_MAX], tail[MARK_MAX];
+    int     n_open, n_close, n_tail;
+    int     i_tail;               /* how much of the tail has come since the open */
     int     budget;
     int     in_block, n_block;
     long    n_think;              /* reasoning tokens over the whole generation */
@@ -115,10 +119,15 @@ static int classify(pn_think *t, int32_t tok) {
 
     if (!t->in_block) {
         if (suffix_is(t, t->open, t->n_open)) {
-            t->in_block = 1; t->n_block = 0; t->n_recent = 0;
+            t->in_block = 1; t->n_block = 0; t->n_recent = 0; t->i_tail = 0;
             return PN_TOK_MARK;
         }
         return PN_TOK_ANSWER;
+    }
+    /* the open marker's tail, for as long as the model writes it */
+    if (t->i_tail < t->n_tail) {
+        if (tok == t->tail[t->i_tail]) { t->i_tail++; t->n_recent = 0; return PN_TOK_MARK; }
+        t->i_tail = t->n_tail;
     }
     if (suffix_is(t, t->close, t->n_close)) {
         t->in_block = 0; t->n_recent = 0;
@@ -155,6 +164,9 @@ void pn_gen_set_think(pn_gen *g, const pn_think_spec *sp, int budget) {
     pn_tokenizer *tk = g->ctx->m->tok;
     pn_think *t = pn_alloc(sizeof *t);
     if (sp->open) t->n_open = pn_tok_encode(tk, sp->open, -1, t->open, MARK_MAX);
+    if (sp->open_tail) t->n_tail = pn_tok_encode(tk, sp->open_tail, -1, t->tail, MARK_MAX);
+    if (t->n_tail > MARK_MAX) t->n_tail = MARK_MAX;
+    t->i_tail = t->n_tail;                 /* nothing owed until an open */
     t->n_close = pn_tok_encode(tk, sp->close, -1, t->close, MARK_MAX);
     if (t->n_open > MARK_MAX) t->n_open = MARK_MAX;
     if (t->n_close > MARK_MAX) t->n_close = MARK_MAX;

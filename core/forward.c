@@ -203,6 +203,13 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
             kv->v = c->kv[0].v;
             continue;
         }
+        /* A layer that reads another's cache (geom.kv_from) has none of its
+         * own: Gemma 4 E2B's last 20 layers, 20 of the 35 a token would
+         * otherwise store. */
+        if (g->kv_from != l) {
+            *kv = c->kv[g->kv_from];
+            continue;
+        }
         if (m->bidir)
             for (uint32_t j = 1; j < m->n_layers; j++) {
                 size_t nj = (size_t)m->geom[j].n_kv_heads * kv->cap * m->geom[j].head_dim;
@@ -306,7 +313,8 @@ void pn_ctx_free(pn_ctx *c) {
     if (!c) return;
     pn_pool_stop();
     for (uint32_t l = 0; l < c->m->n_layers; l++) {
-        if (l == 0 || c->kv[l].k != c->kv[0].k) { free(c->kv[l].k); free(c->kv[l].v); }
+        int owned = c->m->geom[l].kv_from == l && (l == 0 || c->kv[l].k != c->kv[0].k);
+        if (owned) { free(c->kv[l].k); free(c->kv[l].v); }
         free(c->kv[l].state); free(c->kv[l].lin);
     }
     for (uint32_t i = 0; i < c->m->n_rope; i++) free(c->rope_cs[i]);
@@ -374,7 +382,7 @@ pn_snap *pn_snap_new(const pn_ctx *c, int full) {
             s->n_lin[l] = (size_t)g->lin_v_heads * g->lin_k_dim * g->lin_v_dim;
             s->lin[l] = pn_alloc(s->n_lin[l] * sizeof(float));
         }
-        if (full && kv->k && g->window) {
+        if (full && kv->k && g->window && g->kv_from == l) {
             s->n_ring[l] = (size_t)g->n_kv_heads * kv->cap * g->head_dim;
             s->k[l] = pn_alloc(s->n_ring[l] * sizeof(uint16_t));
             s->v[l] = pn_alloc(s->n_ring[l] * sizeof(uint16_t));
@@ -1024,7 +1032,7 @@ void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
                l, g->n_heads / g->n_kv_heads, PN_MAX_GROUP);
     pn_act_drop(c);
     attn_job a = { c, l, T, p0, q, k, v, q_stride, kv_stride, out };
-    pn_parallel_for(T, T * kv_stride, attn_store, &a);
+    if (k) pn_parallel_for(T, T * kv_stride, attn_store, &a);
     if (t0 >= T) return;
     /* the workers attend a->T columns from a->p0, reading q and writing out
      * from their first row, so the attended columns are just a shorter chunk */
@@ -1388,18 +1396,41 @@ uint32_t pn_first_out(const pn_ctx *c, uint32_t l, uint32_t T) {
     return l + 1 == c->m->n_layers && c->keep < T ? T - c->keep : 0;
 }
 
+/* The input embedding of n tokens into x[n][hidden]. The scale is skipped,
+ * not multiplied by one, when there is none, so the files without it compute
+ * the bits they did before it existed. */
+static void embed_rows(const pn_model *m, float *x, const int32_t *tokens, uint32_t n) {
+    size_t H = m->hidden, erow = pn_row_bytes(m->embedding.type, m->hidden);
+    for (uint32_t t = 0; t < n; t++) {
+        float *row = x + (size_t)t * H;
+        pn_k_dequant_row(row, (const char *)m->embedding.data + (size_t)tokens[t] * erow,
+                         m->embedding.type, m->hidden);
+        if (m->embed_scale != 1.0f)
+            for (size_t i = 0; i < H; i++) row[i] *= m->embed_scale;
+    }
+}
+
+void pn_lookup(pn_ctx *c, float *out, const pn_tensor *w, const int32_t *ids,
+               uint32_t n, uint32_t col0, uint32_t ncols) {
+    size_t rb = pn_row_bytes(w->type, w->cols), off = pn_row_bytes(w->type, col0);
+    if (pn_row_bytes(w->type, col0 + ncols) != off + pn_row_bytes(w->type, ncols))
+        pn_die("lookup: columns %u..%u of %s do not fall on whole blocks",
+               col0, col0 + ncols, w->name ? w->name : "a tensor");
+    pn_act_drop(c);
+    for (uint32_t t = 0; t < n; t++)
+        pn_k_dequant_row(out + (size_t)t * ncols,
+                         (const char *)w->data + (size_t)ids[t] * rb + off, w->type, ncols);
+}
+
 /* `keep`: how many trailing columns of the chunk the caller will read the
  * final hidden state of - T, 1 or 0. */
 static void forward_chunk(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t p0,
                           uint32_t keep) {
     pn_model *m = c->m;
-    size_t erow = pn_row_bytes(m->embedding.type, m->hidden);
     c->keep = keep;
+    c->tok = tokens;
     pn_act_drop(c);
-    for (uint32_t t = 0; t < T; t++)
-        pn_k_dequant_row(c->x + (size_t)t * m->hidden,
-                         (const char *)m->embedding.data + (size_t)tokens[t] * erow,
-                         m->embedding.type, m->hidden);
+    embed_rows(m, c->x, tokens, T);
 
     for (uint32_t l = 0; l < m->n_layers; l++) {
         m->arch->layer(c, l, T, p0);
@@ -1419,6 +1450,7 @@ static void chunk_logits(pn_ctx *c, uint32_t T) {
         c->logits_all = pn_alloc((size_t)c->chunk * m->vocab * sizeof(float));
     pn_rmsnorm_g(c, c->xn, c->x, &m->final_norm, T, m->hidden, m->norm_groups);
     pn_matmul(c, c->logits_all, c->xn, &m->lm_head, T);
+    pn_softcap(c, c->logits_all, T);
 }
 
 void pn_prefill(pn_ctx *c, const int32_t *tokens, uint32_t n) {
@@ -1507,11 +1539,9 @@ const float *pn_forward_hidden(pn_ctx *c, const int32_t *tokens, uint32_t n,
  * Returns X, [n][hidden], which the caller frees. */
 static float *encode(pn_ctx *c, const int32_t *tokens, uint32_t n) {
     pn_model *m = c->m;
-    size_t H = m->hidden, erow = pn_row_bytes(m->embedding.type, m->hidden);
+    size_t H = m->hidden;
     float *X = pn_alloc((size_t)n * H * sizeof(float));
-    for (uint32_t t = 0; t < n; t++)
-        pn_k_dequant_row(X + t * H, (const char *)m->embedding.data + (size_t)tokens[t] * erow,
-                         m->embedding.type, m->hidden);
+    embed_rows(m, X, tokens, n);
     c->bidir_n = n;
     for (uint32_t l = 0; l < m->n_layers; l++) {
         for (int sweep = n > c->chunk ? 0 : 1; sweep < 2; sweep++) {
@@ -1521,6 +1551,7 @@ static float *encode(pn_ctx *c, const int32_t *tokens, uint32_t n) {
                 memcpy(c->x, X + p0 * H, T * H * sizeof(float));
                 pn_act_drop(c);
                 c->keep = T;
+                c->tok = tokens + p0;
                 m->arch->layer(c, l, T, p0);
                 if (sweep) memcpy(X + p0 * H, c->x, T * H * sizeof(float));
             }
@@ -1576,6 +1607,7 @@ void pn_forward_rows(pn_ctx *c, const int32_t *tokens, uint32_t n,
         double s = 0;
         for (uint32_t k = 0; k < m->hidden; k++) s += (double)c->wrow[k] * c->xn[k];
         out[i] = (float)s;
+        if (m->softcap > 0) out[i] = m->softcap * tanhf(out[i] / m->softcap);
     }
 }
 
