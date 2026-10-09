@@ -148,7 +148,11 @@ static int parse_value(P *p) {
     char *end = NULL;
     double d = strtod(p->p, &end);
     if (end == p->p) { p->d->err = "bad value"; return -1; }
-    n->kind = PNJ_NUM; n->v.num = d; p->p = end;
+    n->kind = PNJ_NUM; n->v.num = d;
+    n->lit = p->p; n->lit_len = (int)(end - p->p);
+    n->num_int = !memchr(p->p, '.', (size_t)n->lit_len) && !memchr(p->p, 'e', (size_t)n->lit_len)
+              && !memchr(p->p, 'E', (size_t)n->lit_len);
+    p->p = end;
     return self;
 }
 

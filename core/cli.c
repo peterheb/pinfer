@@ -18,6 +18,7 @@
 #include "kernels.h"   /* pn_k_gemv_threads, for the readers line in bench */
 #include "tokdata.h"
 #include "json.h"
+#include "chat_tools.h"
 #include "mdterm.h"
 
 #include <ctype.h>
@@ -183,6 +184,7 @@ typedef struct {
     const char *model, *steer, *lora;
     const char *ids, *dump, *nll;     /* logits and ppl */
     const char *file, *msgs;          /* prompt bytes, or a whole conversation */
+    const char *tools;                /* --dump-prompt: a JSON array of tools */
     const char *system;               /* a system turn ahead of the user's */
     const char *query, *instruction;  /* rerank: what the documents are scored
                                        * against, and what relevance means */
@@ -265,7 +267,10 @@ static void usage(void) {
 "  --top N     rerank: keep the N best (default: all); on `logits` it is how\n"
 "              many tokens of the distribution are printed\n"
 "  --messages F  a whole conversation instead of one user turn: an\n"
-"              OpenAI-style JSON array of {\"role\", \"content\"} objects\n"
+"              OpenAI-style JSON array of {\"role\", \"content\"} objects,\n"
+"              assistant tool_calls included\n"
+"  --tools F   with --messages: an OpenAI-style JSON array of tools, rendered\n"
+"              into the prompt the way the server renders a request's\n"
 "  --dump-prompt  print the rendered template and exit, plus one newline\n"
 "  --no-stats  hide the timings printed after each answer\n"
 "  -v          say what was loaded: arch, backend, weight type and source\n"
@@ -374,6 +379,7 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "--json")) o->json = 1;
         else if (!strcmp(a, "--file")) o->file = NEXT();
         else if (!strcmp(a, "--messages")) o->msgs = NEXT();
+        else if (!strcmp(a, "--tools")) o->tools = NEXT();
         else if (!strcmp(a, "--dump-prompt")) o->dump_prompt = 1;
         else if (!strcmp(a, "--no-stats")) o->stats = 0;
         else if (!strcmp(a, "--stats")) o->stats = 1;
@@ -751,10 +757,28 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             ch = pn_chat_new(m.chat_id);
             pn_chat_set_thinking(ch, o.thinking);
             pn_chat_set_effort(ch, o.effort);
+            if (o.tools) {
+                char *tl = read_file(o.tools, &len);
+                pn_chat_set_tools(ch, tl);
+                free(tl);
+            }
             if (o.system) pn_chat_add(ch, "system", o.system);
-            for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next)
+            for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next) {
                 pn_chat_add(ch, pn_json_str(&d, &d.nodes[i], "role", "user"),
                                 pn_json_str(&d, &d.nodes[i], "content", ""));
+                /* a call's arguments as OpenAI sends them, a JSON string, or
+                 * as transformers takes them, an object */
+                pn_json_node *tc = pn_json_get(&d, &d.nodes[i], "tool_calls");
+                for (int k = tc && tc->kind == PNJ_ARR ? tc->first : -1; k >= 0; k = d.nodes[k].next) {
+                    pn_json_node *f = pn_json_get(&d, &d.nodes[k], "function");
+                    pn_json_node *a = pn_json_get(&d, f, "arguments");
+                    pn_str args = {0};
+                    if (a && a->kind == PNJ_STR) pn_str_puts(&args, a->v.str);
+                    else if (a) pn_dumps(&args, &d, a);
+                    pn_chat_add_call(ch, pn_json_str(&d, f, "name", ""), args.p ? args.p : "{}");
+                    pn_str_free(&args);
+                }
+            }
             text = pn_chat_render(ch, 1);   /* the chat owns copies of both */
             pn_json_free(&d);
         } else if (!o.raw) {

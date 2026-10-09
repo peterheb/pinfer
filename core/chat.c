@@ -11,6 +11,7 @@
  */
 #include "pinfer.h"
 #include "tokdata.h"
+#include "chat_tools.h"
 
 #include <ctype.h>
 #include <stdlib.h>
@@ -24,7 +25,12 @@
 #define SPARK_SOS "<\xef\xbd\x9c" "start\xe2\x96\x81of\xe2\x96\x81sentence" "\xef\xbd\x9c" ">"
 #define SPARK_EOS "<\xef\xbd\x9c" "end\xe2\x96\x81of\xe2\x96\x81sentence" "\xef\xbd\x9c" ">"
 
-typedef struct { char *role, *content; } msg;
+/* A call an assistant turn made: the tool's name and its arguments as the
+ * JSON text the client sent back, which Granite replays verbatim and Qwen3.5
+ * parses to replay member by member. */
+typedef struct { char *name, *args; } call;
+
+typedef struct { char *role, *content; call *calls; int n_calls; } msg;
 
 struct pn_chat {
     uint32_t id;
@@ -34,6 +40,7 @@ struct pn_chat {
     size_t buf_len, buf_cap;
     int    thinking;
     char  *effort;             /* reasoning_effort; only granite42 reads it */
+    char  *tools;              /* the request's tools, a JSON array, or NULL */
 };
 
 pn_chat *pn_chat_new(uint32_t chat_id) {
@@ -45,11 +52,15 @@ pn_chat *pn_chat_new(uint32_t chat_id) {
 void pn_chat_free(pn_chat *c) {
     if (!c) return;
     pn_chat_reset(c);
-    free(c->msgs); free(c->buf); free(c->effort); free(c);
+    free(c->msgs); free(c->buf); free(c->effort); free(c->tools); free(c);
 }
 
 void pn_chat_reset(pn_chat *c) {
-    for (int i = 0; i < c->n; i++) { free(c->msgs[i].role); free(c->msgs[i].content); }
+    for (int i = 0; i < c->n; i++) {
+        msg *m = &c->msgs[i];
+        for (int k = 0; k < m->n_calls; k++) { free(m->calls[k].name); free(m->calls[k].args); }
+        free(m->calls); free(m->role); free(m->content);
+    }
     c->n = 0;
 }
 
@@ -58,9 +69,44 @@ void pn_chat_add(pn_chat *c, const char *role, const char *content) {
         c->cap = c->cap ? c->cap * 2 : 8;
         c->msgs = realloc(c->msgs, (size_t)c->cap * sizeof(msg));
     }
-    c->msgs[c->n].role = strdup(role);
-    c->msgs[c->n].content = strdup(content);
-    c->n++;
+    msg *m = &c->msgs[c->n++];
+    memset(m, 0, sizeof *m);
+    m->role = strdup(role);
+    m->content = strdup(content);
+}
+
+void pn_chat_add_call(pn_chat *c, const char *name, const char *arguments) {
+    if (!c->n) return;
+    msg *m = &c->msgs[c->n - 1];
+    m->calls = realloc(m->calls, (size_t)(m->n_calls + 1) * sizeof *m->calls);
+    m->calls[m->n_calls].name = strdup(name);
+    m->calls[m->n_calls].args = strdup(arguments && *arguments ? arguments : "{}");
+    m->n_calls++;
+}
+
+/* Parse a copy of JSON text the chat keeps, for a template that iterates over
+ * it; 0 when it does not parse. */
+static int parse_copy(pn_json_doc *d, const char *text) {
+    if (pn_json_parse(d, strdup(text), 1) < 0 || !pn_json_root(d)) { pn_json_free(d); return 0; }
+    return 1;
+}
+
+/* Kept only when it is a non-empty array: every template here tests `if
+ * tools`, and an empty list is false to Jinja. */
+void pn_chat_set_tools(pn_chat *c, const char *tools) {
+    free(c->tools);
+    c->tools = NULL;
+    pn_json_doc d;
+    if (!tools || !parse_copy(&d, tools)) return;
+    if (pn_json_root(&d)->kind == PNJ_ARR && pn_json_root(&d)->count > 0) c->tools = strdup(tools);
+    pn_json_free(&d);
+}
+
+/* The families whose tool section is rendered here; any other renders as if
+ * no tools were given, and the server turns the request away rather than
+ * send a model a prompt without the tools it was asked to use. */
+int pn_chat_tools(uint32_t chat_id) {
+    return chat_id == PN_CHAT_QWEN35 || chat_id == PN_CHAT_GRANITE;
 }
 
 void pn_chat_set_thinking(pn_chat *c, int on) { c->thinking = on; }
@@ -98,6 +144,27 @@ static void app_turn_n(pn_chat *c, const char *role, const char *content, size_t
 
 static void app_turn(pn_chat *c, const char *role, const char *content) {
     app_turn_n(c, role, content, strlen(content));
+}
+
+/* Each of the request's tools as tojson writes it, `sep` in front of each. */
+static void app_tools_json(pn_chat *c, const char *sep) {
+    pn_json_doc d;
+    if (!c->tools || !parse_copy(&d, c->tools)) return;
+    pn_json_node *t = pn_json_root(&d);
+    pn_str s = {0};
+    for (int i = t->first; i >= 0; i = d.nodes[i].next) {
+        pn_str_puts(&s, sep);
+        pn_dumps(&s, &d, &d.nodes[i]);
+    }
+    if (s.n) app_n(c, s.p, s.n);
+    pn_str_free(&s);
+    pn_json_free(&d);
+}
+
+/* Whether message i is the last one, or the next one is not a tool result:
+ * where a run of results, merged into one turn, ends. */
+static int tool_run_ends(const pn_chat *c, int i) {
+    return i == c->n - 1 || strcmp(c->msgs[i + 1].role, "tool");
 }
 
 static const char *lead_system(pn_chat *c) {
@@ -343,18 +410,93 @@ static void app_turn_trimmed(pn_chat *c, const char *role, const char *content) 
     app_turn_n(c, role, b, n);
 }
 
+/* With tools the system turn is the tool block, Qwen's fixed instructions for
+ * the call format, and only then the conversation's own system message. */
+#define QWEN_TOOLS_HEAD "# Tools\n\nYou have access to the following functions:\n\n<tools>"
+#define QWEN_TOOLS_FORMAT \
+    "\n</tools>\n\nIf you choose to call a function ONLY reply in the following " \
+    "format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n" \
+    "<parameter=example_parameter_1>\nvalue_1\n</parameter>\n" \
+    "<parameter=example_parameter_2>\nThis is the value for the second parameter\n" \
+    "that can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n" \
+    "<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an " \
+    "inner <function=...></function> block must be nested within " \
+    "<tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n" \
+    "- You may provide optional reasoning for your function call in natural " \
+    "language BEFORE the function call, but NOT after\n- If there is no function " \
+    "call available, answer the question like normal with your current knowledge " \
+    "and do not tell the user about function calls\n</IMPORTANT>"
+
+/* A user turn that is nothing but a tool result does not count as the
+ * question: the Jinja's multi_step_tool looks past it for the last real one. */
+static int is_tool_response(const char *m) {
+    size_t n;
+    const char *b = trimmed(m, &n);
+    return n >= 31 && !strncmp(b, "<tool_response>", 15)
+        && !strncmp(b + n - 16, "</tool_response>", 16);
+}
+
+/* An assistant turn's calls, after its answer: a blank line between the two
+ * when there is an answer, one newline between calls, and each argument as
+ * a tagged parameter (pn_tool_args_tagged). */
+static void app_calls_qwen35(pn_chat *c, const msg *m, const char *body) {
+    size_t bn;
+    trimmed(body, &bn);
+    for (int k = 0; k < m->n_calls; k++) {
+        app(c, k ? "\n<tool_call>\n<function=" : bn ? "\n\n<tool_call>\n<function="
+                                                   : "<tool_call>\n<function=");
+        app(c, m->calls[k].name);
+        app(c, ">\n");
+        pn_json_doc d;
+        if (parse_copy(&d, m->calls[k].args)) {
+            if (pn_json_root(&d)->kind == PNJ_OBJ) {
+                pn_str s = {0};
+                pn_tool_args_tagged(&s, &d, pn_json_root(&d), 1, 1);
+                if (s.n) app_n(c, s.p, s.n);
+                pn_str_free(&s);
+            }
+            pn_json_free(&d);
+        }
+        app(c, "</function>\n</tool_call>");
+    }
+}
+
 static void render_qwen35(pn_chat *c, int gen) {
     const char *sys = lead_system(c);
-    if (sys) app_turn_trimmed(c, "system", sys);
+    if (c->tools) {
+        app(c, IM_START "system\n" QWEN_TOOLS_HEAD);
+        app_tools_json(c, "\n");
+        app(c, QWEN_TOOLS_FORMAT);
+        size_t sn;
+        const char *sb = sys ? trimmed(sys, &sn) : NULL;
+        if (sb && sn) { app(c, "\n\n"); app_n(c, sb, sn); }
+        app(c, IM_END "\n");
+    } else if (sys) {
+        app_turn_trimmed(c, "system", sys);
+    }
     /* the last user turn: an assistant turn after it is a reply being
      * continued, one before it is a reply being recalled */
     int last_q = c->n - 1;
     for (int i = c->n - 1; i >= 0; i--)
-        if (!strcmp(c->msgs[i].role, "user")) { last_q = i; break; }
+        if (!strcmp(c->msgs[i].role, "user") && !is_tool_response(c->msgs[i].content)) {
+            last_q = i;
+            break;
+        }
     for (int i = 0; i < c->n; i++) {
         const char *r = c->msgs[i].role, *m = c->msgs[i].content;
         if (!strcmp(r, "system")) continue;      /* first one is above; a later
                                                   * one the Jinja rejects */
+        if (!strcmp(r, "tool")) {
+            /* results go back inside a user turn, a run of them merged */
+            if (i > 0 && strcmp(c->msgs[i - 1].role, "tool")) app(c, IM_START "user");
+            size_t n;
+            const char *b = trimmed(m, &n);
+            app(c, "\n<tool_response>\n");
+            app_n(c, b, n);
+            app(c, "\n</tool_response>");
+            if (tool_run_ends(c, i)) app(c, IM_END "\n");
+            continue;
+        }
         if (strcmp(r, "assistant")) { app_turn_trimmed(c, r, m); continue; }
 
         size_t raw_len;
@@ -376,6 +518,7 @@ static void render_qwen35(pn_chat *c, int gen) {
             app(c, "\n</think>\n\n");
         }
         app(c, body);
+        app_calls_qwen35(c, &c->msgs[i], body);
         app(c, IM_END); app(c, "\n");
         free(copy);
     }
@@ -395,8 +538,9 @@ static void render_qwen35(pn_chat *c, int gen) {
  * nothing is trimmed and a reasoning block already in an assistant turn is
  * replayed whole, which is the opposite of what Qwen3.5 does.
  *
- * Tools and documents build a longer system message in the same template and
- * are deliberately left out here, as they are for LFM2.
+ * Tools build a longer system message, calls are replayed as Hermes JSON and a
+ * tool result goes back in a user turn (below). Documents, which the same
+ * Jinja also takes, are left out.
  */
 #define GRANITE_SOR "<|start_of_role|>"
 #define GRANITE_EOR "<|end_of_role|>"
@@ -411,12 +555,58 @@ static void app_granite_turn(pn_chat *c, const char *role, const char *content) 
     app(c, GRANITE_EOT "\n");
 }
 
+/* With tools the system turn is the conversation's own system message, a
+ * blank line, and the tool list in Hermes instructions. */
+#define GRANITE_TOOLS_HEAD \
+    "You are a helpful assistant with access to the following tools. You may " \
+    "call one or more tools to assist with the user query.\n\nYou are provided " \
+    "with function signatures within <tools></tools> XML tags:\n<tools>"
+#define GRANITE_TOOLS_TAIL \
+    "\n</tools>\n\nFor each tool call, return a json object with function name " \
+    "and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n" \
+    "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>. " \
+    "If a tool does not exist in the provided list of tools, notify the user " \
+    "that you do not have the ability to fulfill the request."
+
 static void render_granite(pn_chat *c, int gen) {
     const char *sys = lead_system(c);
-    app_granite_turn(c, "system", (sys && *sys) ? sys : GRANITE_SYSTEM);
+    if (c->tools) {
+        app(c, GRANITE_SOR "system" GRANITE_EOR);
+        if (sys) { app(c, sys); app(c, "\n\n"); }
+        app(c, GRANITE_TOOLS_HEAD);
+        app_tools_json(c, "\n");
+        app(c, GRANITE_TOOLS_TAIL GRANITE_EOT "\n");
+    } else {
+        app_granite_turn(c, "system", (sys && *sys) ? sys : GRANITE_SYSTEM);
+    }
     for (int i = 0; i < c->n; i++) {
-        if (i == 0 && !strcmp(c->msgs[i].role, "system")) continue;  /* lifted out */
-        app_granite_turn(c, c->msgs[i].role, c->msgs[i].content);
+        const msg *m = &c->msgs[i];
+        if (i == 0 && !strcmp(m->role, "system")) continue;  /* lifted out */
+        if (!strcmp(m->role, "tool")) {
+            /* results go back inside a user turn, a run of them merged */
+            if (i == 0 || strcmp(c->msgs[i - 1].role, "tool"))
+                app(c, GRANITE_SOR "user" GRANITE_EOR);
+            app(c, "\n<tool_response>\n");
+            app(c, m->content);
+            app(c, "\n</tool_response>");
+            if (tool_run_ends(c, i)) app(c, GRANITE_EOT "\n");
+        } else if (m->n_calls && !strcmp(m->role, "assistant")) {
+            /* a call is Hermes JSON with the arguments as the client sent
+             * them: the Jinja writes a string argument verbatim */
+            app(c, GRANITE_SOR "assistant" GRANITE_EOR);
+            app(c, m->content);
+            for (int k = 0; k < m->n_calls; k++) {
+                if (k || *m->content) app(c, "\n");
+                app(c, "<tool_call>\n{\"name\": \"");
+                app(c, m->calls[k].name);
+                app(c, "\", \"arguments\": ");
+                app(c, m->calls[k].args);
+                app(c, "}\n</tool_call>");
+            }
+            app(c, GRANITE_EOT "\n");
+        } else {
+            app_granite_turn(c, m->role, m->content);
+        }
     }
     if (gen) app(c, GRANITE_SOR "assistant" GRANITE_EOR);
 }

@@ -726,6 +726,13 @@ pn_chat    *pn_chat_new(uint32_t chat_id);
 void        pn_chat_free(pn_chat *c);
 void        pn_chat_reset(pn_chat *c);
 void        pn_chat_add(pn_chat *c, const char *role, const char *content);
+/* Tool calling (docs/tool-calling.md). The request's `tools` as a JSON array,
+ * or NULL; a call the last message made, `arguments` being the JSON text the
+ * client sent back; and whether this template renders tools at all. A tool
+ * result is a message of role "tool". */
+void        pn_chat_set_tools(pn_chat *c, const char *tools_json);
+void        pn_chat_add_call(pn_chat *c, const char *name, const char *arguments);
+int         pn_chat_tools(uint32_t chat_id);
 void        pn_chat_set_thinking(pn_chat *c, int on);
 int         pn_chat_thinking(const pn_chat *c);
 /* OpenAI's reasoning_effort. Only Granite 4.2 reads it, and only "low" says
