@@ -11,6 +11,7 @@
 #   make check-inline             the inline budget is still on (see LTOFLAGS)
 #   make check-snap               snapshot / restore over the model files
 #   make check-json               JSON mode: the automaton, then real answers
+#   make check-tools              tool calls: the template's replay, real calls
 #   make check-md-sanitize        the chat Markdown renderer under ASan/UBSan
 #   make check-kquant             the CUDA K-quant encoder writes numpy's bytes
 #   make check-native             the rest, on the board
@@ -259,7 +260,7 @@ tests/draftbench: tests/draftbench.c $(ENGINE_OBJ)
 tests/jsoncheck: tests/jsoncheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/jsoncheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
-check: check-c check-snap check-json check-adapters check-python
+check: check-c check-snap check-json check-tools check-adapters check-python
 
 # The half that needs nothing but a compiler, and so runs anywhere: the fp16
 # converter, every kernel against ref, and the chat's Markdown renderer. None
@@ -408,6 +409,28 @@ check-json: tests/jsoncheck
 	done; \
 	./tests/jsoncheck $$have
 
+# Tool calls, on one model per call format this build constrains: Qwen3.5's
+# tagged parameters and Granite 4.0's Hermes JSON (docs/tool-calling.md).
+# The unit half needs no model and always runs.
+TOOL_MODELS := qwen3.5-0.8b.pnf granite-4.0-1b.pnf
+
+tests/toolcheck: tests/toolcheck.c $(ENGINE_OBJ)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/toolcheck.c $(ENGINE_OBJ) $(LDFLAGS)
+
+# Then the same models through `pinfer serve` (tests/toolserve.py, standard
+# library only): streamed calls against non-streamed, "none", the prefix
+# cache, and SmolLM2 for the 400 a family without tools gets.
+check-tools: tests/toolcheck pinfer
+	@set -e; have=""; \
+	for f in $(TOOL_MODELS); do \
+	  [ -f "$(MODELS)/$$f" ] && have="$$have $(MODELS)/$$f"; \
+	done; \
+	./tests/toolcheck $$have; \
+	if command -v python3 >/dev/null 2>&1; then \
+	  [ -f "$(MODELS)/smollm2-360m.pnf" ] && have="$$have $(MODELS)/smollm2-360m.pnf"; \
+	  python3 tests/toolserve.py ./pinfer $$have; \
+	else echo "check-tools: no python3 - skipping tests/toolserve.py"; fi
+
 # The adapters the examples ship, each loaded by the engine onto the base it
 # names. A .pna records its base's payload digest and core/adapters.c refuses
 # any other file, so re-converting or repacking a base silently strands every
@@ -461,9 +484,9 @@ remote:
 clean:
 	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d core/webpage.h \
 	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/chunkbench tests/draftbench \
-	      tests/jsoncheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
+	      tests/jsoncheck tests/toolcheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
 	      tests/isabench tests/resident tests/q4kbench tests/rowhole tests/pmu \
 	      tests/mdcheck tests/mdcheck-san
 
 -include $(wildcard core/*.d arch/*.d backend/*/*.d)
-.PHONY: clean check check-c check-md-sanitize check-inline check-snap check-json check-adapters check-kquant check-python check-native remote
+.PHONY: clean check check-c check-md-sanitize check-inline check-snap check-json check-tools check-adapters check-kquant check-python check-native remote
