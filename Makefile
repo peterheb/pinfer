@@ -367,7 +367,8 @@ check-python: pinfer
 # Snapshot / restore, on one model per architecture family, because the state
 # a snapshot has to hold is exactly what differs between them. Skipped with a
 # line when the files are not here: models/ is not in the repository.
-SNAP_MODELS := lfm2.5-350m.pnf qwen3.5-0.8b.pnf spark-x2.5-1.7b.pnf
+# Gemma 4 E2B for the layers that read another layer's cache (geom.kv_from).
+SNAP_MODELS := lfm2.5-350m.pnf qwen3.5-0.8b.pnf spark-x2.5-1.7b.pnf gemma-4-e2b.pnf
 
 check-snap: tests/snapcheck
 	@set -e; ran=0; \
