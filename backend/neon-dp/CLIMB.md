@@ -11553,3 +11553,86 @@ Not merged (2026-10-09): main keeps this backend's old decode kernels, and
 `tests/kcheck` reports this backend's differences from ref without failing
 on them (`exact_exempt`) until the climb below closes the gap. The exact
 kernels measured above are on branch `int8-exact`.
+
+---
+
+# 2026-10-09 — one order, second round: two rows, two lanes
+
+pi5c, tree `int8-climb` on `6f0d591` (int8-exact-a: this backend still
+main's kernels, exempt in kcheck). The first round (above) found the A76's
+two decode readers 5-7% inside the DRAM edge, so the chain's own arithmetic
+shows whole, and rows read side by side (o2: four rows, eight streams on
+two readers) lose the memory system. Two forms are on the table:
+
+- **neon's form** (backend/neon, kept there at level on the A72 and A53):
+  one row, one stream, each 4-block group's terms into a scalar chain
+  issued during the next group. It differs from o4's rejected "a quarter of
+  the chain after each of the next group's row passes" in that nothing is
+  stored and reloaded - the chain reads registers the group just made - but
+  it does not differ in the budget. Priced here before building it: q4_k's
+  chain is two dependent FMLAs a sub-block, sixteen a 144-byte super-block,
+  64 cycles of latency at 4 a FMLA, where a reader has to clear a
+  super-block in ~52 cycles (6.7 GB/s at 2.4 GHz); and 16 FMLA + 8 EXT a
+  super-block against main's 4 vector FMAs is ~+25% of the dot's issue on a
+  kernel with 5-7% slack. So it is predicted to lose on q4_k by more than
+  the first round did, and is not built first.
+- **two rows per reader, a row to a lane of a 64-bit vector** (two streams a
+  reader, four in all, where o2 had eight). The chain covers two rows, so
+  its latency is 64 cycles per 288 bytes, inside the budget. The integer
+  work stays the one-row kernel's, with each group's two rows folded
+  together by the same three ADDPs main spends on four blocks of one row
+  (lanes come out [A j, B j, A j+1, B j+1], the chain's own layout), the
+  activation loaded once for the two rows, and q4_k's header fields read
+  for both rows by one TBL2 sequence per field set, so they arrive
+  interleaved the same way and need no zips.
+
+| # | hypothesis |
+|---|---|
+| p1 | **q4_k two rows a reader** as above. Count against main per row and super-block: header unpack, widening, the three scale multiplies, folds and converts the same; the chain 8 two-lane FMLAs a row where main had 4 four-lane ones (+4); 4 activation loads saved. Predict the dot level with main out of L1 and decode within the spread if the Pi 5 takes four streams on two readers - the thing o2 did not test |
+| p1 measured | `gb` (the first round's scratch bench), q4_k: one core over an L1-resident row **92.7** ns/kweight against main's 78.5 (+18%, the count predicted level: the two TBL2 field sets, four ZIPs of xd and the sixteen two-lane chain steps cost more than the four activation loads they save), two readers over 400 MB **9.99 / 9.65 GB/s** at 2048 / 8192 against main's 12.6 / 12.5. Four streams on two readers are not the problem the ALU is: one core's 6.07 GB/s out of L1 is already under the 6.3 a reader needs. Rejected |
+| p2 | **neon's form** on the SDOT kernels, despite the price above, because it is the form that was asked for and its prediction should be measured: main's one-row q4_k and q6_k dots unchanged up to the end of a super-block, then the previous super-block's terms into one scalar chain (FMLA by element, P/M rotated by EXT; q6_k's runs folded even/odd so each block's pair is one FMUL+FMLA and the chain one FMLA a block). Predict q4_k worse than the first round (chain-bound, 64 cycles a super-block), q6_k possibly level (eight chain FMLAs a 210-byte super-block) |
+| p2 measured | `kcheck --exact` clean on both types' T = 1. `gb`, against main: **q4_k** one core L1 **101.7** ns/kweight against 78.5 (+30%), two readers **10.6** GB/s against 12.5 (-16%); **q6_k** L1 **132.7 / 137.1** against 117.5 / 122.9 (2048 / 8192, +13%), two readers **11.75** against 12.8-12.9 (-8.5%). As priced: on this core the chain is not free in either form, because the A76's two readers need ~6.5 GB/s each and main's one-row dots clear 7.0-7.2 out of L1, so the 13-30% of issue a scalar chain adds has nowhere to go. Rejected |
+
+So the second round ends where the first did. The order ref fixes - one
+serial chain a row - costs the A76 decode dot more issue than its 5-7% of
+slack in every form tried: rows in lanes (stores and transposes, o1/o3/o4;
+four rows side by side, o2; two rows, p1) and one row with a scalar chain
+(p2, backend/neon's form). q8_0 and q4_0 were level in the first round (o1)
+and would be again; q4_k and q6_k are the files that carry the loss
+(llama-3.2-1b -9.6%, minicpm5-1b -12.8% in the first round's engine table).
+The kernels of p1 and p2 are not in the tree; this backend stays exempt.
+
+### The fallback: a prompt in the panel's order (2026-10-09)
+
+What the user approved for a backend whose decode cannot take ref's order
+for free: every prompt matmul goes through `pn_k_gemm_i8_panel` (new in
+kernels.h) - this backend's prefill panel at every T, T = 1 included, with
+prefill's row split - so a prompt position is the same bits cold, in a
+prefill chunk, and warm, re-forwarded alone after a prefix reuse. Decode,
+verify chunks and the head keep their kernels (`pn_ctx.panel_order`, set by
+`pn_gen_prompt`). kcheck holds every backend's panel entry to
+T-independence (`prompt order: 0`), exemption or not.
+
+pi5c, `pinfer serve`, a fresh server per binary, three prompts each cold
+(after a different prompt) then warm, 8 tokens, A = main, B = fallback,
+alternating rounds, medians of 12 (Llama) and 6 (E2B), ms:
+
+| file | cold prefill A / B | warm prefill A / B | decode ms/token A / B |
+|---|---|---|---|
+| llama-3.2-1b | 293 / 295 | **58 / 100** | 53.3 / 52.7 |
+| gemma-4-e2b | 592.5 / 663.5 | **126.5 / 246** | 127.6 / 127.2 |
+
+So a warm request pays about one more decode step's worth (+42 ms Llama,
++120 ms E2B): its re-forwarded token runs the panel's repack of every
+weight for one column. A cold E2B request pays +70 ms because its prompt
+ends in a short chunk (serve forwards the generation-prompt tail after its
+snapshot point separately) that now takes the panel instead of gemm_small /
+the K-quant dots. `pinfer bench` (no prompt flag) A B B A x 2, decode tok/s:
+llama 15.0 / 14.9-15.1, minicpm5-1b 21.9-22.1 / 21.9, lfm2.5-1.2b 17.1-17.5
+/ 17.1-17.5, prefill level. Cold == warm logprobs identical on Llama-3.2-1B
+and Gemma 4 E2B (48 tokens, top 5), where main differed.
+
+A cheaper short-T path exists if the cost matters: the first round's exact
+per-column kernels (branch `int8-exact`, e5f21c0, 10-16% over decode a
+column) as the panel entry's T <= 3 path would make a warm request ~+10%
+of one step instead of ~+80-95%.

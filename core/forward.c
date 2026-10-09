@@ -502,6 +502,7 @@ typedef struct {
     uint32_t T;
     int use_i8;
     uint32_t step;            /* rows a claim takes, a multiple of four */
+    int panel;                /* pn_k_gemm_i8_panel: c->panel_order */
 } mm_job;
 
 /* Quantising the chunk's activations is O(T*cols) against the row loop's
@@ -558,7 +559,11 @@ static void mm_worker(void *ud, int idx, int nth) {
                                                     memory_order_relaxed);
             if (r0 >= end) break;
             uint32_t r1 = end - r0 < j->step ? end : r0 + j->step;
-            if (j->use_i8)
+            if (j->use_i8 && j->panel)
+                pn_k_gemm_i8_panel(j->out, rows, r0, r1, j->w->data, rb, j->w->type,
+                                   cols, &a,
+                                   (char *)c->kscratch + (size_t)idx * c->kscratch_stride);
+            else if (j->use_i8)
                 pn_k_gemm_i8(j->out, rows, r0, r1, j->w->data, rb, j->w->type,
                              cols, &a,
                              (char *)c->kscratch + (size_t)idx * c->kscratch_stride);
@@ -641,17 +646,20 @@ static int act_prepare(pn_ctx *c, const float *x, const pn_tensor *w, uint32_t T
 void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32_t T) {
     int use_i8 = act_prepare(c, x, w, T);
     uint32_t cols = w->cols;
-    mm_job j = { c, out, x, w, T, use_i8, 0 };
+    mm_job j = { c, out, x, w, T, use_i8, 0, c->panel_order };
     /* Only the int8 decode path is pure streaming, and the memory system
      * saturates before every core is busy. Prefill reuses each row across the
-     * chunk and is compute bound, so it still gets everything. */
-    int nact = (T == 1 && use_i8) ? pn_k_gemv_threads(pn_pool_size(), c->m->main_type) : pn_pool_size();
+     * chunk and is compute bound, so it still gets everything. A prompt
+     * position (panel_order) takes prefill's split at every T: which rows
+     * land in a panel and which are left over is part of what it computes. */
+    const int dec = T == 1 && use_i8 && !c->panel_order;
+    int nact = dec ? pn_k_gemv_threads(pn_pool_size(), c->m->main_type) : pn_pool_size();
     /* mm_worker's split, and the cursors it starts from */
     uint32_t per = (w->rows + (uint32_t)nact - 1) / (uint32_t)nact;
     per = (per + 3u) & ~3u;
     for (int i = 0; i < nact; i++)
         atomic_store_explicit(&c->mm_next[i], per * (uint32_t)i, memory_order_relaxed);
-    size_t claim = (T == 1 && use_i8) ? pn_k_claim_bytes() : 0;
+    size_t claim = dec ? pn_k_claim_bytes() : 0;
     j.step = per;
     if (claim) {
         size_t n = (claim / pn_row_bytes(w->type, cols) + 3u) & ~(size_t)3u;
@@ -1474,7 +1482,12 @@ float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all) {
     if (!all) {
         pn_prefill(c, tokens, n);
         last_norm(c, n, c->xn);
+        /* the head is always the one last position, cold or warm: its own
+         * decode kernels give the same bits either way */
+        int po = c->panel_order;
+        c->panel_order = 0;
         pn_head(c, c->xn, c->logits);
+        c->panel_order = po;
         return c->logits;
     }
     if (c->pos + n > c->max_ctx)

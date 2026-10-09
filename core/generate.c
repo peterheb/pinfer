@@ -541,7 +541,9 @@ void pn_gen_free(pn_gen *g) {
 
 int pn_gen_prompt(pn_gen *g, const int32_t *toks, int n) {
     double t0 = pn_time_ms();
+    g->ctx->panel_order = 1;           /* cold or warm, the same bits */
     g->logits = gen_forward(g, toks, (uint32_t)n);
+    g->ctx->panel_order = 0;
     g->ms_prefill += pn_time_ms() - t0;
     g->n_prompt += n;
     for (int i = 0; i < n; i++) look_push(g, toks[i]);
