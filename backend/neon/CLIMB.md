@@ -4920,3 +4920,71 @@ for line.
 | # | hypothesis | result | kept |
 |---|---|---|---|
 | t1 | `pn_k_geglu_tanh` on silu4's sigmoid (see the neon-dp log, 2026-10-08) in place of core's scalar `tanhf` loop | Priced first, identity GELU: 4208.1 -> 3643.3 ms, **the tanh-GELU is 13% here** (less than the Pi 5's 25%, because the A72's matmul is the slower part). t1: **4194.0 / 4198.3 -> 3687.1 / 3675.7 ms** (two windows), **123 -> 140.5 tok/s, -12.3%**, 91% of the ceiling. kcheck 0 failures, geglu_tanh 5.2e-9 of x*b/2; vectors identical to pi5c's (neon-dp) bit for bit on the 20 passages. | **kept** |
+
+---
+
+# 2026-10-09 — one order: decode and panel agree bit for bit
+
+Boards: pi4b (Pi 4B, A72, gcc 12.2, `performance`; Ollama installed and
+stopped) and pi3 (Pi 3B+, A53, gcc 14.2, `-DPN_NO_KSLICE`). Base A = main
+`4245f74`; B = branch `int8-exact-neon` on `9a462cb`, where backend/ref now
+spells out its float order (one fma chain a row from +0, blocks ascending,
+ref's per-type block forms) and `tests/kcheck --exact` holds every path to
+it as bits.
+
+What `kcheck --exact-report` found on this file before the change, against
+the new ref, on both cores: the prefill panels (sliced or not, every type)
+already were ref's chain - lane = row, block loop = chain - and every other
+path was not. T = 1 decode kept four *blocks* of one row in four lanes and
+added the lanes at the end of the row (`vaddvq_f32`), the rows a split left
+over after the panels did the same per column (q4_1 through an unpacked row,
+q6_k through `pn_dot_q6k_unpacked`), and q4_0's decode epilogue was
+`d*(xd*S - 8*xs)` where the panel's is `d*xd*sum((q-8)*a)`. So a position
+decoded at T = 1 and the same position inside a prefill chunk differed in
+the last bits on every type.
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| e1 | Decode, the head's rows (`pn_k_gemv_rows`) and the leftover rows all through one 4-row kernel per type with the rows in the lanes: each block's four row sums folded across rows (`pn_fold4`, or the panel's `pn_fold4_s16` for the nibble types), the four rows' fp16 scales 4x4-transposed to meet them, one fma chain a lane; q4_0's -8 as an int32 column bias added after the fold; q6_k's run sums turned into ref's block pairs per row and the pairs transposed. Expected free or better at the gemv's reader count: the float ops a (row, block) are the same as before, the int16 fold saves an op a nibble block, and four rows share each activation load (on the A53 a 128-bit load is two cycles that do not pair) - against 4 rows' streams in flight and the transposes | **Faster arithmetic, slower decode.** Out of L2 (a 64-row, 2048-wide q4_0 matrix looped, `ubench`): 8.31 -> **5.64 ns** a block on the A72, 15.1 -> 11.3 on the A53. From DRAM, `tests/gemvbench` lfm2.5-1.2b at two readers: 3.98 -> **3.41-3.45 GB/s (-13%)**; the A53 at three, lfm2.5-350m: 2.22 -> 1.92. The engine agreed on the first pair of a window (pi4b decode 5.3 -> 4.6 tok/s, pi3 9.2 -> 8.0) and the window was stopped. kcheck --exact 0 differences on both cores | rejected |
+| e2 | e1's loss is the A72 prefetcher losing four row streams: PRFM each row 128, 256, 512 or 1024 B ahead (PLDL1KEEP), 1-2 KB to L2, 256 B streaming | 3.66-3.68 GB/s at 128-512 B, 3.52 at 1 KB, 3.28-3.47 to L2, 3.55-3.66 streaming; main 3.92-3.99 in the same rounds | rejected |
+| e3 | ... or the four streams' DRAM pages: rows a quarter of the call apart instead of adjacent, so each lane is one long ascending stream | **2.30 GB/s** (2.56 with e2's 256 B prefetch). Four far-apart streams are much worse than four adjacent ones, so it is the number of places a core reads at once, not prefetch training: these cores' decode is bound by the misses one core keeps in flight (one A72 alone reads 2.3 GB/s through either kernel, where `tests/membw` reads 4.16) | rejected |
+| e4 | Keep one stream: each row's block sums (and d*xd) for up to 256 blocks to the stack, a row at a time, then the four rows' 4-block groups transposed (`vld4q`) into the chain | 3.75 at 256 blocks, 3.62 at 64, 3.42 at 32: longer runs better, all short of main. n = 8 medians 3.73-3.74 against 3.96. Taking the stores out, the chain pass out, or the int16 fold back to SADALP each left it at 3.66-3.78, so it is none of those; main's own dot called through this file's group dispatch read 3.88-3.90 | rejected |
+| e5 | Main's one-row dots as they were (four blocks in the lanes, one stream), with only the end of a group changed: its four terms into one scalar chain by FMLA by element, issued in the next group's iteration so the dependent FMAs have that group's integer work under them; q4_0's -8*sum(a) a per-call table | A72, `gemvbench` medians of 6, main / e5: lfm2.5-1.2b (q4_0) 3.96 / 3.86 (-2.5%, ranges overlap), llama-3.2-1b (q4_k) 3.82 / 3.83, minicpm5-1b (q6_k) 3.79 / 3.79, smollm2-360m (q8_0) 3.99 / 3.95. A53 at its reader counts: lfm2.5-350m 2.21 / 2.21, smollm2-360m 2.38 / 2.37, granite-4.0-350m (q6_k) 1.94 / 1.91 (-1.5%), minicpm5-1b 2.22 / 2.18. kcheck --exact 0 on both | kept, with e6 |
+| e6 | The q4_0 table costs an O(cols) pass per call, and decode calls once per 32 KB claim: 8 rows of an 8192-wide w_down a claim makes it ~6% of the row work. Recover sum(a) from the block's own xs instead - xs = d*sum(a) rounded once and |sum(a)| <= 4064, so xs/d rounds to it exactly - one FDIV and a convert per four blocks | `gemvbench` (one call per matrix, so the table's cost is not in it): A72 3.75 against e5's 3.86, A53 2.21 / 2.21. The engine, pi4b, lfm2.5-1.2b, A B B A, decode ms: main 12841, 12906 against **13745, 13639 (+6.5%)**, where e5 with the table was level with main in its own window (12018 / 12201 / 12762 against 12349 / 11984 / 12460 / 11983). One FDIV per four blocks is not free on the A72 the way the table is; a reciprocal estimate and one Newton step instead (exact too: 2^-16 of 4064 is 0.06) read 3.67 in `gemvbench`, worse again | rejected |
+| e7 | e5's chain is FMLA by element on a scalar, and gcc 12 and 14 both turn that into a DUP of each lane and an FMADD. Lane 0 of a 64-bit vector instead, the element straight from S, p[i] to lane 0 as a free half or one EXT; where one side is a run in memory (xs, xd) it is loaded as one vector and is the element. And for q6_k, fold the even runs and the odd ones apart (`pn_fold4(r0, r2, r4, r6)`) so the sums need no UZP | Per type, out of L2 (`ubench`, 32 rows x 2048, ns a 32-weight block), main / e5 / 64-bit lane: A72 q8_0 7.09 / 7.71 / **7.04**, q4_k 8.29 / 8.89 / **8.38**, q4_1 7.35 / 8.96 / **8.16**, q4_0 8.31 / **7.99** / 8.43, q6_k 10.93 / 11.54 / 11.89. q6_k with the split fold: 11.8 with LD2 for the scales, 11.3 with UZP, **11.06-11.12** with UZP and xd as four scalars - so q4_0 and q6_k keep the scalar chain and the other three take the vector one. The A53 disagrees on two: q8_0 15.05 / 16.4 / 17.3 and q4_k 16.2 / 19.9 / 21.3 favour the scalar chain there, q6_k 23.5 / 24.3 / **23.05** and q4_0 15.0 / - / 15.4 take what the A72 took. Interleaving q4_k's sixteen chain steps between its four integer groups instead of issuing them together: 21.5 (vector), 22.0 (scalar) - no help; the A53's q4_k cost is the chain's latency, sixteen dependent FMAs a super-block where main had four independent vector ones. No q4_k file fits a Pi 3's 1 GB in practice, so the A72's choice stands for both cores | kept |
+| e8 | The engine disagreed with e7 on the A53: SmolLM2-360M (q8_0) decode **+18%** with the vector chain (11361 -> 13440 ms, pi3, A B B A x 3), where e5's scalar chain had been +3.3%; the A72 was level (pi4b: q8_0 7025 / 7026, q4_0 12769 / 12675 ms). Try q8_0 and q4_0 two adjacent rows at a time, one chain per lane of a 64-bit vector - a plain FMLA a block, no lane fetch, activation loads shared, and still one stream since row r+1 starts where row r ends | Out of L2 it is the fastest of all, ns a block main / e7 / pair: A72 q8_0 7.09 / 7.02 / 6.61, q4_0 8.31 / 8.00 / 7.00; A53 q8_0 15.09 / 17.27 / 15.49, q4_0 15.24 / 15.37 / 14.11 (q4_k 10.00 and q6_k 12.53 on the A72, slower than one row). In the engine it is the slowest: pi4b lfm2.5-1.2b decode 12402 -> **13478 ms (+8.7%)**, smollm2-360m +1.5%; pi3 smollm2-360m 11428 -> **15150 ms (+33%)**. Two streams a core already cost what four did in e1; `gemvbench`, one call per matrix and no claims, had them level. So q8_0 goes back to e5's scalar chain and q4_0 stays on it | rejected |
+
+Where it landed: one row at a time on every type, one stream; the chain is
+e5's scalar FMLA by element for q8_0, q4_0 and q6_k (q6_k's runs folded even
+and odd apart, e7), and e7's lane-0 vector chain for q4_k and q4_1. Every
+path - decode, the head's rows (`pn_k_gemv_rows`, a row at a time through the
+same dots), the rows a prefill split leaves over (the decode dot per column,
+q4_1's halves zipped back), sliced or not - is backend/ref's float:
+`kcheck --exact` 0 values differ on both cores, full `kcheck` 0 failures on
+lfm2.5-1.2b, llama-3.2-1b, minicpm5-1b, smollm2-360m (pi4b) and lfm2.5-350m,
+smollm2-360m, granite-4.0-350m, minicpm5-1b (pi3).
+
+A caution on this section's windows: one pi3 window (granite-4.0-350m, e7)
+ran alongside another for part of its length, which shows as doubled prefill
+times; its rows are not quoted.
+
+Main (A) against the kept code (B), `pinfer bench --no-warm --draft 0`, A B B A,
+caches dropped and the file read before each run, every run started under
+60 C (pi4b) or 62-65 C (pi3), 0x0 throttle on pi4b, 1.8 / 1.4 GHz throughout,
+medians [min-max] in ms (lower is better). Each row is the window that ran the
+type's kept code; q6_k's (minicpm5-1b) ran the e7 form before its last 0.7 ns
+(LD2 scales, xd as a vector), so it is an upper bound.
+
+| board | file (type) | n | decode A | decode B | | prefill A | prefill B | |
+|---|---|---|---|---|---|---|---|---|
+| pi4b | lfm2.5-1.2b (q4_0) | 6/6 | 12769 [12703-12996] | 12675 [12589-13076] | -0.7% | 18497 | 17872 | -3.4% |
+| pi4b | llama-3.2-1b (q4_k, q6_k head) | 6/6 | 14436 [14288-14574] | 14551 [14464-14824] | +0.8% | 19252 | 19008 | -1.3% |
+| pi4b | minicpm5-1b (q6_k) | 6/6 | 9813 [9678-10169] | 9917 [9762-10215] | +1.1% | 14116 | 14144 | +0.2% |
+| pi4b | smollm2-360m (q8_0) | 6/6 | 7130 [6995-7203] | 7113 [6999-7179] | -0.2% | 7951 | 7997 | +0.6% |
+| pi3 | lfm2.5-350m (q4_0) | 6/6 | 6975 [6963-6995] | 7066 [7055-7100] | +1.3% | 10082 | 9825 | -2.6% |
+| pi3 | smollm2-360m (q8_0) | 4/4 | 11669 [11436-11939] | 11669 [11488-11982] | 0.0% | 15472 | 14994 | -3.1% |
+
+Every decode change but pi3's q4_0 is inside its own run-to-run spread; that
+one is +1.3% with tight ranges. Not measured on the A53 with the kept q6_k
+form: its window was the contaminated one above (e5's q6_k read +1.1% on
+granite-4.0-350m and +1.5% on qwen3.5-0.8b there, in a clean window).

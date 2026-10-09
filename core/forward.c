@@ -669,8 +669,8 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
  * pn_matmul would have written there, from the same kernel. The two-stage
  * head (core/head.c) is the caller: it has already decided which few thousand
  * of the vocabulary's rows are worth an exact dot. The rows are scattered, so
- * each is its own call into the backend, and the list is split evenly across
- * the decode readers. A LoRA is not applied; the caller keeps to pn_matmul
+ * they go to the backend as a list (pn_k_gemv_rows), split evenly across the
+ * decode readers. A LoRA is not applied; the caller keeps to pn_matmul
  * when one is bound. Returns 0, having written nothing, when the matrix does
  * not take the int8 path. */
 typedef struct {
@@ -686,11 +686,9 @@ static void mmr_worker(void *ud, int idx, int nth) {
     size_t rb = pn_row_bytes(j->w->type, j->w->cols);
     pn_act8 a = { c->xq, c->xqd, c->xqs, c->xq_stride, c->xqb_stride, 1 };
     void *scratch = (char *)c->kscratch + (size_t)idx * c->kscratch_stride;
-    for (uint32_t i = i0; i < i1; i++) {
-        uint32_t r = (uint32_t)j->rows[i];
-        pn_k_gemm_i8(j->out, j->w->rows, r, r + 1, j->w->data, rb, j->w->type,
-                     j->w->cols, &a, scratch);
-    }
+    if (i0 < i1)
+        pn_k_gemv_rows(j->out, j->rows + i0, i1 - i0, j->w->data, rb, j->w->type,
+                       j->w->cols, &a, scratch);
 }
 
 int pn_matmul_rows(pn_ctx *c, float *out, const float *x, const pn_tensor *w,

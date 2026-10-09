@@ -2152,6 +2152,15 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
     }
 }
 
+/* The head's scattered rows, one at a time through the gemm. */
+void pn_k_gemv_rows(float *out, const int32_t *rows, uint32_t n,
+                    const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
+                    const pn_act8 *a, void *scratch) {
+    for (uint32_t i = 0; i < n; i++)
+        pn_k_gemm_i8(out, 0, (uint32_t)rows[i], (uint32_t)rows[i] + 1, w, row_bytes,
+                     type, cols, a, scratch);
+}
+
 /* ------------------------------------------------------------ fp32 ------ */
 
 /* fp32 dot. Four accumulators to cover the A76's FMLA latency: it retires two

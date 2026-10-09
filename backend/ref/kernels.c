@@ -11,8 +11,10 @@
  * The int8 path is written with integer arithmetic on purpose. Every other
  * backend has to produce the same per-block integer sums, and "the same" is
  * only a meaningful claim if there is one place that says what the integers
- * are. tests/kcheck.c holds the rest to fp32 rounding, because the order in
- * which blocks are added up is a backend's own business.
+ * are. The float side that adds them up is fixed here too, fused multiply-adds
+ * and all (pn_k_gemm_i8 below), and tests/kcheck holds every backend to it bit
+ * for bit on every path, because a token's logits must not depend on whether
+ * it came through a prefill chunk or a decode step.
  */
 #include "pnf.h"
 #include "kernels.h"
@@ -214,6 +216,34 @@ void pn_k_dequant_row(float *out, const void *row, uint32_t type, uint32_t n) {
  * where the first sum is integer and the second is the quantiser's stored
  * per-block sum of dequantised activations. q8_0 has no wm and drops the
  * second term.
+ *
+ * The integer sums are exact on every backend. What this function also fixes
+ * is the float side, to the bit, because every backend has to reproduce it
+ * (backend/kernels.h): a row is ONE accumulator, starting at +0, that takes
+ * its blocks in ascending order, each block's terms in the order written
+ * below, and every `acc = fmaf(a, b, acc)` is one rounding. The fusing is
+ * spelt out rather than left to -ffp-contract, because left to the compiler
+ * it was not one function: gcc 15's generic x86 tuning declines to fuse a
+ * multiply into a loop-carried sum at some of these sites and not at others,
+ * and a ref built without -mfma fuses none, so the same source rounded three
+ * ways. fmaf is exact by definition, so this is the same float on every
+ * machine; where the hardware has no FMA it is a libm call, which costs this
+ * backend time and nothing else.
+ *
+ * Each type's block is the form the tuned prefill panels already had, so the
+ * backend paths that had to change to match it were the decode and
+ * short-chunk ones, which have arithmetic to spare, and not the panels, which
+ * are bound by it:
+ *
+ *   q8_0   acc = fma(d*xd, S, acc)
+ *   q4_1   acc = fma(d*xd, S, acc); acc = fma(m, xs, acc)
+ *   q4_0   acc = fma(d*xd, S, acc), S = sum((q-8)*a): the -8 is integer
+ *   q4_k   acc = fma((d*sc)*xd, S, acc); acc = fma(-(dmin*m), xs, acc)
+ *   q6_k   per 32-block, its two 16-weight units a and b:
+ *          p = (d*sc_a)*S_a; p = fma(d*sc_b, S_b, p); acc = fma(p, xd, acc)
+ *
+ * d*sc and dmin*m are exact in fp32 (an fp16 times a six- or eight-bit
+ * integer), so it does not matter where a backend forms them.
  */
 void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                   const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
@@ -250,8 +280,8 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                             unsigned nib = (s & 1) ? (q[k] >> 4) : (q[k] & 15);
                             isum += (int32_t)nib * (int32_t)xb[k];
                         }
-                        acc += d * (float)sc * xd[blk] * (float)isum
-                             - dm * (float)mn * xs[blk];
+                        acc = fmaf((d * (float)sc) * xd[blk], (float)isum, acc);
+                        acc = fmaf(-(dm * (float)mn), xs[blk], acc);
                     }
                 }
                 out[(size_t)t * out_stride + r] = acc;
@@ -262,7 +292,8 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
 
     /* q6_k: symmetric, so no per-block min term at all - but the scale is
      * per SIXTEEN weights where the activation's is per thirty-two, so the
-     * integer sum has to be taken a half-block at a time. */
+     * integer sum is taken a half-block at a time, and the two halves of a
+     * block meet the one activation scale they share together. */
     if (type == PN_Q6_K) {
         for (uint32_t r = r0; r < r1; r++) {
             const unsigned char *base =
@@ -276,13 +307,16 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                     float d = pn_f16_to_f32_portable((uint16_t)(b[208] | (b[209] << 8)));
                     const signed char *sc = (const signed char *)(b + 192);
                     const int8_t *xb = xq + (size_t)sb * PN_QK_K;
-                    for (int run = 0; run < 16; run++) {
-                        int32_t isum = 0;
-                        for (int k = 0; k < 16; k++)
-                            isum += pn_q6k_quant(b, 16 * run + k)
-                                  * (int32_t)xb[16 * run + k];
-                        acc += d * (float)sc[run] * xd[sb * 8 + run / 2]
-                             * (float)isum;
+                    for (int blk = 0; blk < 8; blk++) {
+                        int32_t s2[2] = { 0, 0 };
+                        for (int h = 0; h < 2; h++)
+                            for (int k = 0; k < 16; k++) {
+                                int i = 32 * blk + 16 * h + k;
+                                s2[h] += pn_q6k_quant(b, i) * (int32_t)xb[i];
+                            }
+                        float p = (d * (float)sc[2 * blk]) * (float)s2[0];
+                        p = fmaf(d * (float)sc[2 * blk + 1], (float)s2[1], p);
+                        acc = fmaf(p, xd[sb * 8 + (uint32_t)blk], acc);
                     }
                 }
                 out[(size_t)t * out_stride + r] = acc;
@@ -291,10 +325,11 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
         return;
     }
 
-    /* q4_0: the same per-block identity with wd = d and wm = -8d, which is
-     * why there is no min run to read. Its nibbles are ggml's - byte j is
-     * weights j and j+16 of the block - and the activation is in plain k
-     * order, so the two halves of a block index it directly. */
+    /* q4_0: the same per-block identity with wd = d, and the min of -8d
+     * taken inside the integer: the block is d*xd*sum((q-8)*a), one product
+     * where q4_1 has two. Its nibbles are ggml's - byte j is weights j and
+     * j+16 of the block - and the activation is in plain k order, so the two
+     * halves of a block index it directly. */
     if (type == PN_Q4_0) {
         for (uint32_t r = r0; r < r1; r++) {
             const char *row = (const char *)w + (size_t)r * row_bytes;
@@ -303,19 +338,16 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
             for (uint32_t t = 0; t < a->T; t++) {
                 const int8_t *xq = a->q + (size_t)t * a->q_stride;
                 const float  *xd = a->d + (size_t)t * a->b_stride;
-                const float  *xs = a->s + (size_t)t * a->b_stride;
                 float acc = 0;
                 for (uint32_t b = 0; b < nb; b++) {
                     const uint8_t *qb = wq + (size_t)b * (PN_QK / 2);
                     const int8_t *xb = xq + (size_t)b * PN_QK;
                     int32_t isum = 0;
                     for (int k = 0; k < PN_QK / 2; k++) {
-                        isum += (int32_t)(qb[k] & 15) * (int32_t)xb[k];
-                        isum += (int32_t)(qb[k] >> 4) * (int32_t)xb[k + 16];
+                        isum += ((int32_t)(qb[k] & 15) - 8) * (int32_t)xb[k];
+                        isum += ((int32_t)(qb[k] >> 4) - 8) * (int32_t)xb[k + 16];
                     }
-                    float d = pn_f16_to_f32_portable(wd[b]);
-                    acc += (float)(d * xd[b]) * (float)isum;
-                    acc += (-8.0f * d) * xs[b];   /* q4_1's wm, computed */
+                    acc = fmaf(pn_f16_to_f32_portable(wd[b]) * xd[b], (float)isum, acc);
                 }
                 out[(size_t)t * out_stride + r] = acc;
             }
@@ -350,12 +382,22 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                     for (int k = 0; k < PN_QK; k++)
                         isum += (int32_t)qb[k] * (int32_t)xb[k];
                 }
-                acc += (float)(pn_f16_to_f32_portable(wd[b]) * xd[b]) * (float)isum;
-                if (q4) acc += pn_f16_to_f32_portable(wm[b]) * xs[b];
+                acc = fmaf(pn_f16_to_f32_portable(wd[b]) * xd[b], (float)isum, acc);
+                if (q4) acc = fmaf(pn_f16_to_f32_portable(wm[b]), xs[b], acc);
             }
             out[(size_t)t * out_stride + r] = acc;
         }
     }
+}
+
+/* The head's rows: nothing here is in flight to begin with, so one at a
+ * time through the gemm above. */
+void pn_k_gemv_rows(float *out, const int32_t *rows, uint32_t n,
+                    const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
+                    const pn_act8 *a, void *scratch) {
+    for (uint32_t i = 0; i < n; i++)
+        pn_k_gemm_i8(out, 0, (uint32_t)rows[i], (uint32_t)rows[i] + 1, w, row_bytes,
+                     type, cols, a, scratch);
 }
 
 /* The f32 path: the few full-width matrices, and the PN_NO_I8 fallback that
