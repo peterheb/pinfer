@@ -273,6 +273,41 @@ static inline float32x4_t geglu_tanh4(float32x4_t x, float32x4_t b) {
 }
 
 /* a = gelu_tanh(a) * b, the tail through a zero-padded vector as above. */
+/* cap * tanh(x / cap), four lanes. With u = x / cap and e = exp(-2|u|),
+ * tanh|u| = (1 - e) / (1 + e): one exponential and one divide, the sign put
+ * back after. Below |u| = 1/8 the 1 - e cancels, so there it is the odd
+ * series to u^7 instead, whose next term is 2e-9 of u. A few ulp from ref's
+ * tanhf everywhere (tests/kcheck). Large |x| pins e at 1.6e-38 and reads
+ * +-cap; a NaN comes through. */
+static inline float32x4_t softcap4(float32x4_t x, float32x4_t cap, float32x4_t inv) {
+    float32x4_t one = vdupq_n_f32(1.0f);
+    float32x4_t u = vmulq_f32(x, inv), a = vabsq_f32(u);
+    float32x4_t e = pn_k_exp4(vmulq_f32(a, vdupq_n_f32(-2.0f)));
+    float32x4_t big = vdivq_f32(vsubq_f32(one, e), vaddq_f32(one, e));
+    float32x4_t a2 = vmulq_f32(a, a);
+    float32x4_t p = vdupq_n_f32(-17.0f / 315.0f);
+    p = vfmaq_f32(vdupq_n_f32(2.0f / 15.0f), p, a2);
+    p = vfmaq_f32(vdupq_n_f32(-1.0f / 3.0f), p, a2);
+    float32x4_t small = vfmaq_f32(a, vmulq_f32(a, a2), p);
+    float32x4_t t = vbslq_f32(vcltq_f32(a, vdupq_n_f32(0.125f)), small, big);
+    t = vbslq_f32(vdupq_n_u32(0x80000000u), u, t);          /* tanh's sign is u's */
+    return vmulq_f32(cap, t);
+}
+
+/* the tail through a zero-padded vector, so where the pool cuts the run
+ * does not change a bit */
+void pn_k_softcap(float *x, uint32_t n, float cap) {
+    float32x4_t c = vdupq_n_f32(cap), inv = vdupq_n_f32(1.0f / cap);
+    uint32_t i = 0;
+    for (; i + 4 <= n; i += 4) vst1q_f32(x + i, softcap4(vld1q_f32(x + i), c, inv));
+    if (i < n) {
+        float t[4] = { 0, 0, 0, 0 };
+        for (uint32_t j = 0; i + j < n; j++) t[j] = x[i + j];
+        vst1q_f32(t, softcap4(vld1q_f32(t), c, inv));
+        for (uint32_t j = 0; i + j < n; j++) x[i + j] = t[j];
+    }
+}
+
 void pn_k_geglu_tanh(float *a, const float *b, uint32_t n) {
     uint32_t i = 0;
     for (; i + 4 <= n; i += 4)

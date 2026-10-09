@@ -73,6 +73,12 @@ typedef struct {
     uint32_t n_heads, n_kv_heads, head_dim;
     uint32_t window;          /* attention: 0 = whole context, else last `window` positions */
     uint32_t rope;            /* index into pn_model.rope */
+    /* attention: the layer whose K/V cache this one attends over. Core sets
+     * it to the layer itself before bind(); an arch whose later layers have
+     * no k and v projections of their own and read an earlier layer's
+     * (Gemma 4 E2B: the last 20 of 35) points them at that layer, which must
+     * come first and have the same kv shape. Such a layer gets no cache. */
+    uint32_t kv_from;
     uint32_t conv_width;      /* conv, linear: taps along the sequence (3 for LFM2, 4 for Qwen3.5) */
     uint32_t conv_channels;   /* conv, linear: channels (hidden for LFM2, 2*key+value for Qwen3.5) */
     /* linear attention: the recurrent state is [lin_v_heads][lin_k_dim][lin_v_dim]
@@ -138,6 +144,22 @@ typedef struct pn_model {
     uint32_t main_type;
     uint32_t widest;          /* widest matmul input (cols) */
     pn_tensor embedding, final_norm, lm_head;
+    /* What the embedding row is multiplied by on the way in, 1 for none. A
+     * converter folds such a scale into the table when it can; it cannot when
+     * the same table is also the tied head, which wants it unscaled (Gemma 4:
+     * sqrt(hidden)). From the `embed_scale` param. */
+    float     embed_scale;
+    /* cap * tanh(logit / cap) on every logit the head hands out, 0 for none
+     * (Gemma 4: 30). From the `logit_softcap` param; see pn_softcap. */
+    float     softcap;
+    /* One tensor that is looked up a row at a time and never streamed, so it
+     * stays on the storage it came from: load does not advise the kernel to
+     * read it ahead and prefault does not touch it, and only the rows a
+     * prompt uses are paged in. Gemma 4 E2B's per-layer token table is 2.35B
+     * weights of which a token reads one 5 KB row. An arch names it with
+     * pn_bind_cold; NULL when the file has none. */
+    const void *cold;
+    size_t      cold_size;
     void     *layers;         /* the arch's own per-layer tensor slots */
     /* An encoder: every layer attends both ways, so a token sees the ones
      * after it as well as before (EmbeddingGemma 2). A windowed layer then
@@ -185,6 +207,7 @@ enum { PN_GEN_DEFAULT = 0, PN_GEN_FILE, PN_GEN_FILE_THINK };
 float pn_gen_default(const pn_model *m, int thinking, const char *name,
                      float dflt, int *src);
 pn_tensor pn_bind(pn_model *m, const char *name);                    /* dies if missing */
+pn_tensor pn_bind_cold(pn_model *m, const char *name);  /* the same, and it is m->cold */
 pn_tensor pn_bind_layer(pn_model *m, uint32_t l, const char *suffix); /* "l<l>.<suffix>" */
 uint32_t  pn_param_layer_u32(const pn_model *m, uint32_t l, const char *suffix);
 int      pn_has_tensor(const pn_model *m, const char *name);
@@ -263,6 +286,11 @@ typedef struct pn_ctx {
      * input attends over, and whether this sweep only stores K and V. */
     uint32_t bidir_n;
     int      kv_only;
+    /* The token id of the chunk's first column, the rest following it: for
+     * an arch whose layers look something up by token as well as reading the
+     * residual stream (Gemma 4's per-layer embeddings). Valid inside a layer
+     * call. */
+    const int32_t *tok;
 
     /* The caller draws a token from the logits it is handed and reads nothing
      * else of them, so the head may answer in two stages (core/head.c): exact
@@ -400,10 +428,18 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
 int  pn_matmul_rows(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
                     const int32_t *rows, uint32_t n);
 
+/* Rows ids[0..n) of w, dequantised into out[n][w->cols]: a table looked up
+ * by token, as the input embedding is. Whole rows, because a q8_0 or q4_1 row
+ * keeps its scales apart from its quants and a run of columns of one is not
+ * a run of bytes. */
+void pn_lookup(pn_ctx *c, float *out, const pn_tensor *w, const int32_t *ids, uint32_t n);
 /* The output head for one final-normed row `x`: logits into out[vocab].
  * Every one exact, unless c->shortlist says the caller only samples - see
  * core/head.c for what it gets then. */
 void   pn_head(pn_ctx *c, const float *x, float *out);
+/* m->softcap on `rows` logit vectors in place; nothing when the file has none.
+ * Every path that hands logits out of the head calls it. */
+void   pn_softcap(pn_ctx *c, float *logits, uint32_t rows);
 /* Whether pn_head would try two stages now: c->shortlist set, no adapter
  * bound, and the file has a sketch (built on this call if not yet). */
 int    pn_head_two_stage(pn_ctx *c);
@@ -422,7 +458,9 @@ void pn_rope(pn_ctx *c, float *v, uint32_t T, uint32_t p0, uint32_t spec,
 void pn_attn(pn_ctx *c, uint32_t l, const float *q, const float *k,
              const float *v, uint32_t T, uint32_t p0, float *out);
 /* The same, attending only columns t0..T-1: all T columns of k and v are
- * stored, and q and out hold the T - t0 attended rows. t0 == T stores only. */
+ * stored, and q and out hold the T - t0 attended rows. t0 == T stores only.
+ * k and v NULL store nothing: a layer whose geom.kv_from names another layer
+ * attends over the cache that layer wrote earlier in the same forward. */
 void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
                   const float *v, uint32_t T, uint32_t p0, uint32_t t0, float *out);
 /* The first column of a T-column chunk whose output layer l has to produce.
@@ -574,6 +612,9 @@ typedef struct pn_gen {
  * one in; pn_gen is what watches for them. */
 typedef struct {
     const char *open;        /* NULL when only the prompt ever opens a block */
+    const char *open_tail;   /* what the model writes right after `open` and
+                              * before its reasoning, which is scaffolding and
+                              * neither (Gemma 4's "thought\n"); NULL for none */
     const char *close;
     const char *force_pre;   /* fed in front of the close marker on a timeout */
     const char *force_post;  /* and after it, before the answer */

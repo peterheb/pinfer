@@ -68,6 +68,7 @@ enum {
     PN_CHAT_K2           = 11,  /* bos + ChatML spelled <|ifm|im_start|>, always opens <ifm|think> (K2-Horizon 3.7B) */
     PN_CHAT_K2_NOBOS     = 12,  /* the same, without the opening bos          (K2-Horizon 0.9B) */
     PN_CHAT_MIMO         = 13,  /* ChatML, no newline between turns, <think>..</think> on every assistant turn (MiMo-V2.6 distill of Qwen3.5-9B) */
+    PN_CHAT_GEMMA4       = 14,  /* <bos>, <|turn>role ... <turn|>, <|think|> in the system turn, a <|channel>thought block (Gemma 4) */
     PN_CHAT_COUNT
 };
 

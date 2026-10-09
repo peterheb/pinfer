@@ -11430,3 +11430,56 @@ elementwise work is a large share.
 | # | hypothesis | result | kept |
 |---|---|---|---|
 | t1 | `pn_k_geglu_tanh` as a kernel, through the identity 0.5(1 + tanh u) = sigmoid(2u): x*sigmoid(z) with z = x(c1 + c2 x^2), on silu4's reflected sigmoid and pn_k_exp4 — one exponential, one divide, no tanh. Error against ref (`tanhf`) a few ulp of x*b (ref's own 1 + tanh cancels for u < 0, so the sigmoid form is if anything the more accurate one); gate is kcheck's bound plus paired vectors (tests/stsbcheck.py --retrieval, tests/embedcheck.py) against the scalar build. | **977.7 / 974.5 -> 750.8 / 752.6 ms** (two windows, base then t1, cache dropped before each five), **530 -> 688 tok/s, -23%**; the identity ceiling was 735.6, so 94% of the prize. `tests/kcheck`: 5.2e-9 of x*b/2 on 2048 random activations, 3.4e-11 on the specials (bound 6e-7), split-exact. Vectors: with `PN_NO_I8=1` the old and new builds agree to cosine 1.0000000 on the 20 passages; with int8 activations (the shipping path) 0.99968, which is a re-draw of activation rounding, not GELU error - q8_0 against fp32 is the same size. Paired against the fp32 checkpoint (`stsbcheck --retrieval`, --tie 0.005, avx2, same arithmetic): top-1 = fp32 on 100% of 309 queries before and after, min cosine 0.99899 -> 0.99908, flipped 0.001% -> 0.000%; STS-B with the STS prompt, 0.00% flipped both. pi5c and pi4b give identical vectors. | **kept** |
+
+---
+
+# 2026-10-08 — Gemma 4 E2B: the two-stage head under the softcap, and the softcap as a kernel
+
+pi5c (Pi 5 4 GB, NVMe, gcc 12.2, `performance`, throttled 0x0), branch
+`gemma4-chat` 5ed3407. File: Gemma 4 E2B as built on 5ed3407's ladder
+(`e2b-q4_k.pnf`, 2854 MB, 1533 MB streamed a token; the head is the tied
+262144 x 1536 embedding at q6_k, 330 MB). E2B multiplies every logit
+through `30 * tanh(logit / 30)` after the head (core/head.c, `pn_softcap`).
+
+## The two-stage head's thresholds on capped logits
+
+The head's two guards are in logit units: the 12-logit gap between the
+weakest admitted sketch score and the best exact logit, and the tail
+weight at the sampler's temperature. The cap is monotone, so the gap guard
+keeps its meaning in raw units - it bounds the sketch's error, which is
+raw - and moves no row across the cutoff. The tail guard reads the
+distribution the sampler reads, so it now weighs the histogram's bin
+centres and the best logit after the cap. The agreement gate as on
+2026-10-02 (twenty prompts, 200 tokens, greedy and at the file's own
+sampling - temperature 1.0, top_p 0.95, top_k 64 - seed = prompt number,
+`PN_HEAD=exact` against the two stages, desktop avx2):
+
+| tail guard weighs | identical answers | heads through the shortlist |
+|---|---|---|
+| capped logits (kept) | **40 / 40** | 5265 / 5266 |
+| raw logits (control) | 40 / 40 | 5266 / 5266 |
+
+So the thresholds hold under the cap; the head stays on for this file. On
+pi5c `bench` decodes the prose line through the shortlist on 64 of 64
+tokens, 0 sent back: 8.2 -> 9.0 tok/s (7818.6 -> 7143.8 ms), the sketch 111
+MB, built in 191 ms.
+
+## Pricing the softcap
+
+`tanhf` on one A76 core, gcc 12.2, a 262144-logit vector: 6.06 ms, 23 ns a
+logit. Spread over the pool by `pn_parallel_for` it is still on every
+token. One binary, the cap skipped under an environment variable (wrong
+answers, timing only), A B B A x 3, `bench --no-warm --draft 0`, ms per 64
+decoded tokens:
+
+| | decode, median of 6 | range | prose line |
+|---|---|---|---|
+| A: with the cap | 7835.0 | 7813.3-7900.4 | 7164.3 |
+| B: cap skipped | 7695.9 | 7676.2-7710.1 | 7011.5 |
+
+**2.2 ms a token, 1.8% of decode (2.1% of the prose line)**; every B run
+under every A run, against a 1.1% spread within A.
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| s1 | `pn_k_softcap` as a kernel: cap * tanh(x / cap) as cap * sign(u) * (1 - e) / (1 + e), e = pn_k_exp4(-2\|u\|), one exponential and one divide a lane, as `pn_k_geglu_tanh` already has. ref keeps the scalar `tanhf`. Near u = 0 the 1 - e cancels: an absolute error of about cap x 2e-7 (6e-6 of a logit at cap 30), far under any gap a sampler reads. Predict decode -1.5 to -1.8% (most of the 2.2 ms; the vector form is ~10x the scalar), prefill level. Gate: kcheck bound, the head agreement gate, and paired nll on the eight E2B transcripts with a null control. | Measured against a control built from the same tree with the scalar loop back in `cap_range`, A B B A x 3 on pi5c, medians of six: **decode 7815.6 -> 7718.9 ms (-1.24%)**, prose line 7156.5 -> 7048.9 (-1.50%), every kernel run under every control run; prefill 8391.8 -> 8394.7, level. 1.5 of the 2.2 ms priced (68%). `tests/kcheck` 4.76e-7 of the answer at worst, split-exact, on neon-dp (pi5c), neon (pi4b) and avx2; the odd series takes the region below \|u\| = 1/8 where 1 - e would cancel. Paired nll, the eight E2B transcripts, the shipping file, desktop avx2 (same form as here): kernel against scalar `tanhf` +1.6e-8 nats a token (t over slices 3.78), the null - `tanh` in double against `tanhf` - -3.1e-9 (t -1.00); no position moves by more than 5e-6 nats, which is the dump's own resolution. | **kept** |

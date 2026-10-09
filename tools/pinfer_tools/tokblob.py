@@ -39,6 +39,7 @@ CHAT_SMOLLM3 = 10
 CHAT_K2 = 11
 CHAT_K2_NOBOS = 12
 CHAT_MIMO = 13
+CHAT_GEMMA4 = 14
 
 PRETOK_NAMES = {PRETOK_LLAMA3: "llama3", PRETOK_SPARK: "spark",
                 PRETOK_LFM2: "lfm2", PRETOK_GPT2: "gpt2", PRETOK_QWEN35: "qwen35",
@@ -50,7 +51,8 @@ CHAT_NAMES = {CHAT_CHATML_THINK: "chatml+think", CHAT_SPARK: "spark",
               CHAT_GRANITE42: "granite42",
               CHAT_CHATML_THINK_ALL: "chatml+think-all", CHAT_LFM2_THINK: "lfm2+think",
               CHAT_SMOLLM3: "smollm3", CHAT_K2: "k2",
-              CHAT_K2_NOBOS: "k2-nobos", CHAT_MIMO: "mimo"}
+              CHAT_K2_NOBOS: "k2-nobos", CHAT_MIMO: "mimo",
+              CHAT_GEMMA4: "gemma4"}
 
 
 def bytelevel_map():

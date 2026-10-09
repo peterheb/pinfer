@@ -316,7 +316,8 @@ CHECK_MODELS := \
   llama-3.2-3b.pnf:Llama-3.2-3B-Instruct: \
   qwen3.5-9b.pnf:Qwen3.5-9B:--think \
   qwen3.5-9b-mimo26.pnf:MiMo-V2.6-Distill-Qwen-9B:--think \
-  k2-horizon-0.9b.pnf:K2-Horizon-0.9B:
+  k2-horizon-0.9b.pnf:K2-Horizon-0.9B: \
+  gemma-4-e2b.pnf:gemma-4-E2B-it:--think
 
 # Files with no chat turn to template or stop: the embedders and the
 # reranker. Their tokenizers are still checked, because two of the flavours
@@ -366,7 +367,8 @@ check-python: pinfer
 # Snapshot / restore, on one model per architecture family, because the state
 # a snapshot has to hold is exactly what differs between them. Skipped with a
 # line when the files are not here: models/ is not in the repository.
-SNAP_MODELS := lfm2.5-350m.pnf qwen3.5-0.8b.pnf spark-x2.5-1.7b.pnf
+# Gemma 4 E2B for the layers that read another layer's cache (geom.kv_from).
+SNAP_MODELS := lfm2.5-350m.pnf qwen3.5-0.8b.pnf spark-x2.5-1.7b.pnf gemma-4-e2b.pnf
 
 check-snap: tests/snapcheck
 	@set -e; ran=0; \

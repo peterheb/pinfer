@@ -152,6 +152,22 @@ def cases():
     ]
 
 
+GEMMA4_REPLY = "<|channel>thought\nThe user said hello. Keep it short.\n<channel|>Hello!"
+GEMMA4_CASES = [
+    ("user + model(channel) + user", [
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "content": GEMMA4_REPLY},
+        {"role": "user", "content": "And now?"},
+    ]),
+    ("two model turns in a row", [
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "content": "Hi."},
+        {"role": "assistant", "content": " " + GEMMA4_REPLY + "  "},
+        {"role": "user", "content": "And now?"},
+    ]),
+]
+
+
 class Reference:
     """The checkpoint's own rendering and its own ids.
 
@@ -308,6 +324,12 @@ def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False, effort=None):
     # anything for, and Granite 4.2 spends it on the *last* user turn rather
     # than on a header, so the conversation with history is the one that can go
     # wrong. Added automatically so that a plain --think run covers it.
+    # Gemma 4 reasons in "<|channel>thought ... <channel|>" and its Jinja cuts
+    # every such block out of a replayed model turn, and it merges two model
+    # turns in a row into one; neither shows in the cases above.
+    if ref.reads("<channel|>"):
+        for name, msgs in GEMMA4_CASES:
+            todo.append((name, msgs, effort))
     if effort is None and think and ref.reads("reasoning_effort"):
         for name, msgs in cases()[:3]:
             todo.append((name + " + effort low", msgs, "low"))

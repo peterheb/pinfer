@@ -100,6 +100,25 @@ pn_tensor pn_bind(pn_model *m, const char *name) {
     return t;
 }
 
+/* The page-aligned span of the cold tensor, or an empty one. */
+static void cold_span(const pn_model *m, size_t *lo, size_t *hi) {
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    *lo = *hi = 0;
+    if (!m->cold) return;
+    size_t a = (size_t)((const char *)m->cold - (const char *)m->map);
+    *lo = a / pg * pg;
+    *hi = (a + m->cold_size + pg - 1) / pg * pg;
+    if (*hi > m->map_size) *hi = m->map_size;
+}
+
+pn_tensor pn_bind_cold(pn_model *m, const char *name) {
+    pn_tensor t = pn_bind(m, name);
+    if (m->cold) pn_die("%s: a second cold tensor '%s'; core keeps one", m->hdr.name, name);
+    m->cold = t.data;
+    m->cold_size = (size_t)t.rows * pn_row_bytes(t.type, t.cols);
+    return t;
+}
+
 pn_tensor pn_bind_layer(pn_model *m, uint32_t l, const char *suffix) {
     char nm[80];
     snprintf(nm, sizeof nm, "l%u.%s", l, suffix);
@@ -197,18 +216,6 @@ void pn_model_load(pn_model *m, const char *path) {
         pn_die("%s: metadata table runs past the end of the file", path);
     m->params = (const pn_param *)((const char *)m->map + m->hdr.params_off);
     m->descs  = (const pn_tensor_desc *)((const char *)m->map + m->hdr.tensors_off);
-    {   /* the decode reader count is per file: see pn_model.main_type */
-        double bytes[PN_TYPE_COUNT] = { 0 };
-        for (uint32_t i = 0; i < m->hdr.n_tensors; i++) {
-            const pn_tensor_desc *d = &m->descs[i];
-            if (d->n_dims < 2 || d->type >= PN_TYPE_COUNT) continue;
-            bytes[d->type] += (double)d->nbytes;
-        }
-        m->main_type = PN_F32;
-        for (uint32_t t = 1; t < PN_TYPE_COUNT; t++)
-            if (bytes[t] > bytes[m->main_type]) m->main_type = t;
-    }
-
     m->arch = pn_arch_lookup(m->hdr.arch);
     if (!m->arch)
         pn_die("%s: architecture '%s' is not in this build (have: %s). "
@@ -240,7 +247,30 @@ void pn_model_load(pn_model *m, const char *path) {
     m->tok = pn_tok_load((const char *)m->map + m->hdr.tok_off, m->hdr.tok_size,
                          m->pretok_id);
 
+    for (uint32_t l = 0; l < PN_MAX_LAYERS; l++) m->geom[l].kv_from = l;
     m->arch->bind(m);
+    for (uint32_t l = 0; l < m->n_layers; l++) {
+        const pn_layer_geom *g = &m->geom[l], *s = &m->geom[g->kv_from];
+        if (g->kv_from != l && (g->kv_from > l || s->kv_from != g->kv_from
+                                || s->n_kv_heads != g->n_kv_heads
+                                || s->head_dim != g->head_dim || s->window != g->window))
+            pn_die("%s: layer %u reads layer %u's cache, which is not an earlier "
+                   "layer of its shape with a cache of its own", path, l, g->kv_from);
+    }
+
+    {   /* the decode reader count is per file: see pn_model.main_type. The
+         * cold tensor is not streamed, so it has no say in it. */
+        double bytes[PN_TYPE_COUNT] = { 0 };
+        for (uint32_t i = 0; i < m->hdr.n_tensors; i++) {
+            const pn_tensor_desc *d = &m->descs[i];
+            if (d->n_dims < 2 || d->type >= PN_TYPE_COUNT) continue;
+            if ((const char *)m->map + m->hdr.data_off + d->offset == m->cold) continue;
+            bytes[d->type] += (double)d->nbytes;
+        }
+        m->main_type = PN_F32;
+        for (uint32_t t = 1; t < PN_TYPE_COUNT; t++)
+            if (bytes[t] > bytes[m->main_type]) m->main_type = t;
+    }
 
     m->embedding  = pn_bind(m, "embedding");
     m->final_norm = pn_bind(m, "final_norm");
@@ -252,6 +282,8 @@ void pn_model_load(pn_model *m, const char *path) {
      * and it is also the width c->logits is allocated at. */
     if (m->lm_head.rows > m->vocab) m->lm_head.rows = m->vocab;
 
+    m->embed_scale = pn_param_f32_or(m, "embed_scale", 1.0f);
+    m->softcap     = pn_param_f32_or(m, "logit_softcap", 0.0f);
     m->bidir = pn_param_u32_or(m, "bidirectional", 0);
     m->embed_dim = m->hidden;
     if (pn_has_tensor(m, "embed_proj")) {
@@ -260,8 +292,19 @@ void pn_model_load(pn_model *m, const char *path) {
     }
 
     /* Advise the kernel we will stream the weights; the page cache holds the
-     * whole model after the first pass. */
-    madvise(m->map, m->map_size, MADV_WILLNEED);
+     * whole model after the first pass. All but the cold tensor, which is
+     * read a row at a time: read-ahead there would bring in the neighbours of
+     * every row a token touches, which are rows no token asked for. */
+    size_t lo, hi;
+    cold_span(m, &lo, &hi);
+    if (hi > lo) {
+        madvise(m->map, lo, MADV_WILLNEED);
+        if (hi < m->map_size)
+            madvise((char *)m->map + hi, m->map_size - hi, MADV_WILLNEED);
+        madvise((char *)m->map + lo, hi - lo, MADV_RANDOM);
+    } else {
+        madvise(m->map, m->map_size, MADV_WILLNEED);
+    }
 }
 
 /* ------------------------------------------------------------ metadata -- */
@@ -305,6 +348,7 @@ void pn_model_free(pn_model *m) {
  * forty carriage returns, and the same test covers `pinfer ... > out.txt`. */
 static void warm_progress(size_t done, size_t total, double ms) {
     static const int W = 24;
+    if (done > total) done = total;          /* the last page, counted whole */
     double frac = total ? (double)done / (double)total : 1.0;
     int fill = (int)(frac * W + 0.5);
     if (fill > W) fill = W;
@@ -330,25 +374,34 @@ double pn_model_prefault(pn_model *m) {
      * the compiler cannot drop the loop. */
     volatile uint64_t acc = 0;
     double t0 = pn_time_ms(), next = t0;
+    /* The cold tensor stays on the storage it came from (pn_bind_cold), and
+     * the bar and the rate count only what is read. */
+    size_t lo, hi;
+    cold_span(m, &lo, &hi);
+    lo = lo > m->hdr.data_off ? lo - m->hdr.data_off : 0;
+    hi = hi > m->hdr.data_off ? hi - m->hdr.data_off : 0;
+    size_t total = n - (hi - lo), done = 0;
     for (size_t i = 0; i < n; i += 4096) {
+        if (i >= lo && i < hi) continue;
         acc += (uint64_t)p[i];
+        done += 4096;
         /* checking the clock every page costs more than the page does; on a
          * slow card 1 MB is still a visible step */
         if (tty && (i & 0xFFFFF) == 0) {
             double now = pn_time_ms();
-            if (now >= next) { warm_progress(i, n, now - t0); next = now + 100.0; }
+            if (now >= next) { warm_progress(done, total, now - t0); next = now + 100.0; }
         }
     }
     (void)acc;
     double ms = pn_time_ms() - t0;
     if (tty) {
-        warm_progress(n, n, ms);
+        warm_progress(total, total, ms);
         fputc('\r', stderr);
         for (int i = 0; i < 96; i++) fputc(' ', stderr);
         fputc('\r', stderr);
         fflush(stderr);
     }
-    return ms > 0 ? (n / 1e6) / (ms / 1e3) : 0.0;
+    return ms > 0 ? (total / 1e6) / (ms / 1e3) : 0.0;
 }
 
 /* What one more token of context costs. A full-attention layer grows by one
@@ -359,7 +412,7 @@ size_t pn_kv_bytes_per_token(const pn_model *m) {
     size_t b = 0;
     for (uint32_t l = 0; l < m->n_layers; l++) {
         const pn_layer_geom *g = &m->geom[l];
-        if (g->kind == PN_LAYER_ATTN && g->window == 0)
+        if (g->kind == PN_LAYER_ATTN && g->window == 0 && g->kv_from == l)
             b += (size_t)2 * g->n_kv_heads * g->head_dim * sizeof(uint16_t);
     }
     return b;

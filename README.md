@@ -21,7 +21,7 @@ and produces a `.pnf`, which the engine mmaps and uses in place.
 
 | | |
 |---|---|
-| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (EmbeddingGemma 2's text encoder) |
+| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B, EmbeddingGemma 2's text encoder) |
 | backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `avx2` (x86-64 with AVX2 + FMA), `ref` (scalar C, any POSIX host) |
 | weight types | `q4_0`, `q4_1`, `q4_k`, `q6_k`, `q8_0`, `f32` |
 
@@ -166,6 +166,20 @@ both columns.
 | Qwen3.5-0.8B, **`q6_k`** from bf16 § ↻ | 627 MB | 620.4 MB (+37.8 state) | 181.6 tok/s | 17.7 tok/s | 19.9 tok/s |
 | Qwen3.5-2B, **`q6_k`** from bf16 § ↻ | 1555 MB | 1548.8 MB (+37.8 state) | 80.8 tok/s | 7.7 tok/s | 8.7 tok/s |
 | Qwen3.5-4B, **`q4_k`** from bf16 §, `-c 2048` | 2753 MB | 2746.0 MB (+100.6 state) | 34.3 tok/s | 4.2 tok/s | 4.6 tok/s |
+| Gemma 4 E2B, `q6_k` but `w_gate` at **`q4_k`**, from bf16 ★ | 3068 MB, 1321 MB of it left on disk | 1737.2 MB | 58.8 tok/s | 7.3 tok/s | 7.9 tok/s |
+
+★ **Gemma 4 E2B was benched on 2026-10-08 on branch `gemma4-chat`
+`60742eb`**, on `pi5c` with the protocol above (page cache dropped, one
+discarded run, five `bench --no-warm --draft 0`, medians; spread 0.7% on
+prefill, 0.6% on decode, 0.3% in the last column; 0x0 and 2400 MHz at every
+stamp, 67 °C at most). Its file is 3068 MB and the board never reads most of
+it: 1321 MB is a per-layer token table of which a token needs one 5 KB row
+([below](#talking-to-it)), so it is left on the storage and the page cache
+held 1745 MB through the runs, with 3.55 GB still available and a peak RSS
+of 1.93 GB. Decode is 95.5% of 1737 MB at 13.3 GB/s. The 8 GB board, reading
+the file off a microSD card, gives the same row (58.6 / 7.3 / 7.9 tok/s), and
+512 tokens of prose take as long with the table's rows cold as warm, within
+the 0.1 s of the 13.4 s run that `ppl` resolves, on the card and on NVMe.
 
 § **the rows marked § are K-quant builds from bf16** (see [a quantiser of our
 own](#a-quantiser-of-our-own-and-what-it-changes)), promoted on 2026-09-17 and
@@ -386,6 +400,13 @@ head's sketch, 19–73 MB, built at load.
 | Granite 4.0-350m q6_k | 289.2 MB | 86.7 | 12.5 | 14.3 | 443 MB |
 | MiniCPM5-1B q4_k/q6_k | 570.1 MB | 36.4 | 6.6 | 7.6 | 740 MB |
 | Qwen3.5-0.8B q6_k | 620.4 MB | 41.4 | 5.8 | 6.7 | 776 MB |
+| Gemma 4 E2B q6_k/q4_k ★ | 1737.2 MB | 12.9 | 2.2 | 2.4 | 1.94 GB |
+
+★ Gemma 4 E2B on the Pi 4B, 2026-10-08, branch `gemma4-chat` `60742eb`, the
+Pi 5 protocol (five runs, medians, spread 3.2% on prefill, 1.1% on decode and
+2.8% in the two-stage column, 0x0 and
+1.8 GHz at every stamp, under 61 °C), file on the USB SSD; 3.46 GB still
+available mid-run. The Pi 400 was not run.
 
 On the Pi 3 each run waited for 55 °C and ended at 58–64 °C, the clock at
 1.4 GHz at every sample and `get_throttled` showing no live bit at either
@@ -545,6 +566,7 @@ actually grows:
 | MiniCPM5-1B | 24.0 KB | 24 layers, every one of them full attention |
 | LFM2.5-350M | 12.0 KB | 16 layers, only 6 of them attention; the other 10 are a 3-tap conv whose whole state is two rows |
 | Spark-X2.5-1.7B | 14.0 KB | 3 layers in 4 are a 512-position ring and never grow |
+| Gemma 4 E2B | 6.0 KB | 35 layers, but 28 are 512-position rings and the last 20 have no cache of their own; three full-attention layers grow |
 
 At 8k of context MiniCPM5-1B's cache is 197 MB on top of its weights and
 LFM2.5's is 98 MB, while Spark's sliding layers stop counting after 512
@@ -722,6 +744,48 @@ tokens, 0.62 s on the Pi 5, where Qwen3-Embedding's 383 take 1.56 s on the
 same board and tree (2026-10-08, `pi5c`, `60b72a2`). Peak RSS 226 MB. A
 quarter of that Pi 5 time was the tanh GELU until it became a kernel
 (`pn_k_geglu_tanh`, `backend/neon-dp/CLIMB.md`, 2026-10-08).
+
+**Gemma 4 E2B** is the same block run forwards, as a chat model, with four
+things the encoder does not have. A **per-layer token table**: beside the
+projection of the input embedding, each of the 35 layers adds a 256-wide
+slice of a row looked up by the token id, 262,144 × 35 × 256 = 2.35B weights,
+more than the rest of the model. A token reads one row, so the table is the
+file's *cold* tensor (`pn_bind_cold`): load does not ask the kernel to read
+it ahead, the warm-up does not touch it, and the board pages in the rows a
+prompt uses and nothing else. **KV sharing**: the last 20 layers have no k
+or v projection and attend over the cache of the last earlier layer of their
+own kind (layer 13 for the sliding ones, 14 for the full), so they store
+nothing and get no cache (`geom.kv_from`). **A final logit softcap**, `30 ×
+tanh(logit / 30)` on every logit, which is a backend kernel
+(`pn_k_softcap`) because as scalar `tanhf` it was 1.8% of a decode token on a
+Pi 5. And the full layers rotate 128 of their 512 lanes as pairs 256 apart
+("proportional" rope), which is core's ordinary partial rotary once the
+converter has moved those lanes together and raised theta to the 1/4: a dot
+product does not care what order its lanes are in. The double-width MLP on
+the shared layers needs nothing but reading each layer's width off its
+tensor. With the tied head the embedding scale cannot be folded into the
+table, so it is a parameter (`embed_scale`).
+
+Against transformers in fp32 (on a GPU with TF32 off), an f32 file's logits
+on a 19-token chat prompt are within 0.026 of a logit (relative rms 1.2e-3,
+the fp16 KV cache's share), and on 2,100 tokens of prose, four times the
+512-position window, within 0.19, mean relative rms 5.6e-4, the argmax the
+same at 2,099 positions of 2,100 (the other a tie at 0.0024) with no drift
+along the sequence; greedy answers of 120 and 150 tokens are the same bytes,
+prompt lookup on and off. The template is `<|turn>user … <turn|>` with the
+assistant called `model`; `--think` puts `<|think|>` at the top of a system
+turn and the model reasons in `<|channel>thought … <channel|>`, which the
+generation loop shows as reasoning (`pinfer-tools template-check`: 11 of 11
+both ways, two of them Gemma's own cases). Sampling comes from the card,
+temperature 1.0, top_p 0.95, top_k 64, no repetition penalty. The two-stage
+head stays on: its gap guard is in raw logits, which the cap does not
+reorder, and its tail guard now weighs logits after the cap, as the sampler
+does; forty answers, greedy and at the card's sampling, are byte-identical to
+the exact head's, with 5265 of 5266 heads answered from the shortlist
+(`backend/neon-dp/CLIMB.md`, 2026-10-08). Images and audio are not
+converted. On raw prose this instruction-tuned model reads perplexity 27–330
+(transformers agrees to the second decimal), which is why its quantization
+was measured on chats ([below](#gemma-4-e2b-measured-on-what-it-is-for)).
 
 **Reranking.** `/v1/rerank` (the Jina/Cohere shape: `query`, `documents`,
 `top_n`, `return_documents`) answers on a file that carries `rerank.yes`.
@@ -1293,6 +1357,54 @@ has **tied embeddings already at `q8_0`**, so all of that cost is in the
 is the whole case for a bf16 → K-quant quantiser: 4.5 bits with a real scale
 search would be *smaller than `q4_1` and better*, which dissolves the table
 above instead of trading against it.
+
+### Gemma 4 E2B, measured on what it is for
+
+On raw prose an instruction-tuned model is the wrong instrument, and this
+one shows it plainly: Gemma 4 E2B reads perplexity 27–330 on the README,
+WikiText and the design brief, and over eight 2,000-token slices of them a
+`q6_k` build reads 3% *better* than `f32` and a `q4_k` build swings from
+−12% to +12% slice by slice at |t| 3–5. So the ladder was run on what the
+model writes: eight multi-turn chats it wrote itself (transformers fp32,
+pure sampling at temperature 1, each turn on the conversation so far),
+perplexity 2.3–3.4. Over its own samples a build's nll above `f32`'s
+estimates KL(f32 ‖ build), which no build can beat. Paired nll, the mean of
+the eight slices' changes, t over the slices (df 7), as `backend/neon-dp/CLIMB.md`
+asks for after a single nllcmp t proved a coin:
+
+| build | against `f32` | t | file | streamed |
+|---|---|---|---|---|
+| `q8_0` | +0.33% | 4.66 | 4928 MB | 2423 MB |
+| `q8_0`, fp32 activations (`PN_NO_I8`): the null | +0.15% | 3.21 | | |
+| `q6_k` | +0.74% | 3.28 | 3807 MB | 1871 MB |
+| `q6_k`, table `q4_k` | +0.92% | 3.31 | 3202 MB | 1871 MB |
+| **`q6_k` but `w_gate` at `q4_k`, table `q4_k`** (ships) | **+1.19%** | 2.24 | **3068 MB** | **1737 MB** |
+| `w_gate` and `w_up` at `q4_k`, rest `q6_k` | +4.83% | 6.25 | 2934 MB | 1603 MB |
+| `q4_k` (`wv`, `w_down` at `q6_k`, the default) | +12.83% | 7.43 | 2854 MB | 1523 MB |
+
+The null control - the same `q8_0` weights with fp32 against int8
+activations - reads −0.18% (t −2.17) against itself, so a few tenths of a
+percent is the floor here. `q4_k` costs this model three to five times what
+it cost the families above it, and the cost is not where Q4_K_M puts it.
+Each class alone at `q4_k` with the rest at `q6_k`:
+
+| class | costs | | class | costs |
+|---|---|---|---|---|
+| `w_up` | +3.67% | | `ple_gate` | +0.54% |
+| `ple_up` | +3.00% | | `ple_proj` | +0.28% |
+| `wo` | +2.28% | | `w_gate` | +0.26% (t 0.64) |
+| `wq` | +0.60% | | `wk` | +0.22% |
+
+`ple_up`, the per-layer embedding's way back into the residual stream, is
+14M weights and costs as much as `w_up`'s 519M. `w_gate` is the one large
+class that does not care, so it alone goes to `q4_k`: indistinguishable from
+the all-`q6_k` body (+0.26%, t 0.64) for 130 MB a token less, about 7% of
+decode. The token table costs 0.17–0.18% at `q4_k` against `q8_0` or `q6_k`
+on either body, and on a `q4_k` body a `q6_k` or `q8_0` table measures
+−0.10% and −0.09%: it stays `q4_k`, which leaves the download 1.2 GB
+smaller and reads 5 KB a token off the card where `q8_0` would read 9.5 KB.
+The tied head stays `q6_k`; `q4_k` there costs +1.22% (t 5.82). No importance
+matrix: `pinfer-tools imatrix` has no reference forward for `gemma4`.
 
 ### An embedding model is quantized differently, because its output is the vector
 
@@ -2035,11 +2147,11 @@ Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
   tokcheck). A Unigram model does not exist here; Llama 2's normalizer
   prepends a U+2581 that this flavour does not, and older Gemmas'
   tokenizers have not been checked.
-- Gemma 4 is its encoder only (EmbeddingGemma 2's text tower). The chat
-  models (E2B, E4B) need a per-layer token table, KV shared across layers
-  and a logit softcap that `arch/gemma4.c` does not have; EmbeddingGemma 2's
-  image and audio towers are not converted.
-- No vision, no audio (EmbeddingGemma 2 is text only here), no tool
+- Gemma 4 is E2B, as a text chat model, and EmbeddingGemma 2's text tower.
+  E4B is the same block and has not been converted; neither has the
+  26B-A4B, whose experts `arch/gemma4.c` does not have. Their image and
+  audio towers are not converted.
+- No vision, no audio (Gemma 4 is text only here), no tool
   calling, no JSON *schema* (JSON mode is
   permissive), no draft model (prompt lookup is the speculation here).
 - Conversion needs Python and a machine with the checkpoint on it. That is the

@@ -71,6 +71,8 @@ def main(argv=None):
     c.add_argument("--lmhead", default=None, help="type for the output projection "
                    "(default q8_0 in a q4_1 build; from a GGUF, whatever the source chose)")
     c.add_argument("--embed", default=None, help="type for the token embedding")
+    c.add_argument("--ple", default=None, help="type for Gemma 4's per-layer token table "
+                   "(default: --type)")
     c.add_argument("--imatrix", default=None, metavar="FILE.npz",
                    help="importance matrix from `pinfer-tools imatrix`, used by the "
                         "Q4_K/Q6_K encoders (--type q4_k from a checkpoint)")
@@ -272,6 +274,7 @@ def main(argv=None):
         opt = Options(wtype=_type(a.type),
                       lmhead=_type(a.lmhead) if a.lmhead else None,
                       embed=_type(a.embed) if a.embed else None,
+                      ple=_type(a.ple) if a.ple else None,
                       name=a.name, max_seq=a.max_seq,
                       meta=_meta(a.meta, revision=a.revision), source=a.source,
                       promote=[x.strip() for x in a.promote.split(",") if x.strip()]

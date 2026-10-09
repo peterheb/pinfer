@@ -109,6 +109,14 @@ CARDS = {
     "k2-horizon": {
         "base": {"temperature": 1.0, "top_p": 0.95},
     },
+    # Gemma 4's card, "Sampling Parameters": "Use the following standardized
+    # sampling configuration across all use cases: temperature=1.0, top_p=0.95,
+    # top_k=64", for thinking and not alike. Its generation_config.json says
+    # the same. The card names no repetition penalty, so it is transformers'
+    # 1.0 rather than the engine's 1.05.
+    "gemma4": {
+        "base": {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "repeat": 1.0},
+    },
 }
 
 
@@ -138,6 +146,7 @@ def family(arch, chat, name=""):
     return {tokblob.CHAT_K2: "k2-horizon",
             tokblob.CHAT_GRANITE42: "granite4.2",
             tokblob.CHAT_SMOLLM3: "smollm3",
+            tokblob.CHAT_GEMMA4: "gemma4",
             tokblob.CHAT_CHATML_THINK: "minicpm5-1b",
             tokblob.CHAT_CHATML_THINK_ALL: "minicpm5-2b"}.get(chat, "")
 

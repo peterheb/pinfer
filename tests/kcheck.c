@@ -800,6 +800,42 @@ static void check_geglu_tanh(uint32_t n, float spread) {
     free(a); free(b); free(c); free(want); free(unit);
 }
 
+/* pn_k_softcap against cap * tanh(x / cap) in double: logits over +-4 cap,
+ * a run of small ones where the 1 - e form would cancel, the specials, and
+ * a split run against the whole one. Bound: 1e-6 of the answer. */
+static void check_softcap(void) {
+    enum { N = 4096 };
+    static const float sp[] = { 0.0f, -0.0f, 1e-20f, -1e-20f, 1e-3f, -1e-3f, 3.74f, -3.76f,
+                                3.75f, -3.75f, 30.0f, -30.0f, 300.0f, -300.0f, 3.4e38f, -3.4e38f };
+    enum { S = (int)(sizeof sp / sizeof *sp) };
+    float *a = pn_alloc((N + S) * sizeof(float)), *c = pn_alloc((N + S) * sizeof(float));
+    const float cap = 30.0f;
+    for (int i = 0; i < N; i++)
+        a[i] = i < N / 4 ? frand() * 5.0f : frand() * 4.0f * cap;   /* frand: [-1, 1) */
+    for (int i = 0; i < S; i++) a[N + i] = sp[i];
+    memcpy(c, a, (N + S) * sizeof(float));
+    int bad0 = g_bad;
+    double *want = pn_alloc((N + S) * sizeof(double));
+    for (int i = 0; i < N + S; i++) want[i] = cap * tanh((double)a[i] / cap);
+    pn_k_softcap(a, N + S, cap);
+    double worst = 0;
+    for (int i = 0; i < N + S; i++) {
+        double d = fabs((double)a[i] - want[i]) - 1e-30;
+        double r = want[i] != 0 ? d / fabs(want[i]) : (d > 0 ? 1.0 : 0.0);
+        if (r > worst) worst = r;
+        if (!isfinite(a[i])) { printf("  FAIL softcap(%g) = %g\n", c[i], a[i]); g_bad++; break; }
+    }
+    if (worst > 1e-6) { printf("  FAIL softcap err %.3g of the answer\n", worst); g_bad++; }
+    float *d = pn_alloc((N + S) * sizeof(float));
+    memcpy(d, c, (N + S) * sizeof(float));
+    pn_k_softcap(d, 7, cap);
+    pn_k_softcap(d + 7, N + S - 7, cap);
+    if (memcmp(d, a, (N + S) * sizeof(float))) { printf("  FAIL softcap split\n"); g_bad++; }
+    printf("softcap n=%d cap 30 max err %.3g of the answer (7+%d split) %s\n",
+           N + S, worst, N + S - 7, g_bad == bad0 ? "ok" : "FAIL");
+    free(a); free(c); free(d); free(want);
+}
+
 /* The tails, b = 1: far below zero gelu is zero - a backend that pins its
  * exponential must not let x*e grow back with |x| - and far above it is x;
  * signed zeros keep their sign. Tolerances as above, plus an absolute 1e-30
@@ -1453,6 +1489,7 @@ int main(int argc, char **argv) {
     check_gelu_points();
     check_geglu_tanh(2048, 6.0f);  /* the EmbeddingGemma 2 MLP width */
     check_geglu_tanh(512, 16.0f);  /* its PLE gate, and a spread past the clamp */
+    check_softcap();
     check_geglu_tanh(23, 6.0f);    /* a run with a remainder at both ends */
     check_gelu_tanh_points();
     /* The grouped norm. 2560/2 is K2-Horizon-3.7B's own geometry; the rest

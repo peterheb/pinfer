@@ -405,6 +405,10 @@ void pn_k_geglu_tanh(float *a, const float *b, uint32_t n) {
     }
 }
 
+void pn_k_softcap(float *x, uint32_t n, float cap) {
+    for (uint32_t i = 0; i < n; i++) x[i] = cap * tanhf(x[i] / cap);
+}
+
 void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
                     const float *w, float *state, uint32_t C, uint32_t K,
                     uint32_t c0, uint32_t c1) {

@@ -876,6 +876,84 @@ static void render_mimo(pn_chat *c, int gen) {
     }
 }
 
+/* ------------------------------------------------------------- gemma 4 -- */
+/*
+ * Gemma 4 writes its turns as "<|turn>role\n ... <turn|>\n", calls the
+ * assistant "model", and opens every prompt with <bos> from the template
+ * itself. What is easy to get wrong:
+ *
+ *   - thinking is a token, <|think|>, at the top of a system turn. With
+ *     thinking on there is a system turn even when the conversation has no
+ *     system message; with it off and no system message there is none.
+ *   - the model reasons in "<|channel>thought\n ... <channel|>" and then
+ *     answers. A model turn replayed from the transcript has every such block
+ *     cut out of it (the Jinja's strip_thinking: each piece between <channel|>
+ *     markers keeps what precedes a <|channel>) and is trimmed; a user or
+ *     system turn is only trimmed.
+ *   - two model turns in a row are one turn: the first is not closed and the
+ *     second not opened.
+ *   - the generation prompt is "<|turn>model\n" whatever thinking says; E2B
+ *     writes no empty thought block with thinking off, so nothing follows.
+ */
+static size_t rtrim_ws(const char *s, size_t n) {
+    while (n && isspace((unsigned char)s[n - 1])) n--;
+    return n;
+}
+
+static void app_trimmed_ws(pn_chat *c, const char *s, size_t n) {
+    while (n && isspace((unsigned char)*s)) { s++; n--; }
+    app_n(c, s, rtrim_ws(s, n));
+}
+
+/* strip_thinking, into a scratch string that is then trimmed */
+static void app_gemma4_model(pn_chat *c, const char *m) {
+    size_t cap = strlen(m) + 1, len = 0;
+    char *out = pn_alloc(cap);
+    const char *part = m;
+    for (;;) {
+        const char *end = strstr(part, "<channel|>");
+        size_t plen = end ? (size_t)(end - part) : strlen(part);
+        const char *open = NULL;
+        for (const char *p = part; p + 10 <= part + plen; p++)
+            if (!memcmp(p, "<|channel>", 10)) { open = p; break; }
+        size_t keep = open ? (size_t)(open - part) : plen;
+        memcpy(out + len, part, keep);
+        len += keep;
+        if (!end) break;
+        part = end + 10;                      /* strlen("<channel|>") */
+    }
+    app_trimmed_ws(c, out, len);
+    free(out);
+}
+
+static void render_gemma4(pn_chat *c, int gen) {
+    app(c, "<bos>");
+    const char *sys = lead_system(c);
+    if (c->thinking || sys) {
+        app(c, "<|turn>system\n");
+        if (c->thinking) app(c, "<|think|>\n");
+        if (sys) app_trimmed_ws(c, sys, strlen(sys));
+        app(c, "<turn|>\n");
+    }
+    const char *prev = NULL;
+    for (int i = sys ? 1 : 0; i < c->n; i++) {
+        const char *r = c->msgs[i].role, *m = c->msgs[i].content;
+        if (!strcmp(r, "tool")) continue;
+        int model = !strcmp(r, "assistant");
+        if (!(model && prev && !strcmp(prev, "assistant"))) {
+            app(c, "<|turn>"); app(c, model ? "model" : r); app(c, "\n");
+        }
+        if (model) app_gemma4_model(c, m);
+        else app_trimmed_ws(c, m, strlen(m));
+        const char *next = NULL;
+        for (int j = i + 1; j < c->n && !next; j++)
+            if (strcmp(c->msgs[j].role, "tool")) next = c->msgs[j].role;
+        if (!(model && next && !strcmp(next, "assistant"))) app(c, "<turn|>\n");
+        prev = r;
+    }
+    if (gen) app(c, "<|turn>model\n");
+}
+
 /* ------------------------------------------------------------ dispatch -- */
 
 static const char *user_open(uint32_t id) {
@@ -885,6 +963,7 @@ static const char *user_open(uint32_t id) {
     case PN_CHAT_GRANITE: return GRANITE_SOR "user" GRANITE_EOR;
     case PN_CHAT_K2:
     case PN_CHAT_K2_NOBOS: return K2_START "user";
+    case PN_CHAT_GEMMA4:  return "<|turn>user";
     default:              return IM_START "user";
     }
 }
@@ -905,12 +984,13 @@ const char *pn_chat_name(uint32_t chat_id) {
     case PN_CHAT_K2:           return "k2";
     case PN_CHAT_K2_NOBOS:     return "k2-nobos";
     case PN_CHAT_MIMO:         return "mimo";
+    case PN_CHAT_GEMMA4:       return "gemma4";
     default:                   return "?";
     }
 }
 
 /* The reasoning block each template writes, for the generation loop to watch.
- * Every one of them spells the markers <think> and </think>; what differs is
+ * Every one but Gemma 4 spells the markers <think> and </think>; what differs is
  * whether the generation prompt has already opened the block (the model then
  * never writes the opening marker) and what follows the closing one.
  *
@@ -975,6 +1055,16 @@ int pn_chat_think_spec(uint32_t chat_id, int thinking, const char *effort,
         if (!thinking) return 0;
         sp->force_post = "";
         return 1;
+    /* Gemma 4 spells its block "<|channel>thought\n ... <channel|>": the
+     * model opens it itself, the word after the marker is scaffolding, and
+     * the answer follows the close directly */
+    case PN_CHAT_GEMMA4:
+        if (!thinking) return 0;
+        sp->open = "<|channel>";
+        sp->open_tail = "thought\n";
+        sp->close = "<channel|>";
+        sp->force_post = "";
+        return 1;
     default:
         return 0;                 /* no reasoning block in this family */
     }
@@ -998,6 +1088,7 @@ const char *pn_chat_render(pn_chat *c, int add_generation_prompt) {
     case PN_CHAT_K2:           render_k2(c, add_generation_prompt, 1); break;
     case PN_CHAT_K2_NOBOS:     render_k2(c, add_generation_prompt, 0); break;
     case PN_CHAT_MIMO:         render_mimo(c, add_generation_prompt); break;
+    case PN_CHAT_GEMMA4:       render_gemma4(c, add_generation_prompt); break;
     default: pn_die("chat template %u is not one this build knows", c->id);
     }
     return c->buf;

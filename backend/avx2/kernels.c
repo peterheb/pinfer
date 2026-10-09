@@ -1447,6 +1447,34 @@ static inline __m256 pn_geglu_tanh8(__m256 x, __m256 b) {
 /* a = gelu_tanh(a) * b, the tail through a zero-padded vector as above.
  * EmbeddingGemma 2 on the 9950X, `pinfer embed` over 517 tokens: see
  * backend/avx2/CLIMB.md, 2026-10-08. */
+/* cap * tanh(x / cap), eight lanes: neon-dp's softcap4, line for line. */
+static inline __m256 pn_softcap8(__m256 x, __m256 cap, __m256 inv) {
+    const __m256 one = _mm256_set1_ps(1.0f), sign = _mm256_set1_ps(-0.0f);
+    __m256 u = _mm256_mul_ps(x, inv), a = _mm256_andnot_ps(sign, u);
+    __m256 e = pn_exp8(_mm256_mul_ps(a, _mm256_set1_ps(-2.0f)));
+    __m256 big = _mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e));
+    __m256 a2 = _mm256_mul_ps(a, a);
+    __m256 p = _mm256_set1_ps(-17.0f / 315.0f);
+    p = _mm256_fmadd_ps(p, a2, _mm256_set1_ps(2.0f / 15.0f));
+    p = _mm256_fmadd_ps(p, a2, _mm256_set1_ps(-1.0f / 3.0f));
+    __m256 small = _mm256_fmadd_ps(_mm256_mul_ps(a, a2), p, a);
+    __m256 t = _mm256_blendv_ps(big, small, _mm256_cmp_ps(a, _mm256_set1_ps(0.125f), _CMP_LT_OQ));
+    t = _mm256_or_ps(t, _mm256_and_ps(sign, u));
+    return _mm256_mul_ps(cap, t);
+}
+
+void pn_k_softcap(float *x, uint32_t n, float cap) {
+    __m256 c = _mm256_set1_ps(cap), inv = _mm256_set1_ps(1.0f / cap);
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) _mm256_storeu_ps(x + i, pn_softcap8(_mm256_loadu_ps(x + i), c, inv));
+    if (i < n) {
+        float t[8] = { 0 };
+        for (uint32_t j = 0; i + j < n; j++) t[j] = x[i + j];
+        _mm256_storeu_ps(t, pn_softcap8(_mm256_loadu_ps(t), c, inv));
+        for (uint32_t j = 0; i + j < n; j++) x[i + j] = t[j];
+    }
+}
+
 void pn_k_geglu_tanh(float *a, const float *b, uint32_t n) {
     uint32_t i = 0;
     for (; i + 8 <= n; i += 8)
