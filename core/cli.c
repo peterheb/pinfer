@@ -692,11 +692,18 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
  * flag turns it off, because piping through cat already does that.
  * NO_COLOR (no-color.org) and TERM=dumb still get the markup taken out,
  * just without escapes. */
+static int no_color(void) {
+    const char *nc = getenv("NO_COLOR"), *term = getenv("TERM");
+    return (nc && *nc) || (term && !strcmp(term, "dumb"));
+}
+
+/* Escapes go to a terminal that has not asked for none: the dimmed
+ * reasoning, the /new hints and the rendered Markdown all ask this. */
+static int color(int fd) { return isatty(fd) && !no_color(); }
+
 static unsigned md_flags(const opts *o) {
     if (o->raw || o->json || !isatty(STDOUT_FILENO)) return 0;
-    const char *nc = getenv("NO_COLOR"), *term = getenv("TERM");
-    int plain = (nc && *nc) || (term && !strcmp(term, "dumb"));
-    return PN_MD_URLS | (plain ? 0u : (unsigned)PN_MD_ANSI);
+    return PN_MD_URLS | (no_color() ? 0u : (unsigned)PN_MD_ANSI);
 }
 
 static int cmd_model(int argc, char **argv, int force_chat) {
@@ -722,7 +729,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
     int max_tok = (int)c->max_ctx + 16;
     runner r = { &m, c, s, o.n_predict, 1, o.stats, o.show_top,
                  has_think ? &th : NULL, o.think_budget,
-                 has_think && isatty(STDOUT_FILENO), md_flags(&o), o.draft,
+                 has_think && color(STDOUT_FILENO), md_flags(&o), o.draft,
                  o.draft > 0 ? pn_alloc((size_t)max_tok * sizeof(int32_t)) : NULL,
                  0, max_tok, jm };
     int32_t *toks = pn_alloc((size_t)max_tok * sizeof(int32_t));
@@ -786,7 +793,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
         pn_think_spec probe;
         int can_think = pn_chat_think_spec(m.chat_id, 1, o.effort, &probe);
         int always    = pn_chat_think_spec(m.chat_id, 0, o.effort, &probe);
-        int tty = isatty(STDERR_FILENO);
+        int tty = color(STDERR_FILENO);
         #define CMD(s) (tty ? "\033[36m" s "\033[0m" : s)
         char thk[64] = "";
         if (can_think && !always)
@@ -839,7 +846,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
              * asked again each turn rather than once at startup */
             has_think = pn_chat_think_spec(m.chat_id, pn_chat_thinking(ch), o.effort, &th);
             r.think = has_think ? &th : NULL;
-            r.dim = has_think && isatty(STDOUT_FILENO);
+            r.dim = has_think && color(STDOUT_FILENO);
 
             g_interrupt = 0;
             int n = pn_tok_encode(m.tok, feed, -1, toks, max_tok);
