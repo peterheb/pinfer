@@ -11,6 +11,7 @@
 #   make check-inline             the inline budget is still on (see LTOFLAGS)
 #   make check-snap               snapshot / restore over the model files
 #   make check-json               JSON mode: the automaton, then real answers
+#   make check-md-sanitize        the chat Markdown renderer under ASan/UBSan
 #   make check-kquant             the CUDA K-quant encoder writes numpy's bytes
 #   make check-native             the rest, on the board
 #   make remote HOST=pi           rsync + make + bench over ssh
@@ -183,6 +184,19 @@ tests/fp16check: tests/fp16check.c core/pnf.h
 tests/kcheck: tests/kcheck.c $(KCHECK_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/kcheck.c $(KCHECK_OBJ) $(LDFLAGS)
 
+# The chat's Markdown renderer on its own: no engine, no model.
+tests/mdcheck: tests/mdcheck.c core/mdterm.c core/mdterm.h
+	$(CC) $(CFLAGS) $(INC) -o $@ tests/mdcheck.c core/mdterm.c
+
+# The same checks under strict C11 with ASan and UBSan: the renderer reads
+# untrusted model output into fixed buffers, which is where an off-by-one
+# would live. Not in `check`, since not every board's gcc ships the runtimes.
+check-md-sanitize:
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Wpedantic -Werror \
+	      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+	      $(INC) -o tests/mdcheck-san tests/mdcheck.c core/mdterm.c
+	./tests/mdcheck-san
+
 tests/membw: tests/membw.c
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/membw.c $(LDFLAGS)
 
@@ -248,10 +262,12 @@ tests/jsoncheck: tests/jsoncheck.c $(ENGINE_OBJ)
 check: check-c check-snap check-json check-adapters check-python
 
 # The half that needs nothing but a compiler, and so runs anywhere: the fp16
-# converter and every kernel against ref. Neither reads a model.
-check-c: check-inline tests/fp16check tests/kcheck
+# converter, every kernel against ref, and the chat's Markdown renderer. None
+# reads a model.
+check-c: check-inline tests/fp16check tests/kcheck tests/mdcheck
 	./tests/fp16check
 	./tests/kcheck
+	./tests/mdcheck
 
 # Is the inline budget still on? The old check for this was
 #
@@ -446,7 +462,8 @@ clean:
 	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d core/webpage.h \
 	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/chunkbench tests/draftbench \
 	      tests/jsoncheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
-	      tests/isabench tests/resident tests/q4kbench tests/rowhole tests/pmu
+	      tests/isabench tests/resident tests/q4kbench tests/rowhole tests/pmu \
+	      tests/mdcheck tests/mdcheck-san
 
 -include $(wildcard core/*.d arch/*.d backend/*/*.d)
-.PHONY: clean check check-c check-inline check-snap check-json check-adapters check-kquant check-python check-native remote
+.PHONY: clean check check-c check-md-sanitize check-inline check-snap check-json check-adapters check-kquant check-python check-native remote

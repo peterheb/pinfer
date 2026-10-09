@@ -12,6 +12,8 @@
 /tests/chunkbench
 /tests/draftbench
 /tests/jsoncheck
+/tests/mdcheck
+/tests/mdcheck-san
 /tests/tokcheck
 __pycache__/
 *.egg-info/
