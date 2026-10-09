@@ -200,3 +200,33 @@ readable against what the tree does now.
   string would have reopened the reasoning block. The mask now refuses every
   added token, a token drawn under the mask is never read as a marker, and
   stop strings are not looked for in a constrained answer.
+
+## Reasoning before the JSON (2026-10-09)
+
+Refusing every added token closed a door the reasoning used. Where the
+generation prompt opens the block (Qwen3.5, Granite 4.2, LFM2.5-thinking,
+K2) the mask is off from the first token and back on at the close marker,
+so those models reasoned under JSON mode as before. Where the model opens
+the block itself (Gemma 4's `<|channel>`, SmolLM3's and MiMo's `<think>`)
+the open marker is an added token, the mask refused it, and
+`reasoning_effort` meant nothing: on Gemma 4 E2B a JSON request with
+thinking on came back byte-identical to one with it off.
+
+- **One exception in the mask, from the chat table.** `core/generate.c`
+  lets the template's open marker (`pn_think_spec.open`, one token in
+  every family here) through the mask while no byte of the value has been
+  accepted (`pn_json_mode_started`) and no block has opened in this
+  generation. Drawing it opens the block, the reasoning runs unconstrained,
+  and the mask returns at the close. A token the mask admitted is still
+  data, and a closed block cannot reopen, so marker text inside the value
+  stays data as before.
+- **A budget that runs out closes the block and the JSON follows**, the
+  same forced close as without JSON mode.
+- **Under a token cap the reasoning gets half.** Allowing the block exposed
+  the cap: llmprobe 0.6.16 asks for JSON at `max_tokens` 128 (256 for the
+  markers) with `reasoning_effort: medium`, whose budget is 384, and gives
+  Gemma 4 no headroom because it does not think unasked. The block ran to
+  the cap and the content was empty: JSON mode, json_schema strict and the
+  marker test all failed. Under JSON mode the reasoning and its closing
+  text now get at most half the cap; the probe's JSON requests then think
+  40 and 104 tokens, are cut, and answer.

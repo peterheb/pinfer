@@ -688,6 +688,7 @@ void   pn_json_mode_reset(pn_json_mode *jm);
 void   pn_json_mode_mask(pn_json_mode *jm, float *logits);
 void   pn_json_mode_accept(pn_json_mode *jm, int32_t tok);
 int    pn_json_mode_done(const pn_json_mode *jm);     /* the value has closed */
+int    pn_json_mode_started(const pn_json_mode *jm);  /* a byte of it is written */
 size_t pn_json_mode_bytes(const pn_json_mode *jm);
 double pn_json_mode_build_ms(const pn_json_mode *jm);
 int    pn_json_mode_rows(const pn_json_mode *jm);

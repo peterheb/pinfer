@@ -1047,6 +1047,12 @@ double pn_json_mode_build_ms(const pn_json_mode *jm) { return jm->build_ms; }
 int    pn_json_mode_rows(const pn_json_mode *jm) { return jm->n_rows; }
 int    pn_json_mode_maybe(const pn_json_mode *jm) { return jm->n_maybe_all; }
 int    pn_json_mode_done(const pn_json_mode *jm) { return jm_complete(&jm->st); }
+/* The start state is the only one with a value expected at depth 0 - a comma
+ * puts the next value inside a container - and the mask refuses whitespace
+ * there, so no token can have been accepted while this holds. */
+int    pn_json_mode_started(const pn_json_mode *jm) {
+    return !(jm->st.phase == JP_VALUE && jm->st.depth == 0);
+}
 
 /* Does this token's run finish from where we actually are? For the few tokens
  * whose answer a row could not hold, and for every token in the deep-nesting
