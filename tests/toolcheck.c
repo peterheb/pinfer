@@ -1,6 +1,7 @@
 /* Tool calling, against what the template writes and what the model writes.
  *
  *     ./tests/toolcheck models/qwen3.5-0.8b.pnf models/granite-4.0-1b.pnf
+ *     ./tests/toolcheck --cost models/qwen3.5-0.8b.pnf
  *
  * The unit half needs no model: Python's json.dumps spelling of numbers and
  * strings (core/chat_tools.c), against outputs taken from CPython 3.12, and
@@ -23,6 +24,9 @@
  *     arguments parse and are valid under that tool's schema (the walker in
  *     core/jsonmode.c, run on the whole document); false yields one call.
  *   - "none" on a prompt that asks for the tool: no call token, no opener.
+ *
+ * --cost is the price of the mask per step, over the states a replayed call
+ * goes through, against the same model's plain decode step.
  */
 #include "pinfer.h"
 #include "json.h"
@@ -476,11 +480,87 @@ static void check_file(const char *path) {
     pn_model_free(&m);
 }
 
+/* --cost: the mask on its own, over the states the template's replays go
+ * through, against a plain decode step of the same model. The min of five
+ * passes, as tests/jsoncheck does it; the logits are cleared before every
+ * mask so no step inherits the last one's refusals. */
+static void cost(const char *path) {
+    pn_model m;
+    pn_model_load(&m, path);
+    pn_model_prefault(&m);
+    pn_tool_table *tt = pn_tool_table_new(&m);
+    if (!tt) { printf("skip --cost %s: no tool calls here\n", path); pn_model_free(&m); return; }
+    pn_ctx *c = pn_ctx_new(&m, CTX);
+    pn_json_doc d;
+    pn_json_parse(&d, strdup(TOOLS), 1);
+
+    /* a decode step: 64 tokens of prose, greedy, no drafting */
+    double step = 0;
+    for (int trial = 0; trial < 4; trial++) {
+        pn_sampler_cfg sc = { .temperature = 0.0f, .top_p = 1.0f, .repeat_penalty = 1.0f };
+        pn_chat *ch = pn_chat_new(m.chat_id);
+        pn_chat_add(ch, "user", "Describe a river in a paragraph.");
+        int32_t toks[512];
+        int n = pn_tok_encode(m.tok, pn_chat_render(ch, 1), m.bos_id, toks, 512);
+        pn_ctx_reset(c);
+        pn_sampler *s = pn_sampler_new(&sc, m.vocab);
+        pn_gen *g = pn_gen_new(c, s, 64, 0);
+        pn_gen_set_draft(g, 0);
+        pn_gen_prompt(g, toks, n);
+        int32_t out[PN_CHUNK];
+        while (pn_gen_step(g, out, PN_CHUNK)) {}
+        double ms = g->ms_decode / g->n_tokens;
+        if (trial && (!step || ms < step)) step = ms;
+        pn_gen_free(g); pn_sampler_free(s); pn_chat_free(ch);
+    }
+
+    float *lg = pn_alloc((size_t)m.vocab * sizeof(float));
+    int nr = (int)(sizeof REPLAY / sizeof REPLAY[0]);
+    double best = 0, worst = 0;
+    int steps = 0;
+    for (int trial = 0; trial < 5; trial++) {
+        double t0 = pn_time_ms(), slow = 0;
+        steps = 0;
+        for (int k = 0; k < nr; k++) {
+            char *turn = rendered_turn(&m, k, 1);
+            int32_t toks[2048];
+            int n = pn_tok_encode(m.tok, turn, -1, toks, 2048);
+            pn_tool_mode *tm = mode(tt, &d, PN_TOOLS_REQUIRED, NULL, 1);
+            for (int i = 0; i < n && !is_stop(&m, toks[i]); i++) {
+                memset(lg, 0, (size_t)m.vocab * sizeof(float));
+                double a = pn_time_ms();
+                pn_tool_mode_mask(tm, lg);
+                double one = pn_time_ms() - a;
+                if (one > slow) slow = one;
+                pn_tool_mode_accept(tm, toks[i]);
+                steps++;
+            }
+            pn_tool_mode_free(tm);
+            free(turn);
+        }
+        double us = (pn_time_ms() - t0) * 1000.0 / steps;
+        if (!best || us < best) { best = us; worst = slow * 1000.0; }
+    }
+    printf("cost %s: the mask %.0f us per step on average over %d steps of replayed calls, "
+           "%.0f us at worst; %.1f%% of a %.2f ms decode step\n",
+           path, best, steps, worst, 100.0 * best / (step * 1000.0), step);
+    free(lg);
+    pn_json_free(&d);
+    pn_ctx_free(c);
+    pn_tool_table_free(tt);
+    pn_model_free(&m);
+}
+
 int main(int argc, char **argv) {
     printf("backend: %s\n", pn_backend_name);
     unit_dumps();
     unit_anyof();
     for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--cost")) {
+            if (i + 1 < argc && access(argv[i + 1], R_OK) == 0) cost(argv[++i]);
+            else { printf("skip --cost: no model\n"); i++; }
+            continue;
+        }
         if (access(argv[i], R_OK) != 0) { printf("skip %s: not here\n", argv[i]); continue; }
         check_file(argv[i]);
     }
