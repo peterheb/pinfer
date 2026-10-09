@@ -329,8 +329,10 @@ static float dot_q4_i8(const void *row, uint32_t cols,
         int32_t isum = 0;
         for (int j = 0; j < PN_QK / 2; j++)
             isum += (int32_t)(w1[j] & 15) * a1[j] + (int32_t)(w1[j] >> 4) * a1[j + 16];
-        r += pn_k_f16_to_f32(wd[b]) * xd[b] * (float)isum
-           + pn_k_f16_to_f32(wm[b]) * xs[b];
+        /* two statements, as pn_dot_row has them: a prompt's leftover q4_1
+         * row comes here at T = 1 and through pn_dot_row in a chunk */
+        r += pn_k_f16_to_f32(wd[b]) * xd[b] * (float)isum;
+        r += pn_k_f16_to_f32(wm[b]) * xs[b];
     }
     return r;
 }
@@ -709,7 +711,7 @@ static void pack_row_q8(uint8_t *pq, float *pd, const char *row,
 
 /* a packed q4_1 byte holds weights 2k and 2k+1, so the unpack interleaves */
 static void pack_row_q41(uint8_t *pq, float *pd, float *pm, const char *row,
-                         uint32_t cols, uint32_t r) {
+                         uint32_t cols, uint32_t r, int deint) {
     const uint32_t nb = cols / PN_QK;
     const uint16_t *wd = (const uint16_t *)row;
     const uint8_t *wq = (const uint8_t *)row + pn_q4_qoff(cols);
@@ -721,8 +723,13 @@ static void pack_row_q41(uint8_t *pq, float *pd, float *pm, const char *row,
         __m128i p = _mm_loadu_si128((const __m128i *)(wq + (size_t)b * (PN_QK / 2)));
         __m128i lo = _mm_and_si128(p, lom);
         __m128i hi = _mm_and_si128(_mm_srli_epi16(p, 4), lom);
-        _mm_storeu_si128((__m128i *)blk, _mm_unpacklo_epi8(lo, hi));
-        _mm_storeu_si128((__m128i *)(blk + 16), _mm_unpackhi_epi8(lo, hi));
+        if (deint) {   /* activations [evens][odds]: the halves as they come */
+            _mm_storeu_si128((__m128i *)blk, lo);
+            _mm_storeu_si128((__m128i *)(blk + 16), hi);
+        } else {
+            _mm_storeu_si128((__m128i *)blk, _mm_unpacklo_epi8(lo, hi));
+            _mm_storeu_si128((__m128i *)(blk + 16), _mm_unpackhi_epi8(lo, hi));
+        }
         pack_blk(pq, r, b, blk);
     }
 }
@@ -809,11 +816,11 @@ static void pack_row_q6k(uint8_t *pq, float *pd, const char *row,
 }
 
 static void pack_panel(uint8_t *pq, float *pd, float *pm, const char *base,
-                       size_t row_bytes, uint32_t type, uint32_t cols) {
+                       size_t row_bytes, uint32_t type, uint32_t cols, int deint) {
     for (uint32_t r = 0; r < PN_PR; r++) {
         const char *row = base + (size_t)r * row_bytes;
         switch (type) {
-        case PN_Q4_1: pack_row_q41(pq, pd, pm, row, cols, r); break;
+        case PN_Q4_1: pack_row_q41(pq, pd, pm, row, cols, r, deint); break;
         case PN_Q4_0: pack_row_q40(pq, pd, pm, row, cols, r); break;
         case PN_Q4_K: pack_row_q4k(pq, pd, pm, row, cols, r); break;
         case PN_Q6_K: pack_row_q6k(pq, pd, row, cols, r);     break;
@@ -1022,10 +1029,14 @@ size_t pn_k_scratch_bytes(uint32_t widest_cols) {
 
 /* ---------------------------------------------------------- int8 gemm --- */
 
-void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
-                  const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
-                  const pn_act8 *a, void *scratch) {
+/* `panel`: the prefill panel at every T, T = 1 included (pn_k_gemm_i8_panel);
+ * then q4_1's activations are [evens][odds] wherever pn_k_act_deinterleave
+ * said so, and the panel and the leftover rows read them that way. */
+static void gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
+                    const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
+                    const pn_act8 *a, void *scratch, int panel) {
     if (r0 >= r1) return;
+    const int deint = pn_k_act_deinterleave(type, a->T);
     const char *wb = (const char *)w;
     const int q4 = (type != PN_Q8_0);      /* unsigned nibbles and a min term */
     const uint32_t nb = cols / PN_QK;
@@ -1040,7 +1051,7 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
      * per sixteen of them and is why this type touches `ab` at all. */
     if (type == PN_Q6_K) {
         const uint32_t nu = cols / 16;
-        if (a->T == 1) {
+        if (a->T == 1 && !panel) {
             q6k_act_bias(ab, a->q, cols);
             for (uint32_t r = r0; r < r1; r++)
                 out[r] = dot_q6k_i8(wb + (size_t)r * row_bytes, cols, ab, a->q, a->d);
@@ -1060,7 +1071,7 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
             uint32_t r = r0;
             for (; r + PN_PR <= r1; r += PN_PR) {
                 pack_panel(pq, pd6, NULL, wb + (size_t)r * row_bytes,
-                           row_bytes, PN_Q6_K, cols);
+                           row_bytes, PN_Q6_K, cols, 0);
                 panel_gemm_q6k(o, out_stride, r, nu, pq, pd6, ab, nu, &sub);
             }
             /* the rows a split leaves over: the decode dot per column, which
@@ -1079,7 +1090,7 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
 
     /* Decode: one column, so nothing can amortise an unpack — mask the
      * nibbles inside the multiply and keep the row in registers. */
-    if (a->T == 1) {
+    if (a->T == 1 && !panel) {
         for (uint32_t r = r0; r < r1; r++) {
             const void *row = wb + (size_t)r * row_bytes;
             out[r] = type == PN_Q4_1 ? dot_q4_i8(row, cols, a->q, a->d, a->s)
@@ -1095,7 +1106,7 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
     float *pm = pd + (size_t)nb * PN_PR;
     uint32_t r = r0;
     for (; r + PN_PR <= r1; r += PN_PR) {
-        pack_panel(pq, pd, pm, wb + (size_t)r * row_bytes, row_bytes, type, cols);
+        pack_panel(pq, pd, pm, wb + (size_t)r * row_bytes, row_bytes, type, cols, deint);
         if (q4) panel_gemm(out, out_stride, r, nb, pq, pd, pm, a, 1);
         else    panel_gemm(out, out_stride, r, nb, pq, pd, pm, a, 0);
     }
@@ -1111,19 +1122,37 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
         const char *row = wb + (size_t)r * row_bytes;
         const uint16_t *wd = (const uint16_t *)row;
         const uint8_t *w8 = NULL;
-        if (type == PN_Q4_1) { unpack_q4_row(wbuf, row, cols); w8 = wbuf; }
+        if (type == PN_Q4_1 && !deint) { unpack_q4_row(wbuf, row, cols); w8 = wbuf; }
         else if (type == PN_Q8_0) w8 = (const uint8_t *)row + pn_q8_qoff(cols);
         for (uint32_t t = 0; t < a->T; t++) {
             const int8_t *xq = a->q + (size_t)t * a->q_stride;
             const float  *xd = a->d + (size_t)t * a->b_stride;
             const float  *xs = a->s + (size_t)t * a->b_stride;
             out[(size_t)t * out_stride + r] =
-                  type == PN_Q4_1 ? pn_dot_row(w8, wd, wd + nb, 1, nb, xq, xd, xs)
+                  type == PN_Q4_1 ? (deint ? dot_q4_i8(row, cols, xq, xd, xs)
+                                           : pn_dot_row(w8, wd, wd + nb, 1, nb, xq, xd, xs))
                 : type == PN_Q4_0 ? dot_q40_i8(row, cols, xq, xd, xs)
                 : type == PN_Q4_K ? dot_q4k_i8(row, cols, xq, xd, xs)
                                   : pn_dot_row(w8, wd, NULL, 0, nb, xq, xd, NULL);
         }
     }
+}
+
+void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
+                  const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
+                  const pn_act8 *a, void *scratch) {
+    gemm_i8(out, out_stride, r0, r1, w, row_bytes, type, cols, a, scratch, 0);
+}
+
+/* A prompt position: the panel, whose answer for a column does not depend on
+ * how many came with it, where the decode dots above add a row's blocks four
+ * to a vector and fold them at the end (backend/kernels.h, pn_ctx's
+ * panel_order). The decode dots stay as they were: avx2 is exempt from ref's
+ * order there while backend/avx2/CLIMB.md "One order" is open. */
+void pn_k_gemm_i8_panel(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
+                        const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
+                        const pn_act8 *a, void *scratch) {
+    gemm_i8(out, out_stride, r0, r1, w, row_bytes, type, cols, a, scratch, 1);
 }
 
 /* The head's scattered rows, one at a time through the gemm. */

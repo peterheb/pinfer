@@ -306,6 +306,17 @@ typedef struct pn_ctx {
     float shortlist_temp, shortlist_repeat, shortlist_presence;
     struct pn_head *head;          /* the sketch, built on first use */
 
+    /* A prompt's int8 matmuls in the backend's prefill-panel order at every
+     * chunk length, T = 1 included (pn_k_gemm_i8_panel), with prefill's row
+     * split. Where a backend's decode kernels add a row up in another order
+     * than its panel (backend/kernels.h), this is what makes a prompt
+     * position the same bits cold, inside a prefill chunk, and warm,
+     * re-forwarded alone after a prefix reuse. The generation loop sets it
+     * around a prompt's forward (pn_gen_prompt); decode never has it, so on
+     * such a backend a previous answer the context decoded is not the same
+     * bits as that answer prefilled from cold as part of a later prompt. */
+    int panel_order;
+
     /* adapters (core/adapters.c) */
     const struct pn_steer *steer;
     float steer_scale;

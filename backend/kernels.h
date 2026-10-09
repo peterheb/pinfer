@@ -55,6 +55,19 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                   const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
                   const pn_act8 *a, void *scratch);
 
+/* The same product in the backend's prefill-panel order at every T, T = 1
+ * included, from the same activations pn_k_gemm_i8 takes (quantised as
+ * pn_k_act_deinterleave says for this T). A column's answer must not depend
+ * on T or on the rows around it in the call, so a prompt position computes
+ * to the same bits in a cold prefill chunk and re-forwarded alone on a warm
+ * request (core/forward.c, pn_ctx.panel_order). A backend whose
+ * pn_k_gemm_i8 is in ref's order on every path already is that, and defines
+ * this as a call to it; tests/kcheck holds every backend to T-independence
+ * here, exemptions or not. */
+void pn_k_gemm_i8_panel(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
+                        const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
+                        const pn_act8 *a, void *scratch);
+
 /* out[rows[i]] for i < n, against one activation column (a->T == 1): the
  * value pn_k_gemm_i8 writes for that row, bit for bit, for rows that are not
  * a run. The two-stage head (core/head.c) is the caller, with the few

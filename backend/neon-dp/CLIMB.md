@@ -11601,3 +11601,38 @@ four rows side by side, o2; two rows, p1) and one row with a scalar chain
 and would be again; q4_k and q6_k are the files that carry the loss
 (llama-3.2-1b -9.6%, minicpm5-1b -12.8% in the first round's engine table).
 The kernels of p1 and p2 are not in the tree; this backend stays exempt.
+
+### The fallback: a prompt in the panel's order (2026-10-09)
+
+What the user approved for a backend whose decode cannot take ref's order
+for free: every prompt matmul goes through `pn_k_gemm_i8_panel` (new in
+kernels.h) - this backend's prefill panel at every T, T = 1 included, with
+prefill's row split - so a prompt position is the same bits cold, in a
+prefill chunk, and warm, re-forwarded alone after a prefix reuse. Decode,
+verify chunks and the head keep their kernels (`pn_ctx.panel_order`, set by
+`pn_gen_prompt`). kcheck holds every backend's panel entry to
+T-independence (`prompt order: 0`), exemption or not.
+
+pi5c, `pinfer serve`, a fresh server per binary, three prompts each cold
+(after a different prompt) then warm, 8 tokens, A = main, B = fallback,
+alternating rounds, medians of 12 (Llama) and 6 (E2B), ms:
+
+| file | cold prefill A / B | warm prefill A / B | decode ms/token A / B |
+|---|---|---|---|
+| llama-3.2-1b | 293 / 295 | **58 / 100** | 53.3 / 52.7 |
+| gemma-4-e2b | 592.5 / 663.5 | **126.5 / 246** | 127.6 / 127.2 |
+
+So a warm request pays about one more decode step's worth (+42 ms Llama,
++120 ms E2B): its re-forwarded token runs the panel's repack of every
+weight for one column. A cold E2B request pays +70 ms because its prompt
+ends in a short chunk (serve forwards the generation-prompt tail after its
+snapshot point separately) that now takes the panel instead of gemm_small /
+the K-quant dots. `pinfer bench` (no prompt flag) A B B A x 2, decode tok/s:
+llama 15.0 / 14.9-15.1, minicpm5-1b 21.9-22.1 / 21.9, lfm2.5-1.2b 17.1-17.5
+/ 17.1-17.5, prefill level. Cold == warm logprobs identical on Llama-3.2-1B
+and Gemma 4 E2B (48 tokens, top 5), where main differed.
+
+A cheaper short-T path exists if the cost matters: the first round's exact
+per-column kernels (branch `int8-exact`, e5f21c0, 10-16% over decode a
+column) as the panel entry's T <= 3 path would make a warm request ~+10%
+of one step instead of ~+80-95%.

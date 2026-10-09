@@ -290,6 +290,7 @@ static int g_exact_quiet = 0;    /* an exempt backend: the totals line only */
 static int exact_exempt(void) {
     return !strcmp(pn_backend_name, "avx2") || !strcmp(pn_backend_name, "neon-dp");
 }
+static long g_prompt_diff;       /* pn_k_gemm_i8_panel, a column against T */
 static long g_exact_diff[5];     /* chunk/ref, chunk/col, col/row, cuts/chunk, col/one */
 
 /* T columns quantised the way the backend wants them at width Tq */
@@ -379,6 +380,50 @@ static void exact_case(const char *name, uint32_t type, uint32_t cols,
         free(oc); free(or1); free(oo);
     }
 
+    /* The prompt's order (pn_k_gemm_i8_panel), which every backend is held
+     * to whatever its exemption above: a column's answer must not depend on
+     * T, in whole and in the same odd cuts, because a cold prefill chunk and
+     * a warm request's re-forwarded last token are the same position. */
+    long pdiff = 0;
+    {
+        float *pc = pn_alloc(n * 4), *pk = pn_alloc(n * 4), *p1 = pn_alloc(n * 4);
+        pn_k_gemm_i8_panel(pc, rows, 0, rows, w, rb, type, cols, &aT, scratch);
+        uint32_t pv = 0;
+        for (unsigned i = 0; i < sizeof cuts / sizeof cuts[0]; i++) {
+            uint32_t c1 = cuts[i] > rows ? rows : cuts[i];
+            if (c1 <= pv) continue;
+            pn_k_gemm_i8_panel(pk, rows, pv, c1, w, rb, type, cols, &aT, scratch);
+            pv = c1;
+        }
+        for (uint32_t t = 0; t < T; t++) {
+            pn_act8 a1 = { q1 + (size_t)t * cols, d1 + (size_t)t * bstride,
+                           s1 + (size_t)t * bstride, cols, bstride, 1 };
+            float *oc = pn_alloc((size_t)rows * 4), *ok = pn_alloc((size_t)rows * 4);
+            pn_k_gemm_i8_panel(oc, rows, 0, rows, w, rb, type, cols, &a1, scratch);
+            pv = 0;
+            for (unsigned i = 0; i < sizeof cuts / sizeof cuts[0]; i++) {
+                uint32_t c1 = cuts[i] > rows ? rows : cuts[i];
+                if (c1 <= pv) continue;
+                pn_k_gemm_i8_panel(ok, rows, pv, c1, w, rb, type, cols, &a1, scratch);
+                pv = c1;
+            }
+            for (uint32_t r = 0; r < rows; r++) {
+                uint32_t u0, u1, u2, u3;
+                memcpy(&u0, oc + r, 4); memcpy(&u1, pc + (size_t)t * rows + r, 4);
+                memcpy(&u2, ok + r, 4); memcpy(&u3, pk + (size_t)t * rows + r, 4);
+                pdiff += (u0 != u1) + (u2 != u3);
+            }
+            free(oc); free(ok);
+        }
+        free(pc); free(pk); free(p1);
+    }
+    if (pdiff) {
+        printf("  FAIL prompt order %-22s %-5s cols %5u T %3u: %ld values depend on T\n",
+               name, pn_type_name(type), cols, T, pdiff);
+        g_bad++;
+    }
+    g_prompt_diff += pdiff;
+
     size_t f[5] = { 0, 0, 0, 0, 0 };
     const float *A[5] = { o_chunk, o_chunk, o_col, o_cuts, o_col };
     const float *B[5] = { o_ref,   o_col,   o_row, o_chunk, o_one };
@@ -432,6 +477,7 @@ static void check_exact(void) {
     printf("exact: chunk/ref %ld  chunk/col %ld  col/row %ld  cuts/chunk %ld  col/one %ld"
            "  values differ\n", g_exact_diff[0], g_exact_diff[1], g_exact_diff[2],
            g_exact_diff[3], g_exact_diff[4]);
+    printf("prompt order: %ld values depend on T\n", g_prompt_diff);
 }
 
 /* --------------------------------------------------------- other ops --- */

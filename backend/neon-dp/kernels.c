@@ -689,8 +689,10 @@ static float dot_q4_i8(const void *row, uint32_t cols,
                                 vld1q_s8(a1));
         s = vdotq_s32(s, vreinterpretq_s8_u8(vshrq_n_u8(p, 4)),
                       vld1q_s8(a1 + 16));
-        acc += pn_k_f16_to_f32(wd[b]) * xd[b] * (float)vaddvq_s32(s)
-             + pn_k_f16_to_f32(wm[b]) * xs[b];
+        /* two statements, as pn_dot_i8 has them: a prompt's leftover q4_1
+         * row comes here in a short chunk and through pn_dot_i8 in a long one */
+        acc += pn_k_f16_to_f32(wd[b]) * xd[b] * (float)vaddvq_s32(s);
+        acc += pn_k_f16_to_f32(wm[b]) * xs[b];
     }
     return acc;
 }
@@ -1428,8 +1430,11 @@ static inline void pn_transpose4(int8_t *dst, const uint32x4_t v[PN_PR]) {
  * loop gets a plain 128-bit load. It is one net instruction out of the block's
  * eighty-one and it is worth 4.8% of the panel. fp16 to fp32 is exact either
  * way, so the logits do not move. */
+/* `deint`: the activations are [evens][odds] (a prompt's short chunk through
+ * pn_k_gemm_i8_panel), so the two nibble halves go in as they come */
 static void pack_q4_panel(int8_t *pq, float *pd, float *pm,
-                          const char *base, size_t row_bytes, uint32_t cols) {
+                          const char *base, size_t row_bytes, uint32_t cols,
+                          int deint) {
     const uint32_t nb = cols / PN_QK;
     const uint8x16_t mask = vdupq_n_u8(0x0F);
     for (uint32_t b = 0; b < nb; b++) {
@@ -1443,8 +1448,8 @@ static void pack_q4_panel(int8_t *pq, float *pd, float *pm,
             hm[r] = wd[nb + b];
             uint8x16_t p  = vld1q_u8(wq + (size_t)b * (PN_QK / 2));
             uint8x16_t lo = vandq_u8(p, mask), hi = vshrq_n_u8(p, 4);
-            k0[r] = vreinterpretq_u32_u8(vzip1q_u8(lo, hi));   /* k =  0..15 */
-            k1[r] = vreinterpretq_u32_u8(vzip2q_u8(lo, hi));   /* k = 16..31 */
+            k0[r] = vreinterpretq_u32_u8(deint ? lo : vzip1q_u8(lo, hi));  /* k =  0..15 */
+            k1[r] = vreinterpretq_u32_u8(deint ? hi : vzip2q_u8(lo, hi));  /* k = 16..31 */
         }
         vst1q_f32(pd + b * PN_PR, vcvt_f32_f16(vld1_f16((const __fp16 *)hd)));
         vst1q_f32(pm + b * PN_PR, vcvt_f32_f16(vld1_f16((const __fp16 *)hm)));
@@ -2000,10 +2005,14 @@ size_t pn_k_scratch_bytes(uint32_t widest_cols) {
 
 /* ---------------------------------------------------------- int8 gemm --- */
 
-void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
-                  const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
-                  const pn_act8 *a, void *scratch) {
+/* `panel`: the prefill panel at every T, T = 1 included (pn_k_gemm_i8_panel),
+ * reading q4_1's activations [evens][odds] wherever pn_k_act_deinterleave
+ * said so. */
+static void gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
+                    const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
+                    const pn_act8 *a, void *scratch, int panel) {
     if (r0 >= r1) return;
+    const int deint = pn_k_act_deinterleave(type, a->T);
     const char *wd = (const char *)w;
     const int q4 = (type == PN_Q4_1);
     const int q0 = (type == PN_Q4_0);
@@ -2015,7 +2024,7 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
      * a single unpack per row. It never reaches the panel - see
      * unpack_q6k_row for why the panel is left alone. */
     if (q6) {
-        if (a->T == 1) {
+        if (a->T == 1 && !panel) {
             int32_t *ab = (int32_t *)scratch;    /* cols/16 words of the block */
             q6k_act_bias(ab, a->q, cols);
             for (uint32_t r = r0; r < r1; r++)
@@ -2023,7 +2032,7 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                                     a->q, a->d);
             return;
         }
-        if (a->T <= PN_KDOT_T) {             /* a narrow chunk: see PN_KDOT_T */
+        if (a->T <= PN_KDOT_T && !panel) {   /* a narrow chunk: see PN_KDOT_T */
             int32_t *ab = (int32_t *)scratch;    /* T * cols/16 words */
             for (uint32_t t = 0; t < a->T; t++)
                 q6k_act_bias(ab + (size_t)t * (cols / 16),
@@ -2061,7 +2070,7 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
 
     /* Decode: one column, so nothing can amortise an unpack — mask the
      * nibbles inside the dot and keep the row in registers. */
-    if (a->T == 1) {
+    if (a->T == 1 && !panel) {
         for (uint32_t r = r0; r < r1; r++) {
             const void *row = wd + (size_t)r * row_bytes;
             out[r] = qk ? dot_q4k_i8(row, cols, a->q, a->d, a->s)
@@ -2072,7 +2081,7 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
         return;
     }
 
-    if (qk && a->T <= PN_KDOT_T) {           /* a narrow chunk: see PN_KDOT_T */
+    if (qk && a->T <= PN_KDOT_T && !panel) { /* a narrow chunk: see PN_KDOT_T */
         for (uint32_t r = r0; r < r1; r++) {
             const void *row = wd + (size_t)r * row_bytes;
             for (uint32_t t = 0; t < a->T; t++)
@@ -2086,7 +2095,7 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
 
     /* A verify chunk: too few columns for a panel to earn its repack. q4_k
      * has no six-column kernel of its own: past PN_KDOT_T it takes the panel. */
-    if (!qk && a->T <= PN_SMALL_T) {
+    if (!qk && a->T <= PN_SMALL_T && !panel) {
         gemm_small(out, out_stride, r0, r1, wd, row_bytes, type, cols, a);
         return;
     }
@@ -2104,7 +2113,7 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
         }
     } else if (q4) {
         for (; r + PN_PR <= r1; r += PN_PR) {
-            pack_q4_panel(pq, pd, pm, wd + (size_t)r * row_bytes, row_bytes, cols);
+            pack_q4_panel(pq, pd, pm, wd + (size_t)r * row_bytes, row_bytes, cols, deint);
             panel_gemm(out, out_stride, r, nb, pq, pd, pm, a);
         }
     } else if (q0) {
@@ -2139,6 +2148,14 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
             continue;
         }
         const int8_t *w8;
+        if (q4 && deint) {   /* activations [evens][odds]: the fused dot */
+            for (uint32_t t = 0; t < a->T; t++)
+                out[(size_t)t * out_stride + r] =
+                    dot_q4_i8(row, cols, a->q + (size_t)t * a->q_stride,
+                              a->d + (size_t)t * a->b_stride,
+                              a->s + (size_t)t * a->b_stride);
+            continue;
+        }
         if (q4) { unpack_q4_row(wbuf, row, cols); w8 = wbuf; }
         else      w8 = (const int8_t *)row + pn_q8_qoff(cols);
         for (uint32_t t = 0; t < a->T; t++) {
@@ -2150,6 +2167,24 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                    : pn_dot_i8(w8, wds, NULL,     0, nb, xq, xd, NULL);
         }
     }
+}
+
+void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
+                  const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
+                  const pn_act8 *a, void *scratch) {
+    gemm_i8(out, out_stride, r0, r1, w, row_bytes, type, cols, a, scratch, 0);
+}
+
+/* A prompt position: the panel, whose answer for a column does not depend on
+ * how many came with it, where the decode, gemm_small and PN_KDOT_T dots add
+ * a row's blocks four to a vector and fold them at the end (backend/kernels.h,
+ * pn_ctx's panel_order). Those stay as they are: on the A76 ref's order costs
+ * the K-quants' decode 10-13% (CLIMB.md, "one order", both rounds), so this
+ * backend is exempt from it outside a prompt. */
+void pn_k_gemm_i8_panel(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
+                        const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
+                        const pn_act8 *a, void *scratch) {
+    gemm_i8(out, out_stride, r0, r1, w, row_bytes, type, cols, a, scratch, 1);
 }
 
 /* The head's scattered rows, one at a time through the gemm. */

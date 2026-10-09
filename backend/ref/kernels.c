@@ -390,6 +390,13 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
     }
 }
 
+/* Every path above is in ref's order already, so the panel order is it. */
+void pn_k_gemm_i8_panel(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
+                        const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
+                        const pn_act8 *a, void *scratch) {
+    pn_k_gemm_i8(out, out_stride, r0, r1, w, row_bytes, type, cols, a, scratch);
+}
+
 /* The head's rows: nothing here is in flight to begin with, so one at a
  * time through the gemm above. */
 void pn_k_gemv_rows(float *out, const int32_t *rows, uint32_t n,
