@@ -1399,27 +1399,22 @@ uint32_t pn_first_out(const pn_ctx *c, uint32_t l, uint32_t T) {
 /* The input embedding of n tokens into x[n][hidden]. The scale is skipped,
  * not multiplied by one, when there is none, so the files without it compute
  * the bits they did before it existed. */
-static void embed_rows(const pn_model *m, float *x, const int32_t *tokens, uint32_t n) {
-    size_t H = m->hidden, erow = pn_row_bytes(m->embedding.type, m->hidden);
-    for (uint32_t t = 0; t < n; t++) {
-        float *row = x + (size_t)t * H;
-        pn_k_dequant_row(row, (const char *)m->embedding.data + (size_t)tokens[t] * erow,
-                         m->embedding.type, m->hidden);
-        if (m->embed_scale != 1.0f)
-            for (size_t i = 0; i < H; i++) row[i] *= m->embed_scale;
-    }
+static void lookup_rows(float *out, const pn_tensor *w, const int32_t *ids, uint32_t n) {
+    size_t rb = pn_row_bytes(w->type, w->cols);
+    for (uint32_t t = 0; t < n; t++)
+        pn_k_dequant_row(out + (size_t)t * w->cols,
+                         (const char *)w->data + (size_t)ids[t] * rb, w->type, w->cols);
 }
 
-void pn_lookup(pn_ctx *c, float *out, const pn_tensor *w, const int32_t *ids,
-               uint32_t n, uint32_t col0, uint32_t ncols) {
-    size_t rb = pn_row_bytes(w->type, w->cols), off = pn_row_bytes(w->type, col0);
-    if (pn_row_bytes(w->type, col0 + ncols) != off + pn_row_bytes(w->type, ncols))
-        pn_die("lookup: columns %u..%u of %s do not fall on whole blocks",
-               col0, col0 + ncols, w->name ? w->name : "a tensor");
+static void embed_rows(const pn_model *m, float *x, const int32_t *tokens, uint32_t n) {
+    lookup_rows(x, &m->embedding, tokens, n);
+    if (m->embed_scale != 1.0f)
+        for (size_t i = 0; i < (size_t)n * m->hidden; i++) x[i] *= m->embed_scale;
+}
+
+void pn_lookup(pn_ctx *c, float *out, const pn_tensor *w, const int32_t *ids, uint32_t n) {
     pn_act_drop(c);
-    for (uint32_t t = 0; t < n; t++)
-        pn_k_dequant_row(out + (size_t)t * ncols,
-                         (const char *)w->data + (size_t)ids[t] * rb + off, w->type, ncols);
+    lookup_rows(out, w, ids, n);
 }
 
 /* `keep`: how many trailing columns of the chunk the caller will read the

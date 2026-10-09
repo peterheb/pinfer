@@ -334,14 +334,19 @@ def recipe(weight_type, quant_source, types, encoder=False):
     # --promote: a class of per-layer matrix ("wv", "w_down") whose every
     # member is q8_0 in a q4_1 build. Read off the table like --lmhead, so a
     # retag reconstructs the same line the conversion printed.
-    if weight_type == pnf.Q4_1:
+    # A K build promotes to q6_k, and wv,w_down is its default, so only a list
+    # that differs from that is written down (Gemma 4 E2B carries all but one
+    # class at q6_k).
+    if weight_type in (pnf.Q4_1, pnf.Q4_K):
+        up = pnf.Q8_0 if weight_type == pnf.Q4_1 else pnf.Q6_K
         by_class = {}
         for k, t in types.items():
             if k.startswith("l") and "." in k and k.split(".", 1)[0][1:].isdigit():
                 by_class.setdefault(k.rsplit(".", 1)[-1], set()).add(t)
-        promoted = sorted(c for c, ts in by_class.items() if ts == {pnf.Q8_0})
-        if promoted:
-            out += " --promote %s" % ",".join(promoted)
+        promoted = sorted(c for c, ts in by_class.items() if ts == {up})
+        default = [] if weight_type == pnf.Q4_1 else ["w_down", "wv"]
+        if promoted != default:
+            out += " --promote %s" % (",".join(promoted) or "none")
     return out
 
 

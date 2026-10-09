@@ -81,6 +81,10 @@ typedef struct {
      * the next and keeps that chunk's columns. */
     float   *x0;
     size_t   x0_rows;
+    /* The chunk's token-table rows, turned layer-major - [layer][column]
+     * [ple_dim] - so that each layer's slice of them is one run. */
+    float   *tok_ple;
+    size_t   tok_ple_cols;
 } gemma4_cfg;
 
 static gemma4_cfg g_cfg;
@@ -154,6 +158,24 @@ static void gemma4_bind(pn_model *m) {
     m->widest  = m->max_act;
 }
 
+/* The token-table rows of the chunk's T columns, looked up once at layer 0
+ * through scratch the first sub-block has not started on yet. */
+static void token_ple(pn_ctx *c, uint32_t T) {
+    gemma4_cfg *g = &g_cfg;
+    uint32_t L = c->m->n_layers, D = g->ple_dim;
+    if (T > g->tok_ple_cols) {
+        free(g->tok_ple);
+        g->tok_ple = pn_alloc((size_t)L * T * D * sizeof(float));
+        g->tok_ple_cols = T;
+    }
+    float *rows = c->s[0];                     /* [T][L * D] */
+    pn_lookup(c, rows, &g->ple_table, c->tok, T);
+    for (uint32_t l = 0; l < L; l++)
+        for (uint32_t t = 0; t < T; t++)
+            memcpy(g->tok_ple + ((size_t)l * T + t) * D,
+                   rows + (size_t)t * L * D + (size_t)l * D, D * sizeof(float));
+}
+
 static void gemma4_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
     pn_model *m = c->m;
     gemma4_layer *L = (gemma4_layer *)m->layers + l;
@@ -174,6 +196,7 @@ static void gemma4_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
             if (!g->x0) pn_die("gemma4: out of memory for the PLE inputs");
         }
         memcpy(g->x0 + base * H, c->x, (size_t)T * H * sizeof(float));
+        if (g->ple_table.data) token_ple(c, T);
     }
     if (!n && !own_kv) return;             /* nothing to store, nothing to produce */
 
@@ -210,10 +233,8 @@ static void gemma4_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
     float *ple = c->s[0], *gate = c->s[1];
     pn_matmul(c, ple, g->x0 + (base + t0) * H, &L->ple_proj, n);
     pn_rmsnorm(c, ple, ple, &g->ple_norm, n, g->ple_dim);
-    if (g->ple_table.data) {
-        pn_lookup(c, c->s[2], &g->ple_table, c->tok + t0, n, l * g->ple_dim, g->ple_dim);
-        pn_add(c, ple, c->s[2], (size_t)n * g->ple_dim);
-    }
+    if (g->ple_table.data)
+        pn_add(c, ple, g->tok_ple + ((size_t)l * T + t0) * g->ple_dim, (size_t)n * g->ple_dim);
     pn_matmul(c, gate, x, &L->ple_gate, n);
     pn_geglu_tanh(c, gate, ple, (size_t)n * g->ple_dim);
     pn_matmul(c, xn, gate, &L->ple_up, n);

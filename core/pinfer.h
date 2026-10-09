@@ -428,11 +428,11 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
 int  pn_matmul_rows(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
                     const int32_t *rows, uint32_t n);
 
-/* Columns [col0, col0 + ncols) of rows ids[0..n) of w, dequantised into
- * out[n][ncols]: a table looked up by token. col0 and ncols have to fall on
- * the type's block boundaries. */
-void pn_lookup(pn_ctx *c, float *out, const pn_tensor *w, const int32_t *ids,
-               uint32_t n, uint32_t col0, uint32_t ncols);
+/* Rows ids[0..n) of w, dequantised into out[n][w->cols]: a table looked up
+ * by token, as the input embedding is. Whole rows, because a q8_0 or q4_1 row
+ * keeps its scales apart from its quants and a run of columns of one is not
+ * a run of bytes. */
+void pn_lookup(pn_ctx *c, float *out, const pn_tensor *w, const int32_t *ids, uint32_t n);
 /* The output head for one final-normed row `x`: logits into out[vocab].
  * Every one exact, unless c->shortlist says the caller only samples - see
  * core/head.c for what it gets then. */
