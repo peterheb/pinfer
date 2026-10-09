@@ -403,12 +403,14 @@ void pn_head(pn_ctx *c, const float *x, float *out) {
 /* Gemma's final logit softcap, cap * tanh(x / cap): it leaves a logit near
  * zero alone and bends the large ones under +-cap. It is applied after the
  * head because that is where the model was trained with it, and every logit
- * leaves through here or chunk_logits (core/forward.c). */
+ * leaves through here or chunk_logits (core/forward.c). The tanh is
+ * pn_k_softcap, a kernel: on a Pi 5 the scalar tanhf over E2B's 262144
+ * logits was 1.8% of a decode token (backend/neon-dp/CLIMB.md, 2026-10-08). */
 typedef struct { float *x; float cap; } cap_job;
 
 static void cap_range(void *ud, uint32_t i0, uint32_t i1) {
     cap_job *j = ud;
-    for (uint32_t i = i0; i < i1; i++) j->x[i] = j->cap * tanhf(j->x[i] / j->cap);
+    pn_k_softcap(j->x + i0, i1 - i0, j->cap);
 }
 
 void pn_softcap(pn_ctx *c, float *logits, uint32_t rows) {
@@ -417,5 +419,6 @@ void pn_softcap(pn_ctx *c, float *logits, uint32_t rows) {
     pn_act_drop(c);
     cap_job j = { logits, cap };
     uint32_t n = rows * c->m->vocab;
-    pn_parallel_for(n, n * 20, cap_range, &j);
+    /* the backend answers it on its exponential, SwiGLU's work figure */
+    pn_parallel_for(n, n * 6, cap_range, &j);
 }

@@ -215,6 +215,14 @@ void pn_k_geglu(float *a, const float *b, uint32_t n);
  * paired vector check that clears it. */
 void pn_k_geglu_tanh(float *a, const float *b, uint32_t n);
 
+/* Gemma's final logit softcap in place: x[i] = cap * tanh(x[i] / cap). ref
+ * is that expression on the platform's tanhf. A kernel because it runs on
+ * every logit of every token - 262144 of them on Gemma 4 E2B - and the
+ * scalar tanhf was 1.8% of that file's decode on a Pi 5
+ * (backend/neon-dp/CLIMB.md, 2026-10-08). A backend may answer from its own
+ * exponential, within a few ulp of the result; bounded in tests/kcheck. */
+void pn_k_softcap(float *x, uint32_t n, float cap);
+
 /* T tokens of the gated delta rule for one value head, in order: token t
  * reads q and k at t*qk_stride, v at t*v_stride, decay[t] and beta[t], and
  * writes its dv outputs at t*out_stride. The answer is exactly T one-token
