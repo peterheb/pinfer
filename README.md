@@ -724,8 +724,16 @@ step is 1.5 ms. A token that closes a container and keeps going needs the
 live stack and is re-run, tens per state. `[1}` is refused, a markdown fence
 is refused, and once the top-level value closes only the stop token is left.
 Reasoning is exempt while its block is open: the model thinks in prose and
-answers in JSON. `tests/jsoncheck` draws thirty answers per model at
-temperature 1.0 and parses each with the tree's own `json.c`.
+answers in JSON. Where the generation prompt opens the block (Qwen3.5) that
+is all it takes; where the model opens it itself (Gemma 4's `<|channel>`,
+SmolLM3's and MiMo's `<think>`), its open marker, read from the chat table,
+is the one non-JSON token the mask lets through, and only before the
+answer's first byte. A think budget that runs out closes the block and the
+JSON follows, and under a token cap the reasoning gets at most half of it,
+so a block that would have run to the cap cannot leave the answer empty.
+`tests/jsoncheck` draws thirty answers per model at temperature 1.0 and
+parses each with the tree's own `json.c`, and has each thinking model
+reason before its JSON with think budgets of 160 and 8.
 
 `response_format: {"type": "json_schema"}` narrows that to the schema's
 values: types, `enum` and `const`, `properties`, `required`,

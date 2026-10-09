@@ -90,6 +90,7 @@ typedef struct pn_think {
     int     i_tail;               /* how much of the tail has come since the open */
     int     budget;
     int     in_block, n_block;
+    int     seen;                 /* a block has opened, by the prompt or the model */
     long    n_think;              /* reasoning tokens over the whole generation */
     int     cut;                  /* the budget closed a block the model had not */
     int32_t recent[MARK_MAX];
@@ -120,6 +121,7 @@ static int classify(pn_think *t, int32_t tok) {
     if (!t->in_block) {
         if (suffix_is(t, t->open, t->n_open)) {
             t->in_block = 1; t->n_block = 0; t->n_recent = 0; t->i_tail = 0;
+            t->seen = 1;
             return PN_TOK_MARK;
         }
         return PN_TOK_ANSWER;
@@ -170,17 +172,38 @@ void pn_gen_set_think(pn_gen *g, const pn_think_spec *sp, int budget) {
     t->n_close = pn_tok_encode(tk, sp->close, -1, t->close, MARK_MAX);
     if (t->n_open > MARK_MAX) t->n_open = MARK_MAX;
     if (t->n_close > MARK_MAX) t->n_close = MARK_MAX;
-    t->in_block = sp->prompt_opens;
+    t->in_block = t->seen = sp->prompt_opens;
     t->budget = budget;
-    if (budget > 0) {
-        force_append(t, tk, sp->force_pre, PN_TOK_FORCE);
-        force_append(t, tk, sp->close, PN_TOK_MARK);
-        force_append(t, tk, sp->force_post, PN_TOK_ANSWER);
-        t->pend = pn_alloc((size_t)t->n_force * sizeof *t->pend);
-        t->pend_kind = pn_alloc((size_t)t->n_force * sizeof *t->pend_kind);
-    }
+    /* built whatever the budget, because JSON mode sets one of its own
+     * (think_budget below) */
+    force_append(t, tk, sp->force_pre, PN_TOK_FORCE);
+    force_append(t, tk, sp->close, PN_TOK_MARK);
+    force_append(t, tk, sp->force_post, PN_TOK_ANSWER);
+    t->pend = pn_alloc((size_t)t->n_force * sizeof *t->pend);
+    t->pend_kind = pn_alloc((size_t)t->n_force * sizeof *t->pend_kind);
     think_free(g->th);
     g->th = t;
+}
+
+/* The budget in force, 0 for none. Under JSON mode with a token cap the
+ * reasoning and its forced close get at most half the cap, whatever was
+ * asked for, because the constraint's promise is a value that parses and a
+ * block that ran to the cap leaves an empty answer. That is what llmprobe
+ * 0.6.16 asks of a reasoning model at its default effort: JSON mode at
+ * max_tokens 128 against a medium budget of 384 (gen.think.budget) came
+ * back empty, on Qwen3.5-0.8B before Gemma 4 could reason here at all. Half
+ * leaves the answer 64 tokens at 128, where the closing text is 25 tokens
+ * on Qwen3.5 and 24 on Gemma 4 (`pinfer tokenize --raw`) and the person
+ * llmprobe asks for came back in 25 on Gemma 4. */
+static int think_budget(const pn_gen *g) {
+    const pn_think *t = g->th;
+    int b = t->budget;
+    if (g->jm && g->max_tokens > 0) {
+        int cap = g->max_tokens / 2 - t->n_force;
+        if (cap < 1) cap = 1;
+        if (b <= 0 || b > cap) b = cap;
+    }
+    return b;
 }
 
 void pn_gen_set_json(pn_gen *g, pn_json_mode *jm) {
@@ -541,19 +564,43 @@ const float *pn_gen_logits(const pn_gen *g, int i) {
 static int json_on(const pn_gen *g) {
     return g->jm && !(g->th && g->th->in_block);
 }
+/* The one token the constraint lets through that is not JSON: the template's
+ * open marker, while the answer has not begun. Where the generation prompt
+ * opens the block (Qwen3.5, Granite 4.2, ...) the mask is off from the first
+ * token and on from the close marker, and this is never asked. Where the
+ * model opens it itself (Gemma 4's <|channel>, SmolLM3's and MiMo's <think>)
+ * the marker is an added token, which the mask refuses everywhere so that
+ * marker text inside a value is written as data; this is the exception
+ * that lets such a model reason before it answers. It holds only before the
+ * value's first byte and only once a generation: a block that has closed
+ * has been the reasoning, and what follows is the answer. The marker comes
+ * from the chat table (pn_chat_think_spec), so a family that thinks gets
+ * this by the same rule; every open marker there is one token. */
+static int32_t open_gate(const pn_gen *g) {
+    const pn_think *t = g->th;
+    if (!t || t->seen || t->n_open != 1 || pn_json_mode_started(g->jm)) return -1;
+    return t->open[0];
+}
 /* What a token is to the reader. One the constraint admitted is the answer's
  * data whatever it spells: a JSON string may hold "<think>" or "</think>" in
  * ordinary tokens, and the marker watch would otherwise open a block on it,
  * lift the rest of the value out as reasoning and turn the mask off. `data`
- * is json_on() from before the draw. */
+ * is what draw() said of it. */
 static int8_t kind_of(pn_gen *g, int32_t tok, int data) {
     return (int8_t)(data ? PN_TOK_ANSWER : classify(g->th, tok));
 }
-static int32_t draw(pn_gen *g, float *logits) {
+/* Draw a token, under the mask when it applies. `*data` says the token is
+ * the answer's JSON: the mask was on and the token was not the open marker
+ * it let through. */
+static int32_t draw(pn_gen *g, float *logits, int *data) {
     int masked = json_on(g);
+    int32_t gate = masked ? open_gate(g) : -1;
+    float gate_logit = gate >= 0 ? logits[gate] : 0.0f;
     if (masked) pn_json_mode_mask(g->jm, logits);
+    if (gate >= 0) logits[gate] = gate_logit;
     int32_t s = pn_sample(g->samp, logits);
-    if (masked) pn_json_mode_accept(g->jm, s);
+    *data = masked && s != gate;
+    if (*data) pn_json_mode_accept(g->jm, s);
     return s;
 }
 
@@ -569,8 +616,8 @@ static int hold_one(pn_gen *g, int32_t *out, int *n_out) {
                (size_t)m->vocab * sizeof(float));
         g->n_keep = *n_out + 1;        /* set before sampling: pn_sample works in place */
     }
-    int data = json_on(g);
-    int32_t s = draw(g, g->logits);
+    int data;
+    int32_t s = draw(g, g->logits, &data);
     pn_sampler_accept(g->samp, s);
     look_push(g, s);
     g->last_tok = s;
@@ -609,9 +656,9 @@ static int plan_draft(pn_gen *g, int out_left, int P) {
     if (k > out_left - 1) k = out_left - 1;
     if (g->max_tokens >= 0 && k > g->max_tokens - g->n_tokens - 1)
         k = g->max_tokens - g->n_tokens - 1;
-    if (g->th && g->th->budget > 0 && g->th->in_block
-        && k > g->th->budget - g->th->n_block - 1)
-        k = g->th->budget - g->th->n_block - 1;
+    int budget = g->th ? think_budget(g) : 0;
+    if (budget > 0 && g->th->in_block && k > budget - g->th->n_block - 1)
+        k = budget - g->th->n_block - 1;
     if (k <= 0) return 0;
     return look_draft(g, k);
 }
@@ -700,8 +747,8 @@ static int step_look(pn_gen *g, int32_t *out, int max_out) {
                    (size_t)m->vocab * sizeof(float));
             g->n_keep = n_out + 1;
         }
-        int data = json_on(g);
-        s = draw(g, lg);
+        int data;
+        s = draw(g, lg, &data);
         pn_sampler_accept(g->samp, s);
         look_push(g, s);
         g->last_tok = s;
@@ -754,8 +801,8 @@ static int step_plain(pn_gen *g, int32_t *out) {
         memcpy(g->keep, g->logits, (size_t)c->m->vocab * sizeof(float));
         g->n_keep = 1;          /* set before sampling: pn_sample works in place */
     }
-    int data = json_on(g);
-    int32_t tok = draw(g, g->logits);
+    int data;
+    int32_t tok = draw(g, g->logits, &data);
     pn_sampler_accept(g->samp, tok);
     g->last_tok = tok;
     /* The stop token goes through the forward pass before anyone is told the
@@ -807,7 +854,8 @@ int pn_gen_step(pn_gen *g, int32_t *out, int max_out) {
      * the answer that follows is conditioned on a block that is actually
      * closed. It is fed, not sampled, so the drafter has nothing to do with
      * it and hands back whatever it was holding first. */
-    if (t && t->budget > 0 && t->in_block && t->n_block >= t->budget) {
+    int budget = t ? think_budget(g) : 0;
+    if (budget > 0 && t->in_block && t->n_block >= budget) {
         look_commit(g);
         if (c->pos + (uint32_t)t->n_force + 1 >= c->max_ctx) {
             g->finish = PN_FINISH_CTX;

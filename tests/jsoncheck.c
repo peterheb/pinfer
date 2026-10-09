@@ -23,6 +23,10 @@
  * not enforced, and on Qwen3.5 a "<think>" written as its own token inside
  * the string would have reopened the reasoning block.
  *
+ * And JSON mode with thinking on, where the template has a reasoning block:
+ * the model reasons first, outside the constraint, and answers in JSON under
+ * it, including when the think budget runs out and closes the block for it.
+ *
  * --cost is the decode overhead: sixty-four steps with the mask and sixty-four
  * without, on the smallest model, where a per-step scan of the vocabulary is
  * the largest share of a step it will ever be.
@@ -163,14 +167,22 @@ static void schema_unit(void) {
                "<|channel|>final <|content_thinking|> to=self<|message|> " \
                "<tool_call>literal</tool_call>"
 
-/* One answer under a schema, split the way the server splits it: what the
- * block holds is reasoning, markers go nowhere, the rest is the answer.
- * Thinking is on where the template has a block, with a short budget,
- * because the failure this guards against was the answer being read as
- * reasoning. Returns how many of the answer's tokens were added tokens,
- * which must be none. */
-static int schema_answer(pn_model *m, pn_ctx *c, pn_json_mode *jm, const char *prompt,
-                         float temp, uint64_t seed, char *out, size_t cap) {
+/* What a thinking answer did besides its text. */
+typedef struct {
+    long n_think;        /* reasoning tokens */
+    int  cut;            /* the budget closed the block */
+    int  finish;
+    int  late;           /* reasoning after the answer's first byte */
+} think_info;
+
+/* One answer under the JSON constraint (and a schema, if one is set), split
+ * the way the server splits it: what the block holds is reasoning, markers go
+ * nowhere, the rest is the answer. Thinking is on where the template has a
+ * block, with a budget of `budget` tokens. Returns how many of the answer's
+ * tokens were added tokens, which must be none. */
+static int think_answer(pn_model *m, pn_ctx *c, pn_json_mode *jm, const char *prompt,
+                        float temp, uint64_t seed, int budget, char *out, size_t cap,
+                        think_info *info) {
     pn_sampler_cfg sc = { .temperature = temp, .top_p = 0.95f, .repeat_penalty = 1.0f,
                           .seed = seed };
     pn_chat *ch = pn_chat_new(m->chat_id);
@@ -183,18 +195,20 @@ static int schema_answer(pn_model *m, pn_ctx *c, pn_json_mode *jm, const char *p
     pn_sampler *s = pn_sampler_new(&sc, m->vocab);
     pn_gen *g = pn_gen_new(c, s, MAX_TOK, 0);
     pn_think_spec th;
-    if (pn_chat_think_spec(m->chat_id, 1, NULL, &th)) pn_gen_set_think(g, &th, 24);
+    if (pn_chat_think_spec(m->chat_id, 1, NULL, &th)) pn_gen_set_think(g, &th, budget);
     pn_gen_set_json(g, jm);
     pn_gen_prompt(g, toks, n);
 
     size_t at = 0;
-    int added = 0;
+    int added = 0, late = 0;
     for (;;) {
         int32_t tok[PN_CHUNK];
         int got = pn_gen_step(g, tok, PN_CHUNK);
         if (!got) break;
         for (int i = 0; i < got; i++) {
-            if (pn_gen_kind(g, i) != PN_TOK_ANSWER) continue;
+            int kind = pn_gen_kind(g, i);
+            if (kind == PN_TOK_THINK && pn_json_mode_started(jm)) late++;
+            if (kind != PN_TOK_ANSWER) continue;
             if (pn_tok_is_added(m->tok, tok[i])) { added++; continue; }
             char piece[512];
             int len = pn_tok_decode_piece(m->tok, tok[i], piece, sizeof piece);
@@ -205,11 +219,78 @@ static int schema_answer(pn_model *m, pn_ctx *c, pn_json_mode *jm, const char *p
         }
     }
     out[at] = 0;
+    if (info) {
+        info->n_think = pn_gen_reasoning(g, &info->cut);
+        info->finish = g->finish;
+        info->late = late;
+    }
     pn_gen_free(g);
     pn_sampler_free(s);
     pn_chat_free(ch);
     free(toks);
     return added;
+}
+
+/* The schema checks think briefly: the failure they guard against was the
+ * answer being read as reasoning, not anything about the reasoning itself. */
+static int schema_answer(pn_model *m, pn_ctx *c, pn_json_mode *jm, const char *prompt,
+                         float temp, uint64_t seed, char *out, size_t cap) {
+    return think_answer(m, c, jm, prompt, temp, seed, 24, out, cap, NULL);
+}
+
+/* JSON mode with thinking on: the model reasons first, in prose and outside
+ * the constraint, and then answers in JSON under it. Qwen3.5's generation
+ * prompt opens the block itself; Gemma 4 has to write its own <|channel>,
+ * which is an added token the mask refuses anywhere but before the value's
+ * first byte. Two runs per model: a roomy budget at temperature 1.0, and one
+ * of eight tokens at temperature 0, which has to be cut and must then close
+ * the block and go on into the JSON rather than stop. (Both models here
+ * reach 160 too on this prompt, so both runs exercise the forced close.)
+ * Either way there is reasoning, none of it after the answer began, and the
+ * answer parses. */
+static void think_checks(pn_model *m, pn_ctx *c, pn_json_mode *jm, const char *path) {
+    pn_think_spec th;
+    if (!pn_chat_think_spec(m->chat_id, 1, NULL, &th)) {
+        printf("skip %s: thinking under JSON mode, the template has no reasoning block\n", path);
+        return;
+    }
+    static const struct { int budget; float temp; uint64_t seed; } runs[] = {
+        { 160, 1.0f, 3 }, { 8, 0.0f, 1 },
+    };
+    char *text = pn_alloc(65536);
+    char what[256], msg[512];
+    long think[2] = {0};
+    int before = g_bad;
+    for (int i = 0; i < 2; i++) {
+        think_info in;
+        int added = think_answer(m, c, jm, "List three fruits with their colours as JSON",
+                                 runs[i].temp, runs[i].seed, runs[i].budget,
+                                 text, 65536, &in);
+        think[i] = in.n_think;
+        snprintf(what, sizeof what, "%s thinking under JSON, budget %d", path, runs[i].budget);
+        pn_json_doc d;
+        char *copy = strdup(text);
+        int parsed = pn_json_parse(&d, copy, 0) >= 0;
+        if (parsed) pn_json_free(&d);
+        free(copy);
+        if (!in.n_think) fail(what, "no reasoning: the block never opened");
+        else if (in.late) {
+            snprintf(msg, sizeof msg, "%d reasoning tokens after the answer began", in.late);
+            fail(what, msg);
+        } else if (runs[i].budget < 16 && !in.cut) fail(what, "the budget did not close the block");
+        else if (in.finish != PN_FINISH_STOP || !parsed || !pn_json_valid(text, -1)) {
+            snprintf(msg, sizeof msg, "finish %d, the answer is not one JSON value: %.300s",
+                     in.finish, text);
+            fail(what, msg);
+        } else if (added) {
+            snprintf(msg, sizeof msg, "%d of the answer's tokens were added tokens", added);
+            fail(what, msg);
+        }
+    }
+    free(text);
+    if (g_bad == before)
+        printf("ok   %s: reasons, then answers in JSON: %ld and %ld reasoning tokens "
+               "(budgets 160 and 8), and both answers parse\n", path, think[0], think[1]);
 }
 
 static void schema_checks(pn_model *m, pn_ctx *c, pn_json_mode *jm, const char *path) {
@@ -396,6 +477,7 @@ static void check_file(const char *path) {
            pn_json_mode_bytes(jm) / 1e6, pn_json_mode_maybe(jm), pn_json_mode_build_ms(jm));
     table_checks(&m, jm);
     schema_checks(&m, c, jm, path);
+    think_checks(&m, c, jm, path);
 
     char *text = pn_alloc(65536);
     char *copy = pn_alloc(65536);
