@@ -82,6 +82,71 @@
       "notes": "An embedding model, not a chat model: EmbeddingGemma 2's text tower (Gemma 4 block, bidirectional, 5 sliding layers of radius 512 to 1 full), mean pooling, a 512->768 projection, unit norm, Matryoshka 768/512/256/128. Vision and audio towers not converted. Prompts on both sides, in the file's metadata and on /v1/models: embed.query_prompt 'task: search result | query: ', embed.document_prompt 'title: none | text: '; the client prepends them. q8_0 body with the 262144-row embedding at q6_k because that is the smallest build indistinguishable from fp32 on tests/stsbcheck.py --retrieval (309 STS-B queries, query/document prompts): top-1 document the same as the fp32 checkpoint for 100% of queries, 0.001% of clear orderings flipped, min cosine 0.99899, against 99.35% / 0.064% for a q4_k table and 99.03% / 0.049% for a q6_k body; STS-B pair cosines flip 0.00% for every build down to q4_k and could not separate them. 33 MB smaller than plain q8_0 at the same speed. pi5.embed_tok_s is examples/rag.py's 20 passages with the document prompt (517 tokens) through `pinfer embed` on pi5c, tree 60b72a2, page cache dropped, median of seven: 751.7 ms; bare (401 tokens) 620.0 ms, against Qwen3-Embedding's 383 tokens in 1558.8 ms on the same board and tree. Pi 4B (pi4b, gcc 12.2): 3698.3 ms, 140 tok/s. Peak RSS 226 MB. embed_min_cosine_vs_fp32 is tests/embedcheck.py against sentence-transformers 6.1 fp32."
     },
     {
+      "id": "gemma-4-e2b",
+      "name": "Gemma 4 E2B",
+      "family": "Gemma 4",
+      "vendor": "Google DeepMind",
+      "parameters": "2.3B effective, 5.1B with embeddings (the card); 4.6B in the file, 2.35B of it the per-layer token table",
+      "arch": "gemma4",
+      "release_date": "2026-03-02",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "google/gemma-4-E2B-it",
+        "vendor_repo": "google/gemma-4-E2B-it",
+        "file": "model.safetensors",
+        "revision": "3e22461f65e89153144f8adb70e3b8c2cc9845a7",
+        "sha256": "2db5482b20d746879bb3ef79b5203e9075a2e2b98f54ec7c2f281c1477ddc550",
+        "url": "https://huggingface.co/google/gemma-4-E2B-it/blob/3e22461f65e89153144f8adb70e3b8c2cc9845a7/model.safetensors",
+        "card": "https://huggingface.co/google/gemma-4-E2B-it",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "Google DeepMind"
+      },
+      "build": {
+        "file": "gemma-4-e2b.pnf",
+        "weight_type": "q4_k",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_k --lmhead q6_k --promote ple_gate,ple_proj,ple_up,w_down,w_up,wk,wo,wq,wv",
+        "size_bytes": 3068037952,
+        "size_mb": 3068.0,
+        "bytes_by_type": {
+          "f32": 1162380,
+          "q4_k": 1613168640,
+          "q6_k": 1444101120
+        },
+        "imatrix": null,
+        "payload_sha256": "97da2ae1d4875809ef024b1ee470d5ed4d197e25d576ed712dc22d1a7b941962",
+        "converter": "pinfer-tools 0.2.0 cfbd914",
+        "converted": "2026-10-08",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 35,
+        "hidden": 1536,
+        "vocab": 262144,
+        "max_seq_len": 131072,
+        "kv_kb_per_token": 6.0
+      },
+      "pi5": {
+        "read_mb_per_token": 1737.2,
+        "prefill_tok_s": 58.8,
+        "decode_tok_s": 7.3,
+        "decode_two_stage_tok_s": 7.9,
+        "context": 8192,
+        "measured": "2026-10-08"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": 1.19
+      },
+      "notes": "A chat model: Gemma 4 E2B's text decoder (35 layers of 1536, 5 sliding layers of 512 to 1 full, the last 20 reading layer 13's or 14's KV cache, a double-wide MLP on those, a per-layer token table, final logit softcap 30); image and audio towers not converted. Ships as --type q4_k with every per-layer class but w_gate promoted to q6_k, the tied head at q6_k and the 262144 x 35 x 256 token table at q4_k: 3068.0 MB, of which the 1321.2 MB table is never streamed (core's cold tensor: a token reads one 5040-byte row, so it stays on the storage) and 1737.2 MB is read a token. ppl_vs_f32_pct is measured on chat, not prose: eight multi-turn conversations the model wrote itself (transformers fp32, pure sampling), paired nll against an f32 build, mean of the eight slices, t over slices: +1.19% (t 2.24); q8_0 +0.33%, q6_k +0.74%, q6_k body with the q4_k table +0.92%, plain q4_k (wv/w_down at q6_k) +12.83% (t 7.43); null control (q8_0 weights, fp32 vs int8 activations) -0.18%. Per class at q4_k: w_up +3.67%, ple_up +3.00%, wo +2.28%, wq +0.60%, ple_gate +0.54%, ple_proj +0.28%, w_gate +0.26%, wk +0.22%. On raw prose this IT model reads perplexity 27-330 and the builds swing +-12% a slice, so prose cannot rank them. Parity: an f32 file against transformers fp32 is within 0.026 of a logit on a chat prompt and 0.19 over 2100 tokens (argmax 2099/2100, the miss a 0.0024 tie); greedy 120- and 150-token answers byte-identical. pi5: pi5c, branch gemma4-chat 60742eb, README protocol, spread under 0.8%, peak RSS 1.93 GB with 3.55 GB available; the 8 GB board off microSD reads 58.6 / 7.3 / 7.9 tok/s. Pi 4B (pi4b, gcc 12.2): 12.9 / 2.2 / 2.4 tok/s, peak RSS 1.94 GB. Card sampling in the file: temperature 1.0, top_p 0.95, top_k 64, repeat 1.0; --think puts <|think|> in a system turn."
+    },
+    {
       "id": "granite-4.0-1b",
       "name": "granite-4.0-1b",
       "family": "Granite 4",
