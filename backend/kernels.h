@@ -3,8 +3,15 @@
  *
  * backend/ref/ implements all of these in plain C and is the definition of
  * correct. The int8 paths are integer arithmetic: every backend must produce
- * the same per-block integer sums, and tests/kcheck.c holds them to fp32
- * rounding of the final float (the summation order across blocks may differ).
+ * the same per-block integer sums, and add them up the way ref's pn_k_gemm_i8
+ * does - one accumulator a row, blocks ascending, the block's fused
+ * multiply-adds as ref spells them - so that the float out is ref's to the
+ * bit, on every path: decode, a verify chunk, a prefill panel, a row the
+ * split left over, a row the head asked for alone. tests/kcheck.c holds them
+ * to that (two backends are still exempt while their decode is reworked:
+ * exact_exempt there). Without it a position computed in a prefill chunk and the same
+ * position re-run as a decode step differ in the last bits, and a greedy
+ * request can answer differently cold and warm.
  *
  * The heavy op is pn_k_gemm_i8: the caller has already quantised the
  * activations to int8 (one block scale per 32 values), split the weight rows
@@ -47,6 +54,16 @@ size_t pn_k_scratch_bytes(uint32_t widest_cols);
 void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                   const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
                   const pn_act8 *a, void *scratch);
+
+/* out[rows[i]] for i < n, against one activation column (a->T == 1): the
+ * value pn_k_gemm_i8 writes for that row, bit for bit, for rows that are not
+ * a run. The two-stage head (core/head.c) is the caller, with the few
+ * thousand rows of the vocabulary it scored best. A row's dot is one serial
+ * chain of fused multiply-adds, so a backend wants several rows in flight to
+ * hide its latency, and as single-row gemm calls these would have none. */
+void pn_k_gemv_rows(float *out, const int32_t *rows, uint32_t n,
+                    const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
+                    const pn_act8 *a, void *scratch);
 
 /* Same, in fp32: f32 rows, or any row dequantised through wrow. This is the
  * path for the few f32 matrices and for PN_NO_I8=1. */

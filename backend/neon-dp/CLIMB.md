@@ -11483,3 +11483,73 @@ under every A run, against a 1.1% spread within A.
 | # | hypothesis | result | kept |
 |---|---|---|---|
 | s1 | `pn_k_softcap` as a kernel: cap * tanh(x / cap) as cap * sign(u) * (1 - e) / (1 + e), e = pn_k_exp4(-2\|u\|), one exponential and one divide a lane, as `pn_k_geglu_tanh` already has. ref keeps the scalar `tanhf`. Near u = 0 the 1 - e cancels: an absolute error of about cap x 2e-7 (6e-6 of a logit at cap 30), far under any gap a sampler reads. Predict decode -1.5 to -1.8% (most of the 2.2 ms; the vector form is ~10x the scalar), prefill level. Gate: kcheck bound, the head agreement gate, and paired nll on the eight E2B transcripts with a null control. | Measured against a control built from the same tree with the scalar loop back in `cap_range`, A B B A x 3 on pi5c, medians of six: **decode 7815.6 -> 7718.9 ms (-1.24%)**, prose line 7156.5 -> 7048.9 (-1.50%), every kernel run under every control run; prefill 8391.8 -> 8394.7, level. 1.5 of the 2.2 ms priced (68%). `tests/kcheck` 4.76e-7 of the answer at worst, split-exact, on neon-dp (pi5c), neon (pi4b) and avx2; the odd series takes the region below \|u\| = 1/8 where 1 - e would cancel. Paired nll, the eight E2B transcripts, the shipping file, desktop avx2 (same form as here): kernel against scalar `tanhf` +1.6e-8 nats a token (t over slices 3.78), the null - `tanh` in double against `tanhf` - -3.1e-9 (t -1.00); no position moves by more than 5e-6 nats, which is the dump's own resolution. | **kept** |
+
+---
+
+# 2026-10-09 — one order: decode, verify chunk and panel agree bit for bit
+
+pi5c (Pi 5 4 GB, NVMe, gcc 12.2, `performance`), tree `int8-exact-ndp` on
+`9a462cb`. A desktop serve of Gemma 4 E2B answered the same greedy request
+differently cold and warm: a warm request re-forwards the last prompt token
+at T = 1 through the decode dot, a cold one computes it in the prefill
+panel, and the two added the same exact integer block sums in different
+float orders (the decode dot four blocks to the four lanes, folded at the
+end of the row; the panel one chain a row). backend/ref now spells out one
+order with explicit fmaf (one accumulator a row from +0, blocks ascending,
+the per-type block forms the panels already had), and `tests/kcheck
+--exact` holds every path to it bit for bit.
+
+What differed on this backend before (`kcheck --exact-report` on `9a462cb`,
+13 rows, the new ref): every panel row matched ref; T = 1 decode, the
+gemm_small verify kernel (q8_0, q4_1, q4_0 up to T = 5), the PN_KDOT_T
+decode-per-column path (q4_k, q6_k up to T = 3), the rows a split leaves
+after the panels and `dot_q6k_unpacked` did not, all five types.
+
+| # | hypothesis | result | kept |
+|---|---|---|---|
+| o1 | Decode in the chain order at no cost: four rows at a time, each row's integer work as before (one row, one stream - the row hole), its per-block terms (d*xd, sum, min; q6_k's run pair) stored four blocks to a vector in scratch, then LD4 de-interleaves four rows' tiles so a register holds one block of four rows and the chain runs a row to a lane. Short chunks run the same kernel per column, four rows at a time, so a column's answer does not depend on T. Predict decode within the spread on the q4_0/q4_k/q8_0 files (two readers are DRAM-bound there with ALU to spare), q6_k at risk (arithmetic-bound at two readers, +1 store and +1 LD4 per four blocks); prefill unchanged (panels untouched). | kcheck --exact 0 differences first time. A B B A x 3, decode ms medians: lfm2.5-1.2b 3655 -> 3688 (+0.9%), smollm2-360m 2095 -> 2099 (+0.2%), **llama-3.2-1b 4229 -> 4910 (+16%), minicpm5-1b 2910 -> 3375 (+16%)**; prefill level. A scratch gemv bench (pn_k_gemm_i8 at T = 1 over 400 MB of random rows, the board's two readers; `gb` below) says why: q4_k 13.46 -> 11.83 GB/s, q6_k 13.47 -> 11.74, and one core over an L1-resident row 78.5 -> 88.4 and 117.5 -> 135.1 ns per thousand weights. The A76 decode kernels sit 5-7% inside the DRAM edge at two readers (one core does 6.9-7.2 GB/s of the 6.7 each reader needs); anything that costs the dot that much ALU shows up whole. | first version |
+| o2 | Rows in the lanes from the start for the K-quants: four rows walked side by side, each row's SDOT chains as before, the activation loaded once for four rows, pn_fold4 across the four rows' chains putting each sub-block's four sums in the lanes; the header fields transposed as bytes (eight zips for sixteen fields of four rows). No stores, no transposes of sums. | One core, L1: q4_k **75.6** ns/kweight against main's 78.5, cheaper than the one-row kernel. But four streams: two readers 9.99 GB/s at cols 2048. Software prefetch of the next group's rows (PRFM, one group ahead, per row): 2048 **12.9**, 8192 **10.5** against main 13.3 / 13.2; L2 target, streaming hint, in-row distances 256-2048, a sequential pull of the next group (PRFM or demand loads), and quarter-spaced row groups (each stream continuous across rows) all 8.4-12.8. One reader is fine at every width (8192: 7.34 against main's 6.97 GB/s), so it is two readers' eight streams the memory system does not take. q6_k this way: L1 135 ns/kw. | rejected |
+| o3 | q6_k's row pass cheaper than the one-row kernel's epilogue: fold each block's first runs (0 2 4 6) into one vector and its second runs (1 3 5 7) into another, with the bias table and the scales (one TBL on the int8 scales) built in that order, so a half is one FMUL and one FMLA of pairs and one store - against the old two ZIPs, two FMULs, two FMLAs. And four LD1 + eight TRN instead of LD4. | q6_k two readers 11.6 -> **12.66** (2048) / 12.40 (8192) against main 13.45 / 13.26; L1 122.0 ns/kw (LD4) -> 121.1 (LD1+TRN) against 117.5. The row pass alone (chain skipped, timing only) is 119.6, already main's whole kernel: the stores cost what the FMAs they replace did. | kept |
+| o4 | q4_k: the row pass stores only the eight sub-block sums and a 16-byte copy of the header; the chain pass builds (d*sc)*xd and dmin*m for four rows at once from the header copies (byte transpose, then the one-row widening field by field) and runs the chain. | L1 87.6 -> **81.0** ns/kw (main 78.5), two readers 12.48 / 12.12 GB/s (main 13.48 / 13.32). Reading the headers back out of the rows themselves instead of a copy: 11.47. Interleaving a quarter of the chain after each of the next group's row passes, so that no stretch is without weight reads: 10.6 / 11.2, worse - rejected. | kept |
+| o5 | Spell the four row passes with a literal row index rather than a loop over r. | q4_k two readers 10.75 -> **12.13** (2048), same instructions in a different shape; the build-to-build swing on this edge is several percent, which is why every row here is a measured build and not an inference. | kept |
+| o6 | PN_SMALL_T, PN_KDOT_T re-picked now that every path is exact and the short path is the decode kernel per column (gemm_small, which summed in its own order, is gone). tests/chunkbench plain column, ms, short / panel. | LFM2.5-1.2B (q4_0): T=2 60.3 / 70.9, T=3 73.5 / 75.8, T=4 90.6 / 76.5, T=5 111.5 / 80.8 -> **PN_SMALL_T 5 -> 3**. Llama-3.2-1B (q4_k): T=2 70.4 / 93.5, T=3 89.2 / 99.4, T=4 100.7 / 101.0 -> PN_KDOT_T stays 3. Against main (gemm_small): q4_0 T=2 57.6 -> 60.3 (+4.7%), T=3 60.8 -> 73.5 (+21%), T=4 69.3 -> 76.5 (+10%), T=5 79.2 -> 80.8 (+2%), T >= 6 level; q4_k file T=2 68.4 -> 70.4 (+3%), T=3 85.8 -> 89.2 (+4%), T=4-8 4-8% faster. | kept |
+
+The tree as committed against main, pi5c, ending 04:20, A B B A x 3, caches
+dropped and the file read before each run, every run started under 55 C,
+0x0 and 2400 MHz at every stamp, `bench --no-warm --draft 0`, medians of six:
+
+| file | decode ms A | B | | prefill tok/s A | B |
+|---|---|---|---|---|---|
+| llama-3.2-1b (q4_k, q6_k head) | 4242 (4233-4329) | 4648 (4637-4684) | **+9.6%** | 130.8 | 133.1 |
+| minicpm5-1b (q6_k) | 2903 (2885-2934) | 3273 (3260-3312) | **+12.8%** | 178.4 | 178.2 |
+| lfm2.5-1.2b (q4_0) | 3672 (3644-3688) | 3705 (3693-3717) | +0.9% | 154.0 | 154.0 |
+| smollm2-360m (q8_0) | 2087 (2077-2105) | 2094 (2081-2126) | +0.4% (spread) | 387.2 | 387.6 |
+
+Three readers do not buy it back: minicpm5-1b decode, PN_GEMV_THREADS=3,
+3127 / 3123 ms against main's 2911 / 2925 at two (main at three 3094 /
+3076). `tests/kcheck --exact` 0 differences; full kcheck 0 failures, and on
+lfm2.5-1.2b, llama-3.2-1b, minicpm5-1b and smollm2-360m.
+
+So on this board exact agreement is free for q8_0 and q4_0 (inside or at the
+spread) and is not for the K-quants: q4_k decode about -9% and q6_k -11 to
+-13% of tok/s, prefill level. What is left is structural. The one-row kernel
+adds a row's blocks four to a vector and folds the lanes at the end; the
+order ref and the panels fix is one serial chain a row, so decode has to put
+rows in the lanes, and every way of doing that measured here costs either
+ALU (stores and transposes: o1, o3, o4) or the single weight stream (o2),
+on a kernel that had 5-7% of slack. The way back would be the other order:
+a row's blocks into four accumulators by block mod 4, folded (l0+l1)+(l2+l3)
+at the end, which the decode kernels already do, and four accumulators per
+column in the panels instead of one - a ref and kcheck change, and a panel
+cost (register pressure: sixteen accumulators beside eight weight vectors,
+and the gcc 14 asm panel) that has not been measured.
+
+`gb`, the scratch bench (not in the tree): pn_k_gemm_i8 at T = 1 linked
+against the tree's objects, random rows with sane fp16 scales, best of three
+or five; `gb TYPE COLS 0.1 1 N` is one core on an L1-resident row, `gb TYPE
+COLS 400 2 N` two readers over 400 MB with mm_worker's split.
+
+Not merged (2026-10-09): main keeps this backend's old decode kernels, and
+`tests/kcheck` reports this backend's differences from ref without failing
+on them (`exact_exempt`) until the climb below closes the gap. The exact
+kernels measured above are on branch `int8-exact`.

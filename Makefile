@@ -181,8 +181,10 @@ KCHECK_OBJ := core/util.o core/pool.o core/forward.o core/head.o core/adapters.o
 tests/fp16check: tests/fp16check.c core/pnf.h
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/fp16check.c -lm
 
-tests/kcheck: tests/kcheck.c $(KCHECK_OBJ)
-	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/kcheck.c $(KCHECK_OBJ) $(LDFLAGS)
+# tests/kref.o is backend/ref under other names, built with this backend's
+# flags, so that kcheck can hold the int8 gemm to it bit for bit.
+tests/kcheck: tests/kcheck.c tests/kref.o $(KCHECK_OBJ)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/kcheck.c tests/kref.o $(KCHECK_OBJ) $(LDFLAGS)
 
 # The chat's Markdown renderer on its own: no engine, no model.
 tests/mdcheck: tests/mdcheck.c core/mdterm.c core/mdterm.h
@@ -460,10 +462,11 @@ remote:
 
 clean:
 	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d core/webpage.h \
+	      tests/kref.o tests/kref.d \
 	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/chunkbench tests/draftbench \
 	      tests/jsoncheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
 	      tests/isabench tests/resident tests/q4kbench tests/rowhole tests/pmu \
 	      tests/mdcheck tests/mdcheck-san
 
--include $(wildcard core/*.d arch/*.d backend/*/*.d)
+-include $(wildcard core/*.d arch/*.d backend/*/*.d tests/kref.d)
 .PHONY: clean check check-c check-md-sanitize check-inline check-snap check-json check-adapters check-kquant check-python check-native remote

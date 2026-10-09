@@ -7,7 +7,16 @@
  * integer, so the reference dequantises *both* operands exactly and dots them
  * in float64: any disagreement past fp32 rounding is a real one.
  *
+ * The int8 gemm is then held to more than that: to backend/ref itself, bit
+ * for bit, on every path the backend has - decode, a verify chunk, a prefill
+ * panel, a row a split leaves over, the head's scattered rows (check_exact).
+ * The float order is part of ref's definition (backend/kernels.h), so a
+ * position does not answer differently for having come through a different
+ * kernel.
+ *
  *     ./tests/kcheck [model.pnf]
+ *     ./tests/kcheck --exact [model.pnf]          only that check
+ *     ./tests/kcheck --exact-report [model.pnf]   list differences, do not fail
  *
  * With a file it also runs real weight rows, which is how a layout mistake
  * that random data cannot produce - a row whose scales are all one sign, a
@@ -243,6 +252,186 @@ static void gemm_case(uint32_t type, uint32_t cols, uint32_t rows, uint32_t T) {
 
     free(w); free(x); free(xq); free(xd); free(xs);
     free(wd); free(want); free(out); free(scratch);
+}
+
+/* --------------------------------------------- the int8 paths, exactly --- */
+/*
+ * gemm_case above holds every split to a tolerance, which is all a backend
+ * against the definition in double can be held to. This holds the backend to
+ * itself and to backend/ref bit for bit, because the integer sums are exact
+ * and the order the float side adds them in is fixed (backend/kernels.h): a
+ * row's value must not depend on how many columns came with it, how its rows
+ * were cut, or which kernel the backend chose for that shape. A position a
+ * warm request decodes at T=1 is the one a cold prefill computes in a chunk,
+ * and the two answers have to be the same float.
+ *
+ * Every row is computed these ways and compared as bits:
+ *   ref    backend/ref's gemm (tests/kref.c), the whole chunk
+ *   chunk  the backend, all T columns, rows in one call
+ *   cuts   the same in odd cuts, so that rows fall outside every panel
+ *   col    the backend, one column at a time (T = 1), every row in one call
+ *   row    the backend, T = 1, the rows as a scattered list (pn_k_gemv_rows,
+ *          the two-stage head's exact rows) and one gemm call per row
+ */
+void kref_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
+                  const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
+                  const pn_act8 *a, void *scratch);
+
+static int g_exact_strict = 1;   /* --exact-report: count, print, do not fail */
+static int g_exact_quiet = 0;    /* an exempt backend: the totals line only */
+
+/* The backends whose decode and short-chunk kernels do not yet add a row up
+ * in ref's order, and so are exempt from failing on it: the check still runs
+ * on them and prints every difference. Their order is the panel's - one
+ * chain a row - and on these two it has so far cost decode: avx2 -3% on
+ * q8_0, q4_k and q6_k files, neon-dp -10% on q4_k and -13% on q6_k at two
+ * readers. The climb that is to take them off this list is
+ * backend/avx2/CLIMB.md and backend/neon-dp/CLIMB.md, "One order". */
+static int exact_exempt(void) {
+    return !strcmp(pn_backend_name, "avx2") || !strcmp(pn_backend_name, "neon-dp");
+}
+static long g_exact_diff[5];     /* chunk/ref, chunk/col, col/row, cuts/chunk, col/one */
+
+/* T columns quantised the way the backend wants them at width Tq */
+static void exact_quant(const float *x, uint32_t cols, uint32_t T, uint32_t type,
+                        uint32_t Tq, int8_t *q, float *d, float *s,
+                        uint32_t bstride) {
+    int deint = pn_k_act_deinterleave(type, Tq);
+    for (uint32_t t = 0; t < T; t++)
+        pn_k_quantize_row_i8(x + (size_t)t * cols, q + (size_t)t * cols,
+                             d + (size_t)t * bstride, s + (size_t)t * bstride,
+                             cols, deint);
+}
+
+static long bits_differ(const float *a, const float *b, size_t n, size_t *first) {
+    long n_bad = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t ua, ub;
+        memcpy(&ua, a + i, 4); memcpy(&ub, b + i, 4);
+        if (ua != ub) { if (!n_bad) *first = i; n_bad++; }
+    }
+    return n_bad;
+}
+
+static void exact_case(const char *name, uint32_t type, uint32_t cols,
+                       uint32_t rows, uint32_t T, const char *w) {
+    size_t rb = pn_row_bytes(type, cols);
+    char *own = NULL;
+    if (!w) {
+        own = pn_alloc(rb * rows);
+        for (uint32_t r = 0; r < rows; r++) make_row(own + r * rb, type, cols);
+        w = own;
+    }
+    uint32_t bstride = cols / PN_QK + 1;
+    float  *x  = pn_alloc((size_t)T * cols * sizeof(float));
+    for (size_t i = 0; i < (size_t)T * cols; i++) x[i] = frand() * 2.0f;
+    int8_t *qn = pn_alloc((size_t)T * cols), *qT = pn_alloc((size_t)T * cols),
+           *q1 = pn_alloc((size_t)T * cols);
+    float *dn = pn_alloc((size_t)T * bstride * 4), *sn = pn_alloc((size_t)T * bstride * 4);
+    float *dT = pn_alloc((size_t)T * bstride * 4), *sT = pn_alloc((size_t)T * bstride * 4);
+    float *d1 = pn_alloc((size_t)T * bstride * 4), *s1 = pn_alloc((size_t)T * bstride * 4);
+    /* ref's gemm gets the backend's own integers in their natural order: the
+     * quantiser is held to ref elsewhere, and what is compared here is only
+     * the order the float side adds the block sums in */
+    for (uint32_t t = 0; t < T; t++)
+        pn_k_quantize_row_i8(x + (size_t)t * cols, qn + (size_t)t * cols,
+                             dn + (size_t)t * bstride, sn + (size_t)t * bstride,
+                             cols, 0);
+    exact_quant(x, cols, T, type, T, qT, dT, sT, bstride);
+    exact_quant(x, cols, T, type, 1, q1, d1, s1, bstride);
+
+    size_t n = (size_t)T * rows;
+    float *o_ref = pn_alloc(n * 4), *o_chunk = pn_alloc(n * 4), *o_cuts = pn_alloc(n * 4);
+    float *o_col = pn_alloc(n * 4), *o_row = pn_alloc(n * 4), *o_one = pn_alloc(n * 4);
+    /* the list the head would hand over: scattered, not ascending */
+    int32_t *list = pn_alloc((size_t)rows * sizeof(int32_t));
+    for (uint32_t i = 0; i < rows; i++) list[i] = (int32_t)((i * 7 + 3) % rows);
+    void *scratch = pn_alloc(pn_k_scratch_bytes(cols) + 64);
+
+    pn_act8 an = { qn, dn, sn, cols, bstride, T };
+    kref_gemm_i8(o_ref, rows, 0, rows, w, rb, type, cols, &an, NULL);
+
+    pn_act8 aT = { qT, dT, sT, cols, bstride, T };
+    pn_k_gemm_i8(o_chunk, rows, 0, rows, w, rb, type, cols, &aT, scratch);
+    const uint32_t cuts[] = { 1, 3, 4, 7, 8, 9, rows / 2 + 1, rows };
+    uint32_t prev = 0;
+    for (unsigned i = 0; i < sizeof cuts / sizeof cuts[0]; i++) {
+        uint32_t r1 = cuts[i] > rows ? rows : cuts[i];
+        if (r1 <= prev) continue;
+        pn_k_gemm_i8(o_cuts, rows, prev, r1, w, rb, type, cols, &aT, scratch);
+        prev = r1;
+    }
+
+    for (uint32_t t = 0; t < T; t++) {
+        pn_act8 a1 = { q1 + (size_t)t * cols, d1 + (size_t)t * bstride,
+                       s1 + (size_t)t * bstride, cols, bstride, 1 };
+        float *oc = pn_alloc((size_t)rows * 4), *or1 = pn_alloc((size_t)rows * 4),
+              *oo = pn_alloc((size_t)rows * 4);
+        pn_k_gemm_i8(oc, rows, 0, rows, w, rb, type, cols, &a1, scratch);
+        pn_k_gemv_rows(or1, list, rows, w, rb, type, cols, &a1, scratch);
+        for (uint32_t r = 0; r < rows; r++)
+            pn_k_gemm_i8(oo, rows, r, r + 1, w, rb, type, cols, &a1, scratch);
+        for (uint32_t r = 0; r < rows; r++) {
+            o_col[(size_t)t * rows + r] = oc[r];
+            o_row[(size_t)t * rows + r] = or1[r];
+            o_one[(size_t)t * rows + r] = oo[r];
+        }
+        free(oc); free(or1); free(oo);
+    }
+
+    size_t f[5] = { 0, 0, 0, 0, 0 };
+    const float *A[5] = { o_chunk, o_chunk, o_col, o_cuts, o_col };
+    const float *B[5] = { o_ref,   o_col,   o_row, o_chunk, o_one };
+    static const char *what[5] = { "chunk/ref", "chunk/col", "col/row", "cuts/chunk", "col/one" };
+    long d[5];
+    int any = 0;
+    for (int i = 0; i < 5; i++) {
+        d[i] = bits_differ(A[i], B[i], n, &f[i]);
+        g_exact_diff[i] += d[i];
+        any |= d[i] != 0;
+    }
+    if (any && g_exact_quiet != 1) {
+        printf("  exact %-22s %-5s cols %5u T %3u:", name, pn_type_name(type), cols, T);
+        for (int i = 0; i < 5; i++)
+            if (d[i]) {
+                printf("  %s %ld/%zu (t=%zu r=%zu %.9g vs %.9g)", what[i], d[i], n,
+                       f[i] / rows, f[i] % rows, A[i][f[i]], B[i][f[i]]);
+            }
+        printf("\n");
+    }
+    if (any && g_exact_strict) g_bad++;
+
+    free(own); free(x); free(qn); free(qT); free(q1);
+    free(dn); free(sn); free(dT); free(sT); free(d1); free(s1);
+    free(o_ref); free(o_chunk); free(o_cuts); free(o_col); free(o_row); free(o_one);
+    free(list); free(scratch);
+}
+
+/* Every type at the widths and chunk lengths that pick a different kernel on
+ * some backend: T = 1 is decode, 2-3 neon-dp's PN_KDOT_T, up to 5 its
+ * PN_SMALL_T and up to 8 the verify chunks core/generate.c makes, 9 and 64 a
+ * prefill panel with a column tail, 129 past avx2's q6_k bias tile. Widths
+ * whose block count is not a multiple of four reach every backend's tail
+ * loop; 576 is SmolLM2-135M's hidden width, and 4608 and 8192 pass neon's
+ * PN_KSLICE_OVER. Thirteen rows is a panel of eight plus five, three of four
+ * plus one. */
+static void check_exact(void) {
+    const uint32_t Ts[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 64, 129 };
+    const uint32_t w32[] = { 32, 96, 160, 576, 2048, 4608 };
+    const uint32_t wK[]  = { 256, 768, 2048, 4608, 8192 };
+    const uint32_t ty32[] = { PN_Q8_0, PN_Q4_1, PN_Q4_0 };
+    const uint32_t tyK[]  = { PN_Q4_K, PN_Q6_K };
+    for (unsigned y = 0; y < 3; y++)
+        for (unsigned w = 0; w < sizeof w32 / sizeof w32[0]; w++)
+            for (unsigned t = 0; t < sizeof Ts / sizeof Ts[0]; t++)
+                exact_case("random", ty32[y], w32[w], 13, Ts[t], NULL);
+    for (unsigned y = 0; y < 2; y++)
+        for (unsigned w = 0; w < sizeof wK / sizeof wK[0]; w++)
+            for (unsigned t = 0; t < sizeof Ts / sizeof Ts[0]; t++)
+                exact_case("random", tyK[y], wK[w], 13, Ts[t], NULL);
+    printf("exact: chunk/ref %ld  chunk/col %ld  col/row %ld  cuts/chunk %ld  col/one %ld"
+           "  values differ\n", g_exact_diff[0], g_exact_diff[1], g_exact_diff[2],
+           g_exact_diff[3], g_exact_diff[4]);
 }
 
 /* --------------------------------------------------------- other ops --- */
@@ -1023,6 +1212,10 @@ static void check_file(const char *path) {
         printf("%-22s %-5s cols %5u rows %3u  |out|max %7.2f  %s\n",
                d[i].name, pn_type_name(d[i].type), cols, rows, amax,
                g_bad == bad0 ? "ok" : "FAIL");
+        /* and the same rows through every path, bit for bit */
+        const uint32_t eTs[] = { 1, 3, 5, 9, 64 };
+        for (unsigned e = 0; e < sizeof eTs / sizeof eTs[0]; e++)
+            exact_case(d[i].name, d[i].type, cols, rows, eTs[e], w);
         free(x); free(xq); free(xd); free(xs); free(out); free(scratch); free(wd);
         tested++;
     }
@@ -1383,6 +1576,28 @@ static void check_rope_all(void) {
 }
 
 int main(int argc, char **argv) {
+    /* --exact-report prints where the int8 paths disagree without failing;
+     * --exact runs only that check (and the file's rows, given one) */
+    int exact_only = 0;
+    while (argc > 1 && argv[1][0] == '-' && argv[1][1] == '-') {
+        if (!strcmp(argv[1], "--exact-report")) g_exact_strict = 0, g_exact_quiet = -1;
+        else if (!strcmp(argv[1], "--exact")) exact_only = 1;
+        else { fprintf(stderr, "kcheck: unknown option %s\n", argv[1]); return 2; }
+        argv++; argc--;
+    }
+    if (exact_exempt()) {
+        g_exact_strict = 0;
+        if (!g_exact_quiet) g_exact_quiet = 1;
+        printf("note: %s is exempt from failing the exact check (see exact_exempt);"
+               " --exact-report lists its differences\n", pn_backend_name);
+    }
+    if (exact_only) {
+        printf("backend: %s\n", pn_backend_name);
+        check_exact();
+        if (argc > 1) check_file(argv[1]);
+        printf("%s: %d failures\n", g_bad ? "FAIL" : "ok", g_bad);
+        return g_bad != 0;
+    }
     const uint32_t widths[] = { 32, 64, 96, 128, 1536, 2048, 4096, 6144, 8192 };
     const uint32_t kwidths[] = { 256, 512, 768, 1536, 2048, 4096, 6144, 8192 };
     /* 2 and 8 bracket the small-T gemm a backend may switch to for a verify
@@ -1514,6 +1729,7 @@ int main(int argc, char **argv) {
     check_delta_chunk(5, 12, 3);
     check_delta_chunk(3, 10, 4);       /* lanes past the last vector */
     check_rope_all();
+    check_exact();
     if (argc > 1) check_file(argv[1]);
 
     printf("%s: %d failures\n", g_bad ? "FAIL" : "ok", g_bad);

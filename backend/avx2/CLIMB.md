@@ -1292,3 +1292,90 @@ shrink the matmul against fixed elementwise work, so this host is not the
 instrument for the share; the boards are (Pi 5 -23%, Pi 4B -12%). kcheck
 0 failures, geglu_tanh 5.2e-9 of x*b/2; the paired retrieval check against
 fp32 is in the neon-dp entry (it ran here). Kept.
+
+---
+
+# 2026-10-09 — One order: decode, verify chunk and panel agree bit for bit
+
+The finding: a warm `pinfer serve` request re-forwards the prompt's last
+token at T = 1 through the decode dot, a cold one computes the same
+position in a prefill chunk through the panel, and the two added their
+per-block fp32 terms in different orders - the decode dot kept four blocks
+in the four lanes of an xmm and summed the lanes at the end of the row, the
+panel runs one chain per row (a row to a lane). Same greedy request, cold
+against warm on Llama-3.2-1B (main `4245f74`, this desktop): the first
+token's logprob -0.18506 against -0.19007 and the text apart by token 10.
+`BACKEND=ref` and `PN_NO_I8=1` were already exact. kcheck held gemm against
+gemv only to a tolerance, which is how it lived.
+
+backend/ref now spells its float order out with explicit `fmaf` (one
+accumulator a row, blocks ascending; its comment has why the contraction
+could not be left to `-ffp-contract`), in the forms the panels already had,
+and `tests/kcheck` holds every path to it bit for bit (`check_exact`). On
+this backend that took:
+
+| # | hypothesis |
+|---|---|
+| O1 | **Decode four rows at a time, a row to a lane.** Each row's integer work as before (four blocks to a group, `pn_fold4`), then the group's per-block terms of four rows transposed 4x4 (`_MM_TRANSPOSE4_PS`) so the chain runs per row: two transposes a group for q8_0, three for q4_1/q4_k, one for q6_k, against an epilogue of the same FMA count. Rows by pointer, so the rows a split leaves over and the head's scattered rows (`pn_k_gemv_rows`, new in kernels.h) take the same kernel. Predict decode flat: sixteen readers need ~0.9 B a cycle each and the old loop had the ALU to spare (CLIMB.md's gemv at 90% of `membw`) |
+| O2 | **q4_0's -8 as an integer in the panel and the decode dot**: the block is `d*xd*sum((q-8)*a)` (ref), so each column carries -8*sum(a) per block (PSADBW, once per matmul) added after the fold, and the panel's min FMA and `pm` go. Predict q4_0 prefill flat to slightly faster (a VPADDD for a VFMADD per block per column) |
+
+### O1, O2 measured (9950X, WSL2, gcc 15.2, 2026-10-09 02:30-04:40)
+
+The box was shared with other jobs until 03:30 (load 40-60); every number
+below is from after that, load under 2 at the start of each window unless a
+row says otherwise. Single-thread cache-resident timings are from a probe
+(one thread, T = 1 gemm over 64 rows x 2048 columns, best of five, ns a
+row), which isolates the kernel's arithmetic from the memory system.
+
+| step | probe q8_0 / q4_1 / q4_0 / q4_k / q6_k, ns a row | engine |
+|---|---|---|
+| main | 29.0 / 36.1 / 35.6 / 32.7 / 37.3 | |
+| O1 as first written: four rows, each row's terms transposed (`_MM_TRANSPOSE4_PS` on P, S and M) | | `gemvbench` at 4 threads -33% on Llama-3.2-1B, engine decode -7 to -10%. Rejected |
+| O1b: S folded over rows (one VPHADDD tree a block for four rows, no S transpose), activation loaded once per block, P/M by one in-lane 4x8 transpose | 31.3 / 37.4 / 38.5 / 38.9 / 46.6 | decode -9 to -12% at -t 16. Rejected |
+| P left untransposed (wrong answers, timing only) | 29.9 on q8_0 | the transposes are the cost, ~10%: the loop is short of shuffle issue, not of uops |
+| P built from broadcasts and blends instead of shuffles | 32.6 on q8_0 | no better. Rejected |
+| P by VPGATHERDD, two blocks a gather | 36.5 on q8_0 | worse. Rejected |
+| **eight rows, a row to a ymm lane** (pn_tr88 a group of eight blocks, pn_fold8) | 27.3 / 36.1 / 33.7 / 35.4 / 44.0 | q8_0 and q4_0 now *faster* than main cache-resident; but one reader on Llama-3.2-1B decodes **18 tok/s against main's 39**: eight streams a row apart defeat the core's prefetcher |
+| + every line of every row prefetched NTA 1 KB ahead | | 24 tok/s (T0 23, 2 KB T0 25.6, 3 KB NTA 24.7) |
+| **+ the next group's rows prefetched front to back** (pn_pf8, one stream) | | 35 tok/s; two groups ahead / T0 the same |
+| + q6_k's two runs a block split by two lane swaps instead of extracts and an insert | q6_k 42.6 | |
+| + the last group of a row is the last eight blocks (18 = 8 + 8 + 2 paid two gathers a block before) | | |
+| + a short prefill panel (a split ending on four rows) runs as a padded panel into scratch, not through the decode dot per column | | SmolLM2-360M prefill -12% -> level |
+| + four-row groups where a split leaves four (960 rows over 16 threads is 60 each) | | |
+
+The kept form against main, `bench --no-warm --draft 0 -t 16`, A B B A x 3,
+caches dropped and the file read before each run, 04:2x-04:40, tok/s,
+median (range):
+
+| file | prefill A | B | decode A | B | |
+|---|---|---|---|---|---|
+| smollm2-360m (q8_0) | 2166.8 (2098-2288) | 2119.9 (2072-2322) | 137.1 (136.6-139.0) | **133.2** (127.9-134.8) | **-2.9%** |
+| lfm2.5-1.2b (q4_0) | 1193.8 (1184-1222) | 1191.7 (1183-1207) | 88.9 (87.6-92.2) | 89.9 (88.9-90.4) | level |
+| llama-3.2-1b (q4_k, q6_k head) | 1127.5 (1116-1182) | 1127.7 (1110-1147) | 76.7 (75.9-78.1) | **74.0** (73.1-75.1) | **-3.5%** |
+| minicpm5-1b (q6_k) | 1496.5 (1471-1730) | 1537.8 (1485-1561) | 105.6 (101.5-108.3) | **102.0** (99.0-103.6) | **-3.4%** |
+
+Prefill level everywhere; the two-stage head's decode (`decode (prose)`)
+level on Llama-3.2-1B (A 81.0-84.9, B 80.3-84.1). Decode is **3-3.5% down
+on q8_0, q4_k and q6_k files** and level on q4_0. What is left is the
+arithmetic of putting the scales of eight rows into the lanes the chain
+needs, against a loop that had none; the probe's q4_k (+8%) and q6_k
+(+14%) carry most of it. **Not kept on this evidence alone: it is the
+user's call whether bit-exact cold/warm is worth 3% of desktop decode.**
+
+Exactness: `tests/kcheck --exact` 0 differences (every type, T 1-9, 64, 129,
+odd cuts, single rows, the head's row list); full kcheck 0 failures with
+real rows of a q4_0, q8_0, q4_k and q6_k file. `pinfer serve`, same greedy
+prompt cold then warm then after another prompt, 48 tokens with
+`top_logprobs` 5: main differs from the first token (Llama-3.2-1B
+-0.18506 / -0.19007; Gemma 4 E2B -0.00661 / -0.00791, texts apart), this
+tree identical in every printed logprob on both.
+
+The ref change's paired nll (`BACKEND=ref`, `4245f74` against the fused
+order, `ppl -c 1024` over README.md's first 24 KB, 1024 positions each):
+smollm2-135m (q8_0) t -0.52, lfm2.5-230m (q4_0) t -1.28, granite-4.0-350m
+(q6_k) t -1.13, granite-4.0-1b (q4_k) t -0.00. All indistinguishable.
+
+Not merged (2026-10-09): main keeps this backend's old decode kernels, and
+`tests/kcheck` reports this backend's differences from ref without failing
+on them (`exact_exempt`) until the climb below closes the gap. The exact
+kernels measured above are on branch `int8-exact`.
