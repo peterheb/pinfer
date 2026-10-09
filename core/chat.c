@@ -106,7 +106,8 @@ void pn_chat_set_tools(pn_chat *c, const char *tools) {
  * no tools were given, and the server turns the request away rather than
  * send a model a prompt without the tools it was asked to use. */
 int pn_chat_tools(uint32_t chat_id) {
-    return chat_id == PN_CHAT_QWEN35 || chat_id == PN_CHAT_GRANITE;
+    return chat_id == PN_CHAT_QWEN35 || chat_id == PN_CHAT_GRANITE ||
+           chat_id == PN_CHAT_GRANITE42 || chat_id == PN_CHAT_MIMO;
 }
 
 void pn_chat_set_thinking(pn_chat *c, int on) { c->thinking = on; }
@@ -668,15 +669,119 @@ static void app_granite42_assistant(pn_chat *c, const char *m, int history) {
     app(c, IM_END); app(c, "\n");
 }
 
+/* Granite 4.2's tool list is Qwen3.5's block, but each tool is written as its
+ * `function` object with `strict` and `defer_loading` left out - by a macro
+ * of the Jinja's own that puts each key in quotes as it is - and a tool with
+ * defer_loading set is not written at all. */
+static void app_tools_granite42(pn_chat *c) {
+    pn_json_doc d;
+    if (!c->tools || !parse_copy(&d, c->tools)) return;
+    pn_str s = {0};
+    for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next) {
+        pn_json_node *t = &d.nodes[i], *fn = pn_json_get(&d, t, "function");
+        if (fn) t = fn;
+        pn_json_node *dl = pn_json_get(&d, t, "defer_loading");
+        if (dl && !(dl->kind == PNJ_NULL || (dl->kind == PNJ_BOOL && !dl->v.bool_))) continue;
+        pn_str_puts(&s, "\n{");
+        int k = 0;
+        for (int j = t->first; j >= 0; j = d.nodes[j].next) {
+            const char *key = d.nodes[j].key ? d.nodes[j].key : "";
+            if (!strcmp(key, "defer_loading") || !strcmp(key, "strict")) continue;
+            if (k++) pn_str_puts(&s, ", ");
+            pn_str_puts(&s, "\"");
+            pn_str_puts(&s, key);
+            pn_str_puts(&s, "\": ");
+            pn_dumps(&s, &d, &d.nodes[j]);
+        }
+        pn_str_puts(&s, "}");
+    }
+    if (s.n) app_n(c, s.p, s.n);
+    pn_str_free(&s);
+    pn_json_free(&d);
+}
+
+/* A Granite 4.2 turn with calls: its text, trimmed, with the empty think
+ * block the template gives text that has none and a newline after it - an
+ * old turn's reasoning cut as for any other - then each call in Qwen3.5's
+ * syntax with a newline after its </tool_call>. */
+static void app_granite42_calls(pn_chat *c, const msg *m, int history) {
+    const char *t = m->content;
+    char *own = NULL;
+    if (!strstr(t, "<think>") && !strstr(t, "</think>")) {
+        own = malloc(strlen(t) + 16);
+        strcpy(own, "<think></think>");
+        strcat(own, t);
+        t = own;
+    }
+    app(c, IM_START "assistant\n");
+    if (!history) {
+        size_t n;
+        const char *b = trimmed(t, &n);
+        app_n(c, b, n);
+        if (n) app(c, "\n");
+    } else {
+        const char *close = last_str(t, "</think>"), *open = strstr(t, "<think>");
+        const char *b = t, *e = t + strlen(t);
+        if (close) b = close + 8;
+        else if (open) e = open;
+        size_t n;
+        const char *tb = trim_n(b, (size_t)(e - b), &n);
+        app(c, "<think></think>");
+        app_n(c, tb, n);
+        app(c, "\n");
+    }
+    for (int k = 0; k < m->n_calls; k++) {
+        app(c, "<tool_call>\n<function=");
+        app(c, m->calls[k].name);
+        app(c, ">\n");
+        pn_json_doc d;
+        if (parse_copy(&d, m->calls[k].args)) {
+            if (pn_json_root(&d)->kind == PNJ_OBJ) {
+                pn_str s = {0};
+                pn_tool_args_tagged(&s, &d, pn_json_root(&d), 1, 1);
+                if (s.n) app_n(c, s.p, s.n);
+                pn_str_free(&s);
+            }
+            pn_json_free(&d);
+        }
+        app(c, "</function>\n</tool_call>\n");
+    }
+    app(c, IM_END "\n");
+    free(own);
+}
+
 static void render_granite42(pn_chat *c, int gen) {
     const char *sys = lead_system(c);
-    app_turn(c, "system", sys ? sys : "");
+    app(c, IM_START "system\n");
+    app(c, sys ? sys : "");
+    if (c->tools) {
+        if (sys && *sys) app(c, "\n\n");
+        app(c, QWEN_TOOLS_HEAD);
+        app_tools_granite42(c);
+        app(c, QWEN_TOOLS_FORMAT);
+    }
+    app(c, IM_END "\n");
     int last_q = -1;
     for (int i = 0; i < c->n; i++)
         if (!strcmp(c->msgs[i].role, "user")) last_q = i;
     for (int i = 0; i < c->n; i++) {
         const char *r = c->msgs[i].role, *m = c->msgs[i].content;
         if (i == 0 && !strcmp(r, "system")) continue;    /* lifted out above */
+        if (!strcmp(r, "tool")) {
+            /* the result lines go in a user turn, a run of them merged; the
+             * lifted system turn is not a previous message to the Jinja */
+            int prev = i > 0 && !(i == 1 && sys);
+            if (prev && strcmp(c->msgs[i - 1].role, "tool")) app(c, IM_START "user\n");
+            app(c, "<tool_response>\n");
+            app(c, m);
+            app(c, "\n</tool_response>\n");
+            if (tool_run_ends(c, i)) app(c, IM_END "\n");
+            continue;
+        }
+        if (!strcmp(r, "assistant") && c->msgs[i].n_calls) {
+            app_granite42_calls(c, &c->msgs[i], i < last_q);
+            continue;
+        }
         if (strcmp(r, "assistant")) {
             /* reasoning_effort: "low" is a line the template appends to the
              * last user turn, not a flag in a header - the model reads it as
@@ -1040,6 +1145,12 @@ static void render_k2(pn_chat *c, int gen, int bos) {
  *     follows it directly.
  */
 static void render_mimo(pn_chat *c, int gen) {
+    /* tools are a system turn of their own, ahead of everything */
+    if (c->tools) {
+        app(c, IM_START "system\nYou are provided with the following tools:\n\n<tools>");
+        app_tools_json(c, "\n");
+        app(c, "\n</tools>" IM_END);
+    }
     for (int i = 0; i < c->n; i++) {
         const char *r = c->msgs[i].role, *m = c->msgs[i].content;
         app(c, IM_START); app(c, r); app(c, "\n");
@@ -1054,6 +1165,26 @@ static void render_mimo(pn_chat *c, int gen) {
             } else {
                 app(c, "</think>");
                 app(c, m);
+            }
+            /* calls in Qwen3.5's syntax with every newline gone, a value
+             * that is not a string written as JSON. The Jinja writes an
+             * `arguments` that is a string - which is what OpenAI sends -
+             * verbatim, JSON where its own calls have tags; this parses it
+             * and writes the tags, the shape the model generates */
+            for (int k = 0; k < c->msgs[i].n_calls; k++) {
+                app(c, "<tool_call><function=");
+                app(c, c->msgs[i].calls[k].name);
+                app(c, ">");
+                pn_json_doc d;
+                if (parse_copy(&d, c->msgs[i].calls[k].args)) {
+                    pn_json_node *a = pn_json_root(&d);
+                    pn_str s = {0};
+                    if (a->kind == PNJ_OBJ) pn_tool_args_tagged(&s, &d, a, 0, 0);
+                    if (s.n) app_n(c, s.p, s.n);
+                    pn_str_free(&s);
+                    pn_json_free(&d);
+                }
+                app(c, "</function></tool_call>");
             }
         } else {
             app(c, m);

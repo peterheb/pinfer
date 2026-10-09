@@ -447,10 +447,15 @@ def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False, effort=None):
         if (n_cases <= 0 and ref.reads("tools") and "set_volume" in probe):
             for name, msgs in tool_cases():
                 todo.append((name, msgs, effort, TOOLS))
-            # a call's arguments as a string are written verbatim by the
-            # templates that test for one, so a compact client spelling has
-            # to survive the round trip as sent
-            if ref.reads("arguments is string"):
+            # Granite 4.0 writes a call's arguments verbatim when they are a
+            # string, which is what OpenAI sends, so a compact client
+            # spelling has to survive the round trip as sent. MiMo's Jinja
+            # tests for a string too and would write the JSON text where its
+            # own calls put <parameter=...> tags; pinfer renders the tags, as
+            # for a dict - the shape the model writes, and the one a server
+            # that parses arguments before templating hands the Jinja - so
+            # the case runs only where a call is Hermes JSON.
+            if ref.reads("arguments is string") and ref.reads('", "arguments": '):
                 todo.append(("arguments sent as a string", [
                     {"role": "user", "content": "Weather?"},
                     {"role": "assistant", "content": None, "tool_calls": [

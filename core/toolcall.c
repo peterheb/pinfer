@@ -78,6 +78,8 @@
  * scaffolding the model writes, except that `open` and `close` are added
  * tokens and must be those tokens. */
 typedef struct {
+    const char *lead;            /* before the first opener, when the call is
+                                  * forced: Granite 4.2's newline after <think></think> */
     const char *open, *close;
     const char *pre;             /* after the opener, before the name */
     const char *name_end;        /* after the name */
@@ -95,21 +97,38 @@ typedef struct {
 /* <tool_call>\n<function=N>\n<parameter=K>\nV\n</parameter>\n</function>\n
  * </tool_call>, a second call after "\n" (render_qwen35's replay) */
 static const tc_syntax QWEN35 = {
-    "<tool_call>", "</tool_call>", "\n<function=", ">\n", 1,
+    "", "<tool_call>", "</tool_call>", "\n<function=", ">\n", 1,
     "<parameter=", ">\n", "\n</parameter>", "\n", "</function>\n", 1,
     NULL, "", "\n",
 };
 /* <tool_call>\n{"name": "N", "arguments": {...}}\n</tool_call> (render_granite) */
 static const tc_syntax HERMES = {
-    "<tool_call>", "</tool_call>", "\n{\"name\": \"", "\", \"arguments\": ", 0,
+    "", "<tool_call>", "</tool_call>", "\n{\"name\": \"", "\", \"arguments\": ", 0,
     NULL, NULL, NULL, NULL, NULL, 0,
     "}\n", "", "\n",
 };
 
+/* Qwen3.5's, with a newline after every </tool_call> and one ahead of the
+ * first call, where the Jinja writes the text before it (render_granite42) */
+static const tc_syntax GRANITE42 = {
+    "\n", "<tool_call>", "</tool_call>", "\n<function=", ">\n", 1,
+    "<parameter=", ">\n", "\n</parameter>", "\n", "</function>\n", 1,
+    NULL, "\n", "",
+};
+/* Qwen3.5's with every newline gone, and JSON for a value that is not a
+ * string (render_mimo) */
+static const tc_syntax MIMO = {
+    "", "<tool_call>", "</tool_call>", "<function=", ">", 1,
+    "<parameter=", ">", "</parameter>", "", "</function>", 0,
+    NULL, "", "",
+};
+
 static const tc_syntax *syntax_of(uint32_t chat_id) {
     switch (chat_id) {
-    case PN_CHAT_QWEN35:  return &QWEN35;
-    case PN_CHAT_GRANITE: return &HERMES;
+    case PN_CHAT_QWEN35:    return &QWEN35;
+    case PN_CHAT_GRANITE:   return &HERMES;
+    case PN_CHAT_GRANITE42: return &GRANITE42;
+    case PN_CHAT_MIMO:      return &MIMO;
     default:              return NULL;
     }
 }
@@ -235,7 +254,7 @@ typedef struct {
 } tc_tool;
 
 /* What a literal set is, which says where it is and what follows it. */
-enum { L_PRE, L_NAME, L_KEYS, L_VAL, L_AFTERVAL, L_TERM, L_POST, L_AFTER, L_SEP, L_N };
+enum { L_LEAD, L_PRE, L_NAME, L_KEYS, L_VAL, L_AFTERVAL, L_TERM, L_POST, L_AFTER, L_SEP, L_N };
 
 /* Where the automaton is. The opener and the closer are tokens, not bytes,
  * and TS_NEXT is after a call, where only end of turn or another call may
@@ -443,6 +462,8 @@ static int compile_tool(pn_tool_mode *tm, tc_tool *tt, pn_json_doc *d, pn_json_n
     return 0;
 }
 
+static int enter(pn_tool_mode *tm, tc_state *s, int set, int emit);
+
 pn_tool_mode *pn_tool_mode_new(pn_tool_table *t, pn_json_doc *d, pn_json_node *tools,
                                int choice, const char *only, int parallel,
                                char *err, size_t errn) {
@@ -472,6 +493,7 @@ pn_tool_mode *pn_tool_mode_new(pn_tool_table *t, pn_json_doc *d, pn_json_node *t
             tm->names.n++;
         }
     if (only && !tm->names.n) { bad(err, errn, "tool_choice names %.60s, which is not in tools", only); goto fail; }
+    tm->fixed[L_LEAD] = fixed_set(tm, syn->lead, NULL);
     tm->fixed[L_PRE] = fixed_set(tm, syn->pre, NULL);
     if (syn->tagged) {
         tm->fixed[L_AFTERVAL] = fixed_set(tm, syn->after_val, NULL);
@@ -484,6 +506,8 @@ pn_tool_mode *pn_tool_mode_new(pn_tool_table *t, pn_json_doc *d, pn_json_node *t
     tm->save = pn_alloc((PN_MAX_EOS + 2) * sizeof(float));
     tm->st.st = TS_OPEN;
     tm->st.w.sp = -1;
+    /* a forced call starts where the template's own replay would */
+    if (tm->armed) enter(tm, &tm->st, L_LEAD, 0);
     return tm;
 fail:
     pn_tool_mode_free(tm);
@@ -553,6 +577,9 @@ static int done(pn_tool_mode *tm, tc_state *s, int set, int k, int emit) {
     const tc_syntax *syn = tm->t->syn;
     int32_t arg = k >= 0 ? tm->cand[k].arg : -1;
     switch (set) {
+    case L_LEAD:
+        s->st = TS_OPEN;
+        return JM_OK;
     case L_PRE:
         return enter(tm, s, L_NAME, emit);
     case L_NAME: {

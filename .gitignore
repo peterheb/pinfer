@@ -12,6 +12,7 @@
 /tests/chunkbench
 /tests/draftbench
 /tests/jsoncheck
+/tests/toolcheck
 /tests/mdcheck
 /tests/mdcheck-san
 /tests/tokcheck
