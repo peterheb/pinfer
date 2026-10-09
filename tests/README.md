@@ -1,7 +1,7 @@
 # tests
 
 Every check here exists because something was once wrong and nothing printed
-it. `make check` runs the ones that fit on a host: the two C checks always,
+it. `make check` runs the ones that fit on a host: the three C checks always,
 and the Python ones when a Python with `tokenizers` and `transformers` and the
 matching checkpoints are on the machine. On a board with nothing but gcc the
 Python half prints a line saying what it skipped and `make check` still
@@ -25,6 +25,16 @@ nowhere else.
 hand-built rows at every real width and on rows of a real file. The integer
 paths are bit-exact, so this is an equality test, not a tolerance test: it is
 what says a NEON kernel computes what the scalar one does.
+
+**`mdcheck.c`** — the chat's terminal Markdown renderer (`core/mdterm.c`).
+Model pieces split anywhere, so every input is rendered whole, byte by byte
+and in random chunks, and all three must be the same bytes; the short cases
+are also tried at every two-way split. Beyond the rendered text it checks
+style composition and the reset at the end, that ordinary text is written at
+once, that a failed write latches, that controls and malformed UTF-8 come out
+as `?` with only the renderer's own SGR left, and that a line start or link
+longer than its buffer comes out as written. `make check-md-sanitize` runs it
+under ASan and UBSan.
 
 ## The Python half: a model and the checkpoint it came from
 

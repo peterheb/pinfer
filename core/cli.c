@@ -18,6 +18,7 @@
 #include "kernels.h"   /* pn_k_gemv_threads, for the readers line in bench */
 #include "tokdata.h"
 #include "json.h"
+#include "mdterm.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -70,13 +71,23 @@ typedef struct {
     int      wn, wcols;
     uint32_t cp;
     int      need;
+    int      esc;        /* inside an escape sequence: 1 after ESC, 2 after ESC [ */
+    int      soft;       /* this line began at a break of ours, not the model's */
 } wrapper;
 
-static void wrap_init(wrapper *w) { memset(w, 0, sizeof *w); w->width = term_width(); }
+/* The answer starts as if after a break of ours, so the leading space most
+ * tokenizers put on the first word is not printed as an indent. */
+static void wrap_init(wrapper *w) {
+    memset(w, 0, sizeof *w);
+    w->width = term_width();
+    w->soft = 1;
+}
+
+static void wrap_break(wrapper *w) { fputc('\n', stdout); w->col = 0; w->soft = 1; }
 
 static void wrap_word(wrapper *w) {
     if (!w->wn) return;
-    if (w->col && w->col + w->wcols > w->width) { fputc('\n', stdout); w->col = 0; }
+    if (w->col && w->col + w->wcols > w->width) wrap_break(w);
     fwrite(w->w, 1, (size_t)w->wn, stdout);
     w->col += w->wcols;
     w->wn = w->wcols = 0;
@@ -90,16 +101,29 @@ static void wrap_put(wrapper *w, const char *s, int n) {
             wrap_word(w);
             fputc('\n', stdout);
             w->col = 0;
+            w->soft = 0;
             w->width = term_width();   /* the window may have been resized */
             continue;
         }
+        /* A space at the margin becomes the line break, and spaces that
+         * would start a line we broke are dropped. After the model's own
+         * newline they are kept: they indent code and nested lists. */
         if (b == ' ' || b == '\t') {
             wrap_word(w);
-            if (w->col && w->col + 1 >= w->width) { fputc('\n', stdout); w->col = 0; }
-            else if (w->col) { fputc((int)b, stdout); w->col++; }
-            continue;      /* a space at the margin becomes the line break */
+            if (w->col && w->col + 1 >= w->width) wrap_break(w);
+            else if (w->col || !w->soft) { fputc((int)b, stdout); w->col++; }
+            continue;
         }
-        if (w->wn < (int)sizeof w->w - 1) w->w[w->wn++] = (char)b;
+        if (w->wn == (int)sizeof w->w) wrap_word(w);
+        w->w[w->wn++] = (char)b;
+        /* SGR from the Markdown renderer or the reasoning dimmer takes no
+         * columns. Model text cannot start one: core/mdterm.c turns ESC
+         * into '?' before it gets here. */
+        if (b == 0x1b) { w->esc = 1; continue; }
+        if (w->esc) {
+            w->esc = (w->esc == 1 && b == '[') || b < 0x40 || b > 0x7e ? 2 : 0;
+            continue;
+        }
         if ((b & 0xC0) == 0x80) {
             if (w->need && --w->need == 0) { w->cp = (w->cp << 6) | (b & 0x3F);
                                              w->wcols += cp_cols(w->cp); }
@@ -495,6 +519,7 @@ typedef struct {
     const pn_think_spec *think;   /* NULL when this template has no block */
     int think_budget;
     int dim;                      /* a terminal: reasoning dimmed, markers hidden */
+    unsigned md;                  /* a terminal: PN_MD_* flags, 0 = the model's bytes */
     int draft;
     /* Every id the context holds, carried from turn to turn: the drafter looks
      * for repeats in the whole conversation, not just in this turn's tail. */
@@ -516,6 +541,22 @@ static void show_alternatives(runner *r, const float *logits) {
     free(idx); free(lp);
 }
 
+/* The Markdown renderer writes through the word wrapper, so wrapping sees
+ * the styled text and counts its SGR as zero width. */
+static int md_write(void *wrp, const char *s, size_t n) {
+    wrap_put(wrp, s, (int)n);
+    return 0;
+}
+
+/* One renderer covers one run of one kind of text - the reasoning, the
+ * budget's forced sentence, the answer - and is finished before anything
+ * else goes out, so what it still holds (a line start, a link that never
+ * closed) is written ahead of the next escape, and its style is reset. */
+static void md_close(pn_md *md, int *open) {
+    if (*open) pn_md_finish(md);
+    *open = 0;
+}
+
 /* Streams generated tokens to stdout. Returns the number generated. */
 static int generate(runner *r, const int32_t *prompt, int n_prompt) {
     long two0, back0;
@@ -531,6 +572,8 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
     wrapper wrp;
     wrap_init(&wrp);
     int dimmed = 0, forced = 0, skip_ws = 0;
+    pn_md md;
+    int md_open = 0;
 
     for (;;) {
         int32_t tok[PN_CHUNK];
@@ -549,16 +592,26 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
                 int think = kind == PN_TOK_THINK || kind == PN_TOK_FORCE;
                 /* the budget's own sentence: dim like the block, and italic so
                  * it does not pass for something the model decided to say */
-                if (kind != PN_TOK_FORCE && forced) { fputs("\033[23m", stdout); forced = 0; }
-                if (think && !dimmed) { fputs("\033[2m", stdout); dimmed = 1; }
-                else if (!think && dimmed) {
-                    wrap_done(&wrp);
-                    fputs("\033[0m\n\n", stdout);
-                    wrp.col = 0;
+                if (kind != PN_TOK_FORCE && forced) {
+                    md_close(&md, &md_open);
+                    wrap_put(&wrp, "\033[23m", 5);
+                    forced = 0;
+                }
+                if (think && !dimmed) {
+                    md_close(&md, &md_open);
+                    wrap_put(&wrp, "\033[2m", 4);
+                    dimmed = 1;
+                } else if (!think && dimmed) {
+                    md_close(&md, &md_open);
+                    wrap_put(&wrp, "\033[0m\n\n", 6);
                     dimmed = 0;
                     skip_ws = 1;         /* that blank line is ours, not the model's */
                 }
-                if (kind == PN_TOK_FORCE && !forced) { fputs("\033[3m", stdout); forced = 1; }
+                if (kind == PN_TOK_FORCE && !forced) {
+                    md_close(&md, &md_open);
+                    wrap_put(&wrp, "\033[3m", 4);
+                    forced = 1;
+                }
                 if (kind == PN_TOK_MARK) continue;
             }
             int len = pn_tok_decode_piece(r->m->tok, tok[i], piece, sizeof piece);
@@ -566,7 +619,16 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
             while (skip_ws && len > 0 && isspace((unsigned char)*pp)) { pp++; len--; }
             if (len <= 0) continue;
             skip_ws = 0;
-            wrap_put(&wrp, pp, len);
+            if (!r->md) { wrap_put(&wrp, pp, len); continue; }
+            /* The reasoning goes through the renderer as well, as plain text:
+             * its markup still disappears and its controls are still made
+             * harmless, but no style of the renderer's resets the dim. */
+            if (!md_open) {
+                pn_md_init(&md, md_write, &wrp,
+                           dimmed ? r->md & ~(unsigned)PN_MD_ANSI : r->md);
+                md_open = 1;
+            }
+            pn_md_feed(&md, pp, (size_t)len);
         }
         if (!got) {
             /* the stop token has its own distribution, and --show-top exists
@@ -588,6 +650,7 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
         if (ids) memcpy(r->hist, ids, (size_t)n * sizeof *ids);
         r->hist_n = n;
     }
+    md_close(&md, &md_open);              /* the stop, a limit, or Ctrl-C */
     if (r->print) wrap_done(&wrp);
     if (dimmed) fputs("\033[0m", stdout);      /* the block never closed */
 
@@ -623,6 +686,19 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
 
 /* ------------------------------------------------------------ commands -- */
 
+/* Markdown is rendered for a person reading a terminal, and only then: a
+ * pipe, --raw (no template, so no reason to expect Markdown) and --json (a
+ * value for a program) get the model's bytes untouched, as `serve` does. No
+ * flag turns it off, because piping through cat already does that.
+ * NO_COLOR (no-color.org) and TERM=dumb still get the markup taken out,
+ * just without escapes. */
+static unsigned md_flags(const opts *o) {
+    if (o->raw || o->json || !isatty(STDOUT_FILENO)) return 0;
+    const char *nc = getenv("NO_COLOR"), *term = getenv("TERM");
+    int plain = (nc && *nc) || (term && !strcmp(term, "dumb"));
+    return PN_MD_URLS | (plain ? 0u : (unsigned)PN_MD_ANSI);
+}
+
 static int cmd_model(int argc, char **argv, int force_chat) {
     opts o = default_opts();
     const char *prompt = parse_opts(argc, argv, &o);
@@ -646,7 +722,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
     int max_tok = (int)c->max_ctx + 16;
     runner r = { &m, c, s, o.n_predict, 1, o.stats, o.show_top,
                  has_think ? &th : NULL, o.think_budget,
-                 has_think && isatty(STDOUT_FILENO), o.draft,
+                 has_think && isatty(STDOUT_FILENO), md_flags(&o), o.draft,
                  o.draft > 0 ? pn_alloc((size_t)max_tok * sizeof(int32_t)) : NULL,
                  0, max_tok, jm };
     int32_t *toks = pn_alloc((size_t)max_tok * sizeof(int32_t));

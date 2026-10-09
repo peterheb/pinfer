@@ -624,6 +624,46 @@ is — no block, a switch, or always reasoning, as LFM2.5-thinking and K2 are
 — is in `/v1/models` as a `pinfer` block beside the OpenAI fields, with the
 medium budget; the web example reads it to draw the right control.
 
+**Markdown on a terminal.** When stdout is a terminal, the chat and one-shot
+answers go through `core/mdterm.c`, which turns the Markdown models write
+into terminal styles as the tokens arrive:
+
+| Written | Shown |
+| --- | --- |
+| `#` to `######` and a blank | bold cyan to the end of the line, the `#`s gone |
+| `**b**` `*i*` `***both***`, `__b__` `_i_` | bold, italic, both; `_` never inside a word, so `model_name` survives |
+| `~~s~~` | strikethrough |
+| `` `code` ``, ```` ``a `b` c`` ```` | yellow; the closing run matches the opener's length |
+| ```` ``` ```` or `~~~` fences | contents yellow and untouched, the fence lines and info string hidden |
+| `-` `+` `*` `1.` `1)` list markers | bold, kept as written and never renumbered |
+| `> quote` | a dim `\|`, the rest inline |
+| `---` `***` `___` alone on a line | dimmed |
+| `[label](url)` | underlined blue label, then ` (url)` dimmed |
+| `\` before punctuation | the punctuation; before anything else the backslash stays (`C:\temp`) |
+| pipe tables | pipes and spacing as written, formatting inside cells; nothing padded |
+
+It is a streaming subset, not CommonMark. What is on the screen cannot be
+taken back, so `**` opens bold as soon as a non-space follows it and an
+unclosed style ends at the newline. Only two things are held back: a line
+start that could still be a fence, rule or list marker (up to 64 bytes) and a
+link waiting for its `)` (up to 512); a buffer that fills prints what it held
+as written, so nothing is ever lost. Containers do not nest (a fence inside a
+quote is text), and reference links, images, HTML, setext headings and math
+have no parser of their own; their text passes through. Lines are wrapped by
+the chat's word wrapper, which counts the escapes as zero width.
+
+The model's controls and malformed UTF-8 become `?` before any Markdown is
+read, so an answer cannot send the terminal an escape sequence of its own:
+the only escapes out are the renderer's SGR, and every answer — finished, cut
+off by `-n`, or stopped with Ctrl-C — ends with the style reset before the
+stats line. The reasoning goes through the same renderer without styles,
+which keeps that filtering and leaves the dim around it intact. A pipe,
+`--raw`, `--json` and the server get the model's bytes untouched, as do the
+transcript and the KV cache; `NO_COLOR` or `TERM=dumb` still removes the
+markup but writes no escapes. To read the raw Markdown on a terminal, pipe
+through `cat`. `tests/mdcheck.c` renders every input whole, byte by byte and
+in random chunks and requires the same bytes from all three.
+
 **It drafts from the prompt.** When the model is about to repeat itself —
 quoting the prompt back, editing a function, filling in a table, answering in
 the shape it was asked in — the next few tokens are already in the context.
@@ -1967,6 +2007,7 @@ core/generate.c     one generation step, shared by the chat loop and the server
 core/adapters.c     steering vectors and LoRA, and the two hook points
 core/serve.c        the HTTP server, including OpenAI `logprobs`
 core/cli.c          chat, run, serve, bench, ppl, logits, tokenize, info
+core/mdterm.c       the chat's Markdown, streamed to terminal styles
 arch/llama.c        RMSNorm, GQA, RoPE, SwiGLU
 arch/spark.c        3:1 sliding/full attention, per-type RoPE, head gate, GeGLU
 arch/lfm2.c         6 attention layers and 10 gated short-conv layers
