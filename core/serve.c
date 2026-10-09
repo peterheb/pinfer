@@ -604,6 +604,15 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
      * than accept the field and quietly return one choice: a silent no-op
      * leaves the client believing it got what it asked for. */
     if (pn_json_num(&d, root, "n", 1) > 1) bad = "n > 1 is not supported";
+    /* The same reasoning for tools: answering in plain text would leave the
+     * client waiting for a call that never comes (docs/tool-calling.md). */
+    {
+        /* tool_choice "none" asks for a plain answer, which this can give */
+        pn_json_node *tl = pn_json_get(&d, root, "tools");
+        pn_json_node *tc = pn_json_get(&d, root, "tool_choice");
+        int none = tc && tc->kind == PNJ_STR && !strcmp(tc->v.str, "none");
+        if (tl && tl->kind == PNJ_ARR && tl->count > 0 && !none) bad = "tools are not supported";
+    }
     /* messages present but not an array used to fall through to the `prompt`
      * branch and answer an empty turn with HTTP 200. */
     {

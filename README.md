@@ -2162,9 +2162,11 @@ Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
   E4B is the same block and has not been converted; neither has the
   26B-A4B, whose experts `arch/gemma4.c` does not have. Their image and
   audio towers are not converted.
-- No vision, no audio (Gemma 4 is text only here), no tool
-  calling, no JSON *schema* (JSON mode is
-  permissive), no draft model (prompt lookup is the speculation here).
+- No vision, no audio (Gemma 4 is text only here), no tool calling (a
+  request carrying `tools` is refused with a 400; `docs/tool-calling.md` is
+  the design for adding it), no draft model (prompt lookup is the speculation
+  here). `json_schema` is enforced for the keywords JSON mode lists; under
+  `strict` any other keyword is a 400.
 - Conversion needs Python and a machine with the checkpoint on it. That is the
   price of not carrying a GGUF reader and a quantizer in C, and it is why the
   published `.pnf` files matter.
