@@ -685,10 +685,21 @@ live stack and is re-run, tens per state. `[1}` is refused, a markdown fence
 is refused, and once the top-level value closes only the stop token is left.
 Reasoning is exempt while its block is open: the model thinks in prose and
 answers in JSON. `tests/jsoncheck` draws thirty answers per model at
-temperature 1.0 and parses each with the tree's own `json.c`. What it does
-not do is match a schema: a small model with a one-line system turn gets the
-keys right and this stops it wrapping them in prose, which is the failure
-that actually happens.
+temperature 1.0 and parses each with the tree's own `json.c`.
+
+`response_format: {"type": "json_schema"}` narrows that to the schema's
+values: types, `enum` and `const`, `properties`, `required`,
+`additionalProperties`, `items`, `minItems` and `maxItems`. A schema has no
+fixed set of states, so this is not a table but a byte-level walker behind
+it, asked only about the tokens the table left and whose first byte it
+would take. Key order is the model's; an enum value or a key is forced only
+once what has been written leaves one candidate. With `strict: true` any
+other keyword is a 400 naming it; without, that part is held to plain JSON.
+Every byte the constraint admits is data: it is never read as a reasoning
+marker or a stop string, and an added token (`<think>` is one on Qwen3.5) is
+never one of the answer's tokens, so a value that spells a marker is
+written in ordinary tokens. Whitespace between tokens is capped at a
+newline and twenty spaces, and an answer may not start with it.
 
 **Embeddings.** `/v1/embeddings` answers when the file is an embedding
 model and 400s when it is not. Qwen3-Embedding-0.6B is a Qwen3 decoder with

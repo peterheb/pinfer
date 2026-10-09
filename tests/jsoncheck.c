@@ -13,6 +13,16 @@
  * nothing else in the text (json.c stops at the end of the first value and
  * would not notice a second one behind it).
  *
+ * A third half is the schema walker (response_format json_schema): documents
+ * judged against schemas with no model, and on each model a schema whose one
+ * value is a string of every reasoning and tool marker the families here
+ * use, which has to come back byte for byte - with thinking on where the
+ * template has it - and in ordinary tokens, never the marker tokens
+ * themselves. That is llmprobe 0.6.16's "marker strings inside constrained
+ * JSON are data", which the engine failed before the walker: the enum was
+ * not enforced, and on Qwen3.5 a "<think>" written as its own token inside
+ * the string would have reopened the reasoning block.
+ *
  * --cost is the decode overhead: sixty-four steps with the mask and sixty-four
  * without, on the smallest model, where a per-step scan of the vocabulary is
  * the largest share of a step it will ever be.
@@ -76,6 +86,186 @@ static void unit(void) {
         bad++;
     }
     if (!bad) printf("ok   automaton: %d documents judged correctly\n", n);
+}
+
+/* ----------------------------------------------------------- the schema -- */
+
+static void schema_unit(void) {
+    static const struct { const char *schema, *text; int ok; } cases[] = {
+        /* an enum is its values' one spelling each, and a prefix of a value
+         * is not a value */
+        { "{\"enum\":[\"a<b>\",\"ab\"]}", "\"ab\"", 1 },
+        { "{\"enum\":[\"a<b>\",\"ab\"]}", "\"a<b>\"", 1 },
+        { "{\"enum\":[\"a<b>\",\"ab\"]}", "\"a\"", 0 },
+        { "{\"enum\":[\"a<b>\",\"ab\"]}", "\"a\\u003cb>\"", 0 },
+        { "{\"enum\":[1,12]}", "1", 1 },
+        { "{\"enum\":[1,12]}", "12", 1 },
+        { "{\"enum\":[1,12]}", "123", 0 },
+        { "{\"enum\":[{\"k\":[1,2]}]}", "{\"k\":[1,2]}", 1 },
+        { "{\"enum\":[{\"k\":[1,2]}]}", "{\"k\": [1,2]}", 0 },
+        { "{\"const\":\"x\"}", "\"y\"", 0 },
+        /* members: required, typed, no others, none twice, and "a" is a
+         * prefix of "ab" */
+        { "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},"
+          "\"ab\":{\"type\":\"string\"}},\"required\":[\"a\"],"
+          "\"additionalProperties\":false}", "{\"a\":1}", 1 },
+        { "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},"
+          "\"ab\":{\"type\":\"string\"}},\"required\":[\"a\"],"
+          "\"additionalProperties\":false}", "{ \"ab\" : \"x\" , \"a\" : -3 }", 1 },
+        { "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},"
+          "\"ab\":{\"type\":\"string\"}},\"required\":[\"a\"],"
+          "\"additionalProperties\":false}", "{\"ab\":\"x\"}", 0 },
+        { "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},"
+          "\"ab\":{\"type\":\"string\"}},\"required\":[\"a\"],"
+          "\"additionalProperties\":false}", "{\"a\":1.5}", 0 },
+        { "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},"
+          "\"ab\":{\"type\":\"string\"}},\"required\":[\"a\"],"
+          "\"additionalProperties\":false}", "{\"a\":1,\"c\":2}", 0 },
+        { "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},"
+          "\"ab\":{\"type\":\"string\"}},\"required\":[\"a\"],"
+          "\"additionalProperties\":false}", "{\"a\":1,\"a\":2}", 0 },
+        /* the standard's default lets other members in, of any value */
+        { "{\"properties\":{\"a\":{\"const\":true}}}", "{\"b\":[1,{}],\"a\":true}", 1 },
+        { "{\"properties\":{\"a\":{\"const\":true}}}", "{\"a\":false}", 0 },
+        /* items and how many */
+        { "{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,"
+          "\"maxItems\":2}", "[]", 0 },
+        { "{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,"
+          "\"maxItems\":2}", "[\"x\", \"y\"]", 1 },
+        { "{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,"
+          "\"maxItems\":2}", "[\"x\",\"y\",\"z\"]", 0 },
+        { "{\"type\":\"array\",\"items\":{\"type\":\"string\"}}", "[1]", 0 },
+        { "{\"type\":[\"string\",\"null\"]}", "null", 1 },
+        { "{\"type\":[\"string\",\"null\"]}", "1", 0 },
+    };
+    int n = (int)(sizeof cases / sizeof cases[0]), bad = 0;
+    for (int i = 0; i < n; i++) {
+        pn_json_doc d;
+        if (pn_json_parse(&d, strdup(cases[i].schema), 1) < 0) {
+            fail("schema", cases[i].schema);
+            bad++;
+            continue;
+        }
+        int got = pn_json_schema_valid(&d, pn_json_root(&d), cases[i].text, -1);
+        pn_json_free(&d);
+        if (got == cases[i].ok) continue;
+        char msg[512];
+        snprintf(msg, sizeof msg, "%s against %s is %s, should be %s", cases[i].text,
+                 cases[i].schema, got ? "valid" : "invalid", cases[i].ok ? "valid" : "invalid");
+        fail("schema", msg);
+        bad++;
+    }
+    if (!bad) printf("ok   schema: %d documents judged against their schemas correctly\n", n);
+}
+
+/* llmprobe's string, which spells the markers of every family it knows */
+#define MARKER "<think>kept</think> </think:opensource> <|channel>thought " \
+               "<|channel|>final <|content_thinking|> to=self<|message|> " \
+               "<tool_call>literal</tool_call>"
+
+/* One answer under a schema, split the way the server splits it: what the
+ * block holds is reasoning, markers go nowhere, the rest is the answer.
+ * Thinking is on where the template has a block, with a short budget,
+ * because the failure this guards against was the answer being read as
+ * reasoning. Returns how many of the answer's tokens were added tokens,
+ * which must be none. */
+static int schema_answer(pn_model *m, pn_ctx *c, pn_json_mode *jm, const char *prompt,
+                         float temp, uint64_t seed, char *out, size_t cap) {
+    pn_sampler_cfg sc = { .temperature = temp, .top_p = 0.95f, .repeat_penalty = 1.0f,
+                          .seed = seed };
+    pn_chat *ch = pn_chat_new(m->chat_id);
+    pn_chat_set_thinking(ch, 1);
+    pn_chat_add(ch, "user", prompt);
+    int32_t *toks = pn_alloc((size_t)c->max_ctx * sizeof(int32_t));
+    int n = pn_tok_encode(m->tok, pn_chat_render(ch, 1), m->bos_id, toks, (int)c->max_ctx);
+
+    pn_ctx_reset(c);
+    pn_sampler *s = pn_sampler_new(&sc, m->vocab);
+    pn_gen *g = pn_gen_new(c, s, MAX_TOK, 0);
+    pn_think_spec th;
+    if (pn_chat_think_spec(m->chat_id, 1, NULL, &th)) pn_gen_set_think(g, &th, 24);
+    pn_gen_set_json(g, jm);
+    pn_gen_prompt(g, toks, n);
+
+    size_t at = 0;
+    int added = 0;
+    for (;;) {
+        int32_t tok[PN_CHUNK];
+        int got = pn_gen_step(g, tok, PN_CHUNK);
+        if (!got) break;
+        for (int i = 0; i < got; i++) {
+            if (pn_gen_kind(g, i) != PN_TOK_ANSWER) continue;
+            if (pn_tok_is_added(m->tok, tok[i])) { added++; continue; }
+            char piece[512];
+            int len = pn_tok_decode_piece(m->tok, tok[i], piece, sizeof piece);
+            if (len > 0 && at + (size_t)len + 1 < cap) {
+                memcpy(out + at, piece, (size_t)len);
+                at += (size_t)len;
+            }
+        }
+    }
+    out[at] = 0;
+    pn_gen_free(g);
+    pn_sampler_free(s);
+    pn_chat_free(ch);
+    free(toks);
+    return added;
+}
+
+static void schema_checks(pn_model *m, pn_ctx *c, pn_json_mode *jm, const char *path) {
+    static const char marker_schema[] =
+        "{\"type\":\"object\",\"properties\":{\"note\":{\"type\":\"string\","
+        "\"enum\":[\"" MARKER "\"]}},\"required\":[\"note\"],\"additionalProperties\":false}";
+    static const char person_schema[] =
+        "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},"
+        "\"age\":{\"type\":\"integer\"},\"tags\":{\"type\":\"array\",\"items\":"
+        "{\"enum\":[\"a\",\"b\",\"ab\"]},\"maxItems\":3}},\"required\":[\"name\",\"age\"],"
+        "\"additionalProperties\":false}";
+    char *text = pn_alloc(65536);
+    char what[256];
+    int before = g_bad;
+
+    pn_json_doc d;
+    pn_json_parse(&d, strdup(marker_schema), 1);
+    pn_json_mode_schema(jm, &d, pn_json_root(&d));
+    for (int i = 0; i < 2; i++) {
+        float temp = i ? 1.0f : 0.0f;
+        int added = schema_answer(m, c, jm, "Return the JSON object required by the schema.",
+                                  temp, 7, text, 65536);
+        snprintf(what, sizeof what, "%s markers at temperature %.0f", path, temp);
+        pn_json_doc a;
+        const char *note = pn_json_parse(&a, strdup(text), 1) < 0 ? NULL
+                         : pn_json_str(&a, pn_json_root(&a), "note", NULL);
+        if (!note || strcmp(note, MARKER)) {
+            char msg[512];
+            snprintf(msg, sizeof msg, "the answer is not the enum's value: %.300s", text);
+            fail(what, msg);
+        } else if (added) {
+            char msg[128];
+            snprintf(msg, sizeof msg, "%d of the answer's tokens were added tokens", added);
+            fail(what, msg);
+        }
+        pn_json_free(&a);
+    }
+    pn_json_free(&d);
+
+    pn_json_parse(&d, strdup(person_schema), 1);
+    pn_json_mode_schema(jm, &d, pn_json_root(&d));
+    for (int i = 0; i < 5; i++) {
+        schema_answer(m, c, jm, "Invent a person as JSON.", 1.0f, (uint64_t)(i + 1),
+                      text, 65536);
+        if (pn_json_schema_valid(&d, pn_json_root(&d), text, -1)) continue;
+        snprintf(what, sizeof what, "%s person seed %d", path, i + 1);
+        char msg[512];
+        snprintf(msg, sizeof msg, "not the schema's value: %.300s", text);
+        fail(what, msg);
+    }
+    pn_json_free(&d);
+    pn_json_mode_schema(jm, NULL, NULL);
+    free(text);
+    if (g_bad == before)
+        printf("ok   %s: the marker enum byte for byte in ordinary tokens at temperature 0 "
+               "and 1, five people to their schema\n", path);
 }
 
 /* ------------------------------------------------------------ the model -- */
@@ -205,6 +395,7 @@ static void check_file(const char *path) {
            path, m.arch->name, m.vocab, pn_json_mode_rows(jm),
            pn_json_mode_bytes(jm) / 1e6, pn_json_mode_maybe(jm), pn_json_mode_build_ms(jm));
     table_checks(&m, jm);
+    schema_checks(&m, c, jm, path);
 
     char *text = pn_alloc(65536);
     char *copy = pn_alloc(65536);
@@ -333,6 +524,42 @@ static void cost(const char *path) {
     printf("     the mask alone: %.1f us per step, %.2f%% of a %.3f ms decode step\n",
            best, 100.0 * best / (plain / np * 1000.0), plain / np);
 
+    /* The same with a schema for the answer, where the walker runs behind the
+     * table. The logits are cleared before every mask here, because the
+     * walker skips what the table already refused and a vector left at
+     * -INFINITY from the step before would flatter it. */
+    static const char fruit[] =
+        "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":"
+        "{\"name\":{\"type\":\"string\"},\"colour\":{\"type\":\"string\"}},"
+        "\"required\":[\"name\",\"colour\"],\"additionalProperties\":false}}";
+    pn_json_doc d;
+    pn_json_parse(&d, strdup(fruit), 1);
+    pn_json_mode_schema(jm, &d, pn_json_root(&d));
+    double schema = 0;
+    for (int i = 0; i < 7; i++) {
+        double b = run64(&m, c, jm, &nj, seq);
+        if (i && (!schema || b < schema)) schema = b;
+    }
+    best = 0;
+    for (int trial = 0; trial < 5; trial++) {
+        double t0 = pn_time_ms();
+        for (int rep = 0; rep < 20; rep++) {
+            pn_json_mode_reset(jm);
+            for (int i = 0; i < nj; i++) {
+                memset(scratch, 0, (size_t)m.vocab * sizeof(float));
+                pn_json_mode_mask(jm, scratch);
+                pn_json_mode_accept(jm, seq[i]);
+            }
+        }
+        double us = (pn_time_ms() - t0) * 1000.0 / (20.0 * nj);
+        if (!best || us < best) best = us;
+    }
+    printf("     with a schema: %d steps %.1f ms = %.4f ms/step, %+.2f%% on plain; "
+           "the mask alone %.1f us per step\n", nj, schema, schema / nj,
+           100.0 * ((schema / nj) / (plain / np) - 1.0), best);
+    pn_json_mode_schema(jm, NULL, NULL);
+    pn_json_free(&d);
+
     free(scratch); free(seq);
     pn_json_mode_free(jm);
     pn_ctx_free(c);
@@ -342,6 +569,7 @@ static void cost(const char *path) {
 int main(int argc, char **argv) {
     printf("backend: %s\n", pn_backend_name);
     unit();
+    schema_unit();
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--cost")) {
             if (i + 1 < argc && access(argv[i + 1], R_OK) == 0) cost(argv[++i]);

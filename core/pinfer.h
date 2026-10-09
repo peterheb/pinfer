@@ -521,6 +521,7 @@ int      pn_tok_decode_piece(pn_tokenizer *t, int32_t id, char *buf, int n);
 const char *pn_tok_piece(pn_tokenizer *t, int32_t id);
 int      pn_tok_is_special(pn_tokenizer *t, int32_t id);
 int      pn_tok_is_control(pn_tokenizer *t, int32_t id); /* special *and* <|...|> scaffolding */
+int      pn_tok_is_added(pn_tokenizer *t, int32_t id);   /* matched literally, before BPE */
 int32_t  pn_tok_special(pn_tokenizer *t, const char *name);
 uint32_t pn_tok_vocab_size(pn_tokenizer *t);
 
@@ -691,6 +692,20 @@ size_t pn_json_mode_bytes(const pn_json_mode *jm);
 double pn_json_mode_build_ms(const pn_json_mode *jm);
 int    pn_json_mode_rows(const pn_json_mode *jm);
 int    pn_json_mode_maybe(const pn_json_mode *jm);
+/* Narrow the constraint to one JSON Schema (response_format json_schema) for
+ * the generations that follow, or back to any value with NULL. The schema is
+ * copied, so the document may be freed. Returns NULL when every keyword in it
+ * is enforced, else the first one that is not, for the caller to log. */
+struct pn_json_doc;
+struct pn_json_node;
+const char *pn_json_mode_schema(pn_json_mode *jm, struct pn_json_doc *d,
+                                struct pn_json_node *schema);
+/* The first keyword of a schema the walker would not enforce, or NULL; the
+ * string belongs to the document. */
+const char *pn_json_schema_check(struct pn_json_doc *d, struct pn_json_node *schema);
+/* Whether a whole document is that schema's value, by the same walker. */
+int pn_json_schema_valid(struct pn_json_doc *d, struct pn_json_node *schema,
+                         const char *text, int len);
 /* The same automaton on a whole document: one complete value and nothing but
  * whitespace around it. What the tests check the generated answers with. */
 int    pn_json_valid(const char *text, int len);      /* len < 0: NUL-terminated */
