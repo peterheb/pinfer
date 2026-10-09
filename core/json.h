@@ -25,7 +25,7 @@ typedef struct pn_json_node {
     int count;
 } pn_json_node;
 
-typedef struct {
+typedef struct pn_json_doc {
     pn_json_node *nodes;
     int n, cap;
     char *src;                /* owned if own_src */

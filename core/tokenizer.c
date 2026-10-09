@@ -900,6 +900,15 @@ int pn_tok_is_control(pn_tokenizer *t, int32_t id) {
     return n >= 2 && b[0] == '<' && b[1] == '|';
 }
 
+/* Every token the encoder carves out of text by its spelling before BPE runs:
+ * the special ones, and the ones a checkpoint calls ordinary but still
+ * matches whole (<think>, <tool_call> on Qwen3.5 and SmolLM3). Text that
+ * merely spells one of them can always be written in ordinary tokens. */
+int pn_tok_is_added(pn_tokenizer *t, int32_t id) {
+    if (id < 0 || (uint32_t)id >= t->h->n_vocab) return 0;
+    return (t->flags[id] & (PN_TF_ADDED | PN_TF_SPECIAL)) != 0;
+}
+
 int32_t pn_tok_special(pn_tokenizer *t, const char *name) {
     size_t ln = strlen(name);
     for (uint32_t i = 0; i < t->h->n_added; i++) {

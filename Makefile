@@ -380,8 +380,10 @@ check-snap: tests/snapcheck
 
 # JSON mode, on one model per architecture family again: the constraint is the
 # same table everywhere, but what a model does under it is not. The unit half
-# needs no model and always runs.
-JSON_MODELS := smollm2-360m.pnf qwen3.5-0.8b.pnf lfm2.5-350m.pnf
+# needs no model and always runs. Gemma 4 E2B because its reasoning markers
+# are special tokens where Qwen3.5's are ordinary added ones, and the marker
+# check has to hold for both kinds.
+JSON_MODELS := smollm2-360m.pnf qwen3.5-0.8b.pnf lfm2.5-350m.pnf gemma-4-e2b.pnf
 
 check-json: tests/jsoncheck
 	@set -e; have=""; \

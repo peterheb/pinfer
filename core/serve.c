@@ -254,7 +254,7 @@ static void send_error(int fd, const char *status, const char *extra, const char
 
 typedef struct {
     int stream, echo, want_lp, top_lp, full_logits, thinking, max_tok, n_stop;
-    int think_budget, draft, json_mode;
+    int think_budget, draft, json_mode, strict;
     pn_json_node *schema;     /* response_format.json_schema.schema, or NULL */
     const char *stop[MAX_STOP];
     const char *steer, *lora, *effort;
@@ -291,29 +291,33 @@ static void req_parse(pn_json_doc *d, pn_json_node *root, const server *sv, req 
             if (d->nodes[i].kind == PNJ_STR && *d->nodes[i].v.str)
                 r->stop[r->n_stop++] = d->nodes[i].v.str;
 
-    /* OpenAI's response_format. json_object is exactly what core/jsonmode.c
-     * enforces: any valid JSON value, nothing around it.
+    /* OpenAI's response_format. json_object is any valid JSON value, nothing
+     * around it; json_schema is the schema's value, which core/jsonmode.c
+     * walks the schema to enforce, and the schema is put in front of the model
+     * too, so that what it is forced to write is also what it meant to.
      *
-     * json_schema asks for more than that - the value has to match the
-     * schema - and the automaton that would guarantee it is not written. What
-     * is written guarantees the half that matters most: the answer parses,
-     * and the schema is put in front of the model so that the shape is likely
-     * even though it is not forced. Before this a json_schema request was left
-     * as text and came back as prose with markdown headings, which no client
-     * can use at all.
+     * jsonmode.c enforces types, enum and const, properties, required,
+     * additionalProperties, items and their counts. `strict: true` is the
+     * promise that lets a client skip validating, so a strict schema with any
+     * other keyword (anyOf, $ref, pattern...) is a 400 naming it rather than
+     * half a promise; without strict that part of the value is held to plain
+     * JSON and the log line says so.
      *
-     * `strict: true` is accepted and not honoured, and that is the one place
-     * this file knowingly overclaims. It is not the same as the silent no-ops
-     * fixed elsewhere here only in degree: a caller can still validate the
-     * answer, but `strict` is precisely the promise that lets them skip
-     * validating, so the honest fix is the schema-derived automaton and this
-     * is a stop-gap until there is a use case to build it for. */
+     * Every byte the constraint admits is the answer's data, so the request's
+     * stop strings are not looked for in it: a stop that cut the value short
+     * would hand back JSON that does not parse, which is the one thing the
+     * constraint promises it will not. */
     pn_json_node *rf = pn_json_get(d, root, "response_format");
     if (rf && rf->kind == PNJ_OBJ) {
         const char *ty = pn_json_str(d, rf, "type", "text");
         r->json_mode = !strcmp(ty, "json_object") || !strcmp(ty, "json_schema");
         pn_json_node *js = pn_json_get(d, rf, "json_schema");
-        if (js && js->kind == PNJ_OBJ) r->schema = pn_json_get(d, js, "schema");
+        if (js && js->kind == PNJ_OBJ) {
+            r->schema = pn_json_get(d, js, "schema");
+            pn_json_node *sp = pn_json_get(d, js, "strict");
+            r->strict = sp && sp->kind == PNJ_BOOL && sp->v.bool_;
+        }
+        if (r->json_mode) r->n_stop = 0;
     }
 
     r->steer       = pn_json_str(d, root, "steer", NULL);
@@ -608,6 +612,15 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     }
     if (r.full_logits && (chat_mode || r.stream))
         bad = "full_logits is a non-streaming /v1/completions field";
+    char why[160];
+    const char *loose = r.schema && r.strict ? pn_json_schema_check(&d, r.schema) : NULL;
+    if (loose) {
+        snprintf(why, sizeof why, "json_schema with strict: true uses '%.60s', "
+                                  "which this server does not enforce", loose);
+        /* the keyword is the client's text and send_error does not escape */
+        for (char *p = why; *p; p++) if (*p == '"' || *p == '\\' || (unsigned char)*p < 0x20) *p = '?';
+        bad = why;
+    }
     if (bad) { pn_json_free(&d); send_error(fd, "400 Bad Request", NULL, bad); return; }
 
     /* An OpenAI client resends the whole transcript every time, which is why
@@ -748,6 +761,10 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
                     pn_json_mode_rows(sv->jm), m->vocab,
                     pn_json_mode_bytes(sv->jm) / 1e6, pn_json_mode_build_ms(sv->jm));
         }
+        const char *ignored = pn_json_mode_schema(sv->jm, &d, r.schema);
+        if (ignored)
+            fprintf(stderr, "pinfer: json schema: \"%s\" is not enforced, "
+                            "that part of the value is held to plain JSON\n", ignored);
         pn_gen_set_json(g, sv->jm);
     }
     lpacc la = {0};                  /* completions: the parallel-array shape */

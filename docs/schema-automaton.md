@@ -173,3 +173,30 @@ Both llmprobe structured-output assertions green with `strict: true` honoured,
 the overclaiming comment in `serve.c` deleted, `tests/jsoncheck` extended with
 schema cases, and a measured statement of what constraining costs in content
 quality — not just in tokens per second.
+
+## What was built (2026-10-08)
+
+Recorded beside the brief rather than over it, so the reasons above stay
+readable against what the tree does now.
+
+- **Not a table per schema, a walker behind the generic table.** The walker
+  (`core/jsonmode.c`, the schema section) is a stack of frames over the
+  schema's nodes, fed bytes. The generic table still throws out everything
+  that is not JSON; the walker is asked only about the tokens left whose first
+  byte it would take, and inside a string the schema leaves free a plain token
+  is not asked at all. There is nothing to build per request and nothing to
+  cache, so the density work and the LRU above are not needed.
+- Constraints 1-3 hold: key order is the model's, a key or enum value is
+  forced only once its prefix leaves one candidate (a sorted range for an
+  enum, a bitset of keys still matching), and the seen-keys set is live state.
+  Constraint 4 - skipping the forward pass for a forced token - is not built.
+- **Unsupported keywords are a 400 only under `strict: true`.** `strict` is the
+  promise that lets a client skip validating; without it the server enforces
+  what it can and logs the first keyword it held to plain JSON.
+- The content-quality measurement under "Measure these" was not made.
+- What the marker assertion actually exposed was more than the enum: on
+  Qwen3.5 `<think>`, `</think>` and `<tool_call>` are added tokens the file
+  calls ordinary, so the generic mask allowed them, and a `<think>` inside the
+  string would have reopened the reasoning block. The mask now refuses every
+  added token, a token drawn under the mask is never read as a marker, and
+  stop strings are not looked for in a constrained answer.

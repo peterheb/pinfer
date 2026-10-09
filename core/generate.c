@@ -541,6 +541,14 @@ const float *pn_gen_logits(const pn_gen *g, int i) {
 static int json_on(const pn_gen *g) {
     return g->jm && !(g->th && g->th->in_block);
 }
+/* What a token is to the reader. One the constraint admitted is the answer's
+ * data whatever it spells: a JSON string may hold "<think>" or "</think>" in
+ * ordinary tokens, and the marker watch would otherwise open a block on it,
+ * lift the rest of the value out as reasoning and turn the mask off. `data`
+ * is json_on() from before the draw. */
+static int8_t kind_of(pn_gen *g, int32_t tok, int data) {
+    return (int8_t)(data ? PN_TOK_ANSWER : classify(g->th, tok));
+}
 static int32_t draw(pn_gen *g, float *logits) {
     int masked = json_on(g);
     if (masked) pn_json_mode_mask(g->jm, logits);
@@ -561,6 +569,7 @@ static int hold_one(pn_gen *g, int32_t *out, int *n_out) {
                (size_t)m->vocab * sizeof(float));
         g->n_keep = *n_out + 1;        /* set before sampling: pn_sample works in place */
     }
+    int data = json_on(g);
     int32_t s = draw(g, g->logits);
     pn_sampler_accept(g->samp, s);
     look_push(g, s);
@@ -574,7 +583,7 @@ static int hold_one(pn_gen *g, int32_t *out, int *n_out) {
         return 0;
     }
     out[*n_out] = s;
-    if (g->th) g->th->kind[*n_out] = (int8_t)classify(g->th, s);
+    if (g->th) g->th->kind[*n_out] = kind_of(g, s, data);
     g->n_tokens++;
     (*n_out)++;
     return 1;
@@ -691,6 +700,7 @@ static int step_look(pn_gen *g, int32_t *out, int max_out) {
                    (size_t)m->vocab * sizeof(float));
             g->n_keep = n_out + 1;
         }
+        int data = json_on(g);
         s = draw(g, lg);
         pn_sampler_accept(g->samp, s);
         look_push(g, s);
@@ -699,7 +709,7 @@ static int step_look(pn_gen *g, int32_t *out, int max_out) {
         if (hit) { g->n_accepted++; j++; }
         if (is_eos(m, s)) { eos = 1; L->stop_row = n_out; break; }
         out[n_out] = s;
-        if (t) t->kind[n_out] = (int8_t)classify(t, s);
+        if (t) t->kind[n_out] = kind_of(g, s, data);
         g->n_tokens++;
         n_out++;
         if (!hit) break;
@@ -744,6 +754,7 @@ static int step_plain(pn_gen *g, int32_t *out) {
         memcpy(g->keep, g->logits, (size_t)c->m->vocab * sizeof(float));
         g->n_keep = 1;          /* set before sampling: pn_sample works in place */
     }
+    int data = json_on(g);
     int32_t tok = draw(g, g->logits);
     pn_sampler_accept(g->samp, tok);
     g->last_tok = tok;
@@ -756,7 +767,7 @@ static int step_plain(pn_gen *g, int32_t *out) {
     g->n_steps++;
     if (is_eos(c->m, tok)) { g->finish = PN_FINISH_STOP; return 0; }
     g->n_tokens++;
-    if (g->th) g->th->kind[0] = (int8_t)classify(g->th, tok);
+    if (g->th) g->th->kind[0] = kind_of(g, tok, data);
     out[0] = tok;
     return 1;
 }

@@ -13,7 +13,8 @@
  *   lfm2.5    64,402 tokens   0.71 MB   8.0 ms
  *   qwen3.5  248,070 tokens   2.74 MB  22.9 ms
  *
- * and the walk costs 4.9 us per step on smollm2-135m, 0.33% of that model's
+ * (and a byte and a bit per token beside it for the schema walker: 0.28 MB
+ * more at Qwen3.5's vocabulary), and the walk costs 4.9 us per step on smollm2-135m, 0.33% of that model's
  * 1.49 ms decode step - the model where the share is largest, since the
  * vocabulary is fixed and the forward pass is not. Sixty-four decode steps
  * with and without the mask cannot see it: the difference between two such
@@ -37,8 +38,13 @@
  *
  * So the mask is exact, brackets included - `[1}` is rejected, which the
  * depth counter on its own would allow.
+ *
+ * Three sections: the automaton, the schema walker that narrows it to one
+ * JSON Schema's values (response_format json_schema), and the table and mask
+ * that put both on the logits.
  */
 #include "pinfer.h"
+#include "json.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -64,6 +70,15 @@ enum { JC_TOP = 0, JC_ARR = 1, JC_OBJ = 2, JC_UNKNOWN = 3 };
 enum { JM_OK = 0, JM_BAD = 1, JM_UNK = 2 };
 
 #define JM_MAX_DEPTH  64      /* nesting cap; a token that would pass it is invalid */
+/* Whitespace between tokens of the structure is legal JSON in any amount, and
+ * a model that would rather be writing prose finds it the nearest thing to
+ * prose there is: Qwen3.5-0.8B on llmprobe's marker request, its reasoning
+ * closed by the budget, wrote newlines and nothing else until the 256-token
+ * cap. So an answer may not start with
+ * whitespace, and a run between tokens ends at a newline and twenty spaces -
+ * ten levels of two-space indent, the bound llama.cpp's json.gbnf puts on it.
+ * Whitespace inside a string is the string's and is not counted. */
+#define JM_WS_RUN     21
 #define JM_TOKEN_OPEN 8       /* containers one token may open, so that a row is
                                * independent of the depth it is used at */
 
@@ -283,6 +298,525 @@ int pn_json_prefix(const char *text, int len) {
     if (len < 0) len = (int)strlen(text);
     return jm_run(&s, (const unsigned char *)text, len) == JM_OK;
 }
+/* -------------------------------------------------------------- schema -- */
+/*
+ * response_format json_schema: the value has to be the schema's, not just
+ * JSON. A schema has no fixed number of states - a property name, an enum
+ * value, how many items an array has had - so it cannot be a table. It is a
+ * second, byte-level walker that runs behind the table: the table throws out
+ * everything that is not JSON at all, and the walker is asked only about the
+ * tokens left, and of those only the ones whose first byte it would take.
+ * Inside a string the schema says nothing about, the tokens that cannot end
+ * the string are not asked at all (`plain`, below). Table and walker
+ * together cost 40 us a step on SmolLM2's 49k tokens and 204 us on
+ * Qwen3.5's 248k, 2.7% of Qwen3.5-0.8B's 7.4 ms step on this x86 box
+ * (`tests/jsoncheck --cost`, its "with a schema" line, which counts clearing
+ * the logits too); the table alone is 4.5 and 22 us.
+ *
+ * The walker is a stack of frames, one per container the schema describes,
+ * plus one for the value being written. A value the schema does not describe
+ * further (a free string, a number, an object with no `properties`) is run
+ * through the generic automaton above, and ends where that automaton could
+ * stop and the next byte could not continue it - the number rule again.
+ *
+ * Enforced: type (one or a list), enum, const, properties, required,
+ * additionalProperties (false, true or a schema), items, minItems, maxItems.
+ * An enum value and a property name are matched against their compact
+ * spellings, so each has exactly one: `"a"` and not `"a"`, `1.5` and not
+ * `1.50`. Anything else (anyOf, $ref, pattern, minLength...) is reported back
+ * to the caller and that part of the value is held to plain JSON only.
+ *
+ * The one invariant: the walker never takes a byte it cannot finish from. A
+ * required property is reachable because `}` is refused until it is written;
+ * `,` is refused when no key is left to write; an enum is a set of complete
+ * values, so any prefix of one has an end. A dead end would leave the mask
+ * nothing to allow.
+ */
+
+enum { JT_NULL = 1, JT_BOOL = 2, JT_INT = 4, JT_NUM = 8, JT_STR = 16,
+       JT_ARR = 32, JT_OBJ = 64, JT_ANY = 127 };
+
+#define SC_MAX_DEPTH 20      /* schema nesting walked; deeper is plain JSON */
+#define SC_STACK     (SC_MAX_DEPTH + 2)
+#define SC_MAX_PROPS 64      /* one bit each in `seen` and `alive` */
+
+typedef struct {
+    uint8_t  types;          /* JT_*: what a value here may be */
+    uint8_t  obj;            /* walk the members: the schema names some */
+    int32_t  n_enum, enum0;  /* -1, or the values' spellings in lits, sorted */
+    int32_t  n_props, prop0; /* the keys' spellings in lits, values in lit_node */
+    uint64_t required;
+    int32_t  extra;          /* additionalProperties' node; -1: none allowed */
+    int32_t  items;          /* the item node; -1: any array, not walked */
+    uint32_t min_items, max_items;
+} sc_node;
+
+typedef struct {
+    sc_node  *nodes;
+    int       n_nodes, cap_nodes;
+    char     *bytes;         /* every spelling, back to back */
+    size_t    n_bytes, cap_bytes;
+    uint32_t *lit_off, *lit_len;
+    int32_t  *lit_node;
+    int       n_lits, cap_lits;
+    int32_t   any;           /* a node that allows every value */
+    const char *ignored;     /* the first keyword not enforced */
+} sc_schema;
+
+enum { SF_VALUE, SF_LEAF, SF_ENUM, SF_OBJ, SF_ARR };
+enum { OB_FIRST, OB_KEY, OB_INKEY, OB_COLON, OB_AFTER };
+enum { AR_FIRST, AR_VALUE, AR_AFTER };
+
+typedef struct {
+    uint8_t  kind, phase, int_only;
+    int32_t  node;
+    uint32_t pos, lo, hi;    /* SF_ENUM and a key: bytes matched, candidates */
+    uint32_t count;          /* items written */
+    int32_t  prop;           /* the property whose value comes next; -1 extra */
+    uint64_t seen, alive;    /* properties written; keys still matching */
+    jm_state g;              /* SF_LEAF's value, or a key no property spells */
+} sc_frame;
+
+typedef struct { int sp; sc_frame f[SC_STACK]; } sc_state;
+
+static int sc_new_node(sc_schema *s) {
+    if (s->n_nodes == s->cap_nodes) {
+        s->cap_nodes = s->cap_nodes ? s->cap_nodes * 2 : 16;
+        s->nodes = realloc(s->nodes, (size_t)s->cap_nodes * sizeof *s->nodes);
+        if (!s->nodes) pn_die("out of memory compiling a JSON schema");
+    }
+    sc_node *n = &s->nodes[s->n_nodes];
+    memset(n, 0, sizeof *n);
+    n->types = JT_ANY; n->n_enum = -1; n->extra = -1; n->items = -1;
+    n->max_items = UINT32_MAX;
+    return s->n_nodes++;
+}
+
+static void sc_put(sc_schema *s, const char *b, size_t n) {
+    if (s->n_bytes + n > s->cap_bytes) {
+        while (s->n_bytes + n > s->cap_bytes) s->cap_bytes = s->cap_bytes ? s->cap_bytes * 2 : 256;
+        s->bytes = realloc(s->bytes, s->cap_bytes);
+        if (!s->bytes) pn_die("out of memory compiling a JSON schema");
+    }
+    memcpy(s->bytes + s->n_bytes, b, n);
+    s->n_bytes += n;
+}
+
+static void sc_put_str(sc_schema *s, const char *str) {
+    sc_put(s, "\"", 1);
+    for (const unsigned char *p = (const unsigned char *)str; *p; p++) {
+        char e[8];
+        switch (*p) {
+        case '"':  sc_put(s, "\\\"", 2); break;
+        case '\\': sc_put(s, "\\\\", 2); break;
+        case '\b': sc_put(s, "\\b", 2);  break;
+        case '\f': sc_put(s, "\\f", 2);  break;
+        case '\n': sc_put(s, "\\n", 2);  break;
+        case '\r': sc_put(s, "\\r", 2);  break;
+        case '\t': sc_put(s, "\\t", 2);  break;
+        default:
+            if (*p < 0x20) { snprintf(e, sizeof e, "\\u%04x", *p); sc_put(s, e, 6); }
+            else sc_put(s, (const char *)p, 1);
+        }
+    }
+    sc_put(s, "\"", 1);
+}
+
+/* A value's one spelling: compact, members in the order given, and a number
+ * in the fewest digits that read back as the same double. */
+static void sc_put_value(sc_schema *s, pn_json_doc *d, pn_json_node *n) {
+    char num[40];
+    switch (n->kind) {
+    case PNJ_NULL: sc_put(s, "null", 4); break;
+    case PNJ_BOOL: n->v.bool_ ? sc_put(s, "true", 4) : sc_put(s, "false", 5); break;
+    case PNJ_NUM:
+        for (int prec = 15; prec <= 17; prec++) {
+            snprintf(num, sizeof num, "%.*g", prec, n->v.num);
+            if (strtod(num, NULL) == n->v.num) break;
+        }
+        sc_put(s, num, strlen(num));
+        break;
+    case PNJ_STR: sc_put_str(s, n->v.str); break;
+    case PNJ_ARR: case PNJ_OBJ: {
+        int obj = n->kind == PNJ_OBJ, k = 0;
+        sc_put(s, obj ? "{" : "[", 1);
+        for (int i = n->first; i >= 0; i = d->nodes[i].next, k++) {
+            if (k) sc_put(s, ",", 1);
+            if (obj) { sc_put_str(s, d->nodes[i].key ? d->nodes[i].key : ""); sc_put(s, ":", 1); }
+            sc_put_value(s, d, &d->nodes[i]);
+        }
+        sc_put(s, obj ? "}" : "]", 1);
+        break;
+    }
+    }
+}
+
+/* Spell a value (or, with key set, a property name) as the next literal. */
+static int sc_lit(sc_schema *s, pn_json_doc *d, pn_json_node *v, const char *key, int32_t node) {
+    if (s->n_lits == s->cap_lits) {
+        s->cap_lits = s->cap_lits ? s->cap_lits * 2 : 16;
+        s->lit_off = realloc(s->lit_off, (size_t)s->cap_lits * sizeof *s->lit_off);
+        s->lit_len = realloc(s->lit_len, (size_t)s->cap_lits * sizeof *s->lit_len);
+        s->lit_node = realloc(s->lit_node, (size_t)s->cap_lits * sizeof *s->lit_node);
+        if (!s->lit_off || !s->lit_len || !s->lit_node) pn_die("out of memory compiling a JSON schema");
+    }
+    size_t at = s->n_bytes;
+    if (key) sc_put_str(s, key); else sc_put_value(s, d, v);
+    s->lit_off[s->n_lits] = (uint32_t)at;
+    s->lit_len[s->n_lits] = (uint32_t)(s->n_bytes - at);
+    s->lit_node[s->n_lits] = node;
+    return s->n_lits++;
+}
+
+static const sc_schema *g_sort_sc;     /* qsort has no context argument */
+static int sc_lit_cmp(const void *a, const void *b) {
+    const sc_schema *s = g_sort_sc;
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    uint32_t lx = s->lit_len[x], ly = s->lit_len[y];
+    int c = memcmp(s->bytes + s->lit_off[x], s->bytes + s->lit_off[y], lx < ly ? lx : ly);
+    return c ? c : (lx > ly) - (lx < ly);
+}
+
+/* Sorted, the values that agree with what has been written so far are always
+ * one run, so a range is the whole of an enum's state, however long it is. */
+static void sc_sort_lits(sc_schema *s, int32_t first, int32_t n) {
+    uint32_t *idx = pn_alloc((size_t)n * sizeof *idx), *off = pn_alloc((size_t)n * sizeof *off);
+    uint32_t *len = pn_alloc((size_t)n * sizeof *len);
+    for (int32_t i = 0; i < n; i++) idx[i] = (uint32_t)(first + i);
+    g_sort_sc = s;
+    qsort(idx, (size_t)n, sizeof *idx, sc_lit_cmp);
+    for (int32_t i = 0; i < n; i++) { off[i] = s->lit_off[idx[i]]; len[i] = s->lit_len[idx[i]]; }
+    memcpy(s->lit_off + first, off, (size_t)n * sizeof *off);
+    memcpy(s->lit_len + first, len, (size_t)n * sizeof *len);
+    free(idx); free(off); free(len);
+}
+
+static uint8_t sc_type_bits(const char *t) {
+    if (!strcmp(t, "null"))    return JT_NULL;
+    if (!strcmp(t, "boolean")) return JT_BOOL;
+    if (!strcmp(t, "integer")) return JT_INT;
+    if (!strcmp(t, "number"))  return JT_INT | JT_NUM;
+    if (!strcmp(t, "string"))  return JT_STR;
+    if (!strcmp(t, "array"))   return JT_ARR;
+    if (!strcmp(t, "object"))  return JT_OBJ;
+    return 0;
+}
+
+/* Words a schema may carry that say nothing about which values are valid.
+ * `format` is one: draft 2020-12 makes it an annotation unless a validator
+ * opts in. Definitions are inert until a $ref uses them, and $ref is not. */
+static int sc_annotation(const char *k) {
+    static const char *const words[] = {
+        "title", "description", "default", "examples", "$schema", "$id",
+        "$comment", "deprecated", "readOnly", "writeOnly", "format",
+        "$defs", "definitions",
+    };
+    for (size_t i = 0; i < sizeof words / sizeof words[0]; i++)
+        if (!strcmp(k, words[i])) return 1;
+    return 0;
+}
+
+static int32_t sc_compile(sc_schema *s, pn_json_doc *d, pn_json_node *n, int depth) {
+    int32_t id = sc_new_node(s);
+    if (!n || n->kind != PNJ_OBJ) return id;           /* true, {}: anything */
+    if (depth >= SC_MAX_DEPTH) { if (!s->ignored) s->ignored = "nesting"; return id; }
+
+    pn_json_node *props = NULL, *req = NULL, *addl = NULL, *items = NULL;
+    uint8_t types = 0;
+    int32_t n_enum = -1, enum0 = s->n_lits;
+    uint32_t min_items = 0, max_items = UINT32_MAX;
+    for (int i = n->first; i >= 0; i = d->nodes[i].next) {
+        pn_json_node *v = &d->nodes[i];
+        const char *k = v->key ? v->key : "";
+        if (!strcmp(k, "type")) {
+            if (v->kind == PNJ_STR) types |= sc_type_bits(v->v.str);
+            else if (v->kind == PNJ_ARR)
+                for (int j = v->first; j >= 0; j = d->nodes[j].next)
+                    if (d->nodes[j].kind == PNJ_STR) types |= sc_type_bits(d->nodes[j].v.str);
+        } else if (!strcmp(k, "enum") && v->kind == PNJ_ARR) {
+            enum0 = s->n_lits;
+            n_enum = 0;
+            for (int j = v->first; j >= 0; j = d->nodes[j].next, n_enum++)
+                sc_lit(s, d, &d->nodes[j], NULL, -1);
+        } else if (!strcmp(k, "const")) {
+            enum0 = s->n_lits;
+            sc_lit(s, d, v, NULL, -1);
+            n_enum = 1;
+        } else if (!strcmp(k, "properties") && v->kind == PNJ_OBJ) props = v;
+        else if (!strcmp(k, "required") && v->kind == PNJ_ARR) req = v;
+        else if (!strcmp(k, "additionalProperties")) addl = v;
+        else if (!strcmp(k, "items") && v->kind == PNJ_OBJ) items = v;
+        else if (!strcmp(k, "minItems") && v->kind == PNJ_NUM && v->v.num >= 0) min_items = (uint32_t)v->v.num;
+        else if (!strcmp(k, "maxItems") && v->kind == PNJ_NUM && v->v.num >= 0) max_items = (uint32_t)v->v.num;
+        else if (!sc_annotation(k) && !s->ignored) s->ignored = k;
+    }
+    /* an enum outranks the type: its values are what they are, and a type
+     * that contradicts one would leave nothing to write */
+    if (n_enum > 0) {
+        sc_sort_lits(s, enum0, n_enum);
+        s->nodes[id].n_enum = n_enum;
+        s->nodes[id].enum0 = enum0;
+        return id;
+    }
+    if (types) s->nodes[id].types = types;
+
+    /* Members are walked when the schema names any, requires any, or says
+     * which others may appear; an object it says nothing about is plain JSON.
+     * A missing additionalProperties allows anything, which is the standard's
+     * default and not strict mode's, where it is always false. */
+    int32_t extra = -1;
+    if (addl && addl->kind == PNJ_OBJ) extra = sc_compile(s, d, addl, depth + 1);
+    else if (!addl || addl->kind != PNJ_BOOL || addl->v.bool_) extra = s->any;
+    if (props || req || extra != s->any) {
+        const char *name[SC_MAX_PROPS];
+        int32_t child[SC_MAX_PROPS];
+        int np = 0;
+        if (props)
+            for (int i = props->first; i >= 0; i = d->nodes[i].next) {
+                if (np == SC_MAX_PROPS) { if (!s->ignored) s->ignored = "properties"; break; }
+                name[np] = d->nodes[i].key ? d->nodes[i].key : "";
+                child[np++] = sc_compile(s, d, &d->nodes[i], depth + 1);
+            }
+        uint64_t required = 0;
+        for (int j = req ? req->first : -1; j >= 0; j = d->nodes[j].next) {
+            if (d->nodes[j].kind != PNJ_STR) continue;
+            int i = 0;
+            while (i < np && strcmp(name[i], d->nodes[j].v.str)) i++;
+            /* Required and not described: it takes the schema any other
+             * member would. Where no other member may appear it could never
+             * be written, and is left out rather than made a dead end. */
+            if (i == np) {
+                if (extra < 0 || np == SC_MAX_PROPS) { if (!s->ignored) s->ignored = "required"; continue; }
+                name[np] = d->nodes[j].v.str;
+                child[np++] = extra;
+            }
+            required |= (uint64_t)1 << i;
+        }
+        /* the children's own literals are behind them now, so the keys are
+         * spelled last, as one run */
+        int32_t prop0 = s->n_lits;
+        for (int i = 0; i < np; i++) sc_lit(s, d, NULL, name[i], child[i]);
+        sc_node *o = &s->nodes[id];
+        o->obj = 1; o->n_props = np; o->prop0 = prop0;
+        o->required = required; o->extra = extra;
+    }
+    if (items || min_items || max_items != UINT32_MAX) {
+        int32_t it = items ? sc_compile(s, d, items, depth + 1) : s->any;
+        sc_node *a = &s->nodes[id];
+        a->items = it; a->min_items = min_items; a->max_items = max_items;
+    }
+    return id;
+}
+
+static void sc_free(sc_schema *s) {
+    if (!s) return;
+    free(s->nodes); free(s->bytes); free(s->lit_off); free(s->lit_len); free(s->lit_node);
+    free(s);
+}
+
+/* The bit a value's first byte says it is, before the rest is written. */
+static uint8_t sc_type_of(unsigned char b) {
+    switch (b) {
+    case '"': return JT_STR;
+    case '{': return JT_OBJ;
+    case '[': return JT_ARR;
+    case 't': case 'f': return JT_BOOL;
+    case 'n': return JT_NULL;
+    default:  return b == '-' || is_digit(b) ? JT_INT | JT_NUM : 0;
+    }
+}
+
+static int sc_push(sc_state *st, int32_t node) {
+    if (st->sp + 1 >= SC_STACK) return JM_BAD;
+    sc_frame *f = &st->f[++st->sp];
+    memset(f, 0, sizeof *f);
+    f->kind = SF_VALUE;
+    f->node = node;
+    return JM_OK;
+}
+
+static uint64_t sc_all(const sc_node *n) {
+    return n->n_props >= 64 ? ~(uint64_t)0 : ((uint64_t)1 << n->n_props) - 1;
+}
+
+/* One byte. A frame that finishes on a byte pops and returns; one that can
+ * only tell it has finished from the byte after it (a number, an enum value
+ * that is a prefix of another) pops and hands that byte to its parent. The
+ * state may be left changed by a byte that fails, so callers feed a copy. */
+static int sc_feed(const sc_schema *sc, sc_state *st, unsigned char b) {
+    for (;;) {
+        if (st->sp < 0) return is_ws(b) ? JM_OK : JM_BAD;
+        sc_frame *f = &st->f[st->sp];
+        const sc_node *n = &sc->nodes[f->node];
+        switch (f->kind) {
+        case SF_VALUE:
+            if (is_ws(b)) return JM_OK;
+            if (n->n_enum > 0) {
+                f->kind = SF_ENUM; f->pos = 0;
+                f->lo = (uint32_t)n->enum0; f->hi = (uint32_t)(n->enum0 + n->n_enum);
+                continue;
+            }
+            if (!(n->types & sc_type_of(b))) return JM_BAD;
+            if (b == '{' && n->obj) { f->kind = SF_OBJ; f->phase = OB_FIRST; return JM_OK; }
+            if (b == '[' && n->items >= 0) { f->kind = SF_ARR; f->phase = AR_FIRST; return JM_OK; }
+            f->kind = SF_LEAF;
+            f->g = jm_start();
+            f->int_only = (n->types & (JT_INT | JT_NUM)) == JT_INT;
+            continue;
+
+        case SF_LEAF: {
+            if (f->int_only && (b == '.' || b == 'e' || b == 'E')
+                && f->g.phase >= JP_MINUS && f->g.phase <= JP_EXP) return JM_BAD;
+            jm_state t = f->g;
+            if (jm_feed(&t, b) == JM_OK) { f->g = t; return JM_OK; }
+            if (!jm_eos_ok(&f->g)) return JM_BAD;
+            st->sp--;
+            continue;
+        }
+
+        case SF_ENUM: {
+            uint32_t a = f->hi, z = f->hi;
+            for (uint32_t i = f->lo; i < f->hi; i++) {
+                if (sc->lit_len[i] > f->pos
+                    && (unsigned char)sc->bytes[sc->lit_off[i] + f->pos] == b) {
+                    if (a == f->hi) a = i;
+                    z = i + 1;
+                }
+            }
+            if (a < z) { f->lo = a; f->hi = z; f->pos++; return JM_OK; }
+            /* sorted, a value written whole is the first of its run */
+            if (sc->lit_len[f->lo] != f->pos) return JM_BAD;
+            st->sp--;
+            continue;
+        }
+
+        case SF_OBJ:
+            switch (f->phase) {
+            case OB_FIRST: case OB_KEY:
+                if (is_ws(b)) return JM_OK;
+                if (b == '}' && f->phase == OB_FIRST) goto close_obj;
+                if (b != '"') return JM_BAD;
+                f->alive = sc_all(n) & ~f->seen;
+                if (!f->alive && n->extra < 0) return JM_BAD;
+                f->phase = OB_INKEY;
+                f->pos = 1;                         /* every key's '"' */
+                f->g = jm_start();
+                jm_feed(&f->g, '"');                /* a key no property spells */
+                return JM_OK;
+            case OB_INKEY: {
+                uint64_t alive = 0;
+                int done = -1;
+                for (int i = 0; i < n->n_props; i++) {
+                    if (!((f->alive >> i) & 1)) continue;
+                    uint32_t li = (uint32_t)(n->prop0 + i);
+                    if (sc->lit_len[li] <= f->pos
+                        || (unsigned char)sc->bytes[sc->lit_off[li] + f->pos] != b) continue;
+                    alive |= (uint64_t)1 << i;
+                    if (sc->lit_len[li] == f->pos + 1) done = i;
+                }
+                jm_state t = f->g;
+                int free_ok = n->extra >= 0 && jm_feed(&t, b) == JM_OK;
+                if (done >= 0) { f->prop = done; f->phase = OB_COLON; return JM_OK; }
+                if (free_ok && t.phase == JP_AFTER) { f->prop = -1; f->phase = OB_COLON; return JM_OK; }
+                if (!alive && !free_ok) return JM_BAD;
+                f->alive = alive; f->g = t; f->pos++;
+                return JM_OK;
+            }
+            case OB_COLON: {
+                if (is_ws(b)) return JM_OK;
+                if (b != ':') return JM_BAD;
+                int32_t child = n->extra;
+                if (f->prop >= 0) {
+                    f->seen |= (uint64_t)1 << f->prop;
+                    child = sc->lit_node[n->prop0 + f->prop];
+                }
+                f->phase = OB_AFTER;                /* where the member's value returns */
+                return sc_push(st, child);
+            }
+            case OB_AFTER:
+                if (is_ws(b)) return JM_OK;
+                if (b == ',') {
+                    if (!(sc_all(n) & ~f->seen) && n->extra < 0) return JM_BAD;
+                    f->phase = OB_KEY;
+                    return JM_OK;
+                }
+                if (b == '}') goto close_obj;
+                return JM_BAD;
+            }
+            return JM_BAD;
+        close_obj:
+            if ((f->seen & n->required) != n->required) return JM_BAD;
+            st->sp--;
+            return JM_OK;
+
+        case SF_ARR:
+            if (is_ws(b)) return JM_OK;
+            switch (f->phase) {
+            case AR_FIRST:
+                if (b == ']') {
+                    if (n->min_items > 0) return JM_BAD;
+                    st->sp--;
+                    return JM_OK;
+                }
+                if (n->max_items == 0) return JM_BAD;
+                /* anything else starts the first item */
+                /* fall through */
+            case AR_VALUE:
+                f->phase = AR_AFTER;                /* where the item returns */
+                f->count++;
+                if (sc_push(st, n->items) != JM_OK) return JM_BAD;
+                continue;
+            case AR_AFTER:
+                if (b == ',') {
+                    if (f->count >= n->max_items) return JM_BAD;
+                    f->phase = AR_VALUE;
+                    return JM_OK;
+                }
+                if (b == ']') {
+                    if (f->count < n->min_items) return JM_BAD;
+                    st->sp--;
+                    return JM_OK;
+                }
+                return JM_BAD;
+            }
+            return JM_BAD;
+        }
+        return JM_BAD;
+    }
+}
+
+/* Whether these bytes could come next. Only the live frames are copied: the
+ * check runs for thousands of tokens a step and the stack is mostly empty. */
+static int sc_try(const sc_schema *sc, const sc_state *st, const unsigned char *b, int n,
+                  sc_state *out) {
+    sc_state t;
+    t.sp = st->sp;
+    if (st->sp >= 0) memcpy(t.f, st->f, (size_t)(st->sp + 1) * sizeof t.f[0]);
+    for (int i = 0; i < n; i++)
+        if (sc_feed(sc, &t, b[i]) != JM_OK) return 0;
+    if (out) {
+        out->sp = t.sp;
+        if (t.sp >= 0) memcpy(out->f, t.f, (size_t)(t.sp + 1) * sizeof t.f[0]);
+    }
+    return 1;
+}
+
+/* The schema's value is whole: what is open could stop here. */
+static int sc_eos_ok(const sc_schema *sc, const sc_state *st) {
+    if (st->sp < 0) return 1;
+    if (st->sp > 0) return 0;
+    const sc_frame *f = &st->f[0];
+    if (f->kind == SF_LEAF) return jm_eos_ok(&f->g);
+    if (f->kind == SF_ENUM) return sc->lit_len[f->lo] == f->pos;
+    return 0;
+}
+
+static void sc_reset(const sc_schema *sc, sc_state *st, int32_t root) {
+    (void)sc;
+    st->sp = -1;
+    sc_push(st, root);
+}
+
 
 /* --------------------------------------------------------------- table -- */
 
@@ -303,6 +837,16 @@ struct pn_json_mode {
     uint32_t  n_eos;
     float    *save;               /* logits held back across the mask walk */
     jm_state  st;
+    /* What the schema walker needs of each token without decoding it: its
+     * first byte, and whether it is `plain` - no quote, backslash or control
+     * byte, so that inside a string it is a run of string bytes and nothing
+     * else. */
+    uint8_t  *first;
+    uint64_t *plain;
+    int       ws_run;             /* structural whitespace just written */
+    sc_schema *sc;                /* NULL: any JSON value */
+    int32_t   sc_root;
+    sc_state  sst;
     size_t    bytes;
     double    build_ms;
 };
@@ -379,12 +923,19 @@ pn_json_mode *pn_json_mode_new(pn_tokenizer *tok, uint32_t vocab,
     for (int c = 0; c < 3; c++) str_rows[n_str++] = jm->sid[JP_STR][c];
     str_rows[n_str++] = jm->sid[JP_KSTR][JC_OBJ];
 
+    jm->first = pn_alloc(jm->vocab);
+    jm->plain = pn_alloc((size_t)jm->words * sizeof(uint64_t));
     unsigned char buf[512];
     for (uint32_t v = 0; v < jm->vocab; v++) {
-        /* A special token is scaffolding, never JSON; an unused vocabulary
-         * slot has no bytes at all, and a token of no bytes would be a step
-         * that changes nothing. EOS is the mask's business, not a row's. */
-        if (pn_tok_is_special(tok, (int32_t)v)) continue;
+        /* An added token is scaffolding, never JSON, even where the file does
+         * not flag it special: on Qwen3.5 <think> and <tool_call> are
+         * "ordinary" added tokens, and a string that spells one would carry
+         * the marker itself, which a reasoning parser reads as one. The same
+         * text in ordinary tokens is data (llmprobe's "marker strings inside
+         * constrained JSON are data"). An unused vocabulary slot has no bytes
+         * at all, and a token of no bytes would be a step that changes
+         * nothing. EOS is the mask's business, not a row's. */
+        if (pn_tok_is_added(tok, (int32_t)v)) continue;
         int stop = 0;
         for (uint32_t i = 0; i < jm->n_eos; i++) stop |= jm->eos[i] == (int32_t)v;
         if (stop) continue;      /* even where the file does not flag it special */
@@ -394,6 +945,8 @@ pn_json_mode *pn_json_mode_new(pn_tokenizer *tok, uint32_t vocab,
         int plain = 1;
         for (int i = 0; i < len; i++)
             if (buf[i] < 0x20 || buf[i] == '"' || buf[i] == '\\') { plain = 0; break; }
+        jm->first[v] = buf[0];
+        if (plain) bit_set(jm->plain, v);
         if (plain)
             for (int i = 0; i < n_str; i++)
                 bit_set(jm->bits + (size_t)str_rows[i] * jm->words, v);
@@ -432,8 +985,8 @@ pn_json_mode *pn_json_mode_new(pn_tokenizer *tok, uint32_t vocab,
     }
     free(cap); free(starts); free(byte_rows);
     jm->save = pn_alloc(((size_t)jm->max_maybe + PN_MAX_EOS) * sizeof(float));
-    jm->bytes = sizeof *jm + (size_t)n * jm->words * sizeof(uint64_t)
-              + (size_t)jm->n_maybe_all * sizeof(int32_t);
+    jm->bytes = sizeof *jm + (size_t)(n + 1) * jm->words * sizeof(uint64_t)
+              + (size_t)jm->n_maybe_all * sizeof(int32_t) + jm->vocab;
     jm->build_ms = pn_time_ms() - t0;
     pn_json_mode_reset(jm);
     return jm;
@@ -443,10 +996,51 @@ void pn_json_mode_free(pn_json_mode *jm) {
     if (!jm) return;
     for (int r = 0; r < jm->n_rows; r++) free(jm->maybe[r]);
     free(jm->maybe); free(jm->n_maybe); free(jm->bits); free(jm->save);
+    free(jm->first); free(jm->plain);
+    sc_free(jm->sc);
     free(jm);
 }
 
-void pn_json_mode_reset(pn_json_mode *jm) { jm->st = jm_start(); }
+void pn_json_mode_reset(pn_json_mode *jm) {
+    jm->st = jm_start();
+    jm->ws_run = 0;
+    if (jm->sc) sc_reset(jm->sc, &jm->sst, jm->sc_root);
+}
+
+static sc_schema *sc_build(pn_json_doc *d, pn_json_node *schema, int32_t *root) {
+    sc_schema *sc = pn_alloc(sizeof *sc);
+    sc->any = sc_new_node(sc);
+    *root = sc_compile(sc, d, schema, 0);
+    return sc;
+}
+
+/* The walker on a whole document, as pn_json_valid is the automaton on one. */
+int pn_json_schema_valid(pn_json_doc *d, pn_json_node *schema, const char *text, int len) {
+    if (len < 0) len = (int)strlen(text);
+    if (!pn_json_valid(text, len)) return 0;
+    int32_t root;
+    sc_schema *sc = sc_build(d, schema, &root);
+    sc_state st;
+    sc_reset(sc, &st, root);
+    int ok = sc_try(sc, &st, (const unsigned char *)text, len, &st) && sc_eos_ok(sc, &st);
+    sc_free(sc);
+    return ok;
+}
+
+const char *pn_json_schema_check(pn_json_doc *d, pn_json_node *schema) {
+    int32_t root;
+    sc_schema *sc = sc_build(d, schema, &root);
+    const char *k = sc->ignored;
+    sc_free(sc);
+    return k;
+}
+
+const char *pn_json_mode_schema(pn_json_mode *jm, pn_json_doc *d, pn_json_node *schema) {
+    sc_free(jm->sc);
+    jm->sc = schema ? sc_build(d, schema, &jm->sc_root) : NULL;
+    pn_json_mode_reset(jm);
+    return jm->sc ? jm->sc->ignored : NULL;
+}
 
 size_t pn_json_mode_bytes(const pn_json_mode *jm) { return jm->bytes; }
 double pn_json_mode_build_ms(const pn_json_mode *jm) { return jm->build_ms; }
@@ -460,12 +1054,28 @@ int    pn_json_mode_done(const pn_json_mode *jm) { return jm_complete(&jm->st); 
 static int live_ok(pn_json_mode *jm, int32_t v) {
     unsigned char buf[512];
     int len = pn_tok_decode_piece(jm->tok, v, (char *)buf, (int)sizeof buf);
-    if (len <= 0 || pn_tok_is_special(jm->tok, v)) return 0;
+    if (len <= 0 || pn_tok_is_added(jm->tok, v)) return 0;
     jm_state s = jm->st;
     return jm_run(&s, buf, len) == JM_OK;
 }
 
+static void json_mask(pn_json_mode *jm, float *logits);
+static void schema_mask(pn_json_mode *jm, float *logits);
+
+static int in_string(const jm_state *s) {
+    return s->phase >= JP_STR && s->phase <= JP_KU4;
+}
+
 void pn_json_mode_mask(pn_json_mode *jm, float *logits) {
+    json_mask(jm, logits);
+    if (jm->sc) schema_mask(jm, logits);
+    int at_start = jm->st.phase == JP_VALUE && jm->st.depth == 0;
+    if (!in_string(&jm->st) && jm->ws_run >= (at_start ? 0 : JM_WS_RUN))
+        for (uint32_t v = 0; v < jm->vocab; v++)
+            if (is_ws(jm->first[v])) logits[v] = -INFINITY;
+}
+
+static void json_mask(pn_json_mode *jm, float *logits) {
     const uint32_t V = jm->vocab;
     uint32_t n_save = 0;
 
@@ -513,6 +1123,37 @@ void pn_json_mode_mask(pn_json_mode *jm, float *logits) {
         for (uint32_t i = 0; i < jm->n_eos; i++) logits[jm->eos[i]] = jm->save[eos_at + i];
 }
 
+/* The table has thrown out everything that is not JSON; of what is left, the
+ * schema keeps what its walker takes. A byte the walker refuses as a token's
+ * first refuses the token, which is most of them wherever the schema spells
+ * out what comes next (a key, an enum value), and a plain token inside a
+ * string the schema leaves free cannot change anything it tracks. */
+static void schema_mask(pn_json_mode *jm, float *logits) {
+    const sc_schema *sc = jm->sc;
+    const sc_state *st = &jm->sst;
+    uint8_t first_ok[256];
+    for (int b = 0; b < 256; b++) {
+        unsigned char c = (unsigned char)b;
+        first_ok[b] = (uint8_t)sc_try(sc, st, &c, 1, NULL);
+    }
+    const sc_frame *top = st->sp >= 0 ? &st->f[st->sp] : NULL;
+    int free_str = top && top->kind == SF_LEAF
+                && (top->g.phase == JP_STR || top->g.phase == JP_KSTR);
+    unsigned char buf[512];
+    for (uint32_t v = 0; v < jm->vocab; v++) {
+        if (logits[v] == -INFINITY) continue;
+        int stop = 0;
+        for (uint32_t i = 0; i < jm->n_eos; i++) stop |= jm->eos[i] == (int32_t)v;
+        if (stop) continue;                   /* decided below */
+        if (free_str && ((jm->plain[v >> 6] >> (v & 63)) & 1)) continue;
+        if (!first_ok[jm->first[v]]) { logits[v] = -INFINITY; continue; }
+        int len = pn_tok_decode_piece(jm->tok, (int32_t)v, (char *)buf, (int)sizeof buf);
+        if (!sc_try(sc, st, buf, len, NULL)) logits[v] = -INFINITY;
+    }
+    if (!sc_eos_ok(sc, st))
+        for (uint32_t i = 0; i < jm->n_eos; i++) logits[jm->eos[i]] = -INFINITY;
+}
+
 void pn_json_mode_accept(pn_json_mode *jm, int32_t tok) {
     for (uint32_t i = 0; i < jm->n_eos; i++) if (jm->eos[i] == tok) return;
     unsigned char buf[512];
@@ -522,5 +1163,11 @@ void pn_json_mode_accept(pn_json_mode *jm, int32_t tok) {
     /* A token the mask did not allow can only come from a caller that sampled
      * without it; the state stays where it was rather than becoming something
      * that never happened. */
-    if (jm_run(&s, buf, len) == JM_OK) jm->st = s;
+    if (jm_run(&s, buf, len) != JM_OK) return;
+    if (jm->sc && !sc_try(jm->sc, &jm->sst, buf, len, &jm->sst)) return;
+    for (int i = 0; i < len; i++) {            /* the run, byte by byte */
+        int str = in_string(&jm->st);
+        jm_feed(&jm->st, buf[i]);
+        jm->ws_run = !str && is_ws(buf[i]) ? jm->ws_run + 1 : 0;
+    }
 }
