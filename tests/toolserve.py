@@ -41,6 +41,7 @@ TIME = {"type": "function", "function": {
                    "required": ["city"], "additionalProperties": False}}}
 
 bad = 0
+answered = 0    # requests the current server has answered with a 200
 
 
 def fail(what, why):
@@ -58,6 +59,7 @@ def free_port():
 
 
 def post(url, body, stream=False):
+    global answered
     body = dict(body, model="x", stream=stream)
     req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
@@ -66,6 +68,7 @@ def post(url, body, stream=False):
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode()
     data = r.read().decode()
+    answered += 1
     if not stream:
         return 200, json.loads(data)
     frames = [json.loads(l[6:]) for l in data.splitlines()
@@ -138,7 +141,26 @@ def same_both_ways(url, name, body, want_calls):
     return whole
 
 
+def kept_by_last(errpath):
+    """(kept, prompt) from the server's log line for the request it answered
+    last. Every 200 writes exactly one such line, but after the response has
+    gone out, so the client can hold the reply before the line exists. Reading
+    whichever line was last then reads the previous request's: on pi5c
+    (neon-dp) that failed "cache" and "agent cache" in 2 to 4 of 4 runs while
+    the log itself was the same every run. So wait for the line by number."""
+    for _ in range(300):
+        lines = [l for l in open(errpath).read().splitlines() if "/completions prefix " in l]
+        if len(lines) >= answered:
+            words = lines[answered - 1].split()
+            i = words.index("prefix")
+            return int(words[i + 1]), int(words[i + 3])
+        time.sleep(0.1)
+    return 0, 1
+
+
 def check(pinfer, model):
+    global answered
+    answered = 0
     port = free_port()
     log = open(os.devnull if not os.environ.get("TOOLSERVE_LOG") else os.environ["TOOLSERVE_LOG"], "w")
     errpath = "/tmp/toolserve-%d.log" % port
@@ -190,17 +212,10 @@ def check(pinfer, model):
             print("ok   %s: a result back gets an answer: %.60r" % (model, r["choices"][0]["message"]["content"]))
         # the prefix cache: two different questions under the same tools
         post(url, dict(base, max_tokens=4, messages=q("Is it cold in Oslo?"), tools=[WEATHER, TIME]))
-        mark = len(open(errpath).read())
         post(url, dict(base, max_tokens=4, messages=q("Is it warm in Rome?"), tools=[WEATHER, TIME]))
-        line = open(errpath).read()[mark:]
-        kept = [l for l in line.splitlines() if "prefix" in l]
-        try:
-            words = kept[-1].split()
-            k, n = int(words[words.index("prefix") + 1]), int(words[words.index("prefix") + 3])
-        except (IndexError, ValueError):
-            k, n = 0, 1
+        k, n = kept_by_last(errpath)
         if k < n - 30:
-            fail(model + " cache", "the second request kept %d of %d tokens: %s" % (k, n, kept))
+            fail(model + " cache", "the second request kept %d of %d tokens" % (k, n))
         else:
             print("ok   %s: a new question under the same tools kept %d of %d tokens" % (model, k, n))
         # and an agent's next step: the call it made, sent back with its result
@@ -211,11 +226,8 @@ def check(pinfer, model):
             nxt = q("What's the weather in Lyon?") + [
                 {"role": "assistant", "content": None, "tool_calls": [c]},
                 {"role": "tool", "tool_call_id": c["id"], "content": "14 C, cloudy"}]
-            mark = len(open(errpath).read())
             post(url, dict(base, max_tokens=4, messages=nxt, tools=[WEATHER, TIME]))
-            line = [l for l in open(errpath).read()[mark:].splitlines() if "prefix" in l]
-            words = line[-1].split() if line else ["prefix", "0", "of", "1"]
-            k = int(words[words.index("prefix") + 1])
+            k, _ = kept_by_last(errpath)
             p1 = r1["usage"]["prompt_tokens"]
             if k < p1:
                 fail(model + " agent cache", "kept %d, the first request's prompt was %d" % (k, p1))
