@@ -737,7 +737,9 @@ reason before its JSON with think budgets of 160 and 8.
 
 `response_format: {"type": "json_schema"}` narrows that to the schema's
 values: types, `enum` and `const`, `properties`, `required`,
-`additionalProperties`, `items`, `minItems` and `maxItems`. A schema has no
+`additionalProperties`, `items`, `minItems` and `maxItems`, and an `anyOf`
+or `oneOf` whose branches start with different bytes (Pydantic's
+`Optional[T]` is one), chosen at the value's first byte. A schema has no
 fixed set of states, so this is not a table but a byte-level walker behind
 it, asked only about the tokens the table left and whose first byte it
 would take. Key order is the model's; an enum value or a key is forced only
@@ -748,6 +750,35 @@ marker or a stop string, and an added token (`<think>` is one on Qwen3.5) is
 never one of the answer's tokens, so a value that spells a marker is
 written in ordinary tokens. Whitespace between tokens is capped at a
 newline and twenty spaces, and an answer may not start with it.
+
+**Tool calls.** OpenAI's `tools`, `tool_choice` (`auto`, `none`,
+`required` or one function), `parallel_tool_calls`, `tool_calls` with
+`arguments` as a JSON string, streamed argument deltas, `finish_reason:
+"tool_calls"` and `role: "tool"` results, on Qwen3.5, Granite 4.0, Granite
+4.2 and MiMo; `/v1/models` says which (`pinfer.tools`), and any other family
+answers a request with tools with a 400 naming it. The tools go into the
+prompt the way the checkpoint's Jinja puts them - `template-check` diffs
+that in ids, a calls-and-results conversation included - and a call is
+constrained in the family's own syntax (`core/toolcall.c`): the opener, a
+name from the request's tools, then that tool's arguments, a JSON object
+under its schema for Granite 4.0's Hermes format, tagged parameters for the
+other three, where a string is raw text and a boolean is the `True` the
+template replays. `auto` arms the constraint when the model draws the
+opener outside its reasoning; `required` and a named tool hold from the
+first answer token, after any reasoning; `none` keeps the tools in the
+prompt and never draws the opener; after the last call only end of turn is
+left, which is what stops a model inventing the tool's result. Inside a
+string value an added token (`</tool_call>`) is the text it spells, because
+the model writes it that way; the stop token never is, so a value cannot
+contain `<|im_end|>` on Qwen3.5. The mask costs 303 µs a step on Qwen3.5's
+vocabulary, 3.3% of 0.8B's decode step on the desktop (`tests/toolcheck
+--cost`), and only while a call is being written. With tools the cache
+snapshot sits at the end of the system turn, so a new conversation under the
+same tools keeps the tool block (360 of 378 tokens on Qwen3.5-0.8B) and an
+agent's next request keeps everything up to its new result. llmprobe 0.6.16
+scores the engine 100% on Qwen3.5-0.8B and 2B and Granite 4.0-1B, and each
+6/6 on tool selection, restraint and argument fidelity; the measurements
+and where the build departs from the study are in `docs/tool-calling.md`.
 
 **Embeddings.** `/v1/embeddings` answers when the file is an embedding
 model and 400s when it is not. Qwen3-Embedding-0.6B is a Qwen3 decoder with
@@ -2010,8 +2041,11 @@ core/model.c        mmap, bind by canonical name, prefault, param lookup
 core/pool.c         the thread pool: spin, then park; one atomic as the barrier
 core/tokenizer.c    BPE, byte-level or over characters, and the pre-tokenizer flavours
 core/chat.c         the chat templates, thirty lines of C each, no Jinja
+core/chat_tools.c   Python's json.dumps and str(), which the templates' tools need
 core/sampler.c      top-k / top-p / min-p / temperature / penalties, log-probs
 core/generate.c     one generation step, shared by the chat loop and the server
+core/jsonmode.c     JSON mode and the json_schema walker
+core/toolcall.c     tool calls: the call automaton over a family's own syntax
 core/adapters.c     steering vectors and LoRA, and the two hook points
 core/serve.c        the HTTP server, including OpenAI `logprobs`
 core/cli.c          chat, run, serve, bench, ppl, logits, tokenize, info
@@ -2046,6 +2080,10 @@ two-stage output head (390) and adapters (332), each a feature and not an
 abstraction, and each with its measurement in its header. The backends grew
 the same way, one measured kernel at a time (their `CLIMB.md` logs). Outside
 the engine, `tools/pinfer_tools/*.py` is 9,650 lines and `tests/` 8,015.
+Tool calling (2026-10-09) added about 1,840 engine lines: the call
+automaton (`toolcall.c`, 833), four families' tool rendering in `chat.c`
+(321) and its json.dumps writer (`chat_tools.c`, 156), and the server's
+OpenAI surface (254).
 
 ## Checking it, rather than believing it
 
@@ -2211,11 +2249,15 @@ Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
   E4B is the same block and has not been converted; neither has the
   26B-A4B, whose experts `arch/gemma4.c` does not have. Their image and
   audio towers are not converted.
-- No vision, no audio (Gemma 4 is text only here), no tool calling (a
-  request carrying `tools` is refused with a 400; `docs/tool-calling.md` is
-  the design for adding it), no draft model (prompt lookup is the speculation
-  here). `json_schema` is enforced for the keywords JSON mode lists; under
-  `strict` any other keyword is a 400.
+- No vision, no audio (Gemma 4 is text only here), no draft model (prompt
+  lookup is the speculation here). `json_schema` is enforced for the
+  keywords JSON mode lists; under `strict` any other keyword is a 400.
+- Tool calling for four chat families: Qwen3.5, Granite 4.0, Granite 4.2
+  and MiMo. A request with `tools` for any other (LFM2.5, Gemma 4, SmolLM3,
+  MiniCPM5, Llama 3.2, Spark, K2-Horizon, SmolLM2) is a 400 naming the
+  family; `docs/tool-calling.md` has the order they come in. Qwen3.5's own
+  format has no escape, so a string argument cannot contain the line
+  `</parameter>`, and no argument can contain the model's stop token.
 - Conversion needs Python and a machine with the checkpoint on it. That is the
   price of not carrying a GGUF reader and a quantizer in C, and it is why the
   published `.pnf` files matter.

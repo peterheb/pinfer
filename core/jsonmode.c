@@ -45,6 +45,7 @@
  */
 #include "pinfer.h"
 #include "json.h"
+#include "schema.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -53,21 +54,8 @@
 
 /* ----------------------------------------------------------- automaton -- */
 
-enum {
-    JP_VALUE,   /* a value must start here (document start, after ':' or ',') */
-    JP_FIRST,   /* just after '[' or '{': a value or ']', a key or '}' */
-    JP_KEY,     /* after ',' in an object: a key string must start */
-    JP_COLON,   /* after a key */
-    JP_AFTER,   /* a value just ended */
-    JP_STR, JP_ESC, JP_U1, JP_U2, JP_U3, JP_U4,          /* a value string */
-    JP_KSTR, JP_KESC, JP_KU1, JP_KU2, JP_KU3, JP_KU4,    /* a key string */
-    JP_MINUS, JP_ZERO, JP_INT, JP_DOT, JP_FRAC, JP_E, JP_ESIGN, JP_EXP,
-    JP_T1, JP_T2, JP_T3, JP_F1, JP_F2, JP_F3, JP_F4, JP_N1, JP_N2, JP_N3,
-    JP_NPHASE
-};
 
 enum { JC_TOP = 0, JC_ARR = 1, JC_OBJ = 2, JC_UNKNOWN = 3 };
-enum { JM_OK = 0, JM_BAD = 1, JM_UNK = 2 };
 
 #define JM_MAX_DEPTH  64      /* nesting cap; a token that would pass it is invalid */
 /* Whitespace between tokens of the structure is legal JSON in any amount, and
@@ -82,14 +70,6 @@ enum { JM_OK = 0, JM_BAD = 1, JM_UNK = 2 };
 #define JM_TOKEN_OPEN 8       /* containers one token may open, so that a row is
                                * independent of the depth it is used at */
 
-typedef struct {
-    uint8_t  phase;
-    uint8_t  depth;      /* containers open */
-    uint8_t  bottom;     /* the depth the run started at: below it the stack
-                          * belongs to the caller and a table run cannot see it */
-    uint8_t  max_depth;
-    uint64_t kinds;      /* level i: 1 object, 0 array */
-} jm_state;
 
 static inline int is_ws(unsigned char b) {
     return b == ' ' || b == '\t' || b == '\n' || b == '\r';
@@ -136,7 +116,7 @@ static int jm_start_value(jm_state *s, unsigned char b) {
 /* One byte. A literal's letters and a string's bytes are a straight chain; a
  * number is the only construct whose end is known only from the byte after
  * it, which is then read again in JP_AFTER. */
-static int jm_feed(jm_state *s, unsigned char b) {
+int jm_feed(jm_state *s, unsigned char b) {
     for (;;) {
         switch (s->phase) {
         case JP_VALUE:
@@ -320,10 +300,14 @@ int pn_json_prefix(const char *text, int len) {
  * stop and the next byte could not continue it - the number rule again.
  *
  * Enforced: type (one or a list), enum, const, properties, required,
- * additionalProperties (false, true or a schema), items, minItems, maxItems.
+ * additionalProperties (false, true or a schema), items, minItems, maxItems,
+ * and anyOf/oneOf whose branches start with different bytes - Pydantic's
+ * Optional[T], anyOf [T, null], is the usual one - which is chosen at the
+ * value's first byte and needs no determinisation.
  * An enum value and a property name are matched against their compact
  * spellings, so each has exactly one: `"a"` and not `"a"`, `1.5` and not
- * `1.50`. Anything else (anyOf, $ref, pattern, minLength...) is reported back
+ * `1.50`. Anything else ($ref, pattern, minLength, a union whose branches
+ * could start alike...) is reported back
  * to the caller and that part of the value is held to plain JSON only.
  *
  * The one invariant: the walker never takes a byte it cannot finish from. A
@@ -333,51 +317,11 @@ int pn_json_prefix(const char *text, int len) {
  * nothing to allow.
  */
 
-enum { JT_NULL = 1, JT_BOOL = 2, JT_INT = 4, JT_NUM = 8, JT_STR = 16,
-       JT_ARR = 32, JT_OBJ = 64, JT_ANY = 127 };
-
-#define SC_MAX_DEPTH 20      /* schema nesting walked; deeper is plain JSON */
-#define SC_STACK     (SC_MAX_DEPTH + 2)
-#define SC_MAX_PROPS 64      /* one bit each in `seen` and `alive` */
-
-typedef struct {
-    uint8_t  types;          /* JT_*: what a value here may be */
-    uint8_t  obj;            /* walk the members: the schema names some */
-    int32_t  n_enum, enum0;  /* -1, or the values' spellings in lits, sorted */
-    int32_t  n_props, prop0; /* the keys' spellings in lits, values in lit_node */
-    uint64_t required;
-    int32_t  extra;          /* additionalProperties' node; -1: none allowed */
-    int32_t  items;          /* the item node; -1: any array, not walked */
-    uint32_t min_items, max_items;
-} sc_node;
-
-typedef struct {
-    sc_node  *nodes;
-    int       n_nodes, cap_nodes;
-    char     *bytes;         /* every spelling, back to back */
-    size_t    n_bytes, cap_bytes;
-    uint32_t *lit_off, *lit_len;
-    int32_t  *lit_node;
-    int       n_lits, cap_lits;
-    int32_t   any;           /* a node that allows every value */
-    const char *ignored;     /* the first keyword not enforced */
-} sc_schema;
 
 enum { SF_VALUE, SF_LEAF, SF_ENUM, SF_OBJ, SF_ARR };
 enum { OB_FIRST, OB_KEY, OB_INKEY, OB_COLON, OB_AFTER };
 enum { AR_FIRST, AR_VALUE, AR_AFTER };
 
-typedef struct {
-    uint8_t  kind, phase, int_only;
-    int32_t  node;
-    uint32_t pos, lo, hi;    /* SF_ENUM and a key: bytes matched, candidates */
-    uint32_t count;          /* items written */
-    int32_t  prop;           /* the property whose value comes next; -1 extra */
-    uint64_t seen, alive;    /* properties written; keys still matching */
-    jm_state g;              /* SF_LEAF's value, or a key no property spells */
-} sc_frame;
-
-typedef struct { int sp; sc_frame f[SC_STACK]; } sc_state;
 
 static int sc_new_node(sc_schema *s) {
     if (s->n_nodes == s->cap_nodes) {
@@ -516,12 +460,58 @@ static int sc_annotation(const char *k) {
     return 0;
 }
 
-static int32_t sc_compile(sc_schema *s, pn_json_doc *d, pn_json_node *n, int depth) {
+static uint8_t sc_type_of(unsigned char b);
+
+/* The kinds of value a node's first byte can say it is. A digit or a minus
+ * starts an integer and a number alike, so the two are one kind here. */
+static uint8_t sc_first(const sc_schema *s, int32_t id) {
+    const sc_node *n = &s->nodes[id];
+    uint8_t m = 0;
+    if (n->n_enum > 0)
+        for (int32_t i = 0; i < n->n_enum; i++)
+            m |= sc_type_of((unsigned char)s->bytes[s->lit_off[n->enum0 + i]]);
+    else if (n->n_alt > 0)
+        for (int32_t i = 0; i < n->n_alt; i++) m |= sc_first(s, s->alts[n->alt0 + i]);
+    else
+        m = n->types;
+    if (m & (JT_INT | JT_NUM)) m |= JT_INT | JT_NUM;
+    return m;
+}
+
+/* anyOf/oneOf: the branches, each compiled, kept only when no two of them
+ * can start with the same byte. Returns 0 when they can. */
+static int sc_union(sc_schema *s, pn_json_doc *d, pn_json_node *alt, int32_t id, int depth) {
+    int32_t br[16];
+    int nb = 0;
+    uint8_t seen = 0;
+    for (int j = alt->first; j >= 0; j = d->nodes[j].next) {
+        if (nb == 16) return 0;
+        br[nb++] = sc_compile(s, d, &d->nodes[j], depth + 1);
+    }
+    for (int i = 0; i < nb; i++) {
+        uint8_t m = sc_first(s, br[i]);
+        if (m & seen) return 0;
+        seen |= m;
+    }
+    if (!nb) return 0;
+    if (s->n_alts + nb > s->cap_alts) {
+        while (s->n_alts + nb > s->cap_alts) s->cap_alts = s->cap_alts ? s->cap_alts * 2 : 16;
+        s->alts = realloc(s->alts, (size_t)s->cap_alts * sizeof *s->alts);
+        if (!s->alts) pn_die("out of memory compiling a JSON schema");
+    }
+    memcpy(s->alts + s->n_alts, br, (size_t)nb * sizeof *br);
+    s->nodes[id].alt0 = s->n_alts;
+    s->nodes[id].n_alt = nb;
+    s->n_alts += nb;
+    return 1;
+}
+
+int32_t sc_compile(sc_schema *s, pn_json_doc *d, pn_json_node *n, int depth) {
     int32_t id = sc_new_node(s);
     if (!n || n->kind != PNJ_OBJ) return id;           /* true, {}: anything */
     if (depth >= SC_MAX_DEPTH) { if (!s->ignored) s->ignored = "nesting"; return id; }
 
-    pn_json_node *props = NULL, *req = NULL, *addl = NULL, *items = NULL;
+    pn_json_node *props = NULL, *req = NULL, *addl = NULL, *items = NULL, *alt = NULL;
     uint8_t types = 0;
     int32_t n_enum = -1, enum0 = s->n_lits;
     uint32_t min_items = 0, max_items = UINT32_MAX;
@@ -546,6 +536,7 @@ static int32_t sc_compile(sc_schema *s, pn_json_doc *d, pn_json_node *n, int dep
         else if (!strcmp(k, "required") && v->kind == PNJ_ARR) req = v;
         else if (!strcmp(k, "additionalProperties")) addl = v;
         else if (!strcmp(k, "items") && v->kind == PNJ_OBJ) items = v;
+        else if ((!strcmp(k, "anyOf") || !strcmp(k, "oneOf")) && v->kind == PNJ_ARR) alt = v;
         else if (!strcmp(k, "minItems") && v->kind == PNJ_NUM && v->v.num >= 0) min_items = (uint32_t)v->v.num;
         else if (!strcmp(k, "maxItems") && v->kind == PNJ_NUM && v->v.num >= 0) max_items = (uint32_t)v->v.num;
         else if (!sc_annotation(k) && !s->ignored) s->ignored = k;
@@ -557,6 +548,11 @@ static int32_t sc_compile(sc_schema *s, pn_json_doc *d, pn_json_node *n, int dep
         s->nodes[id].n_enum = n_enum;
         s->nodes[id].enum0 = enum0;
         return id;
+    }
+    /* a union is its branches; what else the node says is theirs to say */
+    if (alt) {
+        if (sc_union(s, d, alt, id, depth)) return id;
+        if (!s->ignored) s->ignored = "anyOf";
     }
     if (types) s->nodes[id].types = types;
 
@@ -608,9 +604,10 @@ static int32_t sc_compile(sc_schema *s, pn_json_doc *d, pn_json_node *n, int dep
     return id;
 }
 
-static void sc_free(sc_schema *s) {
+void sc_free(sc_schema *s) {
     if (!s) return;
     free(s->nodes); free(s->bytes); free(s->lit_off); free(s->lit_len); free(s->lit_node);
+    free(s->alts);
     free(s);
 }
 
@@ -643,7 +640,7 @@ static uint64_t sc_all(const sc_node *n) {
  * only tell it has finished from the byte after it (a number, an enum value
  * that is a prefix of another) pops and hands that byte to its parent. The
  * state may be left changed by a byte that fails, so callers feed a copy. */
-static int sc_feed(const sc_schema *sc, sc_state *st, unsigned char b) {
+int sc_feed(const sc_schema *sc, sc_state *st, unsigned char b) {
     for (;;) {
         if (st->sp < 0) return is_ws(b) ? JM_OK : JM_BAD;
         sc_frame *f = &st->f[st->sp];
@@ -651,6 +648,16 @@ static int sc_feed(const sc_schema *sc, sc_state *st, unsigned char b) {
         switch (f->kind) {
         case SF_VALUE:
             if (is_ws(b)) return JM_OK;
+            if (n->n_alt > 0) {
+                /* the one branch this first byte can start */
+                int32_t pick = -1;
+                for (int32_t i = 0; i < n->n_alt && pick < 0; i++)
+                    if (sc_first(sc, sc->alts[n->alt0 + i]) & sc_type_of(b))
+                        pick = sc->alts[n->alt0 + i];
+                if (pick < 0) return JM_BAD;
+                f->node = pick;
+                continue;
+            }
             if (n->n_enum > 0) {
                 f->kind = SF_ENUM; f->pos = 0;
                 f->lo = (uint32_t)n->enum0; f->hi = (uint32_t)(n->enum0 + n->n_enum);
@@ -802,7 +809,7 @@ static int sc_try(const sc_schema *sc, const sc_state *st, const unsigned char *
 }
 
 /* The schema's value is whole: what is open could stop here. */
-static int sc_eos_ok(const sc_schema *sc, const sc_state *st) {
+int sc_eos_ok(const sc_schema *sc, const sc_state *st) {
     if (st->sp < 0) return 1;
     if (st->sp > 0) return 0;
     const sc_frame *f = &st->f[0];
@@ -811,10 +818,27 @@ static int sc_eos_ok(const sc_schema *sc, const sc_state *st) {
     return 0;
 }
 
-static void sc_reset(const sc_schema *sc, sc_state *st, int32_t root) {
+void sc_reset(const sc_schema *sc, sc_state *st, int32_t root) {
     (void)sc;
     st->sp = -1;
     sc_push(st, root);
+}
+
+int sc_in_string(const sc_schema *sc, const sc_state *st) {
+    if (st->sp < 0) return 0;
+    const sc_frame *f = &st->f[st->sp];
+    switch (f->kind) {
+    case SF_LEAF: return f->g.phase >= JP_STR && f->g.phase <= JP_KU4;
+    case SF_OBJ:  return f->phase == OB_INKEY;
+    /* an enum value is its one spelling, spaces and all, until it is whole */
+    case SF_ENUM: return f->pos > 0 && sc->lit_len[f->lo] != f->pos;
+    default:      return 0;
+    }
+}
+
+int sc_free_string(const sc_state *st) {
+    const sc_frame *top = st->sp >= 0 ? &st->f[st->sp] : NULL;
+    return top && top->kind == SF_LEAF && (top->g.phase == JP_STR || top->g.phase == JP_KSTR);
 }
 
 
@@ -1007,9 +1031,14 @@ void pn_json_mode_reset(pn_json_mode *jm) {
     if (jm->sc) sc_reset(jm->sc, &jm->sst, jm->sc_root);
 }
 
-static sc_schema *sc_build(pn_json_doc *d, pn_json_node *schema, int32_t *root) {
+sc_schema *sc_new(void) {
     sc_schema *sc = pn_alloc(sizeof *sc);
     sc->any = sc_new_node(sc);
+    return sc;
+}
+
+static sc_schema *sc_build(pn_json_doc *d, pn_json_node *schema, int32_t *root) {
+    sc_schema *sc = sc_new();
     *root = sc_compile(sc, d, schema, 0);
     return sc;
 }
@@ -1142,9 +1171,7 @@ static void schema_mask(pn_json_mode *jm, float *logits) {
         unsigned char c = (unsigned char)b;
         first_ok[b] = (uint8_t)sc_try(sc, st, &c, 1, NULL);
     }
-    const sc_frame *top = st->sp >= 0 ? &st->f[st->sp] : NULL;
-    int free_str = top && top->kind == SF_LEAF
-                && (top->g.phase == JP_STR || top->g.phase == JP_KSTR);
+    int free_str = sc_free_string(st);
     unsigned char buf[512];
     for (uint32_t v = 0; v < jm->vocab; v++) {
         if (logits[v] == -INFINITY) continue;

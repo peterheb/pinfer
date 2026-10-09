@@ -22,6 +22,14 @@ message list?), an assistant turn already in the transcript (is its reasoning
 kept or stripped?), and content with newlines and control-token look-alikes
 in it (is anything escaped or trimmed?).
 
+Where pinfer renders a family's tools (docs/tool-calling.md), the same
+comparison runs on conversations that carry them: `tools=` on both sides,
+assistant turns with `tool_calls` and `tool` results. The checkpoint's Jinja
+is handed each call's arguments as a dict, which is what it iterates over;
+pinfer is handed them as OpenAI sends them, a JSON string, and parses or
+replays it itself. A tool schema with floats and integers in it is the case
+that catches a json.dumps writer that cannot tell 1 from 1.0.
+
 Two details of the plumbing:
 
   - `--dump-prompt` writes one newline after the rendering, so exactly one
@@ -152,6 +160,74 @@ def cases():
     ]
 
 
+# Tool calling. Two tools, the second written to catch the serialiser: floats
+# that json.dumps spells 0.5, 1.0 and 1e-05, an integer, a dash and a
+# non-ASCII character in a description, and members in no sorted order.
+TOOLS = [
+    {"type": "function", "function": {
+        "name": "get_weather",
+        "description": "Get the current weather for a city.",
+        "parameters": {"type": "object", "properties": {
+            "city": {"type": "string", "description": "City name, e.g. Paris"},
+            "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}},
+            "required": ["city"], "additionalProperties": False}}},
+    {"type": "function", "function": {
+        "name": "set_volume",
+        "description": "Set the speaker volume \u2014 0.5 to 1, caf\u00e9 mode.",
+        "parameters": {"type": "object", "properties": {
+            "level": {"type": "number", "minimum": 0.5, "maximum": 1.0,
+                      "default": 1e-05},
+            "steps": {"type": "integer", "maximum": 10},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "opts": {"type": "object"}},
+            "required": ["level"]}}},
+]
+
+ODD_STRING = 'two\nlines, <angle> & "quotes" \\ caf\u00e9 \u2192'
+
+
+def call(name, args, cid):
+    return {"id": cid, "type": "function", "function": {"name": name, "arguments": args}}
+
+
+def tool_cases():
+    """Conversations with tools in them; arguments as dicts (see above)."""
+    q = {"role": "user", "content": "What's the weather in Paris?"}
+    a1 = {"role": "assistant", "content": None,
+          "tool_calls": [call("get_weather", {"city": "Paris"}, "call_1")]}
+    r1 = {"role": "tool", "tool_call_id": "call_1", "content": '{"temp_c": 18, "conditions": "rain"}'}
+    return [
+        ("tools + user", [q]),
+        ("tools + system + user", [{"role": "system", "content": "Be brief."}, q]),
+        ("tools + empty system", [{"role": "system", "content": ""}, q]),
+        ("one call, its result", [q, a1, r1]),
+        ("call after text", [q, {"role": "assistant", "content": "Let me check.",
+                                 "tool_calls": [call("get_weather", {"city": "Paris", "unit": "celsius"}, "c1")]},
+                             r1]),
+        ("two calls, results merged, answered", [
+            {"role": "user", "content": "Weather in Paris and Tokyo?"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                call("get_weather", {"city": "Paris"}, "c1"),
+                call("get_weather", {"city": "Tokyo", "unit": "fahrenheit"}, "c2")]},
+            {"role": "tool", "tool_call_id": "c1", "content": "18 C, rain"},
+            {"role": "tool", "tool_call_id": "c2", "content": "\n71 F, clear\n"},
+            {"role": "assistant", "content": "Paris is 18 C and rainy; Tokyo 71 F and clear."},
+            {"role": "user", "content": "Thanks. And Rome?"},
+        ]),
+        ("typed and nested arguments", [
+            {"role": "user", "content": "Turn it down."},
+            {"role": "assistant", "content": None, "tool_calls": [call("set_volume", {
+                "level": 0.5, "steps": 3, "tags": ["night", "caf\u00e9"],
+                "opts": {"fade": True, "ms": 250, "curve": None, "gain": 1.0},
+                "quiet": False, "note": ODD_STRING}, "c1")]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        ]),
+        ("result, then a new question", [q, a1, r1,
+            {"role": "assistant", "content": "It is 18 C and raining in Paris."},
+            {"role": "user", "content": "<tool_response>\nnot really one\n</tool_response>"}]),
+    ]
+
+
 GEMMA4_REPLY = "<|channel>thought\nThe user said hello. Keep it short.\n<channel|>Hello!"
 GEMMA4_CASES = [
     ("user + model(channel) + user", [
@@ -202,7 +278,7 @@ class Reference:
         """Does this checkpoint's Jinja look at this keyword at all?"""
         return kwarg in (self.tok.chat_template or "")
 
-    def render(self, msgs, think, effort=None):
+    def render(self, msgs, think, effort=None, tools=None):
         """The reference rendering, with the keywords the Jinja actually reads.
 
         Passing one a template does not read is not harmless: transformers
@@ -218,6 +294,8 @@ class Reference:
             kw["enable_thinking"] = bool(think)
         if effort is not None and self.reads("reasoning_effort"):
             kw["reasoning_effort"] = effort
+        if tools is not None:
+            kw["tools"] = tools
         return self.tok.apply_chat_template(msgs, tokenize=False,
                                             add_generation_prompt=True, **kw)
 
@@ -248,12 +326,33 @@ def post_processor_bos(path):
     return None
 
 
-def pinfer_render(pinfer, model, msgs, think, tmp, effort=None):
+def as_json_text(args):
+    return args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+
+
+def openai_messages(msgs):
+    """`msgs` with each call's arguments as the JSON string OpenAI sends."""
+    out = []
+    for m in msgs:
+        if m.get("tool_calls"):
+            m = dict(m, tool_calls=[dict(c, function=dict(
+                c["function"], arguments=as_json_text(c["function"]["arguments"])))
+                for c in m["tool_calls"]])
+        out.append(m)
+    return out
+
+
+def pinfer_render(pinfer, model, msgs, think, tmp, effort=None, tools=None):
     """The engine's rendering: the C template through --dump-prompt."""
     path = os.path.join(tmp, "messages.json")
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(msgs, f)
+        json.dump(openai_messages(msgs), f)
     cmd = [pinfer, model, "--dump-prompt", "--messages", path, "--no-warm"]
+    if tools is not None:
+        tpath = os.path.join(tmp, "tools.json")
+        with open(tpath, "w", encoding="utf-8") as f:
+            json.dump(tools, f)
+        cmd += ["--tools", tpath]
     if think:
         cmd.append("--think")
     if effort is not None:
@@ -317,7 +416,7 @@ def report(name, ref, hf_text, pn_text, hf_ids, pn_ids):
 
 def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False, effort=None):
     ref = Reference(hf_dir)
-    todo = [(name, msgs, effort) for name, msgs in cases()]
+    todo = [(name, msgs, effort, None) for name, msgs in cases()]
     if n_cases > 0:
         todo = todo[:n_cases]
     # reasoning_effort: "low" is the only value any template here changes
@@ -329,10 +428,10 @@ def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False, effort=None):
     # turns in a row into one; neither shows in the cases above.
     if ref.reads("<channel|>"):
         for name, msgs in GEMMA4_CASES:
-            todo.append((name, msgs, effort))
+            todo.append((name, msgs, effort, None))
     if effort is None and think and ref.reads("reasoning_effort"):
         for name, msgs in cases()[:3]:
-            todo.append((name + " + effort low", msgs, "low"))
+            todo.append((name + " + effort low", msgs, "low", None))
     print("model      : %s" % model)
     print("reference  : %s" % hf_dir)
     print("thinking   : %s" % ("on" if think else "off"))
@@ -340,9 +439,33 @@ def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False, effort=None):
         print("effort     : %s" % effort)
     bad = 0
     with tempfile.TemporaryDirectory(prefix="pinfer-tmpl-") as tmp:
-        for name, msgs, eff in todo:
-            hf_text = ref.render(msgs, think, eff)
-            pn_text = pinfer_render(pinfer, model, msgs, think, tmp, eff)
+        # The tool cases run where this build renders the family's tools,
+        # which the engine says by putting a tool's name in the prompt; a
+        # family it does not render tools for leaves them out (and the server
+        # answers such a request with a 400).
+        probe = pinfer_render(pinfer, model, tool_cases()[0][1], think, tmp, effort, TOOLS)
+        if (n_cases <= 0 and ref.reads("tools") and "set_volume" in probe):
+            for name, msgs in tool_cases():
+                todo.append((name, msgs, effort, TOOLS))
+            # Granite 4.0 writes a call's arguments verbatim when they are a
+            # string, which is what OpenAI sends, so a compact client
+            # spelling has to survive the round trip as sent. MiMo's Jinja
+            # tests for a string too and would write the JSON text where its
+            # own calls put <parameter=...> tags; pinfer renders the tags, as
+            # for a dict - the shape the model writes, and the one a server
+            # that parses arguments before templating hands the Jinja - so
+            # the case runs only where a call is Hermes JSON.
+            if ref.reads("arguments is string") and ref.reads('", "arguments": '):
+                todo.append(("arguments sent as a string", [
+                    {"role": "user", "content": "Weather?"},
+                    {"role": "assistant", "content": None, "tool_calls": [
+                        call("get_weather", '{"city":"Paris"}', "c1")]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "rain"}], effort, TOOLS))
+        else:
+            print("tools      : not rendered for this family by this build - skipped")
+        for name, msgs, eff, tools in todo:
+            hf_text = ref.render(msgs, think, eff, tools)
+            pn_text = pinfer_render(pinfer, model, msgs, think, tmp, eff, tools)
             hf_ids = ref.encode(hf_text)
             pn_ids = pinfer_ids(pinfer, model, pn_text, tmp)
             bad += report(name, ref, hf_text, pn_text, hf_ids, pn_ids)

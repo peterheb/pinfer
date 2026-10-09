@@ -1,0 +1,35 @@
+/* What the chat templates need to write tools and tool calls the way the
+ * checkpoint's Jinja does (core/chat_tools.c). Internal to core/chat*.c. */
+#ifndef PN_CHAT_TOOLS_H
+#define PN_CHAT_TOOLS_H
+
+#include "json.h"
+#include <stddef.h>
+
+/* a growable string */
+typedef struct { char *p; size_t n, cap; } pn_str;
+
+void pn_str_put(pn_str *s, const char *b, size_t n);
+void pn_str_puts(pn_str *s, const char *z);
+void pn_str_free(pn_str *s);
+
+/* Python's json.dumps(x, ensure_ascii=False), which is what transformers
+ * puts behind Jinja's `tojson`: ", " and ": " between members, keys in the
+ * order given, non-ASCII written as it is, and a number as Python wrote it -
+ * 1 for an integer, the shortest repr for a float (1.0, 0.1, 1e-05). */
+void pn_dumps(pn_str *s, pn_json_doc *d, pn_json_node *n);
+void pn_dumps_str(pn_str *s, const char *str);
+/* Jinja's `|string` of a value, which is Python's str(): a string as it is,
+ * True, False and None capitalised, numbers as json.dumps writes them. A
+ * mapping or a list is not asked for here; every template sends those to
+ * tojson. */
+void pn_pystr(pn_str *s, pn_json_doc *d, pn_json_node *n);
+
+/* One call's arguments in Qwen3.5's tagged form, a "<parameter=K>\nV\n
+ * </parameter>\n" per member in the order given: a string value raw, a
+ * mapping or a list as tojson, anything else as `py` says - Python's str()
+ * (Qwen3.5, Granite 4.2) or tojson (MiMo, whose replay also drops every
+ * newline, `nl` 0). `args` must be an object. */
+void pn_tool_args_tagged(pn_str *s, pn_json_doc *d, pn_json_node *args, int nl, int py);
+
+#endif

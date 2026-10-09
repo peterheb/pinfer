@@ -602,9 +602,11 @@ typedef struct pn_gen {
     long     n_steps, n_drafted, n_accepted;
     long     n_verify;        /* steps that ran a verify chunk */
     struct pn_json_mode *jm;  /* the JSON constraint, or NULL */
+    struct pn_tool_mode *tm;  /* the tool-call constraint, or NULL */
     int exact;                /* the caller reads g->logits itself (the server's
                                * full_logits), so every one of them is exact
                                * and the head never answers in two stages */
+    int8_t kind[PN_CHUNK];    /* PN_TOK_* of what the last step returned */
 } pn_gen;
 
 /* A template's reasoning block, as it appears on the generated token stream:
@@ -626,7 +628,9 @@ typedef struct {
  * and in nobody's output. */
 /* FORCE: the sentence a think budget feeds in the model's voice - reasoning
  * for every purpose but the reader's, who is owed the difference */
-enum { PN_TOK_ANSWER = 0, PN_TOK_THINK, PN_TOK_MARK, PN_TOK_FORCE };
+/* CALL: part of a tool call, scaffolding included; what it says is read off
+ * the tool-call constraint (pn_tool_mode_call), not off the token text */
+enum { PN_TOK_ANSWER = 0, PN_TOK_THINK, PN_TOK_MARK, PN_TOK_FORCE, PN_TOK_CALL };
 
 /* `keep_logits` makes pn_gen_logits work, at one vocab-sized copy per token. */
 pn_gen *pn_gen_new(pn_ctx *c, pn_sampler *s, int max_tokens, int keep_logits);
@@ -718,6 +722,47 @@ int    pn_json_prefix(const char *text, int len);     /* a valid start of one */
  * The mode is reset here, so one table serves request after request. */
 void pn_gen_set_json(pn_gen *g, pn_json_mode *jm);
 
+/* ----------------------------------------------------------- tool calls -- */
+
+/* The constraint that makes a tool call well-formed and typed (core/
+ * toolcall.c, docs/tool-calling.md). The table is the vocabulary's bytes as
+ * the call automaton reads them, built once per model; NULL when this
+ * family's call format is not one the automaton knows. The mode is one
+ * request's tools, compiled: their names, their parameter schemas, the
+ * request's tool_choice (`only` a named tool, or NULL) and whether more than
+ * one call may be made. NULL with `err` filled when a tool cannot be held to
+ * its schema in this family's format. */
+typedef struct pn_tool_table pn_tool_table;
+typedef struct pn_tool_mode  pn_tool_mode;
+enum { PN_TOOLS_AUTO, PN_TOOLS_NONE, PN_TOOLS_REQUIRED };
+
+pn_tool_table *pn_tool_table_new(pn_model *m);
+void           pn_tool_table_free(pn_tool_table *t);
+double         pn_tool_table_ms(const pn_tool_table *t);
+struct pn_json_doc;
+struct pn_json_node;
+pn_tool_mode *pn_tool_mode_new(pn_tool_table *t, struct pn_json_doc *d,
+                               struct pn_json_node *tools, int choice,
+                               const char *only, int parallel, char *err, size_t errn);
+void    pn_tool_mode_free(pn_tool_mode *tm);
+void    pn_tool_mode_mask(pn_tool_mode *tm, float *logits);
+void    pn_tool_mode_accept(pn_tool_mode *tm, int32_t tok);
+void    pn_tool_mode_arm(pn_tool_mode *tm);     /* auto: the opener was drawn */
+int     pn_tool_mode_armed(const pn_tool_mode *tm);
+int     pn_tool_mode_choice(const pn_tool_mode *tm);
+int     pn_tool_mode_started(const pn_tool_mode *tm);
+int32_t pn_tool_mode_opener(const pn_tool_mode *tm);
+/* the first schema keyword a tool uses that is not enforced, or NULL */
+const char *pn_tool_mode_ignored(const pn_tool_mode *tm);
+/* The calls so far: how many have begun, and call i's name (NULL until it is
+ * written whole), its `arguments` as OpenAI's JSON text so far, and whether
+ * its closer has been written. */
+int         pn_tool_mode_calls(const pn_tool_mode *tm);
+const char *pn_tool_mode_call(const pn_tool_mode *tm, int i, const char **args,
+                              size_t *len, int *done);
+/* Constrain this generation's tool calls; NULL turns it off. */
+void pn_gen_set_tools(pn_gen *g, pn_tool_mode *tm);
+
 /* ----------------------------------------------------------------- chat -- */
 
 typedef struct pn_chat pn_chat;
@@ -726,6 +771,13 @@ pn_chat    *pn_chat_new(uint32_t chat_id);
 void        pn_chat_free(pn_chat *c);
 void        pn_chat_reset(pn_chat *c);
 void        pn_chat_add(pn_chat *c, const char *role, const char *content);
+/* Tool calling (docs/tool-calling.md). The request's `tools` as a JSON array,
+ * or NULL; a call the last message made, `arguments` being the JSON text the
+ * client sent back; and whether this template renders tools at all. A tool
+ * result is a message of role "tool". */
+void        pn_chat_set_tools(pn_chat *c, const char *tools_json);
+void        pn_chat_add_call(pn_chat *c, const char *name, const char *arguments);
+int         pn_chat_tools(uint32_t chat_id);
 void        pn_chat_set_thinking(pn_chat *c, int on);
 int         pn_chat_thinking(const pn_chat *c);
 /* OpenAI's reasoning_effort. Only Granite 4.2 reads it, and only "low" says

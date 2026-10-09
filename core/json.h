@@ -23,6 +23,12 @@ typedef struct pn_json_node {
     int first, next;
     const char *key;          /* object member key, else NULL */
     int count;
+    /* A number's spelling, which the double alone loses: Python's json.dumps
+     * writes 1 and 1.0 differently, and a chat template that re-serialises a
+     * tool's schema has to write what the client sent (core/chat_tools.c).
+     * `lit` points into the source buffer and is not NUL-terminated. */
+    const char *lit;
+    int lit_len, num_int;     /* num_int: spelled with no '.', 'e' or 'E' */
 } pn_json_node;
 
 typedef struct pn_json_doc {

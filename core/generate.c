@@ -17,6 +17,7 @@
 #include "pinfer.h"
 #include "kernels.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -31,7 +32,8 @@ static int is_eos(const pn_model *m, int32_t tok) {
  * Three callers read more than a draw and keep the exact head: one that
  * asked for the distributions (`keep`: log-probabilities, --show-top), one
  * that reads g->logits itself (`exact`), and JSON mode, whose mask can leave
- * only tokens the shortlist never held.
+ * only tokens the shortlist never held - and a tool call's mask once it is
+ * armed, for the same reason.
  *
  * Why only here. A perplexity run through the two stages does not pass the
  * paired-nll test this tree holds arithmetic changes to (|t| < 2): over
@@ -47,9 +49,11 @@ static int is_eos(const pn_model *m, int32_t tok) {
  * exact head, and so its numbers do not move. That reading was a decision
  * taken on 2026-10-02, recorded with the measurements in
  * backend/neon-dp/CLIMB.md. A caller added here must only ever draw. */
+static int tools_armed(const pn_gen *g) { return g->tm && pn_tool_mode_armed(g->tm); }
+
 static void gen_head_on(pn_gen *g) {
     pn_ctx *c = g->ctx;
-    c->shortlist = !g->keep && !g->exact && !g->jm;
+    c->shortlist = !g->keep && !g->exact && !g->jm && !tools_armed(g);
     c->shortlist_temp = pn_sampler_tail_temp(g->samp, &c->shortlist_repeat,
                                              &c->shortlist_presence);
 }
@@ -101,7 +105,6 @@ typedef struct pn_think {
     int32_t *pend;             /* produced, not yet handed back */
     int8_t  *pend_kind;
     int      n_pend, i_pend;
-    int8_t   kind[PN_CHUNK];   /* what the last step returned */
 } pn_think;
 
 /* The last `n` ids, compared against a marker. */
@@ -198,7 +201,9 @@ void pn_gen_set_think(pn_gen *g, const pn_think_spec *sp, int budget) {
 static int think_budget(const pn_gen *g) {
     const pn_think *t = g->th;
     int b = t->budget;
-    if (g->jm && g->max_tokens > 0) {
+    /* a forced tool call makes the same promise: a call that parses */
+    int forced = g->jm || (g->tm && pn_tool_mode_choice(g->tm) == PN_TOOLS_REQUIRED);
+    if (forced && g->max_tokens > 0) {
         int cap = g->max_tokens / 2 - t->n_force;
         if (cap < 1) cap = 1;
         if (b <= 0 || b > cap) b = cap;
@@ -211,9 +216,11 @@ void pn_gen_set_json(pn_gen *g, pn_json_mode *jm) {
     if (jm) pn_json_mode_reset(jm);
 }
 
+void pn_gen_set_tools(pn_gen *g, pn_tool_mode *tm) { g->tm = tm; }
+
 int pn_gen_kind(const pn_gen *g, int i) {
-    if (!g->th || i < 0 || i >= PN_CHUNK) return PN_TOK_ANSWER;
-    return g->th->kind[i];
+    if (i < 0 || i >= PN_CHUNK) return PN_TOK_ANSWER;
+    return g->kind[i];
 }
 
 /* Hand back what the forced close produced, a step's worth at a time. */
@@ -223,7 +230,7 @@ static int emit_pending(pn_gen *g, int32_t *out, int max_out) {
     if (n > max_out) n = max_out;
     for (int i = 0; i < n; i++) {
         out[i] = t->pend[t->i_pend + i];
-        t->kind[i] = t->pend_kind[t->i_pend + i];
+        g->kind[i] = t->pend_kind[t->i_pend + i];
     }
     t->i_pend += n;
     if (t->i_pend == t->n_pend) t->n_pend = t->i_pend = 0;
@@ -562,7 +569,7 @@ const float *pn_gen_logits(const pn_gen *g, int i) {
  * token is accepted into the automaton only once the draw at its position
  * confirmed it, in order, so a rejected tail is never seen. */
 static int json_on(const pn_gen *g) {
-    return g->jm && !(g->th && g->th->in_block);
+    return (g->jm || tools_armed(g)) && !(g->th && g->th->in_block);
 }
 /* The one token the constraint lets through that is not JSON: the template's
  * open marker, while the answer has not begun. Where the generation prompt
@@ -578,7 +585,8 @@ static int json_on(const pn_gen *g) {
  * this by the same rule; every open marker there is one token. */
 static int32_t open_gate(const pn_gen *g) {
     const pn_think *t = g->th;
-    if (!t || t->seen || t->n_open != 1 || pn_json_mode_started(g->jm)) return -1;
+    int started = g->jm ? pn_json_mode_started(g->jm) : pn_tool_mode_started(g->tm);
+    if (!t || t->seen || t->n_open != 1 || started) return -1;
     return t->open[0];
 }
 /* What a token is to the reader. One the constraint admitted is the answer's
@@ -586,21 +594,49 @@ static int32_t open_gate(const pn_gen *g) {
  * ordinary tokens, and the marker watch would otherwise open a block on it,
  * lift the rest of the value out as reasoning and turn the mask off. `data`
  * is what draw() said of it. */
+enum { DATA_NONE, DATA_JSON, DATA_CALL };
+
 static int8_t kind_of(pn_gen *g, int32_t tok, int data) {
-    return (int8_t)(data ? PN_TOK_ANSWER : classify(g->th, tok));
+    if (data == DATA_CALL) return PN_TOK_CALL;
+    if (data || !g->th) return PN_TOK_ANSWER;
+    return (int8_t)classify(g->th, tok);
+}
+/* Tool calls (core/toolcall.c). Outside a call the model writes freely, and
+ * the family's opener - one added token in every family here - is what
+ * starts one. Under `auto` drawing it outside a reasoning block arms the
+ * constraint; under `required` or a named tool the constraint is armed from
+ * the start and the opener is the only token it allows; under `none` the
+ * tools are still in the prompt, so the cached prefix is the same, and the
+ * opener is never drawn. Once armed it stays armed: after the last call
+ * the only way out is end of turn, which is what stops a model from
+ * inventing the tool's result after its call. */
+static int tools_none(const pn_gen *g) {
+    return g->tm && pn_tool_mode_choice(g->tm) == PN_TOOLS_NONE;
+}
+static int arms_tools(const pn_gen *g, int32_t s) {
+    return g->tm && !pn_tool_mode_armed(g->tm) && pn_tool_mode_choice(g->tm) == PN_TOOLS_AUTO
+        && s == pn_tool_mode_opener(g->tm) && !(g->th && g->th->in_block);
 }
 /* Draw a token, under the mask when it applies. `*data` says the token is
- * the answer's JSON: the mask was on and the token was not the open marker
- * it let through. */
+ * the answer's JSON or a tool call's: the mask was on and the token was not
+ * the open marker it let through, or it was the opener that armed a call. */
 static int32_t draw(pn_gen *g, float *logits, int *data) {
     int masked = json_on(g);
     int32_t gate = masked ? open_gate(g) : -1;
     float gate_logit = gate >= 0 ? logits[gate] : 0.0f;
-    if (masked) pn_json_mode_mask(g->jm, logits);
+    if (masked && g->jm) pn_json_mode_mask(g->jm, logits);
+    else if (masked) pn_tool_mode_mask(g->tm, logits);
     if (gate >= 0) logits[gate] = gate_logit;
+    if (tools_none(g)) logits[pn_tool_mode_opener(g->tm)] = -INFINITY;
     int32_t s = pn_sample(g->samp, logits);
-    *data = masked && s != gate;
-    if (*data) pn_json_mode_accept(g->jm, s);
+    *data = !masked || s == gate ? DATA_NONE : g->jm ? DATA_JSON : DATA_CALL;
+    if (arms_tools(g, s)) {
+        pn_tool_mode_arm(g->tm);
+        g->ctx->shortlist = 0;     /* any row a verify walk still draws from is masked */
+        *data = DATA_CALL;
+    }
+    if (*data == DATA_JSON) pn_json_mode_accept(g->jm, s);
+    if (*data == DATA_CALL) pn_tool_mode_accept(g->tm, s);
     return s;
 }
 
@@ -630,7 +666,7 @@ static int hold_one(pn_gen *g, int32_t *out, int *n_out) {
         return 0;
     }
     out[*n_out] = s;
-    if (g->th) g->th->kind[*n_out] = kind_of(g, s, data);
+    g->kind[*n_out] = kind_of(g, s, data);
     g->n_tokens++;
     (*n_out)++;
     return 1;
@@ -668,7 +704,6 @@ static int step_look(pn_gen *g, int32_t *out, int max_out) {
     pn_ctx   *c = g->ctx;
     pn_look  *L = g->lk;
     pn_model *m = c->m;
-    pn_think *t = g->th;
     int n_out = 0;
 
     L->stop_row = -1;
@@ -756,7 +791,7 @@ static int step_look(pn_gen *g, int32_t *out, int max_out) {
         if (hit) { g->n_accepted++; j++; }
         if (is_eos(m, s)) { eos = 1; L->stop_row = n_out; break; }
         out[n_out] = s;
-        if (t) t->kind[n_out] = kind_of(g, s, data);
+        g->kind[n_out] = kind_of(g, s, data);
         g->n_tokens++;
         n_out++;
         if (!hit) break;
@@ -814,7 +849,7 @@ static int step_plain(pn_gen *g, int32_t *out) {
     g->n_steps++;
     if (is_eos(c->m, tok)) { g->finish = PN_FINISH_STOP; return 0; }
     g->n_tokens++;
-    if (g->th) g->th->kind[0] = kind_of(g, tok, data);
+    g->kind[0] = kind_of(g, tok, data);
     out[0] = tok;
     return 1;
 }

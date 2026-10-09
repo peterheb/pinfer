@@ -1,5 +1,9 @@
 # Tool calling: a design study
 
+Stage 1 has been built since this was written: see "What was built: stage 1
+(2026-10-09)" at the end, which records where the tree departs from the
+study. The study itself is left as it was.
+
 A study, not a design that has been built. README's Limits says "no tool
 calling", and `core/chat.c` drops each template's tool section on purpose
 (its comments at the LFM2, Granite, SmolLM3 and Llama 3.2 renderers). This
@@ -547,3 +551,172 @@ small: six of nine families do not write JSON, and rendering tools faithfully
 is most of the per-family cost. The recommendation is to do stage 1 after
 `json-think` merges, to add the 400 on `tools` now, and to decide on stage 2
 family by family from llmprobe's capability run on stage 1.
+
+## What was built: stage 1 (2026-10-09)
+
+Recorded beside the study rather than over it. Measured on the desktop
+(Ryzen 9 9950X, WSL2, `avx2`), branch `tools` from main `0e3f16c`.
+
+### Which families
+
+Four, carrying two call syntaxes:
+
+| family | files | call syntax | rendering checked (`template-check`, ids) |
+|---|---|---|---|
+| Qwen3.5 | 0.8B, 2B, 4B, 9B | tagged parameters | 0.8B and 9B, 17/17 with and without `--think` |
+| Granite 4.0 | 350M, 1B | Hermes JSON | 1B, 18/18 |
+| Granite 4.2 | 3B, 8B | tagged, with Granite's newlines | 3B, 17/17, and 20/20 with `--think` |
+| MiMo-V2.6 | 9B | tagged, no newlines, JSON values | 17/17 with and without `--think` |
+
+The study said Granite 4.2 and MiMo copied Qwen3.5's format. They copied its
+*call* syntax; neither renders byte for byte like it:
+
+- **Granite 4.2** writes a newline after every `</tool_call>` and one before
+  the first call (after its `<think></think>`); lists each tool as its
+  `function` object with `strict` and `defer_loading` removed, by a macro
+  that quotes each key as it is; prefixes `<think></think>` to an assistant
+  turn's text and cuts an old turn's reasoning as it does without calls;
+  and writes a result as `<tool_response>\n...\n</tool_response>\n` lines in
+  a user turn.
+- **MiMo** removes every newline from the call, writes a non-string value
+  as JSON (`true`, not Python's `True`), lists tools in a system turn of its
+  own ahead of the conversation's, and sends a result back in a `tool` turn.
+  Its Jinja also writes an `arguments` that is a *string* - which is what
+  OpenAI sends - verbatim, so a client's `{"city": "Paris"}` would appear as
+  JSON where the model's own calls have `<parameter=city>` tags. pinfer
+  parses it and writes the tags, as the Jinja does for a dict: the shape the
+  model generates, and the one a server that parses arguments before
+  templating hands the Jinja. `template-check` runs its verbatim-string case
+  only for Hermes JSON.
+
+Both cost a row in the syntax record and about 120 lines of rendering,
+against the study's 50 + 40.
+
+Of Granite 4.0's Hermes JSON, the study expected SmolLM3, Llama 3.2 and K2's
+JSON mode to come along. None is byte-identical in rendering, so all three
+are stage 2: SmolLM3 writes the same call but lists its tools as Python
+`repr` (single quotes, `False`) and never replays a call in history; Llama
+3.2 has no wrapper token, says `"parameters"` for `"arguments"`, puts the
+tools in the first user turn with `indent=4` and cannot replay two calls; K2
+wraps calls in `<ifm|tool_calls>` and needs its JSON presentation chosen by
+measurement first.
+
+### What was built
+
+| file | lines (net) | study's estimate | what |
+|---|---|---|---|
+| `core/toolcall.c` (new) | 833 (645 without comments) | 450 | the call automaton, the table, the mask, OpenAI `arguments` |
+| `core/chat.c` | +321 | 240 (with the writer) | tools, calls and results for four families |
+| `core/chat_tools.c`, `.h` (new) | +191 | (in chat.c) | json.dumps and str() spelling |
+| `core/json.c`, `.h` | +10 | 15 | a number keeps its spelling |
+| `core/jsonmode.c`, `core/schema.h` (new) | +27, +93 | 100 | the walker's types moved to a header (most of schema.h), first-byte anyOf, `sc_in_string` |
+| `core/generate.c` | +35 | 50 | arming, `none`, the CALL kind |
+| `core/serve.c` | +254 | 220 | the OpenAI surface, streaming, the snapshot |
+| `core/cli.c`, `core/pinfer.h` | +24, +52 | 45 | `--tools` for `--dump-prompt`; the API |
+| **engine** | **about 1,840** | **about 1,120** (+90 for Granite 4.2 and MiMo) | |
+| `tests/toolcheck.c`, `tests/toolserve.py` | 569, 244 | 300 | |
+| `template_check.py` | +123 | 70 | |
+
+Over the estimate mostly by comments (toolcall.c is 23% comment) and by the
+two extra families; the automaton's code is close to what was guessed.
+
+### Where it departs from the study
+
+- **Added tokens inside a string value are allowed as text.** The study's
+  rule was "inside a value every added token is refused". Measured, that
+  fails the case it was meant to protect: asked to write llmprobe's file
+  content ("... `</tool_call>` and `</think>` and `<|im_end|>`."),
+  Qwen3.5-0.8B puts 0.95 on the added `</tool_call>` at that point and, with
+  it refused, wrote "1 and 2 and 3". So inside a raw string value or a JSON
+  string the schema leaves free, any added token but a stop token is the
+  text it spells; everywhere else the opener and closer are allowed only in
+  their one position and every other added token is refused. The automaton
+  is the parser, so nothing can misread it, and the Jinja's replay of the
+  same text tokenizes it back to the same id.
+- **The stop token stays refused**, also measured. Let through as text, it
+  is what Qwen3.5 uses to end its turn from inside the value, and it then
+  wrote an invented next turn into the argument: 2 of 6 trials on 2B, 4 of 6
+  on 0.8B (two to the 512-token cap), and 0 of 6 exact either way. So a value
+  cannot contain the model's stop token; on Qwen3.5 `<|im_end|>` is one, and
+  llmprobe's delimiter test ("should" in at least one of three) is 0/6 on
+  Qwen3.5-0.8B, 2B and Granite 4.0-1B. 2B writes `</tool_call>` and
+  `</think>` right every time and ends the value where `<|im_end|>` was;
+  Granite writes `<tool_call>` for `</tool_call>`, a model error.
+- **Python's `None`.** Qwen3.5 and Granite 4.2 replay a null as `None`
+  (`|string`), so a tagged parameter that may be null or a boolean takes
+  `True`/`False`/`None` at its first byte even when the rest of its type is
+  JSON (`Optional[int]`). toolcheck's replay of a null found this.
+- **The prefix-cache snapshot moves to the end of the system turn** when a
+  request has tools. An agent's next request extends the last one and needs
+  no snapshot (Qwen3.5-0.8B: kept 419 tokens, the first prompt's 379 plus its
+  generated call - the constraint's call re-renders to the same ids). A new
+  conversation under the same tools shares only the block, and Qwen3.5
+  cannot rewind its delta state, so with the snapshot before the generation
+  prompt it re-prefilled the block from zero; it now keeps 360 of 378.
+- **A forced call starts with Granite 4.2's newline** (`lead` in the syntax
+  record), where its template writes the turn's empty text.
+- **anyOf** was built (first-byte branches, as described) and applies to
+  `json_schema` too: a schema with such a union was held to plain JSON, or
+  refused under `strict`, and is now enforced.
+- **Smaller decisions.** `response_format` with tools (other than `none`) is
+  a 400. Under a forced call with a token cap the reasoning gets at most half
+  the cap, as JSON mode does. A call cut off by the cap is not returned, and
+  the finish reason is `length`. The text before a call is `content`,
+  trimmed of trailing whitespace (null when empty); streaming holds that
+  whitespace back until it knows. Ids are `call_<request>_<i>`. At most 64
+  tools and 63 parameters a tool. A tagged parameter whose name holds `<`,
+  `>` or a control byte is a 400 (it cannot be written there), and OpenAI's
+  own tool-name rule is enforced.
+- Forced runs of scaffolding are still sampled, not prefilled (constraint 4,
+  as for `json_schema`).
+
+### What it measured
+
+The mask, `tests/toolcheck --cost`, over the states five replayed calls go
+through: 303 us a step on Qwen3.5's 248k vocabulary (3.3% of 0.8B's 9.2 ms
+decode step, 1.4% of 2B's 21.3), 335 us on Granite's 100k (2.1% of 15.6 ms).
+The worst single step is 2.5 ms on Qwen3.5, inside a raw string just after a
+newline, where most tokens need a run because the newline may have started
+the terminator; it is paid only while a call is being written.
+
+llmprobe 0.6.16, `--no-bench`, at its default reasoning and with
+`--reasoning off`. Before is main the same day, which had no tool calling
+(Qwen3.5-0.8B; the other two were not run on main): capability 61.1%, tool
+selection 0/6, tool arguments 0/6, restraint 6/6 because nothing could be
+called.
+
+| | engine conformance | tool tests (default depth) | selection | restraint | arguments | capability | agentic |
+|---|---|---|---|---|---|---|---|
+| Qwen3.5-0.8B default | 100% (70/70) | 7/7 | 6/6 | 6/6 | 6/6 | 94.4% | 4/8 |
+| Qwen3.5-0.8B off | 100% (69/69) | 7/7 | 6/6 | 6/6 | 6/6 | 94.4% | 5/8 |
+| Qwen3.5-2B default | 100% (70/70) | 7/7 | 6/6 | 6/6 | 6/6 | 100% | 4/8 |
+| Qwen3.5-2B off | 100% (69/69) | 7/7 | 6/6 | 6/6 | 6/6 | 97.2% | 4/8 |
+| Granite 4.0-1B default | 100% (64/64) | 6/7, parallel inconclusive | 6/6 | 6/6 | 6/6 | 97.2% | 2/8 |
+| Granite 4.0-1B off | 100% (64/64) | 6/7, parallel inconclusive | 6/6 | 6/6 | 6/6 | 97.2% | 2/8 |
+
+Granite 4.0-1B makes one call where two are asked for, which llmprobe calls
+inconclusive and the study expected. The eighth tool test, the delimiter
+one, is in llmprobe's slow tier (`--full`); run on its own with its exact
+request, it is 0/6 on all three for the reasons above. Against the
+unconstrained one-sample probe (`skill-2026-10-09.txt`: 2/2 on each row for
+all three), the k = 3 capability rows are 6/6: the constraint did not cost
+selection or restraint, and it removed the forms the probe saw fail (`True`
+for a boolean, Granite's arguments as an escaped string).
+
+Other checks: `tests/toolcheck` (every replay accepted on all four
+families, 10 forced generations at temperature 1.0 per model all valid
+under their schemas, `none` makes no call), `tests/toolserve.py` (streamed
+deltas reassemble to the non-streamed message byte for byte on four request
+kinds per model, the prefix cache, the 400 for SmolLM2), and non-tool output
+against main: 38 CLI hashes (answers greedy and sampled, `--think`,
+`--json`, logits, two embedders, the reranker) and 27 server responses
+(chat streamed and not, logprobs, JSON mode, `json_schema`, completions with
+logprobs and `full_logits`) identical.
+
+### Stage 2, in the study's order
+
+LFM2.5 (Python call syntax), Gemma 4 (its dict dialect), MiniCPM5
+(attribute keys, CDATA), Spark (`arg_key`), SmolLM3 (Hermes, plus Python
+`repr` for the tool list), Llama 3.2 (Hermes without a wrapper, armed by a
+first `{`), K2-Horizon (after measuring its presentations). Granite 4.2 and
+MiMo, listed there, are done.
