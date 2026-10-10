@@ -11636,3 +11636,58 @@ A cheaper short-T path exists if the cost matters: the first round's exact
 per-column kernels (branch `int8-exact`, e5f21c0, 10-16% over decode a
 column) as the panel entry's T <= 3 path would make a warm request ~+10%
 of one step instead of ~+80-95%.
+
+---
+
+# 2026-10-09 — the prompt's short chunks off the panel, still in its order (pi5c)
+
+pi5c (Pi 5 4 GB, NVMe, gcc 12.2, `performance`), tree `exact-small` on main
+`eb50e12`. Since the fallback above, every prompt matmul goes through
+`pn_k_gemm_i8_panel`, so a warm request's one re-forwarded token and a cold
+request's short tail chunk pay the panel's repack of every weight for one to
+three columns: Llama-3.2-1B warm 58 -> 100 ms, Gemma 4 E2B warm 126.5 -> 246,
+E2B cold 592.5 -> 663.5.
+
+| # | hypothesis |
+|---|---|
+| s1 | **The first round's exact kernels as the panel entry's short path.** Bring back o1/o3/o4/o5's row passes and chain (branch `int8-exact-ndp`, e65f5b0: four rows a group, each row's integer work as decode does it, its per-block terms stored and the chain run a row to a lane), as new code beside main's decode kernels, which stay. `pn_k_gemm_i8_panel` at T <= PN_PROMPT_T runs them over the whole groups of four from r0 - exactly the rows the panel would pack - and leaves the at most three rows after them to the panel's own leftover code, so every row computes what the panel computes for it at any T and kcheck's prompt-order check needs nothing new. q6_k's activation bias in that path is the chain's even-runs-first order (o3), a copy of the table, so main's decode bias is untouched. Predict: a warm request about one decode step plus the 10-16% the chain cost decode in the first round (Llama warm ~60-65 ms, E2B ~135-145), E2B's cold tail chunk back near main's 592.5, decode and prefill level (neither path is touched); the crossover where the panel wins again near T = 3-4, as o6 found for the chain against the panel |
+| s1 measured | `kcheck` prompt order 0 first time, synthetic and on llama-3.2-1b, minicpm5-1b, lfm2.5-1.2b, smollm2-360m; cold == warm logprobs on Llama-3.2-1B and Gemma 4 E2B (coldwarm, 48 tokens, top 5). `pinfer serve`, three prompts each cold (after a different prompt) then warm, 8 tokens, fresh server per binary, alternating rounds, medians of 12, A = main, B = s1, ms: Llama-3.2-1B warm **92.5 -> 67.0** (A's range 92-95, B's 66-67), cold 283 / 285; E2B warm **221.5 -> 153.0**, cold **627 -> 588.5**; decode ms/token level (53.0 / 52.9, 126.4 / 127.6). Short of the prediction on warm: the re-forwarded token runs on all four cores, where decode takes two readers. Kept |
+| s2 | **The warm token on decode's readers.** pn_matmul gives a prompt position prefill's split at every T, because which rows land in a panel is part of what it computes. But every boundary of either split is a multiple of four (per and the claims are rounded to four), which is this backend's panel, so the partition is the same under decode's two readers and claims; avx2's eight-row panel gets an identical split anyway (its gemv readers are the pool, no claims), and ref and neon are one order everywhere. So T = 1 can take decode's split whatever panel_order says. Predict warm a few ms closer to main's 58 / 126.5, cold untouched |
+| s2 measured | Same harness, B = s1, C = s1 with s2 (an env switch for the A/B, then made unconditional): Llama-3.2-1B warm **66.0 -> 63.0** (66-67 / 63-64); E2B warm **153.0 -> 133.0** (153-155 / 133-135), cold 588 / 586. Cold == warm still holds (coldwarm on Llama). Kept, as a core change (core/forward.c), with tests/detcheck.py as the thing that breaks if a later split stops putting the same rows in panels |
+| s3 | **Where the chain stops paying.** One prompt forward at position 256 with panel_order set, T = 1..8 (a scratch bench, pbench: pn_forward under `panel_order = 1`, medians of 15), PN_PROMPT_T = 0 (panel always) against 8 (chain always), P C C P. Predict the crossover at 3-4 for every type, as o6 found against the panel for verify chunks |
+| s3 measured | ms, panel / chain, the two passes averaged: **llama-3.2-1b (q4_k)** T=1 95.3 / 66.3, 2 100.1 / 71.8, 3 105.4 / 89.9, 4 107.6 / 111.2, 8 128.9 / 200.3; **minicpm5-1b (q6_k)** 58.9 / 45.2, 63.9 / 50.0, 69.3 / 62.9, 71.5 / 77.1, 92.9 / 137.5; **lfm2.5-1.2b (q4_0)** 84.6 / 69.0, 85.8 / 68.5, 88.7 / 77.7, 90.7 / 93.6, 106.1 / 164.8; **smollm2-360m (q8_0)** 56.4 / 50.3, 56.6 / 50.5, 58.3 / 50.7, 61.0 / 51.3, 69.6 / 63.3 (T=5 62.2 / 52.7, 6 67.2 / 58.4, 7 70.1 / 63.3). So PN_PROMPT_T = 3 for the nibble and six-bit types and, against the prediction, 8 for q8_0 (PN_PROMPT_T_Q8): its row pass is SDOTs on the bytes as stored, nothing to unpack, and it still wins at the bias table's limit. Kept |
+
+The tree as committed (s1 + s2 + s3) against main `eb50e12`, pi5c, gcc 12.2,
+0x0 at every stamp, 51-69 C.
+
+`pinfer serve`, three prompts each cold then warm, 8 tokens, fresh server per
+binary, alternating rounds, medians of 12, ms (pre-fallback main from the
+section above for reference):
+
+| file | warm: before fallback | main | this | cold: main | this | decode ms/token main / this |
+|---|---|---|---|---|---|---|
+| llama-3.2-1b | 58 | 91.0 (90-93) | **63.0** (62-63) | 291.0 | 288.5 | 51.9 / 52.0 |
+| gemma-4-e2b | 126.5 | 210.0 (209-212) | **131.0** (130-145) | 619.5 | **585.0** | 122.2 / 123.7 |
+
+So a warm request is about +5 ms over the pre-fallback main on both files
+(+9% / +4% of a decode step) instead of +33 / +84 ms, and E2B's cold request,
+whose generation-prompt tail is a short chunk, is back at or under the 592.5
+it had before the fallback.
+
+`pinfer bench --no-warm --draft 0`, A B B A x 3, caches dropped and the file
+read before each run, medians of six (min-max), tok/s:
+
+| file | decode main | this | prefill main | this |
+|---|---|---|---|---|
+| llama-3.2-1b (q4_k) | 14.9 (14.6-15.1) | 15.1 (15.0-15.2) | 129.1 (124.8-130.2) | 130.3 (129.1-131.2) |
+| minicpm5-1b (q6_k) | 21.9 (21.6-22.1) | 22.1 (21.5-22.1) | 177.1 (175.6-178.0) | 174.8 (173.2-177.5) |
+| lfm2.5-1.2b (q4_0) | 17.4 (17.3-17.6) | 17.5 (17.4-17.6) | 154.4 (150.3-155.1) | 153.8 (150.0-154.8) |
+| smollm2-360m (q8_0) | 30.6 (30.1-30.8) | 30.8 (30.2-30.9) | 387.5 (380.8-388.1) | 381.4 (375.5-383.9) |
+
+Decode level. Prefill level on two files and 1.3% / 1.6% lower on minicpm5
+and smollm2 with the ranges overlapping; bench's 512-token prompt is four
+128-column chunks, so no matmul in it reaches the new path, and the decode
+and panel code are unchanged: read as build-to-build placement until a
+second window says otherwise. kcheck 0 failures and prompt order 0,
+synthetic and on the four files above; `make check-det` passes; cold == warm
+on Llama-3.2-1B and Gemma 4 E2B (coldwarm, 48 tokens, top 5).
