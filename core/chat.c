@@ -146,7 +146,7 @@ void pn_chat_set_tools(pn_chat *c, const char *tools) {
 int pn_chat_tools(uint32_t chat_id) {
     switch (chat_id) {
     case PN_CHAT_QWEN35: case PN_CHAT_GRANITE: case PN_CHAT_GRANITE42: case PN_CHAT_MIMO:
-    case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK:
+    case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: case PN_CHAT_GEMMA4:
         return 1;
     default:
         return 0;
@@ -1306,6 +1306,17 @@ static void render_mimo(pn_chat *c, int gen) {
  *     second not opened.
  *   - the generation prompt is "<|turn>model\n" whatever thinking says; E2B
  *     writes no empty thought block with thinking off, so nothing follows.
+ *
+ * Tools are declarations in the system turn, <|tool>declaration:...<tool|>,
+ * in Gemma's own dialect (pn_gemma_decl). A call is <|tool_call>call:NAME{k:
+ * <|"|>v<|"|>,n:4}<tool_call|>, keys sorted and bare, and the model ends its
+ * turn there by writing <|tool_response>, one of its stop tokens. The results
+ * go back inside the same model turn, which stays open: each one
+ * <|tool_response>response:NAME{value:<|"|>...<|"|>}<tool_response|>, NAME the
+ * call's that has the result's tool_call_id, and the turn's text comes only
+ * after them. With results last there is no generation prompt at all - the
+ * model goes on in its open turn - or, with thinking on, a reopened
+ * "<|channel>thought\n" (see pn_chat_prompt_opens).
  */
 static size_t rtrim_ws(const char *s, size_t n) {
     while (n && isspace((unsigned char)s[n - 1])) n--;
@@ -1338,16 +1349,63 @@ static void app_gemma4_model(pn_chat *c, const char *m) {
     free(out);
 }
 
+/* A turn's calls, then the results that follow it in the conversation. Returns
+ * 1 for calls with no result yet, 2 for calls and their results, else 0. */
+static int app_gemma4_calls(pn_chat *c, int i) {
+    const msg *m = &c->msgs[i];
+    if (!m->n_calls) return 0;
+    pn_str s = {0};
+    for (int k = 0; k < m->n_calls; k++) {
+        pn_str_puts(&s, "<|tool_call>call:");
+        pn_str_puts(&s, m->calls[k].name);
+        pn_json_doc d;
+        int obj = parse_copy(&d, m->calls[k].args);
+        if (obj && pn_json_root(&d)->kind == PNJ_OBJ) pn_gemma_value(&s, &d, pn_json_root(&d), 0);
+        else pn_str_puts(&s, "{}");
+        if (obj) pn_json_free(&d);
+        pn_str_puts(&s, "<tool_call|>");
+    }
+    int got = 1;
+    for (int j = i + 1; j < c->n && !strcmp(c->msgs[j].role, "tool"); j++, got = 2) {
+        const msg *t = &c->msgs[j];
+        const char *name = t->tool_name && *t->tool_name ? t->tool_name : "unknown";
+        for (int k = 0; k < m->n_calls; k++)
+            if (m->calls[k].id && t->call_id && !strcmp(m->calls[k].id, t->call_id))
+                name = m->calls[k].name;
+        pn_str_puts(&s, "<|tool_response>response:");
+        pn_str_puts(&s, name);
+        pn_str_puts(&s, "{value:<|\"|>");
+        pn_str_puts(&s, t->content);
+        pn_str_puts(&s, "<|\"|>}<tool_response|>");
+    }
+    app_n(c, s.p, s.n);
+    pn_str_free(&s);
+    return got;
+}
+
 static void render_gemma4(pn_chat *c, int gen) {
     app(c, "<bos>");
     const char *sys = lead_system(c);
-    if (c->thinking || sys) {
+    if (c->thinking || c->tools || sys) {
         app(c, "<|turn>system\n");
         if (c->thinking) app(c, "<|think|>\n");
         if (sys) app_trimmed_ws(c, sys, strlen(sys));
+        pn_json_doc d;
+        if (c->tools && parse_copy(&d, c->tools)) {
+            pn_str s = {0};
+            for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next) {
+                pn_str_puts(&s, "<|tool>");
+                pn_gemma_decl(&s, &d, &d.nodes[i]);
+                pn_str_puts(&s, "<tool|>");
+            }
+            app_n(c, s.p, s.n);
+            pn_str_free(&s);
+            pn_json_free(&d);
+        }
         app(c, "<turn|>\n");
     }
     const char *prev = NULL;
+    int last = 0;                     /* app_gemma4_calls' answer for the last turn */
     for (int i = sys ? 1 : 0; i < c->n; i++) {
         const char *r = c->msgs[i].role, *m = c->msgs[i].content;
         if (!strcmp(r, "tool")) continue;
@@ -1355,15 +1413,34 @@ static void render_gemma4(pn_chat *c, int gen) {
         if (!(model && prev && !strcmp(prev, "assistant"))) {
             app(c, "<|turn>"); app(c, model ? "model" : r); app(c, "\n");
         }
+        last = app_gemma4_calls(c, i);
+        size_t at = c->buf_len;
         if (model) app_gemma4_model(c, m);
         else app_trimmed_ws(c, m, strlen(m));
+        int text = c->buf_len > at;
         const char *next = NULL;
         for (int j = i + 1; j < c->n && !next; j++)
             if (strcmp(c->msgs[j].role, "tool")) next = c->msgs[j].role;
-        if (!(model && next && !strcmp(next, "assistant"))) app(c, "<turn|>\n");
+        /* calls with no result end the turn as the model did, asking for
+         * one; a model turn that the next one continues stays open, and so
+         * does one that ends on results, with nothing after them */
+        if (last == 1) app(c, "<|tool_response>");
+        else if (model && next && !strcmp(next, "assistant") && (!c->msgs[i].n_calls || last == 2)) ;
+        else if (!(last == 2 && !text && !next)) app(c, "<turn|>\n");
         prev = r;
     }
-    if (gen) app(c, "<|turn>model\n");
+    if (gen) {
+        if (!last) app(c, "<|turn>model\n");
+        else if (last == 2 && c->thinking) app(c, "<|channel>thought\n");
+    }
+}
+
+int pn_chat_prompt_opens(const pn_chat *c, const pn_think_spec *sp) {
+    if (sp->prompt_opens || !sp->open || !c->buf) return sp->prompt_opens;
+    size_t no = strlen(sp->open), nt = sp->open_tail ? strlen(sp->open_tail) : 0;
+    return c->buf_len >= no + nt
+        && !memcmp(c->buf + c->buf_len - no - nt, sp->open, no)
+        && (!nt || !memcmp(c->buf + c->buf_len - nt, sp->open_tail, nt));
 }
 
 /* ------------------------------------------------------------ dispatch -- */

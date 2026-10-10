@@ -817,6 +817,10 @@ int         pn_chat_think_spec(uint32_t chat_id, int thinking,
 int         pn_chat_effort_in_prompt(uint32_t chat_id);
 /* Renders the whole transcript, with the generation prompt if asked. */
 const char *pn_chat_render(pn_chat *c, int add_generation_prompt);
+/* Whether the last render left a reasoning block open for the model, which
+ * `sp` alone may not say: Gemma 4 reopens its block itself in the generation
+ * prompt after a tool's results, with thinking on. */
+int         pn_chat_prompt_opens(const pn_chat *c, const pn_think_spec *sp);
 /* The tail of the last render starting at the latest user turn, so a chat
  * loop that keeps its KV cache only prefills the new text. */
 const char *pn_chat_render_tail(pn_chat *c);

@@ -38,4 +38,18 @@ void pn_tool_args_tagged(pn_str *s, pn_json_doc *d, pn_json_node *args, int nl, 
  * object. */
 void pn_tool_args_py(pn_str *s, pn_json_doc *d, pn_json_node *args);
 
+/* Python's repr() of a value, which is what Jinja's `|string` writes for a
+ * mapping or a list: single quotes unless the string holds one and no double
+ * quote, True, False and None, ", " and ": " between members. */
+void pn_pyrepr(pn_str *s, pn_json_doc *d, pn_json_node *n);
+
+/* Gemma 4's dialect (render_gemma4). A value as its format_argument writes it:
+ * a string between <|"|> tokens, verbatim; a mapping's keys sorted, bare or
+ * quoted the same way; no spaces anywhere. And a tool as
+ * format_function_declaration writes it: declaration:NAME{description:...,
+ * parameters:{properties:{...},required:[...],type:<|"|>OBJECT<|"|>}}, each
+ * property reduced to the keys that template keeps. */
+void pn_gemma_value(pn_str *s, pn_json_doc *d, pn_json_node *n, int escape_keys);
+void pn_gemma_decl(pn_str *s, pn_json_doc *d, pn_json_node *tool);
+
 #endif

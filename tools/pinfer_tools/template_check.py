@@ -183,6 +183,28 @@ TOOLS = [
             "required": ["level"]}}},
 ]
 
+# A schema the way Pydantic and zod write them, for the presentations that
+# walk it key by key (Gemma 4's dialect, K2-Horizon's Markdown): an
+# Optional[int], a nested object with its own required list, a list of
+# objects, an integer enum, a title, a description over two lines, a boolean
+# default and additionalProperties false.
+PLAN = {"type": "function", "function": {
+    "name": "plan_trip",
+    "description": "Plan a trip.\nReturns an itinerary.",
+    "parameters": {"type": "object", "title": "PlanTrip", "properties": {
+        "nights": {"anyOf": [{"type": "integer"}, {"type": "null"}], "default": None,
+                   "title": "Nights"},
+        "party": {"type": "object", "description": "Who goes.", "properties": {
+            "adults": {"type": "integer", "minimum": 1},
+            "kids": {"type": "integer", "enum": [0, 1, 2]}},
+            "required": ["adults"], "additionalProperties": False},
+        "stops": {"type": "array", "description": "Places, in order.", "items": {
+            "type": "object", "properties": {"city": {"type": "string"},
+                                             "days": {"type": "number"}},
+            "required": ["city"]}},
+        "pets": {"type": "boolean", "default": False}},
+        "required": ["party"], "additionalProperties": False}}}
+
 ODD_STRING = 'two\nlines, <angle> & "quotes" it\'s \\ \r caf\u00e9 \u2192'
 
 
@@ -455,6 +477,7 @@ def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False, effort=None):
             # for a dict - the shape the model writes, and the one a server
             # that parses arguments before templating hands the Jinja - so
             # the case runs only where a call is Hermes JSON.
+            todo.append(("tools with a nested schema", tool_cases()[0][1], effort, TOOLS + [PLAN]))
             if ref.reads("arguments is string") and ref.reads('", "arguments": '):
                 todo.append(("arguments sent as a string", [
                     {"role": "user", "content": "Weather?"},
@@ -463,13 +486,25 @@ def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False, effort=None):
                     {"role": "tool", "tool_call_id": "c1", "content": "rain"}], effort, TOOLS))
         else:
             print("tools      : not rendered for this family by this build - skipped")
+        skipped = 0
         for name, msgs, eff, tools in todo:
-            hf_text = ref.render(msgs, think, eff, tools)
+            try:
+                hf_text = ref.render(msgs, think, eff, tools)
+            except Exception as e:
+                # Llama 3.2's Jinja raises on two calls in one turn ("This
+                # model only supports single tool-calls at once!"); pinfer's
+                # server answers such a history with a 400
+                if tools is None:
+                    raise
+                print("  skip  %-34s the checkpoint's Jinja refuses it: %s" % (name, str(e)[:60]))
+                skipped += 1
+                continue
             pn_text = pinfer_render(pinfer, model, msgs, think, tmp, eff, tools)
             hf_ids = ref.encode(hf_text)
             pn_ids = pinfer_ids(pinfer, model, pn_text, tmp)
             bad += report(name, ref, hf_text, pn_text, hf_ids, pn_ids)
-    print("  %d case(s), %d mismatch(es)" % (len(todo), bad))
+    print("  %d case(s), %d mismatch(es)%s" % (len(todo) - skipped, bad,
+          ", %d the Jinja refuses" % skipped if skipped else ""))
     return 1 if bad else 0
 
 

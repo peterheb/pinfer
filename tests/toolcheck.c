@@ -31,6 +31,7 @@
 #include "pinfer.h"
 #include "json.h"
 #include "chat_tools.h"
+#include "tokdata.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -215,6 +216,44 @@ static char *dumps_of(const char *json) {
     return s.p;
 }
 
+/* json.dumps(x, sort_keys=True): the same value with every object's keys in
+ * order, for a family whose template sorts them */
+static void sort_into(pn_str *s, pn_json_doc *d, pn_json_node *n) {
+    if (n->kind == PNJ_ARR) {
+        pn_str_puts(s, "[");
+        for (int i = n->first, k = 0; i >= 0; i = d->nodes[i].next, k++) {
+            if (k) pn_str_puts(s, ", ");
+            sort_into(s, d, &d->nodes[i]);
+        }
+        pn_str_puts(s, "]");
+        return;
+    }
+    if (n->kind != PNJ_OBJ) { pn_dumps(s, d, n); return; }
+    int idx[64], m = 0;
+    for (int i = n->first; i >= 0 && m < 64; i = d->nodes[i].next) {
+        int j = m++;
+        while (j > 0 && strcmp(d->nodes[idx[j - 1]].key, d->nodes[i].key) > 0) { idx[j] = idx[j - 1]; j--; }
+        idx[j] = i;
+    }
+    pn_str_puts(s, "{");
+    for (int k = 0; k < m; k++) {
+        if (k) pn_str_puts(s, ", ");
+        pn_dumps_str(s, d->nodes[idx[k]].key);
+        pn_str_puts(s, ": ");
+        sort_into(s, d, &d->nodes[idx[k]]);
+    }
+    pn_str_puts(s, "}");
+}
+
+static char *sorted_of(const char *json) {
+    pn_json_doc d;
+    pn_json_parse(&d, strdup(json), 1);
+    pn_str s = {0};
+    sort_into(&s, &d, pn_json_root(&d));
+    pn_json_free(&d);
+    return s.p;
+}
+
 /* The assistant turn the template renders for `calls`, from its first byte
  * to the stop token: what the client's history says the model wrote. */
 static char *turn_of(pn_model *m, const char *const *name, char *const *args, int n) {
@@ -304,7 +343,14 @@ static void replay_one(pn_model *m, pn_tool_table *tt, pn_json_doc *d, float *lg
         int done;
         const char *name = pn_tool_mode_call(tm, c, &args, &len, &done);
         char *want = dumps_of(REPLAY[k0 + c].args);
-        if (!done || !name || strcmp(name, REPLAY[k0 + c].name) || strcmp(args, want)) {
+        /* Gemma 4's template sorts the keys, so its model writes them sorted */
+        int same = !strcmp(args, want);
+        if (!same && m->chat_id == PN_CHAT_GEMMA4) {
+            char *a = sorted_of(args), *b = sorted_of(want);
+            same = !strcmp(a, b);
+            free(a); free(b);
+        }
+        if (!done || !name || strcmp(name, REPLAY[k0 + c].name) || !same) {
             char msg[700];
             snprintf(msg, sizeof msg, "wrote %s(%.300s), not %s(%.300s)", name ? name : "?",
                      args, REPLAY[k0 + c].name, want);

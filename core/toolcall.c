@@ -170,6 +170,18 @@ static const tc_syntax LFM2 = {
     .list_sep = ", ", .list_end = "]", .after_close = "",
 };
 
+/* <|tool_call>call:f{k:<|"|>v<|"|>,n:4}<tool_call|>: keys bare, strings
+ * between <|"|> tokens, calls back to back; the model then ends its turn by
+ * asking for the results, <|tool_response> being one of its stop tokens
+ * (render_gemma4) */
+static const tc_syntax GEMMA4 = {
+    .open = "<|tool_call>", .close = "<tool_call|>", .toks = { "<|\"|>" },
+    .pre = "call:", .name_end = "{", .tagged = 1,
+    .key_pre = "", .key_end = ":", .key_bad = ":,{}[] \"", .arg_sep = ",",
+    .after_val = "", .fn_end = "}", .vd = VD_GEMMA,
+    .after_close = "", .sep = "",
+};
+
 static const tc_syntax *syntax_of(uint32_t chat_id) {
     switch (chat_id) {
     case PN_CHAT_QWEN35:    return &QWEN35;
@@ -177,6 +189,7 @@ static const tc_syntax *syntax_of(uint32_t chat_id) {
     case PN_CHAT_GRANITE42: return &GRANITE42;
     case PN_CHAT_MIMO:      return &MIMO;
     case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: return &LFM2;
+    case PN_CHAT_GEMMA4:    return &GEMMA4;
     default:              return NULL;
     }
 }
@@ -833,6 +846,8 @@ static int feed_js(pn_tool_mode *tm, tc_state *s, unsigned char b, int emit) {
     if (sc_feed(tm->sc, &s->w, b) != JM_OK) return JM_BAD;
     if (!str && !compact && (b == ',' || b == ':')) s->ws = 1;
     put(tm, emit, (const char *)&b, 1);
+    /* `arguments` is spaced as json.dumps would, whatever the model wrote */
+    if (!str && compact && (b == ',' || b == ':')) put(tm, emit, " ", 1);
     return JM_OK;
 }
 
