@@ -491,3 +491,400 @@ void pn_gemma_decl(pn_str *s, pn_json_doc *d, pn_json_node *tool) {
     }
     pn_str_puts(s, "}");
 }
+
+/* ------------------------------------------------------ K2-Horizon's -- */
+
+/* K2-Horizon's template presents tools as Markdown by default, and that is
+ * the presentation its 0.9B calls best from (docs/tool-calling.md,
+ * "K2-Horizon"). This is that renderer, macro for macro: render_tools_markdown
+ * and what it calls. A schema it cannot present - a key it does not know whose
+ * value holds an object, a $ref that is not local, a type that is an object
+ * (validate_tools' verdicts) - sends the whole tool list to the JSON
+ * presentation instead, as the template does. */
+
+static const char *const K2_RENDERED[] = {
+    "type", "description", "enum", "default", "properties", "required", "items", "oneOf",
+    "anyOf", "additionalProperties", "patternProperties", "returns",
+};
+
+static int in_list(const char *k, const char *const *l, int n) {
+    for (int i = 0; i < n; i++) if (!strcmp(k, l[i])) return 1;
+    return 0;
+}
+
+static int is_seq(const pn_json_node *v) { return v && v->kind == PNJ_ARR; }
+
+/* render_python_string: whitespace runs collapsed, \ and ' escaped */
+static void k2_pystr(pn_str *s, const char *v) {
+    pn_str_puts(s, "'");
+    int gap = 0, any = 0;
+    for (const unsigned char *p = (const unsigned char *)v; *p; p++) {
+        if (*p == ' ' || (*p >= '\t' && *p <= '\r') || (*p >= 0x1c && *p <= 0x1f)) { gap = any; continue; }
+        if (gap) pn_str_puts(s, " ");
+        gap = 0; any = 1;
+        if (*p == '\\') pn_str_puts(s, "\\\\");
+        else if (*p == '\'') pn_str_puts(s, "\\'");
+        else pn_str_put(s, (const char *)p, 1);
+    }
+    pn_str_puts(s, "'");
+}
+
+static void k2_repr(pn_str *s, pn_json_doc *d, pn_json_node *v) {
+    switch (v->kind) {
+    case PNJ_STR:  k2_pystr(s, v->v.str); break;
+    case PNJ_BOOL: pn_str_puts(s, v->v.bool_ ? "True" : "False"); break;
+    case PNJ_NULL: pn_str_puts(s, "None"); break;
+    case PNJ_NUM:  py_number(s, v); break;
+    case PNJ_OBJ: case PNJ_ARR: {
+        int obj = v->kind == PNJ_OBJ, k = 0;
+        pn_str_puts(s, obj ? "{" : "[");
+        for (int i = v->first; i >= 0; i = d->nodes[i].next, k++) {
+            if (k) pn_str_puts(s, ", ");
+            if (obj) { k2_pystr(s, d->nodes[i].key ? d->nodes[i].key : ""); pn_str_puts(s, ": "); }
+            k2_repr(s, d, &d->nodes[i]);
+        }
+        pn_str_puts(s, obj ? "}" : "]");
+        break;
+    }
+    }
+}
+
+/* render_markdown_value and render_markdown_literal */
+static void k2_value(pn_str *s, pn_json_doc *d, pn_json_node *v) {
+    if (v->kind == PNJ_STR) pn_str_puts(s, *v->v.str ? v->v.str : "\"\"");
+    else k2_repr(s, d, v);
+}
+static void k2_literal(pn_str *s, pn_json_doc *d, pn_json_node *v) {
+    if (v->kind == PNJ_STR && !*v->v.str) { pn_str_puts(s, "\"\""); return; }
+    pn_str_puts(s, "`");
+    if (v->kind == PNJ_STR) {
+        for (const char *p = v->v.str; *p; p++)
+            if (*p == '\n') pn_str_puts(s, "\\n"); else pn_str_put(s, p, 1);
+    } else k2_repr(s, d, v);
+    pn_str_puts(s, "`");
+}
+static void k2_allowed(pn_str *s, pn_json_doc *d, pn_json_node *en) {
+    if (!is_seq(en)) { k2_literal(s, d, en); return; }
+    for (int i = en->first, k = 0; i >= 0; i = d->nodes[i].next, k++) {
+        if (k) pn_str_puts(s, ", ");
+        k2_literal(s, d, &d->nodes[i]);
+    }
+}
+
+/* a string with every newline followed by `indent` */
+static void put_indented(pn_str *s, const char *t, const char *indent) {
+    for (; *t; t++) {
+        pn_str_put(s, t, 1);
+        if (*t == '\n') pn_str_puts(s, indent);
+    }
+}
+
+static void k2_type(pn_str *s, pn_json_doc *d, pn_json_node *spec);
+
+static void k2_type_name(pn_str *s, pn_json_doc *d, pn_json_node *name, pn_json_node *spec) {
+    if (name->kind == PNJ_STR && !strcmp(name->v.str, "array")) {
+        pn_json_node *it = jget(d, spec, "items");
+        pn_str_puts(s, "array of ");
+        if (it) k2_type(s, d, it); else pn_str_puts(s, "any");
+    } else if (truthy(name)) put_str_of(s, d, name, 0);
+    else pn_str_puts(s, "any");
+}
+
+/* render_markdown_type */
+static void k2_type(pn_str *s, pn_json_doc *d, pn_json_node *spec) {
+    if (spec->kind == PNJ_BOOL) { pn_str_puts(s, spec->v.bool_ ? "True" : "False"); return; }
+    if (spec->kind != PNJ_OBJ) { pn_str_puts(s, "any"); return; }
+    pn_json_node *t = jget(d, spec, "type"), *r = jget(d, spec, "$ref");
+    pn_json_node *one = jget(d, spec, "oneOf"), *any = jget(d, spec, "anyOf"), *it = jget(d, spec, "items");
+    if (is_seq(t)) {
+        if (!t->count) { pn_str_puts(s, "any"); return; }
+        for (int i = t->first, k = 0; i >= 0; i = d->nodes[i].next, k++) {
+            if (k) pn_str_puts(s, " or ");
+            k2_type_name(s, d, &d->nodes[i], spec);
+        }
+    } else if (truthy(t)) {
+        k2_type_name(s, d, t, spec);
+    } else if (r && r->kind == PNJ_STR) {
+        const char *slash = strrchr(r->v.str, '/');
+        pn_str_puts(s, slash ? slash + 1 : r->v.str);
+    } else if (truthy(one) || truthy(any)) {
+        pn_json_node *alt = truthy(one) ? one : any;
+        pn_str_puts(s, alt == one ? "oneOf[" : "anyOf[");
+        for (int i = is_seq(alt) ? alt->first : -1, k = 0; i >= 0; i = d->nodes[i].next, k++) {
+            if (k) pn_str_puts(s, " or ");
+            k2_type(s, d, &d->nodes[i]);
+        }
+        pn_str_puts(s, "]");
+    } else if (truthy(jget(d, spec, "properties"))) {
+        pn_str_puts(s, "object");
+    } else if (it) {
+        pn_str_puts(s, "array of ");
+        k2_type(s, d, it);
+    } else {
+        pn_str_puts(s, "any");
+    }
+}
+
+static void k2_details(pn_str *s, pn_json_doc *d, pn_json_node *spec, const char *indent, int values);
+
+static void more(char *out, size_t n, const char *indent, const char *add) {
+    snprintf(out, n, "%s%s", indent, add);
+}
+
+static void k2_param(pn_str *s, pn_json_doc *d, const char *name, pn_json_node *spec,
+                     pn_json_node *required, const char *indent) {
+    pn_str_puts(s, "\n"); pn_str_puts(s, indent); pn_str_puts(s, "- `"); pn_str_puts(s, name);
+    pn_str_puts(s, "` *(");
+    k2_type(s, d, spec);
+    for (int i = is_seq(required) ? required->first : -1; i >= 0; i = d->nodes[i].next)
+        if (d->nodes[i].kind == PNJ_STR && !strcmp(d->nodes[i].v.str, name)) { pn_str_puts(s, ", required"); break; }
+    pn_str_puts(s, ")*");
+    pn_json_node *desc = jget(d, spec, "description"), *en = jget(d, spec, "enum"), *df = jget(d, spec, "default");
+    char ind[256];
+    if (truthy(desc)) {
+        pn_str_puts(s, " - ");
+        more(ind, sizeof ind, indent, "  ");
+        pn_str t = {0};
+        put_str_of(&t, d, desc, 0);
+        if (t.p) put_indented(s, t.p, ind);
+        pn_str_free(&t);
+    }
+    if (truthy(en)) { pn_str_puts(s, "\n"); pn_str_puts(s, indent); pn_str_puts(s, "  - Allowed values: "); k2_allowed(s, d, en); }
+    if (df) { pn_str_puts(s, "\n"); pn_str_puts(s, indent); pn_str_puts(s, "  - Default: "); k2_literal(s, d, df); }
+    k2_details(s, d, spec, indent, 0);
+}
+
+/* render_markdown_schema_structure, `pre` the indent its lines start with
+ * ("" at the top of a parameter schema, indent + "  " below one) */
+static void k2_structure(pn_str *s, pn_json_doc *d, pn_json_node *spec, const char *indent,
+                         const char *pre, int props) {
+    char in2[256], in4[256];
+    more(in2, sizeof in2, indent, "  ");
+    more(in4, sizeof in4, indent, "    ");
+    pn_json_node *pp = jget(d, spec, "properties"), *it = jget(d, spec, "items");
+    if (props && truthy(pp) && pp->kind == PNJ_OBJ)
+        for (int i = pp->first; i >= 0; i = d->nodes[i].next)
+            k2_param(s, d, d->nodes[i].key, &d->nodes[i], jget(d, spec, "required"), in2);
+    if (it && it->kind == PNJ_OBJ) {
+        pn_str_puts(s, "\n"); pn_str_puts(s, pre); pn_str_puts(s, "- Items *(");
+        k2_type(s, d, it); pn_str_puts(s, ")*");
+        k2_details(s, d, it, *pre ? in2 : "", 1);
+    } else if (it) {
+        pn_str_puts(s, "\n"); pn_str_puts(s, pre); pn_str_puts(s, "- Items: "); k2_value(s, d, it);
+    }
+    static const char *const ALT[2] = { "oneOf", "anyOf" };
+    for (int a = 0; a < 2; a++) {
+        pn_json_node *v = jget(d, spec, ALT[a]);
+        if (!truthy(v)) continue;
+        pn_str_puts(s, "\n"); pn_str_puts(s, pre); pn_str_puts(s, "- "); pn_str_puts(s, ALT[a]); pn_str_puts(s, ":");
+        int k = 1;
+        for (int i = is_seq(v) ? v->first : -1; i >= 0; i = d->nodes[i].next, k++) {
+            char num[16];
+            snprintf(num, sizeof num, "%d", k);
+            pn_str_puts(s, "\n"); pn_str_puts(s, pre); pn_str_puts(s, "  - Variant "); pn_str_puts(s, num);
+            pn_str_puts(s, " *("); k2_type(s, d, &d->nodes[i]); pn_str_puts(s, ")*");
+            k2_details(s, d, &d->nodes[i], *pre ? in4 : "  ", 1);
+        }
+    }
+    pn_json_node *pat = jget(d, spec, "patternProperties");
+    if (pat && pat->kind == PNJ_OBJ) {
+        pn_str_puts(s, "\n"); pn_str_puts(s, pre); pn_str_puts(s, "- Pattern properties:");
+        for (int i = pat->first; i >= 0; i = d->nodes[i].next) {
+            pn_json_node *ps = &d->nodes[i];
+            pn_str_puts(s, "\n"); pn_str_puts(s, pre); pn_str_puts(s, "  - `"); pn_str_puts(s, ps->key); pn_str_puts(s, "`");
+            if (ps->kind == PNJ_OBJ) {
+                pn_str_puts(s, " *("); k2_type(s, d, ps); pn_str_puts(s, ")*");
+                k2_details(s, d, ps, *pre ? in4 : "  ", 1);
+            } else { pn_str_puts(s, ": "); k2_value(s, d, ps); }
+        }
+    } else if (pat) {
+        pn_str_puts(s, "\n"); pn_str_puts(s, pre); pn_str_puts(s, "- Pattern properties: "); k2_value(s, d, pat);
+    }
+    pn_json_node *ret = jget(d, spec, "returns");
+    if (ret && ret->kind == PNJ_OBJ) {
+        pn_str_puts(s, "\n"); pn_str_puts(s, pre); pn_str_puts(s, "- Returns *("); k2_type(s, d, ret); pn_str_puts(s, ")*");
+        k2_details(s, d, ret, *pre ? in2 : "", 1);
+    } else if (ret) {
+        pn_str_puts(s, "\n"); pn_str_puts(s, pre); pn_str_puts(s, "- Returns: "); k2_value(s, d, ret);
+    }
+}
+
+/* render_markdown_schema_annotations (pre = indent + "  ") and the
+ * metadata variant (pre = "") */
+static void k2_annotations(pn_str *s, pn_json_doc *d, pn_json_node *spec, const char *indent,
+                           const char *pre, int values) {
+    pn_json_node *desc = jget(d, spec, "description"), *en = jget(d, spec, "enum");
+    pn_json_node *df = jget(d, spec, "default"), *ap = jget(d, spec, "additionalProperties");
+    char in2[256], cont[256];
+    more(in2, sizeof in2, indent, "  ");
+    more(cont, sizeof cont, pre, *pre ? "  " : "    ");
+    if (values && desc) {
+        pn_str_puts(s, "\n"); pn_str_puts(s, pre); pn_str_puts(s, "- Description: ");
+        pn_str t = {0};
+        put_str_of(&t, d, desc, 0);
+        if (desc->kind == PNJ_STR && !*desc->v.str) pn_str_puts(s, "\"\"");
+        else if (t.p) put_indented(s, t.p, cont);
+        pn_str_free(&t);
+    }
+    if (values && en) { pn_str_puts(s, "\n"); pn_str_puts(s, pre); pn_str_puts(s, "- Allowed values: "); k2_allowed(s, d, en); }
+    if (values && df) { pn_str_puts(s, "\n"); pn_str_puts(s, pre); pn_str_puts(s, "- Default: "); k2_literal(s, d, df); }
+    if (ap && ap->kind == PNJ_OBJ) {
+        pn_str_puts(s, "\n"); pn_str_puts(s, pre); pn_str_puts(s, "- Additional properties *(");
+        k2_type(s, d, ap); pn_str_puts(s, ")*");
+        k2_details(s, d, ap, *pre ? in2 : "", 1);
+    } else if (ap) {
+        pn_str_puts(s, "\n"); pn_str_puts(s, pre); pn_str_puts(s, "- Additional properties: "); k2_value(s, d, ap);
+    }
+}
+
+static void k2_extras(pn_str *s, pn_json_doc *d, pn_json_node *spec, const char *pre) {
+    for (int i = spec->first; i >= 0; i = d->nodes[i].next) {
+        if (in_list(d->nodes[i].key, K2_RENDERED, 12)) continue;
+        pn_str_puts(s, "\n"); pn_str_puts(s, pre); pn_str_puts(s, "- ");
+        pn_str_puts(s, d->nodes[i].key); pn_str_puts(s, ": ");
+        k2_value(s, d, &d->nodes[i]);
+    }
+}
+
+/* render_markdown_schema_details */
+static void k2_details(pn_str *s, pn_json_doc *d, pn_json_node *spec, const char *indent, int values) {
+    char pre[256];
+    more(pre, sizeof pre, indent, "  ");
+    if (spec->kind == PNJ_OBJ) {
+        k2_annotations(s, d, spec, indent, pre, values);
+        k2_structure(s, d, spec, indent, pre, 1);
+        k2_extras(s, d, spec, pre);
+    } else if (spec->kind != PNJ_BOOL) {
+        pn_str_puts(s, "\n"); pn_str_puts(s, pre); pn_str_puts(s, "- Value: "); k2_literal(s, d, spec);
+    }
+}
+
+/* validate_tools' verdict: whether a tool uses what the Markdown cannot show */
+static int k2_has_mapping(pn_json_doc *d, pn_json_node *v) {
+    if (v->kind == PNJ_OBJ) return 1;
+    if (v->kind != PNJ_ARR) return 0;
+    for (int i = v->first; i >= 0; i = d->nodes[i].next) if (k2_has_mapping(d, &d->nodes[i])) return 1;
+    return 0;
+}
+
+static int k2_schema_bad(pn_json_doc *d, pn_json_node *spec) {
+    if (!spec || spec->kind != PNJ_OBJ) return 0;
+    static const char *const PLAIN[] = { "description", "default", "title", "examples", "properties",
+                                         "patternProperties", "additionalProperties", "returns" };
+    for (int i = spec->first; i >= 0; i = d->nodes[i].next) {
+        pn_json_node *v = &d->nodes[i];
+        const char *k = v->key;
+        if (!strcmp(k, "$ref")) {
+            if (v->kind != PNJ_STR || (strncmp(v->v.str, "#/$defs/", 8) && strncmp(v->v.str, "#/definitions/", 14))) return 1;
+        } else if (!strcmp(k, "$defs") || !strcmp(k, "definitions")) {
+            if (v->kind != PNJ_OBJ) return 1;
+            for (int j = v->first; j >= 0; j = d->nodes[j].next) if (k2_schema_bad(d, &d->nodes[j])) return 1;
+        } else if (!strcmp(k, "type")) {
+            if (v->kind == PNJ_OBJ) return 1;
+        } else if (!strcmp(k, "enum") || !strcmp(k, "oneOf") || !strcmp(k, "anyOf")) {
+            if (v->kind != PNJ_ARR) return 1;
+        } else if (!strcmp(k, "items")) {
+        } else if (!strcmp(k, "required")) {
+            if (truthy(v) && !truthy(jget(d, spec, "properties"))) return 1;
+        } else if (in_list(k, PLAIN, 8)) {
+        } else if (v->kind == PNJ_OBJ) {
+            for (int j = v->first; j >= 0; j = d->nodes[j].next) if (k2_has_mapping(d, &d->nodes[j])) return 1;
+        } else if (v->kind == PNJ_ARR && k2_has_mapping(d, v)) return 1;
+    }
+    pn_json_node *pp = jget(d, spec, "properties");
+    if (truthy(pp) && pp->kind == PNJ_OBJ)
+        for (int i = pp->first; i >= 0; i = d->nodes[i].next) if (k2_schema_bad(d, &d->nodes[i])) return 1;
+    if (k2_schema_bad(d, jget(d, spec, "items"))) return 1;
+    static const char *const ALT[2] = { "oneOf", "anyOf" };
+    for (int a = 0; a < 2; a++) {
+        pn_json_node *v = jget(d, spec, ALT[a]);
+        if (truthy(v) && v->kind == PNJ_ARR)
+            for (int i = v->first; i >= 0; i = d->nodes[i].next) if (k2_schema_bad(d, &d->nodes[i])) return 1;
+    }
+    pn_json_node *ap = jget(d, spec, "additionalProperties"), *pat = jget(d, spec, "patternProperties");
+    if (ap && ap->kind == PNJ_OBJ && k2_schema_bad(d, ap)) return 1;
+    if (pat && pat->kind == PNJ_OBJ)
+        for (int i = pat->first; i >= 0; i = d->nodes[i].next) if (k2_schema_bad(d, &d->nodes[i])) return 1;
+    pn_json_node *ret = jget(d, spec, "returns");
+    return ret && ret->kind == PNJ_OBJ && k2_schema_bad(d, ret);
+}
+
+static int k2_tool_bad(pn_json_doc *d, pn_json_node *tool) {
+    pn_json_node *fn = jget(d, tool, "function");
+    if (!fn) fn = tool;
+    pn_json_node *pa = jget(d, fn, "parameters");
+    if (k2_schema_bad(d, pa)) return 1;
+    static const char *const ROOT[] = { "type", "description", "enum", "default", "properties", "required",
+        "optional", "title", "items", "oneOf", "anyOf", "additionalProperties", "patternProperties",
+        "returns", "examples", "$defs", "definitions", "$ref" };
+    if (!pa || pa->kind != PNJ_OBJ) return 1;
+    for (int i = pa->first; i >= 0; i = d->nodes[i].next)
+        if (!in_list(d->nodes[i].key, ROOT, 18) && (d->nodes[i].kind == PNJ_OBJ || d->nodes[i].kind == PNJ_ARR)) return 1;
+    pn_json_node *ret = jget(d, fn, "returns"), *resp = jget(d, fn, "response");
+    if (ret && ret->kind == PNJ_OBJ && k2_schema_bad(d, ret)) return 1;
+    if (!ret && resp && resp->kind == PNJ_OBJ && k2_schema_bad(d, resp)) return 1;
+    static const char *const FN[] = { "name", "description", "parameters", "returns", "response", "type", "function" };
+    for (int i = fn->first; i >= 0; i = d->nodes[i].next)
+        if (!in_list(d->nodes[i].key, FN, 7) && (d->nodes[i].kind == PNJ_OBJ || d->nodes[i].kind == PNJ_ARR)) return 1;
+    return 0;
+}
+
+/* Any `$ref` a Markdown rendering would have to inline, which this port does
+ * not do: the server refuses such tools for K2 rather than render them
+ * otherwise than the template. */
+static int k2_has_ref(pn_json_doc *d, pn_json_node *v) {
+    if (v->kind == PNJ_OBJ && pn_json_get(d, v, "$ref")) return 1;
+    if (v->kind != PNJ_OBJ && v->kind != PNJ_ARR) return 0;
+    for (int i = v->first; i >= 0; i = d->nodes[i].next) if (k2_has_ref(d, &d->nodes[i])) return 1;
+    return 0;
+}
+
+int pn_k2_tools(pn_str *s, pn_json_doc *d, pn_json_node *tools) {
+    int bad = 0;
+    for (int i = tools->first; i >= 0; i = d->nodes[i].next) bad |= k2_tool_bad(d, &d->nodes[i]);
+    pn_str_puts(s, "<ifm|tools>");
+    if (bad) {
+        /* the JSON presentation, the template's fallback */
+        for (int i = tools->first; i >= 0; i = d->nodes[i].next) { pn_str_puts(s, "\n"); pn_dumps(s, d, &d->nodes[i]); }
+        pn_str_puts(s, "\n</ifm|tools>");
+        return 0;
+    }
+    int refs = 0;
+    for (int i = tools->first; i >= 0; i = d->nodes[i].next) {
+        pn_json_node *fn = jget(d, &d->nodes[i], "function");
+        if (!fn) fn = &d->nodes[i];
+        refs |= k2_has_ref(d, fn);
+        pn_json_node *pa = jget(d, fn, "parameters"), *desc = jget(d, fn, "description");
+        pn_str_puts(s, "\n## ");
+        put_str_of(s, d, jget(d, fn, "name"), 0);
+        if (truthy(desc)) { pn_str_puts(s, "\n"); put_str_of(s, d, desc, 0); }
+        pn_str_puts(s, "\n\n**Parameters**");
+        pn_json_node *pp = jget(d, pa, "properties");
+        if (truthy(pa) && truthy(pp) && pp->kind == PNJ_OBJ) {
+            for (int j = pp->first; j >= 0; j = d->nodes[j].next)
+                k2_param(s, d, d->nodes[j].key, &d->nodes[j], jget(d, pa, "required"), "");
+        } else if (pa && pa->kind == PNJ_OBJ && (truthy(jget(d, pa, "oneOf")) || truthy(jget(d, pa, "anyOf"))
+                                                  || jget(d, pa, "items"))) {
+            /* render_markdown_parameter_schema */
+            k2_annotations(s, d, pa, "", "", 1);
+            k2_structure(s, d, pa, "", "", 0);
+            k2_extras(s, d, pa, "");
+        } else {
+            pn_str_puts(s, "\n- None");
+        }
+        pn_json_node *ret = jget(d, fn, "returns");
+        if (!ret) ret = jget(d, fn, "response");
+        if (ret && ret->kind == PNJ_OBJ) {
+            pn_str_puts(s, "\n\n**Returns**\n- Return *(");
+            k2_type(s, d, ret);
+            pn_str_puts(s, ")*");
+            k2_details(s, d, ret, "", 1);
+        } else if (ret) {
+            pn_str_puts(s, "\n\n**Returns**\n- ");
+            k2_value(s, d, ret);
+        }
+        if (d->nodes[i].next >= 0) pn_str_puts(s, "\n");
+    }
+    pn_str_puts(s, "\n</ifm|tools>");
+    return refs;
+}

@@ -776,6 +776,11 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         if (!sv->tt) snprintf(tool_why, sizeof tool_why, "this file's tool-call tokens are not single added tokens");
         else tm = pn_tool_mode_new(sv->tt, &d, tools, choice, only, parallel, tool_why, sizeof tool_why);
         if (!tm) { pn_json_free(&d); send_error(fd, "400 Bad Request", NULL, tool_why); return; }
+        pn_str ts = {0};
+        pn_dumps(&ts, &d, tools);
+        const char *no = pn_chat_tools_refused(m->chat_id, ts.p);
+        pn_str_free(&ts);
+        if (no) { pn_tool_mode_free(tm); pn_json_free(&d); send_error(fd, "400 Bad Request", NULL, no); return; }
         if (pn_tool_mode_ignored(tm))
             fprintf(stderr, "pinfer: tools: \"%s\" is not enforced, that part of the "
                             "arguments is held to its type only\n", pn_tool_mode_ignored(tm));

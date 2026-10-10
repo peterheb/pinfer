@@ -148,7 +148,7 @@ int pn_chat_tools(uint32_t chat_id) {
     case PN_CHAT_QWEN35: case PN_CHAT_GRANITE: case PN_CHAT_GRANITE42: case PN_CHAT_MIMO:
     case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: case PN_CHAT_GEMMA4:
     case PN_CHAT_CHATML_THINK: case PN_CHAT_CHATML_THINK_ALL: case PN_CHAT_SPARK:
-    case PN_CHAT_SMOLLM3:
+    case PN_CHAT_SMOLLM3: case PN_CHAT_K2: case PN_CHAT_K2_NOBOS:
         return 1;
     default:
         return 0;
@@ -1358,6 +1358,56 @@ static void app_k2_assistant(pn_chat *c, const char *m) {
     app(c, m);
 }
 
+/* Tools. K2's template takes two keywords, tool_presentation_format
+ * (markdown, xml, json) and tool_call_format (xml, json, xml_typed), and its
+ * defaults - Markdown and xml - are what is rendered here, chosen by
+ * measurement (docs/tool-calling.md, "K2-Horizon"): with json calls the
+ * models wrote 0 of 10 selections right. The tools are Markdown inside
+ * <ifm|tools> (pn_k2_tools); a call is <ifm|tool_call>NAME then a
+ * <ifm|arg_key>K</ifm|arg_key> and <ifm|arg_value>V</ifm|arg_value> line per
+ * argument, a string raw and anything else tojson'd, all of a turn's calls
+ * in one <ifm|tool_calls> block after its text - on the 0.9B a newline
+ * between the two when there is text. A result is a turn of role "tool". */
+#define K2_TOOLS_HEAD \
+    K2_START "system\n# Tools\nYou may call one or more tools to assist with the user " \
+    "query.\n\nAvailable tools are:\n\n"
+#define K2_TOOLS_TAIL \
+    "\n\nWhen calling tools, you MUST follow the tool-call format below:\n\nWrap all " \
+    "tool calls in a single <ifm|tool_calls></ifm|tool_calls> block. For each call, write " \
+    "the function name at the start of <ifm|tool_call>, followed by paired <ifm|arg_key> " \
+    "and <ifm|arg_value> tags for each argument:\n\n<ifm|tool_calls>\n<ifm|tool_call>" \
+    "$FUNCTION_NAME\n<ifm|arg_key>$PARAMETER_NAME</ifm|arg_key>\n<ifm|arg_value>" \
+    "$PARAMETER_VALUE</ifm|arg_value>\n...\n</ifm|tool_call>\n</ifm|tool_calls>\n\n" \
+    "String and scalar parameters should be written as plain text. Array and object " \
+    "parameters should be written as JSON literals."
+
+static void app_calls_k2(pn_chat *c, const msg *m) {
+    pn_str s = {0};
+    pn_str_puts(&s, "<ifm|tool_calls>");
+    for (int k = 0; k < m->n_calls; k++) {
+        pn_str_puts(&s, "\n<ifm|tool_call>");
+        pn_str_puts(&s, m->calls[k].name);
+        pn_str_puts(&s, "\n");
+        pn_json_doc d;
+        if (parse_copy(&d, m->calls[k].args)) {
+            pn_json_node *a = pn_json_root(&d);
+            for (int i = a->kind == PNJ_OBJ ? a->first : -1; i >= 0; i = d.nodes[i].next) {
+                pn_str_puts(&s, "<ifm|arg_key>");
+                pn_str_puts(&s, d.nodes[i].key ? d.nodes[i].key : "");
+                pn_str_puts(&s, "</ifm|arg_key>\n<ifm|arg_value>");
+                if (d.nodes[i].kind == PNJ_STR) pn_str_puts(&s, d.nodes[i].v.str);
+                else pn_dumps(&s, &d, &d.nodes[i]);
+                pn_str_puts(&s, "</ifm|arg_value>\n");
+            }
+            pn_json_free(&d);
+        }
+        pn_str_puts(&s, "</ifm|tool_call>");
+    }
+    pn_str_puts(&s, "\n</ifm|tool_calls>");
+    app_n(c, s.p, s.n);
+    pn_str_free(&s);
+}
+
 /* one "<|ifm|im_start|>{role}\n{content}<|ifm|im_end|>" turn, no separator */
 static void app_k2_turn(pn_chat *c, const char *role, const char *content) {
     app(c, K2_START); app(c, role); app(c, "\n");
@@ -1373,12 +1423,26 @@ static void render_k2(pn_chat *c, int gen, int bos) {
     /* the lead system turn is lifted out of the message list; the Jinja emits
      * it whenever the first message is a system one, empty content included */
     int has_sys = c->n > 0 && !strcmp(c->msgs[0].role, "system");
-    if (has_sys) app_k2_turn(c, "system", c->msgs[0].content);
+    pn_json_doc d;
+    if (c->tools && parse_copy(&d, c->tools)) {
+        pn_str t = {0};
+        pn_str_puts(&t, K2_TOOLS_HEAD);
+        pn_k2_tools(&t, &d, pn_json_root(&d));
+        pn_str_puts(&t, K2_TOOLS_TAIL);
+        if (has_sys && *c->msgs[0].content) { pn_str_puts(&t, "\n\n"); pn_str_puts(&t, c->msgs[0].content); }
+        pn_str_puts(&t, K2_END);
+        app_n(c, t.p, t.n);
+        pn_str_free(&t);
+        pn_json_free(&d);
+    } else if (has_sys) {
+        app_k2_turn(c, "system", c->msgs[0].content);
+    }
     for (int i = 0; i < c->n; i++) {
         if (i == 0 && has_sys) continue;
         const char *r = c->msgs[i].role, *m = c->msgs[i].content;
         if (!strcmp(r, "assistant")) {
             app(c, K2_START); app(c, "assistant\n");
+            size_t at = c->buf_len;
             if (normalise) {
                 app_k2_assistant(c, m);
             } else {
@@ -1386,8 +1450,16 @@ static void render_k2(pn_chat *c, int gen, int bos) {
                 if (!strstr(m, K2_THINK_CLOSE)) app(c, K2_THINK_CLOSE);
                 app(c, m);
             }
+            if (c->msgs[i].n_calls) {
+                /* the 0.9B's newline between the turn's text and its calls */
+                const char *close = strstr(c->buf + at, "</ifm|think");
+                const char *text = close ? strchr(close, '>') + 1 : c->buf + at;
+                while (*text == '\n') text++;
+                if (normalise && *text) app(c, "\n");
+                app_calls_k2(c, &c->msgs[i]);
+            }
             app(c, K2_END);
-        } else if (!strcmp(r, "user") || !strcmp(r, "system")) {
+        } else if (!strcmp(r, "user") || !strcmp(r, "system") || !strcmp(r, "tool")) {
             app_k2_turn(c, r, m);
         }
     }
@@ -1619,6 +1691,19 @@ static void render_gemma4(pn_chat *c, int gen) {
         if (!last) app(c, "<|turn>model\n");
         else if (last == 2 && c->thinking) app(c, "<|channel>thought\n");
     }
+}
+
+
+const char *pn_chat_tools_refused(uint32_t chat_id, const char *tools) {
+    if (chat_id != PN_CHAT_K2 && chat_id != PN_CHAT_K2_NOBOS) return NULL;
+    pn_json_doc d;
+    if (!tools || !parse_copy(&d, tools)) return NULL;
+    pn_str s = {0};
+    int refs = pn_k2_tools(&s, &d, pn_json_root(&d));
+    pn_str_free(&s);
+    pn_json_free(&d);
+    return refs ? "a tool schema with $ref is not rendered for this model's template; "
+                  "inline the definitions" : NULL;
 }
 
 int pn_chat_prompt_opens(const pn_chat *c, const pn_think_spec *sp) {

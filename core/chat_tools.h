@@ -52,4 +52,12 @@ void pn_pyrepr(pn_str *s, pn_json_doc *d, pn_json_node *n);
 void pn_gemma_value(pn_str *s, pn_json_doc *d, pn_json_node *n, int escape_keys);
 void pn_gemma_decl(pn_str *s, pn_json_doc *d, pn_json_node *tool);
 
+/* K2-Horizon's tool presentation, its template's default: each tool as
+ * Markdown - "## name", its description, "**Parameters**" and a bullet per
+ * parameter, nested ones indented - inside <ifm|tools>, or, where a tool uses
+ * what the Markdown cannot show, the whole list as JSON, as the template
+ * falls back. Returns 1 when the Markdown would need a $ref inlined, which
+ * this does not do (the server refuses such tools). */
+int pn_k2_tools(pn_str *s, pn_json_doc *d, pn_json_node *tools);
+
 #endif

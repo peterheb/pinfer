@@ -800,6 +800,8 @@ struct pn_json_doc;
 struct pn_json_node;
 void        pn_chat_add_tool_fields(pn_chat *c, struct pn_json_doc *d, struct pn_json_node *m);
 int         pn_chat_tools(uint32_t chat_id);
+/* Why these tools cannot be rendered for this template, or NULL. */
+const char *pn_chat_tools_refused(uint32_t chat_id, const char *tools_json);
 void        pn_chat_set_thinking(pn_chat *c, int on);
 int         pn_chat_thinking(const pn_chat *c);
 /* OpenAI's reasoning_effort. Only Granite 4.2 reads it, and only "low" says

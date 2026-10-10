@@ -93,7 +93,7 @@ enum { VD_JSON, VD_PY, VD_GEMMA };
 /* One family's call, as its Jinja writes it. Every string is literal
  * scaffolding the model writes. `open` and `close` are added tokens and
  * must be those tokens; so must `toks`, which the strings below write as the
- * bytes \001 to \004 - the scaffolding a frame spells with added tokens of its
+ * bytes \001 to \007 - the scaffolding a frame spells with added tokens of its
  * own, matched by id where they stand and never by the text they spell. */
 typedef struct {
     const char *lead;            /* before the first opener, when the call is
@@ -101,7 +101,7 @@ typedef struct {
     uint8_t     lead_opt;        /* ...which may be left out (K2-Horizon) */
     const char *open, *close;    /* NULL: no tokens around a call (Llama 3.2,
                                   * whose call is an answer starting with its pre) */
-    const char *toks[4];
+    const char *toks[7];
     const char *pre;             /* after the opener, before the name */
     const char *name_end;        /* after the name */
     int         tagged;          /* tagged arguments, or one JSON object */
@@ -208,6 +208,23 @@ static const tc_syntax SPARK = {
     .after_close = "", .sep = "",
 };
 
+/* <ifm|tool_calls>\n<ifm|tool_call>N\n<ifm|arg_key>K</ifm|arg_key>\n
+ * <ifm|arg_value>V</ifm|arg_value>\n</ifm|tool_call>\n</ifm|tool_calls>, every
+ * tag an added token and all of a turn's calls in the one block; a string
+ * value raw, anything else JSON. A forced call may follow the reasoning
+ * block's newline or not, which the 0.9B writes and the 3.7B does not
+ * (render_k2) */
+static const tc_syntax K2 = {
+    .lead = "\n", .lead_opt = 1,
+    .open = "<ifm|tool_calls>", .close = "</ifm|tool_calls>",
+    .toks = { "<ifm|tool_call>", "</ifm|tool_call>", "<ifm|arg_key>", "</ifm|arg_key>",
+              "<ifm|arg_value>", "</ifm|arg_value>" },
+    .pre = "\n\001", .name_end = "\n", .tagged = 1,
+    .key_pre = "\003", .key_end = "\004\n\005", .val_end = "\006",
+    .after_val = "\n", .fn_end = "\002", .vd = VD_JSON,
+    .list_sep = "\n\001", .list_end = "\n", .after_close = "",
+};
+
 static const tc_syntax *syntax_of(uint32_t chat_id) {
     switch (chat_id) {
     case PN_CHAT_QWEN35:    return &QWEN35;
@@ -218,6 +235,7 @@ static const tc_syntax *syntax_of(uint32_t chat_id) {
     case PN_CHAT_GEMMA4:    return &GEMMA4;
     case PN_CHAT_CHATML_THINK: case PN_CHAT_CHATML_THINK_ALL: return &MINICPM;
     case PN_CHAT_SPARK:     return &SPARK;
+    case PN_CHAT_K2: case PN_CHAT_K2_NOBOS: return &K2;
     default:              return NULL;
     }
 }
@@ -225,7 +243,7 @@ static const tc_syntax *syntax_of(uint32_t chat_id) {
 /* A byte of a literal against what was written: an added token of the
  * frame's arrives as 256 + its number, which no byte can match. */
 #define TOK_BYTE 256
-static inline int is_tok(unsigned char c) { return c >= 1 && c <= 4; }
+static inline int is_tok(unsigned char c) { return c >= 1 && c <= 7; }
 static inline int lit_is(unsigned char c, int b) {
     return is_tok(c) ? b == TOK_BYTE + c : b == c;
 }
@@ -242,7 +260,7 @@ struct pn_tool_table {
     const tc_syntax *syn;
     uint32_t  vocab, words;
     int32_t   open_id, close_id;
-    int32_t   tok_id[4];
+    int32_t   tok_id[7];
     int32_t   eos[PN_MAX_EOS];
     uint32_t  n_eos;
     int       follow[2];         /* the bytes a literal tagged value ends at */
@@ -270,8 +288,8 @@ pn_tool_table *pn_tool_table_new(pn_model *m) {
     int32_t open = syn->open ? one_added(m->tok, syn->open) : -1;
     int32_t close = syn->close ? one_added(m->tok, syn->close) : -1;
     if ((syn->open && open < 0) || (syn->close && close < 0)) return NULL;
-    int32_t tid[4] = { -1, -1, -1, -1 };
-    for (int i = 0; i < 4 && syn->toks[i]; i++)
+    int32_t tid[7] = { -1, -1, -1, -1, -1, -1, -1 };
+    for (int i = 0; i < 7 && syn->toks[i]; i++)
         if ((tid[i] = one_added(m->tok, syn->toks[i])) < 0) return NULL;
     double t0 = pn_time_ms();
     pn_tool_table *t = pn_alloc(sizeof *t);
@@ -297,7 +315,7 @@ pn_tool_table *pn_tool_table_new(pn_model *m) {
     t->scaf = pn_alloc((size_t)t->words * sizeof(uint64_t));
     if (open >= 0) bit_set(t->scaf, (uint32_t)open);
     if (close >= 0) bit_set(t->scaf, (uint32_t)close);
-    for (int i = 0; i < 4; i++) if (tid[i] >= 0) bit_set(t->scaf, (uint32_t)tid[i]);
+    for (int i = 0; i < 7; i++) if (tid[i] >= 0) bit_set(t->scaf, (uint32_t)tid[i]);
     unsigned char end0 = syn->tagged && syn->val_end ? (unsigned char)syn->val_end[0] : 0;
     size_t cap = (size_t)t->vocab * 8, n = 0;
     t->bytes = malloc(cap);
@@ -1089,7 +1107,7 @@ static int tc_token(pn_tool_mode *tm, tc_state *s, int32_t tok, int emit) {
             if (resolve(tm, s, emit) != JM_OK) return JM_BAD;
             return close_block(tm, s, emit);
         }
-        for (int k = 0; k < 4; k++) {
+        for (int k = 0; k < 7; k++) {
             if (tok != t->tok_id[k]) continue;
             tc_copy(&p, s);
             if (tc_byte(tm, &p, TOK_BYTE + k + 1, 0) == JM_OK)

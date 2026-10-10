@@ -205,6 +205,13 @@ PLAN = {"type": "function", "function": {
         "pets": {"type": "boolean", "default": False}},
         "required": ["party"], "additionalProperties": False}}}
 
+# A key no presentation knows whose value holds an object: K2-Horizon's
+# Markdown cannot show it and the whole list falls back to JSON.
+ODD_TOOL = {"type": "function", "function": {
+    "name": "tag_file", "description": "Tag a file.",
+    "parameters": {"type": "object", "properties": {"path": {"type": "string"}},
+                   "required": ["path"], "x-meta": {"owner": {"team": "docs"}}}}}
+
 ODD_STRING = 'two\nlines, <angle> & "quotes" it\'s \\ \r caf\u00e9 \u2192'
 
 
@@ -478,6 +485,7 @@ def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False, effort=None):
             # that parses arguments before templating hands the Jinja - so
             # the case runs only where a call is Hermes JSON.
             todo.append(("tools with a nested schema", tool_cases()[0][1], effort, TOOLS + [PLAN]))
+            todo.append(("tools with an unknown key", tool_cases()[0][1], effort, TOOLS + [ODD_TOOL]))
             if ref.reads("arguments is string") and ref.reads('", "arguments": '):
                 todo.append(("arguments sent as a string", [
                     {"role": "user", "content": "Weather?"},

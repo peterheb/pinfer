@@ -42,7 +42,7 @@ TIME = {"type": "function", "function": {
 
 # Templates whose replay of the model's turn is not what it wrote, so that the
 # agent's next request cannot keep its call (see check)
-RESPELL = ("lfm2", "lfm2+think", "chatml+think", "smollm3")
+RESPELL = ("lfm2", "lfm2+think", "chatml+think", "smollm3", "k2", "k2-nobos")
 
 # Templates that do not replay a past call at all (SmolLM3)
 DROPS_CALLS = ("smollm3",)
@@ -192,7 +192,9 @@ def check(pinfer, model):
             else:
                 print("ok   %s: no tools here, and a request with them is a 400 naming the family" % model)
             return
-        base = {"temperature": 0, "max_tokens": 128}
+        # a family that always reasons gets the room to finish before it calls
+        always = models["data"][0]["pinfer"]["reasoning"] == "always"
+        base = {"temperature": 0, "max_tokens": 512 if always else 128}
         same_both_ways(url, model + " required", dict(base, messages=q("What's the weather in Paris?"),
                        tools=[WEATHER], tool_choice="required"), True)
         same_both_ways(url, model + " auto", dict(base, messages=q("What's the weather in Berlin?"),
@@ -245,7 +247,7 @@ def check(pinfer, model):
             # A family whose Jinja replays the turn otherwise than the model
             # wrote it cannot keep the call: LFM2.5-350M and 1.2B quote a
             # string argument with " and their Jinja with '; a family that
-            # always reasons (LFM2.5-2.6B) loses the reasoning, which a client
+            # always reasons (LFM2.5-2.6B, K2-Horizon) loses the reasoning, which a client
             # does not send back; MiniCPM5-1B's replay of a past turn leaves
             # out the empty think block its generation prompt ends in; SmolLM3's
             # drops the call. Then the tool block is what is kept, as for a
