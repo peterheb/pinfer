@@ -27,10 +27,18 @@
 
 /* A call an assistant turn made: the tool's name and its arguments as the
  * JSON text the client sent back, which Granite replays verbatim and Qwen3.5
- * parses to replay member by member. */
-typedef struct { char *name, *args; } call;
+ * parses to replay member by member, and the id the client routes its result
+ * by. */
+typedef struct { char *name, *args, *id; } call;
 
-typedef struct { char *role, *content; call *calls; int n_calls; } msg;
+/* A tool result also says which call it answers - by the call's id, or by
+ * the tool's name - which Gemma 4 writes back beside it. */
+typedef struct {
+    char *role, *content;
+    call *calls;
+    int   n_calls;
+    char *call_id, *tool_name;
+} msg;
 
 struct pn_chat {
     uint32_t id;
@@ -58,8 +66,10 @@ void pn_chat_free(pn_chat *c) {
 void pn_chat_reset(pn_chat *c) {
     for (int i = 0; i < c->n; i++) {
         msg *m = &c->msgs[i];
-        for (int k = 0; k < m->n_calls; k++) { free(m->calls[k].name); free(m->calls[k].args); }
-        free(m->calls); free(m->role); free(m->content);
+        for (int k = 0; k < m->n_calls; k++) {
+            free(m->calls[k].name); free(m->calls[k].args); free(m->calls[k].id);
+        }
+        free(m->calls); free(m->role); free(m->content); free(m->call_id); free(m->tool_name);
     }
     c->n = 0;
 }
@@ -75,13 +85,41 @@ void pn_chat_add(pn_chat *c, const char *role, const char *content) {
     m->content = strdup(content);
 }
 
-void pn_chat_add_call(pn_chat *c, const char *name, const char *arguments) {
+void pn_chat_add_call(pn_chat *c, const char *name, const char *arguments, const char *id) {
     if (!c->n) return;
     msg *m = &c->msgs[c->n - 1];
     m->calls = realloc(m->calls, (size_t)(m->n_calls + 1) * sizeof *m->calls);
     m->calls[m->n_calls].name = strdup(name);
     m->calls[m->n_calls].args = strdup(arguments && *arguments ? arguments : "{}");
+    m->calls[m->n_calls].id = id ? strdup(id) : NULL;
     m->n_calls++;
+}
+
+void pn_chat_set_result_of(pn_chat *c, const char *call_id, const char *name) {
+    if (!c->n) return;
+    msg *m = &c->msgs[c->n - 1];
+    free(m->call_id); free(m->tool_name);
+    m->call_id = call_id ? strdup(call_id) : NULL;
+    m->tool_name = name ? strdup(name) : NULL;
+}
+
+void pn_chat_add_tool_fields(pn_chat *c, pn_json_doc *d, pn_json_node *m) {
+    /* a call's arguments as OpenAI sends them, a JSON string, or as
+     * transformers takes them (and some clients send them), an object */
+    pn_json_node *tc = pn_json_get(d, m, "tool_calls");
+    for (int k = tc && tc->kind == PNJ_ARR ? tc->first : -1; k >= 0; k = d->nodes[k].next) {
+        pn_json_node *f = pn_json_get(d, &d->nodes[k], "function");
+        pn_json_node *a = pn_json_get(d, f, "arguments");
+        pn_str args = {0};
+        if (a && a->kind == PNJ_STR) pn_str_puts(&args, a->v.str);
+        else if (a) pn_dumps(&args, d, a);
+        pn_chat_add_call(c, pn_json_str(d, f, "name", ""), args.p ? args.p : "{}",
+                         pn_json_str(d, &d->nodes[k], "id", NULL));
+        pn_str_free(&args);
+    }
+    if (pn_json_get(d, m, "tool_call_id") || pn_json_get(d, m, "name"))
+        pn_chat_set_result_of(c, pn_json_str(d, m, "tool_call_id", NULL),
+                              pn_json_str(d, m, "name", NULL));
 }
 
 /* Parse a copy of JSON text the chat keeps, for a template that iterates over
@@ -106,8 +144,13 @@ void pn_chat_set_tools(pn_chat *c, const char *tools) {
  * no tools were given, and the server turns the request away rather than
  * send a model a prompt without the tools it was asked to use. */
 int pn_chat_tools(uint32_t chat_id) {
-    return chat_id == PN_CHAT_QWEN35 || chat_id == PN_CHAT_GRANITE ||
-           chat_id == PN_CHAT_GRANITE42 || chat_id == PN_CHAT_MIMO;
+    switch (chat_id) {
+    case PN_CHAT_QWEN35: case PN_CHAT_GRANITE: case PN_CHAT_GRANITE42: case PN_CHAT_MIMO:
+    case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 void pn_chat_set_thinking(pn_chat *c, int on) { c->thinking = on; }
@@ -147,20 +190,23 @@ static void app_turn(pn_chat *c, const char *role, const char *content) {
     app_turn_n(c, role, content, strlen(content));
 }
 
-/* Each of the request's tools as tojson writes it, `sep` in front of each. */
-static void app_tools_json(pn_chat *c, const char *sep) {
+/* Each of the request's tools as tojson writes it, `sep` in front of each but
+ * the first, which gets `sep0`. */
+static void app_tools_json2(pn_chat *c, const char *sep0, const char *sep) {
     pn_json_doc d;
     if (!c->tools || !parse_copy(&d, c->tools)) return;
     pn_json_node *t = pn_json_root(&d);
     pn_str s = {0};
     for (int i = t->first; i >= 0; i = d.nodes[i].next) {
-        pn_str_puts(&s, sep);
+        pn_str_puts(&s, i == t->first ? sep0 : sep);
         pn_dumps(&s, &d, &d.nodes[i]);
     }
     if (s.n) app_n(c, s.p, s.n);
     pn_str_free(&s);
     pn_json_free(&d);
 }
+
+static void app_tools_json(pn_chat *c, const char *sep) { app_tools_json2(c, sep, sep); }
 
 /* Whether message i is the last one, or the next one is not a tool result:
  * where a run of results, merged into one turn, ends. */
@@ -308,8 +354,15 @@ static void render_chatml(pn_chat *c, int gen) {
  * emitted only when there is one, and it is lifted out of the message list
  * rather than rendered in place; and only the newest assistant turn keeps the
  * reasoning it was generated with - an older one is replayed as its answer
- * alone. Tool calls are part of the same template and are deliberately left
- * out here.
+ * alone.
+ *
+ * Tools go at the end of the system turn as "List of tools: [...]", each
+ * tojson'd, a newline after the conversation's own system text when it has
+ * any. A call is a Python list after the turn's text,
+ * <|tool_call_start|>[f(k='v', n=4), g()]<|tool_call_end|> (each argument as
+ * pn_tool_args_py spells it), and a result is a turn of role "tool".
+ * LFM2.5-230M's Jinja is an older revision that neither escapes a string
+ * argument nor writes a list as JSON; this is the 350M's, 1.2B's and 2.6B's.
  *
  * LFM2.5-2.6B is the same template with two lines changed, and both change
  * the ids. It "always thinks before it answers" (its model card): the
@@ -335,10 +388,41 @@ static const char *after_think(const char *m, size_t *len) {
     return b;
 }
 
+/* An assistant turn's calls, in one Python list. */
+static void app_calls_lfm2(pn_chat *c, const msg *m) {
+    if (!m->n_calls) return;
+    app(c, "<|tool_call_start|>[");
+    for (int k = 0; k < m->n_calls; k++) {
+        if (k) app(c, ", ");
+        app(c, m->calls[k].name);
+        app(c, "(");
+        pn_json_doc d;
+        if (parse_copy(&d, m->calls[k].args)) {
+            if (pn_json_root(&d)->kind == PNJ_OBJ) {
+                pn_str s = {0};
+                pn_tool_args_py(&s, &d, pn_json_root(&d));
+                if (s.n) app_n(c, s.p, s.n);
+                pn_str_free(&s);
+            }
+            pn_json_free(&d);
+        }
+        app(c, ")");
+    }
+    app(c, "]<|tool_call_end|>");
+}
+
 static void render_lfm2_x(pn_chat *c, int gen, int always_think) {
     app(c, "<|startoftext|>");
     const char *sys = lead_system(c);
-    if (sys && *sys) app_turn(c, "system", sys);
+    if (c->tools) {
+        app(c, IM_START "system\n");
+        if (sys && *sys) { app(c, sys); app(c, "\n"); }
+        app(c, "List of tools: [");
+        app_tools_json2(c, "", ", ");
+        app(c, "]" IM_END "\n");
+    } else if (sys && *sys) {
+        app_turn(c, "system", sys);
+    }
     /* which assistant turns keep their reasoning: the newest one (LFM2.5
      * instruct), or those after the last user turn (LFM2.5-2.6B) */
     int keep_from = -1, last_a = -1;
@@ -350,7 +434,14 @@ static void render_lfm2_x(pn_chat *c, int gen, int always_think) {
         if (i == 0 && sys) continue;
         const char *r = c->msgs[i].role, *m = c->msgs[i].content;
         int keep = always_think ? i > keep_from : i == last_a;
-        if (!strcmp(r, "assistant") && !keep) {
+        if (!strcmp(r, "assistant") && c->msgs[i].n_calls) {
+            size_t n = strlen(m);
+            const char *body = keep ? m : after_think(m, &n);
+            app(c, IM_START "assistant\n");
+            app_n(c, body, n);
+            app_calls_lfm2(c, &c->msgs[i]);
+            app(c, IM_END "\n");
+        } else if (!strcmp(r, "assistant") && !keep) {
             size_t n;
             const char *body = after_think(m, &n);
             app_turn_n(c, r, body, n);

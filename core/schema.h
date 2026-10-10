@@ -89,5 +89,7 @@ int        sc_in_string(const sc_schema *sc, const sc_state *st);
 /* Inside a string the schema leaves free, where a token with no quote,
  * backslash or control byte cannot change anything the walker tracks. */
 int        sc_free_string(const sc_state *st);
+/* The next byte opens a key, which a bare-key dialect does not quote. */
+int        sc_key_next(const sc_state *st);
 
 #endif

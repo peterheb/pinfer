@@ -841,19 +841,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
                 }
                 pn_chat_add(ch, role, body.p ? body.p : "");
                 sb_free(&body);
-                /* an assistant turn's calls, `arguments` as the JSON text the
-                 * client sends back (or an object, which some clients send) */
-                pn_json_node *calls = pn_json_get(&d, &d.nodes[i], "tool_calls");
-                for (int k = calls && calls->kind == PNJ_ARR ? calls->first : -1; k >= 0;
-                     k = d.nodes[k].next) {
-                    pn_json_node *fn = pn_json_get(&d, &d.nodes[k], "function");
-                    pn_json_node *a = pn_json_get(&d, fn, "arguments");
-                    pn_str args = {0};
-                    if (a && a->kind == PNJ_STR) pn_str_puts(&args, a->v.str);
-                    else if (a) pn_dumps(&args, &d, a);
-                    pn_chat_add_call(ch, pn_json_str(&d, fn, "name", ""), args.p ? args.p : "{}");
-                    pn_str_free(&args);
-                }
+                pn_chat_add_tool_fields(ch, &d, &d.nodes[i]);
             }
         else
             pn_chat_add(ch, "user", pn_json_str(&d, root, "prompt", ""));

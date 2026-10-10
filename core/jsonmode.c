@@ -836,6 +836,18 @@ int sc_in_string(const sc_schema *sc, const sc_state *st) {
     }
 }
 
+/* The next byte opens a key: an object has just opened, or a ',' inside one
+ * was written. Gemma 4 writes a nested object's keys bare, and its caller
+ * supplies the quote this byte would have been. */
+int sc_key_next(const sc_state *st) {
+    if (st->sp < 0) return 0;
+    const sc_frame *f = &st->f[st->sp];
+    if (f->kind == SF_OBJ) return f->phase == OB_FIRST || f->phase == OB_KEY;
+    if (f->kind == SF_LEAF)
+        return f->g.phase == JP_KEY || (f->g.phase == JP_FIRST && jm_ctx(&f->g) == JC_OBJ);
+    return 0;
+}
+
 int sc_free_string(const sc_state *st) {
     const sc_frame *top = st->sp >= 0 ? &st->f[st->sp] : NULL;
     return top && top->kind == SF_LEAF && (top->g.phase == JP_STR || top->g.phase == JP_KSTR);

@@ -604,20 +604,21 @@ static int8_t kind_of(pn_gen *g, int32_t tok, int data) {
     return (int8_t)classify(g->th, tok);
 }
 /* Tool calls (core/toolcall.c). Outside a call the model writes freely, and
- * the family's opener - one added token in every family here - is what
- * starts one. Under `auto` drawing it outside a reasoning block arms the
- * constraint; under `required` or a named tool the constraint is armed from
- * the start and the opener is the only token it allows; under `none` the
- * tools are still in the prompt, so the cached prefix is the same, and the
- * opener is never drawn. Once armed it stays armed: after the last call
- * the only way out is end of turn, which is what stops a model from
- * inventing the tool's result after its call. */
+ * the family's opener - one added token in every family but Llama 3.2, whose
+ * call is an answer that opens with its first bytes - is what starts one.
+ * Under `auto` drawing it outside a reasoning block arms the constraint;
+ * under `required` or a named tool the constraint is armed from the start
+ * and the opener is the only token it allows; under `none` the tools are
+ * still in the prompt, so the cached prefix is the same, and the opener is
+ * never drawn (Llama 3.2's text is then simply not read as a call). Once
+ * armed it stays armed: after the last call the only way out is end of
+ * turn, which is what stops a model from inventing the tool's result after
+ * its call. */
 static int tools_none(const pn_gen *g) {
     return g->tm && pn_tool_mode_choice(g->tm) == PN_TOOLS_NONE;
 }
 static int arms_tools(const pn_gen *g, int32_t s) {
-    return g->tm && !pn_tool_mode_armed(g->tm) && pn_tool_mode_choice(g->tm) == PN_TOOLS_AUTO
-        && s == pn_tool_mode_opener(g->tm) && !(g->th && g->th->in_block);
+    return g->tm && !(g->th && g->th->in_block) && pn_tool_mode_arms(g->tm, s, g->n_tokens == 0);
 }
 /* Draw a token, under the mask when it applies. `*data` says the token is
  * the answer's JSON or a tool call's: the mask was on and the token was not
@@ -629,7 +630,7 @@ static int32_t draw(pn_gen *g, float *logits, int *data) {
     if (masked && g->jm) pn_json_mode_mask(g->jm, logits);
     else if (masked) pn_tool_mode_mask(g->tm, logits);
     if (gate >= 0) logits[gate] = gate_logit;
-    if (tools_none(g)) logits[pn_tool_mode_opener(g->tm)] = -INFINITY;
+    if (tools_none(g) && pn_tool_mode_opener(g->tm) >= 0) logits[pn_tool_mode_opener(g->tm)] = -INFINITY;
     int32_t s = pn_sample(g->samp, logits);
     *data = !masked || s == gate ? DATA_NONE : g->jm ? DATA_JSON : DATA_CALL;
     if (arms_tools(g, s)) {

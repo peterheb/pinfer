@@ -183,7 +183,7 @@ TOOLS = [
             "required": ["level"]}}},
 ]
 
-ODD_STRING = 'two\nlines, <angle> & "quotes" \\ caf\u00e9 \u2192'
+ODD_STRING = 'two\nlines, <angle> & "quotes" it\'s \\ \r caf\u00e9 \u2192'
 
 
 def call(name, args, cid):

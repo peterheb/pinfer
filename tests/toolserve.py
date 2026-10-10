@@ -40,6 +40,10 @@ TIME = {"type": "function", "function": {
     "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
                    "required": ["city"], "additionalProperties": False}}}
 
+# Templates whose replay of the model's turn is not what it wrote, so that the
+# agent's next request cannot keep its call (see check)
+RESPELL = ("lfm2", "lfm2+think")
+
 bad = 0
 answered = 0    # requests the current server has answered with a 200
 
@@ -214,6 +218,7 @@ def check(pinfer, model):
         post(url, dict(base, max_tokens=4, messages=q("Is it cold in Oslo?"), tools=[WEATHER, TIME]))
         post(url, dict(base, max_tokens=4, messages=q("Is it warm in Rome?"), tools=[WEATHER, TIME]))
         k, n = kept_by_last(errpath)
+        new_q = k
         if k < n - 30:
             fail(model + " cache", "the second request kept %d of %d tokens" % (k, n))
         else:
@@ -229,10 +234,18 @@ def check(pinfer, model):
             post(url, dict(base, max_tokens=4, messages=nxt, tools=[WEATHER, TIME]))
             k, _ = kept_by_last(errpath)
             p1 = r1["usage"]["prompt_tokens"]
-            if k < p1:
+            # A family whose Jinja replays the turn otherwise than the model
+            # wrote it cannot keep the call: LFM2.5-350M and 1.2B quote a
+            # string argument with " and their Jinja with '; a family that
+            # always reasons (LFM2.5-2.6B) loses the reasoning, which a client
+            # does not send back. Then the tool block is what is kept, as for
+            # a new question.
+            chat = models["data"][0]["pinfer"]["chat"]
+            want = new_q if chat in RESPELL else p1
+            if k < want:
                 fail(model + " agent cache", "kept %d, the first request's prompt was %d" % (k, p1))
             else:
-                print("ok   %s: the agent's next request kept %d tokens, past the first prompt's %d"
+                print("ok   %s: the agent's next request kept %d tokens (the first prompt was %d)"
                       % (model, k, p1))
     finally:
         srv.terminate()

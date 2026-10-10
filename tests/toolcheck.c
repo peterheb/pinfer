@@ -186,8 +186,12 @@ static const char *TOOLS =
     "\"required\":[\"level\"],\"additionalProperties\":false}}}]";
 
 /* Calls a client sends back, arguments as compact JSON. The last string
- * holds the markers of both families; a stop token is the one thing that
- * cannot be in a value, so <|im_end|> is not among them. */
+ * holds the families' markers, an apostrophe and a quote; a stop token is
+ * the one thing that cannot be in any value, so <|im_end|> is not among
+ * them, and nor are the two value terminators that are added tokens and so
+ * cannot be data in their own family - Spark's </arg_value> and Gemma 4's
+ * <|"|> (MiniCPM5's </param> can, inside the CDATA its template wraps it
+ * in). */
 static const struct { const char *name, *args; } REPLAY[] = {
     { "get_weather", "{\"city\":\"Paris\"}" },
     { "get_weather", "{\"unit\":\"fahrenheit\",\"city\":\"New York\"}" },
@@ -195,8 +199,9 @@ static const struct { const char *name, *args; } REPLAY[] = {
     { "set_volume", "{\"level\":0.5,\"steps\":-3,\"quiet\":false,\"curve\":null,"
                     "\"tags\":[\"night\",\"caf\\u00e9\"],\"opts\":{\"fade\":true,\"ms\":250,"
                     "\"gain\":1.0,\"sub\":{\"k\":[]}}}" },
-    { "write_file", "{\"path\":\"a.md\",\"content\":\"two\\nlines, \\\"quoted\\\" \\\\ caf\\u00e9 "
-                    "<b> & </tool_call> </think> <tool_call> end\"}" },
+    { "write_file", "{\"path\":\"a.md\",\"content\":\"two\\nlines, \\\"quoted\\\" it's \\\\ caf\\u00e9 "
+                    "<b> & </tool_call> </think> <tool_call> <|tool_call_end|> <tool_call|> "
+                    "</param> </function> </ifm|tool_call> end\"}" },
 };
 
 /* Arguments as the constraint should write them: json.dumps of the parsed
@@ -212,23 +217,38 @@ static char *dumps_of(const char *json) {
 
 /* The assistant turn the template renders for `calls`, from its first byte
  * to the stop token: what the client's history says the model wrote. */
-static char *rendered_turn(pn_model *m, int k0, int nk) {
+static char *turn_of(pn_model *m, const char *const *name, char *const *args, int n) {
     pn_chat *ch = pn_chat_new(m->chat_id);
     pn_chat_set_tools(ch, TOOLS);
     pn_chat_add(ch, "user", "Do it.");
     char *head = strdup(pn_chat_render(ch, 1));
-    pn_chat_add(ch, "assistant", "");
-    /* sent back as the server returned them, which is json.dumps's spelling */
-    for (int k = k0; k < k0 + nk; k++) {
-        char *a = dumps_of(REPLAY[k].args);
-        pn_chat_add_call(ch, REPLAY[k].name, a);
-        free(a);
-    }
+    /* a family whose generation prompt opens a reasoning block (LFM2.5-2.6B,
+     * K2-Horizon) replays a turn with an empty one, and the call - which the
+     * constraint sees once the block is closed - starts after it */
+    pn_think_spec sp;
+    int opens = pn_chat_think_spec(m->chat_id, 0, NULL, &sp) && sp.prompt_opens;
+    char think[96] = "";
+    if (opens) snprintf(think, sizeof think, "%s%s", sp.open ? sp.open : "<think>", sp.close);
+    pn_chat_add(ch, "assistant", think);
+    for (int k = 0; k < n; k++) pn_chat_add_call(ch, name[k], args[k], NULL);
     const char *full = pn_chat_render(ch, 0);
     char *turn = NULL;
-    if (!strncmp(full, head, strlen(head))) turn = strdup(full + strlen(head));
+    if (!strncmp(full, head, strlen(head))) {
+        const char *t = full + strlen(head), *c = opens ? strstr(t, sp.close) : NULL;
+        turn = strdup(c ? c + strlen(sp.close) : t);
+    }
     free(head);
     pn_chat_free(ch);
+    return turn;
+}
+
+static char *rendered_turn(pn_model *m, int k0, int nk) {
+    const char *name[8];
+    char *args[8];
+    /* sent back as the server returned them, which is json.dumps's spelling */
+    for (int k = 0; k < nk; k++) { name[k] = REPLAY[k0 + k].name; args[k] = dumps_of(REPLAY[k0 + k].args); }
+    char *turn = turn_of(m, name, args, nk);
+    for (int k = 0; k < nk; k++) free(args[k]);
     return turn;
 }
 
@@ -310,23 +330,31 @@ static float *masked_after(pn_model *m, pn_tool_mode *tm, const char *prefix, fl
 
 static void rule_checks(pn_model *m, pn_tool_table *tt, pn_json_doc *d, float *lg, const char *path) {
     /* inside write_file's content: get there through the family's own spelling */
-    pn_chat *ch = pn_chat_new(m->chat_id);
-    pn_chat_add(ch, "user", "x");
-    char *head = strdup(pn_chat_render(ch, 1));
-    pn_chat_add(ch, "assistant", "");
-    pn_chat_add_call(ch, "write_file", "{\"path\": \"a\", \"content\": \"zzz\"}");
-    const char *full = pn_chat_render(ch, 0);
-    char *turn = strdup(full + strlen(head));
-    char *z = strstr(turn, "zzz");
-    if (!z) { fail(path, "no zzz in the rendered call"); free(turn); free(head); pn_chat_free(ch); return; }
+    const char *name = "write_file";
+    char args[] = "{\"path\": \"a\", \"content\": \"zzz\"}";
+    char *argv1[1] = { args };
+    char *turn = turn_of(m, &name, argv1, 1);
+    char *z = turn ? strstr(turn, "zzz") : NULL;
+    if (!z) { fail(path, "no zzz in the rendered call"); free(turn); return; }
     z[2] = 0;
     pn_tool_mode *tm = mode(tt, d, PN_TOOLS_REQUIRED, "write_file", 1);
     masked_after(m, tm, turn, lg);
     int bad = 0;
     for (uint32_t i = 0; i < m->n_eos; i++)
         if (lg[m->eos[i]] != -INFINITY) { fail(path, "a stop token is allowed inside a value"); bad++; }
-    int32_t close[4];
-    if (pn_tok_encode(m->tok, "</tool_call>", -1, close, 4) == 1 && lg[close[0]] == -INFINITY) { fail(path, "</tool_call> is refused as text inside a value"); bad++; }
+    /* a family's own closer, wherever it is one added token, is text here */
+    static const char *const CLOSERS[] = { "</tool_call>", "<|tool_call_end|>", "<tool_call|>",
+                                           "</function>", "</ifm|tool_calls>" };
+    for (size_t k = 0; k < sizeof CLOSERS / sizeof CLOSERS[0]; k++) {
+        int32_t close[4];
+        if (pn_tok_encode(m->tok, CLOSERS[k], -1, close, 4) == 1 && pn_tok_is_added(m->tok, close[0])
+            && lg[close[0]] == -INFINITY) {
+            char msg[96];
+            snprintf(msg, sizeof msg, "%s is refused as text inside a value", CLOSERS[k]);
+            fail(path, msg);
+            bad++;
+        }
+    }
     pn_tool_mode_free(tm);
     /* right after the opener, no added token is anything but scaffolding */
     tm = mode(tt, d, PN_TOOLS_REQUIRED, NULL, 1);
@@ -339,8 +367,7 @@ static void rule_checks(pn_model *m, pn_tool_table *tt, pn_json_doc *d, float *l
     if (added) { fail(path, "an added token is allowed as scaffolding after the opener"); bad++; }
     pn_tool_mode_free(tm);
     if (!bad) printf("ok   %s: stop tokens refused in a value, added tokens text only inside one\n", path);
-    free(turn); free(head);
-    pn_chat_free(ch);
+    free(turn);
 }
 
 /* A whole generation under one tool_choice; the calls are left in `tm`. */
@@ -356,6 +383,10 @@ static int generate(pn_model *m, pn_ctx *c, pn_tool_mode *tm, const char *prompt
     pn_ctx_reset(c);
     pn_sampler *s = pn_sampler_new(&sc, m->vocab);
     pn_gen *g = pn_gen_new(c, s, MAX_TOK, 0);
+    /* thinking off, as the server's default; a family that always reasons
+     * reasons first, and the call is constrained once its block closes */
+    pn_think_spec th;
+    if (pn_chat_think_spec(m->chat_id, 0, NULL, &th)) pn_gen_set_think(g, &th, 0);
     pn_gen_set_tools(g, tm);
     pn_gen_prompt(g, toks, n);
     *n_calltok = *opener_seen = 0;

@@ -32,4 +32,10 @@ void pn_pystr(pn_str *s, pn_json_doc *d, pn_json_node *n);
  * newline, `nl` 0). `args` must be an object. */
 void pn_tool_args_tagged(pn_str *s, pn_json_doc *d, pn_json_node *args, int nl, int py);
 
+/* One call's arguments as LFM2.5's Python call writes them, "k=V" joined by
+ * ", ": a string in single quotes with \\, \', \n and \r escaped, a mapping
+ * or a list as tojson, anything else as Python's str(). `args` must be an
+ * object. */
+void pn_tool_args_py(pn_str *s, pn_json_doc *d, pn_json_node *args);
+
 #endif
