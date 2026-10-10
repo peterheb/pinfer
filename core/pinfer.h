@@ -307,8 +307,8 @@ typedef struct pn_ctx {
     struct pn_head *head;          /* the sketch, built on first use */
 
     /* A prompt's int8 matmuls in the backend's prefill-panel order at every
-     * chunk length, T = 1 included (pn_k_gemm_i8_panel), with prefill's row
-     * split. Where a backend's decode kernels add a row up in another order
+     * chunk length, T = 1 included (pn_k_gemm_i8_panel), on a row split that
+     * puts the same rows in panels whatever the T (pn_matmul). Where a backend's decode kernels add a row up in another order
      * than its panel (backend/kernels.h), this is what makes a prompt
      * position the same bits cold, inside a prefill chunk, and warm,
      * re-forwarded alone after a prefix reuse. The generation loop sets it

@@ -649,10 +649,21 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
     mm_job j = { c, out, x, w, T, use_i8, 0, c->panel_order };
     /* Only the int8 decode path is pure streaming, and the memory system
      * saturates before every core is busy. Prefill reuses each row across the
-     * chunk and is compute bound, so it still gets everything. A prompt
-     * position (panel_order) takes prefill's split at every T: which rows
-     * land in a panel and which are left over is part of what it computes. */
-    const int dec = T == 1 && use_i8 && !c->panel_order;
+     * chunk and is compute bound, so it still gets everything.
+     *
+     * A prompt position (panel_order) computes what the panel computes, and
+     * which rows land in a panel and which are left over is part of that, so
+     * the split must not change it. It does not: every boundary below is a
+     * multiple of four (per and the claims are rounded to four), the rows of
+     * a neon-dp panel; avx2's eight-row panels get the same split at T = 1 as
+     * at any T (its gemv readers are the whole pool, with no claims); ref and
+     * neon are one order on every path. So a warm request's one re-forwarded
+     * token takes decode's readers too: on pi5c, warm, Llama-3.2-1B 66 -> 63
+     * ms and Gemma 4 E2B 153 -> 133 ms against prefill's four
+     * (backend/neon-dp/CLIMB.md, "the prompt's short chunks", s2). If a
+     * change here breaks that, tests/detcheck.py's cold/warm request is
+     * what says so. */
+    const int dec = T == 1 && use_i8;
     int nact = dec ? pn_k_gemv_threads(pn_pool_size(), c->m->main_type) : pn_pool_size();
     /* mm_worker's split, and the cursors it starts from */
     uint32_t per = (w->rows + (uint32_t)nact - 1) / (uint32_t)nact;

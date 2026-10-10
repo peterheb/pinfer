@@ -20,6 +20,11 @@
  *           T=2 69.9 -> 61.8, T=4 79.2 -> 68.0, T=5 87.6 -> 76.1. The
  *           K-quants have no such kernel: two or three columns of them run
  *           the decode dot per column (PN_KDOT_T) and more take the panel.
+ *   a prompt's short chunk - a warm request's one re-forwarded token - has to
+ *           be the panel's float order (pn_k_gemm_i8_panel), which the two
+ *           kernels above are not, without the panel's repack. It runs the
+ *           row chain: four rows at a time, the decode kernel's integer work
+ *           and then one chain of fused multiply-adds a row, a row to a lane.
  *
  * Those shapes are why the thread counts differ: two readers saturate this
  * memory system and four lose 8%, so decode takes half the pool
@@ -427,6 +432,27 @@ double pn_k_spin_ms(void) { return 1.0; }
  * bit for bit, which the panel's is not. */
 #define PN_KDOT_T 3
 
+/* A prompt's chunk up to this wide runs the row chain instead of the panel
+ * (pn_k_gemm_i8_panel; "the row chain" below says why it has the panel's
+ * order): the rows come out of DRAM once and nothing is repacked, against
+ * the chain's own ALU, T times. One prompt forward at position 256 in the
+ * panel's order, pi5c, ms, panel / chain (CLIMB.md, "the prompt's short
+ * chunks", s3):
+ *
+ *   T                         1             3             4             8
+ *   llama-3.2-1b (q4_k)   95.3 / 66.3  105.4 / 89.9  107.6 / 111.2  128.9 / 200.3
+ *   minicpm5-1b (q6_k)    58.9 / 45.2   69.3 / 62.9   71.5 / 77.1    92.9 / 137.5
+ *   lfm2.5-1.2b (q4_0)    84.6 / 69.0   88.7 / 77.7   90.7 / 93.6   106.1 / 164.8
+ *   smollm2-360m (q8_0)   56.4 / 50.3   58.3 / 50.7   61.0 / 51.3    69.6 / 63.3
+ *
+ * so three columns where the chain unpacks nibbles or sixes, and q8_0, whose
+ * row pass is the SDOTs and nothing else, all the way to the bias table's
+ * eight (PN_BIAS_T). */
+#ifndef PN_PROMPT_T
+#define PN_PROMPT_T 3
+#endif
+#define PN_PROMPT_T_Q8 8
+
 /* A packed q4_1 byte holds weights 2k and 2k+1 in its two nibbles, so masking
  * and shifting one 16-byte load already yields the even weights in one
  * register and the odd ones in another. Both the fused decode kernel and the
@@ -767,6 +793,229 @@ static float dot_q40_i8(const void *row, uint32_t cols,
     return acc;
 }
 
+/* ------------------------------------------------------ the row chain --- */
+/*
+ * The panel adds a row up as one chain of fused multiply-adds, blocks
+ * ascending (a lane is a row, and its block loop is the chain); the decode
+ * kernels above keep four blocks in the four lanes and fold them at the end of
+ * the row, which is a different float. A prompt has to be the panel's order
+ * at every T (pn_k_gemm_i8_panel), and its short chunks - a warm request's one
+ * re-forwarded token, the tail of a cold one - are too narrow for the panel's
+ * repack to pay. So the kernels below are the panel's order at a decode
+ * kernel's shape: four rows at a time, in two passes.
+ *
+ * The row pass is the integer work a decode kernel does, one row at a time
+ * and so one stream at a time (the row hole above is the reason: four rows
+ * walked side by side would be four streams). Instead of accumulating, it
+ * writes each block's float terms - d*xd, the block sum, the min - to a small
+ * buffer in scratch, four blocks to a vector. The chain pass reads the four
+ * rows' terms back, transposes each 4x4 tile so that a register holds one
+ * block of all four rows, and runs the four chains a row to a lane. As
+ * decode this cost q4_k and q6_k 9-13% and q8_0 and q4_0 nothing past the
+ * spread, which is why decode does not use it (CLIMB.md, "one order", o1-o5,
+ * every form that was tried).
+ *
+ * Buffer layout, per term: group g of four blocks is sixteen floats, row r's
+ * four at 16g + 4r; the blocks past the last whole group (576 wide is 18
+ * blocks) sit as one more group, block k of it at 16*ng + 4k + r, which is
+ * already the rows-in-lanes order. */
+#define PN_CH_PS   0    /* acc = fma(P, S, acc)              (q8_0, q4_0) */
+#define PN_CH_PSM  1    /* and then acc = fma(M, xs, acc)    (q4_1)       */
+#define PN_CH_PX   2    /* acc = fma(P, xd, acc)             (q6_k)       */
+
+/* lane j of v[r] to lane r of v[j]: one block of the four rows a register */
+static inline void pn_tr4(float32x4_t v[4]) {
+    float32x4_t t0 = vtrn1q_f32(v[0], v[1]), t1 = vtrn2q_f32(v[0], v[1]);
+    float32x4_t t2 = vtrn1q_f32(v[2], v[3]), t3 = vtrn2q_f32(v[2], v[3]);
+    v[0] = vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2)));
+    v[1] = vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3)));
+    v[2] = vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2)));
+    v[3] = vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3)));
+}
+
+/* sixteen floats, four rows of four blocks, as four blocks of four rows.
+ * Four plain loads and eight TRNs measured a little ahead of one LD4 here
+ * (CLIMB.md, "one order", o3). */
+static inline float32x4x4_t pn_ld_tr(const float *p) {
+    float32x4x4_t v = vld1q_f32_x4(p);
+    pn_tr4(v.val);
+    return v;
+}
+
+/* The chain over groups [g0, g1) and, when `tail`, over the blocks past the
+ * last whole group, continuing `acc`. */
+static inline float32x4_t pn_chain(float32x4_t acc, const float *P, const float *S,
+                                   const float *M, const float *x, uint32_t g0,
+                                   uint32_t g1, uint32_t nb, int tail, const int kind) {
+    for (uint32_t g = g0; g < g1; g++) {
+        float32x4x4_t p = pn_ld_tr(P + 16 * g), s = p, m = p;
+        float32x4_t xv = vdupq_n_f32(0);
+        if (kind != PN_CH_PX) s = pn_ld_tr(S + 16 * g);
+        if (kind == PN_CH_PSM) m = pn_ld_tr(M + 16 * g);
+        if (kind != PN_CH_PS) xv = vld1q_f32(x + 4 * g);
+        #define PN_CH_STEP(j)                                                  \
+            if (kind == PN_CH_PX) acc = vfmaq_laneq_f32(acc, p.val[j], xv, j); \
+            else {                                                             \
+                acc = vfmaq_f32(acc, p.val[j], s.val[j]);                      \
+                if (kind == PN_CH_PSM) acc = vfmaq_laneq_f32(acc, m.val[j], xv, j); \
+            }
+        PN_CH_STEP(0) PN_CH_STEP(1) PN_CH_STEP(2) PN_CH_STEP(3)
+        #undef PN_CH_STEP
+    }
+    if (tail) {
+        const uint32_t ng = nb / 4;
+        for (uint32_t k = 0; k < nb % 4; k++) {
+            const uint32_t o = 16 * ng + 4 * k;
+            const float xk = x ? x[4 * ng + k] : 0.0f;
+            if (kind == PN_CH_PX) { acc = vfmaq_n_f32(acc, vld1q_f32(P + o), xk); continue; }
+            acc = vfmaq_f32(acc, vld1q_f32(P + o), vld1q_f32(S + o));
+            if (kind == PN_CH_PSM) acc = vfmaq_n_f32(acc, vld1q_f32(M + o), xk);
+        }
+    }
+    return acc;
+}
+
+/* q8_0's row pass: the quants are already int8 lanes in row order. */
+static void row_q8(float *P, float *S, uint32_t r, const void *row,
+                   uint32_t cols, const int8_t *xq, const float *xd) {
+    const uint32_t nb = cols / PN_QK, ng = nb / 4;
+    const uint16_t *wd = row;
+    const int8_t *w = (const int8_t *)row + pn_q8_qoff(cols);
+#if PN_Q8_HDR
+    pn_pull1(row, (size_t)nb * 2);       /* same idea, one scale run */
+#endif
+    for (uint32_t g = 0; g < ng; g++) {
+        const uint32_t b = 4 * g;
+        const int8_t *w4 = w + (size_t)b * PN_QK;
+        const int8_t *a4 = xq + (size_t)b * PN_QK;
+        int32x4_t s0 = vdupq_n_s32(0), s1 = s0, s2 = s0, s3 = s0;
+        s0 = vdotq_s32(s0, vld1q_s8(w4),       vld1q_s8(a4));
+        s0 = vdotq_s32(s0, vld1q_s8(w4 + 16),  vld1q_s8(a4 + 16));
+        s1 = vdotq_s32(s1, vld1q_s8(w4 + 32),  vld1q_s8(a4 + 32));
+        s1 = vdotq_s32(s1, vld1q_s8(w4 + 48),  vld1q_s8(a4 + 48));
+        s2 = vdotq_s32(s2, vld1q_s8(w4 + 64),  vld1q_s8(a4 + 64));
+        s2 = vdotq_s32(s2, vld1q_s8(w4 + 80),  vld1q_s8(a4 + 80));
+        s3 = vdotq_s32(s3, vld1q_s8(w4 + 96),  vld1q_s8(a4 + 96));
+        s3 = vdotq_s32(s3, vld1q_s8(w4 + 112), vld1q_s8(a4 + 112));
+        vst1q_f32(S + 16 * g + 4 * r, vcvtq_f32_s32(pn_fold4(s0, s1, s2, s3)));
+        vst1q_f32(P + 16 * g + 4 * r, vmulq_f32(pn_ld4h(wd + b), vld1q_f32(xd + b)));
+    }
+    for (uint32_t b = 4 * ng; b < nb; b++) {
+        const int8_t *w1 = w + (size_t)b * PN_QK;
+        const int8_t *a1 = xq + (size_t)b * PN_QK;
+        int32x4_t s = vdotq_s32(vdotq_s32(vdupq_n_s32(0),
+                        vld1q_s8(w1), vld1q_s8(a1)),
+                        vld1q_s8(w1 + 16), vld1q_s8(a1 + 16));
+        const uint32_t o = 16 * ng + 4 * (b - 4 * ng) + r;
+        S[o] = (float)vaddvq_s32(s);
+        P[o] = pn_k_f16_to_f32(wd[b]) * xd[b];
+    }
+}
+
+/* q4_1's row pass, fused: each block's nibbles straight into the SDOT
+ * operands. `deint` is a literal. With it the activation block is [even][odd]
+ * (pn_k_act_deinterleave, every chunk up to pn_short_t), so the masked and
+ * the shifted register are the operands as they stand; without it, a row the
+ * prefill panels left over, the activation is in order and the two are
+ * zipped back into k order first. */
+static inline void row_q41(float *P, float *S, float *M, uint32_t r,
+                           const void *row, uint32_t cols, const int8_t *xq,
+                           const float *xd, const int deint) {
+    const uint32_t nb = cols / PN_QK, ng = nb / 4;
+    const uint16_t *wd = row, *wm = wd + nb;
+    const uint8_t *wq = (const uint8_t *)row + pn_q4_qoff(cols);
+    const uint8x16_t mask = vdupq_n_u8(0x0F);
+    pn_pull_hdr(wd, wm, (size_t)nb * 2);
+    #define PN_DOT_NIB(s, p, off)                                              \
+        do {                                                                   \
+            uint8x16_t lo_ = vandq_u8(p, mask), hi_ = vshrq_n_u8(p, 4);        \
+            uint8x16_t e_ = deint ? lo_ : vzip1q_u8(lo_, hi_);                 \
+            uint8x16_t o_ = deint ? hi_ : vzip2q_u8(lo_, hi_);                 \
+            s = vdotq_s32(s, vreinterpretq_s8_u8(e_), vld1q_s8(a4 + (off)));   \
+            s = vdotq_s32(s, vreinterpretq_s8_u8(o_), vld1q_s8(a4 + (off) + 16)); \
+        } while (0)
+    for (uint32_t g = 0; g < ng; g++) {
+        const uint32_t b = 4 * g;
+        const uint8_t *w4 = wq + (size_t)b * (PN_QK / 2);
+        const int8_t *a4 = xq + (size_t)b * PN_QK;
+        uint8x16_t p0 = vld1q_u8(w4),      p1 = vld1q_u8(w4 + 16);
+        uint8x16_t p2 = vld1q_u8(w4 + 32), p3 = vld1q_u8(w4 + 48);
+        int32x4_t s0 = vdupq_n_s32(0), s1 = s0, s2 = s0, s3 = s0;
+        PN_DOT_NIB(s0, p0, 0);
+        PN_DOT_NIB(s1, p1, 32);
+        PN_DOT_NIB(s2, p2, 64);
+        PN_DOT_NIB(s3, p3, 96);
+        vst1q_f32(S + 16 * g + 4 * r, vcvtq_f32_s32(pn_fold4(s0, s1, s2, s3)));
+        vst1q_f32(P + 16 * g + 4 * r, vmulq_f32(pn_ld4h(wd + b), vld1q_f32(xd + b)));
+        vst1q_f32(M + 16 * g + 4 * r, pn_ld4h(wm + b));
+    }
+    for (uint32_t b = 4 * ng; b < nb; b++) {
+        const int8_t *a4 = xq + (size_t)b * PN_QK;
+        uint8x16_t p = vld1q_u8(wq + (size_t)b * (PN_QK / 2));
+        int32x4_t s = vdupq_n_s32(0);
+        PN_DOT_NIB(s, p, 0);
+        const uint32_t o = 16 * ng + 4 * (b - 4 * ng) + r;
+        S[o] = (float)vaddvq_s32(s);
+        P[o] = pn_k_f16_to_f32(wd[b]) * xd[b];
+        M[o] = pn_k_f16_to_f32(wm[b]);
+    }
+    #undef PN_DOT_NIB
+}
+
+/* q4_0's row pass: the same loop with the min taken inside the integer. The
+ * block is d*xd*sum((q-8)*a) (backend/ref), and sum((q-8)*a) is
+ * sum(q*a) - 8*sum(a): the nibbles stay unsigned in the SDOT and the -8*sum(a)
+ * of each block is one int32 the column carries (q40_act_bias), added after
+ * the fold. A q4_0 row is TWO ascending runs where q4_1 is three, so there is
+ * one fewer short stream to pull in. The nibbles are ggml's, so the
+ * activation is in plain k order and the two masked registers index it
+ * directly. */
+static void q40_act_bias(int32_t *b, const int8_t *xq, uint32_t cols) {
+    for (uint32_t u = 0; u < cols / PN_QK; u++)
+        b[u] = -8 * ((int32_t)vaddlvq_s8(vld1q_s8(xq + 32 * u))
+                   + (int32_t)vaddlvq_s8(vld1q_s8(xq + 32 * u + 16)));
+}
+
+static void row_q40(float *P, float *S, uint32_t r, const void *row,
+                    uint32_t cols, const int8_t *xq, const float *xd,
+                    const int32_t *ab) {
+    const uint32_t nb = cols / PN_QK, ng = nb / 4;
+    const uint16_t *wd = row;
+    const uint8_t *wq = (const uint8_t *)row + pn_q40_qoff(cols);
+    const uint8x16_t mask = vdupq_n_u8(0x0F);
+    pn_pull1(wd, (size_t)nb * 2);        /* one scale run, as q8_0 has */
+    #define PN_DOT_NIB0(s, p, off)                                             \
+        s = vdotq_s32(s, vreinterpretq_s8_u8(vandq_u8(p, mask)),               \
+                      vld1q_s8(a4 + (off)));                                   \
+        s = vdotq_s32(s, vreinterpretq_s8_u8(vshrq_n_u8(p, 4)),                \
+                      vld1q_s8(a4 + (off) + 16))
+    for (uint32_t g = 0; g < ng; g++) {
+        const uint32_t b = 4 * g;
+        const uint8_t *w4 = wq + (size_t)b * (PN_QK / 2);
+        const int8_t *a4 = xq + (size_t)b * PN_QK;
+        uint8x16_t p0 = vld1q_u8(w4),      p1 = vld1q_u8(w4 + 16);
+        uint8x16_t p2 = vld1q_u8(w4 + 32), p3 = vld1q_u8(w4 + 48);
+        int32x4_t s0 = vdupq_n_s32(0), s1 = s0, s2 = s0, s3 = s0;
+        PN_DOT_NIB0(s0, p0, 0);
+        PN_DOT_NIB0(s1, p1, 32);
+        PN_DOT_NIB0(s2, p2, 64);
+        PN_DOT_NIB0(s3, p3, 96);
+        vst1q_f32(S + 16 * g + 4 * r, vcvtq_f32_s32(vaddq_s32(
+                      pn_fold4(s0, s1, s2, s3), vld1q_s32(ab + b))));
+        vst1q_f32(P + 16 * g + 4 * r, vmulq_f32(pn_ld4h(wd + b), vld1q_f32(xd + b)));
+    }
+    for (uint32_t b = 4 * ng; b < nb; b++) {
+        const int8_t *a4 = xq + (size_t)b * PN_QK;
+        uint8x16_t p = vld1q_u8(wq + (size_t)b * (PN_QK / 2));
+        int32x4_t s = vdupq_n_s32(0);
+        PN_DOT_NIB0(s, p, 0);
+        const uint32_t o = 16 * ng + 4 * (b - 4 * ng) + r;
+        S[o] = (float)(vaddvq_s32(s) + ab[b]);
+        P[o] = pn_k_f16_to_f32(wd[b]) * xd[b];
+    }
+    #undef PN_DOT_NIB0
+}
+
 /* ------------------------------------------------------------- q4_k ----- */
 /*
  * One 144-byte super-block is eight sub-blocks of 32, and ggml packs byte k
@@ -858,6 +1107,30 @@ static float dot_q4k_i8(const void *row, uint32_t cols,
         blk += PN_Q4K_BB; xq += PN_QK_K; xd += 8; xs += 8;
     }
     return vaddvq_f32(accv);
+}
+
+/* q4_k's row pass: the integer half only. A super-block is two groups of
+ * four sub-blocks, and the row writes the eight sub-block sums; its scales
+ * and mins the chain pass takes from the four rows' headers at once, with
+ * the rows already in the lanes (chain_q4k). */
+static void row_q4k(float *S, uint8_t *H, uint32_t r, const void *row, uint32_t cols,
+                    const int8_t *xq) {
+    const uint8_t *blk = (const uint8_t *)row;
+    const uint8x16_t m4 = vdupq_n_u8(0x0F);
+    for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++) {
+        const uint8_t *q = blk + 16;
+        int32x4_t a0 = vdupq_n_s32(0), a1 = a0, a2 = a0, a3 = a0;
+        int32x4_t a4 = a0, a5 = a0, a6 = a0, a7 = a0;
+        PN_Q4K_GRP(0, a0, a1);
+        PN_Q4K_GRP(1, a2, a3);
+        PN_Q4K_GRP(2, a4, a5);
+        PN_Q4K_GRP(3, a6, a7);
+        vst1q_u8(H + 64 * sb + 16 * r, vld1q_u8(blk));
+        float *Sg = S + 32 * sb + 4 * r;
+        vst1q_f32(Sg,      vcvtq_f32_s32(pn_fold4(a0, a1, a2, a3)));
+        vst1q_f32(Sg + 16, vcvtq_f32_s32(pn_fold4(a4, a5, a6, a7)));
+        blk += PN_Q4K_BB; xq += PN_QK_K;
+    }
 }
 #undef PN_Q4K_GRP
 
@@ -1096,6 +1369,235 @@ static float dot_q6k_unpacked(const int8_t *w, const float *sc, uint32_t cols,
                          vcvtq_f32_s32(pn_fold4(r4, r5, r6, r7)));
     }
     return vaddvq_f32(accv);
+}
+
+static void q6k_act_bias_eo(int32_t *b, const int8_t *xq, uint32_t cols) {
+    /* in each eight runs, the even ones first: [0 2 4 6 1 3 5 7], the order
+     * row_q6k folds them in (q6k_act_bias is the decode kernel's) */
+    for (uint32_t u = 0; u < cols / 16; u++)
+        b[(u & ~7u) + (u & 1) * 4 + ((u & 7) >> 1)] =
+            -32 * (int32_t)vaddlvq_s8(vld1q_s8(xq + 16 * u));
+}
+
+/* the sixteen scales times d, each half's even runs and then its odd ones:
+ * sc[2h] is runs 0 2 4 6 of half h, sc[2h+1] runs 1 3 5 7 */
+static const uint8_t pn_q6k_eo[16] = { 0,2,4,6, 1,3,5,7, 8,10,12,14, 9,11,13,15 };
+static inline void q6k_scales_eo(const unsigned char *blk, float d,
+                                 float32x4_t *sc) {
+    int8x16_t s8 = vreinterpretq_s8_u8(vqtbl1q_u8(vld1q_u8(blk + 192),
+                                                  vld1q_u8(pn_q6k_eo)));
+    int16x8_t lo = vmovl_s8(vget_low_s8(s8)), hi = vmovl_s8(vget_high_s8(s8));
+    sc[0] = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo))),  d);
+    sc[1] = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo))), d);
+    sc[2] = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi))),  d);
+    sc[3] = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi))), d);
+}
+
+/* q6_k's row pass, fused: unpack each run straight into its SDOT. Each half
+ * of a super-block is one group of four 32-weight blocks, and a block's term
+ * is its pair of runs as backend/ref takes them: (d*sc_a)*S_a, then the
+ * second run fused onto it. The chain multiplies the pair by xd. */
+static void row_q6k(float *P, uint32_t r, const void *row, uint32_t cols,
+                    const int32_t *ab, const int8_t *xq) {
+    const unsigned char *blk = (const unsigned char *)row;
+    const uint8x16_t m4 = vdupq_n_u8(0x0F), m30 = vdupq_n_u8(0x30);
+    for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++) {
+        float32x4_t sc[4];
+        q6k_scales_eo(blk, q6k_d(blk), sc);
+        for (int h = 0; h < 2; h++) {
+            const int8_t *ap = xq + 128 * h;
+            int8x16_t V[8];
+            { PN_Q6K_LOAD(h); PN_Q6K_RUNS(V, PN_Q6K_RAW); }
+            int32x4_t r0 = pn_sdot_z(V[0], vld1q_s8(ap));
+            int32x4_t r1 = pn_sdot_z(V[1], vld1q_s8(ap + 16));
+            int32x4_t r2 = pn_sdot_z(V[2], vld1q_s8(ap + 32));
+            int32x4_t r3 = pn_sdot_z(V[3], vld1q_s8(ap + 48));
+            int32x4_t r4 = pn_sdot_z(V[4], vld1q_s8(ap + 64));
+            int32x4_t r5 = pn_sdot_z(V[5], vld1q_s8(ap + 80));
+            int32x4_t r6 = pn_sdot_z(V[6], vld1q_s8(ap + 96));
+            int32x4_t r7 = pn_sdot_z(V[7], vld1q_s8(ap + 112));
+            /* a block is a pair of runs, 2j and 2j+1: the four blocks'
+             * first runs folded into one vector and their second into
+             * another, so lane j is block j of the half */
+            int32x4_t te = vaddq_s32(pn_fold4(r0, r2, r4, r6), vld1q_s32(ab + 8 * h));
+            int32x4_t to = vaddq_s32(pn_fold4(r1, r3, r5, r7), vld1q_s32(ab + 8 * h + 4));
+            float32x4_t p = vmulq_f32(sc[2 * h], vcvtq_f32_s32(te));
+            p = vfmaq_f32(p, sc[2 * h + 1], vcvtq_f32_s32(to));
+            vst1q_f32(P + 32 * sb + 16 * h + 4 * r, p);
+        }
+        blk += PN_Q6K_BB; xq += PN_QK_K; ab += 16;
+    }
+}
+
+
+/* The four rows' sixteen header bytes each, transposed so that every 32-bit
+ * lane group is one field of the four rows: out[i] holds fields 4i..4i+3,
+ * field f's four bytes at lanes 4(f%4)..4(f%4)+3, row r at +r. Two levels
+ * of zips, eight instructions for sixteen fields of four rows. */
+static inline void pn_tr4x16(uint8x16_t t0, uint8x16_t t1, uint8x16_t t2,
+                             uint8x16_t t3, uint8x16_t out[4]) {
+    uint16x8_t a = vreinterpretq_u16_u8(vzip1q_u8(t0, t1));
+    uint16x8_t b = vreinterpretq_u16_u8(vzip2q_u8(t0, t1));
+    uint16x8_t c = vreinterpretq_u16_u8(vzip1q_u8(t2, t3));
+    uint16x8_t d = vreinterpretq_u16_u8(vzip2q_u8(t2, t3));
+    out[0] = vreinterpretq_u8_u16(vzip1q_u16(a, c));
+    out[1] = vreinterpretq_u8_u16(vzip2q_u16(a, c));
+    out[2] = vreinterpretq_u8_u16(vzip1q_u16(b, d));
+    out[3] = vreinterpretq_u8_u16(vzip2q_u16(b, d));
+}
+
+/* q4_k's chain pass, over four rows whose sums row_q4k has written. The
+ * four headers are read again - out of L1, the rows were just walked - and
+ * their sixteen 6-bit fields transposed as bytes (pn_tr4x16), so the
+ * widening that turns them into scales and mins is the one-row kernel's,
+ * field for field, with the rows already in the lanes. */
+static float32x4_t chain_q4k(float32x4_t acc, const uint8_t *H, const float *S,
+                             uint32_t sb0, uint32_t sb1,
+                             const float *xd, const float *xs) {
+    for (uint32_t sb = sb0; sb < sb1; sb++) {
+        const uint8_t *b0 = H + 64 * sb, *b1 = b0 + 16, *b2 = b0 + 32, *b3 = b0 + 48;
+        /* d and dmin of the four rows, as [d0 m0 d1 m1 | d2 m2 d3 m3] */
+        uint32x4_t hd = vdupq_n_u32(0);
+        hd = vld1q_lane_u32((const uint32_t *)(const void *)b0, hd, 0);
+        hd = vld1q_lane_u32((const uint32_t *)(const void *)b1, hd, 1);
+        hd = vld1q_lane_u32((const uint32_t *)(const void *)b2, hd, 2);
+        hd = vld1q_lane_u32((const uint32_t *)(const void *)b3, hd, 3);
+        float32x4_t dlo = vcvt_f32_f16(vreinterpret_f16_u32(vget_low_u32(hd)));
+        float32x4_t dhi = vcvt_high_f32_f16(vreinterpretq_f16_u32(hd));
+        float32x4_t D = vuzp1q_f32(dlo, dhi), DM = vuzp2q_f32(dlo, dhi);
+        uint8x16_t f[4];
+        pn_tr4x16(q4k_scales(vld1q_u8(b0)), q4k_scales(vld1q_u8(b1)),
+                  q4k_scales(vld1q_u8(b2)), q4k_scales(vld1q_u8(b3)), f);
+        float32x4x4_t s0 = pn_ld_tr(S + 32 * sb), s1 = pn_ld_tr(S + 32 * sb + 16);
+        const float32x4_t xd0 = vld1q_f32(xd + (size_t)sb * 8), xd1 = vld1q_f32(xd + (size_t)sb * 8 + 4);
+        const float32x4_t xs0 = vld1q_f32(xs + (size_t)sb * 8), xs1 = vld1q_f32(xs + (size_t)sb * 8 + 4);
+        /* field k of the four rows: 0..7 the scales, 8..15 the mins */
+        #define PN_FLD(k) vcvtq_f32_u32(((k) % 4) < 2                           \
+            ? vmovl_u16(((k) % 2) ? vget_high_u16(vmovl_u8(vget_low_u8(f[(k) / 4])))   \
+                                  : vget_low_u16(vmovl_u8(vget_low_u8(f[(k) / 4]))))   \
+            : vmovl_u16(((k) % 2) ? vget_high_u16(vmovl_high_u8(f[(k) / 4]))           \
+                                  : vget_low_u16(vmovl_high_u8(f[(k) / 4]))))
+        /* sub-block s: fma((d*sc)*xd, S, acc), then fma(-(dmin*m), xs, acc) */
+        #define PN_SUB(s, SV, XD, XS)                                          \
+            acc = vfmaq_f32(acc, vmulq_laneq_f32(vmulq_f32(PN_FLD(s), D), XD, (s) % 4), SV); \
+            acc = vfmsq_laneq_f32(acc, vmulq_f32(PN_FLD((s) + 8), DM), XS, (s) % 4)
+        PN_SUB(0, s0.val[0], xd0, xs0); PN_SUB(1, s0.val[1], xd0, xs0);
+        PN_SUB(2, s0.val[2], xd0, xs0); PN_SUB(3, s0.val[3], xd0, xs0);
+        PN_SUB(4, s1.val[0], xd1, xs1); PN_SUB(5, s1.val[1], xd1, xs1);
+        PN_SUB(6, s1.val[2], xd1, xs1); PN_SUB(7, s1.val[3], xd1, xs1);
+        #undef PN_SUB
+        #undef PN_FLD
+    }
+    return acc;
+}
+
+/* ------------------------------------- four rows against one column --- */
+
+/* The row passes' buffers, in the caller's scratch: three terms of
+ * (groups + 1) * 16 floats, then the integer biases of up to PN_BIAS_T
+ * activation columns at cols/16 words each (q6_k's run, which holds q4_0's
+ * cols/32). About 3.5*cols bytes, inside the panel's share of the scratch,
+ * which is never in use at the same time. */
+#define PN_BIAS_T 8
+_Static_assert(PN_PROMPT_T <= PN_BIAS_T && PN_PROMPT_T_Q8 <= PN_BIAS_T,
+               "a prompt's short chunk is one bias table a column");
+typedef struct { float *P, *S, *M; } pn_tbuf;
+typedef struct { pn_tbuf t[1]; int32_t *ab; } pn_cbuf;
+
+static inline size_t pn_tbuf_floats(uint32_t cols) {
+    return ((size_t)cols / PN_QK / 4 + 1) * 16;
+}
+
+static inline pn_cbuf pn_cbuf_at(void *scratch, uint32_t cols) {
+    const size_t n = pn_tbuf_floats(cols);
+    float *f = (float *)(((uintptr_t)scratch + 15) & ~(uintptr_t)15);
+    pn_cbuf c = { { { f, f + n, f + 2 * n } }, (int32_t *)(f + 3 * n) };
+    return c;
+}
+
+static inline size_t pn_cbuf_bytes(uint32_t widest) {
+    return (3 * pn_tbuf_floats(widest) + 4) * sizeof(float)
+         + (size_t)PN_BIAS_T * (widest / 16) * sizeof(int32_t);
+}
+
+/* the integer bias of one activation column, for the two types that have
+ * one: -32*sum per sixteen for q6_k, -8*sum per thirty-two for q4_0 */
+static inline void pn_act_bias(int32_t *ab, uint32_t type, const int8_t *xq,
+                               uint32_t cols) {
+    if (type == PN_Q6_K) q6k_act_bias_eo(ab, xq, cols);
+    else if (type == PN_Q4_0) q40_act_bias(ab, xq, cols);
+}
+
+/* one activation column as the row passes read it */
+typedef struct { const int8_t *q; const float *d, *s; const int32_t *ab; } pn_col;
+
+/* Four rows against one column: the four row passes, then the chain. The
+ * row passes are spelt out with a literal row index rather than looped,
+ * which is worth 10-15% of q4_k's bandwidth at two readers on gcc 12.2: the
+ * looped form compiled to an inner loop two readers could no longer feed
+ * the memory system from (CLIMB.md, "one order", o5). */
+static float32x4_t pn_unit(const char *const R[4], uint32_t type, uint32_t cols,
+                           const pn_col *c, const pn_tbuf *b, int deint) {
+    const uint32_t nb = cols / PN_QK, ng = nb / 4;
+    const float32x4_t z = vdupq_n_f32(0);
+    #define PN_ROWS4(call) { call(0); call(1); call(2); call(3); }
+    switch (type) {
+    case PN_Q4_1:
+        if (deint) {
+            #define PN_R(r) row_q41(b->P, b->S, b->M, r, R[r], cols, c->q, c->d, 1)
+            PN_ROWS4(PN_R)
+            #undef PN_R
+        } else {
+            #define PN_R(r) row_q41(b->P, b->S, b->M, r, R[r], cols, c->q, c->d, 0)
+            PN_ROWS4(PN_R)
+            #undef PN_R
+        }
+        return pn_chain(z, b->P, b->S, b->M, c->s, 0, ng, nb, 1, PN_CH_PSM);
+    case PN_Q4_0:
+        #define PN_R(r) row_q40(b->P, b->S, r, R[r], cols, c->q, c->d, c->ab)
+        PN_ROWS4(PN_R)
+        #undef PN_R
+        return pn_chain(z, b->P, b->S, NULL, NULL, 0, ng, nb, 1, PN_CH_PS);
+    case PN_Q4_K:
+        #define PN_R(r) row_q4k(b->S, (uint8_t *)b->P, r, R[r], cols, c->q)
+        PN_ROWS4(PN_R)
+        #undef PN_R
+        return chain_q4k(z, (const uint8_t *)b->P, b->S, 0, pn_nsuper(cols), c->d, c->s);
+    case PN_Q6_K:
+        #define PN_R(r) row_q6k(b->P, r, R[r], cols, c->ab, c->q)
+        PN_ROWS4(PN_R)
+        #undef PN_R
+        return pn_chain(z, b->P, NULL, NULL, c->d, 0, ng, nb, 1, PN_CH_PX);
+    default:
+        #define PN_R(r) row_q8(b->P, b->S, r, R[r], cols, c->q, c->d)
+        PN_ROWS4(PN_R)
+        #undef PN_R
+        return pn_chain(z, b->P, b->S, NULL, NULL, 0, ng, nb, 1, PN_CH_PS);
+    }
+    #undef PN_ROWS4
+}
+
+/* Rows [r0, r1), whole groups of four, against the T <= PN_BIAS_T columns
+ * of a chunk: the group outer, so that its rows come out of DRAM for the first
+ * column and out of L1 for the rest. */
+static void gemm_chain(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
+                       const char *wb, size_t row_bytes, uint32_t type,
+                       uint32_t cols, const pn_act8 *a, const pn_cbuf *cb, int deint) {
+    pn_col col[PN_BIAS_T];
+    for (uint32_t t = 0; t < a->T; t++) {
+        const int8_t *q = a->q + (size_t)t * a->q_stride;
+        int32_t *ab = cb->ab + (size_t)t * (cols / 16);
+        pn_act_bias(ab, type, q, cols);
+        col[t] = (pn_col){ q, a->d + (size_t)t * a->b_stride,
+                           a->s + (size_t)t * a->b_stride, ab };
+    }
+    for (uint32_t r = r0; r + 4 <= r1; r += 4) {
+        const char *R[4];
+        for (uint32_t k = 0; k < 4; k++) R[k] = wb + (size_t)(r + k) * row_bytes;
+        for (uint32_t t = 0; t < a->T; t++)
+            vst1q_f32(out + (size_t)t * out_stride + r,
+                      pn_unit(R, type, cols, &col[t], &cb->t[0], deint));
+    }
 }
 
 /* --------------------------------------------- the verify chunk (T<=8) -- */
@@ -1997,10 +2499,14 @@ static inline size_t pn_panel_bytes(uint32_t widest) {
 size_t pn_k_scratch_bytes(uint32_t widest_cols) {
     /* the panel, then the unpacked rows. q4_1's leftover path wants one row;
      * q6_k's packer wants PN_PR of them plus a scale per sixteen weights,
-     * which is the larger of the two and sizes the block. */
+     * which is the larger of the two and sizes the block. The row chain's
+     * buffers (pn_cbuf) reuse the front of the same block: they and the
+     * panel are never in use at once. */
     size_t unpacked = (size_t)PN_PR * widest_cols
                     + (size_t)PN_PR * (widest_cols / 16) * sizeof(float);
-    return pn_panel_bytes(widest_cols) + ((unpacked + 63) & ~(size_t)63);
+    size_t panel = pn_panel_bytes(widest_cols) + ((unpacked + 63) & ~(size_t)63);
+    size_t chain = pn_cbuf_bytes(widest_cols) + 16;
+    return panel > chain ? panel : chain;
 }
 
 /* ---------------------------------------------------------- int8 gemm --- */
@@ -2019,6 +2525,19 @@ static void gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
     const int qk = (type == PN_Q4_K);
     const int q6 = (type == PN_Q6_K);
     const uint32_t nb = cols / PN_QK;
+
+    /* A prompt's short chunk: the whole groups of four rows from r0 - the
+     * rows the panels below would pack - through the row chain, which is the
+     * panel's order without its repack, and the at most three rows after them
+     * to the panels' own leftover code below. So every row is what the panel
+     * makes of it at any T. */
+    uint32_t rp = r0;
+    if (panel && a->T <= (type == PN_Q8_0 ? PN_PROMPT_T_Q8 : PN_PROMPT_T)) {
+        rp = r0 + ((r1 - r0) & ~3u);
+        const pn_cbuf cb = pn_cbuf_at(scratch, cols);
+        if (rp > r0)
+            gemm_chain(out, out_stride, r0, rp, wd, row_bytes, type, cols, a, &cb, deint);
+    }
 
     /* q6_k: one column straight out of the packed row, more than one through
      * a single unpack per row. It never reaches the panel - see
@@ -2051,7 +2570,7 @@ static void gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
         float  *pd = (float *)(pq + (size_t)PN_PR * cols);
         int8_t *w8 = (int8_t *)scratch + pn_panel_bytes(cols);
         float  *sc = (float *)(w8 + (size_t)PN_PR * cols);
-        uint32_t nu = cols / 16, r = r0;
+        uint32_t nu = cols / 16, r = rp;
         for (; r + PN_PR <= r1; r += PN_PR) {
             pack_q6k_panel(pq, pd, w8, sc, wd + (size_t)r * row_bytes,
                            row_bytes, cols);
@@ -2105,7 +2624,7 @@ static void gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
     int8_t *pq = (int8_t *)scratch;
     float  *pd = (float *)(pq + (size_t)PN_PR * cols);   /* 4*cols is 128-aligned */
     float  *pm = pd + (size_t)nb * PN_PR;
-    uint32_t r = r0;
+    uint32_t r = rp;
     if (qk) {
         for (; r + PN_PR <= r1; r += PN_PR) {
             pack_q4k_panel(pq, pd, pm, wd + (size_t)r * row_bytes, row_bytes, cols);
@@ -2180,7 +2699,9 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
  * a row's blocks four to a vector and fold them at the end (backend/kernels.h,
  * pn_ctx's panel_order). Those stay as they are: on the A76 ref's order costs
  * the K-quants' decode 10-13% (CLIMB.md, "one order", both rounds), so this
- * backend is exempt from it outside a prompt. */
+ * backend is exempt from it outside a prompt. A chunk too short for the
+ * panel's repack (PN_PROMPT_T) takes the row chain, the panel's order at a
+ * decode kernel's shape. */
 void pn_k_gemm_i8_panel(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                         const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
                         const pn_act8 *a, void *scratch) {

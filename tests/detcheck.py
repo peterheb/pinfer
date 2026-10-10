@@ -1,0 +1,168 @@
+"""The same request twice gives the same bits, on whatever backend `make` built.
+
+    python3 tests/detcheck.py ./pinfer models/granite-4.0-350m.pnf [...]
+
+Per model:
+
+  - `pinfer logits --dump` over one fixed prompt, RUNS times (20 by default,
+    DETCHECK_RUNS to change it), each in a fresh process: every dump must
+    hash the same. The prompt is long enough for a full prefill chunk and a
+    short one after it.
+  - `pinfer serve`, greedy with logprobs, six requests on one server: A
+    cold; A again, warm (the server keeps the prefix and re-forwards the last
+    position alone); B, which differs from A in its last word or two, so it
+    keeps A's prefix and forwards those few tokens as a chunk of their own; A
+    again the same way back; something unrelated; and B once more, now from
+    near the start, its last words inside a long chunk. Every token and top-5
+    logprob of the three A answers must agree, and of the two B answers, and
+    the warm A must have reused the cache, or it tested nothing.
+    The B requests are there because the template decides how a cold prompt
+    is cut (serve forwards the generation prompt after its snapshot point on
+    its own), and where that tail is one token, cold and warm both forward the
+    last position alone and agree whatever the kernels do.
+
+What it holds the engine to is core/generate.c's promise: a prompt position
+computes to the same bits in a cold prefill chunk and re-forwarded alone on a
+warm request (pn_ctx.panel_order, backend/kernels.h's pn_k_gemm_i8_panel).
+tests/kcheck holds each kernel to it; this is the whole engine.
+
+Standard library only, so it runs wherever `make check` finds a python3.
+"""
+import hashlib
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+RUNS = int(os.environ.get("DETCHECK_RUNS", "20"))
+TEXT = ("The lighthouse keeper climbed the spiral stairs every evening at dusk, "
+        "counting the steps as his father had taught him: one hundred and twelve, "
+        "never more and never less. At the top he trimmed the wick, polished the "
+        "great lens until it shone, and wrote the weather in a leather book. Ships "
+        "passed in the dark without knowing his name, and that, he said, was the "
+        "whole point of the job. One winter night a storm")
+A = "In two short sentences, explain why the sky looks blue."
+B = "In two short sentences, explain why the sky looks red."
+OTHER = "Name three prime numbers greater than one hundred."
+
+bad = 0
+
+
+def fail(what, why):
+    global bad
+    print("FAIL %s: %s" % (what, why))
+    bad += 1
+
+
+def logits_runs(pinfer, model):
+    hashes = {}
+    with tempfile.TemporaryDirectory() as d:
+        npy = os.path.join(d, "l.npy")
+        t0 = time.time()
+        for i in range(RUNS):
+            subprocess.run([pinfer, "logits", model, TEXT, "--raw", "--dump", npy],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            h = hashlib.sha256(open(npy, "rb").read()).hexdigest()
+            hashes.setdefault(h, []).append(i)
+    if len(hashes) != 1:
+        fail(model + " logits", "%d runs gave %d different dumps: %s" % (
+             RUNS, len(hashes), "; ".join("%s.. runs %s" % (h[:12], r) for h, r in hashes.items())))
+    else:
+        print("ok   %s: %d runs of logits --dump, one hash %s.. (%.1f s)"
+              % (model, RUNS, next(iter(hashes))[:12], time.time() - t0))
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def ask(url, prompt):
+    body = {"model": "x", "messages": [{"role": "user", "content": prompt}], "temperature": 0,
+            "max_tokens": 16, "logprobs": True, "top_logprobs": 5, "stream": False}
+    r = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(body).encode(),
+                               headers={"Content-Type": "application/json"})
+    ch = json.loads(urllib.request.urlopen(r, timeout=900).read())["choices"][0]
+    return [(e["token"], e["logprob"], [(t["token"], t["logprob"]) for t in e["top_logprobs"]])
+            for e in ch["logprobs"]["content"]]
+
+
+def kept(errpath, n):
+    """(kept, prompt) from the server's log line for request n (1-based). The
+    line is written after the reply goes out, so wait for it by number, as
+    tests/toolserve.py does."""
+    for _ in range(300):
+        lines = [l for l in open(errpath).read().splitlines() if "/completions prefix " in l]
+        if len(lines) >= n:
+            w = lines[n - 1].split()
+            i = w.index("prefix")
+            return int(w[i + 1]), int(w[i + 3])
+        time.sleep(0.1)
+    return 0, 0
+
+
+def serve_runs(pinfer, model):
+    port = free_port()
+    url = "http://127.0.0.1:%d" % port
+    fd, errpath = tempfile.mkstemp(suffix=".log")
+    err = os.fdopen(fd, "w")
+    srv = subprocess.Popen([pinfer, "serve", model, "--port", str(port), "--no-warm"],
+                           stdout=subprocess.DEVNULL, stderr=err)
+    try:
+        for _ in range(600):
+            try:
+                urllib.request.urlopen(url + "/health", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+        a1 = ask(url, A)
+        a2 = ask(url, A)
+        b1 = ask(url, B)
+        a3 = ask(url, A)
+        ask(url, OTHER)
+        b2 = ask(url, B)
+        kept_warm = kept(errpath, 2)
+        kept_b = kept(errpath, 3)
+    finally:
+        srv.terminate()
+        srv.wait()
+        err.close()
+        os.unlink(errpath)
+    # B after A keeps nothing on a model that cannot rewind past its snapshot
+    # (LFM2.5's conv state): then it is a cold request, which still has to agree
+    if not kept_warm[1] or kept_warm[0] == 0:
+        fail(model + " serve", "the warm A kept %d of %d tokens: nothing was reused" % kept_warm)
+        return
+    for name, x, y in (("A warm", a1, a2), ("A after B", a1, a3), ("B from near the start", b1, b2)):
+        diff = [i for i, (u, v) in enumerate(zip(x, y)) if u != v]
+        if diff or len(x) != len(y):
+            i = diff[0] if diff else min(len(x), len(y))
+            fail(model + " " + name, "differs at token %d of %d: %r vs %r"
+                 % (i, len(x), x[i][:2] if i < len(x) else None, y[i][:2] if i < len(y) else None))
+            return
+    print("ok   %s: A cold, warm (kept %d of %d) and after B, and B after A (kept %d of %d) and"
+          " from near the start agree on %d tokens, top 5 logprobs"
+          % (model, kept_warm[0], kept_warm[1], kept_b[0], kept_b[1], len(a1)))
+
+
+def main():
+    pinfer = sys.argv[1]
+    for m in sys.argv[2:]:
+        if not os.path.exists(m):
+            print("skip %s: not here" % m)
+            continue
+        logits_runs(pinfer, m)
+        serve_runs(pinfer, m)
+    print("%s: %d failures" % ("FAIL" if bad else "ok", bad))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
