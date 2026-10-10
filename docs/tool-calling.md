@@ -1,8 +1,9 @@
 # Tool calling: a design study
 
-Stage 1 has been built since this was written: see "What was built: stage 1
-(2026-10-09)" at the end, which records where the tree departs from the
-study. The study itself is left as it was.
+Stages 1 and 2 have been built since this was written: see "What was built:
+stage 1 (2026-10-09)" and "What was built: stage 2" at the end, which
+record where the tree departs from the study. The study itself is left as
+it was.
 
 A study, not a design that has been built. README's Limits says "no tool
 calling", and `core/chat.c` drops each template's tool section on purpose
@@ -720,3 +721,218 @@ LFM2.5 (Python call syntax), Gemma 4 (its dict dialect), MiniCPM5
 `repr` for the tool list), Llama 3.2 (Hermes without a wrapper, armed by a
 first `{`), K2-Horizon (after measuring its presentations). Granite 4.2 and
 MiMo, listed there, are done.
+
+## What was built: stage 2 (2026-10-09/10)
+
+Recorded beside the study and stage 1, not over them. Measured on the
+desktop (Ryzen 9 9950X, WSL2, `avx2`), branch `tools2` from main `eb50e12`,
+one commit per family. Six of the seven families the study listed are on
+`tools2`; Llama 3.2 is built and measured on `tools2-llama` and left at the
+400, for the reason under "Llama 3.2" below.
+
+### Which families
+
+| family | files | call syntax | rendering checked (`template-check`, ids) |
+|---|---|---|---|
+| LFM2.5 | 230M, 350M, 1.2B, 2.6B | a Python call list in `<\|tool_call_start\|>[...]<\|tool_call_end\|>` | 350M, 1.2B, 2.6B: 19/19 (2.6B also with `--think`) |
+| Gemma 4 | E2B | `<\|tool_call>call:f{k:<\|"\|>v<\|"\|>}<tool_call\|>` | 21/21 with and without `--think` |
+| MiniCPM5 | 1B, 2B | `<function name="f"><param name="k">v</param></function>`, CDATA | 1B and 2B 19/19, with and without `--think` |
+| Spark-X2.5 | 1.7B, 4B | `<tool_call>f<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>` | 1.7B 19/19 with and without `--think`, 4B 19/19 |
+| SmolLM3 | 3B | Hermes JSON, Granite 4.0's row | 19/19 with and without `--think` |
+| K2-Horizon | 0.9B, 3.7B | the template's xml: `<ifm\|tool_call>f` and `<ifm\|arg_key>`/`<ifm\|arg_value>` lines | 0.9B and 3.7B 19/19 |
+| Llama 3.2 (not merged) | 1B, 3B | a bare `{"name": f, "parameters": {...}}`, no opener | 1B and 3B 17/17, the two-call case the Jinja refuses skipped |
+
+`template-check` gained two tool cases that every family runs, stage 1's
+included: a schema the way Pydantic and zod write them (an `Optional[int]`,
+a nested object, a list of objects, an integer enum, a title, a two-line
+description, a boolean default), which is what Gemma 4's dialect and
+K2-Horizon's Markdown walk key by key, and a tool with an unknown key
+holding an object, which sends K2's whole list to its JSON fallback.
+`ODD_STRING` gained an apostrophe and a carriage return, which LFM2.5's
+Python strings escape.
+
+LFM2.5-230M ships an older revision of the Jinja: string arguments not
+escaped, a list argument written as Python's `str()`, and the reasoning of
+the turns after the last user turn kept rather than of the newest assistant
+turn. It differs from pinfer on three cases, two of them non-tool ones that
+differ on main too; pinfer renders the 350M's, 1.2B's and 2.6B's revision.
+
+### The automaton's new pieces
+
+The syntax record in `core/toolcall.c` grew what the six formats need, each
+a field rather than a second walker:
+
+- **Literals spelled otherwise than JSON** (`vd`). The walker reads JSON,
+  and LFM2.5 and MiniCPM5 write Python - `True`, `None`, a string in either
+  quote with backslash escapes, `['a', 'b']` - and Gemma 4 a dialect whose
+  strings are quoted by the `<|"|>` token and whose nested keys are bare.
+  Their bytes reach the walker through a translation, and what the walker is
+  fed is OpenAI's JSON for the value, so it is also what `arguments` gets.
+- **Frame tokens** (`toks`). Spark's `<arg_key>`/`<arg_value>` tags, K2's
+  `<ifm|...>` ones, MiniCPM5's `<param` and `</param>`, Gemma's `<|"|>` are
+  added tokens inside the scaffolding, matched by id where they stand; a
+  value ends at one, so it can hold any text but that token.
+- **Lists** (`list_sep`, `list_end`). LFM2.5 and K2 put every call of a turn
+  in one opener/closer pair.
+- **Sets that are not prefix-free.** Spark's names end where its next token
+  begins and K2's list ends at a newline the next call also starts with: a
+  candidate written whole waits for the byte or token after it.
+- **An optional lead** (K2 writes a newline after its reasoning, the 3.7B
+  does not) and **CDATA** (MiniCPM5 wraps a value holding `<`, `&` or a
+  newline).
+- **No opener at all** (Llama 3.2, on `tools2-llama`).
+
+### Where it departs from the study
+
+- **K2-Horizon is the xml call format, not json.** The study proposed
+  rendering K2's json presentation with json calls, the cheapest pair and
+  one the walker takes as is, and measuring the presentation first. Measured
+  (`k2probe.py` in `docs/tool-calling/`, raw output beside it; the six capability prompts, greedy and four samples at 0.7,
+  unconstrained, each pair rendered by the checkpoint's own Jinja):
+
+  | file | presentation | calls | prompt ids | selection | restraint | arguments | malformed |
+  |---|---|---|---|---|---|---|---|
+  | 0.9B | markdown | xml | 213-339 | 10/10 | 10/10 | 9/10 | 0 |
+  | 0.9B | json | xml | 254-492 | 10/10 | 10/10 | 6/10 | 0 |
+  | 0.9B | markdown | json | 179-305 | 0/10 | 10/10 | 3/10 | 21 |
+  | 0.9B | json | json | 220-458 | 0/10 | 10/10 | 1/10 | 26 |
+  | 3.7B | markdown | xml | 197-316 | 10/10 | 10/10 | 10/10 | 0 |
+  | 3.7B | json | xml | 237-469 | 10/10 | 10/10 | 10/10 | 0 |
+  | 3.7B | markdown | json | 166-285 | 0/10 | 10/10 | 0/10 | 40 |
+  | 3.7B | json | json | 206-438 | 0/10 | 10/10 | 0/10 | 40 |
+
+  With json calls both models write `get_weather{"city": ...}` and never a
+  JSON call; with xml calls they call right every time. Of the two
+  presentations Markdown is 40 to 150 ids shorter and the 0.9B's arguments
+  come out right more often, so pinfer renders the template's default pair,
+  Markdown and xml - the expensive one, about 300 lines of the Jinja ported
+  (`pn_k2_tools`, with the template's fallback to JSON for what the
+  Markdown cannot show). One part is not ported: inlining `$ref`, so a tool
+  that has one is a 400 for K2 naming it.
+- **LFM2.5's quotes.** The study expected `'` or `"`. Measured after
+  `get_weather(city` (`lfm2_quotes.py`), the 350M and 1.2B put 1.000 on `="` and the 2.6B 1.000
+  on `='`; the Jinja replays `'`. The constraint takes either, so on the 350M
+  and 1.2B the agent's next request finds its call spelled otherwise and
+  keeps the tool block only (175 of 190 tokens on the 350M), not the call.
+- **Gemma 4's results stay in the model turn**, as the study said, and
+  after them the generation prompt is empty - or, with thinking on, a
+  reopened `<|channel>thought\n`, which the reasoning watch is now told of
+  (`pn_chat_prompt_opens`): without it the reasoning would have gone to
+  `content`.
+- **A template that loses the call.** SmolLM3's Jinja never replays a past
+  call, MiniCPM5-1B's replays a past turn without the empty think block its
+  generation prompt ends in, and a family that always reasons (LFM2.5-2.6B,
+  K2) loses the reasoning a client does not send back: in all of these the
+  agent's next request keeps the tool block, not the call
+  (`tests/toolserve.py` says which). On SmolLM3 it is worse: shown its
+  question and the result but not its call, the model calls again.
+- **Spark's empty system message** no longer writes a stray `"\n\n"`: the
+  Jinja tests the text, not the message.
+
+### What it measured
+
+llmprobe 0.6.16, `--no-bench`, at its default reasoning and with
+`--reasoning off`. "Tool tests" are the seven of the eight conformance tool
+tests that run at default depth.
+
+| | engine conformance | tool tests | selection | restraint | arguments | capability | agentic |
+|---|---|---|---|---|---|---|---|
+| LFM2.5-350M default | 100% (67/67) | 7/7 | 6/6 | 3/6 | 6/6 | 77.8% | 1/8 |
+| LFM2.5-350M off | 100% (67/67) | 7/7 | 6/6 | 3/6 | 6/6 | 77.8% | 1/8 |
+| LFM2.5-1.2B default | 100% (67/67) | 7/7 | 6/6 | 3/6 | 6/6 | 86.1% | 0/8 |
+| LFM2.5-1.2B off | 100% (67/67) | 7/7 | 6/6 | 3/6 | 6/6 | 86.1% | 0/8 |
+| Gemma 4 E2B default | 100% (70/70) | 7/7 | 6/6 | 6/6 | 6/6 | 100% | 4/8 |
+| Gemma 4 E2B off | 100% (69/69) | 7/7 | 6/6 | 6/6 | 6/6 | 100% | 3/8 |
+| MiniCPM5-1B default | 100% (67/67) | 6/7, parallel inconclusive | 6/6 | 3/6 | 6/6 | 69.4% | 1/8 |
+| MiniCPM5-1B off | 100% (69/69) | 7/7 | 6/6 | 3/6 | 6/6 | 61.1% | 0/8 |
+| MiniCPM5-2B default | 100% (70/70) | 7/7 | 6/6 | 3/6 | 6/6 | 91.7% | 7/8 |
+| MiniCPM5-2B off | 100% (69/69) | 7/7 | 6/6 | 6/6 | 6/6 | 100% | 3/8 |
+| Spark-X2.5-1.7B default | 100% (70/70) | 7/7 | 6/6 | 6/6 | 6/6 | 100% | 5/8 |
+| Spark-X2.5-1.7B off | 100% (69/69) | 7/7 | 6/6 | 3/6 | 6/6 | 83.3% | 2/8 |
+| Spark-X2.5-4B default | 100% (70/70) | 7/7 | 6/6 | 6/6 | 6/6 | 100% | 6/8 |
+| Spark-X2.5-4B off | 100% (69/69) | 7/7 | 6/6 | 6/6 | 6/6 | 94.4% | 7/8 |
+| SmolLM3-3B default | 100% (70/70) | 7/7 | 6/6 | 3/6 | 6/6 | 80.6% | 0/8 |
+| SmolLM3-3B off | 98.7% (68/69) | 6/7, results get a second call | 6/6 | 3/6 | 3/6 | 66.7% | 0/8 |
+| K2-Horizon-0.9B default | 100% (67/67) | 6/7, parallel inconclusive | 6/6 | 6/6 | 6/6 | 97.2% | 1/8 |
+| K2-Horizon-0.9B off | 100% (70/70) | 7/7 | 6/6 | 6/6 | 6/6 | 94.4% | 6/8 |
+| K2-Horizon-3.7B off | 94% (63/66) | 7/7 | 6/6 | 3/6 | 6/6 | 55.6% | 5/8 |
+| *Llama 3.2-1B (not merged)* | 98.6% (63/64) | 5/7, results get a second call, parallel inconclusive | 6/6 | 0/6 | 6/6 | 61.1% | 0/8 |
+| *Llama 3.2-3B (not merged)* | 98.5% (63/64) | 5/7, the same | 6/6 | 0/6 | 6/6 | 77.8% | 1/8 |
+
+Against the study's unconstrained one-sample probe (`skill-2026-10-09.txt`)
+(one greedy sample a prompt, unconstrained), selection is 6/6 everywhere,
+argument fidelity 6/6 wherever the model gets the argument's meaning (the
+exception is SmolLM3 with reasoning off, which leaves out "fahrenheit"),
+and every form the probe saw fail - `True` for a boolean on LFM2.5, MiniCPM5
+and Spark, a weather report instead of a call on Spark, a call with no
+closer on K2 - cannot be written. What is left is restraint, which no mask
+touches: a call for the capital of France on LFM2.5-350M, MiniCPM5,
+Spark-1.7B with reasoning off, SmolLM3 and K2-3.7B, and for small talk on
+LFM2.5-1.2B, each 0/3 on its row - the probe's 1/2 rows, at k = 3. LFM2.5-350M,
+and MiniCPM5-2B at its default reasoning, call where the probe had them
+answer.
+
+Engine conformance is 100% wherever the run is a tool measurement. The two
+exceptions are not the engine's tool surface: SmolLM3's "tool results are
+accepted back" fails because its template drops the call (below), and the
+K2-Horizon-3.7B runs hit llmprobe's 60 s request timeout on this box - its
+basic completion fails too. Its default (high-effort) run timed out from the
+first request on and is not in the table; a forced call at 128 tokens and
+high effort comes back whole in 3.5 s on its own. MiniCPM5-1B's and K2-0.9B's
+parallel test is inconclusive at default reasoning: one call where two are
+asked for, as stage 1's Granite 4.0-1B.
+
+### Llama 3.2: built, measured, left at the 400
+
+The rendering and the call are on `tools2-llama` (`7ca68ec`): tools in the
+first user turn, json.dumps'd with indent=4; a bare `{"name": N,
+"parameters": {...}}` call, armed under `auto` by an answer whose first
+token could begin it and held to one a turn, since the Jinja raises on two
+(the server 400s such a history); and `<|python_tag|>`, which the 1B puts
+0.99 on ahead of its call and the Jinja never replays, an optional lead.
+Unconstrained under `auto` the 1B then wrote `{"type": "function",
+"function": ...}`; constrained, every call is well formed.
+
+It is left at the 400 because what fails is the model, measured: restraint
+is 0/6 on both sizes (a tool for "Hello" and for the capital of France - the
+study's probe saw 0/2), and after a tool's result comes back it calls the
+tool again rather than answer, on llmprobe's "tool results are accepted
+back" and in `tests/toolserve.py`, so an agent loop under `auto` never
+ends; agentic 0/8 and 1/8. Under `required` or a named tool it is a
+dependable extractor (selection and arguments 6/6), but `auto` is what a
+client sends by default, and a server that accepts the request would hand
+it a loop.
+
+### SmolLM3
+
+Shipped, for one-shot calls. Its Jinja never replays a past call: an
+assistant turn's calls are dropped and only its text kept. So the agent's
+next request shows the model its question and the tool's result but not
+that it asked, and it asks again - "uses a tool result instead of inventing
+an answer" is 0/1 at both reasoning settings and agentic 0/8. Rendering the
+call anyway would make loops work and would no longer be the checkpoint's
+template; that is a decision for the user, not one this build makes.
+
+### Size
+
+| file | lines (net, against `eb50e12`) | what |
+|---|---|---|
+| `core/toolcall.c` | +394 (1,227) | the syntax record's new fields, the Python and Gemma translations, six rows |
+| `core/chat.c` | +439 (1,866) | six families' tools, calls and results |
+| `core/chat_tools.c`, `.h` | +762 (953) | Python's repr and call arguments, Gemma 4's dialect (about 240), K2-Horizon's Markdown and its fallback verdict (about 330) |
+| `core/serve.c`, `cli.c`, `generate.c`, `pinfer.h`, `jsonmode.c`, `schema.h` | +25 | tool results' ids, the K2 refusal, the reopened reasoning block, sc_key_next and sc_free_key |
+| **engine** | **+1,620** | the study estimated 1,000-1,340 for stage 2 with K2's json pair; K2's Markdown is most of the difference |
+| `tests/toolcheck.c`, `tests/toolserve.py`, `template_check.py` | +96, +25, +43 | |
+
+Llama 3.2's branch adds 119 more (`pn_dumps_indent`, the first-token mask,
+its renderer and row).
+
+The mask (`tests/toolcheck --cost`, over the states five replayed calls go
+through, against the same model's plain decode step on this box): LFM2.5-350M
+165 µs (6.1% of a 2.72 ms step), Gemma 4 E2B 330 µs (1.3%), MiniCPM5-1B 397 µs
+(5.1%), Spark-X2.5-1.7B 185 µs (0.9%), K2-Horizon-0.9B 96 µs (1.1%), and
+Qwen3.5-0.8B 324 µs (3.5%) as a check against stage 1's 303. SmolLM3 has no
+replay to time; its row is Granite 4.0's. Gemma 4 was 970 µs, and 13.8 ms
+at worst, before a bare key in an object the schema leaves free got the
+plain-token fast path the strings have: its 262k-token vocabulary run
+token by token at every key byte.

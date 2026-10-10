@@ -1,0 +1,8 @@
+k2-horizon-0.9b.pnf markdown xml  prompt  213- 339 ids  select 10/10  restraint 10/10  args 9/10  malformed 0
+k2-horizon-0.9b.pnf json     xml  prompt  254- 492 ids  select 10/10  restraint 10/10  args 6/10  malformed 0
+k2-horizon-0.9b.pnf markdown json prompt  179- 305 ids  select 0/10  restraint 10/10  args 3/10  malformed 21
+k2-horizon-0.9b.pnf json     json prompt  220- 458 ids  select 0/10  restraint 10/10  args 1/10  malformed 26
+k2-horizon-3.7b.pnf markdown xml  prompt  197- 316 ids  select 10/10  restraint 10/10  args 10/10  malformed 0
+k2-horizon-3.7b.pnf json     xml  prompt  237- 469 ids  select 10/10  restraint 10/10  args 10/10  malformed 0
+k2-horizon-3.7b.pnf markdown json prompt  166- 285 ids  select 0/10  restraint 10/10  args 0/10  malformed 40
+k2-horizon-3.7b.pnf json     json prompt  206- 438 ids  select 0/10  restraint 10/10  args 0/10  malformed 40
