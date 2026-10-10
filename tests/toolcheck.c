@@ -315,6 +315,12 @@ static void replay_one(pn_model *m, pn_tool_table *tt, pn_json_doc *d, float *lg
     snprintf(what, sizeof what, "%s replay of %s%s", path, REPLAY[k0].name, nk > 1 ? " and more" : "");
     char *turn = rendered_turn(m, k0, nk);
     if (!turn) { fail(what, "the rendered turn does not extend the generation prompt"); return; }
+    if (!strstr(turn, REPLAY[k0].name)) {
+        /* SmolLM3's Jinja drops a past turn's calls */
+        printf("skip %s: the template does not replay calls\n", what);
+        free(turn);
+        return;
+    }
     int32_t toks[2048];
     int n = pn_tok_encode(m->tok, turn, -1, toks, 2048);
     pn_tool_mode *tm = mode(tt, d, PN_TOOLS_REQUIRED, NULL, 1);
@@ -387,6 +393,11 @@ static void rule_checks(pn_model *m, pn_tool_table *tt, pn_json_doc *d, float *l
     char *argv1[1] = { args };
     char *turn = turn_of(m, &name, argv1, 1);
     char *z = turn ? strstr(turn, "zzz") : NULL;
+    if (turn && !z && !strstr(turn, name)) {
+        printf("skip %s: the template does not replay calls, so no value to stand in\n", path);
+        free(turn);
+        return;
+    }
     if (!z) { fail(path, "no zzz in the rendered call"); free(turn); return; }
     z[2] = 0;
     pn_tool_mode *tm = mode(tt, d, PN_TOOLS_REQUIRED, "write_file", 1);

@@ -42,7 +42,10 @@ TIME = {"type": "function", "function": {
 
 # Templates whose replay of the model's turn is not what it wrote, so that the
 # agent's next request cannot keep its call (see check)
-RESPELL = ("lfm2", "lfm2+think", "chatml+think")
+RESPELL = ("lfm2", "lfm2+think", "chatml+think", "smollm3")
+
+# Templates that do not replay a past call at all (SmolLM3)
+DROPS_CALLS = ("smollm3",)
 
 bad = 0
 answered = 0    # requests the current server has answered with a 200
@@ -210,7 +213,12 @@ def check(pinfer, model):
              "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}]},
             {"role": "tool", "tool_call_id": "call_1", "content": '{"temp_c": 18, "conditions": "rain"}'}]
         code, r = post(url, dict(base, messages=hist, tools=[WEATHER]))
-        if code != 200 or not r["choices"][0]["message"].get("content"):
+        chat = models["data"][0]["pinfer"]["chat"]
+        if code == 200 and chat in DROPS_CALLS and r["choices"][0]["message"].get("tool_calls"):
+            # the template replayed the history without the call, so the
+            # model asks again: the template's doing, and so not a failure
+            print("ok   %s: a result back gets the call again - the template drops a past call" % model)
+        elif code != 200 or not r["choices"][0]["message"].get("content"):
             fail(model + " result", "%s %r" % (code, r))
         else:
             print("ok   %s: a result back gets an answer: %.60r" % (model, r["choices"][0]["message"]["content"]))
@@ -239,8 +247,9 @@ def check(pinfer, model):
             # string argument with " and their Jinja with '; a family that
             # always reasons (LFM2.5-2.6B) loses the reasoning, which a client
             # does not send back; MiniCPM5-1B's replay of a past turn leaves
-            # out the empty think block its generation prompt ends in. Then
-            # the tool block is what is kept, as for a new question.
+            # out the empty think block its generation prompt ends in; SmolLM3's
+            # drops the call. Then the tool block is what is kept, as for a
+            # new question.
             chat = models["data"][0]["pinfer"]["chat"]
             want = new_q if chat in RESPELL else p1
             if k < want:

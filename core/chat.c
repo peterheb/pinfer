@@ -148,6 +148,7 @@ int pn_chat_tools(uint32_t chat_id) {
     case PN_CHAT_QWEN35: case PN_CHAT_GRANITE: case PN_CHAT_GRANITE42: case PN_CHAT_MIMO:
     case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: case PN_CHAT_GEMMA4:
     case PN_CHAT_CHATML_THINK: case PN_CHAT_CHATML_THINK_ALL: case PN_CHAT_SPARK:
+    case PN_CHAT_SMOLLM3:
         return 1;
     default:
         return 0;
@@ -1119,6 +1120,19 @@ static char *cut_all(const char *s, const char *pat) {
     return out;
 }
 
+/* With tools the system turn gains them, each as Python's repr - single
+ * quotes, False - and Hermes' instructions, and is closed, which it is not
+ * without them. A call is Hermes JSON, as Granite 4.0 writes it; the Jinja
+ * never replays one, so a past turn's calls are dropped from the prompt and
+ * only its text is kept, and a result is a user turn. */
+#define SMOLLM3_TOOLS_HEAD \
+    "### Tools\n\nYou may call one or more functions to assist with the user query.\n" \
+    "You are provided with function signatures within <tools></tools> XML tags:\n\n<tools>\n"
+#define SMOLLM3_TOOLS_TAIL \
+    "</tools>\n\nFor each function call, return a json object with function name and " \
+    "arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": " \
+    "<function-name>, \"arguments\": <args-json-object>}\n</tool_call>\n\n" IM_END "\n"
+
 static void render_smollm3(pn_chat *c, int gen) {
     const char *sys = lead_system(c);
     int think = c->thinking;
@@ -1152,6 +1166,20 @@ static void render_smollm3(pn_chat *c, int gen) {
         app(c, "\n\n## Custom Instructions\n\n");
         if (custom && *custom) { app(c, custom); app(c, "\n\n"); }
         else app(c, think ? SMOLLM3_THINK_PROMPT : SMOLLM3_PLAIN_PROMPT);
+        /* the one place the system turn is closed: after a tool list */
+        pn_json_doc d;
+        if (c->tools && parse_copy(&d, c->tools)) {
+            pn_str t = {0};
+            pn_str_puts(&t, SMOLLM3_TOOLS_HEAD);
+            for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next) {
+                pn_pyrepr(&t, &d, &d.nodes[i]);
+                pn_str_puts(&t, "\n");
+            }
+            pn_str_puts(&t, SMOLLM3_TOOLS_TAIL);
+            app_n(c, t.p, t.n);
+            pn_str_free(&t);
+            pn_json_free(&d);
+        }
     }
     free(custom);
 

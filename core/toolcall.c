@@ -211,7 +211,7 @@ static const tc_syntax SPARK = {
 static const tc_syntax *syntax_of(uint32_t chat_id) {
     switch (chat_id) {
     case PN_CHAT_QWEN35:    return &QWEN35;
-    case PN_CHAT_GRANITE:   return &HERMES;
+    case PN_CHAT_GRANITE: case PN_CHAT_SMOLLM3: return &HERMES;
     case PN_CHAT_GRANITE42: return &GRANITE42;
     case PN_CHAT_MIMO:      return &MIMO;
     case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: return &LFM2;
