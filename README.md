@@ -82,6 +82,19 @@ and there is one file per model to choose from. What is inside — weight type,
 where the numbers came from, licence, source repo and the sampling defaults
 its authors ask for — is `pinfer info`'s business, or `-v` on any command.
 
+A file converted for embedding or reranking answers only the command it is
+for. Chat, a one-shot answer and `run` refuse it with one line naming that
+command (`pinfer embed <file> "text"`, `pinfer rerank <file> --query Q "doc"`),
+because an encoder has no next-token head and a Qwen3 decoder converted as an
+embedder or a reranker writes fluent noise; `serve` 400s both completions
+with the name of `/v1/embeddings` or `/v1/rerank`. `ppl` and `logits` refuse
+the encoder (EmbeddingGemma 2) and still run on the two Qwen3 files, whose
+head is real (the reranker's score is two of its logits). `bench` on the
+encoder times one `embed` over its 512 ids, since it has no decode;
+`tokenize` and `info` take any file. The other way round, `embed` and
+`rerank` refuse a chat model: a vector off a position that was never trained
+to hold one would mean nothing.
+
 If there is exactly one `.pnf` in `./models` you can leave it out, and
 `make remote HOST=pi MODEL=models/x.pnf` rsyncs the tree to a board, builds it
 there and benches it — the loop everyone actually runs.
@@ -818,7 +831,9 @@ of an asymmetric model a text is on is the client's to say, because the
 request has no field for it: the model's own prompts are in the file's
 metadata (`pinfer info`, `embed.query_prompt` and `embed.document_prompt`,
 the second empty for Qwen3-Embedding, whose passages go bare), `/v1/models`
-hands them out under `pinfer.embed`, and `examples/rag.py` reads them there
+hands them out under `pinfer.embed` (and lists what the file answers under
+`pinfer.endpoints`: `/v1/embeddings` alone here, since both completions
+400 on an embedder), and `examples/rag.py` reads them there
 and prepends them; the engine adds nothing to a text. Against the
 checkpoint run in fp32 by
 `transformers`, the q8_0 file's vectors sit at cosine 0.9985–0.9994 — of
@@ -826,9 +841,11 @@ which the weights alone are 0.9992 and the int8 activations the rest; with
 `PN_NO_I8=1` the engine matches a float64 pass over the same quantised
 weights to six digits. `tests/embedcheck.py` is that comparison. Throughput
 is prefill: the 20-passage corpus in `examples/rag.py`, 383 tokens, takes
-1.79 s on a Pi 5 (214 tok/s) and 0.30 s on the Ryzen. `npx llmprobe` scores
-the surface 4/4; run the server with `-n 32` for that, because its chat
-probes come first and an embedder never emits a stop token on its own.
+1.79 s on a Pi 5 (214 tok/s) and 0.30 s on the Ryzen. `npx llmprobe@0.6.16`
+scores the embeddings surface 4/4. It asks every server for chat as well,
+and on an embedder those requests get the 400 and count against its chat
+and completions rows (7/15 and 0/1 on the Ryzen, 2026-10-10): those rows
+measure an answer this file was never trained to give.
 
 EmbeddingGemma 2 (`arch/gemma4.c`) is the first encoder here: Gemma 4's
 text block, 24 layers of 512, with every layer attending both ways, then
@@ -2167,7 +2184,10 @@ in the corpus for every flavour now, and they are how a typed U+2581 was
 found tokenizing as bytes instead of as the space the reference turns
 every space into (548 misses before). `make check` runs tokcheck on the
 embedder files as well as the chat ones, since two flavours arrived with
-them.
+them, and `tests/smoke.py` on the two embedders and the reranker
+(`make check-kind`, no checkpoint needed): each way of asking one for text
+must end in the line naming its command, that command must answer, and the
+server must 400 both completions while its own endpoint answers.
 
 **The embeddings.** `tests/stsbcheck.py` is the paired STS-B comparison in
 [the quantization decision](#an-embedding-model-is-quantized-differently-because-its-output-is-the-vector).

@@ -10,7 +10,9 @@
  * final-position logit vector. `steer` and `lora` name adapter files to apply
  * for the duration of one request. /v1/embeddings answers when the file is an
  * embedding model - it carries the embed.* params - and 400s when it is not;
- * /v1/rerank likewise, for a file that carries rerank.yes. Tool calling is
+ * /v1/rerank likewise, for a file that carries rerank.yes. Such a file
+ * answers its own endpoint only: the two completions 400 with the name of
+ * the right one, and /v1/models lists it under pinfer.endpoints. Tool calling is
  * OpenAI's - `tools`, `tool_choice`, `parallel_tool_calls`, `tool_calls` and
  * `role: "tool"` - for the families whose call format core/toolcall.c knows,
  * and a 400 naming the family for the rest (docs/tool-calling.md).
@@ -679,9 +681,35 @@ static void calls_whole(sbuf *b, const calls_out *co, const pn_tool_mode *tm) {
 
 static unsigned long req_no = 0;
 
+/* The endpoints a file answers, by what it was converted for (pn_model_kind):
+ * an embedder's and a reranker's chat output is noise, and an encoder has no
+ * head to generate with at all. */
+static const char *kind_endpoints(int kind) {
+    return kind == PN_KIND_EMBED  ? "\"/v1/embeddings\""
+         : kind == PN_KIND_RERANK ? "\"/v1/rerank\""
+         : "\"/v1/chat/completions\",\"/v1/completions\"";
+}
+
+/* The 400 for an embedder or a reranker asked at another kind's endpoint,
+ * naming the one it serves; returns 1 when it sent it. A language model
+ * asked for vectors or scores falls through to the endpoint's own check,
+ * which names the param the file lacks. */
+static int wrong_kind(server *sv, int fd, int want, const char *path) {
+    int kind = pn_model_kind(sv->m);
+    if (kind == want || kind == PN_KIND_LM) return 0;
+    char msg[256];
+    snprintf(msg, sizeof msg, "%s is %s: POST %s, not %s", sv->m->hdr.name,
+             kind == PN_KIND_EMBED ? "an embedding model" : "a reranker",
+             kind == PN_KIND_EMBED ? "/v1/embeddings" : "/v1/rerank", path);
+    send_error(fd, "400 Bad Request", NULL, msg);
+    return 1;
+}
+
 static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     pn_model *m = sv->m;
     pn_ctx   *c = sv->c;
+    if (wrong_kind(sv, fd, PN_KIND_LM, chat_mode ? "/v1/chat/completions" : "/v1/completions"))
+        return;
     pn_json_doc d;
     if (pn_json_parse(&d, body, 0) < 0 || !pn_json_root(&d) || pn_json_root(&d)->kind != PNJ_OBJ) {
         pn_json_free(&d);
@@ -1302,6 +1330,7 @@ static int embed_one(pn_model *m, pn_ctx *c, const char *text, int idx, int dims
 
 static void handle_embeddings(server *sv, int fd, char *body) {
     pn_model *m = sv->m;
+    if (wrong_kind(sv, fd, PN_KIND_EMBED, "/v1/embeddings")) return;
     pn_json_doc d;
     if (pn_json_parse(&d, body, 0) < 0 || !pn_json_root(&d) || pn_json_root(&d)->kind != PNJ_OBJ) {
         pn_json_free(&d);
@@ -1471,6 +1500,7 @@ static int rerank_one(pn_model *m, pn_ctx *c, const char *text, int idx,
 
 static void handle_rerank(server *sv, int fd, char *body) {
     pn_model *m = sv->m;
+    if (wrong_kind(sv, fd, PN_KIND_RERANK, "/v1/rerank")) return;
     pn_json_doc d;
     if (pn_json_parse(&d, body, 0) < 0 || !pn_json_root(&d) || pn_json_root(&d)->kind != PNJ_OBJ) {
         pn_json_free(&d);
@@ -1789,7 +1819,9 @@ static void route(server *sv, int fd, char *rq, size_t body_off) {
          * "prompt" changes the prompt as well (K2's three markers, Granite
          * 4.2's low line). `think_budget` is the medium level. `tools` says
          * whether this model takes tools: a request that carries them for a
-         * model that does not is a 400. */
+         * model that does not is a 400. `endpoints` lists what this file
+         * answers: the two completions for a language model, /v1/embeddings
+         * or /v1/rerank alone for a file converted for one of them. */
         pn_think_spec th;
         uint32_t cid = sv->m->chat_id;
         const char *mode = pn_chat_think_spec(cid, 0, NULL, &th) ? "always"
@@ -1799,11 +1831,13 @@ static void route(server *sv, int fd, char *rq, size_t body_off) {
         sb_printf(&b, "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\","
                       "\"created\":%ld,\"owned_by\":\"local\",\"pinfer\":{"
                       "\"arch\":\"%s\",\"chat\":\"%s\",\"reasoning\":\"%s\","
-                      "\"effort\":\"%s\",\"think_budget\":%d,\"tools\":%s",
+                      "\"effort\":\"%s\",\"think_budget\":%d,\"tools\":%s,"
+                      "\"endpoints\":[%s]",
                   sv->m->hdr.name, (long)time(NULL), sv->m->hdr.arch, pn_chat_name(cid),
                   mode, prompt_effort ? "prompt" : "budget",
                   (int)pn_gen_default(sv->m, 1, "budget", PN_THINK_BUDGET, NULL),
-                  pn_chat_tools(cid) ? "true" : "false");
+                  pn_chat_tools(cid) ? "true" : "false",
+                  kind_endpoints(pn_model_kind(sv->m)));
         /* An embedder's prompts, which the client prepends because the
          * OpenAI request has no field for which side a text is on: the
          * query's, and the document's where the model wants one
@@ -1946,6 +1980,11 @@ int pn_serve_main(int argc, char **argv) {
     fprintf(stderr, "pinfer: %s on http://%s:%d — %s, %d threads, ctx %u tokens, %s, %s\n",
             m.hdr.name, host, port, pn_backend_name, pn_nthreads(), c->max_ctx,
             reuse ? "kept across requests" : "reset every request", w);
+    int kind = pn_model_kind(&m);
+    if (kind != PN_KIND_LM)
+        fprintf(stderr, "pinfer: %s is %s, so this server answers %s and no chat\n",
+                m.hdr.name, kind == PN_KIND_EMBED ? "an embedding model" : "a reranker",
+                kind == PN_KIND_EMBED ? "/v1/embeddings" : "/v1/rerank");
 
     for (;;) {
         if (sv.fifo_n) serve_head(&sv);

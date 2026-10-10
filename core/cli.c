@@ -226,6 +226,9 @@ static void usage(void) {
 "  pinfer rerank   <model.pnf> \"doc\" documents scored against --query\n"
 "  pinfer info     <model.pnf>       header, params, tensors, tokenizer\n"
 "\n"
+"An embedding model or a reranker answers only `embed` or `rerank` (and its\n"
+"endpoint on `serve`); asked to chat, it says which command it is for.\n"
+"\n"
 "The model may be left out if there is exactly one .pnf in ./models or ./\n"
 "\n"
 "  -c N        context window (default 8192, clamped to the file's)\n"
@@ -473,12 +476,42 @@ static const char *src_name(uint32_t s) {
     }
 }
 
+/* What a command needs the file to be. Chat and one-shot answers need a
+ * language model. ppl and logits need a next-token head, which a decoder
+ * turned embedder or reranker still has (the reranker's score is two of its
+ * logits) and an encoder does not. embed and rerank need a file converted
+ * for them, and bench takes any file. */
+enum { NEED_ANY, NEED_LM, NEED_HEAD, NEED_EMBED, NEED_RERANK };
+
+/* The one line a file gets when it was converted for something else, naming
+ * the command it is for. Before the weights are warmed, because on a card
+ * that is seconds spent on a run that is about to stop. */
+static void refuse_kind(const pn_model *m, const char *path, int need) {
+    int kind = pn_model_kind(m);
+    if (need == NEED_ANY || (need == NEED_HEAD && !m->bidir)
+        || (need == NEED_LM && kind == PN_KIND_LM)
+        || (need == NEED_EMBED && kind == PN_KIND_EMBED)
+        || (need == NEED_RERANK && kind == PN_KIND_RERANK))
+        return;
+    if (kind == PN_KIND_EMBED)
+        pn_die("%s is an embedding model: `pinfer embed %s \"text\"` gives its vectors, "
+               "and `pinfer serve` answers /v1/embeddings", m->hdr.name, path);
+    if (kind == PN_KIND_RERANK)
+        pn_die("%s is a reranker: `pinfer rerank %s --query Q \"doc\"` scores documents, "
+               "and `pinfer serve` answers /v1/rerank", m->hdr.name, path);
+    pn_die("%s is a language model, not %s: it carries no %s param. "
+           "`pinfer %s \"a question\"` asks it", m->hdr.name,
+           need == NEED_EMBED ? "an embedding model" : "a reranker",
+           need == NEED_EMBED ? "embed.pool" : "rerank.yes", path);
+}
+
 /* Reading the weights up front costs a few seconds once. Skipping it makes the
  * first token pay for the whole model coming off the card, which reads as the
  * runtime being slow rather than the storage. */
-static void load(pn_model *m, pn_ctx **c, const opts *o) {
+static void load(pn_model *m, pn_ctx **c, const opts *o, int need) {
     double t0 = pn_time_ms();
     pn_model_load(m, o->model);
+    refuse_kind(m, o->model, need);
     if (o->warm) {
         double mbs = pn_model_prefault(m);
         fprintf(stderr, "pinfer: warmed %.2f GB at %.0f MB/s%s\n",
@@ -717,7 +750,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
     if (force_chat) prompt = NULL;
 
     pn_model m; pn_ctx *c;
-    load(&m, &c, &o);
+    load(&m, &c, &o, NEED_LM);
     signal(SIGINT, on_sigint);
 
     sampling_defaults(&o, &m);
@@ -922,7 +955,7 @@ static int cmd_bench(int argc, char **argv) {
     opts o = default_opts();
     parse_opts(argc, argv, &o);
     pn_model m; pn_ctx *c;
-    load(&m, &c, &o);
+    load(&m, &c, &o, NEED_ANY);
 
     /* PN_BENCH_PP / PN_BENCH_TG shrink either half when only one of them is
      * interesting; the defaults are the numbers the README quotes. */
@@ -939,27 +972,49 @@ static int cmd_bench(int argc, char **argv) {
     /* A decode step streams every matrix except the token embedding, which
      * costs one row per token; when the lm_head is tied it is that matrix
      * read in full, so it counts. Padding rows past the vocab are never read,
-     * and nor is the cold table but for one row a token (pn_bind_cold). */
+     * and nor is the cold table but for one row a token (pn_bind_cold). An
+     * encoder never runs its head, so a tied one does not count there, and
+     * what it reads is per sweep of a chunk of columns, not per token. */
     {
         double bytes = 0;
         for (uint32_t i = 0; i < m.hdr.n_tensors; i++) {
             const pn_tensor_desc *d = &m.descs[i];
             const void *data = (const char *)m.map + m.hdr.data_off + d->offset;
-            if (data == m.embedding.data && data != m.lm_head.data) continue;
+            if (data == m.embedding.data && (data != m.lm_head.data || m.bidir)) continue;
             if (data == m.cold) continue;
             if (data == m.lm_head.data)
                 bytes += (double)m.lm_head.rows * pn_row_bytes(d->type, m.lm_head.cols);
             else
                 bytes += (double)d->nbytes;
         }
-        printf("weights    : %.1f MB read per token\n", bytes / 1e6);
+        printf("weights    : %.1f MB read per %s\n", bytes / 1e6, m.bidir ? "chunk swept" : "token");
     }
-    printf("readers    : %d of %d threads for decode (%s file)\n",
+    if (!m.bidir) printf("readers    : %d of %d threads for decode (%s file)\n",
            pn_k_gemv_threads(pn_pool_size(), m.main_type), pn_pool_size(),
            pn_type_name(m.main_type));
     printf("kv / token : %.1f KB over %u layers\n",
            pn_kv_bytes_per_token(&m) / 1024.0, m.n_layers);
     printf("chunk      : %u prompt columns at a time\n", c->chunk);
+
+    /* An encoder (EmbeddingGemma 2) is a prefill and nothing else: it reads
+     * its input both ways, so there is no next token to decode, and
+     * pn_forward's causal pass is not the work it does. Its one line is
+     * pn_embed over the same ids, which sweeps each layer twice once the input
+     * is longer than a chunk (core/forward.c, encode). A decoder turned
+     * embedder or reranker runs the lines below as they are: its prefill is
+     * exactly what an embed or a rerank costs. */
+    if (m.bidir) {
+        float *v = pn_alloc((size_t)m.embed_dim * sizeof(float));
+        double t0 = pn_time_ms();
+        pn_embed(c, toks, (uint32_t)n_pp, v);
+        double pp = pn_time_ms() - t0;
+        printf("encode     : %d tok in %7.1f ms  = %8.1f tok/s\n", n_pp, pp, n_pp * 1000.0 / pp);
+        printf("decode     : none, an encoder writes no tokens\n");
+        free(v); free(toks);
+        pn_ctx_free(c);
+        pn_model_free(&m);
+        return 0;
+    }
 
     double t0 = pn_time_ms();
     pn_forward(c, toks, (uint32_t)n_pp, NULL);
@@ -1086,7 +1141,7 @@ static int cmd_ppl(int argc, char **argv) {
     }
 
     pn_model m; pn_ctx *c;
-    load(&m, &c, &o);
+    load(&m, &c, &o, NEED_HEAD);
 
     size_t len;
     char *text = read_file(textfile, &len);
@@ -1234,7 +1289,7 @@ static int cmd_logits(int argc, char **argv) {
     }
 
     pn_model m; pn_ctx *c;
-    load(&m, &c, &o);
+    load(&m, &c, &o, NEED_HEAD);
 
     int max_tok = (int)c->max_ctx + 8;
     int32_t *toks = pn_alloc((size_t)max_tok * sizeof(int32_t));
@@ -1355,13 +1410,9 @@ static int cmd_embed(int argc, char **argv) {
     }
 
     pn_model m; pn_ctx *c;
-    load(&m, &c, &o);
-    /* The file says whether it was trained to put meaning in the pooled
-     * position; without that it is a chat model and the vector would mean
-     * nothing. */
-    if (!pn_has_param(&m, "embed.pool"))
-        pn_die("not an embedding model: %s carries no embed.pool param; convert a "
-               "sentence-transformers checkpoint", m.hdr.name);
+    /* embed.pool says the file was trained to put meaning in the pooled
+     * position; without it the vector of a chat model would mean nothing. */
+    load(&m, &c, &o, NEED_EMBED);
     uint32_t pool = pn_param_u32_or(&m, "embed.pool", 0);
     if (pool != 1 && !(pool == 3 && m.bidir))
         pn_die("embed.pool %u is not a pooling this build runs: last token, or the "
@@ -1462,11 +1513,10 @@ static int cmd_rerank(int argc, char **argv) {
     }
 
     pn_model m; pn_ctx *c;
-    load(&m, &c, &o);
     /* A model that was never trained to answer the judge prompt has no token
-     * that means yes, and a probability off an arbitrary row means nothing. */
-    if (!pn_has_param(&m, "rerank.yes"))
-        pn_die("not a reranker: %s carries no rerank.yes param", m.hdr.name);
+     * that means yes, and a probability off an arbitrary row means nothing:
+     * load() refuses a file without rerank.yes. */
+    load(&m, &c, &o, NEED_RERANK);
     if (o.top < 0 || o.top > o.n_inputs)
         pn_die("--top %d is outside 1..%d", o.top, o.n_inputs);
     int top = o.top ? o.top : o.n_inputs;
