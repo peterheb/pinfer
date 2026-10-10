@@ -182,6 +182,19 @@ static const tc_syntax GEMMA4 = {
     .after_close = "", .sep = "",
 };
 
+/* <function name="N"><param name="K">V</param></function>, a newline between
+ * calls: <function, <param, </param> and </function> are added tokens, so a
+ * value ends at a token, unless it opened a CDATA section, which then ends
+ * at ]]> first; a value that is not a string is Python's str() of it
+ * (render_chatml_think_x) */
+static const tc_syntax MINICPM = {
+    .open = "<function", .close = "</function>", .toks = { "<param", "</param>" },
+    .pre = " name=\"", .name_end = "\">", .tagged = 1,
+    .key_pre = "\001 name=\"", .key_end = "\">", .key_bad = "\"", .val_end = "\002",
+    .cdata = 1, .after_val = "", .fn_end = "", .py = 1, .vd = VD_PY,
+    .after_close = "", .sep = "\n",
+};
+
 static const tc_syntax *syntax_of(uint32_t chat_id) {
     switch (chat_id) {
     case PN_CHAT_QWEN35:    return &QWEN35;
@@ -190,6 +203,7 @@ static const tc_syntax *syntax_of(uint32_t chat_id) {
     case PN_CHAT_MIMO:      return &MIMO;
     case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: return &LFM2;
     case PN_CHAT_GEMMA4:    return &GEMMA4;
+    case PN_CHAT_CHATML_THINK: case PN_CHAT_CHATML_THINK_ALL: return &MINICPM;
     default:              return NULL;
     }
 }
@@ -468,8 +482,13 @@ static void param_values(pn_tool_mode *tm, tc_param *p, pn_json_doc *d, pn_json_
         for (int i = one ? -2 : en->first; i != -1; i = one ? -1 : d->nodes[i].next) {
             pn_json_node *v = one ? en : &d->nodes[i];
             s.n = j.n = 0;
-            if (v->kind == PNJ_STR) pn_str_puts(&s, v->v.str);
+            if (v->kind == PNJ_STR && syn->cdata && strpbrk(v->v.str, "<&\n")) {
+                pn_str_puts(&s, "<![CDATA[");
+                pn_str_puts(&s, v->v.str);
+                pn_str_puts(&s, "]]>");
+            } else if (v->kind == PNJ_STR) pn_str_puts(&s, v->v.str);
             else if (syn->py && v->kind != PNJ_OBJ && v->kind != PNJ_ARR) pn_pystr(&s, d, v);
+            else if (syn->vd == VD_PY) pn_pyrepr(&s, d, v);
             else pn_dumps(&s, d, v);
             /* a string holding the terminator could not be told from its
              * end, nor one holding a byte that stands for a token */

@@ -271,9 +271,15 @@ static char *turn_of(pn_model *m, const char *const *name, char *const *args, in
     pn_chat_add(ch, "assistant", think);
     for (int k = 0; k < n; k++) pn_chat_add_call(ch, name[k], args[k], NULL);
     const char *full = pn_chat_render(ch, 0);
+    /* where the turn's own text starts: after the generation prompt, or, in
+     * a template whose replay of a past turn leaves out the empty think
+     * block that prompt ends in (MiniCPM5-1B), where the two part */
+    size_t at = 0;
+    while (head[at] && head[at] == full[at]) at++;
+    if (head[at]) while (at > 0 && head[at - 1] != '\n') at--;
     char *turn = NULL;
-    if (!strncmp(full, head, strlen(head))) {
-        const char *t = full + strlen(head), *c = opens ? strstr(t, sp.close) : NULL;
+    if (!head[at] || !strncmp(head + at, "<think>", 7)) {
+        const char *t = full + at, *c = opens ? strstr(t, sp.close) : NULL;
         turn = strdup(c ? c + strlen(sp.close) : t);
     }
     free(head);

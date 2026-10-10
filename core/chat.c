@@ -147,6 +147,7 @@ int pn_chat_tools(uint32_t chat_id) {
     switch (chat_id) {
     case PN_CHAT_QWEN35: case PN_CHAT_GRANITE: case PN_CHAT_GRANITE42: case PN_CHAT_MIMO:
     case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: case PN_CHAT_GEMMA4:
+    case PN_CHAT_CHATML_THINK: case PN_CHAT_CHATML_THINK_ALL:
         return 1;
     default:
         return 0;
@@ -242,7 +243,67 @@ static const char *lead_system(pn_chat *c) {
  * converter reads which of the two a checkpoint carries and records
  * chatml+think or chatml+think-all; the ids differ on any conversation with
  * an assistant turn in it, which is every conversation but the first.
+ *
+ * Tools go into the system turn after the conversation's own system text and
+ * a blank line (or where that text says <tool_def_sep>): the list, one
+ * tojson'd tool a line, and the template's usage guidelines. A call is
+ * <function name="N"><param name="K">V</param></function>, a newline ahead
+ * of each but a first one that opens the turn, a value written as Python's
+ * str() would - True, ['a', 'b'] - and a string holding <, & or a newline
+ * wrapped in CDATA. Results go back as <tool_response> blocks in a user turn,
+ * a run of them merged, and a user turn that is only a <tool_response> is not
+ * the last question when the 1B decides which reasoning to keep.
  */
+#define MINICPM_TOOLS_HEAD \
+    "# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>"
+#define MINICPM_TOOLS_TAIL \
+    "\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no " \
+    "function calls are needed, just answer normally and do not include any <function ... " \
+    "</function>.\n- When calling a function, return an XML object within <function ... " \
+    "</function> using:\n<function name=\"function-name\"><param name=\"param-name\">" \
+    "param-value</param></function>\n- param-value may be multi-line. If it contains <, & " \
+    "or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[" \
+    "...multi-line value...]]></param>"
+
+/* the Jinja's own test, untrimmed: content.startswith/endswith */
+static int minicpm_result_only(const char *m) {
+    size_t n = strlen(m);
+    return n >= 31 && !strncmp(m, "<tool_response>", 15) && !strcmp(m + n - 16, "</tool_response>");
+}
+
+static void app_calls_minicpm(pn_chat *c, const msg *m, const char *body) {
+    for (int k = 0; k < m->n_calls; k++) {
+        if (k || *body) app(c, "\n");
+        app(c, "<function name=\"");
+        app(c, m->calls[k].name);
+        app(c, "\">");
+        pn_json_doc d;
+        if (parse_copy(&d, m->calls[k].args)) {
+            pn_json_node *a = pn_json_root(&d);
+            pn_str s = {0};
+            for (int i = a->kind == PNJ_OBJ ? a->first : -1; i >= 0; i = d.nodes[i].next) {
+                pn_json_node *v = &d.nodes[i];
+                pn_str_puts(&s, "<param name=\"");
+                pn_str_puts(&s, v->key ? v->key : "");
+                pn_str_puts(&s, "\">");
+                if (v->kind == PNJ_STR && strpbrk(v->v.str, "<&\n")) {
+                    pn_str_puts(&s, "<![CDATA[");
+                    pn_str_puts(&s, v->v.str);
+                    pn_str_puts(&s, "]]>");
+                } else if (v->kind == PNJ_OBJ || v->kind == PNJ_ARR) {
+                    pn_pyrepr(&s, &d, v);
+                } else {
+                    pn_pystr(&s, &d, v);
+                }
+                pn_str_puts(&s, "</param>");
+            }
+            if (s.n) app_n(c, s.p, s.n);
+            pn_str_free(&s);
+            pn_json_free(&d);
+        }
+        app(c, "</function>");
+    }
+}
 
 /* Split an assistant turn at its reasoning block. Returns the answer, and
  * points *think at the reasoning, which lies between the last <think> and the
@@ -269,15 +330,59 @@ static const char *split_think(const char *m, const char **think, size_t *think_
 static void render_chatml_think_x(pn_chat *c, int gen, int keep_all) {
     app(c, "<s>");
     const char *sys = lead_system(c);
-    if (sys) app_turn(c, "system", sys);
+    if (c->tools) {
+        pn_json_doc d;
+        pn_str defs = {0};
+        pn_str_puts(&defs, MINICPM_TOOLS_HEAD);
+        if (parse_copy(&d, c->tools)) {
+            for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next) {
+                pn_str_puts(&defs, "\n");
+                pn_dumps(&defs, &d, &d.nodes[i]);
+            }
+            pn_json_free(&d);
+        }
+        pn_str_puts(&defs, MINICPM_TOOLS_TAIL);
+        app(c, IM_START "system\n");
+        const char *at = sys ? strstr(sys, "<tool_def_sep>") : NULL;
+        if (at) {
+            /* every <tool_def_sep> becomes the definitions */
+            for (const char *p = sys; ; ) {
+                at = strstr(p, "<tool_def_sep>");
+                if (!at) { app(c, p); break; }
+                app_n(c, p, (size_t)(at - p));
+                app_n(c, defs.p, defs.n);
+                p = at + 14;
+            }
+        } else if (sys) {
+            app(c, sys); app(c, "\n\n"); app_n(c, defs.p, defs.n);
+        } else {
+            app_n(c, defs.p, defs.n);
+        }
+        app(c, IM_END "\n");
+        pn_str_free(&defs);
+    } else if (sys) {
+        app_turn(c, "system", sys);
+    }
     /* the last user turn: assistant turns before it are history, anything
      * after it is a reply in progress */
     int last_q = c->n - 1;
     for (int i = c->n - 1; i >= 0; i--)
-        if (!strcmp(c->msgs[i].role, "user")) { last_q = i; break; }
+        if (!strcmp(c->msgs[i].role, "user") && !minicpm_result_only(c->msgs[i].content)) {
+            last_q = i;
+            break;
+        }
     for (int i = 0; i < c->n; i++) {
         const char *r = c->msgs[i].role, *m = c->msgs[i].content;
         if (!strcmp(r, "system") && i == 0) continue;
+        if (!strcmp(r, "tool")) {
+            /* results go back inside a user turn, a run of them merged */
+            if (i == 0 || strcmp(c->msgs[i - 1].role, "tool")) app(c, IM_START "user");
+            app(c, "\n<tool_response>\n");
+            app(c, m);
+            app(c, "\n</tool_response>");
+            if (tool_run_ends(c, i)) app(c, IM_END "\n");
+            continue;
+        }
         if (!strcmp(r, "assistant")) {
             const char *think; size_t think_len;
             const char *body = split_think(m, &think, &think_len);
@@ -295,6 +400,7 @@ static void render_chatml_think_x(pn_chat *c, int gen, int keep_all) {
             } else {
                 app(c, body);
             }
+            app_calls_minicpm(c, &c->msgs[i], body);
             app(c, IM_END); app(c, "\n");
         } else {
             app_turn(c, r, m);

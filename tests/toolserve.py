@@ -42,7 +42,7 @@ TIME = {"type": "function", "function": {
 
 # Templates whose replay of the model's turn is not what it wrote, so that the
 # agent's next request cannot keep its call (see check)
-RESPELL = ("lfm2", "lfm2+think")
+RESPELL = ("lfm2", "lfm2+think", "chatml+think")
 
 bad = 0
 answered = 0    # requests the current server has answered with a 200
@@ -238,8 +238,9 @@ def check(pinfer, model):
             # wrote it cannot keep the call: LFM2.5-350M and 1.2B quote a
             # string argument with " and their Jinja with '; a family that
             # always reasons (LFM2.5-2.6B) loses the reasoning, which a client
-            # does not send back. Then the tool block is what is kept, as for
-            # a new question.
+            # does not send back; MiniCPM5-1B's replay of a past turn leaves
+            # out the empty think block its generation prompt ends in. Then
+            # the tool block is what is kept, as for a new question.
             chat = models["data"][0]["pinfer"]["chat"]
             want = new_q if chat in RESPELL else p1
             if k < want:

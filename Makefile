@@ -413,9 +413,10 @@ check-json: tests/jsoncheck
 
 # Tool calls, on one model per call format this build constrains: Qwen3.5's
 # tagged parameters, Granite 4.0's Hermes JSON, LFM2.5's Python calls, Gemma
-# 4's dialect (docs/tool-calling.md). The unit half needs no model and always
-# runs.
-TOOL_MODELS := qwen3.5-0.8b.pnf granite-4.0-1b.pnf lfm2.5-350m.pnf gemma-4-e2b.pnf
+# 4's dialect, MiniCPM5's attributes and CDATA (docs/tool-calling.md). The
+# unit half needs no model and always runs.
+TOOL_MODELS := qwen3.5-0.8b.pnf granite-4.0-1b.pnf lfm2.5-350m.pnf gemma-4-e2b.pnf \
+               minicpm5-1b.pnf
 
 tests/toolcheck: tests/toolcheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/toolcheck.c $(ENGINE_OBJ) $(LDFLAGS)
