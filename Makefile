@@ -12,6 +12,7 @@
 #   make check-snap               snapshot / restore over the model files
 #   make check-json               JSON mode: the automaton, then real answers
 #   make check-tools              tool calls: the template's replay, real calls
+#   make check-det                the same request twice is the same bits, cold or warm
 #   make check-md-sanitize        the chat Markdown renderer under ASan/UBSan
 #   make check-kquant             the CUDA K-quant encoder writes numpy's bytes
 #   make check-native             the rest, on the board
@@ -262,7 +263,7 @@ tests/draftbench: tests/draftbench.c $(ENGINE_OBJ)
 tests/jsoncheck: tests/jsoncheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/jsoncheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
-check: check-c check-snap check-json check-tools check-adapters check-python
+check: check-c check-snap check-json check-tools check-det check-adapters check-python
 
 # The half that needs nothing but a compiler, and so runs anywhere: the fp16
 # converter, every kernel against ref, and the chat's Markdown renderer. None
@@ -433,6 +434,24 @@ check-tools: tests/toolcheck pinfer
 	  python3 tests/toolserve.py ./pinfer $$have; \
 	else echo "check-tools: no python3 - skipping tests/toolserve.py"; fi
 
+# Determinism, on whatever backend this build has: the same prompt through
+# `pinfer logits --dump` twenty times must hash the same, and requests asked
+# cold, warm and around a neighbour through `pinfer serve` must give the same
+# logprobs (tests/detcheck.py, standard library only). Both files failed it
+# on the tree before prompts took the panel's order on every backend: SmolLM2
+# 135M (q8_0) on avx2 and on neon-dp, Granite 4.0 350M (q6_k) on avx2. About
+# 15 s on the desktop or a Pi 5.
+DET_MODELS := smollm2-135m.pnf granite-4.0-350m.pnf
+
+check-det: pinfer
+	@set -e; have=""; \
+	for f in $(DET_MODELS); do \
+	  [ -f "$(MODELS)/$$f" ] && have="$$have $(MODELS)/$$f"; \
+	done; \
+	if [ -z "$$have" ]; then echo "check: no model in $(MODELS) for check-det - skipping"; exit 0; fi; \
+	if command -v python3 >/dev/null 2>&1; then python3 tests/detcheck.py ./pinfer $$have; \
+	else echo "check-det: no python3 - skipping tests/detcheck.py"; fi
+
 # The adapters the examples ship, each loaded by the engine onto the base it
 # names. A .pna records its base's payload digest and core/adapters.c refuses
 # any other file, so re-converting or repacking a base silently strands every
@@ -492,4 +511,4 @@ clean:
 	      tests/mdcheck tests/mdcheck-san
 
 -include $(wildcard core/*.d arch/*.d backend/*/*.d tests/kref.d)
-.PHONY: clean check check-c check-md-sanitize check-inline check-snap check-json check-tools check-adapters check-kquant check-python check-native remote
+.PHONY: clean check check-c check-md-sanitize check-inline check-snap check-json check-tools check-det check-adapters check-kquant check-python check-native remote
