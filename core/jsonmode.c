@@ -848,6 +848,14 @@ int sc_key_next(const sc_state *st) {
     return 0;
 }
 
+/* A key of an object no schema walks, about to start or being written. */
+int sc_free_key(const sc_state *st) {
+    const sc_frame *f = st->sp >= 0 ? &st->f[st->sp] : NULL;
+    if (!f || f->kind != SF_LEAF) return 0;
+    return f->g.phase == JP_KEY || f->g.phase == JP_KSTR
+        || (f->g.phase == JP_FIRST && jm_ctx(&f->g) == JC_OBJ);
+}
+
 int sc_free_string(const sc_state *st) {
     const sc_frame *top = st->sp >= 0 ? &st->f[st->sp] : NULL;
     return top && top->kind == SF_LEAF && (top->g.phase == JP_STR || top->g.phase == JP_KSTR);

@@ -617,6 +617,7 @@ static void cost(const char *path) {
         steps = 0;
         for (int k = 0; k < nr; k++) {
             char *turn = rendered_turn(&m, k, 1);
+            if (!turn || !strstr(turn, REPLAY[k].name)) { free(turn); continue; }  /* SmolLM3 */
             int32_t toks[2048];
             int n = pn_tok_encode(m.tok, turn, -1, toks, 2048);
             pn_tool_mode *tm = mode(tt, &d, PN_TOOLS_REQUIRED, NULL, 1);
@@ -635,7 +636,8 @@ static void cost(const char *path) {
         double us = (pn_time_ms() - t0) * 1000.0 / steps;
         if (!best || us < best) { best = us; worst = slow * 1000.0; }
     }
-    printf("cost %s: the mask %.0f us per step on average over %d steps of replayed calls, "
+    if (!steps) printf("skip --cost %s: the template replays no call to time\n", path);
+    else printf("cost %s: the mask %.0f us per step on average over %d steps of replayed calls, "
            "%.0f us at worst; %.1f%% of a %.2f ms decode step\n",
            path, best, steps, worst, 100.0 * best / (step * 1000.0), step);
     free(lg);

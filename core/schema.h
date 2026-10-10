@@ -91,5 +91,7 @@ int        sc_in_string(const sc_schema *sc, const sc_state *st);
 int        sc_free_string(const sc_state *st);
 /* The next byte opens a key, which a bare-key dialect does not quote. */
 int        sc_key_next(const sc_state *st);
+/* ...of an object no schema walks, or inside such a key. */
+int        sc_free_key(const sc_state *st);
 
 #endif

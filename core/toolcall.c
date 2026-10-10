@@ -269,7 +269,7 @@ struct pn_tool_table {
     uint32_t *off;
     uint16_t *len;
     uint8_t  *first;
-    uint64_t *raw_plain, *json_plain, *added, *scaf;
+    uint64_t *raw_plain, *json_plain, *key_plain, *added, *scaf;
     double    build_ms;
 };
 
@@ -311,6 +311,7 @@ pn_tool_table *pn_tool_table_new(pn_model *m) {
     t->first = pn_alloc(t->vocab);
     t->raw_plain = pn_alloc((size_t)t->words * sizeof(uint64_t));
     t->json_plain = pn_alloc((size_t)t->words * sizeof(uint64_t));
+    t->key_plain = pn_alloc((size_t)t->words * sizeof(uint64_t));
     t->added = pn_alloc((size_t)t->words * sizeof(uint64_t));
     t->scaf = pn_alloc((size_t)t->words * sizeof(uint64_t));
     if (open >= 0) bit_set(t->scaf, (uint32_t)open);
@@ -340,6 +341,7 @@ pn_tool_table *pn_tool_table_new(pn_model *m) {
         }
         if (raw && syn->tagged && syn->val_end) bit_set(t->raw_plain, v);
         if (js) bit_set(t->json_plain, v);
+        if (js && !memchr(buf, ':', (size_t)len)) bit_set(t->key_plain, v);
     }
     t->build_ms = pn_time_ms() - t0;
     return t;
@@ -348,7 +350,7 @@ pn_tool_table *pn_tool_table_new(pn_model *m) {
 void pn_tool_table_free(pn_tool_table *t) {
     if (!t) return;
     free(t->bytes); free(t->off); free(t->len); free(t->first);
-    free(t->raw_plain); free(t->json_plain); free(t->added); free(t->scaf); free(t);
+    free(t->raw_plain); free(t->json_plain); free(t->key_plain); free(t->added); free(t->scaf); free(t);
 }
 
 double pn_tool_table_ms(const pn_tool_table *t) { return t->build_ms; }
@@ -1151,6 +1153,10 @@ void pn_tool_mode_mask(pn_tool_mode *tm, float *logits) {
     const char *e = raw && s->cd == 2 ? t->cdata_end : t->syn->val_end;
     unsigned char next_end = raw ? (unsigned char)e[s->term] : 0;
     int free_str = s->st == TS_JSON && sc_free_string(&s->w) && !s->esc && !s->key;
+    /* a bare Gemma key in an object the schema leaves free: any token with no
+     * quote, backslash, control byte or ':' starts or continues it - 13 ms a
+     * step on Gemma 4's 262k vocabulary run token by token (toolcheck --cost) */
+    int free_key = s->st == TS_JSON && t->syn->vd == VD_GEMMA && !s->vq && sc_free_key(&s->w);
     for (uint32_t v = 0; v < V; v++) {
         if (logits[v] == -INFINITY) continue;
         uint32_t len = t->len[v];
@@ -1163,6 +1169,7 @@ void pn_tool_mode_mask(pn_tool_mode *tm, float *logits) {
         if (!len || (!text && bit(t->added, v))) { logits[v] = -INFINITY; continue; }
         if (raw && bit(t->raw_plain, v) && (!s->term || t->first[v] != next_end)) continue;
         if (free_str && bit(t->json_plain, v)) continue;
+        if (free_key && bit(t->key_plain, v) && t->first[v] != '}') continue;
         if (!first_ok[t->first[v]]) { logits[v] = -INFINITY; continue; }
         if (len > 1 && !tc_try(tm, s, (const unsigned char *)t->bytes + t->off[v], (int)len))
             logits[v] = -INFINITY;
