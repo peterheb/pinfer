@@ -27,10 +27,18 @@
 
 /* A call an assistant turn made: the tool's name and its arguments as the
  * JSON text the client sent back, which Granite replays verbatim and Qwen3.5
- * parses to replay member by member. */
-typedef struct { char *name, *args; } call;
+ * parses to replay member by member, and the id the client routes its result
+ * by. */
+typedef struct { char *name, *args, *id; } call;
 
-typedef struct { char *role, *content; call *calls; int n_calls; } msg;
+/* A tool result also says which call it answers - by the call's id, or by
+ * the tool's name - which Gemma 4 writes back beside it. */
+typedef struct {
+    char *role, *content;
+    call *calls;
+    int   n_calls;
+    char *call_id, *tool_name;
+} msg;
 
 struct pn_chat {
     uint32_t id;
@@ -58,8 +66,10 @@ void pn_chat_free(pn_chat *c) {
 void pn_chat_reset(pn_chat *c) {
     for (int i = 0; i < c->n; i++) {
         msg *m = &c->msgs[i];
-        for (int k = 0; k < m->n_calls; k++) { free(m->calls[k].name); free(m->calls[k].args); }
-        free(m->calls); free(m->role); free(m->content);
+        for (int k = 0; k < m->n_calls; k++) {
+            free(m->calls[k].name); free(m->calls[k].args); free(m->calls[k].id);
+        }
+        free(m->calls); free(m->role); free(m->content); free(m->call_id); free(m->tool_name);
     }
     c->n = 0;
 }
@@ -75,13 +85,41 @@ void pn_chat_add(pn_chat *c, const char *role, const char *content) {
     m->content = strdup(content);
 }
 
-void pn_chat_add_call(pn_chat *c, const char *name, const char *arguments) {
+void pn_chat_add_call(pn_chat *c, const char *name, const char *arguments, const char *id) {
     if (!c->n) return;
     msg *m = &c->msgs[c->n - 1];
     m->calls = realloc(m->calls, (size_t)(m->n_calls + 1) * sizeof *m->calls);
     m->calls[m->n_calls].name = strdup(name);
     m->calls[m->n_calls].args = strdup(arguments && *arguments ? arguments : "{}");
+    m->calls[m->n_calls].id = id ? strdup(id) : NULL;
     m->n_calls++;
+}
+
+void pn_chat_set_result_of(pn_chat *c, const char *call_id, const char *name) {
+    if (!c->n) return;
+    msg *m = &c->msgs[c->n - 1];
+    free(m->call_id); free(m->tool_name);
+    m->call_id = call_id ? strdup(call_id) : NULL;
+    m->tool_name = name ? strdup(name) : NULL;
+}
+
+void pn_chat_add_tool_fields(pn_chat *c, pn_json_doc *d, pn_json_node *m) {
+    /* a call's arguments as OpenAI sends them, a JSON string, or as
+     * transformers takes them (and some clients send them), an object */
+    pn_json_node *tc = pn_json_get(d, m, "tool_calls");
+    for (int k = tc && tc->kind == PNJ_ARR ? tc->first : -1; k >= 0; k = d->nodes[k].next) {
+        pn_json_node *f = pn_json_get(d, &d->nodes[k], "function");
+        pn_json_node *a = pn_json_get(d, f, "arguments");
+        pn_str args = {0};
+        if (a && a->kind == PNJ_STR) pn_str_puts(&args, a->v.str);
+        else if (a) pn_dumps(&args, d, a);
+        pn_chat_add_call(c, pn_json_str(d, f, "name", ""), args.p ? args.p : "{}",
+                         pn_json_str(d, &d->nodes[k], "id", NULL));
+        pn_str_free(&args);
+    }
+    if (pn_json_get(d, m, "tool_call_id") || pn_json_get(d, m, "name"))
+        pn_chat_set_result_of(c, pn_json_str(d, m, "tool_call_id", NULL),
+                              pn_json_str(d, m, "name", NULL));
 }
 
 /* Parse a copy of JSON text the chat keeps, for a template that iterates over
@@ -106,8 +144,15 @@ void pn_chat_set_tools(pn_chat *c, const char *tools) {
  * no tools were given, and the server turns the request away rather than
  * send a model a prompt without the tools it was asked to use. */
 int pn_chat_tools(uint32_t chat_id) {
-    return chat_id == PN_CHAT_QWEN35 || chat_id == PN_CHAT_GRANITE ||
-           chat_id == PN_CHAT_GRANITE42 || chat_id == PN_CHAT_MIMO;
+    switch (chat_id) {
+    case PN_CHAT_QWEN35: case PN_CHAT_GRANITE: case PN_CHAT_GRANITE42: case PN_CHAT_MIMO:
+    case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: case PN_CHAT_GEMMA4:
+    case PN_CHAT_CHATML_THINK: case PN_CHAT_CHATML_THINK_ALL: case PN_CHAT_SPARK:
+    case PN_CHAT_SMOLLM3: case PN_CHAT_K2: case PN_CHAT_K2_NOBOS:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 void pn_chat_set_thinking(pn_chat *c, int on) { c->thinking = on; }
@@ -147,20 +192,23 @@ static void app_turn(pn_chat *c, const char *role, const char *content) {
     app_turn_n(c, role, content, strlen(content));
 }
 
-/* Each of the request's tools as tojson writes it, `sep` in front of each. */
-static void app_tools_json(pn_chat *c, const char *sep) {
+/* Each of the request's tools as tojson writes it, `sep` in front of each but
+ * the first, which gets `sep0`. */
+static void app_tools_json2(pn_chat *c, const char *sep0, const char *sep) {
     pn_json_doc d;
     if (!c->tools || !parse_copy(&d, c->tools)) return;
     pn_json_node *t = pn_json_root(&d);
     pn_str s = {0};
     for (int i = t->first; i >= 0; i = d.nodes[i].next) {
-        pn_str_puts(&s, sep);
+        pn_str_puts(&s, i == t->first ? sep0 : sep);
         pn_dumps(&s, &d, &d.nodes[i]);
     }
     if (s.n) app_n(c, s.p, s.n);
     pn_str_free(&s);
     pn_json_free(&d);
 }
+
+static void app_tools_json(pn_chat *c, const char *sep) { app_tools_json2(c, sep, sep); }
 
 /* Whether message i is the last one, or the next one is not a tool result:
  * where a run of results, merged into one turn, ends. */
@@ -196,7 +244,67 @@ static const char *lead_system(pn_chat *c) {
  * converter reads which of the two a checkpoint carries and records
  * chatml+think or chatml+think-all; the ids differ on any conversation with
  * an assistant turn in it, which is every conversation but the first.
+ *
+ * Tools go into the system turn after the conversation's own system text and
+ * a blank line (or where that text says <tool_def_sep>): the list, one
+ * tojson'd tool a line, and the template's usage guidelines. A call is
+ * <function name="N"><param name="K">V</param></function>, a newline ahead
+ * of each but a first one that opens the turn, a value written as Python's
+ * str() would - True, ['a', 'b'] - and a string holding <, & or a newline
+ * wrapped in CDATA. Results go back as <tool_response> blocks in a user turn,
+ * a run of them merged, and a user turn that is only a <tool_response> is not
+ * the last question when the 1B decides which reasoning to keep.
  */
+#define MINICPM_TOOLS_HEAD \
+    "# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>"
+#define MINICPM_TOOLS_TAIL \
+    "\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no " \
+    "function calls are needed, just answer normally and do not include any <function ... " \
+    "</function>.\n- When calling a function, return an XML object within <function ... " \
+    "</function> using:\n<function name=\"function-name\"><param name=\"param-name\">" \
+    "param-value</param></function>\n- param-value may be multi-line. If it contains <, & " \
+    "or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[" \
+    "...multi-line value...]]></param>"
+
+/* the Jinja's own test, untrimmed: content.startswith/endswith */
+static int minicpm_result_only(const char *m) {
+    size_t n = strlen(m);
+    return n >= 31 && !strncmp(m, "<tool_response>", 15) && !strcmp(m + n - 16, "</tool_response>");
+}
+
+static void app_calls_minicpm(pn_chat *c, const msg *m, const char *body) {
+    for (int k = 0; k < m->n_calls; k++) {
+        if (k || *body) app(c, "\n");
+        app(c, "<function name=\"");
+        app(c, m->calls[k].name);
+        app(c, "\">");
+        pn_json_doc d;
+        if (parse_copy(&d, m->calls[k].args)) {
+            pn_json_node *a = pn_json_root(&d);
+            pn_str s = {0};
+            for (int i = a->kind == PNJ_OBJ ? a->first : -1; i >= 0; i = d.nodes[i].next) {
+                pn_json_node *v = &d.nodes[i];
+                pn_str_puts(&s, "<param name=\"");
+                pn_str_puts(&s, v->key ? v->key : "");
+                pn_str_puts(&s, "\">");
+                if (v->kind == PNJ_STR && strpbrk(v->v.str, "<&\n")) {
+                    pn_str_puts(&s, "<![CDATA[");
+                    pn_str_puts(&s, v->v.str);
+                    pn_str_puts(&s, "]]>");
+                } else if (v->kind == PNJ_OBJ || v->kind == PNJ_ARR) {
+                    pn_pyrepr(&s, &d, v);
+                } else {
+                    pn_pystr(&s, &d, v);
+                }
+                pn_str_puts(&s, "</param>");
+            }
+            if (s.n) app_n(c, s.p, s.n);
+            pn_str_free(&s);
+            pn_json_free(&d);
+        }
+        app(c, "</function>");
+    }
+}
 
 /* Split an assistant turn at its reasoning block. Returns the answer, and
  * points *think at the reasoning, which lies between the last <think> and the
@@ -223,15 +331,59 @@ static const char *split_think(const char *m, const char **think, size_t *think_
 static void render_chatml_think_x(pn_chat *c, int gen, int keep_all) {
     app(c, "<s>");
     const char *sys = lead_system(c);
-    if (sys) app_turn(c, "system", sys);
+    if (c->tools) {
+        pn_json_doc d;
+        pn_str defs = {0};
+        pn_str_puts(&defs, MINICPM_TOOLS_HEAD);
+        if (parse_copy(&d, c->tools)) {
+            for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next) {
+                pn_str_puts(&defs, "\n");
+                pn_dumps(&defs, &d, &d.nodes[i]);
+            }
+            pn_json_free(&d);
+        }
+        pn_str_puts(&defs, MINICPM_TOOLS_TAIL);
+        app(c, IM_START "system\n");
+        const char *at = sys ? strstr(sys, "<tool_def_sep>") : NULL;
+        if (at) {
+            /* every <tool_def_sep> becomes the definitions */
+            for (const char *p = sys; ; ) {
+                at = strstr(p, "<tool_def_sep>");
+                if (!at) { app(c, p); break; }
+                app_n(c, p, (size_t)(at - p));
+                app_n(c, defs.p, defs.n);
+                p = at + 14;
+            }
+        } else if (sys) {
+            app(c, sys); app(c, "\n\n"); app_n(c, defs.p, defs.n);
+        } else {
+            app_n(c, defs.p, defs.n);
+        }
+        app(c, IM_END "\n");
+        pn_str_free(&defs);
+    } else if (sys) {
+        app_turn(c, "system", sys);
+    }
     /* the last user turn: assistant turns before it are history, anything
      * after it is a reply in progress */
     int last_q = c->n - 1;
     for (int i = c->n - 1; i >= 0; i--)
-        if (!strcmp(c->msgs[i].role, "user")) { last_q = i; break; }
+        if (!strcmp(c->msgs[i].role, "user") && !minicpm_result_only(c->msgs[i].content)) {
+            last_q = i;
+            break;
+        }
     for (int i = 0; i < c->n; i++) {
         const char *r = c->msgs[i].role, *m = c->msgs[i].content;
         if (!strcmp(r, "system") && i == 0) continue;
+        if (!strcmp(r, "tool")) {
+            /* results go back inside a user turn, a run of them merged */
+            if (i == 0 || strcmp(c->msgs[i - 1].role, "tool")) app(c, IM_START "user");
+            app(c, "\n<tool_response>\n");
+            app(c, m);
+            app(c, "\n</tool_response>");
+            if (tool_run_ends(c, i)) app(c, IM_END "\n");
+            continue;
+        }
         if (!strcmp(r, "assistant")) {
             const char *think; size_t think_len;
             const char *body = split_think(m, &think, &think_len);
@@ -249,6 +401,7 @@ static void render_chatml_think_x(pn_chat *c, int gen, int keep_all) {
             } else {
                 app(c, body);
             }
+            app_calls_minicpm(c, &c->msgs[i], body);
             app(c, IM_END); app(c, "\n");
         } else {
             app_turn(c, r, m);
@@ -266,19 +419,71 @@ static void render_chatml_think_all(pn_chat *c, int gen) { render_chatml_think_x
 /* ---------------------------------------------------------------- spark -- */
 /* Spark-X2.5: no ChatML at all, a default system prompt that is part of the
  * template rather than of the application, and a </think> that closes an
- * empty reasoning block when thinking is off. */
+ * empty reasoning block when thinking is off.
+ *
+ * Tools follow the default prompt with no newline between ("assistant.##
+ * Tools"), each tool's `function` tojson'd on a line of its own; the
+ * conversation's system text, when it has any, comes after them. A call is
+ * GLM's shape, <tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>
+ * </tool_call>, every tag an added token and calls back to back, a value that
+ * is not a string tojson'd. Results go in a <|Tool|> turn, one
+ * <tool_response> each, a run of them merged. */
 static void render_spark(pn_chat *c, int gen) {
     app(c, SPARK_SOS "<|System|>\nyou are a helpful assistant.");
+    if (c->tools) {
+        pn_json_doc d;
+        app(c, "## Tools\nYou have access to the following functions:\n<tools>");
+        if (parse_copy(&d, c->tools)) {
+            pn_str s = {0};
+            for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next) {
+                pn_json_node *fn = pn_json_get(&d, &d.nodes[i], "function");
+                pn_str_puts(&s, "\n");
+                if (fn) pn_dumps(&s, &d, fn);
+                else pn_str_puts(&s, "null");
+            }
+            app_n(c, s.p, s.n);
+            pn_str_free(&s);
+            pn_json_free(&d);
+        }
+        app(c, "\n</tools>");
+    }
     const char *sys = lead_system(c);
-    if (sys) { app(c, "\n\n"); app(c, sys); }
+    if (sys && *sys) { app(c, "\n\n"); app(c, sys); }
     app(c, SPARK_EOS);
     for (int i = 0; i < c->n; i++) {
-        const char *r = c->msgs[i].role, *m = c->msgs[i].content;
+        const msg *mm = &c->msgs[i];
+        const char *r = mm->role, *m = mm->content;
         if (!strcmp(r, "system")) {
             if (i == 0) continue;            /* consumed by the block above */
             app(c, SPARK_SOS "<|System|>\n"); app(c, m); app(c, SPARK_EOS);
         } else if (!strcmp(r, "assistant")) {
-            app(c, SPARK_SOS "<|Bot|></think>"); app(c, m); app(c, SPARK_EOS);
+            app(c, SPARK_SOS "<|Bot|></think>"); app(c, m);
+            for (int k = 0; k < mm->n_calls; k++) {
+                app(c, "<tool_call>");
+                app(c, mm->calls[k].name);
+                pn_json_doc d;
+                if (parse_copy(&d, mm->calls[k].args)) {
+                    pn_json_node *a = pn_json_root(&d);
+                    pn_str s = {0};
+                    for (int j = a->kind == PNJ_OBJ ? a->first : -1; j >= 0; j = d.nodes[j].next) {
+                        pn_str_puts(&s, "<arg_key>");
+                        pn_str_puts(&s, d.nodes[j].key ? d.nodes[j].key : "");
+                        pn_str_puts(&s, "</arg_key><arg_value>");
+                        if (d.nodes[j].kind == PNJ_STR) pn_str_puts(&s, d.nodes[j].v.str);
+                        else pn_dumps(&s, &d, &d.nodes[j]);
+                        pn_str_puts(&s, "</arg_value>");
+                    }
+                    if (s.n) app_n(c, s.p, s.n);
+                    pn_str_free(&s);
+                    pn_json_free(&d);
+                }
+                app(c, "</tool_call>");
+            }
+            app(c, SPARK_EOS);
+        } else if (!strcmp(r, "tool")) {
+            if (i == 0 || strcmp(c->msgs[i - 1].role, "tool")) app(c, SPARK_SOS "<|Tool|>");
+            app(c, "<tool_response>"); app(c, m); app(c, "</tool_response>");
+            if (tool_run_ends(c, i)) app(c, SPARK_EOS);
         } else {
             app(c, SPARK_SOS "<|User|>"); app(c, m); app(c, SPARK_EOS);
         }
@@ -308,8 +513,15 @@ static void render_chatml(pn_chat *c, int gen) {
  * emitted only when there is one, and it is lifted out of the message list
  * rather than rendered in place; and only the newest assistant turn keeps the
  * reasoning it was generated with - an older one is replayed as its answer
- * alone. Tool calls are part of the same template and are deliberately left
- * out here.
+ * alone.
+ *
+ * Tools go at the end of the system turn as "List of tools: [...]", each
+ * tojson'd, a newline after the conversation's own system text when it has
+ * any. A call is a Python list after the turn's text,
+ * <|tool_call_start|>[f(k='v', n=4), g()]<|tool_call_end|> (each argument as
+ * pn_tool_args_py spells it), and a result is a turn of role "tool".
+ * LFM2.5-230M's Jinja is an older revision that neither escapes a string
+ * argument nor writes a list as JSON; this is the 350M's, 1.2B's and 2.6B's.
  *
  * LFM2.5-2.6B is the same template with two lines changed, and both change
  * the ids. It "always thinks before it answers" (its model card): the
@@ -335,10 +547,41 @@ static const char *after_think(const char *m, size_t *len) {
     return b;
 }
 
+/* An assistant turn's calls, in one Python list. */
+static void app_calls_lfm2(pn_chat *c, const msg *m) {
+    if (!m->n_calls) return;
+    app(c, "<|tool_call_start|>[");
+    for (int k = 0; k < m->n_calls; k++) {
+        if (k) app(c, ", ");
+        app(c, m->calls[k].name);
+        app(c, "(");
+        pn_json_doc d;
+        if (parse_copy(&d, m->calls[k].args)) {
+            if (pn_json_root(&d)->kind == PNJ_OBJ) {
+                pn_str s = {0};
+                pn_tool_args_py(&s, &d, pn_json_root(&d));
+                if (s.n) app_n(c, s.p, s.n);
+                pn_str_free(&s);
+            }
+            pn_json_free(&d);
+        }
+        app(c, ")");
+    }
+    app(c, "]<|tool_call_end|>");
+}
+
 static void render_lfm2_x(pn_chat *c, int gen, int always_think) {
     app(c, "<|startoftext|>");
     const char *sys = lead_system(c);
-    if (sys && *sys) app_turn(c, "system", sys);
+    if (c->tools) {
+        app(c, IM_START "system\n");
+        if (sys && *sys) { app(c, sys); app(c, "\n"); }
+        app(c, "List of tools: [");
+        app_tools_json2(c, "", ", ");
+        app(c, "]" IM_END "\n");
+    } else if (sys && *sys) {
+        app_turn(c, "system", sys);
+    }
     /* which assistant turns keep their reasoning: the newest one (LFM2.5
      * instruct), or those after the last user turn (LFM2.5-2.6B) */
     int keep_from = -1, last_a = -1;
@@ -350,7 +593,14 @@ static void render_lfm2_x(pn_chat *c, int gen, int always_think) {
         if (i == 0 && sys) continue;
         const char *r = c->msgs[i].role, *m = c->msgs[i].content;
         int keep = always_think ? i > keep_from : i == last_a;
-        if (!strcmp(r, "assistant") && !keep) {
+        if (!strcmp(r, "assistant") && c->msgs[i].n_calls) {
+            size_t n = strlen(m);
+            const char *body = keep ? m : after_think(m, &n);
+            app(c, IM_START "assistant\n");
+            app_n(c, body, n);
+            app_calls_lfm2(c, &c->msgs[i]);
+            app(c, IM_END "\n");
+        } else if (!strcmp(r, "assistant") && !keep) {
             size_t n;
             const char *body = after_think(m, &n);
             app_turn_n(c, r, body, n);
@@ -870,6 +1120,19 @@ static char *cut_all(const char *s, const char *pat) {
     return out;
 }
 
+/* With tools the system turn gains them, each as Python's repr - single
+ * quotes, False - and Hermes' instructions, and is closed, which it is not
+ * without them. A call is Hermes JSON, as Granite 4.0 writes it; the Jinja
+ * never replays one, so a past turn's calls are dropped from the prompt and
+ * only its text is kept, and a result is a user turn. */
+#define SMOLLM3_TOOLS_HEAD \
+    "### Tools\n\nYou may call one or more functions to assist with the user query.\n" \
+    "You are provided with function signatures within <tools></tools> XML tags:\n\n<tools>\n"
+#define SMOLLM3_TOOLS_TAIL \
+    "</tools>\n\nFor each function call, return a json object with function name and " \
+    "arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": " \
+    "<function-name>, \"arguments\": <args-json-object>}\n</tool_call>\n\n" IM_END "\n"
+
 static void render_smollm3(pn_chat *c, int gen) {
     const char *sys = lead_system(c);
     int think = c->thinking;
@@ -903,6 +1166,20 @@ static void render_smollm3(pn_chat *c, int gen) {
         app(c, "\n\n## Custom Instructions\n\n");
         if (custom && *custom) { app(c, custom); app(c, "\n\n"); }
         else app(c, think ? SMOLLM3_THINK_PROMPT : SMOLLM3_PLAIN_PROMPT);
+        /* the one place the system turn is closed: after a tool list */
+        pn_json_doc d;
+        if (c->tools && parse_copy(&d, c->tools)) {
+            pn_str t = {0};
+            pn_str_puts(&t, SMOLLM3_TOOLS_HEAD);
+            for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next) {
+                pn_pyrepr(&t, &d, &d.nodes[i]);
+                pn_str_puts(&t, "\n");
+            }
+            pn_str_puts(&t, SMOLLM3_TOOLS_TAIL);
+            app_n(c, t.p, t.n);
+            pn_str_free(&t);
+            pn_json_free(&d);
+        }
     }
     free(custom);
 
@@ -1081,6 +1358,56 @@ static void app_k2_assistant(pn_chat *c, const char *m) {
     app(c, m);
 }
 
+/* Tools. K2's template takes two keywords, tool_presentation_format
+ * (markdown, xml, json) and tool_call_format (xml, json, xml_typed), and its
+ * defaults - Markdown and xml - are what is rendered here, chosen by
+ * measurement (docs/tool-calling.md, "K2-Horizon"): with json calls the
+ * models wrote 0 of 10 selections right. The tools are Markdown inside
+ * <ifm|tools> (pn_k2_tools); a call is <ifm|tool_call>NAME then a
+ * <ifm|arg_key>K</ifm|arg_key> and <ifm|arg_value>V</ifm|arg_value> line per
+ * argument, a string raw and anything else tojson'd, all of a turn's calls
+ * in one <ifm|tool_calls> block after its text - on the 0.9B a newline
+ * between the two when there is text. A result is a turn of role "tool". */
+#define K2_TOOLS_HEAD \
+    K2_START "system\n# Tools\nYou may call one or more tools to assist with the user " \
+    "query.\n\nAvailable tools are:\n\n"
+#define K2_TOOLS_TAIL \
+    "\n\nWhen calling tools, you MUST follow the tool-call format below:\n\nWrap all " \
+    "tool calls in a single <ifm|tool_calls></ifm|tool_calls> block. For each call, write " \
+    "the function name at the start of <ifm|tool_call>, followed by paired <ifm|arg_key> " \
+    "and <ifm|arg_value> tags for each argument:\n\n<ifm|tool_calls>\n<ifm|tool_call>" \
+    "$FUNCTION_NAME\n<ifm|arg_key>$PARAMETER_NAME</ifm|arg_key>\n<ifm|arg_value>" \
+    "$PARAMETER_VALUE</ifm|arg_value>\n...\n</ifm|tool_call>\n</ifm|tool_calls>\n\n" \
+    "String and scalar parameters should be written as plain text. Array and object " \
+    "parameters should be written as JSON literals."
+
+static void app_calls_k2(pn_chat *c, const msg *m) {
+    pn_str s = {0};
+    pn_str_puts(&s, "<ifm|tool_calls>");
+    for (int k = 0; k < m->n_calls; k++) {
+        pn_str_puts(&s, "\n<ifm|tool_call>");
+        pn_str_puts(&s, m->calls[k].name);
+        pn_str_puts(&s, "\n");
+        pn_json_doc d;
+        if (parse_copy(&d, m->calls[k].args)) {
+            pn_json_node *a = pn_json_root(&d);
+            for (int i = a->kind == PNJ_OBJ ? a->first : -1; i >= 0; i = d.nodes[i].next) {
+                pn_str_puts(&s, "<ifm|arg_key>");
+                pn_str_puts(&s, d.nodes[i].key ? d.nodes[i].key : "");
+                pn_str_puts(&s, "</ifm|arg_key>\n<ifm|arg_value>");
+                if (d.nodes[i].kind == PNJ_STR) pn_str_puts(&s, d.nodes[i].v.str);
+                else pn_dumps(&s, &d, &d.nodes[i]);
+                pn_str_puts(&s, "</ifm|arg_value>\n");
+            }
+            pn_json_free(&d);
+        }
+        pn_str_puts(&s, "</ifm|tool_call>");
+    }
+    pn_str_puts(&s, "\n</ifm|tool_calls>");
+    app_n(c, s.p, s.n);
+    pn_str_free(&s);
+}
+
 /* one "<|ifm|im_start|>{role}\n{content}<|ifm|im_end|>" turn, no separator */
 static void app_k2_turn(pn_chat *c, const char *role, const char *content) {
     app(c, K2_START); app(c, role); app(c, "\n");
@@ -1096,12 +1423,26 @@ static void render_k2(pn_chat *c, int gen, int bos) {
     /* the lead system turn is lifted out of the message list; the Jinja emits
      * it whenever the first message is a system one, empty content included */
     int has_sys = c->n > 0 && !strcmp(c->msgs[0].role, "system");
-    if (has_sys) app_k2_turn(c, "system", c->msgs[0].content);
+    pn_json_doc d;
+    if (c->tools && parse_copy(&d, c->tools)) {
+        pn_str t = {0};
+        pn_str_puts(&t, K2_TOOLS_HEAD);
+        pn_k2_tools(&t, &d, pn_json_root(&d));
+        pn_str_puts(&t, K2_TOOLS_TAIL);
+        if (has_sys && *c->msgs[0].content) { pn_str_puts(&t, "\n\n"); pn_str_puts(&t, c->msgs[0].content); }
+        pn_str_puts(&t, K2_END);
+        app_n(c, t.p, t.n);
+        pn_str_free(&t);
+        pn_json_free(&d);
+    } else if (has_sys) {
+        app_k2_turn(c, "system", c->msgs[0].content);
+    }
     for (int i = 0; i < c->n; i++) {
         if (i == 0 && has_sys) continue;
         const char *r = c->msgs[i].role, *m = c->msgs[i].content;
         if (!strcmp(r, "assistant")) {
             app(c, K2_START); app(c, "assistant\n");
+            size_t at = c->buf_len;
             if (normalise) {
                 app_k2_assistant(c, m);
             } else {
@@ -1109,8 +1450,16 @@ static void render_k2(pn_chat *c, int gen, int bos) {
                 if (!strstr(m, K2_THINK_CLOSE)) app(c, K2_THINK_CLOSE);
                 app(c, m);
             }
+            if (c->msgs[i].n_calls) {
+                /* the 0.9B's newline between the turn's text and its calls */
+                const char *close = strstr(c->buf + at, "</ifm|think");
+                const char *text = close ? strchr(close, '>') + 1 : c->buf + at;
+                while (*text == '\n') text++;
+                if (normalise && *text) app(c, "\n");
+                app_calls_k2(c, &c->msgs[i]);
+            }
             app(c, K2_END);
-        } else if (!strcmp(r, "user") || !strcmp(r, "system")) {
+        } else if (!strcmp(r, "user") || !strcmp(r, "system") || !strcmp(r, "tool")) {
             app_k2_turn(c, r, m);
         }
     }
@@ -1215,6 +1564,17 @@ static void render_mimo(pn_chat *c, int gen) {
  *     second not opened.
  *   - the generation prompt is "<|turn>model\n" whatever thinking says; E2B
  *     writes no empty thought block with thinking off, so nothing follows.
+ *
+ * Tools are declarations in the system turn, <|tool>declaration:...<tool|>,
+ * in Gemma's own dialect (pn_gemma_decl). A call is <|tool_call>call:NAME{k:
+ * <|"|>v<|"|>,n:4}<tool_call|>, keys sorted and bare, and the model ends its
+ * turn there by writing <|tool_response>, one of its stop tokens. The results
+ * go back inside the same model turn, which stays open: each one
+ * <|tool_response>response:NAME{value:<|"|>...<|"|>}<tool_response|>, NAME the
+ * call's that has the result's tool_call_id, and the turn's text comes only
+ * after them. With results last there is no generation prompt at all - the
+ * model goes on in its open turn - or, with thinking on, a reopened
+ * "<|channel>thought\n" (see pn_chat_prompt_opens).
  */
 static size_t rtrim_ws(const char *s, size_t n) {
     while (n && isspace((unsigned char)s[n - 1])) n--;
@@ -1247,16 +1607,63 @@ static void app_gemma4_model(pn_chat *c, const char *m) {
     free(out);
 }
 
+/* A turn's calls, then the results that follow it in the conversation. Returns
+ * 1 for calls with no result yet, 2 for calls and their results, else 0. */
+static int app_gemma4_calls(pn_chat *c, int i) {
+    const msg *m = &c->msgs[i];
+    if (!m->n_calls) return 0;
+    pn_str s = {0};
+    for (int k = 0; k < m->n_calls; k++) {
+        pn_str_puts(&s, "<|tool_call>call:");
+        pn_str_puts(&s, m->calls[k].name);
+        pn_json_doc d;
+        int obj = parse_copy(&d, m->calls[k].args);
+        if (obj && pn_json_root(&d)->kind == PNJ_OBJ) pn_gemma_value(&s, &d, pn_json_root(&d), 0);
+        else pn_str_puts(&s, "{}");
+        if (obj) pn_json_free(&d);
+        pn_str_puts(&s, "<tool_call|>");
+    }
+    int got = 1;
+    for (int j = i + 1; j < c->n && !strcmp(c->msgs[j].role, "tool"); j++, got = 2) {
+        const msg *t = &c->msgs[j];
+        const char *name = t->tool_name && *t->tool_name ? t->tool_name : "unknown";
+        for (int k = 0; k < m->n_calls; k++)
+            if (m->calls[k].id && t->call_id && !strcmp(m->calls[k].id, t->call_id))
+                name = m->calls[k].name;
+        pn_str_puts(&s, "<|tool_response>response:");
+        pn_str_puts(&s, name);
+        pn_str_puts(&s, "{value:<|\"|>");
+        pn_str_puts(&s, t->content);
+        pn_str_puts(&s, "<|\"|>}<tool_response|>");
+    }
+    app_n(c, s.p, s.n);
+    pn_str_free(&s);
+    return got;
+}
+
 static void render_gemma4(pn_chat *c, int gen) {
     app(c, "<bos>");
     const char *sys = lead_system(c);
-    if (c->thinking || sys) {
+    if (c->thinking || c->tools || sys) {
         app(c, "<|turn>system\n");
         if (c->thinking) app(c, "<|think|>\n");
         if (sys) app_trimmed_ws(c, sys, strlen(sys));
+        pn_json_doc d;
+        if (c->tools && parse_copy(&d, c->tools)) {
+            pn_str s = {0};
+            for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next) {
+                pn_str_puts(&s, "<|tool>");
+                pn_gemma_decl(&s, &d, &d.nodes[i]);
+                pn_str_puts(&s, "<tool|>");
+            }
+            app_n(c, s.p, s.n);
+            pn_str_free(&s);
+            pn_json_free(&d);
+        }
         app(c, "<turn|>\n");
     }
     const char *prev = NULL;
+    int last = 0;                     /* app_gemma4_calls' answer for the last turn */
     for (int i = sys ? 1 : 0; i < c->n; i++) {
         const char *r = c->msgs[i].role, *m = c->msgs[i].content;
         if (!strcmp(r, "tool")) continue;
@@ -1264,15 +1671,47 @@ static void render_gemma4(pn_chat *c, int gen) {
         if (!(model && prev && !strcmp(prev, "assistant"))) {
             app(c, "<|turn>"); app(c, model ? "model" : r); app(c, "\n");
         }
+        last = app_gemma4_calls(c, i);
+        size_t at = c->buf_len;
         if (model) app_gemma4_model(c, m);
         else app_trimmed_ws(c, m, strlen(m));
+        int text = c->buf_len > at;
         const char *next = NULL;
         for (int j = i + 1; j < c->n && !next; j++)
             if (strcmp(c->msgs[j].role, "tool")) next = c->msgs[j].role;
-        if (!(model && next && !strcmp(next, "assistant"))) app(c, "<turn|>\n");
+        /* calls with no result end the turn as the model did, asking for
+         * one; a model turn that the next one continues stays open, and so
+         * does one that ends on results, with nothing after them */
+        if (last == 1) app(c, "<|tool_response>");
+        else if (model && next && !strcmp(next, "assistant") && (!c->msgs[i].n_calls || last == 2)) ;
+        else if (!(last == 2 && !text && !next)) app(c, "<turn|>\n");
         prev = r;
     }
-    if (gen) app(c, "<|turn>model\n");
+    if (gen) {
+        if (!last) app(c, "<|turn>model\n");
+        else if (last == 2 && c->thinking) app(c, "<|channel>thought\n");
+    }
+}
+
+
+const char *pn_chat_tools_refused(uint32_t chat_id, const char *tools) {
+    if (chat_id != PN_CHAT_K2 && chat_id != PN_CHAT_K2_NOBOS) return NULL;
+    pn_json_doc d;
+    if (!tools || !parse_copy(&d, tools)) return NULL;
+    pn_str s = {0};
+    int refs = pn_k2_tools(&s, &d, pn_json_root(&d));
+    pn_str_free(&s);
+    pn_json_free(&d);
+    return refs ? "a tool schema with $ref is not rendered for this model's template; "
+                  "inline the definitions" : NULL;
+}
+
+int pn_chat_prompt_opens(const pn_chat *c, const pn_think_spec *sp) {
+    if (sp->prompt_opens || !sp->open || !c->buf) return sp->prompt_opens;
+    size_t no = strlen(sp->open), nt = sp->open_tail ? strlen(sp->open_tail) : 0;
+    return c->buf_len >= no + nt
+        && !memcmp(c->buf + c->buf_len - no - nt, sp->open, no)
+        && (!nt || !memcmp(c->buf + c->buf_len - nt, sp->open_tail, nt));
 }
 
 /* ------------------------------------------------------------ dispatch -- */

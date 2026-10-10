@@ -766,15 +766,20 @@ newline and twenty spaces, and an answer may not start with it.
 `required` or one function), `parallel_tool_calls`, `tool_calls` with
 `arguments` as a JSON string, streamed argument deltas, `finish_reason:
 "tool_calls"` and `role: "tool"` results, on Qwen3.5, Granite 4.0, Granite
-4.2 and MiMo; `/v1/models` says which (`pinfer.tools`), and any other family
-answers a request with tools with a 400 naming it. The tools go into the
-prompt the way the checkpoint's Jinja puts them - `template-check` diffs
-that in ids, a calls-and-results conversation included - and a call is
-constrained in the family's own syntax (`core/toolcall.c`): the opener, a
-name from the request's tools, then that tool's arguments, a JSON object
-under its schema for Granite 4.0's Hermes format, tagged parameters for the
-other three, where a string is raw text and a boolean is the `True` the
-template replays. `auto` arms the constraint when the model draws the
+4.2, MiMo, LFM2.5, Gemma 4, MiniCPM5, Spark-X2.5, SmolLM3 and K2-Horizon;
+`/v1/models` says which (`pinfer.tools`), and any other family (Llama 3.2,
+SmolLM2) answers a request with tools with a 400 naming it. The tools go
+into the prompt the way the checkpoint's Jinja puts them - `template-check`
+diffs that in ids, a calls-and-results conversation and a Pydantic-shaped
+schema included - and a call is constrained in the family's own syntax
+(`core/toolcall.c`): the opener, a name from the request's tools, then that
+tool's arguments, each family's spelling of them a row of one syntax
+record: a JSON object under the schema (Granite 4.0, SmolLM3), tagged
+parameters where a string is raw text and a boolean the `True` the template
+replays (Qwen3.5, Granite 4.2, MiMo, MiniCPM5 with CDATA, Spark and
+K2-Horizon with tags that are tokens), a Python call list (LFM2.5) and
+Gemma 4's own dialect, the last two read through a translation into JSON
+for the schema walker. `auto` arms the constraint when the model draws the
 opener outside its reasoning; `required` and a named tool hold from the
 first answer token, after any reasoning; `none` keeps the tools in the
 prompt and never draws the opener; after the last call only end of turn is
@@ -786,10 +791,18 @@ vocabulary, 3.3% of 0.8B's decode step on the desktop (`tests/toolcheck
 --cost`), and only while a call is being written. With tools the cache
 snapshot sits at the end of the system turn, so a new conversation under the
 same tools keeps the tool block (360 of 378 tokens on Qwen3.5-0.8B) and an
-agent's next request keeps everything up to its new result. llmprobe 0.6.16
-scores the engine 100% on Qwen3.5-0.8B and 2B and Granite 4.0-1B, and each
-6/6 on tool selection, restraint and argument fidelity; the measurements
-and where the build departs from the study are in `docs/tool-calling.md`.
+agent's next request keeps everything up to its new result - where the
+template replays the call as the model wrote it, which LFM2.5-350M and
+1.2B (`"` written, `'` replayed), MiniCPM5-1B, SmolLM3 and the families that
+always reason do not. llmprobe 0.6.16 scores the engine 100% on
+Qwen3.5-0.8B and 2B, Granite 4.0-1B, LFM2.5-350M and 1.2B, Gemma 4 E2B, MiniCPM5-1B and 2B,
+Spark-X2.5-1.7B and 4B and K2-Horizon-0.9B, with tool selection and argument
+fidelity 6/6 throughout; restraint, which no mask touches, is 3/6 on several
+of them. SmolLM3's template never replays a past call, so it serves one-shot
+calls and not loops. Llama 3.2 is built (branch `tools2-llama`) but left at
+the 400: it calls a tool for everything, 0/6 on restraint, and calls again
+after the result. The measurements and where the build departs from the
+study are in `docs/tool-calling.md`.
 
 **Embeddings.** `/v1/embeddings` answers when the file is an embedding
 model and 400s when it is not. Qwen3-Embedding-0.6B is a Qwen3 decoder with
@@ -2052,7 +2065,7 @@ core/model.c        mmap, bind by canonical name, prefault, param lookup
 core/pool.c         the thread pool: spin, then park; one atomic as the barrier
 core/tokenizer.c    BPE, byte-level or over characters, and the pre-tokenizer flavours
 core/chat.c         the chat templates, thirty lines of C each, no Jinja
-core/chat_tools.c   Python's json.dumps and str(), which the templates' tools need
+core/chat_tools.c   json.dumps, str() and repr(), Gemma 4's and K2's tool formats
 core/sampler.c      top-k / top-p / min-p / temperature / penalties, log-probs
 core/generate.c     one generation step, shared by the chat loop and the server
 core/jsonmode.c     JSON mode and the json_schema walker
@@ -2094,7 +2107,11 @@ the engine, `tools/pinfer_tools/*.py` is 9,650 lines and `tests/` 8,015.
 Tool calling (2026-10-09) added about 1,840 engine lines: the call
 automaton (`toolcall.c`, 833), four families' tool rendering in `chat.c`
 (321) and its json.dumps writer (`chat_tools.c`, 156), and the server's
-OpenAI surface (254).
+OpenAI surface (254). Its stage 2 (2026-10-10) added 1,620 more for six
+families: the syntax record's new fields and the Python and Gemma
+translations (`toolcall.c`, +394), their rendering (`chat.c`, +439), and
+`chat_tools.c` (+762), most of it Gemma 4's declaration dialect and
+K2-Horizon's Markdown tool presentation, ported from their Jinja.
 
 ## Checking it, rather than believing it
 
@@ -2263,12 +2280,17 @@ Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
 - No vision, no audio (Gemma 4 is text only here), no draft model (prompt
   lookup is the speculation here). `json_schema` is enforced for the
   keywords JSON mode lists; under `strict` any other keyword is a 400.
-- Tool calling for four chat families: Qwen3.5, Granite 4.0, Granite 4.2
-  and MiMo. A request with `tools` for any other (LFM2.5, Gemma 4, SmolLM3,
-  MiniCPM5, Llama 3.2, Spark, K2-Horizon, SmolLM2) is a 400 naming the
-  family; `docs/tool-calling.md` has the order they come in. Qwen3.5's own
-  format has no escape, so a string argument cannot contain the line
-  `</parameter>`, and no argument can contain the model's stop token.
+- Tool calling for ten chat families: Qwen3.5, Granite 4.0, Granite 4.2,
+  MiMo, LFM2.5, Gemma 4, MiniCPM5, Spark-X2.5, SmolLM3 and K2-Horizon. A
+  request with `tools` for Llama 3.2 or SmolLM2 is a 400 naming the family
+  (`docs/tool-calling.md` says why for Llama 3.2). Qwen3.5's own format has
+  no escape, so a string argument cannot contain the line `</parameter>`;
+  Spark's cannot contain the `</arg_value>` token nor Gemma 4's the `<|"|>`
+  one; no argument can contain the model's stop token. K2-Horizon refuses a
+  tool schema with `$ref` (its Markdown would inline it, which is not
+  ported). SmolLM3's template drops a past call, so a tool loop does not
+  work there. LFM2.5-230M's template is an older revision than the one
+  rendered.
 - Conversion needs Python and a machine with the checkpoint on it. That is the
   price of not carrying a GGUF reader and a quantizer in C, and it is why the
   published `.pnf` files matter.

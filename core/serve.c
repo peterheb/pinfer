@@ -776,6 +776,11 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         if (!sv->tt) snprintf(tool_why, sizeof tool_why, "this file's tool-call tokens are not single added tokens");
         else tm = pn_tool_mode_new(sv->tt, &d, tools, choice, only, parallel, tool_why, sizeof tool_why);
         if (!tm) { pn_json_free(&d); send_error(fd, "400 Bad Request", NULL, tool_why); return; }
+        pn_str ts = {0};
+        pn_dumps(&ts, &d, tools);
+        const char *no = pn_chat_tools_refused(m->chat_id, ts.p);
+        pn_str_free(&ts);
+        if (no) { pn_tool_mode_free(tm); pn_json_free(&d); send_error(fd, "400 Bad Request", NULL, no); return; }
         if (pn_tool_mode_ignored(tm))
             fprintf(stderr, "pinfer: tools: \"%s\" is not enforced, that part of the "
                             "arguments is held to its type only\n", pn_tool_mode_ignored(tm));
@@ -841,19 +846,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
                 }
                 pn_chat_add(ch, role, body.p ? body.p : "");
                 sb_free(&body);
-                /* an assistant turn's calls, `arguments` as the JSON text the
-                 * client sends back (or an object, which some clients send) */
-                pn_json_node *calls = pn_json_get(&d, &d.nodes[i], "tool_calls");
-                for (int k = calls && calls->kind == PNJ_ARR ? calls->first : -1; k >= 0;
-                     k = d.nodes[k].next) {
-                    pn_json_node *fn = pn_json_get(&d, &d.nodes[k], "function");
-                    pn_json_node *a = pn_json_get(&d, fn, "arguments");
-                    pn_str args = {0};
-                    if (a && a->kind == PNJ_STR) pn_str_puts(&args, a->v.str);
-                    else if (a) pn_dumps(&args, &d, a);
-                    pn_chat_add_call(ch, pn_json_str(&d, fn, "name", ""), args.p ? args.p : "{}");
-                    pn_str_free(&args);
-                }
+                pn_chat_add_tool_fields(ch, &d, &d.nodes[i]);
             }
         else
             pn_chat_add(ch, "user", pn_json_str(&d, root, "prompt", ""));
@@ -955,8 +948,10 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
      * content, and what a think_budget needs; /v1/completions has no template
      * and so no block. */
     pn_think_spec th;
-    if (chat_mode && pn_chat_think_spec(m->chat_id, r.thinking, r.effort, &th))
+    if (chat_mode && pn_chat_think_spec(m->chat_id, r.thinking, r.effort, &th)) {
+        th.prompt_opens = pn_chat_prompt_opens(ch, &th);
         pn_gen_set_think(g, &th, r.think_budget);
+    }
     if (r.json_mode) {
         if (!sv->jm) {
             sv->jm = pn_json_mode_new(m->tok, m->vocab, m->eos, m->n_eos);

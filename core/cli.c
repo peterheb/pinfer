@@ -18,7 +18,6 @@
 #include "kernels.h"   /* pn_k_gemv_threads, for the readers line in bench */
 #include "tokdata.h"
 #include "json.h"
-#include "chat_tools.h"
 #include "mdterm.h"
 
 #include <ctype.h>
@@ -766,18 +765,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next) {
                 pn_chat_add(ch, pn_json_str(&d, &d.nodes[i], "role", "user"),
                                 pn_json_str(&d, &d.nodes[i], "content", ""));
-                /* a call's arguments as OpenAI sends them, a JSON string, or
-                 * as transformers takes them, an object */
-                pn_json_node *tc = pn_json_get(&d, &d.nodes[i], "tool_calls");
-                for (int k = tc && tc->kind == PNJ_ARR ? tc->first : -1; k >= 0; k = d.nodes[k].next) {
-                    pn_json_node *f = pn_json_get(&d, &d.nodes[k], "function");
-                    pn_json_node *a = pn_json_get(&d, f, "arguments");
-                    pn_str args = {0};
-                    if (a && a->kind == PNJ_STR) pn_str_puts(&args, a->v.str);
-                    else if (a) pn_dumps(&args, &d, a);
-                    pn_chat_add_call(ch, pn_json_str(&d, f, "name", ""), args.p ? args.p : "{}");
-                    pn_str_free(&args);
-                }
+                pn_chat_add_tool_fields(ch, &d, &d.nodes[i]);
             }
             text = pn_chat_render(ch, 1);   /* the chat owns copies of both */
             pn_json_free(&d);

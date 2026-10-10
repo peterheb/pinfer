@@ -758,11 +758,14 @@ pn_tool_mode *pn_tool_mode_new(pn_tool_table *t, struct pn_json_doc *d,
 void    pn_tool_mode_free(pn_tool_mode *tm);
 void    pn_tool_mode_mask(pn_tool_mode *tm, float *logits);
 void    pn_tool_mode_accept(pn_tool_mode *tm, int32_t tok);
-void    pn_tool_mode_arm(pn_tool_mode *tm);     /* auto: the opener was drawn */
+/* auto: whether this token starts a call - the family's opener, or, where it
+ * has none (Llama 3.2), a first answer token the call could begin with */
+int     pn_tool_mode_arms(const pn_tool_mode *tm, int32_t tok, int first);
+void    pn_tool_mode_arm(pn_tool_mode *tm);     /* auto: a call was started */
 int     pn_tool_mode_armed(const pn_tool_mode *tm);
 int     pn_tool_mode_choice(const pn_tool_mode *tm);
 int     pn_tool_mode_started(const pn_tool_mode *tm);
-int32_t pn_tool_mode_opener(const pn_tool_mode *tm);
+int32_t pn_tool_mode_opener(const pn_tool_mode *tm);   /* -1: none */
 /* the first schema keyword a tool uses that is not enforced, or NULL */
 const char *pn_tool_mode_ignored(const pn_tool_mode *tm);
 /* The calls so far: how many have begun, and call i's name (NULL until it is
@@ -784,11 +787,21 @@ void        pn_chat_reset(pn_chat *c);
 void        pn_chat_add(pn_chat *c, const char *role, const char *content);
 /* Tool calling (docs/tool-calling.md). The request's `tools` as a JSON array,
  * or NULL; a call the last message made, `arguments` being the JSON text the
- * client sent back; and whether this template renders tools at all. A tool
- * result is a message of role "tool". */
+ * client sent back, and `id` its id or NULL; and whether this template
+ * renders tools at all. A tool result is a message of role "tool". */
 void        pn_chat_set_tools(pn_chat *c, const char *tools_json);
-void        pn_chat_add_call(pn_chat *c, const char *name, const char *arguments);
+void        pn_chat_add_call(pn_chat *c, const char *name, const char *arguments,
+                             const char *id);
+/* A tool result's tool_call_id and name, for the last message added. */
+void        pn_chat_set_result_of(pn_chat *c, const char *call_id, const char *name);
+/* The tool fields of one OpenAI message: its tool_calls, and for a result,
+ * which call it answers. */
+struct pn_json_doc;
+struct pn_json_node;
+void        pn_chat_add_tool_fields(pn_chat *c, struct pn_json_doc *d, struct pn_json_node *m);
 int         pn_chat_tools(uint32_t chat_id);
+/* Why these tools cannot be rendered for this template, or NULL. */
+const char *pn_chat_tools_refused(uint32_t chat_id, const char *tools_json);
 void        pn_chat_set_thinking(pn_chat *c, int on);
 int         pn_chat_thinking(const pn_chat *c);
 /* OpenAI's reasoning_effort. Only Granite 4.2 reads it, and only "low" says
@@ -806,6 +819,10 @@ int         pn_chat_think_spec(uint32_t chat_id, int thinking,
 int         pn_chat_effort_in_prompt(uint32_t chat_id);
 /* Renders the whole transcript, with the generation prompt if asked. */
 const char *pn_chat_render(pn_chat *c, int add_generation_prompt);
+/* Whether the last render left a reasoning block open for the model, which
+ * `sp` alone may not say: Gemma 4 reopens its block itself in the generation
+ * prompt after a tool's results, with thinking on. */
+int         pn_chat_prompt_opens(const pn_chat *c, const pn_think_spec *sp);
 /* The tail of the last render starting at the latest user turn, so a chat
  * loop that keeps its KV cache only prefills the new text. */
 const char *pn_chat_render_tail(pn_chat *c);

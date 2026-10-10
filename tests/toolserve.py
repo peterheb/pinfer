@@ -40,6 +40,13 @@ TIME = {"type": "function", "function": {
     "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
                    "required": ["city"], "additionalProperties": False}}}
 
+# Templates whose replay of the model's turn is not what it wrote, so that the
+# agent's next request cannot keep its call (see check)
+RESPELL = ("lfm2", "lfm2+think", "chatml+think", "smollm3", "k2", "k2-nobos")
+
+# Templates that do not replay a past call at all (SmolLM3)
+DROPS_CALLS = ("smollm3",)
+
 bad = 0
 answered = 0    # requests the current server has answered with a 200
 
@@ -185,7 +192,9 @@ def check(pinfer, model):
             else:
                 print("ok   %s: no tools here, and a request with them is a 400 naming the family" % model)
             return
-        base = {"temperature": 0, "max_tokens": 128}
+        # a family that always reasons gets the room to finish before it calls
+        always = models["data"][0]["pinfer"]["reasoning"] == "always"
+        base = {"temperature": 0, "max_tokens": 512 if always else 128}
         same_both_ways(url, model + " required", dict(base, messages=q("What's the weather in Paris?"),
                        tools=[WEATHER], tool_choice="required"), True)
         same_both_ways(url, model + " auto", dict(base, messages=q("What's the weather in Berlin?"),
@@ -206,7 +215,12 @@ def check(pinfer, model):
              "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}]},
             {"role": "tool", "tool_call_id": "call_1", "content": '{"temp_c": 18, "conditions": "rain"}'}]
         code, r = post(url, dict(base, messages=hist, tools=[WEATHER]))
-        if code != 200 or not r["choices"][0]["message"].get("content"):
+        chat = models["data"][0]["pinfer"]["chat"]
+        if code == 200 and chat in DROPS_CALLS and r["choices"][0]["message"].get("tool_calls"):
+            # the template replayed the history without the call, so the
+            # model asks again: the template's doing, and so not a failure
+            print("ok   %s: a result back gets the call again - the template drops a past call" % model)
+        elif code != 200 or not r["choices"][0]["message"].get("content"):
             fail(model + " result", "%s %r" % (code, r))
         else:
             print("ok   %s: a result back gets an answer: %.60r" % (model, r["choices"][0]["message"]["content"]))
@@ -214,6 +228,7 @@ def check(pinfer, model):
         post(url, dict(base, max_tokens=4, messages=q("Is it cold in Oslo?"), tools=[WEATHER, TIME]))
         post(url, dict(base, max_tokens=4, messages=q("Is it warm in Rome?"), tools=[WEATHER, TIME]))
         k, n = kept_by_last(errpath)
+        new_q = k
         if k < n - 30:
             fail(model + " cache", "the second request kept %d of %d tokens" % (k, n))
         else:
@@ -229,10 +244,20 @@ def check(pinfer, model):
             post(url, dict(base, max_tokens=4, messages=nxt, tools=[WEATHER, TIME]))
             k, _ = kept_by_last(errpath)
             p1 = r1["usage"]["prompt_tokens"]
-            if k < p1:
+            # A family whose Jinja replays the turn otherwise than the model
+            # wrote it cannot keep the call: LFM2.5-350M and 1.2B quote a
+            # string argument with " and their Jinja with '; a family that
+            # always reasons (LFM2.5-2.6B, K2-Horizon) loses the reasoning, which a client
+            # does not send back; MiniCPM5-1B's replay of a past turn leaves
+            # out the empty think block its generation prompt ends in; SmolLM3's
+            # drops the call. Then the tool block is what is kept, as for a
+            # new question.
+            chat = models["data"][0]["pinfer"]["chat"]
+            want = new_q if chat in RESPELL else p1
+            if k < want:
                 fail(model + " agent cache", "kept %d, the first request's prompt was %d" % (k, p1))
             else:
-                print("ok   %s: the agent's next request kept %d tokens, past the first prompt's %d"
+                print("ok   %s: the agent's next request kept %d tokens (the first prompt was %d)"
                       % (model, k, p1))
     finally:
         srv.terminate()
