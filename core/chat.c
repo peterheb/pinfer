@@ -147,7 +147,7 @@ int pn_chat_tools(uint32_t chat_id) {
     switch (chat_id) {
     case PN_CHAT_QWEN35: case PN_CHAT_GRANITE: case PN_CHAT_GRANITE42: case PN_CHAT_MIMO:
     case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: case PN_CHAT_GEMMA4:
-    case PN_CHAT_CHATML_THINK: case PN_CHAT_CHATML_THINK_ALL:
+    case PN_CHAT_CHATML_THINK: case PN_CHAT_CHATML_THINK_ALL: case PN_CHAT_SPARK:
         return 1;
     default:
         return 0;
@@ -418,19 +418,71 @@ static void render_chatml_think_all(pn_chat *c, int gen) { render_chatml_think_x
 /* ---------------------------------------------------------------- spark -- */
 /* Spark-X2.5: no ChatML at all, a default system prompt that is part of the
  * template rather than of the application, and a </think> that closes an
- * empty reasoning block when thinking is off. */
+ * empty reasoning block when thinking is off.
+ *
+ * Tools follow the default prompt with no newline between ("assistant.##
+ * Tools"), each tool's `function` tojson'd on a line of its own; the
+ * conversation's system text, when it has any, comes after them. A call is
+ * GLM's shape, <tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>
+ * </tool_call>, every tag an added token and calls back to back, a value that
+ * is not a string tojson'd. Results go in a <|Tool|> turn, one
+ * <tool_response> each, a run of them merged. */
 static void render_spark(pn_chat *c, int gen) {
     app(c, SPARK_SOS "<|System|>\nyou are a helpful assistant.");
+    if (c->tools) {
+        pn_json_doc d;
+        app(c, "## Tools\nYou have access to the following functions:\n<tools>");
+        if (parse_copy(&d, c->tools)) {
+            pn_str s = {0};
+            for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next) {
+                pn_json_node *fn = pn_json_get(&d, &d.nodes[i], "function");
+                pn_str_puts(&s, "\n");
+                if (fn) pn_dumps(&s, &d, fn);
+                else pn_str_puts(&s, "null");
+            }
+            app_n(c, s.p, s.n);
+            pn_str_free(&s);
+            pn_json_free(&d);
+        }
+        app(c, "\n</tools>");
+    }
     const char *sys = lead_system(c);
-    if (sys) { app(c, "\n\n"); app(c, sys); }
+    if (sys && *sys) { app(c, "\n\n"); app(c, sys); }
     app(c, SPARK_EOS);
     for (int i = 0; i < c->n; i++) {
-        const char *r = c->msgs[i].role, *m = c->msgs[i].content;
+        const msg *mm = &c->msgs[i];
+        const char *r = mm->role, *m = mm->content;
         if (!strcmp(r, "system")) {
             if (i == 0) continue;            /* consumed by the block above */
             app(c, SPARK_SOS "<|System|>\n"); app(c, m); app(c, SPARK_EOS);
         } else if (!strcmp(r, "assistant")) {
-            app(c, SPARK_SOS "<|Bot|></think>"); app(c, m); app(c, SPARK_EOS);
+            app(c, SPARK_SOS "<|Bot|></think>"); app(c, m);
+            for (int k = 0; k < mm->n_calls; k++) {
+                app(c, "<tool_call>");
+                app(c, mm->calls[k].name);
+                pn_json_doc d;
+                if (parse_copy(&d, mm->calls[k].args)) {
+                    pn_json_node *a = pn_json_root(&d);
+                    pn_str s = {0};
+                    for (int j = a->kind == PNJ_OBJ ? a->first : -1; j >= 0; j = d.nodes[j].next) {
+                        pn_str_puts(&s, "<arg_key>");
+                        pn_str_puts(&s, d.nodes[j].key ? d.nodes[j].key : "");
+                        pn_str_puts(&s, "</arg_key><arg_value>");
+                        if (d.nodes[j].kind == PNJ_STR) pn_str_puts(&s, d.nodes[j].v.str);
+                        else pn_dumps(&s, &d, &d.nodes[j]);
+                        pn_str_puts(&s, "</arg_value>");
+                    }
+                    if (s.n) app_n(c, s.p, s.n);
+                    pn_str_free(&s);
+                    pn_json_free(&d);
+                }
+                app(c, "</tool_call>");
+            }
+            app(c, SPARK_EOS);
+        } else if (!strcmp(r, "tool")) {
+            if (i == 0 || strcmp(c->msgs[i - 1].role, "tool")) app(c, SPARK_SOS "<|Tool|>");
+            app(c, "<tool_response>"); app(c, m); app(c, "</tool_response>");
+            if (tool_run_ends(c, i)) app(c, SPARK_EOS);
         } else {
             app(c, SPARK_SOS "<|User|>"); app(c, m); app(c, SPARK_EOS);
         }

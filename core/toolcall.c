@@ -195,6 +195,19 @@ static const tc_syntax MINICPM = {
     .after_close = "", .sep = "\n",
 };
 
+/* <tool_call>N<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>, GLM's
+ * shape, calls back to back: every tag an added token, so a name ends where
+ * the next tag begins and a string value at </arg_value>; any other value is
+ * JSON (render_spark) */
+static const tc_syntax SPARK = {
+    .open = "<tool_call>", .close = "</tool_call>",
+    .toks = { "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>" },
+    .pre = "", .name_end = "", .tagged = 1,
+    .key_pre = "\001", .key_end = "\002\003", .val_end = "\004",
+    .after_val = "", .fn_end = "", .vd = VD_JSON,
+    .after_close = "", .sep = "",
+};
+
 static const tc_syntax *syntax_of(uint32_t chat_id) {
     switch (chat_id) {
     case PN_CHAT_QWEN35:    return &QWEN35;
@@ -204,6 +217,7 @@ static const tc_syntax *syntax_of(uint32_t chat_id) {
     case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: return &LFM2;
     case PN_CHAT_GEMMA4:    return &GEMMA4;
     case PN_CHAT_CHATML_THINK: case PN_CHAT_CHATML_THINK_ALL: return &MINICPM;
+    case PN_CHAT_SPARK:     return &SPARK;
     default:              return NULL;
     }
 }
