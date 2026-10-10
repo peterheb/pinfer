@@ -27,6 +27,12 @@ static const pn_param *find_param(const pn_model *m, const char *key) {
 
 int pn_has_param(const pn_model *m, const char *key) { return find_param(m, key) != NULL; }
 
+int pn_model_kind(const pn_model *m) {
+    if (pn_has_param(m, "embed.pool")) return PN_KIND_EMBED;
+    if (pn_has_param(m, "rerank.yes")) return PN_KIND_RERANK;
+    return PN_KIND_LM;
+}
+
 uint32_t pn_param_u32(const pn_model *m, const char *key) {
     const pn_param *p = find_param(m, key);
     if (!p) pn_die("%s: missing param '%s' (rerun pinfer-tools convert)", m->hdr.name, key);

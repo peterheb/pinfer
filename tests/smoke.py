@@ -12,14 +12,28 @@ Two checks, and the second is the one that matters:
   1. the model file records its stop tokens, and
   2. asking a question whose answer is short produces a short answer.
 
+A file converted for embedding (embed.pool) or reranking (rerank.yes) has no
+turn to stop, and the failure there is the opposite one: it answers a chat
+it was never trained for, fluently and meaninglessly, when the user forgot
+the subcommand. For such a file the checks are that every way of asking it
+for text is refused with a line naming the command it is for, that the
+command it is for still works, and that `pinfer serve` 400s its completions
+with the right endpoint's name. A chat model is checked the other way round:
+`embed` and `rerank` refuse it. Standard library only.
+
     tests/smoke.py models/minicpm5-1b.pnf
     PINFER=./pinfer tests/smoke.py models/x.pnf
 """
+import json
 import os
 import re
+import socket
 import struct
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 
 # prompt -> the most tokens a sane answer may take. Generous: the point is to
 # catch a model that does not stop at all, not to police verbosity. The first
@@ -95,12 +109,109 @@ def run(pinfer, model, prompt, cap):
     return p.stdout.strip(), (int(m.group(1)) if m else -1)
 
 
+def refused(pinfer, args, want):
+    """None when `pinfer args` exits non-zero, writes nothing to stdout and
+    says `want` on stderr; otherwise what it did instead."""
+    p = subprocess.run([pinfer] + args + ["--no-warm"], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL, timeout=300)
+    if p.returncode == 0 or p.stdout.strip() or want not in p.stderr:
+        return "rc %d, stdout %r, stderr %r" % (p.returncode, p.stdout[:80], p.stderr[-160:])
+    return None
+
+
+def http(url, path, body=None):
+    req = urllib.request.Request(url + path, data=json.dumps(body).encode() if body else None,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        r = urllib.request.urlopen(req, timeout=300)
+        return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+def kind_checks(pinfer, model, p):
+    """The refusals an embedder or a reranker owes a user who asked it for
+    text. Returns the number of failures."""
+    bad = 0
+    embed = "embed.pool" in p
+    want = "is an embedding model" if embed else "is a reranker"
+    endpoint = "/v1/embeddings" if embed else "/v1/rerank"
+
+    def report(what, why):
+        nonlocal bad
+        if why:
+            print("FAIL  %-30s %s" % (what, why))
+            bad += 1
+        else:
+            print("ok    %s" % what)
+
+    # The bare form and `run` are one answer, `chat` the REPL (stdin is
+    # empty, so a model that got that far would print its banner and quit
+    # with rc 0). ppl and logits are refused only by an encoder: a decoder
+    # turned embedder or reranker still has its head, and a reranker's score
+    # is two of its logits.
+    report("one answer refused", refused(pinfer, [model, "hello"], want))
+    report("run refused", refused(pinfer, ["run", model, "hello"], want))
+    report("chat refused", refused(pinfer, ["chat", model], want))
+    if p.get("bidirectional"):
+        report("ppl refused", refused(pinfer, ["ppl", model, __file__], want))
+        report("logits refused", refused(pinfer, ["logits", model, "hello"], want))
+    other = ["rerank", model, "--query", "q", "doc"] if embed else ["embed", model, "doc"]
+    report("%s refused" % other[0], refused(pinfer, other, want))
+
+    # the command it is for still answers
+    cmd = ["embed", model, "hello"] if embed else \
+          ["rerank", model, "--query", "capital of China", "Beijing.", "Gravity."]
+    r = subprocess.run([pinfer] + cmd + ["--no-warm"], capture_output=True, text=True,
+                       timeout=300)
+    lines = r.stdout.strip().splitlines()
+    ok = r.returncode == 0 and len(lines) == (1 if embed else 2)
+    report("%s answers" % cmd[0], None if ok else "rc %d, %r" % (r.returncode, r.stderr[-160:]))
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    srv = subprocess.Popen([pinfer, "serve", model, "--port", str(port), "--no-warm"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    url = "http://127.0.0.1:%d" % port
+    try:
+        for _ in range(600):
+            try:
+                urllib.request.urlopen(url + "/health", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+        code, body = http(url, "/v1/models")
+        eps = json.loads(body)["data"][0]["pinfer"].get("endpoints") if code == 200 else None
+        report("/v1/models endpoints", None if eps == [endpoint] else "got %r" % (eps,))
+        for path, req in (("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+                          ("/v1/completions", {"prompt": "hi"})):
+            code, body = http(url, path, dict(req, max_tokens=4))
+            ok = code == 400 and want in body and endpoint in body
+            report("%s 400" % path, None if ok else "%d %s" % (code, body[:160]))
+        req = {"input": "hello"} if embed else \
+              {"query": "capital of China", "documents": ["Beijing.", "Gravity."]}
+        code, body = http(url, endpoint, req)
+        report("%s 200" % endpoint, None if code == 200 else "%d %s" % (code, body[:160]))
+    finally:
+        srv.terminate()
+        srv.wait()
+    return bad
+
+
 def main():
     model = sys.argv[1] if len(sys.argv) > 1 else "models/minicpm5-1b.pnf"
     pinfer = os.environ.get("PINFER", "./pinfer")
     bad = 0
 
     p = header_params(model)
+    if "embed.pool" in p or "rerank.yes" in p:
+        print("model      : %s (%s)" % (model, "embedder" if "embed.pool" in p else "reranker"))
+        bad = kind_checks(pinfer, model, p)
+        print()
+        print("PASS" if not bad else "FAIL: %d case(s)" % bad)
+        return 1 if bad else 0
     n_eos = p.get("tok.n_eos", 0)
     eos = [p.get("tok.eos%d" % i) for i in range(n_eos)]
     print("model      : %s" % model)
@@ -108,6 +219,13 @@ def main():
     if n_eos == 0:
         print("FAIL  no stop tokens recorded")
         bad += 1
+    # and the other way round: a chat model is no embedder and no reranker
+    for args, want in ((["embed", model, "hello"], "not an embedding model"),
+                       (["rerank", model, "--query", "q", "doc"], "not a reranker")):
+        why = refused(pinfer, args, want)
+        if why:
+            print("FAIL  %s refused: %s" % (args[0], why))
+            bad += 1
     print()
 
     for prompt, limit in CASES:

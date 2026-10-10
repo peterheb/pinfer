@@ -263,7 +263,7 @@ tests/draftbench: tests/draftbench.c $(ENGINE_OBJ)
 tests/jsoncheck: tests/jsoncheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/jsoncheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
-check: check-c check-snap check-json check-tools check-det check-adapters check-python
+check: check-c check-snap check-json check-tools check-det check-adapters check-kind check-python
 
 # The half that needs nothing but a compiler, and so runs anywhere: the fp16
 # converter, every kernel against ref, and the chat's Markdown renderer. None
@@ -383,6 +383,23 @@ check-python: pinfer
 	  "$$py" tests/tokcheck.py "$$m" "$$hf/tokenizer.json"; \
 	done; \
 	[ $$ran = 1 ] || echo "check: no model in $(MODELS) has a checkpoint to compare against - skipping"
+
+# The files converted for something other than text, through tests/smoke.py,
+# which for them checks the refusals instead of the stop: chat, one answer,
+# run, and on the encoder ppl and logits each end in one line naming `embed`
+# or `rerank`, that command still answers, and `pinfer serve` 400s both
+# completions with the right endpoint's name. Standard library only, so it
+# needs no checkpoint; about 2 s on the desktop.
+KIND_MODELS := embeddinggemma-2.pnf qwen3-embedding-0.6b.pnf qwen3-reranker-0.6b.pnf
+
+check-kind: pinfer
+	@set -e; have=""; \
+	for f in $(KIND_MODELS); do \
+	  [ -f "$(MODELS)/$$f" ] && have="$$have $(MODELS)/$$f"; \
+	done; \
+	if [ -z "$$have" ]; then echo "check: no embedder or reranker in $(MODELS) - skipping check-kind"; exit 0; fi; \
+	if ! command -v python3 >/dev/null 2>&1; then echo "check-kind: no python3 - skipping"; exit 0; fi; \
+	for m in $$have; do echo "== smoke $$m"; python3 tests/smoke.py "$$m"; done
 
 # Snapshot / restore, on one model per architecture family, because the state
 # a snapshot has to hold is exactly what differs between them. Skipped with a
