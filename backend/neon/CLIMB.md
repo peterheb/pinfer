@@ -4988,3 +4988,80 @@ Every decode change but pi3's q4_0 is inside its own run-to-run spread; that
 one is +1.3% with tight ranges. Not measured on the A53 with the kept q6_k
 form: its window was the contaminated one above (e5's q6_k read +1.1% on
 granite-4.0-350m and +1.5% on qwen3.5-0.8b there, in a clean window).
+
+---
+
+# 2026-10-09 — the Pi 3's Qwen3.5-0.8B prefill "regression" across `e40d88e`
+
+Boards: pi3 (Pi 3B+, A53 1400 MHz, gcc 14.2, `-DPN_NO_KSLICE`, 21 days up)
+and pi4b (Pi 4B, A72 1800 MHz, gcc 12.2, `performance`, Ollama installed and
+stopped). File `qwen3.5-0.8b.pnf` (q6_k). Trees, each built from `git
+archive` with plain `make`: A = `7701bd7`, B = `df19a34` (the merge that
+brought `e40d88e`'s tiles, `pn_k_exp4`, silu4 in the SwiGLU and D2), C = main
+`eb50e12` (B plus the int8-exact work and prompt tokens through the panel).
+On pi3 the `7701bd7` and `df19a34` binaries are md5-identical to the ones
+in `~/rb-1005`, the 2026-10-05 window that README's Pi 3 table came from.
+
+What README said: on the Pi 3 this file's prefill was 3.0% slower on
+`df19a34` than on `7701bd7` (16.7 against 17.2 tok/s, four of the control's
+five runs above every new run), a cost not traced, where every other Pi 3
+file gained 10-37%.
+
+## Hypotheses, written before measuring
+
+| | |
+|---|---|
+| q0 | the 2026-10-05 reading reproduces on today's board: B and C below A on the same protocol. If not, nothing below is worth bisecting |
+| q1 | (if q0) the generic head_dim path of the scores tile, `PN_SC_RUN(hd)` at hd 256 with a run-time stride in the packed rows, is slower than the per-position body on the in-order A53. Qwen3.5 is the only Pi 3 file at head_dim 256, and the only one that did not gain |
+| q2 | (if q0) silu4's `fdiv v.4s` in the SwiGLU, which on Qwen3.5 also gates every delta-rule output (val_dim x T elements a layer on top of the FFN's), costs the A53 more than scalar `expf` did |
+| q3 | (if q0) a code layout or LTO inlining change in the matmul panels on gcc 14 (79% of this file's prefill), from the new code in this file |
+
+## q0 measured: it does not reproduce
+
+Three windows on pi3, each run with the page cache dropped and the file read
+once before it, every run started under 55-57 C and ended at 57-64 C,
+`get_throttled` 0x80000 (the sticky soft-limit bit from earlier in the
+board's uptime) and no live bit at either end of every run, `measure_clock
+arm` at 1.4 GHz at every half-second sample.
+
+| window | protocol | A `7701bd7` | B `df19a34` | C `eb50e12` |
+|---|---|---|---|---|
+| 1 | scratch script, A B C C B A x 3, `bench --no-warm --draft 0 -c 1024`, `PN_BENCH_TG=1`, tok/s | 16.75 [16.6-16.9] | **17.30** [17.2-17.4] (+3.3%) | **17.40** [17.2-17.5] (+3.9%) |
+| 2 | `~/rb-1005/rbi.sh` unchanged, the 2026-10-05 binaries, `COOLRUN=56`, one discarded run a tree then A B / B A x 3, `-c 1024`, prefill ms | 30331 [30127-30420] | **29229** [29058-29590] (-3.6%) | |
+| 3 | the same script on A and C, x 5 (README's protocol), prefill ms | 30383 [29916-30876] | | **28938** [28704-29318] (-4.8%) |
+
+Every run of B or C was faster than every run of A in all three windows.
+Window 3's decode: A 21589 [21417-22523] ms, C **19968** [19925-20643]
+(-7.5%); the prose stream, A 18697 [18654-18760], C **17367** [17360-17621]
+(-7.1%); peak RSS 737 MB on both.
+
+The 2026-10-05 window, re-read from `~/rb-1005/out/qwen3.5-0.8b.log`: the new
+tree's warm-up run read 28758 ms (17.8 tok/s, today's figure), then its five
+timed runs rose monotonically, 30124, 30468, 30721, 31011, 31036 ms, while
+the control read 29781, 29807, 29811, 32068, 29920. A drift in one arm over
+seventy minutes, in the last file of a seven-file window, is the board, not
+the code. What disturbed it cannot be recovered: the journal is volatile and
+was rotated, and no file under `~` is dated inside that window but its own
+logs.
+
+The A72 control, pi4b, A B B A x 3 (window 1's script, `-c 8192`,
+`PN_BENCH_TG=1`, every run started under 50 C and ended at 50-55 C, 0x0 and
+1.8 GHz at every sample), prefill ms: A 12833 [12745-12994], C **12564**
+[12396-12631] (-2.1%), every C run below every A run.
+
+`tests/kcheck` on C on pi3: `--exact` 0 values differ, 0 values depend on
+T; with `qwen3.5-0.8b.pnf`, 0 failures.
+
+## Verdicts
+
+- **q0 refuted.** `e40d88e` made this file's prefill on the A53 faster, not
+  slower: +3.3-3.6% at `df19a34`, +3.9-5.0% at main, in three windows and
+  two protocols, one of them the original script on the original binaries.
+- **q1-q3 not measured.** There is no regression to bisect, so the
+  head_dim 256 scores tile, silu4's divide and the layout question stay
+  untested on the A53. B as a whole is faster here. One of them could still
+  cost something the others more than paid for, but finding that is a
+  climb for the A53, not the fix for a regression.
+- No code change. README's Pi 3 Qwen3.5-0.8B row is window 3's main figure,
+  marked with its tree, and the note that called the cost untraced now says
+  it did not reproduce.

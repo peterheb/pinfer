@@ -428,15 +428,26 @@ one).
 | SmolLM2-360M q8_0 | 385.8 MB | 34.1 | 5.6 | 5.6 | 430 MB |
 | Granite 4.0-350m q6_k | 289.2 MB | 42.3 | 6.5 | 7.4 | 354 MB |
 | MiniCPM5-1B q4_k/q6_k | 570.1 MB | 16.9 | 3.7 | 4.3 | 663 MB |
-| Qwen3.5-0.8B q6_k | 620.4 MB | 16.7 | 3.0 | 3.4 | 737 MB |
+| Qwen3.5-0.8B q6_k † | 620.4 MB | 17.7 | 3.2 | 3.7 | 737 MB |
+
+† Re-benched on 2026-10-09 on main `eb50e12`, the same protocol and the
+same `7701bd7` control (started under 55–57 °C, ended at 62–64 °C, 1.4 GHz
+at every sample, no live throttle bit). The 2026-10-05 row read 16.7 tok/s.
 
 Against `7701bd7` in the same windows, prefill is 1–16% faster on the A72s
 and 11–36% on six files of seven on the Pi 3, most where attention is most
 of a prefill: SmolLM2-135M +15–16% on the A72s and +36% on the Pi 3,
 Granite +11% and +25%, SmolLM2-360M +8–10% and +23%. Qwen3.5-0.8B, most of whose layers are
-linear attention, gains least, +1–2% on the A72s, and on the Pi 3 is 3.0%
-slower (16.7 against 17.2 tok/s, four of the old tree's five runs above
-every run of the new), a cost not yet traced. Decode moves where attention
+linear attention, gains least, +1–2% on the A72s. On the Pi 3 it read 3.0%
+slower in that window (16.7 against 17.2 tok/s), and that did not
+reproduce. On 2026-10-09 the same two binaries (md5-identical) under the
+same script read `df19a34` 3.6% *faster* (17.5 against 16.9 tok/s, every
+run of the new tree ahead of every run of the old), and main `eb50e12`,
+the † row, is 5.0% faster than the control (17.7 against 16.9), its decode
+3.2 against 3.0 and prose 3.7 against 3.4. In the 2026-10-05 window the
+new tree's five runs had drifted from 30.1 to 31.0 s while four of the
+control's held 29.8 s. That points to the board in that window, not the code
+(`backend/neon/CLIMB.md`, 2026-10-09). Decode moves where attention
 or the FFN's SiLU is a large share of a token, because the neon attention
 kernels and the vector exp run in every decode step too, and SmolLM2's three
 and five kv heads now split by position over the four threads: SmolLM2 is
