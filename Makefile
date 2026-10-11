@@ -6,6 +6,7 @@
 #   make BACKEND=neon             ARMv8.0 NEON: Pi 4, Pi 3, Pi Zero 2 W
 #   make BACKEND=avx2             x86-64 AVX2 + FMA + F16C: desktops, WSL
 #   make ARCH="llama lfm2"        only these architectures (default: all)
+#   make win_x64 / win_arm64      build/win_*/pinfer.exe, cross-built with llvm-mingw
 #   make check                    host-side tests on the ref backend
 #   make check-c / check-python   just the compiler half / just the model half
 #   make check-inline             the inline budget is still on (see LTOFLAGS)
@@ -13,6 +14,7 @@
 #   make check-json               JSON mode: the automaton, then real answers
 #   make check-tools              tool calls: the template's replay, real calls
 #   make check-det                the same request twice is the same bits, cold or warm
+#   make check-win                the Windows .exe files built, and run where WSL can
 #   make check-md-sanitize        the chat Markdown renderer under ASan/UBSan
 #   make check-kquant             the CUDA K-quant encoder writes numpy's bytes
 #   make check-native             the rest, on the board
@@ -22,6 +24,22 @@
 
 CC ?= gcc
 
+# Where objects and binaries go: in the tree for a native build, under
+# build/<target>/ for a cross build, so the two never share a .o.
+B ?=
+
+# The operating system is the compiler's target, not the build host's, so a
+# Windows .exe can be built from Linux. core/os_posix.c or core/os_win.c.
+TRIPLE := $(shell $(CC) -dumpmachine 2>/dev/null)
+ifneq ($(findstring mingw,$(TRIPLE))$(findstring windows,$(TRIPLE)),)
+  OS  := win
+  EXE := .exe
+else
+  OS  := posix
+  EXE :=
+endif
+.DEFAULT_GOAL := $(B)pinfer$(EXE)
+
 ARCH ?= llama spark lfm2 qwen35 gemma4
 
 # Backend detection: aarch64 with the dot-product extension gets neon-dp,
@@ -29,7 +47,17 @@ ARCH ?= llama spark lfm2 qwen35 gemma4
 # avx2, everything else gets ref. The question is always asked of the compiler
 # rather than of /proc, because what matters is what it will emit.
 UNAME_M := $(shell uname -m)
-ifneq ($(filter aarch64 arm64,$(UNAME_M)),)
+ifeq ($(OS),win)
+  # Cross-built, so nothing native to ask. Every Windows 11 arm64 machine has
+  # SDOT and fp16 (Snapdragon 850 and later; the ARMv8.0 835 only ever ran
+  # Windows 10), and every x86-64 worth running this on has AVX2: the
+  # Celeron N95-N150 class does.
+  ifneq ($(filter aarch64%,$(TRIPLE)),)
+    BACKEND ?= neon-dp
+  else
+    BACKEND ?= avx2
+  endif
+else ifneq ($(filter aarch64 arm64,$(UNAME_M)),)
   DOTPROD := $(shell $(CC) -mcpu=native -dM -E - </dev/null 2>/dev/null | grep -c __ARM_FEATURE_DOTPROD)
   ifeq ($(DOTPROD),1)
     BACKEND ?= neon-dp
@@ -96,7 +124,11 @@ endif
 # _DEFAULT_SOURCE; macOS hides its equivalents behind _DARWIN_C_SOURCE. A file
 # that wants more than that says so itself, which is why this is not
 # _GNU_SOURCE: defining it here as well would clash with the ones that do.
-ifeq ($(shell uname -s),Darwin)
+ifeq ($(OS),win)
+  # Windows 10 for PrefetchVirtualMemory; mingw keeps localtime_r behind
+  # _POSIX_C_SOURCE as glibc does.
+  PLATFLAGS := -D_WIN32_WINNT=0x0A00 -D_POSIX_C_SOURCE=200809L
+else ifeq ($(shell uname -s),Darwin)
   PLATFLAGS := -D_DARWIN_C_SOURCE
 else
   PLATFLAGS := -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L
@@ -144,24 +176,77 @@ endif
 CFLAGS  ?= $(OPT) $(LTOFLAGS) $(BFLAGS) -std=gnu11 -ffp-contract=fast \
            -Wall -Wextra -Wno-unused-result
 LDFLAGS ?= -lm -lpthread
+ifeq ($(OS),win)
+  # Static, so the .exe needs no winpthread DLL beside it: one file to copy.
+  LDFLAGS += -lws2_32 -static
+endif
 
 ARCH_DEFS := $(foreach a,$(ARCH),-DPN_ARCH_$(shell echo $(a) | tr a-z A-Z))
 INC := -Icore -Ibackend
 
-CORE_SRC := $(wildcard core/*.c)
+CORE_SRC := $(filter-out core/os_%.c,$(wildcard core/*.c)) core/os_$(OS).c
 ARCH_SRC := $(foreach a,$(ARCH),arch/$(a).c)
 BACK_SRC := $(wildcard backend/$(BACKEND)/*.c)
 SRC := $(CORE_SRC) $(ARCH_SRC) $(BACK_SRC)
-OBJ := $(SRC:.c=.o)
+OBJ := $(SRC:%.c=$(B)%.o)
 
-pinfer: $(OBJ)
+# On Windows, a manifest that makes the process's code page UTF-8, so argv
+# and file names arrive the way every other file in core/ expects them.
+ifeq ($(OS),win)
+  WINDRES ?= $(subst clang,windres,$(CC))
+  OBJ += $(B)core/win.res.o
+$(B)core/win.res.o: core/win.rc core/win.manifest
+	@mkdir -p $(dir $@)
+	cd core && $(WINDRES) win.rc -o $(abspath $@)
+endif
+
+$(B)pinfer$(EXE): $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 DEFS := $(PLATFLAGS) $(ARCH_DEFS) -DPN_BACKEND=\"$(BACKEND)\" \
         -DPN_BFLAGS='"$(BFLAGS)"'
 
-%.o: %.c
+$(B)%.o: %.c
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -MMD -MP -c $< -o $@
+
+# Windows from Linux or WSL with llvm-mingw (github.com/mstorsjo/llvm-mingw):
+# one clang for both targets, GNU inline asm and all. WSL runs the result.
+# The compilers are found on PATH, or in a release tarball unpacked under
+# ~/opt; LLVM_MINGW names some other bin/.
+LLVM_MINGW   ?= $(lastword $(wildcard $(HOME)/opt/llvm-mingw-*/bin))
+WIN_X64_CC   ?= $(if $(LLVM_MINGW),$(LLVM_MINGW)/)x86_64-w64-mingw32-clang
+WIN_ARM64_CC ?= $(if $(LLVM_MINGW),$(LLVM_MINGW)/)aarch64-w64-mingw32-clang
+win_x64:
+	$(MAKE) CC=$(WIN_X64_CC) B=build/win_x64/ build/win_x64/pinfer.exe
+win_arm64:
+	$(MAKE) CC=$(WIN_ARM64_CC) B=build/win_arm64/ build/win_arm64/pinfer.exe
+# The compiler half and the model-file checks, as .exe files run through WSL's
+# interop; the checks that drive a server from Python want a native ./pinfer
+# and stay on the host. The tests build in parallel and run one at a time:
+# .exe files reading models in parallel off WSL's file share have been told
+# for a moment that one is not there.
+# One model per path is enough to say the .exe runs it; the native checks
+# already take every model through the same code.
+WIN_MODELS := SNAP_MODELS=qwen3.5-0.8b.pnf JSON_MODELS="smollm2-360m.pnf qwen3.5-0.8b.pnf" \
+              TOOL_MODELS=qwen3.5-0.8b.pnf
+WIN_TESTS := $(addprefix build/win_x64/tests/,fp16check.exe kcheck.exe mdcheck.exe \
+               snapcheck.exe jsoncheck.exe toolcheck.exe)
+win_x64_check:
+	$(MAKE) CC=$(WIN_X64_CC) B=build/win_x64/ build/win_x64/pinfer.exe $(WIN_TESTS)
+	$(MAKE) -j1 CC=$(WIN_X64_CC) B=build/win_x64/ $(WIN_MODELS) \
+	        check-c check-snap check-json check-toolcheck
+
+# The Windows half of `check`, wherever it can run: skipped without llvm-mingw
+# (a Pi, a Mac), both .exe files built with it, and the x64 one run where the
+# host can start it, which is WSL. A Windows build that breaks fails `check`.
+check-win:
+	@if ! command -v $(WIN_X64_CC) >/dev/null 2>&1; then \
+	  echo "check-win: no llvm-mingw ($(WIN_X64_CC)) - skipping the Windows build"; exit 0; fi; \
+	$(MAKE) win_arm64 >/dev/null; \
+	if ls /proc/sys/fs/binfmt_misc/WSLInterop* >/dev/null 2>&1; then $(MAKE) win_x64_check; \
+	else $(MAKE) win_x64 >/dev/null && echo "check-win: built both .exe files; this host cannot run one"; fi
+.PHONY: win_x64 win_arm64 win_x64_check check-win
 
 # The web chat, embedded so `pinfer serve` answers GET / with it and a board
 # needs nothing but the binary. A byte array from od, which every POSIX host
@@ -171,25 +256,28 @@ core/webpage.h: examples/web/index.html
 	  echo 'static const unsigned char pn_web_html[] = {'; \
 	  od -An -v -tx1 $< | sed 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g'; \
 	  echo '0 };' ) > $@
-core/serve.o: core/webpage.h
+$(B)core/serve.o: core/webpage.h
 
 # ---------------------------------------------------------------- tests ----
 
 # kcheck exercises the backend and the ops above it, and reads a .pnf through
 # its descriptors rather than through pn_model_load, so it links neither the
 # tokenizer nor an architecture and can be run before either exists.
-KCHECK_OBJ := core/util.o core/pool.o core/forward.o core/head.o core/adapters.o $(BACK_SRC:.c=.o)
+KCHECK_OBJ := $(addprefix $(B),core/util.o core/os_$(OS).o core/pool.o core/forward.o \
+                core/head.o core/adapters.o $(BACK_SRC:.c=.o))
 
-tests/fp16check: tests/fp16check.c core/pnf.h
+$(B)tests/fp16check$(EXE): tests/fp16check.c core/pnf.h
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/fp16check.c -lm
 
 # tests/kref.o is backend/ref under other names, built with this backend's
 # flags, so that kcheck can hold the int8 gemm to it bit for bit.
-tests/kcheck: tests/kcheck.c tests/kref.o $(KCHECK_OBJ)
-	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/kcheck.c tests/kref.o $(KCHECK_OBJ) $(LDFLAGS)
+$(B)tests/kcheck$(EXE): tests/kcheck.c $(B)tests/kref.o $(KCHECK_OBJ)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/kcheck.c $(B)tests/kref.o $(KCHECK_OBJ) $(LDFLAGS)
 
 # The chat's Markdown renderer on its own: no engine, no model.
-tests/mdcheck: tests/mdcheck.c core/mdterm.c core/mdterm.h
+$(B)tests/mdcheck$(EXE): tests/mdcheck.c core/mdterm.c core/mdterm.h
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(INC) -o $@ tests/mdcheck.c core/mdterm.c
 
 # The same checks under strict C11 with ASan and UBSan: the renderer reads
@@ -247,9 +335,9 @@ tests/isabench: tests/isabench.c
 
 # snapcheck and chunkbench are the other kind of test: they want real models
 # and the whole engine, everything but the command line's own main().
-ENGINE_OBJ := $(filter-out core/cli.o,$(OBJ))
+ENGINE_OBJ := $(filter-out $(B)core/cli.o,$(OBJ))
 
-tests/snapcheck: tests/snapcheck.c $(ENGINE_OBJ)
+$(B)tests/snapcheck$(EXE): tests/snapcheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/snapcheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
 # The verify-chunk bench: a whole forward of T tokens at a decode position.
@@ -260,18 +348,18 @@ tests/chunkbench: tests/chunkbench.c $(ENGINE_OBJ)
 tests/draftbench: tests/draftbench.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/draftbench.c $(ENGINE_OBJ) $(LDFLAGS)
 
-tests/jsoncheck: tests/jsoncheck.c $(ENGINE_OBJ)
+$(B)tests/jsoncheck$(EXE): tests/jsoncheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/jsoncheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
-check: check-c check-snap check-json check-tools check-det check-adapters check-kind check-python
+check: check-c check-snap check-json check-tools check-det check-adapters check-kind check-python check-win
 
 # The half that needs nothing but a compiler, and so runs anywhere: the fp16
 # converter, every kernel against ref, and the chat's Markdown renderer. None
 # reads a model.
-check-c: check-inline tests/fp16check tests/kcheck tests/mdcheck
-	./tests/fp16check
-	./tests/kcheck
-	./tests/mdcheck
+check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/kcheck$(EXE) $(B)tests/mdcheck$(EXE)
+	./$(B)tests/fp16check$(EXE)
+	./$(B)tests/kcheck$(EXE)
+	./$(B)tests/mdcheck$(EXE)
 
 # Is the inline budget still on? The old check for this was
 #
@@ -408,11 +496,11 @@ check-kind: pinfer
 # Gemma 4 E2B for the layers that read another layer's cache (geom.kv_from).
 SNAP_MODELS := lfm2.5-350m.pnf qwen3.5-0.8b.pnf spark-x2.5-1.7b.pnf gemma-4-e2b.pnf
 
-check-snap: tests/snapcheck
+check-snap: $(B)tests/snapcheck$(EXE)
 	@set -e; ran=0; \
 	for f in $(SNAP_MODELS); do \
 	  [ -f "$(MODELS)/$$f" ] || continue; ran=1; \
-	  ./tests/snapcheck "$(MODELS)/$$f"; \
+	  ./$(B)tests/snapcheck$(EXE) "$(MODELS)/$$f"; \
 	done; \
 	[ $$ran = 1 ] || echo "check: no model in $(MODELS) to snapshot - skipping check-snap"
 
@@ -423,12 +511,12 @@ check-snap: tests/snapcheck
 # check has to hold for both kinds.
 JSON_MODELS := smollm2-360m.pnf qwen3.5-0.8b.pnf lfm2.5-350m.pnf gemma-4-e2b.pnf
 
-check-json: tests/jsoncheck
+check-json: $(B)tests/jsoncheck$(EXE)
 	@set -e; have=""; \
 	for f in $(JSON_MODELS); do \
 	  [ -f "$(MODELS)/$$f" ] && have="$$have $(MODELS)/$$f"; \
 	done; \
-	./tests/jsoncheck $$have
+	./$(B)tests/jsoncheck$(EXE) $$have
 
 # Tool calls, on one model per call format this build constrains: Qwen3.5's
 # tagged parameters, Granite 4.0's Hermes JSON, LFM2.5's Python calls, Gemma
@@ -438,21 +526,25 @@ check-json: tests/jsoncheck
 TOOL_MODELS := qwen3.5-0.8b.pnf granite-4.0-1b.pnf lfm2.5-350m.pnf gemma-4-e2b.pnf \
                minicpm5-1b.pnf spark-x2.5-1.7b.pnf
 
-tests/toolcheck: tests/toolcheck.c $(ENGINE_OBJ)
+$(B)tests/toolcheck$(EXE): tests/toolcheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/toolcheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
 # Then the same models through `pinfer serve` (tests/toolserve.py, standard
 # library only): streamed calls against non-streamed, "none", the prefix
 # cache, and SmolLM2 for the 400 a family without tools gets.
-check-tools: tests/toolcheck pinfer
+check-toolcheck: $(B)tests/toolcheck$(EXE)
 	@set -e; have=""; \
 	for f in $(TOOL_MODELS); do \
 	  [ -f "$(MODELS)/$$f" ] && have="$$have $(MODELS)/$$f"; \
 	done; \
-	./tests/toolcheck $$have; \
-	if command -v python3 >/dev/null 2>&1; then \
-	  [ -f "$(MODELS)/smollm2-360m.pnf" ] && have="$$have $(MODELS)/smollm2-360m.pnf"; \
-	  python3 tests/toolserve.py ./pinfer $$have; \
+	./$(B)tests/toolcheck$(EXE) $$have
+
+check-tools: check-toolcheck pinfer
+	@set -e; have=""; \
+	for f in $(TOOL_MODELS) smollm2-360m.pnf; do \
+	  [ -f "$(MODELS)/$$f" ] && have="$$have $(MODELS)/$$f"; \
+	done; \
+	if command -v python3 >/dev/null 2>&1; then python3 tests/toolserve.py ./pinfer $$have; \
 	else echo "check-tools: no python3 - skipping tests/toolserve.py"; fi
 
 # Determinism, on whatever backend this build has: the same prompt through
@@ -530,6 +622,7 @@ clean:
 	      tests/jsoncheck tests/toolcheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
 	      tests/isabench tests/resident tests/q4kbench tests/rowhole tests/pmu \
 	      tests/mdcheck tests/mdcheck-san
+	rm -rf build
 
--include $(wildcard core/*.d arch/*.d backend/*/*.d tests/kref.d)
-.PHONY: clean check check-c check-md-sanitize check-inline check-snap check-json check-tools check-det check-adapters check-kquant check-python check-native remote
+-include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d $(B)tests/kref.d)
+.PHONY: clean check check-c check-md-sanitize check-inline check-snap check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-native remote

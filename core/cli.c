@@ -19,6 +19,7 @@
 #include "tokdata.h"
 #include "json.h"
 #include "mdterm.h"
+#include "os.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -26,8 +27,6 @@
 #include <string.h>
 #include <math.h>
 #include <signal.h>
-#include <unistd.h>
-#include <sys/ioctl.h>
 
 static volatile sig_atomic_t g_interrupt = 0;
 static void on_sigint(int s) { (void)s; g_interrupt = 1; }
@@ -40,16 +39,8 @@ static void on_sigint(int s) { (void)s; g_interrupt = 1; }
  * deciding whether it still fits on this line.
  *
  * Wrapping is off when stdout is not a terminal, so pipes and redirects get
- * exactly the bytes the model produced.
+ * exactly the bytes the model produced: pn_term_cols() says 0.
  */
-static int term_width(void) {
-    if (!isatty(STDOUT_FILENO)) return 0;
-    struct winsize ws;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 20) return ws.ws_col;
-    const char *c = getenv("COLUMNS");
-    if (c) { int n = atoi(c); if (n > 20) return n; }
-    return 80;
-}
 
 /* Columns a codepoint occupies. One, except for the CJK and emoji ranges,
  * which are two - these models write Chinese, so it matters. */
@@ -79,7 +70,7 @@ typedef struct {
  * tokenizers put on the first word is not printed as an indent. */
 static void wrap_init(wrapper *w) {
     memset(w, 0, sizeof *w);
-    w->width = term_width();
+    w->width = pn_term_cols();
     w->soft = 1;
 }
 
@@ -102,7 +93,7 @@ static void wrap_put(wrapper *w, const char *s, int n) {
             fputc('\n', stdout);
             w->col = 0;
             w->soft = 0;
-            w->width = term_width();   /* the window may have been resized */
+            w->width = pn_term_cols();   /* the window may have been resized */
             continue;
         }
         /* A space at the margin becomes the line break, and spaces that
@@ -148,7 +139,8 @@ static void wrap_done(wrapper *w) { wrap_word(w); fflush(stdout); }
  * `--file /dev/stdin` is how a prompt arrives from a pipe, and a pipe has no
  * size to ask for. */
 static char *read_file(const char *path, size_t *len) {
-    FILE *f = fopen(path, "rb");
+    /* by name, because Windows has no /dev/stdin to open */
+    FILE *f = strcmp(path, "/dev/stdin") ? fopen(path, "rb") : stdin;
     if (!f) pn_die("cannot open %s", path);
     size_t cap = 65536, n = 0;
     char *buf = pn_alloc(cap);
@@ -295,6 +287,13 @@ static int ends_with(const char *s, const char *suffix) {
     return n >= k && !strcmp(s + n - k, suffix);
 }
 
+/* An existing file is the model and anything else is the prompt. */
+static int readable(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (f) fclose(f);
+    return f != NULL;
+}
+
 /* PINFER_OPTS in front of the real arguments, so that a word on the command
  * line overrides one in the environment by being parsed later. Splitting on
  * whitespace is all it does: an option whose value has a space in it belongs
@@ -393,7 +392,7 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
          * the prompt - so both `pinfer m.pnf "hi"` and `pinfer "hi"` work.
          * A word ending in .pnf was meant as a file whether or not it opens,
          * and saying so beats explaining that the prompt has too many words. */
-        else if (!o->model && !prompt && access(a, R_OK) == 0) o->model = a;
+        else if (!o->model && !prompt && readable(a)) o->model = a;
         else if (!o->model && !prompt && ends_with(a, ".pnf")) pn_die("cannot open %s", a);
         else take_word(o, &prompt, &extra, a);
         #undef NEXT
@@ -737,11 +736,11 @@ static int no_color(void) {
 
 /* Escapes go to a terminal that has not asked for none: the dimmed
  * reasoning, the /new hints and the rendered Markdown all ask this. */
-static int color(int fd) { return isatty(fd) && !no_color(); }
+static int color(int fd) { return pn_term_ansi(fd) && !no_color(); }
 
 static unsigned md_flags(const opts *o) {
-    if (o->raw || o->json || !isatty(STDOUT_FILENO)) return 0;
-    return PN_MD_URLS | (no_color() ? 0u : (unsigned)PN_MD_ANSI);
+    if (o->raw || o->json || !pn_is_tty(1)) return 0;
+    return PN_MD_URLS | (color(1) ? (unsigned)PN_MD_ANSI : 0u);
 }
 
 static int cmd_model(int argc, char **argv, int force_chat) {
@@ -767,7 +766,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
     int max_tok = (int)c->max_ctx + 16;
     runner r = { &m, c, s, o.n_predict, 1, o.stats, o.show_top,
                  has_think ? &th : NULL, o.think_budget,
-                 has_think && color(STDOUT_FILENO), md_flags(&o), o.draft,
+                 has_think && color(1), md_flags(&o), o.draft,
                  o.draft > 0 ? pn_alloc((size_t)max_tok * sizeof(int32_t)) : NULL,
                  0, max_tok, jm };
     int32_t *toks = pn_alloc((size_t)max_tok * sizeof(int32_t));
@@ -838,21 +837,23 @@ static int cmd_model(int argc, char **argv, int force_chat) {
         pn_think_spec probe;
         int can_think = pn_chat_think_spec(m.chat_id, 1, o.effort, &probe);
         int always    = pn_chat_think_spec(m.chat_id, 0, o.effort, &probe);
-        int tty = color(STDERR_FILENO);
+        int tty = color(2);
         #define CMD(s) (tty ? "\033[36m" s "\033[0m" : s)
+        char eof[32];
+        snprintf(eof, sizeof eof, tty ? "\033[36m%s\033[0m" : "%s", pn_eof_key);
         char thk[64] = "";
         if (can_think && !always)
             snprintf(thk, sizeof thk, " %s %s reasoning,", CMD("/think"),
                      o.thinking ? "disables" : "enables");
         fprintf(stderr, "\nChat with %s. %s starts a new conversation,%s\n"
                         "%s or %s quits, %s stops generating.%s\n\n",
-                m.hdr.name, CMD("/new"), thk, CMD("/quit"), CMD("Ctrl-D"),
+                m.hdr.name, CMD("/new"), thk, CMD("/quit"), eof,
                 CMD("Ctrl-C"), always ? " This model always reasons." : "");
         #undef CMD
         for (;;) {
             fputs("> ", stderr);
             fflush(stderr);
-            if (!fgets(line, sizeof line, stdin)) break;
+            if (!pn_read_line(line, sizeof line)) break;
             size_t ln = strlen(line);
             while (ln && (line[ln - 1] == '\n' || line[ln - 1] == '\r')) line[--ln] = 0;
             if (!ln) continue;
@@ -891,7 +892,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
              * asked again each turn rather than once at startup */
             has_think = pn_chat_think_spec(m.chat_id, pn_chat_thinking(ch), o.effort, &th);
             r.think = has_think ? &th : NULL;
-            r.dim = has_think && color(STDOUT_FILENO);
+            r.dim = has_think && color(1);
 
             g_interrupt = 0;
             int n = pn_tok_encode(m.tok, feed, -1, toks, max_tok);
@@ -1674,6 +1675,7 @@ static int cmd_info(int argc, char **argv) {
 /* ---------------------------------------------------------------- main -- */
 
 int main(int argc, char **argv) {
+    pn_console_init();
     if (argc < 2) usage();
     if (!strcmp(argv[1], "serve"))    return pn_serve_main(argc - 1, argv + 1);
     if (!strcmp(argv[1], "bench"))    return cmd_bench(argc - 2, argv + 2);

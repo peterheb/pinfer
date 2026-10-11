@@ -35,7 +35,9 @@ protocol is printed next to the number with the date and tree it was taken on.
 ```sh
 make                         # backend detected: neon-dp / neon / ref
 make BACKEND=ref             # scalar C, for a laptop
-make ARCH="llama lfm2"       # only these families (default: all three)
+make ARCH="llama lfm2"       # only these families (default: all of them)
+make win_x64                 # build/win_x64/pinfer.exe   (avx2)
+make win_arm64               # build/win_arm64/pinfer.exe (neon-dp, Snapdragon)
 ```
 
 Then a model file. The converter is Python — numpy and nothing else:
@@ -104,6 +106,40 @@ server also serves it at `/`, so a phone on the same network needs nothing
 installed), JSON extraction in stock Python, nearest sentences and which passage answers a
 question over `/v1/embeddings` with a `/v1/rerank` second stage, the board
 bench loop as a table: `examples/`.
+
+### Windows
+
+There is no Windows toolchain to install on the Windows machine. The `.exe`
+is cross-built on Linux or WSL with
+[llvm-mingw](https://github.com/mstorsjo/llvm-mingw), either on the `PATH` or
+unpacked under `~/opt`. It is linked statically, so it is one file that needs
+nothing but Windows 10 or later: copy it and a `.pnf` over and run it, as
+`pinfer.exe model.pnf` in a console. The engine is the same code as on Linux.
+What the operating system is asked for, which is mapping a file, counting
+cores, the console and sockets, is in `core/os.h`, answered by
+`core/os_posix.c` or `core/os_win.c`.
+
+`make check` builds both `.exe` files whenever llvm-mingw is there. Under WSL
+it also runs the x64 one: kcheck, the Markdown renderer, snapshots, JSON mode
+and tool calls, one model each (`make check-win`, about a minute).
+
+The x64 `.exe` computes what the Linux avx2 build does, but not always to the
+last bit. Its C runtime's `expf` differs from glibc's by 1 ulp on about 0.07%
+of inputs, and attention's softmax calls it (`pn_k_softmax_row`). Measured
+2026-10-11 on the 9950X:
+- With that one call given `(float)exp((double)x)` on both systems, logits,
+  greedy answers and embeddings are byte-identical at every thread count.
+- As shipped, prefill logits are identical at 1, 4 and 8 threads and off by
+  up to 0.4 at 16, with the same argmax at every position.
+- Greedy answers matched on three of four models. SmolLM2-360M's turned at a
+  near-tie after a dozen tokens.
+
+It is the fp32 rounding that the int8 rule leaves the float paths, and any
+other libm, macOS's included, can differ the same way.
+
+An earlier build of this port has run on Celeron N95 and N100 machines and on
+a Snapdragon 7c. The speed there has not been measured: the avx2 backend was
+tuned on a Zen 5 desktop, whose cores are not Gracemont's.
 
 ## What to expect
 
@@ -2174,6 +2210,10 @@ core/adapters.c     steering vectors and LoRA, and the two hook points
 core/serve.c        the HTTP server, including OpenAI `logprobs`
 core/cli.c          chat, run, serve, bench, ppl, logits, tokenize, info
 core/mdterm.c       the chat's Markdown, streamed to terminal styles
+core/os.h           what the engine asks of the OS: map a file, count cores,
+                    the terminal, sockets
+core/os_posix.c     ... answered with mmap, sysconf and BSD sockets
+core/os_win.c       ... and with MapViewOfFile, the console API and Winsock
 arch/llama.c        RMSNorm, GQA, RoPE, SwiGLU
 arch/spark.c        3:1 sliding/full attention, per-type RoPE, head gate, GeGLU
 arch/lfm2.c         6 attention layers and 10 gated short-conv layers
@@ -2396,4 +2436,6 @@ Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
 - Conversion needs Python and a machine with the checkpoint on it. That is the
   price of not carrying a GGUF reader and a quantizer in C, and it is why the
   published `.pnf` files matter.
-- POSIX only. Windows users build under WSL.
+- Linux, macOS and Windows 10+ (x64 and arm64), and nothing that needs a
+  runtime beyond the C library. The Windows `.exe` is cross-built; there is no
+  MSVC build, because MSVC takes no inline asm on either target.

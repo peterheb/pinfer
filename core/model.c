@@ -7,15 +7,11 @@
  * board share one copy of the weights.
  */
 #include "pinfer.h"
+#include "os.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <errno.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 
 /* ------------------------------------------------------------- params -- */
 
@@ -108,7 +104,7 @@ pn_tensor pn_bind(pn_model *m, const char *name) {
 
 /* The page-aligned span of the cold tensor, or an empty one. */
 static void cold_span(const pn_model *m, size_t *lo, size_t *hi) {
-    size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    size_t pg = pn_page_size();
     *lo = *hi = 0;
     if (!m->cold) return;
     size_t a = (size_t)((const char *)m->cold - (const char *)m->map);
@@ -202,14 +198,9 @@ uint32_t pn_add_rope(pn_model *m, float theta, uint32_t dim) {
 
 void pn_model_load(pn_model *m, const char *path) {
     memset(m, 0, sizeof *m);
-    m->fd = open(path, O_RDONLY);
-    if (m->fd < 0) pn_die("open %s: %s", path, strerror(errno));
-    struct stat st;
-    if (fstat(m->fd, &st) < 0) pn_die("fstat %s: %s", path, strerror(errno));
-    m->map_size = (size_t)st.st_size;
+    const char *why = "";
+    if (!(m->map = pn_map_file(path, &m->map_size, &why))) pn_die("%s: %s", path, why);
     if (m->map_size < sizeof(pn_header)) pn_die("%s: too short to be a .pnf file", path);
-    m->map = mmap(NULL, m->map_size, PROT_READ, MAP_PRIVATE, m->fd, 0);
-    if (m->map == MAP_FAILED) pn_die("mmap %s: %s", path, strerror(errno));
 
     memcpy(&m->hdr, m->map, sizeof(pn_header));
     if (m->hdr.magic != PN_MAGIC)
@@ -304,12 +295,12 @@ void pn_model_load(pn_model *m, const char *path) {
     size_t lo, hi;
     cold_span(m, &lo, &hi);
     if (hi > lo) {
-        madvise(m->map, lo, MADV_WILLNEED);
+        pn_map_willneed(m->map, lo);
         if (hi < m->map_size)
-            madvise((char *)m->map + hi, m->map_size - hi, MADV_WILLNEED);
-        madvise((char *)m->map + lo, hi - lo, MADV_RANDOM);
+            pn_map_willneed((char *)m->map + hi, m->map_size - hi);
+        pn_map_random((char *)m->map + lo, hi - lo);
     } else {
-        madvise(m->map, m->map_size, MADV_WILLNEED);
+        pn_map_willneed(m->map, m->map_size);
     }
 }
 
@@ -340,8 +331,7 @@ void pn_model_free(pn_model *m) {
     if (!m) return;
     if (m->tok) pn_tok_free(m->tok);
     free(m->layers);
-    if (m->map) munmap(m->map, m->map_size);
-    if (m->fd >= 0) close(m->fd);
+    if (m->map) pn_unmap(m->map, m->map_size);
     memset(m, 0, sizeof *m);
 }
 
@@ -375,7 +365,7 @@ static void warm_progress(size_t done, size_t total, double ms) {
 double pn_model_prefault(pn_model *m) {
     const volatile char *p = (const char *)m->map + m->hdr.data_off;
     size_t n = m->map_size - m->hdr.data_off;
-    int tty = isatty(STDERR_FILENO);
+    int tty = pn_is_tty(2);
     /* The read has to actually happen, so the accumulator is volatile-fed and
      * the compiler cannot drop the loop. */
     volatile uint64_t acc = 0;

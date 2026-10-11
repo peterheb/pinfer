@@ -28,3 +28,4 @@ __pycache__/
 /tests/resident
 /tests/pmu
 /tests/rowhole
+/build/
