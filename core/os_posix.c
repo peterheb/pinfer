@@ -1,0 +1,182 @@
+/* core/os.h on Linux and macOS: mmap, sysconf, a termios-free terminal, and
+ * BSD sockets. This is the file to read for what each call means; os_win.c
+ * says the same things to Windows. */
+#include "pinfer.h"
+#include "os.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <errno.h>
+#include <signal.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <sched.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+
+/* 64-byte aligned because every scratch buffer is read by vector loads and a
+ * misaligned first row costs one split access per pass over it; zeroed because
+ * the attention accumulator and the conv carry are both read before they are
+ * first written. */
+void *pn_alloc(size_t n) {
+    void *p = NULL;
+    if (posix_memalign(&p, 64, (n + 63) & ~(size_t)63)) pn_die("out of memory (%zu)", n);
+    memset(p, 0, n);
+    return p;
+}
+
+double pn_time_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
+/* ------------------------------------------------------------ mapping -- */
+
+/* The descriptor can close as soon as the mapping exists: the mapping holds
+ * the file by itself. */
+void *pn_map_file(const char *path, size_t *size, const char **why) {
+    static char msg[256];
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { *why = strerror(errno); return NULL; }
+    struct stat st;
+    if (fstat(fd, &st) < 0 || st.st_size <= 0) { close(fd); *why = "empty file"; return NULL; }
+    void *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) {
+        snprintf(msg, sizeof msg, "mmap: %s", strerror(errno));
+        *why = msg;
+        return NULL;
+    }
+    *size = (size_t)st.st_size;
+    return p;
+}
+
+void pn_unmap(void *p, size_t n) { munmap(p, n); }
+
+void pn_map_willneed(void *p, size_t n) { madvise(p, n, MADV_WILLNEED); }
+
+/* Without this the kernel reads ahead around every faulting row, filling the
+ * page cache with rows no token asked for. */
+void pn_map_random(void *p, size_t n) { madvise(p, n, MADV_RANDOM); }
+
+size_t pn_page_size(void) { return (size_t)sysconf(_SC_PAGESIZE); }
+
+/* ---------------------------------------------------------------- cpus -- */
+
+/* Linux exposes the topology: count distinct core_ids. Elsewhere the online
+ * count is the answer, which is right for every board without SMT. */
+int pn_os_cores(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) n = 1;
+#ifdef __linux__
+    int seen[4096], nseen = 0;
+    for (long c = 0; c < n && c < 4096; c++) {
+        char path[96];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%ld/topology/core_id", c);
+        FILE *f = fopen(path, "r");
+        if (!f) return (int)n;
+        int id = -1;
+        if (fscanf(f, "%d", &id) != 1) { fclose(f); return (int)n; }
+        fclose(f);
+        int dup = 0;
+        for (int i = 0; i < nseen; i++) if (seen[i] == id) { dup = 1; break; }
+        if (!dup) seen[nseen++] = id;
+    }
+    if (nseen > 0) return nseen;
+#endif
+    return (int)n;
+}
+
+void pn_os_yield(void) { sched_yield(); }
+
+/* ------------------------------------------------------------ terminal -- */
+
+const char *pn_eof_key = "Ctrl-D";
+
+void pn_console_init(void) {}   /* a POSIX terminal already speaks bytes */
+
+int pn_is_tty(int fd) { return isatty(fd); }
+int pn_term_ansi(int fd) { return isatty(fd); }   /* every terminal emulator here does */
+
+int pn_term_cols(void) {
+    if (!isatty(STDOUT_FILENO)) return 0;
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 20) return ws.ws_col;
+    const char *c = getenv("COLUMNS");
+    if (c) { int n = atoi(c); if (n > 20) return n; }
+    return 80;
+}
+
+char *pn_read_line(char *buf, int size) { return fgets(buf, size, stdin); }
+
+/* ------------------------------------------------------------- sockets -- */
+
+int pn_sock_listen(const char *host, int port, int backlog, const char **why) {
+    /* A client gone mid-answer is a failed write for the server to notice,
+     * not a signal that ends the process. */
+    signal(SIGPIPE, SIG_IGN);
+    int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    if (fd < 0) { *why = strerror(errno); return -1; }
+    /* restart without waiting out TIME_WAIT */
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    sa.sin_addr.s_addr = inet_addr(host);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(fd, backlog) < 0) {
+        *why = strerror(errno);
+        close(fd);
+        return -1;
+    }
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    return fd;
+}
+
+int pn_sock_accept(int ls) {
+    int fd = accept(ls, NULL, NULL), one = 1;
+    if (fd < 0) return -1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    return fd;
+}
+
+int pn_sock_send(int fd, const char *b, size_t n) {
+    ssize_t k;
+    while ((k = write(fd, b, n)) < 0 && errno == EINTR) {}
+    return (int)k;
+}
+
+int pn_sock_recv(int fd, char *b, size_t n) {
+    ssize_t k;
+    while ((k = read(fd, b, n)) < 0 && errno == EINTR) {}
+    return (int)k;
+}
+
+int pn_sock_would_block(void) { return errno == EAGAIN || errno == EWOULDBLOCK; }
+
+void pn_sock_blocking(int fd, int send_timeout_s) {
+    struct timeval tv = { send_timeout_s, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~O_NONBLOCK);
+}
+
+void pn_sock_close(int fd) { close(fd); }
+
+int pn_sock_wait(const int *fd, int *ready, int n, int ms) {
+    struct pollfd pf[64];
+    if (n > 64) n = 64;
+    for (int i = 0; i < n; i++) { pf[i].fd = fd[i]; pf[i].events = POLLIN; pf[i].revents = 0; }
+    int r = poll(pf, (nfds_t)n, ms);
+    for (int i = 0; i < n; i++) ready[i] = r > 0 && pf[i].revents != 0;
+    return r > 0 ? r : 0;
+}

@@ -14,12 +14,12 @@
  */
 #include "pinfer.h"
 #include "kernels.h"   /* pn_k_spin_ms */
+#include "os.h"        /* pn_os_yield */
 
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
 #include <stdatomic.h>
-#include <sched.h>
 
 /* How long a worker spins before it parks is a time, and the backend says
  * how long (pn_k_spin_ms): a spin counted in polls is a different wait on
@@ -71,7 +71,7 @@ static inline int spin_on(pn_spin *s) {
 }
 
 static void *pool_worker(void *arg) {
-    long id = (long)arg;
+    int id = (int)(intptr_t)arg;
     int seen = 0;
     for (;;) {
         int g;
@@ -88,7 +88,7 @@ static void *pool_worker(void *arg) {
 have_work:
         seen = g;
         if (g_pool.quit) return NULL;   /* pn_pool_stop bumps gen too */
-        if (id < g_pool.nact) g_pool.fn(g_pool.ud, (int)id, g_pool.nact);
+        if (id < g_pool.nact) g_pool.fn(g_pool.ud, id, g_pool.nact);
         if (atomic_fetch_add_explicit(&g_pool.done, 1, memory_order_acq_rel)
                 == g_pool.n - 2) {
             pthread_mutex_lock(&g_pool.mu);
@@ -107,8 +107,8 @@ void pn_pool_start(int n) {
     pthread_cond_init(&g_pool.cv_work, NULL);
     pthread_cond_init(&g_pool.cv_done, NULL);
     g_pool.th = pn_alloc((size_t)n * sizeof(pthread_t));
-    for (long i = 1; i < n; i++)
-        pthread_create(&g_pool.th[i], NULL, pool_worker, (void *)i);
+    for (int i = 1; i < n; i++)
+        pthread_create(&g_pool.th[i], NULL, pool_worker, (void *)(intptr_t)i);
 }
 
 int pn_pool_size(void) { return g_pool.n ? g_pool.n : 1; }
@@ -164,7 +164,7 @@ void pn_pool_sync(int nth) {
     }
     pn_spin sp = {0};
     while (atomic_load_explicit(&g_pool.sync_gen, memory_order_acquire) == g)
-        if (!spin_on(&sp)) sched_yield();
+        if (!spin_on(&sp)) pn_os_yield();
 }
 
 /* The elementwise steps between matmuls - the activation function, the

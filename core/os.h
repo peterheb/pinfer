@@ -1,0 +1,44 @@
+/* What pinfer asks of the operating system, and nothing else.
+ *
+ * core/os_posix.c answers on Linux and macOS and core/os_win.c on Windows;
+ * the Makefile links exactly one. Read os_posix.c to see what each call
+ * means: os_win.c is the same thing said to a different kernel, and nothing
+ * above this header can tell which one it got. pn_alloc and pn_time_ms live
+ * there too, and are declared in pinfer.h with the other utilities. */
+#ifndef PN_OS_H
+#define PN_OS_H
+
+#include <stddef.h>
+
+/* A whole file mapped read-only, which is how every weight is reached: the
+ * page cache is the only copy. NULL and a reason on failure, so the caller
+ * decides whether that is fatal (a model) or not (an adapter). */
+void *pn_map_file(const char *path, size_t *size, const char **why);
+void  pn_unmap(void *p, size_t n);
+void  pn_map_willneed(void *p, size_t n);   /* we will stream it: read ahead */
+void  pn_map_random(void *p, size_t n);     /* read a row at a time: don't */
+size_t pn_page_size(void);                  /* what a mapping hint rounds to */
+
+int   pn_os_cores(void);        /* physical cores, not SMT siblings */
+void  pn_os_yield(void);        /* give the core to another thread, briefly */
+
+/* The terminal. */
+void  pn_console_init(void);    /* bytes in and out untranslated, UTF-8 */
+int   pn_is_tty(int fd);        /* fd 1 or 2 is a terminal, not a pipe or file */
+int   pn_term_ansi(int fd);     /* ... and one that draws ANSI colour escapes */
+int   pn_term_cols(void);       /* the width of a terminal on stdout, or 0 */
+char *pn_read_line(char *buf, int size);   /* one line of stdin, or NULL at EOF */
+extern const char *pn_eof_key;  /* the key that ends input here, "Ctrl-D" */
+
+/* Sockets, as small ints on every system. */
+int   pn_sock_listen(const char *host, int port, int backlog, const char **why);
+int   pn_sock_accept(int ls);   /* non-blocking, no Nagle; -1 if none waits */
+int   pn_sock_send(int fd, const char *b, size_t n);   /* -1: gone or timed out */
+int   pn_sock_recv(int fd, char *b, size_t n);         /* -1: see would_block */
+int   pn_sock_would_block(void);                       /* after a -1 */
+void  pn_sock_blocking(int fd, int send_timeout_s);    /* for the answer */
+void  pn_sock_close(int fd);
+/* Wait up to `ms` for any of `fd` to be readable; ready[i] says which. */
+int   pn_sock_wait(const int *fd, int *ready, int n, int ms);
+
+#endif

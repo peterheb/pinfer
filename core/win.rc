@@ -1,0 +1,2 @@
+/* The manifest as a resource: 1 is the process manifest, 24 RT_MANIFEST. */
+1 24 "win.manifest"

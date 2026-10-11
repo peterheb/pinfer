@@ -1,13 +1,13 @@
-/* The handful of things every other file needs: dying, allocating, the clock,
- * how many threads, and finding the model file when the user did not say. */
+/* The handful of things every other file needs: dying, the build banner, how
+ * many threads, and finding the model file when the user did not say.
+ * Allocating and the clock are the operating system's (core/os_*.c). */
 #include "pinfer.h"
+#include "os.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
-#include <time.h>
-#include <unistd.h>
 #include <dirent.h>
 
 const char *pn_backend_name = PN_BACKEND;
@@ -43,59 +43,19 @@ void pn_die(const char *fmt, ...) {
     exit(1);
 }
 
-/* 64-byte aligned because every scratch buffer is read by vector loads and a
- * misaligned first row costs one split access per pass over it; zeroed because
- * the attention accumulator and the conv carry are both read before they are
- * first written. */
-void *pn_alloc(size_t n) {
-    void *p = NULL;
-    if (posix_memalign(&p, 64, (n + 63) & ~(size_t)63)) pn_die("out of memory (%zu)", n);
-    memset(p, 0, n);
-    return p;
-}
-
-double pn_time_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
-}
-
 static int g_nthreads = 0;
 
 /* One thread per physical core. The boards have no SMT, so there every
  * online CPU is a core; on a desktop with SMT, decode on every logical CPU
  * measured 41% slower than one thread per core (two readers of the same
  * weight stream fighting over one core's load ports), so the sibling threads
- * are left out. Linux exposes the topology; elsewhere the online count is
- * the answer. PN_THREADS overrides, which is how the thread sweeps in the
+ * are left out (pn_os_cores). PN_THREADS overrides, which is how the thread sweeps in the
  * README are produced without rebuilding. */
-static int physical_cores(void) {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    if (n < 1) n = 1;
-#ifdef __linux__
-    int seen[4096], nseen = 0;
-    for (long c = 0; c < n && c < 4096; c++) {
-        char path[96];
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%ld/topology/core_id", c);
-        FILE *f = fopen(path, "r");
-        if (!f) return (int)n;
-        int id = -1;
-        if (fscanf(f, "%d", &id) != 1) { fclose(f); return (int)n; }
-        fclose(f);
-        int dup = 0;
-        for (int i = 0; i < nseen; i++) if (seen[i] == id) { dup = 1; break; }
-        if (!dup) seen[nseen++] = id;
-    }
-    if (nseen > 0) return nseen;
-#endif
-    return (int)n;
-}
-
 int pn_nthreads(void) {
     if (g_nthreads > 0) return g_nthreads;
     const char *e = getenv("PN_THREADS");
     if (e) { g_nthreads = atoi(e); if (g_nthreads > 0) return g_nthreads; }
-    g_nthreads = physical_cores();
+    g_nthreads = pn_os_cores();
     return g_nthreads;
 }
 
