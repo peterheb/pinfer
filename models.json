@@ -147,6 +147,72 @@
       "notes": "A chat model: Gemma 4 E2B's text decoder (35 layers of 1536, 5 sliding layers of 512 to 1 full, the last 20 reading layer 13's or 14's KV cache, a double-wide MLP on those, a per-layer token table, final logit softcap 30); image and audio towers not converted. Ships as --type q4_k with every per-layer class but w_gate promoted to q6_k, the tied head at q6_k and the 262144 x 35 x 256 token table at q4_k: 3068.0 MB, of which the 1321.2 MB table is never streamed (core's cold tensor: a token reads one 5040-byte row, so it stays on the storage) and 1737.2 MB is read a token. ppl_vs_f32_pct is measured on chat, not prose: eight multi-turn conversations the model wrote itself (transformers fp32, pure sampling), paired nll against an f32 build, mean of the eight slices, t over slices: +1.19% (t 2.24); q8_0 +0.33%, q6_k +0.74%, q6_k body with the q4_k table +0.92%, plain q4_k (wv/w_down at q6_k) +12.83% (t 7.43); null control (q8_0 weights, fp32 vs int8 activations) -0.18%. Per class at q4_k: w_up +3.67%, ple_up +3.00%, wo +2.28%, wq +0.60%, ple_gate +0.54%, ple_proj +0.28%, w_gate +0.26%, wk +0.22%. On raw prose this IT model reads perplexity 27-330 and the builds swing +-12% a slice, so prose cannot rank them. Parity: an f32 file against transformers fp32 is within 0.026 of a logit on a chat prompt and 0.19 over 2100 tokens (argmax 2099/2100, the miss a 0.0024 tie); greedy 120- and 150-token answers byte-identical. pi5: pi5c, branch gemma4-chat 60742eb, README protocol, spread under 0.8%, peak RSS 1.93 GB with 3.55 GB available; the 8 GB board off microSD reads 58.6 / 7.3 / 7.9 tok/s. Pi 4B (pi4b, gcc 12.2): 12.9 / 2.2 / 2.4 tok/s, peak RSS 1.94 GB. Card sampling in the file: temperature 1.0, top_p 0.95, top_k 64, repeat 1.0; --think puts <|think|> in a system turn."
     },
     {
+      "id": "gemma-4-e4b",
+      "name": "Gemma 4 E4B",
+      "family": "Gemma 4",
+      "vendor": "Google DeepMind",
+      "parameters": "4.5B effective, 8B with embeddings (the card); 7.5B in the file, 2.82B of it the per-layer token table",
+      "arch": "gemma4",
+      "release_date": "2026-03-02",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "google/gemma-4-E4B-it",
+        "vendor_repo": "google/gemma-4-E4B-it",
+        "file": "model.safetensors",
+        "revision": "ee0ef6023621cff504d758262d4e04895a5af4a2",
+        "sha256": "cfbd3d2f1cd71bd471c37fe2bf8546d5028d41e5736f64e1ca6c6b8893125503",
+        "url": "https://huggingface.co/google/gemma-4-E4B-it/blob/ee0ef6023621cff504d758262d4e04895a5af4a2/model.safetensors",
+        "card": "https://huggingface.co/google/gemma-4-E4B-it",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "Google DeepMind"
+      },
+      "build": {
+        "file": "gemma-4-e4b.pnf",
+        "weight_type": "q4_k",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_k --lmhead q6_k --promote ple_gate,ple_proj,ple_up,w_down,w_gate,wk,wo,wq,wv",
+        "size_bytes": 5122920384,
+        "size_mb": 5122.9,
+        "bytes_by_type": {
+          "f32": 2269352,
+          "q4_k": 2204762112,
+          "q6_k": 2906265600
+        },
+        "imatrix": null,
+        "payload_sha256": "7cac39a35e40481129003d4bb2ddd95674ece45953e256522c322b58702439a7",
+        "converter": "pinfer-tools 0.2.0 79e709e",
+        "converted": "2026-10-10",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 42,
+        "hidden": 2560,
+        "vocab": 262144,
+        "max_seq_len": 131072,
+        "kv_kb_per_token": 16.0
+      },
+      "pi5": null,
+      "pi5_8gb": {
+        "read_mb_per_token": 3527.9,
+        "prefill_tok_s": 29.6,
+        "decode_tok_s": 3.6,
+        "decode_two_stage_tok_s": 3.9,
+        "context": 2048,
+        "peak_rss_kb": 3761024,
+        "measured": "2026-10-10"
+      },
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": 1.14
+      },
+      "notes": "A chat model: Gemma 4 E4B's text decoder (42 layers of 2560, two KV heads, 5 sliding layers of 512 to 1 full, the last 18 reading layer 22's or 23's KV cache, a 10240-wide MLP on every layer, a per-layer token table, final logit softcap 30); image and audio towers not converted. Ships as --type q4_k with every per-layer class but w_up promoted to q6_k, the tied head at q6_k and the 262144 x 42 x 256 token table at q4_k: 5122.9 MB, of which the 1585.4 MB table is never streamed and 3527.9 MB is read a token. ppl_vs_f32_pct is on eight multi-turn chats the model wrote itself (transformers fp32, pure sampling, E2B's 64 user turns), paired nll against an f32 build, mean of the eight slices, t over slices: +1.14% (t 4.58); q8_0 +0.25%, q6_k body with the q4_k table +0.73%, E2B's recipe (w_gate at q4_k instead) +1.72%, w_gate and w_up at q4_k +2.09%, plain q4_k +11.61% (t 7.12); null control (q8_0 weights, fp32 vs int8 activations) -0.15%. Per class at q4_k against the q6_k body: ple_up +6.95%, w_gate +0.98%, wo +0.96%, wk +0.89%, wq +0.43%, w_up +0.41%, ple_gate +0.10%, ple_proj -0.04% - w_up and w_gate swap places against E2B. A q6_k table measured +0.60% worse (t 9.31) than q4_k on the shipping body although its rows are closer to bf16; unexplained, recorded. Parity: an f32 file against transformers fp32 is within 0.056 of a logit on a chat prompt; over 2100 tokens of prose mean relative rms 4.1e-4, argmax 2099/2100 (the miss a 0.0034 tie); greedy 150-token answers byte-identical. pi5_8gb: README protocol, spread under 0.9%; -c 8192 reads 29.5 / 3.6 / 3.9 tok/s at 3.87 GB peak, and 16384 tokens prefilled in one window peak at 4.00 GB. Not run on a 4 GB board: 3528 MB is streamed a token against 3.6 GB free on the Pi 4B. Card sampling in the file: temperature 1.0, top_p 0.95, top_k 64, repeat 1.0; --think puts <|think|> in a system turn."
+    },
+    {
       "id": "granite-4.0-1b",
       "name": "granite-4.0-1b",
       "family": "Granite 4",

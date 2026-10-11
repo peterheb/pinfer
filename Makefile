@@ -337,7 +337,8 @@ CHECK_MODELS := \
   qwen3.5-9b.pnf:Qwen3.5-9B:--think \
   qwen3.5-9b-mimo26.pnf:MiMo-V2.6-Distill-Qwen-9B:--think \
   k2-horizon-0.9b.pnf:K2-Horizon-0.9B: \
-  gemma-4-e2b.pnf:gemma-4-E2B-it:--think
+  gemma-4-e2b.pnf:gemma-4-E2B-it:--think \
+  gemma-4-e4b.pnf:gemma-4-E4B-it:--think
 
 # Files with no chat turn to template or stop: the embedders and the
 # reranker. Their tokenizers are still checked, because two of the flavours

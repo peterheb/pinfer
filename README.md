@@ -21,7 +21,7 @@ and produces a `.pnf`, which the engine mmaps and uses in place.
 
 | | |
 |---|---|
-| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B, EmbeddingGemma 2's text encoder) |
+| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, EmbeddingGemma 2's text encoder) |
 | backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `avx2` (x86-64 with AVX2 + FMA), `ref` (scalar C, any POSIX host) |
 | weight types | `q4_0`, `q4_1`, `q4_k`, `q6_k`, `q8_0`, `f32` |
 
@@ -290,7 +290,7 @@ The sizes that are not in the table are not in the table because they do not
 fit a 4 GB board. Llama 3.2 needs a HuggingFace account with access to the
 gated checkpoints; everything else is a plain download.
 
-**The three that need 8 GB have their own numbers.** Same engine, an 8 GB
+**The four that need 8 GB have their own numbers.** Same engine, an 8 GB
 Pi 5 in a metal case on bootloader 2025-05-08 (`pi5-8gb`), `performance`,
 `-c 2048`, gcc 12.2, re-benched on 2026-10-02 on tree `eeee68c` with the
 protocol above: one discarded run and five, medians, spread under 1.5%,
@@ -301,6 +301,18 @@ protocol above: one discarded run and five, medians, spread under 1.5%,
 | Granite 4.2-8b, `q4_k` + imatrix from bf16, 2026-09-23 | 5639 MB | 5405.1 MB | 15.6 tok/s | **2.4 tok/s** | **2.4 tok/s** | 5.76 GB |
 | Qwen3.5-9B, `q4_k` from bf16, rebuilt 2026-09-22 | 5754 MB | 5174.9 MB | 18.3 tok/s | **2.4 tok/s** | **2.6 tok/s** | 5.48 GB |
 | MiMo-V2.6-Distill-Qwen-9B, `q4_k` from bf16, 2026-09-22 | 5754 MB | 5175.0 MB | 18.3 tok/s | **2.4 tok/s** | **2.6 tok/s** | 5.48 GB |
+| Gemma 4 E4B, `q6_k` but `w_up` at **`q4_k`**, from bf16 ★ | 5123 MB, 1585 MB of it left on disk | 3527.9 MB | 29.6 tok/s | **3.6 tok/s** | **3.9 tok/s** | 3.76 GB |
+
+★ **Gemma 4 E4B was benched on 2026-10-10 on branch `gemma4-e4b`**, same
+board and protocol, spread under 0.9% on every column, 0x0 and 2400 MHz
+throughout, under 63 °C. Decode is 3527.9 MB at 12.8 GB/s, 95% of the
+two-reader figure below. It is on this table because of its weights and
+not its memory: 3.53 GB read a token is more than a 4 GB board has free
+once the system is up (3.6 GB on the Pi 4B), while on this board it holds
+3.76 GB peak at `-c 2048`, 3.87 GB at 8192, and 4.00 GB having prefilled
+16,384 tokens in one window (18 min, the rate falling as attention grows);
+the cache grows 16 KB a token from there. Like E2B, the per-layer token
+table, 1585 MB, is never streamed.
 
 Nothing surprising happens at this size, which is the result. `tests/membw`
 on that board reads 13.83/13.40/12.99/12.34 GB/s at one to four readers, and
@@ -591,6 +603,7 @@ actually grows:
 | LFM2.5-350M | 12.0 KB | 16 layers, only 6 of them attention; the other 10 are a 3-tap conv whose whole state is two rows |
 | Spark-X2.5-1.7B | 14.0 KB | 3 layers in 4 are a 512-position ring and never grow |
 | Gemma 4 E2B | 6.0 KB | 35 layers, but 28 are 512-position rings and the last 20 have no cache of their own; three full-attention layers grow |
+| Gemma 4 E4B | 16.0 KB | 42 layers, 35 of them rings and the last 18 sharing; four full-attention layers of two 512-wide KV heads grow |
 
 At 8k of context MiniCPM5-1B's cache is 197 MB on top of its weights and
 LFM2.5's is 98 MB, while Spark's sliding layers stop counting after 512
@@ -808,7 +821,7 @@ agent's next request keeps everything up to its new result - where the
 template replays the call as the model wrote it, which LFM2.5-350M and
 1.2B (`"` written, `'` replayed), MiniCPM5-1B, SmolLM3 and the families that
 always reason do not. llmprobe 0.6.16 scores the engine 100% on
-Qwen3.5-0.8B and 2B, Granite 4.0-1B, LFM2.5-350M and 1.2B, Gemma 4 E2B, MiniCPM5-1B and 2B,
+Qwen3.5-0.8B and 2B, Granite 4.0-1B, LFM2.5-350M and 1.2B, Gemma 4 E2B and E4B, MiniCPM5-1B and 2B,
 Spark-X2.5-1.7B and 4B and K2-Horizon-0.9B, with tool selection and argument
 fidelity 6/6 throughout; restraint, which no mask touches, is 3/6 on several
 of them. SmolLM3's template never replays a past call, so it serves one-shot
@@ -917,6 +930,28 @@ the exact head's, with 5265 of 5266 heads answered from the shortlist
 converted. On raw prose this instruction-tuned model reads perplexity 27–330
 (transformers agrees to the second decimal), which is why its quantization
 was measured on chats ([below](#gemma-4-e2b-measured-on-what-it-is-for)).
+
+**Gemma 4 E4B** is the same file read wider: 42 layers of 2560, two KV
+heads where E2B has one, an MLP of 10240 on every layer (no double-width
+half), 18 layers sharing the caches of layers 22 and 23, and a token table
+of 262,144 × 42 × 256 = 2.82B weights. The converter and `arch/gemma4.c`
+read all of that from the config; the one change it needed was the scratch
+the table's rows are looked up into, which E2B's double-width MLP had been
+covering by accident (42 × 256 = 10752 floats a token against E4B's widest
+activation of 10240). An f32 file against transformers fp32 (TF32 off, the
+token table on the CPU) is within 0.056 of a logit on the 19-token chat
+prompt (relative rms 1.4e-3 at worst), and on the 2,100 tokens of prose
+within mean relative rms 4.1e-4, the argmax the same at 2,099 positions (the
+other a 0.0034 tie); its largest difference, 1.43, is on a logit 24 below the
+top one. Greedy answers of 150 tokens to E2B's two prompts are the same
+bytes, prompt lookup on and off. Template, tools and JSON mode are E2B's:
+`template-check` 21 of 21 both ways, `tests/jsoncheck` 30 of 30 valid at
+temperature 1, `tests/toolcheck` 10 of 10 forced calls valid,
+`tests/toolserve.py` 0 failures, and llmprobe 0.6.16 with `--reasoning off`
+100% conformance and 6/6 on tool selection, restraint and argument
+fidelity. Its quantization was measured on its own chats
+([below](#gemma-4-e4b-measured-the-same-way)), and it did not land where
+E2B's did.
 
 **Reranking.** `/v1/rerank` (the Jina/Cohere shape: `query`, `documents`,
 `top_n`, `return_documents`) answers on a file that carries `rerank.yes`.
@@ -1536,6 +1571,54 @@ on either body, and on a `q4_k` body a `q6_k` or `q8_0` table measures
 smaller and reads 5 KB a token off the card where `q8_0` would read 9.5 KB.
 The tied head stays `q6_k`; `q4_k` there costs +1.22% (t 5.82). No importance
 matrix: `pinfer-tools imatrix` has no reference forward for `gemma4`.
+
+### Gemma 4 E4B, measured the same way
+
+Eight chats E4B wrote itself (E2B's 64 user turns, transformers
+fp32, pure sampling; 1,811–2,207 tokens each, perplexity 2.3–5.2), each a
+single window, paired nll against an `f32` build, t over the slices (df 7):
+
+| build | against `f32` | t | file | streamed |
+|---|---|---|---|---|
+| `q8_0` | +0.25% | 2.98 | 7941 MB | 4936 MB |
+| `q8_0`, fp32 activations (`PN_NO_I8`): the null | +0.10% | 2.16 | | |
+| `q6_k`, table `q4_k` | +0.73% | 3.33 | 5407 MB | 3812 MB |
+| **`q6_k` but `w_up` at `q4_k`, table `q4_k`** (ships) | **+1.14%** | 4.58 | **5123 MB** | **3528 MB** |
+| `q6_k` but `w_gate` at `q4_k`, table `q4_k` (E2B's recipe) | +1.72% | 6.37 | 5123 MB | 3528 MB |
+| `w_gate` and `w_up` at `q4_k`, rest `q6_k` | +2.09% | 6.46 | 4839 MB | 3244 MB |
+| `q4_k` (`wv`, `w_down` at `q6_k`, the default) | +11.61% | 7.12 | 4676 MB | 3081 MB |
+
+The null control reads −0.15% (t −2.52) against `q8_0` itself, the same
+floor as E2B's. Each class alone at `q4_k`, the rest at `q6_k`, against
+the `q6_k` body:
+
+| class | costs | | class | costs |
+|---|---|---|---|---|
+| `ple_up` | +6.95% | | `wq` | +0.43% |
+| `w_gate` | +0.98% | | `w_up` | +0.41% |
+| `wo` | +0.96% | | `ple_gate` | +0.10% (t 0.45) |
+| `wk` | +0.89% | | `ple_proj` | −0.04% (t −0.47) |
+
+The two large MLP classes have swapped places. On E2B `w_up` was the most
+expensive class (+3.67%) and `w_gate` the one that did not care; on E4B
+`w_up` is the cheapest of the large classes (+0.41%, for 284 MB a token
+less) and `w_gate` costs more than twice that. So E4B ships E2B's recipe with
+the other matrix at `q4_k`, which is as far from the `q6_k` body as E2B's
+file is from its own, and 0.57% better than E2B's recipe on the same bytes
+(paired, t −2.22).
+`ple_up` is again the class a Q4_K_M-style rule would get wrong: 11M weights,
+the largest cost here. A finding about one checkpoint does not move to its
+sibling, which is why the ladder ran again.
+
+The table stays `q4_k`, though not for the reason it did on E2B. A `q6_k`
+table on the shipping body measures **+0.60% worse** (t 9.31), on every one
+of the eight slices, although its rows are four times closer to the bf16
+checkpoint's (relative rms 0.018–0.029 against 0.072–0.097 on six rows read
+back from the two files) and the `ref` backend agrees with avx2 on both
+files to the same degree. Logits over 400 tokens of chat agree: KL from
+`f32` 0.0373 with the `q6_k` table, 0.0362 with `q4_k`. That is unexplained
+and recorded as measured; a `q6_k` table would also cost 730 MB more download
+for nothing a token reads.
 
 ### An embedding model is quantized differently, because its output is the vector
 
@@ -2293,10 +2376,9 @@ Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
   tokcheck). A Unigram model does not exist here; Llama 2's normalizer
   prepends a U+2581 that this flavour does not, and older Gemmas'
   tokenizers have not been checked.
-- Gemma 4 is E2B, as a text chat model, and EmbeddingGemma 2's text tower.
-  E4B is the same block and has not been converted; neither has the
-  26B-A4B, whose experts `arch/gemma4.c` does not have. Their image and
-  audio towers are not converted.
+- Gemma 4 is E2B and E4B, as text chat models, and EmbeddingGemma 2's text
+  tower. The 26B-A4B has not been converted: `arch/gemma4.c` has no
+  experts. Their image and audio towers are not converted.
 - No vision, no audio (Gemma 4 is text only here), no draft model (prompt
   lookup is the speculation here). `json_schema` is enforced for the
   keywords JSON mode lists; under `strict` any other keyword is a 400.
