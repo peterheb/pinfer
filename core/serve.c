@@ -777,6 +777,13 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     {
         pn_json_node *ms = chat_mode ? pn_json_get(&d, root, "messages") : NULL;
         if (ms && ms->kind != PNJ_ARR) bad = "messages must be an array";
+        /* A body with neither is a client probing the endpoint (llmprobe
+         * sends `{}` and expects a validation error). Answering it ran an
+         * empty turn to the end: 175 tokens of chat and 1431 from a bare
+         * <bos> on Gemma 4 E4B, 85 s on the desktop, longer than the probe's
+         * wait. */
+        else if (!ms && !pn_json_get(&d, root, "prompt"))
+            bad = chat_mode ? "messages is required" : "prompt is required";
     }
     if (r.full_logits && (chat_mode || r.stream))
         bad = "full_logits is a non-streaming /v1/completions field";

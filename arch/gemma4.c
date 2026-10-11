@@ -156,6 +156,11 @@ static void gemma4_bind(pn_model *m) {
     uint32_t q_dim = g->n_heads * (hd_s > hd_f ? hd_s : hd_f);
     m->max_act = pn_max_u32(pn_max_u32(m->hidden, q_dim), widest_ffn);
     m->widest  = m->max_act;
+    /* token_ple looks the table's rows up into s[0], n_layers * ple_dim wide.
+     * E2B's double-width MLP (12288) covered its 8960; E4B's 10240 does not
+     * cover its 10752. It is a lookup, not a matmul input, so widest stays. */
+    if (g->ple_table.data)
+        m->max_act = pn_max_u32(m->max_act, m->n_layers * g->ple_dim);
 }
 
 /* The token-table rows of the chunk's T columns, looked up once at layer 0
