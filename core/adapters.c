@@ -59,7 +59,7 @@ struct pn_steer {
 };
 
 pn_steer *pn_steer_load(const char *path, const pn_model *m) {
-    size_t size;
+    size_t size = 0;      /* set by map_file; gcc 12 cannot see that it is */
     void *map = map_file(path, &size);
     if (!map) return NULL;
 
@@ -172,7 +172,7 @@ static int32_t desc_index(const pn_model *m, const char *name) {
 }
 
 pn_lora *pn_lora_load(const char *path, pn_model *m) {
-    size_t size;
+    size_t size = 0;
     void *map = map_file(path, &size);
     if (!map) return NULL;
 
