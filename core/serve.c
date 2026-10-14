@@ -2053,7 +2053,7 @@ static void serve_head(server *sv) {
 int pn_serve_main(int argc, char **argv) {
     const char *model_path = NULL, *host = "127.0.0.1";
     int port = 8000, ctx = 4096, n_predict = -1, warm = 1, reuse = 1;
-    int draft = PN_DRAFT_DEFAULT;
+    int draft = PN_DRAFT_DEFAULT, image_tokens = 0;
     const char *dflt_lora = NULL, *dflt_steer = NULL;
     float dflt_scale = 1.0f;
 
@@ -2068,6 +2068,7 @@ int pn_serve_main(int argc, char **argv) {
         else if (!strcmp(a, "--no-warm")) warm = 0;
         else if (!strcmp(a, "--no-cache")) reuse = 0;
         else if (!strcmp(a, "--draft")) draft = atoi(NEXT());
+        else if (!strcmp(a, "--image-tokens")) image_tokens = atoi(NEXT());
         else if (!strcmp(a, "--lora")) dflt_lora = NEXT();
         else if (!strcmp(a, "--steer")) dflt_steer = NEXT();
         else if (!strcmp(a, "--steer-scale")) dflt_scale = (float)atof(NEXT());
@@ -2078,7 +2079,7 @@ int pn_serve_main(int argc, char **argv) {
     if (!model_path) {
         fprintf(stderr, "usage: pinfer serve <model.pnf> [-p port] [-c ctx] [-t threads]"
                         " [-n max] [--no-warm] [--no-cache] [--draft K]\n"
-                        "       [--lora F.pna] [--steer F.pnv [--steer-scale K]]\n"
+                        "       [--lora F.pna] [--steer F.pnv [--steer-scale K]] [--image-tokens N]\n"
                         "\n-n is the default cap on a request without max_tokens; the default\n"
                         "is -1, meaning whatever is left of the context.\n"
                         "--no-cache prefills every request from zero instead of reusing the\n"
@@ -2087,7 +2088,9 @@ int pn_serve_main(int argc, char **argv) {
                         "and verified in one pass (default 15, 0 = off); a request may send\n"
                         "its own `draft` field.\n"
                         "--lora and --steer apply to every request that names no adapter of\n"
-                        "its own; a request's `lora` / `steer` field replaces them.\n");
+                        "its own; a request's `lora` / `steer` field replaces them.\n"
+                        "--image-tokens is the most tokens one picture becomes (default: the\n"
+                        "file's); /v1/models gives the page the size that follows from it.\n");
         return 1;
     }
 
@@ -2095,6 +2098,8 @@ int pn_serve_main(int argc, char **argv) {
 
     pn_model m;
     pn_model_load(&m, model_path);
+    if (image_tokens < 0) pn_die("--image-tokens %d is not a count", image_tokens);
+    pn_vision_set_budget(&m, (uint32_t)image_tokens);
     /* a server should never make its first request pay for the disk read */
     double mbs = warm ? pn_model_prefault(&m) : 0.0;
     pn_ctx *c = pn_ctx_new(&m, (uint32_t)ctx);

@@ -232,8 +232,10 @@ def main():
         return 0
     W = R.PnfVision(a.model)
     types = sorted({pnf.TYPE_NAMES[t] for k, t in W.types.items() if k.startswith("v.l")})
-    print("== visionenc %s: tower %s, budget %d tokens"
-          % (a.model, "/".join(types), W.cfg["max_tokens"]))
+    print("== visionenc %s: tower %s%s, budget %d tokens"
+          % (a.model, "/".join(types),
+             ", %d matmuls on fp32 input" % len(W.act_f32) if W.act_f32 else "",
+             W.cfg["max_tokens"]))
     bad = 0
     with tempfile.TemporaryDirectory() as d:
         images = synth_images(d) + a.image

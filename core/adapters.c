@@ -259,8 +259,8 @@ pn_lora *pn_lora_load(const char *path, pn_model *m) {
         /* No name on A and B: pn_lora_apply keys off the base file's
          * descriptor table, so a nameless tensor can never find a target and
          * the matmuls below cannot recurse into this function. */
-        g->a = (pn_tensor){ data + tt[i].off_a, tt[i].type, h.rank, cols, NULL };
-        g->b = (pn_tensor){ data + tt[i].off_b, tt[i].type, rows, h.rank_pad, NULL };
+        g->a = (pn_tensor){ data + tt[i].off_a, tt[i].type, h.rank, cols, NULL, 0 };
+        g->b = (pn_tensor){ data + tt[i].off_b, tt[i].type, rows, h.rank_pad, NULL, 0 };
         a->by_desc[di] = (int32_t)i;
         if (rows > rows_max) rows_max = rows;
     }

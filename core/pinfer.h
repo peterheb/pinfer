@@ -58,6 +58,9 @@ typedef struct pn_tensor {
                                 * pointer back into a descriptor index to find
                                 * a LoRA target, so a tensor that is not from
                                 * the file leaves it NULL */
+    uint32_t    act_f32;       /* the file keeps this matmul's input in fp32
+                                * (param "<name>.act_f32"): pn_matmul takes the
+                                * dequantising path, never the int8 one */
 } pn_tensor;
 
 /* ---------------------------------------------------------------- model -- */

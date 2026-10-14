@@ -189,6 +189,7 @@ static void image_clear(image_list *il) {
 typedef struct {
     const char *model, *steer, *lora;
     const char *ids, *dump, *nll;     /* logits and ppl */
+    const char *reply;                /* logits: ids scored after the prompt */
     const char *file, *msgs;          /* prompt bytes, or a whole conversation */
     const char *tools;                /* --dump-prompt: a JSON array of tools */
     const char *system;               /* a system turn ahead of the user's */
@@ -199,6 +200,7 @@ typedef struct {
     int   ctx, n_predict, stats, raw, thinking, warm, dump_prompt, show_top;
     int   top, all, json, verbose, think_budget, draft;
     int   dims;                       /* embed: keep the first D components */
+    int   image_tokens;               /* the most tokens one image becomes; 0 = the file's */
     /* `embed` takes a list of inputs where every other command takes one
      * prompt, so its bare words are collected instead of being an error. */
     const char **inputs;
@@ -286,6 +288,9 @@ static void usage(void) {
 "              chat, /image F attaches one to the next turn. Needs a file\n"
 "              converted with its vision tower (Qwen3.5). ImageMagick\n"
 "              writes one: magick photo.jpg photo.ppm\n"
+"  --image-tokens N  the most tokens one image becomes (default: the file's,\n"
+"              v.max_tokens). More reads finer text and costs encode time\n"
+"              that grows faster than N; fewer is quicker\n"
 "  --dump-prompt  print the rendered template and exit, plus one newline\n"
 "  --no-stats  hide the timings printed after each answer\n"
 "  -v          say what was loaded: arch, backend, weight type and source\n"
@@ -293,7 +298,8 @@ static void usage(void) {
 "  --          end of options, so a prompt may start with a dash\n"
 "\n"
 "pinfer ppl also takes --dump-nll FILE, one negative log-likelihood per\n"
-"position, for a paired comparison between two files.\n"
+"position, for a paired comparison between two files; so does pinfer\n"
+"logits with --reply IDS, for a given answer after the prompt.\n"
 "\n"
 "Environment: PINFER_OPTS holds extra command-line words, parsed ahead of the\n"
 "real ones, so the same option on the command line still wins. PINFER_MODEL\n"
@@ -393,6 +399,8 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "--ids")) o->ids = NEXT();
         else if (!strcmp(a, "--dump")) o->dump = NEXT();
         else if (!strcmp(a, "--dump-nll")) o->nll = NEXT();
+        else if (!strcmp(a, "--reply")) o->reply = NEXT();
+        else if (!strcmp(a, "--image-tokens")) o->image_tokens = atoi(NEXT());
         else if (!strcmp(a, "--top")) o->top = atoi(NEXT());
         else if (!strcmp(a, "--dims")) o->dims = atoi(NEXT());
         else if (!strcmp(a, "--query")) o->query = NEXT();
@@ -547,6 +555,10 @@ static void load(pn_model *m, pn_ctx **c, const opts *o, int need) {
                 (m->map_size - m->hdr.data_off - m->cold_size) / 1e9, mbs,
                 m->cold ? " (the cold table stays on disk)" : "");
     }
+    /* Before the context: a text-only file ignores it, so PINFER_OPTS can
+     * carry one budget for every file on a board. */
+    if (o->image_tokens < 0) pn_die("--image-tokens %d is not a count", o->image_tokens);
+    pn_vision_set_budget(m, (uint32_t)o->image_tokens);
     *c = pn_ctx_new(m, (uint32_t)o->ctx);
     /* The loaders print their own one line and return NULL, because the server
      * must survive a bad path; on the command line there is nothing to survive
@@ -1390,6 +1402,43 @@ static void print_top_json(pn_model *m, const float *logits, int k, uint32_t pos
     free(idx); free(lp);
 }
 
+/* --reply: a given answer, teacher-forced after the rendered prompt and its
+ * images, one nll per answer token - to FILE with --dump-nll, else stdout,
+ * in ppl's format. This is how a build is scored on answers another model
+ * wrote: tests/visionsample.py hands it transformers' sampled ids, so no
+ * re-tokenisation stands between the two. The prompt runs as a chat turn
+ * would, without its last token, which opens the scored run: that way the
+ * head runs once per answer token and never over the prompt. */
+static int score_reply(pn_model *m, pn_ctx *c, int32_t *toks, int n, int cap,
+                       const char *list, const char *out_path) {
+    int32_t *ans = pn_alloc((size_t)cap * sizeof(int32_t));
+    int na = parse_ids(list, ans, cap);
+    if (na < 1) pn_die("--reply: no ids in \"%s\"", list);
+    for (int i = 0; i < na; i++)
+        if (ans[i] < 0 || (uint32_t)ans[i] >= m->vocab) pn_die("--reply: id %d is not in the vocabulary", ans[i]);
+    if ((uint32_t)(n + na) > c->max_ctx)
+        pn_die("--reply: %d prompt and %d answer tokens do not fit -c %u", n, na, c->max_ctx);
+    if (n > 1) pn_forward(c, toks, (uint32_t)(n - 1), NULL);
+    int32_t *in = pn_alloc((size_t)na * sizeof(int32_t));
+    in[0] = toks[n - 1];
+    memcpy(in + 1, ans, (size_t)(na - 1) * sizeof(int32_t));
+    float *lp = pn_alloc((size_t)na * sizeof(float));
+    pn_forward_logprobs(c, in, ans, (uint32_t)na, lp);
+    FILE *g = out_path ? fopen(out_path, "w") : stdout;
+    if (!g) pn_die("cannot write %s", out_path);
+    double sum = 0;
+    for (int i = 0; i < na; i++) {
+        if (!isfinite(lp[i])) pn_die("non-finite logprob at answer token %d", i);
+        fprintf(g, "%.6f\n", -lp[i]);
+        sum -= lp[i];
+    }
+    if (out_path) fclose(g);
+    fprintf(stderr, "pinfer: %d prompt tokens, %d answer tokens, mean nll %.4f\n",
+            n, na, sum / na);
+    free(lp); free(in); free(ans);
+    return 0;
+}
+
 /* Prints the next-token distribution. This exists to be diffed against a
  * numpy reference: a perplexity that looks plausible is not the same thing as
  * a forward pass that is right. */
@@ -1404,9 +1453,14 @@ static int cmd_logits(int argc, char **argv) {
             "usage: pinfer logits <model.pnf> \"text\" [--top K] [--all] [--json]\n"
             "       pinfer logits <model.pnf> --ids 1,2,3 [--top K] [--dump f.npy]\n"
             "       pinfer logits <model.pnf> --messages chat.json [--image F.ppm]\n"
+            "       pinfer logits <model.pnf> \"text\" [--image F.ppm] --reply 1,2,3\n"
+            "                     [--dump-nll f]\n"
             "\n"
             "--ids skips the tokenizer, which is how a numpy reference is fed:\n"
-            "the two can then be compared without the tokenizer in the way.\n");
+            "the two can then be compared without the tokenizer in the way.\n"
+            "--reply scores a given answer after the prompt, teacher-forced: one\n"
+            "nll per answer token, ppl's format, so a build can be paired against\n"
+            "another on answers neither of them wrote.\n");
         return 1;
     }
     if ((idlist || o.raw) && o.images.n) pn_die("--image needs the chat template");
@@ -1438,6 +1492,14 @@ static int cmd_logits(int argc, char **argv) {
     }
     image_clear(&il);
     if (n < 1) pn_die("no tokens to run");
+    if (o.reply) {
+        int r = score_reply(&m, c, toks, n, max_tok, o.reply, o.nll);
+        free(toks);
+        if (ch) pn_chat_free(ch);
+        pn_ctx_free(c);
+        pn_model_free(&m);
+        return r;
+    }
 
     float *all_logits = NULL;
     if (all || dump) all_logits = pn_alloc((size_t)n * m.vocab * sizeof(float));
