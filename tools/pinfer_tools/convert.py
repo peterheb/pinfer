@@ -89,6 +89,18 @@ from .gguf_reader import Gguf
 
 CHUNK_BYTES = 1 << 26          # rows per pass, in source bytes: cache-friendly, not clever
 
+# The image-token budget a file with a vision tower carries (v.max_tokens):
+# the most tokens one image is resized to. The checkpoint's processor allows
+# 16384, which a Pi 5 would spend minutes encoding. Interim, until the quant
+# phase measures what the budget does to answers: on pi5c (neon-dp, 4
+# threads, one 2739x3455 photo, best of 3, 2026-10-14) Qwen3.5-0.8B's q8_0
+# tower encodes 56 / 238 / 546 / 980 / 2226 tokens in 0.23 / 2.2 / 13.6 / 48
+# / 271 s (f32: 1.1 / 6.0 / 21.9 / 65 / 305 s). 256 is the last rung that
+# answers in seconds; the time past it is the bidirectional attention, at
+# 6-10 GMAC/s against the matmuls' 153, which is the thing to fix before
+# this number moves.
+VISION_TOKENS = 256
+
 
 def log(msg):
     print(msg, file=sys.stderr)
@@ -1848,15 +1860,81 @@ def _qwen35_st_producer(src, e, dst_type, head_dim):
     return lambda: _chunked(rows, cols, dst_type, fill)
 
 
+def _vision_type(role, opt):
+    if role == arch_qwen35.F32:
+        return pnf.F32
+    if role == arch_qwen35.V_PATCH and opt.vision_patch is not None:
+        return opt.vision_patch
+    if role == arch_qwen35.V_MERGER and opt.vision_merger is not None:
+        return opt.vision_merger
+    return opt.vision
+
+
+def _vision_array(src, e):
+    """The whole of one tower entry as float32 [rows][cols], transformed. The
+    tower's largest matrix is the merger's 3072 x 3072 on the 0.8B (37 MB in
+    float32), so nothing here needs reading in row chunks."""
+    shape = src.shape(e.src)
+    a = src.rows(e.src, 0, 1, cols=int(np.prod(shape))).reshape(shape)
+    rows, cols = e.shape
+    if e.xform == arch_qwen35.X_FOLD:
+        a = a.sum(axis=2)                      # [h][3][T][p][p] -> [h][3][p][p]
+    elif e.xform in arch_qwen35.X_QKV:
+        i, n = arch_qwen35.X_QKV.index(e.xform), shape[0] // 3
+        a = a[i * n:(i + 1) * n]
+    a = a.reshape(a.shape[0] if rows > 1 else 1, -1)    # a vector is one row
+    if e.xform == arch_qwen35.X_PAD:
+        out = np.zeros((rows, cols), np.float32)
+        out[:a.shape[0], :a.shape[1]] = a
+        a = out
+    if a.shape != (rows, cols):
+        raise SystemExit("%s: shape %s, expected %s" % (e.src, a.shape, (rows, cols)))
+    return np.ascontiguousarray(a, np.float32)
+
+
+def _vision_producer(src, e, ty):
+    def produce():
+        a = _vision_array(src, e)
+        return _chunked(a.shape[0], a.shape[1], ty,
+                        lambda r0, r1: kquant.quantize_rows(a[r0:r1], ty))
+    return produce
+
+
+def add_qwen35_vision(b, path, opt, cfg, src):
+    """The tower's params and tensors, after the text model's. Nothing at all
+    when the checkpoint has no tower or --vision-type is none, so such a file
+    is the text-only file this converter has always written."""
+    if opt.vision is None or not arch_qwen35.has_vision(src.index):
+        return
+    preproc = json.load(open(os.path.join(path, "preprocessor_config.json")))
+    params, entries = arch_qwen35.plan_vision(cfg, preproc, opt.vision_tokens)
+    _emit_params(b, params)
+    for e in entries:
+        rows, cols = e.shape
+        ty = _vision_type(e.role, opt)
+        # a K-quant row is whole 256-weight super-blocks; a width that is not
+        # takes the 32-block type of the same rung, as Options.pick does
+        if ty in (pnf.Q4_K, pnf.Q6_K) and cols % pnf.QK_K:
+            ty = pnf.Q4_1 if ty == pnf.Q4_K else pnf.Q8_0
+        dims = (rows, cols) if rows > 1 else (cols,)
+        b.tensor(e.name, ty, dims, _vision_producer(src, e, ty))
+    g = arch_qwen35.vision_geometry(cfg)
+    log("  vision: %d blocks, hidden %d, %d heads, MLP %d -> %d, merger -> %d; "
+        "%s (patch %s, merger %s); budget %d image tokens"
+        % (g["n_layers"], g["hidden"], g["n_heads"], g["intermediate"],
+           params["v.intermediate"], g["out_hidden"], pnf.TYPE_NAMES[opt.vision],
+           pnf.TYPE_NAMES[_vision_type(arch_qwen35.V_PATCH, opt)],
+           pnf.TYPE_NAMES[_vision_type(arch_qwen35.V_MERGER, opt)], opt.vision_tokens))
+
+
 def convert_qwen35_hf(path, out_path, opt, cfg, src):
     """Qwen3.5 from the bf16 checkpoint.
 
-    Three tensor groups in the file are not loaded and not mentioned again:
-    `model.visual.*` (a 12-layer vision encoder, ~100 M params on the 0.8B),
+    Two tensor groups in the file are not loaded and not mentioned again:
     `mtp.*` (a one-layer multi-token-prediction head for speculative decoding,
-    20.5 M), and the embedding rows past the tokenizer's last token. The first
-    two are a text-only engine's business to ignore; the third was never
-    trained."""
+    20.5 M), and the embedding rows past the tokenizer's last token, which
+    were never trained. `model.visual.*`, the vision tower (~100 M params on
+    the 0.8B), goes in after the text model unless --vision-type is none."""
     tj = json.load(open(os.path.join(path, "tokenizer.json")))
     tc = arch_qwen35.text_config(cfg)
     check_rope_type(tc, path)
@@ -1876,9 +1954,10 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
         % (plan.params["head_dim"], plan.params["rope_dim"], plan.params["head_dim"],
            plan.params["rope_theta"], plan.params["lin_v_heads"],
            plan.params["lin_k_dim"], plan.params["lin_v_dim"]))
-    dropped = sum(1 for n in src.index
-                  if n.startswith("model.visual.") or n.startswith("mtp."))
-    log("  dropping %d vision and MTP tensors" % dropped)
+    keep_vision = opt.vision is not None
+    dropped = sum(1 for n in src.index if n.startswith("mtp.")
+                  or (n.startswith("model.visual.") and not keep_vision))
+    log("  dropping %d %s tensors" % (dropped, "MTP" if keep_vision else "vision and MTP"))
 
     tok_blob, id_str, pretok = tokenizer_from_json(
         os.path.join(path, "tokenizer.json"), vocab)
@@ -1913,6 +1992,7 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
                                            untied and e.name == "embedding"), cols)
         dims = (rows, cols) if rows > 1 else (cols,)
         b.tensor(e.name, ty, dims, _qwen35_st_producer(src, e, ty, head_dim))
+    add_qwen35_vision(b, path, opt, cfg, src)
     b.gen(gendefaults.resolve("qwen35", chat, name, path))
     b.write(out_path, tok_blob)
 
@@ -1996,8 +2076,16 @@ def convert_qwen35_gguf(g, path, out_path, opt):
 
 class Options:
     def __init__(self, wtype=pnf.Q4_1, lmhead=None, embed=None, name=None, max_seq=0,
-                 meta=None, source=None, promote=None, imatrix=None, ple=None):
+                 meta=None, source=None, promote=None, imatrix=None, ple=None,
+                 vision=pnf.Q8_0, vision_patch=None, vision_merger=None,
+                 vision_tokens=VISION_TOKENS):
         self.wtype, self.lmhead, self.embed = wtype, lmhead, embed
+        # --vision-type: the tower's matrices, None for no tower in the file;
+        # the patch embedding and the merger follow it unless given their own.
+        # q8_0 until the quant ladder over the tower says otherwise.
+        self.vision, self.vision_patch, self.vision_merger = vision, vision_patch, vision_merger
+        # --vision-tokens: the budget written into the file as v.max_tokens
+        self.vision_tokens = vision_tokens
         # --ple: Gemma 4's per-layer token table, which is looked up a row at
         # a time and stays on the card (arch/gemma4.c); --type when not given
         self.ple = ple

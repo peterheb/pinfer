@@ -188,6 +188,11 @@ typedef struct pn_model {
      * tokens either side of the run. -1 when the file has no such params,
      * and then it takes no images (pn_model_image_tokens). */
     int32_t  img_pad, img_start, img_end;
+
+    /* The image encoder, when the file carries one (its v.* params and
+     * tensors) and its arch knows how to run it; NULL otherwise, and then
+     * nothing in the text path changes. core/vision.h. */
+    struct pn_vision *vision;
 } pn_model;
 
 /* The metadata table. `pn_model_meta` returns the value for a key or NULL;
@@ -377,6 +382,11 @@ static inline void pn_act_drop(pn_ctx *c) { c->xq_src = NULL; }
 uint32_t pn_chunk_for(const pn_model *m);
 pn_ctx  *pn_ctx_new(pn_model *m, uint32_t max_ctx);
 void     pn_ctx_free(pn_ctx *c);
+/* The same, leaving the thread pool running: for a context that lives and
+ * dies beside the one that owns the pool, as an image encoder's does beside
+ * the text model's (core/vision.c). pn_ctx_free stops the pool, and every
+ * op after that would run on one core. */
+void     pn_ctx_release(pn_ctx *c);
 void     pn_ctx_reset(pn_ctx *c);
 /* Rewind to an earlier position without a snapshot, the cheapest form of
  * reuse there is. Sound when every layer is attention, where `pos` is the
@@ -498,7 +508,29 @@ int  pn_image_expand(const pn_model *m, int32_t *toks, int n, int cap,
  * any rewind and before the forward. Dies on a file with no image params. */
 void pn_ctx_add_image(pn_ctx *c, uint32_t at, const pn_image_embeds *e);
 
+/* The merged grid an image of w x h pixels will be encoded at under the
+ * current budget, without encoding it, so a chat layer can size its run of
+ * pad tokens first: 0 and gh, gw set, or -1 (no encoder, or a size the
+ * encoder refuses, said on stderr). */
+int  pn_vision_grid(const pn_model *m, uint32_t w, uint32_t h, uint32_t *gh, uint32_t *gw);
+/* The most image tokens one image is given. The file says (v.max_tokens);
+ * this overrides it for the life of the model, and 0 goes back to the
+ * file's. A page of small text wants more than a photograph does, and only
+ * the user knows which they have. */
+void     pn_vision_set_budget(pn_model *m, uint32_t max_tokens);
+uint32_t pn_vision_budget(const pn_model *m);
+
 /* ----------------------------------------------------------------- arch -- */
+
+struct pn_vision;
+/* What an arch adds to run its image encoder (core/vision.h): bind the v.*
+ * tensors, say what grid an image gets, and encode one. */
+typedef struct pn_vision_arch {
+    void (*bind)(pn_model *m, struct pn_vision *v);
+    int  (*grid)(const pn_model *m, uint32_t w, uint32_t h, uint32_t *rw, uint32_t *rh,
+                 uint32_t *gh, uint32_t *gw);
+    int  (*encode)(pn_model *m, const pn_image *img, pn_image_embeds *out);
+} pn_vision_arch;
 
 typedef struct pn_arch {
     const char *name;
@@ -508,6 +540,8 @@ typedef struct pn_arch {
     /* One layer of the forward pass over T tokens at positions p0..p0+T-1:
      * reads and updates c->x in place, using the ops below. */
     void (*layer)(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0);
+    /* The image encoder its files may carry, or NULL. */
+    const pn_vision_arch *vision;
 } pn_arch;
 
 const pn_arch *pn_arch_lookup(const char *name);   /* core/archs.c */
@@ -581,6 +615,19 @@ void pn_add(pn_ctx *c, float *a, const float *b, size_t n);        /* a += b */
 void pn_swiglu(pn_ctx *c, float *a, const float *b, size_t n);     /* a = silu(a) * b */
 void pn_geglu(pn_ctx *c, float *a, const float *b, size_t n);      /* a = gelu(a) * b, erf form */
 void pn_geglu_tanh(pn_ctx *c, float *a, const float *b, size_t n); /* a = gelu(a) * b, tanh form */
+
+/* The ops a vision transformer adds (core/vision.c). A ViT's norms are
+ * LayerNorms - the mean taken out, then a scale and a bias - and its MLP is
+ * a plain GELU between two biased linears, not a gated one. */
+/* out[r] = (x[r] - mean) / sqrt(var + eps) * w + b, for `rows` rows of n */
+void pn_layernorm(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
+                  const pn_tensor *b, uint32_t rows, uint32_t n, float eps);
+void pn_layernorm_row(float *out, const float *x, const float *w, const float *b,
+                      uint32_t n, float eps);
+/* x[t][i] += b[i] for T rows of b->rows */
+void pn_add_bias(pn_ctx *c, float *x, const pn_tensor *b, uint32_t T);
+void pn_gelu_tanh(pn_ctx *c, float *a, size_t n);   /* a = gelu(a), tanh form */
+void pn_gelu(pn_ctx *c, float *a, size_t n);        /* a = gelu(a), erf form */
 /* a[i] *= s */
 void pn_scale(pn_ctx *c, float *a, float s, size_t n);
 /* attn[T][n_heads*head_dim] *= sigmoid(gate[T][n_heads]) per head */

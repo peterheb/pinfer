@@ -81,6 +81,17 @@ def main(argv=None):
                         "comma-separated: --promote wv,w_down. Those two carry most "
                         "of what q4_1 costs (measured; see Options.promote) for "
                         "11-15%% of the bytes. Checkpoint sources only")
+    c.add_argument("--vision-type", default="q8_0",
+                   help="a checkpoint with a vision tower (Qwen3.5): the type of the "
+                        "tower's matrices, f32, q8_0 (default), q6_k or q4_k; none "
+                        "leaves the tower out and writes the text-only file")
+    c.add_argument("--vision-patch-type", default=None,
+                   help="the patch embedding's type (default: --vision-type)")
+    c.add_argument("--vision-merger-type", default=None,
+                   help="the merger's two matrices' type (default: --vision-type)")
+    c.add_argument("--vision-tokens", type=int, default=None, metavar="N",
+                   help="the image-token budget written into the file, the most "
+                        "tokens one image is resized to (default: the converter's)")
     c.add_argument("--device", default=None, choices=("auto", "cpu", "cuda"),
                    help="where the K-quant search runs: auto (default; CUDA if PyTorch "
                    "has it, else numpy), cpu, or cuda. The bytes written are the same. "
@@ -136,6 +147,11 @@ def main(argv=None):
     im.add_argument("--device", default=None, choices=("auto", "cpu", "cuda"),
                     help="where the reference's float64 matmuls run: auto (default; CUDA "
                     "if PyTorch has it, else numpy), cpu, or cuda. Also PINFER_DEVICE")
+
+    vr = sub.add_parser("vision-ref", add_help=False,
+                        help="the numpy reference of a file's vision tower, on one PPM "
+                             "(ref_qwen35_vision.py; --help for its flags)")
+    vr.add_argument("rest", nargs=argparse.REMAINDER)
 
     r = sub.add_parser("ref", help="the float64 numpy reference forward")
     r.add_argument("model", help="a .pnf, or an HF directory with --arch")
@@ -279,7 +295,13 @@ def main(argv=None):
                       meta=_meta(a.meta, revision=a.revision), source=a.source,
                       promote=[x.strip() for x in a.promote.split(",") if x.strip()]
                       if a.promote else None,
-                      imatrix=_load_imatrix(a.imatrix) if a.imatrix else None)
+                      imatrix=_load_imatrix(a.imatrix) if a.imatrix else None,
+                      vision=None if a.vision_type == "none" else _type(a.vision_type),
+                      vision_patch=_type(a.vision_patch_type) if a.vision_patch_type else None,
+                      vision_merger=_type(a.vision_merger_type) if a.vision_merger_type
+                      else None)
+        if a.vision_tokens:
+            opt.vision_tokens = a.vision_tokens
         if a.imatrix:
             opt.meta.setdefault("imatrix", os.path.basename(a.imatrix))
         convert(a.input, a.output, opt)
@@ -318,6 +340,9 @@ def main(argv=None):
     if a.cmd == "compare":
         from . import compare
         return compare.run(a.a, a.b, a.rows)
+    if a.cmd == "vision-ref":
+        from . import ref_qwen35_vision
+        return ref_qwen35_vision.main(a.rest)
     if a.cmd == "ref":
         # one reference per architecture; the .pnf says which, or --arch does
         # when the weights are being read from an HF checkpoint.

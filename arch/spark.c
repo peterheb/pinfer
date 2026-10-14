@@ -126,4 +126,4 @@ static void spark_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
     pn_add(c, x, xn, (size_t)n * m->hidden);
 }
 
-const pn_arch pn_arch_spark = { "spark", spark_bind, spark_layer_fwd };
+const pn_arch pn_arch_spark = { "spark", spark_bind, spark_layer_fwd, NULL };

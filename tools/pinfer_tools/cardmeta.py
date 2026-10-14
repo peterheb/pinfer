@@ -347,6 +347,14 @@ def recipe(weight_type, quant_source, types, encoder=False):
         default = [] if weight_type == pnf.Q4_1 else ["w_down", "wv"]
         if promoted != default:
             out += " --promote %s" % (",".join(promoted) or "none")
+    # A vision tower (v.*), read off its first block and its two ends. Only
+    # where there is one: a text-only file's line is what it always was.
+    vt = types.get("v.l0.q")
+    if vt is not None:
+        out += " --vision-type %s" % tn.get(vt, "?")
+        for flag, key in (("patch", "v.patch"), ("merger", "v.merge_fc1")):
+            if types.get(key, vt) != vt:
+                out += " --vision-%s-type %s" % (flag, tn.get(types[key], "?"))
     return out
 
 

@@ -316,6 +316,11 @@ int pn_ctx_rewind(pn_ctx *c, uint32_t pos) {
 void pn_ctx_free(pn_ctx *c) {
     if (!c) return;
     pn_pool_stop();
+    pn_ctx_release(c);
+}
+
+void pn_ctx_release(pn_ctx *c) {
+    if (!c) return;
     for (uint32_t l = 0; l < c->m->n_layers; l++) {
         int owned = c->m->geom[l].kv_from == l && (l == 0 || c->kv[l].k != c->kv[0].k);
         if (owned) { free(c->kv[l].k); free(c->kv[l].v); }

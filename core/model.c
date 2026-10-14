@@ -8,6 +8,7 @@
  */
 #include "pinfer.h"
 #include "os.h"
+#include "vision.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -291,12 +292,14 @@ void pn_model_load(pn_model *m, const char *path) {
     }
 
     {   /* the decode reader count is per file: see pn_model.main_type. The
-         * cold tensor is not streamed, so it has no say in it. */
+         * cold tensor is not streamed, so it has no say in it, and nor have
+         * the image encoder's (v.*), which no decode step reads. */
         double bytes[PN_TYPE_COUNT] = { 0 };
         for (uint32_t i = 0; i < m->hdr.n_tensors; i++) {
             const pn_tensor_desc *d = &m->descs[i];
             if (d->n_dims < 2 || d->type >= PN_TYPE_COUNT) continue;
             if ((const char *)m->map + m->hdr.data_off + d->offset == m->cold) continue;
+            if (!strncmp(d->name, "v.", 2)) continue;
             bytes[d->type] += (double)d->nbytes;
         }
         m->main_type = PN_F32;
@@ -322,6 +325,7 @@ void pn_model_load(pn_model *m, const char *path) {
         m->embed_proj = pn_bind(m, "embed_proj");
         m->embed_dim = m->embed_proj.rows;
     }
+    pn_vision_load(m);
 
     /* Advise the kernel we will stream the weights; the page cache holds the
      * whole model after the first pass. All but the cold tensor, which is
@@ -365,6 +369,7 @@ const char *pn_model_meta(const pn_model *m, const char *key) {
 void pn_model_free(pn_model *m) {
     if (!m) return;
     if (m->tok) pn_tok_free(m->tok);
+    pn_vision_free(m);
     free(m->layers);
     if (m->map) pn_unmap(m->map, m->map_size);
     memset(m, 0, sizeof *m);

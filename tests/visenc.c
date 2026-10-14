@@ -1,0 +1,130 @@
+/* One image through a file's vision tower, for the checks and the timing
+ * table: the grid, the digest, the time, and on request every intermediate.
+ *
+ *     ./tests/visenc model.pnf image.ppm [--budget N] [--dump DIR]
+ *                    [--runs R] [--threads N] [--text-ctx N]
+ *
+ * --dump writes each stage the encoder taps (core/vision.h: patches, embed,
+ * block0.., merged) as DIR/<stage>.bin, a u32 row count, a u32 column count
+ * and the floats; tests/visionenc.py reads them against the reference.
+ * --runs R encodes R times and prints each, then the best, with the time per
+ * stage of the best run, and the process's peak RSS. --text-ctx N first
+ * builds the text model's context as the chat would (N positions), so the
+ * pool and the memory are what they are in use: the encoder's context is a
+ * second one beside it (pn_ctx_release).
+ */
+#include "pinfer.h"
+#include "vision.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+
+static const char *g_dump;
+static double g_t[64];
+static char   g_name[64][16];
+static int    g_n;
+
+static void tap(const char *stage, const float *x, size_t rows, size_t cols) {
+    if (g_n < 64) {
+        g_t[g_n] = pn_time_ms();
+        snprintf(g_name[g_n], sizeof g_name[g_n], "%s", stage);
+        g_n++;
+    }
+    if (!g_dump) return;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s.bin", g_dump, stage);
+    FILE *f = fopen(path, "wb");
+    if (!f) { fprintf(stderr, "visenc: cannot write %s\n", path); exit(1); }
+    uint32_t hdr[2] = { (uint32_t)rows, (uint32_t)cols };
+    fwrite(hdr, sizeof hdr, 1, f);
+    fwrite(x, sizeof(float), rows * cols, f);
+    fclose(f);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s model.pnf image.ppm [--budget N] [--dump DIR] "
+                "[--runs R] [--threads N] [--text-ctx N]\n", argv[0]);
+        return 2;
+    }
+    uint32_t budget = 0, text_ctx = 0;
+    int runs = 1;
+    for (int i = 3; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--budget")) budget = (uint32_t)atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--dump")) g_dump = argv[i + 1];
+        else if (!strcmp(argv[i], "--runs")) runs = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--threads")) pn_set_nthreads(atoi(argv[i + 1]));
+        else if (!strcmp(argv[i], "--text-ctx")) text_ctx = (uint32_t)atoi(argv[i + 1]);
+        else { fprintf(stderr, "visenc: unknown option %s\n", argv[i]); return 2; }
+    }
+    pn_model m;
+    pn_model_load(&m, argv[1]);
+    if (!pn_model_has_vision(&m)) {
+        printf("%s: no vision tower\n", argv[1]);
+        return 3;
+    }
+    pn_ctx *text = text_ctx ? pn_ctx_new(&m, text_ctx) : NULL;
+    pn_vision_set_budget(&m, budget);
+    uint8_t *rgb;
+    uint32_t w, h, gh, gw;
+    if (pn_image_read_ppm(argv[2], &rgb, &w, &h)) return 1;
+    if (pn_vision_grid(&m, w, h, &gh, &gw)) return 1;
+    pn_image img = { w, h, rgb };
+    pn_vision_tap = tap;
+
+    double best = 1e30, best_t[64];
+    char best_name[64][16];
+    int best_n = 0;
+    pn_image_embeds e = { 0 };
+    for (int r = 0; r < runs; r++) {
+        pn_image_embeds_free(&e);
+        g_n = 0;
+        double t0 = pn_time_ms();
+        if (pn_vision_encode(&m, &img, &e)) return 1;
+        double ms = pn_time_ms() - t0;
+        if (runs > 1) printf("  run %d: %.1f ms\n", r + 1, ms);
+        if (ms < best) {
+            best = ms;
+            best_t[0] = t0;
+            memcpy(best_t + 1, g_t, sizeof(double) * (size_t)g_n);
+            memcpy(best_name, g_name, sizeof g_name);
+            best_n = g_n;
+        }
+        g_dump = NULL;              /* the first run's dump is the dump */
+    }
+    if (e.gh != gh || e.gw != gw || e.n != gh * gw) {
+        printf("FAIL: pn_vision_grid said %ux%u, the encode made %ux%u (%u rows)\n",
+               gw, gh, e.gw, e.gh, e.n);
+        return 1;
+    }
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    printf("%s: %ux%u -> %ux%u tokens (%u), budget %u, digest %016llx\n",
+           argv[2], w, h, gw, gh, e.n, pn_vision_budget(&m), (unsigned long long)e.digest);
+    printf("  encode %.1f ms (best of %d), %d threads, peak RSS %.1f MB\n",
+           best, runs, pn_nthreads(), ru.ru_maxrss / 1024.0);
+    printf("  stages:");
+    for (int i = 0; i < best_n; i++) {
+        double d = best_t[i + 1] - best_t[i];
+        const char *nm = best_name[i];
+        /* blocks one line: their sum and the mean */
+        if (!strncmp(nm, "block", 5)) {
+            double s = 0; int k = 0;
+            while (i < best_n && !strncmp(best_name[i], "block", 5)) {
+                s += best_t[i + 1] - best_t[i]; i++; k++;
+            }
+            i--;
+            printf(" blocks %.1f (%d x %.1f)", s, k, s / k);
+        } else {
+            printf(" %s %.1f", nm, d);
+        }
+    }
+    printf(" ms\n");
+    pn_image_embeds_free(&e);
+    free(rgb);
+    if (text) pn_ctx_free(text);
+    pn_model_free(&m);
+    return 0;
+}
