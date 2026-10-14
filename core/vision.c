@@ -314,6 +314,12 @@ int pn_vision_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
         fprintf(stderr, "pinfer: an empty image\n");
         return -1;
     }
+    /* Held back at load (m->tower), so a text-only run never reads it:
+     * this image is the first to need it. */
+    if (!m->vision->awake) {
+        pn_model_wake_tower(m);
+        m->vision->awake = 1;
+    }
     return m->vision->arch->encode(m, img, out);
 }
 

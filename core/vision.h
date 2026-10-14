@@ -41,6 +41,7 @@ typedef struct pn_vision {
     uint32_t file_budget, min_tokens, budget;
     uint32_t multiple;       /* pixels a token covers along each side */
     void    *own;            /* the arch's: its ends of the tower */
+    int      awake;          /* the first image has read the tower in */
 } pn_vision;
 
 /* At load and free (core/model.c): m->vision when the file has a tower and

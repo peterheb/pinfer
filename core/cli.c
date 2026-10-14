@@ -543,9 +543,10 @@ static void load(pn_model *m, pn_ctx **c, const opts *o, int need) {
     refuse_images(m, &o->images);
     if (o->warm) {
         double mbs = pn_model_prefault(m);
-        fprintf(stderr, "pinfer: warmed %.2f GB at %.0f MB/s%s\n",
-                (m->map_size - m->hdr.data_off - m->cold_size) / 1e9, mbs,
-                m->cold ? " (the cold table stays on disk)" : "");
+        fprintf(stderr, "pinfer: warmed %.2f GB at %.0f MB/s%s%s\n",
+                (m->map_size - m->hdr.data_off - m->cold_size - m->tower_size) / 1e9, mbs,
+                m->cold ? " (the cold table stays on disk)" : "",
+                m->tower ? " (the vision tower waits for an image)" : "");
     }
     *c = pn_ctx_new(m, (uint32_t)o->ctx);
     /* The loaders print their own one line and return NULL, because the server
@@ -1093,9 +1094,10 @@ static int cmd_bench(int argc, char **argv) {
     /* A decode step streams every matrix except the token embedding, which
      * costs one row per token; when the lm_head is tied it is that matrix
      * read in full, so it counts. Padding rows past the vocab are never read,
-     * and nor is the cold table but for one row a token (pn_bind_cold). An
-     * encoder never runs its head, so a tied one does not count there, and
-     * what it reads is per sweep of a chunk of columns, not per token. */
+     * and nor is the cold table but for one row a token (pn_bind_cold), nor
+     * the vision tower (m.tower), which no token reads. An encoder never runs
+     * its head, so a tied one does not count there, and what it reads is per
+     * sweep of a chunk of columns, not per token. */
     {
         double bytes = 0;
         for (uint32_t i = 0; i < m.hdr.n_tensors; i++) {
@@ -1103,6 +1105,8 @@ static int cmd_bench(int argc, char **argv) {
             const void *data = (const char *)m.map + m.hdr.data_off + d->offset;
             if (data == m.embedding.data && (data != m.lm_head.data || m.bidir)) continue;
             if (data == m.cold) continue;
+            if (m.tower && data >= m.tower
+                && (const char *)data < (const char *)m.tower + m.tower_size) continue;
             if (data == m.lm_head.data)
                 bytes += (double)m.lm_head.rows * pn_row_bytes(d->type, m.lm_head.cols);
             else
