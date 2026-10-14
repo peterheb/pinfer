@@ -91,7 +91,14 @@ CHUNK_BYTES = 1 << 26          # rows per pass, in source bytes: cache-friendly,
 
 # The image-token budget a file with a vision tower carries (v.max_tokens):
 # the most tokens one image is resized to. The checkpoint's processor allows
-# 16384, which a Pi 5 would spend minutes encoding.
+# 16384, which a Pi 5 would spend minutes encoding. Interim, until the quant
+# phase measures what the budget does to answers: on pi5c (neon-dp, 4
+# threads, one 2739x3455 photo, best of 3, 2026-10-14) Qwen3.5-0.8B's q8_0
+# tower encodes 56 / 238 / 546 / 980 / 2226 tokens in 0.23 / 2.2 / 13.6 / 48
+# / 271 s (f32: 1.1 / 6.0 / 21.9 / 65 / 305 s). 256 is the last rung that
+# answers in seconds; the time past it is the bidirectional attention, at
+# 6-10 GMAC/s against the matmuls' 153, which is the thing to fix before
+# this number moves.
 VISION_TOKENS = 256
 
 
