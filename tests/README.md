@@ -192,6 +192,14 @@ bytes and pixel_values differ by at most 6e-8. The preview, weights only:
 | `q6_k` | +0.41% | 4.45 | +0.41% | +0.82% | +0.24% | +0.14% | +0.06% | +0.24% | 7 / 1 |
 | `q4_k` | +4.35% | 11.25 | +4.67% | +6.23% | +5.79% | +1.09% | +1.05% | +2.31% | 14 / 9 |
 
+A pinfer build is measured with the same two commands and `--pnf FILE`
+in place of `--hf-dir`: `teacher` scores the samples through `pinfer logits
+--reply` and `greedy` asks through `pinfer run --temp 0`, one process per
+answer, `--image-tokens N` for another budget. The f32 file (f32 text, f32
+tower) reproduces transformers' nll of its own answers to +0.00002 nats (t
+0.68); README's "Qwen3.5's image encoder, measured on what it is for" has
+the ladder this chose the shipped tower and budget from.
+
 On this set the nll is the sharper instrument: at `q4_k` the answers churn
 both ways (14 lost, 9 gained of 419) while the nll reads t 11. And the
 photographs lose nearly as much as the scene text, so "text breaks first"

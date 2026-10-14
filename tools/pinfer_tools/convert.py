@@ -92,8 +92,15 @@ CHUNK_BYTES = 1 << 26          # rows per pass, in source bytes: cache-friendly,
 
 # The image-token budget a file with a vision tower carries (v.max_tokens):
 # the most tokens one image is resized to. The checkpoint's processor allows
-# 16384, which a Pi 5 would spend minutes encoding. Interim, until the quant
-# phase measures what the budget does to answers: on pi5c (neon-dp, 4
+# 16384, which a Pi 5 would spend minutes encoding. 256 is measured on
+# answers and time (README, "Qwen3.5's image encoder, measured on what it
+# is for"; tests/visionsample.py on Qwen3.5-0.8B, 419 checked questions):
+# below it every category loses (144: 80.9 -> 74.0% right, the OCR ladder
+# 85 -> 68%); above it only text in photos larger than 512 x 512 gains
+# (scene text 56 -> 65% at 576, 13 answers gained and 6 lost) for 2.9x the
+# time per image on pi5-8gb (2.4 -> 7.0 s, encode and prefill), and 1024
+# reads no better than 576. A user reading signs passes --image-tokens.
+# The history of the number: first set from time alone, on pi5c (neon-dp, 4
 # threads, one 2739x3455 photo, best of 3, 2026-10-14) Qwen3.5-0.8B's q8_0
 # tower encoded 56 / 238 / 546 / 980 / 2226 tokens in 0.23 / 2.2 / 13.6 / 48
 # / 271 s, which set 256 here as the last rung that answers in seconds. The
@@ -2101,7 +2108,10 @@ class Options:
         self.wtype, self.lmhead, self.embed = wtype, lmhead, embed
         # --vision-type: the tower's matrices, None for no tower in the file;
         # the patch embedding and the merger follow it unless given their own.
-        # q8_0 until the quant ladder over the tower says otherwise.
+        # q8_0 on int8 inputs, from the ladder (README, "Qwen3.5's image
+        # encoder"): +0.32% nll against the f32 tower (t 3.0) at 1.12 s an
+        # image on pi5-8gb; the f32 tower, or q8_0 on fp32 inputs (+0.11%,
+        # t 1.4), take 4.8-4.9 s; q6_k is +0.51% and no faster.
         self.vision, self.vision_patch, self.vision_merger = vision, vision_patch, vision_merger
         # --vision-tokens: the budget written into the file as v.max_tokens
         self.vision_tokens = vision_tokens

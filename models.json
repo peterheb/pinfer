@@ -11,7 +11,8 @@
     "pi5_8gb": "the 8 GB Pi 5 at 192.168.86.91, metal case, EEPROM 2025-05-08, gcc 12.2, performance governor, -c 2048, same protocol, fields and pass as `pi5`; peak_rss_kb includes the two-stage head's sketch. Present only on the files that do not fit 4 GB.",
     "quality.reference_max_logit_diff": "Max absolute logit difference, engine vs the float64 numpy reference on the same .pnf. null = not run for this model.",
     "quality.ppl_vs_f32_pct": "Perplexity cost of this quantization against an f32 build of the same weights. null = never measured for this model.",
-    "quality.retrieval_top1_same_as_fp32_pct": "An embedder: the share of tests/stsbcheck.py --retrieval queries whose top document is the fp32 checkpoint's."
+    "quality.retrieval_top1_same_as_fp32_pct": "An embedder: the share of tests/stsbcheck.py --retrieval queries whose top document is the fp32 checkpoint's.",
+    "build.vision": "A file with an image encoder: the tower's own weight type, the matmuls whose input it keeps in fp32 (`<name>.act_f32` params, none = int8 throughout), the image-token budget the file carries (v.max_tokens, which --image-tokens overrides), the tower's bytes, and the reason, from tests/visionsample.py's paired nll and changed answers against an f32 tower. null = no tower in the file."
   },
   "models": [
     {
@@ -1270,18 +1271,26 @@
         "file": "qwen3.5-0.8b.pnf",
         "weight_type": "q6_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q6_k --lmhead q6_k",
-        "size_bytes": 626755328,
-        "size_mb": 626.8,
+        "recipe": "convert --type q6_k --lmhead q6_k --vision-type q8_0",
+        "size_bytes": 738602304,
+        "size_mb": 738.6,
         "bytes_by_type": {
-          "f32": 4353280,
-          "q6_k": 616304640
+          "f32": 11936000,
+          "q6_k": 616304640,
+          "q8_0": 104239104
         },
         "imatrix": null,
-        "payload_sha256": "de78b37a136ed58a2cea0e93cd90840d85eb904b7541d65fbb3ff74a1bbab1d4",
-        "converter": "pinfer-tools 0.2.0 2cdbf8d",
-        "converted": "2026-09-17",
-        "pinfer_min": "0.2.0"
+        "payload_sha256": "1a9a031bd2d152bbcbe48351afe783448270f58be59410fba52a4831eef9810b",
+        "converter": "pinfer-tools 0.2.0 9ed3f42",
+        "converted": "2026-10-14",
+        "pinfer_min": "0.2.0",
+        "vision": {
+          "weight_type": "q8_0",
+          "act_f32": [],
+          "max_tokens": 256,
+          "bytes": 111821824,
+          "reason": "q8_0 on int8 inputs: +0.32% nll against the f32 tower (t 3.03, 220 images, 41306 answer tokens), 6 answers lost and 2 gained of 419, 1.12 s to encode 234 tokens on pi5-8gb. Only q8_0 on fp32 inputs (+0.11%, t 1.36) and the f32 tower read as f32, and they take 4.9 and 4.8 s; q6_k is +0.51% and no faster, q4_k +4.41%. Budget 256: under it every category loses (144: 74.0% right against 80.9%), over it only text in large photos gains (576: scene text 56.4 -> 65.4%, 13 gained / 6 lost) for 2.9x the time per image (2.4 -> 7.0 s with prefill). README, 'Qwen3.5's image encoder, measured on what it is for'."
+        }
       },
       "geometry": {
         "layers": 24,
@@ -1303,7 +1312,7 @@
         "reference_max_logit_diff": 0.0027,
         "ppl_vs_f32_pct": 0.31
       },
-      "notes": "Ships as --type q6_k from bf16 (2026-09-17): 626.8 MB, +0.31% vs q8_0, t 0.93 - lossless, 6% larger than the q4_1 (591.3, +6.52%) it replaces. No importance matrix: the qwen35 arch has no numpy reference, so the K-quants use the scale search alone (its q4_k is 522.1 MB at +3.39%). Eighteen of 24 layers keep a [16][128][128] fp32 recurrent state: 37.8 MB read and written every token that no weight format changes."
+      "notes": "Ships as --type q6_k from bf16 (2026-09-17): 626.8 MB, +0.31% vs q8_0, t 0.93 - lossless, 6% larger than the q4_1 (591.3, +6.52%) it replaces. No importance matrix: the qwen35 arch has no numpy reference, so the K-quants use the scale search alone (its q4_k is 522.1 MB at +3.39%). Eighteen of 24 layers keep a [16][128][128] fp32 recurrent state: 37.8 MB read and written every token that no weight format changes. Since 2026-10-14 the file carries the image tower at q8_0 (+111.8 MB; the text tensors are byte-identical and a text-only conversation hashes the same, logits and greedy). After an image the q6_k text reads +0.90% against q8_0 text (t 4.95) and +1.04% against f32 (t 6.46), on the f32 tower."
     },
     {
       "id": "qwen3.5-2b",
