@@ -175,7 +175,33 @@ static int same_rope(const pn_rope_spec *a, const pn_rope_spec *b) {
         && a->factor == b->factor && a->low_freq == b->low_freq
         && a->high_freq == b->high_freq && a->beta_fast == b->beta_fast
         && a->beta_slow == b->beta_slow && a->attn_factor == b->attn_factor
-        && a->orig_ctx == b->orig_ctx && a->truncate == b->truncate;
+        && a->orig_ctx == b->orig_ctx && a->truncate == b->truncate
+        && !memcmp(a->axis, b->axis, sizeof a->axis);
+}
+
+/* Which of an image token's three positions each frequency turns with. The
+ * sections count frequencies per axis - Qwen3.5: 11 t, 11 h and 10 w of its
+ * 32 - and "interleaved" deals them out round-robin from the fast end rather
+ * than in three blocks: frequency i is h when i % 3 == 1 and i < 3 * h, w
+ * when i % 3 == 2 and i < 3 * w, and t otherwise. That is transformers'
+ * Qwen3_5TextRotaryEmbedding.recomposition_frequencies, and it gives h and w
+ * each a spread of wavelengths rather than one end of the band. Qwen2-VL's
+ * contiguous blocks are a layout no file here uses, so a file asking for
+ * them is refused rather than read as this one. Absent params leave every
+ * axis 0, a plain rope. */
+static void rope_mrope(const pn_model *m, pn_rope_spec *s) {
+    uint32_t st = pn_param_u32_or(m, "rope_mrope_t", 0);
+    uint32_t sh = pn_param_u32_or(m, "rope_mrope_h", 0);
+    uint32_t sw = pn_param_u32_or(m, "rope_mrope_w", 0);
+    if (!st && !sh && !sw) return;
+    if (!pn_param_u32_or(m, "rope_mrope_interleaved", 0))
+        pn_die("%s: mrope in contiguous sections is not a layout this build knows",
+               m->hdr.name);
+    if (st + sh + sw != s->dim / 2)
+        pn_die("%s: mrope sections %u+%u+%u do not cover the %u frequencies of a "
+               "%u-lane rotary", m->hdr.name, st, sh, sw, s->dim / 2, s->dim);
+    for (uint32_t i = 0; i < s->dim / 2; i++)
+        s->axis[i] = (i % 3 == 1 && i < 3 * sh) ? 1 : (i % 3 == 2 && i < 3 * sw) ? 2 : 0;
 }
 
 uint32_t pn_add_rope(pn_model *m, float theta, uint32_t dim) {
@@ -187,6 +213,7 @@ uint32_t pn_add_rope(pn_model *m, float theta, uint32_t dim) {
     s.attn_factor = 1.0f;
     s.truncate = 1;
     rope_scaling(m, &s);
+    rope_mrope(m, &s);
     for (uint32_t i = 0; i < m->n_rope; i++)
         if (same_rope(&m->rope[i], &s)) return i;
     if (m->n_rope == PN_MAX_ROPE) pn_die("too many rope tables");
@@ -239,6 +266,14 @@ void pn_model_load(pn_model *m, const char *path) {
         char k[16];
         snprintf(k, sizeof k, "tok.eos%u", i);
         m->eos[i] = pn_param_i32(m, k);
+    }
+    /* all three or none: a pad with no markers around it is a converter bug,
+     * and a load that dies says so louder than a file read as text-only */
+    m->img_pad = m->img_start = m->img_end = -1;
+    if (pn_has_param(m, "image.pad")) {
+        m->img_pad   = (int32_t)pn_param_u32(m, "image.pad");
+        m->img_start = (int32_t)pn_param_u32(m, "image.start");
+        m->img_end   = (int32_t)pn_param_u32(m, "image.end");
     }
 
     m->tok = pn_tok_load((const char *)m->map + m->hdr.tok_off, m->hdr.tok_size,

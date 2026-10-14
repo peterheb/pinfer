@@ -666,8 +666,9 @@ the edit is older than the snapshot. Taking the snapshot on Qwen3.5-0.8B,
 whose 18 delta-rule states are 18.9 MB, costs 0.5 ms. Greedy answers are the
 same as with `--no-cache`.
 
-**Connections.** One thread and `poll()`: up to 16 clients, 1 MB per request,
-a 30 s idle timeout, a `503` with `Retry-After` for the seventeenth, and one
+**Connections.** One thread and `poll()`: up to 16 clients, 1 MB per request
+(plus room for eight pictures at the encoder's budget on a file that takes
+images; see Images), a 30 s idle timeout, a `503` with `Retry-After` for the seventeenth, and one
 zero-timeout poll per generated token, so a client that slow-walks a header
 holds a socket and a buffer and delays nobody. One generation runs at a time;
 the rest queue. A client that hangs up mid-stream aborts its own generation
@@ -1008,6 +1009,26 @@ second stage after the embedder's top five, which is where a reranker
 belongs: the embedder recalls at one pass over the corpus, the reranker reads
 each pair and decides, and in the demo it pulls the refund answer from
 0.53 against 0.44 by cosine to 0.82 against 0.25.
+
+**Images** (Qwen3.5, a file converted with its vision tower). `--image
+photo.ppm` on the command line, `/image photo.ppm` in a chat for the next
+turn, OpenAI `image_url` parts on `/v1/chat/completions`, and an attach
+button on the page at `/`. The one format is binary PPM (P6), as a
+`data:image/x-portable-pixmap;base64,` URL on the wire; the page decodes any
+picture the browser can show and sends PPM already at the size
+`/v1/models` gives (`pinfer.vision`), so nothing else is installed and the
+encoder's resize does nothing. A JPEG or PNG data URL, a URL that is not
+`data:` (the server fetches nothing), a system message with a picture, and
+any image for a text-only file are each a 400 that says what is supported.
+The text half is held to transformers on the vision tower's own output:
+float32 logits within 0.014 nats and greedy answers word for word, five
+cases (`make check-vision`, tests/visioncheck.py). An image costs nothing
+past its tokens: on a Pi 5 a 189-token prompt holding a 168-token picture
+prefills at 168 tok/s, a 159-token text prompt at 167 (2026-10-14,
+syl-demo, qwen3.5-0.8b q6_k). The server's prompt cache keys on each
+picture's digest as well as its tokens - two pictures of one size are the
+same pad tokens - and keeps the last eight encoded pictures, because a chat
+client resends every one with every turn.
 
 **Environment.** `PINFER_MODEL` names the file when none is given.
 `PINFER_OPTS` holds command-line words that go ahead of the real ones, so a
@@ -2419,7 +2440,9 @@ Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
 - Gemma 4 is E2B and E4B, as text chat models, and EmbeddingGemma 2's text
   tower. The 26B-A4B has not been converted: `arch/gemma4.c` has no
   experts. Their image and audio towers are not converted.
-- No vision, no audio (Gemma 4 is text only here), no draft model (prompt
+- Images for Qwen3.5 only, as binary PPM (JPEG and PNG are decoded by the
+  page at `/`, not by the engine); one frame each, no video. No audio
+  (Gemma 4 is text only here), no draft model (prompt
   lookup is the speculation here). `json_schema` is enforced for the
   keywords JSON mode lists; under `strict` any other keyword is a 400.
 - Tool calling for ten chat families: Qwen3.5, Granite 4.0, Granite 4.2,

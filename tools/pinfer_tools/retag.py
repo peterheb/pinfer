@@ -81,6 +81,15 @@ def run(in_path, out_path, src=None, meta=None, source=None):
               for k in p.param_order if not k.startswith("gen.")]
     params += [pnf.Param(k, pnf.PARAM_I32 if isinstance(v, int) else pnf.PARAM_F32, v)
                for k, v in gen]
+    # The text half of image input is params only, so a Qwen3.5 file converted
+    # before it existed gains it here; the vision tower's tensors still need a
+    # conversion.
+    if src_dir and p.arch == "qwen35":
+        from . import arch_qwen35
+        cfg = json.load(open(os.path.join(src_dir, "config.json"), encoding="utf-8"))
+        have = {q.key for q in params}
+        params += [pnf.Param(k, pnf.PARAM_U32, v)
+                   for k, v in arch_qwen35.image_params(cfg).items() if k not in have]
 
     print("%s: %s, %s" % (in_path, p.name, p.arch), file=sys.stderr)
     print("  gen defaults: %s" % (gendefaults.describe(gen) or "none for this family"),
