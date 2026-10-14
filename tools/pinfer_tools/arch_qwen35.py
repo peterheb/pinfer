@@ -39,9 +39,25 @@ What is *not* here, deliberately:
     have 16 == 16 and are unaffected either way; a 4B conversion from a GGUF
     would have to undo it, and `plan_gguf` refuses that case rather than
     reorder rows nobody has checked.
-  * **the MTP head and the vision tower.** `mtp.*` is a speculative-decoding
-    accelerator and `model.visual.*` is an image encoder; a text-only engine
-    loads neither and the entry list simply does not name them.
+  * **the MTP head.** `mtp.*` is a speculative-decoding accelerator the
+    engine does not run, and the entry list simply does not name it.
+
+The vision tower (`model.visual.*`) is a second, smaller entry list under the
+`v.` prefix (`plan_vision`), written only from a checkpoint: a GGUF keeps its
+tower in a separate mmproj file this converter does not read. Its own three
+transforms:
+
+  * **the temporal fold.** The patch embedding is a Conv3d over two frames
+    and an image is one frame shown twice, so the two temporal slices of the
+    kernel are summed into one 2D kernel. Exact algebra; the engine's patch
+    is 768 values, not 1536.
+  * **the qkv split.** `attn.qkv` is q, k and v stacked by rows; they are
+    written as three matrices so each is an ordinary matmul with its own
+    bias.
+  * **the intermediate pad.** An MLP width that is not a multiple of 32 (the
+    9B's 4304) cannot be a q8_0 row, so fc1 gains zero rows and fc2 zero
+    columns up to the next multiple: gelu(0) is 0, and the pad adds exactly
+    nothing.
 """
 from __future__ import annotations
 
@@ -390,3 +406,112 @@ def token_ids(id_str, names):
     often than the spellings do."""
     index = {s: i for i, s in enumerate(id_str) if s}
     return [index[n] for n in names if n in index]
+
+
+# ----------------------------------------------------------------- vision --
+# The tower's matrices take --vision-type; the patch embedding and the merger
+# can each take their own, because one reads pixels and the other writes what
+# the text model reads, and a quant ladder over the tower has to be able to
+# hold either still.
+V_MATRIX, V_PATCH, V_MERGER = "v_matrix", "v_patch", "v_merger"
+
+# v.act: the blocks' MLP activation. The merger's is always the erf GELU
+# (nn.GELU() in Qwen3_5VisionPatchMerger).
+ACT_GELU, ACT_GELU_TANH = 0, 1
+
+X_FOLD = "fold"                        # Conv3d -> 2D: the temporal slices summed
+X_QKV = ("qkv0", "qkv1", "qkv2")       # rows i*hidden.. of attn.qkv
+X_PAD = "pad"                          # zeros past the source's own rows / cols
+
+VISION_PREFIX = "model.visual."
+
+
+def has_vision(index):
+    return any(n.startswith(VISION_PREFIX) for n in index)
+
+
+def vision_geometry(cfg):
+    vc = cfg["vision_config"]
+    if vc.get("deepstack_visual_indexes"):
+        raise SystemExit("qwen35 vision: deepstack layers %s are not supported"
+                         % vc["deepstack_visual_indexes"])
+    acts = {"gelu_pytorch_tanh": ACT_GELU_TANH, "gelu": ACT_GELU}
+    if vc.get("hidden_act") not in acts:
+        raise SystemExit("qwen35 vision: hidden_act %r" % vc.get("hidden_act"))
+    rp = vc.get("rope_parameters") or {}
+    side = int(round(int(vc["num_position_embeddings"]) ** 0.5))
+    if side * side != int(vc["num_position_embeddings"]):
+        raise SystemExit("qwen35 vision: %d position embeddings is not a square"
+                         % vc["num_position_embeddings"])
+    return dict(n_layers=int(vc["depth"]), hidden=int(vc["hidden_size"]),
+                n_heads=int(vc["num_heads"]), intermediate=int(vc["intermediate_size"]),
+                patch=int(vc["patch_size"]), temporal=int(vc["temporal_patch_size"]),
+                merge=int(vc["spatial_merge_size"]), out_hidden=int(vc["out_hidden_size"]),
+                pos_side=side, act=acts[vc["hidden_act"]],
+                rope_theta=float(rp.get("rope_theta", 10000.0)),
+                channels=int(vc.get("in_channels", 3)))
+
+
+def plan_vision(cfg, preproc, max_tokens):
+    """(params, entries) for the tower. `preproc` is preprocessor_config.json,
+    which holds the normalisation and the minimum pixel count; the maximum is
+    the engine's own budget, `max_tokens` image tokens."""
+    g = vision_geometry(cfg)
+    h, hd = g["hidden"], g["hidden"] // g["n_heads"]
+    if g["hidden"] % g["n_heads"] or hd % 4:
+        raise SystemExit("qwen35 vision: head width %s cannot split into two "
+                         "rotary axes" % (g["hidden"] / g["n_heads"]))
+    if g["channels"] != 3:
+        raise SystemExit("qwen35 vision: %d input channels" % g["channels"])
+    inter = -(-g["intermediate"] // 32) * 32
+    m4 = h * g["merge"] ** 2
+    unit = (g["patch"] * g["merge"]) ** 2
+    size = preproc.get("size") or {}
+    min_px = int(preproc.get("min_pixels") or size.get("shortest_edge") or 56 * 56)
+    p = {}
+    _u32(p, "v.n_layers", g["n_layers"])
+    _u32(p, "v.hidden", h)
+    _u32(p, "v.n_heads", g["n_heads"])
+    _u32(p, "v.intermediate", inter)
+    _u32(p, "v.patch", g["patch"])
+    _u32(p, "v.merge", g["merge"])
+    _u32(p, "v.out_hidden", g["out_hidden"])
+    _u32(p, "v.pos_side", g["pos_side"])
+    _u32(p, "v.act", g["act"])
+    p["v.eps"] = 1e-6                    # nn.LayerNorm(eps=1e-6) in every block
+    p["v.rope_theta"] = g["rope_theta"]
+    for i in range(3):
+        p["v.mean%d" % i] = float(preproc["image_mean"][i])
+        p["v.std%d" % i] = float(preproc["image_std"][i])
+    _u32(p, "v.min_tokens", max(1, min_px // unit))
+    _u32(p, "v.max_tokens", max_tokens)
+
+    V = VISION_PREFIX
+    e = [Entry("v.patch", V + "patch_embed.proj.weight", V_PATCH,
+               (h, 3 * g["patch"] ** 2), X_FOLD),
+         Entry("v.patch_b", V + "patch_embed.proj.bias", F32, (1, h)),
+         Entry("v.pos", V + "pos_embed.weight", F32, (g["pos_side"] ** 2, h))]
+    pad = X_PAD if inter != g["intermediate"] else None
+    for l in range(g["n_layers"]):
+        b, n = V + "blocks.%d." % l, "v.l%d." % l
+        e += [Entry(n + "ln1", b + "norm1.weight", F32, (1, h)),
+              Entry(n + "ln1_b", b + "norm1.bias", F32, (1, h))]
+        for i, s in enumerate("qkv"):
+            e += [Entry(n + s, b + "attn.qkv.weight", V_MATRIX, (h, h), X_QKV[i]),
+                  Entry(n + s + "_b", b + "attn.qkv.bias", F32, (1, h), X_QKV[i])]
+        e += [Entry(n + "o", b + "attn.proj.weight", V_MATRIX, (h, h)),
+              Entry(n + "o_b", b + "attn.proj.bias", F32, (1, h)),
+              Entry(n + "ln2", b + "norm2.weight", F32, (1, h)),
+              Entry(n + "ln2_b", b + "norm2.bias", F32, (1, h)),
+              Entry(n + "fc1", b + "mlp.linear_fc1.weight", V_MATRIX, (inter, h), pad),
+              Entry(n + "fc1_b", b + "mlp.linear_fc1.bias", F32, (1, inter), pad),
+              Entry(n + "fc2", b + "mlp.linear_fc2.weight", V_MATRIX, (h, inter), pad),
+              Entry(n + "fc2_b", b + "mlp.linear_fc2.bias", F32, (1, h))]
+    e += [Entry("v.merge_ln", V + "merger.norm.weight", F32, (1, h)),
+          Entry("v.merge_ln_b", V + "merger.norm.bias", F32, (1, h)),
+          Entry("v.merge_fc1", V + "merger.linear_fc1.weight", V_MERGER, (m4, m4)),
+          Entry("v.merge_fc1_b", V + "merger.linear_fc1.bias", F32, (1, m4)),
+          Entry("v.merge_fc2", V + "merger.linear_fc2.weight", V_MERGER,
+                (g["out_hidden"], m4)),
+          Entry("v.merge_fc2_b", V + "merger.linear_fc2.bias", F32, (1, g["out_hidden"]))]
+    return p, e

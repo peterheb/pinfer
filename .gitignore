@@ -15,6 +15,7 @@
 /tests/toolcheck
 /tests/mdcheck
 /tests/mdcheck-san
+/tests/visenc
 /tests/tokcheck
 __pycache__/
 *.egg-info/

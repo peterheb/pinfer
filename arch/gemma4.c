@@ -249,4 +249,4 @@ static void gemma4_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
     pn_scale(c, x, L->scalar, (size_t)n * H);
 }
 
-const pn_arch pn_arch_gemma4 = { "gemma4", gemma4_bind, gemma4_layer_fwd };
+const pn_arch pn_arch_gemma4 = { "gemma4", gemma4_bind, gemma4_layer_fwd, NULL };
