@@ -121,6 +121,91 @@ import, so it is `make check-kquant` and not part of `make check`.
 
     python3 tests/kquantcheck.py ~/pinfer-models/dl/Llama-3.2-1B-Instruct
 
+## Measurement sets
+
+**`visionset.py`** and **`visionsample.py`** — the images a vision encoder's
+quant is chosen on, and the f32 reference it is measured against. Not part of
+`make check`: the set is downloaded once, into a directory outside the tree,
+and the reference needs transformers and a CUDA card.
+
+    python3 -I tests/visionset.py ~/pinfer-models/tmp/vision/quant
+    python3 tests/visionsample.py greedy SET --hf-dir dl/Qwen3.5-0.8B [--pixels pinfer]
+    python3 tests/visionsample.py sample SET --hf-dir dl/Qwen3.5-0.8B [--pixels pinfer]
+
+The set is 220 images, a third of them photographs, because the expectation
+(unmeasured when the set was made) is that fine detail - text - is what a
+quantised encoder loses first:
+
+| category | images | questions | from | licence | f32 greedy right |
+|---|---|---|---|---|---|
+| photo | 66 | 120 | COCO val2014 + VQA v2 human answers | CC BY 2.0 (Flickr), answers CC BY 4.0 | 80.8% |
+| scene | 54 | 78 | OpenImages + TextVQA human answers | CC BY 2.0 (Flickr), answers CC BY 4.0 | 56.4% |
+| ocr | 40 | 40 | one line, 4 fonts x 10 sizes, 7-28 px | rendered here | 85.0% (7 px 1/4, 8 px 2/4, 9 px 3/4, 10+ px all) |
+| chart | 24 | 72 | matplotlib bar, line and pie charts | rendered here | 93.1% |
+| doc | 20 | 53 | receipts, tables, invoices | rendered here | 92.5% |
+| screen | 16 | 56 | terminal sessions, settings dialogs | rendered here | 85.7% |
+
+COCO's images carry their Flickr licences and most are NC or ND, so a COCO
+image is in only when COCO lists it CC BY (or no known restrictions) and its
+Flickr page still said so when the set was built; the page also gives the
+author, which COCO does not carry. OpenImages lists every TextVQA image as CC
+BY 2.0 and asks users to check; Flickr stopped serving pages to this host
+partway through (429, then 403), so 13 of the 54 were checked and 41 rest on
+OpenImages' per-image listing, which `MANIFEST.tsv` says image by image. Only
+questions the annotators agree on are used (8 of 10 on one answer for VQA v2,
+6 for counting, 5 for TextVQA), and an answer is right when it matches one
+that 3 or more of them gave. The rendered images' answers are exact by
+construction and every canvas fits a 256-token budget unresized, so the OCR
+ladder's px is the px the encoder sees.
+
+Two measurements, both paired against f32 and both taken over images:
+
+  * **nll of the model's own answers.** `sample` draws each image's answer
+    from transformers' fp32 model at temperature 1, top_p 1, top_k 0 (256
+    tokens at most, seed fixed per image) and keeps the token ids; a build
+    scores those ids, and its nll above f32's estimates KL(f32 ‖ build), the
+    method of README's "Gemma 4 E2B, measured on what it is for". `nll A B`
+    is the mean of the images' differences with t over images, per category.
+  * **changed answers.** `greedy` asks every question with "Answer the
+    question using a single word or phrase."; `score SET build.jsonl --ref
+    f32.jsonl` counts what f32 gets right and the build gets wrong, and the
+    OCR ladder per text size.
+
+The pixels are an argument (`--pixels hf|pinfer`): the reference answers
+must be sampled from the pixels the engine will see, and every output line
+carries the resized size and the FNV-1a digest pn_vision_encode keys its
+cache on, so a mismatch is caught (`teacher` refuses one). `teacher
+--fake-quant` scores the samples with the tower's Linear weights put through
+pinfer-tools' own quantisers in transformers: a preview that proves the
+harness sees a difference, not a measurement of a pinfer build.
+
+The provisional reference (Qwen3.5-0.8B, transformers' PIL processor at
+262144 pixels, 2026-10-14) is 41306 answer tokens, 3.2 s an image on the
+RTX 5090 with the reference nll pass included; the greedy pass is a minute.
+Sampled from the encoder branch's Python preprocessing instead, all 220
+answers come out token for token the same: the resized pixels are the same
+bytes and pixel_values differ by at most 6e-8. The preview, weights only:
+
+| tower Linears | nll vs f32 | t | photo | scene | ocr | chart | doc | screen | f32 right, this wrong / back |
+|---|---|---|---|---|---|---|---|---|---|
+| `q8_0` | +0.08% | 3.12 | +0.06% | +0.16% | +0.10% | +0.01% | +0.08% | +0.00% | 1 / 0 |
+| `q6_k` | +0.41% | 4.45 | +0.41% | +0.82% | +0.24% | +0.14% | +0.06% | +0.24% | 7 / 1 |
+| `q4_k` | +4.35% | 11.25 | +4.67% | +6.23% | +5.79% | +1.09% | +1.05% | +2.31% | 14 / 9 |
+
+A pinfer build is measured with the same two commands and `--pnf FILE`
+in place of `--hf-dir`: `teacher` scores the samples through `pinfer logits
+--reply` and `greedy` asks through `pinfer run --temp 0`, one process per
+answer, `--image-tokens N` for another budget. The f32 file (f32 text, f32
+tower) reproduces transformers' nll of its own answers to +0.00002 nats (t
+0.68); README's "Qwen3.5's image encoder, measured on what it is for" has
+the ladder this chose the shipped tower and budget from.
+
+On this set the nll is the sharper instrument: at `q4_k` the answers churn
+both ways (14 lost, 9 gained of 419) while the nll reads t 11. And the
+photographs lose nearly as much as the scene text, so "text breaks first"
+is not what the preview shows; the rendered documents, charts and screens
+lose least.
+
 ## On the board
 
 **`membw.c`** — the memory bandwidth a decode step can actually reach, which

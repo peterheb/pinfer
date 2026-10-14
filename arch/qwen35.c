@@ -214,4 +214,7 @@ static void qwen35_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
     pn_add(c, x, xn, (size_t)n * m->hidden);
 }
 
-const pn_arch pn_arch_qwen35 = { "qwen35", qwen35_bind, qwen35_layer_fwd };
+/* the vision tower its files may carry: arch/qwen35_vision.c */
+extern const pn_vision_arch pn_vision_qwen35;
+
+const pn_arch pn_arch_qwen35 = { "qwen35", qwen35_bind, qwen35_layer_fwd, &pn_vision_qwen35 };

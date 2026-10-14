@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <math.h>
 
 #define N_PROMPT  40
 #define N_GEN     20
@@ -151,6 +152,72 @@ static void rewind_trip(const char *what, pn_ctx *c, int diverge) {
     free(waste); free(l0); free(la); free(lk); free(lb);
 }
 
+/* Images, on a file with the image.* params. A snapshot holds no positions
+ * and no image rows: an image below its position is the context's own
+ * record, and a restore forgets the ones above it (core/forward.c, "images").
+ * So: text up to the vision marker, a snapshot, image X and text after it,
+ * a restore, and image Y and the same text, which has to be what a fresh
+ * context computes for the whole prompt with Y in it - and not what X gave,
+ * or the check tells nothing. The rows are made up: what is checked is
+ * where they go and the positions they move, not what a picture says. */
+static void image_rows(pn_image_embeds *e, uint32_t hidden, uint32_t gh, uint32_t gw, float seed) {
+    e->n = gh * gw; e->gh = gh; e->gw = gw;
+    e->digest = (uint64_t)(seed * 1000);
+    e->rows = pn_alloc((size_t)e->n * hidden * sizeof(float));
+    for (size_t i = 0; i < (size_t)e->n * hidden; i++)
+        e->rows[i] = 0.05f * sinf(seed * (float)(i % 977) + (float)(i / 977));
+}
+
+static void prompt_run(pn_ctx *c, const int32_t *t, uint32_t n, float *logits) {
+    c->panel_order = 1;               /* as pn_gen_prompt runs a prompt */
+    memcpy(logits, pn_forward(c, t, n, NULL), (size_t)c->m->vocab * sizeof(float));
+    c->panel_order = 0;
+}
+
+static void image_trip(pn_ctx *c) {
+    pn_model *m = c->m;
+    enum { HEAD = 12, GH = 3, GW = 5, TAIL = 9 };
+    uint32_t n = HEAD + GH * GW + TAIL;
+    int32_t t[HEAD + GH * GW + TAIL], a[N_GEN], b[N_GEN], d[N_GEN];
+    for (uint32_t i = 0; i < n; i++) t[i] = (int32_t)(1000 + 37 * i);
+    t[HEAD - 1] = m->img_start;
+    for (uint32_t i = HEAD; i < HEAD + GH * GW; i++) t[i] = m->img_pad;
+    t[HEAD + GH * GW] = m->img_end;
+    pn_image_embeds x, y;
+    image_rows(&x, m->hidden, GH, GW, 1.3f);
+    image_rows(&y, m->hidden, GH, GW, 2.9f);
+    size_t vb = (size_t)m->vocab * sizeof(float);
+    float *l0 = pn_alloc(vb), *lx = pn_alloc(vb), *ly = pn_alloc(vb), *lf = pn_alloc(vb);
+    float *ga = pn_alloc(vb), *gb = pn_alloc(vb), *gd = pn_alloc(vb);
+
+    pn_ctx_reset(c);
+    prompt_run(c, t, HEAD, l0);
+    pn_snap *s = pn_snap_new(c, 0);
+    pn_snap_take(s, c);
+    pn_ctx_add_image(c, HEAD, &x);
+    prompt_run(c, t + HEAD, n - HEAD, lx);
+    run(c, lx, N_GEN, a, ga);
+
+    pn_snap_restore(c, s);
+    if (c->n_img) fail("image, restored", "the restore kept an image past its position");
+    pn_ctx_add_image(c, HEAD, &y);
+    prompt_run(c, t + HEAD, n - HEAD, ly);
+    run(c, ly, N_GEN, b, gb);
+
+    pn_ctx_reset(c);
+    pn_ctx_add_image(c, HEAD, &y);
+    prompt_run(c, t, n, lf);
+    run(c, lf, N_GEN, d, gd);
+    if (!memcmp(lx, ly, vb)) fail("image", "two different images gave the same logits");
+    same("image Y after a restore from image X, against Y cold", m, N_GEN, d, b, gd, gb);
+
+    pn_ctx_reset(c);
+    if (c->n_img) fail("image, reset", "a reset kept an image");
+    pn_snap_free(s);
+    pn_image_embeds_free(&x); pn_image_embeds_free(&y);
+    free(l0); free(lx); free(ly); free(lf); free(ga); free(gb); free(gd);
+}
+
 static void check_file(const char *path) {
     pn_model m;
     pn_model_load(&m, path);
@@ -191,6 +258,7 @@ static void check_file(const char *path) {
         ms[k] = (pn_time_ms() - t0) / 20.0;
     }
     printf("     pn_snap_take: light %.2f ms, full %.2f ms\n", ms[0], ms[1]);
+    if (pn_model_image_tokens(&m)) image_trip(c);
 
     pn_snap_free(light);
     pn_snap_free(full);

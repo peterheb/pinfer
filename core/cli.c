@@ -171,9 +171,25 @@ static const char *const gs_key[GS_N] =
 enum { SRC_DEFAULT = PN_GEN_DEFAULT, SRC_FILE = PN_GEN_FILE,
        SRC_FILE_THINK = PN_GEN_FILE_THINK, SRC_ENV, SRC_ARGV };
 
+/* A turn's images before they are read, in the order their placeholders
+ * come: .ppm paths from --image or /image, and the image_urls of a
+ * --messages file (data: URLs, or on the command line a path as well). */
+#define MAX_IMAGES 16
+typedef struct { char *src[MAX_IMAGES]; int n; } image_list;
+
+static void image_add(image_list *il, const char *src) {
+    if (il->n == MAX_IMAGES) pn_die("more than %d images in one prompt", MAX_IMAGES);
+    il->src[il->n++] = strdup(src);
+}
+static void image_clear(image_list *il) {
+    for (int i = 0; i < il->n; i++) free(il->src[i]);
+    il->n = 0;
+}
+
 typedef struct {
     const char *model, *steer, *lora;
     const char *ids, *dump, *nll;     /* logits and ppl */
+    const char *reply;                /* logits: ids scored after the prompt */
     const char *file, *msgs;          /* prompt bytes, or a whole conversation */
     const char *tools;                /* --dump-prompt: a JSON array of tools */
     const char *system;               /* a system turn ahead of the user's */
@@ -184,6 +200,7 @@ typedef struct {
     int   ctx, n_predict, stats, raw, thinking, warm, dump_prompt, show_top;
     int   top, all, json, verbose, think_budget, draft;
     int   dims;                       /* embed: keep the first D components */
+    int   image_tokens;               /* the most tokens one image becomes; 0 = the file's */
     /* `embed` takes a list of inputs where every other command takes one
      * prompt, so its bare words are collected instead of being an error. */
     const char **inputs;
@@ -191,6 +208,7 @@ typedef struct {
     float steer_scale;
     pn_sampler_cfg samp;
     uint8_t src[GS_N];                /* SRC_*; 0 until something sets it */
+    image_list images;                /* --image, for the prompt or the first turn */
 } opts;
 
 static opts default_opts(void) {
@@ -265,6 +283,14 @@ static void usage(void) {
 "              assistant tool_calls included\n"
 "  --tools F   with --messages: an OpenAI-style JSON array of tools, rendered\n"
 "              into the prompt the way the server renders a request's\n"
+"  --image F   a binary PPM (P6) shown to the model ahead of the prompt, or\n"
+"              of the first chat turn; repeat it for more than one. In a\n"
+"              chat, /image F attaches one to the next turn. Needs a file\n"
+"              converted with its vision tower (Qwen3.5). ImageMagick\n"
+"              writes one: magick photo.jpg photo.ppm\n"
+"  --image-tokens N  the most tokens one image becomes (default: the file's,\n"
+"              v.max_tokens). More reads finer text and costs encode time\n"
+"              that grows faster than N; fewer is quicker\n"
 "  --dump-prompt  print the rendered template and exit, plus one newline\n"
 "  --no-stats  hide the timings printed after each answer\n"
 "  -v          say what was loaded: arch, backend, weight type and source\n"
@@ -272,7 +298,8 @@ static void usage(void) {
 "  --          end of options, so a prompt may start with a dash\n"
 "\n"
 "pinfer ppl also takes --dump-nll FILE, one negative log-likelihood per\n"
-"position, for a paired comparison between two files.\n"
+"position, for a paired comparison between two files; so does pinfer\n"
+"logits with --reply IDS, for a given answer after the prompt.\n"
 "\n"
 "Environment: PINFER_OPTS holds extra command-line words, parsed ahead of the\n"
 "real ones, so the same option on the command line still wins. PINFER_MODEL\n"
@@ -372,6 +399,8 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "--ids")) o->ids = NEXT();
         else if (!strcmp(a, "--dump")) o->dump = NEXT();
         else if (!strcmp(a, "--dump-nll")) o->nll = NEXT();
+        else if (!strcmp(a, "--reply")) o->reply = NEXT();
+        else if (!strcmp(a, "--image-tokens")) o->image_tokens = atoi(NEXT());
         else if (!strcmp(a, "--top")) o->top = atoi(NEXT());
         else if (!strcmp(a, "--dims")) o->dims = atoi(NEXT());
         else if (!strcmp(a, "--query")) o->query = NEXT();
@@ -380,6 +409,7 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "--json")) o->json = 1;
         else if (!strcmp(a, "--file")) o->file = NEXT();
         else if (!strcmp(a, "--messages")) o->msgs = NEXT();
+        else if (!strcmp(a, "--image")) image_add(&o->images, NEXT());
         else if (!strcmp(a, "--tools")) o->tools = NEXT();
         else if (!strcmp(a, "--dump-prompt")) o->dump_prompt = 1;
         else if (!strcmp(a, "--no-stats")) o->stats = 0;
@@ -504,6 +534,13 @@ static void refuse_kind(const pn_model *m, const char *path, int need) {
            need == NEED_EMBED ? "embed.pool" : "rerank.yes", path);
 }
 
+/* The same, for an image given to a file that cannot see one. */
+static void refuse_images(const pn_model *m, const image_list *il) {
+    if (il->n && !pn_model_has_vision(m))
+        pn_die("%s takes text only: images need a file converted with its vision "
+               "tower (Qwen3.5)", m->hdr.name);
+}
+
 /* Reading the weights up front costs a few seconds once. Skipping it makes the
  * first token pay for the whole model coming off the card, which reads as the
  * runtime being slow rather than the storage. */
@@ -511,12 +548,18 @@ static void load(pn_model *m, pn_ctx **c, const opts *o, int need) {
     double t0 = pn_time_ms();
     pn_model_load(m, o->model);
     refuse_kind(m, o->model, need);
+    refuse_images(m, &o->images);
     if (o->warm) {
         double mbs = pn_model_prefault(m);
-        fprintf(stderr, "pinfer: warmed %.2f GB at %.0f MB/s%s\n",
-                (m->map_size - m->hdr.data_off - m->cold_size) / 1e9, mbs,
-                m->cold ? " (the cold table stays on disk)" : "");
+        fprintf(stderr, "pinfer: warmed %.2f GB at %.0f MB/s%s%s\n",
+                (m->map_size - m->hdr.data_off - m->cold_size - m->tower_size) / 1e9, mbs,
+                m->cold ? " (the cold table stays on disk)" : "",
+                m->tower ? " (the vision tower waits for an image)" : "");
     }
+    /* Before the context: a text-only file ignores it, so PINFER_OPTS can
+     * carry one budget for every file on a board. */
+    if (o->image_tokens < 0) pn_die("--image-tokens %d is not a count", o->image_tokens);
+    pn_vision_set_budget(m, (uint32_t)o->image_tokens);
     *c = pn_ctx_new(m, (uint32_t)o->ctx);
     /* The loaders print their own one line and return NULL, because the server
      * must survive a bad path; on the command line there is nothing to survive
@@ -544,6 +587,93 @@ static void load(pn_model *m, pn_ctx **c, const opts *o, int need) {
         for (uint32_t i = 0; pn_model_meta_at(m, i, &k, &v); i++)
             fprintf(stderr, "pinfer: %s: %s\n", k, v);
     }
+}
+
+/* -------------------------------------------------------------- images -- */
+
+/* A user turn's content with its images: one placeholder each, ahead of the
+ * text, which is where the model cards put them. The caller frees it. */
+static char *with_images(const pn_model *m, const char *text, int n_img) {
+    const char *mark = pn_chat_image_marker(m->chat_id);
+    if (n_img && !mark) pn_die("%s's template has no images", m->hdr.name);
+    size_t len = strlen(text) + (size_t)n_img * (mark ? strlen(mark) : 0) + 1;
+    char *s = pn_alloc(len);
+    for (int i = 0; i < n_img; i++) strcat(s, mark);
+    strcat(s, text);
+    return s;
+}
+
+/* Read and embed every image, widen each one's pad to its rows, and give
+ * the context each image at the slot it will land on: c->pos, where this
+ * prompt starts, plus where its pads begin. On the command line a reason is
+ * the whole of handling a failure, so every one dies with its own. */
+static int attach_images(pn_model *m, pn_ctx *c, int32_t *toks, int n, int cap,
+                         const image_list *il) {
+    if (!il->n) return n;
+    refuse_images(m, il);
+    pn_image_embeds e[MAX_IMAGES];
+    uint32_t at[MAX_IMAGES];
+    char why[320];
+    for (int i = 0; i < il->n; i++) {
+        uint8_t *rgb;
+        uint32_t w, h;
+        const char *s = il->src[i];
+        if (!strncmp(s, "data:", 5)) {
+            if (pn_image_from_url(s, &rgb, &w, &h, why, sizeof why))
+                pn_die("image %d: %s", i + 1, why);
+        } else if (pn_image_read_ppm(s, &rgb, &w, &h)) {
+            exit(1);
+        }
+        pn_image img = { w, h, rgb };
+        if (pn_image_embed(m, &img, &e[i], why, sizeof why)) pn_die("image %d: %s", i + 1, why);
+        free(rgb);
+    }
+    const char *bad = "";
+    int nn = pn_image_expand(m, toks, n, cap, e, il->n, at, &bad);
+    if (nn < 0) pn_die("%s", bad);
+    for (int i = 0; i < il->n; i++) {
+        pn_ctx_add_image(c, c->pos + at[i], &e[i]);
+        pn_image_embeds_free(&e[i]);
+    }
+    return nn;
+}
+
+/* --messages: a whole conversation as an OpenAI-style array, rendered through
+ * the file's template the way the server renders a request's. A single user
+ * turn cannot show what a template does with a system turn or with an
+ * earlier assistant reply, and those are where the renderings drift;
+ * `template-check` is the caller. Image parts' URLs go to `il`. */
+static pn_chat *load_messages(const opts *o, const pn_model *m, image_list *il) {
+    size_t len;
+    pn_json_doc d;
+    char *src = read_file(o->msgs, &len);
+    if (pn_json_parse(&d, src, 1) < 0 || !pn_json_root(&d)
+        || pn_json_root(&d)->kind != PNJ_ARR)
+        pn_die("%s: expected a JSON array of {\"role\", \"content\"}", o->msgs);
+    pn_chat *ch = pn_chat_new(m->chat_id);
+    pn_chat_set_thinking(ch, o->thinking);
+    pn_chat_set_effort(ch, o->effort);
+    if (o->tools) {
+        char *tl = read_file(o->tools, &len);
+        pn_chat_set_tools(ch, tl);
+        free(tl);
+    }
+    if (o->system) pn_chat_add(ch, "system", o->system);
+    for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next) {
+        const char *role = pn_json_str(&d, &d.nodes[i], "role", "user"), *why;
+        const char *urls[MAX_IMAGES];
+        int nu;
+        char *text = pn_chat_content(m->chat_id, role, &d,
+                                     pn_json_get(&d, &d.nodes[i], "content"),
+                                     urls, MAX_IMAGES, &nu, &why);
+        if (!text) pn_die("%s: %s", o->msgs, why);
+        for (int k = 0; k < nu && k < MAX_IMAGES; k++) image_add(il, urls[k]);
+        pn_chat_add(ch, role, text);
+        free(text);
+        pn_chat_add_tool_fields(ch, &d, &d.nodes[i]);
+    }
+    pn_json_free(&d);
+    return ch;
 }
 
 /* ---------------------------------------------------------- generation -- */
@@ -771,55 +901,38 @@ static int cmd_model(int argc, char **argv, int force_chat) {
                  0, max_tok, jm };
     int32_t *toks = pn_alloc((size_t)max_tok * sizeof(int32_t));
 
+    if (o.raw && o.images.n) pn_die("--image needs the chat template, which --raw leaves out");
     if (prompt || o.msgs) {
         const char *text = prompt;
         pn_chat *ch = NULL;
+        image_list il = o.images;          /* --messages adds its own after these */
         if (o.msgs) {
-            /* A single user turn cannot show what a template does with a
-             * system turn or with an earlier assistant reply, and those are
-             * where the renderings drift, so a whole conversation can be fed
-             * as an OpenAI-style array. `template-check` is the caller. */
-            size_t len;
-            pn_json_doc d;
-            char *src = read_file(o.msgs, &len);
-            if (pn_json_parse(&d, src, 1) < 0 || !pn_json_root(&d)
-                || pn_json_root(&d)->kind != PNJ_ARR)
-                pn_die("%s: expected a JSON array of {\"role\", \"content\"}", o.msgs);
-            ch = pn_chat_new(m.chat_id);
-            pn_chat_set_thinking(ch, o.thinking);
-            pn_chat_set_effort(ch, o.effort);
-            if (o.tools) {
-                char *tl = read_file(o.tools, &len);
-                pn_chat_set_tools(ch, tl);
-                free(tl);
-            }
-            if (o.system) pn_chat_add(ch, "system", o.system);
-            for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next) {
-                pn_chat_add(ch, pn_json_str(&d, &d.nodes[i], "role", "user"),
-                                pn_json_str(&d, &d.nodes[i], "content", ""));
-                pn_chat_add_tool_fields(ch, &d, &d.nodes[i]);
-            }
+            ch = load_messages(&o, &m, &il);
             text = pn_chat_render(ch, 1);   /* the chat owns copies of both */
-            pn_json_free(&d);
         } else if (!o.raw) {
             ch = pn_chat_new(m.chat_id);
             pn_chat_set_thinking(ch, o.thinking);
             pn_chat_set_effort(ch, o.effort);
             if (o.system) pn_chat_add(ch, "system", o.system);
-            pn_chat_add(ch, "user", prompt);
+            char *u = with_images(&m, prompt, o.images.n);
+            pn_chat_add(ch, "user", u);
+            free(u);
             text = pn_chat_render(ch, 1);
         }
         if (o.dump_prompt) {
             /* the template is the part of a chat model that is easiest to get
-             * subtly wrong and hardest to see, so it can be printed */
+             * subtly wrong and hardest to see, so it can be printed; an image
+             * is its one placeholder, as the Jinja writes it */
             fwrite(text, 1, strlen(text), stdout);
             fputc('\n', stdout);
         } else {
             int n = pn_tok_encode(m.tok, text, o.raw ? m.bos_id : -1, toks, max_tok);
             if (n > max_tok) pn_die("prompt is %d tokens, context is %u", n, c->max_ctx);
+            n = attach_images(&m, c, toks, n, max_tok, &il);
             generate(&r, toks, n);
             printf("\n");
         }
+        o.images = il;                     /* freed below, with the first turn's */
         if (ch) pn_chat_free(ch);
     } else {
         /* the KV cache is kept across turns, so each turn only prefills the
@@ -846,9 +959,12 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             snprintf(thk, sizeof thk, " %s %s reasoning,", CMD("/think"),
                      o.thinking ? "disables" : "enables");
         fprintf(stderr, "\nChat with %s. %s starts a new conversation,%s\n"
-                        "%s or %s quits, %s stops generating.%s\n\n",
+                        "%s or %s quits, %s stops generating.%s%s%s%s\n\n",
                 m.hdr.name, CMD("/new"), thk, CMD("/quit"), eof,
-                CMD("Ctrl-C"), always ? " This model always reasons." : "");
+                CMD("Ctrl-C"), always ? " This model always reasons." : "",
+                pn_model_has_vision(&m) ? "\n" : "",
+                pn_model_has_vision(&m) ? CMD("/image photo.ppm") : "",
+                pn_model_has_vision(&m) ? " shows it a picture with the next turn." : "");
         #undef CMD
         for (;;) {
             fputs("> ", stderr);
@@ -873,8 +989,20 @@ static int cmd_model(int argc, char **argv, int force_chat) {
                     continue;
                 }
                 if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) break;
-                fprintf(stderr, "unknown command %s. Commands: /new (/reset, /clear), %s/quit (/exit).\n",
-                        line, can_think && !always ? "/think, " : "");
+                /* the next turn's pictures, read when it is sent */
+                if (!strncmp(line, "/image ", 7) && line[7]) {
+                    if (!pn_model_has_vision(&m)) {
+                        fprintf(stderr, "%s takes text only\n", m.hdr.name);
+                        continue;
+                    }
+                    image_add(&o.images, line + 7);
+                    fprintf(stderr, "[%d image%s for the next turn]\n", o.images.n,
+                            o.images.n > 1 ? "s" : "");
+                    continue;
+                }
+                fprintf(stderr, "unknown command %s. Commands: /new (/reset, /clear), %s%s/quit (/exit).\n",
+                        line, can_think && !always ? "/think, " : "",
+                        pn_model_has_vision(&m) ? "/image FILE.ppm, " : "");
                 continue;
             }
 
@@ -883,7 +1011,9 @@ static int cmd_model(int argc, char **argv, int force_chat) {
              * matters only for where that tail starts. */
             pn_chat_reset(ch);
             if (o.system) pn_chat_add(ch, "system", o.system);
-            pn_chat_add(ch, "user", line);
+            char *u = with_images(&m, line, o.images.n);
+            pn_chat_add(ch, "user", u);
+            free(u);
             const char *rendered = pn_chat_render(ch, 1);
             const char *feed = first ? rendered : pn_chat_render_tail(ch);
             first = 0;
@@ -897,6 +1027,8 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             g_interrupt = 0;
             int n = pn_tok_encode(m.tok, feed, -1, toks, max_tok);
             if (n > max_tok) { fprintf(stderr, "input too long\n"); continue; }
+            n = attach_images(&m, c, toks, n, max_tok, &o.images);
+            image_clear(&o.images);
             generate(&r, toks, n);
             printf("\n\n");
             fflush(stdout);
@@ -904,6 +1036,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
         pn_chat_free(ch);
     }
 
+    image_clear(&o.images);
     free(toks);
     free(r.hist);
     pn_json_mode_free(jm);
@@ -973,9 +1106,10 @@ static int cmd_bench(int argc, char **argv) {
     /* A decode step streams every matrix except the token embedding, which
      * costs one row per token; when the lm_head is tied it is that matrix
      * read in full, so it counts. Padding rows past the vocab are never read,
-     * and nor is the cold table but for one row a token (pn_bind_cold). An
-     * encoder never runs its head, so a tied one does not count there, and
-     * what it reads is per sweep of a chunk of columns, not per token. */
+     * and nor is the cold table but for one row a token (pn_bind_cold), nor
+     * the vision tower (m.tower), which no token reads. An encoder never runs
+     * its head, so a tied one does not count there, and what it reads is per
+     * sweep of a chunk of columns, not per token. */
     {
         double bytes = 0;
         for (uint32_t i = 0; i < m.hdr.n_tensors; i++) {
@@ -983,6 +1117,8 @@ static int cmd_bench(int argc, char **argv) {
             const void *data = (const char *)m.map + m.hdr.data_off + d->offset;
             if (data == m.embedding.data && (data != m.lm_head.data || m.bidir)) continue;
             if (data == m.cold) continue;
+            if (m.tower && data >= m.tower
+                && (const char *)data < (const char *)m.tower + m.tower_size) continue;
             if (data == m.lm_head.data)
                 bytes += (double)m.lm_head.rows * pn_row_bytes(d->type, m.lm_head.cols);
             else
@@ -1255,11 +1391,11 @@ static void print_top(pn_model *m, const float *logits, int k) {
     free(idx); free(lp);
 }
 
-static void print_top_json(pn_model *m, const float *logits, int k, uint32_t pos, int first) {
+static void print_top_json(pn_model *m, const float *logits, int k, uint32_t pos, int32_t tok, int first) {
     int32_t *idx = pn_alloc((size_t)k * sizeof(int32_t));
     float *lp = pn_alloc((size_t)k * sizeof(float));
     pn_topk_logprobs(logits, m->vocab, k, idx, lp);
-    printf("%s{\"pos\":%u,\"top\":[", first ? "" : "\n", pos);
+    printf("%s{\"pos\":%u,\"tok\":%d,\"top\":[", first ? "" : "\n", pos, tok);
     for (int i = 0; i < k && idx[i] >= 0; i++) {
         printf("%s{\"id\":%d,\"piece\":\"", i ? "," : "", idx[i]);
         json_str(pn_tok_piece(m->tok, idx[i]));
@@ -1268,6 +1404,43 @@ static void print_top_json(pn_model *m, const float *logits, int k, uint32_t pos
     }
     printf("]}");
     free(idx); free(lp);
+}
+
+/* --reply: a given answer, teacher-forced after the rendered prompt and its
+ * images, one nll per answer token - to FILE with --dump-nll, else stdout,
+ * in ppl's format. This is how a build is scored on answers another model
+ * wrote: tests/visionsample.py hands it transformers' sampled ids, so no
+ * re-tokenisation stands between the two. The prompt runs as a chat turn
+ * would, without its last token, which opens the scored run: that way the
+ * head runs once per answer token and never over the prompt. */
+static int score_reply(pn_model *m, pn_ctx *c, int32_t *toks, int n, int cap,
+                       const char *list, const char *out_path) {
+    int32_t *ans = pn_alloc((size_t)cap * sizeof(int32_t));
+    int na = parse_ids(list, ans, cap);
+    if (na < 1) pn_die("--reply: no ids in \"%s\"", list);
+    for (int i = 0; i < na; i++)
+        if (ans[i] < 0 || (uint32_t)ans[i] >= m->vocab) pn_die("--reply: id %d is not in the vocabulary", ans[i]);
+    if ((uint32_t)(n + na) > c->max_ctx)
+        pn_die("--reply: %d prompt and %d answer tokens do not fit -c %u", n, na, c->max_ctx);
+    if (n > 1) pn_forward(c, toks, (uint32_t)(n - 1), NULL);
+    int32_t *in = pn_alloc((size_t)na * sizeof(int32_t));
+    in[0] = toks[n - 1];
+    memcpy(in + 1, ans, (size_t)(na - 1) * sizeof(int32_t));
+    float *lp = pn_alloc((size_t)na * sizeof(float));
+    pn_forward_logprobs(c, in, ans, (uint32_t)na, lp);
+    FILE *g = out_path ? fopen(out_path, "w") : stdout;
+    if (!g) pn_die("cannot write %s", out_path);
+    double sum = 0;
+    for (int i = 0; i < na; i++) {
+        if (!isfinite(lp[i])) pn_die("non-finite logprob at answer token %d", i);
+        fprintf(g, "%.6f\n", -lp[i]);
+        sum -= lp[i];
+    }
+    if (out_path) fclose(g);
+    fprintf(stderr, "pinfer: %d prompt tokens, %d answer tokens, mean nll %.4f\n",
+            n, na, sum / na);
+    free(lp); free(in); free(ans);
+    return 0;
 }
 
 /* Prints the next-token distribution. This exists to be diffed against a
@@ -1279,15 +1452,22 @@ static int cmd_logits(int argc, char **argv) {
     const char *prompt = parse_opts(argc, argv, &o);
     const char *idlist = o.ids, *dump = o.dump;
     int k = o.top, all = o.all, json = o.json;
-    if (!prompt && !idlist) {
+    if (!prompt && !idlist && !o.msgs) {
         fprintf(stderr,
             "usage: pinfer logits <model.pnf> \"text\" [--top K] [--all] [--json]\n"
             "       pinfer logits <model.pnf> --ids 1,2,3 [--top K] [--dump f.npy]\n"
+            "       pinfer logits <model.pnf> --messages chat.json [--image F.ppm]\n"
+            "       pinfer logits <model.pnf> \"text\" [--image F.ppm] --reply 1,2,3\n"
+            "                     [--dump-nll f]\n"
             "\n"
             "--ids skips the tokenizer, which is how a numpy reference is fed:\n"
-            "the two can then be compared without the tokenizer in the way.\n");
+            "the two can then be compared without the tokenizer in the way.\n"
+            "--reply scores a given answer after the prompt, teacher-forced: one\n"
+            "nll per answer token, ppl's format, so a build can be paired against\n"
+            "another on answers neither of them wrote.\n");
         return 1;
     }
+    if ((idlist || o.raw) && o.images.n) pn_die("--image needs the chat template");
 
     pn_model m; pn_ctx *c;
     load(&m, &c, &o, NEED_HEAD);
@@ -1296,17 +1476,34 @@ static int cmd_logits(int argc, char **argv) {
     int32_t *toks = pn_alloc((size_t)max_tok * sizeof(int32_t));
     int n;
     pn_chat *ch = NULL;
+    image_list il = o.images;
     if (idlist) {
         n = parse_ids(idlist, toks, max_tok);
     } else if (o.raw) {
         n = pn_tok_encode(m.tok, prompt, m.bos_id, toks, max_tok);
     } else {
-        ch = pn_chat_new(m.chat_id);
-        pn_chat_set_thinking(ch, o.thinking);
-        pn_chat_add(ch, "user", prompt);
+        if (o.msgs) {
+            ch = load_messages(&o, &m, &il);
+        } else {
+            ch = pn_chat_new(m.chat_id);
+            pn_chat_set_thinking(ch, o.thinking);
+            char *u = with_images(&m, prompt, il.n);
+            pn_chat_add(ch, "user", u);
+            free(u);
+        }
         n = pn_tok_encode(m.tok, pn_chat_render(ch, 1), -1, toks, max_tok);
+        n = attach_images(&m, c, toks, n, max_tok, &il);
     }
+    image_clear(&il);
     if (n < 1) pn_die("no tokens to run");
+    if (o.reply) {
+        int r = score_reply(&m, c, toks, n, max_tok, o.reply, o.nll);
+        free(toks);
+        if (ch) pn_chat_free(ch);
+        pn_ctx_free(c);
+        pn_model_free(&m);
+        return r;
+    }
 
     float *all_logits = NULL;
     if (all || dump) all_logits = pn_alloc((size_t)n * m.vocab * sizeof(float));
@@ -1315,8 +1512,8 @@ static int cmd_logits(int argc, char **argv) {
     if (k > (int)m.vocab) k = (int)m.vocab;
     if (json) {
         if (all) for (int t = 0; t < n; t++)
-            print_top_json(&m, all_logits + (size_t)t * m.vocab, k, (uint32_t)t, t == 0);
-        else print_top_json(&m, logits, k, (uint32_t)(n - 1), 1);
+            print_top_json(&m, all_logits + (size_t)t * m.vocab, k, (uint32_t)t, toks[t], t == 0);
+        else print_top_json(&m, logits, k, (uint32_t)(n - 1), toks[n - 1], 1);
         printf("\n");
     } else if (all) {
         for (int t = 0; t < n; t++) {

@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Hold the C vision encoder to the numpy reference, and the reference to
+transformers.
+
+    python3 tests/visionenc.py models/qwen3.5-0.8b.pnf [~/pinfer-models/dl/Qwen3.5-0.8B]
+                                 [--image photo.ppm ...] [--visenc tests/visenc]
+
+Three images by default, made here so the check needs no files: a
+non-square one (437 x 291: gradients, a checkerboard, noise), a tiny one
+(37 x 23, below the minimum pixel count, so it is scaled up) and a large one
+(1600 x 1200) that hits the file's token budget and is scaled down.
+
+For each, `tests/visenc --dump` writes every stage the C encoder taps and the
+reference (tools/pinfer_tools/ref_qwen35_vision.py) computes the same stages
+from the file's own weights, emulating the engine's two roundings - K and V
+stored as fp16, and the int8 activations of every quantised matmul - so that
+what is left is float32 accumulation order. Per stage, the largest absolute
+difference and that over the stage's largest magnitude:
+
+  * patches  the resized, normalised pixels, which must be identical: the
+             resize is integer arithmetic and the normalisation one division
+  * the grid and the digest, which must be identical
+  * embed, block 0, the middle block, the last block, merged
+
+and the merged rows against the reference without the emulation, which is
+what the engine's roundings cost against the model in float64.
+
+With the checkpoint directory as the second argument, two more, which need
+torch and transformers: the preprocessing against transformers' own
+processor (its PIL path, the one this venv can run; the fast one needs
+torchvision), and the reference tower against Qwen3_5VisionModel in float32
+on the processor's own pixels.
+
+Exit status 1 if any stage is past its tolerance.
+"""
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
+from pinfer_tools import pnf                                    # noqa: E402
+from pinfer_tools import ref_qwen35_vision as R                 # noqa: E402
+
+# |C - reference| / |reference| over a stage, the engine's roundings emulated.
+# What is left on the float path is the fp16 cache: k and v are rounded from
+# the engine's float32 and the reference's float64, which straddle an fp16
+# half now and then, and that alone - the reference against itself, rounded
+# both ways - is 6e-6 of block 0 and 1e-3 of the last block on Qwen3.5-0.8B,
+# whose last blocks carry activations in the thousands. The int8 path adds
+# the same kind of straddle at 1/127, on every matmul input. The limits are
+# a few times the worst measured; a wiring mistake (a patch out of order, a
+# rotation on the wrong lanes) is O(1).
+TOL_F32 = {"patches": 0, "embed": 1e-5, "block0": 1e-4, "*": 1e-2}
+TOL_I8 = {"patches": 0, "embed": 1e-5, "block0": 2e-2, "*": 2e-1}
+
+
+def synth_images(d):
+    rng = np.random.default_rng(7)
+    h, w = 291, 437
+    y, x = np.mgrid[0:h, 0:w]
+    a = np.stack([x * 255 // (w - 1), y * 255 // (h - 1),
+                  ((x // 16 + y // 16) % 2) * 200 + 20], -1)
+    a = (a + rng.integers(-12, 13, a.shape)).clip(0, 255).astype(np.uint8)
+    tiny = rng.integers(0, 256, (23, 37, 3)).astype(np.uint8)
+    h, w = 1200, 1600
+    y, x = np.mgrid[0:h, 0:w]
+    b = np.stack([128 + 100 * np.sin(x / 37.0), 128 + 100 * np.cos(y / 23.0),
+                  128 + 100 * np.sin((x + y) / 61.0)], -1)
+    b = (b + rng.normal(0, 8, b.shape)).clip(0, 255).astype(np.uint8)
+    out = []
+    for name, img in (("nonsquare-437x291", a), ("tiny-37x23", tiny), ("large-1600x1200", b)):
+        p = os.path.join(d, name + ".ppm")
+        R.write_ppm(p, img)
+        out.append(p)
+    return out
+
+
+def load_bin(path):
+    raw = np.fromfile(path, np.uint8)
+    rows, cols = np.frombuffer(raw[:8].tobytes(), "<u4")
+    return np.frombuffer(raw[8:].tobytes(), "<f4").reshape(rows, cols)
+
+
+def diff(got, ref):
+    """max |d|, max |d| over max |ref|, |d| / |ref| over the whole stage, and
+    the least cosine between a row and its reference."""
+    g, r = np.asarray(got, np.float64), np.asarray(ref, np.float64)
+    d = np.abs(g - r)
+    scale = max(np.abs(r).max(), 1e-30)
+    frob = np.linalg.norm(g - r) / max(np.linalg.norm(r), 1e-30)
+    cos = (g * r).sum(1) / np.maximum(np.linalg.norm(g, axis=1) * np.linalg.norm(r, axis=1), 1e-30)
+    return d.max(), d.max() / scale, frob, cos.min()
+
+
+def run_c(visenc, model, image, d, env=None):
+    r = subprocess.run([visenc, model, image, "--dump", d], capture_output=True, text=True,
+                       env=dict(os.environ, **(env or {})))
+    if r.returncode:
+        raise SystemExit("visenc failed on %s:\n%s%s" % (image, r.stdout, r.stderr))
+    line = r.stdout.splitlines()[0]          # "<img>: WxH -> GWxGH tokens (n), ..., digest X"
+    gw, gh = (int(v) for v in line.split("->")[1].split()[0].split("x"))
+    dig = int(line.rsplit("digest", 1)[1].strip(), 16)
+    got = {k[:-4]: load_bin(os.path.join(d, k)) for k in os.listdir(d)}
+    return gh, gw, dig, got
+
+
+def compare(label, got, st, stages, tol):
+    """Stage by stage; a stage fails on |d| / |ref| past its tolerance."""
+    bad = 0
+    print("  %s" % label)
+    for stage in stages:
+        a, r, f, c = diff(got[stage], st[stage])
+        lim = tol.get(stage, tol["*"])
+        ok = a == 0 if lim == 0 else f <= lim
+        bad += not ok
+        print("    %-8s max abs %.2e  max rel %.2e  |d|/|x| %.2e  min cos %.6f%s"
+              % (stage, a, r, f, c, "" if ok else "  FAIL (> %.0e)" % lim))
+    return bad
+
+
+def check(model, image, visenc, W, Whf):
+    """One image: C against the emulating reference, stage by stage, on the
+    engine's own path and, for a quantised tower, on the float path too."""
+    name = os.path.basename(image)
+    rgb = R.read_ppm(image)
+    i8 = any(t in R.I8_TYPES for k, t in W.types.items() if k.startswith("v."))
+    st = {}
+    R.encode(W, rgb, kv_f16=True, act8=True, stages=st)
+    ph, pw = (st["pixels"].shape[0] // W.cfg["patch"], st["pixels"].shape[1] // W.cfg["patch"])
+    m, L = W.cfg["merge"], W.cfg["n_layers"]
+    stages = ["patches", "embed", "block0", "block%d" % (L // 2), "block%d" % (L - 1), "merged"]
+    print("%s: %dx%d -> %dx%d tokens" % (name, rgb.shape[1], rgb.shape[0], pw // m, ph // m))
+    with tempfile.TemporaryDirectory() as d:
+        gh, gw, dig, got = run_c(visenc, model, image, d)
+    if (gh, gw) != (ph // m, pw // m):
+        print("  FAIL grid: C %dx%d, reference %dx%d" % (gw, gh, pw // m, ph // m))
+        return 1
+    bad = 0
+    rdig = R.digest(st["pixels"])
+    if dig != rdig:
+        print("  FAIL digest: C %016x, reference %016x" % (dig, rdig))
+        bad += 1
+    bad += compare("the engine's path, against the reference with its roundings:",
+                   got, st, stages, TOL_I8 if i8 else TOL_F32)
+    if i8:
+        # PN_NO_I8=1: the same weights through the float gemm, which leaves
+        # the fp16 cache as the only rounding to emulate
+        st2 = {"patches": st["patches"]}
+        R.Tower(W, kv_f16=True).forward(st["patches"], ph, pw, st2)
+        with tempfile.TemporaryDirectory() as d:
+            _, _, _, got2 = run_c(visenc, model, image, d, {"PN_NO_I8": "1"})
+        bad += compare("PN_NO_I8=1, against the reference with fp16 K and V:",
+                       got2, st2, stages[1:], TOL_F32)
+    a, r, f, c = diff(got["merged"], R.Tower(W).forward(st["patches"], ph, pw))
+    print("  merged against the reference without the engine's roundings: "
+          "|d|/|x| %.2e  min cos %.6f" % (f, c))
+    if Whf is not None:
+        a, r, f, c = diff(got["merged"], R.Tower(Whf).forward(st["patches"], ph, pw))
+        print("  merged against the bf16 checkpoint in float64:              "
+              "|d|/|x| %.2e  min cos %.6f" % (f, c))
+    return bad
+
+
+def against_transformers(hf_dir, images, cfg):
+    """The preprocessing against transformers' processor, and the reference
+    tower against transformers' own, both on the processor's pixels."""
+    import torch
+    from transformers import AutoConfig
+    from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import \
+        Qwen2VLImageProcessorPil
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
+    torch.set_num_threads(max(1, os.cpu_count() or 1))
+    vc = AutoConfig.from_pretrained(hf_dir).vision_config
+    vc._attn_implementation = "eager"
+    tower = Qwen3_5VisionModel(vc).float().eval()
+    Whf = R.HfVision(hf_dir, cfg["min_tokens"], cfg["max_tokens"])
+    sd = {}
+    for n in Whf.st.index:
+        if n.startswith(R.HF):
+            shape = Whf.st.shape(n)
+            sd[n[len(R.HF):]] = torch.from_numpy(
+                Whf.st.rows(n, 0, 1, cols=int(np.prod(shape))).reshape(shape)
+                .astype(np.float32))
+    tower.load_state_dict(sd)
+    f = cfg["patch"] * cfg["merge"]
+    bad = 0
+    print("against transformers (%s):" % os.path.basename(os.path.normpath(hf_dir)))
+    for image in images:
+        rgb = R.read_ppm(image)
+        proc = Qwen2VLImageProcessorPil(
+            min_pixels=cfg["min_tokens"] * f * f, max_pixels=cfg["max_tokens"] * f * f,
+            patch_size=cfg["patch"], temporal_patch_size=Whf.cfg["temporal"],
+            merge_size=cfg["merge"], image_mean=cfg["mean"], image_std=cfg["std"])
+        o = proc(images=[rgb], return_tensors="np")
+        pv, thw = o["pixel_values"], o["image_grid_thw"]
+        small, patches, (ph, pw) = R.preprocess(rgb, cfg)
+        mine = R.patchify(R.normalise(small, cfg["mean"], cfg["std"]), cfg["patch"],
+                          cfg["merge"], temporal=Whf.cfg["temporal"])
+        if (int(thw[0, 1]), int(thw[0, 2])) != (ph, pw):
+            print("  FAIL %s: grid %s against %dx%d" % (os.path.basename(image),
+                                                       thw.tolist(), ph, pw))
+            bad += 1
+            continue
+        pa = diff(mine, pv)[0]
+        with torch.no_grad():
+            ref = tower(torch.from_numpy(pv).float(), torch.from_numpy(thw)).pooler_output.numpy()
+        folded = pv.reshape(pv.shape[0], 3, Whf.cfg["temporal"], -1)[:, :, 0].reshape(pv.shape[0], -1)
+        a, r = diff(R.Tower(Whf).forward(folded, ph, pw), ref)[:2]
+        ok = pa < 1e-6 and r < 1e-4
+        bad += not ok
+        print("  %s: pixels max abs %.1e against the processor; tower max abs %.3e "
+              "max rel %.3e against Qwen3_5VisionModel fp32%s"
+              % (os.path.basename(image), pa, a, r, "" if ok else "  FAIL"))
+    return bad, Whf
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("model")
+    ap.add_argument("hf_dir", nargs="?")
+    ap.add_argument("--image", action="append", default=[], help="another PPM to check")
+    ap.add_argument("--visenc", default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                     "visenc"))
+    a = ap.parse_args()
+    p = pnf.Pnf(a.model)
+    if "v.n_layers" not in p.params:
+        print("visionenc: %s has no vision tower - skipping" % a.model)
+        return 0
+    W = R.PnfVision(a.model)
+    types = sorted({pnf.TYPE_NAMES[t] for k, t in W.types.items() if k.startswith("v.l")})
+    print("== visionenc %s: tower %s%s, budget %d tokens"
+          % (a.model, "/".join(types),
+             ", %d matmuls on fp32 input" % len(W.act_f32) if W.act_f32 else "",
+             W.cfg["max_tokens"]))
+    bad = 0
+    with tempfile.TemporaryDirectory() as d:
+        images = synth_images(d) + a.image
+        Whf = None
+        if a.hf_dir:
+            b, Whf = against_transformers(a.hf_dir, images, W.cfg)
+            bad += b
+        for im in images:
+            bad += check(a.model, im, a.visenc, W, Whf)
+    print("visionenc: %s" % ("ok" if not bad else "%d FAILED" % bad))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

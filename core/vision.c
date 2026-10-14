@@ -1,0 +1,330 @@
+/* The image encoder's shared half: the ops a vision transformer adds to the
+ * set, the block stack every encoder runs (pn_vit_forward), and the public
+ * entry points, which hand the two ends to the file's arch (core/vision.h
+ * says which half is whose).
+ *
+ * The stack is the same bidirectional attention the embedding models use
+ * (c->bidir_n, core/forward.c) and differs from their driver, encode(), in
+ * one thing. An encoder layer cannot finish a column until every column has
+ * stored its K and V, and encode() pays for that by sweeping a layer twice,
+ * recomputing K and V on the second sweep: a tenth of an EmbeddingGemma 2
+ * layer's matmul work. A ViT block is four linears of hidden x hidden and an
+ * MLP four times as wide, so K and V are two twelfths of it, and an image is
+ * thousands of patches - always many chunks. So each layer here runs in two
+ * passes that split the block at the attention instead: the first takes
+ * every chunk's q, k and v and stores k and v, keeping q aside in a buffer
+ * as long as the image; the second attends and runs the rest. Nothing is
+ * computed twice, for one [n][hidden] buffer.
+ */
+#include "pinfer.h"
+#include "kernels.h"
+#include "vision.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+void (*pn_vision_tap)(const char *stage, const float *x, size_t rows, size_t cols);
+
+static void tap(const char *stage, const float *x, size_t rows, size_t cols) {
+    if (pn_vision_tap) pn_vision_tap(stage, x, rows, cols);
+}
+
+/* ---------------------------------------------------------------- ops -- */
+
+/* The mean and the variance in double, for the reason pn_rmsnorm_row gives:
+ * it costs nothing beside a matmul and it makes the norm the same bits on
+ * every backend and within rounding of the reference. */
+void pn_layernorm_row(float *out, const float *x, const float *w, const float *b,
+                      uint32_t n, float eps) {
+    double s = 0, ss = 0;
+    for (uint32_t i = 0; i < n; i++) s += x[i];
+    double mu = s / n;
+    for (uint32_t i = 0; i < n; i++) {
+        double d = x[i] - mu;
+        ss += d * d;
+    }
+    float m = (float)mu, scale = 1.0f / sqrtf((float)(ss / n) + eps);
+    for (uint32_t i = 0; i < n; i++) out[i] = (x[i] - m) * scale * w[i] + b[i];
+}
+
+typedef struct {
+    float *out; const float *in, *w, *b; uint32_t n; float eps;
+} ln_job;
+
+static void ln_rows(void *ud, uint32_t r0, uint32_t r1) {
+    ln_job *j = ud;
+    for (uint32_t r = r0; r < r1; r++)
+        pn_layernorm_row(j->out + (size_t)r * j->n, j->in + (size_t)r * j->n,
+                         j->w, j->b, j->n, j->eps);
+}
+
+void pn_layernorm(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
+                  const pn_tensor *b, uint32_t rows, uint32_t n, float eps) {
+    pn_act_drop(c);
+    ln_job j = { out, x, (const float *)w->data, (const float *)b->data, n, eps };
+    pn_parallel_for(rows, rows * n * 2, ln_rows, &j);
+}
+
+typedef struct { float *x; const float *b; uint32_t n; } bias_job;
+
+static void bias_rows(void *ud, uint32_t t0, uint32_t t1) {
+    bias_job *j = ud;
+    for (uint32_t t = t0; t < t1; t++) {
+        float *x = j->x + (size_t)t * j->n;
+        for (uint32_t i = 0; i < j->n; i++) x[i] += j->b[i];
+    }
+}
+
+void pn_add_bias(pn_ctx *c, float *x, const pn_tensor *b, uint32_t T) {
+    pn_act_drop(c);
+    bias_job j = { x, (const float *)b->data, b->rows * b->cols };
+    pn_parallel_for(T, T * j.n, bias_rows, &j);
+}
+
+/* A plain GELU is the GeGLU kernel against a gate of ones: x * 1.0f is
+ * exact, so this is the backend's own GELU - its vector tanh or erf, at
+ * that kernel's speed - and nothing else, without a seventh kernel for
+ * every backend to carry. The ones live on the stack, one run at a time;
+ * writing them is one store beside the twenty-odd operations of the GELU. */
+#define PN_GELU_RUN 256
+
+typedef struct { float *a; int tanh_form; } gelu_job;
+
+static void gelu_runs(void *ud, uint32_t i0, uint32_t i1) {
+    gelu_job *j = ud;
+    float ones[PN_GELU_RUN];
+    for (int k = 0; k < PN_GELU_RUN; k++) ones[k] = 1.0f;
+    for (uint32_t i = i0; i < i1; i += PN_GELU_RUN) {
+        uint32_t n = i1 - i < PN_GELU_RUN ? i1 - i : PN_GELU_RUN;
+        if (j->tanh_form) pn_k_geglu_tanh(j->a + i, ones, n);
+        else              pn_k_geglu(j->a + i, ones, n);
+    }
+}
+
+/* the work figures are pn_geglu_tanh's and pn_geglu's (core/forward.c) */
+void pn_gelu_tanh(pn_ctx *c, float *a, size_t n) {
+    pn_act_drop(c); gelu_job j = { a, 1 };
+    pn_parallel_for((uint32_t)n, (uint32_t)n * 6, gelu_runs, &j);
+}
+void pn_gelu(pn_ctx *c, float *a, size_t n) {
+    pn_act_drop(c); gelu_job j = { a, 0 };
+    pn_parallel_for((uint32_t)n, (uint32_t)n * 20, gelu_runs, &j);
+}
+
+/* ---------------------------------------------------------- the stack -- */
+
+static pn_tensor vbind(pn_model *m, uint32_t l, const char *leaf) {
+    char nm[64];
+    snprintf(nm, sizeof nm, "v.l%u.%s", l, leaf);
+    return pn_bind(m, nm);
+}
+
+void pn_vision_bind_blocks(pn_model *m, pn_vision *v) {
+    pn_model *e = &v->enc;
+    uint32_t L = pn_param_u32(m, "v.n_layers");
+    if (L > PN_MAX_LAYERS) pn_die("%s: a %u-block vision tower, this build holds %u",
+                                  m->hdr.name, L, PN_MAX_LAYERS);
+    v->hidden       = pn_param_u32(m, "v.hidden");
+    v->n_heads      = pn_param_u32(m, "v.n_heads");
+    v->intermediate = pn_param_u32(m, "v.intermediate");
+    v->act          = pn_param_u32(m, "v.act");
+    v->eps          = pn_param_f32(m, "v.eps");
+    v->file_budget  = pn_param_u32(m, "v.max_tokens");
+    v->min_tokens   = pn_param_u32(m, "v.min_tokens");
+    if (!v->n_heads || v->hidden % v->n_heads)
+        pn_die("%s: vision hidden %u over %u heads", m->hdr.name, v->hidden, v->n_heads);
+    v->head_dim = v->hidden / v->n_heads;
+
+    /* The tower as a model a context can be built over: its own layer
+     * count, widths and per-layer attention shapes; the file's mapping. */
+    e->hdr = m->hdr;
+    e->map = m->map;
+    e->map_size = m->map_size;
+    e->params = m->params;
+    e->descs = m->descs;
+    e->n_layers = L;
+    e->hidden = v->hidden;
+    e->vocab = 1;                     /* no head: one float of logits */
+    e->max_seq_len = 1u << 30;        /* pn_vision_ctx sizes each context */
+    e->norm_groups = 1;
+    e->bidir = 1;
+    e->embed_scale = 1.0f;
+    e->max_act = pn_max_u32(v->intermediate, v->hidden);
+    e->widest  = pn_max_u32(v->intermediate, v->hidden);
+    /* the rotary table is the arch's, written per image (pn_vit_forward), so
+     * the spec only has to say how wide a row of it is and nothing is built */
+    e->rope[0].dim = v->head_dim;
+    e->n_rope = 0;
+
+    v->layers = pn_alloc((size_t)L * sizeof(pn_vit_layer));
+    for (uint32_t l = 0; l < L; l++) {
+        pn_vit_layer *y = &v->layers[l];
+        y->ln1 = vbind(m, l, "ln1");   y->ln1_b = vbind(m, l, "ln1_b");
+        y->q   = vbind(m, l, "q");     y->q_b   = vbind(m, l, "q_b");
+        y->k   = vbind(m, l, "k");     y->k_b   = vbind(m, l, "k_b");
+        y->v   = vbind(m, l, "v");     y->v_b   = vbind(m, l, "v_b");
+        y->o   = vbind(m, l, "o");     y->o_b   = vbind(m, l, "o_b");
+        y->ln2 = vbind(m, l, "ln2");   y->ln2_b = vbind(m, l, "ln2_b");
+        y->fc1 = vbind(m, l, "fc1");   y->fc1_b = vbind(m, l, "fc1_b");
+        y->fc2 = vbind(m, l, "fc2");   y->fc2_b = vbind(m, l, "fc2_b");
+        if (y->q.rows != v->hidden || y->q.cols != v->hidden
+            || y->fc1.rows != v->intermediate || y->fc2.cols != v->intermediate)
+            pn_die("%s: vision block %u is not %u wide with an MLP of %u",
+                   m->hdr.name, l, v->hidden, v->intermediate);
+        pn_layer_geom *g = &e->geom[l];
+        g->kind = PN_LAYER_ATTN;
+        g->n_heads = g->n_kv_heads = v->n_heads;
+        g->head_dim = v->head_dim;
+        g->window = 0;
+        g->rope = 0;
+        g->kv_from = l;
+    }
+    e->main_type = v->layers[0].fc1.type;
+}
+
+pn_ctx *pn_vision_ctx(pn_vision *v, uint32_t n) {
+    v->enc.max_seq_len = n;
+    return pn_ctx_new(&v->enc, n);
+}
+
+void pn_vit_forward(pn_vision *v, pn_ctx *c, float *X, uint32_t n, const float *rope) {
+    const uint32_t H = v->hidden, C = c->chunk, nh = v->n_heads, hd = v->head_dim;
+    float *Q = pn_alloc((size_t)n * H * sizeof(float));
+    float *k = c->s[1], *val = c->s[2], *att = c->s[3], *mlp = c->s[4];
+    c->bidir_n = n;
+    /* pn_rope reads row p0 + t of the table, so a table whose row t is
+     * patch t's angles makes the ordinary rotation the arch's 2D one */
+    c->rope_cs[0] = (float *)rope;
+    for (uint32_t l = 0; l < v->enc.n_layers; l++) {
+        const pn_vit_layer *L = &v->layers[l];
+        /* 1. q, k and v for every patch; k and v into the cache */
+        for (uint32_t p0 = 0; p0 < n; p0 += C) {
+            uint32_t T = n - p0 < C ? n - p0 : C;
+            float *x = X + (size_t)p0 * H, *q = Q + (size_t)p0 * H;
+            pn_layernorm(c, c->xn, x, &L->ln1, &L->ln1_b, T, H, v->eps);
+            /* the three matmuls first: they share one quantised activation,
+             * which the first bias add would drop */
+            pn_matmul(c, q, c->xn, &L->q, T);
+            pn_matmul(c, k, c->xn, &L->k, T);
+            pn_matmul(c, val, c->xn, &L->v, T);
+            pn_add_bias(c, q, &L->q_b, T);
+            pn_add_bias(c, k, &L->k_b, T);
+            pn_add_bias(c, val, &L->v_b, T);
+            if (rope) {
+                pn_rope(c, q, T, p0, 0, nh, hd, H);
+                pn_rope(c, k, T, p0, 0, nh, hd, H);
+            }
+            pn_attn_from(c, l, NULL, k, val, T, p0, T, NULL);
+        }
+        /* 2. every patch attends over all of them, then the rest */
+        for (uint32_t p0 = 0; p0 < n; p0 += C) {
+            uint32_t T = n - p0 < C ? n - p0 : C;
+            float *x = X + (size_t)p0 * H;
+            pn_attn_from(c, l, Q + (size_t)p0 * H, NULL, NULL, T, p0, 0, att);
+            pn_matmul(c, c->xn, att, &L->o, T);
+            pn_add_bias(c, c->xn, &L->o_b, T);
+            pn_add(c, x, c->xn, (size_t)T * H);
+            pn_layernorm(c, c->xn, x, &L->ln2, &L->ln2_b, T, H, v->eps);
+            pn_matmul(c, mlp, c->xn, &L->fc1, T);
+            pn_add_bias(c, mlp, &L->fc1_b, T);
+            if (v->act == PN_ACT_GELU_TANH) pn_gelu_tanh(c, mlp, (size_t)T * v->intermediate);
+            else                            pn_gelu(c, mlp, (size_t)T * v->intermediate);
+            pn_matmul(c, c->xn, mlp, &L->fc2, T);
+            pn_add_bias(c, c->xn, &L->fc2_b, T);
+            pn_add(c, x, c->xn, (size_t)T * H);
+        }
+        if (pn_vision_tap) {
+            char nm[16];
+            snprintf(nm, sizeof nm, "block%u", l);
+            tap(nm, X, n, H);
+        }
+    }
+    c->bidir_n = 0;
+    c->rope_cs[0] = NULL;
+    free(Q);
+}
+
+/* -------------------------------------------------------- entry points -- */
+
+void pn_vision_load(pn_model *m) {
+    m->vision = NULL;
+    if (!m->arch->vision || !pn_has_param(m, "v.n_layers")) return;
+    pn_vision *v = pn_alloc(sizeof *v);
+    v->arch = m->arch->vision;
+    pn_vision_bind_blocks(m, v);
+    v->arch->bind(m, v);
+    m->vision = v;
+}
+
+void pn_vision_free(pn_model *m) {
+    pn_vision *v = m->vision;
+    if (!v) return;
+    free(v->layers);
+    free(v->own);
+    free(v);
+    m->vision = NULL;
+}
+
+/* With the text half (core/image.c) this also asks pn_model_image_tokens:
+ * an encoder is no use to a file with no pad tokens to put its rows at. */
+int pn_model_has_vision(const pn_model *m) {
+    return m && m->vision && pn_model_image_tokens(m);
+}
+
+uint32_t pn_vision_budget(const pn_model *m) {
+    const pn_vision *v = m->vision;
+    if (!v) return 0;
+    return v->budget ? v->budget : v->file_budget;
+}
+
+void pn_vision_set_budget(pn_model *m, uint32_t max_tokens) {
+    if (m->vision) m->vision->budget = max_tokens;
+}
+
+int pn_vision_geometry(const pn_model *m, uint32_t *min_pixels,
+                       uint32_t *max_pixels, uint32_t *multiple) {
+    const pn_vision *v = m->vision;
+    if (!v) return 0;
+    uint64_t cell = (uint64_t)v->multiple * v->multiple;
+    uint64_t lo = v->min_tokens * cell, hi = pn_vision_budget(m) * cell;
+    *min_pixels = (uint32_t)(lo > 0xFFFFFFFFu ? 0xFFFFFFFFu : lo);
+    *max_pixels = (uint32_t)(hi > 0xFFFFFFFFu ? 0xFFFFFFFFu : hi);
+    *multiple = v->multiple;
+    return 1;
+}
+
+int pn_vision_grid(const pn_model *m, uint32_t w, uint32_t h, uint32_t *gh, uint32_t *gw) {
+    if (!m->vision) {
+        fprintf(stderr, "pinfer: %s has no image encoder\n", m->hdr.name);
+        return -1;
+    }
+    uint32_t rw, rh;
+    return m->vision->arch->grid(m, w, h, &rw, &rh, gh, gw);
+}
+
+int pn_vision_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
+    memset(out, 0, sizeof *out);
+    if (!m->vision) {
+        fprintf(stderr, "pinfer: %s has no image encoder\n", m->hdr.name);
+        return -1;
+    }
+    if (!img || !img->rgb || !img->w || !img->h) {
+        fprintf(stderr, "pinfer: an empty image\n");
+        return -1;
+    }
+    /* Held back at load (m->tower), so a text-only run never reads it:
+     * this image is the first to need it. */
+    if (!m->vision->awake) {
+        pn_model_wake_tower(m);
+        m->vision->awake = 1;
+    }
+    return m->vision->arch->encode(m, img, out);
+}
+
+void pn_image_embeds_free(pn_image_embeds *e) {
+    if (!e) return;
+    free(e->rows);
+    memset(e, 0, sizeof *e);
+}

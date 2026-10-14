@@ -185,7 +185,8 @@ ARCH_DEFS := $(foreach a,$(ARCH),-DPN_ARCH_$(shell echo $(a) | tr a-z A-Z))
 INC := -Icore -Ibackend
 
 CORE_SRC := $(filter-out core/os_%.c,$(wildcard core/*.c)) core/os_$(OS).c
-ARCH_SRC := $(foreach a,$(ARCH),arch/$(a).c)
+# an arch may add files of its own beside it: arch/qwen35_vision.c
+ARCH_SRC := $(foreach a,$(ARCH),arch/$(a).c $(wildcard arch/$(a)_*.c))
 BACK_SRC := $(wildcard backend/$(BACKEND)/*.c)
 SRC := $(CORE_SRC) $(ARCH_SRC) $(BACK_SRC)
 OBJ := $(SRC:%.c=$(B)%.o)
@@ -209,6 +210,11 @@ DEFS := $(PLATFLAGS) $(ARCH_DEFS) -DPN_BACKEND=\"$(BACKEND)\" \
 $(B)%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -MMD -MP -c $< -o $@
+
+# The image resize's weights are doubles that numpy has to reproduce bit for
+# bit, and a fused multiply-add rounds once where numpy rounds twice
+# (core/resize.c). Last on the line, so it wins over -ffp-contract=fast.
+$(B)core/resize.o: CFLAGS += -ffp-contract=off
 
 # Windows from Linux or WSL with llvm-mingw (github.com/mstorsjo/llvm-mingw):
 # one clang for both targets, GNU inline asm and all. WSL runs the result.
@@ -348,10 +354,16 @@ tests/chunkbench: tests/chunkbench.c $(ENGINE_OBJ)
 tests/draftbench: tests/draftbench.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/draftbench.c $(ENGINE_OBJ) $(LDFLAGS)
 
+# One image through a file's vision tower: the grid, the time per stage, and
+# every intermediate for tests/visionenc.py.
+$(B)tests/visenc$(EXE): tests/visenc.c $(ENGINE_OBJ)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/visenc.c $(ENGINE_OBJ) $(LDFLAGS)
+
 $(B)tests/jsoncheck$(EXE): tests/jsoncheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/jsoncheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
-check: check-c check-snap check-json check-tools check-det check-adapters check-kind check-python check-win
+check: check-c check-snap check-json check-tools check-det check-adapters check-kind check-python check-vision check-vision-enc check-win
 
 # The half that needs nothing but a compiler, and so runs anywhere: the fp16
 # converter, every kernel against ref, and the chat's Markdown renderer. None
@@ -490,6 +502,26 @@ check-kind: pinfer
 	if ! command -v python3 >/dev/null 2>&1; then echo "check-kind: no python3 - skipping"; exit 0; fi; \
 	for m in $$have; do echo "== smoke $$m"; python3 tests/smoke.py "$$m"; done
 
+# The image encoder against the numpy reference, stage by stage, on three
+# images the check makes itself (tests/visionenc.py says which and why),
+# and the reference against transformers when the checkpoint is here. A file
+# with no vision tower is skipped with a line, which is every text-only file.
+# <model file>:<checkpoint directory name>
+VISION_ENC_MODELS := qwen3.5-0.8b.pnf:Qwen3.5-0.8B
+
+check-vision-enc: $(B)tests/visenc$(EXE)
+	@set -e; py="$(PYTHON)"; ran=0; \
+	if [ -z "$$py" ] || ! "$$py" -c 'import numpy' >/dev/null 2>&1; then \
+	  echo "check-vision-enc: no python3 with numpy - skipping"; exit 0; fi; \
+	for c in $(VISION_ENC_MODELS); do \
+	  m="$(MODELS)/$${c%%:*}"; name="$${c#*:}"; \
+	  [ -f "$$m" ] || continue; ran=1; \
+	  hf=""; for d in $(HFDIRS); do [ -d "$$d/$$name" ] && hf="$$d/$$name" && break; done; \
+	  if [ -n "$$hf" ] && ! "$$py" -c 'import torch, transformers' >/dev/null 2>&1; then hf=""; fi; \
+	  "$$py" tests/visionenc.py "$$m" $$hf --visenc ./$(B)tests/visenc$(EXE); \
+	done; \
+	[ $$ran = 1 ] || echo "check: no vision model in $(MODELS) - skipping check-vision-enc"
+
 # Snapshot / restore, on one model per architecture family, because the state
 # a snapshot has to hold is exactly what differs between them. Skipped with a
 # line when the files are not here: models/ is not in the repository.
@@ -565,6 +597,35 @@ check-det: pinfer
 	if command -v python3 >/dev/null 2>&1; then python3 tests/detcheck.py ./pinfer $$have; \
 	else echo "check-det: no python3 - skipping tests/detcheck.py"; fi
 
+# Image input, the text half: what transformers does with an image and a
+# prompt (tests/visionref.py, which needs torch and writes VISION_DIR once)
+# against pinfer on the vision tower's own rows for those pixels, read
+# through PN_IMAGE_EMBEDS so no encoder is in the way. tests/visioncheck.py
+# holds a float32 file to transformers' logits and greedy answer and a
+# quantized one to its quantization's envelope; tests/snapcheck restores a
+# snapshot from before one image and runs another; tests/visionserve.py drives
+# `pinfer serve`: the prefix cache with two same-size pictures (keyed on
+# tokens alone it answers the second from the first's cache), a follow-up
+# that keeps the image, and every 400 an image can get, VISION_TEXT_ONLY's
+# included. Standard library only; about 45 s on the desktop. Skipped with a
+# line when VISION_DIR is not here.
+VISION_DIR ?= $(HOME)/pinfer-models/tmp/vision/text
+VISION_TEXT_ONLY := smollm2-135m.pnf
+
+check-vision: pinfer $(B)tests/snapcheck$(EXE)
+	@set -e; d="$(VISION_DIR)"; \
+	if [ ! -f "$$d/cases.json" ]; then \
+	  echo "check: no $$d/cases.json (tests/visionref.py writes it) - skipping check-vision"; exit 0; fi; \
+	if ! command -v python3 >/dev/null 2>&1; then echo "check-vision: no python3 - skipping"; exit 0; fi; \
+	have=""; for f in qwen3.5-0.8b-f32.pnf qwen3.5-0.8b.pnf; do \
+	  [ -f "$$d/$$f" ] && have="$$have $$d/$$f"; done; \
+	if [ -z "$$have" ]; then echo "check: no image-capable file in $$d - skipping check-vision"; exit 0; fi; \
+	python3 tests/visioncheck.py ./pinfer "$$d" $$have; \
+	t=""; [ -f "$(MODELS)/$(VISION_TEXT_ONLY)" ] && t="$(MODELS)/$(VISION_TEXT_ONLY)"; \
+	last=`echo $$have | awk '{print $$NF}'`; \
+	./$(B)tests/snapcheck$(EXE) "$$last"; \
+	python3 tests/visionserve.py ./pinfer "$$d" "$$last" $$t
+
 # The adapters the examples ship, each loaded by the engine onto the base it
 # names. A .pna records its base's payload digest and core/adapters.c refuses
 # any other file, so re-converting or repacking a base silently strands every
@@ -621,8 +682,8 @@ clean:
 	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/chunkbench tests/draftbench \
 	      tests/jsoncheck tests/toolcheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
 	      tests/isabench tests/resident tests/q4kbench tests/rowhole tests/pmu \
-	      tests/mdcheck tests/mdcheck-san
+	      tests/mdcheck tests/mdcheck-san tests/visenc
 	rm -rf build
 
 -include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d $(B)tests/kref.d)
-.PHONY: clean check check-c check-md-sanitize check-inline check-snap check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-native remote
+.PHONY: clean check check-vision check-vision-enc check-c check-md-sanitize check-inline check-snap check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-native remote

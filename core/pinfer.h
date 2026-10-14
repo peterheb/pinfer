@@ -58,6 +58,9 @@ typedef struct pn_tensor {
                                 * pointer back into a descriptor index to find
                                 * a LoRA target, so a tensor that is not from
                                 * the file leaves it NULL */
+    uint32_t    act_f32;       /* the file keeps this matmul's input in fp32
+                                * (param "<name>.act_f32"): pn_matmul takes the
+                                * dequantising path, never the int8 one */
 } pn_tensor;
 
 /* ---------------------------------------------------------------- model -- */
@@ -108,6 +111,13 @@ typedef struct {
                              * ends up carrying its square */
     uint32_t orig_ctx;      /* llama3, yarn: the pretraining window */
     uint32_t truncate;      /* yarn: round the correction range outwards */
+    /* Multimodal rope (Qwen3.5's interleaved mrope): a token's position is
+     * three numbers, (t, h, w), and frequency i of the band turns with one
+     * of them. axis[i] says which: 0 t, 1 h, 2 w. All zero - every
+     * frequency on t - is a plain rope, and is what every file without the
+     * rope_mrope_* params reads as. For text the three are equal, so which
+     * one a frequency reads changes nothing. See pn_add_rope. */
+    uint8_t  axis[PN_MAX_HEAD_DIM / 2];
 } pn_rope_spec;
 
 struct pn_arch;
@@ -159,6 +169,14 @@ typedef struct pn_model {
      * pn_bind_cold; NULL when the file has none. */
     const void *cold;
     size_t      cold_size;
+    /* The image encoder's tensors (v.*), which the converter writes as one
+     * run after the text model's. They are held back the same way until the
+     * first image (pn_vision_encode), so a text-only chat never has them in
+     * memory: 107 MB of RSS on Qwen3.5-0.8B's q8_0 tower (pi5c, 2026-10-14,
+     * README's Images). NULL when the file has none, and when another tensor
+     * sits inside the run, which is then read with the rest. */
+    const void *tower;
+    size_t      tower_size;
     void     *layers;         /* the arch's own per-layer tensor slots */
     /* An encoder: every layer attends both ways, so a token sees the ones
      * after it as well as before (EmbeddingGemma 2). A windowed layer then
@@ -176,6 +194,16 @@ typedef struct pn_model {
     int32_t  eos[PN_MAX_EOS];
     uint32_t n_eos;
     uint32_t pretok_id, chat_id;
+    /* The text half of image input, from the image.* params: the token an
+     * image's rows stand in for, a run of them per image, and the ordinary
+     * tokens either side of the run. -1 when the file has no such params,
+     * and then it takes no images (pn_model_image_tokens). */
+    int32_t  img_pad, img_start, img_end;
+
+    /* The image encoder, when the file carries one (its v.* params and
+     * tensors) and its arch knows how to run it; NULL otherwise, and then
+     * nothing in the text path changes. core/vision.h. */
+    struct pn_vision *vision;
 } pn_model;
 
 /* The metadata table. `pn_model_meta` returns the value for a key or NULL;
@@ -188,6 +216,8 @@ int pn_model_meta_at(const pn_model *m, uint32_t i, const char **key, const char
  * the file's arch is not compiled in. */
 void   pn_model_load(pn_model *m, const char *path);
 double pn_model_prefault(pn_model *m);           /* returns MB/s */
+/* Read the held-back tower ahead (m->tower): the first image's call. */
+void   pn_model_wake_tower(const pn_model *m);
 void   pn_model_free(pn_model *m);
 size_t pn_kv_bytes_per_token(const pn_model *m);
 
@@ -250,6 +280,16 @@ struct pn_steer;
 struct pn_lora;
 struct pn_head;
 
+/* An image in the context: slots [at, at + n) read their input rows from
+ * `rows` ([n][hidden], the context's own copy) instead of the token table,
+ * and sit on a gh x gw grid, row-major. `digest` names the pixels, for a
+ * caller that has to tell two images apart by more than their pad tokens. */
+typedef struct {
+    uint32_t at, n, gh, gw;
+    uint64_t digest;
+    float   *rows;
+} pn_ctx_image;
+
 typedef struct pn_ctx {
     pn_model *m;
     uint32_t  max_ctx;
@@ -299,6 +339,19 @@ typedef struct pn_ctx {
      * residual stream (Gemma 4's per-layer embeddings). Valid inside a layer
      * call. */
     const int32_t *tok;
+    /* The images the context holds, in slot order (core/forward.c,
+     * "images"). A rewind, a snapshot restore and a reset forget those at or
+     * past the position they land on. */
+    pn_ctx_image *img;
+    uint32_t n_img, cap_img;
+    /* The (t, h, w) position of each column of the chunk in flight, set when
+     * some column's is not its slot: an image's own tokens, or text after
+     * one. mpos_p0 is the chunk's first slot. mpos_on is 0 for every chunk
+     * of a context that never held an image, and pn_rope then reads table
+     * row p0 + t, as it did before images existed. */
+    uint32_t (*mpos)[3];
+    uint32_t mpos_p0;
+    int      mpos_on;
 
     /* The caller draws a token from the logits it is handed and reads nothing
      * else of them, so the head may answer in two stages (core/head.c): exact
@@ -342,6 +395,11 @@ static inline void pn_act_drop(pn_ctx *c) { c->xq_src = NULL; }
 uint32_t pn_chunk_for(const pn_model *m);
 pn_ctx  *pn_ctx_new(pn_model *m, uint32_t max_ctx);
 void     pn_ctx_free(pn_ctx *c);
+/* The same, leaving the thread pool running: for a context that lives and
+ * dies beside the one that owns the pool, as an image encoder's does beside
+ * the text model's (core/vision.c). pn_ctx_free stops the pool, and every
+ * op after that would run on one core. */
+void     pn_ctx_release(pn_ctx *c);
 void     pn_ctx_reset(pn_ctx *c);
 /* Rewind to an earlier position without a snapshot, the cheapest form of
  * reuse there is. Sound when every layer is attention, where `pos` is the
@@ -409,7 +467,83 @@ void   pn_forward_rows(pn_ctx *c, const int32_t *tokens, uint32_t n,
 void   pn_forward_logprobs(pn_ctx *c, const int32_t *tokens, const int32_t *target,
                            uint32_t n, float *out);
 
+/* --------------------------------------------------------------- images -- */
+
+/* Pixels, and what the vision encoder makes of them. The encoder is its own
+ * half (pn_vision_encode); everything from "here are n rows" onwards - the
+ * placeholder run, the positions, the injection - is the text half, in
+ * core/image.c and core/forward.c. */
+typedef struct { uint32_t w, h; const uint8_t *rgb; } pn_image;   /* [h][w][3] */
+typedef struct {
+    uint32_t n, gh, gw;   /* image tokens = gh*gw; the MERGED grid, row-major */
+    float   *rows;        /* [n][m->hidden]: what the text model reads at the pad tokens */
+    uint64_t digest;      /* of the pixels the encoder actually saw, for the prefix cache */
+} pn_image_embeds;
+int  pn_model_has_vision(const pn_model *m);
+int  pn_vision_encode(pn_model *m, const pn_image *img, pn_image_embeds *out); /* 0 ok */
+void pn_image_embeds_free(pn_image_embeds *e);
+int  pn_image_read_ppm(const char *path, uint8_t **rgb, uint32_t *w, uint32_t *h);
+/* The pixel budget the encoder resizes to, and the multiple both sides end
+ * up on, so a client can send pixels the resize leaves alone. 0 when the
+ * file has no encoder. */
+int  pn_vision_geometry(const pn_model *m, uint32_t *min_pixels,
+                        uint32_t *max_pixels, uint32_t *multiple);
+
+/* The file has the image.* params: positions and pad tokens for an image's
+ * rows. Necessary for image input, and what pn_model_has_vision adds an
+ * encoder to. */
+int  pn_model_image_tokens(const pn_model *m);
+/* Binary PPM (P6) from memory; `rgb` is malloc'd. 0 ok, else -1 and `why`. */
+int  pn_image_parse_ppm(const uint8_t *buf, size_t len, uint8_t **rgb,
+                        uint32_t *w, uint32_t *h, const char **why);
+/* An image_url as OpenAI sends one. Only `data:image/x-portable-pixmap` is
+ * taken; anything else is -1 with a sentence for the client in `why`.
+ * Nothing is ever fetched. */
+int  pn_image_from_url(const char *url, uint8_t **rgb, uint32_t *w, uint32_t *h,
+                       char *why, size_t why_n);
+/* pn_vision_encode, unless PN_IMAGE_EMBEDS names a directory of rows dumped
+ * for these exact pixels (tests/visionref.py): that is how the text half is
+ * tested against transformers with no encoder in the way. */
+int  pn_image_embed(pn_model *m, const pn_image *img, pn_image_embeds *out,
+                    char *why, size_t why_n);
+/* The prompt toks[0..n) holds one pad per image, in order; widen pad i to
+ * e[i].n pads, in place, within `cap`. at[i] gets the index of image i's
+ * first pad. Returns the new length, or -1 with `why` (a count that does not
+ * match, or no room). */
+int  pn_image_expand(const pn_model *m, int32_t *toks, int n, int cap,
+                     const pn_image_embeds *e, int n_img, uint32_t *at,
+                     const char **why);
+
+/* An image's rows go in at slots [at, at + e->n) of this context, whose
+ * tokens are pads. Copied, because a rewind or a reused prefix can forward
+ * those slots again long after the caller's copy is gone. Forgets any image
+ * recorded at or past `at`, so a prompt's images are given in order, after
+ * any rewind and before the forward. Dies on a file with no image params. */
+void pn_ctx_add_image(pn_ctx *c, uint32_t at, const pn_image_embeds *e);
+
+/* The merged grid an image of w x h pixels will be encoded at under the
+ * current budget, without encoding it, so a chat layer can size its run of
+ * pad tokens first: 0 and gh, gw set, or -1 (no encoder, or a size the
+ * encoder refuses, said on stderr). */
+int  pn_vision_grid(const pn_model *m, uint32_t w, uint32_t h, uint32_t *gh, uint32_t *gw);
+/* The most image tokens one image is given. The file says (v.max_tokens);
+ * this overrides it for the life of the model, and 0 goes back to the
+ * file's. A page of small text wants more than a photograph does, and only
+ * the user knows which they have. */
+void     pn_vision_set_budget(pn_model *m, uint32_t max_tokens);
+uint32_t pn_vision_budget(const pn_model *m);
+
 /* ----------------------------------------------------------------- arch -- */
+
+struct pn_vision;
+/* What an arch adds to run its image encoder (core/vision.h): bind the v.*
+ * tensors, say what grid an image gets, and encode one. */
+typedef struct pn_vision_arch {
+    void (*bind)(pn_model *m, struct pn_vision *v);
+    int  (*grid)(const pn_model *m, uint32_t w, uint32_t h, uint32_t *rw, uint32_t *rh,
+                 uint32_t *gh, uint32_t *gw);
+    int  (*encode)(pn_model *m, const pn_image *img, pn_image_embeds *out);
+} pn_vision_arch;
 
 typedef struct pn_arch {
     const char *name;
@@ -419,6 +553,8 @@ typedef struct pn_arch {
     /* One layer of the forward pass over T tokens at positions p0..p0+T-1:
      * reads and updates c->x in place, using the ops below. */
     void (*layer)(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0);
+    /* The image encoder its files may carry, or NULL. */
+    const pn_vision_arch *vision;
 } pn_arch;
 
 const pn_arch *pn_arch_lookup(const char *name);   /* core/archs.c */
@@ -492,6 +628,19 @@ void pn_add(pn_ctx *c, float *a, const float *b, size_t n);        /* a += b */
 void pn_swiglu(pn_ctx *c, float *a, const float *b, size_t n);     /* a = silu(a) * b */
 void pn_geglu(pn_ctx *c, float *a, const float *b, size_t n);      /* a = gelu(a) * b, erf form */
 void pn_geglu_tanh(pn_ctx *c, float *a, const float *b, size_t n); /* a = gelu(a) * b, tanh form */
+
+/* The ops a vision transformer adds (core/vision.c). A ViT's norms are
+ * LayerNorms - the mean taken out, then a scale and a bias - and its MLP is
+ * a plain GELU between two biased linears, not a gated one. */
+/* out[r] = (x[r] - mean) / sqrt(var + eps) * w + b, for `rows` rows of n */
+void pn_layernorm(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
+                  const pn_tensor *b, uint32_t rows, uint32_t n, float eps);
+void pn_layernorm_row(float *out, const float *x, const float *w, const float *b,
+                      uint32_t n, float eps);
+/* x[t][i] += b[i] for T rows of b->rows */
+void pn_add_bias(pn_ctx *c, float *x, const pn_tensor *b, uint32_t T);
+void pn_gelu_tanh(pn_ctx *c, float *a, size_t n);   /* a = gelu(a), tanh form */
+void pn_gelu(pn_ctx *c, float *a, size_t n);        /* a = gelu(a), erf form */
 /* a[i] *= s */
 void pn_scale(pn_ctx *c, float *a, float s, size_t n);
 /* attn[T][n_heads*head_dim] *= sigmoid(gate[T][n_heads]) per head */
@@ -808,6 +957,18 @@ struct pn_json_doc;
 struct pn_json_node;
 void        pn_chat_add_tool_fields(pn_chat *c, struct pn_json_doc *d, struct pn_json_node *m);
 int         pn_chat_tools(uint32_t chat_id);
+/* What an image renders as in this template's prompt - one pad between the
+ * vision markers, before pn_image_expand widens it - or NULL when the
+ * template has no images. */
+const char *pn_chat_image_marker(uint32_t chat_id);
+/* One OpenAI message's `content`, a string or a parts array, as the text
+ * this template renders: an image part becomes the marker, in place. The
+ * image parts' URLs go to urls[0..max_urls) in order and *n_urls counts
+ * them. NULL, with `why` for the client, for an image this template cannot
+ * render. The text is malloc'd. */
+char       *pn_chat_content(uint32_t chat_id, const char *role, struct pn_json_doc *d,
+                            struct pn_json_node *content, const char **urls,
+                            int max_urls, int *n_urls, const char **why);
 /* Why these tools cannot be rendered for this template, or NULL. */
 const char *pn_chat_tools_refused(uint32_t chat_id, const char *tools_json);
 void        pn_chat_set_thinking(pn_chat *c, int on);

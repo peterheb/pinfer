@@ -11691,3 +11691,47 @@ and panel code are unchanged: read as build-to-build placement until a
 second window says otherwise. kcheck 0 failures and prompt order 0,
 synthetic and on the four files above; `make check-det` passes; cold == warm
 on Llama-3.2-1B and Gemma 4 E2B (coldwarm, 48 tokens, top 5).
+
+---
+
+# 2026-10-14 — the image encoder's attention (pi5c)
+
+pi5c (Pi 5 4 GB, all-metal case, NVMe, gcc 12.2, `performance`), tree on
+`vision` f1fd879. The Qwen3.5 vision tower (hidden 768, 12 heads of 64, one
+kv head per query head, 12 blocks) attends bidirectionally over every patch
+through `attn_worker`: an item is one (column, head), G = 1, so each fp16 K
+and V element is converted to feed one FMA. Four patches make an image token
+(the 2x2 merge), so 980 tokens is 3920 patches and its attention is
+2 x 3920^2 x 768 x 12 = 283 GMAC: 46.0 s of a 48.2 s q8_0 encode on this
+board, 6.2 GMAC/s, against 153 GMAC/s for the tower's matmuls. Instrument:
+`tests/visenc` on the Met photo (2739x3455) at budgets 576 and 1024, best of
+3, with pass 2's attention calls timed in a measuring build (not committed);
+bit-identity by the encoder's output digest and every tapped stage's dump.
+
+| # | hypothesis |
+|---|---|
+| v1 | **Encoder chunks through `attn_block_worker`.** Every column of an encoder chunk sees the same run, [0, n) on a full-attention layer, so the block worker's eight columns of one head share the whole run with no triangle, and the scores take the head_dim-64 tiled path (G >= 8). Bit-identical by the block worker's own argument. Predict the encoder agent's unshipped number: 980 tokens 48.2 -> ~15 s |
+| v2 | **Head-major items for an encoder chunk.** v1 deals items head-minor (h = it % nh), so the four threads stream four different heads' K and V at once: 1 MB each at 3920 patches, 4 MB against a 2 MB L3, and every block re-reads its head from DRAM - ~190 MB per chunk per layer. Dealing them head-major (h = it / nblk) puts the four threads on one head's 1 MB at a time, which L3 holds. Predict attention a further 25-40% faster at 3920 patches, less at 952 (a head is 250 KB there) |
+| v3 | **Sixteen columns a block for an encoder chunk.** Halves the K/V traffic per MAC again and the tiled scores run 10.9 GMAC/s at G = 16 against 9.4 at 8 (T1b); the accumulate at G = 16 spills (64 accumulators at PN_ACC_DB 16), so v3b runs it as two G = 8 calls over the same scores. Predict v3b 5-10% over v2, v3 (one G = 16 accumulate) slower |
+| v1-v3 measured | Met photo, q8_0 tower, best of 3, pass-2 attention timed in a measuring build; digests identical across all five builds (43e51f88ac41c41d at 546 tokens, d0d515be0986fdca at 980). Attention s (encode s) at 2184 / 3920 patches: **before** 13.63 (15.25) / 48.9 (51.8); **v1** 3.65 (5.25) / 13.6 (16.4); **v2** 2.63 (4.23) / 8.51 (11.41); **v3** one G = 16 accumulate 3.60 (5.23) / 11.74 (14.66); **v3b** two G = 8 accumulates 2.50 (4.10) / 8.23 (11.11). Runs within 1%. 283 GMAC at 3920 patches: 5.8 -> 34.4 GMAC/s. v1, v2 kept, v3b kept (as the kernel's own G = 16 case, so core passes sixteen rows), v3 rejected. Note this board's baseline read 7% slower than the encoder's ladder (48.2 s at 980 tokens) on the same digest, and the same build gap shows at 546 tokens (13.57 -> 15.25); not chased, the comparison here is within one session |
+| v3b single-thread | `vab` (a scratch bench: one item, R rows of one head over n positions, medians of 31) at n = 3920: R = 16 scores 10.2 GMAC/s, softmax 0.13 ms, accumulate 10.6 as two eights (5.0 as one sixteen), item 8.9 GMAC/s; four cores at that rate is 35.4, so the engine's 34.4 is the kernels' and not the schedule's. An unrolled FMLA loop on this core runs 4.8 per ns (2 a cycle, by element or not), so scores and accumulate sit at 53-55% of the FMA peak |
+| v4 | **A sixteen-row accumulate from a converted run.** As T1b did for the scores: convert PN_ACC_KB of V rows to fp32 once into a stack buffer, then 8 rows x 8 lanes of output in registers with the weights loaded four positions at a time (FMLA by lane, positions in order), the two halves of the sixteen rows sharing one conversion. Same FMAs on the same operands in the same order, so bit-identical. A scratch version in `vab` read 10.6 -> 11.7 GMAC/s, identical bits. Predict attention -4% at 3920 patches |
+| v4 measured | Same harness, v3b-in-the-kernel (`PN_ACC_CONV16=0`) against v4, A B B A, both at 546 and 980 tokens: attention 2.51 / 2.52 -> 2.39 / 2.39 s at 2184 patches, 8.19 / 8.19 -> 7.87 / 7.88 s at 3920 (runs within 0.4%), -4.8% and -3.9%; encode 4.00-4.04 -> 3.91 s and 10.89-10.91 -> 10.60-10.63 s. 36.0 GMAC/s at 3920 patches. kcheck 0 failures with `check_attn_n(64, 16, 1001)` added. Kept |
+| proof | Every output hash identical before (f1fd879) and after, on pi5c (neon-dp) and on x86 (avx2), 41 each: logits at every position and greedy text for smollm2-135m (the causal block path, G = 3) and qwen3.5-0.8b on three prompts up to multi-chunk; embed for EmbeddingGemma 2 (the other bidirectional file: sliding layers keep `attn_worker`, its global layers are G = 4 and do too) and Qwen3-Embedding on three inputs; rerank on three documents; and the image encoder's every tapped stage (patches, embed, block0-11, merged) for three synthetic images and the Met photo at 256 and 1024 tokens, q8_0 and f32 towers, plus logits and greedy text through `--image` |
+| v5, not tried | The scores' 4 x 2 tile reads 12 loads per 16 FMAs and sits at 53% of the FMA peak with the softmax at 15% of an item; a 3-row x 4-position tile (24 accumulators) is the next thing to price. Left for a later climb |
+
+The tree as committed (v1 + v2 + v3b + v4) against the encoder's own
+ladder from earlier the same day (tests/visenc, the Met photo, best of 3,
+`--text-ctx 4096 --prefill`, `performance`, 0x0 before and after, 52-70 C),
+seconds:
+
+| tokens (patches) | q8_0 encode before | after | f32 encode before | after | text prefill of the image | peak RSS q8_0 / f32 |
+|---|---|---|---|---|---|---|
+| 56 (224) | 0.23 | 0.20 | 1.07 | 1.04 | 0.32 | 637 / 912 MB |
+| 238 (952) | 2.24 | 1.12 | 5.99 | 4.88 | 1.28 | 646 / 921 MB |
+| 546 (2184) | 13.57 | 3.87 | 21.95 | 12.77 | 2.98 | 655 / 930 MB |
+| 980 (3920) | 48.15 | 10.50 | 65.46 | 26.02 | 5.46 | 676 / 950 MB |
+| 2226 (8904) | 270.8 | 49.2 | 305.5 | 84.7 | 13.38 | 667 / 941 MB |
+
+The f32 tower's remaining time is its matmuls (f32 weights through the f32
+gemm), not the attention, which is the same code at either type.

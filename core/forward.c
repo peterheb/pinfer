@@ -255,8 +255,11 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
     return c;
 }
 
+static void images_forget(pn_ctx *c, uint32_t pos);   /* "images", below */
+
 void pn_ctx_reset(pn_ctx *c) {
     c->pos = c->hi = 0;
+    images_forget(c, 0);
     /* a conv layer's carry is the only state that outlives a position, so it
      * is the only thing a reset has to clear; the ring slots are overwritten
      * before they are read */
@@ -305,6 +308,7 @@ static void advance(pn_ctx *c, uint32_t n) {
 int pn_ctx_rewind(pn_ctx *c, uint32_t pos) {
     if (pos > c->pos || !pos_is_state(c, pos)) return 0;
     c->pos = pos;
+    images_forget(c, pos);
     pn_act_drop(c);   /* the int8 copy describes an activation from the future */
     return 1;
 }
@@ -312,11 +316,18 @@ int pn_ctx_rewind(pn_ctx *c, uint32_t pos) {
 void pn_ctx_free(pn_ctx *c) {
     if (!c) return;
     pn_pool_stop();
+    pn_ctx_release(c);
+}
+
+void pn_ctx_release(pn_ctx *c) {
+    if (!c) return;
     for (uint32_t l = 0; l < c->m->n_layers; l++) {
         int owned = c->m->geom[l].kv_from == l && (l == 0 || c->kv[l].k != c->kv[0].k);
         if (owned) { free(c->kv[l].k); free(c->kv[l].v); }
         free(c->kv[l].state); free(c->kv[l].lin);
     }
+    images_forget(c, 0);
+    free(c->img); free(c->mpos);
     for (uint32_t i = 0; i < c->m->n_rope; i++) free(c->rope_cs[i]);
     free(c->x); free(c->xn);
     for (int i = 0; i < 6; i++) free(c->s[i]);
@@ -424,6 +435,9 @@ void pn_snap_restore(pn_ctx *c, const pn_snap *s) {
     }
     c->pos = s->pos;
     if (s->full) c->hi = s->hi;       /* the rings are the snapshot's again */
+    /* the images below s->pos are the ones it was taken with: a context only
+     * ever records them in slot order, and forgets them from the top */
+    images_forget(c, s->pos);
     pn_act_drop(c);   /* the int8 copy describes an activation from the future */
 }
 
@@ -433,6 +447,87 @@ void pn_snap_free(pn_snap *s) {
         free(s->state[l]); free(s->lin[l]); free(s->k[l]); free(s->v[l]);
     }
     free(s);
+}
+
+/* ------------------------------------------------------------- images -- */
+
+/* An image is a run of pad tokens whose input rows come from the encoder
+ * instead of the token table, and whose positions are a grid rather than a
+ * line. The rule for the positions is transformers' get_rope_index for
+ * Qwen3.5 (Qwen3_5Model.get_rope_index), which is the spec:
+ *
+ *   - text gets (p, p, p), one on from the token before it;
+ *   - an image whose pad run starts where text position s would have gone
+ *     gets (s, s + r, s + c) at row r, column c of its merged grid: t is
+ *     the same for the whole image (one frame), h and w walk the grid;
+ *   - the text after it resumes at s + max(gh, gw), the grid's longer side,
+ *     not at s + gh*gw.
+ *
+ * So each image puts every later position gh*gw - max(gh, gw) behind its
+ * slot, and a position is never ahead of its slot: every row the rope reads
+ * is one the table already has. That is the whole of the state, and it is a
+ * function of the images recorded below a slot - which is why a rewind, a
+ * snapshot restore and a reset only have to forget the images they move
+ * back past, and why nothing about positions needs saving in a pn_snap. The
+ * delta-rule layers see none of it: they have no positions. */
+static void images_forget(pn_ctx *c, uint32_t pos) {
+    while (c->n_img && c->img[c->n_img - 1].at >= pos) free(c->img[--c->n_img].rows);
+}
+
+void pn_ctx_add_image(pn_ctx *c, uint32_t at, const pn_image_embeds *e) {
+    pn_model *m = c->m;
+    if (m->img_pad < 0) pn_die("%s takes no images: the file has no image.* params",
+                               m->hdr.name);
+    if (!e->n || e->n != e->gh * e->gw)
+        pn_die("image: %u rows for a %u x %u grid", e->n, e->gh, e->gw);
+    if (at + e->n > c->max_ctx)
+        pn_die("image: slots %u..%u past the context's %u", at, at + e->n, c->max_ctx);
+    images_forget(c, at);
+    const pn_ctx_image *prev = c->n_img ? &c->img[c->n_img - 1] : NULL;
+    if (prev && prev->at + prev->n > at)
+        pn_die("image at slot %u overlaps the one at %u", at, prev->at);
+    if (c->n_img == c->cap_img) {
+        c->cap_img = c->cap_img ? 2 * c->cap_img : 4;
+        if (!(c->img = realloc(c->img, c->cap_img * sizeof *c->img))) pn_die("out of memory");
+    }
+    size_t bytes = (size_t)e->n * m->hidden * sizeof(float);
+    pn_ctx_image *im = &c->img[c->n_img++];
+    *im = (pn_ctx_image){ at, e->n, e->gh, e->gw, e->digest, pn_alloc(bytes) };
+    memcpy(im->rows, e->rows, bytes);
+}
+
+/* The chunk at slots p0.. : every image column's input row, and every
+ * column's (t, h, w) into c->mpos. Returns whether any column's position is
+ * not its slot, which is all pn_rope needs to know to take the table row it
+ * always took. */
+static int image_columns(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t p0) {
+    pn_model *m = c->m;
+    if (!c->mpos) c->mpos = pn_alloc((size_t)c->chunk * sizeof *c->mpos);
+    int64_t delta = 0;            /* position - slot, from the images wholly before */
+    uint32_t i = 0;
+    int moved = 0;
+    for (uint32_t t = 0; t < T; t++) {
+        uint32_t slot = p0 + t, *p = c->mpos[t];
+        for (; i < c->n_img && c->img[i].at + c->img[i].n <= slot; i++) {
+            const pn_ctx_image *im = &c->img[i];
+            delta -= (int64_t)im->n - (int64_t)(im->gh > im->gw ? im->gh : im->gw);
+        }
+        if (i < c->n_img && slot >= c->img[i].at) {
+            const pn_ctx_image *im = &c->img[i];
+            uint32_t k = slot - im->at, s = (uint32_t)((int64_t)im->at + delta);
+            if (tokens[t] != m->img_pad)
+                pn_die("slot %u is image row %u but holds token %d, not the pad %d",
+                       slot, k, tokens[t], m->img_pad);
+            memcpy(c->x + (size_t)t * m->hidden, im->rows + (size_t)k * m->hidden,
+                   m->hidden * sizeof(float));
+            p[0] = s; p[1] = s + k / im->gw; p[2] = s + k % im->gw;
+        } else {
+            p[0] = p[1] = p[2] = (uint32_t)((int64_t)slot + delta);
+        }
+        moved |= p[0] != slot || p[1] != slot || p[2] != slot;
+    }
+    c->mpos_p0 = p0;
+    return moved;
 }
 
 /* ------------------------------------------------------------ rmsnorm -- */
@@ -583,7 +678,7 @@ static int act_prepare(pn_ctx *c, const float *x, const pn_tensor *w, uint32_t T
      * width that does not divide falls through to the f32 path, which
      * dequantises the row - correct, and nothing real takes it. */
     uint32_t blk = (w->type == PN_Q4_K || w->type == PN_Q6_K) ? PN_QK_K : PN_QK;
-    int use_i8 = i8_enabled() && (cols % blk) == 0
+    int use_i8 = i8_enabled() && !w->act_f32 && (cols % blk) == 0
                  && (w->type == PN_Q8_0 || w->type == PN_Q4_1
                      || w->type == PN_Q4_0
                      || w->type == PN_Q4_K || w->type == PN_Q6_K);
@@ -737,12 +832,35 @@ typedef struct {
     float *v;
     const float *tab;
     uint32_t p0, dim, n_heads, head_dim, stride;
+    const uint32_t (*mpos)[3];      /* the chunk's positions, or NULL */
+    const uint8_t *axis;
 } rope_job;
+
+/* A column whose three positions differ - an image token - has no row of its
+ * own in the table, but every lane of the row it needs is in the table: lane
+ * i of position (t, h, w) is lane i of whichever of rows t, h and w its
+ * frequency turns with (pn_rope_spec.axis). So the row is put together lane
+ * by lane from three rows that already exist, and the rotation is the one a
+ * text token gets. A text column's three are equal and it reads its row
+ * straight out of the table, so the same bits as before images existed. */
+static const float *rope_row(const rope_job *j, uint32_t t, float *buf) {
+    if (!j->mpos) return j->tab + (size_t)(j->p0 + t) * j->dim;
+    const uint32_t *p = j->mpos[t];
+    if (p[0] == p[1] && p[1] == p[2]) return j->tab + (size_t)p[0] * j->dim;
+    uint32_t half = j->dim / 2;
+    for (uint32_t i = 0; i < half; i++) {
+        const float *src = j->tab + (size_t)p[j->axis[i]] * j->dim;
+        buf[i] = src[i];
+        buf[i + half] = src[i + half];
+    }
+    return buf;
+}
 
 static void rope_rows(void *ud, uint32_t t0, uint32_t t1) {
     rope_job *j = ud;
+    float buf[PN_MAX_HEAD_DIM];
     for (uint32_t t = t0; t < t1; t++) {
-        const float *cs = j->tab + (size_t)(j->p0 + t) * j->dim;
+        const float *cs = rope_row(j, t, buf);
         float *row = j->v + (size_t)t * j->stride;
         for (uint32_t h = 0; h < j->n_heads; h++)
             rope_head(row + (size_t)h * j->head_dim, cs, j->dim);
@@ -753,7 +871,14 @@ void pn_rope(pn_ctx *c, float *v, uint32_t T, uint32_t p0, uint32_t spec,
              uint32_t n_heads, uint32_t head_dim, uint32_t stride) {
     pn_act_drop(c);
     rope_job j = { v, c->rope_cs[spec], p0, c->m->rope[spec].dim,
-                   n_heads, head_dim, stride };
+                   n_heads, head_dim, stride, NULL, c->m->rope[spec].axis };
+    /* the chunk's own positions, from column p0 - its first slot - on: the
+     * query rows of a prompt's last layer start partway in (pn_first_out) */
+    if (c->mpos_on) {
+        if (p0 < c->mpos_p0 || p0 + T > c->mpos_p0 + c->chunk)
+            pn_die("rope: slots %u..%u are not the chunk's", p0, p0 + T);
+        j.mpos = (const uint32_t (*)[3])c->mpos + (p0 - c->mpos_p0);
+    }
     pn_parallel_for(T, T * n_heads * head_dim, rope_rows, &j);
 }
 
@@ -1000,6 +1125,25 @@ static void attn_decode_worker(void *ud, int idx, int nth) {
 #define PN_ATTN_CB 8
 #endif
 
+/* An encoder chunk (c->bidir_n) takes this path too, and more simply: on a
+ * full-attention layer every column sees the whole input, [0, bidir_n), so
+ * a block's rows share one run and there is no triangle. Two things differ
+ * from a prompt chunk, both measured on Qwen3.5's vision tower (12 heads of
+ * 64, one kv head each) at 3920 patches (980 image tokens) on a Pi 5, where
+ * the item above took 48.9 s over the image's 283 GMAC of attention and
+ * eight-column blocks dealt as a prompt's are 13.6 (backend/neon-dp/CLIMB.md,
+ * v1-v4):
+ *
+ *   - the items are dealt head-major, so the four threads share one head's
+ *     K and V at a time, 1 MB at that length, where dealing them by column
+ *     block streams four heads' 4 MB through a 2 MB L3: 13.6 -> 8.5 s;
+ *   - a block is sixteen columns, which halves the K/V read per MAC again
+ *     and takes the tiled scores at G = 16: 8.5 -> 8.2 s, and 7.9 with the
+ *     backend's sixteen-row accumulate.
+ *
+ * Bit-exact against the item above by the same argument as the block's. */
+#define PN_ATTN_CB_ENC 16
+
 static void attn_block_worker(void *ud, int idx, int nth) {
     attn_job *a = ud;
     pn_ctx *c = a->c;
@@ -1007,33 +1151,36 @@ static void attn_block_worker(void *ud, int idx, int nth) {
     uint32_t hd = g->head_dim, nh = g->n_heads, grp = nh / g->n_kv_heads;
     pn_kv *kv = &c->kv[a->l];
     float scale = 1.0f / sqrtf((float)hd);
-    uint32_t nblk = (a->T + PN_ATTN_CB - 1) / PN_ATTN_CB, total = nblk * nh;
+    uint32_t enc = c->bidir_n, CB = enc ? PN_ATTN_CB_ENC : PN_ATTN_CB;
+    uint32_t nblk = (a->T + CB - 1) / CB, total = nblk * nh;
     float *scores = c->scores + (size_t)idx * c->scores_stride;
     uint32_t srow = c->max_ctx + 64;
 
     for (uint32_t it = (uint32_t)idx; it < total; it += (uint32_t)nth) {
-        uint32_t h = it % nh, t0 = (it / nh) * PN_ATTN_CB;
-        uint32_t R = a->T - t0 < PN_ATTN_CB ? a->T - t0 : PN_ATTN_CB;
-        uint32_t n = a->p0 + t0 + 1;               /* what every row sees */
+        uint32_t h  = enc ? it / nblk : it % nh;
+        uint32_t t0 = (enc ? it % nblk : it / nh) * CB;
+        uint32_t R = a->T - t0 < CB ? a->T - t0 : CB;
+        /* what every row sees, and how many rows see more */
+        uint32_t n = enc ? enc : a->p0 + t0 + 1, tri = enc ? 1 : R;
         const float *q = a->q + (size_t)t0 * a->q_stride + (size_t)h * hd;
         float *o = a->out + (size_t)t0 * nh * hd + (size_t)h * hd;
         const uint16_t *kb = kv->k + (size_t)(h / grp) * kv->cap * hd;
         const uint16_t *vb = kv->v + (size_t)(h / grp) * kv->cap * hd;
 
-        float rowmax[PN_ATTN_CB];
+        float rowmax[PN_MAX_GROUP];      /* the score slab's rows, so CB's cap */
         for (uint32_t r = 0; r < R; r++) rowmax[r] = -INFINITY;
         pn_k_attn_scores_n(scores, srow, q, a->q_stride, R, kb, hd, n, hd, scale, rowmax);
-        for (uint32_t d = 1; d < R; d++)
+        for (uint32_t d = 1; d < tri; d++)
             pn_k_attn_scores_n(scores + (size_t)d * srow + n + d - 1, srow,
                                q + (size_t)d * a->q_stride, a->q_stride, R - d,
                                kb + (size_t)(n + d - 1) * hd, hd, 1, hd, scale,
                                rowmax + d);
         for (uint32_t r = 0; r < R; r++)
-            pn_k_softmax_row(scores + (size_t)r * srow, n + r, rowmax[r]);
+            pn_k_softmax_row(scores + (size_t)r * srow, n + (tri > 1 ? r : 0), rowmax[r]);
 
         for (uint32_t r = 0; r < R; r++) memset(o + (size_t)r * nh * hd, 0, hd * sizeof(float));
         pn_k_attn_accum_n(o, nh * hd, R, scores, srow, vb, hd, n, hd);
-        for (uint32_t d = 1; d < R; d++)
+        for (uint32_t d = 1; d < tri; d++)
             pn_k_attn_accum_n(o + (size_t)d * nh * hd, nh * hd, R - d,
                               scores + (size_t)d * srow + n + d - 1, srow,
                               vb + (size_t)(n + d - 1) * hd, hd, 1, hd);
@@ -1067,7 +1214,7 @@ void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
         pn_pool_run(attn_decode_worker, &a);
         return;
     }
-    int block = a.T > 1 && !g->window && g->n_heads / g->n_kv_heads < 4 && !c->bidir_n;
+    int block = a.T > 1 && !g->window && g->n_heads / g->n_kv_heads < 4;
     pn_pool_run(block ? attn_block_worker : attn_worker, &a);
 }
 
@@ -1443,6 +1590,8 @@ static void forward_chunk(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t
     c->tok = tokens;
     pn_act_drop(c);
     embed_rows(m, c->x, tokens, T);
+    /* an image's rows over its pads', and the positions an image moves */
+    c->mpos_on = c->n_img ? image_columns(c, tokens, T, p0) : 0;
 
     for (uint32_t l = 0; l < m->n_layers; l++) {
         m->arch->layer(c, l, T, p0);
@@ -1560,6 +1709,7 @@ static float *encode(pn_ctx *c, const int32_t *tokens, uint32_t n) {
     float *X = pn_alloc((size_t)n * H * sizeof(float));
     embed_rows(m, X, tokens, n);
     c->bidir_n = n;
+    c->mpos_on = 0;               /* an encoder takes no images */
     for (uint32_t l = 0; l < m->n_layers; l++) {
         for (int sweep = n > c->chunk ? 0 : 1; sweep < 2; sweep++) {
             c->kv_only = sweep == 0;

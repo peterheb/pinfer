@@ -736,7 +736,7 @@ static void check_shortconv(void) {
     c.m = &m;
     m.n_layers = 1;
     c.kv[0].state = state;
-    pn_tensor w = { W, PN_F32, C, K, "l0.conv_w" };
+    pn_tensor w = { W, PN_F32, C, K, "l0.conv_w", 0 };
 
     float out[T * C];
     int bad0 = g_bad;
@@ -1694,6 +1694,8 @@ int main(int argc, char **argv) {
     check_attn_n(64, 2, 131);
     check_attn_n(64, 1, 64);
     check_attn_n(64, 16, 33);
+    check_attn_n(64, 16, 1001); /* an encoder block (core/forward.c): sixteen columns of
+                                 * one head, across several accumulate chunks */
     check_attn_n(128, 6, 77);
     /* head_dim 128 and 256 now have a literal case of their own for every
      * group size (CLIMB.md h4b2), so every one of those bodies is checked

@@ -212,7 +212,7 @@ both columns.
 | LFM2.5-350M, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 235 MB | 231.9 MB | 516.2 tok/s | 51.8 tok/s | 61.1 tok/s |
 | LFM2.5-1.2B-Instruct, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 727 MB | 723.4 MB | 153.3 tok/s | 17.1 tok/s | 19.2 tok/s |
 | LFM2.5-2.6B, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 1654 MB | 1642.7 MB | 63.6 tok/s | 7.5 tok/s | 8.3 tok/s |
-| Qwen3.5-0.8B, **`q6_k`** from bf16 § ↻ | 627 MB | 620.4 MB (+37.8 state) | 181.6 tok/s | 17.7 tok/s | 19.9 tok/s |
+| Qwen3.5-0.8B, **`q6_k`** from bf16 § ↻, image tower `q8_0` | 739 MB, 112 MB of it the image tower | 620.4 MB (+37.8 state) | 181.6 tok/s | 17.7 tok/s | 19.9 tok/s |
 | Qwen3.5-2B, **`q6_k`** from bf16 § ↻ | 1555 MB | 1548.8 MB (+37.8 state) | 80.8 tok/s | 7.7 tok/s | 8.7 tok/s |
 | Qwen3.5-4B, **`q4_k`** from bf16 §, `-c 2048` | 2753 MB | 2746.0 MB (+100.6 state) | 34.3 tok/s | 4.2 tok/s | 4.6 tok/s |
 | Gemma 4 E2B, `q6_k` but `w_gate` at **`q4_k`**, from bf16 ★ | 3068 MB, 1321 MB of it left on disk | 1737.2 MB | 58.8 tok/s | 7.3 tok/s | 7.9 tok/s |
@@ -666,8 +666,9 @@ the edit is older than the snapshot. Taking the snapshot on Qwen3.5-0.8B,
 whose 18 delta-rule states are 18.9 MB, costs 0.5 ms. Greedy answers are the
 same as with `--no-cache`.
 
-**Connections.** One thread and `poll()`: up to 16 clients, 1 MB per request,
-a 30 s idle timeout, a `503` with `Retry-After` for the seventeenth, and one
+**Connections.** One thread and `poll()`: up to 16 clients, 1 MB per request
+(plus room for eight pictures at the encoder's budget on a file that takes
+images; see Images), a 30 s idle timeout, a `503` with `Retry-After` for the seventeenth, and one
 zero-timeout poll per generated token, so a client that slow-walks a header
 holds a socket and a buffer and delays nobody. One generation runs at a time;
 the rest queue. A client that hangs up mid-stream aborts its own generation
@@ -1008,6 +1009,35 @@ second stage after the embedder's top five, which is where a reranker
 belongs: the embedder recalls at one pass over the corpus, the reranker reads
 each pair and decides, and in the demo it pulls the refund answer from
 0.53 against 0.44 by cosine to 0.82 against 0.25.
+
+**Images** (Qwen3.5, a file converted with its vision tower). `--image
+photo.ppm` on the command line, `/image photo.ppm` in a chat for the next
+turn, OpenAI `image_url` parts on `/v1/chat/completions`, and an attach
+button on the page at `/`. The one format is binary PPM (P6), as a
+`data:image/x-portable-pixmap;base64,` URL on the wire; the page decodes any
+picture the browser can show and sends PPM already at the size
+`/v1/models` gives (`pinfer.vision`), so nothing else is installed and the
+encoder's resize does nothing. A JPEG or PNG data URL, a URL that is not
+`data:` (the server fetches nothing), a system message with a picture, and
+any image for a text-only file are each a 400 that says what is supported.
+The text half is held to transformers on the vision tower's own output:
+float32 logits within 0.014 nats and greedy answers word for word, five
+cases (`make check-vision`, tests/visioncheck.py). An image costs nothing
+past its tokens: on a Pi 5 a 189-token prompt holding a 168-token picture
+prefills at 168 tok/s, a 159-token text prompt at 167 (2026-10-14,
+syl-demo, qwen3.5-0.8b q6_k). Nor does the tower cost a text-only run
+anything: the load leaves its tensors out of the read-ahead and the warm,
+so a chat that never sends a picture never has them in memory - 107 MB
+less RSS with Qwen3.5-0.8B's q8_0 tower - and the first image reads them
+in, within the encode's noise from page cache and +0.19 s from a Pi 5's
+NVMe (2026-10-14, pi5c). The server's prompt cache keys on each
+picture's digest as well as its tokens - two pictures of one size are the
+same pad tokens - and keeps the last eight encoded pictures, because a chat
+client resends every one with every turn. A picture becomes at most 256
+image tokens, about 512 x 512 pixels: 2.4 s on a Pi 5 for the 0.8B, encode
+and prefill. `--image-tokens N` (CLI and `serve`) moves that, because only
+the user knows whether the picture is a photo or a sign to be read: 576
+reads text in large photos better and takes 7 s ([why 256](#qwen35s-image-encoder-measured-on-what-it-is-for)).
 
 **Environment.** `PINFER_MODEL` names the file when none is given.
 `PINFER_OPTS` holds command-line words that go ahead of the real ones, so a
@@ -1655,6 +1685,91 @@ files to the same degree. Logits over 400 tokens of chat agree: KL from
 `f32` 0.0373 with the `q6_k` table, 0.0362 with `q4_k`. That is unexplained
 and recorded as measured; a `q6_k` table would also cost 730 MB more download
 for nothing a token reads.
+
+### Qwen3.5's image encoder, measured on what it is for
+
+The tower that turns a picture into the 0.8B's image tokens has a quant of
+its own, chosen the way Gemma 4 E2B's text was: on answers the f32 model
+wrote. tests/visionset.py's 220 images (photographs, text in photographs,
+a rendered OCR ladder, charts, documents, screens; tests/README.md) each
+got one answer sampled from transformers' fp32 Qwen3.5-0.8B at temperature
+1, 41,306 tokens, and every build scores those same ids teacher-forced
+after the same picture (`pinfer logits --reply`, tests/visionsample.py
+`teacher --pnf`). Paired nll, t over the images (df 219). First the anchor:
+the pinfer file with an f32 tower and f32 text reads +0.00% (+0.00002 nats,
+t 0.68) against transformers' own nll of its answers, so what follows is
+the build and not the harness. Every arm below holds the text at its
+shipped `q6_k` and changes only the tower; "lost / gained" counts the 419
+checkable questions the f32-tower build answers right and this one wrong,
+and back; time is pi5-8gb (neon-dp, 4 threads, best of 3, a 4:3 picture at
+234 tokens; 1.30 s more to prefill those tokens in every row):
+
+| tower | nll vs f32 tower | t | scene text | lost / gained | tower | Pi 5 encode |
+|---|---|---|---|---|---|---|
+| `f32` | | | | (80.9% right) | 400 MB | 4.77 s |
+| `q8_0`, every matmul on fp32 input | +0.11% | 1.36 | +0.20% | 4 / 1 | 112 MB | 4.92 s |
+| `q8_0`, blocks 0-2 on fp32 input | +0.15% | 2.16 | +0.33% | | 112 MB | |
+| `q8_0`, every `fc2` on fp32 input | +0.17% | 2.00 | +0.31% | 4 / 1 | 112 MB | 3.05 s |
+| `q8_0`, block 0 on fp32 input | +0.20% | 2.43 | +0.40% | | 112 MB | 1.44 s |
+| **`q8_0`** (ships) | **+0.32%** | 3.03 | +0.56% | 6 / 2 | **112 MB** | **1.12 s** |
+| `q6_k` | +0.51% | 3.37 | +1.06% | 5 / 4 | 88 MB | 1.26 s |
+| `q4_k` | +4.41% | 11.35 | +6.81% | 16 / 9 | 63 MB | 1.19 s |
+
+`q4_k` is out: +4.4%, and the answers churn by 25 of 419. Among the rest
+only the fp32-input arms read as the f32 tower, and of what `q8_0` costs,
+two thirds is the rounding of its inputs to int8: the same weights on fp32
+inputs are 0.21% better (t 2.21). The engine can do that per matrix - a file
+that carries `<name>.act_f32` keeps that matmul's input in fp32
+(`convert --vision-act-f32`) - but the fp32 path is the dequantising one,
+4.4 times the int8 tower's time, and none of the cheaper partial arms is
+distinguishable from plain `q8_0` (block 0 alone, t 1.08; blocks 0-2, t
+1.74; every `fc2`, t 1.32). The rounding is spread across the tower rather
+than concentrated where the activations are large: by vector error on six
+images, the late blocks' values of 200 and more cost little, and block 0
+and the `fc2`, `fc1` and `o` inputs most. So the tower ships `q8_0` on int8
+inputs, on the decision rule's exception: 3.6-3.8 s an image faster on a Pi 5
+than any arm that reads as f32, for 0.32% that the answers do not show (6
+lost and 2 gained against fp32 input's 4 and 1). For scale, the text
+model's own int8 rounding, which every file in the fleet accepts, measures
+0.26% here (`PN_NO_I8` on the text, t 3.15). `q6_k` is 24 MB smaller,
+costs more and is no faster. The ranking holds at 576 tokens on answers
+sampled there: `q8_0` +0.31% (t 3.04), fp32 input +0.11% (t 1.41).
+
+The text model is the larger cost. With the f32 tower, the shipped `q6_k`
+text reads +1.04% against `f32` text after an image (t 6.46) and +0.90%
+against `q8_0` (t 4.95), where on plain prose it was +0.31% against `q8_0`
+(t 0.93): images find more in the K-quant than prose does, but the rung
+stays well under the fleet's few percent and the text stays `q6_k`, which
+also keeps a text-only conversation bit-identical to the file before the
+tower was added.
+
+The budget is the other number, the most image tokens a picture becomes.
+Greedy answers against the questions' own ground truth, f32 tower (the
+`q8_0` tower reads within four answers of it at every rung), and the time a
+picture takes on pi5-8gb with the `q8_0` tower, encode plus prefill:
+
+| budget | all | photo | scene text | OCR ladder | chart | doc | screen | lost / gained vs 256 | Pi 5 per image |
+|---|---|---|---|---|---|---|---|---|---|
+| 64 | 63.0% | 75.0% | 30.8% | 50.0% | 86.1% | 69.8% | 55.4% | 85 / 10 | 0.49 s |
+| 144 | 74.0% | 78.3% | 43.6% | 67.5% | 88.9% | 88.7% | 78.6% | 40 / 11 | 1.31 s |
+| **256** (default) | **80.9%** | 81.7% | 56.4% | 85.0% | 93.1% | 90.6% | 85.7% | | **2.4 s** |
+| 384 | 80.7% | 81.7% | 55.1% | 85.0% | 93.1% | 90.6% | 85.7% | 12 / 11 | 4.0 s |
+| 576 | 82.6% | 81.7% | 65.4% | 85.0% | 93.1% | 90.6% | 85.7% | 9 / 16 | 7.0 s |
+| 1024 | 82.1% | 81.7% | 62.8% | 85.0% | 93.1% | 90.6% | 85.7% | 12 / 17 | 16.2 s |
+
+Under 256 everything loses, the OCR ladder first: at 144 a line of 9-11 px
+text is shrunk past reading. Over it only the scene text moves, because it
+is the only category whose pictures are bigger than 256 tokens to begin
+with (576-1024; the photographs are 176-366 and the rendered ones fit
+256 unresized). There 576 gains 13 answers and loses 6 of 78, a sign test
+that does not reach p 0.05, for 2.9 times the wait, and 1024 reads no
+better than 576. So the default is 256 and the flag is the user's:
+`--image-tokens 576` when the picture is a photograph of something to be
+read. The time per rung: encode 0.18 / 0.53 / 1.12 / 2.01 / 3.91 / 10.5 s
+and prefill 0.31 / 0.78 / 1.31 / 2.01 / 3.07 / 5.7 s at 54 / 130 / 234 /
+352 / 540 / 972 tokens (the f32 tower encodes 1.0 / 2.6 / 4.8 / 7.6 / 12.5
+/ 25.8 s). 2026-10-14, Qwen3.5-0.8B; the 2B, 4B and 9B towers have not been
+measured.
 
 ### An embedding model is quantized differently, because its output is the vector
 
@@ -2419,7 +2534,9 @@ Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
 - Gemma 4 is E2B and E4B, as text chat models, and EmbeddingGemma 2's text
   tower. The 26B-A4B has not been converted: `arch/gemma4.c` has no
   experts. Their image and audio towers are not converted.
-- No vision, no audio (Gemma 4 is text only here), no draft model (prompt
+- Images for Qwen3.5 only, as binary PPM (JPEG and PNG are decoded by the
+  page at `/`, not by the engine); one frame each, no video. No audio
+  (Gemma 4 is text only here), no draft model (prompt
   lookup is the speculation here). `json_schema` is enforced for the
   keywords JSON mode lists; under `strict` any other keyword is a 400.
 - Tool calling for ten chat families: Qwen3.5, Granite 4.0, Granite 4.2,

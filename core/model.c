@@ -8,6 +8,7 @@
  */
 #include "pinfer.h"
 #include "os.h"
+#include "vision.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -99,18 +100,60 @@ pn_tensor pn_bind(pn_model *m, const char *name) {
     t.rows = (uint32_t)d->dims[0];
     t.cols = (uint32_t)(d->n_dims > 1 ? d->dims[1] : 1);
     t.name = d->name;          /* points into the mapping, which outlives us */
+    /* Which matmuls keep an fp32 input is the converter's decision, made by
+     * measurement and written as a param beside the tensor's name; a name
+     * too long for a param key has none. */
+    char key[sizeof m->params[0].key];
+    t.act_f32 = snprintf(key, sizeof key, "%s.act_f32", name) < (int)sizeof key
+                && pn_param_u32_or(m, key, 0);
     return t;
 }
 
-/* The page-aligned span of the cold tensor, or an empty one. */
-static void cold_span(const pn_model *m, size_t *lo, size_t *hi) {
-    size_t pg = pn_page_size();
-    *lo = *hi = 0;
-    if (!m->cold) return;
-    size_t a = (size_t)((const char *)m->cold - (const char *)m->map);
-    *lo = a / pg * pg;
-    *hi = (a + m->cold_size + pg - 1) / pg * pg;
-    if (*hi > m->map_size) *hi = m->map_size;
+/* What a load holds back from the read-ahead and the prefault, as offsets
+ * into the mapping rounded out to whole pages, in file order: the cold
+ * tensor, which is read a row at a time and never streamed, and the image
+ * encoder, which is streamed only once an image comes (pn_model_wake_tower).
+ * Returns how many spans there are, none, one or both. */
+typedef struct { size_t lo, hi; } span;
+
+static span page_span(const pn_model *m, const void *p, size_t n) {
+    size_t pg = pn_page_size(), a = (size_t)((const char *)p - (const char *)m->map);
+    span s = { a / pg * pg, (a + n + pg - 1) / pg * pg };
+    if (s.hi > m->map_size) s.hi = m->map_size;
+    return s;
+}
+
+static int held_back(const pn_model *m, span s[2]) {
+    int n = 0;
+    if (m->cold)  s[n++] = page_span(m, m->cold, m->cold_size);
+    if (m->tower) s[n++] = page_span(m, m->tower, m->tower_size);
+    if (n == 2 && s[1].lo < s[0].lo) { span t = s[0]; s[0] = s[1]; s[1] = t; }
+    return n;
+}
+
+/* The v.* run, when it is one: no other tensor starts inside it. */
+static void find_tower(pn_model *m) {
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (uint32_t i = 0; i < m->hdr.n_tensors; i++) {
+        const pn_tensor_desc *d = &m->descs[i];
+        if (strncmp(d->name, "v.", 2)) continue;
+        if (d->offset < lo) lo = d->offset;
+        if (d->offset + d->nbytes > hi) hi = d->offset + d->nbytes;
+    }
+    if (hi <= lo) return;
+    for (uint32_t i = 0; i < m->hdr.n_tensors; i++) {
+        const pn_tensor_desc *d = &m->descs[i];
+        if (strncmp(d->name, "v.", 2) && d->offset + d->nbytes > lo && d->offset < hi)
+            return;
+    }
+    m->tower = (const char *)m->map + m->hdr.data_off + lo;
+    m->tower_size = (size_t)(hi - lo);
+}
+
+void pn_model_wake_tower(const pn_model *m) {
+    if (!m->tower) return;
+    span s = page_span(m, m->tower, m->tower_size);
+    pn_map_willneed((char *)m->map + s.lo, s.hi - s.lo);
 }
 
 pn_tensor pn_bind_cold(pn_model *m, const char *name) {
@@ -175,7 +218,33 @@ static int same_rope(const pn_rope_spec *a, const pn_rope_spec *b) {
         && a->factor == b->factor && a->low_freq == b->low_freq
         && a->high_freq == b->high_freq && a->beta_fast == b->beta_fast
         && a->beta_slow == b->beta_slow && a->attn_factor == b->attn_factor
-        && a->orig_ctx == b->orig_ctx && a->truncate == b->truncate;
+        && a->orig_ctx == b->orig_ctx && a->truncate == b->truncate
+        && !memcmp(a->axis, b->axis, sizeof a->axis);
+}
+
+/* Which of an image token's three positions each frequency turns with. The
+ * sections count frequencies per axis - Qwen3.5: 11 t, 11 h and 10 w of its
+ * 32 - and "interleaved" deals them out round-robin from the fast end rather
+ * than in three blocks: frequency i is h when i % 3 == 1 and i < 3 * h, w
+ * when i % 3 == 2 and i < 3 * w, and t otherwise. That is transformers'
+ * Qwen3_5TextRotaryEmbedding.recomposition_frequencies, and it gives h and w
+ * each a spread of wavelengths rather than one end of the band. Qwen2-VL's
+ * contiguous blocks are a layout no file here uses, so a file asking for
+ * them is refused rather than read as this one. Absent params leave every
+ * axis 0, a plain rope. */
+static void rope_mrope(const pn_model *m, pn_rope_spec *s) {
+    uint32_t st = pn_param_u32_or(m, "rope_mrope_t", 0);
+    uint32_t sh = pn_param_u32_or(m, "rope_mrope_h", 0);
+    uint32_t sw = pn_param_u32_or(m, "rope_mrope_w", 0);
+    if (!st && !sh && !sw) return;
+    if (!pn_param_u32_or(m, "rope_mrope_interleaved", 0))
+        pn_die("%s: mrope in contiguous sections is not a layout this build knows",
+               m->hdr.name);
+    if (st + sh + sw != s->dim / 2)
+        pn_die("%s: mrope sections %u+%u+%u do not cover the %u frequencies of a "
+               "%u-lane rotary", m->hdr.name, st, sh, sw, s->dim / 2, s->dim);
+    for (uint32_t i = 0; i < s->dim / 2; i++)
+        s->axis[i] = (i % 3 == 1 && i < 3 * sh) ? 1 : (i % 3 == 2 && i < 3 * sw) ? 2 : 0;
 }
 
 uint32_t pn_add_rope(pn_model *m, float theta, uint32_t dim) {
@@ -187,6 +256,7 @@ uint32_t pn_add_rope(pn_model *m, float theta, uint32_t dim) {
     s.attn_factor = 1.0f;
     s.truncate = 1;
     rope_scaling(m, &s);
+    rope_mrope(m, &s);
     for (uint32_t i = 0; i < m->n_rope; i++)
         if (same_rope(&m->rope[i], &s)) return i;
     if (m->n_rope == PN_MAX_ROPE) pn_die("too many rope tables");
@@ -240,6 +310,14 @@ void pn_model_load(pn_model *m, const char *path) {
         snprintf(k, sizeof k, "tok.eos%u", i);
         m->eos[i] = pn_param_i32(m, k);
     }
+    /* all three or none: a pad with no markers around it is a converter bug,
+     * and a load that dies says so louder than a file read as text-only */
+    m->img_pad = m->img_start = m->img_end = -1;
+    if (pn_has_param(m, "image.pad")) {
+        m->img_pad   = (int32_t)pn_param_u32(m, "image.pad");
+        m->img_start = (int32_t)pn_param_u32(m, "image.start");
+        m->img_end   = (int32_t)pn_param_u32(m, "image.end");
+    }
 
     m->tok = pn_tok_load((const char *)m->map + m->hdr.tok_off, m->hdr.tok_size,
                          m->pretok_id);
@@ -256,12 +334,14 @@ void pn_model_load(pn_model *m, const char *path) {
     }
 
     {   /* the decode reader count is per file: see pn_model.main_type. The
-         * cold tensor is not streamed, so it has no say in it. */
+         * cold tensor is not streamed, so it has no say in it, and nor have
+         * the image encoder's (v.*), which no decode step reads. */
         double bytes[PN_TYPE_COUNT] = { 0 };
         for (uint32_t i = 0; i < m->hdr.n_tensors; i++) {
             const pn_tensor_desc *d = &m->descs[i];
             if (d->n_dims < 2 || d->type >= PN_TYPE_COUNT) continue;
             if ((const char *)m->map + m->hdr.data_off + d->offset == m->cold) continue;
+            if (!strncmp(d->name, "v.", 2)) continue;
             bytes[d->type] += (double)d->nbytes;
         }
         m->main_type = PN_F32;
@@ -287,20 +367,25 @@ void pn_model_load(pn_model *m, const char *path) {
         m->embed_proj = pn_bind(m, "embed_proj");
         m->embed_dim = m->embed_proj.rows;
     }
+    pn_vision_load(m);
 
     /* Advise the kernel we will stream the weights; the page cache holds the
-     * whole model after the first pass. All but the cold tensor, which is
-     * read a row at a time: read-ahead there would bring in the neighbours of
-     * every row a token touches, which are rows no token asked for. */
-    size_t lo, hi;
-    cold_span(m, &lo, &hi);
-    if (hi > lo) {
-        pn_map_willneed(m->map, lo);
-        if (hi < m->map_size)
-            pn_map_willneed((char *)m->map + hi, m->map_size - hi);
-        pn_map_random((char *)m->map + lo, hi - lo);
-    } else {
-        pn_map_willneed(m->map, m->map_size);
+     * whole model after the first pass. All but what held_back names: the
+     * cold tensor, where read-ahead would bring in the neighbours of every
+     * row a token touches, which are rows no token asked for, and the tower,
+     * which a text-only run never reads at all. */
+    find_tower(m);
+    span s[2];
+    int ns = held_back(m, s);
+    size_t at = 0;
+    for (int i = 0; i < ns; i++) {
+        if (s[i].lo > at) pn_map_willneed((char *)m->map + at, s[i].lo - at);
+        if (s[i].hi > at) at = s[i].hi;
+    }
+    if (at < m->map_size) pn_map_willneed((char *)m->map + at, m->map_size - at);
+    if (m->cold) {
+        span c = page_span(m, m->cold, m->cold_size);
+        pn_map_random((char *)m->map + c.lo, c.hi - c.lo);
     }
 }
 
@@ -330,6 +415,7 @@ const char *pn_model_meta(const pn_model *m, const char *key) {
 void pn_model_free(pn_model *m) {
     if (!m) return;
     if (m->tok) pn_tok_free(m->tok);
+    pn_vision_free(m);
     free(m->layers);
     if (m->map) pn_unmap(m->map, m->map_size);
     memset(m, 0, sizeof *m);
@@ -363,27 +449,28 @@ static void warm_progress(size_t done, size_t total, double ms) {
  * the first token otherwise pays for the whole model coming off the card,
  * which reads as the runtime being slow rather than the storage. */
 double pn_model_prefault(pn_model *m) {
-    const volatile char *p = (const char *)m->map + m->hdr.data_off;
-    size_t n = m->map_size - m->hdr.data_off;
+    const volatile char *p = (const char *)m->map;
     int tty = pn_is_tty(2);
     /* The read has to actually happen, so the accumulator is volatile-fed and
      * the compiler cannot drop the loop. */
     volatile uint64_t acc = 0;
     double t0 = pn_time_ms(), next = t0;
-    /* The cold tensor stays on the storage it came from (pn_bind_cold), and
-     * the bar and the rate count only what is read. */
-    size_t lo, hi;
-    cold_span(m, &lo, &hi);
-    lo = lo > m->hdr.data_off ? lo - m->hdr.data_off : 0;
-    hi = hi > m->hdr.data_off ? hi - m->hdr.data_off : 0;
-    size_t total = n - (hi - lo), done = 0;
-    for (size_t i = 0; i < n; i += 4096) {
-        if (i >= lo && i < hi) continue;
+    /* The cold tensor stays on the storage it came from (pn_bind_cold), the
+     * tower waits for an image, and the bar and the rate count only what is
+     * read. */
+    span s[2];
+    int ns = held_back(m, s);
+    size_t total = m->map_size - m->hdr.data_off, done = 0;
+    for (int k = 0; k < ns; k++) total -= s[k].hi - s[k].lo;
+    for (size_t i = m->hdr.data_off; i < m->map_size; i += 4096) {
+        int skip = 0;
+        for (int k = 0; k < ns; k++) skip |= i >= s[k].lo && i < s[k].hi;
+        if (skip) continue;
         acc += (uint64_t)p[i];
         done += 4096;
         /* checking the clock every page costs more than the page does; on a
          * slow card 1 MB is still a visible step */
-        if (tty && (i & 0xFFFFF) == 0) {
+        if (tty && ((i - m->hdr.data_off) & 0xFFFFF) == 0) {
             double now = pn_time_ms();
             if (now >= next) { warm_progress(done, total, now - t0); next = now + 100.0; }
         }

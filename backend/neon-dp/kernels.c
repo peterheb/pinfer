@@ -3674,12 +3674,94 @@ void pn_k_attn_scores_n(float *out, uint32_t os, const float *q, uint32_t qs,
     scores_n_wide(out, os, q, qs, G, k, ks, n, hd, scale, rowmax);
 }
 
+/* Sixteen rows at head_dim 64: core/forward.c's encoder block, sixteen
+ * columns of one head over every patch of an image. What T1b did for the
+ * scores: a run of V rows is converted to fp32 once into a stack buffer and
+ * both halves of the sixteen rows work from it, 8 rows x 8 lanes of output
+ * in registers (16 accumulators, the 8 weight vectors, 2 of V), the weights
+ * loaded four positions at a time and taken by lane in position order. Each
+ * output element gets the same FMAs on the same operands in the same order
+ * as the body above, so the bits are the same; kcheck compares them. One
+ * A76, 3920 positions: 10.6 GMAC/s as two passes of the body, 11.7 from the
+ * converted run (CLIMB.md v4). */
+#define PN_ACC_CV 128   /* positions converted at a time: 32 KB of fp32 */
+
+/* PN_ACC_CONV16=0 builds it out, which is the before column of v4. */
+#ifndef PN_ACC_CONV16
+#define PN_ACC_CONV16 1
+#endif
+
+static void accum_n_conv16(float *o, uint32_t os, const float *w, uint32_t ws,
+                           const uint16_t *v, uint32_t vs, uint32_t n) {
+    enum { HD = 64 };
+    float vbuf[PN_ACC_CV * HD];
+    for (uint32_t j0 = 0; j0 < n; j0 += PN_ACC_CV) {
+        uint32_t j1 = j0 + PN_ACC_CV < n ? j0 + PN_ACC_CV : n;
+        for (uint32_t j = j0; j < j1; j++)
+            for (uint32_t i = 0; i < HD; i += 8) {
+                float16x8_t hv = vld1q_f16((const __fp16 *)(v + (size_t)j * vs + i));
+                vst1q_f32(vbuf + (j - j0) * HD + i, vcvt_f32_f16(vget_low_f16(hv)));
+                vst1q_f32(vbuf + (j - j0) * HD + i + 4, vcvt_high_f32_f16(hv));
+            }
+        for (uint32_t g0 = 0; g0 < 16; g0 += 8) {
+            const float *wg = w + (size_t)g0 * ws;
+            float *og = o + (size_t)g0 * os;
+            for (uint32_t d = 0; d < HD; d += 8) {
+                float32x4_t a[8][2];
+                for (int g = 0; g < 8; g++) {
+                    a[g][0] = vld1q_f32(og + (size_t)g * os + d);
+                    a[g][1] = vld1q_f32(og + (size_t)g * os + d + 4);
+                }
+                uint32_t j = j0;
+                for (; j + 4 <= j1; j += 4) {
+                    float32x4_t wv[8];
+                    for (int g = 0; g < 8; g++) wv[g] = vld1q_f32(wg + (size_t)g * ws + j);
+                    const float *vb = vbuf + (j - j0) * HD + d;
+#define PN_AC_LANE(P)                                                          \
+    do {                                                                       \
+        float32x4_t lo = vld1q_f32(vb + (P) * HD), hi = vld1q_f32(vb + (P) * HD + 4); \
+        for (int g = 0; g < 8; g++) {                                          \
+            a[g][0] = vfmaq_laneq_f32(a[g][0], lo, wv[g], P);                  \
+            a[g][1] = vfmaq_laneq_f32(a[g][1], hi, wv[g], P);                  \
+        }                                                                      \
+    } while (0)
+                    PN_AC_LANE(0); PN_AC_LANE(1); PN_AC_LANE(2); PN_AC_LANE(3);
+#undef PN_AC_LANE
+                }
+                for (; j < j1; j++) {
+                    const float *vb = vbuf + (j - j0) * HD + d;
+                    float32x4_t lo = vld1q_f32(vb), hi = vld1q_f32(vb + 4);
+                    for (int g = 0; g < 8; g++) {
+                        float wj = wg[(size_t)g * ws + j];
+                        a[g][0] = vfmaq_n_f32(a[g][0], lo, wj);
+                        a[g][1] = vfmaq_n_f32(a[g][1], hi, wj);
+                    }
+                }
+                for (int g = 0; g < 8; g++) {
+                    vst1q_f32(og + (size_t)g * os + d, a[g][0]);
+                    vst1q_f32(og + (size_t)g * os + d + 4, a[g][1]);
+                }
+            }
+        }
+    }
+}
+
 void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
                        const float *w, uint32_t ws,
                        const uint16_t *v, uint32_t vs,
                        uint32_t n, uint32_t hd) {
+    if (PN_ACC_CONV16 && G == 16 && hd == 64) {
+        accum_n_conv16(o, os, w, ws, v, vs, n);
+        return;
+    }
     switch (G) {
-    case 16: PN_ACCUM_N_BODY(16, PN_ACC_DB); return;
+    /* Sixteen rows of PN_ACC_DB lanes are 64 accumulators, which spill:
+     * 4.98 GMAC/s on one A76 at head_dim 64 against 10.6 as two passes of
+     * eight over the same run (core/forward.c's encoder block, CLIMB.md v3). */
+    case 16:
+        pn_k_attn_accum_n(o, os, 8, w, ws, v, vs, n, hd);
+        pn_k_attn_accum_n(o + (size_t)8 * os, os, 8, w + (size_t)8 * ws, ws, v, vs, n, hd);
+        return;
     case 8:  PN_ACCUM_N_BODY(8,  PN_ACC_DB); return;
     case 5:  PN_ACCUM_N_BODY(5,  PN_ACC_DB); return;
     case 4:  PN_ACCUM_N_BODY(4,  PN_ACC_DB); return;
