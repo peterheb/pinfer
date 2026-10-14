@@ -39,6 +39,7 @@ typedef struct pn_vision {
      * the fewest. `budget` is what pn_vision_set_budget last said, 0 for the
      * file's. */
     uint32_t file_budget, min_tokens, budget;
+    uint32_t multiple;       /* pixels a token covers along each side */
     void    *own;            /* the arch's: its ends of the tower */
 } pn_vision;
 
@@ -60,7 +61,7 @@ pn_ctx *pn_vision_ctx(pn_vision *v, uint32_t n);
  * cosines in the first half and sines in the second - or NULL for none. */
 void pn_vit_forward(pn_vision *v, pn_ctx *c, float *X, uint32_t n, const float *rope);
 
-/* The image half of preprocessing (core/image.c): Pillow's bicubic resize,
+/* The image half of preprocessing (core/resize.c): Pillow's bicubic resize,
  * byte for byte, and the digest of what came out. */
 void     pn_image_resize(const uint8_t *src, uint32_t w, uint32_t h,
                          uint8_t *dst, uint32_t ow, uint32_t oh);
@@ -72,7 +73,7 @@ int pn_smart_resize(uint32_t h, uint32_t w, uint32_t factor, uint64_t min_pixels
                     uint64_t max_pixels, uint32_t *oh, uint32_t *ow);
 
 /* A test's window into an encode: when set, each encoder calls it with its
- * named intermediates (tests/visenc.c dumps them for tests/visioncheck.py). */
+ * named intermediates (tests/visenc.c dumps them for tests/visionenc.py). */
 extern void (*pn_vision_tap)(const char *stage, const float *x, size_t rows, size_t cols);
 
 #endif /* PN_VISION_H */

@@ -6,7 +6,7 @@
  *
  * --dump writes each stage the encoder taps (core/vision.h: patches, embed,
  * block0.., merged) as DIR/<stage>.bin, a u32 row count, a u32 column count
- * and the floats; tests/visioncheck.py reads them against the reference.
+ * and the floats; tests/visionenc.py reads them against the reference.
  * --runs R encodes R times and prints each, then the best, with the time per
  * stage of the best run, and the process's peak RSS. --text-ctx N first
  * builds the text model's context as the chat would (N positions), so the

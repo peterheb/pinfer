@@ -2,7 +2,7 @@
 """Hold the C vision encoder to the numpy reference, and the reference to
 transformers.
 
-    python3 tests/visioncheck.py models/qwen3.5-0.8b.pnf [~/pinfer-models/dl/Qwen3.5-0.8B]
+    python3 tests/visionenc.py models/qwen3.5-0.8b.pnf [~/pinfer-models/dl/Qwen3.5-0.8B]
                                  [--image photo.ppm ...] [--visenc tests/visenc]
 
 Three images by default, made here so the check needs no files: a
@@ -228,11 +228,11 @@ def main():
     a = ap.parse_args()
     p = pnf.Pnf(a.model)
     if "v.n_layers" not in p.params:
-        print("visioncheck: %s has no vision tower - skipping" % a.model)
+        print("visionenc: %s has no vision tower - skipping" % a.model)
         return 0
     W = R.PnfVision(a.model)
     types = sorted({pnf.TYPE_NAMES[t] for k, t in W.types.items() if k.startswith("v.l")})
-    print("== visioncheck %s: tower %s, budget %d tokens"
+    print("== visionenc %s: tower %s, budget %d tokens"
           % (a.model, "/".join(types), W.cfg["max_tokens"]))
     bad = 0
     with tempfile.TemporaryDirectory() as d:
@@ -243,7 +243,7 @@ def main():
             bad += b
         for im in images:
             bad += check(a.model, im, a.visenc, W, Whf)
-    print("visioncheck: %s" % ("ok" if not bad else "%d FAILED" % bad))
+    print("visionenc: %s" % ("ok" if not bad else "%d FAILED" % bad))
     return 1 if bad else 0
 
 

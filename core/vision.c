@@ -267,6 +267,8 @@ void pn_vision_free(pn_model *m) {
     m->vision = NULL;
 }
 
+/* With the text half (core/image.c) this also asks pn_model_image_tokens:
+ * an encoder is no use to a file with no pad tokens to put its rows at. */
 int pn_model_has_vision(const pn_model *m) { return m && m->vision; }
 
 uint32_t pn_vision_budget(const pn_model *m) {
@@ -277,6 +279,18 @@ uint32_t pn_vision_budget(const pn_model *m) {
 
 void pn_vision_set_budget(pn_model *m, uint32_t max_tokens) {
     if (m->vision) m->vision->budget = max_tokens;
+}
+
+int pn_vision_geometry(const pn_model *m, uint32_t *min_pixels,
+                       uint32_t *max_pixels, uint32_t *multiple) {
+    const pn_vision *v = m->vision;
+    if (!v) return 0;
+    uint64_t cell = (uint64_t)v->multiple * v->multiple;
+    uint64_t lo = v->min_tokens * cell, hi = pn_vision_budget(m) * cell;
+    *min_pixels = (uint32_t)(lo > 0xFFFFFFFFu ? 0xFFFFFFFFu : lo);
+    *max_pixels = (uint32_t)(hi > 0xFFFFFFFFu ? 0xFFFFFFFFu : hi);
+    *multiple = v->multiple;
+    return 1;
 }
 
 int pn_vision_grid(const pn_model *m, uint32_t w, uint32_t h, uint32_t *gh, uint32_t *gw) {

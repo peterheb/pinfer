@@ -439,6 +439,17 @@ typedef struct {
 } pn_image_embeds;
 
 int  pn_model_has_vision(const pn_model *m);
+int  pn_vision_encode(pn_model *m, const pn_image *img, pn_image_embeds *out); /* 0 ok */
+void pn_image_embeds_free(pn_image_embeds *e);
+/* Binary PPM (P6) at maxval 255, the engine's one image format: 0 and a
+ * malloc'd [h][w][3] in *rgb, or nonzero with the reason on stderr. */
+int  pn_image_read_ppm(const char *path, uint8_t **rgb, uint32_t *w, uint32_t *h);
+/* The pixel budget the encoder resizes to - the current image-token budget
+ * and the file's minimum, in pixels - and the multiple both sides end up on,
+ * so a client can send pixels the resize leaves alone. 0 when the file has
+ * no encoder, 1 otherwise. */
+int  pn_vision_geometry(const pn_model *m, uint32_t *min_pixels,
+                        uint32_t *max_pixels, uint32_t *multiple);
 /* The merged grid an image of w x h pixels will be encoded at under the
  * current budget, without encoding it, so a chat layer can size its run of
  * pad tokens first: 0 and gh, gw set, or -1 (no encoder, or a size the
@@ -450,11 +461,6 @@ int  pn_vision_grid(const pn_model *m, uint32_t w, uint32_t h, uint32_t *gh, uin
  * the user knows which they have. */
 void     pn_vision_set_budget(pn_model *m, uint32_t max_tokens);
 uint32_t pn_vision_budget(const pn_model *m);
-int  pn_vision_encode(pn_model *m, const pn_image *img, pn_image_embeds *out); /* 0 ok */
-void pn_image_embeds_free(pn_image_embeds *e);
-/* Binary PPM (P6) at maxval 255, the engine's one image format: 0 and a
- * malloc'd [h][w][3] in *rgb, or nonzero with the reason on stderr. */
-int  pn_image_read_ppm(const char *path, uint8_t **rgb, uint32_t *w, uint32_t *h);
 
 /* ----------------------------------------------------------------- arch -- */
 

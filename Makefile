@@ -213,8 +213,8 @@ $(B)%.o: %.c
 
 # The image resize's weights are doubles that numpy has to reproduce bit for
 # bit, and a fused multiply-add rounds once where numpy rounds twice
-# (core/image.c). Last on the line, so it wins over -ffp-contract=fast.
-$(B)core/image.o: CFLAGS += -ffp-contract=off
+# (core/resize.c). Last on the line, so it wins over -ffp-contract=fast.
+$(B)core/resize.o: CFLAGS += -ffp-contract=off
 
 # Windows from Linux or WSL with llvm-mingw (github.com/mstorsjo/llvm-mingw):
 # one clang for both targets, GNU inline asm and all. WSL runs the result.
@@ -355,7 +355,7 @@ tests/draftbench: tests/draftbench.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/draftbench.c $(ENGINE_OBJ) $(LDFLAGS)
 
 # One image through a file's vision tower: the grid, the time per stage, and
-# every intermediate for tests/visioncheck.py.
+# every intermediate for tests/visionenc.py.
 $(B)tests/visenc$(EXE): tests/visenc.c $(ENGINE_OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/visenc.c $(ENGINE_OBJ) $(LDFLAGS)
@@ -363,7 +363,7 @@ $(B)tests/visenc$(EXE): tests/visenc.c $(ENGINE_OBJ)
 $(B)tests/jsoncheck$(EXE): tests/jsoncheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/jsoncheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
-check: check-c check-snap check-json check-tools check-det check-adapters check-kind check-python check-vision check-win
+check: check-c check-snap check-json check-tools check-det check-adapters check-kind check-python check-vision-enc check-win
 
 # The half that needs nothing but a compiler, and so runs anywhere: the fp16
 # converter, every kernel against ref, and the chat's Markdown renderer. None
@@ -503,24 +503,24 @@ check-kind: pinfer
 	for m in $$have; do echo "== smoke $$m"; python3 tests/smoke.py "$$m"; done
 
 # The image encoder against the numpy reference, stage by stage, on three
-# images the check makes itself (tests/visioncheck.py says which and why),
+# images the check makes itself (tests/visionenc.py says which and why),
 # and the reference against transformers when the checkpoint is here. A file
 # with no vision tower is skipped with a line, which is every text-only file.
 # <model file>:<checkpoint directory name>
-VISION_MODELS := qwen3.5-0.8b.pnf:Qwen3.5-0.8B
+VISION_ENC_MODELS := qwen3.5-0.8b.pnf:Qwen3.5-0.8B
 
-check-vision: $(B)tests/visenc$(EXE)
+check-vision-enc: $(B)tests/visenc$(EXE)
 	@set -e; py="$(PYTHON)"; ran=0; \
 	if [ -z "$$py" ] || ! "$$py" -c 'import numpy' >/dev/null 2>&1; then \
-	  echo "check-vision: no python3 with numpy - skipping"; exit 0; fi; \
-	for c in $(VISION_MODELS); do \
+	  echo "check-vision-enc: no python3 with numpy - skipping"; exit 0; fi; \
+	for c in $(VISION_ENC_MODELS); do \
 	  m="$(MODELS)/$${c%%:*}"; name="$${c#*:}"; \
 	  [ -f "$$m" ] || continue; ran=1; \
 	  hf=""; for d in $(HFDIRS); do [ -d "$$d/$$name" ] && hf="$$d/$$name" && break; done; \
 	  if [ -n "$$hf" ] && ! "$$py" -c 'import torch, transformers' >/dev/null 2>&1; then hf=""; fi; \
-	  "$$py" tests/visioncheck.py "$$m" $$hf --visenc ./$(B)tests/visenc$(EXE); \
+	  "$$py" tests/visionenc.py "$$m" $$hf --visenc ./$(B)tests/visenc$(EXE); \
 	done; \
-	[ $$ran = 1 ] || echo "check: no vision model in $(MODELS) - skipping check-vision"
+	[ $$ran = 1 ] || echo "check: no vision model in $(MODELS) - skipping check-vision-enc"
 
 # Snapshot / restore, on one model per architecture family, because the state
 # a snapshot has to hold is exactly what differs between them. Skipped with a
@@ -657,4 +657,4 @@ clean:
 	rm -rf build
 
 -include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d $(B)tests/kref.d)
-.PHONY: clean check check-c check-md-sanitize check-inline check-snap check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-vision check-native remote
+.PHONY: clean check check-c check-md-sanitize check-inline check-snap check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-vision-enc check-native remote

@@ -3,7 +3,7 @@ text model reads at its image-pad tokens out.
 
     pinfer-tools vision-ref model.pnf image.ppm [--budget 256] [--save out.npy]
         from the .pnf's own vision weights, so a disagreement with the engine
-        is arithmetic and nothing else (tests/visioncheck.py).
+        is arithmetic and nothing else (tests/visionenc.py).
 
     pinfer-tools vision-ref model.pnf image.ppm --hf-dir dl/Qwen3.5-0.8B
         from the bf16 checkpoint, which says what the quantisation cost.
@@ -23,7 +23,7 @@ reproduce exactly:
     horizontal pass first, each pass rounding and clipping to uint8. Every
     step after the weights is integer arithmetic, so numpy and C agree to the
     byte, and the weights agree because both evaluate the same double
-    expressions in the same order (core/image.c is built without FMA
+    expressions in the same order (core/resize.c is built without FMA
     contraction for exactly that). Bicubic rather than area because both of
     the checkpoint's processors resize bicubic, and Pillow's because one of
     them is Pillow: against transformers' PIL processor the pixels are the
@@ -62,9 +62,9 @@ left between the two is float32 accumulation order - and the elements that
 order puts on the other side of an fp16 or an int8 half, which this model's
 last blocks amplify: the reference against itself, with K and V rounded to
 fp16 from float64 and from float32, differs by 6e-6 of block 0 and 1e-3 of
-the merged rows (tests/visioncheck.py has the tolerances this sets).
+the merged rows (tests/visionenc.py has the tolerances this sets).
 
-Measured on Qwen3.5-0.8B (visioncheck, three synthetic images and a
+Measured on Qwen3.5-0.8B (tests/visionenc.py, three synthetic images and a
 photograph, 2026-10-14): the reference against transformers'
 Qwen3_5VisionModel in float32 on the processor's own pixel_values is 4e-5 of
 the largest merged value; the preprocessing against transformers' PIL
@@ -229,7 +229,7 @@ def patchify(img, patch, merge, temporal=1):
 
 def read_ppm(path):
     """Binary PPM (P6) at maxval 255 -> uint8 [h][w][3]; the engine's one
-    image format, read the way core/image.c reads it."""
+    image format, read the way the engine reads it."""
     with open(path, "rb") as f:
         data = f.read()
     tok, i = [], 0
@@ -475,7 +475,7 @@ def act_i8(x):
 
 class Tower:
     """One forward over a set of weights, with the two engine emulations
-    switchable. `stages` collects named intermediates for visioncheck."""
+    switchable. `stages` collects named intermediates for tests/visionenc.py."""
 
     def __init__(self, W, kv_f16=False, act8=False):
         self.W, self.cfg = W, W.cfg

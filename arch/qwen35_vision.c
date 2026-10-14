@@ -12,7 +12,7 @@
  *              model's width. One row per group is one image token.
  *
  * Every step is the definition in tools/pinfer_tools/ref_qwen35_vision.py,
- * which is held to transformers' Qwen3_5VisionModel (tests/visioncheck.py has
+ * which is held to transformers' Qwen3_5VisionModel (tests/visionenc.py has
  * the numbers); what is easy to get wrong is said there once, and the places
  * it lands are pointed at here.
  *
@@ -80,6 +80,7 @@ static void qv_bind(pn_model *m, pn_vision *v) {
     /* the merger's rows are the widest activation the tower has */
     v->enc.max_act = pn_max_u32(v->enc.max_act, pn_max_u32(wide, m->hidden));
     v->enc.widest  = pn_max_u32(v->enc.widest, pn_max_u32(wide, q->patch.cols));
+    v->multiple = q->px * q->merge;
     v->own = q;
 }
 
