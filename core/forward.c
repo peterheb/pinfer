@@ -1125,6 +1125,25 @@ static void attn_decode_worker(void *ud, int idx, int nth) {
 #define PN_ATTN_CB 8
 #endif
 
+/* An encoder chunk (c->bidir_n) takes this path too, and more simply: on a
+ * full-attention layer every column sees the whole input, [0, bidir_n), so
+ * a block's rows share one run and there is no triangle. Two things differ
+ * from a prompt chunk, both measured on Qwen3.5's vision tower (12 heads of
+ * 64, one kv head each) at 3920 patches (980 image tokens) on a Pi 5, where
+ * the item above took 48.9 s over the image's 283 GMAC of attention and
+ * eight-column blocks dealt as a prompt's are 13.6 (backend/neon-dp/CLIMB.md,
+ * v1-v4):
+ *
+ *   - the items are dealt head-major, so the four threads share one head's
+ *     K and V at a time, 1 MB at that length, where dealing them by column
+ *     block streams four heads' 4 MB through a 2 MB L3: 13.6 -> 8.5 s;
+ *   - a block is sixteen columns, which halves the K/V read per MAC again
+ *     and takes the tiled scores at G = 16: 8.5 -> 8.2 s, and 7.9 with the
+ *     backend's sixteen-row accumulate.
+ *
+ * Bit-exact against the item above by the same argument as the block's. */
+#define PN_ATTN_CB_ENC 16
+
 static void attn_block_worker(void *ud, int idx, int nth) {
     attn_job *a = ud;
     pn_ctx *c = a->c;
@@ -1132,33 +1151,36 @@ static void attn_block_worker(void *ud, int idx, int nth) {
     uint32_t hd = g->head_dim, nh = g->n_heads, grp = nh / g->n_kv_heads;
     pn_kv *kv = &c->kv[a->l];
     float scale = 1.0f / sqrtf((float)hd);
-    uint32_t nblk = (a->T + PN_ATTN_CB - 1) / PN_ATTN_CB, total = nblk * nh;
+    uint32_t enc = c->bidir_n, CB = enc ? PN_ATTN_CB_ENC : PN_ATTN_CB;
+    uint32_t nblk = (a->T + CB - 1) / CB, total = nblk * nh;
     float *scores = c->scores + (size_t)idx * c->scores_stride;
     uint32_t srow = c->max_ctx + 64;
 
     for (uint32_t it = (uint32_t)idx; it < total; it += (uint32_t)nth) {
-        uint32_t h = it % nh, t0 = (it / nh) * PN_ATTN_CB;
-        uint32_t R = a->T - t0 < PN_ATTN_CB ? a->T - t0 : PN_ATTN_CB;
-        uint32_t n = a->p0 + t0 + 1;               /* what every row sees */
+        uint32_t h  = enc ? it / nblk : it % nh;
+        uint32_t t0 = (enc ? it % nblk : it / nh) * CB;
+        uint32_t R = a->T - t0 < CB ? a->T - t0 : CB;
+        /* what every row sees, and how many rows see more */
+        uint32_t n = enc ? enc : a->p0 + t0 + 1, tri = enc ? 1 : R;
         const float *q = a->q + (size_t)t0 * a->q_stride + (size_t)h * hd;
         float *o = a->out + (size_t)t0 * nh * hd + (size_t)h * hd;
         const uint16_t *kb = kv->k + (size_t)(h / grp) * kv->cap * hd;
         const uint16_t *vb = kv->v + (size_t)(h / grp) * kv->cap * hd;
 
-        float rowmax[PN_ATTN_CB];
+        float rowmax[PN_MAX_GROUP];      /* the score slab's rows, so CB's cap */
         for (uint32_t r = 0; r < R; r++) rowmax[r] = -INFINITY;
         pn_k_attn_scores_n(scores, srow, q, a->q_stride, R, kb, hd, n, hd, scale, rowmax);
-        for (uint32_t d = 1; d < R; d++)
+        for (uint32_t d = 1; d < tri; d++)
             pn_k_attn_scores_n(scores + (size_t)d * srow + n + d - 1, srow,
                                q + (size_t)d * a->q_stride, a->q_stride, R - d,
                                kb + (size_t)(n + d - 1) * hd, hd, 1, hd, scale,
                                rowmax + d);
         for (uint32_t r = 0; r < R; r++)
-            pn_k_softmax_row(scores + (size_t)r * srow, n + r, rowmax[r]);
+            pn_k_softmax_row(scores + (size_t)r * srow, n + (tri > 1 ? r : 0), rowmax[r]);
 
         for (uint32_t r = 0; r < R; r++) memset(o + (size_t)r * nh * hd, 0, hd * sizeof(float));
         pn_k_attn_accum_n(o, nh * hd, R, scores, srow, vb, hd, n, hd);
-        for (uint32_t d = 1; d < R; d++)
+        for (uint32_t d = 1; d < tri; d++)
             pn_k_attn_accum_n(o + (size_t)d * nh * hd, nh * hd, R - d,
                               scores + (size_t)d * srow + n + d - 1, srow,
                               vb + (size_t)(n + d - 1) * hd, hd, 1, hd);
@@ -1192,7 +1214,7 @@ void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
         pn_pool_run(attn_decode_worker, &a);
         return;
     }
-    int block = a.T > 1 && !g->window && g->n_heads / g->n_kv_heads < 4 && !c->bidir_n;
+    int block = a.T > 1 && !g->window && g->n_heads / g->n_kv_heads < 4;
     pn_pool_run(block ? attn_block_worker : attn_worker, &a);
 }
 

@@ -169,6 +169,14 @@ typedef struct pn_model {
      * pn_bind_cold; NULL when the file has none. */
     const void *cold;
     size_t      cold_size;
+    /* The image encoder's tensors (v.*), which the converter writes as one
+     * run after the text model's. They are held back the same way until the
+     * first image (pn_vision_encode), so a text-only chat never has them in
+     * memory: 107 MB of RSS on Qwen3.5-0.8B's q8_0 tower (pi5c, 2026-10-14,
+     * README's Images). NULL when the file has none, and when another tensor
+     * sits inside the run, which is then read with the rest. */
+    const void *tower;
+    size_t      tower_size;
     void     *layers;         /* the arch's own per-layer tensor slots */
     /* An encoder: every layer attends both ways, so a token sees the ones
      * after it as well as before (EmbeddingGemma 2). A windowed layer then
@@ -208,6 +216,8 @@ int pn_model_meta_at(const pn_model *m, uint32_t i, const char **key, const char
  * the file's arch is not compiled in. */
 void   pn_model_load(pn_model *m, const char *path);
 double pn_model_prefault(pn_model *m);           /* returns MB/s */
+/* Read the held-back tower ahead (m->tower): the first image's call. */
+void   pn_model_wake_tower(const pn_model *m);
 void   pn_model_free(pn_model *m);
 size_t pn_kv_bytes_per_token(const pn_model *m);
 

@@ -11,7 +11,9 @@
  * stage of the best run, and the process's peak RSS. --text-ctx N first
  * builds the text model's context as the chat would (N positions), so the
  * pool and the memory are what they are in use: the encoder's context is a
- * second one beside it (pn_ctx_release).
+ * second one beside it (pn_ctx_release). --prefill then also feeds the
+ * image's rows to that context, the start and end markers around its run
+ * of pads, best of R, which is the text half's cost of the same image.
  */
 #include "pinfer.h"
 #include "vision.h"
@@ -46,12 +48,14 @@ static void tap(const char *stage, const float *x, size_t rows, size_t cols) {
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: %s model.pnf image.ppm [--budget N] [--dump DIR] "
-                "[--runs R] [--threads N] [--text-ctx N]\n", argv[0]);
+                "[--runs R] [--threads N] [--text-ctx N [--prefill]]\n", argv[0]);
         return 2;
     }
     uint32_t budget = 0, text_ctx = 0;
-    int runs = 1;
-    for (int i = 3; i + 1 < argc; i += 2) {
+    int runs = 1, prefill = 0;
+    for (int i = 3; i < argc; i += 2) {
+        if (!strcmp(argv[i], "--prefill")) { prefill = 1; i--; continue; }
+        if (i + 1 >= argc) { fprintf(stderr, "visenc: %s wants a value\n", argv[i]); return 2; }
         if (!strcmp(argv[i], "--budget")) budget = (uint32_t)atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--dump")) g_dump = argv[i + 1];
         else if (!strcmp(argv[i], "--runs")) runs = atoi(argv[i + 1]);
@@ -122,6 +126,32 @@ int main(int argc, char **argv) {
         }
     }
     printf(" ms\n");
+    if (prefill && text) {
+        int cap = (int)e.n + 3, n = 0;
+        int32_t *toks = pn_alloc((size_t)cap * sizeof(int32_t));
+        if (m.img_start >= 0) toks[n++] = m.img_start;
+        toks[n++] = m.img_pad;
+        if (m.img_end >= 0) toks[n++] = m.img_end;
+        uint32_t at;
+        const char *why = "";
+        if ((n = pn_image_expand(&m, toks, n, cap, &e, 1, &at, &why)) < 0) {
+            fprintf(stderr, "visenc: %s\n", why);
+            return 1;
+        }
+        double pbest = 1e30;
+        for (int r = 0; r < runs; r++) {
+            pn_ctx_reset(text);
+            pn_ctx_add_image(text, at, &e);
+            double t0 = pn_time_ms();
+            pn_prefill(text, toks, (uint32_t)n);
+            double ms = pn_time_ms() - t0;
+            if (ms < pbest) pbest = ms;
+        }
+        getrusage(RUSAGE_SELF, &ru);
+        printf("  prefill %d tokens %.1f ms (best of %d), peak RSS %.1f MB\n",
+               n, pbest, runs, ru.ru_maxrss / 1024.0);
+        free(toks);
+    }
     pn_image_embeds_free(&e);
     free(rgb);
     if (text) pn_ctx_free(text);
