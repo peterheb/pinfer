@@ -5,6 +5,8 @@
     python3 tests/visionsample.py greedy SET --hf-dir DIR [--pixels hf|pinfer]
     python3 tests/visionsample.py teacher SET samples.jsonl --hf-dir DIR --out nll.jsonl
                                          [--fake-quant q8_0|q6_k|q4_k]
+    python3 tests/visionsample.py teacher SET samples.jsonl --pnf M.pnf --out nll.jsonl
+    python3 tests/visionsample.py greedy SET --pnf M.pnf --out answers.jsonl
     python3 tests/visionsample.py score  SET answers.jsonl [--ref ref.jsonl]
     python3 tests/visionsample.py nll    a.jsonl b.jsonl
 
@@ -26,6 +28,14 @@ is what pinfer's f32 build should reproduce before any build is compared.
 single word or phrase." appended, greedily, and scores the answers: the
 f32 model's accuracy per category, and the reference that `score --ref`
 counts changed answers against (right under f32, wrong under the build).
+
+With --pnf in place of --hf-dir, `teacher` and `greedy` run a pinfer build
+instead, one process per answer through the CLI a user has: the template's
+own rendering, the engine's resize and encoder, `logits --reply` for the
+teacher-forced nll and `run --temp 0` for the answers (repeat and presence
+penalties off and no drafting, as transformers' greedy has them).
+--image-tokens is the engine's budget; each line records the prompt's token
+count, which the image's grid decides.
 
 The pixels are an argument, not a side effect. Both commands take a function
 from a decoded image (uint8 [h][w][3]) to (pixel_values [N][3*2*16*16]
@@ -247,6 +257,90 @@ def seed_for(file, prompt):
     return SEED + zlib.crc32((file + "\0" + prompt).encode()) % (1 << 30)
 
 
+class Engine:
+    """A pinfer build, one process per answer. --jobs processes at once, each
+    on --threads threads: the work is bit-exact across thread counts, and on
+    a many-core desktop several narrow processes outrun one wide one."""
+
+    def __init__(self, a):
+        import subprocess
+        self.sp = subprocess
+        self.bin, self.pnf, self.tokens = a.pinfer, a.pnf, a.image_tokens
+        self.common = ["-t", str(a.threads), "--no-warm", "-c", "4096"]
+        if self.tokens:
+            self.common += ["--image-tokens", str(self.tokens)]
+        self.tag = "pinfer %s%s" % (os.path.basename(a.pnf),
+                                    " image-tokens %d" % self.tokens if self.tokens else "")
+
+    def _run(self, args):
+        r = self.sp.run([self.bin] + args, capture_output=True, text=True)
+        if r.returncode:
+            raise SystemExit("pinfer failed: %s\n%s" % (" ".join(args[:4]), r.stderr))
+        return r
+
+    def nll(self, img, prompt, ids):
+        import tempfile
+        with tempfile.NamedTemporaryFile("r", suffix=".nll") as f:
+            r = self._run(["logits", self.pnf] + self.common +
+                          ["--image", img, "--reply", ",".join(map(str, ids)),
+                           "--dump-nll", f.name, "--", prompt])
+            nll = [float(x) for x in open(f.name)]
+        m = re.search(r"(\d+) prompt tokens", r.stderr)
+        return nll, int(m.group(1)) if m else -1
+
+    def answer(self, img, text):
+        r = self._run(["run", self.pnf] + self.common +
+                      ["--image", img, "--temp", "0", "--repeat", "1", "--presence", "0",
+                       "-n", str(MAX_NEW_GREEDY), "--draft", "0", "--no-stats", "--", text])
+        return r.stdout.strip()
+
+
+def pmap(fn, work, jobs, label):
+    """fn over work on `jobs` threads (each running a pinfer process), results
+    in order, progress every tenth."""
+    from concurrent.futures import ThreadPoolExecutor
+    t0, out = time.time(), []
+    with ThreadPoolExecutor(jobs) as ex:
+        for i, r in enumerate(ex.map(fn, work)):
+            out.append(r)
+            if (i + 1) % max(1, len(work) // 10) == 0 or i + 1 == len(work):
+                print("  %s %d/%d, %.1f s" % (label, i + 1, len(work), time.time() - t0),
+                      file=sys.stderr, flush=True)
+    return out
+
+
+def engine_teacher(a, rows, items):
+    E = Engine(a)
+    img = lambda r: os.path.join(a.set, "img", items[r["file"]]["file"])
+    res = pmap(lambda r: E.nll(img(r), r["prompt"], r["answer_ids"]), rows, a.jobs, "answers")
+    # One prompt is the same text tokens in every row, so at the samples' own
+    # budget a count that varies says the engine took a different grid.
+    text = {}
+    with open(a.out, "w", encoding="utf-8") as f:
+        for r, (nll, n) in zip(rows, res):
+            text.setdefault(r["prompt"], set()).add(n - r["image_tokens"])
+            f.write(json.dumps(dict(file=r["file"], prompt=r["prompt"], model=E.tag,
+                                    prompt_tokens=n, nll=[round(v, 6) for v in nll])) + "\n")
+    bad = [p for p, v in text.items() if len(v) > 1]
+    if bad and not a.image_tokens:
+        sys.exit("%s: the engine's image grid is not the samples' for %r" % (a.out, bad))
+    print("wrote %s (%d answers)" % (a.out, len(rows)), file=sys.stderr)
+
+
+def engine_greedy(a, items):
+    E = Engine(a)
+    work = [(it, qq) for it in items for qq in it["questions"]]
+    res = pmap(lambda w: E.answer(os.path.join(a.set, "img", w[0]["file"]),
+                                  w[1]["question"] + SUFFIX), work, a.jobs, "questions")
+    with open(a.out, "w", encoding="utf-8") as f:
+        for (it, qq), ans in zip(work, res):
+            f.write(json.dumps(dict(qid=qq["qid"], file=it["file"], answer=ans,
+                                    correct=correct(qq, ans), model=E.tag),
+                               ensure_ascii=False) + "\n")
+    print("wrote %s" % a.out, file=sys.stderr)
+    report(items, {json.loads(l)["qid"]: json.loads(l) for l in open(a.out, encoding="utf-8")}, None)
+
+
 def run_sample(a):
     items = load_set(a.set)
     px = make_pixels(a)
@@ -281,6 +375,8 @@ def run_sample(a):
 
 def run_greedy(a):
     items = load_set(a.set)
+    if a.pnf:
+        return engine_greedy(a, items)
     px = make_pixels(a)
     m = Model(a.hf_dir, fake_quant=a.fake_quant)
     out = a.out or os.path.join(a.set, "ref", "greedy.jsonl")
@@ -310,6 +406,9 @@ def run_teacher(a):
     one it is the preview `nll` compares against the reference."""
     rows = [json.loads(l) for l in open(a.samples, encoding="utf-8") if l.strip()]
     items = {it["file"]: it for it in load_set(a.set)}
+    if a.pnf:
+        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+        return engine_teacher(a, rows, items)
     px = make_pixels(a)
     m = Model(a.hf_dir, fake_quant=a.fake_quant)
     t0 = time.time()
@@ -452,7 +551,14 @@ def main(argv=None):
         if name != "sample":
             p.add_argument("--fake-quant", choices=("q8_0", "q6_k", "q4_k"), default=None,
                            help="preview: the vision tower's Linear weights through this type")
-        p.add_argument("--hf-dir", required=True)
+        p.add_argument("--hf-dir", required=name == "sample")
+        if name != "sample":
+            p.add_argument("--pnf", default=None, help="run this pinfer build instead")
+            p.add_argument("--pinfer", default="./pinfer")
+            p.add_argument("--jobs", type=int, default=4)
+            p.add_argument("--threads", type=int, default=8)
+            p.add_argument("--image-tokens", type=int, default=0,
+                           help="the engine's budget (default: the file's)")
         p.add_argument("--pixels", choices=("hf", "pinfer"), default="hf")
         p.add_argument("--max-pixels", type=int, default=262144)
         p.add_argument("--pinfer-module", default="pinfer_tools.ref_qwen35_vision")

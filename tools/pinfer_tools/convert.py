@@ -78,6 +78,7 @@ been wrong at some point in this converter's history:
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import sys
@@ -91,8 +92,15 @@ CHUNK_BYTES = 1 << 26          # rows per pass, in source bytes: cache-friendly,
 
 # The image-token budget a file with a vision tower carries (v.max_tokens):
 # the most tokens one image is resized to. The checkpoint's processor allows
-# 16384, which a Pi 5 would spend minutes encoding. Interim, until the quant
-# phase measures what the budget does to answers: on pi5c (neon-dp, 4
+# 16384, which a Pi 5 would spend minutes encoding. 256 is measured on
+# answers and time (README, "Qwen3.5's image encoder, measured on what it
+# is for"; tests/visionsample.py on Qwen3.5-0.8B, 419 checked questions):
+# below it every category loses (144: 80.9 -> 74.0% right, the OCR ladder
+# 85 -> 68%); above it only text in photos larger than 512 x 512 gains
+# (scene text 56 -> 65% at 576, 13 answers gained and 6 lost) for 2.9x the
+# time per image on pi5-8gb (2.4 -> 7.0 s, encode and prefill), and 1024
+# reads no better than 576. A user reading signs passes --image-tokens.
+# The history of the number: first set from time alone, on pi5c (neon-dp, 4
 # threads, one 2739x3455 photo, best of 3, 2026-10-14) Qwen3.5-0.8B's q8_0
 # tower encoded 56 / 238 / 546 / 980 / 2226 tokens in 0.23 / 2.2 / 13.6 / 48
 # / 271 s, which set 256 here as the last rung that answers in seconds. The
@@ -1910,14 +1918,27 @@ def add_qwen35_vision(b, path, opt, cfg, src):
         return
     preproc = json.load(open(os.path.join(path, "preprocessor_config.json")))
     params, entries = arch_qwen35.plan_vision(cfg, preproc, opt.vision_tokens)
-    _emit_params(b, params)
+    types = {}
     for e in entries:
-        rows, cols = e.shape
         ty = _vision_type(e.role, opt)
         # a K-quant row is whole 256-weight super-blocks; a width that is not
         # takes the 32-block type of the same rung, as Options.pick does
-        if ty in (pnf.Q4_K, pnf.Q6_K) and cols % pnf.QK_K:
+        if ty in (pnf.Q4_K, pnf.Q6_K) and e.shape[1] % pnf.QK_K:
             ty = pnf.Q4_1 if ty == pnf.Q4_K else pnf.Q8_0
+        types[e.name] = ty
+    # An fp32 input is only a question for a quantised matrix: an f32 one
+    # takes that path already
+    keep = [e.name for e in entries if e.shape[0] > 1 and types[e.name] != pnf.F32
+            and any(fnmatch.fnmatchcase(e.name, p) for p in opt.vision_act_f32)]
+    for p in opt.vision_act_f32:
+        if not any(fnmatch.fnmatchcase(e.name, p) for e in entries):
+            raise SystemExit("--vision-act-f32: %r names none of the tower's tensors" % p)
+    for n in keep:
+        params[n + ".act_f32"] = 1
+    _emit_params(b, params)
+    for e in entries:
+        rows, cols = e.shape
+        ty = types[e.name]
         dims = (rows, cols) if rows > 1 else (cols,)
         b.tensor(e.name, ty, dims, _vision_producer(src, e, ty))
     g = arch_qwen35.vision_geometry(cfg)
@@ -1927,6 +1948,9 @@ def add_qwen35_vision(b, path, opt, cfg, src):
            params["v.intermediate"], g["out_hidden"], pnf.TYPE_NAMES[opt.vision],
            pnf.TYPE_NAMES[_vision_type(arch_qwen35.V_PATCH, opt)],
            pnf.TYPE_NAMES[_vision_type(arch_qwen35.V_MERGER, opt)], opt.vision_tokens))
+    if keep:
+        log("  vision: %d matmuls keep an fp32 input (%s)"
+            % (len(keep), ",".join(opt.vision_act_f32)))
 
 
 def convert_qwen35_hf(path, out_path, opt, cfg, src):
@@ -2080,14 +2104,21 @@ class Options:
     def __init__(self, wtype=pnf.Q4_1, lmhead=None, embed=None, name=None, max_seq=0,
                  meta=None, source=None, promote=None, imatrix=None, ple=None,
                  vision=pnf.Q8_0, vision_patch=None, vision_merger=None,
-                 vision_tokens=VISION_TOKENS):
+                 vision_tokens=VISION_TOKENS, vision_act_f32=None):
         self.wtype, self.lmhead, self.embed = wtype, lmhead, embed
         # --vision-type: the tower's matrices, None for no tower in the file;
         # the patch embedding and the merger follow it unless given their own.
-        # q8_0 until the quant ladder over the tower says otherwise.
+        # q8_0 on int8 inputs, from the ladder (README, "Qwen3.5's image
+        # encoder"): +0.32% nll against the f32 tower (t 3.0) at 1.12 s an
+        # image on pi5-8gb; the f32 tower, or q8_0 on fp32 inputs (+0.11%,
+        # t 1.4), take 4.8-4.9 s; q6_k is +0.51% and no faster.
         self.vision, self.vision_patch, self.vision_merger = vision, vision_patch, vision_merger
         # --vision-tokens: the budget written into the file as v.max_tokens
         self.vision_tokens = vision_tokens
+        # --vision-act-f32: name patterns (fnmatch) of the tower's matmuls
+        # whose input the engine keeps in fp32 rather than int8, each
+        # written as a `<name>.act_f32` param
+        self.vision_act_f32 = vision_act_f32 or []
         # --ple: Gemma 4's per-layer token table, which is looked up a row at
         # a time and stays on the card (arch/gemma4.c); --type when not given
         self.ple = ple
@@ -2151,7 +2182,8 @@ class Options:
         auto["recipe"] = cardmeta.recipe(b.weight_type, b.quant_source,
                                          {d.name: d.type for d in descs},
                                          encoder=any(p.key == "bidirectional" and p.value
-                                                     for p in b.params))
+                                                     for p in b.params),
+                                         params={p.key: p.value for p in b.params})
         return cardmeta.merge(auto, self.meta, self.source)
 
 

@@ -89,6 +89,10 @@ def main(argv=None):
                    help="the patch embedding's type (default: --vision-type)")
     c.add_argument("--vision-merger-type", default=None,
                    help="the merger's two matrices' type (default: --vision-type)")
+    c.add_argument("--vision-act-f32", default=None, metavar="PATTERNS",
+                   help="the tower's matmuls whose input the engine keeps in fp32 "
+                        "instead of int8: comma-separated name patterns, "
+                        "v.l*.fc2 for every block's MLP output")
     c.add_argument("--vision-tokens", type=int, default=None, metavar="N",
                    help="the image-token budget written into the file, the most "
                         "tokens one image is resized to (default: the converter's)")
@@ -299,7 +303,9 @@ def main(argv=None):
                       vision=None if a.vision_type == "none" else _type(a.vision_type),
                       vision_patch=_type(a.vision_patch_type) if a.vision_patch_type else None,
                       vision_merger=_type(a.vision_merger_type) if a.vision_merger_type
-                      else None)
+                      else None,
+                      vision_act_f32=[x.strip() for x in a.vision_act_f32.split(",")
+                                      if x.strip()] if a.vision_act_f32 else None)
         if a.vision_tokens:
             opt.vision_tokens = a.vision_tokens
         if a.imatrix:
