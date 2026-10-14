@@ -103,15 +103,51 @@ pn_tensor pn_bind(pn_model *m, const char *name) {
     return t;
 }
 
-/* The page-aligned span of the cold tensor, or an empty one. */
-static void cold_span(const pn_model *m, size_t *lo, size_t *hi) {
-    size_t pg = pn_page_size();
-    *lo = *hi = 0;
-    if (!m->cold) return;
-    size_t a = (size_t)((const char *)m->cold - (const char *)m->map);
-    *lo = a / pg * pg;
-    *hi = (a + m->cold_size + pg - 1) / pg * pg;
-    if (*hi > m->map_size) *hi = m->map_size;
+/* What a load holds back from the read-ahead and the prefault, as offsets
+ * into the mapping rounded out to whole pages, in file order: the cold
+ * tensor, which is read a row at a time and never streamed, and the image
+ * encoder, which is streamed only once an image comes (pn_model_wake_tower).
+ * Returns how many spans there are, none, one or both. */
+typedef struct { size_t lo, hi; } span;
+
+static span page_span(const pn_model *m, const void *p, size_t n) {
+    size_t pg = pn_page_size(), a = (size_t)((const char *)p - (const char *)m->map);
+    span s = { a / pg * pg, (a + n + pg - 1) / pg * pg };
+    if (s.hi > m->map_size) s.hi = m->map_size;
+    return s;
+}
+
+static int held_back(const pn_model *m, span s[2]) {
+    int n = 0;
+    if (m->cold)  s[n++] = page_span(m, m->cold, m->cold_size);
+    if (m->tower) s[n++] = page_span(m, m->tower, m->tower_size);
+    if (n == 2 && s[1].lo < s[0].lo) { span t = s[0]; s[0] = s[1]; s[1] = t; }
+    return n;
+}
+
+/* The v.* run, when it is one: no other tensor starts inside it. */
+static void find_tower(pn_model *m) {
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (uint32_t i = 0; i < m->hdr.n_tensors; i++) {
+        const pn_tensor_desc *d = &m->descs[i];
+        if (strncmp(d->name, "v.", 2)) continue;
+        if (d->offset < lo) lo = d->offset;
+        if (d->offset + d->nbytes > hi) hi = d->offset + d->nbytes;
+    }
+    if (hi <= lo) return;
+    for (uint32_t i = 0; i < m->hdr.n_tensors; i++) {
+        const pn_tensor_desc *d = &m->descs[i];
+        if (strncmp(d->name, "v.", 2) && d->offset + d->nbytes > lo && d->offset < hi)
+            return;
+    }
+    m->tower = (const char *)m->map + m->hdr.data_off + lo;
+    m->tower_size = (size_t)(hi - lo);
+}
+
+void pn_model_wake_tower(const pn_model *m) {
+    if (!m->tower) return;
+    span s = page_span(m, m->tower, m->tower_size);
+    pn_map_willneed((char *)m->map + s.lo, s.hi - s.lo);
 }
 
 pn_tensor pn_bind_cold(pn_model *m, const char *name) {
@@ -328,18 +364,22 @@ void pn_model_load(pn_model *m, const char *path) {
     pn_vision_load(m);
 
     /* Advise the kernel we will stream the weights; the page cache holds the
-     * whole model after the first pass. All but the cold tensor, which is
-     * read a row at a time: read-ahead there would bring in the neighbours of
-     * every row a token touches, which are rows no token asked for. */
-    size_t lo, hi;
-    cold_span(m, &lo, &hi);
-    if (hi > lo) {
-        pn_map_willneed(m->map, lo);
-        if (hi < m->map_size)
-            pn_map_willneed((char *)m->map + hi, m->map_size - hi);
-        pn_map_random((char *)m->map + lo, hi - lo);
-    } else {
-        pn_map_willneed(m->map, m->map_size);
+     * whole model after the first pass. All but what held_back names: the
+     * cold tensor, where read-ahead would bring in the neighbours of every
+     * row a token touches, which are rows no token asked for, and the tower,
+     * which a text-only run never reads at all. */
+    find_tower(m);
+    span s[2];
+    int ns = held_back(m, s);
+    size_t at = 0;
+    for (int i = 0; i < ns; i++) {
+        if (s[i].lo > at) pn_map_willneed((char *)m->map + at, s[i].lo - at);
+        if (s[i].hi > at) at = s[i].hi;
+    }
+    if (at < m->map_size) pn_map_willneed((char *)m->map + at, m->map_size - at);
+    if (m->cold) {
+        span c = page_span(m, m->cold, m->cold_size);
+        pn_map_random((char *)m->map + c.lo, c.hi - c.lo);
     }
 }
 
@@ -403,27 +443,28 @@ static void warm_progress(size_t done, size_t total, double ms) {
  * the first token otherwise pays for the whole model coming off the card,
  * which reads as the runtime being slow rather than the storage. */
 double pn_model_prefault(pn_model *m) {
-    const volatile char *p = (const char *)m->map + m->hdr.data_off;
-    size_t n = m->map_size - m->hdr.data_off;
+    const volatile char *p = (const char *)m->map;
     int tty = pn_is_tty(2);
     /* The read has to actually happen, so the accumulator is volatile-fed and
      * the compiler cannot drop the loop. */
     volatile uint64_t acc = 0;
     double t0 = pn_time_ms(), next = t0;
-    /* The cold tensor stays on the storage it came from (pn_bind_cold), and
-     * the bar and the rate count only what is read. */
-    size_t lo, hi;
-    cold_span(m, &lo, &hi);
-    lo = lo > m->hdr.data_off ? lo - m->hdr.data_off : 0;
-    hi = hi > m->hdr.data_off ? hi - m->hdr.data_off : 0;
-    size_t total = n - (hi - lo), done = 0;
-    for (size_t i = 0; i < n; i += 4096) {
-        if (i >= lo && i < hi) continue;
+    /* The cold tensor stays on the storage it came from (pn_bind_cold), the
+     * tower waits for an image, and the bar and the rate count only what is
+     * read. */
+    span s[2];
+    int ns = held_back(m, s);
+    size_t total = m->map_size - m->hdr.data_off, done = 0;
+    for (int k = 0; k < ns; k++) total -= s[k].hi - s[k].lo;
+    for (size_t i = m->hdr.data_off; i < m->map_size; i += 4096) {
+        int skip = 0;
+        for (int k = 0; k < ns; k++) skip |= i >= s[k].lo && i < s[k].hi;
+        if (skip) continue;
         acc += (uint64_t)p[i];
         done += 4096;
         /* checking the clock every page costs more than the page does; on a
          * slow card 1 MB is still a visible step */
-        if (tty && (i & 0xFFFFF) == 0) {
+        if (tty && ((i - m->hdr.data_off) & 0xFFFFF) == 0) {
             double now = pn_time_ms();
             if (now >= next) { warm_progress(done, total, now - t0); next = now + 100.0; }
         }

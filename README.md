@@ -1025,7 +1025,12 @@ float32 logits within 0.014 nats and greedy answers word for word, five
 cases (`make check-vision`, tests/visioncheck.py). An image costs nothing
 past its tokens: on a Pi 5 a 189-token prompt holding a 168-token picture
 prefills at 168 tok/s, a 159-token text prompt at 167 (2026-10-14,
-syl-demo, qwen3.5-0.8b q6_k). The server's prompt cache keys on each
+syl-demo, qwen3.5-0.8b q6_k). Nor does the tower cost a text-only run
+anything: the load leaves its tensors out of the read-ahead and the warm,
+so a chat that never sends a picture never has them in memory - 107 MB
+less RSS with Qwen3.5-0.8B's q8_0 tower - and the first image reads them
+in, within the encode's noise from page cache and +0.19 s from a Pi 5's
+NVMe (2026-10-14, pi5c). The server's prompt cache keys on each
 picture's digest as well as its tokens - two pictures of one size are the
 same pad tokens - and keeps the last eight encoded pictures, because a chat
 client resends every one with every turn.
