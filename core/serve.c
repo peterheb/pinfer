@@ -55,6 +55,13 @@
 #define IDLE_MS    30000.0
 #define WRITE_S    30
 
+/* Images a request may carry, counting every turn's: a chat client resends
+ * the whole transcript, pictures included. Also how many encoded images the
+ * server keeps (server.icache), so a request's own never push each other out.
+ * Eight at a Pi-sized budget of 256 image tokens is 2048 positions of
+ * context, already most of what a small board runs with. */
+#define MAX_IMG    8
+
 /* Reasoning tokens a request gets when it asked for an effort level, the file
  * carries no gen.think.budget and the client named no think_budget of its own.
  * Medium; low halves it and high doubles it. */
@@ -105,6 +112,16 @@ typedef struct {
      * NULL when this family's calls are not ones the constraint knows. */
     pn_tool_table *tt;
     int            tt_built;
+
+    /* The rows of the last MAX_IMG images, by a hash of the image_url they
+     * came in: a chat client sends every picture again with every turn, the
+     * encoder takes seconds over one on a Pi, and a turn that only adds text
+     * should encode nothing. The digest the prefix match keys on comes with
+     * the rows. */
+    struct { char *url; uint64_t key; unsigned long used; pn_image_embeds e; } icache[MAX_IMG];
+    /* The request cap: MAX_REQ, plus MAX_IMG pictures at the encoder's budget
+     * for a file that takes them (see pn_serve_main). */
+    size_t max_req;
 
     int  ls;
     conn cn[MAX_CONN];
@@ -523,12 +540,41 @@ static float *prefill_echo(server *sv, const int32_t *toks, int n, int k, lpacc 
  * anything after the assistant header it would be several tokens too late.
  * The price is re-forwarding those few positions on a hit.
  *
+ * Images. Tokens cannot say whether two prompts agree where a picture is:
+ * every image is a run of the same pad token, so two different pictures of
+ * one size are the same ids, and matching on ids alone would answer the
+ * second picture from the first one's cache. So the prefix also ends at the
+ * first image, below it, that the context does not hold at the same slot
+ * with the same digest - or that the context holds and the new prompt does
+ * not (image_prefix). The new prompt's images from there on go to the
+ * context before the forward.
+ *
  * Returns how many of the n tokens the context kept; the caller forwarded
  * n - that. */
-static int prefix_prefill(server *sv, pn_gen *g, const int32_t *toks, int n, int snap_at) {
+typedef struct {
+    int n;
+    const pn_image_embeds *e[MAX_IMG];
+    uint32_t at[MAX_IMG];
+} prompt_images;
+
+static int image_prefix(const pn_ctx *c, const prompt_images *pi, int p) {
+    for (uint32_t i = 0, j = 0;; i++, j++) {
+        uint32_t a = i < c->n_img ? c->img[i].at : UINT32_MAX;
+        uint32_t b = j < (uint32_t)pi->n ? pi->at[j] : UINT32_MAX;
+        uint32_t lo = a < b ? a : b;
+        if (lo >= (uint32_t)p) return p;
+        if (a != b || c->img[i].n != pi->e[j]->n || c->img[i].gw != pi->e[j]->gw
+            || c->img[i].digest != pi->e[j]->digest)
+            return (int)lo;
+    }
+}
+
+static int prefix_prefill(server *sv, pn_gen *g, const int32_t *toks, int n, int snap_at,
+                          const prompt_images *pi) {
     pn_ctx *c = sv->c;
     if (!sv->reuse) {
         pn_ctx_reset(c);
+        for (int j = 0; j < pi->n; j++) pn_ctx_add_image(c, pi->at[j], pi->e[j]);
         pn_gen_prompt(g, toks, n);
         return 0;
     }
@@ -536,6 +582,7 @@ static int prefix_prefill(server *sv, pn_gen *g, const int32_t *toks, int n, int
     int p = 0, cap = n - 1;
     if (sv->prev_n == (int)c->pos)
         while (p < cap && p < sv->prev_n && sv->prev[p] == toks[p]) p++;
+    p = image_prefix(c, pi, p);
 
     if (p && p == sv->prev_n)                          /* extends the context */
         ;
@@ -548,6 +595,9 @@ static int prefix_prefill(server *sv, pn_gen *g, const int32_t *toks, int n, int
         pn_ctx_reset(c);
         p = 0;
     }
+    /* each image the context does not already hold whole, in slot order */
+    for (int j = 0; j < pi->n; j++)
+        if (pi->at[j] + pi->e[j]->n > (uint32_t)p) pn_ctx_add_image(c, pi->at[j], pi->e[j]);
 
     int s = p > snap_at ? p : snap_at;     /* never behind where we start */
     if (s > p) pn_gen_prompt(g, toks + p, s - p);
@@ -567,6 +617,46 @@ static void cache_prompt(server *sv, const int32_t *toks, int n) {
 /* An adapter set that differs from the one the cache was filled under makes
  * every cached position wrong, so it is a miss like any other. */
 static void cache_drop(server *sv) { sv->prev_n = 0; sv->snap_ok = 0; }
+
+/* The rows for one image_url: the cache's, or decoded and encoded now and
+ * cached in the slot no image of this request (`stamp`) is using. NULL, with
+ * `why` for the client, when the URL is not a PPM data URL or the encoder
+ * cannot take it. */
+static const pn_image_embeds *image_rows(server *sv, const char *url, unsigned long stamp,
+                                         char *why, size_t why_n) {
+    uint64_t key = 0xcbf29ce484222325ull;
+    for (const char *q = url; *q; q++) { key ^= (unsigned char)*q; key *= 0x100000001b3ull; }
+    int slot = -1;
+    for (int i = 0; i < MAX_IMG; i++) {
+        if (sv->icache[i].url && sv->icache[i].key == key && !strcmp(sv->icache[i].url, url)) {
+            sv->icache[i].used = stamp;
+            return &sv->icache[i].e;
+        }
+        /* the free slot, else the one used longest ago */
+        if (sv->icache[i].used != stamp
+            && (slot < 0 || (sv->icache[slot].url && sv->icache[i].used < sv->icache[slot].used)))
+            slot = i;
+    }
+    if (slot < 0) { snprintf(why, why_n, "more than %d images", MAX_IMG); return NULL; }
+    uint8_t *rgb;
+    uint32_t w, h;
+    if (pn_image_from_url(url, &rgb, &w, &h, why, why_n)) return NULL;
+    pn_image img = { w, h, rgb };
+    pn_image_embeds e;
+    double t0 = pn_time_ms();
+    int r = pn_image_embed(sv->m, &img, &e, why, why_n);
+    free(rgb);
+    if (r) return NULL;
+    fprintf(stderr, "pinfer: image %ux%u: %u tokens (%u x %u) in %.0f ms\n",
+            w, h, e.n, e.gh, e.gw, pn_time_ms() - t0);
+    free(sv->icache[slot].url);
+    pn_image_embeds_free(&sv->icache[slot].e);
+    sv->icache[slot].url = strdup(url);
+    sv->icache[slot].key = key;
+    sv->icache[slot].used = stamp;
+    sv->icache[slot].e = e;
+    return &sv->icache[slot].e;
+}
 
 static int adapters_match(const server *sv, const req *r) {
     if (!sv->ad_steer != !r->steer || !sv->ad_lora != !r->lora) return 0;
@@ -816,6 +906,9 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
      * the context is kept between requests: see `prefix_prefill`. */
     pn_chat *ch = NULL;
     const char *text;
+    const char *urls[MAX_IMG];          /* the image parts, in prompt order */
+    int n_urls = 0;
+    char img_why[400];
     if (chat_mode) {
         ch = pn_chat_new(m->chat_id);
         pn_chat_set_thinking(ch, r.thinking);
@@ -849,21 +942,35 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
                  * is what most SDKs send even for plain text, not only for the
                  * multimodal case. Reading it with pn_json_str gave "" for the
                  * whole message, so the model answered an empty turn and the
-                 * client got HTTP 200 and a non-answer. There is no vision
-                 * here, so the text parts are joined and any image part is
-                 * dropped; losing the picture is honest, losing the question
-                 * was not. */
-                pn_json_node *ct = pn_json_get(&d, &d.nodes[i], "content");
+                 * client got HTTP 200 and a non-answer. An image part becomes
+                 * the template's placeholder, and one this model cannot see
+                 * is a 400 that says so: answering as if the picture were not
+                 * there is an answer to a different question. */
+                const char *why = NULL;
+                int nu = 0;
+                char *ctext = pn_chat_content(m->chat_id, role, &d,
+                                              pn_json_get(&d, &d.nodes[i], "content"),
+                                              urls + n_urls, MAX_IMG - n_urls, &nu, &why);
+                if (!ctext || (nu && !pn_model_has_vision(m))) {
+                    if (!pn_model_has_vision(m))
+                        snprintf(img_why, sizeof img_why, "%s takes text only: images need a "
+                                 "file converted with its vision tower (Qwen3.5)", m->hdr.name);
+                    else
+                        snprintf(img_why, sizeof img_why, "%s", why);
+                    free(ctext);
+                    bad = img_why;
+                    break;
+                }
+                if (n_urls + nu > MAX_IMG) {
+                    snprintf(img_why, sizeof img_why, "at most %d images in a request", MAX_IMG);
+                    free(ctext);
+                    bad = img_why;
+                    break;
+                }
+                n_urls += nu;
                 sbuf body = {0};
-                if (!ct || ct->kind != PNJ_ARR)
-                    sb_puts(&body, pn_json_str(&d, &d.nodes[i], "content", ""));
-                else
-                    for (int j = ct->first; j >= 0; j = d.nodes[j].next) {
-                        const char *t = pn_json_str(&d, &d.nodes[j], "text", "");
-                        if (!*t) continue;
-                        if (body.n) sb_puts(&body, "\n");
-                        sb_puts(&body, t);
-                    }
+                sb_puts(&body, ctext);
+                free(ctext);
                 if (i == last_user && r.schema) {
                     if (body.n) sb_puts(&body, "\n\n");
                     sb_puts(&body, "Answer with a single JSON value matching this "
@@ -881,11 +988,47 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         text = pn_json_str(&d, root, "prompt", "");
     }
 
+    /* Each image read and encoded, or found in the cache, before anything
+     * runs: a picture this server cannot read is this request's 400. */
+    prompt_images pi = { 0 };
+    static unsigned long img_stamp = 0;
+    img_stamp++;
+    for (int i = 0; !bad && i < n_urls; i++) {
+        char why[320];
+        if (!(pi.e[i] = image_rows(sv, urls[i], img_stamp, why, sizeof why))) {
+            snprintf(img_why, sizeof img_why, "image %d: %s", i + 1, why);
+            bad = img_why;
+        }
+        pi.n = i + 1;
+    }
+    if (bad) {
+        /* send_error does not escape, and an image's media type is the
+         * client's text */
+        for (char *q = img_why; *q; q++) if (*q == '"' || *q == '\\' || (unsigned char)*q < 0x20) *q = '?';
+        send_error(fd, "400 Bad Request", NULL, bad);
+        if (ch) pn_chat_free(ch);
+        pn_tool_mode_free(tm);
+        pn_json_free(&d);
+        return;
+    }
+
     int max_in = (int)c->max_ctx;
     int32_t *toks = pn_alloc((size_t)max_in * sizeof(int32_t));
     int n = pn_tok_encode(m->tok, text, m->bos_id, toks, max_in);
-    if (n < 1 || n >= max_in) {
-        bad = n < 1 ? "empty prompt" : "prompt exceeds context";
+    int widen = 0;                     /* the images' pads past one each */
+    /* each image's one pad widened to its rows; and on a file that takes
+     * images, a pad the text itself wrote is a 400 rather than an image
+     * with no picture */
+    if (chat_mode && n >= 1 && n < max_in && pn_model_image_tokens(m)) {
+        pn_image_embeds eb[MAX_IMG];        /* shallow copies, the rows are the cache's */
+        for (int i = 0; i < pi.n; i++) eb[i] = *pi.e[i];
+        const char *why = NULL;
+        int nn = pn_image_expand(m, toks, n, max_in - 1, eb, pi.n, pi.at, &why);
+        if (nn < 0) bad = why;
+        else { widen = nn - n; n = nn; }
+    }
+    if (bad || n < 1 || n >= max_in) {
+        if (!bad) bad = n < 1 ? "empty prompt" : "prompt exceeds context";
         send_error(fd, "400 Bad Request", NULL, bad);
         free(toks);
         if (ch) pn_chat_free(ch);
@@ -940,6 +1083,8 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         int hn = pn_tok_encode(m->tok, pn_chat_render(ch, 0), m->bos_id, head, max_in);
         free(head);
         text = pn_chat_render(ch, 1);
+        /* every image is in the transcript, ahead of the generation prompt */
+        if (hn > 0) hn += widen;
         if (hn > 0 && hn < snap_at) snap_at = hn;
     }
     /* With tools the snapshot goes at the end of the system turn instead,
@@ -1007,7 +1152,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
                                   * are still a prefix the next request may
                                   * extend or rewind into */
     } else {
-        kept = prefix_prefill(sv, g, toks, n, snap_at);
+        kept = prefix_prefill(sv, g, toks, n, snap_at, &pi);
     }
     cache_prompt(sv, toks, n);
     /* The drafter looks for repeats in everything the context holds, which
@@ -1711,8 +1856,12 @@ static void conn_read(server *sv, int i) {
             k->in.n += (size_t)got;
             k->in.p[k->in.n] = 0;
             k->last = pn_time_ms();
-            if (k->in.n > MAX_REQ) {
-                send_error(k->fd, "413 Payload Too Large", NULL, "request over 1 MB");
+            if (k->in.n > sv->max_req) {
+                char msg[160];
+                snprintf(msg, sizeof msg, "request over %.1f MB%s", sv->max_req / 1048576.0,
+                         sv->max_req > MAX_REQ ? ": send images at the size GET /v1/models "
+                                                 "gives (pinfer.vision.max_pixels)" : "");
+                send_error(k->fd, "413 Payload Too Large", NULL, msg);
                 conn_drop(sv, i);
                 return;
             }
@@ -1851,6 +2000,18 @@ static void route(server *sv, int fd, char *rq, size_t body_off) {
             }
             sb_puts(&b, "}");
         }
+        /* What an image_url may carry, and the size the encoder resizes to:
+         * both sides a multiple of `multiple`, the area between the two
+         * pixel counts. The page at / reads it and sends pixels already that
+         * size, so the encoder's resize is the identity and the request is
+         * no bigger than it needs to be. Absent for a file that takes text
+         * only. */
+        uint32_t mn, mx, mul;
+        if (pn_model_has_vision(sv->m) && pn_vision_geometry(sv->m, &mn, &mx, &mul))
+            sb_printf(&b, ",\"vision\":{\"formats\":[\"image/x-portable-pixmap\"],"
+                          "\"min_pixels\":%u,\"max_pixels\":%u,\"multiple\":%u,"
+                          "\"max_images\":%d,\"max_request\":%zu}",
+                      mn, mx, mul, MAX_IMG, sv->max_req);
         sb_puts(&b, "}}]}");
         send_json(fd, "200 OK", b.p);
         sb_free(&b);
@@ -1953,6 +2114,18 @@ int pn_serve_main(int argc, char **argv) {
      * light snapshot cannot rewind; it is taken once per request */
     sv.snap = pn_snap_new(c, 1);
     for (int i = 0; i < MAX_CONN; i++) sv.cn[i].fd = -1;
+    /* An image arrives as a PPM data URL: three bytes a pixel, four once in
+     * base64. One at the stand-in budget of 262144 pixels (512 x 512) is
+     * 1.05 MB on the wire, over the 1 MB a text request is held to, and a
+     * chat resends every picture with every turn, so a file that takes
+     * images gets room for MAX_IMG of them at the budget on top of the
+     * text's megabyte: 9.4 MB there. The page at / sends them at that size;
+     * a bigger picture is a 413 that names the budget, not something the
+     * server should buffer sixteen of. */
+    sv.max_req = MAX_REQ;
+    uint32_t min_px, max_px, mult;
+    if (pn_model_has_vision(&m) && pn_vision_geometry(&m, &min_px, &max_px, &mult))
+        sv.max_req += (size_t)MAX_IMG * ((3 * (size_t)max_px + 64) / 3 * 4 + 64);
 
     const char *why = "";
     if ((sv.ls = pn_sock_listen(host, port, MAX_CONN, &why)) < 0)

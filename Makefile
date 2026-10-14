@@ -351,7 +351,7 @@ tests/draftbench: tests/draftbench.c $(ENGINE_OBJ)
 $(B)tests/jsoncheck$(EXE): tests/jsoncheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/jsoncheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
-check: check-c check-snap check-json check-tools check-det check-adapters check-kind check-python check-win
+check: check-c check-snap check-json check-tools check-det check-adapters check-kind check-python check-vision check-win
 
 # The half that needs nothing but a compiler, and so runs anywhere: the fp16
 # converter, every kernel against ref, and the chat's Markdown renderer. None
@@ -565,6 +565,35 @@ check-det: pinfer
 	if command -v python3 >/dev/null 2>&1; then python3 tests/detcheck.py ./pinfer $$have; \
 	else echo "check-det: no python3 - skipping tests/detcheck.py"; fi
 
+# Image input, the text half: what transformers does with an image and a
+# prompt (tests/visionref.py, which needs torch and writes VISION_DIR once)
+# against pinfer on the vision tower's own rows for those pixels, read
+# through PN_IMAGE_EMBEDS so no encoder is in the way. tests/visioncheck.py
+# holds a float32 file to transformers' logits and greedy answer and a
+# quantized one to its quantization's envelope; tests/snapcheck restores a
+# snapshot from before one image and runs another; tests/visionserve.py drives
+# `pinfer serve`: the prefix cache with two same-size pictures (keyed on
+# tokens alone it answers the second from the first's cache), a follow-up
+# that keeps the image, and every 400 an image can get, VISION_TEXT_ONLY's
+# included. Standard library only; about 45 s on the desktop. Skipped with a
+# line when VISION_DIR is not here.
+VISION_DIR ?= $(HOME)/pinfer-models/tmp/vision/text
+VISION_TEXT_ONLY := smollm2-135m.pnf
+
+check-vision: pinfer $(B)tests/snapcheck$(EXE)
+	@set -e; d="$(VISION_DIR)"; \
+	if [ ! -f "$$d/cases.json" ]; then \
+	  echo "check: no $$d/cases.json (tests/visionref.py writes it) - skipping check-vision"; exit 0; fi; \
+	if ! command -v python3 >/dev/null 2>&1; then echo "check-vision: no python3 - skipping"; exit 0; fi; \
+	have=""; for f in qwen3.5-0.8b-f32.pnf qwen3.5-0.8b.pnf; do \
+	  [ -f "$$d/$$f" ] && have="$$have $$d/$$f"; done; \
+	if [ -z "$$have" ]; then echo "check: no image-capable file in $$d - skipping check-vision"; exit 0; fi; \
+	python3 tests/visioncheck.py ./pinfer "$$d" $$have; \
+	t=""; [ -f "$(MODELS)/$(VISION_TEXT_ONLY)" ] && t="$(MODELS)/$(VISION_TEXT_ONLY)"; \
+	last=`echo $$have | awk '{print $$NF}'`; \
+	./$(B)tests/snapcheck$(EXE) "$$last"; \
+	python3 tests/visionserve.py ./pinfer "$$d" "$$last" $$t
+
 # The adapters the examples ship, each loaded by the engine onto the base it
 # names. A .pna records its base's payload digest and core/adapters.c refuses
 # any other file, so re-converting or repacking a base silently strands every
@@ -625,4 +654,4 @@ clean:
 	rm -rf build
 
 -include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d $(B)tests/kref.d)
-.PHONY: clean check check-c check-md-sanitize check-inline check-snap check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-native remote
+.PHONY: clean check check-vision check-c check-md-sanitize check-inline check-snap check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-native remote

@@ -315,6 +315,43 @@ def _params(g, vocab, max_seq):
 
 # ------------------------------------------------------------ safetensors --
 
+def image_params(cfg):
+    """The text half of image input, or {} for a checkpoint with no vision
+    tower: the three tokens an image is written as, and how the rotary band
+    splits between an image token's three positions. The vision tower itself
+    - its tensors and its own params - is the encoder's part of the plan.
+
+    `image.pad` is the token an image's rows stand in for; a template writes
+    one between `image.start` and `image.end` and the engine widens it to one
+    per row (core/image.c). `rope_mrope_t/h/w` are text_config's
+    mrope_section, frequencies per axis, and `rope_mrope_interleaved` says
+    they are dealt round-robin (core/model.c, rope_mrope). Every checkpoint of
+    the family checked has the same values - 0.8B, 2B, 4B, 9B and MiMo's 9B:
+    tokens 248056 / 248053 / 248054, sections [11, 11, 10] interleaved over the
+    32 frequencies of a 64-lane rotary - but they are read, not assumed."""
+    if "vision_config" not in cfg or "image_token_id" not in cfg:
+        return {}
+    rp = text_config(cfg).get("rope_parameters") or {}
+    sec = rp.get("mrope_section")
+    if not sec or len(sec) != 3:
+        raise SystemExit("qwen35: a vision checkpoint whose rope_parameters carry no "
+                         "three-part mrope_section; the image positions are unknown")
+    if not rp.get("mrope_interleaved"):
+        raise SystemExit("qwen35: mrope_section %r is not interleaved, and the engine "
+                         "only reads the interleaved layout" % (sec,))
+    if sum(sec) * 2 != rope_dim(text_config(cfg)):
+        raise SystemExit("qwen35: mrope_section %r does not cover a %d-lane rotary"
+                         % (sec, rope_dim(text_config(cfg))))
+    p = {}
+    _u32(p, "image.pad", cfg["image_token_id"])
+    _u32(p, "image.start", cfg["vision_start_token_id"])
+    _u32(p, "image.end", cfg["vision_end_token_id"])
+    for axis, n in zip("thw", sec):
+        _u32(p, "rope_mrope_" + axis, n)
+    _u32(p, "rope_mrope_interleaved", 1)
+    return p
+
+
 def plan_hf(cfg, vocab, has_lm_head=None):
     """`has_lm_head` is whether the checkpoint carries an lm_head.weight, which
     is the fact the tie flags describe and the only reliable statement of it:
@@ -328,6 +365,7 @@ def plan_hf(cfg, vocab, has_lm_head=None):
     if has_lm_head is not None:
         g["tied"] = not has_lm_head
     p = _params(g, vocab, tc.get("max_position_embeddings", 262144))
+    p.update(image_params(cfg))
     e = _entries(_HF_NAMES_TBL, g, int(tc["vocab_size"]), folded=False)
     if not g["tied"]:
         e.append(Entry("lm_head", _HF_NAMES_TBL["lm_head"], EMBED,

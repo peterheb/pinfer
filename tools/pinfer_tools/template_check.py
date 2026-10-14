@@ -272,6 +272,28 @@ GEMMA4_CASES = [
     ]),
 ]
 
+# Images, for a Jinja that renders them (Qwen3.5's, MiMo's): an OpenAI
+# image_url part becomes the template's placeholder where it stands, between
+# text parts joined with nothing, and the whole is trimmed as text would be.
+# Only the placeholder is compared - one pad between the vision markers -
+# because widening it to one pad per image row is the processor's step, not
+# the template's (core/image.c, tests/visioncheck.py). The URL is never read.
+IMG = {"type": "image_url", "image_url": {"url": "data:image/x-portable-pixmap;base64,UDYK"}}
+IMAGE_CASES = [
+    ("an image, then a question", [
+        {"role": "user", "content": [IMG, {"type": "text", "text": "What is in this picture?"}]}]),
+    ("text either side of an image", [
+        {"role": "user", "content": [{"type": "text", "text": "  Look at this: "}, IMG,
+                                     {"type": "text", "text": " and say what it is.\n"}]}]),
+    ("two images, an answer, and a follow-up", [
+        {"role": "user", "content": [IMG, IMG, {"type": "text", "text": "Which is brighter?"}]},
+        {"role": "assistant", "content": "The second one."},
+        {"role": "user", "content": [{"type": "text", "text": "And this one?"}, IMG]}]),
+    ("an image after a system turn", [
+        {"role": "system", "content": "You describe pictures."},
+        {"role": "user", "content": [IMG]}]),
+]
+
 
 class Reference:
     """The checkpoint's own rendering and its own ids.
@@ -457,6 +479,9 @@ def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False, effort=None):
     # turns in a row into one; neither shows in the cases above.
     if ref.reads("<channel|>"):
         for name, msgs in GEMMA4_CASES:
+            todo.append((name, msgs, effort, None))
+    if ref.reads("<|image_pad|>") and n_cases <= 0:
+        for name, msgs in IMAGE_CASES:
             todo.append((name, msgs, effort, None))
     if effort is None and think and ref.reads("reasoning_effort"):
         for name, msgs in cases()[:3]:

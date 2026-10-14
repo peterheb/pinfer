@@ -140,6 +140,59 @@ void pn_chat_set_tools(pn_chat *c, const char *tools) {
     pn_json_free(&d);
 }
 
+/* What an image part of a message renders as. Qwen3.5's Jinja and MiMo's
+ * both write this one string where the part was, between the text parts and
+ * with nothing to separate them; the processor then widens the pad to one
+ * per image row, which here is pn_image_expand's. No other family here has
+ * images. */
+#define QWEN_IMAGE "<|vision_start|><|image_pad|><|vision_end|>"
+
+const char *pn_chat_image_marker(uint32_t chat_id) {
+    return chat_id == PN_CHAT_QWEN35 || chat_id == PN_CHAT_MIMO ? QWEN_IMAGE : NULL;
+}
+
+char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
+                      pn_json_node *content, const char **urls, int max_urls,
+                      int *n_urls, const char **why) {
+    const char *mark = pn_chat_image_marker(chat_id);
+    pn_str s = {0};
+    *n_urls = 0;
+    *why = NULL;
+    if (!content || content->kind != PNJ_ARR) {
+        pn_str_puts(&s, content && content->kind == PNJ_STR ? content->v.str : "");
+        return s.p ? s.p : strdup("");
+    }
+    for (int j = content->first; j >= 0; j = d->nodes[j].next) {
+        pn_json_node *part = &d->nodes[j];
+        const char *type = pn_json_str(d, part, "type", "");
+        pn_json_node *iu = pn_json_get(d, part, "image_url");
+        if (!strcmp(type, "image_url") || iu) {
+            /* {"url": "..."} as OpenAI sends it, or the bare string some
+             * clients write */
+            const char *url = iu && iu->kind == PNJ_STR ? iu->v.str : pn_json_str(d, iu, "url", "");
+            if (!mark) { *why = "this model's template has no images"; break; }
+            /* Qwen3.5's Jinja: raise_exception('System message cannot
+             * contain images.'); MiMo's renders it like any other part */
+            if (chat_id == PN_CHAT_QWEN35 && !strcmp(role, "system")) {
+                *why = "a system message cannot carry an image in this template";
+                break;
+            }
+            if (*n_urls < max_urls) urls[*n_urls] = url;
+            (*n_urls)++;
+            pn_str_puts(&s, mark);
+            continue;
+        }
+        const char *t = pn_json_str(d, part, "text", "");
+        if (!*t) continue;
+        /* A template that walks the parts concatenates them; for the rest,
+         * whose Jinja takes a string, the text parts are joined by a newline */
+        if (!mark && s.n) pn_str_puts(&s, "\n");
+        pn_str_puts(&s, t);
+    }
+    if (*why) { pn_str_free(&s); return NULL; }
+    return s.p ? s.p : strdup("");
+}
+
 /* The families whose tool section is rendered here; any other renders as if
  * no tools were given, and the server turns the request away rather than
  * send a model a prompt without the tools it was asked to use. */

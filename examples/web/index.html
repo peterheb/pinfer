@@ -176,6 +176,18 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
 .send:disabled { opacity: .3; cursor: default; }
 .send svg { width: 18px; height: 18px; }
 .send.stop { background: var(--bg-3); color: var(--fg); }
+/* pictures: waiting in the composer, and shown in the user's bubble */
+.pics { display: flex; flex-wrap: wrap; gap: .4rem; }
+.composer .pics:not(:empty) { margin-bottom: .45rem; }
+.pics figure { position: relative; margin: 0; }
+.pics img { display: block; height: 56px; max-width: 160px; object-fit: cover;
+  border-radius: var(--radius-s); border: 1px solid var(--line); }
+.msg.user .pics { justify-content: flex-end; margin-bottom: .35rem; }
+.msg.user .pics img { height: 120px; max-width: 240px; }
+.pics figure button { position: absolute; top: -6px; right: -6px; width: 18px; height: 18px; border-radius: 50%;
+  background: var(--fg); color: var(--bg); font-size: 12px; line-height: 18px; }
+.msg.user { flex-direction: column; align-items: flex-end; }
+.composer.drop { border-color: var(--accent); }
 .foot { text-align: center; font-size: .72rem; color: var(--fg-3); margin-top: .5rem; }
 
 /* settings drawer */
@@ -238,6 +250,8 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
     <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V6m0 0-6 6m6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <!-- Feather's "image" (MIT) -->
+    <symbol id="i-image" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></g></symbol>
   </defs>
 </svg>
 
@@ -272,8 +286,11 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
 
     <div class="dock">
       <form class="composer" id="f">
+        <div class="pics" id="pending"></div>
         <textarea id="ask" rows="1" placeholder="Message…" autofocus></textarea>
         <div class="row">
+          <button type="button" class="iconbtn" id="attach" title="attach a picture" hidden><svg><use href="#i-image"/></svg></button>
+          <input type="file" id="file" accept="image/*" multiple hidden>
           <div class="seg" id="reason" hidden>
             <span class="lbl">Reasoning</span>
             <span class="opts" id="levels"></span>
@@ -332,7 +349,7 @@ for (const h of BRAND.hints) {
 /* -------------------------------------------------------------- state -- */
 const store = {
   get(k, d) { try { const v = localStorage.getItem("pinfer." + k); return v ? JSON.parse(v) : d; } catch { return d; } },
-  set(k, v) { try { localStorage.setItem("pinfer." + k, JSON.stringify(v)); } catch {} }
+  set(k, v) { try { localStorage.setItem("pinfer." + k, JSON.stringify(v)); return true; } catch { return false; } }
 };
 // served by `pinfer serve` itself, the server is wherever the page came from
 const here = /^https?:/.test(location.protocol) ? location.origin : "http://127.0.0.1:8000";
@@ -340,12 +357,14 @@ const settings = Object.assign({
   url: here, system: "", temp: null, maxtok: 1024, budget: null,
   json: false, level: "medium", theme: ""
 }, store.get("settings", {}));
-let chats = store.get("chats", []);      // [{id,title,created,msgs:[{role,content,reasoning?,meta?}]}]
+let chats = store.get("chats", []);      // [{id,title,created,msgs:[{role,content,images?,reasoning?,meta?}]}]
 let cur = null;                          // the open chat, or null for a fresh one
 let model = null;                        // /v1/models's pinfer block, once fetched
 let streaming = null;                    // AbortController while a reply is arriving
 const saveSettings = () => store.set("settings", settings);
-const saveChats = () => store.set("chats", chats);
+// pictures make chats big, and the browser keeps a few megabytes of them
+const saveChats = () => { if (!store.set("chats", chats))
+  $("foot").textContent = "this browser's storage is full: older chats with pictures will not be kept until some are deleted"; };
 
 /* ------------------------------------------------------------- markdown -- */
 // Enough of it for a chat reply: fences, headings, lists, quotes, tables,
@@ -412,8 +431,13 @@ function msgEl(m) {
   const d = document.createElement("div");
   d.className = "msg " + m.role;
   if (m.role === "user") {
-    d.innerHTML = '<div class="body"></div>';
-    d.firstChild.textContent = m.content;
+    d.innerHTML = '<div class="pics"></div><div class="body"></div>';
+    for (const j of m.images || []) {
+      const img = document.createElement("img"); img.src = j; img.alt = "";
+      d.firstChild.appendChild(img);
+    }
+    d.lastChild.textContent = m.content;
+    d.lastChild.hidden = !m.content;
   } else {
     d.innerHTML = '<svg class="avatar"><use href="#logo"/></svg><div class="col">' +
       '<details class="think" hidden><summary></summary><div class="t"></div></details>' +
@@ -514,7 +538,102 @@ async function probe() {
     $("modelname2").textContent = "no server";
     $("foot").textContent = "nothing answered at " + settings.url + " — start one with: pinfer serve <model.pnf>";
   }
+  $("attach").hidden = !(model && model.vision);
   renderControls();
+}
+
+/* ------------------------------------------------------------- pictures -- */
+// A picture goes to the server as binary PPM, the one format the engine
+// reads, and it is made here: the browser decodes whatever it was given, a
+// canvas resizes it to what /v1/models says the encoder wants (pinfer.vision:
+// both sides a multiple of `multiple`, the area between min_pixels and
+// max_pixels), so the engine's own resize does nothing and the request is no
+// bigger than it has to be, and the bytes are written by hand. Nothing is
+// fetched: a phone on a board's own network attaches a photo with nothing
+// installed.
+//
+// The chat keeps a JPEG of those pixels, a tenth of the PPM, and the PPM a
+// request carries - this turn's and every later one's, since a chat resends
+// its history - is decoded from that JPEG. So every turn sends the same
+// bytes, and the server's cache of encoded pictures and its prompt cache
+// both hit.
+let pending = [];                            // [{jpeg, w, h}] for the next message
+const ppmOf = new Map();                     // JPEG data URL -> PPM data URL
+
+// Qwen2-VL's smart_resize: the nearest multiple on each side, then scaled
+// into the budget keeping the aspect. A size it returns is one the engine's
+// resize maps to itself.
+function fit(w, h, v) {
+  const f = v.multiple, near = x => Math.max(f, Math.round(x / f) * f);
+  let W = near(w), H = near(h);
+  if (W * H > v.max_pixels) {
+    const b = Math.sqrt(w * h / v.max_pixels);
+    W = Math.max(f, Math.floor(w / b / f) * f); H = Math.max(f, Math.floor(h / b / f) * f);
+  } else if (W * H < v.min_pixels) {
+    const b = Math.sqrt(v.min_pixels / (w * h));
+    W = Math.ceil(w * b / f) * f; H = Math.ceil(h * b / f) * f;
+  }
+  return [W, H];
+}
+const loadImg = src => new Promise((ok, no) => {
+  const i = new Image();
+  i.onload = () => ok(i); i.onerror = () => no(new Error("this browser cannot read that picture"));
+  i.src = src;
+});
+function canvasOf(img, w, h) {
+  const c = document.createElement("canvas"); c.width = w; c.height = h;
+  const g = c.getContext("2d");
+  g.fillStyle = "#fff"; g.fillRect(0, 0, w, h);     // what shows through a transparent one
+  g.imageSmoothingQuality = "high";
+  g.drawImage(img, 0, 0, w, h);
+  return c;
+}
+async function attach(files) {
+  const v = model && model.vision;
+  if (!v) return;
+  for (const f of files) {
+    if (!f.type.startsWith("image/")) continue;
+    if (pending.length >= v.max_images) { $("foot").textContent = `at most ${v.max_images} pictures`; break; }
+    const url = URL.createObjectURL(f);
+    try {
+      const img = await loadImg(url);
+      const [w, h] = fit(img.naturalWidth, img.naturalHeight, v);
+      pending.push({ jpeg: canvasOf(img, w, h).toDataURL("image/jpeg", 0.92), w, h });
+    } catch (e) { $("foot").textContent = e.message; }
+    finally { URL.revokeObjectURL(url); }
+  }
+  renderPending();
+}
+function renderPending() {
+  const el = $("pending"); el.innerHTML = "";
+  pending.forEach((p, i) => {
+    const fig = document.createElement("figure");
+    fig.innerHTML = '<img alt=""><button type="button" title="remove">×</button>';
+    fig.firstChild.src = p.jpeg; fig.firstChild.title = p.w + " × " + p.h + " pixels as sent";
+    fig.lastChild.onclick = () => { pending.splice(i, 1); renderPending(); };
+    el.appendChild(fig);
+  });
+}
+async function ppm(jpeg) {
+  if (ppmOf.has(jpeg)) return ppmOf.get(jpeg);
+  const img = await loadImg(jpeg);
+  const w = img.naturalWidth, h = img.naturalHeight;
+  const px = canvasOf(img, w, h).getContext("2d").getImageData(0, 0, w, h).data;
+  const head = `P6\n${w} ${h}\n255\n`, out = new Uint8Array(head.length + w * h * 3);
+  for (let i = 0; i < head.length; i++) out[i] = head.charCodeAt(i);
+  for (let s = 0, d = head.length; s < px.length; s += 4) { out[d++] = px[s]; out[d++] = px[s + 1]; out[d++] = px[s + 2]; }
+  let bin = "";
+  for (let i = 0; i < out.length; i += 0x8000) bin += String.fromCharCode.apply(null, out.subarray(i, i + 0x8000));
+  const url = "data:image/x-portable-pixmap;base64," + btoa(bin);
+  ppmOf.set(jpeg, url);
+  return url;
+}
+// a message as the server reads it: its pictures as image_url parts, then its text
+async function wire(m) {
+  if (!m.images || !m.images.length) return { role: m.role, content: m.content };
+  const parts = await Promise.all(m.images.map(async j => ({ type: "image_url", image_url: { url: await ppm(j) } })));
+  if (m.content) parts.push({ type: "text", text: m.content });
+  return { role: m.role, content: parts };
 }
 
 /* ------------------------------------------------------------- request -- */
@@ -533,11 +652,13 @@ function request(msgs) {
 
 async function ask(text) {
   if (!cur) {
-    cur = { id: Date.now().toString(36), title: text.slice(0, 60), created: Date.now(), msgs: [] };
+    cur = { id: Date.now().toString(36), title: text.slice(0, 60) || "Picture", created: Date.now(), msgs: [] };
     chats.unshift(cur);
   }
   const chat = cur;
-  chat.msgs.push({ role: "user", content: text });
+  chat.msgs.push(pending.length ? { role: "user", content: text, images: pending.map(p => p.jpeg) }
+                                : { role: "user", content: text });
+  pending = []; renderPending();
   $("empty").hidden = true;
   $("thread").appendChild(msgEl(chat.msgs[chat.msgs.length - 1]));
   const reply = { role: "assistant", content: "", reasoning: "" };
@@ -553,8 +674,8 @@ async function ask(text) {
   const live = { thinking: false };
   const draw = () => { raf = 0; const keep = pinned(); paint(el, reply, live); if (keep) scroll.scrollTop = scroll.scrollHeight; };
   try {
-    // only role and content go back: reasoning is shown, not replayed
-    const history = chat.msgs.slice(0, -1).map(m => ({ role: m.role, content: m.content }));
+    // only role, content and pictures go back: reasoning is shown, not replayed
+    const history = await Promise.all(chat.msgs.slice(0, -1).map(wire));
     const r = await fetch(settings.url.replace(/\/+$/, "") + "/v1/chat/completions", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify(request(history)), signal: streaming.signal
@@ -610,9 +731,22 @@ $("f").addEventListener("submit", e => {
   e.preventDefault();
   if (streaming) { streaming.abort(); return; }
   const t = $("ask").value.trim();
-  if (!t) return;
+  if (!t && !pending.length) return;
   $("ask").value = ""; grow();
   ask(t);
+});
+// pictures: the button, a paste, or a drop on the composer
+$("attach").onclick = () => $("file").click();
+$("file").onchange = () => { attach([...$("file").files]); $("file").value = ""; };
+$("ask").addEventListener("paste", e => {
+  const fs = [...((e.clipboardData && e.clipboardData.files) || [])].filter(f => f.type.startsWith("image/"));
+  if (fs.length && model && model.vision) { e.preventDefault(); attach(fs); }
+});
+$("f").addEventListener("dragover", e => { if (model && model.vision) { e.preventDefault(); $("f").classList.add("drop"); } });
+$("f").addEventListener("dragleave", () => $("f").classList.remove("drop"));
+$("f").addEventListener("drop", e => {
+  $("f").classList.remove("drop");
+  if (model && model.vision && e.dataTransfer.files.length) { e.preventDefault(); attach([...e.dataTransfer.files]); }
 });
 $("ask").addEventListener("keydown", e => {   // enter sends, shift-enter is a newline
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("f").requestSubmit(); }
