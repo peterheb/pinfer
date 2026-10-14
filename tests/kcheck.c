@@ -1694,6 +1694,8 @@ int main(int argc, char **argv) {
     check_attn_n(64, 2, 131);
     check_attn_n(64, 1, 64);
     check_attn_n(64, 16, 33);
+    check_attn_n(64, 16, 1001); /* an encoder block (core/forward.c): sixteen columns of
+                                 * one head, across several accumulate chunks */
     check_attn_n(128, 6, 77);
     /* head_dim 128 and 256 now have a literal case of their own for every
      * group size (CLIMB.md h4b2), so every one of those bodies is checked
