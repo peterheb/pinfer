@@ -214,7 +214,7 @@ both columns.
 | LFM2.5-2.6B, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 1654 MB | 1642.7 MB | 63.6 tok/s | 7.5 tok/s | 8.3 tok/s |
 | Qwen3.5-0.8B, **`q6_k`** from bf16 § ↻, image tower `q8_0` | 739 MB, 112 MB of it the image tower | 620.4 MB (+37.8 state) | 181.6 tok/s | 17.7 tok/s | 19.9 tok/s |
 | Qwen3.5-2B, **`q6_k`** from bf16 § ↻, image tower `q8_0` | 1915 MB, 359 MB of it the image tower | 1548.8 MB (+37.8 state) | 80.8 tok/s | 7.7 tok/s | 8.7 tok/s |
-| Qwen3.5-4B, **`q4_k`** from bf16 §, `-c 2048` | 2753 MB | 2746.0 MB (+100.6 state) | 34.3 tok/s | 4.2 tok/s | 4.6 tok/s |
+| Qwen3.5-4B, **`q4_k`** from bf16 §, `-c 2048`, image tower `q8_0` | 3114 MB, 361 MB of it the image tower | 2746.0 MB (+100.6 state) | 34.3 tok/s | 4.2 tok/s | 4.6 tok/s |
 | Gemma 4 E2B, `q6_k` but `w_gate` at **`q4_k`**, from bf16 ★ | 3068 MB, 1321 MB of it left on disk | 1737.2 MB | 58.8 tok/s | 7.3 tok/s | 7.9 tok/s |
 
 ★ **Gemma 4 E2B was benched on 2026-10-08 on branch `gemma4-chat`
@@ -335,7 +335,7 @@ protocol above: one discarded run and five, medians, spread under 1.5%,
 | model | file | read/token | prefill | decode | two-stage head | peak RSS |
 |---|---|---|---|---|---|---|
 | Granite 4.2-8b, `q4_k` + imatrix from bf16, 2026-09-23 | 5639 MB | 5405.1 MB | 15.6 tok/s | **2.4 tok/s** | **2.4 tok/s** | 5.76 GB |
-| Qwen3.5-9B, `q4_k` from bf16, rebuilt 2026-09-22 | 5754 MB | 5174.9 MB | 18.3 tok/s | **2.4 tok/s** | **2.6 tok/s** | 5.48 GB |
+| Qwen3.5-9B, `q4_k` from bf16, rebuilt 2026-09-22, image tower `q8_0` | 6250 MB, 496 MB of it the image tower | 5174.9 MB | 18.3 tok/s | **2.4 tok/s** | **2.6 tok/s** | 5.48 GB |
 | MiMo-V2.6-Distill-Qwen-9B, `q4_k` from bf16, 2026-09-22 | 5754 MB | 5175.0 MB | 18.3 tok/s | **2.4 tok/s** | **2.6 tok/s** | 5.48 GB |
 | Gemma 4 E4B, `q6_k` but `w_up` at **`q4_k`**, from bf16 ★ | 5123 MB, 1585 MB of it left on disk | 3527.9 MB | 29.6 tok/s | **3.6 tok/s** | **3.9 tok/s** | 3.76 GB |
 
@@ -1034,8 +1034,10 @@ NVMe (2026-10-14, pi5c). The server's prompt cache keys on each
 picture's digest as well as its tokens - two pictures of one size are the
 same pad tokens - and keeps the last eight encoded pictures, because a chat
 client resends every one with every turn. A picture becomes at most 256
-image tokens, about 512 x 512 pixels: 2.4 s on a Pi 5 for the 0.8B and
-6.3 s for the 2B, encode and prefill. `--image-tokens N` (CLI and `serve`) moves that, because only
+image tokens, about 512 x 512 pixels: 2.4 s on a Pi 5 for the 0.8B, 6.3 s
+for the 2B, 10.6 s for the 4B and 19.2 s for the 9B, encode and prefill
+(MiMo-V2.6-Distill-Qwen-9B's own tower reads worse than its base's and is
+left out of its file, [below](#qwen35s-image-encoder-measured-on-what-it-is-for)). `--image-tokens N` (CLI and `serve`) moves that, because only
 the user knows whether the picture is a photo or a sign to be read: 576
 reads text in large photos better and takes 7 s ([why 256](#qwen35s-image-encoder-measured-on-what-it-is-for)).
 
@@ -1809,6 +1811,83 @@ the text: after an image the shipped `q6_k` text reads +0.26% against
 tower, so the tower's rung costs what the text's own does. `q6_k` is worse
 and slower, `q4_k` churns 18 answers. The picture's 236 tokens prefill in
 2.87 s, so an image is 6.3 s on a Pi 5, encode and prefill.
+
+**Qwen3.5-4B.** Its float32 is 18.6 GB, which fit the RTX 5090 that day,
+so the reference is transformers' float32 again, 43,090 answer tokens. The
+f32-text file it would take to anchor exactly is 17 GB, which did not fit
+beside the other runs in the host's 30 GB, so the anchor is the next file
+down, `q8_0` text with the f32 tower: +0.06% (t 1.74) against
+transformers' nll, where the same pair on the 2B reads +0.17% (t 2.82) and
+the exact one +0.00%.
+
+| tower | nll vs f32 tower | t | scene text | lost / gained | tower | Pi 5 encode |
+|---|---|---|---|---|---|---|
+| `f32` | | | | (90.5% right) | 1331 MB | 17.14 s |
+| `q8_0`, every matmul on fp32 input | +0.05% | 1.39 | +0.07% | 3 / 1 | 361 MB | 17.36 s |
+| **`q8_0`** (ships) | **+0.09%** | 1.58 | +0.35% | 2 / 3 | **361 MB** | **3.49 s** |
+| `q6_k` | +0.42% | 4.29 | +0.89% | 6 / 2 | 281 MB | 4.00 s |
+| `q4_k` | +2.61% | 5.39 | +5.12% | 14 / 9 | 196 MB | 3.70 s |
+
+The 4B's tower is the least sensitive of the four: `q8_0` on int8 inputs
+reads as the f32 tower (+0.09%, t 1.58), so it ships on the rule itself,
+the cheapest arm that passes; `q6_k` does not. Its text is the larger cost
+by far: after an image the shipped `q4_k` text reads +2.19% against `q8_0`
+text (t 8.93), on prose +2.33%, so a picture finds in the 4-bit text what
+prose does and the text stays `q4_k`. An image is 10.6 s on a Pi 5, 3.49 s
+encode and 7.09 s to prefill its 236 tokens.
+
+**Qwen3.5-9B.** Its float32 is 38.6 GB, more than the card's 32 GB and the
+host's 30, so its answers were sampled from transformers in bf16, the
+checkpoint's own dtype, on the GPU: 43,338 tokens. The ladder is unchanged
+by that - every arm is paired against the f32 tower on the same answers -
+but the anchor is the weaker one: answers drawn from bf16 arithmetic and
+not from the model in float32, scored by the `q8_0`-text file. It reads
++0.22% (t 3.94), where the same file against float32 answers reads +0.17%
+on the 2B and +0.06% on the 4B, so it says the harness is the harness and
+no more. The tower is 27 blocks 1152 wide with a 4304-wide MLP, none a
+multiple of 256, so the K-quants are out and the 4-bit rung is `q4_1`:
+
+| tower | nll vs f32 tower | t | scene text | lost / gained | tower | Pi 5 encode |
+|---|---|---|---|---|---|---|
+| `f32` | | | | (90.0% right) | 1824 MB | 25.88 s |
+| `q8_0`, every matmul on fp32 input | +0.19% | 2.00 | +0.11% | 0 / 1 | 496 MB | 26.19 s |
+| **`q8_0`** (ships) | **+0.36%** | 3.18 | +0.32% | 0 / 2 | **496 MB** | **5.80 s** |
+| `q4_1` | +2.91% | 6.19 | +3.47% | 4 / 6 | 296 MB | 6.17 s |
+
+The fp32-input arm sits on the line (t 1.997), and at the f32 tower's
+time; `q8_0` on int8 inputs costs 0.36% and loses none of the 419 answers
+the f32 tower gets right (it gains 2), for 20.1-20.4 s an image less and
+1.3 GB less tower, so it ships on the exception, as the 0.8B's and 2B's
+do. `q4_1` is +2.91% (t 6.19) and slower than `q8_0` on the Pi, so its 200
+MB buy nothing. After an image the shipped `q4_k` text reads +3.60% against
+`q8_0` text (t 10.33), where prose read +3.17% when `q4_k` was taken over
+the 7.4 GB `q6_k`: the largest text cost of the four, a little over the
+fleet's few percent as it already was, and left alone here, since the file
+keeps its text tensors byte for byte. An image is 19.2 s on pi5-8gb, 5.80
+s encode and 13.36 s to prefill its 236 tokens; the file is 6.25 GB, for
+the 8 GB board only, as before.
+
+**MiMo-V2.6-Distill-Qwen-9B** carries a tower of its own. Xiaomi's SFT
+trained it (its card lists visual data among the 77B tokens): the shapes
+are the 9B's, 5 of 333 tensors are byte-identical (norm weights), the
+median relative rms difference is 0.2% and the attention outputs and the
+merger differ by 7.7-9.2%. So it was measured, not assumed, and it does not
+hold up: greedy, with its own tower at `q8_0`, it answers 78.8% of the 419
+questions against the 9B's 90.5%, losing 58 the 9B gets right and gaining
+9, most in text: scene text 52.6% against 75.6%, the OCR ladder 75.0%
+against 92.5%. Some of that is format (14 of its answers are sentences
+where one word was asked), but forgiving every answer that contains an
+accepted one leaves 82.6% against 90.9%. And it is the model, not the
+engine: transformers' own bf16 MiMo answers the same 78.8% (the 9B 90.7%).
+So `qwen3.5-9b-mimo26.pnf` stays text-only, and a picture on the 8 GB
+board is the 9B's to read.
+
+No Qwen3.5 file keeps a matmul's input in fp32 (`act_f32`): on the 2B, 4B
+and 9B the arm that does buys back 0.04-0.17 points of `q8_0`'s cost at
+the f32 tower's time, and the 0.8B's cheaper partial arms each read as
+plain `q8_0`. The budget stays 256 on all of them, the 0.8B's measurement,
+not repeated on the larger towers; nor was the 576-token check on the scene
+text. 2026-10-15, desktop for the answers, pi5-8gb for the times.
 
 ### An embedding model is quantized differently, because its output is the vector
 

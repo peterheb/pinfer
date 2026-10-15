@@ -1415,19 +1415,27 @@
         "file": "qwen3.5-4b.pnf",
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_k --lmhead q6_k",
-        "size_bytes": 2752607680,
-        "size_mb": 2752.6,
+        "recipe": "convert --type q4_k --lmhead q6_k --vision-type q8_0",
+        "size_bytes": 3114076672,
+        "size_mb": 3114.1,
         "bytes_by_type": {
-          "f32": 19574784,
+          "f32": 30328832,
           "q4_k": 1568931840,
-          "q6_k": 1157990400
+          "q6_k": 1157990400,
+          "q8_0": 350666752
         },
         "imatrix": null,
-        "payload_sha256": "5c4dae04680d4a0550044a4bf17d19541a4f8da3c6cd901223eee746756c5879",
-        "converter": "pinfer-tools 0.2.0 db211b3",
-        "converted": "2026-09-22",
-        "pinfer_min": "0.2.0"
+        "payload_sha256": "c7c755742e2282d56ff24105088bb9061d2afb3f1abc602368f669e028f473e4",
+        "converter": "pinfer-tools 0.2.0 bde2e62",
+        "converted": "2026-10-15",
+        "pinfer_min": "0.2.0",
+        "vision": {
+          "weight_type": "q8_0",
+          "act_f32": [],
+          "max_tokens": 256,
+          "bytes": 361420800,
+          "reason": "q8_0 on int8 inputs: +0.09% nll against the f32 tower (t 1.58, 220 images, 43090 answer tokens sampled from transformers' float32 model), 2 answers lost and 3 gained of 419, 3.49 s to encode 234 tokens on pi5-8gb against the f32 tower's 17.1 s: the cheapest arm that reads as f32, so it ships on the rule itself. q6_k is +0.42% (t 4.29) and slower (4.00 s), q4_k +2.61%. Budget 256, the 0.8B's, not re-measured on this model. README, 'Qwen3.5's image encoder, measured on what it is for'."
+        }
       },
       "geometry": {
         "layers": 32,
@@ -1449,7 +1457,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 2.33
       },
-      "notes": "Ships as --type q4_k from bf16 (2026-09-22), scale search only: 2752.6 MB, +2.33% vs q8_0 (t 3.06), -2.40% vs the q4_1 (2929.3, +4.85%, t 5.51) it replaces at 6% fewer bytes. q6_k is 3471.7 MB and lossless (-0.01%) but was not taken: 3.5 GB of file does not stay cached on a 4 GB board. The tied embedding, which is also the head decode reads every token, is 521 MB of q6_k where it was 675 MB of q8_0. Benched on pi5-8gb, -c 2048, five --no-warm runs after a cold read, spread under 2%, peak RSS 2.95 GB; syl-demo was thermally throttling that day. 100.6 MB/token of fp32 recurrent state on top of the weight bytes."
+      "notes": "Ships as --type q4_k from bf16 (2026-09-22), scale search only: 2752.6 MB, +2.33% vs q8_0 (t 3.06), -2.40% vs the q4_1 (2929.3, +4.85%, t 5.51) it replaces at 6% fewer bytes. q6_k is 3471.7 MB and lossless (-0.01%) but was not taken: 3.5 GB of file does not stay cached on a 4 GB board. The tied embedding, which is also the head decode reads every token, is 521 MB of q6_k where it was 675 MB of q8_0. Benched on pi5-8gb, -c 2048, five --no-warm runs after a cold read, spread under 2%, peak RSS 2.95 GB; syl-demo was thermally throttling that day. 100.6 MB/token of fp32 recurrent state on top of the weight bytes. Since 2026-10-15 the file carries the image tower at q8_0 (+361.4 MB; the text tensors are byte-identical and a text-only conversation hashes the same, logits and greedy). After an image the q4_k text reads +2.19% against q8_0 text (t 8.93), on the f32 tower; on prose it was +2.33%."
     },
     {
       "id": "qwen3.5-9b",
@@ -1480,19 +1488,27 @@
         "file": "qwen3.5-9b.pnf",
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_k --lmhead q6_k",
-        "size_bytes": 5754013376,
-        "size_mb": 5754.0,
+        "recipe": "convert --type q4_k --lmhead q6_k --vision-type q8_0",
+        "size_bytes": 6249684480,
+        "size_mb": 6249.7,
         "bytes_by_type": {
-          "f32": 29411328,
+          "f32": 41663104,
           "q4_k": 3535405056,
-          "q6_k": 2183086080
+          "q6_k": 2183086080,
+          "q8_0": 483365376
         },
         "imatrix": null,
-        "payload_sha256": "b00c5cfa5f63cb9079b8bc85bd04726b6615c8b7c4b39a9e3827f63f0e97e2e3",
-        "converter": "pinfer-tools 0.2.0 d1c92a0",
-        "converted": "2026-09-22",
-        "pinfer_min": "0.2.0"
+        "payload_sha256": "e849e3a44f7070738d87a9e27b02d1437e9a8be51d819675560144d75e075b14",
+        "converter": "pinfer-tools 0.2.0 bde2e62",
+        "converted": "2026-10-15",
+        "pinfer_min": "0.2.0",
+        "vision": {
+          "weight_type": "q8_0",
+          "act_f32": [],
+          "max_tokens": 256,
+          "bytes": 495617152,
+          "reason": "q8_0 on int8 inputs: +0.36% nll against the f32 tower (t 3.18, 220 images, 43338 answer tokens sampled from transformers in bf16, the checkpoint's dtype, since float32 is 38.6 GB), 0 answers lost and 2 gained of 419, 5.80 s to encode 234 tokens on pi5-8gb. q8_0 on fp32 inputs is +0.19% (t 1.997) and takes 26.2 s, the f32 tower 25.9 s, so q8_0 ships on the decision rule's time exception. The tower's widths (1152, 4304) are not multiples of 256, so no K-quant; q4_1 is +2.91% (t 6.19) and slower (6.17 s). Budget 256, the 0.8B's, not re-measured on this model. README, 'Qwen3.5's image encoder, measured on what it is for'."
+        }
       },
       "geometry": {
         "layers": 32,
@@ -1515,7 +1531,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 3.17
       },
-      "notes": "Does not fit a 4 GB Pi 5; pi5-8gb only. REBUILT AND RE-QUANTIZED 2026-09-22. The file shipped on 2026-09-15 had no lm_head: the converter read tie_word_embeddings from text_config, where this config does not write it, and defaulted to tied, so the engine decoded through the input embedding (cosine 0.016 to the real head) - perplexity 727,604 on the README text against 7.88 rebuilt on the same q4_1 recipe. Then the K ladder, scale search only (no qwen35 imatrix): ships as --type q4_k, 5754.0 MB, +3.17% vs q8_0 (t 4.20), -2.86% vs the corrected q4_1 (t -3.09) at 5% fewer bytes; q6_k 7374.4 MB is +0.25% (t 0.96, lossless) and was not taken on an 8 GB board. Plain q4_1 costs this model +6.20% (t 6.23). The untied embedding rides at q4_k (read one row per token); the q6_k head is what decode reads. 100.6 MB/token of fp32 recurrent state on top."
+      "notes": "Does not fit a 4 GB Pi 5; pi5-8gb only. REBUILT AND RE-QUANTIZED 2026-09-22. The file shipped on 2026-09-15 had no lm_head: the converter read tie_word_embeddings from text_config, where this config does not write it, and defaulted to tied, so the engine decoded through the input embedding (cosine 0.016 to the real head) - perplexity 727,604 on the README text against 7.88 rebuilt on the same q4_1 recipe. Then the K ladder, scale search only (no qwen35 imatrix): ships as --type q4_k, 5754.0 MB, +3.17% vs q8_0 (t 4.20), -2.86% vs the corrected q4_1 (t -3.09) at 5% fewer bytes; q6_k 7374.4 MB is +0.25% (t 0.96, lossless) and was not taken on an 8 GB board. Plain q4_1 costs this model +6.20% (t 6.23). The untied embedding rides at q4_k (read one row per token); the q6_k head is what decode reads. 100.6 MB/token of fp32 recurrent state on top. Since 2026-10-15 the file carries the image tower at q8_0 (+495.6 MB; the text tensors are byte-identical and a text-only conversation hashes the same, logits and greedy). After an image the q4_k text reads +3.60% against q8_0 text (t 10.33), on the f32 tower; on prose it was +3.17%."
     },
     {
       "id": "qwen3.5-9b-mimo26",
@@ -1581,7 +1597,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 1.96
       },
-      "notes": "Xiaomi's SFT of Qwen3.5-9B (77B tokens, agentic/code/cyber/visual), MIT, released 2026-09-21; same tensors and shapes, so it rides the qwen35 arch. Ships as --type q4_k from bf16 (2026-09-22), scale search only (no qwen35 imatrix reference): 5754.0 MB, +1.96% vs q8_0 (t 1.88), +2.01% vs q6_k (t 1.99); q6_k (7374.4 MB) is -0.05% vs q8_0 and was not taken. Its own chat template, 'mimo' (tok.chat 13): ChatML tokens, no newline between turns, nothing trimmed, every assistant turn <think>..</think>answer, and with thinking on the model writes its own <think> (prompt stops at the role line); with thinking off the prompt closes an empty block. Sampling defaults are Xiaomi's generation_config alone (0.6 / 0.95 / 20). Its tokenizer.json drops the \\p{M} class from the pre-tokenizer regex (the Qwen2 pattern, flavour qwen2) and adds 7 audio/TTS tokens (vocab 248077); tokcheck 0 mismatches against it. Does not fit a 4 GB Pi 5; pi5-8gb only."
+      "notes": "Xiaomi's SFT of Qwen3.5-9B (77B tokens, agentic/code/cyber/visual), MIT, released 2026-09-21; same tensors and shapes, so it rides the qwen35 arch. Ships as --type q4_k from bf16 (2026-09-22), scale search only (no qwen35 imatrix reference): 5754.0 MB, +1.96% vs q8_0 (t 1.88), +2.01% vs q6_k (t 1.99); q6_k (7374.4 MB) is -0.05% vs q8_0 and was not taken. Its own chat template, 'mimo' (tok.chat 13): ChatML tokens, no newline between turns, nothing trimmed, every assistant turn <think>..</think>answer, and with thinking on the model writes its own <think> (prompt stops at the role line); with thinking off the prompt closes an empty block. Sampling defaults are Xiaomi's generation_config alone (0.6 / 0.95 / 20). Its tokenizer.json drops the \\p{M} class from the pre-tokenizer regex (the Qwen2 pattern, flavour qwen2) and adds 7 audio/TTS tokens (vocab 248077); tokcheck 0 mismatches against it. Does not fit a 4 GB Pi 5; pi5-8gb only. Its checkpoint carries an image tower of its own (Xiaomi's SFT trained it; median 0.2% relative rms from Qwen3.5-9B's, 7.7-9.2% on the attention outputs and the merger), and the file leaves it out (2026-10-15): with it at q8_0 MiMo answers 78.8% of tests/visionset.py's 419 questions against Qwen3.5-9B's 90.5% (58 lost, 9 gained; scene text 52.6% against 75.6%, the OCR ladder 75.0% against 92.5%), and transformers' own bf16 MiMo answers the same 78.8%, so it is the model's and not the engine's. README, 'Qwen3.5's image encoder, measured on what it is for'."
     },
     {
       "id": "smollm2-1.7b",
