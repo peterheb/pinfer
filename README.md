@@ -213,7 +213,7 @@ both columns.
 | LFM2.5-1.2B-Instruct, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 727 MB | 723.4 MB | 153.3 tok/s | 17.1 tok/s | 19.2 tok/s |
 | LFM2.5-2.6B, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 1654 MB | 1642.7 MB | 63.6 tok/s | 7.5 tok/s | 8.3 tok/s |
 | Qwen3.5-0.8B, **`q6_k`** from bf16 § ↻, image tower `q8_0` | 739 MB, 112 MB of it the image tower | 620.4 MB (+37.8 state) | 181.6 tok/s | 17.7 tok/s | 19.9 tok/s |
-| Qwen3.5-2B, **`q6_k`** from bf16 § ↻ | 1555 MB | 1548.8 MB (+37.8 state) | 80.8 tok/s | 7.7 tok/s | 8.7 tok/s |
+| Qwen3.5-2B, **`q6_k`** from bf16 § ↻, image tower `q8_0` | 1915 MB, 359 MB of it the image tower | 1548.8 MB (+37.8 state) | 80.8 tok/s | 7.7 tok/s | 8.7 tok/s |
 | Qwen3.5-4B, **`q4_k`** from bf16 §, `-c 2048` | 2753 MB | 2746.0 MB (+100.6 state) | 34.3 tok/s | 4.2 tok/s | 4.6 tok/s |
 | Gemma 4 E2B, `q6_k` but `w_gate` at **`q4_k`**, from bf16 ★ | 3068 MB, 1321 MB of it left on disk | 1737.2 MB | 58.8 tok/s | 7.3 tok/s | 7.9 tok/s |
 
@@ -1034,8 +1034,8 @@ NVMe (2026-10-14, pi5c). The server's prompt cache keys on each
 picture's digest as well as its tokens - two pictures of one size are the
 same pad tokens - and keeps the last eight encoded pictures, because a chat
 client resends every one with every turn. A picture becomes at most 256
-image tokens, about 512 x 512 pixels: 2.4 s on a Pi 5 for the 0.8B, encode
-and prefill. `--image-tokens N` (CLI and `serve`) moves that, because only
+image tokens, about 512 x 512 pixels: 2.4 s on a Pi 5 for the 0.8B and
+6.3 s for the 2B, encode and prefill. `--image-tokens N` (CLI and `serve`) moves that, because only
 the user knows whether the picture is a photo or a sign to be read: 576
 reads text in large photos better and takes 7 s ([why 256](#qwen35s-image-encoder-measured-on-what-it-is-for)).
 
@@ -1768,8 +1768,47 @@ better than 576. So the default is 256 and the flag is the user's:
 read. The time per rung: encode 0.18 / 0.53 / 1.12 / 2.01 / 3.91 / 10.5 s
 and prefill 0.31 / 0.78 / 1.31 / 2.01 / 3.07 / 5.7 s at 54 / 130 / 234 /
 352 / 540 / 972 tokens (the f32 tower encodes 1.0 / 2.6 / 4.8 / 7.6 / 12.5
-/ 25.8 s). 2026-10-14, Qwen3.5-0.8B; the 2B, 4B and 9B towers have not been
-measured.
+/ 25.8 s). 2026-10-14, Qwen3.5-0.8B.
+
+**The 2B, 4B and 9B towers**, measured the next day the same way: the same
+220 images and 419 questions, each model's own answers sampled at
+temperature 1 from transformers with thinking off (the engine's default;
+the 4B's and 9B's templates default to on), every arm holding the text at
+that model's shipped quant and changing only the tower, and the time on
+pi5-8gb as above (neon-dp, 4 threads, best of 3, the same 234-token
+picture). The 2B's and 4B's towers have one shape, 24 blocks 1024 wide,
+and not one set of weights: none of their 297 tensors is byte-identical,
+the 295 of one shape differ by a median 1.2% relative rms, and the last
+three blocks' MLPs and the merger's first matrix by 87-139% (the merger's
+second, out to 2048 against 2560, has no shape in common). So each model
+has its own ladder.
+
+**Qwen3.5-2B.** The reference is transformers' float32 model, 43,241 answer
+tokens, and the anchor holds as it did for the 0.8B: the file with f32 text
+and an f32 tower reads +0.00% against transformers' own nll of them
+(+0.00005 nats, t 2.19).
+
+| tower | nll vs f32 tower | t | scene text | lost / gained | tower | Pi 5 encode |
+|---|---|---|---|---|---|---|
+| `f32` | | | | (87.8% right) | 1323 MB | 17.57 s |
+| `q8_0`, every matmul on fp32 input | +0.24% | 3.85 | +0.36% | 3 / 2 | 359 MB | 17.67 s |
+| **`q8_0`** (ships) | **+0.39%** | 4.85 | +0.87% | 4 / 3 | **359 MB** | **3.44 s** |
+| `q6_k` | +0.91% | 5.20 | +1.53% | 2 / 3 | 280 MB | 4.06 s |
+| `q4_k` | +3.46% | 10.56 | +5.82% | 10 / 8 | 195 MB | 3.76 s |
+
+Here nothing but the f32 tower reads as the f32 tower. The same `q8_0`
+weights on fp32 inputs still cost 0.24% (t 3.85): on the 2B most of what
+`q8_0` costs is the weights' rounding, where on the 0.8B it was the
+inputs', and the fp32-input path takes as long as the f32 tower. So the
+cheapest arm that passes the rule is `f32` itself, and the tower ships
+`q8_0` on the rule's exception, as the 0.8B's does: 14.1 s an image faster
+on a Pi 5 and 964 MB smaller, for 0.39% that the answers do not show (4
+lost and 3 gained of 419, where fp32 inputs lose 3 and gain 2). For scale,
+the text: after an image the shipped `q6_k` text reads +0.26% against
+`q8_0` text (t 1.86) and +0.42% against `f32` (t 3.89), both on the f32
+tower, so the tower's rung costs what the text's own does. `q6_k` is worse
+and slower, `q4_k` churns 18 answers. The picture's 236 tokens prefill in
+2.87 s, so an image is 6.3 s on a Pi 5, encode and prefill.
 
 ### An embedding model is quantized differently, because its output is the vector
 

@@ -15,7 +15,8 @@ SET is the directory tests/visionset.py built: set.jsonl and img/*.ppm.
 `sample` has transformers' Qwen3.5 in float32 on the GPU (TF32 off) answer
 each image's open prompt by pure sampling - temperature 1, top_p 1, top_k 0,
 up to 256 tokens, through the checkpoint's chat template with thinking off,
-its default - with a seed fixed per image and prompt. Over the model's own
+the engine's default (the 4B's and 9B's templates default to on) - with a
+seed fixed per image and prompt. Over the model's own
 samples a build's nll above f32's estimates KL(f32 || build), as README's
 "Gemma 4 E2B, measured on what it is for" did for text; here every answer is
 conditioned on its image, and the t is over images, not tokens. Each line
@@ -164,9 +165,11 @@ def make_pixels(a):
 # --------------------------------------------------------------- model ----
 
 class Model:
-    """transformers' Qwen3.5 in float32 on the GPU, fed pixels from outside."""
+    """transformers' Qwen3.5 fed pixels from outside: float32 on the GPU by
+    default; --dtype bf16, the checkpoint's own dtype, for a model whose
+    float32 does not fit, and --device cpu for one the card cannot hold."""
 
-    def __init__(self, hf_dir, device="cuda", fake_quant=None):
+    def __init__(self, hf_dir, device="cuda", fake_quant=None, dtype="f32"):
         import torch
         from transformers import AutoModelForImageTextToText, AutoTokenizer
         torch.backends.cuda.matmul.allow_tf32 = False
@@ -174,22 +177,28 @@ class Model:
         self.torch = torch
         self.device = device
         self.tok = AutoTokenizer.from_pretrained(hf_dir)
+        # loaded straight onto the device: a float32 4B is 18 GB, more than the host may spare
         self.model = AutoModelForImageTextToText.from_pretrained(
-            hf_dir, dtype=torch.float32).to(device).eval()
+            hf_dir, dtype={"f32": torch.float32, "bf16": torch.bfloat16}[dtype],
+            device_map=device).eval()
+        self.tag = "transformers %s%s" % (dtype, "" if device == "cuda" else " on " + device)
         cfg = json.load(open(os.path.join(hf_dir, "config.json")))
         self.merge = cfg["vision_config"]["spatial_merge_size"]
         self.stop = [self.tok.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|endoftext|>")]
         self.pad_id = self.tok.convert_tokens_to_ids("<|image_pad|>")
-        self.tag = "transformers f32"
         if fake_quant:
             n = round_trip_vision(self.model, fake_quant)
             self.tag += ", vision Linear weights through %s (%d matrices)" % (fake_quant, n)
 
     def prompt(self, text):
         """The chat template's rendering with one <|image_pad|> standing for
-        the image, as the engine renders it before expanding the pad."""
+        the image, as the engine renders it before expanding the pad: thinking
+        off, which is the engine's default for every size, where the 4B's and
+        9B's templates default to on (their answers would be reasoning about
+        the picture, and the engine would score them after a closed block)."""
         msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": text}]}]
-        return self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        return self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True,
+                                            enable_thinking=False)
 
     def inputs(self, text, pv, thw):
         n = int(np.prod(thw[0])) // (self.merge * self.merge)
@@ -344,7 +353,7 @@ def engine_greedy(a, items):
 def run_sample(a):
     items = load_set(a.set)
     px = make_pixels(a)
-    m = Model(a.hf_dir)
+    m = Model(a.hf_dir, device=a.device, dtype=a.dtype)
     out = a.out or os.path.join(a.set, "ref", "samples.jsonl")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     t0, ntok = time.time(), 0
@@ -378,7 +387,7 @@ def run_greedy(a):
     if a.pnf:
         return engine_greedy(a, items)
     px = make_pixels(a)
-    m = Model(a.hf_dir, fake_quant=a.fake_quant)
+    m = Model(a.hf_dir, device=a.device, fake_quant=a.fake_quant, dtype=a.dtype)
     out = a.out or os.path.join(a.set, "ref", "greedy.jsonl")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     t0 = time.time()
@@ -410,7 +419,7 @@ def run_teacher(a):
         os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
         return engine_teacher(a, rows, items)
     px = make_pixels(a)
-    m = Model(a.hf_dir, fake_quant=a.fake_quant)
+    m = Model(a.hf_dir, device=a.device, fake_quant=a.fake_quant, dtype=a.dtype)
     t0 = time.time()
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w", encoding="utf-8") as f:
@@ -559,6 +568,9 @@ def main(argv=None):
             p.add_argument("--threads", type=int, default=8)
             p.add_argument("--image-tokens", type=int, default=0,
                            help="the engine's budget (default: the file's)")
+        p.add_argument("--dtype", choices=("f32", "bf16"), default="f32",
+                       help="transformers' dtype: bf16, the checkpoint's own, when f32 does not fit")
+        p.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
         p.add_argument("--pixels", choices=("hf", "pinfer"), default="hf")
         p.add_argument("--max-pixels", type=int, default=262144)
         p.add_argument("--pinfer-module", default="pinfer_tools.ref_qwen35_vision")
