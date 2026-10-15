@@ -171,6 +171,11 @@ Two measurements, both paired against f32 and both taken over images:
     f32.jsonl` counts what f32 gets right and the build gets wrong, and the
     OCR ladder per text size.
 
+A model whose float32 does not fit the card takes `--dtype bf16`, the
+checkpoint's own dtype, which is the weaker reference: its answers are
+bf16 arithmetic's, so a build is held to them and not to the model in
+float32 (Qwen3.5-9B's is 38.6 GB). `--device cpu` runs either on the host.
+
 The pixels are an argument (`--pixels hf|pinfer`): the reference answers
 must be sampled from the pixels the engine will see, and every output line
 carries the resized size and the FNV-1a digest pn_vision_encode keys its

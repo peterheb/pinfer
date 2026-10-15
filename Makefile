@@ -506,7 +506,11 @@ check-kind: pinfer
 # images the check makes itself (tests/visionenc.py says which and why),
 # and the reference against transformers when the checkpoint is here. A file
 # with no vision tower is skipped with a line, which is every text-only file.
-# <model file>:<checkpoint directory name>
+# <model file>:<checkpoint directory name>. The 2B, 4B and 9B files pass it
+# too, in 8.9, 11.4 and 13.6 minutes on the desktop under load with their
+# checkpoints (2026-10-15), too long for every `make check`:
+#   make check-vision-enc VISION_ENC_MODELS="qwen3.5-2b.pnf:Qwen3.5-2B \
+#     qwen3.5-4b.pnf:Qwen3.5-4B qwen3.5-9b.pnf:Qwen3.5-9B"
 VISION_ENC_MODELS := qwen3.5-0.8b.pnf:Qwen3.5-0.8B
 
 check-vision-enc: $(B)tests/visenc$(EXE)
