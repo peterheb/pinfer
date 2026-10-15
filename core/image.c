@@ -192,7 +192,7 @@ int pn_image_decode(const uint8_t *buf, size_t len, uint32_t max_pixels, uint8_t
 /* How big a picture this machine decodes, and how big a file it reads one
  * from. Neither is a flag: the board and udecode's measured costs decide
  * (tests/imagebench.py on pi5c, a Pi 5, and pi3, a Pi 3, 2026-10-15, udecode
- * 6e7f2e3; README's Images section has the table).
+ * 5050167; README's Images section has the table).
  *
  * Pixels are the memory. udecode holds at most UDECODE_MAX_BYTES_PER_PIXEL
  * (16) bytes a pixel of the cap it is given, checked before it allocates,
@@ -210,8 +210,8 @@ int pn_image_decode(const uint8_t *buf, size_t len, uint32_t max_pixels, uint8_t
  * The floor, 12 Mi-pixel: a phone's photo (4032 x 3024) reads on any board
  * that runs a vision model at all, because refusing one makes the model
  * useless there. A 3.9 MB one decodes in 0.37 s in 103 MB on the Pi 5 and
- * 1.42 s on the Pi 3. The slowest files at the floor take 1.02 s on the
- * Pi 5 (a 16-bit RGBA Adam7 PNG, Paeth-filtered throughout; 4.25 s on the
+ * 1.42 s on the Pi 3. The slowest files at the floor take 1.01 s on the
+ * Pi 5 (a 16-bit RGBA Adam7 PNG, Paeth-filtered throughout; 4.24 s on the
  * Pi 3) and 6.1 s on the Pi 3 (a progressive JPEG of sixteen passes), in
  * 157-162 MB. Where that
  * is more than the board has to spare, the model's pages are read back in

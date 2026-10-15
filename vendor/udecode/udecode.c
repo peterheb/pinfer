@@ -1,7 +1,7 @@
 /* vendor/udecode: udecode, a PNG and JPEG decoder, vendored into pinfer
  * unchanged below this comment.
  *
- *   Source:   ~/udecode @ 6e7f2e3 (2026-10-15). TODO: name the public
+ *   Source:   ~/udecode @ 5050167 (2026-10-15). TODO: name the public
  *             repository here once it is published.
  *   Licence:  permissive, Apache-2.0-compatible (upstream licence file
  *             pending).
@@ -16,7 +16,10 @@
  *             its tables from locals again) the same suite and about 26
  *             million more; at 6e7f2e3 (inflate kept out of line, which is
  *             what undid 88a69f3's PNG slowdown on the Pis) the same suite
- *             and about 14 million more. Output bit for bit Pillow
+ *             and about 14 million more; at 5050167 (png_decode's budget
+ *             arithmetic moved into a helper, for be05200's slowdown on the
+ *             Pi 3) the same suite, its make test, and about 14 million
+ *             more. Output bit for bit Pillow
  *             12.3 / libjpeg-turbo 3.1.4.1 for JPEG and libpng for PNG. Here,
  *             tests/imagecheck.py holds what pinfer makes of its output to
  *             Pillow and to transformers' processor.
@@ -424,14 +427,40 @@ static uint8_t png_paeth(int a, int b, int c) {
     return (uint8_t)(pb <= pc ? b : c);
 }
 
+/* Adam7 interlacing: starting column/row and column/row step of each of the
+ * seven passes (pass 0 alone is a non-interlaced image). */
+static const uint8_t adam7_x0[7] = {0, 4, 0, 2, 0, 1, 0};
+static const uint8_t adam7_dx[7] = {8, 8, 4, 4, 2, 2, 1};
+static const uint8_t adam7_y0[7] = {0, 0, 4, 0, 2, 0, 1};
+static const uint8_t adam7_dy[7] = {8, 8, 8, 4, 4, 2, 2};
+
+/* Inflated scanline bytes of a PNG: a filter byte plus the packed samples per
+ * row, summed over the Adam7 passes. Kept out of line and called from both the
+ * IHDR budget check and the buffer allocation, so that neither the arithmetic
+ * nor a long-lived total adds register pressure to png_decode's per-pixel loops
+ * (measured to cost ~9% on an in-order ARM core otherwise). */
+static UDECODE_NOINLINE uint64_t png_raw_bytes(uint32_t width, uint32_t height,
+                                               uint32_t bpp_bits, int interlace) {
+    uint64_t total = 0;
+    int np = interlace ? 7 : 1, p;
+    for (p = 0; p < np; p++) {
+        uint32_t x0 = interlace ? adam7_x0[p] : 0u;
+        uint32_t dx = interlace ? adam7_dx[p] : 1u;
+        uint32_t y0 = interlace ? adam7_y0[p] : 0u;
+        uint32_t dy = interlace ? adam7_dy[p] : 1u;
+        uint32_t pw = (width  > x0) ? (width  - x0 + dx - 1u) / dx : 0u;
+        uint32_t ph = (height > y0) ? (height - y0 + dy - 1u) / dy : 0u;
+        if (pw > 0 && ph > 0) {
+            total += (uint64_t)ph * (1u + (((uint64_t)pw * bpp_bits + 7u) / 8u));
+        }
+    }
+    return total;
+}
+
 static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t max_pixels,
                                    udecode_image_t *out) {
     static const uint8_t png_sig[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
     static const uint8_t channels_tab[7] = {1, 0, 3, 1, 2, 0, 4};
-    static const uint8_t adam7_x0[7] = {0, 4, 0, 2, 0, 1, 0};
-    static const uint8_t adam7_dx[7] = {8, 8, 4, 4, 2, 2, 1};
-    static const uint8_t adam7_y0[7] = {0, 0, 4, 0, 2, 0, 1};
-    static const uint8_t adam7_dy[7] = {8, 8, 8, 4, 4, 2, 2};
 
     size_t pos = 8;
     uint32_t width = 0, height = 0;
@@ -444,8 +473,7 @@ static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t ma
 
     uint8_t *idat_buf = NULL;
     size_t idat_size = 0, idat_cap = 0;
-    uint64_t total_raw = 0;    /* inflated scanline bytes, summed over passes */
-    size_t idat_budget = 0;    /* ceiling on the IDAT copy held beside them */
+    size_t idat_budget = 0;    /* ceiling on the IDAT copy held beside the scanlines */
     uint8_t *raw_buf = NULL;
     uint8_t *rgba = NULL;
     udecode_status_t status = UDECODE_ERR_CORRUPT;
@@ -508,29 +536,18 @@ static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t ma
              * is the larger of the IDAT copy held beside the inflated scanlines,
              * and those scanlines held beside the RGBA output (the IDAT copy is
              * freed first); both must fit max_pixels * UDECODE_MAX_BYTES_PER_PIXEL.
-             * A narrow 16-bit frame makes total_raw large relative to width *
-             * height, which is why the pixel count alone is not the bound. */
+             * A narrow 16-bit frame makes the scanlines large relative to
+             * width * height, which is why the pixel count alone is not the
+             * bound. The scanline total is recomputed cheaply at allocation time
+             * rather than kept live across the chunk loop. */
             {
-                uint32_t nch = channels_tab[color_type];
-                uint32_t bpp_bits = nch * (uint32_t)bit_depth;
+                uint32_t bpp_bits  = channels_tab[color_type] * (uint32_t)bit_depth;
                 uint64_t out_bytes = (uint64_t)width * (uint64_t)height * 4u;
-                uint64_t budget = (uint64_t)max_pixels * UDECODE_MAX_BYTES_PER_PIXEL;
-                int np = interlace ? 7 : 1, pp;
-
-                for (pp = 0; pp < np; pp++) {
-                    uint32_t x0 = interlace ? adam7_x0[pp] : 0u;
-                    uint32_t dx = interlace ? adam7_dx[pp] : 1u;
-                    uint32_t y0 = interlace ? adam7_y0[pp] : 0u;
-                    uint32_t dy = interlace ? adam7_dy[pp] : 1u;
-                    uint32_t pw = (width > x0)  ? (width - x0 + dx - 1u) / dx : 0u;
-                    uint32_t ph = (height > y0) ? (height - y0 + dy - 1u) / dy : 0u;
-                    if (pw > 0 && ph > 0) {
-                        total_raw += (uint64_t)ph * (1u + (((uint64_t)pw * bpp_bits + 7u) / 8u));
-                    }
-                }
-                if (total_raw > SIZE_MAX) { status = UDECODE_ERR_LIMITS; goto fail; }
-                if (total_raw + out_bytes > budget) { status = UDECODE_ERR_LIMITS; goto fail; }
-                idat_budget = (size_t)(budget - total_raw);
+                uint64_t budget    = (uint64_t)max_pixels * UDECODE_MAX_BYTES_PER_PIXEL;
+                uint64_t raw       = png_raw_bytes(width, height, bpp_bits, interlace);
+                if (raw > SIZE_MAX) { status = UDECODE_ERR_LIMITS; goto fail; }
+                if (raw + out_bytes > budget) { status = UDECODE_ERR_LIMITS; goto fail; }
+                idat_budget = (size_t)(budget - raw);
             }
             has_ihdr = 1;
         } else if (ctype == 0x504C5445u /* PLTE */) {
@@ -607,13 +624,14 @@ static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t ma
         uint32_t filter_stride = (bpp_bits + 7u) / 8u;
         uint16_t sample_mask = (uint16_t)((1u << bit_depth) - 1u);
         int num_passes = interlace ? 7 : 1;
+        uint64_t total_raw = png_raw_bytes(width, height, bpp_bits, interlace);
         size_t raw_off = 0;
         int p;
 
-        /* total_raw and the budget were settled when IHDR was read; the RGBA
-         * buffer waits until the compressed data is freed, so the peak is the
-         * larger of IDAT + scanlines and scanlines + RGBA, both already weighed
-         * against max_pixels * UDECODE_MAX_BYTES_PER_PIXEL. */
+        /* The budget was settled from this same png_raw_bytes value when IHDR
+         * was read; the RGBA buffer waits until the compressed data is freed, so
+         * the peak is the larger of IDAT + scanlines and scanlines + RGBA, both
+         * already weighed against max_pixels * UDECODE_MAX_BYTES_PER_PIXEL. */
         raw_buf = (uint8_t *)malloc((size_t)total_raw);
         if (!raw_buf) { status = UDECODE_ERR_NOMEM; goto fail; }
         status = zlib_decompress(idat_buf, idat_size, raw_buf, (size_t)total_raw);

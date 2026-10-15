@@ -1076,8 +1076,8 @@ performance governor, never throttled; pi3, a Pi 3B+; 2026-10-15; best of
 | a phone's photo, 4032 x 3024 JPEG, 4:2:0 at quality 92 | 3.9 MB | 0.37 s, 103 MB | 1.42 s, 104 MB |
 | the same, progressive | 3.5 MB | 0.48 s, 103 MB | 1.91 s, 103 MB |
 | a 4K screenshot, 3840 x 2160 PNG | 0.8 MB | 0.21 s, 58 MB | 0.72 s, 58 MB |
-| the photo as an RGB PNG (past the floor's file cap) | 20.1 MB | 1.13 s, 102 MB | 3.49 s, 102 MB |
-| 12 Mi-pixel, 16-bit RGBA Adam7 PNG, Paeth throughout | 8.5 MB | 1.02 s, 161 MB | 4.25 s, 162 MB |
+| the photo as an RGB PNG (past the floor's file cap) | 20.1 MB | 1.12 s, 102 MB | 3.51 s, 102 MB |
+| 12 Mi-pixel, 16-bit RGBA Adam7 PNG, Paeth throughout | 8.5 MB | 1.01 s, 161 MB | 4.24 s, 162 MB |
 | 12 Mi-pixel, progressive JPEG of sixteen passes | 0.08 MB | 0.93 s, 157 MB | 6.11 s, 157 MB |
 | 12 Mi-pixel, progressive CMYK 4:4:4 | 0.3 MB | 0.37 s, 194 MB | 2.15 s, 194 MB |
 | 48 Mi-pixel, the 16-bit PNG | 39.4 MB | 4.35 s, 615 MB | - |
@@ -1089,15 +1089,16 @@ performance governor, never throttled; pi3, a Pi 3B+; 2026-10-15; best of
 | 12 MiB of IDAT past the end of the zlib stream | 12.6 MB | 0.07 s | 0.16 s |
 | 12 MiB of one JPEG Huffman table, defined again and again | 12.6 MB | 0.01 s, 13 MB | 0.05 s, 13 MB |
 
-udecode 6e7f2e3 for the photo PNG, 16-bit PNG and Deflate rows (medians
-of 5 runs on the Pi 5 and 9 on the Pi 3, interleaved with bfb94b4's, the
-same flags, spread under 1%), bfb94b4 for the JPEG rows, whose decoder the
-commits between did not touch. bfb94b4 built the fixed Huffman tables for
-every block, so 12 MiB of empty fixed-code blocks took 17.3 s and 63.4 s
-there and held the file cap at 12 MiB. Against it 6e7f2e3 reads the photo
-PNG 1.7% slower on the Pi 5 and 0.4% faster on the Pi 3, the 16-bit PNG
-3% faster on the Pi 5 and 8.9% slower on the Pi 3 (3.90 s there), the
-last from be05200's changes to the PNG decoder.
+udecode 5050167 for the photo and 16-bit PNG rows, 6e7f2e3 for the
+Deflate ones (the inflate code is the same in both), medians of 5 or 9
+runs interleaved with bfb94b4's under the same flags, spread under 1%;
+bfb94b4 for the JPEG rows, whose decoder the commits between did not
+touch. bfb94b4 built the fixed Huffman tables for every block, so 12 MiB
+of empty fixed-code blocks took 17.3 s and 63.4 s there and held the file
+cap at 12 MiB. Against it 5050167 reads the photo PNG 1.5% slower on the
+Pi 5 and at the same speed on the Pi 3, and the 16-bit PNG 4.8% faster on
+the Pi 5 and 8.7% slower on the Pi 3 (3.90 s there), the last since
+be05200's changes to the PNG decoder.
 
 The 16-bit Adam7 PNG, every row Paeth-filtered, and the progressive JPEG
 of sixteen passes are the slowest decodes udecode has per pixel; the empty
