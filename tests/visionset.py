@@ -47,7 +47,7 @@ VQA's own accuracy of 1.
 Everything downloaded lands under OUT/dl (metadata) and OUT/src (images) and
 is treated as data: this script is never run from inside OUT. A second run
 reuses what is there, so the set is downloaded once. The canonical inputs are
-OUT/img/*.ppm, the engine's one image format (real images are stored at
+OUT/img/*.ppm, the pixels themselves with no decoder between (real images are stored at
 TextVQA's recorded size, or COCO's own, which is at most 640 px a side), and
 OUT/set.jsonl lists each image with its prompts and questions; MANIFEST.tsv
 is the same as a table with the licence and attribution of every file.

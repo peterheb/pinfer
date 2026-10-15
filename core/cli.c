@@ -171,18 +171,26 @@ static const char *const gs_key[GS_N] =
 enum { SRC_DEFAULT = PN_GEN_DEFAULT, SRC_FILE = PN_GEN_FILE,
        SRC_FILE_THINK = PN_GEN_FILE_THINK, SRC_ENV, SRC_ARGV };
 
-/* A turn's images before they are read, in the order their placeholders
- * come: .ppm paths from --image or /image, and the image_urls of a
- * --messages file (data: URLs, or on the command line a path as well). */
+/* A turn's images before they are encoded, in the order their placeholders
+ * come: paths (a JPEG, a PNG or a PPM) from --image or /image, and the
+ * image_urls of a --messages file (data: URLs, or on the command line a path
+ * as well). /image reads its picture as it is typed, so a file that will not
+ * read is said then and the chat goes on; `rgb` keeps what it read. */
 #define MAX_IMAGES 16
-typedef struct { char *src[MAX_IMAGES]; int n; } image_list;
+typedef struct {
+    char *src[MAX_IMAGES];
+    uint8_t *rgb[MAX_IMAGES];
+    uint32_t w[MAX_IMAGES], h[MAX_IMAGES];
+    int n;
+} image_list;
 
 static void image_add(image_list *il, const char *src) {
     if (il->n == MAX_IMAGES) pn_die("more than %d images in one prompt", MAX_IMAGES);
+    il->rgb[il->n] = NULL;
     il->src[il->n++] = strdup(src);
 }
 static void image_clear(image_list *il) {
-    for (int i = 0; i < il->n; i++) free(il->src[i]);
+    for (int i = 0; i < il->n; i++) { free(il->src[i]); free(il->rgb[i]); }
     il->n = 0;
 }
 
@@ -283,11 +291,10 @@ static void usage(void) {
 "              assistant tool_calls included\n"
 "  --tools F   with --messages: an OpenAI-style JSON array of tools, rendered\n"
 "              into the prompt the way the server renders a request's\n"
-"  --image F   a binary PPM (P6) shown to the model ahead of the prompt, or\n"
-"              of the first chat turn; repeat it for more than one. In a\n"
-"              chat, /image F attaches one to the next turn. Needs a file\n"
-"              converted with its vision tower (Qwen3.5). ImageMagick\n"
-"              writes one: magick photo.jpg photo.ppm\n"
+"  --image F   a JPEG, PNG or binary PPM (P6) shown to the model ahead of\n"
+"              the prompt, or of the first chat turn; repeat it for more\n"
+"              than one. In a chat, /image F attaches one to the next turn.\n"
+"              Needs a file converted with its vision tower (Qwen3.5)\n"
 "  --image-tokens N  the most tokens one image becomes (default: the file's,\n"
 "              v.max_tokens). More reads finer text and costs encode time\n"
 "              that grows faster than N; fewer is quicker\n"
@@ -608,21 +615,23 @@ static char *with_images(const pn_model *m, const char *text, int n_img) {
  * prompt starts, plus where its pads begin. On the command line a reason is
  * the whole of handling a failure, so every one dies with its own. */
 static int attach_images(pn_model *m, pn_ctx *c, int32_t *toks, int n, int cap,
-                         const image_list *il) {
+                         image_list *il) {
     if (!il->n) return n;
     refuse_images(m, il);
     pn_image_embeds e[MAX_IMAGES];
     uint32_t at[MAX_IMAGES];
-    char why[320];
+    char why[400];
+    uint32_t most = pn_image_max_pixels(m);
     for (int i = 0; i < il->n; i++) {
         uint8_t *rgb;
         uint32_t w, h;
         const char *s = il->src[i];
-        if (!strncmp(s, "data:", 5)) {
-            if (pn_image_from_url(s, &rgb, &w, &h, why, sizeof why))
-                pn_die("image %d: %s", i + 1, why);
-        } else if (pn_image_read_ppm(s, &rgb, &w, &h)) {
-            exit(1);
+        if (il->rgb[i]) {
+            rgb = il->rgb[i]; w = il->w[i]; h = il->h[i];
+            il->rgb[i] = NULL;
+        } else if (!strncmp(s, "data:", 5) ? pn_image_from_url(s, most, &rgb, &w, &h, why, sizeof why)
+                                           : pn_image_read(s, most, &rgb, &w, &h, why, sizeof why)) {
+            pn_die("image %d: %s", i + 1, why);
         }
         pn_image img = { w, h, rgb };
         if (pn_image_embed(m, &img, &e[i], why, sizeof why)) pn_die("image %d: %s", i + 1, why);
@@ -963,7 +972,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
                 m.hdr.name, CMD("/new"), thk, CMD("/quit"), eof,
                 CMD("Ctrl-C"), always ? " This model always reasons." : "",
                 pn_model_has_vision(&m) ? "\n" : "",
-                pn_model_has_vision(&m) ? CMD("/image photo.ppm") : "",
+                pn_model_has_vision(&m) ? CMD("/image photo.jpg") : "",
                 pn_model_has_vision(&m) ? " shows it a picture with the next turn." : "");
         #undef CMD
         for (;;) {
@@ -995,14 +1004,29 @@ static int cmd_model(int argc, char **argv, int force_chat) {
                         fprintf(stderr, "%s takes text only\n", m.hdr.name);
                         continue;
                     }
+                    char why[400];
+                    uint8_t *px;
+                    uint32_t w, h;
+                    if (o.images.n == MAX_IMAGES) {
+                        fprintf(stderr, "at most %d images in one turn\n", MAX_IMAGES);
+                        continue;
+                    }
+                    if (pn_image_read(line + 7, pn_image_max_pixels(&m), &px, &w, &h,
+                                      why, sizeof why)) {
+                        fprintf(stderr, "%s\n", why);
+                        continue;
+                    }
                     image_add(&o.images, line + 7);
+                    o.images.rgb[o.images.n - 1] = px;
+                    o.images.w[o.images.n - 1] = w;
+                    o.images.h[o.images.n - 1] = h;
                     fprintf(stderr, "[%d image%s for the next turn]\n", o.images.n,
                             o.images.n > 1 ? "s" : "");
                     continue;
                 }
                 fprintf(stderr, "unknown command %s. Commands: /new (/reset, /clear), %s%s/quit (/exit).\n",
                         line, can_think && !always ? "/think, " : "",
-                        pn_model_has_vision(&m) ? "/image FILE.ppm, " : "");
+                        pn_model_has_vision(&m) ? "/image FILE, " : "");
                 continue;
             }
 
@@ -1456,8 +1480,8 @@ static int cmd_logits(int argc, char **argv) {
         fprintf(stderr,
             "usage: pinfer logits <model.pnf> \"text\" [--top K] [--all] [--json]\n"
             "       pinfer logits <model.pnf> --ids 1,2,3 [--top K] [--dump f.npy]\n"
-            "       pinfer logits <model.pnf> --messages chat.json [--image F.ppm]\n"
-            "       pinfer logits <model.pnf> \"text\" [--image F.ppm] --reply 1,2,3\n"
+            "       pinfer logits <model.pnf> --messages chat.json [--image F]\n"
+            "       pinfer logits <model.pnf> \"text\" [--image F] --reply 1,2,3\n"
             "                     [--dump-nll f]\n"
             "\n"
             "--ids skips the tokenizer, which is how a numpy reference is fed:\n"

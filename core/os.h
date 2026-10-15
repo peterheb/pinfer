@@ -21,6 +21,9 @@ size_t pn_page_size(void);                  /* what a mapping hint rounds to */
 
 int   pn_os_cores(void);        /* physical cores, not SMT siblings */
 void  pn_os_yield(void);        /* give the core to another thread, briefly */
+/* Bytes of RAM the system could hand out now without swapping, page cache
+ * it would drop included (Linux's MemAvailable); 0 when it will not say. */
+size_t pn_os_mem_available(void);
 
 /* The terminal. */
 void  pn_console_init(void);    /* bytes in and out untranslated, UTF-8 */
@@ -38,6 +41,7 @@ int   pn_sock_recv(int fd, char *b, size_t n);         /* -1: see would_block */
 int   pn_sock_would_block(void);                       /* after a -1 */
 void  pn_sock_blocking(int fd, int send_timeout_s);    /* for the answer */
 void  pn_sock_close(int fd);
+void  pn_sock_shut_wr(int fd);  /* no more to send: the peer reads an end */
 /* Wait up to `ms` for any of `fd` to be readable; ready[i] says which. */
 int   pn_sock_wait(const int *fd, int *ready, int n, int ms);
 

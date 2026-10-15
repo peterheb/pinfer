@@ -99,6 +99,14 @@ int pn_os_cores(void) {
 /* sched_yield's twin: run another ready thread if there is one, else return. */
 void pn_os_yield(void) { SwitchToThread(); }
 
+/* ---------------------------------------------------------------- memory -- */
+
+/* Available physical memory counts the standby list, Windows' page cache. */
+size_t pn_os_mem_available(void) {
+    MEMORYSTATUSEX ms = { .dwLength = sizeof ms };
+    return GlobalMemoryStatusEx(&ms) ? (size_t)ms.ullAvailPhys : 0;
+}
+
 /* ------------------------------------------------------------ terminal -- */
 
 const char *pn_eof_key = "Ctrl-Z";
@@ -235,6 +243,8 @@ void pn_sock_blocking(int fd, int send_timeout_s) {
 }
 
 void pn_sock_close(int fd) { closesocket((SOCKET)fd); }
+
+void pn_sock_shut_wr(int fd) { shutdown((SOCKET)fd, SD_SEND); }
 
 int pn_sock_wait(const int *fd, int *ready, int n, int ms) {
     WSAPOLLFD pf[64];
