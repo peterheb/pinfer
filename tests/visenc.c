@@ -1,7 +1,7 @@
 /* One image through a file's vision tower, for the checks and the timing
  * table: the grid, the digest, the time, and on request every intermediate.
  *
- *     ./tests/visenc model.pnf image.ppm [--budget N] [--dump DIR]
+ *     ./tests/visenc model.pnf image [--budget N] [--dump DIR]
  *                    [--runs R] [--threads N] [--text-ctx N]
  *
  * --dump writes each stage the encoder taps (core/vision.h: patches, embed,
@@ -47,7 +47,7 @@ static void tap(const char *stage, const float *x, size_t rows, size_t cols) {
 
 int main(int argc, char **argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s model.pnf image.ppm [--budget N] [--dump DIR] "
+        fprintf(stderr, "usage: %s model.pnf image [--budget N] [--dump DIR] "
                 "[--runs R] [--threads N] [--text-ctx N [--prefill]]\n", argv[0]);
         return 2;
     }
@@ -73,7 +73,11 @@ int main(int argc, char **argv) {
     pn_vision_set_budget(&m, budget);
     uint8_t *rgb;
     uint32_t w, h, gh, gw;
-    if (pn_image_read_ppm(argv[2], &rgb, &w, &h)) return 1;
+    char why[320];
+    if (pn_image_read(argv[2], pn_image_max_pixels(&m), &rgb, &w, &h, why, sizeof why)) {
+        fprintf(stderr, "visenc: %s\n", why);
+        return 1;
+    }
     if (pn_vision_grid(&m, w, h, &gh, &gw)) return 1;
     pn_image img = { w, h, rgb };
     pn_vision_tap = tap;

@@ -1,8 +1,11 @@
 /* The text half of image input: everything between "here are some pixels"
  * and "here are n rows for the pad tokens", except the encoder itself.
  *
- *   - reading pixels: binary PPM (P6) from a file or from memory, and an
- *     OpenAI image_url, which here is a data: URL and never a fetch;
+ *   - reading pixels: a JPEG, a PNG or a binary PPM (P6), from a file or
+ *     from memory, and an OpenAI image_url, which here is a data: URL and
+ *     never a fetch. JPEG and PNG are decoded by udecode (vendor/udecode),
+ *     and what comes out is turned upright and made opaque the way the
+ *     model's own processor would see it;
  *   - turning them into rows: pn_vision_encode, or rows dumped for exactly
  *     these pixels when PN_IMAGE_EMBEDS says where (the test path);
  *   - the placeholder: a template renders one pad token per image, and the
@@ -12,6 +15,8 @@
  * moves - is core/forward.c's ("images"), because it is the forward pass.
  */
 #include "pinfer.h"
+#include "os.h"
+#include "../vendor/udecode/udecode.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,12 +46,10 @@ static int ppm_field(const uint8_t *b, size_t len, size_t *i, uint32_t *out) {
     return 0;
 }
 
-/* The largest image read at all. Far past any encoder's budget, so it only
- * bounds what a malformed header can make this allocate. */
-#define PN_IMAGE_MAX_PIXELS (64u << 20)
-
-int pn_image_parse_ppm(const uint8_t *buf, size_t len, uint8_t **rgb,
-                       uint32_t *w, uint32_t *h, const char **why) {
+/* PPM is raw, so it is held to the pixel cap like the others (the caps,
+ * below) and what it costs is the size of the file itself. */
+static int parse_ppm(const uint8_t *buf, size_t len, uint32_t max_pixels, uint8_t **rgb,
+                     uint32_t *w, uint32_t *h, const char **why) {
     size_t i = 2;
     uint32_t mx;
     *rgb = NULL;
@@ -59,8 +62,8 @@ int pn_image_parse_ppm(const uint8_t *buf, size_t len, uint8_t **rgb,
         *why = "PPM header is cut short";
         return -1;
     }
-    if (!*w || !*h || (uint64_t)*w * *h > PN_IMAGE_MAX_PIXELS) {
-        *why = "PPM is empty or over 64 Mpixel";
+    if (!*w || !*h || (uint64_t)*w * *h > max_pixels) {
+        *why = "PPM is empty or bigger than this machine reads";
         return -1;
     }
     /* two bytes a sample past 255, which nothing that writes PPM for a
@@ -79,24 +82,210 @@ int pn_image_parse_ppm(const uint8_t *buf, size_t len, uint8_t **rgb,
     return 0;
 }
 
-int pn_image_read_ppm(const char *path, uint8_t **rgb, uint32_t *w, uint32_t *h) {
+/* ------------------------------------------------------- JPEG and PNG -- */
+
+/* udecode (vendor/udecode) hands back RGBA as the file stores it. What the
+ * model's processor is shown is transformers' load_image: PIL's
+ * ImageOps.exif_transpose, then convert("RGB"). Both happen here, in one
+ * pass from RGBA into RGB.
+ *
+ * Orientation. A phone writes the sensor's rows and an EXIF tag saying how
+ * to turn them, and exif_transpose turns them: 2 mirrors, 3 turns half way,
+ * 4 flips, 5 transposes, 6 turns a quarter clockwise, 7 transposes across
+ * the other diagonal, 8 turns a quarter anticlockwise. Each is a walk over
+ * the source: output pixel (x, y) is source pixel base + x*dx + y*dy, and
+ * 5-8 swap the sides. tests/imagecheck.py holds all eight to Pillow.
+ *
+ * Alpha. convert("RGB") drops it and keeps whatever colour sits under a
+ * transparent pixel, which in a logo or an exported diagram is usually
+ * black: the model would be shown a black square where every viewer and
+ * browser shows the picture on a light page. So a pixel is laid on white
+ * instead, c*a/255 + 255*(1 - a/255) to the nearest integer, which is
+ * (c*a + 255*(255 - a) + 127) / 255 in integers: exact, because 255 is odd
+ * and the true quotient never lands on a half. It is also bit for bit what
+ * Pillow's paste(im, mask=alpha) and alpha_composite onto white give
+ * (tests/imagecheck.py checks all 65536 pairs of c and a), and an opaque
+ * pixel comes out as it went in. This is the one place pinfer departs from
+ * transformers on purpose, and only for a file with real alpha: a PNG with
+ * an alpha channel or a tRNS chunk. JPEG has none. */
+static void upright_rgb(const uint8_t *rgba, uint32_t w, uint32_t h, int orientation,
+                        uint8_t *rgb, uint32_t *ow, uint32_t *oh) {
+    const ptrdiff_t W = w, H = h;
+    const struct { ptrdiff_t base, dx, dy; } walk[9] = {
+        [1] = { 0,               1,  W }, [2] = { W - 1,            -1,  W },
+        [3] = { W * H - 1,      -1, -W }, [4] = { (H - 1) * W,       1, -W },
+        [5] = { 0,               W,  1 }, [6] = { (H - 1) * W,      -W,  1 },
+        [7] = { H * W - 1,      -W, -1 }, [8] = { W - 1,             W, -1 },
+    };
+    if (orientation < 1 || orientation > 8) orientation = 1;
+    *ow = orientation >= 5 ? h : w;
+    *oh = orientation >= 5 ? w : h;
+    const ptrdiff_t dx = 4 * walk[orientation].dx;
+    for (uint32_t y = 0; y < *oh; y++) {
+        const uint8_t *s = rgba + 4 * (walk[orientation].base + (ptrdiff_t)y * walk[orientation].dy);
+        uint8_t *d = rgb + (size_t)y * *ow * 3;
+        for (uint32_t x = 0; x < *ow; x++, s += dx, d += 3) {
+            uint32_t a = s[3];
+            for (int c = 0; c < 3; c++)
+                d[c] = a == 255 ? s[c] : (uint8_t)((s[c] * a + 255 * (255 - a) + 127) / 255);
+        }
+    }
+}
+
+/* What a refused file is, said so the person holding it knows what to do. */
+static void decode_why(udecode_status_t st, int fmt, uint32_t max_pixels, char *why, size_t n) {
+    const char *kind = fmt == UDECODE_FMT_PNG ? "PNG" : "JPEG";
+    if (st == UDECODE_ERR_UNSUPPORTED)
+        snprintf(why, n, fmt == UDECODE_FMT_JPEG
+                 ? "a kind of JPEG this decoder does not read (arithmetic-coded, 12-bit, "
+                   "lossless, or uneven chroma sampling): save it again as an ordinary JPEG"
+                 : "a kind of PNG this decoder does not read: save it again");
+    else if (st == UDECODE_ERR_LIMITS)
+        snprintf(why, n, "the %s is bigger than this machine decodes: %.1f Mpixel and %u "
+                         "pixels a side at most", kind, max_pixels / 1e6, UDECODE_MAX_DIMENSION);
+    else if (st == UDECODE_ERR_NOMEM)
+        snprintf(why, n, "out of memory decoding the %s", kind);
+    else
+        snprintf(why, n, "the %s is damaged or cut short", kind);
+}
+
+/* The formats a browser shows that this reads none of, named in the
+ * refusal, so "convert it" says from what. */
+static const char *other_format(const uint8_t *b, size_t n) {
+    if (n >= 12 && !memcmp(b, "RIFF", 4) && !memcmp(b + 8, "WEBP", 4)) return "a WebP";
+    if (n >= 6 && !memcmp(b, "GIF8", 4)) return "a GIF";
+    if (n >= 2 && b[0] == 'B' && b[1] == 'M') return "a BMP";
+    if (n >= 12 && !memcmp(b + 4, "ftyp", 4))
+        return !memcmp(b + 8, "avif", 4) || !memcmp(b + 8, "avis", 4) ? "an AVIF" : "a HEIC";
+    if (n >= 4 && (!memcmp(b, "II*\0", 4) || !memcmp(b, "MM\0*", 4))) return "a TIFF";
+    return "not an image file this reads";
+}
+
+int pn_image_decode(const uint8_t *buf, size_t len, uint32_t max_pixels, uint8_t **rgb,
+                    uint32_t *w, uint32_t *h, char *why, size_t why_n) {
+    *rgb = NULL;
+    if (len >= 2 && buf[0] == 'P' && (buf[1] == '6' || buf[1] == '3')) {
+        const char *bad = "";
+        if (!parse_ppm(buf, len, max_pixels, rgb, w, h, &bad)) return 0;
+        snprintf(why, why_n, "%s", bad);
+        return -1;
+    }
+    int fmt = udecode_detect(buf, len);
+    if (fmt == UDECODE_FMT_UNKNOWN) {
+        snprintf(why, why_n, "%s: convert it to a JPEG, a PNG or a binary PPM (P6)",
+                 other_format(buf, len));
+        return -1;
+    }
+    udecode_image_t img;
+    udecode_status_t st = udecode_decode_ex(buf, len, max_pixels, &img);
+    if (st != UDECODE_OK) { decode_why(st, fmt, max_pixels, why, why_n); return -1; }
+    *rgb = malloc((size_t)img.width * img.height * 3);
+    if (*rgb) upright_rgb(img.rgba, img.width, img.height, img.orientation, *rgb, w, h);
+    else snprintf(why, why_n, "out of memory");
+    udecode_free(&img);
+    return *rgb ? 0 : -1;
+}
+
+/* ------------------------------------------------------------- the caps -- */
+
+/* How big a picture this machine decodes, and how big a file it reads one
+ * from. Neither is a flag: the board and udecode's measured costs decide
+ * (tests/imagebench.py on pi5c, a Pi 5, and pi3, a Pi 3, 2026-10-15;
+ * README's Images section has the table).
+ *
+ * Pixels are the memory. udecode holds at most UDECODE_MAX_BYTES_PER_PIXEL
+ * (16) bytes a pixel of the cap it is given, checked before it allocates,
+ * and the cap is the only thing that bounds it, because a few hundred bytes
+ * of PNG or progressive JPEG can describe a picture of any size. So the cap
+ * is a memory budget over 16, and the budget is half of what the system
+ * could hand out now (MemAvailable) once the model file - mapped, and
+ * needed resident - is taken off. MemAvailable counts the page cache, so the
+ * file comes off whether or not its pages are in yet. The other half is for
+ * what a decode holds beside its pixels (the file, in base64 and decoded, and
+ * a PNG's copy of its IDAT), the encoder after it, and the rest of the board.
+ * A 4 GB Pi 5 with the 0.8B loaded has 3.9 GB available: the ceiling. A Pi 3
+ * has 0.77 GB: the floor.
+ *
+ * The floor, 12 Mi-pixel: a phone's photo (4032 x 3024) reads on any board
+ * that runs a vision model at all, because refusing one makes the model
+ * useless there. A 3.9 MB one decodes in 0.37 s in 103 MB on the Pi 5 and
+ * 1.42 s on the Pi 3. The slowest files at the floor take 1.05 s on the
+ * Pi 5 (a 16-bit RGBA Adam7 PNG, Paeth-filtered throughout) and 6.1 s on
+ * the Pi 3 (a progressive JPEG of sixteen passes), in 157-162 MB. Where that
+ * is more than the board has to spare, the model's pages are read back in
+ * afterwards; nothing is refused.
+ *
+ * The ceiling, 48 Mi-pixel (50.3 Mpixel, so a 50 Mpixel camera mode fits):
+ * time. udecode's work grows with the cap whatever the file's size - 300 kB
+ * of progressive JPEG make sixteen passes over 48 Mi-pixels - and the server
+ * answers nothing else while it decodes. The slowest files there take 3.7 s
+ * (300 kB of sixteen-pass JPEG) and 4.3 s (the 16-bit PNG, at 39 MB past
+ * the file cap) on the Pi 5, in 338 and 615 MB: under twice the 2.4 s the
+ * picture's encode and prefill take after it. */
+#define PN_IMAGE_CAP_MIN (12u << 20)
+#define PN_IMAGE_CAP_MAX (48u << 20)
+
+uint32_t pn_image_max_pixels(const pn_model *m) {
+    size_t avail = pn_os_mem_available(), mapped = m ? m->map_size : 0;
+    uint64_t px = avail > mapped ? (uint64_t)(avail - mapped) / 2 / UDECODE_MAX_BYTES_PER_PIXEL : 0;
+    return px < PN_IMAGE_CAP_MIN ? PN_IMAGE_CAP_MIN : px > PN_IMAGE_CAP_MAX ? PN_IMAGE_CAP_MAX
+                                                                           : (uint32_t)px;
+}
+
+/* The file, 12 MiB, wherever the pixel cap lands. A phone's JPEG is 2-7 MB
+ * and a screenshot's PNG seldom past 5; the PNG of a 12 Mpixel photograph
+ * (20 MB) and some 50 Mpixel JPEGs are over, and the page at / sends those
+ * as PPM. It is held there by time, not memory. A stream of empty
+ * fixed-code Deflate blocks has udecode build two tables every ten bits:
+ * 1.37 us a byte on the Pi 5 and 5.0 on the Pi 3, so 12 MiB takes 17 s and
+ * 63 s, less than a prompt that fills serve's 4096-token context takes to
+ * prefill on either board (23 s, 231 s). Empty dynamic blocks, which bring
+ * their own tables, cost 0.09 and 0.34 us a byte, and JPEG has nothing
+ * like it: 50 MB of one Huffman table defined over and over take 42 ms. So
+ * were udecode to build the fixed tables once, a file of a byte a pixel of
+ * the cap would cost what its pixels do. Memory: the request, its base64
+ * decoded and a PNG's copy of its IDAT hold about four times the file. */
+#define PN_IMAGE_FILE_MAX (12u << 20)
+
+size_t pn_image_max_bytes(void) { return PN_IMAGE_FILE_MAX; }
+
+/* None of that is about a PPM, which is its pixels: three bytes each, and
+ * header room for a comment. */
+static size_t file_limit(const uint8_t *b, size_t n, uint32_t max_pixels) {
+    return n >= 2 && b[0] == 'P' && b[1] == '6' ? 3 * (size_t)max_pixels + 4096 : PN_IMAGE_FILE_MAX;
+}
+
+int pn_image_read(const char *path, uint32_t max_pixels, uint8_t **rgb,
+                  uint32_t *w, uint32_t *h, char *why, size_t why_n) {
+    *rgb = NULL;
     FILE *f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "pinfer: cannot open %s\n", path); return -1; }
+    if (!f) { snprintf(why, why_n, "cannot open %s", path); return -1; }
+    /* one byte past the cap, so a file over it is seen without reading it all */
+    size_t limit = pn_image_max_bytes(), n = 0, cap = 0;
     uint8_t *buf = NULL;
-    size_t n = 0, cap = 0;
+    int oom = 0;
     for (;;) {
-        if (n == cap && !(buf = realloc(buf, cap = cap ? 2 * cap : 1 << 20))) {
-            fclose(f);
-            return -1;
+        if (n == cap) {
+            if (n > limit) break;
+            size_t want = cap ? 2 * cap : 1 << 20;
+            uint8_t *nb = realloc(buf, want > limit + 1 ? limit + 1 : want);
+            if (!nb) { oom = 1; break; }
+            buf = nb;
+            cap = want > limit + 1 ? limit + 1 : want;
         }
         size_t got = fread(buf + n, 1, cap - n, f);
         if (!got) break;
+        if (!n) limit = file_limit(buf, got, max_pixels);
         n += got;
     }
     fclose(f);
-    const char *why = "";
-    int r = pn_image_parse_ppm(buf, n, rgb, w, h, &why);
-    if (r) fprintf(stderr, "pinfer: %s: %s\n", path, why);
+    char bad[240];
+    int r = -1;
+    if (n > limit) snprintf(bad, sizeof bad, "over the %.1f MB a picture's file may be here",
+                            limit / 1e6);
+    else if (oom) snprintf(bad, sizeof bad, "out of memory");
+    else r = pn_image_decode(buf, n, max_pixels, rgb, w, h, bad, sizeof bad);
+    if (r) snprintf(why, why_n, "%s: %s", path, bad);
     free(buf);
     return r;
 }
@@ -132,32 +321,50 @@ static uint8_t *b64_decode(const char *s, size_t *out_n) {
     return out;
 }
 
-int pn_image_from_url(const char *url, uint8_t **rgb, uint32_t *w, uint32_t *h,
-                      char *why, size_t why_n) {
-    static const char want[] = "image/x-portable-pixmap";
+/* The media types a data URL may name. The bytes decide the format, as they
+ * do for Pillow, so a PNG labelled image/jpeg still reads; the type only
+ * turns away what is plainly something else, with a sentence that says so. */
+static const char *const url_types[] = {
+    "image/jpeg", "image/jpg", "image/pjpeg", "image/png", "image/x-portable-pixmap",
+};
+
+int pn_image_from_url(const char *url, uint32_t max_pixels, uint8_t **rgb,
+                      uint32_t *w, uint32_t *h, char *why, size_t why_n) {
     *rgb = NULL;
     if (strncmp(url, "data:", 5)) {
-        snprintf(why, why_n, "image_url must be a data: URL (data:%s;base64,...); "
-                             "this server fetches nothing", want);
+        snprintf(why, why_n, "image_url must be a data: URL (data:image/jpeg;base64,...); "
+                             "this server fetches nothing");
         return -1;
     }
     const char *type = url + 5, *comma = strchr(type, ','), *semi = strchr(type, ';');
     size_t tn = (size_t)((semi && (!comma || semi < comma) ? semi : comma ? comma : type) - type);
-    if (tn != sizeof want - 1 || strncmp(type, want, tn)) {
-        snprintf(why, why_n, "image type %.*s is not read here: send binary PPM (P6) "
-                             "as data:%s;base64,... (the page at / converts any picture "
-                             "the browser can show)", (int)(tn > 40 ? 40 : tn), type, want);
+    int known = 0;
+    for (size_t i = 0; i < sizeof url_types / sizeof *url_types; i++)
+        known |= tn == strlen(url_types[i]) && !strncmp(type, url_types[i], tn);
+    if (!known) {
+        snprintf(why, why_n, "image type %.*s is not read here: send JPEG, PNG or binary PPM "
+                             "(P6) as data:image/jpeg;base64,... (the page at / converts any "
+                             "picture the browser can show)", (int)(tn > 40 ? 40 : tn), type);
         return -1;
     }
     if (!comma || !semi || semi > comma || strncmp(comma - 7, ";base64", 7)) {
-        snprintf(why, why_n, "image_url: a PPM data URL must be base64 (data:%s;base64,...)", want);
+        snprintf(why, why_n, "image_url: a data URL must be base64 (data:%.*s;base64,...)",
+                 (int)tn, type);
         return -1;
     }
-    size_t n;
+    size_t n, limit = 3 * (size_t)max_pixels + 4096;      /* the larger of the two */
+    if (limit < PN_IMAGE_FILE_MAX) limit = PN_IMAGE_FILE_MAX;
+    if (strlen(comma + 1) / 4 * 3 > limit + 3) {
+        snprintf(why, why_n, "image_url: over the %.1f MB a picture's file may be here", limit / 1e6);
+        return -1;
+    }
     uint8_t *bytes = b64_decode(comma + 1, &n);
     if (!bytes) { snprintf(why, why_n, "image_url: the base64 does not decode"); return -1; }
-    const char *bad = "";
-    int r = pn_image_parse_ppm(bytes, n, rgb, w, h, &bad);
+    limit = file_limit(bytes, n, max_pixels);
+    char bad[200];
+    int r = n > limit ? (snprintf(bad, sizeof bad, "over the %.1f MB a picture's file may be here",
+                                  limit / 1e6), -1)
+                      : pn_image_decode(bytes, n, max_pixels, rgb, w, h, bad, sizeof bad);
     if (r) snprintf(why, why_n, "image_url: %s", bad);
     free(bytes);
     return r;

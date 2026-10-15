@@ -21,6 +21,9 @@ size_t pn_page_size(void);                  /* what a mapping hint rounds to */
 
 int   pn_os_cores(void);        /* physical cores, not SMT siblings */
 void  pn_os_yield(void);        /* give the core to another thread, briefly */
+/* Bytes of RAM the system could hand out now without swapping, page cache
+ * it would drop included (Linux's MemAvailable); 0 when it will not say. */
+size_t pn_os_mem_available(void);
 
 /* The terminal. */
 void  pn_console_init(void);    /* bytes in and out untranslated, UTF-8 */

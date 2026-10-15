@@ -228,8 +228,8 @@ def patchify(img, patch, merge, temporal=1):
 
 
 def read_ppm(path):
-    """Binary PPM (P6) at maxval 255 -> uint8 [h][w][3]; the engine's one
-    image format, read the way the engine reads it."""
+    """Binary PPM (P6) at maxval 255 -> uint8 [h][w][3], read the way the
+    engine reads it: the one format that is the pixels with no decoder."""
     with open(path, "rb") as f:
         data = f.read()
     tok, i = [], 0

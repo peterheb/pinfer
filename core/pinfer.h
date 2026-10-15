@@ -482,7 +482,6 @@ typedef struct {
 int  pn_model_has_vision(const pn_model *m);
 int  pn_vision_encode(pn_model *m, const pn_image *img, pn_image_embeds *out); /* 0 ok */
 void pn_image_embeds_free(pn_image_embeds *e);
-int  pn_image_read_ppm(const char *path, uint8_t **rgb, uint32_t *w, uint32_t *h);
 /* The pixel budget the encoder resizes to, and the multiple both sides end
  * up on, so a client can send pixels the resize leaves alone. 0 when the
  * file has no encoder. */
@@ -493,14 +492,29 @@ int  pn_vision_geometry(const pn_model *m, uint32_t *min_pixels,
  * rows. Necessary for image input, and what pn_model_has_vision adds an
  * encoder to. */
 int  pn_model_image_tokens(const pn_model *m);
-/* Binary PPM (P6) from memory; `rgb` is malloc'd. 0 ok, else -1 and `why`. */
-int  pn_image_parse_ppm(const uint8_t *buf, size_t len, uint8_t **rgb,
-                        uint32_t *w, uint32_t *h, const char **why);
-/* An image_url as OpenAI sends one. Only `data:image/x-portable-pixmap` is
- * taken; anything else is -1 with a sentence for the client in `why`.
- * Nothing is ever fetched. */
-int  pn_image_from_url(const char *url, uint8_t **rgb, uint32_t *w, uint32_t *h,
-                       char *why, size_t why_n);
+/* Reading a picture: a JPEG, a PNG or a binary PPM (P6), told apart by its
+ * first bytes, comes out as upright, opaque RGB, [h][w][3] in a malloc'd
+ * `rgb`: turned by its EXIF orientation and laid on white where it is
+ * transparent, which is what the model's processor is shown (core/image.c
+ * says where pinfer and transformers part on the second). 0 ok, else -1
+ * with a sentence for the user or the client in `why`.
+ *
+ * The caps come from the board, not from a flag: pn_image_max_pixels is
+ * the largest picture this machine decodes, from the memory it has once
+ * the model is taken off, and pn_image_max_bytes what a JPEG's or PNG's
+ * file may be; a PPM, which is its pixels, is held to the first alone
+ * (core/image.c has the measurements behind both). */
+uint32_t pn_image_max_pixels(const pn_model *m);
+size_t   pn_image_max_bytes(void);
+int  pn_image_decode(const uint8_t *buf, size_t len, uint32_t max_pixels, uint8_t **rgb,
+                     uint32_t *w, uint32_t *h, char *why, size_t why_n);
+int  pn_image_read(const char *path, uint32_t max_pixels, uint8_t **rgb,
+                   uint32_t *w, uint32_t *h, char *why, size_t why_n);
+/* An image_url as OpenAI sends one: a base64 data URL of one of the three,
+ * read as above. Anything else is -1 and a sentence. Nothing is ever
+ * fetched. */
+int  pn_image_from_url(const char *url, uint32_t max_pixels, uint8_t **rgb,
+                       uint32_t *w, uint32_t *h, char *why, size_t why_n);
 /* pn_vision_encode, unless PN_IMAGE_EMBEDS names a directory of rows dumped
  * for these exact pixels (tests/visionref.py): that is how the text half is
  * tested against transformers with no encoder in the way. */

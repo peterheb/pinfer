@@ -115,13 +115,19 @@ typedef struct {
 
     /* The rows of the last MAX_IMG images, by a hash of the image_url they
      * came in: a chat client sends every picture again with every turn, the
-     * encoder takes seconds over one on a Pi, and a turn that only adds text
-     * should encode nothing. The digest the prefix match keys on comes with
-     * the rows. */
-    struct { char *url; uint64_t key; unsigned long used; pn_image_embeds e; } icache[MAX_IMG];
-    /* The request cap: MAX_REQ, plus MAX_IMG pictures at the encoder's budget
-     * for a file that takes them (see pn_serve_main). */
-    size_t max_req;
+     * decode and the encoder take seconds over one on a Pi, and a turn that
+     * only adds text should do neither. The digest the prefix match keys on
+     * comes with the rows. The URL itself is not kept: a photo's is
+     * megabytes, and eight of them would be most of what a small board can
+     * spare. Its length and FNV-1a 64 stand for it; two different pictures
+     * agree on both with odds of 2^-64, and a client that built a pair to
+     * do so on purpose would only be confusing its own answers. */
+    struct { size_t len; uint64_t key; unsigned long used; pn_image_embeds e; } icache[MAX_IMG];
+    /* The largest picture decoded and its file's bytes (core/image.c's caps,
+     * read once at startup so that what /v1/models says stays true), and
+     * the request cap that follows from them (see pn_serve_main). */
+    uint32_t img_px;
+    size_t   img_bytes, max_req;
 
     int  ls;
     conn cn[MAX_CONN];
@@ -620,38 +626,47 @@ static void cache_drop(server *sv) { sv->prev_n = 0; sv->snap_ok = 0; }
 
 /* The rows for one image_url: the cache's, or decoded and encoded now and
  * cached in the slot no image of this request (`stamp`) is using. NULL, with
- * `why` for the client, when the URL is not a PPM data URL or the encoder
- * cannot take it. */
+ * `why` for the client, when the URL is not a picture this reads or the
+ * encoder cannot take it.
+ *
+ * The decode runs here, on the one thread, beside the encode it feeds. The
+ * loop already answers nothing while a picture is encoded and its rows
+ * prefilled (seconds on a Pi 5 at the 256-token budget), and there is one
+ * context, so another request could only wait for this one whichever
+ * thread decoded; a decode is a fraction of that work for any real photo
+ * (README, Images, has the times). A connection that arrives meanwhile is
+ * held by the kernel's backlog and read when the loop comes back. */
 static const pn_image_embeds *image_rows(server *sv, const char *url, unsigned long stamp,
                                          char *why, size_t why_n) {
     uint64_t key = 0xcbf29ce484222325ull;
-    for (const char *q = url; *q; q++) { key ^= (unsigned char)*q; key *= 0x100000001b3ull; }
+    size_t len = 0;
+    for (const char *q = url; *q; q++, len++) { key ^= (unsigned char)*q; key *= 0x100000001b3ull; }
     int slot = -1;
     for (int i = 0; i < MAX_IMG; i++) {
-        if (sv->icache[i].url && sv->icache[i].key == key && !strcmp(sv->icache[i].url, url)) {
+        if (sv->icache[i].len == len && sv->icache[i].key == key) {
             sv->icache[i].used = stamp;
             return &sv->icache[i].e;
         }
         /* the free slot, else the one used longest ago */
         if (sv->icache[i].used != stamp
-            && (slot < 0 || (sv->icache[slot].url && sv->icache[i].used < sv->icache[slot].used)))
+            && (slot < 0 || (sv->icache[slot].len && sv->icache[i].used < sv->icache[slot].used)))
             slot = i;
     }
     if (slot < 0) { snprintf(why, why_n, "more than %d images", MAX_IMG); return NULL; }
     uint8_t *rgb;
     uint32_t w, h;
-    if (pn_image_from_url(url, &rgb, &w, &h, why, why_n)) return NULL;
+    double t0 = pn_time_ms();
+    if (pn_image_from_url(url, sv->img_px, &rgb, &w, &h, why, why_n)) return NULL;
     pn_image img = { w, h, rgb };
     pn_image_embeds e;
-    double t0 = pn_time_ms();
+    double t1 = pn_time_ms();
     int r = pn_image_embed(sv->m, &img, &e, why, why_n);
     free(rgb);
     if (r) return NULL;
-    fprintf(stderr, "pinfer: image %ux%u: %u tokens (%u x %u) in %.0f ms\n",
-            w, h, e.n, e.gh, e.gw, pn_time_ms() - t0);
-    free(sv->icache[slot].url);
+    fprintf(stderr, "pinfer: image %ux%u: read in %.0f ms, %u tokens (%u x %u) in %.0f ms\n",
+            w, h, t1 - t0, e.n, e.gh, e.gw, pn_time_ms() - t1);
     pn_image_embeds_free(&sv->icache[slot].e);
-    sv->icache[slot].url = strdup(url);
+    sv->icache[slot].len = len;
     sv->icache[slot].key = key;
     sv->icache[slot].used = stamp;
     sv->icache[slot].e = e;
@@ -1859,8 +1874,9 @@ static void conn_read(server *sv, int i) {
             if (k->in.n > sv->max_req) {
                 char msg[160];
                 snprintf(msg, sizeof msg, "request over %.1f MB%s", sv->max_req / 1048576.0,
-                         sv->max_req > MAX_REQ ? ": send images at the size GET /v1/models "
-                                                 "gives (pinfer.vision.max_pixels)" : "");
+                         sv->max_req > MAX_REQ ? ": send fewer or smaller pictures (GET "
+                                                 "/v1/models gives pinfer.vision.max_request)"
+                                               : "");
                 send_error(k->fd, "413 Payload Too Large", NULL, msg);
                 conn_drop(sv, i);
                 return;
@@ -2000,18 +2016,20 @@ static void route(server *sv, int fd, char *rq, size_t body_off) {
             }
             sb_puts(&b, "}");
         }
-        /* What an image_url may carry, and the size the encoder resizes to:
-         * both sides a multiple of `multiple`, the area between the two
-         * pixel counts. The page at / reads it and sends pixels already that
-         * size, so the encoder's resize is the identity and the request is
-         * no bigger than it needs to be. Absent for a file that takes text
-         * only. */
+        /* What an image_url may carry, the largest file and picture this
+         * machine reads, and the size the encoder resizes to: both sides a
+         * multiple of `multiple`, the area between the two pixel counts.
+         * The page at / reads it: it sends a JPEG or PNG as it is when it
+         * fits, and anything else as a PPM it has already resized to that
+         * size. Absent for a file that takes text only. */
         uint32_t mn, mx, mul;
         if (pn_model_has_vision(sv->m) && pn_vision_geometry(sv->m, &mn, &mx, &mul))
-            sb_printf(&b, ",\"vision\":{\"formats\":[\"image/x-portable-pixmap\"],"
+            sb_printf(&b, ",\"vision\":{\"formats\":[\"image/jpeg\",\"image/png\","
+                          "\"image/x-portable-pixmap\"],\"max_file_bytes\":%zu,"
+                          "\"max_file_pixels\":%u,"
                           "\"min_pixels\":%u,\"max_pixels\":%u,\"multiple\":%u,"
                           "\"max_images\":%d,\"max_request\":%zu}",
-                      mn, mx, mul, MAX_IMG, sv->max_req);
+                      sv->img_bytes, sv->img_px, mn, mx, mul, MAX_IMG, sv->max_req);
         sb_puts(&b, "}}]}");
         send_json(fd, "200 OK", b.p);
         sb_free(&b);
@@ -2119,18 +2137,25 @@ int pn_serve_main(int argc, char **argv) {
      * light snapshot cannot rewind; it is taken once per request */
     sv.snap = pn_snap_new(c, 1);
     for (int i = 0; i < MAX_CONN; i++) sv.cn[i].fd = -1;
-    /* An image arrives as a PPM data URL: three bytes a pixel, four once in
-     * base64. One at the stand-in budget of 262144 pixels (512 x 512) is
-     * 1.05 MB on the wire, over the 1 MB a text request is held to, and a
-     * chat resends every picture with every turn, so a file that takes
-     * images gets room for MAX_IMG of them at the budget on top of the
-     * text's megabyte: 9.4 MB there. The page at / sends them at that size;
-     * a bigger picture is a 413 that names the budget, not something the
-     * server should buffer sixteen of. */
+    /* What a request may carry. Text is held to a megabyte. A picture comes
+     * base64'd, four bytes for every three, and a chat client resends every
+     * picture with every turn, so a file that takes images gets room on top
+     * for the larger of two: MAX_IMG PPMs at the encoder's budget, which is
+     * what the page at / falls back to (6.3 MB for eight at 256 tokens), or
+     * one file as large as one picture's may be (pn_image_max_bytes, 12.6
+     * MB). 17.8 MB in all at 256 tokens, on every board. A phone's 12 Mpixel
+     * JPEG is 2-7 MB, so a chat carries a few as they are; the page
+     * sends files as they are while the request fits and the rest as PPM,
+     * and anything past the cap is a 413 that names it. */
     sv.max_req = MAX_REQ;
     uint32_t min_px, max_px, mult;
-    if (pn_model_has_vision(&m) && pn_vision_geometry(&m, &min_px, &max_px, &mult))
-        sv.max_req += (size_t)MAX_IMG * ((3 * (size_t)max_px + 64) / 3 * 4 + 64);
+    if (pn_model_has_vision(&m) && pn_vision_geometry(&m, &min_px, &max_px, &mult)) {
+        sv.img_px = pn_image_max_pixels(&m);
+        sv.img_bytes = pn_image_max_bytes();
+        size_t ppms = (size_t)MAX_IMG * (3 * (size_t)max_px + 64);
+        size_t pics = sv.img_bytes > ppms ? sv.img_bytes : ppms;
+        sv.max_req += (pics + 2) / 3 * 4 + (size_t)MAX_IMG * 64;
+    }
 
     const char *why = "";
     if ((sv.ls = pn_sock_listen(host, port, MAX_CONN, &why)) < 0)

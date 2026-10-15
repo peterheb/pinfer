@@ -667,8 +667,8 @@ whose 18 delta-rule states are 18.9 MB, costs 0.5 ms. Greedy answers are the
 same as with `--no-cache`.
 
 **Connections.** One thread and `poll()`: up to 16 clients, 1 MB per request
-(plus room for eight pictures at the encoder's budget on a file that takes
-images; see Images), a 30 s idle timeout, a `503` with `Retry-After` for the seventeenth, and one
+(17.8 MB on a file that takes images: room for one picture's file or eight
+PPMs at the encoder's budget; see Images), a 30 s idle timeout, a `503` with `Retry-After` for the seventeenth, and one
 zero-timeout poll per generated token, so a client that slow-walks a header
 holds a socket and a buffer and delays nobody. One generation runs at a time;
 the rest queue. A client that hangs up mid-stream aborts its own generation
@@ -1011,15 +1011,86 @@ each pair and decides, and in the demo it pulls the refund answer from
 0.53 against 0.44 by cosine to 0.82 against 0.25.
 
 **Images** (Qwen3.5, a file converted with its vision tower). `--image
-photo.ppm` on the command line, `/image photo.ppm` in a chat for the next
+photo.jpg` on the command line, `/image photo.jpg` in a chat for the next
 turn, OpenAI `image_url` parts on `/v1/chat/completions`, and an attach
-button on the page at `/`. The one format is binary PPM (P6), as a
-`data:image/x-portable-pixmap;base64,` URL on the wire; the page decodes any
-picture the browser can show and sends PPM already at the size
-`/v1/models` gives (`pinfer.vision`), so nothing else is installed and the
-encoder's resize does nothing. A JPEG or PNG data URL, a URL that is not
-`data:` (the server fetches nothing), a system message with a picture, and
-any image for a text-only file are each a 400 that says what is supported.
+button on the page at `/`. JPEG, PNG and binary PPM (P6), told apart by
+their first bytes, from a file or as a base64 `data:` URL (`image/jpeg`,
+`image/png`, `image/x-portable-pixmap`). The decoder is
+[udecode](vendor/udecode/udecode.h), one file of integer-only C over libc
+whose output is Pillow's bit for bit (libjpeg-turbo's IDCT and upsampling,
+libpng's rules), vendored unchanged and built hardened (Makefile,
+"udecode"). What reaches the encoder is what transformers' `load_image`
+hands the model: the picture turned upright by its EXIF orientation, as
+`ImageOps.exif_transpose` turns it, then resized as Pillow resizes.
+`tests/imagecheck.py` holds that to transformers' own processor
+(`Qwen2VLImageProcessorPil`) on 39 generated files - baseline JPEG at
+4:4:4, 4:2:2, 4:2:0 and 4:4:0, progressive, restart markers, gray, CMYK,
+YCCK, all eight orientations in both byte orders, and PNG at every colour
+type and bit depth, palettes, Adam7 - and on 137 COCO and OpenImages
+photographs: the same `pixel_values`, 0 of 217 million apart. The
+processor transformers 5.17 picks by default when torchvision is installed
+is its torchvision one (`Qwen2VLImageProcessor`), whose resize is not
+Pillow's: 0.34% of those values differ from it, by at most 2 levels of 255.
+
+Three places where pinfer and transformers part:
+
+- **Transparency is laid on white.** `convert("RGB")` drops alpha and keeps
+  whatever colour sits under a transparent pixel, which in a logo or an
+  exported diagram is usually black, so the model would be shown a black
+  square where every viewer shows the picture on a light page. pinfer
+  composites straight alpha on white, (c·a + 255·(255 − a) + 127) / 255,
+  which is exactly what Pillow's `paste` onto white and `alpha_composite`
+  give, over all 65,536 pairs. Opaque pixels pass unchanged, so only a file
+  with real alpha (a PNG with an alpha channel or a tRNS chunk) differs. The
+  page at `/` lays a picture on white too before its canvas draws it.
+- **A 16-bit gray PNG keeps each sample's high byte**, as libpng's
+  `strip_16` does; Pillow's `I;16` to RGB clips at 255 instead.
+- **An orientation udecode does not report is not applied**: one in a PNG's
+  `eXIf` chunk, or a JPEG's that is only in XMP. Pillow's `exif_transpose`
+  turns both; they are rare, and tests/imagecheck.py carries one of each to
+  notice when that changes.
+
+Not read, each a 400 that says what to do: arithmetic-coded, 12-bit and
+lossless JPEG and uneven chroma sampling (libjpeg refuses the last too);
+WebP, GIF, HEIC, AVIF, TIFF and BMP, named in the refusal. The page at `/`
+sends a JPEG or PNG within the caps as the file itself and anything else
+the browser can show as a PPM it has resized to the encoder's size, which
+is also what it falls back to for a request past the server's cap.
+
+How big. A picture of up to 12 Mi-pixel (a phone's 4032 x 3024) reads on
+any board, and up to 48 Mi-pixel (50.3 Mpixel) where memory allows: half of
+what the board has available once the model file is taken off, at
+udecode's bound of 16 bytes a pixel, which a 4 GB Pi 5 reaches and a Pi 3
+does not. A JPEG or PNG file may be 12 MiB; a PPM, which is its pixels, is
+held to the pixel cap alone. No flag moves either; `core/image.c` has
+the reasoning, and `/v1/models` gives both (`pinfer.vision.max_file_pixels`,
+`max_file_bytes`). From `tests/imagebench.py` (pi5c, a Pi 5 on NVMe at the
+performance governor, never throttled; pi3, a Pi 3B+; 2026-10-15; best of
+3 and of 2, peak RSS including the file):
+
+| file | bytes | Pi 5 | Pi 3 |
+|---|---|---|---|
+| a phone's photo, 4032 x 3024 JPEG, 4:2:0 at quality 92 | 3.9 MB | 0.37 s, 103 MB | 1.42 s, 104 MB |
+| the same, progressive | 3.5 MB | 0.48 s, 103 MB | 1.91 s, 103 MB |
+| a 4K screenshot, 3840 x 2160 PNG | 0.8 MB | 0.20 s, 58 MB | 0.69 s, 58 MB |
+| the photo as an RGB PNG (past the file cap) | 20.1 MB | 1.12 s, 102 MB | 3.41 s, 102 MB |
+| 12 Mi-pixel, 16-bit RGBA Adam7 PNG, Paeth throughout | 8.5 MB | 1.05 s, 161 MB | 3.87 s, 162 MB |
+| 12 Mi-pixel, progressive JPEG of sixteen passes | 0.08 MB | 0.93 s, 157 MB | 6.11 s, 157 MB |
+| 12 Mi-pixel, progressive CMYK 4:4:4 | 0.3 MB | 0.37 s, 194 MB | 2.15 s, 194 MB |
+| 48 Mi-pixel, the 16-bit PNG (past the file cap) | 39.4 MB | 4.29 s, 615 MB | - |
+| 48 Mi-pixel, sixteen passes | 0.3 MB | 3.69 s, 338 MB | - |
+| 48 Mi-pixel, progressive CMYK | 1.0 MB | 1.45 s, 434 MB | - |
+| 12 MiB of empty fixed-code Deflate blocks in a PNG | 12.6 MB | 17.3 s, 25 MB | 63.4 s, 25 MB |
+| 12 MiB of empty dynamic-code blocks | 12.6 MB | 1.13 s | 4.24 s |
+| 12 MiB of one JPEG Huffman table, defined again and again | 12.6 MB | 0.01 s, 13 MB | 0.05 s, 13 MB |
+
+The 16-bit Adam7 PNG, every row Paeth-filtered, and the progressive JPEG
+of sixteen passes are the slowest decodes udecode has per pixel; the
+empty-block PNG is the slowest per byte, and the one that sets the file
+cap. The server decodes on its one thread, where the encode that follows
+runs: the loop answers nothing else while a picture is encoded and
+prefilled either way, and there is one context to wait for.
+
 The text half is held to transformers on the vision tower's own output:
 float32 logits within 0.014 nats and greedy answers word for word, five
 cases (`make check-vision`, tests/visioncheck.py). An image costs nothing
@@ -2339,6 +2410,7 @@ backend/ref/        scalar C, the definition of correct
 backend/neon-dp/    ARMv8.2: SDOT, fp16, the by-element panel
 backend/neon/       ARMv8.0: SMULL/SMLAL/SADALP, the same layouts
 backend/avx2/       x86-64: VPMADDUBSW/VPMADDWD, the eight-row panel
+vendor/udecode/     JPEG and PNG to RGBA, vendored as it is; core/image.c reads with it
 tools/pinfer_tools/ convert, info, compare, ref, steer, export-lora, merge,
                     nllcmp, steer-sweep, template-check, bytebudget,
                     decodefit
@@ -2517,6 +2589,10 @@ licence it found on the model card into the file's metadata table, and
 
 Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
 
+`vendor/udecode`, the JPEG and PNG decoder, is a project of its own, under
+a permissive, Apache-2.0-compatible licence (its licence file is pending
+upstream; the header of `vendor/udecode/udecode.c` says where it came from).
+
 ## Limits
 
 - One generation at a time. `serve` takes 16 connections and queues them; it
@@ -2534,8 +2610,8 @@ Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
 - Gemma 4 is E2B and E4B, as text chat models, and EmbeddingGemma 2's text
   tower. The 26B-A4B has not been converted: `arch/gemma4.c` has no
   experts. Their image and audio towers are not converted.
-- Images for Qwen3.5 only, as binary PPM (JPEG and PNG are decoded by the
-  page at `/`, not by the engine); one frame each, no video. No audio
+- Images for Qwen3.5 only, as JPEG, PNG or binary PPM (the page at `/`
+  converts anything else the browser shows); one frame each, no video. No audio
   (Gemma 4 is text only here), no draft model (prompt
   lookup is the speculation here). `json_schema` is enforced for the
   keywords JSON mode lists; under `strict` any other keyword is a 400.

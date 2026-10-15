@@ -543,22 +543,30 @@ async function probe() {
 }
 
 /* ------------------------------------------------------------- pictures -- */
-// A picture goes to the server as binary PPM, the one format the engine
-// reads, and it is made here: the browser decodes whatever it was given, a
-// canvas resizes it to what /v1/models says the encoder wants (pinfer.vision:
-// both sides a multiple of `multiple`, the area between min_pixels and
-// max_pixels), so the engine's own resize does nothing and the request is no
-// bigger than it has to be, and the bytes are written by hand. Nothing is
+// A JPEG or PNG goes to the server as the file itself, when it is within
+// what /v1/models says the engine reads (pinfer.vision.max_file_bytes and
+// max_file_pixels): the engine turns it upright, lays any transparency on
+// white and resizes it as Pillow does, byte for byte, so the model sees what
+// it would under transformers, which a canvas's resize is not. Anything
+// else the browser can show - WebP, GIF, HEIC, AVIF, a file over the caps -
+// is decoded here, laid on white, resized by a canvas to what the encoder
+// wants (both sides a multiple of `multiple`, the area between min_pixels
+// and max_pixels), and sent as binary PPM written by hand. Nothing is
 // fetched: a phone on a board's own network attaches a photo with nothing
 // installed.
 //
-// The chat keeps a JPEG of those pixels, a tenth of the PPM, and the PPM a
-// request carries - this turn's and every later one's, since a chat resends
-// its history - is decoded from that JPEG. So every turn sends the same
-// bytes, and the server's cache of encoded pictures and its prompt cache
-// both hit.
-let pending = [];                            // [{jpeg, w, h}] for the next message
+// The chat keeps a JPEG of the picture at the encoder's size, which is what
+// it shows and what the browser's storage holds; a file of a few megabytes
+// is kept only while the page is open (origOf), since storage gives a page
+// little more than that in all. Every later turn - a chat resends its
+// history - sends the same bytes for a picture, the file or the PPM decoded
+// from that JPEG, so the server's cache of encoded pictures and its prompt
+// cache both hit. A chat reopened after a reload sends the PPM; a request
+// past the server's cap (max_request) sends its largest files as PPM until
+// it fits; and a file the engine turns away is sent again as PPM.
+let pending = [];                            // [{jpeg, w, h, file}] for the next message
 const ppmOf = new Map();                     // JPEG data URL -> PPM data URL
+const origOf = new Map();                    // JPEG data URL -> the file's own data URL
 
 // Qwen2-VL's smart_resize: the nearest multiple on each side, then scaled
 // into the budget keeping the aspect. A size it returns is one the engine's
@@ -588,6 +596,18 @@ function canvasOf(img, w, h) {
   g.drawImage(img, 0, 0, w, h);
   return c;
 }
+// the bytes decide, as they do for the engine: a file's name and type can lie
+async function sniff(f) {
+  const b = new Uint8Array(await f.slice(0, 8).arrayBuffer());
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "image/png";
+  return null;
+}
+function base64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
 async function attach(files) {
   const v = model && model.vision;
   if (!v) return;
@@ -597,8 +617,13 @@ async function attach(files) {
     const url = URL.createObjectURL(f);
     try {
       const img = await loadImg(url);
-      const [w, h] = fit(img.naturalWidth, img.naturalHeight, v);
-      pending.push({ jpeg: canvasOf(img, w, h).toDataURL("image/jpeg", 0.92), w, h });
+      const nw = img.naturalWidth, nh = img.naturalHeight, [w, h] = fit(nw, nh, v);
+      const jpeg = canvasOf(img, w, h).toDataURL("image/jpeg", 0.92);
+      const type = v.max_file_bytes ? await sniff(f) : null;
+      const file = !!type && f.size <= v.max_file_bytes && nw * nh <= v.max_file_pixels
+                   && Math.max(nw, nh) <= 16384;
+      if (file) origOf.set(jpeg, `data:${type};base64,` + base64(new Uint8Array(await f.arrayBuffer())));
+      pending.push({ jpeg, w, h, file, nw, nh });
     } catch (e) { $("foot").textContent = e.message; }
     finally { URL.revokeObjectURL(url); }
   }
@@ -609,7 +634,8 @@ function renderPending() {
   pending.forEach((p, i) => {
     const fig = document.createElement("figure");
     fig.innerHTML = '<img alt=""><button type="button" title="remove">×</button>';
-    fig.firstChild.src = p.jpeg; fig.firstChild.title = p.w + " × " + p.h + " pixels as sent";
+    fig.firstChild.src = p.jpeg;
+    fig.firstChild.title = p.file ? `the file as it is, ${p.nw} × ${p.nh} pixels` : `${p.w} × ${p.h} pixels as sent`;
     fig.lastChild.onclick = () => { pending.splice(i, 1); renderPending(); };
     el.appendChild(fig);
   });
@@ -631,7 +657,7 @@ async function ppm(jpeg) {
 // a message as the server reads it: its pictures as image_url parts, then its text
 async function wire(m) {
   if (!m.images || !m.images.length) return { role: m.role, content: m.content };
-  const parts = await Promise.all(m.images.map(async j => ({ type: "image_url", image_url: { url: await ppm(j) } })));
+  const parts = await Promise.all(m.images.map(async j => ({ type: "image_url", image_url: { url: origOf.get(j) || await ppm(j) } })));
   if (m.content) parts.push({ type: "text", text: m.content });
   return { role: m.role, content: parts };
 }
@@ -675,11 +701,26 @@ async function ask(text) {
   const draw = () => { raf = 0; const keep = pinned(); paint(el, reply, live); if (keep) scroll.scrollTop = scroll.scrollHeight; };
   try {
     // only role, content and pictures go back: reasoning is shown, not replayed
-    const history = await Promise.all(chat.msgs.slice(0, -1).map(wire));
-    const r = await fetch(settings.url.replace(/\/+$/, "") + "/v1/chat/completions", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(request(history)), signal: streaming.signal
+    const body = async () => JSON.stringify(request(await Promise.all(chat.msgs.slice(0, -1).map(wire))));
+    const files = () => chat.msgs.flatMap(m => (m.images || []).filter(j => origOf.has(j)));
+    const v = model && model.vision;
+    let b = await body();
+    while (v && b.length > v.max_request && files().length) {
+      const big = files().reduce((x, y) => origOf.get(y).length > origOf.get(x).length ? y : x);
+      origOf.delete(big); b = await body();
+    }
+    const post = b => fetch(settings.url.replace(/\/+$/, "") + "/v1/chat/completions", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: b, signal: streaming.signal
     });
+    let r = await post(b);
+    if (r.status === 400 && files().length) {
+      // a JPEG kind the engine does not read (arithmetic-coded, 12-bit): the
+      // browser could show it, so the PPM it makes of it will do
+      const why = await r.text();
+      if (!/image \d+: /.test(why)) throw new Error("HTTP 400 " + why.slice(0, 300));
+      for (const j of files()) origOf.delete(j);
+      r = await post(await body());
+    }
     if (!r.ok) throw new Error("HTTP " + r.status + " " + (await r.text()).slice(0, 300));
     // SSE by hand: frames are "data: {...}\n\n", and the last one is [DONE]
     const reader = r.body.getReader(), dec = new TextDecoder();

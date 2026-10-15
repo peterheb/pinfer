@@ -21,6 +21,9 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 /* 64-byte aligned because every scratch buffer is read by vector loads and a
  * misaligned first row costs one split access per pass over it; zeroed because
@@ -97,6 +100,33 @@ int pn_os_cores(void) {
 }
 
 void pn_os_yield(void) { sched_yield(); }
+
+/* ---------------------------------------------------------------- memory -- */
+
+/* Linux says it in /proc/meminfo. macOS counts pages: free ones, and the
+ * inactive, speculative and purgeable ones it reclaims before it swaps,
+ * which is the same idea as MemAvailable. */
+size_t pn_os_mem_available(void) {
+#if defined(__linux__)
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[128];
+    unsigned long long kb = 0;
+    while (fgets(line, sizeof line, f))
+        if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
+    fclose(f);
+    return (size_t)(kb * 1024);
+#elif defined(__APPLE__)
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &n) != KERN_SUCCESS)
+        return 0;
+    return ((size_t)vm.free_count + vm.inactive_count + vm.speculative_count
+            + vm.purgeable_count) * (size_t)sysconf(_SC_PAGESIZE);
+#else
+    return 0;
+#endif
+}
 
 /* ------------------------------------------------------------ terminal -- */
 

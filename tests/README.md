@@ -36,6 +36,36 @@ as `?` with only the renderer's own SGR left, and that a line start or link
 longer than its buffer comes out as written. `make check-md-sanitize` runs it
 under ASan and UBSan.
 
+## Pictures: Pillow, and no model
+
+**`imagecheck.py`** (with **`imagecheck.c`**) — the picture reader,
+`core/image.c` over `vendor/udecode`, against Pillow. It writes its own
+small files: JPEG from Pillow's encoder at 4:4:4, 4:2:2, 4:2:0 and 4:4:0,
+progressive, restart markers, gray, CMYK, YCCK, the extremes of quality and
+all eight EXIF orientations in both byte orders; PNG from a writer of its
+own at every colour type and bit depth, palettes with and without tRNS,
+tRNS on gray and RGB, Adam7, every filter; and the refusals (arithmetic,
+lossless, cut short, WebP). Each is read by `tests/imagecheck` exactly as
+`--image` reads it and held byte for byte to transformers' `load_image`
+(`exif_transpose`, then `convert("RGB")`), except where pinfer departs on
+purpose - alpha is laid on white and held to Pillow's paste on white, a
+16-bit gray PNG keeps its high byte - and two orientations udecode does not
+report (a PNG's eXIf, XMP alone), which it notes and holds to the picture
+as stored. Then the encoder's resize, against Pillow's bicubic, and the
+digest. With the Qwen3.5 checkpoint and transformers, its processor's
+`pixel_values` too, on the PIL backend (held) and the torchvision one when
+it imports (reported). `make check-image`; `IMAGE_PHOTOS=dir` adds real
+photographs. About 3 s, or 10 with the processor.
+
+    make check-image IMAGE_PHOTOS="$HOME/pinfer-models/tmp/vision/quant/src/coco"
+
+**`visionserve.py`**, given `--imagecheck` (as `make check-vision` does),
+holds a JPEG with an EXIF orientation and an alpha PNG to the PPM of the
+pixels the engine reads out of them, on the real encoder: the same logits
+from `pinfer logits --image`, the same answer from the server, and a
+follow-up that sends the PPM where the first turn sent the file keeps the
+image from the prefix cache.
+
 ## The Python half: a model and the checkpoint it came from
 
 **`tokcheck.py`** — pinfer's tokenizer against the checkpoint's
@@ -210,5 +240,14 @@ lose least.
 
 **`membw.c`** — the memory bandwidth a decode step can actually reach, which
 is the ceiling every decode number is measured against.
+
+**`imagebench.py`** — what a picture costs to decode, the numbers
+`core/image.c`'s caps were chosen from: a phone's 12 Mpixel JPEG, large PNGs,
+and at each cap the slowest files udecode has per pixel and per byte. `make`
+on a host with numpy, Pillow and cjpeg writes them; `run` needs only the
+standard library and `tests/imagecheck`, so it runs on the board.
+
+    python3 tests/imagebench.py make DIR --cap 12 --cap 48 --cjpeg cjpeg
+    python3 tests/imagebench.py run DIR tests/imagecheck
 
 **`climb.sh`** — sync, build, kcheck, the memory ceiling, then bench N times.
