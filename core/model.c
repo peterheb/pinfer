@@ -100,12 +100,6 @@ pn_tensor pn_bind(pn_model *m, const char *name) {
     t.rows = (uint32_t)d->dims[0];
     t.cols = (uint32_t)(d->n_dims > 1 ? d->dims[1] : 1);
     t.name = d->name;          /* points into the mapping, which outlives us */
-    /* Which matmuls keep an fp32 input is the converter's decision, made by
-     * measurement and written as a param beside the tensor's name; a name
-     * too long for a param key has none. */
-    char key[sizeof m->params[0].key];
-    t.act_f32 = snprintf(key, sizeof key, "%s.act_f32", name) < (int)sizeof key
-                && pn_param_u32_or(m, key, 0);
     return t;
 }
 

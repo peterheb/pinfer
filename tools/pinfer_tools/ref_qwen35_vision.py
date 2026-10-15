@@ -372,8 +372,6 @@ class PnfVision:
         self.cfg = pnf_config(self.p.params)
         self.source = "the .pnf"
         self.types = {d.name: d.type for d in self.p.tensors if d.name.startswith("v.")}
-        self.act_f32 = {k[:-len(".act_f32")] for k, v in self.p.params.items()
-                        if k.startswith("v.") and k.endswith(".act_f32") and v}
 
     def _get32(self, name):
         d = self.p.by_name[name]
@@ -479,12 +477,9 @@ class Tower:
     """One forward over a set of weights, with the two engine emulations
     switchable. `stages` collects named intermediates for tests/visionenc.py."""
 
-    def __init__(self, W, kv_f16=False, act8=False, keep32=None):
+    def __init__(self, W, kv_f16=False, act8=False):
         self.W, self.cfg = W, W.cfg
         self.kv_f16, self.act8 = kv_f16, act8
-        # the matmuls whose input stays float32 under act8: the file's own
-        # `<name>.act_f32` params unless the caller names a set to try
-        self.keep32 = set(getattr(W, "act_f32", ())) if keep32 is None else set(keep32)
         self.cache = {}
 
     def _mat(self, name):
@@ -496,7 +491,7 @@ class Tower:
         M = self._mat(name)
         ty = self.W.types.get(name)
         blk = pnf.QK_K if ty in (pnf.Q4_K, pnf.Q6_K) else pnf.QK
-        if self.act8 and ty in I8_TYPES and M.cols % blk == 0 and name not in self.keep32:
+        if self.act8 and ty in I8_TYPES and M.cols % blk == 0:
             x = act_i8(x)
         y = linear(M, x)
         return y + self.W.vec(name + "_b") if bias else y

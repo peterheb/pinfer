@@ -1720,10 +1720,11 @@ and back; time is pi5-8gb (neon-dp, 4 threads, best of 3, a 4:3 picture at
 `q4_k` is out: +4.4%, and the answers churn by 25 of 419. Among the rest
 only the fp32-input arms read as the f32 tower, and of what `q8_0` costs,
 two thirds is the rounding of its inputs to int8: the same weights on fp32
-inputs are 0.21% better (t 2.21). The engine can do that per matrix - a file
-that carries `<name>.act_f32` keeps that matmul's input in fp32
-(`convert --vision-act-f32`) - but the fp32 path is the dequantising one,
-4.4 times the int8 tower's time, and none of the cheaper partial arms is
+inputs are 0.21% better (t 2.21). The fp32-input arms were built with a
+per-matrix param that kept a matmul's input in fp32 (`<name>.act_f32`, added
+in 1979af3 and removed once no file shipped it; `PN_NO_I8=1` is not the same
+arm, since it moves the text model to fp32 too). The fp32 path is the
+dequantising one, 4.4 times the int8 tower's time, and none of the cheaper partial arms is
 distinguishable from plain `q8_0` (block 0 alone, t 1.08; blocks 0-2, t
 1.74; every `fc2`, t 1.32). The rounding is spread across the tower rather
 than concentrated where the activations are large: by vector error on six
@@ -1882,10 +1883,10 @@ engine: transformers' own bf16 MiMo answers the same 78.8% (the 9B 90.7%).
 So `qwen3.5-9b-mimo26.pnf` stays text-only, and a picture on the 8 GB
 board is the 9B's to read.
 
-No Qwen3.5 file keeps a matmul's input in fp32 (`act_f32`): on the 2B, 4B
-and 9B the arm that does buys back 0.04-0.17 points of `q8_0`'s cost at
-the f32 tower's time, and the 0.8B's cheaper partial arms each read as
-plain `q8_0`. The budget stays 256 on all of them, the 0.8B's measurement,
+No Qwen3.5 file keeps a matmul's input in fp32, so the engine no longer
+offers it per matrix: on the 2B, 4B and 9B the arm that does buys back
+0.04-0.17 points of `q8_0`'s cost at the f32 tower's time, and the 0.8B's
+cheaper partial arms each read as plain `q8_0`. The budget stays 256 on all of them, the 0.8B's measurement,
 not repeated on the larger towers; nor was the 576-token check on the scene
 text. 2026-10-15, desktop for the answers, pi5-8gb for the times.
 

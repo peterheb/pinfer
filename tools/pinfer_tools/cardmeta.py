@@ -293,7 +293,7 @@ def human_params(n):
     return "%.0fK" % (n / 1e3)
 
 
-def recipe(weight_type, quant_source, types, encoder=False, params=None):
+def recipe(weight_type, quant_source, types, encoder=False):
     """The conversion that shaped the weights, as the command that would do it
     again. `types` is {tensor name: type} from the table, which is where the
     effective --lmhead and --embed are read off rather than from argv: `retag`
@@ -309,8 +309,7 @@ def recipe(weight_type, quant_source, types, encoder=False, params=None):
     tell a 665 MB file from a 718 MB one from a 772 MB one.
 
     An encoder (the `bidirectional` param, EmbeddingGemma 2) has no head at
-    all, tied or not, so its embedding is only ever --embed. `params`
-    ({key: value}) is where a vision tower's --vision-act-f32 is read off.
+    all, tied or not, so its embedding is only ever --embed.
     """
     if quant_source == pnf.SRC_GGUF:
         if weight_type in (pnf.Q4_K, pnf.Q6_K, pnf.Q4_0):
@@ -356,29 +355,7 @@ def recipe(weight_type, quant_source, types, encoder=False, params=None):
         for flag, key in (("patch", "v.patch"), ("merger", "v.merge_fc1")):
             if types.get(key, vt) != vt:
                 out += " --vision-%s-type %s" % (flag, tn.get(types[key], "?"))
-        keep = act_f32_patterns(params or {})
-        if keep:
-            out += " --vision-act-f32 %s" % keep
     return out
-
-
-def act_f32_patterns(params):
-    """The tower's `<name>.act_f32` params as --vision-act-f32 would be
-    written: a block matrix kept in every block is one v.l*.<leaf> pattern,
-    anything else its own name."""
-    names = sorted(k[:-len(".act_f32")] for k, v in params.items()
-                   if k.startswith("v.") and k.endswith(".act_f32") and v)
-    block = {}                                    # name -> (layer, leaf)
-    for n in names:
-        parts = n.split(".")
-        if len(parts) == 3 and parts[1][:1] == "l" and parts[1][1:].isdigit():
-            block[n] = (int(parts[1][1:]), parts[2])
-    n_layers = params.get("v.n_layers", 0)
-    whole = sorted(leaf for leaf in {lf for _, lf in block.values()}
-                   if n_layers and {l for l, lf in block.values() if lf == leaf}
-                   == set(range(n_layers)))
-    return ",".join(["v.l*.%s" % lf for lf in whole] +
-                    [n for n in names if n not in block or block[n][1] not in whole])
 
 
 def _git_sha():

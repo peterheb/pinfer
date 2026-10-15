@@ -678,7 +678,7 @@ static int act_prepare(pn_ctx *c, const float *x, const pn_tensor *w, uint32_t T
      * width that does not divide falls through to the f32 path, which
      * dequantises the row - correct, and nothing real takes it. */
     uint32_t blk = (w->type == PN_Q4_K || w->type == PN_Q6_K) ? PN_QK_K : PN_QK;
-    int use_i8 = i8_enabled() && !w->act_f32 && (cols % blk) == 0
+    int use_i8 = i8_enabled() && (cols % blk) == 0
                  && (w->type == PN_Q8_0 || w->type == PN_Q4_1
                      || w->type == PN_Q4_0
                      || w->type == PN_Q4_K || w->type == PN_Q6_K);

@@ -72,8 +72,7 @@ def run(in_path, out_path, src=None, meta=None, source=None):
     # reconstructed from its header and its types.
     card.setdefault("recipe", cardmeta.recipe(p.weight_type, p.quant_source,
                                               {d.name: d.type for d in p.tensors},
-                                              encoder=bool(p.params.get("bidirectional", 0)),
-                                              params=p.params))
+                                              encoder=bool(p.params.get("bidirectional", 0))))
     gen = gendefaults.resolve(p.arch, chat, p.name, src_dir)
     # The gen.* block is rebuilt rather than patched: a key the table no longer
     # names has to leave the file, or the engine keeps honouring a number that
