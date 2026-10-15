@@ -1,7 +1,7 @@
 /* vendor/udecode: udecode, a PNG and JPEG decoder, vendored into pinfer
  * unchanged below this comment.
  *
- *   Source:   ~/udecode @ 88a69f3 (2026-10-15). TODO: name the public
+ *   Source:   ~/udecode @ e1b121d (2026-10-15). TODO: name the public
  *             repository here once it is published.
  *   Licence:  permissive, Apache-2.0-compatible (upstream licence file
  *             pending).
@@ -12,7 +12,9 @@
  *             PNG's IDAT copy inside the pixel cap's budget) the 841-file
  *             differential suite bit-exact, ASan + UBSan with every prefix
  *             truncation of four files and every allocation failed in turn,
- *             and about 34 million fuzz runs more. Output bit for bit Pillow
+ *             and about 34 million fuzz runs more; at e1b121d (inflate reads
+ *             its tables from locals again, undoing 88a69f3's PNG slowdown)
+ *             the same suite and about 26 million more. Output bit for bit Pillow
  *             12.3 / libjpeg-turbo 3.1.4.1 for JPEG and libpng for PNG. Here,
  *             tests/imagecheck.py holds what pinfer makes of its output to
  *             Pillow and to transformers' processor.
@@ -229,8 +231,10 @@ static udecode_status_t zlib_decompress(const uint8_t *src, size_t src_size,
     deflate_stream_t s;
     size_t out_pos = 0;
     uint32_t bfinal = 0;
-    deflate_huff_t fixed_lit, fixed_dist;   /* RFC 1951 3.2.6 fixed tables */
-    int fixed_built = 0;                     /* built at most once per stream */
+    deflate_huff_t fixed_lit, fixed_dist;   /* RFC 1951 3.2.6 fixed tables, built once */
+    deflate_huff_t lit_huff, dist_huff;     /* the tables the decode loop reads, by value */
+    int fixed_built = 0;                     /* whether fixed_lit/fixed_dist are built */
+    int cur_is_fixed = 0;                    /* whether lit_huff/dist_huff hold the fixed set */
 
     if (src_size < 6) return UDECODE_ERR_CORRUPT;
     if ((src[0] & 0x0Fu) != 8u || (src[0] >> 4) > 7u) return UDECODE_ERR_CORRUPT;
@@ -264,15 +268,16 @@ static udecode_status_t zlib_decompress(const uint8_t *src, size_t src_size,
             s.pos += len;
             out_pos += len;
         } else if (btype == 1 || btype == 2) {
-            const deflate_huff_t *lit_huff, *dist_huff;
-            deflate_huff_t dyn_lit, dyn_dist;
             uint8_t lengths[288 + 32];
             int i;
 
             if (btype == 1) {
                 /* The fixed tables are the same constants for every fixed block,
-                 * so build them once per stream, not once per block: a flood of
-                 * tiny fixed blocks must not cost O(blocks) table builds. */
+                 * so build them at most once per stream -- a flood of tiny fixed
+                 * blocks must not cost O(blocks) table builds -- and load them
+                 * into the decode tables only when those do not already hold
+                 * them. The loop below reads lit_huff/dist_huff by value, so the
+                 * compiler need not reload them across the output byte stores. */
                 if (!fixed_built) {
                     for (i = 0;   i < 144; i++) lengths[i] = 8;
                     for (i = 144; i < 256; i++) lengths[i] = 9;
@@ -285,8 +290,11 @@ static udecode_status_t zlib_decompress(const uint8_t *src, size_t src_size,
                     }
                     fixed_built = 1;
                 }
-                lit_huff  = &fixed_lit;
-                dist_huff = &fixed_dist;
+                if (!cur_is_fixed) {
+                    lit_huff  = fixed_lit;
+                    dist_huff = fixed_dist;
+                    cur_is_fixed = 1;
+                }
             } else {
                 uint32_t hlit, hdist, hclen;
                 uint8_t cl_lengths[19];
@@ -341,16 +349,15 @@ static udecode_status_t zlib_decompress(const uint8_t *src, size_t src_size,
                     }
                 }
                 if (lengths[256] == 0) return UDECODE_ERR_CORRUPT;
-                if (deflate_build_huff(&dyn_lit, lengths, (int)hlit) != 0 ||
-                    deflate_build_huff(&dyn_dist, lengths + hlit, (int)hdist) != 0) {
+                if (deflate_build_huff(&lit_huff, lengths, (int)hlit) != 0 ||
+                    deflate_build_huff(&dist_huff, lengths + hlit, (int)hdist) != 0) {
                     return UDECODE_ERR_CORRUPT;
                 }
-                lit_huff  = &dyn_lit;
-                dist_huff = &dyn_dist;
+                cur_is_fixed = 0;
             }
 
             for (;;) {
-                int sym = deflate_decode_sym(&s, lit_huff);
+                int sym = deflate_decode_sym(&s, &lit_huff);
                 if (sym < 0) return UDECODE_ERR_CORRUPT;
                 if (sym < 256) {
                     if (out_pos >= out_size) return UDECODE_ERR_CORRUPT;
@@ -365,7 +372,7 @@ static udecode_status_t zlib_decompress(const uint8_t *src, size_t src_size,
                     if (deflate_read_bits(&s, lextra[sym], &eb) != 0) return UDECODE_ERR_CORRUPT;
                     len = (uint32_t)lbase[sym] + eb;
 
-                    dsym = deflate_decode_sym(&s, dist_huff);
+                    dsym = deflate_decode_sym(&s, &dist_huff);
                     if (dsym < 0 || dsym >= 30) return UDECODE_ERR_CORRUPT;
                     if (deflate_read_bits(&s, dextra[dsym], &eb) != 0) return UDECODE_ERR_CORRUPT;
                     dist = (uint32_t)dbase[dsym] + eb;

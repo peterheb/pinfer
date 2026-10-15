@@ -621,7 +621,7 @@ async function attach(files) {
       const jpeg = canvasOf(img, w, h).toDataURL("image/jpeg", 0.92);
       const type = v.max_file_bytes ? await sniff(f) : null;
       const file = !!type && f.size <= v.max_file_bytes && nw * nh <= v.max_file_pixels
-                   && Math.max(nw, nh) <= 16384;
+                   && Math.max(nw, nh) <= 65535;          // the engine's longest side
       if (file) origOf.set(jpeg, `data:${type};base64,` + base64(new Uint8Array(await f.arrayBuffer())));
       pending.push({ jpeg, w, h, file, nw, nh });
     } catch (e) { $("foot").textContent = e.message; }

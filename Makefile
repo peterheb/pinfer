@@ -231,6 +231,12 @@ UDECODE_HARDEN := $(foreach f,-fstack-protector-strong -fstack-clash-protection 
                     /dev/null -o /dev/null >/dev/null 2>&1 && echo $(f)))
 $(B)vendor/udecode/udecode.o: CFLAGS += -fno-lto $(UDECODE_HARDEN) \
                                         -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+# Sides up to 65535, udecode's most (its 64-bit size checks hold to there),
+# not its default 16384: a phone's scrolling screenshot runs 1170 x 20000 and
+# more. What bounds memory and time is core/image.c's pixel and file caps,
+# not the length of a side. core/image.c names the limit in its refusals.
+UDECODE_DEFS := -DUDECODE_MAX_DIMENSION=65535u
+$(B)vendor/udecode/udecode.o $(B)core/image.o: CFLAGS += $(UDECODE_DEFS)
 
 # Windows from Linux or WSL with llvm-mingw (github.com/mstorsjo/llvm-mingw):
 # one clang for both targets, GNU inline asm and all. WSL runs the result.

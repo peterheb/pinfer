@@ -192,7 +192,7 @@ int pn_image_decode(const uint8_t *buf, size_t len, uint32_t max_pixels, uint8_t
 /* How big a picture this machine decodes, and how big a file it reads one
  * from. Neither is a flag: the board and udecode's measured costs decide
  * (tests/imagebench.py on pi5c, a Pi 5, and pi3, a Pi 3, 2026-10-15, udecode
- * 88a69f3; README's Images section has the table).
+ * e1b121d; README's Images section has the table).
  *
  * Pixels are the memory. udecode holds at most UDECODE_MAX_BYTES_PER_PIXEL
  * (16) bytes a pixel of the cap it is given, checked before it allocates,
@@ -211,7 +211,7 @@ int pn_image_decode(const uint8_t *buf, size_t len, uint32_t max_pixels, uint8_t
  * that runs a vision model at all, because refusing one makes the model
  * useless there. A 3.9 MB one decodes in 0.37 s in 103 MB on the Pi 5 and
  * 1.42 s on the Pi 3. The slowest files at the floor take 1.05 s on the
- * Pi 5 (a 16-bit RGBA Adam7 PNG, Paeth-filtered throughout; 4.65 s on the
+ * Pi 5 (a 16-bit RGBA Adam7 PNG, Paeth-filtered throughout; 4.63 s on the
  * Pi 3) and 6.1 s on the Pi 3 (a progressive JPEG of sixteen passes), in
  * 157-162 MB. Where that
  * is more than the board has to spare, the model's pages are read back in
@@ -239,12 +239,12 @@ uint32_t pn_image_max_pixels(const pn_model *m) {
  * the PNG of a 12 Mpixel photograph 20 MB. What a file costs by its size
  * alone, past its pixels, is Deflate blocks that inflate to nothing; the
  * dearest are empty dynamic blocks, three tables built for every 92 bits,
- * at 0.093 us a byte on the Pi 5 and 0.35 on the Pi 3. So the worst file at
- * the cap takes 4.7 s on a Pi 5 at the ceiling and 4.4 s on a Pi 3 at the
+ * at 0.093 us a byte on the Pi 5 and 0.36 on the Pi 3. So the worst file at
+ * the cap takes 4.7 s on a Pi 5 at the ceiling and 4.5 s on a Pi 3 at the
  * floor - about what the worst pixels at the same cap take (4.3 s, 6.1 s),
  * and a fifth of what a prompt that fills serve's 4096-token context takes
  * to prefill (23 s, 231 s). Empty fixed-code blocks cost a quarter of that
- * now that udecode builds their tables once a stream (0.024 us a byte, where
+ * now that udecode builds their tables once a stream (0.026 us a byte, where
  * they were 1.37 and held this cap at 12 MiB), IDAT past the end of the zlib
  * stream 0.006, and a JPEG's Huffman table defined over and over 0.001.
  * Memory: udecode's 16 bytes a pixel include a PNG's copy of its IDAT; the

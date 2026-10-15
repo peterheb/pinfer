@@ -1076,24 +1076,25 @@ performance governor, never throttled; pi3, a Pi 3B+; 2026-10-15; best of
 | a phone's photo, 4032 x 3024 JPEG, 4:2:0 at quality 92 | 3.9 MB | 0.37 s, 103 MB | 1.42 s, 104 MB |
 | the same, progressive | 3.5 MB | 0.48 s, 103 MB | 1.91 s, 103 MB |
 | a 4K screenshot, 3840 x 2160 PNG | 0.8 MB | 0.21 s, 58 MB | 0.72 s, 58 MB |
-| the photo as an RGB PNG (past the floor's file cap) | 20.1 MB | 1.22 s, 102 MB | 4.23 s, 102 MB |
-| 12 Mi-pixel, 16-bit RGBA Adam7 PNG, Paeth throughout | 8.5 MB | 1.05 s, 161 MB | 4.65 s, 162 MB |
+| the photo as an RGB PNG (past the floor's file cap) | 20.1 MB | 1.26 s, 102 MB | 4.22 s, 102 MB |
+| 12 Mi-pixel, 16-bit RGBA Adam7 PNG, Paeth throughout | 8.5 MB | 1.05 s, 161 MB | 4.63 s, 162 MB |
 | 12 Mi-pixel, progressive JPEG of sixteen passes | 0.08 MB | 0.93 s, 157 MB | 6.11 s, 157 MB |
 | 12 Mi-pixel, progressive CMYK 4:4:4 | 0.3 MB | 0.37 s, 194 MB | 2.15 s, 194 MB |
 | 48 Mi-pixel, the 16-bit PNG | 39.4 MB | 4.35 s, 615 MB | - |
 | 48 Mi-pixel, sixteen passes | 0.3 MB | 3.69 s, 338 MB | - |
 | 48 Mi-pixel, progressive CMYK | 1.0 MB | 1.45 s, 434 MB | - |
-| 12 MiB of empty dynamic-code Deflate blocks in a PNG | 12.6 MB | 1.18 s, 25 MB | 4.45 s, 25 MB |
+| 12 MiB of empty dynamic-code Deflate blocks in a PNG | 12.6 MB | 1.17 s, 25 MB | 4.48 s, 25 MB |
 | 48 MiB of them | 50.3 MB | 4.69 s, 97 MB | - |
-| 12 MiB of empty fixed-code blocks | 12.6 MB | 0.30 s | 1.42 s |
+| 12 MiB of empty fixed-code blocks | 12.6 MB | 0.32 s | 1.48 s |
 | 12 MiB of IDAT past the end of the zlib stream | 12.6 MB | 0.07 s | 0.16 s |
 | 12 MiB of one JPEG Huffman table, defined again and again | 12.6 MB | 0.01 s, 13 MB | 0.05 s, 13 MB |
 
-udecode 88a69f3 for the PNG rows, bfb94b4 for the JPEG ones, whose
-decoder the two commits between did not touch. bfb94b4 built the fixed
+udecode e1b121d for the PNG rows, bfb94b4 for the JPEG ones, whose
+decoder the commits between did not touch. bfb94b4 built the fixed
 Huffman tables for every block, so 12 MiB of empty fixed-code blocks took
-17.3 s and 63.4 s there and the file cap was held at 12 MiB; it read the
-photo PNG in 1.12 s and 3.41 s, 9% and 19% faster than 88a69f3 does.
+17.3 s and 63.4 s there and the file cap was held at 12 MiB; it reads the
+photo PNG in 1.11 s and 3.50 s, 12% and 17% faster than e1b121d does
+(best of three rounds of each, interleaved, the same flags).
 
 The 16-bit Adam7 PNG, every row Paeth-filtered, and the progressive JPEG
 of sixteen passes are the slowest decodes udecode has per pixel; the empty
@@ -1101,9 +1102,19 @@ dynamic blocks are the slowest per byte. A PNG may also hold no more data
 than its pixels' budget leaves room for, so a padded or absurdly narrow one
 is refused at a tight cap; nothing real comes near it at the floor (a
 phone's photo and its PNG, 16-bit gray and RGB at 12 Mpixel, a 1170 x 10000
-screenshot and a 1000 x 12000 16-bit Adam7 PNG all read). A 1170 x 20000
-scroll capture does not: it is past both 12 Mi-pixel and udecode's 16384
-pixels a side, and the page sends it as PPM. The server decodes on its one thread, where the encode that follows
+screenshot and a 1000 x 12000 16-bit Adam7 PNG all read). A side may be
+65535 pixels, udecode's most, built so in place of its default 16384: a
+phone's scrolling screenshot of 1170 x 20000 reads where the cap reaches 23
+Mpixel, in 0.77 s on a Pi 5 (on the floor's 12 Mi-pixel the page sends it
+as PPM), and resizes
+as transformers resizes it, to 96 x 2112 and 198 tokens: a page that long
+loses its text at the 256-token budget, and `--image-tokens` wins back
+only a little of it (the width grows with the square root of the budget).
+Strips a pixel or eight wide, 65535 long as PNG and 65500 as baseline,
+4:2:0 and progressive JPEG (libjpeg's most), decode as Pillow decodes
+them; the encoder then refuses them, past its 200:1 aspect.
+
+The server decodes on its one thread, where the encode that follows
 runs: the loop answers nothing else while a picture is encoded and
 prefilled either way, and there is one context to wait for.
 
