@@ -502,10 +502,10 @@ int  pn_model_image_tokens(const pn_model *m);
  * The caps come from the board, not from a flag: pn_image_max_pixels is
  * the largest picture this machine decodes, from the memory it has once
  * the model is taken off, and pn_image_max_bytes what a JPEG's or PNG's
- * file may be; a PPM, which is its pixels, is held to the first alone
+ * file may be at that cap; a PPM, which is its pixels, is held to the first alone
  * (core/image.c has the measurements behind both). */
 uint32_t pn_image_max_pixels(const pn_model *m);
-size_t   pn_image_max_bytes(void);
+size_t   pn_image_max_bytes(uint32_t max_pixels);
 int  pn_image_decode(const uint8_t *buf, size_t len, uint32_t max_pixels, uint8_t **rgb,
                      uint32_t *w, uint32_t *h, char *why, size_t why_n);
 int  pn_image_read(const char *path, uint32_t max_pixels, uint8_t **rgb,

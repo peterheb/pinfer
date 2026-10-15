@@ -1,16 +1,19 @@
 /* vendor/udecode: udecode, a PNG and JPEG decoder, vendored into pinfer
  * unchanged below this comment.
  *
- *   Source:   ~/udecode @ bfb94b4 (2026-10-15). TODO: name the public
+ *   Source:   ~/udecode @ 88a69f3 (2026-10-15). TODO: name the public
  *             repository here once it is published.
  *   Licence:  permissive, Apache-2.0-compatible (upstream licence file
  *             pending).
- *   Tested upstream at that commit: about 1.86 billion libFuzzer runs at
+ *   Tested upstream: at bfb94b4, about 1.86 billion libFuzzer runs at
  *             16 and 50 Mpixel caps, CRC and Adler checks compiled in, no
- *             findings; its suite under ASan + UBSan, MSan and Valgrind,
- *             with every prefix truncation of four files and every
- *             allocation failed in turn; output bit for bit Pillow 12.3 /
- *             libjpeg-turbo 3.1.4.1 for JPEG and libpng for PNG. Here,
+ *             findings, and its suite under ASan + UBSan, MSan and Valgrind;
+ *             at 88a69f3 (the fixed Huffman tables built once a stream, and
+ *             PNG's IDAT copy inside the pixel cap's budget) the 841-file
+ *             differential suite bit-exact, ASan + UBSan with every prefix
+ *             truncation of four files and every allocation failed in turn,
+ *             and about 34 million fuzz runs more. Output bit for bit Pillow
+ *             12.3 / libjpeg-turbo 3.1.4.1 for JPEG and libpng for PNG. Here,
  *             tests/imagecheck.py holds what pinfer makes of its output to
  *             Pillow and to transformers' processor.
  *   Built:    as its own object, hardened, outside LTO (Makefile, "udecode").
@@ -68,15 +71,18 @@ extern "C" {
 
 /*
  * Upper bound on total working memory while decoding, in bytes per pixel of
- * the cap, the compressed input aside (that is caller-held; cap it
- * separately). The returned 4-byte-per-pixel image is counted inside this
- * bound, as is the JPEG upsampling scratch. It is checked against max_pixels
- * before any plane is allocated, so a JPEG whose MCU-padded planes or scratch
- * dwarf width * height -- a tall narrow frame, or a wide short one -- is
- * refused (UDECODE_ERR_LIMITS) instead of being allowed past the caller's
- * budget. The worst real geometry is a 4-component progressive JPEG at about
- * 12 (three sample planes' worth held as coefficients); the default leaves
- * headroom for MCU padding, the scratch and the output buffer.
+ * the cap. The caller's own copy of the compressed input is aside from this
+ * (cap it separately); every allocation the decoder makes is inside it: the
+ * returned 4-byte-per-pixel image, the JPEG upsampling scratch, and the copy
+ * PNG holds of the concatenated IDAT payload. It is checked against max_pixels
+ * before any plane is allocated, so an image whose working set dwarfs
+ * width * height is refused (UDECODE_ERR_LIMITS) rather than let past the
+ * caller's budget: a tall narrow or wide short JPEG whose MCU-padded planes or
+ * scratch balloon, or a PNG carrying more IDAT than its pixels can justify. The
+ * worst real geometry is a 4-component progressive JPEG at about 12 (three
+ * sample planes held as coefficients); a PNG's pixel data stays near 13 (16-bit
+ * samples plus a filter byte beside the output), the IDAT copy counted on top,
+ * and the default 16 leaves headroom for both.
  */
 #ifndef UDECODE_MAX_BYTES_PER_PIXEL
 #define UDECODE_MAX_BYTES_PER_PIXEL 16u
@@ -127,10 +133,12 @@ udecode_format_t udecode_detect(const uint8_t *data, size_t size);
  * describe an image of any size: while decoding, udecode holds at most
  * UDECODE_MAX_BYTES_PER_PIXEL (16) bytes per pixel of the cap, enforced before
  * any plane is allocated, and returns 4. Most images need only 5-8 bytes a
- * pixel; the bound is reached by a 4-component progressive JPEG and by the MCU
- * padding of narrow, heavily subsampled frames. A caller with a working-memory
- * budget B can pass max_pixels = B / 16. The compressed input is held on top of
- * this, so also cap the input size (see the threat model in README.md).
+ * pixel; the bound is reached by a 4-component progressive JPEG, by the MCU
+ * padding of narrow, heavily subsampled frames, and by a PNG whose IDAT copy
+ * and scanlines together outweigh its pixels. A caller with a working-memory
+ * budget B can pass max_pixels = B / 16. The caller's own input buffer sits on
+ * top of this bound, so also cap the input size (see the threat model in
+ * README.md).
  *
  * On any failure *out is zeroed (when out is not NULL), so udecode_free(out)
  * is always safe to call.

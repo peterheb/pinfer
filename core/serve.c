@@ -2142,16 +2142,17 @@ int pn_serve_main(int argc, char **argv) {
      * picture with every turn, so a file that takes images gets room on top
      * for the larger of two: MAX_IMG PPMs at the encoder's budget, which is
      * what the page at / falls back to (6.3 MB for eight at 256 tokens), or
-     * one file as large as one picture's may be (pn_image_max_bytes, 12.6
-     * MB). 17.8 MB in all at 256 tokens, on every board. A phone's 12 Mpixel
-     * JPEG is 2-7 MB, so a chat carries a few as they are; the page
+     * one file as large as one picture's may be (pn_image_max_bytes, a byte
+     * a pixel of the cap: 12.6 MB at the floor, 50.3 at the ceiling). So 17.8
+     * MB in all at the floor and 68.2 at the ceiling, at 256 tokens. A phone's
+     * 12 Mpixel JPEG is 2-7 MB, so a chat carries a few as they are; the page
      * sends files as they are while the request fits and the rest as PPM,
      * and anything past the cap is a 413 that names it. */
     sv.max_req = MAX_REQ;
     uint32_t min_px, max_px, mult;
     if (pn_model_has_vision(&m) && pn_vision_geometry(&m, &min_px, &max_px, &mult)) {
         sv.img_px = pn_image_max_pixels(&m);
-        sv.img_bytes = pn_image_max_bytes();
+        sv.img_bytes = pn_image_max_bytes(sv.img_px);
         size_t ppms = (size_t)MAX_IMG * (3 * (size_t)max_px + 64);
         size_t pics = sv.img_bytes > ppms ? sv.img_bytes : ppms;
         sv.max_req += (pics + 2) / 3 * 4 + (size_t)MAX_IMG * 64;

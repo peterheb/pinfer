@@ -1,16 +1,19 @@
 /* vendor/udecode: udecode, a PNG and JPEG decoder, vendored into pinfer
  * unchanged below this comment.
  *
- *   Source:   ~/udecode @ bfb94b4 (2026-10-15). TODO: name the public
+ *   Source:   ~/udecode @ 88a69f3 (2026-10-15). TODO: name the public
  *             repository here once it is published.
  *   Licence:  permissive, Apache-2.0-compatible (upstream licence file
  *             pending).
- *   Tested upstream at that commit: about 1.86 billion libFuzzer runs at
+ *   Tested upstream: at bfb94b4, about 1.86 billion libFuzzer runs at
  *             16 and 50 Mpixel caps, CRC and Adler checks compiled in, no
- *             findings; its suite under ASan + UBSan, MSan and Valgrind,
- *             with every prefix truncation of four files and every
- *             allocation failed in turn; output bit for bit Pillow 12.3 /
- *             libjpeg-turbo 3.1.4.1 for JPEG and libpng for PNG. Here,
+ *             findings, and its suite under ASan + UBSan, MSan and Valgrind;
+ *             at 88a69f3 (the fixed Huffman tables built once a stream, and
+ *             PNG's IDAT copy inside the pixel cap's budget) the 841-file
+ *             differential suite bit-exact, ASan + UBSan with every prefix
+ *             truncation of four files and every allocation failed in turn,
+ *             and about 34 million fuzz runs more. Output bit for bit Pillow
+ *             12.3 / libjpeg-turbo 3.1.4.1 for JPEG and libpng for PNG. Here,
  *             tests/imagecheck.py holds what pinfer makes of its output to
  *             Pillow and to transformers' processor.
  *   Built:    as its own object, hardened, outside LTO (Makefile, "udecode").
@@ -226,6 +229,8 @@ static udecode_status_t zlib_decompress(const uint8_t *src, size_t src_size,
     deflate_stream_t s;
     size_t out_pos = 0;
     uint32_t bfinal = 0;
+    deflate_huff_t fixed_lit, fixed_dist;   /* RFC 1951 3.2.6 fixed tables */
+    int fixed_built = 0;                     /* built at most once per stream */
 
     if (src_size < 6) return UDECODE_ERR_CORRUPT;
     if ((src[0] & 0x0Fu) != 8u || (src[0] >> 4) > 7u) return UDECODE_ERR_CORRUPT;
@@ -259,20 +264,29 @@ static udecode_status_t zlib_decompress(const uint8_t *src, size_t src_size,
             s.pos += len;
             out_pos += len;
         } else if (btype == 1 || btype == 2) {
-            deflate_huff_t lit_huff, dist_huff;
+            const deflate_huff_t *lit_huff, *dist_huff;
+            deflate_huff_t dyn_lit, dyn_dist;
             uint8_t lengths[288 + 32];
             int i;
 
             if (btype == 1) {
-                for (i = 0;   i < 144; i++) lengths[i] = 8;
-                for (i = 144; i < 256; i++) lengths[i] = 9;
-                for (i = 256; i < 280; i++) lengths[i] = 7;
-                for (i = 280; i < 288; i++) lengths[i] = 8;
-                for (i = 0;   i < 32;  i++) lengths[288 + i] = 5;
-                if (deflate_build_huff(&lit_huff, lengths, 288) != 0 ||
-                    deflate_build_huff(&dist_huff, lengths + 288, 32) != 0) {
-                    return UDECODE_ERR_CORRUPT;
+                /* The fixed tables are the same constants for every fixed block,
+                 * so build them once per stream, not once per block: a flood of
+                 * tiny fixed blocks must not cost O(blocks) table builds. */
+                if (!fixed_built) {
+                    for (i = 0;   i < 144; i++) lengths[i] = 8;
+                    for (i = 144; i < 256; i++) lengths[i] = 9;
+                    for (i = 256; i < 280; i++) lengths[i] = 7;
+                    for (i = 280; i < 288; i++) lengths[i] = 8;
+                    for (i = 0;   i < 32;  i++) lengths[288 + i] = 5;
+                    if (deflate_build_huff(&fixed_lit, lengths, 288) != 0 ||
+                        deflate_build_huff(&fixed_dist, lengths + 288, 32) != 0) {
+                        return UDECODE_ERR_CORRUPT;
+                    }
+                    fixed_built = 1;
                 }
+                lit_huff  = &fixed_lit;
+                dist_huff = &fixed_dist;
             } else {
                 uint32_t hlit, hdist, hclen;
                 uint8_t cl_lengths[19];
@@ -327,14 +341,16 @@ static udecode_status_t zlib_decompress(const uint8_t *src, size_t src_size,
                     }
                 }
                 if (lengths[256] == 0) return UDECODE_ERR_CORRUPT;
-                if (deflate_build_huff(&lit_huff, lengths, (int)hlit) != 0 ||
-                    deflate_build_huff(&dist_huff, lengths + hlit, (int)hdist) != 0) {
+                if (deflate_build_huff(&dyn_lit, lengths, (int)hlit) != 0 ||
+                    deflate_build_huff(&dyn_dist, lengths + hlit, (int)hdist) != 0) {
                     return UDECODE_ERR_CORRUPT;
                 }
+                lit_huff  = &dyn_lit;
+                dist_huff = &dyn_dist;
             }
 
             for (;;) {
-                int sym = deflate_decode_sym(&s, &lit_huff);
+                int sym = deflate_decode_sym(&s, lit_huff);
                 if (sym < 0) return UDECODE_ERR_CORRUPT;
                 if (sym < 256) {
                     if (out_pos >= out_size) return UDECODE_ERR_CORRUPT;
@@ -349,7 +365,7 @@ static udecode_status_t zlib_decompress(const uint8_t *src, size_t src_size,
                     if (deflate_read_bits(&s, lextra[sym], &eb) != 0) return UDECODE_ERR_CORRUPT;
                     len = (uint32_t)lbase[sym] + eb;
 
-                    dsym = deflate_decode_sym(&s, &dist_huff);
+                    dsym = deflate_decode_sym(&s, dist_huff);
                     if (dsym < 0 || dsym >= 30) return UDECODE_ERR_CORRUPT;
                     if (deflate_read_bits(&s, dextra[dsym], &eb) != 0) return UDECODE_ERR_CORRUPT;
                     dist = (uint32_t)dbase[dsym] + eb;
@@ -408,6 +424,8 @@ static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t ma
 
     uint8_t *idat_buf = NULL;
     size_t idat_size = 0, idat_cap = 0;
+    uint64_t total_raw = 0;    /* inflated scanline bytes, summed over passes */
+    size_t idat_budget = 0;    /* ceiling on the IDAT copy held beside them */
     uint8_t *raw_buf = NULL;
     uint8_t *rgba = NULL;
     udecode_status_t status = UDECODE_ERR_CORRUPT;
@@ -464,6 +482,36 @@ static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t ma
                 status = UDECODE_ERR_CORRUPT; goto fail;
             }
             if (color_type == 3 && bit_depth > 8) { status = UDECODE_ERR_CORRUPT; goto fail; }
+
+            /* Settle the pixel-derived memory before any IDAT byte is copied, so
+             * max_pixels bounds PNG the way 2ed83b4 made it bound JPEG. The peak
+             * is the larger of the IDAT copy held beside the inflated scanlines,
+             * and those scanlines held beside the RGBA output (the IDAT copy is
+             * freed first); both must fit max_pixels * UDECODE_MAX_BYTES_PER_PIXEL.
+             * A narrow 16-bit frame makes total_raw large relative to width *
+             * height, which is why the pixel count alone is not the bound. */
+            {
+                uint32_t nch = channels_tab[color_type];
+                uint32_t bpp_bits = nch * (uint32_t)bit_depth;
+                uint64_t out_bytes = (uint64_t)width * (uint64_t)height * 4u;
+                uint64_t budget = (uint64_t)max_pixels * UDECODE_MAX_BYTES_PER_PIXEL;
+                int np = interlace ? 7 : 1, pp;
+
+                for (pp = 0; pp < np; pp++) {
+                    uint32_t x0 = interlace ? adam7_x0[pp] : 0u;
+                    uint32_t dx = interlace ? adam7_dx[pp] : 1u;
+                    uint32_t y0 = interlace ? adam7_y0[pp] : 0u;
+                    uint32_t dy = interlace ? adam7_dy[pp] : 1u;
+                    uint32_t pw = (width > x0)  ? (width - x0 + dx - 1u) / dx : 0u;
+                    uint32_t ph = (height > y0) ? (height - y0 + dy - 1u) / dy : 0u;
+                    if (pw > 0 && ph > 0) {
+                        total_raw += (uint64_t)ph * (1u + (((uint64_t)pw * bpp_bits + 7u) / 8u));
+                    }
+                }
+                if (total_raw > SIZE_MAX) { status = UDECODE_ERR_LIMITS; goto fail; }
+                if (total_raw + out_bytes > budget) { status = UDECODE_ERR_LIMITS; goto fail; }
+                idat_budget = (size_t)(budget - total_raw);
+            }
             has_ihdr = 1;
         } else if (ctype == 0x504C5445u /* PLTE */) {
             /* only an indexed image reads its palette, and needs it before IDAT;
@@ -498,6 +546,11 @@ static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t ma
                  * this input, which fits in size_t. Doubling can, so clamp to
                  * the exact requirement rather than multiply past SIZE_MAX. */
                 size_t need = idat_size + (size_t)clen;
+                /* The IDAT copy is held beside the inflated scanlines, so it may
+                 * not grow past what the budget leaves after total_raw. A stream
+                 * padded far past its pixels (the tail never inflates) is refused
+                 * here, before the bytes are copied, not after. */
+                if (need > idat_budget) { status = UDECODE_ERR_LIMITS; goto fail; }
                 if (need > idat_cap) {
                     size_t new_cap = idat_cap ? idat_cap : 4096;
                     uint8_t *new_buf;
@@ -505,6 +558,7 @@ static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t ma
                         if (new_cap > SIZE_MAX / 2) { new_cap = need; break; }
                         new_cap *= 2;
                     }
+                    if (new_cap > idat_budget) new_cap = need; /* keep capacity in budget */
                     new_buf = (uint8_t *)realloc(idat_buf, new_cap);
                     if (!new_buf) { status = UDECODE_ERR_NOMEM; goto fail; }
                     idat_buf = new_buf;
@@ -533,25 +587,13 @@ static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t ma
         uint32_t filter_stride = (bpp_bits + 7u) / 8u;
         uint16_t sample_mask = (uint16_t)((1u << bit_depth) - 1u);
         int num_passes = interlace ? 7 : 1;
-        uint64_t total_raw = 0;
         size_t raw_off = 0;
         int p;
 
-        for (p = 0; p < num_passes; p++) {
-            uint32_t x0 = interlace ? adam7_x0[p] : 0u;
-            uint32_t dx = interlace ? adam7_dx[p] : 1u;
-            uint32_t y0 = interlace ? adam7_y0[p] : 0u;
-            uint32_t dy = interlace ? adam7_dy[p] : 1u;
-            uint32_t pw = (width > x0)  ? (width - x0 + dx - 1u) / dx : 0u;
-            uint32_t ph = (height > y0) ? (height - y0 + dy - 1u) / dy : 0u;
-            if (pw > 0 && ph > 0) {
-                total_raw += (uint64_t)ph * (1u + (((uint64_t)pw * bpp_bits + 7u) / 8u));
-            }
-        }
-        if (total_raw > SIZE_MAX) { status = UDECODE_ERR_LIMITS; goto fail; }
-
-        /* The RGBA buffer waits until the compressed data is freed, so the
-         * peak is the larger of IDAT + scanlines and scanlines + RGBA. */
+        /* total_raw and the budget were settled when IHDR was read; the RGBA
+         * buffer waits until the compressed data is freed, so the peak is the
+         * larger of IDAT + scanlines and scanlines + RGBA, both already weighed
+         * against max_pixels * UDECODE_MAX_BYTES_PER_PIXEL. */
         raw_buf = (uint8_t *)malloc((size_t)total_raw);
         if (!raw_buf) { status = UDECODE_ERR_NOMEM; goto fail; }
         status = zlib_decompress(idat_buf, idat_size, raw_buf, (size_t)total_raw);

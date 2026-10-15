@@ -22,9 +22,14 @@ measurements found, at the most pixels the cap lets through:
                file bytes (pn_image_max_bytes) with empty Deflate blocks:
                work that grows with the file and not the pixels
   dynamic_C    the same with dynamic blocks, three tables to build a block
+  trail_C      a 64 x 64 PNG followed by IDAT chunks past the end of its
+               zlib stream, CRC-correct, to the same size: udecode copies and
+               checks them (as libpng accepts them) and never inflates them
   dht_C        the JPEG kind of the same: a 64 x 64 JPEG whose first
                Huffman table is defined again and again to the same bytes
 C is the cap in Mi-pixels (2^20), as core/image.c writes its caps.
+
+--input writes only the four that cost by the file's size.
 
 `run` (standard library only, so it runs on a board) decodes each one R
 times from memory through tests/imagecheck --runs and prints the best time
@@ -173,6 +178,22 @@ def dynamic_blocks_png(path, nbytes):
         f.write(chunk(b"IEND", b""))
 
 
+def trailing_idat_png(path, nbytes):
+    w = h = 64
+    raw = b"".join(b"\x00" + bytes(range(64)) for _ in range(h))
+    out = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0))
+    out += chunk(b"IDAT", zlib.compress(raw))
+    junk = bytes(range(256)) * 4096                   # 1 MiB a chunk
+    parts = [out]
+    left = max(0, nbytes - len(out) - 12)
+    while left > 0:
+        n = min(left, len(junk))
+        parts.append(chunk(b"IDAT", junk[:n]))
+        left -= n + 12
+    with open(path, "wb") as f:
+        f.write(b"".join(parts) + chunk(b"IEND", b""))
+
+
 def side(cap_px, aspect=4 / 3):
     h = int((cap_px / aspect) ** 0.5) // 16 * 16
     w = int(cap_px // h) // 16 * 16
@@ -185,6 +206,14 @@ def make(a):
     rng = np.random.default_rng(5)
     os.makedirs(a.dir, exist_ok=True)
     p = lambda n: os.path.join(a.dir, n)                       # noqa: E731
+    if a.input:
+        for cap in a.cap:
+            px, tag = int(cap * (1 << 20)), "%gM" % cap
+            empty_blocks_png(p("empty_%s.png" % tag), px)
+            dynamic_blocks_png(p("dynamic_%s.png" % tag), px)
+            trailing_idat_png(p("trail_%s.png" % tag), px)
+            dht_jpeg(p("dht_%s.jpg" % tag), px, Image, np)
+        return
     ph = photo_like(4032, 3024, rng, np)
     im = Image.fromarray(ph)
     im.save(p("phone12.jpg"), quality=92, subsampling=2)
@@ -229,6 +258,7 @@ def make(a):
             os.unlink(script)
         empty_blocks_png(p("empty_%s.png" % tag), px)
         dynamic_blocks_png(p("dynamic_%s.png" % tag), px)
+        trailing_idat_png(p("trail_%s.png" % tag), px)
         dht_jpeg(p("dht_%s.jpg" % tag), px, Image, np)
     for n in sorted(os.listdir(a.dir)):
         print("%-22s %10d bytes" % (n, os.path.getsize(p(n))))
@@ -264,6 +294,7 @@ def main():
     m.add_argument("dir")
     m.add_argument("--cap", type=float, action="append", default=[])
     m.add_argument("--cjpeg")
+    m.add_argument("--input", action="store_true")
     r = sp.add_parser("run")
     r.add_argument("dir")
     r.add_argument("tool")

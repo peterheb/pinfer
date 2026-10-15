@@ -142,7 +142,8 @@ static void decode_why(udecode_status_t st, int fmt, uint32_t max_pixels, char *
                  : "a kind of PNG this decoder does not read: save it again");
     else if (st == UDECODE_ERR_LIMITS)
         snprintf(why, n, "the %s is bigger than this machine decodes: %.1f Mpixel and %u "
-                         "pixels a side at most", kind, max_pixels / 1e6, UDECODE_MAX_DIMENSION);
+                         "pixels a side at most, and no more data than that many pixels need",
+                 kind, max_pixels / 1e6, UDECODE_MAX_DIMENSION);
     else if (st == UDECODE_ERR_NOMEM)
         snprintf(why, n, "out of memory decoding the %s", kind);
     else
@@ -190,8 +191,8 @@ int pn_image_decode(const uint8_t *buf, size_t len, uint32_t max_pixels, uint8_t
 
 /* How big a picture this machine decodes, and how big a file it reads one
  * from. Neither is a flag: the board and udecode's measured costs decide
- * (tests/imagebench.py on pi5c, a Pi 5, and pi3, a Pi 3, 2026-10-15;
- * README's Images section has the table).
+ * (tests/imagebench.py on pi5c, a Pi 5, and pi3, a Pi 3, 2026-10-15, udecode
+ * 88a69f3; README's Images section has the table).
  *
  * Pixels are the memory. udecode holds at most UDECODE_MAX_BYTES_PER_PIXEL
  * (16) bytes a pixel of the cap it is given, checked before it allocates,
@@ -210,8 +211,9 @@ int pn_image_decode(const uint8_t *buf, size_t len, uint32_t max_pixels, uint8_t
  * that runs a vision model at all, because refusing one makes the model
  * useless there. A 3.9 MB one decodes in 0.37 s in 103 MB on the Pi 5 and
  * 1.42 s on the Pi 3. The slowest files at the floor take 1.05 s on the
- * Pi 5 (a 16-bit RGBA Adam7 PNG, Paeth-filtered throughout) and 6.1 s on
- * the Pi 3 (a progressive JPEG of sixteen passes), in 157-162 MB. Where that
+ * Pi 5 (a 16-bit RGBA Adam7 PNG, Paeth-filtered throughout; 4.65 s on the
+ * Pi 3) and 6.1 s on the Pi 3 (a progressive JPEG of sixteen passes), in
+ * 157-162 MB. Where that
  * is more than the board has to spare, the model's pages are read back in
  * afterwards; nothing is refused.
  *
@@ -219,9 +221,9 @@ int pn_image_decode(const uint8_t *buf, size_t len, uint32_t max_pixels, uint8_t
  * time. udecode's work grows with the cap whatever the file's size - 300 kB
  * of progressive JPEG make sixteen passes over 48 Mi-pixels - and the server
  * answers nothing else while it decodes. The slowest files there take 3.7 s
- * (300 kB of sixteen-pass JPEG) and 4.3 s (the 16-bit PNG, at 39 MB past
- * the file cap) on the Pi 5, in 338 and 615 MB: under twice the 2.4 s the
- * picture's encode and prefill take after it. */
+ * (300 kB of sixteen-pass JPEG) and 4.3 s (the 16-bit PNG, 39 MB) on the
+ * Pi 5, in 338 and 615 MB: under twice the 2.4 s the picture's encode and
+ * prefill take after it. */
 #define PN_IMAGE_CAP_MIN (12u << 20)
 #define PN_IMAGE_CAP_MAX (48u << 20)
 
@@ -232,27 +234,29 @@ uint32_t pn_image_max_pixels(const pn_model *m) {
                                                                            : (uint32_t)px;
 }
 
-/* The file, 12 MiB, wherever the pixel cap lands. A phone's JPEG is 2-7 MB
- * and a screenshot's PNG seldom past 5; the PNG of a 12 Mpixel photograph
- * (20 MB) and some 50 Mpixel JPEGs are over, and the page at / sends those
- * as PPM. It is held there by time, not memory. A stream of empty
- * fixed-code Deflate blocks has udecode build two tables every ten bits:
- * 1.37 us a byte on the Pi 5 and 5.0 on the Pi 3, so 12 MiB takes 17 s and
- * 63 s, less than a prompt that fills serve's 4096-token context takes to
- * prefill on either board (23 s, 231 s). Empty dynamic blocks, which bring
- * their own tables, cost 0.09 and 0.34 us a byte, and JPEG has nothing
- * like it: 50 MB of one Huffman table defined over and over take 42 ms. So
- * were udecode to build the fixed tables once, a file of a byte a pixel of
- * the cap would cost what its pixels do. Memory: the request, its base64
- * decoded and a PNG's copy of its IDAT hold about four times the file. */
-#define PN_IMAGE_FILE_MAX (12u << 20)
-
-size_t pn_image_max_bytes(void) { return PN_IMAGE_FILE_MAX; }
+/* The file: a byte a pixel of the cap, 12 MiB at the floor and 48 at the
+ * ceiling. A phone's JPEG is 2-7 MB and a screenshot's PNG seldom past 5,
+ * the PNG of a 12 Mpixel photograph 20 MB. What a file costs by its size
+ * alone, past its pixels, is Deflate blocks that inflate to nothing; the
+ * dearest are empty dynamic blocks, three tables built for every 92 bits,
+ * at 0.093 us a byte on the Pi 5 and 0.35 on the Pi 3. So the worst file at
+ * the cap takes 4.7 s on a Pi 5 at the ceiling and 4.4 s on a Pi 3 at the
+ * floor - about what the worst pixels at the same cap take (4.3 s, 6.1 s),
+ * and a fifth of what a prompt that fills serve's 4096-token context takes
+ * to prefill (23 s, 231 s). Empty fixed-code blocks cost a quarter of that
+ * now that udecode builds their tables once a stream (0.024 us a byte, where
+ * they were 1.37 and held this cap at 12 MiB), IDAT past the end of the zlib
+ * stream 0.006, and a JPEG's Huffman table defined over and over 0.001.
+ * Memory: udecode's 16 bytes a pixel include a PNG's copy of its IDAT; the
+ * request and its base64 decoded, 2.3 times the file, sit beside them in
+ * the half of MemAvailable the pixel cap leaves. */
+size_t pn_image_max_bytes(uint32_t max_pixels) { return max_pixels; }
 
 /* None of that is about a PPM, which is its pixels: three bytes each, and
  * header room for a comment. */
 static size_t file_limit(const uint8_t *b, size_t n, uint32_t max_pixels) {
-    return n >= 2 && b[0] == 'P' && b[1] == '6' ? 3 * (size_t)max_pixels + 4096 : PN_IMAGE_FILE_MAX;
+    return n >= 2 && b[0] == 'P' && b[1] == '6' ? 3 * (size_t)max_pixels + 4096
+                                                : pn_image_max_bytes(max_pixels);
 }
 
 int pn_image_read(const char *path, uint32_t max_pixels, uint8_t **rgb,
@@ -261,7 +265,7 @@ int pn_image_read(const char *path, uint32_t max_pixels, uint8_t **rgb,
     FILE *f = fopen(path, "rb");
     if (!f) { snprintf(why, why_n, "cannot open %s", path); return -1; }
     /* one byte past the cap, so a file over it is seen without reading it all */
-    size_t limit = pn_image_max_bytes(), n = 0, cap = 0;
+    size_t limit = pn_image_max_bytes(max_pixels), n = 0, cap = 0;
     uint8_t *buf = NULL;
     int oom = 0;
     for (;;) {
@@ -353,7 +357,6 @@ int pn_image_from_url(const char *url, uint32_t max_pixels, uint8_t **rgb,
         return -1;
     }
     size_t n, limit = 3 * (size_t)max_pixels + 4096;      /* the larger of the two */
-    if (limit < PN_IMAGE_FILE_MAX) limit = PN_IMAGE_FILE_MAX;
     if (strlen(comma + 1) / 4 * 3 > limit + 3) {
         snprintf(why, why_n, "image_url: over the %.1f MB a picture's file may be here", limit / 1e6);
         return -1;
