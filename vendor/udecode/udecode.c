@@ -1,7 +1,7 @@
 /* vendor/udecode: udecode, a PNG and JPEG decoder, vendored into pinfer
  * unchanged below this comment.
  *
- *   Source:   ~/udecode @ e1b121d (2026-10-15). TODO: name the public
+ *   Source:   ~/udecode @ 6e7f2e3 (2026-10-15). TODO: name the public
  *             repository here once it is published.
  *   Licence:  permissive, Apache-2.0-compatible (upstream licence file
  *             pending).
@@ -13,8 +13,10 @@
  *             differential suite bit-exact, ASan + UBSan with every prefix
  *             truncation of four files and every allocation failed in turn,
  *             and about 34 million fuzz runs more; at e1b121d (inflate reads
- *             its tables from locals again, undoing 88a69f3's PNG slowdown)
- *             the same suite and about 26 million more. Output bit for bit Pillow
+ *             its tables from locals again) the same suite and about 26
+ *             million more; at 6e7f2e3 (inflate kept out of line, which is
+ *             what undid 88a69f3's PNG slowdown on the Pis) the same suite
+ *             and about 14 million more. Output bit for bit Pillow
  *             12.3 / libjpeg-turbo 3.1.4.1 for JPEG and libpng for PNG. Here,
  *             tests/imagecheck.py holds what pinfer makes of its output to
  *             Pillow and to transformers' processor.
@@ -33,6 +35,17 @@
  * 65535 pixels is 4 Mbit), and a JPEG cannot be wider anyway. */
 #if UDECODE_MAX_DIMENSION > 65535
 #error "UDECODE_MAX_DIMENSION must be at most 65535"
+#endif
+
+/* Keep the inflate core out of line. It is static and called once, so the
+ * compiler folds it into png_decode; the merged function's register allocation
+ * is measurably worse on some targets (ARM gcc -O3), slowing ordinary PNG
+ * decoding by 10-20%. Out of line, png_decode and the inflate loop each get
+ * their own allocation. A no-op where the attribute is unsupported. */
+#if defined(__GNUC__)
+#define UDECODE_NOINLINE __attribute__((noinline))
+#else
+#define UDECODE_NOINLINE
 #endif
 
 /* ==========================================================================
@@ -206,7 +219,7 @@ static uint32_t adler32_calc(const uint8_t *buf, size_t len) {
 }
 #endif
 
-static udecode_status_t zlib_decompress(const uint8_t *src, size_t src_size,
+static UDECODE_NOINLINE udecode_status_t zlib_decompress(const uint8_t *src, size_t src_size,
                                         uint8_t *out, size_t out_size) {
     static const uint16_t lbase[29] = {
         3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,

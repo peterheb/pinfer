@@ -1,7 +1,7 @@
 /* vendor/udecode: udecode, a PNG and JPEG decoder, vendored into pinfer
  * unchanged below this comment.
  *
- *   Source:   ~/udecode @ e1b121d (2026-10-15). TODO: name the public
+ *   Source:   ~/udecode @ 6e7f2e3 (2026-10-15). TODO: name the public
  *             repository here once it is published.
  *   Licence:  permissive, Apache-2.0-compatible (upstream licence file
  *             pending).
@@ -13,8 +13,10 @@
  *             differential suite bit-exact, ASan + UBSan with every prefix
  *             truncation of four files and every allocation failed in turn,
  *             and about 34 million fuzz runs more; at e1b121d (inflate reads
- *             its tables from locals again, undoing 88a69f3's PNG slowdown)
- *             the same suite and about 26 million more. Output bit for bit Pillow
+ *             its tables from locals again) the same suite and about 26
+ *             million more; at 6e7f2e3 (inflate kept out of line, which is
+ *             what undid 88a69f3's PNG slowdown on the Pis) the same suite
+ *             and about 14 million more. Output bit for bit Pillow
  *             12.3 / libjpeg-turbo 3.1.4.1 for JPEG and libpng for PNG. Here,
  *             tests/imagecheck.py holds what pinfer makes of its output to
  *             Pillow and to transformers' processor.
