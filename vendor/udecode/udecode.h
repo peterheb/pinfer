@@ -1,10 +1,12 @@
 /* vendor/udecode: udecode, a PNG and JPEG decoder, vendored into pinfer
  * unchanged below this comment.
  *
- *   Source:   ~/udecode @ 5050167 (2026-10-15). TODO: name the public
+ *   Source:   ~/udecode @ 025b541 (2026-10-15). TODO: name the public
  *             repository here once it is published.
- *   Licence:  permissive, Apache-2.0-compatible (upstream licence file
- *             pending).
+ *   Licence:  Apache-2.0 OR MIT, at the user's choice; the JPEG IDCT,
+ *             upsampling and colour conversion are adapted from the IJG's
+ *             code and are under its terms as well (LICENSE and README.ijg
+ *             here, carried with the source as upstream asks).
  *   Tested upstream: at bfb94b4, about 1.86 billion libFuzzer runs at
  *             16 and 50 Mpixel caps, CRC and Adler checks compiled in, no
  *             findings, and its suite under ASan + UBSan, MSan and Valgrind;
@@ -19,7 +21,10 @@
  *             and about 14 million more; at 5050167 (png_decode's budget
  *             arithmetic moved into a helper, for be05200's slowdown on the
  *             Pi 3) the same suite, its make test, and about 14 million
- *             more. Output bit for bit Pillow
+ *             more; at 025b541 (the budget clamped to SIZE_MAX where
+ *             size_t is 32 bits, SPDX lines and the licence files) its
+ *             make test, make portable, and its differential suite, 737
+ *             files exact and 5 arithmetic-coded JPEGs refused. Output bit for bit Pillow
  *             12.3 / libjpeg-turbo 3.1.4.1 for JPEG and libpng for PNG. Here,
  *             tests/imagecheck.py holds what pinfer makes of its output to
  *             Pillow and to transformers' processor.
@@ -28,6 +33,8 @@
  * To update, copy udecode.c and udecode.h from upstream over these and put
  * this comment back on both, with the new commit and what it was tested
  * with. Anything pinfer needs changed goes upstream, not here. */
+/* SPDX-License-Identifier: Apache-2.0 OR MIT */
+
 #ifndef UDECODE_H
 #define UDECODE_H
 
@@ -77,11 +84,12 @@ extern "C" {
 #endif
 
 /*
- * Upper bound on total working memory while decoding, in bytes per pixel of
- * the cap. The caller's own copy of the compressed input is aside from this
- * (cap it separately); every allocation the decoder makes is inside it: the
+ * Upper bound on live decoder heap payload while decoding, in bytes per pixel
+ * of the cap. This counts the sizes requested from malloc/realloc/calloc: the
  * returned 4-byte-per-pixel image, the JPEG upsampling scratch, and the copy
- * PNG holds of the concatenated IDAT payload. It is checked against max_pixels
+ * PNG holds of the concatenated IDAT payload. The caller's input buffer,
+ * allocator metadata, and stack use are outside the arithmetic, so leave
+ * suitable process-level headroom. The bound is checked against max_pixels
  * before any plane is allocated, so an image whose working set dwarfs
  * width * height is refused (UDECODE_ERR_LIMITS) rather than let past the
  * caller's budget: a tall narrow or wide short JPEG whose MCU-padded planes or
@@ -89,7 +97,9 @@ extern "C" {
  * worst real geometry is a 4-component progressive JPEG at about 12 (three
  * sample planes held as coefficients); a PNG's pixel data stays near 13 (16-bit
  * samples plus a filter byte beside the output), the IDAT copy counted on top,
- * and the default 16 leaves headroom for both.
+ * and the default 16 leaves headroom for typical compressed data. A dense
+ * 16-bit PNG can therefore require a max_pixels cap above width * height even
+ * though its actual pixel count fits.
  */
 #ifndef UDECODE_MAX_BYTES_PER_PIXEL
 #define UDECODE_MAX_BYTES_PER_PIXEL 16u
@@ -137,15 +147,15 @@ udecode_format_t udecode_detect(const uint8_t *data, size_t size);
  * UDECODE_MAX_PIXELS, means UDECODE_MAX_PIXELS. Bigger images fail with
  * UDECODE_ERR_LIMITS before any pixel buffer is allocated. The cap is what
  * bounds memory, because a few hundred bytes of PNG or progressive JPEG can
- * describe an image of any size: while decoding, udecode holds at most
- * UDECODE_MAX_BYTES_PER_PIXEL (16) bytes per pixel of the cap, enforced before
- * any plane is allocated, and returns 4. Most images need only 5-8 bytes a
- * pixel; the bound is reached by a 4-component progressive JPEG, by the MCU
- * padding of narrow, heavily subsampled frames, and by a PNG whose IDAT copy
- * and scanlines together outweigh its pixels. A caller with a working-memory
- * budget B can pass max_pixels = B / 16. The caller's own input buffer sits on
- * top of this bound, so also cap the input size (see the threat model in
- * README.md).
+ * describe an image of any size: while decoding, udecode requests at most
+ * UDECODE_MAX_BYTES_PER_PIXEL (16) live heap bytes per pixel of the cap,
+ * enforced before any plane is allocated, and returns 4. Most images need 5-8
+ * bytes a pixel; the bound is reached by a 4-component progressive JPEG, by
+ * the MCU padding of narrow, heavily subsampled frames, and by a PNG whose
+ * IDAT copy and scanlines together outweigh its pixels. A caller reserving B
+ * bytes for decoder heap payload can pass max_pixels = B / 16. The caller's
+ * input, allocator metadata, and stack sit outside this bound, so cap input size
+ * and leave process-level headroom (see README.md).
  *
  * On any failure *out is zeroed (when out is not NULL), so udecode_free(out)
  * is always safe to call.

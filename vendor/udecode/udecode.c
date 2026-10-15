@@ -1,10 +1,12 @@
 /* vendor/udecode: udecode, a PNG and JPEG decoder, vendored into pinfer
  * unchanged below this comment.
  *
- *   Source:   ~/udecode @ 5050167 (2026-10-15). TODO: name the public
+ *   Source:   ~/udecode @ 025b541 (2026-10-15). TODO: name the public
  *             repository here once it is published.
- *   Licence:  permissive, Apache-2.0-compatible (upstream licence file
- *             pending).
+ *   Licence:  Apache-2.0 OR MIT, at the user's choice; the JPEG IDCT,
+ *             upsampling and colour conversion are adapted from the IJG's
+ *             code and are under its terms as well (LICENSE and README.ijg
+ *             here, carried with the source as upstream asks).
  *   Tested upstream: at bfb94b4, about 1.86 billion libFuzzer runs at
  *             16 and 50 Mpixel caps, CRC and Adler checks compiled in, no
  *             findings, and its suite under ASan + UBSan, MSan and Valgrind;
@@ -19,7 +21,10 @@
  *             and about 14 million more; at 5050167 (png_decode's budget
  *             arithmetic moved into a helper, for be05200's slowdown on the
  *             Pi 3) the same suite, its make test, and about 14 million
- *             more. Output bit for bit Pillow
+ *             more; at 025b541 (the budget clamped to SIZE_MAX where
+ *             size_t is 32 bits, SPDX lines and the licence files) its
+ *             make test, make portable, and its differential suite, 737
+ *             files exact and 5 arithmetic-coded JPEGs refused. Output bit for bit Pillow
  *             12.3 / libjpeg-turbo 3.1.4.1 for JPEG and libpng for PNG. Here,
  *             tests/imagecheck.py holds what pinfer makes of its output to
  *             Pillow and to transformers' processor.
@@ -28,6 +33,8 @@
  * To update, copy udecode.c and udecode.h from upstream over these and put
  * this comment back on both, with the new commit and what it was tested
  * with. Anything pinfer needs changed goes upstream, not here. */
+/* SPDX-License-Identifier: (Apache-2.0 OR MIT) AND IJG */
+
 #include "udecode.h"
 
 #include <limits.h>
@@ -545,6 +552,10 @@ static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t ma
                 uint64_t out_bytes = (uint64_t)width * (uint64_t)height * 4u;
                 uint64_t budget    = (uint64_t)max_pixels * UDECODE_MAX_BYTES_PER_PIXEL;
                 uint64_t raw       = png_raw_bytes(width, height, bpp_bits, interlace);
+                /* A raised compile-time limit can exceed a 32-bit size_t.
+                 * Clamp before converting the remainder below; truncation
+                 * would make the configured limit unexpectedly stricter. */
+                if (budget > (uint64_t)SIZE_MAX) budget = (uint64_t)SIZE_MAX;
                 if (raw > SIZE_MAX) { status = UDECODE_ERR_LIMITS; goto fail; }
                 if (raw + out_bytes > budget) { status = UDECODE_ERR_LIMITS; goto fail; }
                 idat_budget = (size_t)(budget - raw);

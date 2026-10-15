@@ -1,0 +1,20 @@
+udecode
+Copyright 2026 Peter Hebert
+
+Except for the third-party portions described below, this project is licensed
+under either of the following licenses, at your option:
+
+  * Apache License, Version 2.0 (LICENSE-APACHE)
+  * MIT License (LICENSE-MIT)
+
+SPDX-License-Identifier: Apache-2.0 OR MIT
+
+The JPEG IDCT, upsampling, and color conversion include adaptations based on
+the Independent JPEG Group's software. Those portions are also subject to the
+IJG license and attribution in README.ijg. The IJG terms are permissive and
+compatible with both choices above.
+
+README.ijg is the unmodified notice from libjpeg-turbo 3.1.4.1. udecode.c
+adapts the relevant algorithms to udecode's decoder state and buffer layout,
+uses 64-bit IDCT intermediates, and combines them with udecode's own parsing,
+bounds checks, allocation limits, and RGBA output path.

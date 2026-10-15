@@ -2621,8 +2621,12 @@ licence it found on the model card into the file's metadata table, and
 Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
 
 `vendor/udecode`, the JPEG and PNG decoder, is a project of its own, under
-a permissive, Apache-2.0-compatible licence (its licence file is pending
-upstream; the header of `vendor/udecode/udecode.c` says where it came from).
+Apache-2.0 or MIT at your choice (`vendor/udecode/LICENSE`). Its JPEG IDCT,
+upsampling and colour conversion are adapted from the Independent JPEG
+Group's code and carry the IJG's terms too (`vendor/udecode/README.ijg`),
+which ask a binary's documentation to say so: this software is based in
+part on the work of the Independent JPEG Group. The header of
+`vendor/udecode/udecode.c` names the upstream commit vendored.
 
 ## Limits
 
