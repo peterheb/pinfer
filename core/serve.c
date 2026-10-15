@@ -53,6 +53,8 @@
 #define MAX_CONN   16
 #define MAX_REQ    (1u << 20)
 #define IDLE_MS    30000.0
+/* How long a refused request's body is read and thrown away (conn_refuse). */
+#define DRAIN_MS   30000.0
 #define WRITE_S    30
 
 /* Images a request may carry, counting every turn's: a chat client resends
@@ -78,6 +80,7 @@ typedef struct {
     long   content_len;     /* -1: the request has no body */
     double last;            /* pn_time_ms of the accept or of the last byte */
     int    ready;           /* whole, and on the FIFO */
+    double drain_until;     /* refused: 0, or when to stop reading (conn_refuse) */
 } conn;
 
 typedef struct {
@@ -1862,24 +1865,48 @@ static int req_whole(conn *k) {
     return k->content_len <= 0 || (long)(k->in.n - k->body_off) >= k->content_len;
 }
 
+/* A request over the cap, answered 413 as soon as its headers say so: a
+ * client waiting on Expect: 100-continue (curl, past a kilobyte) then never
+ * sends the body at all. Most clients send all of it before they read a
+ * word, though, and a socket closed with bytes unread answers the rest with
+ * a reset, which such a client sees in place of the 413. So the answer is
+ * followed by a half-close, and what still arrives is read and thrown away
+ * until the client hangs up or DRAIN_MS passes. */
+static void conn_refuse(server *sv, int i) {
+    conn *k = &sv->cn[i];
+    char msg[160];
+    snprintf(msg, sizeof msg, "request over %.1f MB%s", sv->max_req / 1048576.0,
+             sv->max_req > MAX_REQ ? ": send fewer or smaller pictures (GET "
+                                     "/v1/models gives pinfer.vision.max_request)"
+                                   : "");
+    send_error(k->fd, "413 Payload Too Large", NULL, msg);
+    pn_sock_shut_wr(k->fd);
+    sb_free(&k->in);
+    k->drain_until = pn_time_ms() + DRAIN_MS;
+}
+
 static void conn_read(server *sv, int i) {
     conn *k = &sv->cn[i];
     for (;;) {
+        if (k->drain_until) {
+            char sink[16384];
+            int got = pn_sock_recv(k->fd, sink, sizeof sink);
+            if (got > 0) continue;
+            if (got < 0 && pn_sock_would_block()) return;
+            conn_drop(sv, i);                 /* hung up, as it should */
+            return;
+        }
         sb_grow(&k->in, 16384);
         int got = pn_sock_recv(k->fd, k->in.p + k->in.n, k->in.cap - k->in.n - 1);
         if (got > 0) {
             k->in.n += (size_t)got;
             k->in.p[k->in.n] = 0;
             k->last = pn_time_ms();
-            if (k->in.n > sv->max_req) {
-                char msg[160];
-                snprintf(msg, sizeof msg, "request over %.1f MB%s", sv->max_req / 1048576.0,
-                         sv->max_req > MAX_REQ ? ": send fewer or smaller pictures (GET "
-                                                 "/v1/models gives pinfer.vision.max_request)"
-                                               : "");
-                send_error(k->fd, "413 Payload Too Large", NULL, msg);
-                conn_drop(sv, i);
-                return;
+            /* req_whole reads the headers once they are in */
+            if (k->in.n > sv->max_req || (!req_whole(k) && k->body_off &&
+                                          k->content_len > (long)(sv->max_req - k->body_off))) {
+                conn_refuse(sv, i);
+                continue;
             }
             continue;
         }
@@ -1942,7 +1969,8 @@ static void pump(server *sv, int timeout_ms) {
 
     double now = pn_time_ms();
     for (int i = 0; i < MAX_CONN; i++)
-        if (sv->cn[i].fd >= 0 && !sv->cn[i].ready && now - sv->cn[i].last > IDLE_MS)
+        if (sv->cn[i].fd >= 0 && !sv->cn[i].ready &&
+            (sv->cn[i].drain_until ? now > sv->cn[i].drain_until : now - sv->cn[i].last > IDLE_MS))
             conn_drop(sv, i);                 /* silently: it never asked for anything */
     wr_fail = saved;
 }

@@ -650,8 +650,9 @@ check-det: pinfer
 # snapshot from before one image and runs another; tests/visionserve.py drives
 # `pinfer serve`: the prefix cache with two same-size pictures (keyed on
 # tokens alone it answers the second from the first's cache), a follow-up
-# that keeps the image, and every 400 an image can get, VISION_TEXT_ONLY's
-# included; then, on the real encoder, a JPEG with EXIF orientation and an
+# that keeps the image, every 400 an image can get, VISION_TEXT_ONLY's
+# included, and a request over the cap read as a 413 whether its client sends
+# the body first or waits on 100-continue; then, on the real encoder, a JPEG with EXIF orientation and an
 # alpha PNG held to the PPM of the pixels tests/imagecheck reads out of
 # them, through `pinfer logits` and the server, the prefix cache kept
 # across formats. Standard library only (Pillow writes the JPEG when it is

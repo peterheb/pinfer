@@ -331,6 +331,51 @@ def refusals(pinfer, model, ref, text_only):
             s.close()
 
 
+def over_cap(pinfer, model, ref):
+    """A request past serve's cap, the whole body sent before the answer is
+    read, as most clients do: it must read a 413, not a reset. Then the same
+    with Expect: 100-continue, as curl sends past 1 kB: the 413 comes before
+    any of the body."""
+    s = Server(pinfer, model, ref)
+    try:
+        info = json.loads(urllib.request.urlopen(s.url + "/v1/models", timeout=10).read())
+        cap = info["data"][0]["pinfer"]["vision"]["max_request"]
+        for expect in (False, True):
+            what = "over the cap" + (", 100-continue" if expect else "")
+            n = cap + (1 << 20)
+            c = socket.create_connection(("127.0.0.1", s.port), timeout=30)
+            head = ("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                    "Content-Type: application/json\r\nContent-Length: %d\r\n%s\r\n"
+                    % (n, "Expect: 100-continue\r\n" if expect else ""))
+            got = b""
+            try:
+                c.sendall(head.encode())
+                if not expect:
+                    chunk = b" " * (1 << 20)
+                    left = n
+                    while left:
+                        k = min(left, len(chunk))
+                        c.sendall(chunk[:k])
+                        left -= k
+                while True:
+                    b = c.recv(65536)
+                    if not b:
+                        break
+                    got += b
+            except OSError as e:
+                fail(what, "%s after %d bytes of answer" % (e.__class__.__name__, len(got)))
+                continue
+            finally:
+                c.close()
+            line = got.split(b"\r\n", 1)[0].decode(errors="replace")
+            if " 413 " not in line + " " or b"max_request" not in got:
+                fail(what, "answer %r" % got[:200])
+            else:
+                print("ok   %s %s: %s" % (os.path.basename(model), what, line))
+    finally:
+        s.close()
+
+
 def main():
     args = sys.argv[1:]
     imagecheck = None
@@ -346,6 +391,7 @@ def main():
     if imagecheck:
         formats_case(pinfer, model, ref, imagecheck)
     refusals(pinfer, model, ref, text_only)
+    over_cap(pinfer, model, ref)
     if bad:
         print("visionserve: %d failure(s)" % bad)
         sys.exit(1)

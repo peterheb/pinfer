@@ -202,6 +202,8 @@ void pn_sock_blocking(int fd, int send_timeout_s) {
 
 void pn_sock_close(int fd) { close(fd); }
 
+void pn_sock_shut_wr(int fd) { shutdown(fd, SHUT_WR); }
+
 int pn_sock_wait(const int *fd, int *ready, int n, int ms) {
     struct pollfd pf[64];
     if (n > 64) n = 64;

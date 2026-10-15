@@ -244,6 +244,8 @@ void pn_sock_blocking(int fd, int send_timeout_s) {
 
 void pn_sock_close(int fd) { closesocket((SOCKET)fd); }
 
+void pn_sock_shut_wr(int fd) { shutdown((SOCKET)fd, SD_SEND); }
+
 int pn_sock_wait(const int *fd, int *ready, int n, int ms) {
     WSAPOLLFD pf[64];
     if (n > 64) n = 64;

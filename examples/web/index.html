@@ -720,6 +720,11 @@ async function ask(text) {
       if (!/image \d+: /.test(why)) throw new Error("HTTP 400 " + why.slice(0, 300));
       for (const j of files()) origOf.delete(j);
       r = await post(await body());
+    } else if (r.status === 413 && files().length) {
+      // over max_request after all: b.length counts UTF-16 units, the cap
+      // bytes, and a message's non-ASCII text is two or three bytes each
+      for (const j of files()) origOf.delete(j);
+      r = await post(await body());
     }
     if (!r.ok) throw new Error("HTTP " + r.status + " " + (await r.text()).slice(0, 300));
     // SSE by hand: frames are "data: {...}\n\n", and the last one is [DONE]
