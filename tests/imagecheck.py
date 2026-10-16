@@ -193,8 +193,8 @@ def png_fixtures(rng):
     c, al = np.meshgrid(np.arange(256), np.arange(256), indexing="ij")
     out["png_rgba8_every_pair"] = (png(np.stack([c, 255 - c, c, al], -1), 6, 8), "alpha")
     # an orientation in an eXIf chunk, which Pillow's exif_transpose obeys
-    # and udecode does not report (orientation is 1 for every PNG)
-    out["png_exif6"] = (png(rgb8, 2, 8, exif=exif(6)[6:]), "unturned")
+    # and udecode reports as it does a JPEG's
+    out["png_exif6"] = (png(rgb8, 2, 8, exif=exif(6)[6:]), "opaque")
     return out
 
 

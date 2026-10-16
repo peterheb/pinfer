@@ -1046,10 +1046,17 @@ Three places where pinfer and transformers part:
   page at `/` lays a picture on white too before its canvas draws it.
 - **A 16-bit gray PNG keeps each sample's high byte**, as libpng's
   `strip_16` does; Pillow's `I;16` to RGB clips at 255 instead.
-- **An orientation udecode does not report is not applied**: one in a PNG's
-  `eXIf` chunk, or a JPEG's that is only in XMP. Pillow's `exif_transpose`
-  turns both; they are rare, and tests/imagecheck.py carries one of each to
-  notice when that changes.
+- **An orientation only in XMP is not applied**: Pillow's `exif_transpose`
+  reads a JPEG's from there when it has no EXIF one, and udecode reads EXIF
+  alone (a JPEG's APP1 or a PNG's `eXIf`), since XMP is XML to parse from
+  untrusted bytes. It is rare, and tests/imagecheck.py carries one to notice
+  when that changes.
+- **A damaged file is read wherever pixels can be made of it.** udecode
+  checks no checksums (a PNG chunk's CRC, zlib's Adler-32), stops inflating
+  at the last row, and decodes what libjpeg-turbo only warns about as
+  libjpeg-turbo decodes it. Pillow refuses the checksum failures, so
+  transformers would raise on those files; anything Pillow also reads
+  comes out the same. A file cut short is still refused.
 
 Not read, each a 400 that says what to do: arithmetic-coded, 12-bit and
 lossless JPEG and uneven chroma sampling (libjpeg refuses the last too);

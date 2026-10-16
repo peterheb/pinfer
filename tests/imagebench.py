@@ -23,8 +23,8 @@ measurements found, at the most pixels the cap lets through:
                work that grows with the file and not the pixels
   dynamic_C    the same with dynamic blocks, three tables to build a block
   trail_C      a 64 x 64 PNG followed by IDAT chunks past the end of its
-               zlib stream, CRC-correct, to the same size: udecode copies and
-               checks them (as libpng accepts them) and never inflates them
+               zlib stream, CRC-correct, to the same size: udecode copies
+               them (as libpng accepts them) and never inflates them
   dht_C        the JPEG kind of the same: a 64 x 64 JPEG whose first
                Huffman table is defined again and again to the same bytes
 C is the cap in Mi-pixels (2^20), as core/image.c writes its caps.

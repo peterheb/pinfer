@@ -1,7 +1,7 @@
 /* vendor/udecode: udecode, a PNG and JPEG decoder, vendored into pinfer
  * unchanged below this comment.
  *
- *   Source:   ~/udecode @ 025b541 (2026-10-15). TODO: name the public
+ *   Source:   ~/udecode @ 57116fe (2026-10-16). TODO: name the public
  *             repository here once it is published.
  *   Licence:  Apache-2.0 OR MIT, at the user's choice; the JPEG IDCT,
  *             upsampling and colour conversion are adapted from the IJG's
@@ -24,7 +24,14 @@
  *             more; at 025b541 (the budget clamped to SIZE_MAX where
  *             size_t is 32 bits, SPDX lines and the licence files) its
  *             make test, make portable, and its differential suite, 737
- *             files exact and 5 arithmetic-coded JPEGs refused. Output bit for bit Pillow
+ *             files exact and 5 arithmetic-coded JPEGs refused; at 57116fe
+ *             (a PNG's eXIf orientation reported; corrupt input refused
+ *             only where no pixels can come of it: what libjpeg-turbo
+ *             warns on and decodes is decoded as it does, checksums are
+ *             not checked, and inflate stops at the last row) its make
+ *             test with 42 Pillow-parity JPEGs and 21 quirk files, make
+ *             portable, the differential suite unchanged, and about 14.8
+ *             million fuzz runs. Output bit for bit Pillow
  *             12.3 / libjpeg-turbo 3.1.4.1 for JPEG and libpng for PNG. Here,
  *             tests/imagecheck.py holds what pinfer makes of its output to
  *             Pillow and to transformers' processor.
@@ -77,6 +84,35 @@ static uint32_t read_u32be(const uint8_t *p) {
 
 static uint8_t clamp_u8(int32_t x) {
     return (uint8_t)(x < 0 ? 0 : (x > 255 ? 255 : x));
+}
+
+/* The EXIF orientation (TIFF tag 0x0112 in IFD0) of a TIFF-headed EXIF
+ * block, as a JPEG APP1 carries after "Exif\0\0" and a PNG eXIf chunk
+ * carries bare: 1 when it holds no usable orientation. Every offset is
+ * checked against the block, which is all the file gives it. */
+static uint16_t exif_u16(const uint8_t *p, int le) {
+    return le ? read_u16le(p) : read_u16be(p);
+}
+
+static uint8_t exif_orientation(const uint8_t *t, size_t tn) {
+    size_t ifd, cnt, k;
+    int le;
+    if (tn < 8) return 1;
+    if (t[0] == 'I' && t[1] == 'I') le = 1;
+    else if (t[0] == 'M' && t[1] == 'M') le = 0;
+    else return 1;
+    if (exif_u16(t + 2, le) != 42) return 1;
+    ifd = le ? ((size_t)read_u16le(t + 6) << 16 | read_u16le(t + 4)) : (size_t)read_u32be(t + 4);
+    if (ifd < 8 || ifd > tn - 2) return 1;
+    cnt = exif_u16(t + ifd, le);
+    for (k = 0; k < cnt && ifd + 2 + 12 * (k + 1) <= tn; k++) {
+        const uint8_t *e = t + ifd + 2 + 12 * k;
+        if (exif_u16(e, le) == 0x0112) {
+            uint16_t v = exif_u16(e + 8, le);
+            return (exif_u16(e + 2, le) == 3 && v >= 1 && v <= 8) ? (uint8_t)v : 1;
+        }
+    }
+    return 1;
 }
 
 /* Every buffer is a small multiple of w * h (the PNG scanlines at most 8
@@ -193,42 +229,6 @@ static int deflate_decode_sym(deflate_stream_t *s, const deflate_huff_t *h) {
     return -1;
 }
 
-#ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
-/* CRC-32 (reflected, 0xEDB88320) four bits at a time: t[n] is n run through
- * four steps of the bitwise loop. */
-static uint32_t crc32_update(uint32_t crc, const uint8_t *buf, size_t len) {
-    static const uint32_t t[16] = {
-        0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu, 0x76DC4190u, 0x6B6B51F4u,
-        0x4DB26158u, 0x5005713Cu, 0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
-        0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu
-    };
-    size_t i;
-    crc = ~crc;
-    for (i = 0; i < len; i++) {
-        crc ^= buf[i];
-        crc = (crc >> 4) ^ t[crc & 15u];
-        crc = (crc >> 4) ^ t[crc & 15u];
-    }
-    return ~crc;
-}
-
-static uint32_t adler32_calc(const uint8_t *buf, size_t len) {
-    uint32_t s1 = 1, s2 = 0;
-    size_t i = 0;
-    while (i < len) {
-        size_t chunk = len - i;
-        if (chunk > 5552) chunk = 5552;
-        while (chunk--) {
-            s1 += buf[i++];
-            s2 += s1;
-        }
-        s1 %= 65521u;
-        s2 %= 65521u;
-    }
-    return (s2 << 16) | s1;
-}
-#endif
-
 static UDECODE_NOINLINE udecode_status_t zlib_decompress(const uint8_t *src, size_t src_size,
                                         uint8_t *out, size_t out_size) {
     static const uint16_t lbase[29] = {
@@ -259,10 +259,14 @@ static UDECODE_NOINLINE udecode_status_t zlib_decompress(const uint8_t *src, siz
     int fixed_built = 0;                     /* whether fixed_lit/fixed_dist are built */
     int cur_is_fixed = 0;                    /* whether lit_huff/dist_huff hold the fixed set */
 
-    if (src_size < 6) return UDECODE_ERR_CORRUPT;
-    if ((src[0] & 0x0Fu) != 8u || (src[0] >> 4) > 7u) return UDECODE_ERR_CORRUPT;
+    /* Of the zlib header only the method matters: a window size past 32K
+     * (CINFO > 7) means nothing to an inflater holding the whole output, and
+     * FCHECK, like the Adler-32 trailer, is advisory here -- a stream that
+     * inflates is taken as it is, checksums aside (Pillow and libpng refuse
+     * one with a bad checksum; the pixels are those of the stream). */
+    if (src_size < 2) return UDECODE_ERR_CORRUPT;
+    if ((src[0] & 0x0Fu) != 8u) return UDECODE_ERR_CORRUPT;
     if ((src[1] & 0x20u) != 0u) return UDECODE_ERR_UNSUPPORTED; /* FDICT */
-    if ((((uint32_t)src[0] << 8) + (uint32_t)src[1]) % 31u != 0u) return UDECODE_ERR_CORRUPT;
 
     s.src    = src;
     s.size   = src_size;
@@ -277,19 +281,19 @@ static UDECODE_NOINLINE udecode_status_t zlib_decompress(const uint8_t *src, siz
             return UDECODE_ERR_CORRUPT;
         }
         if (btype == 0) {
-            uint16_t len, nlen;
+            uint16_t len;
             s.pos -= (size_t)(s.bitcnt >> 3);
             s.bitbuf = 0;
             s.bitcnt = 0;
             if (s.pos + 4 > s.size) return UDECODE_ERR_CORRUPT;
-            len  = read_u16le(s.src + s.pos);
-            nlen = read_u16le(s.src + s.pos + 2);
+            len = read_u16le(s.src + s.pos);   /* NLEN, its complement, is advisory */
             s.pos += 4;
-            if ((len ^ 0xFFFFu) != nlen) return UDECODE_ERR_CORRUPT;
-            if (s.pos + len > s.size || out_pos + len > out_size) return UDECODE_ERR_CORRUPT;
+            if (s.pos + len > s.size) return UDECODE_ERR_CORRUPT;
+            if (len > out_size - out_pos) len = (uint16_t)(out_size - out_pos);
             memcpy(out + out_pos, s.src + s.pos, len);
             s.pos += len;
             out_pos += len;
+            if (out_pos == out_size) break;
         } else if (btype == 1 || btype == 2) {
             uint8_t lengths[288 + 32];
             int i;
@@ -383,8 +387,8 @@ static UDECODE_NOINLINE udecode_status_t zlib_decompress(const uint8_t *src, siz
                 int sym = deflate_decode_sym(&s, &lit_huff);
                 if (sym < 0) return UDECODE_ERR_CORRUPT;
                 if (sym < 256) {
-                    if (out_pos >= out_size) return UDECODE_ERR_CORRUPT;
                     out[out_pos++] = (uint8_t)sym;
+                    if (out_pos == out_size) break;
                 } else if (sym == 256) {
                     break;
                 } else {
@@ -400,28 +404,24 @@ static UDECODE_NOINLINE udecode_status_t zlib_decompress(const uint8_t *src, siz
                     if (deflate_read_bits(&s, dextra[dsym], &eb) != 0) return UDECODE_ERR_CORRUPT;
                     dist = (uint32_t)dbase[dsym] + eb;
 
-                    if (dist > out_pos || out_pos + len > out_size) return UDECODE_ERR_CORRUPT;
+                    if (dist > out_pos) return UDECODE_ERR_CORRUPT;
+                    if (len > out_size - out_pos) len = (uint32_t)(out_size - out_pos);
                     while (len--) {
                         out[out_pos] = out[out_pos - dist];
                         out_pos++;
                     }
+                    if (out_pos == out_size) break;
                 }
             }
         } else {
             return UDECODE_ERR_CORRUPT;
         }
-    } while (!bfinal);
+        /* Inflation stops at the last scanline byte: a stream carrying more
+         * is cut there, as Pillow's decoder stops and libpng only warns
+         * ("Extra compressed data"). A stream carrying less is refused. */
+    } while (!bfinal && out_pos < out_size);
 
     if (out_pos != out_size) return UDECODE_ERR_CORRUPT;
-
-#ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
-    s.pos -= (size_t)(s.bitcnt >> 3);
-    if (s.pos + 4 > s.size) return UDECODE_ERR_CORRUPT;
-    if (read_u32be(s.src + s.pos) != adler32_calc(out, out_size)) {
-        return UDECODE_ERR_CORRUPT;
-    }
-#endif
-
     return UDECODE_OK;
 }
 
@@ -473,6 +473,8 @@ static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t ma
     uint32_t width = 0, height = 0;
     uint8_t bit_depth = 0, color_type = 0, interlace = 0;
     int has_ihdr = 0, has_plte = 0, has_trns = 0;
+    uint8_t exif_o = 0;         /* eXIf orientation, 0 until a chunk is read */
+    int exif_before_idat = 0;
     uint8_t pal[256 * 3];
     uint8_t trns_pal[256];
     uint16_t pal_len = 0;
@@ -490,12 +492,14 @@ static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t ma
     memset(pal, 0, sizeof(pal));
     memset(trns_pal, 255, sizeof(trns_pal));
 
-    /* Chunk policy follows libpng: a bad CRC fails a critical chunk and drops
-     * an ancillary one, and an ancillary chunk that is misplaced, repeated or
-     * the wrong size is ignored rather than fatal. tRNS is the only ancillary
-     * chunk read, so the others are skipped unchecked. IEND is not required
+    /* Chunk policy follows libpng's, checksums aside: an ancillary chunk that
+     * is misplaced, repeated or the wrong size is ignored rather than fatal.
+     * Chunk CRCs are not checked (libpng fails a critical chunk on one and
+     * drops an ancillary one; Pillow refuses the file): a chunk is read as
+     * written, since a wrong CRC does not change what its bytes mean. tRNS
+     * and eXIf are the only ancillary chunks read. IEND is not required
      * (Pillow does not require it either): a file cut short still has to
-     * complete its zlib stream, Adler-32 included, to decode. */
+     * complete its zlib stream to decode. */
     while (pos + 12 <= size) {
         uint32_t clen  = read_u32be(data + pos);
         uint32_t ctype = read_u32be(data + pos + 4);
@@ -503,16 +507,6 @@ static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t ma
         int critical = (ctype & 0x20000000u) == 0u;
 
         if (clen > size - (pos + 12)) { status = UDECODE_ERR_CORRUPT; goto fail; }
-
-#ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
-        if ((critical || ctype == 0x74524E53u /* tRNS */) &&
-            read_u32be(cdata + clen) != crc32_update(0, data + pos + 4, (size_t)clen + 4u)) {
-            if (critical) { status = UDECODE_ERR_CORRUPT; goto fail; }
-            pos += 12 + (size_t)clen;
-            continue;
-        }
-#endif
-
         pos += 12 + (size_t)clen;
         if (!has_ihdr && ctype != 0x49484452u /* IHDR */) { status = UDECODE_ERR_CORRUPT; goto fail; }
 
@@ -588,6 +582,17 @@ static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t ma
                 continue;
             }
             has_trns = 1;
+        } else if (ctype == 0x65584966u /* eXIf */) {
+            /* Pillow's getexif reads the last eXIf before IDAT, and only
+             * when there is none does it load on and read the ones after,
+             * so a chunk after IDAT counts while none came before. A payload
+             * that wrongly starts with APP1's "Exif\0\0" is read past it,
+             * as Pillow reads it. */
+            if (idat_size == 0 || !exif_before_idat) {
+                size_t skip = (clen >= 6 && memcmp(cdata, "Exif\0\0", 6) == 0) ? 6u : 0u;
+                exif_o = exif_orientation(cdata + skip, clen - skip);
+                if (idat_size == 0) exif_before_idat = 1;
+            }
         } else if (ctype == 0x49444154u /* IDAT */) {
             if (clen > 0) {
                 /* idat_size + clen cannot overflow: both are byte counts within
@@ -735,7 +740,7 @@ static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t ma
         out->height   = height;
         out->channels = (color_type == 3) ? (has_trns ? 4 : 3) : (uint8_t)(nch + (has_trns ? 1 : 0));
         out->format   = UDECODE_FMT_PNG;
-        out->orientation = 1;
+        out->orientation = exif_o ? exif_o : 1;
         out->rgba     = rgba;
         return UDECODE_OK;
     }
@@ -901,7 +906,14 @@ static int jpeg_decode_huff(jpeg_ctx_t *j, const jpeg_huff_t *h) {
         first = (first + c) << 1;
         code <<= 1;
     }
-    return -1;
+    /* No code in 16 bits: libjpeg's jpeg_huff_decode takes a 17th bit, warns
+     * (JWRN_HUFF_BAD_CODE) and returns symbol 0, and the stream goes on from
+     * there, so this does the same; only running out of bits is a failure. */
+    {
+        uint32_t bit = 0;
+        if (jpeg_read_bits(j, 1, &bit) != 0) return -1;
+    }
+    return 0;
 }
 
 static void jpeg_check_restart(jpeg_ctx_t *j) {
@@ -925,7 +937,10 @@ static udecode_status_t jpeg_decode_block(jpeg_ctx_t *j, jpeg_comp_t *c, int16_t
     if (ss == 0 && ah == 0) {
         int s = jpeg_decode_huff(j, &j->dc_huff[c->td]);
         int32_t diff = 0;
-        if (s < 0 || s > 11 || jpeg_receive_extend(j, s, &diff) != 0) return UDECODE_ERR_CORRUPT;
+        /* a DC size of 12..15 is past what 8-bit data can need, but libjpeg
+         * reads it (it only refuses a DC symbol above 15), and the sum wraps
+         * through the 16-bit coefficient the same way here */
+        if (s < 0 || jpeg_receive_extend(j, s, &diff) != 0) return UDECODE_ERR_CORRUPT;
         c->dc_pred = (int32_t)((uint32_t)c->dc_pred + (uint32_t)diff);
         block[0] = (int16_t)((uint16_t)c->dc_pred << al);
     } else if (ss == 0 && ah != 0) {
@@ -952,6 +967,12 @@ static udecode_status_t jpeg_decode_block(jpeg_ctx_t *j, jpeg_comp_t *c, int16_t
             if (s == 0) {
                 if (r == 15) {
                     k = (uint8_t)(k + 15);
+                } else if (!j->progressive) {
+                    /* In a sequential scan every S=0 symbol but ZRL ends the
+                     * block (jdhuff.c's decode_mcu): R is not an EOB-run
+                     * length and carries no extra bits, so a file coding its
+                     * EOB as 0x10..0xE0 decodes to the pixels libjpeg gives. */
+                    break;
                 } else {
                     uint32_t eb = 0;
                     if (r > 0 && jpeg_read_bits(j, r, &eb) != 0) return UDECODE_ERR_CORRUPT;
@@ -960,8 +981,12 @@ static udecode_status_t jpeg_decode_block(jpeg_ctx_t *j, jpeg_comp_t *c, int16_t
                 }
             } else {
                 k = (uint8_t)(k + r);
-                if (k > se || s > 10 || jpeg_receive_extend(j, s, &v) != 0) return UDECODE_ERR_CORRUPT;
-                block[jpeg_zigzag[k]] = (int16_t)((uint16_t)v << al);
+                if (jpeg_receive_extend(j, s, &v) != 0) return UDECODE_ERR_CORRUPT;
+                /* A run past the band is what libjpeg's padded natural-order
+                 * table makes of it: an index past 63 lands on coefficient
+                 * 63, one past Se on the coefficient outside the band, and
+                 * the scan goes on. */
+                block[jpeg_zigzag[k > 63 ? 63 : k]] = (int16_t)((uint16_t)v << al);
             }
         }
     } else {
@@ -984,12 +1009,12 @@ static udecode_status_t jpeg_decode_block(jpeg_ctx_t *j, jpeg_comp_t *c, int16_t
                         j->eobrun = (1u << r) + eb;
                         break;
                     }
-                } else if (s == 1) {
+                } else {
+                    /* only S=1 is meaningful in a refinement; libjpeg warns on
+                     * any other S (JWRN_HUFF_BAD_CODE) and reads it as 1 */
                     uint32_t bit = 0;
                     if (jpeg_read_bits(j, 1, &bit) != 0) return UDECODE_ERR_CORRUPT;
                     new_val = bit ? p1 : m1;
-                } else {
-                    return UDECODE_ERR_CORRUPT;
                 }
 
                 for (; k <= se; k++) {
@@ -1196,37 +1221,12 @@ static int32_t jpeg_cmyk_to_rgb(int32_t s, int32_t k) {
     return clamp_u8(k - (((t >> 8) + t) >> 8));
 }
 
-/* The EXIF orientation (TIFF tag 0x0112 in IFD0) of an APP1 payload: 0 when
- * the segment is not Exif, 1 when it carries no usable orientation. Every
- * offset is checked against the segment, which is all the file gives it. */
-static uint16_t exif_u16(const uint8_t *p, int le) {
-    return le ? read_u16le(p) : read_u16be(p);
-}
-
+/* An APP1 payload's orientation: 0 when the segment is not Exif at all. */
 static uint8_t jpeg_exif_orientation(const uint8_t *p, size_t n) {
-    const uint8_t *t;
-    size_t tn, ifd, cnt, k;
-    int le;
-    if (n < 6 + 8 || memcmp(p, "Exif\0\0", 6) != 0) return 0;
+    if (n < 6 || memcmp(p, "Exif\0\0", 6) != 0) return 0;
     /* only now is p + 6 known to be within the segment: an empty APP1 can
      * reach here with p one past the end, where forming p + 6 is itself UB */
-    t = p + 6;
-    tn = n - 6;
-    if (t[0] == 'I' && t[1] == 'I') le = 1;
-    else if (t[0] == 'M' && t[1] == 'M') le = 0;
-    else return 1;
-    if (exif_u16(t + 2, le) != 42) return 1;
-    ifd = le ? ((size_t)read_u16le(t + 6) << 16 | read_u16le(t + 4)) : (size_t)read_u32be(t + 4);
-    if (ifd < 8 || ifd > tn - 2) return 1;
-    cnt = exif_u16(t + ifd, le);
-    for (k = 0; k < cnt && ifd + 2 + 12 * (k + 1) <= tn; k++) {
-        const uint8_t *e = t + ifd + 2 + 12 * k;
-        if (exif_u16(e, le) == 0x0112) {
-            uint16_t v = exif_u16(e + 8, le);
-            return (exif_u16(e + 2, le) == 3 && v >= 1 && v <= 8) ? (uint8_t)v : 1;
-        }
-    }
-    return 1;
+    return exif_orientation(p + 6, n - 6);
 }
 
 static void jpeg_init_default_huff(jpeg_ctx_t *j) {
@@ -1326,8 +1326,8 @@ static udecode_status_t jpeg_decode(const uint8_t *data, size_t size, uint32_t m
                     status = UDECODE_ERR_CORRUPT; goto fail;
                 }
                 for (k = 0; k < 64; k++) {
+                    /* a zero entry zeroes its coefficient, as in libjpeg */
                     uint16_t qv = pq ? read_u16be(j.data + j.pos + (size_t)k * 2u) : j.data[j.pos + (size_t)k];
-                    if (qv == 0) { status = UDECODE_ERR_CORRUPT; goto fail; }
                     j.qtable[tq][jpeg_zigzag[k]] = qv;
                 }
                 j.qtable_valid[tq] = 1;
@@ -1524,13 +1524,18 @@ static udecode_status_t jpeg_decode(const uint8_t *data, size_t size, uint32_t m
             al    = ah_al & 0x0Fu;
 
             if (!j.progressive) {
-                if (ss != 0 || se != 63 || ah != 0 || al != 0) {
-                    status = UDECODE_ERR_CORRUPT; goto fail;
-                }
+                /* a sequential scan is always the whole band at full
+                 * precision; libjpeg only warns (JWRN_NOT_SEQUENTIAL) when
+                 * the header says otherwise, and decodes it so */
+                ss = 0; se = 63; ah = 0; al = 0;
             } else if (ss > se || se > 63 || ah > 13 || al > 13 ||
                        (ss == 0 && se != 0) || (ss > 0 && ns != 1)) {
                 status = UDECODE_ERR_CORRUPT; goto fail;
             }
+            /* A refinement scan with Ah != Al + 1 is read as written, each
+             * bit at weight 1 << Al: libjpeg refuses it (JERR_BAD_PROGRESSION)
+             * but the bytes still mean something, and udecode's rule is to
+             * decode whatever it can make sense of. */
 
             if (!has_sos) j.color = jpeg_color_space(&j);
             j.bitbuf   = 0;
@@ -1605,9 +1610,16 @@ static udecode_status_t jpeg_decode(const uint8_t *data, size_t size, uint32_t m
     }
 
     if (!j.has_sof || !has_sos) { status = UDECODE_ERR_CORRUPT; goto fail; }
-    /* EOI before every component of a sequential frame was scanned */
-    if (!j.progressive && j.scanned != (1u << j.num_comp) - 1u) {
-        status = UDECODE_ERR_CORRUPT; goto fail;
+    /* EOI before every component of a sequential frame was scanned: libjpeg
+     * outputs the frame with the unscanned component's coefficients all zero,
+     * which the IDCT makes a flat 128, and Pillow decodes it so. */
+    if (!j.progressive) {
+        for (i = 0; i < j.num_comp; i++) {
+            jpeg_comp_t *c = &j.comp[i];
+            if (!(j.scanned & (1u << (unsigned)i))) {
+                memset(c->pixels, 128, (size_t)c->blocks_w * (size_t)c->blocks_h * 64u);
+            }
+        }
     }
 
     if (j.progressive) {

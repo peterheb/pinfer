@@ -1,7 +1,7 @@
 /* vendor/udecode: udecode, a PNG and JPEG decoder, vendored into pinfer
  * unchanged below this comment.
  *
- *   Source:   ~/udecode @ 025b541 (2026-10-15). TODO: name the public
+ *   Source:   ~/udecode @ 57116fe (2026-10-16). TODO: name the public
  *             repository here once it is published.
  *   Licence:  Apache-2.0 OR MIT, at the user's choice; the JPEG IDCT,
  *             upsampling and colour conversion are adapted from the IJG's
@@ -24,7 +24,14 @@
  *             more; at 025b541 (the budget clamped to SIZE_MAX where
  *             size_t is 32 bits, SPDX lines and the licence files) its
  *             make test, make portable, and its differential suite, 737
- *             files exact and 5 arithmetic-coded JPEGs refused. Output bit for bit Pillow
+ *             files exact and 5 arithmetic-coded JPEGs refused; at 57116fe
+ *             (a PNG's eXIf orientation reported; corrupt input refused
+ *             only where no pixels can come of it: what libjpeg-turbo
+ *             warns on and decodes is decoded as it does, checksums are
+ *             not checked, and inflate stops at the last row) its make
+ *             test with 42 Pillow-parity JPEGs and 21 quirk files, make
+ *             portable, the differential suite unchanged, and about 14.8
+ *             million fuzz runs. Output bit for bit Pillow
  *             12.3 / libjpeg-turbo 3.1.4.1 for JPEG and libpng for PNG. Here,
  *             tests/imagecheck.py holds what pinfer makes of its output to
  *             Pillow and to transformers' processor.
@@ -128,10 +135,11 @@ typedef struct {
                           or CMYK/YCCK (JPEG, which never has alpha). A PNG's tRNS
                           counts as an alpha channel. */
     uint8_t  format;   /* udecode_format_t */
-    uint8_t  orientation; /* EXIF orientation (1..8) of a JPEG, NOT applied: rgba
-                             is the image as stored. Rotate as Pillow's
-                             exif_transpose does to see it upright. 1 when there
-                             is none or it does not parse, and always for PNG. */
+    uint8_t  orientation; /* EXIF orientation (1..8), from a JPEG's Exif APP1 or
+                             a PNG's eXIf chunk, NOT applied: rgba is the image
+                             as stored. Rotate as Pillow's exif_transpose does
+                             to see it upright. 1 when there is none or it does
+                             not parse. */
     uint8_t  *rgba;    /* Newly allocated width * height * 4 buffer (R,G,B,A, 8-bit,
                           alpha not premultiplied) */
 } udecode_image_t;
