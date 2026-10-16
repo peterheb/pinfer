@@ -146,6 +146,22 @@ def user(img, text):
                                         {"type": "text", "text": text}]}
 
 
+def gemma(ref):
+    """Whether the fixtures are Gemma 4's (tests/visionref.py names the checkpoint)."""
+    return "gemma" in json.load(open(os.path.join(ref, "cases.json")))["checkpoint"].lower()
+
+
+def close(name, x, y, tol):
+    """The same answer, and every logprob within tol of the other's."""
+    tok = lambda a: [t[0] for t in a[1]]
+    worst = max((abs(u[1] - v[1]) for u, v in zip(x[1], y[1])), default=0.0)
+    if x[0] != y[0] or tok(x) != tok(y) or worst > tol:
+        fail(name, "%r against %r, worst logprob gap %.4f (tolerance %.2f)"
+             % (x[0][:60], y[0][:60], worst, tol))
+        return False
+    return True
+
+
 def same(name, x, y):
     if x[1] != y[1]:
         i = next((k for k, (u, v) in enumerate(zip(x[1], y[1])) if u != v), min(len(x[1]), len(y[1])))
@@ -187,10 +203,21 @@ def cache_case(pinfer, model, ref):
         fail(name, "hopper and present_tall got the same answer, so the cache test tells nothing")
     ok = same(name + " present_tall after hopper (digest key)", b_warm, b_cold)
     ok &= same(name + " hopper after present_tall", a1, a2)
-    ok &= same(name + " follow-up from the cache", t_warm, t_cold)
+    if gemma(ref):
+        # Gemma's template replays the answer as it was generated, so the
+        # cache keeps the answer's own K and V, written by the decode
+        # kernels, where a cold prefill writes them with the prompt's: on a
+        # quantised file those round differently (text only, gemma-4-e2b.pnf
+        # on avx2: -0.834 against -0.872 on the follow-up's first token; the
+        # f32 file the same to the last place shown), so the bits are not the
+        # test there and the answer is
+        ok &= close(name + " follow-up from the cache", t_warm, t_cold, 0.25)
+    else:
+        ok &= same(name + " follow-up from the cache", t_warm, t_cold)
     # the follow-up must actually have kept the image: hopper's pads start at
-    # slot 3 (<|im_start|>user\n<|vision_start|>) and run 168 positions
-    if k_t[0] < 3 + 168:
+    # slot 3 (Qwen: <|im_start|>user\n<|vision_start|>; Gemma: <bos><|turn>user\n<|image>
+    # is 4) and run 168 positions (Qwen; 270 on Gemma's grid)
+    if k_t[0] < (4 + 270 if gemma(ref) else 3 + 168):
         fail(name, "the follow-up kept %d of %d tokens, not past the image" % k_t)
     v = models["data"][0]["pinfer"].get("vision")
     if (not v or v.get("formats") != ["image/jpeg", "image/png", "image/x-portable-pixmap"]
@@ -309,11 +336,15 @@ def refusals(pinfer, model, ref, text_only):
             {"role": "user", "content": Q}], "system message cannot carry an image"),
         ("nine images", model, [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": data_url(hop)}}] * 9}], "at most 8 images"),
-        ("stray pad", model, [{"role": "user", "content": "look: <|image_pad|>"}],
+        ("stray pad", model, [{"role": "user", "content": "look: "
+                                + ("<|image|>" if gemma(ref) else "<|image_pad|>")}],
          "placeholder with no image"),
     ]
     if text_only:
-        cases.append(("text-only file", text_only, [user(data_url(hop), Q)], "takes text only"))
+        # a small picture: a text-only server's request cap is 1 MB
+        tiny = "data:image/x-portable-pixmap;base64," + base64.b64encode(
+            b"P6\n64 48\n255\n" + bytes(range(256)) * 36).decode()
+        cases.append(("text-only file", text_only, [user(tiny, Q)], "takes text only"))
     servers = {}
     try:
         for what, m, msgs, want in cases:

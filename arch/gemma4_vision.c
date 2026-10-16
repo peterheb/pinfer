@@ -210,6 +210,7 @@ static void gv_bind(pn_model *m, pn_vision *v) {
     }
     v->enc.widest = pn_max_u32(v->enc.widest, g->patch.cols);
     v->multiple = g->px * g->pool;
+    v->resize = "aspect_ratio_preserving";
 }
 
 /* transformers' get_aspect_ratio_preserving_size, in the order it computes

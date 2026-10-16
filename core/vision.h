@@ -83,6 +83,7 @@ struct pn_vision {
      * file's. */
     uint32_t file_budget, min_tokens, budget;
     uint32_t multiple;       /* pixels a token covers along each side */
+    const char *resize;      /* the arch's resize rule (pn_vision_resize) */
     void    *own;            /* the arch's: its ends of the tower */
     int      awake;          /* the first image has read the tower in */
 };

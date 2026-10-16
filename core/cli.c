@@ -19,6 +19,7 @@
 #include "tokdata.h"
 #include "json.h"
 #include "mdterm.h"
+#include "chat_tools.h"   /* pn_str */
 #include "os.h"
 
 #include <ctype.h>
@@ -294,7 +295,8 @@ static void usage(void) {
 "  --image F   a JPEG, PNG or binary PPM (P6) shown to the model ahead of\n"
 "              the prompt, or of the first chat turn; repeat it for more\n"
 "              than one. In a chat, /image F attaches one to the next turn.\n"
-"              Needs a file converted with its vision tower (Qwen3.5)\n"
+"              Needs a file converted with its vision tower (Qwen3.5,\n"
+"              Gemma 4 E2B and E4B)\n"
 "  --image-tokens N  the most tokens one image becomes (default: the file's,\n"
 "              v.max_tokens). More reads finer text and costs encode time\n"
 "              that grows faster than N; fewer is quicker\n"
@@ -545,7 +547,7 @@ static void refuse_kind(const pn_model *m, const char *path, int need) {
 static void refuse_images(const pn_model *m, const image_list *il) {
     if (il->n && !pn_model_has_vision(m))
         pn_die("%s takes text only: images need a file converted with its vision "
-               "tower (Qwen3.5)", m->hdr.name);
+               "tower (Qwen3.5, Gemma 4, EmbeddingGemma 2)", m->hdr.name);
 }
 
 /* Reading the weights up front costs a few seconds once. Skipping it makes the
@@ -614,29 +616,32 @@ static char *with_images(const pn_model *m, const char *text, int n_img) {
  * the context each image at the slot it will land on: c->pos, where this
  * prompt starts, plus where its pads begin. On the command line a reason is
  * the whole of handling a failure, so every one dies with its own. */
+/* Image i of the list, read and through the encoder into e. */
+static void embed_image(pn_model *m, image_list *il, int i, pn_image_embeds *e) {
+    char why[400];
+    uint32_t most = pn_image_max_pixels(m);
+    uint8_t *rgb;
+    uint32_t w, h;
+    const char *s = il->src[i];
+    if (il->rgb[i]) {
+        rgb = il->rgb[i]; w = il->w[i]; h = il->h[i];
+        il->rgb[i] = NULL;
+    } else if (!strncmp(s, "data:", 5) ? pn_image_from_url(s, most, &rgb, &w, &h, why, sizeof why)
+                                       : pn_image_read(s, most, &rgb, &w, &h, why, sizeof why)) {
+        pn_die("image %d: %s", i + 1, why);
+    }
+    pn_image img = { w, h, rgb };
+    if (pn_image_embed(m, &img, e, why, sizeof why)) pn_die("image %d: %s", i + 1, why);
+    free(rgb);
+}
+
 static int attach_images(pn_model *m, pn_ctx *c, int32_t *toks, int n, int cap,
                          image_list *il) {
     if (!il->n) return n;
     refuse_images(m, il);
     pn_image_embeds e[MAX_IMAGES];
     uint32_t at[MAX_IMAGES];
-    char why[400];
-    uint32_t most = pn_image_max_pixels(m);
-    for (int i = 0; i < il->n; i++) {
-        uint8_t *rgb;
-        uint32_t w, h;
-        const char *s = il->src[i];
-        if (il->rgb[i]) {
-            rgb = il->rgb[i]; w = il->w[i]; h = il->h[i];
-            il->rgb[i] = NULL;
-        } else if (!strncmp(s, "data:", 5) ? pn_image_from_url(s, most, &rgb, &w, &h, why, sizeof why)
-                                           : pn_image_read(s, most, &rgb, &w, &h, why, sizeof why)) {
-            pn_die("image %d: %s", i + 1, why);
-        }
-        pn_image img = { w, h, rgb };
-        if (pn_image_embed(m, &img, &e[i], why, sizeof why)) pn_die("image %d: %s", i + 1, why);
-        free(rgb);
-    }
+    for (int i = 0; i < il->n; i++) embed_image(m, il, i, &e[i]);
     const char *bad = "";
     int nn = pn_image_expand(m, toks, n, cap, e, il->n, at, &bad);
     if (nn < 0) pn_die("%s", bad);
@@ -1619,15 +1624,20 @@ static int cmd_embed(int argc, char **argv) {
     o.warm = 0;
     o.multi = 1;
     parse_opts(argc, argv, &o);
-    if (!o.n_inputs) {
+    if (!o.n_inputs && !o.images.n) {
         fprintf(stderr,
-            "usage: pinfer embed <model.pnf> \"text\" [\"text\" ...] [--dims D] [-c N]\n"
+            "usage: pinfer embed <model.pnf> \"text\" [\"text\" ...] [--image F ...] [--dims D]\n"
             "       pinfer embed <model.pnf> --file F [--dims D]\n"
             "\n--file reads one input per line, so a text that looks like an option is\n"
             "still an input. Each vector is one JSON array on stdout. The texts go in\n"
             "as given: a model trained with a query or document prompt keeps it in\n"
             "its metadata (`pinfer info`, embed.query_prompt / embed.document_prompt)\n"
-            "for the caller to prepend.\n");
+            "for the caller to prepend.\n"
+            "\nA file with a vision tower (EmbeddingGemma 2) embeds pictures too. An\n"
+            "--image is one more input, after the texts, unless a text holds the\n"
+            "model's image placeholder (<|image|>): then the images fill the\n"
+            "placeholders in order and that text and its pictures are one vector,\n"
+            "as the model card interleaves them. A picture takes no prompt.\n");
         return 1;
     }
 
@@ -1652,14 +1662,52 @@ static int cmd_embed(int argc, char **argv) {
     double t0 = pn_time_ms();
     int total = 0;
 
-    for (int k = 0; k < o.n_inputs; k++) {
+    /* With pictures, a text's placeholders become the marker that pn_image_expand
+     * widens, taking the pictures in order; the ones left over are inputs of
+     * their own, each a marker alone. */
+    char *mark = o.images.n ? pn_image_marker(&m) : NULL;
+    char *ph = mark ? strdup(pn_tok_piece(m.tok, m.img_pad)) : NULL;   /* its buffer is reused */
+    int used = 0;
+    if (ph)
+        for (int k = 0; k < o.n_inputs; k++)
+            for (const char *p = strstr(o.inputs[k], ph); p; p = strstr(p + strlen(ph), ph)) used++;
+    if (used > o.images.n)
+        pn_die("the texts hold %d image placeholders for %d --image", used, o.images.n);
+    int n_in = o.n_inputs + (o.images.n - used), img = 0;
+
+    for (int k = 0; k < n_in; k++) {
+        pn_str text = {0};
+        if (k >= o.n_inputs) pn_str_puts(&text, mark);
+        else if (!ph) pn_str_puts(&text, o.inputs[k]);
+        else for (const char *s = o.inputs[k];;) {
+            const char *p = strstr(s, ph);
+            pn_str_put(&text, s, p ? (size_t)(p - s) : strlen(s));
+            if (!p) break;
+            pn_str_puts(&text, mark);
+            s = p + strlen(ph);
+        }
         /* pn_tok_encode counts past max_out without writing there, so an input
          * that does not fit still reports its real length */
-        int n = pn_tok_encode(m.tok, o.inputs[k], bos, toks, cap);
+        int n = pn_tok_encode(m.tok, text.p ? text.p : "", bos, toks, cap);
         if (eos >= 0) { if (n < cap) toks[n] = eos; n++; }
         if (n < 1 || n > (int)c->max_ctx)
             pn_die("input %d is %d tokens, the context is %u", k, n, c->max_ctx);
-        pn_embed(c, toks, (uint32_t)n, v);
+        pn_image_embeds e[MAX_IMAGES];
+        uint32_t at[MAX_IMAGES];
+        int ni = 0;
+        for (int i = 0; ph && i < n; i++) ni += toks[i] == m.img_pad;
+        if (ni) {
+            for (int i = 0; i < ni; i++) embed_image(&m, &o.images, img + i, &e[i]);
+            const char *bad = "";
+            n = pn_image_expand(&m, toks, n, cap, e, ni, at, &bad);
+            if (n < 0) pn_die("input %d: %s", k, bad);
+            if (n > (int)c->max_ctx)
+                pn_die("input %d is %d tokens with its pictures, the context is %u", k, n, c->max_ctx);
+            img += ni;
+        }
+        pn_embed_images(c, toks, (uint32_t)n, e, at, ni, v);
+        for (int i = 0; i < ni; i++) pn_image_embeds_free(&e[i]);
+        pn_str_free(&text);
         total += n;
         /* Normalising the first nd components alone is exactly what
          * normalising the whole vector and then truncating it leaves: the
@@ -1676,8 +1724,10 @@ static int cmd_embed(int argc, char **argv) {
         printf("]\n");
     }
     fprintf(stderr, "pinfer: %d input%s, %d tokens, %d dims, %.1f ms\n",
-            o.n_inputs, o.n_inputs == 1 ? "" : "s", total, nd, pn_time_ms() - t0);
+            n_in, n_in == 1 ? "" : "s", total, nd, pn_time_ms() - t0);
 
+    free(mark); free(ph);
+    image_clear(&o.images);
     free(v); free(toks); free(o.inputs);
     pn_ctx_free(c);
     pn_model_free(&m);

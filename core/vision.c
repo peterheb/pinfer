@@ -339,6 +339,10 @@ int pn_vision_geometry(const pn_model *m, uint32_t *min_pixels,
     return 1;
 }
 
+const char *pn_vision_resize(const pn_model *m) {
+    return m->vision && m->vision->resize ? m->vision->resize : "";
+}
+
 int pn_vision_grid(const pn_model *m, uint32_t w, uint32_t h, uint32_t *gh, uint32_t *gw) {
     if (!m->vision) {
         fprintf(stderr, "pinfer: %s has no image encoder\n", m->hdr.name);

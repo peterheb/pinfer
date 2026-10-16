@@ -488,6 +488,11 @@ void pn_image_embeds_free(pn_image_embeds *e);
  * file has no encoder. */
 int  pn_vision_geometry(const pn_model *m, uint32_t *min_pixels,
                         uint32_t *max_pixels, uint32_t *multiple);
+/* Which rule takes a picture to that size, by the name of the transformers
+ * function it is: "smart_resize" (Qwen3.5: each side to the nearest
+ * multiple, then scaled into the budget) or "aspect_ratio_preserving"
+ * (Gemma 4: scaled to the budget, each side floored to a multiple). */
+const char *pn_vision_resize(const pn_model *m);
 
 /* The file has the image.* params: positions and pad tokens for an image's
  * rows. Necessary for image input, and what pn_model_has_vision adds an
@@ -535,6 +540,15 @@ int  pn_image_expand(const pn_model *m, int32_t *toks, int n, int cap,
  * recorded at or past `at`, so a prompt's images are given in order, after
  * any rewind and before the forward. Dies on a file with no image params. */
 void pn_ctx_add_image(pn_ctx *c, uint32_t at, const pn_image_embeds *e);
+/* pn_embed of an input with images in it: image i's rows go in at slots
+ * at[i], where the input holds its pads (pn_image_expand gave both).
+ * EmbeddingGemma 2 embeds a picture this way. */
+void pn_embed_images(pn_ctx *c, const int32_t *tokens, uint32_t n,
+                     const pn_image_embeds *e, const uint32_t *at, int n_img, float *out);
+/* What one image is in an input's text: the start marker, one pad and the
+ * end marker, as the tokenizer writes them - the string pn_image_expand
+ * widens. The caller frees it. NULL for a file with no image.* params. */
+char *pn_image_marker(const pn_model *m);
 
 /* The merged grid an image of w x h pixels will be encoded at under the
  * current budget, without encoding it, so a chat layer can size its run of

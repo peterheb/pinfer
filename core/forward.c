@@ -1729,8 +1729,20 @@ static float *encode(pn_ctx *c, const int32_t *tokens, uint32_t n) {
     size_t H = m->hidden;
     float *X = pn_alloc((size_t)n * H * sizeof(float));
     embed_rows(m, X, tokens, n);
+    /* an image's rows over its pads', and nothing else: an encoder's images
+     * are in line (EmbeddingGemma 2), so no position moves */
+    if (c->n_img && m->img_grid) pn_die("%s: an encoder with grid image positions", m->hdr.name);
+    for (uint32_t i = 0; i < c->n_img; i++) {
+        const pn_ctx_image *im = &c->img[i];
+        if (im->at + im->n > n) pn_die("embed: image rows past the input");
+        for (uint32_t k = 0; k < im->n; k++)
+            if (tokens[im->at + k] != m->img_pad)
+                pn_die("slot %u is image row %u but holds token %d, not the pad %d",
+                       im->at + k, k, tokens[im->at + k], m->img_pad);
+        memcpy(X + (size_t)im->at * H, im->rows, (size_t)im->n * H * sizeof(float));
+    }
     c->bidir_n = n;
-    c->mpos_on = 0;               /* an encoder takes no images */
+    c->mpos_on = 0;
     for (uint32_t l = 0; l < m->n_layers; l++) {
         for (int sweep = n > c->chunk ? 0 : 1; sweep < 2; sweep++) {
             c->kv_only = sweep == 0;
@@ -1751,10 +1763,16 @@ static float *encode(pn_ctx *c, const int32_t *tokens, uint32_t n) {
 }
 
 void pn_embed(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
+    pn_embed_images(c, tokens, n, NULL, NULL, 0, out);
+}
+
+void pn_embed_images(pn_ctx *c, const int32_t *tokens, uint32_t n,
+                     const pn_image_embeds *e, const uint32_t *at, int n_img, float *out) {
     pn_model *m = c->m;
     if (n == 0) pn_die("embed: no tokens");
     if (n > c->max_ctx) pn_die("embed: %u tokens > context %u", n, c->max_ctx);
     pn_ctx_reset(c);
+    for (int i = 0; i < n_img; i++) pn_ctx_add_image(c, at[i], &e[i]);
     if (!m->bidir) {
         pn_prefill(c, tokens, n);
         /* the same norm pn_forward feeds the lm_head, into the caller's row */
@@ -1765,6 +1783,7 @@ void pn_embed(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
      * (sentence-transformers' include_prompt), summed in double; then the
      * projection, which is linear and so commutes with the mean. */
     float *X = encode(c, tokens, n);
+    images_forget(c, 0);              /* read; the next input brings its own */
     size_t H = m->hidden;
     double *acc = pn_alloc(H * sizeof(double));
     float *row = pn_alloc(H * sizeof(float));

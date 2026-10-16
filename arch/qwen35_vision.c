@@ -81,6 +81,7 @@ static void qv_bind(pn_model *m, pn_vision *v) {
     v->enc.max_act = pn_max_u32(v->enc.max_act, pn_max_u32(wide, m->hidden));
     v->enc.widest  = pn_max_u32(v->enc.widest, pn_max_u32(wide, q->patch.cols));
     v->multiple = q->px * q->merge;
+    v->resize = "smart_resize";
     v->own = q;
 }
 

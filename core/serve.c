@@ -639,6 +639,10 @@ static void cache_drop(server *sv) { sv->prev_n = 0; sv->snap_ok = 0; }
  * thread decoded; a decode is a fraction of that work for any real photo
  * (README, Images, has the times). A connection that arrives meanwhile is
  * held by the kernel's backlog and read when the loop comes back. */
+/* The stamps the cache's slots are marked with: one per request, or per
+ * input of /v1/embeddings, never the same twice. */
+static unsigned long g_img_stamp;
+
 static const pn_image_embeds *image_rows(server *sv, const char *url, unsigned long stamp,
                                          char *why, size_t why_n) {
     uint64_t key = 0xcbf29ce484222325ull;
@@ -972,7 +976,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
                 if (!ctext || (nu && !pn_model_has_vision(m))) {
                     if (!pn_model_has_vision(m))
                         snprintf(img_why, sizeof img_why, "%s takes text only: images need a "
-                                 "file converted with its vision tower (Qwen3.5)", m->hdr.name);
+                                 "file converted with its vision tower (Qwen3.5, Gemma 4)", m->hdr.name);
                     else
                         snprintf(img_why, sizeof img_why, "%s", why);
                     free(ctext);
@@ -1009,8 +1013,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     /* Each image read and encoded, or found in the cache, before anything
      * runs: a picture this server cannot read is this request's 400. */
     prompt_images pi = { 0 };
-    static unsigned long img_stamp = 0;
-    img_stamp++;
+    unsigned long img_stamp = ++g_img_stamp;
     for (int i = 0; !bad && i < n_urls; i++) {
         char why[320];
         if (!(pi.e[i] = image_rows(sv, urls[i], img_stamp, why, sizeof why))) {
@@ -1455,8 +1458,10 @@ static void sb_b64_floats(sbuf *b, const float *v, int n) {
  * Returns the tokens fed, or -1 with why in `err` - an input that does not fit
  * the context is this request's 400 and not a reason to take the server down,
  * which is what pn_embed does with one. */
-static int embed_one(pn_model *m, pn_ctx *c, const char *text, int idx, int dims,
-                     float *out, char *err, size_t errn) {
+static int embed_one(server *sv, const char *text, const char *const *urls, int n_urls,
+                     int idx, int dims, float *out, char *err, size_t errn) {
+    pn_model *m = sv->m;
+    pn_ctx *c = sv->c;
     int32_t bos = pn_has_param(m, "embed.bos") ? pn_param_i32(m, "embed.bos") : -1;
     int32_t eos = pn_has_param(m, "embed.eos") ? pn_param_i32(m, "embed.eos") : -1;
     int cap = (int)c->max_ctx + 1;
@@ -1465,12 +1470,37 @@ static int embed_one(pn_model *m, pn_ctx *c, const char *text, int idx, int dims
      * in the message below is the real one however long the input was */
     int n = pn_tok_encode(m->tok, text, bos, toks, cap);
     if (eos >= 0) { if (n < cap) toks[n] = eos; n++; }
+    /* the input's pictures, through the cache the chat's go through; a stamp
+     * per input, so a request may carry more pictures than the cache has
+     * slots as long as no one input does */
+    unsigned long stamp = ++g_img_stamp;
+    pn_image_embeds e[MAX_IMG];
+    uint32_t at[MAX_IMG];
+    for (int i = 0; i < n_urls && n <= (int)c->max_ctx; i++) {
+        char why[300];
+        const pn_image_embeds *r = image_rows(sv, urls[i], stamp, why, sizeof why);
+        if (!r) {
+            snprintf(err, errn, "input %d, image %d: %s", idx, i + 1, why);
+            free(toks);
+            return -1;
+        }
+        e[i] = *r;                    /* a shallow copy: the rows are the cache's */
+    }
+    if (n_urls && n <= (int)c->max_ctx) {
+        const char *bad = "";
+        n = pn_image_expand(m, toks, n, cap, e, n_urls, at, &bad);
+        if (n < 0) {
+            snprintf(err, errn, "input %d: %s", idx, bad);
+            free(toks);
+            return -1;
+        }
+    }
     if (n < 1 || n > (int)c->max_ctx) {
         snprintf(err, errn, "input %d is %d tokens, the context is %u", idx, n, c->max_ctx);
         free(toks);
         return -1;
     }
-    pn_embed(c, toks, (uint32_t)n, out);
+    pn_embed_images(c, toks, (uint32_t)n, e, at, n_urls, out);
     free(toks);
 
     /* Normalising the first `dims` components alone is exactly what
@@ -1487,6 +1517,57 @@ static int embed_one(pn_model *m, pn_ctx *c, const char *text, int idx, int dims
         }
     }
     return n;
+}
+
+/* One input of /v1/embeddings as the text it is and its pictures. A string is
+ * text, as OpenAI has it. A picture comes the one way pixels come to this
+ * server, as the chat's content parts: an input may be an array of
+ * {"type": "text", "text": ...} and {"type": "image_url", "image_url":
+ * {"url": "data:..."}} parts, or one such part, and is one vector of all of
+ * them - the text parts as written, each picture where its part was, which
+ * is EmbeddingGemma 2's own interleaving (its template joins the parts with
+ * nothing between). NULL with why on a malformed one. */
+static char *embed_input(server *sv, pn_json_doc *d, pn_json_node *it, const char **urls,
+                         int *n_urls, char *why, size_t whyn) {
+    *n_urls = 0;
+    why[0] = 0;
+    if (it->kind == PNJ_STR) {
+        if (!*it->v.str) { snprintf(why, whyn, "input must not be empty"); return NULL; }
+        return strdup(it->v.str);
+    }
+    int one = it->kind == PNJ_OBJ;
+    if (!one && it->kind != PNJ_ARR) {
+        snprintf(why, whyn, "an input is a string, or content parts (text, image_url)");
+        return NULL;
+    }
+    char *mark = NULL;
+    sbuf s = {0};
+    for (int j = one ? -2 : it->first; j != -1; j = one ? -1 : d->nodes[j].next) {
+        pn_json_node *p = one ? it : &d->nodes[j];
+        const char *type = pn_json_str(d, p, "type", "");
+        pn_json_node *iu = pn_json_get(d, p, "image_url");
+        if (p->kind == PNJ_OBJ && (!strcmp(type, "image_url") || iu)) {
+            const char *url = iu && iu->kind == PNJ_STR ? iu->v.str : pn_json_str(d, iu, "url", "");
+            if (!pn_model_has_vision(sv->m)) {
+                snprintf(why, whyn, "%s takes text only: images need a file converted with "
+                         "its vision tower (EmbeddingGemma 2)", sv->m->hdr.name);
+                break;
+            }
+            if (*n_urls == MAX_IMG) { snprintf(why, whyn, "at most %d images in an input", MAX_IMG); break; }
+            if (!mark) mark = pn_image_marker(sv->m);
+            urls[(*n_urls)++] = url;
+            sb_puts(&s, mark);
+        } else if (p->kind == PNJ_OBJ && !strcmp(type, "text")) {
+            sb_puts(&s, pn_json_str(d, p, "text", ""));
+        } else {
+            snprintf(why, whyn, "a content part has type text or type image_url");
+            break;
+        }
+    }
+    free(mark);
+    if (!why[0] && !s.n) snprintf(why, whyn, "input must not be empty");
+    if (why[0]) { sb_free(&s); return NULL; }
+    return s.p;
 }
 
 static void handle_embeddings(server *sv, int fd, char *body) {
@@ -1518,21 +1599,17 @@ static void handle_embeddings(server *sv, int fd, char *body) {
     }
 
     /* OpenAI takes token ids and arrays of them here as well; this takes text,
-     * and says so rather than embedding something else. */
+     * and says so rather than embedding something else. `input` is one input
+     * (a string, or one content part) or an array of them, where an element
+     * may also be an array of parts that make one vector (embed_input). */
     const char *bad = NULL;
     int n_in = 0;
     pn_json_node *in = pn_json_get(&d, root, "input");
-    if (in && in->kind == PNJ_STR) {
-        n_in = 1;
-        if (!*in->v.str) bad = "input must not be empty";
-    } else if (in && in->kind == PNJ_ARR) {
-        for (int i = in->first; i >= 0; i = d.nodes[i].next) {
-            if (d.nodes[i].kind != PNJ_STR) { bad = "input must be a string or an array of strings"; break; }
-            if (!*d.nodes[i].v.str) { bad = "input must not be empty"; break; }
-            n_in++;
-        }
-        if (!bad && !n_in) bad = "input must not be empty";
-    } else bad = "input must be a string or an array of strings";
+    if (in && (in->kind == PNJ_STR || in->kind == PNJ_OBJ)) n_in = 1;
+    else if (in && in->kind == PNJ_ARR) {
+        for (int i = in->first; i >= 0; i = d.nodes[i].next) n_in++;
+        if (!n_in) bad = "input must not be empty";
+    } else bad = "input must be a string, an array of strings, or content parts";
 
     int dims = 0;
     pn_json_node *dn = bad ? NULL : pn_json_get(&d, root, "dimensions");
@@ -1557,9 +1634,14 @@ static void handle_embeddings(server *sv, int fd, char *body) {
     sb_puts(&out, "{\"object\":\"list\",\"data\":[");
     int total = 0, fail = 0, node = in->kind == PNJ_ARR ? in->first : -1;
     for (int idx = 0; idx < n_in; idx++) {
-        const char *text = in->kind == PNJ_ARR ? d.nodes[node].v.str : in->v.str;
+        pn_json_node *it = in->kind == PNJ_ARR ? &d.nodes[node] : in;
         if (node >= 0) node = d.nodes[node].next;
-        int n = embed_one(m, sv->c, text, idx, dims, v, msg, sizeof msg);
+        const char *urls[MAX_IMG];
+        int nu = 0;
+        char *text = embed_input(sv, &d, it, urls, &nu, msg, sizeof msg);
+        if (!text) { fail = 1; break; }
+        int n = embed_one(sv, text, urls, nu, idx, dims, v, msg, sizeof msg);
+        free(text);
         if (n < 0) { fail = 1; break; }
         total += n;
         sb_printf(&out, "%s{\"object\":\"embedding\",\"index\":%d,\"embedding\":",
@@ -2046,7 +2128,8 @@ static void route(server *sv, int fd, char *rq, size_t body_off) {
         }
         /* What an image_url may carry, the largest file and picture this
          * machine reads, and the size the encoder resizes to: both sides a
-         * multiple of `multiple`, the area between the two pixel counts.
+         * multiple of `multiple`, the area between the two pixel counts, by
+         * the rule `resize` names (pn_vision_resize).
          * The page at / reads it: it sends a JPEG or PNG as it is when it
          * fits, and anything else as a PPM it has already resized to that
          * size. Absent for a file that takes text only. */
@@ -2056,8 +2139,9 @@ static void route(server *sv, int fd, char *rq, size_t body_off) {
                           "\"image/x-portable-pixmap\"],\"max_file_bytes\":%zu,"
                           "\"max_file_pixels\":%u,"
                           "\"min_pixels\":%u,\"max_pixels\":%u,\"multiple\":%u,"
-                          "\"max_images\":%d,\"max_request\":%zu}",
-                      sv->img_bytes, sv->img_px, mn, mx, mul, MAX_IMG, sv->max_req);
+                          "\"resize\":\"%s\",\"max_images\":%d,\"max_request\":%zu}",
+                      sv->img_bytes, sv->img_px, mn, mx, mul, pn_vision_resize(sv->m),
+                      MAX_IMG, sv->max_req);
         sb_puts(&b, "}}]}");
         send_json(fd, "200 OK", b.p);
         sb_free(&b);
