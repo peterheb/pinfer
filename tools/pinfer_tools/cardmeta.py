@@ -352,7 +352,8 @@ def recipe(weight_type, quant_source, types, encoder=False):
     vt = types.get("v.l0.q")
     if vt is not None:
         out += " --vision-type %s" % tn.get(vt, "?")
-        for flag, key in (("patch", "v.patch"), ("merger", "v.merge_fc1")):
+        merger = "v.merge_fc1" if "v.merge_fc1" in types else "v.proj"    # Qwen3.5's, Gemma 4's
+        for flag, key in (("patch", "v.patch"), ("merger", merger)):
             if types.get(key, vt) != vt:
                 out += " --vision-%s-type %s" % (flag, tn.get(types[key], "?"))
     return out

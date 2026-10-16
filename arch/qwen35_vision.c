@@ -242,4 +242,4 @@ static int qv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
     return 0;
 }
 
-const pn_vision_arch pn_vision_qwen35 = { qv_bind, qv_grid, qv_encode };
+const pn_vision_arch pn_vision_qwen35 = { &pn_vit_prenorm, qv_bind, qv_grid, qv_encode };

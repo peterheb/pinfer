@@ -1383,7 +1383,8 @@ def convert_gemma4_hf(path, out_path, opt, cfg, src):
       * the 1/sqrt(hidden) PLE projection scale, into the projection, which is
         also cut into one [ple_dim, hidden] slice per layer;
       * v's RMSNorm has no weight; it is written as ones.
-    The vision and audio towers in the same safetensors are not read.
+    The vision tower goes in after the text tower (add_gemma4_vision) unless
+    --vision-type is none; the audio tower is not read.
     """
     tc = cfg["text_config"]
     n_layers, hidden = tc["num_hidden_layers"], tc["hidden_size"]
@@ -1481,6 +1482,7 @@ def convert_gemma4_hf(path, out_path, opt, cfg, src):
             pnf.F32, 1, hidden)
         add("l%d.scalar" % l, p + "layer_scalar", pnf.F32, 1, 1)
     add("final_norm", P + "norm.weight", pnf.F32, 1, hidden)
+    add_gemma4_vision(b, path, opt, cfg, src)
     b.write(out_path, tok_blob)
 
 
@@ -1524,7 +1526,9 @@ def convert_gemma4_chat_hf(path, out_path, opt, cfg, src):
       * a tied head, so the sqrt(hidden) embedding scale cannot go into the
         table and is the `embed_scale` param, and a final logit softcap
         (`logit_softcap`).
-    The vision and audio towers in the same safetensors are not read.
+    The vision tower goes in before the token table (add_gemma4_vision) unless
+    --vision-type is none, and then the table's image-token row is the pad's;
+    the audio tower is not read.
     """
     tc = cfg["text_config"]
     for key, ok in (("enable_moe_block", (False, None)), ("attention_k_eq_v", (False, None)),
@@ -1671,11 +1675,30 @@ def convert_gemma4_chat_hf(path, out_path, opt, cfg, src):
         add("l%d.post_ple_norm" % l, p + "post_per_layer_input_norm.weight", pnf.F32, 1, hidden)
         add("l%d.scalar" % l, p + "layer_scalar", pnf.F32, 1, 1)
     add("final_norm", P + "norm.weight", pnf.F32, 1, hidden)
+    vision = add_gemma4_vision(b, path, opt, cfg, src)
     # Last, so that the cold tensor is one run at the end of the file and the
     # rest is one run that load advises the kernel to read ahead.
     ple_t = opt.ple if opt.ple is not None else wt
-    add("ple_table", P + "embed_tokens_per_layer.weight", ple_t, vocab, n_layers * ple_dim,
-        scale=ple_dim ** 0.5 * 2.0 ** -0.5)
+    ple_name, ple_scale = P + "embed_tokens_per_layer.weight", ple_dim ** 0.5 * 2.0 ** -0.5
+    if not vision:
+        add("ple_table", ple_name, ple_t, vocab, n_layers * ple_dim, scale=ple_scale)
+    else:
+        # An image position reads the pad token's row of the table:
+        # Gemma4Model.forward swaps the image token for the pad before the
+        # lookup. The image token's own row is read by nothing else, so it is
+        # written as the pad's, and the engine's lookup needs no case for it.
+        img, pad = cfg["image_token_id"], tc.get("pad_token_id", 0)
+        cols = n_layers * ple_dim
+        ple_t = opt.pick("ple_table", ple_t, cols)
+
+        def fill(r0, r1):
+            a = src.rows(ple_name, r0, r1) * ple_scale
+            if r0 <= img < r1:
+                a = a.copy()
+                a[img - r0] = src.rows(ple_name, pad, pad + 1)[0] * ple_scale
+            return kquant.quantize_rows(a, ple_t, opt.qw("ple_table"))
+        b.tensor("ple_table", ple_t, (vocab, cols), lambda: _chunked(vocab, cols, ple_t, fill))
+        log("  ple_table: row %d (the image token) written as row %d (the pad)" % (img, pad))
     b.gen(gendefaults.resolve("gemma4", tokblob.CHAT_GEMMA4, name, path))
     b.write(out_path, tok_blob)
 
@@ -1685,6 +1708,105 @@ def _slice_producer(src, name, row0, rows, cols, dst_type, scale=1.0, qw=None):
         a = src.rows(name, row0 + r0, row0 + r1)
         return kquant.quantize_rows(a if scale == 1.0 else a * scale, dst_type, qw)
     return lambda: _chunked(rows, cols, dst_type, fill)
+
+
+# Gemma 4's position table has 10240 rows an axis; a side of the resized
+# image is at most three patches per image token, so the 1120 tokens of
+# transformers' largest budget (Gemma4ImageProcessor's _SUPPORTED_SOFT_TOKENS)
+# reach row 3359. The rest is 42 MB of float32 nothing reads, and the engine
+# caps the budget at what the table holds (arch/gemma4_vision.c).
+GEMMA_VISION_MAX_TOKENS = 1120
+
+
+def has_gemma4_vision(src):
+    from . import ref_gemma4_vision
+    return ref_gemma4_vision.hf_prefixes(src.index)[0] is not None
+
+
+def add_gemma4_vision(b, path, opt, cfg, src):
+    """Gemma 4's vision tower (E2B, E4B, EmbeddingGemma 2), its params and
+    tensors under v.*, and the image.* params of the text half. Nothing when
+    the checkpoint has no tower or --vision-type is none. Returns whether it
+    wrote one.
+
+    The tensors come from ref_gemma4_vision.HfVision, which holds the
+    transforms the engine needs - q and k's lanes permuted for core's
+    rotation, q_norm times sqrt(head_dim) - so the reference and the file
+    cannot disagree about them. Each linear of a clipped tower carries its
+    four clamps as v.l<N>.<linear>_clip."""
+    if opt.vision is None or not has_gemma4_vision(src):
+        return False
+    from . import ref_gemma4_vision as G
+    budget = opt.vision_tokens
+    if budget is None:
+        budget = int(cfg["vision_config"].get("default_output_length", 280))
+    if not 0 < budget <= GEMMA_VISION_MAX_TOKENS:
+        raise SystemExit("gemma4 vision: --vision-tokens %d is past %d"
+                         % (budget, GEMMA_VISION_MAX_TOKENS))
+    W = G.HfVision(path, budget, st=src)
+    c = W.cfg
+    H, L = c["hidden"], c["n_layers"]
+    pos_rows = min(c["pos_size"], 3 * GEMMA_VISION_MAX_TOKENS)
+    for key in ("image_token_id", "boi_token_id", "eoi_token_id"):
+        if key not in cfg:
+            raise SystemExit("gemma4 vision: config.json has no %s" % key)
+    b.u32("image.pad", cfg["image_token_id"])
+    b.u32("image.start", cfg["boi_token_id"])
+    b.u32("image.end", cfg["eoi_token_id"])
+    params = [("v.n_layers", "u32", L), ("v.hidden", "u32", H),
+              ("v.n_heads", "u32", c["n_heads"]), ("v.intermediate", "u32", c["intermediate"]),
+              ("v.act", "u32", 1), ("v.eps", "f32", c["eps"]),
+              ("v.max_tokens", "u32", budget), ("v.min_tokens", "u32", 0),
+              ("v.patch", "u32", c["patch"]), ("v.pool", "u32", c["pool"]),
+              ("v.pos_size", "u32", pos_rows), ("v.rope_theta", "f32", c["rope_theta"]),
+              ("v.out_hidden", "u32", c["out_hidden"])]
+    for k, kind, val in params:
+        (b.u32 if kind == "u32" else b.f32)(k, val)
+
+    def kind(ty, cols):
+        # a K-quant row is whole 256-weight super-blocks, as Options.pick says
+        if ty in (pnf.Q4_K, pnf.Q6_K) and cols % pnf.QK_K:
+            return pnf.Q4_1 if ty == pnf.Q4_K else pnf.Q8_0
+        return ty
+
+    def producer(ty, array_of):
+        def produce():
+            a = np.ascontiguousarray(array_of(), np.float32)
+            a = a.reshape(a.shape[0] if a.ndim > 1 else 1, -1)    # a vector is one row
+            return _chunked(a.shape[0], a.shape[1], ty,
+                            lambda r0, r1: kquant.quantize_rows(a[r0:r1], ty))
+        return produce
+
+    mt, pt = opt.vision, opt.vision_patch or opt.vision
+    jt = opt.vision_merger or opt.vision
+    entries = [("v.patch", kind(pt, 3 * c["patch"] ** 2), (H, 3 * c["patch"] ** 2),
+                lambda: W.array("v.patch")),
+               ("v.pos", pnf.F32, (2 * pos_rows, H),
+                lambda: W.array("v.pos").reshape(2, -1, H)[:, :pos_rows].reshape(-1, H))]
+    for l in range(L):
+        p = "v.l%d." % l
+        for leaf in ("attn_norm", "q_norm", "k_norm", "post_attn_norm", "ffn_norm",
+                     "post_ffn_norm"):
+            n = c["head_dim"] if leaf in ("q_norm", "k_norm") else H
+            entries.append((p + leaf, pnf.F32, (n,), lambda nm=p + leaf: W.array(nm)))
+        for leaf in G.LINEARS:
+            rows = c["intermediate"] if leaf in ("gate", "up") else H
+            cols = c["intermediate"] if leaf == "down" else H
+            entries.append((p + leaf, kind(mt, cols), (rows, cols),
+                            lambda nm=p + leaf: W.array(nm)))
+            if c["clipped"]:
+                entries.append((p + leaf + "_clip", pnf.F32, (4,),
+                                lambda nm=p + leaf + "_clip": W.array(nm)))
+    entries.append(("v.proj", kind(jt, H), (c["out_hidden"], H), lambda: W.array("v.proj")))
+    for name, ty, dims, get in entries:
+        b.tensor(name, ty, dims, producer(ty, get))
+    log("  vision: %d blocks, hidden %d, %d heads, MLP %d (gated), %s, pool %d -> %d; "
+        "%s (patch %s, projection %s); position table %d of %d rows an axis; "
+        "budget %d image tokens"
+        % (L, H, c["n_heads"], c["intermediate"], "clipped" if c["clipped"] else "unclipped",
+           c["pool"], c["out_hidden"], pnf.TYPE_NAMES[mt], pnf.TYPE_NAMES[pt],
+           pnf.TYPE_NAMES[jt], pos_rows, c["pos_size"], budget))
+    return True
 
 
 # ------------------------------------------------------ safetensors: lfm2 --
@@ -1916,7 +2038,8 @@ def add_qwen35_vision(b, path, opt, cfg, src):
     if opt.vision is None or not arch_qwen35.has_vision(src.index):
         return
     preproc = json.load(open(os.path.join(path, "preprocessor_config.json")))
-    params, entries = arch_qwen35.plan_vision(cfg, preproc, opt.vision_tokens)
+    budget = opt.vision_tokens or VISION_TOKENS
+    params, entries = arch_qwen35.plan_vision(cfg, preproc, budget)
     types = {}
     for e in entries:
         ty = _vision_type(e.role, opt)
@@ -1937,7 +2060,7 @@ def add_qwen35_vision(b, path, opt, cfg, src):
         % (g["n_layers"], g["hidden"], g["n_heads"], g["intermediate"],
            params["v.intermediate"], g["out_hidden"], pnf.TYPE_NAMES[opt.vision],
            pnf.TYPE_NAMES[_vision_type(arch_qwen35.V_PATCH, opt)],
-           pnf.TYPE_NAMES[_vision_type(arch_qwen35.V_MERGER, opt)], opt.vision_tokens))
+           pnf.TYPE_NAMES[_vision_type(arch_qwen35.V_MERGER, opt)], budget))
 
 
 def convert_qwen35_hf(path, out_path, opt, cfg, src):
@@ -2091,7 +2214,7 @@ class Options:
     def __init__(self, wtype=pnf.Q4_1, lmhead=None, embed=None, name=None, max_seq=0,
                  meta=None, source=None, promote=None, imatrix=None, ple=None,
                  vision=pnf.Q8_0, vision_patch=None, vision_merger=None,
-                 vision_tokens=VISION_TOKENS):
+                 vision_tokens=None):
         self.wtype, self.lmhead, self.embed = wtype, lmhead, embed
         # --vision-type: the tower's matrices, None for no tower in the file;
         # the patch embedding and the merger follow it unless given their own.
@@ -2100,7 +2223,9 @@ class Options:
         # image on pi5-8gb; the f32 tower, or q8_0 on fp32 inputs (+0.11%,
         # t 1.4), take 4.8-4.9 s; q6_k is +0.51% and no faster.
         self.vision, self.vision_patch, self.vision_merger = vision, vision_patch, vision_merger
-        # --vision-tokens: the budget written into the file as v.max_tokens
+        # --vision-tokens: the budget written into the file as v.max_tokens;
+        # None for the family's own (VISION_TOKENS for Qwen3.5, the
+        # checkpoint's for Gemma 4)
         self.vision_tokens = vision_tokens
         # --ple: Gemma 4's per-layer token table, which is looked up a row at
         # a time and stays on the card (arch/gemma4.c); --type when not given

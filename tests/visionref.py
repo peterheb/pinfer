@@ -2,6 +2,13 @@
 
     ~/.venv-pinfer/bin/python tests/visionref.py ~/pinfer-models/dl/Qwen3.5-0.8B \
         ~/pinfer-models/tmp/vision/text
+    PINFER_SAMPLES=.../matplotlib/mpl-data/sample_data \
+        ~/pinfer-models/tmp/eg2-venv/bin/python tests/visionref.py \
+        ~/pinfer-models/dl/gemma-4-E2B-it ~/pinfer-models/tmp/gemma-vision/text-e2b
+
+Qwen3.5 or Gemma 4, by the checkpoint's config. Gemma's pictures are at
+fixed points of its own resize (IMAGES_GEMMA), its image tokens take the
+next positions in line, and its rows go in between <|image> and <image|>.
 
 Needs torch and transformers; tests/visioncheck.py, which make check runs,
 needs neither. For each case this writes what transformers does with an image
@@ -40,8 +47,8 @@ import sys
 
 import numpy as np
 
-SAMPLES = os.path.join(os.path.dirname(np.__file__), "..", "matplotlib", "mpl-data",
-                       "sample_data")
+SAMPLES = os.environ.get("PINFER_SAMPLES") or os.path.join(
+    os.path.dirname(np.__file__), "..", "matplotlib", "mpl-data", "sample_data")
 
 # name, source file, (width, height): each a fixed point of the processor's
 # smart_resize (multiples of 32, at least 65536 pixels). Three shapes - tall,
@@ -54,6 +61,15 @@ IMAGES = [
     # hopper's size and a different picture: the same pad tokens, which is
     # the case a prefix cache keyed on tokens alone gets wrong
     ("present_tall", "Minduka_Present_Blue_Pack.png", (384, 448)),
+]
+# The same four for Gemma 4, at fixed points of its processor's resize
+# (both sides multiples of 48, and the largest such at the image's aspect
+# under 280 tokens), which scales a small picture up rather than leaving it.
+IMAGES_GEMMA = [
+    ("hopper", "grace_hopper.jpg", (720, 864)),      # 15 x 18 pooled
+    ("present", "Minduka_Present_Blue_Pack.png", (768, 768)),   # 16 x 16
+    ("logo", "logo2.png", (1440, 432)),              # 30 x 9
+    ("present_tall", "Minduka_Present_Blue_Pack.png", (720, 864)),
 ]
 
 
@@ -148,6 +164,24 @@ def processor(hf_dir):
         return p
 
 
+def image_features(model, enc, gemma):
+    """Per image: its rows, the vision tower's output that replaces its pad
+    tokens, and the merged or pooled grid (gh, gw) they are in."""
+    if not gemma:
+        thw = enc["image_grid_thw"].tolist()
+        feats = model.model.get_image_features(enc["pixel_values"],
+                                               enc["image_grid_thw"]).pooler_output
+        return [(f, g[1] // 2, g[2] // 2) for f, g in zip(feats, thw)]
+    feats = model.model.get_image_features(enc["pixel_values"],
+                                           enc["image_position_ids"]).pooler_output
+    out = []
+    for f, pos in zip(feats, enc["image_position_ids"]):
+        pos = pos[pos[:, 0] >= 0]
+        pw, ph = int(pos[:, 0].max()) + 1, int(pos[:, 1].max()) + 1
+        out.append((f, ph // 3, pw // 3))
+    return out
+
+
 def main(hf_dir, out_dir, top=5, n_gen=24):
     import torch
     from transformers import AutoModelForImageTextToText
@@ -160,9 +194,10 @@ def main(hf_dir, out_dir, top=5, n_gen=24):
     proc = processor(hf_dir)
     model = AutoModelForImageTextToText.from_pretrained(hf_dir, dtype=torch.float32).to(dev).eval()
     cfg = model.config
+    gemma = cfg.model_type == "gemma4"
 
     pics = {}
-    for name, src, size in IMAGES:
+    for name, src, size in (IMAGES_GEMMA if gemma else IMAGES):
         path = os.path.join(out_dir, "img", name + ".ppm")
         write_ppm(path, make_image(os.path.join(SAMPLES, src), size))
         pics[name] = read_ppm(path)       # exactly the bytes pinfer reads
@@ -173,24 +208,24 @@ def main(hf_dir, out_dir, top=5, n_gen=24):
                  for p in m["content"] if p.get("type") == "image"]
         text = proc.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False)
         enc = proc(text=[text], images=[pics[n] for n in order], return_tensors="pt").to(dev)
-        thw = enc["image_grid_thw"].tolist()
-        for n, g in zip(order, thw):
-            w, h = pics[n].size
-            assert g == [1, h // 16, w // 16], (n, g, "the processor resized it")
         with torch.no_grad():
-            feats = model.model.get_image_features(enc["pixel_values"], enc["image_grid_thw"]).pooler_output
-            for n, g, f in zip(order, thw, feats):
-                rgb = pics[n].tobytes()
+            feats = image_features(model, enc, gemma)
+            for n, (f, gh, gw) in zip(order, feats):
                 w, h = pics[n].size
-                d = fnv64(w, h, rgb)
+                f2 = 16 * (3 if gemma else 2)
+                assert (gh, gw) == (h // f2, w // f2), (n, gh, gw, "the processor resized it")
+                d = fnv64(w, h, pics[n].tobytes())
                 f = f.float().cpu().numpy()
-                gh, gw = g[1] // 2, g[2] // 2
                 assert f.shape[0] == gh * gw
                 with open(os.path.join(out_dir, "emb", "%016x.emb" % d), "wb") as fo:
                     fo.write(b"PNIE" + struct.pack("<IIIIIQ", 1, f.shape[0], gh, gw, f.shape[1], d))
                     fo.write(np.ascontiguousarray(f, dtype="<f4").tobytes())
-            pos, _ = model.model.get_rope_index(enc["input_ids"], enc["mm_token_type_ids"],
-                                                image_grid_thw=enc["image_grid_thw"])
+            if gemma:       # in line: an image's tokens are positions like any other
+                pos = torch.arange(enc["input_ids"].shape[1])[None].expand(3, -1)
+            else:
+                pos, _ = model.model.get_rope_index(enc["input_ids"], enc["mm_token_type_ids"],
+                                                    image_grid_thw=enc["image_grid_thw"])
+                pos = pos[:, 0]
             logits = model(**enc).logits[0].float()
             lp = torch.log_softmax(logits, -1)
             gen = model.generate(**enc, max_new_tokens=n_gen, do_sample=False)
@@ -202,13 +237,14 @@ def main(hf_dir, out_dir, top=5, n_gen=24):
             tops.append([i.tolist(), [round(x, 5) for x in v.tolist()]])
         # the answer as text, up to the stop: what pinfer prints for it
         greedy = gen[0, len(ids):].tolist()
-        stops = {proc.tokenizer.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|endoftext|>")}
+        stops = {proc.tokenizer.convert_tokens_to_ids(t) for t in
+                 (("<turn|>", "<eos>") if gemma else ("<|im_end|>", "<|endoftext|>"))}
         cut = next((k for k, t in enumerate(greedy) if t in stops), len(greedy))
         out.append({
             "name": name,
             "messages": msgs,
             "input_ids": ids,
-            "positions": pos[:, 0].tolist(),
+            "positions": pos.tolist(),
             "first": first,
             "top": tops,
             "greedy": greedy,
@@ -216,7 +252,7 @@ def main(hf_dir, out_dir, top=5, n_gen=24):
             "greedy_head_text": proc.tokenizer.decode(greedy[:min(cut, 8)]),
         })
         print("%s: %d tokens, %d image(s) %s, greedy %r" % (
-            name, len(ids), len(order), thw,
+            name, len(ids), len(order), [(gh, gw) for _, gh, gw in feats],
             proc.tokenizer.decode(gen[0, len(ids):])), file=sys.stderr)
     with open(os.path.join(out_dir, "cases.json"), "w") as f:
         json.dump({"checkpoint": os.path.basename(os.path.abspath(hf_dir)),

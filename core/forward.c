@@ -307,6 +307,10 @@ static void advance(pn_ctx *c, uint32_t n) {
 
 int pn_ctx_rewind(pn_ctx *c, uint32_t pos) {
     if (pos > c->pos || !pos_is_state(c, pos)) return 0;
+    /* To where it already is, nothing moves - pn_gen asks this to learn
+     * whether the model rewinds at all - and an image recorded for the
+     * prompt about to go in, at or past c->pos, is not one to forget. */
+    if (pos == c->pos) return 1;
     c->pos = pos;
     images_forget(c, pos);
     pn_act_drop(c);   /* the int8 copy describes an activation from the future */
@@ -452,9 +456,12 @@ void pn_snap_free(pn_snap *s) {
 /* ------------------------------------------------------------- images -- */
 
 /* An image is a run of pad tokens whose input rows come from the encoder
- * instead of the token table, and whose positions are a grid rather than a
- * line. The rule for the positions is transformers' get_rope_index for
- * Qwen3.5 (Qwen3_5Model.get_rope_index), which is the spec:
+ * instead of the token table. On Gemma 4 that is all it is: its tokens take
+ * the next positions in line, as transformers' Gemma4Model gives them
+ * (position_ids is an arange), and its rope has no other kind. On Qwen3.5
+ * the positions are a grid rather than a line (m->img_grid), and the rule
+ * for them is transformers' get_rope_index (Qwen3_5Model.get_rope_index),
+ * which is the spec:
  *
  *   - text gets (p, p, p), one on from the token before it;
  *   - an image whose pad run starts where text position s would have gone
@@ -499,9 +506,23 @@ void pn_ctx_add_image(pn_ctx *c, uint32_t at, const pn_image_embeds *e) {
 /* The chunk at slots p0.. : every image column's input row, and every
  * column's (t, h, w) into c->mpos. Returns whether any column's position is
  * not its slot, which is all pn_rope needs to know to take the table row it
- * always took. */
+ * always took - never, on a model whose images are in line. */
 static int image_columns(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t p0) {
     pn_model *m = c->m;
+    if (!m->img_grid) {
+        for (uint32_t t = 0, i = 0; t < T; t++) {
+            uint32_t slot = p0 + t;
+            while (i < c->n_img && c->img[i].at + c->img[i].n <= slot) i++;
+            if (i == c->n_img || slot < c->img[i].at) continue;
+            if (tokens[t] != m->img_pad)
+                pn_die("slot %u is image row %u but holds token %d, not the pad %d",
+                       slot, slot - c->img[i].at, tokens[t], m->img_pad);
+            memcpy(c->x + (size_t)t * m->hidden,
+                   c->img[i].rows + (size_t)(slot - c->img[i].at) * m->hidden,
+                   m->hidden * sizeof(float));
+        }
+        return 0;
+    }
     if (!c->mpos) c->mpos = pn_alloc((size_t)c->chunk * sizeof *c->mpos);
     int64_t delta = 0;            /* position - slot, from the images wholly before */
     uint32_t i = 0;

@@ -143,12 +143,17 @@ void pn_chat_set_tools(pn_chat *c, const char *tools) {
 /* What an image part of a message renders as. Qwen3.5's Jinja and MiMo's
  * both write this one string where the part was, between the text parts and
  * with nothing to separate them; the processor then widens the pad to one
- * per image row, which here is pn_image_expand's. No other family here has
- * images. */
+ * per image row, which here is pn_image_expand's. Gemma 4's Jinja writes
+ * <|image|> alone and its processor puts the markers around the run it
+ * widens it to (Gemma4Processor.replace_image_token), which comes to the
+ * same prompt from this one string. No other family here has images. */
 #define QWEN_IMAGE "<|vision_start|><|image_pad|><|vision_end|>"
+#define GEMMA_IMAGE "<|image><|image|><image|>"
 
 const char *pn_chat_image_marker(uint32_t chat_id) {
-    return chat_id == PN_CHAT_QWEN35 || chat_id == PN_CHAT_MIMO ? QWEN_IMAGE : NULL;
+    if (chat_id == PN_CHAT_QWEN35 || chat_id == PN_CHAT_MIMO) return QWEN_IMAGE;
+    if (chat_id == PN_CHAT_GEMMA4) return GEMMA_IMAGE;
+    return NULL;
 }
 
 char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
@@ -173,7 +178,10 @@ char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
             if (!mark) { *why = "this model's template has no images"; break; }
             /* Qwen3.5's Jinja: raise_exception('System message cannot
              * contain images.'); MiMo's renders it like any other part */
-            if (chat_id == PN_CHAT_QWEN35 && !strcmp(role, "system")) {
+            /* Gemma 4's renders only the text of a system message's parts,
+             * so an image there would be dropped without a word */
+            if ((chat_id == PN_CHAT_QWEN35 || chat_id == PN_CHAT_GEMMA4)
+                && !strcmp(role, "system")) {
                 *why = "a system message cannot carry an image in this template";
                 break;
             }
@@ -187,6 +195,16 @@ char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
         /* A template that walks the parts concatenates them; for the rest,
          * whose Jinja takes a string, the text parts are joined by a newline */
         if (!mark && s.n) pn_str_puts(&s, "\n");
+        if (chat_id == PN_CHAT_GEMMA4) {
+            /* Gemma 4's walk trims each text part ({{ item['text'] | trim }});
+             * a system message's it also follows with a space */
+            size_t n = strlen(t);
+            while (n && isspace((unsigned char)t[n - 1])) n--;
+            while (n && isspace((unsigned char)*t)) { t++; n--; }
+            pn_str_put(&s, t, n);
+            if (!strcmp(role, "system")) pn_str_puts(&s, " ");
+            continue;
+        }
         pn_str_puts(&s, t);
     }
     if (*why) { pn_str_free(&s); return NULL; }

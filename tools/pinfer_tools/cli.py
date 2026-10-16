@@ -150,7 +150,8 @@ def main(argv=None):
 
     vr = sub.add_parser("vision-ref", add_help=False,
                         help="the numpy reference of a file's vision tower, on one PPM "
-                             "(ref_qwen35_vision.py; --help for its flags)")
+                             "(ref_qwen35_vision.py or ref_gemma4_vision.py, by the "
+                             "file's arch; --help for its flags)")
     vr.add_argument("rest", nargs=argparse.REMAINDER)
 
     r = sub.add_parser("ref", help="the float64 numpy reference forward")
@@ -341,6 +342,11 @@ def main(argv=None):
         from . import compare
         return compare.run(a.a, a.b, a.rows)
     if a.cmd == "vision-ref":
+        # the file's arch says whose tower it is
+        from . import pnf as _pnf
+        if a.rest and not a.rest[0].startswith("-") and _pnf.Pnf(a.rest[0]).arch == "gemma4":
+            from . import ref_gemma4_vision
+            return ref_gemma4_vision.main(a.rest)
         from . import ref_qwen35_vision
         return ref_qwen35_vision.main(a.rest)
     if a.cmd == "ref":

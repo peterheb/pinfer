@@ -43,7 +43,10 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
 from pinfer_tools import pnf                                    # noqa: E402
-from pinfer_tools import ref_qwen35_vision as R                 # noqa: E402
+from pinfer_tools import ref_gemma4_vision as G                 # noqa: E402
+from pinfer_tools import ref_qwen35_vision as Q                 # noqa: E402
+
+R = Q       # the file's tower's reference, which main() picks by the file's arch
 
 # |C - reference| / |reference| over a stage, the engine's roundings emulated.
 # What is left on the float path is the fp16 cache: k and v are rounded from
@@ -131,8 +134,9 @@ def check(model, image, visenc, W, Whf):
     st = {}
     R.encode(W, rgb, kv_f16=True, act8=True, stages=st)
     ph, pw = (st["pixels"].shape[0] // W.cfg["patch"], st["pixels"].shape[1] // W.cfg["patch"])
-    m, L = W.cfg["merge"], W.cfg["n_layers"]
-    stages = ["patches", "embed", "block0", "block%d" % (L // 2), "block%d" % (L - 1), "merged"]
+    m, L = W.cfg.get("merge") or W.cfg["pool"], W.cfg["n_layers"]
+    stages = ["patches", "embed", "block0", "block%d" % (L // 2), "block%d" % (L - 1)] \
+        + (["pooled"] if "pool" in W.cfg else []) + ["merged"]
     print("%s: %dx%d -> %dx%d tokens" % (name, rgb.shape[1], rgb.shape[0], pw // m, ph // m))
     with tempfile.TemporaryDirectory() as d:
         gh, gw, dig, got = run_c(visenc, model, image, d)
@@ -218,6 +222,62 @@ def against_transformers(hf_dir, images, cfg):
     return bad, Whf
 
 
+def against_transformers_gemma(hf_dir, images, cfg):
+    """The same two for Gemma 4's tower: the PIL processor's pixels, and
+    Gemma4VisionModel then Gemma4MultimodalEmbedder on them, against the
+    reference on the bf16 checkpoint."""
+    import torch
+    from PIL import Image
+    from transformers import AutoConfig
+    from transformers.models.gemma4.image_processing_pil_gemma4 import Gemma4ImageProcessorPil
+    from transformers.models.gemma4.modeling_gemma4 import (Gemma4MultimodalEmbedder,
+                                                            Gemma4VisionModel)
+    torch.set_num_threads(max(1, os.cpu_count() or 1))
+    full = AutoConfig.from_pretrained(hf_dir)
+    vc = full.vision_config
+    vc._attn_implementation = "eager"
+    tower = Gemma4VisionModel(vc).float().eval()
+    emb = Gemma4MultimodalEmbedder(vc, full.text_config).float().eval()
+    Whf = G.HfVision(hf_dir, cfg["max_tokens"])
+    sdt, sde = {}, {}
+    for n in Whf.st.index:
+        for pre, sd in ((Whf.T, sdt), (Whf.E, sde)):
+            if n.startswith(pre):
+                shape = Whf.st.shape(n)
+                k = int(np.prod(shape)) if shape else 1
+                sd[n[len(pre):]] = torch.from_numpy(
+                    Whf.st.rows(n, 0, 1, cols=k).reshape(shape).astype(np.float32).copy())
+    tower.load_state_dict(sdt)
+    emb.load_state_dict(sde)
+    proc = Gemma4ImageProcessorPil(max_soft_tokens=cfg["max_tokens"], patch_size=cfg["patch"],
+                                   pooling_kernel_size=cfg["pool"])
+    bad = 0
+    print("against transformers (%s):" % os.path.basename(os.path.normpath(hf_dir)))
+    for image in images:
+        rgb = G.read_ppm(image)
+        o = proc(images=[Image.fromarray(rgb)], return_tensors="np")
+        pv, pos = o["pixel_values"], o["image_position_ids"]
+        small, patches, (ph, pw) = G.preprocess(rgb, cfg)
+        n = ph * pw
+        if int((pos[0, :, 0] >= 0).sum()) != n:
+            print("  FAIL %s: the processor makes %d patches, the reference %d"
+                  % (os.path.basename(image), int((pos[0, :, 0] >= 0).sum()), n))
+            bad += 1
+            continue
+        # the processor stops at q / 255; the model's 2 x - 1 is the reference's too
+        pa = diff(patches, (np.float32(2) * (pv[0, :n] - np.float32(0.5))))[0]
+        with torch.no_grad():
+            hid = tower(torch.from_numpy(pv).float(), torch.from_numpy(pos)).last_hidden_state
+            ref = emb(hid).numpy().reshape(-1, emb.text_hidden_size)
+        a, r = diff(G.Tower(Whf).forward(patches, ph, pw), ref)[:2]
+        ok = pa == 0 and r < 1e-4
+        bad += not ok
+        print("  %s: pixels max abs %.1e against the processor; tower max abs %.3e "
+              "max rel %.3e against Gemma4VisionModel + Gemma4MultimodalEmbedder fp32%s"
+              % (os.path.basename(image), pa, a, r, "" if ok else "  FAIL"))
+    return bad, Whf
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("model")
@@ -230,6 +290,9 @@ def main():
     if "v.n_layers" not in p.params:
         print("visionenc: %s has no vision tower - skipping" % a.model)
         return 0
+    global R
+    gemma = p.arch == "gemma4"
+    R = G if gemma else Q
     W = R.PnfVision(a.model)
     types = sorted({pnf.TYPE_NAMES[t] for k, t in W.types.items() if k.startswith("v.l")})
     print("== visionenc %s: tower %s, budget %d tokens"
@@ -239,7 +302,8 @@ def main():
         images = synth_images(d) + a.image
         Whf = None
         if a.hf_dir:
-            b, Whf = against_transformers(a.hf_dir, images, W.cfg)
+            b, Whf = (against_transformers_gemma if gemma else against_transformers)(
+                a.hf_dir, images, W.cfg)
             bad += b
         for im in images:
             bad += check(a.model, im, a.visenc, W, Whf)

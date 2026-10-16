@@ -1,20 +1,21 @@
 /* The image encoder's shared half: the ops a vision transformer adds to the
- * set, the block stack every encoder runs (pn_vit_forward), and the public
- * entry points, which hand the two ends to the file's arch (core/vision.h
- * says which half is whose).
+ * set, the driver every encoder's blocks run under (pn_vit_forward), the
+ * pre-norm block (pn_vit_prenorm), and the public entry points, which hand
+ * the two ends to the file's arch (core/vision.h says which half is whose).
  *
- * The stack is the same bidirectional attention the embedding models use
+ * The driver is the same bidirectional attention the embedding models use
  * (c->bidir_n, core/forward.c) and differs from their driver, encode(), in
  * one thing. An encoder layer cannot finish a column until every column has
  * stored its K and V, and encode() pays for that by sweeping a layer twice,
  * recomputing K and V on the second sweep: a tenth of an EmbeddingGemma 2
  * layer's matmul work. A ViT block is four linears of hidden x hidden and an
- * MLP four times as wide, so K and V are two twelfths of it, and an image is
- * thousands of patches - always many chunks. So each layer here runs in two
- * passes that split the block at the attention instead: the first takes
- * every chunk's q, k and v and stores k and v, keeping q aside in a buffer
- * as long as the image; the second attends and runs the rest. Nothing is
- * computed twice, for one [n][hidden] buffer.
+ * MLP four times as wide, so K and V are two twelfths of it (two sixteenths
+ * of Gemma's, whose MLP is gated), and an image is thousands of patches -
+ * always many chunks. So each layer here runs in two passes that split the
+ * block at the attention instead: the first takes every chunk's q, k and v
+ * and stores k and v, keeping q aside in a buffer as long as the image; the
+ * second attends and runs the rest. Nothing is computed twice, for one
+ * [n][hidden] buffer. Where a block splits is the block's (pn_vit_block).
  */
 #include "pinfer.h"
 #include "kernels.h"
@@ -113,15 +114,36 @@ void pn_gelu(pn_ctx *c, float *a, size_t n) {
     pn_parallel_for((uint32_t)n, (uint32_t)n * 20, gelu_runs, &j);
 }
 
+/* Clamp n values in place to [lo, hi]: Gemma 4's clipped linears, which
+ * bound what goes into a matmul and what comes out of it. */
+typedef struct { float *x; float lo, hi; } clamp_job;
+
+static void clamp_runs(void *ud, uint32_t i0, uint32_t i1) {
+    clamp_job *j = ud;
+    for (uint32_t i = i0; i < i1; i++) {
+        float v = j->x[i];
+        j->x[i] = v < j->lo ? j->lo : v > j->hi ? j->hi : v;
+    }
+}
+
+void pn_clamp(pn_ctx *c, float *x, float lo, float hi, size_t n) {
+    pn_act_drop(c);
+    clamp_job j = { x, lo, hi };
+    pn_parallel_for((uint32_t)n, (uint32_t)n, clamp_runs, &j);
+}
+
 /* ---------------------------------------------------------- the stack -- */
 
-static pn_tensor vbind(pn_model *m, uint32_t l, const char *leaf) {
+pn_tensor pn_vision_bind_layer(pn_model *m, uint32_t l, const char *leaf) {
     char nm[64];
     snprintf(nm, sizeof nm, "v.l%u.%s", l, leaf);
     return pn_bind(m, nm);
 }
 
-void pn_vision_bind_blocks(pn_model *m, pn_vision *v) {
+/* The v.* params every tower has, and the tower as a model a context can be
+ * built over: its own layer count, widths and per-layer attention shapes;
+ * the file's mapping. The block's bind adds the tensors. */
+static void bind_tower(pn_model *m, pn_vision *v) {
     pn_model *e = &v->enc;
     uint32_t L = pn_param_u32(m, "v.n_layers");
     if (L > PN_MAX_LAYERS) pn_die("%s: a %u-block vision tower, this build holds %u",
@@ -137,8 +159,6 @@ void pn_vision_bind_blocks(pn_model *m, pn_vision *v) {
         pn_die("%s: vision hidden %u over %u heads", m->hdr.name, v->hidden, v->n_heads);
     v->head_dim = v->hidden / v->n_heads;
 
-    /* The tower as a model a context can be built over: its own layer
-     * count, widths and per-layer attention shapes; the file's mapping. */
     e->hdr = m->hdr;
     e->map = m->map;
     e->map_size = m->map_size;
@@ -149,6 +169,7 @@ void pn_vision_bind_blocks(pn_model *m, pn_vision *v) {
     e->vocab = 1;                     /* no head: one float of logits */
     e->max_seq_len = 1u << 30;        /* pn_vision_ctx sizes each context */
     e->norm_groups = 1;
+    e->rms_eps = v->eps;              /* the eps pn_rmsnorm reads */
     e->bidir = 1;
     e->embed_scale = 1.0f;
     e->max_act = pn_max_u32(v->intermediate, v->hidden);
@@ -157,22 +178,7 @@ void pn_vision_bind_blocks(pn_model *m, pn_vision *v) {
      * the spec only has to say how wide a row of it is and nothing is built */
     e->rope[0].dim = v->head_dim;
     e->n_rope = 0;
-
-    v->layers = pn_alloc((size_t)L * sizeof(pn_vit_layer));
     for (uint32_t l = 0; l < L; l++) {
-        pn_vit_layer *y = &v->layers[l];
-        y->ln1 = vbind(m, l, "ln1");   y->ln1_b = vbind(m, l, "ln1_b");
-        y->q   = vbind(m, l, "q");     y->q_b   = vbind(m, l, "q_b");
-        y->k   = vbind(m, l, "k");     y->k_b   = vbind(m, l, "k_b");
-        y->v   = vbind(m, l, "v");     y->v_b   = vbind(m, l, "v_b");
-        y->o   = vbind(m, l, "o");     y->o_b   = vbind(m, l, "o_b");
-        y->ln2 = vbind(m, l, "ln2");   y->ln2_b = vbind(m, l, "ln2_b");
-        y->fc1 = vbind(m, l, "fc1");   y->fc1_b = vbind(m, l, "fc1_b");
-        y->fc2 = vbind(m, l, "fc2");   y->fc2_b = vbind(m, l, "fc2_b");
-        if (y->q.rows != v->hidden || y->q.cols != v->hidden
-            || y->fc1.rows != v->intermediate || y->fc2.cols != v->intermediate)
-            pn_die("%s: vision block %u is not %u wide with an MLP of %u",
-                   m->hdr.name, l, v->hidden, v->intermediate);
         pn_layer_geom *g = &e->geom[l];
         g->kind = PN_LAYER_ATTN;
         g->n_heads = g->n_kv_heads = v->n_heads;
@@ -181,7 +187,6 @@ void pn_vision_bind_blocks(pn_model *m, pn_vision *v) {
         g->rope = 0;
         g->kv_from = l;
     }
-    e->main_type = v->layers[0].fc1.type;
 }
 
 pn_ctx *pn_vision_ctx(pn_vision *v, uint32_t n) {
@@ -191,27 +196,19 @@ pn_ctx *pn_vision_ctx(pn_vision *v, uint32_t n) {
 
 void pn_vit_forward(pn_vision *v, pn_ctx *c, float *X, uint32_t n, const float *rope) {
     const uint32_t H = v->hidden, C = c->chunk, nh = v->n_heads, hd = v->head_dim;
+    const pn_vit_block *B = v->arch->block;
     float *Q = pn_alloc((size_t)n * H * sizeof(float));
-    float *k = c->s[1], *val = c->s[2], *att = c->s[3], *mlp = c->s[4];
+    float *k = c->s[1], *val = c->s[2], *att = c->s[3];
     c->bidir_n = n;
     /* pn_rope reads row p0 + t of the table, so a table whose row t is
      * patch t's angles makes the ordinary rotation the arch's 2D one */
     c->rope_cs[0] = (float *)rope;
     for (uint32_t l = 0; l < v->enc.n_layers; l++) {
-        const pn_vit_layer *L = &v->layers[l];
         /* 1. q, k and v for every patch; k and v into the cache */
         for (uint32_t p0 = 0; p0 < n; p0 += C) {
             uint32_t T = n - p0 < C ? n - p0 : C;
-            float *x = X + (size_t)p0 * H, *q = Q + (size_t)p0 * H;
-            pn_layernorm(c, c->xn, x, &L->ln1, &L->ln1_b, T, H, v->eps);
-            /* the three matmuls first: they share one quantised activation,
-             * which the first bias add would drop */
-            pn_matmul(c, q, c->xn, &L->q, T);
-            pn_matmul(c, k, c->xn, &L->k, T);
-            pn_matmul(c, val, c->xn, &L->v, T);
-            pn_add_bias(c, q, &L->q_b, T);
-            pn_add_bias(c, k, &L->k_b, T);
-            pn_add_bias(c, val, &L->v_b, T);
+            float *q = Q + (size_t)p0 * H;
+            B->qkv(v, c, l, X + (size_t)p0 * H, T, q, k, val);
             if (rope) {
                 pn_rope(c, q, T, p0, 0, nh, hd, H);
                 pn_rope(c, k, T, p0, 0, nh, hd, H);
@@ -221,19 +218,8 @@ void pn_vit_forward(pn_vision *v, pn_ctx *c, float *X, uint32_t n, const float *
         /* 2. every patch attends over all of them, then the rest */
         for (uint32_t p0 = 0; p0 < n; p0 += C) {
             uint32_t T = n - p0 < C ? n - p0 : C;
-            float *x = X + (size_t)p0 * H;
             pn_attn_from(c, l, Q + (size_t)p0 * H, NULL, NULL, T, p0, 0, att);
-            pn_matmul(c, c->xn, att, &L->o, T);
-            pn_add_bias(c, c->xn, &L->o_b, T);
-            pn_add(c, x, c->xn, (size_t)T * H);
-            pn_layernorm(c, c->xn, x, &L->ln2, &L->ln2_b, T, H, v->eps);
-            pn_matmul(c, mlp, c->xn, &L->fc1, T);
-            pn_add_bias(c, mlp, &L->fc1_b, T);
-            if (v->act == PN_ACT_GELU_TANH) pn_gelu_tanh(c, mlp, (size_t)T * v->intermediate);
-            else                            pn_gelu(c, mlp, (size_t)T * v->intermediate);
-            pn_matmul(c, c->xn, mlp, &L->fc2, T);
-            pn_add_bias(c, c->xn, &L->fc2_b, T);
-            pn_add(c, x, c->xn, (size_t)T * H);
+            B->rest(v, c, l, X + (size_t)p0 * H, att, T);
         }
         if (pn_vision_tap) {
             char nm[16];
@@ -246,6 +232,63 @@ void pn_vit_forward(pn_vision *v, pn_ctx *c, float *X, uint32_t n, const float *
     free(Q);
 }
 
+/* ------------------------------------------------- the pre-norm block -- */
+
+static void prenorm_bind(pn_model *m, pn_vision *v) {
+    pn_vit_layer *Ls = pn_alloc((size_t)v->enc.n_layers * sizeof(pn_vit_layer));
+    for (uint32_t l = 0; l < v->enc.n_layers; l++) {
+        pn_vit_layer *y = &Ls[l];
+        y->ln1 = pn_vision_bind_layer(m, l, "ln1");  y->ln1_b = pn_vision_bind_layer(m, l, "ln1_b");
+        y->q   = pn_vision_bind_layer(m, l, "q");    y->q_b   = pn_vision_bind_layer(m, l, "q_b");
+        y->k   = pn_vision_bind_layer(m, l, "k");    y->k_b   = pn_vision_bind_layer(m, l, "k_b");
+        y->v   = pn_vision_bind_layer(m, l, "v");    y->v_b   = pn_vision_bind_layer(m, l, "v_b");
+        y->o   = pn_vision_bind_layer(m, l, "o");    y->o_b   = pn_vision_bind_layer(m, l, "o_b");
+        y->ln2 = pn_vision_bind_layer(m, l, "ln2");  y->ln2_b = pn_vision_bind_layer(m, l, "ln2_b");
+        y->fc1 = pn_vision_bind_layer(m, l, "fc1");  y->fc1_b = pn_vision_bind_layer(m, l, "fc1_b");
+        y->fc2 = pn_vision_bind_layer(m, l, "fc2");  y->fc2_b = pn_vision_bind_layer(m, l, "fc2_b");
+        if (y->q.rows != v->hidden || y->q.cols != v->hidden
+            || y->fc1.rows != v->intermediate || y->fc2.cols != v->intermediate)
+            pn_die("%s: vision block %u is not %u wide with an MLP of %u",
+                   m->hdr.name, l, v->hidden, v->intermediate);
+    }
+    v->layers = Ls;
+    v->enc.main_type = Ls[0].fc1.type;
+}
+
+static void prenorm_qkv(const pn_vision *v, pn_ctx *c, uint32_t l, const float *x,
+                        uint32_t T, float *q, float *k, float *val) {
+    const pn_vit_layer *L = (const pn_vit_layer *)v->layers + l;
+    pn_layernorm(c, c->xn, x, &L->ln1, &L->ln1_b, T, v->hidden, v->eps);
+    /* the three matmuls first: they share one quantised activation, which
+     * the first bias add would drop */
+    pn_matmul(c, q, c->xn, &L->q, T);
+    pn_matmul(c, k, c->xn, &L->k, T);
+    pn_matmul(c, val, c->xn, &L->v, T);
+    pn_add_bias(c, q, &L->q_b, T);
+    pn_add_bias(c, k, &L->k_b, T);
+    pn_add_bias(c, val, &L->v_b, T);
+}
+
+static void prenorm_rest(const pn_vision *v, pn_ctx *c, uint32_t l, float *x, float *att,
+                         uint32_t T) {
+    const pn_vit_layer *L = (const pn_vit_layer *)v->layers + l;
+    const uint32_t H = v->hidden;
+    float *mlp = c->s[4];
+    pn_matmul(c, c->xn, att, &L->o, T);
+    pn_add_bias(c, c->xn, &L->o_b, T);
+    pn_add(c, x, c->xn, (size_t)T * H);
+    pn_layernorm(c, c->xn, x, &L->ln2, &L->ln2_b, T, H, v->eps);
+    pn_matmul(c, mlp, c->xn, &L->fc1, T);
+    pn_add_bias(c, mlp, &L->fc1_b, T);
+    if (v->act == PN_ACT_GELU_TANH) pn_gelu_tanh(c, mlp, (size_t)T * v->intermediate);
+    else                            pn_gelu(c, mlp, (size_t)T * v->intermediate);
+    pn_matmul(c, c->xn, mlp, &L->fc2, T);
+    pn_add_bias(c, c->xn, &L->fc2_b, T);
+    pn_add(c, x, c->xn, (size_t)T * H);
+}
+
+const pn_vit_block pn_vit_prenorm = { prenorm_bind, prenorm_qkv, prenorm_rest };
+
 /* -------------------------------------------------------- entry points -- */
 
 void pn_vision_load(pn_model *m) {
@@ -253,7 +296,8 @@ void pn_vision_load(pn_model *m) {
     if (!m->arch->vision || !pn_has_param(m, "v.n_layers")) return;
     pn_vision *v = pn_alloc(sizeof *v);
     v->arch = m->arch->vision;
-    pn_vision_bind_blocks(m, v);
+    bind_tower(m, v);
+    v->arch->block->bind(m, v);
     v->arch->bind(m, v);
     m->vision = v;
 }

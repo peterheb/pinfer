@@ -1,14 +1,36 @@
 /* What an image encoder is made of, for core/vision.c and the arch files
- * that add one (arch/qwen35_vision.c).
+ * that add one (arch/qwen35_vision.c, arch/gemma4_vision.c).
  *
- * Every encoder this tree knows or is about to - Qwen3.5's, and the SigLIP
- * towers of Gemma 4 and MiniCPM-V - is the same machine in the middle: a
- * stack of pre-norm transformer blocks over the patches of one image, every
- * patch attending to every other. What differs is the two ends, how pixels
- * become patch rows and how patch rows become the text model's rows, and
- * those are the arch's. So the stack is here once (pn_vit_forward), driven
- * through the same op set and the same bidirectional attention the
- * embedding models use, and an arch writes the ends.
+ * Every encoder this tree knows is a stack of transformer blocks over the
+ * patches of one image, every patch attending to every other, between two
+ * ends that are the arch's: how pixels become patch rows, and how patch rows
+ * become the text model's rows.
+ *
+ * What the towers share is the driver, not the block. The driver
+ * (pn_vit_forward) is the part that is easy to get wrong and expensive to
+ * get slow: the bidirectional attention the embedding models use, run in
+ * two passes per layer split at the attention, so that every patch's K and
+ * V are stored before any patch attends and nothing is computed twice
+ * (core/vision.c says why that schedule). The block is the half on either
+ * side of the attention, and there are two:
+ *
+ *   - pn_vit_prenorm, here: x += o(attn(ln1(x))); x += fc2(act(fc1(ln2(x)))),
+ *     LayerNorms and a bias on every linear. Qwen3.5's tower, and SigLIP's
+ *     (MiniCPM-V's tower is this block too);
+ *   - Gemma 4's (arch/gemma4_vision.c): the Gemma text block's RMSNorm
+ *     sandwich, q and k normed per head, a gated GELU, no biases, and in the
+ *     chat models a learned clamp on both sides of every linear.
+ *
+ * They differ in nearly every line - the norm, its place, the biases, the
+ * MLP's shape, the clamps - so one block with a flag per difference would
+ * make every line of it a question about which model is running, and a
+ * reader of either would have to read both. Nor does Gemma's vision block
+ * reuse arch/gemma4.c's text layer: that one is a decoder's (chunked causal
+ * attention, the per-layer embedding, layers that read another's cache, a
+ * layer scalar) and has none of the clamps; what the two have in common is
+ * a dozen calls of the op set, which is the shared part already. So a block
+ * is two functions an arch hands the driver (pn_vit_block), and the shared
+ * code is the driver and the ops.
  *
  * The tower is a model of its own as far as a context is concerned: `enc`
  * is a pn_model holding its geometry - layers, heads, widths - over the
@@ -20,8 +42,29 @@
 
 #include "pinfer.h"
 
-/* One pre-norm block: x += o(attn(ln1(x))); x += fc2(act(fc1(ln2(x)))).
- * Every linear has a bias. */
+typedef struct pn_vision pn_vision;
+
+/* One block shape, split at its attention. pn_vit_forward calls `qkv` for
+ * every chunk of patches, rotates what it gave, stores k and v, and once all
+ * of them are stored calls `rest` with each chunk's attention output.
+ *
+ *   bind  every layer's v.l<N>.* tensors into v->layers, checked against the
+ *         v.* geometry, and v->enc.main_type;
+ *   qkv   from T patch rows x: q, k and v, each [T][hidden], ready for the
+ *         rotation (the driver applies it);
+ *   rest  x += the block's remainder, given the attention's output att
+ *         [T][hidden] (which it may overwrite). */
+typedef struct pn_vit_block {
+    void (*bind)(pn_model *m, pn_vision *v);
+    void (*qkv)(const pn_vision *v, pn_ctx *c, uint32_t l, const float *x, uint32_t T,
+                float *q, float *k, float *val);
+    void (*rest)(const pn_vision *v, pn_ctx *c, uint32_t l, float *x, float *att, uint32_t T);
+} pn_vit_block;
+
+/* The pre-norm block: x += o(attn(ln1(x))); x += fc2(act(fc1(ln2(x)))).
+ * Every linear has a bias; v.act says which GELU. */
+extern const pn_vit_block pn_vit_prenorm;
+
 typedef struct {
     pn_tensor ln1, ln1_b, q, q_b, k, k_b, v, v_b, o, o_b;
     pn_tensor ln2, ln2_b, fc1, fc1_b, fc2, fc2_b;
@@ -29,12 +72,12 @@ typedef struct {
 
 enum { PN_ACT_GELU = 0, PN_ACT_GELU_TANH = 1 };   /* the v.act param */
 
-typedef struct pn_vision {
+struct pn_vision {
     const pn_vision_arch *arch;
     pn_model enc;            /* the tower's geometry, for its context */
-    pn_vit_layer *layers;    /* [enc.n_layers] */
+    void    *layers;         /* [enc.n_layers], the block's (pn_vit_layer for the pre-norm one) */
     uint32_t hidden, n_heads, head_dim, intermediate, act;
-    float    eps;            /* every LayerNorm's */
+    float    eps;            /* every norm's */
     /* The image-token budget: the most tokens one image is resized to, and
      * the fewest. `budget` is what pn_vision_set_budget last said, 0 for the
      * file's. */
@@ -42,16 +85,15 @@ typedef struct pn_vision {
     uint32_t multiple;       /* pixels a token covers along each side */
     void    *own;            /* the arch's: its ends of the tower */
     int      awake;          /* the first image has read the tower in */
-} pn_vision;
+};
 
 /* At load and free (core/model.c): m->vision when the file has a tower and
  * its arch can run one, NULL otherwise. */
 void pn_vision_load(pn_model *m);
 void pn_vision_free(pn_model *m);
 
-/* The common v.* params and the block tensors v.l<N>.*, into a fresh
- * pn_vision whose enc can host a context; the arch's bind does the rest. */
-void pn_vision_bind_blocks(pn_model *m, pn_vision *v);
+/* A block's binding of layer l's tensor `leaf`: v.l<l>.<leaf>. */
+pn_tensor pn_vision_bind_layer(pn_model *m, uint32_t l, const char *leaf);
 
 /* A context for the tower over n patches; pn_ctx_release frees it and leaves
  * the pool to the text model's context. */
