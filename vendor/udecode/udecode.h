@@ -1,7 +1,7 @@
 /* vendor/udecode: udecode, a PNG and JPEG decoder, vendored into pinfer
  * unchanged below this comment.
  *
- *   Source:   ~/udecode @ 5105b78 (2026-10-16). TODO: name the public
+ *   Source:   ~/udecode @ 90011a6 (2026-10-16). TODO: name the public
  *             repository here once it is published.
  *   Licence:  Apache-2.0 OR MIT, at the user's choice; the JPEG IDCT,
  *             upsampling and colour conversion are adapted from the IJG's
@@ -35,10 +35,15 @@
  *             buffer and 9-bit lookup tables, PNG's row filter and RGBA
  *             expansion out of line, one loop a colour type) make test,
  *             make portable, the differential suite unchanged, and a
- *             5-minute 4-job fuzz round. Output bit for bit Pillow
- *             12.3 / libjpeg-turbo 3.1.4.1 for JPEG and libpng for PNG. Here,
- *             tests/imagecheck.py holds what pinfer makes of its output to
- *             Pillow and to transformers' processor.
+ *             5-minute 4-job fuzz round; at 90011a6 (PNG's Paeth filter a
+ *             pixel at a time with a vector lane per byte for the 4- and
+ *             8-byte strides, and a branchless scalar select) make test,
+ *             make portable, a build with -DUDECODE_NO_VECTOR, the
+ *             differential suite unchanged, and a 5-minute 4-job fuzz
+ *             round of about 18 million runs. Output bit for bit Pillow
+ *             12.3 / libjpeg-turbo 3.1.4.1 for JPEG and libpng for PNG.
+ *             Here, tests/imagecheck.py holds what pinfer makes of its
+ *             output to Pillow and to transformers' processor.
  *   Built:    as its own object, hardened, outside LTO (Makefile, "udecode").
  *
  * To update, copy udecode.c and udecode.h from upstream over these and put

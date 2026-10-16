@@ -213,17 +213,16 @@ int pn_image_decode(const uint8_t *buf, size_t len, uint32_t max_pixels, uint8_t
  * useless there. A 3.9 MB one decodes in 0.37 s in 103 MB on the Pi 5 and
  * 1.42 s on the Pi 3. The slowest file at the floor is a progressive JPEG
  * of sixteen passes, 0.93 s on the Pi 5 and 6.1 s on the Pi 3, in 157 MB;
- * a 16-bit RGBA Adam7 PNG, Paeth-filtered throughout, takes 0.55 s and
- * 2.26 s in 161 MB. Where that
- * is more than the board has to spare, the model's pages are read back in
- * afterwards; nothing is refused.
+ * a 16-bit RGBA Adam7 PNG, Paeth-filtered throughout, takes 0.38 s and
+ * 1.55 s in 161 MB. Where that is more than the board has to spare, the
+ * model's pages are read back in afterwards; nothing is refused.
  *
  * The ceiling, 48 Mi-pixel (50.3 Mpixel, so a 50 Mpixel camera mode fits):
  * time. udecode's work grows with the cap whatever the file's size - 300 kB
  * of progressive JPEG make sixteen passes over 48 Mi-pixels - and the server
  * answers nothing else while it decodes. The slowest files there take
- * 3.2-3.7 s (300 kB of sixteen-pass JPEG) and 2.2 s (the 16-bit PNG,
- * 39 MB) on the Pi 5, in 338 and 614 MB: under twice the 2.4 s the
+ * 3.2-3.7 s (300 kB of sixteen-pass JPEG) and 1.6 s (the 16-bit PNG,
+ * 39 MB) on the Pi 5, in 338 and 615 MB: under twice the 2.4 s the
  * picture's encode and prefill take after it. */
 #define PN_IMAGE_CAP_MIN (12u << 20)
 #define PN_IMAGE_CAP_MAX (48u << 20)

@@ -1,7 +1,7 @@
 /* vendor/udecode: udecode, a PNG and JPEG decoder, vendored into pinfer
  * unchanged below this comment.
  *
- *   Source:   ~/udecode @ 5105b78 (2026-10-16). TODO: name the public
+ *   Source:   ~/udecode @ 90011a6 (2026-10-16). TODO: name the public
  *             repository here once it is published.
  *   Licence:  Apache-2.0 OR MIT, at the user's choice; the JPEG IDCT,
  *             upsampling and colour conversion are adapted from the IJG's
@@ -35,10 +35,15 @@
  *             buffer and 9-bit lookup tables, PNG's row filter and RGBA
  *             expansion out of line, one loop a colour type) make test,
  *             make portable, the differential suite unchanged, and a
- *             5-minute 4-job fuzz round. Output bit for bit Pillow
- *             12.3 / libjpeg-turbo 3.1.4.1 for JPEG and libpng for PNG. Here,
- *             tests/imagecheck.py holds what pinfer makes of its output to
- *             Pillow and to transformers' processor.
+ *             5-minute 4-job fuzz round; at 90011a6 (PNG's Paeth filter a
+ *             pixel at a time with a vector lane per byte for the 4- and
+ *             8-byte strides, and a branchless scalar select) make test,
+ *             make portable, a build with -DUDECODE_NO_VECTOR, the
+ *             differential suite unchanged, and a 5-minute 4-job fuzz
+ *             round of about 18 million runs. Output bit for bit Pillow
+ *             12.3 / libjpeg-turbo 3.1.4.1 for JPEG and libpng for PNG.
+ *             Here, tests/imagecheck.py holds what pinfer makes of its
+ *             output to Pillow and to transformers' processor.
  *   Built:    as its own object, hardened, outside LTO (Makefile, "udecode").
  *
  * To update, copy udecode.c and udecode.h from upstream over these and put
@@ -552,6 +557,39 @@ static UDECODE_NOINLINE udecode_status_t zlib_decompress(const uint8_t *src, siz
     return UDECODE_OK;
 }
 
+/* The Paeth filter a pixel at a time with a vector lane per byte (the
+ * gcc/clang vector extension, so NEON or SSE2 without any intrinsics): the
+ * predictor chain is serial from one pixel to the next but the bytes of a
+ * pixel are independent, and that chain is what dominates a 16-bit RGBA
+ * decode. Used for the 4- and 8-byte strides, whose rows are whole pixels;
+ * the scalar loop below serves the others and every other compiler. */
+#if defined(__GNUC__) && (__GNUC__ >= 9 || defined(__clang__)) && !defined(UDECODE_NO_VECTOR)
+#define PNG_PAETH_VEC(BPP, VS, VU)                                            \
+    do {                                                                      \
+        VU xu;                                                                \
+        VS a, c, b, x, pa, pb, pc, pr, m;                                     \
+        memcpy(&xu, cur, BPP); a = __builtin_convertvector(xu, VS);           \
+        memcpy(&xu, prev, BPP); c = __builtin_convertvector(xu, VS);          \
+        for (i = BPP; i + BPP <= n; i += BPP) {                               \
+            memcpy(&xu, prev + i, BPP); b = __builtin_convertvector(xu, VS);  \
+            memcpy(&xu, cur + i, BPP); x = __builtin_convertvector(xu, VS);   \
+            pa = b - c; pb = a - c; pc = pa + pb;                             \
+            m = pa >> 15; pa = (pa ^ m) - m;                                  \
+            m = pb >> 15; pb = (pb ^ m) - m;                                  \
+            m = pc >> 15; pc = (pc ^ m) - m;                                  \
+            m = pb < pa; pr = (m & b) | (~m & a); pa = (m & pb) | (~m & pa);  \
+            m = pc < pa; pr = (m & c) | (~m & pr);                            \
+            x = x + pr; xu = __builtin_convertvector(x, VU);                  \
+            memcpy(cur + i, &xu, BPP);                                        \
+            a = __builtin_convertvector(xu, VS); c = b;                       \
+        }                                                                     \
+    } while (0)
+typedef int16_t png_v4s __attribute__((vector_size(8)));
+typedef uint8_t png_v4u __attribute__((vector_size(4)));
+typedef int16_t png_v8s __attribute__((vector_size(16)));
+typedef uint8_t png_v8u __attribute__((vector_size(8)));
+#endif
+
 /* Undo one scanline's filter in place (PNG 9.2): `cur` is the row's
  * `n` bytes, `prev` the previous row of the pass, NULL for its first,
  * `bpp` the filter stride. The first bpp bytes, which have no left
@@ -584,13 +622,19 @@ static UDECODE_NOINLINE int png_unfilter_row(uint8_t ftype, uint8_t *cur, const 
         case 4:
             if (prev) {
                 for (i = 0; i < bpp; i++) cur[i] = (uint8_t)(cur[i] + prev[i]);
+#ifdef PNG_PAETH_VEC
+                if (bpp == 4) { PNG_PAETH_VEC(4, png_v4s, png_v4u); break; }
+                if (bpp == 8) { PNG_PAETH_VEC(8, png_v8s, png_v8u); break; }
+#endif
                 for (i = bpp; i < n; i++) {
                     int av = cur[i - bpp], bv = prev[i], cv = prev[i - bpp];
-                    int pa = bv - cv, pb = av - cv, pc = pa + pb;
+                    int pa = bv - cv, pb = av - cv, pc = pa + pb, pr = av;
                     if (pa < 0) pa = -pa;
                     if (pb < 0) pb = -pb;
                     if (pc < 0) pc = -pc;
-                    cur[i] = (uint8_t)(cur[i] + ((pa <= pb && pa <= pc) ? av : (pb <= pc ? bv : cv)));
+                    if (pb < pa) { pa = pb; pr = bv; }
+                    if (pc < pa) pr = cv;
+                    cur[i] = (uint8_t)(cur[i] + pr);
                 }
             } else {
                 for (i = bpp; i < n; i++) cur[i] = (uint8_t)(cur[i] + cur[i - bpp]);

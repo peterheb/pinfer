@@ -1129,6 +1129,22 @@ down to code placement. It moves the worst file at the cap from 4.2 s to
 4.3 s on a Pi 3 and from 4.25 s to 4.5 s on a Pi 5, against 1.5-2.9x on
 every real PNG; JPEG is untouched.
 
+udecode 90011a6 (2026-10-16) undoes PNG's Paeth filter a pixel at a time,
+one vector lane per byte, for the 4- and 8-byte strides (RGBA, 16-bit RGBA
+and 16-bit gray with alpha), through the compiler's vector extension rather
+than intrinsics, and picks the scalar loop's predictor without branches.
+Medians of 7 runs on pi5c and 5 on pi3, interleaved with 5105b78 through
+`tests/imagecheck`, spread under 1%, output identical:
+
+| file | Pi 5 5105b78 → 90011a6 | Pi 3 5105b78 → 90011a6 |
+|---|---|---|
+| the photo as an RGB PNG | 0.53 → 0.48 s | 1.54 → 1.46 s |
+| 12 Mi-pixel 16-bit Adam7 PNG | 0.55 → 0.38 s | 2.25 → 1.55 s |
+| 48 Mi-pixel 16-bit Adam7 PNG | 2.23 → 1.56 s, 615 MB | - |
+| a 2048 x 1536 RGBA PNG, every row Paeth | - | 0.58 → 0.51 s |
+
+The photo is RGB, a 3-byte stride, so it gains only the branchless select.
+
 The 16-bit Adam7 PNG, every row Paeth-filtered, and the progressive JPEG
 of sixteen passes are the slowest decodes udecode has per pixel; the empty
 dynamic blocks are the slowest per byte. A PNG may also hold no more data
