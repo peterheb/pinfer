@@ -1109,9 +1109,60 @@ static const char bench_text[] =
 "it that small is that every number it prints can be traced to the line that "
 "produced it.\n";
 
+/* bench --image F: what a picture costs before the answer's first token.
+ * The encoder runs twice, because the warm-up leaves the tower out (it
+ * waits for an image) and the first encode reads it in off the disk; the
+ * second is the steady cost. Then the prefill of one user turn around the
+ * picture's rows, as the CLI and serve build it. */
+static void bench_image(pn_model *m, pn_ctx *c, const char *path) {
+    uint8_t *rgb;
+    uint32_t w, h;
+    char why[400];
+    if (pn_image_read(path, pn_image_max_pixels(m), &rgb, &w, &h, why, sizeof why))
+        pn_die("bench: %s", why);
+    pn_image img = { w, h, rgb };
+    pn_image_embeds e;
+    double ms[2];
+    for (int i = 0; i < 2; i++) {
+        double t0 = pn_time_ms();
+        if (pn_image_embed(m, &img, &e, why, sizeof why)) pn_die("bench: %s", why);
+        ms[i] = pn_time_ms() - t0;
+        if (i == 0) pn_image_embeds_free(&e);
+    }
+    free(rgb);
+
+    pn_chat *ch = pn_chat_new(m->chat_id);
+    char *u = with_images(m, "Describe this picture.", 1);
+    pn_chat_add(ch, "user", u);
+    free(u);
+    int cap = (int)c->max_ctx;
+    int32_t *toks = pn_alloc((size_t)cap * sizeof(int32_t));
+    int n = pn_tok_encode(m->tok, pn_chat_render(ch, 1), -1, toks, cap);
+    pn_chat_free(ch);
+    uint32_t at;
+    const char *bad = "";
+    n = n > cap ? -1 : pn_image_expand(m, toks, n, cap, &e, 1, &at, &bad);
+    if (n < 0) pn_die("bench: %s", *bad ? bad : "the picture's turn does not fit the context");
+    pn_ctx_reset(c);
+    pn_ctx_add_image(c, c->pos + at, &e);
+    double t0 = pn_time_ms();
+    pn_forward(c, toks, (uint32_t)n, NULL);
+    double pp = pn_time_ms() - t0;
+    printf("image      : %u x %u -> %u tokens, encode %7.1f ms (%.1f ms the first, "
+           "reading the tower in)\n", w, h, e.n, ms[1], ms[0]);
+    printf("image turn : %d tok in %7.1f ms  = %8.1f tok/s, so %.1f s to the first token\n",
+           n, pp, n * 1000.0 / pp, (ms[1] + pp) / 1000.0);
+    pn_image_embeds_free(&e);
+    free(toks);
+}
+
 static int cmd_bench(int argc, char **argv) {
     opts o = default_opts();
     parse_opts(argc, argv, &o);
+    /* one command line serves a whole shelf: a text-only file says so and
+     * benches its text, where a chat refuses the picture */
+    image_list il = o.images;
+    o.images.n = 0;
     pn_model m; pn_ctx *c;
     load(&m, &c, &o, NEED_ANY);
 
@@ -1171,6 +1222,7 @@ static int cmd_bench(int argc, char **argv) {
         double pp = pn_time_ms() - t0;
         printf("encode     : %d tok in %7.1f ms  = %8.1f tok/s\n", n_pp, pp, n_pp * 1000.0 / pp);
         printf("decode     : none, an encoder writes no tokens\n");
+        if (il.n) printf("image      : none, this file has no vision tower\n");
         free(v); free(toks);
         pn_ctx_free(c);
         pn_model_free(&m);
@@ -1277,6 +1329,10 @@ static int cmd_bench(int argc, char **argv) {
         pn_sampler_free(ls);
         free(lt);
     }
+    if (il.n && !pn_model_has_vision(&m))
+        printf("image      : none, this file has no vision tower\n");
+    else if (il.n)
+        bench_image(&m, c, il.src[0]);
     free(toks);
     pn_ctx_free(c);
     pn_model_free(&m);

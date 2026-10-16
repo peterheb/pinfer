@@ -151,6 +151,12 @@ once per token and is bound by the memory system, whose ceiling is
     ./tests/membw models/minicpm5-1b.pnf 4   # the ceiling, swept 1..4 readers
     ./pinfer bench models/minicpm5-1b.pnf    # three times, take the median
 
+`--image F` adds what a picture costs before the answer's first token: the
+encode, twice, because the first reads the tower in off the disk (the warm-up
+leaves it out), and the prefill of a one-line question around its tokens. A
+file without a vision tower says so and benches its text, so one command line
+serves a whole shelf of models.
+
 **On an 8 GB Pi 5, check the bootloader date before believing a slow number.**
 Raspberry Pi's 2024 SDRAM tuning lets 8 GB parts use the 4 GB refresh timing
 rather than the slower JEDEC one, and it ships in the bootloader rather than
