@@ -1,7 +1,7 @@
 /* vendor/udecode: udecode, a PNG and JPEG decoder, vendored into pinfer
  * unchanged below this comment.
  *
- *   Source:   ~/udecode @ 57116fe (2026-10-16). TODO: name the public
+ *   Source:   ~/udecode @ 5105b78 (2026-10-16). TODO: name the public
  *             repository here once it is published.
  *   Licence:  Apache-2.0 OR MIT, at the user's choice; the JPEG IDCT,
  *             upsampling and colour conversion are adapted from the IJG's
@@ -31,7 +31,11 @@
  *             not checked, and inflate stops at the last row) its make
  *             test with 42 Pillow-parity JPEGs and 21 quirk files, make
  *             portable, the differential suite unchanged, and about 14.8
- *             million fuzz runs. Output bit for bit Pillow
+ *             million fuzz runs; at 5105b78 (inflate through a 64-bit bit
+ *             buffer and 9-bit lookup tables, PNG's row filter and RGBA
+ *             expansion out of line, one loop a colour type) make test,
+ *             make portable, the differential suite unchanged, and a
+ *             5-minute 4-job fuzz round. Output bit for bit Pillow
  *             12.3 / libjpeg-turbo 3.1.4.1 for JPEG and libpng for PNG. Here,
  *             tests/imagecheck.py holds what pinfer makes of its output to
  *             Pillow and to transformers' processor.
@@ -160,33 +164,38 @@ udecode_format_t udecode_detect(const uint8_t *data, size_t size) {
 
 #define DEFLATE_MAX_BITS 15
 #define DEFLATE_MAX_SYMS 288
+#define DEFLATE_TBITS    9      /* codes up to this long decode by one table lookup */
 
+/* A canonical Huffman code, decoded two ways: a lookup table indexed by the
+ * next `tbits` stream bits gives (length << 9 | symbol) for every code of
+ * up to tbits bits in one step, and the count/symbol form (RFC 1951 3.2.2's
+ * construction, as in zlib's puff) is walked a bit at a time for the longer
+ * codes and the empty entries. tbits is the shorter of DEFLATE_TBITS and
+ * the longest code, so a block with a two-symbol alphabet costs a four-entry
+ * table, not 512: the table is built per dynamic block. */
 typedef struct {
     uint16_t count[DEFLATE_MAX_BITS + 1];
     uint16_t symbol[DEFLATE_MAX_SYMS];
+    uint16_t table[1u << DEFLATE_TBITS];
+    uint32_t tmask;              /* (1 << tbits) - 1 */
 } deflate_huff_t;
 
-typedef struct {
-    const uint8_t *src;
-    size_t         size;
-    size_t         pos;
-    uint32_t       bitbuf;
-    int            bitcnt;
-} deflate_stream_t;
-
-static int deflate_build_huff(deflate_huff_t *h, const uint8_t *lengths, int num_syms) {
+static UDECODE_NOINLINE int deflate_build_huff(deflate_huff_t *h, const uint8_t *lengths, int num_syms) {
     uint16_t offs[DEFLATE_MAX_BITS + 1];
-    int i, len;
+    int i, len, tbits = 0, idx = 0;
     int32_t left = 1;
+    uint32_t rev = 0;        /* the current code, first bit lowest */
 
     memset(h->count, 0, sizeof(h->count));
     for (i = 0; i < num_syms; i++) {
         if (lengths[i] > DEFLATE_MAX_BITS) return -1;
         h->count[lengths[i]]++;
     }
+    h->count[0] = 0;
     for (len = 1; len <= DEFLATE_MAX_BITS; len++) {
         left = (left << 1) - (int32_t)h->count[len];
         if (left < 0) return -1;
+        tbits = h->count[len] ? len : tbits;    /* the longest code */
     }
     offs[1] = 0;
     for (len = 1; len < DEFLATE_MAX_BITS; len++) {
@@ -197,29 +206,48 @@ static int deflate_build_huff(deflate_huff_t *h, const uint8_t *lengths, int num
             h->symbol[offs[lengths[i]]++] = (uint16_t)i;
         }
     }
-    return 0;
-}
 
-static int deflate_read_bits(deflate_stream_t *s, int n, uint32_t *out) {
-    while (s->bitcnt < n) {
-        if (s->pos >= s->size) return -1;
-        s->bitbuf |= (uint32_t)s->src[s->pos++] << s->bitcnt;
-        s->bitcnt += 8;
+    /* The table, from the symbols in code order (by length, then value),
+     * which is the order the canonical codes count up in. The stream
+     * presents a code's first bit lowest, so the table is indexed by the
+     * code reversed and by every longer index that starts with it; the
+     * reversed code is stepped the way zlib's inflate_table steps it. A
+     * block using few symbols costs as few steps, whatever its alphabet. */
+    if (tbits > DEFLATE_TBITS) tbits = DEFLATE_TBITS;
+    h->tmask = (1u << tbits) - 1u;
+    if (tbits <= 4) {
+        /* a few entries, cleared in place: a library call for 4 bytes is a
+         * noticeable share of a near-empty block, and streams of those exist */
+        for (i = 0; i < 16; i++) h->table[i] = 0;
+    } else {
+        memset(h->table, 0, sizeof(uint16_t) << tbits);
     }
-    *out = (n == 0) ? 0u : (s->bitbuf & ((1u << n) - 1u));
-    s->bitbuf >>= n;
-    s->bitcnt -= n;
+    for (len = 1; len <= tbits; len++) {
+        int n = h->count[len];
+        while (n-- > 0) {
+            uint32_t k, incr, e = (uint32_t)len << 9 | h->symbol[idx++];
+            for (k = rev; k <= h->tmask; k += 1u << len) h->table[k] = (uint16_t)e;
+            incr = 1u << (len - 1);
+            while (rev & incr) incr >>= 1;
+            rev = incr ? (rev & (incr - 1u)) + incr : 0u;
+        }
+        /* on to the next length, the canonical code doubles: a zero bit
+         * appended, which reversed is the zero already above rev's bits */
+    }
     return 0;
 }
 
-static int deflate_decode_sym(deflate_stream_t *s, const deflate_huff_t *h) {
+/* The bit-at-a-time decode of a code the table does not resolve, from the
+ * decoder's bit buffer: -1 for no such code, or for too few bits. */
+static int deflate_walk(const deflate_huff_t *h, uint64_t *bitbuf, int *bitcnt) {
     int32_t code = 0, first = 0, index = 0;
     int len;
     for (len = 1; len <= DEFLATE_MAX_BITS; len++) {
-        uint32_t bit = 0;
         int32_t c;
-        if (deflate_read_bits(s, 1, &bit) != 0) return -1;
-        code |= (int32_t)bit;
+        if (*bitcnt < 1) return -1;
+        code |= (int32_t)(*bitbuf & 1u);
+        *bitbuf >>= 1;
+        (*bitcnt)--;
         c = (int32_t)h->count[len];
         if (code - c < first) return (int)h->symbol[index + (code - first)];
         index += c;
@@ -227,6 +255,153 @@ static int deflate_decode_sym(deflate_stream_t *s, const deflate_huff_t *h) {
         code <<= 1;
     }
     return -1;
+}
+
+/* The next eight input bytes as a little-endian word: one unaligned load
+ * where the host is little-endian, assembled by bytes otherwise. */
+static uint64_t read_u64le_bytes(const uint8_t *p) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint64_t w;
+    memcpy(&w, p, 8);
+    return w;
+#else
+    return ((uint64_t)p[0]) | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24) |
+           ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) | ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+#endif
+}
+
+/* The bit reader's state as it is handed to the block-header parser; the
+ * decode loop itself keeps these in locals. */
+typedef struct {
+    const uint8_t *src;
+    size_t         size;
+    size_t         pos;
+    uint64_t       bitbuf;      /* the next bits of the stream, first bit lowest */
+    int            bitcnt;
+} deflate_stream_t;
+
+/* Top up the bit buffer to at least 57 bits while input remains: eight
+ * bytes at a time (an unaligned little-endian load the compiler folds)
+ * until the last seven, then one by one. The bits past bitcnt are zero. */
+#define DEFLATE_REFILL()                                                      \
+    do {                                                                      \
+        if (bitcnt <= 56) {                                                   \
+            if (pos + 8 <= src_size) {                                        \
+                uint64_t w;                                                   \
+                int nb = (63 - bitcnt) >> 3;                                  \
+                w = read_u64le_bytes(src + pos);                              \
+                bitbuf |= w << bitcnt;                                        \
+                pos += (size_t)nb;                                            \
+                bitcnt += nb * 8;                                             \
+            } else {                                                          \
+                while (bitcnt <= 56 && pos < src_size) {                      \
+                    bitbuf |= (uint64_t)src[pos++] << bitcnt;                 \
+                    bitcnt += 8;                                              \
+                }                                                             \
+            }                                                                 \
+        }                                                                     \
+    } while (0)
+
+/* n bits (n <= 32) from the buffer into v, or fail when it holds fewer */
+#define DEFLATE_BITS(v, n)                                                    \
+    do {                                                                      \
+        if (bitcnt < (int)(n)) return UDECODE_ERR_CORRUPT;                    \
+        (v) = (uint32_t)bitbuf & ((1u << (n)) - 1u);                          \
+        bitbuf >>= (n);                                                       \
+        bitcnt -= (int)(n);                                                   \
+    } while (0)
+
+/* a symbol of code h into sym, by table or walk; the walk fails on a code
+ * the alphabet lacks and on running out of bits alike */
+#define DEFLATE_SYMBOL(sym, h)                                                \
+    do {                                                                      \
+        uint32_t e_ = (h)->table[(uint32_t)bitbuf & (h)->tmask];              \
+        int l_ = (int)(e_ >> 9);                                              \
+        if (l_ != 0) {                                                        \
+            if (bitcnt < l_) return UDECODE_ERR_CORRUPT;                      \
+            bitbuf >>= l_;                                                    \
+            bitcnt -= l_;                                                     \
+            (sym) = (int)(e_ & 511u);                                         \
+        } else {                                                              \
+            (sym) = deflate_walk((h), &bitbuf, &bitcnt);                      \
+            if ((sym) < 0) return UDECODE_ERR_CORRUPT;                        \
+        }                                                                     \
+    } while (0)
+
+/* A dynamic block's header (RFC 1951 3.2.7): the code-length code, then
+ * the literal/length and distance code lengths it encodes, into lit and
+ * dist. Out of line so that the decode loop's function stays the size of
+ * its loop; the stream state crosses once per block. */
+static UDECODE_NOINLINE udecode_status_t deflate_dynamic_header(deflate_stream_t *st,
+                                                                deflate_huff_t *lit,
+                                                                deflate_huff_t *dist) {
+    static const uint8_t cl_order[19] = {
+        16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15
+    };
+    const uint8_t *src = st->src;
+    size_t src_size = st->size, pos = st->pos;
+    uint64_t bitbuf = st->bitbuf;
+    int bitcnt = st->bitcnt;
+    uint32_t hlit, hdist, hclen;
+    uint8_t lengths[288 + 32];
+    uint8_t cl_lengths[19];
+    deflate_huff_t cl_huff;
+    int total, i;
+
+    DEFLATE_REFILL();
+    DEFLATE_BITS(hlit, 5);
+    DEFLATE_BITS(hdist, 5);
+    DEFLATE_BITS(hclen, 4);
+    hlit  += 257;
+    hdist += 1;
+    hclen += 4;
+    if (hlit > 286 || hdist > 30) return UDECODE_ERR_CORRUPT;
+
+    memset(cl_lengths, 0, sizeof(cl_lengths));
+    for (i = 0; i < (int)hclen; i++) {
+        uint32_t v = 0;
+        DEFLATE_REFILL();
+        DEFLATE_BITS(v, 3);
+        cl_lengths[cl_order[i]] = (uint8_t)v;
+    }
+    if (deflate_build_huff(&cl_huff, cl_lengths, 19) != 0) return UDECODE_ERR_CORRUPT;
+
+    total = (int)(hlit + hdist);
+    i = 0;
+    while (i < total) {
+        int sym;
+        DEFLATE_REFILL();
+        DEFLATE_SYMBOL(sym, &cl_huff);
+        if (sym < 16) {
+            lengths[i++] = (uint8_t)sym;
+        } else {
+            uint32_t rep = 0;
+            uint8_t val = 0;
+            if (sym == 16) {
+                if (i == 0) return UDECODE_ERR_CORRUPT;
+                DEFLATE_BITS(rep, 2);
+                rep += 3;
+                val = lengths[i - 1];
+            } else if (sym == 17) {
+                DEFLATE_BITS(rep, 3);
+                rep += 3;
+            } else {
+                DEFLATE_BITS(rep, 7);
+                rep += 11;
+            }
+            if (i + (int)rep > total) return UDECODE_ERR_CORRUPT;
+            while (rep--) lengths[i++] = val;
+        }
+    }
+    if (lengths[256] == 0) return UDECODE_ERR_CORRUPT;
+    if (deflate_build_huff(lit, lengths, (int)hlit) != 0 ||
+        deflate_build_huff(dist, lengths + hlit, (int)hdist) != 0) {
+        return UDECODE_ERR_CORRUPT;
+    }
+    st->pos = pos;
+    st->bitbuf = bitbuf;
+    st->bitcnt = bitcnt;
+    return UDECODE_OK;
 }
 
 static UDECODE_NOINLINE udecode_status_t zlib_decompress(const uint8_t *src, size_t src_size,
@@ -247,17 +422,15 @@ static UDECODE_NOINLINE udecode_status_t zlib_decompress(const uint8_t *src, siz
         0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,
         7,7,8,8,9,9,10,10,11,11,12,12,13,13
     };
-    static const uint8_t cl_order[19] = {
-        16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15
-    };
 
-    deflate_stream_t s;
-    size_t out_pos = 0;
+    size_t pos = 2, out_pos = 0;
+    uint64_t bitbuf = 0;         /* the next bits of the stream, first bit lowest */
+    int bitcnt = 0;
     uint32_t bfinal = 0;
-    deflate_huff_t fixed_lit, fixed_dist;   /* RFC 1951 3.2.6 fixed tables, built once */
-    deflate_huff_t lit_huff, dist_huff;     /* the tables the decode loop reads, by value */
-    int fixed_built = 0;                     /* whether fixed_lit/fixed_dist are built */
-    int cur_is_fixed = 0;                    /* whether lit_huff/dist_huff hold the fixed set */
+    deflate_huff_t fixed_lit, fixed_dist;   /* RFC 1951 3.2.6 fixed codes, built once */
+    deflate_huff_t dyn_lit, dyn_dist;       /* the current dynamic block's */
+    const deflate_huff_t *lit, *dist;       /* the codes the decode loop reads */
+    int fixed_built = 0;
 
     /* Of the zlib header only the method matters: a window size past 32K
      * (CINFO > 7) means nothing to an inflater holding the whole output, and
@@ -268,30 +441,27 @@ static UDECODE_NOINLINE udecode_status_t zlib_decompress(const uint8_t *src, siz
     if ((src[0] & 0x0Fu) != 8u) return UDECODE_ERR_CORRUPT;
     if ((src[1] & 0x20u) != 0u) return UDECODE_ERR_UNSUPPORTED; /* FDICT */
 
-    s.src    = src;
-    s.size   = src_size;
-    s.pos    = 2;
-    s.bitbuf = 0;
-    s.bitcnt = 0;
-
     do {
         uint32_t btype = 0;
-        if (deflate_read_bits(&s, 1, &bfinal) != 0 ||
-            deflate_read_bits(&s, 2, &btype) != 0) {
-            return UDECODE_ERR_CORRUPT;
-        }
+        DEFLATE_REFILL();
+        DEFLATE_BITS(bfinal, 1);
+        DEFLATE_BITS(btype, 2);
         if (btype == 0) {
             uint16_t len;
-            s.pos -= (size_t)(s.bitcnt >> 3);
-            s.bitbuf = 0;
-            s.bitcnt = 0;
-            if (s.pos + 4 > s.size) return UDECODE_ERR_CORRUPT;
-            len = read_u16le(s.src + s.pos);   /* NLEN, its complement, is advisory */
-            s.pos += 4;
-            if (s.pos + len > s.size) return UDECODE_ERR_CORRUPT;
+            /* back to the byte boundary: the buffer holds whole bytes past
+             * the partial one, which go back to the input */
+            bitbuf >>= bitcnt & 7;
+            bitcnt -= bitcnt & 7;
+            pos -= (size_t)(bitcnt >> 3);
+            bitbuf = 0;
+            bitcnt = 0;
+            if (pos + 4 > src_size) return UDECODE_ERR_CORRUPT;
+            len = read_u16le(src + pos);   /* NLEN, its complement, is advisory */
+            pos += 4;
+            if (pos + len > src_size) return UDECODE_ERR_CORRUPT;
             if (len > out_size - out_pos) len = (uint16_t)(out_size - out_pos);
-            memcpy(out + out_pos, s.src + s.pos, len);
-            s.pos += len;
+            memcpy(out + out_pos, src + pos, len);
+            pos += len;
             out_pos += len;
             if (out_pos == out_size) break;
         } else if (btype == 1 || btype == 2) {
@@ -299,12 +469,9 @@ static UDECODE_NOINLINE udecode_status_t zlib_decompress(const uint8_t *src, siz
             int i;
 
             if (btype == 1) {
-                /* The fixed tables are the same constants for every fixed block,
-                 * so build them at most once per stream -- a flood of tiny fixed
-                 * blocks must not cost O(blocks) table builds -- and load them
-                 * into the decode tables only when those do not already hold
-                 * them. The loop below reads lit_huff/dist_huff by value, so the
-                 * compiler need not reload them across the output byte stores. */
+                /* The fixed codes are the same constants for every fixed block,
+                 * so build them at most once per stream: a flood of tiny fixed
+                 * blocks must not cost O(blocks) table builds. */
                 if (!fixed_built) {
                     for (i = 0;   i < 144; i++) lengths[i] = 8;
                     for (i = 144; i < 256; i++) lengths[i] = 9;
@@ -317,98 +484,58 @@ static UDECODE_NOINLINE udecode_status_t zlib_decompress(const uint8_t *src, siz
                     }
                     fixed_built = 1;
                 }
-                if (!cur_is_fixed) {
-                    lit_huff  = fixed_lit;
-                    dist_huff = fixed_dist;
-                    cur_is_fixed = 1;
-                }
+                lit  = &fixed_lit;
+                dist = &fixed_dist;
             } else {
-                uint32_t hlit, hdist, hclen;
-                uint8_t cl_lengths[19];
-                deflate_huff_t cl_huff;
-                int total;
-
-                if (deflate_read_bits(&s, 5, &hlit) != 0 ||
-                    deflate_read_bits(&s, 5, &hdist) != 0 ||
-                    deflate_read_bits(&s, 4, &hclen) != 0) {
-                    return UDECODE_ERR_CORRUPT;
-                }
-                hlit  += 257;
-                hdist += 1;
-                hclen += 4;
-                if (hlit > 286 || hdist > 30) return UDECODE_ERR_CORRUPT;
-
-                memset(cl_lengths, 0, sizeof(cl_lengths));
-                for (i = 0; i < (int)hclen; i++) {
-                    uint32_t v = 0;
-                    if (deflate_read_bits(&s, 3, &v) != 0) return UDECODE_ERR_CORRUPT;
-                    cl_lengths[cl_order[i]] = (uint8_t)v;
-                }
-                if (deflate_build_huff(&cl_huff, cl_lengths, 19) != 0) {
-                    return UDECODE_ERR_CORRUPT;
-                }
-
-                total = (int)(hlit + hdist);
-                i = 0;
-                while (i < total) {
-                    int sym = deflate_decode_sym(&s, &cl_huff);
-                    if (sym < 0) return UDECODE_ERR_CORRUPT;
-                    if (sym < 16) {
-                        lengths[i++] = (uint8_t)sym;
-                    } else {
-                        uint32_t rep = 0;
-                        uint8_t val = 0;
-                        if (sym == 16) {
-                            if (i == 0 || deflate_read_bits(&s, 2, &rep) != 0) return UDECODE_ERR_CORRUPT;
-                            rep += 3;
-                            val = lengths[i - 1];
-                        } else if (sym == 17) {
-                            if (deflate_read_bits(&s, 3, &rep) != 0) return UDECODE_ERR_CORRUPT;
-                            rep += 3;
-                        } else if (sym == 18) {
-                            if (deflate_read_bits(&s, 7, &rep) != 0) return UDECODE_ERR_CORRUPT;
-                            rep += 11;
-                        } else {
-                            return UDECODE_ERR_CORRUPT;
-                        }
-                        if (i + (int)rep > total) return UDECODE_ERR_CORRUPT;
-                        while (rep--) lengths[i++] = val;
-                    }
-                }
-                if (lengths[256] == 0) return UDECODE_ERR_CORRUPT;
-                if (deflate_build_huff(&lit_huff, lengths, (int)hlit) != 0 ||
-                    deflate_build_huff(&dist_huff, lengths + hlit, (int)hdist) != 0) {
-                    return UDECODE_ERR_CORRUPT;
-                }
-                cur_is_fixed = 0;
+                deflate_stream_t st;
+                udecode_status_t hs;
+                st.src = src; st.size = src_size; st.pos = pos;
+                st.bitbuf = bitbuf; st.bitcnt = bitcnt;
+                hs = deflate_dynamic_header(&st, &dyn_lit, &dyn_dist);
+                if (hs != UDECODE_OK) return hs;
+                pos = st.pos; bitbuf = st.bitbuf; bitcnt = st.bitcnt;
+                lit  = &dyn_lit;
+                dist = &dyn_dist;
             }
 
+            /* One refill a symbol covers the longest literal/length code, its
+             * extra bits, the distance code and its extra bits (15 + 5 + 15
+             * + 13 bits) while input remains; past the end, every take is
+             * checked against what is left. */
             for (;;) {
-                int sym = deflate_decode_sym(&s, &lit_huff);
-                if (sym < 0) return UDECODE_ERR_CORRUPT;
+                int sym;
+                DEFLATE_REFILL();
+                DEFLATE_SYMBOL(sym, lit);
                 if (sym < 256) {
                     out[out_pos++] = (uint8_t)sym;
                     if (out_pos == out_size) break;
                 } else if (sym == 256) {
                     break;
                 } else {
-                    uint32_t eb = 0, len, dist;
+                    uint32_t eb = 0, len, d;
                     int dsym;
+                    uint8_t *dst;
                     sym -= 257;
                     if (sym >= 29) return UDECODE_ERR_CORRUPT;
-                    if (deflate_read_bits(&s, lextra[sym], &eb) != 0) return UDECODE_ERR_CORRUPT;
+                    DEFLATE_BITS(eb, lextra[sym]);
                     len = (uint32_t)lbase[sym] + eb;
 
-                    dsym = deflate_decode_sym(&s, &dist_huff);
-                    if (dsym < 0 || dsym >= 30) return UDECODE_ERR_CORRUPT;
-                    if (deflate_read_bits(&s, dextra[dsym], &eb) != 0) return UDECODE_ERR_CORRUPT;
-                    dist = (uint32_t)dbase[dsym] + eb;
+                    DEFLATE_SYMBOL(dsym, dist);
+                    if (dsym >= 30) return UDECODE_ERR_CORRUPT;
+                    DEFLATE_BITS(eb, dextra[dsym]);
+                    d = (uint32_t)dbase[dsym] + eb;
 
-                    if (dist > out_pos) return UDECODE_ERR_CORRUPT;
+                    if (d > out_pos) return UDECODE_ERR_CORRUPT;
                     if (len > out_size - out_pos) len = (uint32_t)(out_size - out_pos);
-                    while (len--) {
-                        out[out_pos] = out[out_pos - dist];
-                        out_pos++;
+                    dst = out + out_pos;
+                    out_pos += len;
+                    if (d >= len) {
+                        memcpy(dst, dst - d, len);        /* no overlap */
+                    } else if (d == 1) {
+                        memset(dst, dst[-1], len);
+                    } else {
+                        const uint8_t *from = dst - d;
+                        while (len--) *dst++ = *from++;   /* the run repeats */
                     }
                     if (out_pos == out_size) break;
                 }
@@ -425,13 +552,138 @@ static UDECODE_NOINLINE udecode_status_t zlib_decompress(const uint8_t *src, siz
     return UDECODE_OK;
 }
 
-static uint8_t png_paeth(int a, int b, int c) {
-    int p  = a + b - c;
-    int pa = p > a ? p - a : a - p;
-    int pb = p > b ? p - b : b - p;
-    int pc = p > c ? p - c : c - p;
-    if (pa <= pb && pa <= pc) return (uint8_t)a;
-    return (uint8_t)(pb <= pc ? b : c);
+/* Undo one scanline's filter in place (PNG 9.2): `cur` is the row's
+ * `n` bytes, `prev` the previous row of the pass, NULL for its first,
+ * `bpp` the filter stride. The first bpp bytes, which have no left
+ * neighbour, are peeled off each loop so the loops carry no conditionals;
+ * a missing previous row is the all-zero one of the spec, which turns Up
+ * into nothing and Paeth into Sub. Kept out of line: this and
+ * png_expand_row are the per-byte and per-pixel work, and png_decode
+ * itself only walks the chunks and passes. */
+static UDECODE_NOINLINE int png_unfilter_row(uint8_t ftype, uint8_t *cur, const uint8_t *prev,
+                                             size_t n, size_t bpp) {
+    size_t i;
+    if (n < bpp) bpp = n;
+    switch (ftype) {
+        case 0:
+            break;
+        case 1:
+            for (i = bpp; i < n; i++) cur[i] = (uint8_t)(cur[i] + cur[i - bpp]);
+            break;
+        case 2:
+            if (prev) for (i = 0; i < n; i++) cur[i] = (uint8_t)(cur[i] + prev[i]);
+            break;
+        case 3:
+            if (prev) {
+                for (i = 0; i < bpp; i++) cur[i] = (uint8_t)(cur[i] + (prev[i] >> 1));
+                for (i = bpp; i < n; i++) cur[i] = (uint8_t)(cur[i] + ((cur[i - bpp] + prev[i]) >> 1));
+            } else {
+                for (i = bpp; i < n; i++) cur[i] = (uint8_t)(cur[i] + (cur[i - bpp] >> 1));
+            }
+            break;
+        case 4:
+            if (prev) {
+                for (i = 0; i < bpp; i++) cur[i] = (uint8_t)(cur[i] + prev[i]);
+                for (i = bpp; i < n; i++) {
+                    int av = cur[i - bpp], bv = prev[i], cv = prev[i - bpp];
+                    int pa = bv - cv, pb = av - cv, pc = pa + pb;
+                    if (pa < 0) pa = -pa;
+                    if (pb < 0) pb = -pb;
+                    if (pc < 0) pc = -pc;
+                    cur[i] = (uint8_t)(cur[i] + ((pa <= pb && pa <= pc) ? av : (pb <= pc ? bv : cv)));
+                }
+            } else {
+                for (i = bpp; i < n; i++) cur[i] = (uint8_t)(cur[i] + cur[i - bpp]);
+            }
+            break;
+        default:
+            return -1;
+    }
+    return 0;
+}
+
+/* What png_expand_row needs of the image: the palette and transparency,
+ * and the scaled sample table for depths below 8. */
+typedef struct {
+    uint8_t  color_type;
+    uint8_t  bit_depth;
+    uint8_t  has_trns;
+    uint8_t  scale[16];         /* sample -> 8-bit, for bit depths 1, 2, 4 */
+    uint16_t trns_c[3];         /* the transparent colour, bit_depth bits */
+    const uint8_t *pal;         /* 256 * 3, zero past the palette */
+    const uint8_t *trns_pal;    /* 256, 255 past the tRNS */
+} png_row_fmt_t;
+
+/* One unfiltered scanline of `pw` pixels to RGBA at dst, dst_step bytes
+ * apart (4 for a plain row, 4 * the column step of an Adam7 pass). A
+ * 16-bit sample is its high byte, a sub-byte one scaled to 0..255, and a
+ * pixel equal to a tRNS colour has alpha 0, as libpng's transforms give.
+ * The 8- and 16-bit types each get a loop of their own: the generic
+ * sample extraction below is for the sub-byte depths. */
+static UDECODE_NOINLINE void png_expand_row(uint8_t *dst, size_t dst_step, const uint8_t *row,
+                                            uint32_t pw, const png_row_fmt_t *f) {
+    uint32_t x;
+    uint8_t ct = f->color_type, bd = f->bit_depth;
+    /* a 16-bit row's samples are two bytes apart and the high byte is used;
+     * one loop per colour type serves both depths through that stride */
+    size_t ss = (bd == 16) ? 2u : 1u;
+
+    if (ct == 2 && bd >= 8) {
+        uint16_t t0 = f->trns_c[0], t1 = f->trns_c[1], t2 = f->trns_c[2];
+        for (x = 0; x < pw; x++, dst += dst_step, row += 3 * ss) {
+            uint8_t a = 255;
+            if (f->has_trns) {
+                uint16_t r = (bd == 8) ? row[0] : read_u16be(row);
+                uint16_t g = (bd == 8) ? row[1] : read_u16be(row + 2);
+                uint16_t b = (bd == 8) ? row[2] : read_u16be(row + 4);
+                if (r == t0 && g == t1 && b == t2) a = 0;
+            }
+            dst[0] = row[0]; dst[1] = row[ss]; dst[2] = row[2 * ss]; dst[3] = a;
+        }
+    } else if (ct == 6 && bd >= 8) {
+        if (bd == 8 && dst_step == 4) {
+            memcpy(dst, row, (size_t)pw * 4u);
+        } else {
+            for (x = 0; x < pw; x++, dst += dst_step, row += 4 * ss) {
+                dst[0] = row[0]; dst[1] = row[ss]; dst[2] = row[2 * ss]; dst[3] = row[3 * ss];
+            }
+        }
+    } else if (ct == 0 && bd >= 8) {
+        for (x = 0; x < pw; x++, dst += dst_step, row += ss) {
+            uint8_t a = 255;
+            if (f->has_trns) {
+                uint16_t v = (bd == 8) ? row[0] : read_u16be(row);
+                if (v == f->trns_c[0]) a = 0;
+            }
+            dst[0] = dst[1] = dst[2] = row[0];
+            dst[3] = a;
+        }
+    } else if (ct == 4) {
+        for (x = 0; x < pw; x++, dst += dst_step, row += 2 * ss) {
+            dst[0] = dst[1] = dst[2] = row[0];
+            dst[3] = row[ss];
+        }
+    } else if (ct == 3 && bd == 8) {
+        for (x = 0; x < pw; x++, dst += dst_step) {
+            uint32_t i = row[x];
+            dst[0] = f->pal[i * 3u]; dst[1] = f->pal[i * 3u + 1]; dst[2] = f->pal[i * 3u + 2];
+            dst[3] = f->trns_pal[i];
+        }
+    } else {
+        /* bit depths 1, 2 and 4: grey or indexed, one sample a pixel */
+        uint32_t mask = (1u << bd) - 1u;
+        for (x = 0; x < pw; x++, dst += dst_step) {
+            uint32_t bit = x * bd;
+            uint32_t v = (row[bit >> 3] >> (8u - bd - (bit & 7u))) & mask;
+            if (ct == 3) {
+                dst[0] = f->pal[v * 3u]; dst[1] = f->pal[v * 3u + 1]; dst[2] = f->pal[v * 3u + 2];
+                dst[3] = f->trns_pal[v];
+            } else {
+                dst[0] = dst[1] = dst[2] = f->scale[v];
+                dst[3] = (f->has_trns && v == f->trns_c[0]) ? 0u : 255u;
+            }
+        }
+    }
 }
 
 /* Adam7 interlacing: starting column/row and column/row step of each of the
@@ -638,8 +890,8 @@ static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t ma
         uint32_t nch = channels_tab[color_type];
         uint32_t bpp_bits = nch * (uint32_t)bit_depth;
         uint32_t filter_stride = (bpp_bits + 7u) / 8u;
-        uint16_t sample_mask = (uint16_t)((1u << bit_depth) - 1u);
         int num_passes = interlace ? 7 : 1;
+        png_row_fmt_t fmt;
         uint64_t total_raw = png_raw_bytes(width, height, bpp_bits, interlace);
         size_t raw_off = 0;
         int p;
@@ -657,6 +909,21 @@ static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t ma
         rgba = (uint8_t *)malloc((size_t)width * (size_t)height * 4u);
         if (!rgba) { status = UDECODE_ERR_NOMEM; goto fail; }
 
+        fmt.color_type = color_type;
+        fmt.bit_depth  = bit_depth;
+        fmt.has_trns   = (uint8_t)has_trns;
+        fmt.pal        = pal;
+        fmt.trns_pal   = trns_pal;
+        {
+            /* a tRNS value is compared at the image's depth, so its high bits
+             * are dropped; a sub-byte sample scales to 0..255 by table */
+            uint32_t mask = (bit_depth == 16) ? 0xFFFFu : (1u << bit_depth) - 1u, v;
+            fmt.trns_c[0] = (uint16_t)(trns_c[0] & mask);
+            fmt.trns_c[1] = (uint16_t)(trns_c[1] & mask);
+            fmt.trns_c[2] = (uint16_t)(trns_c[2] & mask);
+            for (v = 0; v < 16; v++) fmt.scale[v] = (uint8_t)(bit_depth < 8 ? (v * 255u) / mask : v);
+        }
+
         for (p = 0; p < num_passes; p++) {
             uint32_t x0 = interlace ? adam7_x0[p] : 0u;
             uint32_t dx = interlace ? adam7_dx[p] : 1u;
@@ -664,8 +931,8 @@ static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t ma
             uint32_t dy = interlace ? adam7_dy[p] : 1u;
             uint32_t pw = (width > x0)  ? (width - x0 + dx - 1u) / dx : 0u;
             uint32_t ph = (height > y0) ? (height - y0 + dy - 1u) / dy : 0u;
-            size_t row_bytes, i;
-            uint32_t y, x, c;
+            size_t row_bytes;
+            uint32_t y;
             const uint8_t *prev_row = NULL;
 
             if (pw == 0 || ph == 0) continue;
@@ -675,63 +942,12 @@ static udecode_status_t png_decode(const uint8_t *data, size_t size, uint32_t ma
                 uint8_t ftype = raw_buf[raw_off++];
                 uint8_t *cur_row = raw_buf + raw_off;
                 raw_off += row_bytes;
-
-                if (ftype > 4) { status = UDECODE_ERR_CORRUPT; goto fail; }
-                for (i = 0; i < row_bytes; i++) {
-                    int a = (i >= filter_stride) ? cur_row[i - filter_stride] : 0;
-                    int b = prev_row ? prev_row[i] : 0;
-                    int pc = (prev_row && i >= filter_stride) ? prev_row[i - filter_stride] : 0;
-                    switch (ftype) {
-                        case 0: break;
-                        case 1: cur_row[i] = (uint8_t)(cur_row[i] + a); break;
-                        case 2: cur_row[i] = (uint8_t)(cur_row[i] + b); break;
-                        case 3: cur_row[i] = (uint8_t)(cur_row[i] + ((a + b) >> 1)); break;
-                        case 4: cur_row[i] = (uint8_t)(cur_row[i] + png_paeth(a, b, pc)); break;
-                    }
+                if (png_unfilter_row(ftype, cur_row, prev_row, row_bytes, filter_stride) != 0) {
+                    status = UDECODE_ERR_CORRUPT; goto fail;
                 }
                 prev_row = cur_row;
-
-                for (x = 0; x < pw; x++) {
-                    uint8_t *dst = rgba + ((size_t)(y0 + y * dy) * width + (x0 + x * dx)) * 4u;
-                    uint16_t s[4] = {0, 0, 0, 255};
-                    uint8_t a = 255;
-
-                    for (c = 0; c < nch; c++) {
-                        uint32_t sidx = x * nch + c;
-                        if (bit_depth < 8) {
-                            int shift = (int)(8u - bit_depth) - (int)((sidx * bit_depth) & 7u);
-                            s[c] = (uint16_t)((cur_row[(sidx * bit_depth) >> 3] >> shift) & sample_mask);
-                        } else if (bit_depth == 8) {
-                            s[c] = cur_row[sidx];
-                        } else {
-                            s[c] = read_u16be(cur_row + sidx * 2u);
-                        }
-                    }
-
-                    if (color_type == 3) {
-                        /* s[0] < 2^bit_depth <= 256 entries; an index past the
-                         * palette reads its zeroed tail, black and opaque, as
-                         * libpng draws it */
-                        dst[0] = pal[s[0] * 3u + 0];
-                        dst[1] = pal[s[0] * 3u + 1];
-                        dst[2] = pal[s[0] * 3u + 2];
-                        dst[3] = trns_pal[s[0]];
-                    } else {
-                        if (has_trns) {
-                            if (color_type == 0 && s[0] == (trns_c[0] & sample_mask)) a = 0;
-                            if (color_type == 2 && s[0] == (trns_c[0] & sample_mask) &&
-                                s[1] == (trns_c[1] & sample_mask) && s[2] == (trns_c[2] & sample_mask)) a = 0;
-                        }
-                        for (c = 0; c < nch; c++) {
-                            if (bit_depth < 8) s[c] = (uint16_t)((s[c] * 255u) / sample_mask);
-                            else if (bit_depth == 16) s[c] >>= 8;
-                        }
-                        dst[0] = (uint8_t)s[0];
-                        dst[1] = (uint8_t)((color_type == 2 || color_type == 6) ? s[1] : s[0]);
-                        dst[2] = (uint8_t)((color_type == 2 || color_type == 6) ? s[2] : s[0]);
-                        dst[3] = (uint8_t)(color_type == 4 ? s[1] : (color_type == 6 ? s[3] : a));
-                    }
-                }
+                png_expand_row(rgba + ((size_t)(y0 + y * dy) * width + x0) * 4u, (size_t)dx * 4u,
+                               cur_row, pw, &fmt);
             }
         }
 

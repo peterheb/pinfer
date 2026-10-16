@@ -1107,6 +1107,28 @@ Pi 5 and at the same speed on the Pi 3, and the 16-bit PNG 4.8% faster on
 the Pi 5 and 8.7% slower on the Pi 3 (3.90 s there), the last since
 be05200's changes to the PNG decoder.
 
+udecode 5105b78 (2026-10-16) reads PNG through a table-driven inflate and
+out-of-line row filtering, and roughly halves every real PNG's time. Medians
+of 9 runs on pi5c and 7 on pi3, interleaved with 57116fe through
+`tests/imagecheck` under pinfer's flags, spread under 1%, output identical:
+
+| file | Pi 5 57116fe → 5105b78 | Pi 3 57116fe → 5105b78 |
+|---|---|---|
+| a 4K screenshot PNG | 0.19 → 0.07 s | 0.66 → 0.35 s |
+| the photo as an RGB PNG | 0.99 → 0.53 s | 3.09 → 1.54 s |
+| 12 Mi-pixel 16-bit Adam7 PNG | 0.92 → 0.55 s | 3.50 → 2.26 s |
+| 48 Mi-pixel 16-bit Adam7 PNG | 3.76 → 2.23 s, 614 MB | - |
+| 12 MiB of empty fixed-code blocks | 0.20 → 0.09 s | 1.19 → 0.48 s |
+| 12 MiB of empty dynamic-code blocks | 1.06 → 1.13 s (+7.0%) | 4.21 → 4.32 s (+2.5%) |
+| 48 MiB of them | 4.25 → 4.53 s (+6.5%) | - |
+| a phone's JPEG, the control | 0.37 → 0.37 s | 1.36 → 1.36 s |
+
+The one loss is the empty dynamic blocks, a file made only to cost the most
+per byte: udecode found the table build itself no slower and put the rest
+down to code placement. It moves the worst file at the cap from 4.2 s to
+4.3 s on a Pi 3 and from 4.25 s to 4.5 s on a Pi 5, against 1.5-2.9x on
+every real PNG; JPEG is untouched.
+
 The 16-bit Adam7 PNG, every row Paeth-filtered, and the progressive JPEG
 of sixteen passes are the slowest decodes udecode has per pixel; the empty
 dynamic blocks are the slowest per byte. A PNG may also hold no more data

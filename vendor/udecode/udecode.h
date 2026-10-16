@@ -1,7 +1,7 @@
 /* vendor/udecode: udecode, a PNG and JPEG decoder, vendored into pinfer
  * unchanged below this comment.
  *
- *   Source:   ~/udecode @ 57116fe (2026-10-16). TODO: name the public
+ *   Source:   ~/udecode @ 5105b78 (2026-10-16). TODO: name the public
  *             repository here once it is published.
  *   Licence:  Apache-2.0 OR MIT, at the user's choice; the JPEG IDCT,
  *             upsampling and colour conversion are adapted from the IJG's
@@ -31,7 +31,11 @@
  *             not checked, and inflate stops at the last row) its make
  *             test with 42 Pillow-parity JPEGs and 21 quirk files, make
  *             portable, the differential suite unchanged, and about 14.8
- *             million fuzz runs. Output bit for bit Pillow
+ *             million fuzz runs; at 5105b78 (inflate through a 64-bit bit
+ *             buffer and 9-bit lookup tables, PNG's row filter and RGBA
+ *             expansion out of line, one loop a colour type) make test,
+ *             make portable, the differential suite unchanged, and a
+ *             5-minute 4-job fuzz round. Output bit for bit Pillow
  *             12.3 / libjpeg-turbo 3.1.4.1 for JPEG and libpng for PNG. Here,
  *             tests/imagecheck.py holds what pinfer makes of its output to
  *             Pillow and to transformers' processor.

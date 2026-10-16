@@ -191,8 +191,9 @@ int pn_image_decode(const uint8_t *buf, size_t len, uint32_t max_pixels, uint8_t
 
 /* How big a picture this machine decodes, and how big a file it reads one
  * from. Neither is a flag: the board and udecode's measured costs decide
- * (tests/imagebench.py on pi5c, a Pi 5, and pi3, a Pi 3, 2026-10-15, udecode
- * 5050167; README's Images section has the table).
+ * (tests/imagebench.py's files on pi5c, a Pi 5, and pi3, a Pi 3: JPEG at
+ * udecode 5050167, 2026-10-15, PNG and Deflate at 5105b78, 2026-10-16;
+ * README's Images section has the tables).
  *
  * Pixels are the memory. udecode holds at most UDECODE_MAX_BYTES_PER_PIXEL
  * (16) bytes a pixel of the cap it is given, checked before it allocates,
@@ -210,20 +211,20 @@ int pn_image_decode(const uint8_t *buf, size_t len, uint32_t max_pixels, uint8_t
  * The floor, 12 Mi-pixel: a phone's photo (4032 x 3024) reads on any board
  * that runs a vision model at all, because refusing one makes the model
  * useless there. A 3.9 MB one decodes in 0.37 s in 103 MB on the Pi 5 and
- * 1.42 s on the Pi 3. The slowest files at the floor take 1.01 s on the
- * Pi 5 (a 16-bit RGBA Adam7 PNG, Paeth-filtered throughout; 4.24 s on the
- * Pi 3) and 6.1 s on the Pi 3 (a progressive JPEG of sixteen passes), in
- * 157-162 MB. Where that
+ * 1.42 s on the Pi 3. The slowest file at the floor is a progressive JPEG
+ * of sixteen passes, 0.93 s on the Pi 5 and 6.1 s on the Pi 3, in 157 MB;
+ * a 16-bit RGBA Adam7 PNG, Paeth-filtered throughout, takes 0.55 s and
+ * 2.26 s in 161 MB. Where that
  * is more than the board has to spare, the model's pages are read back in
  * afterwards; nothing is refused.
  *
  * The ceiling, 48 Mi-pixel (50.3 Mpixel, so a 50 Mpixel camera mode fits):
  * time. udecode's work grows with the cap whatever the file's size - 300 kB
  * of progressive JPEG make sixteen passes over 48 Mi-pixels - and the server
- * answers nothing else while it decodes. The slowest files there take 3.7 s
- * (300 kB of sixteen-pass JPEG) and 4.3 s (the 16-bit PNG, 39 MB) on the
- * Pi 5, in 338 and 615 MB: under twice the 2.4 s the picture's encode and
- * prefill take after it. */
+ * answers nothing else while it decodes. The slowest files there take
+ * 3.2-3.7 s (300 kB of sixteen-pass JPEG) and 2.2 s (the 16-bit PNG,
+ * 39 MB) on the Pi 5, in 338 and 614 MB: under twice the 2.4 s the
+ * picture's encode and prefill take after it. */
 #define PN_IMAGE_CAP_MIN (12u << 20)
 #define PN_IMAGE_CAP_MAX (48u << 20)
 
@@ -239,14 +240,15 @@ uint32_t pn_image_max_pixels(const pn_model *m) {
  * the PNG of a 12 Mpixel photograph 20 MB. What a file costs by its size
  * alone, past its pixels, is Deflate blocks that inflate to nothing; the
  * dearest are empty dynamic blocks, three tables built for every 92 bits,
- * at 0.089 us a byte on the Pi 5 and 0.33 on the Pi 3. So the worst file at
- * the cap takes 4.5 s on a Pi 5 at the ceiling and 4.2 s on a Pi 3 at the
- * floor - about what the worst pixels at the same cap take (4.3 s, 6.1 s),
- * and a fifth of what a prompt that fills serve's 4096-token context takes
- * to prefill (23 s, 231 s). Empty fixed-code blocks cost a quarter of that
- * now that udecode builds their tables once a stream (0.022 us a byte, where
- * they were 1.37 and held this cap at 12 MiB), IDAT past the end of the zlib
- * stream 0.006, and a JPEG's Huffman table defined over and over 0.001.
+ * at 0.090 us a byte on the Pi 5 and 0.34 on the Pi 3. So the worst file at
+ * the cap takes 4.5 s on a Pi 5 at the ceiling and 4.3 s on a Pi 3 at the
+ * floor - about what the worst pixels at the same cap take (3.2-3.7 s,
+ * 6.1 s), and a fifth of what a prompt that fills serve's 4096-token
+ * context takes to prefill (23 s, 231 s). Empty fixed-code blocks cost a
+ * twelfth of that (0.007 us a byte on the Pi 5, 0.038 on the Pi 3; they
+ * were 1.37 when udecode built their tables every block, which held this
+ * cap at 12 MiB), IDAT past the end of the zlib stream 0.006, and a JPEG's
+ * Huffman table defined over and over 0.001.
  * Memory: udecode's 16 bytes a pixel include a PNG's copy of its IDAT; the
  * request and its base64 decoded, 2.3 times the file, sit beside them in
  * the half of MemAvailable the pixel cap leaves. */
