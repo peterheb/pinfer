@@ -1349,7 +1349,8 @@ void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
  * from expf over [-87, 0]. The clamp is written max(-87, x) because VMAXPS
  * returns its SECOND operand when either is NaN, so this way round a NaN
  * comes through, as VMAXQ lets it on ARM. Only non-positive arguments: the
- * SiLU below reflects the negative half, and that is its one caller.
+ * SiLU below reflects the negative half, and the softmax subtracts the row's
+ * maximum first.
  */
 static inline __m256 pn_exp8(__m256 x) {
     x = _mm256_max_ps(_mm256_set1_ps(-87.0f), x);
@@ -1989,11 +1990,51 @@ void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
         accum_n_pos(o, os, G, w, ws, v, vs, n, hd);
 }
 
+/* One attention row's softmax on pn_exp8, the sum folded in float, as
+ * backend/neon-dp's is. The row arrives as scores minus nothing: the
+ * subtraction of the row maximum happens here, so every argument exp sees is
+ * <= 0, which is the one range pn_exp8 is built for. Four vectors a step so
+ * that four exponentials, each a chain of a dozen dependent operations, are
+ * in flight at once; the sum takes them in a fixed order, so a row is the
+ * same bits at any length's split. The last n % 8 go through a vector padded
+ * with the maximum, whose lanes are dropped before the sum. On an N95 the
+ * softmax of a Gemma 4 tower layer goes from 5.34 ns an element on UCRT's
+ * expf with a double sum to 1.38 (tests/encattn), and the nll is unchanged
+ * (t +0.53, -0.02, -1.03 on three files): CLIMB.md, 2026-10-17, A3. */
 void pn_k_softmax_row(float *x, uint32_t n, float mx) {
-    double sum = 0;
-    for (uint32_t i = 0; i < n; i++) { x[i] = expf(x[i] - mx); sum += x[i]; }
-    float inv = (float)(1.0 / sum);
-    for (uint32_t i = 0; i < n; i++) x[i] *= inv;
+    const __m256 vmx = _mm256_set1_ps(mx);
+    __m256 acc = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m256 a = pn_exp8(_mm256_sub_ps(_mm256_loadu_ps(x + i),      vmx));
+        __m256 b = pn_exp8(_mm256_sub_ps(_mm256_loadu_ps(x + i + 8),  vmx));
+        __m256 c = pn_exp8(_mm256_sub_ps(_mm256_loadu_ps(x + i + 16), vmx));
+        __m256 d = pn_exp8(_mm256_sub_ps(_mm256_loadu_ps(x + i + 24), vmx));
+        _mm256_storeu_ps(x + i, a);
+        _mm256_storeu_ps(x + i + 8, b);
+        _mm256_storeu_ps(x + i + 16, c);
+        _mm256_storeu_ps(x + i + 24, d);
+        acc = _mm256_add_ps(acc, _mm256_add_ps(_mm256_add_ps(a, b), _mm256_add_ps(c, d)));
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 a = pn_exp8(_mm256_sub_ps(_mm256_loadu_ps(x + i), vmx));
+        _mm256_storeu_ps(x + i, a);
+        acc = _mm256_add_ps(acc, a);
+    }
+    if (i < n) {
+        float t[8];
+        for (uint32_t j = 0; j < 8; j++) t[j] = i + j < n ? x[i + j] : mx;
+        __m256 keep = _mm256_cmp_ps(_mm256_set_ps(7, 6, 5, 4, 3, 2, 1, 0),
+                                    _mm256_set1_ps((float)(n - i)), _CMP_LT_OQ);
+        __m256 a = _mm256_and_ps(pn_exp8(_mm256_sub_ps(_mm256_loadu_ps(t), vmx)), keep);
+        _mm256_storeu_ps(t, a);
+        for (uint32_t j = 0; i + j < n; j++) x[i + j] = t[j];
+        acc = _mm256_add_ps(acc, a);
+    }
+    const __m256 inv = _mm256_set1_ps(1.0f / pn_hsum256(acc));
+    for (i = 0; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), inv));
+    for (; i < n; i++) x[i] *= _mm256_cvtss_f32(inv);
 }
 
 /* -------------------------------------------------- the head's sketch --- */

@@ -1379,3 +1379,116 @@ Not merged (2026-10-09): main keeps this backend's old decode kernels, and
 `tests/kcheck` reports this backend's differences from ref without failing
 on them (`exact_exempt`) until the climb below closes the gap. The exact
 kernels measured above are on branch `int8-exact`.
+
+---
+
+# 2026-10-17 — the image towers' attention on an N95
+
+The N95 (`ssh peter@192.168.86.141`, Windows 11, 4 Gracemont cores, High
+performance: 158% of the 1.7 GHz base on all four, 2.69 GHz), llvm-mingw
+clang 23, tree `180cfab`. Gemma 4 E2B's tower took 11.36 s to encode
+airliner.jpg (1024 x 768, 266 tokens, 2394 patches) where pi5-8gb takes
+6.78 s. A phase-timing build (`tests/visenc --runs 3`, not committed):
+
+| phase | N95 s | pi5-8gb s | N95 GMAC/s | Pi GMAC/s |
+|---|---|---|---|---|
+| q, k and v (68 GMAC) | 1.10 | 0.55 | 62 | 124 |
+| attention (141 GMAC) | 5.65 | 3.83 | 24.9 | 36.8 |
+| the rest: o, the gated MLP, norms (294 GMAC) | 4.63 | 2.37 | 63 | 124 |
+
+Thread 0 of the N95's attention: scores 1.94 s, softmax 1.52 s, accumulate
+2.09 s. Qwen3.5-2B's tower (936 patches, 16 heads of 64) was worse: 5.0 s of
+its 9.6 s encode in 43 GMAC of attention, 8.6 GMAC/s, the accumulate 3.53 s
+of it. Reading this file says why. The run-at-a-time pair was never written
+for x86: `pn_k_attn_scores_n` and `pn_k_attn_accum_n` call the per-position
+kernels once per position, so
+
+- the accumulate loads and stores the sixteen-row output block once per
+  position - against the store port, and on Qwen's towers, whose rows are
+  1024 floats apart, sixteen rows 4 KB apart that share one L1 set;
+- the scores convert K per row group and fold every score with its own
+  horizontal add;
+- the softmax is the platform's scalar `expf` with a double sum: 1.2 billion
+  of them for one Gemma picture, a quarter of the attention, on UCRT's expf.
+
+The instrument is `tests/encattn` (new: one tower layer's attention on random
+K and V under the engine's schedule, thread 0 split by phase, an output
+digest), which reads 347 ms a layer x 16 = 5.56 s for Gemma (the engine 5.65)
+and 187 ms x 24 = 4.5 s for Qwen3.5-2B (5.0).
+
+| # | hypothesis |
+|---|---|
+| A1 | **Accumulate as neon-dp's: a converted V run, output held in registers.** Convert 16 KB of V rows to fp32 once, then four rows x sixteen lanes of output stay in eight ymm for the whole run, the weights broadcast a position at a time. Each element's chain is the per-position body's, so bit-identical. Predict the accumulate 2x on Gemma's geometry and the Qwen collapse gone |
+| A2 | **Scores as a register tile from a converted K run.** R rows x four positions, one ymm accumulator each as the per-position body has, the four scores of a row folded together in pn_hsum256's order (bit-identical), the queries packed beside the run so no row is 4 KB from the next. Predict scores +30% |
+| A3 | **A vector softmax on pn_exp8,** four vectors a step, the sum in float, as neon-dp's: changes arithmetic (X1 measured it clean on nll and rejected it for not moving text prefill), so it needs its nll again. Predict softmax 4x on the N95 |
+
+Measured with `tests/encattn 2394 12 5 4` on the N95 (medians of 5; thread
+0's phases), digests compared:
+
+| build | layer ms | scores (GMAC/s a core) | softmax ns/elt | accumulate (GMAC/s a core) | digest |
+|---|---|---|---|---|---|
+| before | 347.4 | 128.6 (8.6) | 5.34 | 121.9 (9.0) | adeb353d88aab55b |
+| A1 + A2 (R = 2) | 269.9 | 102.4 (10.7) | 5.58 | 65.2 (16.9) | adeb353d88aab55b |
+| A2 at R = 1 / 3 / 4 | 246.5 / 251.7 / 259.3 | 87.4 / 88.6 / 99.3 | | | same |
+| A2, R = 2, K not converted after the first run (wrong; a price) | 253.9 | 95.6 | | | |
+| A2, R = 2, the fold replaced by three adds (wrong; a price) | 238.4 | 80.7 | | | |
+| A2 at P = 8 positions, R = 1 / 2 | 244.1 / 264.4 | 85.5 / 98.7 | | | same |
+| + A3, R = 1 / 3 | 180.8 / 177.9 | 88.2 / 90.6 | 1.38 | 63.8 (17.2) | 7e5be3268db632f5 |
+| A1 at six rows (12 accumulators) | 191.7 / 189.8 | | | 73.6 (14.9) | same |
+| pn_exp8 rounding by adding 1.5 * 2^23 instead of VROUNDPS + VCVTPS2DQ (bit-identical) | 181.6 / 176.5 | | 1.34 / 1.35 | | same |
+
+One core alone (`tests/encattn 2394 12 3 1`, A1 + A2 at R = 2): scores
+13.6, accumulate 22.8 GMAC/s, the accumulate 84% of a lone core's FMA peak
+at its 3.4 GHz turbo. The 9950X (WSL2, gcc 15.2, four threads) picks R = 3
+for the scores (61.0 GMAC/s a core against 51.4 at R = 1 and 54.8 at 2) and
+the N95 cannot tell 1 from 3 (12.4-12.9), so the tile is three rows. The
+fold is the scores' largest cost after the FMAs (a fifth of them on the
+N95), and it is the per-position body's order that sets it; a GEMM-shaped
+tile with positions in lanes would need that order changed for every path.
+The 1.5 * 2^23 rounding is 3% of the softmax here and nothing on the 9950X,
+so pn_exp8 keeps its two converts (on the A76 the same change is worth
+having: backend/neon-dp/CLIMB.md, e1).
+
+Kept: A1, A2 at R = 3, A3. Same digest from the N95's clang build and the
+desktop's gcc build. `tests/kcheck`: 0 failures, with the tiles' row and
+position remainders added (`check_attn_n` at G 9-15) and two longer
+softmax rows.
+
+A3's paired nll (the desktop, `ppl -c 4096` over the first 100 KB of
+wikitext-2 test, `180cfab` against this tree): smollm2-135m t +0.53,
+llama-3.2-1b t -0.02, qwen3.5-0.8b t -1.03. Indistinguishable.
+
+What it lifts beyond the towers, `bench --no-warm`, PN_BENCH_TG=8 on the
+N95 (A B B A x 3, medians, tok/s) and PN_BENCH_TG=16 `-t 16` on the 9950X:
+
+| file | N95 prefill A -> B | N95 decode | 9950X prefill | 9950X decode |
+|---|---|---|---|---|
+| smollm2-135m (G 3: block of eight, tiles + softmax) | 485.0 -> 540.7 (+11.5%) | 83.8 -> 84.6 | 5033 -> 5725 (+13.7%) | 325.8 -> 323.7 |
+| lfm2.5-350m (block of eight) | 316.3 -> 326.1 (+3.1%) | 69.2 -> 67.9 (ranges overlap) | | |
+| minicpm5-1b (G 8, head_dim 128: tiles in the prompt's items) | 124.9 -> 128.1 (+2.6%) | 28.6 -> 28.6 | 1473 -> 1609 (+9.3%) | 106.1 -> 103.0 (ranges overlap) |
+| granite-4.0-350m (G 4: softmax only) | 230.0 -> 237.8 (+3.4%) | 53.8 -> 55.7 (+3.5%) | 2905 -> 3081 (+6.1%) | 190.5 -> 194.5 |
+| qwen3.5-0.8b (softmax only) | 117.2 -> 117.6 | 26.0 -> 25.8 | | |
+| llama-3.2-1b (softmax only) | 86.6 -> 87.1 | 20.4 -> 20.2 | 1126 -> 1148 | 78.7 -> 77.6 |
+
+The engine, `pinfer bench --image airliner.jpg` on the N95 (`180cfab` A
+against this tree B, A B B A x 3, encode ms, each of three):
+
+| file | encode A | encode B | first token A -> B |
+|---|---|---|---|
+| gemma-4-e2b (2394 patches, 12 heads of 64) | 11327 / 11502 / 11377 | 8910 / 9060 / 8937 (-21%) | 18.7 -> 16.3 s |
+| qwen3.5-2b (936 patches, 16 heads of 64) | 9386 / 9474 / 9362 | 5703 / 5513 / 5491 (-41%) | 14.3 -> 10.4 s |
+| qwen3.5-0.8b (936 patches, 12 heads of 64) | 1997 / 1968 / 1999 | 1721 / 1741 / 1718 (-14%) | 4.1 -> 3.8 s |
+
+Gemma's tower is now 8.9 s against pi5-8gb's 6.6. What is left of the gap
+is not the attention (3.2 s here, 3.7 on the Pi) but the int8 matmuls: q,
+k, v and the rest of the block run at 62-63 GMAC/s on the N95 against the
+Pi's 124, 5.7 s of the encode. A build with -mavxvnni (not one this
+Makefile can ship as the pinned x86 artifact) took those parts 5.77 ->
+4.78 s and the encode 8.90 -> 7.95 s: the next lead is the int8 panel,
+not attention.
+
+`make check`'s smoke test on k2-horizon-0.9b ("What is the capital of
+Paris?", limit 300) goes 191 -> 690 tokens with A3: greedy decoding takes
+another path at a rounding difference, and the case is the one smoke.py
+already records as failing on avx2 (337 tokens, 2026-09-23). With A3 off
+(the scalar softmax) it passes at 191.
