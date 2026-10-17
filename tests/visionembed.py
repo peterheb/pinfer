@@ -252,10 +252,12 @@ def ladder(pinfer, set_dir, ref_pnf, arms):
     imgs = [it["file"] for it in items]
 
     def vectors(model):
-        args = []
-        for f in imgs:
-            args += ["--image", os.path.join(set_dir, "img", f)]
-        v = embed(pinfer, model, args)
+        v = []
+        for i in range(0, len(imgs), 16):          # the CLI's most images a call
+            args = []
+            for f in imgs[i:i + 16]:
+                args += ["--image", os.path.join(set_dir, "img", f)]
+            v += embed(pinfer, model, args)
         q = embed(pinfer, model, [QUERY + t for _, t in queries])
         return v, q
 

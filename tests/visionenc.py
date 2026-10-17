@@ -233,7 +233,13 @@ def against_transformers_gemma(hf_dir, images, cfg):
     from transformers.models.gemma4.modeling_gemma4 import (Gemma4MultimodalEmbedder,
                                                             Gemma4VisionModel)
     torch.set_num_threads(max(1, os.cpu_count() or 1))
-    full = AutoConfig.from_pretrained(hf_dir)
+    try:
+        full = AutoConfig.from_pretrained(hf_dir)
+    except ValueError as e:
+        # EmbeddingGemma 2 needs a newer transformers than Gemma 4 does
+        print("against transformers: skipped, this transformers cannot read %s (%s)"
+              % (os.path.basename(os.path.normpath(hf_dir)), str(e).splitlines()[0][:80]))
+        return 0, None
     vc = full.vision_config
     vc._attn_implementation = "eager"
     tower = Gemma4VisionModel(vc).float().eval()
