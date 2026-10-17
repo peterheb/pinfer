@@ -1718,10 +1718,19 @@ int main(int argc, char **argv) {
     check_attn_n(68, 5, 33);    /* head_dim past the 16-wide accumulate slice */
     check_attn_n(5, 5, 9);      /* and one with no vector iteration at all */
     check_attn_n(96, 7, 40);    /* a group with no case of its own */
+    /* the avx2 run tiles: rows in threes, positions in fours, so every row
+     * and position remainder, and either side of a 64-position K run */
+    check_attn_n(64, 11, 37);
+    check_attn_n(64, 13, 130);
+    check_attn_n(64, 15, 5);
+    check_attn_n(128, 9, 66);
+    check_attn_n(256, 12, 70);
     check_softmax_row(544, 8.0f);     /* the attention row Granite 4.2-3B runs */
     check_softmax_row(544, 60.0f);    /* a spread that pushes the tail to zero */
     check_softmax_row(7, 1.0f);       /* shorter than one vector step */
     check_softmax_row(13, 200.0f);    /* and one that underflows most of the row */
+    check_softmax_row(2394, 8.0f);    /* an image tower's row: Gemma 4 at 266 tokens */
+    check_softmax_row(37, 4.0f);      /* past a 32-wide step and an 8-wide one */
     check_store_f16();
     /* The head widths the fleet has: 576 is nine groups (SmolLM2-135M), 960
      * fifteen, and 128 the narrowest a sketch is built for. */

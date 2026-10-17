@@ -351,6 +351,13 @@ tests/gemvbench: tests/gemvbench.c $(KCHECK_OBJ)
 tests/attnbench: tests/attnbench.c $(KCHECK_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/attnbench.c $(KCHECK_OBJ) $(LDFLAGS)
 
+# One image tower layer's attention (core/forward.c's encoder block) on random
+# K and V: the instrument the encoder's attention kernels are climbed on, on
+# any backend, Windows included.
+$(B)tests/encattn$(EXE): tests/encattn.c $(KCHECK_OBJ)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/encattn.c $(KCHECK_OBJ) $(LDFLAGS)
+
 # What a q4_k decode dot costs against q4_1, on synthesised blocks: no file
 # format work needed to price the kernel.
 tests/q4kbench: tests/q4kbench.c $(KCHECK_OBJ)

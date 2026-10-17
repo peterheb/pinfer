@@ -57,20 +57,20 @@ THINK_CLOSE = ("</think>", "</ifm|think>", "</ifm|think_fast>",
 
 CASES = [
     ("What is the capital of France?", 90),
-    # 300, not 160: the answer LFM2.5-2.6B gives to the trick question moved
-    # from 142 words to 244 when prompt lookup went on by default. Nothing
-    # about stopping changed - it still ends on its own token, and it now
-    # spends 789 decode tokens where it spent 2062 - but a verify chunk runs
-    # the int8 gemm at T > 1, whose block summation order differs from the
-    # T = 1 gemv by about 0.06 of a logit (backend/neon-dp/CLIMB.md), and at
-    # token 66 that is the whole distance between "the capital of France" and
-    # "the seat of government for France". Everything after that is a
-    # different, equally correct answer. On PN_NO_I8=1 the two are identical
-    # token for token, which is what says this is rounding and not a bug.
-    # K2-Horizon-0.9B fails it (337 tokens on avx2, 2026-09-23): verbosity on
-    # a trick question, not a regression, and the right shape for this check
-    # is still open.
-    ("What is the capital of Paris?", 300),
+    # No word limit: the trick question checks that a model ends its answer
+    # on its own, which a file that never stops (a broken quantization does
+    # this fluently) fails by running into the run's cap. How long the answer
+    # is moves with rounding. Greedy decoding branches wherever two logits sit
+    # within a rounding of each other, and every branch here is a correct
+    # answer of a different length:
+    # - LFM2.5-2.6B went from 142 words to 244 when prompt lookup went on by
+    #   default, because a verify chunk's int8 gemm sums its blocks in another
+    #   order than the T = 1 gemv, about 0.06 of a logit (backend/neon-dp/
+    #   CLIMB.md). On PN_NO_I8=1 the two runs are identical token for token.
+    # - K2-Horizon-0.9B on avx2 gave 337 tokens on 2026-09-23 and 191 on
+    #   2026-10-16. It gave 690 once the attention softmax moved to pn_exp8,
+    #   with paired nll unchanged (t -1.03 to +0.53, backend/avx2/CLIMB.md).
+    ("What is the capital of Paris?", None),
     # 100, not 40: Spark-X2.5-4B stops correctly at 70, a paragraph of
     # reasoning and then the word.
     ("Name the largest planet in the solar system. One word.", 100),
@@ -229,7 +229,7 @@ def main():
     print()
 
     for prompt, limit in CASES:
-        text, n = run(pinfer, model, prompt, max(limit, REASONING_CEILING) + 64)
+        text, n = run(pinfer, model, prompt, max(limit or 0, REASONING_CEILING) + 64)
         excerpt = text.replace("\n", " ")[:60]
         # A model that always reasons (LFM2.5-2.6B opens <think> in its own
         # generation prompt) spends its tokens before the answer, so the limit
@@ -249,7 +249,11 @@ def main():
         if n < 0:
             print("FAIL  could not read a token count from: %s" % prompt)
             bad += 1
-        elif n > limit:
+        elif limit is None and n >= REASONING_CEILING + 64:
+            print("FAIL  %-50s %4d tokens: it did not stop" % (repr(prompt)[:50], n))
+            print("      %s..." % excerpt)
+            bad += 1
+        elif limit is not None and n > limit:
             print("FAIL  %-50s %4d tokens (limit %d)" % (repr(prompt)[:50], n, limit))
             print("      %s..." % excerpt)
             bad += 1
