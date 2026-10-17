@@ -57,13 +57,14 @@ TIE = {"f32": 0.05, "q": 0.5}
 # float32 file the 0.8B q6_k is 0.054 on plain text and 0.078 after an image.
 TOL_TOP1_Q = 0.5
 FLIPS_Q = 0.15
-# Gemma 4 E2B's shipped file is coarser text (q6_k with w_gate at q4_k), and
-# a picture finds more in it than in Qwen's q6_k: measured (2026-10-16, avx2,
-# six cases) 0.55-0.72 and 9-21% of clear positions, nearly all at the
-# image's own tokens (0.07-0.50 after the image). A row in the wrong place -
-# the fixtures' two 18 x 15 pictures' rows swapped - reads 4.1-4.5 and 68-76%,
-# so its own limits still sit four times under that.
-TOL_Q_BY_CHECKPOINT = {"gemma-4-E2B-it": (1.0, 0.30)}
+# Gemma 4 E2B's shipped file (q6_k text, per-layer table q4_k) sits just past
+# Qwen's limits, nearly all of it at the image's own tokens: measured
+# (2026-10-17, avx2, six cases) 0.27-0.52 and 8.7-15.7% of clear positions,
+# 0.05-0.11 and 1 flip in 91 after the image. q8_0 text passes Qwen's limits
+# (README, "Gemma 4 E2B's text, chosen again after a picture"). A row in the
+# wrong place - the fixtures' two 18 x 15 pictures' rows swapped - reads
+# 4.1-4.5 and 68-76%, six and three times this limit.
+TOL_Q_BY_CHECKPOINT = {"gemma-4-E2B-it": (0.65, 0.20)}
 MISSING = 10.0      # nats: a gap past this is "not in pinfer's top 20" anyway
 
 bad = 0

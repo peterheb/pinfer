@@ -221,10 +221,19 @@ both columns.
 | Qwen3.5-0.8B, **`q6_k`** from bf16 § ↻, image tower `q8_0` | 739 MB, 112 MB of it the image tower | 620.4 MB (+37.8 state) | 181.6 tok/s | 17.7 tok/s | 19.9 tok/s |
 | Qwen3.5-2B, **`q6_k`** from bf16 § ↻, image tower `q8_0` | 1915 MB, 359 MB of it the image tower | 1548.8 MB (+37.8 state) | 80.8 tok/s | 7.7 tok/s | 8.7 tok/s |
 | Qwen3.5-4B, **`q4_k`** from bf16 §, `-c 2048`, image tower `q8_0` | 3114 MB, 361 MB of it the image tower | 2746.0 MB (+100.6 state) | 34.3 tok/s | 4.2 tok/s | 4.6 tok/s |
-| Gemma 4 E2B, `q6_k` but `w_gate` at **`q4_k`**, from bf16 ★, image tower `q8_0` | 3251 MB, 1321 MB of it left on disk and 183 MB the image tower | 1737.2 MB | 58.8 tok/s | 7.3 tok/s | 7.9 tok/s |
+| Gemma 4 E2B, **`q6_k`**, table `q4_k`, from bf16 ★, image tower `q8_0` | 3385 MB, 1321 MB of it left on disk and 183 MB the image tower | 1871.0 MB | 60.8 tok/s | 6.7 tok/s | 7.2 tok/s |
 
-★ **Gemma 4 E2B was benched on 2026-10-08 on branch `gemma4-chat`
-`60742eb`**, on `pi5c` with the protocol above (page cache dropped, one
+★ **Gemma 4 E2B's row is the file shipped since 2026-10-17** (`w_gate` back
+at `q6_k`, [why](#gemma-4-e2bs-text-chosen-again-after-a-picture)), on
+syl-demo, page cache dropped, one discarded run, then best of three
+`bench --no-warm --draft 0 -c 2048`, 0x0 at every stamp, 67 °C at most.
+Its peak RSS is 2.02 GB, with no major faults after the first run. The
+same protocol gives the previous file 61.2 / 7.2 / 7.8 tok/s there.
+
+**The row this replaced** was the file shipped from 2026-10-08 to 10-17:
+`q6_k` but `w_gate` at `q4_k`, 3251 MB with the tower, 1737.2 MB read a
+token, 58.8 / 7.3 / 7.9 tok/s. It was benched on 2026-10-08 on branch
+`gemma4-chat` `60742eb`, on `pi5c` with the protocol above (page cache dropped, one
 discarded run, five `bench --no-warm --draft 0`, medians; spread 0.7% on
 prefill, 0.6% on decode, 0.3% in the last column; 0x0 and 2400 MHz at every
 stamp, 67 °C at most). Its file is 3068 MB and the board never reads most of
@@ -473,7 +482,9 @@ head's sketch, 19–73 MB, built at load.
 Pi 5 protocol (five runs, medians, spread 3.2% on prefill, 1.1% on decode and
 2.8% in the two-stage column, 0x0 and
 1.8 GHz at every stamp, under 61 °C), file on the USB SSD; 3.46 GB still
-available mid-run. The Pi 400 was not run.
+available mid-run. The Pi 400 was not run. This is the file shipped until 2026-10-17
+(`w_gate` at `q4_k`); the one shipped since streams 1871 MB a token and was
+not run on a Pi 4B. By bytes alone it would decode about 7% slower.
 
 On the Pi 3 each run waited for 55 °C and ended at 58–64 °C, the clock at
 1.4 GHz at every sample and `get_throttled` showing no live bit at either
@@ -974,7 +985,9 @@ the exact head's, with 5265 of 5266 heads answered from the shortlist
 (since 2026-10-16, [below](#gemma-4s-image-encoder-measured-on-what-it-is-for));
 audio is not. On raw prose this instruction-tuned model reads perplexity 27–330
 (transformers agrees to the second decimal), which is why its quantization
-was measured on chats ([below](#gemma-4-e2b-measured-on-what-it-is-for)).
+was measured on chats ([below](#gemma-4-e2b-measured-on-what-it-is-for)),
+and then again on answers about pictures
+([below](#gemma-4-e2bs-text-chosen-again-after-a-picture)).
 
 **Gemma 4 E4B** is the same file read wider: 42 layers of 2560, two KV
 heads where E2B has one, an MLP of 10240 on every layer (no double-width
@@ -1794,8 +1807,8 @@ asks for after a single nllcmp t proved a coin:
 | `q8_0` | +0.33% | 4.66 | 4928 MB | 2423 MB |
 | `q8_0`, fp32 activations (`PN_NO_I8`): the null | +0.15% | 3.21 | | |
 | `q6_k` | +0.74% | 3.28 | 3807 MB | 1871 MB |
-| `q6_k`, table `q4_k` | +0.92% | 3.31 | 3202 MB | 1871 MB |
-| **`q6_k` but `w_gate` at `q4_k`, table `q4_k`** (ships) | **+1.19%** | 2.24 | **3068 MB** | **1737 MB** |
+| **`q6_k`, table `q4_k`** (ships since 2026-10-17, [chosen again after a picture](#gemma-4-e2bs-text-chosen-again-after-a-picture)) | **+0.92%** | 3.31 | **3202 MB** | **1871 MB** |
+| `q6_k` but `w_gate` at `q4_k`, table `q4_k` (shipped 2026-10-08 to 10-17) | +1.19% | 2.24 | 3068 MB | 1737 MB |
 | `w_gate` and `w_up` at `q4_k`, rest `q6_k` | +4.83% | 6.25 | 2934 MB | 1603 MB |
 | `q4_k` (`wv`, `w_down` at `q6_k`, the default) | +12.83% | 7.43 | 2854 MB | 1523 MB |
 
@@ -1822,6 +1835,12 @@ on either body, and on a `q4_k` body a `q6_k` or `q8_0` table measures
 smaller and reads 5 KB a token off the card where `q8_0` would read 9.5 KB.
 The tied head stays `q6_k`; `q4_k` there costs +1.22% (t 5.82). No importance
 matrix: `pinfer-tools imatrix` has no reference forward for `gemma4`.
+
+That held for text. Once the file read pictures, `w_gate` at `q4_k` cost
+1.10% after one (t 10.7), four times what it cost a chat, and the text
+was chosen again on those answers: since 2026-10-17 E2B ships `q6_k`
+throughout with the table at `q4_k`
+([below](#gemma-4-e2bs-text-chosen-again-after-a-picture)).
 
 ### Gemma 4 E4B, measured the same way
 
@@ -2117,7 +2136,9 @@ finds about twice in the 4- and 6-bit text what conversation does, as it
 did in Qwen3.5's 0.8B; the text is left as it
 is, since the file keeps its text tensors byte for byte (the one exception
 is the per-layer token table's row for the image token, now the pad's,
-which is what transformers reads at an image position and no text reads).
+which is what transformers reads at an image position and no text reads). On
+E2B that did not last: the text was chosen again on these answers a day
+later ([below](#gemma-4-e2bs-text-chosen-again-after-a-picture)).
 
 **Gemma 4 E4B** carries the same tower, byte for byte, and only the
 projection to its 2560-wide text differs, so the question was whether a
@@ -2205,6 +2226,110 @@ matmuls' 124; at 140 tokens it is 38% of the time and at 70, 26%. That is
 the encoder's attention kernel, the same path Qwen3.5's towers run at
 36 GMAC/s (`backend/neon-dp/CLIMB.md` v1-v4), and the next lead there is
 the place a Gemma picture would get faster.
+
+### Gemma 4 E2B's text, chosen again after a picture
+
+E2B's text was chosen on chats ([above](#gemma-4-e2b-measured-on-what-it-is-for)),
+before the file read pictures. Once it did, that file read +3.07% against
+an all-`f32` file on the 220 pictures' sampled answers (t 14.4), where it
+had read +1.19% on chats, and it met transformers only at visioncheck
+limits looser than Qwen's. So the text was measured again on what the file
+is now for. Every build below carries the `q8_0` tower and is measured
+four ways:
+
+- **after a picture:** paired nll against the `f32` text and tower on the
+  same 40,631 answer tokens, t over the 220 images;
+- **on chats:** paired nll over the eight chats as before, t over the
+  chats (df 7);
+- **right:** greedy answers to the 419 questions at 280 tokens, scored
+  against their ground truth;
+- **on pi5-8gb:** decode by `bench --no-warm --draft 0 -c 2048`, best of 3
+  after a discarded run, and a 960 x 672 picture at 280 tokens, encode
+  plus prefill, best of 3, 0x0 throughout.
+
+In the table, "lost / gained" counts answers against the file shipped
+until now, with the sign test's p, and "as fp32" counts the answers that
+match transformers' fp32 word for word. Each file includes the 183 MB tower.
+
+| text | after a picture | t | chats | right | lost / gained (p) | as fp32 | file | streamed | decode | picture |
+|---|---|---|---|---|---|---|---|---|---|---|
+| transformers fp32 | | | | 76.4% | 11 / 7 (0.48) | 419 | | | | |
+| `q8_0` | +0.50% | 6.37 | +0.33% | 75.9% | 8 / 10 (0.82) | 401 | 5112 MB | 2423 MB | 5.3 tok/s | 11.1 s |
+| `q8_0`, table `q4_k` | +1.28% | 10.08 | +0.50% | 75.2% | 7 / 6 (1.00) | 396 | 3937 MB | 2423 MB | 5.3 tok/s | 11.1 s |
+| `q6_k`, table `q8_0` | +1.30% | 10.68 | +0.83% | 76.6% | 5 / 10 (0.30) | 399 | 4559 MB | 1871 MB | 6.8 tok/s | 12.1 s |
+| **`q6_k`, table `q4_k`** (ships) | **+1.94%** | 11.93 | **+0.92%** | 74.7% | 9 / 6 (0.61) | 393 | **3385 MB** | **1871 MB** | 6.8 tok/s ¹ | 12.1 s ¹ |
+| `q6_k` but `w_gate` at `q4_k`, table `q8_0` | +2.43% | 14.35 | +1.04% | 76.8% | 2 / 8 (0.11) | 385 | 4426 MB | 1737 MB | 7.2 tok/s ¹ | 12.0 s ¹ |
+| `q6_k` but `w_gate` at `q4_k`, table `q4_k` (until now) | +3.07% | 14.39 | +1.19% | 75.4% | | 382 | 3251 MB | 1737 MB | 7.2 tok/s | 12.0 s |
+
+¹ These rows were not timed on pi5-8gb. Each streams the same bytes as
+the row whose time it carries, and only the table it never streams
+differs. The shipping row was timed on syl-demo (below).
+
+The answers cannot rank these files. Every build lands within 2.1 points
+of transformers' own fp32 (76.4%), and no sign test against the old file
+goes under p 0.11: 419 questions resolve about three points.
+
+The nll can rank them, and it puts the old file's cost after a picture
+in two places that chats had priced nearly free:
+
+- **`w_gate` at `q4_k`** costs 1.10% after a picture (t 10.7; 1.11% beside
+  a `q8_0` table, t 10.4). Chats charged it 0.26% (t 0.64), which was the
+  reason it went to `q4_k`.
+- **The `q4_k` token table** costs 0.63% after a picture on the `q6_k` body
+  (t 7.9) and 0.78% on `q8_0` (t 8.6). Chats charged it 0.17%.
+
+The photographs and the scenes carry the cost, about +4% each on the old
+file. OCR, documents and charts move by 0.1% or less. Two other causes
+were ruled out:
+
+- **Not the int8 activations.** The old file with fp32 activations
+  (`PN_NO_I8`) is only 0.41% better (t 5.1), still +2.65%.
+- **Not the image path.** The `f32` file stays within 0.015 nats of
+  transformers after a picture.
+
+**The decision.** `w_gate` goes back to `q6_k`. That costs 134 MB of file
+and 134 MB a token: decode goes from 7.2 to 6.8 tok/s on pi5-8gb (−6%),
+and a picture takes as long as it did. It buys 1.13 points after a
+picture (3.07% → 1.94%) and 0.27 points on chats (1.19% → 0.92%).
+
+The table stays `q4_k`, for the reason it did before. At `q8_0` it would
+buy another 0.63 points after a picture at no decode cost, but the
+download would be 1.17 GB larger, and the reader this is built for may be
+on a metered line.
+
+`q8_0` text throughout comes closest, at +0.50%. It is the only build
+inside Qwen's visioncheck limits, and it makes a picture faster, because
+a `q8_0` matmul computes faster than a K-quant one (72.7 against 58.5 tok/s
+prefill). But it reads 686 MB more a token: 5.3 tok/s decode, 26% under
+the old file, for a 5.1 GB download.
+
+**On syl-demo**, the 4 GB board, the shipping file reads 60.8 / 6.7 / 7.2 tok/s (prefill, decode,
+two-stage) at a 2.02 GB peak RSS with no major faults after the first run,
+and a picture in 7.38 + 4.64 s, against
+the old file's 61.2 / 7.2 / 7.8 tok/s and 7.37 + 4.51 s. `q8_0` text fits
+there too: 67.8 / 5.3 / 5.8 tok/s at a 2.56 GB peak, with no major faults
+after the first run.
+
+**visioncheck** against transformers on its six cases:
+
+- the shipping file: 0.27–0.52 nats and 8.7–15.7% of clear positions,
+  nearly all at the image's own tokens (0.05–0.11 and 1 flip in 91 after
+  the image);
+- the old file: 0.32–0.72 and 9.1–20.8%.
+
+E2B's limit is now 0.65 and 20% (tests/visioncheck.py). A picture's rows
+put in the wrong place read 4.1–4.5 nats and 68–76%, six and three times
+that. `q8_0` text passes Qwen's own 0.5
+and 15%.
+
+**Gemma 4 E4B keeps its text.** After a picture its file reads +1.50%
+against `q8_0` text (t 14.06), where the old E2B file read +2.53%. Its
+recipe already holds `w_gate` at `q6_k`; there it is `w_up` that goes to
+`q4_k`. Whether `w_up` costs E4B more after a picture than in a chat has
+not been measured.
+
+2026-10-17: the desktop for the answers and the nll, pi5-8gb and
+syl-demo for the times.
 
 ### An embedding model is quantized differently, because its output is the vector
 
