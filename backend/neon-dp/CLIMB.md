@@ -11735,3 +11735,102 @@ seconds:
 
 The f32 tower's remaining time is its matmuls (f32 weights through the f32
 gemm), not the attention, which is the same code at either type.
+
+---
+
+# 2026-10-17 — the image encoder's attention, second climb (pi5-8gb)
+
+pi5-8gb (Pi 5 8 GB, gcc 12.2, `performance` for the session), tree
+`180cfab`. Gemma 4's tower at 266 tokens (airliner.jpg, 1024 x 768: 2394
+patches, 16 blocks 768 wide, 12 heads of 64) through a phase-timing build
+(`tests/visenc --runs 3`, not committed): q, k and v 0.55 s, attention 3.83
+s, the rest of the block 2.37 s, of 6.78 s. Thread 0 of the attention:
+scores 1.71 s, softmax 0.57 s, accumulate 1.54 s. The attention is 141 GMAC
+(2 n^2 x 768 x 16) at 36.8 GMAC/s.
+
+The new instrument is `tests/encattn` (one tower layer's attention on random
+K and V, the engine's schedule, thread 0 split by phase, an output digest),
+which reproduces the engine: 234.7 ms a layer x 16 = 3.76 s.
+
+| n, heads, threads | layer ms | GMAC/s | scores (GMAC/s a core) | softmax (ns/elt) | accumulate (GMAC/s a core) |
+|---|---|---|---|---|---|
+| 2394, 12, 4 | 234.7 | 37.5 | 106.2 (10.4) | 35.5 (2.07) | 92.8 (11.9) |
+| 936, 16, 4 (Qwen3.5-2B) | 48.2 | 37.2 | 22.2 (10.1) | 7.2 (2.04) | 18.8 (11.9) |
+| 2394, 12, 1 | 930.3 | 9.5 | 420.0 (10.5) | 140.3 (2.04) | 369.9 (11.9) |
+
+One core is four cores' rate to the percent, so this is each core's issue
+and not the memory system. The FMA peak is 19.2 GMAC/s a core (isabench).
+`tests/isabench` now also prices the exponential's two converts: FRINTN and
+FCVTZS are 2.0 cycles each, like FCVTL and SCVTF, where FADD is 0.5.
+
+| # | hypothesis |
+|---|---|
+| e1 | **The exponential without FRINTN and FCVTZS.** Round x*log2(e) to an integer by adding 1.5 * 2^23 and take n from the sum's low bits: one FADD and one FSUB in place of the two 2-cycle converts, and the integer add that pastes the exponent on does the rest. The same nf and the same exponent for every argument the clamp lets in, so bit-identical, as long as the multiply and the add are not fused (a compiler barrier between them). Predict softmax -20%, and the SiLU, the tanh-GELU and the softcap faster by their share of the same two ops |
+| e2 | **Four exponentials a step in the softmax.** The step is two vectors and each is a chain of a dozen dependent operations; four in flight, with the sum taking them in the same order as two steps of two, is the same bits. Predict softmax -20% on top of e1 if the chain and not the issue is what it waits on |
+
+Measured with `tests/encattn 2394 12 5 4` (medians of 5, thread 0's
+phases); every build's output digest is 58e0e4e96a121927, the baseline's:
+
+| build | softmax ms a layer (ns/elt) | scores ms a layer | kept |
+|---|---|---|---|
+| before | 35.8 (2.07) | 103.3 | |
+| e1 alone | -2.6% | | yes: bit-identical, and the SiLU, tanh-GELU and softcap share it |
+| e1 + e2 | 30.5 (1.77), -15% | | yes |
+
+The chain, not the issue, was what the softmax waited on: e1 alone is small
+because two converts at 2 cycles are not the critical path of one
+exponential at a time; four at a time is.
+
+| # | hypothesis |
+|---|---|
+| s1 | **A three-row by four-position scores tile** (twelve pairs of accumulators) in place of two rows by two, the queries reused over four K rows. Predict scores -10% |
+| s2 | **Peel the first eight dimensions of each tile with FMUL** instead of zeroing the accumulators and fusing into zero: the PMU (`pmusc`, scratch, n 1024 on one core: 233K cycles, IPC 2.48, 369.5K ASE ops for 262K FMLA) charges ~33K ops to MOVI zeroing and ~57K to the fold. 0*a + b*c = b*c in every case but the sign of an exact zero, which the softmax cannot see. Predict scores -5% |
+| s3 | **The same peel in the per-position scores body** (`PN_SCORES_N_BODY`, the decode path, and `PN_DOTX_BODY`). Predict decode attention -2% |
+
+| build | scores ms a layer | result |
+|---|---|---|
+| s1 (3 x 4) | 103 -> 110 | rejected: gcc 12 spills the twelve accumulator pairs (two to a pair) with the query and K vectors live |
+| s2 | 103.3 -> 99.0 (-4%) | kept; the PMU reads 336.6K ASE ops and 223K cycles after it |
+| s3 | `tests/attnbench 9`, one thread: 18.93 / 18.99 ms before, 19.09 / 19.08 after | rejected: +0.5% in both pairs, the wrong way; outputs identical |
+
+Priced and not built, all against scores at 10.4-10.5 GMAC/s a core:
+
+- **An fp32 shadow of K and V for the encoder** (converted once per layer,
+  not once per row group): a prototype took a layer from 227 to 212 ms
+  (-7%) at 2394 and nothing at 3920, where streaming fp32 V (twice the
+  bytes) costs what the conversion did. Not worth a second cache.
+- **32-row items** (every K run converted for twice the rows): -2 to -3% at
+  2394, -1% at 3920. Not worth the slab.
+- **Scores as a GEMM with K transposed** (positions in lanes, each score one
+  FMA chain over head_dim, which is ref's order: 37888 of 37888 scores equal
+  ref's chain bit for bit): 10.5 -> 11.7 GMAC/s, 15.0 if the K conversion
+  were free; a rows-in-lanes variant spills, 8.6. The faster form changes the
+  order every other scores path sums in, so prefill chunk and decode step
+  would differ; worth it only as the encoder's own entry point.
+- **The conversions themselves** (wrong; a price): scores 103 -> 91 ms and
+  accumulate 93 -> 80 ms a layer with FCVTL taken out. That 12-14% is the
+  ceiling on any conversion-amortising scheme here.
+
+Engine, the phase-timing build on airliner.jpg (`tests/visenc --runs 3`,
+gemma-4-e2b.pnf, throttle 0x0 throughout): attention 3825 -> 3685 ms
+(-3.7%), encode 6768 / 6777 -> 6643 / 6652 ms (-1.8%), output identical.
+Kept: e1, e2, s2. `tests/kcheck` 0 failures.
+
+`pinfer bench --image airliner.jpg`, `180cfab` A against this tree B, both
+`-mcpu=cortex-a76`, A B B A x 3, throttle 0x0 throughout: gemma-4-e2b
+encode 6803 / 6804 / 6797 -> 6667 / 6666 / 6639 ms (-2.0%), first token
+11.7 -> 11.5 s. Text, `PN_BENCH_PP=512 PN_BENCH_TG=16`, tok/s: smollm2-135m
+prefill 951.2 / 945.4 / 947.6 -> 964.4 / 964.4 / 966.8 (+1.8%, its block
+of eight rows takes the scores tile and the softmax); qwen3.5-0.8b prefill
+183.2 / 184.6 / 185.1 -> 183.3 / 183.1 / 184.1 and gemma-4-e2b prefill
+56.8 / 56.4 / 56.8 -> 56.9 / 57.1 / 57.0, within spread; every decode flat.
+Every kept change is bit-identical, so no nll.
+
+What stays at 10-11 GMAC/s a core is the shape, not an instruction this
+file could swap for asm: two FMLAs per 8 dimensions per (row, position)
+pair, a fold per score, and FCVTL at 2 cycles per 4 halves, against an
+FMA peak of 19.2. The lead is structural: the GEMM form as the encoder's
+own entry point (no fold, ref's chain), 11.7 GMAC/s as prototyped and 15.0
+if K arrived in fp32, which means paying the conversion once per layer
+rather than per row block, a cache the fp32-shadow price above says costs
+what it saves at 3920 patches.

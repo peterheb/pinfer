@@ -122,11 +122,23 @@ void pn_k_store_f16(uint16_t *dst, const float *src, uint32_t n) {
  * section), and the SiLU below over 4096 positions of Qwen3.5-4B gives 1.57
  * (the Qwen3.5-4B section). Both are indistinguishable. The short conv does
  * not use it: see pn_k_conv_silu.
+ *
+ * The rounding of y = x*log2(e) to an integer is an add and a subtract of
+ * 1.5 * 2^23, not FRINTN, and n comes from the sum's low mantissa bits, not
+ * FCVTZS: on the A76 both converts are 2 cycles on one pipe where FADD is
+ * 0.5 (tests/isabench). For |y| <= 126 the sum lands where its last bit is
+ * worth 1, so it rounds to nearest-even exactly as FRINTN does, and the
+ * result is the same bits. The empty asm keeps gcc from fusing the multiply
+ * into the add, which would round y*log2(e) once instead of twice and change
+ * nf at the halfway cases. Softmax -2.6% alone, and the SiLU, the tanh-GELU
+ * and the softcap ride on it; CLIMB.md, 2026-10-17, e1.
  */
 static inline float32x4_t pn_k_exp4(float32x4_t x) {
     x = vmaxq_f32(x, vdupq_n_f32(-87.0f));
     float32x4_t y  = vmulq_f32(x, vdupq_n_f32(1.44269504088896341f));
-    float32x4_t nf = vrndnq_f32(y);
+    __asm__("" : "+w"(y));          /* y is rounded on its own, never fused */
+    float32x4_t t  = vaddq_f32(y, vdupq_n_f32(12582912.0f));
+    float32x4_t nf = vsubq_f32(t, vdupq_n_f32(12582912.0f));
     float32x4_t r  = vfmsq_f32(x, nf, vdupq_n_f32(0.693145751953125f));
     r = vfmsq_f32(r, nf, vdupq_n_f32(1.42860676533018694e-06f));
     float32x4_t p = vdupq_n_f32(1.0f / 720.0f);
@@ -136,7 +148,8 @@ static inline float32x4_t pn_k_exp4(float32x4_t x) {
     p = vfmaq_f32(vdupq_n_f32(0.5f),         p, r);
     p = vfmaq_f32(vdupq_n_f32(1.0f),         p, r);
     p = vfmaq_f32(vdupq_n_f32(1.0f),         p, r);
-    int32x4_t e = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(nf), vdupq_n_s32(127)), 23);
+    int32x4_t e = vshlq_n_s32(vaddq_s32(vreinterpretq_s32_f32(t),
+                                        vdupq_n_s32(127 - 0x4B400000)), 23);
     return vmulq_f32(p, vreinterpretq_f32_s32(e));
 }
 
@@ -3523,17 +3536,33 @@ static void accum_n_wide(float *o, uint32_t os, uint32_t G, const float *w,
  * shipping file's decode comes here: the one with eight query heads per kv
  * head (MiniCPM5) is head_dim 128, and core splits its decode group into
  * fours anyway.
- * backend/neon-dp/CLIMB.md, 2026-10-05, T1b. */
+ * backend/neon-dp/CLIMB.md, 2026-10-05, T1b.
+ *
+ * Each tile's first eight dimensions are a multiply, not a fused add into
+ * zeroed accumulators: the same value (0 + a*b is a*b but for the sign of
+ * an exact zero, which no softmax sees), without the MOVIs, which the PMU
+ * counted at a tenth of the tile's vector ops. Scores 103.3 -> 99.0 ms a
+ * Gemma 4 tower layer at 2394 patches (tests/encattn); a three-row by
+ * four-position tile spilled under gcc 12 and lost, 103 -> 110.
+ * CLIMB.md, 2026-10-17, s1 and s2. */
 #define PN_ATT_KB 16
 
 #define PN_SC_TILE(R, HD)                                                      \
     do {                                                                       \
         float32x4_t a0[R][2], a1[R][2];                                        \
-        for (int r = 0; r < (R); r++)                                          \
-            for (int p = 0; p < 2; p++) { a0[r][p] = vdupq_n_f32(0); a1[r][p] = a0[r][p]; } \
         const float *k0 = kbuf + (size_t)(j - j0) * (HD), *k1 = k0 + (HD);     \
-        _Pragma("GCC unroll 4")                                                \
-        for (uint32_t i = 0; i + 8 <= (HD); i += 8) {                          \
+        {                                                                      \
+            float32x4_t l0 = vld1q_f32(k0), h0 = vld1q_f32(k0 + 4);            \
+            float32x4_t l1 = vld1q_f32(k1), h1 = vld1q_f32(k1 + 4);            \
+            for (int r = 0; r < (R); r++) {                                    \
+                float32x4_t ql = vld1q_f32(qp + r * (HD));                     \
+                float32x4_t qh = vld1q_f32(qp + r * (HD) + 4);                 \
+                a0[r][0] = vmulq_f32(ql, l0); a1[r][0] = vmulq_f32(qh, h0);    \
+                a0[r][1] = vmulq_f32(ql, l1); a1[r][1] = vmulq_f32(qh, h1);    \
+            }                                                                  \
+        }                                                                      \
+        _Pragma("GCC unroll 4")                                                     \
+        for (uint32_t i = 8; i + 8 <= (HD); i += 8) {                          \
             float32x4_t l0 = vld1q_f32(k0 + i), h0 = vld1q_f32(k0 + i + 4);    \
             float32x4_t l1 = vld1q_f32(k1 + i), h1 = vld1q_f32(k1 + i + 4);    \
             for (int r = 0; r < (R); r++) {                                    \
@@ -3558,10 +3587,16 @@ static void accum_n_wide(float *o, uint32_t os, uint32_t G, const float *w,
 #define PN_SC_ONE(R, HD)                                                       \
     do {                                                                       \
         float32x4_t a0[R], a1[R];                                              \
-        for (int r = 0; r < (R); r++) { a0[r] = vdupq_n_f32(0); a1[r] = a0[r]; } \
         const float *k0 = kbuf + (size_t)(j - j0) * (HD);                      \
-        _Pragma("GCC unroll 4")                                                \
-        for (uint32_t i = 0; i + 8 <= (HD); i += 8) {                          \
+        {                                                                      \
+            float32x4_t l0 = vld1q_f32(k0), h0 = vld1q_f32(k0 + 4);            \
+            for (int r = 0; r < (R); r++) {                                    \
+                a0[r] = vmulq_f32(vld1q_f32(qp + r * (HD)), l0);               \
+                a1[r] = vmulq_f32(vld1q_f32(qp + r * (HD) + 4), h0);           \
+            }                                                                  \
+        }                                                                      \
+        _Pragma("GCC unroll 4")                                                     \
+        for (uint32_t i = 8; i + 8 <= (HD); i += 8) {                          \
             float32x4_t l0 = vld1q_f32(k0 + i), h0 = vld1q_f32(k0 + i + 4);    \
             for (int r = 0; r < (R); r++) {                                    \
                 a0[r] = vfmaq_f32(a0[r], vld1q_f32(qp + r * (HD) + i), l0);    \
@@ -3777,10 +3812,26 @@ void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
 /* exp() comes from pn_k_exp4 at the top of the file; the row it is handed
  * is x - rowmax, so every argument is already <= 0 and the reduction is
  * the one that function is built for. The sum is folded in float rather
- * than double. */
+ * than double. Four exponentials a step, because each is a chain of a dozen
+ * dependent operations and two in flight left the A76 waiting on it: 2.07
+ * -> 1.77 ns an element on a Gemma 4 tower's rows (tests/encattn). The sum
+ * takes the four as two steps of two would, so the bits are the same.
+ * CLIMB.md, 2026-10-17, e2. */
 void pn_k_softmax_row(float *x, uint32_t n, float mx) {
     float32x4_t vmx = vdupq_n_f32(mx), acc = vdupq_n_f32(0);
     uint32_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        float32x4_t a = pn_k_exp4(vsubq_f32(vld1q_f32(x + i),      vmx));
+        float32x4_t b = pn_k_exp4(vsubq_f32(vld1q_f32(x + i + 4),  vmx));
+        float32x4_t c = pn_k_exp4(vsubq_f32(vld1q_f32(x + i + 8),  vmx));
+        float32x4_t d = pn_k_exp4(vsubq_f32(vld1q_f32(x + i + 12), vmx));
+        vst1q_f32(x + i,      a);
+        vst1q_f32(x + i + 4,  b);
+        vst1q_f32(x + i + 8,  c);
+        vst1q_f32(x + i + 12, d);
+        acc = vaddq_f32(acc, vaddq_f32(a, b));
+        acc = vaddq_f32(acc, vaddq_f32(c, d));
+    }
     for (; i + 8 <= n; i += 8) {
         float32x4_t a = pn_k_exp4(vsubq_f32(vld1q_f32(x + i),     vmx));
         float32x4_t b = pn_k_exp4(vsubq_f32(vld1q_f32(x + i + 4), vmx));
