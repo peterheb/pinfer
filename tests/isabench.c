@@ -113,6 +113,11 @@ static double name(uint64_t iters, const void *p) {                           \
 #define I_FDIV(n)    "fdiv v" #n ".4s, v0.4s, v1.4s\n"
 #define I_FRECPE(n)  "frecpe v" #n ".4s, v1.4s\n"
 #define I_TRN(n)     "trn1 v" #n ".4s, v0.4s, v1.4s\n"
+/* the exponential's two converts (backend/neon-dp pn_k_exp4), and the plain
+ * add that rounding by 1.5 * 2^23 would put in their place */
+#define I_FRINTN(n)  "frintn v" #n ".4s, v2.4s\n"
+#define I_FCVTZS(n)  "fcvtzs v" #n ".4s, v2.4s\n"
+#define I_FADD_V(n)  "fadd v" #n ".4s, v0.4s, v1.4s\n"
 
 #if PN_DOT
 BENCH(b_sdot_v, "", R16(I_SDOT_V))
@@ -132,6 +137,9 @@ BENCH(b_fcvtn,  "fmov v2.4s, #1.0\n", R16(I_FCVTN))
 BENCH(b_fdiv,   "fmov v0.4s, #2.0\n fmov v1.4s, #1.0\n", R16(I_FDIV))
 BENCH(b_frecpe, "fmov v1.4s, #1.0\n", R16(I_FRECPE))
 BENCH(b_trn,    "", R16(I_TRN))
+BENCH(b_frintn, "", R16(I_FRINTN))
+BENCH(b_fcvtzs, "", R16(I_FCVTZS))
+BENCH(b_fadd_v, "", R16(I_FADD_V))
 
 /* loads, from 256 L1-resident bytes: four cache lines, sixteen offsets */
 #define LDQ16 \
@@ -1075,6 +1083,9 @@ static const test tests[] = {
     { "fdiv  v.4s     ", b_fdiv,    32, 0 },
     { "frecpe v.4s    ", b_frecpe,  32, 0 },
     { "trn1  v.4s     ", b_trn,     32, 0 },
+    { "frintn v.4s    ", b_frintn,  32, 0 },
+    { "fcvtzs v.4s    ", b_fcvtzs,  32, 0 },
+    { "fadd  v.4s     ", b_fadd_v,  32, 0 },
     { "ldr   q (128b) ", b_ldrq,    32, 0 },
     { "ldr   d (64b)  ", b_ldrd,    32, 0 },
     { "ldr   s (32b)  ", b_ldrs,    32, 0 },

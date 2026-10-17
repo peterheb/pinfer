@@ -1753,12 +1753,41 @@ void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
     }
 }
 
-/* The same two operations over a run of cached positions. This backend has no
- * reason to traverse the run differently from the caller, so each is the loop
- * the caller used to run. */
-void pn_k_attn_scores_n(float *out, uint32_t os, const float *q, uint32_t qs,
-                        uint32_t G, const uint16_t *k, uint32_t ks,
-                        uint32_t n, uint32_t hd, float scale, float *rowmax) {
+/* ------------------------------------------- attention over a run of positions */
+/*
+ * The two entry points above are called once per cached position. Over a
+ * whole run the kernel can choose its own traversal, which matters most for
+ * the image towers' encoder block (core/forward.c): sixteen columns of one
+ * head against every patch of the picture, 2,394 of them for Gemma 4 at its
+ * default budget. There the per-position pair does two things badly on top
+ * of the conversion it repeats per call:
+ *
+ *   - the accumulate loads and stores the whole sixteen-row output block once
+ *     per position, so it runs against the store port, and on a tower whose
+ *     rows sit 4 KB apart (Qwen3.5-2B and 4B, 16 heads of 64) the sixteen rows
+ *     share one L1 set and it falls to 1.8 GMAC/s a core on an N95;
+ *   - the scores fold every (row, position) on its own with a horizontal add.
+ *
+ * So, as backend/neon-dp does: a run of K or V rows is converted to fp32 once
+ * into a stack buffer, the queries are packed beside it, and register tiles
+ * work from both. Every output element takes the same FMAs on the same
+ * operands in the same order as the per-position pair, and every score is
+ * folded as pn_hsum256 folds it, so the bits are the same (tests/kcheck
+ * compares them). Eight rows and up, as on neon-dp: a decode token reads its
+ * cache from DRAM once, and a conversion pass breaks that stream.
+ */
+#define PN_ATT_KB 16      /* KB of K or V rows converted at a time: L1 is 32 KB */
+
+#ifndef PN_SC_R
+#define PN_SC_R 3         /* rows of a scores tile, against four positions */
+#endif
+#ifndef PN_AC_R
+#define PN_AC_R 4         /* rows of an accumulate tile, against 16 lanes */
+#endif
+
+static void scores_n_pos(float *out, uint32_t os, const float *q, uint32_t qs,
+                         uint32_t G, const uint16_t *k, uint32_t ks,
+                         uint32_t n, uint32_t hd, float scale, float *rowmax) {
     for (uint32_t j = 0; j < n; j++) {
         float tmp[16];   /* core caps the group at PN_MAX_GROUP = 16 */
         pn_k_attn_scores(tmp, q, qs, G, k + (size_t)j * ks, hd);
@@ -1770,10 +1799,10 @@ void pn_k_attn_scores_n(float *out, uint32_t os, const float *q, uint32_t qs,
     }
 }
 
-void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
-                       const float *w, uint32_t ws,
-                       const uint16_t *v, uint32_t vs,
-                       uint32_t n, uint32_t hd) {
+static void accum_n_pos(float *o, uint32_t os, uint32_t G,
+                        const float *w, uint32_t ws,
+                        const uint16_t *v, uint32_t vs,
+                        uint32_t n, uint32_t hd) {
     for (uint32_t j = 0; j < n; j++) {
         float wr[16];    /* core caps the group at PN_MAX_GROUP = 16 */
         for (uint32_t g = 0; g < G; g++) wr[g] = w[(size_t)g * ws + j];
@@ -1781,8 +1810,185 @@ void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
     }
 }
 
-/* No vector exponential here: the scalar loop the core used to run, sum in
- * double so that this backend and the reference agree exactly. */
+/* Four 8-lane accumulators to four sums, each folded exactly as pn_hsum256
+ * folds one: z = lo + hi, then (z0 + z2) + (z1 + z3). */
+static inline __m128 pn_hsum256x4(__m256 a, __m256 b, __m256 c, __m256 d) {
+    __m128 za = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
+    __m128 zb = _mm_add_ps(_mm256_castps256_ps128(b), _mm256_extractf128_ps(b, 1));
+    __m128 zc = _mm_add_ps(_mm256_castps256_ps128(c), _mm256_extractf128_ps(c, 1));
+    __m128 zd = _mm_add_ps(_mm256_castps256_ps128(d), _mm256_extractf128_ps(d, 1));
+    __m128 u = _mm_add_ps(_mm_unpacklo_ps(za, zb), _mm_unpackhi_ps(za, zb));
+    __m128 v = _mm_add_ps(_mm_unpacklo_ps(zc, zd), _mm_unpackhi_ps(zc, zd));
+    return _mm_add_ps(_mm_movelh_ps(u, v), _mm_movehl_ps(v, u));
+}
+
+/* fp16 rows [0, m) of a run to fp32, packed hd apart */
+static inline void pn_conv_run(float *dst, const uint16_t *src, uint32_t ss,
+                               uint32_t m, uint32_t hd) {
+    for (uint32_t j = 0; j < m; j++)
+        for (uint32_t i = 0; i < hd; i += 8)
+            _mm256_storeu_ps(dst + (size_t)j * hd + i,
+                             _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(src + (size_t)j * ss + i))));
+}
+
+/* R rows x four positions; acc[r][p] is the per-position body's acc[g] */
+#define PN_SC_TILE(R, HD)                                                      \
+    do {                                                                       \
+        __m256 acc[R][4];                                                      \
+        for (int r = 0; r < (R); r++)                                          \
+            for (int p = 0; p < 4; p++) acc[r][p] = _mm256_setzero_ps();       \
+        const float *kp = kbuf + (size_t)(j - j0) * (HD);                      \
+        for (uint32_t i = 0; i < (HD); i += 8) {                               \
+            __m256 k0 = _mm256_loadu_ps(kp + i);                               \
+            __m256 k1 = _mm256_loadu_ps(kp + (HD) + i);                        \
+            __m256 k2 = _mm256_loadu_ps(kp + 2 * (HD) + i);                    \
+            __m256 k3 = _mm256_loadu_ps(kp + 3 * (HD) + i);                    \
+            for (int r = 0; r < (R); r++) {                                    \
+                __m256 qv = _mm256_loadu_ps(qp + r * (HD) + i);                \
+                acc[r][0] = _mm256_fmadd_ps(qv, k0, acc[r][0]);                \
+                acc[r][1] = _mm256_fmadd_ps(qv, k1, acc[r][1]);                \
+                acc[r][2] = _mm256_fmadd_ps(qv, k2, acc[r][2]);                \
+                acc[r][3] = _mm256_fmadd_ps(qv, k3, acc[r][3]);                \
+            }                                                                  \
+        }                                                                      \
+        for (int r = 0; r < (R); r++) {                                        \
+            __m128 s = _mm_mul_ps(pn_hsum256x4(acc[r][0], acc[r][1],           \
+                                               acc[r][2], acc[r][3]), vsc);    \
+            _mm_storeu_ps(og + (size_t)r * os + j, s);                         \
+            mxv[r] = _mm_max_ps(mxv[r], s);                                    \
+        }                                                                      \
+    } while (0)
+
+/* R rows x one position, for the last n % 4 */
+#define PN_SC_ONE(R, HD)                                                       \
+    do {                                                                       \
+        __m256 acc[R];                                                         \
+        for (int r = 0; r < (R); r++) acc[r] = _mm256_setzero_ps();            \
+        const float *kp = kbuf + (size_t)(j - j0) * (HD);                      \
+        for (uint32_t i = 0; i < (HD); i += 8) {                               \
+            __m256 k0 = _mm256_loadu_ps(kp + i);                               \
+            for (int r = 0; r < (R); r++)                                      \
+                acc[r] = _mm256_fmadd_ps(_mm256_loadu_ps(qp + r * (HD) + i), k0, acc[r]); \
+        }                                                                      \
+        for (int r = 0; r < (R); r++) {                                        \
+            float s = pn_hsum256(acc[r]) * scale;                              \
+            og[(size_t)r * os + j] = s;                                        \
+            mxv[r] = _mm_max_ps(mxv[r], _mm_set1_ps(s));                       \
+        }                                                                      \
+    } while (0)
+
+#define PN_SC_ROWS(R, HD)                                                      \
+    do {                                                                       \
+        const float *qp = qpk + (size_t)g0 * (HD);                             \
+        float *og = out + (size_t)g0 * os;                                     \
+        __m128 mxv[R];                                                         \
+        for (int r = 0; r < (R); r++) mxv[r] = _mm_set1_ps(mx[g0 + r]);        \
+        uint32_t j = j0;                                                       \
+        for (; j + 4 <= j1; j += 4) PN_SC_TILE(R, HD);                         \
+        for (; j < j1; j++) PN_SC_ONE(R, HD);                                  \
+        for (int r = 0; r < (R); r++) {                                        \
+            __m128 m = _mm_max_ps(mxv[r], _mm_movehl_ps(mxv[r], mxv[r]));      \
+            m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));                        \
+            mx[g0 + r] = _mm_cvtss_f32(m);                                     \
+        }                                                                      \
+    } while (0)
+
+#define PN_SC_RUN(HD)                                                          \
+    do {                                                                       \
+        float kbuf[PN_ATT_KB * 256], qpk[16 * 256];                            \
+        const uint32_t pc = PN_ATT_KB * 256u / (HD) < 4 ? 4 : PN_ATT_KB * 256u / (HD); \
+        const __m128 vsc = _mm_set1_ps(scale);                                 \
+        float mx[16];                                                          \
+        for (uint32_t g = 0; g < G; g++) {                                     \
+            mx[g] = rowmax[g];                                                 \
+            memcpy(qpk + (size_t)g * (HD), q + (size_t)g * qs, (HD) * sizeof(float)); \
+        }                                                                      \
+        for (uint32_t j0 = 0; j0 < n; j0 += pc) {                              \
+            uint32_t j1 = j0 + pc < n ? j0 + pc : n;                           \
+            pn_conv_run(kbuf, k + (size_t)j0 * ks, ks, j1 - j0, (HD));         \
+            uint32_t g0 = 0;                                                   \
+            for (; g0 + PN_SC_R <= G; g0 += PN_SC_R) PN_SC_ROWS(PN_SC_R, HD);  \
+            for (; g0 < G; g0++) PN_SC_ROWS(1, HD);                            \
+        }                                                                      \
+        for (uint32_t g = 0; g < G; g++) rowmax[g] = mx[g];                    \
+    } while (0)
+
+static void scores_n_tiled(float *out, uint32_t os, const float *q, uint32_t qs,
+                           uint32_t G, const uint16_t *k, uint32_t ks,
+                           uint32_t n, uint32_t hd, float scale, float *rowmax) {
+    if (hd == 64) PN_SC_RUN(64);
+    else          PN_SC_RUN(hd);
+}
+
+void pn_k_attn_scores_n(float *out, uint32_t os, const float *q, uint32_t qs,
+                        uint32_t G, const uint16_t *k, uint32_t ks,
+                        uint32_t n, uint32_t hd, float scale, float *rowmax) {
+    if (G >= 8 && G <= 16 && hd % 8 == 0 && hd <= 256)
+        scores_n_tiled(out, os, q, qs, G, k, ks, n, hd, scale, rowmax);
+    else
+        scores_n_pos(out, os, q, qs, G, k, ks, n, hd, scale, rowmax);
+}
+
+/* R rows x sixteen lanes of output held across the run, the weights
+ * broadcast one position at a time: each element's chain is the per-position
+ * body's, positions ascending */
+#define PN_AC_ROWS(R, HD)                                                      \
+    do {                                                                       \
+        for (uint32_t d = 0; d < (HD); d += 16) {                              \
+            __m256 acc[R][2];                                                  \
+            for (int r = 0; r < (R); r++) {                                    \
+                acc[r][0] = _mm256_loadu_ps(o + (size_t)(g0 + r) * os + d);    \
+                acc[r][1] = _mm256_loadu_ps(o + (size_t)(g0 + r) * os + d + 8); \
+            }                                                                  \
+            const float *wg = w + (size_t)g0 * ws;                             \
+            for (uint32_t j = j0; j < j1; j++) {                               \
+                const float *vb = vbuf + (size_t)(j - j0) * (HD) + d;          \
+                __m256 v0 = _mm256_loadu_ps(vb), v1 = _mm256_loadu_ps(vb + 8); \
+                for (int r = 0; r < (R); r++) {                                \
+                    __m256 wb = _mm256_broadcast_ss(wg + (size_t)r * ws + j);  \
+                    acc[r][0] = _mm256_fmadd_ps(v0, wb, acc[r][0]);            \
+                    acc[r][1] = _mm256_fmadd_ps(v1, wb, acc[r][1]);            \
+                }                                                              \
+            }                                                                  \
+            for (int r = 0; r < (R); r++) {                                    \
+                _mm256_storeu_ps(o + (size_t)(g0 + r) * os + d, acc[r][0]);    \
+                _mm256_storeu_ps(o + (size_t)(g0 + r) * os + d + 8, acc[r][1]); \
+            }                                                                  \
+        }                                                                      \
+    } while (0)
+
+#define PN_AC_RUN(HD)                                                          \
+    do {                                                                       \
+        float vbuf[PN_ATT_KB * 256];                                           \
+        const uint32_t pc = PN_ATT_KB * 256u / (HD) < 1 ? 1 : PN_ATT_KB * 256u / (HD); \
+        for (uint32_t j0 = 0; j0 < n; j0 += pc) {                              \
+            uint32_t j1 = j0 + pc < n ? j0 + pc : n;                           \
+            pn_conv_run(vbuf, v + (size_t)j0 * vs, vs, j1 - j0, (HD));         \
+            uint32_t g0 = 0;                                                   \
+            for (; g0 + PN_AC_R <= G; g0 += PN_AC_R) PN_AC_ROWS(PN_AC_R, HD);  \
+            for (; g0 + 2 <= G; g0 += 2) PN_AC_ROWS(2, HD);                    \
+            for (; g0 < G; g0++) PN_AC_ROWS(1, HD);                            \
+        }                                                                      \
+    } while (0)
+
+static void accum_n_tiled(float *o, uint32_t os, uint32_t G,
+                          const float *w, uint32_t ws,
+                          const uint16_t *v, uint32_t vs,
+                          uint32_t n, uint32_t hd) {
+    if (hd == 64) PN_AC_RUN(64);
+    else          PN_AC_RUN(hd);
+}
+
+void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
+                       const float *w, uint32_t ws,
+                       const uint16_t *v, uint32_t vs,
+                       uint32_t n, uint32_t hd) {
+    if (G >= 8 && G <= 16 && hd % 16 == 0 && hd <= 256)
+        accum_n_tiled(o, os, G, w, ws, v, vs, n, hd);
+    else
+        accum_n_pos(o, os, G, w, ws, v, vs, n, hd);
+}
+
 void pn_k_softmax_row(float *x, uint32_t n, float mx) {
     double sum = 0;
     for (uint32_t i = 0; i < n; i++) { x[i] = expf(x[i] - mx); sum += x[i]; }

@@ -21,12 +21,25 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/resource.h>
+#endif
 
 static const char *g_dump;
 static double g_t[64];
 static char   g_name[64][16];
 static int    g_n;
+
+/* POSIX's to report; on Windows the line reads 0 */
+static double peak_rss_mb(void) {
+#ifndef _WIN32
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    return ru.ru_maxrss / 1024.0;
+#else
+    return 0;
+#endif
+}
 
 static void tap(const char *stage, const float *x, size_t rows, size_t cols) {
     if (g_n < 64) {
@@ -107,12 +120,10 @@ int main(int argc, char **argv) {
                gw, gh, e.gw, e.gh, e.n);
         return 1;
     }
-    struct rusage ru;
-    getrusage(RUSAGE_SELF, &ru);
     printf("%s: %ux%u -> %ux%u tokens (%u), budget %u, digest %016llx\n",
            argv[2], w, h, gw, gh, e.n, pn_vision_budget(&m), (unsigned long long)e.digest);
     printf("  encode %.1f ms (best of %d), %d threads, peak RSS %.1f MB\n",
-           best, runs, pn_nthreads(), ru.ru_maxrss / 1024.0);
+           best, runs, pn_nthreads(), peak_rss_mb());
     printf("  stages:");
     for (int i = 0; i < best_n; i++) {
         double d = best_t[i + 1] - best_t[i];
@@ -151,9 +162,8 @@ int main(int argc, char **argv) {
             double ms = pn_time_ms() - t0;
             if (ms < pbest) pbest = ms;
         }
-        getrusage(RUSAGE_SELF, &ru);
         printf("  prefill %d tokens %.1f ms (best of %d), peak RSS %.1f MB\n",
-               n, pbest, runs, ru.ru_maxrss / 1024.0);
+               n, pbest, runs, peak_rss_mb());
         free(toks);
     }
     pn_image_embeds_free(&e);
