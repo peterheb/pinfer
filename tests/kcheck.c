@@ -477,6 +477,139 @@ static void check_exact(void) {
     printf("prompt order: %ld values depend on T\n", g_prompt_diff);
 }
 
+/* ------------------------------------------- every int8 dot product --- */
+/*
+ * A backend that picks its int8 instruction at run time (pn_k_dot:
+ * backend/avx2's VPMADDUBSW, or VPDPBUSD where the CPU has VNNI) has one
+ * path per instruction, and everything above ran on the one this CPU was
+ * given. The integer sums are exact on all of them, so every other path has
+ * to give path 0's floats to the bit, on every shape the gemm takes: a
+ * chunk, odd cuts, the prompt's panel order, a column alone and the head's
+ * scattered rows. "extreme" puts every quant and every activation at the end
+ * of its range, where an int16 stage would be the first to overflow.
+ */
+static void extreme_row(void *row, uint32_t type, uint32_t cols) {
+    unsigned char *b = row;
+    uint32_t nb = cols / PN_QK;
+    if (type == PN_Q8_0) {
+        int8_t *q = (int8_t *)row + pn_q8_qoff(cols);
+        for (uint32_t i = 0; i < nb * PN_QK; i++) q[i] = frand() < 0 ? -128 : 127;
+    } else if (type == PN_Q4_1) {
+        memset(b + pn_q4_qoff(cols), 0xFF, (size_t)nb * PN_QK / 2);
+    } else if (type == PN_Q4_0) {
+        memset(b + pn_q40_qoff(cols), 0xFF, (size_t)nb * PN_QK / 2);
+    } else if (type == PN_Q4_K) {
+        for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++)
+            memset(b + (size_t)sb * PN_Q4K_BB + 16, 0xFF, 128);
+    } else {                                    /* q6_k: ql and qh, 63 everywhere */
+        for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++)
+            memset(b + (size_t)sb * PN_Q6K_BB, 0xFF, 192);
+    }
+}
+
+/* Every shape, on the path in use, into o[5 * T * rows]. */
+static void dot_shapes(float *o, uint32_t type, uint32_t cols, uint32_t rows, uint32_t T,
+                       const char *w, const pn_act8 *aT, const pn_act8 *a1, void *scratch) {
+    size_t rb = pn_row_bytes(type, cols), n = (size_t)T * rows;
+    const uint32_t cuts[] = { 1, 3, 4, 7, 8, 9, rows / 2 + 1, rows };
+    pn_k_gemm_i8(o, rows, 0, rows, w, rb, type, cols, aT, scratch);
+    uint32_t prev = 0;
+    for (unsigned i = 0; i < sizeof cuts / sizeof cuts[0]; i++) {
+        uint32_t r1 = cuts[i] > rows ? rows : cuts[i];
+        if (r1 <= prev) continue;
+        pn_k_gemm_i8(o + n, rows, prev, r1, w, rb, type, cols, aT, scratch);
+        prev = r1;
+    }
+    pn_k_gemm_i8_panel(o + 2 * n, rows, 0, rows, w, rb, type, cols, aT, scratch);
+    int32_t list[64];
+    for (uint32_t r = 0; r < rows; r++) list[r] = (int32_t)((r * 7 + 3) % rows);
+    for (uint32_t t = 0; t < T; t++) {
+        pn_k_gemm_i8(o + 3 * n + (size_t)t * rows, 0, 0, rows, w, rb, type, cols,
+                     &a1[t], scratch);
+        pn_k_gemv_rows(o + 4 * n + (size_t)t * rows, list, rows, w, rb, type, cols,
+                       &a1[t], scratch);
+    }
+}
+
+static long g_dot_diff;
+
+static void dot_case(uint32_t type, uint32_t cols, uint32_t T, int extreme) {
+    const uint32_t rows = 13;
+    size_t rb = pn_row_bytes(type, cols), n = (size_t)T * rows;
+    char *w = pn_alloc(rb * rows);
+    for (uint32_t r = 0; r < rows; r++) {
+        make_row(w + r * rb, type, cols);
+        if (extreme) extreme_row(w + r * rb, type, cols);
+    }
+    uint32_t bstride = cols / PN_QK + 1;
+    float *x = pn_alloc((size_t)T * cols * sizeof(float));
+    for (size_t i = 0; i < (size_t)T * cols; i++)
+        x[i] = extreme ? (frand() < 0 ? -1.0f : 1.0f) : frand() * 2.0f;
+    int8_t *qT = pn_alloc((size_t)T * cols), *q1 = pn_alloc((size_t)T * cols);
+    float *dT = pn_alloc((size_t)T * bstride * 4), *sT = pn_alloc((size_t)T * bstride * 4);
+    float *d1 = pn_alloc((size_t)T * bstride * 4), *s1 = pn_alloc((size_t)T * bstride * 4);
+    exact_quant(x, cols, T, type, T, qT, dT, sT, bstride);
+    exact_quant(x, cols, T, type, 1, q1, d1, s1, bstride);
+    pn_act8 aT = { qT, dT, sT, cols, bstride, T };
+    pn_act8 *a1 = pn_alloc((size_t)T * sizeof(pn_act8));
+    for (uint32_t t = 0; t < T; t++)
+        a1[t] = (pn_act8){ q1 + (size_t)t * cols, d1 + (size_t)t * bstride,
+                           s1 + (size_t)t * bstride, cols, bstride, 1 };
+    void *scratch = pn_alloc(pn_k_scratch_bytes(cols) + 64);
+    float *o0 = pn_alloc(5 * n * 4), *oi = pn_alloc(5 * n * 4);
+
+    const char *base = pn_k_dot(0), *name;
+    dot_shapes(o0, type, cols, rows, T, w, &aT, a1, scratch);
+    for (int i = 1; (name = pn_k_dot(i)); i++) {
+        dot_shapes(oi, type, cols, rows, T, w, &aT, a1, scratch);
+        size_t f = 0;
+        long d = bits_differ(oi, o0, 5 * n, &f);
+        if (d) {
+            static const char *shape[5] = { "chunk", "cuts", "panel", "col", "rows" };
+            printf("  FAIL dot %s against %s: %-5s cols %5u T %3u%s: %ld/%zu differ"
+                   " (%s t=%zu r=%zu %.9g vs %.9g)\n", name, base, pn_type_name(type),
+                   cols, T, extreme ? " extreme" : "", d, 5 * n,
+                   shape[f / n], f % n / rows, f % rows, oi[f], o0[f]);
+            g_bad++;
+        }
+        g_dot_diff += d;
+    }
+    pn_k_dot(0);
+
+    free(w); free(x); free(qT); free(q1); free(dT); free(sT); free(d1); free(s1);
+    free(a1); free(scratch); free(o0); free(oi);
+}
+
+static void check_dots(void) {
+    const char *chosen = pn_k_dot(-1), *name;
+    int n = 0;
+    printf("int8 dot: %s chosen; this CPU runs", chosen);
+    for (int i = 0; (name = pn_k_dot(i)); i++, n++) printf(" %s", name);
+    printf("\n");
+    if (n > 1) {
+        const uint32_t Ts[] = { 1, 3, 8, 9, 64, 129 };
+        const uint32_t w32[] = { 32, 160, 576, 2048 };
+        const uint32_t wK[]  = { 256, 768, 2048 };
+        const uint32_t ty32[] = { PN_Q8_0, PN_Q4_1, PN_Q4_0 };
+        const uint32_t tyK[]  = { PN_Q4_K, PN_Q6_K };
+        int cases = 0;
+        for (int e = 0; e < 2; e++)
+            for (unsigned t = 0; t < sizeof Ts / sizeof Ts[0]; t++) {
+                for (unsigned y = 0; y < 3; y++)
+                    for (unsigned w = 0; w < sizeof w32 / sizeof w32[0]; w++, cases++)
+                        dot_case(ty32[y], w32[w], Ts[t], e);
+                for (unsigned y = 0; y < 2; y++)
+                    for (unsigned w = 0; w < sizeof wK / sizeof wK[0]; w++, cases++)
+                        dot_case(tyK[y], wK[w], Ts[t], e);
+            }
+        printf("int8 dot: %d other path%s against %s, %d cases x 5 shapes: %ld values differ\n",
+               n - 1, n > 2 ? "s" : "", pn_k_dot(0), cases, g_dot_diff);
+    }
+    /* back to the one this CPU was given, for whatever runs after this */
+    for (int i = 0; (name = pn_k_dot(i)); i++)
+        if (!strcmp(name, chosen)) break;
+}
+
 /* --------------------------------------------------------- other ops --- */
 
 static void check_dequant(uint32_t type, uint32_t cols) {
@@ -1634,6 +1767,7 @@ int main(int argc, char **argv) {
     if (exact_only) {
         printf("backend: %s\n", pn_backend_name);
         check_exact();
+        check_dots();
         if (argc > 1) check_file(argv[1]);
         printf("%s: %d failures\n", g_bad ? "FAIL" : "ok", g_bad);
         return g_bad != 0;
@@ -1781,6 +1915,7 @@ int main(int argc, char **argv) {
     check_delta_chunk(3, 10, 4);       /* lanes past the last vector */
     check_rope_all();
     check_exact();
+    check_dots();
     if (argc > 1) check_file(argv[1]);
 
     printf("%s: %d failures\n", g_bad ? "FAIL" : "ok", g_bad);

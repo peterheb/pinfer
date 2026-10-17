@@ -1362,6 +1362,9 @@ void pn_k_gemv_rows(float *out, const int32_t *rows, uint32_t n,
                                   cols, a->q, a->d, a->s, ab, deint);
 }
 
+/* One int8 dot on ARMv8.0: SMULL/SMLAL into int16, drained by SADALP. */
+const char *pn_k_dot(int i) { return i <= 0 ? "smlal" : NULL; }
+
 static inline float pn_dotf(const float *x, const float *y, uint32_t n) {
     float32x4_t a0 = vdupq_n_f32(0), a1 = a0, a2 = a0, a3 = a0;
     uint32_t i = 0;
