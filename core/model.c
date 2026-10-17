@@ -312,6 +312,7 @@ void pn_model_load(pn_model *m, const char *path) {
         m->img_start = (int32_t)pn_param_u32(m, "image.start");
         m->img_end   = (int32_t)pn_param_u32(m, "image.end");
     }
+    m->img_grid = pn_has_param(m, "rope_mrope_t");
 
     m->tok = pn_tok_load((const char *)m->map + m->hdr.tok_off, m->hdr.tok_size,
                          m->pretok_id);

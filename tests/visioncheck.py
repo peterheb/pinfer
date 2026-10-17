@@ -57,6 +57,13 @@ TIE = {"f32": 0.05, "q": 0.5}
 # float32 file the 0.8B q6_k is 0.054 on plain text and 0.078 after an image.
 TOL_TOP1_Q = 0.5
 FLIPS_Q = 0.15
+# Gemma 4 E2B's shipped file is coarser text (q6_k with w_gate at q4_k), and
+# a picture finds more in it than in Qwen's q6_k: measured (2026-10-16, avx2,
+# six cases) 0.55-0.72 and 9-21% of clear positions, nearly all at the
+# image's own tokens (0.07-0.50 after the image). A row in the wrong place -
+# the fixtures' two 18 x 15 pictures' rows swapped - reads 4.1-4.5 and 68-76%,
+# so its own limits still sit four times under that.
+TOL_Q_BY_CHECKPOINT = {"gemma-4-E2B-it": (1.0, 0.30)}
 MISSING = 10.0      # nats: a gap past this is "not in pinfer's top 20" anyway
 
 bad = 0
@@ -85,7 +92,7 @@ def is_f32(model):
     return "f32" in os.path.basename(model)
 
 
-def check(pinfer, model, ref, case, tmp, data_pad):
+def check(pinfer, model, ref, case, tmp, data_pad, checkpoint=""):
     kind = "f32" if is_f32(model) else "q"
     name = "%s %s" % (os.path.basename(model), case["name"])
     path = os.path.join(tmp, "m.json")
@@ -137,10 +144,11 @@ def check(pinfer, model, ref, case, tmp, data_pad):
         n = t["n"] + im["n"]
         top1 = (t["top1"] * t["n"] + im["top1"] * im["n"]) / max(n, 1)
         flips, clear = t["flips"] + im["flips"], t["clear"] + im["clear"]
-        if top1 > TOL_TOP1_Q or flips > FLIPS_Q * clear:
+        tol, fl = TOL_Q_BY_CHECKPOINT.get(checkpoint, (TOL_TOP1_Q, FLIPS_Q))
+        if top1 > tol or flips > fl * clear:
             fail(name, "logits: mean |dlogp| of transformers' best %.4f (tolerance %.2f), "
                        "best token differs at %d of %d clear positions"
-                 % (top1, TOL_TOP1_Q, flips, clear))
+                 % (top1, tol, flips, clear))
         stats = ("after the image mean |dlogp| of the best %.4f, %d/%d clear best tokens differ; "
                  "at the pads %.4f, %d/%d" % (t["top1"], t["flips"], t["clear"],
                                               im["top1"], im["flips"], im["clear"]))
@@ -181,7 +189,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         for model in models:
             for case in data["cases"]:
-                check(pinfer, model, ref, case, tmp, data["image_token_id"])
+                check(pinfer, model, ref, case, tmp, data["image_token_id"], data["checkpoint"])
     if bad:
         print("visioncheck: %d failure(s)" % bad)
         sys.exit(1)

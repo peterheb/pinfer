@@ -307,6 +307,10 @@ static void advance(pn_ctx *c, uint32_t n) {
 
 int pn_ctx_rewind(pn_ctx *c, uint32_t pos) {
     if (pos > c->pos || !pos_is_state(c, pos)) return 0;
+    /* To where it already is, nothing moves - pn_gen asks this to learn
+     * whether the model rewinds at all - and an image recorded for the
+     * prompt about to go in, at or past c->pos, is not one to forget. */
+    if (pos == c->pos) return 1;
     c->pos = pos;
     images_forget(c, pos);
     pn_act_drop(c);   /* the int8 copy describes an activation from the future */
@@ -452,9 +456,12 @@ void pn_snap_free(pn_snap *s) {
 /* ------------------------------------------------------------- images -- */
 
 /* An image is a run of pad tokens whose input rows come from the encoder
- * instead of the token table, and whose positions are a grid rather than a
- * line. The rule for the positions is transformers' get_rope_index for
- * Qwen3.5 (Qwen3_5Model.get_rope_index), which is the spec:
+ * instead of the token table. On Gemma 4 that is all it is: its tokens take
+ * the next positions in line, as transformers' Gemma4Model gives them
+ * (position_ids is an arange), and its rope has no other kind. On Qwen3.5
+ * the positions are a grid rather than a line (m->img_grid), and the rule
+ * for them is transformers' get_rope_index (Qwen3_5Model.get_rope_index),
+ * which is the spec:
  *
  *   - text gets (p, p, p), one on from the token before it;
  *   - an image whose pad run starts where text position s would have gone
@@ -499,9 +506,23 @@ void pn_ctx_add_image(pn_ctx *c, uint32_t at, const pn_image_embeds *e) {
 /* The chunk at slots p0.. : every image column's input row, and every
  * column's (t, h, w) into c->mpos. Returns whether any column's position is
  * not its slot, which is all pn_rope needs to know to take the table row it
- * always took. */
+ * always took - never, on a model whose images are in line. */
 static int image_columns(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t p0) {
     pn_model *m = c->m;
+    if (!m->img_grid) {
+        for (uint32_t t = 0, i = 0; t < T; t++) {
+            uint32_t slot = p0 + t;
+            while (i < c->n_img && c->img[i].at + c->img[i].n <= slot) i++;
+            if (i == c->n_img || slot < c->img[i].at) continue;
+            if (tokens[t] != m->img_pad)
+                pn_die("slot %u is image row %u but holds token %d, not the pad %d",
+                       slot, slot - c->img[i].at, tokens[t], m->img_pad);
+            memcpy(c->x + (size_t)t * m->hidden,
+                   c->img[i].rows + (size_t)(slot - c->img[i].at) * m->hidden,
+                   m->hidden * sizeof(float));
+        }
+        return 0;
+    }
     if (!c->mpos) c->mpos = pn_alloc((size_t)c->chunk * sizeof *c->mpos);
     int64_t delta = 0;            /* position - slot, from the images wholly before */
     uint32_t i = 0;
@@ -1708,8 +1729,20 @@ static float *encode(pn_ctx *c, const int32_t *tokens, uint32_t n) {
     size_t H = m->hidden;
     float *X = pn_alloc((size_t)n * H * sizeof(float));
     embed_rows(m, X, tokens, n);
+    /* an image's rows over its pads', and nothing else: an encoder's images
+     * are in line (EmbeddingGemma 2), so no position moves */
+    if (c->n_img && m->img_grid) pn_die("%s: an encoder with grid image positions", m->hdr.name);
+    for (uint32_t i = 0; i < c->n_img; i++) {
+        const pn_ctx_image *im = &c->img[i];
+        if (im->at + im->n > n) pn_die("embed: image rows past the input");
+        for (uint32_t k = 0; k < im->n; k++)
+            if (tokens[im->at + k] != m->img_pad)
+                pn_die("slot %u is image row %u but holds token %d, not the pad %d",
+                       im->at + k, k, tokens[im->at + k], m->img_pad);
+        memcpy(X + (size_t)im->at * H, im->rows, (size_t)im->n * H * sizeof(float));
+    }
     c->bidir_n = n;
-    c->mpos_on = 0;               /* an encoder takes no images */
+    c->mpos_on = 0;
     for (uint32_t l = 0; l < m->n_layers; l++) {
         for (int sweep = n > c->chunk ? 0 : 1; sweep < 2; sweep++) {
             c->kv_only = sweep == 0;
@@ -1730,10 +1763,16 @@ static float *encode(pn_ctx *c, const int32_t *tokens, uint32_t n) {
 }
 
 void pn_embed(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
+    pn_embed_images(c, tokens, n, NULL, NULL, 0, out);
+}
+
+void pn_embed_images(pn_ctx *c, const int32_t *tokens, uint32_t n,
+                     const pn_image_embeds *e, const uint32_t *at, int n_img, float *out) {
     pn_model *m = c->m;
     if (n == 0) pn_die("embed: no tokens");
     if (n > c->max_ctx) pn_die("embed: %u tokens > context %u", n, c->max_ctx);
     pn_ctx_reset(c);
+    for (int i = 0; i < n_img; i++) pn_ctx_add_image(c, at[i], &e[i]);
     if (!m->bidir) {
         pn_prefill(c, tokens, n);
         /* the same norm pn_forward feeds the lm_head, into the caller's row */
@@ -1744,6 +1783,7 @@ void pn_embed(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
      * (sentence-transformers' include_prompt), summed in double; then the
      * projection, which is linear and so commutes with the mean. */
     float *X = encode(c, tokens, n);
+    images_forget(c, 0);              /* read; the next input brings its own */
     size_t H = m->hidden;
     double *acc = pn_alloc(H * sizeof(double));
     float *row = pn_alloc(H * sizeof(float));

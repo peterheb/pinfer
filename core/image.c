@@ -445,6 +445,23 @@ int pn_image_embed(pn_model *m, const pn_image *img, pn_image_embeds *out,
 
 /* --------------------------------------------------------- placeholder -- */
 
+char *pn_image_marker(const pn_model *m) {
+    if (m->img_pad < 0) return NULL;
+    /* one piece at a time: pn_tok_piece may hand back the same buffer */
+    const int32_t id[3] = { m->img_start, m->img_pad, m->img_end };
+    char *s = NULL;
+    size_t n = 0;
+    for (int i = 0; i < 3; i++) {
+        const char *p = pn_tok_piece(m->tok, id[i]);
+        size_t k = p ? strlen(p) : 0;
+        if (!(s = realloc(s, n + k + 1))) pn_die("out of memory");
+        memcpy(s + n, p ? p : "", k);
+        n += k;
+        s[n] = 0;
+    }
+    return s;
+}
+
 int pn_image_expand(const pn_model *m, int32_t *toks, int n, int cap,
                     const pn_image_embeds *e, int n_img, uint32_t *at,
                     const char **why) {

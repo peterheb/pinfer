@@ -11,8 +11,12 @@
     python3 tests/visionsample.py nll    a.jsonl b.jsonl
 
 SET is the directory tests/visionset.py built: set.jsonl and img/*.ppm.
+The checkpoint is Qwen3.5 or Gemma 4 (E2B, E4B): --hf-dir's config.json
+says which, and with it the processor, the pixels' layout, the template's
+image placeholder and the stop tokens (Model, make_pixels). Qwen3.5's
+budget is --max-pixels, Gemma 4's --max-tokens.
 
-`sample` has transformers' Qwen3.5 in float32 on the GPU (TF32 off) answer
+`sample` has transformers' model in float32 on the GPU (TF32 off) answer
 each image's open prompt by pure sampling - temperature 1, top_p 1, top_k 0,
 up to 256 tokens, through the checkpoint's chat template with thinking off,
 the engine's default (the 4B's and 9B's templates default to on) - with a
@@ -156,10 +160,69 @@ def fnv_digest(rgb):
     return "%016x" % x
 
 
+def family(hf_dir):
+    """"gemma4" or "qwen35": whose processor and template the set is run through."""
+    mt = json.load(open(os.path.join(hf_dir, "config.json"))).get("model_type", "")
+    return "gemma4" if mt == "gemma4" else "qwen35"
+
+
+# Gemma 4 lays an image out as transformers' Gemma4ImageProcessor does: the
+# patches as rows of q / 255 (the model takes 2x - 1 itself), each (row,
+# column, channel), raster order, padded to the budget's patch count; and
+# beside them each patch's (column, row), -1 for padding. That pair takes the
+# place of Qwen's (pixel_values, image_grid_thw) everywhere below.
+
+def gemma_hf_pixels(max_tokens):
+    from transformers.models.gemma4.image_processing_pil_gemma4 import Gemma4ImageProcessorPil
+    proc = Gemma4ImageProcessorPil(max_soft_tokens=max_tokens, patch_size=16, pooling_kernel_size=3)
+
+    def fn(rgb):
+        from PIL import Image
+        out = proc(images=[Image.fromarray(rgb)], return_tensors="np")
+        return out["pixel_values"].astype(np.float32), out["image_position_ids"]
+    fn.tag = "hf-pil max_soft_tokens=%d" % max_tokens
+    return fn
+
+
+def gemma_pinfer_pixels(hf_dir, max_tokens):
+    """The engine's preprocessing through its reference (ref_gemma4_vision),
+    in the processor's layout."""
+    from pinfer_tools import ref_gemma4_vision as G
+    cfg = G.hf_config(json.load(open(os.path.join(hf_dir, "config.json"))), max_tokens)
+
+    def fn(rgb):
+        small, _, (ph, pw) = G.preprocess(rgb, cfg)
+        pv = G.patchify((small.astype(np.float64) * 0.00392156862745098).astype(np.float32), 16)
+        n, full = pv.shape[0], max_tokens * 9
+        i = np.arange(n)
+        pos = np.full((full, 2), -1, np.int64)
+        pos[:n, 0], pos[:n, 1] = i % pw, i // pw
+        pad = np.zeros((full, pv.shape[1]), np.float32)
+        pad[:n] = pv
+        return pad[None], pos[None]
+    fn.tag = "pinfer pinfer_tools.ref_gemma4_vision max_tokens=%d" % max_tokens
+    return fn
+
+
+def gemma_unpatch(pv, pos):
+    """pixel_values back to the resized uint8 image: q / 255 rounds back to q."""
+    p = pos[0]
+    ok = p[:, 0] >= 0
+    pw, ph = int(p[ok, 0].max()) + 1, int(p[ok, 1].max()) + 1
+    x = pv[0, :ph * pw].reshape(ph, pw, 16, 16, 3).transpose(0, 2, 1, 3, 4)
+    return np.clip(np.rint(x.reshape(ph * 16, pw * 16, 3) * 255.0), 0, 255).astype(np.uint8)
+
+
 def make_pixels(a):
-    if a.pixels == "hf":
-        return hf_pixels(a.hf_dir, a.max_pixels)
-    return pinfer_pixels(a.hf_dir, a.max_pixels, a.pinfer_module)
+    if family(a.hf_dir) == "gemma4":
+        fn = gemma_hf_pixels(a.max_tokens) if a.pixels == "hf" else \
+            gemma_pinfer_pixels(a.hf_dir, a.max_tokens)
+        fn.unpatch = gemma_unpatch
+        return fn
+    fn = hf_pixels(a.hf_dir, a.max_pixels) if a.pixels == "hf" else \
+        pinfer_pixels(a.hf_dir, a.max_pixels, a.pinfer_module)
+    fn.unpatch = unpatch
+    return fn
 
 
 # --------------------------------------------------------------- model ----
@@ -177,15 +240,29 @@ class Model:
         self.torch = torch
         self.device = device
         self.tok = AutoTokenizer.from_pretrained(hf_dir)
-        # loaded straight onto the device: a float32 4B is 18 GB, more than the host may spare
-        self.model = AutoModelForImageTextToText.from_pretrained(
-            hf_dir, dtype={"f32": torch.float32, "bf16": torch.bfloat16}[dtype],
-            device_map=device).eval()
+        # loaded straight onto the device: a float32 4B is 18 GB, more than the host may spare;
+        # through the host when the venv has no accelerate, which device_map needs
+        dt = {"f32": torch.float32, "bf16": torch.bfloat16}[dtype]
+        try:
+            self.model = AutoModelForImageTextToText.from_pretrained(
+                hf_dir, dtype=dt, device_map=device).eval()
+        except ValueError:
+            self.model = AutoModelForImageTextToText.from_pretrained(
+                hf_dir, dtype=dt).to(device).eval()
         self.tag = "transformers %s%s" % (dtype, "" if device == "cuda" else " on " + device)
         cfg = json.load(open(os.path.join(hf_dir, "config.json")))
-        self.merge = cfg["vision_config"]["spatial_merge_size"]
-        self.stop = [self.tok.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|endoftext|>")]
-        self.pad_id = self.tok.convert_tokens_to_ids("<|image_pad|>")
+        self.gemma = cfg.get("model_type") == "gemma4"
+        if self.gemma:
+            # the template writes <|image|>; the processor widens it to the
+            # run between the markers (Gemma4Processor.replace_image_token)
+            self.merge = cfg["vision_config"]["pooling_kernel_size"]
+            self.stop = [self.tok.convert_tokens_to_ids(t) for t in ("<turn|>", "<eos>")]
+            self.pad_tok, self.pad_id = "<|image|>", cfg["image_token_id"]
+        else:
+            self.merge = cfg["vision_config"]["spatial_merge_size"]
+            self.stop = [self.tok.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|endoftext|>")]
+            self.pad_tok = "<|image_pad|>"
+            self.pad_id = self.tok.convert_tokens_to_ids(self.pad_tok)
         if fake_quant:
             n = round_trip_vision(self.model, fake_quant)
             self.tag += ", vision Linear weights through %s (%d matrices)" % (fake_quant, n)
@@ -200,19 +277,25 @@ class Model:
         return self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True,
                                             enable_thinking=False)
 
-    def inputs(self, text, pv, thw):
-        n = int(np.prod(thw[0])) // (self.merge * self.merge)
-        rendered = self.prompt(text)
-        assert rendered.count("<|image_pad|>") == 1, rendered
-        ids = self.tok(rendered.replace("<|image_pad|>", "<|image_pad|>" * n),
-                       add_special_tokens=False)["input_ids"]
+    def inputs(self, text, pv, aux):
+        """aux is Qwen's image_grid_thw or Gemma's image_position_ids."""
         t = self.torch
+        rendered = self.prompt(text)
+        assert rendered.count(self.pad_tok) == 1, rendered
+        if self.gemma:
+            n = int((aux[0][:, 0] >= 0).sum()) // (self.merge * self.merge)
+            run = "<|image>" + self.pad_tok * n + "<image|>"
+            img = dict(image_position_ids=t.from_numpy(np.asarray(aux, np.int64)).to(self.device))
+        else:
+            n = int(np.prod(aux[0])) // (self.merge * self.merge)
+            run = self.pad_tok * n
+            img = dict(image_grid_thw=t.from_numpy(np.asarray(aux, np.int64)).to(self.device))
+        ids = self.tok(rendered.replace(self.pad_tok, run), add_special_tokens=False)["input_ids"]
         return rendered, n, dict(
             input_ids=t.tensor([ids], device=self.device),
             attention_mask=t.ones(1, len(ids), dtype=t.long, device=self.device),
             mm_token_type_ids=t.tensor([[int(i == self.pad_id) for i in ids]], device=self.device),
-            pixel_values=t.from_numpy(pv).to(self.device),
-            image_grid_thw=t.from_numpy(np.asarray(thw, np.int64)).to(self.device))
+            pixel_values=t.from_numpy(pv).to(self.device), **img)
 
     def generate(self, x, sample, max_new, seed=None):
         t = self.torch
@@ -252,7 +335,8 @@ def round_trip_vision(model, type_name):
     n = 0
     with torch.no_grad():
         for name, mod in model.named_modules():
-            if ".visual." not in "." + name + "." or not isinstance(mod, torch.nn.Linear):
+            if not any(t in "." + name + "." for t in (".visual.", ".vision_tower.")) \
+                    or not isinstance(mod, torch.nn.Linear):
                 continue
             w = mod.weight.detach().float().cpu().numpy()
             q = kquant.quantize_rows(w, t)
@@ -361,7 +445,7 @@ def run_sample(a):
         for i, it in enumerate(items):
             rgb = read_ppm(os.path.join(a.set, "img", it["file"]))
             pv, thw = px(rgb)
-            small = unpatch(pv, thw)
+            small = px.unpatch(pv, thw)
             for prompt in it["prompts"]:
                 rendered, n, x = m.inputs(prompt, pv, thw)
                 seed = seed_for(it["file"], prompt)
@@ -371,7 +455,8 @@ def run_sample(a):
                 f.write(json.dumps(dict(
                     file=it["file"], category=it["category"], prompt=prompt, rendered=rendered,
                     pixels=px.tag, resized=[small.shape[1], small.shape[0]], digest=fnv_digest(small),
-                    grid_thw=[int(v) for v in thw[0]], image_tokens=n, seed=seed,
+                    grid=[small.shape[0] // (16 * m.merge), small.shape[1] // (16 * m.merge)],
+                    image_tokens=n, seed=seed,   # grid: the merged or pooled grid, rows x columns
                     answer=m.tok.decode(ids, skip_special_tokens=True), answer_ids=ids,
                     stopped=stopped, hf_nll=[round(v, 6) for v in nll]), ensure_ascii=False) + "\n")
                 f.flush()
@@ -395,7 +480,7 @@ def run_greedy(a):
         for i, it in enumerate(items):
             rgb = read_ppm(os.path.join(a.set, "img", it["file"]))
             pv, thw = px(rgb)
-            small = unpatch(pv, thw)
+            small = px.unpatch(pv, thw)
             for qq in it["questions"]:
                 _, n, x = m.inputs(qq["question"] + SUFFIX, pv, thw)
                 ids, _ = m.generate(x, False, MAX_NEW_GREEDY)
@@ -425,7 +510,7 @@ def run_teacher(a):
     with open(a.out, "w", encoding="utf-8") as f:
         for r in rows:
             pv, thw = px(read_ppm(os.path.join(a.set, "img", items[r["file"]]["file"])))
-            if fnv_digest(unpatch(pv, thw)) != r["digest"]:
+            if fnv_digest(px.unpatch(pv, thw)) != r["digest"]:
                 sys.exit("%s: these pixels are not the ones the answer was sampled from "
                          "(%s against %s)" % (r["file"], px.tag, r["pixels"]))
             _, _, x = m.inputs(r["prompt"], pv, thw)
@@ -572,7 +657,9 @@ def main(argv=None):
                        help="transformers' dtype: bf16, the checkpoint's own, when f32 does not fit")
         p.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
         p.add_argument("--pixels", choices=("hf", "pinfer"), default="hf")
-        p.add_argument("--max-pixels", type=int, default=262144)
+        p.add_argument("--max-pixels", type=int, default=262144, help="Qwen3.5: the budget")
+        p.add_argument("--max-tokens", type=int, default=280,
+                       help="Gemma 4: the budget, its processor's max_soft_tokens")
         p.add_argument("--pinfer-module", default="pinfer_tools.ref_qwen35_vision")
         p.add_argument("--out", default=None, required=name == "teacher",
                        help="default SET/ref/{samples,greedy}.jsonl")

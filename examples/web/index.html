@@ -568,11 +568,22 @@ let pending = [];                            // [{jpeg, w, h, file}] for the nex
 const ppmOf = new Map();                     // JPEG data URL -> PPM data URL
 const origOf = new Map();                    // JPEG data URL -> the file's own data URL
 
-// Qwen2-VL's smart_resize: the nearest multiple on each side, then scaled
-// into the budget keeping the aspect. A size it returns is one the engine's
-// resize maps to itself.
+// The engine's own resize rule, which /v1/models names: Qwen2-VL's
+// smart_resize (the nearest multiple on each side, then scaled into the
+// budget keeping the aspect) or Gemma 4's aspect-ratio-preserving one
+// (scaled to the budget's area, each side floored to a multiple). A size
+// either returns is one the engine's resize maps to itself.
 function fit(w, h, v) {
-  const f = v.multiple, near = x => Math.max(f, Math.round(x / f) * f);
+  const f = v.multiple;
+  if (v.resize === "aspect_ratio_preserving") {
+    const k = Math.sqrt(v.max_pixels / (w * h));
+    let H = Math.floor(k * h / f) * f, W = Math.floor(k * w / f) * f;
+    const most = v.max_pixels / f;            // a side of one cell, the other capped
+    if (!H) { H = f; W = Math.min(Math.floor(w / h) * f, most); }
+    else if (!W) { W = f; H = Math.min(Math.floor(h / w) * f, most); }
+    return [Math.max(W, f), Math.max(H, f)];
+  }
+  const near = x => Math.max(f, Math.round(x / f) * f);
   let W = near(w), H = near(h);
   if (W * H > v.max_pixels) {
     const b = Math.sqrt(w * h / v.max_pixels);

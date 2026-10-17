@@ -555,7 +555,8 @@ check-image: $(B)tests/imagecheck$(EXE)
 # checkpoints (2026-10-15), too long for every `make check`:
 #   make check-vision-enc VISION_ENC_MODELS="qwen3.5-2b.pnf:Qwen3.5-2B \
 #     qwen3.5-4b.pnf:Qwen3.5-4B qwen3.5-9b.pnf:Qwen3.5-9B"
-VISION_ENC_MODELS := qwen3.5-0.8b.pnf:Qwen3.5-0.8B
+VISION_ENC_MODELS := qwen3.5-0.8b.pnf:Qwen3.5-0.8B gemma-4-e2b.pnf:gemma-4-E2B-it \
+  embeddinggemma-2.pnf:embeddinggemma-2
 
 check-vision-enc: $(B)tests/visenc$(EXE)
 	@set -e; py="$(PYTHON)"; ran=0; \
@@ -665,19 +666,35 @@ check-det: pinfer
 VISION_DIR ?= $(HOME)/pinfer-models/tmp/vision/text
 VISION_TEXT_ONLY := smollm2-135m.pnf
 
+#
+# The same for Gemma 4 E2B from GEMMA_VISION_DIR (its fixtures and an f32
+# file, 19 GB, beside the shipped one), and EmbeddingGemma 2's image
+# embeddings against sentence-transformers' (tests/visionembed.py, from
+# VISION_EMBED_DIR) on the shipped file. Each set is <dir>:<files>, an f32
+# file first, the one people run last.
+GEMMA_VISION_DIR ?= $(HOME)/pinfer-models/tmp/gemma-vision/text-e2b
+VISION_EMBED_DIR ?= $(HOME)/pinfer-models/tmp/gemma-vision/emb-eg2
+VISION_SETS := $(VISION_DIR):qwen3.5-0.8b-f32.pnf,qwen3.5-0.8b.pnf \
+  $(GEMMA_VISION_DIR):gemma-4-e2b-f32.pnf,gemma-4-e2b.pnf
+
 check-vision: pinfer $(B)tests/snapcheck$(EXE) $(B)tests/imagecheck$(EXE)
-	@set -e; d="$(VISION_DIR)"; \
-	if [ ! -f "$$d/cases.json" ]; then \
-	  echo "check: no $$d/cases.json (tests/visionref.py writes it) - skipping check-vision"; exit 0; fi; \
+	@set -e; \
 	if ! command -v python3 >/dev/null 2>&1; then echo "check-vision: no python3 - skipping"; exit 0; fi; \
-	have=""; for f in qwen3.5-0.8b-f32.pnf qwen3.5-0.8b.pnf; do \
-	  [ -f "$$d/$$f" ] && have="$$have $$d/$$f"; done; \
-	if [ -z "$$have" ]; then echo "check: no image-capable file in $$d - skipping check-vision"; exit 0; fi; \
-	python3 tests/visioncheck.py ./pinfer "$$d" $$have; \
-	t=""; [ -f "$(MODELS)/$(VISION_TEXT_ONLY)" ] && t="$(MODELS)/$(VISION_TEXT_ONLY)"; \
-	last=`echo $$have | awk '{print $$NF}'`; \
-	./$(B)tests/snapcheck$(EXE) "$$last"; \
-	python3 tests/visionserve.py ./pinfer "$$d" "$$last" $$t --imagecheck ./$(B)tests/imagecheck$(EXE)
+	for s in $(VISION_SETS); do \
+	  d="$${s%%:*}"; files=`echo "$${s#*:}" | tr , ' '`; \
+	  if [ ! -f "$$d/cases.json" ]; then \
+	    echo "check: no $$d/cases.json (tests/visionref.py writes it) - skipping it"; continue; fi; \
+	  have=""; for f in $$files; do [ -f "$$d/$$f" ] && have="$$have $$d/$$f"; done; \
+	  if [ -z "$$have" ]; then echo "check: no image-capable file in $$d - skipping it"; continue; fi; \
+	  python3 tests/visioncheck.py ./pinfer "$$d" $$have; \
+	  t=""; [ -f "$(MODELS)/$(VISION_TEXT_ONLY)" ] && t="$(MODELS)/$(VISION_TEXT_ONLY)"; \
+	  last=`echo $$have | awk '{print $$NF}'`; \
+	  ./$(B)tests/snapcheck$(EXE) "$$last"; \
+	  python3 tests/visionserve.py ./pinfer "$$d" "$$last" $$t --imagecheck ./$(B)tests/imagecheck$(EXE); \
+	done; \
+	d="$(VISION_EMBED_DIR)"; m="$(MODELS)/embeddinggemma-2.pnf"; \
+	if [ -f "$$d/embed.json" ] && [ -f "$$m" ]; then python3 tests/visionembed.py check ./pinfer "$$d" "$$m"; \
+	else echo "check: no $$d/embed.json or $$m - skipping the image embeddings"; fi
 
 # The adapters the examples ship, each loaded by the engine onto the base it
 # names. A .pna records its base's payload digest and core/adapters.c refuses

@@ -44,19 +44,25 @@
         "file": "embeddinggemma-2.pnf",
         "weight_type": "q8_0",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q8_0 --embed q6_k",
-        "size_bytes": 266432256,
-        "size_mb": 266.4,
+        "recipe": "convert --type q8_0 --embed q6_k --vision-type q8_0",
+        "size_bytes": 448783296,
+        "size_mb": 448.8,
         "bytes_by_type": {
-          "f32": 1908832,
+          "f32": 22757472,
           "q6_k": 110100480,
-          "q8_0": 144834560
+          "q8_0": 306311168
         },
         "imatrix": null,
-        "payload_sha256": "7d4aa2d1247663383f25e24c5a408f55741c0d2979c43e18ed30b52971fe1fe8",
-        "converter": "pinfer-tools 0.2.0 9c66f2b",
-        "converted": "2026-10-08",
-        "pinfer_min": "0.2.0"
+        "payload_sha256": "3436ecda74f50fc915c5f4fa6d19b1a7425cb51c5925047c2bdf6c9e0846fab0",
+        "converter": "pinfer-tools 0.2.0 7cbce06",
+        "converted": "2026-10-16",
+        "pinfer_min": "0.2.0",
+        "vision": {
+          "weight_type": "q8_0",
+          "max_tokens": 280,
+          "bytes": 182325248,
+          "reason": "q8_0: over tests/visionset.py's 220 pictures, least cosine 0.99815 (mean 0.99982) to the f32 tower's vectors, and of 370 text-to-picture queries (330 COCO captions, 40 OCR lines, the query prompt) one ranks another picture first; recall@1 93.8% against f32's 93.5%. 7.17 s a picture on pi5-8gb against f32's 23.06 s; q6_k (0.99755) and q4_k (0.98286, 5 queries changed) are slower. README, 'Gemma 4's image encoder, measured on what it is for'."
+        }
       },
       "geometry": {
         "layers": 24,
@@ -80,7 +86,7 @@
         "embed_min_cosine_vs_fp32": 0.99963,
         "retrieval_top1_same_as_fp32_pct": 100.0
       },
-      "notes": "An embedding model, not a chat model: EmbeddingGemma 2's text tower (Gemma 4 block, bidirectional, 5 sliding layers of radius 512 to 1 full), mean pooling, a 512->768 projection, unit norm, Matryoshka 768/512/256/128. Vision and audio towers not converted. Prompts on both sides, in the file's metadata and on /v1/models: embed.query_prompt 'task: search result | query: ', embed.document_prompt 'title: none | text: '; the client prepends them. q8_0 body with the 262144-row embedding at q6_k because that is the smallest build indistinguishable from fp32 on tests/stsbcheck.py --retrieval (309 STS-B queries, query/document prompts): top-1 document the same as the fp32 checkpoint for 100% of queries, 0.001% of clear orderings flipped, min cosine 0.99899, against 99.35% / 0.064% for a q4_k table and 99.03% / 0.049% for a q6_k body; STS-B pair cosines flip 0.00% for every build down to q4_k and could not separate them. 33 MB smaller than plain q8_0 at the same speed. pi5.embed_tok_s is examples/rag.py's 20 passages with the document prompt (517 tokens) through `pinfer embed` on pi5c, tree 60b72a2, page cache dropped, median of seven: 751.7 ms; bare (401 tokens) 620.0 ms, against Qwen3-Embedding's 383 tokens in 1558.8 ms on the same board and tree. Pi 4B (pi4b, gcc 12.2): 3698.3 ms, 140 tok/s. Peak RSS 226 MB. embed_min_cosine_vs_fp32 is tests/embedcheck.py against sentence-transformers 6.1 fp32."
+      "notes": "An embedding model, not a chat model: EmbeddingGemma 2's text tower (Gemma 4 block, bidirectional, 5 sliding layers of radius 512 to 1 full), mean pooling, a 512->768 projection, unit norm, Matryoshka 768/512/256/128. Audio tower not converted. Prompts on both sides, in the file's metadata and on /v1/models: embed.query_prompt 'task: search result | query: ', embed.document_prompt 'title: none | text: '; the client prepends them. q8_0 body with the 262144-row embedding at q6_k because that is the smallest build indistinguishable from fp32 on tests/stsbcheck.py --retrieval (309 STS-B queries, query/document prompts): top-1 document the same as the fp32 checkpoint for 100% of queries, 0.001% of clear orderings flipped, min cosine 0.99899, against 99.35% / 0.064% for a q4_k table and 99.03% / 0.049% for a q6_k body; STS-B pair cosines flip 0.00% for every build down to q4_k and could not separate them. 33 MB smaller than plain q8_0 at the same speed. pi5.embed_tok_s is examples/rag.py's 20 passages with the document prompt (517 tokens) through `pinfer embed` on pi5c, tree 60b72a2, page cache dropped, median of seven: 751.7 ms; bare (401 tokens) 620.0 ms, against Qwen3-Embedding's 383 tokens in 1558.8 ms on the same board and tree. Pi 4B (pi4b, gcc 12.2): 3698.3 ms, 140 tok/s. Peak RSS 226 MB. embed_min_cosine_vs_fp32 is tests/embedcheck.py against sentence-transformers 6.1 fp32. Since 2026-10-16 the file carries the image tower at q8_0 (+182.3 MB): `pinfer embed --image`, and /v1/embeddings content parts, give image vectors in the text's space, cosine 0.9998 and better to sentence-transformers fp32; the text tensors are byte-identical, so text vectors are the same bits."
     },
     {
       "id": "gemma-4-e2b",
@@ -111,19 +117,26 @@
         "file": "gemma-4-e2b.pnf",
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_k --lmhead q6_k --promote ple_gate,ple_proj,ple_up,w_down,w_up,wk,wo,wq,wv",
-        "size_bytes": 3068037952,
-        "size_mb": 3068.0,
+        "recipe": "convert --type q4_k --lmhead q6_k --promote ple_gate,ple_proj,ple_up,w_down,w_up,wk,wo,wq,wv --vision-type q8_0",
+        "size_bytes": 3251245184,
+        "size_mb": 3251.2,
         "bytes_by_type": {
-          "f32": 1162380,
+          "f32": 22012812,
           "q4_k": 1613168640,
-          "q6_k": 1444101120
+          "q6_k": 1444101120,
+          "q8_0": 162312192
         },
         "imatrix": null,
-        "payload_sha256": "97da2ae1d4875809ef024b1ee470d5ed4d197e25d576ed712dc22d1a7b941962",
-        "converter": "pinfer-tools 0.2.0 cfbd914",
-        "converted": "2026-10-08",
-        "pinfer_min": "0.2.0"
+        "payload_sha256": "ffaa64d675e51626366ccfc7a68b3d6fd621b4147a5438fe684ba245e875cece",
+        "converter": "pinfer-tools 0.2.0 7cbce06",
+        "converted": "2026-10-16",
+        "pinfer_min": "0.2.0",
+        "vision": {
+          "weight_type": "q8_0",
+          "max_tokens": 280,
+          "bytes": 183162624,
+          "reason": "q8_0: +0.32% nll against the f32 tower (t 3.49, 220 images, 40631 answer tokens sampled from transformers fp32), 4 answers lost and 4 gained of 419 (75.4% either way), 7.51 s to encode 280 tokens on pi5-8gb against the f32 tower's 23.17 s. Only the f32 tower reads as itself; q6_k is +0.66% (t 6.70) and slower, q4_k +3.14%. Budget 280, the checkpoint's: 140 answers 69.9% (34 lost / 11 gained), 560 answers 79.7% (13 / 31, scene text and screens) for 30.7 s an image with prefill against 11.7 s. README, 'Gemma 4's image encoder, measured on what it is for'."
+        }
       },
       "geometry": {
         "layers": 35,
@@ -145,7 +158,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 1.19
       },
-      "notes": "A chat model: Gemma 4 E2B's text decoder (35 layers of 1536, 5 sliding layers of 512 to 1 full, the last 20 reading layer 13's or 14's KV cache, a double-wide MLP on those, a per-layer token table, final logit softcap 30); image and audio towers not converted. Ships as --type q4_k with every per-layer class but w_gate promoted to q6_k, the tied head at q6_k and the 262144 x 35 x 256 token table at q4_k: 3068.0 MB, of which the 1321.2 MB table is never streamed (core's cold tensor: a token reads one 5040-byte row, so it stays on the storage) and 1737.2 MB is read a token. ppl_vs_f32_pct is measured on chat, not prose: eight multi-turn conversations the model wrote itself (transformers fp32, pure sampling), paired nll against an f32 build, mean of the eight slices, t over slices: +1.19% (t 2.24); q8_0 +0.33%, q6_k +0.74%, q6_k body with the q4_k table +0.92%, plain q4_k (wv/w_down at q6_k) +12.83% (t 7.43); null control (q8_0 weights, fp32 vs int8 activations) -0.18%. Per class at q4_k: w_up +3.67%, ple_up +3.00%, wo +2.28%, wq +0.60%, ple_gate +0.54%, ple_proj +0.28%, w_gate +0.26%, wk +0.22%. On raw prose this IT model reads perplexity 27-330 and the builds swing +-12% a slice, so prose cannot rank them. Parity: an f32 file against transformers fp32 is within 0.026 of a logit on a chat prompt and 0.19 over 2100 tokens (argmax 2099/2100, the miss a 0.0024 tie); greedy 120- and 150-token answers byte-identical. pi5: pi5c, branch gemma4-chat 60742eb, README protocol, spread under 0.8%, peak RSS 1.93 GB with 3.55 GB available; the 8 GB board off microSD reads 58.6 / 7.3 / 7.9 tok/s. Pi 4B (pi4b, gcc 12.2): 12.9 / 2.2 / 2.4 tok/s, peak RSS 1.94 GB. Card sampling in the file: temperature 1.0, top_p 0.95, top_k 64, repeat 1.0; --think puts <|think|> in a system turn."
+      "notes": "A chat model: Gemma 4 E2B's text decoder (35 layers of 1536, 5 sliding layers of 512 to 1 full, the last 20 reading layer 13's or 14's KV cache, a double-wide MLP on those, a per-layer token table, final logit softcap 30); audio tower not converted. Ships as --type q4_k with every per-layer class but w_gate promoted to q6_k, the tied head at q6_k and the 262144 x 35 x 256 token table at q4_k: 3068.0 MB, of which the 1321.2 MB table is never streamed (core's cold tensor: a token reads one 5040-byte row, so it stays on the storage) and 1737.2 MB is read a token. ppl_vs_f32_pct is measured on chat, not prose: eight multi-turn conversations the model wrote itself (transformers fp32, pure sampling), paired nll against an f32 build, mean of the eight slices, t over slices: +1.19% (t 2.24); q8_0 +0.33%, q6_k +0.74%, q6_k body with the q4_k table +0.92%, plain q4_k (wv/w_down at q6_k) +12.83% (t 7.43); null control (q8_0 weights, fp32 vs int8 activations) -0.18%. Per class at q4_k: w_up +3.67%, ple_up +3.00%, wo +2.28%, wq +0.60%, ple_gate +0.54%, ple_proj +0.28%, w_gate +0.26%, wk +0.22%. On raw prose this IT model reads perplexity 27-330 and the builds swing +-12% a slice, so prose cannot rank them. Parity: an f32 file against transformers fp32 is within 0.026 of a logit on a chat prompt and 0.19 over 2100 tokens (argmax 2099/2100, the miss a 0.0024 tie); greedy 120- and 150-token answers byte-identical. pi5: pi5c, branch gemma4-chat 60742eb, README protocol, spread under 0.8%, peak RSS 1.93 GB with 3.55 GB available; the 8 GB board off microSD reads 58.6 / 7.3 / 7.9 tok/s. Pi 4B (pi4b, gcc 12.2): 12.9 / 2.2 / 2.4 tok/s, peak RSS 1.94 GB. Card sampling in the file: temperature 1.0, top_p 0.95, top_k 64, repeat 1.0; --think puts <|think|> in a system turn. Since 2026-10-16 the file carries the image tower at q8_0 (+183.2 MB, the same tower E4B carries); the text tensors are byte-identical but for the per-layer token table's row for the image token, now the pad's, which is what transformers reads at an image position, and text logits hash the same. After an image the shipped text reads +2.74% against f32 text (t 15.58) and +2.53% against q8_0 text, on the f32 tower."
     },
     {
       "id": "gemma-4-e4b",
@@ -176,19 +189,26 @@
         "file": "gemma-4-e4b.pnf",
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_k --lmhead q6_k --promote ple_gate,ple_proj,ple_up,w_down,w_gate,wk,wo,wq,wv",
-        "size_bytes": 5122920384,
-        "size_mb": 5122.9,
+        "recipe": "convert --type q4_k --lmhead q6_k --promote ple_gate,ple_proj,ple_up,w_down,w_gate,wk,wo,wq,wv --vision-type q8_0",
+        "size_bytes": 5306963200,
+        "size_mb": 5307.0,
         "bytes_by_type": {
-          "f32": 2269352,
+          "f32": 23119784,
           "q4_k": 2204762112,
-          "q6_k": 2906265600
+          "q6_k": 2906265600,
+          "q8_0": 163147776
         },
         "imatrix": null,
-        "payload_sha256": "7cac39a35e40481129003d4bb2ddd95674ece45953e256522c322b58702439a7",
-        "converter": "pinfer-tools 0.2.0 79e709e",
-        "converted": "2026-10-10",
-        "pinfer_min": "0.2.0"
+        "payload_sha256": "ff9539e706cbbb6b8259368d9670f079a9ae50fd20acca56ec0ad286cac00c4f",
+        "converter": "pinfer-tools 0.2.0 7cbce06",
+        "converted": "2026-10-16",
+        "pinfer_min": "0.2.0",
+        "vision": {
+          "weight_type": "q8_0",
+          "max_tokens": 280,
+          "bytes": 183998208,
+          "reason": "q8_0, the same tower E2B ships (the checkpoints' tower tensors are the same bytes): +0.13% nll against the f32 tower (t 3.51, 220 images, 41179 answer tokens sampled from transformers bf16), 2 answers lost and 5 gained of 419, 7.38 s to encode 280 tokens on pi5-8gb against the f32 tower's ~23 s; q6_k +0.35% (t 6.22), q4_k +1.38%. E4B reads each rung at 40-53% of what E2B does, in the same order. Budget 280, E2B's measurement. README, 'Gemma 4's image encoder, measured on what it is for'."
+        }
       },
       "geometry": {
         "layers": 42,
@@ -211,7 +231,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 1.14
       },
-      "notes": "A chat model: Gemma 4 E4B's text decoder (42 layers of 2560, two KV heads, 5 sliding layers of 512 to 1 full, the last 18 reading layer 22's or 23's KV cache, a 10240-wide MLP on every layer, a per-layer token table, final logit softcap 30); image and audio towers not converted. Ships as --type q4_k with every per-layer class but w_up promoted to q6_k, the tied head at q6_k and the 262144 x 42 x 256 token table at q4_k: 5122.9 MB, of which the 1585.4 MB table is never streamed and 3527.9 MB is read a token. ppl_vs_f32_pct is on eight multi-turn chats the model wrote itself (transformers fp32, pure sampling, E2B's 64 user turns), paired nll against an f32 build, mean of the eight slices, t over slices: +1.14% (t 4.58); q8_0 +0.25%, q6_k body with the q4_k table +0.73%, E2B's recipe (w_gate at q4_k instead) +1.72%, w_gate and w_up at q4_k +2.09%, plain q4_k +11.61% (t 7.12); null control (q8_0 weights, fp32 vs int8 activations) -0.15%. Per class at q4_k against the q6_k body: ple_up +6.95%, w_gate +0.98%, wo +0.96%, wk +0.89%, wq +0.43%, w_up +0.41%, ple_gate +0.10%, ple_proj -0.04% - w_up and w_gate swap places against E2B. A q6_k table measured +0.60% worse (t 9.31) than q4_k on the shipping body although its rows are closer to bf16; unexplained, recorded. Parity: an f32 file against transformers fp32 is within 0.056 of a logit on a chat prompt; over 2100 tokens of prose mean relative rms 4.1e-4, argmax 2099/2100 (the miss a 0.0034 tie); greedy 150-token answers byte-identical. pi5_8gb: README protocol, spread under 0.9%; -c 8192 reads 29.5 / 3.6 / 3.9 tok/s at 3.87 GB peak, and 16384 tokens prefilled in one window peak at 4.00 GB. Not run on a 4 GB board: 3528 MB is streamed a token against 3.6 GB free on the Pi 4B. Card sampling in the file: temperature 1.0, top_p 0.95, top_k 64, repeat 1.0; --think puts <|think|> in a system turn."
+      "notes": "A chat model: Gemma 4 E4B's text decoder (42 layers of 2560, two KV heads, 5 sliding layers of 512 to 1 full, the last 18 reading layer 22's or 23's KV cache, a 10240-wide MLP on every layer, a per-layer token table, final logit softcap 30); audio tower not converted. Ships as --type q4_k with every per-layer class but w_up promoted to q6_k, the tied head at q6_k and the 262144 x 42 x 256 token table at q4_k: 5122.9 MB, of which the 1585.4 MB table is never streamed and 3527.9 MB is read a token. ppl_vs_f32_pct is on eight multi-turn chats the model wrote itself (transformers fp32, pure sampling, E2B's 64 user turns), paired nll against an f32 build, mean of the eight slices, t over slices: +1.14% (t 4.58); q8_0 +0.25%, q6_k body with the q4_k table +0.73%, E2B's recipe (w_gate at q4_k instead) +1.72%, w_gate and w_up at q4_k +2.09%, plain q4_k +11.61% (t 7.12); null control (q8_0 weights, fp32 vs int8 activations) -0.15%. Per class at q4_k against the q6_k body: ple_up +6.95%, w_gate +0.98%, wo +0.96%, wk +0.89%, wq +0.43%, w_up +0.41%, ple_gate +0.10%, ple_proj -0.04% - w_up and w_gate swap places against E2B. A q6_k table measured +0.60% worse (t 9.31) than q4_k on the shipping body although its rows are closer to bf16; unexplained, recorded. Parity: an f32 file against transformers fp32 is within 0.056 of a logit on a chat prompt; over 2100 tokens of prose mean relative rms 4.1e-4, argmax 2099/2100 (the miss a 0.0034 tie); greedy 150-token answers byte-identical. pi5_8gb: README protocol, spread under 0.9%; -c 8192 reads 29.5 / 3.6 / 3.9 tok/s at 3.87 GB peak, and 16384 tokens prefilled in one window peak at 4.00 GB. Not run on a 4 GB board: 3528 MB is streamed a token against 3.6 GB free on the Pi 4B. Card sampling in the file: temperature 1.0, top_p 0.95, top_k 64, repeat 1.0; --think puts <|think|> in a system turn. Since 2026-10-16 the file carries the image tower at q8_0 (+184.0 MB, E2B's tower); the text tensors are byte-identical but for the per-layer token table's row for the image token, now the pad's, and text logits hash the same. After an image the shipped text reads +1.50% against q8_0 text (t 14.06), on the f32 tower."
     },
     {
       "id": "granite-4.0-1b",

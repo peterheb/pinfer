@@ -64,7 +64,12 @@ holds a JPEG with an EXIF orientation and an alpha PNG to the PPM of the
 pixels the engine reads out of them, on the real encoder: the same logits
 from `pinfer logits --image`, the same answer from the server, and a
 follow-up that sends the PPM where the first turn sent the file keeps the
-image from the prefix cache.
+image from the prefix cache. It runs on Gemma 4 E2B's fixtures as well as
+Qwen3.5's; there the cache also keeps the replayed answer's own K and V,
+which the decode kernels wrote and a cold prefill writes with the prompt's,
+so on a quantised file the follow-up is held to the same answer within 0.25
+of a logprob rather than to the bit (text only, gemma-4-e2b.pnf: -0.834
+against -0.872; the f32 file agrees to the last place shown).
 
 ## The Python half: a model and the checkpoint it came from
 
@@ -234,6 +239,22 @@ answer, `--image-tokens N` for another budget. The f32 file (f32 text, f32
 tower) reproduces transformers' nll of its own answers to +0.00002 nats (t
 0.68); README's "Qwen3.5's image encoder, measured on what it is for" has
 the ladder this chose the shipped tower and budget from.
+
+The same commands run Gemma 4 E2B and E4B: `--hf-dir`'s config says which,
+and with it Gemma4ImageProcessor's layout, the template's `<|image|>`
+widened between `<|image>` and `<image|>`, the stop tokens, and the budget
+as `--max-tokens` (the processor's `max_soft_tokens`, 280 by default)
+rather than `--max-pixels`.
+
+**`visionembed.py`** — EmbeddingGemma 2's image embeddings against
+sentence-transformers (`ref`, once, needs torch), and through `pinfer embed
+--image` and `/v1/embeddings` content parts (`check`, standard library, in
+`make check-vision`): the cosine of each vector to its reference, whether
+each caption still ranks its own picture first, and the server's vectors
+the CLI's to the bit. `ladder` measures a tower's quant on the set above:
+every picture's cosine to the f32 tower's vector, and text-to-image
+retrieval with the 66 photographs' COCO captions and the OCR pictures'
+lines as queries against all 220.
 
 On this set the nll is the sharper instrument: at `q4_k` the answers churn
 both ways (14 lost, 9 gained of 419) while the nll reads t 11. And the

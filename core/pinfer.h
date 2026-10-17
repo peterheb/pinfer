@@ -196,6 +196,10 @@ typedef struct pn_model {
      * tokens either side of the run. -1 when the file has no such params,
      * and then it takes no images (pn_model_image_tokens). */
     int32_t  img_pad, img_start, img_end;
+    /* Whether an image's tokens take grid positions (Qwen3.5's mrope, which
+     * has an axis for each) or the next positions in line like any other
+     * token (Gemma 4, whose rope has one). From the rope_mrope_* params. */
+    int      img_grid;
 
     /* The image encoder, when the file carries one (its v.* params and
      * tensors) and its arch knows how to run it; NULL otherwise, and then
@@ -484,6 +488,11 @@ void pn_image_embeds_free(pn_image_embeds *e);
  * file has no encoder. */
 int  pn_vision_geometry(const pn_model *m, uint32_t *min_pixels,
                         uint32_t *max_pixels, uint32_t *multiple);
+/* Which rule takes a picture to that size, by the name of the transformers
+ * function it is: "smart_resize" (Qwen3.5: each side to the nearest
+ * multiple, then scaled into the budget) or "aspect_ratio_preserving"
+ * (Gemma 4: scaled to the budget, each side floored to a multiple). */
+const char *pn_vision_resize(const pn_model *m);
 
 /* The file has the image.* params: positions and pad tokens for an image's
  * rows. Necessary for image input, and what pn_model_has_vision adds an
@@ -531,6 +540,15 @@ int  pn_image_expand(const pn_model *m, int32_t *toks, int n, int cap,
  * recorded at or past `at`, so a prompt's images are given in order, after
  * any rewind and before the forward. Dies on a file with no image params. */
 void pn_ctx_add_image(pn_ctx *c, uint32_t at, const pn_image_embeds *e);
+/* pn_embed of an input with images in it: image i's rows go in at slots
+ * at[i], where the input holds its pads (pn_image_expand gave both).
+ * EmbeddingGemma 2 embeds a picture this way. */
+void pn_embed_images(pn_ctx *c, const int32_t *tokens, uint32_t n,
+                     const pn_image_embeds *e, const uint32_t *at, int n_img, float *out);
+/* What one image is in an input's text: the start marker, one pad and the
+ * end marker, as the tokenizer writes them - the string pn_image_expand
+ * widens. The caller frees it. NULL for a file with no image.* params. */
+char *pn_image_marker(const pn_model *m);
 
 /* The merged grid an image of w x h pixels will be encoded at under the
  * current budget, without encoding it, so a chat layer can size its run of
@@ -547,9 +565,12 @@ uint32_t pn_vision_budget(const pn_model *m);
 /* ----------------------------------------------------------------- arch -- */
 
 struct pn_vision;
-/* What an arch adds to run its image encoder (core/vision.h): bind the v.*
- * tensors, say what grid an image gets, and encode one. */
+struct pn_vit_block;
+/* What an arch adds to run its image encoder (core/vision.h): the shape of
+ * its blocks, then the two ends - bind the rest of the v.* tensors, say what
+ * grid an image gets, and encode one. */
 typedef struct pn_vision_arch {
+    const struct pn_vit_block *block;
     void (*bind)(pn_model *m, struct pn_vision *v);
     int  (*grid)(const pn_model *m, uint32_t w, uint32_t h, uint32_t *rw, uint32_t *rh,
                  uint32_t *gh, uint32_t *gw);
@@ -652,6 +673,7 @@ void pn_layernorm_row(float *out, const float *x, const float *w, const float *b
 void pn_add_bias(pn_ctx *c, float *x, const pn_tensor *b, uint32_t T);
 void pn_gelu_tanh(pn_ctx *c, float *a, size_t n);   /* a = gelu(a), tanh form */
 void pn_gelu(pn_ctx *c, float *a, size_t n);        /* a = gelu(a), erf form */
+void pn_clamp(pn_ctx *c, float *a, float lo, float hi, size_t n);  /* a = min(max(a, lo), hi) */
 /* a[i] *= s */
 void pn_scale(pn_ctx *c, float *a, float s, size_t n);
 /* attn[T][n_heads*head_dim] *= sigmoid(gate[T][n_heads]) per head */
