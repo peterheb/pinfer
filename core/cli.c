@@ -265,7 +265,8 @@ static void usage(void) {
 "  --raw       feed the prompt verbatim, no chat template\n"
 "  --json      the answer is one valid JSON value and nothing else; with\n"
 "              --think the reasoning stays prose and only the answer is JSON\n"
-"              (on `pinfer logits` the same word means JSON output instead)\n"
+"              (on `pinfer logits` and `pinfer bench` the same word means\n"
+"              JSON output instead: bench writes one record, its lines to stderr)\n"
 "  --think     let the model reason first, where the template has a block\n"
 "  --think-budget N  close the reasoning block after N tokens and answer\n"
 "  --reasoning-effort low|medium|high  read by Granite 4.2 (\"low\" only) and\n"
@@ -1114,6 +1115,102 @@ static const char bench_text[] =
 "it that small is that every number it prints can be traced to the line that "
 "produced it.\n";
 
+/* What one bench run measured, for --json. Counts are tokens and times are
+ * milliseconds, as the lines print them; zero means the run did not reach
+ * that part (an encoder has no decode, lookup needs --draft). */
+typedef struct {
+    double weights_mb, head_mb;
+    int    n_pp, n_tg, n_lk, lk_prompt;
+    double pp_ms, tg_ms, prose_ms, lk_ms;
+    long   shortlist, sent_back, accepted, drafted;
+    const char *image;                       /* --image, or NULL */
+    uint32_t img_w, img_h, img_tokens;
+    double enc_ms, enc_first_ms;             /* the steady encode, and the first */
+    int    turn_n;                           /* the turn's prefill, or the vector */
+    double turn_ms;
+} bench_rec;
+
+static void json_put_str(const char *s) {
+    putchar('"');
+    for (; *s; s++) {
+        unsigned char ch = (unsigned char)*s;
+        if (ch == '"' || ch == '\\') printf("\\%c", ch);
+        else if (ch < 0x20) printf("\\u%04x", ch);
+        else putchar(ch);
+    }
+    putchar('"');
+}
+
+static const char *base_name(const char *path) {
+    const char *b = path;
+    for (const char *p = path; *p; p++) if (*p == '/' || *p == '\\') b = p + 1;
+    return b;
+}
+
+static double per_s(int n, double ms) { return ms > 0 ? n * 1000.0 / ms : 0; }
+
+/* bench --json: the run as one JSON object on stdout, while the lines go to
+ * stderr. A script collects records without parsing prose. The engine
+ * reports the file, the build and the speeds; the machine (CPU, RAM, power
+ * mode) is for the script that ran it to add. "schema" changes when a field
+ * changes meaning. */
+static void bench_json(const char *path, const pn_model *m, const pn_ctx *c, const bench_rec *r) {
+    printf("{\"schema\":1,\"model\":{\"name\":");
+    json_put_str(m->hdr.name);
+    printf(",\"file\":");
+    json_put_str(base_name(path));
+    printf(",\"bytes\":%llu,\"digest\":\"", (unsigned long long)m->map_size);
+    for (int i = 0; i < 32; i++) printf("%02x", m->hdr.digest[i]);
+    printf("\",\"arch\":");
+    json_put_str(m->arch->name);
+    printf(",\"type\":");
+    json_put_str(pn_type_name(m->main_type));
+    printf(",\"source\":");
+    json_put_str(src_name(m->hdr.quant_source));
+    printf(",\"encoder\":%s,\"vision\":%s,\"layers\":%u,\"weights_mb\":%.1f,"
+           "\"kv_kb_per_token\":%.1f},",
+           m->bidir ? "true" : "false", pn_model_has_vision(m) ? "true" : "false",
+           m->n_layers, r->weights_mb, pn_kv_bytes_per_token(m) / 1024.0);
+    printf("\"build\":{\"backend\":");
+    json_put_str(pn_backend_name);
+    printf(",\"int8_dot\":");
+    json_put_str(pn_k_dot(-1));
+    printf(",\"cc\":");
+    json_put_str(pn_build_cc);
+    printf(",\"flags\":");
+    json_put_str(pn_build_flags);
+    printf("},\"threads\":%d,\"readers\":%d,\"chunk\":%u,",
+           pn_pool_size(), m->bidir ? 0 : pn_k_gemv_threads(pn_pool_size(), m->main_type),
+           c->chunk);
+    printf("\"%s\":{\"tokens\":%d,\"ms\":%.1f,\"tok_s\":%.2f}",
+           m->bidir ? "encode" : "prefill", r->n_pp, r->pp_ms, per_s(r->n_pp, r->pp_ms));
+    if (r->n_tg) {
+        printf(",\"decode\":{\"tokens\":%d,\"ms\":%.1f,\"tok_s\":%.2f}",
+               r->n_tg, r->tg_ms, per_s(r->n_tg, r->tg_ms));
+        printf(",\"decode_prose\":{\"tokens\":%d,\"ms\":%.1f,\"tok_s\":%.2f,"
+               "\"head\":\"%s\",\"shortlist\":%ld,\"sent_back\":%ld}",
+               r->n_tg, r->prose_ms, per_s(r->n_tg, r->prose_ms),
+               r->head_mb > 0 ? "two-stage" : "exact", r->shortlist, r->sent_back);
+    }
+    if (r->n_lk)
+        printf(",\"lookup\":{\"prompt\":%d,\"tokens\":%d,\"ms\":%.1f,\"tok_s\":%.2f,"
+               "\"accepted\":%ld,\"drafted\":%ld}",
+               r->lk_prompt, r->n_lk, r->lk_ms, per_s(r->n_lk, r->lk_ms), r->accepted, r->drafted);
+    if (r->image && r->img_tokens) {
+        printf(",\"image\":{\"file\":");
+        json_put_str(base_name(r->image));
+        printf(",\"width\":%u,\"height\":%u,\"tokens\":%u,\"encode_ms\":%.1f,"
+               "\"encode_first_ms\":%.1f,\"%s\":{\"tokens\":%d,\"ms\":%.1f},"
+               "\"%s\":%.2f}",
+               r->img_w, r->img_h, r->img_tokens, r->enc_ms, r->enc_first_ms,
+               m->bidir ? "embed" : "turn", r->turn_n, r->turn_ms,
+               m->bidir ? "vector_s" : "first_token_s", (r->enc_ms + r->turn_ms) / 1000.0);
+    } else if (r->image) {
+        printf(",\"image\":null");
+    }
+    printf("}\n");
+}
+
 /* bench --image F: what a picture costs before the answer's first token.
  * The encoder runs twice, because the warm-up leaves the tower out (it
  * waits for an image) and the first encode reads it in off the disk; the
@@ -1121,7 +1218,7 @@ static const char bench_text[] =
  * picture's rows, as the CLI and serve build it; on an encoder (EmbeddingGemma
  * 2) the picture's vector instead, the picture alone as `pinfer embed --image`
  * takes it. */
-static void bench_image(pn_model *m, pn_ctx *c, const char *path) {
+static void bench_image(pn_model *m, pn_ctx *c, const char *path, FILE *tx, bench_rec *r) {
     uint8_t *rgb;
     uint32_t w, h;
     char why[400];
@@ -1160,15 +1257,18 @@ static void bench_image(pn_model *m, pn_ctx *c, const char *path) {
     const char *bad = "";
     n = n > cap ? -1 : pn_image_expand(m, toks, n, cap, &e, 1, &at, &bad);
     if (n < 0) pn_die("bench: %s", *bad ? bad : "the picture's turn does not fit the context");
-    printf("image      : %u x %u -> %u tokens, encode %7.1f ms (%.1f ms the first, "
-           "reading the tower in)\n", w, h, e.n, ms[1], ms[0]);
+    fprintf(tx, "image      : %u x %u -> %u tokens, encode %7.1f ms (%.1f ms the first, "
+            "reading the tower in)\n", w, h, e.n, ms[1], ms[0]);
+    r->img_w = w; r->img_h = h; r->img_tokens = e.n;
+    r->enc_ms = ms[1]; r->enc_first_ms = ms[0];
     if (m->bidir) {
         float *v = pn_alloc((size_t)m->embed_dim * sizeof(float));
         double t0 = pn_time_ms();
         pn_embed_images(c, toks, (uint32_t)n, &e, &at, 1, v);
         double pp = pn_time_ms() - t0;
-        printf("image embed: %d tok in %7.1f ms  = %8.1f tok/s, so %.1f s a picture's vector\n",
-               n, pp, n * 1000.0 / pp, (ms[1] + pp) / 1000.0);
+        fprintf(tx, "image embed: %d tok in %7.1f ms  = %8.1f tok/s, so %.1f s a picture's vector\n",
+                n, pp, n * 1000.0 / pp, (ms[1] + pp) / 1000.0);
+        r->turn_n = n; r->turn_ms = pp;
         free(v);
         pn_image_embeds_free(&e);
         free(toks);
@@ -1179,8 +1279,9 @@ static void bench_image(pn_model *m, pn_ctx *c, const char *path) {
     double t0 = pn_time_ms();
     pn_forward(c, toks, (uint32_t)n, NULL);
     double pp = pn_time_ms() - t0;
-    printf("image turn : %d tok in %7.1f ms  = %8.1f tok/s, so %.1f s to the first token\n",
-           n, pp, n * 1000.0 / pp, (ms[1] + pp) / 1000.0);
+    fprintf(tx, "image turn : %d tok in %7.1f ms  = %8.1f tok/s, so %.1f s to the first token\n",
+            n, pp, n * 1000.0 / pp, (ms[1] + pp) / 1000.0);
+    r->turn_n = n; r->turn_ms = pp;
     pn_image_embeds_free(&e);
     free(toks);
 }
@@ -1194,6 +1295,8 @@ static int cmd_bench(int argc, char **argv) {
     o.images.n = 0;
     pn_model m; pn_ctx *c;
     load(&m, &c, &o, NEED_ANY);
+    FILE *tx = o.json ? stderr : stdout;
+    bench_rec r = { .image = il.n ? il.src[0] : NULL };
 
     /* PN_BENCH_PP / PN_BENCH_TG shrink either half when only one of them is
      * interesting; the defaults are the numbers the README quotes. */
@@ -1203,10 +1306,10 @@ static int cmd_bench(int argc, char **argv) {
     int32_t *toks = pn_alloc((size_t)(n_pp + 1) * sizeof(int32_t));
     for (int i = 0; i < n_pp; i++) toks[i] = (int32_t)(1000 + (i % 5000)) % (int32_t)m.vocab;
 
-    printf("model      : %s (%s)\n", m.hdr.name, src_name(m.hdr.quant_source));
-    printf("arch       : %s        backend: %s, int8 dot %s\n", m.arch->name,
+    fprintf(tx, "model      : %s (%s)\n", m.hdr.name, src_name(m.hdr.quant_source));
+    fprintf(tx, "arch       : %s        backend: %s, int8 dot %s\n", m.arch->name,
            pn_backend_name, pn_k_dot(-1));
-    printf("build      : %s%s%s\n", pn_build_cc,
+    fprintf(tx, "build      : %s%s%s\n", pn_build_cc,
            *pn_build_flags ? ", " : "", pn_build_flags);
     /* A decode step streams every matrix except the token embedding, which
      * costs one row per token; when the lm_head is tied it is that matrix
@@ -1229,14 +1332,15 @@ static int cmd_bench(int argc, char **argv) {
             else
                 bytes += (double)d->nbytes;
         }
-        printf("weights    : %.1f MB read per %s\n", bytes / 1e6, m.bidir ? "chunk swept" : "token");
+        fprintf(tx, "weights    : %.1f MB read per %s\n", bytes / 1e6, m.bidir ? "chunk swept" : "token");
+        r.weights_mb = bytes / 1e6;
     }
-    if (!m.bidir) printf("readers    : %d of %d threads for decode (%s file)\n",
+    if (!m.bidir) fprintf(tx, "readers    : %d of %d threads for decode (%s file)\n",
            pn_k_gemv_threads(pn_pool_size(), m.main_type), pn_pool_size(),
            pn_type_name(m.main_type));
-    printf("kv / token : %.1f KB over %u layers\n",
+    fprintf(tx, "kv / token : %.1f KB over %u layers\n",
            pn_kv_bytes_per_token(&m) / 1024.0, m.n_layers);
-    printf("chunk      : %u prompt columns at a time\n", c->chunk);
+    fprintf(tx, "chunk      : %u prompt columns at a time\n", c->chunk);
 
     /* An encoder (EmbeddingGemma 2) is a prefill and nothing else: it reads
      * its input both ways, so there is no next token to decode, and
@@ -1250,12 +1354,14 @@ static int cmd_bench(int argc, char **argv) {
         double t0 = pn_time_ms();
         pn_embed(c, toks, (uint32_t)n_pp, v);
         double pp = pn_time_ms() - t0;
-        printf("encode     : %d tok in %7.1f ms  = %8.1f tok/s\n", n_pp, pp, n_pp * 1000.0 / pp);
-        printf("decode     : none, an encoder writes no tokens\n");
+        fprintf(tx, "encode     : %d tok in %7.1f ms  = %8.1f tok/s\n", n_pp, pp, n_pp * 1000.0 / pp);
+        r.n_pp = n_pp; r.pp_ms = pp;
+        fprintf(tx, "decode     : none, an encoder writes no tokens\n");
         if (il.n && !pn_model_has_vision(&m))
-            printf("image      : none, this file has no vision tower\n");
+            fprintf(tx, "image      : none, this file has no vision tower\n");
         else if (il.n)
-            bench_image(&m, c, il.src[0]);
+            bench_image(&m, c, il.src[0], tx, &r);
+        if (o.json) bench_json(o.model, &m, c, &r);
         free(v); free(toks);
         pn_ctx_free(c);
         pn_model_free(&m);
@@ -1271,8 +1377,9 @@ static int cmd_bench(int argc, char **argv) {
     for (int i = 0; i < n_tg; i++) pn_forward(c, &t, 1, NULL);
     double tg = pn_time_ms() - t0;
 
-    printf("prefill    : %d tok in %7.1f ms  = %8.1f tok/s\n", n_pp, pp, n_pp * 1000.0 / pp);
-    printf("decode     : %d tok in %7.1f ms  = %8.1f tok/s\n", n_tg, tg, n_tg * 1000.0 / tg);
+    fprintf(tx, "prefill    : %d tok in %7.1f ms  = %8.1f tok/s\n", n_pp, pp, n_pp * 1000.0 / pp);
+    fprintf(tx, "decode     : %d tok in %7.1f ms  = %8.1f tok/s\n", n_tg, tg, n_tg * 1000.0 / tg);
+    r.n_pp = n_pp; r.pp_ms = pp; r.n_tg = n_tg; r.tg_ms = tg;
 
     /* The two lines above are the stream every bench number in README and
      * CLIMB.md was taken on: arbitrary ids, then token 42 sixty-four times,
@@ -1290,11 +1397,12 @@ static int cmd_bench(int argc, char **argv) {
         /* what the head costs a token: the whole sketch and a sixteenth of
          * its rows, where the weights line above counts all of them */
         double head = (double)m.lm_head.rows * pn_row_bytes(m.lm_head.type, m.lm_head.cols);
-        printf("head       : two-stage, %.1f of its %.1f MB a token "
+        fprintf(tx, "head       : two-stage, %.1f of its %.1f MB a token "
                "(a %.1f MB sketch, built in %.0f ms)\n",
                (sk_bytes + head / 16) / 1e6, head / 1e6, sk_bytes / 1e6, sk_ms);
+        r.head_mb = (sk_bytes + head / 16) / 1e6;
     } else {
-        printf("head       : exact\n");
+        fprintf(tx, "head       : exact\n");
     }
     for (int n = 0; n < n_pp; ) {
         int got = pn_tok_encode(m.tok, bench_text, n ? -1 : m.bos_id, toks + n, n_pp - n);
@@ -1317,8 +1425,9 @@ static int cmd_bench(int argc, char **argv) {
     c->shortlist = 0;
     long two, back;
     pn_head_stats(c, &two, &back);
-    printf("decode (prose): %d tok in %7.1f ms  = %8.1f tok/s, %ld through the shortlist, "
+    fprintf(tx, "decode (prose): %d tok in %7.1f ms  = %8.1f tok/s, %ld through the shortlist, "
            "%ld sent back\n", n_tg, tp, n_tg * 1000.0 / tp, two - two0, back - back0);
+    r.prose_ms = tp; r.shortlist = two - two0; r.sent_back = back - back0;
 
     /* What prompt lookup is worth at its best on this board: the text above,
      * with the model asked to repeat it, where the drafter is right almost
@@ -1354,18 +1463,21 @@ static int cmd_bench(int argc, char **argv) {
         int32_t got[PN_CHUNK];
         while (pn_gen_step(g, got, PN_CHUNK) > 0) ;
         pn_gen_finish(g);
-        printf("lookup     : %d tokens, %d in %7.1f ms  = %8.1f tok/s, %ld/%ld accepted\n",
+        fprintf(tx, "lookup     : %d tokens, %d in %7.1f ms  = %8.1f tok/s, %ld/%ld accepted\n",
                ln, g->n_tokens, g->ms_decode,
                g->n_tokens * 1000.0 / (g->ms_decode > 0 ? g->ms_decode : 1),
                g->n_accepted, g->n_drafted);
+        r.lk_prompt = ln; r.n_lk = g->n_tokens; r.lk_ms = g->ms_decode;
+        r.accepted = g->n_accepted; r.drafted = g->n_drafted;
         pn_gen_free(g);
         pn_sampler_free(ls);
         free(lt);
     }
     if (il.n && !pn_model_has_vision(&m))
-        printf("image      : none, this file has no vision tower\n");
+        fprintf(tx, "image      : none, this file has no vision tower\n");
     else if (il.n)
-        bench_image(&m, c, il.src[0]);
+        bench_image(&m, c, il.src[0], tx, &r);
+    if (o.json) bench_json(o.model, &m, c, &r);
     free(toks);
     pn_ctx_free(c);
     pn_model_free(&m);

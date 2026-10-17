@@ -154,8 +154,17 @@ once per token and is bound by the memory system, whose ceiling is
 `--image F` adds what a picture costs before the answer's first token: the
 encode, twice, because the first reads the tower in off the disk (the warm-up
 leaves it out), and the prefill of a one-line question around its tokens; on
-an encoder (EmbeddingGemma 2) the picture's vector instead. A file without a vision tower says so and benches its text, so one command line
-serves a whole shelf of models.
+an encoder (EmbeddingGemma 2) the picture's vector instead. A file without
+a vision tower says so and benches its text, so one command line serves a
+whole shelf of models.
+
+`--json` writes the same run as one JSON record on stdout, with the lines
+above going to stderr: the file (name, size, SHA-256 of its tensors), the
+build (backend, int8 dot product, compiler) and every timing. It reports what
+ran and how fast, not the machine it ran on. `examples/bench-record.sh` adds
+the machine by its parts (CPU, board, RAM, OS, governor, the Pi's throttle
+flags, never a host name) and writes three runs a model to a `.jsonl`, so
+results from different boards can be collected in one place.
 
 **On an 8 GB Pi 5, check the bootloader date before believing a slow number.**
 Raspberry Pi's 2024 SDRAM tuning lets 8 GB parts use the 4 GB refresh timing
