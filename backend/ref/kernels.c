@@ -407,6 +407,9 @@ void pn_k_gemv_rows(float *out, const int32_t *rows, uint32_t n,
                      type, cols, a, scratch);
 }
 
+/* One int8 dot here: the integers, multiplied and added in C. */
+const char *pn_k_dot(int i) { return i <= 0 ? "scalar" : NULL; }
+
 /* The f32 path: the few full-width matrices, and the PN_NO_I8 fallback that
  * the int8 path is measured against. The accumulator is double so that this
  * is the more accurate of the two and a disagreement can be read in one

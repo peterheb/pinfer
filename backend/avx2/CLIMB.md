@@ -1492,3 +1492,184 @@ Paris?", limit 300) goes 191 -> 690 tokens with A3: greedy decoding takes
 another path at a rounding difference, and the case is the one smoke.py
 already records as failing on avx2 (337 tokens, 2026-09-23). With A3 off
 (the scalar softmax) it passes at 191.
+
+# 2026-10-17 — VNNI chosen at run time
+
+The shipped x86 build is `-mavx2 -mfma -mf16c` so that one binary runs on
+every AVX2 machine, and so it never runs the `#ifdef __AVXVNNI__` paths in
+`pn_dot32`, `pn_blk_nib` and `pn_unit_q6`. H5 above priced `-mavxvnni` at
++6.7% of prefill on the 9950X before the H6/H7 panel rewrite, and the N95
+section above measured a `-mavxvnni` build at 8.90 -> 7.95 s of Gemma's
+encode. The aim is one binary that runs `VPDPBUSD` where the CPU has it.
+
+Machines: the 9950X (Zen 5: AVX-VNNI and AVX512-VNNI both), the N95
+(Gracemont, said to have AVX-VNNI: to be confirmed on the box), LENNY
+(Ryzen 7 PRO 8840HS, Zen 4: AVX512-VNNI with VL and no AVX-VNNI).
+
+Hypotheses, written before the edit:
+
+| # | hypothesis |
+|---|---|
+| V1 | **The int8 gemm compiled once per dot product, the pick made from CPUID and XCR0 at the first call.** The integer sums are exact on both paths, so the float out is bit-identical to the `VPMADDUBSW` build and kcheck can hold every path to path 0. Predict prefill +5-10% on the 9950X and the N95 (H5's 6.7%, though the H7 int16 adds in `pn_blk_nib` took part of what VNNI used to win on the four-bit panels), Gemma's encode on the N95 8.9 -> 8.0 s, decode unchanged everywhere (it is bandwidth) |
+| V2 | **The dispatch costs nothing:** one indirect call per gemm call. Predict decode and prefill of the `VPMADDUBSW` path inside the spread of the build before this one |
+| V3 | **The EVEX form at ymm (`AVX512_VNNI` + `AVX512VL`) for Zen 4,** the same `VPDPBUSD` with the other encoding. Zen 4 runs a ymm op at full width, so predict LENNY gains what the 9950X gains from V1. If it is inside LENNY's spread, it is not carried |
+| V4 | **q8_0's prefill panel on VNNI takes the offset trick.** With no int16 stage the weights can go in as w+128 (one XOR at pack time) against the signed activations, and -128 times each block's activation sum, an int32 per block per column computed once per matmul like q6_k's bias, seeds the accumulator. The inner loop loses its VPSIGNB and its separate add: per group per column a broadcast and one VPDPBUSD where it was a broadcast, a VPSIGNB, a VPDPBUSD and a VPADDD. Exact, so bit-identical. Every image tower ships q8_0, so predict the q8_0 panel ~1.5x on VNNI and the towers' encode down by a fifth to a quarter (smollm2-135m, the q8_0 text file, is V1's one non-gain on the 9950X) |
+| V5 | **The VNNI panels walk the block group by group, columns inside.** On the 9950X the EVEX object's prefill reads 0-6% above the VEX object's on the same CPU (q6_k files the most), and the disassembly says why: the VEX gemm has 20 ymm spill slots where the EVEX one, with 32 registers, has none. The panel loads a block's eight weight groups into eight registers and then runs each column through all of them; with VPDPBUSD there is no int16 stage to keep per column, so looping groups outside and columns inside needs one weight register and NC accumulators. Predict the VEX spills gone and VEX prefill level with EVEX on the 9950X, and the N95, which has only VEX, up by as much |
+
+### What detects what
+
+`gemm_i8.c` (the decode dots, the prefill panels, `gemm_i8`) is compiled
+three times, plain, `-mavxvnni` and `-mavx512vnni -mavx512vl`, and
+`kernels.c` calls one through a pointer set by a constructor before `main`:
+
+| path | runs when |
+|---|---|
+| `avx512vnni` (EVEX `VPDPBUSD` at ymm) | max leaf >= 7, OSXSAVE, XCR0 bits 1-2 (xmm, ymm) and 5-7 (opmask, zmm), CPUID.(7,0) EBX bit 16 (AVX512F) and bit 31 (VL) and ECX bit 11 (VNNI) |
+| `avxvnni` (VEX `VPDPBUSD`) | max leaf >= 7, OSXSAVE, XCR0 bits 1-2, CPUID.(7,0).EAX >= 1, CPUID.(7,1) EAX bit 4 |
+| `maddubs` | always |
+
+Any question without a yes is a no. `PN_I8_DOT=<name>` asks for a path for
+an A/B on one binary and is ignored where the CPU lacks it. `bench` prints the
+pick on its backend line (`backend: avx2, int8 dot avxvnni`). The N95 reports
+`avxvnni` (so Gracemont has AVX-VNNI, and runs it), LENNY `avx512vnni`, the
+9950X both. A compiler that does not know a flag (gcc < 11, clang < 12)
+builds without that path (`make DOTS=` builds the plain binary, checked).
+
+The separation is checked as well as the CPUID logic: `tests/isacheck.sh`
+reads the binary's disassembly (GNU objdump, or llvm-objdump for the .exe)
+and fails if any function with an EVEX or `VPDPBUSD` instruction is reached
+from a function without one, or is not one of the two entries. On gcc 15 LTO
+the 9950X build has 8 such functions (14 before V4), all behind the entries;
+the static `-mavxvnni` build of `2283f68` fails it as it should (`mmr_worker`
+reaches `gemm_i8`). It runs in `make check-c` on pinfer and kcheck, and in
+check-win on the .exe files.
+
+### Correctness
+
+Integer sums are exact on every path, so the floats are the same bits.
+kcheck's new `check_dots` runs every path the CPU has against path 0 on
+q8_0, q4_1, q4_0, q4_k and q6_k at T 1, 3, 8, 9, 64 and 129 (past `PN_BT`),
+five shapes each (a chunk, odd cuts, the panel order, a column alone, the
+head's scattered rows), random and with every quant and activation at the
+end of its range: 216 cases, 0 values differ on the 9950X (both VNNI paths),
+the N95 (`kcheck.exe`, avxvnni) and LENNY (`kcheck.exe`, avx512vnni). A
+mutation (VPDPBUSD's operands swapped in the EVEX object) failed all 180
+cases the check had then.
+`logits --all --json --top 10` hashes on smollm2-135m, lfm2.5-350m,
+minicpm5-1b, qwen3.5-0.8b and granite-4.0-1b and `tests/visenc` digests on
+Gemma 4 E2B and Qwen3.5-0.8B are identical on all three paths and to the
+`2283f68` binary. Arithmetic did not change, so no nll was needed.
+
+### Measured
+
+`pinfer bench --no-warm` (PP 512), the variants interleaved and the order
+reversed every other round, medians with (min-max). `base` is `2283f68`'s
+binary; the other columns are one binary of this tree with `PN_I8_DOT`.
+
+**V1 and V2.** The 9950X (WSL2, gcc 15.2, 16 threads, five rounds), the
+V1 binary (before V4):
+
+| file (type) | prefill base | maddubs | avxvnni | avx512vnni | decode base -> avx512vnni |
+|---|---|---|---|---|---|
+| smollm2-135m (q8_0) | 6278 (5977-7383) | 5894 (5801-6214) | 5583 (5486-6381) | 6622 (6458-6750) | 329.4 -> 338.3 |
+| lfm2.5-350m (q4_0) | 4028 (2330-4280) | 4053 | 4674 (+16.0%) | 4745 (+17.8%) | 289.5 -> 289.3 |
+| minicpm5-1b (q4_k) | 1537.5 (763-1588) | 1564.3 | 1846.9 (+20.1%) | 1887.9 (+22.8%) | 104.8 -> 104.5 |
+| llama-3.2-1b (q6_k) | 1127.1 | 1141.4 | 1353.5 (+20.1%) | 1336.8 (+18.6%) | 76.9 -> 77.1 |
+| qwen3.5-2b (q6_k) | 739.6 | 748.1 | 856.7 (+15.8%) | 848.7 (+14.8%) | 39.4 -> 39.6 |
+| granite-4.0-1b (q4_k) | 718.5 | 719.6 | 855.2 (+19.0%) | 851.2 (+18.5%) | 52.6 -> 53.1 |
+
+(Base's low minimums are its first round, which read the files in.) VNNI
+is worth 15-23% of prefill on every four- and six-bit file, three times H5's
+6.7%: the H6/H7 panel is now short enough that the multiply is most of it.
+Decode does not move on this box (it is bandwidth). The dispatch costs
+nothing: `maddubs` is inside base's spread on every file and the logits are
+the same bits. But the q8_0 file did not gain, and the q8_0 panel is what
+every image tower runs: V1 made the towers' encode *slower* on the 9950X
+(Gemma 808 -> 849 ms, Qwen3.5-2B 447 -> 496 ms). The sign trick's two
+`VPSIGNB` and the separate add stay in the loop with VNNI, and a
+`VPDPBUSD` from zero costs what the pair did. That is V4.
+
+**V4: q8_0's offset trick on VNNI. Kept.** The 9950X, three rounds of the
+towers (`--image airliner.jpg`, encode ms) and five of the q8_0 text files:
+
+| file | base | maddubs | V1 avxvnni | V4 avxvnni | V4 avx512vnni |
+|---|---|---|---|---|---|
+| gemma-4-e2b encode | 807.7 (800-808) | 798.1 | 848.8 | 637.2 (626-641, -21.1%) | 648.1 (644-652, -19.8%) |
+| qwen3.5-2b encode | 446.7 (439-463) | 454.9 | 496.4 | 332.3 (322-333, -25.6%) | 324.1 (323-329, -27.4%) |
+| qwen3.5-0.8b encode | 142.2 (139-143) | 144.1 | 150.2 | 109.6 (109-111, -22.9%) | 105.8 (103-111, -25.6%) |
+| smollm2-135m prefill | 6006 (5634-6622) | 6065 | 5519 | 7624 (+26.9%) | 7664 (7161-7847, +27.6%) |
+| smollm2-360m prefill | 2338 (1290-2436) | 2369 | 2221 | 3275 (+40.1%) | 3296 (2884-3336, +41.0%) |
+
+The N95 (Windows 11, llvm-mingw clang 23, 4 threads, three rounds; base
+`2283f68`'s .exe; PP 512 TG 8, Gemma's from `C:\pinfer-bench\e2b` at PP 64):
+
+| file | base | maddubs | V1 avxvnni | V4 avxvnni |
+|---|---|---|---|---|
+| gemma-4-e2b encode ms | 8928.7 (8926-8931) | 8941.9 | 7981.0 (-10.6%) | **7019.0 (7012-7051, -21.4%)** |
+| qwen3.5-2b encode ms | 5515.2 (5510-5526) | 5553.9 | 4766.0 (-13.6%) | **4040.0 (4022-4068, -26.7%)** |
+| qwen3.5-0.8b encode ms | 1725.4 (1683-1745) | 1725.6 | 1501.2 (-13.0%) | **1283.9 (1262-1285, -25.6%)** |
+| gemma-4-e2b prefill | 40.4 (39.8-40.4) | 40.3 | 48.7 | 48.9 (+21.0%) |
+| qwen3.5-2b prefill | 50.3 (49.5-50.4) | 50.1 | 62.6 | 62.1 (+23.5%) |
+| qwen3.5-0.8b prefill | 117.4 (115-118) | 117.4 | 140.8 | 138.6 (+18.1%) |
+| smollm2-135m prefill (q8_0) | 515.6 (515-522) | 515.4 | 639.5 | 727.4 (719-753, +41.1%) |
+| smollm2-360m prefill (q8_0) | 192.4 (192-196) | 193.3 | 231.9 | 281.9 (257-284, +46.5%) |
+
+and the V1 run of the rest (V4 does not touch their kernels):
+lfm2.5-350m 323.5 (316-329) -> 350.5 (344-352, +8.3%), minicpm5-1b 127.7
+(125-128) -> 140.0 (134-140, +9.6%), llama-3.2-1b 87.0 (85-87) -> 98.1
+(96-98, +12.8%), granite-4.0-1b 55.6 (55-56) -> 62.2 (62.2-62.4, +11.9%).
+Decode on every file inside its spread (gemma 9.7 -> 9.7, qwen3.5-2b 11.1 ->
+11.2, minicpm5-1b 28.8 -> 28.6, smollm2-135m 84.9 -> 85.6). Gemma's encode
+is 7.0 s against 8.9; pi5-8gb's is 6.6.
+
+**V3: the EVEX form for Zen 4. Kept.** LENNY (Ryzen 7 PRO 8840HS, Windows
+11, "Best performance" on mains, clang 23, 8 threads, three rounds; the
+laptop's spread is wider than the desktop's):
+
+| file | base | maddubs | V1 avx512vnni | V4 avx512vnni |
+|---|---|---|---|---|
+| gemma-4-e2b encode ms | 3234.6 (3218-3241) | 3210.2 | 2831.7 (-12.5%) | **2314.9 (2293-2351, -28.4%)** |
+| qwen3.5-2b encode ms | 1949.6 (1948-1950) | 1936.5 | 1600.3 (-17.9%) | **1178.6 (1155-1184, -39.5%)** |
+| qwen3.5-0.8b encode ms | 591.4 (591-596) | 593.1 | 276.4 (-53.3%) | **215.5 (213-229, -63.6%)** |
+| gemma-4-e2b prefill | 232.3 (229-239) | 237.5 | 318.6 | 330.6 (+42.3%) |
+| qwen3.5-2b prefill | 320.6 (304-323) | 318.5 | 436.0 | 436.7 (+36.2%) |
+| smollm2-135m prefill (q8_0) | 2103.6 (2094-2432) | 2168.3 | 2674.5 | 3284.7 (3082-3426, +56.1%) |
+| smollm2-360m prefill (q8_0) | 753.7 (714-867) | 739.5 | 962.3 | 1292.5 (1288-1528, +71.5%) |
+
+and V1's text run: lfm2.5-350m 1726 (1663-1778) -> 2087 (2034-2231,
++20.9%), minicpm5-1b 655 (649-710) -> 766 (696-884, +16.9%; a second run
+read 679 -> 666 with ranges overlapping, so call it unresolved),
+llama-3.2-1b 501 (488-503) -> 666 (606-694, +32.7%), qwen3.5-2b 311
+(311-312) -> 447 (434-452, +43.7%), granite-4.0-1b 333 (318-343) -> 353
+(332-357, +6.0%). **Decode moves on LENNY**, unlike on the other two: the
+q6_k files' decode dot is compute-bound at eight Zen 4 threads, and
+llama-3.2-1b reads 53.1 -> 57.1 (+7.5%), qwen3.5-2b 27.2 -> 31.5 (+15.8%),
+gemma-4-e2b 21.5 -> 25.1 (+16.7%), qwen3.5-0.8b 62.6 -> 71.4 (+14.1%); the
+four-bit and q8_0 files are level. `maddubs` against base, six rounds at TG
+64 (V2 on this box): decode 189.6 -> 189.6, 197.2 -> 195.8, 60.3 -> 60.5.
+The 0.8B's tower is the largest single gain here, 2.7x, where the other two
+boxes see a quarter; why Zen 4 gains so much more on the smallest tower was
+not looked into.
+
+The EVEX form is the only VNNI Zen 4 has, it is worth 6-44% of LENNY's
+prefill and a quarter to two thirds of its towers' encode, and it costs one
+more compile of one file: carried.
+
+**Which form where a CPU has both.** The 9950X, the V4 binary, six rounds
+each, `avxvnni` against `avx512vnni` prefill: smollm2-360m -1.3%,
+lfm2.5-350m +1.6%, minicpm5-1b +1.6%, llama-3.2-1b +1.9%, qwen3.5-2b
++6.0% (873-954 against 434-902), gemma-4-e2b +5.5% (637-676 against
+392-635), and again in a second run: qwen3.5-2b +5.7%, gemma +6.0%. The
+EVEX object has 32 ymm registers and no spill slots in the gemm where the
+VEX one has twenty. So `avx512vnni` is preferred where both are present
+(measured on Zen 5 only; on an Intel part with both it is a guess).
+
+**V5: the VEX panel group-outer. Rejected.** Two forms, the second leaving
+the plain object's code byte-identical (the first had moved its FMAs and
+spilled more). On the 9950X: VEX prefill +3.5-5.9% on gemma in one run and
++0.2% in the next, spill slots 20 -> 5 or 15 depending on the form. On the
+N95, the machine VEX matters for, three rounds of each against V4: qwen3.5-2b
+62.4 / 62.8 / 62.4, lfm2.5-350m 353.4 / 358.2 / 363.7, minicpm5-1b 139.3 /
+138.2 / 138.0, smollm2-360m 288.0 / 285.5 / 285.5, Gemma's encode 7078 /
+7066 / 7018 ms: inside the spread. Gracemont's ymm ops are two 128-bit
+halves, and a spill is not what it waits on. Reverted.

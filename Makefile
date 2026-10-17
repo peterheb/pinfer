@@ -193,6 +193,24 @@ VENDOR_SRC := vendor/udecode/udecode.c
 SRC := $(CORE_SRC) $(ARCH_SRC) $(BACK_SRC) $(VENDOR_SRC)
 OBJ := $(SRC:%.c=$(B)%.o)
 
+# avx2's int8 gemm once more for each VPDPBUSD encoding the compiler can
+# emit, beside the plain object BFLAGS builds: backend/avx2/kernels.c picks
+# one at run time from what the CPU says it has, so the one binary still runs
+# on every AVX2 machine. A compiler too old for a flag (gcc < 11 and clang <
+# 12 for -mavxvnni) leaves that path out of the binary rather than failing.
+ifeq ($(BACKEND),avx2)
+  DOT_avxvnni    := -mavxvnni
+  DOT_avx512vnni := -mavx512vnni -mavx512vl
+  DOTS := $(foreach d,avxvnni avx512vnni,$(shell $(CC) -Werror $(DOT_$(d)) -E -x c \
+            /dev/null >/dev/null 2>&1 && echo $(d)))
+  DOT_OBJ := $(DOTS:%=$(B)backend/avx2/gemm_i8-%.o)
+  OBJ += $(DOT_OBJ)
+$(B)backend/avx2/kernels.o: DEFS += $(foreach d,$(DOTS),-DPN_DOT_$(shell echo $(d) | tr a-z A-Z))
+$(DOT_OBJ): $(B)backend/avx2/gemm_i8-%.o: backend/avx2/gemm_i8.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(DOT_$*) $(DEFS) $(INC) -MMD -MP -c $< -o $@
+endif
+
 # On Windows, a manifest that makes the process's code page UTF-8, so argv
 # and file names arrive the way every other file in core/ expects them.
 ifeq ($(OS),win)
@@ -292,7 +310,7 @@ $(B)core/serve.o: core/webpage.h
 # its descriptors rather than through pn_model_load, so it links neither the
 # tokenizer nor an architecture and can be run before either exists.
 KCHECK_OBJ := $(addprefix $(B),core/util.o core/os_$(OS).o core/pool.o core/forward.o \
-                core/head.o core/adapters.o $(BACK_SRC:.c=.o))
+                core/head.o core/adapters.o $(BACK_SRC:.c=.o)) $(DOT_OBJ)
 
 $(B)tests/fp16check$(EXE): tests/fp16check.c core/pnf.h
 	@mkdir -p $(dir $@)
@@ -401,11 +419,15 @@ check: check-c check-snap check-json check-tools check-det check-adapters check-
 
 # The half that needs nothing but a compiler, and so runs anywhere: the fp16
 # converter, every kernel against ref, and the chat's Markdown renderer. None
-# reads a model.
-check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/kcheck$(EXE) $(B)tests/mdcheck$(EXE)
+# reads a model. On avx2, also that the binary keeps its VNNI code behind the
+# CPUID check (tests/isacheck.sh), read with the toolchain's own objdump.
+OBJDUMP ?= $(if $(filter win,$(OS)),$(subst clang,objdump,$(CC)),objdump)
+ISA_BIN := $(if $(filter avx2,$(BACKEND)),$(B)pinfer$(EXE) $(B)tests/kcheck$(EXE))
+check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/kcheck$(EXE) $(B)tests/mdcheck$(EXE) $(ISA_BIN)
 	./$(B)tests/fp16check$(EXE)
 	./$(B)tests/kcheck$(EXE)
 	./$(B)tests/mdcheck$(EXE)
+	@for b in $(ISA_BIN); do sh tests/isacheck.sh $$b $(OBJDUMP) || exit 1; done
 
 # Is the inline budget still on? The old check for this was
 #

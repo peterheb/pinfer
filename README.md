@@ -1313,6 +1313,23 @@ backend measured prefetch *slower*, and one thread per physical core is worth
 41% of decode over one per SMT thread, which is why `pn_nthreads` reads the
 core topology on Linux. `backend/avx2/CLIMB.md` has the tables.
 
+Most x86 CPUs since 2021 also have `VPDPBUSD` (VNNI), which does the
+`VPMADDUBSW`+`VPMADDWD` pair's work in one instruction with no int16 stage,
+in one of two encodings: AVX-VNNI (Alder Lake and later, the N95/N100's
+Gracemont cores, Zen 5) or AVX512-VNNI (Zen 4, Xeons since Cascade Lake).
+The `.exe` and a default `make` still have to run on every AVX2 machine, so
+the int8 matmuls (`backend/avx2/gemm_i8.c`) are compiled once per encoding
+and the backend picks one at startup from CPUID and the register state the
+OS has turned on, falling back to `VPMADDUBSW` on any doubt; `pinfer bench`
+names the pick on its backend line, `make check` holds every path to the
+same bits and checks that no VNNI instruction is reachable outside the
+chosen path. Without the int16 stage q8_0 can also take the offset trick,
+which is what the image towers run. Prefill is 15-23% faster on the 9950X,
+8-24% on an N95 and 6-44% on a Ryzen 7 8840HS, and a picture's encode is a
+fifth to two thirds shorter: Gemma 4 E2B's 8.9 -> 7.0 s on the N95 and 3.2
+-> 2.3 s on the Ryzen. Decode is level everywhere but on the Zen 4 laptop,
+whose q6_k decode was compute-bound and gains 8-17%.
+
 **Qwen3.5** (`arch/qwen35.c`) is the first model here that is not a
 transformer. Three layers in four replace attention with a Gated DeltaNet
 recurrence: one projection makes q, k and v, a four-tap depthwise causal
@@ -2901,7 +2918,7 @@ backend/kernels.h   the seam: every function that touches a weight byte
 backend/ref/        scalar C, the definition of correct
 backend/neon-dp/    ARMv8.2: SDOT, fp16, the by-element panel
 backend/neon/       ARMv8.0: SMULL/SMLAL/SADALP, the same layouts
-backend/avx2/       x86-64: VPMADDUBSW/VPMADDWD, the eight-row panel
+backend/avx2/       x86-64: VPMADDUBSW, or VPDPBUSD by CPUID; the eight-row panel
 vendor/udecode/     JPEG and PNG to RGBA, vendored as it is; core/image.c reads with it
 tools/pinfer_tools/ convert, info, compare, ref, steer, export-lora, merge,
                     nllcmp, steer-sweep, template-check, bytebudget,

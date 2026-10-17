@@ -78,6 +78,15 @@ void pn_k_gemv_rows(float *out, const int32_t *rows, uint32_t n,
                     const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
                     const pn_act8 *a, void *scratch);
 
+/* The instruction the int8 gemm multiplies with, for the bench banner and
+ * tests/kcheck. A backend whose CPUs differ in it (avx2: VPMADDUBSW, or
+ * VPDPBUSD where the CPU has VNNI) chooses at startup from what the CPU
+ * says; every other backend has one and names it. i < 0 names the one in
+ * use. i >= 0 switches to the i-th this CPU can run, 0 being the one every
+ * CPU the backend builds for has, and names it, or returns NULL and changes
+ * nothing past the last. Switching is for tests: not while a matmul runs. */
+const char *pn_k_dot(int i);
+
 /* Same, in fp32: f32 rows, or any row dequantised through wrow. This is the
  * path for the few f32 matrices and for PN_NO_I8=1. */
 void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,

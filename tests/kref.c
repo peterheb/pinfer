@@ -24,6 +24,7 @@
 #define pn_k_gemm_i8           kref_gemm_i8
 #define pn_k_gemv_rows         kref_gemv_rows
 #define pn_k_gemm_i8_panel     kref_gemm_i8_panel
+#define pn_k_dot               kref_dot
 #define pn_k_gemm_f32          kref_gemm_f32
 #define pn_k_swiglu            kref_swiglu
 #define pn_k_geglu             kref_geglu

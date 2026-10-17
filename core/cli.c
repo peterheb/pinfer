@@ -1204,7 +1204,8 @@ static int cmd_bench(int argc, char **argv) {
     for (int i = 0; i < n_pp; i++) toks[i] = (int32_t)(1000 + (i % 5000)) % (int32_t)m.vocab;
 
     printf("model      : %s (%s)\n", m.hdr.name, src_name(m.hdr.quant_source));
-    printf("arch       : %s        backend: %s\n", m.arch->name, pn_backend_name);
+    printf("arch       : %s        backend: %s, int8 dot %s\n", m.arch->name,
+           pn_backend_name, pn_k_dot(-1));
     printf("build      : %s%s%s\n", pn_build_cc,
            *pn_build_flags ? ", " : "", pn_build_flags);
     /* A decode step streams every matrix except the token embedding, which

@@ -2730,6 +2730,9 @@ void pn_k_gemv_rows(float *out, const int32_t *rows, uint32_t n,
                      type, cols, a, scratch);
 }
 
+/* One int8 dot: SDOT, which every core this backend builds for has. */
+const char *pn_k_dot(int i) { return i <= 0 ? "sdot" : NULL; }
+
 /* ------------------------------------------------------------ fp32 ------ */
 
 /* fp32 dot. Four accumulators to cover the A76's FMLA latency: it retires two
