@@ -586,3 +586,23 @@ a candidate for it would be the pool's half for both counts.
   and the old numbers; the Rock Pi did the same once. A verdict revised
   from the per-thread job times the pool keeps (the evo1 lead above) would
   catch both.
+
+### armlet, once the box was quiet (later the same day)
+
+Three alternating rounds a file on the final tree (the three-pair probe),
+base / new default / new `-t 2`, prefill / decode; the box's load was 2%
+before and 7% after.
+
+| file | base | new default | new `-t 2` |
+|---|---|---|---|
+| lfm2.5-230m | 387 / 63.3 [58.5-64.3] | 397 / 68.5 [68.1-69.5] (2/2 x3) | 293 / 70.0 [69.1-70.1] |
+| smollm2-135m | 483 / 57.4 [57.0-62.9] | 481 / 68.1 [68.0-69.6] (2/2 x3) | 390 / 69.3 [68.9-70.3] |
+| qwen3.5-0.8b | 101 / 14.2 [14.0-14.6] | 98.7 / 15.2 [15.2-17.5] (2/2 x3) | 68.6 / 15.1 [14.1-17.5] |
+| llama-3.2-1b | 63.2 / 10.5 [10.4-11.7] | 55.6 / 10.9 [9.8-11.1] (2/2, 4/8, 8/8) | 27.1 / 10.2 [8.8-10.8] |
+| qwen3.5-2b | 44.3 / 6.1 [6.0-6.2] | 29.4 / 5.7 [5.6-5.7] (8/8 x3) | 26.8 / 7.2 [6.0-7.2] |
+
+The small files reach 98% of `-t 2` and keep the eight-thread prefill. The
+2b is the one the probe gets wrong here: it picks 8/8 every run and decodes
+at 5.7 against 7.2 on two threads. Its 512-token prefill is 17 s on eight
+cores before the probe runs, and the box runs hot; `-t 2`'s prefill is 20 s
+on two. Not separated here (the box was available for one quiet pass).
