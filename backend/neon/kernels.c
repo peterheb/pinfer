@@ -2161,11 +2161,12 @@ void pn_k_softmax_row(float *x, uint32_t n, float mx) {
  * MiniCPM5-1B +1.3%, Granite 4.0-350m +1.2% (each arm's range clear of the
  * other's), Qwen3.5-0.8B +0.6% (overlapping). Both in backend/neon/CLIMB.md,
  * 2026-10-02. */
-int pn_k_sketch_threads(int n_pool) {
+int pn_k_sketch_threads(int readers, int n_pool) {
     static int a53 = -1;
     if (a53 < 0) a53 = pn_cpu_is_a53();
-    int v = n_pool > 3 && !a53 ? (3 * n_pool) / 4 : n_pool;
-    return v < 1 ? 1 : v;
+    int v = a53 ? n_pool : readers + readers / 2;   /* two readers of four: three */
+    if (v < 1) v = 1;
+    return v > n_pool ? n_pool : v;
 }
 
 /* Not measured on this backend: every verify keeps the batched exact head.

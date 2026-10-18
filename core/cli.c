@@ -1179,9 +1179,9 @@ static void bench_json(const char *path, const pn_model *m, const pn_ctx *c, con
     json_put_str(pn_build_cc);
     printf(",\"flags\":");
     json_put_str(pn_build_flags);
-    printf("},\"threads\":%d,\"readers\":%d,\"chunk\":%u,",
+    printf("},\"threads\":%d,\"readers\":%d,\"decode_threads\":%d,\"chunk\":%u,",
            pn_pool_size(), m->bidir ? 0 : pn_readers(m->main_type),
-           c->chunk);
+           m->bidir ? 0 : pn_decode_width(), c->chunk);
     printf("\"%s\":{\"tokens\":%d,\"ms\":%.1f,\"tok_s\":%.2f}",
            m->bidir ? "encode" : "prefill", r->n_pp, r->pp_ms, per_s(r->n_pp, r->pp_ms));
     if (r->n_tg) {
@@ -1376,8 +1376,9 @@ static int cmd_bench(int argc, char **argv) {
 
     fprintf(tx, "prefill    : %d tok in %7.1f ms  = %8.1f tok/s\n", n_pp, pp, n_pp * 1000.0 / pp);
     fprintf(tx, "decode     : %d tok in %7.1f ms  = %8.1f tok/s\n", n_tg, tg, n_tg * 1000.0 / tg);
-    fprintf(tx, "readers    : %d of %d threads for decode (%s file)\n",
-            pn_readers(m.main_type), pn_pool_size(), pn_type_name(m.main_type));
+    fprintf(tx, "readers    : %d of %d threads for decode (%s file), %d on its other jobs\n",
+            pn_readers(m.main_type), pn_pool_size(), pn_type_name(m.main_type),
+            pn_decode_width());
     r.n_pp = n_pp; r.pp_ms = pp; r.n_tg = n_tg; r.tg_ms = tg;
 
     /* The two lines above are the stream every bench number in README and

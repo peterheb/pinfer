@@ -139,12 +139,14 @@ void pn_k_sketch(float *out, uint32_t r0, uint32_t r1, const void *sk,
                  uint32_t cols, const int8_t *a, const int8_t *a8,
                  float k2, float k8);
 
-/* How many of n_pool threads the sketch pass should use. It is a stream like
- * a decode gemv, but its dot does twice the work per byte of a q4 row, and a
- * core that cannot keep up with its share at the gemv's reader count wants
- * more: the A72 wants one more, the in-order A53 every core, the A76 none
- * (each backend's comment has its number). */
-int  pn_k_sketch_threads(int n_pool);
+/* How many threads the sketch pass should use, given the decode gemv's
+ * `readers` (the measured count, core/forward.c) and the `n_pool` threads
+ * decode is using. It is a stream like a decode gemv, but its dot does twice
+ * the work per byte of a q4 row, and a core that cannot keep up with its
+ * share at the gemv's reader count wants more: the A72 wants one more, the
+ * in-order A53 every core, the A76 none (each backend's comment has its
+ * number). Never more than n_pool: the rest of the pool is asleep. */
+int  pn_k_sketch_threads(int readers, int n_pool);
 
 /* The most rows a verify chunk may put through the head one at a time, in
  * two stages, as its walk reaches them (core/generate.c); a longer draft

@@ -312,7 +312,8 @@ static int two_stage(pn_ctx *c, const float *x, float *out) {
 
     /* stage one: every row's score, from the sketch */
     sk_job sj = { .c = c, .out = out, .k2 = k2, .k8 = k8 };
-    int nact = pn_k_sketch_threads(pn_pool_size());
+    int r = pn_readers(c->m->main_type), w = pn_decode_width();
+    int nact = pn_k_sketch_threads(r, r > w ? r : w);
     pn_deal_init(&sj.d, h->rows, 1, nact);
     pn_pool_run_named(sk_worker, &sj, nact, "head sketch");
 

@@ -3851,7 +3851,7 @@ void pn_k_softmax_row(float *x, uint32_t n, float mx) {
 /* The decode gemv's two readers. On a Pi 5 the pass moves Qwen3.5-0.8B's
  * 73.4 MB sketch in 6.5 ms at two readers, 7.3 at three and 8.2 at four
  * (CLIMB.md, 2026-10-01): the A76 keeps up with its half of the bus. */
-int pn_k_sketch_threads(int n_pool) { return pn_k_gemv_threads(n_pool, PN_Q8_0); }
+int pn_k_sketch_threads(int readers, int n_pool) { return readers < n_pool ? readers : n_pool; }
 
 /* Two: the one-token probe. On a Pi 5 one row in two stages costs 0.09-0.19
  * of a decode step and the batched exact head over two rows 0.24-0.36, so a
