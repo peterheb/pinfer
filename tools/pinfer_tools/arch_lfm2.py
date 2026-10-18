@@ -192,8 +192,10 @@ def _entries(N, kinds, hidden, n_heads, n_kv_heads, head_dim, inter, padded, wid
 
 # ------------------------------------------------------------ safetensors --
 
-def plan_hf(cfg, vocab):
-    """cfg is the parsed config.json; vocab is real_vocab()'s answer."""
+def plan_hf(cfg, vocab, prefix="model."):
+    """cfg is the parsed config.json (an LFM2.5-VL checkpoint's text_config);
+    vocab is real_vocab()'s answer. `prefix` is where the text model's
+    tensors are filed: model.language_model. in an LFM2.5-VL checkpoint."""
     n_layers = int(cfg["num_hidden_layers"])
     hidden = int(cfg["hidden_size"])
     n_heads = int(cfg["num_attention_heads"])
@@ -217,7 +219,9 @@ def plan_hf(cfg, vocab):
     for l, k in enumerate(kinds):
         _u32(p, "l%d.kind" % l, k)
 
-    e = _entries(_HF_NAMES, kinds, hidden, n_heads, int(p["n_kv_heads"]), head_dim,
+    names = {k: v.replace("model.", prefix, 1) if isinstance(v, str) and v.startswith("model.")
+             else v for k, v in _HF_NAMES.items()}
+    e = _entries(names, kinds, hidden, n_heads, int(p["n_kv_heads"]), head_dim,
                  int(p["intermediate"]), int(cfg["vocab_size"]),
                  int(p["conv_width"]))
     return Plan(p, e, vocab, n_layers)

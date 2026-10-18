@@ -101,6 +101,16 @@ CARDS = {
     "lfm2": {
         "base": {"temperature": 0.3, "min_p": 0.15, "repeat": 1.05},
     },
+    # The LFM2.5-VL cards are their own again: the 450M's and the 1.6B's
+    # "Generation parameters" are temperature 0.1, min_p 0.15, repetition
+    # penalty 1.05 (no top-k), the 3B's are temperature 0.2, top_k 50 and no
+    # repetition penalty, which its generation_config.json says too.
+    "lfm2.5-vl": {
+        "base": {"temperature": 0.1, "min_p": 0.15, "repeat": 1.05},
+    },
+    "lfm2.5-vl-3b": {
+        "base": {"temperature": 0.2, "top_k": 50, "repeat": 1.0},
+    },
     # K2-Horizon's card: "Recommended settings: reasoning_effort='high',
     # temperature=1.0, top_p=0.95, and at least 32,768 output tokens", said
     # again under its own "Sampling parameters" heading. Its
@@ -136,6 +146,8 @@ def family(arch, chat, name=""):
     if arch == "spark":
         return "spark"
     if arch == "lfm2":
+        if "-vl-" in hint:
+            return "lfm2.5-vl-3b" if "-3b" in hint else "lfm2.5-vl"
         if chat == tokblob.CHAT_LFM2_THINK:
             return "lfm2.5-think"
         # LFM2 and LFM2.5 share a template and a config shape; only the name

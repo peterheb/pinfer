@@ -31,6 +31,13 @@ processor (its PIL path, the one this venv can run; the fast one needs
 torchvision), and the reference tower against Qwen3_5VisionModel in float32
 on the processor's own pixels.
 
+An LFM2.5-VL file (check_lfm2) is checked the same way crop by crop, and its
+whole run of rows - tiles, thumbnail and the markers between them - as one
+more stage; the large image a second time at the checkpoint's own tiling.
+Its processor is torchvision's (no PIL path exists), so against transformers
+it needs torchvision and counts the pixels a level off rather than failing
+on them.
+
 Exit status 1 if any stage is past its tolerance.
 """
 import argparse
@@ -44,6 +51,7 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
 from pinfer_tools import pnf                                    # noqa: E402
 from pinfer_tools import ref_gemma4_vision as G                 # noqa: E402
+from pinfer_tools import ref_lfm2_vision as LV                  # noqa: E402
 from pinfer_tools import ref_qwen35_vision as Q                 # noqa: E402
 
 R = Q       # the file's tower's reference, which main() picks by the file's arch
@@ -284,6 +292,153 @@ def against_transformers_gemma(hf_dir, images, cfg):
     return bad, Whf
 
 
+# LFM2.5-VL: a picture is one crop or several (tiles and a thumbnail), so the
+# stages are the first crop's, and "run" is the whole run of rows - every
+# crop's, with the tile markers' token rows between them - which a tiled
+# picture checks at the image budget 2816, the checkpoint's own tiling.
+LFM2_TILED = 2816
+
+
+def check_lfm2(model, image, visenc, W, Whf, budget):
+    name = os.path.basename(image)
+    rgb = LV.read_ppm(image)
+    i8 = any(t in Q.I8_TYPES for k, t in W.types.items() if k.startswith("v."))
+    st = {}
+    run, L = LV.encode(W, rgb, budget, kv_f16=True, act8=True, stages=st)
+    p, Lyr = W.cfg["patch"], W.cfg["n_layers"]
+    ph, pw = st["pixels"].shape[0] // p, st["pixels"].shape[1] // p
+    stages = ["patches", "embed", "block0", "block%d" % (Lyr // 2), "block%d" % (Lyr - 1),
+              "merged", "run"]
+    st["run"] = run
+    tiled = "%dx%d tiles + " % L["tiles"] if L["tiles"] else ""
+    print("%s: %dx%d -> %s%dx%d, %d rows in the run (budget %d)"
+          % (name, rgb.shape[1], rgb.shape[0], tiled, L["thumb"][0], L["thumb"][1],
+             run.shape[0], budget))
+    want = (1, run.shape[0]) if L["tiles"] else (L["thumb"][1] // 32, L["thumb"][0] // 32)
+    with tempfile.TemporaryDirectory() as d:
+        r = subprocess.run([visenc, model, image, "--dump", d, "--budget", str(budget)],
+                           capture_output=True, text=True)
+        if r.returncode:
+            raise SystemExit("visenc failed on %s:\n%s%s" % (image, r.stdout, r.stderr))
+        line = r.stdout.splitlines()[0]
+        gw, gh = (int(v) for v in line.split("->")[1].split()[0].split("x"))
+        dig = int(line.rsplit("digest", 1)[1].strip(), 16)
+        got = {k[:-4]: load_bin(os.path.join(d, k)) for k in os.listdir(d)}
+    bad = 0
+    if (gh, gw) != want:
+        print("  FAIL grid: C %dx%d, reference %dx%d" % (gw, gh, want[1], want[0]))
+        return 1
+    rdig = LV.digest(st["crops"])
+    if dig != rdig:
+        print("  FAIL digest: C %016x, reference %016x" % (dig, rdig))
+        bad += 1
+    bad += compare("the engine's path, against the reference with its roundings:",
+                   got, st, stages, TOL_I8 if i8 else TOL_F32)
+    a, r, f, c = diff(got["merged"], LV.Tower(W).forward(st["patches"], ph, pw))
+    print("  merged against the reference without the engine's roundings: "
+          "|d|/|x| %.2e  min cos %.6f" % (f, c))
+    if Whf is not None:
+        a, r, f, c = diff(got["merged"], LV.Tower(Whf).forward(st["patches"], ph, pw))
+        print("  merged against the bf16 checkpoint in float64:              "
+              "|d|/|x| %.2e  min cos %.6f" % (f, c))
+    return bad
+
+
+def against_transformers_lfm2(hf_dir, images, cfg):
+    """The pixels against transformers' Lfm2VlImageProcessor (torchvision's
+    uint8 resize, which rounds Pillow's filter differently: counted, not
+    failed), the layout against its tiles and token counts, and the
+    reference tower against Siglip2VisionModel + Lfm2VlMultiModalProjector
+    in float32 on the processor's own pixels."""
+    import json
+    import torch
+    from transformers import AutoConfig
+    try:
+        from transformers.models.lfm2_vl.image_processing_lfm2_vl import Lfm2VlImageProcessor
+    except ImportError as e:
+        print("against transformers: skipped (%s)" % str(e).splitlines()[0][:80])
+        return 0, LV.HfVision(hf_dir, cfg["max_tokens"])
+    from transformers.models.lfm2_vl.modeling_lfm2_vl import Lfm2VlMultiModalProjector
+    from transformers.models.siglip2.modeling_siglip2 import Siglip2VisionModel
+    torch.set_num_threads(max(1, os.cpu_count() or 1))
+    full = AutoConfig.from_pretrained(hf_dir)
+    vc = full.vision_config
+    vc._attn_implementation = "eager"
+    tower = Siglip2VisionModel(vc).float().eval()
+    proj = Lfm2VlMultiModalProjector(full).float().eval()
+    Whf = LV.HfVision(hf_dir, cfg["max_tokens"])
+    sdt, sdp = {}, {}
+    for n in Whf.st.index:
+        for pre, sd in ((LV.HF, sdt), (LV.PROJ, sdp)):
+            if n.startswith(pre):
+                shape = Whf.st.shape(n)
+                sd[n[len(pre):]] = torch.from_numpy(
+                    Whf.st.rows(n, 0, 1, cols=int(np.prod(shape))).reshape(shape)
+                    .astype(np.float32).copy())
+    tower.load_state_dict(sdt)
+    proj.load_state_dict(sdp)
+    pp = json.load(open(os.path.join(hf_dir, "processor_config.json")))["image_processor"]
+    pp.pop("image_processor_type", None)
+    proc = Lfm2VlImageProcessor(**pp)
+    bad = 0
+    print("against transformers (%s), the processor's tiling (budget %d):"
+          % (os.path.basename(os.path.normpath(hf_dir)), LFM2_TILED))
+    for image in images:
+        rgb = LV.read_ppm(image)
+        o = proc(images=[[torch.from_numpy(rgb).permute(2, 0, 1)]], return_tensors="pt",
+                 return_row_col_info=True)
+        pv, mask, ss = o["pixel_values"], o["pixel_attention_mask"], o["spatial_shapes"]
+        L, parts = LV.preprocess(rgb, dict(Whf.cfg, max_tokens=LFM2_TILED))
+        r_, c_ = int(o["image_rows"][0]), int(o["image_cols"][0])
+        hf_tiles = (c_, r_) if r_ * c_ > 1 else None
+        th, tw = (int(x) for x in o["image_sizes"][0])
+        if hf_tiles != L["tiles"] or (tw, th) != L["thumb"] or pv.shape[0] != len(parts):
+            print("  FAIL %s: transformers %s tiles, %dx%d, %d crops; the reference %s, %s, %d"
+                  % (os.path.basename(image), hf_tiles, tw, th, pv.shape[0], L["tiles"],
+                     L["thumb"], len(parts)))
+            bad += 1
+            continue
+        with torch.no_grad():
+            hid = tower(pixel_values=pv, spatial_shapes=ss,
+                        pixel_attention_mask=mask).last_hidden_state
+        worst, moved, total = 0.0, 0, 0
+        for i, (small, _, (ph, pw)) in enumerate(parts):
+            n = int(mask[i].sum())
+            x = pv[i, :n].numpy().reshape(ph, pw, 16, 16, 3).transpose(0, 2, 1, 3, 4)
+            x = x.reshape(ph * 16, pw * 16, 3)
+            q = np.clip(np.rint(x * 127.5 + 127.5), 0, 255).astype(np.uint8)
+            moved += int((q != small).sum())
+            total += q.size
+            mine = LV.patchify(LV.normalise(q, cfg["mean"], cfg["std"]), 16, 2)
+            with torch.no_grad():
+                ref = proj(hid[i, :n].reshape(1, ph, pw, -1)).reshape(-1, proj.linear_2.out_features)
+            worst = max(worst, diff(LV.Tower(Whf).forward(mine, ph, pw), ref.numpy())[1])
+        ok = worst < 1e-4
+        bad += not ok
+        print("  %s: %s%d crops; pixels %.3f%% a level off torchvision's; tower max rel %.2e "
+              "against Siglip2VisionModel + Lfm2VlMultiModalProjector fp32%s"
+              % (os.path.basename(image), "%dx%d tiles, " % L["tiles"] if L["tiles"] else "",
+                 len(parts), 100.0 * moved / total, worst, "" if ok else "  FAIL"))
+    return bad, Whf
+
+
+def main_lfm2(a, images):
+    W = LV.PnfVision(a.model)
+    types = sorted({pnf.TYPE_NAMES[t] for k, t in W.types.items() if k.startswith("v.l")})
+    print("== visionenc %s: tower %s, budget %d tokens"
+          % (a.model, "/".join(types), W.cfg["max_tokens"]))
+    bad = 0
+    Whf = None
+    if a.hf_dir:
+        b, Whf = against_transformers_lfm2(a.hf_dir, images, W.cfg)
+        bad += b
+    for im in images:
+        bad += check_lfm2(a.model, im, a.visenc, W, Whf, W.cfg["max_tokens"])
+    # the large picture again at the checkpoint's tiling: markers and tiles
+    bad += check_lfm2(a.model, images[2], a.visenc, W, Whf, LFM2_TILED)
+    return bad
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("model")
@@ -297,6 +452,12 @@ def main():
         print("visionenc: %s has no vision tower - skipping" % a.model)
         return 0
     global R
+    if p.arch == "lfm2":
+        R = Q
+        with tempfile.TemporaryDirectory() as d:
+            bad = main_lfm2(a, synth_images(d) + a.image)
+        print("visionenc: %s" % ("ok" if not bad else "%d FAILED" % bad))
+        return 1 if bad else 0
     gemma = p.arch == "gemma4"
     R = G if gemma else Q
     W = R.PnfVision(a.model)

@@ -426,7 +426,13 @@ def pretok_from_json(tj, path):
     regexes = [(s.get("pattern") or {}).get("Regex", "") for s in stages]
     digits = any(k == "Digits" for k in kinds)
     byte_regex = any(k == "ByteLevel" and s.get("use_regex") for k, s in zip(kinds, stages))
-    alternation = any("'s|'t|'re" in r for r in regexes)
+    # LFM2.5-VL-3B's tokenizer.json writes LFM2's rule a second way: the
+    # contractions as '(?i:[sdmt]|ll|ve|re), and `\s*[\r\n]`, `\s` for
+    # `\s*[\r\n]+`, `\s+`. Each pair matches the same strings (the first
+    # takes the longest whitespace run that ends in a newline either way; the
+    # second only runs where `\s+(?!\S)` failed, on one blank before a
+    # non-blank), and tests/tokcheck.py --fuzz agrees id for id.
+    alternation = any("'s|'t|'re" in r or "'(?i:[sdmt]|ll|ve|re)" in r for r in regexes)
     # Spark's alternation shares no branch with the llama-3 one: no
     # contractions, a punctuation-and-symbol class where llama-3 writes
     # "anything that is not a letter or a digit", and a CJK Split of its own
@@ -1809,6 +1815,105 @@ def add_gemma4_vision(b, path, opt, cfg, src):
     return True
 
 
+# The image-token budget an LFM2.5-VL file carries (v.max_tokens), in
+# ref_lfm2_vision.layout's sense: the most tokens one image takes, tiles,
+# markers and thumbnail together. 256 is one crop of the checkpoint's
+# max_image_tokens and never tiles; the checkpoint's own processor tiles a
+# large image into up to ten 512 x 512 crops beside the thumbnail, which is
+# the budget 2816. README, "LFM2.5-VL's image encoder", has the measurement.
+LFM2_VISION_TOKENS = 256
+
+
+def add_lfm2_vision(b, path, opt, cfg, src):
+    """LFM2.5-VL's SigLIP2 tower and projector under v.*, and the image.*
+    params of the text half: the pad, the run's two ends, the thumbnail's
+    marker and the first of the 10 x 10 tile markers. Nothing when
+    --vision-type is none. The tensors come from ref_lfm2_vision.HfVision,
+    which holds the one transform (the patch embedding's columns permuted to
+    channel-major), so the reference and the file cannot disagree; the MLP
+    is padded to a multiple of 32 with zeros (exact: GELU(0) is 0), as
+    Qwen3.5's is."""
+    if opt.vision is None:
+        return False
+    from . import ref_lfm2_vision as V
+    budget = opt.vision_tokens or LFM2_VISION_TOKENS
+    W = V.HfVision(path, budget)
+    c = W.cfg
+    H, L, P = c["hidden"], c["n_layers"], c["patch"]
+    inter = -(-c["intermediate"] // 32) * 32
+    for k in ("pad", "start", "end", "thumb_id", "tile0", "tile_side"):
+        name = {"pad": "image.pad", "start": "image.start", "end": "image.end",
+                "thumb_id": "image.thumb", "tile0": "image.tile",
+                "tile_side": "image.tile_side"}[k]
+        b.u32(name, c[k])
+    if c["pad"] != cfg.get("image_token_id", c["pad"]):
+        raise SystemExit("lfm2_vl: <image> is %d in the tokenizer, %d in config.json"
+                         % (c["pad"], cfg["image_token_id"]))
+    params = [("v.n_layers", "u32", L), ("v.hidden", "u32", H),
+              ("v.n_heads", "u32", c["n_heads"]), ("v.intermediate", "u32", inter),
+              ("v.act", "u32", 1), ("v.eps", "f32", c["eps"]),
+              ("v.max_tokens", "u32", budget), ("v.min_tokens", "u32", c["min_tokens"]),
+              ("v.patch", "u32", P), ("v.merge", "u32", c["merge"]),
+              ("v.pos_side", "u32", c["pos_side"]), ("v.out_hidden", "u32", c["out_hidden"]),
+              ("v.tile", "u32", c["tile"]), ("v.min_tiles", "u32", c["min_tiles"]),
+              ("v.max_tiles", "u32", c["max_tiles"]), ("v.thumb_tokens", "u32", c["thumb_tokens"]),
+              ("v.large", "f32", c["large"]),
+              ("v.filter", "u32", 1 if c["filter"] == "bilinear" else 0)]
+    params += [("v.mean%d" % i, "f32", float(c["mean"][i])) for i in range(3)]
+    params += [("v.std%d" % i, "f32", float(c["std"][i])) for i in range(3)]
+    for k, kind, val in params:
+        (b.u32 if kind == "u32" else b.f32)(k, val)
+
+    def kind(ty, cols):
+        # a K-quant row is whole 256-weight super-blocks, as Options.pick says
+        if ty in (pnf.Q4_K, pnf.Q6_K) and cols % pnf.QK_K:
+            return pnf.Q4_1 if ty == pnf.Q4_K else pnf.Q8_0
+        return ty
+
+    def padded(a, rows, cols):
+        a = a.reshape(a.shape[0] if a.ndim > 1 else 1, -1)
+        if a.shape == (rows, cols):
+            return a
+        out = np.zeros((rows, cols), np.float64)
+        out[:a.shape[0], :a.shape[1]] = a
+        return out
+
+    def producer(ty, rows, cols, get):
+        def produce():
+            a = np.ascontiguousarray(padded(get(), rows, cols), np.float32)
+            return _chunked(rows, cols, ty, lambda r0, r1: kquant.quantize_rows(a[r0:r1], ty))
+        return produce
+
+    mt, pt = opt.vision, opt.vision_patch or opt.vision
+    jt = opt.vision_merger or opt.vision
+    m4, ph, out = H * c["merge"] ** 2, c["proj_hidden"], c["out_hidden"]
+    entries = [("v.patch", kind(pt, 3 * P * P), H, 3 * P * P),
+               ("v.patch_b", pnf.F32, 1, H),
+               ("v.pos", pnf.F32, c["pos_side"] ** 2, H)]
+    for l in range(L):
+        p = "v.l%d." % l
+        for leaf in ("ln1", "ln1_b"):
+            entries.append((p + leaf, pnf.F32, 1, H))
+        for s in "qkvo":
+            entries += [(p + s, kind(mt, H), H, H), (p + s + "_b", pnf.F32, 1, H)]
+        entries += [(p + "ln2", pnf.F32, 1, H), (p + "ln2_b", pnf.F32, 1, H),
+                    (p + "fc1", kind(mt, H), inter, H), (p + "fc1_b", pnf.F32, 1, inter),
+                    (p + "fc2", kind(mt, inter), H, inter), (p + "fc2_b", pnf.F32, 1, H)]
+    entries += [("v.merge_ln", pnf.F32, 1, H), ("v.merge_ln_b", pnf.F32, 1, H),
+                ("v.merge_fc1", kind(jt, m4), ph, m4), ("v.merge_fc1_b", pnf.F32, 1, ph),
+                ("v.merge_fc2", kind(jt, ph), out, ph), ("v.merge_fc2_b", pnf.F32, 1, out)]
+    for name, ty, rows, cols in entries:
+        dims = (rows, cols) if rows > 1 else (cols,)
+        b.tensor(name, ty, dims, producer(ty, rows, cols, lambda nm=name: W.get(nm)))
+    log("  vision: SigLIP2 %d blocks, hidden %d, %d heads, MLP %d (%d in the file), "
+        "projector %d -> %d -> %d; %s (patch %s, projector %s); %s resize; "
+        "budget %d image tokens (crops of %d, up to %d tiles of %d px)"
+        % (L, H, c["n_heads"], c["intermediate"], inter, m4, ph, out, pnf.TYPE_NAMES[mt],
+           pnf.TYPE_NAMES[pt], pnf.TYPE_NAMES[jt], c["filter"], budget, c["thumb_tokens"],
+           c["max_tiles"], c["tile"]))
+    return True
+
+
 # ------------------------------------------------------ safetensors: lfm2 --
 
 # ------------------------------------------------------------------ lfm2 --
@@ -1835,10 +1940,16 @@ def _emit_params(b, params):
 
 
 def convert_lfm2_hf(path, out_path, opt, cfg, src):
-    check_rope_type(cfg, path)
+    """An LFM2 / LFM2.5 checkpoint, or an LFM2.5-VL one: its text model is
+    the same block under model.language_model. (text_config), and its
+    vision tower and projector go in after it (add_lfm2_vision) unless
+    --vision-type is none."""
+    vl = cfg.get("model_type") == "lfm2_vl"
+    tcfg = cfg["text_config"] if vl else cfg
+    check_rope_type(tcfg, path)
     tj = json.load(open(os.path.join(path, "tokenizer.json")))
     vocab = arch_lfm2.real_vocab(tokenizer_json=tj)
-    plan = arch_lfm2.plan_hf(cfg, vocab)
+    plan = arch_lfm2.plan_hf(tcfg, vocab, "model.language_model." if vl else "model.")
     if opt.max_seq:
         plan.params["max_seq_len"] = opt.max_seq
     name = opt.name or cfg.get("_name_or_path", os.path.basename(os.path.abspath(path)))
@@ -1875,6 +1986,8 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
         dims = (rows, cols) if rows > 1 else (cols,)
         b.tensor(e.name, ty, dims,
                  st_producer(src, e.src, rows, cols, ty, flat=True, qw=opt.qw(e.name)))
+    if vl:
+        add_lfm2_vision(b, path, opt, cfg, src)
     b.gen(gendefaults.resolve("lfm2", chat, name, path))
     b.write(out_path, tok_blob)
 

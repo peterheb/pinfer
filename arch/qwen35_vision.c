@@ -20,7 +20,7 @@
  * group's four in raster order and the groups in raster order. The merger
  * reads four consecutive rows as one, which is only right in this order, so
  * the position embedding and the rotary angles are both laid out in it too
- * (patch_rc below is the one place the order is decoded). The patch
+ * (pn_vit_patch_rc, core/vision.c, is the one place the order is decoded). The patch
  * embedding was a Conv3d over two frames of one image; the converter summed
  * its two temporal slices into one 2D kernel, which is exact, so a patch is
  * 3 * 16 * 16 values in (channel, row, column) order.
@@ -38,7 +38,7 @@
 
 typedef struct {
     pn_tensor patch, patch_b, pos;
-    pn_tensor ln, ln_b, fc1, fc1_b, fc2, fc2_b;
+    pn_vit_merger mg;
     uint32_t px, merge, side;     /* patch pixels, merge factor, position table side */
     float    theta;               /* the rotation's base */
     float    norm[3][256];        /* (q - 255 mean) / (255 std), per channel */
@@ -52,34 +52,17 @@ static void qv_bind(pn_model *m, pn_vision *v) {
     q->theta = pn_param_f32(m, "v.rope_theta");
     q->patch = pn_bind(m, "v.patch");   q->patch_b = pn_bind(m, "v.patch_b");
     q->pos   = pn_bind(m, "v.pos");
-    q->ln    = pn_bind(m, "v.merge_ln");  q->ln_b  = pn_bind(m, "v.merge_ln_b");
-    q->fc1   = pn_bind(m, "v.merge_fc1"); q->fc1_b = pn_bind(m, "v.merge_fc1_b");
-    q->fc2   = pn_bind(m, "v.merge_fc2"); q->fc2_b = pn_bind(m, "v.merge_fc2_b");
-    uint32_t H = v->hidden, wide = q->merge * q->merge * H;
-    if (pn_param_u32(m, "v.out_hidden") != m->hidden || q->fc2.rows != m->hidden)
-        pn_die("%s: the vision merger writes %u-wide rows into a %u-wide text model",
-               m->hdr.name, q->fc2.rows, m->hidden);
+    pn_vit_bind_merger(m, v, &q->mg, q->merge);
+    uint32_t H = v->hidden;
     if (q->patch.rows != H || q->patch.cols != 3 * q->px * q->px
-        || q->pos.rows != q->side * q->side || q->pos.cols != H || q->pos.type != PN_F32
-        || q->fc1.cols != wide || q->fc2.cols != wide)
-        pn_die("%s: the vision tower's patch, position or merger tensors are not "
-               "the shapes its v.* params say", m->hdr.name);
+        || q->pos.rows != q->side * q->side || q->pos.cols != H || q->pos.type != PN_F32)
+        pn_die("%s: the vision tower's patch or position tensors are not the shapes its "
+               "v.* params say", m->hdr.name);
     if (v->head_dim % 4)
         pn_die("%s: a %u-lane vision head does not split into two rotary axes",
                m->hdr.name, v->head_dim);
-    /* float32 throughout, as the fast processor's fused rescale-normalise
-     * computes it: for Qwen's 0.5 and 0.5 that is (q - 127.5) / 127.5, the
-     * same bits in numpy */
-    for (int c = 0; c < 3; c++) {
-        char km[16], ks[16];
-        snprintf(km, sizeof km, "v.mean%d", c);
-        snprintf(ks, sizeof ks, "v.std%d", c);
-        float mean = 255.0f * pn_param_f32(m, km), sd = 255.0f * pn_param_f32(m, ks);
-        for (int i = 0; i < 256; i++) q->norm[c][i] = ((float)i - mean) / sd;
-    }
-    /* the merger's rows are the widest activation the tower has */
-    v->enc.max_act = pn_max_u32(v->enc.max_act, pn_max_u32(wide, m->hidden));
-    v->enc.widest  = pn_max_u32(v->enc.widest, pn_max_u32(wide, q->patch.cols));
+    pn_vit_norm_table(m, q->norm);
+    v->enc.widest = pn_max_u32(v->enc.widest, q->patch.cols);
     v->multiple = q->px * q->merge;
     v->resize = "smart_resize";
     v->own = q;
@@ -96,13 +79,6 @@ static int qv_grid(const pn_model *m, uint32_t w, uint32_t h, uint32_t *rw, uint
     *gh = *rh / f;
     *gw = *rw / f;
     return 0;
-}
-
-/* Patch i's row and column in a patch grid `pw` wide, merge-block order. */
-static void patch_rc(uint32_t i, uint32_t pw, uint32_t M, uint32_t *r, uint32_t *c) {
-    uint32_t bw = pw / M, blk = i / (M * M), in = i % (M * M);
-    *r = (blk / bw) * M + in / M;
-    *c = (blk % bw) * M + in % M;
 }
 
 /* The learned side x side table resampled to a ph x pw patch grid, bilinear
@@ -131,7 +107,7 @@ static void pos_rows(void *ud, uint32_t i0, uint32_t i1) {
     for (uint32_t i = i0; i < i1; i++) {
         uint32_t r, c, th[2], tw[2];
         float wh[2], ww[2];
-        patch_rc(i, j->pw, q->merge, &r, &c);
+        pn_vit_patch_rc(i, j->pw, q->merge, &r, &c);
         pos_axis(r, j->ph, q->side, th, wh);
         pos_axis(c, j->pw, q->side, tw, ww);
         float *x = j->X + (size_t)i * j->H;
@@ -159,7 +135,7 @@ static float *qv_rope(const qv_own *q, uint32_t n, uint32_t pw, uint32_t hd) {
         inv[k] = (float)(1.0 / pow((double)q->theta, (double)(2 * k) / (double)half));
     for (uint32_t i = 0; i < n; i++) {
         uint32_t r, c;
-        patch_rc(i, pw, q->merge, &r, &c);
+        pn_vit_patch_rc(i, pw, q->merge, &r, &c);
         float *row = tab + (size_t)i * hd;
         for (uint32_t k = 0; k < half; k++) {
             float ang = (float)(k < quarter ? r : c) * inv[k % quarter];
@@ -185,29 +161,14 @@ static int qv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
     out->digest = pn_image_digest(px, rw, rh);
 
     /* 2. normalised patches, merge-block order, (channel, row, column) */
-    float *patches = pn_alloc((size_t)n * PP * sizeof(float));
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t r, c;
-        patch_rc(i, pw, M, &r, &c);
-        float *p = patches + (size_t)i * PP;
-        for (uint32_t y = 0; y < P; y++) {
-            const uint8_t *s = px + ((size_t)(r * P + y) * rw + c * P) * 3;
-            for (uint32_t x = 0; x < P; x++)
-                for (uint32_t ch = 0; ch < 3; ch++)
-                    p[(ch * P + y) * P + x] = q->norm[ch][s[3 * x + ch]];
-        }
-    }
+    float *patches = pn_vit_patches(px, rw, rh, P, M, q->norm);
     free(px);
     if (pn_vision_tap) pn_vision_tap("patches", patches, n, PP);
 
     /* 3. the embedding: patches through the linear, plus the position */
     pn_ctx *c = pn_vision_ctx(v, n);
     float *X = pn_alloc((size_t)n * H * sizeof(float));
-    for (uint32_t p0 = 0; p0 < n; p0 += c->chunk) {
-        uint32_t T = n - p0 < c->chunk ? n - p0 : c->chunk;
-        pn_matmul(c, X + (size_t)p0 * H, patches + (size_t)p0 * PP, &q->patch, T);
-        pn_add_bias(c, X + (size_t)p0 * H, &q->patch_b, T);
-    }
+    pn_vit_embed(c, X, patches, n, &q->patch, &q->patch_b);
     free(patches);
     pos_job pj = { q, X, ph, pw, H };
     pn_parallel_for(n, n * H * 8, pos_rows, &pj);
@@ -221,19 +182,10 @@ static int qv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
 
     /* 5. the merger: norm every patch, read each 2 x 2 group's four rows as
      * one, fc1, GELU (the erf form: nn.GELU() in the checkpoint), fc2 */
-    pn_layernorm(c, X, X, &q->ln, &q->ln_b, n, H, v->eps);
-    const uint32_t wide = M * M * H, nt = n / (M * M);
+    const uint32_t nt = n / (M * M);
     out->rows = malloc((size_t)nt * m->hidden * sizeof(float));
     if (!out->rows) pn_die("vision: out of memory for %u image tokens", nt);
-    for (uint32_t r0 = 0; r0 < nt; r0 += c->chunk) {
-        uint32_t T = nt - r0 < c->chunk ? nt - r0 : c->chunk;
-        float *o = out->rows + (size_t)r0 * m->hidden;
-        pn_matmul(c, c->s[0], X + (size_t)r0 * wide, &q->fc1, T);
-        pn_add_bias(c, c->s[0], &q->fc1_b, T);
-        pn_gelu(c, c->s[0], (size_t)T * wide);
-        pn_matmul(c, o, c->s[0], &q->fc2, T);
-        pn_add_bias(c, o, &q->fc2_b, T);
-    }
+    pn_vit_merge(c, v, &q->mg, X, n, M, out->rows);
     if (pn_vision_tap) pn_vision_tap("merged", out->rows, nt, m->hidden);
     out->n = nt;
     out->gh = gh;

@@ -289,6 +289,94 @@ static void prenorm_rest(const pn_vision *v, pn_ctx *c, uint32_t l, float *x, fl
 
 const pn_vit_block pn_vit_prenorm = { prenorm_bind, prenorm_qkv, prenorm_rest };
 
+/* --------------------------------------------- the merge-block ends -- */
+
+/* Qwen3.5's tower and LFM2.5-VL's (SigLIP2) cut a picture the same way and
+ * finish it the same way: patches in merge-block order, each 3 * P * P
+ * values in (channel, row, column) order, through one linear; and at the
+ * other end each M x M group of patches, normed, read as one row through a
+ * two-layer GELU MLP. What differs between them is in the middle - where a
+ * patch's position comes from - and is each arch's. */
+
+void pn_vit_patch_rc(uint32_t i, uint32_t pw, uint32_t M, uint32_t *r, uint32_t *c) {
+    uint32_t bw = pw / M, blk = i / (M * M), in = i % (M * M);
+    *r = (blk / bw) * M + in / M;
+    *c = (blk % bw) * M + in % M;
+}
+
+/* float32 throughout, as transformers' fast processors' fused
+ * rescale-normalise computes it: for a mean and std of 0.5 that is
+ * (q - 127.5) / 127.5, the same bits in numpy */
+void pn_vit_norm_table(pn_model *m, float norm[3][256]) {
+    for (int c = 0; c < 3; c++) {
+        char km[16], ks[16];
+        snprintf(km, sizeof km, "v.mean%d", c);
+        snprintf(ks, sizeof ks, "v.std%d", c);
+        float mean = 255.0f * pn_param_f32(m, km), sd = 255.0f * pn_param_f32(m, ks);
+        for (int i = 0; i < 256; i++) norm[c][i] = ((float)i - mean) / sd;
+    }
+}
+
+float *pn_vit_patches(const uint8_t *px, uint32_t rw, uint32_t rh, uint32_t P, uint32_t M,
+                      const float norm[3][256]) {
+    const uint32_t pw = rw / P, n = (rh / P) * pw, PP = 3 * P * P;
+    float *patches = pn_alloc((size_t)n * PP * sizeof(float));
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t r, c;
+        pn_vit_patch_rc(i, pw, M, &r, &c);
+        float *p = patches + (size_t)i * PP;
+        for (uint32_t y = 0; y < P; y++) {
+            const uint8_t *s = px + ((size_t)(r * P + y) * rw + c * P) * 3;
+            for (uint32_t x = 0; x < P; x++)
+                for (uint32_t ch = 0; ch < 3; ch++)
+                    p[(ch * P + y) * P + x] = norm[ch][s[3 * x + ch]];
+        }
+    }
+    return patches;
+}
+
+void pn_vit_embed(pn_ctx *c, float *X, const float *patches, uint32_t n,
+                  const pn_tensor *w, const pn_tensor *b) {
+    const uint32_t H = w->rows, PP = w->cols;
+    for (uint32_t p0 = 0; p0 < n; p0 += c->chunk) {
+        uint32_t T = n - p0 < c->chunk ? n - p0 : c->chunk;
+        pn_matmul(c, X + (size_t)p0 * H, patches + (size_t)p0 * PP, w, T);
+        pn_add_bias(c, X + (size_t)p0 * H, b, T);
+    }
+}
+
+void pn_vit_bind_merger(pn_model *m, pn_vision *v, pn_vit_merger *g, uint32_t M) {
+    g->ln  = pn_bind(m, "v.merge_ln");  g->ln_b  = pn_bind(m, "v.merge_ln_b");
+    g->fc1 = pn_bind(m, "v.merge_fc1"); g->fc1_b = pn_bind(m, "v.merge_fc1_b");
+    g->fc2 = pn_bind(m, "v.merge_fc2"); g->fc2_b = pn_bind(m, "v.merge_fc2_b");
+    uint32_t wide = M * M * v->hidden;
+    if (pn_param_u32(m, "v.out_hidden") != m->hidden || g->fc2.rows != m->hidden)
+        pn_die("%s: the vision merger writes %u-wide rows into a %u-wide text model",
+               m->hdr.name, g->fc2.rows, m->hidden);
+    if (g->fc1.cols != wide || g->fc2.cols != g->fc1.rows)
+        pn_die("%s: the vision merger takes %u-wide rows, not %u x %u patches of %u",
+               m->hdr.name, g->fc1.cols, M, M, v->hidden);
+    /* the merger's rows are the widest activation the tower has */
+    v->enc.max_act = pn_max_u32(v->enc.max_act,
+                                pn_max_u32(wide, pn_max_u32(g->fc1.rows, m->hidden)));
+    v->enc.widest  = pn_max_u32(v->enc.widest, pn_max_u32(wide, g->fc1.rows));
+}
+
+void pn_vit_merge(pn_ctx *c, const pn_vision *v, const pn_vit_merger *g, float *X,
+                  uint32_t n, uint32_t M, float *out) {
+    pn_layernorm(c, X, X, &g->ln, &g->ln_b, n, v->hidden, v->eps);
+    const uint32_t wide = M * M * v->hidden, nt = n / (M * M), D = g->fc2.rows;
+    for (uint32_t r0 = 0; r0 < nt; r0 += c->chunk) {
+        uint32_t T = nt - r0 < c->chunk ? nt - r0 : c->chunk;
+        float *o = out + (size_t)r0 * D;
+        pn_matmul(c, c->s[0], X + (size_t)r0 * wide, &g->fc1, T);
+        pn_add_bias(c, c->s[0], &g->fc1_b, T);
+        pn_gelu(c, c->s[0], (size_t)T * g->fc1.rows);
+        pn_matmul(c, o, c->s[0], &g->fc2, T);
+        pn_add_bias(c, o, &g->fc2_b, T);
+    }
+}
+
 /* -------------------------------------------------------- entry points -- */
 
 void pn_vision_load(pn_model *m) {

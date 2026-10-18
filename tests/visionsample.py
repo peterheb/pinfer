@@ -11,10 +11,12 @@
     python3 tests/visionsample.py nll    a.jsonl b.jsonl
 
 SET is the directory tests/visionset.py built: set.jsonl and img/*.ppm.
-The checkpoint is Qwen3.5 or Gemma 4 (E2B, E4B): --hf-dir's config.json
-says which, and with it the processor, the pixels' layout, the template's
-image placeholder and the stop tokens (Model, make_pixels). Qwen3.5's
-budget is --max-pixels, Gemma 4's --max-tokens.
+The checkpoint is Qwen3.5, Gemma 4 (E2B, E4B) or LFM2.5-VL: --hf-dir's
+config.json says which, and with it the processor, the pixels' layout, the
+template's image placeholder and the stop tokens (Model, make_pixels).
+Qwen3.5's budget is --max-pixels, Gemma 4's and LFM2.5-VL's --max-tokens
+(LFM2.5-VL's in the engine's sense, tiles and thumbnail together:
+ref_lfm2_vision.layout).
 
 `sample` has transformers' model in float32 on the GPU (TF32 off) answer
 each image's open prompt by pure sampling - temperature 1, top_p 1, top_k 0,
@@ -161,9 +163,10 @@ def fnv_digest(rgb):
 
 
 def family(hf_dir):
-    """"gemma4" or "qwen35": whose processor and template the set is run through."""
+    """"gemma4", "lfm2_vl" or "qwen35": whose processor and template the set
+    is run through."""
     mt = json.load(open(os.path.join(hf_dir, "config.json"))).get("model_type", "")
-    return "gemma4" if mt == "gemma4" else "qwen35"
+    return mt if mt in ("gemma4", "lfm2_vl") else "qwen35"
 
 
 # Gemma 4 lays an image out as transformers' Gemma4ImageProcessor does: the
@@ -213,15 +216,106 @@ def gemma_unpatch(pv, pos):
     return np.clip(np.rint(x.reshape(ph * 16, pw * 16, 3) * 255.0), 0, 255).astype(np.uint8)
 
 
+# LFM2.5-VL lays an image out as transformers' Lfm2VlImageProcessor does:
+# each crop (the tiles in raster order, then the thumbnail; or the one
+# resized image) its patches as rows of (q - 127.5) / 127.5, each (row,
+# column, channel), raster order, padded to 1024 patches; beside them the
+# padding mask, each crop's patch grid, and the layout the run of tokens is
+# built from (lfm2_run). The digest is over every crop (ref_lfm2_vision.digest).
+
+def lfm2_aux(L, crops):
+    return dict(layout=L, crops=crops)
+
+
+def lfm2_pack(crops):
+    rows, mask, shapes = [], [], []
+    for c in crops:
+        x = ((c.astype(np.float32) - np.float32(127.5)) / np.float32(127.5)).astype(np.float32)
+        ph, pw = c.shape[0] // 16, c.shape[1] // 16
+        p = x.reshape(ph, 16, pw, 16, 3).transpose(0, 2, 1, 3, 4).reshape(ph * pw, -1)
+        pad = np.zeros((1024, p.shape[1]), np.float32)
+        pad[:len(p)] = p
+        m = np.zeros(1024, np.int64)
+        m[:len(p)] = 1
+        rows.append(pad), mask.append(m), shapes.append((ph, pw))
+    return np.stack(rows), dict(mask=np.stack(mask), shapes=np.array(shapes, np.int64))
+
+
+def lfm2_hf_pixels(hf_dir, max_tokens):
+    """transformers' own processor (torchvision's uint8 resize) at the budget
+    the engine's layout reads it as: tiles when it allows two or more."""
+    import torch
+    from transformers.models.lfm2_vl.image_processing_lfm2_vl import Lfm2VlImageProcessor
+    pp = json.load(open(os.path.join(hf_dir, "processor_config.json")))["image_processor"]
+    pp.pop("image_processor_type", None)
+    tiles = min(pp["max_tiles"], max_tokens // 256 - 1)
+    pp.update(max_image_tokens=min(max_tokens, pp["max_image_tokens"]),
+              do_image_splitting=tiles >= pp["min_tiles"], max_tiles=max(tiles, pp["min_tiles"]))
+    proc = Lfm2VlImageProcessor(**pp)
+
+    def fn(rgb):
+        o = proc(images=[[torch.from_numpy(rgb).permute(2, 0, 1)]], return_tensors="np",
+                 return_row_col_info=True)
+        pv, mask, ss = o["pixel_values"], o["pixel_attention_mask"], o["spatial_shapes"]
+        crops = []
+        for i in range(pv.shape[0]):
+            ph, pw = (int(v) for v in ss[i])
+            x = pv[i, :ph * pw].reshape(ph, pw, 16, 16, 3).transpose(0, 2, 1, 3, 4)
+            crops.append(np.clip(np.rint(x.reshape(ph * 16, pw * 16, 3) * 127.5 + 127.5), 0, 255)
+                         .astype(np.uint8))
+        r, c = o["image_rows"][0], o["image_cols"][0]
+        th, tw = (int(v) for v in o["image_sizes"][0])
+        f = 32
+        tiles = (int(c), int(r)) if r * c > 1 else None
+        n = (th // f) * (tw // f) + (tiles[0] * tiles[1] * 257 + 1 if tiles else 0)
+        L = dict(tiles=tiles, thumb=(tw, th), tokens=n)
+        return pv.astype(np.float32), dict(mask=mask.astype(np.int64), shapes=ss.astype(np.int64),
+                                           **lfm2_aux(L, crops))
+    fn.tag = "hf-torchvision max_tokens=%d" % max_tokens
+    return fn
+
+
+def lfm2_pinfer_pixels(hf_dir, max_tokens):
+    from pinfer_tools import ref_lfm2_vision as V
+    cfg = V.hf_config(json.load(open(os.path.join(hf_dir, "config.json"))),
+                      json.load(open(os.path.join(hf_dir, "processor_config.json")))["image_processor"])
+    cfg["max_tokens"] = max_tokens
+
+    def fn(rgb):
+        L, crops = V.crops(rgb, cfg)
+        pv, aux = lfm2_pack(crops)
+        return pv, dict(aux, **lfm2_aux(L, crops))
+    fn.tag = "pinfer pinfer_tools.ref_lfm2_vision max_tokens=%d" % max_tokens
+    return fn
+
+
+def lfm2_run(L):
+    """The run between <|image_start|> and <|image_end|>, as text."""
+    if not L["tiles"]:
+        return "<image>" * L["tokens"]
+    cols, rows = L["tiles"]
+    s = "".join("<|img_row_%d_col_%d|>" % (r + 1, c + 1) + "<image>" * 256
+                for r in range(rows) for c in range(cols))
+    return s + "<|img_thumbnail|>" + "<image>" * ((L["thumb"][0] // 32) * (L["thumb"][1] // 32))
+
+
 def make_pixels(a):
+    if family(a.hf_dir) == "lfm2_vl":
+        from pinfer_tools import ref_lfm2_vision as V
+        fn = lfm2_hf_pixels(a.hf_dir, a.max_tokens) if a.pixels == "hf" else \
+            lfm2_pinfer_pixels(a.hf_dir, a.max_tokens)
+        fn.small = lambda pv, aux: aux["crops"][-1]
+        fn.digest = lambda pv, aux: "%016x" % V.digest(aux["crops"])
+        return fn
     if family(a.hf_dir) == "gemma4":
         fn = gemma_hf_pixels(a.max_tokens) if a.pixels == "hf" else \
             gemma_pinfer_pixels(a.hf_dir, a.max_tokens)
-        fn.unpatch = gemma_unpatch
-        return fn
-    fn = hf_pixels(a.hf_dir, a.max_pixels) if a.pixels == "hf" else \
-        pinfer_pixels(a.hf_dir, a.max_pixels, a.pinfer_module)
-    fn.unpatch = unpatch
+        fn.small = gemma_unpatch
+    else:
+        fn = hf_pixels(a.hf_dir, a.max_pixels) if a.pixels == "hf" else \
+            pinfer_pixels(a.hf_dir, a.max_pixels, a.pinfer_module)
+        fn.small = unpatch
+    fn.digest = lambda pv, aux: fnv_digest(fn.small(pv, aux))
     return fn
 
 
@@ -252,7 +346,14 @@ class Model:
         self.tag = "transformers %s%s" % (dtype, "" if device == "cuda" else " on " + device)
         cfg = json.load(open(os.path.join(hf_dir, "config.json")))
         self.gemma = cfg.get("model_type") == "gemma4"
-        if self.gemma:
+        self.lfm2 = cfg.get("model_type") == "lfm2_vl"
+        if self.lfm2:
+            # the template writes <image>; the processor widens it to the run
+            # between <|image_start|> and <|image_end|> (Lfm2VlProcessor)
+            self.merge = cfg["downsample_factor"]
+            self.stop = [self.tok.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|endoftext|>")]
+            self.pad_tok, self.pad_id = "<image>", cfg["image_token_id"]
+        elif self.gemma:
             # the template writes <|image|>; the processor widens it to the
             # run between the markers (Gemma4Processor.replace_image_token)
             self.merge = cfg["vision_config"]["pooling_kernel_size"]
@@ -278,10 +379,21 @@ class Model:
                                             enable_thinking=False)
 
     def inputs(self, text, pv, aux):
-        """aux is Qwen's image_grid_thw or Gemma's image_position_ids."""
+        """aux is Qwen's image_grid_thw, Gemma's image_position_ids or
+        LFM2.5-VL's dict (mask, shapes, layout)."""
         t = self.torch
         rendered = self.prompt(text)
         assert rendered.count(self.pad_tok) == 1, rendered
+        if self.lfm2:
+            n = aux["layout"]["tokens"]
+            run = "<|image_start|>" + lfm2_run(aux["layout"]) + "<|image_end|>"
+            ids = self.tok(rendered.replace(self.pad_tok, run), add_special_tokens=False)["input_ids"]
+            return rendered, n, dict(
+                input_ids=t.tensor([ids], device=self.device),
+                attention_mask=t.ones(1, len(ids), dtype=t.long, device=self.device),
+                pixel_values=t.from_numpy(pv).to(self.device),
+                pixel_attention_mask=t.from_numpy(aux["mask"]).to(self.device),
+                spatial_shapes=t.from_numpy(aux["shapes"]).to(self.device))
         if self.gemma:
             n = int((aux[0][:, 0] >= 0).sum()) // (self.merge * self.merge)
             run = "<|image>" + self.pad_tok * n + "<image|>"
@@ -313,8 +425,10 @@ class Model:
         """Per-token nll of `ids` after the prompt, teacher-forced, in float32."""
         t = self.torch
         full = t.cat([x["input_ids"], t.tensor([ids], device=self.device)], 1)
-        y = dict(x, input_ids=full, attention_mask=t.ones_like(full),
-                 mm_token_type_ids=t.cat([x["mm_token_type_ids"], t.zeros_like(full[:, :len(ids)])], 1))
+        y = dict(x, input_ids=full, attention_mask=t.ones_like(full))
+        if "mm_token_type_ids" in x:
+            y["mm_token_type_ids"] = t.cat([x["mm_token_type_ids"],
+                                            t.zeros_like(full[:, :len(ids)])], 1)
         with t.no_grad():
             logits = self.model(**y).logits[0, x["input_ids"].shape[1] - 1:-1].float()
         lp = t.log_softmax(logits, -1)
@@ -445,7 +559,7 @@ def run_sample(a):
         for i, it in enumerate(items):
             rgb = read_ppm(os.path.join(a.set, "img", it["file"]))
             pv, thw = px(rgb)
-            small = px.unpatch(pv, thw)
+            small = px.small(pv, thw)
             for prompt in it["prompts"]:
                 rendered, n, x = m.inputs(prompt, pv, thw)
                 seed = seed_for(it["file"], prompt)
@@ -454,7 +568,7 @@ def run_sample(a):
                 ntok += len(ids)
                 f.write(json.dumps(dict(
                     file=it["file"], category=it["category"], prompt=prompt, rendered=rendered,
-                    pixels=px.tag, resized=[small.shape[1], small.shape[0]], digest=fnv_digest(small),
+                    pixels=px.tag, resized=[small.shape[1], small.shape[0]], digest=px.digest(pv, thw),
                     grid=[small.shape[0] // (16 * m.merge), small.shape[1] // (16 * m.merge)],
                     image_tokens=n, seed=seed,   # grid: the merged or pooled grid, rows x columns
                     answer=m.tok.decode(ids, skip_special_tokens=True), answer_ids=ids,
@@ -480,14 +594,14 @@ def run_greedy(a):
         for i, it in enumerate(items):
             rgb = read_ppm(os.path.join(a.set, "img", it["file"]))
             pv, thw = px(rgb)
-            small = px.unpatch(pv, thw)
+            small = px.small(pv, thw)
             for qq in it["questions"]:
                 _, n, x = m.inputs(qq["question"] + SUFFIX, pv, thw)
                 ids, _ = m.generate(x, False, MAX_NEW_GREEDY)
                 ans = m.tok.decode(ids, skip_special_tokens=True).strip()
                 f.write(json.dumps(dict(qid=qq["qid"], file=it["file"], answer=ans,
                                         correct=correct(qq, ans), model=m.tag, pixels=px.tag,
-                                        digest=fnv_digest(small)), ensure_ascii=False) + "\n")
+                                        digest=px.digest(pv, thw)), ensure_ascii=False) + "\n")
             if (i + 1) % 20 == 0:
                 print("  %d/%d images, %.1f s" % (i + 1, len(items), time.time() - t0), file=sys.stderr, flush=True)
     print("wrote %s" % out, file=sys.stderr)
@@ -510,7 +624,7 @@ def run_teacher(a):
     with open(a.out, "w", encoding="utf-8") as f:
         for r in rows:
             pv, thw = px(read_ppm(os.path.join(a.set, "img", items[r["file"]]["file"])))
-            if fnv_digest(px.unpatch(pv, thw)) != r["digest"]:
+            if px.digest(pv, thw) != r["digest"]:
                 sys.exit("%s: these pixels are not the ones the answer was sampled from "
                          "(%s against %s)" % (r["file"], px.tag, r["pixels"]))
             _, _, x = m.inputs(r["prompt"], pv, thw)

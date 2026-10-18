@@ -3,7 +3,9 @@
  *
  * The resize is Pillow's bicubic (Image.resize(..., BICUBIC)), written out,
  * because the encoders this tree runs were trained behind processors that
- * resize with it, and the engine cannot carry PIL. It is a separable
+ * resize with it, and the engine cannot carry PIL; and its bilinear, the
+ * same convolution with a narrower kernel, for the processors that resize
+ * with that (LFM2.5-VL's 450M and 1.6B). It is a separable
  * convolution, columns then rows, whose kernel widens with the downscale so a
  * shrink is antialiased; the weights are computed in double, normalised and
  * rounded to 22-bit integers, and everything after that is integer
@@ -30,7 +32,7 @@
 /* ---------------------------------------------------------- the grid -- */
 
 /* Python's round(n / d), half to even, for the integers it is called on. */
-static uint64_t round_half_even(uint64_t n, uint64_t d) {
+uint64_t pn_round_half_even(uint64_t n, uint64_t d) {
     uint64_t q = n / d, r = n % d;
     if (2 * r > d || (2 * r == d && (q & 1))) q++;
     return q;
@@ -51,8 +53,8 @@ int pn_smart_resize(uint32_t h, uint32_t w, uint32_t factor, uint64_t min_pixels
     /* The same double expressions as transformers' smart_resize, in the same
      * order, so the grid is the one its processor would pick. */
     double f = (double)factor;
-    double hb = (double)(round_half_even(h, factor) * factor);
-    double wb = (double)(round_half_even(w, factor) * factor);
+    double hb = (double)(pn_round_half_even(h, factor) * factor);
+    double wb = (double)(pn_round_half_even(w, factor) * factor);
     double hw = (double)h * (double)w;
     if (hb * wb > (double)max_pixels) {
         double beta = sqrt(hw / (double)max_pixels);
@@ -83,16 +85,25 @@ static double bicubic(double x) {
     return 0.0;
 }
 
+/* Pillow's bilinear_filter: a triangle of support 1 (LFM2.5-VL's 450M and
+ * 1.6B processors resize with it). */
+static double bilinear(double x) {
+    if (x < 0.0) x = -x;
+    if (x < 1.0) return 1.0 - x;
+    return 0.0;
+}
+
 /* One axis's taps: for output index i, input indices lo[i] .. lo[i]+n[i]-1
  * with weights k[i*ksize ..], 22-bit integers. Pillow's precompute_coeffs
  * and normalize_coeffs_8bpc. */
 typedef struct { int *lo, *n; int32_t *k; int ksize; } rs_axis;
 
-static rs_axis rs_coeffs(uint32_t in, uint32_t out) {
+static rs_axis rs_coeffs(uint32_t in, uint32_t out, int filter) {
     rs_axis a;
+    double (*fn)(double) = filter == PN_RESIZE_BILINEAR ? bilinear : bicubic;
     double scale = (double)in / out;
     double filterscale = scale < 1.0 ? 1.0 : scale;
-    double support = 2.0 * filterscale;
+    double support = (filter == PN_RESIZE_BILINEAR ? 1.0 : 2.0) * filterscale;
     a.ksize = (int)ceil(support) * 2 + 1;
     a.lo = pn_alloc(out * sizeof(int));
     a.n  = pn_alloc(out * sizeof(int));
@@ -107,7 +118,7 @@ static rs_axis rs_coeffs(uint32_t in, uint32_t out) {
         if (xmax > (int)in) xmax = (int)in;
         xmax -= xmin;
         for (int x = 0; x < xmax; x++) {
-            double wt = bicubic((x + xmin - center + 0.5) * ss);
+            double wt = fn((x + xmin - center + 0.5) * ss);
             k[x] = wt;
             ww += wt;
         }
@@ -183,13 +194,18 @@ static uint32_t rs_work(uint32_t rows, uint32_t w, int ksize) {
 
 void pn_image_resize(const uint8_t *src, uint32_t w, uint32_t h,
                      uint8_t *dst, uint32_t ow, uint32_t oh) {
+    pn_image_resize_filter(src, w, h, dst, ow, oh, PN_RESIZE_BICUBIC);
+}
+
+void pn_image_resize_filter(const uint8_t *src, uint32_t w, uint32_t h,
+                            uint8_t *dst, uint32_t ow, uint32_t oh, int filter) {
     /* Columns first, then rows, as Pillow does; a pass whose size does not
      * change is skipped, as Pillow skips it (the kernel at scale 1 is the
      * identity anyway). */
     const uint8_t *cur = src;
     uint8_t *tmp = NULL;
     if (ow != w) {
-        rs_axis ax = rs_coeffs(w, ow);
+        rs_axis ax = rs_coeffs(w, ow, filter);
         uint8_t *out = oh != h ? (tmp = pn_alloc((size_t)h * ow * 3)) : dst;
         rs_job j = { cur, out, &ax, w * 3, ow * 3, ow, 0, 0 };
         pn_parallel_for(h, rs_work(h, ow, ax.ksize), rs_rows, &j);
@@ -197,7 +213,7 @@ void pn_image_resize(const uint8_t *src, uint32_t w, uint32_t h,
         cur = out;
     }
     if (oh != h) {
-        rs_axis ax = rs_coeffs(h, oh);
+        rs_axis ax = rs_coeffs(h, oh, filter);
         rs_job j = { cur, dst, &ax, ow * 3, ow * 3, oh, ow * 3, 1 };
         pn_parallel_for(oh, rs_work(oh, ow, ax.ksize), rs_rows, &j);
         rs_free(&ax);
@@ -209,9 +225,13 @@ void pn_image_resize(const uint8_t *src, uint32_t w, uint32_t h,
 /* FNV-1a 64 over the width and height as little-endian u32, then the
  * pixels. Two images the encoder resized to the same bytes are the same
  * image as far as anything downstream can tell, which is what a prefix
- * cache wants to know. */
+ * cache wants to know. An encoder that sees several pictures of one image
+ * (LFM2.5-VL's tiles and thumbnail) digests them in turn. */
 uint64_t pn_image_digest(const uint8_t *rgb, uint32_t w, uint32_t h) {
-    uint64_t x = 0xcbf29ce484222325ull;
+    return pn_image_digest_from(0xcbf29ce484222325ull, rgb, w, h);
+}
+
+uint64_t pn_image_digest_from(uint64_t x, const uint8_t *rgb, uint32_t w, uint32_t h) {
     uint8_t hdr[8];
     for (int i = 0; i < 4; i++) {
         hdr[i] = (uint8_t)(w >> (8 * i));

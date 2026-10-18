@@ -139,13 +139,27 @@ def _bicubic(x):
     return 0.0
 
 
-def _coeffs(in_size, out_size):
+def _bilinear(x):
+    """Pillow's bilinear_filter: a triangle of support 1."""
+    if x < 0.0:
+        x = -x
+    if x < 1.0:
+        return 1.0 - x
+    return 0.0
+
+
+# Pillow's filters by name, each with its support at scale 1
+FILTERS = {"bicubic": (_bicubic, 2.0), "bilinear": (_bilinear, 1.0)}
+
+
+def _coeffs(in_size, out_size, filt="bicubic"):
     """Pillow's precompute_coeffs + normalize_coeffs_8bpc for one axis:
     per output index, the first input index, the tap count, and the taps as
     22-bit integers."""
+    fn, base = FILTERS[filt]
     scale = float(in_size) / out_size
     filterscale = scale if scale >= 1.0 else 1.0
-    support = 2.0 * filterscale
+    support = base * filterscale
     ksize = int(math.ceil(support)) * 2 + 1
     lo = np.zeros(out_size, np.int64)
     n = np.zeros(out_size, np.int64)
@@ -163,7 +177,7 @@ def _coeffs(in_size, out_size):
         k = []
         ww = 0.0
         for x in range(xmax):
-            wt = _bicubic((x + xmin - center + 0.5) * ss)
+            wt = fn((x + xmin - center + 0.5) * ss)
             k.append(wt)
             ww += wt
         for x in range(xmax):
@@ -192,17 +206,22 @@ def _pass(img, lo, n, kk, axis):
     return np.moveaxis(out, 0, axis)
 
 
-def resize_bicubic(rgb, out_w, out_h):
-    """Pillow's Image.resize((out_w, out_h), BICUBIC) on a uint8 [h][w][3]
-    array, byte for byte. A pass whose size does not change is skipped, as
-    Pillow skips it (the filter at scale 1 is the identity anyway)."""
+def resize(rgb, out_w, out_h, filt="bicubic"):
+    """Pillow's Image.resize((out_w, out_h), BICUBIC or BILINEAR) on a uint8
+    [h][w][3] array, byte for byte. A pass whose size does not change is
+    skipped, as Pillow skips it (the filter at scale 1 is the identity
+    anyway)."""
     h, w = rgb.shape[:2]
     img = rgb
     if out_w != w:
-        img = _pass(img, *_coeffs(w, out_w), axis=1)
+        img = _pass(img, *_coeffs(w, out_w, filt), axis=1)
     if out_h != h:
-        img = _pass(img, *_coeffs(h, out_h), axis=0)
+        img = _pass(img, *_coeffs(h, out_h, filt), axis=0)
     return np.ascontiguousarray(img)
+
+
+def resize_bicubic(rgb, out_w, out_h):
+    return resize(rgb, out_w, out_h, "bicubic")
 
 
 def normalise(rgb, mean, std):
@@ -500,13 +519,29 @@ class Tower:
         """patches [N][3*p*p] float32 in merge-block order, (gh, gw) the PATCH
         grid -> [N/merge^2][out_hidden]."""
         c = self.cfg
-        H, nh = c["hidden"], c["n_heads"]
-        hd = H // nh
+        H = c["hidden"]
         st = stages if stages is not None else {}
         x = self.lin("v.patch", patches.astype(np.float64))
         x = x + pos_embed(self.W.vec("v.pos").reshape(-1, H), c["pos_side"], gh, gw, c["merge"])
         st["embed"] = x.copy()
-        cos, sin = rope_2d(gh, gw, hd, c["rope_theta"], c["merge"])
+        x = self.blocks(x, rope_2d(gh, gw, H // c["n_heads"], c["rope_theta"], c["merge"]), st)
+        return self.merge(x, st)
+
+    def merge(self, x, st):
+        """Every patch normed, each merge group's rows read as one, the MLP."""
+        c = self.cfg
+        h = layernorm(x, self.W.vec("v.merge_ln"), self.W.vec("v.merge_ln_b"), c["eps"])
+        h = h.reshape(x.shape[0] // (c["merge"] ** 2), -1)
+        out = self.lin("v.merge_fc2", gelu_erf(self.lin("v.merge_fc1", h)))
+        st["merged"] = out
+        return out
+
+    def blocks(self, x, rope, st):
+        """The pre-norm stack over x [N][hidden]; rope is (cos, sin) or None
+        for a tower with no rotation."""
+        c = self.cfg
+        H, nh = c["hidden"], c["n_heads"]
+        hd = H // nh
         act = gelu_tanh if c["act"] == "gelu_pytorch_tanh" else gelu_erf
         N = x.shape[0]
         for l in range(c["n_layers"]):
@@ -515,7 +550,8 @@ class Tower:
             q = self.lin(p + "q", h).reshape(N, nh, hd)
             k = self.lin(p + "k", h).reshape(N, nh, hd)
             v = self.lin(p + "v", h).reshape(N, nh, hd)
-            q, k = rot(q, cos, sin), rot(k, cos, sin)
+            if rope is not None:
+                q, k = rot(q, *rope), rot(k, *rope)
             if self.kv_f16:
                 # float32 first, as the engine's k and v are when they are
                 # stored: straight from float64 to fp16 rounds a different
@@ -528,11 +564,7 @@ class Tower:
             h = layernorm(x, self.W.vec(p + "ln2"), self.W.vec(p + "ln2_b"), c["eps"])
             x = x + self.lin(p + "fc2", act(self.lin(p + "fc1", h)))
             st["block%d" % l] = x.copy()
-        h = layernorm(x, self.W.vec("v.merge_ln"), self.W.vec("v.merge_ln_b"), c["eps"])
-        h = h.reshape(N // (c["merge"] ** 2), -1)
-        out = self.lin("v.merge_fc2", gelu_erf(self.lin("v.merge_fc1", h)))
-        st["merged"] = out
-        return out
+        return x
 
 
 def rot(x, cos, sin):
