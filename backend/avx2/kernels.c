@@ -1248,7 +1248,7 @@ void pn_k_softmax_row(float *x, uint32_t n, float mx) {
 /* -------------------------------------------------- the head's sketch --- */
 
 /* The decode gemv's readers; not measured apart from it on x86. */
-int pn_k_sketch_threads(int n_pool) { return pn_k_gemv_threads(n_pool, PN_Q8_0); }
+int pn_k_sketch_threads(int readers, int n_pool) { return readers < n_pool ? readers : n_pool; }
 
 /* Not measured on x86: every verify keeps the batched exact head. */
 uint32_t pn_k_verify_by_row(void) { return 0; }

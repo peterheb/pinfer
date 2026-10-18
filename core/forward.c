@@ -599,32 +599,145 @@ void pn_rmsnorm(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
 
 /* ------------------------------------------------------------- matmul -- */
 
-/* How many threads read a decode matmul. The backend says how many of its
- * cores it took to saturate the memory it was measured on (pn_k_gemv_threads:
- * two of four on a Pi 5, where one A76 streams 13.1 of 13.4 GB/s and two
- * cores' dots just consume it), but that is a fact about one core against
- * one memory system: an M4 Pro core streams 84 GB/s of the 245 that eight
- * reach, and the same backend's half left most of a token's bytes unread -
- * qwen3.5-2b decoded at 62-67 tok/s on four readers of eight and 109-114 on
- * eight, lfm2.5-230m at 533 / 842 / 957 on two / four / eight (core/SCHED.md).
- * A streaming probe did not settle it either way there (four threads read
- * 183-249 GB/s and eight 203-268 across four runs: the buffer sat in the
- * system cache), so the matmul answers for itself: the first
- * PN_READERS_PROBE decode matmuls of the process run twice, once on the
- * backend's count and once on the whole pool, first one way and then the
- * other so that a second pass out of cache favours neither, and the pool
- * is kept if it was PN_READERS_GAIN faster over all of them. The rows are
- * dealt (pn_deal), so both runs write the same bits, and the cost is sixteen
- * matmuls once. PN_GEMV_THREADS still names a count outright. */
-#define PN_READERS_PROBE 16
-#define PN_READERS_GAIN  0.95
+/* Decode's two thread counts, chosen per file by measurement.
+ *
+ * A decode matmul streams its rows once, so how many threads read it is a
+ * question about the memory system: the backend's answer (pn_k_gemv_threads)
+ * is two of four on a Pi 5, where one A76 streams 13.1 of 13.4 GB/s, and the
+ * whole pool on avx2. Decode's other jobs - the attention, the elementwise
+ * steps, the head's shortlist - are a few hundred microseconds a token
+ * between them and want the fast cores: on a pool wider than those, a slow
+ * core's piece and the wider barrier cost them more than the cores add. The
+ * two counts are not one count: a Snapdragon 7c's A55s add bandwidth to a
+ * matmul and slow everything else. Nor is either a fact about one job: on
+ * an i9-12900HK (6 P + 8 E) fourteen readers finish a cache-resident matmul
+ * sooner than six and decode smollm2-135m at 195-200 tok/s against 213-218
+ * on six, because the eight E-core workers then spin through every other
+ * job of the token (core/SCHED.md). So the measurement is the token.
+ *
+ * The candidates are three pairs of (readers, width): the backend's count on
+ * the whole pool (what the tree did before), the whole pool for both, and
+ * the fast cores alone for both, without repeats; the pool's fast cores are
+ * what the pool's own timing found (pn_pool_fast), so on a board of equal
+ * cores the list is one or two pairs long. The mixed pairs - the pool's
+ * readers with the fast cores' width and the reverse - were probed on five
+ * boards and never won (core/SCHED.md, 2026-10-18), and on a slow board every
+ * pair costs a token: an RK3399 spent four of its 64-token bench on four
+ * losing pairs, 8% of its decode. The probe runs in rounds: each round
+ * every pair still in the running gets one decode token, the order forward
+ * on one round and reversed on the next so that drift favours none, and a
+ * pair more than PN_DEC_DROP behind
+ * the round's best is out - a pair that loses by a lot shows it in one
+ * token (four readers of eight on an M4 Pro take 1.65x the time of eight on
+ * qwen3.5-0.8b, and had cost four tokens, 5% of a 64-token bench). After
+ * PN_DEC_PROBE rounds, or when one pair is left, the pair with the least
+ * wall time over the rounds is kept, and a tie within PN_DEC_GAIN goes to
+ * the pair that keeps fewer workers busy, then to the earlier pair (the
+ * backend's count). Fewer busy workers for the same time is less power, and
+ * the chip pays that back in clock over longer than a probe token: on the
+ * i9-12900HK the probe reads six readers and six on the rest 2% ahead of
+ * fourteen readers and six (18.1 against 18.5 ms over four tokens), and the
+ * same pair decodes smollm2-135m 8% ahead over sixty-four (216-220 against
+ * 199-203 tok/s, core/SCHED.md). Every job's rows are dealt (pn_deal), so
+ * every pair writes the same bits, and nothing runs twice: the cost is the
+ * probe's tokens on the pairs that lose. Workers in neither count sleep
+ * through the token (pn_pool_set_active). PN_GEMV_THREADS names the readers
+ * outright and PN_DECODE_THREADS the width; either shortens the list. */
+#define PN_DEC_PROBE 4              /* rounds */
+#define PN_DEC_GAIN  0.95
+#define PN_DEC_DROP  1.25
 
-static int    g_readers;            /* decided, or 0 while the probe runs */
-static int    g_probe_n;
-static double g_probe_ms[2];        /* [0] the backend's count, [1] the pool */
+typedef struct { int readers, width; } dec_cfg;
+static dec_cfg g_dec;               /* decided; zero while the probe runs */
+static dec_cfg g_dec_cur;           /* this token's */
+static dec_cfg g_dec_cand[3];
+static int     g_dec_n, g_dec_round, g_dec_pos;
+static uint8_t g_dec_out[3];        /* dropped */
+static double  g_dec_ms[3], g_dec_last[3];
 
 int pn_readers(uint32_t main_type) {
-    return g_readers ? g_readers : pn_k_gemv_threads(pn_pool_size(), main_type);
+    return g_dec_cur.readers ? g_dec_cur.readers : pn_k_gemv_threads(pn_pool_size(), main_type);
+}
+int pn_decode_width(void) { return g_dec_cur.width ? g_dec_cur.width : pn_pool_width(); }
+
+static void dec_add(int r, int w) {
+    for (int i = 0; i < g_dec_n; i++)
+        if (g_dec_cand[i].readers == r && g_dec_cand[i].width == w) return;
+    g_dec_cand[g_dec_n].readers = r; g_dec_cand[g_dec_n].width = w; g_dec_n++;
+}
+
+static void dec_apply(dec_cfg d) {
+    g_dec_cur = d;
+    pn_pool_set_width(d.width);
+    pn_pool_set_active(d.readers > d.width ? d.readers : d.width);
+}
+
+static int dec_in(int *idx) {
+    int m = 0;
+    for (int i = 0; i < g_dec_n; i++) if (!g_dec_out[i]) idx[m++] = i;
+    return m;
+}
+
+static int dec_busy(int i) {
+    return g_dec_cand[i].readers > g_dec_cand[i].width ? g_dec_cand[i].readers : g_dec_cand[i].width;
+}
+
+/* Around a decode token: begin applies this token's pair and says which (-1
+ * when decided), end books its time and gives the verdict when the rounds
+ * are in. */
+static int dec_begin(pn_ctx *c) {
+    if (!g_dec.readers && !g_dec_n) {
+        int pool = pn_pool_size(), fast = pn_pool_fast();
+        int pol = pn_k_gemv_threads(pool, c->m->main_type);   /* PN_GEMV_THREADS, if set */
+        const char *ew = getenv("PN_DECODE_THREADS");
+        int wn = ew && atoi(ew) > 0 ? (atoi(ew) < pool ? atoi(ew) : pool) : 0;
+        int rs[3] = { pol, pool, fast }, ws[3] = { pool, pool, fast };
+        for (int i = 0; i < 3; i++) {
+            if (getenv("PN_GEMV_THREADS") && rs[i] != pol) continue;
+            dec_add(rs[i], wn ? wn : ws[i]);
+        }
+        if (g_dec_n == 1) g_dec = g_dec_cand[0];
+    }
+    if (g_dec.readers) { dec_apply(g_dec); return -1; }
+    int idx[3], m = dec_in(idx);
+    int which = idx[(g_dec_round & 1) ? m - 1 - g_dec_pos : g_dec_pos];
+    dec_apply(g_dec_cand[which]);
+    g_dec_last[which] = -pn_time_ms();
+    return which;
+}
+
+static void dec_end(int which) {
+    if (which >= 0) {
+        g_dec_last[which] += pn_time_ms();
+        g_dec_ms[which] += g_dec_last[which];
+        int idx[3], m = dec_in(idx);
+        if (++g_dec_pos == m) {             /* a round is in */
+            g_dec_pos = 0; g_dec_round++;
+            double best = 1e30;
+            for (int i = 0; i < m; i++) if (g_dec_last[idx[i]] < best) best = g_dec_last[idx[i]];
+            for (int i = 0; i < m; i++) if (g_dec_last[idx[i]] > best * PN_DEC_DROP) g_dec_out[idx[i]] = 1;
+            m = dec_in(idx);
+            if (m == 1 || g_dec_round == PN_DEC_PROBE) {
+                /* fewest busy workers first, the list's order within that;
+                 * each next pair has to beat the pick by PN_DEC_GAIN */
+                for (int a = 1; a < m; a++)
+                    for (int k = a; k > 0 && dec_busy(idx[k]) < dec_busy(idx[k - 1]); k--) {
+                        int t = idx[k]; idx[k] = idx[k - 1]; idx[k - 1] = t;
+                    }
+                int b = idx[0];
+                for (int i = 1; i < m; i++) if (g_dec_ms[idx[i]] < g_dec_ms[b] * PN_DEC_GAIN) b = idx[i];
+                g_dec = g_dec_cand[b];
+                if (getenv("PN_POOL_STATS")) {
+                    fprintf(stderr, "probe: readers/width, %d rounds:", g_dec_round);
+                    for (int i = 0; i < g_dec_n; i++)
+                        fprintf(stderr, " %d/%d %.1f ms%s", g_dec_cand[i].readers, g_dec_cand[i].width,
+                                g_dec_ms[i], g_dec_out[i] ? " (out)" : "");
+                    fprintf(stderr, " -> %d/%d\n", g_dec.readers, g_dec.width);
+                }
+            }
+        }
+    }
+    pn_pool_set_width(0);   /* a prompt's chunk is everyone's */
 }
 
 
@@ -781,8 +894,8 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
     int use_i8 = act_prepare(c, x, w, T);
     mm_job j = { .c = c, .out = out, .x = x, .w = w, .T = T, .use_i8 = use_i8,
                  .panel = c->panel_order };
-    /* Only the int8 decode path is pure streaming, and the memory system
-     * saturates before every core is busy. Prefill reuses each row across the
+    /* One column is pure streaming, and the memory system saturates before
+     * every core is busy (pn_readers). Prefill reuses each row across the
      * chunk and is compute bound, so it still gets everything.
      *
      * A prompt position (panel_order) computes what the panel computes, and
@@ -794,29 +907,7 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
      * 153 -> 133 ms against prefill's four (backend/neon-dp/CLIMB.md, "the
      * prompt's short chunks", s2). If a change here breaks that,
      * tests/detcheck.py's cold/warm request is what says so. */
-    const int dec = T == 1 && use_i8;
-    int pool = pn_pool_size(), nact = pool;
-    if (dec) {
-        static int named = -1;
-        if (named < 0) named = getenv("PN_GEMV_THREADS") != NULL;
-        int pol = pn_k_gemv_threads(pool, c->m->main_type);
-        if (!g_readers && !named && pol < pool) {
-            /* the probe: this matmul both ways, the order alternating */
-            int cfg[2] = { pol, pool }, first = g_probe_n & 1;
-            for (int k = 0; k < 2; k++) {
-                int which = first ^ k;
-                pn_deal_init(&j.d, w->rows, pn_k_panel_rows(), cfg[which]);
-                double t0 = pn_time_ms();
-                pn_pool_run_named(mm_worker, &j, cfg[which], "matmul (readers probe)");
-                g_probe_ms[which] += pn_time_ms() - t0;
-            }
-            if (++g_probe_n == PN_READERS_PROBE)
-                g_readers = g_probe_ms[1] < g_probe_ms[0] * PN_READERS_GAIN ? pool : pol;
-            pn_lora_apply(c, out, x, w, T);
-            return;
-        }
-        nact = g_readers ? g_readers : pol;
-    }
+    int nact = T == 1 ? pn_readers(c->m->main_type) : pn_pool_size();
     pn_deal_init(&j.d, w->rows, pn_k_panel_rows(), nact);
     pn_pool_run_named(mm_worker, &j, nact, T == 1 ? "matmul, one column" : "matmul, a chunk");
 
@@ -1249,7 +1340,7 @@ void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
      * four G = 4 items, and by position it read 2-3% slower on a Pi 400 at
      * 2048 positions and level at 540 (backend/neon/CLIMB.md, D1/D2). The
      * shared score rows live in the per-thread slabs, hence the head cap. */
-    uint32_t nth = (uint32_t)pn_pool_size(), nkv = g->n_kv_heads, grp = g->n_heads / nkv;
+    uint32_t nth = (uint32_t)pn_pool_width(), nkv = g->n_kv_heads, grp = g->n_heads / nkv;
     int even = nkv % nth == 0 || (nth % nkv == 0 && grp % (nth / nkv) == 0);
     if (a.T == 1 && !even && g->n_heads <= nth * PN_MAX_GROUP && !c->bidir_n) {
         /* positions in pieces of 16, then head_dim slices of PN_ATTN_DB */
@@ -1257,14 +1348,14 @@ void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
         uint32_t per = g->head_dim / PN_ATTN_DB ? g->head_dim / PN_ATTN_DB : 1;
         pn_deal_init(&a.d, n, 16, (int)nth);
         pn_deal_init(&a.d2, nkv * per, 1, (int)nth);
-        pn_pool_run_named(attn_decode_worker, &a, (int)nth, "attention by position");
+        pn_pool_run_width(attn_decode_worker, &a, "attention by position");
         return;
     }
     int block = a.T > 1 && !g->window && g->n_heads / g->n_kv_heads < 4;
     if (block) {
         uint32_t CB = c->bidir_n ? PN_ATTN_CB_ENC : PN_ATTN_CB;
         pn_deal_init(&a.d, ((a.T + CB - 1) / CB) * g->n_heads, 1, (int)nth);
-        pn_pool_run_named(attn_block_worker, &a, (int)nth, "attention, blocks");
+        pn_pool_run_width(attn_block_worker, &a, "attention, blocks");
         return;
     }
     /* attn_worker's item is one (column, kv head) pair, answering all the
@@ -1285,7 +1376,7 @@ void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
     while (a.T * nkv * a.splits < nth && a.splits < grp) a.splits *= 2;
     while ((a.T * nkv * a.splits) % nth && a.splits < grp) a.splits *= 2;
     pn_deal_init(&a.d, a.T * nkv * a.splits, 1, (int)nth);
-    pn_pool_run_named(attn_worker, &a, (int)nth, "attention, heads");
+    pn_pool_run_width(attn_worker, &a, "attention, heads");
 }
 
 void pn_attn(pn_ctx *c, uint32_t l, const float *q, const float *k,
@@ -1710,6 +1801,9 @@ static void last_norm(pn_ctx *c, uint32_t n, float *dst) {
 float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all) {
     pn_model *m = c->m;
     if (!all) {
+        /* one token is a decode step: its jobs for everyone get the decode
+         * width and its matmuls their readers (dec_begin) */
+        int wp = n == 1 ? dec_begin(c) : -2;
         pn_prefill(c, tokens, n);
         last_norm(c, n, c->xn);
         /* the head is always the one last position, cold or warm: its own
@@ -1718,6 +1812,7 @@ float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all) {
         c->panel_order = 0;
         pn_head(c, c->xn, c->logits);
         c->panel_order = po;
+        if (wp != -2) dec_end(wp);
         return c->logits;
     }
     if (c->pos + n > c->max_ctx)

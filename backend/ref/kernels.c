@@ -82,7 +82,7 @@ void pn_k_sketch(float *out, uint32_t r0, uint32_t r1, const void *sk,
 }
 
 /* No claim about any machine's memory system, as pn_k_gemv_threads makes none. */
-int pn_k_sketch_threads(int n_pool) { return n_pool; }
+int pn_k_sketch_threads(int readers, int n_pool) { (void)readers; return n_pool; }
 
 /* No claim: every verify keeps the batched exact head. */
 uint32_t pn_k_verify_by_row(void) { return 0; }

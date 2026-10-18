@@ -2,11 +2,14 @@
  *
  * A decode step is a few hundred pn_pool_run calls, so the time one takes
  * with nothing in it is a floor under every token. This times three of them:
- * an empty job (the dispatch and the barrier alone), a pn_parallel_for of
- * 16384 float adds (the smallest work core/pool.c lets onto the pool), and a
- * job with one pn_pool_sync inside it. The last column is how long each
- * worker took to do an equal share of a fixed count of adds, which on a
- * board with fast and slow cores shows the ratio between them.
+ * an empty job (the dispatch and the barrier alone), the same on two
+ * workers of the pool (a decode matmul's readers, or the decode width, on a
+ * wide pool: the barrier counts only the workers in the job), a
+ * pn_parallel_for of 16384 float adds (the smallest work core/pool.c lets
+ * onto the pool), and a job with one pn_pool_sync inside it. The last
+ * column is how long each worker took to do an equal share of a fixed count
+ * of adds, which on a board with fast and slow cores shows the ratio between
+ * them.
  *
  *     ./tests/poolbench [threads]
  */
@@ -51,12 +54,16 @@ int main(int argc, char **argv) {
         for (int r = 0; r < REPS; r++) pn_pool_run(empty_job, NULL);
         double e = (pn_time_ms() - t0) * 1e3 / REPS;
         t0 = pn_time_ms();
+        for (int r = 0; r < REPS; r++) pn_pool_run_n(empty_job, NULL, 2);
+        double e2 = (pn_time_ms() - t0) * 1e3 / REPS;
+        t0 = pn_time_ms();
         for (int r = 0; r < REPS; r++) pn_parallel_for(16384, 16384, add_range, NULL);
         double p = (pn_time_ms() - t0) * 1e3 / REPS;
         t0 = pn_time_ms();
         for (int r = 0; r < REPS; r++) pn_pool_run(sync_job, NULL);
         double s = (pn_time_ms() - t0) * 1e3 / REPS;
-        printf("empty run %7.2f us   parallel_for(16384 adds) %7.2f us   run+sync %7.2f us\n", e, p, s);
+        printf("empty run %7.2f us   on 2 of %d %7.2f us   parallel_for(16384 adds) %7.2f us   run+sync %7.2f us\n",
+               e, n, e2, p, s);
     }
     pn_pool_run(share_job, NULL);
     pn_pool_run(share_job, NULL);

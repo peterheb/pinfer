@@ -47,21 +47,34 @@ typedef struct {
     int             n;
     pthread_mutex_t mu;
     pthread_cond_t  cv_work, cv_done;
+    pthread_cond_t  cv_park;    /* workers at or past `active` wait here (pn_pool_set_active) */
+    _Atomic int     active;     /* workers decode is using; 0 is all of them */
     pn_job_fn       fn;
     void           *ud;
-    int             nact;       /* workers this job actually wants */
-    _Atomic int     gen, done;
+    /* The generation word a worker waits on carries the job's worker count
+     * in its low byte, (count << 8) | nact, so one load tells a worker both
+     * that there is a new job and whether it is in it. A worker the job
+     * leaves out never touches `done`, so a two-worker job's barrier is a
+     * two-worker barrier whatever the pool's size: tests/poolbench, an empty
+     * job on two workers against one on all, 0.85 against 2.2 us on an
+     * i9-12900HK's fourteen, 0.98 against 2.4 on a GB10's twenty, 0.38
+     * against 0.60 on a Pi 5's four (pool_worker says why the count has to
+     * travel in the word). */
+    _Atomic uint64_t gen;
+    _Atomic int     done;
     _Atomic int     sync_gen, sync_n;   /* pn_pool_sync */
     int             quit;
     double          spin_ms;    /* pn_k_spin_ms(), read once at start */
     int             fast;       /* workers on a core within PN_CAL_UNEQUAL of the fastest */
     int             pinned;     /* the workers sit on cores, fastest first */
+    int             width;      /* workers a job for "everyone" gets; 0 is all (pn_pool_set_width) */
     uint8_t         frac[PN_MAX_THREADS];   /* worker k takes 1/frac[k] of what is left (pn_deal_take) */
     /* PN_POOL_STATS: every job's count and wall time by function and thread
      * count, printed when the pool stops (see pn_pool_stop). PN_POOL_PIN=0
      * or 1 overrules the calibration's verdict (calibrate). Both are read
-     * once and are for finding out what a board does, like
-     * PN_GEMV_THREADS; neither is a setting a user should need. */
+     * once and are for finding out what a board does, like PN_GEMV_THREADS
+     * (the decode readers) and PN_DECODE_THREADS (decode's other jobs, both
+     * core/forward.c); none is a setting a user should need. */
     int             stats;
     long            runs;
     struct { pn_job_fn fn; const char *name; int nact; long n; double ms; } stat[32];
@@ -86,9 +99,9 @@ static inline int spin_on(pn_spin *s) {
 
 static void *pool_worker(void *arg) {
     int id = (int)(intptr_t)arg;
-    int seen = 0;
+    uint64_t seen = 0;
     for (;;) {
-        int g;
+        uint64_t g;
         pn_spin sp = {0};
         while ((g = atomic_load_explicit(&g_pool.gen, memory_order_acquire)) == seen
                && spin_on(&sp)) {}
@@ -102,9 +115,28 @@ static void *pool_worker(void *arg) {
 have_work:
         seen = g;
         if (g_pool.quit) return NULL;   /* pn_pool_stop bumps gen too */
-        if (id < g_pool.nact) g_pool.fn(g_pool.ud, id, g_pool.nact);
-        if (atomic_fetch_add_explicit(&g_pool.done, 1, memory_order_acq_rel)
-                == g_pool.n - 2) {
+        /* A worker decode is not using parks here rather than spinning on
+         * the generation word: a spinning core is a busy core, and eight
+         * E-cores spinning took 10% off six P-cores' decode
+         * (pn_pool_set_active). It wakes when `active` grows, or when a job
+         * asks for it. */
+        int act = atomic_load_explicit(&g_pool.active, memory_order_acquire);
+        if (act && id >= act) {
+            pthread_mutex_lock(&g_pool.mu);
+            while ((act = atomic_load_explicit(&g_pool.active, memory_order_acquire)) && id >= act
+                   && atomic_load_explicit(&g_pool.gen, memory_order_acquire) == seen
+                   && !g_pool.quit)
+                pthread_cond_wait(&g_pool.cv_park, &g_pool.mu);
+            pthread_mutex_unlock(&g_pool.mu);
+        }
+        /* A worker the job leaves out is not waited for, so by the time it
+         * gets here the job may be over and the next one's fn, ud and count
+         * in place. The count it reads is the one in the word it woke on,
+         * which is why the count travels in the word and not in a field. */
+        int nact = (int)(g & 0xff);
+        if (id >= nact) continue;
+        g_pool.fn(g_pool.ud, id, nact);
+        if (atomic_fetch_add_explicit(&g_pool.done, 1, memory_order_acq_rel) == nact - 2) {
             pthread_mutex_lock(&g_pool.mu);
             pthread_cond_signal(&g_pool.cv_done);
             pthread_mutex_unlock(&g_pool.mu);
@@ -126,6 +158,7 @@ void pn_pool_start(int n) {
     pthread_mutex_init(&g_pool.mu, NULL);
     pthread_cond_init(&g_pool.cv_work, NULL);
     pthread_cond_init(&g_pool.cv_done, NULL);
+    pthread_cond_init(&g_pool.cv_park, NULL);
     g_pool.th = pn_alloc((size_t)n * sizeof(pthread_t));
     for (int i = 1; i < n; i++)
         pthread_create(&g_pool.th[i], NULL, pool_worker, (void *)(intptr_t)i);
@@ -135,6 +168,36 @@ void pn_pool_start(int n) {
 int pn_pool_size(void) { return g_pool.n ? g_pool.n : 1; }
 int pn_pool_fast(void) { return g_pool.n ? g_pool.fast : 1; }
 int pn_pool_pinned(void) { return g_pool.pinned; }
+
+/* How many workers a job for "everyone" gets. The forward sets it for a
+ * decode step (core/forward.c, the decode width): a token's attention and
+ * elementwise jobs are a few hundred microseconds between them, and on a
+ * pool wider than its fast cores the slow cores' pieces and the wider
+ * barrier cost those jobs more than the cores add. A job that names its
+ * own count (a decode matmul, its readers) is not capped by it. */
+int  pn_pool_width(void) { return g_pool.width ? g_pool.width : pn_pool_size(); }
+void pn_pool_set_width(int w) { g_pool.width = w >= g_pool.n || w < 1 ? 0 : w; }
+
+/* Workers from `n` up are not in any of decode's jobs - neither readers nor
+ * the width - and sleep until a job wants them (pn_pool_run_named raises
+ * the count when one does, so this is a hint and can never hang a job). A
+ * worker left out of every job would otherwise spin on the generation word
+ * until the step is over: on an i9-12900HK (6 P + 8 E, backend/avx2) with
+ * six readers and a width of six on fourteen threads, smollm2-135m decoded
+ * at 199.6 tok/s with the eight E-core workers spinning and 220 on `-t 6`,
+ * where they do not exist; parked, 212-218 (core/SCHED.md, 2026-10-18). 0
+ * means everyone is in use. */
+static void set_active(int n) {
+    pthread_mutex_lock(&g_pool.mu);
+    int was = atomic_load_explicit(&g_pool.active, memory_order_relaxed);
+    atomic_store_explicit(&g_pool.active, n, memory_order_release);
+    if (was && (!n || n > was)) pthread_cond_broadcast(&g_pool.cv_park);
+    pthread_mutex_unlock(&g_pool.mu);
+}
+void pn_pool_set_active(int n) {
+    if (n >= g_pool.n || n < 1) n = 0;
+    if (n != atomic_load_explicit(&g_pool.active, memory_order_relaxed)) set_active(n);
+}
 
 /* -------------------------------------------------------- the cores -- */
 
@@ -279,34 +342,37 @@ static void calibrate(int n) {
     pn_pool_run_named(cal_worker, &j, n, "calibrate");
 }
 
-/* Run `fn` on the first `nact` workers. The rest still pass through the
- * generation bump so the barrier stays a single atomic counter rather than
- * something that has to know which workers were invited. */
+/* Run `fn` on the first `nact` workers. The rest see the generation move
+ * and read from the word that they are not in it; the barrier counts only
+ * the ones that are. */
 void pn_pool_run_named(pn_job_fn fn, void *ud, int nact, const char *name) {
     int n = g_pool.n;
     if (nact > n) nact = n;
-    if (nact < 1) nact = 1;
-    if (n <= 1) { fn(ud, 0, 1); return; }
+    if (nact <= 1) { fn(ud, 0, 1); return; }
 
-    g_pool.fn = fn; g_pool.ud = ud; g_pool.nact = nact;
+    int act = atomic_load_explicit(&g_pool.active, memory_order_relaxed);
+    if (act && nact > act) set_active(nact < n ? nact : 0);   /* wake the ones this job wants */
+    g_pool.fn = fn; g_pool.ud = ud;
     g_pool.runs++;
     double t_run = g_pool.stats ? pn_time_ms() : 0;
     atomic_store_explicit(&g_pool.done, 0, memory_order_relaxed);
     /* published under the mutex so a worker that has already committed to
      * cond_wait cannot miss the wakeup */
     pthread_mutex_lock(&g_pool.mu);
-    atomic_fetch_add_explicit(&g_pool.gen, 1, memory_order_release);
+    uint64_t g = atomic_load_explicit(&g_pool.gen, memory_order_relaxed);
+    atomic_store_explicit(&g_pool.gen, ((g >> 8) + 1) << 8 | (uint64_t)nact,
+                          memory_order_release);
     pthread_cond_broadcast(&g_pool.cv_work);
     pthread_mutex_unlock(&g_pool.mu);
 
     fn(ud, 0, nact);   /* the calling thread is worker 0 */
 
     pn_spin sp = {0};
-    while (atomic_load_explicit(&g_pool.done, memory_order_acquire) < n - 1
+    while (atomic_load_explicit(&g_pool.done, memory_order_acquire) < nact - 1
            && spin_on(&sp)) {}
-    if (atomic_load_explicit(&g_pool.done, memory_order_acquire) < n - 1) {
+    if (atomic_load_explicit(&g_pool.done, memory_order_acquire) < nact - 1) {
         pthread_mutex_lock(&g_pool.mu);
-        while (atomic_load_explicit(&g_pool.done, memory_order_acquire) < n - 1)
+        while (atomic_load_explicit(&g_pool.done, memory_order_acquire) < nact - 1)
             pthread_cond_wait(&g_pool.cv_done, &g_pool.mu);
         pthread_mutex_unlock(&g_pool.mu);
     }
@@ -324,7 +390,12 @@ void pn_pool_run_named(pn_job_fn fn, void *ud, int nact, const char *name) {
 }
 
 void pn_pool_run_n(pn_job_fn fn, void *ud, int nact) { pn_pool_run_named(fn, ud, nact, ""); }
-void pn_pool_run(pn_job_fn fn, void *ud) { pn_pool_run_named(fn, ud, g_pool.n, ""); }
+
+/* A job for everyone: the width's workers. */
+void pn_pool_run_width(pn_job_fn fn, void *ud, const char *name) {
+    pn_pool_run_named(fn, ud, pn_pool_width(), name);
+}
+void pn_pool_run(pn_job_fn fn, void *ud) { pn_pool_run_width(fn, ud, ""); }
 
 /* A barrier inside one job, for a job in phases. Every worker is already
  * running it, so this is a counter and a spin with no dispatch around it,
@@ -470,10 +541,11 @@ static void par_worker(void *ud, int idx, int nth) {
 
 static void par_run(uint32_t n, uint32_t grain, uint32_t work,
                     void (*fn)(void *, uint32_t, uint32_t), void *ud) {
-    if (n < 2 || work < PN_PAR_MIN || g_pool.n <= 1) { fn(ud, 0, n); return; }
+    int nth = pn_pool_width();
+    if (n < 2 || work < PN_PAR_MIN || nth <= 1) { fn(ud, 0, n); return; }
     par_job j = { .fn = fn, .ud = ud };
-    pn_deal_init(&j.d, n, grain, g_pool.n);
-    pn_pool_run_named(par_worker, &j, g_pool.n, grain > 1 ? "parallel ew" : "parallel for");
+    pn_deal_init(&j.d, n, grain, nth);
+    pn_pool_run_width(par_worker, &j, grain > 1 ? "parallel ew" : "parallel for");
 }
 
 void pn_parallel_for(uint32_t n, uint32_t work,
@@ -510,8 +582,9 @@ void pn_pool_stop(void) {
     }
     pthread_mutex_lock(&g_pool.mu);
     g_pool.quit = 1;
-    atomic_fetch_add_explicit(&g_pool.gen, 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_pool.gen, (uint64_t)1 << 8, memory_order_release);
     pthread_cond_broadcast(&g_pool.cv_work);
+    pthread_cond_broadcast(&g_pool.cv_park);
     pthread_mutex_unlock(&g_pool.mu);
     for (int i = 1; i < g_pool.n; i++) pthread_join(g_pool.th[i], NULL);
     free(g_pool.th);

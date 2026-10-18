@@ -1059,11 +1059,19 @@ void pn_pool_stop(void);
 int  pn_pool_size(void);
 int  pn_pool_fast(void);     /* workers on a core as fast as the fastest (core/pool.c) */
 int  pn_readers(uint32_t main_type);   /* decode readers for a file of this type (core/forward.c) */
+int  pn_decode_width(void);            /* workers on decode's other jobs (core/forward.c) */
 int  pn_pool_pinned(void);   /* 1 when the workers were pinned to cores, fastest first */
+/* Workers a job for "everyone" gets (pn_pool_run, pn_parallel_*): the pool,
+ * or the decode width the forward set for this step (core/forward.c). */
+int  pn_pool_width(void);
+void pn_pool_set_width(int w);     /* 0 or the pool's size: everyone */
+void pn_pool_set_active(int n);    /* workers from n up sleep until a job wants them; 0: none do */
 void pn_pool_run(pn_job_fn fn, void *ud);
 void pn_pool_run_n(pn_job_fn fn, void *ud, int nact);
 /* The same, with a name for the PN_POOL_STATS table (core/pool.c). */
 void pn_pool_run_named(pn_job_fn fn, void *ud, int nact, const char *name);
+/* pn_pool_run with a name for the PN_POOL_STATS table. */
+void pn_pool_run_width(pn_job_fn fn, void *ud, const char *name);
 /* Inside a job run on `nth` workers: wait until all of them reach it. */
 void pn_pool_sync(int nth);
 

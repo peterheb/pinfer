@@ -375,3 +375,214 @@ apart (llama-3.2-1b 1786 -> 885, qwen3.5-9b 193 -> 140 tok/s) while decode
 held within 2%; EPP performance against balance_performance changed nothing
 in either, and the CPU-side membw ceiling is ~120 GB/s of the 256 the part
 is rated for (8 readers; the GPU has the rest).
+
+## 2026-10-18: decode's two thread counts, chosen on the token
+
+Base is main at 6348a13 (the reader probe: the first sixteen decode matmuls
+run twice, on the backend's count and on the pool, the pool kept if 5%
+faster). The gap it left, base default against the best `-t`, decode tok/s:
+storage1 (i9-12900HK, 6 P + 8 E, Ubuntu, avx2, pool 14, calibration pins 6
+fast of 14) smollm2-135m 182 against 220 on `-t 6`; Spark qwen3.5-0.8b 118
+against 148 on `-t 10`; armlet lfm2.5-230m 55 against 68 on `-t 2`; the
+9950X smollm2-135m 326 on sixteen against 339 under `taskset -c 0-7`. Why
+the probe missed it: on avx2 the backend's count is the pool, so it had
+nothing to compare; and it sized only the matmul readers, while decode's
+attention, elementwise and head jobs ran on every worker regardless.
+
+All A/B cells below are alternating runs of the two or three binaries on
+the same box (`pinfer bench --no-warm`), five runs a cell unless noted,
+medians with the range in brackets. "Base" is 6348a13 built on that box.
+
+### Where a 14-thread pool loses to six (storage1, smollm2-135m)
+
+Forced counts on the tree before any probe change, decode medians: `-t 6`
+222.8; readers 6 and width 6 on fourteen threads (`PN_GEMV_THREADS=6
+PN_DECODE_THREADS=6`) 199.4; readers 14, width 6: 197.9. Decode-only
+(`PN_BENCH_PP=8 PN_BENCH_TG=128`): 224 against 253 on `-t 6`, 228 forced.
+So neither count is what makes six threads faster: with both at six, the
+eight E-core workers sit out every job and spin on the generation word, and
+that costs the six P-cores 10%. Parked instead (pn_pool_set_active: a worker
+in neither count sleeps on its own condvar until a job asks for it, which
+pn_pool_run_named does by itself when one does), the same forced counts read
+212-218. Per job at the default against `-t 6` (PN_POOL_STATS, us a run):
+matmul 18.2 against 17.6, attention by position 23.2 against 20.1; the
+parallel for/ew lines are prefill's (smollm2's 576-wide elementwise steps
+are under PN_PAR_MIN at T = 1).
+
+### The barrier counts only the job's workers
+
+The generation word now carries the job's worker count in its low byte,
+(count << 8) | nact, so a worker reads from one load whether it is in the
+job, and one that is not never touches the done counter. tests/poolbench,
+an empty job on all workers against one on two of them, us: 9950X (16) 2.1 /
+0.67-0.90; storage1 (14) 2.2 / 0.85-0.89; Spark (20) 2.4 / 0.98; Pi 5 (4)
+0.60 / 0.38. The count has to travel in the word: a worker the job leaves
+out is not waited for, so the next job's fields can be in place by the time
+it looks.
+
+### Rejected: the matmul as the measurement (candidate a)
+
+The readers probe over {backend, pool, fast}, each probe matmul run once per
+candidate (16 matmuls, the order rotating). storage1 smollm2-135m, verdict
+and the run's decode: readers 14 in 3 runs of 5 (195-200 tok/s), 6 in 2
+(213-218); the sums disagreed with themselves (14: 0.90 ms against 6: 1.20
+in one run, 1.92 against 1.16 in the next). armlet lfm2.5-230m: 4 readers
+8.99 ms, 8: 18.66, 2: 9.22 -> 4, while over the run a 4-reader matmul took
+189 us against 142 on 2 (forced, PN_POOL_STATS). Two things wrong with it: a
+re-run of a small matrix is cache-resident (lfm2.5-230m's matrices are
+under 1 MB, and more cores have more L2), so it measures the wrong memory;
+and what a count costs is paid by the other jobs of the token, which a
+matmul cannot see.
+
+### Rejected: the width probed alone on its own jobs (candidate b, first form)
+
+Four tokens each way, timing only the attention and pn_parallel_* jobs:
+Spark qwen3.5-0.8b 20: 4.34 ms, 10: 1.94 -> 10, right; armlet lfm2.5-230m
+8: 3.32 ms, 2: 3.53 -> 8 and then 8: 4.81, 2: 3.67 -> 2 in the next run,
+while the whole tokens read 69.0 / 67.8 and 74.3 / 68.3 ms both times in
+favour of 2. The job time misses what the width does to the rest of the
+token (which cores spin); the token time does not.
+
+### Rejected: the T = 1 matmuls that are not int8 on the whole pool
+
+On the Spark, qwen3.5-0.8b has 72 such calls a token (`matmul, one column
+nact 20` in the stats) and each woke the ten parked A725s, which then spun
+to the end of the token: the int8 matmuls took 31.5 us a call on ten
+readers of twenty against 25.6 on `-t 10`, every other job equal. One
+column is a stream whatever its type, so every T = 1 matmul takes the
+readers.
+
+### Kept: one probe over pairs of (readers, width), timed on tokens
+
+Every decode token runs under a pair: the backend's readers on the whole
+pool (what the tree did before), the whole pool for both, or the fast cores
+(pn_pool_fast) for both, without repeats; equal cores leave one or two
+pairs. Rounds: each pair still in gets one token, forward then reversed, a
+pair more than 1.25x behind the round's best is out; after four rounds or
+with one left, least total wins, a tie within 5% going to the pair with
+fewer busy workers, then to the earlier pair. Nothing runs twice, so the
+first token costs nothing extra (it had sixteen re-run matmuls): Pi 5
+qwen3.5-0.8b `PN_BENCH_TG=1`, five runs, base 17.3 -> new 17.9 tok/s; Spark
+127.9 -> 135.7; storage1 smollm2-135m 173.8 -> 170.7 (ranges 177.3 /
+177.6). Workers in neither count sleep through the token. The head's
+sketch takes the readers (pn_k_sketch_threads(readers, busy); neon keeps its
+A72 rule as readers + readers/2, A53 all): M4 Pro qwen3.5-0.8b sketch 368
+us a call on eight against 711-724 on the backend's four; Rock Pi
+lfm2.5-230m 5070 on six against 6313 on four.
+
+The tie rule, from storage1 smollm2-135m: the probe reads 6/6 within 2% of
+14/6 (18.0-18.1 against 18.4-18.7 ms over four tokens, three runs, the
+six-pair form), and over sixty-four tokens 6/6 is 8% ahead (216-220 against
+199-203). Fewer busy cores for the same time is clock the chip pays back
+over longer than a probe token; a probe that alternates pairs every token
+never sees it, so the rule leans its way.
+
+The six-pair form (readers from {backend, pool, fast} x width from {pool,
+fast}) was probed on storage1, the Spark, the Mac, armlet and the Rock Pi
+and a mixed pair never won: storage1 14/6 18.5 against 6/6 18.1 ms; Spark
+qwen3.5-0.8b 10/20 30.3, 20/10 29.4 against 10/10 27.0; Rock Pi
+lfm2.5-230m 6/2 171 against 6/6 164, 2/6 236 against 2/2 239. On the Rock Pi
+each losing pair cost a token at 1.3-1.7x (four of them: lfm2.5-230m 21.5
+against base 23.1, qwen3.5-0.8b 4.4 against 5.3 over the 64-token bench),
+so the list is the three pairs above.
+
+Probe verdicts, PN_POOL_STATS, ms summed over the tokens each pair ran:
+
+- storage1 smollm2-135m: 14/14 21.6, 6/6 18.6 -> 6/6 (five A/B runs: 6/6
+  each time; qwen3.5-0.8b 6/6 in 4 of 5, llama-3.2-1b 14/14 in 3 of 5,
+  qwen3.5-4b 14/14 in 3 of 5).
+- Spark lfm2.5-230m: 10/20 7.7 (out after round 1), 20/20 4.7 (out), 10/10
+  6.9 -> 10/10; qwen3.5-0.8b 10/20 29.2, 20/20 32.4, 10/10 27.1 -> 10/10.
+  10/10 in every run of the four files.
+- Mac lfm2.5-230m 4/8 4.7, 8/8 4.0 -> 8/8; qwen3.5-0.8b 4/8 6.7 (out after
+  one round), 8/8 4.1 -> 8/8.
+- Rock Pi lfm2.5-230m: 3/6 98 (out), 6/6 180, 2/2 193 -> 6/6; qwen3.5-0.8b
+  3/6 233 (out), 6/6 161, 2/2 251 (out) -> 6/6 after one round.
+- Pi 5: 2/4 against 4/4, 2/4 every run (the probe runs at 4/4 for up to four
+  tokens, 8% slower each on the 0.8b).
+
+### Final tree, by board
+
+storage1 (i9-12900HK, 6 P + 8 E, avx2), prefill / decode:
+
+| file | base | new default | new `-t 6` |
+|---|---|---|---|
+| smollm2-135m | 3183 / 177.5 [177-181] | 3290 / 217.1 [217-221] | 3571 / 221.1 [221-223] |
+| qwen3.5-0.8b | 614 / 55.3 [55-58] | 615 / 57.3 [55-60] | 728 / 58.4 [58-62] |
+| llama-3.2-1b | 479 / 48.6 [49-49] | 493 / 48.1 [48-49] | 457 / 45.0 [45-47] |
+| qwen3.5-4b | 131 / 14.7 [15-15] | 133 / 14.3 [14.2-14.6] | 134 / 14.8 [14.8] |
+
+The 4b's 14.3 is the probe's eight tokens (6/6 reads half the bandwidth of
+a 3 GB file; two runs of five kept 6/6 at 14.2-14.3, the others 14/14 at
+14.6).
+
+Spark (GB10, 10 X925 + 10 A725, neon-dp):
+
+| file | base | new default | new `-t 10` |
+|---|---|---|---|
+| lfm2.5-230m | 5697 / 454.1 [454-559] | 6135 / 581.5 [570-584] | 6427 / 581.2 [581-592] |
+| qwen3.5-0.8b | 1634 / 130.2 [130-131] | 1570 / 145.0 [143-146] | 1744 / 146.4 [146-148] |
+| llama-3.2-1b | 1169 / 113.3 [113-114] | 1185 / 122.0 [120-123] | 1157 / 122.2 [122-123] |
+| qwen3.5-2b | 791 / 62.7 [63-66] | 827 / 66.7 [65-67] | 791 / 66.6 [67-67] |
+
+Mac mini (M4 Pro, 8 P-cores, no pinning; three runs):
+
+| file | base | new default |
+|---|---|---|
+| lfm2.5-230m | 6791 / 935.0 [935-954] | 6862 / 935.9 [934-936] |
+| qwen3.5-0.8b | 1640 / 228.3 [228-251] | 1636 / 246.9 [247-247] |
+| qwen3.5-2b | 643 / 108.5 [108-114] | 637 / 108.0 [108-111] |
+| qwen3.5-4b | 233 / 59.6 [60-64] | 237 / 63.0 [63-63] |
+
+An earlier build without the drop rule spent four tokens on 4/8 and read
+230-238 on the 0.8b against the base's 245-249.
+
+Pi 5 (4 A76, neon-dp; tests/climb.sh medians of 3, base from the sections
+above): qwen3.5-0.8b 194.9 / 17.9 -> 195.9 / 17.8; llama-3.2-1b 129.0 /
+14.9 -> 130.4 / 14.8; lfm2.5-1.2b 142.4 / 17.5 -> 143.0 / 17.5. Five
+alternating pairs base / new on the same board: 17.9 / 17.9, 14.9 / 14.9,
+17.5 / 17.7.
+
+Rock Pi (RK3399, 2 A72 + 4 A53, neon, gcc 9; three runs): lfm2.5-230m 109 /
+24.2 [24.2] -> 110 / 23.6 [23.6-23.8]; qwen3.5-0.8b 22.6 / 5.4 [5.4-5.5] -> 23.0 / 5.2 [5.2-5.3]. The
+difference is the probe's tokens (two losing pairs at 1.3-1.6x in a
+64-token bench).
+
+armlet (Snapdragon 7c, 2 A76 + 6 A55, Windows arm64; the box ran its own
+services at 99-100% load from the second file on and every configuration
+halved, so one file stands): lfm2.5-230m, three rounds, base / new default
+/ new `-t 2`: 39.5 / 63.0 / 62.0; 53.7 / 62.7 / 68.8; 50.6 / 57.0 / 66.2.
+The new default picked 2/2 each time (base's run-to-run 39-54 is the box).
+Forced on the earlier tree, one round each, lfm2.5-230m: readers 2 width 2
+64.0, `-t 2` 61.6, readers 4 width 2 56.2, readers 2 width 8 55.5, readers 8
+width 2 53.5; per matmul 142 us on two readers, 189 on four, 167 on eight.
+
+9950X (16 equal cores, WSL2): equal cores leave one pair (16/16), so
+nothing changes but the barrier; another job held the box at a load of
+40-60 for the whole session and no decode number from it is worth writing
+down.
+
+### Rejected: half the pool on equal cores (candidate c)
+
+Pi 5, forced `PN_GEMV_THREADS=2 PN_DECODE_THREADS=2` against the default
+(2/4), three runs, decode medians: qwen3.5-0.8b 17.8 against 18.0;
+llama-3.2-1b 14.9 against 14.8; lfm2.5-1.2b 17.5 against 17.5. Nothing to
+win there, and a probe of it would cost every file up to four tokens.
+The 9950X's 339 against 326 (4%) was not re-measured for the same reason;
+a candidate for it would be the pool's half for both counts.
+
+### Leads, not taken
+
+- Prefill is slower on the whole pool than on the fast cores on both
+  big.LITTLE boxes: storage1 smollm2-135m 3290 against 3571 tok/s on `-t 6`,
+  qwen3.5-0.8b 615 against 728; Spark lfm2.5-230m 6135 against 6427,
+  qwen3.5-0.8b 1570 against 1744. The same measurement would size a prefill
+  width; not done here, where the question was decode.
+- The probe's tokens are inside the 64 the bench times, so a bench pays for
+  the losing pairs (2-3% on the Rock Pi and the 4b on storage1) that a
+  longer answer does not.
+- The calibration on armlet named 8 fast of 8 in one run of about ten
+  (passes agreeing on nothing to pin), which leaves that run with one pair
+  and the old numbers; the Rock Pi did the same once. A verdict revised
+  from the per-thread job times the pool keeps (the evo1 lead above) would
+  catch both.
