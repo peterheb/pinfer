@@ -1,5 +1,6 @@
 /* What an image encoder is made of, for core/vision.c and the arch files
- * that add one (arch/qwen35_vision.c, arch/gemma4_vision.c).
+ * that add one (arch/qwen35_vision.c, arch/gemma4_vision.c,
+ * arch/lfm2_vision.c).
  *
  * Every encoder this tree knows is a stack of transformer blocks over the
  * patches of one image, every patch attending to every other, between two
@@ -15,8 +16,8 @@
  * side of the attention, and there are two:
  *
  *   - pn_vit_prenorm, here: x += o(attn(ln1(x))); x += fc2(act(fc1(ln2(x)))),
- *     LayerNorms and a bias on every linear. Qwen3.5's tower, and SigLIP's
- *     (MiniCPM-V's tower is this block too);
+ *     LayerNorms and a bias on every linear. Qwen3.5's tower, and SigLIP2's in
+ *     LFM2.5-VL, which has no rotary (MiniCPM-V's tower is this block too);
  *   - Gemma 4's (arch/gemma4_vision.c): the Gemma text block's RMSNorm
  *     sandwich, q and k normed per head, a gated GELU, no biases, and in the
  *     chat models a learned clamp on both sides of every linear.
@@ -105,11 +106,48 @@ pn_ctx *pn_vision_ctx(pn_vision *v, uint32_t n);
  * cosines in the first half and sines in the second - or NULL for none. */
 void pn_vit_forward(pn_vision *v, pn_ctx *c, float *X, uint32_t n, const float *rope);
 
-/* The image half of preprocessing (core/resize.c): Pillow's bicubic resize,
- * byte for byte, and the digest of what came out. */
+/* The merge-block ends Qwen3.5's tower and LFM2.5-VL's share
+ * (core/vision.c says what they are):
+ *
+ *   pn_vit_patch_rc     patch i's row and column in a patch grid pw wide,
+ *                       merge-block order: M x M groups, each group's
+ *                       patches in raster order, the groups in raster order;
+ *   pn_vit_norm_table   the per-channel normalisation from v.mean<c>, v.std<c>;
+ *   pn_vit_patches      an rw x rh RGB image cut into P x P patches in that
+ *                       order, each (channel, row, column) through the table:
+ *                       [n][3 * P * P], the caller frees;
+ *   pn_vit_embed        X[n][hidden] = patches through the patch linear and
+ *                       its bias;
+ *   pn_vit_bind_merger  v.merge_ln, v.merge_fc1, v.merge_fc2 and their biases,
+ *                       checked against an M x M merge into the text width;
+ *   pn_vit_merge        every row of X normed (in place), each group's M * M
+ *                       rows read as one through fc1, GELU (erf) and fc2:
+ *                       out[n / M^2][text hidden]. */
+typedef struct { pn_tensor ln, ln_b, fc1, fc1_b, fc2, fc2_b; } pn_vit_merger;
+
+void   pn_vit_patch_rc(uint32_t i, uint32_t pw, uint32_t M, uint32_t *r, uint32_t *c);
+void   pn_vit_norm_table(pn_model *m, float norm[3][256]);
+float *pn_vit_patches(const uint8_t *px, uint32_t rw, uint32_t rh, uint32_t P, uint32_t M,
+                      const float norm[3][256]);
+void   pn_vit_embed(pn_ctx *c, float *X, const float *patches, uint32_t n,
+                    const pn_tensor *w, const pn_tensor *b);
+void   pn_vit_bind_merger(pn_model *m, pn_vision *v, pn_vit_merger *g, uint32_t M);
+void   pn_vit_merge(pn_ctx *c, const pn_vision *v, const pn_vit_merger *g, float *X,
+                    uint32_t n, uint32_t M, float *out);
+
+/* The image half of preprocessing (core/resize.c): Pillow's bicubic or
+ * bilinear resize, byte for byte, and the digest of what came out - of one
+ * picture, or of several in turn (pn_image_digest_from, seeded with the one
+ * before; pn_image_digest is it seeded with FNV-1a's offset). */
+enum { PN_RESIZE_BICUBIC = 0, PN_RESIZE_BILINEAR = 1 };     /* the v.filter param */
 void     pn_image_resize(const uint8_t *src, uint32_t w, uint32_t h,
                          uint8_t *dst, uint32_t ow, uint32_t oh);
+void     pn_image_resize_filter(const uint8_t *src, uint32_t w, uint32_t h,
+                                uint8_t *dst, uint32_t ow, uint32_t oh, int filter);
 uint64_t pn_image_digest(const uint8_t *rgb, uint32_t w, uint32_t h);
+uint64_t pn_image_digest_from(uint64_t x, const uint8_t *rgb, uint32_t w, uint32_t h);
+/* Python's round(n / d), half to even, for positive integers */
+uint64_t pn_round_half_even(uint64_t n, uint64_t d);
 /* transformers' smart_resize: both sides to a multiple of `factor`, then
  * shrunk to at most max_pixels or grown to at least min_pixels, keeping the
  * aspect. 0, or -1 for an aspect past 200:1 (said on stderr). */

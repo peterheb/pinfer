@@ -9,7 +9,8 @@
  * small board: a 32k context costs the KV cache of a six-layer model.
  *
  * The layer kinds come from the file (`l<N>.kind`), not from a table here, so
- * the 230M, 350M and 1.2B all load the same module with different mixes.
+ * the 230M, 350M, 1.2B and 2.6B, and the text halves of LFM2.5-VL, all load the
+ * same module with different mixes.
  */
 #include "pinfer.h"
 
@@ -163,4 +164,7 @@ static void lfm2_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
     pn_add(c, x, xn, (size_t)n * m->hidden);
 }
 
-const pn_arch pn_arch_lfm2 = { "lfm2", lfm2_bind, lfm2_layer_fwd, NULL };
+/* the vision tower an LFM2.5-VL file carries: arch/lfm2_vision.c */
+extern const pn_vision_arch pn_vision_lfm2;
+
+const pn_arch pn_arch_lfm2 = { "lfm2", lfm2_bind, lfm2_layer_fwd, &pn_vision_lfm2 };

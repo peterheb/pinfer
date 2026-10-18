@@ -146,13 +146,21 @@ void pn_chat_set_tools(pn_chat *c, const char *tools) {
  * per image row, which here is pn_image_expand's. Gemma 4's Jinja writes
  * <|image|> alone and its processor puts the markers around the run it
  * widens it to (Gemma4Processor.replace_image_token), which comes to the
- * same prompt from this one string. No other family here has images. */
+ * same prompt from this one string; LFM2.5-VL's writes <image>, which
+ * Lfm2VlProcessor widens the same way between <|image_start|> and
+ * <|image_end|> (a tiled picture's markers are inside the run, the
+ * encoder's: arch/lfm2_vision.c). Every LFM2 template walks a message's
+ * parts the same way, so a text-only LFM2 file renders an image part too,
+ * and is then refused with the reason (pn_image_embed). No other family
+ * here has images. */
 #define QWEN_IMAGE "<|vision_start|><|image_pad|><|vision_end|>"
 #define GEMMA_IMAGE "<|image><|image|><image|>"
+#define LFM2_IMAGE "<|image_start|><image><|image_end|>"
 
 const char *pn_chat_image_marker(uint32_t chat_id) {
     if (chat_id == PN_CHAT_QWEN35 || chat_id == PN_CHAT_MIMO) return QWEN_IMAGE;
     if (chat_id == PN_CHAT_GEMMA4) return GEMMA_IMAGE;
+    if (chat_id == PN_CHAT_LFM2 || chat_id == PN_CHAT_LFM2_THINK) return LFM2_IMAGE;
     return NULL;
 }
 
