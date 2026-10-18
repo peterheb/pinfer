@@ -82,22 +82,43 @@ size_t pn_page_size(void) {
 
 /* ---------------------------------------------------------------- cpus -- */
 
-int pn_os_cores(void) {
+/* One RelationProcessorCore record per core; its mask's lowest bit is the
+ * core's first logical processor. Processor group 0 only, which holds every
+ * machine this runs on (a group is up to 64 logical processors). */
+int pn_os_core_cpus(int *cpus, int max) {
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
     char *buf = len ? malloc(len) : NULL;
-    int cores = 0;                  /* one RelationProcessorCore record each */
+    int cores = 0;
     if (buf && GetLogicalProcessorInformationEx(RelationProcessorCore,
                    (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)buf, &len))
-        for (DWORD at = 0; at < len;
-             at += ((SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(buf + at))->Size)
+        for (DWORD at = 0; at < len;) {
+            SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *p = (void *)(buf + at);
+            KAFFINITY m = p->Processor.GroupMask[0].Mask;
+            int cpu = 0;
+            while (m > 1 && !(m & 1)) { m >>= 1; cpu++; }
+            if (cores < max) cpus[cores] = cpu;
             cores++;
+            at += p->Size;
+        }
     free(buf);
-    return cores > 0 ? cores : 1;
+    return cores;
+}
+
+int pn_os_cores(void) {
+    int cpus[256];
+    int n = pn_os_core_cpus(cpus, 256);
+    return n > 0 ? n : 1;
 }
 
 /* sched_yield's twin: run another ready thread if there is one, else return. */
 void pn_os_yield(void) { SwitchToThread(); }
+
+int pn_os_pin_self(int cpu) {
+    DWORD_PTR mask = (DWORD_PTR)1 << cpu, pmask, smask;
+    if (cpu < 0 && GetProcessAffinityMask(GetCurrentProcess(), &pmask, &smask)) mask = pmask;
+    return SetThreadAffinityMask(GetCurrentThread(), mask) != 0;
+}
 
 /* ---------------------------------------------------------------- memory -- */
 

@@ -1,6 +1,9 @@
 /* core/os.h on Linux and macOS: mmap, sysconf, a termios-free terminal, and
  * BSD sockets. This is the file to read for what each call means; os_win.c
  * says the same things to Windows. */
+#ifdef __linux__
+#define _GNU_SOURCE          /* sched_setaffinity, CPU_SET */
+#endif
 #include "pinfer.h"
 #include "os.h"
 
@@ -18,6 +21,9 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sched.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -75,31 +81,75 @@ size_t pn_page_size(void) { return (size_t)sysconf(_SC_PAGESIZE); }
 
 /* ---------------------------------------------------------------- cpus -- */
 
-/* Linux exposes the topology: count distinct core_ids. Elsewhere the online
- * count is the answer, which is right for every board without SMT. */
-int pn_os_cores(void) {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    if (n < 1) n = 1;
+/* Linux exposes the topology: the first cpu of each distinct core_id. A
+ * core_id repeats across sockets or clusters on some boards, so the physical
+ * package is part of the key. Elsewhere there is nothing to pin to (macOS
+ * moves threads between its clusters as it likes and offers no affinity),
+ * and pn_os_cores falls back to the online count, which is right for every
+ * board without SMT. */
+int pn_os_core_cpus(int *cpus, int max) {
 #ifdef __linux__
-    int seen[4096], nseen = 0;
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    long seen[4096]; int nseen = 0;
     for (long c = 0; c < n && c < 4096; c++) {
         char path[96];
+        int id = -1, pkg = 0;
         snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%ld/topology/core_id", c);
         FILE *f = fopen(path, "r");
-        if (!f) return (int)n;
-        int id = -1;
-        if (fscanf(f, "%d", &id) != 1) { fclose(f); return (int)n; }
+        if (!f) return 0;
+        if (fscanf(f, "%d", &id) != 1) { fclose(f); return 0; }
         fclose(f);
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%ld/topology/physical_package_id", c);
+        if ((f = fopen(path, "r"))) { if (fscanf(f, "%d", &pkg) != 1) pkg = 0; fclose(f); }
+        long key = (long)pkg * 65536 + id;
         int dup = 0;
-        for (int i = 0; i < nseen; i++) if (seen[i] == id) { dup = 1; break; }
-        if (!dup) seen[nseen++] = id;
+        for (int i = 0; i < nseen; i++) if (seen[i] == key) { dup = 1; break; }
+        if (dup) continue;
+        if (nseen < max) cpus[nseen] = (int)c;
+        seen[nseen++] = key;
     }
-    if (nseen > 0) return nseen;
+    return nseen;
+#else
+    (void)cpus; (void)max;
+    return 0;
 #endif
-    return (int)n;
+}
+
+/* macOS: the performance cores. There is no affinity, so core/pool.c cannot
+ * keep a worker off an efficiency core or give the one that lands there
+ * smaller pieces for long, and a worker there slows every barrier: on an
+ * M4 Pro (8 + 4), qwen3.5-4b decoded at 70 / 63 / 61 tok/s on eight threads
+ * and 59 / 53 / 54 on nine, prefill 282 / 238 / 236 against 210 / 202 / 204,
+ * three interleaved rounds; twelve threads 53 / 45 / 53 (core/SCHED.md).
+ * Pieces cut to sixteenths brought nine threads' prefill level with eight
+ * and cost eight threads' decode 16%, so this is not a dealing problem. */
+int pn_os_cores(void) {
+#if defined(__APPLE__)
+    int p = 0;
+    size_t len = sizeof p;
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &p, &len, NULL, 0) == 0 && p > 0) return p;
+#endif
+    int cpus[4096];
+    int n = pn_os_core_cpus(cpus, 4096);
+    if (n > 0) return n;
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    return online < 1 ? 1 : (int)online;
 }
 
 void pn_os_yield(void) { sched_yield(); }
+
+int pn_os_pin_self(int cpu) {
+#ifdef __linux__
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (cpu >= 0) CPU_SET(cpu, &set);
+    else for (int c = 0; c < CPU_SETSIZE; c++) CPU_SET(c, &set);
+    return sched_setaffinity(0, sizeof set, &set) == 0;
+#else
+    (void)cpu;
+    return 0;
+#endif
+}
 
 /* ---------------------------------------------------------------- memory -- */
 

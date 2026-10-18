@@ -140,9 +140,10 @@ int pn_k_gemv_threads(int n_pool, uint32_t main_type) {
     return v > n_pool ? n_pool : v;
 }
 
-/* A static split: whether a desktop's cores are fed unequally at decode has
- * not been measured, and a claim costs a call per claim. */
-size_t pn_k_claim_bytes(void) { return 0; }
+/* The prefill panel is eight rows (gemm_i8.c, PN_PR), and the rows a split
+ * leaves over take the decode dot, so a boundary that is not a multiple of
+ * eight moves rows between the two. */
+uint32_t pn_k_panel_rows(void) { return 8; }
 
 /* 128 columns, the most core/ allows (PN_CHUNK), at every width. The panel's
  * repack is spread over twice the columns and Zen 5's 1 MB L2 still holds a

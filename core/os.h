@@ -21,6 +21,13 @@ size_t pn_page_size(void);                  /* what a mapping hint rounds to */
 
 int   pn_os_cores(void);        /* physical cores, not SMT siblings */
 void  pn_os_yield(void);        /* give the core to another thread, briefly */
+/* One cpu number per physical core, the first of each core's SMT siblings,
+ * into cpus[0..max); returns how many, or 0 where the OS cannot say or
+ * cannot keep a thread on a cpu (macOS), so there is nothing to pin to. */
+int   pn_os_core_cpus(int *cpus, int max);
+/* Keep the calling thread on cpu `cpu`, or on any cpu again for -1. Returns
+ * 0 where the OS offers no such thing. */
+int   pn_os_pin_self(int cpu);
 /* Bytes of RAM the system could hand out now without swapping, page cache
  * it would drop included (Linux's MemAvailable); 0 when it will not say. */
 size_t pn_os_mem_available(void);

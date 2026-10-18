@@ -278,15 +278,14 @@ void pn_head_stats(const pn_ctx *c, long *two, long *back) {
 
 /* ------------------------------------------------------------ one token -- */
 
-typedef struct { pn_ctx *c; float *out; float k2, k8; } sk_job;
+typedef struct { pn_ctx *c; float *out; float k2, k8; pn_deal d; } sk_job;
 
 static void sk_worker(void *ud, int idx, int nth) {
     sk_job *j = ud;
     struct pn_head *h = j->c->head;
-    uint32_t per = (h->rows + (uint32_t)nth - 1) / (uint32_t)nth;
-    uint32_t r0 = per * (uint32_t)idx, r1 = r0 + per;
-    if (r1 > h->rows) r1 = h->rows;
-    if (r0 < r1)
+    (void)nth;
+    uint32_t r0, r1;
+    while (pn_deal_take(&j->d, idx, &r0, &r1))
         pn_k_sketch(j->out, r0, r1, h->q, h->cols, h->a, h->a8, j->k2, j->k8);
 }
 
@@ -312,8 +311,10 @@ static int two_stage(pn_ctx *c, const float *x, float *out) {
         h->a8[i] = k8 > 0 ? (int8_t)lrintf(x[h->wide[i]] / k8) : 0;
 
     /* stage one: every row's score, from the sketch */
-    sk_job sj = { c, out, k2, k8 };
-    pn_pool_run_n(sk_worker, &sj, pn_k_sketch_threads(pn_pool_size()));
+    sk_job sj = { .c = c, .out = out, .k2 = k2, .k8 = k8 };
+    int nact = pn_k_sketch_threads(pn_pool_size());
+    pn_deal_init(&sj.d, h->rows, 1, nact);
+    pn_pool_run_n(sk_worker, &sj, nact);
 
     /* The shortlist is every row scoring at or above a cutoff, and the cutoff
      * is read off a histogram of every 15th score rather than a sort of all
@@ -420,5 +421,5 @@ void pn_softcap(pn_ctx *c, float *logits, uint32_t rows) {
     cap_job j = { logits, cap };
     uint32_t n = rows * c->m->vocab;
     /* the backend answers it on its exponential, SwiGLU's work figure */
-    pn_parallel_for(n, n * 6, cap_range, &j);
+    pn_parallel_ew(n, n * 6, cap_range, &j);
 }

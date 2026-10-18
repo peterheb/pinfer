@@ -107,11 +107,11 @@ static void gelu_runs(void *ud, uint32_t i0, uint32_t i1) {
 /* the work figures are pn_geglu_tanh's and pn_geglu's (core/forward.c) */
 void pn_gelu_tanh(pn_ctx *c, float *a, size_t n) {
     pn_act_drop(c); gelu_job j = { a, 1 };
-    pn_parallel_for((uint32_t)n, (uint32_t)n * 6, gelu_runs, &j);
+    pn_parallel_ew((uint32_t)n, (uint32_t)n * 6, gelu_runs, &j);
 }
 void pn_gelu(pn_ctx *c, float *a, size_t n) {
     pn_act_drop(c); gelu_job j = { a, 0 };
-    pn_parallel_for((uint32_t)n, (uint32_t)n * 20, gelu_runs, &j);
+    pn_parallel_ew((uint32_t)n, (uint32_t)n * 20, gelu_runs, &j);
 }
 
 /* Clamp n values in place to [lo, hi]: Gemma 4's clipped linears, which
@@ -129,7 +129,7 @@ static void clamp_runs(void *ud, uint32_t i0, uint32_t i1) {
 void pn_clamp(pn_ctx *c, float *x, float lo, float hi, size_t n) {
     pn_act_drop(c);
     clamp_job j = { x, lo, hi };
-    pn_parallel_for((uint32_t)n, (uint32_t)n, clamp_runs, &j);
+    pn_parallel_ew((uint32_t)n, (uint32_t)n, clamp_runs, &j);
 }
 
 /* ---------------------------------------------------------- the stack -- */

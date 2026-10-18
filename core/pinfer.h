@@ -314,9 +314,10 @@ typedef struct pn_ctx {
     /* per-thread slabs */
     float   *scores;      size_t scores_stride;   /* attention scores */
     float   *amax;                                /* [thread][head] row maxima */
+    uint32_t amax_stride;                         /* floats a thread's row, a line's worth */
+    void    *scores_raw, *amax_raw, *act_raw[8];  /* what free() gets */
     float   *wrow;        size_t wrow_stride;     /* one dequantised row (f32 path) */
     void    *kscratch;    size_t kscratch_stride; /* backend gemm scratch */
-    _Atomic uint32_t *mm_next;                    /* a matmul's row cursors */
     /* int8 activations for the whole chunk, and what is currently in them:
      * q, k and v are three matmuls against one normed activation, and gate
      * and up are two more, so the quantiser runs four times per layer rather
@@ -1056,14 +1057,37 @@ typedef void (*pn_job_fn)(void *ud, int idx, int nthreads);
 void pn_pool_start(int n);
 void pn_pool_stop(void);
 int  pn_pool_size(void);
+int  pn_pool_fast(void);     /* workers on a core as fast as the fastest (core/pool.c) */
+int  pn_readers(uint32_t main_type);   /* decode readers for a file of this type (core/forward.c) */
+int  pn_pool_pinned(void);   /* 1 when the workers were pinned to cores, fastest first */
 void pn_pool_run(pn_job_fn fn, void *ud);
 void pn_pool_run_n(pn_job_fn fn, void *ud, int nact);
 /* Inside a job run on `nth` workers: wait until all of them reach it. */
 void pn_pool_sync(int nth);
-/* Split [0, n) across the pool if the total `work`, counted in float adds
- * (core/pool.c says why), is worth a barrier. */
+
+/* A job's items dealt out as they are finished rather than divided up front
+ * (core/pool.c says why and what it costs). The caller owns the deal, inits
+ * it before the job and has every worker take from it until it is empty. */
+#define PN_MAX_THREADS 128
+typedef struct {
+    uint32_t n, grain, per;     /* items; the unit no piece splits; a run */
+    int      nth;
+    _Atomic uint32_t next[PN_MAX_THREADS];   /* each run's cursor */
+} pn_deal;
+void pn_deal_init(pn_deal *d, uint32_t n, uint32_t grain, int nth);
+int  pn_deal_take(pn_deal *d, int idx, uint32_t *i0, uint32_t *i1);
+/* Deal [0, n) across the pool if the total `work`, counted in float adds
+ * (core/pool.c says why), is worth a barrier. pn_parallel_for's items are
+ * whole things - rows, heads, channels - and are cut anywhere;
+ * pn_parallel_ew's are elements of one array, cut only on multiples of
+ * PN_EW_GRAIN so a backend's vector loop and its scalar tail fall where
+ * they would in one call, which keeps the bits the same at every thread
+ * count (core/pool.c). */
 void pn_parallel_for(uint32_t n, uint32_t work,
                      void (*fn)(void *ud, uint32_t i0, uint32_t i1), void *ud);
+void pn_parallel_ew(uint32_t n, uint32_t work,
+                    void (*fn)(void *ud, uint32_t i0, uint32_t i1), void *ud);
+#define PN_EW_GRAIN 64
 
 /* ---------------------------------------------------------------- utils -- */
 
