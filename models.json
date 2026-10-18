@@ -13,7 +13,7 @@
     "quality.ppl_vs_f32_pct": "Perplexity cost of this quantization against an f32 build of the same weights. null = never measured for this model.",
     "quality.retrieval_top1_same_as_fp32_pct": "An embedder: the share of tests/stsbcheck.py --retrieval queries whose top document is the fp32 checkpoint's.",
     "build.vision": "A file with an image encoder: the tower's own weight type, the image-token budget the file carries (v.max_tokens, which --image-tokens overrides), the tower's bytes, and the reason, from tests/visionsample.py's paired nll and changed answers against an f32 tower. null = no tower in the file.",
-    "sampling": "The sampling defaults the file carries as gen.* params (and gen.think.* for a thinking request), read back by `pinfer info` and applied by the engine when the user gives none; `source` is the card passage or generation_config.json each came from. Every chat file carries a repeat and a presence value: 1.0 and 0 where the card names none, so no file inherits an engine-wide penalty by omission (2026-10-18). null = an embedder or reranker, which never samples."
+    "sampling": "The sampling defaults the file carries as gen.* params (and gen.think.* for a thinking request), read back by `pinfer info` and applied by the engine when the user gives none; `source` is the card passage or generation_config.json each came from. Every chat file carries a repeat and a presence value: 1.0 and 0 where the card names none, so no file inherits an engine-wide penalty by omission (2026-10-18). null = an embedder or reranker, which never samples. The repetition penalty is not applied inside a reasoning block, whatever the value (README, 'Reasoning and the repetition penalty', measured 2026-10-18)."
   },
   "models": [
     {

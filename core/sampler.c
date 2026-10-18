@@ -15,6 +15,7 @@ typedef struct { float p; int32_t i; } cand;
 
 struct pn_sampler {
     pn_sampler_cfg cfg;
+    int      hold_repeat;      /* reasoning block: history fills, no penalty */
     uint32_t vocab;
     uint64_t rng;
     int32_t *hist;
@@ -68,6 +69,8 @@ void pn_sampler_free(pn_sampler *s) {
     if (!s) return;
     free(s->hist); free(s->buf); free(s->seen); free(s->seen_list); free(s);
 }
+
+void pn_sampler_hold_repeat(pn_sampler *s, int hold) { s->hold_repeat = hold; }
 
 float pn_sampler_tail_temp(const pn_sampler *s, float *repeat, float *presence) {
     const pn_sampler_cfg *c = &s->cfg;
@@ -170,7 +173,7 @@ static void fill_probs(pn_sampler *s, const float *logits) {
 int32_t pn_sample(pn_sampler *s, float *logits) {
     const uint32_t V = s->vocab;
 
-    if (s->cfg.repeat_penalty != 1.0f && s->hist_n > 0) {
+    if (s->cfg.repeat_penalty != 1.0f && !s->hold_repeat && s->hist_n > 0) {
         for (int i = 0; i < s->hist_n; i++) {
             int32_t t = s->hist[i];
             if (t < 0 || (uint32_t)t >= V) continue;

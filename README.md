@@ -779,6 +779,81 @@ Three files were wrong before this pass for a different reason: K2-Horizon-0.9B
 two Llama 3.2 files (converted before the converter wrote `gen.*`, so they
 ran at 0.7/0.95 where their `generation_config.json` says 0.6/0.9).
 
+**Reasoning and the repetition penalty.** The penalty is not applied inside
+a reasoning block (`core/generate.c`, `pn_sampler_hold_repeat`); the history
+keeps filling, so the answer that follows is penalised against the reasoning
+it just wrote, as anywhere else, and the presence penalty is untouched because
+Qwen's card gives its thinking-mode value for the block itself. Reasoning
+repeats its own words by nature: a plan is restated, a budget re-added, a
+recipe drafted twice. A penalty over the last 256 tokens there pushes the
+model off its own thread rather than off a loop, and the measurement below is
+what settled it (2026-10-18). Eight open prompts where words legitimately
+repeat (a recipe, two explanations, a short story, a trip plan, a soup, a
+moving-day schedule, dog training), two seeds each, every model with
+`--think`, cap 3000 tokens, the file's card values for everything but the
+penalty: (a) the card's repetition penalty as the file carries it, (b) 1.05
+everywhere, the engine's old default, and for the one card that asks for a
+penalty, LFM2.5-2.6B's 1.1, (c) that penalty held inside the block.
+`cap` is runs that hit 3000 tokens, `unclosed` the ones still reasoning at
+the cap, `think` the median reasoning tokens, and `derailed` the runs read as
+broken: an unclosed block, a hard loop (one eight-word window five or more
+times), or script mixing in an English answer (Chinese or Cyrillic breaking
+in). Granite 4.2, K2-Horizon-0.9B and MiniCPM5 ran on a Ryzen 8840HS
+(Windows x64, 489b38f); Qwen3.5-0.8B/2B, K2-Horizon-3.7B and Gemma 4 E2B on
+the Spark's 20 Arm cores (neon-dp); Qwen3.5-4B, Gemma 4 E4B and LFM2.5-2.6B on
+a Ryzen 9950X (avx2), where the (b) column of Qwen3.5-4B was also taken on
+the 8840HS: 16 of 16 capped, 11 unclosed, 12 derailed there.
+
+| model | penalty | cap | unclosed | think | derailed |
+|---|---|---|---|---|---|
+| MiniCPM5-2B | (a) 1.0, card | 1 | 0 | 146 | 1 |
+| | (b) 1.05 | 4 | 3 | 124 | 4 |
+| MiniCPM5-1B | (a) 1.0, card | 1 | 0 | 170 | 0 |
+| | (b) 1.05 | 0 | 0 | 165 | 1 |
+| K2-Horizon-0.9B | (a) 1.0, card | 5 | 1 | 378 | 1 |
+| | (b) 1.05 | 3 | 0 | 590 | 0 |
+| K2-Horizon-3.7B | (a) 1.0, card | 6 | 2 | 1108 | 2 |
+| | (b) 1.05 | 9 | 3 | 1540 | 4 |
+| Qwen3.5-0.8B | (a) 1.0, card | 7 | 2 | 1974 | 2 |
+| | (b) 1.05 | 6 | 1 | 1443 | 2 |
+| Qwen3.5-2B | (a) 1.0, card | 14 | 5 | 2690 | 5 |
+| | (b) 1.05 | 11 | 5 | 2410 | 6 |
+| Qwen3.5-4B | (a) 1.0, card | 7 | 5 | 1847 | 5 |
+| | (b) 1.05 | 14 | 8 | 2846 | 9 |
+| Granite 4.2 3B | (a) 1.0, card | 4 | 0 | 241 | 0 |
+| | (b) 1.05 | 4 | 0 | 324 | 0 |
+| Gemma 4 E2B | (a) 1.0, card | 0 | 0 | 614 | 0 |
+| | (b) 1.05 | 0 | 0 | 605 | 0 |
+| Gemma 4 E4B | (a) 1.0, card | 0 | 0 | 655 | 0 |
+| | (b) 1.05 | 0 | 0 | 691 | 0 |
+| LFM2.5-2.6B | (a) 1.1, card, everywhere | 9 | 4 | 2309 | 4 |
+| | (b) 1.05 everywhere | 0 | 0 | 1358 | 0 |
+| | (c) 1.1 outside the block only | 1 | 0 | 1096 | 0 |
+
+Three things in it. Where a card asks for no penalty, adding one did not help
+the thinking: it derailed Qwen3.5-4B in 9 runs against 5 (reasoning that
+decays into word lists — "wallpaper desktop wallpaper home office workspace
+living room" — or into Chinese), MiniCPM5-2B in 4 against 1 (the vanilla ice
+cream failure that started this, reproduced on three more prompts) and
+K2-Horizon-3.7B in 4 against 2, and it lengthened the reasoning of every
+model whose block it did not break. Only K2-Horizon-0.9B went the other way,
+one hard loop at 1.0 ("Highland Plateau" region of the "Highland Plateau"
+region of ...) that 1.05 prevented; the card's value stays, because a global
+penalty that fixes one 0.9B and breaks a 4B is not a default, and `--repeat
+1.05` is one flag away. Where a card does ask for a penalty, applying it
+inside the block is what hurts: LFM2.5-2.6B at its own 1.1 reasoned to the
+cap in 9 of 16 runs and never closed 4 of them, where the same 1.1 held
+inside the block (c) capped once and closed every block, as a blanket 1.05
+did; (c) keeps the card's value where the card meant it, the answer, so it is
+the form that ships. The Granite and schedule-prompt cap hits in both columns
+are long legitimate answers (hour-by-hour tables), not derailments, and Gemma
+4 did not move at all. A drafted step draws exactly what a plain one would:
+the state is read per draw, after the previous token was classified, and
+`--draft 0` against the default is byte-identical with fp32 activations
+(`PN_NO_I8=1`), as it was before the change. On the 8840HS run of MiniCPM5-2B
+that reported the bug, the fix is the file carrying `gen.repeat 1.0`; this
+hold is what keeps a card's penalty from doing the same thing.
+
 **Reasoning has a budget.** `--think-budget N` (`think_budget` on a request)
 closes the block for the model after N reasoning tokens with the phrasing
 Qwen documents for it, and the answer follows. On a terminal the reasoning is
