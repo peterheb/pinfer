@@ -1062,6 +1062,8 @@ int  pn_readers(uint32_t main_type);   /* decode readers for a file of this type
 int  pn_pool_pinned(void);   /* 1 when the workers were pinned to cores, fastest first */
 void pn_pool_run(pn_job_fn fn, void *ud);
 void pn_pool_run_n(pn_job_fn fn, void *ud, int nact);
+/* The same, with a name for the PN_POOL_STATS table (core/pool.c). */
+void pn_pool_run_named(pn_job_fn fn, void *ud, int nact, const char *name);
 /* Inside a job run on `nth` workers: wait until all of them reach it. */
 void pn_pool_sync(int nth);
 

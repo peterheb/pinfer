@@ -314,3 +314,30 @@ Pi 5 (climb.sh, medians of 3, base / final): qwen3.5-0.8b 196.1 / 18.2 ->
 (18.1-18.3 before, 17.8-17.9 after) where the alternating A/B above read
 level; the final tree also times sixteen matmuls twice in the first token.
 9950X smollm2-135m: 7335 / 344.8 -> 9993 / 354.2.
+
+## 2026-10-17, later: the user's hand on the pool
+
+Two escape hatches for a board the calibration misjudges, neither a setting
+a user should need:
+
+- The process's cpu mask is respected. `pn_os_core_cpus` (and so
+  `pn_os_cores`, which sizes the pool) counts only cores with a cpu the
+  process may run on - `taskset` on Linux (sched_getaffinity), `start
+  /affinity` on Windows (GetProcessAffinityMask); macOS has no mask. Timing
+  and pinning stay inside it, and unpinning returns to it rather than to
+  every cpu (sched_setaffinity to a cpu outside the mask fails with EINVAL
+  and the worker stays where it was, so before this the timings and pins
+  under taskset were wrong). 9950X under WSL2, `PN_POOL_STATS=1 taskset -c
+  0-7 ./pinfer bench smollm2-135m.pnf`: before, 16 cores timed and 16
+  threads started; after, cpus 0-7 are four cores' SMT pairs, so 4 cores
+  timed and `-t 4`; `taskset -c 0,2,4,6,8,10,12,14` gives 8 cores timed, 8
+  threads, each on its own core.
+- `PN_POOL_PIN=0` treats the cores as equal and never pins; `PN_POOL_PIN=1`
+  pins fastest first whatever the 1.3x threshold and the two-pass agreement
+  say. Unset, the behaviour is unchanged.
+
+The PN_POOL_STATS table names its jobs (matmul, one column; attention by
+position; head sketch; ...) instead of printing function pointers, and the
+cores line prints each pass's timings with that pass's slow count, so the
+verdict can be read off the line (a 9950X line had read "7 slow, passes
+disagree" over min-of-both timings none of which was 1.3x the fastest).

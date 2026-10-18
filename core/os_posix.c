@@ -87,13 +87,31 @@ size_t pn_page_size(void) { return (size_t)sysconf(_SC_PAGESIZE); }
  * moves threads between its clusters as it likes and offers no affinity),
  * and pn_os_cores falls back to the online count, which is right for every
  * board without SMT. */
+#ifdef __linux__
+/* The cpus this process may run on, read once: what `taskset` gave it, which
+ * is the user's hand on the pool. Cores outside it are not counted, timed or
+ * pinned to, and unpinning returns to it rather than to every cpu. */
+static const cpu_set_t *allowed(void) {
+    static cpu_set_t set;
+    static int have = 0;
+    if (!have) {
+        if (sched_getaffinity(0, sizeof set, &set) != 0)
+            for (int c = 0; c < CPU_SETSIZE; c++) CPU_SET(c, &set);
+        have = 1;
+    }
+    return &set;
+}
+#endif
+
 int pn_os_core_cpus(int *cpus, int max) {
 #ifdef __linux__
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     long seen[4096]; int nseen = 0;
+    const cpu_set_t *ok = allowed();
     for (long c = 0; c < n && c < 4096; c++) {
         char path[96];
         int id = -1, pkg = 0;
+        if (c < CPU_SETSIZE && !CPU_ISSET(c, ok)) continue;
         snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%ld/topology/core_id", c);
         FILE *f = fopen(path, "r");
         if (!f) return 0;
@@ -141,9 +159,8 @@ void pn_os_yield(void) { sched_yield(); }
 int pn_os_pin_self(int cpu) {
 #ifdef __linux__
     cpu_set_t set;
-    CPU_ZERO(&set);
-    if (cpu >= 0) CPU_SET(cpu, &set);
-    else for (int c = 0; c < CPU_SETSIZE; c++) CPU_SET(c, &set);
+    if (cpu >= 0) { CPU_ZERO(&set); CPU_SET(cpu, &set); }
+    else set = *allowed();
     return sched_setaffinity(0, sizeof set, &set) == 0;
 #else
     (void)cpu;

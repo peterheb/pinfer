@@ -58,10 +58,13 @@ typedef struct {
     int             pinned;     /* the workers sit on cores, fastest first */
     uint8_t         frac[PN_MAX_THREADS];   /* worker k takes 1/frac[k] of what is left (pn_deal_take) */
     /* PN_POOL_STATS: every job's count and wall time by function and thread
-     * count, printed when the pool stops (see pn_pool_stop) */
+     * count, printed when the pool stops (see pn_pool_stop). PN_POOL_PIN=0
+     * or 1 overrules the calibration's verdict (calibrate). Both are read
+     * once and are for finding out what a board does, like
+     * PN_GEMV_THREADS; neither is a setting a user should need. */
     int             stats;
     long            runs;
-    struct { pn_job_fn fn; int nact; long n; double ms; } stat[32];
+    struct { pn_job_fn fn; const char *name; int nact; long n; double ms; } stat[32];
     int             nstat;
     double          t_start;
 } pn_pool;
@@ -222,22 +225,28 @@ static int cal_slow(const cal_job *j, int pass, int c) {
 
 static void calibrate(int n) {
     static cal_job j;
+    const char *e = getenv("PN_POOL_PIN");
+    int force = e ? atoi(e) : -1;           /* 0: never pin; 1: pin whatever the timings say */
     j.ncpu = pn_os_core_cpus(j.cpus, PN_MAX_THREADS);
     g_pool.fast = n;
-    if (j.ncpu < n) return;                 /* nothing to pin to, or more workers than cores */
-    for (j.phase = 0; j.phase < 2; j.phase++) pn_pool_run(cal_worker, &j);
-    int nslow = 0, agree = 1;
+    if (j.ncpu < n || force == 0) return;   /* nothing to pin to, or more workers than cores */
+    for (j.phase = 0; j.phase < 2; j.phase++) pn_pool_run_named(cal_worker, &j, n, "calibrate");
+    int nslow = 0, nslow1 = 0, agree = 1;
     for (int c = 0; c < j.ncpu; c++) {
         int s0 = cal_slow(&j, 0, c), s1 = cal_slow(&j, 1, c);
         if (s0 != s1) agree = 0;
-        nslow += s0;
+        nslow += s0; nslow1 += s1;
+    }
+    if (g_pool.stats) {   /* each pass's own timings, so the counts can be read off them */
+        for (int pass = 0; pass < 2; pass++) {
+            fprintf(stderr, "pool: pass %d", pass + 1);
+            for (int c = 0; c < j.ncpu; c++) fprintf(stderr, " cpu%d %.3f", j.cpus[c], j.ms[pass][c]);
+            fprintf(stderr, " ms; %d slow\n", pass ? nslow1 : nslow);
+        }
+        fprintf(stderr, "pool: passes %s\n", agree ? "agree" : "disagree");
+    }
+    for (int c = 0; c < j.ncpu; c++)
         if (j.ms[1][c] < j.ms[0][c]) j.ms[0][c] = j.ms[1][c];   /* the least of both passes */
-    }
-    if (g_pool.stats) {
-        fprintf(stderr, "pool: cores");
-        for (int c = 0; c < j.ncpu; c++) fprintf(stderr, " cpu%d %.3f", j.cpus[c], j.ms[0][c]);
-        fprintf(stderr, " ms; %d slow, passes %s\n", nslow, agree ? "agree" : "disagree");
-    }
     /* the cores, fastest first */
     for (int c = 0; c < j.ncpu; c++) j.order[c] = c;
     for (int a = 1; a < j.ncpu; a++)
@@ -245,7 +254,7 @@ static void calibrate(int n) {
             int t = j.order[b]; j.order[b] = j.order[b - 1]; j.order[b - 1] = t;
         }
     double fastest = j.ms[0][j.order[0]], slowest = j.ms[0][j.order[j.ncpu - 1]];
-    if (!nslow || !agree) { j.phase = 3; pn_pool_run(cal_worker, &j); return; }
+    if ((!nslow || !agree) && force != 1) { j.phase = 3; pn_pool_run_named(cal_worker, &j, n, "calibrate"); return; }
     int fast = 0;
     while (fast < n && j.ms[0][j.order[fast]] < fastest * PN_CAL_UNEQUAL) fast++;
     g_pool.fast = fast;
@@ -267,13 +276,13 @@ static void calibrate(int n) {
         g_pool.frac[k] = (uint8_t)(r < 2 ? 2 : r > 16 ? 16 : r);
     }
     j.phase = 2;
-    pn_pool_run(cal_worker, &j);
+    pn_pool_run_named(cal_worker, &j, n, "calibrate");
 }
 
 /* Run `fn` on the first `nact` workers. The rest still pass through the
  * generation bump so the barrier stays a single atomic counter rather than
  * something that has to know which workers were invited. */
-void pn_pool_run_n(pn_job_fn fn, void *ud, int nact) {
+void pn_pool_run_named(pn_job_fn fn, void *ud, int nact, const char *name) {
     int n = g_pool.n;
     if (nact > n) nact = n;
     if (nact < 1) nact = 1;
@@ -305,13 +314,17 @@ void pn_pool_run_n(pn_job_fn fn, void *ud, int nact) {
         double dt = pn_time_ms() - t_run;
         int i;
         for (i = 0; i < g_pool.nstat; i++)
-            if (g_pool.stat[i].fn == fn && g_pool.stat[i].nact == nact) break;
-        if (i == g_pool.nstat && i < 32) { g_pool.stat[i].fn = fn; g_pool.stat[i].nact = nact; g_pool.nstat++; }
+            if (g_pool.stat[i].fn == fn && g_pool.stat[i].nact == nact && g_pool.stat[i].name == name) break;
+        if (i == g_pool.nstat && i < 32) {
+            g_pool.stat[i].fn = fn; g_pool.stat[i].name = name; g_pool.stat[i].nact = nact;
+            g_pool.nstat++;
+        }
         if (i < 32) { g_pool.stat[i].n++; g_pool.stat[i].ms += dt; }
     }
 }
 
-void pn_pool_run(pn_job_fn fn, void *ud) { pn_pool_run_n(fn, ud, g_pool.n); }
+void pn_pool_run_n(pn_job_fn fn, void *ud, int nact) { pn_pool_run_named(fn, ud, nact, ""); }
+void pn_pool_run(pn_job_fn fn, void *ud) { pn_pool_run_named(fn, ud, g_pool.n, ""); }
 
 /* A barrier inside one job, for a job in phases. Every worker is already
  * running it, so this is a counter and a spin with no dispatch around it,
@@ -361,7 +374,23 @@ void pn_pool_sync(int nth) {
  * all-q6_k qwen3.5-0.8b, decode 17.8-18.1 tok/s before and 17.9-18.1 after,
  * prefill 192-194 and 196-198; and the pieces end on the same rows whoever
  * takes them, so a run's result is one hash at every thread count where the
- * even split's was one per count (core/SCHED.md). */
+ * even split's was one per count (core/SCHED.md).
+ *
+ * The idea has names, for a reader who wants to look further. Taking a
+ * fraction of what remains, so that pieces shrink geometrically and the job
+ * ends within one small piece of everyone finishing, is guided
+ * self-scheduling - OpenMP's schedule(guided) is the form most readers have
+ * met: C. D. Polychronopoulos and D. J. Kuck, "Guided Self-Scheduling: A
+ * Practical Scheduling Scheme for Parallel Supercomputers", IEEE
+ * Transactions on Computers C-36(12), 1987, doi:10.1109/TC.1987.5009495.
+ * Finishing one's own run first and then taking from the others' remainders
+ * is work stealing: R. D. Blumofe and C. E. Leiserson, "Scheduling
+ * Multithreaded Computations by Work Stealing", Journal of the ACM 46(5),
+ * 1999, doi:10.1145/324133.324234 (openly readable at the DOI). What is
+ * pinfer's own and in neither paper: the grain is the backend's panel
+ * height, so a row never changes the panel that computes it, which is what
+ * keeps the result one hash at every thread count; and the per-core
+ * fraction 1/(2r) (calibrate, below) is the weighted form. */
 
 void pn_deal_init(pn_deal *d, uint32_t n, uint32_t grain, int nth) {
     if (grain < 1) grain = 1;
@@ -444,7 +473,7 @@ static void par_run(uint32_t n, uint32_t grain, uint32_t work,
     if (n < 2 || work < PN_PAR_MIN || g_pool.n <= 1) { fn(ud, 0, n); return; }
     par_job j = { .fn = fn, .ud = ud };
     pn_deal_init(&j.d, n, grain, g_pool.n);
-    pn_pool_run(par_worker, &j);
+    pn_pool_run_named(par_worker, &j, g_pool.n, grain > 1 ? "parallel ew" : "parallel for");
 }
 
 void pn_parallel_for(uint32_t n, uint32_t work,
@@ -466,8 +495,7 @@ void pn_parallel_ew(uint32_t n, uint32_t work,
 void pn_pool_stop(void) {
     if (!g_pool.n) return;
     /* What the pool measured and did, and what every job cost: the table a
-     * new board is read from (core/SCHED.md). The function pointers are
-     * named with nm or llvm-nm on the binary. */
+     * new board is read from (core/SCHED.md). */
     if (g_pool.stats) {
         fprintf(stderr, "pool: %d fast of %d, %s, pieces 1/%u..1/%u\n", g_pool.fast, g_pool.n,
                 g_pool.pinned ? "pinned fastest first" : "not pinned",
@@ -475,8 +503,9 @@ void pn_pool_stop(void) {
         fprintf(stderr, "pool: %ld runs, %.1f ms since start\n", g_pool.runs,
                 pn_time_ms() - g_pool.t_start);
         for (int i = 0; i < g_pool.nstat; i++)
-            fprintf(stderr, "  fn %p nact %2d  n %7ld  %9.2f ms  %7.2f us/run\n",
-                    (void *)g_pool.stat[i].fn, g_pool.stat[i].nact, g_pool.stat[i].n,
+            fprintf(stderr, "  %-22s nact %2d  n %7ld  %9.2f ms  %7.2f us/run\n",
+                    g_pool.stat[i].name && *g_pool.stat[i].name ? g_pool.stat[i].name : "(unnamed)",
+                    g_pool.stat[i].nact, g_pool.stat[i].n,
                     g_pool.stat[i].ms, g_pool.stat[i].ms * 1e3 / g_pool.stat[i].n);
     }
     pthread_mutex_lock(&g_pool.mu);

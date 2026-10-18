@@ -314,7 +314,7 @@ static int two_stage(pn_ctx *c, const float *x, float *out) {
     sk_job sj = { .c = c, .out = out, .k2 = k2, .k8 = k8 };
     int nact = pn_k_sketch_threads(pn_pool_size());
     pn_deal_init(&sj.d, h->rows, 1, nact);
-    pn_pool_run_n(sk_worker, &sj, nact);
+    pn_pool_run_named(sk_worker, &sj, nact, "head sketch");
 
     /* The shortlist is every row scoring at or above a cutoff, and the cutoff
      * is read off a histogram of every 15th score rather than a sort of all

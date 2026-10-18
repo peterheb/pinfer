@@ -82,10 +82,14 @@ size_t pn_page_size(void) {
 
 /* ---------------------------------------------------------------- cpus -- */
 
-/* One RelationProcessorCore record per core; its mask's lowest bit is the
- * core's first logical processor. Processor group 0 only, which holds every
- * machine this runs on (a group is up to 64 logical processors). */
+/* One RelationProcessorCore record per core; the lowest bit of its mask
+ * that the process may run on (`start /affinity`, the user's hand on the
+ * pool) is the core's cpu, and a core with none is not counted. Processor
+ * group 0 only, which holds every machine this runs on (a group is up to 64
+ * logical processors). */
 int pn_os_core_cpus(int *cpus, int max) {
+    DWORD_PTR pmask = ~(DWORD_PTR)0, smask;
+    GetProcessAffinityMask(GetCurrentProcess(), &pmask, &smask);
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
     char *buf = len ? malloc(len) : NULL;
@@ -94,12 +98,13 @@ int pn_os_core_cpus(int *cpus, int max) {
                    (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)buf, &len))
         for (DWORD at = 0; at < len;) {
             SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *p = (void *)(buf + at);
-            KAFFINITY m = p->Processor.GroupMask[0].Mask;
+            KAFFINITY m = p->Processor.GroupMask[0].Mask & (KAFFINITY)pmask;
+            at += p->Size;
+            if (!m) continue;
             int cpu = 0;
-            while (m > 1 && !(m & 1)) { m >>= 1; cpu++; }
+            while (!(m & 1)) { m >>= 1; cpu++; }
             if (cores < max) cpus[cores] = cpu;
             cores++;
-            at += p->Size;
         }
     free(buf);
     return cores;

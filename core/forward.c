@@ -807,7 +807,7 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
                 int which = first ^ k;
                 pn_deal_init(&j.d, w->rows, pn_k_panel_rows(), cfg[which]);
                 double t0 = pn_time_ms();
-                pn_pool_run_n(mm_worker, &j, cfg[which]);
+                pn_pool_run_named(mm_worker, &j, cfg[which], "matmul (readers probe)");
                 g_probe_ms[which] += pn_time_ms() - t0;
             }
             if (++g_probe_n == PN_READERS_PROBE)
@@ -818,7 +818,7 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
         nact = g_readers ? g_readers : pol;
     }
     pn_deal_init(&j.d, w->rows, pn_k_panel_rows(), nact);
-    pn_pool_run_n(mm_worker, &j, nact);
+    pn_pool_run_named(mm_worker, &j, nact, T == 1 ? "matmul, one column" : "matmul, a chunk");
 
     /* Unconditional: adapters.c returns on the first word when no adapter is
      * bound, and keying off the tensor here would mean writing a per-model
@@ -857,7 +857,7 @@ int pn_matmul_rows(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
     mmr_job j = { .c = c, .out = out, .w = w, .rows = rows };
     int nact = pn_readers(c->m->main_type);
     pn_deal_init(&j.d, n, 1, nact);
-    pn_pool_run_n(mmr_worker, &j, nact);
+    pn_pool_run_named(mmr_worker, &j, nact, "head rows");
     return 1;
 }
 
@@ -1257,14 +1257,14 @@ void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
         uint32_t per = g->head_dim / PN_ATTN_DB ? g->head_dim / PN_ATTN_DB : 1;
         pn_deal_init(&a.d, n, 16, (int)nth);
         pn_deal_init(&a.d2, nkv * per, 1, (int)nth);
-        pn_pool_run(attn_decode_worker, &a);
+        pn_pool_run_named(attn_decode_worker, &a, (int)nth, "attention by position");
         return;
     }
     int block = a.T > 1 && !g->window && g->n_heads / g->n_kv_heads < 4;
     if (block) {
         uint32_t CB = c->bidir_n ? PN_ATTN_CB_ENC : PN_ATTN_CB;
         pn_deal_init(&a.d, ((a.T + CB - 1) / CB) * g->n_heads, 1, (int)nth);
-        pn_pool_run(attn_block_worker, &a);
+        pn_pool_run_named(attn_block_worker, &a, (int)nth, "attention, blocks");
         return;
     }
     /* attn_worker's item is one (column, kv head) pair, answering all the
@@ -1285,7 +1285,7 @@ void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
     while (a.T * nkv * a.splits < nth && a.splits < grp) a.splits *= 2;
     while ((a.T * nkv * a.splits) % nth && a.splits < grp) a.splits *= 2;
     pn_deal_init(&a.d, a.T * nkv * a.splits, 1, (int)nth);
-    pn_pool_run(attn_worker, &a);
+    pn_pool_run_named(attn_worker, &a, (int)nth, "attention, heads");
 }
 
 void pn_attn(pn_ctx *c, uint32_t l, const float *q, const float *k,
@@ -1610,7 +1610,7 @@ void pn_gated_delta(pn_ctx *c, uint32_t l, const float *q, const float *k,
     } else {
         delta_split_job d = { .j = &j };
         pn_deal_init(&d.d, g->lin_v_heads, 1, nact);
-        pn_pool_run_n(delta_split, &d, nact);
+        pn_pool_run_named(delta_split, &d, nact, "delta heads");
     }
 }
 
