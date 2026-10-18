@@ -17,13 +17,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
-#include <fcntl.h>
-#include <unistd.h>
 #include <errno.h>
 #include <time.h>
+#include <stdatomic.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <stdatomic.h>
+#endif
 
 static const char *g_map;
 static size_t g_size, g_chunk;
@@ -58,6 +60,18 @@ static void *worker(void *arg) {
 
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: %s <file> [threads]\n", argv[0]); return 1; }
+#ifdef _WIN32
+    /* No mmap: the file is read into memory, which measures the same DRAM. */
+    FILE *f = fopen(argv[1], "rb");
+    if (!f) { fprintf(stderr, "open: %s\n", strerror(errno)); return 1; }
+    fseek(f, 0, SEEK_END);
+    g_size = (size_t)ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *buf = malloc(g_size);
+    if (!buf || fread(buf, 1, g_size, f) != g_size) { fprintf(stderr, "read failed\n"); return 1; }
+    fclose(f);
+    g_map = buf;
+#else
     int fd = open(argv[1], O_RDONLY);
     if (fd < 0) { fprintf(stderr, "open: %s\n", strerror(errno)); return 1; }
     struct stat st;
@@ -69,6 +83,7 @@ int main(int argc, char **argv) {
     { volatile uint64_t a = 0;
       for (size_t i = 0; i < g_size; i += 4096) a += (unsigned char)g_map[i];
       (void)a; }
+#endif
 
     int maxthreads = argc > 2 ? atoi(argv[2]) : 4;
     if (maxthreads > 64) maxthreads = 64;
