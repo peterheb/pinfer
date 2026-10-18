@@ -13,7 +13,7 @@
 #define pn_k_act_deinterleave  kref_act_deinterleave
 #define pn_k_scratch_bytes     kref_scratch_bytes
 #define pn_k_gemv_threads      kref_gemv_threads
-#define pn_k_claim_bytes       kref_claim_bytes
+#define pn_k_panel_rows        kref_panel_rows
 #define pn_k_chunk             kref_chunk
 #define pn_k_spin_ms           kref_spin_ms
 #define pn_k_sketch            kref_sketch

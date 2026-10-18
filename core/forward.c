@@ -222,23 +222,43 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
     int nt = pn_nthreads();
     uint32_t act = m->max_act, wide = m->widest;
     size_t C = c->chunk;
-    c->x  = pn_alloc(C * m->hidden * sizeof(float));
-    c->xn = pn_alloc(C * m->hidden * sizeof(float));
-    for (int i = 0; i < 6; i++)
-        c->s[i] = pn_alloc(C * act * sizeof(float));
+    /* The activations start on a cache line whatever pn_alloc gives (16
+     * bytes on Windows, core/os_win.c): the attention workers write them in
+     * sixteen-float slices, one thread a slice, and from a 16-byte base each
+     * slice shares a line with its neighbours' (the scores below say what
+     * that cost). */
+    c->act_raw[0] = pn_alloc(C * m->hidden * sizeof(float) + 64);
+    c->act_raw[1] = pn_alloc(C * m->hidden * sizeof(float) + 64);
+    c->x  = (float *)(((uintptr_t)c->act_raw[0] + 63) & ~(uintptr_t)63);
+    c->xn = (float *)(((uintptr_t)c->act_raw[1] + 63) & ~(uintptr_t)63);
+    for (int i = 0; i < 6; i++) {
+        c->act_raw[2 + i] = pn_alloc(C * act * sizeof(float) + 64);
+        c->s[i] = (float *)(((uintptr_t)c->act_raw[2 + i] + 63) & ~(uintptr_t)63);
+    }
 
+    /* The decode attention cuts a score row on sixteen positions, a cache
+     * line of floats, so that no two threads write one line; that holds only
+     * if the rows start on a line, and pn_alloc promises 16 bytes on Windows
+     * (core/os_win.c). From a 16-byte base every piece straddled two lines
+     * shared with its neighbours, and sixteen threads false-sharing on every
+     * score made the Windows build's decode attention 170 us a call against
+     * 18 natively on the same 9950X: SmolLM2-135M at 512 positions decoded
+     * at 136-141 tok/s against 312-345 (core/SCHED.md). The per-thread
+     * maxima get a line each for the same reason. */
     c->scores_stride = (size_t)PN_MAX_GROUP * (max_ctx + 64);
-    c->scores = pn_alloc((size_t)nt * c->scores_stride * sizeof(float));
+    c->scores_raw = pn_alloc((size_t)nt * c->scores_stride * sizeof(float) + 64);
+    c->scores = (float *)(((uintptr_t)c->scores_raw + 63) & ~(uintptr_t)63);
     uint32_t max_heads = 1;
     for (uint32_t l = 0; l < m->n_layers; l++)
         if (m->geom[l].n_heads > max_heads) max_heads = m->geom[l].n_heads;
-    c->amax = pn_alloc((size_t)nt * max_heads * sizeof(float));
+    c->amax_stride = (max_heads + 15u) & ~15u;
+    c->amax_raw = pn_alloc((size_t)nt * c->amax_stride * sizeof(float) + 64);
+    c->amax = (float *)(((uintptr_t)c->amax_raw + 63) & ~(uintptr_t)63);
     c->wrow_stride = wide + 64;
     c->wrow = pn_alloc((size_t)nt * c->wrow_stride * sizeof(float));
     c->kscratch_stride = (pn_k_scratch_bytes(wide) + 63) & ~(size_t)63;
     if (c->kscratch_stride == 0) c->kscratch_stride = 64;
     c->kscratch = pn_alloc((size_t)nt * c->kscratch_stride);
-    c->mm_next = pn_alloc((size_t)nt * sizeof *c->mm_next);
 
     c->xq_stride  = wide + PN_XQ_PAD; /* the capacity; pn_matmul packs at cols + pad */
     c->xqb_stride = wide / PN_QK + 1;
@@ -333,9 +353,8 @@ void pn_ctx_release(pn_ctx *c) {
     images_forget(c, 0);
     free(c->img); free(c->mpos);
     for (uint32_t i = 0; i < c->m->n_rope; i++) free(c->rope_cs[i]);
-    free(c->x); free(c->xn);
-    for (int i = 0; i < 6; i++) free(c->s[i]);
-    free(c->scores); free(c->amax); free(c->wrow); free(c->kscratch); free(c->mm_next);
+    for (int i = 0; i < 8; i++) free(c->act_raw[i]);
+    free(c->scores_raw); free(c->amax_raw); free(c->wrow); free(c->kscratch);
     free(c->xq); free(c->xqd); free(c->xqs);
     free(c->logits); free(c->logits_all);
     pn_head_free(c->head);
@@ -580,6 +599,35 @@ void pn_rmsnorm(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
 
 /* ------------------------------------------------------------- matmul -- */
 
+/* How many threads read a decode matmul. The backend says how many of its
+ * cores it took to saturate the memory it was measured on (pn_k_gemv_threads:
+ * two of four on a Pi 5, where one A76 streams 13.1 of 13.4 GB/s and two
+ * cores' dots just consume it), but that is a fact about one core against
+ * one memory system: an M4 Pro core streams 84 GB/s of the 245 that eight
+ * reach, and the same backend's half left most of a token's bytes unread -
+ * qwen3.5-2b decoded at 62-67 tok/s on four readers of eight and 109-114 on
+ * eight, lfm2.5-230m at 533 / 842 / 957 on two / four / eight (core/SCHED.md).
+ * A streaming probe did not settle it either way there (four threads read
+ * 183-249 GB/s and eight 203-268 across four runs: the buffer sat in the
+ * system cache), so the matmul answers for itself: the first
+ * PN_READERS_PROBE decode matmuls of the process run twice, once on the
+ * backend's count and once on the whole pool, first one way and then the
+ * other so that a second pass out of cache favours neither, and the pool
+ * is kept if it was PN_READERS_GAIN faster over all of them. The rows are
+ * dealt (pn_deal), so both runs write the same bits, and the cost is sixteen
+ * matmuls once. PN_GEMV_THREADS still names a count outright. */
+#define PN_READERS_PROBE 16
+#define PN_READERS_GAIN  0.95
+
+static int    g_readers;            /* decided, or 0 while the probe runs */
+static int    g_probe_n;
+static double g_probe_ms[2];        /* [0] the backend's count, [1] the pool */
+
+int pn_readers(uint32_t main_type) {
+    return g_readers ? g_readers : pn_k_gemv_threads(pn_pool_size(), main_type);
+}
+
+
 /* PN_NO_I8=1 falls back to dequantise-and-multiply in fp32, which is what the
  * int8 path is measured against and how a suspected kernel bug is bisected. */
 static int i8_enabled(void) {
@@ -588,27 +636,14 @@ static int i8_enabled(void) {
     return v;
 }
 
-/* A matmul's rows are handed out through one cursor per thread. Each thread
- * owns a contiguous run of rows and walks it ascending, `step` rows at a
- * time, and when its own run is finished it takes what is left of the
- * others'. With a step of the whole run that is a static split, which is
- * what prefill gets (it is compute-bound on every core, and a backend may
- * walk a thread's rows more than once) and what decode gets wherever the
- * backend's pn_k_claim_bytes says 0.
- *
- * Where it says a size, a decode reader takes its run that many bytes of
- * weights at a time, so that two readers the memory system serves unequally
- * finish together instead of the matmul waiting for the slower half. That is
- * a property of the board, so each backend answers from its own measurement:
- * 32 KB on backend/neon, from a Pi 400 and a Pi 4B (Cortex-A72: 2-6% of a
- * decode token on four reader placements of six, level on the other two);
- * 0 on backend/neon-dp, from a Pi 5 (Cortex-A76: every pair of cores is fed
- * evenly, and 32 KB claims cost Llama-3.2-1B 3.9% of decode, all of it in
- * the q6_k matmuls); 0 on ref and avx2, which have measured
- * nothing. Bit-exact either way: a row's dot does not depend on who computes
- * it. The numbers are beside each backend's pn_k_claim_bytes and in
- * backend/neon/CLIMB.md (2026-10-01, G7) and backend/neon-dp/CLIMB.md
- * (2026-10-02). */
+/* A matmul's rows are dealt (pn_deal, core/pool.c): each thread walks its
+ * own run of rows ascending in pieces that halve, then the others' tails.
+ * Every piece is a multiple of the backend's panel height, so which rows
+ * share a panel and which are left over is the same whoever computes them
+ * and however the dealing went, and the result is bit-exact at every thread
+ * count and on a warm request's re-forwarded position (pn_ctx.panel_order,
+ * tests/detcheck.py). A decode reader the memory system serves worse, or a
+ * slower core, simply takes fewer rows. */
 
 typedef struct {
     pn_ctx *c;
@@ -617,8 +652,8 @@ typedef struct {
     const pn_tensor *w;
     uint32_t T;
     int use_i8;
-    uint32_t step;            /* rows a claim takes, a multiple of four */
     int panel;                /* pn_k_gemm_i8_panel: c->panel_order */
+    pn_deal d;
 } mm_job;
 
 /* Quantising the chunk's activations is O(T*cols) against the row loop's
@@ -654,40 +689,23 @@ static void mm_worker(void *ud, int idx, int nth) {
     mm_job *j = ud;
     pn_ctx *c = j->c;
     uint32_t rows = j->w->rows, cols = j->w->cols;
-
-    /* Rows are split contiguously, and each thread's share is rounded up to a
-     * multiple of four so that a backend which interleaves four weight rows
-     * into one panel never straddles a thread boundary. The last threads get
-     * nothing when the matrix is short, which is cheaper than the alternative
-     * of every thread starting mid-panel. */
-    uint32_t per = (rows + (uint32_t)nth - 1) / (uint32_t)nth;
-    per = (per + 3u) & ~3u;
     size_t rb = pn_row_bytes(j->w->type, cols);
     pn_act8 a = { c->xq, c->xqd, c->xqs, c->xq_stride, c->xqb_stride, j->T };
-
-    /* This thread's own run first, then the others' in turn. A cursor runs
-     * past its end by at most one step per thread, so it cannot wrap. */
-    for (int k = 0; k < nth; k++) {
-        uint32_t v = (uint32_t)((idx + k) % nth);
-        uint32_t end = per * (v + 1) < rows ? per * (v + 1) : rows;
-        for (;;) {
-            uint32_t r0 = atomic_fetch_add_explicit(&c->mm_next[v], j->step,
-                                                    memory_order_relaxed);
-            if (r0 >= end) break;
-            uint32_t r1 = end - r0 < j->step ? end : r0 + j->step;
-            if (j->use_i8 && j->panel)
-                pn_k_gemm_i8_panel(j->out, rows, r0, r1, j->w->data, rb, j->w->type,
-                                   cols, &a,
-                                   (char *)c->kscratch + (size_t)idx * c->kscratch_stride);
-            else if (j->use_i8)
-                pn_k_gemm_i8(j->out, rows, r0, r1, j->w->data, rb, j->w->type,
-                             cols, &a,
-                             (char *)c->kscratch + (size_t)idx * c->kscratch_stride);
-            else
-                pn_k_gemm_f32(j->out, rows, r0, r1, j->w->data, rb, j->w->type,
-                              cols, j->x, cols, j->T,
-                              c->wrow + (size_t)idx * c->wrow_stride);
-        }
+    (void)nth;
+    uint32_t r0, r1;
+    while (pn_deal_take(&j->d, idx, &r0, &r1)) {
+        if (j->use_i8 && j->panel)
+            pn_k_gemm_i8_panel(j->out, rows, r0, r1, j->w->data, rb, j->w->type,
+                               cols, &a,
+                               (char *)c->kscratch + (size_t)idx * c->kscratch_stride);
+        else if (j->use_i8)
+            pn_k_gemm_i8(j->out, rows, r0, r1, j->w->data, rb, j->w->type,
+                         cols, &a,
+                         (char *)c->kscratch + (size_t)idx * c->kscratch_stride);
+        else
+            pn_k_gemm_f32(j->out, rows, r0, r1, j->w->data, rb, j->w->type,
+                          cols, j->x, cols, j->T,
+                          c->wrow + (size_t)idx * c->wrow_stride);
     }
 }
 
@@ -761,38 +779,46 @@ static int act_prepare(pn_ctx *c, const float *x, const pn_tensor *w, uint32_t T
 
 void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32_t T) {
     int use_i8 = act_prepare(c, x, w, T);
-    uint32_t cols = w->cols;
-    mm_job j = { c, out, x, w, T, use_i8, 0, c->panel_order };
+    mm_job j = { .c = c, .out = out, .x = x, .w = w, .T = T, .use_i8 = use_i8,
+                 .panel = c->panel_order };
     /* Only the int8 decode path is pure streaming, and the memory system
      * saturates before every core is busy. Prefill reuses each row across the
      * chunk and is compute bound, so it still gets everything.
      *
      * A prompt position (panel_order) computes what the panel computes, and
      * which rows land in a panel and which are left over is part of that, so
-     * the split must not change it. It does not: every boundary below is a
-     * multiple of four (per and the claims are rounded to four), the rows of
-     * a neon-dp panel; avx2's eight-row panels get the same split at T = 1 as
-     * at any T (its gemv readers are the whole pool, with no claims); ref and
-     * neon are one order on every path. So a warm request's one re-forwarded
-     * token takes decode's readers too: on pi5c, warm, Llama-3.2-1B 66 -> 63
-     * ms and Gemma 4 E2B 153 -> 133 ms against prefill's four
-     * (backend/neon-dp/CLIMB.md, "the prompt's short chunks", s2). If a
-     * change here breaks that, tests/detcheck.py's cold/warm request is
-     * what says so. */
+     * the dealing must not change it: every piece is a whole number of the
+     * backend's panels (pn_k_panel_rows), so a row's panel is fixed by its
+     * index alone. So a warm request's one re-forwarded token takes decode's
+     * readers too: on pi5c, warm, Llama-3.2-1B 66 -> 63 ms and Gemma 4 E2B
+     * 153 -> 133 ms against prefill's four (backend/neon-dp/CLIMB.md, "the
+     * prompt's short chunks", s2). If a change here breaks that,
+     * tests/detcheck.py's cold/warm request is what says so. */
     const int dec = T == 1 && use_i8;
-    int nact = dec ? pn_k_gemv_threads(pn_pool_size(), c->m->main_type) : pn_pool_size();
-    /* mm_worker's split, and the cursors it starts from */
-    uint32_t per = (w->rows + (uint32_t)nact - 1) / (uint32_t)nact;
-    per = (per + 3u) & ~3u;
-    for (int i = 0; i < nact; i++)
-        atomic_store_explicit(&c->mm_next[i], per * (uint32_t)i, memory_order_relaxed);
-    size_t claim = dec ? pn_k_claim_bytes() : 0;
-    j.step = per;
-    if (claim) {
-        size_t n = (claim / pn_row_bytes(w->type, cols) + 3u) & ~(size_t)3u;
-        if (n < per) j.step = n < 4 ? 4 : (uint32_t)n;
+    int pool = pn_pool_size(), nact = pool;
+    if (dec) {
+        static int named = -1;
+        if (named < 0) named = getenv("PN_GEMV_THREADS") != NULL;
+        int pol = pn_k_gemv_threads(pool, c->m->main_type);
+        if (!g_readers && !named && pol < pool) {
+            /* the probe: this matmul both ways, the order alternating */
+            int cfg[2] = { pol, pool }, first = g_probe_n & 1;
+            for (int k = 0; k < 2; k++) {
+                int which = first ^ k;
+                pn_deal_init(&j.d, w->rows, pn_k_panel_rows(), cfg[which]);
+                double t0 = pn_time_ms();
+                pn_pool_run_named(mm_worker, &j, cfg[which], "matmul (readers probe)");
+                g_probe_ms[which] += pn_time_ms() - t0;
+            }
+            if (++g_probe_n == PN_READERS_PROBE)
+                g_readers = g_probe_ms[1] < g_probe_ms[0] * PN_READERS_GAIN ? pool : pol;
+            pn_lora_apply(c, out, x, w, T);
+            return;
+        }
+        nact = g_readers ? g_readers : pol;
     }
-    pn_pool_run_n(mm_worker, &j, nact);
+    pn_deal_init(&j.d, w->rows, pn_k_panel_rows(), nact);
+    pn_pool_run_named(mm_worker, &j, nact, T == 1 ? "matmul, one column" : "matmul, a chunk");
 
     /* Unconditional: adapters.c returns on the first word when no adapter is
      * bound, and keying off the tensor here would mean writing a per-model
@@ -809,19 +835,18 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
  * when one is bound. Returns 0, having written nothing, when the matrix does
  * not take the int8 path. */
 typedef struct {
-    pn_ctx *c; float *out; const pn_tensor *w; const int32_t *rows; uint32_t n;
+    pn_ctx *c; float *out; const pn_tensor *w; const int32_t *rows; pn_deal d;
 } mmr_job;
 
 static void mmr_worker(void *ud, int idx, int nth) {
     mmr_job *j = ud;
     pn_ctx *c = j->c;
-    uint32_t per = (j->n + (uint32_t)nth - 1) / (uint32_t)nth;
-    uint32_t i0 = per * (uint32_t)idx, i1 = i0 + per;
-    if (i1 > j->n) i1 = j->n;
+    (void)nth;
     size_t rb = pn_row_bytes(j->w->type, j->w->cols);
     pn_act8 a = { c->xq, c->xqd, c->xqs, c->xq_stride, c->xqb_stride, 1 };
     void *scratch = (char *)c->kscratch + (size_t)idx * c->kscratch_stride;
-    if (i0 < i1)
+    uint32_t i0, i1;
+    while (pn_deal_take(&j->d, idx, &i0, &i1))
         pn_k_gemv_rows(j->out, j->rows + i0, i1 - i0, j->w->data, rb, j->w->type,
                        j->w->cols, &a, scratch);
 }
@@ -829,8 +854,10 @@ static void mmr_worker(void *ud, int idx, int nth) {
 int pn_matmul_rows(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
                    const int32_t *rows, uint32_t n) {
     if (!act_prepare(c, x, w, 1)) return 0;
-    mmr_job j = { c, out, w, rows, n };
-    pn_pool_run_n(mmr_worker, &j, pn_k_gemv_threads(pn_pool_size(), c->m->main_type));
+    mmr_job j = { .c = c, .out = out, .w = w, .rows = rows };
+    int nact = pn_readers(c->m->main_type);
+    pn_deal_init(&j.d, n, 1, nact);
+    pn_pool_run_named(mmr_worker, &j, nact, "head rows");
     return 1;
 }
 
@@ -911,6 +938,8 @@ typedef struct {
     const float *q, *k, *v;
     uint32_t q_stride, kv_stride;
     float   *out;
+    uint32_t splits;            /* attn_worker: query-head splits per item */
+    pn_deal  d, d2;             /* the items; attn_decode_worker's slices */
 } attn_job;
 
 /* The cache is head-major - [kv head][slot][head_dim] - so a head's positions
@@ -940,30 +969,15 @@ static void attn_worker(void *ud, int idx, int nth) {
     uint32_t cap = kv->cap;
     float scale = 1.0f / sqrtf((float)hd);
 
-    /* A work item is one (column, kv head) pair, answering all the query heads
-     * that share that kv head from a single pass over the cache. When there
-     * are fewer such pairs than threads - decode, where T is 1 - the query
-     * heads get split so no core sits idle, at the cost of reading the cache
-     * once per split rather than once. */
-    uint32_t splits = 1;
-    while (a->T * nkv * splits < (uint32_t)nth && splits < grp) splits *= 2;
-    /* and again while the items do not divide evenly over the pool: a chunk
-     * of five columns over two kv heads is ten items over four threads, which
-     * is three rounds of work for two and a half rounds of arithmetic.
-     * Splitting the query heads once more makes it twenty items and five
-     * rounds of half-size ones. Costs a second pass over the same kv head's
-     * cache, which c5 above measured to be free here because this loop is
-     * issue bound and not bandwidth bound. Worth 5.42 -> 4.26 ms at T=3 and
-     * 8.50 -> 7.39 at T=5 (MiniCPM5-1B, position 256); T=2, 4, 6 and 8 divide
-     * evenly already and do not move. */
-    while ((a->T * nkv * splits) % (uint32_t)nth && splits < grp) splits *= 2;
-    uint32_t per_split = (grp + splits - 1) / splits;
-    uint32_t total = a->T * nkv * splits;
+    uint32_t splits = a->splits, per_split = (grp + splits - 1) / splits;
+    (void)nth;
 
     float *scores = c->scores + (size_t)idx * c->scores_stride;
     uint32_t srow = c->max_ctx + 64;
 
-    for (uint32_t it = (uint32_t)idx; it < total; it += (uint32_t)nth) {
+    uint32_t it0, it_end;
+    while (pn_deal_take(&a->d, idx, &it0, &it_end))
+    for (uint32_t it = it0; it < it_end; it++) {
         uint32_t t = it / (nkv * splits), rem = it % (nkv * splits);
         uint32_t kvh = rem / splits, sp = rem % splits;
         uint32_t g0 = sp * per_split, g1 = g0 + per_split;
@@ -1067,20 +1081,22 @@ static void attn_decode_worker(void *ud, int idx, int nth) {
     uint32_t jlo = (g->window && pos + 1 > g->window) ? pos + 1 - g->window : 0;
     uint32_t n = pos + 1 - jlo, slot0 = jlo % cap;
 
-    /* 1. positions [j0, j1), cut on 16 so no two threads write one line */
-    uint32_t j0 = (uint32_t)(((uint64_t)n * idx / nth) & ~15u);
-    uint32_t j1 = idx + 1 == nth ? n : (uint32_t)(((uint64_t)n * (idx + 1) / nth) & ~15u);
-    float *mx = c->amax + (size_t)idx * nh;
+    /* 1. positions, dealt in pieces of 16 so no two threads write one line;
+     *    this thread's running max covers whatever pieces it took */
+    float *mx = c->amax + (size_t)idx * c->amax_stride;
     for (uint32_t h = 0; h < nh; h++) mx[h] = -INFINITY;
-    for (uint32_t kvh = 0; kvh < nkv && j0 < j1; kvh++) {
-        const float *q = a->q + (size_t)kvh * grp * hd;
-        const uint16_t *kb = kv->k + (size_t)kvh * cap * hd;
-        float *row = sc + (size_t)kvh * grp * srow;
-        for (uint32_t j = j0; j < j1; ) {          /* a ring that wraps is two runs */
-            uint32_t s = (slot0 + j) % cap, run = cap - s < j1 - j ? cap - s : j1 - j;
-            pn_k_attn_scores_n(row + j, srow, q, hd, grp, kb + (size_t)s * hd, hd,
-                               run, hd, scale, mx + kvh * grp);
-            j += run;
+    uint32_t j0, j1;
+    while (pn_deal_take(&a->d, idx, &j0, &j1)) {
+        for (uint32_t kvh = 0; kvh < nkv; kvh++) {
+            const float *q = a->q + (size_t)kvh * grp * hd;
+            const uint16_t *kb = kv->k + (size_t)kvh * cap * hd;
+            float *row = sc + (size_t)kvh * grp * srow;
+            for (uint32_t j = j0; j < j1; ) {      /* a ring that wraps is two runs */
+                uint32_t s = (slot0 + j) % cap, run = cap - s < j1 - j ? cap - s : j1 - j;
+                pn_k_attn_scores_n(row + j, srow, q, hd, grp, kb + (size_t)s * hd, hd,
+                                   run, hd, scale, mx + kvh * grp);
+                j += run;
+            }
         }
     }
     pn_pool_sync(nth);
@@ -1089,16 +1105,16 @@ static void attn_decode_worker(void *ud, int idx, int nth) {
     for (uint32_t h = (uint32_t)idx; h < nh; h += (uint32_t)nth) {
         float m = -INFINITY;
         for (int t = 0; t < nth; t++)
-            if (c->amax[(size_t)t * nh + h] > m) m = c->amax[(size_t)t * nh + h];
+            if (c->amax[(size_t)t * c->amax_stride + h] > m) m = c->amax[(size_t)t * c->amax_stride + h];
         pn_k_softmax_row(sc + (size_t)h * srow, n, m);
     }
     pn_pool_sync(nth);
 
-    /* 3. slices [u0, u1) of the nkv * hd/DB head_dim slices, the last slice
-     * of a head taking any remainder */
-    uint32_t per = hd / PN_ATTN_DB ? hd / PN_ATTN_DB : 1, U = nkv * per;
-    uint32_t u0 = U * (uint32_t)idx / (uint32_t)nth, u1 = U * (uint32_t)(idx + 1) / (uint32_t)nth;
-    while (u0 < u1) {
+    /* 3. slices [u0, u1) of the nkv * hd/DB head_dim slices, dealt; the last
+     * slice of a head takes any remainder */
+    uint32_t per = hd / PN_ATTN_DB ? hd / PN_ATTN_DB : 1;
+    uint32_t u0, u1;
+    while (pn_deal_take(&a->d2, idx, &u0, &u1)) while (u0 < u1) {
         uint32_t kvh = u0 / per, ue = (kvh + 1) * per < u1 ? (kvh + 1) * per : u1;
         uint32_t d0 = (u0 % per) * PN_ATTN_DB;
         uint32_t d1 = ue == (kvh + 1) * per ? hd : (ue % per) * PN_ATTN_DB;
@@ -1173,11 +1189,14 @@ static void attn_block_worker(void *ud, int idx, int nth) {
     pn_kv *kv = &c->kv[a->l];
     float scale = 1.0f / sqrtf((float)hd);
     uint32_t enc = c->bidir_n, CB = enc ? PN_ATTN_CB_ENC : PN_ATTN_CB;
-    uint32_t nblk = (a->T + CB - 1) / CB, total = nblk * nh;
+    uint32_t nblk = (a->T + CB - 1) / CB;
     float *scores = c->scores + (size_t)idx * c->scores_stride;
     uint32_t srow = c->max_ctx + 64;
+    (void)nth;
 
-    for (uint32_t it = (uint32_t)idx; it < total; it += (uint32_t)nth) {
+    uint32_t it0, it_end;
+    while (pn_deal_take(&a->d, idx, &it0, &it_end))
+    for (uint32_t it = it0; it < it_end; it++) {
         uint32_t h  = enc ? it / nblk : it % nh;
         uint32_t t0 = (enc ? it % nblk : it / nh) * CB;
         uint32_t R = a->T - t0 < CB ? a->T - t0 : CB;
@@ -1216,7 +1235,8 @@ void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
         pn_die("layer %u: %u query heads per kv head, this build holds %u",
                l, g->n_heads / g->n_kv_heads, PN_MAX_GROUP);
     pn_act_drop(c);
-    attn_job a = { c, l, T, p0, q, k, v, q_stride, kv_stride, out };
+    attn_job a = { .c = c, .l = l, .T = T, .p0 = p0, .q = q, .k = k, .v = v,
+                   .q_stride = q_stride, .kv_stride = kv_stride, .out = out };
     if (k) pn_parallel_for(T, T * kv_stride, attn_store, &a);
     if (t0 >= T) return;
     /* the workers attend a->T columns from a->p0, reading q and writing out
@@ -1232,11 +1252,40 @@ void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
     uint32_t nth = (uint32_t)pn_pool_size(), nkv = g->n_kv_heads, grp = g->n_heads / nkv;
     int even = nkv % nth == 0 || (nth % nkv == 0 && grp % (nth / nkv) == 0);
     if (a.T == 1 && !even && g->n_heads <= nth * PN_MAX_GROUP && !c->bidir_n) {
-        pn_pool_run(attn_decode_worker, &a);
+        /* positions in pieces of 16, then head_dim slices of PN_ATTN_DB */
+        uint32_t n = a.p0 + 1 - ((g->window && a.p0 + 1 > g->window) ? a.p0 + 1 - g->window : 0);
+        uint32_t per = g->head_dim / PN_ATTN_DB ? g->head_dim / PN_ATTN_DB : 1;
+        pn_deal_init(&a.d, n, 16, (int)nth);
+        pn_deal_init(&a.d2, nkv * per, 1, (int)nth);
+        pn_pool_run_named(attn_decode_worker, &a, (int)nth, "attention by position");
         return;
     }
     int block = a.T > 1 && !g->window && g->n_heads / g->n_kv_heads < 4;
-    pn_pool_run(block ? attn_block_worker : attn_worker, &a);
+    if (block) {
+        uint32_t CB = c->bidir_n ? PN_ATTN_CB_ENC : PN_ATTN_CB;
+        pn_deal_init(&a.d, ((a.T + CB - 1) / CB) * g->n_heads, 1, (int)nth);
+        pn_pool_run_named(attn_block_worker, &a, (int)nth, "attention, blocks");
+        return;
+    }
+    /* attn_worker's item is one (column, kv head) pair, answering all the
+     * query heads that share that kv head from a single pass over the cache.
+     * When there are fewer such pairs than threads - decode, where T is 1 -
+     * the query heads get split so no core sits idle, at the cost of reading
+     * the cache once per split rather than once. And again while the items
+     * do not divide evenly over the pool: a chunk of five columns over two kv
+     * heads is ten items over four threads, which is three rounds of work for
+     * two and a half rounds of arithmetic. Splitting the query heads once
+     * more makes it twenty items and five rounds of half-size ones. Costs a
+     * second pass over the same kv head's cache, which c5 above measured to
+     * be free here because this loop is issue bound and not bandwidth bound.
+     * Worth 5.42 -> 4.26 ms at T=3 and 8.50 -> 7.39 at T=5 (MiniCPM5-1B,
+     * position 256); T=2, 4, 6 and 8 divide evenly already and do not
+     * move. */
+    a.splits = 1;
+    while (a.T * nkv * a.splits < nth && a.splits < grp) a.splits *= 2;
+    while ((a.T * nkv * a.splits) % nth && a.splits < grp) a.splits *= 2;
+    pn_deal_init(&a.d, a.T * nkv * a.splits, 1, (int)nth);
+    pn_pool_run_named(attn_worker, &a, (int)nth, "attention, heads");
 }
 
 void pn_attn(pn_ctx *c, uint32_t l, const float *q, const float *k,
@@ -1263,18 +1312,18 @@ static void ew_geglu(void *ud, uint32_t i0, uint32_t i1) {
 
 void pn_add(pn_ctx *c, float *a, const float *b, size_t n) {
     pn_act_drop(c); pair_job j = { a, b };
-    pn_parallel_for((uint32_t)n, (uint32_t)n, ew_add, &j);
+    pn_parallel_ew((uint32_t)n, (uint32_t)n, ew_add, &j);
 }
 /* The work each is worth handing to the pool, in float adds (core/pool.c):
  * on one Pi 5 core a SwiGLU element is 3.1 ns (the backend's vector expf)
  * and a GELU element 10.8 ns (erff), against 0.55 for an add. */
 void pn_swiglu(pn_ctx *c, float *a, const float *b, size_t n) {
     pn_act_drop(c); pair_job j = { a, b };
-    pn_parallel_for((uint32_t)n, (uint32_t)n * 6, ew_swiglu, &j);
+    pn_parallel_ew((uint32_t)n, (uint32_t)n * 6, ew_swiglu, &j);
 }
 void pn_geglu(pn_ctx *c, float *a, const float *b, size_t n) {
     pn_act_drop(c); pair_job j = { a, b };
-    pn_parallel_for((uint32_t)n, (uint32_t)n * 20, ew_geglu, &j);
+    pn_parallel_ew((uint32_t)n, (uint32_t)n * 20, ew_geglu, &j);
 }
 
 /* GELU's tanh approximation, which is what Gemma trained with
@@ -1287,7 +1336,7 @@ static void ew_geglu_tanh(void *ud, uint32_t i0, uint32_t i1) {
 }
 void pn_geglu_tanh(pn_ctx *c, float *a, const float *b, size_t n) {
     pn_act_drop(c); pair_job j = { a, b };
-    pn_parallel_for((uint32_t)n, (uint32_t)n * 6, ew_geglu_tanh, &j);
+    pn_parallel_ew((uint32_t)n, (uint32_t)n * 6, ew_geglu_tanh, &j);
 }
 
 typedef struct { float *a; float s; } scale_job;
@@ -1297,7 +1346,7 @@ static void ew_scale(void *ud, uint32_t i0, uint32_t i1) {
 }
 void pn_scale(pn_ctx *c, float *a, float s, size_t n) {
     pn_act_drop(c); scale_job j = { a, s };
-    pn_parallel_for((uint32_t)n, (uint32_t)n, ew_scale, &j);
+    pn_parallel_ew((uint32_t)n, (uint32_t)n, ew_scale, &j);
 }
 
 /* A per-head sigmoid gate on the attention output. One elementwise op, not a
@@ -1532,14 +1581,13 @@ static void delta_heads(void *ud, uint32_t h0, uint32_t h1) {
  * pn_k_gemv_threads answers for a decode gemv, so it answers it here too. A
  * prompt chunk reuses each state element across all T positions out of cache
  * and scales the other way: 1506 / 768 / 592 / 414 ms, linear, take them all. */
-typedef struct { delta_job *j; uint32_t n; } delta_split_job;
+typedef struct { delta_job *j; pn_deal d; } delta_split_job;
 
 static void delta_split(void *ud, int idx, int nth) {
     delta_split_job *d = ud;
-    uint32_t per = (d->n + (uint32_t)nth - 1) / (uint32_t)nth;
-    uint32_t h0 = per * (uint32_t)idx, h1 = h0 + per;
-    if (h1 > d->n) h1 = d->n;
-    if (h0 < h1) delta_heads(d->j, h0, h1);
+    (void)nth;
+    uint32_t h0, h1;
+    while (pn_deal_take(&d->d, idx, &h0, &h1)) delta_heads(d->j, h0, h1);
 }
 
 void pn_gated_delta(pn_ctx *c, uint32_t l, const float *q, const float *k,
@@ -1556,12 +1604,13 @@ void pn_gated_delta(pn_ctx *c, uint32_t l, const float *q, const float *k,
                     q, k, v, a, b, (const float *)A->data, (const float *)dt->data,
                     out };
     int pool = pn_pool_size();
-    int nact = T == 1 ? pn_k_gemv_threads(pool, c->m->main_type) : pool;
+    int nact = T == 1 ? pn_readers(c->m->main_type) : pool;
     if (nact < 1 || g->lin_v_heads < 2) {
         delta_heads(&j, 0, g->lin_v_heads);
     } else {
-        delta_split_job d = { &j, g->lin_v_heads };
-        pn_pool_run_n(delta_split, &d, nact);
+        delta_split_job d = { .j = &j };
+        pn_deal_init(&d.d, g->lin_v_heads, 1, nact);
+        pn_pool_run_named(delta_split, &d, nact, "delta heads");
     }
 }
 

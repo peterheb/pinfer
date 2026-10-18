@@ -303,12 +303,12 @@ uint16_t pn_k_f32_to_f16(float f);
  * a core whose dot cannot keep up with the bytes on every type. */
 int pn_k_gemv_threads(int n_pool, uint32_t main_type);
 
-/* How many bytes of weights a decode reader takes from its run of rows at a
- * time, or 0 for the whole run at once (a static split). Claimed, a reader
- * that finishes its run takes what is left of another's, which pays where
- * the readers are not fed equally and costs one call into pn_k_gemm_i8 per
- * claim; which of the two a board is, its backend has measured. */
-size_t pn_k_claim_bytes(void);
+/* How many rows this backend's prefill panel groups, so that core/forward.c
+ * cuts a matmul's rows only on multiples of it: a row then lands in the same
+ * panel, or the same leftover, whichever thread computes it and however the
+ * rows are dealt (pn_deal), and the result stays bit-exact. 1 where the
+ * order does not depend on the rows around it. */
+uint32_t pn_k_panel_rows(void);
 
 /* How many prompt columns one chunk carries for a file whose widest matmul
  * input is `widest`: 1..PN_CHUNK. A longer chunk spreads each panel's repack

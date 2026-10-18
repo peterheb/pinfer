@@ -1180,7 +1180,7 @@ static void bench_json(const char *path, const pn_model *m, const pn_ctx *c, con
     printf(",\"flags\":");
     json_put_str(pn_build_flags);
     printf("},\"threads\":%d,\"readers\":%d,\"chunk\":%u,",
-           pn_pool_size(), m->bidir ? 0 : pn_k_gemv_threads(pn_pool_size(), m->main_type),
+           pn_pool_size(), m->bidir ? 0 : pn_readers(m->main_type),
            c->chunk);
     printf("\"%s\":{\"tokens\":%d,\"ms\":%.1f,\"tok_s\":%.2f}",
            m->bidir ? "encode" : "prefill", r->n_pp, r->pp_ms, per_s(r->n_pp, r->pp_ms));
@@ -1335,9 +1335,6 @@ static int cmd_bench(int argc, char **argv) {
         fprintf(tx, "weights    : %.1f MB read per %s\n", bytes / 1e6, m.bidir ? "chunk swept" : "token");
         r.weights_mb = bytes / 1e6;
     }
-    if (!m.bidir) fprintf(tx, "readers    : %d of %d threads for decode (%s file)\n",
-           pn_k_gemv_threads(pn_pool_size(), m.main_type), pn_pool_size(),
-           pn_type_name(m.main_type));
     fprintf(tx, "kv / token : %.1f KB over %u layers\n",
            pn_kv_bytes_per_token(&m) / 1024.0, m.n_layers);
     fprintf(tx, "chunk      : %u prompt columns at a time\n", c->chunk);
@@ -1379,6 +1376,8 @@ static int cmd_bench(int argc, char **argv) {
 
     fprintf(tx, "prefill    : %d tok in %7.1f ms  = %8.1f tok/s\n", n_pp, pp, n_pp * 1000.0 / pp);
     fprintf(tx, "decode     : %d tok in %7.1f ms  = %8.1f tok/s\n", n_tg, tg, n_tg * 1000.0 / tg);
+    fprintf(tx, "readers    : %d of %d threads for decode (%s file)\n",
+            pn_readers(m.main_type), pn_pool_size(), pn_type_name(m.main_type));
     r.n_pp = n_pp; r.pp_ms = pp; r.n_tg = n_tg; r.tg_ms = tg;
 
     /* The two lines above are the stream every bench number in README and

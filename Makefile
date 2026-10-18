@@ -335,7 +335,8 @@ check-md-sanitize:
 	      $(INC) -o tests/mdcheck-san tests/mdcheck.c core/mdterm.c
 	./tests/mdcheck-san
 
-tests/membw: tests/membw.c
+$(B)tests/membw$(EXE): tests/membw.c
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/membw.c $(LDFLAGS)
 
 # Two probes that read a real model file with no arithmetic: streambw sweeps
@@ -368,6 +369,11 @@ tests/gemvbench: tests/gemvbench.c $(KCHECK_OBJ)
 # in one process: the instrument the attention kernels are climbed on.
 tests/attnbench: tests/attnbench.c $(KCHECK_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/attnbench.c $(KCHECK_OBJ) $(LDFLAGS)
+
+# What one pool barrier costs on this board, at this thread count.
+$(B)tests/poolbench$(EXE): tests/poolbench.c $(KCHECK_OBJ)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/poolbench.c $(KCHECK_OBJ) $(LDFLAGS)
 
 # One image tower layer's attention (core/forward.c's encoder block) on random
 # K and V: the instrument the encoder's attention kernels are climbed on, on

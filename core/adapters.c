@@ -144,7 +144,7 @@ void pn_steer_apply(pn_ctx *c, uint32_t l, uint32_t T) {
         float k = c->steer_scale * s->ent[i].scale;
         if (k == 0.0f) continue;
         steer_job j = { c->x, s->v + (size_t)i * hidden, k, hidden };
-        pn_parallel_for(n, n, steer_axpy, &j);
+        pn_parallel_ew(n, n, steer_axpy, &j);
     }
 }
 
@@ -315,5 +315,5 @@ void pn_lora_apply(pn_ctx *c, float *out, const float *x, const pn_tensor *w, ui
 
     acc_job j = { out, a->u, a->scale };
     pn_act_drop(c);
-    pn_parallel_for(n, n, lora_acc, &j);
+    pn_parallel_ew(n, n, lora_acc, &j);
 }
