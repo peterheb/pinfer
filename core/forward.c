@@ -599,10 +599,33 @@ void pn_rmsnorm(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
 
 /* ------------------------------------------------------------- matmul -- */
 
-int pn_readers(uint32_t main_type) {
-    return pn_k_gemv_threads(pn_pool_size(), main_type);
-}
+/* How many threads read a decode matmul. The backend says how many of its
+ * cores it took to saturate the memory it was measured on (pn_k_gemv_threads:
+ * two of four on a Pi 5, where one A76 streams 13.1 of 13.4 GB/s and two
+ * cores' dots just consume it), but that is a fact about one core against
+ * one memory system: an M4 Pro core streams 84 GB/s of the 245 that eight
+ * reach, and the same backend's half left most of a token's bytes unread -
+ * qwen3.5-2b decoded at 62-67 tok/s on four readers of eight and 109-114 on
+ * eight, lfm2.5-230m at 533 / 842 / 957 on two / four / eight (core/SCHED.md).
+ * A streaming probe did not settle it either way there (four threads read
+ * 183-249 GB/s and eight 203-268 across four runs: the buffer sat in the
+ * system cache), so the matmul answers for itself: the first
+ * PN_READERS_PROBE decode matmuls of the process run twice, once on the
+ * backend's count and once on the whole pool, first one way and then the
+ * other so that a second pass out of cache favours neither, and the pool
+ * is kept if it was PN_READERS_GAIN faster over all of them. The rows are
+ * dealt (pn_deal), so both runs write the same bits, and the cost is sixteen
+ * matmuls once. PN_GEMV_THREADS still names a count outright. */
+#define PN_READERS_PROBE 16
+#define PN_READERS_GAIN  0.95
 
+static int    g_readers;            /* decided, or 0 while the probe runs */
+static int    g_probe_n;
+static double g_probe_ms[2];        /* [0] the backend's count, [1] the pool */
+
+int pn_readers(uint32_t main_type) {
+    return g_readers ? g_readers : pn_k_gemv_threads(pn_pool_size(), main_type);
+}
 
 
 /* PN_NO_I8=1 falls back to dequantise-and-multiply in fp32, which is what the
@@ -772,7 +795,28 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
      * prompt's short chunks", s2). If a change here breaks that,
      * tests/detcheck.py's cold/warm request is what says so. */
     const int dec = T == 1 && use_i8;
-    int nact = dec ? pn_readers(c->m->main_type) : pn_pool_size();
+    int pool = pn_pool_size(), nact = pool;
+    if (dec) {
+        static int named = -1;
+        if (named < 0) named = getenv("PN_GEMV_THREADS") != NULL;
+        int pol = pn_k_gemv_threads(pool, c->m->main_type);
+        if (!g_readers && !named && pol < pool) {
+            /* the probe: this matmul both ways, the order alternating */
+            int cfg[2] = { pol, pool }, first = g_probe_n & 1;
+            for (int k = 0; k < 2; k++) {
+                int which = first ^ k;
+                pn_deal_init(&j.d, w->rows, pn_k_panel_rows(), cfg[which]);
+                double t0 = pn_time_ms();
+                pn_pool_run_n(mm_worker, &j, cfg[which]);
+                g_probe_ms[which] += pn_time_ms() - t0;
+            }
+            if (++g_probe_n == PN_READERS_PROBE)
+                g_readers = g_probe_ms[1] < g_probe_ms[0] * PN_READERS_GAIN ? pool : pol;
+            pn_lora_apply(c, out, x, w, T);
+            return;
+        }
+        nact = g_readers ? g_readers : pol;
+    }
     pn_deal_init(&j.d, w->rows, pn_k_panel_rows(), nact);
     pn_pool_run_n(mm_worker, &j, nact);
 
