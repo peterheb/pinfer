@@ -341,3 +341,37 @@ position; head sketch; ...) instead of printing function pointers, and the
 cores line prints each pass's timings with that pass's slow count, so the
 verdict can be read off the line (a 9950X line had read "7 slow, passes
 disagree" over min-of-both timings none of which was 1.3x the fastest).
+
+## 2026-10-18: a throttled homogeneous chip reads as unequal (evo1)
+
+Ryzen AI Max+ 395 (Strix Halo, 16 Zen 5 cores, two CCXs of eight; Ubuntu,
+amd-pstate EPP balance_performance), tree 2b3ea2a, avx2. The first run after
+`make -j32` on a box that had just finished ten minutes of all-core
+benchmarking read
+
+    pool: 8 fast of 16, pinned fastest first, pieces 1/2..1/3
+
+and the same file two minutes later, twice:
+
+    pool: pass 1 cpu0 0.453 ... cpu7 0.453 cpu8 0.458 ... cpu15 0.458 ms; 0 slow
+    pool: pass 2 ... 0 slow
+    pool: passes agree
+    pool: 16 fast of 16, not pinned, pieces 1/2..1/2
+
+The cores are equal (0.447-0.481 ms across both passes, both runs, the two
+CCXs 1% apart). What the first run timed was a chip whose clocks had been
+pulled down unevenly by its power limit: right after the earlier bench
+`/proc/cpuinfo` showed cores from 1.6 to 4.9 GHz, and one CCX stays throttled
+for longer than the two passes take, so both passes agreed on it. The
+two-pass rule catches a core another process borrows for a moment; it does
+not catch a limit that holds for seconds. Cost of the false verdict: eight
+"fast" workers pinned and eight taking thirds, and the dealing absorbs most
+of that; not measured against the equal run here, since the box was no
+longer in that state. Lead, not taken: re-rank from the per-thread job times
+the pool already keeps, which is a running measurement and free, so a
+verdict made on a hot chip is revised once the chip is not. Same box: prefill
+fell 30-50% between a first and a second round of five files ten minutes
+apart (llama-3.2-1b 1786 -> 885, qwen3.5-9b 193 -> 140 tok/s) while decode
+held within 2%; EPP performance against balance_performance changed nothing
+in either, and the CPU-side membw ceiling is ~120 GB/s of the 256 the part
+is rated for (8 readers; the GPU has the rest).
