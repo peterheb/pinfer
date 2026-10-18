@@ -44,8 +44,13 @@ ARCH ?= llama spark lfm2 qwen35 gemma4
 
 # Backend detection: aarch64 with the dot-product extension gets neon-dp,
 # aarch64 without gets neon, x86-64 whose native target has AVX2 and FMA gets
-# avx2, everything else gets ref. The question is always asked of the compiler
-# rather than of /proc, because what matters is what it will emit.
+# avx2, everything else gets ref. The question is asked of the compiler first,
+# because what matters is what it will emit; but a compiler older than the
+# core says nothing (gcc 13 on a DGX Spark: `cc1: error: unknown value
+# 'cortex-x925' for '-mcpu'`, and plain `make` built backend/neon on a chip
+# with SDOT), so when it says nothing Linux's /proc/cpuinfo `asimddp` flag
+# answers instead. The neon-dp build itself does not need -mcpu=native: it
+# asks for -mcpu=cortex-a76 or -march=armv8.2-a+dotprod below.
 UNAME_M := $(shell uname -m)
 ifeq ($(OS),win)
   # Cross-built, so nothing native to ask. Every Windows 11 arm64 machine has
@@ -59,6 +64,9 @@ ifeq ($(OS),win)
   endif
 else ifneq ($(filter aarch64 arm64,$(UNAME_M)),)
   DOTPROD := $(shell $(CC) -mcpu=native -dM -E - </dev/null 2>/dev/null | grep -c __ARM_FEATURE_DOTPROD)
+  ifneq ($(DOTPROD),1)
+    DOTPROD := $(shell grep -m1 -cw asimddp /proc/cpuinfo 2>/dev/null)
+  endif
   ifeq ($(DOTPROD),1)
     BACKEND ?= neon-dp
   else ifeq ($(shell uname -s),Darwin)
