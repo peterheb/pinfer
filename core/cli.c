@@ -164,7 +164,17 @@ static char *read_file(const char *path, size_t *len) {
  * use came from. Precedence, weakest first: the built-in defaults below, the
  * file's gen.* (its gen.think.* when thinking is on and it has them),
  * PINFER_OPTS, argv. -v prints the answer, because a model that samples at a
- * temperature nobody chose looks like a bad model. */
+ * temperature nobody chose looks like a bad model.
+ *
+ * The built-in penalties are none (repeat 1.0, presence 0): what transformers
+ * and vLLM apply when nobody asks, so what every card's numbers were measured
+ * under. Every file the converter writes carries its own gen.repeat and
+ * gen.presence (tools/pinfer_tools/gendefaults.py), so these two only reach a
+ * file from before 2026-10-18 that has none. The 1.05 they replaced was not
+ * harmless on a reasoning model at temperature 1.0: MiniCPM5-2B --think, seed
+ * 1, "how do I make vanilla ice cream?" never closed its think block in 2500
+ * tokens at 1.05 and closed it at 961 at 1.0 (README, "Sampling defaults come
+ * from the file"). */
 enum { GS_TEMP = 0, GS_TOP_P, GS_TOP_K, GS_MIN_P, GS_PRESENCE, GS_REPEAT, GS_N };
 static const char *const gs_key[GS_N] =
     { "temperature", "top_p", "top_k", "min_p", "presence", "repeat" };
@@ -224,7 +234,7 @@ static opts default_opts(void) {
     opts o = {
         .ctx = 8192, .n_predict = -1, .stats = 1, .warm = 1, .top = 10,
         .steer_scale = 1.0f, .draft = PN_DRAFT_DEFAULT,
-        .samp = { .temperature = 0.7f, .top_p = 0.95f, .repeat_penalty = 1.05f,
+        .samp = { .temperature = 0.7f, .top_p = 0.95f, .repeat_penalty = 1.0f,
                   .repeat_last_n = 256 },
     };
     return o;
@@ -258,7 +268,7 @@ static void usage(void) {
 "  --top-p F   nucleus sampling (default 0.95)\n"
 "  --top-k N   top-k cutoff (default off)\n"
 "  --min-p F   drop anything under F times the best token (default off)\n"
-"  --repeat F  repetition penalty over the last 256 tokens (default 1.05)\n"
+"  --repeat F  repetition penalty over the last 256 tokens (default 1.0, off)\n"
 "  --presence F  penalty on every token generated so far (default 0)\n"
 "  --seed N    RNG seed\n"
 "  --system TEXT  a system turn ahead of the conversation\n"

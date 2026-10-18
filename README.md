@@ -721,7 +721,63 @@ reads them: file, then `PINFER_OPTS`, then the command line, and `-v` says
 which applied to each value. The server uses the file's values for any field
 a request leaves out. `pinfer-tools retag` rewrites the tables of an existing
 file at disk speed with the payload and its digest untouched, which is how
-the 22 files here got theirs without a reconversion.
+the files here got theirs without a reconversion.
+
+The two penalties are written to every chat file, 1.0 and 0 where the card
+names none, because an absent value used to fall through to the engine's own
+`repeat 1.05` over the last 256 tokens, and on a model that reasons at
+temperature 1.0 that was not a nudge: MiniCPM5-2B, `--think`, "how do I make
+vanilla ice cream?", seed 1 (2026-10-18, Ryzen 8840HS, Windows build of
+3517fc7) never closed its think block in 2500 tokens at 1.05 and drifted into
+word salad after about 800 ("stirring into a soft sprite"), where the same
+seed at 1.0 closed it at 961 tokens and stopped by itself at 1870 with a good
+recipe. The card asks for no penalty; the engine was adding one. Since
+2026-10-18 the engine's own fallback is 1.0 as well (what transformers and
+vLLM apply when nobody asks, so what every card's numbers were measured
+under), and it reaches only a file from before that date that carries no
+`gen.repeat`. A penalty applies where a card asks for one: LFM2.5's 1.05 and
+the 2.6B's 1.1. The thirty chat files as they ship, read back with
+`pinfer info`; `·` is a value the card does not name and the engine leaves
+off, and the last column says where the numbers came from:
+
+| file | temp | top_p | top_k | min_p | presence | repeat | thinking | from |
+|---|---|---|---|---|---|---|---|---|
+| gemma-4-e2b | 1 | 0.95 | 64 | · | 0 | 1 | same | card, 'Sampling Parameters' |
+| gemma-4-e4b | 1 | 0.95 | 64 | · | 0 | 1 | same | card, 'Sampling Parameters' |
+| granite-4.0-1b | · | · | · | · | 0 | 1 | same | card names nothing: engine's temp/top_p |
+| granite-4.0-350m | · | · | · | · | 0 | 1 | same | card names nothing: engine's temp/top_p |
+| granite-4.2-3b | 1 | 0.95 | · | · | 0 | 1 | same | card, 'Generation Parameters' |
+| granite-4.2-8b | 1 | 0.95 | · | · | 0 | 1 | same | card, 'Generation Parameters' |
+| k2-horizon-0.9b | 0.6 | 0.95 | · | · | 0 | 1 | same | card, 'Recommended settings' |
+| k2-horizon-3.7b | 1 | 0.95 | · | · | 0 | 1 | same | card, 'Recommended settings' |
+| lfm2.5-1.2b | 0.1 | · | 50 | · | 0 | 1.05 | same | card, 'Generation parameters' |
+| lfm2.5-2.6b | 0.1 | · | 50 | · | 0 | 1.1 | same | card, 'Generation parameters' |
+| lfm2.5-230m | 0.1 | · | 50 | · | 0 | 1.05 | same | card, 'Generation parameters' |
+| lfm2.5-350m | 0.1 | · | 50 | · | 0 | 1.05 | same | card, 'Generation parameters' |
+| lfm2.5-vl-1.6b | 0.1 | · | · | 0.15 | 0 | 1.05 | same | card, 'Generation parameters', text |
+| lfm2.5-vl-3b | 0.2 | · | 50 | · | 0 | 1 | same | card, 'Generation parameters', text |
+| lfm2.5-vl-450m | 0.1 | · | · | 0.15 | 0 | 1.05 | same | card, 'Generation parameters', text |
+| llama-3.2-1b | 0.6 | 0.9 | · | · | 0 | 1 | same | generation_config.json |
+| llama-3.2-3b | 0.6 | 0.9 | · | · | 0 | 1 | same | generation_config.json |
+| minicpm5-1b | 0.7 | 0.95 | · | · | 0 | 1 | temp 0.9, top_p 0.95 | card's sampling table |
+| minicpm5-2b | 1 | 0.95 | · | 0 | 0 | 1 | same | card's recommended set |
+| qwen3.5-0.8b | 1 | 1 | 20 | 0 | 2 | 1 | temp 1, top_p 0.95, top_k 20, min_p 0, presence 1.5, repeat 1 | card, 'Best Practices', text rows |
+| qwen3.5-2b | 1 | 1 | 20 | 0 | 2 | 1 | temp 1, top_p 0.95, top_k 20, min_p 0, presence 1.5, repeat 1 | card, 'Best Practices', text rows |
+| qwen3.5-4b | 0.7 | 0.8 | 20 | 0 | 1.5 | 1 | temp 1, top_p 0.95, top_k 20, min_p 0, presence 1.5, repeat 1 | card, 'Best Practices', text rows |
+| qwen3.5-9b-mimo26 | 0.6 | 0.95 | 20 | · | 0 | 1 | same | generation_config.json |
+| qwen3.5-9b | 0.7 | 0.8 | 20 | 0 | 1.5 | 1 | temp 1, top_p 0.95, top_k 20, min_p 0, presence 1.5, repeat 1 | card, 'Best Practices', text rows |
+| smollm2-1.7b | · | · | · | · | 0 | 1 | same | card names nothing: engine's temp/top_p |
+| smollm2-135m | · | · | · | · | 0 | 1 | same | card names nothing: engine's temp/top_p |
+| smollm2-360m | · | · | · | · | 0 | 1 | same | card names nothing: engine's temp/top_p |
+| smollm3-3b | 0.6 | 0.95 | · | · | 0 | 1 | same | card |
+| spark-x2.5-1.7b | 1 | 0.95 | 0 | · | 0 | 1 | same | card and generation_config.json |
+| spark-x2.5-4b | 1 | 0.95 | 0 | · | 0 | 1 | same | card and generation_config.json |
+
+Three files were wrong before this pass for a different reason: K2-Horizon-0.9B
+(a third-party GGUF whose template id was not mapped to its card, so it had no
+`gen.*` at all and ran at the engine's 0.7 where its card says 0.6) and the
+two Llama 3.2 files (converted before the converter wrote `gen.*`, so they
+ran at 0.7/0.95 where their `generation_config.json` says 0.6/0.9).
 
 **Reasoning has a budget.** `--think-budget N` (`think_budget` on a request)
 closes the block for the model after N reasoning tokens with the phrasing

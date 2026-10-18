@@ -12,7 +12,8 @@
     "quality.reference_max_logit_diff": "Max absolute logit difference, engine vs the float64 numpy reference on the same .pnf. null = not run for this model.",
     "quality.ppl_vs_f32_pct": "Perplexity cost of this quantization against an f32 build of the same weights. null = never measured for this model.",
     "quality.retrieval_top1_same_as_fp32_pct": "An embedder: the share of tests/stsbcheck.py --retrieval queries whose top document is the fp32 checkpoint's.",
-    "build.vision": "A file with an image encoder: the tower's own weight type, the image-token budget the file carries (v.max_tokens, which --image-tokens overrides), the tower's bytes, and the reason, from tests/visionsample.py's paired nll and changed answers against an f32 tower. null = no tower in the file."
+    "build.vision": "A file with an image encoder: the tower's own weight type, the image-token budget the file carries (v.max_tokens, which --image-tokens overrides), the tower's bytes, and the reason, from tests/visionsample.py's paired nll and changed answers against an f32 tower. null = no tower in the file.",
+    "sampling": "The sampling defaults the file carries as gen.* params (and gen.think.* for a thinking request), read back by `pinfer info` and applied by the engine when the user gives none; `source` is the card passage or generation_config.json each came from. Every chat file carries a repeat and a presence value: 1.0 and 0 where the card names none, so no file inherits an engine-wide penalty by omission (2026-10-18). null = an embedder or reranker, which never samples."
   },
   "models": [
     {
@@ -86,7 +87,8 @@
         "embed_min_cosine_vs_fp32": 0.99963,
         "retrieval_top1_same_as_fp32_pct": 100.0
       },
-      "notes": "An embedding model, not a chat model: EmbeddingGemma 2's text tower (Gemma 4 block, bidirectional, 5 sliding layers of radius 512 to 1 full), mean pooling, a 512->768 projection, unit norm, Matryoshka 768/512/256/128. Audio tower not converted. Prompts on both sides, in the file's metadata and on /v1/models: embed.query_prompt 'task: search result | query: ', embed.document_prompt 'title: none | text: '; the client prepends them. q8_0 body with the 262144-row embedding at q6_k because that is the smallest build indistinguishable from fp32 on tests/stsbcheck.py --retrieval (309 STS-B queries, query/document prompts): top-1 document the same as the fp32 checkpoint for 100% of queries, 0.001% of clear orderings flipped, min cosine 0.99899, against 99.35% / 0.064% for a q4_k table and 99.03% / 0.049% for a q6_k body; STS-B pair cosines flip 0.00% for every build down to q4_k and could not separate them. 33 MB smaller than plain q8_0 at the same speed. pi5.embed_tok_s is examples/rag.py's 20 passages with the document prompt (517 tokens) through `pinfer embed` on pi5c, tree 60b72a2, page cache dropped, median of seven: 751.7 ms; bare (401 tokens) 620.0 ms, against Qwen3-Embedding's 383 tokens in 1558.8 ms on the same board and tree. Pi 4B (pi4b, gcc 12.2): 3698.3 ms, 140 tok/s. Peak RSS 226 MB. embed_min_cosine_vs_fp32 is tests/embedcheck.py against sentence-transformers 6.1 fp32. Since 2026-10-16 the file carries the image tower at q8_0 (+182.3 MB): `pinfer embed --image`, and /v1/embeddings content parts, give image vectors in the text's space, cosine 0.9998 and better to sentence-transformers fp32; the text tensors are byte-identical, so text vectors are the same bits."
+      "notes": "An embedding model, not a chat model: EmbeddingGemma 2's text tower (Gemma 4 block, bidirectional, 5 sliding layers of radius 512 to 1 full), mean pooling, a 512->768 projection, unit norm, Matryoshka 768/512/256/128. Audio tower not converted. Prompts on both sides, in the file's metadata and on /v1/models: embed.query_prompt 'task: search result | query: ', embed.document_prompt 'title: none | text: '; the client prepends them. q8_0 body with the 262144-row embedding at q6_k because that is the smallest build indistinguishable from fp32 on tests/stsbcheck.py --retrieval (309 STS-B queries, query/document prompts): top-1 document the same as the fp32 checkpoint for 100% of queries, 0.001% of clear orderings flipped, min cosine 0.99899, against 99.35% / 0.064% for a q4_k table and 99.03% / 0.049% for a q6_k body; STS-B pair cosines flip 0.00% for every build down to q4_k and could not separate them. 33 MB smaller than plain q8_0 at the same speed. pi5.embed_tok_s is examples/rag.py's 20 passages with the document prompt (517 tokens) through `pinfer embed` on pi5c, tree 60b72a2, page cache dropped, median of seven: 751.7 ms; bare (401 tokens) 620.0 ms, against Qwen3-Embedding's 383 tokens in 1558.8 ms on the same board and tree. Pi 4B (pi4b, gcc 12.2): 3698.3 ms, 140 tok/s. Peak RSS 226 MB. embed_min_cosine_vs_fp32 is tests/embedcheck.py against sentence-transformers 6.1 fp32. Since 2026-10-16 the file carries the image tower at q8_0 (+182.3 MB): `pinfer embed --image`, and /v1/embeddings content parts, give image vectors in the text's space, cosine 0.9998 and better to sentence-transformers fp32; the text tensors are byte-identical, so text vectors are the same bits.",
+      "sampling": null
     },
     {
       "id": "gemma-4-e2b",
@@ -128,8 +130,8 @@
         },
         "imatrix": null,
         "payload_sha256": "b20b159aaaf71d863dc256f281a27a39aabfe3f4edfb673ec821ed90c6b8d9d8",
-        "converter": "pinfer-tools 0.2.0 417cd47",
-        "converted": "2026-10-17",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -158,7 +160,18 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 0.92
       },
-      "notes": "A chat model: Gemma 4 E2B's text decoder (35 layers of 1536, 5 sliding layers of 512 to 1 full, the last 20 reading layer 13's or 14's KV cache, a double-wide MLP on those, a per-layer token table, final logit softcap 30); audio tower not converted. Ships (since 2026-10-17) as --type q6_k throughout, the tied head at q6_k and the 262144 x 35 x 256 token table at q4_k: 3201.9 MB of text, of which the 1321.2 MB table is never streamed (core's cold tensor: a token reads one 5040-byte row, so it stays on the storage) and 1871.0 MB is read a token. The text was chosen again after a picture: over 220 pictures' answers sampled from transformers fp32 (40631 tokens), paired nll against an all-f32 file, t over images, this file reads +1.94% (t 11.93) where the file shipped 2026-10-08 to 10-17 (w_gate at q4_k) read +3.07% (t 14.39). w_gate at q4_k costs 1.10% after a picture (t 10.7) against 0.26% on chats, so it went back to q6_k, for 134 MB a token (decode 7.2 -> 6.8 tok/s on pi5-8gb, 7.2 -> 6.7 on syl-demo). The table stays q4_k: q8_0 would buy 0.63% more after a picture (t 7.9) at no decode cost, for 1.17 GB more download. q8_0 text throughout reads +0.50% after a picture but decodes at 5.3 tok/s for a 5112 MB file. Greedy answers to 419 questions at 280 tokens cannot rank the builds: this file 74.7%, the previous 75.4%, q8_0 text 75.9%, transformers fp32 76.4%, every sign test p >= 0.11. README, 'Gemma 4 E2B's text, chosen again after a picture'. ppl_vs_f32_pct is measured on chat, not prose: eight multi-turn conversations the model wrote itself (transformers fp32, pure sampling), paired nll against an f32 build, mean of the eight slices, t over slices: +0.92% (t 3.31); the previous recipe +1.19% (t 2.24), q8_0 +0.33%, q6_k +0.74%, plain q4_k (wv/w_down at q6_k) +12.83% (t 7.43); null control (q8_0 weights, fp32 vs int8 activations) -0.18%. Per class at q4_k: w_up +3.67%, ple_up +3.00%, wo +2.28%, wq +0.60%, ple_gate +0.54%, ple_proj +0.28%, w_gate +0.26%, wk +0.22%. On raw prose this IT model reads perplexity 27-330 and the builds swing +-12% a slice, so prose cannot rank them. Parity: an f32 file against transformers fp32 is within 0.026 of a logit on a chat prompt and 0.19 over 2100 tokens (argmax 2099/2100, the miss a 0.0024 tie); greedy 120- and 150-token answers byte-identical. pi5: syl-demo, 2026-10-17, page cache dropped, one discarded run, best of three bench --no-warm --draft 0 -c 2048, 0x0, peak RSS 2.02 GB, no major faults after the first run; a 280-token picture 7.38 s to encode and 4.64 s to prefill. The previous file read 58.8 / 7.3 / 7.9 tok/s (pi5c, branch gemma4-chat 60742eb, README protocol, spread under 0.8%, peak RSS 1.93 GB with 3.55 GB available; the 8 GB board off microSD 58.6 / 7.3 / 7.9) and on the Pi 4B (pi4b, gcc 12.2) 12.9 / 2.2 / 2.4 tok/s, peak RSS 1.94 GB; this file was not run on a Pi 4B. Card sampling in the file: temperature 1.0, top_p 0.95, top_k 64, repeat 1.0; --think puts <|think|> in a system turn. Since 2026-10-16 the file carries the image tower at q8_0 (+183.2 MB, the same tower E4B carries); the per-layer token table's row for the image token is the pad's, which is what transformers reads at an image position. On the f32 tower the previous file's text read +2.74% against f32 text after an image (t 15.58) and +2.53% against q8_0 text, which is what led to the text being measured again."
+      "notes": "A chat model: Gemma 4 E2B's text decoder (35 layers of 1536, 5 sliding layers of 512 to 1 full, the last 20 reading layer 13's or 14's KV cache, a double-wide MLP on those, a per-layer token table, final logit softcap 30); audio tower not converted. Ships (since 2026-10-17) as --type q6_k throughout, the tied head at q6_k and the 262144 x 35 x 256 token table at q4_k: 3201.9 MB of text, of which the 1321.2 MB table is never streamed (core's cold tensor: a token reads one 5040-byte row, so it stays on the storage) and 1871.0 MB is read a token. The text was chosen again after a picture: over 220 pictures' answers sampled from transformers fp32 (40631 tokens), paired nll against an all-f32 file, t over images, this file reads +1.94% (t 11.93) where the file shipped 2026-10-08 to 10-17 (w_gate at q4_k) read +3.07% (t 14.39). w_gate at q4_k costs 1.10% after a picture (t 10.7) against 0.26% on chats, so it went back to q6_k, for 134 MB a token (decode 7.2 -> 6.8 tok/s on pi5-8gb, 7.2 -> 6.7 on syl-demo). The table stays q4_k: q8_0 would buy 0.63% more after a picture (t 7.9) at no decode cost, for 1.17 GB more download. q8_0 text throughout reads +0.50% after a picture but decodes at 5.3 tok/s for a 5112 MB file. Greedy answers to 419 questions at 280 tokens cannot rank the builds: this file 74.7%, the previous 75.4%, q8_0 text 75.9%, transformers fp32 76.4%, every sign test p >= 0.11. README, 'Gemma 4 E2B's text, chosen again after a picture'. ppl_vs_f32_pct is measured on chat, not prose: eight multi-turn conversations the model wrote itself (transformers fp32, pure sampling), paired nll against an f32 build, mean of the eight slices, t over slices: +0.92% (t 3.31); the previous recipe +1.19% (t 2.24), q8_0 +0.33%, q6_k +0.74%, plain q4_k (wv/w_down at q6_k) +12.83% (t 7.43); null control (q8_0 weights, fp32 vs int8 activations) -0.18%. Per class at q4_k: w_up +3.67%, ple_up +3.00%, wo +2.28%, wq +0.60%, ple_gate +0.54%, ple_proj +0.28%, w_gate +0.26%, wk +0.22%. On raw prose this IT model reads perplexity 27-330 and the builds swing +-12% a slice, so prose cannot rank them. Parity: an f32 file against transformers fp32 is within 0.026 of a logit on a chat prompt and 0.19 over 2100 tokens (argmax 2099/2100, the miss a 0.0024 tie); greedy 120- and 150-token answers byte-identical. pi5: syl-demo, 2026-10-17, page cache dropped, one discarded run, best of three bench --no-warm --draft 0 -c 2048, 0x0, peak RSS 2.02 GB, no major faults after the first run; a 280-token picture 7.38 s to encode and 4.64 s to prefill. The previous file read 58.8 / 7.3 / 7.9 tok/s (pi5c, branch gemma4-chat 60742eb, README protocol, spread under 0.8%, peak RSS 1.93 GB with 3.55 GB available; the 8 GB board off microSD 58.6 / 7.3 / 7.9) and on the Pi 4B (pi4b, gcc 12.2) 12.9 / 2.2 / 2.4 tok/s, peak RSS 1.94 GB; this file was not run on a Pi 4B. Card sampling in the file: temperature 1.0, top_p 0.95, top_k 64, repeat 1.0; --think puts <|think|> in a system turn. Since 2026-10-16 the file carries the image tower at q8_0 (+183.2 MB, the same tower E4B carries); the per-layer token table's row for the image token is the pad's, which is what transformers reads at an image position. On the f32 tower the previous file's text read +2.74% against f32 text after an image (t 15.58) and +2.53% against q8_0 text, which is what led to the text being measured again.",
+      "sampling": {
+        "defaults": {
+          "temperature": 1,
+          "top_p": 0.95,
+          "top_k": 64,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "Gemma 4 card, 'Sampling Parameters': 'Use the following standardized sampling configuration across all use cases: temperature=1.0, top_p=0.95, top_k=64'; generation_config.json says the same. No penalty named, so repeat 1.0, presence 0."
+      }
     },
     {
       "id": "gemma-4-e4b",
@@ -200,8 +213,8 @@
         },
         "imatrix": null,
         "payload_sha256": "ff9539e706cbbb6b8259368d9670f079a9ae50fd20acca56ec0ad286cac00c4f",
-        "converter": "pinfer-tools 0.2.0 7cbce06",
-        "converted": "2026-10-16",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -231,7 +244,18 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 1.14
       },
-      "notes": "A chat model: Gemma 4 E4B's text decoder (42 layers of 2560, two KV heads, 5 sliding layers of 512 to 1 full, the last 18 reading layer 22's or 23's KV cache, a 10240-wide MLP on every layer, a per-layer token table, final logit softcap 30); audio tower not converted. Ships as --type q4_k with every per-layer class but w_up promoted to q6_k, the tied head at q6_k and the 262144 x 42 x 256 token table at q4_k: 5122.9 MB, of which the 1585.4 MB table is never streamed and 3527.9 MB is read a token. ppl_vs_f32_pct is on eight multi-turn chats the model wrote itself (transformers fp32, pure sampling, E2B's 64 user turns), paired nll against an f32 build, mean of the eight slices, t over slices: +1.14% (t 4.58); q8_0 +0.25%, q6_k body with the q4_k table +0.73%, E2B's recipe (w_gate at q4_k instead) +1.72%, w_gate and w_up at q4_k +2.09%, plain q4_k +11.61% (t 7.12); null control (q8_0 weights, fp32 vs int8 activations) -0.15%. Per class at q4_k against the q6_k body: ple_up +6.95%, w_gate +0.98%, wo +0.96%, wk +0.89%, wq +0.43%, w_up +0.41%, ple_gate +0.10%, ple_proj -0.04% - w_up and w_gate swap places against E2B. A q6_k table measured +0.60% worse (t 9.31) than q4_k on the shipping body although its rows are closer to bf16; unexplained, recorded. Parity: an f32 file against transformers fp32 is within 0.056 of a logit on a chat prompt; over 2100 tokens of prose mean relative rms 4.1e-4, argmax 2099/2100 (the miss a 0.0034 tie); greedy 150-token answers byte-identical. pi5_8gb: README protocol, spread under 0.9%; -c 8192 reads 29.5 / 3.6 / 3.9 tok/s at 3.87 GB peak, and 16384 tokens prefilled in one window peak at 4.00 GB. Not run on a 4 GB board: 3528 MB is streamed a token against 3.6 GB free on the Pi 4B. Card sampling in the file: temperature 1.0, top_p 0.95, top_k 64, repeat 1.0; --think puts <|think|> in a system turn. Since 2026-10-16 the file carries the image tower at q8_0 (+184.0 MB, E2B's tower); the text tensors are byte-identical but for the per-layer token table's row for the image token, now the pad's, and text logits hash the same. After an image the shipped text reads +1.50% against q8_0 text (t 14.06), on the f32 tower, where E2B's previous file read +2.53%. E4B keeps its text, which already holds w_gate at q6_k (README, 'Gemma 4 E2B's text, chosen again after a picture'); whether its w_up at q4_k costs more after a picture than on chats was not measured."
+      "notes": "A chat model: Gemma 4 E4B's text decoder (42 layers of 2560, two KV heads, 5 sliding layers of 512 to 1 full, the last 18 reading layer 22's or 23's KV cache, a 10240-wide MLP on every layer, a per-layer token table, final logit softcap 30); audio tower not converted. Ships as --type q4_k with every per-layer class but w_up promoted to q6_k, the tied head at q6_k and the 262144 x 42 x 256 token table at q4_k: 5122.9 MB, of which the 1585.4 MB table is never streamed and 3527.9 MB is read a token. ppl_vs_f32_pct is on eight multi-turn chats the model wrote itself (transformers fp32, pure sampling, E2B's 64 user turns), paired nll against an f32 build, mean of the eight slices, t over slices: +1.14% (t 4.58); q8_0 +0.25%, q6_k body with the q4_k table +0.73%, E2B's recipe (w_gate at q4_k instead) +1.72%, w_gate and w_up at q4_k +2.09%, plain q4_k +11.61% (t 7.12); null control (q8_0 weights, fp32 vs int8 activations) -0.15%. Per class at q4_k against the q6_k body: ple_up +6.95%, w_gate +0.98%, wo +0.96%, wk +0.89%, wq +0.43%, w_up +0.41%, ple_gate +0.10%, ple_proj -0.04% - w_up and w_gate swap places against E2B. A q6_k table measured +0.60% worse (t 9.31) than q4_k on the shipping body although its rows are closer to bf16; unexplained, recorded. Parity: an f32 file against transformers fp32 is within 0.056 of a logit on a chat prompt; over 2100 tokens of prose mean relative rms 4.1e-4, argmax 2099/2100 (the miss a 0.0034 tie); greedy 150-token answers byte-identical. pi5_8gb: README protocol, spread under 0.9%; -c 8192 reads 29.5 / 3.6 / 3.9 tok/s at 3.87 GB peak, and 16384 tokens prefilled in one window peak at 4.00 GB. Not run on a 4 GB board: 3528 MB is streamed a token against 3.6 GB free on the Pi 4B. Card sampling in the file: temperature 1.0, top_p 0.95, top_k 64, repeat 1.0; --think puts <|think|> in a system turn. Since 2026-10-16 the file carries the image tower at q8_0 (+184.0 MB, E2B's tower); the text tensors are byte-identical but for the per-layer token table's row for the image token, now the pad's, and text logits hash the same. After an image the shipped text reads +1.50% against q8_0 text (t 14.06), on the f32 tower, where E2B's previous file read +2.53%. E4B keeps its text, which already holds w_gate at q6_k (README, 'Gemma 4 E2B's text, chosen again after a picture'); whether its w_up at q4_k costs more after a picture than on chats was not measured.",
+      "sampling": {
+        "defaults": {
+          "temperature": 1,
+          "top_p": 0.95,
+          "top_k": 64,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "Gemma 4 card, 'Sampling Parameters': the same as E2B."
+      }
     },
     {
       "id": "granite-4.0-1b",
@@ -272,8 +296,8 @@
         },
         "imatrix": "granite-4.0-1b.npz",
         "payload_sha256": "84da16aeb8c8746d7f6c7f99a81e37a61c6f56958eac27bbf82a7cf11c8ede04",
-        "converter": "pinfer-tools 0.2.0 2cdbf8d",
-        "converted": "2026-09-17",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -296,7 +320,15 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 2.11
       },
-      "notes": "Ships as --type q4_k with an importance matrix (2026-09-17): 1071.1 MB, +2.11% vs q8_0, t 2.09 - smaller than the q4_1 (1112.7, +17.03%) and the promoted q4_1 (1277.9, +4.49%) it replaces. q6_k is 1341.5 MB at +0.78%. Its first q4_k build was perplexity 1760 from the fold bug; fixed. Rebuilt 2026-09-17 with the imatrix reaching the fused gate/up: q4_k +1.14% vs this file (t 1.20), q6_k 1341.5 MB +0.72% vs q8_0 - noise; this file stands."
+      "notes": "Ships as --type q4_k with an importance matrix (2026-09-17): 1071.1 MB, +2.11% vs q8_0, t 2.09 - smaller than the q4_1 (1112.7, +17.03%) and the promoted q4_1 (1277.9, +4.49%) it replaces. q6_k is 1341.5 MB at +0.78%. Its first q4_k build was perplexity 1760 from the fold bug; fixed. Rebuilt 2026-09-17 with the imatrix reaching the fused gate/up: q4_k +1.14% vs this file (t 1.20), q6_k 1341.5 MB +0.72% vs q8_0 - noise; this file stands.",
+      "sampling": {
+        "defaults": {
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "Granite 4.0 card and generation_config.json name no sampling values at all: temperature and top_p are the engine's defaults (0.7, 0.95), and repeat 1.0 / presence 0 are written so no penalty applies by omission."
+      }
     },
     {
       "id": "granite-4.0-350m",
@@ -336,8 +368,8 @@
         },
         "imatrix": "granite-4.0-350m.npz",
         "payload_sha256": "2ffc0c2e28fcedc0a394e86641c5bf44f309c189a7d69f55d2554d1488e5fbd2",
-        "converter": "pinfer-tools 0.2.0 2cdbf8d",
-        "converted": "2026-09-17",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -360,7 +392,15 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": -0.08
       },
-      "notes": "Ships as --type q6_k from bf16 with an importance matrix (2026-09-17): 291.6 MB, -0.08% vs f32, t -0.17 - indistinguishable - at 77% of q8_0's bytes. Its q4_k+imatrix is 244.3 MB at +3.91%. A fold bug (the tied rescale put the K-quants' fp16 super-scales in subnormals) was found and fixed on this model; the README has the whole story. The scalar fold now lives in the final norm weight; the residual stream is HF's own. Rebuilt 2026-09-17 with the imatrix reaching the fused gate/up: q6_k +0.23% vs this file (t 0.76), q4_k 244.3 MB +2.82% vs f32 - noise; this file stands."
+      "notes": "Ships as --type q6_k from bf16 with an importance matrix (2026-09-17): 291.6 MB, -0.08% vs f32, t -0.17 - indistinguishable - at 77% of q8_0's bytes. Its q4_k+imatrix is 244.3 MB at +3.91%. A fold bug (the tied rescale put the K-quants' fp16 super-scales in subnormals) was found and fixed on this model; the README has the whole story. The scalar fold now lives in the final norm weight; the residual stream is HF's own. Rebuilt 2026-09-17 with the imatrix reaching the fused gate/up: q6_k +0.23% vs this file (t 0.76), q4_k 244.3 MB +2.82% vs f32 - noise; this file stands.",
+      "sampling": {
+        "defaults": {
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "As granite-4.0-1b: the card names nothing."
+      }
     },
     {
       "id": "granite-4.2-3b",
@@ -401,8 +441,8 @@
         },
         "imatrix": null,
         "payload_sha256": "b020d6eb7e4e4c0c8b4e314055e9c5b4569bbaacb361b909c671f08dfb951c40",
-        "converter": "pinfer-tools 0.2.0 8fe019a",
-        "converted": "2026-09-17",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -425,7 +465,17 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "Scalars folded at conversion (into the final norm since 2026-09-17). Ships as --type q4_k from bf16 (2026-09-17), scale search only: 2357.7 MB, -7.11% of perplexity against its own plain q4_1 (t -4.06) and 16% smaller than the promoted q4_1 it replaces (2792.8, which was -4.16% vs plain). No q8_0 baseline exists for it (a 3.5 GB build the workstation's watchdog kills), so the absolute cost is not known; but its q6_k (3005.2 MB) measures +0.55% AGAINST the q4_k, t 0.55, so the 4.5-bit rung already sits at the 6.5-bit floor. An imatrix build at the same bytes measured +0.67% against this one (t 0.67, within noise) and was not taken. pi5-8gb, -c 2048: 36.3 prefill / 5.7 decode tok/s. -c 2048. --reasoning-effort applies to this family only."
+      "notes": "Scalars folded at conversion (into the final norm since 2026-09-17). Ships as --type q4_k from bf16 (2026-09-17), scale search only: 2357.7 MB, -7.11% of perplexity against its own plain q4_1 (t -4.06) and 16% smaller than the promoted q4_1 it replaces (2792.8, which was -4.16% vs plain). No q8_0 baseline exists for it (a 3.5 GB build the workstation's watchdog kills), so the absolute cost is not known; but its q6_k (3005.2 MB) measures +0.55% AGAINST the q4_k, t 0.55, so the 4.5-bit rung already sits at the 6.5-bit floor. An imatrix build at the same bytes measured +0.67% against this one (t 0.67, within noise) and was not taken. pi5-8gb, -c 2048: 36.3 prefill / 5.7 decode tok/s. -c 2048. --reasoning-effort applies to this family only.",
+      "sampling": {
+        "defaults": {
+          "temperature": 1,
+          "top_p": 0.95,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "Granite 4.2 card, 'Generation Parameters': 'Use temperature=1.0 and top_p=0.95 across all tasks and serving backends, including general chat, reasoning, and tool calling'; generation_config.json says the same. No penalty named, so repeat 1.0, presence 0."
+      }
     },
     {
       "id": "granite-4.2-8b",
@@ -466,8 +516,8 @@
         },
         "imatrix": "granite-4.2-8b.npz",
         "payload_sha256": "e8d1bd809789c7883381f5c899b2714d9e9a7ba9490bc8af46800e69eae00fbf",
-        "converter": "pinfer-tools 0.2.0 dbd1882",
-        "converted": "2026-09-22",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -491,7 +541,17 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 4.38
       },
-      "notes": "Does not fit a 4 GB Pi 5; pi5-8gb only. Ships as --type q4_k --imatrix from bf16 (2026-09-23): 5638.7 MB, +4.38% vs q8_0 (t 3.55), -2.08% vs the q4_1 it replaces (t -1.05; +6.59% vs q8_0, t 3.29) at 0.7% fewer bytes. The scale search alone buys nothing on this model (q4_k +6.84%, the q4_1 plus 0.23%, t 0.12): all of the gain is the importance matrix, as on K2-Horizon-3.7B. q6_k is +1.95% (t 2.28) at 7215.3 MB, too much file for an 8 GB board. It still reads higher than its 3B sibling on the README text (16.01 vs 12.60): the model, not the build. pi5-8gb, five --no-warm runs after a cold read, spread under 1%, against the q4_1 benched alongside: decode 2.34 -> 2.37 tok/s, prefill 16.2 -> 15.3 (-6.1%), peak RSS 5.69 GB. The q4_1 is kept at models/experiments/granite-4.2-8b-q4_1.pnf. The imatrix (32 x 512 tokens of wikitext-2, float64 reference) took ~85 min on the CPU and 9.3 min on an RTX 5090 via pinfer-tools --device cuda, bit-identical."
+      "notes": "Does not fit a 4 GB Pi 5; pi5-8gb only. Ships as --type q4_k --imatrix from bf16 (2026-09-23): 5638.7 MB, +4.38% vs q8_0 (t 3.55), -2.08% vs the q4_1 it replaces (t -1.05; +6.59% vs q8_0, t 3.29) at 0.7% fewer bytes. The scale search alone buys nothing on this model (q4_k +6.84%, the q4_1 plus 0.23%, t 0.12): all of the gain is the importance matrix, as on K2-Horizon-3.7B. q6_k is +1.95% (t 2.28) at 7215.3 MB, too much file for an 8 GB board. It still reads higher than its 3B sibling on the README text (16.01 vs 12.60): the model, not the build. pi5-8gb, five --no-warm runs after a cold read, spread under 1%, against the q4_1 benched alongside: decode 2.34 -> 2.37 tok/s, prefill 16.2 -> 15.3 (-6.1%), peak RSS 5.69 GB. The q4_1 is kept at models/experiments/granite-4.2-8b-q4_1.pnf. The imatrix (32 x 512 tokens of wikitext-2, float64 reference) took ~85 min on the CPU and 9.3 min on an RTX 5090 via pinfer-tools --device cuda, bit-identical.",
+      "sampling": {
+        "defaults": {
+          "temperature": 1,
+          "top_p": 0.95,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "Granite 4.2 card, 'Generation Parameters': the same as the 3B."
+      }
     },
     {
       "id": "k2-horizon-0.9b",
@@ -532,8 +592,8 @@
         },
         "imatrix": null,
         "payload_sha256": "0a2283364131fc473f3197fc5ebd666e40909be0e192b3bab995e18b397b209b",
-        "converter": "pinfer-tools 0.2.0 1509150",
-        "converted": "2026-09-16",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -549,7 +609,17 @@
         "reference_max_logit_diff": 0.013,
         "ppl_vs_f32_pct": 2.05
       },
-      "notes": "The only model with a full f32 baseline: f32 ppl 10.9870, --type q4_1 +2.08%, q4_k +2.18%, q6_k +1.97%, and a q4_1-from-bf16 build +12.34%. Unusually quantisation-sensitive (fp32-trained, 5120 FFN on 1536 hidden), so its ladder is an upper bound on the rest of the fleet, not a median. First file at 100.0% of the source's own weight bytes. Licence is the vendor repo's; the third-party GGUF repo declares none."
+      "notes": "The only model with a full f32 baseline: f32 ppl 10.9870, --type q4_1 +2.08%, q4_k +2.18%, q6_k +1.97%, and a q4_1-from-bf16 build +12.34%. Unusually quantisation-sensitive (fp32-trained, 5120 FFN on 1536 hidden), so its ladder is an upper bound on the rest of the fleet, not a median. First file at 100.0% of the source's own weight bytes. Licence is the vendor repo's; the third-party GGUF repo declares none.",
+      "sampling": {
+        "defaults": {
+          "temperature": 0.6,
+          "top_p": 0.95,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "K2-Horizon-0.9B card: 'Recommended settings: reasoning_effort=high, temperature=0.6, top_p=0.95, and at least 32,768 output tokens', and 'Sampling parameters. temperature=0.6, top_p=0.95'. generation_config.json carries only token ids. No penalty named, so repeat 1.0, presence 0. Before 2026-10-18 this file carried no gen.* at all (the third-party GGUF's template id was not mapped to the card)."
+      }
     },
     {
       "id": "k2-horizon-3.7b",
@@ -590,8 +660,8 @@
         },
         "imatrix": "k2-horizon-3.7b.npz",
         "payload_sha256": "de633053d2d2595c9d161b7a3bd5c99b52e8733c7d89dc699575e3ee8b2c9abe",
-        "converter": "pinfer-tools 0.2.0 fa4c201",
-        "converted": "2026-09-17",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -614,7 +684,17 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "bf16 path: the vendor publishes no GGUF at this size and llama.cpp's converter will not tile its V rows at a 32:16 head ratio. Ships as --type q4_k --imatrix from bf16 (2026-09-17): 3285.3 MB, -12.89% of perplexity against its own plain q4_1 (t -9.58) for +3.7% of bytes, where --promote wv,w_down had measured -10.63% at +23% (3903 MB, never shipped). The imatrix was worth -4.01% (t -4.99) over the same build without one, and the result is +0.24% against the q6_k (4156.2 MB, 8 GB board only), t 0.41 - indistinguishable. No q8_0 baseline. The 250k-token untied vocabulary is 641M parameters and the K build carries the head at q6_k (526 MB), which is why the file is larger than the q4_1. pi5-8gb, -c 2048: 30.5 prefill / 4.4 decode tok/s (evening re-bench on the climbed kernels). Not tried on a 4 GB board."
+      "notes": "bf16 path: the vendor publishes no GGUF at this size and llama.cpp's converter will not tile its V rows at a 32:16 head ratio. Ships as --type q4_k --imatrix from bf16 (2026-09-17): 3285.3 MB, -12.89% of perplexity against its own plain q4_1 (t -9.58) for +3.7% of bytes, where --promote wv,w_down had measured -10.63% at +23% (3903 MB, never shipped). The imatrix was worth -4.01% (t -4.99) over the same build without one, and the result is +0.24% against the q6_k (4156.2 MB, 8 GB board only), t 0.41 - indistinguishable. No q8_0 baseline. The 250k-token untied vocabulary is 641M parameters and the K build carries the head at q6_k (526 MB), which is why the file is larger than the q4_1. pi5-8gb, -c 2048: 30.5 prefill / 4.4 decode tok/s (evening re-bench on the climbed kernels). Not tried on a 4 GB board.",
+      "sampling": {
+        "defaults": {
+          "temperature": 1,
+          "top_p": 0.95,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "K2-Horizon-3.7B card: 'Recommended settings: reasoning_effort=high, temperature=1.0, top_p=0.95, and at least 32,768 output tokens'. generation_config.json carries only token ids. No penalty named, so repeat 1.0, presence 0."
+      }
     },
     {
       "id": "lfm2.5-1.2b",
@@ -654,8 +734,8 @@
         },
         "imatrix": null,
         "payload_sha256": "710b3e4ef02358483454bffa240dced2d49fc1bd0d38c8feb80a81411fd60837",
-        "converter": "pinfer-tools 0.2.0 d19c6b4",
-        "converted": "2026-09-17",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -678,7 +758,17 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "Shipping build is the QAD-Q4_0 repack. Measured and rejected 2026-09-16: the same repo's Q4_K_M at --type q6_k is 7.8% smaller and costs +3.60% of perplexity, t 2.60. Real, modest, and not worth the bytes - where the 350M's version of the same trade was +283%. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 727.4 MB (was 792.1), identical logits. syl-demo: 114.9 prefill / 17.1 decode tok/s, +9.6% decode over the q4_1 repack; pi5c ABBA x3 -7.82% of a decode token."
+      "notes": "Shipping build is the QAD-Q4_0 repack. Measured and rejected 2026-09-16: the same repo's Q4_K_M at --type q6_k is 7.8% smaller and costs +3.60% of perplexity, t 2.60. Real, modest, and not worth the bytes - where the 350M's version of the same trade was +283%. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 727.4 MB (was 792.1), identical logits. syl-demo: 114.9 prefill / 17.1 decode tok/s, +9.6% decode over the q4_1 repack; pi5c ABBA x3 -7.82% of a decode token.",
+      "sampling": {
+        "defaults": {
+          "temperature": 0.1,
+          "top_k": 50,
+          "presence": 0,
+          "repeat": 1.05
+        },
+        "thinking": null,
+        "source": "LFM2.5 card, 'Generation parameters': temperature 0.1, top_k 50, repetition_penalty 1.05."
+      }
     },
     {
       "id": "lfm2.5-2.6b",
@@ -718,8 +808,8 @@
         },
         "imatrix": null,
         "payload_sha256": "63e782cb4174419acb20c694ca9e20d729999b5472225cab5260d5989a4d78ba",
-        "converter": "pinfer-tools 0.2.0 d19c6b4",
-        "converted": "2026-09-17",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -742,7 +832,17 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "QAD-Q4_0 repacked. Always reasons; opens <think> in its own generation prompt. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 1654.1 MB (was 1806.3), identical logits. syl-demo: 50.8 prefill / 7.6 decode tok/s."
+      "notes": "QAD-Q4_0 repacked. Always reasons; opens <think> in its own generation prompt. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 1654.1 MB (was 1806.3), identical logits. syl-demo: 50.8 prefill / 7.6 decode tok/s.",
+      "sampling": {
+        "defaults": {
+          "temperature": 0.1,
+          "top_k": 50,
+          "presence": 0,
+          "repeat": 1.1
+        },
+        "thinking": null,
+        "source": "LFM2.5-2.6B card, 'Generation parameters': temperature 0.1, top_k 50, repetition_penalty 1.1 (generation_config.json says the same). The model always reasons, so one set covers the block and the answer."
+      }
     },
     {
       "id": "lfm2.5-230m",
@@ -782,8 +882,8 @@
         },
         "imatrix": null,
         "payload_sha256": "49e188d896387d3d5f09224a307e565a980b1e926cc7b39e9eeab2ecf3751cd1",
-        "converter": "pinfer-tools 0.2.0 d19c6b4",
-        "converted": "2026-09-17",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -806,7 +906,17 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "QAD-Q4_0 repacked exactly. Smallest file that runs on a 512 MB Pi Zero 2 W at -c 1024. Since 2026-09-17 at --type q4_0 (PN_Q4_0): the publisher's 18 bytes per block, identical logits, 164.4 MB (was 174.6). syl-demo: 648.6 prefill / 73.9 decode tok/s."
+      "notes": "QAD-Q4_0 repacked exactly. Smallest file that runs on a 512 MB Pi Zero 2 W at -c 1024. Since 2026-09-17 at --type q4_0 (PN_Q4_0): the publisher's 18 bytes per block, identical logits, 164.4 MB (was 174.6). syl-demo: 648.6 prefill / 73.9 decode tok/s.",
+      "sampling": {
+        "defaults": {
+          "temperature": 0.1,
+          "top_k": 50,
+          "presence": 0,
+          "repeat": 1.05
+        },
+        "thinking": null,
+        "source": "LFM2.5 card, 'Generation parameters': temperature 0.1, top_k 50, repetition_penalty 1.05 (generation_config.json says the same). No presence penalty named, so 0."
+      }
     },
     {
       "id": "lfm2.5-350m",
@@ -846,8 +956,8 @@
         },
         "imatrix": null,
         "payload_sha256": "4d5a5fd741721cc55b93c0484193cdc3447daa48284f85379d4bc331dead342c",
-        "converter": "pinfer-tools 0.2.0 d19c6b4",
-        "converted": "2026-09-17",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -870,7 +980,17 @@
         "reference_max_logit_diff": 0.003,
         "ppl_vs_f32_pct": null
       },
-      "notes": "Shipping build is Liquid's quantization-aware-distilled Q4_0, repacked exactly (Q4_0 is d(q-8), q4_1 is qD+M, so D=d and M=-8d). The alternative was MEASURED AND REJECTED on 2026-09-16: the same repo's Q4_K_M at --type q6_k is 9.6% smaller and scores ppl 172.53 against QAD's 45.03, +283.18% at t 24.47. The vendor's own Q8_0 GGUF scores 57.88, 28.56% WORSE than QAD at t 10.74, so QAD is a distilled model rather than a quantization of the same weights and there is no common f32 ancestor to ladder against. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 234.7 MB (was 252.6), identical logits (md5, paired nll +0.00% t 0.00). syl-demo: 389.3 prefill / 51.4 decode tok/s, +7.3% decode over the q4_1 repack on the same board; pi5c ABBA x3 -5.34% of a decode token."
+      "notes": "Shipping build is Liquid's quantization-aware-distilled Q4_0, repacked exactly (Q4_0 is d(q-8), q4_1 is qD+M, so D=d and M=-8d). The alternative was MEASURED AND REJECTED on 2026-09-16: the same repo's Q4_K_M at --type q6_k is 9.6% smaller and scores ppl 172.53 against QAD's 45.03, +283.18% at t 24.47. The vendor's own Q8_0 GGUF scores 57.88, 28.56% WORSE than QAD at t 10.74, so QAD is a distilled model rather than a quantization of the same weights and there is no common f32 ancestor to ladder against. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 234.7 MB (was 252.6), identical logits (md5, paired nll +0.00% t 0.00). syl-demo: 389.3 prefill / 51.4 decode tok/s, +7.3% decode over the q4_1 repack on the same board; pi5c ABBA x3 -5.34% of a decode token.",
+      "sampling": {
+        "defaults": {
+          "temperature": 0.1,
+          "top_k": 50,
+          "presence": 0,
+          "repeat": 1.05
+        },
+        "thinking": null,
+        "source": "LFM2.5 card, 'Generation parameters': temperature 0.1, top_k 50, repetition_penalty 1.05."
+      }
     },
     {
       "id": "lfm2.5-vl-1.6b",
@@ -912,7 +1032,7 @@
         },
         "imatrix": null,
         "payload_sha256": "aacf59aae289bd513142f3d8f4014836b67e1a85830058653e14bdaa3582094c",
-        "converter": "pinfer-tools 0.2.0 ad1337e",
+        "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
         "pinfer_min": "0.2.0",
         "vision": {
@@ -942,7 +1062,17 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 1.38
       },
-      "notes": "A chat model with an image tower: LFM2.5-VL's text half (LFM2's hybrid of short convolutions and GQA) and SigLIP2 NaFlex with LFM2-VL's 2x2-unshuffle GELU projector (arch/lfm2_vision.c). The text half has the shape of an LFM2.5 text model but not its weights (README, 'LFM2.5-VL, measured on what it is for'), and no VL repo has a QAD-Q4_0 GGUF, so it is quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no lfm2 reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +1.27% after a picture against f32 text on the q8_0 tower (t 6.62), +1.38% on prose (t 5.14); q6_k -0.03% (t -0.57) at 962 MB of text and 13.6 tok/s; q8_0 +0.03% at 1245 MB and 10.5 tok/s. Greedy: 84.0% right against f32 text's 84.2% (4 lost / 3 gained). The f32 file reads +0.001% (t 0.82) against transformers' own nll. Card sampling in the file: temperature 0.1, min_p 0.15, repeat 1.05. The chat template is an older revision with no tool-call rendering; tools are rendered as the LFM2.5 text template does. pi5c, 2026-10-18, page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0: a 1024x768 picture (234 tokens) 5.52 s to encode, 7.4 s to the first token; the encoder's attention is 3.76 s of the encode (PN_POOL_STATS). Desktop (Ryzen 9 9950X, avx2, 16 threads): a 1024x768 picture encodes in 611 ms, 0.8 s to the first token, 91.0 tok/s decode."
+      "notes": "A chat model with an image tower: LFM2.5-VL's text half (LFM2's hybrid of short convolutions and GQA) and SigLIP2 NaFlex with LFM2-VL's 2x2-unshuffle GELU projector (arch/lfm2_vision.c). The text half has the shape of an LFM2.5 text model but not its weights (README, 'LFM2.5-VL, measured on what it is for'), and no VL repo has a QAD-Q4_0 GGUF, so it is quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no lfm2 reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +1.27% after a picture against f32 text on the q8_0 tower (t 6.62), +1.38% on prose (t 5.14); q6_k -0.03% (t -0.57) at 962 MB of text and 13.6 tok/s; q8_0 +0.03% at 1245 MB and 10.5 tok/s. Greedy: 84.0% right against f32 text's 84.2% (4 lost / 3 gained). The f32 file reads +0.001% (t 0.82) against transformers' own nll. Card sampling in the file: temperature 0.1, min_p 0.15, repeat 1.05. The chat template is an older revision with no tool-call rendering; tools are rendered as the LFM2.5 text template does. pi5c, 2026-10-18, page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0: a 1024x768 picture (234 tokens) 5.52 s to encode, 7.4 s to the first token; the encoder's attention is 3.76 s of the encode (PN_POOL_STATS). Desktop (Ryzen 9 9950X, avx2, 16 threads): a 1024x768 picture encodes in 611 ms, 0.8 s to the first token, 91.0 tok/s decode.",
+      "sampling": {
+        "defaults": {
+          "temperature": 0.1,
+          "min_p": 0.15,
+          "presence": 0,
+          "repeat": 1.05
+        },
+        "thinking": null,
+        "source": "LFM2.5-VL-1.6B card, 'Generation parameters', text: temperature 0.1, min_p 0.15, repetition_penalty 1.05."
+      }
     },
     {
       "id": "lfm2.5-vl-3b",
@@ -984,7 +1114,7 @@
         },
         "imatrix": null,
         "payload_sha256": "a582931b9331e902e39eb9dba4b18031dbcfa900fb2232fb6b028f50f91310b2",
-        "converter": "pinfer-tools 0.2.0 ad1337e",
+        "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
         "pinfer_min": "0.2.0",
         "vision": {
@@ -1014,7 +1144,17 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 1.36
       },
-      "notes": "A chat model with an image tower: LFM2.5-VL's text half (LFM2's hybrid of short convolutions and GQA) and SigLIP2 NaFlex with LFM2-VL's 2x2-unshuffle GELU projector (arch/lfm2_vision.c). The text half has the shape of an LFM2.5 text model but not its weights (README, 'LFM2.5-VL, measured on what it is for'), and no VL repo has a QAD-Q4_0 GGUF, so it is quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no lfm2 reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +0.74% after a picture against f32 text on the q8_0 tower (t 7.38), +1.36% on prose (t 5.69); q6_k +0.01% (t 0.41) at 2218 MB of text and 5.9 tok/s; q8_0 +0.04% at 2872 MB and 4.5 tok/s. Greedy: 85.0% right against f32 text's 85.4% (4 lost / 2 gained, p 0.69). The f32 file reads -0.001% (t -1.13) against transformers' own nll. Card sampling in the file: temperature 0.2, top_k 50, repeat 1.0. The template is LFM2.5-2.6B's without the always-reasoning <think> opener, so the file does not reason (template lfm2, not lfm2+think). Fits a 4 GB Pi 5: peak RSS 2.07 GB with a 1779-token tiled picture. pi5c, 2026-10-18, page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0: a 1024x768 picture (234 tokens) 5.52 s to encode, 10.2 s to the first token. The tokenizer.json writes LFM2's pre-tokenizer in a second spelling (tokcheck --fuzz 3000: 0 mismatches). Not converted: LFM2.5-VL-3B-DSpark, a 279.5M speculative drafter for this model. Desktop (Ryzen 9 9950X, avx2, 16 threads): a 1024x768 picture encodes in 589 ms, 0.9 s to the first token, 39.1 tok/s decode."
+      "notes": "A chat model with an image tower: LFM2.5-VL's text half (LFM2's hybrid of short convolutions and GQA) and SigLIP2 NaFlex with LFM2-VL's 2x2-unshuffle GELU projector (arch/lfm2_vision.c). The text half has the shape of an LFM2.5 text model but not its weights (README, 'LFM2.5-VL, measured on what it is for'), and no VL repo has a QAD-Q4_0 GGUF, so it is quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no lfm2 reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +0.74% after a picture against f32 text on the q8_0 tower (t 7.38), +1.36% on prose (t 5.69); q6_k +0.01% (t 0.41) at 2218 MB of text and 5.9 tok/s; q8_0 +0.04% at 2872 MB and 4.5 tok/s. Greedy: 85.0% right against f32 text's 85.4% (4 lost / 2 gained, p 0.69). The f32 file reads -0.001% (t -1.13) against transformers' own nll. Card sampling in the file: temperature 0.2, top_k 50, repeat 1.0. The template is LFM2.5-2.6B's without the always-reasoning <think> opener, so the file does not reason (template lfm2, not lfm2+think). Fits a 4 GB Pi 5: peak RSS 2.07 GB with a 1779-token tiled picture. pi5c, 2026-10-18, page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0: a 1024x768 picture (234 tokens) 5.52 s to encode, 10.2 s to the first token. The tokenizer.json writes LFM2's pre-tokenizer in a second spelling (tokcheck --fuzz 3000: 0 mismatches). Not converted: LFM2.5-VL-3B-DSpark, a 279.5M speculative drafter for this model. Desktop (Ryzen 9 9950X, avx2, 16 threads): a 1024x768 picture encodes in 589 ms, 0.9 s to the first token, 39.1 tok/s decode.",
+      "sampling": {
+        "defaults": {
+          "temperature": 0.2,
+          "top_k": 50,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "LFM2.5-VL-3B card, 'Generation parameters', text: temperature 0.2, top_k 50, repetition_penalty 1.0; generation_config.json says the same."
+      }
     },
     {
       "id": "lfm2.5-vl-450m",
@@ -1056,7 +1196,7 @@
         },
         "imatrix": null,
         "payload_sha256": "d67ad286485de43e3db83703a71a12896cc66577f9472ce9d562879cde816343",
-        "converter": "pinfer-tools 0.2.0 ad1337e",
+        "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
         "pinfer_min": "0.2.0",
         "vision": {
@@ -1086,7 +1226,17 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "A chat model with an image tower: LFM2.5-VL's text half (LFM2's hybrid of short convolutions and GQA) and SigLIP2 NaFlex with LFM2-VL's 2x2-unshuffle GELU projector (arch/lfm2_vision.c). The text half has the shape of an LFM2.5 text model but not its weights (README, 'LFM2.5-VL, measured on what it is for'), and no VL repo has a QAD-Q4_0 GGUF, so it is quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no lfm2 reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +1.60% after a picture against f32 text on the q8_0 tower (t 7.10); q6_k -0.02% (t -0.15) at 293 MB of text and 39.8 tok/s; q8_0 +0.01% at 378 MB and 32.8 tok/s; the null (q8_0 on fp32 activations) -0.09% (t -3.01). Prose cannot rank this model: q4_k reads -4.36% against f32 on WikiText (t -2.82) and the null +1.15% (t 4.45). Greedy: 79.7% right as f32 text (2 lost / 2 gained); the f32 file answers all 419 as transformers fp32 does and reads +0.000% (t -0.24) against its nll. Card sampling in the file: temperature 0.1, min_p 0.15, repeat 1.05 (the card also says min_image_tokens 32, the processor config 64; the file reads 64). The chat template renders tools with 'List of tools:' where the text 350M's does not; tools are rendered as the LFM2.5 text template does. pi5c, 2026-10-18, page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0: a 1024x768 picture (234 tokens) 1.07 s to encode, 1.6 s to the first token; the encoder's attention is 0.70 s of the encode (PN_POOL_STATS). Not converted: LFM2.5-VL-450M-Extract. Desktop (Ryzen 9 9950X, avx2, 16 threads): a 1024x768 picture encodes in 106 ms, 0.2 s to the first token, 290.5 tok/s decode."
+      "notes": "A chat model with an image tower: LFM2.5-VL's text half (LFM2's hybrid of short convolutions and GQA) and SigLIP2 NaFlex with LFM2-VL's 2x2-unshuffle GELU projector (arch/lfm2_vision.c). The text half has the shape of an LFM2.5 text model but not its weights (README, 'LFM2.5-VL, measured on what it is for'), and no VL repo has a QAD-Q4_0 GGUF, so it is quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no lfm2 reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +1.60% after a picture against f32 text on the q8_0 tower (t 7.10); q6_k -0.02% (t -0.15) at 293 MB of text and 39.8 tok/s; q8_0 +0.01% at 378 MB and 32.8 tok/s; the null (q8_0 on fp32 activations) -0.09% (t -3.01). Prose cannot rank this model: q4_k reads -4.36% against f32 on WikiText (t -2.82) and the null +1.15% (t 4.45). Greedy: 79.7% right as f32 text (2 lost / 2 gained); the f32 file answers all 419 as transformers fp32 does and reads +0.000% (t -0.24) against its nll. Card sampling in the file: temperature 0.1, min_p 0.15, repeat 1.05 (the card also says min_image_tokens 32, the processor config 64; the file reads 64). The chat template renders tools with 'List of tools:' where the text 350M's does not; tools are rendered as the LFM2.5 text template does. pi5c, 2026-10-18, page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0: a 1024x768 picture (234 tokens) 1.07 s to encode, 1.6 s to the first token; the encoder's attention is 0.70 s of the encode (PN_POOL_STATS). Not converted: LFM2.5-VL-450M-Extract. Desktop (Ryzen 9 9950X, avx2, 16 threads): a 1024x768 picture encodes in 106 ms, 0.2 s to the first token, 290.5 tok/s decode.",
+      "sampling": {
+        "defaults": {
+          "temperature": 0.1,
+          "min_p": 0.15,
+          "presence": 0,
+          "repeat": 1.05
+        },
+        "thinking": null,
+        "source": "LFM2.5-VL-450M card, 'Generation parameters', text: temperature 0.1, min_p 0.15, repetition_penalty 1.05."
+      }
     },
     {
       "id": "llama-3.2-1b",
@@ -1127,8 +1277,8 @@
         },
         "imatrix": "llama-3.2-1b.npz",
         "payload_sha256": "80563b0fe8b6b3caa65095babb324438884f2588be2d629dc99b7ecd63531ef5",
-        "converter": "pinfer-tools 0.2.0 2cdbf8d",
-        "converted": "2026-09-17",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1151,7 +1301,17 @@
         "reference_max_logit_diff": 0.011,
         "ppl_vs_f32_pct": 2.29
       },
-      "notes": "Gated: needs a HuggingFace account with access. llama3.2 licence, not Apache-2.0. Ships as --type q4_k with an importance matrix (2026-09-17): 841.5 MB, +2.29% vs q8_0, t 3.32 - smaller than both the q4_1 (892.4, +10.63%) and the promoted q4_1 (1017.2, +3.76%). q6_k is 1018.8 MB at +0.48%."
+      "notes": "Gated: needs a HuggingFace account with access. llama3.2 licence, not Apache-2.0. Ships as --type q4_k with an importance matrix (2026-09-17): 841.5 MB, +2.29% vs q8_0, t 3.32 - smaller than both the q4_1 (892.4, +10.63%) and the promoted q4_1 (1017.2, +3.76%). q6_k is 1018.8 MB at +0.48%.",
+      "sampling": {
+        "defaults": {
+          "temperature": 0.6,
+          "top_p": 0.9,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "Llama-3.2-1B-Instruct generation_config.json: temperature 0.6, top_p 0.9. The card names no sampling values and no penalty, so repeat 1.0, presence 0. Before 2026-10-18 this file carried no gen.* (converted before the converter wrote them)."
+      }
     },
     {
       "id": "llama-3.2-3b",
@@ -1192,8 +1352,8 @@
         },
         "imatrix": "llama-3.2-3b.npz",
         "payload_sha256": "c27ec7cacf30663f23e65b6544e219d8e582285707b3aca21470727f75e6f1b1",
-        "converter": "pinfer-tools 0.2.0 fa4c201",
-        "converted": "2026-09-17",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1216,7 +1376,17 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 0.29
       },
-      "notes": "Gated. llama3.2 licence, not Apache-2.0. Ships as --type q4_k --imatrix from bf16 (2026-09-17): 2118.6 MB, +0.29% vs q8_0, t 0.53 - within noise - 16% smaller than the promoted q4_1 it replaces (2532.6, +1.45%). The same build with the scale search alone was +0.99% (t 1.75); the imatrix, collected in a plain terminal after the workstation's watchdog had killed it four times, is worth -0.69% (t -1.36) at identical bytes. Its q6_k (2640.9 MB, -0.39%) was not taken. pi5-8gb, -c 2048: 40.9 prefill / 6.0 decode tok/s. Writes today's date into the system turn. -c 2048 on a 4 GB board."
+      "notes": "Gated. llama3.2 licence, not Apache-2.0. Ships as --type q4_k --imatrix from bf16 (2026-09-17): 2118.6 MB, +0.29% vs q8_0, t 0.53 - within noise - 16% smaller than the promoted q4_1 it replaces (2532.6, +1.45%). The same build with the scale search alone was +0.99% (t 1.75); the imatrix, collected in a plain terminal after the workstation's watchdog had killed it four times, is worth -0.69% (t -1.36) at identical bytes. Its q6_k (2640.9 MB, -0.39%) was not taken. pi5-8gb, -c 2048: 40.9 prefill / 6.0 decode tok/s. Writes today's date into the system turn. -c 2048 on a 4 GB board.",
+      "sampling": {
+        "defaults": {
+          "temperature": 0.6,
+          "top_p": 0.9,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "Llama-3.2-3B-Instruct generation_config.json: temperature 0.6, top_p 0.9; as the 1B."
+      }
     },
     {
       "id": "minicpm5-1b",
@@ -1257,8 +1427,8 @@
         },
         "imatrix": null,
         "payload_sha256": "2ff2bc1c4908f089d7fad366f3b68f04834f8127392e3ba9fa43a351e11133b4",
-        "converter": "pinfer-tools 0.2.0 a297c5d",
-        "converted": "2026-09-16",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1281,7 +1451,20 @@
         "reference_max_logit_diff": 0.0015,
         "ppl_vs_f32_pct": null
       },
-      "notes": "Promoted to --type q6_k on 2026-09-16: 686.0 MB against the q4_1 repack's 805.7, -14.9% of file and -15.8% of bytes per token, for no measurable quality (paired nll over 2048 positions: -0.07%, t -0.47) and +8.3% decode on a Pi 5. Same GGUF, same integers, more of the source's own quantization kept."
+      "notes": "Promoted to --type q6_k on 2026-09-16: 686.0 MB against the q4_1 repack's 805.7, -14.9% of file and -15.8% of bytes per token, for no measurable quality (paired nll over 2048 positions: -0.07%, t -0.47) and +8.3% decode on a Pi 5. Same GGUF, same integers, more of the source's own quantization kept.",
+      "sampling": {
+        "defaults": {
+          "temperature": 0.7,
+          "top_p": 0.95,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": {
+          "temperature": 0.9,
+          "top_p": 0.95
+        },
+        "source": "MiniCPM5-1B card, sampling table: Think temperature 0.9, top_p 0.95; No Think temperature 0.7, top_p 0.95. No penalty named, so repeat 1.0, presence 0."
+      }
     },
     {
       "id": "minicpm5-2b",
@@ -1322,8 +1505,8 @@
         },
         "imatrix": null,
         "payload_sha256": "0fb3f04ba775f2f8e88d1c41a0a6a4a993b76be7f38e5d76acc002405db027f2",
-        "converter": "pinfer-tools 0.2.0 a297c5d",
-        "converted": "2026-09-16",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1346,7 +1529,18 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "Chat template keeps every past think block (chatml+think-all). Promoted to --type q6_k on 2026-09-16: 1559.3 MB against the q4_1 repack's 1814.1, -14.0% of file and -14.5% of bytes per token (1643.8 -> 1405.8), for no measurable quality (paired nll over 2048 positions: -0.08%, t -0.61) and +11.0% decode on a Pi 5 (7.4 -> 8.2 tok/s, three alternating pairs; prefill 59.2 -> 57.3, -3.2%). Same GGUF, same integers, more of the source's own quantization kept."
+      "notes": "Chat template keeps every past think block (chatml+think-all). Promoted to --type q6_k on 2026-09-16: 1559.3 MB against the q4_1 repack's 1814.1, -14.0% of file and -14.5% of bytes per token (1643.8 -> 1405.8), for no measurable quality (paired nll over 2048 positions: -0.08%, t -0.61) and +11.0% decode on a Pi 5 (7.4 -> 8.2 tok/s, three alternating pairs; prefill 59.2 -> 57.3, -3.2%). Same GGUF, same integers, more of the source's own quantization kept.",
+      "sampling": {
+        "defaults": {
+          "temperature": 1,
+          "top_p": 0.95,
+          "min_p": 0,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "MiniCPM5-2B card: 'We recommend using the following sets of sampling parameters for generation: temperature=1.0, top_p=0.95, min_p=0.0' (generation_config.json: 1.0, 0.95). The card's 'if you encounter repetitive outputs, try repetition_penalty=1.05' is a remedy, not the recommendation, so repeat 1.0 and the user adds --repeat 1.05 when they see one. Before 2026-10-18 the file carried no gen.repeat and so inherited the engine's 1.05, which never closed its think block on 'how do I make vanilla ice cream?' (seed 1, 2500 tokens) where 1.0 closed it at 961."
+      }
     },
     {
       "id": "qwen3-embedding-0.6b",
@@ -1411,7 +1605,8 @@
         "ppl_vs_f32_pct": null,
         "embed_min_cosine_vs_fp32": 0.9985
       },
-      "notes": "An embedding model, not a chat model: the Qwen3-0.6B body without its lm_head (the file's is the tied embedding, never read), last-token pooling on an appended <|endoftext|>, unit norm, Matryoshka 32-1024. q8_0 because the vectors are the output: min cosine 0.9985 to the fp32 checkpoint over tests/embedcheck.py's texts, of which the weights are 0.9992 and the int8 activations the rest. pi5.embed_tok_s is examples/rag.py's 20 passages (383 tokens) through `pinfer embed`, 1.79 s; prefill and decode are not the workload and are not measured. Query side needs the instruction prefix in embed.query_prompt; passages go bare."
+      "notes": "An embedding model, not a chat model: the Qwen3-0.6B body without its lm_head (the file's is the tied embedding, never read), last-token pooling on an appended <|endoftext|>, unit norm, Matryoshka 32-1024. q8_0 because the vectors are the output: min cosine 0.9985 to the fp32 checkpoint over tests/embedcheck.py's texts, of which the weights are 0.9992 and the int8 activations the rest. pi5.embed_tok_s is examples/rag.py's 20 passages (383 tokens) through `pinfer embed`, 1.79 s; prefill and decode are not the workload and are not measured. Query side needs the instruction prefix in embed.query_prompt; passages go bare.",
+      "sampling": null
     },
     {
       "id": "qwen3-reranker-0.6b",
@@ -1476,7 +1671,8 @@
         "ppl_vs_f32_pct": null,
         "rerank_max_score_diff_vs_fp32": 0.0006
       },
-      "notes": "A reranker, not a chat model: the Qwen3-0.6B body with its lm_head (tied), the judge prompt from the model card in the file's metadata (rerank.prefix/suffix/instruction), the yes/no token ids as params. Score = P(yes) from the two logits at the last position; only those two lm_head rows are dequantised. Documents in one request share the prompt head and rewind to the common token prefix: tests/rerankcheck.py's 8 documents are 801 tokens, 297 forwarded. pi5.rerank_ms_per_doc is that run, 1244 ms for 8, best of 3. Scores within 0.0006 of the fp32 checkpoint, same order."
+      "notes": "A reranker, not a chat model: the Qwen3-0.6B body with its lm_head (tied), the judge prompt from the model card in the file's metadata (rerank.prefix/suffix/instruction), the yes/no token ids as params. Score = P(yes) from the two logits at the last position; only those two lm_head rows are dequantised. Documents in one request share the prompt head and rewind to the common token prefix: tests/rerankcheck.py's 8 documents are 801 tokens, 297 forwarded. pi5.rerank_ms_per_doc is that run, 1244 ms for 8, best of 3. Scores within 0.0006 of the fp32 checkpoint, same order.",
+      "sampling": null
     },
     {
       "id": "qwen3.5-0.8b",
@@ -1517,8 +1713,8 @@
         },
         "imatrix": null,
         "payload_sha256": "1a9a031bd2d152bbcbe48351afe783448270f58be59410fba52a4831eef9810b",
-        "converter": "pinfer-tools 0.2.0 9ed3f42",
-        "converted": "2026-10-14",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -1547,7 +1743,26 @@
         "reference_max_logit_diff": 0.0027,
         "ppl_vs_f32_pct": 0.31
       },
-      "notes": "Ships as --type q6_k from bf16 (2026-09-17): 626.8 MB, +0.31% vs q8_0, t 0.93 - lossless, 6% larger than the q4_1 (591.3, +6.52%) it replaces. No importance matrix: the qwen35 arch has no numpy reference, so the K-quants use the scale search alone (its q4_k is 522.1 MB at +3.39%). Eighteen of 24 layers keep a [16][128][128] fp32 recurrent state: 37.8 MB read and written every token that no weight format changes. Since 2026-10-14 the file carries the image tower at q8_0 (+111.8 MB; the text tensors are byte-identical and a text-only conversation hashes the same, logits and greedy). After an image the q6_k text reads +0.90% against q8_0 text (t 4.95) and +1.04% against f32 (t 6.46), on the f32 tower."
+      "notes": "Ships as --type q6_k from bf16 (2026-09-17): 626.8 MB, +0.31% vs q8_0, t 0.93 - lossless, 6% larger than the q4_1 (591.3, +6.52%) it replaces. No importance matrix: the qwen35 arch has no numpy reference, so the K-quants use the scale search alone (its q4_k is 522.1 MB at +3.39%). Eighteen of 24 layers keep a [16][128][128] fp32 recurrent state: 37.8 MB read and written every token that no weight format changes. Since 2026-10-14 the file carries the image tower at q8_0 (+111.8 MB; the text tensors are byte-identical and a text-only conversation hashes the same, logits and greedy). After an image the q6_k text reads +0.90% against q8_0 text (t 4.95) and +1.04% against f32 (t 6.46), on the f32 tower.",
+      "sampling": {
+        "defaults": {
+          "temperature": 1,
+          "top_p": 1,
+          "top_k": 20,
+          "min_p": 0,
+          "presence": 2,
+          "repeat": 1
+        },
+        "thinking": {
+          "temperature": 1,
+          "top_p": 0.95,
+          "top_k": 20,
+          "min_p": 0,
+          "presence": 1.5,
+          "repeat": 1
+        },
+        "source": "Qwen3.5-0.8B card, 'Best Practices': non-thinking text tasks temperature 1.0, top_p 1.0, top_k 20, min_p 0, presence_penalty 2.0, repetition_penalty 1.0; thinking text tasks temperature 1.0, top_p 0.95, top_k 20, min_p 0, presence_penalty 1.5, repetition_penalty 1.0."
+      }
     },
     {
       "id": "qwen3.5-2b",
@@ -1588,8 +1803,8 @@
         },
         "imatrix": null,
         "payload_sha256": "6d8e1558c3f6d25e731d22503ee8ef911d436ee216c8e4c5d1ddc4c5dd35910c",
-        "converter": "pinfer-tools 0.2.0 7f8585a",
-        "converted": "2026-10-15",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -1618,7 +1833,26 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 0.8
       },
-      "notes": "Ships as --type q6_k from bf16 (2026-09-22): 1555.3 MB, +0.80% vs q8_0 (t 2.72), 10% larger than the q4_1 (1410.6, +6.85%, t 6.64) it replaces and -5.66% against it (t -5.65). The scale-search q4_k is 1281.2 MB at +4.61% (t 5.72), over the ~3% line; no importance matrix, the qwen35 arch has no numpy reference. Benched on pi5-8gb because syl-demo was thermally throttling that day (84.5 C, get_throttled 0xe0008); five --no-warm runs after a cold read, spread under 1.5%, faster than the q4_1 row (68.7 / 7.9) despite 10% more bytes. 37.8 MB/token of fp32 recurrent state on top of the weight bytes. The old q4_1 file, the avx2 CLIMB.md yardstick, is kept at models/experiments/qwen3.5-2b-q4_1.pnf. Since 2026-10-15 the file carries the image tower at q8_0 (+359.2 MB; the text tensors are byte-identical and a text-only conversation hashes the same, logits and greedy). After an image the q6_k text reads +0.26% against q8_0 text (t 1.86) and +0.42% against f32 (t 3.89), on the f32 tower."
+      "notes": "Ships as --type q6_k from bf16 (2026-09-22): 1555.3 MB, +0.80% vs q8_0 (t 2.72), 10% larger than the q4_1 (1410.6, +6.85%, t 6.64) it replaces and -5.66% against it (t -5.65). The scale-search q4_k is 1281.2 MB at +4.61% (t 5.72), over the ~3% line; no importance matrix, the qwen35 arch has no numpy reference. Benched on pi5-8gb because syl-demo was thermally throttling that day (84.5 C, get_throttled 0xe0008); five --no-warm runs after a cold read, spread under 1.5%, faster than the q4_1 row (68.7 / 7.9) despite 10% more bytes. 37.8 MB/token of fp32 recurrent state on top of the weight bytes. The old q4_1 file, the avx2 CLIMB.md yardstick, is kept at models/experiments/qwen3.5-2b-q4_1.pnf. Since 2026-10-15 the file carries the image tower at q8_0 (+359.2 MB; the text tensors are byte-identical and a text-only conversation hashes the same, logits and greedy). After an image the q6_k text reads +0.26% against q8_0 text (t 1.86) and +0.42% against f32 (t 3.89), on the f32 tower.",
+      "sampling": {
+        "defaults": {
+          "temperature": 1,
+          "top_p": 1,
+          "top_k": 20,
+          "min_p": 0,
+          "presence": 2,
+          "repeat": 1
+        },
+        "thinking": {
+          "temperature": 1,
+          "top_p": 0.95,
+          "top_k": 20,
+          "min_p": 0,
+          "presence": 1.5,
+          "repeat": 1
+        },
+        "source": "Qwen3.5-2B card, 'Best Practices': the same two rows as the 0.8B."
+      }
     },
     {
       "id": "qwen3.5-4b",
@@ -1660,8 +1894,8 @@
         },
         "imatrix": null,
         "payload_sha256": "c7c755742e2282d56ff24105088bb9061d2afb3f1abc602368f669e028f473e4",
-        "converter": "pinfer-tools 0.2.0 bde2e62",
-        "converted": "2026-10-15",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -1690,7 +1924,26 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 2.33
       },
-      "notes": "Ships as --type q4_k from bf16 (2026-09-22), scale search only: 2752.6 MB, +2.33% vs q8_0 (t 3.06), -2.40% vs the q4_1 (2929.3, +4.85%, t 5.51) it replaces at 6% fewer bytes. q6_k is 3471.7 MB and lossless (-0.01%) but was not taken: 3.5 GB of file does not stay cached on a 4 GB board. The tied embedding, which is also the head decode reads every token, is 521 MB of q6_k where it was 675 MB of q8_0. Benched on pi5-8gb, -c 2048, five --no-warm runs after a cold read, spread under 2%, peak RSS 2.95 GB; syl-demo was thermally throttling that day. 100.6 MB/token of fp32 recurrent state on top of the weight bytes. Since 2026-10-15 the file carries the image tower at q8_0 (+361.4 MB; the text tensors are byte-identical and a text-only conversation hashes the same, logits and greedy). After an image the q4_k text reads +2.19% against q8_0 text (t 8.93), on the f32 tower; on prose it was +2.33%."
+      "notes": "Ships as --type q4_k from bf16 (2026-09-22), scale search only: 2752.6 MB, +2.33% vs q8_0 (t 3.06), -2.40% vs the q4_1 (2929.3, +4.85%, t 5.51) it replaces at 6% fewer bytes. q6_k is 3471.7 MB and lossless (-0.01%) but was not taken: 3.5 GB of file does not stay cached on a 4 GB board. The tied embedding, which is also the head decode reads every token, is 521 MB of q6_k where it was 675 MB of q8_0. Benched on pi5-8gb, -c 2048, five --no-warm runs after a cold read, spread under 2%, peak RSS 2.95 GB; syl-demo was thermally throttling that day. 100.6 MB/token of fp32 recurrent state on top of the weight bytes. Since 2026-10-15 the file carries the image tower at q8_0 (+361.4 MB; the text tensors are byte-identical and a text-only conversation hashes the same, logits and greedy). After an image the q4_k text reads +2.19% against q8_0 text (t 8.93), on the f32 tower; on prose it was +2.33%.",
+      "sampling": {
+        "defaults": {
+          "temperature": 0.7,
+          "top_p": 0.8,
+          "top_k": 20,
+          "min_p": 0,
+          "presence": 1.5,
+          "repeat": 1
+        },
+        "thinking": {
+          "temperature": 1,
+          "top_p": 0.95,
+          "top_k": 20,
+          "min_p": 0,
+          "presence": 1.5,
+          "repeat": 1
+        },
+        "source": "Qwen3.5-4B card, 'Best Practices': instruct (non-thinking) general tasks temperature 0.7, top_p 0.8, top_k 20, min_p 0, presence_penalty 1.5, repetition_penalty 1.0; thinking general tasks temperature 1.0, top_p 0.95, top_k 20, min_p 0, presence_penalty 1.5, repetition_penalty 1.0."
+      }
     },
     {
       "id": "qwen3.5-9b",
@@ -1732,8 +1985,8 @@
         },
         "imatrix": null,
         "payload_sha256": "e849e3a44f7070738d87a9e27b02d1437e9a8be51d819675560144d75e075b14",
-        "converter": "pinfer-tools 0.2.0 bde2e62",
-        "converted": "2026-10-15",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -1763,7 +2016,26 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 3.17
       },
-      "notes": "Does not fit a 4 GB Pi 5; pi5-8gb only. REBUILT AND RE-QUANTIZED 2026-09-22. The file shipped on 2026-09-15 had no lm_head: the converter read tie_word_embeddings from text_config, where this config does not write it, and defaulted to tied, so the engine decoded through the input embedding (cosine 0.016 to the real head) - perplexity 727,604 on the README text against 7.88 rebuilt on the same q4_1 recipe. Then the K ladder, scale search only (no qwen35 imatrix): ships as --type q4_k, 5754.0 MB, +3.17% vs q8_0 (t 4.20), -2.86% vs the corrected q4_1 (t -3.09) at 5% fewer bytes; q6_k 7374.4 MB is +0.25% (t 0.96, lossless) and was not taken on an 8 GB board. Plain q4_1 costs this model +6.20% (t 6.23). The untied embedding rides at q4_k (read one row per token); the q6_k head is what decode reads. 100.6 MB/token of fp32 recurrent state on top. Since 2026-10-15 the file carries the image tower at q8_0 (+495.6 MB; the text tensors are byte-identical and a text-only conversation hashes the same, logits and greedy). After an image the q4_k text reads +3.60% against q8_0 text (t 10.33), on the f32 tower; on prose it was +3.17%."
+      "notes": "Does not fit a 4 GB Pi 5; pi5-8gb only. REBUILT AND RE-QUANTIZED 2026-09-22. The file shipped on 2026-09-15 had no lm_head: the converter read tie_word_embeddings from text_config, where this config does not write it, and defaulted to tied, so the engine decoded through the input embedding (cosine 0.016 to the real head) - perplexity 727,604 on the README text against 7.88 rebuilt on the same q4_1 recipe. Then the K ladder, scale search only (no qwen35 imatrix): ships as --type q4_k, 5754.0 MB, +3.17% vs q8_0 (t 4.20), -2.86% vs the corrected q4_1 (t -3.09) at 5% fewer bytes; q6_k 7374.4 MB is +0.25% (t 0.96, lossless) and was not taken on an 8 GB board. Plain q4_1 costs this model +6.20% (t 6.23). The untied embedding rides at q4_k (read one row per token); the q6_k head is what decode reads. 100.6 MB/token of fp32 recurrent state on top. Since 2026-10-15 the file carries the image tower at q8_0 (+495.6 MB; the text tensors are byte-identical and a text-only conversation hashes the same, logits and greedy). After an image the q4_k text reads +3.60% against q8_0 text (t 10.33), on the f32 tower; on prose it was +3.17%.",
+      "sampling": {
+        "defaults": {
+          "temperature": 0.7,
+          "top_p": 0.8,
+          "top_k": 20,
+          "min_p": 0,
+          "presence": 1.5,
+          "repeat": 1
+        },
+        "thinking": {
+          "temperature": 1,
+          "top_p": 0.95,
+          "top_k": 20,
+          "min_p": 0,
+          "presence": 1.5,
+          "repeat": 1
+        },
+        "source": "Qwen3.5-9B card, 'Best Practices': the same two rows as the 4B."
+      }
     },
     {
       "id": "qwen3.5-9b-mimo26",
@@ -1804,8 +2076,8 @@
         },
         "imatrix": null,
         "payload_sha256": "5d2d4a131a04b1980b243e5ae87fddd947c2d33dc26a7a4597f59caca61f5069",
-        "converter": "pinfer-tools 0.2.0 6398cc8",
-        "converted": "2026-09-22",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1829,7 +2101,18 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 1.96
       },
-      "notes": "Xiaomi's SFT of Qwen3.5-9B (77B tokens, agentic/code/cyber/visual), MIT, released 2026-09-21; same tensors and shapes, so it rides the qwen35 arch. Ships as --type q4_k from bf16 (2026-09-22), scale search only (no qwen35 imatrix reference): 5754.0 MB, +1.96% vs q8_0 (t 1.88), +2.01% vs q6_k (t 1.99); q6_k (7374.4 MB) is -0.05% vs q8_0 and was not taken. Its own chat template, 'mimo' (tok.chat 13): ChatML tokens, no newline between turns, nothing trimmed, every assistant turn <think>..</think>answer, and with thinking on the model writes its own <think> (prompt stops at the role line); with thinking off the prompt closes an empty block. Sampling defaults are Xiaomi's generation_config alone (0.6 / 0.95 / 20). Its tokenizer.json drops the \\p{M} class from the pre-tokenizer regex (the Qwen2 pattern, flavour qwen2) and adds 7 audio/TTS tokens (vocab 248077); tokcheck 0 mismatches against it. Does not fit a 4 GB Pi 5; pi5-8gb only. Its checkpoint carries an image tower of its own (Xiaomi's SFT trained it; median 0.2% relative rms from Qwen3.5-9B's, 7.7-9.2% on the attention outputs and the merger), and the file leaves it out (2026-10-15): with it at q8_0 MiMo answers 78.8% of tests/visionset.py's 419 questions against Qwen3.5-9B's 90.5% (58 lost, 9 gained; scene text 52.6% against 75.6%, the OCR ladder 75.0% against 92.5%), and transformers' own bf16 MiMo answers the same 78.8%, so it is the model's and not the engine's. README, 'Qwen3.5's image encoder, measured on what it is for'."
+      "notes": "Xiaomi's SFT of Qwen3.5-9B (77B tokens, agentic/code/cyber/visual), MIT, released 2026-09-21; same tensors and shapes, so it rides the qwen35 arch. Ships as --type q4_k from bf16 (2026-09-22), scale search only (no qwen35 imatrix reference): 5754.0 MB, +1.96% vs q8_0 (t 1.88), +2.01% vs q6_k (t 1.99); q6_k (7374.4 MB) is -0.05% vs q8_0 and was not taken. Its own chat template, 'mimo' (tok.chat 13): ChatML tokens, no newline between turns, nothing trimmed, every assistant turn <think>..</think>answer, and with thinking on the model writes its own <think> (prompt stops at the role line); with thinking off the prompt closes an empty block. Sampling defaults are Xiaomi's generation_config alone (0.6 / 0.95 / 20). Its tokenizer.json drops the \\p{M} class from the pre-tokenizer regex (the Qwen2 pattern, flavour qwen2) and adds 7 audio/TTS tokens (vocab 248077); tokcheck 0 mismatches against it. Does not fit a 4 GB Pi 5; pi5-8gb only. Its checkpoint carries an image tower of its own (Xiaomi's SFT trained it; median 0.2% relative rms from Qwen3.5-9B's, 7.7-9.2% on the attention outputs and the merger), and the file leaves it out (2026-10-15): with it at q8_0 MiMo answers 78.8% of tests/visionset.py's 419 questions against Qwen3.5-9B's 90.5% (58 lost, 9 gained; scene text 52.6% against 75.6%, the OCR ladder 75.0% against 92.5%), and transformers' own bf16 MiMo answers the same 78.8%, so it is the model's and not the engine's. README, 'Qwen3.5's image encoder, measured on what it is for'.",
+      "sampling": {
+        "defaults": {
+          "temperature": 0.6,
+          "top_p": 0.95,
+          "top_k": 20,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "MiMo-V2.6-Distill-Qwen-9B generation_config.json: temperature 0.6, top_p 0.95, top_k 20. The card recommends nothing beyond it and names no penalty, so repeat 1.0 and presence 0 (transformers' own defaults)."
+      }
     },
     {
       "id": "smollm2-1.7b",
@@ -1870,8 +2153,8 @@
         },
         "imatrix": "smollm2-1.7b.npz",
         "payload_sha256": "40763b04448eb12c5dd8b537211b15e5fe316cc73ec75a55def0ca84d840dbbc",
-        "converter": "pinfer-tools 0.2.0 2cdbf8d",
-        "converted": "2026-09-17",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1894,7 +2177,15 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 2.42
       },
-      "notes": "Ships as --type q4_k with an importance matrix (2026-09-17): 1119.9 MB, +2.42% vs q8_0, t 2.63 - the size of the q4_1 it started from (1115.2, +13.56%) at a fifth of the cost, and 16% smaller than the promoted q4_1 (1335.4, +4.11%). A 2024 model kept where it is easy."
+      "notes": "Ships as --type q4_k with an importance matrix (2026-09-17): 1119.9 MB, +2.42% vs q8_0, t 2.63 - the size of the q4_1 it started from (1115.2, +13.56%) at a fifth of the cost, and 16% smaller than the promoted q4_1 (1335.4, +4.11%). A 2024 model kept where it is easy.",
+      "sampling": {
+        "defaults": {
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "As smollm2-135m: the card names nothing."
+      }
     },
     {
       "id": "smollm2-135m",
@@ -1934,8 +2225,8 @@
         },
         "imatrix": null,
         "payload_sha256": "90f962eb0ee5fd302acd9e3893b200235bec4830fc5ca390f4d8d8271456cd9e",
-        "converter": "pinfer-tools 0.2.0 bfcae00",
-        "converted": "2026-09-16",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1958,7 +2249,15 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 0.61
       },
-      "notes": "Promoted to --type q8_0 on 2026-09-16. q4_1 from bf16 cost +23.24% of perplexity against an f32 build of the same checkpoint (t 11.62), and this model exists to be small, not to be cheap per byte. syl-demo, three alternating pairs: decode 94.4 -> 71.0 tok/s (-24.8%), prefill UNCHANGED at 812 -> 817 (a compute-bound prefill pays nothing for q8_0's trivial unpack), file 99.5 -> 146.5 MB. Still the fastest file in the fleet by a wide margin."
+      "notes": "Promoted to --type q8_0 on 2026-09-16. q4_1 from bf16 cost +23.24% of perplexity against an f32 build of the same checkpoint (t 11.62), and this model exists to be small, not to be cheap per byte. syl-demo, three alternating pairs: decode 94.4 -> 71.0 tok/s (-24.8%), prefill UNCHANGED at 812 -> 817 (a compute-bound prefill pays nothing for q8_0's trivial unpack), file 99.5 -> 146.5 MB. Still the fastest file in the fleet by a wide margin.",
+      "sampling": {
+        "defaults": {
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "SmolLM2 card and generation_config.json name no recommended sampling values (the usage example passes temperature 0.2, top_p 0.9, as an example rather than a recommendation): temperature and top_p are the engine's defaults, repeat 1.0 / presence 0 written explicitly."
+      }
     },
     {
       "id": "smollm2-360m",
@@ -1998,8 +2297,8 @@
         },
         "imatrix": null,
         "payload_sha256": "818276721cfc35619094a0ac5939956a1afcf80a11c05a442ec0546a9e18a511",
-        "converter": "pinfer-tools 0.2.0 bfcae00",
-        "converted": "2026-09-16",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -2022,7 +2321,15 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 0.45
       },
-      "notes": "Promoted to --type q8_0 on 2026-09-16, the least favourable of the three: -28.2% of decode (40.0 -> 28.7 tok/s) and +55% of file to buy back +13.44% of perplexity, where the 135M and the Granite 350M buy 23% and 45% for a similar cost. Prefill unchanged. Revisit first if the rule is ever tightened."
+      "notes": "Promoted to --type q8_0 on 2026-09-16, the least favourable of the three: -28.2% of decode (40.0 -> 28.7 tok/s) and +55% of file to buy back +13.44% of perplexity, where the 135M and the Granite 350M buy 23% and 45% for a similar cost. Prefill unchanged. Revisit first if the rule is ever tightened.",
+      "sampling": {
+        "defaults": {
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "As smollm2-135m: the card names nothing."
+      }
     },
     {
       "id": "smollm3-3b",
@@ -2063,8 +2370,8 @@
         },
         "imatrix": "smollm3-3b.npz",
         "payload_sha256": "44bcb7344aac1d2de73f41c2913ad838995a7c376b6065adf51deb2bc3be2300",
-        "converter": "pinfer-tools 0.2.0 2cdbf8d",
-        "converted": "2026-09-17",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -2087,7 +2394,17 @@
         "reference_max_logit_diff": 0.0056,
         "ppl_vs_f32_pct": 1.08
       },
-      "notes": "NoPE is one parameter on the llama arch (nope_interval). Ships as --type q4_k with an importance matrix (2026-09-17): 2021.8 MB, +1.08% vs q8_0, t 1.25 - within noise - 1% smaller than the q4_1 it started from (2042.2, +5.60%) and 16% smaller than the promoted q4_1 (2413.8, +0.72%). Writes today's date into the system turn. -c 2048 on a 4 GB board."
+      "notes": "NoPE is one parameter on the llama arch (nope_interval). Ships as --type q4_k with an importance matrix (2026-09-17): 2021.8 MB, +1.08% vs q8_0, t 1.25 - within noise - 1% smaller than the q4_1 it started from (2042.2, +5.60%) and 16% smaller than the promoted q4_1 (2413.8, +0.72%). Writes today's date into the system turn. -c 2048 on a 4 GB board.",
+      "sampling": {
+        "defaults": {
+          "temperature": 0.6,
+          "top_p": 0.95,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "SmolLM3 card: 'We recommend setting temperature=0.6 and top_p=0.95 in the sampling parameters'; generation_config.json says the same. No penalty named, so repeat 1.0, presence 0."
+      }
     },
     {
       "id": "spark-x2.5-1.7b",
@@ -2127,8 +2444,8 @@
         },
         "imatrix": "spark-x2.5-1.7b.npz",
         "payload_sha256": "8474638a9a90a4a875a8fbc1af8622e52175dd4359a7086516ee692c10d023c7",
-        "converter": "pinfer-tools 0.2.0 d91d6ca",
-        "converted": "2026-09-17",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -2151,7 +2468,18 @@
         "reference_max_logit_diff": 0.008,
         "ppl_vs_f32_pct": 0.19
       },
-      "notes": "Three layers in four are a 512-position sliding ring and stop growing. Ships as --type q6_k --imatrix from bf16 (2026-09-17): 1405.7 MB, +0.19% vs q8_0, t 0.31 - indistinguishable - at +18% over the q4_1 (1189.8, +5.73%) it replaced. The spark reference collects its own imatrix now (ref_spark). No 4-bit Spark is shippable: q4_k without the imatrix is +9.62%/+12.06%, WITH it +16.45% (t 2.45 worse than without), and a class splice puts +12.02% on attention alone and +7.01% on the MLP alone, nearly additive - broad sensitivity to 16 levels, not one class, and not an engine bug (engine matches the float64 reference; PN_NO_I8 reproduces it). syl-demo: see pi5."
+      "notes": "Three layers in four are a 512-position sliding ring and stop growing. Ships as --type q6_k --imatrix from bf16 (2026-09-17): 1405.7 MB, +0.19% vs q8_0, t 0.31 - indistinguishable - at +18% over the q4_1 (1189.8, +5.73%) it replaced. The spark reference collects its own imatrix now (ref_spark). No 4-bit Spark is shippable: q4_k without the imatrix is +9.62%/+12.06%, WITH it +16.45% (t 2.45 worse than without), and a class splice puts +12.02% on attention alone and +7.01% on the MLP alone, nearly additive - broad sensitivity to 16 levels, not one class, and not an engine bug (engine matches the float64 reference; PN_NO_I8 reproduces it). syl-demo: see pi5.",
+      "sampling": {
+        "defaults": {
+          "temperature": 1,
+          "top_p": 0.95,
+          "top_k": 0,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "Spark-X2.5 card: 'The recommended sampling parameters for Spark-X2.5 are temperature=1.0, top_p=0.95, and top_k=-1' (all evaluations in thinking mode); generation_config.json adds repetition_penalty 1.0 and presence_penalty 0. top_k -1 is written as 0 (off)."
+      }
     },
     {
       "id": "spark-x2.5-4b",
@@ -2192,8 +2520,8 @@
         },
         "imatrix": "spark-x2.5-4b.npz",
         "payload_sha256": "42d64a5c65913e145cdafe07cbee2edbb592715d9ebb32d3516fbc1be43da87a",
-        "converter": "pinfer-tools 0.2.0 dbd1882",
-        "converted": "2026-09-22",
+        "converter": "pinfer-tools 0.2.0 489b38f",
+        "converted": "2026-10-18",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -2216,7 +2544,18 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 4.33
       },
-      "notes": "Ships as --type q4_k --imatrix from bf16 (2026-09-23): 2676.0 MB, +4.33% vs q8_0 (t 3.95) - the plain q4_1 it replaces to the digit (+4.26%, t 3.27; the two paired +0.06%, t 0.05) at 50 MB less. Spark is sensitive at sixteen levels in every tensor class (see spark-x2.5-1.7b), so no 4-bit build gets under the ~3% line: scale-search q4_k is +5.24%. q6_k+imatrix is +0.64% (t 1.66) and q6_k +1.07%, but 3381.6 MB does not stay cached on a 4 GB board. The imatrix helps both K rungs here (-0.87% at q4_k, -0.43% at q6_k), where on the 1.7B it hurt q4_k. pi5-8gb, five --no-warm runs after a cold read, spread under 1.5%, against the q4_1 benched alongside: decode 4.59 -> 4.73 tok/s (+3.1%), prefill 31.9 -> 30.1 (-5.6%), peak RSS 2.81 GB. The q4_1 is kept at models/experiments/spark-x2.5-4b-q4_1.pnf."
+      "notes": "Ships as --type q4_k --imatrix from bf16 (2026-09-23): 2676.0 MB, +4.33% vs q8_0 (t 3.95) - the plain q4_1 it replaces to the digit (+4.26%, t 3.27; the two paired +0.06%, t 0.05) at 50 MB less. Spark is sensitive at sixteen levels in every tensor class (see spark-x2.5-1.7b), so no 4-bit build gets under the ~3% line: scale-search q4_k is +5.24%. q6_k+imatrix is +0.64% (t 1.66) and q6_k +1.07%, but 3381.6 MB does not stay cached on a 4 GB board. The imatrix helps both K rungs here (-0.87% at q4_k, -0.43% at q6_k), where on the 1.7B it hurt q4_k. pi5-8gb, five --no-warm runs after a cold read, spread under 1.5%, against the q4_1 benched alongside: decode 4.59 -> 4.73 tok/s (+3.1%), prefill 31.9 -> 30.1 (-5.6%), peak RSS 2.81 GB. The q4_1 is kept at models/experiments/spark-x2.5-4b-q4_1.pnf.",
+      "sampling": {
+        "defaults": {
+          "temperature": 1,
+          "top_p": 0.95,
+          "top_k": 0,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "Spark-X2.5 card: as the 1.7B."
+      }
     }
   ]
 }

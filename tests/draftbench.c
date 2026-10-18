@@ -103,8 +103,7 @@ int main(int argc, char **argv) {
          * has one, and none in JSON mode, which repeats its keys by design */
         pn_sampler_cfg sc = { .temperature = temp, .top_p = 0.95f,
                               .repeat_last_n = 256, .seed = seed };
-        sc.repeat_penalty = json ? 1.0f : 1.05f;
-        sc.repeat_penalty = pn_gen_default(&m, thinking, "repeat", sc.repeat_penalty, NULL);
+        sc.repeat_penalty = pn_gen_default(&m, thinking, "repeat", 1.0f, NULL);
 
         double ms[32];
         int n_out = 0;

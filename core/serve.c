@@ -398,7 +398,7 @@ static void req_parse(pn_json_doc *d, pn_json_node *root, const server *sv, req 
      * intent example's test set at 1.0. The file's own value still wins. */
     r->sc.repeat_penalty = (float)pn_json_num(d, root, "repeat_penalty",
                                   pn_json_num(d, root, "repetition_penalty",
-                                              GDEF("repeat", r->json_mode ? 1.0 : 1.05)));
+                                              GDEF("repeat", 1.0)));
     r->sc.repeat_last_n  = 256;
     r->sc.presence_penalty = (float)pn_json_num(d, root, "presence_penalty",
                                                 GDEF("presence", 0));
