@@ -749,6 +749,14 @@ void        pn_sampler_free(pn_sampler *s);
  * other no total changes. `repeat` and `presence` get the two penalties, which
  * is how far the sampler may lower a logit before it weighs it. */
 float pn_sampler_tail_temp(const pn_sampler *s, float *repeat, float *presence);
+
+/* While `hold` is set the repetition penalty is not applied; the history
+ * keeps filling, so the answer that follows is penalised against the
+ * reasoning it just wrote, as it would be anywhere else. The tail bound above
+ * keeps reporting the configured penalty, which is the worst case the head's
+ * shortlist has to be safe against. core/generate.c sets it from the think
+ * block's state before each draw; the reason and the numbers are there. */
+void pn_sampler_hold_repeat(pn_sampler *s, int hold);
 int32_t     pn_sample(pn_sampler *s, float *logits);
 void        pn_sampler_accept(pn_sampler *s, int32_t tok);
 /* Undo up to PN_CHUNK accepts: both the repetition ring and the presence

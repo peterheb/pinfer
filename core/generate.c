@@ -631,6 +631,24 @@ static int32_t draw(pn_gen *g, float *logits, int *data) {
     else if (masked) pn_tool_mode_mask(g->tm, logits);
     if (gate >= 0) logits[gate] = gate_logit;
     if (tools_none(g) && pn_tool_mode_opener(g->tm) >= 0) logits[pn_tool_mode_opener(g->tm)] = -INFINITY;
+    /* No repetition penalty inside a reasoning block. Reasoning repeats its
+     * own words by nature (a plan is restated, a budget re-added), and a
+     * penalty over the last 256 tokens pushes a reasoner off its own thread
+     * rather than off a loop: 8 open prompts x 2 seeds, cap 3000, 2026-10-18.
+     * LFM2.5-2.6B at its card's 1.1 hit the cap in 9 of 16 runs with 4
+     * blocks never closed (avx2); the same penalty held inside the block, 1
+     * cap and 0 unclosed, and a blanket 1.05 (the old engine default) 0 and 0.
+     * Where a card asks for no penalty, adding 1.05 derailed Qwen3.5-4B in 9
+     * of 16 runs against 5 (word lists, script mixing; 12 on a Ryzen 8840HS),
+     * MiniCPM5-2B in 4 against 1 and K2-Horizon-3.7B in 4 against 2; Gemma 4
+     * E2B/E4B and Granite 4.2 did not move, and only K2-Horizon-0.9B went the
+     * other way
+     * (one hard loop at 1.0, none at 1.05). The presence penalty is not held:
+     * Qwen's card gives its thinking-mode value for the block itself. The
+     * state is read per draw, after the previous token was classified, so a
+     * drafted step draws exactly what a plain one would (README, "Reasoning
+     * and the repetition penalty"). */
+    pn_sampler_hold_repeat(g->samp, g->th && g->th->in_block);
     int32_t s = pn_sample(g->samp, logits);
     *data = !masked || s == gate ? DATA_NONE : g->jm ? DATA_JSON : DATA_CALL;
     if (arms_tools(g, s)) {

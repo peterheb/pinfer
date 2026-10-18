@@ -721,7 +721,138 @@ reads them: file, then `PINFER_OPTS`, then the command line, and `-v` says
 which applied to each value. The server uses the file's values for any field
 a request leaves out. `pinfer-tools retag` rewrites the tables of an existing
 file at disk speed with the payload and its digest untouched, which is how
-the 22 files here got theirs without a reconversion.
+the files here got theirs without a reconversion.
+
+The two penalties are written to every chat file, 1.0 and 0 where the card
+names none, because an absent value used to fall through to the engine's own
+`repeat 1.05` over the last 256 tokens, and on a model that reasons at
+temperature 1.0 that was not a nudge: MiniCPM5-2B, `--think`, "how do I make
+vanilla ice cream?", seed 1 (2026-10-18, Ryzen 8840HS, Windows build of
+3517fc7) never closed its think block in 2500 tokens at 1.05 and drifted into
+word salad after about 800 ("stirring into a soft sprite"), where the same
+seed at 1.0 closed it at 961 tokens and stopped by itself at 1870 with a good
+recipe. The card asks for no penalty; the engine was adding one. Since
+2026-10-18 the engine's own fallback is 1.0 as well (what transformers and
+vLLM apply when nobody asks, so what every card's numbers were measured
+under), and it reaches only a file from before that date that carries no
+`gen.repeat`. A penalty applies where a card asks for one: LFM2.5's 1.05 and
+the 2.6B's 1.1. The thirty chat files as they ship, read back with
+`pinfer info`; `·` is a value the card does not name and the engine leaves
+off, and the last column says where the numbers came from:
+
+| file | temp | top_p | top_k | min_p | presence | repeat | thinking | from |
+|---|---|---|---|---|---|---|---|---|
+| gemma-4-e2b | 1 | 0.95 | 64 | · | 0 | 1 | same | card, 'Sampling Parameters' |
+| gemma-4-e4b | 1 | 0.95 | 64 | · | 0 | 1 | same | card, 'Sampling Parameters' |
+| granite-4.0-1b | · | · | · | · | 0 | 1 | same | card names nothing: engine's temp/top_p |
+| granite-4.0-350m | · | · | · | · | 0 | 1 | same | card names nothing: engine's temp/top_p |
+| granite-4.2-3b | 1 | 0.95 | · | · | 0 | 1 | same | card, 'Generation Parameters' |
+| granite-4.2-8b | 1 | 0.95 | · | · | 0 | 1 | same | card, 'Generation Parameters' |
+| k2-horizon-0.9b | 0.6 | 0.95 | · | · | 0 | 1 | same | card, 'Recommended settings' |
+| k2-horizon-3.7b | 1 | 0.95 | · | · | 0 | 1 | same | card, 'Recommended settings' |
+| lfm2.5-1.2b | 0.1 | · | 50 | · | 0 | 1.05 | same | card, 'Generation parameters' |
+| lfm2.5-2.6b | 0.1 | · | 50 | · | 0 | 1.1 | same | card, 'Generation parameters' |
+| lfm2.5-230m | 0.1 | · | 50 | · | 0 | 1.05 | same | card, 'Generation parameters' |
+| lfm2.5-350m | 0.1 | · | 50 | · | 0 | 1.05 | same | card, 'Generation parameters' |
+| lfm2.5-vl-1.6b | 0.1 | · | · | 0.15 | 0 | 1.05 | same | card, 'Generation parameters', text |
+| lfm2.5-vl-3b | 0.2 | · | 50 | · | 0 | 1 | same | card, 'Generation parameters', text |
+| lfm2.5-vl-450m | 0.1 | · | · | 0.15 | 0 | 1.05 | same | card, 'Generation parameters', text |
+| llama-3.2-1b | 0.6 | 0.9 | · | · | 0 | 1 | same | generation_config.json |
+| llama-3.2-3b | 0.6 | 0.9 | · | · | 0 | 1 | same | generation_config.json |
+| minicpm5-1b | 0.7 | 0.95 | · | · | 0 | 1 | temp 0.9, top_p 0.95 | card's sampling table |
+| minicpm5-2b | 1 | 0.95 | · | 0 | 0 | 1 | same | card's recommended set |
+| qwen3.5-0.8b | 1 | 1 | 20 | 0 | 2 | 1 | temp 1, top_p 0.95, top_k 20, min_p 0, presence 1.5, repeat 1 | card, 'Best Practices', text rows |
+| qwen3.5-2b | 1 | 1 | 20 | 0 | 2 | 1 | temp 1, top_p 0.95, top_k 20, min_p 0, presence 1.5, repeat 1 | card, 'Best Practices', text rows |
+| qwen3.5-4b | 0.7 | 0.8 | 20 | 0 | 1.5 | 1 | temp 1, top_p 0.95, top_k 20, min_p 0, presence 1.5, repeat 1 | card, 'Best Practices', text rows |
+| qwen3.5-9b-mimo26 | 0.6 | 0.95 | 20 | · | 0 | 1 | same | generation_config.json |
+| qwen3.5-9b | 0.7 | 0.8 | 20 | 0 | 1.5 | 1 | temp 1, top_p 0.95, top_k 20, min_p 0, presence 1.5, repeat 1 | card, 'Best Practices', text rows |
+| smollm2-1.7b | · | · | · | · | 0 | 1 | same | card names nothing: engine's temp/top_p |
+| smollm2-135m | · | · | · | · | 0 | 1 | same | card names nothing: engine's temp/top_p |
+| smollm2-360m | · | · | · | · | 0 | 1 | same | card names nothing: engine's temp/top_p |
+| smollm3-3b | 0.6 | 0.95 | · | · | 0 | 1 | same | card |
+| spark-x2.5-1.7b | 1 | 0.95 | 0 | · | 0 | 1 | same | card and generation_config.json |
+| spark-x2.5-4b | 1 | 0.95 | 0 | · | 0 | 1 | same | card and generation_config.json |
+
+Three files were wrong before this pass for a different reason: K2-Horizon-0.9B
+(a third-party GGUF whose template id was not mapped to its card, so it had no
+`gen.*` at all and ran at the engine's 0.7 where its card says 0.6) and the
+two Llama 3.2 files (converted before the converter wrote `gen.*`, so they
+ran at 0.7/0.95 where their `generation_config.json` says 0.6/0.9).
+
+**Reasoning and the repetition penalty.** The penalty is not applied inside
+a reasoning block (`core/generate.c`, `pn_sampler_hold_repeat`); the history
+keeps filling, so the answer that follows is penalised against the reasoning
+it just wrote, as anywhere else, and the presence penalty is untouched because
+Qwen's card gives its thinking-mode value for the block itself. Reasoning
+repeats its own words by nature: a plan is restated, a budget re-added, a
+recipe drafted twice. A penalty over the last 256 tokens there pushes the
+model off its own thread rather than off a loop, and the measurement below is
+what settled it (2026-10-18). Eight open prompts where words legitimately
+repeat (a recipe, two explanations, a short story, a trip plan, a soup, a
+moving-day schedule, dog training), two seeds each, every model with
+`--think`, cap 3000 tokens, the file's card values for everything but the
+penalty: (a) the card's repetition penalty as the file carries it, (b) 1.05
+everywhere, the engine's old default, and for the one card that asks for a
+penalty, LFM2.5-2.6B's 1.1, (c) that penalty held inside the block.
+`cap` is runs that hit 3000 tokens, `unclosed` the ones still reasoning at
+the cap, `think` the median reasoning tokens, and `derailed` the runs read as
+broken: an unclosed block, a hard loop (one eight-word window five or more
+times), or script mixing in an English answer (Chinese or Cyrillic breaking
+in). Granite 4.2, K2-Horizon-0.9B and MiniCPM5 ran on a Ryzen 8840HS
+(Windows x64, 489b38f); Qwen3.5-0.8B/2B, K2-Horizon-3.7B and Gemma 4 E2B on
+the Spark's 20 Arm cores (neon-dp); Qwen3.5-4B, Gemma 4 E4B and LFM2.5-2.6B on
+a Ryzen 9950X (avx2), where the (b) column of Qwen3.5-4B was also taken on
+the 8840HS: 16 of 16 capped, 11 unclosed, 12 derailed there.
+
+| model | penalty | cap | unclosed | think | derailed |
+|---|---|---|---|---|---|
+| MiniCPM5-2B | (a) 1.0, card | 1 | 0 | 146 | 1 |
+| | (b) 1.05 | 4 | 3 | 124 | 4 |
+| MiniCPM5-1B | (a) 1.0, card | 1 | 0 | 170 | 0 |
+| | (b) 1.05 | 0 | 0 | 165 | 1 |
+| K2-Horizon-0.9B | (a) 1.0, card | 5 | 1 | 378 | 1 |
+| | (b) 1.05 | 3 | 0 | 590 | 0 |
+| K2-Horizon-3.7B | (a) 1.0, card | 6 | 2 | 1108 | 2 |
+| | (b) 1.05 | 9 | 3 | 1540 | 4 |
+| Qwen3.5-0.8B | (a) 1.0, card | 7 | 2 | 1974 | 2 |
+| | (b) 1.05 | 6 | 1 | 1443 | 2 |
+| Qwen3.5-2B | (a) 1.0, card | 14 | 5 | 2690 | 5 |
+| | (b) 1.05 | 11 | 5 | 2410 | 6 |
+| Qwen3.5-4B | (a) 1.0, card | 7 | 5 | 1847 | 5 |
+| | (b) 1.05 | 14 | 8 | 2846 | 9 |
+| Granite 4.2 3B | (a) 1.0, card | 4 | 0 | 241 | 0 |
+| | (b) 1.05 | 4 | 0 | 324 | 0 |
+| Gemma 4 E2B | (a) 1.0, card | 0 | 0 | 614 | 0 |
+| | (b) 1.05 | 0 | 0 | 605 | 0 |
+| Gemma 4 E4B | (a) 1.0, card | 0 | 0 | 655 | 0 |
+| | (b) 1.05 | 0 | 0 | 691 | 0 |
+| LFM2.5-2.6B | (a) 1.1, card, everywhere | 9 | 4 | 2309 | 4 |
+| | (b) 1.05 everywhere | 0 | 0 | 1358 | 0 |
+| | (c) 1.1 outside the block only | 1 | 0 | 1096 | 0 |
+
+Three things in it. Where a card asks for no penalty, adding one did not help
+the thinking: it derailed Qwen3.5-4B in 9 runs against 5 (reasoning that
+decays into word lists — "wallpaper desktop wallpaper home office workspace
+living room" — or into Chinese), MiniCPM5-2B in 4 against 1 (the vanilla ice
+cream failure that started this, reproduced on three more prompts) and
+K2-Horizon-3.7B in 4 against 2, and it lengthened the reasoning of every
+model whose block it did not break. Only K2-Horizon-0.9B went the other way,
+one hard loop at 1.0 ("Highland Plateau" region of the "Highland Plateau"
+region of ...) that 1.05 prevented; the card's value stays, because a global
+penalty that fixes one 0.9B and breaks a 4B is not a default, and `--repeat
+1.05` is one flag away. Where a card does ask for a penalty, applying it
+inside the block is what hurts: LFM2.5-2.6B at its own 1.1 reasoned to the
+cap in 9 of 16 runs and never closed 4 of them, where the same 1.1 held
+inside the block (c) capped once and closed every block, as a blanket 1.05
+did; (c) keeps the card's value where the card meant it, the answer, so it is
+the form that ships. The Granite and schedule-prompt cap hits in both columns
+are long legitimate answers (hour-by-hour tables), not derailments, and Gemma
+4 did not move at all. A drafted step draws exactly what a plain one would:
+the state is read per draw, after the previous token was classified, and
+`--draft 0` against the default is byte-identical with fp32 activations
+(`PN_NO_I8=1`), as it was before the change. On the 8840HS run of MiniCPM5-2B
+that reported the bug, the fix is the file carrying `gen.repeat 1.0`; this
+hold is what keeps a card's penalty from doing the same thing.
 
 **Reasoning has a budget.** `--think-budget N` (`think_budget` on a request)
 closes the block for the model after N reasoning tokens with the phrasing

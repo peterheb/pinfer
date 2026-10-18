@@ -69,7 +69,8 @@ FAMILY_NAMES = {"qwen3.5": "Qwen3.5", "qwen3.5-large": "Qwen3.5",
                 "lfm2.5": "LFM2.5", "lfm2.5-think": "LFM2.5",
                 # Xiaomi's distill is the 9B with more training: Qwen3.5's
                 # family, its own vendor, template and licence
-                "mimo": "Qwen3.5", "gemma4": "Gemma 4"}
+                "mimo": "Qwen3.5", "gemma4": "Gemma 4",
+                "k2-horizon": "K2-Horizon", "k2-horizon-0.9b": "K2-Horizon"}
 
 # Matched against the model name in order, so the longer prefix of a pair wins:
 # every LFM2.5 name contains "lfm2", and Granite 4.0 is not in the table above.

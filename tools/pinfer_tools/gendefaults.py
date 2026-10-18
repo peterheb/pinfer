@@ -21,6 +21,17 @@ saying "no min-p" — MiniCPM5's says it in as many words, because llama.cpp's
 default of 0.05 makes that model repeat itself — and a file with no `gen.min_p`
 at all is a card that did not say.
 
+The two penalties are the exception: every file gets a `gen.repeat` and a
+`gen.presence`, and a card that names neither gets 1.0 and 0, which is what
+transformers and vLLM apply when nobody asks and so what every vendor measured
+their model at. Omission used to hand these files the engine's 1.05 over the
+last 256 tokens, and on a model that reasons at temperature 1.0 that is not a
+nudge: MiniCPM5-2B with `--think` on "how do I make vanilla ice cream?" (seed
+1) never closed its think block in 2500 tokens at 1.05 and drifted into word
+salad after ~800, while 1.0 closed it at 961 and stopped at 1870 with a good
+recipe (README, "Sampling defaults come from the file"). A penalty only
+applies where a card asks for one.
+
 `do_sample` and `max_new_tokens` are ignored where a json has them: the first
 is a mode rather than a setting, and the second is the caller's to choose.
 """
@@ -86,6 +97,9 @@ CARDS = {
         "base": {"temperature": 0.7, "top_p": 0.95},
         "think": {"temperature": 0.9, "top_p": 0.95},
     },
+    # The 2B's card also says "if you encounter repetitive outputs, try
+    # repetition_penalty=1.05": a remedy, not the recommendation, so the file
+    # carries the recommendation and `--repeat 1.05` stays the user's to add.
     "minicpm5-2b": {
         "base": {"temperature": 1.0, "top_p": 0.95, "min_p": 0.0},
     },
@@ -111,13 +125,19 @@ CARDS = {
     "lfm2.5-vl-3b": {
         "base": {"temperature": 0.2, "top_k": 50, "repeat": 1.0},
     },
-    # K2-Horizon's card: "Recommended settings: reasoning_effort='high',
-    # temperature=1.0, top_p=0.95, and at least 32,768 output tokens", said
-    # again under its own "Sampling parameters" heading. Its
+    # K2-Horizon's cards: "Recommended settings: reasoning_effort='high',
+    # temperature=1.0, top_p=0.95, and at least 32,768 output tokens" on the
+    # 3.7B, said again under its own "Sampling parameters" heading; the 0.9B's
+    # card says the same sentence with temperature=0.6. Their
     # generation_config.json carries only the token ids, so the card is all
     # there is. The model always reasons, so there is one set and no "think".
+    # The two sizes have two templates (the 0.9B's vocabulary has no bos), so
+    # the template id tells them apart; the 0.9B GGUF's name does not say.
     "k2-horizon": {
         "base": {"temperature": 1.0, "top_p": 0.95},
+    },
+    "k2-horizon-0.9b": {
+        "base": {"temperature": 0.6, "top_p": 0.95},
     },
     # Gemma 4's card, "Sampling Parameters": "Use the following standardized
     # sampling configuration across all use cases: temperature=1.0, top_p=0.95,
@@ -156,6 +176,7 @@ def family(arch, chat, name=""):
             return "lfm2"
         return "lfm2.5"
     return {tokblob.CHAT_K2: "k2-horizon",
+            tokblob.CHAT_K2_NOBOS: "k2-horizon-0.9b",
             tokblob.CHAT_GRANITE42: "granite4.2",
             tokblob.CHAT_SMOLLM3: "smollm3",
             tokblob.CHAT_GEMMA4: "gemma4",
@@ -192,6 +213,9 @@ def resolve(arch, chat, name="", src_dir=None):
     card = CARDS.get(family(arch, chat, name), {})
     base = from_generation_config(src_dir)
     base.update(card.get("base", {}))
+    # a card that names no penalty asked for none (see the module docstring)
+    base.setdefault("repeat", 1.0)
+    base.setdefault("presence", 0.0)
     out = [("gen." + k, base[k]) for k in KEYS if k in base]
     think = card.get("think", {})
     out += [("gen.think." + k, think[k]) for k in KEYS if k in think]
