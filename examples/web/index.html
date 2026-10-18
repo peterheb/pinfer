@@ -102,7 +102,7 @@ a { color: var(--accent); }
 #menu { display: none; }
 
 .scroll { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; }
-.thread { max-width: var(--measure); margin: 0 auto; padding: 1rem 1rem 2rem; display: flex; flex-direction: column; gap: 1.25rem; }
+.thread { width: 100%; max-width: var(--measure); margin: 0 auto; padding: 1rem 1rem 2rem; display: flex; flex-direction: column; gap: 1.25rem; }
 
 .empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
   gap: .4rem; color: var(--fg-2); text-align: center; padding: 2rem 1rem; }
@@ -157,7 +157,7 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
 
 /* composer */
 .dock { padding: 0 1rem calc(1rem + env(safe-area-inset-bottom)); }
-.composer { max-width: var(--measure); margin: 0 auto; background: var(--bg); border: 1px solid var(--line);
+.composer { width: 100%; max-width: var(--measure); margin: 0 auto; background: var(--bg); border: 1px solid var(--line);
   border-radius: var(--radius); box-shadow: var(--shadow); padding: .6rem .6rem .5rem .9rem; }
 .composer:focus-within { border-color: var(--fg-3); }
 .composer textarea { width: 100%; border: 0; outline: 0; resize: none; background: none;
@@ -313,7 +313,8 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
     <label><span>Temperature <span class="val" id="tempv" title="click to go back to the file's default"></span></span>
       <input type="range" id="temp" min="0" max="2" step="0.05">
       <span class="hint">unset means the model file's own default applies, which is the point</span></label>
-    <label>Max tokens <input type="number" id="maxtok" min="16" step="64"></label>
+    <label>Max tokens <input type="number" id="maxtok" min="16" step="64" placeholder="until the model stops">
+      <span class="hint">unset lets the reply run until the model stops, with the context as the bound</span></label>
     <label>Think budget <input type="number" id="budget" min="0" step="64" placeholder="from the effort level">
       <span class="hint" id="budgethint"></span></label>
     <label class="row">Theme <select id="theme"><option value="">system</option><option value="light">light</option><option value="dark">dark</option></select></label>
@@ -354,7 +355,7 @@ const store = {
 // served by `pinfer serve` itself, the server is wherever the page came from
 const here = /^https?:/.test(location.protocol) ? location.origin : "http://127.0.0.1:8000";
 const settings = Object.assign({
-  url: here, system: "", temp: null, maxtok: 1024, budget: null,
+  url: here, system: "", temp: null, maxtok: null, budget: null,
   json: false, level: "medium", theme: ""
 }, store.get("settings", {}));
 let chats = store.get("chats", []);      // [{id,title,created,msgs:[{role,content,images?,reasoning?,meta?}]}]
@@ -440,7 +441,7 @@ function msgEl(m) {
     d.lastChild.hidden = !m.content;
   } else {
     d.innerHTML = '<svg class="avatar"><use href="#logo"/></svg><div class="col">' +
-      '<details class="think" hidden><summary></summary><div class="t"></div></details>' +
+      '<details class="think" open hidden><summary></summary><div class="t"></div></details>' +
       '<div class="body"></div><div class="meta"></div></div>';
     paint(d, m);
   }
@@ -512,7 +513,7 @@ function renderControls() {
 }
 function applySettings() {
   $("url").value = settings.url; $("system").value = settings.system;
-  $("maxtok").value = settings.maxtok; $("budget").value = settings.budget ?? "";
+  $("maxtok").value = settings.maxtok ?? ""; $("budget").value = settings.budget ?? "";
   $("theme").value = settings.theme;
   $("temp").value = settings.temp ?? 0.7;
   $("tempv").textContent = settings.temp == null ? "file default" : settings.temp.toFixed(2);
@@ -675,7 +676,8 @@ async function wire(m) {
 
 /* ------------------------------------------------------------- request -- */
 function request(msgs) {
-  const b = { messages: msgs, stream: true, max_tokens: settings.maxtok };
+  const b = { messages: msgs, stream: true };
+  if (settings.maxtok) b.max_tokens = settings.maxtok;
   if (settings.system) b.messages = [{ role: "system", content: settings.system }].concat(msgs);
   const mode = model ? model.reasoning : "none";
   if (mode === "switch") b.enable_thinking = settings.level !== "off";
@@ -815,7 +817,7 @@ $("closeset").onclick = () => { $("drawer").hidden = true; };
 $("drawer").addEventListener("click", e => { if (e.target === $("drawer")) $("drawer").hidden = true; });
 $("url").onchange = () => { settings.url = $("url").value.trim(); saveSettings(); probe(); };
 $("system").onchange = () => { settings.system = $("system").value; saveSettings(); };
-$("maxtok").onchange = () => { settings.maxtok = Number($("maxtok").value) || 1024; saveSettings(); };
+$("maxtok").onchange = () => { settings.maxtok = Number($("maxtok").value) || null; saveSettings(); };
 $("budget").onchange = () => { settings.budget = Number($("budget").value) || null; saveSettings(); };
 $("theme").onchange = () => { settings.theme = $("theme").value; saveSettings(); applySettings(); };
 $("temp").oninput = () => { settings.temp = Number($("temp").value); saveSettings(); applySettings(); };
