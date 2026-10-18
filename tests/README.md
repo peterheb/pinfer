@@ -246,6 +246,12 @@ widened between `<|image>` and `<image|>`, the stop tokens, and the budget
 as `--max-tokens` (the processor's `max_soft_tokens`, 280 by default)
 rather than `--max-pixels`.
 
+And LFM2.5-VL: Lfm2VlImageProcessor's tiles, markers and thumbnail, the
+template's `<image>` widened between `<|image_start|>` and `<|image_end|>`,
+and `--max-tokens` in the engine's sense, tiles and thumbnail together
+(256 never tiles; 2816 is the checkpoint's processor). It needs
+torchvision, which transformers' processor for it requires.
+
 **`visionembed.py`** — EmbeddingGemma 2's image embeddings against
 sentence-transformers (`ref`, once, needs torch), and through `pinfer embed
 --image` and `/v1/embeddings` content parts (`check`, standard library, in

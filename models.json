@@ -873,6 +873,222 @@
       "notes": "Shipping build is Liquid's quantization-aware-distilled Q4_0, repacked exactly (Q4_0 is d(q-8), q4_1 is qD+M, so D=d and M=-8d). The alternative was MEASURED AND REJECTED on 2026-09-16: the same repo's Q4_K_M at --type q6_k is 9.6% smaller and scores ppl 172.53 against QAD's 45.03, +283.18% at t 24.47. The vendor's own Q8_0 GGUF scores 57.88, 28.56% WORSE than QAD at t 10.74, so QAD is a distilled model rather than a quantization of the same weights and there is no common f32 ancestor to ladder against. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 234.7 MB (was 252.6), identical logits (md5, paired nll +0.00% t 0.00). syl-demo: 389.3 prefill / 51.4 decode tok/s, +7.3% decode over the q4_1 repack on the same board; pi5c ABBA x3 -5.34% of a decode token."
     },
     {
+      "id": "lfm2.5-vl-1.6b",
+      "name": "LFM2.5-VL-1.6B",
+      "family": "LFM2.5",
+      "vendor": "Liquid AI",
+      "parameters": "1.6B (1.2B text, 400M SigLIP2 so400m)",
+      "arch": "lfm2",
+      "release_date": "2026-01-05",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "LiquidAI/LFM2.5-VL-1.6B",
+        "vendor_repo": "LiquidAI/LFM2.5-VL-1.6B",
+        "file": "model.safetensors",
+        "revision": "919fde3d022e3f90a4716006f993938ee8c2eb97",
+        "sha256": "7fc7458e4382fc6e558cfdda45857fbf9ab5b40a8bf199c9cd073003b14ac26d",
+        "url": "https://huggingface.co/LiquidAI/LFM2.5-VL-1.6B/blob/919fde3d022e3f90a4716006f993938ee8c2eb97/model.safetensors",
+        "card": "https://huggingface.co/LiquidAI/LFM2.5-VL-1.6B",
+        "gated": false
+      },
+      "license": {
+        "id": "other",
+        "name": "lfm1.0",
+        "credit": "Liquid AI"
+      },
+      "build": {
+        "file": "lfm2.5-vl-1.6b.pnf",
+        "weight_type": "q4_k",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_k --lmhead q6_k --vision-type q8_0",
+        "size_bytes": 1223780800,
+        "size_mb": 1223.8,
+        "bytes_by_type": {
+          "f32": 3315328,
+          "q4_k": 428212224,
+          "q6_k": 335462400,
+          "q8_0": 455234048
+        },
+        "imatrix": null,
+        "payload_sha256": "aacf59aae289bd513142f3d8f4014836b67e1a85830058653e14bdaa3582094c",
+        "converter": "pinfer-tools 0.2.0 ad1337e",
+        "converted": "2026-10-18",
+        "pinfer_min": "0.2.0",
+        "vision": {
+          "weight_type": "q8_0",
+          "max_tokens": 256,
+          "bytes": 458030208,
+          "reason": "q8_0: +0.15% nll against the f32 tower (t 3.82, 220 images, 23596 answer tokens sampled from transformers fp32), 6 answers lost and 1 gained of 419 against transformers fp32 (p 0.13, the engine's f32 text included). so400m is 1152 wide, so a K row does not fit: q6_k falls back to q8_0 and q4_k to q4_1, which is +3.55% (t 9.41) and slower on pi5c (5.80 s against 5.52 s to encode 234 tokens). Budget 256, one crop that never tiles; --image-tokens 2816 is the checkpoint's own processor (2-10 tiles of 512x512 and a thumbnail), measured with transformers fp32 greedy on 419 questions: 85.4% -> 87.1%, scene text 71.8% -> 80.8% (4 lost / 11 gained, p 0.12), for 58.1 s a 1024x768 picture on pi5c (43.7 encode + 14.4 prefill) against 7.4 s. README, 'LFM2.5-VL, measured on what it is for'."
+        }
+      },
+      "geometry": {
+        "layers": 16,
+        "hidden": 2048,
+        "vocab": 64400,
+        "max_seq_len": 128000,
+        "kv_kb_per_token": 12.0
+      },
+      "pi5": {
+        "read_mb_per_token": 762.3,
+        "prefill_tok_s": 130.1,
+        "decode_tok_s": 16.5,
+        "decode_two_stage_tok_s": 17.7,
+        "context": 2048,
+        "measured": "2026-10-18"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": 1.38
+      },
+      "notes": "A chat model with an image tower: LFM2.5-VL's text half (LFM2's hybrid of short convolutions and GQA) and SigLIP2 NaFlex with LFM2-VL's 2x2-unshuffle GELU projector (arch/lfm2_vision.c). The text half has the shape of an LFM2.5 text model but not its weights (README, 'LFM2.5-VL, measured on what it is for'), and no VL repo has a QAD-Q4_0 GGUF, so it is quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no lfm2 reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +1.27% after a picture against f32 text on the q8_0 tower (t 6.62), +1.38% on prose (t 5.14); q6_k -0.03% (t -0.57) at 962 MB of text and 13.6 tok/s; q8_0 +0.03% at 1245 MB and 10.5 tok/s. Greedy: 84.0% right against f32 text's 84.2% (4 lost / 3 gained). The f32 file reads +0.001% (t 0.82) against transformers' own nll. Card sampling in the file: temperature 0.1, min_p 0.15, repeat 1.05. The chat template is an older revision with no tool-call rendering; tools are rendered as the LFM2.5 text template does. pi5c, 2026-10-18, page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0: a 1024x768 picture (234 tokens) 5.52 s to encode, 7.4 s to the first token; the encoder's attention is 3.76 s of the encode (PN_POOL_STATS). Desktop (Ryzen 9 9950X, avx2, 16 threads): a 1024x768 picture encodes in 611 ms, 0.8 s to the first token, 91.0 tok/s decode."
+    },
+    {
+      "id": "lfm2.5-vl-3b",
+      "name": "LFM2.5-VL-3B",
+      "family": "LFM2.5",
+      "vendor": "Liquid AI",
+      "parameters": "3.1B (2.6B text, 400M SigLIP2 so400m)",
+      "arch": "lfm2",
+      "release_date": "2026-08-11",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "LiquidAI/LFM2.5-VL-3B",
+        "vendor_repo": "LiquidAI/LFM2.5-VL-3B",
+        "file": "model.safetensors",
+        "revision": "35a118d938ce6d123ac2d371649f24a8efb69058",
+        "sha256": "8413ba08bc7490552f3cf7611809927a825067e4375f7c39dfcb74df95301908",
+        "url": "https://huggingface.co/LiquidAI/LFM2.5-VL-3B/blob/35a118d938ce6d123ac2d371649f24a8efb69058/model.safetensors",
+        "card": "https://huggingface.co/LiquidAI/LFM2.5-VL-3B",
+        "gated": false
+      },
+      "license": {
+        "id": "other",
+        "name": "lfm1.0",
+        "credit": "Liquid AI"
+      },
+      "build": {
+        "file": "lfm2.5-vl-3b.pnf",
+        "weight_type": "q4_k",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_k --lmhead q6_k --vision-type q8_0",
+        "size_bytes": 2221198720,
+        "size_mb": 2221.2,
+        "bytes_by_type": {
+          "f32": 3840640,
+          "q4_k": 993263616,
+          "q6_k": 763822080,
+          "q8_0": 455234048
+        },
+        "imatrix": null,
+        "payload_sha256": "a582931b9331e902e39eb9dba4b18031dbcfa900fb2232fb6b028f50f91310b2",
+        "converter": "pinfer-tools 0.2.0 ad1337e",
+        "converted": "2026-10-18",
+        "pinfer_min": "0.2.0",
+        "vision": {
+          "weight_type": "q8_0",
+          "max_tokens": 256,
+          "bytes": 458030208,
+          "reason": "q8_0: +0.03% nll against the f32 tower (t 0.73, 220 images, 23702 answer tokens sampled from transformers fp32), 1 answer lost and 2 gained of 419 against transformers fp32. q4_k falls back to q4_1 on the 1152-wide so400m: +1.37% (t 3.86), 189 MB smaller and slower on pi5c (5.80 s against 5.52 s), the trade Gemma 4 E4B also turned down. Its own tower, not the 1.6B's (median relative difference 4.6%), and its own projector; bicubic resize. Budget 256, one crop that never tiles; --image-tokens 2816 is the checkpoint's own processor (2-10 tiles of 512x512 and a thumbnail), measured with transformers fp32 greedy on 419 questions: 85.2% -> 86.9%, scene text 75.6% -> 84.6% (2 lost / 9 gained, p 0.065), for 78.0 s a 1024x768 picture on pi5c (43.7 encode + 34.4 prefill) against 10.2 s. README, 'LFM2.5-VL, measured on what it is for'."
+        }
+      },
+      "geometry": {
+        "layers": 30,
+        "hidden": 2048,
+        "vocab": 125017,
+        "max_seq_len": 32768,
+        "kv_kb_per_token": 16.0
+      },
+      "pi5": {
+        "read_mb_per_token": 1753.1,
+        "prefill_tok_s": 53.3,
+        "decode_tok_s": 7.5,
+        "decode_two_stage_tok_s": 7.9,
+        "context": 2048,
+        "measured": "2026-10-18"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": 1.36
+      },
+      "notes": "A chat model with an image tower: LFM2.5-VL's text half (LFM2's hybrid of short convolutions and GQA) and SigLIP2 NaFlex with LFM2-VL's 2x2-unshuffle GELU projector (arch/lfm2_vision.c). The text half has the shape of an LFM2.5 text model but not its weights (README, 'LFM2.5-VL, measured on what it is for'), and no VL repo has a QAD-Q4_0 GGUF, so it is quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no lfm2 reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +0.74% after a picture against f32 text on the q8_0 tower (t 7.38), +1.36% on prose (t 5.69); q6_k +0.01% (t 0.41) at 2218 MB of text and 5.9 tok/s; q8_0 +0.04% at 2872 MB and 4.5 tok/s. Greedy: 85.0% right against f32 text's 85.4% (4 lost / 2 gained, p 0.69). The f32 file reads -0.001% (t -1.13) against transformers' own nll. Card sampling in the file: temperature 0.2, top_k 50, repeat 1.0. The template is LFM2.5-2.6B's without the always-reasoning <think> opener, so the file does not reason (template lfm2, not lfm2+think). Fits a 4 GB Pi 5: peak RSS 2.07 GB with a 1779-token tiled picture. pi5c, 2026-10-18, page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0: a 1024x768 picture (234 tokens) 5.52 s to encode, 10.2 s to the first token. The tokenizer.json writes LFM2's pre-tokenizer in a second spelling (tokcheck --fuzz 3000: 0 mismatches). Not converted: LFM2.5-VL-3B-DSpark, a 279.5M speculative drafter for this model. Desktop (Ryzen 9 9950X, avx2, 16 threads): a 1024x768 picture encodes in 589 ms, 0.9 s to the first token, 39.1 tok/s decode."
+    },
+    {
+      "id": "lfm2.5-vl-450m",
+      "name": "LFM2.5-VL-450M",
+      "family": "LFM2.5",
+      "vendor": "Liquid AI",
+      "parameters": "449M (350M text, 86M SigLIP2 base)",
+      "arch": "lfm2",
+      "release_date": "2026-04-08",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "LiquidAI/LFM2.5-VL-450M",
+        "vendor_repo": "LiquidAI/LFM2.5-VL-450M",
+        "file": "model.safetensors",
+        "revision": "fc6221ca597f3315e4f82fc2df606783267b34ba",
+        "sha256": "2f6deb5dd43707de5cfe3c59470d3bccf4c3112a810a74570499f4728d412eea",
+        "url": "https://huggingface.co/LiquidAI/LFM2.5-VL-450M/blob/fc6221ca597f3315e4f82fc2df606783267b34ba/model.safetensors",
+        "card": "https://huggingface.co/LiquidAI/LFM2.5-VL-450M",
+        "gated": false
+      },
+      "license": {
+        "id": "other",
+        "name": "lfm1.0",
+        "credit": "Liquid AI"
+      },
+      "build": {
+        "file": "lfm2.5-vl-450m.pnf",
+        "weight_type": "q4_k",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_k --lmhead q6_k --vision-type q8_0",
+        "size_bytes": 339796160,
+        "size_mb": 339.8,
+        "bytes_by_type": {
+          "f32": 1548288,
+          "q4_k": 117374976,
+          "q6_k": 119562240,
+          "q8_0": 99782656
+        },
+        "imatrix": null,
+        "payload_sha256": "d67ad286485de43e3db83703a71a12896cc66577f9472ce9d562879cde816343",
+        "converter": "pinfer-tools 0.2.0 ad1337e",
+        "converted": "2026-10-18",
+        "pinfer_min": "0.2.0",
+        "vision": {
+          "weight_type": "q8_0",
+          "max_tokens": 256,
+          "bytes": 101069824,
+          "reason": "q8_0: +0.06% nll against the f32 tower (t 1.72, 220 images, 28132 answer tokens sampled from transformers fp32), 3 answers lost and 2 gained of 419 (80.0% -> 79.7%), 1.07 s to encode 234 tokens on pi5c. q6_k is +0.23% (t 4.16), 23 MB smaller and slower (1.20 s); q4_k is +5.47% (t 8.45, 17 lost / 6 gained). Budget 256, one crop that never tiles; --image-tokens 2816 is the checkpoint's own processor (2-10 tiles of 512x512 and a thumbnail), measured with transformers fp32 greedy on 419 questions: 80.0% -> 82.1%, scene text 51.3% -> 62.8% (2 lost / 11 gained, p 0.022), for 12.7 s a 1024x768 picture on pi5c (8.3 encode + 4.4 prefill) against 1.6 s. README, 'LFM2.5-VL, measured on what it is for'."
+        }
+      },
+      "geometry": {
+        "layers": 16,
+        "hidden": 1024,
+        "vocab": 64400,
+        "max_seq_len": 128000,
+        "kv_kb_per_token": 12.0
+      },
+      "pi5": {
+        "read_mb_per_token": 236.2,
+        "prefill_tok_s": 438.1,
+        "decode_tok_s": 47.3,
+        "decode_two_stage_tok_s": 52.2,
+        "context": 2048,
+        "measured": "2026-10-18"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "A chat model with an image tower: LFM2.5-VL's text half (LFM2's hybrid of short convolutions and GQA) and SigLIP2 NaFlex with LFM2-VL's 2x2-unshuffle GELU projector (arch/lfm2_vision.c). The text half has the shape of an LFM2.5 text model but not its weights (README, 'LFM2.5-VL, measured on what it is for'), and no VL repo has a QAD-Q4_0 GGUF, so it is quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no lfm2 reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +1.60% after a picture against f32 text on the q8_0 tower (t 7.10); q6_k -0.02% (t -0.15) at 293 MB of text and 39.8 tok/s; q8_0 +0.01% at 378 MB and 32.8 tok/s; the null (q8_0 on fp32 activations) -0.09% (t -3.01). Prose cannot rank this model: q4_k reads -4.36% against f32 on WikiText (t -2.82) and the null +1.15% (t 4.45). Greedy: 79.7% right as f32 text (2 lost / 2 gained); the f32 file answers all 419 as transformers fp32 does and reads +0.000% (t -0.24) against its nll. Card sampling in the file: temperature 0.1, min_p 0.15, repeat 1.05 (the card also says min_image_tokens 32, the processor config 64; the file reads 64). The chat template renders tools with 'List of tools:' where the text 350M's does not; tools are rendered as the LFM2.5 text template does. pi5c, 2026-10-18, page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0: a 1024x768 picture (234 tokens) 1.07 s to encode, 1.6 s to the first token; the encoder's attention is 0.70 s of the encode (PN_POOL_STATS). Not converted: LFM2.5-VL-450M-Extract. Desktop (Ryzen 9 9950X, avx2, 16 threads): a 1024x768 picture encodes in 106 ms, 0.2 s to the first token, 290.5 tok/s decode."
+    },
+    {
       "id": "llama-3.2-1b",
       "name": "Llama-3.2-1B-Instruct",
       "family": "Llama 3.2",

@@ -1,5 +1,6 @@
 /* What an image encoder is made of, for core/vision.c and the arch files
- * that add one (arch/qwen35_vision.c, arch/gemma4_vision.c).
+ * that add one (arch/qwen35_vision.c, arch/gemma4_vision.c,
+ * arch/lfm2_vision.c).
  *
  * Every encoder this tree knows is a stack of transformer blocks over the
  * patches of one image, every patch attending to every other, between two
@@ -15,8 +16,8 @@
  * side of the attention, and there are two:
  *
  *   - pn_vit_prenorm, here: x += o(attn(ln1(x))); x += fc2(act(fc1(ln2(x)))),
- *     LayerNorms and a bias on every linear. Qwen3.5's tower, and SigLIP's
- *     (MiniCPM-V's tower is this block too);
+ *     LayerNorms and a bias on every linear. Qwen3.5's tower, and SigLIP2's in
+ *     LFM2.5-VL, which has no rotary (MiniCPM-V's tower is this block too);
  *   - Gemma 4's (arch/gemma4_vision.c): the Gemma text block's RMSNorm
  *     sandwich, q and k normed per head, a gated GELU, no biases, and in the
  *     chat models a learned clamp on both sides of every linear.

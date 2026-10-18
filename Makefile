@@ -590,7 +590,7 @@ check-image: $(B)tests/imagecheck$(EXE)
 # checkpoints (2026-10-15), too long for every `make check`:
 #   make check-vision-enc VISION_ENC_MODELS="qwen3.5-2b.pnf:Qwen3.5-2B \
 #     qwen3.5-4b.pnf:Qwen3.5-4B qwen3.5-9b.pnf:Qwen3.5-9B"
-VISION_ENC_MODELS := qwen3.5-0.8b.pnf:Qwen3.5-0.8B gemma-4-e2b.pnf:gemma-4-E2B-it \
+VISION_ENC_MODELS := qwen3.5-0.8b.pnf:Qwen3.5-0.8B gemma-4-e2b.pnf:gemma-4-E2B-it lfm2.5-vl-450m.pnf:LFM2.5-VL-450M \
   embeddinggemma-2.pnf:embeddinggemma-2
 
 check-vision-enc: $(B)tests/visenc$(EXE)
