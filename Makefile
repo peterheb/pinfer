@@ -694,12 +694,17 @@ check-kind: pinfer
 # tests/decide/golden.jsonl through `pinfer decide --dump-prompt`, its text
 # and its token ids against what Liquid's prompt.py fed the model. Standard
 # library only; it reads the file's tokenizer and no weights. The golden file
-# is regenerated, from a venv, with tests/decideprompt.py --golden.
+# is regenerated, from a venv, with tests/decideprompt.py --golden. With
+# FULL=1, also every answer against what Liquid's own system_one returned
+# (tests/decidediff.py over tests/decide/system_one.jsonl): the same keys in
+# the same order, the same picks and usage, floats within the q8_0 file's
+# 0.1. 110 requests, 28 s on the desktop, which is why it waits for FULL.
 DECIDE_MODEL := d1-3b.pnf
 check-decide: pinfer
 	@if [ ! -f "$(MODELS)/$(DECIDE_MODEL)" ]; then echo "check: no $(MODELS)/$(DECIDE_MODEL) - skipping check-decide"; exit 0; fi; \
 	if ! command -v python3 >/dev/null 2>&1; then echo "check-decide: no python3 - skipping"; exit 0; fi; \
-	python3 tests/decideprompt.py --model "$(MODELS)/$(DECIDE_MODEL)" --pinfer ./pinfer
+	python3 tests/decideprompt.py --model "$(MODELS)/$(DECIDE_MODEL)" --pinfer ./pinfer && \
+	if [ "$(FULL)" = 1 ]; then python3 tests/decidediff.py --model "$(MODELS)/$(DECIDE_MODEL)" --pinfer ./pinfer; fi
 
 # The picture reader (core/image.c, vendor/udecode) against Pillow, on the
 # files tests/imagecheck.py makes: every kind of JPEG and PNG udecode reads,

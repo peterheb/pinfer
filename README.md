@@ -2854,7 +2854,7 @@ same token count. The desktop (Ryzen 9 9950X, avx2,
 times, syl-demo for the Pi times. Files from pinfer-tools at fed5fa1,
 d1-3B at 051bcc46.
 
-### d1-3B, the product: TypeSafe's API on a Pi
+### d1-3B, the product: Liquid's answers over TypeSafe's API
 
 The spike above said go. `d1-3b.pnf` is the shipped file: `q8_0` text, head
 and tower (the ladder's pick, above), 3330 MB.
@@ -2873,11 +2873,14 @@ or embed, the file says it is a decision model and names `pinfer decide`
 (`PN_KIND_DECIDE`, from the `decide.recipe` param the converter writes for
 a d1 checkpoint; the file carries no sampling defaults).
 
-**The schema is TypeSafe's, read from TypeSafe's own docs** (2026-10-19,
-for Jev 1.13 and 1.14):
+**The answers are Liquid's; the transport is TypeSafe's.** Liquid's code
+(the checkpoint's prompt.py, runner.py and api.py) defines what a decision
+is and what comes back, and ships no HTTP layer. So the objects are
+Liquid's, and the wire they travel on (the endpoint, pictures as assets,
+the status codes) is TypeSafe's, read from TypeSafe's own docs (2026-10-19,
+Jev 1.13 and 1.14):
 [api](https://docs.typesafe.ai/api.md),
 [images](https://docs.typesafe.ai/images.md),
-[confidence](https://docs.typesafe.ai/confidence.md),
 [state](https://docs.typesafe.ai/concepts/state.md),
 [noul](https://docs.typesafe.ai/primitives/noul.md),
 [choice](https://docs.typesafe.ai/primitives/choice.md),
@@ -2888,53 +2891,94 @@ the Python SDK's [exceptions](https://docs.typesafe.ai/sdk/python/api/exceptions
 and [assets](https://docs.typesafe.ai/sdk/python/api/types/assets.md),
 and the index, [llms.txt](https://docs.typesafe.ai/llms.txt).
 
+What comes back is `system_one`'s return value, `{"answers", "usage":
+{"input_tokens", "output_tokens"}}`, each answer exactly as api.py's
+`answer()` builds it, keys in its order:
+
+- noul: `{"type", "noul"}`, P(yes);
+- choice: `{"type", "choice", "confidence", "probabilities"}`, the pick
+  the first highest option, the confidence its probability;
+- score: `{"type", "score", "confidence", "probabilities", "legend"}`, the
+  score the expected level, the confidence the top level's probability, the
+  legend the levels as sent.
+
+tests/decidediff.py diffs that object against Liquid's own `system_one`
+(fp32, from the venv): keys and their order at every level, every string,
+`usage`, and the floats. On the spike's set in TypeSafe's form (130
+requests, 261 answers) and on 20 pictures over 1 MP (101 answers), keys,
+order, picks and `usage` are identical. The f32 file's floats are within
+1.0e-3 on the set and 2.6e-3 on the pictures (mean KL 6.6e-8 on the set, 5.6e-7 on the pictures, every pick the
+same); the shipped `q8_0` file's within 0.053 (mean KL 1.2e-4 and 1.7e-4;
+259/261 and 100/101 top levels, the three that move all near-ties in
+Liquid's own answer: two scores at 0.438/0.440 and 0.445/0.435, a noul at
+0.498). `make
+check-full` repeats the text half against tests/decide/system_one.jsonl.
+
+What the wire carries, from TypeSafe's docs:
+
 - The request is `{"state", "model", "questions", "assets"}`, posted to
   `/v1/systemone`. `state` is a string, an object or an array. `questions`
-  maps a name to `{"type", "instructions", "criteria"}`.
-- `noul` is yes or no. Its criteria, if given, are `{"true", "false"}`, both
-  sides. `choice` has a map of 2 to 255 options, name to description or
-  null. `score` has a list of 2 to 10 levels.
-- The answer is `{"model", "answers", "usage": {"input_tokens",
-  "output_tokens"}}`. A noul answers `{"type", "noul"}`, P(yes). A choice
-  answers `{"type", "choice", "probabilities", "confidence"}`. A score
-  answers `{"type", "score", "legend", "probabilities", "confidence"}`, the
-  score being the expected level.
-- Confidence is TypeSafe's formula, not the top probability. For a choice it
-  is (p_max − 1/n) / (1 − 1/n). For a score it is 1 − the expected distance
-  from the median level over that of a uniform answer, floored at 0. A noul
-  has none. tests/decidecheck.c holds the docs' own worked examples: 0.4
-  for (0.6, 0.3, 0.1), and 0.355 for a score of (0, 0.57, 0.43).
+  maps a name to `{"type", "instructions", "criteria"}`. A noul's criteria,
+  if given, are `{"true", "false"}`; a choice has 2 to 255 options; a score
+  2 to 10 levels.
 - Pictures are `assets`: a reference string mapped to `{"type": "image",
   "format": "png" | "jpg" | "jpeg", "data_base64"}`, the reference written
   where the picture belongs. A whole-string match comes first, then
   occurrences left to right. Keys are not searched. Every asset must be
   referenced (400). A reference is at most 1024 bytes, and all of them 64
   KiB.
-- The request rules: UTF-8 with no BOM, at most 64 levels of nesting in
-  each field, finite numbers only. Breaking one is a 400. Validation fails
-  with a 422. A prompt past the context is a 400 with
-  `max_tokens_exceeded`. A compressed or multipart body is a 415, because
-  this server reads neither. TypeSafe documents the codes but not the error
-  body, so the body is the server's usual `{"error": {"message", "type"}}`.
+- UTF-8 with no BOM, at most 64 levels of nesting in each field, finite
+  numbers only: breaking one is a 400. Validation fails with a 422. A prompt
+  past the context is a 400 with `max_tokens_exceeded`. TypeSafe documents
+  the codes but not the error body, so the body is the server's usual
+  `{"error": {"message", "type"}}`.
 
-**Where pinfer differs from TypeSafe.**
+**Where the answers depart from Liquid's code.** Besides the image budget
+(256 by default, below) and the refusals (the list after this one):
 
-- The `model` field is read and ignored. The answer's `model` is the file's
-  name.
+- Pictures are decoded by pinfer (core/image.c), where Liquid takes a PIL
+  image from its caller. Three things differ from `Image.open` followed by
+  runner.py's `convert("RGB")`: EXIF orientation is applied (Pillow's
+  `open` ignores it), a transparent pixel is laid on white (`convert`
+  drops the alpha and keeps the colour under it), and a 16-bit gray PNG
+  keeps each sample's high byte (Pillow's `I;16` to RGB clips at 255).
+  An opaque, upright, 8-bit picture is the same bytes (tests/imagecheck.py
+  holds the reader to Pillow).
+- The arithmetic: Liquid runs its PyTorch forward (bf16 by default, as the
+  checkpoint's config says; the comparisons here load it in fp32), pinfer
+  its own. The readout takes the option logits without the log-softmax
+  over the vocabulary, which subtracts the same constant from every option.
+  So the probabilities agree to rounding, not bit for bit.
+- Several questions on one state run from a snapshot of the prefilled
+  state, where Liquid runs a trunk-and-branches tree in one pass with a
+  mask. The tokens and positions are the same.
+
+The 1 MP cap is Liquid's: runner.py's `cap_pixels` shrinks a picture over
+1024 × 1024 pixels, bicubic, to `int(w·s) × int(h·s)` with `s =
+sqrt(1048576 / (w·h))`, and so does `pn_decide_cap_picture`, with Pillow's
+filter (core/resize.c). On the 20 pictures over 1 MP at native tiling it
+takes `usage` from 17/20 to 20/20 equal and mean KL from 1.6e-3 to 1.7e-4.
+
+**Where the transport departs from TypeSafe.**
+
+- The `model` field is read and ignored, and the answer has no `model` key,
+  because `system_one` returns none.
+- The answers are Liquid's, not TypeSafe's: `confidence` is the top
+  probability (TypeSafe documents a rescaled one), and the keys come in
+  api.py's order.
 - `output_tokens` is always 0. d1 writes no tokens.
 - `box` questions are refused (422). d1 has no box readout.
 - d1 reads its pictures at the head of the turn, before the state, as
   Liquid's prompt.py writes them. So a picture referenced in the state goes
-  to the head, and its reference text stays where it was written. A
-  picture in a question's instructions or criteria, which TypeSafe takes, is
-  refused (422): d1's prompt has no place for one.
-- No `TypeSafe-Danger-Zone-Images` header is needed, and `part`
-  (multipart) is refused. The body cap is the server's (65 MiB for this
-  file, `pinfer.vision.max_request` in /v1/models), not 32 MiB, and a
-  request takes at most 8 pictures (413).
-- Liquid's runner shrinks a picture over 1 MP before its processor sees it.
-  pinfer does not, which matters only at `--image-tokens 2816`, where a
-  larger picture tiles from more pixels than the reference's.
+  to the head, and its reference text stays where it was written: the
+  state is what Liquid's `system_one` would be given, and the pictures its
+  `images`. A state that is only a reference is no state. A picture in a
+  question's instructions or criteria, which TypeSafe takes, is refused
+  (422): d1's prompt has no place for one.
+- No `TypeSafe-Danger-Zone-Images` header is needed. A multipart or
+  compressed body is a 415, because this server reads neither. The body cap
+  is the server's (65 MiB for this file, `pinfer.vision.max_request` in
+  /v1/models), not 32 MiB, and a request takes at most 8 pictures (413).
 - The CLI also takes `{"type": "image", "path": F}` for a local file. The
   server does not.
 
@@ -2959,7 +3003,7 @@ gets a clear 400 or 422 instead:
 
 tests/decidecheck.c holds each refusal and its message. It also refuses
 every truncation of a valid request and survives 20,000 random mutations,
-built with ASan and UBSan (`make check-decide-sanitize`; 20,792 requests,
+built with ASan and UBSan (`make check-decide-sanitize`; 20,801 requests,
 0 failures). The parser follows docs/MEMORY_SAFETY.md: a strict checker
 (`pn_json_check`) runs before the parse, every count has a cap, and the
 sizes go through `pn_size_add` and `pn_size_mul`.
@@ -2973,12 +3017,6 @@ tests/decide/golden.jsonl. Both checks find 0 differences: `make check`
 rebuilds them byte for byte through core/decide.c alone (tests/decidecheck)
 and through `pinfer decide --dump-prompt`, token ids included
 (check-decide). The converter refuses a prompt.py with any other hash.
-
-End to end, the shipped file against Liquid's fp32 on the spike's set, in
-TypeSafe's form (130 requests and 261 decisions; a state beside pictures has
-no TypeSafe spelling, so 22 requests drop out): mean KL 1.2e-4, max abs dp
-0.053, 254/254 top picks with 7 near-ties apart, nll of the reference's pick
-−3.4e-4 (t −0.55).
 
 **The image budget: 256.** The question was what the file's default should
 be. One option was 256, a single crop. The other was Liquid's native

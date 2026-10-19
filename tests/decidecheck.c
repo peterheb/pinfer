@@ -66,6 +66,11 @@ int pn_image_expand(const pn_model *m, int32_t *toks, int n, int cap, const pn_i
     return n;
 }
 void pn_snap_restore(pn_ctx *c, const pn_snap *s) { (void)c; (void)s; }
+int pn_model_kind(const pn_model *m) { (void)m; return PN_KIND_DECIDE; }
+void pn_image_resize(const uint8_t *src, uint32_t w, uint32_t h, uint8_t *dst, uint32_t ow, uint32_t oh) {
+    (void)src; (void)w; (void)h;
+    memset(dst, 0, (size_t)ow * oh * 3);
+}
 
 /* the logits the stub forward reads: by token id */
 static float g_logit[4096];
@@ -389,8 +394,11 @@ static void golden(const char *path) {
     printf("decidecheck: %d golden requests, %d prompts against Liquid's prompt.py\n", lines, prompts);
 }
 
-/* The answers: TypeSafe's own worked examples of confidence, and the readout
- * (each option its best form, a softmax over options). */
+/* The answers against Liquid's api.py: each `want` is what its answer()
+ * returns for those probabilities, json.dumps with compact separators (run
+ * from the d1 venv on api.py at d1-3B 051bcc46), inside system_one's
+ * {"answers", "usage"}. And the readout: each option its best form, a
+ * softmax over options. */
 static void answers(void) {
     pn_model m;
     memset(&m, 0, sizeof m);
@@ -404,20 +412,25 @@ static void answers(void) {
     char why[512];
     int st, held;
     struct { const char *body, *want; float logit[6]; } cases[] = {
-        /* (0.6, 0.3, 0.1): confidence 0.4, docs.typesafe.ai/confidence */
+        /* (0.6, 0.3, 0.1): the confidence is the top probability */
         { "{\"state\":\"x\",\"questions\":{\"c\":{\"type\":\"choice\",\"instructions\":\"?\","
           "\"criteria\":{\"a\":null,\"b\":null,\"c\":null}}}}",
-          "{\"model\":\"t\",\"answers\":{\"c\":{\"type\":\"choice\",\"choice\":\"a\",\"probabilities\":"
-          "{\"a\":0.6,\"b\":0.3,\"c\":0.1},\"confidence\":0.4}},\"usage\":", { 0 } },
-        /* (0, 0.57, 0.43): confidence 1 - 0.43 / (2/3) = 0.355 */
+          "{\"answers\":{\"c\":{\"type\":\"choice\",\"choice\":\"a\",\"confidence\":0.6,"
+          "\"probabilities\":{\"a\":0.6,\"b\":0.3,\"c\":0.1}}},\"usage\":", { 0 } },
+        /* (0, 0.57, 0.43): score 1.43, confidence 0.57, the levels given back */
         { "{\"state\":\"x\",\"questions\":{\"s\":{\"type\":\"score\",\"instructions\":\"?\","
           "\"criteria\":[\"Calm\",\"Frustrated\",{\"v\":\"Very angry\"}]}}}",
-          "{\"model\":\"t\",\"answers\":{\"s\":{\"type\":\"score\",\"score\":1.43,\"legend\":"
-          "{\"0\":\"Calm\",\"1\":\"Frustrated\",\"2\":{\"v\": \"Very angry\"}},\"probabilities\":"
-          "{\"0\":0.0,\"1\":0.57,\"2\":0.43},\"confidence\":0.355", { 0 } },
+          "{\"answers\":{\"s\":{\"type\":\"score\",\"score\":1.43,\"confidence\":0.57,"
+          "\"probabilities\":{\"0\":0.0,\"1\":0.57,\"2\":0.43},"
+          "\"legend\":{\"0\":\"Calm\",\"1\":\"Frustrated\",\"2\":{\"v\":\"Very angry\"}}}},\"usage\":", { 0 } },
         /* a noul: Yes beats yes as yes's best form, and No is no's */
         { "{\"state\":\"x\",\"questions\":{\"n\":{\"type\":\"noul\",\"instructions\":\"?\"}}}",
-          "{\"model\":\"t\",\"answers\":{\"n\":{\"type\":\"noul\",\"noul\":0.8}},\"usage\":", { 0 } },
+          "{\"answers\":{\"n\":{\"type\":\"noul\",\"noul\":0.8}},\"usage\":", { 0 } },
+        /* a tie: the first option, as max() picks it */
+        { "{\"state\":\"x\",\"questions\":{\"t\":{\"type\":\"choice\",\"instructions\":\"?\","
+          "\"criteria\":{\"x\":null,\"y\":null}}}}",
+          "{\"answers\":{\"t\":{\"type\":\"choice\",\"choice\":\"x\",\"confidence\":0.5,"
+          "\"probabilities\":{\"x\":0.5,\"y\":0.5}}},\"usage\":", { 0 } },
     };
     for (size_t k = 0; k < sizeof cases / sizeof *cases; k++) {
         memset(g_logit, 0, sizeof g_logit);
@@ -427,6 +440,7 @@ static void answers(void) {
         if (k == 1) { g_logit['0'] = -1e30f; g_logit['1'] = logf(0.57f); g_logit['2'] = logf(0.43f); }
         if (k == 2) { g_logit[900] = logf(0.5f); g_logit[901] = logf(0.8f); g_logit[902] = logf(0.05f);
                       g_logit[903] = logf(0.2f); }
+        if (k == 3) { g_logit['x'] = 0; g_logit['y'] = 0; }
         g_n++;
         pn_decide *r = pn_decide_new(cases[k].body, strlen(cases[k].body), &g_opts, &st, why, sizeof why);
         if (!r) { fail(cases[k].body, why); continue; }
@@ -434,7 +448,7 @@ static void answers(void) {
         if (n < 0 || held != n - 1) { fail(cases[k].body, "trunk"); pn_decide_free(r); continue; }
         if (pn_decide_finish(r, &c, toks, n, NULL, why, sizeof why)) fail(cases[k].body, why);
         pn_str out = {0};
-        pn_decide_answer(r, "t", &out);
+        pn_decide_answer(r, &out);
         /* compare to 3 decimals: the logits went through float */
         char got[600], want[600];
         size_t gi = 0, wi = 0;
@@ -466,7 +480,28 @@ static void answers(void) {
     }
 }
 
+/* runner.py's cap_pixels sizes, from Python's own arithmetic on the same
+ * expression: max(1, int(w * s)), s = math.sqrt(1048576 / (w * h)). */
+static void caps(void) {
+    static const struct { uint32_t w, h, ow, oh; } c[] = {
+        { 4032, 3024, 1182, 886 }, { 1025, 1024, 1024, 1023 }, { 1024, 1024, 0, 0 },
+        { 1280, 1024, 1144, 915 }, { 3000, 1000, 1773, 591 }, { 100000, 11, 97634, 10 },
+        { 1920, 1080, 1365, 768 }, { 1, 2000000, 1, 1448154 },
+    };
+    for (size_t i = 0; i < sizeof c / sizeof *c; i++) {
+        uint32_t ow = 0, oh = 0;
+        int r = pn_decide_cap_size(c[i].w, c[i].h, &ow, &oh);
+        g_n++;
+        if (r != (c[i].ow != 0) || (r && (ow != c[i].ow || oh != c[i].oh))) {
+            char m[96];
+            snprintf(m, sizeof m, "%ux%u capped to %ux%u, Python %ux%u", c[i].w, c[i].h, ow, oh, c[i].ow, c[i].oh);
+            fail("cap_pixels", m);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
+    caps();
     malformed();
     truncations();
     answers();

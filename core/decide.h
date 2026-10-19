@@ -58,8 +58,17 @@ int  pn_decide_trunk(pn_decide *r, pn_model *m, const pn_image_embeds *e, int32_
 int  pn_decide_finish(pn_decide *r, pn_ctx *c, const int32_t *toks, int n, const pn_snap *snap,
                       char *why, size_t why_n);
 
-/* {"model", "answers", "usage"} as TypeSafe writes them. */
-void pn_decide_answer(const pn_decide *r, const char *model, pn_str *out);
+/* What Liquid's system_one returns: {"answers", "usage"}, each answer as
+ * api.py's answer() builds it, keys in its order. */
+void pn_decide_answer(const pn_decide *r, pn_str *out);
+
+/* Liquid's runner.py cap_pixels: a picture over 1024*1024 pixels shrunk,
+ * bicubic, to int(w * s) x int(h * s), s = sqrt(1048576 / (w*h)), before
+ * the processor sees it. 1 and the new size when it applies, else 0. */
+int  pn_decide_cap_size(uint32_t w, uint32_t h, uint32_t *ow, uint32_t *oh);
+/* The same applied in place, for a file whose decide.recipe asks for it:
+ * *rgb is replaced (and the old one freed) when the picture is shrunk. */
+void pn_decide_cap_picture(const pn_model *m, uint8_t **rgb, uint32_t *w, uint32_t *h);
 /* One answer's value alone (--get): a noul's P(yes), a choice's pick, a
  * score's expected level. 0, or -1 when no question has that name. */
 int  pn_decide_get(const pn_decide *r, const char *name, pn_str *out);

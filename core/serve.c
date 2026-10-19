@@ -670,6 +670,7 @@ static const pn_image_embeds *image_rows(server *sv, const char *url, unsigned l
     uint32_t w, h;
     double t0 = pn_time_ms();
     if (pn_image_from_url(url, sv->img_px, &rgb, &w, &h, why, why_n)) return NULL;
+    pn_decide_cap_picture(sv->m, &rgb, &w, &h);   /* a decision model's 1 MP cap; else nothing */
     pn_image img = { w, h, rgb };
     pn_image_embeds e;
     double t1 = pn_time_ms();
@@ -2190,7 +2191,7 @@ static void handle_decide(server *sv, int fd, char *body, size_t blen, const cha
         send_error(fd, "400 Bad Request", NULL, why);
     } else {
         pn_str out = { 0 };
-        pn_decide_answer(r, m->hdr.name, &out);
+        pn_decide_answer(r, &out);
         send_body(fd, "200 OK", NULL, out.p, out.n);
         pn_str_free(&out);
         fprintf(stderr, "pinfer: %s %d question%s, %d tokens (%d reused), %.1f ms\n", path,

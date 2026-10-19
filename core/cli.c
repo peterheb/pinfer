@@ -2310,6 +2310,7 @@ static void decide_one(pn_model *m, pn_ctx *c, pn_snap **snap, const char *body,
                        : pn_image_from_url(url, pn_image_max_pixels(m), &rgb, &w, &h, why, sizeof why);
         free(url);
         if (bad) pn_die("picture %d: %s", i + 1, why);
+        pn_decide_cap_picture(m, &rgb, &w, &h);   /* Liquid's 1 MP cap */
         pn_image img = { w, h, rgb };
         bad = pn_image_embed(m, &img, &e[i], why, sizeof why);
         free(rgb);
@@ -2331,7 +2332,7 @@ static void decide_one(pn_model *m, pn_ctx *c, pn_snap **snap, const char *body,
     pn_str out = {0};
     if (o->get) {
         if (pn_decide_get(r, o->get, &out)) pn_die("--get %s: no question has that name", o->get);
-    } else pn_decide_answer(r, m->hdr.name, &out);
+    } else pn_decide_answer(r, &out);
     printf("%s\n", out.p);
     fflush(stdout);
     pn_str_free(&out);

@@ -22,8 +22,11 @@
  * at once when there is one (a question whose instructions begin with a
  * newline encodes differently across that seam).
  *
- * The request is TypeSafe's System One body, which d1 speaks
- * (docs.typesafe.ai/api, README "d1-3B" has what differs). The state is
+ * The transport is TypeSafe's: the request is its System One body, pictures
+ * as its assets, faults as its statuses (docs.typesafe.ai/api), since
+ * Liquid ships no HTTP layer. What comes back is Liquid's: system_one's
+ * {"answers", "usage"} with api.py's answer() for each (README "d1-3B, the
+ * product" lists where either is departed from). The state is
  * written as the reference writes it: a string as it is, any other value
  * through json.dumps(indent=2, ensure_ascii=False), key order and all
  * (pn_dumps_indent). Instructions and descriptions given as structure are
@@ -36,6 +39,7 @@
  * refuses instead, with the sentence and the status TypeSafe gives. */
 #include "decide.h"
 #include "unicode.h"
+#include "vision.h"   /* pn_image_resize */
 
 #include <math.h>
 #include <stdarg.h>
@@ -685,30 +689,43 @@ static void put_num(pn_str *s, double v) {
     pn_str_free(&t);
 }
 
+/* The first highest option, as Python's max(range(n), key=p.__getitem__)
+ * picks it. */
 static int best_of(const dq *q) {
     int b = 0;
     for (int i = 1; i < q->n; i++) if (q->p[i] > q->p[b]) b = i;
     return b;
 }
 
-/* TypeSafe's confidence (docs.typesafe.ai/confidence): a choice's top
- * probability above an even split, on a scale where the split is 0 and
- * certainty 1; a score's probability-weighted distance from its peak level
- * against an even spread's, floored at 0. Liquid's api.py reports the top
- * probability itself; the probabilities are the same either way. */
-static double confidence(const dq *q) {
-    int m = best_of(q), n = q->n;
-    if (q->kind == DQ_CHOICE) return (q->p[m] - 1.0 / n) / (1.0 - 1.0 / n);
-    double spread = 0, even = 0;
-    for (int i = 0; i < n; i++) {
-        spread += q->p[i] * fabs((double)(i - m));
-        even += fabs(i - (n - 1) / 2.0);
+/* A value as json.dumps writes it, without the space after each ',' and
+ * ':' (outside strings), so the whole answer is one compact spelling. */
+static void put_compact(pn_str *s, pn_json_doc *d, pn_json_node *v) {
+    pn_str t = {0};
+    pn_dumps(&t, d, v);
+    int in = 0;
+    for (size_t i = 0; i < t.n; i++) {
+        char c = t.p[i];
+        if (in) {
+            if (c == '\\' && i + 1 < t.n) { pn_str_put(s, t.p + i, 2); i++; continue; }
+            if (c == '"') in = 0;
+        } else if (c == '"') in = 1;
+        else if (c == ' ' && i && (t.p[i - 1] == ',' || t.p[i - 1] == ':')) continue;
+        pn_str_put(s, &c, 1);
     }
-    even /= n;
-    double c = 1.0 - spread / even;
-    return c > 0 ? c : 0;
+    pn_str_free(&t);
 }
 
+/* A score's expected level, summed in api.py's order. */
+static double expected(const dq *q) {
+    double e = 0;
+    for (int k = 0; k < q->n; k++) e += k * q->p[k];
+    return e;
+}
+
+/* api.py's answer(), key for key and in its order: a noul's P(yes); a
+ * choice's pick, its probability as the confidence, and every option's; a
+ * score's expected level, the top level's probability as the confidence,
+ * every level's, and the levels themselves as the legend. */
 static void answer(pn_str *s, pn_json_doc *d, const dq *q) {
     pn_json_node *cr = q->crit;
     if (q->kind == DQ_NOUL) {
@@ -722,6 +739,8 @@ static void answer(pn_str *s, pn_json_doc *d, const dq *q) {
         pn_str_puts(s, "{\"type\":\"choice\",\"choice\":");
         for (int k = cr->first; k >= 0; k = d->nodes[k].next, i++)
             if (i == b) pn_dumps_str(s, d->nodes[k].key);
+        pn_str_puts(s, ",\"confidence\":");
+        put_num(s, q->p[b]);
         pn_str_puts(s, ",\"probabilities\":{");
         i = 0;
         for (int k = cr->first; k >= 0; k = d->nodes[k].next, i++) {
@@ -730,37 +749,62 @@ static void answer(pn_str *s, pn_json_doc *d, const dq *q) {
             pn_str_puts(s, ":");
             put_num(s, q->p[i]);
         }
-    } else {
-        double e = 0;
-        for (int k = 0; k < q->n; k++) e += k * q->p[k];
-        pn_str_puts(s, "{\"type\":\"score\",\"score\":");
-        put_num(s, e);
-        /* the legend gives each level back as it was sent */
-        pn_str_puts(s, ",\"legend\":{");
-        for (int k = cr->first; k >= 0; k = d->nodes[k].next, i++) {
-            char key[16];
-            snprintf(key, sizeof key, "%s\"%d\":", i ? "," : "", i);
-            pn_str_puts(s, key);
-            pn_dumps(s, d, &d->nodes[k]);
-        }
-        pn_str_puts(s, "},\"probabilities\":{");
-        for (int k = 0; k < q->n; k++) {
-            char key[16];
-            snprintf(key, sizeof key, "%s\"%d\":", k ? "," : "", k);
-            pn_str_puts(s, key);
-            put_num(s, q->p[k]);
-        }
+        pn_str_puts(s, "}}");
+        return;
     }
-    pn_str_puts(s, "},\"confidence\":");
-    put_num(s, confidence(q));
-    pn_str_puts(s, "}");
+    pn_str_puts(s, "{\"type\":\"score\",\"score\":");
+    put_num(s, expected(q));
+    pn_str_puts(s, ",\"confidence\":");
+    put_num(s, q->p[b]);
+    pn_str_puts(s, ",\"probabilities\":{");
+    for (int k = 0; k < q->n; k++) {
+        char key[16];
+        snprintf(key, sizeof key, "%s\"%d\":", k ? "," : "", k);
+        pn_str_puts(s, key);
+        put_num(s, q->p[k]);
+    }
+    pn_str_puts(s, "},\"legend\":{");
+    for (int k = cr->first; k >= 0; k = d->nodes[k].next, i++) {
+        char key[16];
+        snprintf(key, sizeof key, "%s\"%d\":", i ? "," : "", i);
+        pn_str_puts(s, key);
+        put_compact(s, d, &d->nodes[k]);
+    }
+    pn_str_puts(s, "}}");
 }
 
-void pn_decide_answer(const pn_decide *r, const char *model, pn_str *out) {
+/* ------------------------------------------------------------ pictures -- */
+
+#define DQ_MAX_PIXELS (1024u * 1024u)   /* runner.py VISION_MAX_PIXELS */
+
+int pn_decide_cap_size(uint32_t w, uint32_t h, uint32_t *ow, uint32_t *oh) {
+    uint64_t area = (uint64_t)w * h;
+    if (area <= DQ_MAX_PIXELS) return 0;
+    /* Python: math.sqrt(max_pixels / (w * h)), an int over an int divided
+     * to the nearest double, which C's division of the two exact doubles
+     * also gives; then int(w * scale), truncated */
+    double scale = sqrt((double)DQ_MAX_PIXELS / (double)area);
+    double nw = (double)w * scale, nh = (double)h * scale;
+    *ow = nw < 1 ? 1 : (uint32_t)nw;
+    *oh = nh < 1 ? 1 : (uint32_t)nh;
+    return 1;
+}
+
+void pn_decide_cap_picture(const pn_model *m, uint8_t **rgb, uint32_t *w, uint32_t *h) {
+    uint32_t ow, oh;
+    if (pn_model_kind(m) != PN_KIND_DECIDE || !pn_decide_cap_size(*w, *h, &ow, &oh)) return;
+    uint8_t *out = pn_alloc(pn_size_mul(pn_size_mul(ow, oh, "a picture"), 3, "a picture"));
+    pn_image_resize(*rgb, *w, *h, out, ow, oh);   /* Pillow's BICUBIC (core/resize.c) */
+    free(*rgb);
+    *rgb = out;
+    *w = ow;
+    *h = oh;
+}
+
+/* system_one's return value: {"answers", "usage"}, nothing else. */
+void pn_decide_answer(const pn_decide *r, pn_str *out) {
     pn_json_doc *d = (pn_json_doc *)&r->d;
-    pn_str_puts(out, "{\"model\":");
-    pn_dumps_str(out, model);
-    pn_str_puts(out, ",\"answers\":{");
+    pn_str_puts(out, "{\"answers\":{");
     for (int i = 0; i < r->nq; i++) {
         if (i) pn_str_puts(out, ",");
         pn_dumps_str(out, r->q[i].name);
@@ -777,12 +821,7 @@ int pn_decide_get(const pn_decide *r, const char *name, pn_str *out) {
         const dq *q = &r->q[i];
         if (strcmp(q->name, name)) continue;
         if (q->kind == DQ_NOUL) { put_num(out, q->p[0]); return 0; }
-        if (q->kind == DQ_SCORE) {
-            double e = 0;
-            for (int k = 0; k < q->n; k++) e += k * q->p[k];
-            put_num(out, e);
-            return 0;
-        }
+        if (q->kind == DQ_SCORE) { put_num(out, expected(q)); return 0; }
         int b = best_of(q), j = 0;
         for (int k = q->crit->first; k >= 0; k = r->d.nodes[k].next, j++)
             if (j == b) pn_str_puts(out, r->d.nodes[k].key);

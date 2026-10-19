@@ -254,6 +254,11 @@ def decide_checks(pinfer, model):
         ans = json.loads(r.stdout)["answers"]
         ok = (r.returncode == 0 and list(ans) == list(qs) and ans["refund"]["noul"] > 0.5
               and set(ans["mood"]["probabilities"]) == {"calm", "annoyed", "furious"}
+              # api.py's answer(): its keys, in its order
+              and list(ans["refund"]) == ["type", "noul"]
+              and list(ans["mood"]) == ["type", "choice", "confidence", "probabilities"]
+              and list(ans["urgency"]) == ["type", "score", "confidence", "probabilities", "legend"]
+              and ans["mood"]["confidence"] == max(ans["mood"]["probabilities"].values())
               and 0 <= ans["urgency"]["score"] <= 2)
     except Exception:
         ok = False
@@ -286,7 +291,7 @@ def decide_checks(pinfer, model):
         got = None
         try:
             got = json.loads(body)
-            ok = code == 200 and list(got) == ["model", "answers", "usage"] and ans is not None and \
+            ok = code == 200 and list(got) == ["answers", "usage"] and ans is not None and \
                 abs(got["answers"]["refund"]["noul"] - ans["refund"]["noul"]) < 1e-3
         except Exception:
             ok = False
