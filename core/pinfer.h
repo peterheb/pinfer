@@ -1082,7 +1082,9 @@ int  pn_pool_size(void);
 int  pn_pool_fast(void);     /* workers on a core as fast as the fastest (core/pool.c) */
 int  pn_readers(uint32_t main_type);   /* decode readers for a file of this type (core/forward.c) */
 int  pn_decode_width(void);            /* workers on decode's other jobs (core/forward.c) */
+int  pn_decode_probing(void);          /* the next decode token is one of the probe's */
 int  pn_pool_pinned(void);   /* 1 when the workers were pinned to cores, fastest first */
+int  pn_pool_verdict(void);  /* changes whenever the fast count or the pins do (core/pool.c) */
 /* Workers a job for "everyone" gets (pn_pool_run, pn_parallel_*): the pool,
  * or the decode width the forward set for this step (core/forward.c). */
 int  pn_pool_width(void);
@@ -1092,6 +1094,10 @@ void pn_pool_run(pn_job_fn fn, void *ud);
 void pn_pool_run_n(pn_job_fn fn, void *ud, int nact);
 /* The same, with a name for the PN_POOL_STATS table (core/pool.c). */
 void pn_pool_run_named(pn_job_fn fn, void *ud, int nact, const char *name);
+/* The same, for a job the pool can read the cores' speeds off: every item
+ * costs the same, nothing inside waits on another worker, and it takes
+ * milliseconds (core/pool.c, "the running verdict"). */
+void pn_pool_run_measured(pn_job_fn fn, void *ud, int nact, const char *name);
 /* pn_pool_run with a name for the PN_POOL_STATS table. */
 void pn_pool_run_width(pn_job_fn fn, void *ud, const char *name);
 /* Inside a job run on `nth` workers: wait until all of them reach it. */

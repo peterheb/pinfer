@@ -1400,16 +1400,25 @@ static int cmd_bench(int argc, char **argv) {
     pn_forward(c, toks, (uint32_t)n_pp, NULL);
     double pp = pn_time_ms() - t0;
 
+    /* The tokens decode's probe races its pairs on (core/forward.c,
+     * dec_begin) run first and untimed: they are a one-off of the process,
+     * and inside the 64 they cost an RK3399 2.5-4% of its decode line, which
+     * a longer answer does not pay (core/SCHED.md, 2026-10-18). They are the
+     * stream's first tokens, so the timed ones sit that many positions
+     * further on, at most 12. */
     int32_t t = 42;
+    int probe = 0;
+    while (pn_decode_probing() && probe < 16) { pn_forward(c, &t, 1, NULL); probe++; }
     t0 = pn_time_ms();
     for (int i = 0; i < n_tg; i++) pn_forward(c, &t, 1, NULL);
     double tg = pn_time_ms() - t0;
 
     fprintf(tx, "prefill    : %d tok in %7.1f ms  = %8.1f tok/s\n", n_pp, pp, n_pp * 1000.0 / pp);
     fprintf(tx, "decode     : %d tok in %7.1f ms  = %8.1f tok/s\n", n_tg, tg, n_tg * 1000.0 / tg);
-    fprintf(tx, "readers    : %d of %d threads for decode (%s file), %d on its other jobs\n",
+    fprintf(tx, "readers    : %d of %d threads for decode (%s file), %d on its other jobs; "
+            "picked on %d untimed token%s\n",
             pn_readers(m.main_type), pn_pool_size(), pn_type_name(m.main_type),
-            pn_decode_width());
+            pn_decode_width(), probe, probe == 1 ? "" : "s");
     r.n_pp = n_pp; r.pp_ms = pp; r.n_tg = n_tg; r.tg_ms = tg;
 
     /* The two lines above are the stream every bench number in README and
@@ -1446,6 +1455,12 @@ static int cmd_bench(int argc, char **argv) {
     pn_head_stats(c, &two0, &back0);
     c->shortlist = 1;                /* greedy: no temperature to pass */
     c->shortlist_temp = 0;
+    for (int i = 0; pn_decode_probing() && i < 16; i++) {   /* as above, if the pool revised */
+        int32_t g = 0;
+        for (uint32_t v = 1; v < m.vocab; v++) if (lg[v] > lg[g]) g = (int32_t)v;
+        lg = pn_forward(c, &g, 1, NULL);
+    }
+    pn_head_stats(c, &two0, &back0);
     t0 = pn_time_ms();
     for (int i = 0; i < n_tg; i++) {
         int32_t g = 0;

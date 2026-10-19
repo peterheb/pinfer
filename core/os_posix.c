@@ -106,10 +106,14 @@ static const cpu_set_t *allowed(void) {
 }
 #endif
 
+#ifdef __linux__
+static short g_core_first[4096];   /* cpu -> its core's first cpu + 1; 0 unknown */
+#endif
+
 int pn_os_core_cpus(int *cpus, int max) {
 #ifdef __linux__
     long n = sysconf(_SC_NPROCESSORS_ONLN);
-    long seen[4096]; int nseen = 0;
+    long seen[4096]; int first[4096], nseen = 0;
     const cpu_set_t *ok = allowed();
     for (long c = 0; c < n && c < 4096; c++) {
         char path[96];
@@ -124,9 +128,11 @@ int pn_os_core_cpus(int *cpus, int max) {
         if ((f = fopen(path, "r"))) { if (fscanf(f, "%d", &pkg) != 1) pkg = 0; fclose(f); }
         long key = (long)pkg * 65536 + id;
         int dup = 0;
-        for (int i = 0; i < nseen; i++) if (seen[i] == key) { dup = 1; break; }
+        for (int i = 0; i < nseen; i++) if (seen[i] == key) { dup = 1; g_core_first[c] = (short)(first[i] + 1); break; }
         if (dup) continue;
         if (nseen < max) cpus[nseen] = (int)c;
+        g_core_first[c] = (short)(c + 1);
+        first[nseen] = (int)c;
         seen[nseen++] = key;
     }
     return nseen;
@@ -179,6 +185,20 @@ int pn_os_pin_self(int cpu) {
 #else
     (void)cpu;
     return 0;
+#endif
+}
+
+/* glibc reads it from the rseq area where the kernel keeps it (2.35 on),
+ * or from the vDSO on x86; on an older arm64 libc it is a system call: on
+ * the RK3399 (glibc 2.31, kernel 4.4) 134 ns on an A53 and 226 on an A72,
+ * about what a clock read costs there, which is why the pool asks it only
+ * around the jobs that take milliseconds. */
+int pn_os_cpu_now(void) {
+#ifdef __linux__
+    int c = sched_getcpu();
+    return c >= 0 && c < 4096 && g_core_first[c] ? g_core_first[c] - 1 : c;
+#else
+    return -1;
 #endif
 }
 

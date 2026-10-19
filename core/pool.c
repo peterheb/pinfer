@@ -69,12 +69,32 @@ typedef struct {
     int             pinned;     /* the workers sit on cores, fastest first */
     int             width;      /* workers a job for "everyone" gets; 0 is all (pn_pool_set_width) */
     uint8_t         frac[PN_MAX_THREADS];   /* worker k takes 1/frac[k] of what is left (pn_deal_take) */
+    /* The cores and the verdict on them: set by calibrate at start, then
+     * revised from the jobs (rank_job, "the running verdict" below). */
+    int             ncpu;                   /* cores a worker may be pinned to; 0 is none */
+    int             cpus[PN_MAX_THREADS];   /* each core's first cpu */
+    double          speed[PN_MAX_THREADS];  /* each core's, the fastest's being 1 */
+    uint8_t         read[PN_MAX_THREADS];   /* a job has measured the core */
+    uint8_t         slow[PN_MAX_THREADS];   /* the verdict: 1 for a slow core */
+    int             at[PN_MAX_THREADS];     /* the core worker k is pinned to, or -1 */
+    int             ranking;    /* the verdict follows the jobs */
+    int             timed;      /* the job running is a measurement (pn_pool_run_measured) */
+    int             verdict;    /* moves whenever the verdict does (pn_pool_verdict) */
+    uint8_t         pend[PN_MAX_THREADS];   /* the verdict the speeds point to, if not this one, */
+    double          pend_t0;                /* and since when (the end of the first such job, less its time), */
+    int             pend_jobs;              /* and how many jobs */
+    double          ranked_ms;  /* measured jobs, in all */
+    int             revised;    /* times the verdict changed after start */
+    int             shuffle;    /* PN_RANK_SHUFFLE (rank_job) */
     /* PN_POOL_STATS: every job's count and wall time by function and thread
      * count, printed when the pool stops (see pn_pool_stop). PN_POOL_PIN=0
-     * or 1 overrules the calibration's verdict (calibrate). Both are read
-     * once and are for finding out what a board does, like PN_GEMV_THREADS
-     * (the decode readers) and PN_DECODE_THREADS (decode's other jobs, both
-     * core/forward.c); none is a setting a user should need. */
+     * or 1 overrules the calibration's verdict (calibrate) and the running
+     * one; PN_RANK_EQUAL_START starts the running verdict from "every core
+     * equal" and PN_RANK_SHUFFLE gives it a new verdict after every
+     * measured job (rank_job). All are read once and are for finding out
+     * what a board does, like PN_GEMV_THREADS (the decode readers) and
+     * PN_DECODE_THREADS (decode's other jobs, both core/forward.c); none is
+     * a setting a user should need. */
     int             stats;
     long            runs;
     struct { pn_job_fn fn; const char *name; int nact; long n; double ms; } stat[32];
@@ -83,6 +103,16 @@ typedef struct {
 } pn_pool;
 
 static pn_pool g_pool;
+
+/* What each worker did in the job just run: the items it took (pn_deal_take
+ * counts them), the core it ran on, and how long it took. A line each, since
+ * every worker writes its own while the others write theirs. */
+typedef struct { _Alignas(64) uint32_t items; int core; double ms; } pn_tally;
+static pn_tally g_tally[PN_MAX_THREADS];
+
+static void tally_begin(int id);   /* "the running verdict", below */
+static void tally_end(int id);
+static void rank_job(int nact, double span);
 
 /* One spin: true until the pool's spin_ms have passed. The clock starts at the
  * first read rather than before the first poll, so a wait that ends within
@@ -135,7 +165,10 @@ have_work:
          * which is why the count travels in the word and not in a field. */
         int nact = (int)(g & 0xff);
         if (id >= nact) continue;
+        int timed = g_pool.timed;
+        if (timed) tally_begin(id);
         g_pool.fn(g_pool.ud, id, nact);
+        if (timed) tally_end(id);
         if (atomic_fetch_add_explicit(&g_pool.done, 1, memory_order_acq_rel) == nact - 2) {
             pthread_mutex_lock(&g_pool.mu);
             pthread_cond_signal(&g_pool.cv_done);
@@ -168,6 +201,7 @@ void pn_pool_start(int n) {
 int pn_pool_size(void) { return g_pool.n ? g_pool.n : 1; }
 int pn_pool_fast(void) { return g_pool.n ? g_pool.fast : 1; }
 int pn_pool_pinned(void) { return g_pool.pinned; }
+int pn_pool_verdict(void) { return g_pool.verdict; }
 
 /* How many workers a job for "everyone" gets. The forward sets it for a
  * decode step (core/forward.c, the decode width): a token's attention and
@@ -216,15 +250,16 @@ void pn_pool_set_active(int n) {
  * (core/SCHED.md).
  *
  * So at start every core is timed: the workers pin themselves to one core
- * after another and run the same short loop, the least of three timings
+ * after another and run the same short loop, the least of five timings
  * each. If the slowest core is within PN_CAL_UNEQUAL of the fastest the
  * cores are equal, the workers unpin, and the board runs as it always did,
  * the OS free to move threads off a core something else wants. Otherwise
  * worker k is pinned to the k-th fastest core, so that a job for k threads
  * runs on the k fastest and the dealing (pn_deal) shares what is left with
  * the rest. The timing is a few milliseconds once, run before the model is
- * read. Where the OS cannot pin (macOS) nothing is measured and nothing is
- * pinned. */
+ * read, and it is only the first verdict: the prompt's matmuls revise it
+ * ("the running verdict", below). Where the OS cannot pin (macOS) nothing is
+ * measured and nothing is pinned. */
 #define PN_CAL_UNEQUAL 1.3
 #define PN_CAL_REPS    5
 
@@ -247,30 +282,24 @@ static double cal_loop(void) {
 }
 
 typedef struct {
-    int    ncpu, phase;         /* 0, 1: time every core; 2: pin in order; 3: unpin */
-    int    cpus[PN_MAX_THREADS], order[PN_MAX_THREADS];
+    int    phase;               /* 0, 1: the two passes */
     double ms[2][PN_MAX_THREADS];
 } cal_job;
 
 static void cal_worker(void *ud, int idx, int nth) {
     cal_job *j = ud;
-    if (j->phase < 2) {
-        /* the second pass walks the cores from the other end, so a core is
-         * timed by two different workers at two different moments */
-        for (int k = idx; k < j->ncpu; k += nth) {
-            int c = j->phase ? j->ncpu - 1 - k : k;
-            pn_os_pin_self(j->cpus[c]);
-            double best = 1e30;
-            for (int r = 0; r < PN_CAL_REPS; r++) {
-                double t = cal_loop();
-                if (t < best) best = t;
-            }
-            j->ms[j->phase][c] = best;
+    int ncpu = g_pool.ncpu;
+    /* the second pass walks the cores from the other end, so a core is
+     * timed by two different workers at two different moments */
+    for (int k = idx; k < ncpu; k += nth) {
+        int c = j->phase ? ncpu - 1 - k : k;
+        pn_os_pin_self(g_pool.cpus[c]);
+        double best = 1e30;
+        for (int r = 0; r < PN_CAL_REPS; r++) {
+            double t = cal_loop();
+            if (t < best) best = t;
         }
-    } else if (j->phase == 2) {
-        pn_os_pin_self(j->cpus[j->order[idx]]);
-    } else {
-        pn_os_pin_self(-1);
+        j->ms[j->phase][c] = best;
     }
 }
 
@@ -282,20 +311,19 @@ static void cal_worker(void *ud, int idx, int nth) {
  * have to name the same set. */
 static int cal_slow(const cal_job *j, int pass, int c) {
     double fastest = 1e30;
-    for (int k = 0; k < j->ncpu; k++) if (j->ms[pass][k] < fastest) fastest = j->ms[pass][k];
+    for (int k = 0; k < g_pool.ncpu; k++) if (j->ms[pass][k] < fastest) fastest = j->ms[pass][k];
     return j->ms[pass][c] >= fastest * PN_CAL_UNEQUAL;
 }
 
-static void calibrate(int n) {
+/* Both passes over every core: each core's speed against the fastest (the
+ * least of its two timings) into speed[], and the verdict into slow[], a
+ * core slow only where both passes call it so. */
+static void time_cores(double *speed, uint8_t *slow) {
     static cal_job j;
-    const char *e = getenv("PN_POOL_PIN");
-    int force = e ? atoi(e) : -1;           /* 0: never pin; 1: pin whatever the timings say */
-    j.ncpu = pn_os_core_cpus(j.cpus, PN_MAX_THREADS);
-    g_pool.fast = n;
-    if (j.ncpu < n || force == 0) return;   /* nothing to pin to, or more workers than cores */
-    for (j.phase = 0; j.phase < 2; j.phase++) pn_pool_run_named(cal_worker, &j, n, "calibrate");
+    int ncpu = g_pool.ncpu;
+    for (j.phase = 0; j.phase < 2; j.phase++) pn_pool_run_named(cal_worker, &j, g_pool.n, "calibrate");
     int nslow = 0, nslow1 = 0, agree = 1;
-    for (int c = 0; c < j.ncpu; c++) {
+    for (int c = 0; c < ncpu; c++) {
         int s0 = cal_slow(&j, 0, c), s1 = cal_slow(&j, 1, c);
         if (s0 != s1) agree = 0;
         nslow += s0; nslow1 += s1;
@@ -303,49 +331,256 @@ static void calibrate(int n) {
     if (g_pool.stats) {   /* each pass's own timings, so the counts can be read off them */
         for (int pass = 0; pass < 2; pass++) {
             fprintf(stderr, "pool: pass %d", pass + 1);
-            for (int c = 0; c < j.ncpu; c++) fprintf(stderr, " cpu%d %.3f", j.cpus[c], j.ms[pass][c]);
+            for (int c = 0; c < ncpu; c++) fprintf(stderr, " cpu%d %.3f", g_pool.cpus[c], j.ms[pass][c]);
             fprintf(stderr, " ms; %d slow\n", pass ? nslow1 : nslow);
         }
         fprintf(stderr, "pool: passes %s\n", agree ? "agree" : "disagree");
     }
-    for (int c = 0; c < j.ncpu; c++)
-        if (j.ms[1][c] < j.ms[0][c]) j.ms[0][c] = j.ms[1][c];   /* the least of both passes */
-    /* the cores, fastest first */
-    for (int c = 0; c < j.ncpu; c++) j.order[c] = c;
-    for (int a = 1; a < j.ncpu; a++)
-        for (int b = a; b > 0 && j.ms[0][j.order[b]] < j.ms[0][j.order[b - 1]]; b--) {
-            int t = j.order[b]; j.order[b] = j.order[b - 1]; j.order[b - 1] = t;
-        }
-    double fastest = j.ms[0][j.order[0]], slowest = j.ms[0][j.order[j.ncpu - 1]];
-    if ((!nslow || !agree) && force != 1) { j.phase = 3; pn_pool_run_named(cal_worker, &j, n, "calibrate"); return; }
-    int fast = 0;
-    while (fast < n && j.ms[0][j.order[fast]] < fastest * PN_CAL_UNEQUAL) fast++;
-    g_pool.fast = fast;
-    g_pool.pinned = 1;
-    /* A slow core's first piece must not outlast a fast core's whole run:
-     * half of a run on a core 4.4x slower (the 7c's A55) is 2.2 runs. So a
-     * worker on a core r times slower than the fastest takes 1/(2r) of what
-     * is left, up to a sixteenth, and the fastest keep halving: when every
-     * worker took fifths on the 7c the two A76s stole an A55's tail in
-     * fifths too, and a decode matmul took 148 us a call against 97 on the
-     * A76s alone (core/SCHED.md). The same halves-to-sixteenths on an M4
-     * Pro, where nothing can be pinned so every worker took the one
-     * fraction: nine threads, one on an efficiency core, prefill 209 -> 241
-     * tok/s and level with eight threads, while sixteenths on the eight
-     * alone cost decode 16%. */
-    (void)slowest;
-    for (int k = 0; k < n; k++) {
-        double r = 2.0 * j.ms[0][j.order[k]] / fastest + 0.999;
+    double fastest = 1e30;
+    for (int c = 0; c < ncpu; c++) {
+        if (j.ms[1][c] < j.ms[0][c]) j.ms[0][c] = j.ms[1][c];
+        if (j.ms[0][c] < fastest) fastest = j.ms[0][c];
+    }
+    for (int c = 0; c < ncpu; c++) {
+        speed[c] = fastest / j.ms[0][c];
+        slow[c] = nslow && agree && j.ms[0][c] >= fastest * PN_CAL_UNEQUAL;
+    }
+}
+
+static void settle(int pin);   /* below: puts the workers where the verdict says */
+
+static void calibrate(int n) {
+    const char *e = getenv("PN_POOL_PIN");
+    int force = e ? atoi(e) : -1;           /* 0: never pin; 1: pin whatever the timings say */
+    int ncpu = pn_os_core_cpus(g_pool.cpus, PN_MAX_THREADS);
+    if (ncpu > PN_MAX_THREADS) ncpu = PN_MAX_THREADS;   /* it counts past what it stores */
+    g_pool.fast = n;
+    for (int k = 0; k < PN_MAX_THREADS; k++) g_pool.at[k] = -1;
+    if (ncpu < n || force == 0) return;     /* nothing to pin to, or more workers than cores */
+    g_pool.ncpu = ncpu;
+    time_cores(g_pool.speed, g_pool.slow);
+    if (getenv("PN_RANK_EQUAL_START"))   /* for tests: the start that timed every core equal */
+        for (int c = 0; c < ncpu; c++) { g_pool.speed[c] = 1; g_pool.slow[c] = 0; }
+    g_pool.ranking = force < 0;   /* PN_POOL_PIN=1: the verdict is this one and stays it */
+    g_pool.shuffle = g_pool.ranking && getenv("PN_RANK_SHUFFLE");
+    settle(force == 1);
+    if (g_pool.stats)
+        fprintf(stderr, "pool: at start, %d fast of %d, %s\n", g_pool.fast, g_pool.n,
+                g_pool.pinned ? "pinned fastest first" : "not pinned");
+}
+
+/* ------------------------------------------------ the running verdict -- */
+
+/* The calibration is a few milliseconds at start, and what it times is the
+ * chip in that moment. Three ways that moment was not the chip's
+ * (core/SCHED.md): a Ryzen AI Max+ 395, sixteen equal cores, timed eight of
+ * them slow twice while its power limit held one CCX down after ten minutes
+ * of all-core load (186 starts of 280 back to back); a Snapdragon 7c and an
+ * RK3399 timed their big cores level with the little ones and ran the old
+ * unpinned pool, the 7c in 4 starts of 15 while its own services ran, the
+ * RK3399 in 1 of 20; and a verdict, right or wrong, was never looked at
+ * again.
+ *
+ * So the jobs keep measuring. A prompt chunk's matmul is the measurement
+ * (pn_pool_run_measured): every row costs the same, it is compute bound as
+ * the calibration's loop is, and it runs on every worker for milliseconds.
+ * Each worker counts the rows it took and its time, and as the rows are
+ * dealt, a worker on a core twice as fast takes twice the rows in the same
+ * time: rows / ms is each core's rate in that job, and that rate against the
+ * job's own, weighted by the speeds already known, is a reading of the
+ * core's speed. A core's first reading replaces the loop's number, and the
+ * later ones move it with a time constant of PN_RANK_TAU ms of the core's
+ * measured work, so one job is one reading among many; the slow cores'
+ * pieces follow it (set_pieces). Pinned, a worker's core is the one it is
+ * pinned to; not pinned, it is the core the OS says the worker is on, asked
+ * before and after (pn_os_cpu_now), and a worker that moved in between is no
+ * reading, nor are two that shared a core: unpinned on a cool Ryzen AI Max+
+ * 395, the OS put two workers on one core's SMT siblings for long enough
+ * that the core read 0.60-0.66 for 64 jobs, and the verdict went to "14 fast
+ * of 16" and back within a second, in 3 starts of 6 (core/SCHED.md,
+ * 2026-10-19).
+ *
+ * The verdict follows the speeds with hysteresis: a core turns slow at
+ * PN_CAL_UNEQUAL, as at start, and back within PN_RANK_EQUAL, and the
+ * speeds have to point to the same new verdict in PN_RANK_HOLD_JOBS
+ * measured jobs in a row spanning PN_RANK_HOLD ms before it is taken. That
+ * hold is what the loop's second pass is at start: a vCPU a
+ * hypervisor borrows for a moment, or another process's burst, moves one
+ * core's speed for a job or two and a different core's the next, so the
+ * verdict the speeds point to changes from job to job and is never held. A
+ * big core is ahead in every job. Both counts, because a slow board's job is
+ * long: on the RK3399 one A72 read 0.73 for 200 ms of qwen3.5-0.8b's
+ * prompt, eleven jobs, and with the time alone the pool went to one fast
+ * core and back 300 ms later (core/SCHED.md, 2026-10-19). The span is
+ * wall time, not measured time, so a short prompt's jobs count with the
+ * next prompt's: smollm2-135m's 512-token prompt on an i9-12900HK is 65 ms
+ * of measured matmuls, and with 200 ms of those asked for, a start that
+ * called its E-cores fast (reading 0.27-0.29) was never revised.
+ *
+ * The jobs are the judge and the loop is not asked again, because the loop
+ * measures less of a core than a matmul does: eight scalar FMA chains put
+ * the 7c's A76 2x ahead of its A55 where the matmuls have it 4-7x ahead.
+ * In a version that timed the cores again to confirm the jobs, the 7c with
+ * its own services busy had the loop call the cores equal five times
+ * running while the jobs read the A76s far ahead, and the pool ran unpinned
+ * at 85-110 ms a token, where once pinned it ran at 15 (core/SCHED.md,
+ * 2026-10-19). A chip that slows down evenly keeps its speeds level; one
+ * CCX held down for a minute is slow for that minute and let go when it
+ * comes back. What a new verdict moves is the pins, the pieces and the fast
+ * count, and with them decode's pair is probed again (core/forward.c,
+ * dec_begin). Every piece of every job still ends on the same rows, so the
+ * output is the same bits before and after. */
+#define PN_RANK_EQUAL  1.15
+#define PN_RANK_TAU    50.0     /* ms */
+#define PN_RANK_HOLD   200.0    /* ms */
+#define PN_RANK_HOLD_JOBS 64
+#define PN_RANK_MIN_MS 0.1      /* a worker's time shorter than this is no reading */
+
+static int core_of(int cpu) {
+    for (int c = 0; c < g_pool.ncpu; c++) if (g_pool.cpus[c] == cpu) return c;
+    return -1;   /* not a core's first cpu: an SMT sibling, or outside the mask */
+}
+
+static void tally_begin(int id) {
+    pn_tally *t = &g_tally[id];
+    t->items = 0;
+    t->core = g_pool.at[id] >= 0 ? g_pool.at[id] : core_of(pn_os_cpu_now());
+    t->ms = pn_time_ms();
+}
+
+static void tally_end(int id) {
+    pn_tally *t = &g_tally[id];
+    t->ms = pn_time_ms() - t->ms;
+    if (g_pool.at[id] < 0 && core_of(pn_os_cpu_now()) != t->core) t->core = -1;
+}
+
+static void pin_worker(void *ud, int idx, int nth) {
+    (void)ud; (void)nth;
+    pn_os_pin_self(g_pool.at[idx] >= 0 ? g_pool.cpus[g_pool.at[idx]] : -1);
+}
+
+/* A slow core's first piece must not outlast a fast core's whole run: half
+ * of a run on a core 4.4x slower (the 7c's A55) is 2.2 runs. So a worker on
+ * a core r times slower than the fastest takes 1/(2r) of what is left, up to
+ * a sixteenth, and the fastest keep halving: when every worker took fifths
+ * on the 7c the two A76s stole an A55's tail in fifths too, and a decode
+ * matmul took 148 us a call against 97 on the A76s alone (core/SCHED.md).
+ * The same halves-to-sixteenths on an M4 Pro, where nothing can be pinned
+ * so every worker took the one fraction: nine threads, one on an efficiency
+ * core, prefill 209 -> 241 tok/s and level with eight threads, while
+ * sixteenths on the eight alone cost decode 16%. A core the verdict calls
+ * fast takes halves whatever its speed reads, so that the noise in a running
+ * speed does not move its pieces. */
+static void set_pieces(void) {
+    for (int k = 0; k < g_pool.n; k++) {
+        int c = g_pool.at[k];
+        double r = c >= 0 && g_pool.slow[c] ? 2.0 / g_pool.speed[c] + 0.999 : 2;
         g_pool.frac[k] = (uint8_t)(r < 2 ? 2 : r > 16 ? 16 : r);
     }
-    j.phase = 2;
-    pn_pool_run_named(cal_worker, &j, n, "calibrate");
+}
+
+/* From the verdict in g_pool.slow: with a slow core anywhere (or `pin`),
+ * worker k goes on the k-th fastest core - the cores the verdict calls fast
+ * first, so that the first `fast` workers are on them, each group fastest
+ * first - and the fast count is the workers on cores that are not slow; with
+ * none, every worker is unpinned and fast. One job on every worker, each
+ * pinning itself. */
+static int ahead(int a, int b) {   /* core a goes before core b */
+    if (g_pool.slow[a] != g_pool.slow[b]) return g_pool.slow[b];
+    return g_pool.speed[a] > g_pool.speed[b];
+}
+
+static void settle(int pin) {
+    int n = g_pool.n, ncpu = g_pool.ncpu, order[PN_MAX_THREADS], any = pin;
+    for (int c = 0; c < ncpu; c++) { order[c] = c; any |= g_pool.slow[c]; }
+    for (int a = 1; a < ncpu; a++)
+        for (int b = a; b > 0 && ahead(order[b], order[b - 1]); b--) {
+            int t = order[b]; order[b] = order[b - 1]; order[b - 1] = t;
+        }
+    g_pool.pinned = any;
+    g_pool.fast = 0;
+    for (int k = 0; k < n; k++) {
+        g_pool.at[k] = any ? order[k] : -1;
+        if (!any || !g_pool.slow[order[k]]) g_pool.fast++;
+    }
+    set_pieces();
+    pn_pool_run_named(pin_worker, NULL, n, "pin");
+}
+
+static void revise(double span) {
+    int ncpu = g_pool.ncpu, same = 1, held = 1;
+    uint8_t want[PN_MAX_THREADS];
+    for (int c = 0; c < ncpu; c++) {
+        double r = 1.0 / g_pool.speed[c];
+        want[c] = g_pool.slow[c] ? r > PN_RANK_EQUAL : r >= PN_CAL_UNEQUAL;
+        same &= want[c] == g_pool.slow[c];
+        held &= want[c] == g_pool.pend[c];
+    }
+    double now = pn_time_ms();
+    if (same) { g_pool.pend_jobs = 0; memcpy(g_pool.pend, g_pool.slow, (size_t)ncpu); return; }
+    if (!held || !g_pool.pend_jobs) { g_pool.pend_t0 = now - span; g_pool.pend_jobs = 0; memcpy(g_pool.pend, want, (size_t)ncpu); }
+    if (++g_pool.pend_jobs < PN_RANK_HOLD_JOBS || now - g_pool.pend_t0 < PN_RANK_HOLD) return;
+    memcpy(g_pool.slow, want, (size_t)ncpu);
+    g_pool.pend_jobs = 0;
+    g_pool.verdict++;
+    g_pool.revised++;
+    settle(0);
+    if (g_pool.stats) {
+        fprintf(stderr, "pool: revised at %.0f ms, %.0f ms measured: %d fast of %d, %s;",
+                pn_time_ms() - g_pool.t_start, g_pool.ranked_ms, g_pool.fast, g_pool.n,
+                g_pool.pinned ? "pinned fastest first" : "not pinned");
+        for (int c = 0; c < ncpu; c++) fprintf(stderr, " cpu%d %.2f", g_pool.cpus[c], g_pool.speed[c]);
+        fprintf(stderr, "\n");
+    }
+}
+
+/* After a measured job, on the calling thread, every worker done. */
+static void rank_job(int nact, double span) {
+    double rate[PN_MAX_THREADS], sr = 0, ss = 0;
+    uint8_t on[PN_MAX_THREADS] = {0};   /* workers a core had */
+    int m = 0;
+    for (int w = 0; w < nact; w++) if (g_tally[w].core >= 0) on[g_tally[w].core]++;
+    for (int w = 0; w < nact; w++) {
+        const pn_tally *t = &g_tally[w];
+        rate[w] = 0;
+        if (t->core < 0 || on[t->core] > 1 || !t->items || t->ms < PN_RANK_MIN_MS || t->ms < span / 2) continue;
+        rate[w] = t->items / t->ms;
+        sr += rate[w];
+        ss += g_pool.speed[t->core];
+        m++;
+    }
+    if (m < 2) return;
+    double per = sr / ss, top = 0;   /* the job's rate on a core of speed 1 */
+    for (int w = 0; w < nact; w++) {
+        if (rate[w] == 0) continue;
+        const pn_tally *t = &g_tally[w];
+        /* a core's first reading replaces the loop's number outright */
+        double a = g_pool.read[t->core] ? t->ms / (t->ms + PN_RANK_TAU) : 1;
+        g_pool.speed[t->core] += a * (rate[w] / per - g_pool.speed[t->core]);
+        g_pool.read[t->core] = 1;
+    }
+    for (int c = 0; c < g_pool.ncpu; c++) if (g_pool.speed[c] > top) top = g_pool.speed[c];
+    for (int c = 0; c < g_pool.ncpu; c++) g_pool.speed[c] /= top;
+    g_pool.ranked_ms += span;
+    if (g_pool.shuffle) {
+        /* PN_RANK_SHUFFLE, for tests/detcheck.py: a different verdict after
+         * every measured job, so a run moves its pins, pieces and fast count
+         * hundreds of times and has to write the bits a still pool does */
+        for (int c = 0; c < g_pool.ncpu; c++) g_pool.slow[c] = (c + g_pool.revised) % 3 == 0;
+        g_pool.verdict++;
+        g_pool.revised++;
+        settle(0);
+        return;
+    }
+    if (g_pool.pinned) set_pieces();
+    revise(span);
 }
 
 /* Run `fn` on the first `nact` workers. The rest see the generation move
  * and read from the word that they are not in it; the barrier counts only
- * the ones that are. */
-void pn_pool_run_named(pn_job_fn fn, void *ud, int nact, const char *name) {
+ * the ones that are. A `timed` job is also a reading of the cores' speeds
+ * (rank_job). */
+static void run_job(pn_job_fn fn, void *ud, int nact, const char *name, int timed) {
     int n = g_pool.n;
     if (nact > n) nact = n;
     if (nact <= 1) { fn(ud, 0, 1); return; }
@@ -353,8 +588,9 @@ void pn_pool_run_named(pn_job_fn fn, void *ud, int nact, const char *name) {
     int act = atomic_load_explicit(&g_pool.active, memory_order_relaxed);
     if (act && nact > act) set_active(nact < n ? nact : 0);   /* wake the ones this job wants */
     g_pool.fn = fn; g_pool.ud = ud;
+    g_pool.timed = timed;
     g_pool.runs++;
-    double t_run = g_pool.stats ? pn_time_ms() : 0;
+    double t_run = g_pool.stats || timed ? pn_time_ms() : 0;
     atomic_store_explicit(&g_pool.done, 0, memory_order_relaxed);
     /* published under the mutex so a worker that has already committed to
      * cond_wait cannot miss the wakeup */
@@ -365,7 +601,9 @@ void pn_pool_run_named(pn_job_fn fn, void *ud, int nact, const char *name) {
     pthread_cond_broadcast(&g_pool.cv_work);
     pthread_mutex_unlock(&g_pool.mu);
 
+    if (timed) tally_begin(0);
     fn(ud, 0, nact);   /* the calling thread is worker 0 */
+    if (timed) tally_end(0);
 
     pn_spin sp = {0};
     while (atomic_load_explicit(&g_pool.done, memory_order_acquire) < nact - 1
@@ -376,8 +614,10 @@ void pn_pool_run_named(pn_job_fn fn, void *ud, int nact, const char *name) {
             pthread_cond_wait(&g_pool.cv_done, &g_pool.mu);
         pthread_mutex_unlock(&g_pool.mu);
     }
+    double dt = t_run ? pn_time_ms() - t_run : 0;
+    g_pool.timed = 0;
+    if (timed) rank_job(nact, dt);
     if (g_pool.stats) {
-        double dt = pn_time_ms() - t_run;
         int i;
         for (i = 0; i < g_pool.nstat; i++)
             if (g_pool.stat[i].fn == fn && g_pool.stat[i].nact == nact && g_pool.stat[i].name == name) break;
@@ -387,6 +627,17 @@ void pn_pool_run_named(pn_job_fn fn, void *ud, int nact, const char *name) {
         }
         if (i < 32) { g_pool.stat[i].n++; g_pool.stat[i].ms += dt; }
     }
+}
+
+void pn_pool_run_named(pn_job_fn fn, void *ud, int nact, const char *name) {
+    run_job(fn, ud, nact, name, 0);
+}
+
+/* A job that measures the cores as it runs: its items all cost the same,
+ * nothing inside it waits on another worker, and it takes milliseconds
+ * (core/forward.c's prompt-chunk matmul). */
+void pn_pool_run_measured(pn_job_fn fn, void *ud, int nact, const char *name) {
+    run_job(fn, ud, nact, name, g_pool.ranking);
 }
 
 void pn_pool_run_n(pn_job_fn fn, void *ud, int nact) { pn_pool_run_named(fn, ud, nact, ""); }
@@ -491,6 +742,7 @@ int pn_deal_take(pn_deal *d, int idx, uint32_t *i0, uint32_t *i1) {
                                                       memory_order_acq_rel,
                                                       memory_order_relaxed)) {
                 *i0 = cur; *i1 = cur + take;
+                g_tally[idx].items += take;   /* the running verdict's count */
                 return 1;
             }
         }
@@ -572,6 +824,13 @@ void pn_pool_stop(void) {
         fprintf(stderr, "pool: %d fast of %d, %s, pieces 1/%u..1/%u\n", g_pool.fast, g_pool.n,
                 g_pool.pinned ? "pinned fastest first" : "not pinned",
                 g_pool.frac[0], g_pool.frac[g_pool.n - 1]);
+        if (g_pool.ranking) {
+            fprintf(stderr, "pool: ranked on %.0f ms of measured jobs, revised %d time%s;",
+                    g_pool.ranked_ms, g_pool.revised, g_pool.revised == 1 ? "" : "s");
+            for (int c = 0; c < g_pool.ncpu; c++)
+                fprintf(stderr, " cpu%d %.2f", g_pool.cpus[c], g_pool.speed[c]);
+            fprintf(stderr, "\n");
+        }
         fprintf(stderr, "pool: %ld runs, %.1f ms since start\n", g_pool.runs,
                 pn_time_ms() - g_pool.t_start);
         for (int i = 0; i < g_pool.nstat; i++)

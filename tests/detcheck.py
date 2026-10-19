@@ -7,7 +7,12 @@ Per model:
   - `pinfer logits --dump` over one fixed prompt, RUNS times (20 by default,
     DETCHECK_RUNS to change it), each in a fresh process: every dump must
     hash the same. The prompt is long enough for a full prefill chunk and a
-    short one after it.
+    short one after it. The runs cycle through what the scheduler may do to
+    a request - the default pool; PN_RANK_SHUFFLE, a new verdict on the
+    cores after every prompt matmul, so pins, pieces and the fast count move
+    hundreds of times a run (core/pool.c, "the running verdict"); and pools
+    of two and three threads - because scheduling must never change the
+    order of a sum.
   - `pinfer serve`, greedy with logprobs, six requests on one server: A
     cold; A again, warm (the server keeps the prefix and re-forwards the last
     position alone); B, which differs from A in its last word or two, so it
@@ -64,8 +69,17 @@ def logits_runs(pinfer, model):
         npy = os.path.join(d, "l.npy")
         t0 = time.time()
         for i in range(RUNS):
-            subprocess.run([pinfer, "logits", model, TEXT, "--raw", "--dump", npy],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            env, extra = dict(os.environ), []
+            if i % 4 == 1:
+                env["PN_RANK_SHUFFLE"] = "1"
+            elif i % 4 == 2:
+                extra = ["-t", "2"]
+            elif i % 4 == 3:
+                env["PN_RANK_SHUFFLE"] = "1"
+                extra = ["-t", "3"]
+            subprocess.run([pinfer, "logits", model, TEXT, "--raw", "--dump", npy] + extra,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+                           env=env)
             h = hashlib.sha256(open(npy, "rb").read()).hexdigest()
             hashes.setdefault(h, []).append(i)
     if len(hashes) != 1:

@@ -718,10 +718,36 @@ static int dec_busy(int i) {
     return g_dec_cand[i].readers > g_dec_cand[i].width ? g_dec_cand[i].readers : g_dec_cand[i].width;
 }
 
+static int g_dec_verdict;           /* the pool's verdict the pairs were drawn from */
+/* PN_POOL_STATS: the decided pair's tokens, sixteen at a time, so a run that
+ * drifts - a chip warming, a power limit - shows it */
+static double g_dec_t0, g_dec_win;
+static int    g_dec_nwin;
+static int dec_stats(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("PN_POOL_STATS") != NULL;
+    return v;
+}
+
+/* Whether the next decode token is one of the probe's: the probe has not
+ * run, or the pool has revised its cores since (core/pool.c, "the running
+ * verdict"), so the fast pair is other cores now and the race is run again.
+ * `pinfer bench` runs these tokens before its timing. */
+int pn_decode_probing(void) {
+    return !g_dec.readers || pn_pool_verdict() != g_dec_verdict;
+}
+
 /* Around a decode token: begin applies this token's pair and says which (-1
  * when decided), end books its time and gives the verdict when the rounds
  * are in. */
 static int dec_begin(pn_ctx *c) {
+    if (pn_pool_verdict() != g_dec_verdict) {
+        g_dec_verdict = pn_pool_verdict();
+        memset(&g_dec, 0, sizeof g_dec);
+        memset(g_dec_out, 0, sizeof g_dec_out);
+        memset(g_dec_ms, 0, sizeof g_dec_ms);
+        g_dec_n = g_dec_round = g_dec_pos = 0;
+    }
     if (!g_dec.readers && !g_dec_n) {
         int pool = pn_pool_size(), fast = pn_pool_fast();
         int pol = pn_k_gemv_threads(pool, c->m->main_type);   /* PN_GEMV_THREADS, if set */
@@ -734,7 +760,11 @@ static int dec_begin(pn_ctx *c) {
         }
         if (g_dec_n == 1) g_dec = g_dec_cand[0];
     }
-    if (g_dec.readers) { dec_apply(g_dec); return -1; }
+    if (g_dec.readers) {
+        dec_apply(g_dec);
+        if (dec_stats()) g_dec_t0 = pn_time_ms();
+        return -1;
+    }
     int idx[3], m = dec_in(idx);
     int which = idx[(g_dec_round & 1) ? m - 1 - g_dec_pos : g_dec_pos];
     dec_apply(g_dec_cand[which]);
@@ -763,7 +793,7 @@ static void dec_end(int which) {
                 int b = idx[0];
                 for (int i = 1; i < m; i++) if (g_dec_ms[idx[i]] < g_dec_ms[b] * PN_DEC_GAIN) b = idx[i];
                 g_dec = g_dec_cand[b];
-                if (getenv("PN_POOL_STATS")) {
+                if (dec_stats()) {
                     fprintf(stderr, "probe: readers/width, %d rounds:", g_dec_round);
                     for (int i = 0; i < g_dec_n; i++)
                         fprintf(stderr, " %d/%d %.1f ms%s", g_dec_cand[i].readers, g_dec_cand[i].width,
@@ -771,6 +801,14 @@ static void dec_end(int which) {
                     fprintf(stderr, " -> %d/%d\n", g_dec.readers, g_dec.width);
                 }
             }
+        }
+    }
+    if (which == -1 && g_dec_t0 > 0) {
+        g_dec_win += pn_time_ms() - g_dec_t0;
+        if (++g_dec_nwin == 16) {
+            fprintf(stderr, "decode: 16 tokens on %d/%d, %.2f ms each\n",
+                    g_dec.readers, g_dec.width, g_dec_win / 16);
+            g_dec_win = 0; g_dec_nwin = 0;
         }
     }
     pn_pool_set_width(0);   /* a prompt's chunk is everyone's */
@@ -926,6 +964,8 @@ static int act_prepare(pn_ctx *c, const float *x, const pn_tensor *w, uint32_t T
     return use_i8;
 }
 
+#define PN_RANK_T 16   /* the narrowest chunk that measures the cores */
+
 void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32_t T) {
     int use_i8 = act_prepare(c, x, w, T);
     mm_job j = { .c = c, .out = out, .x = x, .w = w, .T = T, .use_i8 = use_i8,
@@ -945,7 +985,14 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
      * tests/detcheck.py's cold/warm request is what says so. */
     int nact = T == 1 ? pn_readers(c->m->main_type) : pn_pool_size();
     pn_deal_init(&j.d, w->rows, pn_k_panel_rows(), nact);
-    pn_pool_run_named(mm_worker, &j, nact, T == 1 ? "matmul, one column" : "matmul, a chunk");
+    /* A prompt's chunk is also what the pool ranks its cores on (core/pool.c,
+     * "the running verdict"): every row costs the same and the panel reuses
+     * it T times, which makes the job compute bound. A drafted chunk of four
+     * (prompt lookup) streams its rows as decode does and is no reading. */
+    if (T >= PN_RANK_T)
+        pn_pool_run_measured(mm_worker, &j, nact, "matmul, a chunk");
+    else
+        pn_pool_run_named(mm_worker, &j, nact, T == 1 ? "matmul, one column" : "matmul, a chunk");
 
     /* Unconditional: adapters.c returns on the first word when no adapter is
      * bound, and keying off the tensor here would mean writing a per-model

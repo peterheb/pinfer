@@ -92,6 +92,8 @@ size_t pn_page_size(void) {
  * pool) is the core's cpu, and a core with none is not counted. Processor
  * group 0 only, which holds every machine this runs on (a group is up to 64
  * logical processors). */
+static signed char g_core_first[64];   /* cpu -> its core's first cpu + 1; 0 unknown */
+
 int pn_os_core_cpus(int *cpus, int max) {
     DWORD_PTR pmask = ~(DWORD_PTR)0, smask;
     GetProcessAffinityMask(GetCurrentProcess(), &pmask, &smask);
@@ -108,6 +110,7 @@ int pn_os_core_cpus(int *cpus, int max) {
             if (!m) continue;
             int cpu = 0;
             while (!(m & 1)) { m >>= 1; cpu++; }
+            for (int k = cpu; m; m >>= 1, k++) if (m & 1) g_core_first[k] = (signed char)(cpu + 1);
             if (cores < max) cpus[cores] = cpu;
             cores++;
         }
@@ -137,6 +140,12 @@ int pn_os_pin_self(int cpu) {
     DWORD_PTR mask = (DWORD_PTR)1 << cpu, pmask, smask;
     if (cpu < 0 && GetProcessAffinityMask(GetCurrentProcess(), &pmask, &smask)) mask = pmask;
     return SetThreadAffinityMask(GetCurrentThread(), mask) != 0;
+}
+
+/* Within group 0, which is the only group pn_os_core_cpus counts. */
+int pn_os_cpu_now(void) {
+    int c = (int)GetCurrentProcessorNumber();
+    return c < 64 && g_core_first[c] ? g_core_first[c] - 1 : c;
 }
 
 /* ---------------------------------------------------------------- memory -- */
