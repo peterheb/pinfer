@@ -1083,6 +1083,8 @@ int  pn_pool_fast(void);     /* workers on a core as fast as the fastest (core/p
 int  pn_readers(uint32_t main_type);   /* decode readers for a file of this type (core/forward.c) */
 int  pn_decode_width(void);            /* workers on decode's other jobs (core/forward.c) */
 int  pn_decode_probing(void);          /* the next decode token is one of the probe's */
+int  pn_prompt_threads(void);          /* workers on a prompt chunk (core/forward.c) */
+int  pn_prompt_probing(void);          /* the next full prompt chunk is one of the race's */
 int  pn_pool_pinned(void);   /* 1 when the workers were pinned to cores, fastest first */
 int  pn_pool_verdict(void);  /* changes whenever the fast count or the pins do (core/pool.c) */
 /* Workers a job for "everyone" gets (pn_pool_run, pn_parallel_*): the pool,

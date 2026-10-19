@@ -811,7 +811,98 @@ static void dec_end(int which) {
             g_dec_win = 0; g_dec_nwin = 0;
         }
     }
-    pn_pool_set_width(0);   /* a prompt's chunk is everyone's */
+    pn_pool_set_width(0);   /* a prompt's chunk is everyone's, unless prompt_begin says */
+}
+
+/* ---------------------------------------------------- the prompt's width -- */
+
+/* How many workers a chunk of more than one column runs on, its matmuls and
+ * every other job of it. Mostly the whole pool: a prompt chunk is compute
+ * bound and the dealing gives a slow core only what it can finish, so a
+ * chunk of smollm2-135m takes an RK3399's six cores 455 ms and its two A72s
+ * 791, and one of qwen3.5-0.8b a 7c's eight cores 1105 ms and its two A76s
+ * 1535 (core/SCHED.md, 2026-10-19). Not everywhere: an
+ * i9-12900HK's six P-cores alone, against all fourteen cores, prefill
+ * smollm2-135m and qwen3.5-0.8b faster and llama-3.2-1b slower (core/SCHED.md,
+ * 2026-10-19), which is a property of the chip and the file together. So
+ * the width is raced as decode's pair is, on the prompt's own chunks: where
+ * the pool has fast cores and slow ones, four full chunks run on the pool,
+ * the fast cores, the fast cores and the pool (A B B A, so that the
+ * attention's growth along the prompt favours neither), either out after
+ * the first two if PN_DEC_DROP behind, the fast cores kept only if
+ * PN_DEC_GAIN ahead over the four, the pool being what the tree did before.
+ * The process's first full chunk is not one of them: smollm2-135m's ran
+ * at 41-44 ms on the i9-12900HK where the next, further along, ran at 35.
+ * Every job's rows are dealt (pn_deal), so either width writes the same
+ * bits; the cost is the chunks run on the width that loses. Once a process,
+ * and again when the pool revises its verdict. PN_PROMPT_THREADS names the
+ * width outright.
+ *
+ * What the race does not see is the prompt past its laps: the attention's
+ * share grows with the position, and the fast cores lose it. smollm2-135m
+ * on the i9-12900HK, chunk by chunk, fast cores against the pool: 31.0
+ * against 34.8 ms at position 128, 34.5 against 37.9 at 256, 41.0 against
+ * 41.3 at 384; a 2048-token prompt is 934-936 ms on the fast cores against
+ * 890-899 on the pool, where the race picks the fast cores (core/SCHED.md,
+ * 2026-10-19). qwen3.5-0.8b, whose attention is mostly linear, keeps its
+ * lead: 3247-3273 against 3631. */
+static int    g_pw;            /* the width: 0 is the whole pool */
+static int    g_pw_state;      /* 0: to decide; 1: racing; 2: decided */
+static int    g_pw_verdict;    /* the pool's verdict it is for */
+static int    g_pw_k, g_pw_which, g_pw_warm;
+static double g_pw_ms[2], g_pw_t0, g_pw_lap[4];
+
+int pn_prompt_threads(void) { return g_pw ? g_pw : pn_pool_size(); }
+
+static int prompt_env(void) {
+    static int env = -1;
+    if (env < 0) {
+        const char *e = getenv("PN_PROMPT_THREADS");
+        env = e && atoi(e) > 0 ? atoi(e) : 0;
+    }
+    return env;
+}
+
+/* Whether the next full chunk is one of the race's. */
+int pn_prompt_probing(void) {
+    if (g_pw_state == 2 && pn_pool_verdict() == g_pw_verdict) return 0;
+    return !prompt_env() && pn_pool_fast() < pn_pool_size();
+}
+
+static void prompt_begin(const pn_ctx *c, uint32_t T) {
+    int env = prompt_env(), pool = pn_pool_size(), fast = pn_pool_fast();
+    if (pn_pool_verdict() != g_pw_verdict) { g_pw_verdict = pn_pool_verdict(); g_pw_state = 0; }
+    if (g_pw_state == 0) {
+        g_pw = env && env < pool ? env : 0;
+        g_pw_k = 0; g_pw_ms[0] = g_pw_ms[1] = 0;
+        g_pw_state = env || fast >= pool ? 2 : 1;
+    }
+    g_pw_which = -1;
+    if (g_pw_state == 1) {   /* a short chunk runs on the pool, outside the race */
+        g_pw_which = T == c->chunk && g_pw_warm ? g_pw_k == 1 || g_pw_k == 2 : -1;
+        if (T == c->chunk) g_pw_warm = 1;
+        g_pw = g_pw_which == 1 ? fast : 0;
+        if (g_pw_which >= 0) g_pw_t0 = pn_time_ms();
+    }
+    pn_pool_set_width(g_pw);
+    pn_pool_set_active(g_pw);
+}
+
+static void prompt_end(void) {
+    /* a chunk the pool revised its cores in is no lap: the next one starts over */
+    if (g_pw_which < 0 || pn_pool_verdict() != g_pw_verdict) return;
+    g_pw_lap[g_pw_k] = pn_time_ms() - g_pw_t0;
+    g_pw_ms[g_pw_which] += g_pw_lap[g_pw_k];
+    double a = g_pw_ms[0], b = g_pw_ms[1];   /* the pool's, the fast cores' */
+    if (++g_pw_k < 4 && !(g_pw_k == 2 && (b > a * PN_DEC_DROP || a > b * PN_DEC_DROP))) return;
+    g_pw = b < a * PN_DEC_GAIN ? pn_pool_fast() : 0;
+    g_pw_state = 2;
+    if (dec_stats()) {
+        fprintf(stderr, "probe: prompt width over %d chunks: %d workers %.1f ms, %d workers %.1f ms (laps",
+                g_pw_k, pn_pool_size(), a, pn_pool_fast(), b);
+        for (int i = 0; i < g_pw_k; i++) fprintf(stderr, " %.1f", g_pw_lap[i]);
+        fprintf(stderr, ") -> %d\n", pn_prompt_threads());
+    }
 }
 
 
@@ -983,7 +1074,7 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
      * 153 -> 133 ms against prefill's four (backend/neon-dp/CLIMB.md, "the
      * prompt's short chunks", s2). If a change here breaks that,
      * tests/detcheck.py's cold/warm request is what says so. */
-    int nact = T == 1 ? pn_readers(c->m->main_type) : pn_pool_size();
+    int nact = T == 1 ? pn_readers(c->m->main_type) : pn_prompt_threads();
     pn_deal_init(&j.d, w->rows, pn_k_panel_rows(), nact);
     /* A prompt's chunk is also what the pool ranks its cores on (core/pool.c,
      * "the running verdict"): every row costs the same and the panel reuses
@@ -1777,8 +1868,7 @@ void pn_gated_delta(pn_ctx *c, uint32_t l, const float *q, const float *k,
                     g->lin_v_heads / g->lin_k_heads, g->lin_k_dim, g->lin_v_dim,
                     q, k, v, a, b, (const float *)A->data, (const float *)dt->data,
                     out };
-    int pool = pn_pool_size();
-    int nact = T == 1 ? pn_readers(c->m->main_type) : pool;
+    int nact = T == 1 ? pn_readers(c->m->main_type) : pn_prompt_threads();
     if (nact < 1 || g->lin_v_heads < 2) {
         delta_heads(&j, 0, g->lin_v_heads);
     } else {
@@ -1836,6 +1926,7 @@ static void forward_chunk(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t
     embed_rows(m, c->x, tokens, T);
     /* an image's rows over its pads', and the positions an image moves */
     c->mpos_on = c->n_img ? image_columns(c, tokens, T, p0) : 0;
+    if (T > 1) prompt_begin(c, T);
 
     for (uint32_t l = 0; l < m->n_layers; l++) {
         m->arch->layer(c, l, T, p0);
@@ -1844,6 +1935,7 @@ static void forward_chunk(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t
          * model refers to this point and to nothing else. */
         pn_steer_apply(c, l, T);
     }
+    if (T > 1) prompt_end();
 }
 
 /* Final norm for every column of the chunk, then one batched lm_head. The

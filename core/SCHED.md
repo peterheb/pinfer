@@ -779,3 +779,94 @@ not reach): Pi 5 (syl-demo, governor performance, lightdm stopped), five
 rounds, base / new prefill / decode: qwen3.5-0.8b 195.4 / 17.9 against
 195.8 / 18.2; llama-3.2-1b 131.0 / 15.1 against 131.4 / 15.2; lfm2.5-1.2b
 143.1 / 17.7 against 142.6 / 17.8, no revision in any run.
+
+### evo1, the soak, final verdict code
+
+The same 25 minutes of back-to-back `bench` (llama-3.2-1b, Tctl 60-63 C,
+alternating with the base; the tree as committed but for the hold's span,
+which a 300 ms prompt of 2-3 ms jobs does not reach), 218 runs a binary:
+the base ran its timed decode under "8 fast of 16" in 152 (70%); the new
+one started there in 139 and was back to "16 fast of 16" by the end of
+the run in all 139, and one run left at "15 fast of 16". Decode 64 tokens:
+base 607.2 ms [516.5-617.2], new 592.5 [589.3-597.0]; prefill 1271 against
+1283 tok/s. The revision lands in the bench's second prompt (median 2.1 s
+into the run, 718 ms of measured jobs), after the timed decode: what the
+base lost under the split was the losing probe token inside its 64 (8/8 at
+18.7 ms against 16/16 at 10.9), which the untimed probe removes. Cool, 60 s
+idle before each start, five rounds: base 518.4 [515.5-519.4], new 514.7
+[513.2-515.3], no revision in any run (with the shared-core rule; 3 of 6
+without it, above).
+
+## 2026-10-19: the prompt's width, raced
+
+On storage1 (i9-12900HK, 6 P + 8 E, pool 14, pinned "6 fast of 14") the
+P-cores alone prefill some files faster than all fourteen cores. Forced
+(`PN_PROMPT_THREADS`, an env that names the width outright), five
+alternating rounds, prefill / decode tok/s, load average 0.04 before:
+
+| file | 14 | 6 |
+|---|---|---|
+| smollm2-135m | 3278 / 219.7 | 3722 / 223.1 |
+| qwen3.5-0.8b | 644 / 54.5 | 746 / 57.3 |
+| llama-3.2-1b | 504 / 46.3 | 462 / 49.0 |
+| qwen3.5-4b | 144 / 14.8 | 135 / 14.8 |
+
+So it is the file's as well as the chip's, and the width is raced on the
+prompt's own chunks (core/forward.c, "the prompt's width"): where the pool
+has fast and slow cores, four full chunks A B B A, pool against fast
+cores, either out after two if 1.25x behind, the fast cores kept only if
+5% ahead; the process's first full chunk is not a lap (smollm2-135m's ran
+at 41-44 ms where the next ran at 35); again after a new verdict. `bench`
+runs the race untimed before its prefill, on the same ids carried on (an
+earlier form restarted the prompt when it ran out, which put a pool lap at
+position 0 and picked the pool for smollm2-135m), and prints the width
+and how many chunks it raced on.
+
+The pick, every run: storage1 6 for smollm2-135m and qwen3.5-0.8b, 14 for
+llama-3.2-1b and qwen3.5-4b (20 of 20 right); the Rock Pi 6 of 6 and
+armlet 8 of 8 on every file; the Pi 5 and evo1 have one width and no
+race. Laps on storage1: smollm2-135m pool 34.6 + 43.7 ms against fast 34.5
++ 38.0; llama-3.2-1b 243.9 + 297.4 against 288.7 + 310.3.
+
+storage1, five rounds, base (0aa6539) / part one (196ea26) / the race /
+fast cores forced, load average 0.7 before and 10 after (the runs):
+
+| file | base | running verdict | race | 6 forced |
+|---|---|---|---|---|
+| smollm2-135m | 3285 / 216.7 | 3259 / 221.4 | 3480 / 224.5 | 3733 / 220.7 |
+| qwen3.5-0.8b | 619 / 56.9 | 647 / 56.6 | 744 / 59.8 | 754 / 59.2 |
+| llama-3.2-1b | 494 / 48.3 | 507 / 46.2 | 510 / 49.4 | 466 / 49.5 |
+| qwen3.5-4b | 134 / 14.6 | 144 / 14.8 | 144 / 14.8 | 135 / 14.8 |
+
+smollm2-135m's timed prefill after the race reads 3480 where forced it
+reads 3733, on the same width: the forced run's prefill is the first work
+of the process and the race's follows five chunks of it, and on a chip
+that spends a power budget the P-cores come to the timed prompt hot. Not
+separated; qwen3.5-0.8b (744 against 754) and llama-3.2-1b (510 against
+507) show little of it.
+
+Where the pool wins, the race costs one lap on the fast cores, once a
+process: the Rock Pi smollm2-135m 791 ms against 455 on six (336 ms on a
+3.7 s prompt), armlet qwen3.5-0.8b 1535 against 1105. Final tree against
+the base, three rounds (armlet 1-4% busy after; Rock load 1.5-5.5),
+prefill / decode: armlet lfm2.5-230m 376 / 68.3 against 409 / 68.4,
+smollm2-135m 427 / 66.7 against 446 / 67.2, qwen3.5-0.8b 111 / 17.4
+against 125 / 17.6 (the timed prefill follows the race's chunks there too,
+on clocks already up); Rock smollm2-135m 128 / 25.2 against 131 / 25.5,
+lfm2.5-230m 122 / 24.0 against 118 / 24.6. Pi 5 (syl-demo, performance,
+lightdm stopped, 65 C after), five rounds: qwen3.5-0.8b 195 / 17.9 against
+197 / 18.1, llama-3.2-1b 130 / 15.1 against 131 / 15.1.
+
+What the race misses is the prompt past its laps. smollm2-135m on
+storage1, chunk by chunk, fast against pool: 31.0 against 34.8 ms at
+position 128, 34.5 against 37.9 at 256, 41.0 against 41.3 at 384, the
+attention's growing share going better on fourteen; over a 2048-token
+prompt the fast cores are 5% behind (934-936 against 890-899 ms) where the
+race picks them. qwen3.5-0.8b, mostly linear attention, keeps its lead at
+2048 (3247-3273 against 3631). Matmuls on the six and everything else on
+the fourteen read 149-150 ms at 512 and 876-887 at 2048: between the two
+at 512 and 1% ahead at 2048, not taken.
+
+Output: logits hashes identical to the base (smollm2-135m, qwen3.5-0.8b,
+lfm2.5-230m) on the desktop and on storage1, where the race runs, at
+`PN_PROMPT_THREADS` 3, 5 and 7, pinned or not, and under PN_RANK_SHUFFLE.

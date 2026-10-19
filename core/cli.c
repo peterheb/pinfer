@@ -1396,6 +1396,24 @@ static int cmd_bench(int argc, char **argv) {
         return 0;
     }
 
+    /* The chunks the prompt's width is raced on (core/forward.c,
+     * prompt_begin) run first and untimed, as decode's probe tokens do
+     * below: they are a one-off of the process, which a long prompt or a
+     * chat's later turns do not pay again, and inside a 512-token prefill
+     * of four chunks they would be most of it. Only where the pool has fast
+     * cores and slow ones, on the same ids run on, at most eight chunks. */
+    int raced = 0;
+    if (pn_prompt_probing() && 8 * c->chunk + n_tg + 8 <= c->max_ctx) {
+        int32_t *rt = pn_alloc((size_t)8 * c->chunk * sizeof(int32_t));
+        for (uint32_t i = 0; i < 8 * c->chunk; i++) rt[i] = (int32_t)(1000 + (i % 5000)) % (int32_t)m.vocab;
+        while (pn_prompt_probing() && raced < 8) {
+            pn_forward(c, rt + (size_t)raced * c->chunk, c->chunk, NULL);
+            raced++;
+        }
+        free(rt);
+        pn_ctx_reset(c);
+    }
+
     double t0 = pn_time_ms();
     pn_forward(c, toks, (uint32_t)n_pp, NULL);
     double pp = pn_time_ms() - t0;
@@ -1419,6 +1437,8 @@ static int cmd_bench(int argc, char **argv) {
             "picked on %d untimed token%s\n",
             pn_readers(m.main_type), pn_pool_size(), pn_type_name(m.main_type),
             pn_decode_width(), probe, probe == 1 ? "" : "s");
+    fprintf(tx, "prompt     : chunks on %d of %d threads; raced on %d untimed chunk%s\n",
+            pn_prompt_threads(), pn_pool_size(), raced, raced == 1 ? "" : "s");
     r.n_pp = n_pp; r.pp_ms = pp; r.n_tg = n_tg; r.tg_ms = tg;
 
     /* The two lines above are the stream every bench number in README and
