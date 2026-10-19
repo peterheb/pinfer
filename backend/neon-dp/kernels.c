@@ -89,6 +89,17 @@ uint16_t pn_k_f32_to_f16(float f) {
     __fp16 x = (__fp16)f; uint16_t h; memcpy(&h, &x, 2); return h;
 }
 
+/* A run of fp16 to fp32, exact. */
+void pn_k_load_f16(float *dst, const uint16_t *src, uint32_t n) {
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        float16x8_t h = vld1q_f16((const __fp16 *)(src + i));
+        vst1q_f32(dst + i, vcvt_f32_f16(vget_low_f16(h)));
+        vst1q_f32(dst + i + 4, vcvt_high_f32_f16(h));
+    }
+    for (; i < n; i++) dst[i] = pn_k_f16_to_f32(src[i]);
+}
+
 /* fp32 -> fp16 run, element for element the same as the scalar above */
 void pn_k_store_f16(uint16_t *dst, const float *src, uint32_t n) {
     uint32_t i = 0;
@@ -3708,8 +3719,10 @@ void pn_k_attn_scores_n(float *out, uint32_t os, const float *q, uint32_t qs,
     scores_n_wide(out, os, q, qs, G, k, ks, n, hd, scale, rowmax);
 }
 
-/* Sixteen rows at head_dim 64: core/forward.c's encoder block, sixteen
- * columns of one head over every patch of an image. What T1b did for the
+/* Sixteen rows at head_dim 64: core/forward.c's encoder block as it was
+ * composed before pn_k_attn_bidir below took it whole, and still is in a
+ * PN_BIDIR=0 build, sixteen columns of one head over every patch of an
+ * image. What T1b did for the
  * scores: a run of V rows is converted to fp32 once into a stack buffer and
  * both halves of the sixteen rows work from it, 8 rows x 8 lanes of output
  * in registers (16 accumulators, the 8 weight vectors, 2 of V), the weights
@@ -3804,6 +3817,459 @@ void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
     case 1:  PN_ACCUM_N_BODY(1,  PN_ACC_DB); return;
     default: accum_n_wide(o, os, G, w, ws, v, vs, n, hd);
     }
+}
+
+/* ------------------------------------- an image tower's attention block -- */
+
+/*
+ * pn_k_attn_bidir: sixteen query rows of one head against every patch of an
+ * image, the whole softmax(scale q.k) v, at the two head widths the shipped
+ * towers have: 64 (Qwen3.5, Gemma 4, SigLIP2 base) and 72 (SigLIP2 so400m,
+ * in LFM2.5-VL-1.6B and 3B and in Qwen3.5-9B's tower). Composed from the
+ * kernels above it ran 11-14 GMAC/s a core at 64 and 4-8 at 72, where no
+ * fast case existed; here 17.8 GMAC/s a core for the scores and 16.2 for the
+ * accumulate, against the A76's 19.2 FMA peak (tests/encattn, 936 x 16 x 72).
+ *
+ * Every phase keeps the sixteen rows in the four lanes of four vectors, so
+ * nothing is folded, transposed or zeroed until the output:
+ *
+ *   1. S^T [n][16]: Q^T [hd][16] is packed once, and a tile of four
+ *      positions x sixteen rows is sixteen accumulators, each lane one
+ *      score's single fused chain over the dims in order (ref's order), K
+ *      the by-element operand. Each row's max goes lane-wise.
+ *   2. exp(s - max) down the columns in place, four vectors a position, the
+ *      sums lane-wise in position order.
+ *   3. O^T [hd][16] = sum_j P^T[j] x V[j]: four dims of sixteen rows are the
+ *      sixteen accumulators, V the by-element operand, a block of positions
+ *      at a time.
+ *   4. O / sum, transposed back to rows: the 1/sum folds into the output
+ *      rather than a pass over P.
+ *
+ * K and V arrive in fp32, core's twin of the encoder's fp16 cache: a block
+ * is sixteen rows and a head is read by n/16 of them, and widening K and V
+ * in the block cost a fifth of each loop (one FCVTL per sixteen FMLA, more
+ * than isabench's 2 cycles for it predict) where widening them once per
+ * layer is free. The loops are asm because gcc 12.2, given the scores tile
+ * as intrinsics, hoists all sixteen Q^T loads of a step and spills the
+ * accumulators (12.2 GMAC/s a core against the asm's 14.2 from fp16).
+ * Measured on gcc 12.2 only.
+ *
+ * Its order is not the composition's (the scores' chain, the sums, the
+ * fold), so a tower's output differs from the composed one in the last
+ * bits; kcheck holds it to the block in double, and the image-conditioned
+ * paired nll to the composition. backend/neon-dp/CLIMB.md, 2026-10-19,
+ * a3-a8.
+ */
+
+/* S^T for four positions: per step of four dims, four 128-bit K loads, eight
+ * LDP of Q^T and 64 FMLA by element, the first dim a FMUL; then the scale,
+ * each row's running max (m0-m3) and the sixteen rows of each position
+ * stored as they lie, position p at st + 16p. */
+#define PN_BD_SCORES                                                           \
+    __asm__ volatile(                                                          \
+        "add %[k1], %[k0], %[ksb]\n\t"                                      \
+        "add %[k2], %[k1], %[ksb]\n\t"                                      \
+        "add %[k3], %[k2], %[ksb]\n\t"                                      \
+        "ldr q16, [%[k0]], #16\n\t"                                          \
+        "ldr q17, [%[k1]], #16\n\t"                                          \
+        "ldr q18, [%[k2]], #16\n\t"                                          \
+        "ldr q19, [%[k3]], #16\n\t"                                          \
+        "ldp q20, q21, [%[qq]]\n\t"                                         \
+        "ldp q22, q23, [%[qq], #32]\n\t"                                    \
+        "ldp q24, q25, [%[qq], #64]\n\t"                                    \
+        "ldp q26, q27, [%[qq], #96]\n\t"                                    \
+        "fmul v0.4s, v20.4s, v16.s[0]\n\t"                                  \
+        "fmul v1.4s, v21.4s, v16.s[0]\n\t"                                  \
+        "fmul v2.4s, v22.4s, v16.s[0]\n\t"                                  \
+        "fmul v3.4s, v23.4s, v16.s[0]\n\t"                                  \
+        "fmul v4.4s, v20.4s, v17.s[0]\n\t"                                  \
+        "fmul v5.4s, v21.4s, v17.s[0]\n\t"                                  \
+        "fmul v6.4s, v22.4s, v17.s[0]\n\t"                                  \
+        "fmul v7.4s, v23.4s, v17.s[0]\n\t"                                  \
+        "fmul v8.4s, v20.4s, v18.s[0]\n\t"                                  \
+        "fmul v9.4s, v21.4s, v18.s[0]\n\t"                                  \
+        "fmul v10.4s, v22.4s, v18.s[0]\n\t"                                 \
+        "fmul v11.4s, v23.4s, v18.s[0]\n\t"                                 \
+        "fmul v12.4s, v20.4s, v19.s[0]\n\t"                                 \
+        "fmul v13.4s, v21.4s, v19.s[0]\n\t"                                 \
+        "fmul v14.4s, v22.4s, v19.s[0]\n\t"                                 \
+        "fmul v15.4s, v23.4s, v19.s[0]\n\t"                                 \
+        "ldp q20, q21, [%[qq], #128]\n\t"                                   \
+        "ldp q22, q23, [%[qq], #160]\n\t"                                   \
+        "fmla v0.4s, v24.4s, v16.s[1]\n\t"                                  \
+        "fmla v1.4s, v25.4s, v16.s[1]\n\t"                                  \
+        "fmla v2.4s, v26.4s, v16.s[1]\n\t"                                  \
+        "fmla v3.4s, v27.4s, v16.s[1]\n\t"                                  \
+        "fmla v4.4s, v24.4s, v17.s[1]\n\t"                                  \
+        "fmla v5.4s, v25.4s, v17.s[1]\n\t"                                  \
+        "fmla v6.4s, v26.4s, v17.s[1]\n\t"                                  \
+        "fmla v7.4s, v27.4s, v17.s[1]\n\t"                                  \
+        "fmla v8.4s, v24.4s, v18.s[1]\n\t"                                  \
+        "fmla v9.4s, v25.4s, v18.s[1]\n\t"                                  \
+        "fmla v10.4s, v26.4s, v18.s[1]\n\t"                                 \
+        "fmla v11.4s, v27.4s, v18.s[1]\n\t"                                 \
+        "fmla v12.4s, v24.4s, v19.s[1]\n\t"                                 \
+        "fmla v13.4s, v25.4s, v19.s[1]\n\t"                                 \
+        "fmla v14.4s, v26.4s, v19.s[1]\n\t"                                 \
+        "fmla v15.4s, v27.4s, v19.s[1]\n\t"                                 \
+        "ldp q24, q25, [%[qq], #192]\n\t"                                   \
+        "ldp q26, q27, [%[qq], #224]\n\t"                                   \
+        "fmla v0.4s, v20.4s, v16.s[2]\n\t"                                  \
+        "fmla v1.4s, v21.4s, v16.s[2]\n\t"                                  \
+        "fmla v2.4s, v22.4s, v16.s[2]\n\t"                                  \
+        "fmla v3.4s, v23.4s, v16.s[2]\n\t"                                  \
+        "fmla v4.4s, v20.4s, v17.s[2]\n\t"                                  \
+        "fmla v5.4s, v21.4s, v17.s[2]\n\t"                                  \
+        "fmla v6.4s, v22.4s, v17.s[2]\n\t"                                  \
+        "fmla v7.4s, v23.4s, v17.s[2]\n\t"                                  \
+        "fmla v8.4s, v20.4s, v18.s[2]\n\t"                                  \
+        "fmla v9.4s, v21.4s, v18.s[2]\n\t"                                  \
+        "fmla v10.4s, v22.4s, v18.s[2]\n\t"                                 \
+        "fmla v11.4s, v23.4s, v18.s[2]\n\t"                                 \
+        "fmla v12.4s, v20.4s, v19.s[2]\n\t"                                 \
+        "fmla v13.4s, v21.4s, v19.s[2]\n\t"                                 \
+        "fmla v14.4s, v22.4s, v19.s[2]\n\t"                                 \
+        "fmla v15.4s, v23.4s, v19.s[2]\n\t"                                 \
+        "fmla v0.4s, v24.4s, v16.s[3]\n\t"                                  \
+        "fmla v1.4s, v25.4s, v16.s[3]\n\t"                                  \
+        "fmla v2.4s, v26.4s, v16.s[3]\n\t"                                  \
+        "fmla v3.4s, v27.4s, v16.s[3]\n\t"                                  \
+        "fmla v4.4s, v24.4s, v17.s[3]\n\t"                                  \
+        "fmla v5.4s, v25.4s, v17.s[3]\n\t"                                  \
+        "fmla v6.4s, v26.4s, v17.s[3]\n\t"                                  \
+        "fmla v7.4s, v27.4s, v17.s[3]\n\t"                                  \
+        "fmla v8.4s, v24.4s, v18.s[3]\n\t"                                  \
+        "fmla v9.4s, v25.4s, v18.s[3]\n\t"                                  \
+        "fmla v10.4s, v26.4s, v18.s[3]\n\t"                                 \
+        "fmla v11.4s, v27.4s, v18.s[3]\n\t"                                 \
+        "fmla v12.4s, v24.4s, v19.s[3]\n\t"                                 \
+        "fmla v13.4s, v25.4s, v19.s[3]\n\t"                                 \
+        "fmla v14.4s, v26.4s, v19.s[3]\n\t"                                 \
+        "fmla v15.4s, v27.4s, v19.s[3]\n\t"                                 \
+        "add %[qq], %[qq], #256\n\t"                                        \
+        "cbz %w[cnt], 2f\n\t"                                               \
+        "1:\n\t"                                                            \
+        "ldr q16, [%[k0]], #16\n\t"                                          \
+        "ldr q17, [%[k1]], #16\n\t"                                          \
+        "ldr q18, [%[k2]], #16\n\t"                                          \
+        "ldr q19, [%[k3]], #16\n\t"                                          \
+        "ldp q20, q21, [%[qq]]\n\t"                                         \
+        "ldp q22, q23, [%[qq], #32]\n\t"                                    \
+        "ldp q24, q25, [%[qq], #64]\n\t"                                    \
+        "ldp q26, q27, [%[qq], #96]\n\t"                                    \
+        "fmla v0.4s, v20.4s, v16.s[0]\n\t"                                  \
+        "fmla v1.4s, v21.4s, v16.s[0]\n\t"                                  \
+        "fmla v2.4s, v22.4s, v16.s[0]\n\t"                                  \
+        "fmla v3.4s, v23.4s, v16.s[0]\n\t"                                  \
+        "fmla v4.4s, v20.4s, v17.s[0]\n\t"                                  \
+        "fmla v5.4s, v21.4s, v17.s[0]\n\t"                                  \
+        "fmla v6.4s, v22.4s, v17.s[0]\n\t"                                  \
+        "fmla v7.4s, v23.4s, v17.s[0]\n\t"                                  \
+        "fmla v8.4s, v20.4s, v18.s[0]\n\t"                                  \
+        "fmla v9.4s, v21.4s, v18.s[0]\n\t"                                  \
+        "fmla v10.4s, v22.4s, v18.s[0]\n\t"                                 \
+        "fmla v11.4s, v23.4s, v18.s[0]\n\t"                                 \
+        "fmla v12.4s, v20.4s, v19.s[0]\n\t"                                 \
+        "fmla v13.4s, v21.4s, v19.s[0]\n\t"                                 \
+        "fmla v14.4s, v22.4s, v19.s[0]\n\t"                                 \
+        "fmla v15.4s, v23.4s, v19.s[0]\n\t"                                 \
+        "ldp q20, q21, [%[qq], #128]\n\t"                                   \
+        "ldp q22, q23, [%[qq], #160]\n\t"                                   \
+        "fmla v0.4s, v24.4s, v16.s[1]\n\t"                                  \
+        "fmla v1.4s, v25.4s, v16.s[1]\n\t"                                  \
+        "fmla v2.4s, v26.4s, v16.s[1]\n\t"                                  \
+        "fmla v3.4s, v27.4s, v16.s[1]\n\t"                                  \
+        "fmla v4.4s, v24.4s, v17.s[1]\n\t"                                  \
+        "fmla v5.4s, v25.4s, v17.s[1]\n\t"                                  \
+        "fmla v6.4s, v26.4s, v17.s[1]\n\t"                                  \
+        "fmla v7.4s, v27.4s, v17.s[1]\n\t"                                  \
+        "fmla v8.4s, v24.4s, v18.s[1]\n\t"                                  \
+        "fmla v9.4s, v25.4s, v18.s[1]\n\t"                                  \
+        "fmla v10.4s, v26.4s, v18.s[1]\n\t"                                 \
+        "fmla v11.4s, v27.4s, v18.s[1]\n\t"                                 \
+        "fmla v12.4s, v24.4s, v19.s[1]\n\t"                                 \
+        "fmla v13.4s, v25.4s, v19.s[1]\n\t"                                 \
+        "fmla v14.4s, v26.4s, v19.s[1]\n\t"                                 \
+        "fmla v15.4s, v27.4s, v19.s[1]\n\t"                                 \
+        "ldp q24, q25, [%[qq], #192]\n\t"                                   \
+        "ldp q26, q27, [%[qq], #224]\n\t"                                   \
+        "fmla v0.4s, v20.4s, v16.s[2]\n\t"                                  \
+        "fmla v1.4s, v21.4s, v16.s[2]\n\t"                                  \
+        "fmla v2.4s, v22.4s, v16.s[2]\n\t"                                  \
+        "fmla v3.4s, v23.4s, v16.s[2]\n\t"                                  \
+        "fmla v4.4s, v20.4s, v17.s[2]\n\t"                                  \
+        "fmla v5.4s, v21.4s, v17.s[2]\n\t"                                  \
+        "fmla v6.4s, v22.4s, v17.s[2]\n\t"                                  \
+        "fmla v7.4s, v23.4s, v17.s[2]\n\t"                                  \
+        "fmla v8.4s, v20.4s, v18.s[2]\n\t"                                  \
+        "fmla v9.4s, v21.4s, v18.s[2]\n\t"                                  \
+        "fmla v10.4s, v22.4s, v18.s[2]\n\t"                                 \
+        "fmla v11.4s, v23.4s, v18.s[2]\n\t"                                 \
+        "fmla v12.4s, v20.4s, v19.s[2]\n\t"                                 \
+        "fmla v13.4s, v21.4s, v19.s[2]\n\t"                                 \
+        "fmla v14.4s, v22.4s, v19.s[2]\n\t"                                 \
+        "fmla v15.4s, v23.4s, v19.s[2]\n\t"                                 \
+        "fmla v0.4s, v24.4s, v16.s[3]\n\t"                                  \
+        "fmla v1.4s, v25.4s, v16.s[3]\n\t"                                  \
+        "fmla v2.4s, v26.4s, v16.s[3]\n\t"                                  \
+        "fmla v3.4s, v27.4s, v16.s[3]\n\t"                                  \
+        "fmla v4.4s, v24.4s, v17.s[3]\n\t"                                  \
+        "fmla v5.4s, v25.4s, v17.s[3]\n\t"                                  \
+        "fmla v6.4s, v26.4s, v17.s[3]\n\t"                                  \
+        "fmla v7.4s, v27.4s, v17.s[3]\n\t"                                  \
+        "fmla v8.4s, v24.4s, v18.s[3]\n\t"                                  \
+        "fmla v9.4s, v25.4s, v18.s[3]\n\t"                                  \
+        "fmla v10.4s, v26.4s, v18.s[3]\n\t"                                 \
+        "fmla v11.4s, v27.4s, v18.s[3]\n\t"                                 \
+        "fmla v12.4s, v24.4s, v19.s[3]\n\t"                                 \
+        "fmla v13.4s, v25.4s, v19.s[3]\n\t"                                 \
+        "fmla v14.4s, v26.4s, v19.s[3]\n\t"                                 \
+        "fmla v15.4s, v27.4s, v19.s[3]\n\t"                                 \
+        "add %[qq], %[qq], #256\n\t"                                        \
+        "subs %w[cnt], %w[cnt], #1\n\t"                                     \
+        "b.ne 1b\n\t"                                                       \
+        "2:\n\t"                                                            \
+        "ld1r {v16.4s}, [%[sc]]\n\t"                                        \
+        "fmul v0.4s, v0.4s, v16.4s\n\t"                                     \
+        "fmax %[m0].4s, %[m0].4s, v0.4s\n\t"                                \
+        "fmul v1.4s, v1.4s, v16.4s\n\t"                                     \
+        "fmax %[m1].4s, %[m1].4s, v1.4s\n\t"                                \
+        "fmul v2.4s, v2.4s, v16.4s\n\t"                                     \
+        "fmax %[m2].4s, %[m2].4s, v2.4s\n\t"                                \
+        "fmul v3.4s, v3.4s, v16.4s\n\t"                                     \
+        "fmax %[m3].4s, %[m3].4s, v3.4s\n\t"                                \
+        "stp q0, q1, [%[st], #0]\n\t"                                       \
+        "stp q2, q3, [%[st], #32]\n\t"                                      \
+        "fmul v4.4s, v4.4s, v16.4s\n\t"                                     \
+        "fmax %[m0].4s, %[m0].4s, v4.4s\n\t"                                \
+        "fmul v5.4s, v5.4s, v16.4s\n\t"                                     \
+        "fmax %[m1].4s, %[m1].4s, v5.4s\n\t"                                \
+        "fmul v6.4s, v6.4s, v16.4s\n\t"                                     \
+        "fmax %[m2].4s, %[m2].4s, v6.4s\n\t"                                \
+        "fmul v7.4s, v7.4s, v16.4s\n\t"                                     \
+        "fmax %[m3].4s, %[m3].4s, v7.4s\n\t"                                \
+        "stp q4, q5, [%[st], #64]\n\t"                                      \
+        "stp q6, q7, [%[st], #96]\n\t"                                      \
+        "fmul v8.4s, v8.4s, v16.4s\n\t"                                     \
+        "fmax %[m0].4s, %[m0].4s, v8.4s\n\t"                                \
+        "fmul v9.4s, v9.4s, v16.4s\n\t"                                     \
+        "fmax %[m1].4s, %[m1].4s, v9.4s\n\t"                                \
+        "fmul v10.4s, v10.4s, v16.4s\n\t"                                   \
+        "fmax %[m2].4s, %[m2].4s, v10.4s\n\t"                               \
+        "fmul v11.4s, v11.4s, v16.4s\n\t"                                   \
+        "fmax %[m3].4s, %[m3].4s, v11.4s\n\t"                               \
+        "stp q8, q9, [%[st], #128]\n\t"                                     \
+        "stp q10, q11, [%[st], #160]\n\t"                                   \
+        "fmul v12.4s, v12.4s, v16.4s\n\t"                                   \
+        "fmax %[m0].4s, %[m0].4s, v12.4s\n\t"                               \
+        "fmul v13.4s, v13.4s, v16.4s\n\t"                                   \
+        "fmax %[m1].4s, %[m1].4s, v13.4s\n\t"                               \
+        "fmul v14.4s, v14.4s, v16.4s\n\t"                                   \
+        "fmax %[m2].4s, %[m2].4s, v14.4s\n\t"                               \
+        "fmul v15.4s, v15.4s, v16.4s\n\t"                                   \
+        "fmax %[m3].4s, %[m3].4s, v15.4s\n\t"                               \
+        "stp q12, q13, [%[st], #192]\n\t"                                   \
+        "stp q14, q15, [%[st], #224]\n\t"                                   \
+        : [k0] "+r"(kp), [k1] "=&r"(t1), [k2] "=&r"(t2), [k3] "=&r"(t3),       \
+          [qq] "+r"(qq), [cnt] "+r"(cnt),                                      \
+          [m0] "+w"(mx[0]), [m1] "+w"(mx[1]), [m2] "+w"(mx[2]), [m3] "+w"(mx[3]) \
+        : [ksb] "r"(ksb), [st] "r"(st + (size_t)j * 16), [sc] "r"(&scale)     \
+        : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10",   \
+          "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19",       \
+          "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "memory", "cc")
+
+/* O^T += P^T x V for four dims of sixteen rows over a run of positions:
+ * the accumulators v0-v15 are dims d..d+3 (v4e..v4e+3 is dim d+e, rows in
+ * the lanes) held across the run, each position's P^T row is four vectors
+ * and its V one; two positions a step, one more for an odd run. Each output
+ * element's FMAs go in position order. */
+#define PN_BD_ACCUM                                                            \
+    __asm__ volatile(                                                          \
+        "ldp q0, q1, [%[ot], #0]\n\t"                                       \
+        "ldp q2, q3, [%[ot], #32]\n\t"                                      \
+        "ldp q4, q5, [%[ot], #64]\n\t"                                      \
+        "ldp q6, q7, [%[ot], #96]\n\t"                                      \
+        "ldp q8, q9, [%[ot], #128]\n\t"                                     \
+        "ldp q10, q11, [%[ot], #160]\n\t"                                   \
+        "ldp q12, q13, [%[ot], #192]\n\t"                                   \
+        "ldp q14, q15, [%[ot], #224]\n\t"                                   \
+        "cbz %w[c2], 2f\n\t"                                                \
+        "1:\n\t"                                                            \
+        "ldp q16, q17, [%[pt]]\n\t"                                         \
+        "ldp q18, q19, [%[pt], #32]\n\t"                                    \
+        "ldr q20, [%[vp]]\n\t"                                              \
+        "add %[vp], %[vp], %[vsb]\n\t"                                      \
+        "ldp q21, q22, [%[pt], #64]\n\t"                                    \
+        "ldp q23, q24, [%[pt], #96]\n\t"                                    \
+        "ldr q25, [%[vp]]\n\t"                                              \
+        "add %[vp], %[vp], %[vsb]\n\t"                                      \
+        "add %[pt], %[pt], #128\n\t"                                        \
+        "fmla v0.4s, v16.4s, v20.s[0]\n\t"                                  \
+        "fmla v1.4s, v17.4s, v20.s[0]\n\t"                                  \
+        "fmla v2.4s, v18.4s, v20.s[0]\n\t"                                  \
+        "fmla v3.4s, v19.4s, v20.s[0]\n\t"                                  \
+        "fmla v4.4s, v16.4s, v20.s[1]\n\t"                                  \
+        "fmla v5.4s, v17.4s, v20.s[1]\n\t"                                  \
+        "fmla v6.4s, v18.4s, v20.s[1]\n\t"                                  \
+        "fmla v7.4s, v19.4s, v20.s[1]\n\t"                                  \
+        "fmla v8.4s, v16.4s, v20.s[2]\n\t"                                  \
+        "fmla v9.4s, v17.4s, v20.s[2]\n\t"                                  \
+        "fmla v10.4s, v18.4s, v20.s[2]\n\t"                                 \
+        "fmla v11.4s, v19.4s, v20.s[2]\n\t"                                 \
+        "fmla v12.4s, v16.4s, v20.s[3]\n\t"                                 \
+        "fmla v13.4s, v17.4s, v20.s[3]\n\t"                                 \
+        "fmla v14.4s, v18.4s, v20.s[3]\n\t"                                 \
+        "fmla v15.4s, v19.4s, v20.s[3]\n\t"                                 \
+        "fmla v0.4s, v21.4s, v25.s[0]\n\t"                                  \
+        "fmla v1.4s, v22.4s, v25.s[0]\n\t"                                  \
+        "fmla v2.4s, v23.4s, v25.s[0]\n\t"                                  \
+        "fmla v3.4s, v24.4s, v25.s[0]\n\t"                                  \
+        "fmla v4.4s, v21.4s, v25.s[1]\n\t"                                  \
+        "fmla v5.4s, v22.4s, v25.s[1]\n\t"                                  \
+        "fmla v6.4s, v23.4s, v25.s[1]\n\t"                                  \
+        "fmla v7.4s, v24.4s, v25.s[1]\n\t"                                  \
+        "fmla v8.4s, v21.4s, v25.s[2]\n\t"                                  \
+        "fmla v9.4s, v22.4s, v25.s[2]\n\t"                                  \
+        "fmla v10.4s, v23.4s, v25.s[2]\n\t"                                 \
+        "fmla v11.4s, v24.4s, v25.s[2]\n\t"                                 \
+        "fmla v12.4s, v21.4s, v25.s[3]\n\t"                                 \
+        "fmla v13.4s, v22.4s, v25.s[3]\n\t"                                 \
+        "fmla v14.4s, v23.4s, v25.s[3]\n\t"                                 \
+        "fmla v15.4s, v24.4s, v25.s[3]\n\t"                                 \
+        "subs %w[c2], %w[c2], #1\n\t"                                       \
+        "b.ne 1b\n\t"                                                       \
+        "2:\n\t"                                                            \
+        "cbz %w[c1], 3f\n\t"                                                \
+        "ldp q16, q17, [%[pt]]\n\t"                                         \
+        "ldp q18, q19, [%[pt], #32]\n\t"                                    \
+        "ldr q20, [%[vp]]\n\t"                                              \
+        "fmla v0.4s, v16.4s, v20.s[0]\n\t"                                  \
+        "fmla v1.4s, v17.4s, v20.s[0]\n\t"                                  \
+        "fmla v2.4s, v18.4s, v20.s[0]\n\t"                                  \
+        "fmla v3.4s, v19.4s, v20.s[0]\n\t"                                  \
+        "fmla v4.4s, v16.4s, v20.s[1]\n\t"                                  \
+        "fmla v5.4s, v17.4s, v20.s[1]\n\t"                                  \
+        "fmla v6.4s, v18.4s, v20.s[1]\n\t"                                  \
+        "fmla v7.4s, v19.4s, v20.s[1]\n\t"                                  \
+        "fmla v8.4s, v16.4s, v20.s[2]\n\t"                                  \
+        "fmla v9.4s, v17.4s, v20.s[2]\n\t"                                  \
+        "fmla v10.4s, v18.4s, v20.s[2]\n\t"                                 \
+        "fmla v11.4s, v19.4s, v20.s[2]\n\t"                                 \
+        "fmla v12.4s, v16.4s, v20.s[3]\n\t"                                 \
+        "fmla v13.4s, v17.4s, v20.s[3]\n\t"                                 \
+        "fmla v14.4s, v18.4s, v20.s[3]\n\t"                                 \
+        "fmla v15.4s, v19.4s, v20.s[3]\n\t"                                 \
+        "3:\n\t"                                                            \
+        "stp q0, q1, [%[ot], #0]\n\t"                                       \
+        "stp q2, q3, [%[ot], #32]\n\t"                                      \
+        "stp q4, q5, [%[ot], #64]\n\t"                                      \
+        "stp q6, q7, [%[ot], #96]\n\t"                                      \
+        "stp q8, q9, [%[ot], #128]\n\t"                                     \
+        "stp q10, q11, [%[ot], #160]\n\t"                                   \
+        "stp q12, q13, [%[ot], #192]\n\t"                                   \
+        "stp q14, q15, [%[ot], #224]\n\t"                                   \
+        : [pt] "+r"(pt), [vp] "+r"(vp), [c2] "+r"(c2)                          \
+        : [ot] "r"(ot), [vsb] "r"(vsb), [c1] "r"(c1)                           \
+        : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10",   \
+          "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19",       \
+          "v20", "v21", "v22", "v23", "v24", "v25", "memory", "cc")
+
+#ifndef PN_BIDIR
+#define PN_BIDIR 1
+#endif
+
+/* positions of P^T and V an accumulate pass holds in L1: 8 KB and 36 KB */
+#define PN_BD_PB 128
+
+static inline __attribute__((always_inline))
+void attn_bidir16(float *o, uint32_t os, const float *q, uint32_t qs, uint32_t R,
+                  const float *k, const float *v, uint32_t kvs,
+                  uint32_t n, const uint32_t HD, float scale, float *st) {
+    float qt[72 * 16], ot[72 * 16];
+    for (uint32_t i = 0; i < HD; i++)
+        for (uint32_t r = 0; r < 16; r++) qt[i * 16 + r] = r < R ? q[(size_t)r * qs + i] : 0.0f;
+
+    /* 1. S^T [n][16], and each row's maximum lane-wise */
+    float32x4_t mx[4];
+    for (int c = 0; c < 4; c++) mx[c] = vdupq_n_f32(-INFINITY);
+    const size_t ksb = (size_t)kvs * 4;
+    uint32_t j = 0;
+    for (; j + 4 <= n; j += 4) {
+        const float *kp = k + (size_t)j * kvs, *t1, *t2, *t3;
+        const float *qq = qt;
+        uint32_t cnt = HD / 4 - 1;
+        PN_BD_SCORES;
+    }
+    for (; j < n; j++) {     /* the last n % 4 positions, the same chain */
+        const float *k0 = k + (size_t)j * kvs;
+        float32x4_t a[4];
+        for (int c = 0; c < 4; c++) a[c] = vmulq_n_f32(vld1q_f32(qt + 4 * c), k0[0]);
+        for (uint32_t i = 1; i < HD; i++) {
+            float kk = k0[i];
+            for (int c = 0; c < 4; c++) a[c] = vfmaq_n_f32(a[c], vld1q_f32(qt + i * 16 + 4 * c), kk);
+        }
+        for (int c = 0; c < 4; c++) {
+            a[c] = vmulq_n_f32(a[c], scale);
+            mx[c] = vmaxq_f32(mx[c], a[c]);
+            vst1q_f32(st + (size_t)j * 16 + 4 * c, a[c]);
+        }
+    }
+
+    /* 2. exp(s - max) down every column, in place, the sums lane-wise in
+     * position order; the 1/sum waits for the output */
+    float32x4_t sum[4];
+    for (int c = 0; c < 4; c++) sum[c] = vdupq_n_f32(0);
+    for (j = 0; j < n; j++) {
+        float *sj = st + (size_t)j * 16;
+        float32x4_t e0 = pn_k_exp4(vsubq_f32(vld1q_f32(sj),      mx[0]));
+        float32x4_t e1 = pn_k_exp4(vsubq_f32(vld1q_f32(sj + 4),  mx[1]));
+        float32x4_t e2 = pn_k_exp4(vsubq_f32(vld1q_f32(sj + 8),  mx[2]));
+        float32x4_t e3 = pn_k_exp4(vsubq_f32(vld1q_f32(sj + 12), mx[3]));
+        vst1q_f32(sj, e0); vst1q_f32(sj + 4, e1); vst1q_f32(sj + 8, e2); vst1q_f32(sj + 12, e3);
+        sum[0] = vaddq_f32(sum[0], e0); sum[1] = vaddq_f32(sum[1], e1);
+        sum[2] = vaddq_f32(sum[2], e2); sum[3] = vaddq_f32(sum[3], e3);
+    }
+
+    /* 3. O^T [HD][16] = sum_j P^T[j] V[j], a block of positions at a time */
+    memset(ot, 0, (size_t)HD * 16 * sizeof(float));
+    const size_t vsb = (size_t)kvs * 4;
+    for (uint32_t j0 = 0; j0 < n; j0 += PN_BD_PB) {
+        uint32_t m = n - j0 < PN_BD_PB ? n - j0 : PN_BD_PB;
+        for (uint32_t d = 0; d < HD; d += 4) {
+            const float *pt = st + (size_t)j0 * 16;
+            const float *vp = v + (size_t)j0 * kvs + d;
+            float *ot_d = ot + (size_t)d * 16;
+            uint32_t c2 = m / 2, c1 = m % 2;
+            { float *ot = ot_d; PN_BD_ACCUM; }
+        }
+    }
+
+    /* 4. o = O / sum, transposed back to rows */
+    float32x4_t inv[4];
+    for (int c = 0; c < 4; c++) inv[c] = vdivq_f32(vdupq_n_f32(1.0f), sum[c]);
+    for (uint32_t d = 0; d < HD; d += 4)
+        for (uint32_t c = 0; c < 4; c++) {
+            const float *t = ot + (size_t)d * 16 + 4 * c;
+            float32x4_t a0 = vmulq_f32(vld1q_f32(t), inv[c]), a1 = vmulq_f32(vld1q_f32(t + 16), inv[c]);
+            float32x4_t a2 = vmulq_f32(vld1q_f32(t + 32), inv[c]), a3 = vmulq_f32(vld1q_f32(t + 48), inv[c]);
+            float32x4x2_t t01 = vtrnq_f32(a0, a1), t23 = vtrnq_f32(a2, a3);
+            float32x4_t r[4] = {
+                vcombine_f32(vget_low_f32(t01.val[0]),  vget_low_f32(t23.val[0])),
+                vcombine_f32(vget_low_f32(t01.val[1]),  vget_low_f32(t23.val[1])),
+                vcombine_f32(vget_high_f32(t01.val[0]), vget_high_f32(t23.val[0])),
+                vcombine_f32(vget_high_f32(t01.val[1]), vget_high_f32(t23.val[1])) };
+            for (uint32_t l = 0; l < 4; l++)
+                if (4 * c + l < R) vst1q_f32(o + (size_t)(4 * c + l) * os + d, r[l]);
+        }
+}
+
+int pn_k_attn_bidir_hd(uint32_t hd) { return PN_BIDIR && (hd == 64 || hd == 72); }
+
+void pn_k_attn_bidir(float *o, uint32_t os, const float *q, uint32_t qs, uint32_t R,
+                     const float *k, const float *v, uint32_t kvs,
+                     uint32_t n, uint32_t hd, float scale, float *sc) {
+    if (hd == 64) attn_bidir16(o, os, q, qs, R, k, v, kvs, n, 64, scale, sc);
+    else          attn_bidir16(o, os, q, qs, R, k, v, kvs, n, 72, scale, sc);
 }
 
 /* ------------------------------------------------------------- softmax ---- */

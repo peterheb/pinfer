@@ -327,6 +327,9 @@ typedef struct pn_ctx {
 
     /* per-thread slabs */
     float   *scores;      size_t scores_stride;   /* attention scores */
+    float   *kv32_k, *kv32_v;  /* an encoder's cache widened to fp32, beside the fp16
+                                * one, where the backend takes its blocks whole
+                                * (pn_k_attn_bidir_hd); NULL otherwise */
     float   *amax;                                /* [thread][head] row maxima */
     uint32_t amax_stride;                         /* floats a thread's row, a line's worth */
     void    *scores_raw, *amax_raw, *act_raw[8];  /* what free() gets */

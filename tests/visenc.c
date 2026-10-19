@@ -122,8 +122,13 @@ int main(int argc, char **argv) {
     }
     printf("%s: %ux%u -> %ux%u tokens (%u), budget %u, digest %016llx\n",
            argv[2], w, h, gw, gh, e.n, pn_vision_budget(&m), (unsigned long long)e.digest);
-    printf("  encode %.1f ms (best of %d), %d threads, peak RSS %.1f MB\n",
-           best, runs, pn_nthreads(), peak_rss_mb());
+    /* the rows' own bits, which is what two builds compare to show the same
+     * output (the digest above is of the pixels, for the prefix cache) */
+    uint64_t rd = 1469598103934665603ull;
+    const unsigned char *rb = (const unsigned char *)e.rows;
+    for (size_t i = 0; i < (size_t)e.n * m.hidden * sizeof(float); i++) rd = (rd ^ rb[i]) * 1099511628211ull;
+    printf("  encode %.1f ms (best of %d), %d threads, peak RSS %.1f MB, rows %016llx\n",
+           best, runs, pn_nthreads(), peak_rss_mb(), (unsigned long long)rd);
     printf("  stages:");
     for (int i = 0; i < best_n; i++) {
         double d = best_t[i + 1] - best_t[i];
@@ -169,6 +174,7 @@ int main(int argc, char **argv) {
     pn_image_embeds_free(&e);
     free(rgb);
     if (text) pn_ctx_free(text);
+    pn_pool_stop();    /* PN_POOL_STATS prints each job's total here */
     pn_model_free(&m);
     return 0;
 }

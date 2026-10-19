@@ -84,6 +84,14 @@ uint16_t pn_k_f32_to_f16(float f) {
 /* A run of fp32 to fp16. The NaN check is one compare and one movemask per
  * eight values and branches to the scalar path only when a NaN is actually
  * present, which is never on real data and always in the test. */
+/* A run of fp16 to fp32, exact. */
+void pn_k_load_f16(float *dst, const uint16_t *src, uint32_t n) {
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(src + i))));
+    for (; i < n; i++) dst[i] = pn_k_f16_to_f32(src[i]);
+}
+
 void pn_k_store_f16(uint16_t *dst, const float *src, uint32_t n) {
     uint32_t i = 0;
     for (; i + 8 <= n; i += 8) {
@@ -1143,7 +1151,8 @@ void pn_k_attn_scores_n(float *out, uint32_t os, const float *q, uint32_t qs,
  * body's, positions ascending */
 #define PN_AC_ROWS(R, HD)                                                      \
     do {                                                                       \
-        for (uint32_t d = 0; d < (HD); d += 16) {                              \
+        uint32_t d = 0;                                                        \
+        for (; d + 16 <= (HD); d += 16) {                                      \
             __m256 acc[R][2];                                                  \
             for (int r = 0; r < (R); r++) {                                    \
                 acc[r][0] = _mm256_loadu_ps(o + (size_t)(g0 + r) * os + d);    \
@@ -1163,6 +1172,19 @@ void pn_k_attn_scores_n(float *out, uint32_t os, const float *q, uint32_t qs,
                 _mm256_storeu_ps(o + (size_t)(g0 + r) * os + d, acc[r][0]);    \
                 _mm256_storeu_ps(o + (size_t)(g0 + r) * os + d + 8, acc[r][1]); \
             }                                                                  \
+        }                                                                      \
+        if (d < (HD)) {          /* head_dim 72: the last eight lanes */       \
+            __m256 acc[R];                                                     \
+            for (int r = 0; r < (R); r++)                                      \
+                acc[r] = _mm256_loadu_ps(o + (size_t)(g0 + r) * os + d);       \
+            const float *wg = w + (size_t)g0 * ws;                             \
+            for (uint32_t j = j0; j < j1; j++) {                               \
+                __m256 v0 = _mm256_loadu_ps(vbuf + (size_t)(j - j0) * (HD) + d); \
+                for (int r = 0; r < (R); r++)                                  \
+                    acc[r] = _mm256_fmadd_ps(v0, _mm256_broadcast_ss(wg + (size_t)r * ws + j), acc[r]); \
+            }                                                                  \
+            for (int r = 0; r < (R); r++)                                      \
+                _mm256_storeu_ps(o + (size_t)(g0 + r) * os + d, acc[r]);       \
         }                                                                      \
     } while (0)
 
@@ -1184,18 +1206,31 @@ static void accum_n_tiled(float *o, uint32_t os, uint32_t G,
                           const float *w, uint32_t ws,
                           const uint16_t *v, uint32_t vs,
                           uint32_t n, uint32_t hd) {
-    if (hd == 64) PN_AC_RUN(64);
-    else          PN_AC_RUN(hd);
+    if (hd == 64)      PN_AC_RUN(64);
+    else if (hd == 72) PN_AC_RUN(72);   /* SigLIP2 so400m: four slices of 16 and one of 8 */
+    else               PN_AC_RUN(hd);
 }
 
 void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
                        const float *w, uint32_t ws,
                        const uint16_t *v, uint32_t vs,
                        uint32_t n, uint32_t hd) {
-    if (G >= 8 && G <= 16 && hd % 16 == 0 && hd <= 256)
+    if (G >= 8 && G <= 16 && hd % 8 == 0 && hd <= 256)
         accum_n_tiled(o, os, G, w, ws, v, vs, n, hd);
     else
         accum_n_pos(o, os, G, w, ws, v, vs, n, hd);
+}
+
+
+/* The image towers' attention block: this backend takes none whole, so core
+ * composes it from the three kernels above and never calls the second
+ * (backend/kernels.h). */
+int pn_k_attn_bidir_hd(uint32_t hd) { (void)hd; return 0; }
+void pn_k_attn_bidir(float *o, uint32_t os, const float *q, uint32_t qs, uint32_t R,
+                     const float *k, const float *v, uint32_t kvs,
+                     uint32_t n, uint32_t hd, float scale, float *sc) {
+    (void)o; (void)os; (void)q; (void)qs; (void)R; (void)k; (void)v; (void)kvs;
+    (void)n; (void)hd; (void)scale; (void)sc;
 }
 
 /* One attention row's softmax on pn_exp8, the sum folded in float, as

@@ -11834,3 +11834,236 @@ own entry point (no fold, ref's chain), 11.7 GMAC/s as prototyped and 15.0
 if K arrived in fp32, which means paying the conversion once per layer
 rather than per row block, a cache the fp32-shadow price above says costs
 what it saves at 3920 patches.
+
+---
+
+# 2026-10-19 — the image towers' attention at every shipped head width (pi5c)
+
+pi5c (Pi 5 4 GB, all-metal case, NVMe, gcc 12.2, `performance` for the
+session), tree `0aa6539`. The shipped towers are two head widths, not one:
+64 (Qwen3.5-0.8B, the 2B/4B tower, Gemma 4, LFM2.5-VL-450M's SigLIP2 base)
+and 72 (SigLIP2 so400m in LFM2.5-VL-1.6B and 3B, and Qwen3.5-9B's tower,
+1152 wide over 16 heads). Every fast case in this file's run kernels keys
+on head_dim 64: at 72 the scores take `PN_SCORES_N_BODY` at a run-time
+width (no tile, each K chunk converted per row group of the body), and the
+sixteen-row accumulate falls back to two eight-row bodies whose 16-lane
+slices leave the last 8 of 72 lanes to the scalar tail, one fp16 element
+converted per FMA.
+
+Hypotheses, written before the edit:
+
+| # | hypothesis |
+|---|---|
+| a1 | **The scores tile at head_dim 72.** `PN_SC_RUN` at a literal 72: nine 8-lane chunks, the same two accumulators per (row, position) and the same fold as the body, so the same bits. Predict scores at 72 from the body's ~4.5 GMAC/s a core (G = 16, the T1b figure at 64) to the tile's ~10 |
+| a2 | **The converted sixteen-row accumulate at head_dim 72.** `accum_n_conv16` at a literal width with 8-lane slices, nine of them: every output element takes the same fused FMAs in the same position order as the body and its scalar tail (`-ffp-contract=fast` fuses the tail), so the same bits. Predict the accumulate at 72 at least 2x |
+| a3 | **Sixteen rows' scores with the rows in the lanes.** At G = 16 the block's queries are packed transposed once (Q^T, [hd][16]), and a tile of four positions x sixteen rows is sixteen accumulators, each lane one (row, position) score: per K chunk of 4 dims one fp16 load and one FCVTL a position, four Q^T loads, sixteen FMLA by element. No fold at all and no zeroing; each score is one fused chain over dims 0..hd-1 in order, which is ref's order and not the body's two-accumulator fold, so it changes bits (paired nll owed). The tile's 4 x 4 blocks are transposed back to [row][position] on the way out, 32 permutes per 1024 FMLA at 64. Predict scores 10.4 -> ~15 GMAC/s a core at both widths |
+
+Baseline and a1-a3 measured, `tests/encattn N heads 7 4 hd` (medians of 7,
+thread 0's phases), at the geometries airliner.jpg (1024 x 768) gives the
+shipped towers: 936 patches for the merge-2 towers, 2394 for Gemma 4. Each
+row is one build in one session, 46-58 C, `throttled=0x0` throughout.
+
+| build | 936 x 12 x 64 ms | 936 x 16 x 64 | 936 x 16 x 72 | 2394 x 12 x 64 | scores / accum GMAC/s a core (936 x 16 x 72) | digest |
+|---|---|---|---|---|---|---|
+| base `0aa6539` | 33.96 | 45.81 | 97.04 | 222.40 | 4.3 / 8.0 | base |
+| a1 + a2 | 33.95 | 45.55 | **50.12** | 223.58 | 11.1 / 12.0 | same at all four |
+| a1 + a2 + a3 (intrinsics) | 32.44 | 43.50 | 47.96 | 212.64 | 12.2 / 12.0 | new (ref's chain) |
+| a1 + a2 + a3b (asm tile) | 30.63 | | 45.06 | 200.81 | 14.3 / 12.0 | same as a3 |
+
+a1 + a2 halve head width 72's attention (97.0 -> 50.1 ms a layer) and
+leave 64 where it was, bit-identical everywhere (kcheck's new 72 cases
+pass, 0 failures). a3 as intrinsics bought 10% of the scores where 40% was
+predicted: gcc 12.2 hoists all sixteen Q^T loads of a step and spills the
+accumulators (objdump: 4-5 store/reload pairs and a dozen MOVs per 64
+FMLA). **a3b** is the same tile as one asm block, accumulators in v0-v15:
+scores 11.1 -> 14.2 GMAC/s a core at 64, 11.1 -> 14.3 at 72, the same bits
+as a3. The rest of the way to the ~17 the pipes allow is the four FCVTL a
+step (8 of ~72 pipe-cycles) and the epilogue.
+
+| # | hypothesis |
+|---|---|
+| a4 | **The sixteen-row accumulate's inner loop as asm.** objdump of `accum_n_conv16` under gcc 12.2: per 64 FMLA, eight `mov v.16b` (an ASIMD op each, taking an FMLA slot) and two dozen integer ops recomputing each row's weight address from 32-bit indices. The same loop with the accumulators in v0-v15, the eight rows' weight vectors in v16-v23 off eight post-incremented pointers and four positions' V in v24-v31: the same FMAs in the same order, so the same bits. Predict the accumulate 12.0 -> ~15 GMAC/s a core |
+
+a4 measured (same harness): the accumulate 12.0 -> 12.9-13.2 GMAC/s a core,
+attention 45.06 -> 43.46 ms at 936 x 16 x 72, 30.63 -> 29.50 at 936 x 12 x
+64, 200.8 -> 194.0 at 2394; digests unchanged (bit-identical). Kept. What is
+left in it is the conversion pass: with the V conversion compiled out (a
+priced build, wrong answers) the same loop reads 15.6-15.8 GMAC/s, so the
+pass is 17% of the accumulate. It is store-bound: sixteen 128-bit stores a
+position at head_dim 64 on the A76's one store port.
+
+The engine on the same day, `tests/visenc --runs 3`, airliner.jpg, sum of
+the pool's job times over the process (`PN_POOL_STATS`; three encodes and
+the load), base -> a1-a4: attention 8169 -> 4120 ms on Qwen3.5-9B's tower
+and 8160 -> 4064 on LFM2.5-VL-1.6B's (head width 72), 1357 -> 1216 on
+Qwen3.5-0.8B's, 13701 -> 12066 on Gemma 4's. At this budget (936 patches)
+attention was 40% of an encode at width 64 and 47% at 72 before, not the
+65-68% of the larger LFM2.5-VL tilings; Gemma's 2394 patches, 58%.
+
+| # | hypothesis |
+|---|---|
+| a5 | **The encoder block as one kernel, every phase with the rows in the lanes.** `pn_k_attn_bidir`: sixteen rows of one head over the whole run, scores into S^T [n][16] (a3b's tile without its transposes), the softmax down the columns (four vectors a position, the sums lane-wise), and the accumulate as O^T [hd][16] += P^T[j] x V[j][d] by element: per position and four dims one 64-bit V load and one FCVTL feed sixteen FMLA, so V is converted in registers and never stored, the cost a4's pass had. The 1/sum folds into the output, (sum_j e_j v_j) / sum_j e_j, so the normalising pass goes too. Changes bits (the sum order, the fold); nll owed. Predict the accumulate ~16 GMAC/s a core and attention -12% on a4 |
+
+a5 measured (the block's phases timed in a measuring build, summed over
+four threads and eight runs at 936 x 16 x 72): attention 43.43 -> 42.96 ms
+at 936 x 16 x 72, 29.54 -> 28.98 at 936 x 12 x 64, 193.9 -> 186.0 at 2394
+(-1.1%, -1.9%, -4.1%). The phases: scores 538 ms (a3b's 565, its
+transposes gone), softmax 179 (199), accumulate 630 (624): the rows-in-lanes
+accumulate bought nothing. Pricing its pieces by deleting them (wrong
+answers, timing only): without its FCVTL 630 -> 503 (-20%), without the V
+load 602, without the P^T loads 601. One FCVTL per sixteen FMLA costs a
+fifth of the loop, where isabench's 2 cycles for it predicted a ninth; the
+FMLAs queued behind it on its pipe are the likely rest. The same holds for
+the scores' four FCVTL a step.
+
+The price of K and V arriving in fp32, converted once per layer and read
+at twice the bytes (the block's loads widened, the FCVTLs deleted, buffers
+twice the size): 43.05 -> 36.71 ms at 936 x 16 x 72 (-14.7%), 29.00 ->
+24.88 at 936 x 12 x 64 (-14.2%), 186.5 -> 162.8 at 2394 x 12 x 64
+(-12.7%); scores -15%, accumulate -20%. At 2394 a head's fp32 K and V are
+1.2 MB, past the 512 KB L2, and it still pays: the earlier fp32-shadow
+price (2026-10-17) was taken under kernels bound by something else.
+
+| # | hypothesis |
+|---|---|
+| a6 | **fp32 copies of the encoder's K and V, made as they are stored.** Where the backend takes the block whole (`pn_k_attn_bidir_hd`), core keeps a second, fp32 copy of the bidirectional cache, written beside the fp16 one in `attn_store` by a new `pn_k_load_f16` (fp16 widened, exact, so the values are the fp16 ones) and handed to `pn_k_attn_bidir`, whose K and V loads are then 128-bit and FCVTL-free. a5's arithmetic unchanged (the same bits as a5). Predict attention -13% on a5 at all three geometries, RSS + 4 bytes a K/V element of one layer |
+
+a6 measured: `tests/encattn` 43.0 -> 36.6 ms at 936 x 16 x 72 (55.1
+GMAC/s), 29.0 -> 25.0 at 936 x 12 x 64, 186.0 -> 164.3 at 2394; digests
+a5's, so bit-identical to it. The engine disagreed: `tests/visenc` (the
+pool's job totals as before) read attention *worse* than a4, 1216 -> 1345
+ms on Qwen3.5-0.8B, 4120 -> 4506 on Qwen3.5-9B, 12066 -> 16663 on Gemma 4.
+The difference between the two is the schedule: encattn attends the whole
+image in one job, so a head's K and V are read by its n/16 blocks while
+they are in L2, where the encoder's second pass attends one chunk of 128
+columns a job (core/vision.c) and every chunk sweeps every head's K and V
+again: 8 sweeps a layer at 936 patches, of 4.3 MB in fp16 and 8.6 MB in
+fp32 against a 2 MB L3. a6 doubled the bytes of each sweep; the
+per-chunk sweep was already costing the fp16 kernels, unmeasured.
+
+| # | hypothesis |
+|---|---|
+| a7 | **One attention job a layer.** In `pn_vit_forward`'s second pass, attend all n columns in one `pn_attn_from` call, written in place over Q (each item reads its own sixteen rows of one head before it writes them, and no other item reads them), then run the rest of the block chunk by chunk from there. A head's K and V are then swept once a layer by four threads together, not once a chunk. Blocks still start on multiples of sixteen (the chunk is a multiple of it), so the composition backends' items, and their bits, are unchanged. Predict the engine's attention at or under encattn's figures: Gemma's tower -25% or more on a4, the 936-patch towers -15% |
+
+a7 measured (`tests/visenc`, the pool's totals over three encodes):
+attention 1345 -> 1090 ms on Qwen3.5-0.8B, 4506 -> 3935 on Qwen3.5-9B, but
+Gemma 4 16663 -> 17489: a Gemma layer's job took 364 ms where encattn takes
+164 for the same geometry. The cause is the deal, not the kernel: `pn_deal`
+gives each thread a contiguous quarter of the items, so with the items
+head-major the four threads work on four different heads, each streaming
+its own head's K and V (1.2 MB in fp32 at 2394 patches, past a 512 KB L2)
+for every block, where encattn's round robin keeps the four on one head
+whose K and V the shared L3 holds. FPCR.FZ set in every worker (a check
+that denormals were not it): 368 ms, the same output.
+
+| # | hypothesis |
+|---|---|
+| a8 | **An encoder job's items one at a time from a shared counter, in head-major order.** The four threads then take consecutive blocks of one head and finish it together. Bits unchanged (an item's arithmetic does not depend on who runs it). Predict Gemma's layer at ~170 ms, the 936-patch towers at encattn's 25 / 37 ms a layer |
+
+a8 measured, the engine (`tests/visenc --runs 3`, airliner.jpg, the pool's
+totals): attention a layer 25.1 ms on Qwen3.5-0.8B's tower, 36.5 on
+Qwen3.5-9B's and LFM2.5-VL-1.6B's, 164.6 on Gemma 4's: encattn's figures
+(25.0, 36.6, 164.3), so the engine now runs the kernel at the rate it was
+priced at. Kept with a7 (a7 alone is not a state worth keeping). The block's
+phases at 936 x 16 x 72 (the measuring build, per thread and layer): scores
+14.3 ms (17.8 GMAC/s a core, 93% of the 19.2 FMA peak), accumulate 15.7
+(16.2), softmax 5.6, the output 0.4.
+
+| # | hypothesis |
+|---|---|
+| a9 | **Two positions a step in the column softmax.** Eight exponentials in flight instead of four, each lane's sum still taking the positions in order, so the same bits. The e2 lesson again (2 -> 4 chains was -15% on the row softmax): at ~3.8 cycles an element the exponential's chain, not its issue, is what the step waits on. Predict softmax -10% |
+
+a9 measured (the phase-timing build, two rounds, 936 x 16 x 72, summed
+over four threads and eight runs): softmax 179.6 / 180.0 -> 181.8 / 181.8
+ms, the same digest. Rejected and reverted: the column softmax is not
+waiting on its chains the way the row softmax was.
+
+What the file keeps. With `pn_k_attn_bidir` taking every encoder block at
+64 and 72, a1-a4's paths (the scores tile at a literal 72, the sixteen-row
+accumulate at 72, a3b's rows-in-lanes scores for sixteen rows, a4's asm
+accumulate) have no caller left in the engine: the encoder is the only
+caller that passes sixteen rows of a head, and no shipped decoder has
+head width 72. They are dropped, and the file is `0aa6539`'s plus
+`pn_k_load_f16` and the block. A `PN_BIDIR=0` build is therefore `0aa6539`'s
+encoder attention, not a4's. The kernel's arithmetic is a6's: `tests/encattn`
+digests are the same at all three geometries before and after the cleanup.
+
+kcheck holds the block to the block in double, from the same fp16 K and V.
+The bar is twice the larger of two compositions' errors: on this file's
+kernels and on ref's. The two are not the same order. This file's
+composition (two accumulators a score, a split accumulate) is the more
+accurate. Ref's, and the block's, is one chain a score and sequential sums.
+Measured (pi5c, `tests/kcheck`), max abs from the double block:
+
+| head_dim, R, n | the block | this file's composition | ref's |
+|---|---|---|---|
+| 64, 16, 936 | 7.9e-06 | 4.3e-06 | 8.9e-06 |
+| 72, 16, 936 | 9.2e-06 | 3.7e-06 | 9.4e-06 |
+| 64, 16, 2394 | 1.4e-05 | 3.5e-06 | 1.3e-05 |
+| 72, 9, 37 | 9.3e-06 | 3.2e-06 | 8.9e-06 |
+| 64, 1, 5 | 3.4e-07 | 2.7e-07 | 1.5e-07 |
+
+The outputs are of order 3. The block sits where ref does, and a wrong
+lane would be O(1).
+
+The order's gate: the image-conditioned paired nll. `tests/visionsample.py
+teacher` scored the f32 references' own samples, 220 image questions over
+six categories, with `--image-tokens 256` on pi5c. Arms: base `0aa6539`,
+the new tree (a8's kernel arithmetic, which the cleanup kept: the same
+encattn digests), and a null. The null is the desktop's avx2 build, base's
+composition in another backend's fp32 order, which no one would call a
+quality change. `visionsample.py nll`, b - a with t over images:
+
+| model | new - base, all | t | worst category t | null (avx2 - base), all | t | worst category t |
+|---|---|---|---|---|---|---|
+| Qwen3.5-0.8B | -0.00050 (-0.05%) | -0.62 | chart -1.18 | -0.00018 | -0.27 | chart -1.17 |
+| LFM2.5-VL-1.6B (72) | -0.00007 (-0.01%) | -0.19 | chart -2.09, photo -2.08 | +0.00026 | +0.77 | chart -2.13 |
+
+|t| < 2 on all 220 images for both models. Two of LFM's six categories go
+past 2 toward lower nll. The null goes past 2 in chart too, in the same
+direction, so with seven t a model this is the spread of the test, not
+the kernel.
+
+`tests/visionenc.py` against the numpy reference, through pi5c's encoder
+(dumps copied back): ok on Qwen3.5-0.8B, LFM2.5-VL-450M, Gemma 4 E2B and
+LFM2.5-VL-1.6B. LFM2.5-VL-1.6B's last stage, `run` min cos: base 0.965,
+new 0.936, the avx2 build 0.934. `merged` |d|/|x|: 4.39e-02, 4.86e-02,
+4.42e-02. The same tower moves that far between two backends' fp32 orders,
+under one int8 activation path.
+
+The final line, pi5c, base `0aa6539` against the tree as committed, A B B
+A in one window (12:10-12:19), 52-69 C, `throttled=0x0` and `performance`
+at every sample. `tests/visenc --runs 3`, airliner.jpg, best encode a run.
+Attention is the pool's total over three encodes and the load
+(`PN_POOL_STATS`):
+
+| tower (head width) | encode base ms | encode new ms | | attention base -> new ms | a layer, new | peak RSS |
+|---|---|---|---|---|---|---|
+| Qwen3.5-0.8B (64) | 1086 / 1091 | 951 / 952 | -12.6% | 1345 -> 891 | 24.8 ms | 145 -> 151 MB |
+| Qwen3.5-2B, 4B (64) | 3350 / 3349 | 3162 / 3064 | -7.1% | 3579 -> 2381 | 33.1 | 386 -> 395 |
+| Qwen3.5-9B (72) | 5664 / 5604 | 4138 / 4065 | -27.2% | 8122 -> 2964 | 36.6 | 520 -> 529 |
+| Gemma 4 E2B (64, 2394 patches) | 7756 / 7538 | 6092 / 6021 | -20.8% | 13833 -> 7942 | 165.5 | 222 -> 237 |
+| LFM2.5-VL-450M (64) | 1102 / 1149 | 978 / 999 | -12.2% | 1383 -> 898 | 24.9 | 131 -> 136 |
+| LFM2.5-VL-1.6B (72) | 5695 / 5698 | 4023 / 3992 | -29.6% | 8187 -> 2953 | 36.5 | 480 -> 491 |
+| LFM2.5-VL-3B (72) | 5679 / 5752 | 4065 / 4075 | -28.8% | 8190 -> 2954 | 36.5 | 493 -> 505 |
+
+A layer's attention at 936 patches is 1.35 GMAC at width 64 (12 heads)
+and 2.02 GMAC at 72 (16 heads), the softmax aside. That is 54 and 55
+GMAC/s on four cores, 71-72% of the 76.8 the FMA pipes allow, where base ran
+36 at 64 and 20 at 72. The width-72 towers lose the most because
+base had no fast case at 72 at all.
+
+One picture and bench's question, `pinfer bench --image airliner.jpg
+--draft 0 -c 2048`, same window:
+
+| file | encode base / new ms | the turn's prefill base / new ms | to the first token, base / new |
+|---|---|---|---|
+| Qwen3.5-0.8B | 1208, 1175 / 1051, 1070 | 1475, 1523 / 1516, 1503 | 2.7, 2.7 / 2.6, 2.6 s |
+| LFM2.5-VL-1.6B | 5894, 5918 / 4358, 4322 | 2583, 2169 / 2139, 2147 | 8.5, 8.1 / 6.5, 6.5 s |
+
+What is left of an encode. On LFM2.5-VL-1.6B's tower, attention is now 25%
+of the encode, where it was 48%. The int8 matmuls are most of the rest.
+Leads not taken:
+- the softmax fused into the accumulate, 5.6 of 36 ms a layer;
+- attention in int8 (SDOT), whose quality would need its own gate;
+- Gemma's elementwise jobs, about a tenth of its encode.
