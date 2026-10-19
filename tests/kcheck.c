@@ -1661,7 +1661,9 @@ static void check_rope(const char *what, const pn_rope_spec *s, uint32_t n) {
     double worst = 0, a = (double)s->attn_factor;
     uint32_t kept = 0, scaled = 0, ramp = 0;
 
-    pn_build_rope(tbl, n, s);
+    /* in two pieces, as a context builds it (core/forward.c, rope_reach) */
+    pn_build_rope(tbl, 0, n / 3, s);
+    pn_build_rope(tbl, n / 3, n, s);
 
     for (uint32_t i = 0; i < half; i++) {
         double want = ref_rope_freq(s, i);

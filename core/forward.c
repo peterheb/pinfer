@@ -131,7 +131,7 @@ double pn_rope_freq(const pn_rope_spec *s, uint32_t i) {
  * the rotated q and the rotated k alike, so an attention logit carries its
  * *square* - folding it into wq at convert time, the obvious alternative,
  * would apply the square root of the intended correction. */
-void pn_build_rope(float *dst, uint32_t n, const pn_rope_spec *s) {
+void pn_build_rope(float *dst, uint32_t from, uint32_t n, const pn_rope_spec *s) {
     uint32_t half = s->dim / 2;
     double freq[PN_MAX_HEAD_DIM / 2], a_scale = (double)s->attn_factor;
     if (half > PN_MAX_HEAD_DIM / 2) pn_die("rope dim %u too wide", s->dim);
@@ -139,7 +139,7 @@ void pn_build_rope(float *dst, uint32_t n, const pn_rope_spec *s) {
      * roundings per frequency, and the rows below want to be written in
      * order because the table is tens of megabytes at a long context. */
     for (uint32_t i = 0; i < half; i++) freq[i] = pn_rope_freq(s, i);
-    for (uint32_t p = 0; p < n; p++) {
+    for (uint32_t p = from; p < n; p++) {
         float *row = dst + (size_t)p * s->dim;
         for (uint32_t i = 0; i < half; i++) {
             double a = (double)p * freq[i];
@@ -173,10 +173,13 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
     c->max_ctx = max_ctx;
     c->chunk = pn_chunk_for(m);
 
+    /* Room for every position, and rows built only as positions are reached
+     * (rope_reach, at each chunk): Gemma 4 E2B's two tables are 24 MB at
+     * -c 8192, and building them whole took 19 ms of its start on the
+     * desktop. */
     for (uint32_t i = 0; i < m->n_rope; i++) {
         size_t n = pn_size_mul(max_ctx, m->rope[i].dim, "rope table");
-        c->rope_cs[i] = pn_alloc(float_bytes(n, "rope table"));
-        pn_build_rope(c->rope_cs[i], max_ctx, &m->rope[i]);
+        c->rope_cs[i] = pn_alloc_lazy(float_bytes(n, "rope table"));
     }
 
     for (uint32_t l = 0; l < m->n_layers; l++) {
@@ -388,7 +391,7 @@ void pn_ctx_release(pn_ctx *c) {
     }
     images_forget(c, 0);
     free(c->img); free(c->mpos);
-    for (uint32_t i = 0; i < c->m->n_rope; i++) free(c->rope_cs[i]);
+    for (uint32_t i = 0; i < c->m->n_rope; i++) pn_free_lazy(c->rope_cs[i]);
     pn_free_lazy(c->x); pn_free_lazy(c->xn);
     for (int i = 0; i < 6; i++) pn_free_lazy(c->s[i]);
     pn_free_lazy(c->kv32_k); pn_free_lazy(c->kv32_v);
@@ -1963,6 +1966,17 @@ void pn_lookup(pn_ctx *c, float *out, const pn_tensor *w, const int32_t *ids, ui
     lookup_rows(out, w, ids, n);
 }
 
+/* The rope rows up to position n, built from where the last call stopped.
+ * Every row a chunk reads is below its last slot: an image's grid positions
+ * never run ahead of their slots ("images", above). A rewind leaves the rows
+ * past it in place, since a row depends on nothing but its position. */
+static void rope_reach(pn_ctx *c, uint32_t n) {
+    if (n <= c->rope_n) return;
+    for (uint32_t i = 0; i < c->m->n_rope; i++)
+        pn_build_rope(c->rope_cs[i], c->rope_n, n, &c->m->rope[i]);
+    c->rope_n = n;
+}
+
 /* `keep`: how many trailing columns of the chunk the caller will read the
  * final hidden state of - T, 1 or 0. */
 static void forward_chunk(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t p0,
@@ -1971,6 +1985,7 @@ static void forward_chunk(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t
     c->keep = keep;
     c->tok = tokens;
     pn_act_drop(c);
+    rope_reach(c, p0 + T);
     embed_rows(m, c->x, tokens, T);
     /* an image's rows over its pads', and the positions an image moves */
     c->mpos_on = c->n_img ? image_columns(c, tokens, T, p0) : 0;
@@ -2112,6 +2127,7 @@ static float *encode(pn_ctx *c, const int32_t *tokens, uint32_t n) {
     }
     c->bidir_n = n;
     c->mpos_on = 0;
+    rope_reach(c, n);
     for (uint32_t l = 0; l < m->n_layers; l++) {
         for (int sweep = n > c->chunk ? 0 : 1; sweep < 2; sweep++) {
             c->kv_only = sweep == 0;

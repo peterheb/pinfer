@@ -272,12 +272,13 @@ int      pn_has_tensor(const pn_model *m, const char *name);
 uint32_t pn_add_rope(pn_model *m, float theta, uint32_t dim);
 
 /* Inverse frequency `i` of a spec's band, in double, and the cos/sin table it
- * builds: [n][dim], cos in the first half of a row and sin in the second.
+ * builds: [n][dim], cos in the first half of a row and sin in the second,
+ * rows `from` to n - 1 of it, each a function of its position alone.
  * Both are exposed so tests/kcheck can hold them against a reference written
  * from the definition - the band is where the whole of the difference between
  * the scalings lives, and it is worth being able to check it on its own. */
 double pn_rope_freq(const pn_rope_spec *s, uint32_t i);
-void   pn_build_rope(float *dst, uint32_t n, const pn_rope_spec *s);
+void   pn_build_rope(float *dst, uint32_t from, uint32_t n, const pn_rope_spec *s);
 
 /* -------------------------------------------------------------- context -- */
 
@@ -317,6 +318,7 @@ typedef struct pn_ctx {
 
     pn_kv     kv[PN_MAX_LAYERS];
     float    *rope_cs[PN_MAX_ROPE]; /* [max_ctx][dim]: cos in the first half, sin in the second */
+    uint32_t  rope_n;               /* rows of them built so far (rope_reach) */
 
     /* scratch, all [chunk][...] fp32 */
     float *x;            /* [hidden]   the residual stream */
