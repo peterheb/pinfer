@@ -289,7 +289,7 @@ win_arm64:
 WIN_MODELS := SNAP_MODELS=qwen3.5-0.8b.pnf JSON_MODELS="smollm2-360m.pnf qwen3.5-0.8b.pnf" \
               TOOL_MODELS=qwen3.5-0.8b.pnf
 WIN_TESTS := $(addprefix build/win_x64/tests/,fp16check.exe kcheck.exe mdcheck.exe \
-               snapcheck.exe jsoncheck.exe toolcheck.exe)
+               snapcheck.exe jsoncheck.exe toolcheck.exe decidecheck.exe)
 win_x64_check:
 	$(MAKE) CC=$(WIN_X64_CC) B=build/win_x64/ build/win_x64/pinfer.exe $(WIN_TESTS)
 	$(MAKE) -j1 CC=$(WIN_X64_CC) B=build/win_x64/ $(WIN_MODELS) \
@@ -448,6 +448,24 @@ $(B)tests/imagecheck$(EXE): tests/imagecheck.c $(ENGINE_OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/imagecheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
+# core/decide.c with no model: the request parser over malformed and mutated
+# bodies, the readout and TypeSafe's confidence on its own worked examples,
+# and every prompt in tests/decide/golden.jsonl (Liquid's prompt.py, written
+# by tests/decideprompt.py) rebuilt byte for byte. Stubs stand in for the
+# tokenizer and the forward pass, so it links three files.
+DECIDE_SRC := tests/decidecheck.c core/decide.c core/json.c core/chat_tools.c
+$(B)tests/decidecheck$(EXE): $(DECIDE_SRC) core/decide.h core/json.h core/chat_tools.h core/pinfer.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ $(DECIDE_SRC) -lm
+
+# The same under ASan and UBSan: the parser reads request bodies off the
+# network. Not in `check`, for the reason check-md-sanitize is not.
+check-decide-sanitize:
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L \
+	      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+	      $(INC) -o tests/decidecheck-san $(DECIDE_SRC) -lm
+	./tests/decidecheck-san tests/decide/golden.jsonl
+
 $(B)tests/jsoncheck$(EXE): tests/jsoncheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/jsoncheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
@@ -472,7 +490,7 @@ FULL ?=
 # both want. On the desktop the two streams took `make check` from 248 to
 # 171 s (2026-10-19, started at load 2.8); smoke in the niced stream instead
 # made it 224 s, two engines at once costing more than the overlap gave.
-CHECK_ENGINE := check-snap check-json check-tools check-det check-smoke check-kind $(if $(FULL),check-win)
+CHECK_ENGINE := check-snap check-json check-tools check-det check-smoke check-kind check-decide $(if $(FULL),check-win)
 CHECK_REST   := check-adapters check-python check-image $(if $(FULL),,check-win)
 CHECK_BINS   := pinfer $(addprefix $(B)tests/,snapcheck$(EXE) jsoncheck$(EXE) toolcheck$(EXE) imagecheck$(EXE))
 SPARE_CPUS    = $(shell n=`getconf _NPROCESSORS_ONLN 2>/dev/null`; \
@@ -499,11 +517,12 @@ check-full:
 # CPUID check (tests/isacheck.sh), read with the toolchain's own objdump.
 OBJDUMP ?= $(if $(filter win,$(OS)),$(subst clang,objdump,$(CC)),objdump)
 ISA_BIN := $(if $(filter avx2,$(BACKEND)),$(B)pinfer$(EXE) $(B)tests/kcheck$(EXE))
-check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/pnfcheck$(EXE) $(B)tests/kcheck$(EXE) $(B)tests/mdcheck$(EXE) $(ISA_BIN)
+check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/pnfcheck$(EXE) $(B)tests/kcheck$(EXE) $(B)tests/mdcheck$(EXE) $(B)tests/decidecheck$(EXE) $(ISA_BIN)
 	./$(B)tests/fp16check$(EXE)
 	./$(B)tests/pnfcheck$(EXE)
 	./$(B)tests/kcheck$(EXE)
 	./$(B)tests/mdcheck$(EXE)
+	./$(B)tests/decidecheck$(EXE) tests/decide/golden.jsonl
 	@for b in $(ISA_BIN); do sh tests/isacheck.sh $$b $(OBJDUMP) || exit 1; done
 
 # The parser over the same malformed corpus with bounds and undefined-
@@ -655,19 +674,32 @@ check-smoke: pinfer
 # The files converted for something other than text, through tests/smoke.py,
 # which for them checks the refusals instead of the stop: chat, one answer,
 # run, and on the encoder ppl and logits each end in one line naming `embed`
-# or `rerank`, that command still answers, and `pinfer serve` 400s both
-# completions with the right endpoint's name. Standard library only, so it
-# needs no checkpoint; about 2 s on the desktop.
-KIND_MODELS := embeddinggemma-2.pnf qwen3-embedding-0.6b.pnf qwen3-reranker-0.6b.pnf
+# or `rerank` (or `decide`), that command still answers, and `pinfer serve`
+# 400s both completions with the right endpoint's name. The decision model
+# also answers /v1/systemone with a picture as an asset, from the prefix
+# cache, and with TypeSafe's error codes. Standard library only, so it needs
+# no checkpoint; about 2 s on the desktop, and 1.3 s more for d1-3B.
+KIND_MODELS := embeddinggemma-2.pnf qwen3-embedding-0.6b.pnf qwen3-reranker-0.6b.pnf d1-3b.pnf
 
 check-kind: pinfer
 	@set -e; have=""; \
 	for f in $(KIND_MODELS); do \
 	  [ -f "$(MODELS)/$$f" ] && have="$$have $(MODELS)/$$f"; \
 	done; \
-	if [ -z "$$have" ]; then echo "check: no embedder or reranker in $(MODELS) - skipping check-kind"; exit 0; fi; \
+	if [ -z "$$have" ]; then echo "check: no embedder, reranker or decision model in $(MODELS) - skipping check-kind"; exit 0; fi; \
 	if ! command -v python3 >/dev/null 2>&1; then echo "check-kind: no python3 - skipping"; exit 0; fi; \
 	for m in $$have; do echo "== smoke $$m"; python3 tests/smoke.py "$$m"; done
+
+# The decision model's prompts through the real tokenizer: every request in
+# tests/decide/golden.jsonl through `pinfer decide --dump-prompt`, its text
+# and its token ids against what Liquid's prompt.py fed the model. Standard
+# library only; it reads the file's tokenizer and no weights. The golden file
+# is regenerated, from a venv, with tests/decideprompt.py --golden.
+DECIDE_MODEL := d1-3b.pnf
+check-decide: pinfer
+	@if [ ! -f "$(MODELS)/$(DECIDE_MODEL)" ]; then echo "check: no $(MODELS)/$(DECIDE_MODEL) - skipping check-decide"; exit 0; fi; \
+	if ! command -v python3 >/dev/null 2>&1; then echo "check-decide: no python3 - skipping"; exit 0; fi; \
+	python3 tests/decideprompt.py --model "$(MODELS)/$(DECIDE_MODEL)" --pinfer ./pinfer
 
 # The picture reader (core/image.c, vendor/udecode) against Pillow, on the
 # files tests/imagecheck.py makes: every kind of JPEG and PNG udecode reads,
@@ -906,8 +938,8 @@ clean:
 	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/chunkbench tests/draftbench \
 	      tests/jsoncheck tests/toolcheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
 	      tests/isabench tests/resident tests/q4kbench tests/rowhole tests/pmu \
-	      tests/mdcheck tests/mdcheck-san tests/visenc
+	      tests/mdcheck tests/mdcheck-san tests/visenc tests/decidecheck tests/decidecheck-san
 	rm -rf build
 
 -include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d $(B)tests/kref.d)
-.PHONY: clean check check-full check-smoke check-args check-image check-vision check-vision-enc check-c check-md-sanitize check-inline check-snap check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-native remote
+.PHONY: clean check check-full check-smoke check-args check-image check-vision check-vision-enc check-c check-md-sanitize check-decide check-decide-sanitize check-inline check-snap check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-native remote

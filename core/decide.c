@@ -1,67 +1,154 @@
 /* Decisions: a state and named questions in, a distribution over each
  * question's options out, and not one token generated.
  *
- * This is Liquid AI's d1 recipe (the prompt.py, runner.py and api.py that
- * ship with LiquidAI/d1-3B), which is LFM2.5-VL-3B post-trained to answer
- * in one forward pass. A decision is:
+ * The model is Liquid AI's d1-3B, LFM2.5-VL-3B post-trained to answer in
+ * one forward pass, and the recipe is the prompt.py, runner.py and api.py
+ * that ship with it (the file's decide.recipe 1). A decision is:
  *
  *   1. a prompt: the BOS, a user turn holding the pictures' markers, the
  *      state, "QUESTION:", the question with each option behind a code that
  *      is one token, a "Reply with ... only." line, and the assistant header;
  *   2. one forward to the slot after the header;
  *   3. the logits there of each option's tokens. An option scores its best
- *      form (yes, Yes, YES; "A" and " A"), and a softmax over the options is
- *      the answer. log-softmax over the vocabulary first, as the reference
- *      does, would subtract the same constant from every option, so the
- *      lm_head runs for those few rows and no others (pn_forward_rows).
+ *      form (yes, Yes; "A" and " A"), and a softmax over the options is the
+ *      answer. A log-softmax over the vocabulary first, as the reference
+ *      does, would take the same constant off every option, so the lm_head
+ *      runs for those few rows and no others (pn_forward_rows).
  *
- * Several questions over one state share the state: it is prefilled once,
- * the context snapshotted, and each question runs from the snapshot. That
- * is the reference's trunk and branches, and like the reference it encodes
- * the state and each question apart when there are several, and the whole
- * prompt at once when there is one.
+ * Several questions over one state share it: the state is prefilled once,
+ * the context snapshotted, and each question runs from the snapshot - the
+ * reference's trunk and branches. Like the reference, the state and each
+ * question are encoded apart when there are several, and the whole prompt
+ * at once when there is one (a question whose instructions begin with a
+ * newline encodes differently across that seam).
  *
- * The state is written as the reference writes it: a string as it is, any
- * other JSON value through json.dumps(indent=2, ensure_ascii=False). The
- * model was tuned on those bytes, so the bar is Python's spelling, key order
- * and all (pn_dumps_indent, core/chat_tools.c). */
+ * The request is TypeSafe's System One body, which d1 speaks
+ * (docs.typesafe.ai/api, README "d1-3B" has what differs). The state is
+ * written as the reference writes it: a string as it is, any other value
+ * through json.dumps(indent=2, ensure_ascii=False), key order and all
+ * (pn_dumps_indent). Instructions and descriptions given as structure are
+ * Python's str() of them, which for an object is its repr: that is what
+ * the reference's f-strings make of one.
+ *
+ * Where Liquid's Python would quietly write a prompt nobody meant - a type
+ * it does not know read as a choice, "No: None" for a noul given only what
+ * yes means, the last of two duplicate keys, a string cut at a NUL - this
+ * refuses instead, with the sentence and the status TypeSafe gives. */
 #include "decide.h"
 #include "unicode.h"
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define DQ_MAX_IMAGES   16
+#define DQ_MAX_DEPTH    64       /* TypeSafe: per state, instructions, criteria */
+#define DQ_MAX_OPTIONS  255      /* TypeSafe: options per choice */
+#define DQ_MAX_REF      1024     /* TypeSafe: bytes per asset reference */
+#define DQ_MAX_REFS     65536    /* TypeSafe: bytes of all references */
 
 enum { DQ_NOUL, DQ_CHOICE, DQ_SCORE };
 
 typedef struct {
     const char *name;
-    pn_json_node *q;
+    pn_json_node *q, *crit;
     int kind, n;              /* n options: 2 for a noul */
     int32_t *ids;             /* every option's token forms, back to back */
     int *start;               /* option i's are ids[start[i] .. start[i + 1]) */
-    pn_str suffix;            /* the question, up to the answer slot */
+    pn_str text;              /* the question, up to the answer slot */
     double *p;
 } dq;
 
-/* The id `s` encodes to when it is exactly one token, else -1. */
-static int32_t one_token(pn_tokenizer *t, const char *s) {
+typedef struct {
+    const char *path;         /* a file: --image, or an asset's "path" */
+    pn_json_node *asset;      /* or an asset's format and data_base64 */
+} dimg;
+
+struct pn_decide {
+    pn_json_doc d;
+    pn_json_node *state;      /* NULL: the pictures are the whole state */
+    pn_str state_text;
+    int nq;
+    dq *q;
+    int ni;
+    dimg img[DQ_MAX_IMAGES];
+    int tokens;               /* usage.input_tokens */
+};
+
+int32_t pn_decide_one_token(void *tok, const char *s) {
     int32_t id[4];
-    return pn_tok_encode(t, s, -1, id, 4) == 1 ? id[0] : -1;
+    return pn_tok_encode((pn_tokenizer *)tok, s, -1, id, 4) == 1 ? id[0] : -1;
 }
 
-/* Python's truthiness of a JSON value, which `desc or label` and
- * `if q.criteria` turn on. */
-static int truthy(const pn_json_node *v) {
-    if (!v) return 0;
-    switch (v->kind) {
-    case PNJ_NULL: return 0;
-    case PNJ_BOOL: return v->v.bool_;
-    case PNJ_NUM:  return v->v.num != 0;
-    case PNJ_STR:  return v->v.str[0] != 0;
-    default:       return v->first >= 0;
+/* ------------------------------------------------------------- refuse -- */
+
+typedef struct {
+    const pn_decide_opts *o;
+    pn_decide *r;
+    int *status;
+    char *why;
+    size_t why_n;
+} ctx;
+
+static int refuse(ctx *x, int status, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(x->why, x->why_n, fmt, ap);
+    va_end(ap);
+    *x->status = status;
+    return -1;
+}
+
+/* Every object of the request, at any depth, with no key twice: Python's
+ * json.loads keeps the last value at the first one's place, so the model
+ * would read something the sender wrote two ways. Sorted copies of the
+ * keys, so a large state costs n log n. */
+static int key_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+static int no_duplicates(ctx *x, pn_json_doc *d, pn_json_node *n) {
+    if (n->kind != PNJ_OBJ && n->kind != PNJ_ARR) return 0;
+    if (n->kind == PNJ_OBJ && n->count > 1) {
+        const char **k = pn_alloc(pn_size_mul((size_t)n->count, sizeof *k, "decide keys"));
+        int c = 0;
+        for (int i = n->first; i >= 0 && c < n->count; i = d->nodes[i].next) k[c++] = d->nodes[i].key;
+        qsort(k, (size_t)c, sizeof *k, key_cmp);
+        for (int i = 1; i < c; i++)
+            if (!strcmp(k[i - 1], k[i])) {
+                int r = refuse(x, 422, "the key \"%.80s\" appears twice in one object", k[i]);
+                free(k);
+                return r;
+            }
+        free(k);
     }
+    for (int i = n->first; i >= 0; i = d->nodes[i].next)
+        if (no_duplicates(x, d, &d->nodes[i])) return -1;
+    return 0;
+}
+
+static int depth_of(pn_json_doc *d, const pn_json_node *n) {
+    if (n->kind != PNJ_OBJ && n->kind != PNJ_ARR) return 0;
+    int most = 0;
+    for (int i = n->first; i >= 0; i = d->nodes[i].next) {
+        int k = depth_of(d, &d->nodes[i]);
+        if (k > most) most = k;
+    }
+    return most + 1;
+}
+
+/* string, object or array: what TypeSafe takes for state, instructions and
+ * every description. `name` is the question's, `what` the field's. */
+static int entry_ok(ctx *x, pn_json_doc *d, const pn_json_node *v, const char *name, const char *what) {
+    char at[200];
+    if (name) snprintf(at, sizeof at, "question \"%.80s\": %s", name, what);
+    else snprintf(at, sizeof at, "%s", what);
+    if (!v || (v->kind != PNJ_STR && v->kind != PNJ_OBJ && v->kind != PNJ_ARR))
+        return refuse(x, 422, "%s must be a string, an object or an array", at);
+    if (depth_of(d, v) > DQ_MAX_DEPTH)
+        return refuse(x, 400, "%s nests deeper than %d levels", at, DQ_MAX_DEPTH);
+    return 0;
 }
 
 /* ------------------------------------------------------------ codes -- */
@@ -70,25 +157,26 @@ static int truthy(const pn_json_node *v) {
  * #0..#199, then AA..ZZ. Where a tokenizer splits digits the later entries
  * are two tokens and are skipped. */
 static int pool_entry(int i, char *buf) {
-    if (i < 26)  { snprintf(buf, 8, "%c", 'A' + i); return 1; }
+    if (i < 26)  { snprintf(buf, 16, "%c", 'A' + i); return 1; }
     i -= 26;
-    if (i < 100) { snprintf(buf, 8, "%02d", i); return 1; }
+    if (i < 100) { snprintf(buf, 16, "%02d", i); return 1; }
     i -= 100;
-    if (i < 26)  { snprintf(buf, 8, "%c", 'a' + i); return 1; }
+    if (i < 26)  { snprintf(buf, 16, "%c", 'a' + i); return 1; }
     i -= 26;
-    if (i < 200) { snprintf(buf, 8, "#%d", i); return 1; }
+    if (i < 200) { snprintf(buf, 16, "#%d", i); return 1; }
     i -= 200;
-    if (i < 676) { snprintf(buf, 8, "%c%c", 'A' + i / 26, 'A' + i % 26); return 1; }
+    if (i < 676) { snprintf(buf, 16, "%c%c", 'A' + i / 26, 'A' + i % 26); return 1; }
     return 0;
 }
 
-/* One UTF-8 code point at *p, advancing it; 0 at the end. */
+/* One UTF-8 code point at *p, advancing it; 0 at the end. The request
+ * passed pn_json_check, so the bytes are valid UTF-8. */
 static uint32_t next_cp(const unsigned char **p) {
     const unsigned char *s = *p;
     if (!*s) return 0;
     uint32_t c = *s++;
     int extra = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
-    if (extra) c &= 0x3f >> extra;
+    if (extra) c &= 0x3fu >> extra;
     for (; extra && (*s & 0xc0) == 0x80; extra--) c = (c << 6) | (*s++ & 0x3f);
     *p = s;
     return c;
@@ -98,14 +186,14 @@ static uint32_t next_cp(const unsigned char **p) {
  * letter (str.isalpha, so any script's); else A..Z up to 26 options; else
  * 00, 01, ... Each code is then made one token and distinct (aliases): a
  * code the tokenizer splits, or one already taken, gives way to the first
- * free entry of the pool. codes[i] holds up to 15 bytes. */
-static int choice_codes(pn_tokenizer *t, pn_json_doc *d, pn_json_node *crit, int n,
-                        char (*codes)[16], int32_t *tid, char *why, size_t why_n) {
+ * free entry of the pool. */
+static int choice_codes(ctx *x, dq *q, pn_json_doc *d, char (*codes)[16], int32_t *tid) {
+    const pn_decide_opts *o = x->o;
     int native = 1, i = 0;
-    for (int k = crit->first; k >= 0 && native; k = d->nodes[k].next, i++) {
+    for (int k = q->crit->first; k >= 0 && native; k = d->nodes[k].next, i++) {
         /* str(label).strip(), then one code point that is a letter */
         const unsigned char *s = (const unsigned char *)d->nodes[k].key, *b = s, *e = s;
-        for (const unsigned char *p = s, *at = s; ; at = p) {
+        for (const unsigned char *p = s, *at = s;; at = p) {
             uint32_t cp = next_cp(&p);
             if (!cp) break;
             if (pnu_is_space(cp)) { if (b == at) b = p; }
@@ -117,20 +205,16 @@ static int choice_codes(pn_tokenizer *t, pn_json_doc *d, pn_json_node *crit, int
         memcpy(codes[i], b, (size_t)(e - b));
         codes[i][e - b] = 0;
     }
-    for (i = 0; i < n; i++) {
-        if (!native) {
-            if (n <= 26) snprintf(codes[i], 16, "%c", 'A' + i);
-            else snprintf(codes[i], 16, "%02d", i);
-        }
-        int32_t id = one_token(t, codes[i]);
+    for (i = 0; i < q->n; i++) {
+        if (!native) snprintf(codes[i], 16, q->n <= 26 ? "%c" : "%02d", q->n <= 26 ? 'A' + i : i);
+        int32_t id = o->one_token(o->ud, codes[i]);
         for (int j = 0; id >= 0 && j < i; j++) if (tid[j] == id) id = -1;
         for (int p = 0; id < 0; p++) {
             char buf[16];
-            if (!pool_entry(p, buf)) {
-                snprintf(why, why_n, "no single-token code left for %d options", n);
-                return -1;
-            }
-            id = one_token(t, buf);
+            if (!pool_entry(p, buf))
+                return refuse(x, 422, "question \"%s\": no single-token code left for %d options",
+                              q->name, q->n);
+            id = o->one_token(o->ud, buf);
             for (int j = 0; id >= 0 && j < i; j++) if (tid[j] == id) id = -1;
             if (id >= 0) memcpy(codes[i], buf, sizeof buf);
         }
@@ -141,11 +225,18 @@ static int choice_codes(pn_tokenizer *t, pn_json_doc *d, pn_json_node *crit, int
 
 /* --------------------------------------------------------- questions -- */
 
+/* str() of a value the schema allows: a string as it is, an object or an
+ * array as Python's repr, which is what the reference's f-strings write */
+static void put_text(pn_str *s, pn_json_doc *d, pn_json_node *v) {
+    if (v->kind == PNJ_STR) pn_str_puts(s, v->v.str);
+    else pn_pyrepr(s, d, v);
+}
+
 /* _ids: the forms that are one token, each once, appended to q's list. */
-static int add_forms(dq *q, pn_tokenizer *t, const char *const *forms, int nf, int *have) {
+static int add_forms(const pn_decide_opts *o, dq *q, const char *const *forms, int nf, int *have) {
     int got = 0, from = *have;
     for (int f = 0; f < nf; f++) {
-        int32_t id = one_token(t, forms[f]);
+        int32_t id = o->one_token(o->ud, forms[f]);
         if (id < 0) continue;
         int seen = 0;
         for (int j = from; j < *have; j++) seen |= q->ids[j] == id;
@@ -156,44 +247,81 @@ static int add_forms(dq *q, pn_tokenizer *t, const char *const *forms, int nf, i
     return got;
 }
 
-static int question(pn_model *m, pn_json_doc *d, dq *q, char *why, size_t why_n) {
-    pn_tokenizer *t = m->tok;
+static int question(ctx *x, pn_json_doc *d, dq *q) {
+    const pn_decide_opts *o = x->o;
     pn_json_node *ty = pn_json_get(d, q->q, "type");
     pn_json_node *in = pn_json_get(d, q->q, "instructions");
-    pn_json_node *cr = pn_json_get(d, q->q, "criteria");
-    const char *type = ty && ty->kind == PNJ_STR ? ty->v.str : "choice";
-    q->kind = !strcmp(type, "noul") ? DQ_NOUL : !strcmp(type, "score") ? DQ_SCORE : DQ_CHOICE;
-    if (!in) { snprintf(why, why_n, "question \"%s\" has no instructions", q->name); return -1; }
-    if (q->kind == DQ_CHOICE && (!cr || cr->kind != PNJ_OBJ || cr->first < 0)) {
-        snprintf(why, why_n, "choice \"%s\" needs criteria: {name: description}", q->name);
-        return -1;
+    pn_json_node *cr = q->crit = pn_json_get(d, q->q, "criteria");
+    if (!ty || ty->kind != PNJ_STR)
+        return refuse(x, 422, "question \"%s\": type must be \"noul\", \"choice\" or \"score\"", q->name);
+    if (!strcmp(ty->v.str, "noul")) q->kind = DQ_NOUL;
+    else if (!strcmp(ty->v.str, "choice")) q->kind = DQ_CHOICE;
+    else if (!strcmp(ty->v.str, "score")) q->kind = DQ_SCORE;
+    else if (!strcmp(ty->v.str, "box"))
+        return refuse(x, 422, "question \"%s\": a box asks where something is, and this model "
+                      "answers noul, choice and score only", q->name);
+    else
+        return refuse(x, 422, "question \"%s\": unknown type \"%.40s\" (noul, choice or score)",
+                      q->name, ty->v.str);
+    if (!in) return refuse(x, 422, "question \"%s\" has no instructions", q->name);
+    if (entry_ok(x, d, in, q->name, "instructions")) return -1;
+    if (q->kind == DQ_CHOICE) {
+        if (!cr || cr->kind != PNJ_OBJ)
+            return refuse(x, 422, "choice \"%s\" needs criteria: {option: description}", q->name);
+        if (cr->count < 2 || cr->count > DQ_MAX_OPTIONS)
+            return refuse(x, 422, "choice \"%s\" has %d options; a choice takes 2 to %d",
+                          q->name, cr->count, DQ_MAX_OPTIONS);
+        for (int k = cr->first; k >= 0; k = d->nodes[k].next) {
+            pn_json_node *v = &d->nodes[k];
+            if (!*v->key) return refuse(x, 422, "choice \"%s\": an option's name is empty", q->name);
+            char what[120];
+            snprintf(what, sizeof what, "option \"%.60s\" (or null)", v->key);
+            if (v->kind != PNJ_NULL && entry_ok(x, d, v, q->name, what)) return -1;
+        }
+    } else if (q->kind == DQ_SCORE) {
+        if (!cr || cr->kind != PNJ_ARR)
+            return refuse(x, 422, "score \"%s\" needs criteria: a list of levels, lowest first", q->name);
+        /* the answer slot reads one digit per level */
+        if (cr->count < 2 || cr->count > 10)
+            return refuse(x, 422, "score \"%s\" has %d levels; a score takes 2 to 10", q->name, cr->count);
+        int lv = 0;
+        for (int k = cr->first; k >= 0; k = d->nodes[k].next, lv++) {
+            char what[32];
+            snprintf(what, sizeof what, "level %d", lv);
+            if (entry_ok(x, d, &d->nodes[k], q->name, what)) return -1;
+        }
+    } else if (cr) {
+        /* the reference writes "Yes: <true>\nNo: <false>", and None for a side
+         * not given */
+        pn_json_node *y = cr->kind == PNJ_OBJ ? pn_json_get(d, cr, "true") : NULL;
+        pn_json_node *f = cr->kind == PNJ_OBJ ? pn_json_get(d, cr, "false") : NULL;
+        if (!y || !f || cr->count != 2)
+            return refuse(x, 422, "noul \"%s\": criteria, when given, are {\"true\": ..., \"false\": ...}, "
+                          "both sides", q->name);
+        if (entry_ok(x, d, y, q->name, "criteria.true") || entry_ok(x, d, f, q->name, "criteria.false"))
+            return -1;
     }
-    if (q->kind == DQ_SCORE && (!cr || cr->kind != PNJ_ARR || cr->first < 0)) {
-        snprintf(why, why_n, "score \"%s\" needs criteria: a list of levels", q->name);
-        return -1;
-    }
+
     q->n = q->kind == DQ_NOUL ? 2 : cr->count;
-    q->ids = pn_alloc((size_t)q->n * 2 * sizeof(int32_t) + 8 * sizeof(int32_t));
-    q->start = pn_alloc((size_t)(q->n + 1) * sizeof(int));
-    q->p = pn_alloc((size_t)q->n * sizeof(double));
-    pn_str *s = &q->suffix;
-    pn_pystr(s, d, in);
+    q->ids = pn_alloc(pn_size_mul((size_t)q->n + 3, 2 * sizeof(int32_t), "decide forms"));
+    q->start = pn_alloc(pn_size_mul((size_t)q->n + 1, sizeof(int), "decide forms"));
+    q->p = pn_alloc(pn_size_mul((size_t)q->n, sizeof(double), "decide answer"));
+    pn_str *s = &q->text;
+    put_text(s, d, in);
     int have = 0;
     if (q->kind == DQ_NOUL) {
         static const char *const yes[] = { "yes", "Yes", "YES" }, *const no[] = { "no", "No", "NO" };
         q->start[0] = 0;
-        int a = add_forms(q, t, yes, 3, &have);
+        int a = add_forms(o, q, yes, 3, &have);
         q->start[1] = have;
-        int b = add_forms(q, t, no, 3, &have);
+        int b = add_forms(o, q, no, 3, &have);
         q->start[2] = have;
-        if (!a || !b) { snprintf(why, why_n, "the tokenizer has no single-token yes or no"); return -1; }
-        if (truthy(cr)) {
-            pn_json_node *y = cr->kind == PNJ_OBJ ? pn_json_get(d, cr, "true") : NULL;
-            pn_json_node *f = cr->kind == PNJ_OBJ ? pn_json_get(d, cr, "false") : NULL;
+        if (!a || !b) return refuse(x, 422, "this tokenizer has no single-token yes or no");
+        if (cr) {
             pn_str_puts(s, "\nYes: ");
-            if (y) pn_pystr(s, d, y); else pn_str_puts(s, "None");
+            put_text(s, d, pn_json_get(d, cr, "true"));
             pn_str_puts(s, "\nNo: ");
-            if (f) pn_pystr(s, d, f); else pn_str_puts(s, "None");
+            put_text(s, d, pn_json_get(d, cr, "false"));
         }
         pn_str_puts(s, "\n\nReply with yes or no only.");
     } else if (q->kind == DQ_SCORE) {
@@ -203,26 +331,22 @@ static int question(pn_model *m, pn_json_doc *d, dq *q, char *why, size_t why_n)
             char digit[16];
             snprintf(digit, sizeof digit, "%d", i);
             q->start[i] = have;
-            int32_t id = one_token(t, digit);
-            if (id < 0) {
-                snprintf(why, why_n, "score \"%s\" has %d levels; the digits are one token "
-                         "only for 2 to 10", q->name, q->n);
-                return -1;
-            }
+            int32_t id = o->one_token(o->ud, digit);
+            if (id < 0) return refuse(x, 422, "this tokenizer splits the digit %d", i);
             q->ids[have++] = id;
             if (i) pn_str_puts(s, "\n");
             pn_str_puts(s, digit);
             pn_str_puts(s, " ");
-            pn_pystr(s, d, &d->nodes[k]);
+            put_text(s, d, &d->nodes[k]);
         }
         q->start[q->n] = have;
         char tail[64];
         snprintf(tail, sizeof tail, "\n\nReply with a single digit 0-%d only.", q->n - 1);
         pn_str_puts(s, tail);
     } else {
-        char (*codes)[16] = pn_alloc((size_t)q->n * sizeof *codes);
-        int32_t *tid = pn_alloc((size_t)q->n * sizeof(int32_t));
-        if (choice_codes(t, d, cr, q->n, codes, tid, why, why_n)) { free(codes); free(tid); return -1; }
+        char (*codes)[16] = pn_alloc(pn_size_mul((size_t)q->n, sizeof *codes, "decide codes"));
+        int32_t *tid = pn_alloc(pn_size_mul((size_t)q->n, sizeof(int32_t), "decide codes"));
+        if (choice_codes(x, q, d, codes, tid)) { free(codes); free(tid); return -1; }
         pn_str_puts(s, "\n\nOptions:\n");
         int i = 0;
         for (int k = cr->first; k >= 0; k = d->nodes[k].next, i++) {
@@ -230,14 +354,18 @@ static int question(pn_model *m, pn_json_doc *d, dq *q, char *why, size_t why_n)
             q->ids[have++] = tid[i];
             char sp[20];
             snprintf(sp, sizeof sp, " %s", codes[i]);
-            int32_t id = one_token(t, sp);
+            int32_t id = o->one_token(o->ud, sp);
             if (id >= 0 && id != tid[i]) q->ids[have++] = id;
             if (i) pn_str_puts(s, "\n");
             pn_str_puts(s, codes[i]);
             pn_str_puts(s, " ");
-            pn_json_node *desc = &d->nodes[k];
-            if (truthy(desc)) pn_pystr(s, d, desc);
-            else for (const char *c = desc->key; *c; c++) pn_str_put(s, *c == '_' ? " " : c, 1);
+            /* `desc or label.replace("_", " ")`: an empty description, or
+             * null, gives the option's name */
+            pn_json_node *v = &d->nodes[k];
+            int blank = v->kind == PNJ_NULL || (v->kind == PNJ_STR && !*v->v.str)
+                     || ((v->kind == PNJ_OBJ || v->kind == PNJ_ARR) && v->first < 0);
+            if (!blank) put_text(s, d, v);
+            else for (const char *c = v->key; *c; c++) pn_str_put(s, *c == '_' ? " " : c, 1);
         }
         q->start[q->n] = have;
         pn_str_puts(s, "\n\nReply with the option code only.");
@@ -245,6 +373,262 @@ static int question(pn_model *m, pn_json_doc *d, dq *q, char *why, size_t why_n)
     }
     pn_str_puts(s, "<|im_end|>\n<|im_start|>assistant\n");
     return 0;
+}
+
+/* ------------------------------------------------------------- assets -- */
+
+typedef struct { const char *ref; size_t len; pn_json_node *asset; int used; } aref;
+
+/* Where a reference stands in a string: the whole value first, then left
+ * to right with no overlaps, the longest reference at the earliest place. */
+static int scan_refs(ctx *x, const char *s, aref *a, int na, int in_state, const char *where) {
+    pn_decide *r = x->r;
+    for (int k = 0; k < na; k++)
+        if (!strcmp(s, a[k].ref)) {
+            if (!in_state)
+                return refuse(x, 422, "%s holds the picture \"%.60s\": this model reads pictures "
+                              "in the state only", where, a[k].ref);
+            if (r->ni == DQ_MAX_IMAGES) return refuse(x, 413, "more than %d pictures", DQ_MAX_IMAGES);
+            r->img[r->ni++].asset = a[k].asset;
+            a[k].used = 1;
+            return 0;
+        }
+    for (const char *p = s; *p;) {
+        int best = -1;
+        for (int k = 0; k < na; k++)
+            if (!strncmp(p, a[k].ref, a[k].len) && (best < 0 || a[k].len > a[best].len)) best = k;
+        if (best < 0) { p++; continue; }
+        if (!in_state)
+            return refuse(x, 422, "%s holds the picture \"%.60s\": this model reads pictures "
+                          "in the state only", where, a[best].ref);
+        if (r->ni == DQ_MAX_IMAGES) return refuse(x, 413, "more than %d pictures", DQ_MAX_IMAGES);
+        r->img[r->ni++].asset = a[best].asset;
+        a[best].used = 1;
+        p += a[best].len;
+    }
+    return 0;
+}
+
+static int walk_refs(ctx *x, pn_json_doc *d, pn_json_node *v, aref *a, int na, int in_state,
+                     const char *where) {
+    if (v->kind == PNJ_STR) return scan_refs(x, v->v.str, a, na, in_state, where);
+    if (v->kind != PNJ_OBJ && v->kind != PNJ_ARR) return 0;
+    for (int i = v->first; i >= 0; i = d->nodes[i].next)
+        if (walk_refs(x, d, &d->nodes[i], a, na, in_state, where)) return -1;
+    return 0;
+}
+
+static int assets(ctx *x, pn_json_doc *d, pn_json_node *as, pn_json_node *qs) {
+    pn_decide *r = x->r;
+    if (as->kind != PNJ_OBJ) return refuse(x, 422, "assets must be an object of {reference: asset}");
+    if (!as->count) return 0;
+    aref *a = pn_alloc(pn_size_mul((size_t)as->count, sizeof *a, "decide assets"));
+    int na = 0, rc = -1;
+    size_t total = 0;
+    for (int i = as->first; i >= 0; i = d->nodes[i].next) {
+        pn_json_node *v = &d->nodes[i];
+        const char *ref = v->key;
+        size_t len = strlen(ref);
+        int blank = 1;
+        for (const char *c = ref; *c; c++) blank &= *c == ' ' || *c == '\t' || *c == '\n' || *c == '\r';
+        if (blank) { refuse(x, 400, "an asset's reference is empty or only whitespace"); goto out; }
+        if (len > DQ_MAX_REF) { refuse(x, 413, "an asset's reference is over %d bytes", DQ_MAX_REF); goto out; }
+        if (len > DQ_MAX_REFS - total) { refuse(x, 413, "the references are over %d bytes", DQ_MAX_REFS); goto out; }
+        total += len;
+        if (v->kind != PNJ_OBJ) { refuse(x, 422, "asset \"%.60s\" must be an object", ref); goto out; }
+        pn_json_node *t = pn_json_get(d, v, "type"), *part = pn_json_get(d, v, "part");
+        pn_json_node *b64 = pn_json_get(d, v, "data_base64"), *fmt = pn_json_get(d, v, "format");
+        pn_json_node *path = pn_json_get(d, v, "path");
+        if (t && (t->kind != PNJ_STR || strcmp(t->v.str, "image"))) {
+            refuse(x, 422, "asset \"%.60s\": type must be \"image\"", ref); goto out;
+        }
+        if (part) {
+            refuse(x, 422, "asset \"%.60s\": multipart parts are not read here; send the file as "
+                   "data_base64 with its format", ref);
+            goto out;
+        }
+        if (path && !x->o->allow_paths) {
+            refuse(x, 422, "asset \"%.60s\": a server reads no local files; send data_base64", ref);
+            goto out;
+        }
+        if (!path) {
+            if (!b64 || b64->kind != PNJ_STR || !*b64->v.str) {
+                refuse(x, 400, "asset \"%.60s\" needs data_base64", ref); goto out;
+            }
+            if (!fmt || fmt->kind != PNJ_STR
+                || (strcmp(fmt->v.str, "png") && strcmp(fmt->v.str, "jpg") && strcmp(fmt->v.str, "jpeg"))) {
+                refuse(x, 400, "asset \"%.60s\": format must be \"png\", \"jpg\" or \"jpeg\"", ref); goto out;
+            }
+            if (!strncmp(b64->v.str, "data:", 5)) {
+                refuse(x, 400, "asset \"%.60s\": data_base64 is the bare base64, with no data: prefix", ref);
+                goto out;
+            }
+        } else if (path->kind != PNJ_STR || !*path->v.str) {
+            refuse(x, 422, "asset \"%.60s\": path must be a file name", ref); goto out;
+        }
+        a[na].ref = ref; a[na].len = len; a[na].asset = v; a[na].used = 0;
+        na++;
+    }
+    if (r->state && walk_refs(x, d, r->state, a, na, 1, "the state")) goto out;
+    for (int i = qs->first; i >= 0; i = d->nodes[i].next) {
+        char where[128];
+        snprintf(where, sizeof where, "question \"%.60s\"", d->nodes[i].key);
+        pn_json_node *in = pn_json_get(d, &d->nodes[i], "instructions");
+        pn_json_node *cr = pn_json_get(d, &d->nodes[i], "criteria");
+        if ((in && walk_refs(x, d, in, a, na, 0, where)) || (cr && walk_refs(x, d, cr, a, na, 0, where)))
+            goto out;
+    }
+    for (int k = 0; k < na; k++)
+        if (!a[k].used) { refuse(x, 400, "asset \"%.60s\" is referenced nowhere", a[k].ref); goto out; }
+    /* a state that is one picture and nothing else is no state at all: the
+     * reference's state None with its images */
+    if (r->state && r->state->kind == PNJ_STR)
+        for (int k = 0; k < na; k++)
+            if (!strcmp(r->state->v.str, a[k].ref)) r->state = NULL;
+    rc = 0;
+out:
+    free(a);
+    return rc;
+}
+
+/* ------------------------------------------------------------- request -- */
+
+pn_decide *pn_decide_new(const char *body, size_t len, const pn_decide_opts *o,
+                         int *status, char *why, size_t why_n) {
+    pn_decide *r = calloc(1, sizeof *r);
+    if (!r) pn_die("out of memory");
+    ctx x = { o, r, status, why, why_n };
+    *status = 0;
+    /* the request rules: strict JSON, and room for TypeSafe's 64 levels
+     * inside the four the body itself takes (root, questions, a question,
+     * its criteria) */
+    if (pn_json_check(body, len, DQ_MAX_DEPTH + 4, why, why_n)) { *status = 400; goto bad; }
+    char *src = malloc(len + 1);
+    if (!src) pn_die("out of memory");
+    memcpy(src, body, len);
+    src[len] = 0;
+    pn_json_doc *d = &r->d;
+    if (pn_json_parse(d, src, 1) < 0 || !pn_json_root(d)) {
+        refuse(&x, 400, "invalid JSON: %s", d->err ? d->err : "empty");
+        goto bad;
+    }
+    pn_json_node *root = pn_json_root(d);
+    if (root->kind != PNJ_OBJ) { refuse(&x, 422, "the body must be an object"); goto bad; }
+    if (no_duplicates(&x, d, root)) goto bad;
+
+    pn_json_node *model = pn_json_get(d, root, "model");
+    if (model && model->kind != PNJ_STR) { refuse(&x, 422, "model must be a string"); goto bad; }
+    r->state = pn_json_get(d, root, "state");
+    if (!r->state && !o->n_images) { refuse(&x, 422, "state is required: a string, an object or an array"); goto bad; }
+    if (r->state && entry_ok(&x, d, r->state, NULL, "state")) goto bad;
+
+    pn_json_node *qs = pn_json_get(d, root, "questions");
+    if (!qs || qs->kind != PNJ_OBJ || !qs->count) {
+        refuse(&x, 422, "questions must be an object of named questions, at least one");
+        goto bad;
+    }
+    if (o->n_images > DQ_MAX_IMAGES) { refuse(&x, 413, "more than %d pictures", DQ_MAX_IMAGES); goto bad; }
+    for (int i = 0; i < o->n_images; i++) r->img[r->ni++].path = o->images[i];
+    pn_json_node *as = pn_json_get(d, root, "assets");
+    if (as && assets(&x, d, as, qs)) goto bad;
+    /* the command line's asset files */
+    for (int i = 0; i < r->ni; i++)
+        if (r->img[i].asset && pn_json_get(d, r->img[i].asset, "path"))
+            r->img[i].path = pn_json_get(d, r->img[i].asset, "path")->v.str;
+
+    r->q = calloc((size_t)qs->count, sizeof *r->q);
+    if (!r->q) pn_die("out of memory");
+    for (int k = qs->first; k >= 0; k = d->nodes[k].next) {
+        dq *q = &r->q[r->nq++];
+        q->name = d->nodes[k].key;
+        q->q = &d->nodes[k];
+        if (q->q->kind != PNJ_OBJ) { refuse(&x, 422, "question \"%s\" must be an object", q->name); goto bad; }
+        if (question(&x, d, q)) goto bad;
+    }
+    if (r->state) {
+        if (r->state->kind == PNJ_STR) pn_str_puts(&r->state_text, r->state->v.str);
+        else pn_dumps_indent(&r->state_text, d, r->state, 2, 0);
+    }
+    return r;
+bad:
+    pn_decide_free(r);
+    return NULL;
+}
+
+void pn_decide_free(pn_decide *r) {
+    if (!r) return;
+    for (int i = 0; i < r->nq; i++) {
+        free(r->q[i].ids); free(r->q[i].start); free(r->q[i].p); pn_str_free(&r->q[i].text);
+    }
+    free(r->q);
+    pn_str_free(&r->state_text);
+    pn_json_free(&r->d);
+    free(r);
+}
+
+int pn_decide_images(const pn_decide *r) { return r->ni; }
+int pn_decide_questions(const pn_decide *r) { return r->nq; }
+
+void pn_decide_image(const pn_decide *r, int i, const char **path, char **url) {
+    *path = r->img[i].path;
+    *url = NULL;
+    if (*path) return;
+    const pn_json_node *a = r->img[i].asset;
+    const char *fmt = pn_json_get((pn_json_doc *)&r->d, (pn_json_node *)a, "format")->v.str;
+    const char *b64 = pn_json_get((pn_json_doc *)&r->d, (pn_json_node *)a, "data_base64")->v.str;
+    const char *mime = !strcmp(fmt, "png") ? "image/png" : "image/jpeg";
+    size_t n = pn_size_add(strlen(b64), 32, "decide picture");
+    *url = pn_alloc(n);
+    snprintf(*url, n, "data:%s;base64,%s", mime, b64);
+}
+
+/* prefix_text: no system turn, the pictures at the head of the user turn,
+ * then the state and QUESTION:, or with no state the question at once */
+static void prefix(const pn_decide *r, const char *mark, pn_str *s) {
+    pn_str_puts(s, "<|im_start|>user\n");
+    for (int i = 0; i < r->ni; i++) pn_str_puts(s, mark);
+    if (r->state) {
+        pn_str_put(s, r->state_text.p ? r->state_text.p : "", r->state_text.n);
+        pn_str_puts(s, "\n\n\nQUESTION:\n");
+    }
+}
+
+void pn_decide_prompt(const pn_decide *r, int i, const char *mark, pn_str *out) {
+    prefix(r, mark, out);
+    if (i >= 0) pn_str_puts(out, r->q[i].text.p);
+}
+
+int pn_decide_trunk(pn_decide *r, pn_model *m, const pn_image_embeds *e, int32_t *toks,
+                    int cap, uint32_t *at, int *held, char *why, size_t why_n) {
+    /* the prompt above is recipe 1; a later checkpoint trained on another
+     * would read this one as noise */
+    uint32_t recipe = pn_param_u32_or(m, "decide.recipe", 0);
+    if (recipe != 1) {
+        snprintf(why, why_n, "%s asks for decision recipe %u, and this pinfer writes recipe 1 only",
+                 m->hdr.name, recipe);
+        return -1;
+    }
+    char *mark = r->ni ? pn_image_marker(m) : NULL;
+    if (r->ni && !mark) { snprintf(why, why_n, "%s takes text only", m->hdr.name); return -1; }
+    pn_str s = {0};
+    prefix(r, mark ? mark : "", &s);
+    free(mark);
+    if (r->nq == 1) pn_str_puts(&s, r->q[0].text.p);
+    /* pn_tok_encode counts past cap without writing there */
+    int n = pn_tok_encode(m->tok, s.p, m->bos_id, toks, cap);
+    pn_str_free(&s);
+    if (n >= cap) {
+        snprintf(why, why_n, "max_tokens_exceeded: the state is %d tokens, the context %d", n, cap - 1);
+        return -1;
+    }
+    if (r->ni) {
+        const char *bad = "";
+        n = pn_image_expand(m, toks, n, cap - 1, e, r->ni, at, &bad);
+        if (n < 0) { snprintf(why, why_n, "max_tokens_exceeded: %s", bad); return -1; }
+    }
+    *held = r->nq == 1 ? n - 1 : n;
+    r->tokens = n;
+    return n;
 }
 
 /* Each option's best form at the slot, then a softmax over the options, in
@@ -262,225 +646,147 @@ static void readout(dq *q, const float *lg) {
     for (int i = 0; i < q->n; i++) q->p[i] /= z;
 }
 
+int pn_decide_finish(pn_decide *r, pn_ctx *c, const int32_t *toks, int n, const pn_snap *snap,
+                     char *why, size_t why_n) {
+    pn_model *m = c->m;
+    int cap = (int)c->max_ctx + 1;
+    int32_t *tail = r->nq > 1 ? pn_alloc(pn_size_mul((size_t)cap, sizeof(int32_t), "decide")) : NULL;
+    float *lg = pn_alloc(pn_size_mul((size_t)2 * DQ_MAX_OPTIONS + 8, sizeof(float), "decide"));
+    int rc = 0;
+    for (int i = 0; i < r->nq; i++) {
+        dq *q = &r->q[i];
+        uint32_t rows = (uint32_t)q->start[q->n];
+        if (r->nq == 1) {
+            pn_forward_rows(c, toks + n - 1, 1, q->ids, rows, lg);
+        } else {
+            int nt = pn_tok_encode(m->tok, q->text.p, -1, tail, cap);
+            if (nt < 1 || nt > (int)c->max_ctx - n) {
+                snprintf(why, why_n, "max_tokens_exceeded: question \"%.60s\" is %d tokens past a "
+                         "%d-token state, the context is %u", q->name, nt, n, c->max_ctx);
+                rc = -1;
+                break;
+            }
+            if ((int)c->pos != n) pn_snap_restore(c, snap);
+            pn_forward_rows(c, tail, (uint32_t)nt, q->ids, rows, lg);
+            r->tokens += nt;
+        }
+        readout(q, lg);
+    }
+    free(tail); free(lg);
+    return rc;
+}
+
 /* ------------------------------------------------------------ answers -- */
 
 static void put_num(pn_str *s, double v) {
-    char b[32];
-    snprintf(b, sizeof b, "%.17g", v);
-    pn_str_puts(s, b);
+    pn_str t = {0};
+    pn_dumps_num(&t, v);
+    pn_str_puts(s, t.p);
+    pn_str_free(&t);
 }
 
-/* api.answer: a noul's P(yes); a choice's pick, its probability and all of
- * them by name; a score's expected level, the likeliest level's probability,
- * each level's, and the legend. */
+static int best_of(const dq *q) {
+    int b = 0;
+    for (int i = 1; i < q->n; i++) if (q->p[i] > q->p[b]) b = i;
+    return b;
+}
+
+/* TypeSafe's confidence (docs.typesafe.ai/confidence): a choice's top
+ * probability above an even split, on a scale where the split is 0 and
+ * certainty 1; a score's probability-weighted distance from its peak level
+ * against an even spread's, floored at 0. Liquid's api.py reports the top
+ * probability itself; the probabilities are the same either way. */
+static double confidence(const dq *q) {
+    int m = best_of(q), n = q->n;
+    if (q->kind == DQ_CHOICE) return (q->p[m] - 1.0 / n) / (1.0 - 1.0 / n);
+    double spread = 0, even = 0;
+    for (int i = 0; i < n; i++) {
+        spread += q->p[i] * fabs((double)(i - m));
+        even += fabs(i - (n - 1) / 2.0);
+    }
+    even /= n;
+    double c = 1.0 - spread / even;
+    return c > 0 ? c : 0;
+}
+
 static void answer(pn_str *s, pn_json_doc *d, const dq *q) {
-    int best = 0;
-    for (int i = 1; i < q->n; i++) if (q->p[i] > q->p[best]) best = i;
-    pn_json_node *cr = pn_json_get(d, q->q, "criteria");
+    pn_json_node *cr = q->crit;
     if (q->kind == DQ_NOUL) {
-        pn_str_puts(s, "{\"type\": \"noul\", \"noul\": ");
+        pn_str_puts(s, "{\"type\":\"noul\",\"noul\":");
         put_num(s, q->p[0]);
         pn_str_puts(s, "}");
         return;
     }
+    int b = best_of(q), i = 0;
     if (q->kind == DQ_CHOICE) {
-        pn_str_puts(s, "{\"type\": \"choice\", \"choice\": ");
-        int i = 0;
+        pn_str_puts(s, "{\"type\":\"choice\",\"choice\":");
         for (int k = cr->first; k >= 0; k = d->nodes[k].next, i++)
-            if (i == best) pn_dumps_str(s, d->nodes[k].key);
-        pn_str_puts(s, ", \"confidence\": ");
-        put_num(s, q->p[best]);
-        pn_str_puts(s, ", \"probabilities\": {");
+            if (i == b) pn_dumps_str(s, d->nodes[k].key);
+        pn_str_puts(s, ",\"probabilities\":{");
         i = 0;
         for (int k = cr->first; k >= 0; k = d->nodes[k].next, i++) {
-            if (i) pn_str_puts(s, ", ");
+            if (i) pn_str_puts(s, ",");
             pn_dumps_str(s, d->nodes[k].key);
-            pn_str_puts(s, ": ");
+            pn_str_puts(s, ":");
             put_num(s, q->p[i]);
         }
-        pn_str_puts(s, "}}");
-        return;
-    }
-    double e = 0;
-    for (int i = 0; i < q->n; i++) e += i * q->p[i];
-    pn_str_puts(s, "{\"type\": \"score\", \"score\": ");
-    put_num(s, e);
-    pn_str_puts(s, ", \"confidence\": ");
-    put_num(s, q->p[best]);
-    pn_str_puts(s, ", \"probabilities\": {");
-    for (int i = 0; i < q->n; i++) {
-        char k[16];
-        snprintf(k, sizeof k, "%s\"%d\": ", i ? ", " : "", i);
-        pn_str_puts(s, k);
-        put_num(s, q->p[i]);
-    }
-    pn_str_puts(s, "}, \"legend\": {");
-    int i = 0;
-    for (int k = cr->first; k >= 0; k = d->nodes[k].next, i++) {
-        char key[16];
-        snprintf(key, sizeof key, "%s\"%d\": ", i ? ", " : "", i);
-        pn_str_puts(s, key);
-        pn_str t = {0};
-        pn_pystr(&t, d, &d->nodes[k]);
-        pn_dumps_str(s, t.p ? t.p : "");
-        pn_str_free(&t);
-    }
-    pn_str_puts(s, "}}");
-}
-
-/* ------------------------------------------------------------ request -- */
-
-#define DQ_MAX_IMAGES 16
-
-static void put_ids(pn_str *s, const int32_t *a, int n, const int32_t *b, int nb) {
-    char x[16];
-    pn_str_puts(s, "[");
-    for (int i = 0; i < n + nb; i++) {
-        snprintf(x, sizeof x, "%s%d", i ? ", " : "", i < n ? a[i] : b[i - n]);
-        pn_str_puts(s, x);
-    }
-    pn_str_puts(s, "]");
-}
-
-int pn_decide(pn_model *m, pn_ctx *c, pn_json_doc *d, pn_json_node *req, int want_ids,
-              pn_str *out, char *why, size_t why_n) {
-    pn_json_node *state = pn_json_get(d, req, "state");
-    pn_json_node *qs = pn_json_get(d, req, "questions");
-    pn_json_node *im = pn_json_get(d, req, "images");
-    if (!qs || qs->kind != PNJ_OBJ || qs->first < 0) {
-        snprintf(why, why_n, "questions: expected an object of named questions");
-        return -1;
-    }
-    int nq = qs->count, ni = im && im->kind == PNJ_ARR ? im->count : 0, rc = -1;
-    if (ni > DQ_MAX_IMAGES) { snprintf(why, why_n, "more than %d images", DQ_MAX_IMAGES); return -1; }
-    if (ni && !pn_model_has_vision(m)) { snprintf(why, why_n, "%s takes text only", m->hdr.name); return -1; }
-    dq *q = calloc((size_t)nq, sizeof *q);
-    pn_image_embeds e[DQ_MAX_IMAGES];
-    uint32_t at[DQ_MAX_IMAGES];
-    int embedded = 0;
-    pn_str prefix = {0};
-    int cap = (int)c->max_ctx + 1;
-    int32_t *pre = pn_alloc((size_t)cap * sizeof(int32_t));
-    int32_t *tail = pn_alloc((size_t)cap * sizeof(int32_t));
-    pn_snap *snap = NULL;
-    int i = 0;
-    for (int k = qs->first; k >= 0; k = d->nodes[k].next, i++) {
-        q[i].name = d->nodes[k].key;
-        q[i].q = &d->nodes[k];
-        if (q[i].q->kind != PNJ_OBJ) { snprintf(why, why_n, "question \"%s\": expected an object", q[i].name); goto done; }
-        if (question(m, d, &q[i], why, why_n)) goto done;
-    }
-
-    /* prefix_text: no system turn, the pictures at the head of the user turn,
-     * then the state and QUESTION:, or with no state the question at once */
-    pn_str_puts(&prefix, "<|im_start|>user\n");
-    if (ni) {
-        char *mark = pn_image_marker(m);
-        for (int k = 0; k < ni; k++) pn_str_puts(&prefix, mark);
-        free(mark);
-    }
-    if (state && state->kind != PNJ_NULL) {
-        if (state->kind == PNJ_STR) pn_str_puts(&prefix, state->v.str);
-        else pn_dumps_indent(&prefix, d, state, 2, 0);
-        pn_str_puts(&prefix, "\n\n\nQUESTION:\n");
-    }
-    for (int k = 0; k < ni; k++, embedded++) {
-        pn_json_node *src = pn_json_at(d, im, k);
-        uint8_t *rgb; uint32_t w, h;
-        if (!src || src->kind != PNJ_STR) { snprintf(why, why_n, "images[%d]: expected a path", k); goto done; }
-        int bad = !strncmp(src->v.str, "data:", 5)
-            ? pn_image_from_url(src->v.str, pn_image_max_pixels(m), &rgb, &w, &h, why, why_n)
-            : pn_image_read(src->v.str, pn_image_max_pixels(m), &rgb, &w, &h, why, why_n);
-        if (bad) goto done;
-        pn_image img = { w, h, rgb };
-        bad = pn_image_embed(m, &img, &e[k], why, why_n);
-        free(rgb);
-        if (bad) goto done;
-    }
-
-    /* One question: the whole prompt, encoded at once. Several: the prefix
-     * once, then each question from its snapshot, encoded apart. */
-    pn_str whole = {0};
-    pn_str_puts(&whole, prefix.p);
-    if (nq == 1) pn_str_puts(&whole, q[0].suffix.p);
-    int n = pn_tok_encode(m->tok, whole.p, m->bos_id, pre, cap);
-    pn_str_free(&whole);
-    if (n > cap) { snprintf(why, why_n, "the prompt is %d tokens, the context is %u", n, c->max_ctx); goto done; }
-    if (ni) {
-        const char *bad = "";
-        n = pn_image_expand(m, pre, n, cap, e, ni, at, &bad);
-        if (n < 0) { snprintf(why, why_n, "%s", bad); goto done; }
-    }
-    pn_ctx_reset(c);
-    for (int k = 0; k < ni; k++) pn_ctx_add_image(c, at[k], &e[k]);
-    int total = n;
-    if (nq > 1) {
-        pn_prefill(c, pre, (uint32_t)n);
-        snap = pn_snap_new(c, 1);
-        pn_snap_take(snap, c);
-    }
-    pn_str_puts(out, "{\"answers\": {");
-    pn_str ids = {0};
-    for (i = 0; i < nq; i++) {
-        float lg[64];
-        float *l = q[i].start[q[i].n] <= 64 ? lg : pn_alloc((size_t)q[i].start[q[i].n] * sizeof(float));
-        if (nq == 1) {
-            pn_forward_rows(c, pre, (uint32_t)n, q[i].ids, (uint32_t)q[i].start[q[i].n], l);
-            if (want_ids) put_ids(&ids, pre, n, NULL, 0);
-        } else {
-            int nt = pn_tok_encode(m->tok, q[i].suffix.p, -1, tail, cap);
-            if (nt < 1 || n + nt > (int)c->max_ctx) {
-                snprintf(why, why_n, "question \"%s\" is %d tokens past a %d-token state, the context is %u",
-                         q[i].name, nt, n, c->max_ctx);
-                if (l != lg) free(l);
-                pn_str_free(&ids);
-                goto done;
-            }
-            if (i) pn_snap_restore(c, snap);
-            pn_forward_rows(c, tail, (uint32_t)nt, q[i].ids, (uint32_t)q[i].start[q[i].n], l);
-            total += nt;
-            if (want_ids) { if (i) pn_str_puts(&ids, ", "); put_ids(&ids, pre, n, tail, nt); }
+    } else {
+        double e = 0;
+        for (int k = 0; k < q->n; k++) e += k * q->p[k];
+        pn_str_puts(s, "{\"type\":\"score\",\"score\":");
+        put_num(s, e);
+        /* the legend gives each level back as it was sent */
+        pn_str_puts(s, ",\"legend\":{");
+        for (int k = cr->first; k >= 0; k = d->nodes[k].next, i++) {
+            char key[16];
+            snprintf(key, sizeof key, "%s\"%d\":", i ? "," : "", i);
+            pn_str_puts(s, key);
+            pn_dumps(s, d, &d->nodes[k]);
         }
-        readout(&q[i], l);
-        if (l != lg) free(l);
-        if (i) pn_str_puts(out, ", ");
-        pn_dumps_str(out, q[i].name);
-        pn_str_puts(out, ": ");
-        answer(out, d, &q[i]);
+        pn_str_puts(s, "},\"probabilities\":{");
+        for (int k = 0; k < q->n; k++) {
+            char key[16];
+            snprintf(key, sizeof key, "%s\"%d\":", k ? "," : "", k);
+            pn_str_puts(s, key);
+            put_num(s, q->p[k]);
+        }
+    }
+    pn_str_puts(s, "},\"confidence\":");
+    put_num(s, confidence(q));
+    pn_str_puts(s, "}");
+}
+
+void pn_decide_answer(const pn_decide *r, const char *model, pn_str *out) {
+    pn_json_doc *d = (pn_json_doc *)&r->d;
+    pn_str_puts(out, "{\"model\":");
+    pn_dumps_str(out, model);
+    pn_str_puts(out, ",\"answers\":{");
+    for (int i = 0; i < r->nq; i++) {
+        if (i) pn_str_puts(out, ",");
+        pn_dumps_str(out, r->q[i].name);
+        pn_str_puts(out, ":");
+        answer(out, d, &r->q[i]);
     }
     char u[96];
-    snprintf(u, sizeof u, "}, \"usage\": {\"input_tokens\": %d, \"output_tokens\": 0}", total);
+    snprintf(u, sizeof u, "},\"usage\":{\"input_tokens\":%d,\"output_tokens\":0}}", r->tokens);
     pn_str_puts(out, u);
-    if (want_ids) {
-        pn_str_puts(out, ", \"ids\": [");
-        pn_str_puts(out, ids.p ? ids.p : "");
-        pn_str_puts(out, "], \"probs\": [");
-        for (i = 0; i < nq; i++) {
-            pn_str_puts(out, i ? ", [" : "[");
-            for (int k = 0; k < q[i].n; k++) { if (k) pn_str_puts(out, ", "); put_num(out, q[i].p[k]); }
-            pn_str_puts(out, "]");
+}
+
+int pn_decide_get(const pn_decide *r, const char *name, pn_str *out) {
+    for (int i = 0; i < r->nq; i++) {
+        const dq *q = &r->q[i];
+        if (strcmp(q->name, name)) continue;
+        if (q->kind == DQ_NOUL) { put_num(out, q->p[0]); return 0; }
+        if (q->kind == DQ_SCORE) {
+            double e = 0;
+            for (int k = 0; k < q->n; k++) e += k * q->p[k];
+            put_num(out, e);
+            return 0;
         }
-        pn_str_puts(out, "], \"prefix\": ");
-        pn_str bp = {0};
-        pn_str_puts(&bp, m->bos_id >= 0 ? pn_tok_piece(m->tok, m->bos_id) : "");
-        pn_str_puts(&bp, prefix.p);
-        pn_dumps_str(out, bp.p);
-        pn_str_free(&bp);
-        pn_str_puts(out, ", \"suffixes\": [");
-        for (i = 0; i < nq; i++) { if (i) pn_str_puts(out, ", "); pn_dumps_str(out, q[i].suffix.p); }
-        pn_str_puts(out, "]");
+        int b = best_of(q), j = 0;
+        for (int k = q->crit->first; k >= 0; k = r->d.nodes[k].next, j++)
+            if (j == b) pn_str_puts(out, r->d.nodes[k].key);
+        return 0;
     }
-    pn_str_puts(out, "}");
-    pn_str_free(&ids);
-    rc = 0;
-done:
-    for (int k = 0; k < embedded; k++) pn_image_embeds_free(&e[k]);
-    for (i = 0; i < nq; i++) {
-        free(q[i].ids); free(q[i].start); free(q[i].p); pn_str_free(&q[i].suffix);
-    }
-    free(q);
-    if (snap) pn_snap_free(snap);
-    pn_str_free(&prefix);
-    free(pre); free(tail);
-    return rc;
+    return -1;
 }

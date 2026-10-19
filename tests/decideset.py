@@ -404,16 +404,129 @@ def timing_requests(d, reps=4):
             for g, s, q, im in groups for r in range(reps)]
 
 
+def scene_requests(d):
+    """Every picture of the set that LFM2-VL's processor tiles (more than
+    twice a 512 x 512 crop's area): its own VQA questions and five general
+    ones, for the image-budget measurement."""
+    rows = list(csv.DictReader(open(os.path.join(d, "MANIFEST.tsv"), encoding="utf-8"), delimiter="\t"))
+    general = {
+        "kind": q_choice("What kind of picture is this?", {
+            "photo": "A photograph", "chart": "A chart or plot", "document": "A document or page of text",
+            "screenshot": "A screenshot of software", "drawing": "A drawing, diagram or illustration"}),
+        "people": q_noul("Are there people in the picture?"),
+        "outdoors": q_noul("Was this picture taken outdoors?"),
+        "text": q_noul("Is there readable text anywhere in the picture?"),
+        "clutter": q_score("How cluttered is the scene?", ["Sparse", "Some objects", "Very busy"]),
+    }
+    counts = {"0": "None", "1": "One", "2": "Two", "3": "Three", "4": "Four or more"}
+    out = []
+    for r in rows:
+        if int(r["width"]) * int(r["height"]) <= 2 * 512 * 512:
+            continue
+        named = {}
+        for i, (q, a) in enumerate(zip(r["questions"].split(" || "), r["answers"].split(" || "))):
+            a0 = a.split(" | ")[0]
+            if a0 in ("yes", "no"):
+                named["q%d" % i] = q_noul(q)
+            elif q.lower().startswith("how many") and a0.isdigit():
+                named["q%d" % i] = q_choice(q, counts)
+        named.update(general)
+        out.append({"id": "sc%03d" % len(out), "state": None, "questions": named,
+                    "images": [os.path.join(d, "img", r["file"])]})
+    return out
+
+
+# Extra requests for the template check (tests/decideprompt.py): structure
+# where TypeSafe allows it (instructions and descriptions as objects and
+# arrays, which the reference writes as Python's repr), a picture in a
+# structured state, and text the tokenizer splits oddly.
+TEMPLATE_EXTRA = [
+    {"id": "tx000", "state": {"resume": {"name": "Jon Smith", "location": "Oakland, CA"}},
+     "questions": {"dup": {"type": "noul", "instructions": {
+         "potential_duplicate": {"name": "John Smith", "location": "Oakland, California", "years": 3.5},
+         "question": "Is the resume for the same person as `potential_duplicate`?"}}}},
+    {"id": "tx001", "state": "Fixed the null check in the payment handler.",
+     "questions": {"kind": {"type": "choice", "instructions": ["Classify the commit.", "One label only."],
+                            "criteria": {"bugfix": {"description": "Repairs broken behaviour", "examples": ["fix NPE"]},
+                                         "feature": ["New capability", "or an option"],
+                                         "chore": None}}}},
+    {"id": "tx002", "state": "\n\n  leading blank lines and a tab\there",
+     "questions": {"q": {"type": "noul", "instructions": "\nStarts with a newline?"}}},
+    {"id": "tx003", "state": ["Hi", "My customer number is TS1337.", "My card was charged twice."],
+     "questions": {"sev": {"type": "score", "instructions": "How severe?",
+                           "criteria": [{"label": "low"}, "medium", ["high", "!"]]},
+                   "yn": {"type": "noul", "instructions": "Is money involved?",
+                          "criteria": {"true": {"why": "a charge"}, "false": ["no", "money"]}}}},
+    {"id": "tx004", "state": "Ünïcödé — “quotes” and emoji 🌍 and CJK 漢字 and RTL שלום",
+     "questions": {"lang": {"type": "choice", "instructions": "Which script dominates?",
+                            "criteria": {"Ж": "Cyrillic", "λ": "Greek", "x": "Latin"}}}},
+    # pictures as TypeSafe carries them: a state that is only a reference, and
+    # references inside a structured state (the text stays, the pictures go
+    # to the head). The bytes are never decoded by the prompt check.
+    {"id": "tx005", "state": "photo-1",
+     "questions": {"cat": {"type": "noul", "instructions": "Is there a cat?"}},
+     "assets": {"photo-1": {"type": "image", "format": "png", "data_base64": "iVBORw0KGgo="}}},
+    {"id": "tx006", "state": {"listing": "Two-bedroom flat", "front": "img_a", "kitchen": "see img_b and img_a"},
+     "questions": {"match": {"type": "noul", "instructions": "Do the pictures match the listing?"},
+                   "room": {"type": "choice", "instructions": "Which room is shown first?",
+                            "criteria": {"kitchen": None, "living_room": None, "bedroom": None}}},
+     "assets": {"img_a": {"type": "image", "format": "jpg", "data_base64": "/9j/4AAQ"},
+                "img_b": {"type": "image", "format": "jpeg", "data_base64": "/9j/4AAQ"}}},
+]
+
+
+def to_typesafe(r):
+    """A request of this file's own shape as TypeSafe's body: each picture an
+    asset the state refers to (the command line reads an asset's "path"), a
+    picture with no other state the state itself, and the id kept, which the
+    API ignores. TypeSafe's state is a string, an object or an array, so a
+    bare number or boolean state is dropped."""
+    st, im = r["state"], r.get("images") or []
+    if st is not None and not isinstance(st, (str, dict, list)):
+        return None
+    refs = ["img-%s-%d" % (r["id"], i) for i in range(len(im))]
+    out = {"id": r["id"]}
+    if not im:
+        out["state"] = st
+    elif st is None and len(im) == 1:
+        out["state"] = refs[0]
+    elif isinstance(st, dict):
+        out["state"] = dict(st, **{"picture" if len(im) == 1 else "pictures": refs[0] if len(im) == 1 else refs})
+    else:
+        out["state"] = {"pictures": refs, "text": st}
+    out["questions"] = r["questions"]
+    if im:
+        out["assets"] = {ref: {"type": "image", "path": p} for ref, p in zip(refs, im)}
+    if "answers" in r:
+        out["answers"] = r["answers"]
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--typesafe", action="store_true",
+                    help="write TypeSafe request bodies (assets for the pictures)")
+    ap.add_argument("--template", action="store_true",
+                    help="the template check's requests: the text set and the extra cases, as TypeSafe bodies")
+    ap.add_argument("--scenes", action="store_true", help="the image-budget set instead")
     ap.add_argument("out")
     ap.add_argument("--timing", action="store_true", help="the Pi timing set instead")
     ap.add_argument("--images", help="tests/visionset.py's output directory")
     ap.add_argument("--n-images", type=int, default=30)
     a = ap.parse_args()
     rng = random.Random(20261019)
-    if a.timing:
-        reqs = timing_requests(a.images)
+    if a.template:
+        reqs = [to_typesafe(r) for r in text_requests(rng)] + TEMPLATE_EXTRA
+        reqs = [r for r in reqs if r]
+        with open(a.out, "w", encoding="utf-8") as f:
+            for r in reqs:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        print("%d requests" % len(reqs))
+        return
+    if a.timing or a.scenes:
+        reqs = timing_requests(a.images) if a.timing else scene_requests(a.images)
+        if a.typesafe:
+            reqs = [r for r in map(to_typesafe, reqs) if r]
         with open(a.out, "w", encoding="utf-8") as f:
             for r in reqs:
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
@@ -421,11 +534,15 @@ def main():
     reqs = text_requests(rng)
     if a.images:
         reqs += image_requests(rng, a.images, a.n_images)
+    if a.typesafe:
+        reqs = [r for r in map(to_typesafe, reqs) if r]
+        for r in reqs:
+            r.setdefault("images", [])
     with open(a.out, "w", encoding="utf-8") as f:
         for r in reqs:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
     nq = sum(len(r["questions"]) for r in reqs)
-    print("%d requests, %d decisions, %d with pictures" % (len(reqs), nq, sum(1 for r in reqs if r["images"])))
+    print("%d requests, %d decisions, %d with pictures" % (len(reqs), nq, sum(1 for r in reqs if r.get("images") or r.get("assets"))))
 
 
 if __name__ == "__main__":

@@ -9,6 +9,8 @@
  *   pinfer tokenize model.pnf "x"   ids and pieces
  *   pinfer embed  model.pnf "x"     one embedding vector per input, as JSON
  *   pinfer rerank model.pnf "doc"   documents scored against --query
+ *   pinfer decide model.pnf -q q.json "state"   typed questions answered in
+ *                                   one forward pass (core/decide.c)
  *   pinfer info   model.pnf         what is actually in the file
  *
  * Everything that prints numbers exists because a number was once wrong and
@@ -219,6 +221,7 @@ typedef struct {
                                        * against, and what relevance means */
     const char *effort;               /* reasoning_effort, for the one template
                                        * that reads it */
+    const char *questions, *get;      /* decide: -q's file, and --get's name */
     int   ctx, n_predict, stats, raw, thinking, warm, dump_prompt, show_top;
     int   top, all, json, verbose, think_budget, draft;
     int   dims;                       /* embed: keep the first D components */
@@ -256,10 +259,12 @@ static void usage(void) {
 "  pinfer tokenize <model.pnf> \"x\"   token ids and their pieces\n"
 "  pinfer embed    <model.pnf> \"x\"   an embedding vector per input, as JSON\n"
 "  pinfer rerank   <model.pnf> \"doc\" documents scored against --query\n"
+"  pinfer decide   <model.pnf> -q q.json \"state\"  a decision model's answers\n"
 "  pinfer info     <model.pnf>       header, params, tensors, tokenizer\n"
 "\n"
-"An embedding model or a reranker answers only `embed` or `rerank` (and its\n"
-"endpoint on `serve`); asked to chat, it says which command it is for.\n"
+"An embedding model, a reranker or a decision model answers only `embed`,\n"
+"`rerank` or `decide` (and its endpoint on `serve`); asked to chat, it says\n"
+"which command it is for.\n"
 "\n"
 "The model may be left out if there is exactly one .pnf in ./models or ./\n"
 "\n"
@@ -446,6 +451,8 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "--dims")) o->dims = (int)pn_arg_int(a, NEXT(), 0, INT_MAX);
         else if (!strcmp(a, "--query")) o->query = NEXT();
         else if (!strcmp(a, "--instruction")) o->instruction = NEXT();
+        else if (!strcmp(a, "-q") || !strcmp(a, "--questions")) o->questions = NEXT();
+        else if (!strcmp(a, "--get")) o->get = NEXT();
         else if (!strcmp(a, "--all")) o->all = 1;
         else if (!strcmp(a, "--json")) o->json = 1;
         else if (!strcmp(a, "--file")) o->file = NEXT();
@@ -458,7 +465,8 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "--no-warm")) o->warm = 0;
         else if (!strcmp(a, "-v") || !strcmp(a, "--verbose")) o->verbose = 1;
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) usage();
-        else if (a[0] == '-') { fprintf(stderr, "pinfer: unknown option %s\n", a); usage(); }
+        /* a lone "-" is a word: `pinfer decide -q f -` reads stdin */
+        else if (a[0] == '-' && a[1]) { fprintf(stderr, "pinfer: unknown option %s\n", a); usage(); }
         /* the first bare word is the model if it names a file, otherwise it is
          * the prompt - so both `pinfer m.pnf "hi"` and `pinfer "hi"` work.
          * A word ending in .pnf was meant as a file whether or not it opens,
@@ -552,7 +560,7 @@ static const char *src_name(uint32_t s) {
  * turned embedder or reranker still has (the reranker's score is two of its
  * logits) and an encoder does not. embed and rerank need a file converted
  * for them, and bench takes any file. */
-enum { NEED_ANY, NEED_LM, NEED_HEAD, NEED_EMBED, NEED_RERANK };
+enum { NEED_ANY, NEED_LM, NEED_HEAD, NEED_EMBED, NEED_RERANK, NEED_DECIDE };
 
 /* The one line a file gets when it was converted for something else, naming
  * the command it is for. Before the weights are warmed, because on a card
@@ -562,7 +570,8 @@ static void refuse_kind(const pn_model *m, const char *path, int need) {
     if (need == NEED_ANY || (need == NEED_HEAD && !m->bidir)
         || (need == NEED_LM && kind == PN_KIND_LM)
         || (need == NEED_EMBED && kind == PN_KIND_EMBED)
-        || (need == NEED_RERANK && kind == PN_KIND_RERANK))
+        || (need == NEED_RERANK && kind == PN_KIND_RERANK)
+        || (need == NEED_DECIDE && kind == PN_KIND_DECIDE))
         return;
     if (kind == PN_KIND_EMBED)
         pn_die("%s is an embedding model: `pinfer embed %s \"text\"` gives its vectors, "
@@ -570,10 +579,16 @@ static void refuse_kind(const pn_model *m, const char *path, int need) {
     if (kind == PN_KIND_RERANK)
         pn_die("%s is a reranker: `pinfer rerank %s --query Q \"doc\"` scores documents, "
                "and `pinfer serve` answers /v1/rerank", m->hdr.name, path);
+    if (kind == PN_KIND_DECIDE)
+        pn_die("%s is a decision model, and it writes no text: `pinfer decide %s -q "
+               "questions.json \"state\"` asks it, and `pinfer serve` answers /v1/systemone",
+               m->hdr.name, path);
     pn_die("%s is a language model, not %s: it carries no %s param. "
            "`pinfer %s \"a question\"` asks it", m->hdr.name,
-           need == NEED_EMBED ? "an embedding model" : "a reranker",
-           need == NEED_EMBED ? "embed.pool" : "rerank.yes", path);
+           need == NEED_EMBED ? "an embedding model" : need == NEED_RERANK ? "a reranker"
+                              : "a decision model",
+           need == NEED_EMBED ? "embed.pool" : need == NEED_RERANK ? "rerank.yes" : "decide.recipe",
+           path);
 }
 
 /* The same, for an image given to a file that cannot see one. */
@@ -2214,52 +2229,203 @@ static int cmd_info(int argc, char **argv) {
 
 /* -------------------------------------------------------------- decide -- */
 
-/* The d1 spike's front end: one request per line of a JSONL file, each
- * {"id", "state", "questions", "images"}, answered one line each with the
- * request's id spliced in (core/decide.c does the work). PN_DECIDE_IDS=1
- * adds each prompt's ids, the probabilities and the rendered text, which
- * tests/decidecmp.py diffs against Liquid's code. */
+/* A state as the command line gives it: JSON when it is an object, an array
+ * or a JSON string, and otherwise the text itself, so `pinfer decide m -q
+ * q.json "I was charged twice"` needs no quoting. Text that only starts like
+ * JSON ("[urgent] card declined") is text, not an error. */
+static void state_json(pn_str *s, const char *text) {
+    char why[160];
+    const char *p = text;
+    while (*p == ' ' || *p == '\t') p++;
+    if ((*p == '{' || *p == '[' || *p == '"') && !pn_json_check(text, strlen(text), 1 << 30, why, sizeof why))
+        pn_str_puts(s, text);
+    else
+        pn_dumps_str(s, text);
+}
+
+/* --dump-prompt: the template check's view (tests/decideprompt.py). Each
+ * question's text as Liquid's prompt.py writes it, a picture as <image>,
+ * and for a text-only request its ids as the reference encodes them: the
+ * whole prompt for one question, the state and each question apart for
+ * several. No forward runs. */
+static void decide_dump(pn_model *m, pn_ctx *c, const pn_decide *r, int line) {
+    pn_str out = {0}, pre = {0};
+    const char *bos = m->bos_id >= 0 ? pn_tok_piece(m->tok, m->bos_id) : "";
+    pn_decide_prompt(r, -1, "<image>", &pre);
+    int nq = pn_decide_questions(r), cap = (int)c->max_ctx + 1;
+    int32_t *t = pn_alloc((size_t)cap * sizeof(int32_t));
+    pn_str_puts(&out, "{\"prompts\":[");
+    for (int i = 0; i < nq; i++) {
+        pn_str w = {0};
+        pn_str_puts(&w, bos);
+        pn_decide_prompt(r, i, "<image>", &w);
+        if (i) pn_str_puts(&out, ",");
+        pn_dumps_str(&out, w.p);
+        pn_str_free(&w);
+    }
+    pn_str_puts(&out, "],\"ids\":");
+    if (pn_decide_images(r)) pn_str_puts(&out, "null");
+    for (int i = 0; !pn_decide_images(r) && i < nq; i++) {
+        pn_str w = {0};
+        pn_decide_prompt(r, i, "", &w);
+        int n = pn_tok_encode(m->tok, nq == 1 ? w.p : pre.p, m->bos_id, t, cap);
+        if (n < cap && nq > 1) n += pn_tok_encode(m->tok, w.p + pre.n, -1, t + n, cap - n);
+        if (n >= cap) pn_die("line %d: the prompt does not fit the context", line);
+        pn_str_puts(&out, i ? ",[" : "[[");
+        for (int j = 0; j < n; j++) {
+            char x[16];
+            snprintf(x, sizeof x, "%s%d", j ? "," : "", t[j]);
+            pn_str_puts(&out, x);
+        }
+        pn_str_puts(&out, i == nq - 1 ? "]]" : "]");
+        pn_str_free(&w);
+    }
+    printf("%s}\n", out.p);
+    pn_str_free(&out);
+    pn_str_free(&pre);
+    free(t);
+}
+
+/* One request through core/decide.c: the pictures through the encoder, the
+ * state prefilled once, each question from the snapshot. */
+static void decide_one(pn_model *m, pn_ctx *c, pn_snap **snap, const char *body,
+                       const opts *o, int line) {
+    char why[512];
+    int status;
+    pn_decide_opts dopt = { pn_decide_one_token, m->tok, (const char *const *)o->images.src,
+                            o->images.n, 1 };
+    pn_decide *r = pn_decide_new(body, strlen(body), &dopt, &status, why, sizeof why);
+    if (!r) pn_die("%s%d: %s", line ? "line " : "request ", line ? line : 1, why);
+    if (o->dump_prompt) { decide_dump(m, c, r, line); pn_decide_free(r); return; }
+
+    int ni = pn_decide_images(r);
+    pn_image_embeds e[MAX_IMAGES];
+    for (int i = 0; i < ni; i++) {
+        const char *path;
+        char *url;
+        uint8_t *rgb;
+        uint32_t w, h;
+        pn_decide_image(r, i, &path, &url);
+        int bad = path ? pn_image_read(path, pn_image_max_pixels(m), &rgb, &w, &h, why, sizeof why)
+                       : pn_image_from_url(url, pn_image_max_pixels(m), &rgb, &w, &h, why, sizeof why);
+        free(url);
+        if (bad) pn_die("picture %d: %s", i + 1, why);
+        pn_image img = { w, h, rgb };
+        bad = pn_image_embed(m, &img, &e[i], why, sizeof why);
+        free(rgb);
+        if (bad) pn_die("picture %d: %s", i + 1, why);
+    }
+    int cap = (int)c->max_ctx + 1, held;
+    int32_t *toks = pn_alloc((size_t)cap * sizeof(int32_t));
+    uint32_t at[MAX_IMAGES];
+    int n = pn_decide_trunk(r, m, e, toks, cap, at, &held, why, sizeof why);
+    if (n < 0) pn_die("line %d: %s", line, why);
+    pn_ctx_reset(c);
+    for (int i = 0; i < ni; i++) pn_ctx_add_image(c, at[i], &e[i]);
+    if (held) pn_prefill(c, toks, (uint32_t)held);
+    if (pn_decide_questions(r) > 1) {
+        if (!*snap) *snap = pn_snap_new(c, 1);
+        pn_snap_take(*snap, c);
+    }
+    if (pn_decide_finish(r, c, toks, n, *snap, why, sizeof why)) pn_die("line %d: %s", line, why);
+    pn_str out = {0};
+    if (o->get) {
+        if (pn_decide_get(r, o->get, &out)) pn_die("--get %s: no question has that name", o->get);
+    } else pn_decide_answer(r, m->hdr.name, &out);
+    printf("%s\n", out.p);
+    fflush(stdout);
+    pn_str_free(&out);
+    for (int i = 0; i < ni; i++) pn_image_embeds_free(&e[i]);
+    free(toks);
+    pn_decide_free(r);
+}
+
+/* pinfer decide m.pnf -q questions.json [state | -] [--image f]... [--get name]
+ *
+ * With -q, the questions are the file's (the "questions" object of a System
+ * One request) and the state is the argument, each line of stdin for "-", or
+ * nothing when --image gives the pictures alone. Without -q, each line of
+ * stdin is a whole request body. One answer line per request. */
+/* One line of stdin of any length (a request carries its pictures in base64),
+ * without getline, which the Windows C library does not have. 0 at EOF. */
+static int stdin_line(pn_str *s) {
+    char chunk[16384];
+    s->n = 0;
+    if (s->p) s->p[0] = 0;
+    int any = 0;
+    while (fgets(chunk, sizeof chunk, stdin)) {
+        size_t k = strlen(chunk);
+        any = 1;
+        pn_str_put(s, chunk, k);
+        if (k && chunk[k - 1] == '\n') break;
+    }
+    while (s->n && (s->p[s->n - 1] == '\n' || s->p[s->n - 1] == '\r')) s->p[--s->n] = 0;
+    return any;
+}
+
 static int cmd_decide(int argc, char **argv) {
     opts o = default_opts();
-    o.warm = 0;
-    o.multi = 1;
-    parse_opts(argc, argv, &o);
-    if (o.n_inputs != 1) {
-        fprintf(stderr, "usage: pinfer decide <model.pnf> requests.jsonl\n");
+    const char *state = parse_opts(argc, argv, &o);
+    if (!o.questions && state && strcmp(state, "-")) {
+        fprintf(stderr,
+            "usage: pinfer decide <model.pnf> -q questions.json [\"state\" | -] [--image f]... [--get name]\n"
+            "       pinfer decide <model.pnf> < requests.jsonl\n"
+            "\n  -q F        the questions, as the \"questions\" object of a System One\n"
+            "              request: {name: {\"type\", \"instructions\", \"criteria\"}}\n"
+            "  state       a string, or JSON (an object, an array or a JSON string);\n"
+            "              - reads one state per line of stdin\n"
+            "  --image F   a picture of the state (or, with no state, the state itself)\n"
+            "  --get NAME  print only that question's value: P(yes), the pick, the level\n"
+            "  --dump-prompt  each question's prompt as the model reads it, and no answer\n"
+            "\nWithout -q each line of stdin is a whole request,\n"
+            "{\"state\", \"questions\", \"assets\"} as docs.typesafe.ai/api has it; here an\n"
+            "asset may also name a local file, {\"type\": \"image\", \"path\": F}.\n");
         return 1;
     }
     pn_model m; pn_ctx *c;
-    load(&m, &c, &o, NEED_HEAD);
-    const char *ev = getenv("PN_DECIDE_IDS");
-    int ids = ev && *ev == '1';
-    size_t len;
-    char *all = read_file(o.inputs[0], &len);
+    load(&m, &c, &o, NEED_DECIDE);
+    char *qtext = NULL;
+    size_t qlen = 0;
+    if (o.questions) qtext = read_file(o.questions, &qlen);
+    pn_snap *snap = NULL;
     double t0 = pn_time_ms();
     int n = 0;
-    for (char *line = all, *nl; line && *line; line = nl ? nl + 1 : NULL) {
-        nl = strchr(line, '\n');
-        if (nl) *nl = 0;
-        if (!*line) continue;
-        pn_json_doc d;
-        if (pn_json_parse(&d, strdup(line), 1) < 0 || !pn_json_root(&d))
-            pn_die("line %d: not JSON", n + 1);
-        pn_str out = {0};
-        char why[400];
-        double t = pn_time_ms();
-        if (pn_decide(&m, c, &d, pn_json_root(&d), ids, &out, why, sizeof why))
-            pn_die("request %d: %s", n + 1, why);
-        double ms = pn_time_ms() - t;
-        const char *id = pn_json_str(&d, pn_json_root(&d), "id", "");
-        printf("{\"id\": ");
-        { pn_str q = {0}; pn_dumps_str(&q, id); fputs(q.p, stdout); pn_str_free(&q); }
-        printf(", \"ms\": %.1f, %s\n", ms, out.p + 1);
-        fflush(stdout);
-        pn_str_free(&out);
-        pn_json_free(&d);
-        n++;
+    pn_str body = {0};
+    if (o.questions && (!state || strcmp(state, "-"))) {
+        if (!state && !o.images.n) pn_die("decide: give a state, \"-\" for one per line of stdin, or --image");
+        pn_str_puts(&body, "{");
+        if (state) { pn_str_puts(&body, "\"state\":"); state_json(&body, state); pn_str_puts(&body, ","); }
+        pn_str_puts(&body, "\"questions\":");
+        pn_str_puts(&body, qtext);
+        pn_str_puts(&body, "}");
+        decide_one(&m, c, &snap, body.p, &o, 0);
+        n = 1;
+    } else {
+        pn_str ln = {0};
+        int no = 0;
+        while (stdin_line(&ln)) {
+            no++;
+            if (!ln.n) continue;
+            const char *line = ln.p;
+            body.n = 0;
+            if (o.questions) {
+                pn_str_puts(&body, "{\"state\":");
+                state_json(&body, line);
+                pn_str_puts(&body, ",\"questions\":");
+                pn_str_puts(&body, qtext);
+                pn_str_puts(&body, "}");
+            } else pn_str_puts(&body, line);
+            decide_one(&m, c, &snap, body.p, &o, no);
+            n++;
+        }
+        pn_str_free(&ln);
     }
-    fprintf(stderr, "pinfer: %d request%s, %.1f ms\n", n, n == 1 ? "" : "s", pn_time_ms() - t0);
-    free(all); free(o.inputs);
+    if (o.stats && !o.dump_prompt)
+        fprintf(stderr, "pinfer: %d request%s, %.1f ms\n", n, n == 1 ? "" : "s", pn_time_ms() - t0);
+    pn_str_free(&body);
+    free(qtext);
+    if (snap) pn_snap_free(snap);
+    image_clear(&o.images);
     pn_ctx_free(c);
     pn_model_free(&m);
     return 0;

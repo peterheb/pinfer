@@ -17,6 +17,85 @@
   },
   "models": [
     {
+      "id": "d1-3b",
+      "name": "d1-3B",
+      "family": "LFM2.5",
+      "vendor": "Liquid AI",
+      "parameters": "3.1B (2.6B text, 400M SigLIP2 so400m)",
+      "arch": "lfm2",
+      "release_date": "2026-10-07",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "LiquidAI/d1-3B",
+        "vendor_repo": "LiquidAI/d1-3B",
+        "file": "model.safetensors",
+        "revision": "051bcc464b01b9f92942b364d9586b0ef5912432",
+        "sha256": "50e03317847caf6df9a9aee27ed40f20554a86a21e60d1d47ba41a422b546c0c",
+        "url": "https://huggingface.co/LiquidAI/d1-3B/blob/051bcc464b01b9f92942b364d9586b0ef5912432/model.safetensors",
+        "card": "https://huggingface.co/LiquidAI/d1-3B",
+        "gated": false
+      },
+      "license": {
+        "id": "other",
+        "name": "lfm1.0",
+        "credit": "Liquid AI"
+      },
+      "build": {
+        "file": "d1-3b.pnf",
+        "weight_type": "q8_0",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q8_0 --lmhead q8_0 --vision-type q8_0",
+        "size_bytes": 3329609024,
+        "size_mb": 3329.6,
+        "bytes_by_type": {
+          "f32": 3840640,
+          "q8_0": 3320730112
+        },
+        "imatrix": null,
+        "payload_sha256": "3ca45523967e7acbe4a496fb94e5e332e449656717a71b27b6887f2d7f74b87d",
+        "converter": "{CONVERTER}",
+        "converted": "2026-10-19",
+        "pinfer_min": "0.2.0",
+        "reason": "q8_0 by paired decisions against the f32 text on the same q8_0 tower, 308 decisions at budget 256: mean KL 8.3e-5, 301/301 top picks, nll of the f32 pick -3e-4 (t -0.74), closer to f32 than Liquid's own bf16 is to its fp32 (2.1e-4). q6_k is 3.9e-4 with one near-tie flip (+2.5e-3, t 2.33), q4_k 3.0e-3 with five firm flips. q8_0 is also the fastest on a Pi 5, because a decision is a prefill and prefill is compute-bound: 5.15 s for a 289-token ticket against 5.67 (q6_k) and 5.51 (q4_k). Fits 4 GB: peak RSS 3.23 GB with a tiled picture, of which 251 MB anonymous and the rest the mapped file, no swap (syl-demo, 2026-10-19). README, 'd1-3B, a decision model: the spike' and 'd1-3B, the product'.",
+        "vision": {
+          "weight_type": "q8_0",
+          "max_tokens": 256,
+          "bytes": 458030208,
+          "reason": "Budget 256, one crop that never tiles. Against Liquid's fp32 at its own tiling on 54 pictures that tile (277 decisions), the q8_0 file keeps 271 top picks at 256 (mean KL 7.9e-3), each changed pick one the reference made at 0.70 or less, five of the six a 3-level clutter score; at --image-tokens 2816, the reference's own tiling, 276 (KL 1.6e-4) for 5.7 times the time on a Pi 5 (11.5 s against 65.0 s a picture and five questions, syl-demo). 768 keeps 273 (4.5e-3), 1536 274 (2.3e-3). The tower q8_0 against f32 under f32 text: mean KL 1.4e-4, 301/301. README, 'd1-3B, the product'."
+        }
+      },
+      "geometry": {
+        "layers": 30,
+        "hidden": 2048,
+        "vocab": 125017,
+        "max_seq_len": 32768,
+        "kv_kb_per_token": 16.0
+      },
+      "pi5": {
+        "board": "syl-demo, a 4 GB Pi 5 (neon-dp, 4 threads, performance governor), not pi5c",
+        "read_mb_per_token": null,
+        "prefill_tok_s": 56,
+        "decode_tok_s": null,
+        "decide_s_ticket": 5.15,
+        "decide_s_per_extra_question": 0.87,
+        "decide_s_photo": 9.16,
+        "peak_rss_kb": 3233200,
+        "peak_anon_rss_kb": 250768,
+        "context": 8192,
+        "measured": "2026-10-19"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null,
+        "decide_mean_kl_vs_fp32": 1.2e-4,
+        "decide_top_pick_same_as_fp32": "254/254"
+      },
+      "notes": "A decision model, not a chat model: LFM2.5-VL-3B post-trained by Liquid AI to answer typed questions (noul, choice, score) about a state in one forward pass, served as TypeSafe's System One API (pinfer decide; POST /v1/systemone and /v1/decisions). The converter recognises the checkpoint by its remote-code class and its prompt.py by sha256 (a20b5f52), writes decide.recipe 1 and no sampling defaults; chat, run, embed and rerank refuse the file. The answer is a softmax over each option's best token form at the slot after the assistant header, read from those lm_head rows alone (core/decide.c); several questions share one prefill through a snapshot, as Liquid's trunk and branches. Prompts: 222 of 222 byte- and id-identical to Liquid's prompt.py (tests/decide/golden.jsonl). The f32 file against Liquid fp32 (transformers 5.20.2, RTX 5090, TF32 off): text max |dp| 4.5e-4, mean KL 3e-8; pictures at 2816 KL 3.9e-7. The shipped file end to end in TypeSafe's form, 261 decisions, pictures at 2816: mean KL 1.2e-4, 254/254 top picks. Times: syl-demo, median of three warm runs after a discarded one; a 289-token ticket 5.15 s, each further question about 46 tokens and 0.87 s, a 640x480 photo with one question 9.16 s. Desktop (Ryzen 9 9950X, avx2, 16 threads): 0.40 s for the ticket.",
+      "sampling": null
+    },
+    {
       "id": "embeddinggemma-2",
       "name": "EmbeddingGemma 2",
       "family": "EmbeddingGemma",

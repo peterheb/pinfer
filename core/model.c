@@ -30,6 +30,7 @@ int pn_has_param(const pn_model *m, const char *key) { return find_param(m, key)
 int pn_model_kind(const pn_model *m) {
     if (pn_has_param(m, "embed.pool")) return PN_KIND_EMBED;
     if (pn_has_param(m, "rerank.yes")) return PN_KIND_RERANK;
+    if (pn_has_param(m, "decide.recipe")) return PN_KIND_DECIDE;
     return PN_KIND_LM;
 }
 

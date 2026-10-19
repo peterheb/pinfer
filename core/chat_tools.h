@@ -19,6 +19,8 @@ void pn_str_free(pn_str *s);
  * 1 for an integer, the shortest repr for a float (1.0, 0.1, 1e-05). */
 void pn_dumps(pn_str *s, pn_json_doc *d, pn_json_node *n);
 void pn_dumps_str(pn_str *s, const char *str);
+/* A double as json.dumps writes a float: the fewest digits that read back. */
+void pn_dumps_num(pn_str *s, double v);
 /* json.dumps(x, ensure_ascii=False, indent=n), which is how d1 writes a
  * state (core/decide.c): the same spelling of every value, each member on a
  * line of its own `n` spaces deeper than its container, "," ending the line

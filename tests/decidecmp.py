@@ -5,7 +5,10 @@
 
 Both files are one JSON line per request with "id" and "probs" (a list per
 question); REF is tests/decidecmp's reference (Liquid's d1 code, or a pinfer
-build), OTHER is `PN_DECIDE_IDS=1 pinfer decide` or the same. With --text,
+build), OTHER is the same or `pinfer decide`'s TypeSafe answers, one line per
+request of --set in its order (the answer carries no id): a noul's
+probabilities are [noul, 1 - noul], a choice's and a score's in the order
+they are written. With --text,
 the rendered prefix and suffixes and the token ids are compared too: the
 renderer's bar is byte- and id-identity with Liquid's prompt.py.
 
@@ -20,8 +23,24 @@ of request (text alone, several questions, a picture).
 import argparse, json, math, statistics, sys
 
 
-def load(p):
-    return {r["id"]: r for r in map(json.loads, open(p, encoding="utf-8"))}
+def probs(r):
+    """A TypeSafe answer's probabilities, question by question."""
+    out = []
+    for a in r["answers"].values():
+        out.append([a["noul"], 1 - a["noul"]] if a["type"] == "noul" else list(a["probabilities"].values()))
+    return out
+
+
+def load(p, ids=None):
+    rows = [json.loads(l) for l in open(p, encoding="utf-8")]
+    for i, r in enumerate(rows):
+        if "id" not in r:
+            if ids is None or i >= len(ids):
+                sys.exit("%s: line %d has no id; give the request set with --set" % (p, i + 1))
+            r["id"] = ids[i]
+        if "probs" not in r:
+            r["probs"] = probs(r)
+    return {r["id"]: r for r in rows}
 
 
 def kl(p, q):
@@ -35,8 +54,10 @@ def main():
     ap.add_argument("--split", action="store_true")
     ap.add_argument("--tie", type=float, default=0.02)
     ap.add_argument("--worst", type=int, default=0)
+    ap.add_argument("--set", help="the requests OTHER answers, for their ids")
     a = ap.parse_args()
-    R, O = load(a.ref), load(a.other)
+    ids = [json.loads(l)["id"] for l in open(a.set, encoding="utf-8")] if a.set else None
+    R, O = load(a.ref), load(a.other, ids)
     both = [k for k in R if k in O]
     if len(both) < len(R):
         print("%d of %d requests are in both files; comparing those" % (len(both), len(R)))

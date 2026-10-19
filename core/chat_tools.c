@@ -106,6 +106,8 @@ static void py_float(pn_str *s, double v) {
     }
 }
 
+void pn_dumps_num(pn_str *s, double v) { py_float(s, v); }
+
 static void py_number(pn_str *s, const pn_json_node *n) {
     if (!n->num_int || !n->lit) { py_float(s, n->v.num); return; }
     /* an int is exact at any size in Python, so its digits are the client's;

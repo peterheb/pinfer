@@ -2730,8 +2730,8 @@ pictures) and named questions in the Decision Index schema (`noul`,
 options. Its config is `lfm2_vl`, the architecture of our LFM2.5-VL-3B
 file, and the tokenizer and chat template are byte-identical to that
 checkpoint's. The spike asks two things: does pinfer reproduce Liquid's
-answers, and what does a decision cost on a Pi 5? The product half is not
-built.
+answers, and what does a decision cost on a Pi 5? The product built on it
+is the next section.
 
 **What a decision is** (the checkpoint's own prompt.py, runner.py and
 api.py, which are the spec):
@@ -2853,6 +2853,181 @@ same token count. The desktop (Ryzen 9 9950X, avx2,
 2026-10-19: the desktop for the reference, the ladder and the desktop
 times, syl-demo for the Pi times. Files from pinfer-tools at fed5fa1,
 d1-3B at 051bcc46.
+
+### d1-3B, the product: TypeSafe's API on a Pi
+
+The spike above said go. `d1-3b.pnf` is the shipped file: `q8_0` text, head
+and tower (the ladder's pick, above), 3330 MB.
+
+```
+pinfer decide d1-3b.pnf -q questions.json "I was charged twice"   # one state
+pinfer decide d1-3b.pnf -q questions.json - < states.txt          # one per line
+pinfer decide d1-3b.pnf -q questions.json --image door.jpg        # a picture as the state
+pinfer decide d1-3b.pnf -q q.json "..." --get refund              # 0.93, for a script
+pinfer decide d1-3b.pnf < requests.jsonl                          # whole request bodies
+pinfer serve  d1-3b.pnf                       # POST /v1/systemone, POST /v1/decisions
+```
+
+`questions.json` is the `questions` object of a request. Asked to chat, run
+or embed, the file says it is a decision model and names `pinfer decide`
+(`PN_KIND_DECIDE`, from the `decide.recipe` param the converter writes for
+a d1 checkpoint; the file carries no sampling defaults).
+
+**The schema is TypeSafe's, read from TypeSafe's own docs** (2026-10-19,
+for Jev 1.13 and 1.14):
+[api](https://docs.typesafe.ai/api.md),
+[images](https://docs.typesafe.ai/images.md),
+[confidence](https://docs.typesafe.ai/confidence.md),
+[state](https://docs.typesafe.ai/concepts/state.md),
+[noul](https://docs.typesafe.ai/primitives/noul.md),
+[choice](https://docs.typesafe.ai/primitives/choice.md),
+[score](https://docs.typesafe.ai/primitives/score.md),
+[advanced](https://docs.typesafe.ai/primitives/advanced.md),
+[models](https://docs.typesafe.ai/models.md),
+the Python SDK's [exceptions](https://docs.typesafe.ai/sdk/python/api/exceptions.md)
+and [assets](https://docs.typesafe.ai/sdk/python/api/types/assets.md),
+and the index, [llms.txt](https://docs.typesafe.ai/llms.txt).
+
+- The request is `{"state", "model", "questions", "assets"}`, posted to
+  `/v1/systemone`. `state` is a string, an object or an array. `questions`
+  maps a name to `{"type", "instructions", "criteria"}`.
+- `noul` is yes or no. Its criteria, if given, are `{"true", "false"}`, both
+  sides. `choice` has a map of 2 to 255 options, name to description or
+  null. `score` has a list of 2 to 10 levels.
+- The answer is `{"model", "answers", "usage": {"input_tokens",
+  "output_tokens"}}`. A noul answers `{"type", "noul"}`, P(yes). A choice
+  answers `{"type", "choice", "probabilities", "confidence"}`. A score
+  answers `{"type", "score", "legend", "probabilities", "confidence"}`, the
+  score being the expected level.
+- Confidence is TypeSafe's formula, not the top probability. For a choice it
+  is (p_max − 1/n) / (1 − 1/n). For a score it is 1 − the expected distance
+  from the median level over that of a uniform answer, floored at 0. A noul
+  has none. tests/decidecheck.c holds the docs' own worked examples: 0.4
+  for (0.6, 0.3, 0.1), and 0.355 for a score of (0, 0.57, 0.43).
+- Pictures are `assets`: a reference string mapped to `{"type": "image",
+  "format": "png" | "jpg" | "jpeg", "data_base64"}`, the reference written
+  where the picture belongs. A whole-string match comes first, then
+  occurrences left to right. Keys are not searched. Every asset must be
+  referenced (400). A reference is at most 1024 bytes, and all of them 64
+  KiB.
+- The request rules: UTF-8 with no BOM, at most 64 levels of nesting in
+  each field, finite numbers only. Breaking one is a 400. Validation fails
+  with a 422. A prompt past the context is a 400 with
+  `max_tokens_exceeded`. A compressed or multipart body is a 415, because
+  this server reads neither. TypeSafe documents the codes but not the error
+  body, so the body is the server's usual `{"error": {"message", "type"}}`.
+
+**Where pinfer differs from TypeSafe.**
+
+- The `model` field is read and ignored. The answer's `model` is the file's
+  name.
+- `output_tokens` is always 0. d1 writes no tokens.
+- `box` questions are refused (422). d1 has no box readout.
+- d1 reads its pictures at the head of the turn, before the state, as
+  Liquid's prompt.py writes them. So a picture referenced in the state goes
+  to the head, and its reference text stays where it was written. A
+  picture in a question's instructions or criteria, which TypeSafe takes, is
+  refused (422): d1's prompt has no place for one.
+- No `TypeSafe-Danger-Zone-Images` header is needed, and `part`
+  (multipart) is refused. The body cap is the server's (65 MiB for this
+  file, `pinfer.vision.max_request` in /v1/models), not 32 MiB, and a
+  request takes at most 8 pictures (413).
+- Liquid's runner shrinks a picture over 1 MP before its processor sees it.
+  pinfer does not, which matters only at `--image-tokens 2816`, where a
+  larger picture tiles from more pixels than the reference's.
+- The CLI also takes `{"type": "image", "path": F}` for a local file. The
+  server does not.
+
+**Where TypeSafe and OpenRouter differ.** OpenRouter's pages put the same
+body at `/api/alpha/decisions` and add `provider`, `session_id`, `trace` and
+`user`. They do not document images. This server answers `/v1/decisions` with
+TypeSafe's body and ignores fields it does not know. The image form above is
+TypeSafe's, not a guess at an `image_url` part.
+
+**Where pinfer refuses what Liquid's Python accepts.** Each of these is a
+request the reference answers from a prompt it was not trained on, so each
+gets a clear 400 or 422 instead:
+
+- an unknown `type` (Python reads it as a choice);
+- a noul's criteria with one side, or with keys other than `true` and
+  `false`;
+- a key twice in one object (Python keeps the last);
+- `\u0000`, a lone surrogate, invalid UTF-8, or a BOM;
+- a score of fewer than 2 or more than 10 levels;
+- an empty choice name, or `questions` empty;
+- NaN, Infinity, or a number that overflows to it.
+
+tests/decidecheck.c holds each refusal and its message. It also refuses
+every truncation of a valid request and survives 20,000 random mutations,
+built with ASan and UBSan (`make check-decide-sanitize`; 20,792 requests,
+0 failures). The parser follows docs/MEMORY_SAFETY.md: a strict checker
+(`pn_json_check`) runs before the parse, every count has a cap, and the
+sizes go through `pn_size_add` and `pn_size_mul`.
+
+**The template check.** tests/decideprompt.py runs the checkpoint's
+prompt.py, opt-in and from a venv, over 117 requests. These are the text set
+plus the forms only TypeSafe's body has: instructions and criteria as
+objects and arrays (which Liquid writes as Python's repr), pictures as
+assets, and non-Latin single-letter labels. That gives 222 prompts in
+tests/decide/golden.jsonl. Both checks find 0 differences: `make check`
+rebuilds them byte for byte through core/decide.c alone (tests/decidecheck)
+and through `pinfer decide --dump-prompt`, token ids included
+(check-decide). The converter refuses a prompt.py with any other hash.
+
+End to end, the shipped file against Liquid's fp32 on the spike's set, in
+TypeSafe's form (130 requests and 261 decisions; a state beside pictures has
+no TypeSafe spelling, so 22 requests drop out): mean KL 1.2e-4, max abs dp
+0.053, 254/254 top picks with 7 near-ties apart, nll of the reference's pick
+−3.4e-4 (t −0.55).
+
+**The image budget: 256.** The question was what the file's default should
+be. One option was 256, a single crop. The other was Liquid's native
+tiling, which `--image-tokens 2816` reproduces: 2 to 10 tiles of 512 px and
+a thumbnail, about 1930 tokens for these pictures.
+
+- The set is 54 pictures that tile, each asked five questions: what kind of
+  picture it is, are there people, is it outdoors, is there text, how
+  cluttered is it (a 3-level score). Seven VQA questions of their own are
+  added, for 277 decisions.
+- The reference is Liquid's fp32 at its own tiling.
+- The pinfer f32 file at 2816 matches it: mean KL 1.4e-6, 277/277 top
+  picks.
+
+| `q8_0` file at | tokens | top pick vs Liquid fp32 native | mean KL | max KL | desktop | Pi 5 |
+|---|---|---|---|---|---|---|
+| 256 (one crop) | 388 | 271/277 | 7.9e-3 | 0.23 | 1.0 s | 11.5 s |
+| 768 | 903 | 273/277 | 4.5e-3 | 0.10 | 2.6 s | 29.8 s |
+| 1536 | 1417 | 274/277 | 2.3e-3 | 0.048 | 3.7 s | 43.7 s |
+| 2816 (native) | 1931 | 276/277 | 1.6e-4 | 0.0055 | 5.4 s | 65.0 s |
+
+Times are for one picture and its five questions. "Desktop" is the mean
+over the 54 scenes. "Pi 5" is the mean over eight of them on syl-demo (one run per budget,
+63-70 °C, 0x0). The
+tokens column is the first scene's prompt.
+
+256 is the default. It keeps 271 of 277 picks, and every pick it changes is
+one the reference made at 0.70 or less. Five of the six are the clutter
+score, the most subjective question in the set. The remaining one is
+"outdoors", which the reference answered no at 0.67. Native tiling buys back those six
+uncertain calls for 5.7 times the time on a Pi 5. That is the same trade
+LFM2.5-VL-3B ships at 256 for. `--image-tokens 2816` is there for the user
+whose pictures carry small text or fine detail. That is the one thing the
+engine cannot see, and the KL column says what it costs to leave it at 256.
+
+**Memory on a 4 GB board** (syl-demo, `q8_0`, page cache dropped, sampled
+from /proc every 0.2 s):
+
+- On the timing set, the peak RSS is 3.21 GB. Of that, 216 MB is anonymous
+  (the context, activations and the tokenizer) and 2.99 GB is the
+  memory-mapped file.
+- With a tiled picture at 2816 it is 3.23 GB, 251 MB of it anonymous.
+- Neither case touched swap, and the lowest MemAvailable was 3.6 GB.
+- File pages are clean and the kernel can drop them, so what the board must
+  really hold is the 251 MB. The weights page back in from the card when
+  they are needed. A cold run takes 1613 to 1713 major faults.
+
+2026-10-19: the desktop for the reference, the budget arms and the end-to-end
+check, syl-demo for the Pi times and the memory. d1-3B at 051bcc46.
 
 ### An embedding model is quantized differently, because its output is the vector
 
