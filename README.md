@@ -2720,6 +2720,140 @@ argmax. The nll above is what that difference costs.
 2026-10-18: the desktop for the answers, the nll and the desktop times,
 pi5c for the Pi times.
 
+### d1-3B, a decision model: the spike
+
+Liquid AI's d1-3B (2026-10-07, licence lfm1.0) is LFM2.5-VL-3B
+post-trained to answer typed questions about a state in one forward pass.
+It generates no tokens. You give it a state (a string, any JSON value,
+pictures) and named questions in the Decision Index schema (`noul`,
+`choice`, `score`). It answers with a distribution over each question's
+options. Its config is `lfm2_vl`, the architecture of our LFM2.5-VL-3B
+file, and the tokenizer and chat template are byte-identical to that
+checkpoint's. The spike asks two things: does pinfer reproduce Liquid's
+answers, and what does a decision cost on a Pi 5? The product half is not
+built.
+
+**What a decision is** (the checkpoint's own prompt.py, runner.py and
+api.py, which are the spec):
+
+1. A prompt: the BOS and a user turn. The turn holds the pictures, then the
+   state (a string as it is, anything else through `json.dumps(indent=2,
+   ensure_ascii=False)`), then `QUESTION:` and the question. Each option
+   sits behind a one-token code. Then a "Reply with ... only." line and the
+   assistant header.
+2. One forward pass to the slot after the header.
+3. Each option scores its best token form there (`yes`, `Yes`; `A`, ` A`;
+   digits for a score). A softmax over those scores is the answer.
+
+`core/decide.c` (486 lines) is that recipe in C:
+
+- `pn_forward_rows` reads only the option rows of the lm_head. The
+  reference's log-softmax over the whole vocabulary subtracts the same
+  constant from every option, so the softmax over options does not need it.
+- Several questions over one state share one prefill. The context is
+  snapshotted after the state and each question runs from the snapshot.
+  That is the reference's trunk and branches.
+- `pn_dumps_indent` (core/chat_tools.c) is `json.dumps(indent=2)`.
+- `pinfer decide model.pnf requests.jsonl` is the spike's front end.
+
+**The converter needed nothing.** `pinfer-tools convert` reads d1-3B as it
+reads LFM2.5-VL-3B: the same 707 tensors, names, shapes and types, and a
+`q4_k` file of the same size to the byte (2,221,198,720). One thing is wrong for this
+model: d1 has no generation_config.json. So the file gets the LFM2 family's
+chat sampling defaults (temperature 0.1, repeat 1.05), which a model that
+never samples does not use.
+
+**The check** (`tests/decideset.py`, `tests/decidecmp.py`): 152 requests
+and 308 decisions.
+
+- The text states are support tickets, reviews, moderation messages, agent
+  tool calls and intents, and JSON records written to hit json.dumps'
+  corners: floats in both notations, -0.0, integers past 2^53, escapes,
+  non-ASCII, empty containers, nesting. The questions cover all three
+  types: single and several per state, native letter labels, 32 options
+  (two-digit codes), options with no description, a noul with criteria,
+  and scores of 2 to 10 levels.
+- The pictures are forty CC BY images from tests/visionset.py's set, asked
+  their own VQA yes/no and count questions.
+- The reference is Liquid's code with trust_remote_code (transformers
+  5.20.2) in fp32 on the desktop's RTX 5090, TF32 off.
+
+| pinfer f32 file against Liquid fp32 | decisions | max abs dp | mean KL | top pick |
+|---|---|---|---|---|
+| rendered prompt, token ids (text) | 112 requests | 0 bytes, 0 ids differ | | |
+| text, one question | 55 | 2.8e-4 | 1.5e-8 | 55/55 |
+| text, several questions (snapshot) | 160 | 4.5e-4 | 3.3e-8 | 153/153 ¹ |
+| pictures, `--image-tokens 2816` | 93 | 1.5e-3 | 3.9e-7 | 93/93 |
+| pictures, budget 256 | 93 | 0.18 ² | 2.1e-3 | 93/93 |
+
+¹ Seven more decisions have reference top two within 0.02 of each other,
+so they have no top pick to agree with.
+² 36 of the 40 pictures give the same ids at 256. The other four are
+1024 px scenes, which Liquid's processor tiles (2 to 10 tiles of 512 and a
+thumbnail, about 1780 tokens). At budget 256 the engine gives them one
+crop. Two of the four answers move by 0.16 and 0.18 with the same pick.
+At 2816, the processor's own budget, the engine writes the same tokens.
+The tile markers are a run of rows carrying the markers' embeddings, as
+for LFM2.5-VL. The answers then match.
+
+**The quant ladder**, on the desktop. Each file is paired against the f32
+text on the same `q8_0` tower, at budget 256, over the 308 decisions.
+"nll of pick" is the change in −log p of the f32 file's own pick, with t
+over decisions: CLAUDE.md's paired-nll rule, read at the answer slot.
+
+| text | file | mean KL | max abs dp | top pick | flips | nll of pick (t) | pi5 s1 | pi5 s6 |
+|---|---|---|---|---|---|---|---|---|
+| null: same file, -t 16 against -t 7 | | 0 | 0 | 305/305 | | 0 | | |
+| scale: Liquid bf16 against Liquid fp32 | | 2.1e-4 | 0.038 | 300/301 | 1, margin 0.08 | +9e-4 (1.31) | | |
+| tower `f32` → `q8_0` (f32 text) | 11.3 GB | 1.4e-4 | 0.11 | 301/301 | | +8e-4 (1.30) | | |
+| **`q8_0`** | **3330 MB** | **8.3e-5** | 0.030 | **301/301** | **0** | −3e-4 (−0.74) | **5.15 s** | **9.52 s** |
+| `q6_k` | 2676 MB | 3.9e-4 | 0.068 | 300/301 | 1, margin 0.05 | +2.5e-3 (2.33) | 5.67 s | 10.51 s |
+| `q4_k` (wv, w_down, head `q6_k`) | 2221 MB | 3.0e-3 | 0.25 | 296/301 | 5 | +5.3e-3 (1.51) | 5.51 s | 10.16 s |
+
+`q4_k` flips firm answers. "Is this toxic?" goes from 0.60 to 0.49. A tool
+call's main risk goes from 0.59 to 0.35 and is overtaken. Three sentiment
+picks with margins of 0.13 to 0.14 flip too. `q6_k` flips one answer, a
+0.455/0.404 pair that becomes 0.430/0.431.
+
+On the forty pictures, every arm (and the reference, in fp32 and bf16)
+gets 48 of 53 VQA answers right. So the set is too small to separate the
+arms by accuracy. The KL is what separates them.
+
+**`q8_0` is the pick.**
+
+- It is the most faithful arm: closer to f32 than Liquid's own bf16 is.
+- It is also the fastest on the Pi. A decision is a prefill, and prefill
+  is compute-bound, so the int8 dot kernels beat the K-quants' unpacking.
+- Its cost is memory. Peak RSS on syl-demo (4 GB) is 3.19 GB on the timing
+  set and 3.20 GB with a tiled 1024 px picture, against 2.66 GB for
+  `q6_k`. A warm pass still takes 2051 major faults.
+
+**Times.** syl-demo (Pi 5 4 GB, neon-dp, 4 threads, performance governor,
+0x0 throughout, 47-70 °C). Each figure is the median of three warm runs
+after a discarded one, in one process. The spread is under 1% except where
+noted.
+
+| request | tokens | `q8_0` | `q6_k` | `q4_k` | desktop `q8_0` |
+|---|---|---|---|---|---|
+| s1: 289-token prompt (≈250-token JSON ticket), 1 question | 289 | **5.15 s** | 5.67 s | 5.51 s | 0.40 s |
+| s3: the same state, 3 questions | 387 | 7.13 s | 7.82 s | 7.59 s | 0.59 s |
+| s6: the same state, 6 questions | 517 | 9.52 s | 10.51 s | 10.16 s | 0.80 s |
+| each question past the first (s6 − s1) / 5, ~46 tokens | | **0.87 s** | 0.97 s | 0.93 s | 0.08 s |
+| i1: a 640x480 photo, no text, 1 question | 284 | 9.16 s (±1.3 s, paging) | 9.73 s | 9.57 s | 0.83 s |
+| i3: the same photo, 3 questions | 335 | 10.21 s | 10.88 s | 10.68 s | 0.88 s |
+| a tiled 1024x662 scene, `--image-tokens 2816` | ≈1820 | 66-72 s | 68-69 s | | |
+| the same scene at budget 256 | ≈280 | | 9.5 s | | |
+
+At about 56 prompt tokens a second, a Pi 5 takes 5 s for a ticket-sized
+decision. Each question past the first costs its own ~46 tokens, about
+0.9 s. A picture adds about 4.1 s of encoding: i1 against s1, at nearly the
+same token count. The desktop (Ryzen 9 9950X, avx2,
+16 threads, quiet) takes 0.40 s for s1.
+
+2026-10-19: the desktop for the reference, the ladder and the desktop
+times, syl-demo for the Pi times. Files from pinfer-tools at fed5fa1,
+d1-3B at 051bcc46.
+
 ### An embedding model is quantized differently, because its output is the vector
 
 For a language model the question is perplexity; for an embedding model the
