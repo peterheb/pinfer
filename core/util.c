@@ -10,6 +10,9 @@
 #include <string.h>
 #include <dirent.h>
 #include <stdint.h>
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
 
 const char *pn_backend_name = PN_BACKEND;
 
@@ -65,12 +68,47 @@ static int g_nthreads = 0;
 int pn_nthreads(void) {
     if (g_nthreads > 0) return g_nthreads;
     const char *e = getenv("PN_THREADS");
-    if (e) { g_nthreads = atoi(e); if (g_nthreads > 0) return g_nthreads; }
+    if (e && *e) return g_nthreads = pn_arg_threads("PN_THREADS", e);
     g_nthreads = pn_os_cores();
     return g_nthreads;
 }
 
 void pn_set_nthreads(int n) { if (n > 0) g_nthreads = n; }
+
+long pn_arg_int(const char *flag, const char *s, long lo, long hi) {
+    char *end;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (end == s || *end || errno == ERANGE)
+        pn_die("%s takes a whole number, not '%s'", flag, s);
+    if (v < lo || v > hi) {
+        if (hi >= INT_MAX) pn_die("%s %ld: it is at least %ld", flag, v, lo);
+        pn_die("%s %ld is outside %ld..%ld", flag, v, lo, hi);
+    }
+    return v;
+}
+
+double pn_arg_float(const char *flag, const char *s, double lo, double hi) {
+    char *end;
+    errno = 0;
+    double v = strtod(s, &end);
+    if (end == s || *end || errno == ERANGE || !isfinite(v))
+        pn_die("%s takes a number, not '%s'", flag, s);
+    if (v < lo || v > hi) {
+        if (hi == HUGE_VAL) pn_die("%s %g: it is at least %g", flag, v, lo);
+        pn_die("%s %g is outside %g..%g", flag, v, lo, hi);
+    }
+    return v;
+}
+
+/* More threads than cpus only queue behind each other, and the pool's
+ * workers spin at every barrier, so each extra one costs the others time. */
+int pn_arg_threads(const char *flag, const char *s) {
+    long n = pn_arg_int(flag, s, 1, LONG_MAX);
+    int cpus = pn_os_cpus();
+    if (n > cpus) pn_die("%s %ld: this machine gives pinfer %d cpus", flag, n, cpus);
+    return (int)n;
+}
 
 /* Exactly one .pnf in ./models or ./ means the user can leave it out.
  * Ambiguity is an error rather than a guess: picking one of two model files

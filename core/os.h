@@ -20,6 +20,7 @@ void  pn_map_random(void *p, size_t n);     /* read a row at a time: don't */
 size_t pn_page_size(void);                  /* what a mapping hint rounds to */
 
 int   pn_os_cores(void);        /* physical cores, not SMT siblings */
+int   pn_os_cpus(void);         /* every cpu this process may run on: the most -t takes */
 void  pn_os_yield(void);        /* give the core to another thread, briefly */
 /* One cpu number per physical core, the first of each core's SMT siblings,
  * into cpus[0..max); returns how many, or 0 where the OS cannot say or

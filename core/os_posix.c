@@ -157,6 +157,17 @@ int pn_os_cores(void) {
     return online < 1 ? 1 : (int)online;
 }
 
+/* SMT siblings and all: a thread per cpu is the most that can run at once.
+ * On Linux what `taskset` allowed, the same set pn_os_core_cpus counts from. */
+int pn_os_cpus(void) {
+#ifdef __linux__
+    int n = CPU_COUNT(allowed());
+    if (n > 0) return n;
+#endif
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    return online < 1 ? 1 : (int)online;
+}
+
 void pn_os_yield(void) { sched_yield(); }
 
 int pn_os_pin_self(int cpu) {

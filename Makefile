@@ -9,13 +9,14 @@
 #   make win_x64 / win_arm64      build/win_*/pinfer.exe, cross-built with llvm-mingw
 #   make sign                     both .exe files, signed by your own sign.bat (WSL)
 #   make check                    the fast tier, before every commit
-#   make check-full               all of it, before a merge (see the tiers below)
+#   make check-full               all of it, before a release (see the tiers below)
 #   make check-c / check-python   just the compiler half / just the model half
 #   make check-inline             the inline budget is still on (see LTOFLAGS)
 #   make check-snap               snapshot / restore over the model files
 #   make check-json               JSON mode: the automaton, then real answers
 #   make check-tools              tool calls: the template's replay, real calls
 #   make check-det                the same request twice is the same bits, cold or warm
+#   make check-args               every flag's number held to its range
 #   make check-win                the Windows .exe files built (run them: FULL=1)
 #   make check-md-sanitize        the chat Markdown renderer under ASan/UBSan
 #   make check-pnf-sanitize       the model-file validator under ASan/UBSan
@@ -456,10 +457,10 @@ $(B)tests/jsoncheck$(EXE): tests/jsoncheck.c $(ENGINE_OBJ)
 # what costs minutes: every chat file generating to the end of a turn (two 9Bs
 # and E4B among them), Gemma 4 E2B through snapshots, JSON and tools, both
 # image paths against their references, and the .exe files run through WSL.
-# Run it before merging a branch, after an engine refactor, and for any change
-# to the converter, a chat template, vision or Windows code.
+# Run it before a release, and once for a change to the converter, a chat
+# template, vision or Windows code; CLAUDE.md says when.
 FULL ?=
-check: check-c check-snap check-json check-tools check-det check-adapters check-kind check-python check-image check-win
+check: check-c check-args check-snap check-json check-tools check-det check-adapters check-kind check-python check-image check-win
 
 check-full:
 	$(MAKE) check FULL=1
@@ -797,6 +798,12 @@ check-vision: pinfer $(B)tests/snapcheck$(EXE) $(B)tests/imagecheck$(EXE)
 	if [ -f "$$d/embed.json" ] && [ -f "$$m" ]; then python3 tests/visionembed.py check ./pinfer "$$d" "$$m"; \
 	else echo "check: no $$d/embed.json or $$m - skipping the image embeddings"; fi
 
+# Every number a flag takes, held to its range before a model is opened:
+# -t above the cpus this process may run on, a NaN temperature, a port past
+# 65535 (tests/argcheck.sh). Needs no model; well under a second.
+check-args: pinfer
+	@sh tests/argcheck.sh ./pinfer
+
 # The adapters the examples ship, each loaded by the engine onto the base it
 # names. A .pna records its base's payload digest and core/adapters.c refuses
 # any other file, so re-converting or repacking a base silently strands every
@@ -857,4 +864,4 @@ clean:
 	rm -rf build
 
 -include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d $(B)tests/kref.d)
-.PHONY: clean check check-full check-image check-vision check-vision-enc check-c check-md-sanitize check-inline check-snap check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-native remote
+.PHONY: clean check check-full check-args check-image check-vision check-vision-enc check-c check-md-sanitize check-inline check-snap check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-native remote

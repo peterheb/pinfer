@@ -1134,6 +1134,13 @@ size_t pn_size_mul(size_t a, size_t b, const char *what);
 double pn_time_ms(void);
 int    pn_nthreads(void);
 void   pn_set_nthreads(int n);
+/* A number from the command line or the environment: the whole word, inside
+ * [lo, hi], or pinfer stops and names the flag. atoi read "8x" as 8, "abc"
+ * as 0 and "-t 2500" as 2,500 spinning threads. pn_arg_threads is -t's: one
+ * at least, and no more than the cpus this process may run on. */
+long   pn_arg_int(const char *flag, const char *s, long lo, long hi);
+double pn_arg_float(const char *flag, const char *s, double lo, double hi);
+int    pn_arg_threads(const char *flag, const char *s);
 const char *pn_find_model(void);    /* the one .pnf in ./models or ./, or NULL */
 extern const char *pn_backend_name; /* set by the linked backend */
 extern const char *pn_build_cc;     /* compiler that built this binary */

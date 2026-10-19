@@ -71,13 +71,15 @@ CPU, never as a requirement.
 
 ## Checking
 
-- `make check` before every commit: the fast tier, one small model per
-  family through each feature and each distinct tokenizer and template.
-- `make check-full` before merging a branch into main, after an engine
-  refactor, and for any change to the converter, a chat template, vision or
-  Windows code. It adds every file generating to the end of a turn, Gemma 4
-  E2B through snapshots, JSON and tools, both image paths, and the .exe files
-  run through WSL.
+- `make check` before every commit and every merge into main: the fast
+  tier, one small model per family through each feature and each distinct
+  tokenizer and template.
+- `make check-full` before a release, and once for a change aimed at what
+  only it covers: the converter, a chat template, vision or Windows code. It
+  adds every file generating to the end of a turn, Gemma 4 E2B through
+  snapshots, JSON and tools, both image paths, and the .exe files run
+  through WSL. While the tree is iterating between releases, one run per
+  change is the most it needs; a follow-up gets `make check`.
 - Engine refactors should also compare output hashes before and after
   (logits, embed, rerank) on real models.
 - File formats and other untrusted inputs follow

@@ -121,6 +121,15 @@ int pn_os_cores(void) {
     return n > 0 ? n : 1;
 }
 
+/* The logical processors in the process's affinity mask, group 0 as above. */
+int pn_os_cpus(void) {
+    DWORD_PTR pmask = 0, smask;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &pmask, &smask) || !pmask) return 1;
+    int n = 0;
+    for (; pmask; pmask &= pmask - 1) n++;
+    return n;
+}
+
 /* sched_yield's twin: run another ready thread if there is one, else return. */
 void pn_os_yield(void) { SwitchToThread(); }
 

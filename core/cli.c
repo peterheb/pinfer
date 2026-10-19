@@ -23,6 +23,8 @@
 #include "os.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -382,6 +384,23 @@ static void take_word(opts *o, const char **prompt, const char **extra, const ch
     if (!*prompt) *prompt = a;
 }
 
+/* --seed: any 64-bit value, written in full. */
+static uint64_t arg_seed(const char *s) {
+    char *end;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (end == s || *end || errno == ERANGE || s[0] == '-')
+        pn_die("--seed takes a whole number from 0 to %llu, not '%s'", ULLONG_MAX, s);
+    return (uint64_t)v;
+}
+
+/* --repeat divides a seen token's logit by the penalty, so 0 cannot be one. */
+static float arg_repeat(const char *s) {
+    float v = (float)pn_arg_float("--repeat", s, 0, HUGE_VAL);
+    if (v == 0.0f) pn_die("--repeat 0: the penalty divides, so it is above 0 (1 is off)");
+    return v;
+}
+
 /* Shared by every command that loads a model. Returns the first argument it
  * did not consume, which is the prompt if there is one. */
 static const char *parse_opts(int argc, char **argv, opts *o) {
@@ -397,33 +416,33 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
          * about a number, not a flag - so there has to be a way to say so. */
         if (bare) take_word(o, &prompt, &extra, a);
         else if (!strcmp(a, "--")) bare = 1;
-        else if (!strcmp(a, "-c") || !strcmp(a, "--ctx")) o->ctx = atoi(NEXT());
-        else if (!strcmp(a, "-n")) o->n_predict = atoi(NEXT());
-        else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) pn_set_nthreads(atoi(NEXT()));
-        else if (!strcmp(a, "--temp")) { o->samp.temperature = (float)atof(NEXT()); SET(GS_TEMP); }
-        else if (!strcmp(a, "--top-p")) { o->samp.top_p = (float)atof(NEXT()); SET(GS_TOP_P); }
-        else if (!strcmp(a, "--top-k")) { o->samp.top_k = atoi(NEXT()); SET(GS_TOP_K); }
-        else if (!strcmp(a, "--min-p")) { o->samp.min_p = (float)atof(NEXT()); SET(GS_MIN_P); }
-        else if (!strcmp(a, "--repeat")) { o->samp.repeat_penalty = (float)atof(NEXT()); SET(GS_REPEAT); }
-        else if (!strcmp(a, "--presence")) { o->samp.presence_penalty = (float)atof(NEXT()); SET(GS_PRESENCE); }
-        else if (!strcmp(a, "--seed")) o->samp.seed = strtoull(NEXT(), NULL, 10);
+        else if (!strcmp(a, "-c") || !strcmp(a, "--ctx")) o->ctx = (int)pn_arg_int(a, NEXT(), 1, INT_MAX);
+        else if (!strcmp(a, "-n")) o->n_predict = (int)pn_arg_int(a, NEXT(), -1, INT_MAX);
+        else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) pn_set_nthreads(pn_arg_threads(a, NEXT()));
+        else if (!strcmp(a, "--temp")) { o->samp.temperature = (float)pn_arg_float(a, NEXT(), 0, HUGE_VAL); SET(GS_TEMP); }
+        else if (!strcmp(a, "--top-p")) { o->samp.top_p = (float)pn_arg_float(a, NEXT(), 0, 1); SET(GS_TOP_P); }
+        else if (!strcmp(a, "--top-k")) { o->samp.top_k = (int)pn_arg_int(a, NEXT(), 0, INT_MAX); SET(GS_TOP_K); }
+        else if (!strcmp(a, "--min-p")) { o->samp.min_p = (float)pn_arg_float(a, NEXT(), 0, 1); SET(GS_MIN_P); }
+        else if (!strcmp(a, "--repeat")) { o->samp.repeat_penalty = arg_repeat(NEXT()); SET(GS_REPEAT); }
+        else if (!strcmp(a, "--presence")) { o->samp.presence_penalty = (float)pn_arg_float(a, NEXT(), -HUGE_VAL, HUGE_VAL); SET(GS_PRESENCE); }
+        else if (!strcmp(a, "--seed")) o->samp.seed = arg_seed(NEXT());
         else if (!strcmp(a, "--system")) o->system = NEXT();
         else if (!strcmp(a, "--raw")) o->raw = 1;
         else if (!strcmp(a, "--think")) o->thinking = 1;
-        else if (!strcmp(a, "--think-budget")) o->think_budget = atoi(NEXT());
+        else if (!strcmp(a, "--think-budget")) o->think_budget = (int)pn_arg_int(a, NEXT(), 0, INT_MAX);
         else if (!strcmp(a, "--reasoning-effort")) o->effort = NEXT();
-        else if (!strcmp(a, "--show-top")) o->show_top = atoi(NEXT());
-        else if (!strcmp(a, "--draft")) o->draft = atoi(NEXT());
+        else if (!strcmp(a, "--show-top")) o->show_top = (int)pn_arg_int(a, NEXT(), 0, INT_MAX);
+        else if (!strcmp(a, "--draft")) o->draft = (int)pn_arg_int(a, NEXT(), 0, PN_DRAFT_MAX);
         else if (!strcmp(a, "--steer")) o->steer = NEXT();
-        else if (!strcmp(a, "--steer-scale")) o->steer_scale = (float)atof(NEXT());
+        else if (!strcmp(a, "--steer-scale")) o->steer_scale = (float)pn_arg_float(a, NEXT(), -HUGE_VAL, HUGE_VAL);
         else if (!strcmp(a, "--lora")) o->lora = NEXT();
         else if (!strcmp(a, "--ids")) o->ids = NEXT();
         else if (!strcmp(a, "--dump")) o->dump = NEXT();
         else if (!strcmp(a, "--dump-nll")) o->nll = NEXT();
         else if (!strcmp(a, "--reply")) o->reply = NEXT();
-        else if (!strcmp(a, "--image-tokens")) o->image_tokens = atoi(NEXT());
-        else if (!strcmp(a, "--top")) o->top = atoi(NEXT());
-        else if (!strcmp(a, "--dims")) o->dims = atoi(NEXT());
+        else if (!strcmp(a, "--image-tokens")) o->image_tokens = (int)pn_arg_int(a, NEXT(), 0, INT_MAX);
+        else if (!strcmp(a, "--top")) o->top = (int)pn_arg_int(a, NEXT(), 0, INT_MAX);
+        else if (!strcmp(a, "--dims")) o->dims = (int)pn_arg_int(a, NEXT(), 0, INT_MAX);
         else if (!strcmp(a, "--query")) o->query = NEXT();
         else if (!strcmp(a, "--instruction")) o->instruction = NEXT();
         else if (!strcmp(a, "--all")) o->all = 1;
@@ -449,6 +468,7 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         #undef NEXT
         #undef SET
     }
+    pn_nthreads();      /* PN_THREADS is held to -t's range here, with the flags */
     /* A prompt that contains newlines, control tokens or a leading dash is
      * awkward as an argument, so it can arrive as a file instead. */
     if (o->file && o->multi) {
