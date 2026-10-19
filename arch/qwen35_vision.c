@@ -50,20 +50,21 @@ static void qv_bind(pn_model *m, pn_vision *v) {
     q->merge = pn_param_u32(m, "v.merge");
     q->side  = pn_param_u32(m, "v.pos_side");
     q->theta = pn_param_f32(m, "v.rope_theta");
-    q->patch = pn_bind(m, "v.patch");   q->patch_b = pn_bind(m, "v.patch_b");
-    q->pos   = pn_bind(m, "v.pos");
+    if (!q->px || !q->merge || !q->side || !(q->theta > 0.0f))
+        pn_die("%s: invalid vision patch, merge, position or rope geometry", m->hdr.name);
+    uint32_t px2 = pn_u32_mul(m, q->px, q->px, "vision patch area");
+    uint32_t patch_cols = pn_u32_mul(m, 3, px2, "vision patch width");
+    uint32_t pos_rows = pn_u32_mul(m, q->side, q->side, "vision position rows");
+    q->patch = pn_bind_matrix(m, "v.patch", v->hidden, patch_cols);
+    q->patch_b = pn_bind_vector(m, "v.patch_b", v->hidden);
+    q->pos = pn_bind_f32_matrix(m, "v.pos", pos_rows, v->hidden);
     pn_vit_bind_merger(m, v, &q->mg, q->merge);
-    uint32_t H = v->hidden;
-    if (q->patch.rows != H || q->patch.cols != 3 * q->px * q->px
-        || q->pos.rows != q->side * q->side || q->pos.cols != H || q->pos.type != PN_F32)
-        pn_die("%s: the vision tower's patch or position tensors are not the shapes its "
-               "v.* params say", m->hdr.name);
     if (v->head_dim % 4)
         pn_die("%s: a %u-lane vision head does not split into two rotary axes",
                m->hdr.name, v->head_dim);
     pn_vit_norm_table(m, q->norm);
     v->enc.widest = pn_max_u32(v->enc.widest, q->patch.cols);
-    v->multiple = q->px * q->merge;
+    v->multiple = pn_u32_mul(m, q->px, q->merge, "vision input multiple");
     v->resize = "smart_resize";
     v->own = q;
 }
@@ -129,7 +130,8 @@ static void pos_rows(void *ud, uint32_t i0, uint32_t i1) {
  * transformers' float32 ones. */
 static float *qv_rope(const qv_own *q, uint32_t n, uint32_t pw, uint32_t hd) {
     uint32_t half = hd / 2, quarter = hd / 4;
-    float *tab = pn_alloc((size_t)n * hd * sizeof(float));
+    size_t values = pn_size_mul(n, hd, "vision rope table");
+    float *tab = pn_alloc(pn_size_mul(values, sizeof(float), "vision rope table"));
     float inv[PN_MAX_HEAD_DIM / 4];
     for (uint32_t k = 0; k < quarter; k++)
         inv[k] = (float)(1.0 / pow((double)q->theta, (double)(2 * k) / (double)half));
@@ -152,11 +154,12 @@ static int qv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
     uint32_t rw, rh, gh, gw;
     if (qv_grid(m, img->w, img->h, &rw, &rh, &gh, &gw)) return -1;
     if (v->head_dim > PN_MAX_HEAD_DIM) pn_die("vision head %u", v->head_dim);
-    const uint32_t P = q->px, M = q->merge, H = v->hidden, PP = 3 * P * P;
+    const uint32_t P = q->px, M = q->merge, H = v->hidden, PP = q->patch.cols;
     const uint32_t ph = rh / P, pw = rw / P, n = ph * pw;
 
     /* 1. the pixels the tower sees, and their digest */
-    uint8_t *px = pn_alloc((size_t)rw * rh * 3);
+    size_t pixels = pn_size_mul(rw, rh, "resized image");
+    uint8_t *px = pn_alloc(pn_size_mul(pixels, 3, "resized image"));
     pn_image_resize(img->rgb, img->w, img->h, px, rw, rh);
     out->digest = pn_image_digest(px, rw, rh);
 
@@ -167,7 +170,8 @@ static int qv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
 
     /* 3. the embedding: patches through the linear, plus the position */
     pn_ctx *c = pn_vision_ctx(v, n);
-    float *X = pn_alloc((size_t)n * H * sizeof(float));
+    size_t x_values = pn_size_mul(n, H, "vision activations");
+    float *X = pn_alloc(pn_size_mul(x_values, sizeof(float), "vision activations"));
     pn_vit_embed(c, X, patches, n, &q->patch, &q->patch_b);
     free(patches);
     pos_job pj = { q, X, ph, pw, H };
@@ -183,8 +187,8 @@ static int qv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
     /* 5. the merger: norm every patch, read each 2 x 2 group's four rows as
      * one, fc1, GELU (the erf form: nn.GELU() in the checkpoint), fc2 */
     const uint32_t nt = n / (M * M);
-    out->rows = malloc((size_t)nt * m->hidden * sizeof(float));
-    if (!out->rows) pn_die("vision: out of memory for %u image tokens", nt);
+    size_t out_values = pn_size_mul(nt, m->hidden, "vision output");
+    out->rows = pn_alloc(pn_size_mul(out_values, sizeof(float), "vision output"));
     pn_vit_merge(c, v, &q->mg, X, n, M, out->rows);
     if (pn_vision_tap) pn_vision_tap("merged", out->rows, nt, m->hidden);
     out->n = nt;

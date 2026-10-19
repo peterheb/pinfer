@@ -236,6 +236,12 @@ typedef struct {
     uint64_t nbytes;
 } pn_tensor_desc;
 
+/* Validate every byte-derived extent before the loader forms a pointer into
+ * the mapping.  This includes the tokenizer's nested tables and every tensor
+ * payload.  `why` receives a short reason and the function returns 0 on a
+ * malformed file; a valid file returns 1. */
+int pn_pnf_validate(const void *file, size_t size, char *why, size_t why_size);
+
 /* Parameter keys. Every arch reads the common set; the rest are per arch and
  * the arch module dies on a missing one.
  *

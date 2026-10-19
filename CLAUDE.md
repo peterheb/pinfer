@@ -80,6 +80,10 @@ CPU, never as a requirement.
   run through WSL.
 - Engine refactors should also compare output hashes before and after
   (logits, embed, rerank) on real models.
+- File formats and other untrusted inputs follow
+  [`docs/MEMORY_SAFETY.md`](docs/MEMORY_SAFETY.md). New parsers, tensor
+  bindings and file-derived allocations must use its checked extent, shape
+  and size-arithmetic patterns and add malformed-input coverage.
 
 ## Working
 

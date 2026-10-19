@@ -140,14 +140,36 @@ pn_tensor pn_vision_bind_layer(pn_model *m, uint32_t l, const char *leaf) {
     return pn_bind(m, nm);
 }
 
+static void vision_layer_name(char nm[64], uint32_t l, const char *leaf) {
+    int n = snprintf(nm, 64, "v.l%u.%s", l, leaf);
+    if (n < 0 || n >= 64) pn_die("vision layer tensor name is too long");
+}
+
+pn_tensor pn_vision_bind_layer_vector(pn_model *m, uint32_t l, const char *leaf, uint32_t n) {
+    char nm[64]; vision_layer_name(nm, l, leaf);
+    return pn_bind_vector(m, nm, n);
+}
+
+pn_tensor pn_vision_bind_layer_matrix(pn_model *m, uint32_t l, const char *leaf,
+                                      uint32_t rows, uint32_t cols) {
+    char nm[64]; vision_layer_name(nm, l, leaf);
+    return pn_bind_matrix(m, nm, rows, cols);
+}
+
+pn_tensor pn_vision_bind_layer_f32_matrix(pn_model *m, uint32_t l, const char *leaf,
+                                          uint32_t rows, uint32_t cols) {
+    char nm[64]; vision_layer_name(nm, l, leaf);
+    return pn_bind_f32_matrix(m, nm, rows, cols);
+}
+
 /* The v.* params every tower has, and the tower as a model a context can be
  * built over: its own layer count, widths and per-layer attention shapes;
  * the file's mapping. The block's bind adds the tensors. */
 static void bind_tower(pn_model *m, pn_vision *v) {
     pn_model *e = &v->enc;
     uint32_t L = pn_param_u32(m, "v.n_layers");
-    if (L > PN_MAX_LAYERS) pn_die("%s: a %u-block vision tower, this build holds %u",
-                                  m->hdr.name, L, PN_MAX_LAYERS);
+    if (!L || L > PN_MAX_LAYERS) pn_die("%s: a %u-block vision tower, this build holds 1..%u",
+                                        m->hdr.name, L, PN_MAX_LAYERS);
     v->hidden       = pn_param_u32(m, "v.hidden");
     v->n_heads      = pn_param_u32(m, "v.n_heads");
     v->intermediate = pn_param_u32(m, "v.intermediate");
@@ -155,9 +177,12 @@ static void bind_tower(pn_model *m, pn_vision *v) {
     v->eps          = pn_param_f32(m, "v.eps");
     v->file_budget  = pn_param_u32(m, "v.max_tokens");
     v->min_tokens   = pn_param_u32(m, "v.min_tokens");
-    if (!v->n_heads || v->hidden % v->n_heads)
+    if (!v->hidden || !v->intermediate || !v->n_heads || v->hidden % v->n_heads)
         pn_die("%s: vision hidden %u over %u heads", m->hdr.name, v->hidden, v->n_heads);
     v->head_dim = v->hidden / v->n_heads;
+    if (v->head_dim > PN_MAX_HEAD_DIM || !(v->eps > 0.0f) || !isfinite(v->eps)
+        || v->act > PN_ACT_GELU_TANH || !v->file_budget || v->min_tokens > v->file_budget)
+        pn_die("%s: invalid vision geometry, epsilon, activation or token budget", m->hdr.name);
 
     e->hdr = m->hdr;
     e->map = m->map;
@@ -197,7 +222,8 @@ pn_ctx *pn_vision_ctx(pn_vision *v, uint32_t n) {
 void pn_vit_forward(pn_vision *v, pn_ctx *c, float *X, uint32_t n, const float *rope) {
     const uint32_t H = v->hidden, C = c->chunk, nh = v->n_heads, hd = v->head_dim;
     const pn_vit_block *B = v->arch->block;
-    float *Q = pn_alloc((size_t)n * H * sizeof(float));
+    size_t qn = pn_size_mul(n, H, "vision query buffer");
+    float *Q = pn_alloc(pn_size_mul(qn, sizeof(float), "vision query buffer"));
     float *k = c->s[1], *val = c->s[2], *att = c->s[3];
     c->bidir_n = n;
     /* pn_rope reads row p0 + t of the table, so a table whose row t is
@@ -235,21 +261,27 @@ void pn_vit_forward(pn_vision *v, pn_ctx *c, float *X, uint32_t n, const float *
 /* ------------------------------------------------- the pre-norm block -- */
 
 static void prenorm_bind(pn_model *m, pn_vision *v) {
-    pn_vit_layer *Ls = pn_alloc((size_t)v->enc.n_layers * sizeof(pn_vit_layer));
+    pn_vit_layer *Ls = pn_alloc(pn_size_mul(v->enc.n_layers, sizeof(pn_vit_layer),
+                                            "vision layers"));
     for (uint32_t l = 0; l < v->enc.n_layers; l++) {
         pn_vit_layer *y = &Ls[l];
-        y->ln1 = pn_vision_bind_layer(m, l, "ln1");  y->ln1_b = pn_vision_bind_layer(m, l, "ln1_b");
-        y->q   = pn_vision_bind_layer(m, l, "q");    y->q_b   = pn_vision_bind_layer(m, l, "q_b");
-        y->k   = pn_vision_bind_layer(m, l, "k");    y->k_b   = pn_vision_bind_layer(m, l, "k_b");
-        y->v   = pn_vision_bind_layer(m, l, "v");    y->v_b   = pn_vision_bind_layer(m, l, "v_b");
-        y->o   = pn_vision_bind_layer(m, l, "o");    y->o_b   = pn_vision_bind_layer(m, l, "o_b");
-        y->ln2 = pn_vision_bind_layer(m, l, "ln2");  y->ln2_b = pn_vision_bind_layer(m, l, "ln2_b");
-        y->fc1 = pn_vision_bind_layer(m, l, "fc1");  y->fc1_b = pn_vision_bind_layer(m, l, "fc1_b");
-        y->fc2 = pn_vision_bind_layer(m, l, "fc2");  y->fc2_b = pn_vision_bind_layer(m, l, "fc2_b");
-        if (y->q.rows != v->hidden || y->q.cols != v->hidden
-            || y->fc1.rows != v->intermediate || y->fc2.cols != v->intermediate)
-            pn_die("%s: vision block %u is not %u wide with an MLP of %u",
-                   m->hdr.name, l, v->hidden, v->intermediate);
+        uint32_t H = v->hidden, I = v->intermediate;
+        y->ln1 = pn_vision_bind_layer_vector(m, l, "ln1", H);
+        y->ln1_b = pn_vision_bind_layer_vector(m, l, "ln1_b", H);
+        y->q = pn_vision_bind_layer_matrix(m, l, "q", H, H);
+        y->q_b = pn_vision_bind_layer_vector(m, l, "q_b", H);
+        y->k = pn_vision_bind_layer_matrix(m, l, "k", H, H);
+        y->k_b = pn_vision_bind_layer_vector(m, l, "k_b", H);
+        y->v = pn_vision_bind_layer_matrix(m, l, "v", H, H);
+        y->v_b = pn_vision_bind_layer_vector(m, l, "v_b", H);
+        y->o = pn_vision_bind_layer_matrix(m, l, "o", H, H);
+        y->o_b = pn_vision_bind_layer_vector(m, l, "o_b", H);
+        y->ln2 = pn_vision_bind_layer_vector(m, l, "ln2", H);
+        y->ln2_b = pn_vision_bind_layer_vector(m, l, "ln2_b", H);
+        y->fc1 = pn_vision_bind_layer_matrix(m, l, "fc1", I, H);
+        y->fc1_b = pn_vision_bind_layer_vector(m, l, "fc1_b", I);
+        y->fc2 = pn_vision_bind_layer_matrix(m, l, "fc2", H, I);
+        y->fc2_b = pn_vision_bind_layer_vector(m, l, "fc2_b", H);
     }
     v->layers = Ls;
     v->enc.main_type = Ls[0].fc1.type;
@@ -319,8 +351,11 @@ void pn_vit_norm_table(pn_model *m, float norm[3][256]) {
 
 float *pn_vit_patches(const uint8_t *px, uint32_t rw, uint32_t rh, uint32_t P, uint32_t M,
                       const float norm[3][256]) {
-    const uint32_t pw = rw / P, n = (rh / P) * pw, PP = 3 * P * P;
-    float *patches = pn_alloc((size_t)n * PP * sizeof(float));
+    const uint32_t pw = rw / P, n = (rh / P) * pw;
+    size_t PP = pn_size_mul(3, P, "vision patch width");
+    PP = pn_size_mul(PP, P, "vision patch width");
+    size_t values = pn_size_mul(n, PP, "vision patches");
+    float *patches = pn_alloc(pn_size_mul(values, sizeof(float), "vision patches"));
     for (uint32_t i = 0; i < n; i++) {
         uint32_t r, c;
         pn_vit_patch_rc(i, pw, M, &r, &c);
@@ -346,16 +381,22 @@ void pn_vit_embed(pn_ctx *c, float *X, const float *patches, uint32_t n,
 }
 
 void pn_vit_bind_merger(pn_model *m, pn_vision *v, pn_vit_merger *g, uint32_t M) {
-    g->ln  = pn_bind(m, "v.merge_ln");  g->ln_b  = pn_bind(m, "v.merge_ln_b");
-    g->fc1 = pn_bind(m, "v.merge_fc1"); g->fc1_b = pn_bind(m, "v.merge_fc1_b");
-    g->fc2 = pn_bind(m, "v.merge_fc2"); g->fc2_b = pn_bind(m, "v.merge_fc2_b");
-    uint32_t wide = M * M * v->hidden;
-    if (pn_param_u32(m, "v.out_hidden") != m->hidden || g->fc2.rows != m->hidden)
+    if (!M) pn_die("%s: vision merge factor is zero", m->hdr.name);
+    uint32_t cells = pn_u32_mul(m, M, M, "vision merge area");
+    uint32_t wide = pn_u32_mul(m, cells, v->hidden, "vision merger input width");
+    g->ln = pn_bind_vector(m, "v.merge_ln", v->hidden);
+    g->ln_b = pn_bind_vector(m, "v.merge_ln_b", v->hidden);
+    g->fc1 = pn_bind(m, "v.merge_fc1");
+    if (g->fc1.cols != wide)
+        pn_die("%s: vision merger takes %u-wide rows, not %u x %u patches of %u",
+               m->hdr.name, g->fc1.cols, M, M, v->hidden);
+    uint32_t mid = g->fc1.rows;
+    g->fc1_b = pn_bind_vector(m, "v.merge_fc1_b", mid);
+    g->fc2 = pn_bind_matrix(m, "v.merge_fc2", m->hidden, mid);
+    g->fc2_b = pn_bind_vector(m, "v.merge_fc2_b", m->hidden);
+    if (pn_param_u32(m, "v.out_hidden") != m->hidden)
         pn_die("%s: the vision merger writes %u-wide rows into a %u-wide text model",
                m->hdr.name, g->fc2.rows, m->hidden);
-    if (g->fc1.cols != wide || g->fc2.cols != g->fc1.rows)
-        pn_die("%s: the vision merger takes %u-wide rows, not %u x %u patches of %u",
-               m->hdr.name, g->fc1.cols, M, M, v->hidden);
     /* the merger's rows are the widest activation the tower has */
     v->enc.max_act = pn_max_u32(v->enc.max_act,
                                 pn_max_u32(wide, pn_max_u32(g->fc1.rows, m->hidden)));
@@ -365,7 +406,8 @@ void pn_vit_bind_merger(pn_model *m, pn_vision *v, pn_vit_merger *g, uint32_t M)
 void pn_vit_merge(pn_ctx *c, const pn_vision *v, const pn_vit_merger *g, float *X,
                   uint32_t n, uint32_t M, float *out) {
     pn_layernorm(c, X, X, &g->ln, &g->ln_b, n, v->hidden, v->eps);
-    const uint32_t wide = M * M * v->hidden, nt = n / (M * M), D = g->fc2.rows;
+    const uint32_t wide = g->fc1.cols, cells = M * M;
+    const uint32_t nt = n / cells, D = g->fc2.rows;
     for (uint32_t r0 = 0; r0 < nt; r0 += c->chunk) {
         uint32_t T = nt - r0 < c->chunk ? nt - r0 : c->chunk;
         float *o = out + (size_t)r0 * D;

@@ -93,57 +93,71 @@ static void gemma4_bind(pn_model *m) {
     gemma4_cfg *g = &g_cfg;
     g->n_heads  = pn_param_u32(m, "n_heads");
     g->ple_dim  = pn_param_u32(m, "ple_dim");
-    g->ple_norm = pn_bind(m, "ple_norm");
+    if (!g->n_heads || !g->ple_dim)
+        pn_die("%s: invalid head count or PLE width", m->hdr.name);
+    g->ple_norm = pn_bind_vector(m, "ple_norm", g->ple_dim);
     uint32_t window = pn_param_u32(m, "sliding_window");
     uint32_t hd_s = pn_param_u32(m, "head_dim"), kv_s = pn_param_u32(m, "n_kv_heads");
     uint32_t hd_f = pn_param_u32(m, "head_dim_full"), kv_f = pn_param_u32(m, "n_kv_heads_full");
+    if (!hd_s || !hd_f || !kv_s || !kv_f || g->n_heads % kv_s || g->n_heads % kv_f
+        || hd_s > PN_MAX_HEAD_DIM || hd_f > PN_MAX_HEAD_DIM)
+        pn_die("%s: invalid attention geometry", m->hdr.name);
     uint32_t rope_s = pn_add_rope(m, pn_param_f32(m, "rope_theta_sliding"), hd_s);
     uint32_t rope_f = pn_add_rope(m, pn_param_f32(m, "rope_theta_full"),
                                   pn_param_u32_or(m, "rope_dim_full", hd_f));
 
     memset(&g->ple_table, 0, sizeof g->ple_table);
+    uint32_t ple_width = pn_u32_mul(m, m->n_layers, g->ple_dim, "PLE table width");
     if (pn_has_tensor(m, "ple_table")) {
         g->ple_table = pn_bind_cold(m, "ple_table");
-        if (g->ple_table.cols != m->n_layers * g->ple_dim)
+        if (g->ple_table.rows < m->vocab || g->ple_table.cols != ple_width)
             pn_die("%s: ple_table is %u wide, not %u layers of %u",
                    m->hdr.name, g->ple_table.cols, m->n_layers, g->ple_dim);
     }
 
-    gemma4_layer *L = pn_alloc((size_t)m->n_layers * sizeof(gemma4_layer));
+    gemma4_layer *L = pn_alloc(pn_size_mul(m->n_layers, sizeof(gemma4_layer),
+                                           "Gemma 4 layers"));
     m->layers = L;
     uint32_t widest_ffn = 0;
     for (uint32_t l = 0; l < m->n_layers; l++) {
         char key[32];
         snprintf(key, sizeof key, "l%u.kv_from", l);
         uint32_t from = pn_param_u32_or(m, key, l);
-        L[l].attn_norm      = pn_bind_layer(m, l, "attn_norm");
-        L[l].wq             = pn_bind_layer(m, l, "wq");
-        L[l].q_norm         = pn_bind_layer(m, l, "q_norm");
-        if (from == l) {                 /* a layer that writes its own K and V */
-            L[l].wk         = pn_bind_layer(m, l, "wk");
-            L[l].wv         = pn_bind_layer(m, l, "wv");
-            L[l].k_norm     = pn_bind_layer(m, l, "k_norm");
-            L[l].v_norm     = pn_bind_layer(m, l, "v_norm");
-        }
-        L[l].wo             = pn_bind_layer(m, l, "wo");
-        L[l].post_attn_norm = pn_bind_layer(m, l, "post_attn_norm");
-        L[l].ffn_norm       = pn_bind_layer(m, l, "ffn_norm");
-        L[l].w_gate         = pn_bind_layer(m, l, "w_gate");
-        L[l].w_up           = pn_bind_layer(m, l, "w_up");
-        L[l].w_down         = pn_bind_layer(m, l, "w_down");
-        L[l].post_ffn_norm  = pn_bind_layer(m, l, "post_ffn_norm");
-        L[l].ple_proj       = pn_bind_layer(m, l, "ple_proj");
-        L[l].ple_gate       = pn_bind_layer(m, l, "ple_gate");
-        L[l].ple_up         = pn_bind_layer(m, l, "ple_up");
-        L[l].post_ple_norm  = pn_bind_layer(m, l, "post_ple_norm");
-        L[l].scalar = *(const float *)pn_bind_layer(m, l, "scalar").data;
-        widest_ffn = pn_max_u32(widest_ffn, L[l].w_gate.rows);
-
         uint32_t kind = pn_param_layer_u32(m, l, "kind");
         if (kind != PN_KIND_ATTN && kind != PN_KIND_SLIDING)
             pn_die("%s: layer %u has kind %u, gemma4 knows 0 (full) and 1 (sliding)",
                    m->hdr.name, l, kind);
         int sliding = kind == PN_KIND_SLIDING;
+        uint32_t hd = sliding ? hd_s : hd_f, kv = sliding ? kv_s : kv_f;
+        uint32_t q_dim = pn_u32_mul(m, g->n_heads, hd, "query width");
+        uint32_t kv_dim = pn_u32_mul(m, kv, hd, "key/value width");
+
+        L[l].attn_norm      = pn_bind_layer_vector(m, l, "attn_norm", m->hidden);
+        L[l].wq             = pn_bind_layer_matrix(m, l, "wq", q_dim, m->hidden);
+        L[l].q_norm         = pn_bind_layer_vector(m, l, "q_norm", hd);
+        if (from == l) {                 /* a layer that writes its own K and V */
+            L[l].wk         = pn_bind_layer_matrix(m, l, "wk", kv_dim, m->hidden);
+            L[l].wv         = pn_bind_layer_matrix(m, l, "wv", kv_dim, m->hidden);
+            L[l].k_norm     = pn_bind_layer_vector(m, l, "k_norm", hd);
+            L[l].v_norm     = pn_bind_layer_vector(m, l, "v_norm", hd);
+        }
+        L[l].wo             = pn_bind_layer_matrix(m, l, "wo", m->hidden, q_dim);
+        L[l].post_attn_norm = pn_bind_layer_vector(m, l, "post_attn_norm", m->hidden);
+        L[l].ffn_norm       = pn_bind_layer_vector(m, l, "ffn_norm", m->hidden);
+        L[l].w_gate         = pn_bind_layer(m, l, "w_gate");
+        if (L[l].w_gate.cols != m->hidden)
+            pn_die("%s: layer %u MLP gate has %u columns, expected %u",
+                   m->hdr.name, l, L[l].w_gate.cols, m->hidden);
+        uint32_t inter = L[l].w_gate.rows;
+        L[l].w_up           = pn_bind_layer_matrix(m, l, "w_up", inter, m->hidden);
+        L[l].w_down         = pn_bind_layer_matrix(m, l, "w_down", m->hidden, inter);
+        L[l].post_ffn_norm  = pn_bind_layer_vector(m, l, "post_ffn_norm", m->hidden);
+        L[l].ple_proj       = pn_bind_layer_matrix(m, l, "ple_proj", g->ple_dim, m->hidden);
+        L[l].ple_gate       = pn_bind_layer_matrix(m, l, "ple_gate", g->ple_dim, m->hidden);
+        L[l].ple_up         = pn_bind_layer_matrix(m, l, "ple_up", m->hidden, g->ple_dim);
+        L[l].post_ple_norm  = pn_bind_layer_vector(m, l, "post_ple_norm", m->hidden);
+        L[l].scalar = *(const float *)pn_bind_layer_vector(m, l, "scalar", 1).data;
+        widest_ffn = pn_max_u32(widest_ffn, L[l].w_gate.rows);
         m->geom[l].kind       = PN_LAYER_ATTN;
         m->geom[l].n_heads    = g->n_heads;
         m->geom[l].n_kv_heads = sliding ? kv_s : kv_f;
@@ -153,14 +167,15 @@ static void gemma4_bind(pn_model *m) {
         m->geom[l].kv_from    = from;
     }
 
-    uint32_t q_dim = g->n_heads * (hd_s > hd_f ? hd_s : hd_f);
+    uint32_t q_dim = pn_u32_mul(m, g->n_heads, hd_s > hd_f ? hd_s : hd_f,
+                                "maximum query width");
     m->max_act = pn_max_u32(pn_max_u32(m->hidden, q_dim), widest_ffn);
     m->widest  = m->max_act;
     /* token_ple looks the table's rows up into s[0], n_layers * ple_dim wide.
      * E2B's double-width MLP (12288) covered its 8960; E4B's 10240 does not
      * cover its 10752. It is a lookup, not a matmul input, so widest stays. */
     if (g->ple_table.data)
-        m->max_act = pn_max_u32(m->max_act, m->n_layers * g->ple_dim);
+        m->max_act = pn_max_u32(m->max_act, ple_width);
 }
 
 /* The token-table rows of the chunk's T columns, looked up once at layer 0
@@ -170,7 +185,9 @@ static void token_ple(pn_ctx *c, uint32_t T) {
     uint32_t L = c->m->n_layers, D = g->ple_dim;
     if (T > g->tok_ple_cols) {
         free(g->tok_ple);
-        g->tok_ple = pn_alloc((size_t)L * T * D * sizeof(float));
+        size_t n = pn_size_mul(L, T, "token PLE buffer");
+        n = pn_size_mul(n, D, "token PLE buffer");
+        g->tok_ple = pn_alloc(pn_size_mul(n, sizeof(float), "token PLE buffer"));
         g->tok_ple_cols = T;
     }
     float *rows = c->s[0];                     /* [T][L * D] */
@@ -197,7 +214,9 @@ static void gemma4_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
     if (l == 0) {
         if (base + T > g->x0_rows) {
             g->x0_rows = base + T;
-            g->x0 = realloc(g->x0, g->x0_rows * H * sizeof(float));
+            size_t n = pn_size_mul(g->x0_rows, H, "PLE input buffer");
+            size_t bytes = pn_size_mul(n, sizeof(float), "PLE input buffer");
+            g->x0 = realloc(g->x0, bytes);
             if (!g->x0) pn_die("gemma4: out of memory for the PLE inputs");
         }
         memcpy(g->x0 + base * H, c->x, (size_t)T * H * sizeof(float));

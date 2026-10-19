@@ -9,6 +9,7 @@
 #include <stdarg.h>
 #include <string.h>
 #include <dirent.h>
+#include <stdint.h>
 
 const char *pn_backend_name = PN_BACKEND;
 
@@ -41,6 +42,16 @@ void pn_die(const char *fmt, ...) {
     fputc('\n', stderr);
     va_end(ap);
     exit(1);
+}
+
+size_t pn_size_add(size_t a, size_t b, const char *what) {
+    if (b > SIZE_MAX - a) pn_die("%s size overflows", what);
+    return a + b;
+}
+
+size_t pn_size_mul(size_t a, size_t b, const char *what) {
+    if (a && b > SIZE_MAX / a) pn_die("%s size overflows", what);
+    return a * b;
 }
 
 static int g_nthreads = 0;

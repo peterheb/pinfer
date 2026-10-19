@@ -47,8 +47,11 @@ static void spark_bind(pn_model *m) {
     g->n_kv_heads   = pn_param_u32(m, "n_kv_heads");
     g->head_dim     = pn_param_u32(m, "head_dim");
     g->intermediate = pn_param_u32(m, "intermediate");
-    g->q_dim        = g->n_heads * g->head_dim;
-    g->kv_dim       = g->n_kv_heads * g->head_dim;
+    if (!g->n_heads || !g->n_kv_heads || !g->head_dim || !g->intermediate
+        || g->n_heads % g->n_kv_heads || g->head_dim > PN_MAX_HEAD_DIM)
+        pn_die("%s: invalid attention or MLP geometry", m->hdr.name);
+    g->q_dim        = pn_u32_mul(m, g->n_heads, g->head_dim, "query width");
+    g->kv_dim       = pn_u32_mul(m, g->n_kv_heads, g->head_dim, "key/value width");
 
     uint32_t window = pn_param_u32(m, "sliding_window");
     uint32_t rope_full =
@@ -58,19 +61,19 @@ static void spark_bind(pn_model *m) {
         pn_add_rope(m, pn_param_f32(m, "rope_theta_sliding"),
                     rotary_dim(g->head_dim, pn_param_f32(m, "rotary_sliding")));
 
-    spark_layer *L = pn_alloc((size_t)m->n_layers * sizeof(spark_layer));
+    spark_layer *L = pn_alloc(pn_size_mul(m->n_layers, sizeof(spark_layer), "spark layers"));
     m->layers = L;
     for (uint32_t l = 0; l < m->n_layers; l++) {
-        L[l].attn_norm = pn_bind_layer(m, l, "attn_norm");
-        L[l].wq        = pn_bind_layer(m, l, "wq");
-        L[l].wk        = pn_bind_layer(m, l, "wk");
-        L[l].wv        = pn_bind_layer(m, l, "wv");
-        L[l].gate      = pn_bind_layer(m, l, "gate");
-        L[l].wo        = pn_bind_layer(m, l, "wo");
-        L[l].ffn_norm  = pn_bind_layer(m, l, "ffn_norm");
-        L[l].w_gate    = pn_bind_layer(m, l, "w_gate");
-        L[l].w_up      = pn_bind_layer(m, l, "w_up");
-        L[l].w_down    = pn_bind_layer(m, l, "w_down");
+        L[l].attn_norm = pn_bind_layer_vector(m, l, "attn_norm", m->hidden);
+        L[l].wq        = pn_bind_layer_matrix(m, l, "wq", g->q_dim, m->hidden);
+        L[l].wk        = pn_bind_layer_matrix(m, l, "wk", g->kv_dim, m->hidden);
+        L[l].wv        = pn_bind_layer_matrix(m, l, "wv", g->kv_dim, m->hidden);
+        L[l].gate      = pn_bind_layer_f32_matrix(m, l, "gate", g->n_heads, m->hidden);
+        L[l].wo        = pn_bind_layer_matrix(m, l, "wo", m->hidden, g->q_dim);
+        L[l].ffn_norm  = pn_bind_layer_vector(m, l, "ffn_norm", m->hidden);
+        L[l].w_gate    = pn_bind_layer_matrix(m, l, "w_gate", g->intermediate, m->hidden);
+        L[l].w_up      = pn_bind_layer_matrix(m, l, "w_up", g->intermediate, m->hidden);
+        L[l].w_down    = pn_bind_layer_matrix(m, l, "w_down", m->hidden, g->intermediate);
 
         uint32_t kind = pn_param_layer_u32(m, l, "kind");
         if (kind != PN_KIND_ATTN && kind != PN_KIND_SLIDING)

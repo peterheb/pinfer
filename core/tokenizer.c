@@ -160,8 +160,10 @@ static void cp_index(pn_tokenizer *t) {
         if (pass) {
             t->cp_cap = 1;
             while (t->cp_cap < count * 2) t->cp_cap <<= 1;
-            t->cp_key = pn_alloc((size_t)t->cp_cap * 4);
-            t->cp_id  = pn_alloc((size_t)t->cp_cap * 4);
+            t->cp_key = pn_alloc(pn_size_mul(t->cp_cap, sizeof *t->cp_key,
+                                              "tokenizer codepoint index"));
+            t->cp_id  = pn_alloc(pn_size_mul(t->cp_cap, sizeof *t->cp_id,
+                                              "tokenizer codepoint index"));
         }
         for (uint32_t id = 0; id < t->h->n_vocab; id++) {
             if (t->flags[id] & (PN_TF_ADDED | PN_TF_BYTE)) continue;
@@ -227,13 +229,14 @@ pn_tokenizer *pn_tok_load(const void *blob, size_t size, uint32_t pretok_id) {
 
     t->mcap = 1;
     while (t->mcap < h->n_merges * 2) t->mcap <<= 1;
-    t->mk = pn_alloc((size_t)t->mcap * 8);
-    t->mv = pn_alloc((size_t)t->mcap * 4);
+    t->mk = pn_alloc(pn_size_mul(t->mcap, sizeof *t->mk, "tokenizer merge index"));
+    t->mv = pn_alloc(pn_size_mul(t->mcap, sizeof *t->mv, "tokenizer merge index"));
     for (uint32_t r = 0; r < h->n_merges; r++)
         mk_put(t, mk_key(t->merges[r].a, t->merges[r].b), r);
 
     /* added tokens arrive sorted longest-first; preserve that per bucket */
-    t->added_next = pn_alloc((size_t)(h->n_added ? h->n_added : 1) * sizeof(int32_t));
+    t->added_next = pn_alloc(pn_size_mul(h->n_added ? h->n_added : 1,
+                                         sizeof *t->added_next, "added-token index"));
     for (int32_t i = (int32_t)h->n_added - 1; i >= 0; i--) {
         uint32_t n; const uint8_t *b = tok_bytes(t, t->added[i], &n);
         if (!n) { t->added_next[i] = -1; continue; }

@@ -33,26 +33,31 @@ static void lfm2_bind(pn_model *m) {
     g->n_kv_heads   = pn_param_u32(m, "n_kv_heads");
     g->head_dim     = pn_param_u32(m, "head_dim");
     g->intermediate = pn_param_u32(m, "intermediate");
-    g->q_dim        = g->n_heads * g->head_dim;
-    g->kv_dim       = g->n_kv_heads * g->head_dim;
+    if (!g->n_heads || !g->n_kv_heads || !g->head_dim || !g->intermediate
+        || g->n_heads % g->n_kv_heads || g->head_dim > PN_MAX_HEAD_DIM)
+        pn_die("%s: invalid attention or MLP geometry", m->hdr.name);
+    g->q_dim        = pn_u32_mul(m, g->n_heads, g->head_dim, "query width");
+    g->kv_dim       = pn_u32_mul(m, g->n_kv_heads, g->head_dim, "key/value width");
     g->rope = pn_add_rope(m, pn_param_f32(m, "rope_theta"), g->head_dim);
     uint32_t conv_width = pn_param_u32(m, "conv_width");
+    if (!conv_width) pn_die("%s: conv_width is zero", m->hdr.name);
+    uint32_t conv_dim = pn_u32_mul(m, 3, m->hidden, "convolution projection width");
 
-    lfm2_layer *L = pn_alloc((size_t)m->n_layers * sizeof(lfm2_layer));
+    lfm2_layer *L = pn_alloc(pn_size_mul(m->n_layers, sizeof(lfm2_layer), "LFM2 layers"));
     m->layers = L;
     for (uint32_t l = 0; l < m->n_layers; l++) {
         uint32_t kind = pn_param_layer_u32(m, l, "kind");
 
         /* The operator norm carries the attention layers' name on every layer:
          * one canonical name for the thing in that position of the block. */
-        L[l].op_norm = pn_bind_layer(m, l, "attn_norm");
+        L[l].op_norm = pn_bind_layer_vector(m, l, "attn_norm", m->hidden);
         if (kind == PN_KIND_ATTN) {
-            L[l].wq     = pn_bind_layer(m, l, "wq");
-            L[l].wk     = pn_bind_layer(m, l, "wk");
-            L[l].wv     = pn_bind_layer(m, l, "wv");
-            L[l].wo     = pn_bind_layer(m, l, "wo");
-            L[l].q_norm = pn_bind_layer(m, l, "q_norm");
-            L[l].k_norm = pn_bind_layer(m, l, "k_norm");
+            L[l].wq     = pn_bind_layer_matrix(m, l, "wq", g->q_dim, m->hidden);
+            L[l].wk     = pn_bind_layer_matrix(m, l, "wk", g->kv_dim, m->hidden);
+            L[l].wv     = pn_bind_layer_matrix(m, l, "wv", g->kv_dim, m->hidden);
+            L[l].wo     = pn_bind_layer_matrix(m, l, "wo", m->hidden, g->q_dim);
+            L[l].q_norm = pn_bind_layer_vector(m, l, "q_norm", g->head_dim);
+            L[l].k_norm = pn_bind_layer_vector(m, l, "k_norm", g->head_dim);
 
             m->geom[l].kind       = PN_LAYER_ATTN;
             m->geom[l].n_heads    = g->n_heads;
@@ -61,9 +66,9 @@ static void lfm2_bind(pn_model *m) {
             m->geom[l].window     = 0;    /* the attention layers see everything */
             m->geom[l].rope       = g->rope;
         } else if (kind == PN_KIND_CONV) {
-            L[l].conv_in  = pn_bind_layer(m, l, "conv_in");
-            L[l].conv_w   = pn_bind_layer(m, l, "conv_w");
-            L[l].conv_out = pn_bind_layer(m, l, "conv_out");
+            L[l].conv_in  = pn_bind_layer_matrix(m, l, "conv_in", conv_dim, m->hidden);
+            L[l].conv_w   = pn_bind_layer_f32_matrix(m, l, "conv_w", m->hidden, conv_width);
+            L[l].conv_out = pn_bind_layer_matrix(m, l, "conv_out", m->hidden, m->hidden);
 
             m->geom[l].kind          = PN_LAYER_CONV;
             m->geom[l].conv_width    = conv_width;
@@ -73,15 +78,15 @@ static void lfm2_bind(pn_model *m) {
                    m->hdr.name, l, kind);
         }
 
-        L[l].ffn_norm = pn_bind_layer(m, l, "ffn_norm");
-        L[l].w_gate   = pn_bind_layer(m, l, "w_gate");
-        L[l].w_up     = pn_bind_layer(m, l, "w_up");
-        L[l].w_down   = pn_bind_layer(m, l, "w_down");
+        L[l].ffn_norm = pn_bind_layer_vector(m, l, "ffn_norm", m->hidden);
+        L[l].w_gate   = pn_bind_layer_matrix(m, l, "w_gate", g->intermediate, m->hidden);
+        L[l].w_up     = pn_bind_layer_matrix(m, l, "w_up", g->intermediate, m->hidden);
+        L[l].w_down   = pn_bind_layer_matrix(m, l, "w_down", m->hidden, g->intermediate);
     }
 
     /* The conv's in_proj is the widest output in the model: three gates at
      * hidden width, produced in one matmul. */
-    m->max_act = pn_max_u32(pn_max_u32(3 * m->hidden, g->intermediate), g->q_dim);
+    m->max_act = pn_max_u32(pn_max_u32(conv_dim, g->intermediate), g->q_dim);
     m->widest  = pn_max_u32(pn_max_u32(m->hidden, g->intermediate), g->q_dim);
 }
 

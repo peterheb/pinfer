@@ -96,6 +96,11 @@ void pn_vision_free(pn_model *m);
 
 /* A block's binding of layer l's tensor `leaf`: v.l<l>.<leaf>. */
 pn_tensor pn_vision_bind_layer(pn_model *m, uint32_t l, const char *leaf);
+pn_tensor pn_vision_bind_layer_vector(pn_model *m, uint32_t l, const char *leaf, uint32_t n);
+pn_tensor pn_vision_bind_layer_matrix(pn_model *m, uint32_t l, const char *leaf,
+                                      uint32_t rows, uint32_t cols);
+pn_tensor pn_vision_bind_layer_f32_matrix(pn_model *m, uint32_t l, const char *leaf,
+                                          uint32_t rows, uint32_t cols);
 
 /* A context for the tower over n patches; pn_ctx_release frees it and leaves
  * the pool to the text model's context. */

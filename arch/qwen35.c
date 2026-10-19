@@ -59,32 +59,40 @@ static void qwen35_bind(pn_model *m) {
     g->lin_v_heads  = pn_param_u32(m, "lin_v_heads");
     g->lin_k_dim    = pn_param_u32(m, "lin_k_dim");
     g->lin_v_dim    = pn_param_u32(m, "lin_v_dim");
-    g->q_dim   = g->n_heads * g->head_dim;
-    g->kv_dim  = g->n_kv_heads * g->head_dim;
-    g->key_dim = g->lin_k_heads * g->lin_k_dim;
-    g->val_dim = g->lin_v_heads * g->lin_v_dim;
-    g->conv_dim = 2 * g->key_dim + g->val_dim;
+    if (!g->n_heads || !g->n_kv_heads || !g->head_dim || !g->intermediate
+        || !g->lin_k_heads || !g->lin_v_heads || !g->lin_k_dim || !g->lin_v_dim
+        || g->n_heads % g->n_kv_heads || g->head_dim > PN_MAX_HEAD_DIM)
+        pn_die("%s: invalid attention, linear-attention or MLP geometry", m->hdr.name);
+    g->q_dim   = pn_u32_mul(m, g->n_heads, g->head_dim, "query width");
+    g->kv_dim  = pn_u32_mul(m, g->n_kv_heads, g->head_dim, "key/value width");
+    g->key_dim = pn_u32_mul(m, g->lin_k_heads, g->lin_k_dim, "linear key width");
+    g->val_dim = pn_u32_mul(m, g->lin_v_heads, g->lin_v_dim, "linear value width");
+    uint64_t conv_dim = (uint64_t)2 * g->key_dim + g->val_dim;
+    if (conv_dim > UINT32_MAX) pn_die("%s: linear convolution width overflows", m->hdr.name);
+    g->conv_dim = (uint32_t)conv_dim;
     if (g->lin_v_heads % g->lin_k_heads)
         pn_die("%s: %u value heads do not divide into %u key heads",
                m->hdr.name, g->lin_v_heads, g->lin_k_heads);
     g->rope = pn_add_rope(m, pn_param_f32(m, "rope_theta"),
                           pn_param_u32(m, "rope_dim"));
     uint32_t conv_width = pn_param_u32(m, "conv_width");
+    if (!conv_width) pn_die("%s: conv_width is zero", m->hdr.name);
 
-    qwen35_layer *L = pn_alloc((size_t)m->n_layers * sizeof(qwen35_layer));
+    qwen35_layer *L = pn_alloc(pn_size_mul(m->n_layers, sizeof(qwen35_layer),
+                                           "Qwen3.5 layers"));
     m->layers = L;
     for (uint32_t l = 0; l < m->n_layers; l++) {
         uint32_t kind = pn_param_layer_u32(m, l, "kind");
 
-        L[l].attn_norm = pn_bind_layer(m, l, "attn_norm");
+        L[l].attn_norm = pn_bind_layer_vector(m, l, "attn_norm", m->hidden);
         if (kind == PN_KIND_ATTN) {
-            L[l].wq        = pn_bind_layer(m, l, "wq");
-            L[l].wk        = pn_bind_layer(m, l, "wk");
-            L[l].wv        = pn_bind_layer(m, l, "wv");
-            L[l].wo        = pn_bind_layer(m, l, "wo");
-            L[l].q_norm    = pn_bind_layer(m, l, "q_norm");
-            L[l].k_norm    = pn_bind_layer(m, l, "k_norm");
-            L[l].attn_gate = pn_bind_layer(m, l, "attn_gate");
+            L[l].wq        = pn_bind_layer_matrix(m, l, "wq", g->q_dim, m->hidden);
+            L[l].wk        = pn_bind_layer_matrix(m, l, "wk", g->kv_dim, m->hidden);
+            L[l].wv        = pn_bind_layer_matrix(m, l, "wv", g->kv_dim, m->hidden);
+            L[l].wo        = pn_bind_layer_matrix(m, l, "wo", m->hidden, g->q_dim);
+            L[l].q_norm    = pn_bind_layer_vector(m, l, "q_norm", g->head_dim);
+            L[l].k_norm    = pn_bind_layer_vector(m, l, "k_norm", g->head_dim);
+            L[l].attn_gate = pn_bind_layer_matrix(m, l, "attn_gate", g->q_dim, m->hidden);
 
             m->geom[l].kind       = PN_LAYER_ATTN;
             m->geom[l].n_heads    = g->n_heads;
@@ -93,15 +101,15 @@ static void qwen35_bind(pn_model *m) {
             m->geom[l].window     = 0;   /* the attention layers are global */
             m->geom[l].rope       = g->rope;
         } else if (kind == PN_KIND_LINEAR) {
-            L[l].lin_qkv  = pn_bind_layer(m, l, "lin_qkv");
-            L[l].lin_z    = pn_bind_layer(m, l, "lin_z");
-            L[l].lin_b    = pn_bind_layer(m, l, "lin_b");
-            L[l].lin_a    = pn_bind_layer(m, l, "lin_a");
-            L[l].conv_w   = pn_bind_layer(m, l, "conv_w");
-            L[l].lin_A    = pn_bind_layer(m, l, "lin_A");
-            L[l].lin_dt   = pn_bind_layer(m, l, "lin_dt");
-            L[l].lin_norm = pn_bind_layer(m, l, "lin_norm");
-            L[l].lin_out  = pn_bind_layer(m, l, "lin_out");
+            L[l].lin_qkv  = pn_bind_layer_matrix(m, l, "lin_qkv", g->conv_dim, m->hidden);
+            L[l].lin_z    = pn_bind_layer_matrix(m, l, "lin_z", g->val_dim, m->hidden);
+            L[l].lin_b    = pn_bind_layer_f32_matrix(m, l, "lin_b", g->lin_v_heads, m->hidden);
+            L[l].lin_a    = pn_bind_layer_f32_matrix(m, l, "lin_a", g->lin_v_heads, m->hidden);
+            L[l].conv_w   = pn_bind_layer_f32_matrix(m, l, "conv_w", g->conv_dim, conv_width);
+            L[l].lin_A    = pn_bind_layer_vector(m, l, "lin_A", g->lin_v_heads);
+            L[l].lin_dt   = pn_bind_layer_vector(m, l, "lin_dt", g->lin_v_heads);
+            L[l].lin_norm = pn_bind_layer_vector(m, l, "lin_norm", g->lin_v_dim);
+            L[l].lin_out  = pn_bind_layer_matrix(m, l, "lin_out", m->hidden, g->val_dim);
 
             m->geom[l].kind          = PN_LAYER_LINEAR;
             m->geom[l].conv_width    = conv_width;
@@ -115,10 +123,10 @@ static void qwen35_bind(pn_model *m) {
                    "3 (linear attention)", m->hdr.name, l, kind);
         }
 
-        L[l].ffn_norm = pn_bind_layer(m, l, "ffn_norm");
-        L[l].w_gate   = pn_bind_layer(m, l, "w_gate");
-        L[l].w_up     = pn_bind_layer(m, l, "w_up");
-        L[l].w_down   = pn_bind_layer(m, l, "w_down");
+        L[l].ffn_norm = pn_bind_layer_vector(m, l, "ffn_norm", m->hidden);
+        L[l].w_gate   = pn_bind_layer_matrix(m, l, "w_gate", g->intermediate, m->hidden);
+        L[l].w_up     = pn_bind_layer_matrix(m, l, "w_up", g->intermediate, m->hidden);
+        L[l].w_down   = pn_bind_layer_matrix(m, l, "w_down", m->hidden, g->intermediate);
     }
 
     /* The linear layers' qkv projection is the widest output in the model:

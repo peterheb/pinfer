@@ -18,6 +18,7 @@
 #   make check-det                the same request twice is the same bits, cold or warm
 #   make check-win                the Windows .exe files built (run them: FULL=1)
 #   make check-md-sanitize        the chat Markdown renderer under ASan/UBSan
+#   make check-pnf-sanitize       the model-file validator under ASan/UBSan
 #   make check-kquant             the CUDA K-quant encoder writes numpy's bytes
 #   make check-native             the rest, on the board
 #   make remote HOST=pi           rsync + make + bench over ssh
@@ -340,6 +341,10 @@ $(B)tests/fp16check$(EXE): tests/fp16check.c core/pnf.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/fp16check.c -lm
 
+$(B)tests/pnfcheck$(EXE): tests/pnfcheck.c core/pnf.c core/pnf.h core/tokdata.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/pnfcheck.c core/pnf.c
+
 # tests/kref.o is backend/ref under other names, built with this backend's
 # flags, so that kcheck can hold the int8 gemm to it bit for bit.
 $(B)tests/kcheck$(EXE): tests/kcheck.c $(B)tests/kref.o $(KCHECK_OBJ)
@@ -466,11 +471,21 @@ check-full:
 # CPUID check (tests/isacheck.sh), read with the toolchain's own objdump.
 OBJDUMP ?= $(if $(filter win,$(OS)),$(subst clang,objdump,$(CC)),objdump)
 ISA_BIN := $(if $(filter avx2,$(BACKEND)),$(B)pinfer$(EXE) $(B)tests/kcheck$(EXE))
-check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/kcheck$(EXE) $(B)tests/mdcheck$(EXE) $(ISA_BIN)
+check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/pnfcheck$(EXE) $(B)tests/kcheck$(EXE) $(B)tests/mdcheck$(EXE) $(ISA_BIN)
 	./$(B)tests/fp16check$(EXE)
+	./$(B)tests/pnfcheck$(EXE)
 	./$(B)tests/kcheck$(EXE)
 	./$(B)tests/mdcheck$(EXE)
 	@for b in $(ISA_BIN); do sh tests/isacheck.sh $$b $(OBJDUMP) || exit 1; done
+
+# The parser over the same malformed corpus with bounds and undefined-
+# behaviour instrumentation.  Kept separate because small-board toolchains do
+# not all ship the sanitizer runtimes.
+check-pnf-sanitize:
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Wpedantic -Werror \
+	      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+	      $(INC) -o tests/pnfcheck-san tests/pnfcheck.c core/pnf.c
+	ASAN_OPTIONS=detect_leaks=0 ./tests/pnfcheck-san
 
 # Is the inline budget still on? The old check for this was
 #
