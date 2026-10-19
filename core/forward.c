@@ -131,7 +131,7 @@ double pn_rope_freq(const pn_rope_spec *s, uint32_t i) {
  * the rotated q and the rotated k alike, so an attention logit carries its
  * *square* - folding it into wq at convert time, the obvious alternative,
  * would apply the square root of the intended correction. */
-void pn_build_rope(float *dst, uint32_t n, const pn_rope_spec *s) {
+void pn_build_rope(float *dst, uint32_t from, uint32_t n, const pn_rope_spec *s) {
     uint32_t half = s->dim / 2;
     double freq[PN_MAX_HEAD_DIM / 2], a_scale = (double)s->attn_factor;
     if (half > PN_MAX_HEAD_DIM / 2) pn_die("rope dim %u too wide", s->dim);
@@ -139,7 +139,7 @@ void pn_build_rope(float *dst, uint32_t n, const pn_rope_spec *s) {
      * roundings per frequency, and the rows below want to be written in
      * order because the table is tens of megabytes at a long context. */
     for (uint32_t i = 0; i < half; i++) freq[i] = pn_rope_freq(s, i);
-    for (uint32_t p = 0; p < n; p++) {
+    for (uint32_t p = from; p < n; p++) {
         float *row = dst + (size_t)p * s->dim;
         for (uint32_t i = 0; i < half; i++) {
             double a = (double)p * freq[i];
@@ -173,10 +173,13 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
     c->max_ctx = max_ctx;
     c->chunk = pn_chunk_for(m);
 
+    /* Room for every position, and rows built only as positions are reached
+     * (rope_reach, at each chunk): Gemma 4 E2B's two tables are 24 MB at
+     * -c 8192, and building them whole took 19 ms of its start on the
+     * desktop. */
     for (uint32_t i = 0; i < m->n_rope; i++) {
         size_t n = pn_size_mul(max_ctx, m->rope[i].dim, "rope table");
-        c->rope_cs[i] = pn_alloc(float_bytes(n, "rope table"));
-        pn_build_rope(c->rope_cs[i], max_ctx, &m->rope[i]);
+        c->rope_cs[i] = pn_alloc_lazy(float_bytes(n, "rope table"));
     }
 
     for (uint32_t l = 0; l < m->n_layers; l++) {
@@ -226,56 +229,59 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
                 nj = pn_size_mul(nj, m->geom[j].head_dim, "KV cache");
                 if (nj > n) n = nj;
             }
-        kv->k = pn_alloc(pn_size_mul(n, sizeof(uint16_t), "KV cache"));
-        kv->v = pn_alloc(pn_size_mul(n, sizeof(uint16_t), "KV cache"));
+        /* Lazily committed (pn_alloc_lazy): a slot is written before it is
+         * read, so a page of the cache costs RAM only once a position on it
+         * has been stored, and a short chat at -c 8192 pays for its own
+         * length rather than the window's. */
+        kv->k = pn_alloc_lazy(pn_size_mul(n, sizeof(uint16_t), "KV cache"));
+        kv->v = pn_alloc_lazy(pn_size_mul(n, sizeof(uint16_t), "KV cache"));
         /* the shared cache's fp32 twin, for a backend that reads an encoder
          * block's K and V that way (backend/kernels.h, pn_k_attn_bidir) */
         int whole = 0;
         for (uint32_t j = 0; m->bidir && j < m->n_layers; j++)
             whole |= m->geom[j].kind == PN_LAYER_ATTN && pn_k_attn_bidir_hd(m->geom[j].head_dim);
         if (whole) {
-            c->kv32_k = pn_alloc(pn_size_mul(n, sizeof(float), "encoder KV cache"));
-            c->kv32_v = pn_alloc(pn_size_mul(n, sizeof(float), "encoder KV cache"));
+            c->kv32_k = pn_alloc_lazy(pn_size_mul(n, sizeof(float), "encoder KV cache"));
+            c->kv32_v = pn_alloc_lazy(pn_size_mul(n, sizeof(float), "encoder KV cache"));
         }
     }
 
     int nt = pn_nthreads();
     uint32_t act = m->max_act, wide = m->widest;
     size_t C = c->chunk;
-    /* The activations start on a cache line whatever pn_alloc gives (16
-     * bytes on Windows, core/os_win.c): the attention workers write them in
-     * sixteen-float slices, one thread a slice, and from a 16-byte base each
-     * slice shares a line with its neighbours' (the scores below say what
-     * that cost). */
+    /* The activations start on a cache line, which pn_alloc_lazy promises
+     * on Windows too where pn_alloc does not: the attention workers write
+     * them in sixteen-float slices, one thread a slice, and from a 16-byte
+     * base each slice shares a line with its neighbours' (the scores below
+     * say what that cost). Lazy as well, because they are [chunk][...] and
+     * a decode step only ever touches the first column: 34 MB of SmolLM3-3B's
+     * scratch is a 128-column prompt chunk. */
     size_t hidden_bytes = float_bytes(pn_size_mul(C, m->hidden, "hidden activation"),
                                       "hidden activation");
-    c->act_raw[0] = pn_alloc(pn_size_add(hidden_bytes, 64, "hidden activation"));
-    c->act_raw[1] = pn_alloc(pn_size_add(hidden_bytes, 64, "hidden activation"));
-    c->x  = (float *)(((uintptr_t)c->act_raw[0] + 63) & ~(uintptr_t)63);
-    c->xn = (float *)(((uintptr_t)c->act_raw[1] + 63) & ~(uintptr_t)63);
-    for (int i = 0; i < 6; i++) {
-        size_t bytes = float_bytes(pn_size_mul(C, act, "scratch activation"),
-                                   "scratch activation");
-        c->act_raw[2 + i] = pn_alloc(pn_size_add(bytes, 64, "scratch activation"));
-        c->s[i] = (float *)(((uintptr_t)c->act_raw[2 + i] + 63) & ~(uintptr_t)63);
-    }
+    c->x  = pn_alloc_lazy(hidden_bytes);
+    c->xn = pn_alloc_lazy(hidden_bytes);
+    for (int i = 0; i < 6; i++)
+        c->s[i] = pn_alloc_lazy(float_bytes(pn_size_mul(C, act, "scratch activation"),
+                                            "scratch activation"));
 
     /* The decode attention cuts a score row on sixteen positions, a cache
      * line of floats, so that no two threads write one line; that holds only
-     * if the rows start on a line, and pn_alloc promises 16 bytes on Windows
-     * (core/os_win.c). From a 16-byte base every piece straddled two lines
-     * shared with its neighbours, and sixteen threads false-sharing on every
-     * score made the Windows build's decode attention 170 us a call against
-     * 18 natively on the same 9950X: SmolLM2-135M at 512 positions decoded
-     * at 136-141 tok/s against 312-345 (core/SCHED.md). The per-thread
-     * maxima get a line each for the same reason. */
+     * if the rows start on a line, which pn_alloc_lazy promises everywhere
+     * and pn_alloc only off Windows (core/os_win.c). From a 16-byte base
+     * every piece straddled two lines shared with its neighbours, and
+     * sixteen threads false-sharing on every score made the Windows build's
+     * decode attention 170 us a call against 18 natively on the same 9950X:
+     * SmolLM2-135M at 512 positions decoded at 136-141 tok/s against
+     * 312-345 (core/SCHED.md). The per-thread
+     * maxima get a line each for the same reason. A thread's row is as long
+     * as the context and is written only as far as the position, so it is
+     * lazy for the same reason as the cache. */
     c->scores_stride = pn_size_mul(PN_MAX_GROUP,
                                    pn_size_add(max_ctx, 64, "attention scores"),
                                    "attention scores");
     size_t score_bytes = float_bytes(pn_size_mul((size_t)nt, c->scores_stride,
                                               "attention scores"), "attention scores");
-    c->scores_raw = pn_alloc(pn_size_add(score_bytes, 64, "attention scores"));
-    c->scores = (float *)(((uintptr_t)c->scores_raw + 63) & ~(uintptr_t)63);
+    c->scores = pn_alloc_lazy(score_bytes);
     uint32_t max_heads = 1;
     for (uint32_t l = 0; l < m->n_layers; l++)
         if (m->geom[l].n_heads > max_heads) max_heads = m->geom[l].n_heads;
@@ -283,8 +289,7 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
     c->amax_stride = (max_heads + 15u) & ~15u;
     size_t amax_bytes = float_bytes(pn_size_mul((size_t)nt, c->amax_stride,
                                              "attention maxima"), "attention maxima");
-    c->amax_raw = pn_alloc(pn_size_add(amax_bytes, 64, "attention maxima"));
-    c->amax = (float *)(((uintptr_t)c->amax_raw + 63) & ~(uintptr_t)63);
+    c->amax = pn_alloc_lazy(amax_bytes);
     c->wrow_stride = wide + 64;
     c->wrow = pn_alloc(float_bytes(pn_size_mul((size_t)nt, c->wrow_stride,
                                             "dequantized rows"), "dequantized rows"));
@@ -381,15 +386,17 @@ void pn_ctx_release(pn_ctx *c) {
     if (!c) return;
     for (uint32_t l = 0; l < c->m->n_layers; l++) {
         int owned = c->m->geom[l].kv_from == l && (l == 0 || c->kv[l].k != c->kv[0].k);
-        if (owned) { free(c->kv[l].k); free(c->kv[l].v); }
+        if (owned) { pn_free_lazy(c->kv[l].k); pn_free_lazy(c->kv[l].v); }
         free(c->kv[l].state); free(c->kv[l].lin);
     }
     images_forget(c, 0);
     free(c->img); free(c->mpos);
-    for (uint32_t i = 0; i < c->m->n_rope; i++) free(c->rope_cs[i]);
-    for (int i = 0; i < 8; i++) free(c->act_raw[i]);
-    free(c->kv32_k); free(c->kv32_v);
-    free(c->scores_raw); free(c->amax_raw); free(c->wrow); free(c->kscratch);
+    for (uint32_t i = 0; i < c->m->n_rope; i++) pn_free_lazy(c->rope_cs[i]);
+    pn_free_lazy(c->x); pn_free_lazy(c->xn);
+    for (int i = 0; i < 6; i++) pn_free_lazy(c->s[i]);
+    pn_free_lazy(c->kv32_k); pn_free_lazy(c->kv32_v);
+    pn_free_lazy(c->scores); pn_free_lazy(c->amax);
+    free(c->wrow); free(c->kscratch);
     free(c->xq); free(c->xqd); free(c->xqs);
     free(c->logits); free(c->logits_all);
     pn_head_free(c->head);
@@ -1959,6 +1966,17 @@ void pn_lookup(pn_ctx *c, float *out, const pn_tensor *w, const int32_t *ids, ui
     lookup_rows(out, w, ids, n);
 }
 
+/* The rope rows up to position n, built from where the last call stopped.
+ * Every row a chunk reads is below its last slot: an image's grid positions
+ * never run ahead of their slots ("images", above). A rewind leaves the rows
+ * past it in place, since a row depends on nothing but its position. */
+static void rope_reach(pn_ctx *c, uint32_t n) {
+    if (n <= c->rope_n) return;
+    for (uint32_t i = 0; i < c->m->n_rope; i++)
+        pn_build_rope(c->rope_cs[i], c->rope_n, n, &c->m->rope[i]);
+    c->rope_n = n;
+}
+
 /* `keep`: how many trailing columns of the chunk the caller will read the
  * final hidden state of - T, 1 or 0. */
 static void forward_chunk(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t p0,
@@ -1967,6 +1985,7 @@ static void forward_chunk(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t
     c->keep = keep;
     c->tok = tokens;
     pn_act_drop(c);
+    rope_reach(c, p0 + T);
     embed_rows(m, c->x, tokens, T);
     /* an image's rows over its pads', and the positions an image moves */
     c->mpos_on = c->n_img ? image_columns(c, tokens, T, p0) : 0;
@@ -2108,6 +2127,7 @@ static float *encode(pn_ctx *c, const int32_t *tokens, uint32_t n) {
     }
     c->bidir_n = n;
     c->mpos_on = 0;
+    rope_reach(c, n);
     for (uint32_t l = 0; l < m->n_layers; l++) {
         for (int sweep = n > c->chunk ? 0 : 1; sweep < 2; sweep++) {
             c->kv_only = sweep == 0;

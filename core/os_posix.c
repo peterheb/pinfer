@@ -44,6 +44,28 @@ void *pn_alloc(size_t n) {
     return p;
 }
 
+/* The kernel already hands out an anonymous page as zeros, on the first
+ * touch, so a mapping is zeroed, aligned and lazy all at once; pn_alloc's
+ * memset is what commits every page. A context's buffers come from here
+ * because most of a KV cache is positions a run never reaches: SmolLM3-3B at
+ * the default 8192 zeroed 576 MB of it in 0.27 s before the first token on
+ * the desktop (avx2, the commit that added this). The mapping's length sits
+ * in the cache line ahead of the buffer, for pn_free_lazy. */
+void *pn_alloc_lazy(size_t n) {
+    if (n > SIZE_MAX - 64) pn_die("allocation size overflow (%zu)", n);
+    size_t len = n + 64;
+    void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) pn_die("out of memory (%zu)", n);
+    *(size_t *)p = len;
+    return (char *)p + 64;
+}
+
+void pn_free_lazy(void *p) {
+    if (!p) return;
+    char *base = (char *)p - 64;
+    munmap(base, *(size_t *)base);
+}
+
 double pn_time_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

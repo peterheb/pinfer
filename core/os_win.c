@@ -26,6 +26,23 @@ void *pn_alloc(size_t n) {
     return p;
 }
 
+/* VirtualAlloc's pages are zero on first touch and join the working set
+ * only then, as an anonymous mmap's do. Committing charges the whole size
+ * to the page file up front, which costs no RAM; and the base is on a 64 KB
+ * boundary, so no length needs keeping. The runtime's calloc of a block this
+ * large was lazy already - SmolLM3-3B's peak working set at -c 8192 was
+ * 2043 MB with either, against the 2656 MB RSS of the Linux build's memset
+ * on the same desktop - so what Windows gains here is the cache line. */
+void *pn_alloc_lazy(size_t n) {
+    void *p = VirtualAlloc(NULL, n ? n : 1, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!p) pn_die("out of memory (%zu)", n);
+    return p;
+}
+
+void pn_free_lazy(void *p) {
+    if (p) VirtualFree(p, 0, MEM_RELEASE);
+}
+
 double pn_time_ms(void) {
     static LARGE_INTEGER hz;
     LARGE_INTEGER t;
