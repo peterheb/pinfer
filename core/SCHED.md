@@ -606,3 +606,267 @@ The small files reach 98% of `-t 2` and keep the eight-thread prefill. The
 at 5.7 against 7.2 on two threads. Its 512-token prefill is 17 s on eight
 cores before the probe runs, and the box runs hot; `-t 2`'s prefill is 20 s
 on two. Not separated here (the box was available for one quiet pass).
+
+## 2026-10-19: the verdict, kept running
+
+Base is main at 0aa6539. Its start-up timing (two passes of the FMA loop,
+1.3x, the passes agreeing) is the verdict for the life of the process. How
+often it was wrong, measured on the base before any change here:
+
+- evo1 (Ryzen AI Max+ 395, 16 Zen 5, Ubuntu, amd-pstate EPP
+  balance_performance, gcc 13.3, avx2), llama-3.2-1b, `bench` back to back
+  for 25 minutes (Tctl 60-62 C, cores 1.3-5.1 GHz): "8 fast of 16" in 186
+  of 280 runs (66%). The loop read CCX1 1.44x slow (0.458 against 0.319 ms)
+  where the prompt's matmuls read it at 0.91-0.97 of CCX0. Decode 64
+  tokens, 608.4 ms median under the false split against 599.0 in the runs
+  that started equal (1.5%).
+- the Rock Pi (RK3399, "interactive" governor), smollm2-135m, 30 s idle
+  before each start: "6 fast of 6" in 1 of 20 (pass 2 had the A72s at 2.6 ms
+  against 1.556 in pass 1). Back to back, 0 of 20.
+- armlet (7c, Windows 11): 0 of 20 with 60 s idle before each start and 0
+  of 10 from a fresh copy of the exe; earlier in the day 1 of 51 on a quiet
+  box (the session's first start, after hours idle: the A76s read 1.24 and
+  1.64 ms against 0.667) and 4 of 15 while the box ran its own services.
+- storage1 (i9-12900HK, 6 P + 8 E): "14 fast of 14" in 1 start of 20.
+
+A wrong "all equal" costs what the unpinned pool costs, the base with
+`PN_POOL_PIN=0` against the base (tables below): armlet lfm2.5-230m decode
+58.3 against 65.8 tok/s and qwen3.5-0.8b 13.3 against 17.3; storage1
+smollm2-135m 187 against 220. On the Rock Pi it costs nothing measurable
+(23.2-23.6 either way), Linux keeping the busy threads on the A72s itself.
+
+### Kept: the prompt's matmuls rank the cores, and the verdict follows them
+
+core/pool.c, "the running verdict". A prompt chunk's matmul (T >= 16,
+pn_pool_run_measured) is the measurement: each worker counts the rows the
+dealing gave it and its time, rows / ms against the job's rate weighted by
+the known speeds is a reading of its core's speed, the first reading
+replaces the loop's number and later ones move it with a time constant of
+50 ms of measured work. Pinned, a worker's core is its pin; unpinned, it is
+the core the OS reports before and after (pn_os_cpu_now, an SMT sibling
+named as its core; sched_getcpu costs 134 ns on an A53 and 226 on an A72,
+getcpu.c on the Rock Pi). A worker that moved is no reading, nor are two
+workers that shared a core. A core turns slow at 1.3x, back within 1.15x,
+and a new verdict is taken once the speeds have pointed to it in 64
+measured jobs in a row spanning 200 ms. A new verdict re-pins, resets the
+fast count and the slow cores' pieces, and bumps a counter that sends
+decode's pair probe round again (core/forward.c, dec_begin).
+
+Speeds the jobs read against the loop's, fastest core = 1 (PN_POOL_STATS):
+
+| board | loop | prompt matmuls |
+|---|---|---|
+| armlet, A55 / A76 | 0.49 | 0.24-0.27 (lfm2.5-230m), 0.15-0.16 (qwen3.5-0.8b) |
+| storage1, E / P | 0.60-0.75 | 0.26-0.29 (smollm2-135m, qwen3.5-0.8b) |
+| Rock Pi, A53 / A72 | 0.49-0.69 | 0.41-0.45 pinned (smollm2-135m); 0.61-0.78 unpinned |
+| evo1, CCX1 / CCX0, started split | 0.69 | 0.91-0.97 |
+| 9950X under WSL2, other jobs at load 3-15 | 0.92-1.00 | 0.63-1.00, a different set each run |
+
+The Rock Pi's unpinned readings sit near the line: on a 72 C board whose
+A72s were throttling, lfm2.5-230m started "6 fast of 6" in 3 of 3 runs
+(the loop's A53s at 2.26 ms against A72s throttled toward 1.8) and the jobs
+read the A53s at 0.73-0.78, revising to "2 fast of 6" in two runs of three
+and not in the third or in three forced equal starts. Decode was 23.2-23.5
+in every one of those cells, pinned or not.
+
+Pieces: a core the verdict calls slow takes 1/(2/speed) of what is left, as
+before, from its job speed; a core it calls fast takes halves whatever its
+running speed reads (the loop's 1.04 on a fast core had given it thirds
+through the +0.999 rounding). On armlet the A55s' pieces went from 1/5
+(loop) to 1/8-1/9 (lfm2.5-230m) and 1/14 (qwen3.5-0.8b).
+
+`bench` runs decode's probe tokens untimed before its 64, at most 16 (and
+again before the prose line if the pool revised in between), and prints how
+many: they are a once-a-process cost the 64 had been paying (2.5-4% of the
+Rock Pi's decode line, 2026-10-18 above).
+
+Output: logits hashes identical to the base on the desktop (avx2) and the
+Rock Pi (neon) across `-t` 1, 2, 3 and the default, with `PN_POOL_PIN=0/1`,
+and with `PN_RANK_SHUFFLE=1`, a test-only env that sets a different verdict
+after every measured job (hundreds of re-pins and re-piecings a run);
+tests/detcheck.py now cycles plain / shuffle / `-t 2` / shuffle `-t 3`.
+`PN_RANK_EQUAL_START=1` (test-only) starts from "every core equal", which
+is the wrong start to correct on demand.
+
+### Rejected: the jobs as the trigger, the loop as the judge
+
+The first form timed the cores again (both passes) when the jobs had read a
+different verdict for 50-100 ms of measured work, and took what the passes
+agreed on, backing off twice as long each time they kept the old one: the
+two passes being what had kept WSL2's borrowed vCPUs from becoming pins. On
+evo1 it worked: in two soaks (161 and 108 runs a binary, alternating with
+the base) every decode ran under "16 fast of 16", 592.5 and 593.5 ms
+against the base's 607.1 and 606.8. On armlet with the box's services busy
+it did not: four runs that started at "8 fast of 8" read the A76s far
+ahead in every matmul, and the loop called the cores equal five times
+running in each (at 111, 303, 639, 1419 and 6062 ms); those runs decoded
+smollm2-135m at 22-111 ms a token, and the one that the loop at last let
+pin ran at 15.1 ms from the next token on. The loop has no vector width to
+lose, so a big core whose clock comes down under load looks like a little
+one to it long before it does to a matmul.
+
+### Rejected: the hold as time alone, then as measured time
+
+With the hold at 200 ms of measured work and no count of jobs, the Rock Pi
+on qwen3.5-0.8b (a 23 tok/s prompt, a measured job of about 18 ms) read
+one A72 at 0.73 for eleven jobs, went to "1 fast of 6" at 38.8 s and back
+to "2 fast of 6" 300 ms later. With 64 jobs and 200 ms of measured work,
+storage1 never revised a forced equal start on smollm2-135m (0 of 4,
+decode 188 against 224), the E-cores reading 0.27-0.29 throughout: its
+512-token prompt is 65 ms of measured matmuls, and the bench's two prompts
+130. The span is now wall time from the first job that pointed to the new
+verdict, every measured job since having pointed to it too: 4 of 4
+revised, at 69 ms measured, which is in the bench's second prompt, so its
+timed decode still ran on the wrong start (180.7), where a chat's
+second turn runs on the revised one. qwen3.5-0.8b revises inside the first prompt either way
+(4 of 4, at 214 ms).
+
+### Rejected: an SMT pair read as a slow core
+
+Unpinned on a cool evo1 (Tctl 30 C, 60 s idle before each start), the
+version without the shared-core rule revised "16 fast of 16" to "15" or
+"14 fast of 16" in 3 starts of 6, one or two cores reading 0.60-0.66 for
+64 jobs, and back to 16 within a second: the OS had put two workers on one
+core's siblings. Decode did not move (511.1-512.6 ms against the base's
+515.8-518.3), but pins on an SMT chip under a hypervisor cost 5-10%
+(2026-10-17 above), so two workers on one core are no reading now.
+
+### A/B
+
+Alternating rounds, base / new / base unpinned (`PN_POOL_PIN=0`, what the
+base runs after a wrong "all equal") / new from a wrong start
+(`PN_RANK_EQUAL_START=1`), `bench --no-warm --draft 0`, prefill / decode
+tok/s medians with the decode range in brackets.
+
+armlet, three rounds, the box at 1-2% busy after; the new binary is the
+final tree but for the shared-core rule and the hold's span (neither
+reaches a board without SMT whose prompts are seconds long):
+
+| file | base | new | base-unpinned | new-eqstart |
+|---|---|---|---|---|
+| lfm2.5-230m | 370 / 65.8 [65.3-68.7] | 367 / 66.2 [66.0-69.9] | 309 / 58.3 [47.7-59.4] | 353 / 66.0 [64.1-66.9] (revised 3 of 3) |
+| qwen3.5-0.8b | 108 / 17.3 [14.9-17.6] | 107 / 16.1 [15.3-17.9] | 103 / 13.3 [13.3-13.3] | 112 / 17.1 [15.5-17.8] (revised 3 of 3) |
+
+The final tree, three more rounds: lfm2.5-230m base 376 / 68.4, new 388 /
+67.9, from a wrong start 371 / 67.6 (revised 3 of 3, at 319-362 ms);
+smollm2-135m 419 / 67.7, 425 / 67.7, 414 / 67.3 (3 of 3, at 254-266 ms).
+
+Rock Pi, three rounds, same binary as armlet's first table, load average
+3.5-5 from the runs themselves, 71-73 C:
+
+| file | base | new | base-unpinned | new-eqstart |
+|---|---|---|---|---|
+| smollm2-135m | 108 / 23.6 [23.0-23.8] | 109 / 23.9 [23.7-24.5] | 106 / 23.6 [22.8-24.3] | 107 / 23.7 [23.6-23.8] (revised 3 of 3) |
+| lfm2.5-230m | 105 / 23.2 [22.7-23.4] | 107 / 23.4 [22.6-23.8] (revised 2 of 3) | 106 / 23.2 [23.1-23.5] | 106 / 23.5 [23.5-23.5] |
+
+storage1, final tree, four rounds, `PN_BENCH_TG=32`, load average 1.4
+before and 8.2 after (the runs):
+
+| file | base | new | base-unpinned | new-eqstart |
+|---|---|---|---|---|
+| smollm2-135m | 3282 / 220.4 [216.5-222.2] | 3253 / 221.3 [218.5-227.9] | 3410 / 187.1 [180.4-195.6] | 3513 / 180.7 [175.2-196.8] (revised 4 of 4) |
+| qwen3.5-0.8b | 615 / 56.3 [55.4-60.5] | 644 / 55.8 [54.4-61.2] | 649 / 54.4 [52.8-55.8] | 646 / 57.0 [55.3-58.1] (revised 4 of 4) |
+
+evo1 cool (Tctl 30 C, 60 s idle before each run, load average 0.0),
+llama-3.2-1b, six rounds, decode 64 tokens in ms: base 517.7 [515.8-518.3],
+new without the shared-core rule 512.2 [511.1-512.6], every run of both
+starting "16 fast of 16"; prefill 316-357 against 318-349 ms. The soak that
+puts its CCX1 behind is in the next entry.
+
+No regression where the cores are equal and the start is right (an
+earlier version, whose difference from the final one a right start does
+not reach): Pi 5 (syl-demo, governor performance, lightdm stopped), five
+rounds, base / new prefill / decode: qwen3.5-0.8b 195.4 / 17.9 against
+195.8 / 18.2; llama-3.2-1b 131.0 / 15.1 against 131.4 / 15.2; lfm2.5-1.2b
+143.1 / 17.7 against 142.6 / 17.8, no revision in any run.
+
+### evo1, the soak, final verdict code
+
+The same 25 minutes of back-to-back `bench` (llama-3.2-1b, Tctl 60-63 C,
+alternating with the base; the tree as committed but for the hold's span,
+which a 300 ms prompt of 2-3 ms jobs does not reach), 218 runs a binary:
+the base ran its timed decode under "8 fast of 16" in 152 (70%); the new
+one started there in 139 and was back to "16 fast of 16" by the end of
+the run in all 139, and one run left at "15 fast of 16". Decode 64 tokens:
+base 607.2 ms [516.5-617.2], new 592.5 [589.3-597.0]; prefill 1271 against
+1283 tok/s. The revision lands in the bench's second prompt (median 2.1 s
+into the run, 718 ms of measured jobs), after the timed decode: what the
+base lost under the split was the losing probe token inside its 64 (8/8 at
+18.7 ms against 16/16 at 10.9), which the untimed probe removes. Cool, 60 s
+idle before each start, five rounds: base 518.4 [515.5-519.4], new 514.7
+[513.2-515.3], no revision in any run (with the shared-core rule; 3 of 6
+without it, above).
+
+## 2026-10-19: the prompt's width, raced
+
+On storage1 (i9-12900HK, 6 P + 8 E, pool 14, pinned "6 fast of 14") the
+P-cores alone prefill some files faster than all fourteen cores. Forced
+(`PN_PROMPT_THREADS`, an env that names the width outright), five
+alternating rounds, prefill / decode tok/s, load average 0.04 before:
+
+| file | 14 | 6 |
+|---|---|---|
+| smollm2-135m | 3278 / 219.7 | 3722 / 223.1 |
+| qwen3.5-0.8b | 644 / 54.5 | 746 / 57.3 |
+| llama-3.2-1b | 504 / 46.3 | 462 / 49.0 |
+| qwen3.5-4b | 144 / 14.8 | 135 / 14.8 |
+
+So it is the file's as well as the chip's, and the width is raced on the
+prompt's own chunks (core/forward.c, "the prompt's width"): where the pool
+has fast and slow cores, four full chunks A B B A, pool against fast
+cores, either out after two if 1.25x behind, the fast cores kept only if
+5% ahead; the process's first full chunk is not a lap (smollm2-135m's ran
+at 41-44 ms where the next ran at 35); again after a new verdict. `bench`
+runs the race untimed before its prefill, on the same ids carried on (an
+earlier form restarted the prompt when it ran out, which put a pool lap at
+position 0 and picked the pool for smollm2-135m), and prints the width
+and how many chunks it raced on.
+
+The pick, every run: storage1 6 for smollm2-135m and qwen3.5-0.8b, 14 for
+llama-3.2-1b and qwen3.5-4b (20 of 20 right); the Rock Pi 6 of 6 and
+armlet 8 of 8 on every file; the Pi 5 and evo1 have one width and no
+race. Laps on storage1: smollm2-135m pool 34.6 + 43.7 ms against fast 34.5
++ 38.0; llama-3.2-1b 243.9 + 297.4 against 288.7 + 310.3.
+
+storage1, five rounds, base (0aa6539) / part one (196ea26) / the race /
+fast cores forced, load average 0.7 before and 10 after (the runs):
+
+| file | base | running verdict | race | 6 forced |
+|---|---|---|---|---|
+| smollm2-135m | 3285 / 216.7 | 3259 / 221.4 | 3480 / 224.5 | 3733 / 220.7 |
+| qwen3.5-0.8b | 619 / 56.9 | 647 / 56.6 | 744 / 59.8 | 754 / 59.2 |
+| llama-3.2-1b | 494 / 48.3 | 507 / 46.2 | 510 / 49.4 | 466 / 49.5 |
+| qwen3.5-4b | 134 / 14.6 | 144 / 14.8 | 144 / 14.8 | 135 / 14.8 |
+
+smollm2-135m's timed prefill after the race reads 3480 where forced it
+reads 3733, on the same width: the forced run's prefill is the first work
+of the process and the race's follows five chunks of it, and on a chip
+that spends a power budget the P-cores come to the timed prompt hot. Not
+separated; qwen3.5-0.8b (744 against 754) and llama-3.2-1b (510 against
+507) show little of it.
+
+Where the pool wins, the race costs one lap on the fast cores, once a
+process: the Rock Pi smollm2-135m 791 ms against 455 on six (336 ms on a
+3.7 s prompt), armlet qwen3.5-0.8b 1535 against 1105. Final tree against
+the base, three rounds (armlet 1-4% busy after; Rock load 1.5-5.5),
+prefill / decode: armlet lfm2.5-230m 376 / 68.3 against 409 / 68.4,
+smollm2-135m 427 / 66.7 against 446 / 67.2, qwen3.5-0.8b 111 / 17.4
+against 125 / 17.6 (the timed prefill follows the race's chunks there too,
+on clocks already up); Rock smollm2-135m 128 / 25.2 against 131 / 25.5,
+lfm2.5-230m 122 / 24.0 against 118 / 24.6. Pi 5 (syl-demo, performance,
+lightdm stopped, 65 C after), five rounds: qwen3.5-0.8b 195 / 17.9 against
+197 / 18.1, llama-3.2-1b 130 / 15.1 against 131 / 15.1.
+
+What the race misses is the prompt past its laps. smollm2-135m on
+storage1, chunk by chunk, fast against pool: 31.0 against 34.8 ms at
+position 128, 34.5 against 37.9 at 256, 41.0 against 41.3 at 384, the
+attention's growing share going better on fourteen; over a 2048-token
+prompt the fast cores are 5% behind (934-936 against 890-899 ms) where the
+race picks them. qwen3.5-0.8b, mostly linear attention, keeps its lead at
+2048 (3247-3273 against 3631). Matmuls on the six and everything else on
+the fourteen read 149-150 ms at 512 and 876-887 at 2048: between the two
+at 512 and 1% ahead at 2048, not taken.
+
+Output: logits hashes identical to the base (smollm2-135m, qwen3.5-0.8b,
+lfm2.5-230m) on the desktop and on storage1, where the race runs, at
+`PN_PROMPT_THREADS` 3, 5 and 7, pinned or not, and under PN_RANK_SHUFFLE.

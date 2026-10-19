@@ -29,6 +29,12 @@ int   pn_os_core_cpus(int *cpus, int max);
 /* Keep the calling thread on cpu `cpu`, or on any cpu again for -1. Returns
  * 0 where the OS offers no such thing. */
 int   pn_os_pin_self(int cpu);
+/* The core the calling thread is on at this moment, named as
+ * pn_os_core_cpus names it (an SMT sibling reads as its core's first cpu),
+ * or -1 where the OS will not say (macOS). Only a hint: the thread may be
+ * elsewhere by the time the caller reads it, which is why core/pool.c asks
+ * before and after. */
+int   pn_os_cpu_now(void);
 /* Bytes of RAM the system could hand out now without swapping, page cache
  * it would drop included (Linux's MemAvailable); 0 when it will not say. */
 size_t pn_os_mem_available(void);
