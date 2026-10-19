@@ -1673,3 +1673,47 @@ N95, the machine VEX matters for, three rounds of each against V4: qwen3.5-2b
 138.2 / 138.0, smollm2-360m 288.0 / 285.5 / 285.5, Gemma's encode 7078 /
 7066 / 7018 ms: inside the spread. Gracemont's ymm ops are two 128-bit
 halves, and a spill is not what it waits on. Reverted.
+
+# 2026-10-19 — the image towers' attention at head width 72, and the engine's encoder schedule
+
+Trees: `0aa6539` against it plus the encoder changes of
+`backend/neon-dp/CLIMB.md`'s 2026-10-19 entry. This file does not take the
+block whole (`pn_k_attn_bidir_hd` is 0), so core composes it from the
+three kernels, as before. Of that entry's changes, two reach this file:
+a7, one attention job a layer in place over Q, and a8, an encoder job's
+items one at a time from a counter in head-major order.
+
+| # | hypothesis |
+|---|---|
+| x1 | **The tiled accumulate at head_dim 72.** `accum_n_tiled` keyed on hd % 16 == 0, so SigLIP2 so400m's 72 (LFM2.5-VL-1.6B and 3B, Qwen3.5-9B's tower) took the untiled body. An 8-lane tail in `PN_AC_ROWS` (one ymm a row) and a `PN_AC_RUN(72)` literal let the tile take hd % 8 == 0. The same FMAs in the same order per element, so the same bits. Predict head width 72's attention -20% |
+
+(x1 was stated here after the edit, which went in with the neon-dp climb.
+`tests/kcheck`'s head_dim 72 cases pass.)
+
+Bits: `tests/visenc`'s rows hashes are identical, base against new, on all
+seven shipped towers x two images (Qwen3.5-0.8B, 2B, 9B, Gemma 4 E2B,
+LFM2.5-VL-450M, 1.6B, 3B). `tests/encattn` digests are identical at all
+three geometries.
+
+Timing, the desktop (9950X, WSL2), shared with other jobs: load average
+18.4-19.6 on 32 threads through the run. These are noisy, and are a
+no-regression line rather than a measurement of the gain. A B B A, 8
+threads. `encattn N heads 5 8 hd`, medians:
+
+| geometry | A | B | B | A |
+|---|---|---|---|---|
+| 936 x 16 x 72 | 13.75 | 10.41 | 15.13 | 13.19 ms |
+| 936 x 12 x 64 | 6.14 | 8.49 | 5.70 | 5.95 ms |
+| 2394 x 12 x 64 | 40.04 | 44.36 | 40.64 | 38.39 ms |
+
+`tests/visenc --runs 3`, airliner.jpg, best encode. Attention is the
+pool's total over the process:
+
+| tower | encode A / B / B / A ms | attention A / B / B / A ms |
+|---|---|---|
+| Qwen3.5-0.8B | 259 / 203 / 211 / 214 | 215 / 187 / 192 / 217 |
+| LFM2.5-VL-1.6B (72) | 923 / 805 / 690 / 898 | 913 / 656 / 621 / 890 |
+| Gemma 4 E2B | 1074 / 1264 / 1150 / 1335 | 1570 / 1618 / 1510 / 1759 |
+
+Kept. At width 72 every B is under every A (attention -29% on the
+medians). At 64 the spread on this box is wider than any difference.

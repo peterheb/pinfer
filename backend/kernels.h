@@ -185,6 +185,27 @@ void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
                        const uint16_t *v, uint32_t vs,
                        uint32_t n, uint32_t hd);
 
+/* An image tower's attention block (core/forward.c, c->bidir_n): R <= 16
+ * query rows of one head, q + r*qs, against all n positions of its K and V
+ * (rows kvs apart), the softmax over the whole run:
+ *   o[r*os + d] = sum_j softmax_j(scale * dot(q_r, k_j)) * v_j[d]
+ * written, not accumulated. The definition is the composition core uses
+ * where a backend does not take the block whole: pn_k_attn_scores_n,
+ * pn_k_softmax_row per row and pn_k_attn_accum_n, over the fp16 cache.
+ *
+ * A backend that does, at head_dim hd, says so from pn_k_attn_bidir_hd;
+ * core then keeps an fp32 copy of the encoder's cache beside the fp16 one
+ * (pn_k_load_f16 of each stored row, so the values are the fp16 ones) and
+ * hands this kernel that, because a block is sixteen rows and a head is
+ * read by n/16 blocks, and widening it once per layer instead of once per
+ * block is worth 13-15% of the attention on a Pi 5 (backend/neon-dp/CLIMB.md,
+ * 2026-10-19). The order inside is the backend's own. `sc` is scratch of
+ * 16 n floats. */
+int  pn_k_attn_bidir_hd(uint32_t hd);
+void pn_k_attn_bidir(float *o, uint32_t os, const float *q, uint32_t qs, uint32_t R,
+                     const float *k, const float *v, uint32_t kvs,
+                     uint32_t n, uint32_t hd, float scale, float *sc);
+
 /* One attention row's softmax, given the row maximum the scores kernel found:
  *   x[i] = exp(x[i] - mx) / sum_j exp(x[j] - mx)
  * A backend that has no vector exponential leaves this the scalar loop the
@@ -294,8 +315,10 @@ void pn_k_delta_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
                       const float *decay, const float *beta, float qscale,
                       float *out, uint32_t out_stride, float *scratch);
 
-/* fp32 <-> fp16, bit-identical to the portable versions in pnf.h */
+/* fp32 <-> fp16, bit-identical to the portable versions in pnf.h; widening
+ * is exact */
 void     pn_k_store_f16(uint16_t *dst, const float *src, uint32_t n);
+void     pn_k_load_f16(float *dst, const uint16_t *src, uint32_t n);
 float    pn_k_f16_to_f32(uint16_t h);
 uint16_t pn_k_f32_to_f16(float f);
 

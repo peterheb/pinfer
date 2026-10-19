@@ -37,4 +37,7 @@
 #define pn_k_attn_scores_n     kref_attn_scores_n
 #define pn_k_attn_accum_n      kref_attn_accum_n
 #define pn_k_softmax_row       kref_softmax_row
+#define pn_k_attn_bidir        kref_attn_bidir
+#define pn_k_attn_bidir_hd     kref_attn_bidir_hd
+#define pn_k_load_f16          kref_load_f16
 #include "../backend/ref/kernels.c"

@@ -108,6 +108,17 @@ static inline float32x4_t pn_ld4h(const uint16_t *p) {
     return vcvt_f32_f16(vld1_f16((const __fp16 *)p));
 }
 
+/* A run of fp16 to fp32, exact. */
+void pn_k_load_f16(float *dst, const uint16_t *src, uint32_t n) {
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        float16x8_t h = vld1q_f16((const __fp16 *)(src + i));
+        vst1q_f32(dst + i, vcvt_f32_f16(vget_low_f16(h)));
+        vst1q_f32(dst + i + 4, vcvt_high_f32_f16(h));
+    }
+    for (; i < n; i++) dst[i] = pn_k_f16_to_f32(src[i]);
+}
+
 /* A run of fp32 to fp16. The NaN fix-up is two ops per eight values: FCMEQ
  * against itself marks the non-NaN lanes, and the NaN lanes get their low
  * nine mantissa bits cleared, which is exactly the difference between FCVT
@@ -2074,7 +2085,8 @@ void pn_k_attn_scores_n(float *out, uint32_t os, const float *q, uint32_t qs,
 
 #define PN_AC_ROWS(R)                                                          \
     do {                                                                       \
-        for (uint32_t d = 0; d < hd; d += 16) {                                \
+        uint32_t d = 0;                                                        \
+        for (; d + 16 <= hd; d += 16) {                                        \
             float32x4_t acc[R][4];                                             \
             for (int r = 0; r < (R); r++)                                      \
                 for (int c = 0; c < 4; c++)                                    \
@@ -2095,13 +2107,31 @@ void pn_k_attn_scores_n(float *out, uint32_t os, const float *q, uint32_t qs,
                 for (int c = 0; c < 4; c++)                                    \
                     vst1q_f32(og + (size_t)r * os + d + 4 * c, acc[r][c]);     \
         }                                                                      \
+        if (d < hd) {            /* head_dim 72: the last eight lanes */       \
+            float32x4_t acc[R][2];                                             \
+            for (int r = 0; r < (R); r++)                                      \
+                for (int c = 0; c < 2; c++)                                    \
+                    acc[r][c] = vld1q_f32(og + (size_t)r * os + d + 4 * c);    \
+            for (uint32_t j = j0; j < j1; j++) {                               \
+                const uint16_t *vr = v + (size_t)j * vs + d;                   \
+                float32x4_t t0 = pn_ld4h(vr), t1 = pn_ld4h(vr + 4);            \
+                for (int r = 0; r < (R); r++) {                                \
+                    float wj = wg[(size_t)r * ws + j];                         \
+                    acc[r][0] = vfmaq_n_f32(acc[r][0], t0, wj);                \
+                    acc[r][1] = vfmaq_n_f32(acc[r][1], t1, wj);                \
+                }                                                              \
+            }                                                                  \
+            for (int r = 0; r < (R); r++)                                      \
+                for (int c = 0; c < 2; c++)                                    \
+                    vst1q_f32(og + (size_t)r * os + d + 4 * c, acc[r][c]);     \
+        }                                                                      \
     } while (0)
 
 void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
                        const float *w, uint32_t ws,
                        const uint16_t *v, uint32_t vs,
                        uint32_t n, uint32_t hd) {
-    if (hd % 16 == 0) {
+    if (hd % 8 == 0) {
         uint32_t pc = PN_ATT_KB * 512u / hd < 4 ? 4 : PN_ATT_KB * 512u / hd;
         for (uint32_t j0 = 0; j0 < n; j0 += pc) {
             uint32_t j1 = j0 + pc < n ? j0 + pc : n;
@@ -2123,6 +2153,18 @@ void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
         for (uint32_t g = 0; g < G; g++) wr[g] = w[(size_t)g * ws + j];
         pn_k_attn_accum(o, os, G, wr, v + (size_t)j * vs, hd);
     }
+}
+
+
+/* The image towers' attention block: this backend takes none whole, so core
+ * composes it from the three kernels above and never calls the second
+ * (backend/kernels.h). */
+int pn_k_attn_bidir_hd(uint32_t hd) { (void)hd; return 0; }
+void pn_k_attn_bidir(float *o, uint32_t os, const float *q, uint32_t qs, uint32_t R,
+                     const float *k, const float *v, uint32_t kvs,
+                     uint32_t n, uint32_t hd, float scale, float *sc) {
+    (void)o; (void)os; (void)q; (void)qs; (void)R; (void)k; (void)v; (void)kvs;
+    (void)n; (void)hd; (void)scale; (void)sc;
 }
 
 /* The softmax on pn_k_exp4, summed in float, as neon-dp has it. The scalar

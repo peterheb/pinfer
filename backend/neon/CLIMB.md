@@ -5065,3 +5065,61 @@ T; with `qwen3.5-0.8b.pnf`, 0 failures.
 - No code change. README's Pi 3 Qwen3.5-0.8B row is window 3's main figure,
   marked with its tree, and the note that called the cost untraced now says
   it did not reproduce.
+
+# 2026-10-19 — the image towers' attention at head width 72, and the engine's encoder schedule
+
+Trees: `0aa6539` against it plus the encoder changes of
+`backend/neon-dp/CLIMB.md`'s 2026-10-19 entry. That entry is the climb on
+the A76; this one is what the same tree does on the two neon boards.
+
+Two of those changes are in core and reach this file unchanged. a7: one
+attention job a layer, in place over Q, so a head's K and V are swept once
+a layer rather than once a 128-column chunk. a8: an encoder job's items
+taken one at a time from a counter, in head-major order, so the four
+threads share one head's K and V. This file does not take the block whole
+(`pn_k_attn_bidir_hd` is 0), so core composes it from the three kernels as
+before, and the bits are base's.
+
+| # | hypothesis |
+|---|---|
+| n1 | **The sixteen-row accumulate at head_dim 72.** `pn_k_attn_accum_n`'s tiled path keyed on hd % 16 == 0, so SigLIP2 so400m's 72 (LFM2.5-VL-1.6B and 3B, Qwen3.5-9B's tower) took the scalar body. With an 8-lane tail in `PN_AC_ROWS` (two vectors a row, `pn_ld4h`, `vfmaq_n_f32`) the tiled path takes hd % 8 == 0. Every output element takes the same fused FMAs in the same position order as before, so the same bits. Predict head width 72's attention -20% or more on the A72 |
+
+(n1 was stated here after the edit, not before it. It went in with the
+neon-dp climb, and `tests/kcheck`'s head_dim 72 cases of `attn_accum_n`
+passed on pi4b before anything was timed.)
+
+pi4b (Pi 4, A72, `performance`, gcc 12.2), A B B A. `tests/encattn N heads
+5 4 hd`, medians, digests identical in every pair:
+
+| geometry | base ms | new ms |
+|---|---|---|
+| 936 x 16 x 72 | 236 | 175 (-26%) |
+| 936 x 12 x 64 | 111 | 108.5 |
+
+`tests/visenc --runs 2`, airliner.jpg, best encode; attention is the pool's
+total over the process (`PN_POOL_STATS`). 41-54 C, 0x0 throughout, rows
+hashes identical in every pair:
+
+| tower | encode base ms | encode new ms | attention base -> new ms |
+|---|---|---|---|
+| Qwen3.5-0.8B (64) | 5349 / 5356 | 5210 / 5224 (-2.5%) | 2826 -> 2582 |
+| LFM2.5-VL-1.6B (72) | 24.6 s | 23.1 s (-6%) | 12.4 s -> 9.5 s |
+| Gemma 4 E2B (64, 2394 patches) | 30523 / 30789 | 29802 / 29632 (-3.1%) | 26.0-26.7 s -> 24.2-24.4 s |
+
+pi3 (Pi 3, A53, 905 MB, `performance` for the run, gcc 12.2), A B B A, the
+same tests (`encattn ... 3 4`). 50-60 C. `get_throttled` read 0x80000 at
+every sample, the sticky soft-limit bit from earlier in its uptime; the
+live bits were 0. Digests and rows hashes identical in every pair:
+
+| | base | new |
+|---|---|---|
+| encattn 936 x 16 x 72 | 872 / 871 ms | 346 / 348 ms (-60%) |
+| encattn 936 x 12 x 64 | 228 / 231 ms | 214 / 215 ms (-6%) |
+| LFM2.5-VL-450M encode | 10421 / 10434 ms | 10033 / 10025 ms (-3.8%) |
+| Qwen3.5-0.8B encode | 10552 / 10527 ms | 10112 / 10102 ms (-4.1%) |
+
+Kept: n1, and a7 + a8 as they land here. The A53 gains more at 72 than
+the A72 does. Its scalar body converted one fp16 element an FMA, in order,
+on an in-order core. Why the A72's figure stops at -26% was not looked
+into. The attention left at width 64 is the scores (`PN_SC_RUN`) and the
+accumulate in the proportions of the 2026-10-17 entry.

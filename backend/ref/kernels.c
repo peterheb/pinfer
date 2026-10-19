@@ -31,6 +31,10 @@ void pn_k_store_f16(uint16_t *dst, const float *src, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) dst[i] = pn_f32_to_f16_portable(src[i]);
 }
 
+void pn_k_load_f16(float *dst, const uint16_t *src, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) dst[i] = pn_f16_to_f32_portable(src[i]);
+}
+
 /* Nothing here masks nibbles inside the dot product, so the activations are
  * wanted in their natural order. */
 int pn_k_act_deinterleave(uint32_t type, uint32_t T) { (void)type; (void)T; return 0; }
@@ -569,6 +573,18 @@ void pn_k_attn_accum_n(float *o, uint32_t os, uint32_t G,
         for (uint32_t g = 0; g < G; g++) wr[g] = w[(size_t)g * ws + j];
         pn_k_attn_accum(o, os, G, wr, v + (size_t)j * vs, hd);
     }
+}
+
+
+/* The image towers' attention block: this backend takes none whole, so core
+ * composes it from the three kernels above and never calls the second
+ * (backend/kernels.h). */
+int pn_k_attn_bidir_hd(uint32_t hd) { (void)hd; return 0; }
+void pn_k_attn_bidir(float *o, uint32_t os, const float *q, uint32_t qs, uint32_t R,
+                     const float *k, const float *v, uint32_t kvs,
+                     uint32_t n, uint32_t hd, float scale, float *sc) {
+    (void)o; (void)os; (void)q; (void)qs; (void)R; (void)k; (void)v; (void)kvs;
+    (void)n; (void)hd; (void)scale; (void)sc;
 }
 
 /* No vector exponential here: the scalar loop the core used to run, sum in

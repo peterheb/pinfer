@@ -228,6 +228,15 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
             }
         kv->k = pn_alloc(pn_size_mul(n, sizeof(uint16_t), "KV cache"));
         kv->v = pn_alloc(pn_size_mul(n, sizeof(uint16_t), "KV cache"));
+        /* the shared cache's fp32 twin, for a backend that reads an encoder
+         * block's K and V that way (backend/kernels.h, pn_k_attn_bidir) */
+        int whole = 0;
+        for (uint32_t j = 0; m->bidir && j < m->n_layers; j++)
+            whole |= m->geom[j].kind == PN_LAYER_ATTN && pn_k_attn_bidir_hd(m->geom[j].head_dim);
+        if (whole) {
+            c->kv32_k = pn_alloc(pn_size_mul(n, sizeof(float), "encoder KV cache"));
+            c->kv32_v = pn_alloc(pn_size_mul(n, sizeof(float), "encoder KV cache"));
+        }
     }
 
     int nt = pn_nthreads();
@@ -379,6 +388,7 @@ void pn_ctx_release(pn_ctx *c) {
     free(c->img); free(c->mpos);
     for (uint32_t i = 0; i < c->m->n_rope; i++) free(c->rope_cs[i]);
     for (int i = 0; i < 8; i++) free(c->act_raw[i]);
+    free(c->kv32_k); free(c->kv32_v);
     free(c->scores_raw); free(c->amax_raw); free(c->wrow); free(c->kscratch);
     free(c->xq); free(c->xqd); free(c->xqs);
     free(c->logits); free(c->logits_all);
@@ -1205,6 +1215,7 @@ typedef struct {
     float   *out;
     uint32_t splits;            /* attn_worker: query-head splits per item */
     pn_deal  d, d2;             /* the items; attn_decode_worker's slices */
+    _Atomic uint32_t next;      /* an encoder job's items, one at a time in order */
 } attn_job;
 
 /* The cache is head-major - [kv head][slot][head_dim] - so a head's positions
@@ -1221,6 +1232,10 @@ static void attn_store(void *ud, uint32_t t0, uint32_t t1) {
             size_t off = ((size_t)h * cap + slot) * hd;
             pn_k_store_f16(kv->k + off, a->k + (size_t)t * a->kv_stride + (size_t)h * hd, hd);
             pn_k_store_f16(kv->v + off, a->v + (size_t)t * a->kv_stride + (size_t)h * hd, hd);
+            if (c->kv32_k) {
+                pn_k_load_f16(c->kv32_k + off, kv->k + off, hd);
+                pn_k_load_f16(c->kv32_v + off, kv->v + off, hd);
+            }
         }
     }
 }
@@ -1436,15 +1451,36 @@ static void attn_decode_worker(void *ud, int idx, int nth) {
  * eight-column blocks dealt as a prompt's are 13.6 (backend/neon-dp/CLIMB.md,
  * v1-v4):
  *
- *   - the items are dealt head-major, so the four threads share one head's
+ *   - the items go head-major (and one at a time, enc_take below, which is
+ *     what makes it so), so the four threads share one head's
  *     K and V at a time, 1 MB at that length, where dealing them by column
  *     block streams four heads' 4 MB through a 2 MB L3: 13.6 -> 8.5 s;
  *   - a block is sixteen columns, which halves the K/V read per MAC again
  *     and takes the tiled scores at G = 16: 8.5 -> 8.2 s, and 7.9 with the
  *     backend's sixteen-row accumulate.
  *
+ * A backend may also take a block whole (pn_k_attn_bidir, backend/kernels.h),
+ * from an fp32 twin of the cache; neon-dp does at head_dim 64 and 72, where
+ * it is 55 GMAC/s on four A76 cores against 40 composed at 64 and 21 at 72.
+ *
  * Bit-exact against the item above by the same argument as the block's. */
 #define PN_ATTN_CB_ENC 16
+
+/* An encoder job's next item. pn_deal hands each thread a contiguous share
+ * of the items, which head-major is a different head for each thread, so
+ * four heads' K and V stream through the cache at once and each block of
+ * one re-reads its head from L3 or DRAM. Taken one at a time in order, the
+ * threads are on consecutive blocks of one head and read its K and V from
+ * the L3 they share: a layer of Gemma 4's tower (2394 patches, 1.2 MB of
+ * fp32 K and V a head) attends in 165 ms on a Pi 5 this way and in 364
+ * dealt (backend/neon-dp/CLIMB.md, 2026-10-19, a8). An item is a block of
+ * sixteen columns over every patch, 0.1-0.7 ms, against one atomic add. */
+static int enc_take(attn_job *a, uint32_t total, uint32_t *i0, uint32_t *i1) {
+    uint32_t it = atomic_fetch_add_explicit(&a->next, 1, memory_order_relaxed);
+    if (it >= total) return 0;
+    *i0 = it; *i1 = it + 1;
+    return 1;
+}
 
 static void attn_block_worker(void *ud, int idx, int nth) {
     attn_job *a = ud;
@@ -1460,7 +1496,7 @@ static void attn_block_worker(void *ud, int idx, int nth) {
     (void)nth;
 
     uint32_t it0, it_end;
-    while (pn_deal_take(&a->d, idx, &it0, &it_end))
+    while (enc ? enc_take(a, nblk * nh, &it0, &it_end) : pn_deal_take(&a->d, idx, &it0, &it_end))
     for (uint32_t it = it0; it < it_end; it++) {
         uint32_t h  = enc ? it / nblk : it % nh;
         uint32_t t0 = (enc ? it % nblk : it / nh) * CB;
@@ -1472,6 +1508,14 @@ static void attn_block_worker(void *ud, int idx, int nth) {
         const uint16_t *kb = kv->k + (size_t)(h / grp) * kv->cap * hd;
         const uint16_t *vb = kv->v + (size_t)(h / grp) * kv->cap * hd;
 
+        /* an encoder block may be the backend's whole, from the cache's fp32
+         * twin (backend/kernels.h) */
+        if (enc && c->kv32_k && pn_k_attn_bidir_hd(hd)) {
+            size_t kvo = (size_t)(h / grp) * kv->cap * hd;
+            pn_k_attn_bidir(o, nh * hd, q, a->q_stride, R, c->kv32_k + kvo, c->kv32_v + kvo,
+                            hd, n, hd, scale, scores);
+            continue;
+        }
         float rowmax[PN_MAX_GROUP];      /* the score slab's rows, so CB's cap */
         for (uint32_t r = 0; r < R; r++) rowmax[r] = -INFINITY;
         pn_k_attn_scores_n(scores, srow, q, a->q_stride, R, kb, hd, n, hd, scale, rowmax);

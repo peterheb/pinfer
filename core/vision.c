@@ -224,7 +224,7 @@ void pn_vit_forward(pn_vision *v, pn_ctx *c, float *X, uint32_t n, const float *
     const pn_vit_block *B = v->arch->block;
     size_t qn = pn_size_mul(n, H, "vision query buffer");
     float *Q = pn_alloc(pn_size_mul(qn, sizeof(float), "vision query buffer"));
-    float *k = c->s[1], *val = c->s[2], *att = c->s[3];
+    float *k = c->s[1], *val = c->s[2];
     c->bidir_n = n;
     /* pn_rope reads row p0 + t of the table, so a table whose row t is
      * patch t's angles makes the ordinary rotation the arch's 2D one */
@@ -241,11 +241,20 @@ void pn_vit_forward(pn_vision *v, pn_ctx *c, float *X, uint32_t n, const float *
             }
             pn_attn_from(c, l, NULL, k, val, T, p0, T, NULL);
         }
-        /* 2. every patch attends over all of them, then the rest */
+        /* 2. every patch attends over all of them, in one job and in place
+         * over Q, then the rest a chunk at a time. One job, because a head's
+         * K and V are then read by all its blocks while they are in cache:
+         * attended a chunk at a time, every chunk swept every head's again
+         * (8.6 MB a sweep of a so400m tower's fp32 K and V, eight sweeps a
+         * layer at 936 patches), and on a Pi 5 a layer of Gemma 4's tower
+         * attended in 347 ms that way against 165 in one job, Qwen3.5-9B's
+         * in 55.6 against 36.5 (backend/neon-dp/CLIMB.md, 2026-10-19, a7
+         * and a8). In place, because an item reads its own sixteen rows of
+         * one head before it writes them and no other item reads them. */
+        pn_attn_from(c, l, Q, NULL, NULL, n, 0, 0, Q);
         for (uint32_t p0 = 0; p0 < n; p0 += C) {
             uint32_t T = n - p0 < C ? n - p0 : C;
-            pn_attn_from(c, l, Q + (size_t)p0 * H, NULL, NULL, T, p0, 0, att);
-            B->rest(v, c, l, X + (size_t)p0 * H, att, T);
+            B->rest(v, c, l, X + (size_t)p0 * H, Q + (size_t)p0 * H, T);
         }
         if (pn_vision_tap) {
             char nm[16];

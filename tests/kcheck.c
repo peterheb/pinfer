@@ -733,6 +733,109 @@ static void check_attn_n(uint32_t hd, uint32_t G, uint32_t n) {
     free(q); free(kv); free(sA); free(sB); free(oA); free(oB);
 }
 
+/* An image tower's attention block taken whole (pn_k_attn_bidir), where a
+ * backend has a form of its own for it: against the block in double, from
+ * the same fp16 K and V. Its order is its own (the scores, the softmax's
+ * sums, the 1/sum folded into the output), so this is a tolerance, not
+ * bits; the gate for the order is a paired nll. The bar is the definition's
+ * own error: no more than twice as far from the double block as the larger
+ * of the composition on ref's kernels and on this backend's. A wrong lane is
+ * O(1). A backend that composes the block from the three kernels above says
+ * so (pn_k_attn_bidir_hd) and is reported as such. Rows kvs apart and outputs
+ * os apart, as core's cache and output rows are, and R under sixteen for the
+ * last block of a head. */
+void kref_attn_scores_n(float *out, uint32_t os, const float *q, uint32_t qs,
+                        uint32_t G, const uint16_t *k, uint32_t ks,
+                        uint32_t n, uint32_t hd, float scale, float *rowmax);
+void kref_attn_accum_n(float *o, uint32_t os, uint32_t G, const float *w, uint32_t ws,
+                       const uint16_t *v, uint32_t vs, uint32_t n, uint32_t hd);
+void kref_softmax_row(float *x, uint32_t n, float mx);
+
+static void check_attn_bidir(uint32_t hd, uint32_t R, uint32_t n) {
+    uint32_t qs = hd * 3 + 4, os = hd * 2 + 8, kvs = hd;
+    float scale = 1.0f / sqrtf((float)hd);
+    float *q = pn_alloc((size_t)R * qs * sizeof(float));
+    float *o = pn_alloc((size_t)R * os * sizeof(float));
+    uint16_t *k = pn_alloc((size_t)n * kvs * sizeof(uint16_t));
+    uint16_t *v = pn_alloc((size_t)n * kvs * sizeof(uint16_t));
+    float *sc = pn_alloc((size_t)16 * (n + 64) * sizeof(float));
+    double *s = pn_alloc((size_t)n * sizeof(double));
+    for (size_t i = 0; i < (size_t)R * qs; i++) q[i] = frand() * 2.0f;
+    for (size_t i = 0; i < (size_t)n * kvs; i++) k[i] = pn_f32_to_f16_portable(frand() * 2.0f);
+    for (size_t i = 0; i < (size_t)n * kvs; i++) v[i] = pn_f32_to_f16_portable(frand());
+    for (size_t i = 0; i < (size_t)R * os; i++) o[i] = 12345.0f;   /* must be overwritten */
+    if (!pn_k_attn_bidir_hd(hd)) {
+        printf("attn_bidir head_dim %u R %u n %u  composed by core\n", hd, R, n);
+        free(q); free(o); free(k); free(v); free(sc); free(s);
+        return;
+    }
+    /* core's fp32 twin of the cache, made as attn_store makes it */
+    float *k32 = pn_alloc((size_t)n * kvs * sizeof(float));
+    float *v32 = pn_alloc((size_t)n * kvs * sizeof(float));
+    pn_k_load_f16(k32, k, n * kvs);
+    pn_k_load_f16(v32, v, n * kvs);
+    for (size_t i = 0; i < (size_t)n * kvs; i++)
+        if (k32[i] != pn_f16_to_f32_portable(k[i]) || v32[i] != pn_f16_to_f32_portable(v[i])) {
+            printf("  FAIL load_f16 [%zu]\n", i);
+            g_bad++;
+            break;
+        }
+    pn_k_attn_bidir(o, os, q, qs, R, k32, v32, kvs, n, hd, scale, sc);
+    free(k32); free(v32);
+    /* the same block as core composes it, on this backend's kernels (oc) and
+     * on ref's (orf) */
+    float *oc = pn_alloc((size_t)R * os * sizeof(float));
+    float *orf = pn_alloc((size_t)R * os * sizeof(float));
+    float rowmax[16];
+    uint32_t srow = n + 64;
+    for (uint32_t r = 0; r < R; r++) rowmax[r] = -INFINITY;
+    pn_k_attn_scores_n(sc, srow, q, qs, R, k, kvs, n, hd, scale, rowmax);
+    for (uint32_t r = 0; r < R; r++) pn_k_softmax_row(sc + (size_t)r * srow, n, rowmax[r]);
+    memset(oc, 0, (size_t)R * os * sizeof(float));
+    pn_k_attn_accum_n(oc, os, R, sc, srow, v, kvs, n, hd);
+    for (uint32_t r = 0; r < R; r++) rowmax[r] = -INFINITY;
+    kref_attn_scores_n(sc, srow, q, qs, R, k, kvs, n, hd, scale, rowmax);
+    for (uint32_t r = 0; r < R; r++) kref_softmax_row(sc + (size_t)r * srow, n, rowmax[r]);
+    memset(orf, 0, (size_t)R * os * sizeof(float));
+    kref_attn_accum_n(orf, os, R, sc, srow, v, kvs, n, hd);
+    int bad0 = g_bad;
+    double worst = 0, wcomp = 0, wref = 0, big = 0;
+    for (uint32_t r = 0; r < R; r++) {
+        double mx = -1e300, sum = 0;
+        for (uint32_t j = 0; j < n; j++) {
+            double a = 0;
+            for (uint32_t i = 0; i < hd; i++)
+                a += (double)q[(size_t)r * qs + i] * pn_f16_to_f32_portable(k[(size_t)j * kvs + i]);
+            s[j] = a * scale;
+            if (s[j] > mx) mx = s[j];
+        }
+        for (uint32_t j = 0; j < n; j++) { s[j] = exp(s[j] - mx); sum += s[j]; }
+        for (uint32_t d = 0; d < hd; d++) {
+            double a = 0;
+            for (uint32_t j = 0; j < n; j++) a += s[j] * pn_f16_to_f32_portable(v[(size_t)j * kvs + d]);
+            a /= sum;
+            double e = fabs(a - (double)o[(size_t)r * os + d]);
+            double ec = fabs(a - (double)oc[(size_t)r * os + d]);
+            double er = fabs(a - (double)orf[(size_t)r * os + d]);
+            if (e > worst) worst = e;
+            if (ec > wcomp) wcomp = ec;
+            if (er > wref) wref = er;
+            if (fabs(a) > big) big = fabs(a);
+        }
+    }
+    double bar = 2 * (wcomp > wref ? wcomp : wref);
+    if (!(worst <= bar)) {
+        printf("  FAIL attn_bidir max abs %.3g, the compositions %.3g (this backend) %.3g (ref)\n",
+               worst, wcomp, wref);
+        g_bad++;
+    }
+    printf("attn_bidir head_dim %u R %u n %u  max abs %.3g (composed %.3g, ref %.3g) of %.3g  %s\n",
+           hd, R, n, worst, wcomp, wref, big, g_bad == bad0 ? "ok" : "FAIL");
+    free(orf);
+    free(oc);
+    free(q); free(o); free(k); free(v); free(sc); free(s);
+}
+
 /* The softmax row kernel is the one place a backend is allowed to disagree
  * with the reference: a vector exponential is a few ulp where libm's is
  * correctly rounded. Report the error rather than assert bit-equality - the
@@ -1830,6 +1933,19 @@ int main(int argc, char **argv) {
     check_attn_n(64, 16, 33);
     check_attn_n(64, 16, 1001); /* an encoder block (core/forward.c): sixteen columns of
                                  * one head, across several accumulate chunks */
+    check_attn_n(72, 16, 1001); /* the same at SigLIP2 so400m's head width (LFM2.5-VL
+                                 * 1.6B and 3B, Qwen3.5-9B's tower) */
+    check_attn_n(72, 16, 33);
+    check_attn_n(72, 9, 130);
+    check_attn_n(72, 8, 57);
+    check_attn_n(72, 4, 65);
+    check_attn_n(72, 1, 7);
+    check_attn_bidir(64, 16, 936);   /* Qwen3.5 and SigLIP2 base towers, airliner.jpg */
+    check_attn_bidir(72, 16, 936);   /* SigLIP2 so400m */
+    check_attn_bidir(64, 16, 2394);  /* Gemma 4 */
+    check_attn_bidir(72, 9, 37);     /* a head's last block, and odd tails */
+    check_attn_bidir(64, 1, 5);
+    check_attn_bidir(128, 16, 64);   /* a width no backend takes whole */
     check_attn_n(128, 6, 77);
     /* head_dim 128 and 256 now have a literal case of their own for every
      * group size (CLIMB.md h4b2), so every one of those bodies is checked
