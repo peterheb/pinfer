@@ -153,7 +153,10 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
 
 .meta { font-size: .75rem; color: var(--fg-3); margin-top: .4rem; }
 .meta.err { color: var(--err); }
-.acts { display: flex; gap: .1rem; margin: .15rem 0 0 -.45rem; }
+/* under a reply: its actions, then its numbers, on one quiet line */
+.acts { display: flex; align-items: center; gap: .25rem; margin-top: .3rem; min-height: 28px; }
+.acts .meta { margin: 0; }
+.acts .iconbtn.sm { margin-left: -.45rem; }
 .iconbtn.sm { width: 28px; height: 28px; color: var(--fg-3); }
 .iconbtn.sm svg { width: 16px; height: 16px; }
 .msg.user .pics img { cursor: zoom-in; }
@@ -460,9 +463,9 @@ function msgEl(m) {
   } else {
     d.innerHTML = '<svg class="avatar"><use href="#logo"/></svg><div class="col">' +
       '<details class="think" open hidden><summary></summary><div class="t"></div></details>' +
-      '<div class="body"></div><div class="meta"></div>' +
+      '<div class="body"></div>' +
       '<div class="acts"><button type="button" class="iconbtn sm" title="copy the reply" aria-label="copy">' +
-      '<svg><use href="#i-copy"/></svg></button></div></div>';
+      '<svg><use href="#i-copy"/></svg></button><div class="meta"></div></div></div>';
     const copy = d.querySelector(".acts button");
     copy.onclick = async () => {
       if (!await copyText(m.content)) return;
@@ -484,7 +487,7 @@ function paint(d, m, live) {
   th.querySelector(".t").innerHTML = rich(m.reasoning || "", thinking, esc);
   body.innerHTML = rich(m.content.replace(/^\s+/, ""), !!live, md);
   body.classList.toggle("cursor", !!live);
-  d.querySelector(".acts").hidden = !!live || !m.content;
+  d.querySelector(".acts button").hidden = !!live || !m.content;
   if (m.meta && m.meta.err) { meta.className = "meta err"; meta.textContent = m.meta.err; }
   else if (m.meta) {
     meta.className = "meta";
