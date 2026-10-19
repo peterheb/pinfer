@@ -16,7 +16,9 @@
  *
  * A bad adapter is a bad request, not a bad build: the server takes both
  * paths from a JSON field, so every failure here prints one line and returns
- * NULL rather than killing the process.
+ * NULL rather than killing the process. That is also why the bounds below are
+ * the division-first extents of docs/MEMORY_SAFETY.md and not pn_size_mul,
+ * which dies.
  */
 #include "pinfer.h"
 #include "os.h"
@@ -25,6 +27,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <math.h>
+
+/* The writer (tools/pinfer_tools/pnf.py) puts the data and every A and B on
+ * this boundary, and the kernels read them in place as they read a .pnf's. */
+#define ADAPTER_ALIGN 64u
 
 static void *afail(const char *path, const char *fmt, ...) {
     va_list ap;
@@ -40,6 +47,19 @@ static void *map_file(const char *path, size_t *size) {
     const char *why = "";
     void *p = pn_map_file(path, size, &why);
     return p ? p : afail(path, "%s", why);
+}
+
+/* [off, off + n) lies inside `avail` bytes, decided without forming the sum. */
+static int inside(uint64_t avail, uint64_t off, uint64_t n) {
+    return off <= avail && n <= avail - off;
+}
+
+/* count * width when that fits in `avail` bytes, decided without forming the
+ * product first. */
+static int fits(uint64_t count, uint64_t width, uint64_t avail, uint64_t *out) {
+    if (width && count > avail / width) return 0;
+    *out = count * width;
+    return 1;
 }
 
 static void hex32(const uint8_t *d, char *out) {
@@ -80,8 +100,11 @@ pn_steer *pn_steer_load(const char *path, const pn_model *m) {
                  "built for hidden %u x %u layers, %s is hidden %u x %u layers",
                  h.hidden, h.n_layers, m->hdr.name, m->hidden, m->n_layers);
         why = msg;
-    } else if (h.data_off < sizeof h + (uint64_t)h.n_entries * sizeof(pnv_entry) ||
-               h.data_off + (uint64_t)h.n_entries * h.hidden * 4 > size) {
+    } else if (h.data_off < sizeof h || h.data_off > size || h.data_off % ADAPTER_ALIGN
+               || h.n_entries > (h.data_off - sizeof h) / sizeof(pnv_entry)) {
+        why = "the entry table does not end before a 64-byte-aligned vector block";
+    } else if (h.n_entries > (size - h.data_off) / ((uint64_t)h.hidden * sizeof(float))) {
+        /* hidden is the model's, so nonzero, and the division cannot fault */
         why = "truncated: the vector data runs past the end of the file";
     }
     if (why) { pn_unmap(map, size); return afail(path, "%s", why); }
@@ -98,6 +121,10 @@ pn_steer *pn_steer_load(const char *path, const pn_model *m) {
             pn_steer_free(s);
             return afail(path, "entry %u names layer %u, the model has %u",
                          i, layer, m->n_layers);
+        }
+        if (!isfinite(s->ent[i].scale)) {
+            pn_steer_free(s);
+            return afail(path, "entry %u has a scale that is not a number", i);
         }
     }
     /* The name is informational - a vector trained on one checkpoint is often
@@ -190,11 +217,19 @@ pn_lora *pn_lora_load(const char *path, pn_model *m) {
         snprintf(msg, sizeof msg, "format version %u, this build reads 1", h.version);
         why = msg;
     } else if (h.n_targets == 0) why = "no targets";
-    else if (h.rank == 0 || h.rank_pad < h.rank || h.rank_pad % PN_QK) {
+    else if (h.n_targets > m->hdr.n_tensors) {
+        /* each target is a distinct tensor of the base, checked below */
+        snprintf(msg, sizeof msg, "%u targets, the base has %u tensors",
+                 h.n_targets, m->hdr.n_tensors);
+        why = msg;
+    } else if (h.rank == 0 || h.rank_pad < h.rank || h.rank_pad % PN_QK
+               || h.rank_pad - h.rank >= PN_QK) {
         snprintf(msg, sizeof msg, "rank %u / rank_pad %u is not a rank padded to %u",
                  h.rank, h.rank_pad, (unsigned)PN_QK);
         why = msg;
-    } else if (h.data_off < table || h.data_off > size) why = "truncated target table";
+    } else if (!isfinite(h.alpha)) why = "alpha is not a number";
+    else if (h.data_off < table || h.data_off > size || h.data_off % ADAPTER_ALIGN)
+        why = "truncated target table";
     if (why) { pn_unmap(map, size); return afail(path, "%s", why); }
 
     if (memcmp(h.base_digest, m->hdr.digest, 32) != 0) {
@@ -217,14 +252,16 @@ pn_lora *pn_lora_load(const char *path, pn_model *m) {
     memset(a->by_desc, 0xFF, (size_t)a->n_desc * sizeof(int32_t));   /* -1 */
     a->tg = pn_alloc((size_t)h.n_targets * sizeof(lora_target));
 
-    const pna_target *tt = (const pna_target *)((const char *)map + sizeof h);
+    const char *tab = (const char *)map + sizeof h;
     const char *data = (const char *)map + h.data_off;
-    uint64_t avail = size - h.data_off;
+    uint64_t avail = size - h.data_off, prev_end = 0;
     uint32_t rows_max = 0;
 
     for (uint32_t i = 0; i < h.n_targets; i++) {
+        pna_target t;                    /* copied out, then checked */
+        memcpy(&t, tab + (size_t)i * sizeof t, sizeof t);
         char name[65];
-        memcpy(name, tt[i].name, 64);
+        memcpy(name, t.name, 64);
         name[64] = 0;
         int32_t di = desc_index(m, name);
         if (di < 0) {
@@ -236,36 +273,49 @@ pn_lora *pn_lora_load(const char *path, pn_model *m) {
             return afail(path, "target '%s' appears twice", name);
         }
         const pn_tensor_desc *d = &m->descs[di];
-        uint32_t rows = (uint32_t)d->dims[0];
-        uint32_t cols = (uint32_t)(d->n_dims > 1 ? d->dims[1] : 1);
-        if (tt[i].type != PN_F32 && tt[i].type != PN_Q8_0) {
+        if (d->n_dims != 2) {
+            pn_lora_free(a, m);
+            return afail(path, "target '%s' is not a matrix", name);
+        }
+        uint32_t rows = (uint32_t)d->dims[0], cols = (uint32_t)d->dims[1];
+        if (t.type != PN_F32 && t.type != PN_Q8_0) {
             pn_lora_free(a, m);
             return afail(path, "target '%s': type %s, expected f32 or q8_0",
-                         name, pn_type_name(tt[i].type));
+                         name, pn_type_name(t.type));
         }
-        if (tt[i].type != PN_F32 && (cols % PN_QK)) {
+        if (t.type != PN_F32 && (cols % PN_QK)) {
             pn_lora_free(a, m);
             return afail(path, "target '%s': %u columns is not a multiple of %u",
                          name, cols, (unsigned)PN_QK);
         }
-        uint64_t na = (uint64_t)h.rank * pn_row_bytes(tt[i].type, cols);
-        uint64_t nb = (uint64_t)rows   * pn_row_bytes(tt[i].type, h.rank_pad);
-        if (tt[i].off_a + na > avail || tt[i].off_b + nb > avail ||
-            tt[i].off_a + na > tt[i].off_b) {
+        /* A then B, each on the boundary, each after the last target's B, all
+         * inside the file: the order the writer lays them in. */
+        uint64_t na, nb;
+        if (!fits(h.rank, pn_row_bytes(t.type, cols), avail, &na)
+            || !fits(rows, pn_row_bytes(t.type, h.rank_pad), avail, &nb)
+            || t.off_a % ADAPTER_ALIGN || t.off_b % ADAPTER_ALIGN
+            || t.off_a < prev_end || !inside(avail, t.off_a, na)
+            || t.off_b < t.off_a + na || !inside(avail, t.off_b, nb)) {
             pn_lora_free(a, m);
-            return afail(path, "target '%s': A/B run past the end of the file", name);
+            return afail(path, "target '%s': A/B overlap or run past the end of the file", name);
         }
+        prev_end = t.off_b + nb;
         lora_target *g = &a->tg[i];
         /* No name on A and B: pn_lora_apply keys off the base file's
          * descriptor table, so a nameless tensor can never find a target and
          * the matmuls below cannot recurse into this function. */
-        g->a = (pn_tensor){ data + tt[i].off_a, tt[i].type, h.rank, cols, NULL };
-        g->b = (pn_tensor){ data + tt[i].off_b, tt[i].type, rows, h.rank_pad, NULL };
+        g->a = (pn_tensor){ data + t.off_a, t.type, h.rank, cols, NULL };
+        g->b = (pn_tensor){ data + t.off_b, t.type, rows, h.rank_pad, NULL };
         a->by_desc[di] = (int32_t)i;
         if (rows > rows_max) rows_max = rows;
     }
 
     size_t C = pn_chunk_for(m);       /* the most columns a forward hands over */
+    uint64_t wide = h.rank_pad > rows_max ? h.rank_pad : rows_max;
+    if (wide > SIZE_MAX / sizeof(float) / C) {
+        pn_lora_free(a, m);
+        return afail(path, "rank %u is too large for this machine's scratch", h.rank_pad);
+    }
     a->t  = pn_alloc(C * h.rank * sizeof(float));
     a->tp = pn_alloc(C * h.rank_pad * sizeof(float));  /* pad stays zero */
     a->u  = pn_alloc(C * rows_max * sizeof(float));

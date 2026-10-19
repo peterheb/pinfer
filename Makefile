@@ -810,6 +810,8 @@ check-args: pinfer
 # adapter built on it: both of these failed that way after the 2026-09-16/17
 # re-quantizations and nothing said so until a README re-bench. One token
 # each, well under a second; skipped per adapter when its base is not here.
+# Then tests/adaptercheck.py: 32 malformed .pna and .pnv files, each refused
+# with exit 1 and never a signal (core/adapters.c returns NULL to the server).
 # <adapter>:<base model file>
 SHIPPED_ADAPTERS := \
   examples/intent/intent-lfm2.5-350m.pna:lfm2.5-350m.pnf \
@@ -828,6 +830,10 @@ check-adapters: pinfer
 	       exit 1; fi; \
 	done; \
 	[ $$ran = 1 ] || echo "check: no base model in $(MODELS) for a shipped adapter - skipping check-adapters"
+	@if [ -f "$(MODELS)/smollm2-360m.pnf" ] && command -v python3 >/dev/null 2>&1; then \
+	  python3 tests/adaptercheck.py ./pinfer "$(MODELS)/smollm2-360m.pnf" \
+	    examples/intent/intent-smollm2-360m.pna; \
+	else echo "check-adapters: no smollm2-360m.pnf or python3 - skipping tests/adaptercheck.py"; fi
 
 # The whole shelf, not the sample: every models/*.pnf through smoke and a
 # perplexity read. TEXT is any page of English; the README's own excerpt is
