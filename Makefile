@@ -535,23 +535,25 @@ MODELS  ?= models
 # arrive together; a name is taken from the first that has it.
 HFDIRS  ?= $(HOME)/pinfer-models/dl $(HOME)/pi5cpm5/dl
 
-# <model file>:<checkpoint directory name>:<template-check flags>
+# <model file>:<checkpoint directory name>:<template-check flags>. A family
+# that reasons is checked with thinking off and on, in one process
+# (--think=both), because importing transformers is 2 s of each run.
 CHECK_MODELS := \
-  minicpm5-1b.pnf:MiniCPM5-1B:--think \
-  spark-x2.5-1.7b.pnf:Spark-X2.5-1.7B:--think \
+  minicpm5-1b.pnf:MiniCPM5-1B:--think=both \
+  spark-x2.5-1.7b.pnf:Spark-X2.5-1.7B:--think=both \
   smollm2-360m.pnf:SmolLM2-360M-Instruct: \
   lfm2.5-350m.pnf:LFM2.5-350M: \
-  qwen3.5-0.8b.pnf:Qwen3.5-0.8B:--think \
+  qwen3.5-0.8b.pnf:Qwen3.5-0.8B:--think=both \
   granite-4.0-1b.pnf:granite-4.0-1b: \
-  granite-4.2-3b.pnf:granite-4.2-3b:--think \
-  minicpm5-2b.pnf:MiniCPM5-2B:--think \
+  granite-4.2-3b.pnf:granite-4.2-3b:--think=both \
+  minicpm5-2b.pnf:MiniCPM5-2B:--think=both \
   lfm2.5-2.6b.pnf:LFM2.5-2.6B: \
   llama-3.2-1b.pnf:Llama-3.2-1B-Instruct: \
-  smollm3-3b.pnf:SmolLM3-3B:--think \
-  qwen3.5-9b.pnf:Qwen3.5-9B:--think \
-  qwen3.5-9b-mimo26.pnf:MiMo-V2.6-Distill-Qwen-9B:--think \
+  smollm3-3b.pnf:SmolLM3-3B:--think=both \
+  qwen3.5-9b.pnf:Qwen3.5-9B:--think=both \
+  qwen3.5-9b-mimo26.pnf:MiMo-V2.6-Distill-Qwen-9B:--think=both \
   k2-horizon-0.9b.pnf:K2-Horizon-0.9B: \
-  gemma-4-e2b.pnf:gemma-4-E2B-it:--think
+  gemma-4-e2b.pnf:gemma-4-E2B-it:--think=both
 
 # Larger sizes whose checkpoints ship the same tokenizer.json and chat
 # template as a smaller one above, byte for byte, so `check` learns nothing
@@ -559,7 +561,7 @@ CHECK_MODELS := \
 # 0.8B's, and MiMo's tokenizer is not, so both stay above.
 CHECK_MODELS_SAME := \
   llama-3.2-3b.pnf:Llama-3.2-3B-Instruct: \
-  gemma-4-e4b.pnf:gemma-4-E4B-it:--think
+  gemma-4-e4b.pnf:gemma-4-E4B-it:--think=both
 
 # The files `check` takes through smoke, one per family and the smallest of
 # each; every file in CHECK_MODELS still has its tokenizer and template held
@@ -595,9 +597,7 @@ check-python: pinfer
 	  echo "== tokcheck $$m"; \
 	  "$$py" tests/tokcheck.py "$$m" "$$hf/tokenizer.json"; \
 	  echo "== template-check $$m"; \
-	  "$$py" tools/pinfer-tools template-check "$$m" "$$hf"; \
-	  if [ -n "$$flags" ]; then \
-	    "$$py" tools/pinfer-tools template-check "$$m" "$$hf" $$flags; fi; \
+	  "$$py" tools/pinfer-tools template-check "$$m" "$$hf" $$flags; \
 	  if [ "$(FULL)" = 1 ] || echo " $(SMOKE_MODELS) " | grep -q " $${c%%:*} "; then \
 	    echo "== smoke $$m"; "$$py" tests/smoke.py "$$m"; fi; \
 	done; \

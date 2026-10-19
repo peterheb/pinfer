@@ -465,8 +465,10 @@ def report(name, ref, hf_text, pn_text, hf_ids, pn_ids):
     return 1
 
 
-def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False, effort=None):
-    ref = Reference(hf_dir)
+def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False, effort=None, ref=None):
+    """`ref`, a Reference already read, lets two runs share one: Gemma 4's
+    tokenizer takes 1.1 s to load through transformers."""
+    ref = ref or Reference(hf_dir)
     todo = [(name, msgs, effort, None) for name, msgs in cases()]
     if n_cases > 0:
         todo = todo[:n_cases]

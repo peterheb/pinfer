@@ -267,8 +267,11 @@ def main(argv=None):
     tc.add_argument("--pinfer", default="./pinfer", help="the engine binary")
     tc.add_argument("--cases", type=int, default=0,
                     help="only the first N conversations (default: all of them)")
-    tc.add_argument("--think", action="store_true",
-                    help="enable_thinking, where the template reads it")
+    tc.add_argument("--think", nargs="?", const="on", default="off",
+                    choices=("off", "on", "both"),
+                    help="enable_thinking, where the template reads it; `both` "
+                         "runs every case with it off and then on, in one "
+                         "process, since importing transformers is 2 s of a run")
     tc.add_argument("--effort", default=None, metavar="LEVEL",
                     help="reasoning_effort for every case (only \"low\" renders "
                          "anything, and only in Granite 4.2); a --think run "
@@ -398,8 +401,11 @@ def main(argv=None):
         return nllcmp.run(a.a, a.b)
     if a.cmd == "template-check":
         from . import template_check
-        return template_check.run(a.model, a.hf_dir, a.pinfer, a.cases, a.think,
-                                  a.effort)
+        ref, bad = template_check.Reference(a.hf_dir), 0
+        for think in {"off": [False], "on": [True], "both": [False, True]}[a.think]:
+            bad |= template_check.run(a.model, a.hf_dir, a.pinfer, a.cases, think,
+                                      a.effort, ref)
+        return bad
     if a.cmd == "bytebudget":
         from . import bytebudget
         return bytebudget.run(a.model)
