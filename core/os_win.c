@@ -53,6 +53,11 @@ void *pn_map_file(const char *path, size_t *size, const char **why) {
         *why = "empty file";
         return NULL;
     }
+    if ((uint64_t)sz.QuadPart > SIZE_MAX) {
+        CloseHandle(f);
+        *why = "file is too large to map";
+        return NULL;
+    }
     HANDLE m = CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL);
     void *p = m ? MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0) : NULL;
     DWORD e = GetLastError();

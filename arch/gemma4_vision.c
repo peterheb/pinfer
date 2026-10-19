@@ -78,7 +78,7 @@ static gv_own *own_of(const pn_vision *v) { return v->own; }
 
 static void gv_block_bind(pn_model *m, pn_vision *v) {
     uint32_t L = v->enc.n_layers, H = v->hidden, I = v->intermediate;
-    gv_layer *Ls = pn_alloc((size_t)L * sizeof(gv_layer));
+    gv_layer *Ls = pn_alloc(pn_size_mul(L, sizeof(gv_layer), "Gemma vision layers"));
     char nm[32];
     snprintf(nm, sizeof nm, "v.l0.q_clip");
     int clipped = pn_has_tensor(m, nm);
@@ -86,25 +86,21 @@ static void gv_block_bind(pn_model *m, pn_vision *v) {
         pn_die("%s: Gemma's vision MLP is GELU-tanh; v.act says %u", m->hdr.name, v->act);
     for (uint32_t l = 0; l < L; l++) {
         gv_layer *y = &Ls[l];
-        y->attn_norm      = pn_vision_bind_layer(m, l, "attn_norm");
-        y->q_norm         = pn_vision_bind_layer(m, l, "q_norm");
-        y->k_norm         = pn_vision_bind_layer(m, l, "k_norm");
-        y->post_attn_norm = pn_vision_bind_layer(m, l, "post_attn_norm");
-        y->ffn_norm       = pn_vision_bind_layer(m, l, "ffn_norm");
-        y->post_ffn_norm  = pn_vision_bind_layer(m, l, "post_ffn_norm");
+        y->attn_norm      = pn_vision_bind_layer_vector(m, l, "attn_norm", H);
+        y->q_norm         = pn_vision_bind_layer_vector(m, l, "q_norm", v->head_dim);
+        y->k_norm         = pn_vision_bind_layer_vector(m, l, "k_norm", v->head_dim);
+        y->post_attn_norm = pn_vision_bind_layer_vector(m, l, "post_attn_norm", H);
+        y->ffn_norm       = pn_vision_bind_layer_vector(m, l, "ffn_norm", H);
+        y->post_ffn_norm  = pn_vision_bind_layer_vector(m, l, "post_ffn_norm", H);
         for (int i = 0; i < N_LINEAR; i++) {
-            y->w[i] = pn_vision_bind_layer(m, l, linear_name[i]);
+            uint32_t rows = i == CGATE || i == CUP ? I : H;
+            uint32_t cols = i == CDOWN ? I : H;
+            y->w[i] = pn_vision_bind_layer_matrix(m, l, linear_name[i], rows, cols);
             if (!clipped) continue;
             snprintf(nm, sizeof nm, "%s_clip", linear_name[i]);
-            pn_tensor t = pn_vision_bind_layer(m, l, nm);
-            if (t.type != PN_F32 || t.rows * t.cols != 4)
-                pn_die("%s: v.l%u.%s is not four floats", m->hdr.name, l, nm);
+            pn_tensor t = pn_vision_bind_layer_vector(m, l, nm, 4);
             memcpy(y->clip[i], t.data, sizeof y->clip[i]);
         }
-        if (y->w[CQ].rows != H || y->w[CQ].cols != H || y->w[CGATE].rows != I
-            || y->w[CUP].rows != I || y->w[CDOWN].cols != I)
-            pn_die("%s: vision block %u is not %u wide with an MLP of %u",
-                   m->hdr.name, l, H, I);
         if (clipped && (memcmp(y->clip[CK], y->clip[CQ], 2 * sizeof(float))
                         || memcmp(y->clip[CV], y->clip[CQ], 2 * sizeof(float))
                         || memcmp(y->clip[CUP], y->clip[CGATE], 2 * sizeof(float))))
@@ -115,7 +111,8 @@ static void gv_block_bind(pn_model *m, pn_vision *v) {
     /* bound here rather than in gv_bind, which runs after: the block needs
      * the weightless norms and the clip flag */
     uint32_t wide = pn_max_u32(H, v->head_dim);
-    gv_own *g = pn_alloc(sizeof *g + wide * sizeof(float));   /* one free (pn_vision_free) */
+    size_t ones = pn_size_mul(wide, sizeof(float), "Gemma vision norm weights");
+    gv_own *g = pn_alloc(pn_size_add(sizeof *g, ones, "Gemma vision state"));
     g->clipped = clipped;
     g->ones = (float *)(g + 1);
     for (uint32_t i = 0; i < wide; i++) g->ones[i] = 1.0f;
@@ -188,17 +185,17 @@ static void gv_bind(pn_model *m, pn_vision *v) {
     g->pool     = pn_param_u32(m, "v.pool");
     g->pos_size = pn_param_u32(m, "v.pos_size");
     g->theta    = pn_param_f32(m, "v.rope_theta");
-    g->patch = pn_bind(m, "v.patch");
-    g->pos   = pn_bind(m, "v.pos");
-    g->proj  = pn_bind(m, "v.proj");
-    if (pn_param_u32(m, "v.out_hidden") != m->hidden || g->proj.rows != m->hidden
-        || g->proj.cols != H)
+    if (!g->px || !g->pool || !g->pos_size || !(g->theta > 0.0f))
+        pn_die("%s: invalid vision patch, pool, position or rope geometry", m->hdr.name);
+    uint32_t px2 = pn_u32_mul(m, g->px, g->px, "vision patch area");
+    uint32_t patch_cols = pn_u32_mul(m, 3, px2, "vision patch width");
+    uint32_t pos_rows = pn_u32_mul(m, 2, g->pos_size, "vision position rows");
+    g->patch = pn_bind_matrix(m, "v.patch", H, patch_cols);
+    g->pos   = pn_bind_f32_matrix(m, "v.pos", pos_rows, H);
+    g->proj  = pn_bind_matrix(m, "v.proj", m->hidden, H);
+    if (pn_param_u32(m, "v.out_hidden") != m->hidden)
         pn_die("%s: the vision projection writes %u-wide rows into a %u-wide text model",
                m->hdr.name, g->proj.rows, m->hidden);
-    if (g->patch.rows != H || g->patch.cols != 3 * g->px * g->px
-        || g->pos.rows != 2 * g->pos_size || g->pos.cols != H || g->pos.type != PN_F32)
-        pn_die("%s: the vision tower's patch or position tensors are not the shapes its "
-               "v.* params say", m->hdr.name);
     if (v->head_dim % 4)
         pn_die("%s: a %u-lane vision head does not split into two rotary axes",
                m->hdr.name, v->head_dim);
@@ -209,7 +206,7 @@ static void gv_bind(pn_model *m, pn_vision *v) {
         g->norm[i] = 2.0f * (x - 0.5f);
     }
     v->enc.widest = pn_max_u32(v->enc.widest, g->patch.cols);
-    v->multiple = g->px * g->pool;
+    v->multiple = pn_u32_mul(m, g->px, g->pool, "vision input multiple");
     v->resize = "aspect_ratio_preserving";
 }
 
@@ -257,7 +254,8 @@ static int gv_grid(const pn_model *m, uint32_t w, uint32_t h, uint32_t *rw, uint
  * as arch/qwen35_vision.c's table, and for the same reason. */
 static float *gv_rope(const gv_own *g, uint32_t n, uint32_t pw, uint32_t hd) {
     uint32_t half = hd / 2, quarter = hd / 4;
-    float *tab = pn_alloc((size_t)n * hd * sizeof(float));
+    size_t values = pn_size_mul(n, hd, "vision rope table");
+    float *tab = pn_alloc(pn_size_mul(values, sizeof(float), "vision rope table"));
     float inv[PN_MAX_HEAD_DIM / 4];
     for (uint32_t k = 0; k < quarter; k++)
         inv[k] = (float)(1.0 / pow((double)g->theta, (double)(2 * k) / (double)half));
@@ -279,17 +277,19 @@ static int gv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
     uint32_t rw, rh, gh, gw;
     if (gv_grid(m, img->w, img->h, &rw, &rh, &gh, &gw)) return -1;
     if (v->head_dim > PN_MAX_HEAD_DIM) pn_die("vision head %u", v->head_dim);
-    const uint32_t P = g->px, K = g->pool, H = v->hidden, PP = 3 * P * P;
+    const uint32_t P = g->px, K = g->pool, H = v->hidden, PP = g->patch.cols;
     const uint32_t ph = rh / P, pw = rw / P, n = ph * pw;
 
     /* 1. the pixels the tower sees, and their digest */
-    uint8_t *px = pn_alloc((size_t)rw * rh * 3);
+    size_t pixels = pn_size_mul(rw, rh, "resized image");
+    uint8_t *px = pn_alloc(pn_size_mul(pixels, 3, "resized image"));
     pn_image_resize(img->rgb, img->w, img->h, px, rw, rh);
     out->digest = pn_image_digest(px, rw, rh);
 
     /* 2. the patches, raster order, each its pixels in raster order with
      * their three channels together: a row of a patch is a run of bytes */
-    float *patches = pn_alloc((size_t)n * PP * sizeof(float));
+    size_t patch_values = pn_size_mul(n, PP, "vision patches");
+    float *patches = pn_alloc(pn_size_mul(patch_values, sizeof(float), "vision patches"));
     for (uint32_t i = 0; i < n; i++) {
         uint32_t r = i / pw, c = i % pw;
         float *p = patches + (size_t)i * PP;
@@ -304,7 +304,8 @@ static int gv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
     /* 3. the embedding: patches through the linear, plus the column's row
      * of the table and the row's */
     pn_ctx *c = pn_vision_ctx(v, n);
-    float *X = pn_alloc((size_t)n * H * sizeof(float));
+    size_t x_values = pn_size_mul(n, H, "vision activations");
+    float *X = pn_alloc(pn_size_mul(x_values, sizeof(float), "vision activations"));
     for (uint32_t p0 = 0; p0 < n; p0 += c->chunk) {
         uint32_t T = n - p0 < c->chunk ? n - p0 : c->chunk;
         pn_matmul(c, X + (size_t)p0 * H, patches + (size_t)p0 * PP, &g->patch, T);
@@ -328,7 +329,9 @@ static int gv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
      * sqrt(hidden) */
     const uint32_t nt = gh * gw;
     const float inv = 1.0f / (float)(K * K), root = (float)sqrt((double)H);
-    float *pooled = pn_alloc((size_t)nt * H * sizeof(float));
+    size_t pooled_values = pn_size_mul(nt, H, "pooled vision activations");
+    float *pooled = pn_alloc(pn_size_mul(pooled_values, sizeof(float),
+                                         "pooled vision activations"));
     for (uint32_t t = 0; t < nt; t++) {
         uint32_t cy = t / gw, cx = t % gw;
         float *o = pooled + (size_t)t * H;
@@ -344,8 +347,8 @@ static int gv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
 
     /* 6. to the text model: a norm with no weight, then the projection */
     pn_rmsnorm(c, pooled, pooled, &g->ones_hidden, nt, H);
-    out->rows = malloc((size_t)nt * m->hidden * sizeof(float));
-    if (!out->rows) pn_die("vision: out of memory for %u image tokens", nt);
+    size_t out_values = pn_size_mul(nt, m->hidden, "vision output");
+    out->rows = pn_alloc(pn_size_mul(out_values, sizeof(float), "vision output"));
     for (uint32_t r0 = 0; r0 < nt; r0 += c->chunk) {
         uint32_t T = nt - r0 < c->chunk ? nt - r0 : c->chunk;
         pn_matmul(c, out->rows + (size_t)r0 * m->hidden, pooled + (size_t)r0 * H, &g->proj, T);

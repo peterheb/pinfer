@@ -37,7 +37,9 @@
  * first written. */
 void *pn_alloc(size_t n) {
     void *p = NULL;
-    if (posix_memalign(&p, 64, (n + 63) & ~(size_t)63)) pn_die("out of memory (%zu)", n);
+    if (n > SIZE_MAX - 63) pn_die("allocation size overflow (%zu)", n);
+    size_t aligned = (n + 63) & ~(size_t)63;
+    if (posix_memalign(&p, 64, aligned ? aligned : 64)) pn_die("out of memory (%zu)", n);
     memset(p, 0, n);
     return p;
 }
@@ -58,6 +60,7 @@ void *pn_map_file(const char *path, size_t *size, const char **why) {
     if (fd < 0) { *why = strerror(errno); return NULL; }
     struct stat st;
     if (fstat(fd, &st) < 0 || st.st_size <= 0) { close(fd); *why = "empty file"; return NULL; }
+    if ((uintmax_t)st.st_size > SIZE_MAX) { close(fd); *why = "file is too large to map"; return NULL; }
     void *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (p == MAP_FAILED) {

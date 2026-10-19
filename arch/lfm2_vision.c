@@ -78,18 +78,26 @@ static void lv_bind(pn_model *m, pn_vision *v) {
     o->crop_tokens = pn_param_u32(m, "v.thumb_tokens");
     o->filter      = pn_param_u32(m, "v.filter");
     o->large       = pn_param_f32(m, "v.large");
-    o->thumb_id    = (int32_t)pn_param_u32(m, "image.thumb");
-    o->tile0       = (int32_t)pn_param_u32(m, "image.tile");
-    o->tile_side   = (int32_t)pn_param_u32(m, "image.tile_side");
-    o->patch = pn_bind(m, "v.patch");   o->patch_b = pn_bind(m, "v.patch_b");
-    o->pos   = pn_bind(m, "v.pos");
+    uint32_t thumb = pn_param_u32(m, "image.thumb");
+    uint32_t tile0 = pn_param_u32(m, "image.tile");
+    uint32_t tile_side = pn_param_u32(m, "image.tile_side");
+    if (thumb >= m->vocab || tile0 >= m->vocab || tile_side > INT32_MAX)
+        pn_die("%s: vision layout token is outside the vocabulary", m->hdr.name);
+    o->thumb_id = (int32_t)thumb;
+    o->tile0 = (int32_t)tile0;
+    o->tile_side = (int32_t)tile_side;
+    if (!o->px || !o->merge || !o->side || !o->tile || !o->max_tiles)
+        pn_die("%s: invalid vision patch, merge, position or tile geometry", m->hdr.name);
+    uint32_t px2 = pn_u32_mul(m, o->px, o->px, "vision patch area");
+    uint32_t patch_cols = pn_u32_mul(m, 3, px2, "vision patch width");
+    uint32_t pos_rows = pn_u32_mul(m, o->side, o->side, "vision position rows");
+    o->patch = pn_bind_matrix(m, "v.patch", v->hidden, patch_cols);
+    o->patch_b = pn_bind_vector(m, "v.patch_b", v->hidden);
+    o->pos = pn_bind_f32_matrix(m, "v.pos", pos_rows, v->hidden);
     pn_vit_bind_merger(m, v, &o->mg, o->merge);
-    uint32_t H = v->hidden, f = o->px * o->merge;
-    if (o->patch.rows != H || o->patch.cols != 3 * o->px * o->px
-        || o->pos.rows != o->side * o->side || o->pos.cols != H || o->pos.type != PN_F32)
-        pn_die("%s: the vision tower's patch or position tensors are not the shapes its "
-               "v.* params say", m->hdr.name);
-    if (o->tile % f || (int32_t)o->max_tiles > o->tile_side || o->filter > PN_RESIZE_BILINEAR)
+    uint32_t f = pn_u32_mul(m, o->px, o->merge, "vision input multiple");
+    if (o->min_tiles > o->max_tiles || o->max_tiles > (uint32_t)o->tile_side
+        || o->tile % f || o->filter > PN_RESIZE_BILINEAR)
         pn_die("%s: a %u-pixel tile, %u tiles a side or resize %u", m->hdr.name, o->tile,
                o->max_tiles, o->filter);
     pn_vit_norm_table(m, o->norm);
@@ -200,7 +208,9 @@ static int lv_grid(const pn_model *m, uint32_t w, uint32_t h, uint32_t *rw, uint
  * in / out, a triangle as wide as the scale when it shrinks and one cell
  * when it grows, each output's taps normalised to sum to one. */
 static float *aa_weights(uint32_t n_in, uint32_t n_out) {
-    float *W = pn_alloc((size_t)n_out * n_in * sizeof(float));
+    size_t values = pn_size_mul(n_out, n_in, "vision interpolation weights");
+    float *W = pn_alloc(pn_size_mul(values, sizeof(float),
+                                    "vision interpolation weights"));
     float scale = (float)n_in / (float)n_out;
     float support = scale >= 1.0f ? scale : 1.0f, inv = scale >= 1.0f ? 1.0f / scale : 1.0f;
     for (uint32_t i = 0; i < n_out; i++) {
@@ -245,7 +255,9 @@ static void aa_pass(const float *in, float *out, const float *W, uint32_t n_in, 
 static float *lv_positions(const lv_own *o, uint32_t ph, uint32_t pw, uint32_t H) {
     const uint32_t S = o->side;
     const float *tab = o->pos.data;
-    float *row = pn_alloc((size_t)S * pw * H * sizeof(float));
+    size_t row_values = pn_size_mul(S, pw, "vision position row");
+    row_values = pn_size_mul(row_values, H, "vision position row");
+    float *row = pn_alloc(pn_size_mul(row_values, sizeof(float), "vision position row"));
     if (pw != S) {
         float *W = aa_weights(S, pw);
         aa_pass(tab, row, W, S, pw, S, H);
@@ -253,7 +265,9 @@ static float *lv_positions(const lv_own *o, uint32_t ph, uint32_t pw, uint32_t H
     } else {
         memcpy(row, tab, (size_t)S * S * H * sizeof(float));
     }
-    float *out = pn_alloc((size_t)ph * pw * H * sizeof(float));
+    size_t out_values = pn_size_mul(ph, pw, "vision positions");
+    out_values = pn_size_mul(out_values, H, "vision positions");
+    float *out = pn_alloc(pn_size_mul(out_values, sizeof(float), "vision positions"));
     if (ph != S) {
         float *W = aa_weights(S, ph);
         aa_pass(row, out, W, S, ph, 1, pw * H);
@@ -277,7 +291,8 @@ static void lv_crop(pn_model *m, pn_ctx *c, const uint8_t *px, uint32_t rw, uint
 
     float *patches = pn_vit_patches(px, rw, rh, P, M, o->norm);
     if (pn_vision_tap) pn_vision_tap("patches", patches, n, 3 * P * P);
-    float *X = pn_alloc((size_t)n * H * sizeof(float));
+    size_t x_values = pn_size_mul(n, H, "vision activations");
+    float *X = pn_alloc(pn_size_mul(x_values, sizeof(float), "vision activations"));
     pn_vit_embed(c, X, patches, n, &o->patch, &o->patch_b);
     free(patches);
     float *pos = lv_positions(o, ph, pw, H);
@@ -305,8 +320,8 @@ static int lv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
     if (lv_layout_of(m, img->w, img->h, &L)) return -1;
     const uint32_t T = o->tile, D = m->hidden, f = o->px * o->merge;
     const uint32_t tile_tokens = (T / f) * (T / f);
-    out->rows = malloc((size_t)L.n * D * sizeof(float));
-    if (!out->rows) pn_die("vision: out of memory for %u image tokens", L.n);
+    size_t out_values = pn_size_mul(L.n, D, "vision output");
+    out->rows = pn_alloc(pn_size_mul(out_values, sizeof(float), "vision output"));
     /* the most patches one crop has: a tile's, or the single crop's */
     uint32_t most = L.cols ? (T / o->px) * (T / o->px) : 0, one = (L.tw / o->px) * (L.th / o->px);
     pn_ctx *c = pn_vision_ctx(v, most > one ? most : one);
@@ -317,7 +332,10 @@ static int lv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
 
     if (L.cols) {
         uint32_t cw = L.cols * T, ch = L.rows * T;
-        uint8_t *canvas = pn_alloc((size_t)cw * ch * 3), *tile = pn_alloc((size_t)T * T * 3);
+        size_t canvas_pixels = pn_size_mul(cw, ch, "vision tile canvas");
+        size_t tile_pixels = pn_size_mul(T, T, "vision tile");
+        uint8_t *canvas = pn_alloc(pn_size_mul(canvas_pixels, 3, "vision tile canvas"));
+        uint8_t *tile = pn_alloc(pn_size_mul(tile_pixels, 3, "vision tile"));
         pn_image_resize_filter(img->rgb, img->w, img->h, canvas, cw, ch, (int)o->filter);
         for (uint32_t r = 0; r < L.rows; r++)
             for (uint32_t col = 0; col < L.cols; col++) {
@@ -336,7 +354,8 @@ static int lv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
         pn_lookup(c, at, &m->embedding, &o->thumb_id, 1);
         at += D;
     }
-    uint8_t *px = pn_alloc((size_t)L.tw * L.th * 3);
+    size_t pixels = pn_size_mul(L.tw, L.th, "resized image");
+    uint8_t *px = pn_alloc(pn_size_mul(pixels, 3, "resized image"));
     pn_image_resize_filter(img->rgb, img->w, img->h, px, L.tw, L.th, (int)o->filter);
     dig = pn_image_digest_from(dig, px, L.tw, L.th);
     lv_crop(m, c, px, L.tw, L.th, at);

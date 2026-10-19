@@ -155,6 +155,10 @@ void pn_build_rope(float *dst, uint32_t n, const pn_rope_spec *s) {
  * matmul's width: one cache line (the reason is at the pack, in pn_matmul). */
 #define PN_XQ_PAD 64
 
+static size_t float_bytes(size_t n, const char *what) {
+    return pn_size_mul(n, sizeof(float), what);
+}
+
 uint32_t pn_chunk_for(const pn_model *m) {
     uint32_t c = pn_k_chunk(m->widest);
     if (c > PN_CHUNK) c = PN_CHUNK;   /* what the fixed buffers hold */
@@ -170,7 +174,8 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
     c->chunk = pn_chunk_for(m);
 
     for (uint32_t i = 0; i < m->n_rope; i++) {
-        c->rope_cs[i] = pn_alloc((size_t)max_ctx * m->rope[i].dim * sizeof(float));
+        size_t n = pn_size_mul(max_ctx, m->rope[i].dim, "rope table");
+        c->rope_cs[i] = pn_alloc(float_bytes(n, "rope table"));
         pn_build_rope(c->rope_cs[i], max_ctx, &m->rope[i]);
     }
 
@@ -178,14 +183,18 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
         const pn_layer_geom *g = &m->geom[l];
         pn_kv *kv = &c->kv[l];
         if (g->kind == PN_LAYER_CONV || g->kind == PN_LAYER_LINEAR) {
-            kv->state = pn_alloc((size_t)(g->conv_width - 1) * g->conv_channels
-                                 * sizeof(float));
+            size_t state = pn_size_mul(g->conv_width - 1, g->conv_channels,
+                                    "convolution state");
+            kv->state = pn_alloc(float_bytes(state, "convolution state"));
             /* The recurrent state of a linear-attention layer, beside the same
              * conv carry a conv layer has. It is the whole of what that layer
              * remembers, and its size does not depend on the context. */
-            if (g->kind == PN_LAYER_LINEAR)
-                kv->lin = pn_alloc((size_t)g->lin_v_heads * g->lin_k_dim
-                                   * g->lin_v_dim * sizeof(float));
+            if (g->kind == PN_LAYER_LINEAR) {
+                size_t lin = pn_size_mul(g->lin_v_heads, g->lin_k_dim,
+                                         "linear-attention state");
+                lin = pn_size_mul(lin, g->lin_v_dim, "linear-attention state");
+                kv->lin = pn_alloc(float_bytes(lin, "linear-attention state"));
+            }
             continue;
         }
         /* A chunk's worth of headroom: a whole chunk's K/V is written before
@@ -193,7 +202,8 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
          * chunk near the end of a window would have been overwritten by the
          * last ones. */
         kv->cap = (g->window && !m->bidir ? g->window : max_ctx) + c->chunk;
-        size_t n = (size_t)g->n_kv_heads * kv->cap * g->head_dim;
+        size_t n = pn_size_mul(g->n_kv_heads, kv->cap, "KV cache");
+        n = pn_size_mul(n, g->head_dim, "KV cache");
         /* An encoder is driven one layer at a time (encode(), below) and
          * nothing reads a layer's K and V once the next layer starts, so
          * every layer borrows the first one's cache, sized for the widest:
@@ -212,11 +222,12 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
         }
         if (m->bidir)
             for (uint32_t j = 1; j < m->n_layers; j++) {
-                size_t nj = (size_t)m->geom[j].n_kv_heads * kv->cap * m->geom[j].head_dim;
+                size_t nj = pn_size_mul(m->geom[j].n_kv_heads, kv->cap, "KV cache");
+                nj = pn_size_mul(nj, m->geom[j].head_dim, "KV cache");
                 if (nj > n) n = nj;
             }
-        kv->k = pn_alloc(n * sizeof(uint16_t));
-        kv->v = pn_alloc(n * sizeof(uint16_t));
+        kv->k = pn_alloc(pn_size_mul(n, sizeof(uint16_t), "KV cache"));
+        kv->v = pn_alloc(pn_size_mul(n, sizeof(uint16_t), "KV cache"));
     }
 
     int nt = pn_nthreads();
@@ -227,12 +238,16 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
      * sixteen-float slices, one thread a slice, and from a 16-byte base each
      * slice shares a line with its neighbours' (the scores below say what
      * that cost). */
-    c->act_raw[0] = pn_alloc(C * m->hidden * sizeof(float) + 64);
-    c->act_raw[1] = pn_alloc(C * m->hidden * sizeof(float) + 64);
+    size_t hidden_bytes = float_bytes(pn_size_mul(C, m->hidden, "hidden activation"),
+                                      "hidden activation");
+    c->act_raw[0] = pn_alloc(pn_size_add(hidden_bytes, 64, "hidden activation"));
+    c->act_raw[1] = pn_alloc(pn_size_add(hidden_bytes, 64, "hidden activation"));
     c->x  = (float *)(((uintptr_t)c->act_raw[0] + 63) & ~(uintptr_t)63);
     c->xn = (float *)(((uintptr_t)c->act_raw[1] + 63) & ~(uintptr_t)63);
     for (int i = 0; i < 6; i++) {
-        c->act_raw[2 + i] = pn_alloc(C * act * sizeof(float) + 64);
+        size_t bytes = float_bytes(pn_size_mul(C, act, "scratch activation"),
+                                   "scratch activation");
+        c->act_raw[2 + i] = pn_alloc(pn_size_add(bytes, 64, "scratch activation"));
         c->s[i] = (float *)(((uintptr_t)c->act_raw[2 + i] + 63) & ~(uintptr_t)63);
     }
 
@@ -245,28 +260,38 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
      * 18 natively on the same 9950X: SmolLM2-135M at 512 positions decoded
      * at 136-141 tok/s against 312-345 (core/SCHED.md). The per-thread
      * maxima get a line each for the same reason. */
-    c->scores_stride = (size_t)PN_MAX_GROUP * (max_ctx + 64);
-    c->scores_raw = pn_alloc((size_t)nt * c->scores_stride * sizeof(float) + 64);
+    c->scores_stride = pn_size_mul(PN_MAX_GROUP,
+                                   pn_size_add(max_ctx, 64, "attention scores"),
+                                   "attention scores");
+    size_t score_bytes = float_bytes(pn_size_mul((size_t)nt, c->scores_stride,
+                                              "attention scores"), "attention scores");
+    c->scores_raw = pn_alloc(pn_size_add(score_bytes, 64, "attention scores"));
     c->scores = (float *)(((uintptr_t)c->scores_raw + 63) & ~(uintptr_t)63);
     uint32_t max_heads = 1;
     for (uint32_t l = 0; l < m->n_layers; l++)
         if (m->geom[l].n_heads > max_heads) max_heads = m->geom[l].n_heads;
+    if (max_heads > UINT32_MAX - 15) pn_die("attention head count overflows scratch stride");
     c->amax_stride = (max_heads + 15u) & ~15u;
-    c->amax_raw = pn_alloc((size_t)nt * c->amax_stride * sizeof(float) + 64);
+    size_t amax_bytes = float_bytes(pn_size_mul((size_t)nt, c->amax_stride,
+                                             "attention maxima"), "attention maxima");
+    c->amax_raw = pn_alloc(pn_size_add(amax_bytes, 64, "attention maxima"));
     c->amax = (float *)(((uintptr_t)c->amax_raw + 63) & ~(uintptr_t)63);
     c->wrow_stride = wide + 64;
-    c->wrow = pn_alloc((size_t)nt * c->wrow_stride * sizeof(float));
-    c->kscratch_stride = (pn_k_scratch_bytes(wide) + 63) & ~(size_t)63;
+    c->wrow = pn_alloc(float_bytes(pn_size_mul((size_t)nt, c->wrow_stride,
+                                            "dequantized rows"), "dequantized rows"));
+    size_t kbytes = pn_k_scratch_bytes(wide);
+    c->kscratch_stride = pn_size_add(kbytes, 63, "kernel scratch") & ~(size_t)63;
     if (c->kscratch_stride == 0) c->kscratch_stride = 64;
-    c->kscratch = pn_alloc((size_t)nt * c->kscratch_stride);
+    c->kscratch = pn_alloc(pn_size_mul((size_t)nt, c->kscratch_stride, "kernel scratch"));
 
     c->xq_stride  = wide + PN_XQ_PAD; /* the capacity; pn_matmul packs at cols + pad */
     c->xqb_stride = wide / PN_QK + 1;
-    c->xq  = pn_alloc(C * c->xq_stride);
-    c->xqd = pn_alloc(C * c->xqb_stride * sizeof(float));
-    c->xqs = pn_alloc(C * c->xqb_stride * sizeof(float));
+    c->xq  = pn_alloc(pn_size_mul(C, c->xq_stride, "quantized activations"));
+    size_t scale_n = pn_size_mul(C, c->xqb_stride, "quantized activation scales");
+    c->xqd = pn_alloc(float_bytes(scale_n, "quantized activation scales"));
+    c->xqs = pn_alloc(float_bytes(scale_n, "quantized activation sums"));
 
-    c->logits = pn_alloc((size_t)m->vocab * sizeof(float));
+    c->logits = pn_alloc(float_bytes(m->vocab, "logits"));
     c->logits_all = NULL;      /* only `ppl` and `logits --all` pay for this */
     c->steer_scale = 1.0f;
     c->xq_src = NULL;
@@ -409,17 +434,24 @@ pn_snap *pn_snap_new(const pn_ctx *c, int full) {
         const pn_layer_geom *g = &c->m->geom[l];
         const pn_kv *kv = &c->kv[l];
         if (kv->state) {
-            s->n_state[l] = (size_t)(g->conv_width - 1) * g->conv_channels;
-            s->state[l] = pn_alloc(s->n_state[l] * sizeof(float));
+            s->n_state[l] = pn_size_mul(g->conv_width - 1, g->conv_channels,
+                                        "snapshot convolution state");
+            s->state[l] = pn_alloc(float_bytes(s->n_state[l], "snapshot convolution state"));
         }
         if (kv->lin) {
-            s->n_lin[l] = (size_t)g->lin_v_heads * g->lin_k_dim * g->lin_v_dim;
-            s->lin[l] = pn_alloc(s->n_lin[l] * sizeof(float));
+            s->n_lin[l] = pn_size_mul(g->lin_v_heads, g->lin_k_dim,
+                                      "snapshot linear-attention state");
+            s->n_lin[l] = pn_size_mul(s->n_lin[l], g->lin_v_dim,
+                                      "snapshot linear-attention state");
+            s->lin[l] = pn_alloc(float_bytes(s->n_lin[l],
+                                              "snapshot linear-attention state"));
         }
         if (full && kv->k && g->window && g->kv_from == l) {
-            s->n_ring[l] = (size_t)g->n_kv_heads * kv->cap * g->head_dim;
-            s->k[l] = pn_alloc(s->n_ring[l] * sizeof(uint16_t));
-            s->v[l] = pn_alloc(s->n_ring[l] * sizeof(uint16_t));
+            s->n_ring[l] = pn_size_mul(g->n_kv_heads, kv->cap, "snapshot KV ring");
+            s->n_ring[l] = pn_size_mul(s->n_ring[l], g->head_dim, "snapshot KV ring");
+            size_t bytes = pn_size_mul(s->n_ring[l], sizeof(uint16_t), "snapshot KV ring");
+            s->k[l] = pn_alloc(bytes);
+            s->v[l] = pn_alloc(bytes);
         }
     }
     return s;
@@ -504,19 +536,22 @@ void pn_ctx_add_image(pn_ctx *c, uint32_t at, const pn_image_embeds *e) {
     pn_model *m = c->m;
     if (m->img_pad < 0) pn_die("%s takes no images: the file has no image.* params",
                                m->hdr.name);
-    if (!e->n || e->n != e->gh * e->gw)
+    if (!e->n || (uint64_t)e->gh * e->gw != e->n)
         pn_die("image: %u rows for a %u x %u grid", e->n, e->gh, e->gw);
-    if (at + e->n > c->max_ctx)
-        pn_die("image: slots %u..%u past the context's %u", at, at + e->n, c->max_ctx);
+    if (at > c->max_ctx || e->n > c->max_ctx - at)
+        pn_die("image: %u rows at slot %u past the context's %u", e->n, at, c->max_ctx);
     images_forget(c, at);
     const pn_ctx_image *prev = c->n_img ? &c->img[c->n_img - 1] : NULL;
-    if (prev && prev->at + prev->n > at)
+    if (prev && (uint64_t)prev->at + prev->n > at)
         pn_die("image at slot %u overlaps the one at %u", at, prev->at);
     if (c->n_img == c->cap_img) {
+        if (c->cap_img > UINT32_MAX / 2) pn_die("too many images in one context");
         c->cap_img = c->cap_img ? 2 * c->cap_img : 4;
-        if (!(c->img = realloc(c->img, c->cap_img * sizeof *c->img))) pn_die("out of memory");
+        size_t bytes = pn_size_mul(c->cap_img, sizeof *c->img, "image list");
+        if (!(c->img = realloc(c->img, bytes))) pn_die("out of memory");
     }
-    size_t bytes = (size_t)e->n * m->hidden * sizeof(float);
+    size_t rows = pn_size_mul(e->n, m->hidden, "image embeddings");
+    size_t bytes = float_bytes(rows, "image embeddings");
     pn_ctx_image *im = &c->img[c->n_img++];
     *im = (pn_ctx_image){ at, e->n, e->gh, e->gw, e->digest, pn_alloc(bytes) };
     memcpy(im->rows, e->rows, bytes);
@@ -542,7 +577,8 @@ static int image_columns(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t 
         }
         return 0;
     }
-    if (!c->mpos) c->mpos = pn_alloc((size_t)c->chunk * sizeof *c->mpos);
+    if (!c->mpos)
+        c->mpos = pn_alloc(pn_size_mul(c->chunk, sizeof *c->mpos, "image positions"));
     int64_t delta = 0;            /* position - slot, from the images wholly before */
     uint32_t i = 0;
     int moved = 0;
@@ -1769,7 +1805,8 @@ static void forward_chunk(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t
 static void chunk_logits(pn_ctx *c, uint32_t T) {
     pn_model *m = c->m;
     if (!c->logits_all)
-        c->logits_all = pn_alloc((size_t)c->chunk * m->vocab * sizeof(float));
+        c->logits_all = pn_alloc(float_bytes(pn_size_mul(c->chunk, m->vocab, "batched logits"),
+                                             "batched logits"));
     pn_rmsnorm_g(c, c->xn, c->x, &m->final_norm, T, m->hidden, m->norm_groups);
     pn_matmul(c, c->logits_all, c->xn, &m->lm_head, T);
     pn_softcap(c, c->logits_all, T);
@@ -1871,7 +1908,8 @@ const float *pn_forward_hidden(pn_ctx *c, const int32_t *tokens, uint32_t n,
 static float *encode(pn_ctx *c, const int32_t *tokens, uint32_t n) {
     pn_model *m = c->m;
     size_t H = m->hidden;
-    float *X = pn_alloc((size_t)n * H * sizeof(float));
+    float *X = pn_alloc(float_bytes(pn_size_mul(n, H, "encoder activations"),
+                                    "encoder activations"));
     embed_rows(m, X, tokens, n);
     /* an image's rows over its pads', and nothing else: an encoder's images
      * are in line (EmbeddingGemma 2), so no position moves */
@@ -1929,8 +1967,8 @@ void pn_embed_images(pn_ctx *c, const int32_t *tokens, uint32_t n,
     float *X = encode(c, tokens, n);
     images_forget(c, 0);              /* read; the next input brings its own */
     size_t H = m->hidden;
-    double *acc = pn_alloc(H * sizeof(double));
-    float *row = pn_alloc(H * sizeof(float));
+    double *acc = pn_alloc(pn_size_mul(H, sizeof(double), "embedding accumulator"));
+    float *row = pn_alloc(float_bytes(H, "embedding row"));
     for (uint32_t t = 0; t < n; t++) {
         pn_rmsnorm_row(row, X + t * H, (const float *)m->final_norm.data, m->hidden,
                        m->norm_groups, m->rms_eps);

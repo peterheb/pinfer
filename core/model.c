@@ -8,11 +8,14 @@
  */
 #include "pinfer.h"
 #include "os.h"
+#include "tokdata.h"
 #include "vision.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include <limits.h>
 
 /* ------------------------------------------------------------- params -- */
 
@@ -33,19 +36,36 @@ int pn_model_kind(const pn_model *m) {
 uint32_t pn_param_u32(const pn_model *m, const char *key) {
     const pn_param *p = find_param(m, key);
     if (!p) pn_die("%s: missing param '%s' (rerun pinfer-tools convert)", m->hdr.name, key);
-    return p->kind == PN_PARAM_F32 ? (uint32_t)p->v.f : p->v.u;
+    if (p->kind == PN_PARAM_F32) {
+        if (!isfinite(p->v.f) || p->v.f < 0.0f || (double)p->v.f > UINT32_MAX
+            || truncf(p->v.f) != p->v.f)
+            pn_die("%s: param '%s' is not a u32", m->hdr.name, key);
+        return (uint32_t)p->v.f;
+    }
+    if (p->kind == PN_PARAM_I32 && p->v.i < 0)
+        pn_die("%s: param '%s' is negative, not a u32", m->hdr.name, key);
+    return p->v.u;
 }
 
 int32_t pn_param_i32(const pn_model *m, const char *key) {
     const pn_param *p = find_param(m, key);
     if (!p) pn_die("%s: missing param '%s' (rerun pinfer-tools convert)", m->hdr.name, key);
-    return p->kind == PN_PARAM_F32 ? (int32_t)p->v.f : p->v.i;
+    if (p->kind == PN_PARAM_F32) {
+        if (!isfinite(p->v.f) || (double)p->v.f < INT32_MIN || (double)p->v.f > INT32_MAX
+            || truncf(p->v.f) != p->v.f)
+            pn_die("%s: param '%s' is not an i32", m->hdr.name, key);
+        return (int32_t)p->v.f;
+    }
+    if (p->kind == PN_PARAM_U32 && p->v.u > INT32_MAX)
+        pn_die("%s: param '%s' does not fit an i32", m->hdr.name, key);
+    return p->v.i;
 }
 
 float pn_param_f32(const pn_model *m, const char *key) {
     const pn_param *p = find_param(m, key);
     if (!p) pn_die("%s: missing param '%s' (rerun pinfer-tools convert)", m->hdr.name, key);
-    return p->kind == PN_PARAM_F32 ? p->v.f : (float)p->v.i;
+    if (p->kind == PN_PARAM_F32) return p->v.f;
+    return p->kind == PN_PARAM_I32 ? (float)p->v.i : (float)p->v.u;
 }
 
 uint32_t pn_param_u32_or(const pn_model *m, const char *key, uint32_t dflt) {
@@ -103,6 +123,44 @@ pn_tensor pn_bind(pn_model *m, const char *name) {
     return t;
 }
 
+static void shape_error(const pn_model *m, const pn_tensor_desc *d,
+                        uint32_t rows, uint32_t cols) {
+    uint32_t got_rows = d->n_dims == 1 ? 1 : (uint32_t)d->dims[0];
+    uint32_t got_cols = d->n_dims == 1 ? (uint32_t)d->dims[0] : (uint32_t)d->dims[1];
+    pn_die("%s: tensor '%s' is [%u,%u], expected [%u,%u]", m->hdr.name, d->name,
+           got_rows, got_cols, rows, cols);
+}
+
+pn_tensor pn_bind_vector(pn_model *m, const char *name, uint32_t n) {
+    const pn_tensor_desc *d = find_desc(m, name);
+    if (!d) pn_die("%s: missing tensor '%s'", m->hdr.name, name);
+    if (d->n_dims != 1 || d->type != PN_F32 || d->dims[0] != n)
+        shape_error(m, d, 1, n);
+    return pn_bind(m, name);
+}
+
+pn_tensor pn_bind_matrix(pn_model *m, const char *name, uint32_t rows, uint32_t cols) {
+    const pn_tensor_desc *d = find_desc(m, name);
+    if (!d) pn_die("%s: missing tensor '%s'", m->hdr.name, name);
+    if (d->n_dims != 2 || d->dims[0] != rows || d->dims[1] != cols)
+        shape_error(m, d, rows, cols);
+    return pn_bind(m, name);
+}
+
+pn_tensor pn_bind_f32_matrix(pn_model *m, const char *name, uint32_t rows, uint32_t cols) {
+    pn_tensor t = pn_bind_matrix(m, name, rows, cols);
+    if (t.type != PN_F32) pn_die("%s: tensor '%s' must be f32", m->hdr.name, name);
+    return t;
+}
+
+pn_tensor pn_bind_cold_matrix(pn_model *m, const char *name, uint32_t rows, uint32_t cols) {
+    pn_tensor t = pn_bind_matrix(m, name, rows, cols);
+    if (m->cold) pn_die("%s: a second cold tensor '%s'; core keeps one", m->hdr.name, name);
+    m->cold = t.data;
+    m->cold_size = (size_t)find_desc(m, name)->nbytes;
+    return t;
+}
+
 /* What a load holds back from the read-ahead and the prefault, as offsets
  * into the mapping rounded out to whole pages, in file order: the cold
  * tensor, which is read a row at a time and never streamed, and the image
@@ -112,7 +170,9 @@ typedef struct { size_t lo, hi; } span;
 
 static span page_span(const pn_model *m, const void *p, size_t n) {
     size_t pg = pn_page_size(), a = (size_t)((const char *)p - (const char *)m->map);
-    span s = { a / pg * pg, (a + n + pg - 1) / pg * pg };
+    size_t end = pn_size_add(a, n, "mapped tensor span"), rem = end % pg;
+    span s = { a / pg * pg,
+               rem ? pn_size_add(end, pg - rem, "mapped tensor page span") : end };
     if (s.hi > m->map_size) s.hi = m->map_size;
     return s;
 }
@@ -122,6 +182,10 @@ static int held_back(const pn_model *m, span s[2]) {
     if (m->cold)  s[n++] = page_span(m, m->cold, m->cold_size);
     if (m->tower) s[n++] = page_span(m, m->tower, m->tower_size);
     if (n == 2 && s[1].lo < s[0].lo) { span t = s[0]; s[0] = s[1]; s[1] = t; }
+    if (n == 2 && s[1].lo <= s[0].hi) {
+        if (s[1].hi > s[0].hi) s[0].hi = s[1].hi;
+        n = 1;
+    }
     return n;
 }
 
@@ -154,7 +218,7 @@ pn_tensor pn_bind_cold(pn_model *m, const char *name) {
     pn_tensor t = pn_bind(m, name);
     if (m->cold) pn_die("%s: a second cold tensor '%s'; core keeps one", m->hdr.name, name);
     m->cold = t.data;
-    m->cold_size = (size_t)t.rows * pn_row_bytes(t.type, t.cols);
+    m->cold_size = (size_t)find_desc(m, name)->nbytes;
     return t;
 }
 
@@ -162,6 +226,34 @@ pn_tensor pn_bind_layer(pn_model *m, uint32_t l, const char *suffix) {
     char nm[80];
     snprintf(nm, sizeof nm, "l%u.%s", l, suffix);
     return pn_bind(m, nm);
+}
+
+static void layer_name(char nm[80], uint32_t l, const char *suffix) {
+    int n = snprintf(nm, 80, "l%u.%s", l, suffix);
+    if (n < 0 || n >= 80) pn_die("layer tensor name is too long");
+}
+
+pn_tensor pn_bind_layer_vector(pn_model *m, uint32_t l, const char *suffix, uint32_t n) {
+    char nm[80]; layer_name(nm, l, suffix);
+    return pn_bind_vector(m, nm, n);
+}
+
+pn_tensor pn_bind_layer_matrix(pn_model *m, uint32_t l, const char *suffix,
+                               uint32_t rows, uint32_t cols) {
+    char nm[80]; layer_name(nm, l, suffix);
+    return pn_bind_matrix(m, nm, rows, cols);
+}
+
+pn_tensor pn_bind_layer_f32_matrix(pn_model *m, uint32_t l, const char *suffix,
+                                   uint32_t rows, uint32_t cols) {
+    char nm[80]; layer_name(nm, l, suffix);
+    return pn_bind_f32_matrix(m, nm, rows, cols);
+}
+
+uint32_t pn_u32_mul(const pn_model *m, uint32_t a, uint32_t b, const char *what) {
+    if (a && b > UINT32_MAX / a)
+        pn_die("%s: %s overflows (%u x %u)", m->hdr.name, what, a, b);
+    return a * b;
 }
 
 uint32_t pn_param_layer_u32(const pn_model *m, uint32_t l, const char *suffix) {
@@ -234,7 +326,8 @@ static void rope_mrope(const pn_model *m, pn_rope_spec *s) {
     if (!pn_param_u32_or(m, "rope_mrope_interleaved", 0))
         pn_die("%s: mrope in contiguous sections is not a layout this build knows",
                m->hdr.name);
-    if (st + sh + sw != s->dim / 2)
+    uint32_t half = s->dim / 2;
+    if (st > half || sh > half - st || sw != half - st - sh)
         pn_die("%s: mrope sections %u+%u+%u do not cover the %u frequencies of a "
                "%u-lane rotary", m->hdr.name, st, sh, sw, s->dim / 2, s->dim);
     for (uint32_t i = 0; i < s->dim / 2; i++)
@@ -242,6 +335,8 @@ static void rope_mrope(const pn_model *m, pn_rope_spec *s) {
 }
 
 uint32_t pn_add_rope(pn_model *m, float theta, uint32_t dim) {
+    if (!(theta > 0.0f) || !isfinite(theta) || !dim || (dim & 1) || dim > PN_MAX_HEAD_DIM)
+        pn_die("%s: invalid rope theta %g or width %u", m->hdr.name, (double)theta, dim);
     pn_rope_spec s;
     memset(&s, 0, sizeof s);
     s.theta = theta;
@@ -264,17 +359,11 @@ void pn_model_load(pn_model *m, const char *path) {
     memset(m, 0, sizeof *m);
     const char *why = "";
     if (!(m->map = pn_map_file(path, &m->map_size, &why))) pn_die("%s: %s", path, why);
-    if (m->map_size < sizeof(pn_header)) pn_die("%s: too short to be a .pnf file", path);
+    char invalid[256];
+    if (!pn_pnf_validate(m->map, m->map_size, invalid, sizeof invalid))
+        pn_die("%s: %s", path, invalid);
 
     memcpy(&m->hdr, m->map, sizeof(pn_header));
-    if (m->hdr.magic != PN_MAGIC)
-        pn_die("%s: not a .pnf file (build one with `pinfer-tools convert`)", path);
-    if (m->hdr.version != PN_VERSION)
-        pn_die("%s: format version %u, this build reads %u "
-               "(rerun `pinfer-tools convert`)", path, m->hdr.version, PN_VERSION);
-
-    if (m->hdr.meta_size && m->hdr.meta_off + m->hdr.meta_size > m->map_size)
-        pn_die("%s: metadata table runs past the end of the file", path);
     m->params = (const pn_param *)((const char *)m->map + m->hdr.params_off);
     m->descs  = (const pn_tensor_desc *)((const char *)m->map + m->hdr.tensors_off);
     m->arch = pn_arch_lookup(m->hdr.arch);
@@ -291,36 +380,78 @@ void pn_model_load(pn_model *m, const char *path) {
     m->max_seq_len = pn_param_u32(m, "max_seq_len");
     m->rms_eps     = pn_param_f32(m, "rms_eps");
     m->norm_groups = 1;
+    if (!m->n_layers || !m->hidden || !m->vocab || !m->max_seq_len)
+        pn_die("%s: layers, hidden, vocab and max_seq_len must be nonzero", path);
+    if (!(m->rms_eps > 0.0f) || !isfinite(m->rms_eps))
+        pn_die("%s: rms_eps must be finite and positive", path);
     if (m->n_layers > PN_MAX_LAYERS)
         pn_die("%s: %u layers, this build holds %u", path, m->n_layers, PN_MAX_LAYERS);
 
     m->pretok_id = pn_param_u32_or(m, "tok.pretok", 0);
     m->chat_id   = pn_param_u32_or(m, "tok.chat", 0);
     m->bos_id    = pn_has_param(m, "tok.bos") ? pn_param_i32(m, "tok.bos") : -1;
+    if (m->chat_id >= PN_CHAT_COUNT)
+        pn_die("%s: unknown chat template %u", path, m->chat_id);
+    if (m->bos_id < -1 || (m->bos_id >= 0 && (uint32_t)m->bos_id >= m->vocab))
+        pn_die("%s: bos token %d is outside the vocabulary", path, m->bos_id);
     m->n_eos     = pn_param_u32_or(m, "tok.n_eos", 0);
-    if (m->n_eos > PN_MAX_EOS) m->n_eos = PN_MAX_EOS;
+    if (m->n_eos > PN_MAX_EOS)
+        pn_die("%s: %u stop tokens, this build holds %u", path, m->n_eos, PN_MAX_EOS);
     for (uint32_t i = 0; i < m->n_eos; i++) {
         char k[16];
         snprintf(k, sizeof k, "tok.eos%u", i);
         m->eos[i] = pn_param_i32(m, k);
+        if (m->eos[i] < 0 || (uint32_t)m->eos[i] >= m->vocab)
+            pn_die("%s: stop token %d is outside the vocabulary", path, m->eos[i]);
     }
     /* all three or none: a pad with no markers around it is a converter bug,
      * and a load that dies says so louder than a file read as text-only */
     m->img_pad = m->img_start = m->img_end = -1;
     if (pn_has_param(m, "image.pad")) {
-        m->img_pad   = (int32_t)pn_param_u32(m, "image.pad");
-        m->img_start = (int32_t)pn_param_u32(m, "image.start");
-        m->img_end   = (int32_t)pn_param_u32(m, "image.end");
+        uint32_t pad = pn_param_u32(m, "image.pad");
+        uint32_t start = pn_param_u32(m, "image.start");
+        uint32_t end = pn_param_u32(m, "image.end");
+        if (pad >= m->vocab || start >= m->vocab || end >= m->vocab
+            || pad > INT32_MAX || start > INT32_MAX || end > INT32_MAX)
+            pn_die("%s: image marker token is outside the vocabulary", path);
+        m->img_pad = (int32_t)pad;
+        m->img_start = (int32_t)start;
+        m->img_end = (int32_t)end;
     }
     m->img_grid = pn_has_param(m, "rope_mrope_t");
 
     m->tok = pn_tok_load((const char *)m->map + m->hdr.tok_off, m->hdr.tok_size,
                          m->pretok_id);
+    if (pn_tok_vocab_size(m->tok) != m->vocab)
+        pn_die("%s: tokenizer has %u tokens, model says %u", path,
+               pn_tok_vocab_size(m->tok), m->vocab);
 
     for (uint32_t l = 0; l < PN_MAX_LAYERS; l++) m->geom[l].kv_from = l;
     m->arch->bind(m);
+    if (m->max_seq_len > UINT32_MAX - PN_CHUNK || !m->max_act || !m->widest
+        || m->max_act > UINT32_MAX - 64 || m->widest > UINT32_MAX - 64)
+        pn_die("%s: invalid context or activation geometry", path);
     for (uint32_t l = 0; l < m->n_layers; l++) {
-        const pn_layer_geom *g = &m->geom[l], *s = &m->geom[g->kv_from];
+        const pn_layer_geom *g = &m->geom[l];
+        if (g->kv_from >= m->n_layers)
+            pn_die("%s: layer %u reads nonexistent layer %u's cache", path, l, g->kv_from);
+        const pn_layer_geom *s = &m->geom[g->kv_from];
+        if (g->kind == PN_LAYER_ATTN
+            && (!g->n_heads || !g->n_kv_heads || !g->head_dim
+                || g->n_heads % g->n_kv_heads
+                || g->n_heads / g->n_kv_heads > PN_MAX_GROUP
+                || g->head_dim > PN_MAX_HEAD_DIM || g->rope >= m->n_rope
+                || g->window > m->max_seq_len))
+            pn_die("%s: invalid attention geometry in layer %u", path, l);
+        if ((g->kind == PN_LAYER_CONV || g->kind == PN_LAYER_LINEAR)
+            && (!g->conv_width || !g->conv_channels))
+            pn_die("%s: invalid convolution geometry in layer %u", path, l);
+        if (g->kind == PN_LAYER_LINEAR
+            && (!g->lin_k_heads || !g->lin_v_heads || !g->lin_k_dim || !g->lin_v_dim
+                || g->lin_v_heads % g->lin_k_heads))
+            pn_die("%s: invalid linear-attention geometry in layer %u", path, l);
+        if (g->kind > PN_LAYER_LINEAR)
+            pn_die("%s: invalid layer kind %u in layer %u", path, g->kind, l);
         if (g->kv_from != l && (g->kv_from > l || s->kv_from != g->kv_from
                                 || s->n_kv_heads != g->n_kv_heads
                                 || s->head_dim != g->head_dim || s->window != g->window))
@@ -344,10 +475,19 @@ void pn_model_load(pn_model *m, const char *path) {
             if (bytes[t] > bytes[m->main_type]) m->main_type = t;
     }
 
+    const pn_tensor_desc *embedding_desc = find_desc(m, "embedding");
     m->embedding  = pn_bind(m, "embedding");
-    m->final_norm = pn_bind(m, "final_norm");
+    if (embedding_desc->n_dims != 2 || m->embedding.cols != m->hidden
+        || m->embedding.rows < m->vocab)
+        pn_die("%s: embedding is [%u,%u], expected at least [%u,%u]", path,
+               m->embedding.rows, m->embedding.cols, m->vocab, m->hidden);
+    m->final_norm = pn_bind_vector(m, "final_norm", m->hidden);
     m->lm_head    = pn_param_u32_or(m, "tie_embeddings", 0)
                         ? m->embedding : pn_bind(m, "lm_head");
+    const pn_tensor_desc *head_desc = find_desc(m, m->lm_head.name);
+    if (head_desc->n_dims != 2 || m->lm_head.cols != m->hidden || m->lm_head.rows < m->vocab)
+        pn_die("%s: lm_head is [%u,%u], expected at least [%u,%u]", path,
+               m->lm_head.rows, m->lm_head.cols, m->vocab, m->hidden);
     /* Some embeddings are padded past the tokenizer's last token - to a power
      * of two, or to a round 248320 - and those rows were never trained.
      * Trimming the lm_head to the vocab is what keeps them out of the softmax,
@@ -359,7 +499,11 @@ void pn_model_load(pn_model *m, const char *path) {
     m->bidir = pn_param_u32_or(m, "bidirectional", 0);
     m->embed_dim = m->hidden;
     if (pn_has_tensor(m, "embed_proj")) {
+        const pn_tensor_desc *proj_desc = find_desc(m, "embed_proj");
         m->embed_proj = pn_bind(m, "embed_proj");
+        if (proj_desc->n_dims != 2 || m->embed_proj.cols != m->hidden)
+            pn_die("%s: embed_proj has %u columns, expected %u", path,
+                   m->embed_proj.cols, m->hidden);
         m->embed_dim = m->embed_proj.rows;
     }
     pn_vision_load(m);

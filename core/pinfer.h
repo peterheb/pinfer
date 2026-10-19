@@ -248,6 +248,20 @@ float pn_gen_default(const pn_model *m, int thinking, const char *name,
 pn_tensor pn_bind(pn_model *m, const char *name);                    /* dies if missing */
 pn_tensor pn_bind_cold(pn_model *m, const char *name);  /* the same, and it is m->cold */
 pn_tensor pn_bind_layer(pn_model *m, uint32_t l, const char *suffix); /* "l<l>.<suffix>" */
+/* Shape-checking forms for file-derived tensors.  A vector is the format's
+ * one-dimensional f32 form; a matrix may use any validated weight type. */
+pn_tensor pn_bind_vector(pn_model *m, const char *name, uint32_t n);
+pn_tensor pn_bind_matrix(pn_model *m, const char *name, uint32_t rows, uint32_t cols);
+pn_tensor pn_bind_f32_matrix(pn_model *m, const char *name, uint32_t rows, uint32_t cols);
+pn_tensor pn_bind_cold_matrix(pn_model *m, const char *name, uint32_t rows, uint32_t cols);
+pn_tensor pn_bind_layer_vector(pn_model *m, uint32_t l, const char *suffix, uint32_t n);
+pn_tensor pn_bind_layer_matrix(pn_model *m, uint32_t l, const char *suffix,
+                               uint32_t rows, uint32_t cols);
+pn_tensor pn_bind_layer_f32_matrix(pn_model *m, uint32_t l, const char *suffix,
+                                   uint32_t rows, uint32_t cols);
+/* Parameter-derived geometry must not wrap before it becomes a tensor shape
+ * or allocation size. */
+uint32_t pn_u32_mul(const pn_model *m, uint32_t a, uint32_t b, const char *what);
 uint32_t  pn_param_layer_u32(const pn_model *m, uint32_t l, const char *suffix);
 int      pn_has_tensor(const pn_model *m, const char *name);
 /* `theta` and `dim` come from the arch, which is the only thing that knows
@@ -1112,6 +1126,11 @@ void pn_parallel_ew(uint32_t n, uint32_t work,
 void   pn_die(const char *fmt, ...);
 void  *pn_alloc(size_t n);          /* zeroed, or dies; 64-byte aligned but
                                      * on Windows (core/os_win.c says why) */
+/* Checked size arithmetic for allocations and byte counts.  Use these at
+ * the point where dimensions are combined: pn_alloc cannot detect an
+ * expression which wrapped before it was called. */
+size_t pn_size_add(size_t a, size_t b, const char *what);
+size_t pn_size_mul(size_t a, size_t b, const char *what);
 double pn_time_ms(void);
 int    pn_nthreads(void);
 void   pn_set_nthreads(int n);

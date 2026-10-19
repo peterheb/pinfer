@@ -53,32 +53,35 @@ static void llama_bind(pn_model *m) {
     g->n_kv_heads    = pn_param_u32(m, "n_kv_heads");
     g->head_dim      = pn_param_u32(m, "head_dim");
     g->intermediate  = pn_param_u32(m, "intermediate");
+    if (!g->n_heads || !g->n_kv_heads || !g->head_dim || !g->intermediate
+        || g->n_heads % g->n_kv_heads || g->head_dim > PN_MAX_HEAD_DIM)
+        pn_die("%s: invalid attention or MLP geometry", m->hdr.name);
     g->qk_norm       = pn_param_u32_or(m, "qk_norm", 0);
     g->nope_interval = pn_param_u32_or(m, "nope_interval", 0);
-    g->q_dim         = g->n_heads * g->head_dim;
-    g->kv_dim        = g->n_kv_heads * g->head_dim;
+    g->q_dim         = pn_u32_mul(m, g->n_heads, g->head_dim, "query width");
+    g->kv_dim        = pn_u32_mul(m, g->n_kv_heads, g->head_dim, "key/value width");
     g->rope = pn_add_rope(m, pn_param_f32(m, "rope_theta"), g->head_dim);
     m->norm_groups = pn_param_u32_or(m, "norm_groups", 1);
     if (m->norm_groups == 0 || m->hidden % m->norm_groups)
         pn_die("%s: norm_groups=%u does not divide hidden=%u",
                m->hdr.name, m->norm_groups, m->hidden);
 
-    llama_layer *L = pn_alloc((size_t)m->n_layers * sizeof(llama_layer));
+    llama_layer *L = pn_alloc(pn_size_mul(m->n_layers, sizeof(llama_layer), "llama layers"));
     m->layers = L;
     for (uint32_t l = 0; l < m->n_layers; l++) {
-        L[l].attn_norm = pn_bind_layer(m, l, "attn_norm");
-        L[l].wq        = pn_bind_layer(m, l, "wq");
-        L[l].wk        = pn_bind_layer(m, l, "wk");
-        L[l].wv        = pn_bind_layer(m, l, "wv");
-        L[l].wo        = pn_bind_layer(m, l, "wo");
+        L[l].attn_norm = pn_bind_layer_vector(m, l, "attn_norm", m->hidden);
+        L[l].wq        = pn_bind_layer_matrix(m, l, "wq", g->q_dim, m->hidden);
+        L[l].wk        = pn_bind_layer_matrix(m, l, "wk", g->kv_dim, m->hidden);
+        L[l].wv        = pn_bind_layer_matrix(m, l, "wv", g->kv_dim, m->hidden);
+        L[l].wo        = pn_bind_layer_matrix(m, l, "wo", m->hidden, g->q_dim);
         if (g->qk_norm) {
-            L[l].q_norm = pn_bind_layer(m, l, "q_norm");
-            L[l].k_norm = pn_bind_layer(m, l, "k_norm");
+            L[l].q_norm = pn_bind_layer_vector(m, l, "q_norm", g->head_dim);
+            L[l].k_norm = pn_bind_layer_vector(m, l, "k_norm", g->head_dim);
         }
-        L[l].ffn_norm  = pn_bind_layer(m, l, "ffn_norm");
-        L[l].w_gate    = pn_bind_layer(m, l, "w_gate");
-        L[l].w_up      = pn_bind_layer(m, l, "w_up");
-        L[l].w_down    = pn_bind_layer(m, l, "w_down");
+        L[l].ffn_norm  = pn_bind_layer_vector(m, l, "ffn_norm", m->hidden);
+        L[l].w_gate    = pn_bind_layer_matrix(m, l, "w_gate", g->intermediate, m->hidden);
+        L[l].w_up      = pn_bind_layer_matrix(m, l, "w_up", g->intermediate, m->hidden);
+        L[l].w_down    = pn_bind_layer_matrix(m, l, "w_down", m->hidden, g->intermediate);
 
         m->geom[l].kind       = PN_LAYER_ATTN;
         m->geom[l].n_heads    = g->n_heads;
