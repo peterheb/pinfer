@@ -19,6 +19,11 @@ void pn_str_free(pn_str *s);
  * 1 for an integer, the shortest repr for a float (1.0, 0.1, 1e-05). */
 void pn_dumps(pn_str *s, pn_json_doc *d, pn_json_node *n);
 void pn_dumps_str(pn_str *s, const char *str);
+/* json.dumps(x, ensure_ascii=False, indent=n), which is how d1 writes a
+ * state (core/decide.c): the same spelling of every value, each member on a
+ * line of its own `n` spaces deeper than its container, "," ending the line
+ * and ": " after a key, and an empty container as {} or []. */
+void pn_dumps_indent(pn_str *s, pn_json_doc *d, pn_json_node *n, int indent, int depth);
 /* Jinja's `|string` of a value, which is Python's str(): a string as it is,
  * True, False and None capitalised, numbers as json.dumps writes them. A
  * mapping or a list is not asked for here; every template sends those to

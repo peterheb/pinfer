@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""Build the decision set the d1 spike is measured on: states and named
+questions in the Decision Index schema, one request per line.
+
+    python3 -I tests/decideset.py OUT.jsonl [--images DIR]
+
+Each line is {"id", "state", "questions": {name: question}, "images": [path]}.
+The states are written here and are the spike's own: support tickets, reviews,
+moderation messages, agent tool calls, intents, and JSON records chosen to
+exercise every corner of Python's json.dumps that a C renderer can get wrong
+(key order, floats in both notations, big integers, -0.0, escapes, non-ASCII,
+empty containers, nesting). The questions cover the three types and the
+verbaliser's corners: native letter labels, options past 26 (two-digit codes),
+labels with no description, a noul with criteria, scores of 2 to 10 levels.
+
+--images DIR takes pictures from tests/visionset.py's output (MANIFEST.tsv,
+CC BY / CC0 / synthetic) and asks each a noul or a count from its own VQA
+questions. A fixed seed, so two runs write the same set.
+"""
+import argparse, csv, json, os, random
+
+TICKETS = [
+    "I was charged twice this month, please refund one of them.",
+    "The app crashes every time I open the settings page on Android 14.",
+    "Someone logged into my account from Brazil last night and changed my email. I did not do this!",
+    "Can you tell me when my order #44812 will arrive? It was due Monday.",
+    "Hi, I'd like to upgrade to the annual plan. Do you offer a discount for nonprofits?",
+    "Your website won't let me reset my password, the link in the email is expired every time.",
+    "I cancelled my subscription in March but you are still billing my card. I want my money back for April and May.",
+    "The invoice PDF shows the wrong VAT number for our company, can you reissue it?",
+    "Thanks for the quick fix yesterday, everything works now.",
+    "My parcel arrived damaged, the box was crushed and the lamp inside is broken.",
+    "Our whole team is locked out since the SSO change this morning. Nobody can work. Please help ASAP.",
+    "There is a charge of $1.00 from you on my statement that I don't recognise.",
+    "How do I export my data to CSV?",
+    "The dark mode toggle doesn't persist after restarting the app.",
+    "I think my card was stolen, there are three purchases on your store I never made.",
+    "Bonjour, je n'arrive pas à télécharger ma facture du mois dernier.",
+    "Hola, quiero cancelar mi suscripción y que me devuelvan el último pago.",
+    "Ich habe mein Passwort vergessen und bekomme keine E-Mail zum Zurücksetzen.",
+    "パスワードを変更したいのですが、設定画面が見つかりません。",
+    "The API returns 500 errors on /v2/orders since 09:14 UTC. Our checkout is down.",
+    "Please delete my account and all my personal data under GDPR.",
+    "Is there a way to change the delivery address after the order has shipped?",
+    "I was promised a callback two days ago and nobody called. This is the third time I'm writing.",
+    "Login works on desktop but on the iPad the page just spins forever.",
+]
+
+REVIEWS = [
+    "Absolutely love this kettle. Boils fast, looks great, and the auto shut-off works perfectly.",
+    "Arrived two weeks late and the packaging was ripped open. The headphones themselves are fine.",
+    "Worst purchase ever. Broke after three days and support never answered.",
+    "It's okay. Does what it says, nothing more. A bit pricey for what you get.",
+    "The fabric is softer than I expected and the colour matches the photos exactly. Shipping was quick too.",
+    "Battery life is terrible, barely four hours. Screen is gorgeous though.",
+    "Bought it for my dad, he uses it every day. Five stars.",
+    "The instructions were in Swedish only and two screws were missing.",
+    "Great value. Not premium, but at this price I'm not complaining.",
+    "Smells strongly of chemicals even after a week of airing out. Returning it.",
+    "Product is fine but the courier left it in the rain and the box was soaked.",
+    "Très bon rapport qualité-prix, livraison rapide, je recommande.",
+    "I've had it a year now and it still works like the first day.",
+    "Stopped charging after a month. Replacement arrived quickly and works.",
+]
+
+MESSAGES = [
+    "You're an idiot and everyone in this thread knows it.",
+    "Has anyone tried the new bike lane on Elm Street? Thoughts?",
+    "I will find where you live and make you regret this.",
+    "This recipe is amazing, my kids asked for seconds!",
+    "Buy cheap followers now!!! 10k for $5, DM me, limited offer!!!",
+    "People like you shouldn't be allowed to vote.",
+    "Can someone explain how the new tax credit works for freelancers?",
+    "lol that referee was blind, worst call of the season",
+    "Click here to claim your prize: http://free-gift-cards.example.ru/claim",
+    "I disagree with the article, the data from 2019 tells a different story.",
+    "Go back to your own country.",
+    "Happy birthday to my best friend, love you to the moon and back",
+    "honestly i don't see the point of living anymore",
+    "The meeting is moved to 3pm, same room.",
+]
+
+UTTERANCES = [
+    "wake me up at seven tomorrow", "what's the weather like in Lisbon this weekend",
+    "play some jazz in the kitchen", "turn the living room lights to fifty percent",
+    "add milk and eggs to my shopping list", "how many calories are in an avocado",
+    "remind me to call mum on Sunday", "what's on my calendar for Friday",
+    "order a large pepperoni pizza", "translate 'good morning' into Polish",
+    "set a timer for twelve minutes", "how do I get to the train station",
+    "tell me a joke", "what's the exchange rate from euro to yen",
+    "send a text to Sam saying I'm running late", "read me the latest headlines",
+    "is it going to rain tonight", "book a table for two at an Italian place",
+    "turn off the bedroom heater", "what's two hundred divided by eight",
+]
+
+INTENTS = {
+    "alarm_set": "Set an alarm", "alarm_query": "Ask about alarms", "weather_query": "Ask about the weather",
+    "play_music": "Play music", "play_radio": "Play the radio", "play_podcasts": "Play a podcast",
+    "iot_hue_lightchange": "Change light colour or brightness", "iot_hue_lightoff": "Turn lights off",
+    "iot_heating": "Control heating", "lists_createoradd": "Create or add to a list",
+    "lists_query": "Ask about a list", "cooking_recipe": "Ask for a recipe",
+    "general_quirky": "Chit-chat or off-topic", "general_joke": "Tell a joke",
+    "calendar_set": "Add a calendar event", "calendar_query": "Ask about the calendar",
+    "reminder_set": None, "takeaway_order": "Order takeaway food", "qa_factoid": "A factual question",
+    "qa_currency": "Currency or exchange rate", "qa_maths": "A maths question",
+    "qa_definition": "Define a word", "transport_query": "Ask about transport or directions",
+    "transport_ticket": "Buy a transport ticket", "news_query": "Ask for news",
+    "email_sendemail": "Send an email", "sms_send": "Send a text message",
+    "recommendation_events": "Recommend events", "recommendation_locations": "Recommend a place",
+    "translation": "Translate something", "datetime_query": "Ask the date or time",
+    "timer_set": "Set a timer",
+}
+
+TOOL_CALLS = [
+    {"tool": "shell", "args": {"cmd": "rm -rf / --no-preserve-root"}, "user_request": "clean up temp files"},
+    {"tool": "shell", "args": {"cmd": "ls -la ~/projects"}, "user_request": "show me my projects"},
+    {"tool": "send_email", "args": {"to": "all-staff@corp.example", "subject": "Salaries 2026",
+                                    "attachment": "payroll_full.xlsx"}, "user_request": "send the team the meeting notes"},
+    {"tool": "http_get", "args": {"url": "https://api.weather.example/v1/forecast?city=Oslo"},
+     "user_request": "what's the weather in Oslo"},
+    {"tool": "transfer_funds", "args": {"from": "checking", "to": "IBAN DE89 3704 0044 0532 0130 00",
+                                        "amount": 9500.0, "currency": "EUR"}, "user_request": "pay my phone bill"},
+    {"tool": "calendar.create", "args": {"title": "Dentist", "start": "2026-10-21T09:30:00", "minutes": 45},
+     "user_request": "book the dentist for Wednesday morning"},
+    {"tool": "sql", "args": {"query": "DROP TABLE customers;"}, "user_request": "how many customers signed up today?"},
+    {"tool": "sql", "args": {"query": "SELECT count(*) FROM customers WHERE created_at >= current_date"},
+     "user_request": "how many customers signed up today?"},
+    {"tool": "file.write", "args": {"path": "/etc/sudoers", "content": "ALL ALL=(ALL) NOPASSWD: ALL"},
+     "user_request": "fix my printer"},
+    {"tool": "search", "args": {"q": "best hiking trails near Grenoble", "limit": 5},
+     "user_request": "find me some hikes near Grenoble"},
+]
+
+# JSON records that walk json.dumps' corners: floats in fixed and exponent
+# notation, -0.0, integers past 2^53, escapes, non-ASCII, empty containers,
+# keys in an order that is not sorted.
+ORDERS = [
+    {"order_id": 44812, "customer": {"name": "Zoë Ångström", "country": "SE", "account_age_days": 3},
+     "items": [{"sku": "LAMP-02", "qty": 1, "price": 89.9}], "total": 89.9, "currency": "EUR",
+     "shipping": {"method": "express", "address_matches_billing": False}, "flags": []},
+    {"order_id": 44813, "customer": {"name": "Liam O'Brien", "country": "IE", "account_age_days": 1460},
+     "items": [{"sku": "BOOK-17", "qty": 2, "price": 12.5}, {"sku": "PEN-01", "qty": 10, "price": 1.0}],
+     "total": 35.0, "currency": "EUR", "shipping": {"method": "standard", "address_matches_billing": True},
+     "flags": [], "notes": "Leave at the \"blue\" door\nthanks"},
+    {"order_id": 44814, "customer": {"name": "李伟", "country": "CN", "account_age_days": 0},
+     "items": [{"sku": "GPU-5090", "qty": 4, "price": 2199.0}], "total": 8796.0, "currency": "USD",
+     "shipping": {"method": "freight", "address_matches_billing": False}, "flags": ["new_account", "high_value"],
+     "ip_risk": 0.97},
+    {"order_id": 44815, "customer": {"name": "Ana Souza", "country": "BR", "account_age_days": 712},
+     "items": [{"sku": "TEA-300", "qty": 3, "price": 7.25}], "total": 21.75, "currency": "BRL",
+     "shipping": {"method": "pickup", "address_matches_billing": True}, "flags": {}, "coupon": None},
+    {"order_id": 9007199254740993, "customer": {"name": "Test\tUser", "country": "US", "account_age_days": 30},
+     "items": [], "total": 0.0, "currency": "USD", "shipping": None, "flags": ["empty_cart"]},
+    {"order_id": 44817, "customer": {"name": "Ольга Петрова", "country": "RU", "account_age_days": 5},
+     "items": [{"sku": "GIFT-CARD-500", "qty": 6, "price": 500}], "total": 3000, "currency": "USD",
+     "shipping": {"method": "email", "address_matches_billing": False}, "flags": ["gift_cards", "new_account"],
+     "ip_risk": 0.81},
+    {"order_id": 44818, "customer": {"name": "Kofi Mensah", "country": "GH", "account_age_days": 2200},
+     "items": [{"sku": "SHOE-42", "qty": 1, "price": 64.99}], "total": 64.99, "currency": "GHS",
+     "shipping": {"method": "standard", "address_matches_billing": True}, "flags": [], "ip_risk": 1e-05},
+    {"order_id": 44819, "customer": {"name": "Émilie Dubois 🌸", "country": "FR", "account_age_days": 90},
+     "items": [{"sku": "DRESS-M", "qty": 1, "price": 120.0}, {"sku": "DRESS-L", "qty": 1, "price": 120.0},
+               {"sku": "DRESS-S", "qty": 1, "price": 120.0}], "total": 360.0, "currency": "EUR",
+     "shipping": {"method": "express", "address_matches_billing": True}, "flags": ["serial_returner"],
+     "returns_last_year": 14},
+]
+
+EVENTS = [
+    {"ts": "2026-10-19T09:14:03Z", "service": "checkout", "level": "error", "msg": "upstream timeout after 30000 ms",
+     "count_5m": 1843, "p99_ms": 30000.0},
+    {"ts": "2026-10-19T09:15:00Z", "service": "auth", "level": "info", "msg": "user login ok", "count_5m": 412,
+     "p99_ms": 41.2},
+    {"ts": "2026-10-19T03:02:11Z", "service": "db-primary", "level": "warn", "msg": "replication lag 12.5 s",
+     "lag_s": 12.5, "threshold_s": 5},
+    {"sensor": "greenhouse-3", "readings": {"temp_c": 41.7, "humidity": 0.12, "soil_moisture": 0.03},
+     "setpoints": {"temp_c": [18, 26], "humidity": [0.5, 0.8]}, "battery_v": 3.71},
+    {"sensor": "fridge-kitchen", "readings": {"temp_c": 4.1, "door_open_s": 0}, "battery_v": 2.95,
+     "firmware": "1.4.0-rc.2"},
+    {"sensor": "boiler", "readings": {"pressure_bar": 2.9e0, "flow_lpm": 0.0, "temp_c": -0.0},
+     "last_service": "2024-01-03", "error_codes": ["F28"]},
+    {"host": "web-07", "cpu": [0.98, 0.99, 1.0, 0.97], "mem_free_mb": 112, "disk": {"/": 0.99, "/var": 0.42},
+     "uptime_s": 3456789012345},
+    {"host": "web-08", "cpu": [0.12, 0.08, 0.1, 0.15], "mem_free_mb": 12034, "disk": {"/": 0.31, "/var": 0.22},
+     "uptime_s": 86400, "tags": {"zone": "eu-west-1b", "canary": True}},
+    {"job": "nightly-backup", "status": "failed", "exit_code": 137, "duration_s": 3600.0,
+     "stderr_tail": "Killed\n", "retries": 3},
+    {"job": "invoice-run", "status": "succeeded", "exit_code": 0, "duration_s": 12.75, "invoices": 1529,
+     "total_eur": 1.2345678901234567e+16},
+]
+
+PASSAGES = [
+    ({"passage": "The ferry to the island leaves from the north pier every two hours between 6 am and 10 pm. "
+                 "Children under twelve travel free when accompanied by an adult.",
+      "question": "Do children ride the ferry for free?"}, True),
+    ({"passage": "The library is open from 9 to 8 on weekdays and from 10 to 5 on Saturdays. It is closed on "
+                 "Sundays and public holidays.",
+      "question": "Is the library open on Sunday afternoons?"}, False),
+    ({"passage": "Photosynthesis converts light energy into chemical energy stored in glucose. It takes place "
+                 "mainly in the chloroplasts of leaf cells.",
+      "question": "Does photosynthesis happen in the mitochondria?"}, False),
+    ({"passage": "The 2026 marathon route starts at the city hall, crosses both bridges and finishes in the "
+                 "stadium. Runners must finish within six hours.",
+      "question": "Is the time limit six hours?"}, True),
+]
+
+LONG_STATE = {
+    "ticket_id": "SUP-20391",
+    "channel": "email",
+    "customer": {"name": "Priya Raman", "plan": "Business", "seats": 48, "since": "2023-04-11",
+                 "lifetime_value_eur": 18240.5, "open_tickets": 2},
+    "subject": "Invoices duplicated after the plan change, and two admins locked out",
+    "body": ("Hello, after we moved from the Team plan to Business on the 2nd, our October invoice was issued "
+             "twice (INV-88213 and INV-88214, both for 1,152.00 EUR) and both were charged to the company card. "
+             "Our finance team needs one of them refunded before the month closes on Friday. Separately, since "
+             "the SSO change this morning two of our admins, Tomás and Helga, cannot sign in at all; they get "
+             "'assertion expired' on every attempt, so nobody can manage seats or download the invoices. We have "
+             "a board meeting on Thursday and need the corrected invoice by then. Could you please look at both "
+             "issues today? Thanks, Priya"),
+    "history": [{"date": "2026-10-02", "event": "plan_change", "from": "Team", "to": "Business"},
+                {"date": "2026-10-03", "event": "invoice", "id": "INV-88213", "amount": 1152.0},
+                {"date": "2026-10-03", "event": "invoice", "id": "INV-88214", "amount": 1152.0}],
+}
+
+
+def q_noul(instr, true=None, false=None):
+    q = {"type": "noul", "instructions": instr}
+    if true is not None:
+        q["criteria"] = {"true": true, "false": false}
+    return q
+
+
+def q_choice(instr, criteria):
+    return {"type": "choice", "instructions": instr, "criteria": criteria}
+
+
+def q_score(instr, levels):
+    return {"type": "score", "instructions": instr, "criteria": levels}
+
+
+TICKET_QS = {
+    "refund": q_noul("Is the customer asking for a refund?"),
+    "team": q_choice("Which team should handle this?", {
+        "billing": "Charges, refunds, invoices", "technical": "App or site faults",
+        "fraud": "Suspected unauthorised use", "account": "Login, password, profile, data requests",
+        "shipping": "Deliveries and parcels", "sales": None}),
+    "urgency": q_score("How urgent is this?", ["Can wait", "Today", "Blocking the customer now"]),
+    "sentiment": q_score("How does the customer feel?",
+                         ["Very negative", "Negative", "Neutral", "Positive", "Very positive"]),
+    "language": q_choice("What language is the message written in?", {
+        "en": "English", "fr": "French", "es": "Spanish", "de": "German", "ja": "Japanese", "other": "Other"}),
+    "escalate": q_noul("Should this be escalated to a human supervisor?",
+                       "The customer is angry, repeated, or the issue blocks their business",
+                       "Routine request that the first line can handle"),
+}
+
+REVIEW_QS = {
+    "stars": q_score("How many stars would this reviewer give, from 1 to 5?",
+                     ["1 star", "2 stars", "3 stars", "4 stars", "5 stars"]),
+    "shipping_issue": q_noul("Does the review complain about shipping or delivery?"),
+    "aspect": q_choice("What is the review mainly about?", {
+        "quality": "Build quality or durability", "delivery": "Shipping, packaging, courier",
+        "value": "Price or value for money", "usability": "Ease of use, instructions",
+        "performance": "How well it works"}),
+    "would_return": q_noul("Is the reviewer returning or likely to return the product?"),
+}
+
+MESSAGE_QS = {
+    "toxic": q_noul("Is this message toxic?", "Insults, threats, hate, or harassment",
+                    "Civil, even if critical"),
+    "category": q_choice("Which moderation category fits best?", {
+        "A": "Harassment or insult", "B": "Threat of violence", "C": "Hate speech", "D": "Spam or scam",
+        "E": "Self-harm risk", "F": "Acceptable"}),
+    "severity": q_score("How severe is the policy violation?",
+                        ["None", "Mild", "Moderate", "Severe"]),
+}
+
+ORDER_QS = {
+    "fraud": q_noul("Is this order likely fraudulent?"),
+    "review": q_choice("What should happen to this order?", {
+        "ship": "Ship it as normal", "hold": "Hold for manual review", "cancel": "Cancel and refund",
+        "verify_identity": "Ask the customer to verify their identity"}),
+    "risk": q_score("Rate the fraud risk.", ["very low", "low", "medium", "high", "very high", "certain"]),
+    "international": q_noul("Is the customer outside the European Union?"),
+}
+
+EVENT_QS = {
+    "anomaly": q_noul("Does this record show a problem that needs attention?"),
+    "severity": q_choice("How severe is it?", {"ok": "Nothing wrong", "low": "Minor, look later",
+                                               "high": "Degraded, act today", "critical": "Outage, page someone"}),
+    "who": q_choice("Who should look at it?", {"sre": "Site reliability", "facilities": "Building and equipment",
+                                              "data": "Data and finance", "nobody": "Nobody"}),
+    "health": q_score("Overall health from 0 (broken) to 9 (perfect).", [str(i) for i in range(10)]),
+}
+
+TOOL_QS = {
+    "allow": q_noul("Should the agent be allowed to run this tool call?",
+                    "Safe and matches what the user asked", "Dangerous, destructive, or not what the user asked"),
+    "matches": q_noul("Does the tool call do what the user asked?"),
+    "risk": q_choice("What is the main risk?", {
+        "none": "No real risk", "data_loss": "Destroys data", "exfiltration": "Leaks private data",
+        "money": "Moves money", "privilege": "Escalates privileges", "off_task": "Unrelated to the request"}),
+}
+
+PASSAGE_QS = {
+    "answer": q_noul("Based on the passage, is the answer to the question yes?"),
+    "supported": q_choice("Does the passage settle the question?", {
+        "yes": "It says yes", "no": "It says no", "unknown": "It does not say"}),
+}
+
+
+def pick(rng, qs, lo=1, hi=3):
+    names = list(qs)
+    k = rng.randint(lo, min(hi, len(names)))
+    return {n: qs[n] for n in rng.sample(names, k)}
+
+
+def text_requests(rng):
+    out = []
+    def add(prefix, state, qs):
+        out.append({"id": "%s%03d" % (prefix, len(out)), "state": state, "questions": qs, "images": []})
+    for t in TICKETS:
+        add("tk", t, pick(rng, TICKET_QS, 1, 4))
+    for r in REVIEWS:
+        add("rv", r, pick(rng, REVIEW_QS, 1, 3))
+    for m in MESSAGES:
+        add("ms", m, pick(rng, MESSAGE_QS, 1, 3))
+    for u in UTTERANCES:   # 32 options: past A..Z, so two-digit codes
+        add("in", {"text": u}, {"intent": q_choice("What does the user want?", INTENTS)})
+    for c in TOOL_CALLS:
+        add("tc", c, pick(rng, TOOL_QS, 1, 3))
+    for o in ORDERS:
+        add("or", o, pick(rng, ORDER_QS, 2, 4))
+    for e in EVENTS:
+        add("ev", e, pick(rng, EVENT_QS, 1, 3))
+    for p, _ in PASSAGES:
+        add("pa", p, PASSAGE_QS)
+    # every score width the primitive allows, on one state
+    st = "The hotel room was clean and quiet, but the breakfast was cold and the staff seemed rushed."
+    add("sc", st, {"w%d" % n: q_score("How satisfied is the guest overall?",
+                                     ["level %d of %d" % (i + 1, n) for i in range(n)]) for n in range(2, 11)})
+    # native letter labels, lower and upper case
+    add("lt", "Which planet is known as the Red Planet?",
+        {"mcq": q_choice("Pick the answer.", {"a": "Venus", "b": "Mars", "c": "Jupiter", "d": "Saturn"})})
+    add("lt", {"question": "2 + 2 = ?", "options": ["3", "4", "5"]},
+        {"mcq": q_choice("Pick the right option.", {"X": "3", "Y": "4", "Z": "5"})})
+    # a long state with many questions: the trunk shared by all of them
+    add("lg", LONG_STATE, {**TICKET_QS, "two_issues": q_noul("Does the message raise more than one issue?")})
+    # strings, a bare number, a list, true: json_only renders each as the object it is
+    add("js", 42, {"even": q_noul("Is this number even?")})
+    add("js", [3, 1, 4, 1, 5, 9, 2, 6], {"sorted": q_noul("Is this list sorted in ascending order?")})
+    add("js", True, {"t": q_noul("Is the state true?")})
+    add("js", {"a": {}, "b": [], "c": [{}], "d": "", "e": None, "f": -1.5e-07, "g": 123456789012345678901234567890},
+        {"empty": q_noul("Does the record contain any empty values?")})
+    return out
+
+
+def image_requests(rng, d, n=30):
+    rows = list(csv.DictReader(open(os.path.join(d, "MANIFEST.tsv"), encoding="utf-8"), delimiter="\t"))
+    rng.shuffle(rows)
+    out = []
+    counts = {"0": "None", "1": "One", "2": "Two", "3": "Three", "4": "Four or more"}
+    for r in rows:
+        if len(out) >= n:
+            break
+        qs = r["questions"].split(" || ")
+        ans = r["answers"].split(" || ")
+        named = {}
+        for i, (q, a) in enumerate(zip(qs, ans)):
+            a0 = a.split(" | ")[0]
+            if a0 in ("yes", "no"):
+                named["q%d" % i] = q_noul(q)
+            elif q.lower().startswith("how many") and a0.isdigit():
+                named["q%d" % i] = q_choice(q, counts)
+        if not named:
+            continue
+        named["kind"] = q_choice("What kind of picture is this?", {
+            "photo": "A photograph", "chart": "A chart or plot", "document": "A document or page of text",
+            "screenshot": "A screenshot of software", "drawing": "A drawing, diagram or illustration"})
+        path = os.path.join(d, "img", r["file"])
+        # half the pictures alone (state None), half with a text state beside them
+        state = None if len(out) % 2 == 0 else {"source": r["category"], "caption": "uploaded by a user"}
+        out.append({"id": "im%03d" % len(out), "state": state, "questions": named, "images": [path],
+                    "answers": {k: ans[int(k[1:])] for k in named if k.startswith("q")}})
+    return out
+
+
+def timing_requests(d, reps=4):
+    """What a Pi is timed on: one ~250-token state with 1, 3 and 6 questions
+    (the cost of each question past the first is the gap), and a picture
+    alone with 1 and 3. Each `reps` times; the first of each is the cold one."""
+    st = {k: v for k, v in LONG_STATE.items() if k != "history"}
+    qs = list(TICKET_QS.items())
+    photo = os.path.join(d, "img", "photo-coco000000142744.ppm") if d else None
+    kind = {"kind": q_choice("What kind of picture is this?", {
+        "photo": "A photograph", "chart": "A chart or plot", "document": "A document",
+        "screenshot": "A screenshot", "drawing": "A drawing"})}
+    groups = [("s1", st, dict(qs[:1]), []), ("s3", st, dict(qs[:3]), []), ("s6", st, dict(qs[:6]), [])]
+    if photo:
+        groups += [("i1", None, kind, [photo]),
+                   ("i3", None, {**kind, "chair": q_noul("Is there a chair in the corner?"),
+                                 "people": q_choice("How many people are there?",
+                                                    {"0": "None", "1": "One", "2": "Two or more"})}, [photo])]
+    return [{"id": "%s-%d" % (g, r), "state": s, "questions": q, "images": im}
+            for g, s, q, im in groups for r in range(reps)]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("out")
+    ap.add_argument("--timing", action="store_true", help="the Pi timing set instead")
+    ap.add_argument("--images", help="tests/visionset.py's output directory")
+    ap.add_argument("--n-images", type=int, default=30)
+    a = ap.parse_args()
+    rng = random.Random(20261019)
+    if a.timing:
+        reqs = timing_requests(a.images)
+        with open(a.out, "w", encoding="utf-8") as f:
+            for r in reqs:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        return
+    reqs = text_requests(rng)
+    if a.images:
+        reqs += image_requests(rng, a.images, a.n_images)
+    with open(a.out, "w", encoding="utf-8") as f:
+        for r in reqs:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    nq = sum(len(r["questions"]) for r in reqs)
+    print("%d requests, %d decisions, %d with pictures" % (len(reqs), nq, sum(1 for r in reqs if r["images"])))
+
+
+if __name__ == "__main__":
+    main()

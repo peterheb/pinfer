@@ -20,6 +20,7 @@
 #include "json.h"
 #include "mdterm.h"
 #include "chat_tools.h"   /* pn_str */
+#include "decide.h"
 #include "os.h"
 
 #include <ctype.h>
@@ -2211,6 +2212,59 @@ static int cmd_info(int argc, char **argv) {
     return 0;
 }
 
+/* -------------------------------------------------------------- decide -- */
+
+/* The d1 spike's front end: one request per line of a JSONL file, each
+ * {"id", "state", "questions", "images"}, answered one line each with the
+ * request's id spliced in (core/decide.c does the work). PN_DECIDE_IDS=1
+ * adds each prompt's ids, the probabilities and the rendered text, which
+ * tests/decidecmp.py diffs against Liquid's code. */
+static int cmd_decide(int argc, char **argv) {
+    opts o = default_opts();
+    o.warm = 0;
+    o.multi = 1;
+    parse_opts(argc, argv, &o);
+    if (o.n_inputs != 1) {
+        fprintf(stderr, "usage: pinfer decide <model.pnf> requests.jsonl\n");
+        return 1;
+    }
+    pn_model m; pn_ctx *c;
+    load(&m, &c, &o, NEED_HEAD);
+    const char *ev = getenv("PN_DECIDE_IDS");
+    int ids = ev && *ev == '1';
+    size_t len;
+    char *all = read_file(o.inputs[0], &len);
+    double t0 = pn_time_ms();
+    int n = 0;
+    for (char *line = all, *nl; line && *line; line = nl ? nl + 1 : NULL) {
+        nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        if (!*line) continue;
+        pn_json_doc d;
+        if (pn_json_parse(&d, strdup(line), 1) < 0 || !pn_json_root(&d))
+            pn_die("line %d: not JSON", n + 1);
+        pn_str out = {0};
+        char why[400];
+        double t = pn_time_ms();
+        if (pn_decide(&m, c, &d, pn_json_root(&d), ids, &out, why, sizeof why))
+            pn_die("request %d: %s", n + 1, why);
+        double ms = pn_time_ms() - t;
+        const char *id = pn_json_str(&d, pn_json_root(&d), "id", "");
+        printf("{\"id\": ");
+        { pn_str q = {0}; pn_dumps_str(&q, id); fputs(q.p, stdout); pn_str_free(&q); }
+        printf(", \"ms\": %.1f, %s\n", ms, out.p + 1);
+        fflush(stdout);
+        pn_str_free(&out);
+        pn_json_free(&d);
+        n++;
+    }
+    fprintf(stderr, "pinfer: %d request%s, %.1f ms\n", n, n == 1 ? "" : "s", pn_time_ms() - t0);
+    free(all); free(o.inputs);
+    pn_ctx_free(c);
+    pn_model_free(&m);
+    return 0;
+}
+
 /* ---------------------------------------------------------------- main -- */
 
 int main(int argc, char **argv) {
@@ -2223,6 +2277,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "tokenize")) return cmd_tokenize(argc - 2, argv + 2);
     if (!strcmp(argv[1], "embed"))    return cmd_embed(argc - 2, argv + 2);
     if (!strcmp(argv[1], "rerank"))   return cmd_rerank(argc - 2, argv + 2);
+    if (!strcmp(argv[1], "decide"))   return cmd_decide(argc - 2, argv + 2);
     if (!strcmp(argv[1], "info"))     return cmd_info(argc - 2, argv + 2);
     if (!strcmp(argv[1], "chat"))     return cmd_model(argc - 2, argv + 2, 1);
     if (!strcmp(argv[1], "run"))      return cmd_model(argc - 2, argv + 2, 0);
