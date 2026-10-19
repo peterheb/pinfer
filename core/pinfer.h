@@ -332,7 +332,6 @@ typedef struct pn_ctx {
                                 * (pn_k_attn_bidir_hd); NULL otherwise */
     float   *amax;                                /* [thread][head] row maxima */
     uint32_t amax_stride;                         /* floats a thread's row, a line's worth */
-    void    *scores_raw, *amax_raw, *act_raw[8];  /* what free() gets */
     float   *wrow;        size_t wrow_stride;     /* one dequantised row (f32 path) */
     void    *kscratch;    size_t kscratch_stride; /* backend gemm scratch */
     /* int8 activations for the whole chunk, and what is currently in them:
@@ -1137,6 +1136,12 @@ void pn_parallel_ew(uint32_t n, uint32_t work,
 void   pn_die(const char *fmt, ...);
 void  *pn_alloc(size_t n);          /* zeroed, or dies; 64-byte aligned but
                                      * on Windows (core/os_win.c says why) */
+/* A context's buffers, straight from the OS: zeroed, 64-byte aligned on every
+ * system, and committed a page at a time as they are first touched, so a KV
+ * cache costs only the positions a run reaches (core/os_posix.c says what
+ * that saves). Released with pn_free_lazy, never with free(). */
+void  *pn_alloc_lazy(size_t n);
+void   pn_free_lazy(void *p);
 /* Checked size arithmetic for allocations and byte counts.  Use these at
  * the point where dimensions are combined: pn_alloc cannot detect an
  * expression which wrapped before it was called. */
