@@ -660,26 +660,46 @@ function applySettings() {
 }
 
 /* ---------------------------------------------------------------- model -- */
+// Asked at load, when the server setting changes, after a request fails, and
+// every 10 s while the page is in view, so the dot follows a server that
+// stops or restarts under an open page. The server answers one request at a
+// time, so a question asked while someone else's reply is generating waits
+// for it: one ask with no answer in 5 s is "busy or out of reach" (grey). A
+// refused connection is "down" (red), and so is a second silent ask in a
+// row, since some networks drop a connection to a closed port instead of
+// refusing it (WSL2 does), and there silence is all a stopped server gives.
+const DOWN = "nothing answered at ";
+let probing = false, seen = "", quiet = 0;    // seen: the /v1/models entry drawn; quiet: silent asks in a row
 async function probe() {
-  const dots = [$("dot"), $("dot2")];
+  if (probing) return;
+  probing = true;
+  const dot = (c, title) => { for (const d of [$("dot"), $("dot2")]) { d.className = "dot " + c; d.title = title; } };
   $("server").textContent = settings.url.replace(/^https?:\/\//, "");
   try {
-    const r = await fetch(settings.url.replace(/\/+$/, "") + "/v1/models");
-    const j = await r.json();
-    const m = j.data[0];
+    const r = await fetch(settings.url.replace(/\/+$/, "") + "/v1/models",
+                          { signal: AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined });
+    const m = (await r.json()).data[0];
+    quiet = 0;
+    dot("ok", "the server is answering");
+    if ($("foot").textContent.startsWith(DOWN)) $("foot").textContent = "";
+    if (JSON.stringify(m) === seen) return;     // nothing changed: leave the controls be
+    seen = JSON.stringify(m);
     model = m.pinfer || { reasoning: "none" };
-    for (const d of dots) d.className = "dot ok";
     $("modelname2").textContent = m.id;
-    $("foot").textContent = "";
   } catch (e) {
-    model = null;
-    for (const d of dots) d.className = "dot err";
+    const silent = e.name === "TimeoutError";
+    if (silent && ++quiet < 2) { dot("", "no answer in 5 s: busy with another reply, or out of reach"); return; }
+    seen = ""; model = null;
+    dot("err", "nothing is answering");
     $("modelname2").textContent = "no server";
-    $("foot").textContent = "nothing answered at " + settings.url + " — start one with: pinfer serve <model.pnf>";
-  }
+    $("foot").textContent = DOWN + settings.url + (silent ? " for 15 s: busy with another chat, or stopped"
+                                                           : " — start one with: pinfer serve <model.pnf>");
+  } finally { probing = false; }
   $("attach").hidden = !(model && model.vision);
   renderControls();
 }
+setInterval(() => { if (!document.hidden && !streaming) probe(); }, 10000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden && !streaming) probe(); });
 
 /* ------------------------------------------------------------- pictures -- */
 // A JPEG or PNG goes to the server as the file itself, when it is within
@@ -908,7 +928,7 @@ async function ask(text) {
       think: det ? det.reasoning_tokens : 0, prompt: usage ? usage.prompt_tokens : null };
   } catch (e) {
     if (e.name === "AbortError") reply.meta = { tokens: chunks, think: 0, rate: 0, prompt: null };
-    else reply.meta = { err: String(e) };
+    else { reply.meta = { err: String(e) }; probe(); }
     if (!reply.content && !reply.reasoning && !reply.meta.err) chat.msgs.pop();   // stopped before a word
   }
   if (raf) cancelAnimationFrame(raf);
@@ -955,7 +975,7 @@ $("save").onclick = saveChat;
 $("lightbox").onclick = () => { $("lightbox").hidden = true; $("lbimg").removeAttribute("src"); };
 $("closeset").onclick = () => { $("drawer").hidden = true; };
 $("drawer").addEventListener("click", e => { if (e.target === $("drawer")) $("drawer").hidden = true; });
-$("url").onchange = () => { settings.url = $("url").value.trim(); saveSettings(); probe(); };
+$("url").onchange = () => { settings.url = $("url").value.trim(); seen = ""; saveSettings(); probe(); };
 $("system").onchange = () => { settings.system = $("system").value; saveSettings(); };
 $("maxtok").onchange = () => { settings.maxtok = Number($("maxtok").value) || null; saveSettings(); };
 $("budget").onchange = () => { settings.budget = Number($("budget").value) || null; saveSettings(); };
