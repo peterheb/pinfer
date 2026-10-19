@@ -7,14 +7,16 @@
 #   make BACKEND=avx2             x86-64 AVX2 + FMA + F16C: desktops, WSL
 #   make ARCH="llama lfm2"        only these architectures (default: all)
 #   make win_x64 / win_arm64      build/win_*/pinfer.exe, cross-built with llvm-mingw
-#   make check                    host-side tests on the ref backend
+#   make sign                     both .exe files, signed by your own sign.bat (WSL)
+#   make check                    the fast tier, before every commit
+#   make check-full               all of it, before a merge (see the tiers below)
 #   make check-c / check-python   just the compiler half / just the model half
 #   make check-inline             the inline budget is still on (see LTOFLAGS)
 #   make check-snap               snapshot / restore over the model files
 #   make check-json               JSON mode: the automaton, then real answers
 #   make check-tools              tool calls: the template's replay, real calls
 #   make check-det                the same request twice is the same bits, cold or warm
-#   make check-win                the Windows .exe files built, and run where WSL can
+#   make check-win                the Windows .exe files built (run them: FULL=1)
 #   make check-md-sanitize        the chat Markdown renderer under ASan/UBSan
 #   make check-kquant             the CUDA K-quant encoder writes numpy's bytes
 #   make check-native             the rest, on the board
@@ -292,15 +294,29 @@ win_x64_check:
 	        check-c check-snap check-json check-toolcheck
 
 # The Windows half of `check`, wherever it can run: skipped without llvm-mingw
-# (a Pi, a Mac), both .exe files built with it, and the x64 one run where the
-# host can start it, which is WSL. A Windows build that breaks fails `check`.
+# (a Pi, a Mac), and otherwise both .exe files built, so a Windows build that
+# breaks fails `check`. With FULL=1 the x64 one also runs its checks where the
+# host can start it, which is WSL.
 check-win:
 	@if ! command -v $(WIN_X64_CC) >/dev/null 2>&1; then \
 	  echo "check-win: no llvm-mingw ($(WIN_X64_CC)) - skipping the Windows build"; exit 0; fi; \
 	$(MAKE) win_arm64 >/dev/null; \
-	if ls /proc/sys/fs/binfmt_misc/WSLInterop* >/dev/null 2>&1; then $(MAKE) win_x64_check; \
-	else $(MAKE) win_x64 >/dev/null && echo "check-win: built both .exe files; this host cannot run one"; fi
-.PHONY: win_x64 win_arm64 win_x64_check check-win
+	if [ "$(FULL)" = 1 ] && ls /proc/sys/fs/binfmt_misc/WSLInterop* >/dev/null 2>&1; then $(MAKE) win_x64_check; \
+	else $(MAKE) win_x64 >/dev/null && echo "check-win: built both .exe files$(if $(FULL),; this host cannot run one, (run them: make check-win FULL=1))"; fi
+.PHONY: win_x64 win_arm64 win_x64_check check-win sign
+
+# Both .exe files signed, for anything that leaves this machine. The identity
+# is the signer's and not the tree's, so the signing is done by their own
+# batch file, which takes one path: SIGN_BAT, %USERPROFILE%\sign.bat unless
+# named, run through WSL's interop. cmd.exe starts from a Windows directory so
+# it does not refuse a UNC working directory. signtool's log shows on failure.
+SIGN_BAT ?= %USERPROFILE%\sign.bat
+sign: win_x64 win_arm64
+	@command -v cmd.exe >/dev/null || { echo "sign: needs WSL, to run $(SIGN_BAT)"; exit 1; }
+	@for f in $(abspath build/win_x64/pinfer.exe build/win_arm64/pinfer.exe); do \
+	  log=$$(cd /mnt/c && cmd.exe /c "$(SIGN_BAT) $$(wslpath -w $$f)" 2>&1) || \
+	    { printf "%s\n" "$$log"; echo "sign: $$f was not signed"; exit 1; }; \
+	  echo "sign: $$f"; done
 
 # The web chat, embedded so `pinfer serve` answers GET / with it and a board
 # needs nothing but the binary. A byte array from od, which every POSIX host
@@ -429,7 +445,20 @@ $(B)tests/imagecheck$(EXE): tests/imagecheck.c $(ENGINE_OBJ)
 $(B)tests/jsoncheck$(EXE): tests/jsoncheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/jsoncheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
-check: check-c check-snap check-json check-tools check-det check-adapters check-kind check-python check-image check-vision check-vision-enc check-win
+# Two tiers. `check` is the gate for every commit: the compiler half, one
+# small model per family through each feature, each distinct tokenizer and
+# template against its checkpoint, and the Windows build. `check-full` adds
+# what costs minutes: every chat file generating to the end of a turn (two 9Bs
+# and E4B among them), Gemma 4 E2B through snapshots, JSON and tools, both
+# image paths against their references, and the .exe files run through WSL.
+# Run it before merging a branch, after an engine refactor, and for any change
+# to the converter, a chat template, vision or Windows code.
+FULL ?=
+check: check-c check-snap check-json check-tools check-det check-adapters check-kind check-python check-image check-win
+
+check-full:
+	$(MAKE) check FULL=1
+	$(MAKE) check-vision check-vision-enc
 
 # The half that needs nothing but a compiler, and so runs anywhere: the fp16
 # converter, every kernel against ref, and the chat's Markdown renderer. None
@@ -503,12 +532,24 @@ CHECK_MODELS := \
   lfm2.5-2.6b.pnf:LFM2.5-2.6B: \
   llama-3.2-1b.pnf:Llama-3.2-1B-Instruct: \
   smollm3-3b.pnf:SmolLM3-3B:--think \
-  llama-3.2-3b.pnf:Llama-3.2-3B-Instruct: \
   qwen3.5-9b.pnf:Qwen3.5-9B:--think \
   qwen3.5-9b-mimo26.pnf:MiMo-V2.6-Distill-Qwen-9B:--think \
   k2-horizon-0.9b.pnf:K2-Horizon-0.9B: \
-  gemma-4-e2b.pnf:gemma-4-E2B-it:--think \
+  gemma-4-e2b.pnf:gemma-4-E2B-it:--think
+
+# Larger sizes whose checkpoints ship the same tokenizer.json and chat
+# template as a smaller one above, byte for byte, so `check` learns nothing
+# new from them; FULL=1 takes them too. Qwen3.5-9B's template is not the
+# 0.8B's, and MiMo's tokenizer is not, so both stay above.
+CHECK_MODELS_SAME := \
+  llama-3.2-3b.pnf:Llama-3.2-3B-Instruct: \
   gemma-4-e4b.pnf:gemma-4-E4B-it:--think
+
+# The files `check` takes through smoke, one per family and the smallest of
+# each; every file in CHECK_MODELS still has its tokenizer and template held
+# to its checkpoint. FULL=1 smokes all of them.
+SMOKE_MODELS := minicpm5-1b.pnf spark-x2.5-1.7b.pnf smollm2-360m.pnf lfm2.5-350m.pnf \
+  qwen3.5-0.8b.pnf granite-4.0-1b.pnf llama-3.2-1b.pnf k2-horizon-0.9b.pnf gemma-4-e2b.pnf
 
 # Files with no chat turn to template or stop: the embedders and the
 # reranker. Their tokenizers are still checked, because two of the flavours
@@ -529,7 +570,7 @@ check-python: pinfer
 	echo "== ropecheck"; \
 	"$$py" tests/ropecheck.py $(foreach d,$(HFDIRS),$(wildcard $(d)/*/)) || exit 1; \
 	ran=0; \
-	for c in $(CHECK_MODELS); do \
+	for c in $(CHECK_MODELS) $(if $(FULL),$(CHECK_MODELS_SAME)); do \
 	  m="$(MODELS)/$${c%%:*}"; rest="$${c#*:}"; name="$${rest%%:*}"; flags="$${rest#*:}"; \
 	  [ -f "$$m" ] || continue; \
 	  hf=""; for d in $(HFDIRS); do [ -d "$$d/$$name" ] && hf="$$d/$$name" && break; done; \
@@ -541,8 +582,8 @@ check-python: pinfer
 	  "$$py" tools/pinfer-tools template-check "$$m" "$$hf"; \
 	  if [ -n "$$flags" ]; then \
 	    "$$py" tools/pinfer-tools template-check "$$m" "$$hf" $$flags; fi; \
-	  echo "== smoke $$m"; \
-	  "$$py" tests/smoke.py "$$m"; \
+	  if [ "$(FULL)" = 1 ] || echo " $(SMOKE_MODELS) " | grep -q " $${c%%:*} "; then \
+	    echo "== smoke $$m"; "$$py" tests/smoke.py "$$m"; fi; \
 	done; \
 	for c in $(TOK_MODELS); do \
 	  m="$(MODELS)/$${c%%:*}"; name="$${c#*:}"; \
@@ -617,8 +658,9 @@ check-vision-enc: $(B)tests/visenc$(EXE)
 # Snapshot / restore, on one model per architecture family, because the state
 # a snapshot has to hold is exactly what differs between them. Skipped with a
 # line when the files are not here: models/ is not in the repository.
-# Gemma 4 E2B for the layers that read another layer's cache (geom.kv_from).
-SNAP_MODELS := lfm2.5-350m.pnf qwen3.5-0.8b.pnf spark-x2.5-1.7b.pnf gemma-4-e2b.pnf
+# Gemma 4 E2B for the layers that read another layer's cache (geom.kv_from),
+# with FULL=1: it is 21 of this check's 45 s on the desktop.
+SNAP_MODELS := lfm2.5-350m.pnf qwen3.5-0.8b.pnf spark-x2.5-1.7b.pnf $(if $(FULL),gemma-4-e2b.pnf)
 
 check-snap: $(B)tests/snapcheck$(EXE)
 	@set -e; ran=0; \
@@ -632,8 +674,9 @@ check-snap: $(B)tests/snapcheck$(EXE)
 # same table everywhere, but what a model does under it is not. The unit half
 # needs no model and always runs. Gemma 4 E2B because its reasoning markers
 # are special tokens where Qwen3.5's are ordinary added ones, and the marker
-# check has to hold for both kinds.
-JSON_MODELS := smollm2-360m.pnf qwen3.5-0.8b.pnf lfm2.5-350m.pnf gemma-4-e2b.pnf
+# check has to hold for both kinds. With FULL=1, since it is 52 of this
+# check's 91 s on the desktop.
+JSON_MODELS := smollm2-360m.pnf qwen3.5-0.8b.pnf lfm2.5-350m.pnf $(if $(FULL),gemma-4-e2b.pnf)
 
 check-json: $(B)tests/jsoncheck$(EXE)
 	@set -e; have=""; \
@@ -645,9 +688,9 @@ check-json: $(B)tests/jsoncheck$(EXE)
 # Tool calls, on one model per call format this build constrains: Qwen3.5's
 # tagged parameters, Granite 4.0's Hermes JSON, LFM2.5's Python calls, Gemma
 # 4's dialect, MiniCPM5's attributes and CDATA, Spark's token-tagged
-# arguments (docs/tool-calling.md). The unit half needs no model and always
-# runs.
-TOOL_MODELS := qwen3.5-0.8b.pnf granite-4.0-1b.pnf lfm2.5-350m.pnf gemma-4-e2b.pnf \
+# arguments (docs/tool-calling.md), Gemma 4's with FULL=1 (19 of the C half's
+# 65 s on the desktop). The unit half needs no model and always runs.
+TOOL_MODELS := qwen3.5-0.8b.pnf granite-4.0-1b.pnf lfm2.5-350m.pnf $(if $(FULL),gemma-4-e2b.pnf) \
                minicpm5-1b.pnf spark-x2.5-1.7b.pnf
 
 $(B)tests/toolcheck$(EXE): tests/toolcheck.c $(ENGINE_OBJ)
@@ -799,4 +842,4 @@ clean:
 	rm -rf build
 
 -include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d $(B)tests/kref.d)
-.PHONY: clean check check-image check-vision check-vision-enc check-c check-md-sanitize check-inline check-snap check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-native remote
+.PHONY: clean check check-full check-image check-vision check-vision-enc check-c check-md-sanitize check-inline check-snap check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-native remote
