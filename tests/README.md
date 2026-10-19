@@ -108,8 +108,9 @@ bench for a week: nothing had scored its tokens. Anything over 100 on a page
 of prose is flagged as broken, not as a quantization cost. Slow, and not part
 of `make check`.
 
-`make check-python` runs all three over every model in `CHECK_MODELS` that has
-a checkpoint on the machine: MiniCPM5-1B and 2B, Spark-X2.5-1.7B,
+`make check-python` runs the first two over every model in `CHECK_MODELS` that
+has a checkpoint on the machine (`make check-smoke` runs `smoke.py`, below, on
+one file per family, and on all of them with `FULL=1`): MiniCPM5-1B and 2B, Spark-X2.5-1.7B,
 SmolLM2-360M, LFM2.5-350M and 2.6B, Qwen3.5-0.8B, granite-4.0-1b,
 granite-4.2-3b, Llama-3.2-1B, SmolLM3-3B, Qwen3.5-9B and MiMo-V2.6-Distill-Qwen-9B, which between them cover all
 four architectures, all eight pre-tokenizer flavours and all fourteen chat

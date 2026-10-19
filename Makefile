@@ -460,7 +460,34 @@ $(B)tests/jsoncheck$(EXE): tests/jsoncheck.c $(ENGINE_OBJ)
 # Run it before a release, and once for a change to the converter, a chat
 # template, vision or Windows code; CLAUDE.md says when.
 FULL ?=
-check: check-c check-args check-snap check-json check-tools check-det check-adapters check-kind check-python check-image check-win
+#
+# After the compiler half, the checks go in two streams where the host has
+# cpus the engine leaves idle - it runs a thread per core, so these are SMT
+# siblings: the desktop's 16 cores are 32 cpus. The checks that drive the
+# engine on every core take turns in one; the rest, mostly a Python process
+# comparing tokenizers and templates on one core, go in the other, niced so
+# that they fill the gaps rather than hold an engine worker up at a barrier.
+# The second stream's output follows the first's. Elsewhere they run in
+# turn. Every binary they share is built first, so the streams build nothing
+# both want. On the desktop the two streams took `make check` from 248 to
+# 171 s (2026-10-19, started at load 2.8); smoke in the niced stream instead
+# made it 224 s, two engines at once costing more than the overlap gave.
+CHECK_ENGINE := check-snap check-json check-tools check-det check-smoke check-kind $(if $(FULL),check-win)
+CHECK_REST   := check-adapters check-python check-image $(if $(FULL),,check-win)
+CHECK_BINS   := pinfer $(addprefix $(B)tests/,snapcheck$(EXE) jsoncheck$(EXE) toolcheck$(EXE) imagecheck$(EXE))
+SPARE_CPUS    = $(shell n=`getconf _NPROCESSORS_ONLN 2>/dev/null`; \
+                  c=`cat /sys/devices/system/cpu/cpu*/topology/thread_siblings_list 2>/dev/null | sort -u | wc -l`; \
+                  [ "$$c" -gt 0 ] 2>/dev/null && echo $$((n - c)) || echo 0)
+
+check: check-c check-args $(CHECK_BINS)
+	@if [ "$(SPARE_CPUS)" -gt 0 ]; then \
+	  log=`mktemp`; \
+	  nice -n 10 $(MAKE) --no-print-directory $(CHECK_REST) > $$log 2>&1 & rest=$$!; \
+	  $(MAKE) --no-print-directory $(CHECK_ENGINE); e=$$?; \
+	  wait $$rest; r=$$?; \
+	  echo "== and beside them: $(CHECK_REST)"; cat $$log; rm -f $$log; \
+	  [ $$e = 0 ] && [ $$r = 0 ]; \
+	else $(MAKE) --no-print-directory $(CHECK_ENGINE) $(CHECK_REST); fi
 
 check-full:
 	$(MAKE) check FULL=1
@@ -525,9 +552,9 @@ check-inline:
 	     else echo "check-inline: max-inline-insns-auto=$$v ok"; fi ;; \
 	esac
 
-# The half that needs Python and model files: the tokenizer, the chat
-# templates and the stop tokens, each against the checkpoint they came from.
-# All three are skipped with a line saying why when either is missing, so a
+# The half that needs Python, model files and their checkpoints: the
+# tokenizer and the chat templates, each against the checkpoint it came
+# from. Both are skipped with a line saying why when any is missing, so a
 # board with nothing but gcc still gets a clean `make check`.
 PYTHON  ?= $(firstword $(wildcard $(HOME)/.venv-pinfer/bin/python) $(shell command -v python3))
 MODELS  ?= models
@@ -535,23 +562,25 @@ MODELS  ?= models
 # arrive together; a name is taken from the first that has it.
 HFDIRS  ?= $(HOME)/pinfer-models/dl $(HOME)/pi5cpm5/dl
 
-# <model file>:<checkpoint directory name>:<template-check flags>
+# <model file>:<checkpoint directory name>:<template-check flags>. A family
+# that reasons is checked with thinking off and on, in one process
+# (--think=both), because importing transformers is 2 s of each run.
 CHECK_MODELS := \
-  minicpm5-1b.pnf:MiniCPM5-1B:--think \
-  spark-x2.5-1.7b.pnf:Spark-X2.5-1.7B:--think \
+  minicpm5-1b.pnf:MiniCPM5-1B:--think=both \
+  spark-x2.5-1.7b.pnf:Spark-X2.5-1.7B:--think=both \
   smollm2-360m.pnf:SmolLM2-360M-Instruct: \
   lfm2.5-350m.pnf:LFM2.5-350M: \
-  qwen3.5-0.8b.pnf:Qwen3.5-0.8B:--think \
+  qwen3.5-0.8b.pnf:Qwen3.5-0.8B:--think=both \
   granite-4.0-1b.pnf:granite-4.0-1b: \
-  granite-4.2-3b.pnf:granite-4.2-3b:--think \
-  minicpm5-2b.pnf:MiniCPM5-2B:--think \
+  granite-4.2-3b.pnf:granite-4.2-3b:--think=both \
+  minicpm5-2b.pnf:MiniCPM5-2B:--think=both \
   lfm2.5-2.6b.pnf:LFM2.5-2.6B: \
   llama-3.2-1b.pnf:Llama-3.2-1B-Instruct: \
-  smollm3-3b.pnf:SmolLM3-3B:--think \
-  qwen3.5-9b.pnf:Qwen3.5-9B:--think \
-  qwen3.5-9b-mimo26.pnf:MiMo-V2.6-Distill-Qwen-9B:--think \
+  smollm3-3b.pnf:SmolLM3-3B:--think=both \
+  qwen3.5-9b.pnf:Qwen3.5-9B:--think=both \
+  qwen3.5-9b-mimo26.pnf:MiMo-V2.6-Distill-Qwen-9B:--think=both \
   k2-horizon-0.9b.pnf:K2-Horizon-0.9B: \
-  gemma-4-e2b.pnf:gemma-4-E2B-it:--think
+  gemma-4-e2b.pnf:gemma-4-E2B-it:--think=both
 
 # Larger sizes whose checkpoints ship the same tokenizer.json and chat
 # template as a smaller one above, byte for byte, so `check` learns nothing
@@ -559,7 +588,7 @@ CHECK_MODELS := \
 # 0.8B's, and MiMo's tokenizer is not, so both stay above.
 CHECK_MODELS_SAME := \
   llama-3.2-3b.pnf:Llama-3.2-3B-Instruct: \
-  gemma-4-e4b.pnf:gemma-4-E4B-it:--think
+  gemma-4-e4b.pnf:gemma-4-E4B-it:--think=both
 
 # The files `check` takes through smoke, one per family and the smallest of
 # each; every file in CHECK_MODELS still has its tokenizer and template held
@@ -579,7 +608,7 @@ TOK_MODELS := \
 check-python: pinfer
 	@set -e; py="$(PYTHON)"; \
 	if [ -z "$$py" ] || [ ! -x "$$py" ]; then \
-	  echo "check: no python3 - skipping tokcheck, template-check and smoke"; exit 0; fi; \
+	  echo "check: no python3 - skipping tokcheck and template-check"; exit 0; fi; \
 	if ! "$$py" -c 'import tokenizers, transformers' >/dev/null 2>&1; then \
 	  echo "check: $$py has no tokenizers/transformers - skipping the Python checks"; \
 	  echo "       (try: make check-python PYTHON=/path/to/venv/bin/python)"; exit 0; fi; \
@@ -595,11 +624,7 @@ check-python: pinfer
 	  echo "== tokcheck $$m"; \
 	  "$$py" tests/tokcheck.py "$$m" "$$hf/tokenizer.json"; \
 	  echo "== template-check $$m"; \
-	  "$$py" tools/pinfer-tools template-check "$$m" "$$hf"; \
-	  if [ -n "$$flags" ]; then \
-	    "$$py" tools/pinfer-tools template-check "$$m" "$$hf" $$flags; fi; \
-	  if [ "$(FULL)" = 1 ] || echo " $(SMOKE_MODELS) " | grep -q " $${c%%:*} "; then \
-	    echo "== smoke $$m"; "$$py" tests/smoke.py "$$m"; fi; \
+	  "$$py" tools/pinfer-tools template-check "$$m" "$$hf" $$flags; \
 	done; \
 	for c in $(TOK_MODELS); do \
 	  m="$(MODELS)/$${c%%:*}"; name="$${c#*:}"; \
@@ -611,6 +636,21 @@ check-python: pinfer
 	  "$$py" tests/tokcheck.py "$$m" "$$hf/tokenizer.json"; \
 	done; \
 	[ $$ran = 1 ] || echo "check: no model in $(MODELS) has a checkpoint to compare against - skipping"
+
+# The stop tokens: a file per family asked questions with short answers
+# through tests/smoke.py, which needs each answer to end, and to end soon.
+# Standard library only, so it needs no checkpoint either. FULL=1 smokes
+# every chat file above.
+SMOKE_ALL := $(foreach c,$(CHECK_MODELS) $(CHECK_MODELS_SAME),$(firstword $(subst :, ,$(c))))
+
+check-smoke: pinfer
+	@set -e; ran=0; \
+	if ! command -v python3 >/dev/null 2>&1; then echo "check-smoke: no python3 - skipping"; exit 0; fi; \
+	for f in $(if $(FULL),$(SMOKE_ALL),$(SMOKE_MODELS)); do \
+	  [ -f "$(MODELS)/$$f" ] || continue; ran=1; \
+	  echo "== smoke $(MODELS)/$$f"; python3 tests/smoke.py "$(MODELS)/$$f"; \
+	done; \
+	[ $$ran = 1 ] || echo "check: no chat model in $(MODELS) - skipping check-smoke"
 
 # The files converted for something other than text, through tests/smoke.py,
 # which for them checks the refusals instead of the stop: chat, one answer,
@@ -675,7 +715,7 @@ check-vision-enc: $(B)tests/visenc$(EXE)
 # a snapshot has to hold is exactly what differs between them. Skipped with a
 # line when the files are not here: models/ is not in the repository.
 # Gemma 4 E2B for the layers that read another layer's cache (geom.kv_from),
-# with FULL=1: it is 21 of this check's 45 s on the desktop.
+# with FULL=1: it is 7 of this check's 14 s on the desktop (2026-10-19).
 SNAP_MODELS := lfm2.5-350m.pnf qwen3.5-0.8b.pnf spark-x2.5-1.7b.pnf $(if $(FULL),gemma-4-e2b.pnf)
 
 check-snap: $(B)tests/snapcheck$(EXE)
@@ -870,4 +910,4 @@ clean:
 	rm -rf build
 
 -include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d $(B)tests/kref.d)
-.PHONY: clean check check-full check-args check-image check-vision check-vision-enc check-c check-md-sanitize check-inline check-snap check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-native remote
+.PHONY: clean check check-full check-smoke check-args check-image check-vision check-vision-enc check-c check-md-sanitize check-inline check-snap check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-native remote

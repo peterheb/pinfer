@@ -923,6 +923,12 @@ static int cmd_model(int argc, char **argv, int force_chat) {
     opts o = default_opts();
     const char *prompt = parse_opts(argc, argv, &o);
     if (force_chat) prompt = NULL;
+    /* --dump-prompt renders and runs nothing, so it gets the smallest context
+     * and no workers. The default 8192 positions are a cache zeroed before
+     * the first token, 0.25 s and 570 MB on SmolLM3-3B, and starting sixteen
+     * workers times every core, 10 ms more; template-check makes one call per
+     * case (timed 2026-10-19 on the desktop, 0.30 s a call before, 0.02 after). */
+    if (o.dump_prompt) { o.ctx = 1; pn_set_nthreads(1); }
 
     pn_model m; pn_ctx *c;
     load(&m, &c, &o, NEED_LM);

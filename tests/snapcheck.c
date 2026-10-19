@@ -59,6 +59,16 @@ static void run(pn_ctx *c, const float *from, int n, int32_t *toks, float *last)
     if (last) memcpy(last, logits, (size_t)m->vocab * sizeof(float));
 }
 
+/* A divergence: n tokens that are not the continuation, fed as one forward,
+ * which is how a draft arrives (core/generate.c) and how a prompt does. The
+ * check is that a restore undoes whatever was written, and one forward writes
+ * every row a chunk can; decoding them one at a time instead was 2/3 of this
+ * check's 22 s on the desktop, for 456 throwaway steps per file (2026-10-19). */
+static void diverge_by(pn_ctx *c, int n, int32_t *toks) {
+    for (int i = 0; i < n; i++) toks[i] = (int32_t)((7919u * (unsigned)(i + 3)) % c->m->vocab);
+    pn_forward(c, toks, (uint32_t)n, NULL);
+}
+
 static void same(const char *what, pn_model *m, int n, const int32_t *a, const int32_t *b,
                  const float *la, const float *lb) {
     for (int i = 0; i < n; i++)
@@ -102,9 +112,7 @@ static void round_trip(const char *what, pn_ctx *c, int full, int diverge) {
     pn_snap_restore(c, s);
     if (c->pos != at) fail(what, "pos did not come back");
 
-    /* the divergence is a different continuation, not the same one twice: it
-     * starts from the wrong distribution on purpose */
-    run(c, la, diverge, waste, NULL);
+    diverge_by(c, diverge, waste);
     pn_snap_restore(c, s);
     run(c, l0, N_GEN, b, lb);
     same(what, m, N_GEN, a, b, la, lb);
@@ -137,7 +145,7 @@ static void rewind_trip(const char *what, pn_ctx *c, int diverge) {
     if (!pn_ctx_rewind(c, at)) fail(what, "a rewind of N_GEN positions was refused");
 
     run(c, l0, K, b, lk);                 /* the same K tokens, and their logits */
-    run(c, la, diverge, waste, NULL);     /* a different continuation */
+    diverge_by(c, diverge, waste);        /* a different continuation */
     if (!pn_ctx_rewind(c, at + K)) fail(what, "a rewind into the fed run was refused");
     run(c, lk, N_GEN - K, b + K, lb);
     same(what, m, N_GEN, a, b, la, lb);
