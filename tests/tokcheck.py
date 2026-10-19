@@ -31,6 +31,7 @@ A string the CLI rejects outright is counted as skipped rather than as a
 disagreement, so the summary line tells the two cases apart.
 """
 import argparse, os, re, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 CJK = "汉字测试，这是一句中文。日本語のテキストもあります。한국어도 있습니다"
 EMOJI = "👍🏽 family 👨‍👩‍👧‍👦 flag 🇯🇵 zwj ❤️ plain ✓"
@@ -166,6 +167,9 @@ def pinfer_ids(exe, model, text, path):
         f.write(text)
     r = subprocess.run([exe, "tokenize", model, "--raw", "--file", path],
                        capture_output=True)
+    # a refusal is an exit status; a signal is a crash, never a skip
+    if r.returncode < 0:
+        raise RuntimeError("killed by signal %d" % -r.returncode)
     if r.returncode != 0:
         raise Unsupported(r.stderr.decode("utf-8", "replace").strip()[:120])
     ids = [int(m.group(1)) for m in ID_LINE.finditer(r.stdout)]
@@ -193,34 +197,40 @@ def main():
 
     bad = skipped = 0
     with tempfile.TemporaryDirectory(prefix="pinfer-tok-") as tmp:
-        path = os.path.join(tmp, "text")
-
         # `--raw` prepends the file's bos where the checkpoint's post_processor
         # would have; the reference is add_special_tokens=False, so calibrate on
         # the empty string and drop it.
-        bos = pinfer_ids(args.pinfer, args.model, "", path)
+        bos = pinfer_ids(args.pinfer, args.model, "", os.path.join(tmp, "text"))
 
-        for text in texts:
-            want = hf.encode(text, add_special_tokens=False).ids
+        # One process per string, as many at once as there are cpus. Each is a
+        # few milliseconds of opening the file and one encode, and in series
+        # the strings were 111 of `make check`'s 452 s on the desktop with one
+        # core busy (2026-10-19). Each string writes its own file.
+        def ours(i, text):
             try:
-                got = pinfer_ids(args.pinfer, args.model, text, path)[len(bos):]
-            except Unsupported as e:
-                skipped += 1
-                if skipped == 1:
-                    print("SKIPPED %r: %s (and %s like it)" % (text, e, "others"))
-                continue
-            if want != got:
+                return pinfer_ids(args.pinfer, args.model, text,
+                                  os.path.join(tmp, "text%d" % i))
+            except (Unsupported, RuntimeError) as e:
+                return e
+        strings = texts + MALFORMED
+        with ThreadPoolExecutor(os.cpu_count() or 1) as ex:
+            results = list(ex.map(ours, range(len(strings)), strings))
+
+        for text, got in zip(strings, results):
+            if isinstance(got, RuntimeError):
                 bad += 1
-                if bad <= args.max_print:
-                    print("MISMATCH %r\n  hf     %s\n  pinfer %s" % (text, want, got))
-        for raw in MALFORMED:
-            try:
-                pinfer_ids(args.pinfer, args.model, raw, path)
-            except Unsupported:
+                print("CRASH %r: %s" % (text, got))
+            elif isinstance(got, Unsupported):
                 skipped += 1
-            except RuntimeError as e:
-                bad += 1
-                print("CRASH %r: %s" % (raw, e))
+                if skipped == 1 and isinstance(text, str):
+                    print("SKIPPED %r: %s (and %s like it)" % (text, got, "others"))
+            elif isinstance(text, str):     # a malformed one need only survive
+                want = hf.encode(text, add_special_tokens=False).ids
+                if want != got[len(bos):]:
+                    bad += 1
+                    if bad <= args.max_print:
+                        print("MISMATCH %r\n  hf     %s\n  pinfer %s"
+                              % (text, want, got[len(bos):]))
 
     print("%d strings + %d malformed byte strings, %d mismatches, %d skipped"
           % (len(texts), len(MALFORMED), bad, skipped))
