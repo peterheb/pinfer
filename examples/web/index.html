@@ -16,7 +16,6 @@
      Nothing else here loads from anywhere. -->
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
 <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
 <style>
 /* ---------------------------------------------------------------- BRAND -- */
 :root {
@@ -154,6 +153,13 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
 
 .meta { font-size: .75rem; color: var(--fg-3); margin-top: .4rem; }
 .meta.err { color: var(--err); }
+.acts { display: flex; gap: .1rem; margin: .15rem 0 0 -.45rem; }
+.iconbtn.sm { width: 28px; height: 28px; color: var(--fg-3); }
+.iconbtn.sm svg { width: 16px; height: 16px; }
+.msg.user .pics img { cursor: zoom-in; }
+.lightbox { position: fixed; inset: 0; z-index: 30; background: rgba(0,0,0,.86); display: flex;
+  align-items: center; justify-content: center; padding: 1rem; cursor: zoom-out; }
+.lightbox img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: var(--radius-s); }
 
 /* composer */
 .dock { padding: 0 1rem calc(1rem + env(safe-area-inset-bottom)); }
@@ -252,6 +258,10 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
     <!-- Feather's "image" (MIT) -->
     <symbol id="i-image" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></g></symbol>
+    <!-- Feather's "copy", "check" and "download" (MIT) -->
+    <symbol id="i-copy" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></g></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5M12 15V3"/></g></symbol>
   </defs>
 </svg>
 
@@ -271,6 +281,7 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
       <button class="iconbtn" id="menu" aria-label="chats"><svg><use href="#i-menu"/></svg></button>
       <span class="pill"><span class="dot" id="dot2"></span><span id="modelname2">…</span></span>
       <span class="grow"></span>
+      <button class="iconbtn" id="save" title="download this chat as a web page" aria-label="download chat" hidden><svg><use href="#i-down"/></svg></button>
       <button class="iconbtn" id="gear" aria-label="settings"><svg><use href="#i-gear"/></svg></button>
     </header>
 
@@ -305,6 +316,8 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
   </div>
 </div>
 
+<div class="lightbox" id="lightbox" hidden><img id="lbimg" alt=""></div>
+
 <div class="drawer" id="drawer" hidden>
   <div>
     <h2><span class="grow">Settings</span><button class="iconbtn" id="closeset"><svg><use href="#i-x"/></svg></button></h2>
@@ -327,9 +340,11 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
 /* ---------------------------------------------------------------- BRAND -- */
 const BRAND = {
   name: "p·infer",                 // "·" is rendered in the accent colour
-  tagline: "Runs on a potato.",
-  hints: ["Explain how a hash map works", "Write a haiku about the Raspberry Pi",
-          "What is 17 × 23?", "Summarise this in one line: …"],
+  tagline: "Runs on whatever you have.",
+  // a hint is the text it puts in the box, or [what it says, what it puts there]
+  hints: ["Explain how a hash map works",
+          ["Chocolate cookie recipe", "How do I make chocolate chip cookies?"],
+          "Convert 34°C to F", "Summarize this in one line:\n"],
   about: "pinfer — a small inference engine for small models, on hardware without a real GPU."
 };
 /* ------------------------------------------------------------ /BRAND -- */
@@ -342,8 +357,9 @@ $("tagline").textContent = BRAND.tagline;
 $("about").textContent = BRAND.about;
 document.title = BRAND.name;
 for (const h of BRAND.hints) {
-  const b = document.createElement("button"); b.textContent = h;
-  b.onclick = () => { $("ask").value = h; $("ask").focus(); grow(); };
+  const [label, text] = Array.isArray(h) ? h : [h, h];
+  const b = document.createElement("button"); b.textContent = label;
+  b.onclick = () => { $("ask").value = text; $("ask").focus(); grow(); };
   $("hints").appendChild(b);
 }
 
@@ -435,6 +451,8 @@ function msgEl(m) {
     d.innerHTML = '<div class="pics"></div><div class="body"></div>';
     for (const j of m.images || []) {
       const img = document.createElement("img"); img.src = j; img.alt = "";
+      img.title = "show it whole";
+      img.onclick = () => showPicture(j);
       d.firstChild.appendChild(img);
     }
     d.lastChild.textContent = m.content;
@@ -442,7 +460,15 @@ function msgEl(m) {
   } else {
     d.innerHTML = '<svg class="avatar"><use href="#logo"/></svg><div class="col">' +
       '<details class="think" open hidden><summary></summary><div class="t"></div></details>' +
-      '<div class="body"></div><div class="meta"></div></div>';
+      '<div class="body"></div><div class="meta"></div>' +
+      '<div class="acts"><button type="button" class="iconbtn sm" title="copy the reply" aria-label="copy">' +
+      '<svg><use href="#i-copy"/></svg></button></div></div>';
+    const copy = d.querySelector(".acts button");
+    copy.onclick = async () => {
+      if (!await copyText(m.content)) return;
+      copy.firstChild.innerHTML = '<use href="#i-check"/>';
+      setTimeout(() => { copy.firstChild.innerHTML = '<use href="#i-copy"/>'; }, 1200);
+    };
     paint(d, m);
   }
   return d;
@@ -450,14 +476,15 @@ function msgEl(m) {
 // (re)draw an assistant message from its record; used live while streaming
 function paint(d, m, live) {
   const th = d.querySelector("details.think"), body = d.querySelector(".body"), meta = d.querySelector(".meta");
-  th.hidden = !m.reasoning && !(live && live.thinking);
-  th.classList.toggle("thinking", !!(live && live.thinking));
-  th.querySelector("summary").textContent = live && live.thinking ? "Thinking…"
+  const thinking = !!(live && live.thinking);
+  th.hidden = !m.reasoning && !thinking;
+  th.classList.toggle("thinking", thinking);
+  th.querySelector("summary").textContent = thinking ? "Thinking…"
     : m.meta && m.meta.think ? `Thought for ${m.meta.think} tokens` : "Reasoning";
-  th.querySelector(".t").textContent = m.reasoning || "";
-  body.innerHTML = md(m.content.replace(/^\s+/, ""));
-  if (!live) math(body);            // once the reply is whole: a half-open $ would flicker
+  th.querySelector(".t").innerHTML = rich(m.reasoning || "", thinking, esc);
+  body.innerHTML = rich(m.content.replace(/^\s+/, ""), !!live, md);
   body.classList.toggle("cursor", !!live);
+  d.querySelector(".acts").hidden = !!live || !m.content;
   if (m.meta && m.meta.err) { meta.className = "meta err"; meta.textContent = m.meta.err; }
   else if (m.meta) {
     meta.className = "meta";
@@ -466,25 +493,133 @@ function paint(d, m, live) {
       m.meta.prompt != null ? "prompt " + m.meta.prompt : null].filter(Boolean).join(" · ");
   } else meta.textContent = "";
 }
-// KaTeX, if the CDN answered; otherwise the text stays as the model wrote it
-function math(el) {
-  if (!window.renderMathInElement) return;
-  renderMathInElement(el, {
-    throwOnError: false,
-    errorColor: getComputedStyle(document.documentElement).getPropertyValue("--fg-2").trim(),
-    // KaTeX has no @{..} column glue, and models write it; {r@{\\quad}l} -> {rl}
-    preProcess: t => t.replace(/(\\begin\{array\}\{)([^}]*(?:@\{[^}]*\}[^}]*)+)\}/g,
-                               (_, a, cols) => a + cols.replace(/@\{[^}]*\}/g, "") + "}"),
-    delimiters: [
-    { left: "$$", right: "$$", display: true }, { left: "\\[", right: "\\]", display: true },
-    { left: "\\(", right: "\\)", display: false }, { left: "$", right: "$", display: false }] });
+/* ----------------------------------------------------------------- math -- */
+// KaTeX, if the CDN answered; otherwise the text stays as the model wrote it.
+// Math comes out of the source before the markdown does, so a * or _ inside
+// it is never read as emphasis: each span is rendered to HTML and replaced
+// by a placeholder that escaping and markdown pass through untouched, then
+// put back. While a reply streams, only spans that end before its last
+// newline render, so a line's math appears when the line is done and a
+// half-written $ never flickers. Rendered spans are kept, since the reply is
+// redrawn on every token.
+const tex = new Map();                       // displayMode + output + source -> HTML
+function katexOf(src, display, output) {
+  const key = (display ? "D" : "i") + output + src;
+  if (!tex.has(key)) tex.set(key, katex.renderToString(
+    // KaTeX has no @{..} column glue, and models write it; {r@{\quad}l} -> {rl}
+    src.replace(/(\\begin\{array\}\{)([^}]*(?:@\{[^}]*\}[^}]*)+)\}/g,
+                (_, a, cols) => a + cols.replace(/@\{[^}]*\}/g, "") + "}"),
+    { displayMode: display, throwOnError: false, output,
+      errorColor: getComputedStyle(document.documentElement).getPropertyValue("--fg-2").trim() }));
+  return tex.get(key);
 }
-// the deferred scripts land after the history has been drawn
-addEventListener("load", () => { for (const b of document.querySelectorAll(".msg.assistant .body")) math(b); });
+// src with each math span up to `upto` swapped for n, and the
+// spans' HTML. Code (fences and `spans`) is left alone. $..$ follows pandoc's
+// rule, so "$5 and $10" stays money: the opening $ has a non-space after it,
+// the closing one a non-space before it and no digit after, on one line and
+// short of a backtick, so "$5 and `$x$`" leaves the code span whole.
+function texify(src, upto, output) {
+  const parts = [];
+  let out = "", i = 0;
+  const put = (body, display, end) => {
+    parts.push(katexOf(body, display, output));
+    out += "" + (parts.length - 1) + ""; i = end;
+  };
+  while (i < src.length) {
+    const c = src[i];
+    if (src.startsWith("```", i) && (i === 0 || src[i - 1] === "\n")) {
+      const e = src.indexOf("\n```", i + 3), j = e < 0 ? src.length : e + 4;
+      out += src.slice(i, j); i = j; continue;
+    }
+    if (c === "`") {
+      const e = src.indexOf("`", i + 1);
+      if (e > 0 && !src.slice(i, e).includes("\n")) { out += src.slice(i, e + 1); i = e + 1; continue; }
+    }
+    if (c === "\\" && src[i + 1] === "$") { out += "$"; i += 2; continue; }
+    // a display block not yet closed while streaming stays as text to the
+    // end, so no $ inside it renders as inline math in the meantime
+    const block = (close, display) => {
+      const e = src.indexOf(close, i + 2);
+      if (e >= 0 && e + 2 <= upto && (display || !src.slice(i, e).includes("\n"))) { put(src.slice(i + 2, e), display, e + 2); return true; }
+      if (!display) return false;
+      const j = e >= 0 ? e + 2 : upto < src.length ? src.length : i + 2;
+      out += src.slice(i, j); i = j; return true;
+    };
+    if (c === "\\" && src[i + 1] === "[" && block("\\]", true)) continue;
+    if (c === "\\" && src[i + 1] === "(" && block("\\)", false)) continue;
+    if (src.startsWith("$$", i) && block("$$", true)) continue;
+    if (c === "$" && src[i + 1] && !/\s/.test(src[i + 1])) {
+      let e = i + 1;
+      while (e < src.length && src[e] !== "\n" && src[e] !== "`" &&
+             !(src[e] === "$" && src[e - 1] !== "\\" && !/\s/.test(src[e - 1]) && !/\d/.test(src[e + 1] || ""))) e++;
+      if (src[e] === "$" && e + 1 <= upto) { put(src.slice(i + 1, e), false, e + 1); continue; }
+    }
+    out += c; i++;
+  }
+  return { out, parts };
+}
+// src drawn by f (md, or esc for the reasoning), its math rendered; `live`
+// holds back whatever is after the last newline
+function rich(src, live, f, output = "htmlAndMathml") {
+  src = src.replace(/[]/g, "");
+  if (!window.katex) return f(src);
+  const { out, parts } = texify(src, live ? src.lastIndexOf("\n") + 1 : src.length, output);
+  return f(out).replace(/(\d+)/g, (_, n) => parts[n]);
+}
+// the deferred script lands after the history has been drawn
+addEventListener("load", () => { if (window.katex && !streaming) open(cur); });
+
+/* ------------------------------------------------------ copy and save -- */
+// A page a board serves over plain http on the LAN is not a secure context,
+// and there the browser has no navigator.clipboard: the old way still works.
+async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); return true; } catch {}
+  const a = document.createElement("textarea");
+  a.value = t; a.style.position = "fixed"; a.style.opacity = "0";
+  document.body.appendChild(a); a.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch {}
+  a.remove();
+  return ok;
+}
+// The open chat as one web page that needs nothing: this page's own styles,
+// the pictures as the chat keeps them, math as MathML, which browsers draw
+// without KaTeX's stylesheet or fonts.
+function saveChat() {
+  if (!cur || !cur.msgs.length) return;
+  const msgs = cur.msgs.map(m => {
+    if (m.role === "user") return '<div class="msg user"><div class="pics">' +
+      (m.images || []).map(j => `<img src="${j}" alt="">`).join("") + "</div>" +
+      (m.content ? '<div class="body">' + esc(m.content) + "</div>" : "") + "</div>";
+    return '<div class="msg assistant"><div class="col">' + (m.reasoning ?
+      '<details class="think"><summary>' + (m.meta && m.meta.think ? `Thought for ${m.meta.think} tokens` : "Reasoning") +
+      '</summary><div class="t">' + rich(m.reasoning, false, esc, "mathml") + "</div></details>" : "") +
+      '<div class="body">' + rich(m.content.replace(/^\s+/, ""), false, md, "mathml") + "</div></div></div>";
+  });
+  const page = "<!doctype html>\n<html lang=\"en\"><meta charset=\"utf-8\">" +
+    '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+    "<title>" + esc(cur.title) + "</title><style>" + document.querySelector("style").textContent +
+    "\nbody { height: auto; } h1.title { font-size: 1.2rem; margin: 0 0 .5rem; }" +
+    " math[display=block] { margin: .5em 0 .9em; }</style>" +
+    '<body><div class="thread"><h1 class="title">' + esc(cur.title) + "</h1>" + msgs.join("") + "</div></body></html>\n";
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([page], { type: "text/html" }));
+  a.download = (cur.title.replace(/[^\w\- ]+/g, "").trim().slice(0, 60) || "chat") + ".html";
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+// a picture in the thread, whole: the file itself while the page that
+// attached it is open, else the copy the chat keeps at the encoder's size
+function showPicture(j) {
+  $("lbimg").src = origOf.get(j) || j;
+  $("lightbox").hidden = false;
+}
+
 function open(c) {
   cur = c;
   const t = $("thread"); t.innerHTML = "";
   $("empty").hidden = !!(c && c.msgs.length);
+  $("save").hidden = !(c && c.msgs.length);
   if (c) for (const m of c.msgs) t.appendChild(msgEl(m));
   renderList();
   $("scroll").scrollTop = $("scroll").scrollHeight;
@@ -532,7 +667,7 @@ async function probe() {
     model = m.pinfer || { reasoning: "none" };
     for (const d of dots) d.className = "dot ok";
     $("modelname2").textContent = m.id;
-    $("foot").textContent = model.arch ? `${model.arch} arch · ${model.chat} template` : "";
+    $("foot").textContent = "";
   } catch (e) {
     model = null;
     for (const d of dots) d.className = "dot err";
@@ -698,7 +833,7 @@ async function ask(text) {
   chat.msgs.push(pending.length ? { role: "user", content: text, images: pending.map(p => p.jpeg) }
                                 : { role: "user", content: text });
   pending = []; renderPending();
-  $("empty").hidden = true;
+  $("empty").hidden = true; $("save").hidden = false;
   $("thread").appendChild(msgEl(chat.msgs[chat.msgs.length - 1]));
   const reply = { role: "assistant", content: "", reasoning: "" };
   chat.msgs.push(reply);
@@ -813,6 +948,8 @@ $("ask").addEventListener("keydown", e => {   // enter sends, shift-enter is a n
 $("new").onclick = () => { open(null); closeSide(); };
 $("json").onclick = () => { settings.json = !settings.json; saveSettings(); applySettings(); };
 $("gear").onclick = () => { $("drawer").hidden = false; };
+$("save").onclick = saveChat;
+$("lightbox").onclick = () => { $("lightbox").hidden = true; $("lbimg").removeAttribute("src"); };
 $("closeset").onclick = () => { $("drawer").hidden = true; };
 $("drawer").addEventListener("click", e => { if (e.target === $("drawer")) $("drawer").hidden = true; });
 $("url").onchange = () => { settings.url = $("url").value.trim(); saveSettings(); probe(); };
@@ -826,7 +963,7 @@ $("wipe").onclick = () => { if (confirm("Delete every saved chat?")) { chats = [
 const closeSide = () => { $("side").classList.remove("open"); $("scrim").hidden = true; };
 $("menu").onclick = () => { $("side").classList.add("open"); $("scrim").hidden = false; };
 $("scrim").onclick = closeSide;
-document.addEventListener("keydown", e => { if (e.key === "Escape") { $("drawer").hidden = true; closeSide(); } });
+document.addEventListener("keydown", e => { if (e.key === "Escape") { $("drawer").hidden = true; $("lightbox").hidden = true; closeSide(); } });
 
 applySettings();
 open(chats[0] || null);
