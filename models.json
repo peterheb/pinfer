@@ -54,7 +54,7 @@
         },
         "imatrix": null,
         "payload_sha256": "3ca45523967e7acbe4a496fb94e5e332e449656717a71b27b6887f2d7f74b87d",
-        "converter": "{CONVERTER}",
+        "converter": "pinfer-tools 0.2.0 ca3f3bc",
         "converted": "2026-10-19",
         "pinfer_min": "0.2.0",
         "reason": "q8_0 by paired decisions against the f32 text on the same q8_0 tower, 308 decisions at budget 256: mean KL 8.3e-5, 301/301 top picks, nll of the f32 pick -3e-4 (t -0.74), closer to f32 than Liquid's own bf16 is to its fp32 (2.1e-4). q6_k is 3.9e-4 with one near-tie flip (+2.5e-3, t 2.33), q4_k 3.0e-3 with five firm flips. q8_0 is also the fastest on a Pi 5, because a decision is a prefill and prefill is compute-bound: 5.15 s for a 289-token ticket against 5.67 (q6_k) and 5.51 (q4_k). Fits 4 GB: peak RSS 3.23 GB with a tiled picture, of which 251 MB anonymous and the rest the mapped file, no swap (syl-demo, 2026-10-19). README, 'd1-3B, a decision model: the spike' and 'd1-3B, the product'.",
