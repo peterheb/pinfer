@@ -185,6 +185,27 @@ typedef struct pn_model {
      * embed_dim is the vector pn_embed returns, hidden when there is none. */
     pn_tensor embed_proj;
     uint32_t embed_dim;
+    /* A decision file (decide.recipe, core/decide.c). Recipe 1 reads its
+     * answers off the lm_head; recipe 2 reads the hidden states at marker
+     * tokens through a pointer head of its own (pn_decide_scores): a
+     * LayerNorm with bias, then q and k projections with bias to `dim`, and
+     * a temperature. Its marks are the five tokens the prompt is cut by,
+     * in the order DECIDE_MARK_*; opt_tokens is how many tokens of an
+     * option the model reads, and max_state how many of a state. All of it
+     * from the decide.* params and tensors, checked at load. */
+    struct {
+        uint32_t  recipe;          /* 0: not a decision file */
+        pn_tensor norm, norm_b, wq, bq, wk, bk;
+        uint32_t  dim, opt_tokens, max_state;
+        float     eps, temperature;
+        int32_t   mark[5];
+    } dec;
+    /* No lm_head of its own and nothing that may stand in for one: a recipe
+     * 2 decision file, whose converter leaves the base model's unused head
+     * out. m->lm_head is then the embedding, so arithmetic that walks it
+     * (bench's decode) stays defined, and the commands that read logits
+     * refuse the file. */
+    int headless;
 
     /* tokens, from the tok.* params */
     int32_t  bos_id;
@@ -239,6 +260,8 @@ int      pn_has_param(const pn_model *m, const char *key);
  * position, so what it writes as an answer is noise to someone who left out
  * the subcommand. */
 enum { PN_KIND_LM = 0, PN_KIND_EMBED, PN_KIND_RERANK, PN_KIND_DECIDE };
+/* The marker tokens of a recipe-2 decision prompt, m->dec.mark[] */
+enum { DECIDE_MARK_STATE, DECIDE_MARK_Q, DECIDE_MARK_OPT, DECIDE_MARK_END_OPT, DECIDE_MARK_DECIDE };
 int      pn_model_kind(const pn_model *m);
 /* The sampling default the file asks for: `gen.<name>`, or `gen.think.<name>`
  * when thinking is on and the file carries one. `src` (may be NULL) gets
@@ -485,6 +508,11 @@ void   pn_prefill(pn_ctx *c, const int32_t *tokens, uint32_t n);
  * the file, so it dequantises those rows and no others. n must be >= 1. */
 void   pn_forward_rows(pn_ctx *c, const int32_t *tokens, uint32_t n,
                        const int32_t *rows, uint32_t nrows, float *out);
+/* A recipe-2 decision file's pointer head (m->dec): h holds n option rows
+ * and then the question's row, [n + 1][hidden], final-normed hidden states.
+ * out[i] = k(h[i]) . q(h[n]) / sqrt(dim) / temperature, with k and q each
+ * the LayerNorm then its biased projection. */
+void   pn_decide_scores(pn_ctx *c, const float *h, uint32_t n, double *out);
 /* Same forward, reporting log p(target[t] | tokens[..t]) per position. */
 void   pn_forward_logprobs(pn_ctx *c, const int32_t *tokens, const int32_t *target,
                            uint32_t n, float *out);
@@ -682,9 +710,10 @@ void pn_swiglu(pn_ctx *c, float *a, const float *b, size_t n);     /* a = silu(a
 void pn_geglu(pn_ctx *c, float *a, const float *b, size_t n);      /* a = gelu(a) * b, erf form */
 void pn_geglu_tanh(pn_ctx *c, float *a, const float *b, size_t n); /* a = gelu(a) * b, tanh form */
 
-/* The ops a vision transformer adds (core/vision.c). A ViT's norms are
- * LayerNorms - the mean taken out, then a scale and a bias - and its MLP is
- * a plain GELU between two biased linears, not a gated one. */
+/* The ops a vision transformer adds (core/vision.c; the LayerNorm and the
+ * bias in core/forward.c, which a recipe-2 decision head uses too). A ViT's
+ * norms are LayerNorms - the mean taken out, then a scale and a bias - and
+ * its MLP is a plain GELU between two biased linears, not a gated one. */
 /* out[r] = (x[r] - mean) / sqrt(var + eps) * w + b, for `rows` rows of n */
 void pn_layernorm(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
                   const pn_tensor *b, uint32_t rows, uint32_t n, float eps);

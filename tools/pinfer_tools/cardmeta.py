@@ -294,7 +294,7 @@ def human_params(n):
     return "%.0fK" % (n / 1e3)
 
 
-def recipe(weight_type, quant_source, types, encoder=False):
+def recipe(weight_type, quant_source, types, encoder=False, headless=False):
     """The conversion that shaped the weights, as the command that would do it
     again. `types` is {tensor name: type} from the table, which is where the
     effective --lmhead and --embed are read off rather than from argv: `retag`
@@ -310,7 +310,8 @@ def recipe(weight_type, quant_source, types, encoder=False):
     tell a 665 MB file from a 718 MB one from a 772 MB one.
 
     An encoder (the `bidirectional` param, EmbeddingGemma 2) has no head at
-    all, tied or not, so its embedding is only ever --embed.
+    all, tied or not, so its embedding is only ever --embed; nor has a
+    `headless` file, a decision model that reads its own head (K2-Type).
     """
     if quant_source == pnf.SRC_GGUF:
         if weight_type in (pnf.Q4_K, pnf.Q6_K, pnf.Q4_0):
@@ -318,7 +319,7 @@ def recipe(weight_type, quant_source, types, encoder=False):
         return "convert (GGUF repack)"
     tn = pnf.TYPE_NAMES
     emb = types.get("embedding")
-    head = None if encoder else types.get("lm_head", emb)  # tied: the embedding is the lm_head
+    head = None if encoder or headless else types.get("lm_head", emb)  # tied: the embedding is the lm_head
     out = "convert --type %s" % tn.get(weight_type, "?")
     if head is not None:
         # Always, because the default is a policy rather than --type: q4_1
@@ -327,7 +328,7 @@ def recipe(weight_type, quant_source, types, encoder=False):
     # --embed only where it is a separate matrix and not simply --type; a tied
     # embedding is the lm_head above and saying it twice would invite a file
     # whose two halves of one tensor disagree.
-    if ("lm_head" in types or encoder) and emb is not None and emb != weight_type:
+    if ("lm_head" in types or encoder or headless) and emb is not None and emb != weight_type:
         out += " --embed %s" % tn.get(emb, "?")
     # Gemma 4's per-layer token table, where it is not simply --type
     if types.get("ple_table", weight_type) != weight_type:

@@ -776,6 +776,76 @@
       }
     },
     {
+      "id": "k2-type-0.9b",
+      "name": "K2-Type-0.9B",
+      "family": "K2-Horizon",
+      "vendor": "MBZUAI IFM",
+      "parameters": "0.98B (the base model's unused 98.7M lm_head left out)",
+      "arch": "llama",
+      "release_date": "2026-09-26",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "IFM/K2-Type-0.9B",
+        "vendor_repo": "IFM/K2-Type-0.9B",
+        "file": "model.safetensors",
+        "revision": "0648c43e30d20d85b621e3604c397f8af4d5b1de",
+        "sha256": "786cd5be07bb5267e6bbac3599db6779b4be9ffe46b35656e2578af8747f28b0",
+        "url": "https://huggingface.co/IFM/K2-Type-0.9B/blob/0648c43e30d20d85b621e3604c397f8af4d5b1de/model.safetensors",
+        "card": "https://huggingface.co/IFM/K2-Type-0.9B",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "MBZUAI IFM"
+      },
+      "build": {
+        "file": "k2-type-0.9b.pnf",
+        "weight_type": "q8_0",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q8_0",
+        "size_bytes": 1045778688,
+        "size_mb": 1045.8,
+        "bytes_by_type": {
+          "f32": 3510272,
+          "q8_0": 1040719872
+        },
+        "imatrix": null,
+        "payload_sha256": "228f8305e2897a3de9fc5167d2716f411603405a3570c7d4b90be75e75e348a0",
+        "converter": "pinfer-tools 0.2.0 4b767ac",
+        "converted": "2026-10-20",
+        "pinfer_min": "0.2.0",
+        "reason": "q8_0 by paired decisions against K2-Type's own jev code in fp32 on the CPU, 120 requests and 230 decisions: mean KL 5.5e-4, max |dp| 0.066, 226/230 top picks, every moved pick a near-tie in the reference (0.467/0.460, 0.245/0.240, 0.334/0.320, a noul at 0.501); the same code in bf16, as its GPU server runs it, is 1.5e-4 and 227/230 from fp32. q6_k is 2.7e-3 (222/230, max |dp| 0.19, a choice's pick moved), q4_k 1.0e-2 (219/230). q8_0 is also the fastest on the desktop: 40.5 s for the 120 against 50.2 (q6_k) and 62.2 (q4_k). The f32 file is within 2.0e-3 of the reference, 230/230. README, 'K2-Type-0.9B, a second decision model: recipe 2'."
+      },
+      "geometry": {
+        "layers": 28,
+        "hidden": 1536,
+        "vocab": 64256,
+        "max_seq_len": 8192,
+        "kv_kb_per_token": 56.0
+      },
+      "pi5": {
+        "board": "syl-demo, a 4 GB Pi 5 (neon-dp, 4 threads, performance governor), not pi5c",
+        "read_mb_per_token": null,
+        "prefill_tok_s": null,
+        "decode_tok_s": null,
+        "decide_s_readme_example": 0.73,
+        "peak_rss_kb": 1037376,
+        "context": 8192,
+        "measured": "2026-10-20"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null,
+        "decide_mean_kl_vs_fp32": 0.00055,
+        "decide_top_pick_same_as_fp32": "226/230"
+      },
+      "notes": "A decision model, not a chat model: K2-Horizon-0.9B fine-tuned by IFM to answer typed questions (noul, choice, score) about a state in one forward pass, through a pointer head of its own; the answers are its jev/serve.py's answer() key for key, to four places, over TypeSafe's System One API (pinfer decide; POST /v1/systemone and /v1/decisions; text only). The converter recognises the checkpoint by its decision_config.json and its jev/encode.py, model.py and serve.py by sha256, writes decide.recipe 2 with the five mark ids, the head (f32) and the limits, leaves out the lm_head, and writes no sampling defaults; chat, run, embed, rerank, ppl and logits refuse the file. Prompts: 230 of 230 byte- and id-identical to encode.py (tests/decide/golden-k2type.jsonl). Answers against the reference's fp32 (tests/decide/k2type_reference.jsonl, tests/decidediff.py --marked): keys, order, strings and input_tokens identical, floats within 0.072. Desktop (Ryzen 9 9950X, 8 threads, shared with two other jobs): its README example, three questions on a 91-token state, 273-399 ms; syl-demo 729-738 ms over ten warm runs, peak RSS 1.04 GB.",
+      "sampling": null
+    },
+    {
       "id": "lfm2.5-1.2b",
       "name": "LFM2.5-1.2B-Instruct-QAD-Q4_0 (Q4_0)",
       "family": "LFM2.5",

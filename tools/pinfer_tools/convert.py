@@ -156,20 +156,11 @@ class Safetensors:
                     break
         if not files:
             raise SystemExit("%s: no safetensors found" % path)
-        self.files = files          # what the metadata table hashes, in read order
+        self.files = []             # what the metadata table hashes, in read order
         self.index = {}
         self.maps = []
         for fn in files:
-            m = np.memmap(fn, dtype=np.uint8, mode="r")
-            hlen = int(np.frombuffer(m[:8].tobytes(), dtype="<u8")[0])
-            hdr = json.loads(m[8:8 + hlen].tobytes())
-            base = 8 + hlen
-            self.maps.append(m)
-            for name, meta in hdr.items():
-                if name == "__metadata__":
-                    continue
-                self.index[name] = (m, meta["dtype"], tuple(meta["shape"]),
-                                    base + meta["data_offsets"][0])
+            self.add_file(fn)
         # A checkpoint saved from the bare body rather than the *ForCausalLM
         # wrapper - Qwen3-Embedding is one - names its tensors without the
         # `model.` the converters ask for, and has no lm_head at all. The
@@ -180,6 +171,21 @@ class Safetensors:
                 self.index["model." + n] = self.index[n]
             log("  bare-body checkpoint: tensors carry no `model.` prefix")
         log("  %d safetensors shard(s), %d tensors" % (len(files), len(self.index)))
+
+    def add_file(self, fn, prefix=""):
+        """One more safetensors file, its tensors entered under `prefix`: a
+        head that ships beside the shards (K2-Type's pointer_head)."""
+        m = np.memmap(fn, dtype=np.uint8, mode="r")
+        hlen = int(np.frombuffer(m[:8].tobytes(), dtype="<u8")[0])
+        hdr = json.loads(m[8:8 + hlen].tobytes())
+        base = 8 + hlen
+        self.files.append(fn)
+        self.maps.append(m)
+        for name, meta in hdr.items():
+            if name == "__metadata__":
+                continue
+            self.index[prefix + name] = (m, meta["dtype"], tuple(meta["shape"]),
+                                         base + meta["data_offsets"][0])
 
     def has(self, name):
         return name in self.index
@@ -1177,6 +1183,15 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
         log(gran.describe())
 
     tok_blob, id_str, pretok = tokenizer_from_json(os.path.join(path, "tokenizer.json"), vocab)
+    marked = decide_marked(path, id_str)
+    if marked:
+        # its own name, and the positions it was trained to read
+        name = opt.name or marked["name"]
+        max_seq = opt.max_seq or marked["max_len"]
+        log("  decision model: recipe 2 (jev/encode.py %s), marks %s, temperature %.6g, no lm_head, "
+            "no sampling defaults" % (K2TYPE_CODE_SHA256["jev/encode.py"][:16],
+                                      ",".join(str(marked["marks"][k]) for k in K2TYPE_MARKS),
+                                      marked["temperature"]))
 
     chat = chat_id_for("llama", cfg.get("model_type", ""), name, set(id_str),
                        granite_family=gran is not None, template=hf_chat_template(path))
@@ -1203,6 +1218,17 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
     embed_params(b, path, json.load(open(os.path.join(path, "tokenizer.json"))), id_str, log)
     rerank_params(b, cfg, name, id_str, log)
+    if marked:
+        b.u32("decide.recipe", 2)
+        for k in K2TYPE_MARKS:
+            b.u32("decide.mark." + k, marked["marks"][k])
+        b.u32("decide.head_dim", marked["dim"])
+        b.u32("decide.opt_tokens", K2TYPE_OPT_TOKENS)
+        b.u32("decide.max_state", marked["max_len"] - K2TYPE_STATE_ROOM)
+        b.f32("decide.norm_eps", K2TYPE_NORM_EPS)
+        b.f32("decide.temperature", marked["temperature"])
+        for fn, digest in K2TYPE_CODE_SHA256.items():
+            b.derived_meta["decide." + fn.split("/")[1].replace(".py", "") + "_sha256"] = digest
 
     # The lm_head is the one matrix whose error lands directly on the logits,
     # and in a q4_1 build it is ~26% of a 1B decode step's reads, so it defaults
@@ -1230,7 +1256,7 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     fused = gran is not None and granite.fused_mlp(cfg)
 
     add("embedding", "model.embed_tokens.weight", emb, vocab, hidden, s_emb)
-    if not tied:
+    if not tied and not marked:
         add("lm_head", "lm_head.weight", lmh, vocab, hidden, s_lmh)
     for l in range(n_layers):
         p = "model.layers.%d." % l
@@ -1262,7 +1288,13 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
             add("l%d.w_down" % l, p + "mlp.down_proj.weight", opt.wtype, hidden, inter, s_res)
     add("final_norm", "model.norm.weight", pnf.F32, 1, hidden,
         gran.final_norm if gran is not None else 1.0)
-    b.gen(gendefaults.resolve("llama", chat, name, path))
+    if marked:
+        D = marked["dim"]
+        shapes = ((1, hidden), (1, hidden), (D, hidden), (1, D), (D, hidden), (1, D))
+        for st, our, (rows, cols) in zip(K2TYPE_HEAD, K2TYPE_NAMES, shapes):
+            add(our, "pointer_head." + st, pnf.F32, rows, cols)
+    else:
+        b.gen(gendefaults.resolve("llama", chat, name, path))
     b.write(out_path, tok_blob)
 
 
@@ -1975,6 +2007,53 @@ def decide_recipe(path, cfg):
     return D1_PROMPT_SHA256[digest], digest
 
 
+# IFM's K2-Type is a K2-Horizon-0.9B fine-tuned to answer typed questions in
+# one forward pass, and its config is the base model's exactly: what makes it
+# a decision model is the decision_config.json, the pointer_head.safetensors
+# and the jev/ code beside the weights. core/decide.c carries that code's
+# prompt and readout as recipe 2: marks inserted by id, the hidden state at
+# each option's end scored against the question's by the pointer head. The
+# file gets the head (f32, 3.1 MB, as the reference runs it), the marks and
+# limits as decide.* params, and no lm_head, which the model never runs: the
+# base model's, left in the checkpoint so it loads as a causal LM, and 98.7M
+# of its 1.08B weights. As with d1, code other than what recipe 2 was checked
+# against (tests/decideprompt.py --recipe 2, K2-Type-0.9B 0648c43) is refused.
+K2TYPE_CODE_SHA256 = {
+    "jev/encode.py": "281a930993745f5bbcd1e9a62e5d24bd46c5fa041be8b00e536b5b9f93df35ed",
+    "jev/model.py": "969d30b80527bd5b953cf311aa9cb3c63a6faf563423786b3f8fe6e81a47a72a",
+    "jev/serve.py": "f67766de87bf28fcd04829f999676ee358b2921c493f582ac4d39ef1674543f2",
+}
+K2TYPE_OPT_TOKENS = 128     # encode.py: self.text(o)[:128]
+K2TYPE_STATE_ROOM = 1024    # serve.py's build(): Encoder(tok, max_len, max_len - 1024)
+K2TYPE_NORM_EPS = 1e-5      # model.py's nn.LayerNorm(hidden), torch's default eps
+K2TYPE_HEAD = ("norm.weight", "norm.bias", "q.weight", "q.bias", "k.weight", "k.bias")
+K2TYPE_NAMES = ("decide.norm", "decide.norm_b", "decide.q", "decide.q_b", "decide.k", "decide.k_b")
+K2TYPE_MARKS = ("state", "q", "opt", "end_opt", "decide")
+
+
+def decide_marked(path, id_str):
+    """A K2-Type checkpoint's recipe-2 settings, or None for any other."""
+    dc_path = os.path.join(path, "decision_config.json")
+    if not os.path.exists(dc_path):
+        return None
+    for fn, want in K2TYPE_CODE_SHA256.items():
+        p = os.path.join(path, fn)
+        got = hashlib.sha256(open(p, "rb").read()).hexdigest() if os.path.exists(p) else "missing"
+        if got != want:
+            raise SystemExit("%s: %s is %s, which recipe 2 in core/decide.c was not checked "
+                             "against; run tests/decideprompt.py --recipe 2 on it first"
+                             % (path, fn, got[:16]))
+    dc = json.load(open(dc_path))
+    ids = {}
+    for k in K2TYPE_MARKS:
+        name = dc["marker_tokens"][k]
+        if id_str.count(name) != 1:
+            raise SystemExit("%s: marker %s is %r, not one token of the vocabulary" % (dc_path, k, name))
+        ids[k] = id_str.index(name)
+    return {"name": dc["name"], "temperature": float(dc["temperature"]), "dim": int(dc["head_dim"]),
+            "max_len": int(dc["max_len"]), "marks": ids}
+
+
 def convert_lfm2_hf(path, out_path, opt, cfg, src):
     """An LFM2 / LFM2.5 checkpoint, or an LFM2.5-VL one: its text model is
     the same block under model.language_model. (text_config), and its
@@ -2448,7 +2527,9 @@ class Options:
         auto["recipe"] = cardmeta.recipe(b.weight_type, b.quant_source,
                                          {d.name: d.type for d in descs},
                                          encoder=any(p.key == "bidirectional" and p.value
-                                                     for p in b.params))
+                                                     for p in b.params),
+                                         headless=any(p.key == "decide.recipe" and p.value == 2
+                                                      for p in b.params))
         return cardmeta.merge(auto, self.meta, self.source)
 
 
@@ -2516,6 +2597,11 @@ def convert(src_path, out_path, opt):
     arch = detect_arch(cfg)
     opt.card = cardmeta.from_checkpoint(src_path, cfg)
     src = Safetensors(src_path)
+    # a decision head that ships beside the shards (K2-Type, decide_marked)
+    # is part of the input, and of its digest
+    head = os.path.join(src_path, "pointer_head.safetensors")
+    if os.path.exists(head) and os.path.exists(os.path.join(src_path, "decision_config.json")):
+        src.add_file(head, "pointer_head.")
     opt.src_info = cardmeta.from_input(src_path, src.files, log)
     return {"llama": convert_llama_hf, "spark": convert_spark_hf,
             "lfm2": convert_lfm2_hf,

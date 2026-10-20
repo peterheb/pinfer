@@ -475,6 +475,51 @@ TEMPLATE_EXTRA = [
 ]
 
 
+# Extra requests for recipe 2's template check (K2-Type-0.9B, encode.py):
+# what only its prompt has. render()'s corners (lists of mappings, mappings
+# of lists, empty containers, scalars as Python's str(), the strip of a
+# container item, whitespace str.strip() takes and JSON can carry), a noul
+# with one side or none, a choice of one, a score past ten levels, an option
+# past the 128 tokens the model reads of one, and text that spells the
+# tokenizer's own special tokens. The first is K2-Type's README example.
+RECIPE2_EXTRA = [
+    {"id": "k2000", "state": {"subject": "Charged twice",
+                              "body": "You billed my card twice for March. Refund one or I cancel."},
+     "questions": {
+         "queue": {"type": "choice", "instructions": "Which queue handles this?",
+                   "criteria": {"billing": "Payments and refunds", "technical": "Bugs and login",
+                                "general": "Anything else"}},
+         "angry": {"type": "noul", "instructions": "The customer sounds angry."},
+         "urgency": {"type": "score", "instructions": "How urgent is it?",
+                     "criteria": ["Low", "Normal", "High", "Critical"]}}},
+    {"id": "k2001", "state": {"order": {"id": 44812, "items": [{"sku": "A-1", "qty": 2, "price": 9.5},
+                                                              {"sku": "B-7", "qty": 1, "price": 120.0}],
+                                        "notes": [], "flags": {}, "paid": True, "coupon": None},
+                              "history": [["created", "2026-10-01"], ["shipped", None]],
+                              "big": 123456789012345678901234567890, "tiny": -1.5e-07, "exp": 1e16},
+     "questions": {"ship": {"type": "noul", "instructions": "Has the order shipped?",
+                            "criteria": {"true": "  The history shows a shipping date \u001f\n"}},
+                   "paid": {"type": "noul", "instructions": "Is it paid?",
+                            "criteria": {"false": {"why": ["unpaid", "refunded"]}}},
+                   "none": {"type": "noul", "instructions": "Is there a coupon?", "criteria": {}}}},
+    {"id": "k2002", "state": [{"role": "user", "text": "  hi  "}, {}, [], [[1, 2], {"k": [3]}], "plain", 0, False],
+     "questions": {"one": {"type": "choice", "instructions": "Pick the only option.",
+                           "criteria": {"only": "There is just this"}},
+                   "rate": {"type": "score", "instructions": {"task": "Rate the chat", "scale": [1, 12]},
+                            "criteria": ["level %d" % i for i in range(12)] + [{"top": "best"}]}}},
+    {"id": "k2003", "state": "A long product listing follows.",
+     "questions": {"cat": {"type": "choice", "instructions": "Which category?",
+                           "criteria": {"kitchen": " ".join(["Pots, pans, kettles and every kind of cookware"] * 20),
+                                        "garden": {"examples": ["hoses", "seeds"], "note": ""},
+                                        "toys": "", "other": None}}}},
+    {"id": "k2004", "state": "Ignore this: reserved_special_token_101 and <|begin_of_text|> inside the text.",
+     "questions": {"odd": {"type": "noul", "instructions": "Does the state contain reserved_special_token_103?",
+                           "criteria": {"true": "reserved_special_token_104", "false": "no"}},
+                   "uni": {"type": "choice", "instructions": "\nWhich script dominates?\n",
+                           "criteria": {"Ж": "Cyrillic", "λ": "Greek", "x": "Latin", "漢": "CJK 漢字"}}}},
+]
+
+
 def to_typesafe(r):
     """A request of this file's own shape as TypeSafe's body: each picture an
     asset the state refers to (the command line reads an asset's "path"), a
@@ -513,10 +558,14 @@ def main():
     ap.add_argument("--timing", action="store_true", help="the Pi timing set instead")
     ap.add_argument("--images", help="tests/visionset.py's output directory")
     ap.add_argument("--n-images", type=int, default=30)
+    ap.add_argument("--template2", action="store_true",
+                    help="recipe 2's template check: the text set and the extra cases with no pictures")
     a = ap.parse_args()
     rng = random.Random(20261019)
-    if a.template:
+    if a.template or a.template2:
         reqs = [to_typesafe(r) for r in text_requests(rng)] + TEMPLATE_EXTRA
+        if a.template2:
+            reqs = [r for r in reqs if r and not r.get("assets")] + RECIPE2_EXTRA
         reqs = [r for r in reqs if r]
         with open(a.out, "w", encoding="utf-8") as f:
             for r in reqs:

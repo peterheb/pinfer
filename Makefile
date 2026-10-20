@@ -449,9 +449,10 @@ $(B)tests/imagecheck$(EXE): tests/imagecheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/imagecheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
 # core/decide.c with no model: the request parser over malformed and mutated
-# bodies, the readout and TypeSafe's confidence on its own worked examples,
-# and every prompt in tests/decide/golden.jsonl (Liquid's prompt.py, written
-# by tests/decideprompt.py) rebuilt byte for byte. Stubs stand in for the
+# bodies under both recipes, the readouts and each reference's confidence on
+# its own worked examples, and every prompt in tests/decide/golden.jsonl
+# (Liquid's prompt.py) and golden-k2type.jsonl (K2-Type's encode.py), both
+# written by tests/decideprompt.py, rebuilt byte for byte. Stubs stand in for the
 # tokenizer and the forward pass, so it links three files.
 DECIDE_SRC := tests/decidecheck.c core/decide.c core/json.c core/chat_tools.c
 $(B)tests/decidecheck$(EXE): $(DECIDE_SRC) core/decide.h core/json.h core/chat_tools.h core/pinfer.h
@@ -464,7 +465,7 @@ check-decide-sanitize:
 	$(CC) -std=c11 -O1 -g -Wall -Wextra -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L \
 	      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
 	      $(INC) -o tests/decidecheck-san $(DECIDE_SRC) -lm
-	./tests/decidecheck-san tests/decide/golden.jsonl
+	./tests/decidecheck-san tests/decide/golden.jsonl tests/decide/golden-k2type.jsonl
 
 $(B)tests/jsoncheck$(EXE): tests/jsoncheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/jsoncheck.c $(ENGINE_OBJ) $(LDFLAGS)
@@ -522,7 +523,7 @@ check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/pnfcheck$(EXE) $(B)tes
 	./$(B)tests/pnfcheck$(EXE)
 	./$(B)tests/kcheck$(EXE)
 	./$(B)tests/mdcheck$(EXE)
-	./$(B)tests/decidecheck$(EXE) tests/decide/golden.jsonl
+	./$(B)tests/decidecheck$(EXE) tests/decide/golden.jsonl tests/decide/golden-k2type.jsonl
 	@for b in $(ISA_BIN); do sh tests/isacheck.sh $$b $(OBJDUMP) || exit 1; done
 
 # The parser over the same malformed corpus with bounds and undefined-
@@ -680,8 +681,11 @@ check-smoke: pinfer
 # cache, and with TypeSafe's error codes. Standard library only, so it needs
 # no checkpoint; about 2 s on the desktop, and 1.3 s more for d1-3B.
 # tests/recipecheck.py then rewrites a copy of smollm2-135m's params into a
-# bad decide.recipe and max_seq_len and checks each is refused at load.
-KIND_MODELS := embeddinggemma-2.pnf qwen3-embedding-0.6b.pnf qwen3-reranker-0.6b.pnf d1-3b.pnf
+# bad decide.recipe and max_seq_len, and a sparse copy of k2-type-0.9b's
+# into bad marks, head shapes and temperatures, and checks each is refused
+# at load.
+KIND_MODELS := embeddinggemma-2.pnf qwen3-embedding-0.6b.pnf qwen3-reranker-0.6b.pnf d1-3b.pnf \
+               k2-type-0.9b.pnf
 
 check-kind: pinfer
 	@set -e; have=""; \
@@ -691,7 +695,8 @@ check-kind: pinfer
 	if [ -z "$$have" ]; then echo "check: no embedder, reranker or decision model in $(MODELS) - skipping check-kind"; exit 0; fi; \
 	if ! command -v python3 >/dev/null 2>&1; then echo "check-kind: no python3 - skipping"; exit 0; fi; \
 	for m in $$have; do echo "== smoke $$m"; python3 tests/smoke.py "$$m"; done; \
-	if [ -f "$(MODELS)/smollm2-135m.pnf" ]; then python3 tests/recipecheck.py "$(MODELS)/smollm2-135m.pnf" --pinfer ./pinfer; fi
+	if [ -f "$(MODELS)/smollm2-135m.pnf" ]; then python3 tests/recipecheck.py "$(MODELS)/smollm2-135m.pnf" \
+	  $$([ -f "$(MODELS)/$(DECIDE2_MODEL)" ] && echo --marked "$(MODELS)/$(DECIDE2_MODEL)") --pinfer ./pinfer; fi
 
 # The decision model's prompts through the real tokenizer: every request in
 # tests/decide/golden.jsonl through `pinfer decide --dump-prompt`, its text
@@ -702,12 +707,22 @@ check-kind: pinfer
 # (tests/decidediff.py over tests/decide/system_one.jsonl): the same keys in
 # the same order, the same picks and usage, floats within the q8_0 file's
 # 0.1. 110 requests, 28 s on the desktop, which is why it waits for FULL.
+# Recipe 2 the same way: tests/decide/golden-k2type.jsonl's 120 requests
+# against K2-Type's encode.py, and with FULL=1 tests/decide/k2type_reference
+# .jsonl's answers from its fp32 PyTorch path, within the q8_0 file's 0.1
+# (scores as a fraction of their range; README, "K2-Type-0.9B"). 86 s on a
+# busy desktop.
 DECIDE_MODEL := d1-3b.pnf
+DECIDE2_MODEL := k2-type-0.9b.pnf
 check-decide: pinfer
-	@if [ ! -f "$(MODELS)/$(DECIDE_MODEL)" ]; then echo "check: no $(MODELS)/$(DECIDE_MODEL) - skipping check-decide"; exit 0; fi; \
-	if ! command -v python3 >/dev/null 2>&1; then echo "check-decide: no python3 - skipping"; exit 0; fi; \
+	@if ! command -v python3 >/dev/null 2>&1; then echo "check-decide: no python3 - skipping"; exit 0; fi; \
+	if [ ! -f "$(MODELS)/$(DECIDE_MODEL)" ]; then echo "check: no $(MODELS)/$(DECIDE_MODEL) - skipping its check-decide"; else \
 	python3 tests/decideprompt.py --model "$(MODELS)/$(DECIDE_MODEL)" --pinfer ./pinfer && \
-	if [ "$(FULL)" = 1 ]; then python3 tests/decidediff.py --model "$(MODELS)/$(DECIDE_MODEL)" --pinfer ./pinfer; fi
+	if [ "$(FULL)" = 1 ]; then python3 tests/decidediff.py --model "$(MODELS)/$(DECIDE_MODEL)" --pinfer ./pinfer; fi; fi && \
+	if [ ! -f "$(MODELS)/$(DECIDE2_MODEL)" ]; then echo "check: no $(MODELS)/$(DECIDE2_MODEL) - skipping its check-decide"; else \
+	python3 tests/decideprompt.py --recipe 2 --model "$(MODELS)/$(DECIDE2_MODEL)" --pinfer ./pinfer && \
+	if [ "$(FULL)" = 1 ]; then python3 tests/decidediff.py --model "$(MODELS)/$(DECIDE2_MODEL)" --pinfer ./pinfer \
+	  --fixture tests/decide/k2type_reference.jsonl --marked; fi; fi
 
 # The picture reader (core/image.c, vendor/udecode) against Pillow, on the
 # files tests/imagecheck.py makes: every kind of JPEG and PNG udecode reads,

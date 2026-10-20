@@ -25,6 +25,9 @@ typedef struct {
     const char *const *images;
     int n_images;
     int allow_paths;
+    /* The file's decide.recipe (m->dec.recipe): which prompt and answer
+     * this request is read for. 0 is recipe 1. */
+    int recipe;
 } pn_decide_opts;
 
 /* Check and render one request: strict JSON (core/json.c's pn_json_check),
@@ -48,7 +51,8 @@ void pn_decide_image(const pn_decide *r, int i, const char **path, char **url);
  * whole prompt, or the state shared by several, with pictures' pads widened
  * to e[0..images). Returns the count n, and *held, how many of them the
  * caller forwards (n - 1 for one question, whose last token pn_decide_finish
- * runs to read the answer; n for several). -1 with why when it does not fit
+ * runs to read the answer; n for several, and always n under recipe 2,
+ * whose questions all branch from the state). -1 with why when it does not fit
  * the context (TypeSafe's max_tokens_exceeded, a 400). */
 int  pn_decide_trunk(pn_decide *r, pn_model *m, const pn_image_embeds *e, int32_t *toks,
                      int cap, uint32_t *at, int *held, char *why, size_t why_n);
@@ -58,8 +62,10 @@ int  pn_decide_trunk(pn_decide *r, pn_model *m, const pn_image_embeds *e, int32_
 int  pn_decide_finish(pn_decide *r, pn_ctx *c, const int32_t *toks, int n, const pn_snap *snap,
                       char *why, size_t why_n);
 
-/* What Liquid's system_one returns: {"answers", "usage"}, each answer as
- * api.py's answer() builds it, keys in its order. */
+/* What the reference returns. Recipe 1, Liquid's system_one: {"answers",
+ * "usage"}, each answer as api.py's answer() builds it, keys in its order.
+ * Recipe 2, K2-Type's serve.py: {"answers", "model", "input_tokens",
+ * "latency_ms"}, each answer its answer(), every number to four places. */
 void pn_decide_answer(const pn_decide *r, pn_str *out);
 
 /* Liquid's runner.py cap_pixels: a picture over 1024*1024 pixels shrunk,
@@ -76,6 +82,12 @@ int  pn_decide_get(const pn_decide *r, const char *name, pn_str *out);
  * with each picture as `mark` (the template check); i = -1 is the part the
  * questions share. */
 int  pn_decide_questions(const pn_decide *r);
+/* Recipe 2's branch for question i, the tokens after the state: <q>, its
+ * instructions, each option between <opt> and </opt> (its first
+ * m->dec.opt_tokens tokens), <decide>. Writes t[0..cap) and returns the
+ * whole count, which is over cap when it does not fit; ends (may be NULL,
+ * else q->n + 1 ints) gets the place of each </opt> and of <decide>. */
+int  pn_decide_branch(const pn_decide *r, pn_model *m, int i, int32_t *t, int cap, int *ends);
 void pn_decide_prompt(const pn_decide *r, int i, const char *mark, pn_str *out);
 
 #endif

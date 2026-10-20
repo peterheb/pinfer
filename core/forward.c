@@ -650,6 +650,58 @@ void pn_rmsnorm(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
     pn_rmsnorm_g(c, out, x, w, rows, n, 1);
 }
 
+/* A LayerNorm and a bias, which a ViT (core/vision.c) and a recipe-2
+ * decision head (pn_decide_scores) both use. The mean and the variance in
+ * double, for the reason pn_rmsnorm_row gives: it costs nothing beside a
+ * matmul and it makes the norm the same bits on every backend and within
+ * rounding of the reference. */
+void pn_layernorm_row(float *out, const float *x, const float *w, const float *b,
+                      uint32_t n, float eps) {
+    double s = 0, ss = 0;
+    for (uint32_t i = 0; i < n; i++) s += x[i];
+    double mu = s / n;
+    for (uint32_t i = 0; i < n; i++) {
+        double d = x[i] - mu;
+        ss += d * d;
+    }
+    float m = (float)mu, scale = 1.0f / sqrtf((float)(ss / n) + eps);
+    for (uint32_t i = 0; i < n; i++) out[i] = (x[i] - m) * scale * w[i] + b[i];
+}
+
+typedef struct {
+    float *out; const float *in, *w, *b; uint32_t n; float eps;
+} ln_job;
+
+static void ln_rows(void *ud, uint32_t r0, uint32_t r1) {
+    ln_job *j = ud;
+    for (uint32_t r = r0; r < r1; r++)
+        pn_layernorm_row(j->out + (size_t)r * j->n, j->in + (size_t)r * j->n,
+                         j->w, j->b, j->n, j->eps);
+}
+
+void pn_layernorm(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
+                  const pn_tensor *b, uint32_t rows, uint32_t n, float eps) {
+    pn_act_drop(c);
+    ln_job j = { out, x, (const float *)w->data, (const float *)b->data, n, eps };
+    pn_parallel_for(rows, rows * n * 2, ln_rows, &j);
+}
+
+typedef struct { float *x; const float *b; uint32_t n; } bias_job;
+
+static void bias_rows(void *ud, uint32_t t0, uint32_t t1) {
+    bias_job *j = ud;
+    for (uint32_t t = t0; t < t1; t++) {
+        float *x = j->x + (size_t)t * j->n;
+        for (uint32_t i = 0; i < j->n; i++) x[i] += j->b[i];
+    }
+}
+
+void pn_add_bias(pn_ctx *c, float *x, const pn_tensor *b, uint32_t T) {
+    pn_act_drop(c);
+    bias_job j = { x, (const float *)b->data, b->rows * b->cols };
+    pn_parallel_for(T, T * j.n, bias_rows, &j);
+}
+
 /* ------------------------------------------------------------- matmul -- */
 
 /* Decode's two thread counts, chosen per file by measurement.
@@ -2223,6 +2275,34 @@ void pn_forward_rows(pn_ctx *c, const int32_t *tokens, uint32_t n,
         out[i] = (float)s;
         if (m->softcap > 0) out[i] = m->softcap * tanhf(out[i] / m->softcap);
     }
+}
+
+/* The reference's PointerHead in fp32, as its weights are: the norm and the
+ * projections a chunk of rows at a time, which is what pn_matmul's scratch
+ * holds; the question's projection q once, and each option's score its key
+ * against it, in double like pn_forward_rows. */
+void pn_decide_scores(pn_ctx *c, const float *h, uint32_t n, double *out) {
+    pn_model *m = c->m;
+    uint32_t H = m->hidden, D = m->dec.dim;
+    float *ln = pn_alloc(float_bytes(pn_size_mul(c->chunk, H, "decision head"), "decision head"));
+    float *kq = pn_alloc(float_bytes(pn_size_mul(c->chunk, D, "decision head"), "decision head"));
+    float *q = pn_alloc(float_bytes(D, "decision head"));
+    pn_layernorm(c, ln, h + (size_t)n * H, &m->dec.norm, &m->dec.norm_b, 1, H, m->dec.eps);
+    pn_matmul(c, q, ln, &m->dec.wq, 1);
+    pn_add_bias(c, q, &m->dec.bq, 1);
+    double scale = 1.0 / (sqrt((double)D) * m->dec.temperature);
+    for (uint32_t r0 = 0; r0 < n; r0 += c->chunk) {
+        uint32_t T = n - r0 < c->chunk ? n - r0 : c->chunk;
+        pn_layernorm(c, ln, h + (size_t)r0 * H, &m->dec.norm, &m->dec.norm_b, T, H, m->dec.eps);
+        pn_matmul(c, kq, ln, &m->dec.wk, T);
+        pn_add_bias(c, kq, &m->dec.bk, T);
+        for (uint32_t t = 0; t < T; t++) {
+            double s = 0;
+            for (uint32_t i = 0; i < D; i++) s += (double)kq[(size_t)t * D + i] * q[i];
+            out[r0 + t] = s * scale;
+        }
+    }
+    free(ln); free(kq); free(q);
 }
 
 /* Perplexity support: the same forward pass, but the lm_head runs for every
