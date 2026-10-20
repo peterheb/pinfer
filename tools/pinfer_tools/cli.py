@@ -123,6 +123,9 @@ def main(argv=None):
     rt.add_argument("--meta", action="append", default=[], metavar="KEY=VALUE",
                     help="a metadata entry, which wins over what the file and the "
                          "card say (repeatable)")
+    rt.add_argument("--name", default=None,
+                    help="the model name in the header, for a file whose conversion "
+                         "wrote none (default: the file's own)")
 
     i = sub.add_parser("info", help="header, params, tensor table, tokenizer; "
                        "also reads a .pnv or a .pna")
@@ -336,7 +339,7 @@ def main(argv=None):
     if a.cmd == "retag":
         from . import retag
         return retag.run(a.input, a.output, a.src, _meta(a.meta, revision=a.revision),
-                         a.source)
+                         a.source, a.name)
     if a.cmd == "info":
         from . import info
         info.run(a.model, a.digests)

@@ -2015,6 +2015,7 @@ int main(int argc, char **argv) {
      * hand-unrolled version of this would have to get its tail right. */
     check_rmsnorm(2560, 2, 8.0f);      /* K2-Horizon-3.7B */
     check_rmsnorm(2560, 1, 8.0f);      /* the same row, ungrouped */
+    check_rmsnorm(4096, 4, 8.0f);      /* K2-Horizon-7B */
     check_rmsnorm(2560, 5, 40.0f);     /* a chunk of 512, and a wide spread */
     check_rmsnorm(2048, 16, 8.0f);     /* a non-trivial group count */
     check_rmsnorm(105, 7, 8.0f);       /* chunks of 15: no vector width divides it */

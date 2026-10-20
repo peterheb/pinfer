@@ -908,10 +908,12 @@ def is_k2(cfg):
 
 
 def k2_check(cfg, path=""):
-    """K2-Horizon-3.7B is the llama block plus a grouped norm, but only
-    because three switches in its config are off. The larger models in the
-    family - 7B, 32B, MoVA-36B-A4B, 375B-A23B - turn them on, and every one
-    of them changes the layer body rather than a parameter:
+    """K2-Horizon-3.7B and 7B are the llama block plus a grouped norm, but
+    only because three switches in their configs are off (the 7B's config
+    is the 3.7B's at hidden 4096, ffn 12288 and four norm groups). The
+    larger models in the family - 32B, MoVA-36B-A4B, 375B-A23B - turn them
+    on, and every one of them changes the layer body rather than a
+    parameter:
 
       * `num_experts > 0` with a layer outside `mlp_only_layers` puts a
         K2HorizonSparseMoeBlock in that layer instead of the MLP;
@@ -1141,7 +1143,8 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     rspec = check_rope_type(cfg, path, scaled=True)
     theta = rope_theta_of(cfg)
     tied = bool(cfg.get("tie_word_embeddings", False))
-    # K2-Horizon norms each half of its 2560-wide row on its own. 1 - every
+    # K2-Horizon norms each half of its 2560-wide row on its own (3.7B), or
+    # each quarter of its 4096 (7B). 1 - every
     # other model, and every file written before this param existed - is the
     # ordinary whole-row norm.
     groups = int(cfg.get("layernorm_num_groups", 1) or 1)
@@ -1166,7 +1169,9 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
         gran = granite.Fold(cfg, eps)
         eps = gran.eps
 
-    name = opt.name or cfg.get("_name_or_path", os.path.basename(os.path.abspath(path)))
+    # `or`, not a default: K2-Horizon-7B's config.json writes
+    # "_name_or_path": "", which would otherwise name the file nothing.
+    name = opt.name or cfg.get("_name_or_path") or os.path.basename(os.path.abspath(path))
     log("%s: %d layers, hidden %d, %d/%d heads x %d, ffn %d, vocab %d%s%s%s"
         % (name, n_layers, hidden, n_heads, n_kv, head_dim, inter, vocab,
            ", q/k norm" if qk_norm else "",
@@ -1988,7 +1993,7 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
     plan = arch_lfm2.plan_hf(tcfg, vocab, "model.language_model." if vl else "model.")
     if opt.max_seq:
         plan.params["max_seq_len"] = opt.max_seq
-    name = opt.name or cfg.get("_name_or_path", os.path.basename(os.path.abspath(path)))
+    name = opt.name or cfg.get("_name_or_path") or os.path.basename(os.path.abspath(path))
     log("%s: %d layers, hidden %d, %d conv + %d attention, vocab %d"
         % (name, plan.n_layers,
            plan.params["hidden"],
@@ -2240,7 +2245,7 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
         plan.params["max_seq_len"] = opt.max_seq
     n_lin = sum(1 for l in range(plan.n_layers)
                 if plan.params["l%d.kind" % l] == arch_qwen35.KIND_LINEAR)
-    name = opt.name or cfg.get("_name_or_path", os.path.basename(os.path.abspath(path)))
+    name = opt.name or cfg.get("_name_or_path") or os.path.basename(os.path.abspath(path))
     log("%s: %d layers, hidden %d, %d linear + %d attention, vocab %d of %d rows"
         % (name, plan.n_layers, plan.params["hidden"], n_lin,
            plan.n_layers - n_lin, vocab, tc["vocab_size"]))
@@ -2473,7 +2478,7 @@ def detect_arch(cfg):
     if "granite" in mt or "granite" in archs:
         granite.check(cfg)      # says which Granite this is and why it is not llama
     if "k2_horizon" in mt or "k2horizon" in archs:
-        # K2-Horizon-3.7B: the llama block, a grouped hidden-width RMSNorm,
+        # K2-Horizon-3.7B and 7B: the llama block, a grouped hidden-width RMSNorm,
         # and - only because every layer is in mlp_only_layers and both
         # expert counts are 0 - plain GQA. k2_check refuses the rest.
         return "llama"

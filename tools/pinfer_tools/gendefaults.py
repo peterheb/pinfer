@@ -127,8 +127,9 @@ CARDS = {
     },
     # K2-Horizon's cards: "Recommended settings: reasoning_effort='high',
     # temperature=1.0, top_p=0.95, and at least 32,768 output tokens" on the
-    # 3.7B, said again under its own "Sampling parameters" heading; the 0.9B's
-    # card says the same sentence with temperature=0.6. Their
+    # 3.7B, said again under its own "Sampling parameters" heading, and the
+    # 7B's card says both word for word; the 0.9B's card says the same
+    # sentence with temperature=0.6. Their
     # generation_config.json carries only the token ids, so the card is all
     # there is. The model always reasons, so there is one set and no "think".
     # The two sizes have two templates (the 0.9B's vocabulary has no bos), so
