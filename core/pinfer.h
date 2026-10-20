@@ -710,9 +710,10 @@ void pn_swiglu(pn_ctx *c, float *a, const float *b, size_t n);     /* a = silu(a
 void pn_geglu(pn_ctx *c, float *a, const float *b, size_t n);      /* a = gelu(a) * b, erf form */
 void pn_geglu_tanh(pn_ctx *c, float *a, const float *b, size_t n); /* a = gelu(a) * b, tanh form */
 
-/* The ops a vision transformer adds (core/vision.c). A ViT's norms are
- * LayerNorms - the mean taken out, then a scale and a bias - and its MLP is
- * a plain GELU between two biased linears, not a gated one. */
+/* The ops a vision transformer adds (core/vision.c; the LayerNorm and the
+ * bias in core/forward.c, which a recipe-2 decision head uses too). A ViT's
+ * norms are LayerNorms - the mean taken out, then a scale and a bias - and
+ * its MLP is a plain GELU between two biased linears, not a gated one. */
 /* out[r] = (x[r] - mean) / sqrt(var + eps) * w + b, for `rows` rows of n */
 void pn_layernorm(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
                   const pn_tensor *b, uint32_t rows, uint32_t n, float eps);

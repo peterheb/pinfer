@@ -34,56 +34,6 @@ static void tap(const char *stage, const float *x, size_t rows, size_t cols) {
 
 /* ---------------------------------------------------------------- ops -- */
 
-/* The mean and the variance in double, for the reason pn_rmsnorm_row gives:
- * it costs nothing beside a matmul and it makes the norm the same bits on
- * every backend and within rounding of the reference. */
-void pn_layernorm_row(float *out, const float *x, const float *w, const float *b,
-                      uint32_t n, float eps) {
-    double s = 0, ss = 0;
-    for (uint32_t i = 0; i < n; i++) s += x[i];
-    double mu = s / n;
-    for (uint32_t i = 0; i < n; i++) {
-        double d = x[i] - mu;
-        ss += d * d;
-    }
-    float m = (float)mu, scale = 1.0f / sqrtf((float)(ss / n) + eps);
-    for (uint32_t i = 0; i < n; i++) out[i] = (x[i] - m) * scale * w[i] + b[i];
-}
-
-typedef struct {
-    float *out; const float *in, *w, *b; uint32_t n; float eps;
-} ln_job;
-
-static void ln_rows(void *ud, uint32_t r0, uint32_t r1) {
-    ln_job *j = ud;
-    for (uint32_t r = r0; r < r1; r++)
-        pn_layernorm_row(j->out + (size_t)r * j->n, j->in + (size_t)r * j->n,
-                         j->w, j->b, j->n, j->eps);
-}
-
-void pn_layernorm(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
-                  const pn_tensor *b, uint32_t rows, uint32_t n, float eps) {
-    pn_act_drop(c);
-    ln_job j = { out, x, (const float *)w->data, (const float *)b->data, n, eps };
-    pn_parallel_for(rows, rows * n * 2, ln_rows, &j);
-}
-
-typedef struct { float *x; const float *b; uint32_t n; } bias_job;
-
-static void bias_rows(void *ud, uint32_t t0, uint32_t t1) {
-    bias_job *j = ud;
-    for (uint32_t t = t0; t < t1; t++) {
-        float *x = j->x + (size_t)t * j->n;
-        for (uint32_t i = 0; i < j->n; i++) x[i] += j->b[i];
-    }
-}
-
-void pn_add_bias(pn_ctx *c, float *x, const pn_tensor *b, uint32_t T) {
-    pn_act_drop(c);
-    bias_job j = { x, (const float *)b->data, b->rows * b->cols };
-    pn_parallel_for(T, T * j.n, bias_rows, &j);
-}
-
 /* A plain GELU is the GeGLU kernel against a gate of ones: x * 1.0f is
  * exact, so this is the backend's own GELU - its vector tanh or erf, at
  * that kernel's speed - and nothing else, without a seventh kernel for

@@ -3154,7 +3154,9 @@ requests (93 decisions, `q8_0`, two runs each) it took 53.0 and 36.5 s,
 against 24.0 and 15.7 s for chunks, with the same answers to 5e-4. K2-Type's README
 example (a choice, a noul and a 4-level score on one state, 91 tokens) takes
 273 to 399 ms, ten runs, so about 100 ms a decision. The reference's own code
-on the CPU in fp32 takes 1030 ms for it.
+on the CPU in fp32 takes 1030 ms for it. On syl-demo (a 4 GB Pi 5, 4
+threads, performance governor, 48-60 °C, 0x0) it takes 729 to 738 ms over
+ten warm runs, about 245 ms a decision, with a peak RSS of 1.04 GB.
 
 **Where it departs from serve.py.** The answers are serve.py's: `{"answers",
 "model", "input_tokens", "latency_ms"}`. Each answer is its `answer()`, keys
@@ -3182,7 +3184,8 @@ side, both or none. Beyond that:
   clock. The probabilities are a softmax in double where serve.py's is
   float32, so they agree to rounding.
 
-2026-10-20: the desktop for the reference, the arms and the checks.
+2026-10-20: the desktop for the reference, the arms and the checks, syl-demo
+for the Pi time.
 K2-Type-0.9B at 0648c43.
 
 ### An embedding model is quantized differently, because its output is the vector
