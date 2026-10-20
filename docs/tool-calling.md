@@ -739,7 +739,7 @@ one commit per family. Six of the seven families the study listed are on
 | MiniCPM5 | 1B, 2B | `<function name="f"><param name="k">v</param></function>`, CDATA | 1B and 2B 19/19, with and without `--think` |
 | Spark-X2.5 | 1.7B, 4B | `<tool_call>f<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>` | 1.7B 19/19 with and without `--think`, 4B 19/19 |
 | SmolLM3 | 3B | Hermes JSON, Granite 4.0's row | 19/19 with and without `--think` |
-| K2-Horizon | 0.9B, 3.7B | the template's xml: `<ifm\|tool_call>f` and `<ifm\|arg_key>`/`<ifm\|arg_value>` lines | 0.9B and 3.7B 19/19 |
+| K2-Horizon | 0.9B, 3.7B, 7B | the template's xml: `<ifm\|tool_call>f` and `<ifm\|arg_key>`/`<ifm\|arg_value>` lines | 0.9B, 3.7B and 7B 19/19 |
 | Llama 3.2 (not merged) | 1B, 3B | a bare `{"name": f, "parameters": {...}}`, no opener | 1B and 3B 17/17, the two-call case the Jinja refuses skipped |
 
 `template-check` gained two tool cases that every family runs, stage 1's

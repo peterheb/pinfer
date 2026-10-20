@@ -373,6 +373,9 @@ protocol above: one discarded run and five, medians, spread under 1.5%,
 | MiMo-V2.6-Distill-Qwen-9B, `q4_k` from bf16, 2026-09-22 | 5754 MB | 5175.0 MB | 18.3 tok/s | **2.4 tok/s** | **2.6 tok/s** | 5.48 GB |
 | Gemma 4 E4B, `q6_k` but `w_up` at **`q4_k`**, from bf16 ★, image tower `q8_0` | 5307 MB, 1585 MB of it left on disk and 184 MB the image tower | 3527.9 MB | 29.6 tok/s | **3.6 tok/s** | **3.9 tok/s** | 3.76 GB |
 
+K2-Horizon-7B (`q4_k` + imatrix, 5840 MB, 5256.4 MB read a token) needs
+this board too and has no row on it yet.
+
 ★ **Gemma 4 E4B was benched on 2026-10-10 on branch `gemma4-e4b`**, same
 board and protocol, spread under 0.9% on every column, 0x0 and 2400 MHz
 throughout, under 63 °C. Decode is 3527.9 MB at 12.8 GB/s, 95% of the
@@ -736,7 +739,7 @@ recipe. The card asks for no penalty; the engine was adding one. Since
 vLLM apply when nobody asks, so what every card's numbers were measured
 under), and it reaches only a file from before that date that carries no
 `gen.repeat`. A penalty applies where a card asks for one: LFM2.5's 1.05 and
-the 2.6B's 1.1. The thirty chat files as they ship, read back with
+the 2.6B's 1.1. The thirty-one chat files as they ship, read back with
 `pinfer info`; `·` is a value the card does not name and the engine leaves
 off, and the last column says where the numbers came from:
 
@@ -750,6 +753,7 @@ off, and the last column says where the numbers came from:
 | granite-4.2-8b | 1 | 0.95 | · | · | 0 | 1 | same | card, 'Generation Parameters' |
 | k2-horizon-0.9b | 0.6 | 0.95 | · | · | 0 | 1 | same | card, 'Recommended settings' |
 | k2-horizon-3.7b | 1 | 0.95 | · | · | 0 | 1 | same | card, 'Recommended settings' |
+| k2-horizon-7b | 1 | 0.95 | · | · | 0 | 1 | same | card, 'Recommended settings' |
 | lfm2.5-1.2b | 0.1 | · | 50 | · | 0 | 1.05 | same | card, 'Generation parameters' |
 | lfm2.5-2.6b | 0.1 | · | 50 | · | 0 | 1.1 | same | card, 'Generation parameters' |
 | lfm2.5-230m | 0.1 | · | 50 | · | 0 | 1.05 | same | card, 'Generation parameters' |
@@ -1718,6 +1722,34 @@ with no bos at all, while normalising a past assistant turn's reasoning block
 instead of replaying it. Rendering it as the 3.7B would byte-encode seven
 tokens of unseen text in front of every prompt; `template-check` is 0
 mismatches over 9 cases with the variant, 9 without it.
+
+**K2-Horizon-7B** is the 3.7B's config with three numbers changed: hidden
+4096 (from 2560), ffn 12288 (from 10240) and `layernorm_num_groups` 4 (from
+2), so each hidden-width norm is four 1024-wide chunks. The switches are
+off the same way (all 36 layers in `mlp_only_layers`, no experts of either
+kind, no attention gate, `rope_head_dim` equal to `head_dim`), and its
+modeling code and `tokenizer.json` are the 3.7B's byte for byte. So it
+needed no engine change. That was checked, not assumed. `transformers`' own
+fp32 forward, run one module at a time from the bf16 shards, and the
+float64 reference on the same weights differ by **3.3e-5** over 57
+positions, argmax 57 of 57. The engine on the `q8_0` build and the
+reference on that file's own weights differ by 0.46 on the int8 path and
+0.014 on `PN_NO_I8`, the same as the shipped 3.7B on the same ids (0.50
+and 0.007). `kcheck` gained the 4096/4 norm. Its Jinja is a later revision
+than the 3.7B's: content given as a list of text parts is joined, and a
+system turn's content goes through the same macro. With string content it
+renders the same ids, so it keeps the twelfth template. `template-check`
+is 0 mismatches over 19 cases, and over 22 with `--think both`, and
+`tests/toolcheck` and `tests/toolserve.py` pass on it with 0 failures (10
+forced generations at temperature 1.0, 11 calls, all valid). Its
+config writes `"_name_or_path": ""`, and that empty string used to become
+the file's name; the converter now falls back to the directory's name.
+It fits an 8 GB board and not a 4 GB one. On an Intel Core 3 304 mini PC
+(Windows x64, 11.8 GB, the signed exe of `1924939`), `pinfer bench -c 2048`
+with the page cache warm gave 43.2 tok/s prefill, 5.0 decode and 4.7
+through the two-stage head, the better of the two runs that finished (the
+other read 35.3 / 3.8 / 3.7; the box dropped off the network during a
+third, so this is not a settled row).
 
 ## The quantization decision
 
@@ -3326,6 +3358,7 @@ measured, the smaller taken wherever it costs under about 3%:
 | K2-Horizon-3.7B | `q4_1` 3168.3 | **`q4_k`+im 3285.3** | −12.89% vs its plain `q4_1` | −9.58 | `q6_k` 4156.2: +0.24% *against* it, t 0.41 — 8 GB board only |
 | Granite 4.2-8b | `q4_1` 5678.1, +6.59% | **`q4_k`+im 5638.7** | +4.38% | 3.55 | `q6_k` 7215.3, +1.95% — 8 GB board only; scale search alone +6.84%, the `q4_1` again |
 | Qwen3.5-9B | `q4_1` 6072.0, +6.20% (rebuilt with its head) | **`q4_k` 5754.0** | +3.17% | 4.20 | `q6_k` 7374.4, +0.25% — 8 GB board only; no qwen35 imatrix |
+| K2-Horizon-7B | new, 2026-10-20 | **`q4_k`+im 5840.1** | +1.53% | 2.98 | `q6_k`+im 7389.4, −0.03% (t −0.09) — too much file for an 8 GB board; `q8_0` 9568.8 |
 | MiMo-V2.6-Distill-Qwen-9B | new, 2026-09-22 | **`q4_k` 5754.0** | +1.96% | 1.88 | `q6_k` 7374.4, −0.05% — 8 GB board only; no qwen35 imatrix |
 
 "+im" is the importance matrix, and it reached every llama-arch model up to
@@ -3920,7 +3953,7 @@ authors' terms, which a converted `.pnf` inherits; the converter writes the
 licence it found on the model card into the file's metadata table, and
 `pinfer info` prints it.
 
-- **SmolLM2, SmolLM3, Granite 4, Qwen3.5** are Apache-2.0.
+- **SmolLM2, SmolLM3, Granite 4, Qwen3.5, K2-Horizon** are Apache-2.0.
 - **MiMo-V2.6-Distill-Qwen-9B** is MIT: Xiaomi's fine-tune of Qwen3.5-9B,
   published under its own licence rather than the base model's. The notice
   travels in the file's metadata like every other.

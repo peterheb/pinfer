@@ -776,6 +776,74 @@
       }
     },
     {
+      "id": "k2-horizon-7b",
+      "name": "K2-Horizon 7B",
+      "family": "K2-Horizon",
+      "vendor": "MBZUAI IFM",
+      "parameters": "9.0B",
+      "arch": "llama",
+      "release_date": "2026-09-01",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "IFM/K2-Horizon-7B",
+        "vendor_repo": "IFM/K2-Horizon-7B",
+        "file": "model-*-of-00036.safetensors",
+        "revision": "4622f94a6632384784471fd674d5b78f8d527798",
+        "sha256": "5d96f91119e5737f8cba3c3427a6b185b74f93ec0caadeda21e50b98d6794a22,2458f181524525154f66b11ec85bf0a947aaf2e9e3915e93b99308db9960d3e9,7a2a586b1091f2cd0f0d28a9b765eb266bbe1fc6dea2cbc57b99ad5fb1b6e685,07cac2315a0b9fc08fbcfa6727dde53bfb441bffc2826104cab21f070debc385,b66d72db76e70d92d63ccb1989d5a0a78e1fdb9d390dae21b0e55aa5a35120fb,2d21fcfc025cda62d8836197ad752b4d4da83346013c5ce30d086bb46d7c3a28,02e5fcde4658c3489e31c2358e3e5220a303cd77c64596c1709c733a72a84ca0,fb0868937abdff298a0f925b4a5437322ab9ef10fb4c59a1e3414244ca98d846,f6b66597140f298394776780711d7d3947dd55b5474c668ba94c7af0baedf248,e54be8a2b6215a51405e22626d9bac172d3135823cbd43e896cf7741fd187340,034bd54c65ad065a19858ca763789a149b9b44881b177eb71b4accb96d902dc1,b6098092a6e4c226f04ae8ba63a15eaf3b650974fef94a2f8e98dfb37d434b5a,89a58e59d0daffaf8de3b4a12d3adf0c16cdc0dff26519391287d52e4353e5f2,6cf24118e43cc526565fd630974b3e8fe31754064543fdf4cc361fd7b1b2a827,eeb3bf7fed5fb01fd7eac5633748d2a0a125836a7092443b0ef0ad0d50f88394,de4b015d3686ff50a185f058a9d78d244488b8e576c033d7e5ab4bc831c22bd6,de5f84b9a62bf08e51fd9e16df7ce2cdb2d094c21c94838ae9002665da79f229,7c91a1521d0346d9be5b3507eedc97eaff5afcc21e891c7efb3474c296383de8,e0257297641f1b9f2a3e269e1d43ea3dc129c348c19d1994fb886cc9e478fd72,02e2dd4f8929b6565a21d008b29b2289648db702e28de5ff2d9bbe8d239d501d,3c6f2207393c4a05d89109c53be0a9b64506c0b87be51e64145c02c5975f212a,935498eeb465cc58d40bc71c25fb6f81b53f9889b34beb015e3517270108148f,d9899d4df6bda2e77cee44b3ff95ded1e7c81acbfa33d70e1c32b2172c1ad71a,69ee3636f6e5807d65f2f440b78035dabc07fe8c110eefa5e49942a51c89b14f,e8110786d819481d6cd89e166975740d2546e378fcf6fb5e853ccbd42c376045,d73dc0ab9f907df5bb2bcaca6f9a5c5ebade1878c6c0a4d0180349b528db6b90,8779935482a712f29bffb4827fc660b99ac129001587bdd3f2939ca9829930e1,9bb674aaf94a1e1aad09eeccb185372e5349779456e4edae92320856e65f72cf,6e6343d46428b1de2bb668d8eb477f5ed9d97d18d31fd40412d573e8b2c73b4a,1f1b4e2e12ea30e1400777ae7841ea99e70ee9cfe8a9c6d3f0cc702a66489734,03d49b3cc0f5030e912192806bc1d2515c78ea7ba9287456d9f2cc97384579b6,9930ae409f30afc50c379c8f5e7a248c32351940450190f0834767f37d561776,0ec1cb6ada0fc19ba7663adbcbd50ace530ce7dc75dd6cb9a5fc04180faa113a,ae567af81426c0fbafdf699b7512e26816730fd5c4678eef80e8e72675c0c5dd,0cca5a64eb73a966b0d182f2a7be89a123587324a99424475dd6aee089250003,a92d22dc3d4fadea572cfcfb12736d460b7b2509beb93ef574e02b20c8d23019",
+        "url": "https://huggingface.co/IFM/K2-Horizon-7B",
+        "card": "https://huggingface.co/IFM/K2-Horizon-7B",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "MBZUAI IFM"
+      },
+      "build": {
+        "file": "k2-horizon-7b.pnf",
+        "weight_type": "q4_k",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_k --lmhead q6_k",
+        "size_bytes": 5840097216,
+        "size_mb": 5840.1,
+        "bytes_by_type": {
+          "f32": 1196032,
+          "q4_k": 3380281344,
+          "q6_k": 2452316160
+        },
+        "imatrix": "k2-horizon-7b.npz",
+        "payload_sha256": "83a4ed63320ae0587354b3003d9d7c69d9217832439f5fcfb6d346831b583df0",
+        "converter": "pinfer-tools 0.2.0 8295209",
+        "converted": "2026-10-20",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 36,
+        "hidden": 4096,
+        "vocab": 250624,
+        "max_seq_len": 524288,
+        "kv_kb_per_token": 144.0
+      },
+      "pi5": null,
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": 0.462,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "Does not fit a 4 GB Pi 5. The 3.7B's config at hidden 4096, ffn 12288 and layernorm_num_groups 4, with the same modeling code and tokenizer.json; no engine change. transformers' fp32 forward and the float64 reference on the bf16 weights agree to 3.3e-5 over 57 positions; the engine on the q8_0 build is 0.46 from the reference on that file's weights on the int8 path and 0.014 on PN_NO_I8 (the shipped 3.7B, same ids: 0.50 and 0.007). Ships as --type q4_k --imatrix from bf16 (2026-10-20): 5840.1 MB, +1.53% vs its own q8_0 (9568.8 MB, t 2.98), under the ~3% line. q6_k+imatrix is -0.03% (t -0.09) at 7389.4 MB, too much file for an 8 GB board. Paired nll over 2048 positions of the README text. The imatrix (32 x 512 tokens of wikitext-2, float64 reference) took 40 min on the CPU. Intel Core 3 304 (Windows x64, 11.8 GB, signed exe of main 1924939), pinfer bench -c 2048, page cache warm, best of the two runs that finished: prefill 43.2, decode 5.0, two-stage 4.7 tok/s (the other run 35.3 / 3.8 / 3.7; the box dropped off the network during the third). Not yet benched on a Pi 5.",
+      "sampling": {
+        "defaults": {
+          "temperature": 1,
+          "top_p": 0.95,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "K2-Horizon-7B card: 'Recommended settings: reasoning_effort=\"high\", temperature=1.0, top_p=0.95, and at least 32,768 output tokens', and 'Sampling parameters. temperature=1.0, top_p=0.95'. generation_config.json carries only token ids. No penalty named, so repeat 1.0, presence 0."
+      }
+    },
+    {
       "id": "k2-type-0.9b",
       "name": "K2-Type-0.9B",
       "family": "K2-Horizon",

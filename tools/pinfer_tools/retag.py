@@ -53,10 +53,12 @@ def _from_source(src):
     return card, None
 
 
-def run(in_path, out_path, src=None, meta=None, source=None):
+def run(in_path, out_path, src=None, meta=None, source=None, name=None):
     if os.path.abspath(in_path) == os.path.abspath(out_path):
         raise SystemExit("retag: write somewhere else; the payload is copied from the input")
     p = pnf.Pnf(in_path)
+    if name:
+        p.name = name
     card, src_dir = dict(p.meta), None
     if src:
         found, src_dir = _from_source(src)

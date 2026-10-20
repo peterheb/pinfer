@@ -6,9 +6,10 @@
  * or may not be tied to the lm_head, and q and k may carry their own RMSNorm.
  * All three are read from the file, and so are two more.
  *
- * How many groups a hidden-width RMSNorm splits into. K2-Horizon norms each
- * half of its 2560-wide row separately (layernorm_num_groups 2); `norm_groups`
- * is that count and 1 for everything else. It goes in m->norm_groups because
+ * How many groups a hidden-width RMSNorm splits into. K2-Horizon-3.7B norms
+ * each half of its 2560-wide row separately (layernorm_num_groups 2), the 7B
+ * each quarter of its 4096; `norm_groups` is that count and 1 for everything
+ * else. It goes in m->norm_groups because
  * the final norm, which is core's, is grouped too. The per-head q/k norms are
  * never grouped by it: a per-head norm is already one group per head.
  *

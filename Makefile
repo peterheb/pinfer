@@ -600,6 +600,7 @@ CHECK_MODELS := \
   qwen3.5-9b.pnf:Qwen3.5-9B:--think=both \
   qwen3.5-9b-mimo26.pnf:MiMo-V2.6-Distill-Qwen-9B:--think=both \
   k2-horizon-0.9b.pnf:K2-Horizon-0.9B: \
+  k2-horizon-7b.pnf:K2-Horizon-7B: \
   gemma-4-e2b.pnf:gemma-4-E2B-it:--think=both
 
 # Larger sizes whose checkpoints ship the same tokenizer.json and chat
