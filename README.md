@@ -1739,7 +1739,9 @@ and 0.007). `kcheck` gained the 4096/4 norm. Its Jinja is a later revision
 than the 3.7B's: content given as a list of text parts is joined, and a
 system turn's content goes through the same macro. With string content it
 renders the same ids, so it keeps the twelfth template. `template-check`
-is 0 mismatches over 19 cases, and over 22 with `--think both`. Its
+is 0 mismatches over 19 cases, and over 22 with `--think both`, and
+`tests/toolcheck` and `tests/toolserve.py` pass on it with 0 failures (10
+forced generations at temperature 1.0, 11 calls, all valid). Its
 config writes `"_name_or_path": ""`, and that empty string used to become
 the file's name; the converter now falls back to the directory's name.
 It fits an 8 GB board and not a 4 GB one.
