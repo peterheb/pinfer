@@ -873,7 +873,9 @@ for it. So each file's `gen.think.budget` was chosen by cutting real traces
 slices, thinking on at the file's sampling with a cap of 8192, then every
 trace that ran past B cut there, closed and answered again, at B from 256 to
 6144. The budget is the smallest B within a point of the trace left to run
-and not distinguishable from it (paired, `|t| < 2`). The old default of 384
+and not distinguishable from it (paired, `|t| < 2`); Qwen3.5-2B and
+Spark-X2.5-4B never get within the point and take the top of the grid. The
+old default of 384
 cost every file 3 to 14 points, and on Qwen3.5 a cut that early answered
 8 to 9 points *worse* than thinking off: the cut model carries on reasoning in
 the answer. Pooled over the three sets:
@@ -894,6 +896,7 @@ the answer. Pooled over the three sets:
 | MiniCPM5-1B | 1694 / 8192 | 51.9 | 56.3 | 6144 | 67.6 | 68.0 | 106 / 249 |
 | MiniCPM5-2B | 1080 / 6567 | 81.0 | 83.3 | 6144 | 92.2 | 92.7 | 205 / 654 |
 | Spark-X2.5-1.7B | 725 / 8192 | 71.7 | - | 4096 | 84.2 | 85.0 | 161 / 418 |
+| Spark-X2.5-4B | 454 / 8192 | 85.6 | - | 6144 | 90.0 | 93.3 | 358 / 1307 |
 | K2-Horizon-0.9B | 344 / 1382 | - | 66.1 | 4096 | 78.6 | 78.7 | (N95: 22 / 151) |
 | K2-Horizon-3.7B | 116 / 1019 | - | 87.3 | 6144 | 93.3 | 93.8 | 100 / 1307 |
 
@@ -906,8 +909,8 @@ Qwen3.5-2B files through `pinfer` itself reason as long or a little longer
 (`docs/think-budget/README.md`). Low and high stay half and twice: half keeps
 most of the gain at half the wait. On Qwen3.5-4B and 9B, low is about what
 thinking off gets for minutes of reasoning, so `"none"` is the faster way
-there. A file that reasons and carries no budget gets 4096, the middle of
-these. A budget that comes from `reasoning_effort` is held to half the room
+there. A file that reasons and carries no budget gets 6144, the one budget
+at which no file here is distinguishable from its trace run to 8192. A budget that comes from `reasoning_effort` is held to half the room
 left for the reply (the context after the prompt, or max_tokens), so a large
 budget cannot leave the content empty; a `think_budget` the client names
 itself is taken as asked.

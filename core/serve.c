@@ -74,11 +74,13 @@
  * B is the model's own trace truncated at B and closed for it. Measured that
  * way on every file that reasons (README, "How long the medium budget is"),
  * the old 384 cost 3 to 14 points of accuracy against the trace left to run,
- * and on Qwen3.5 a cut that early answered worse than not thinking at all. At
- * 4096 no measured file is more than 3.4 points short and the median one is
- * 0.8; the files' own measured budgets run 2048 to 6144, and 4096 is their
- * middle, for a file nobody has measured yet. */
-#define PN_THINK_BUDGET 4096
+ * and on Qwen3.5 a cut that early answered worse than not thinking at all.
+ * The files' own budgets run 2048 to 6144, nine of seventeen at 6144, and
+ * 6144 is the one point on the grid where no measured file is distinguishable
+ * from its trace run to 8192 (the furthest, Spark-X2.5-4B, 3.3 points short at
+ * t -1.8; the median 0.4). At 4096 Spark-X2.5-4B is 5.6 short and Qwen3.5-2B
+ * 3.4, so a file nobody has measured gets the larger. */
+#define PN_THINK_BUDGET 6144
 
 typedef struct { char *p; size_t n, cap; } sbuf;
 

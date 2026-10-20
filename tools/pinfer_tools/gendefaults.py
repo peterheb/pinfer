@@ -165,8 +165,9 @@ CARDS = {
 # directory named there. Keyed like CARDS, then by a fragment of the model's
 # name (the longest fragment that matches wins).
 #
-# Two rows are the nearest the grid comes rather than a clean pass: Qwen3.5-2B
-# is 1.3 points short at 6144 (t -1.4), the only file still gaining past it.
+# Two rows are the nearest the grid comes rather than a clean pass, the top of
+# it: Qwen3.5-2B is 1.3 points short at 6144 (t -1.4) and Spark-X2.5-4B 3.3
+# (t -1.8, 90 questions on the CPU), both still gaining past it.
 # K2-Horizon's row is its medium marker's (<ifm|think_fast>); its low and
 # high markers are measured too, and reach their own plateau by 6144 and 3072,
 # so half and twice this row cover them. Qwen3.5 is where the old 384 hurt
@@ -181,7 +182,7 @@ BUDGETS = {
     "lfm2.5-think":  {"": 2048},
     "minicpm5-1b":   {"": 6144},
     "minicpm5-2b":   {"": 6144},
-    "spark":         {"1.7b": 4096, "4.0b": 4096},
+    "spark":         {"1.7b": 4096, "4.0b": 6144},
     "k2-horizon":    {"": 6144},
     "k2-horizon-0.9b": {"": 4096},
 }

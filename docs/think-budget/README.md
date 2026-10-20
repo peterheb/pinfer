@@ -97,6 +97,7 @@ does not stop: the model carries on reasoning in the content, and on the 2B
 | minicpm5-1b | 1694 / 8192 | 51.9 | 56.3 | 6144 | 67.6 (-0.4, -0.7) | 68.0 | 7.6% | 2606 | 106 / 249 | 83 / 195 |
 | minicpm5-2b | 1080 / 6567 | 81.0 | 83.3 | 6144 | 92.2 (-0.4, -1.4) | 92.7 | 0.2% | 1923 | 205 / 654 | 153 / 488 |
 | spark-x2.5-1.7b | 725 / 8192 | 71.7 | - | 4096 | 84.2 (-0.8, -0.4) | 85.0 | 9.2% | 1579 | 161 / 418 | 121 / 313 |
+| spark-x2.5-4b | 454 / 8192 | 85.6 | - | 6144 | 90.0 (-3.3, -1.8) | 93.3 | 4.4% | 1683 | 358 / 1307 | 251 / 917 |
 | k2-horizon-0.9b | 344 / 1382 | - | 66.1 | 4096 | 78.6 (-0.1, -0.6) | 78.7 | 0.0% | 603 | - | 22 / 151 |
 | k2-horizon-3.7b | 116 / 1019 | - | 87.3 | 6144 | 93.3 (-0.4, -1.4) | 93.8 | 0.0% | 469 | 100 / 1307 | 73 / 960 |
 
@@ -106,12 +107,14 @@ first answer word at the README's decode rates (Pi 5: the two-stage head
 column of the 4 GB and 8 GB tables; N95: `bench-db` 2026-10-17, prose),
 short-context rates, so a long trace is slower still: the mean over the
 questions, then the ceiling, B itself. K2-Horizon-0.9B has no Pi 5 row.
-Spark-X2.5 ran on a coarser grid (512, 1024, 2048, 4096).
+Spark-X2.5 ran on a coarser grid (512, 1024, 2048, 4096, then 6144 added by
+`tb_cpu_add.py`).
 
 **The pick** is the smallest B on the grid within one point of the cap run
 and not distinguishable from it (`|t| < 2`), pooled over the three sets.
-Qwen3.5-2B is the one file that never passes: 1.3 points short at 6144
-(t -1.4) and still gaining, so it gets the top of the grid. The pooled pick
+Two files never pass and get the top of the grid: Qwen3.5-2B, 1.3 points
+short at 6144 (t -1.4), and Spark-X2.5-4B, 3.3 short (t -1.8, 90 questions),
+both still gaining. The pooled pick
 is set by MATH-500, where the long traces live; GSM8K and ARC alone plateau
 by 256 to 1536 on most files (`tables.md`), and a budget only costs what the
 trace actually uses, which is why the mean reasoning at the pick is a
@@ -135,10 +138,11 @@ traces. On Qwen3.5 4B and 9B, though, low (3072) is about what thinking off
 gets (91.6 against 90.4, 93.5 against 94.2) for minutes of reasoning, so
 there `reasoning_effort: "none"` is the cheaper way to the same answer.
 
-**The engine's fallback** for a file that reasons and has no row is 4096:
-the middle of the measured picks (2048 to 6144). At 4096 no measured file is
-more than 3.4 points short of its cap run (Qwen3.5-2B) and the median one is
-0.8 short.
+**The engine's fallback** for a file that reasons and has no row is 6144.
+Nine of the seventeen picks are 6144, and it is the one point on the grid
+where no measured file is distinguishable from its cap run: the furthest is
+Spark-X2.5-4B, 3.3 short at t -1.8, the median 0.4. At 4096 Spark-X2.5-4B is
+5.6 short (t -2.3) and Qwen3.5-2B 3.4 (t -3.6).
 
 ## What this did not change, and the guard that came with it
 

@@ -2701,8 +2701,8 @@
         "source": "Spark-X2.5 card: as the 1.7B."
       },
       "think_budget": {
-        "medium": 4096,
-        "reason": "not measured yet; the family's row"
+        "medium": 6144,
+        "reason": "6144: 90.0 against 93.3 run to 8192 (-3.3, t -1.8), thinking off 85.6; 384 gave not measured. Reasoning median 454, p90 8192 tokens; 1683 spent on average at 6144."
       }
     }
   ]
