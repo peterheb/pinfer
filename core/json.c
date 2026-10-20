@@ -156,6 +156,164 @@ static int parse_value(P *p) {
     return self;
 }
 
+/* ------------------------------------------------------------- strict -- */
+
+#define CHECK_DEPTH 256
+
+static int check_fail(char *why, size_t n, size_t at, const char *what) {
+    snprintf(why, n, "invalid JSON at byte %zu: %s", at, what);
+    return -1;
+}
+
+static int hex4(const unsigned char *s, size_t i, size_t len, unsigned *cp) {
+    if (len - i < 4) return -1;
+    unsigned v = 0;
+    for (int k = 0; k < 4; k++) {
+        unsigned char c = s[i + (size_t)k];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= c - '0';
+        else if (c >= 'a' && c <= 'f') v |= c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') v |= c - 'A' + 10;
+        else return -1;
+    }
+    *cp = v;
+    return 0;
+}
+
+/* One string from the opening quote at s[*i]; *i ends past the closing one. */
+static int check_string(const unsigned char *s, size_t len, size_t *i, char *why, size_t n) {
+    size_t p = *i + 1;
+    for (;;) {
+        if (p >= len) return check_fail(why, n, *i, "unterminated string");
+        unsigned char c = s[p];
+        if (c == '"') { *i = p + 1; return 0; }
+        if (c < 0x20) return check_fail(why, n, p, "a control character inside a string");
+        if (c == '\\') {
+            if (p + 1 >= len) return check_fail(why, n, p, "unterminated escape");
+            unsigned char e = s[p + 1];
+            if (strchr("\"\\/bfnrt", e) && e) { p += 2; continue; }
+            if (e != 'u') return check_fail(why, n, p, "an unknown escape");
+            unsigned cp;
+            if (hex4(s, p + 2, len, &cp)) return check_fail(why, n, p, "\\u needs four hex digits");
+            if (cp == 0) return check_fail(why, n, p, "\\u0000, a NUL inside a string");
+            if (cp >= 0xDC00 && cp < 0xE000) return check_fail(why, n, p, "a lone low surrogate");
+            if (cp >= 0xD800 && cp < 0xDC00) {
+                unsigned lo;
+                if (len - (p + 6) < 2 || s[p + 6] != '\\' || s[p + 7] != 'u'
+                    || hex4(s, p + 8, len, &lo) || lo < 0xDC00 || lo >= 0xE000)
+                    return check_fail(why, n, p, "a lone high surrogate");
+                p += 12;
+                continue;
+            }
+            p += 6;
+            continue;
+        }
+        if (c < 0x80) { p++; continue; }
+        /* UTF-8: the shortest form, no surrogates, nothing past U+10FFFF */
+        int extra = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC2 ? 1 : -1;
+        if (extra < 0 || c > 0xF4 || len - p <= (size_t)extra)
+            return check_fail(why, n, p, "invalid UTF-8");
+        unsigned char c1 = s[p + 1];
+        unsigned char lo = 0x80, hi = 0xBF;
+        if (c == 0xE0) lo = 0xA0;
+        if (c == 0xED) hi = 0x9F;
+        if (c == 0xF0) lo = 0x90;
+        if (c == 0xF4) hi = 0x8F;
+        if (c1 < lo || c1 > hi) return check_fail(why, n, p, "invalid UTF-8");
+        for (int k = 2; k <= extra; k++)
+            if ((s[p + (size_t)k] & 0xC0) != 0x80) return check_fail(why, n, p, "invalid UTF-8");
+        p += (size_t)extra + 1;
+    }
+}
+
+static int is_digit(unsigned char c) { return c >= '0' && c <= '9'; }
+
+static int check_number(const unsigned char *s, size_t len, size_t *i, char *why, size_t n) {
+    size_t p = *i, start = p;
+    if (p < len && s[p] == '-') p++;
+    if (p < len && s[p] == '0') p++;
+    else if (p < len && s[p] >= '1' && s[p] <= '9') while (p < len && is_digit(s[p])) p++;
+    else return check_fail(why, n, start, "not a value");
+    if (p < len && s[p] == '.') {
+        p++;
+        if (p >= len || !is_digit(s[p])) return check_fail(why, n, start, "a number with no digits after '.'");
+        while (p < len && is_digit(s[p])) p++;
+    }
+    if (p < len && (s[p] == 'e' || s[p] == 'E')) {
+        p++;
+        if (p < len && (s[p] == '+' || s[p] == '-')) p++;
+        if (p >= len || !is_digit(s[p])) return check_fail(why, n, start, "a number with no exponent digits");
+        while (p < len && is_digit(s[p])) p++;
+    }
+    /* the grammar is JSON's; whether it is finite is strtod's, on a copy,
+     * because the source need not be terminated */
+    char buf[64], *t = p - start < sizeof buf ? buf : malloc(p - start + 1);
+    if (!t) return check_fail(why, n, start, "out of memory");
+    memcpy(t, s + start, p - start);
+    t[p - start] = 0;
+    double v = strtod(t, NULL);
+    if (t != buf) free(t);
+    if (!(v - v == 0)) return check_fail(why, n, start, "a number too large to be finite");
+    *i = p;
+    return 0;
+}
+
+int pn_json_check(const char *src, size_t len, int max_depth, char *why, size_t why_n) {
+    const unsigned char *s = (const unsigned char *)src;
+    char stack[CHECK_DEPTH];
+    int depth = 0, open_arr = 0;
+    enum { VALUE, KEY_OR_CLOSE, KEY, AFTER } st = VALUE;
+    size_t i = 0;
+    if (max_depth > CHECK_DEPTH) max_depth = CHECK_DEPTH;
+    if (len >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF)
+        return check_fail(why, why_n, 0, "a byte order mark");
+    for (;;) {
+        while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
+        if (i == len) {
+            if (st == AFTER && depth == 0) return 0;
+            return check_fail(why, why_n, i, "the document ends early");
+        }
+        unsigned char c = s[i];
+        if (st == AFTER) {
+            if (depth == 0) return check_fail(why, why_n, i, "more after the value");
+            char close = stack[depth - 1] == '{' ? '}' : ']';
+            if (c == ',') { i++; st = stack[depth - 1] == '{' ? KEY : VALUE; open_arr = 0; continue; }
+            if (c == close) { i++; depth--; continue; }
+            return check_fail(why, why_n, i, "expected ',' or the container's close");
+        }
+        if (st == KEY || st == KEY_OR_CLOSE) {
+            if (st == KEY_OR_CLOSE && c == '}') { i++; depth--; st = AFTER; continue; }
+            if (c != '"') return check_fail(why, why_n, i, "expected a key");
+            if (check_string(s, len, &i, why, why_n)) return -1;
+            while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
+            if (i == len || s[i] != ':') return check_fail(why, why_n, i, "expected ':'");
+            i++;
+            st = VALUE;
+            continue;
+        }
+        if (open_arr && c == ']') { i++; depth--; open_arr = 0; st = AFTER; continue; }
+        open_arr = 0;
+        if (c == '{' || c == '[') {
+            if (depth >= max_depth) {
+                char m[64];
+                snprintf(m, sizeof m, "nested deeper than %d", max_depth);
+                return check_fail(why, why_n, i, m);
+            }
+            stack[depth++] = (char)c;
+            i++;
+            st = c == '{' ? KEY_OR_CLOSE : VALUE;
+            open_arr = c == '[';
+            continue;
+        }
+        if (c == '"') { if (check_string(s, len, &i, why, why_n)) return -1; }
+        else if (len - i >= 4 && !memcmp(s + i, "true", 4)) i += 4;
+        else if (len - i >= 5 && !memcmp(s + i, "false", 5)) i += 5;
+        else if (len - i >= 4 && !memcmp(s + i, "null", 4)) i += 4;
+        else if (check_number(s, len, &i, why, why_n)) return -1;
+        st = AFTER;
+    }
+}
+
 int pn_json_parse(pn_json_doc *d, char *src, int own_src) {
     memset(d, 0, sizeof(*d));
     d->src = src; d->own_src = own_src;

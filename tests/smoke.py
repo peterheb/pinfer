@@ -18,8 +18,11 @@ it was never trained for, fluently and meaninglessly, when the user forgot
 the subcommand. For such a file the checks are that every way of asking it
 for text is refused with a line naming the command it is for, that the
 command it is for still works, and that `pinfer serve` 400s its completions
-with the right endpoint's name. A chat model is checked the other way round:
-`embed` and `rerank` refuse it. Standard library only.
+with the right endpoint's name. A decision model (decide.recipe) has no turn
+either, and is held to the same refusals, then to `pinfer decide` and to
+TypeSafe's /v1/systemone with a picture as an asset, the prefix cache and the
+error codes. A chat model is checked the other way round: `embed`, `rerank`
+and `decide` refuse it. Standard library only.
 
     tests/smoke.py models/minicpm5-1b.pnf
     PINFER=./pinfer tests/smoke.py models/x.pnf
@@ -27,11 +30,14 @@ with the right endpoint's name. A chat model is checked the other way round:
 import json
 import os
 import re
+import base64
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
+import zlib
 import urllib.error
 import urllib.request
 
@@ -200,12 +206,151 @@ def kind_checks(pinfer, model, p):
     return bad
 
 
+def png(w, h, rgb):
+    """A one-colour RGB PNG, from the standard library."""
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    raw = b"".join(b"\0" + bytes(rgb) * w for _ in range(h))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def decide_checks(pinfer, model):
+    """A decision model: no text from it any way it is asked, `pinfer decide`
+    answers in TypeSafe's shape, and so does `pinfer serve` on both paths,
+    with a picture carried as TypeSafe carries one. Returns the failures."""
+    bad = 0
+    want = "is a decision model"
+
+    def report(what, why):
+        nonlocal bad
+        if why:
+            print("FAIL  %-30s %s" % (what, why))
+            bad += 1
+        else:
+            print("ok    %s" % what)
+
+    report("one answer refused", refused(pinfer, [model, "hello"], want))
+    report("run refused", refused(pinfer, ["run", model, "hello"], want))
+    report("chat refused", refused(pinfer, ["chat", model], want))
+    report("embed refused", refused(pinfer, ["embed", model, "doc"], want))
+    report("rerank refused", refused(pinfer, ["rerank", model, "--query", "q", "doc"], want))
+
+    qs = {"refund": {"type": "noul", "instructions": "Does the customer ask for money back?"},
+          "mood": {"type": "choice", "instructions": "How does the customer sound?",
+                   "criteria": {"calm": None, "annoyed": None, "furious": None}},
+          "urgency": {"type": "score", "instructions": "How urgent is it?",
+                      "criteria": ["not urgent", "soon", "right now"]}}
+    state = "I was charged twice for one order. Please refund the second charge."
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(qs, f)
+    try:
+        r = subprocess.run([pinfer, "decide", model, "-q", f.name, state, "--no-warm"],
+                           capture_output=True, text=True, timeout=300)
+    finally:
+        os.unlink(f.name)
+    ans = None
+    try:
+        ans = json.loads(r.stdout)["answers"]
+        ok = (r.returncode == 0 and list(ans) == list(qs) and ans["refund"]["noul"] > 0.5
+              and set(ans["mood"]["probabilities"]) == {"calm", "annoyed", "furious"}
+              # api.py's answer(): its keys, in its order
+              and list(ans["refund"]) == ["type", "noul"]
+              and list(ans["mood"]) == ["type", "choice", "confidence", "probabilities"]
+              and list(ans["urgency"]) == ["type", "score", "confidence", "probabilities", "legend"]
+              and ans["mood"]["confidence"] == max(ans["mood"]["probabilities"].values())
+              and 0 <= ans["urgency"]["score"] <= 2)
+    except Exception:
+        ok = False
+    report("decide answers", None if ok else "rc %d, %r %r" % (r.returncode, r.stdout[:120], r.stderr[-160:]))
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    srv = subprocess.Popen([pinfer, "serve", model, "--port", str(port), "--no-warm"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    url = "http://127.0.0.1:%d" % port
+    try:
+        for _ in range(600):
+            try:
+                urllib.request.urlopen(url + "/health", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+        code, body = http(url, "/v1/models")
+        eps = json.loads(body)["data"][0]["pinfer"].get("endpoints") if code == 200 else None
+        report("/v1/models endpoints", None if eps == ["/v1/systemone", "/v1/decisions"] else "got %r" % (eps,))
+        for path, req in (("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+                          ("/v1/completions", {"prompt": "hi"})):
+            code, body = http(url, path, dict(req, max_tokens=4))
+            ok = code == 400 and want in body and "/v1/systemone" in body
+            report("%s 400" % path, None if ok else "%d %s" % (code, body[:160]))
+        req = {"state": state, "questions": qs}
+        code, body = http(url, "/v1/systemone", req)
+        got = None
+        try:
+            got = json.loads(body)
+            ok = code == 200 and list(got) == ["answers", "usage"] and ans is not None and \
+                abs(got["answers"]["refund"]["noul"] - ans["refund"]["noul"]) < 1e-3
+        except Exception:
+            ok = False
+        report("/v1/systemone 200, as decide", None if ok else "%d %s" % (code, body[:160]))
+        # the same state again starts from the prefix snapshot, and must not move
+        code, body = http(url, "/v1/decisions", req)
+        try:
+            ok = code == 200 and got is not None and json.loads(body)["answers"] == got["answers"]
+        except Exception:
+            ok = False
+        report("/v1/decisions, cached, same", None if ok else "%d %s" % (code, body[:160]))
+        pic = {"state": {"photo": "pic-1"},
+               "questions": {"red": {"type": "noul", "instructions": "Is the picture mostly red?"}},
+               "assets": {"pic-1": {"type": "image", "format": "png",
+                                    "data_base64": base64.b64encode(png(320, 320, (220, 20, 20))).decode()}}}
+        code, body = http(url, "/v1/systemone", pic)
+        try:
+            ok = code == 200 and json.loads(body)["answers"]["red"]["noul"] > 0.5
+        except Exception:
+            ok = False
+        report("/v1/systemone, a picture", None if ok else "%d %s" % (code, body[:160]))
+        for what, req, status, text in (
+                ("unknown type 422", {"state": "x", "questions": {"a": {"type": "boxes", "instructions": "x"}}},
+                 422, "boxes"),
+                ("unreferenced asset 400", dict(pic, state="no reference here"), 400, "pic-1"),
+                ("no questions 422", {"state": "x", "questions": {}}, 422, "questions")):
+            code, body = http(url, "/v1/systemone", req)
+            ok = code == status and text in body and '"error"' in body
+            report(what, None if ok else "%d %s" % (code, body[:160]))
+        # TypeSafe reads both; this server reads neither, and says 415
+        for what, data, hdr in (
+                ("compressed body 415", zlib.compress(b"{}"),
+                 {"Content-Type": "application/json", "Content-Encoding": "gzip"}),
+                ("multipart body 415", b"--b\r\n\r\n{}\r\n--b--\r\n",
+                 {"Content-Type": "multipart/form-data; boundary=b"})):
+            rq = urllib.request.Request(url + "/v1/systemone", data=data, headers=hdr)
+            try:
+                code = urllib.request.urlopen(rq, timeout=60).status
+            except urllib.error.HTTPError as e:
+                code = e.code
+            report(what, None if code == 415 else "got %d" % code)
+    finally:
+        srv.terminate()
+        srv.wait()
+    return bad
+
+
 def main():
     model = sys.argv[1] if len(sys.argv) > 1 else "models/minicpm5-1b.pnf"
     pinfer = os.environ.get("PINFER", "./pinfer")
     bad = 0
 
     p = header_params(model)
+    if "decide.recipe" in p:
+        print("model      : %s (a decision model)" % model)
+        bad = decide_checks(pinfer, model)
+        print()
+        print("PASS" if not bad else "FAIL: %d case(s)" % bad)
+        return 1 if bad else 0
     if "embed.pool" in p or "rerank.yes" in p:
         print("model      : %s (%s)" % (model, "embedder" if "embed.pool" in p else "reranker"))
         bad = kind_checks(pinfer, model, p)
@@ -219,9 +364,10 @@ def main():
     if n_eos == 0:
         print("FAIL  no stop tokens recorded")
         bad += 1
-    # and the other way round: a chat model is no embedder and no reranker
+    # and the other way round: a chat model is no embedder, reranker or decider
     for args, want in ((["embed", model, "hello"], "not an embedding model"),
-                       (["rerank", model, "--query", "q", "doc"], "not a reranker")):
+                       (["rerank", model, "--query", "q", "doc"], "not a reranker"),
+                       (["decide", model, "-q", os.devnull, "state"], "not a decision model")):
         why = refused(pinfer, args, want)
         if why:
             print("FAIL  %s refused: %s" % (args[0], why))

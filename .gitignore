@@ -16,6 +16,8 @@
 /tests/toolcheck
 /tests/mdcheck
 /tests/mdcheck-san
+/tests/decidecheck
+/tests/decidecheck-san
 /tests/pnfcheck
 /tests/pnfcheck-san
 /tests/visenc

@@ -230,13 +230,15 @@ uint32_t pn_param_u32_or(const pn_model *m, const char *key, uint32_t dflt);
 float    pn_param_f32_or(const pn_model *m, const char *key, float dflt);
 int      pn_has_param(const pn_model *m, const char *key);
 /* What the file was converted to do. The converter marks an embedder with
- * embed.pool (a sentence-transformers export) and a reranker with rerank.yes
- * (the judge prompt's two tokens); anything else is a language model. The
- * front ends refuse to generate from the first two: an encoder (m->bidir)
- * has no next-token head at all, and a decoder turned embedder or reranker
- * was trained to put its meaning in one position, so what it writes as an
- * answer is noise to someone who left out the subcommand. */
-enum { PN_KIND_LM = 0, PN_KIND_EMBED, PN_KIND_RERANK };
+ * embed.pool (a sentence-transformers export), a reranker with rerank.yes
+ * (the judge prompt's two tokens) and a decision model with decide.recipe
+ * (which of core/decide.c's prompts it was trained on); anything else is a
+ * language model. The front ends refuse to generate from the other three:
+ * an encoder (m->bidir) has no next-token head at all, and a decoder turned
+ * embedder, reranker or decider was trained to put its meaning in one
+ * position, so what it writes as an answer is noise to someone who left out
+ * the subcommand. */
+enum { PN_KIND_LM = 0, PN_KIND_EMBED, PN_KIND_RERANK, PN_KIND_DECIDE };
 int      pn_model_kind(const pn_model *m);
 /* The sampling default the file asks for: `gen.<name>`, or `gen.think.<name>`
  * when thinking is on and the file carries one. `src` (may be NULL) gets

@@ -78,6 +78,7 @@ been wrong at some point in this converter's history:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -1939,6 +1940,41 @@ def _emit_params(b, params):
         b.f32(k, v) if isinstance(v, float) else b.u32(k, v)
 
 
+# Liquid AI's d1 is an LFM2-VL checkpoint post-trained to answer typed
+# questions in one forward pass (core/decide.c). Nothing in its config says
+# so but the class its remote code loads, and nothing in the weights says how
+# it was prompted: that is the prompt.py beside them, which core/decide.c
+# carries as recipe 1. The converter writes decide.recipe, which makes the
+# file a decision model (pn_model_kind) that chat and run refuse, and no
+# sampling defaults, since nothing is sampled. A prompt.py other than the one
+# recipe 1 was checked against (tests/decideprompt.py, at d1-3B 051bcc46) is
+# refused: the file would answer from a prompt its model was not tuned on.
+D1_AUTO_MODEL = "modeling_d1.D1Model"
+D1_PROMPT_SHA256 = {"a20b5f52e41a6d29e694bb8c861a5a4803ce3eb69364edad79511ccf8edb5c31": 1}
+# The image budget a d1 file is written with: one crop that never tiles.
+# Against Liquid's fp32 at its own tiling on 54 pictures that tile (277
+# decisions), the q8_0 file at 256 keeps 271 top picks (KL 7.9e-3), every
+# one it changes a call the reference made at 0.70 or less; at the native
+# 2816 it keeps 276 (KL 1.6e-4) for 5.7x the time on a Pi 5, 65.0 s a
+# picture and five questions against 11.5 (README, "d1-3B, the product").
+# --image-tokens 2816 is the reference's own.
+D1_VISION_TOKENS = 256
+
+
+def decide_recipe(path, cfg):
+    """The recipe a d1 checkpoint was trained on, or None for any other."""
+    if (cfg.get("auto_map") or {}).get("AutoModel") != D1_AUTO_MODEL:
+        return None
+    fn = os.path.join(path, "prompt.py")
+    if not os.path.exists(fn):
+        raise SystemExit("%s: a d1 checkpoint with no prompt.py, so no way to know its prompt" % path)
+    digest = hashlib.sha256(open(fn, "rb").read()).hexdigest()
+    if digest not in D1_PROMPT_SHA256:
+        raise SystemExit("%s: prompt.py is %s, which no recipe in core/decide.c was checked "
+                         "against; run tests/decideprompt.py on it first" % (path, digest[:16]))
+    return D1_PROMPT_SHA256[digest], digest
+
+
 def convert_lfm2_hf(path, out_path, opt, cfg, src):
     """An LFM2 / LFM2.5 checkpoint, or an LFM2.5-VL one: its text model is
     the same block under model.language_model. (text_config), and its
@@ -1964,8 +2000,16 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
     tok_blob, id_str, pretok = tokenizer_from_json(
         os.path.join(path, "tokenizer.json"), vocab)
     chat = arch_lfm2.chat_id(hf_chat_template(path))
+    decide = decide_recipe(path, cfg) if vl else None
     b = Build("lfm2", name, opt.wtype, pnf.SRC_BF16, opt)
     _emit_params(b, plan.params)
+    if decide:
+        b.u32("decide.recipe", decide[0])
+        b.derived_meta["decide.prompt_sha256"] = decide[1]
+        log("  decision model: recipe %d (prompt.py %s), no sampling defaults"
+            % (decide[0], decide[1][:16]))
+        if not opt.vision_tokens:
+            opt.vision_tokens = D1_VISION_TOKENS
     b.u32("tok.pretok", pretok)
     b.u32("tok.chat", chat)
     bos = arch_lfm2.token_ids(id_str, [arch_lfm2.BOS_NAME])
@@ -1988,7 +2032,8 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
                  st_producer(src, e.src, rows, cols, ty, flat=True, qw=opt.qw(e.name)))
     if vl:
         add_lfm2_vision(b, path, opt, cfg, src)
-    b.gen(gendefaults.resolve("lfm2", chat, name, path))
+    if not decide:
+        b.gen(gendefaults.resolve("lfm2", chat, name, path))
     b.write(out_path, tok_blob)
 
 

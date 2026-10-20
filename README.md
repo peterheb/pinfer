@@ -2720,6 +2720,353 @@ argmax. The nll above is what that difference costs.
 2026-10-18: the desktop for the answers, the nll and the desktop times,
 pi5c for the Pi times.
 
+### d1-3B, a decision model: the spike
+
+Liquid AI's d1-3B (2026-10-07, licence lfm1.0) is LFM2.5-VL-3B
+post-trained to answer typed questions about a state in one forward pass.
+It generates no tokens. You give it a state (a string, any JSON value,
+pictures) and named questions in the Decision Index schema (`noul`,
+`choice`, `score`). It answers with a distribution over each question's
+options. Its config is `lfm2_vl`, the architecture of our LFM2.5-VL-3B
+file, and the tokenizer and chat template are byte-identical to that
+checkpoint's. The spike asks two things: does pinfer reproduce Liquid's
+answers, and what does a decision cost on a Pi 5? The product built on it
+is the next section.
+
+**What a decision is** (the checkpoint's own prompt.py, runner.py and
+api.py, which are the spec):
+
+1. A prompt: the BOS and a user turn. The turn holds the pictures, then the
+   state (a string as it is, anything else through `json.dumps(indent=2,
+   ensure_ascii=False)`), then `QUESTION:` and the question. Each option
+   sits behind a one-token code. Then a "Reply with ... only." line and the
+   assistant header.
+2. One forward pass to the slot after the header.
+3. Each option scores its best token form there (`yes`, `Yes`; `A`, ` A`;
+   digits for a score). A softmax over those scores is the answer.
+
+`core/decide.c` (486 lines) is that recipe in C:
+
+- `pn_forward_rows` reads only the option rows of the lm_head. The
+  reference's log-softmax over the whole vocabulary subtracts the same
+  constant from every option, so the softmax over options does not need it.
+- Several questions over one state share one prefill. The context is
+  snapshotted after the state and each question runs from the snapshot.
+  That is the reference's trunk and branches.
+- `pn_dumps_indent` (core/chat_tools.c) is `json.dumps(indent=2)`.
+- `pinfer decide model.pnf requests.jsonl` is the spike's front end.
+
+**The converter needed nothing.** `pinfer-tools convert` reads d1-3B as it
+reads LFM2.5-VL-3B: the same 707 tensors, names, shapes and types, and a
+`q4_k` file of the same size to the byte (2,221,198,720). One thing is wrong for this
+model: d1 has no generation_config.json. So the file gets the LFM2 family's
+chat sampling defaults (temperature 0.1, repeat 1.05), which a model that
+never samples does not use.
+
+**The check** (`tests/decideset.py`, `tests/decidecmp.py`): 152 requests
+and 308 decisions.
+
+- The text states are support tickets, reviews, moderation messages, agent
+  tool calls and intents, and JSON records written to hit json.dumps'
+  corners: floats in both notations, -0.0, integers past 2^53, escapes,
+  non-ASCII, empty containers, nesting. The questions cover all three
+  types: single and several per state, native letter labels, 32 options
+  (two-digit codes), options with no description, a noul with criteria,
+  and scores of 2 to 10 levels.
+- The pictures are forty CC BY images from tests/visionset.py's set, asked
+  their own VQA yes/no and count questions.
+- The reference is Liquid's code with trust_remote_code (transformers
+  5.20.2) in fp32 on the desktop's RTX 5090, TF32 off.
+
+| pinfer f32 file against Liquid fp32 | decisions | max abs dp | mean KL | top pick |
+|---|---|---|---|---|
+| rendered prompt, token ids (text) | 112 requests | 0 bytes, 0 ids differ | | |
+| text, one question | 55 | 2.8e-4 | 1.5e-8 | 55/55 |
+| text, several questions (snapshot) | 160 | 4.5e-4 | 3.3e-8 | 153/153 ¹ |
+| pictures, `--image-tokens 2816` | 93 | 1.5e-3 | 3.9e-7 | 93/93 |
+| pictures, budget 256 | 93 | 0.18 ² | 2.1e-3 | 93/93 |
+
+¹ Seven more decisions have reference top two within 0.02 of each other,
+so they have no top pick to agree with.
+² 36 of the 40 pictures give the same ids at 256. The other four are
+1024 px scenes, which Liquid's processor tiles (2 to 10 tiles of 512 and a
+thumbnail, about 1780 tokens). At budget 256 the engine gives them one
+crop. Two of the four answers move by 0.16 and 0.18 with the same pick.
+At 2816, the processor's own budget, the engine writes the same tokens.
+The tile markers are a run of rows carrying the markers' embeddings, as
+for LFM2.5-VL. The answers then match.
+
+**The quant ladder**, on the desktop. Each file is paired against the f32
+text on the same `q8_0` tower, at budget 256, over the 308 decisions.
+"nll of pick" is the change in −log p of the f32 file's own pick, with t
+over decisions: CLAUDE.md's paired-nll rule, read at the answer slot.
+
+| text | file | mean KL | max abs dp | top pick | flips | nll of pick (t) | pi5 s1 | pi5 s6 |
+|---|---|---|---|---|---|---|---|---|
+| null: same file, -t 16 against -t 7 | | 0 | 0 | 305/305 | | 0 | | |
+| scale: Liquid bf16 against Liquid fp32 | | 2.1e-4 | 0.038 | 300/301 | 1, margin 0.08 | +9e-4 (1.31) | | |
+| tower `f32` → `q8_0` (f32 text) | 11.3 GB | 1.4e-4 | 0.11 | 301/301 | | +8e-4 (1.30) | | |
+| **`q8_0`** | **3330 MB** | **8.3e-5** | 0.030 | **301/301** | **0** | −3e-4 (−0.74) | **5.15 s** | **9.52 s** |
+| `q6_k` | 2676 MB | 3.9e-4 | 0.068 | 300/301 | 1, margin 0.05 | +2.5e-3 (2.33) | 5.67 s | 10.51 s |
+| `q4_k` (wv, w_down, head `q6_k`) | 2221 MB | 3.0e-3 | 0.25 | 296/301 | 5 | +5.3e-3 (1.51) | 5.51 s | 10.16 s |
+
+`q4_k` flips firm answers. "Is this toxic?" goes from 0.60 to 0.49. A tool
+call's main risk goes from 0.59 to 0.35 and is overtaken. Three sentiment
+picks with margins of 0.13 to 0.14 flip too. `q6_k` flips one answer, a
+0.455/0.404 pair that becomes 0.430/0.431.
+
+On the forty pictures, every arm (and the reference, in fp32 and bf16)
+gets 48 of 53 VQA answers right. So the set is too small to separate the
+arms by accuracy. The KL is what separates them.
+
+**`q8_0` is the pick.**
+
+- It is the most faithful arm: closer to f32 than Liquid's own bf16 is.
+- It is also the fastest on the Pi. A decision is a prefill, and prefill
+  is compute-bound, so the int8 dot kernels beat the K-quants' unpacking.
+- Its cost is memory. Peak RSS on syl-demo (4 GB) is 3.19 GB on the timing
+  set and 3.20 GB with a tiled 1024 px picture, against 2.66 GB for
+  `q6_k`. A warm pass still takes 2051 major faults.
+
+**Times.** syl-demo (Pi 5 4 GB, neon-dp, 4 threads, performance governor,
+0x0 throughout, 47-70 °C). Each figure is the median of three warm runs
+after a discarded one, in one process. The spread is under 1% except where
+noted.
+
+| request | tokens | `q8_0` | `q6_k` | `q4_k` | desktop `q8_0` |
+|---|---|---|---|---|---|
+| s1: 289-token prompt (≈250-token JSON ticket), 1 question | 289 | **5.15 s** | 5.67 s | 5.51 s | 0.40 s |
+| s3: the same state, 3 questions | 387 | 7.13 s | 7.82 s | 7.59 s | 0.59 s |
+| s6: the same state, 6 questions | 517 | 9.52 s | 10.51 s | 10.16 s | 0.80 s |
+| each question past the first (s6 − s1) / 5, ~46 tokens | | **0.87 s** | 0.97 s | 0.93 s | 0.08 s |
+| i1: a 640x480 photo, no text, 1 question | 284 | 9.16 s (±1.3 s, paging) | 9.73 s | 9.57 s | 0.83 s |
+| i3: the same photo, 3 questions | 335 | 10.21 s | 10.88 s | 10.68 s | 0.88 s |
+| a tiled 1024x662 scene, `--image-tokens 2816` | ≈1820 | 66-72 s | 68-69 s | | |
+| the same scene at budget 256 | ≈280 | | 9.5 s | | |
+
+At about 56 prompt tokens a second, a Pi 5 takes 5 s for a ticket-sized
+decision. Each question past the first costs its own ~46 tokens, about
+0.9 s. A picture adds about 4.1 s of encoding: i1 against s1, at nearly the
+same token count. The desktop (Ryzen 9 9950X, avx2,
+16 threads, quiet) takes 0.40 s for s1.
+
+2026-10-19: the desktop for the reference, the ladder and the desktop
+times, syl-demo for the Pi times. Files from pinfer-tools at fed5fa1,
+d1-3B at 051bcc46.
+
+### d1-3B, the product: Liquid's answers over TypeSafe's API
+
+The spike above said go. `d1-3b.pnf` is the shipped file: `q8_0` text, head
+and tower (the ladder's pick, above), 3330 MB.
+
+```
+pinfer decide d1-3b.pnf -q questions.json "I was charged twice"   # one state
+pinfer decide d1-3b.pnf -q questions.json - < states.txt          # one per line
+pinfer decide d1-3b.pnf -q questions.json --image door.jpg        # a picture as the state
+pinfer decide d1-3b.pnf -q q.json "..." --get refund              # 0.93, for a script
+pinfer decide d1-3b.pnf < requests.jsonl                          # whole request bodies
+pinfer serve  d1-3b.pnf                       # POST /v1/systemone, POST /v1/decisions
+```
+
+`questions.json` is the `questions` object of a request. Asked to chat, run
+or embed, the file says it is a decision model and names `pinfer decide`
+(`PN_KIND_DECIDE`, from the `decide.recipe` param the converter writes for
+a d1 checkpoint; the file carries no sampling defaults).
+
+**The answers are Liquid's; the transport is TypeSafe's.** Liquid's code
+(the checkpoint's prompt.py, runner.py and api.py) defines what a decision
+is and what comes back, and ships no HTTP layer. So the objects are
+Liquid's, and the wire they travel on (the endpoint, pictures as assets,
+the status codes) is TypeSafe's, read from TypeSafe's own docs (2026-10-19,
+Jev 1.13 and 1.14):
+[api](https://docs.typesafe.ai/api.md),
+[images](https://docs.typesafe.ai/images.md),
+[state](https://docs.typesafe.ai/concepts/state.md),
+[noul](https://docs.typesafe.ai/primitives/noul.md),
+[choice](https://docs.typesafe.ai/primitives/choice.md),
+[score](https://docs.typesafe.ai/primitives/score.md),
+[advanced](https://docs.typesafe.ai/primitives/advanced.md),
+[models](https://docs.typesafe.ai/models.md),
+the Python SDK's [exceptions](https://docs.typesafe.ai/sdk/python/api/exceptions.md)
+and [assets](https://docs.typesafe.ai/sdk/python/api/types/assets.md),
+and the index, [llms.txt](https://docs.typesafe.ai/llms.txt).
+
+What comes back is `system_one`'s return value, `{"answers", "usage":
+{"input_tokens", "output_tokens"}}`, each answer exactly as api.py's
+`answer()` builds it, keys in its order:
+
+- noul: `{"type", "noul"}`, P(yes);
+- choice: `{"type", "choice", "confidence", "probabilities"}`, the pick
+  the first highest option, the confidence its probability;
+- score: `{"type", "score", "confidence", "probabilities", "legend"}`, the
+  score the expected level, the confidence the top level's probability, the
+  legend the levels as sent.
+
+tests/decidediff.py diffs that object against Liquid's own `system_one`
+(fp32, from the venv): keys and their order at every level, every string,
+`usage`, and the floats. On the spike's set in TypeSafe's form (130
+requests, 261 answers) and on 20 pictures over 1 MP (101 answers), keys,
+order, picks and `usage` are identical. The f32 file's floats are within
+1.0e-3 on the set and 2.6e-3 on the pictures (mean KL 6.6e-8 on the set, 5.6e-7 on the pictures, every pick the
+same); the shipped `q8_0` file's within 0.053 (mean KL 1.2e-4 and 1.7e-4;
+259/261 and 100/101 top levels, the three that move all near-ties in
+Liquid's own answer: two scores at 0.438/0.440 and 0.445/0.435, a noul at
+0.498). `make
+check-full` repeats the text half against tests/decide/system_one.jsonl.
+
+What the wire carries, from TypeSafe's docs:
+
+- The request is `{"state", "model", "questions", "assets"}`, posted to
+  `/v1/systemone`. `state` is a string, an object or an array. `questions`
+  maps a name to `{"type", "instructions", "criteria"}`. A noul's criteria,
+  if given, are `{"true", "false"}`; a choice has 2 to 255 options; a score
+  2 to 10 levels.
+- Pictures are `assets`: a reference string mapped to `{"type": "image",
+  "format": "png" | "jpg" | "jpeg", "data_base64"}`, the reference written
+  where the picture belongs. A whole-string match comes first, then
+  occurrences left to right. Keys are not searched. Every asset must be
+  referenced (400). A reference is at most 1024 bytes, and all of them 64
+  KiB.
+- UTF-8 with no BOM, at most 64 levels of nesting in each field, finite
+  numbers only: breaking one is a 400. Validation fails with a 422. A prompt
+  past the context is a 400 with `max_tokens_exceeded`. TypeSafe documents
+  the codes but not the error body, so the body is the server's usual
+  `{"error": {"message", "type"}}`.
+
+**Where the answers depart from Liquid's code.** Besides the image budget
+(256 by default, below) and the refusals (the list after this one):
+
+- Pictures are decoded by pinfer (core/image.c), where Liquid takes a PIL
+  image from its caller. Three things differ from `Image.open` followed by
+  runner.py's `convert("RGB")`: EXIF orientation is applied (Pillow's
+  `open` ignores it), a transparent pixel is laid on white (`convert`
+  drops the alpha and keeps the colour under it), and a 16-bit gray PNG
+  keeps each sample's high byte (Pillow's `I;16` to RGB clips at 255).
+  An opaque, upright, 8-bit picture is the same bytes (tests/imagecheck.py
+  holds the reader to Pillow).
+- The arithmetic: Liquid runs its PyTorch forward (bf16 by default, as the
+  checkpoint's config says; the comparisons here load it in fp32), pinfer
+  its own. The readout takes the option logits without the log-softmax
+  over the vocabulary, which subtracts the same constant from every option.
+  So the probabilities agree to rounding, not bit for bit.
+- Several questions on one state run from a snapshot of the prefilled
+  state, where Liquid runs a trunk-and-branches tree in one pass with a
+  mask. The tokens and positions are the same.
+
+The 1 MP cap is Liquid's: runner.py's `cap_pixels` shrinks a picture over
+1024 × 1024 pixels, bicubic, to `int(w·s) × int(h·s)` with `s =
+sqrt(1048576 / (w·h))`, and so does `pn_decide_cap_picture`, with Pillow's
+filter (core/resize.c). On the 20 pictures over 1 MP at native tiling it
+takes `usage` from 17/20 to 20/20 equal and mean KL from 1.6e-3 to 1.7e-4.
+
+**Where the transport departs from TypeSafe.**
+
+- The `model` field is read and ignored, and the answer has no `model` key,
+  because `system_one` returns none.
+- The answers are Liquid's, not TypeSafe's: `confidence` is the top
+  probability (TypeSafe documents a rescaled one), and the keys come in
+  api.py's order.
+- `output_tokens` is always 0. d1 writes no tokens.
+- `box` questions are refused (422). d1 has no box readout.
+- d1 reads its pictures at the head of the turn, before the state, as
+  Liquid's prompt.py writes them. So a picture referenced in the state goes
+  to the head, and its reference text stays where it was written: the
+  state is what Liquid's `system_one` would be given, and the pictures its
+  `images`. A state that is only a reference is no state. A picture in a
+  question's instructions or criteria, which TypeSafe takes, is refused
+  (422): d1's prompt has no place for one.
+- No `TypeSafe-Danger-Zone-Images` header is needed. A multipart or
+  compressed body is a 415, because this server reads neither. The body cap
+  is the server's (65 MiB for this file, `pinfer.vision.max_request` in
+  /v1/models), not 32 MiB, and a request takes at most 8 pictures (413).
+- The CLI also takes `{"type": "image", "path": F}` for a local file. The
+  server does not.
+
+**Where TypeSafe and OpenRouter differ.** OpenRouter's pages put the same
+body at `/api/alpha/decisions` and add `provider`, `session_id`, `trace` and
+`user`. They do not document images. This server answers `/v1/decisions` with
+TypeSafe's body and ignores fields it does not know. The image form above is
+TypeSafe's, not a guess at an `image_url` part.
+
+**Where pinfer refuses what Liquid's Python accepts.** Each of these is a
+request the reference answers from a prompt it was not trained on, so each
+gets a clear 400 or 422 instead:
+
+- an unknown `type` (Python reads it as a choice);
+- a noul's criteria with one side, or with keys other than `true` and
+  `false`;
+- a key twice in one object (Python keeps the last);
+- `\u0000`, a lone surrogate, invalid UTF-8, or a BOM;
+- a score of fewer than 2 or more than 10 levels;
+- an empty choice name, or `questions` empty;
+- NaN, Infinity, or a number that overflows to it.
+
+tests/decidecheck.c holds each refusal and its message. It also refuses
+every truncation of a valid request and survives 20,000 random mutations,
+built with ASan and UBSan (`make check-decide-sanitize`; 20,801 requests,
+0 failures). The parser follows docs/MEMORY_SAFETY.md: a strict checker
+(`pn_json_check`) runs before the parse, every count has a cap, and the
+sizes go through `pn_size_add` and `pn_size_mul`.
+
+**The template check.** tests/decideprompt.py runs the checkpoint's
+prompt.py, opt-in and from a venv, over 117 requests. These are the text set
+plus the forms only TypeSafe's body has: instructions and criteria as
+objects and arrays (which Liquid writes as Python's repr), pictures as
+assets, and non-Latin single-letter labels. That gives 222 prompts in
+tests/decide/golden.jsonl. Both checks find 0 differences: `make check`
+rebuilds them byte for byte through core/decide.c alone (tests/decidecheck)
+and through `pinfer decide --dump-prompt`, token ids included
+(check-decide). The converter refuses a prompt.py with any other hash.
+
+**The image budget: 256.** The question was what the file's default should
+be. One option was 256, a single crop. The other was Liquid's native
+tiling, which `--image-tokens 2816` reproduces: 2 to 10 tiles of 512 px and
+a thumbnail, about 1930 tokens for these pictures.
+
+- The set is 54 pictures that tile, each asked five questions: what kind of
+  picture it is, are there people, is it outdoors, is there text, how
+  cluttered is it (a 3-level score). Seven VQA questions of their own are
+  added, for 277 decisions.
+- The reference is Liquid's fp32 at its own tiling.
+- The pinfer f32 file at 2816 matches it: mean KL 1.4e-6, 277/277 top
+  picks.
+
+| `q8_0` file at | tokens | top pick vs Liquid fp32 native | mean KL | max KL | desktop | Pi 5 |
+|---|---|---|---|---|---|---|
+| 256 (one crop) | 388 | 271/277 | 7.9e-3 | 0.23 | 1.0 s | 11.5 s |
+| 768 | 903 | 273/277 | 4.5e-3 | 0.10 | 2.6 s | 29.8 s |
+| 1536 | 1417 | 274/277 | 2.3e-3 | 0.048 | 3.7 s | 43.7 s |
+| 2816 (native) | 1931 | 276/277 | 1.6e-4 | 0.0055 | 5.4 s | 65.0 s |
+
+Times are for one picture and its five questions. "Desktop" is the mean
+over the 54 scenes. "Pi 5" is the mean over eight of them on syl-demo (one run per budget,
+63-70 °C, 0x0). The
+tokens column is the first scene's prompt.
+
+256 is the default. It keeps 271 of 277 picks, and every pick it changes is
+one the reference made at 0.70 or less. Five of the six are the clutter
+score, the most subjective question in the set. The remaining one is
+"outdoors", which the reference answered no at 0.67. Native tiling buys back those six
+uncertain calls for 5.7 times the time on a Pi 5. That is the same trade
+LFM2.5-VL-3B ships at 256 for. `--image-tokens 2816` is there for the user
+whose pictures carry small text or fine detail. That is the one thing the
+engine cannot see, and the KL column says what it costs to leave it at 256.
+
+**Memory on a 4 GB board** (syl-demo, `q8_0`, page cache dropped, sampled
+from /proc every 0.2 s):
+
+- On the timing set, the peak RSS is 3.21 GB. Of that, 216 MB is anonymous
+  (the context, activations and the tokenizer) and 2.99 GB is the
+  memory-mapped file.
+- With a tiled picture at 2816 it is 3.23 GB, 251 MB of it anonymous.
+- Neither case touched swap, and the lowest MemAvailable was 3.6 GB.
+- File pages are clean and the kernel can drop them, so what the board must
+  really hold is the 251 MB. The weights page back in from the card when
+  they are needed. A cold run takes 1613 to 1713 major faults.
+
+2026-10-19: the desktop for the reference, the budget arms and the end-to-end
+check, syl-demo for the Pi times and the memory. d1-3B at 051bcc46.
+
 ### An embedding model is quantized differently, because its output is the vector
 
 For a language model the question is perplexity; for an embedding model the

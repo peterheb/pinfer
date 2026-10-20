@@ -39,6 +39,16 @@ typedef struct pn_json_doc {
     const char *err;
 } pn_json_doc;
 
+/* RFC 8259, strictly, before a parse of input whose bytes reach a model
+ * verbatim (core/decide.c): one value and nothing after it but whitespace,
+ * valid UTF-8 with no byte order mark, a \u escape always four hex digits
+ * and surrogates only in pairs, no \u0000 (the parser would end the string
+ * there), numbers in JSON's grammar that are finite as doubles (1e400 is
+ * not), and at most `max_depth` nested containers. Iterative, so a deep
+ * document cannot exhaust the stack. 0 ok, else -1 with a sentence in `why`
+ * naming the byte offset. pn_json_parse is lenient about all of these. */
+int  pn_json_check(const char *src, size_t len, int max_depth, char *why, size_t why_n);
+
 /* Parses `src` (mutated in place). If own_src, the doc takes ownership. */
 int  pn_json_parse(pn_json_doc *d, char *src, int own_src);
 void pn_json_free(pn_json_doc *d);
