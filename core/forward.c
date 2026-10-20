@@ -862,7 +862,22 @@ static void dec_end(int which) {
  * 41.3 at 384; a 2048-token prompt is 934-936 ms on the fast cores against
  * 890-899 on the pool, where the race picks the fast cores (core/SCHED.md,
  * 2026-10-19). qwen3.5-0.8b, whose attention is mostly linear, keeps its
- * lead: 3247-3273 against 3631. */
+ * lead: 3247-3273 against 3631.
+ *
+ * No race where the fast cores hold less than PN_PW_SHARE of the pool's
+ * speed, by the speeds the jobs have read when the first lap would start
+ * (pn_pool_fast_share): to win they would need the pool to run its chunk at
+ * under half of what its cores add up to, and of the laps read on four
+ * boards the least it ran at was 0.68 (the i9-12900HK on qwen3.5-0.8b,
+ * where the six P-cores hold 0.75 and win).
+ * A Core 3 304's one P-core holds 0.33-0.35 of the pool and its lap took
+ * 956-1051 ms against 351-391 on all five, once a process. The 7c's two
+ * A76s hold 0.57-0.64 and the i9-12900HK's six P-cores 0.71-0.75, and both
+ * still race; the RK3399's two A72s hold 0.47-0.55, so it races in some
+ * runs and not in others, and keeps the pool either way, as its race did
+ * in every run (core/SCHED.md, 2026-10-19, "a race the fast cores cannot
+ * win"). */
+#define PN_PW_SHARE 0.5
 static int    g_pw;            /* the width: 0 is the whole pool */
 static int    g_pw_state;      /* 0: to decide; 1: racing; 2: decided */
 static int    g_pw_verdict;    /* the pool's verdict it is for */
@@ -898,10 +913,12 @@ static void prompt_begin(const pn_ctx *c, uint32_t T) {
     if (g_pw_state == 1) {   /* a short chunk runs on the pool, outside the race */
         g_pw_which = T == c->chunk && g_pw_warm ? g_pw_k == 1 || g_pw_k == 2 : -1;
         if (T == c->chunk) g_pw_warm = 1;
-        if (g_pw_which == 0 && g_pw_k == 0) {
+        if (g_pw_which == 0 && g_pw_k == 0) {   /* the first lap: is there a race at all? */
             double share = pn_pool_fast_share();
             if (dec_stats())
-                fprintf(stderr, "probe: prompt width, the fast %d hold %.2f of the pool\n", fast, share);
+                fprintf(stderr, "probe: prompt width, the fast %d hold %.2f of the pool%s\n", fast,
+                        share, share < PN_PW_SHARE ? ": no race" : "");
+            if (share < PN_PW_SHARE) { g_pw_state = 2; g_pw_which = -1; }
         }
         g_pw = g_pw_which == 1 ? fast : 0;
         if (g_pw_which >= 0) g_pw_t0 = pn_time_ms();
