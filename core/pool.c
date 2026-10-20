@@ -84,6 +84,7 @@ typedef struct {
     double          pend_t0;                /* and since when (the end of the first such job, less its time), */
     int             pend_jobs;              /* and how many jobs */
     double          ranked_ms;  /* measured jobs, in all */
+    int             ranked_jobs;            /* and how many */
     int             revised;    /* times the verdict changed after start */
     int             shuffle;    /* PN_RANK_SHUFFLE (rank_job) */
     /* PN_POOL_STATS: every job's count and wall time by function and thread
@@ -184,6 +185,7 @@ void pn_pool_start(int n) {
     if (n < 1) n = 1;
     if (n > PN_MAX_THREADS) n = PN_MAX_THREADS;   /* pn_deal's cursors */
     g_pool.n = n;
+    g_pool.fast = n;   /* calibrate's to change: one worker is the pool's fast core */
     memset(g_pool.frac, 2, sizeof g_pool.frac);
     g_pool.t_start = pn_time_ms();
     g_pool.spin_ms = pn_k_spin_ms();
@@ -562,6 +564,7 @@ static void rank_job(int nact, double span) {
     for (int c = 0; c < g_pool.ncpu; c++) if (g_pool.speed[c] > top) top = g_pool.speed[c];
     for (int c = 0; c < g_pool.ncpu; c++) g_pool.speed[c] /= top;
     g_pool.ranked_ms += span;
+    g_pool.ranked_jobs++;
     if (g_pool.shuffle) {
         /* PN_RANK_SHUFFLE, for tests/detcheck.py: a different verdict after
          * every measured job, so a run moves its pins, pieces and fast count
@@ -574,6 +577,32 @@ static void rank_job(int nact, double span) {
     }
     if (g_pool.pinned) set_pieces();
     revise(span);
+}
+
+/* Whether the running verdict has had a hold's worth of measured jobs to
+ * look at and is not holding a new one, so that what the pool does next is
+ * what it will keep doing. `pinfer bench` runs untimed chunks until it is:
+ * on a Core 3 304 (1 P + 4 E, Windows 11) whose start called the cores
+ * equal, the verdict changed at 215 ms, inside the timed prefill, and the
+ * race it set off put a 1050 ms lap on the P-core alone into the timing
+ * (core/SCHED.md, 2026-10-19, "the bench's prefill, settled"). Without a
+ * running verdict there is nothing to wait for. */
+int pn_pool_settled(void) {
+    if (!g_pool.ranking || g_pool.shuffle) return 1;
+    return g_pool.ranked_jobs >= PN_RANK_HOLD_JOBS && !g_pool.pend_jobs;
+}
+
+/* The fast workers' share of the pool's speed, by the speeds as they stand:
+ * the most of a compute-bound job's rows the fast cores alone could hope to
+ * be doing. 1 when nothing is pinned, every worker being fast. */
+double pn_pool_fast_share(void) {
+    double fast = 0, all = 0;
+    for (int k = 0; k < g_pool.n; k++) {
+        double s = g_pool.at[k] >= 0 ? g_pool.speed[g_pool.at[k]] : 1;
+        all += s;
+        if (k < g_pool.fast) fast += s;
+    }
+    return all > 0 ? fast / all : 1;
 }
 
 /* Run `fn` on the first `nact` workers. The rest see the generation move

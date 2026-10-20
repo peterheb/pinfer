@@ -1093,6 +1093,8 @@ int  pn_prompt_threads(void);          /* workers on a prompt chunk (core/forwar
 int  pn_prompt_probing(void);          /* the next full prompt chunk is one of the race's */
 int  pn_pool_pinned(void);   /* 1 when the workers were pinned to cores, fastest first */
 int  pn_pool_verdict(void);  /* changes whenever the fast count or the pins do (core/pool.c) */
+int  pn_pool_settled(void);  /* the running verdict has looked long enough and holds no change */
+double pn_pool_fast_share(void);   /* the fast workers' share of the pool's speed */
 /* Workers a job for "everyone" gets (pn_pool_run, pn_parallel_*): the pool,
  * or the decode width the forward set for this step (core/forward.c). */
 int  pn_pool_width(void);

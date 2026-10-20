@@ -870,3 +870,112 @@ at 512 and 1% ahead at 2048, not taken.
 Output: logits hashes identical to the base (smollm2-135m, qwen3.5-0.8b,
 lfm2.5-230m) on the desktop and on storage1, where the race runs, at
 `PN_PROMPT_THREADS` 3, 5 and 7, pinned or not, and under PN_RANK_SHUFFLE.
+
+## 2026-10-19: the bench's prefill, settled
+
+The Core 3 304 (Windows 11, 1 P-core + 4 low-power E-cores, 12 GB
+LPDDR5X, clang 23.1.2 avx2/avxvnni) times its cores at start 0.373-0.376
+ms against 0.486, 1.30x, on PN_CAL_UNEQUAL itself, so the start verdict is
+"5 fast of 5, not pinned" in some runs and "1 fast of 5, pinned" in others
+(fed5fa1, wcl.ps1 -Pinfer, bench-db/results-DESKTOP-9BULFME-wcl-fed5fa1.txt).
+The running verdict reads P 1.00 against E 0.47-0.55 and pins the P-core
+first at 208-246 ms either way. `bench` prefill was bimodal on that start:
+llama-3.2-1b 236-246 tok/s where it printed "raced on 0 untimed chunks",
+341-349 where it printed "raced on 3"; gemma-4-e2b 118 against 169. On an
+"all fast" start there is no race to run untimed (pn_prompt_probing is
+false), the verdict changes inside the timed prefill, and the race it sets
+off runs there, its lap on the one P-core 956-1051 ms against 351-391 on
+five (PN_POOL_STATS).
+
+`bench` now runs its untimed chunks until the race is decided and the
+running verdict is settled (pn_pool_settled: PN_RANK_HOLD_JOBS measured jobs
+read, none holding a new verdict), and starts the ids over when the verdict
+changes in them, so that the race it sets off runs on the positions a right
+start's would (on storage1 a verdict that changed five chunks in put the
+race's laps at positions 640-1152, where the pool wins smollm2-135m's
+chunks, and picked the pool). The line now says "settled on N untimed
+chunks". The timed prefill starts from a reset context as before, so the
+bits are the same.
+
+The 304, five rounds of base (d91f432) / new, each plain and with
+`PN_RANK_EQUAL_START=1`, llama-3.2-1b, `bench --no-warm --draft 0`,
+PN_POOL_STATS=1, prefill tok/s with the start verdict:
+
+| arm | prefill median [range] | starts "5 fast" |
+|---|---|---|
+| base plain | 340.8 [234.4-345.8] | 1 of 5 (the 234.4) |
+| base, equal start | 231.7 [225.3-235.4] | 5 of 5 |
+| new plain | 341.7 [340.1-345.0] | 1 of 5 (the 340.1) |
+| new, equal start | 343.3 [339.8-345.2] | 5 of 5 |
+
+Decode 44.7-45.3 tok/s in every arm. The new bench settles on 3 chunks
+after a right start and 4 after a wrong one.
+
+`-t 1` had pn_pool_fast() at 0 (pn_pool_start set no fast count where
+calibrate does not run), so the prompt "raced" one worker against one on
+five untimed chunks and decode probed a (0, 0) pair for 16 untimed tokens
+(the 304, base); it is 1 now, and bench says 0 chunks and 1 token.
+
+## 2026-10-19: a race the fast cores cannot win
+
+On the 304 the race's lap on the P-core alone is a once-a-process cost a
+real prompt pays too: 956-1051 ms against 351-391 on all five, so the race
+is out after its second lap and keeps the pool, every run. By the running
+verdict's own speeds the one P-core is 1.00 of a pool of 1.00 + 4 x
+0.47-0.55. The fast workers' share of the pool's speed
+(pn_pool_fast_share), printed with PN_POOL_STATS at the first lap, final
+tree, `bench --no-warm --draft 0`, and what the race picked:
+
+| board | files | fast share | race picks |
+|---|---|---|---|
+| 304 (1 P + 4 E) | llama-3.2-1b, smollm2-135m, qwen3.5-0.8b | 0.33-0.35 | the pool, every run |
+| Rock Pi (2 A72 + 4 A53, 83-86 C) | smollm2-135m, lfm2.5-230m, qwen3.5-0.8b | 0.47-0.55 | the pool, every run |
+| armlet (2 A76 + 6 A55) | lfm2.5-230m, smollm2-135m, qwen3.5-0.8b | 0.57-0.64 | the pool, every run |
+| storage1 (6 P + 8 E) | smollm2-135m, qwen3.5-0.8b, llama-3.2-1b, qwen3.5-4b | 0.71-0.75 | the P-cores for qwen3.5-0.8b; the pool for the rest |
+
+The fast cores can only win where the pool runs its chunk at less than
+their share of what its cores add up to. Against that sum (fast lap / pool
+lap x share) the pool ran at 0.89-0.97 on the 304, 0.72-1.00 on the Rock
+Pi, 0.87-0.98 on armlet, and 0.79-0.81 on storage1 but for qwen3.5-0.8b's
+0.68, which is the one the P-cores win. So the race is skipped where the
+fast share is under 0.5 (PN_PW_SHARE, core/forward.c, checked when the
+first lap would start, by the speeds the jobs have read by then): to win
+there the pool would have to run at under half its sum, against a least of
+0.68 read. The 304 sits well under the line and storage1 well over. The
+Rock Pi sits on it, 0.47 in one run of seven, which kept the pool without
+a race: what its race picks in every run. A line nearer storage1's 0.71
+would also spare armlet and the Rock Pi their losing lap (fast lap less
+pool lap: 180-500 ms on armlet, 330-1430 on the Rock Pi, once a process),
+but it would sit 0.03-0.07 under the board where the race wins, so it is
+not taken.
+
+The 304, a real prompt (1077 tokens of this file through llama-3.2-1b,
+`--file p1k.txt -n 1 --temp 0`, the `[prefill]` line), five rounds base
+(d91f432) / new, plain and from a forced equal start, PN_POOL_STATS=1:
+
+| arm | prefill ms, median [range] |
+|---|---|
+| base | 4356 [4333-4407] (raced, 5 of 5) |
+| base, equal start | 4401 [4347-4411] (raced, 5 of 5) |
+| new | 3793 [3765-3802] (no race) |
+| new, equal start | 3787 [3767-3805] (no race) |
+
+gemma-4-e2b, 1210 tokens, three rounds: base 9448 [9379-9568] and 9466
+[9466-9491], new 8176 [8164-8355] and 8310 [8154-8402]. The first prompt
+of a process is 0.57-0.61 s sooner on llama-3.2-1b (13%) and 1.2-1.3 s on
+gemma-4-e2b. `bench` on the 304 with both changes: llama-3.2-1b prefill
+336.5-345.5 plain and 319.5-345.8 from an equal start (three rounds;
+settled on 2 chunks after a right start, 3 after a wrong one). Logits for
+the 1077-token prompt identical, base and new, each plain and from an
+equal start (MD5 of `pinfer logits --top 50`).
+
+No change where the fast share is over the line, base / new, prefill /
+decode tok/s medians. storage1, three rounds, `PN_BENCH_TG=32`, load 0.5
+before and 6.2 after: smollm2-135m 3320 / 223.0 against 3296 / 224.8,
+qwen3.5-0.8b 747 / 61.4 against 736 / 60.1, llama-3.2-1b 507 / 49.5
+against 508 / 49.5. The race kept the pool for smollm2-135m in all six of
+those runs, base and new, where at 196ea26 it had picked the P-cores in 20
+of 20 (above): the base's own, not this change's, and not chased here.
+armlet, three rounds: lfm2.5-230m 373 / 64.7 against 373 / 65.7,
+qwen3.5-0.8b 92.1 / 15.3 against 90.5 / 15.3, smollm2-135m 440 / 66.9
+against 437 / 67.1, every run racing and keeping the pool.
