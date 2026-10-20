@@ -9,6 +9,10 @@ text requests in TypeSafe's form, each beside what Liquid's system_one
 returned for it in fp32 (2026-10-19, d1-3B 051bcc46), and every body goes
 through `pinfer decide`. Its tolerance is the q8_0 file's: 0.1, where the
 f32 file comes within 1.0e-3 (README, "d1-3B, the product").
+With --fixture tests/decide/k2type_reference.jsonl it is recipe 2's: 120
+requests beside what K2-Type's own jev code returned for them in fp32 on the
+CPU (2026-10-20, K2-Type-0.9B 0648c43; the fixture's key is "reference",
+and latency_ms, a wall time, is left out of both sides).
 
 Each line of LIQUID is json.dumps of what the checkpoint's system_one
 returned (run from the d1 venv; see README "d1-3B, the product"), each line
@@ -62,14 +66,20 @@ def main():
     ap.add_argument("--pinfer", default=os.path.join(here, "..", "pinfer"))
     ap.add_argument("--tol", type=float, default=None)
     ap.add_argument("--tie", type=float, default=0.02)
+    ap.add_argument("--marked", action="store_true",
+                    help="recipe 2's derived numbers: a score read as a fraction of its range, "
+                         "and a score's confidence left out where the reference's top two levels "
+                         "are within --tie, since it moves with the likeliest level")
     a = ap.parse_args()
     if a.model:
         rows = [json.loads(l) for l in open(a.fixture, encoding="utf-8")]
-        L = [r["liquid"] for r in rows]
+        L = [r.get("liquid", r.get("reference")) for r in rows]
         feed = "".join(r["body"] + "\n" for r in rows)
         p = subprocess.run([a.pinfer, "decide", a.model, "--no-warm"], input=feed.encode(),
                            stdout=subprocess.PIPE, check=True)
         P = [json.loads(l) for l in p.stdout.decode().splitlines()]
+        for x in P:
+            x.pop("latency_ms", None)   # recipe 2's wall time, no answer
         a.tol = 0.1 if a.tol is None else a.tol
     elif a.liquid and a.answers:
         L = [json.loads(l) for l in open(a.liquid, encoding="utf-8")]
@@ -81,6 +91,20 @@ def main():
         sys.exit("%d answers against %d" % (len(L), len(P)))
     bad = ties = n = 0
     dmax = 0.0
+    if a.marked:
+        for x, y in zip(L, P):
+            for k, ans in x.get("answers", {}).items():
+                other = y.get("answers", {}).get(k)
+                if ans.get("type") != "score" or not isinstance(other, dict):
+                    continue
+                span = len(ans["probabilities"]) - 1
+                for v in (ans, other):
+                    if isinstance(v.get("score"), (int, float)):
+                        v["score"] /= span
+                pr = sorted(ans["probabilities"].values(), reverse=True)
+                if pr[0] - pr[1] < a.tie and "confidence" in other:
+                    ans["confidence"] = other["confidence"]
+                    ties += 1
     for i, (x, y) in enumerate(zip(L, P)):
         out = {"bad": [], "diff": [], "dmax": 0.0, "tol": a.tol}
         walk(x, y, "line %d" % (i + 1), out)
@@ -99,7 +123,7 @@ def main():
             print(m)
         bad += len(out["bad"])
     print("decidediff: %d requests, %d answers; keys, order, strings and usage %s; "
-          "floats within %.2e (tolerance %g); %d near-tie picks apart"
+          "floats within %.2e (tolerance %g); %d near ties set aside"
           % (len(L), n, "identical" if not bad else "%d differences" % bad, dmax, a.tol, ties))
     sys.exit(1 if bad else 0)
 

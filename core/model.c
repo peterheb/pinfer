@@ -356,6 +356,46 @@ uint32_t pn_add_rope(pn_model *m, float theta, uint32_t dim) {
 
 /* --------------------------------------------------------------- load -- */
 
+/* A recipe-2 decision file's prompt marks and pointer head (core/decide.c,
+ * pn_decide_scores), every value checked here so that a request never meets
+ * a mark outside the vocabulary or a head of the wrong shape. */
+static void bind_decide(pn_model *m, const char *path) {
+    static const char *const marks[5] = {
+        "decide.mark.state", "decide.mark.q", "decide.mark.opt",
+        "decide.mark.end_opt", "decide.mark.decide" };
+    if (m->bos_id < 0) pn_die("%s: a recipe-2 decision file needs tok.bos", path);
+    for (int i = 0; i < 5; i++) {
+        uint32_t id = pn_param_u32(m, marks[i]);
+        if (id >= m->vocab)
+            pn_die("%s: %s is token %u, outside the vocabulary of %u", path, marks[i], id, m->vocab);
+        for (int j = 0; j < i; j++)
+            if (m->dec.mark[j] == (int32_t)id)
+                pn_die("%s: %s and %s are the same token %u", path, marks[j], marks[i], id);
+        m->dec.mark[i] = (int32_t)id;
+    }
+    m->dec.dim = pn_param_u32(m, "decide.head_dim");
+    m->dec.opt_tokens = pn_param_u32(m, "decide.opt_tokens");
+    m->dec.max_state = pn_param_u32(m, "decide.max_state");
+    m->dec.eps = pn_param_f32(m, "decide.norm_eps");
+    m->dec.temperature = pn_param_f32(m, "decide.temperature");
+    if (!m->dec.dim || m->dec.dim > m->hidden)
+        pn_die("%s: decide.head_dim %u is not in 1..%u", path, m->dec.dim, m->hidden);
+    if (!m->dec.opt_tokens || m->dec.opt_tokens >= m->max_seq_len)
+        pn_die("%s: decide.opt_tokens %u is not in 1..%u", path, m->dec.opt_tokens, m->max_seq_len - 1);
+    if (!m->dec.max_state || m->dec.max_state >= m->max_seq_len)
+        pn_die("%s: decide.max_state %u is not in 1..%u", path, m->dec.max_state, m->max_seq_len - 1);
+    if (!(m->dec.eps > 0.0f) || !isfinite(m->dec.eps))
+        pn_die("%s: decide.norm_eps must be finite and positive", path);
+    if (!(m->dec.temperature > 0.0f) || !isfinite(m->dec.temperature))
+        pn_die("%s: decide.temperature must be finite and positive", path);
+    m->dec.norm   = pn_bind_vector(m, "decide.norm", m->hidden);
+    m->dec.norm_b = pn_bind_vector(m, "decide.norm_b", m->hidden);
+    m->dec.wq     = pn_bind_f32_matrix(m, "decide.q", m->dec.dim, m->hidden);
+    m->dec.bq     = pn_bind_vector(m, "decide.q_b", m->dec.dim);
+    m->dec.wk     = pn_bind_f32_matrix(m, "decide.k", m->dec.dim, m->hidden);
+    m->dec.bk     = pn_bind_vector(m, "decide.k_b", m->dec.dim);
+}
+
 void pn_model_load(pn_model *m, const char *path) {
     memset(m, 0, sizeof *m);
     const char *why = "";
@@ -387,13 +427,15 @@ void pn_model_load(pn_model *m, const char *path) {
         pn_die("%s: rms_eps must be finite and positive", path);
     if (m->n_layers > PN_MAX_LAYERS)
         pn_die("%s: %u layers, this build holds %u", path, m->n_layers, PN_MAX_LAYERS);
-    /* A decision model's prompt is recipe 1 (core/decide.c, prefix). Any other
-     * value, or one that is no whole number, is refused here, at load, before
-     * a request's pictures are decoded and encoded for a file that could not
-     * answer them (docs/MEMORY_SAFETY.md: unknown enums are load errors). */
-    if (pn_has_param(m, "decide.recipe") && pn_param_u32(m, "decide.recipe") != 1)
-        pn_die("%s: decision recipe %u, and this pinfer reads recipe 1 only", path,
-               pn_param_u32(m, "decide.recipe"));
+    /* A decision model's prompt is one of core/decide.c's recipes: 1, d1's
+     * (prefix), or 2, K2-Type's (marked). Any other value, or one that is no
+     * whole number, is refused here, at load, before a request's pictures are
+     * decoded and encoded for a file that could not answer them
+     * (docs/MEMORY_SAFETY.md: unknown enums are load errors). */
+    m->dec.recipe = pn_has_param(m, "decide.recipe") ? pn_param_u32(m, "decide.recipe") : 0;
+    if (pn_has_param(m, "decide.recipe") && m->dec.recipe != 1 && m->dec.recipe != 2)
+        pn_die("%s: decision recipe %u, and this pinfer reads recipes 1 and 2", path,
+               m->dec.recipe);
 
     m->pretok_id = pn_param_u32_or(m, "tok.pretok", 0);
     m->chat_id   = pn_param_u32_or(m, "tok.chat", 0);
@@ -493,7 +535,9 @@ void pn_model_load(pn_model *m, const char *path) {
         pn_die("%s: embedding is [%u,%u], expected at least [%u,%u]", path,
                m->embedding.rows, m->embedding.cols, m->vocab, m->hidden);
     m->final_norm = pn_bind_vector(m, "final_norm", m->hidden);
-    m->lm_head    = pn_param_u32_or(m, "tie_embeddings", 0)
+    m->headless   = m->dec.recipe == 2 && !pn_param_u32_or(m, "tie_embeddings", 0)
+                    && !pn_has_tensor(m, "lm_head");
+    m->lm_head    = pn_param_u32_or(m, "tie_embeddings", 0) || m->headless
                         ? m->embedding : pn_bind(m, "lm_head");
     const pn_tensor_desc *head_desc = find_desc(m, m->lm_head.name);
     if (head_desc->n_dims != 2 || m->lm_head.cols != m->hidden || m->lm_head.rows < m->vocab)
@@ -517,6 +561,7 @@ void pn_model_load(pn_model *m, const char *path) {
                    m->embed_proj.cols, m->hidden);
         m->embed_dim = m->embed_proj.rows;
     }
+    if (m->dec.recipe == 2) bind_decide(m, path);
     pn_vision_load(m);
 
     /* Advise the kernel we will stream the weights; the page cache holds the

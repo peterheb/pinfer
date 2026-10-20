@@ -2225,6 +2225,34 @@ void pn_forward_rows(pn_ctx *c, const int32_t *tokens, uint32_t n,
     }
 }
 
+/* The reference's PointerHead in fp32, as its weights are: the norm and the
+ * projections a chunk of rows at a time, which is what pn_matmul's scratch
+ * holds; the question's projection q once, and each option's score its key
+ * against it, in double like pn_forward_rows. */
+void pn_decide_scores(pn_ctx *c, const float *h, uint32_t n, double *out) {
+    pn_model *m = c->m;
+    uint32_t H = m->hidden, D = m->dec.dim;
+    float *ln = pn_alloc(float_bytes(pn_size_mul(c->chunk, H, "decision head"), "decision head"));
+    float *kq = pn_alloc(float_bytes(pn_size_mul(c->chunk, D, "decision head"), "decision head"));
+    float *q = pn_alloc(float_bytes(D, "decision head"));
+    pn_layernorm(c, ln, h + (size_t)n * H, &m->dec.norm, &m->dec.norm_b, 1, H, m->dec.eps);
+    pn_matmul(c, q, ln, &m->dec.wq, 1);
+    pn_add_bias(c, q, &m->dec.bq, 1);
+    double scale = 1.0 / (sqrt((double)D) * m->dec.temperature);
+    for (uint32_t r0 = 0; r0 < n; r0 += c->chunk) {
+        uint32_t T = n - r0 < c->chunk ? n - r0 : c->chunk;
+        pn_layernorm(c, ln, h + (size_t)r0 * H, &m->dec.norm, &m->dec.norm_b, T, H, m->dec.eps);
+        pn_matmul(c, kq, ln, &m->dec.wk, T);
+        pn_add_bias(c, kq, &m->dec.bk, T);
+        for (uint32_t t = 0; t < T; t++) {
+            double s = 0;
+            for (uint32_t i = 0; i < D; i++) s += (double)kq[(size_t)t * D + i] * q[i];
+            out[r0 + t] = s * scale;
+        }
+    }
+    free(ln); free(kq); free(q);
+}
+
 /* Perplexity support: the same forward pass, but the lm_head runs for every
  * column of the chunk and only the target token's log-probability survives,
  * so this never holds more than one chunk of logits. */

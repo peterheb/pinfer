@@ -11,8 +11,13 @@
  * chat_tools.c alone, and `make check-decide-sanitize` builds the same
  * under AddressSanitizer and UndefinedBehaviorSanitizer.
  *
- * The golden file is tests/decideprompt.py's: each request with the
- * prompts Liquid's own prompt.py renders for it (d1-3B at 051bcc46). */
+ * The golden files are tests/decideprompt.py's: each request with the
+ * prompts Liquid's own prompt.py renders for it (d1-3B at 051bcc46), and
+ * with --recipe 2 what K2-Type's encode.py lays out (K2-Type-0.9B at
+ * 0648c43), each named on the command line. Recipe 2 also runs through the
+ * stubs to its answer (run2): the head must be handed each </opt> row and
+ * then the <decide> row, and the answers are serve.py's for the stub's
+ * scores. */
 #include "decide.h"
 
 #include <math.h>
@@ -65,7 +70,9 @@ int pn_image_expand(const pn_model *m, int32_t *toks, int n, int cap, const pn_i
     (void)m; (void)toks; (void)cap; (void)e; (void)n_img; (void)at; (void)why;
     return n;
 }
-void pn_snap_restore(pn_ctx *c, const pn_snap *s) { (void)c; (void)s; }
+/* a "snapshot" here is the position it was taken at */
+void pn_snap_restore(pn_ctx *c, const pn_snap *s) { if (s) c->pos = *(const uint32_t *)s; }
+double pn_time_ms(void) { return 0; }
 int pn_model_kind(const pn_model *m) { (void)m; return PN_KIND_DECIDE; }
 void pn_image_resize(const uint8_t *src, uint32_t w, uint32_t h, uint8_t *dst, uint32_t ow, uint32_t oh) {
     (void)src; (void)w; (void)h;
@@ -78,6 +85,31 @@ void pn_forward_rows(pn_ctx *c, const int32_t *tokens, uint32_t n, const int32_t
                      uint32_t nrows, float *out) {
     (void)c; (void)tokens; (void)n;
     for (uint32_t i = 0; i < nrows; i++) out[i] = g_logit[rows[i] & 4095];
+}
+
+/* Recipe 2's forward: a "hidden state" of two numbers, the token and its
+ * position, for each row of the chunk, so the head's stub can see which
+ * rows it was handed. */
+static float g_xn[2 * 64];
+const float *pn_forward_hidden(pn_ctx *c, const int32_t *tokens, uint32_t n, uint32_t keep) {
+    if (n > c->chunk || keep != n) pn_die("forward_hidden: %u rows of %u, chunk %u", keep, n, c->chunk);
+    for (uint32_t t = 0; t < n; t++) { g_xn[2 * t] = (float)tokens[t]; g_xn[2 * t + 1] = (float)(c->pos + t); }
+    c->pos += n;
+    return g_xn;
+}
+/* the scores the stub head gives, by option; and a check that it was given
+ * each </opt> row and then the <decide> row, in order */
+static double g_score[300];
+static int g_rows_bad;
+void pn_decide_scores(pn_ctx *c, const float *h, uint32_t n, double *out) {
+    const pn_model *m = c->m;
+    float last = -1;
+    for (uint32_t i = 0; i <= n; i++) {
+        int32_t want = m->dec.mark[i < n ? DECIDE_MARK_END_OPT : DECIDE_MARK_DECIDE];
+        if (h[2 * i] != (float)want || h[2 * i + 1] <= last) g_rows_bad++;
+        last = h[2 * i + 1];
+    }
+    for (uint32_t i = 0; i < n; i++) out[i] = g_score[i];
 }
 
 /* ---------------------------------------------------------- tokenizer -- */
@@ -101,7 +133,9 @@ static int32_t fake_one(void *ud, const char *s) {
     return -1;
 }
 
-static const pn_decide_opts g_opts = { fake_one, NULL, NULL, 0, 0 };
+static const pn_decide_opts g_opts = { fake_one, NULL, NULL, 0, 0, 1 };
+static const pn_decide_opts g_opts2 = { fake_one, NULL, NULL, 0, 0, 2 };
+static const pn_decide_opts *g_cur = &g_opts;
 
 /* -------------------------------------------------------------- tests -- */
 
@@ -115,7 +149,7 @@ static void refused(const char *body, int status, const char *has) {
     char why[512] = "";
     int st = 0;
     g_n++;
-    pn_decide *r = pn_decide_new(body, strlen(body), &g_opts, &st, why, sizeof why);
+    pn_decide *r = pn_decide_new(body, strlen(body), g_cur, &st, why, sizeof why);
     if (r) { pn_decide_free(r); fail(body, "accepted"); return; }
     if (st != status || !strstr(why, has)) {
         char m[700];
@@ -280,27 +314,72 @@ static void malformed(void) {
 
 /* Every truncation of a valid request is refused, and random single-byte
  * changes never crash the parser: whatever comes out is refused or renders. */
-static void truncations(void) {
-    static const char body[] =
-        "{\"model\":\"d1\",\"state\":{\"ticket\":\"I was charged twice \\u00e9 \\ud83d\\ude00\","
-        "\"photo\":\"pic-1\",\"n\":[1,2.5e-3,-0.0,true,null]},"
-        "\"assets\":{\"pic-1\":{\"type\":\"image\",\"format\":\"png\",\"data_base64\":\"iVBORw0KGgo=\"}},"
-        "\"questions\":{\"refund\":{\"type\":\"noul\",\"instructions\":\"Refund?\","
-        "\"criteria\":{\"true\":\"asks for money back\",\"false\":{\"else\":[1,2]}}},"
-        "\"team\":{\"type\":\"choice\",\"instructions\":{\"q\":\"Which team?\",\"note\":\"see `ticket`\"},"
-        "\"criteria\":{\"billing\":\"Charges\",\"tech_support\":null,\"fraud\":[\"stolen\",\"card\"]}},"
-        "\"urgency\":{\"type\":\"score\",\"instructions\":\"How urgent?\","
-        "\"criteria\":[\"Can wait\",{\"level\":\"today\"},\"Now\"]}}}";
+static const char g_body1[] =
+    "{\"model\":\"d1\",\"state\":{\"ticket\":\"I was charged twice \\u00e9 \\ud83d\\ude00\","
+    "\"photo\":\"pic-1\",\"n\":[1,2.5e-3,-0.0,true,null]},"
+    "\"assets\":{\"pic-1\":{\"type\":\"image\",\"format\":\"png\",\"data_base64\":\"iVBORw0KGgo=\"}},"
+    "\"questions\":{\"refund\":{\"type\":\"noul\",\"instructions\":\"Refund?\","
+    "\"criteria\":{\"true\":\"asks for money back\",\"false\":{\"else\":[1,2]}}},"
+    "\"team\":{\"type\":\"choice\",\"instructions\":{\"q\":\"Which team?\",\"note\":\"see `ticket`\"},"
+    "\"criteria\":{\"billing\":\"Charges\",\"tech_support\":null,\"fraud\":[\"stolen\",\"card\"]}},"
+    "\"urgency\":{\"type\":\"score\",\"instructions\":\"How urgent?\","
+    "\"criteria\":[\"Can wait\",{\"level\":\"today\"},\"Now\"]}}}";
+/* recipe 2's: no pictures, a noul with one side, a choice of one, nesting
+ * render() lists and strips */
+static const char g_body2[] =
+    "{\"model\":\"k2\",\"state\":{\"ticket\":\"I was charged twice \\u00e9 \\ud83d\\ude00\","
+    "\"n\":[1,2.5e-3,-0.0,true,null,{\"a\":[{}],\"b\":{}}]},"
+    "\"questions\":{\"refund\":{\"type\":\"noul\",\"instructions\":\"Refund?\","
+    "\"criteria\":{\"true\":\"  asks for money back \"}},"
+    "\"team\":{\"type\":\"choice\",\"instructions\":{\"q\":\"Which team?\",\"note\":[\"see\",[\"ticket\"]]},"
+    "\"criteria\":{\"billing\":\"Charges\",\"tech_support\":null,\"fraud\":[\"stolen\",\"card\"]}},"
+    "\"only\":{\"type\":\"choice\",\"instructions\":\"?\",\"criteria\":{\"x\":\"\"}},"
+    "\"urgency\":{\"type\":\"score\",\"instructions\":\"How urgent?\","
+    "\"criteria\":[\"Can wait\",{\"level\":\"today\"},\"Now\"]}}}";
+
+/* A recipe-2 decision through the stubs: a model whose marks are ids past
+ * the fake tokenizer's, a chunk of 8 so a question takes several, and the
+ * snapshot the position the state ends at. 0 and the answer in *out, or -1
+ * when trunk or finish refuse it. */
+static int run2(pn_decide *r, pn_str *out) {
+    static pn_model m;
+    static pn_ctx c;
+    static int32_t toks[4097];
+    m.bos_id = 2;
+    m.hidden = 2;
+    for (int i = 0; i < 5; i++) m.dec.mark[i] = 3000 + i;
+    m.dec.opt_tokens = 128;
+    m.dec.max_state = 2000;
+    m.hdr.name[0] = 'k'; m.hdr.name[1] = '2'; m.hdr.name[2] = 0;
+    c.m = &m;
+    c.max_ctx = 4096;
+    c.chunk = 8;
+    c.pos = 0;
+    char why[512];
+    int held;
+    int n = pn_decide_trunk(r, &m, NULL, toks, 4097, NULL, &held, why, sizeof why);
+    if (n < 0) return -1;
+    if (held != n || toks[0] != 2 || toks[1] != 3000) { fail("recipe 2's trunk", "not BOS, <state>, the state"); return -1; }
+    c.pos = (uint32_t)n;
+    uint32_t snap = (uint32_t)n;
+    g_rows_bad = 0;
+    if (pn_decide_finish(r, &c, toks, n, (const pn_snap *)&snap, why, sizeof why)) return -1;
+    if (g_rows_bad) fail("recipe 2's readout", "the head was not given each </opt> and then <decide>");
+    pn_decide_answer(r, out);
+    return 0;
+}
+
+static void truncations(const pn_decide_opts *o, const char *body) {
     char why[512];
     int st;
     size_t n = strlen(body);
-    pn_decide *r = pn_decide_new(body, n, &g_opts, &st, why, sizeof why);
+    pn_decide *r = pn_decide_new(body, n, o, &st, why, sizeof why);
     g_n++;
     if (!r) { fail("the full request", why); return; }
     pn_decide_free(r);
     for (size_t k = 0; k < n; k++) {
         g_n++;
-        r = pn_decide_new(body, k, &g_opts, &st, why, sizeof why);
+        r = pn_decide_new(body, k, o, &st, why, sizeof why);
         if (r) { pn_decide_free(r); fail("a truncation", "accepted"); }
         else if (st != 400) { fail("a truncation", why); }
     }
@@ -316,7 +395,7 @@ static void truncations(void) {
             m[at] = (char)(seed >> 24);
         }
         g_n++;
-        r = pn_decide_new(m, n, &g_opts, &st, why, sizeof why);
+        r = pn_decide_new(m, n, o, &st, why, sizeof why);
         if (r) {
             took++;
             for (int q = 0; q < pn_decide_questions(r); q++) {
@@ -324,11 +403,17 @@ static void truncations(void) {
                 pn_decide_prompt(r, q, "<image>", &s);
                 pn_str_free(&s);
             }
+            if (o->recipe == 2) {
+                pn_str s = {0};
+                if (run2(r, &s) == 0 && !s.n) fail("a mutation", "no answer");
+                pn_str_free(&s);
+            }
             pn_decide_free(r);
         } else if (st != 400 && st != 413 && st != 422) fail("a mutation", "no status");
     }
     free(m);
-    printf("decidecheck: %zu truncations refused; 20000 mutations, %d still valid and rendered\n", n, took);
+    printf("decidecheck: recipe %d: %zu truncations refused; 20000 mutations, %d still valid and "
+           "rendered\n", o->recipe, n, took);
 }
 
 /* One line, without getline, which the Windows C library does not have. */
@@ -368,13 +453,16 @@ static void golden(const char *path) {
         char why[512];
         int st;
         g_n++;
-        pn_decide *r = pn_decide_new(body, strlen(body), &g_opts, &st, why, sizeof why);
+        int recipe = (int)pn_json_num(&d, root, "recipe", 1);
+        const char *bos = pn_json_str(&d, root, "bos", "<|startoftext|>");
+        pn_decide *r = pn_decide_new(body, strlen(body), recipe == 2 ? &g_opts2 : &g_opts, &st, why,
+                                     sizeof why);
         if (!r) { fail(body, why); pn_json_free(&d); continue; }
         if (pn_decide_questions(r) != want->count) fail(body, "a different number of questions");
         int i = 0;
         for (int k = want->first; k >= 0 && i < pn_decide_questions(r); k = d.nodes[k].next, i++) {
             pn_str s = {0};
-            pn_str_puts(&s, "<|startoftext|>");
+            pn_str_puts(&s, bos);
             pn_decide_prompt(r, i, "<image>", &s);
             prompts++;
             if (strcmp(s.p, d.nodes[k].v.str)) {
@@ -391,7 +479,7 @@ static void golden(const char *path) {
         pn_json_free(&d);
     }
     fclose(f);
-    printf("decidecheck: %d golden requests, %d prompts against Liquid's prompt.py\n", lines, prompts);
+    printf("decidecheck: %s: %d golden requests, %d prompts against the reference\n", path, lines, prompts);
 }
 
 /* The answers against Liquid's api.py: each `want` is what its answer()
@@ -482,6 +570,160 @@ static void answers(void) {
 
 /* runner.py's cap_pixels sizes, from Python's own arithmetic on the same
  * expression: max(1, int(w * s)), s = math.sqrt(1048576 / (w * h)). */
+/* Recipe 2's own rules: a choice of one, a score of up to 255 levels, a
+ * noul's sides each optional and nothing else beside them, no pictures. */
+static void malformed2(void) {
+    g_cur = &g_opts2;
+    refused("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"choice\",\"instructions\":\"?\","
+            "\"criteria\":{}}}}", 422, "1 to 255");
+    {
+        char b[8192];
+        char *p = b + sprintf(b, "{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"score\","
+                                  "\"instructions\":\"?\",\"criteria\":[");
+        for (int i = 0; i < 256; i++) p += sprintf(p, "%s\"l%d\"", i ? "," : "", i);
+        sprintf(p, "]}}}");
+        refused(b, 422, "256 levels; a score takes 2 to 255");
+        p = b + sprintf(b, "{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"choice\","
+                           "\"instructions\":\"?\",\"criteria\":{");
+        for (int i = 0; i < 256; i++) p += sprintf(p, "%s\"o%d\":null", i ? "," : "", i);
+        sprintf(p, "}}}}");
+        refused(b, 422, "256 options");
+    }
+    refused("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"score\",\"instructions\":\"?\","
+            "\"criteria\":[\"only\"]}}}", 422, "a score takes 2 to 255");
+    refused("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"noul\",\"instructions\":\"?\","
+            "\"criteria\":{\"true\":\"y\",\"maybe\":\"m\"}}}}", 422, "takes \"true\" and \"false\" only");
+    refused("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"noul\",\"instructions\":\"?\","
+            "\"criteria\":\"yes\"}}}", 422, "criteria, when given");
+    refused("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"noul\",\"instructions\":\"?\","
+            "\"criteria\":{\"true\":5}}}}", 422, "criteria.true must be");
+    refused("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"noul\",\"instructions\":\"?\","
+            "\"criteria\":{\"false\":null}}}}", 422, "criteria.false must be");
+    refused("{\"state\":\"pic-1\",\"assets\":{\"pic-1\":{\"format\":\"png\",\"data_base64\":\"iVBO\"}},"
+            "\"questions\":{\"a\":{\"type\":\"noul\",\"instructions\":\"?\"}}}", 422, "reads text only");
+    refused("{\"state\":\"x\",\"assets\":[],\"questions\":{\"a\":{\"type\":\"noul\",\"instructions\":\"?\"}}}",
+            422, "reads text only");
+    refused("{\"questions\":{\"a\":{\"type\":\"noul\",\"instructions\":\"?\"}}}", 422, "state is required");
+    refused("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"noul\"}}}", 422, "no instructions");
+    refused("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"choice\",\"instructions\":\"?\","
+            "\"criteria\":{\"b\":null,\"b\":\"bee\"}}}}", 422, "\"b\" appears twice");
+    /* what recipe 1 refuses and recipe 2 takes */
+    static const char *const ok[] = {
+        "{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"noul\",\"instructions\":\"?\","
+        "\"criteria\":{\"true\":\"y\"}}}}",
+        "{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"noul\",\"instructions\":\"?\",\"criteria\":{}}}}",
+        "{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"choice\",\"instructions\":\"?\","
+        "\"criteria\":{\"one\":null}}}}",
+        "{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"score\",\"instructions\":\"?\","
+        "\"criteria\":[\"0\",\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\",\"10\"]}}}",
+        "{\"state\":\"x\",\"assets\":{},\"questions\":{\"a\":{\"type\":\"noul\",\"instructions\":\"?\"}}}",
+    };
+    for (size_t i = 0; i < sizeof ok / sizeof *ok; i++) {
+        char why[512];
+        int st;
+        g_n++;
+        pn_decide *r = pn_decide_new(ok[i], strlen(ok[i]), &g_opts2, &st, why, sizeof why);
+        if (!r) { fail(ok[i], why); continue; }
+        pn_str s = {0};
+        if (run2(r, &s)) fail(ok[i], "trunk or finish refused it");
+        pn_str_free(&s);
+        pn_decide_free(r);
+    }
+    /* a state past max_state, a question past the context: refused at trunk
+     * and at finish, with TypeSafe's max_tokens_exceeded */
+    {
+        size_t n = 5000;
+        char *b = malloc(n + 200), why[512];
+        int st;
+        memcpy(b, "{\"state\":\"", 10);
+        memset(b + 10, 'a', 2001);
+        strcpy(b + 2011, "\",\"questions\":{\"a\":{\"type\":\"noul\",\"instructions\":\"?\"}}}");
+        g_n++;
+        pn_decide *r = pn_decide_new(b, strlen(b), &g_opts2, &st, why, sizeof why);
+        pn_str s = {0};
+        if (!r || run2(r, &s) == 0) fail("a 2001-token state", "answered");
+        pn_str_free(&s);
+        pn_decide_free(r);
+        memset(b + 10, 'a', 1999);
+        size_t at = 10 + 1999;
+        at += (size_t)sprintf(b + at, "\",\"questions\":{\"a\":{\"type\":\"noul\",\"instructions\":\"");
+        memset(b + at, 'q', 2200);
+        strcpy(b + at + 2200, "\"}}}");
+        g_n++;
+        r = pn_decide_new(b, strlen(b), &g_opts2, &st, why, sizeof why);
+        if (!r || run2(r, &s) == 0) fail("a question past the context", "answered");
+        pn_str_free(&s);
+        pn_decide_free(r);
+        free(b);
+    }
+    g_cur = &g_opts;
+}
+
+/* Every number of an answer to three places, so a stub's logs and
+ * exponentials compare to Python's own */
+static void norm3(const char *s, char *out, size_t cap) {
+    size_t o = 0;
+    for (const char *p = s; *p && o < cap - 1;) {
+        if ((*p >= '0' && *p <= '9') || *p == '-') {
+            char *e;
+            double v = strtod(p, &e);
+            o += (size_t)snprintf(out + o, cap - o, "%.3f", v);
+            p = e;
+        } else out[o++] = *p++;
+    }
+    out[o < cap ? o : cap - 1] = 0;
+}
+
+/* serve.py's answer() for the same probabilities, json.dumps with compact
+ * separators from the K2-Type venv (serve.py at K2-Type-0.9B 2026-10-20),
+ * inside its {"answers", "model", "input_tokens", ...}. */
+static void answers2(void) {
+    struct { const char *body, *want; double p[3]; } cases[] = {
+        { "{\"state\":\"x\",\"questions\":{\"c\":{\"type\":\"choice\",\"instructions\":\"?\","
+          "\"criteria\":{\"a\":null,\"b\":null,\"c\":null}}}}",
+          "{\"answers\":{\"c\":{\"type\":\"choice\",\"choice\":\"a\",\"confidence\":0.4,"
+          "\"probabilities\":{\"a\":0.6,\"b\":0.3,\"c\":0.1}}},\"model\":\"k2\",\"input_tokens\":15,",
+          { 0.6, 0.3, 0.1 } },
+        { "{\"state\":\"x\",\"questions\":{\"s\":{\"type\":\"score\",\"instructions\":\"?\","
+          "\"criteria\":[\"Calm\",\"Frustrated\",{\"v\":\"Very angry\"}]}}}",
+          "{\"answers\":{\"s\":{\"type\":\"score\",\"score\":1.43,\"legend\":{\"0\":\"Calm\","
+          "\"1\":\"Frustrated\",\"2\":\"v: Very angry\"},\"probabilities\":{\"0\":0.0,\"1\":0.57,"
+          "\"2\":0.43},\"confidence\":0.785}},\"model\":\"k2\",\"input_tokens\":39,",
+          { 0, 0.57, 0.43 } },
+        { "{\"state\":\"x\",\"questions\":{\"n\":{\"type\":\"noul\",\"instructions\":\"?\"}}}",
+          "{\"answers\":{\"n\":{\"type\":\"noul\",\"noul\":0.8}},\"model\":\"k2\",\"input_tokens\":19,",
+          { 0.2, 0.8, 0 } },
+        { "{\"state\":\"x\",\"questions\":{\"o\":{\"type\":\"choice\",\"instructions\":\"?\","
+          "\"criteria\":{\"only\":\"\"}}}}",
+          "{\"answers\":{\"o\":{\"type\":\"choice\",\"choice\":\"only\",\"confidence\":1.0,"
+          "\"probabilities\":{\"only\":1.0}}},\"model\":\"k2\",\"input_tokens\":12,", { 1, 0, 0 } },
+        { "{\"state\":\"x\",\"questions\":{\"t\":{\"type\":\"choice\",\"instructions\":\"?\","
+          "\"criteria\":{\"x\":null,\"y\":null}}}}",
+          "{\"answers\":{\"t\":{\"type\":\"choice\",\"choice\":\"x\",\"confidence\":0.0,"
+          "\"probabilities\":{\"x\":0.5,\"y\":0.5}}},\"model\":\"k2\",\"input_tokens\":12,", { 0.5, 0.5, 0 } },
+    };
+    for (size_t k = 0; k < sizeof cases / sizeof *cases; k++) {
+        char why[512];
+        int st;
+        for (int i = 0; i < 3; i++) g_score[i] = cases[k].p[i] > 0 ? log(cases[k].p[i]) : -1e30;
+        g_n++;
+        pn_decide *r = pn_decide_new(cases[k].body, strlen(cases[k].body), &g_opts2, &st, why, sizeof why);
+        if (!r) { fail(cases[k].body, why); continue; }
+        pn_str out = {0};
+        if (run2(r, &out)) { fail(cases[k].body, "refused"); pn_decide_free(r); continue; }
+        char got[800], want[800];
+        norm3(out.p, got, sizeof got);
+        norm3(cases[k].want, want, sizeof want);
+        if (strncmp(got, want, strlen(want))) {
+            char msg[1700];
+            snprintf(msg, sizeof msg, "\n  got  %s\n  want %s", got, want);
+            fail("a recipe-2 answer", msg);
+        }
+        pn_str_free(&out);
+        pn_decide_free(r);
+    }
+}
+
 static void caps(void) {
     static const struct { uint32_t w, h, ow, oh; } c[] = {
         { 4032, 3024, 1182, 886 }, { 1025, 1024, 1024, 1023 }, { 1024, 1024, 0, 0 },
@@ -503,9 +745,14 @@ static void caps(void) {
 int main(int argc, char **argv) {
     caps();
     malformed();
-    truncations();
+    malformed2();
+    truncations(&g_opts, g_body1);
+    truncations(&g_opts2, g_body2);
     answers();
-    golden(argc > 1 ? argv[1] : "tests/decide/golden.jsonl");
+    answers2();
+    /* every golden file named, recipe 1's by default */
+    if (argc < 2) golden("tests/decide/golden.jsonl");
+    for (int i = 1; i < argc; i++) golden(argv[i]);
     printf("decidecheck: %d requests, %d failures\n", g_n, g_bad);
     if (!g_bad) printf("ok: 0 failures\n");
     return g_bad != 0;

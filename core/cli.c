@@ -567,7 +567,7 @@ enum { NEED_ANY, NEED_LM, NEED_HEAD, NEED_EMBED, NEED_RERANK, NEED_DECIDE };
  * that is seconds spent on a run that is about to stop. */
 static void refuse_kind(const pn_model *m, const char *path, int need) {
     int kind = pn_model_kind(m);
-    if (need == NEED_ANY || (need == NEED_HEAD && !m->bidir)
+    if (need == NEED_ANY || (need == NEED_HEAD && !m->bidir && !m->headless)
         || (need == NEED_LM && kind == PN_KIND_LM)
         || (need == NEED_EMBED && kind == PN_KIND_EMBED)
         || (need == NEED_RERANK && kind == PN_KIND_RERANK)
@@ -579,6 +579,9 @@ static void refuse_kind(const pn_model *m, const char *path, int need) {
     if (kind == PN_KIND_RERANK)
         pn_die("%s is a reranker: `pinfer rerank %s --query Q \"doc\"` scores documents, "
                "and `pinfer serve` answers /v1/rerank", m->hdr.name, path);
+    if (kind == PN_KIND_DECIDE && need == NEED_HEAD)
+        pn_die("%s is a decision model with a head of its own and no next-token head: "
+               "`pinfer decide %s -q questions.json \"state\"` asks it", m->hdr.name, path);
     if (kind == PN_KIND_DECIDE)
         pn_die("%s is a decision model, and it writes no text: `pinfer decide %s -q "
                "questions.json \"state\"` asks it, and `pinfer serve` answers /v1/systemone",
@@ -2261,6 +2264,7 @@ static void state_json(pn_str *s, const char *text) {
  * several. No forward runs. */
 static void decide_dump(pn_model *m, pn_ctx *c, const pn_decide *r, int line) {
     pn_str out = {0}, pre = {0};
+    char why[512];
     const char *bos = m->bos_id >= 0 ? pn_tok_piece(m->tok, m->bos_id) : "";
     pn_decide_prompt(r, -1, "<image>", &pre);
     int nq = pn_decide_questions(r), cap = (int)c->max_ctx + 1;
@@ -2276,7 +2280,23 @@ static void decide_dump(pn_model *m, pn_ctx *c, const pn_decide *r, int line) {
     }
     pn_str_puts(&out, "],\"ids\":");
     if (pn_decide_images(r)) pn_str_puts(&out, "null");
-    for (int i = 0; !pn_decide_images(r) && i < nq; i++) {
+    /* recipe 2: the state's tokens and then each question's own, as
+     * encode.py lays the question out after the state */
+    int held, ns = m->dec.recipe == 2 ? pn_decide_trunk((pn_decide *)r, m, NULL, t, cap, NULL, &held,
+                                                        why, sizeof why) : 0;
+    if (ns < 0) pn_die("line %d: %s", line, why);
+    for (int i = 0; ns && i < nq; i++) {
+        int n = ns + pn_decide_branch(r, m, i, t + ns, cap - ns, NULL);
+        if (n >= cap) pn_die("line %d: the prompt does not fit the context", line);
+        pn_str_puts(&out, i ? ",[" : "[[");
+        for (int j = 0; j < n; j++) {
+            char x[16];
+            snprintf(x, sizeof x, "%s%d", j ? "," : "", t[j]);
+            pn_str_puts(&out, x);
+        }
+        pn_str_puts(&out, i == nq - 1 ? "]]" : "]");
+    }
+    for (int i = 0; !ns && !pn_decide_images(r) && i < nq; i++) {
         pn_str w = {0};
         pn_decide_prompt(r, i, "", &w);
         int n = pn_tok_encode(m->tok, nq == 1 ? w.p : pre.p, m->bos_id, t, cap);
@@ -2304,7 +2324,7 @@ static void decide_one(pn_model *m, pn_ctx *c, pn_snap **snap, const char *body,
     char why[512];
     int status;
     pn_decide_opts dopt = { pn_decide_one_token, m->tok, (const char *const *)o->images.src,
-                            o->images.n, 1 };
+                            o->images.n, 1, (int)m->dec.recipe };
     pn_decide *r = pn_decide_new(body, strlen(body), &dopt, &status, why, sizeof why);
     if (!r) pn_die("%s%d: %s", line ? "line " : "request ", line ? line : 1, why);
     if (o->dump_prompt) { decide_dump(m, c, r, line); pn_decide_free(r); return; }

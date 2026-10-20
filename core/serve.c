@@ -2147,7 +2147,7 @@ static void handle_decide(server *sv, int fd, char *body, size_t blen, const cha
     }
     double t0 = pn_time_ms();
     int status;
-    pn_decide_opts o = { pn_decide_one_token, m->tok, NULL, 0, 0 };
+    pn_decide_opts o = { pn_decide_one_token, m->tok, NULL, 0, 0, (int)m->dec.recipe };
     pn_decide *r = pn_decide_new(body, blen, &o, &status, why, sizeof why);
     if (!r) { send_error(fd, http_status(status), NULL, why); return; }
     int ni = pn_decide_images(r);

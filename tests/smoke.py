@@ -215,10 +215,12 @@ def png(w, h, rgb):
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
-def decide_checks(pinfer, model):
+def decide_checks(pinfer, model, recipe=1):
     """A decision model: no text from it any way it is asked, `pinfer decide`
     answers in TypeSafe's shape, and so does `pinfer serve` on both paths,
-    with a picture carried as TypeSafe carries one. Returns the failures."""
+    with a picture carried as TypeSafe carries one. Recipe 2 (K2-Type) answers
+    in its serve.py's shape, reads text only, and has no next-token head, so
+    ppl and logits refuse it too. Returns the failures."""
     bad = 0
     want = "is a decision model"
 
@@ -235,6 +237,9 @@ def decide_checks(pinfer, model):
     report("chat refused", refused(pinfer, ["chat", model], want))
     report("embed refused", refused(pinfer, ["embed", model, "doc"], want))
     report("rerank refused", refused(pinfer, ["rerank", model, "--query", "q", "doc"], want))
+    if recipe == 2:
+        report("ppl refused", refused(pinfer, ["ppl", model, os.devnull], "no next-token head"))
+        report("logits refused", refused(pinfer, ["logits", model, "hi"], "no next-token head"))
 
     qs = {"refund": {"type": "noul", "instructions": "Does the customer ask for money back?"},
           "mood": {"type": "choice", "instructions": "How does the customer sound?",
@@ -252,14 +257,18 @@ def decide_checks(pinfer, model):
     ans = None
     try:
         ans = json.loads(r.stdout)["answers"]
+        pm = ans["mood"]["probabilities"].values()
         ok = (r.returncode == 0 and list(ans) == list(qs) and ans["refund"]["noul"] > 0.5
               and set(ans["mood"]["probabilities"]) == {"calm", "annoyed", "furious"}
-              # api.py's answer(): its keys, in its order
               and list(ans["refund"]) == ["type", "noul"]
               and list(ans["mood"]) == ["type", "choice", "confidence", "probabilities"]
-              and list(ans["urgency"]) == ["type", "score", "confidence", "probabilities", "legend"]
-              and ans["mood"]["confidence"] == max(ans["mood"]["probabilities"].values())
               and 0 <= ans["urgency"]["score"] <= 2)
+        if recipe == 2:   # serve.py's answer(): its keys, in its order, to four places
+            ok = ok and (list(ans["urgency"]) == ["type", "score", "legend", "probabilities", "confidence"]
+                         and abs(ans["mood"]["confidence"] - (max(pm) - 1 / 3) / (2 / 3)) < 2e-4)
+        else:             # api.py's answer()
+            ok = ok and (list(ans["urgency"]) == ["type", "score", "confidence", "probabilities", "legend"]
+                         and ans["mood"]["confidence"] == max(pm))
     except Exception:
         ok = False
     report("decide answers", None if ok else "rc %d, %r %r" % (r.returncode, r.stdout[:120], r.stderr[-160:]))
@@ -291,7 +300,8 @@ def decide_checks(pinfer, model):
         got = None
         try:
             got = json.loads(body)
-            ok = code == 200 and list(got) == ["answers", "usage"] and ans is not None and \
+            keys = ["answers", "model", "input_tokens", "latency_ms"] if recipe == 2 else ["answers", "usage"]
+            ok = code == 200 and list(got) == keys and ans is not None and \
                 abs(got["answers"]["refund"]["noul"] - ans["refund"]["noul"]) < 1e-3
         except Exception:
             ok = False
@@ -309,14 +319,16 @@ def decide_checks(pinfer, model):
                                     "data_base64": base64.b64encode(png(320, 320, (220, 20, 20))).decode()}}}
         code, body = http(url, "/v1/systemone", pic)
         try:
-            ok = code == 200 and json.loads(body)["answers"]["red"]["noul"] > 0.5
+            ok = code == 422 and "reads text only" in body if recipe == 2 else \
+                code == 200 and json.loads(body)["answers"]["red"]["noul"] > 0.5
         except Exception:
             ok = False
         report("/v1/systemone, a picture", None if ok else "%d %s" % (code, body[:160]))
         for what, req, status, text in (
                 ("unknown type 422", {"state": "x", "questions": {"a": {"type": "boxes", "instructions": "x"}}},
                  422, "boxes"),
-                ("unreferenced asset 400", dict(pic, state="no reference here"), 400, "pic-1"),
+                ("unreferenced asset 400", dict(pic, state="no reference here"), 400, "pic-1") if recipe != 2
+                else ("an asset 422", dict(pic, state="no reference here"), 422, "text only"),
                 ("no questions 422", {"state": "x", "questions": {}}, 422, "questions")):
             code, body = http(url, "/v1/systemone", req)
             ok = code == status and text in body and '"error"' in body
@@ -347,7 +359,7 @@ def main():
     p = header_params(model)
     if "decide.recipe" in p:
         print("model      : %s (a decision model)" % model)
-        bad = decide_checks(pinfer, model)
+        bad = decide_checks(pinfer, model, p["decide.recipe"])
         print()
         print("PASS" if not bad else "FAIL: %d case(s)" % bad)
         return 1 if bad else 0

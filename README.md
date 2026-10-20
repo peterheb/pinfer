@@ -3067,6 +3067,124 @@ from /proc every 0.2 s):
 2026-10-19: the desktop for the reference, the budget arms and the end-to-end
 check, syl-demo for the Pi times and the memory. d1-3B at 051bcc46.
 
+### K2-Type-0.9B, a second decision model: recipe 2
+
+IFM's K2-Type-0.9B (Apache-2.0) is K2-Horizon-0.9B fine-tuned to answer
+TypeSafe-style questions in one pass. Its config is the base model's to the
+byte, so arch/llama.c runs it unchanged. What makes it a decision model sits
+beside the weights: `decision_config.json`, `pointer_head.safetensors` and
+the `jev/` code. That code is recipe 2 in core/decide.c, and `k2-type-0.9b.pnf`
+(`q8_0`, 1046 MB) is the file.
+
+```
+pinfer decide k2-type-0.9b.pnf -q questions.json "I was charged twice"
+pinfer decide k2-type-0.9b.pnf < requests.jsonl
+pinfer serve  k2-type-0.9b.pnf                # POST /v1/systemone, POST /v1/decisions
+```
+
+**How it answers.** The prompt is cut by five reserved tokens inserted by
+id: `BOS <state> state <q> instructions <opt> option </opt> ... <decide>`.
+The state is written by encode.py's `render()`, a YAML-like listing, not
+JSON. Each question sees only the state and itself, its positions starting
+where the state ends, so pinfer prefills the state once and runs each
+question from the snapshot, one question or several. No token is read off
+the lm_head: the final-normed hidden state at each `</opt>` and at
+`<decide>` goes through the pointer head (a LayerNorm with bias, a 1536 → 256
+projection with bias for each side, the dot product over √256, divided by the
+fitted temperature 1.478), and a softmax over the options is the answer.
+
+**What the file carries.** The converter writes `decide.recipe 2`, the five
+mark ids, `decide.opt_tokens 128` (encode.py reads the first 128 tokens of an
+option), `decide.max_state 7168` (serve.py's 8192 less 1024), the head's eps
+and temperature, `max_seq_len 8192` (decision_config.json's), and the head's
+six tensors in f32 (3.1 MB, as the reference runs them). It refuses an
+encode.py, model.py or serve.py with any other hash. It leaves out the
+lm_head, which the model never runs. That saves 64256 × 1536 weights, 104.9
+MB at `q8_0`: 9.1% of the file. With no head of its own, `pinfer ppl` and
+`logits` refuse the file, and `pn_model_load` checks every mark, size and
+shape before a request is read (tests/recipecheck.py, 15 cases on a sparse
+copy of the file).
+
+**The template check.** `tests/decideprompt.py --golden --recipe 2` runs
+encode.py and serve.py's `to_record` from the checkpoint's venv over 120
+requests: the text set and the extra cases recipe 2 has. Those are render()'s
+corners, a noul with one side or none, a choice of one, a score of 13 levels,
+an option past 128 tokens, and text that spells the tokenizer's special tokens.
+That gives 230 prompts in tests/decide/golden-k2type.jsonl. The text matches
+byte for byte through core/decide.c alone (tests/decidecheck), and the token
+ids through `pinfer decide --dump-prompt` (check-decide), with 0 differences.
+
+**Against the reference's own PyTorch path.** That is the checkpoint's jev
+code in its venv: the backbone loaded in fp32 on the CPU, 230 decisions on
+those 120 requests. Its GPU server runs the backbone in bf16, so the same code
+in bf16 is in the table too, as the scale of what the reference itself moves.
+The probabilities are pinfer's four places.
+
+| arm | size | top pick | max \|dp\| | mean \|dp\| | mean KL | max KL | desktop, 120 requests |
+|---|---|---|---|---|---|---|---|
+| reference in bf16 | — | 227/230 | 0.039 | 0.0016 | 1.5e-4 | 5.5e-3 | — |
+| pinfer `f32` | 3923 MB | 230/230 | 0.0020 | 0.00005 | ~0 | 2.0e-4 | 151.6 s |
+| **pinfer `q8_0`** | **1046 MB** | **226/230** | **0.066** | **0.0029** | **5.5e-4** | **0.016** | **40.5 s** |
+| pinfer `q6_k` | 809 MB | 222/230 | 0.193 | 0.0063 | 2.7e-3 | 0.077 | 50.2 s |
+| pinfer `q4_k` | 618 MB | 219/230 | 0.235 | 0.0130 | 1.0e-2 | 0.12 | 62.2 s |
+
+**`q8_0` is the pick.** It is the file nearest the reference that is not
+f32: 3.6 times the bf16 reference's own KL, against 18 times for `q6_k` and
+68 times for `q4_k`. It is also the fastest on the desktop. Every pick it
+moves is a near-tie in the reference's own answer: two scores at
+0.467/0.460 and 0.245/0.240, a third at 0.334/0.320, and a noul at
+0.501. `q6_k` and `q4_k` move a choice's pick as well. The KL is over pinfer's
+four places, with a floor of 1e-4. The f32 file comes within 2.0e-3 of the
+reference everywhere, so the engine's arithmetic is not where the cost is.
+Times are with 8 threads on a desktop shared with two other jobs.
+
+`make check-full` repeats this against tests/decide/k2type_reference.jsonl
+(tests/decidediff.py `--marked`). Keys, order, strings, legends and
+`input_tokens` are identical, and the floats are within 0.072 with a
+tolerance of 0.1. Two derived numbers are read differently there. A score is
+compared as a fraction of its range, since its expected level spans 12 on a
+13-level score. A score's confidence is set aside where the reference's top
+two levels are within 0.02, because it moves with the likeliest level.
+
+**Reading the rows.** A question runs from the state's end in chunks, and
+every row of every chunk is kept; the rows at the marks are then read. The
+other way is to cut the question at each mark and keep one row. That reads
+every weight once per option rather than once per chunk. On 45 of the
+requests (93 decisions, `q8_0`, two runs each) it took 53.0 and 36.5 s,
+against 24.0 and 15.7 s for chunks, with the same answers to 5e-4. K2-Type's README
+example (a choice, a noul and a 4-level score on one state, 91 tokens) takes
+273 to 399 ms, ten runs, so about 100 ms a decision. The reference's own code
+on the CPU in fp32 takes 1030 ms for it.
+
+**Where it departs from serve.py.** The answers are serve.py's: `{"answers",
+"model", "input_tokens", "latency_ms"}`. Each answer is its `answer()`, keys
+in its order, every number `round(x, 4)`. A noul's P(true); a choice's pick,
+its confidence `(max − 1/K) / (1 − 1/K)` and every option's probability; a
+score's expected level, legend, probabilities and `1 − mean |i − mode| / (L −
+1)`. The transport and the faults are TypeSafe's, as for d1, where the rules
+are the same: the statuses, the duplicate keys, the strict JSON and the
+depth caps. The model's own rules take over where they differ. A choice may
+have 1 to 255 options, a score 2 to 255 levels, and a noul's criteria either
+side, both or none. Beyond that:
+
+- A state over 7168 tokens is a 400 (`max_tokens_exceeded`). encode.py keeps
+  the first 7168 and answers from them, an answer from part of the state.
+- serve.py packs every question after the state into one sequence of at most
+  8192 tokens and refuses (413) a request past it. Here each question is its
+  own branch, so the limit is the state and one question within the
+  context. A request serve.py refuses for its total may be answered, and
+  each answer is the one serve.py gives that question asked alone.
+- Missing instructions are a 422, as TypeSafe has it (serve.py reads `""`).
+  So are a noul's criteria with keys other than `true` and `false` (serve.py
+  ignores them), any asset (the model reads text only), and an unknown type.
+  serve.py says 400 for some of these.
+- `latency_ms` runs from the parse to the last answer, in pinfer's own
+  clock. The probabilities are a softmax in double where serve.py's is
+  float32, so they agree to rounding.
+
+2026-10-20: the desktop for the reference, the arms and the checks.
+K2-Type-0.9B at 0648c43.
+
 ### An embedding model is quantized differently, because its output is the vector
 
 For a language model the question is perplexity; for an embedding model the

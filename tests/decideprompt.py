@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The d1 template check: pinfer's decision prompts against Liquid's prompt.py.
+"""The decision template checks: pinfer's prompts against the reference's own code.
 
 Two modes.
 
@@ -23,6 +23,19 @@ Two modes.
             prompts without a model, through core/decide.c alone.
 
               python3 tests/decideprompt.py --model d1-3B.pnf
+
+  --recipe 2  the same for recipe 2, K2-Type-0.9B's: --golden runs its
+            jev/encode.py and serve.py's to_record with the transformers
+            tokenizer serve.py loads (its venv's requirements.txt), into
+            tests/decide/golden-k2type.jsonl; the set is decideset.py
+            --template2's 120 (no pictures; the cases only encode.py has).
+            The text marks each marker token by its encode.py name, and
+            the ids are the state's followed by each question's own.
+
+              python3 tests/decideset.py --template2 /tmp/requests2.jsonl
+              venv/bin/python -I tests/decideprompt.py --golden --recipe 2 \\
+                  --set /tmp/requests2.jsonl --checkpoint DIR
+              python3 tests/decideprompt.py --recipe 2 --model k2-type-0.9b.pnf
 
 Liquid's renderer takes a state and a count of pictures; TypeSafe's body
 carries pictures as assets the state refers to. The mapping is core/decide.c's:
@@ -115,6 +128,47 @@ def golden(a):
     print("decideprompt: %d golden requests from %s" % (n, os.path.join(a.checkpoint, "prompt.py")))
 
 
+MARK_NAMES = {"state": "<state>", "q": "<q>", "opt": "<opt>", "end_opt": "</opt>", "decide": "<decide>"}
+
+
+def golden2(a):
+    """Recipe 2: K2-Type's own encode.py and serve.py's to_record, with the
+    transformers tokenizer serve.py loads. The ids are encode.py's packed
+    sequence cut back into the state and each question after it; the text is
+    the same with each mark written as core/decide.c's marked_prompt names
+    it, and the options before their 128-token cut."""
+    sys.path.insert(0, a.checkpoint)
+    from jev import encode, serve   # the checkpoint's code, run from its venv
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(a.checkpoint, trust_remote_code=True)   # as serve.py loads it
+    cfg = json.load(open(os.path.join(a.checkpoint, "decision_config.json")))
+    enc = encode.Encoder(tok, cfg["max_len"], cfg["max_len"] - 1024)   # serve.py's build()
+    bos = tok.convert_ids_to_tokens(tok.bos_token_id)
+    n = 0
+    with open(a.set, encoding="utf-8") as f, open(a.out, "w", encoding="utf-8") as out:
+        for line in f:
+            r = json.loads(line)
+            body = {k: v for k, v in r.items() if k not in ("id", "answers", "images")}
+            rec = serve.to_record(body)
+            e = enc.encode(rec)
+            S = e["seg"].index(1)
+            trunk = e["ids"][:S]
+            ids = [trunk + [t for t, s in zip(e["ids"], e["seg"]) if s == j + 1]
+                   for j in range(len(rec["questions"]))]
+            head = MARK_NAMES["state"] + encode.render(rec["state"])
+            prompts = []
+            for q in rec["questions"].values():
+                opts, _ = encode.options_and_target(q)
+                p = bos + head + MARK_NAMES["q"] + q["instructions"]
+                p += "".join(MARK_NAMES["opt"] + o + MARK_NAMES["end_opt"] for o in opts)
+                prompts.append(p + MARK_NAMES["decide"])
+            out.write(json.dumps({"request": r.get("id", str(n)), "recipe": 2, "bos": bos,
+                                  "body": json.dumps(body, ensure_ascii=False),
+                                  "prompts": prompts, "ids": ids}, ensure_ascii=False) + "\n")
+            n += 1
+    print("decideprompt: %d golden requests from %s" % (n, os.path.join(a.checkpoint, "jev", "encode.py")))
+
+
 def check(a):
     rows = [json.loads(l) for l in open(a.golden, encoding="utf-8")]
     feed = "".join(r["body"] + "\n" for r in rows)   # json.dumps writes no raw newline
@@ -130,15 +184,15 @@ def check(a):
             nq += 1
             if want != have:
                 at = next((k for k, (x, y) in enumerate(zip(want, have)) if x != y), min(len(want), len(have)))
-                print("%s q%d: text differs at %d: ours %r, Liquid's %r" % (r["request"], i, at, have[at:at + 50], want[at:at + 50]))
+                print("%s q%d: text differs at %d: ours %r, the reference's %r" % (r["request"], i, at, have[at:at + 50], want[at:at + 50]))
                 bad += 1
         if len(r["prompts"]) != len(g["prompts"]):
-            print("%s: %d prompts, Liquid %d" % (r["request"], len(g["prompts"]), len(r["prompts"])))
+            print("%s: %d prompts, the reference %d" % (r["request"], len(g["prompts"]), len(r["prompts"])))
             bad += 1
         if r["ids"] != g["ids"]:
             print("%s: token ids differ" % r["request"])
             bad += 1
-    print("decideprompt: %d requests, %d prompts against Liquid's, %d differences" % (len(rows), nq, bad))
+    print("decideprompt: %d requests, %d prompts against the reference's, %d differences" % (len(rows), nq, bad))
     sys.exit(1 if bad else 0)
 
 
@@ -148,14 +202,17 @@ def main():
     ap.add_argument("--golden", action="store_true", help="write the golden file from Liquid's prompt.py")
     ap.add_argument("--set", help="the requests, from tests/decideset.py --template")
     ap.add_argument("--checkpoint", help="the d1 checkpoint directory (prompt.py, tokenizer.json)")
-    ap.add_argument("--out", default=os.path.join(here, "decide", "golden.jsonl"))
+    ap.add_argument("--recipe", type=int, default=1,
+                    help="2: K2-Type's jev/encode.py, into tests/decide/golden-k2type.jsonl")
+    ap.add_argument("--out", help="the golden file (default: the recipe's own in tests/decide/)")
     ap.add_argument("--model", help="the converted d1 file, for --check")
     ap.add_argument("--pinfer", default=os.path.join(here, "..", "pinfer"))
     a = ap.parse_args()
+    a.out = a.out or os.path.join(here, "decide", "golden-k2type.jsonl" if a.recipe == 2 else "golden.jsonl")
     if a.golden:
         if not a.checkpoint or not a.set:
             ap.error("--golden needs --checkpoint and --set")
-        golden(a)
+        golden2(a) if a.recipe == 2 else golden(a)
     else:
         if not a.model:
             ap.error("--check needs --model")
