@@ -1869,6 +1869,14 @@ int pn_chat_think_spec(uint32_t chat_id, int thinking, const char *effort,
     case PN_CHAT_K2:
     case PN_CHAT_K2_NOBOS:
         k2_markers(effort, &sp->open, &sp->close);
+        /* Opened at medium or low, the 3.7B closes with the plain marker
+         * anyway: 874 of 900 blocks opened with <ifm|think_fast> ended in
+         * </ifm|think>, 18 in </ifm|think_fast> (GSM8K, MATH-500 and ARC
+         * prompts, bf16 on vLLM; the q4_k file does the same on the CLI).
+         * Watching for the first marker alone put the whole reply in the
+         * reasoning, so either one ends the block; a forced close still
+         * writes the one the Jinja pairs with the open. */
+        if (strcmp(sp->close, K2_THINK_CLOSE)) sp->close_alt = K2_THINK_CLOSE;
         sp->prompt_opens = 1;
         return 1;
     case PN_CHAT_CHATML_THINK:
