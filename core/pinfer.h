@@ -243,6 +243,27 @@ void   pn_model_wake_tower(const pn_model *m);
 void   pn_model_free(pn_model *m);
 size_t pn_kv_bytes_per_token(const pn_model *m);
 
+/* Reasoning tokens a request gets when it asked for an effort level, the file
+ * carries no gen.think.budget and the client named no think_budget of its own.
+ * Medium; low halves it and high doubles it.
+ *
+ * A budget is a cut, not a target: the model is never told it, so a budget of
+ * B is the model's own trace truncated at B and closed for it. Measured that
+ * way on every file that reasons (README, "How long the medium budget is"),
+ * the old 384 cost 3 to 14 points of accuracy against the trace left to run,
+ * and on Qwen3.5 a cut that early answered worse than not thinking at all.
+ * The files' own budgets run 2048 to 6144, nine of seventeen at 6144, and
+ * 6144 is the one point on the grid where no measured file is distinguishable
+ * from its trace run to 8192 (the furthest, Spark-X2.5-4B, 3.3 points short at
+ * t -1.8; the median 0.4). At 4096 Spark-X2.5-4B is 5.6 short and Qwen3.5-2B
+ * 3.4, so a file nobody has measured gets the larger. */
+#define PN_THINK_BUDGET 6144
+/* The context `serve` and the command line give a file when -c names none:
+ * enough for high effort's reasoning where the file reasons, `base` where it
+ * does not, and held to what this machine's memory has room for beside the
+ * file (core/model.c says why, and with which numbers). */
+uint32_t pn_ctx_default(const pn_model *m, uint32_t base);
+
 /* bind() helpers. The *_or forms take a default; the others die when missing. */
 uint32_t pn_param_u32(const pn_model *m, const char *key);
 int32_t  pn_param_i32(const pn_model *m, const char *key);

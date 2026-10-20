@@ -695,3 +695,85 @@ size_t pn_kv_bytes_per_token(const pn_model *m) {
     }
     return b;
 }
+
+/* What the KV cache holds at its fullest whatever the context: a windowed
+ * layer's ring and the chunk of headroom every cached layer carries past
+ * its length (pn_ctx_new sizes both). The full-attention layers' part of the
+ * headroom is counted here too, so the cache at a context of n is this plus
+ * n * pn_kv_bytes_per_token. */
+static uint64_t kv_fixed_bytes(const pn_model *m) {
+    uint64_t b = 0, chunk = pn_chunk_for(m);
+    for (uint32_t l = 0; l < m->n_layers; l++) {
+        const pn_layer_geom *g = &m->geom[l];
+        if (g->kind != PN_LAYER_ATTN || g->kv_from != l) continue;
+        uint64_t row = (uint64_t)2 * g->n_kv_heads * g->head_dim * sizeof(uint16_t);
+        b += row * (g->window ? g->window + chunk : chunk);
+    }
+    return b;
+}
+
+/* The context a file gets when -c names none.
+ *
+ * What the file needs. High reasoning effort is twice the file's medium
+ * budget (gen.think.budget, or PN_THINK_BUDGET), and the prompt and the
+ * answer after the trace need room of their own: 4096 is serve's old whole
+ * context. So a reasoning file wants 2 x budget + 4096, 16384 at a budget of
+ * 6144 and 10240 at Gemma 4's 3072; a file that does not reason has never
+ * needed more than `base` (serve's 4096, the command line's 8192), and a
+ * reasoning file never gets less. All of it held to the file's max_seq_len.
+ *
+ * What the board holds. The cache is mapped lazily (pn_ctx_new), so a short
+ * chat pays for its own length only, but a long trace touches every row of
+ * it, and once the cache and the weights outgrow RAM the board swaps. So
+ * the cache at the wanted context, plus the whole file as resident (as
+ * core/image.c counts it), plus a reserve for the rest, must fit what the OS has available now; where it does not, the
+ * context shrinks to what does, never below PN_CTX_FLOOR, serve's 4096 that
+ * every file already ran with. The cost per token is the engine's own
+ * per-layer geometry, so a hybrid (Qwen3.5's 12 KB a token, LFM2's 16)
+ * keeps its whole context where a dense file of the same size (K2-Horizon-
+ * 3.7B's 144 KB, 2.4 GB at 16384) is cut. README, "How long a context is",
+ * has what each file gets on a 4 GB Pi 5.
+ *
+ * The reserve, PN_CTX_RESERVE, is the rest of the process and slack for
+ * the kernel. Granite 4.2-3b served a 12688-token prompt and 1827 tokens at
+ * high effort on pi5c, a 4 GB Pi 5 (2026-10-20): it held 101 MB of anonymous
+ * memory past its 14515 cache rows (scratch, logits, the request), and with
+ * 285 MB of MemAvailable left over the kernel had begun to trim, 457 pages
+ * swapped out in the run. So 100 MB for the process and 300 MB of slack;
+ * at 400 the same request, on the 13568 that left, swapped no page out. */
+#define PN_CTX_FLOOR   4096u
+#define PN_CTX_RESERVE ((uint64_t)400 << 20)
+
+uint32_t pn_ctx_default(const pn_model *m, uint32_t base) {
+    pn_think_spec th;
+    uint32_t want = base;
+    if (pn_model_kind(m) == PN_KIND_LM && (pn_chat_think_spec(m->chat_id, 1, NULL, &th)
+                                           || pn_chat_think_spec(m->chat_id, 0, NULL, &th))) {
+        float b = pn_gen_default(m, 1, "budget", PN_THINK_BUDGET, NULL);
+        uint32_t need = b > 0 && b < 1e6f ? 2u * (uint32_t)b + 4096u : base;
+        if (need > want) want = need;
+    }
+    if (want > m->max_seq_len) want = m->max_seq_len;
+
+    /* An encoder shares one layer's cache among all (pn_ctx_new), which the
+     * per-token figure does not describe; they are small and read short
+     * inputs, so they keep `base`. */
+    uint64_t per = pn_kv_bytes_per_token(m), avail = pn_os_mem_available();
+    if (m->bidir || per == 0 || avail == 0) return want;
+    uint64_t fixed = kv_fixed_bytes(m), file = m->map_size;
+    uint64_t taken = file + PN_CTX_RESERVE;          /* 64 bits: no wrap on a 32-bit board */
+    uint64_t room = avail > taken ? avail - taken : 0;           /* what the cache may use */
+    uint64_t fit = room > fixed ? (room - fixed) / per : 0;
+    if (fit >= want) return want;
+
+    uint32_t least = want < PN_CTX_FLOOR ? want : PN_CTX_FLOOR;
+    uint32_t ctx = fit > least ? (uint32_t)fit & ~255u : least;   /* a round number */
+    if (ctx < least) ctx = least;
+    fprintf(stderr, "pinfer: context %u, not %u: that needs a %.2f GB KV cache, and %.2f GB "
+                    "available less the %.2f GB file and %.2f GB for the rest leaves %.2f%s "
+                    "(-c sets it)\n",
+            ctx, want, (fixed + (double)per * want) / 1e9, avail / 1e9, file / 1e9,
+            PN_CTX_RESERVE / 1e9, room / 1e9,
+            ctx > fit ? "; this is the floor, so a long reply may swap" : "");
+    return ctx;
+}

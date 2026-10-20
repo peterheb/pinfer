@@ -238,7 +238,7 @@ typedef struct {
 
 static opts default_opts(void) {
     opts o = {
-        .ctx = 8192, .n_predict = -1, .stats = 1, .warm = 1, .top = 10,
+        .ctx = 0, .n_predict = -1, .stats = 1, .warm = 1, .top = 10,
         .steer_scale = 1.0f, .draft = PN_DRAFT_DEFAULT,
         .samp = { .temperature = 0.7f, .top_p = 0.95f, .repeat_penalty = 1.0f,
                   .repeat_last_n = 256 },
@@ -268,7 +268,9 @@ static void usage(void) {
 "\n"
 "The model may be left out if there is exactly one .pnf in ./models or ./\n"
 "\n"
-"  -c N        context window (default 8192, clamped to the file's)\n"
+"  -c N        context window (default: room for high-effort reasoning on a\n"
+"              file that reasons, else 8192, held to what this machine's\n"
+"              memory fits; clamped to the file's)\n"
 "  -n N        tokens to generate (default -1: until the model stops, with\n"
 "              the context as the bound)\n"
 "  -t N        threads (default: every online core; PN_THREADS overrides)\n"
@@ -620,7 +622,10 @@ static void load(pn_model *m, pn_ctx **c, const opts *o, int need) {
      * carry one budget for every file on a board. */
     if (o->image_tokens < 0) pn_die("--image-tokens %d is not a count", o->image_tokens);
     pn_vision_set_budget(m, (uint32_t)o->image_tokens);
-    *c = pn_ctx_new(m, (uint32_t)o->ctx);
+    /* No -c: a language model gets what its reasoning needs and the board
+     * holds (pn_ctx_default), the other commands the 8192 they measure at. */
+    uint32_t ctx = o->ctx ? (uint32_t)o->ctx : need == NEED_LM ? pn_ctx_default(m, 8192) : 8192;
+    *c = pn_ctx_new(m, ctx);
     /* The loaders print their own one line and return NULL, because the server
      * must survive a bad path; on the command line there is nothing to survive
      * for, so a refusal ends the run without a second message. */

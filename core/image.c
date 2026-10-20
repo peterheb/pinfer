@@ -242,7 +242,7 @@ uint32_t pn_image_max_pixels(const pn_model *m) {
  * at 0.090 us a byte on the Pi 5 and 0.34 on the Pi 3. So the worst file at
  * the cap takes 4.5 s on a Pi 5 at the ceiling and 4.3 s on a Pi 3 at the
  * floor - about what the worst pixels at the same cap take (3.2-3.7 s,
- * 6.1 s), and a fifth of what a prompt that fills serve's 4096-token
+ * 6.1 s), and a fifth of what a prompt that fills a 4096-token
  * context takes to prefill (23 s, 231 s). Empty fixed-code blocks cost a
  * twelfth of that (0.007 us a byte on the Pi 5, 0.038 on the Pi 3; they
  * were 1.37 when udecode built their tables every block, which held this
