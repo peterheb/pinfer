@@ -679,6 +679,8 @@ check-smoke: pinfer
 # also answers /v1/systemone with a picture as an asset, from the prefix
 # cache, and with TypeSafe's error codes. Standard library only, so it needs
 # no checkpoint; about 2 s on the desktop, and 1.3 s more for d1-3B.
+# tests/recipecheck.py then rewrites a copy of smollm2-135m's params into a
+# bad decide.recipe and max_seq_len and checks each is refused at load.
 KIND_MODELS := embeddinggemma-2.pnf qwen3-embedding-0.6b.pnf qwen3-reranker-0.6b.pnf d1-3b.pnf
 
 check-kind: pinfer
@@ -688,7 +690,8 @@ check-kind: pinfer
 	done; \
 	if [ -z "$$have" ]; then echo "check: no embedder, reranker or decision model in $(MODELS) - skipping check-kind"; exit 0; fi; \
 	if ! command -v python3 >/dev/null 2>&1; then echo "check-kind: no python3 - skipping"; exit 0; fi; \
-	for m in $$have; do echo "== smoke $$m"; python3 tests/smoke.py "$$m"; done
+	for m in $$have; do echo "== smoke $$m"; python3 tests/smoke.py "$$m"; done; \
+	if [ -f "$(MODELS)/smollm2-135m.pnf" ]; then python3 tests/recipecheck.py "$(MODELS)/smollm2-135m.pnf" --pinfer ./pinfer; fi
 
 # The decision model's prompts through the real tokenizer: every request in
 # tests/decide/golden.jsonl through `pinfer decide --dump-prompt`, its text

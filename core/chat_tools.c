@@ -20,6 +20,7 @@
  *     \u00XX in lower case.
  */
 #include "chat_tools.h"
+#include "pinfer.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -28,10 +29,15 @@
 #include <stdint.h>
 #include <string.h>
 
+/* The pieces are request text (a decision's state, a tool's arguments), so
+ * the sum and the doubling are checked: past SIZE_MAX / 2 it grows to what
+ * is needed, as docs/MEMORY_SAFETY.md asks of every file- or request-sized
+ * buffer. */
 void pn_str_put(pn_str *s, const char *b, size_t n) {
-    if (s->n + n + 1 > s->cap) {
+    size_t need = pn_size_add(pn_size_add(s->n, n, "string"), 1, "string");
+    if (need > s->cap) {
         size_t c = s->cap ? s->cap : 256;
-        while (c < s->n + n + 1) c *= 2;
+        while (c < need) c = c > SIZE_MAX / 2 ? need : c * 2;
         s->p = realloc(s->p, c);
         if (!s->p) { fprintf(stderr, "pinfer: out of memory\n"); exit(1); }
         s->cap = c;

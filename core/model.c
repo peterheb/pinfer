@@ -387,6 +387,13 @@ void pn_model_load(pn_model *m, const char *path) {
         pn_die("%s: rms_eps must be finite and positive", path);
     if (m->n_layers > PN_MAX_LAYERS)
         pn_die("%s: %u layers, this build holds %u", path, m->n_layers, PN_MAX_LAYERS);
+    /* A decision model's prompt is recipe 1 (core/decide.c, prefix). Any other
+     * value, or one that is no whole number, is refused here, at load, before
+     * a request's pictures are decoded and encoded for a file that could not
+     * answer them (docs/MEMORY_SAFETY.md: unknown enums are load errors). */
+    if (pn_has_param(m, "decide.recipe") && pn_param_u32(m, "decide.recipe") != 1)
+        pn_die("%s: decision recipe %u, and this pinfer reads recipe 1 only", path,
+               pn_param_u32(m, "decide.recipe"));
 
     m->pretok_id = pn_param_u32_or(m, "tok.pretok", 0);
     m->chat_id   = pn_param_u32_or(m, "tok.chat", 0);
@@ -429,7 +436,10 @@ void pn_model_load(pn_model *m, const char *path) {
 
     for (uint32_t l = 0; l < PN_MAX_LAYERS; l++) m->geom[l].kv_from = l;
     m->arch->bind(m);
-    if (m->max_seq_len > UINT32_MAX - PN_CHUNK || !m->max_act || !m->widest
+    /* The context is counted in int past here (`(int)c->max_ctx + 1` sizes
+     * every prompt buffer), so the file's length keeps a chunk's headroom
+     * under INT_MAX; the longest shipped is 1,048,576 (models.json). */
+    if (m->max_seq_len > (uint32_t)INT_MAX - PN_CHUNK || !m->max_act || !m->widest
         || m->max_act > UINT32_MAX - 64 || m->widest > UINT32_MAX - 64)
         pn_die("%s: invalid context or activation geometry", path);
     for (uint32_t l = 0; l < m->n_layers; l++) {

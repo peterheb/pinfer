@@ -2253,7 +2253,7 @@ static void decide_dump(pn_model *m, pn_ctx *c, const pn_decide *r, int line) {
     const char *bos = m->bos_id >= 0 ? pn_tok_piece(m->tok, m->bos_id) : "";
     pn_decide_prompt(r, -1, "<image>", &pre);
     int nq = pn_decide_questions(r), cap = (int)c->max_ctx + 1;
-    int32_t *t = pn_alloc((size_t)cap * sizeof(int32_t));
+    int32_t *t = pn_alloc(pn_size_mul((size_t)cap, sizeof(int32_t), "decide"));
     pn_str_puts(&out, "{\"prompts\":[");
     for (int i = 0; i < nq; i++) {
         pn_str w = {0};

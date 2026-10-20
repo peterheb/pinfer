@@ -507,7 +507,7 @@ pn_decide *pn_decide_new(const char *body, size_t len, const pn_decide_opts *o,
      * inside the four the body itself takes (root, questions, a question,
      * its criteria) */
     if (pn_json_check(body, len, DQ_MAX_DEPTH + 4, why, why_n)) { *status = 400; goto bad; }
-    char *src = malloc(len + 1);
+    char *src = malloc(pn_size_add(len, 1, "decide request"));
     if (!src) pn_die("out of memory");
     memcpy(src, body, len);
     src[len] = 0;
@@ -605,13 +605,7 @@ void pn_decide_prompt(const pn_decide *r, int i, const char *mark, pn_str *out) 
 int pn_decide_trunk(pn_decide *r, pn_model *m, const pn_image_embeds *e, int32_t *toks,
                     int cap, uint32_t *at, int *held, char *why, size_t why_n) {
     /* the prompt above is recipe 1; a later checkpoint trained on another
-     * would read this one as noise */
-    uint32_t recipe = pn_param_u32_or(m, "decide.recipe", 0);
-    if (recipe != 1) {
-        snprintf(why, why_n, "%s asks for decision recipe %u, and this pinfer writes recipe 1 only",
-                 m->hdr.name, recipe);
-        return -1;
-    }
+     * would read this one as noise, so pn_model_load refuses any other */
     char *mark = r->ni ? pn_image_marker(m) : NULL;
     if (r->ni && !mark) { snprintf(why, why_n, "%s takes text only", m->hdr.name); return -1; }
     pn_str s = {0};

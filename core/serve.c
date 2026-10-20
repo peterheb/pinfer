@@ -147,9 +147,10 @@ static void pump(server *sv, int timeout_ms);
 /* ------------------------------------------------------------- buffers -- */
 
 static void sb_grow(sbuf *b, size_t need) {
-    if (b->n + need + 1 <= b->cap) return;
+    need = pn_size_add(pn_size_add(b->n, need, "serve buffer"), 1, "serve buffer");
+    if (need <= b->cap) return;
     size_t c = b->cap ? b->cap : 4096;
-    while (c < b->n + need + 1) c *= 2;
+    while (c < need) c = c > SIZE_MAX / 2 ? need : c * 2;   /* checked as pn_str_put is */
     if (!(b->p = realloc(b->p, c))) pn_die("serve: out of memory");
     b->cap = c;
 }
@@ -2170,7 +2171,7 @@ static void handle_decide(server *sv, int fd, char *body, size_t blen, const cha
         pi.e[i] = rows;
     }
     int cap = (int)c->max_ctx + 1, held;
-    int32_t *toks = pn_alloc((size_t)cap * sizeof(int32_t));
+    int32_t *toks = pn_alloc(pn_size_mul((size_t)cap, sizeof(int32_t), "decide"));
     int n = pn_decide_trunk(r, m, e, toks, cap, pi.at, &held, why, sizeof why);
     if (n < 0) {
         send_error(fd, "400 Bad Request", NULL, why);
