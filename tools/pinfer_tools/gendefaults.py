@@ -150,6 +150,43 @@ CARDS = {
 }
 
 
+# The medium reasoning budget, `gen.think.budget`: how many reasoning tokens a
+# request with reasoning_effort "medium" gets before the engine closes the
+# block itself (low halves it, high doubles it; core/serve.c). No card names
+# one, so these are measured, and the measurement treats the budget as what
+# it is: a cut. The model is never told the number and cannot aim at it, so a
+# budget of B is the model's own unbounded trace truncated at B, the forced
+# close, and the answer that follows. Each row is the smallest B on the grid
+# 256 ... 6144 whose accuracy is within one point of the trace left to run
+# (to 8192) and not distinguishable from it (paired over questions, |t| < 2),
+# pooled over GSM8K, MATH-500 and ARC-Challenge slices at the file's own
+# sampling. The numbers behind every row are README, "How long the medium
+# budget is"; the scripts and raw runs are under the measurement's own
+# directory named there. Keyed like CARDS, then by a fragment of the model's
+# name (the longest fragment that matches wins).
+#
+# Two rows are the nearest the grid comes rather than a clean pass: Qwen3.5-2B
+# is 1.3 points short at 6144 (t -1.4), the only file still gaining past it.
+# K2-Horizon's row is its medium marker's (<ifm|think_fast>); its low and
+# high markers are measured too, and reach their own plateau by 6144 and 3072,
+# so half and twice this row cover them. Qwen3.5 is where the old 384 hurt
+# most: a cut under about 2048 tokens there answers worse than no reasoning.
+BUDGETS = {
+    "qwen3.5":       {"-0.8b": 4096, "-2b": 6144},
+    "qwen3.5-large": {"-4b": 6144, "-9b": 6144},
+    "mimo":          {"": 4096},
+    "gemma4":        {"": 3072},
+    "granite4.2":    {"": 6144},
+    "smollm3":       {"": 4096},
+    "lfm2.5-think":  {"": 2048},
+    "minicpm5-1b":   {"": 6144},
+    "minicpm5-2b":   {"": 6144},
+    "spark":         {"1.7b": 4096, "4.0b": 4096},
+    "k2-horizon":    {"": 6144},
+    "k2-horizon-0.9b": {"": 4096},
+}
+
+
 def family(arch, chat, name=""):
     """Which card applies, or "" for a family whose card asks for nothing.
 
@@ -219,7 +256,26 @@ def resolve(arch, chat, name="", src_dir=None):
     out = [("gen." + k, base[k]) for k in KEYS if k in base]
     think = card.get("think", {})
     out += [("gen.think." + k, think[k]) for k in KEYS if k in think]
+    b = think_budget(arch, chat, name)
+    if b:
+        out.append(("gen.think.budget", b))
     return out
+
+
+def think_budget(arch, chat, name=""):
+    """The medium reasoning budget measured for this model, or None for a
+    file that reasons and has no row (the engine's PN_THINK_BUDGET then) or
+    one that does not reason at all. The longest name fragment that matches
+    wins, so "-9b" inside qwen3.5 does not swallow the MiMo SFT."""
+    rows = BUDGETS.get(family(arch, chat, name), {})
+    hint = (name or "").lower()
+    best = None
+    for frag, b in rows.items():
+        if frag in hint and (best is None or len(frag) > len(best[0])):
+            best = (frag, b)
+    if best is None:
+        return rows.get("", None)
+    return best[1]
 
 
 def describe(gen):

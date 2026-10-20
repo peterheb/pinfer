@@ -866,6 +866,52 @@ is — no block, a switch, or always reasoning, as LFM2.5-thinking and K2 are
 — is in `/v1/models` as a `pinfer` block beside the OpenAI fields, with the
 medium budget; the web example reads it to draw the right control.
 
+**How long the medium budget is.** The model never sees the budget and
+cannot aim at it: a budget of B is the model's own trace, cut at B and closed
+for it. So each file's `gen.think.budget` was chosen by cutting real traces
+(2026-10-19/20, `docs/think-budget/`): GSM8K, MATH-500 and ARC-Challenge
+slices, thinking on at the file's sampling with a cap of 8192, then every
+trace that ran past B cut there, closed and answered again, at B from 256 to
+6144. The budget is the smallest B within a point of the trace left to run
+and not distinguishable from it (paired, `|t| < 2`). The old default of 384
+cost every file 3 to 14 points, and on Qwen3.5 a cut that early answered
+8 to 9 points *worse* than thinking off: the cut model carries on reasoning in
+the answer. Pooled over the three sets:
+
+| file | reasoning median / p90 | thinking off | at 384 | budget | at the budget | to 8192 | Pi 5 s, mean / at most |
+|---|---|---|---|---|---|---|---|
+| Qwen3.5-0.8B | 8192 / 8192 | 43.9 | 36.6 | 4096 | 49.7 | 50.4 | 200 / 206 |
+| Qwen3.5-2B | 7835 / 8192 | 72.2 | 64.1 | 6144 | 76.6 | 77.9 | 553 / 706 |
+| Qwen3.5-4B | 2885 / 8192 | 90.4 | 81.6 | 6144 | 93.6 | 93.6 | 705 / 1336 |
+| Qwen3.5-9B | 2631 / 8192 | 94.2 | 86.2 | 6144 | 94.8 | 95.7 | 1220 / 2363 |
+| MiMo-V2.6-Distill-Qwen-9B | 179 / 2860 | 87.8 | 88.3 | 4096 | 92.3 | 92.8 | 267 / 1575 |
+| Gemma 4 E2B | 524 / 2193 | 87.6 | 86.7 | 3072 | 90.1 | 90.4 | 119 / 427 |
+| Gemma 4 E4B | 474 / 1640 | 87.0 | 89.8 | 3072 | 92.2 | 92.8 | 171 / 788 |
+| Granite 4.2-3b | 669 / 6214 | 80.9 | 81.7 | 6144 | 92.2 | 92.7 | 293 / 1078 |
+| Granite 4.2-8b | 1062 / 7464 | 86.6 | 84.6 | 6144 | 94.2 | 94.9 | 852 / 2560 |
+| SmolLM3-3B | 677 / 3844 | 68.0 | 83.2 | 4096 | 91.0 | 91.7 | 189 / 630 |
+| LFM2.5-2.6B | 346 / 2486 | - | 55.4 | 2048 | 62.6 | 63.1 | 77 / 247 |
+| MiniCPM5-1B | 1694 / 8192 | 51.9 | 56.3 | 6144 | 67.6 | 68.0 | 106 / 249 |
+| MiniCPM5-2B | 1080 / 6567 | 81.0 | 83.3 | 6144 | 92.2 | 92.7 | 205 / 654 |
+| Spark-X2.5-1.7B | 725 / 8192 | 71.7 | - | 4096 | 84.2 | 85.0 | 161 / 418 |
+| K2-Horizon-0.9B | 344 / 1382 | - | 66.1 | 4096 | 78.6 | 78.7 | (N95: 22 / 151) |
+| K2-Horizon-3.7B | 116 / 1019 | - | 87.3 | 6144 | 93.3 | 93.8 | 100 / 1307 |
+
+The seconds are reasoning before the first answer word on a Pi 5 at the
+decode rates above, averaged over the questions and then the ceiling, which
+is the budget itself; most traces close long before it, so the mean is what
+a person waits. The runs were bf16 on a GPU, sampled through `core/sampler.c`'s
+penalties and pinfer's own prompts and tokens; the shipped Gemma 4 E2B and
+Qwen3.5-2B files through `pinfer` itself reason as long or a little longer
+(`docs/think-budget/README.md`). Low and high stay half and twice: half keeps
+most of the gain at half the wait. On Qwen3.5-4B and 9B, low is about what
+thinking off gets for minutes of reasoning, so `"none"` is the faster way
+there. A file that reasons and carries no budget gets 4096, the middle of
+these. A budget that comes from `reasoning_effort` is held to half the room
+left for the reply (the context after the prompt, or max_tokens), so a large
+budget cannot leave the content empty; a `think_budget` the client names
+itself is taken as asked.
+
 **Markdown on a terminal.** When stdout is a terminal, the chat and one-shot
 answers go through `core/mdterm.c`, which turns the Markdown models write
 into terminal styles as the tokens arrive:
