@@ -1418,19 +1418,30 @@ static int cmd_bench(int argc, char **argv) {
         return 0;
     }
 
-    /* The chunks the prompt's width is raced on (core/forward.c,
+    /* The chunks the pool settles its verdict on (core/pool.c, "the running
+     * verdict") and the prompt's width is raced on (core/forward.c,
      * prompt_begin) run first and untimed, as decode's probe tokens do
      * below: they are a one-off of the process, which a long prompt or a
      * chat's later turns do not pay again, and inside a 512-token prefill
-     * of four chunks they would be most of it. Only where the pool has fast
-     * cores and slow ones, on the same ids run on, at most eight chunks. */
-    int raced = 0;
-    if (pn_prompt_probing() && 8 * c->chunk + n_tg + 8 <= c->max_ctx) {
-        int32_t *rt = pn_alloc((size_t)8 * c->chunk * sizeof(int32_t));
-        for (uint32_t i = 0; i < 8 * c->chunk; i++) rt[i] = (int32_t)(1000 + (i % 5000)) % (int32_t)m.vocab;
-        while (pn_prompt_probing() && raced < 8) {
-            pn_forward(c, rt + (size_t)raced * c->chunk, c->chunk, NULL);
-            raced++;
+     * of four chunks they would be most of it. Both, because a verdict that
+     * changes sets the race off again: on a Core 3 304 whose start called
+     * its cores equal, there was no race to run here, the verdict changed
+     * inside the timed prefill, and the race it set off put its lap on the
+     * P-core alone into the timing, 236-246 tok/s against 341-349
+     * (core/SCHED.md, 2026-10-19). On the same ids run on, sixteen chunks
+     * at most; a verdict that changes starts the ids over, so that the race
+     * it sets off runs on the positions a right start's would, and twice
+     * sixteen in all (PN_RANK_SHUFFLE changes it after every matmul). */
+    int raced = 0, at = 0, most = 16;
+    while (most > 0 && most * c->chunk + n_tg + 8 > c->max_ctx) most--;
+    if (most && (pn_prompt_probing() || !pn_pool_settled())) {
+        int32_t *rt = pn_alloc((size_t)most * c->chunk * sizeof(int32_t));
+        for (uint32_t i = 0; i < most * c->chunk; i++) rt[i] = (int32_t)(1000 + (i % 5000)) % (int32_t)m.vocab;
+        int v = pn_pool_verdict();
+        while ((pn_prompt_probing() || !pn_pool_settled()) && at < most && raced < 2 * most) {
+            if (pn_pool_verdict() != v) { pn_ctx_reset(c); at = 0; v = pn_pool_verdict(); }
+            pn_forward(c, rt + (size_t)at * c->chunk, c->chunk, NULL);
+            at++; raced++;
         }
         free(rt);
         pn_ctx_reset(c);
@@ -1459,7 +1470,7 @@ static int cmd_bench(int argc, char **argv) {
             "picked on %d untimed token%s\n",
             pn_readers(m.main_type), pn_pool_size(), pn_type_name(m.main_type),
             pn_decode_width(), probe, probe == 1 ? "" : "s");
-    fprintf(tx, "prompt     : chunks on %d of %d threads; raced on %d untimed chunk%s\n",
+    fprintf(tx, "prompt     : chunks on %d of %d threads; settled on %d untimed chunk%s\n",
             pn_prompt_threads(), pn_pool_size(), raced, raced == 1 ? "" : "s");
     r.n_pp = n_pp; r.pp_ms = pp; r.n_tg = n_tg; r.tg_ms = tg;
 

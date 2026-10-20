@@ -898,6 +898,11 @@ static void prompt_begin(const pn_ctx *c, uint32_t T) {
     if (g_pw_state == 1) {   /* a short chunk runs on the pool, outside the race */
         g_pw_which = T == c->chunk && g_pw_warm ? g_pw_k == 1 || g_pw_k == 2 : -1;
         if (T == c->chunk) g_pw_warm = 1;
+        if (g_pw_which == 0 && g_pw_k == 0) {
+            double share = pn_pool_fast_share();
+            if (dec_stats())
+                fprintf(stderr, "probe: prompt width, the fast %d hold %.2f of the pool\n", fast, share);
+        }
         g_pw = g_pw_which == 1 ? fast : 0;
         if (g_pw_which >= 0) g_pw_t0 = pn_time_ms();
     }

@@ -870,3 +870,48 @@ at 512 and 1% ahead at 2048, not taken.
 Output: logits hashes identical to the base (smollm2-135m, qwen3.5-0.8b,
 lfm2.5-230m) on the desktop and on storage1, where the race runs, at
 `PN_PROMPT_THREADS` 3, 5 and 7, pinned or not, and under PN_RANK_SHUFFLE.
+
+## 2026-10-19: the bench's prefill, settled
+
+The Core 3 304 (Windows 11, 1 P-core + 4 low-power E-cores, 12 GB
+LPDDR5X, clang 23.1.2 avx2/avxvnni) times its cores at start 0.373-0.376
+ms against 0.486, 1.30x, on PN_CAL_UNEQUAL itself, so the start verdict is
+"5 fast of 5, not pinned" in some runs and "1 fast of 5, pinned" in others
+(fed5fa1, wcl.ps1 -Pinfer, bench-db/results-DESKTOP-9BULFME-wcl-fed5fa1.txt).
+The running verdict reads P 1.00 against E 0.47-0.55 and pins the P-core
+first at 208-246 ms either way. `bench` prefill was bimodal on that start:
+llama-3.2-1b 236-246 tok/s where it printed "raced on 0 untimed chunks",
+341-349 where it printed "raced on 3"; gemma-4-e2b 118 against 169. On an
+"all fast" start there is no race to run untimed (pn_prompt_probing is
+false), the verdict changes inside the timed prefill, and the race it sets
+off runs there, its lap on the one P-core 956-1051 ms against 351-391 on
+five (PN_POOL_STATS).
+
+`bench` now runs its untimed chunks until the race is decided and the
+running verdict is settled (pn_pool_settled: PN_RANK_HOLD_JOBS measured jobs
+read, none holding a new verdict), and starts the ids over when the verdict
+changes in them, so that the race it sets off runs on the positions a right
+start's would (on storage1 a verdict that changed five chunks in put the
+race's laps at positions 640-1152, where the pool wins smollm2-135m's
+chunks, and picked the pool). The line now says "settled on N untimed
+chunks". The timed prefill starts from a reset context as before, so the
+bits are the same.
+
+The 304, five rounds of base (d91f432) / new, each plain and with
+`PN_RANK_EQUAL_START=1`, llama-3.2-1b, `bench --no-warm --draft 0`,
+PN_POOL_STATS=1, prefill tok/s with the start verdict:
+
+| arm | prefill median [range] | starts "5 fast" |
+|---|---|---|
+| base plain | 340.8 [234.4-345.8] | 1 of 5 (the 234.4) |
+| base, equal start | 231.7 [225.3-235.4] | 5 of 5 |
+| new plain | 341.7 [340.1-345.0] | 1 of 5 (the 340.1) |
+| new, equal start | 343.3 [339.8-345.2] | 5 of 5 |
+
+Decode 44.7-45.3 tok/s in every arm. The new bench settles on 3 chunks
+after a right start and 4 after a wrong one.
+
+`-t 1` had pn_pool_fast() at 0 (pn_pool_start set no fast count where
+calibrate does not run), so the prompt "raced" one worker against one on
+five untimed chunks and decode probed a (0, 0) pair for 16 untimed tokens
+(the 304, base); it is 1 now, and bench says 0 chunks and 1 token.
