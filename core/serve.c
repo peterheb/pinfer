@@ -66,22 +66,6 @@
  * context, already most of what a small board runs with. */
 #define MAX_IMG    8
 
-/* Reasoning tokens a request gets when it asked for an effort level, the file
- * carries no gen.think.budget and the client named no think_budget of its own.
- * Medium; low halves it and high doubles it.
- *
- * A budget is a cut, not a target: the model is never told it, so a budget of
- * B is the model's own trace truncated at B and closed for it. Measured that
- * way on every file that reasons (README, "How long the medium budget is"),
- * the old 384 cost 3 to 14 points of accuracy against the trace left to run,
- * and on Qwen3.5 a cut that early answered worse than not thinking at all.
- * The files' own budgets run 2048 to 6144, nine of seventeen at 6144, and
- * 6144 is the one point on the grid where no measured file is distinguishable
- * from its trace run to 8192 (the furthest, Spark-X2.5-4B, 3.3 points short at
- * t -1.8; the median 0.4). At 4096 Spark-X2.5-4B is 5.6 short and Qwen3.5-2B
- * 3.4, so a file nobody has measured gets the larger. */
-#define PN_THINK_BUDGET 6144
-
 typedef struct { char *p; size_t n, cap; } sbuf;
 
 /* One client socket and the request being read out of it. */
@@ -1175,8 +1159,8 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
      * smaller. Half is the rule JSON mode already applies to any budget
      * (think_budget in core/generate.c), and it is what keeps the larger
      * medium budgets from bringing back the empty content a budget exists
-     * to prevent: high effort on a long reasoner is more than `serve`'s
-     * default 4096-token context holds at all. A think_budget the client
+     * to prevent where the context is short: one set with -c, or one
+     * pn_ctx_default shrank to fit the board. A think_budget the client
      * named itself is taken as asked. */
     if (r.effort_budget) {
         int room = (int)c->max_ctx - n;
@@ -2373,7 +2357,7 @@ static void serve_head(server *sv) {
 
 int pn_serve_main(int argc, char **argv) {
     const char *model_path = NULL, *host = "127.0.0.1";
-    int port = 8000, ctx = 4096, n_predict = -1, warm = 1, reuse = 1;
+    int port = 8000, ctx = 0, n_predict = -1, warm = 1, reuse = 1;
     int draft = PN_DRAFT_DEFAULT, image_tokens = 0;
     const char *dflt_lora = NULL, *dflt_steer = NULL;
     float dflt_scale = 1.0f;
@@ -2404,7 +2388,9 @@ int pn_serve_main(int argc, char **argv) {
         fprintf(stderr, "usage: pinfer serve <model.pnf> [-p port] [-c ctx] [-t threads]"
                         " [-n max] [--no-warm] [--no-cache] [--draft K]\n"
                         "       [--lora F.pna] [--steer F.pnv [--steer-scale K]] [--image-tokens N]\n"
-                        "\n-n is the default cap on a request without max_tokens; the default\n"
+                        "\n-c defaults to room for high-effort reasoning on a file that reasons,\n"
+                        "else 4096, held to what this machine's memory fits.\n"
+                        "-n is the default cap on a request without max_tokens; the default\n"
                         "is -1, meaning whatever is left of the context.\n"
                         "--no-cache prefills every request from zero instead of reusing the\n"
                         "prefix the context already holds.\n"
@@ -2426,7 +2412,9 @@ int pn_serve_main(int argc, char **argv) {
     pn_vision_set_budget(&m, (uint32_t)image_tokens);
     /* a server should never make its first request pay for the disk read */
     double mbs = warm ? pn_model_prefault(&m) : 0.0;
-    pn_ctx *c = pn_ctx_new(&m, (uint32_t)ctx);
+    /* -c, or the file's and the board's (pn_ctx_default): high effort's
+     * reasoning where it fits, 4096 for a file that does not reason */
+    pn_ctx *c = pn_ctx_new(&m, ctx ? (uint32_t)ctx : pn_ctx_default(&m, 4096));
 
     server sv;
     memset(&sv, 0, sizeof sv);

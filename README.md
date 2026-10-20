@@ -919,6 +919,47 @@ left for the reply (the context after the prompt, or max_tokens), so a large
 budget cannot leave the content empty; a `think_budget` the client names
 itself is taken as asked.
 
+**How long a context is.** Without `-c`, the file and the board decide it
+(`pn_ctx_default`, `core/model.c`), for `serve` and for `run` and `chat`
+alike. A file that reasons gets room for high effort: twice its medium budget,
+plus 4096 for the prompt and the answer, so 16384 at a budget of 6144 and
+10240 at Gemma 4's 3072. A file that does not reason keeps what it always had,
+4096 under `serve` and 8192 on the command line. Then the board: the KV cache
+is f16 and mapped lazily, so a short chat costs only its own length, but a long
+trace touches all of it. At load, the cache at that length, the whole file and
+400 MB for the rest of the process and the kernel's slack have to fit what the
+OS calls available. Where they don't, the context shrinks to what does, never
+below 4096, and one stderr line gives the numbers. The cost per token comes
+from the engine's own layer geometry, so a hybrid keeps its whole context
+where a dense file the same size gets cut. `serve` on pi5c, a 4 GB Pi 5 with
+3.95 GB available after warming the file (2026-10-20, each file carrying its
+`gen.think.budget` as `gendefaults` writes it):
+
+| file | file | KV / token | budget | wants | gets | why |
+|---|---|---|---|---|---|---|
+| Qwen3.5-4B | 3.11 GB | 32 KB | 6144 | 16384 | **12288** | 0.54 GB of cache at 16384; 0.41 GB is left |
+| K2-Horizon-3.7B | 3.29 GB | 144 KB | 6144 | 16384 | **4096** | 2.43 GB at 16384, 0.24 left: the floor, and a long reply may swap |
+| Gemma 4 E2B | 3.39 GB | 6 KB | 3072 | 10240 | 10240 | three of its 35 layers grow: 63 MB at 10240 |
+| Spark-X2.5-4B | 2.68 GB | 36 KB | 6144 | 16384 | 16384 | 0.60 GB fits |
+| Granite 4.2-3b | 2.36 GB | 80 KB | 6144 | 16384 | **14080** | 1.35 GB at 16384, 1.18 left |
+| SmolLM3-3B | 2.02 GB | 72 KB | 4096 | 12288 | 12288 | 0.91 GB fits |
+| Qwen3.5-2B | 1.91 GB | 12 KB | 6144 | 16384 | 16384 | |
+| LFM2.5-2.6B | 1.65 GB | 16 KB | 2048 | 8192 | 8192 | |
+| MiniCPM5-2B | 1.56 GB | 42 KB | 6144 | 16384 | 16384 | |
+| Llama-3.2-3B | 2.12 GB | 112 KB | - | 4096 | 4096 | does not reason |
+| SmolLM2-1.7B | 1.12 GB | 192 KB | - | 4096 | 4096 | does not reason |
+
+The available figure moves between loads (3.83 to 3.97 GB on pi5c that day),
+so the shrunk lengths move by a few hundred tokens. The 400 MB is measured:
+Granite 4.2-3b at high effort held 101 MB of anonymous memory beyond its cache
+rows, and with 285 MB of MemAvailable left over the kernel had begun to swap
+(457 pages in the run). With the reserve at 400 MB, the same file loaded after
+the page cache was dropped got 13568, and a high-effort request with a
+12688-token prompt filled 13253 of them: the budget was held to 440 of the 880
+left, and the answer came back in 565 tokens, 995 s in all (prefill 823 s),
+peaking at 3.47 GB resident (1.16 GB of it the cache and the rest of the
+process, 2.30 GB the file) with no page swapped out.
+
 **Markdown on a terminal.** When stdout is a terminal, the chat and one-shot
 answers go through `core/mdterm.c`, which turns the Markdown models write
 into terminal styles as the tokens arrive:
