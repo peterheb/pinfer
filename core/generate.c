@@ -89,8 +89,8 @@ static float *gen_forward(pn_gen *g, const int32_t *toks, uint32_t n) {
 #define MARK_MAX 8
 
 typedef struct pn_think {
-    int32_t open[MARK_MAX], close[MARK_MAX], tail[MARK_MAX];
-    int     n_open, n_close, n_tail;
+    int32_t open[MARK_MAX], close[MARK_MAX], close_alt[MARK_MAX], tail[MARK_MAX];
+    int     n_open, n_close, n_close_alt, n_tail;
     int     i_tail;               /* how much of the tail has come since the open */
     int     budget;
     int     in_block, n_block;
@@ -134,7 +134,7 @@ static int classify(pn_think *t, int32_t tok) {
         if (tok == t->tail[t->i_tail]) { t->i_tail++; t->n_recent = 0; return PN_TOK_MARK; }
         t->i_tail = t->n_tail;
     }
-    if (suffix_is(t, t->close, t->n_close)) {
+    if (suffix_is(t, t->close, t->n_close) || suffix_is(t, t->close_alt, t->n_close_alt)) {
         t->in_block = 0; t->n_recent = 0;
         return PN_TOK_MARK;
     }
@@ -175,6 +175,8 @@ void pn_gen_set_think(pn_gen *g, const pn_think_spec *sp, int budget) {
     t->n_close = pn_tok_encode(tk, sp->close, -1, t->close, MARK_MAX);
     if (t->n_open > MARK_MAX) t->n_open = MARK_MAX;
     if (t->n_close > MARK_MAX) t->n_close = MARK_MAX;
+    if (sp->close_alt) t->n_close_alt = pn_tok_encode(tk, sp->close_alt, -1, t->close_alt, MARK_MAX);
+    if (t->n_close_alt > MARK_MAX) t->n_close_alt = MARK_MAX;
     t->in_block = t->seen = sp->prompt_opens;
     t->budget = budget;
     /* built whatever the budget, because JSON mode sets one of its own

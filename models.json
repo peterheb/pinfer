@@ -13,7 +13,8 @@
     "quality.ppl_vs_f32_pct": "Perplexity cost of this quantization against an f32 build of the same weights. null = never measured for this model.",
     "quality.retrieval_top1_same_as_fp32_pct": "An embedder: the share of tests/stsbcheck.py --retrieval queries whose top document is the fp32 checkpoint's.",
     "build.vision": "A file with an image encoder: the tower's own weight type, the image-token budget the file carries (v.max_tokens, which --image-tokens overrides), the tower's bytes, and the reason, from tests/visionsample.py's paired nll and changed answers against an f32 tower. null = no tower in the file.",
-    "sampling": "The sampling defaults the file carries as gen.* params (and gen.think.* for a thinking request), read back by `pinfer info` and applied by the engine when the user gives none; `source` is the card passage or generation_config.json each came from. Every chat file carries a repeat and a presence value: 1.0 and 0 where the card names none, so no file inherits an engine-wide penalty by omission (2026-10-18). null = an embedder or reranker, which never samples. The repetition penalty is not applied inside a reasoning block, whatever the value (README, 'Reasoning and the repetition penalty', measured 2026-10-18)."
+    "sampling": "The sampling defaults the file carries as gen.* params (and gen.think.* for a thinking request), read back by `pinfer info` and applied by the engine when the user gives none; `source` is the card passage or generation_config.json each came from. Every chat file carries a repeat and a presence value: 1.0 and 0 where the card names none, so no file inherits an engine-wide penalty by omission (2026-10-18). null = an embedder or reranker, which never samples. The repetition penalty is not applied inside a reasoning block, whatever the value (README, 'Reasoning and the repetition penalty', measured 2026-10-18).",
+    "think_budget": "gen.think.budget, the reasoning tokens reasoning_effort medium gets before the engine closes the block (low halves it, high doubles it). Measured by cutting the file's own unbounded traces: the smallest B on the grid 256..6144 within one point of the trace run to 8192 and |t| < 2 apart, paired, pooled over GSM8K, MATH-500 and ARC-Challenge slices (docs/think-budget/README.md). Accuracies are percent; absent = the file does not reason, or does not chat."
   },
   "models": [
     {
@@ -250,6 +251,10 @@
         },
         "thinking": null,
         "source": "Gemma 4 card, 'Sampling Parameters': 'Use the following standardized sampling configuration across all use cases: temperature=1.0, top_p=0.95, top_k=64'; generation_config.json says the same. No penalty named, so repeat 1.0, presence 0."
+      },
+      "think_budget": {
+        "medium": 3072,
+        "reason": "3072: 90.1 against 90.4 run to 8192 (-0.3, t -1.3), thinking off 87.6; 384 gave 86.7. Reasoning median 524, p90 2193 tokens; 855 spent on average at 3072."
       }
     },
     {
@@ -334,6 +339,10 @@
         },
         "thinking": null,
         "source": "Gemma 4 card, 'Sampling Parameters': the same as E2B."
+      },
+      "think_budget": {
+        "medium": 3072,
+        "reason": "3072: 92.2 against 92.8 run to 8192 (-0.6, t -1.7), thinking off 87.0; 384 gave 89.8. Reasoning median 474, p90 1640 tokens; 667 spent on average at 3072."
       }
     },
     {
@@ -554,6 +563,10 @@
         },
         "thinking": null,
         "source": "Granite 4.2 card, 'Generation Parameters': 'Use temperature=1.0 and top_p=0.95 across all tasks and serving backends, including general chat, reasoning, and tool calling'; generation_config.json says the same. No penalty named, so repeat 1.0, presence 0."
+      },
+      "think_budget": {
+        "medium": 6144,
+        "reason": "6144: 92.2 against 92.7 run to 8192 (-0.4, t -1.4), thinking off 80.9; 384 gave 81.7. Reasoning median 669, p90 6214 tokens; 1667 spent on average at 6144."
       }
     },
     {
@@ -630,6 +643,10 @@
         },
         "thinking": null,
         "source": "Granite 4.2 card, 'Generation Parameters': the same as the 3B."
+      },
+      "think_budget": {
+        "medium": 6144,
+        "reason": "6144: 94.2 against 94.9 run to 8192 (-0.7, t -1.7), thinking off 86.6; 384 gave 84.6. Reasoning median 1062, p90 7464 tokens; 2045 spent on average at 6144."
       }
     },
     {
@@ -698,6 +715,10 @@
         },
         "thinking": null,
         "source": "K2-Horizon-0.9B card: 'Recommended settings: reasoning_effort=high, temperature=0.6, top_p=0.95, and at least 32,768 output tokens', and 'Sampling parameters. temperature=0.6, top_p=0.95'. generation_config.json carries only token ids. No penalty named, so repeat 1.0, presence 0. Before 2026-10-18 this file carried no gen.* at all (the third-party GGUF's template id was not mapped to the card)."
+      },
+      "think_budget": {
+        "medium": 4096,
+        "reason": "4096: 78.6 against 78.7 run to 8192 (-0.1, t -0.6); 384 gave 66.1. Reasoning median 344, p90 1382 tokens; 603 spent on average at 4096."
       }
     },
     {
@@ -773,6 +794,10 @@
         },
         "thinking": null,
         "source": "K2-Horizon-3.7B card: 'Recommended settings: reasoning_effort=high, temperature=1.0, top_p=0.95, and at least 32,768 output tokens'. generation_config.json carries only token ids. No penalty named, so repeat 1.0, presence 0."
+      },
+      "think_budget": {
+        "medium": 6144,
+        "reason": "6144: 93.3 against 93.8 run to 8192 (-0.4, t -1.4); 384 gave 87.3. Reasoning median 116, p90 1019 tokens; 469 spent on average at 6144."
       }
     },
     {
@@ -1059,6 +1084,10 @@
         },
         "thinking": null,
         "source": "LFM2.5-2.6B card, 'Generation parameters': temperature 0.1, top_k 50, repetition_penalty 1.1 (generation_config.json says the same). The model always reasons, so one set covers the block and the answer."
+      },
+      "think_budget": {
+        "medium": 2048,
+        "reason": "2048: 62.6 against 63.1 run to 8192 (-0.6, t -1.2); 384 gave 55.4. Reasoning median 346, p90 2486 tokens; 643 spent on average at 2048."
       }
     },
     {
@@ -1681,6 +1710,10 @@
           "top_p": 0.95
         },
         "source": "MiniCPM5-1B card, sampling table: Think temperature 0.9, top_p 0.95; No Think temperature 0.7, top_p 0.95. No penalty named, so repeat 1.0, presence 0."
+      },
+      "think_budget": {
+        "medium": 6144,
+        "reason": "6144: 67.6 against 68.0 run to 8192 (-0.4, t -0.7), thinking off 51.9; 384 gave 56.3. Reasoning median 1694, p90 8192 tokens; 2606 spent on average at 6144."
       }
     },
     {
@@ -1757,6 +1790,10 @@
         },
         "thinking": null,
         "source": "MiniCPM5-2B card: 'We recommend using the following sets of sampling parameters for generation: temperature=1.0, top_p=0.95, min_p=0.0' (generation_config.json: 1.0, 0.95). The card's 'if you encounter repetitive outputs, try repetition_penalty=1.05' is a remedy, not the recommendation, so repeat 1.0 and the user adds --repeat 1.05 when they see one. Before 2026-10-18 the file carried no gen.repeat and so inherited the engine's 1.05, which never closed its think block on 'how do I make vanilla ice cream?' (seed 1, 2500 tokens) where 1.0 closed it at 961."
+      },
+      "think_budget": {
+        "medium": 6144,
+        "reason": "6144: 92.2 against 92.7 run to 8192 (-0.4, t -1.4), thinking off 81.0; 384 gave 83.3. Reasoning median 1080, p90 6567 tokens; 1923 spent on average at 6144."
       }
     },
     {
@@ -1979,6 +2016,10 @@
           "repeat": 1
         },
         "source": "Qwen3.5-0.8B card, 'Best Practices': non-thinking text tasks temperature 1.0, top_p 1.0, top_k 20, min_p 0, presence_penalty 2.0, repetition_penalty 1.0; thinking text tasks temperature 1.0, top_p 0.95, top_k 20, min_p 0, presence_penalty 1.5, repetition_penalty 1.0."
+      },
+      "think_budget": {
+        "medium": 4096,
+        "reason": "4096: 49.7 against 50.4 run to 8192 (-0.8, t -0.7), thinking off 43.9; 384 gave 36.6. Reasoning median 8192, p90 8192 tokens; 3983 spent on average at 4096."
       }
     },
     {
@@ -2069,6 +2110,10 @@
           "repeat": 1
         },
         "source": "Qwen3.5-2B card, 'Best Practices': the same two rows as the 0.8B."
+      },
+      "think_budget": {
+        "medium": 6144,
+        "reason": "6144: 76.6 against 77.9 run to 8192 (-1.3, t -1.4), thinking off 72.2; 384 gave 64.1. Reasoning median 7835, p90 8192 tokens; 4811 spent on average at 6144."
       }
     },
     {
@@ -2160,6 +2205,10 @@
           "repeat": 1
         },
         "source": "Qwen3.5-4B card, 'Best Practices': instruct (non-thinking) general tasks temperature 0.7, top_p 0.8, top_k 20, min_p 0, presence_penalty 1.5, repetition_penalty 1.0; thinking general tasks temperature 1.0, top_p 0.95, top_k 20, min_p 0, presence_penalty 1.5, repetition_penalty 1.0."
+      },
+      "think_budget": {
+        "medium": 6144,
+        "reason": "6144: 93.6 against 93.6 run to 8192 (+0.0, t 0.0), thinking off 90.4; 384 gave 81.6. Reasoning median 2885, p90 8192 tokens; 3242 spent on average at 6144."
       }
     },
     {
@@ -2252,6 +2301,10 @@
           "repeat": 1
         },
         "source": "Qwen3.5-9B card, 'Best Practices': the same two rows as the 4B."
+      },
+      "think_budget": {
+        "medium": 6144,
+        "reason": "6144: 94.8 against 95.7 run to 8192 (-0.8, t -1.9), thinking off 94.2; 384 gave 86.2. Reasoning median 2631, p90 8192 tokens; 3171 spent on average at 6144."
       }
     },
     {
@@ -2329,6 +2382,10 @@
         },
         "thinking": null,
         "source": "MiMo-V2.6-Distill-Qwen-9B generation_config.json: temperature 0.6, top_p 0.95, top_k 20. The card recommends nothing beyond it and names no penalty, so repeat 1.0 and presence 0 (transformers' own defaults)."
+      },
+      "think_budget": {
+        "medium": 4096,
+        "reason": "4096: 92.3 against 92.8 run to 8192 (-0.5, t -0.8), thinking off 87.8; 384 gave 88.3. Reasoning median 179, p90 2860 tokens; 694 spent on average at 4096."
       }
     },
     {
@@ -2621,6 +2678,10 @@
         },
         "thinking": null,
         "source": "SmolLM3 card: 'We recommend setting temperature=0.6 and top_p=0.95 in the sampling parameters'; generation_config.json says the same. No penalty named, so repeat 1.0, presence 0."
+      },
+      "think_budget": {
+        "medium": 4096,
+        "reason": "4096: 91.0 against 91.7 run to 8192 (-0.7, t -1.9), thinking off 68.0; 384 gave 83.2. Reasoning median 677, p90 3844 tokens; 1230 spent on average at 4096."
       }
     },
     {
@@ -2696,6 +2757,10 @@
         },
         "thinking": null,
         "source": "Spark-X2.5 card: 'The recommended sampling parameters for Spark-X2.5 are temperature=1.0, top_p=0.95, and top_k=-1' (all evaluations in thinking mode); generation_config.json adds repetition_penalty 1.0 and presence_penalty 0. top_k -1 is written as 0 (off)."
+      },
+      "think_budget": {
+        "medium": 4096,
+        "reason": "4096: 84.2 against 85.0 run to 8192 (-0.8, t -0.4), thinking off 71.7; 384 gave not measured. Reasoning median 725, p90 8192 tokens; 1579 spent on average at 4096."
       }
     },
     {
@@ -2772,6 +2837,10 @@
         },
         "thinking": null,
         "source": "Spark-X2.5 card: as the 1.7B."
+      },
+      "think_budget": {
+        "medium": 6144,
+        "reason": "6144: 90.0 against 93.3 run to 8192 (-3.3, t -1.8), thinking off 85.6; 384 gave not measured. Reasoning median 454, p90 8192 tokens; 1683 spent on average at 6144."
       }
     }
   ]

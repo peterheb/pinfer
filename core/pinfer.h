@@ -878,6 +878,8 @@ typedef struct {
                               * before its reasoning, which is scaffolding and
                               * neither (Gemma 4's "thought\n"); NULL for none */
     const char *close;
+    const char *close_alt;   /* a second marker that also ends the block, or
+                              * NULL (K2-Horizon's, see pn_chat_think_spec) */
     const char *force_pre;   /* fed in front of the close marker on a timeout */
     const char *force_post;  /* and after it, before the answer */
     int         prompt_opens;

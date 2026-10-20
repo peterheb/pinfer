@@ -68,8 +68,19 @@
 
 /* Reasoning tokens a request gets when it asked for an effort level, the file
  * carries no gen.think.budget and the client named no think_budget of its own.
- * Medium; low halves it and high doubles it. */
-#define PN_THINK_BUDGET 384
+ * Medium; low halves it and high doubles it.
+ *
+ * A budget is a cut, not a target: the model is never told it, so a budget of
+ * B is the model's own trace truncated at B and closed for it. Measured that
+ * way on every file that reasons (README, "How long the medium budget is"),
+ * the old 384 cost 3 to 14 points of accuracy against the trace left to run,
+ * and on Qwen3.5 a cut that early answered worse than not thinking at all.
+ * The files' own budgets run 2048 to 6144, nine of seventeen at 6144, and
+ * 6144 is the one point on the grid where no measured file is distinguishable
+ * from its trace run to 8192 (the furthest, Spark-X2.5-4B, 3.3 points short at
+ * t -1.8; the median 0.4). At 4096 Spark-X2.5-4B is 5.6 short and Qwen3.5-2B
+ * 3.4, so a file nobody has measured gets the larger. */
+#define PN_THINK_BUDGET 6144
 
 typedef struct { char *p; size_t n, cap; } sbuf;
 
@@ -289,7 +300,8 @@ static void send_error(int fd, const char *status, const char *extra, const char
 typedef struct {
     int stream, echo, want_lp, top_lp, full_logits, thinking, max_tok, n_stop;
     int think_budget, draft, json_mode, strict;
-    pn_json_node *schema;     /* response_format.json_schema.schema, or NULL */
+    int effort_budget;        /* think_budget came from reasoning_effort */
+    pn_json_node *schema;    /* response_format.json_schema.schema, or NULL */
     const char *stop[MAX_STOP];
     const char *steer, *lora, *effort;
     float steer_scale;
@@ -386,6 +398,7 @@ static void req_parse(pn_json_doc *d, pn_json_node *root, const server *sv, req 
         float base = pn_gen_default(sv->m, 1, "budget", PN_THINK_BUDGET, NULL);
         r->think_budget = (int)(!strcmp(r->effort, "low")  ? base / 2
                               : !strcmp(r->effort, "high") ? base * 2 : base);
+        r->effort_budget = 1;
     }
     /* prompt lookup, per request: 0 turns it off for this one answer */
     r->draft = (int)pn_json_num(d, root, "draft", sv->draft);
@@ -1156,6 +1169,20 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     /* Watching the reasoning block is what splits reasoning_content from
      * content, and what a think_budget needs; /v1/completions has no template
      * and so no block. */
+    /* A budget read off the file is sized for the model, not for this
+     * request, so it may take at most half of what is left for the reply:
+     * the room in the context after the prompt, or max_tokens where that is
+     * smaller. Half is the rule JSON mode already applies to any budget
+     * (think_budget in core/generate.c), and it is what keeps the larger
+     * medium budgets from bringing back the empty content a budget exists
+     * to prevent: high effort on a long reasoner is more than `serve`'s
+     * default 4096-token context holds at all. A think_budget the client
+     * named itself is taken as asked. */
+    if (r.effort_budget) {
+        int room = (int)c->max_ctx - n;
+        if (r.max_tok > 0 && r.max_tok < room) room = r.max_tok;
+        if (r.think_budget > room / 2) r.think_budget = room / 2 > 1 ? room / 2 : 1;
+    }
     pn_think_spec th;
     if (chat_mode && pn_chat_think_spec(m->chat_id, r.thinking, r.effort, &th)) {
         th.prompt_opens = pn_chat_prompt_opens(ch, &th);
