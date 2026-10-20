@@ -1717,3 +1717,99 @@ pool's total over the process:
 
 Kept. At width 72 every B is under every A (attention -29% on the
 medians). At 64 the spread on this box is wider than any difference.
+
+# 2026-10-20 — the Windows x64 exe: MSYS2 gcc 16.2 against llvm-mingw clang 23
+
+Tree `6b19283`, unchanged; only the compiler differs. The shipped
+`make win_x64` is llvm-mingw 20260922's clang 23.1.2. The other build is
+the same Makefile run under MSYS2 UCRT64 on the Core 3 304 with
+`CC=gcc WINDRES=windres` (gcc 16.2.0 Rev6): the same -O3, -flto=auto,
+-mavx2 -mfma -mf16c and both VPDPBUSD objects, plus the
+`-finline-limit=3000` the probe takes for gcc and drops for clang.
+
+| # | hypothesis |
+|---|---|
+| g1 | **gcc 16 builds a faster pinfer.exe than clang 23.** A sibling C project's Windows exe ran 20% faster built with MSYS2 gcc 16.2 than with a mingw gcc 13 cross-build, on a 9950X. Predict: decode level (it is bandwidth: the file's bytes over membw), prefill within the spread or a few percent either way, since the panel is intrinsics either compiler schedules and the 20% was gcc 13 against gcc 16, not clang |
+
+Bits. Both builds pass `tests/kcheck` (0 failures; on the 9950X its 441
+lines differ in one, the rope sweep's worst relative error, 5.4e-16 against
+6e-16; the int8 dot paths, maddubs and both VPDPBUSD forms, 0 values
+differ on both CPUs). `pinfer logits` on llama-3.2-1b, qwen3.5-0.8b and
+gemma-4-e2b prints the same bytes from the clang and the gcc 16 exe. The
+gcc 16 exe also passes the `win_x64_check` set, run by hand on the 9950X
+(fp16check, kcheck, mdcheck, decidecheck, isacheck on pinfer.exe and
+kcheck.exe, snapcheck on qwen3.5-0.8b, jsoncheck on smollm2-360m and
+qwen3.5-0.8b, toolcheck on qwen3.5-0.8b): 0 failures. `tests/isabench` is
+aarch64 inline asm and does not build for x86-64, so kcheck is the
+compiler check here.
+
+Build. gcc 16 (UCRT) builds with 0 warnings. The one friction is
+`WINDRES`, which the Makefile derives by replacing `clang` in `CC`: with
+`CC=gcc` it comes out `gcc`, so it has to be named. Ubuntu's mingw gcc 13
+(`x86_64-w64-mingw32-gcc-posix`, msvcrt) builds with 26 `-Wformat`
+warnings, all `%zu`, and its logits differ from the other two in the
+printed bytes.
+
+Timing: `pinfer bench` (512 prompt, 64 decode tokens), default threads,
+native .exe files, one model at a time, clang then gcc per model (A B A B).
+Medians, (min-max), tok/s.
+
+The 304 (Core 3 304, 1P + 4 LP-E, avxvnni chosen; Balanced scheme as
+found; tasklist and typeperf idle, 0-6%, before each run). Eight rounds:
+
+| file | phase | clang 23 | gcc 16 | gcc/clang |
+|---|---|---|---|---|
+| llama-3.2-1b | prefill | 337.6 (325.0-341.5) | 340.9 (338.0-348.2) | +1.0% |
+| llama-3.2-1b | decode | 42.0 (40.9-43.1) | 42.0 (41.6-42.6) | -0.1% |
+| qwen3.5-0.8b | prefill | 517.0 (510.7-533.0) | 499.1 (411.2-515.8) | -3.5% |
+| qwen3.5-0.8b | decode | 54.7 (52.2-55.7) | 53.9 (23.6-55.3) | -1.5% |
+| gemma-4-e2b | prefill | 162.1 (156.6-163.5) | 157.3 (138.2-158.3) | -3.0% |
+| gemma-4-e2b | decode | 19.1 (19.0-19.4) | 19.2 (19.1-19.3) | +0.3% |
+
+(The 411.2 / 23.6 pair is one disturbed gcc run in round 2; the 138.2 one
+gcc run in round 8. Rounds 4-8 alone: gemma prefill 162.2 (161.6-163.5)
+against 157.9 (138.2-158.3), every gcc run under every clang run.)
+
+The desktop (9950X, avx512vnni chosen, Windows idle at 1.5%, WSL load
+0.1). Six rounds; gcc 13 as a third column in the last three:
+
+| file | phase | clang 23 | gcc 16 | gcc/clang | gcc 13 (n=3) |
+|---|---|---|---|---|---|
+| llama-3.2-1b | prefill | 1814.7 (1766.0-1914.1) | 1754.7 (1717.8-2003.4) | -3.3% | 1781.8 (1670.8-1891.6) |
+| llama-3.2-1b | decode | 83.2 (83.1-83.9) | 84.0 (83.3-84.4) | +0.8% | 82.8 (82.4-83.2) |
+| qwen3.5-0.8b | prefill | 2550.3 (2428.5-2707.4) | 2483.8 (2255.7-2749.9) | -2.6% | 2245.2 (2242.7-2260.4) |
+| qwen3.5-0.8b | decode | 97.2 (96.7-98.2) | 97.7 (92.6-99.3) | +0.4% | 97.8 (97.4-98.0) |
+| gemma-4-e2b | prefill | 849.7 (823.0-914.4) | 816.8 (784.3-864.5) | -3.9% | 862.9 (859.3-871.8) |
+| gemma-4-e2b | decode | 35.8 (35.5-36.1) | 36.0 (35.7-36.1) | +0.6% | 36.2 (36.1-36.2) |
+
+Where: the int8 gemm, split by forcing the path (`PN_I8_DOT`, A B A B, three
+rounds each). The plain AVX2 object (maddubs, built with -mavx2 only) is
+faster from gcc; the two VPDPBUSD objects are faster from clang:
+
+| box | file | path | clang prefill | gcc prefill | gcc/clang |
+|---|---|---|---|---|---|
+| 304 | llama-3.2-1b | maddubs | 248.4 (247.9-251.2) | 272.8 (268.0-274.9) | +9.8% |
+| 304 | gemma-4-e2b | maddubs | 118.2 (118.0-120.2) | 120.7 (120.6-121.6) | +2.1% |
+| 9950X | llama-3.2-1b | maddubs | 1407.9 (1381.0-1527.5) | 1506.2 (1427.5-1521.2) | +7.0% |
+| 9950X | gemma-4-e2b | maddubs | 654.0 (623.1-671.9) | 690.2 (685.3-697.7) | +5.5% |
+| 9950X | gemma-4-e2b | avxvnni | 808.8 (760.3-840.1) | 784.3 (769.4-784.7) | -3.0% |
+| 9950X | gemma-4-e2b | avx512vnni | 893.2 (846.4-907.4) | 846.9 (810.0-863.4) | -5.2% |
+| 9950X | llama-3.2-1b | avx512vnni | 1834.7 (1791.2-1928.5) | 1750.7 (1722.7-1904.6) | -4.6% |
+
+Decode is the same under every path (inside 2.5%, mostly inside the spread).
+
+**g1 rejected.** On the paths the shipped exe takes on the machines it is
+for (avxvnni on Alder Lake-N and the Core 3, avx512vnni on Zen 4/5), gcc 16
+is 3-4% slower in prefill on qwen3.5-0.8b and gemma-4-e2b, level on
+llama-3.2-1b, and level in decode. The sibling project's 20% does not carry
+over: it was gcc 13 against gcc 16, and here clang is already where gcc 16
+is (gcc 13 is 12% under both on qwen3.5-0.8b prefill on the desktop, though
+level or ahead on gemma). The shipped build stays clang.
+
+Lead, not taken: on a CPU without VNNI (Haswell to Comet Lake, Zen 1-3)
+the exe runs the maddubs gemm, and gcc builds that 2-10% faster in
+prefill. That is a difference in how the two compilers schedule the same
+intrinsics in `gemm_i8.c`'s plain object, so the next step is to diff the
+two objects' inner loops (llvm-objdump on each) and, if one form is the
+cause, write it into the source so clang emits it too; measured on a
+non-VNNI AVX2 box, since forcing maddubs on a VNNI CPU is a stand-in.
