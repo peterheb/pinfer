@@ -135,7 +135,11 @@ a { color: var(--accent); }
 .body table { border-collapse: collapse; margin: 0 0 .9em; font-size: .92em; }
 .body th, .body td { border: 1px solid var(--line); padding: .3em .6em; text-align: left; }
 .body th { background: var(--bg-2); }
-.body .katex-display { overflow-x: auto; overflow-y: hidden; margin: .5em 0 .9em; }
+/* overflow-x: auto makes the box clip vertically too, at KaTeX's tight line
+   box, and at 125% display scaling a display fraction's numerator rounds past
+   it (the 9 of \frac{9}{5} lost its top, Chromium); the padding moves the
+   clip clear of the glyphs, the margin gives the space back */
+.body .katex-display { overflow-x: auto; overflow-y: hidden; padding: .3em 0; margin: .2em 0 .6em; }
 .cursor::after { content: ""; display: inline-block; width: .55em; height: 1em; vertical-align: -.15em;
   background: var(--fg); border-radius: 2px; margin-left: 2px; animation: blink 1s steps(2) infinite; }
 @keyframes blink { to { visibility: hidden; } }
@@ -412,9 +416,11 @@ function md(src) {
     } else if ((m = l.match(/^(#{1,6})\s+(.*)/))) {
       flush(); const n = Math.min(m[1].length, 3); out.push(`<h${n}>` + inline(m[2]) + `</h${n}>`); i++;
     } else if (/^\s*([-*+]|\d+\.)\s+/.test(l)) {
-      flush(); const ol = /^\s*\d+\./.test(l); const items = [];
+      // an ordered list keeps the number it starts at, as CommonMark does: a
+      // model's steps split by display math are three lists, 1. 2. 3., not 1. 1. 1.
+      flush(); const ol = /^\s*\d+\./.test(l), start = ol ? parseInt(l, 10) : 1; const items = [];
       while (i < lines.length && (m = lines[i].match(/^\s*(?:[-*+]|\d+\.)\s+(.*)/))) items.push("<li>" + inline(m[1]) + "</li>"), i++;
-      out.push((ol ? "<ol>" : "<ul>") + items.join("") + (ol ? "</ol>" : "</ul>"));
+      out.push((ol ? (start !== 1 ? `<ol start="${start}">` : "<ol>") : "<ul>") + items.join("") + (ol ? "</ol>" : "</ul>"));
     } else if (l.startsWith("&gt;")) {
       flush(); const q = [];
       while (i < lines.length && lines[i].startsWith("&gt;")) q.push(lines[i++].replace(/^&gt;\s?/, ""));
