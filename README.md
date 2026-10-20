@@ -1744,7 +1744,12 @@ is 0 mismatches over 19 cases, and over 22 with `--think both`, and
 forced generations at temperature 1.0, 11 calls, all valid). Its
 config writes `"_name_or_path": ""`, and that empty string used to become
 the file's name; the converter now falls back to the directory's name.
-It fits an 8 GB board and not a 4 GB one.
+It fits an 8 GB board and not a 4 GB one. On an Intel Core 3 304 mini PC
+(Windows x64, 11.8 GB, the signed exe of `1924939`), `pinfer bench -c 2048`
+with the page cache warm gave 43.2 tok/s prefill, 5.0 decode and 4.7
+through the two-stage head, the better of the two runs that finished (the
+other read 35.3 / 3.8 / 3.7; the box dropped off the network during a
+third, so this is not a settled row).
 
 ## The quantization decision
 
