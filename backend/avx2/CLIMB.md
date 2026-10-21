@@ -1813,3 +1813,75 @@ intrinsics in `gemm_i8.c`'s plain object, so the next step is to diff the
 two objects' inner loops (llvm-objdump on each) and, if one form is the
 cause, write it into the source so clang emits it too; measured on a
 non-VNNI AVX2 box, since forcing maddubs on a VNNI CPU is a stand-in.
+
+# 2026-10-20 — a 512-bit int8 prompt panel for Zen 4 and Zen 5
+
+Tree `4fd3e1f`. The `avx512vnni` object runs VPDPBUSD at ymm width, eight
+weight rows to a vector (PN_PR). Every CPU that takes that path has zmm
+registers and the EVEX encoding at 512 bits as well: Zen 5 desktop (the
+9950X) and Strix Halo (evo1) run a zmm op on full-width datapaths, Zen 4
+(LENNY, Ryzen 7 PRO 8840HS) as two 256-bit halves. The panel's lane is a
+row, so a sixteen-row panel at zmm does per row exactly the integer and
+float operations the eight-row one does, in the same order, and its
+answers are the same bits.
+
+Machines: the 9950X (Zen 5, WSL2, gcc 15.2), evo1 (Ryzen AI Max+ 395,
+Zen 5, Ubuntu, gcc), LENNY (8840HS, Zen 4, Windows 11, llvm-mingw clang 23).
+
+Hypotheses, written before the edit:
+
+| # | hypothesis |
+|---|---|
+| Z1 | **A sixteen-row panel at zmm in the `avx512vnni` object.** Pack sixteen rows `[group of 4 k][16 rows][4 bytes]`, one zmm load a group; one broadcast (an embedded `{1to16}`) and one `VPDPBUSD zmm` per group per column, the scale and min epilogue at zmm. The eight-row ymm panel stays for an eight-row remainder (a dealt piece is a multiple of eight rows, not sixteen), so which rows meet which panel does not change any row's bits. Per sixteen rows the panel issues half the instructions. Predict prefill on the 9950X +15-30% on the four- and six-bit files (the panel is most of a chunk since V1), q8_0 files the same, decode unchanged (it does not use the panel); on LENNY +0-10% (the multiplies cost what they did, only the front end and the epilogue halve) |
+| Z2 | **Nothing else moves.** The `maddubs` and `avxvnni` objects compile to the same inner loops (the row count is a constant in them), so a CPU without AVX-512 takes the path it took. Check: their panel functions' disassembly before and after, and `PN_I8_DOT=avxvnni` / `maddubs` prefill inside the spread of the base binary |
+
+### Bits
+
+The zmm panel's lane is a row, so `tests/kcheck`'s `check_dots` holds it
+to the `maddubs` path as it holds the ymm one. Its case had 13 rows, which
+never fills a sixteen-row panel, so it is now 29 (one zmm panel, one ymm
+panel, five rows over): 216 cases x 5 shapes, 0 values differ. A mutation
+(+1 in the zmm panel's integer seed) fails all 216. `pinfer logits --all
+--json --top 10` digests on smollm2-360m (q8_0), lfm2.5-350m (q4_0),
+minicpm5-1b (q4_k), llama-3.2-1b and qwen3.5-0.8b (q6_k), granite-4.0-1b
+and qwen3.5-4b are the same from the base binary, this one, and this one
+with `PN_I8_DOT=maddubs`. Arithmetic did not change, so no nll.
+
+### Z1 and Z2 measured
+
+The 9950X, WSL2, gcc 15.2, 16 threads, `pinfer bench --no-warm` (PP 512,
+TG 64), base `4fd3e1f` against Z1, five rounds with the order reversed
+every other round, WSL busy under 4% and Windows under 8% before each run.
+Medians (min-max), tok/s:
+
+| file (type) | prefill base | prefill Z1 | | decode base | decode Z1 |
+|---|---|---|---|---|---|
+| smollm2-360m (q8_0) | 4077.1 (3986.8-4224.7) | 4943.6 (4742.8-5023.0) | +21.3% | 137.9 (135.2-139.0) | 138.6 (135.7-139.9) |
+| lfm2.5-350m (q4_0) | 5903.9 (5504.7-6028.7) | 8134.2 (7950.2-8384.3) | +37.8% | 284.6 (264.3-291.8) | 287.6 (282.4-294.3) |
+| minicpm5-1b (q4_k) | 2245.8 (2210.5-2311.8) | 2942.9 (2895.9-3018.8) | +31.0% | 107.5 (99.7-108.2) | 106.5 (106.0-109.4) |
+| llama-3.2-1b (q6_k) | 1652.3 (1626.3-1672.6) | 2183.0 (2139.2-2276.4) | +32.1% | 78.7 (75.1-80.1) | 78.2 (77.1-79.1) |
+| qwen3.5-0.8b (q6_k) | 2281.3 (2222.6-2316.4) | 2782.7 (2681.8-2904.0) | +22.0% | 94.7 (90.9-96.1) | 95.7 (95.0-96.2) |
+| llama-3.2-3b (q6_k) | 600.8 (596.7-612.3) | 821.6 (811.3-855.2) | +36.8% | 29.5 (29.4-30.3) | 29.5 (29.2-30.3) |
+| qwen3.5-4b (q6_k) | 447.1 (441.0-450.2) | 591.1 (586.1-594.8) | +32.2% | 22.5 (22.0-22.8) | 22.4 (22.1-22.9) |
+
+Every Z1 run is over every base run in prefill, on every file. Decode is
+inside its spread on all seven. The gain is above the prediction: the
+nibble and q6_k files +31-38% where the panel is the chunk, the q8_0 and
+the Qwen3.5 0.8B less, since more of their chunk is elsewhere (embedding
+and head width, the delta layers).
+
+**Z2.** The same two binaries forced onto the other paths, three rounds,
+four binaries interleaved:
+
+| file | `avxvnni` base | `avxvnni` Z1 | `maddubs` base | `maddubs` Z1 |
+|---|---|---|---|---|
+| lfm2.5-350m | 5866.9 (5682.2-5882.5) | 5812.5 (5802.3-5872.9) | 4925.7 (4912.3-4934.3) | 4865.6 (4831.6-4995.1) |
+| llama-3.2-1b | 1614.2 (1605.7-1614.3) | 1612.7 (1593.3-1617.1) | 1339.3 (1336.7-1397.8) | 1352.3 (1352.0-1375.5) |
+| minicpm5-1b | 2226.3 (2209.5-2283.1) | 2266.1 (2154.7-2274.1) | 1895.1 (1884.2-1957.6) | 1896.2 (1887.2-1929.9) |
+
+All inside the spread, decode too (80-108 on every cell, within 1.3%).
+The two objects' code is not byte-identical (`pack_panel` takes the row
+count; gcc 15 without LTO emits 3 and 2 more instructions in the two
+entries, with registers renumbered), and it does not measure.
+
+Z1 kept on the 9950X with gcc 15; Zen 4, the other Zen 5 and clang below.

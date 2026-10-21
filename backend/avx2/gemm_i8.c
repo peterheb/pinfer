@@ -38,7 +38,14 @@
 #define PN_GEMM_I8 pn_avx2_gemm_i8_maddubs
 #endif
 
+/* The EVEX object also has zmm: its prompt panel is sixteen rows wide
+ * (panel_gemm_z below). -mavx512vnni brings AVX512F with it. */
+#if defined(PN_DPBUSD) && defined(__AVX512F__)
+#define PN_ZMM 1
+#endif
+
 #define PN_PR 8   /* weight rows per prefill panel: one per accumulator lane */
+#define PN_PRZ 16 /* the same at zmm, and the most rows the scratch holds */
 #define PN_PC 4   /* columns run against a loaded panel block at once */
 #define PN_PF 1024 /* bytes ahead of the decode weight stream to prefetch NTA */
 
@@ -492,42 +499,43 @@ static inline float pn_dot_row(const uint8_t *w8, const uint16_t *wd, const uint
  * VCVTPH2PS per block per four-column group become one per block per row, and
  * for a 64-column chunk that is 32 converts a block down to 8. fp16 to fp32
  * is exact, so q8_0's and q4_1's prefill logits do not move. */
-#define PN_PACK_SLOT(g0) (pq + (size_t)(g0) * (PN_PR * 4) + (size_t)r * 4)
+#define PN_PACK_SLOT(g0) (pq + (size_t)(g0) * (pr * 4) + (size_t)r * 4)
 
 /* one 32-weight block's unsigned bytes into the panel's eight groups */
-static inline void pack_blk(uint8_t *pq, uint32_t r, uint32_t b, const uint8_t *blk) {
+static inline void pack_blk(uint8_t *pq, uint32_t pr, uint32_t r, uint32_t b,
+                            const uint8_t *blk) {
     uint8_t *o = PN_PACK_SLOT(b * (PN_QK / 4));
     for (int g = 0; g < PN_QK / 4; g++)
-        memcpy(o + (size_t)g * (PN_PR * 4), blk + g * 4, 4);
+        memcpy(o + (size_t)g * (pr * 4), blk + g * 4, 4);
 }
 
 static void pack_row_q8(uint8_t *pq, float *pd, const char *row,
-                        uint32_t cols, uint32_t r) {
+                        uint32_t cols, uint32_t r, uint32_t pr) {
     const uint16_t *wd = (const uint16_t *)row;
     const uint8_t *wq = (const uint8_t *)row + pn_q8_qoff(cols);
     for (uint32_t b = 0; b < cols / PN_QK; b++) {
-        pd[b * PN_PR + r] = pn_k_f16_to_f32(wd[b]);
+        pd[b * pr + r] = pn_k_f16_to_f32(wd[b]);
 #ifdef PN_DPBUSD
         uint8_t u[PN_QK];                     /* w + 128, panel_gemm's offset */
         for (int k = 0; k < PN_QK; k++) u[k] = wq[(size_t)b * PN_QK + k] ^ 0x80;
-        pack_blk(pq, r, b, u);
+        pack_blk(pq, pr, r, b, u);
 #else
-        pack_blk(pq, r, b, wq + (size_t)b * PN_QK);
+        pack_blk(pq, pr, r, b, wq + (size_t)b * PN_QK);
 #endif
     }
 }
 
 /* a packed q4_1 byte holds weights 2k and 2k+1, so the unpack interleaves */
 static void pack_row_q41(uint8_t *pq, float *pd, float *pm, const char *row,
-                         uint32_t cols, uint32_t r, int deint) {
+                         uint32_t cols, uint32_t r, uint32_t pr, int deint) {
     const uint32_t nb = cols / PN_QK;
     const uint16_t *wd = (const uint16_t *)row;
     const uint8_t *wq = (const uint8_t *)row + pn_q4_qoff(cols);
     const __m128i lom = _mm_set1_epi8(0x0F);
     for (uint32_t b = 0; b < nb; b++) {
         uint8_t blk[PN_QK];
-        pd[b * PN_PR + r] = pn_k_f16_to_f32(wd[b]);
-        pm[b * PN_PR + r] = pn_k_f16_to_f32(wd[nb + b]);
+        pd[b * pr + r] = pn_k_f16_to_f32(wd[b]);
+        pm[b * pr + r] = pn_k_f16_to_f32(wd[nb + b]);
         __m128i p = _mm_loadu_si128((const __m128i *)(wq + (size_t)b * (PN_QK / 2)));
         __m128i lo = _mm_and_si128(p, lom);
         __m128i hi = _mm_and_si128(_mm_srli_epi16(p, 4), lom);
@@ -538,7 +546,7 @@ static void pack_row_q41(uint8_t *pq, float *pd, float *pm, const char *row,
             _mm_storeu_si128((__m128i *)blk, _mm_unpacklo_epi8(lo, hi));
             _mm_storeu_si128((__m128i *)(blk + 16), _mm_unpackhi_epi8(lo, hi));
         }
-        pack_blk(pq, r, b, blk);
+        pack_blk(pq, pr, r, b, blk);
     }
 }
 
@@ -546,20 +554,20 @@ static void pack_row_q41(uint8_t *pq, float *pd, float *pm, const char *row,
  * k = 0..15 and 16..31 and there is no interleave; the min is -8d, computed
  * once per block per panel rather than read per block. */
 static void pack_row_q40(uint8_t *pq, float *pd, float *pm, const char *row,
-                         uint32_t cols, uint32_t r) {
+                         uint32_t cols, uint32_t r, uint32_t pr) {
     const uint16_t *wd = (const uint16_t *)row;
     const uint8_t *wq = (const uint8_t *)row + pn_q40_qoff(cols);
     const __m128i lom = _mm_set1_epi8(0x0F);
     for (uint32_t b = 0; b < cols / PN_QK; b++) {
         uint8_t blk[PN_QK];
         float d = pn_k_f16_to_f32(wd[b]);
-        pd[b * PN_PR + r] = d;
-        pm[b * PN_PR + r] = -8.0f * d;
+        pd[b * pr + r] = d;
+        pm[b * pr + r] = -8.0f * d;
         __m128i p = _mm_loadu_si128((const __m128i *)(wq + (size_t)b * (PN_QK / 2)));
         _mm_storeu_si128((__m128i *)blk, _mm_and_si128(p, lom));
         _mm_storeu_si128((__m128i *)(blk + 16),
                          _mm_and_si128(_mm_srli_epi16(p, 4), lom));
-        pack_blk(pq, r, b, blk);
+        pack_blk(pq, pr, r, b, blk);
     }
 }
 
@@ -569,7 +577,7 @@ static void pack_row_q40(uint8_t *pq, float *pd, float *pm, const char *row,
  * row per chunk where the dot runs once per row per column, and the eight
  * results are wanted as eight separate floats rather than one vector. */
 static void pack_row_q4k(uint8_t *pq, float *pd, float *pm, const char *row,
-                         uint32_t cols, uint32_t r) {
+                         uint32_t cols, uint32_t r, uint32_t pr) {
     const unsigned char *bp = (const unsigned char *)row;
     const __m128i lom = _mm_set1_epi8(0x0F);
     for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++, bp += PN_Q4K_BB) {
@@ -580,8 +588,8 @@ static void pack_row_q4k(uint8_t *pq, float *pd, float *pm, const char *row,
             int sv, mv;
             pn_q4k_scale_min(bp + 4, s, &sv, &mv);
             uint32_t b = sb * 8 + (uint32_t)s;
-            pd[b * PN_PR + r] = d * (float)sv;
-            pm[b * PN_PR + r] = -dm * (float)mv;   /* the panel adds m*xs */
+            pd[b * pr + r] = d * (float)sv;
+            pm[b * pr + r] = -dm * (float)mv;   /* the panel adds m*xs */
             const unsigned char *q = bp + 16 + 32 * (s / 2);
             __m128i p0 = _mm_loadu_si128((const __m128i *)q);
             __m128i p1 = _mm_loadu_si128((const __m128i *)(q + 16));
@@ -594,7 +602,7 @@ static void pack_row_q4k(uint8_t *pq, float *pd, float *pm, const char *row,
             }
             _mm_storeu_si128((__m128i *)blk, p0);
             _mm_storeu_si128((__m128i *)(blk + 16), p1);
-            pack_blk(pq, r, b, blk);
+            pack_blk(pq, pr, r, b, blk);
         }
     }
 }
@@ -603,36 +611,39 @@ static void pack_row_q4k(uint8_t *pq, float *pd, float *pm, const char *row,
  * the unit is four groups rather than eight and pd is twice as long. The -32
  * is not here — it is on the activation side; see dot_q6k_i8. */
 static void pack_row_q6k(uint8_t *pq, float *pd, const char *row,
-                         uint32_t cols, uint32_t r) {
+                         uint32_t cols, uint32_t r, uint32_t pr) {
     const unsigned char *blk = (const unsigned char *)row;
     const __m256i m4 = _mm256_set1_epi8(0x0F), m30 = _mm256_set1_epi8(0x30);
     for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++, blk += PN_Q6K_BB) {
         float d = pn_k_f16_to_f32((uint16_t)(blk[208] | (blk[209] << 8)));
         const signed char *s8 = (const signed char *)(blk + 192);
         for (int u = 0; u < 16; u++)
-            pd[(size_t)(sb * 16 + (uint32_t)u) * PN_PR + r] = d * (float)s8[u];
+            pd[(size_t)(sb * 16 + (uint32_t)u) * pr + r] = d * (float)s8[u];
         for (int h = 0; h < 2; h++) {
             __m256i V[4];
             { PN_Q6K_LOAD(h); PN_Q6K_RUNS(V); }
             for (int j = 0; j < 4; j++) {
                 uint8_t bk[PN_QK];
                 _mm256_storeu_si256((__m256i *)bk, V[j]);
-                pack_blk(pq, r, sb * 8 + (uint32_t)(4 * h + j), bk);
+                pack_blk(pq, pr, r, sb * 8 + (uint32_t)(4 * h + j), bk);
             }
         }
     }
 }
 
-static void pack_panel(uint8_t *pq, float *pd, float *pm, const char *base,
-                       size_t row_bytes, uint32_t type, uint32_t cols, int deint) {
-    for (uint32_t r = 0; r < PN_PR; r++) {
+/* `pr` rows, eight for a ymm panel and sixteen for a zmm one; a constant at
+ * every call, so each object keeps only the counts it uses. */
+static inline void pack_panel(uint8_t *pq, float *pd, float *pm, const char *base,
+                              size_t row_bytes, uint32_t type, uint32_t cols, int deint,
+                              uint32_t pr) {
+    for (uint32_t r = 0; r < pr; r++) {
         const char *row = base + (size_t)r * row_bytes;
         switch (type) {
-        case PN_Q4_1: pack_row_q41(pq, pd, pm, row, cols, r, deint); break;
-        case PN_Q4_0: pack_row_q40(pq, pd, pm, row, cols, r); break;
-        case PN_Q4_K: pack_row_q4k(pq, pd, pm, row, cols, r); break;
-        case PN_Q6_K: pack_row_q6k(pq, pd, row, cols, r);     break;
-        default:      pack_row_q8(pq, pd, row, cols, r);      break;
+        case PN_Q4_1: pack_row_q41(pq, pd, pm, row, cols, r, pr, deint); break;
+        case PN_Q4_0: pack_row_q40(pq, pd, pm, row, cols, r, pr); break;
+        case PN_Q4_K: pack_row_q4k(pq, pd, pm, row, cols, r, pr); break;
+        case PN_Q6_K: pack_row_q6k(pq, pd, row, cols, r, pr);     break;
+        default:      pack_row_q8(pq, pd, row, cols, r, pr);      break;
         }
     }
 }
@@ -830,9 +841,122 @@ static inline void panel_gemm_q6k(float *out, uint32_t out_stride, uint32_t r0,
     #undef PN_Q6_BODY
 }
 
+#ifdef PN_ZMM
+/* ------------------------------------------- the panel at 512 bits --- */
+/*
+ * The same two panels sixteen rows wide, for the EVEX object: one zmm load
+ * holds a four-byte group of sixteen rows, one VPDPBUSD zmm is sixteen rows'
+ * four MACs, and the broadcast and the float epilogue are shared by twice the
+ * rows. A lane is still a row and gets the same integer sum and the same
+ * float operations in the same order, so the answer is the eight-row
+ * panel's to the bit, and a piece of eight rows that a dealing leaves over
+ * goes to that panel without changing anything. Only VNNI reaches here, so
+ * there is no int16 stage: every unit is a VPDPBUSD chain from its seed.
+ */
+static inline __m512i pn_bc4z(const int8_t *p) {
+    int32_t v;
+    memcpy(&v, p, 4);
+    return _mm512_set1_epi32(v);
+}
+static inline __m512i pn_run_z(const __m512i *wv, int ng, const int8_t *A, __m512i s) {
+    for (int g = 0; g < ng; g++) s = _mm512_dpbusd_epi32(s, wv[g], pn_bc4z(A + g * 4));
+    return s;
+}
+
+/* panel_gemm at sixteen rows: q4 the nibble types from zero with the min
+ * FMA, else q8_0 from its -128*sum(a) seed */
+static inline void panel_gemm_z(float *out, uint32_t out_stride, uint32_t r0, uint32_t nb,
+                                const uint8_t *pq, const float *pd, const float *pm,
+                                const pn_act8 *a, const int32_t *ab, uint32_t ab_stride,
+                                int q4) {
+    const uint32_t T = a->T;
+    uint32_t t = 0;
+    #define PN_PANEL_Z(NC)                                                     \
+        do {                                                                   \
+            const int8_t *qc[NC]; const float *dc[NC], *sc[NC];                \
+            const int32_t *bc[NC];                                             \
+            __m512 acc[NC];                                                    \
+            for (int c = 0; c < (NC); c++) {                                   \
+                qc[c] = a->q + (size_t)(t + c) * a->q_stride;                  \
+                dc[c] = a->d + (size_t)(t + c) * a->b_stride;                  \
+                sc[c] = a->s + (size_t)(t + c) * a->b_stride;                  \
+                bc[c] = ab ? ab + (size_t)(t + c) * ab_stride : NULL;          \
+                acc[c] = _mm512_setzero_ps();                                  \
+            }                                                                  \
+            for (uint32_t b = 0; b < nb; b++) {                                \
+                const uint8_t *W = pq + (size_t)b * (PN_PRZ * PN_QK);          \
+                __m512i wv[PN_QK / 4];                                         \
+                for (int g = 0; g < PN_QK / 4; g++)                            \
+                    wv[g] = _mm512_loadu_si512(W + g * (PN_PRZ * 4));          \
+                __m512 d16 = _mm512_loadu_ps(pd + b * PN_PRZ);                 \
+                __m512 m16 = q4 ? _mm512_loadu_ps(pm + b * PN_PRZ)             \
+                                : _mm512_setzero_ps();                         \
+                for (int c = 0; c < (NC); c++) {                               \
+                    const int8_t *A = qc[c] + (size_t)b * PN_QK;               \
+                    __m512i s = pn_run_z(wv, PN_QK / 4, A, q4                  \
+                        ? _mm512_setzero_si512() : _mm512_set1_epi32(bc[c][b])); \
+                    acc[c] = _mm512_fmadd_ps(                                  \
+                        _mm512_mul_ps(d16, _mm512_set1_ps(dc[c][b])),          \
+                        _mm512_cvtepi32_ps(s), acc[c]);                        \
+                    if (q4) acc[c] = _mm512_fmadd_ps(m16, _mm512_set1_ps(sc[c][b]), acc[c]); \
+                }                                                              \
+            }                                                                  \
+            for (int c = 0; c < (NC); c++)                                     \
+                _mm512_storeu_ps(out + (size_t)(t + c) * out_stride + r0, acc[c]); \
+        } while (0)
+    for (; t + PN_PC <= T; t += PN_PC) PN_PANEL_Z(PN_PC);
+    for (; t < T; t++) PN_PANEL_Z(1);
+    #undef PN_PANEL_Z
+}
+
+/* panel_gemm_q6k at sixteen rows: two 16-weight units a step, paired as
+ * that one pairs them */
+static inline void panel_gemm_q6k_z(float *out, uint32_t out_stride, uint32_t r0,
+                                    uint32_t nu, const uint8_t *pq, const float *pd,
+                                    const int32_t *ab, uint32_t ab_stride,
+                                    const pn_act8 *a) {
+    const uint32_t T = a->T;
+    uint32_t t = 0;
+    #define PN_Q6_Z(NC)                                                        \
+        do {                                                                   \
+            const int8_t *qc[NC]; const float *dc[NC]; const int32_t *bc[NC];  \
+            __m512 acc[NC];                                                    \
+            for (int c = 0; c < (NC); c++) {                                   \
+                qc[c] = a->q + (size_t)(t + c) * a->q_stride;                  \
+                dc[c] = a->d + (size_t)(t + c) * a->b_stride;                  \
+                bc[c] = ab + (size_t)(t + c) * ab_stride;                      \
+                acc[c] = _mm512_setzero_ps();                                  \
+            }                                                                  \
+            for (uint32_t u = 0; u < nu; u += 2) {                             \
+                const uint8_t *W = pq + (size_t)u * (PN_PRZ * 16);             \
+                __m512i wv[8];                                                 \
+                for (int g = 0; g < 8; g++)                                    \
+                    wv[g] = _mm512_loadu_si512(W + g * (PN_PRZ * 4));          \
+                __m512 da = _mm512_loadu_ps(pd + (size_t)u * PN_PRZ);          \
+                __m512 db = _mm512_loadu_ps(pd + (size_t)(u + 1) * PN_PRZ);    \
+                for (int c = 0; c < (NC); c++) {                               \
+                    const int8_t *A = qc[c] + (size_t)u * 16;                  \
+                    __m512i sa = pn_run_z(wv, 4, A, _mm512_set1_epi32(bc[c][u])); \
+                    __m512i sb = pn_run_z(wv + 4, 4, A + 16,                   \
+                                          _mm512_set1_epi32(bc[c][u + 1]));    \
+                    __m512 p = _mm512_mul_ps(da, _mm512_cvtepi32_ps(sa));      \
+                    p = _mm512_fmadd_ps(db, _mm512_cvtepi32_ps(sb), p);        \
+                    acc[c] = _mm512_fmadd_ps(p,                                \
+                        _mm512_set1_ps(dc[c][u >> 1]), acc[c]);                \
+                }                                                              \
+            }                                                                  \
+            for (int c = 0; c < (NC); c++)                                     \
+                _mm512_storeu_ps(out + (size_t)(t + c) * out_stride + r0, acc[c]); \
+        } while (0)
+    for (; t + PN_PC <= T; t += PN_PC) PN_Q6_Z(PN_PC);
+    for (; t < T; t++) PN_Q6_Z(1);
+    #undef PN_Q6_Z
+}
+#endif
+
 /* ------------------------------------------------------------ scratch --- */
 
-/* [ 8 rows of quants | their interleaved fp32 scale and min ], then on a
+/* [ 16 rows of quants | their interleaved fp32 scale and min ], then on a
  * fresh cache line one unpacked row for the leftovers after the panels, then
  * q6_k's activation-bias table.
  *
@@ -841,7 +965,7 @@ static inline void panel_gemm_q6k(float *out, uint32_t out_stride, uint32_t r0,
  * the same allocation. */
 static inline size_t pn_panel_bytes(uint32_t widest) {
     size_t numax = (size_t)widest / 16 + 1;
-    return ((size_t)PN_PR * widest + 2 * PN_PR * numax * sizeof(float) + 63)
+    return ((size_t)PN_PRZ * widest + 2 * PN_PRZ * numax * sizeof(float) + 63)
            & ~(size_t)63;
 }
 
@@ -880,7 +1004,7 @@ void PN_GEMM_I8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
     const uint32_t nb = cols / PN_QK;
 
     uint8_t *pq = (uint8_t *)scratch;
-    float   *pd = (float *)(pq + (size_t)PN_PR * cols);
+    float   *pd = (float *)(pq + (size_t)PN_PRZ * cols);
     int32_t *ab = (int32_t *)((char *)scratch + pn_panel_bytes(cols)
                               + (((size_t)cols + 63) & ~(size_t)63));
 
@@ -907,9 +1031,16 @@ void PN_GEMM_I8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                 q6k_act_bias(ab + (size_t)t * nu, sub.q + (size_t)t * sub.q_stride, cols);
             float *o = out + (size_t)t0 * out_stride;
             uint32_t r = r0;
+#ifdef PN_ZMM
+            for (; r + PN_PRZ <= r1; r += PN_PRZ) {
+                pack_panel(pq, pd6, NULL, wb + (size_t)r * row_bytes,
+                           row_bytes, PN_Q6_K, cols, 0, PN_PRZ);
+                panel_gemm_q6k_z(o, out_stride, r, nu, pq, pd6, ab, nu, &sub);
+            }
+#endif
             for (; r + PN_PR <= r1; r += PN_PR) {
                 pack_panel(pq, pd6, NULL, wb + (size_t)r * row_bytes,
-                           row_bytes, PN_Q6_K, cols, 0);
+                           row_bytes, PN_Q6_K, cols, 0, PN_PR);
                 panel_gemm_q6k(o, out_stride, r, nu, pq, pd6, ab, nu, &sub);
             }
             /* the rows a split leaves over: the decode dot per column, which
@@ -939,9 +1070,12 @@ void PN_GEMM_I8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
         return;
     }
 
-    /* Prefill: repack eight rows into the panel, then run every column of the
-     * chunk against it. */
+    /* Prefill: repack eight rows (sixteen on zmm) into the panel, then run
+     * every column of the chunk against it. */
     float *pm = pd + (size_t)nb * PN_PR;
+#ifdef PN_ZMM
+    float *pmz = pd + (size_t)nb * PN_PRZ;
+#endif
     uint32_t r = r0;
 #ifdef PN_DPBUSD
     /* q8_0's activation sums, PN_BT columns at a time as q6_k's are */
@@ -954,18 +1088,38 @@ void PN_GEMM_I8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
             sub.T = a->T - t0 < PN_BT ? a->T - t0 : PN_BT;
             for (uint32_t t = 0; t < sub.T; t++)
                 q8_act_bias(ab + (size_t)t * nb, sub.q + (size_t)t * sub.q_stride, cols);
-            for (r = r0; r + PN_PR <= r1; r += PN_PR) {
-                pack_panel(pq, pd, pm, wb + (size_t)r * row_bytes, row_bytes, type, cols, 0);
+            r = r0;
+#ifdef PN_ZMM
+            for (; r + PN_PRZ <= r1; r += PN_PRZ) {
+                pack_panel(pq, pd, pmz, wb + (size_t)r * row_bytes, row_bytes, type, cols,
+                           0, PN_PRZ);
+                panel_gemm_z(out + (size_t)t0 * out_stride, out_stride, r, nb, pq, pd, pmz,
+                             &sub, ab, nb, 0);
+            }
+#endif
+            for (; r + PN_PR <= r1; r += PN_PR) {
+                pack_panel(pq, pd, pm, wb + (size_t)r * row_bytes, row_bytes, type, cols,
+                           0, PN_PR);
                 panel_gemm(out + (size_t)t0 * out_stride, out_stride, r, nb, pq, pd, pm,
                            &sub, ab, nb, 0);
             }
         }
     } else
 #endif
-    for (; r + PN_PR <= r1; r += PN_PR) {
-        pack_panel(pq, pd, pm, wb + (size_t)r * row_bytes, row_bytes, type, cols, deint);
-        if (q4) panel_gemm(out, out_stride, r, nb, pq, pd, pm, a, NULL, 0, 1);
-        else    panel_gemm(out, out_stride, r, nb, pq, pd, pm, a, NULL, 0, 0);
+    {
+#ifdef PN_ZMM   /* sixteen rows at a time; q8_0 went the way above */
+        for (; r + PN_PRZ <= r1; r += PN_PRZ) {
+            pack_panel(pq, pd, pmz, wb + (size_t)r * row_bytes, row_bytes, type, cols,
+                       deint, PN_PRZ);
+            panel_gemm_z(out, out_stride, r, nb, pq, pd, pmz, a, NULL, 0, 1);
+        }
+#endif
+        for (; r + PN_PR <= r1; r += PN_PR) {
+            pack_panel(pq, pd, pm, wb + (size_t)r * row_bytes, row_bytes, type, cols,
+                       deint, PN_PR);
+            if (q4) panel_gemm(out, out_stride, r, nb, pq, pd, pm, a, NULL, 0, 1);
+            else    panel_gemm(out, out_stride, r, nb, pq, pd, pm, a, NULL, 0, 0);
+        }
     }
 
     /* Whatever is left over after the panels. A split that is not a multiple
