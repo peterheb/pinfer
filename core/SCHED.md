@@ -979,3 +979,120 @@ of 20 (above): the base's own, not this change's, and not chased here.
 armlet, three rounds: lfm2.5-230m 373 / 64.7 against 373 / 65.7,
 qwen3.5-0.8b 92.1 / 15.3 against 90.5 / 15.3, smollm2-135m 440 / 66.9
 against 437 / 67.1, every run racing and keeping the pool.
+
+## 2026-10-20: the Core 3 304 on the 1.3 line
+
+The 304 (Windows 11, 1 P-core + 4 low-power E-cores, Best performance
+overlay on Balanced, main at 4fd3e1f, win_x64 clang 23.1.2, exe sha256
+03bb5e10...). Every run below is `bench --no-warm --draft 0` with
+PN_POOL_STATS=1 over ssh, taken 19:41-21:33 box time, after another
+session's builds on the box had finished (a first set taken while they
+ran, 18:30-19:33, is not used here but for the note at the end).
+
+### How often the start lands on each side
+
+The loop's timings take two values on this chip and no others: the E-cores
+0.486 ms in every pass of every start, the P-core 0.373 or 0.376. So the
+ratio is 1.303 or 1.293, and the 1.3 line falls between them:
+
+| series | starts | "1 fast" at start | "5 fast" at start | ends "1 fast" |
+|---|---|---|---|---|
+| llama-3.2-1b back to back | 30 | 24 | 6 (4 of them the series' first) | 30 |
+| smollm2-135m back to back | 10 | 8 | 2 | 10 |
+| gemma-4-e2b back to back | 10 | 8 | 2 | 10 |
+| llama-3.2-1b, 35 s idle before each | 12 | 0 | 12 | 12 |
+
+After an idle spell the P-core reads 0.376 and the start calls the cores
+equal every time; that is the start a user gets. The running verdict
+revised every "5 fast" start to "1 fast of 5, pinned" at 248-353 ms (213-249
+ms of measured jobs), and never revised a "1 fast" start; speeds at the end
+cpu0 1.00, E-cores 0.44-0.50; the fast share 0.32-0.36, so no race. The
+1/(2r) pieces come out at 1/5 (1/4 in a few runs).
+
+What the wrong start costs: llama-3.2-1b prefill 325.0 tok/s [318.6-327.3]
+after "5 fast" starts against 325.6 [308.6-329.6] after "1 fast" ones,
+decode 40.1 against 40.6; after idle 324.0 [303.2-330.2] / 39.8; E2B 151.7
+against 150.4. The bench's settling (2026-10-19 above) holds: no second
+mode, where fed5fa1 read 236-246 against 341-349. A 1077-token prompt
+(`--file p1k.txt -n 1`) after 35 s idle, six rounds, prefill ms: 3995
+[3967-4023] on the base, every start "5 fast" and revised.
+
+### Rejected: a loop that fills the FMA pipes
+
+The loop's comment promised eight independent chains filling the FMA
+pipes. clang 23 (the Windows exes) packs the eight lanes into one ymm
+register, one dependent chain (eight vfmadd213ps on one register in the
+unrolled body); gcc 15 keeps eight scalar chains. Either way the loop
+times the clock: on the 304, 400000 dependent FMAs of 4 cycles read 4.29
+GHz on the P-core and 3.3 on the E-cores, 1.30, where the matmuls read
+2.2. (A 64-lane form without the volatile below had gcc interchange the
+loops and run each lane's steps in turn, one scalar chain.)
+
+Tried: 64 lanes, m read from a volatile once a step so gcc cannot turn the
+loops round (eight ymm chains in both compilers, sixteen q registers on
+aarch64 clang), 200000 steps. The 304: P 0.208-0.209 ms, E 0.318-0.319,
+1.52x; alternating with the base, every start "1 fast", 15 of 15 back to
+back (base 7 of 15) and 6 of 6 after 35 s idle (base 0 of 6); the four
+E-cores alone (`start /affinity 1E`) "4 fast of 4" 5 of 5. The idle prompt
+above: 3973 ms [3938-3989] against the base's 3995 [3967-4023], 0.5%, the
+ranges overlapping. Logits identical. But under WSL2 on the 9950X (sixteen
+equal cores) the wide loop read pairs of cores 1.8x slow (0.28-0.29 ms
+against 0.161-0.165) in both passes: two vCPUs on one host core's pipes,
+which the one-chain loop does not feel. Start verdicts, smollm2-135m,
+alternating, 75 starts each: base "16 fast" in 73, pinned 14 of 16 in 2;
+wide loop "16 fast" in 60, pinned 12 or 14 of 16 in 15. 22 ms of the
+304's first prompt is not worth a fifth of the desktop's starts, so the
+loop stays; its comment now says what it times.
+
+### Kept: `-t 1` is timed and pinned too
+
+`pn_pool_start` did not calibrate one worker, so `-t 1` ran wherever
+Windows put it, and over ssh that was mostly an E-core. One worker has no
+running verdict (no job reads two cores against each other), so it is
+timed with the line the running verdict uses to call a core equal again,
+1.15 (PN_CAL_ALONE): equal cores timed one after another by one worker
+read 0.279 ms against at most 0.303 on the 9950X under WSL2, "not pinned"
+in 20 of 20; the 304 reads 1.29-1.30, pinned to the P-core in 3 of 3 back
+to back and 4 of 4 after 35 s idle. Cost: the cores timed one after
+another, 2 x 5 loops each (about 22 ms on the 304, 45 on the 9950X).
+
+Base / new, three rounds alternating, prefill / decode tok/s, median
+[range]:
+
+| file, `-t 1` | base | new | P-core alone (`start /affinity 1`) |
+|---|---|---|---|
+| llama-3.2-1b | 96.9 [96.8-98.7] / 12.1 | 122.8 [121.6-126.1] / 20.4 | 124.6 / 20.6 |
+| gemma-4-e2b | 36.4 [36.2-36.6] / 5.9 | 60.9 [56.2-60.9] / 9.7 | 59.0 / 9.3 |
+
+Default `-t` unchanged (llama-3.2-1b 334.7 / 42.5 against 335.2 / 41.4,
+the same verdicts). Logits for the 1077-token prompt identical, base and
+new, default and `-t 1`. `make check`: 0 failures.
+
+### The thread count
+
+Best of three [range], prefill / decode tok/s, rounds alternating `-t`;
+the P-core alone, the four E-cores alone and all five by `start
+/affinity`:
+
+| `-t` | llama-3.2-1b | gemma-4-e2b | qwen3.5-9b |
+|---|---|---|---|
+| 1 (base, unpinned) | 96.7 / 12.2 | 36.1 / 5.8 | 8.9 / 1.9 |
+| 2 | 188.9 [185.1-188.9] / 29.0 | 92.8 [87.4-92.8] / 12.8 | 26.6 / 4.6 |
+| 3 | 225.7 [225.0-225.7] / 34.2 | 109.9 [109.5-109.9] / 15.9 | 34.9 / 5.6 |
+| 4 | 311.3 [306.8-311.3] / 39.7 | 146.9 [139.8-146.9] / 17.0 | 43.1 / 6.4 |
+| 5 | 330.6 [319.4-330.6] / 39.8 | 154.5 [152.7-154.5] / 18.1 | 49.0 / 6.7 |
+| default (5) | 330.1 [316.6-330.1] / 39.8 | 155.6 [151.3-155.6] / 18.0 | 49.3 [48.9-49.3] / 6.7 |
+| P alone | 124.6 / 20.6 | 59.0 / 9.3 | |
+| 4 E alone | 248.8 / 35.1 | 117.9 / 15.2 | |
+
+The default is the best count on every file for both. Prefill on all five
+is 88% of P alone plus the four E alone (327 of 373, 156 of 177); decode is
+the memory's (4 E alone already 35 of 40).
+
+### While the box was loaded
+
+Between 18:30 and 19:33 another session ran builds and a transcription
+matrix on all five cores. The start split the same way, but in 3 of 12
+starts after idle the jobs read the E-cores at 0.14-0.31, pieces went to
+1/7-1/12 and prefill to 207-275 tok/s: the running verdict reading cores
+another process held, as it should. Those runs are not in the tables.

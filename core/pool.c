@@ -197,7 +197,7 @@ void pn_pool_start(int n) {
     g_pool.th = pn_alloc((size_t)n * sizeof(pthread_t));
     for (int i = 1; i < n; i++)
         pthread_create(&g_pool.th[i], NULL, pool_worker, (void *)(intptr_t)i);
-    if (n > 1) calibrate(n);
+    calibrate(n);
 }
 
 int pn_pool_size(void) { return g_pool.n ? g_pool.n : 1; }
@@ -263,11 +263,20 @@ void pn_pool_set_active(int n) {
  * ("the running verdict", below). Where the OS cannot pin (macOS) nothing is
  * measured and nothing is pinned. */
 #define PN_CAL_UNEQUAL 1.3
+#define PN_CAL_ALONE   1.15   /* -t 1's line: the running verdict's PN_RANK_EQUAL */
 #define PN_CAL_REPS    5
 
-/* Eight independent fused multiply-add chains, enough to fill an
- * out-of-order core's FMA pipes, which is what the kernels do; an in-order
- * core shows its lower clock and issue width here as it does there. */
+/* Eight multiply-add chains. clang packs the eight into one ymm register
+ * (avx2) or two q registers (neon), one or two dependent chains; gcc 15
+ * keeps eight scalar chains, which fill the pipes but not their width.
+ * Either way what the loop times is the clock, not the vector width, and
+ * that is what keeps it steady under a hypervisor. Sixty-four lanes
+ * (eight ymm chains, the FMA pipes full) read a Core 3 304's low-power
+ * E-cores 1.52x the P-core where this reads 1.29-1.30 and the matmuls 2.2;
+ * but under WSL2 on a 9950X, sixteen equal cores, they read pairs of cores
+ * 1.8x slow in both passes, two vCPUs on one host core's pipes, and pinned
+ * 15 starts of 75 where this pinned 2 (core/SCHED.md, 2026-10-20). The
+ * running verdict corrects a start in a quarter of a second either way. */
 volatile float pn_cal_sink;      /* keeps the loop's result alive */
 
 static double cal_loop(void) {
@@ -311,10 +320,12 @@ static void cal_worker(void *ud, int idx, int nth) {
  * pass named four or five of them 1.5-2x slower, a different set each run,
  * and the pins that followed cost SmolLM2-135M 5-10% of decode. Two passes
  * have to name the same set. */
+static double cal_line = PN_CAL_UNEQUAL;   /* how much slower is slow: calibrate's */
+
 static int cal_slow(const cal_job *j, int pass, int c) {
     double fastest = 1e30;
     for (int k = 0; k < g_pool.ncpu; k++) if (j->ms[pass][k] < fastest) fastest = j->ms[pass][k];
-    return j->ms[pass][c] >= fastest * PN_CAL_UNEQUAL;
+    return j->ms[pass][c] >= fastest * cal_line;
 }
 
 /* Both passes over every core: each core's speed against the fastest (the
@@ -345,7 +356,7 @@ static void time_cores(double *speed, uint8_t *slow) {
     }
     for (int c = 0; c < ncpu; c++) {
         speed[c] = fastest / j.ms[0][c];
-        slow[c] = nslow && agree && j.ms[0][c] >= fastest * PN_CAL_UNEQUAL;
+        slow[c] = nslow && agree && j.ms[0][c] >= fastest * cal_line;
     }
 }
 
@@ -360,10 +371,21 @@ static void calibrate(int n) {
     for (int k = 0; k < PN_MAX_THREADS; k++) g_pool.at[k] = -1;
     if (ncpu < n || force == 0) return;     /* nothing to pin to, or more workers than cores */
     g_pool.ncpu = ncpu;
+    /* One worker has no running verdict to correct its start (no job reads
+     * two cores against each other), so it takes the line under which the
+     * running verdict calls a core equal again: a Core 3 304 times its
+     * E-cores 1.29-1.30x its P-core, under 1.3 in 6 starts of 30 and in
+     * every start after 35 s idle,
+     * and `-t 1` left unpinned decoded llama-3.2-1b at 12.2 tok/s against
+     * 20.6 on the P-core (core/SCHED.md, 2026-10-20). Equal cores timed one
+     * after another by one worker read within a few percent. */
+    cal_line = n == 1 ? PN_CAL_ALONE : PN_CAL_UNEQUAL;
     time_cores(g_pool.speed, g_pool.slow);
     if (getenv("PN_RANK_EQUAL_START"))   /* for tests: the start that timed every core equal */
         for (int c = 0; c < ncpu; c++) { g_pool.speed[c] = 1; g_pool.slow[c] = 0; }
-    g_pool.ranking = force < 0;   /* PN_POOL_PIN=1: the verdict is this one and stays it */
+    /* PN_POOL_PIN=1: the verdict is this one and stays it; and one worker
+     * has nothing to rank against */
+    g_pool.ranking = force < 0 && n > 1;
     g_pool.shuffle = g_pool.ranking && getenv("PN_RANK_SHUFFLE");
     settle(force == 1);
     if (g_pool.stats)
