@@ -1885,3 +1885,45 @@ count; gcc 15 without LTO emits 3 and 2 more instructions in the two
 entries, with registers renumbered), and it does not measure.
 
 Z1 kept on the 9950X with gcc 15; Zen 4, the other Zen 5 and clang below.
+
+Two more, written before their edits:
+
+| # | hypothesis |
+|---|---|
+| Z3 | **Eight columns against a loaded zmm block, not four.** The zmm panel loads a block's eight weight vectors once per four columns; with 32 registers, eight weight vectors and eight accumulators fit (and the four-column body uses 14). Each weight load then feeds eight VPDPBUSD instead of four, so the load ports carry one 64-byte load per eight multiplies besides the broadcasts. Predict +3-8% prefill on the 9950X if the loop is load bound, level if it is the multiplies |
+| Z4 | **Deal rows sixteen at a time where the zmm panel runs.** `pn_k_panel_rows` is 8, so the pool's halving pieces end in eight-row pieces, which go to the ymm panel at half the rate. Returning 16 when the chosen path has the zmm panel moves those rows onto it; the rows a split leaves after its last multiple of eight are the same rows either way, so the bits do not change. Predict +1-4% on files whose matrices are short (qwen3.5-0.8b, smollm2-360m), level on the 3B files |
+
+**Z3 measured: rejected.** The 9950X, gcc 15.2, Z1 against Z3, five rounds:
+prefill smollm2-360m 4920.6 (4586.1-5042.4) -> 4371.5 (4344.9-4456.2),
+lfm2.5-350m 8130.0 -> 6935.3, minicpm5-1b 2998.6 -> 2661.3, llama-3.2-1b
+2204.2 -> 1945.3, qwen3.5-0.8b 2715.8 -> 2551.5, llama-3.2-3b 813.2 ->
+719.6, qwen3.5-4b 589.7 -> 521.9: -6 to -15%, every Z3 run under every Z1
+run; decode level. The eight-column body does not fit: gcc gives each
+zmm panel function 16 zmm spill slots (none at four columns) and triples
+its length (331-389 instructions to 1009-1073), since the column pointers,
+scales and accumulators of eight columns are live across the block loop
+along with the eight weight vectors. Reverted; four columns stays.
+
+**Z4 measured: kept.** The 9950X, gcc 15.2, Z1 against Z4, five rounds,
+prefill (decode alongside):
+
+| file | Z1 | Z4 | | decode Z1 -> Z4 |
+|---|---|---|---|---|
+| smollm2-360m | 4899.2 (4822.9-5017.5) | 5277.3 (5106.2-5413.9) | +7.7% | 139.2 -> 133.6 (132.2-143.9) |
+| lfm2.5-350m | 8235.5 (7941.5-8396.2) | 8283.9 (7645.3-8508.0) | +0.6% | 281.0 -> 281.4 |
+| minicpm5-1b | 2939.7 (2856.3-3055.5) | 3027.3 (2979.2-3047.5) | +3.0% | 105.1 -> 105.6 |
+| llama-3.2-1b | 2162.9 (2128.4-2386.5) | 2219.3 (2175.4-2357.0) | +2.6% | 79.5 -> 80.5 |
+| qwen3.5-0.8b | 2747.6 (2559.5-2770.9) | 2795.4 (2748.3-2820.1) | +1.7% | 95.3 -> 95.3 |
+| llama-3.2-3b | 803.7 (797.7-816.2) | 822.0 (802.8-830.1) | +2.3% | 30.0 -> 30.1 |
+| qwen3.5-4b | 587.9 (585.9-604.5) | 603.8 (601.7-609.0) | +2.7% | 22.7 -> 22.5 |
+
+smollm2-360m's decode median read 4% low with its range over Z1's, so the
+three smallest files again, eight rounds at TG 128: decode smollm2-360m
+140.3 (139.2-145.4) -> 141.8 (138.8-148.7), smollm2-135m 349.9 (337.6-357.1)
+-> 356.7 (346.1-363.4), lfm2.5-350m 296.3 (285.0-300.2) -> 293.8
+(288.3-303.3): level. Prefill in that run: smollm2-360m 5005.6 -> 5426.0
+(+8.4%), smollm2-135m 10505.8 -> 11338.7 (+7.9%), lfm2.5-350m 8204.4 ->
+8624.6 (+5.1%), every Z4 run over every Z1 run on all three. The small
+files gain most, as predicted: their matrices are short, so a larger share
+of the dealt pieces were eight-row ones. Logits digests unchanged on all
+seven files; the bits do not depend on the grain.
