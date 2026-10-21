@@ -1813,3 +1813,184 @@ intrinsics in `gemm_i8.c`'s plain object, so the next step is to diff the
 two objects' inner loops (llvm-objdump on each) and, if one form is the
 cause, write it into the source so clang emits it too; measured on a
 non-VNNI AVX2 box, since forcing maddubs on a VNNI CPU is a stand-in.
+
+# 2026-10-20 — a 512-bit int8 prompt panel for Zen 4 and Zen 5
+
+Tree `4fd3e1f`. The `avx512vnni` object runs VPDPBUSD at ymm width, eight
+weight rows to a vector (PN_PR). Every CPU that takes that path has zmm
+registers and the EVEX encoding at 512 bits as well: Zen 5 desktop (the
+9950X) and Strix Halo (evo1) run a zmm op on full-width datapaths, Zen 4
+(LENNY, Ryzen 7 PRO 8840HS) as two 256-bit halves. The panel's lane is a
+row, so a sixteen-row panel at zmm does per row exactly the integer and
+float operations the eight-row one does, in the same order, and its
+answers are the same bits.
+
+Machines: the 9950X (Zen 5, WSL2, gcc 15.2), evo1 (Ryzen AI Max+ 395,
+Zen 5, Ubuntu, gcc), LENNY (8840HS, Zen 4, Windows 11, llvm-mingw clang 23).
+
+Hypotheses, written before the edit:
+
+| # | hypothesis |
+|---|---|
+| Z1 | **A sixteen-row panel at zmm in the `avx512vnni` object.** Pack sixteen rows `[group of 4 k][16 rows][4 bytes]`, one zmm load a group; one broadcast (an embedded `{1to16}`) and one `VPDPBUSD zmm` per group per column, the scale and min epilogue at zmm. The eight-row ymm panel stays for an eight-row remainder (a dealt piece is a multiple of eight rows, not sixteen), so which rows meet which panel does not change any row's bits. Per sixteen rows the panel issues half the instructions. Predict prefill on the 9950X +15-30% on the four- and six-bit files (the panel is most of a chunk since V1), q8_0 files the same, decode unchanged (it does not use the panel); on LENNY +0-10% (the multiplies cost what they did, only the front end and the epilogue halve) |
+| Z2 | **Nothing else moves.** The `maddubs` and `avxvnni` objects compile to the same inner loops (the row count is a constant in them), so a CPU without AVX-512 takes the path it took. Check: their panel functions' disassembly before and after, and `PN_I8_DOT=avxvnni` / `maddubs` prefill inside the spread of the base binary |
+
+### Bits
+
+The zmm panel's lane is a row, so `tests/kcheck`'s `check_dots` holds it
+to the `maddubs` path as it holds the ymm one. Its case had 13 rows, which
+never fills a sixteen-row panel, so it is now 29 (one zmm panel, one ymm
+panel, five rows over): 216 cases x 5 shapes, 0 values differ. A mutation
+(+1 in the zmm panel's integer seed) fails all 216. `pinfer logits --all
+--json --top 10` digests on smollm2-360m (q8_0), lfm2.5-350m (q4_0),
+minicpm5-1b (q4_k), llama-3.2-1b and qwen3.5-0.8b (q6_k), granite-4.0-1b
+and qwen3.5-4b are the same from the base binary, this one, and this one
+with `PN_I8_DOT=maddubs`. Arithmetic did not change, so no nll.
+
+### Z1 and Z2 measured
+
+The 9950X, WSL2, gcc 15.2, 16 threads, `pinfer bench --no-warm` (PP 512,
+TG 64), base `4fd3e1f` against Z1, five rounds with the order reversed
+every other round, WSL busy under 4% and Windows under 8% before each run.
+Medians (min-max), tok/s:
+
+| file (type) | prefill base | prefill Z1 | | decode base | decode Z1 |
+|---|---|---|---|---|---|
+| smollm2-360m (q8_0) | 4077.1 (3986.8-4224.7) | 4943.6 (4742.8-5023.0) | +21.3% | 137.9 (135.2-139.0) | 138.6 (135.7-139.9) |
+| lfm2.5-350m (q4_0) | 5903.9 (5504.7-6028.7) | 8134.2 (7950.2-8384.3) | +37.8% | 284.6 (264.3-291.8) | 287.6 (282.4-294.3) |
+| minicpm5-1b (q4_k) | 2245.8 (2210.5-2311.8) | 2942.9 (2895.9-3018.8) | +31.0% | 107.5 (99.7-108.2) | 106.5 (106.0-109.4) |
+| llama-3.2-1b (q6_k) | 1652.3 (1626.3-1672.6) | 2183.0 (2139.2-2276.4) | +32.1% | 78.7 (75.1-80.1) | 78.2 (77.1-79.1) |
+| qwen3.5-0.8b (q6_k) | 2281.3 (2222.6-2316.4) | 2782.7 (2681.8-2904.0) | +22.0% | 94.7 (90.9-96.1) | 95.7 (95.0-96.2) |
+| llama-3.2-3b (q6_k) | 600.8 (596.7-612.3) | 821.6 (811.3-855.2) | +36.8% | 29.5 (29.4-30.3) | 29.5 (29.2-30.3) |
+| qwen3.5-4b (q6_k) | 447.1 (441.0-450.2) | 591.1 (586.1-594.8) | +32.2% | 22.5 (22.0-22.8) | 22.4 (22.1-22.9) |
+
+Every Z1 run is over every base run in prefill, on every file. Decode is
+inside its spread on all seven. The gain is above the prediction: the
+nibble and q6_k files +31-38% where the panel is the chunk, the q8_0 and
+the Qwen3.5 0.8B less, since more of their chunk is elsewhere (embedding
+and head width, the delta layers).
+
+**Z2.** The same two binaries forced onto the other paths, three rounds,
+four binaries interleaved:
+
+| file | `avxvnni` base | `avxvnni` Z1 | `maddubs` base | `maddubs` Z1 |
+|---|---|---|---|---|
+| lfm2.5-350m | 5866.9 (5682.2-5882.5) | 5812.5 (5802.3-5872.9) | 4925.7 (4912.3-4934.3) | 4865.6 (4831.6-4995.1) |
+| llama-3.2-1b | 1614.2 (1605.7-1614.3) | 1612.7 (1593.3-1617.1) | 1339.3 (1336.7-1397.8) | 1352.3 (1352.0-1375.5) |
+| minicpm5-1b | 2226.3 (2209.5-2283.1) | 2266.1 (2154.7-2274.1) | 1895.1 (1884.2-1957.6) | 1896.2 (1887.2-1929.9) |
+
+All inside the spread, decode too (80-108 on every cell, within 1.3%).
+The two objects' code is not byte-identical (`pack_panel` takes the row
+count; gcc 15 without LTO emits 3 and 2 more instructions in the two
+entries, with registers renumbered), and it does not measure.
+
+Z1 kept on the 9950X with gcc 15; Zen 4, the other Zen 5 and clang below.
+
+Two more, written before their edits:
+
+| # | hypothesis |
+|---|---|
+| Z3 | **Eight columns against a loaded zmm block, not four.** The zmm panel loads a block's eight weight vectors once per four columns; with 32 registers, eight weight vectors and eight accumulators fit (and the four-column body uses 14). Each weight load then feeds eight VPDPBUSD instead of four, so the load ports carry one 64-byte load per eight multiplies besides the broadcasts. Predict +3-8% prefill on the 9950X if the loop is load bound, level if it is the multiplies |
+| Z4 | **Deal rows sixteen at a time where the zmm panel runs.** `pn_k_panel_rows` is 8, so the pool's halving pieces end in eight-row pieces, which go to the ymm panel at half the rate. Returning 16 when the chosen path has the zmm panel moves those rows onto it; the rows a split leaves after its last multiple of eight are the same rows either way, so the bits do not change. Predict +1-4% on files whose matrices are short (qwen3.5-0.8b, smollm2-360m), level on the 3B files |
+
+**Z3 measured: rejected.** The 9950X, gcc 15.2, Z1 against Z3, five rounds:
+prefill smollm2-360m 4920.6 (4586.1-5042.4) -> 4371.5 (4344.9-4456.2),
+lfm2.5-350m 8130.0 -> 6935.3, minicpm5-1b 2998.6 -> 2661.3, llama-3.2-1b
+2204.2 -> 1945.3, qwen3.5-0.8b 2715.8 -> 2551.5, llama-3.2-3b 813.2 ->
+719.6, qwen3.5-4b 589.7 -> 521.9: -6 to -15%, every Z3 run under every Z1
+run; decode level. The eight-column body does not fit: gcc gives each
+zmm panel function 16 zmm spill slots (none at four columns) and triples
+its length (331-389 instructions to 1009-1073), since the column pointers,
+scales and accumulators of eight columns are live across the block loop
+along with the eight weight vectors. Reverted; four columns stays.
+
+**Z4 measured: kept.** The 9950X, gcc 15.2, Z1 against Z4, five rounds,
+prefill (decode alongside):
+
+| file | Z1 | Z4 | | decode Z1 -> Z4 |
+|---|---|---|---|---|
+| smollm2-360m | 4899.2 (4822.9-5017.5) | 5277.3 (5106.2-5413.9) | +7.7% | 139.2 -> 133.6 (132.2-143.9) |
+| lfm2.5-350m | 8235.5 (7941.5-8396.2) | 8283.9 (7645.3-8508.0) | +0.6% | 281.0 -> 281.4 |
+| minicpm5-1b | 2939.7 (2856.3-3055.5) | 3027.3 (2979.2-3047.5) | +3.0% | 105.1 -> 105.6 |
+| llama-3.2-1b | 2162.9 (2128.4-2386.5) | 2219.3 (2175.4-2357.0) | +2.6% | 79.5 -> 80.5 |
+| qwen3.5-0.8b | 2747.6 (2559.5-2770.9) | 2795.4 (2748.3-2820.1) | +1.7% | 95.3 -> 95.3 |
+| llama-3.2-3b | 803.7 (797.7-816.2) | 822.0 (802.8-830.1) | +2.3% | 30.0 -> 30.1 |
+| qwen3.5-4b | 587.9 (585.9-604.5) | 603.8 (601.7-609.0) | +2.7% | 22.7 -> 22.5 |
+
+smollm2-360m's decode median read 4% low with its range over Z1's, so the
+three smallest files again, eight rounds at TG 128: decode smollm2-360m
+140.3 (139.2-145.4) -> 141.8 (138.8-148.7), smollm2-135m 349.9 (337.6-357.1)
+-> 356.7 (346.1-363.4), lfm2.5-350m 296.3 (285.0-300.2) -> 293.8
+(288.3-303.3): level. Prefill in that run: smollm2-360m 5005.6 -> 5426.0
+(+8.4%), smollm2-135m 10505.8 -> 11338.7 (+7.9%), lfm2.5-350m 8204.4 ->
+8624.6 (+5.1%), every Z4 run over every Z1 run on all three. The small
+files gain most, as predicted: their matrices are short, so a larger share
+of the dealt pieces were eight-row ones. Logits digests unchanged on all
+seven files; the bits do not depend on the grain.
+
+### The other compiler and the other two boxes
+
+**clang 21.1.8 on the 9950X** (Linux build, `CC=clang`, kcheck 0 values
+differ, isacheck ok), base against Z1, three rounds: smollm2-360m 3806.4
+(3680.4-3894.9) -> 4554.2 (4341.0-4835.4, +19.6%), lfm2.5-350m 5851.3 ->
+8098.2 (+38.4%), minicpm5-1b 2326.5 -> 3058.1 (+31.4%), llama-3.2-1b
+1689.2 -> 2245.6 (+32.9%), qwen3.5-0.8b 2277.9 -> 2821.3 (+23.9%),
+llama-3.2-3b 600.4 -> 836.7 (+39.4%), qwen3.5-4b 453.9 -> 603.8 (+33.0%);
+every Z1 run over every base run. Decode inside the spread on six; on
+smollm2-360m 144.6 (142.6-147.0) -> 138.5 (133.2-144.5), ranges overlapping,
+and gcc's five rounds and Z4's eight read that file level. The two
+compilers agree to within 3% of each other on every gain.
+
+**evo1** (Ryzen AI Max+ 395, Strix Halo, Zen 5 with full-width zmm; Ubuntu,
+gcc 13.3, 16 threads, `balance_performance`; kcheck 0 values differ), five
+rounds, base against Z1:
+
+| file | prefill base | prefill Z1 | | decode base -> Z1 |
+|---|---|---|---|---|
+| smollm2-360m | 3391.8 (3248.1-3396.2) | 4429.8 (4303.4-4465.9) | +30.6% | 194.2 -> 194.0 |
+| lfm2.5-350m | 5589.4 (5010.1-5654.9) | 7466.0 (7290.6-7514.4) | +33.6% | 426.3 -> 430.8 |
+| minicpm5-1b | 2341.6 (2301.8-2410.2) | 2979.8 (2815.6-3030.8) | +27.3% | 154.4 -> 155.8 |
+| llama-3.2-1b | 1728.9 (1715.6-1732.5) | 2282.0 (2265.7-2296.1) | +32.0% | 112.3 -> 114.8 |
+| qwen3.5-0.8b | 2254.2 (2102.8-2293.7) | 2723.4 (2635.9-2770.8) | +20.8% | 138.4 -> 139.0 |
+| llama-3.2-3b | 595.0 (590.6-597.5) | 773.3 (770.0-777.9) | +30.0% | 39.2 -> 39.2 |
+| qwen3.5-4b | 420.1 (399.1-429.6) | 573.4 (546.0-576.4) | +36.5% | 31.5 -> 31.5 |
+
+and base, Z1, Z4 interleaved, five rounds: smollm2-360m 3423.6 / 4348.8 /
+4448.8, minicpm5-1b 2380.5 / 2969.5 / 3212.9, qwen3.5-0.8b 2245.7 / 2682.3 /
+2846.8, qwen3.5-4b 419.1 / 574.1 / 591.6 (Z4 over Z1 +2.3% to +8.2%; base
+to Z4 +26.8% to +41.2%); decode level (193.5 / 192.5 / 196.9 on
+smollm2-360m, 31.4 / 31.6 / 31.4 on qwen3.5-4b).
+
+**LENNY** (Ryzen 7 PRO 8840HS, Zen 4, a zmm op in two halves; Windows 11 on
+mains, power scheme Balanced as found, llvm-mingw clang 23.1.2 .exe files,
+default threads; `kcheck.exe` 0 values differ, CPU under 6% before each
+run; the model files there carry pre-retag headers, which differ only in
+sampling defaults), five rounds, base against Z1:
+
+| file | prefill base | prefill Z1 | | decode base -> Z1 |
+|---|---|---|---|---|
+| smollm2-360m | 1923.5 (1689.4-2104.7) | 2152.8 (2103.4-2180.9) | +11.9% | 112.1 -> 111.0 |
+| lfm2.5-350m | 2635.5 (2591.6-3042.6) | 3032.8 (2951.5-3342.7) | +15.1% | 205.9 -> 205.0 |
+| minicpm5-1b | 1002.4 (946.6-1106.4) | 1123.6 (1116.8-1174.1) | +12.1% | 82.5 -> 83.1 |
+| llama-3.2-1b | 744.7 (709.2-759.2) | 817.4 (760.8-826.2) | +9.8% | 61.3 -> 60.7 |
+| qwen3.5-0.8b | 1088.9 (958.7-1139.2) | 1199.1 (1136.9-1277.6) | +10.1% | 74.7 -> 74.4 |
+| llama-3.2-3b | 275.1 (265.9-282.1) | 300.6 (296.7-305.6) | +9.3% | 22.5 -> 22.8 |
+| qwen3.5-4b | 181.4 (179.7-183.7) | 216.8 (214.7-223.9) | +19.5% | 17.1 -> 17.1 |
+
+and base, Z1, Z4 interleaved, five rounds: smollm2-360m 1972.5 / 2105.2 /
+2245.8, minicpm5-1b 1038.7 / 1107.9 / 1113.3, qwen3.5-0.8b 1104.1 / 1217.8 /
+1256.4, qwen3.5-4b 187.3 / 218.7 / 216.5 (Z4 over Z1 -1.0% to +6.7%, the
+two small files up, the others inside the laptop's spread; base to Z4
++7.2% to +15.6%); decode level on all four.
+
+Zen 4 gains about a third of what Zen 5 gains, above Z1's prediction of
+0-10%: with the multiplies at the same rate, the halved broadcasts,
+loads, converts and FMAs per row are what it buys. Both Zen generations
+take the zmm panel; the path stays `avx512vnni`, chosen by CPUID as before,
+so there is no new flag and nothing changes on a CPU without AVX-512 (Z2).
+On an Intel part with AVX-512 VNNI (Ice Lake and later Xeons, Sapphire
+Rapids) the zmm panel is unmeasured: it is the same instructions, and
+whether 512-bit work lowers the clock there is the open question.
+
+`make check` on the branch (models linked in): 0 failures, isacheck ok,
+check-win built (2m33s).

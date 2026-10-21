@@ -35,7 +35,10 @@
  * time from CPUID ("the int8 gemm, by CPU" below), so the one binary that
  * runs on every AVX2 machine still uses VNNI on the ones that have it:
  * prefill +15-23% on the 9950X, +8-24% on an N95, +6-44% on a Zen 4
- * laptop, on four- and six-bit files (backend/avx2/CLIMB.md, V1-V4).
+ * laptop, on four- and six-bit files (backend/avx2/CLIMB.md, V1-V4). On
+ * the avx512vnni path the prompt panel is sixteen rows at zmm: prefill
+ * +21-38% on Zen 5 (the 9950X, Strix Halo) and +9-20% on Zen 4, which
+ * splits a zmm op in two (CLIMB.md, 2026-10-20, Z1).
  *
  * Both operands of the heavy matmuls carry a per-32 scale, so no weight is
  * ever widened to float:
@@ -148,10 +151,10 @@ int pn_k_gemv_threads(int n_pool, uint32_t main_type) {
     return v > n_pool ? n_pool : v;
 }
 
-/* The prefill panel is eight rows (gemm_i8.c, PN_PR), and the rows a split
- * leaves over take the decode dot, so a boundary that is not a multiple of
- * eight moves rows between the two. */
-uint32_t pn_k_panel_rows(void) { return 8; }
+/* The prefill panel is eight rows (gemm_i8.c, PN_PR), sixteen on the
+ * avx512vnni path's zmm panel (pn_dots below), and the rows a split leaves
+ * over take the decode dot, so a boundary that is not a multiple of eight
+ * moves rows between the two. Defined with the paths. */
 
 /* 128 columns, the most core/ allows (PN_CHUNK), at every width. The panel's
  * repack is spread over twice the columns and Zen 5's 1 MB L2 still holds a
@@ -316,13 +319,14 @@ static const struct pn_dot {
     const char *name;           /* PN_I8_DOT's spelling, and the bench line's */
     pn_avx2_gemm_fn *gemm;
     int needs;                  /* the PN_CPU_* bits it runs on */
+    uint32_t rows;              /* its widest prompt panel, pn_k_panel_rows */
 } pn_dots[] = {
-    { "maddubs",    pn_avx2_gemm_i8_maddubs,    0 },
+    { "maddubs",    pn_avx2_gemm_i8_maddubs,    0,                 8 },
 #ifdef PN_DOT_AVX512VNNI
-    { "avx512vnni", pn_avx2_gemm_i8_avx512vnni, PN_CPU_AVX512VNNI },
+    { "avx512vnni", pn_avx2_gemm_i8_avx512vnni, PN_CPU_AVX512VNNI, 16 },
 #endif
 #ifdef PN_DOT_AVXVNNI
-    { "avxvnni",    pn_avx2_gemm_i8_avxvnni,    PN_CPU_AVXVNNI },
+    { "avxvnni",    pn_avx2_gemm_i8_avxvnni,    PN_CPU_AVXVNNI,    8 },
 #endif
 };
 
@@ -346,6 +350,11 @@ __attribute__((constructor)) static void pn_dot_pick(void) {
     for (int i = 0; e && (d = pn_dot_nth(i)); i++)
         if (!strcmp(d->name, e)) g_dot = d;
 }
+
+/* The pool deals a matmul's rows in pieces of this many (core/forward.c),
+ * so that every piece fills the chosen path's widest panel. A row's bits do
+ * not depend on which panel it meets, so this is speed only (CLIMB.md, Z4). */
+uint32_t pn_k_panel_rows(void) { return g_dot->rows; }
 
 const char *pn_k_dot(int i) {
     if (i < 0) return g_dot->name;

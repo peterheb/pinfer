@@ -534,7 +534,9 @@ static void dot_shapes(float *o, uint32_t type, uint32_t cols, uint32_t rows, ui
 static long g_dot_diff;
 
 static void dot_case(uint32_t type, uint32_t cols, uint32_t T, int extreme) {
-    const uint32_t rows = 13;
+    /* 29 = a sixteen-row panel (avx2's zmm one), an eight-row one and five
+     * rows left over, so every panel a backend has meets every other */
+    const uint32_t rows = 29;
     size_t rb = pn_row_bytes(type, cols), n = (size_t)T * rows;
     char *w = pn_alloc(rb * rows);
     for (uint32_t r = 0; r < rows; r++) {
