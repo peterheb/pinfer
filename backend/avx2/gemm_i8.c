@@ -7,7 +7,8 @@
  * -mavx512vnni -mavx512vl, and in those two VPDPBUSD does the pair's work in
  * one instruction: the VEX encoding (Alder Lake and later, the N95's
  * Gracemont, Zen 5) and the EVEX one at ymm width (Zen 4, Xeons since
- * Cascade Lake). Each object exports its gemm under its own name, and
+ * Cascade Lake); that last object's prompt panel is also sixteen rows wide
+ * at zmm (panel_gemm_z). Each object exports its gemm under its own name, and
  * kernels.c calls the one this CPU can run (pn_k_dot there). Nothing in a
  * VNNI object is reached except through that call, so its compiler is free
  * to use the extra instructions anywhere in it.
@@ -852,6 +853,12 @@ static inline void panel_gemm_q6k(float *out, uint32_t out_stride, uint32_t r0,
  * panel's to the bit, and a piece of eight rows that a dealing leaves over
  * goes to that panel without changing anything. Only VNNI reaches here, so
  * there is no int16 stage: every unit is a VPDPBUSD chain from its seed.
+ *
+ * Prefill against the eight-row panel, PP 512: +21-38% on the 9950X and on
+ * Strix Halo (Zen 5, full-width zmm), +9-20% on a Zen 4 8840HS, where a zmm
+ * op is two halves and only the front end and the epilogue halve. Four
+ * columns a block, as at ymm: eight spilled 16 zmm slots and lost 6-15%
+ * (backend/avx2/CLIMB.md, 2026-10-20, Z1 and Z3).
  */
 static inline __m512i pn_bc4z(const int8_t *p) {
     int32_t v;

@@ -1927,3 +1927,70 @@ three smallest files again, eight rounds at TG 128: decode smollm2-360m
 files gain most, as predicted: their matrices are short, so a larger share
 of the dealt pieces were eight-row ones. Logits digests unchanged on all
 seven files; the bits do not depend on the grain.
+
+### The other compiler and the other two boxes
+
+**clang 21.1.8 on the 9950X** (Linux build, `CC=clang`, kcheck 0 values
+differ, isacheck ok), base against Z1, three rounds: smollm2-360m 3806.4
+(3680.4-3894.9) -> 4554.2 (4341.0-4835.4, +19.6%), lfm2.5-350m 5851.3 ->
+8098.2 (+38.4%), minicpm5-1b 2326.5 -> 3058.1 (+31.4%), llama-3.2-1b
+1689.2 -> 2245.6 (+32.9%), qwen3.5-0.8b 2277.9 -> 2821.3 (+23.9%),
+llama-3.2-3b 600.4 -> 836.7 (+39.4%), qwen3.5-4b 453.9 -> 603.8 (+33.0%);
+every Z1 run over every base run. Decode inside the spread on six; on
+smollm2-360m 144.6 (142.6-147.0) -> 138.5 (133.2-144.5), ranges overlapping,
+and gcc's five rounds and Z4's eight read that file level. The two
+compilers agree to within 3% of each other on every gain.
+
+**evo1** (Ryzen AI Max+ 395, Strix Halo, Zen 5 with full-width zmm; Ubuntu,
+gcc 13.3, 16 threads, `balance_performance`; kcheck 0 values differ), five
+rounds, base against Z1:
+
+| file | prefill base | prefill Z1 | | decode base -> Z1 |
+|---|---|---|---|---|
+| smollm2-360m | 3391.8 (3248.1-3396.2) | 4429.8 (4303.4-4465.9) | +30.6% | 194.2 -> 194.0 |
+| lfm2.5-350m | 5589.4 (5010.1-5654.9) | 7466.0 (7290.6-7514.4) | +33.6% | 426.3 -> 430.8 |
+| minicpm5-1b | 2341.6 (2301.8-2410.2) | 2979.8 (2815.6-3030.8) | +27.3% | 154.4 -> 155.8 |
+| llama-3.2-1b | 1728.9 (1715.6-1732.5) | 2282.0 (2265.7-2296.1) | +32.0% | 112.3 -> 114.8 |
+| qwen3.5-0.8b | 2254.2 (2102.8-2293.7) | 2723.4 (2635.9-2770.8) | +20.8% | 138.4 -> 139.0 |
+| llama-3.2-3b | 595.0 (590.6-597.5) | 773.3 (770.0-777.9) | +30.0% | 39.2 -> 39.2 |
+| qwen3.5-4b | 420.1 (399.1-429.6) | 573.4 (546.0-576.4) | +36.5% | 31.5 -> 31.5 |
+
+and base, Z1, Z4 interleaved, five rounds: smollm2-360m 3423.6 / 4348.8 /
+4448.8, minicpm5-1b 2380.5 / 2969.5 / 3212.9, qwen3.5-0.8b 2245.7 / 2682.3 /
+2846.8, qwen3.5-4b 419.1 / 574.1 / 591.6 (Z4 over Z1 +2.3% to +8.2%; base
+to Z4 +26.8% to +41.2%); decode level (193.5 / 192.5 / 196.9 on
+smollm2-360m, 31.4 / 31.6 / 31.4 on qwen3.5-4b).
+
+**LENNY** (Ryzen 7 PRO 8840HS, Zen 4, a zmm op in two halves; Windows 11 on
+mains, power scheme Balanced as found, llvm-mingw clang 23.1.2 .exe files,
+default threads; `kcheck.exe` 0 values differ, CPU under 6% before each
+run; the model files there carry pre-retag headers, which differ only in
+sampling defaults), five rounds, base against Z1:
+
+| file | prefill base | prefill Z1 | | decode base -> Z1 |
+|---|---|---|---|---|
+| smollm2-360m | 1923.5 (1689.4-2104.7) | 2152.8 (2103.4-2180.9) | +11.9% | 112.1 -> 111.0 |
+| lfm2.5-350m | 2635.5 (2591.6-3042.6) | 3032.8 (2951.5-3342.7) | +15.1% | 205.9 -> 205.0 |
+| minicpm5-1b | 1002.4 (946.6-1106.4) | 1123.6 (1116.8-1174.1) | +12.1% | 82.5 -> 83.1 |
+| llama-3.2-1b | 744.7 (709.2-759.2) | 817.4 (760.8-826.2) | +9.8% | 61.3 -> 60.7 |
+| qwen3.5-0.8b | 1088.9 (958.7-1139.2) | 1199.1 (1136.9-1277.6) | +10.1% | 74.7 -> 74.4 |
+| llama-3.2-3b | 275.1 (265.9-282.1) | 300.6 (296.7-305.6) | +9.3% | 22.5 -> 22.8 |
+| qwen3.5-4b | 181.4 (179.7-183.7) | 216.8 (214.7-223.9) | +19.5% | 17.1 -> 17.1 |
+
+and base, Z1, Z4 interleaved, five rounds: smollm2-360m 1972.5 / 2105.2 /
+2245.8, minicpm5-1b 1038.7 / 1107.9 / 1113.3, qwen3.5-0.8b 1104.1 / 1217.8 /
+1256.4, qwen3.5-4b 187.3 / 218.7 / 216.5 (Z4 over Z1 -1.0% to +6.7%, the
+two small files up, the others inside the laptop's spread; base to Z4
++7.2% to +15.6%); decode level on all four.
+
+Zen 4 gains about a third of what Zen 5 gains, above Z1's prediction of
+0-10%: with the multiplies at the same rate, the halved broadcasts,
+loads, converts and FMAs per row are what it buys. Both Zen generations
+take the zmm panel; the path stays `avx512vnni`, chosen by CPUID as before,
+so there is no new flag and nothing changes on a CPU without AVX-512 (Z2).
+On an Intel part with AVX-512 VNNI (Ice Lake and later Xeons, Sapphire
+Rapids) the zmm panel is unmeasured: it is the same instructions, and
+whether 512-bit work lowers the clock there is the open question.
+
+`make check` on the branch (models linked in): 0 failures, isacheck ok,
+check-win built (2m33s).

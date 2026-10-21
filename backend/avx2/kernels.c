@@ -35,7 +35,10 @@
  * time from CPUID ("the int8 gemm, by CPU" below), so the one binary that
  * runs on every AVX2 machine still uses VNNI on the ones that have it:
  * prefill +15-23% on the 9950X, +8-24% on an N95, +6-44% on a Zen 4
- * laptop, on four- and six-bit files (backend/avx2/CLIMB.md, V1-V4).
+ * laptop, on four- and six-bit files (backend/avx2/CLIMB.md, V1-V4). On
+ * the avx512vnni path the prompt panel is sixteen rows at zmm: prefill
+ * +21-38% on Zen 5 (the 9950X, Strix Halo) and +9-20% on Zen 4, which
+ * splits a zmm op in two (CLIMB.md, 2026-10-20, Z1).
  *
  * Both operands of the heavy matmuls carry a per-32 scale, so no weight is
  * ever widened to float:
