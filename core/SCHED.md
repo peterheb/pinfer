@@ -1190,3 +1190,35 @@ The desktop's own pick: one pair (16/16, avx2 reads on the pool and the 16
 cores time equal), so nothing to race and nothing to check; llama-3.2-1b
 started "14 fast of 16" in 1 of 5 runs on both trees and raced 16/16
 against 14/14.
+
+### The Core 3 304 shelf on this tree
+
+1244eaa (x64 4a7f803f), bench.ps1 as shelf2.cmd ran it, Best performance,
+idle.ps1 quiet before the start (dwm 0.6%, the rest under 0.4%), 07:18-08:01
+box time: bench-db/core3-304-mini-pc-2026-10-22-1244eaa.jsonl, 33 files x 3.
+
+- Readers 5/5 in all 96 decode runs (the 1984b5c shelf: 95 of 96). Every
+  probe took 2 rounds, 4 untimed tokens; 1/1 out each time, its best token
+  1.76-2.78x 5/5's; no second probe.
+- Of the 192 probe tokens on 5/5, 11 ran more than 1.25x past their pair's
+  best and 1 more than 2.5x (smollm2-135m, 29.9 against 5.8 ms, in round
+  two): the old rule needed one past about 2.5x in round one, which none
+  was here, against 1 in 207 runs before.
+- The pool: 58 runs started "1 fast of 5, pinned", 41 started "5 fast" and
+  were revised once to "1 fast, pinned"; all ended at 1 fast, pinned, E-core
+  speeds 0.38-0.57. The prompt race was skipped on the share (0.30-0.38) in
+  every decoder run.
+- Decode best of three against the 1924939 shelf (2026-10-20 00:41):
+  median 0.953 of it per file [0.915-0.999]; against 1984b5c (2026-10-21
+  20:33) 1.035. The 9B files, read at the memory's speed: 7.5, 6.8, 7.2.
+
+The gap to 1924939 is not a decision the records show: 1924939 and 1984b5c
+recorded readers 5/5 on every run but one, the same thread count, chunk and
+int8 dot, and this shelf shows the same decode pick, the same final core
+verdict and no race on every run. The older shelves do not record the
+pool's verdict, so a different pin there cannot be ruled out from their
+records; but the membw-bound 9B files move as much as the small ones, and
+the three shelves since 1924939 (4fd3e1f, 1984b5c, 1244eaa) read 0.94,
+0.915 and 0.953 of it on decode
+with the same decisions, which reads as the box (its memory clock or power
+state across the day), not the engine.
