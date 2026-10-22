@@ -628,21 +628,20 @@ formats read at two cores is not the instrument it was.
 | Mac mini M4 Pro | `neon-dp` | granite-4.0-1b q4_1 | 394 tok/s | 48.2 tok/s |
 | Mac mini M4 Pro | `neon-dp` | granite-4.2-3b q4_1 | 208 tok/s | 39.4 tok/s |
 | x86-64, 32 cores, gcc | `ref` | MiniCPM5-1B | 146 tok/s | 68 tok/s |
-| Ryzen 9 9950X, 16 cores, WSL2, gcc 15 | `avx2` | MiniCPM5-1B q4_k/q6_k | 1516 tok/s | 104.9 tok/s |
-| Ryzen 9 9950X | `avx2` | LFM2.5-1.2B QAD q4_0 | 1165 tok/s | 91.3 tok/s |
-| Ryzen 9 9950X | `avx2` | Spark-X2.5-1.7B q6_k | 706 tok/s | 44.2 tok/s |
+| Ryzen 9 9950X, 16 cores, WSL2, gcc 15 | `avx2` | MiniCPM5-1B q4_k/q6_k | 3066 tok/s | 106.9 tok/s |
+| Ryzen 9 9950X | `avx2` | LFM2.5-1.2B QAD q4_0 | 2584 tok/s | 92.3 tok/s |
+| Ryzen 9 9950X | `avx2` | Spark-X2.5-1.7B q6_k | 1334 tok/s | 44.3 tok/s |
 
-The Ryzen rows are 2026-10-03 on tree `e8e8894` (`pinfer bench -t 16 --draft 0`,
-one warm-up then seven `--no-warm` runs, medians; WSL2 timing spreads 3-9% a run).
-Decode is the exact head on the bench's old stream, like every decode column
-here; through the two-stage head (`decode (prose)`) the three read 113.7,
-100.1 and 46.5 tok/s. They are 1-5% under the 2026-09-24 rows, and most of
-that is the box on the day: the `8e02a92`-era binary (`0596bde`) alternated
-with this tree in one window, three rounds, read LFM2.5-1.2B's decode level
-(91.2 against 91.2) and MiniCPM5-1B's 2% apart inside overlapping ranges
-(104.0, 102.1-106.3, against 106.2, 105.5-108.1), prefill 1.0-1.3% apart
-inside each other's ranges.
-They moved 15-28% of prefill since 2026-09-18 on a chunk of 128 columns and a
+The Ryzen rows are 2026-10-22 on tree `1984b5c` (`pinfer bench -t 16 --draft 0`,
+one warm-up then seven `--no-warm` runs, medians; prefill ranges within 3% of
+the median, decode 1-5%). Decode is the exact head on the bench's old stream, like every decode column
+here; through the two-stage head (`decode (prose)`) the three read 117.4,
+101.0 and 46.5 tok/s. Prefill is about twice the 2026-10-03 rows (1516, 1165
+and 706 tok/s) with decode level. Two steps account for most of it: `VPDPBUSD`
+picked at startup (15-23% here, see the VNNI paragraph under the backends)
+and, on a CPU with AVX512-VNNI, a sixteen-row zmm prompt panel (21-38% by
+itself; `backend/avx2/CLIMB.md` rows Z1 and Z4).
+Earlier, prefill moved 15-28% after 2026-09-18 on a chunk of 128 columns and a
 vector SiLU and GeGLU (`backend/avx2/CLIMB.md`). 2026-09-18 was the day `avx2`
 got real kernels for q4_0, q4_k
 and q6_k — until then those three types ran a scalar loop there, as they had
@@ -1582,6 +1581,14 @@ which is what the image towers run. Prefill is 15-23% faster on the 9950X,
 fifth to two thirds shorter: Gemma 4 E2B's 8.9 -> 7.0 s on the N95 and 3.2
 -> 2.3 s on the Ryzen. Decode is level everywhere but on the Zen 4 laptop,
 whose q6_k decode was compute-bound and gains 8-17%.
+
+Where AVX512-VNNI is chosen, the prompt panel is sixteen rows wide at zmm
+rather than eight at ymm, one `VPDPBUSD zmm` a four-byte group per column,
+each lane still one row with the same sums in the same order, so the bits do
+not move. Prefill gains 21-38% on the 9950X and 27-41% on a Strix Halo
+(Zen 5, full-width 512-bit datapaths), and 7-20% on the 8840HS, whose Zen 4
+cores run a zmm op as two halves. Decode is level; it does not use the
+panel. Intel parts with AVX512-VNNI take the same path and are unmeasured.
 
 **Qwen3.5** (`arch/qwen35.c`) is the first model here that is not a
 transformer. Three layers in four replace attention with a Gated DeltaNet
