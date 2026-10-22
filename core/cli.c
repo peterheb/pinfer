@@ -1189,6 +1189,7 @@ typedef struct {
     double enc_ms, enc_first_ms;             /* the steady encode, and the first */
     int    turn_n;                           /* the turn's prefill, or the vector */
     double turn_ms;
+    int    settle_chunks, probe_tokens;      /* untimed, before the prefill and the decode */
 } bench_rec;
 
 static void json_put_str(const char *s) {
@@ -1209,6 +1210,44 @@ static const char *base_name(const char *path) {
 }
 
 static double per_s(int n, double ms) { return ms > 0 ? n * 1000.0 / ms : 0; }
+
+/* What the run decided for itself, which a slower record may owe to a
+ * different decision rather than a slower moment: the pool's verdict on its
+ * cores at start and as it stands, the prompt's width and its race, and
+ * decode's probe with every token it timed. */
+static void bench_json_decisions(const pn_model *m, const bench_rec *r) {
+    pn_pool_record pr;
+    pn_pool_record_get(&pr);
+    printf(",\"pool\":{\"start\":{\"fast\":%d,\"pinned\":%s},\"fast\":%d,\"pinned\":%s,"
+           "\"ranking\":%s,\"revised\":%d,\"ranked_ms\":%.1f,\"cores\":[",
+           pr.start_fast, pr.start_pinned ? "true" : "false", pn_pool_fast(),
+           pn_pool_pinned() ? "true" : "false", pr.ranking ? "true" : "false", pr.revised,
+           pr.ranked_ms);
+    int cpu, slow;
+    double sp;
+    for (int k = 0; pn_pool_core(k, &cpu, &sp, &slow); k++)
+        printf("%s{\"cpu\":%d,\"speed\":%.3f,\"slow\":%s}", k ? "," : "", cpu, sp,
+               slow ? "true" : "false");
+    const pn_prompt_race *pw = pn_prompt_race_get();
+    static const char *how[3] = { "none", "skipped", "raced" };
+    printf("]},\"prompt_width\":{\"threads\":%d,\"race\":\"%s\",\"share\":%.3f,\"laps\":[",
+           pn_prompt_threads(), how[pw->how], pw->share);
+    for (int i = 0; i < pw->laps; i++) printf("%s%.2f", i ? "," : "", pw->lap[i]);
+    printf("],\"untimed_chunks\":%d}", r->settle_chunks);
+    if (m->bidir) return;
+    const pn_dec_probe *p = pn_decode_probe();
+    printf(",\"decode_probe\":{\"pairs\":[");
+    for (int i = 0; i < p->n; i++) {
+        printf("%s{\"readers\":%d,\"width\":%d,\"ms\":[", i ? "," : "",
+               p->pair[i].readers, p->pair[i].width);
+        for (int t = 0; t < p->tokens[i]; t++) printf("%s%.3f", t ? "," : "", p->ms[i][t]);
+        printf("],\"best\":%.3f,\"out\":%s}", p->best[i], p->out[i] ? "true" : "false");
+    }
+    printf("],\"rounds\":%d,\"pick\":{\"readers\":%d,\"width\":%d},\"probes\":%d,"
+           "\"rechecked\":%s,\"steady_ms\":%.3f,\"untimed_tokens\":%d}",
+           p->rounds, p->pair[p->pick].readers, p->pair[p->pick].width, p->probes,
+           p->rechecked ? "true" : "false", p->steady_ms, r->probe_tokens);
+}
 
 /* bench --json: the run as one JSON object on stdout, while the lines go to
  * stderr. A script collects records without parsing prose. The engine
@@ -1245,6 +1284,7 @@ static void bench_json(const char *path, const pn_model *m, const pn_ctx *c, con
            m->bidir ? 0 : pn_decode_width(), c->chunk);
     printf("\"%s\":{\"tokens\":%d,\"ms\":%.1f,\"tok_s\":%.2f}",
            m->bidir ? "encode" : "prefill", r->n_pp, r->pp_ms, per_s(r->n_pp, r->pp_ms));
+    bench_json_decisions(m, r);
     if (r->n_tg) {
         printf(",\"decode\":{\"tokens\":%d,\"ms\":%.1f,\"tok_s\":%.2f}",
                r->n_tg, r->tg_ms, per_s(r->n_tg, r->tg_ms));
@@ -1462,12 +1502,17 @@ static int cmd_bench(int argc, char **argv) {
     /* The tokens decode's probe races its pairs on (core/forward.c,
      * dec_begin) run first and untimed: they are a one-off of the process,
      * and inside the 64 they cost an RK3399 2.5-4% of its decode line, which
-     * a longer answer does not pay (core/SCHED.md, 2026-10-18). They are the
-     * stream's first tokens, so the timed ones sit that many positions
-     * further on, at most 12. */
+     * a longer answer does not pay (core/SCHED.md, 2026-10-18). So do the
+     * decided pair's first PN_DEC_CHECK tokens where they are a check, and a
+     * second probe if the check calls for one (core/SCHED.md, 2026-10-22).
+     * They are the stream's first tokens, so the timed ones sit that many
+     * positions further on: 2 to 12 for the probe, and where the pick keeps
+     * fewer readers than the backend's count, 4 more and at most 16 more
+     * again. */
     int32_t t = 42;
     int probe = 0;
-    while (pn_decode_probing() && probe < 16) { pn_forward(c, &t, 1, NULL); probe++; }
+    while (pn_decode_probing() && probe < 32) { pn_forward(c, &t, 1, NULL); probe++; }
+    r.settle_chunks = raced; r.probe_tokens = probe;
     t0 = pn_time_ms();
     for (int i = 0; i < n_tg; i++) pn_forward(c, &t, 1, NULL);
     double tg = pn_time_ms() - t0;
@@ -1478,8 +1523,36 @@ static int cmd_bench(int argc, char **argv) {
             "picked on %d untimed token%s\n",
             pn_readers(m.main_type), pn_pool_size(), pn_type_name(m.main_type),
             pn_decode_width(), probe, probe == 1 ? "" : "s");
-    fprintf(tx, "prompt     : chunks on %d of %d threads; settled on %d untimed chunk%s\n",
-            pn_prompt_threads(), pn_pool_size(), raced, raced == 1 ? "" : "s");
+    {   /* what the probe timed, so a slow line shows whether it was a different pick */
+        const pn_dec_probe *p = pn_decode_probe();
+        fprintf(tx, "probe      :");
+        if (p->n < 2) fprintf(tx, " one pair, nothing to race");
+        for (int i = 0; i < p->n && p->n > 1; i++) {
+            fprintf(tx, "%s %d/%d", i ? "," : "", p->pair[i].readers, p->pair[i].width);
+            for (int k = 0; k < p->tokens[i]; k++) fprintf(tx, " %.2f", p->ms[i][k]);
+            fprintf(tx, " ms%s", p->out[i] ? " (out)" : "");
+        }
+        if (p->n > 1) fprintf(tx, "; %d rounds", p->rounds);
+        fprintf(tx, "; steady %.2f ms%s\n", p->steady_ms,
+                p->rechecked ? "; probed again, the first pick trailed" : "");
+    }
+    {
+        const pn_prompt_race *pw = pn_prompt_race_get();
+        fprintf(tx, "prompt     : chunks on %d of %d threads; settled on %d untimed chunk%s",
+                pn_prompt_threads(), pn_pool_size(), raced, raced == 1 ? "" : "s");
+        if (pw->how == 1) fprintf(tx, "; no race, the fast cores hold %.2f", pw->share);
+        if (pw->how == 2) {
+            fprintf(tx, "; raced, laps");
+            for (int i = 0; i < pw->laps; i++) fprintf(tx, " %.1f", pw->lap[i]);
+            fprintf(tx, " ms");
+        }
+        pn_pool_record pr;
+        pn_pool_record_get(&pr);
+        fprintf(tx, "\ncores      : at start %d fast of %d%s; now %d fast%s, revised %d time%s\n",
+                pr.start_fast, pn_pool_size(), pr.start_pinned ? ", pinned" : "",
+                pn_pool_fast(), pn_pool_pinned() ? ", pinned" : "", pr.revised,
+                pr.revised == 1 ? "" : "s");
+    }
     r.n_pp = n_pp; r.pp_ms = pp; r.n_tg = n_tg; r.tg_ms = tg;
 
     /* The two lines above are the stream every bench number in README and

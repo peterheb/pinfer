@@ -1141,12 +1141,45 @@ int  pn_pool_fast(void);     /* workers on a core as fast as the fastest (core/p
 int  pn_readers(uint32_t main_type);   /* decode readers for a file of this type (core/forward.c) */
 int  pn_decode_width(void);            /* workers on decode's other jobs (core/forward.c) */
 int  pn_decode_probing(void);          /* the next decode token is one of the probe's */
+/* What decode's probe raced and kept (core/forward.c), for `pinfer bench`. */
+#define PN_DEC_PAIRS  3
+#define PN_DEC_ROUNDS 4
+typedef struct { int readers, width; } pn_dec_pair;
+typedef struct {
+    int         n;                          /* pairs; 1 is nothing to race */
+    pn_dec_pair pair[PN_DEC_PAIRS];
+    int         tokens[PN_DEC_PAIRS];       /* each pair's probe tokens, */
+    double      ms[PN_DEC_PAIRS][PN_DEC_ROUNDS];   /* their times, */
+    double      best[PN_DEC_PAIRS];         /* and the fastest */
+    uint8_t     out[PN_DEC_PAIRS];          /* dropped before the last round */
+    int         rounds, pick;               /* the pick: an index into pair, once decided */
+    int         probes;                     /* probes run in the process, */
+    int         rechecked;                  /* one of them because the pick's tokens trailed */
+    double      steady_ms;                  /* the pick's fastest token in its first window */
+} pn_dec_probe;
+const pn_dec_probe *pn_decode_probe(void);
 int  pn_prompt_threads(void);          /* workers on a prompt chunk (core/forward.c) */
 int  pn_prompt_probing(void);          /* the next full prompt chunk is one of the race's */
 int  pn_pool_pinned(void);   /* 1 when the workers were pinned to cores, fastest first */
 int  pn_pool_verdict(void);  /* changes whenever the fast count or the pins do (core/pool.c) */
 int  pn_pool_settled(void);  /* the running verdict has looked long enough and holds no change */
 double pn_pool_fast_share(void);   /* the fast workers' share of the pool's speed */
+/* What the pool decided at start and since (core/pool.c), for `pinfer bench`. */
+typedef struct {
+    int    start_fast, start_pinned;  /* the start's verdict */
+    int    revised, ranking;          /* times the running verdict changed; whether it runs */
+    double ranked_ms;                 /* measured jobs it read */
+} pn_pool_record;
+void pn_pool_record_get(pn_pool_record *r);
+int  pn_pool_core(int c, int *cpu, double *speed, int *slow);   /* core c, or 0 past the last */
+/* The prompt's width race (core/forward.c), for `pinfer bench`. */
+typedef struct {
+    int    how;                       /* 0: no race to run; 1: skipped, share too small; 2: raced */
+    double share;                     /* the fast cores' share when the first lap was due */
+    int    laps;                      /* pool, fast, fast, pool */
+    double lap[4];
+} pn_prompt_race;
+const pn_prompt_race *pn_prompt_race_get(void);
 /* Workers a job for "everyone" gets (pn_pool_run, pn_parallel_*): the pool,
  * or the decode width the forward set for this step (core/forward.c). */
 int  pn_pool_width(void);

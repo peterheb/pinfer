@@ -832,7 +832,9 @@ check-tools: check-toolcheck pinfer
 # logprobs (tests/detcheck.py, standard library only). Both files failed it
 # on the tree before prompts took the panel's order on every backend: SmolLM2
 # 135M (q8_0) on avx2 and on neon-dp, Granite 4.0 350M (q6_k) on avx2. About
-# 15 s on the desktop or a Pi 5.
+# 15 s on the desktop or a Pi 5. Then decode's probe on SmolLM2: one token
+# held up 50 ms must not move its pick, and a pick whose tokens trail after it
+# must be probed again (tests/probecheck.py, about 5 s).
 DET_MODELS := smollm2-135m.pnf granite-4.0-350m.pnf
 
 check-det: pinfer
@@ -842,7 +844,8 @@ check-det: pinfer
 	done; \
 	if [ -z "$$have" ]; then echo "check: no model in $(MODELS) for check-det - skipping"; exit 0; fi; \
 	if command -v python3 >/dev/null 2>&1; then python3 tests/detcheck.py ./pinfer $$have; \
-	else echo "check-det: no python3 - skipping tests/detcheck.py"; fi
+	else echo "check-det: no python3 - skipping tests/detcheck.py"; exit 0; fi; \
+	if [ -f "$(MODELS)/smollm2-135m.pnf" ]; then python3 tests/probecheck.py ./pinfer $(MODELS)/smollm2-135m.pnf; fi
 
 # Image input, the text half: what transformers does with an image and a
 # prompt (tests/visionref.py, which needs torch and writes VISION_DIR once)
