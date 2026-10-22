@@ -728,50 +728,73 @@ void pn_add_bias(pn_ctx *c, float *x, const pn_tensor *b, uint32_t T) {
  * readers with the fast cores' width and the reverse - were probed on five
  * boards and never won (core/SCHED.md, 2026-10-18), and on a slow board every
  * pair costs a token: an RK3399 spent four of its 64-token bench on four
- * losing pairs, 8% of its decode. The probe runs in rounds: each round
- * every pair still in the running gets one decode token, the order forward
- * on one round and reversed on the next so that drift favours none, and a
- * pair more than PN_DEC_DROP behind
- * the round's best is out - a pair that loses by a lot shows it in one
- * token (four readers of eight on an M4 Pro take 1.65x the time of eight on
- * qwen3.5-0.8b, and had cost four tokens, 5% of a 64-token bench). After
- * PN_DEC_PROBE rounds, or when one pair is left, the pair with the least
- * wall time over the rounds is kept, and a tie within PN_DEC_GAIN goes to
- * the pair that keeps fewer workers busy, then to the earlier pair (the
- * backend's count). Fewer busy workers for the same time is less power, and
- * the chip pays that back in clock over longer than a probe token: on the
- * i9-12900HK the probe reads six readers and six on the rest 2% ahead of
- * fourteen readers and six (18.1 against 18.5 ms over four tokens), and the
- * same pair decodes smollm2-135m 8% ahead over sixty-four (216-220 against
- * 199-203 tok/s, core/SCHED.md). Every job's rows are dealt (pn_deal), so
- * every pair writes the same bits, and nothing runs twice: the cost is the
- * probe's tokens on the pairs that lose. Workers in neither count sleep
- * through the token (pn_pool_set_active). PN_GEMV_THREADS names the readers
- * outright and PN_DECODE_THREADS the width; either shortens the list. */
-#define PN_DEC_PROBE 4              /* rounds */
+ * losing pairs, 8% of its decode.
+ *
+ * The probe runs in rounds: each round every pair still in the running gets
+ * one decode token, the order forward on one round and reversed on the next
+ * so that drift favours none. A pair is judged by its fastest token, since
+ * whatever else the machine does can only add to a token's time: one token
+ * that ran late says nothing about the pair, and a sum lets it outweigh the
+ * clean ones. From the second round on, a pair whose fastest token is more
+ * than PN_DEC_DROP behind the fastest of any is out. Not after the first:
+ * on a Core 3 304 (1 P + 4 E), whose list is all five cores and the P-core
+ * alone, one late token on all five put that pair out in round one, which
+ * with two pairs ended the probe, and the P-core alone decoded minicpm5-1b
+ * at 29 tok/s against 59-63 (1 run of 207 in a shelf, core/SCHED.md,
+ * 2026-10-22). A pair that loses by a lot still goes early, in two tokens
+ * where it went in one: four readers of eight on an M4 Pro take 1.65x the
+ * time of eight on qwen3.5-0.8b, so the second token costs 0.65 of a token,
+ * 1% of a 64-token answer.
+ *
+ * After PN_DEC_ROUNDS rounds, or when one pair is left, the pair with the
+ * fastest token is kept, and a tie within PN_DEC_GAIN goes to the pair that
+ * keeps fewer workers busy, then to the earlier pair (the backend's count).
+ * Fewer busy workers for the same time is less power, and the chip pays
+ * that back in clock over longer than a probe token: on the i9-12900HK the
+ * probe reads six readers and six on the rest 2% ahead of fourteen readers
+ * and six (18.1 against 18.5 ms over four tokens), and the same pair decodes
+ * smollm2-135m 8% ahead over sixty-four (216-220 against 199-203 tok/s,
+ * core/SCHED.md). Every job's rows are dealt (pn_deal), so every pair
+ * writes the same bits, and nothing runs twice: the cost is the probe's
+ * tokens on the pairs that lose. Workers in neither count sleep through the
+ * token (pn_pool_set_active).
+ *
+ * The decided pair's tokens stay timed, a clock read each, in windows of
+ * PN_DEC_CHECK; a window's fastest token is its steady time. Where the pick
+ * keeps fewer readers than the backend's count, and a window's steady time
+ * is more than PN_DEC_DROP behind that pair's fastest probe token, the
+ * pick is not what the probe saw, and the probe runs again, once a process:
+ * a mis-pick then costs a chat a few tokens, not the rest of the process.
+ * The probe also runs again when the pool revises its cores
+ * (pn_decode_probing). PN_GEMV_THREADS names the readers outright and
+ * PN_DECODE_THREADS the width; either shortens the list. PN_PROBE_DELAY is
+ * for tests/probecheck.py (dec_delay). */
 #define PN_DEC_GAIN  0.95
 #define PN_DEC_DROP  1.25
+#define PN_DEC_CHECK 4              /* decided tokens to a window */
 
-typedef struct { int readers, width; } dec_cfg;
-static dec_cfg g_dec;               /* decided; zero while the probe runs */
-static dec_cfg g_dec_cur;           /* this token's */
-static dec_cfg g_dec_cand[3];
-static int     g_dec_n, g_dec_round, g_dec_pos;
-static uint8_t g_dec_out[3];        /* dropped */
-static double  g_dec_ms[3], g_dec_last[3];
+static pn_dec_pair  g_dec;          /* decided; zero while the probe runs */
+static pn_dec_pair  g_dec_cur;      /* this token's */
+static pn_dec_probe g_pr;           /* the pairs, their tokens and the pick */
+static int          g_dec_pos;      /* the next token's place in its round */
+static double       g_dec_t0;       /* when this token began */
+static int          g_chk;          /* the decided pair's windows are a check */
+static int          g_chk_n;        /* tokens in this window */
+static double       g_chk_min;      /* and the fastest of them */
 
 int pn_readers(uint32_t main_type) {
     return g_dec_cur.readers ? g_dec_cur.readers : pn_k_gemv_threads(pn_pool_size(), main_type);
 }
 int pn_decode_width(void) { return g_dec_cur.width ? g_dec_cur.width : pn_pool_width(); }
+const pn_dec_probe *pn_decode_probe(void) { return &g_pr; }
 
 static void dec_add(int r, int w) {
-    for (int i = 0; i < g_dec_n; i++)
-        if (g_dec_cand[i].readers == r && g_dec_cand[i].width == w) return;
-    g_dec_cand[g_dec_n].readers = r; g_dec_cand[g_dec_n].width = w; g_dec_n++;
+    for (int i = 0; i < g_pr.n; i++)
+        if (g_pr.pair[i].readers == r && g_pr.pair[i].width == w) return;
+    g_pr.pair[g_pr.n].readers = r; g_pr.pair[g_pr.n].width = w; g_pr.n++;
 }
 
-static void dec_apply(dec_cfg d) {
+static void dec_apply(pn_dec_pair d) {
     g_dec_cur = d;
     pn_pool_set_width(d.width);
     pn_pool_set_active(d.readers > d.width ? d.readers : d.width);
@@ -779,18 +802,18 @@ static void dec_apply(dec_cfg d) {
 
 static int dec_in(int *idx) {
     int m = 0;
-    for (int i = 0; i < g_dec_n; i++) if (!g_dec_out[i]) idx[m++] = i;
+    for (int i = 0; i < g_pr.n; i++) if (!g_pr.out[i]) idx[m++] = i;
     return m;
 }
 
 static int dec_busy(int i) {
-    return g_dec_cand[i].readers > g_dec_cand[i].width ? g_dec_cand[i].readers : g_dec_cand[i].width;
+    return g_pr.pair[i].readers > g_pr.pair[i].width ? g_pr.pair[i].readers : g_pr.pair[i].width;
 }
 
 static int g_dec_verdict;           /* the pool's verdict the pairs were drawn from */
 /* PN_POOL_STATS: the decided pair's tokens, sixteen at a time, so a run that
  * drifts - a chip warming, a power limit - shows it */
-static double g_dec_t0, g_dec_win;
+static double g_dec_win;
 static int    g_dec_nwin;
 static int dec_stats(void) {
     static int v = -1;
@@ -798,12 +821,64 @@ static int dec_stats(void) {
     return v;
 }
 
+/* PN_PROBE_DELAY=pair:ms[:first[:count]], up to four of them by commas, for
+ * tests/probecheck.py: the given pair's tokens first.. (0 and 1 by default;
+ * the pair's tokens are counted over the process, probe and decided alike)
+ * each spend ms more, a busy wait inside the token's timing, as a token the
+ * machine held up does. */
+static void dec_delay(int pair) {
+    static struct { int pair, first, count; double ms; } d[4];
+    static int nd = -1, seen[PN_DEC_PAIRS];
+    if (nd < 0) {
+        const char *e = getenv("PN_PROBE_DELAY");
+        nd = 0;
+        while (e && *e && nd < 4) {
+            d[nd].ms = 50; d[nd].first = 0; d[nd].count = 1;
+            if (sscanf(e, "%d:%lf:%d:%d", &d[nd].pair, &d[nd].ms, &d[nd].first, &d[nd].count) >= 1) nd++;
+            e = strchr(e, ',');
+            if (e) e++;
+        }
+    }
+    if (pair < 0 || pair >= PN_DEC_PAIRS || !nd) return;
+    int k = seen[pair]++;
+    for (int i = 0; i < nd; i++)
+        if (d[i].pair == pair && k >= d[i].first && k < d[i].first + d[i].count)
+            for (double t = pn_time_ms(); pn_time_ms() - t < d[i].ms; ) ;
+}
+
 /* Whether the next decode token is one of the probe's: the probe has not
  * run, or the pool has revised its cores since (core/pool.c, "the running
- * verdict"), so the fast pair is other cores now and the race is run again.
- * `pinfer bench` runs these tokens before its timing. */
+ * verdict"), so the fast pair is other cores now and the race is run again,
+ * or the pick's first window is still to check. `pinfer bench` runs these
+ * tokens before its timing. */
 int pn_decode_probing(void) {
-    return !g_dec.readers || pn_pool_verdict() != g_dec_verdict;
+    return !g_dec.readers || pn_pool_verdict() != g_dec_verdict || (g_chk && !g_pr.steady_ms);
+}
+
+/* The probe from its start: every pair back in, no tokens read. What the
+ * process has done before (probes run, the recheck spent) stays. */
+static void dec_reset(void) {
+    int probes = g_pr.probes, rechecked = g_pr.rechecked;
+    memset(&g_pr, 0, sizeof g_pr);
+    g_pr.probes = probes; g_pr.rechecked = rechecked;
+    memset(&g_dec, 0, sizeof g_dec);
+    g_dec_pos = 0; g_chk = 0;
+}
+
+static void dec_decide(int b) {
+    g_dec = g_pr.pair[b];
+    g_pr.pick = b;
+    g_chk = !g_pr.rechecked && g_dec.readers < g_pr.pair[0].readers;
+    g_chk_n = 0; g_chk_min = 1e30;
+    if (dec_stats() && g_pr.n > 1) {
+        fprintf(stderr, "probe: readers/width, %d rounds:", g_pr.rounds);
+        for (int i = 0; i < g_pr.n; i++) {
+            fprintf(stderr, " %d/%d", g_pr.pair[i].readers, g_pr.pair[i].width);
+            for (int t = 0; t < g_pr.tokens[i]; t++) fprintf(stderr, " %.2f", g_pr.ms[i][t]);
+            fprintf(stderr, " ms%s", g_pr.out[i] ? " (out)" : "");
+        }
+        fprintf(stderr, " -> %d/%d\n", g_dec.readers, g_dec.width);
+    }
 }
 
 /* Around a decode token: begin applies this token's pair and says which (-1
@@ -812,12 +887,9 @@ int pn_decode_probing(void) {
 static int dec_begin(pn_ctx *c) {
     if (pn_pool_verdict() != g_dec_verdict) {
         g_dec_verdict = pn_pool_verdict();
-        memset(&g_dec, 0, sizeof g_dec);
-        memset(g_dec_out, 0, sizeof g_dec_out);
-        memset(g_dec_ms, 0, sizeof g_dec_ms);
-        g_dec_n = g_dec_round = g_dec_pos = 0;
+        dec_reset();
     }
-    if (!g_dec.readers && !g_dec_n) {
+    if (!g_dec.readers && !g_pr.n) {
         int pool = pn_pool_size(), fast = pn_pool_fast();
         int pol = pn_k_gemv_threads(pool, c->m->main_type);   /* PN_GEMV_THREADS, if set */
         const char *ew = getenv("PN_DECODE_THREADS");
@@ -827,32 +899,36 @@ static int dec_begin(pn_ctx *c) {
             if (getenv("PN_GEMV_THREADS") && rs[i] != pol) continue;
             dec_add(rs[i], wn ? wn : ws[i]);
         }
-        if (g_dec_n == 1) g_dec = g_dec_cand[0];
+        if (g_pr.n == 1) dec_decide(0);
+        else g_pr.probes++;
     }
+    int which = -1;
     if (g_dec.readers) {
         dec_apply(g_dec);
-        if (dec_stats()) g_dec_t0 = pn_time_ms();
-        return -1;
+    } else {
+        int idx[PN_DEC_PAIRS], m = dec_in(idx);
+        which = idx[(g_pr.rounds & 1) ? m - 1 - g_dec_pos : g_dec_pos];
+        dec_apply(g_pr.pair[which]);
     }
-    int idx[3], m = dec_in(idx);
-    int which = idx[(g_dec_round & 1) ? m - 1 - g_dec_pos : g_dec_pos];
-    dec_apply(g_dec_cand[which]);
-    g_dec_last[which] = -pn_time_ms();
+    g_dec_t0 = pn_time_ms();
+    dec_delay(which >= 0 ? which : g_pr.pick);
     return which;
 }
 
 static void dec_end(int which) {
+    double ms = pn_time_ms() - g_dec_t0;
     if (which >= 0) {
-        g_dec_last[which] += pn_time_ms();
-        g_dec_ms[which] += g_dec_last[which];
-        int idx[3], m = dec_in(idx);
+        g_pr.ms[which][g_pr.tokens[which]++] = ms;
+        if (!g_pr.best[which] || ms < g_pr.best[which]) g_pr.best[which] = ms;
+        int idx[PN_DEC_PAIRS], m = dec_in(idx);
         if (++g_dec_pos == m) {             /* a round is in */
-            g_dec_pos = 0; g_dec_round++;
-            double best = 1e30;
-            for (int i = 0; i < m; i++) if (g_dec_last[idx[i]] < best) best = g_dec_last[idx[i]];
-            for (int i = 0; i < m; i++) if (g_dec_last[idx[i]] > best * PN_DEC_DROP) g_dec_out[idx[i]] = 1;
+            g_dec_pos = 0; g_pr.rounds++;
+            double lead = 1e30;
+            for (int i = 0; i < m; i++) if (g_pr.best[idx[i]] < lead) lead = g_pr.best[idx[i]];
+            for (int i = 0; i < m && g_pr.rounds >= 2; i++)
+                if (g_pr.best[idx[i]] > lead * PN_DEC_DROP) g_pr.out[idx[i]] = 1;
             m = dec_in(idx);
-            if (m == 1 || g_dec_round == PN_DEC_PROBE) {
+            if (m == 1 || g_pr.rounds == PN_DEC_ROUNDS) {
                 /* fewest busy workers first, the list's order within that;
                  * each next pair has to beat the pick by PN_DEC_GAIN */
                 for (int a = 1; a < m; a++)
@@ -860,24 +936,31 @@ static void dec_end(int which) {
                         int t = idx[k]; idx[k] = idx[k - 1]; idx[k - 1] = t;
                     }
                 int b = idx[0];
-                for (int i = 1; i < m; i++) if (g_dec_ms[idx[i]] < g_dec_ms[b] * PN_DEC_GAIN) b = idx[i];
-                g_dec = g_dec_cand[b];
-                if (dec_stats()) {
-                    fprintf(stderr, "probe: readers/width, %d rounds:", g_dec_round);
-                    for (int i = 0; i < g_dec_n; i++)
-                        fprintf(stderr, " %d/%d %.1f ms%s", g_dec_cand[i].readers, g_dec_cand[i].width,
-                                g_dec_ms[i], g_dec_out[i] ? " (out)" : "");
-                    fprintf(stderr, " -> %d/%d\n", g_dec.readers, g_dec.width);
-                }
+                for (int i = 1; i < m; i++) if (g_pr.best[idx[i]] < g_pr.best[b] * PN_DEC_GAIN) b = idx[i];
+                dec_decide(b);
             }
         }
-    }
-    if (which == -1 && g_dec_t0 > 0) {
-        g_dec_win += pn_time_ms() - g_dec_t0;
-        if (++g_dec_nwin == 16) {
-            fprintf(stderr, "decode: 16 tokens on %d/%d, %.2f ms each\n",
-                    g_dec.readers, g_dec.width, g_dec_win / 16);
-            g_dec_win = 0; g_dec_nwin = 0;
+    } else {
+        if (ms < g_chk_min) g_chk_min = ms;
+        if (++g_chk_n == PN_DEC_CHECK) {    /* a window is in */
+            if (!g_pr.steady_ms) g_pr.steady_ms = g_chk_min;
+            if (g_chk && g_chk_min > g_pr.best[0] * PN_DEC_DROP) {
+                if (dec_stats())
+                    fprintf(stderr, "probe: %d/%d steady at %.2f ms, %d/%d's best %.2f: probing again\n",
+                            g_dec.readers, g_dec.width, g_chk_min,
+                            g_pr.pair[0].readers, g_pr.pair[0].width, g_pr.best[0]);
+                g_pr.rechecked = 1;
+                dec_reset();
+            }
+            g_chk_n = 0; g_chk_min = 1e30;
+        }
+        if (dec_stats() && g_dec.readers) {
+            g_dec_win += ms;
+            if (++g_dec_nwin == 16) {
+                fprintf(stderr, "decode: 16 tokens on %d/%d, %.2f ms each\n",
+                        g_dec.readers, g_dec.width, g_dec_win / 16);
+                g_dec_win = 0; g_dec_nwin = 0;
+            }
         }
     }
     pn_pool_set_width(0);   /* a prompt's chunk is everyone's, unless prompt_begin says */
@@ -934,9 +1017,11 @@ static int    g_pw;            /* the width: 0 is the whole pool */
 static int    g_pw_state;      /* 0: to decide; 1: racing; 2: decided */
 static int    g_pw_verdict;    /* the pool's verdict it is for */
 static int    g_pw_k, g_pw_which, g_pw_warm;
-static double g_pw_ms[2], g_pw_t0, g_pw_lap[4];
+static double g_pw_ms[2], g_pw_t0;
+static pn_prompt_race g_pw_rec;  /* what the race did, its laps among it */
 
 int pn_prompt_threads(void) { return g_pw ? g_pw : pn_pool_size(); }
+const pn_prompt_race *pn_prompt_race_get(void) { return &g_pw_rec; }
 
 static int prompt_env(void) {
     static int env = -1;
@@ -960,6 +1045,7 @@ static void prompt_begin(const pn_ctx *c, uint32_t T) {
         g_pw = env && env < pool ? env : 0;
         g_pw_k = 0; g_pw_ms[0] = g_pw_ms[1] = 0;
         g_pw_state = env || fast >= pool ? 2 : 1;
+        memset(&g_pw_rec, 0, sizeof g_pw_rec);
     }
     g_pw_which = -1;
     if (g_pw_state == 1) {   /* a short chunk runs on the pool, outside the race */
@@ -970,6 +1056,8 @@ static void prompt_begin(const pn_ctx *c, uint32_t T) {
             if (dec_stats())
                 fprintf(stderr, "probe: prompt width, the fast %d hold %.2f of the pool%s\n", fast,
                         share, share < PN_PW_SHARE ? ": no race" : "");
+            g_pw_rec.share = share;
+            g_pw_rec.how = share < PN_PW_SHARE ? 1 : 2;
             if (share < PN_PW_SHARE) { g_pw_state = 2; g_pw_which = -1; }
         }
         g_pw = g_pw_which == 1 ? fast : 0;
@@ -982,8 +1070,9 @@ static void prompt_begin(const pn_ctx *c, uint32_t T) {
 static void prompt_end(void) {
     /* a chunk the pool revised its cores in is no lap: the next one starts over */
     if (g_pw_which < 0 || pn_pool_verdict() != g_pw_verdict) return;
-    g_pw_lap[g_pw_k] = pn_time_ms() - g_pw_t0;
-    g_pw_ms[g_pw_which] += g_pw_lap[g_pw_k];
+    g_pw_rec.lap[g_pw_k] = pn_time_ms() - g_pw_t0;
+    g_pw_rec.laps = g_pw_k + 1;
+    g_pw_ms[g_pw_which] += g_pw_rec.lap[g_pw_k];
     double a = g_pw_ms[0], b = g_pw_ms[1];   /* the pool's, the fast cores' */
     if (++g_pw_k < 4 && !(g_pw_k == 2 && (b > a * PN_DEC_DROP || a > b * PN_DEC_DROP))) return;
     g_pw = b < a * PN_DEC_GAIN ? pn_pool_fast() : 0;
@@ -991,7 +1080,7 @@ static void prompt_end(void) {
     if (dec_stats()) {
         fprintf(stderr, "probe: prompt width over %d chunks: %d workers %.1f ms, %d workers %.1f ms (laps",
                 g_pw_k, pn_pool_size(), a, pn_pool_fast(), b);
-        for (int i = 0; i < g_pw_k; i++) fprintf(stderr, " %.1f", g_pw_lap[i]);
+        for (int i = 0; i < g_pw_k; i++) fprintf(stderr, " %.1f", g_pw_rec.lap[i]);
         fprintf(stderr, ") -> %d\n", pn_prompt_threads());
     }
 }

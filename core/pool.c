@@ -42,8 +42,15 @@ static inline void cpu_relax(void) {
 #endif
 }
 
+/* The pool starts on a cache line and fills whole ones, so which of its
+ * fields share a line, and whether the statics the linker puts beside it
+ * share one with it, does not move when an unrelated field or file does.
+ * Unaligned, two edits that touched no hot field cost smollm2-135m's decode
+ * 2.3-3% on the 9950X, medians of 20 runs against an A/A spread of 1.3%;
+ * aligned, the same tree is within 1% of the base (core/SCHED.md,
+ * 2026-10-22). */
 typedef struct {
-    pthread_t      *th;
+    _Alignas(64) pthread_t *th;
     int             n;
     pthread_mutex_t mu;
     pthread_cond_t  cv_work, cv_done;
@@ -86,13 +93,15 @@ typedef struct {
     double          ranked_ms;  /* measured jobs, in all */
     int             ranked_jobs;            /* and how many */
     int             revised;    /* times the verdict changed after start */
+    int             start_fast, start_pinned;   /* calibrate's verdict (pn_pool_record_get) */
     int             shuffle;    /* PN_RANK_SHUFFLE (rank_job) */
     /* PN_POOL_STATS: every job's count and wall time by function and thread
      * count, printed when the pool stops (see pn_pool_stop). PN_POOL_PIN=0
      * or 1 overrules the calibration's verdict (calibrate) and the running
      * one; PN_RANK_EQUAL_START starts the running verdict from "every core
-     * equal" and PN_RANK_SHUFFLE gives it a new verdict after every
-     * measured job (rank_job). All are read once and are for finding out
+     * equal", PN_RANK_FAST_START=k from "the first k cores fast" and keeps
+     * it, and PN_RANK_SHUFFLE gives it a new verdict after every measured
+     * job (rank_job). All are read once and are for finding out
      * what a board does, like PN_GEMV_THREADS (the decode readers) and
      * PN_DECODE_THREADS (decode's other jobs, both core/forward.c); none is
      * a setting a user should need. */
@@ -198,6 +207,8 @@ void pn_pool_start(int n) {
     for (int i = 1; i < n; i++)
         pthread_create(&g_pool.th[i], NULL, pool_worker, (void *)(intptr_t)i);
     calibrate(n);
+    g_pool.start_fast = g_pool.fast;
+    g_pool.start_pinned = g_pool.pinned;
 }
 
 int pn_pool_size(void) { return g_pool.n ? g_pool.n : 1; }
@@ -383,9 +394,15 @@ static void calibrate(int n) {
     time_cores(g_pool.speed, g_pool.slow);
     if (getenv("PN_RANK_EQUAL_START"))   /* for tests: the start that timed every core equal */
         for (int c = 0; c < ncpu; c++) { g_pool.speed[c] = 1; g_pool.slow[c] = 0; }
+    /* For tests: the start that timed the first k cores fast and the rest at
+     * half their speed, kept for the process, so that decode's probe has
+     * pairs to choose between on a board of equal cores (tests/probecheck.py) */
+    const char *ef = getenv("PN_RANK_FAST_START");
+    int kf = ef ? atoi(ef) : 0;
+    for (int c = 0; kf > 0 && c < ncpu; c++) { g_pool.speed[c] = c < kf ? 1 : 0.5; g_pool.slow[c] = c >= kf; }
     /* PN_POOL_PIN=1: the verdict is this one and stays it; and one worker
      * has nothing to rank against */
-    g_pool.ranking = force < 0 && n > 1;
+    g_pool.ranking = force < 0 && n > 1 && kf <= 0;
     g_pool.shuffle = g_pool.ranking && getenv("PN_RANK_SHUFFLE");
     settle(force == 1);
     if (g_pool.stats)
@@ -899,4 +916,20 @@ void pn_pool_stop(void) {
     for (int i = 1; i < g_pool.n; i++) pthread_join(g_pool.th[i], NULL);
     free(g_pool.th);
     memset(&g_pool, 0, sizeof g_pool);
+}
+
+/* What the pool decided about its cores, at start and since, for `pinfer
+ * bench --json`: so that a record shows whether a slower run was a different
+ * decision or the same decision on a slower moment. */
+void pn_pool_record_get(pn_pool_record *r) {
+    r->start_fast = g_pool.n ? g_pool.start_fast : 1;
+    r->start_pinned = g_pool.start_pinned;
+    r->revised = g_pool.revised;
+    r->ranking = g_pool.ranking;
+    r->ranked_ms = g_pool.ranked_ms;
+}
+int pn_pool_core(int c, int *cpu, double *speed, int *slow) {
+    if (c < 0 || c >= g_pool.ncpu) return 0;
+    *cpu = g_pool.cpus[c]; *speed = g_pool.speed[c]; *slow = g_pool.slow[c];
+    return 1;
 }

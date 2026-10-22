@@ -1096,3 +1096,97 @@ matrix on all five cores. The start split the same way, but in 3 of 12
 starts after idle the jobs read the E-cores at 0.14-0.31, pieces went to
 1/7-1/12 and prefill to 207-275 tok/s: the running verdict reading cores
 another process held, as it should. Those runs are not in the tables.
+
+## 2026-10-22: one late token does not decide decode's pair
+
+The Core 3 304 shelf on 1984b5c (bench-db, 2026-10-21, 33 files x 3 runs)
+has minicpm5-1b run 1 at readers 1/1 and 29.0 tok/s, against 58.9-63.2 in
+the other runs and shelves, the first such pick in 207 shelf runs. The
+304's list is two pairs, 5/5 and 1/1 (the P-core alone, about 2x slower on
+every file). Three things let one token decide it:
+
+1. a pair more than 1.25x behind the round's best was out after one token,
+   and with two pairs that ended the probe at once;
+2. the ranking summed token times, and whatever else the machine does only
+   adds to a token, so one late token outweighs any number of clean ones;
+3. the decision was never looked at again unless the pool's verdict moved,
+   so in serve or chat a mis-pick lasted the process.
+
+### Kept: the fastest token, two rounds before a drop, one recheck
+
+- A pair is judged by its fastest probe token, not the sum; the tie rule
+  (within 5%, toward fewer busy workers, then the earlier pair) is as it was.
+- A pair is dropped only from round two, when its fastest token trails the
+  fastest of any by 1.25x. Price: a pair that loses by a lot runs two tokens
+  where it ran one. On the M4 Pro's 4/8 (1.65x) that is 0.65 of a token,
+  1% of a 64-token answer; on the 304's 1/1 (about 2x) one token, 1.6%. Both
+  are untimed in `pinfer bench`.
+- The decided pair's tokens stay timed (one clock read each), in windows of
+  four; a window's fastest token is its steady time. Where the pick keeps
+  fewer readers than the backend's count and a window's steady time trails
+  that pair's fastest probe token by 1.25x, the probe runs again, once a
+  process. Bench runs the first window untimed when it is a check (only
+  where the pick has fewer readers than the default), so its 64 tokens are
+  on the settled pick; the untimed cap is 32 tokens (was 16).
+
+The test: `PN_RANK_FAST_START=1 -t 2` has the 9950X's pool call one of two
+equal cores fast and keep it, so the list is 2/2 and 1/1 (smollm2-135m, 1/1
+1.3-1.45x slower per token). `PN_PROBE_DELAY=pair:ms[:first[:count]]` busy-
+waits inside chosen tokens. tests/probecheck.py, in `make check-det`, three
+runs a case:
+
+| case | old tree | new tree |
+|---|---|---|
+| no injection | 2/2, 3 of 3 | 2/2, 3 of 3 |
+| 50 ms in 2/2's first probe token | **1/1, 3 of 3** (2/2 53.8 ms out after one round; decode 208-210 tok/s against 277-280) | 2/2, 3 of 3 |
+| 50 ms in 1/1's first probe token | 2/2 | 2/2 |
+| 2/2's two probe tokens +50 ms, then 1/1's first four decided +100 ms | 1/1 | 2/2 after a second probe, 3 of 3 |
+
+Inside `make check`, with the Python checks running niced beside it, the
+machine adds late tokens of its own: 2/2 6.2 against 2.9 ms in one
+uninjected run, which the old rule (one token, 1.25x against 1/1's 4.0)
+would have dropped. In the first `make check` run one injected case
+failed because 2/2's second token also ran late (53.5 and 6.3 against
+1/1's 4.3 and 4.5): two late tokens out of two is what the two-round rule
+does not promise to survive, so a failing run is run once more and fails
+the check only if it fails again.
+
+Logits and output: sha256 of a 48-token greedy answer (default, and
+`PN_RANK_FAST_START=1 -t 2`) and of `logits --dump` on smollm2-135m,
+lfm2.5-350m, granite-4.0-350m, qwen3.5-0.8b, llama-3.2-1b, gemma-4-e2b, and
+of embed (qwen3-embedding-0.6b) and rerank (qwen3-reranker-0.6b): identical
+before and after. qwen3.5-0.8b's answer is also identical through a second
+probe halfway through the stream.
+
+### Bench records what it decided
+
+`pinfer bench` prints a `probe` line (every probe token per pair, rounds,
+the pick's steady time, whether it probed again) and a `cores` line (the
+start's verdict and the running one, revisions), and the `prompt` line
+says whether the width race ran, was skipped on the fast cores' share, and
+its laps. The JSON record (schema still 1, fields added) has `pool` (start
+and current fast count and pins, ranking on, revisions, measured ms, every
+core's speed and verdict), `prompt_width` (threads, none / skipped / raced,
+share, laps, untimed chunks) and `decode_probe` (pairs with each token's
+ms, best, out; rounds, pick, probes, rechecked, steady_ms, untimed tokens).
+
+### The pool's alignment
+
+Two edits here that touched no hot field (two ints in the pool struct; the
+probe's statics in forward.c) each cost smollm2-135m's decode on the 9950X
+2.3-3%, medians of 20 alternating runs: base 352.5 against 342.1, 364.0
+against 355.6 (pool.c change alone). An A/A of the same binary under two
+names: 359.5 against 364.2, 1.3%. The pool struct was 64-byte aligned only
+by where the linker put it (0x115240 in base, 0x1182a0 after the edit), so
+which fields shared a cache line moved with unrelated code. Now the struct
+starts on a line and fills whole lines (`_Alignas(64)` on its first field).
+Base against the new tree, 20 alternating runs, decode median [range]:
+smollm2-135m 360.4 [337.8-372.3] against 356.7 [334.1-365.5], lfm2.5-350m
+298.9 against 298.2, qwen3.5-0.8b 96.0 against 95.9; prefill level. Which
+fields' sharing it was is not found (a lead: padding the hot ones apart on
+purpose may be worth more than the layout base had by chance).
+
+The desktop's own pick: one pair (16/16, avx2 reads on the pool and the 16
+cores time equal), so nothing to race and nothing to check; llama-3.2-1b
+started "14 fast of 16" in 1 of 5 runs on both trees and raced 16/16
+against 14/14.
