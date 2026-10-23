@@ -21,7 +21,7 @@ and produces a `.pnf`, which the engine mmaps and uses in place.
 
 | | |
 |---|---|
-| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5), `lfm2` (LFM2 / LFM2.5, LFM2.5-VL), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, EmbeddingGemma 2's text encoder) |
+| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5, Spark-X2.6), `lfm2` (LFM2 / LFM2.5, LFM2.5-VL), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, EmbeddingGemma 2's text encoder) |
 | backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `avx2` (x86-64 with AVX2 + FMA), `ref` (scalar C, any POSIX host) |
 | weight types | `q4_0`, `q4_1`, `q4_k`, `q6_k`, `q8_0`, `f32` |
 
@@ -234,6 +234,9 @@ both columns.
 | LFM2.5-VL-450M, **`q4_k`** from bf16 ◆, image tower `q8_0` | 340 MB, 101 MB of it the image tower | 236.2 MB | 438.1 tok/s | 47.3 tok/s | 52.2 tok/s |
 | LFM2.5-VL-1.6B, **`q4_k`** from bf16 ◆, image tower `q8_0` | 1224 MB, 458 MB of it the image tower | 762.3 MB | 130.1 tok/s | 16.5 tok/s | 17.7 tok/s |
 | LFM2.5-VL-3B, **`q4_k`** from bf16 ◆, image tower `q8_0` | 2221 MB, 458 MB of it the image tower | 1753.1 MB | 53.3 tok/s | 7.5 tok/s | 7.9 tok/s |
+
+Spark-X2.6-4B (`q4_k`, 2676 MB, 2672.9 MB read a token: X2.5-4B's bytes
+exactly) has no row on this board yet.
 
 ◆ **The LFM2.5-VL rows** are pi5c on 2026-10-18 with each file's
 tower, page cache dropped, one discarded run, then the median of three
@@ -738,7 +741,7 @@ recipe. The card asks for no penalty; the engine was adding one. Since
 vLLM apply when nobody asks, so what every card's numbers were measured
 under), and it reaches only a file from before that date that carries no
 `gen.repeat`. A penalty applies where a card asks for one: LFM2.5's 1.05 and
-the 2.6B's 1.1. The thirty-one chat files as they ship, read back with
+the 2.6B's 1.1. The thirty-two chat files as they ship, read back with
 `pinfer info`; `·` is a value the card does not name and the engine leaves
 off, and the last column says where the numbers came from:
 
@@ -775,6 +778,7 @@ off, and the last column says where the numbers came from:
 | smollm3-3b | 0.6 | 0.95 | · | · | 0 | 1 | same | card |
 | spark-x2.5-1.7b | 1 | 0.95 | 0 | · | 0 | 1 | same | card and generation_config.json |
 | spark-x2.5-4b | 1 | 0.95 | 0 | · | 0 | 1 | same | card and generation_config.json |
+| spark-x2.6-4b | 1 | 0.95 | 0 | · | 0 | 1 | same | card and generation_config.json |
 
 Three files were wrong before this pass for a different reason: K2-Horizon-0.9B
 (a third-party GGUF whose template id was not mapped to its card, so it had no
@@ -864,7 +868,9 @@ dimmed; on the API it arrives as `reasoning_content` beside `content`, the
 convention the OpenAI-compatible reasoning servers share. `reasoning_effort`
 turns thinking on and scales the budget (low halves the file's `gen.think.budget`,
 high doubles it); on Granite 4.2 `"low"` also reaches the prompt, and on
-K2-Horizon each level opens a different marker. Which of the three a model
+K2-Horizon each level opens a different marker. On Spark-X2.6 the system
+text names `thinking_effort=low` for `"low"` and `=high` for anything else.
+Which of the three a model
 is — no block, a switch, or always reasoning, as LFM2.5-thinking and K2 are
 — is in `/v1/models` as a `pinfer` block beside the OpenAI fields, with the
 medium budget; the web example reads it to draw the right control.
@@ -902,6 +908,16 @@ the answer. Pooled over the three sets:
 | Spark-X2.5-4B | 454 / 8192 | 85.6 | - | 6144 | 90.0 | 93.3 | 358 / 1307 |
 | K2-Horizon-0.9B | 344 / 1382 | - | 66.1 | 4096 | 78.6 | 78.7 | (N95: 22 / 151) |
 | K2-Horizon-3.7B | 116 / 1019 | - | 87.3 | 6144 | 93.3 | 93.8 | 100 / 1307 |
+
+Spark-X2.6-4B (2026-10-22) carries 6144 without the grid. Its config is
+X2.5-4B's, whose run took the top of the grid while still gaining, and 6144
+is the fallback in any case. A sanity run stood in for the measurement:
+`pinfer serve` on the CPU, the shipped file, the default `thinking_effort=high`
+prompt, one seed, cap 8192. 29 of 30 GSM8K traces close inside 6144 (median
+136 tokens). The thirtieth argues with an ambiguous question to the cap and
+is right when cut at 6144. That is 93.3% unbounded, 96.7% cut at 6144 and
+90.0% with thinking off. Nine MATH-500 traces all close by 5869 (median 1167)
+and 8 of 9 are right.
 
 The seconds are reasoning before the first answer word on a Pi 5 at the
 decode rates above, averaged over the questions and then the ceiling, which
@@ -1850,6 +1866,32 @@ within 1.3%. 6.8 tok/s of 5256 MB is 35.7 GB/s, beside the 37-39 GB/s the
 same box streams large files at. An earlier pass that read 43.2 / 5.0 / 4.7
 and 35.3 / 3.8 / 3.7 ran with sleep on idle still on, and the box
 slept during its third run.
+
+**Spark-X2.6-4B** is X2.5-4B's config, modeling code, `generation_config.json`
+and `tokenizer.json`, all byte for byte, so it needed no engine change. The
+engine on its `q8_0` build is 0.275 from the float64 reference on that file's
+weights on the int8 path and 0.0029 on `PN_NO_I8`, at the last of 70
+positions, with the same argmax. The card calls it "exactly the same
+architecture … improved post-training", but it names a new base,
+`Spark-X2.6-4B-Base`, and that base is not X2.5's. On the tensors of the last
+shard (layers 34 and 35 and the final norm), the two bases are 0.22 to 0.25
+apart in relative Frobenius norm. That is as far as X2.5's whole post-train
+moved it from its own base, 0.20 to 0.23. So X2.6 is a new base and a new
+post-train, and it behaves like one: its `q4_k` costs a tenth of what X2.5's
+did (the quantization decision, below). It is the
+**sixteenth chat template**, a variant of X2.5's in three places. With
+thinking on, the default system text gains two lines naming a
+`thinking_effort`. A blank line now comes before `## Tools`. And each tool is
+written as compact JSON (`separators=(',', ':')`, 9 ids fewer per
+`get_weather`). The card names three levels, none, low and high, and the Jinja
+raises on anything but `high` (its default) and `low`. So `"none"` is thinking
+off, `"low"` is low, and `"medium"`, `"high"` or no effort at all is high.
+`template-check` is 0 mismatches over 19 cases and over 22 with `--think
+both`, against transformers 5.17.0 and the card's 4.57.1. A mapping check
+through 4.57.1 with `trust_remote_code` covers each pinfer level × thinking ×
+tools: 20 of 20. `tokcheck` is 0 mismatches over 974 strings and over 3,474
+with `--fuzz 3000`. `tests/toolcheck` and `tests/toolserve.py` pass with 0
+failures (10 forced generations at temperature 1.0, 10 calls, all valid).
 
 ## The quantization decision
 
@@ -3452,6 +3494,7 @@ measured, the smaller taken wherever it costs under about 3%:
 | SmolLM2-1.7B | promoted 1335.4, +4.11% | **`q4_k`+im 1119.9** | +2.42% | 2.63 | `q6_k`+im 1405.4, +1.83% |
 | Spark-X2.5-1.7B | `q4_1` 1189.8, +5.73% | **`q6_k`+im 1405.7** | +0.19% | 0.31 | `q4_k`+im 1140.8, **+16.45%** — no 4-bit Spark is shippable, below |
 | Spark-X2.5-4B | `q4_1` 2725.6, +4.26% | **`q4_k`+im 2676.0** | +4.33% | 3.95 | `q6_k`+im 3381.6, +0.64% — too big to stay cached on a 4 GB board; no 4-bit rung under 3%, and this one is the `q4_1` to the digit (t 0.05) |
+| Spark-X2.6-4B | new, 2026-10-22 | **`q4_k` 2676.0**, scale search only | +0.53% | 0.43 | `q4_k`+im, same bytes: −4.46%, t −3.56, and −8.17% on SPEC.md — told apart from its `q8_0`, below; `q6_k`+im 3381.6, +0.17% |
 | SmolLM3-3B | promoted 2413.8, +0.72% | **`q4_k`+im 2021.8** | +1.08% | 1.25 | `q6_k`+im 2527.9, −0.14% |
 | Llama-3.2-3B | promoted 2532.6, +1.45% | **`q4_k`+im 2118.6** | +0.29% | 0.53 | `q6_k` 2640.9, −0.39%; scale search only, same bytes: +0.99% |
 | Granite 4.2-3b | promoted 2792.8 | **`q4_k` 2357.7** | −7.11% vs its plain `q4_1` | −4.06 | `q6_k` 3005.2: +0.55% *against* the `q4_k`, t 0.55; `q4_k`+im, same bytes: +0.67%, t 0.67 |
@@ -3506,6 +3549,22 @@ thing at a size where `q6_k` no longer fits the board: scale-search `q4_k` is
 +5.24%, the imatrix brings it to +4.33% (here it helps, −0.87%), and that is
 the plain `q4_1`'s +4.26% to the digit — so it ships as the smaller file,
 3% faster to decode, and Spark's 4-bit floor is Spark's.
+
+That floor turned out to belong to X2.5's weights, not to the architecture.
+**Spark-X2.6-4B** (2026-10-22) has the same config, tensor for tensor, and
+its scale-search `q4_k` is **+0.53% against its own `q8_0` (t 0.43)** on the
+README text and +1.78% (t 1.41) on `SPEC.md`. X2.5-4B was re-measured beside
+it on the same tree and text, and its `q4_k` is still +5.23% (t 4.86), so the
+gap is the model. With the imatrix (32 × 512 tokens of wikitext-2, `ref_spark`)
+the X2.6 `q4_k` goes the other way, *below* the `q8_0`: −4.46% (t −3.56), and
+−8.17% (t −5.61) on `SPEC.md`. That build is told apart from the checkpoint
+just as surely as a worse one, in a direction the checkpoint does not take.
+Its KL to the `q8_0` over 512 positions of `SPEC.md` is no larger, 0.096
+against the scale-search build's 0.107, and top-1 agreement is 87.7% against
+84.8%. So the shipped file is the build whose nll cannot be told from the
+checkpoint's, at the same 2676.0 MB. `q6_k`+im is +0.17% (t 0.37) at 3381.6
+MB, more file than a 4 GB board keeps cached. Why the imatrix moves this model
+that far is open.
 
 One more rebuild that changed nothing, recorded because it was owed: the two
 Granite files above were built before the fused gate/up producer was made to
@@ -4066,7 +4125,7 @@ licence it found on the model card into the file's metadata table, and
   are noted. Commercial use is gated on an annual-revenue threshold (around
   US$10M at the time of writing). Read the current text before publishing
   anything derived from them, and keep the notice with the `.pnf`.
-- **MiniCPM5** and **Spark-X2.5**: see each model's card on Hugging Face. Their
+- **MiniCPM5** and **Spark-X2.5 / X2.6**: see each model's card on Hugging Face. Their
   terms are the authors' to state, not this README's to paraphrase.
 
 Converting a checkpoint does not change its licence; a `.pnf` is a derivative.

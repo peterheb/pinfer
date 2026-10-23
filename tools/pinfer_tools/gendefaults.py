@@ -85,6 +85,14 @@ CARDS = {
         "base": {"temperature": 1.0, "top_p": 0.95, "top_k": 0,
                  "presence": 0.0, "repeat": 1.0},
     },
+    # Spark-X2.6's card samples the same way (temperature 1.0, top_p 0.95,
+    # top_k -1 in its curl example and 0 in its transformers one, both off),
+    # and its generation_config.json is X2.5's byte for byte. It has a row
+    # of its own because its think budget is its own.
+    "spark-x2.6": {
+        "base": {"temperature": 1.0, "top_p": 0.95, "top_k": 0,
+                 "presence": 0.0, "repeat": 1.0},
+    },
     "granite4.2": {
         "base": {"temperature": 1.0, "top_p": 0.95},
     },
@@ -184,6 +192,11 @@ BUDGETS = {
     "minicpm5-1b":   {"": 6144},
     "minicpm5-2b":   {"": 6144},
     "spark":         {"1.7b": 4096, "4.0b": 6144},
+    # Not measured on the grid: X2.5-4B's config, whose own run took the top
+    # of the grid (6144, still gaining), and 6144 is the fallback anyway. A
+    # sanity run instead (README, Spark-X2.6-4B): 29 of 30 GSM8K traces
+    # close inside 6144, the thirtieth is right when cut there.
+    "spark-x2.6":    {"": 6144},
     "k2-horizon":    {"": 6144},
     "k2-horizon-0.9b": {"": 4096},
 }
@@ -203,7 +216,7 @@ def family(arch, chat, name=""):
             return "mimo"
         return "qwen3.5-large" if ("-4b" in hint or "-9b" in hint) else "qwen3.5"
     if arch == "spark":
-        return "spark"
+        return "spark-x2.6" if chat == tokblob.CHAT_SPARK26 else "spark"
     if arch == "lfm2":
         if "-vl-" in hint:
             return "lfm2.5-vl-3b" if "-3b" in hint else "lfm2.5-vl"

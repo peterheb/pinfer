@@ -47,7 +47,7 @@ struct pn_chat {
     char  *buf;
     size_t buf_len, buf_cap;
     int    thinking;
-    char  *effort;             /* reasoning_effort; only granite42 reads it */
+    char  *effort;             /* reasoning_effort: granite42, k2 and spark26 read it */
     char  *tools;              /* the request's tools, a JSON array, or NULL */
 };
 
@@ -227,7 +227,7 @@ int pn_chat_tools(uint32_t chat_id) {
     case PN_CHAT_QWEN35: case PN_CHAT_GRANITE: case PN_CHAT_GRANITE42: case PN_CHAT_MIMO:
     case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: case PN_CHAT_GEMMA4:
     case PN_CHAT_CHATML_THINK: case PN_CHAT_CHATML_THINK_ALL: case PN_CHAT_SPARK:
-    case PN_CHAT_SMOLLM3: case PN_CHAT_K2: case PN_CHAT_K2_NOBOS:
+    case PN_CHAT_SPARK26: case PN_CHAT_SMOLLM3: case PN_CHAT_K2: case PN_CHAT_K2_NOBOS:
         return 1;
     default:
         return 0;
@@ -242,8 +242,9 @@ void pn_chat_set_effort(pn_chat *c, const char *effort) {
     c->effort = effort ? strdup(effort) : NULL;
 }
 
-/* Granite 4.2 is the only template that reads it, and only "low" renders
- * anything; the Jinja's low_effort is exactly reasoning_effort == "low". */
+/* Granite 4.2's Jinja reads it this way, and only "low" renders anything:
+ * its low_effort is exactly reasoning_effort == "low". Spark-X2.6 writes
+ * "low" for this and "high" for every other value. */
 static int low_effort(const pn_chat *c) {
     return c->effort && !strcmp(c->effort, "low");
 }
@@ -506,18 +507,36 @@ static void render_chatml_think_all(pn_chat *c, int gen) { render_chatml_think_x
  * GLM's shape, <tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>
  * </tool_call>, every tag an added token and calls back to back, a value that
  * is not a string tojson'd. Results go in a <|Tool|> turn, one
- * <tool_response> each, a run of them merged. */
-static void render_spark(pn_chat *c, int gen) {
+ * <tool_response> each, a run of them merged.
+ *
+ * Spark-X2.6 (`x26`) is the same template with three changes. With thinking
+ * on, the default prompt gains two lines naming a thinking_effort, "high" or
+ * "low". "\n\n" now separates that prompt from "## Tools". And each tool is
+ * tojson'd with separators (',', ':'), so with no space after either; a
+ * call's values keep the spaced form. The card names three levels, none, low
+ * and high, and the Jinja raises on anything but the last two. Here "none"
+ * is thinking off, the Jinja's only way to write no effort line; "low" is
+ * low; and every other value, OpenAI's "medium" and an unset effort among
+ * them, is high, the Jinja's default. */
+static void render_spark(pn_chat *c, int gen, int x26) {
     app(c, SPARK_SOS "<|System|>\nyou are a helpful assistant.");
+    if (x26 && c->thinking) {
+        app(c, "\n`thinking_effort` guides on how much to think in your thinking channel "
+               "(not including the response channel), supported values include `low` and "
+               "`high`.\nNow the system is invoked with `thinking_effort=");
+        app(c, low_effort(c) ? "low`." : "high`.");
+    }
     if (c->tools) {
         pn_json_doc d;
+        if (x26) app(c, "\n\n");
         app(c, "## Tools\nYou have access to the following functions:\n<tools>");
         if (parse_copy(&d, c->tools)) {
             pn_str s = {0};
             for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next) {
                 pn_json_node *fn = pn_json_get(&d, &d.nodes[i], "function");
                 pn_str_puts(&s, "\n");
-                if (fn) pn_dumps(&s, &d, fn);
+                if (fn && x26) pn_dumps_compact(&s, &d, fn);
+                else if (fn) pn_dumps(&s, &d, fn);
                 else pn_str_puts(&s, "null");
             }
             app_n(c, s.p, s.n);
@@ -1797,7 +1816,8 @@ int pn_chat_prompt_opens(const pn_chat *c, const pn_think_spec *sp) {
 
 static const char *user_open(uint32_t id) {
     switch (id) {
-    case PN_CHAT_SPARK:   return SPARK_SOS "<|User|>";
+    case PN_CHAT_SPARK:
+    case PN_CHAT_SPARK26: return SPARK_SOS "<|User|>";
     case PN_CHAT_LLAMA3:  return "<|start_header_id|>user<|end_header_id|>";
     case PN_CHAT_GRANITE: return GRANITE_SOR "user" GRANITE_EOR;
     case PN_CHAT_K2:
@@ -1811,6 +1831,7 @@ const char *pn_chat_name(uint32_t chat_id) {
     switch (chat_id) {
     case PN_CHAT_CHATML_THINK: return "chatml+think";
     case PN_CHAT_SPARK:        return "spark";
+    case PN_CHAT_SPARK26:      return "spark26";
     case PN_CHAT_CHATML:       return "chatml";
     case PN_CHAT_LFM2:         return "lfm2";
     case PN_CHAT_LLAMA3:       return "llama3";
@@ -1845,6 +1866,7 @@ int pn_chat_effort_in_prompt(uint32_t chat_id) {
     case PN_CHAT_K2:              /* one of three markers */
     case PN_CHAT_K2_NOBOS:
     case PN_CHAT_GRANITE42:       /* the "{reasoning effort: low}" line */
+    case PN_CHAT_SPARK26:         /* "thinking_effort=high" or "=low" */
         return 1;
     default:
         return 0;
@@ -1883,6 +1905,7 @@ int pn_chat_think_spec(uint32_t chat_id, int thinking, const char *effort,
     case PN_CHAT_CHATML_THINK_ALL:
     case PN_CHAT_QWEN35:
     case PN_CHAT_SPARK:
+    case PN_CHAT_SPARK26:
         if (!thinking) return 0;
         sp->prompt_opens = 1;
         return 1;
@@ -1922,7 +1945,8 @@ const char *pn_chat_render(pn_chat *c, int add_generation_prompt) {
     if (c->buf) c->buf[0] = 0;
     switch (c->id) {
     case PN_CHAT_CHATML_THINK: render_chatml_think(c, add_generation_prompt); break;
-    case PN_CHAT_SPARK:        render_spark(c, add_generation_prompt); break;
+    case PN_CHAT_SPARK:        render_spark(c, add_generation_prompt, 0); break;
+    case PN_CHAT_SPARK26:      render_spark(c, add_generation_prompt, 1); break;
     case PN_CHAT_CHATML:       render_chatml(c, add_generation_prompt); break;
     case PN_CHAT_LFM2:         render_lfm2(c, add_generation_prompt); break;
     case PN_CHAT_LLAMA3:       render_llama3(c, add_generation_prompt); break;

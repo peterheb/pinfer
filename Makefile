@@ -588,6 +588,7 @@ HFDIRS  ?= $(HOME)/pinfer-models/dl $(HOME)/pi5cpm5/dl
 CHECK_MODELS := \
   minicpm5-1b.pnf:MiniCPM5-1B:--think=both \
   spark-x2.5-1.7b.pnf:Spark-X2.5-1.7B:--think=both \
+  spark-x2.6-4b.pnf:Spark-X2.6-4B:--think=both \
   smollm2-360m.pnf:SmolLM2-360M-Instruct: \
   lfm2.5-350m.pnf:LFM2.5-350M: \
   qwen3.5-0.8b.pnf:Qwen3.5-0.8B:--think=both \

@@ -564,6 +564,10 @@ def chat_id_for(arch, model_type, name, vocab_names, granite_family=False,
     one place the Jinja text itself decides is MiniCPM5, whose 1B and 2B
     differ only in whether a past assistant turn keeps its think block."""
     if arch == "spark":
+        # Spark-X2.6's config is X2.5's byte for byte; its Jinja is what
+        # differs, by a thinking_effort line, a newline and compact tools.
+        if template and "thinking_effort" in template:
+            return tokblob.CHAT_SPARK26
         return tokblob.CHAT_SPARK
     if arch == "lfm2":
         return tokblob.CHAT_LFM2
@@ -1306,7 +1310,8 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
 # ----------------------------------------------------- safetensors: spark --
 
 def convert_spark_hf(path, out_path, opt, cfg, src):
-    """Spark-X2.5.
+    """Spark-X2.5, and X2.6, which is the 4B's config byte for byte with a
+    new base and post-train under it and a template variant of its own.
 
     Three things make it not-llama, and each one is a param rather than a code
     path in the engine:
@@ -1344,7 +1349,11 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
     if cfg.get("hidden_act", "gelu") != "gelu":
         raise SystemExit("spark: hidden_act=%r is not GeGLU" % cfg.get("hidden_act"))
 
-    name = opt.name or "Spark-X2.5-%.1fB" % (4.0 if hidden >= 2560 else 1.7)
+    # X2.6 is X2.5's config with a new post-train, so only the template's
+    # variant says which release this is
+    chat = chat_id_for("spark", "", "", (), template=hf_chat_template(path))
+    name = opt.name or "Spark-X%s-%.1fB" % ("2.6" if chat == tokblob.CHAT_SPARK26 else "2.5",
+                                             4.0 if hidden >= 2560 else 1.7)
     log("%s: %d layers, hidden %d, %d/%d heads x %d, ffn %d, vocab %d, window %d"
         % (name, n_layers, hidden, n_heads, n_kv, head_dim, inter, vocab, window))
 
@@ -1358,7 +1367,8 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
     b.f32("rms_eps", eps)
     b.u32("tie_embeddings", 1 if tied else 0)
     b.u32("tok.pretok", pretok)
-    b.u32("tok.chat", tokblob.CHAT_SPARK)
+    b.u32("tok.chat", chat)
+    log("  chat template: %s" % tokblob.CHAT_NAMES[chat])
     stops = b.stop_tokens(cfg.get("bos_token_id"), hf_stop_tokens(cfg, path, id_str))
     b.u32("n_heads", n_heads)
     b.u32("n_kv_heads", n_kv)
@@ -1411,7 +1421,7 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
         add("l%d.w_up" % l, p + "mlp.up_proj.weight", opt.wtype, inter, hidden)
         add("l%d.w_down" % l, p + "mlp.down_proj.weight", opt.wtype, hidden, inter)
     add("final_norm", "model.norm.weight", pnf.F32, 1, hidden)
-    b.gen(gendefaults.resolve("spark", tokblob.CHAT_SPARK, name, path))
+    b.gen(gendefaults.resolve("spark", chat, name, path))
     b.write(out_path, tok_blob)
 
 

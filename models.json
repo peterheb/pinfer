@@ -2842,6 +2842,79 @@
         "medium": 6144,
         "reason": "6144: 90.0 against 93.3 run to 8192 (-3.3, t -1.8), thinking off 85.6; 384 gave not measured. Reasoning median 454, p90 8192 tokens; 1683 spent on average at 6144."
       }
+    },
+    {
+      "id": "spark-x2.6-4b",
+      "name": "Spark-X2.6-4.0B",
+      "family": "Spark-X2.6",
+      "vendor": "XHToken",
+      "parameters": "4.1B",
+      "arch": "spark",
+      "release_date": "2026-10-19",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "XHToken/Spark-X2.6-4B",
+        "vendor_repo": "XHToken/Spark-X2.6-4B",
+        "file": "model-*-of-00005.safetensors",
+        "revision": "66e3ae7bee54e0a523d692cb8ef841f35409807b",
+        "sha256": "9ba8a59a47ce4197d5c749c76c04272e0b4b880747b31b9167a82d8757e90665,f0cad973670dda858a177d62a1845f9ec3c3e2a7a1cdbd34f98ab6789fbd452d,479c8aecd24d1d4c6c2243541b36acc6a84df4c0706a7ccaacda748eac46b8e8,766cd843c58676b0be533b465368a76f574f36bea074f4d16f7e37d910423d08,e2cb22cc6aa1dccdc30042170841058a1a8cffb7e9eb57356c86ae14fc4ca0e3",
+        "url": "https://huggingface.co/XHToken/Spark-X2.6-4B",
+        "card": "https://huggingface.co/XHToken/Spark-X2.6-4B",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "XHToken"
+      },
+      "build": {
+        "file": "spark-x2.6-4b.pnf",
+        "weight_type": "q4_k",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_k --lmhead q6_k",
+        "size_bytes": 2676003712,
+        "size_mb": 2676.0,
+        "bytes_by_type": {
+          "f32": 6645760,
+          "q4_k": 1539440640,
+          "q6_k": 1126809600
+        },
+        "imatrix": null,
+        "payload_sha256": "79d6f3be263edc97df823b9a7b31f7e24b2026ee621ab1d72ddc0b7f25500bfa",
+        "converter": "pinfer-tools 0.2.0 66795bc",
+        "converted": "2026-10-22",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 36,
+        "hidden": 2560,
+        "vocab": 131072,
+        "max_seq_len": 1048576,
+        "kv_kb_per_token": 36.0
+      },
+      "pi5": null,
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": 0.275,
+        "ppl_vs_f32_pct": 0.53
+      },
+      "notes": "X2.5-4B's config, modeling code, generation_config and tokenizer byte for byte, so no engine change; the card calls it 'exactly the same architecture... improved post-training', but it names a new base, XHToken/Spark-X2.6-4B-Base, whose weights are not X2.5-4B-Base's: on the last two layers the two bases are 0.22-0.25 apart (relative Frobenius), as far as a whole post-train moves X2.5 from its base (0.20-0.23). Its template is a variant of X2.5's (spark26): a thinking_effort line, a blank line before the tools, compact tool JSON. Ships as --type q4_k from bf16, scale search only (2026-10-22): 2676.0 MB, +0.53% vs its own q8_0 (4377.1 MB, t 0.43) on 2048 positions of the README text and +1.78% (t 1.41) on SPEC.md - where X2.5-4B's q4_k is +5.23% (t 4.86), re-measured on the same text and tree. With the imatrix (32 x 512 wikitext-2) q4_k reads -4.46% (t -3.56) and -8.17% (t -5.61) on SPEC.md: lower nll than the q8_0, so distinguishable from it, at the same size and a KL to the q8_0 of 0.096 against 0.107 (512 positions of SPEC.md); the file that matches the checkpoint's nll is the one shipped. q6_k+imatrix is +0.17% (t 0.37) at 3381.6 MB. Engine on the q8_0 build vs the float64 reference on its weights, last of 70 positions: 0.275 on the int8 path, 0.0029 on PN_NO_I8, argmax agrees. Not yet benched on a Pi 5.",
+      "sampling": {
+        "defaults": {
+          "temperature": 1,
+          "top_p": 0.95,
+          "top_k": 0,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "Spark-X2.6 card: temperature 1.0, top_p 0.95 and top_k 0 in its transformers example, top_k -1, repetition_penalty 1, presence_penalty 0 in its curl one; generation_config.json is X2.5's byte for byte. top_k -1 is written as 0 (off)."
+      },
+      "think_budget": {
+        "medium": 6144,
+        "reason": "6144, not measured on the grid: X2.5-4B's config, which measured 6144 at the top of the grid and still gaining, and 6144 is the engine's fallback. Sanity run (pinfer serve on the CPU, the shipped q4_k, thinking_effort=high, one seed, cap 8192): 29 of 30 GSM8K traces close inside 6144 (median 136 tokens), the thirtieth runs to the cap and is right when cut at 6144; 93.3% unbounded, 96.7% cut at 6144, 90.0% thinking off. Nine MATH-500 traces, all closed by 5869 (median 1167), 8 of 9 right."
+      }
     }
   ]
 }

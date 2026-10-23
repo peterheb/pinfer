@@ -122,7 +122,9 @@ static void py_number(pn_str *s, const pn_json_node *n) {
     pn_str_put(s, n->lit, (size_t)n->lit_len);
 }
 
-void pn_dumps(pn_str *s, pn_json_doc *d, pn_json_node *n) {
+/* json.dumps with `separators=(item, key)` */
+static void dumps_sep(pn_str *s, pn_json_doc *d, pn_json_node *n,
+                      const char *item, const char *key) {
     switch (n->kind) {
     case PNJ_NULL: pn_str_puts(s, "null"); break;
     case PNJ_BOOL: pn_str_puts(s, n->v.bool_ ? "true" : "false"); break;
@@ -132,15 +134,18 @@ void pn_dumps(pn_str *s, pn_json_doc *d, pn_json_node *n) {
         int obj = n->kind == PNJ_OBJ, k = 0;
         pn_str_puts(s, obj ? "{" : "[");
         for (int i = n->first; i >= 0; i = d->nodes[i].next, k++) {
-            if (k) pn_str_puts(s, ", ");
-            if (obj) { pn_dumps_str(s, d->nodes[i].key ? d->nodes[i].key : ""); pn_str_puts(s, ": "); }
-            pn_dumps(s, d, &d->nodes[i]);
+            if (k) pn_str_puts(s, item);
+            if (obj) { pn_dumps_str(s, d->nodes[i].key ? d->nodes[i].key : ""); pn_str_puts(s, key); }
+            dumps_sep(s, d, &d->nodes[i], item, key);
         }
         pn_str_puts(s, obj ? "}" : "]");
         break;
     }
     }
 }
+
+void pn_dumps(pn_str *s, pn_json_doc *d, pn_json_node *n) { dumps_sep(s, d, n, ", ", ": "); }
+void pn_dumps_compact(pn_str *s, pn_json_doc *d, pn_json_node *n) { dumps_sep(s, d, n, ",", ":"); }
 
 void pn_dumps_indent(pn_str *s, pn_json_doc *d, pn_json_node *n, int indent, int depth) {
     if ((n->kind != PNJ_ARR && n->kind != PNJ_OBJ) || n->first < 0) { pn_dumps(s, d, n); return; }

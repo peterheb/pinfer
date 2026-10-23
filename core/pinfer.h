@@ -1087,8 +1087,10 @@ char       *pn_chat_content(uint32_t chat_id, const char *role, struct pn_json_d
 const char *pn_chat_tools_refused(uint32_t chat_id, const char *tools_json);
 void        pn_chat_set_thinking(pn_chat *c, int on);
 int         pn_chat_thinking(const pn_chat *c);
-/* OpenAI's reasoning_effort. Only Granite 4.2 reads it, and only "low" says
- * anything; every other template ignores it. NULL clears it. */
+/* OpenAI's reasoning_effort. Granite 4.2 reads only "low"; K2-Horizon opens
+ * one of three markers for high, medium and low; Spark-X2.6 writes "low" for
+ * low and "high" for anything else. Every other template ignores it. NULL
+ * clears it. */
 void        pn_chat_set_effort(pn_chat *c, const char *effort);
 /* The reasoning block this template writes, or 0 when it has none with
  * thinking in this state. */
