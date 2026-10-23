@@ -21,7 +21,7 @@ and produces a `.pnf`, which the engine mmaps and uses in place.
 
 | | |
 |---|---|
-| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5, Spark-X2.6), `lfm2` (LFM2 / LFM2.5, LFM2.5-VL), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, EmbeddingGemma 2's text encoder) |
+| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5, Spark-X2.6), `lfm2` (LFM2 / LFM2.5, LFM2.5-VL), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E4B, EmbeddingGemma 2's text encoder) |
 | backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `avx2` (x86-64 with AVX2 + FMA), `ref` (scalar C, any POSIX host) |
 | weight types | `q4_0`, `q4_1`, `q4_k`, `q6_k`, `q8_0`, `f32` |
 
@@ -377,7 +377,9 @@ protocol above: one discarded run and five, medians, spread under 1.5%,
 | Gemma 4 E4B, `q6_k` but `w_up` at **`q4_k`**, from bf16 ★, image tower `q8_0` | 5307 MB, 1585 MB of it left on disk and 184 MB the image tower | 3527.9 MB | 29.6 tok/s | **3.6 tok/s** | **3.9 tok/s** | 3.76 GB |
 
 K2-Horizon-7B (`q4_k` + imatrix, 5840 MB, 5256.4 MB read a token) needs
-this board too and has no row on it yet.
+this board too and has no row on it yet, and so does Nemotron 3.5 Bolt E4B
+(`q6_k` with its table at `q4_k` and E4B's image tower: 5591 MB, about 3812 MB
+read a token, E4B's `q6_k` body at the same geometry).
 
 ★ **Gemma 4 E4B was benched on 2026-10-10 on branch `gemma4-e4b`**, same
 board and protocol, spread under 0.9% on every column, 0x0 and 2400 MHz
@@ -741,7 +743,7 @@ recipe. The card asks for no penalty; the engine was adding one. Since
 vLLM apply when nobody asks, so what every card's numbers were measured
 under), and it reaches only a file from before that date that carries no
 `gen.repeat`. A penalty applies where a card asks for one: LFM2.5's 1.05 and
-the 2.6B's 1.1. The thirty-two chat files as they ship, read back with
+the 2.6B's 1.1. The thirty-three chat files as they ship, read back with
 `pinfer info`; `·` is a value the card does not name and the engine leaves
 off, and the last column says where the numbers came from:
 
@@ -767,6 +769,7 @@ off, and the last column says where the numbers came from:
 | llama-3.2-3b | 0.6 | 0.9 | · | · | 0 | 1 | same | generation_config.json |
 | minicpm5-1b | 0.7 | 0.95 | · | · | 0 | 1 | temp 0.9, top_p 0.95 | card's sampling table |
 | minicpm5-2b | 1 | 0.95 | · | 0 | 0 | 1 | same | card's recommended set |
+| nemotron-3.5-bolt-e4b | 1 | 0.95 | 64 | · | 0 | 1 | same | card, 'Recommended Sampling'; top_k generation_config.json |
 | qwen3.5-0.8b | 1 | 1 | 20 | 0 | 2 | 1 | temp 1, top_p 0.95, top_k 20, min_p 0, presence 1.5, repeat 1 | card, 'Best Practices', text rows |
 | qwen3.5-2b | 1 | 1 | 20 | 0 | 2 | 1 | temp 1, top_p 0.95, top_k 20, min_p 0, presence 1.5, repeat 1 | card, 'Best Practices', text rows |
 | qwen3.5-4b | 0.7 | 0.8 | 20 | 0 | 1.5 | 1 | temp 1, top_p 0.95, top_k 20, min_p 0, presence 1.5, repeat 1 | card, 'Best Practices', text rows |
@@ -898,6 +901,7 @@ the answer. Pooled over the three sets:
 | MiMo-V2.6-Distill-Qwen-9B | 179 / 2860 | 87.8 | 88.3 | 4096 | 92.3 | 92.8 | 267 / 1575 |
 | Gemma 4 E2B | 524 / 2193 | 87.6 | 86.7 | 3072 | 90.1 | 90.4 | 119 / 427 |
 | Gemma 4 E4B | 474 / 1640 | 87.0 | 89.8 | 3072 | 92.2 | 92.8 | 171 / 788 |
+| Nemotron 3.5 Bolt E4B | 387 / 1562 | 88.4 | 90.4 | 2048 | 91.4 | 92.2 | - |
 | Granite 4.2-3b | 669 / 6214 | 80.9 | 81.7 | 6144 | 92.2 | 92.7 | 293 / 1078 |
 | Granite 4.2-8b | 1062 / 7464 | 86.6 | 84.6 | 6144 | 94.2 | 94.9 | 852 / 2560 |
 | SmolLM3-3B | 677 / 3844 | 68.0 | 83.2 | 4096 | 91.0 | 91.7 | 189 / 630 |
@@ -918,6 +922,16 @@ prompt, one seed, cap 8192. 29 of 30 GSM8K traces close inside 6144 (median
 is right when cut at 6144. That is 93.3% unbounded, 96.7% cut at 6144 and
 90.0% with thinking off. Nine MATH-500 traces all close by 5869 (median 1167)
 and 8 of 9 are right.
+
+Nemotron 3.5 Bolt E4B (2026-10-23) ran the grid as E4B did: vLLM in bf16 on
+the 5090, 900 traces and 2074 cuts in 533 s. It reasons less than E4B
+(median 387 tokens against 474, and 98% of traces close before the cap
+against 89%), and it answers better with thinking off (88.4 against 87.0).
+At the top its curve is flatter and noisier. 2048 is −0.8 against the trace
+left to run (t −1.8) and is the smallest point that passes. 3072 (−0.8,
+t −2.3) and 4096 (−0.4, t −2.0) just miss, and 6144 is −0.1. The rule takes
+2048. MATH-500 on its own plateaus at 6144, as it does on E4B. It has no Pi 5
+column because the file has no Pi 5 row yet.
 
 The seconds are reasoning before the first answer word on a Pi 5 at the
 decode rates above, averaged over the questions and then the ceiling, which
@@ -1269,6 +1283,49 @@ temperature 1, `tests/toolcheck` 10 of 10 forced calls valid,
 fidelity. Its quantization was measured on its own chats
 ([below](#gemma-4-e4b-measured-the-same-way)), and it did not land where
 E2B's did.
+
+**Nemotron 3.5 Bolt E4B** is NVIDIA's post-train of Gemma 4 E4B
+(`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16`, OpenMDW-1.1, released
+2026-10-23), and its file has E4B's tensor shapes throughout. The config
+differs from E4B's in one field, `max_position_embeddings` 131072 → 65536
+(the card's 64K). `tokenizer.json`, `processor_config.json` and
+`generation_config.json` are E4B's byte for byte, including the third stop
+token (50, `<|tool_response>`). The post-train is light. 492 of the text
+model's 665 tensors moved, by a median of 0.12% in relative Frobenius norm
+and 2.8% at most (layer 0's `per_layer_input_gate`). The vision tower (658
+tensors), the audio tower (751) and both embedders are E4B's bytes. The
+checkpoint comes as two files, and the converter reads the index across
+both. The 54 tensors of `model-frozen-shared-kv.safetensors` are the k/v
+projections and k norms of layers 24–41, the KV-sharing layers that neither
+transformers nor the converter reads, and they are E4B's bytes too.
+
+The card describes text in and text out, and its vLLM recipe sets the image
+limit to 0. The tower still reads for it as it does for E4B: greedy on the
+419 questions at 280 tokens, Bolt gets 80.9% against the shipped E4B's
+80.0%, losing 4 answers and gaining 8. So the file carries E4B's `q8_0`
+tower.
+
+The one thing the model sees differently is the template. NVIDIA's revision
+writes an assistant turn's text ahead of its tool calls, where Gemma's writes
+it after their results. That makes it the **seventeenth chat template**,
+`gemma4-bolt`, which the converter picks from that line of the Jinja. The
+revision's other addition is a `conversational_mode` switch, which defaults
+to off and then renders the same prompt. Switched on, it appends "You are
+having a spoken conversation with the user. Respond as briefly as possible
+while still addressing their questions fully." to the system turn (or makes
+that sentence the system turn), and `--system` with the sentence does the
+same here. The card calls thinking the default, but the Jinja's
+`enable_thinking` defaults to false, and so does the card's own
+`handler.py`. pinfer follows the Jinja, so thinking is `--think` or
+`enable_thinking`.
+
+The checks: `template-check` is 24 of 24 both ways, three of them new cases
+with text beside calls (on those the stock `gemma4` template fails 4 against
+Bolt's Jinja). tokcheck is 974/0, `tests/toolcheck` gets 10 of 10 forced
+calls valid, `tests/toolserve.py` has 0 failures, and `tests/jsoncheck`
+30 of 30. Its quantization was measured on its own chats
+([below](#nemotron-35-bolt-e4b-measured-the-same-way)), and it did not land
+where E4B's did.
 
 **Reranking.** `/v1/rerank` (the Jina/Cohere shape: `query`, `documents`,
 `top_n`, `return_documents`) answers on a file that carries `rerank.yes`.
@@ -2239,6 +2296,36 @@ files to the same degree. Logits over 400 tokens of chat agree: KL from
 `f32` 0.0373 with the `q6_k` table, 0.0362 with `q4_k`. That is unexplained
 and recorded as measured; a `q6_k` table would also cost 730 MB more download
 for nothing a token reads.
+
+### Nemotron 3.5 Bolt E4B, measured the same way
+
+The ladder ran on eight chats Bolt wrote itself, from E4B's 64 user turns
+with pure sampling. They came from transformers on the GPU with every matrix
+in fp32 and the per-layer table in bf16, which a gather reads exactly. Each
+chat is 1,605–2,207 tokens at perplexity 2.2–4.6 and is read as a single
+window. Every build is paired nll against Bolt's own `q8_0`, t over the
+slices (df 7). There is no `f32` build this time. The `q8_0` is the
+reference a quant choice is made against, and E4B's sat +0.25% from its
+`f32`.
+
+| build | against `q8_0` | t | file | streamed |
+|---|---|---|---|---|
+| `q8_0`, fp32 activations (`PN_NO_I8`): the null | −0.38% | −5.47 | | |
+| **`q6_k`, table `q4_k`** (ships, image tower `q8_0`) | **+0.54%** | 1.54 | **5407 MB** (5591 with the tower) | **3812 MB** |
+| `q6_k` but `w_gate` at `q4_k` (E2B's recipe) | +1.18% | 3.29 | 5123 MB | 3528 MB |
+| `q6_k` but `w_up` at `q4_k` (E4B's recipe) | +1.34% | 3.83 | 5123 MB | 3528 MB |
+| `q4_k` (`wv`, `w_down` at `q6_k`, the default) | +12.79% | 8.48 | 4676 MB | 3081 MB |
+
+Against the `q6_k` body, E4B's recipe costs +0.80% (t 3.13) and E2B's
++0.64% (t 2.95), and the two cannot be told apart (+0.17%, t 0.55). On E4B
+that step cost +0.41%. On Bolt it costs twice as much, and the `q6_k` body
+is the only rung that cannot be told from the `q8_0`. So Bolt ships `q6_k`
+with the table at `q4_k`. That is 284 MB a token more than E4B's file, about
+8% of decode at the byte ratio.
+
+The null is larger than E4B's (−0.15%). Int8 activations on the `q8_0` cost
+0.38% here by themselves, so against an fp32-activation reference every row
+would read about that much higher.
 
 ### Qwen3.5's image encoder, measured on what it is for
 
@@ -3494,6 +3581,7 @@ measured, the smaller taken wherever it costs under about 3%:
 | SmolLM2-1.7B | promoted 1335.4, +4.11% | **`q4_k`+im 1119.9** | +2.42% | 2.63 | `q6_k`+im 1405.4, +1.83% |
 | Spark-X2.5-1.7B | `q4_1` 1189.8, +5.73% | **`q6_k`+im 1405.7** | +0.19% | 0.31 | `q4_k`+im 1140.8, **+16.45%** — no 4-bit Spark is shippable, below |
 | Spark-X2.5-4B | `q4_1` 2725.6, +4.26% | **`q4_k`+im 2676.0** | +4.33% | 3.95 | `q6_k`+im 3381.6, +0.64% — too big to stay cached on a 4 GB board; no 4-bit rung under 3%, and this one is the `q4_1` to the digit (t 0.05) |
+| Nemotron 3.5 Bolt E4B | new, 2026-10-23 | **`q6_k`, table `q4_k`, 5406.8** (+184 MB tower) | +0.54% | 1.54 | E4B's `w_up` at `q4_k`, 5122.9: +1.34%, t 3.83 (its own chats, above) |
 | Spark-X2.6-4B | new, 2026-10-22 | **`q4_k` 2676.0**, scale search only | +0.53% | 0.43 | `q4_k`+im, same bytes: −4.46%, t −3.56, and −8.17% on SPEC.md — told apart from its `q8_0`, below; `q6_k`+im 3381.6, +0.17% |
 | SmolLM3-3B | promoted 2413.8, +0.72% | **`q4_k`+im 2021.8** | +1.08% | 1.25 | `q6_k`+im 2527.9, −0.14% |
 | Llama-3.2-3B | promoted 2532.6, +1.45% | **`q4_k`+im 2118.6** | +0.29% | 0.53 | `q6_k` 2640.9, −0.39%; scale search only, same bytes: +0.99% |
@@ -4152,8 +4240,9 @@ part on the work of the Independent JPEG Group. The header of
   tokcheck). A Unigram model does not exist here; Llama 2's normalizer
   prepends a U+2581 that this flavour does not, and older Gemmas'
   tokenizers have not been checked.
-- Gemma 4 is E2B and E4B, as chat models that read images, and
-  EmbeddingGemma 2, which embeds text and images. The 26B-A4B has not been
+- Gemma 4 is E2B and E4B (and NVIDIA's post-train of E4B, Nemotron 3.5
+  Bolt), as chat models that read images, and EmbeddingGemma 2, which embeds
+  text and images. The 26B-A4B has not been
   converted: `arch/gemma4.c` has no experts. Their audio towers are not
   converted.
 - Images for Qwen3.5 and Gemma 4, as JPEG, PNG or binary PPM (the page at `/`

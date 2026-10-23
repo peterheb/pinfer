@@ -206,6 +206,11 @@ BUDGETS = {
     "spark-x2.6":    {"": 6144},
     "k2-horizon":    {"": 6144},
     "k2-horizon-0.9b": {"": 4096},
+    # Nemotron 3.5 Bolt E4B on the grid (README, "How long the medium budget
+    # is"): 2048 is -0.8 against the trace run to 8192 (t -1.8). 3072 and
+    # 4096 graze the line (t -2.3, -2.0) and 6144 is -0.1; the rule takes the
+    # smallest that passes.
+    "nemotron-bolt": {"": 2048},
 }
 
 

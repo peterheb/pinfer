@@ -28,6 +28,7 @@ SPEC = {
     "minicpm5-1b":       (ROOT + "/hf/MiniCPM5-1B", 1, "<think>", None, "</think>", "\n\n", 1),
     "spark-x2.5-1.7b":   ("Spark-X2.5-1.7B", 1, "<think>", None, "</think>", "\n\n", 1),
     "spark-x2.5-4b":     ("Spark-X2.5-4B", 1, "<think>", None, "</think>", "\n\n", 1),
+    "nemotron-3.5-bolt-e4b": ("NVIDIA-Nemotron-3.5-Bolt-E4B-BF16", 0, "<|channel>", "thought\n", "<channel|>", "", 1),
     # K2: the marker is the effort's (k2_markers); medium is think_fast
     "k2-horizon-0.9b":   ("K2-Horizon-0.9B", 1, "<ifm|think_fast>", None, "</ifm|think_fast>", "\n\n", 0),
     "k2-horizon-3.7b":   ("K2-Horizon-3.7B", 1, "<ifm|think_fast>", None, "</ifm|think_fast>", "\n\n", 0),

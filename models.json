@@ -346,6 +346,86 @@
       }
     },
     {
+      "id": "nemotron-3.5-bolt-e4b",
+      "name": "Nemotron 3.5 Bolt E4B",
+      "family": "Nemotron 3.5 Bolt",
+      "vendor": "NVIDIA",
+      "parameters": "8B, 4B effective (the card); 7.6B in the file, 2.82B of it the per-layer token table",
+      "arch": "gemma4",
+      "release_date": "2026-10-23",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+        "vendor_repo": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+        "file": "model-00001-of-00001.safetensors,model-frozen-shared-kv.safetensors",
+        "revision": "49843eed8db1f1c616c47af75cfd36e07aec0667",
+        "sha256": "15006dbbfc99dbde9cc3fb5742b08976837b6ddc9db05b1ceb8b223de8cfc520,32aaa38402af5a51c6d6b27aeb8a26d3e6964e5590330f0e7b2f546608da4023",
+        "url": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+        "card": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+        "gated": false
+      },
+      "license": {
+        "id": "other",
+        "name": "openmdw-1.1",
+        "credit": "NVIDIA"
+      },
+      "build": {
+        "file": "nemotron-3.5-bolt-e4b.pnf",
+        "weight_type": "q6_k",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q6_k --lmhead q6_k --ple q4_k --vision-type q8_0",
+        "size_bytes": 5590816448,
+        "size_mb": 5590.8,
+        "bytes_by_type": {
+          "f32": 23119784,
+          "q4_k": 1585446912,
+          "q6_k": 3809433600,
+          "q8_0": 163147776
+        },
+        "imatrix": null,
+        "payload_sha256": "c5c8b1558e03fb405278dbc9db85a4761a1f2855537c2ed7a07b218be9112a3b",
+        "converter": "pinfer-tools 0.2.0 8c8bf5e",
+        "converted": "2026-10-23",
+        "pinfer_min": "0.2.0",
+        "vision": {
+          "weight_type": "q8_0",
+          "max_tokens": 280,
+          "bytes": 183998208,
+          "reason": "Gemma 4 E4B's tower, byte for byte in the checkpoint (658 tensors, and embed_vision), at E4B's q8_0 and budget 280. The card describes text only and its vLLM recipe sets the image limit to 0, but the post-trained text still reads it: greedy on the 419 questions at 280 tokens, 80.9% right against the shipped E4B's 80.0%, 4 lost and 8 gained (README, 'Nemotron 3.5 Bolt E4B')."
+        }
+      },
+      "geometry": {
+        "layers": 42,
+        "hidden": 2560,
+        "vocab": 262144,
+        "max_seq_len": 65536,
+        "kv_kb_per_token": 16.0
+      },
+      "pi5": null,
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": 0.54
+      },
+      "notes": "NVIDIA's post-train of Gemma 4 E4B: the same config but max_position_embeddings 65536 (E4B 131072), and E4B's tokenizer.json, processor_config.json and generation_config.json byte for byte (stops 1, 106 and 50 <|tool_response>). 492 of 665 text tensors moved, median 0.12% relative Frobenius, at most 2.8%; vision tower, audio tower and both embedders are E4B's bytes, as are the 54 tensors of model-frozen-shared-kv.safetensors (k/v/k_norm of the KV-sharing layers 24-41, which nothing reads). Template gemma4-bolt (tok.chat 16): NVIDIA's revision writes an assistant turn's text ahead of its tool calls, Gemma's after the results; conversational_mode (default off) is the system sentence the README quotes, for --system. The Jinja's enable_thinking defaults to false (the card says thinking is the default; its own handler.py agrees with the Jinja). Ships as --type q6_k with the per-layer table at q4_k and the tied head at q6_k: paired nll on eight chats Bolt wrote itself (transformers on the GPU, fp32 matrices, bf16 per-layer table, pure sampling, E4B's 64 user turns), against its own q8_0, mean of the eight slices, t over slices: +0.54% (t 1.54); E2B's recipe (w_gate at q4_k) +1.18% (t 3.29), E4B's (w_up at q4_k) +1.34% (t 3.83), plain q4_k +12.79% (t 8.48); null control (q8_0, fp32 activations) -0.38% (t -5.47). Against the q6_k body E4B's recipe costs +0.80% (t 3.13) where on E4B it cost +0.41%, so the q4_k MLP matrix is not taken: 284 MB a token more than E4B's file. template-check 24/24 both ways, tokcheck 974/0, toolcheck 10/10, toolserve 0 failures, jsoncheck 30/30. Not run on a Pi yet.",
+      "sampling": {
+        "defaults": {
+          "temperature": 1,
+          "top_p": 0.95,
+          "top_k": 64,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "Bolt card, 'Recommended Sampling': temperature 1.0, top_p 0.95 in both thinking modes; top_k 64 from generation_config.json (E4B's), which vLLM, the card's server, applies when a request names none."
+      },
+      "think_budget": {
+        "medium": 2048,
+        "reason": "2048: -0.8 against the trace run to 8192 (t -1.8), the smallest grid point that passes; 3072 -0.8 (t -2.3) and 4096 -0.4 (t -2.0) just miss, 6144 -0.1. Thinking off 88.4, unbounded 92.2. Reasoning median 387, p90 1562 tokens; 607 spent on average at 2048. docs/think-budget, 2026-10-23."
+      }
+    },
+    {
       "id": "granite-4.0-1b",
       "name": "granite-4.0-1b",
       "family": "Granite 4",

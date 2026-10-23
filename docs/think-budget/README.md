@@ -165,3 +165,20 @@ math-verify; `tbcommon.py` names the paths). In order: `getdata.py`,
 `tb_run.py`), `spark.sh` (CPU, `tb_cpu.py`), `regrade.py`, `fix_k2.py
 k2-horizon-3.7b`, `all.sh`, `picks.py`. Nothing here is part of pinfer or
 its build; vLLM is a research tool for this measurement, not a dependency.
+
+## 2026-10-23: Nemotron 3.5 Bolt E4B
+
+The same run as E4B's (`tb_run.py nemotron-3.5-bolt-e4b --n
+gsm8k=150,math500=150,arc=150 --seeds 2 --cap 8192`, vLLM bf16 on the 5090),
+on the prompts pinfer renders for the shipped file's `gemma4-bolt`
+template: 900 traces, 2074 cuts, 533 s. Pooled against the cap run, d (t):
+
+| model | think median / p90 | no-think | 1536 | 2048 | 3072 | 4096 | 6144 | unbounded |
+|---|---|---|---|---|---|---|---|---|
+| gemma-4-e4b (above) | 474 / 1640 | 87.0 | −1.4 (−2.6) | −1.2 (−2.4) | **−0.6 (−1.7)** | −0.8 (−2.3) | −0.2 (−1.0) | 92.8 |
+| nemotron-3.5-bolt-e4b | 387 / 1562 | 88.4 | −1.2 (−2.5) | **−0.8 (−1.8)** | −0.8 (−2.3) | −0.4 (−2.0) | −0.1 (−1.0) | 92.2 |
+
+The pick is 2048, the smallest point within a point of the cap run and at
+`|t| < 2`. 3072 and 4096 just miss the `t` line, as E4B's 4096 did. Mean
+reasoning at 2048 is 607 tokens. MATH-500 alone plateaus at 6144 (93.0
+against 93.3), GSM8K at 384 and ARC at 256.
