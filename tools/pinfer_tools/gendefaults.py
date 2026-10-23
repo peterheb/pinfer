@@ -156,6 +156,13 @@ CARDS = {
     "gemma4": {
         "base": {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "repeat": 1.0},
     },
+    # Nemotron 3.5 Bolt's card, "Recommended Sampling": "Temperature 1.0,
+    # top_p 0.95 in both thinking modes". It names no top_k; its
+    # generation_config.json says 64, which is what vLLM, the card's own
+    # server, applies when a request names none, so that key stays the json's.
+    "nemotron-bolt": {
+        "base": {"temperature": 1.0, "top_p": 0.95, "repeat": 1.0},
+    },
 }
 
 
@@ -232,6 +239,7 @@ def family(arch, chat, name=""):
             tokblob.CHAT_GRANITE42: "granite4.2",
             tokblob.CHAT_SMOLLM3: "smollm3",
             tokblob.CHAT_GEMMA4: "gemma4",
+            tokblob.CHAT_GEMMA4_BOLT: "nemotron-bolt",
             tokblob.CHAT_CHATML_THINK: "minicpm5-1b",
             tokblob.CHAT_CHATML_THINK_ALL: "minicpm5-2b"}.get(chat, "")
 

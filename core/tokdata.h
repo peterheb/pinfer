@@ -70,6 +70,7 @@ enum {
     PN_CHAT_MIMO         = 13,  /* ChatML, no newline between turns, <think>..</think> on every assistant turn (MiMo-V2.6 distill of Qwen3.5-9B) */
     PN_CHAT_GEMMA4       = 14,  /* <bos>, <|turn>role ... <turn|>, <|think|> in the system turn, a <|channel>thought block (Gemma 4) */
     PN_CHAT_SPARK26      = 15,  /* spark with a thinking_effort line, compact tools JSON (Spark-X2.6) */
+    PN_CHAT_GEMMA4_BOLT  = 16,  /* gemma4 with a model turn's text ahead of its tool calls (Nemotron 3.5 Bolt) */
     PN_CHAT_COUNT
 };
 

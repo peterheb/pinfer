@@ -71,6 +71,7 @@ FAMILY_NAMES = {"qwen3.5": "Qwen3.5", "qwen3.5-large": "Qwen3.5",
                 # Xiaomi's distill is the 9B with more training: Qwen3.5's
                 # family, its own vendor, template and licence
                 "mimo": "Qwen3.5", "gemma4": "Gemma 4",
+                "nemotron-bolt": "Nemotron 3.5 Bolt",
                 "k2-horizon": "K2-Horizon", "k2-horizon-0.9b": "K2-Horizon"}
 
 # Matched against the model name in order, so the longer prefix of a pair wins:
@@ -216,12 +217,16 @@ def revision(path):
 def source_file(paths):
     """One name for the input: the GGUF's, the single safetensors', or the
     pattern the shards share — `model-*-of-00002.safetensors` says what the
-    first shard's name alone does not."""
+    first shard's name alone does not. A file beside the shards that is not
+    one of them (Nemotron 3.5 Bolt's model-frozen-shared-kv.safetensors)
+    leaves no pattern to share, and the names are listed."""
     names = [os.path.basename(p) for p in paths]
     if len(names) == 1:
         return names[0]
-    m = _SHARD.match(names[0])
-    return "%s-*-of-%s" % (m.group(1), m.group(2)) if m else ",".join(names)
+    ms = [_SHARD.match(n) for n in names]
+    if all(ms) and len({m.groups() for m in ms}) == 1:
+        return "%s-*-of-%s" % ms[0].groups()
+    return ",".join(names)
 
 
 def sha256_of(paths, log=None):
@@ -400,9 +405,9 @@ def merge(auto, user=None, source=None):
     if is_repo_id(repo):
         auto["card"] = _HF_PREFIX + repo            # the card is the repo page
         rev, fn = settled("revision"), settled("source_file")
-        # A shard pattern names no single blob, so a sharded checkpoint points
+        # A shard pattern or a list names no single blob, so a sharded checkpoint points
         # at the repo rather than at a URL that would 404.
-        deep = rev and fn and "*" not in fn
+        deep = rev and fn and "*" not in fn and "," not in fn
         auto["source_url"] = _HF_PREFIX + repo + \
             ("/blob/%s/%s" % (rev, fn) if deep else "")
     if settled("license").lower().startswith("llama3"):
