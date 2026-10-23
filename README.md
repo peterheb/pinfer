@@ -868,7 +868,9 @@ dimmed; on the API it arrives as `reasoning_content` beside `content`, the
 convention the OpenAI-compatible reasoning servers share. `reasoning_effort`
 turns thinking on and scales the budget (low halves the file's `gen.think.budget`,
 high doubles it); on Granite 4.2 `"low"` also reaches the prompt, and on
-K2-Horizon each level opens a different marker. Which of the three a model
+K2-Horizon each level opens a different marker. On Spark-X2.6 the system
+text names `thinking_effort=low` for `"low"` and `=high` for anything else.
+Which of the three a model
 is — no block, a switch, or always reasoning, as LFM2.5-thinking and K2 are
 — is in `/v1/models` as a `pinfer` block beside the OpenAI fields, with the
 medium budget; the web example reads it to draw the right control.
@@ -906,6 +908,16 @@ the answer. Pooled over the three sets:
 | Spark-X2.5-4B | 454 / 8192 | 85.6 | - | 6144 | 90.0 | 93.3 | 358 / 1307 |
 | K2-Horizon-0.9B | 344 / 1382 | - | 66.1 | 4096 | 78.6 | 78.7 | (N95: 22 / 151) |
 | K2-Horizon-3.7B | 116 / 1019 | - | 87.3 | 6144 | 93.3 | 93.8 | 100 / 1307 |
+
+Spark-X2.6-4B (2026-10-22) carries 6144 without the grid. Its config is
+X2.5-4B's, whose run took the top of the grid while still gaining, and 6144
+is the fallback in any case. A sanity run stood in for the measurement:
+`pinfer serve` on the CPU, the shipped file, the default `thinking_effort=high`
+prompt, one seed, cap 8192. 29 of 30 GSM8K traces close inside 6144 (median
+136 tokens). The thirtieth argues with an ambiguous question to the cap and
+is right when cut at 6144. That is 93.3% unbounded, 96.7% cut at 6144 and
+90.0% with thinking off. Nine MATH-500 traces all close by 5869 (median 1167)
+and 8 of 9 are right.
 
 The seconds are reasoning before the first answer word on a Pi 5 at the
 decode rates above, averaged over the questions and then the ceiling, which

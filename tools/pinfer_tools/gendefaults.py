@@ -192,6 +192,11 @@ BUDGETS = {
     "minicpm5-1b":   {"": 6144},
     "minicpm5-2b":   {"": 6144},
     "spark":         {"1.7b": 4096, "4.0b": 6144},
+    # Not measured on the grid: X2.5-4B's config, whose own run took the top
+    # of the grid (6144, still gaining), and 6144 is the fallback anyway. A
+    # sanity run instead (README, Spark-X2.6-4B): 29 of 30 GSM8K traces
+    # close inside 6144, the thirtieth is right when cut there.
+    "spark-x2.6":    {"": 6144},
     "k2-horizon":    {"": 6144},
     "k2-horizon-0.9b": {"": 4096},
 }
