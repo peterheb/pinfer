@@ -18,6 +18,9 @@ void pn_str_free(pn_str *s);
  * order given, non-ASCII written as it is, and a number as Python wrote it -
  * 1 for an integer, the shortest repr for a float (1.0, 0.1, 1e-05). */
 void pn_dumps(pn_str *s, pn_json_doc *d, pn_json_node *n);
+/* The same with `separators=(',', ':')`: no space after either, which is how
+ * Spark-X2.6 writes its tools. */
+void pn_dumps_compact(pn_str *s, pn_json_doc *d, pn_json_node *n);
 void pn_dumps_str(pn_str *s, const char *str);
 /* A double as json.dumps writes a float: the fewest digits that read back. */
 void pn_dumps_num(pn_str *s, double v);

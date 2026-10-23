@@ -2257,7 +2257,7 @@ static void route(server *sv, int fd, char *rq, size_t body_off, size_t body_len
          * -think and K2-Horizon do). `effort` says what reasoning_effort
          * reaches: "budget" scales think_budget around the file's default,
          * "prompt" changes the prompt as well (K2's three markers, Granite
-         * 4.2's low line). `think_budget` is the medium level. `tools` says
+         * 4.2's low line, Spark-X2.6's thinking_effort line). `think_budget` is the medium level. `tools` says
          * whether this model takes tools: a request that carries them for a
          * model that does not is a 400. `endpoints` lists what this file
          * answers: the two completions for a language model, /v1/embeddings

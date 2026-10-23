@@ -219,8 +219,8 @@ typedef struct {
     const char *system;               /* a system turn ahead of the user's */
     const char *query, *instruction;  /* rerank: what the documents are scored
                                        * against, and what relevance means */
-    const char *effort;               /* reasoning_effort, for the one template
-                                       * that reads it */
+    const char *effort;               /* reasoning_effort, for the templates
+                                       * that read it */
     const char *questions, *get;      /* decide: -q's file, and --get's name */
     int   ctx, n_predict, stats, raw, thinking, warm, dump_prompt, show_top;
     int   top, all, json, verbose, think_budget, draft;
@@ -290,9 +290,10 @@ static void usage(void) {
 "              JSON output instead: bench writes one record, its lines to stderr)\n"
 "  --think     let the model reason first, where the template has a block\n"
 "  --think-budget N  close the reasoning block after N tokens and answer\n"
-"  --reasoning-effort low|medium|high  read by Granite 4.2 (\"low\" only) and\n"
-"              by K2-Horizon, which opens a different reasoning block for each\n"
-"              (Granite 4.2); the others read nothing and ignore it\n"
+"  --reasoning-effort low|medium|high  read by Granite 4.2 (\"low\" only), by\n"
+"              K2-Horizon, which opens a different reasoning block for each,\n"
+"              and by Spark-X2.6 (\"low\", or high for the others); the rest\n"
+"              read nothing and ignore it\n"
 "  --show-top K  print the K best alternatives under each generated token\n"
 "  --draft K   prompt-lookup decoding: propose up to K tokens per step from\n"
 "              what the context already says and verify them in one pass\n"

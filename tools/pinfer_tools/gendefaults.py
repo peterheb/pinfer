@@ -85,6 +85,14 @@ CARDS = {
         "base": {"temperature": 1.0, "top_p": 0.95, "top_k": 0,
                  "presence": 0.0, "repeat": 1.0},
     },
+    # Spark-X2.6's card samples the same way (temperature 1.0, top_p 0.95,
+    # top_k -1 in its curl example and 0 in its transformers one, both off),
+    # and its generation_config.json is X2.5's byte for byte. It has a row
+    # of its own because its think budget is its own.
+    "spark-x2.6": {
+        "base": {"temperature": 1.0, "top_p": 0.95, "top_k": 0,
+                 "presence": 0.0, "repeat": 1.0},
+    },
     "granite4.2": {
         "base": {"temperature": 1.0, "top_p": 0.95},
     },
@@ -203,7 +211,7 @@ def family(arch, chat, name=""):
             return "mimo"
         return "qwen3.5-large" if ("-4b" in hint or "-9b" in hint) else "qwen3.5"
     if arch == "spark":
-        return "spark"
+        return "spark-x2.6" if chat == tokblob.CHAT_SPARK26 else "spark"
     if arch == "lfm2":
         if "-vl-" in hint:
             return "lfm2.5-vl-3b" if "-3b" in hint else "lfm2.5-vl"

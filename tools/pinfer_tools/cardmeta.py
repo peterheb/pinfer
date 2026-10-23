@@ -63,7 +63,8 @@ PINFER_MIN = "0.2.0"
 # same question answered with the name the vendor writes. A family whose card
 # asks for nothing is absent from that table, so its name has to say.
 FAMILY_NAMES = {"qwen3.5": "Qwen3.5", "qwen3.5-large": "Qwen3.5",
-                "spark": "Spark-X2.5", "granite4.2": "Granite 4",
+                "spark": "Spark-X2.5", "spark-x2.6": "Spark-X2.6",
+                "granite4.2": "Granite 4",
                 "smollm3": "SmolLM3", "minicpm5-1b": "MiniCPM5",
                 "minicpm5-2b": "MiniCPM5", "lfm2": "LFM2",
                 "lfm2.5": "LFM2.5", "lfm2.5-think": "LFM2.5",
@@ -76,7 +77,8 @@ FAMILY_NAMES = {"qwen3.5": "Qwen3.5", "qwen3.5-large": "Qwen3.5",
 # every LFM2.5 name contains "lfm2", and Granite 4.0 is not in the table above.
 NAME_FAMILIES = (("smollm3", "SmolLM3"), ("smollm2", "SmolLM2"),
                  ("minicpm5", "MiniCPM5"), ("qwen3.5", "Qwen3.5"),
-                 ("spark-x2.5", "Spark-X2.5"), ("spark", "Spark-X2.5"),
+                 ("spark-x2.6", "Spark-X2.6"), ("spark-x2.5", "Spark-X2.5"),
+                 ("spark", "Spark-X2.5"),
                  ("lfm2.5", "LFM2.5"), ("lfm2", "LFM2"),
                  ("granite-4", "Granite 4"), ("granite4", "Granite 4"),
                  ("llama-3.2", "Llama 3.2"), ("llama3.2", "Llama 3.2"))
