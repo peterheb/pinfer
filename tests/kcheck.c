@@ -534,9 +534,10 @@ static void dot_shapes(float *o, uint32_t type, uint32_t cols, uint32_t rows, ui
 static long g_dot_diff;
 
 static void dot_case(uint32_t type, uint32_t cols, uint32_t T, int extreme) {
-    /* 29 = a sixteen-row panel (avx2's zmm one), an eight-row one and five
-     * rows left over, so every panel a backend has meets every other */
-    const uint32_t rows = 29;
+    /* 45 = two sixteen-row panels (avx2's zmm one, or AMX's tiles), an
+     * eight-row one and five rows left over, so every panel a backend has
+     * meets every other, and a panel follows a panel */
+    const uint32_t rows = 45;
     size_t rb = pn_row_bytes(type, cols), n = (size_t)T * rows;
     char *w = pn_alloc(rb * rows);
     for (uint32_t r = 0; r < rows; r++) {
@@ -589,7 +590,11 @@ static void check_dots(void) {
     for (int i = 0; (name = pn_k_dot(i)); i++, n++) printf(" %s", name);
     printf("\n");
     if (n > 1) {
-        const uint32_t Ts[] = { 1, 3, 8, 9, 64, 129 };
+        /* 16, 17 and 33 for AMX's columns, sixteen a group: one whole
+         * group, and a short last group after one and after two (3, 8 and
+         * 9 are a short group alone, 129 one after eight and a second
+         * PN_BT block); 1 stays off the tiles */
+        const uint32_t Ts[] = { 1, 3, 8, 9, 16, 17, 33, 64, 129 };
         const uint32_t w32[] = { 32, 160, 576, 2048 };
         const uint32_t wK[]  = { 256, 768, 2048 };
         const uint32_t ty32[] = { PN_Q8_0, PN_Q4_1, PN_Q4_0 };

@@ -206,14 +206,17 @@ SRC := $(CORE_SRC) $(ARCH_SRC) $(BACK_SRC) $(VENDOR_SRC)
 OBJ := $(SRC:%.c=$(B)%.o)
 
 # avx2's int8 gemm once more for each VPDPBUSD encoding the compiler can
-# emit, beside the plain object BFLAGS builds: backend/avx2/kernels.c picks
-# one at run time from what the CPU says it has, so the one binary still runs
-# on every AVX2 machine. A compiler too old for a flag (gcc < 11 and clang <
-# 12 for -mavxvnni) leaves that path out of the binary rather than failing.
+# emit, beside the plain object BFLAGS builds, and once more for AMX's tiles
+# on top of the EVEX one: backend/avx2/kernels.c picks one at run time from
+# what the CPU says it has, so the one binary still runs on every AVX2
+# machine. A compiler too old for a flag (gcc < 11 and clang < 12 for
+# -mavxvnni, gcc < 11 for -mamx-int8) leaves that path out of the binary
+# rather than failing.
 ifeq ($(BACKEND),avx2)
   DOT_avxvnni    := -mavxvnni
   DOT_avx512vnni := -mavx512vnni -mavx512vl
-  DOTS := $(foreach d,avxvnni avx512vnni,$(shell $(CC) -Werror $(DOT_$(d)) -E -x c \
+  DOT_amx        := -mamx-tile -mamx-int8 -mavx512f -mavx512vnni -mavx512vl
+  DOTS := $(foreach d,avxvnni avx512vnni amx,$(shell $(CC) -Werror $(DOT_$(d)) -E -x c \
             /dev/null >/dev/null 2>&1 && echo $(d)))
   DOT_OBJ := $(DOTS:%=$(B)backend/avx2/gemm_i8-%.o)
   OBJ += $(DOT_OBJ)

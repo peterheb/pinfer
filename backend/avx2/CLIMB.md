@@ -1994,3 +1994,306 @@ whether 512-bit work lowers the clock there is the open question.
 
 `make check` on the branch (models linked in): 0 failures, isacheck ok,
 check-win built (2m33s).
+
+# 2026-10-24 — AMX for q8_0's prompt panel, on Sapphire and Granite Rapids
+
+Every file pinfer serves as a CPU sidecar for prompt-shaped work is q8_0:
+qwen3-embedding-0.6b, qwen3-reranker-0.6b, k2-type-0.9b, d1-3b,
+EmbeddingGemma 2's body and every image tower. Their decode is bandwidth
+and does not change here; their prompt (prefill, encode) runs the q8_0
+panel. The Xeons EC2 rents as c7i and c8i (Sapphire Rapids, Granite
+Rapids) have AMX: eight tile registers of up to 16 rows of 64 bytes, and
+TDPBSSD, which multiplies two tiles of signed bytes into a tile of exact
+int32 sums.
+
+Machines: EC2 c7i.xlarge (Xeon 8488C, two cores, four threads) for the
+climb, c8i.xlarge (Xeon 6975P-C) to confirm; Ubuntu 24.04, built there
+with its gcc 13.3. The desktop (Zen 5, no AMX) builds the new object and
+checks that nothing else moves.
+
+Leads, measured in libpktito and not here (its backend/avx2/CLIMB.md,
+2026-10-24 entries): TDPBSSD takes 16 cycles at K = 16, 32 or 64 alike;
+beside it zmm converts and FMAs dispatch to port 0 only (32 take 32
+cycles), ymm ones still two a cycle; a TILESTORED of C is 17 cycles, 19
+of its uops on port 5; its block loop, pipelined (block b multiplied
+while b-1's C is stored and b-3's sums run their chains), ran 46 cycles
+a block. Its weights carry one scale a row, so its chain is a convert and
+an FMA a block. **pinfer's q8_0 carries a scale per 32 weights per row**,
+and ref's chain is `acc = fma(d*xd, S, acc)`: a convert, a multiply and an
+FMA, 48 zmm operations a block of 16 columns by 16 rows, all on port 0,
+against libpktito's 32. That puts the floor near 50 cycles a block of
+8,192 MACs, some 160 MAC a cycle. The zmm panel spends 8 VPDPBUSDs and 3
+float operations a block per column per 16 rows.
+
+The layout. A q8_0 row in the file is its fp16 scales and then its quants.
+The zmm panel repacks sixteen rows a chunk as `[group of 4 k][16 rows][4
+bytes]`, and that is AMX's B operand as it stands: a block of 32 inputs is
+512 bytes, eight tile rows of 64. Only the +128 goes, which the VNNI panel
+adds for VPDPBUSD's unsigned operand: TDPBSSD is signed by signed. A is
+sixteen columns' 32 bytes of the block, `q_stride` apart in the quantised
+activations as core lays them out, so the activations need no repack. C is
+sixteen columns by the panel's sixteen rows.
+
+Bits: C holds each block's exact integer sums, the zmm panel's `s` without
+its `-128*sum(a)` seed (which only cancels its +128). Stored and read back
+a column at a time, each goes into its column's chain by the zmm panel's
+own `fma(d16*xd, cvt(S), acc)`, blocks ascending: ref's bits, whichever
+path a chunk takes (kcheck).
+
+Hypotheses, written before the edit:
+
+| # | hypothesis |
+|---|---|
+| A1 | **An `amx` dot object.** gemm_i8.c compiled once more with `-mamx-tile -mamx-int8` beside the avx512vnni object's flags, taken where CPUID.(7,0):EDX bits 24 and 25, XCR0 bits 17 and 18 and, on Linux, `ARCH_REQ_XCOMP_PERM` all say yes. Its q8_0 prompt panels at T >= 16 run on the tiles, in libpktito's pipeline, with the panel's repack as it is minus the +128; every other type, decode and narrower chunks run the avx512vnni object's own code. Predict the q8_0 panel 2-2.5x the zmm panel's GMAC/s on one core (`tests/gemvbench`, T 128), prefill on qwen3-embedding-0.6b and qwen3-reranker-0.6b +30-60% at 512 tokens, an image tower's encode -25-40%, decode level |
+| A2 | **The crossover.** Below some T the per-call setup, and a short group padded to sixteen columns, lose to the zmm panel. Sweep T on each shape for the kernel and the prompt length for the whole files; gate at the T measured, not with a flag |
+| A3 | **The AMX panel's repack in zmm.** First reading of A1 on the c7i (gcc 13.3, one thread, `tests/gemvbench` over qwen3-embedding-0.6b's matrices at T 128, PN_I8_DOT alternated): avx512vnni 139.2 and 139.9 GMAC/s, amx 202.1 and 203.0, 1.45x, and `perf annotate` puts 36% of amx_q8's samples in its scalar repack (a four-byte store per group per row per block, a scalar fp16 widening per scale) and 23% of the zmm path's in pack_panel. A block of sixteen rows is eight dwords a row; loaded two rows to a zmm (8 inserts) and transposed (24 shuffles), it is the block's eight B rows in eight stores. The scales, sixteen blocks of sixteen rows at a time: a VCVTPH2PS a row and a 16x16 transpose. Predict amx +40-50% at T 128 on one thread, more at small T, where the repack weighs more. The same bytes land in the same places: the bits are untouched |
+| A4 | **The next panel's rows prefetched while this panel's groups run.** A3 measured, the same sitting: amx 243.3 and 242.0 GMAC/s against the zmm path's 139.7 and 139.6 (+20% over A1, not +40-50%). `perf stat` puts the zmm run at 3.36 GHz and the amx run at 2.5 GHz (`cycles` over `task-clock`): the core clocks down under the tiles, so 242 GMAC/s is about 97 MAC a cycle, some 84 cycles a block of 8,192, and the steady tile loop's share (71% of the samples) about 60 against A1's floor near 50. The pack still holds 27% of the samples, and that is not its arithmetic: it is where each panel's sixteen rows first arrive from DRAM (the file is 637 MB, the L3 105 MB). PREFETCHT1 of the sixteen rows after the panel (17 KB at 1024 wide), spread over the panel's block steps (about one line a step at T 128), and past the piece's end too, since a thread's next piece starts there. Predict amx +20-30% at T 128 on one thread. Bits untouched |
+| A5 | **The zmm panel given A4's prefetch, as a burst.** A measurement and not an edit to the tree, and this row is written after it: a copy of the tree on the c7i whose zmm q8_0 panel issues PREFETCHT1 over the next sixteen rows (17 KB, 272 lines) before running each panel, to price how much of the tiles' lead under sixteen columns is that prefetch. Rotated with the tree's avx512vnni and amx in one sitting, qwen3-embedding-0.6b's prefill on two threads, three rounds each: PP 8 113.2-113.9 tok/s against the zmm panel's 124.9-125.2 and amx's 178.4-179.0; PP 32 311.2-312.3 against 329.3-331.1 and 597.8-604.7; PP 128 532.8-534.5 against 542.1-544.6 and 1056.9-1062.2; PP 512 459.5-460.5 against 466.3-466.5 and 801.6-802.6. **Rejected**: the burst costs the zmm panel 2-10%, and the tiles' lead is not the prefetch alone. A burst holds the core while the fill buffers drain, where amx_panel's lines go out a few at a time between its tile steps; the zmm panel's pack is also scalar, where A3 made the tiles' one zmm. A spread prefetch and a zmm pack on the zmm panel are untried, and are a lead for every VNNI object, not for this one |
+| A6 | **Tiles configured at each call and released at its end.** amx_config loads the shapes once per thread and nothing releases them, so every thread that has run a prompt panel holds 8 KB of tile data from then on: each context switch saves and restores it (XSAVES skips a component only in its initial state), and Sapphire Rapids's C6 wants it initial, which Linux's idle loop does with a TILERELEASE of its own. LDTILECFG at the top of amx_q8 and TILERELEASE before it returns, as oneDNN brackets each primitive, and no `_Thread_local`. Predict level within the spread on `tests/gemvbench` at T 2 and T 128 on one thread (a call is at least one sixteen-row panel, some 2,000 cycles of tile steps at T 2), and keep it unless it costs more than the spread |
+
+Results, in the order measured.
+
+**A1, A3, A4: the kernel.** `tests/gemvbench` over qwen3-embedding-0.6b's
+int8 matrices at T 128, PN_I8_DOT alternated on one binary, the c7i's
+first sitting, GMAC/s:
+
+| | threads | avx512vnni | amx | |
+|---|---|---|---|---|
+| A1, the tiles, the repack scalar | 1 | 139.2, 139.9 | 202.1, 203.0 | 1.45x |
+| A3, the repack in zmm | 1 | 139.7, 139.6 | 243.3, 242.0 | 1.74x |
+| A4, the next panel prefetched | 1 | 139.9, 139.0 | 301.4, 300.8 | 2.16x |
+| A4 | 2 | 267.6, 272.0 | 571.6, 574.6 | 2.12x |
+
+A1's 2-2.5x for the panel holds once A3 and A4 are in; all three kept.
+A3's +40-50% came in at +20%, because what was left of the repack's
+samples was DRAM, which is what A4 went after, and A4's +20-30% came in at
++24%. At the tiles' clock (2.59 GHz, below) 302 GMAC/s is 117 MAC a cycle,
+70 cycles a block of 8,192 with the pack, the scales and the panels' ends
+in it, against the floor near 50.
+
+**A2: the crossover.** The same bench after A4, the same sitting, two runs
+each, GMAC/s:
+
+| T | 1t avx512vnni | 1t amx | 2t avx512vnni | 2t amx |
+|---|---|---|---|---|
+| 2 | 10.16, 10.17 | 14.24, 14.25 | 19.35, 19.29 | 27.15, 27.39 |
+| 4 | 19.49, 19.55 | 28.48, 28.53 | 37.10, 36.86 | 54.40, 53.07 |
+| 8 | 35.43, 35.50 | 57.14, 56.92 | 66.98, 65.55 | 107.00, 105.91 |
+| 16 | 58.40, 58.68 | 111.00, 112.14 | 112.18, 112.28 | 210.97, 212.78 |
+| 32 | 89.04, 88.65 | 188.57, 186.91 | 170.33, 171.60 | 357.93, 359.36 |
+| 64 | 119.29, 119.01 | 280.02, 279.95 | 232.04, 227.70 | 534.20, 532.69 |
+| 128 | (A4's row) | | 267.62, 271.95 | 571.56, 574.56 |
+
+No crossover above one column: at T 2, where fourteen of the group's
+sixteen columns are padding, the tiles lead by 40% on one thread and on
+two. So the gate is PN_AMX_T 2, a chunk of two columns or more. One column
+never meets it in a prompt: a one-token prefill is decode's dot (PP 1 on
+two threads: 22.5-22.8 tok/s against 22.6-22.8), the same code in both
+objects, and a warm request's re-forwarded position stays on the zmm panel.
+The c7i's last sitting ran the same sweep on the final tree within 3% of
+these rows at every T.
+
+The c8i, its own sitting, the same bench on the final tree:
+
+| T | 1t avx512vnni | 1t amx | 2t avx512vnni | 2t amx |
+|---|---|---|---|---|
+| 2 | 9.01, 8.99 | 24.59, 24.81 | 17.43, 17.38 | 41.21, 41.59 |
+| 4 | 17.40, 17.92 | 48.40, 48.62 | 33.27, 33.07 | 82.04, 82.22 |
+| 8 | 33.57, 33.64 | 91.11, 92.23 | 63.25, 63.26 | 160.89, 136.14 |
+| 16 | 56.78, 57.36 | 175.18, 174.85 | 107.91, 108.70 | 302.25, 305.12 |
+| 32 | 88.27, 86.76 | 250.83, 251.99 | 166.27, 167.27 | 453.35, 456.40 |
+| 64 | 114.79, 122.17 | 339.04, 339.22 | 232.19, 231.13 | 604.43, 607.66 |
+| 128 | 149.15, 137.13 | 384.75, 391.76 | 270.61, 269.03 | 746.03, 740.78 |
+
+2.3x to 3.1x at every T (amx's two runs at T 8 on two threads disagree,
+161 and 136). At T 2 the zmm panel is no faster here than on the c7i (9.0
+against 10.2 GMAC/s on one thread, at a higher clock) while the tiles'
+panel, which prefetches, is 1.7x the c7i's: the zmm panel's small chunks
+wait on its pack's reads from DRAM rather than on its arithmetic, as A3's
+profile had it on the c7i.
+
+**A6** is kept, within the spread on every row:
+
+| | threads | before A6 | A6 |
+|---|---|---|---|
+| T 2 | 1 | 15.64-15.75 | 15.54-15.70 |
+| T 128 | 1 | 377.2-380.6 | 376.0-378.9 |
+| T 2, the matrices cut to an eighth (rowdiv 8) | 1 | 21.53-22.07 | 21.69-22.01 |
+| T 16, rowdiv 8 | 1 | 159.1-167.1 | 160.3-167.5 |
+| T 2 | 2 | 29.51-29.93 | 29.35-30.01 |
+| T 128 | 2 | 731.6-740.8 | 725.9-741.4 |
+
+GMAC/s, both PN_I8_DOT=amx, the tree before A6 and A6 rotated over four
+rounds, on the c7i in a sitting where amx at T 128 ran 25% faster than in
+the first (377 against 301 GMAC/s: compare rows within a sitting only). A
+call an eighth as long, where a cost a call would weigh eight times as
+much, shows none; A6's first run at rowdiv 8, 16.16 GMAC/s against
+21.5-22.1 for every other, is left out of its row.
+
+**The workloads.** `pinfer bench` on one binary built on the instance,
+PN_I8_DOT=avx512vnni against amx, A B then B A on alternate rounds, three
+rounds a row, each table one sitting: prefill tok/s at each prompt length
+with `--draft 0` (EmbeddingGemma 2's line is its encode), an image's
+tower encode in ms (a 1024x768 photo: 234 tokens on LFM2.5-VL), and a
+decode check (64 tokens after a 16-token prompt, prompt lookup left on).
+A decoder turned embedder or reranker runs bench's prefill exactly as an
+embed or a rerank costs (core/cli.c, bench), and a decision is one
+prefill of its prompt and a branch per question, so prefill at 16 to 512
+tokens is what these files do. Ranges are low to high over the three
+runs; the change is of the medians.
+
+c7i.xlarge (Xeon 8488C):
+
+| file | PP | measure | 2t avx512vnni | 2t amx | change | 1t avx512vnni | 1t amx | change |
+|---|---|---|---|---|---|---|---|---|
+| qwen3-embedding-0.6b | 2 | tok/s | 33.8-34.1 | 42.8-43.2 | +27.1% | 16.2-16.3 | 20.4-20.5 | +25.2% |
+| qwen3-embedding-0.6b | 4 | tok/s | 64.7-65.3 | 84.9-85.3 | +30.6% | 31.3-31.4 | 40.2-40.8 | +28.7% |
+| qwen3-embedding-0.6b | 8 | tok/s | 118.8-120.2 | 166.1-166.9 | +39.1% | 57.3-57.8 | 78.9-79.9 | +38.4% |
+| qwen3-embedding-0.6b | 16 | tok/s | 198.2-200.4 | 323.6-326.6 | +63.8% | 95.9-96.5 | 152.2-154.1 | +59.1% |
+| qwen3-embedding-0.6b | 32 | tok/s | 294.7-302.1 | 542.7-545.2 | +83.6% | 148.6-149.5 | 260.9-261.2 | +75.2% |
+| qwen3-embedding-0.6b | 64 | tok/s | 404.8-406.7 | 784.6-786.6 | +94.0% | 205.6-206.2 | 372.6-383.8 | +85.7% |
+| qwen3-embedding-0.6b | 128 | tok/s | 483.3-485.2 | 867.6-871.8 | +79.7% | 245.5-247.1 | 425.9-429.2 | +73.5% |
+| qwen3-embedding-0.6b | 256 | tok/s | 458.4-461 | 779.5-791.3 | +70.7% | 237.1-238.2 | 397.6-400.6 | +67.6% |
+| qwen3-embedding-0.6b | 512 | tok/s | 406.2-407.9 | 635.3-639.7 | +56.3% | 210.4-211.3 | 330.6-332.3 | +57.4% |
+| qwen3-reranker-0.6b | 16 | tok/s | 198.8-199.9 | 325.9-328.2 | +63.4% | 94.5-95 | 143.8-144.8 | +52.8% |
+| qwen3-reranker-0.6b | 64 | tok/s | 405.9-408.1 | 786-789.3 | +93.8% | 203-203.9 | 354.7-367.1 | +79.2% |
+| qwen3-reranker-0.6b | 256 | tok/s | 459.9-461.1 | 785.3-790.5 | +71.3% | 237-237.5 | 392.7-398.5 | +67.6% |
+| qwen3-reranker-0.6b | 512 | tok/s | 406.5-407.8 | 640.1-643.2 | +57.3% | 210.4-210.6 | 321.7-330.6 | +56.2% |
+| embeddinggemma-2, encode | 16 | tok/s | 671.2-683.4 | 953.3-973 | +44.5% | 384.6-389 | 581.6-592.3 | +52.8% |
+| embeddinggemma-2, encode | 64 | tok/s | 1086.1-1099.5 | 1576.4-1604.3 | +47.2% | 591.5-594.3 | 930.3-934.8 | +56.8% |
+| embeddinggemma-2, encode | 256 | tok/s | 824.8-828.4 | 1020.6-1026.7 | +23.5% | 412.8-414.5 | 538-547.5 | +31.4% |
+| embeddinggemma-2, encode | 512 | tok/s | 605.2-609 | 681.6-685.5 | +12.8% | 297.5-299.4 | 356.5-360.5 | +20.2% |
+| k2-type-0.9b | 16 | tok/s | 109.2-110 | 213.7-214.4 | +95.3% | 52.8-53 | 92.1-92.6 | +74.3% |
+| k2-type-0.9b | 64 | tok/s | 225.4-226.6 | 492.6-496.1 | +118.3% | 113.1-113.2 | 223.8-224.4 | +98.2% |
+| k2-type-0.9b | 256 | tok/s | 251.9-253 | 461.6-463.2 | +83.4% | 128.3-128.7 | 234.5-235.1 | +82.9% |
+| d1-3b | 16 | tok/s | 40.3-40.4 | 81.8-82.3 | +103.0% | 19.6-19.7 | 37.3-37.4 | +90.8% |
+| d1-3b | 64 | tok/s | 86.9-87.4 | 208-208.6 | +138.6% | 43.3-43.4 | 96.1-96.4 | +121.7% |
+| d1-3b | 256 | tok/s | 106.2-106.7 | 239.5-240 | +125.9% | 53.6-53.9 | 118.1-118.7 | +120.7% |
+| lfm2.5-vl-450m, the tower | 16 | encode ms | 658.9-667.1 | 507.5-515.5 | -23.5% | 1294.1-1306.9 | 960.7-966.9 | -25.7% |
+| qwen3.5-0.8b, the tower | 16 | encode ms | 677.5-684.4 | 509.8-512.7 | -24.5% | 1323.4-1331.4 | 970-974.7 | -26.9% |
+| d1-3b, the tower | 16 | encode ms | 2812.3-2836.4 | 2042.8-2053.7 | -27.4% | 5498-5542.9 | 3977.6-4007 | -27.5% |
+| qwen3-reranker-0.6b | 16 | decode tok/s | 22.2-22.4 | 22.1-22.4 | -0.4% | 11.3-11.4 | 11.3-11.3 | +0.0% |
+| qwen3-reranker-0.6b | 16 | prose decode | 24.4-24.5 | 24.2-24.6 | -0.4% | 12.4-12.4 | 12.3-12.4 | -0.8% |
+| qwen3-reranker-0.6b | 16 | lookup tok/s | 75.5-76.2 | 103-103.1 | +36.0% | 39.2-39.5 | 53.4-54 | +36.3% |
+| k2-type-0.9b | 16 | decode tok/s | 14.3-14.4 | 14.4-14.5 | +0.0% | 7.2-7.3 | 7.3-7.3 | +0.0% |
+| k2-type-0.9b | 16 | prose decode | 13.7-13.9 | 13.7-13.8 | +0.0% | 6.9-7 | 7-7 | +0.0% |
+| k2-type-0.9b | 16 | lookup tok/s | 17.2-17.2 | 25.3-25.3 | +47.1% | 8.7-8.7 | 13-13 | +49.4% |
+
+c8i.xlarge (Xeon 6975P-C):
+
+| file | PP | measure | 2t avx512vnni | 2t amx | change | 1t avx512vnni | 1t amx | change |
+|---|---|---|---|---|---|---|---|---|
+| qwen3-embedding-0.6b | 2 | tok/s | 34.6-34.9 | 61.9-62.5 | +79.3% | 15.5-15.8 | 27.6-27.7 | +75.3% |
+| qwen3-embedding-0.6b | 4 | tok/s | 66.4-66.7 | 120.6-122 | +81.4% | 31-31.2 | 54.1-54.5 | +74.7% |
+| qwen3-embedding-0.6b | 8 | tok/s | 119.1-120.4 | 231.2-235.2 | +96.6% | 57.3-58 | 106-106.5 | +83.9% |
+| qwen3-embedding-0.6b | 16 | tok/s | 203.5-206.6 | 443.1-446.8 | +116.3% | 99.2-99.9 | 202.5-203.3 | +104.5% |
+| qwen3-embedding-0.6b | 32 | tok/s | 312.2-320.8 | 672.8-676.4 | +111.1% | 154-155.2 | 314.7-317.9 | +104.9% |
+| qwen3-embedding-0.6b | 64 | tok/s | 421.7-437.2 | 899.7-920.9 | +115.9% | 210.5-213.9 | 438.8-441.5 | +106.8% |
+| qwen3-embedding-0.6b | 128 | tok/s | 506.3-522.9 | 1042.1-1044.3 | +99.8% | 253.7-261 | 513.2-514.5 | +100.7% |
+| qwen3-embedding-0.6b | 256 | tok/s | 484.3-499.6 | 951.8-955.5 | +95.0% | 245.1-246.5 | 486.1-490.1 | +99.2% |
+| qwen3-embedding-0.6b | 512 | tok/s | 431-446.6 | 780.6-782.5 | +79.4% | 221.5-222.5 | 403.5-407.5 | +83.3% |
+| qwen3-reranker-0.6b | 16 | tok/s | 202.1-202.7 | 446.3-452.4 | +122.4% | 97.7-99.1 | 202.1-203.2 | +105.6% |
+| qwen3-reranker-0.6b | 64 | tok/s | 420.4-434.5 | 919.1-925.5 | +115.6% | 209.5-213.2 | 439.7-443.5 | +107.4% |
+| qwen3-reranker-0.6b | 256 | tok/s | 482.8-499.4 | 955.1-961.3 | +98.0% | 245.9-247.5 | 484-493 | +98.9% |
+| qwen3-reranker-0.6b | 512 | tok/s | 434-447.4 | 781.4-783.1 | +79.3% | 221.5-223.2 | 401-405 | +82.1% |
+| embeddinggemma-2, encode | 16 | tok/s | 732.8-757.1 | 1294.6-1317.4 | +76.3% | 415.8-422.3 | 855.1-888.2 | +107.2% |
+| embeddinggemma-2, encode | 64 | tok/s | 1149.3-1163.2 | 1829.3-1863.8 | +59.1% | 630.7-646.7 | 1100.6-1115 | +74.6% |
+| embeddinggemma-2, encode | 256 | tok/s | 873.9-877.5 | 1197.5-1200.8 | +37.1% | 458-459.9 | 652.3-653.6 | +42.2% |
+| embeddinggemma-2, encode | 512 | tok/s | 643.5-648.1 | 793.5-802.1 | +23.5% | 336.5-339.1 | 423.7-428.3 | +26.1% |
+| k2-type-0.9b | 16 | tok/s | 110.2-111 | 281.8-286.9 | +158.0% | 53.7-54.3 | 123.7-124.4 | +128.8% |
+| k2-type-0.9b | 64 | tok/s | 229.5-231.8 | 570.5-571.9 | +148.5% | 113.9-115.3 | 264.1-268.8 | +132.6% |
+| k2-type-0.9b | 256 | tok/s | 259.3-261.1 | 557-558.3 | +113.6% | 131.8-133.6 | 281.5-282.2 | +113.6% |
+| d1-3b | 16 | tok/s | 40.6-41.3 | 105.5-105.7 | +158.4% | 19.9-19.9 | 45.9-46.1 | +131.2% |
+| d1-3b | 64 | tok/s | 86.5-89.7 | 232.2-234.1 | +167.7% | 42.8-42.9 | 108.7-110.3 | +155.6% |
+| d1-3b | 256 | tok/s | 107.3-108.7 | 277.6-280.1 | +160.0% | 54-54.2 | 137.9-139.7 | +156.4% |
+| lfm2.5-vl-450m, the tower | 16 | encode ms | 575.5-586.1 | 406.6-411.5 | -29.3% | 1109.2-1149.4 | 762.8-769.6 | -32.1% |
+| qwen3.5-0.8b, the tower | 16 | encode ms | 592.3-594.7 | 410.1-413.6 | -30.9% | 1111.2-1150.2 | 761.6-770.9 | -31.1% |
+| d1-3b, the tower | 16 | encode ms | 2540.5-2547.7 | 1644.9-1646.4 | -35.3% | 4987.7-4992.1 | 3133.5-3174.6 | -37.2% |
+| qwen3-reranker-0.6b | 16 | decode tok/s | 25.6-26.2 | 26.3-26.4 | +0.8% | 13.5-13.5 | 13.4-13.6 | +0.7% |
+| qwen3-reranker-0.6b | 16 | prose decode | 28.6-28.7 | 28.8-29 | +0.7% | 14.9-15 | 15-15 | +0.0% |
+| qwen3-reranker-0.6b | 16 | lookup tok/s | 77.1-77.2 | 141.8-141.9 | +83.7% | 39.9-40 | 77.1-77.5 | +93.0% |
+| k2-type-0.9b | 16 | decode tok/s | 17.4-17.4 | 17.4-17.6 | +0.0% | 9-9.1 | 8.8-9 | +0.0% |
+| k2-type-0.9b | 16 | prose decode | 16.5-16.7 | 16.6-16.8 | +0.0% | 8.6-8.7 | 8.6-8.7 | +0.0% |
+| k2-type-0.9b | 16 | lookup tok/s | 15.9-16 | 36.3-36.6 | +129.6% | 8.1-8.1 | 19-19.3 | +137.0% |
+
+What the rows say:
+
+- Every q8_0 prompt runs faster on the tiles, at every length measured,
+  on one thread and two, on both machines.
+- The most where the matmuls are the most of the work: d1-3b (+91-139% on
+  the c7i, +131-168% on the c8i) and k2-type-0.9b (+74-118%,
+  +114-158%). The two 0.6B files gain the most at 64 tokens on the c7i
+  (+79-94%) and from 16 to 64 on the c8i (+105-122%), and give some back
+  by 512 (+56-57%, +79-83%), where the attention, which this change leaves
+  as it was, has grown. EmbeddingGemma 2 gains least at length (+13-20%,
+  +24-26% at 512): its encoder reads the input both ways, so attention is
+  more of its work there.
+- A1 predicted +30-60% at 512 tokens for embed and rerank: +56-57% on the
+  c7i, +79-83% on the c8i. It predicted a tower's encode -25-40%: -23.5% to
+  -27.5% on the c7i, at the bottom, two of the six just short of it, and
+  -29% to -37% on the c8i. The towers' int8 matmuls halve; their
+  attention, norms and patch embedding do not move.
+- Decode is level on both files and machines. Prompt lookup is not: its
+  verify pass runs the drafted tokens through the panel at T > 1, so it
+  gains +36% on qwen3-reranker-0.6b and +47-49% on k2-type-0.9b on the
+  c7i, +84-93% and +130-137% on the c8i.
+- Whole requests, `pinfer decide` over the golden request bodies (below):
+  k2-type's 120 in 94.6 s on avx512vnni and 49.9 s on amx on the c7i
+  (1.90x), 91.1 s and 41.2 s on the c8i (2.21x); d1-3b's 115 in 214.3 s and
+  102.8 s (2.08x), 208.7 s and 90.7 s (2.30x).
+
+**The bits, end to end.** On each machine, one binary, PN_I8_DOT=avx512vnni
+and amx over the same inputs, the outputs compared byte for byte:
+`pinfer embed` on qwen3-embedding-0.6b and embeddinggemma-2 and `pinfer
+rerank` on qwen3-reranker-0.6b, each over inputs of 1 to 640 words (a
+few tokens to several chunks), `pinfer decide` on k2-type-0.9b and d1-3b
+over the golden request bodies of tests/decide/golden-k2type.jsonl and
+golden.jsonl (235 requests, the two whose pictures are stand-ins left
+out), and a greedy 32-token turn on lfm2.5-vl-450m and qwen3.5-0.8b with
+the photo. All the same, and the same between the c7i and the c8i, once
+decide's `latency_ms` fields, its one timing, are taken out. kcheck: ref's bits with amx chosen on both
+(324 cases by 5 shapes), and it catches a +1e-3 planted in the tiles'
+output.
+
+**The clock.** `perf stat` cycles over task-clock around the same bench, a
+sitting each, with the run's GMAC/s beside it to show the path it took:
+
+| | T | threads | avx512vnni | amx |
+|---|---|---|---|---|
+| c7i | 128 | 1 | 3.36, 3.40 GHz (139.7, 140.0 GMAC/s) | 2.59, 2.59 GHz (304.0, 301.7) |
+| c7i | 128 | 2 | 3.34, 3.33 (271.6, 272.1) | 2.54, 2.55 (568.7, 539.2) |
+| c7i | 16 | 1 | 3.39, 3.39 (58.7, 58.9) | 2.83, 2.83 (112.1, 112.5) |
+| c8i | 128 | 1 | 3.70, 3.73 (148.3, 149.3) | 3.01, 3.01 (393.9, 381.9) |
+| c8i | 128 | 2 | 3.71, 3.72 (275.4, 267.9) | 2.95, 2.95 (729.6, 733.0) |
+| c8i | 16 | 1 | 3.71, 3.73 (56.7, 56.7) | 3.49, 3.50 (172.5, 174.9) |
+
+A core runs the tiles 17-24% slower on the c7i and 6-21% on the c8i than
+it runs the zmm panel, and still does 2.0-2.2x and 2.6-2.7x the work at
+T 128. The slower clock is the core's, and an SMT sibling on it shares it
+while a prompt runs: worth knowing for a sidecar beside other work, not a
+reason to leave the tiles off. (A first try at this table ran perf under sudo,
+whose reset environment dropped PN_I8_DOT, and put both columns at the
+tiles' clock.)
+
+**Between sittings.** On the same c7i the zmm panel's PP 512 on two
+threads was 406 tok/s in the first sitting and in the suite's, 466 in the
+sitting of A5, and amx's 633-640 and 802; A6's sitting ran the kernel 25%
+above the first. Comparing within a sitting, interleaved, is what keeps
+these rows honest; a figure carried from one sitting to another is not.
+
+Leads, none of them built:
+
+- The tile loop at 70 cycles a block on the c7i (64 on the c8i) against
+  the floor near 50 that port 0's 48 float operations set.
+- The zmm and ymm panels' scalar repack, which waits on DRAM at small T
+  (the c8i's T 2 row above; A3's samples): A3's zmm transpose with the
+  +128 put back, and amx_panel's prefetch spread between the steps where
+  A5's burst lost, for every VNNI object. The desktop's 9950X and Strix
+  Halo run that panel and no tiles.
+- The other types on the tiles. TDPBSSD takes q4_0's and q4_1's nibbles
+  unpacked to bytes; q6_k's scale every 16 inputs would drain C twice as
+  often as q8_0's every 32. The q6_k bodies of LFM2.5-VL and Qwen3.5 run
+  their prompt on the zmm panel today.
+- The towers' attention, which this leaves as it was: AMX-BF16 is on both
+  machines, and bf16 changes the arithmetic, so it would need its own
+  quality gate.

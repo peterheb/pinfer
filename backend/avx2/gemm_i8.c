@@ -1,17 +1,20 @@
 /* backend/avx2/gemm_i8.c — the int8 matmuls: decode's dots and the prefill
  * panel.
  *
- * This file is compiled up to three times. The plain object is built with
+ * This file is compiled up to four times. The plain object is built with
  * the backend's -mavx2 -mfma -mf16c and multiplies with VPMADDUBSW, drained
  * by VPMADDWD. The Makefile builds it again with -mavxvnni, and again with
  * -mavx512vnni -mavx512vl, and in those two VPDPBUSD does the pair's work in
  * one instruction: the VEX encoding (Alder Lake and later, the N95's
  * Gracemont, Zen 5) and the EVEX one at ymm width (Zen 4, Xeons since
  * Cascade Lake); that last object's prompt panel is also sixteen rows wide
- * at zmm (panel_gemm_z). Each object exports its gemm under its own name, and
- * kernels.c calls the one this CPU can run (pn_k_dot there). Nothing in a
- * VNNI object is reached except through that call, so its compiler is free
- * to use the extra instructions anywhere in it.
+ * at zmm (panel_gemm_z). The fourth is the EVEX one with -mamx-tile
+ * -mamx-int8 as well, whose q8_0 prompt panels run on AMX's tiles (Sapphire
+ * and Granite Rapids; "the panel on AMX" below). Each object exports its
+ * gemm under its own name, and kernels.c calls the one this CPU can run
+ * (pn_k_dot there). Nothing in a VNNI or AMX object is reached except
+ * through that call, so its compiler is free to use the extra instructions
+ * anywhere in it.
  *
  * The integer sums are exact on every path, so the objects give the same
  * float out to the bit, and tests/kcheck holds each to the plain one.
@@ -34,7 +37,12 @@
 #define PN_GEMM_I8 pn_avx2_gemm_i8_avxvnni
 #elif defined(__AVX512VNNI__) && defined(__AVX512VL__)
 #define PN_DPBUSD(acc, u, s) _mm256_dpbusd_epi32((acc), (u), (s))
+#if defined(__AMX_TILE__) && defined(__AMX_INT8__)
+#define PN_AMX 1
+#define PN_GEMM_I8 pn_avx2_gemm_i8_amx
+#else
 #define PN_GEMM_I8 pn_avx2_gemm_i8_avx512vnni
+#endif
 #else
 #define PN_GEMM_I8 pn_avx2_gemm_i8_maddubs
 #endif
@@ -965,7 +973,8 @@ static inline void panel_gemm_q6k_z(float *out, uint32_t out_stride, uint32_t r0
 
 /* [ 16 rows of quants | their interleaved fp32 scale and min ], then on a
  * fresh cache line one unpacked row for the leftovers after the panels, then
- * q6_k's activation-bias table.
+ * q6_k's activation-bias table (or the AMX panel's column scales and padded
+ * group, pn_amx_xd_bytes).
  *
  * The scale run is sized for q6_k's unit of sixteen weights, which is twice
  * as many slots as the other four types' thirty-two need; their `pm` fits in
@@ -982,17 +991,309 @@ static inline size_t pn_panel_bytes(uint32_t widest) {
  * read past its buffer. */
 #define PN_BT 128
 
+/* The AMX panel's use of the same place: the PN_BT columns' block scales,
+ * sixteen columns side by side, then a short last group of columns copied
+ * to sixteen rows of cols + 64 bytes ("the panel on AMX" below). */
+static inline size_t pn_amx_xd_bytes(uint32_t cols) {
+    return (size_t)PN_BT * (cols / PN_QK) * sizeof(float);
+}
+
 /* The same scratch for every dot product, so the plain object alone
  * defines it. */
 #ifndef PN_DPBUSD
 static inline size_t pn_bias_bytes(uint32_t widest) {
-    return (((size_t)PN_BT * ((size_t)widest / 16 + 1) * sizeof(int32_t)) + 63)
-           & ~(size_t)63;
+    size_t bias = (size_t)PN_BT * ((size_t)widest / 16 + 1) * sizeof(int32_t);
+    size_t amx  = pn_amx_xd_bytes(widest) + (size_t)16 * ((size_t)widest + 64);
+    return ((bias > amx ? bias : amx) + 63) & ~(size_t)63;
 }
 
 size_t pn_k_scratch_bytes(uint32_t widest_cols) {
     return pn_panel_bytes(widest_cols) + (((size_t)widest_cols + 63) & ~(size_t)63)
          + pn_bias_bytes(widest_cols);
+}
+#endif
+
+#ifdef PN_AMX
+/* ------------------------------------------------- the panel on AMX --- */
+/*
+ * Sapphire Rapids and Granite Rapids have AMX: eight tile registers of up to
+ * 16 rows of 64 bytes, and TDPBSSD, which multiplies tile A (signed bytes, M
+ * rows of K) by tile B (signed bytes, K/4 rows each holding four bytes for
+ * each of N outputs) into tile C's exact int32 sums:
+ *
+ *     C[m][n] += sum over k of A[m][k] * B[k/4][4n + k%4]
+ *
+ * A row of B is one four-byte group of N weight rows, which is the zmm
+ * panel's layout: a block of 32 inputs packed for sixteen rows is a B tile
+ * of eight rows of 64 bytes as it lies in pq, without the +128 the VNNI
+ * panel adds for VPDPBUSD's unsigned operand (TDPBSSD is signed by signed).
+ * A is sixteen columns' 32 bytes of the block, q_stride apart in the
+ * activations as core quantised them, so nothing of theirs is repacked; C
+ * is those sixteen columns by the panel's sixteen rows.
+ *
+ * The sums are exact, so C is what panel_gemm_z's VPDPBUSDs add up for the
+ * block. Stored to L1 and read back a column at a time, each goes into its
+ * column's chain by the zmm panel's fma(d16*xd, cvt(S), acc), blocks
+ * ascending: that panel's bits, so ref's, whichever path a chunk takes.
+ *
+ * Tiles 0, 1 and 2 are A, B and C for even blocks, 4, 5 and 3 for odd ones,
+ * and the blocks are a pipeline: step b multiplies block b, stores block
+ * b-1's C (multiplied a step before, so the store does not wait out its own
+ * product) and runs block b-3's chains, out of a ring of four buffers. The
+ * shape is libpktito's (its backend/avx2/CLIMB.md, 2026-10-24), where it ran
+ * 46 cycles a block on a c7i against 57 storing each C after its product.
+ */
+
+/* The narrowest chunk that takes the tiles: two columns, so every chunk but
+ * a single column, since the tiles led at every width measured. At T 2 the
+ * one group of sixteen columns is fourteen of padding, and the panel still
+ * ran 40% ahead of the zmm one on a c7i (gcc 13.3, one thread and two) and
+ * 2.4-2.7x on a c8i; qwen3-embedding-0.6b's prefill of a 2-token prompt,
+ * three rounds of each, +25% and +27% on the c7i (one thread, two), +75%
+ * and +79% on the c8i (CLIMB.md, 2026-10-24, A2 and the workloads). That
+ * lead is not the next panel's prefetch alone: given it as a burst, the zmm
+ * panel lost 2-10% (A5). One column is a warm request's re-forwarded
+ * position, and stays on the zmm panel. -DPN_AMX_T=1 sends it to the tiles
+ * too, for the measurement. */
+#ifndef PN_AMX_T
+#define PN_AMX_T 2
+#endif
+
+/* The tile shapes, loaded at the top of each amx_q8 and released at its end
+ * (CLIMB.md A6): a thread left holding tile data saves and restores 8 KB more
+ * at every context switch, and Sapphire Rapids's C6 wants the tiles in their
+ * initial state. */
+static void amx_config(void) {
+    _Alignas(64) struct {
+        uint8_t  palette, start, reserved[14];
+        uint16_t colsb[16];
+        uint8_t  rows[16];
+    } cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.palette = 1;
+    cfg.colsb[0] = PN_QK;       cfg.rows[0] = 16;       /* A, even blocks */
+    cfg.colsb[1] = PN_PRZ * 4;  cfg.rows[1] = PN_QK / 4; /* B, even blocks */
+    cfg.colsb[2] = PN_PRZ * 4;  cfg.rows[2] = 16;       /* C, even blocks */
+    cfg.colsb[3] = PN_PRZ * 4;  cfg.rows[3] = 16;       /* C, odd blocks */
+    cfg.colsb[4] = PN_QK;       cfg.rows[4] = 16;       /* A, odd blocks */
+    cfg.colsb[5] = PN_PRZ * 4;  cfg.rows[5] = PN_QK / 4; /* B, odd blocks */
+    _tile_loadconfig(&cfg);
+}
+
+/* Sixteen rows of sixteen floats into sixteen columns, in place: v[r] holds
+ * row r, then v[c] holds column c. Two rounds of unpacks pair the rows four
+ * at a time inside each 128-bit lane, two of lane shuffles put the lanes in
+ * order. */
+static inline void amx_tr16(__m512 *v) {
+    __m512 t[16];
+    for (int i = 0; i < 16; i += 2) {
+        t[i]     = _mm512_unpacklo_ps(v[i], v[i + 1]);
+        t[i + 1] = _mm512_unpackhi_ps(v[i], v[i + 1]);
+    }
+    for (int i = 0; i < 16; i += 4) {   /* v[4k + j], lane L: rows 4k..4k+3 of column 4L + j */
+        __m512d a = _mm512_castps_pd(t[i]),     b = _mm512_castps_pd(t[i + 2]);
+        __m512d c = _mm512_castps_pd(t[i + 1]), d = _mm512_castps_pd(t[i + 3]);
+        v[i]     = _mm512_castpd_ps(_mm512_unpacklo_pd(a, b));
+        v[i + 1] = _mm512_castpd_ps(_mm512_unpackhi_pd(a, b));
+        v[i + 2] = _mm512_castpd_ps(_mm512_unpacklo_pd(c, d));
+        v[i + 3] = _mm512_castpd_ps(_mm512_unpackhi_pd(c, d));
+    }
+    for (int k = 0; k < 16; k += 8)
+        for (int j = 0; j < 4; j++) {
+            t[k + j]     = _mm512_shuffle_f32x4(v[k + j], v[k + 4 + j], 0x88);
+            t[k + 4 + j] = _mm512_shuffle_f32x4(v[k + j], v[k + 4 + j], 0xDD);
+        }
+    for (int j = 0; j < 8; j++) {
+        v[j]     = _mm512_shuffle_f32x4(t[j], t[8 + j], 0x88);
+        v[8 + j] = _mm512_shuffle_f32x4(t[j], t[8 + j], 0xDD);
+    }
+}
+
+/* Sixteen q8_0 rows as TDPBSSD's B: pack_row_q8's layout, signed, in zmm.
+ * A block's 32 bytes of one row are eight dwords, group g being dword g,
+ * and B's row g is dword g of all sixteen rows: a block is a transpose of
+ * sixteen rows by eight dwords. Rows r and r + 8 share a zmm, two rounds of
+ * unpacks gather four rows a lane, and one two-source permute a group puts
+ * the four lanes in row order. The scales go sixteen blocks at a time, a
+ * VCVTPH2PS a row and amx_tr16; the blocks past the last sixteen one by
+ * one. CLIMB.md A3 has what the scalar form cost. */
+static void amx_pack(uint8_t *pq, float *pd, const char *base, size_t row_bytes,
+                     uint32_t cols) {
+    const uint32_t nb = cols / PN_QK;
+    const char *q = base + pn_q8_qoff(cols);
+    const __m512i lo = _mm512_setr_epi64(0, 1, 8, 9, 4, 5, 12, 13);
+    const __m512i hi = _mm512_setr_epi64(2, 3, 10, 11, 6, 7, 14, 15);
+    for (uint32_t b = 0; b < nb; b++, q += PN_QK, pq += PN_PRZ * PN_QK) {
+        __m512i z[8], t[8], u[8];
+        for (int i = 0; i < 8; i++)     /* lanes 0-1 row i, 2-3 row i + 8 */
+            z[i] = _mm512_inserti64x4(_mm512_castsi256_si512(
+                       _mm256_loadu_si256((const __m256i *)(q + (size_t)i * row_bytes))),
+                       _mm256_loadu_si256((const __m256i *)(q + (size_t)(i + 8) * row_bytes)), 1);
+        for (int i = 0; i < 8; i += 2) {
+            t[i]     = _mm512_unpacklo_epi32(z[i], z[i + 1]);
+            t[i + 1] = _mm512_unpackhi_epi32(z[i], z[i + 1]);
+        }
+        for (int i = 0; i < 8; i += 4) {   /* u[i + j], lane L: four rows' dword 4(L%2) + j */
+            u[i]     = _mm512_unpacklo_epi64(t[i], t[i + 2]);
+            u[i + 1] = _mm512_unpackhi_epi64(t[i], t[i + 2]);
+            u[i + 2] = _mm512_unpacklo_epi64(t[i + 1], t[i + 3]);
+            u[i + 3] = _mm512_unpackhi_epi64(t[i + 1], t[i + 3]);
+        }
+        for (int j = 0; j < 4; j++) {
+            _mm512_storeu_si512(pq + j * (PN_PRZ * 4),
+                                _mm512_permutex2var_epi64(u[j], lo, u[4 + j]));
+            _mm512_storeu_si512(pq + (4 + j) * (PN_PRZ * 4),
+                                _mm512_permutex2var_epi64(u[j], hi, u[4 + j]));
+        }
+    }
+    uint32_t b0 = 0;
+    for (; b0 + 16 <= nb; b0 += 16) {
+        __m512 v[16];
+        for (int r = 0; r < 16; r++)
+            v[r] = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(
+                       (const uint16_t *)(base + (size_t)r * row_bytes) + b0)));
+        amx_tr16(v);
+        for (int c = 0; c < 16; c++) _mm512_storeu_ps(pd + (size_t)(b0 + c) * PN_PRZ, v[c]);
+    }
+    for (; b0 < nb; b0++)
+        for (uint32_t r = 0; r < PN_PRZ; r++)
+            pd[b0 * PN_PRZ + r] =
+                pn_k_f16_to_f32(((const uint16_t *)(base + (size_t)r * row_bytes))[b0]);
+}
+
+/* block bl of the sixteen columns at x (xs apart) by the panel, into C */
+#define PN_AMX_MUL(TA, TB, TC, bl)                                             \
+    do {                                                                       \
+        _tile_loadd(TA, x + (size_t)(bl) * PN_QK, xs);                         \
+        _tile_loadd(TB, pq + (size_t)(bl) * (PN_PRZ * PN_QK), PN_PRZ * 4);     \
+        _tile_zero(TC);                                                        \
+        _tile_dpbssd(TC, TA, TB);                                              \
+    } while (0)
+/* Column m's chain. Sixteen named accumulators rather than an array: gcc 15
+ * keeps an array of them in memory, a load and a store more a column a
+ * block (libpktito's CLIMB.md, AMX's pipelined loop). */
+#define PN_AMX_CH(m)                                                           \
+    f##m = _mm512_fmadd_ps(_mm512_mul_ps(d16, _mm512_set1_ps(xv[m])),          \
+                           _mm512_cvtepi32_ps(_mm512_load_si512(c + 16 * (m))), f##m)
+/* block bl's sums, waiting in the ring, into the sixteen chains */
+#define PN_AMX_CHAINS(bl)                                                      \
+    do {                                                                       \
+        const int32_t *c = ring[(bl) & 3];                                     \
+        const float *xv = xd + (size_t)(bl) * 16;                              \
+        const __m512 d16 = _mm512_loadu_ps(pd + (size_t)(bl) * PN_PRZ);        \
+        PN_AMX_CH(0);  PN_AMX_CH(1);  PN_AMX_CH(2);  PN_AMX_CH(3);             \
+        PN_AMX_CH(4);  PN_AMX_CH(5);  PN_AMX_CH(6);  PN_AMX_CH(7);             \
+        PN_AMX_CH(8);  PN_AMX_CH(9);  PN_AMX_CH(10); PN_AMX_CH(11);            \
+        PN_AMX_CH(12); PN_AMX_CH(13); PN_AMX_CH(14); PN_AMX_CH(15);            \
+    } while (0)
+#define PN_AMX_OUT(m)                                                          \
+    if ((m) < nt) _mm512_storeu_ps(o + (size_t)(m) * os, f##m)
+
+/* Sixteen columns (the first nt of them real) by the packed panel. xd holds
+ * the columns' scales for each block side by side, zero for the padding.
+ * The pfn cache lines from pf, part of the next panel's rows, are fetched
+ * into L2 along the way, a few a step (CLIMB.md A4). nb >= 4, which the
+ * pipeline's start takes for granted. */
+static inline __attribute__((always_inline))
+void amx_panel(float *o, uint32_t os, uint32_t nt, const int8_t *x, size_t xs,
+               const uint8_t *pq, const float *pd, const float *xd, uint32_t nb,
+               const char *pf, uint32_t pfn) {
+    _Alignas(64) int32_t ring[4][16 * 16];
+    /* gcc's tile loads are asm that names no memory: the pack's and the
+     * padding's stores have to be issued before them */
+    __asm__ volatile ("" ::: "memory");
+    __m512 f0 = _mm512_setzero_ps(), f1 = f0, f2 = f0, f3 = f0, f4 = f0, f5 = f0,
+           f6 = f0, f7 = f0, f8 = f0, f9 = f0, f10 = f0, f11 = f0, f12 = f0,
+           f13 = f0, f14 = f0, f15 = f0;
+    const uint32_t steps = (nb - 4) / 2, per = steps ? (pfn + steps - 1) / steps : pfn;
+    PN_AMX_MUL(0, 1, 2, 0);
+    PN_AMX_MUL(4, 5, 3, 1); _tile_stored(2, ring[0], 64);
+    PN_AMX_MUL(0, 1, 2, 2); _tile_stored(3, ring[1], 64);
+    PN_AMX_MUL(4, 5, 3, 3); _tile_stored(2, ring[2], 64); PN_AMX_CHAINS(0);
+    uint32_t b = 4;
+    for (; b + 2 <= nb; b += 2) {
+        for (uint32_t k = 0; k < per && pfn; k++, pfn--, pf += 64) _mm_prefetch(pf, _MM_HINT_T1);
+        PN_AMX_MUL(0, 1, 2, b);     _tile_stored(3, ring[(b - 1) & 3], 64); PN_AMX_CHAINS(b - 3);
+        PN_AMX_MUL(4, 5, 3, b + 1); _tile_stored(2, ring[b & 3], 64);       PN_AMX_CHAINS(b - 2);
+    }
+    for (; pfn; pfn--, pf += 64) _mm_prefetch(pf, _MM_HINT_T1);
+    if (b < nb) {               /* nb odd: the last block in the even tiles */
+        PN_AMX_MUL(0, 1, 2, b); _tile_stored(3, ring[(b - 1) & 3], 64); PN_AMX_CHAINS(b - 3);
+        _tile_stored(2, ring[b & 3], 64);
+    } else {
+        _tile_stored(3, ring[(b - 1) & 3], 64);
+    }
+    PN_AMX_CHAINS(nb - 3);
+    PN_AMX_CHAINS(nb - 2);
+    PN_AMX_CHAINS(nb - 1);
+    PN_AMX_OUT(0);  PN_AMX_OUT(1);  PN_AMX_OUT(2);  PN_AMX_OUT(3);
+    PN_AMX_OUT(4);  PN_AMX_OUT(5);  PN_AMX_OUT(6);  PN_AMX_OUT(7);
+    PN_AMX_OUT(8);  PN_AMX_OUT(9);  PN_AMX_OUT(10); PN_AMX_OUT(11);
+    PN_AMX_OUT(12); PN_AMX_OUT(13); PN_AMX_OUT(14); PN_AMX_OUT(15);
+}
+#undef PN_AMX_MUL
+#undef PN_AMX_CH
+#undef PN_AMX_CHAINS
+#undef PN_AMX_OUT
+
+/* q8_0's rows [r0, r1) in sixteen-row panels on the tiles, every column of
+ * the chunk; returns the first row it left, fewer than sixteen from r1, for
+ * the zmm and ymm panels to finish. A last group of fewer than sixteen
+ * columns is copied to sixteen rows, the rest zero, and its scales past the
+ * real columns are zero, so the padding's chains stay 0 and none of it is
+ * written out. */
+static uint32_t amx_q8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
+                       const char *wb, size_t row_bytes, uint32_t cols,
+                       const pn_act8 *a, void *scratch) {
+    if (r1 - r0 < PN_PRZ) return r0;
+    const uint32_t nb = cols / PN_QK;
+    uint8_t *pq = (uint8_t *)scratch;
+    float *pd = (float *)(pq + (size_t)PN_PRZ * cols);
+    char *aux = (char *)scratch + pn_panel_bytes(cols) + (((size_t)cols + 63) & ~(size_t)63);
+    float *xd = (float *)aux;
+    int8_t *xpad = (int8_t *)(aux + pn_amx_xd_bytes(cols));
+    const size_t ps = (size_t)cols + 64;      /* the padded group's row stride */
+    amx_config();
+    uint32_t r = r0;
+    for (uint32_t t0 = 0; t0 < a->T; t0 += PN_BT) {
+        const uint32_t tn = a->T - t0 < PN_BT ? a->T - t0 : PN_BT;
+        const uint32_t ng = (tn + 15) / 16, tail = tn % 16;
+        for (uint32_t g = 0; g < ng; g++)
+            for (uint32_t m = 0; m < 16; m++) {
+                float *dst = xd + (size_t)g * nb * 16 + m;
+                const uint32_t c = 16 * g + m;
+                if (c < tn) {
+                    const float *src = a->d + (size_t)(t0 + c) * a->b_stride;
+                    for (uint32_t b = 0; b < nb; b++) dst[(size_t)b * 16] = src[b];
+                } else {
+                    for (uint32_t b = 0; b < nb; b++) dst[(size_t)b * 16] = 0.0f;
+                }
+            }
+        for (uint32_t m = 0; tail && m < 16; m++) {
+            if (m < tail) memcpy(xpad + (size_t)m * ps,
+                                 a->q + (size_t)(t0 + tn - tail + m) * a->q_stride, cols);
+            else memset(xpad + (size_t)m * ps, 0, cols);
+        }
+        /* the lines of sixteen rows, which the groups of a panel fetch for
+         * the next panel between them; past the piece's end as well, since
+         * the next piece a thread takes starts there, and a prefetch past
+         * the matrix's end does not fault */
+        const uint32_t nl = (uint32_t)((PN_PRZ * row_bytes) / 64) + 1;
+        for (r = r0; r + PN_PRZ <= r1; r += PN_PRZ) {
+            amx_pack(pq, pd, wb + (size_t)r * row_bytes, row_bytes, cols);
+            const char *next = wb + (size_t)(r + PN_PRZ) * row_bytes;
+            for (uint32_t g = 0; g < ng; g++) {
+                const uint32_t tg = t0 + 16 * g, nt = tn - 16 * g < 16 ? tn - 16 * g : 16;
+                const int8_t *x = nt == 16 ? a->q + (size_t)tg * a->q_stride : xpad;
+                const uint32_t l0 = g * nl / ng, l1 = (g + 1) * nl / ng;
+                amx_panel(out + (size_t)tg * out_stride + r, out_stride, nt, x,
+                          nt == 16 ? a->q_stride : ps, pq, pd, xd + (size_t)g * nb * 16, nb,
+                          next + (size_t)l0 * 64, l1 - l0);
+            }
+        }
+    }
+    _tile_release();
+    return r;
 }
 #endif
 
@@ -1076,6 +1377,15 @@ void PN_GEMM_I8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
         }
         return;
     }
+
+#ifdef PN_AMX
+    /* q8_0's sixteen-row panels on the tiles, from PN_AMX_T columns up; a
+     * piece's last rows short of sixteen take the panels below */
+    if (type == PN_Q8_0 && a->T >= PN_AMX_T && nb >= 4) {
+        r0 = amx_q8(out, out_stride, r0, r1, wb, row_bytes, cols, a, scratch);
+        if (r0 >= r1) return;
+    }
+#endif
 
     /* Prefill: repack eight rows (sixteen on zmm) into the panel, then run
      * every column of the chunk against it. */
