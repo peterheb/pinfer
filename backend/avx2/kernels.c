@@ -268,25 +268,58 @@ void pn_k_quantize_row_i8(const float *x, int8_t *q, float *d, float *sum,
  *               Zen 5.
  *   avx512vnni  CPUID.(7,0): EBX bit 16 (AVX512F), EBX bit 31 (AVX512VL),
  *               ECX bit 11 (AVX512_VNNI). Zen 4, Xeons since Cascade Lake.
+ *   amx         avx512vnni's, and CPUID.(7,0):EDX bit 24 (AMX-TILE) and bit
+ *               25 (AMX-INT8). Sapphire Rapids and Granite Rapids.
  *
- * and both need the OS to save the registers they write: CPUID.1:ECX bit 27
- * (OSXSAVE) before XGETBV may be executed at all, then XCR0 bits 1 and 2 (the
- * xmm and ymm state). The EVEX form also needs XCR0 bits 5-7 (opmask and
- * zmm), because an EVEX instruction faults without them even at ymm width,
- * and an OS or a hypervisor may leave AVX-512 off on a CPU that has it.
+ * and all of them need the OS to save the registers they write: CPUID.1:ECX
+ * bit 27 (OSXSAVE) before XGETBV may be executed at all, then XCR0 bits 1
+ * and 2 (the xmm and ymm state). The EVEX form also needs XCR0 bits 5-7
+ * (opmask and zmm), because an EVEX instruction faults without them even at
+ * ymm width, and an OS or a hypervisor may leave AVX-512 off on a CPU that
+ * has it. The tiles need XCR0 bits 17 and 18 (their configuration and their
+ * 8 KB of data) and one thing more on Linux, which saves the tile data only
+ * for a process that has asked for it (pn_tiles_granted).
  *
  * PN_I8_DOT=<name> asks for one path by name, for tests and for A/B benches
  * on one binary; a path this CPU cannot run is not taken. tests/kcheck
  * switches between them with pn_k_dot.
  */
 #include <cpuid.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
-enum { PN_CPU_AVXVNNI = 1, PN_CPU_AVX512VNNI = 2 };
+enum { PN_CPU_AVXVNNI = 1, PN_CPU_AVX512VNNI = 2, PN_CPU_AMX = 4 };
 
 static uint64_t pn_xcr0(void) {
     uint32_t lo, hi;
     __asm__ volatile ("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
     return (uint64_t)hi << 32 | lo;
+}
+
+/* Whether this process may use the tile data, asked once and before any
+ * pool thread exists (pn_dot_pick runs before main). The question belongs
+ * here, beside CPUID and XCR0, rather than behind core/os.h: it is part of
+ * whether one path of one backend may run, the same question XCR0 answers,
+ * and its words (an x86 XSAVE feature number) mean nothing to the rest of
+ * the tree; backend/neon asks Linux about its core the same way. Linux
+ * enables the state in XCR0 but faults a thread's first tile instruction
+ * unless the process has asked, with arch_prctl(ARCH_REQ_XCOMP_PERM,
+ * XFEATURE_XTILEDATA), once for all its threads; a refusal (a seccomp
+ * filter, a kernel that will not) means no AMX, and the EVEX path runs.
+ * Windows grants the state on a thread's first use without being asked
+ * (libpktito's backend/avx2/CLIMB.md, "amx-int8 on Windows", Server 2022
+ * and 2025), so there XCR0 is the whole answer. Elsewhere, no. */
+static int pn_tiles_granted(void) {
+#if defined(__linux__)
+    return syscall(SYS_arch_prctl, 0x1023 /* ARCH_REQ_XCOMP_PERM */,
+                   18 /* XFEATURE_XTILEDATA */) == 0;
+#elif defined(_WIN32)
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 static int pn_cpu_vnni(void) {
@@ -300,6 +333,9 @@ static int pn_cpu_vnni(void) {
     __cpuid_count(7, 0, a, b, c, d);
     if ((b >> 16 & 1) && (b >> 31 & 1) && (c >> 11 & 1) && (xcr0 & 0xE0) == 0xE0)
         has |= PN_CPU_AVX512VNNI;
+    if ((has & PN_CPU_AVX512VNNI) && (d >> 24 & 1) && (d >> 25 & 1)
+        && (xcr0 & 0x60000) == 0x60000 && pn_tiles_granted())
+        has |= PN_CPU_AMX;
     if (a >= 1) {
         __cpuid_count(7, 1, a, b, c, d);
         if (a >> 4 & 1) has |= PN_CPU_AVXVNNI;
@@ -314,7 +350,10 @@ static int pn_cpu_vnni(void) {
  * reads 0-6% more prefill than the VEX form, the most on the q6_k files
  * (Qwen3.5-2B and Gemma 4 E2B +5.5-6.0%, two runs of six rounds), because
  * that object may use all 32 ymm registers and the VEX one spills twenty
- * slots in the panel. backend/avx2/CLIMB.md, V3 and V5. */
+ * slots in the panel. backend/avx2/CLIMB.md, V3 and V5. AMX goes ahead of
+ * both where the CPU has it: it is the EVEX object but for q8_0's prompt
+ * panels, which it takes only where they measured faster on the tiles
+ * (CLIMB.md, 2026-10-24, A1 and A2). */
 static const struct pn_dot {
     const char *name;           /* PN_I8_DOT's spelling, and the bench line's */
     pn_avx2_gemm_fn *gemm;
@@ -322,6 +361,9 @@ static const struct pn_dot {
     uint32_t rows;              /* its widest prompt panel, pn_k_panel_rows */
 } pn_dots[] = {
     { "maddubs",    pn_avx2_gemm_i8_maddubs,    0,                 8 },
+#ifdef PN_DOT_AMX
+    { "amx",        pn_avx2_gemm_i8_amx,        PN_CPU_AVX512VNNI | PN_CPU_AMX, 16 },
+#endif
 #ifdef PN_DOT_AVX512VNNI
     { "avx512vnni", pn_avx2_gemm_i8_avx512vnni, PN_CPU_AVX512VNNI, 16 },
 #endif

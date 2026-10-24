@@ -1663,6 +1663,26 @@ not move. Prefill gains 21-38% on the 9950X and 27-41% on a Strix Halo
 cores run a zmm op as two halves. Decode is level; it does not use the
 panel. Intel parts with AVX512-VNNI take the same path and are unmeasured.
 
+Sapphire Rapids and Granite Rapids (EC2's c7i and c8i) also have AMX, and
+there q8_0's prompt runs on its tiles: `TDPBSSD` multiplies sixteen columns
+of activations, as core quantised them, by a sixteen-row panel packed as the
+zmm panel packs it without the +128, into exact int32 sums that go into the
+same float chains in the same order, so the bits do not move here either
+(embeddings, rerank scores, decisions and image turns come out byte for byte
+the same, decide's `latency_ms` aside). Linux hands a process the tile
+registers only when asked (`arch_prctl`), and a refusal leaves the EVEX
+path; Windows hands them out unasked, and the `.exe` takes them there too
+(Server 2025 on a c7i: the same bytes, prefill +45-78%). Every chunk of two
+columns or more takes the tiles, which led at every width measured. On a
+c7i.xlarge (two cores) the q8_0 files' prefill gains 25-94%
+(qwen3-embedding-0.6b and its reranker, 2 to 512 tokens) and 74-139%
+(k2-type-0.9b, d1-3b), and a picture's tower encode is 23-28% shorter; on a
+c8i.xlarge 75-122%, 114-168% and 29-37%. Decode is level, and prompt
+lookup, whose verify pass runs the panel, gains 36-137%. Under the tiles the
+core clocks 17-24% lower on the c7i and 6-21% on the c8i, and its SMT
+sibling with it, while doing twice the work: `backend/avx2/CLIMB.md`,
+2026-10-24.
+
 **Qwen3.5** (`arch/qwen35.c`) is the first model here that is not a
 transformer. Three layers in four replace attention with a Gated DeltaNet
 recurrence: one projection makes q, k and v, a four-tap depthwise causal
@@ -4038,7 +4058,7 @@ backend/kernels.h   the seam: every function that touches a weight byte
 backend/ref/        scalar C, the definition of correct
 backend/neon-dp/    ARMv8.2: SDOT, fp16, the by-element panel
 backend/neon/       ARMv8.0: SMULL/SMLAL/SADALP, the same layouts
-backend/avx2/       x86-64: VPMADDUBSW, or VPDPBUSD by CPUID; the eight-row panel
+backend/avx2/       x86-64: VPMADDUBSW, or VPDPBUSD or AMX by CPUID; the eight-row panel
 vendor/udecode/     JPEG and PNG to RGBA, vendored as it is; core/image.c reads with it
 tools/pinfer_tools/ convert, info, compare, ref, steer, export-lora, merge,
                     nllcmp, steer-sweep, template-check, bytebudget,

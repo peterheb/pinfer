@@ -15,6 +15,7 @@ typedef void pn_avx2_gemm_fn(float *out, uint32_t out_stride, uint32_t r0, uint3
 pn_avx2_gemm_fn pn_avx2_gemm_i8_maddubs;     /* VPMADDUBSW + VPMADDWD: any AVX2 */
 pn_avx2_gemm_fn pn_avx2_gemm_i8_avxvnni;     /* VPDPBUSD, VEX */
 pn_avx2_gemm_fn pn_avx2_gemm_i8_avx512vnni;  /* VPDPBUSD, EVEX at ymm width */
+pn_avx2_gemm_fn pn_avx2_gemm_i8_amx;         /* the EVEX one, q8_0's prompt on TDPBSSD */
 
 static inline float pn_hsum128(__m128 v) {
     __m128 s = _mm_add_ps(v, _mm_movehl_ps(v, v));
