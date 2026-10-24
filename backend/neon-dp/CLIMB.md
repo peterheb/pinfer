@@ -12067,3 +12067,52 @@ Leads not taken:
 - the softmax fused into the accumulate, 5.6 of 36 ms a layer;
 - attention in int8 (SDOT), whose quality would need its own gate;
 - Gemma's elementwise jobs, about a tenth of its encode.
+
+# 2026-10-24 — leads from libpktito: I8MM's SMMLA and the M4's SME2 (measured there, not here)
+
+Two int8 product paths libpktito measured on Arm, recorded here because
+neon-dp's prompt panel has the shape they were tried against: SDOT over
+32-input q8 blocks, each block's integer sums going into a float chain by
+a convert and a fused multiply-add. Neither was built or measured in
+pinfer, and neither reaches a board pinfer is for: the A76 (Pi 5) has
+dotprod and no I8MM, the A72 (Pi 4) has neither, and of the cores to hand
+only the M4 has SME2. The numbers are libpktito's, on its kernel, compiler
+and files (its backend/neon-dp/CLIMB.md, 2026-10-24, "the int8 product on
+I8MM's SMMLA", hypothesis and result), and would want measuring again on
+pinfer's before anything is built on them.
+
+**I8MM's SMMLA: rejected there.** SMMLA multiplies a 2x8 of signed bytes by
+another's transpose into a 2x2 of int32 sums, 32 MACs an instruction to
+SDOT's 16. libpktito's tile fed it from the file's own layout with ZIPs,
+no repack, ran its chains in ref's order and kept ref's bits. Interleaved
+against its SDOT tile:
+
+- Neoverse V1 (c7g) +7.3% end to end, V2 (c8g) +4.2%, V3 (c9g) +3.6%;
+- the GB10 at ten threads: the product +3% on the X925 (202-204 to 209
+  GMAC/s) and +5% on the A725 (61.0 to 63.9), end to end +1.4%; level at
+  twenty threads;
+- the M4 Pro: -12 to -15% end to end, the product 182-186 to 148 GMAC/s,
+  because SMMLA issues there at half SDOT's rate with twice its latency.
+
+Where SMMLA issues as fast as SDOT (V2, X925, A725) the multiply is not
+what limits the tile. Each SMMLA operand costs a ZIP that SDOT's lane form
+does not (0.75 a SMMLA at four columns by eight rows), the 32-input blocks
+put a convert and an FMA on every accumulator every four SMMLAs, and the
+loads stay as they were: the SIMD instructions a MAC fell about 8%, and a
+wider tile to share the ZIPs ran out of the 32 registers. Untried there,
+and the question for whoever looks here: weights laid out in SMMLA's order
+ahead of time (a second copy of the model or a format of its own, either
+giving up the page cache's one copy), whose most is bounded first by the
+same tile timed with its ZIPs taken out.
+
+**SME2 on the M4 Pro: a measurement, not a kernel.** The sources are
+mac:~/pkito-share/sme/ (smerate.c, drain.c, drain2.c and drain3.c, Apple
+clang, -mcpu=apple-m4). A SMOPA unit runs about 2.0 T int8 MAC/s raw. With
+32-input blocks a 16x16 int32 tile holds one block after 8 SMOPAs and has
+to be drained (read out, converted, scaled into a float accumulator,
+zeroed) before the next, and with the drains of drain.c to drain3.c (SVE
+reads, SME2's four-vector forms, two tiles double-buffered) that came to
+0.50-0.73 T MAC/s a unit. Both units together came to 1.46 T, about
+SDOT's 1.5 T. It pays
+only where a drain is rarer: a scale per row, or blocks of 128 inputs or
+more, which q8_0 does not have.
