@@ -26,7 +26,15 @@ if ! command -v "$OBJDUMP" >/dev/null 2>&1; then
     echo "isacheck: no $OBJDUMP - skipped"; exit 0
 fi
 "$OBJDUMP" -d "$BIN" | awk '
-  BEGIN { entry = "^pn_avx2_gemm_i8_(avxvnni|avx512vnni|amx)$"; amx_entry = "pn_avx2_gemm_i8_amx" }
+  BEGIN {
+      # gcc may split an entry, the early return kept and the body moved to
+      # a local pn_avx2_gemm_i8_amx.part.0 (or .cold) that only the entry
+      # calls: gcc 15 does, once the tiles are taken at the top of the
+      # gemm. A piece of an entry is that entry here.
+      piece = "([.](part|cold)([.][0-9]+)?)?$"
+      entry = "^pn_avx2_gemm_i8_(avxvnni|avx512vnni|amx)" piece
+      amx_entry = "pn_avx2_gemm_i8_amx"; amx_piece = "^" amx_entry piece
+  }
   # A function is its address, and its name is for the messages: LTO can
   # leave two local functions of one name (each object'"'"'s copy of a static
   # helper, both called dot_q40_i8), only one of which holds VNNI code.
@@ -37,7 +45,7 @@ fi
       # an entry counts as unsafe code by name, whatever it was compiled
       # into, so that a plain function calling one is caught as well
       if (nm ~ entry) { bad[fn] = 1; isentry[fn] = 1 }
-      if (nm == amx_entry) { amx[fn] = 1; isamx[fn] = 1; seen_amx = 1 }
+      if (nm ~ amx_piece) { amx[fn] = 1; isamx[fn] = 1; seen_amx = 1 }
       next
   }
   /^ *[0-9a-f]+:/ {
