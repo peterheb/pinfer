@@ -602,7 +602,8 @@ CHECK_MODELS := \
   qwen3.5-9b-mimo26.pnf:MiMo-V2.6-Distill-Qwen-9B:--think=both \
   k2-horizon-0.9b.pnf:K2-Horizon-0.9B: \
   k2-horizon-7b.pnf:K2-Horizon-7B: \
-  gemma-4-e2b.pnf:gemma-4-E2B-it:--think=both
+  gemma-4-e2b.pnf:gemma-4-E2B-it:--think=both \
+  nemotron-3.5-bolt-e4b.pnf:NVIDIA-Nemotron-3.5-Bolt-E4B-BF16:--think=both
 
 # Larger sizes whose checkpoints ship the same tokenizer.json and chat
 # template as a smaller one above, byte for byte, so `check` learns nothing

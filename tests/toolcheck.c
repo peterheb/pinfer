@@ -357,7 +357,7 @@ static void replay_one(pn_model *m, pn_tool_table *tt, pn_json_doc *d, float *lg
         char *want = dumps_of(REPLAY[k0 + c].args);
         /* Gemma 4's template sorts the keys, so its model writes them sorted */
         int same = !strcmp(args, want);
-        if (!same && m->chat_id == PN_CHAT_GEMMA4) {
+        if (!same && (m->chat_id == PN_CHAT_GEMMA4 || m->chat_id == PN_CHAT_GEMMA4_BOLT)) {
             char *a = sorted_of(args), *b = sorted_of(want);
             same = !strcmp(a, b);
             free(a); free(b);

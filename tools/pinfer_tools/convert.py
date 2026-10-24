@@ -571,6 +571,13 @@ def chat_id_for(arch, model_type, name, vocab_names, granite_family=False,
         return tokblob.CHAT_SPARK
     if arch == "lfm2":
         return tokblob.CHAT_LFM2
+    if arch == "gemma4":
+        # NVIDIA's revision of the Gemma 4 template for Nemotron 3.5 Bolt
+        # writes a model turn's text ahead of its tool calls, where Gemma's
+        # writes it after their results; this test is the line that does it.
+        if template and "not (role == 'model' and message.get('tool_calls'))" in template:
+            return tokblob.CHAT_GEMMA4_BOLT
+        return tokblob.CHAT_GEMMA4
     if arch == "qwen35":
         return arch_qwen35.chat_id(template, name)
     # K2-Horizon writes ChatML's shape with its own spellings - <|ifm|im_start|>
@@ -1643,7 +1650,9 @@ def convert_gemma4_chat_hf(path, out_path, opt, cfg, src):
     if tc.get("final_logit_softcapping"):
         b.f32("logit_softcap", tc["final_logit_softcapping"])
     b.u32("tok.pretok", pretok)
-    b.u32("tok.chat", tokblob.CHAT_GEMMA4)
+    chat = chat_id_for("gemma4", "", name, (), template=hf_chat_template(path))
+    b.u32("tok.chat", chat)
+    log("  chat template: %s" % tokblob.CHAT_NAMES[chat])
     stops = b.stop_tokens(tc.get("bos_token_id", 2), hf_stop_tokens(cfg, path, id_str))
     log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
     b.u32("n_heads", n_heads)
@@ -1753,7 +1762,7 @@ def convert_gemma4_chat_hf(path, out_path, opt, cfg, src):
             return kquant.quantize_rows(a, ple_t, opt.qw("ple_table"))
         b.tensor("ple_table", ple_t, (vocab, cols), lambda: _chunked(vocab, cols, ple_t, fill))
         log("  ple_table: row %d (the image token) written as row %d (the pad)" % (img, pad))
-    b.gen(gendefaults.resolve("gemma4", tokblob.CHAT_GEMMA4, name, path))
+    b.gen(gendefaults.resolve("gemma4", chat, name, path))
     b.write(out_path, tok_blob)
 
 

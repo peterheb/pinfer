@@ -157,9 +157,16 @@ void pn_chat_set_tools(pn_chat *c, const char *tools) {
 #define GEMMA_IMAGE "<|image><|image|><image|>"
 #define LFM2_IMAGE "<|image_start|><image><|image_end|>"
 
+/* Gemma 4's template and NVIDIA's revision of it for Nemotron 3.5 Bolt, which
+ * differ only in where a model turn's text goes beside its tool calls
+ * (render_gemma4) */
+static int is_gemma4(uint32_t id) {
+    return id == PN_CHAT_GEMMA4 || id == PN_CHAT_GEMMA4_BOLT;
+}
+
 const char *pn_chat_image_marker(uint32_t chat_id) {
     if (chat_id == PN_CHAT_QWEN35 || chat_id == PN_CHAT_MIMO) return QWEN_IMAGE;
-    if (chat_id == PN_CHAT_GEMMA4) return GEMMA_IMAGE;
+    if (is_gemma4(chat_id)) return GEMMA_IMAGE;
     if (chat_id == PN_CHAT_LFM2 || chat_id == PN_CHAT_LFM2_THINK) return LFM2_IMAGE;
     return NULL;
 }
@@ -188,7 +195,7 @@ char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
              * contain images.'); MiMo's renders it like any other part */
             /* Gemma 4's renders only the text of a system message's parts,
              * so an image there would be dropped without a word */
-            if ((chat_id == PN_CHAT_QWEN35 || chat_id == PN_CHAT_GEMMA4)
+            if ((chat_id == PN_CHAT_QWEN35 || is_gemma4(chat_id))
                 && !strcmp(role, "system")) {
                 *why = "a system message cannot carry an image in this template";
                 break;
@@ -203,7 +210,7 @@ char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
         /* A template that walks the parts concatenates them; for the rest,
          * whose Jinja takes a string, the text parts are joined by a newline */
         if (!mark && s.n) pn_str_puts(&s, "\n");
-        if (chat_id == PN_CHAT_GEMMA4) {
+        if (is_gemma4(chat_id)) {
             /* Gemma 4's walk trims each text part ({{ item['text'] | trim }});
              * a system message's it also follows with a space */
             size_t n = strlen(t);
@@ -225,7 +232,7 @@ char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
 int pn_chat_tools(uint32_t chat_id) {
     switch (chat_id) {
     case PN_CHAT_QWEN35: case PN_CHAT_GRANITE: case PN_CHAT_GRANITE42: case PN_CHAT_MIMO:
-    case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: case PN_CHAT_GEMMA4:
+    case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: case PN_CHAT_GEMMA4: case PN_CHAT_GEMMA4_BOLT:
     case PN_CHAT_CHATML_THINK: case PN_CHAT_CHATML_THINK_ALL: case PN_CHAT_SPARK:
     case PN_CHAT_SPARK26: case PN_CHAT_SMOLLM3: case PN_CHAT_K2: case PN_CHAT_K2_NOBOS:
         return 1;
@@ -1670,7 +1677,7 @@ static void render_mimo(pn_chat *c, int gen) {
  * go back inside the same model turn, which stays open: each one
  * <|tool_response>response:NAME{value:<|"|>...<|"|>}<tool_response|>, NAME the
  * call's that has the result's tool_call_id, and the turn's text comes only
- * after them. With results last there is no generation prompt at all - the
+ * after them (Gemma's template; Bolt's revision writes it ahead of the calls). With results last there is no generation prompt at all - the
  * model goes on in its open turn - or, with thinking on, a reopened
  * "<|channel>thought\n" (see pn_chat_prompt_opens).
  */
@@ -1739,7 +1746,10 @@ static int app_gemma4_calls(pn_chat *c, int i) {
     return got;
 }
 
-static void render_gemma4(pn_chat *c, int gen) {
+/* `text_first`: NVIDIA's revision for Nemotron 3.5 Bolt writes a model
+ * turn's text ahead of its calls, where Gemma's writes it after the results;
+ * a turn with no calls renders the same in both */
+static void render_gemma4(pn_chat *c, int gen, int text_first) {
     app(c, "<bos>");
     const char *sys = lead_system(c);
     if (c->thinking || c->tools || sys) {
@@ -1769,11 +1779,17 @@ static void render_gemma4(pn_chat *c, int gen) {
         if (!(model && prev && !strcmp(prev, "assistant"))) {
             app(c, "<|turn>"); app(c, model ? "model" : r); app(c, "\n");
         }
-        last = app_gemma4_calls(c, i);
+        int before = text_first && model && c->msgs[i].n_calls;
         size_t at = c->buf_len;
-        if (model) app_gemma4_model(c, m);
-        else app_trimmed_ws(c, m, strlen(m));
+        if (before) app_gemma4_model(c, m);
         int text = c->buf_len > at;
+        last = app_gemma4_calls(c, i);
+        if (!before) {
+            at = c->buf_len;
+            if (model) app_gemma4_model(c, m);
+            else app_trimmed_ws(c, m, strlen(m));
+            text = c->buf_len > at;
+        }
         const char *next = NULL;
         for (int j = i + 1; j < c->n && !next; j++)
             if (strcmp(c->msgs[j].role, "tool")) next = c->msgs[j].role;
@@ -1822,7 +1838,8 @@ static const char *user_open(uint32_t id) {
     case PN_CHAT_GRANITE: return GRANITE_SOR "user" GRANITE_EOR;
     case PN_CHAT_K2:
     case PN_CHAT_K2_NOBOS: return K2_START "user";
-    case PN_CHAT_GEMMA4:  return "<|turn>user";
+    case PN_CHAT_GEMMA4:
+    case PN_CHAT_GEMMA4_BOLT: return "<|turn>user";
     default:              return IM_START "user";
     }
 }
@@ -1845,6 +1862,7 @@ const char *pn_chat_name(uint32_t chat_id) {
     case PN_CHAT_K2_NOBOS:     return "k2-nobos";
     case PN_CHAT_MIMO:         return "mimo";
     case PN_CHAT_GEMMA4:       return "gemma4";
+    case PN_CHAT_GEMMA4_BOLT:  return "gemma4-bolt";
     default:                   return "?";
     }
 }
@@ -1929,6 +1947,7 @@ int pn_chat_think_spec(uint32_t chat_id, int thinking, const char *effort,
      * model opens it itself, the word after the marker is scaffolding, and
      * the answer follows the close directly */
     case PN_CHAT_GEMMA4:
+    case PN_CHAT_GEMMA4_BOLT:
         if (!thinking) return 0;
         sp->open = "<|channel>";
         sp->open_tail = "thought\n";
@@ -1959,7 +1978,8 @@ const char *pn_chat_render(pn_chat *c, int add_generation_prompt) {
     case PN_CHAT_K2:           render_k2(c, add_generation_prompt, 1); break;
     case PN_CHAT_K2_NOBOS:     render_k2(c, add_generation_prompt, 0); break;
     case PN_CHAT_MIMO:         render_mimo(c, add_generation_prompt); break;
-    case PN_CHAT_GEMMA4:       render_gemma4(c, add_generation_prompt); break;
+    case PN_CHAT_GEMMA4:       render_gemma4(c, add_generation_prompt, 0); break;
+    case PN_CHAT_GEMMA4_BOLT:  render_gemma4(c, add_generation_prompt, 1); break;
     default: pn_die("chat template %u is not one this build knows", c->id);
     }
     return c->buf;

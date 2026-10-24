@@ -257,6 +257,25 @@ def tool_cases():
     ]
 
 
+def gemma4_tool_cases():
+    """A model turn with text and calls both, where Gemma's Jinja writes the
+    text after the results and Nemotron 3.5 Bolt's writes it ahead of the
+    calls: answered, with results last, and with no result yet."""
+    q = {"role": "user", "content": "What's the weather in Paris and Tokyo?"}
+    a = {"role": "assistant", "content": "Two lookups, then I will compare.",
+         "tool_calls": [call("get_weather", {"city": "Paris"}, "c1"),
+                        call("get_weather", {"city": "Tokyo"}, "c2")]}
+    r = [{"role": "tool", "tool_call_id": "c1", "content": "18 C, rain"},
+         {"role": "tool", "tool_call_id": "c2", "content": "24 C, clear"}]
+    return [
+        ("text before two calls, results last", [q, a] + r),
+        ("text before calls, answered", [q, a] + r + [
+            {"role": "assistant", "content": "Tokyo is warmer and dry."},
+            {"role": "user", "content": "And Rome?"}]),
+        ("text before a call, no result yet", [q, a]),
+    ]
+
+
 GEMMA4_REPLY = "<|channel>thought\nThe user said hello. Keep it short.\n<channel|>Hello!"
 GEMMA4_CASES = [
     ("user + model(channel) + user", [
@@ -503,6 +522,9 @@ def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False, effort=None, r
         if (n_cases <= 0 and ref.reads("tools") and "set_volume" in probe):
             for name, msgs in tool_cases():
                 todo.append((name, msgs, effort, TOOLS))
+            if ref.reads("<channel|>"):
+                for name, msgs in gemma4_tool_cases():
+                    todo.append((name, msgs, effort, TOOLS))
             # Granite 4.0 writes a call's arguments verbatim when they are a
             # string, which is what OpenAI sends, so a compact client
             # spelling has to survive the round trip as sent. MiMo's Jinja
