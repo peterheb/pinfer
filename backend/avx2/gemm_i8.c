@@ -993,10 +993,13 @@ static inline size_t pn_panel_bytes(uint32_t widest) {
 
 /* The AMX panel's use of the same place: the PN_BT columns' block scales,
  * sixteen columns side by side, then a short last group of columns copied
- * to sixteen rows of cols + 64 bytes ("the panel on AMX" below). */
+ * to sixteen rows of cols + 64 bytes ("the panel on AMX" below). Only the
+ * plain object, which sizes the scratch, and the AMX one read it. */
+#if !defined(PN_DPBUSD) || defined(PN_AMX)
 static inline size_t pn_amx_xd_bytes(uint32_t cols) {
     return (size_t)PN_BT * (cols / PN_QK) * sizeof(float);
 }
+#endif
 
 /* The same scratch for every dot product, so the plain object alone
  * defines it. */
