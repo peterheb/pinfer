@@ -162,7 +162,7 @@ def main(argv=None):
     r.add_argument("--ids", required=True, help="comma-separated token ids")
     r.add_argument("--top", type=int, default=5)
     r.add_argument("--arch", default=None,
-                   help="llama, spark, lfm2 or qwen35 (default: the .pnf's arch)")
+                   help="llama, spark, lfm2, qwen35 or cohere (default: the .pnf's arch)")
     r.add_argument("--hf-dir", default=None, help="run from the bf16 checkpoint instead "
                    "of the .pnf's quantized weights")
     r.add_argument("--hf-config", default=None, metavar="DIR",
@@ -370,6 +370,10 @@ def main(argv=None):
         if arch == "qwen35":
             from . import ref_qwen35
             return ref_qwen35.run(a.model, a.ids, a.top, a.arch, a.hf_dir,
+                                  a.save_logits, a.all_logits)
+        if arch == "cohere":
+            from . import ref_cohere
+            return ref_cohere.run(a.model, a.ids, a.top, a.arch, a.hf_dir,
                                   a.save_logits, a.all_logits)
         if arch not in (None, "llama"):
             raise SystemExit("ref: no reference forward for arch %r yet" % arch)

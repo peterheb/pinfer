@@ -291,7 +291,7 @@ GEMMA4_CASES = [
     ]),
 ]
 
-# Images, for a Jinja that renders them (Qwen3.5's, MiMo's): an OpenAI
+# Images, for a Jinja that renders them (Qwen3.5's, MiMo's, North's): an OpenAI
 # image_url part becomes the template's placeholder where it stands, between
 # text parts joined with nothing, and the whole is trimmed as text would be.
 # Only the placeholder is compared - one pad between the vision markers -
@@ -311,6 +311,28 @@ IMAGE_CASES = [
     ("an image after a system turn", [
         {"role": "system", "content": "You describe pictures."},
         {"role": "user", "content": [IMG]}]),
+]
+
+
+# North's Jinja (Cohere's turn tokens) takes "chatbot" for "assistant",
+# writes nothing at all for a role it does not know, and reads a system or
+# assistant turn's text parts the way it reads a user turn's.
+COHERE_CASES = [
+    ("a chatbot turn", [
+        {"role": "user", "content": "Hello"},
+        {"role": "chatbot", "content": "Hi there."},
+        {"role": "user", "content": "And now?"}]),
+    ("a turn of a role the template skips", [
+        {"role": "user", "content": "What is 6 x 7?"},
+        {"role": "assistant", "content": "42."},
+        {"role": "developer", "content": "Answer in French."},
+        {"role": "user", "content": "And 6 x 8?"}]),
+    ("system and assistant as text parts", [
+        {"role": "system", "content": [{"type": "text", "text": "Be brief. "},
+                                       {"type": "text", "text": "Be kind."}]},
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "content": [{"type": "text", "text": "Hi."}]},
+        {"role": "user", "content": "Bye"}]),
 ]
 
 
@@ -501,8 +523,11 @@ def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False, effort=None, r
     if ref.reads("<channel|>"):
         for name, msgs in GEMMA4_CASES:
             todo.append((name, msgs, effort, None))
-    if ref.reads("<|image_pad|>") and n_cases <= 0:
+    if (ref.reads("<|image_pad|>") or ref.reads("<|IMAGE_PAD|>")) and n_cases <= 0:
         for name, msgs in IMAGE_CASES:
+            todo.append((name, msgs, effort, None))
+    if ref.reads("<|CHATBOT_TOKEN|>") and n_cases <= 0:
+        for name, msgs in COHERE_CASES:
             todo.append((name, msgs, effort, None))
     if effort is None and think and ref.reads("reasoning_effort"):
         for name, msgs in cases()[:3]:

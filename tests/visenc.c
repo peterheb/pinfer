@@ -5,7 +5,8 @@
  *                    [--runs R] [--threads N] [--text-ctx N]
  *
  * --dump writes each stage the encoder taps (core/vision.h: patches, embed,
- * block0.., merged) as DIR/<stage>.bin, a u32 row count, a u32 column count
+ * block0.., deep0.. where the tower has DeepStack, merged) as
+ * DIR/<stage>.bin, a u32 row count, a u32 column count
  * and the floats; tests/visionenc.py reads them against the reference.
  * --runs R encodes R times and prints each, then the best, with the time per
  * stage of the best run, and the process's peak RSS. --text-ctx N first
@@ -123,10 +124,14 @@ int main(int argc, char **argv) {
     printf("%s: %ux%u -> %ux%u tokens (%u), budget %u, digest %016llx\n",
            argv[2], w, h, gw, gh, e.n, pn_vision_budget(&m), (unsigned long long)e.digest);
     /* the rows' own bits, which is what two builds compare to show the same
-     * output (the digest above is of the pixels, for the prefix cache) */
+     * output (the digest above is of the pixels, for the prefix cache); a
+     * tower with DeepStack's sets hashes them on after the rows */
     uint64_t rd = 1469598103934665603ull;
     const unsigned char *rb = (const unsigned char *)e.rows;
     for (size_t i = 0; i < (size_t)e.n * m.hidden * sizeof(float); i++) rd = (rd ^ rb[i]) * 1099511628211ull;
+    rb = (const unsigned char *)e.deep;
+    for (size_t i = 0; i < (size_t)e.n_deep * e.n * m.hidden * sizeof(float); i++)
+        rd = (rd ^ rb[i]) * 1099511628211ull;
     printf("  encode %.1f ms (best of %d), %d threads, peak RSS %.1f MB, rows %016llx\n",
            best, runs, pn_nthreads(), peak_rss_mb(), (unsigned long long)rd);
     printf("  stages:");

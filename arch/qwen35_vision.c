@@ -11,6 +11,15 @@
  *              row four times as wide, and through a GELU MLP to the text
  *              model's width. One row per group is one image token.
  *
+ * North-Micro-Vision carries this tower with one thing more, Qwen3-VL's
+ * DeepStack: three more mergers, each over the patches as they stand after
+ * one block part way up - 8, 16 and 24 of 27 - with its norm over the merged
+ * row rather than each patch. What they make is three more sets of rows per
+ * image, which the text model adds after its first three layers
+ * (core/forward.c, image_deep). Their count is image.deep, the text half's,
+ * and where each reads is v.deep<k>.after; a file without them (Qwen3.5) is
+ * the tower it was.
+ *
  * Every step is the definition in tools/pinfer_tools/ref_qwen35_vision.py,
  * which is held to transformers' Qwen3_5VisionModel (tests/visionenc.py has
  * the numbers); what is easy to get wrong is said there once, and the places
@@ -36,9 +45,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* DeepStack mergers a tower may carry; North has 3 */
+#define QV_MAX_DEEP 8
+
 typedef struct {
     pn_tensor patch, patch_b, pos;
     pn_vit_merger mg;
+    pn_vit_merger deep[QV_MAX_DEEP];
+    uint32_t after[QV_MAX_DEEP];  /* DeepStack merger k reads the patches after this block */
     uint32_t px, merge, side;     /* patch pixels, merge factor, position table side */
     float    theta;               /* the rotation's base */
     float    norm[3][256];        /* (q - 255 mean) / (255 std), per channel */
@@ -59,6 +73,18 @@ static void qv_bind(pn_model *m, pn_vision *v) {
     q->patch_b = pn_bind_vector(m, "v.patch_b", v->hidden);
     q->pos = pn_bind_f32_matrix(m, "v.pos", pos_rows, v->hidden);
     pn_vit_bind_merger(m, v, &q->mg, q->merge);
+    if (m->img_deep > QV_MAX_DEEP)
+        pn_die("%s: %u DeepStack mergers, this build holds %u", m->hdr.name,
+               m->img_deep, QV_MAX_DEEP);
+    for (uint32_t k = 0; k < m->img_deep; k++) {
+        char key[32];
+        snprintf(key, sizeof key, "v.deep%u.after", k);
+        q->after[k] = pn_param_u32(m, key);
+        if (q->after[k] >= v->enc.n_layers || (k && q->after[k] <= q->after[k - 1]))
+            pn_die("%s: DeepStack merger %u reads after block %u of %u, out of order",
+                   m->hdr.name, k, q->after[k], v->enc.n_layers);
+        pn_vit_bind_deep(m, v, &q->deep[k], q->merge, k);
+    }
     if (v->head_dim % 4)
         pn_die("%s: a %u-lane vision head does not split into two rotary axes",
                m->hdr.name, v->head_dim);
@@ -179,16 +205,33 @@ static int qv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
     pn_act_drop(c);
     if (pn_vision_tap) pn_vision_tap("embed", X, n, H);
 
-    /* 4. the blocks */
+    /* 4. the blocks, stopping after block after[k] for DeepStack's merger
+     * k, which reads the patches there and leaves them for the blocks above */
+    const uint32_t nt = n / (M * M);
+    size_t out_values = pn_size_mul(nt, m->hidden, "vision output");
+    size_t out_bytes = pn_size_mul(out_values, sizeof(float), "vision output");
     float *rope = qv_rope(q, n, pw, v->head_dim);
-    pn_vit_forward(v, c, X, n, rope);
+    if (m->img_deep)
+        out->deep = pn_alloc(pn_size_mul(out_bytes, m->img_deep, "DeepStack rows"));
+    out->n_deep = m->img_deep;
+    uint32_t l = 0;
+    for (uint32_t k = 0; k < m->img_deep; k++) {
+        pn_vit_blocks(v, c, X, n, rope, l, q->after[k] + 1);
+        l = q->after[k] + 1;
+        float *d = out->deep + (size_t)k * out_values;
+        pn_vit_merge(c, v, &q->deep[k], X, n, M, d);
+        if (pn_vision_tap) {
+            char nm[16];
+            snprintf(nm, sizeof nm, "deep%u", k);
+            pn_vision_tap(nm, d, nt, m->hidden);
+        }
+    }
+    pn_vit_blocks(v, c, X, n, rope, l, v->enc.n_layers);
     free(rope);
 
     /* 5. the merger: norm every patch, read each 2 x 2 group's four rows as
      * one, fc1, GELU (the erf form: nn.GELU() in the checkpoint), fc2 */
-    const uint32_t nt = n / (M * M);
-    size_t out_values = pn_size_mul(nt, m->hidden, "vision output");
-    out->rows = pn_alloc(pn_size_mul(out_values, sizeof(float), "vision output"));
+    out->rows = pn_alloc(out_bytes);
     pn_vit_merge(c, v, &q->mg, X, n, M, out->rows);
     if (pn_vision_tap) pn_vision_tap("merged", out->rows, nt, m->hidden);
     out->n = nt;

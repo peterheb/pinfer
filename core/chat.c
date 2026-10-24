@@ -151,11 +151,14 @@ void pn_chat_set_tools(pn_chat *c, const char *tools) {
  * <|image_end|> (a tiled picture's markers are inside the run, the
  * encoder's: arch/lfm2_vision.c). Every LFM2 template walks a message's
  * parts the same way, so a text-only LFM2 file renders an image part too,
- * and is then refused with the reason (pn_image_embed). No other family
+ * and is then refused with the reason (pn_image_embed). North's Jinja
+ * writes Qwen3.5's string in Cohere's capitals, and only in a user turn: a
+ * system or assistant message keeps its text parts alone. No other family
  * here has images. */
 #define QWEN_IMAGE "<|vision_start|><|image_pad|><|vision_end|>"
 #define GEMMA_IMAGE "<|image><|image|><image|>"
 #define LFM2_IMAGE "<|image_start|><image><|image_end|>"
+#define COHERE_IMAGE "<|VISION_START|><|IMAGE_PAD|><|VISION_END|>"
 
 /* Gemma 4's template and NVIDIA's revision of it for Nemotron 3.5 Bolt, which
  * differ only in where a model turn's text goes beside its tool calls
@@ -168,6 +171,7 @@ const char *pn_chat_image_marker(uint32_t chat_id) {
     if (chat_id == PN_CHAT_QWEN35 || chat_id == PN_CHAT_MIMO) return QWEN_IMAGE;
     if (is_gemma4(chat_id)) return GEMMA_IMAGE;
     if (chat_id == PN_CHAT_LFM2 || chat_id == PN_CHAT_LFM2_THINK) return LFM2_IMAGE;
+    if (chat_id == PN_CHAT_COHERE) return COHERE_IMAGE;
     return NULL;
 }
 
@@ -198,6 +202,12 @@ char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
             if ((chat_id == PN_CHAT_QWEN35 || is_gemma4(chat_id))
                 && !strcmp(role, "system")) {
                 *why = "a system message cannot carry an image in this template";
+                break;
+            }
+            /* North's walks a system or assistant message for its text
+             * alone, so an image there would be dropped as Gemma's is */
+            if (chat_id == PN_CHAT_COHERE && strcmp(role, "user")) {
+                *why = "only a user message can carry an image in this template";
                 break;
             }
             if (*n_urls < max_urls) urls[*n_urls] = url;
@@ -1807,6 +1817,37 @@ static void render_gemma4(pn_chat *c, int gen, int text_first) {
     }
 }
 
+/* -------------------------------------------------------------- cohere -- */
+/* North, Cohere's: <BOS_TOKEN> from the template, then every turn as
+ * <|START_OF_TURN_TOKEN|>, the role's own token, the content and
+ * <|END_OF_TURN_TOKEN|>, with nothing at all between turns. The Jinja knows
+ * system, user and assistant (or "chatbot", its own name for the role) and
+ * writes nothing for any other, so a tool result vanishes from the prompt -
+ * which is why this family takes no tools (pn_chat_tools). No default system
+ * turn, no reasoning block: the vocabulary has <|START_THINKING|> and its
+ * kin, and this checkpoint's template never writes them. */
+#define COHERE_SOT "<|START_OF_TURN_TOKEN|>"
+#define COHERE_EOT "<|END_OF_TURN_TOKEN|>"
+
+static const char *cohere_role(const char *role) {
+    if (!strcmp(role, "system")) return "<|SYSTEM_TOKEN|>";
+    if (!strcmp(role, "user")) return "<|USER_TOKEN|>";
+    if (!strcmp(role, "assistant") || !strcmp(role, "chatbot")) return "<|CHATBOT_TOKEN|>";
+    return NULL;
+}
+
+static void render_cohere(pn_chat *c, int gen) {
+    app(c, "<BOS_TOKEN>");
+    for (int i = 0; i < c->n; i++) {
+        const char *tok = cohere_role(c->msgs[i].role);
+        if (!tok) continue;
+        app(c, COHERE_SOT); app(c, tok);
+        app(c, c->msgs[i].content);
+        app(c, COHERE_EOT);
+    }
+    if (gen) app(c, COHERE_SOT "<|CHATBOT_TOKEN|>");
+}
+
 
 const char *pn_chat_tools_refused(uint32_t chat_id, const char *tools) {
     if (chat_id != PN_CHAT_K2 && chat_id != PN_CHAT_K2_NOBOS) return NULL;
@@ -1840,6 +1881,7 @@ static const char *user_open(uint32_t id) {
     case PN_CHAT_K2_NOBOS: return K2_START "user";
     case PN_CHAT_GEMMA4:
     case PN_CHAT_GEMMA4_BOLT: return "<|turn>user";
+    case PN_CHAT_COHERE:  return COHERE_SOT "<|USER_TOKEN|>";
     default:              return IM_START "user";
     }
 }
@@ -1863,6 +1905,7 @@ const char *pn_chat_name(uint32_t chat_id) {
     case PN_CHAT_MIMO:         return "mimo";
     case PN_CHAT_GEMMA4:       return "gemma4";
     case PN_CHAT_GEMMA4_BOLT:  return "gemma4-bolt";
+    case PN_CHAT_COHERE:       return "cohere";
     default:                   return "?";
     }
 }
@@ -1980,6 +2023,7 @@ const char *pn_chat_render(pn_chat *c, int add_generation_prompt) {
     case PN_CHAT_MIMO:         render_mimo(c, add_generation_prompt); break;
     case PN_CHAT_GEMMA4:       render_gemma4(c, add_generation_prompt, 0); break;
     case PN_CHAT_GEMMA4_BOLT:  render_gemma4(c, add_generation_prompt, 1); break;
+    case PN_CHAT_COHERE:       render_cohere(c, add_generation_prompt); break;
     default: pn_die("chat template %u is not one this build knows", c->id);
     }
     return c->buf;

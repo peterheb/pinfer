@@ -168,12 +168,21 @@ static void rewind_trip(const char *what, pn_ctx *c, int diverge) {
  * context computes for the whole prompt with Y in it - and not what X gave,
  * or the check tells nothing. The rows are made up: what is checked is
  * where they go and the positions they move, not what a picture says. */
-static void image_rows(pn_image_embeds *e, uint32_t hidden, uint32_t gh, uint32_t gw, float seed) {
+/* An image's rows, made up, and as many DeepStack sets of them as the file
+ * adds (North's three), each from its own seed */
+static void image_rows(pn_image_embeds *e, const pn_model *m, uint32_t gh, uint32_t gw, float seed) {
+    memset(e, 0, sizeof *e);
     e->n = gh * gw; e->gh = gh; e->gw = gw;
     e->digest = (uint64_t)(seed * 1000);
-    e->rows = pn_alloc((size_t)e->n * hidden * sizeof(float));
-    for (size_t i = 0; i < (size_t)e->n * hidden; i++)
+    size_t per = (size_t)e->n * m->hidden;
+    e->rows = pn_alloc(per * sizeof(float));
+    for (size_t i = 0; i < per; i++)
         e->rows[i] = 0.05f * sinf(seed * (float)(i % 977) + (float)(i / 977));
+    e->n_deep = m->img_deep;
+    if (!e->n_deep) return;
+    e->deep = pn_alloc(e->n_deep * per * sizeof(float));
+    for (size_t i = 0; i < e->n_deep * per; i++)
+        e->deep[i] = 0.02f * cosf((seed + 0.7f * (float)(i / per)) * (float)(i % 613));
 }
 
 static void prompt_run(pn_ctx *c, const int32_t *t, uint32_t n, float *logits) {
@@ -192,8 +201,8 @@ static void image_trip(pn_ctx *c) {
     for (uint32_t i = HEAD; i < HEAD + GH * GW; i++) t[i] = m->img_pad;
     t[HEAD + GH * GW] = m->img_end;
     pn_image_embeds x, y;
-    image_rows(&x, m->hidden, GH, GW, 1.3f);
-    image_rows(&y, m->hidden, GH, GW, 2.9f);
+    image_rows(&x, m, GH, GW, 1.3f);
+    image_rows(&y, m, GH, GW, 2.9f);
     size_t vb = (size_t)m->vocab * sizeof(float);
     float *l0 = pn_alloc(vb), *lx = pn_alloc(vb), *ly = pn_alloc(vb), *lf = pn_alloc(vb);
     float *ga = pn_alloc(vb), *gb = pn_alloc(vb), *gd = pn_alloc(vb);
@@ -232,10 +241,17 @@ static void check_file(const char *path) {
     pn_ctx *c = pn_ctx_new(&m, CTX);
 
     /* Long enough that every window layer has wrapped, so the ring case is
-     * actually the ring case, and short enough to leave room to diverge. */
+     * actually the ring case, and short enough to leave room to diverge. A
+     * ring is its window plus a chunk whatever the context, so a window
+     * longer than CTX (North-Micro-Vision's 4096) gets a context that fits. */
     uint32_t cap = ring_cap(c);
     uint32_t n_prompt = cap ? cap + 8 : N_PROMPT;
-    if (n_prompt + N_DIVERGE + N_GEN + 8 > c->max_ctx)
+    uint32_t need = n_prompt + N_DIVERGE + N_GEN + 8;
+    if (need > c->max_ctx) {
+        pn_ctx_free(c);
+        c = pn_ctx_new(&m, need);
+    }
+    if (need > c->max_ctx)
         pn_die("%s: context %u is too small for this check", path, c->max_ctx);
 
     printf("%s: %s, %u layers, vocab %u, ring %u, prompt %u\n",

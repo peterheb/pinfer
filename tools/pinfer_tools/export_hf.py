@@ -103,6 +103,8 @@ PLANS = {"llama": _llama, "lfm2": _lfm2}
 REFUSED = {
     "spark": "q, k and v ship fused as one q_k_v_proj and the converter splits them",
     "qwen35": "the gate is interleaved into q_proj and the converter de-interleaves it",
+    "cohere": "logit_scale is folded into the final norm, and the embedding keeps "
+              "the tokenizer's 255033 of the checkpoint's 262144 rows",
 }
 
 

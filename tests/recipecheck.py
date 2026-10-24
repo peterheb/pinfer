@@ -12,10 +12,13 @@ that `pinfer` stops at load with the reason named (docs/MEMORY_SAFETY.md,
 malformed-input coverage). With --marked, a recipe-2 file is checked the same
 way through a sparse copy of it: its tables written, its payload a hole the
 loader never reads, since every case stops before a weight is touched.
-Standard library only; about a second on the desktop.
+With --cohere, North-Micro-Vision's file the same way: its DeepStack params
+(image.deep, v.deep<k>.after), its mrope sections, its layer kinds, window
+and heads, and a DeepStack merger's tensor. Standard library only; about a
+second on the desktop.
 
     python3 tests/recipecheck.py models/smollm2-135m.pnf [--marked models/k2-type-0.9b.pnf]
-        [--pinfer ./pinfer]
+        [--cohere models/north-micro-vision.pnf] [--pinfer ./pinfer]
 """
 import argparse
 import os
@@ -68,28 +71,38 @@ def sparse_copy(src, dst):
         g.truncate(size)
 
 
-def run(pinfer, f):
-    return subprocess.run([pinfer, "decide", f, "--no-warm"], stdin=subprocess.DEVNULL,
-                          capture_output=True, text=True, timeout=60)
+def run(pinfer, f, cmd=("decide",)):
+    """`decide` stops a decision file after its load; `tokenize F x` loads
+    any file whole - the arch's bind and the vision tower's - and reads no
+    weight."""
+    argv = [pinfer, cmd[0], f, *cmd[1:], "--no-warm"]
+    return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          timeout=60)
 
 
-def cases_on(path, pinfer, cases, label):
-    """Each case: (name, slot, bytes to write there, wanted stderr text),
-    every one restored before the next."""
+def cases_on(path, pinfer, cases, label, cmd=("decide",)):
+    """Each case: (name, slot, bytes to write there, wanted stderr text), or
+    (name, [(slot, bytes), ...], wanted) for one that writes several; every
+    one restored before the next."""
     bad = 0
-    for name, at, raw, want in cases:
+    for case in cases:
+        name, want = case[0], case[-1]
+        writes = case[1] if len(case) == 3 else [(case[1], case[2])]
+        origs = []
         with open(path, "r+b") as g:
-            g.seek(at)
-            orig = g.read(len(raw))
-            g.seek(at)
-            g.write(raw)
-        r = run(pinfer, path)
+            for at, raw in writes:
+                g.seek(at)
+                origs.append((at, g.read(len(raw))))
+                g.seek(at)
+                g.write(raw)
+        r = run(pinfer, path, cmd)
         if not (r.returncode != 0 and want in r.stderr):
             bad += 1
             print("FAIL %s %s: exit %d, stderr %r" % (label, name, r.returncode, r.stderr[-300:]))
         with open(path, "r+b") as g:
-            g.seek(at)
-            g.write(orig)
+            for at, raw in reversed(origs):
+                g.seek(at)
+                g.write(raw)
     return bad
 
 
@@ -101,6 +114,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("model")
     ap.add_argument("--marked", help="a recipe-2 decision file (K2-Type)")
+    ap.add_argument("--cohere", help="North-Micro-Vision's file, tower and all")
     ap.add_argument("--pinfer", default="./pinfer")
     a = ap.parse_args()
     p, _, _, _, _ = tables(a.model)
@@ -165,6 +179,52 @@ def main():
             ]
             bad += cases_on(k, a.pinfer, mc, "marked")
             total += len(mc)
+        if a.cohere:
+            n = os.path.join(d, "n.pnf")
+            sparse_copy(a.cohere, n)
+            tok = ("tokenize", "x")
+            r = run(a.pinfer, n, tok)
+            if r.returncode != 0:
+                print("FAIL the sparse copy of %s does not load: %r" % (a.cohere, r.stderr[-300:]))
+                return 1
+            cp, ct, _, _, _ = tables(n)
+            name = lambda s: struct.pack("<64s", s.encode())
+            nc = [
+                ("image.deep 4, no fourth merger", cp["image.deep"], param("image.deep", U32, u(4)),
+                 "v.deep3.after"),
+                ("image.deep = n_layers", cp["image.deep"], param("image.deep", U32, u(28)),
+                 "28 DeepStack sets for a 28-layer model"),
+                ("image.deep 9", cp["image.deep"], param("image.deep", U32, u(9)),
+                 "9 DeepStack mergers, this build holds 8"),
+                ("image.deep, no image tokens", cp["image.pad"], param("image.paX", U32, u(0)),
+                 "with no image tokens"),
+                ("deep mergers out of order", cp["v.deep1.after"], param("v.deep1.after", U32, u(8)),
+                 "DeepStack merger 1 reads after block 8 of 27, out of order"),
+                ("deep merger past the tower", cp["v.deep2.after"], param("v.deep2.after", U32, u(27)),
+                 "DeepStack merger 2 reads after block 27 of 27"),
+                ("mrope in contiguous sections", cp["rope_mrope_interleaved"],
+                 param("rope_mrope_interleaveX", U32, u(1)),
+                 "mrope in contiguous sections is not a layout this build knows"),
+                ("mrope sections short", cp["rope_mrope_h"], param("rope_mrope_h", U32, u(19)),
+                 "mrope sections 24+19+20 do not cover the 64 frequencies"),
+                ("mrope sections long", [(cp["rope_mrope_h"], param("rope_mrope_h", U32, u(25))),
+                                         (cp["rope_mrope_w"], param("rope_mrope_w", U32, u(25)))],
+                 "mrope sections 24+25+25 do not cover the 64 frequencies"),
+                ("a layer of kind 2", cp["l3.kind"], param("l3.kind", U32, u(2)),
+                 "layer 3 has kind 2, cohere knows 0 (full) and 1 (sliding)"),
+                ("sliding_window 0", cp["sliding_window"], param("sliding_window", U32, u(0)),
+                 "sliding_window is zero"),
+                ("16 heads over 3", cp["n_kv_heads"], param("n_kv_heads", U32, u(3)),
+                 "invalid attention or MLP geometry"),
+                ("head_dim 64", cp["head_dim"], param("head_dim", U32, u(64)),
+                 "mrope sections 24+20+20 do not cover the 32 frequencies"),
+                ("8 heads", cp["n_heads"], param("n_heads", U32, u(8)),
+                 "tensor 'l0.wq' is [2048,2048], expected [1024,2048]"),
+                ("no DeepStack norm", ct["v.deep1.ln"], name("v.deep1.lX"),
+                 "missing tensor 'v.deep1.ln'"),
+            ]
+            bad += cases_on(n, a.pinfer, nc, "cohere", tok)
+            total += len(nc)
     print("recipecheck: %d of %d refused at load" % (total - bad, total))
     return 1 if bad else 0
 

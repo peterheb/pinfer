@@ -11,9 +11,10 @@
     python3 tests/visionsample.py nll    a.jsonl b.jsonl
 
 SET is the directory tests/visionset.py built: set.jsonl and img/*.ppm.
-The checkpoint is Qwen3.5, Gemma 4 (E2B, E4B) or LFM2.5-VL: --hf-dir's
-config.json says which, and with it the processor, the pixels' layout, the
-template's image placeholder and the stop tokens (Model, make_pixels).
+The checkpoint is Qwen3.5, North-Micro-Vision, Gemma 4 (E2B, E4B) or
+LFM2.5-VL: --hf-dir's config.json says which, and with it the processor, the
+pixels' layout, the template's image placeholder and the stop tokens (Model,
+make_pixels). North's pixels are Qwen's, and so is its budget.
 Qwen3.5's budget is --max-pixels, Gemma 4's and LFM2.5-VL's --max-tokens
 (LFM2.5-VL's in the engine's sense, tiles and thumbnail together:
 ref_lfm2_vision.layout).
@@ -337,17 +338,33 @@ class Model:
         # loaded straight onto the device: a float32 4B is 18 GB, more than the host may spare;
         # through the host when the venv has no accelerate, which device_map needs
         dt = {"f32": torch.float32, "bf16": torch.bfloat16}[dtype]
+        cfg = json.load(open(os.path.join(hf_dir, "config.json")))
+        # North's config asks for its Conv3d patch embedding as a Linear, the
+        # same arithmetic; {} keeps the Conv3d. Its text rotary is run as
+        # transformers 5.16.0 writes it, whatever is installed
+        # (pinfer_tools/ref_cohere.py, use_516_rotary, says why)
+        kw = dict(fusion_config={}) if cfg.get("model_type") == "cohere_compass" else {}
+        if kw:
+            from pinfer_tools import ref_cohere
+            ref_cohere.use_516_rotary()
         try:
             self.model = AutoModelForImageTextToText.from_pretrained(
-                hf_dir, dtype=dt, device_map=device).eval()
+                hf_dir, dtype=dt, device_map=device, **kw).eval()
         except ValueError:
             self.model = AutoModelForImageTextToText.from_pretrained(
-                hf_dir, dtype=dt).to(device).eval()
+                hf_dir, dtype=dt, **kw).to(device).eval()
         self.tag = "transformers %s%s" % (dtype, "" if device == "cuda" else " on " + device)
-        cfg = json.load(open(os.path.join(hf_dir, "config.json")))
         self.gemma = cfg.get("model_type") == "gemma4"
         self.lfm2 = cfg.get("model_type") == "lfm2_vl"
-        if self.lfm2:
+        # generate() pads with this; the stop tokens' second where there is one
+        self.pad_gen = None
+        if cfg.get("model_type") == "cohere_compass":
+            # Cohere's turn tokens: one stop, and a <PAD> of its own
+            self.merge = cfg["vision_config"]["spatial_merge_size"]
+            self.stop = [self.tok.convert_tokens_to_ids("<|END_OF_TURN_TOKEN|>")]
+            self.pad_gen = self.tok.convert_tokens_to_ids("<PAD>")
+            self.pad_tok, self.pad_id = "<|IMAGE_PAD|>", cfg["image_token_id"]
+        elif self.lfm2:
             # the template writes <image>; the processor widens it to the run
             # between <|image_start|> and <|image_end|> (Lfm2VlProcessor)
             self.merge = cfg["downsample_factor"]
@@ -416,7 +433,8 @@ class Model:
         kw = dict(do_sample=True, temperature=1.0, top_p=1.0, top_k=0) if sample else dict(do_sample=False)
         with t.no_grad():
             g = self.model.generate(**x, max_new_tokens=max_new, eos_token_id=self.stop,
-                                    pad_token_id=self.stop[1], repetition_penalty=1.0, **kw)
+                                    pad_token_id=self.stop[1] if self.pad_gen is None
+                                    else self.pad_gen, repetition_penalty=1.0, **kw)
         new = g[0, x["input_ids"].shape[1]:].tolist()
         stopped = bool(new) and new[-1] in self.stop
         return new, stopped

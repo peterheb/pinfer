@@ -138,6 +138,11 @@ typedef struct pn_model {
      * in bind(); core's final norm honours it either way. Only the hidden-width
      * norms are grouped; a per-head q/k norm never is. */
     uint32_t norm_groups;
+    /* Whether core's final norm is a LayerNorm with no bias - the mean taken
+     * out, then the scale - rather than an RMSNorm. Cohere's every norm is
+     * one (arch/cohere.c sets it in bind); rms_eps is its epsilon all the
+     * same. 0 for every other family. */
+    int      final_ln;
     pn_layer_geom geom[PN_MAX_LAYERS];
     pn_rope_spec  rope[PN_MAX_ROPE];
     uint32_t n_rope;
@@ -221,6 +226,10 @@ typedef struct pn_model {
      * has an axis for each) or the next positions in line like any other
      * token (Gemma 4, whose rope has one). From the rope_mrope_* params. */
     int      img_grid;
+    /* DeepStack (North): an image brings this many more sets of rows, and
+     * set l is added to the residual stream at its tokens after text layer
+     * l. 0 for an image that is only its input rows. From image.deep. */
+    uint32_t img_deep;
 
     /* The image encoder, when the file carries one (its v.* params and
      * tensors) and its arch knows how to run it; NULL otherwise, and then
@@ -350,6 +359,7 @@ typedef struct {
     uint32_t at, n, gh, gw;
     uint64_t digest;
     float   *rows;
+    float   *deep;           /* [m->img_deep][n][hidden], the context's own copy too */
 } pn_ctx_image;
 
 typedef struct pn_ctx {
@@ -549,6 +559,11 @@ typedef struct {
     uint32_t n, gh, gw;   /* image tokens = gh*gw; the MERGED grid, row-major */
     float   *rows;        /* [n][m->hidden]: what the text model reads at the pad tokens */
     uint64_t digest;      /* of the pixels the encoder actually saw, for the prefix cache */
+    /* DeepStack's rows, [n_deep][n][m->hidden]: set l goes into the residual
+     * stream at the pad tokens after text layer l (m->img_deep). NULL and 0
+     * for an encoder without it. */
+    uint32_t n_deep;
+    float   *deep;
 } pn_image_embeds;
 int  pn_model_has_vision(const pn_model *m);
 int  pn_vision_encode(pn_model *m, const pn_image *img, pn_image_embeds *out); /* 0 ok */
@@ -735,7 +750,8 @@ void pn_geglu_tanh(pn_ctx *c, float *a, const float *b, size_t n); /* a = gelu(a
  * bias in core/forward.c, which a recipe-2 decision head uses too). A ViT's
  * norms are LayerNorms - the mean taken out, then a scale and a bias - and
  * its MLP is a plain GELU between two biased linears, not a gated one. */
-/* out[r] = (x[r] - mean) / sqrt(var + eps) * w + b, for `rows` rows of n */
+/* out[r] = (x[r] - mean) / sqrt(var + eps) * w + b, for `rows` rows of n;
+ * b NULL is no bias (Cohere's norms) */
 void pn_layernorm(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
                   const pn_tensor *b, uint32_t rows, uint32_t n, float eps);
 void pn_layernorm_row(float *out, const float *x, const float *w, const float *b,

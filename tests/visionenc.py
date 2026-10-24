@@ -29,7 +29,8 @@ With the checkpoint directory as the second argument, two more, which need
 torch and transformers: the preprocessing against transformers' own
 processor (its PIL path, the one this venv can run; the fast one needs
 torchvision), and the reference tower against Qwen3_5VisionModel in float32
-on the processor's own pixels.
+on the processor's own pixels (CohereCompassVisionModel for North, whose
+DeepStack sets, deep0.., are stages here and are checked the same way).
 
 An LFM2.5-VL file (check_lfm2) is checked the same way crop by crop, and its
 whole run of rows - tiles, thumbnail and the markers between them - as one
@@ -144,7 +145,8 @@ def check(model, image, visenc, W, Whf):
     ph, pw = (st["pixels"].shape[0] // W.cfg["patch"], st["pixels"].shape[1] // W.cfg["patch"])
     m, L = W.cfg.get("merge") or W.cfg["pool"], W.cfg["n_layers"]
     stages = ["patches", "embed", "block0", "block%d" % (L // 2), "block%d" % (L - 1)] \
-        + (["pooled"] if "pool" in W.cfg else []) + ["merged"]
+        + (["pooled"] if "pool" in W.cfg else []) \
+        + ["deep%d" % k for k in range(len(W.cfg.get("deep") or ()))] + ["merged"]
     print("%s: %dx%d -> %dx%d tokens" % (name, rgb.shape[1], rgb.shape[0], pw // m, ph // m))
     with tempfile.TemporaryDirectory() as d:
         gh, gw, dig, got = run_c(visenc, model, image, d)
@@ -184,11 +186,17 @@ def against_transformers(hf_dir, images, cfg):
     from transformers import AutoConfig
     from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import \
         Qwen2VLImageProcessorPil
-    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
     torch.set_num_threads(max(1, os.cpu_count() or 1))
-    vc = AutoConfig.from_pretrained(hf_dir).vision_config
+    full = AutoConfig.from_pretrained(hf_dir)
+    if full.model_type == "cohere_compass":
+        from transformers.models.cohere_compass.modeling_cohere_compass import \
+            CohereCompassVisionModel as VisionModel
+    else:
+        from transformers.models.qwen3_5.modeling_qwen3_5 import \
+            Qwen3_5VisionModel as VisionModel
+    vc = full.vision_config
     vc._attn_implementation = "eager"
-    tower = Qwen3_5VisionModel(vc).float().eval()
+    tower = VisionModel(vc).float().eval()
     Whf = R.HfVision(hf_dir, cfg["min_tokens"], cfg["max_tokens"])
     sd = {}
     for n in Whf.st.index:
@@ -219,14 +227,21 @@ def against_transformers(hf_dir, images, cfg):
             continue
         pa = diff(mine, pv)[0]
         with torch.no_grad():
-            ref = tower(torch.from_numpy(pv).float(), torch.from_numpy(thw)).pooler_output.numpy()
+            o = tower(torch.from_numpy(pv).float(), torch.from_numpy(thw))
+        ref = o.pooler_output.numpy()
         folded = pv.reshape(pv.shape[0], 3, Whf.cfg["temporal"], -1)[:, :, 0].reshape(pv.shape[0], -1)
-        a, r = diff(R.Tower(Whf).forward(folded, ph, pw), ref)[:2]
+        st = {}
+        a, r = diff(R.Tower(Whf).forward(folded, ph, pw, st), ref)[:2]
+        # DeepStack's sets, each against transformers' own
+        for k, d in enumerate(getattr(o, "deepstack_features", None) or ()):
+            r = max(r, diff(st["deep%d" % k], d.numpy())[1])
         ok = pa < 1e-6 and r < 1e-4
         bad += not ok
         print("  %s: pixels max abs %.1e against the processor; tower max abs %.3e "
-              "max rel %.3e against Qwen3_5VisionModel fp32%s"
-              % (os.path.basename(image), pa, a, r, "" if ok else "  FAIL"))
+              "max rel %.3e against %s fp32%s"
+              % (os.path.basename(image), pa, a, r, VisionModel.__name__
+                 + (" (merged and DeepStack rows)" if Whf.cfg.get("deep") else ""),
+                 "" if ok else "  FAIL"))
     return bad, Whf
 
 

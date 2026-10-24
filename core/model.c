@@ -315,10 +315,13 @@ static int same_rope(const pn_rope_spec *a, const pn_rope_spec *b) {
  * than in three blocks: frequency i is h when i % 3 == 1 and i < 3 * h, w
  * when i % 3 == 2 and i < 3 * w, and t otherwise. That is transformers'
  * Qwen3_5TextRotaryEmbedding.recomposition_frequencies, and it gives h and w
- * each a spread of wavelengths rather than one end of the band. Qwen2-VL's
- * contiguous blocks are a layout no file here uses, so a file asking for
- * them is refused rather than read as this one. Absent params leave every
- * axis 0, a plain rope. */
+ * each a spread of wavelengths rather than one end of the band. North's
+ * sliding layers deal Qwen3-VL's 24 t, 20 h and 20 w of 64 the same way
+ * (transformers 5.16.0's CohereCompassRotaryEmbedding; convert.py,
+ * convert_cohere_hf, has why not 5.17.0's). Qwen2-VL's contiguous blocks
+ * are a layout no file here uses, so a file asking for them is refused
+ * rather than read as this one. Absent params leave every axis 0, a plain
+ * rope. */
 static void rope_mrope(const pn_model *m, pn_rope_spec *s) {
     uint32_t st = pn_param_u32_or(m, "rope_mrope_t", 0);
     uint32_t sh = pn_param_u32_or(m, "rope_mrope_h", 0);
@@ -469,6 +472,12 @@ void pn_model_load(pn_model *m, const char *path) {
         m->img_end = (int32_t)end;
     }
     m->img_grid = pn_has_param(m, "rope_mrope_t");
+    /* DeepStack's sets, each added after a text layer; the last layer is
+     * kept clear, since it may compute only the columns read (pn_first_out) */
+    m->img_deep = pn_param_u32_or(m, "image.deep", 0);
+    if (m->img_deep && (m->img_pad < 0 || m->img_deep >= m->n_layers))
+        pn_die("%s: %u DeepStack sets for a %u-layer model%s", path, m->img_deep,
+               m->n_layers, m->img_pad < 0 ? " with no image tokens" : "");
 
     m->tok = pn_tok_load((const char *)m->map + m->hdr.tok_off, m->hdr.tok_size,
                          m->pretok_id);

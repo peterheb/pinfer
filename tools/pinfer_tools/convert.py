@@ -424,9 +424,39 @@ def is_sentencepiece_bpe(tj):
                              and (pre.get("pattern") or {}).get("String") == " ")))
 
 
+# Cohere's two Splits, as North's tokenizer.json writes them. The engine's
+# flavour is these two regexes and nothing near them, so they are matched
+# whole: o200k's alternation also holds "'s|'t|'re" and "\p{N}{1,3}", and a
+# test by fragment would take it for LFM2's.
+COHERE_DIGITS = r"\d{1,3}(?=(?:\d{3})*\b)"
+O200K = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+         r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+         r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+         r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+         r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+
+
+def is_cohere_pretok(tj):
+    """Split(COHERE_DIGITS) then Split(O200K), both Isolated, then a
+    ByteLevel that only maps bytes, and no normalizer (core/tokenizer.c,
+    PN_PRETOK_COHERE)."""
+    pre = tj.get("pre_tokenizer") or {}
+    st = pre.get("pretokenizers") if pre.get("type") == "Sequence" else None
+    if tj.get("normalizer") or not st or len(st) != 3:
+        return False
+    def split(s, rx):
+        return (s.get("type") == "Split" and (s.get("pattern") or {}).get("Regex") == rx
+                and s.get("behavior") == "Isolated" and not s.get("invert"))
+    return (split(st[0], COHERE_DIGITS) and split(st[1], O200K)
+            and st[2].get("type") == "ByteLevel" and not st[2].get("use_regex")
+            and not st[2].get("add_prefix_space"))
+
+
 def pretok_from_json(tj, path):
     if is_sentencepiece_bpe(tj):
         return tokblob.PRETOK_GEMMA
+    if is_cohere_pretok(tj):
+        return tokblob.PRETOK_COHERE
     pre = tj.get("pre_tokenizer") or {}
     stages = pre.get("pretokenizers", []) if pre.get("type") == "Sequence" else [pre]
     kinds = [s.get("type") for s in stages]
@@ -580,6 +610,8 @@ def chat_id_for(arch, model_type, name, vocab_names, granite_family=False,
         return tokblob.CHAT_GEMMA4
     if arch == "qwen35":
         return arch_qwen35.chat_id(template, name)
+    if arch == "cohere":
+        return tokblob.CHAT_COHERE
     # K2-Horizon writes ChatML's shape with its own spellings - <|ifm|im_start|>
     # rather than <|im_start|> - so no vocabulary test below can find it, and
     # falling through to CHAT_CHATML would render scaffolding this model has
@@ -2316,10 +2348,12 @@ def add_qwen35_vision(b, path, opt, cfg, src):
         dims = (rows, cols) if rows > 1 else (cols,)
         b.tensor(e.name, ty, dims, _vision_producer(src, e, ty))
     g = arch_qwen35.vision_geometry(cfg)
-    log("  vision: %d blocks, hidden %d, %d heads, MLP %d -> %d, merger -> %d; "
-        "%s (patch %s, merger %s); budget %d image tokens"
+    log("  vision: %d blocks, hidden %d, %d heads, MLP %d -> %d, merger -> %d%s; "
+        "%s (patch %s, mergers %s); budget %d image tokens"
         % (g["n_layers"], g["hidden"], g["n_heads"], g["intermediate"],
-           params["v.intermediate"], g["out_hidden"], pnf.TYPE_NAMES[opt.vision],
+           params["v.intermediate"], g["out_hidden"],
+           ", DeepStack after blocks %s" % g["deep"] if g["deep"] else "",
+           pnf.TYPE_NAMES[opt.vision],
            pnf.TYPE_NAMES[_vision_type(arch_qwen35.V_PATCH, opt)],
            pnf.TYPE_NAMES[_vision_type(arch_qwen35.V_MERGER, opt)], budget))
 
@@ -2335,6 +2369,10 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
     tj = json.load(open(os.path.join(path, "tokenizer.json")))
     tc = arch_qwen35.text_config(cfg)
     check_rope_type(tc, path)
+    if "vision_config" in cfg and arch_qwen35.vision_geometry(cfg)["deep"]:
+        raise SystemExit("qwen35: a vision tower with DeepStack layers %s, whose rows "
+                         "this text model has nowhere to add"
+                         % arch_qwen35.vision_geometry(cfg)["deep"])
     vocab = arch_qwen35.real_vocab(tokenizer_json=tj)
     untied = arch_qwen35.HF_NAMES["lm_head"] in src.index
     plan = arch_qwen35.plan_hf(cfg, vocab, has_lm_head=untied)
@@ -2469,6 +2507,176 @@ def convert_qwen35_gguf(g, path, out_path, opt):
     g.close()
 
 
+# ------------------------------------------------------------- cohere ----
+
+# The context the file allows: the card's "LM Backbone context window | 128K
+# tokens". The config's max_position_embeddings says 500000, which nothing
+# on the card claims; the card also says multimodal prompts were trained and
+# validated to 8K only.
+COHERE_MAX_SEQ = 131072
+
+
+def convert_cohere_hf(path, out_path, opt, cfg, src):
+    """North-Micro-Vision-Instruct: Cohere's Command A+ text model, which
+    arch/cohere.c runs, under Qwen3.5's vision tower with Qwen3-VL's
+    DeepStack mergers (add_qwen35_vision).
+
+    Two things are done to the checkpoint on the way in:
+      * logit_scale, 0.25, is folded into the final norm's weight: the norm
+        has no bias, so scaling its weight scales the head's input, which is
+        the logits scaled; a power of two, so the fold is exact in float32;
+      * the embedding keeps the tokenizer's 255033 rows of its 262144. No
+        token id reaches the other 7111, which sit near the mean of the rest
+        (cosine 0.95); transformers fp32 gives them 1.0e-5 of the softmax on
+        average over 16384 positions of WikiText (0.97% at the worst one),
+        probability the head no longer hands out.
+
+    The sliding layers' rotary is the plain band, with an image token's
+    t, h and w positions dealt over it as Qwen3-VL deals them (the config's
+    `mrope_interleaved: true`, sections [24, 20, 20]), which is Qwen3.5's
+    layout (core/model.c, rope_mrope). That is transformers 5.16.0, the
+    version the card pins. 5.17.0 ignores the flag and turns lane k at a
+    reordered frequency ("we prerotate on the hw dim"), text included, and
+    the checkpoint was not trained that way: in transformers fp32 the eight
+    WikiText slices read 2.760 nats a token under 5.16.0 and 3.397 under
+    5.17.0 (t -18.98 over the slices), the 419 questions 80.4% right against
+    69.7%, and a request for a box gets four numbers under 5.16.0 and a
+    number repeated to the token limit under 5.17.0 (README, North)."""
+    tc = cfg["text_config"]
+    where = os.path.join(path, "config.json")
+    n_layers, hidden = int(tc["num_hidden_layers"]), int(tc["hidden_size"])
+    n_heads, n_kv = int(tc["num_attention_heads"]), int(tc["num_key_value_heads"])
+    head_dim, inter = hidden // n_heads, int(tc["intermediate_size"])
+    window, scale = int(tc["sliding_window"]), float(tc["logit_scale"])
+    kinds = {"full_attention": 0, "sliding_attention": 1}
+    layer_types = tc["layer_types"]
+    rp = tc.get("rope_parameters") or {}
+    slid = rp.get("sliding_attention") or {}
+    sec = list(slid.get("mrope_section") or ())
+    # Everything arch/cohere.c does not do is refused rather than dropped.
+    bad = []
+    if tc.get("head_dim", head_dim) != head_dim:
+        bad.append("head_dim %s is not hidden / heads" % tc.get("head_dim"))
+    if tc.get("hidden_act") != "silu":
+        bad.append("hidden_act %r is not SwiGLU's silu" % tc.get("hidden_act"))
+    if tc.get("attention_bias"):
+        bad.append("attention_bias")
+    if not tc.get("tie_word_embeddings", True) or src.has("lm_head.weight"):
+        bad.append("an lm_head of its own")
+    if len(layer_types) != n_layers or set(layer_types) - set(kinds):
+        bad.append("layer_types %s" % sorted(set(layer_types)))
+    if rp.get("full_attention") is not None:
+        bad.append("a rope on the full-attention layers")
+    if slid.get("rope_type", "default") != "default" or "rope_theta" not in slid:
+        bad.append("a sliding rope of type %r" % slid.get("rope_type"))
+    if len(sec) != 3 or sum(sec) * 2 != head_dim:
+        bad.append("mrope_section %r over a %d-lane head" % (sec, head_dim))
+    if not slid.get("mrope_interleaved"):
+        bad.append("mrope_section %r in contiguous blocks, not interleaved" % (sec,))
+    if tc.get("pooling") is not None:
+        bad.append("pooling %r, a classifier's" % tc.get("pooling"))
+    if bad:
+        raise SystemExit("%s: cohere: %s" % (where, "; ".join(bad)))
+    sec_t, sec_h, sec_w = sec
+
+    tj = json.load(open(os.path.join(path, "tokenizer.json")))
+    vocab = arch_qwen35.real_vocab(tokenizer_json=tj)
+    name = opt.name or cfg.get("_name_or_path") or os.path.basename(os.path.abspath(path))
+    keep_vision = opt.vision is not None and arch_qwen35.has_vision(src.index)
+    log("%s: %d layers, hidden %d, %d/%d heads x %d, ffn %d, vocab %d of %d rows, "
+        "window %d" % (name, n_layers, hidden, n_heads, n_kv, head_dim, inter, vocab,
+                       int(tc["vocab_size"]), window))
+    log("  %d sliding layers (rope theta %.0f, t/h/w %d/%d/%d interleaved), %d full "
+        "(no rope); logit_scale %g into final_norm"
+        % (layer_types.count("sliding_attention"), slid["rope_theta"], sec_t, sec_h, sec_w,
+           layer_types.count("full_attention"), scale))
+    tok_blob, id_str, pretok = tokenizer_from_json(os.path.join(path, "tokenizer.json"), vocab)
+
+    b = Build("cohere", name, opt.wtype, pnf.SRC_BF16, opt)
+    b.u32("n_layers", n_layers)
+    b.u32("hidden", hidden)
+    b.u32("vocab", vocab)
+    b.u32("max_seq_len", opt.max_seq or COHERE_MAX_SEQ)
+    b.f32("rms_eps", float(tc["layer_norm_eps"]))      # the LayerNorm's
+    b.u32("tie_embeddings", 1)
+    b.u32("tok.pretok", pretok)
+    chat = chat_id_for("cohere", "", name, ())
+    b.u32("tok.chat", chat)
+    log("  chat template: %s" % tokblob.CHAT_NAMES[chat])
+    # The template writes <BOS_TOKEN> itself, and the tokenizer adds nothing
+    # (add_bos_token false), so transformers feeds a raw prompt bare. The
+    # file's tok.bos is what a raw prompt gets here (ppl, --raw,
+    # /v1/completions), and it is the config's bos, as the other families'
+    # is. In transformers fp32 it helps where a raw prompt mostly is: over
+    # the first 128 tokens of 16 WikiText passages (the eight slices from
+    # their start and from their middle) it is -0.212 nats a token (t -4.44).
+    # Further in it costs a little: over the eight whole 2048-token slices it
+    # is -0.176 before position 128, +0.027 to 512 and +0.054 after (t 4.96),
+    # +0.034 in all (t 2.39) (README, North).
+    bos = arch_qwen35.token_ids(id_str, ("<BOS_TOKEN>",))
+    if bos != [tc.get("bos_token_id", 2)]:
+        raise SystemExit("%s: <BOS_TOKEN> is %s, the config's bos %s"
+                         % (where, bos, tc.get("bos_token_id")))
+    stops = b.stop_tokens(bos[0], hf_stop_tokens(tc, path, id_str))
+    log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
+    b.u32("n_heads", n_heads)
+    b.u32("n_kv_heads", n_kv)
+    b.u32("head_dim", head_dim)
+    b.u32("intermediate", inter)
+    b.u32("sliding_window", window)
+    b.f32("rope_theta_sliding", float(slid["rope_theta"]))
+    for l, t in enumerate(layer_types):
+        b.u32("l%d.kind" % l, kinds[t])
+    if keep_vision:
+        b.u32("image.pad", cfg["image_token_id"])
+        b.u32("image.start", cfg["vision_start_token_id"])
+        b.u32("image.end", cfg["vision_end_token_id"])
+        b.u32("image.deep", len(arch_qwen35.vision_geometry(cfg)["deep"]))
+        b.u32("rope_mrope_t", sec_t)
+        b.u32("rope_mrope_h", sec_h)
+        b.u32("rope_mrope_w", sec_w)
+        b.u32("rope_mrope_interleaved", 1)
+    else:
+        log("  dropping the vision tower")
+
+    head = opt.embed if opt.embed is not None else \
+        opt.lmhead if opt.lmhead is not None else opt.head_default()
+    T = "model.language_model."
+
+    def add(our, src_name, type_, rows, cols, scale=1.0):
+        type_ = opt.pick(our, type_, cols)
+        shape = src.shape(src_name)
+        got = (shape[0], shape[1]) if len(shape) > 1 else (1, shape[0])
+        if got != (rows, cols):
+            raise SystemExit("%s: shape %s != expected [%d,%d]" % (src_name, got, rows, cols))
+        dims = (rows, cols) if rows > 1 else (cols,)
+        b.tensor(our, type_, dims, st_producer(src, src_name, rows, cols, type_,
+                                               scale=scale, qw=opt.qw(our)))
+
+    emb = T + "embed_tokens.weight"
+    if src.shape(emb)[0] < vocab or src.shape(emb)[1] != hidden:
+        raise SystemExit("%s: shape %s, expected at least [%d,%d]"
+                         % (emb, src.shape(emb), vocab, hidden))
+    head = opt.pick("embedding", head, hidden)
+    b.tensor("embedding", head, (vocab, hidden),
+             st_producer(src, emb, vocab, hidden, head, qw=opt.qw("embedding")))
+    for l in range(n_layers):
+        p, o = T + "layers.%d." % l, "l%d." % l
+        add(o + "attn_norm", p + "input_layernorm.weight", pnf.F32, 1, hidden)
+        add(o + "wq", p + "self_attn.q_proj.weight", opt.wtype, n_heads * head_dim, hidden)
+        add(o + "wk", p + "self_attn.k_proj.weight", opt.wtype, n_kv * head_dim, hidden)
+        add(o + "wv", p + "self_attn.v_proj.weight", opt.wtype, n_kv * head_dim, hidden)
+        add(o + "wo", p + "self_attn.o_proj.weight", opt.wtype, hidden, n_heads * head_dim)
+        add(o + "w_gate", p + "mlp.gate_proj.weight", opt.wtype, inter, hidden)
+        add(o + "w_up", p + "mlp.up_proj.weight", opt.wtype, inter, hidden)
+        add(o + "w_down", p + "mlp.down_proj.weight", opt.wtype, hidden, inter)
+    add("final_norm", T + "norm.weight", pnf.F32, 1, hidden, scale=scale)
+    if keep_vision:
+        add_qwen35_vision(b, path, opt, cfg, src)
+    b.gen(gendefaults.resolve("cohere", chat, name, path))
+    b.write(out_path, tok_blob)
+
+
 # ------------------------------------------------------------------ entry --
 
 class Options:
@@ -2571,6 +2779,10 @@ def detect_arch(cfg):
         return "lfm2"
     if "qwen3_5" in mt or "qwen3_5" in archs:
         return "qwen35"
+    if mt == "cohere_compass":
+        # North-Micro-Vision; the older Command R families (cohere, cohere2)
+        # are other blocks and are not read as this one
+        return "cohere"
     if granite.is_granite(cfg):
         # Granite 4 dense is the llama block with four scalars the converter
         # folds into the weights; granite.py has the algebra.
@@ -2630,5 +2842,6 @@ def convert(src_path, out_path, opt):
     return {"llama": convert_llama_hf, "spark": convert_spark_hf,
             "lfm2": convert_lfm2_hf,
             "qwen35": convert_qwen35_hf,
+            "cohere": convert_cohere_hf,
             "gemma4": convert_gemma4_hf,
             "gemma4-chat": convert_gemma4_chat_hf}[arch](src_path, out_path, opt, cfg, src)

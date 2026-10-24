@@ -6,9 +6,11 @@
         ~/pinfer-models/tmp/eg2-venv/bin/python tests/visionref.py \
         ~/pinfer-models/dl/gemma-4-E2B-it ~/pinfer-models/tmp/gemma-vision/text-e2b
 
-Qwen3.5 or Gemma 4, by the checkpoint's config. Gemma's pictures are at
-fixed points of its own resize (IMAGES_GEMMA), its image tokens take the
-next positions in line, and its rows go in between <|image> and <image|>.
+Qwen3.5, North-Micro-Vision or Gemma 4, by the checkpoint's config. Gemma's
+pictures are at fixed points of its own resize (IMAGES_GEMMA), its image
+tokens take the next positions in line, and its rows go in between <|image>
+and <image|>. North's are Qwen's pictures and Qwen's positions, and its
+tower writes DeepStack's three more sets of rows beside the merged ones.
 
 Needs torch and transformers; tests/visioncheck.py, which make check runs,
 needs neither. For each case this writes what transformers does with an image
@@ -36,7 +38,9 @@ same checkpoint is what it is compared with at a tight tolerance.
 .emb layout, little-endian: "PNIE", u32 version (1), u32 n, gh, gw, hidden,
 u64 digest, then n * hidden float32. The digest is FNV-1a 64 over the image's
 u32 width, u32 height and its rgb bytes - the key core/image.c looks the file
-up by.
+up by. Version 2, for a tower with DeepStack, has a u32 count of its sets
+after the digest and that many n * hidden blocks after the rows, in the order
+the text model adds them.
 """
 from __future__ import annotations
 
@@ -132,33 +136,45 @@ def cases():
     ]
 
 
+def is_cohere(hf_dir):
+    return json.load(open(os.path.join(hf_dir, "config.json"))).get("model_type") == "cohere_compass"
+
+
 def processor(hf_dir):
     """AutoProcessor, or the same processor built from its PIL image half
     when torchvision is missing: AutoProcessor also loads the video
-    processor, which needs torchvision, and nothing here is a video."""
+    processor, which needs torchvision, and nothing here is a video. North's
+    is built that way always: its image half is Qwen2-VL's PIL processor,
+    renamed, and only the token spellings differ."""
     from transformers import AutoProcessor, AutoTokenizer
+    cohere = is_cohere(hf_dir)
     try:
+        if cohere:
+            raise ImportError("built by hand")
         return AutoProcessor.from_pretrained(hf_dir)
     except ImportError:
         from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import \
             Qwen2VLImageProcessorPil
-        from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
+        if cohere:
+            from transformers.models.cohere_compass.processing_cohere_compass import \
+                CohereCompassProcessor as Proc
+            names = ("<|IMAGE_PAD|>", "<|VIDEO_PAD|>", "<|VISION_START|>", "<|VISION_END|>")
+        else:
+            from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor as Proc
+            names = ("<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>")
         cfg = json.load(open(os.path.join(hf_dir, "preprocessor_config.json")))
         for k in ("processor_class", "image_processor_type"):
             cfg.pop(k, None)
         tpl = open(os.path.join(hf_dir, "chat_template.jinja")).read()
         tok = AutoTokenizer.from_pretrained(hf_dir)
-        p = Qwen3VLProcessor.__new__(Qwen3VLProcessor)
+        p = Proc.__new__(Proc)
         p.image_processor = Qwen2VLImageProcessorPil(**cfg)
         p.tokenizer = tok
         p.video_processor = None
         p.chat_template = tpl
-        for k in ("image", "video", "vision_start", "vision_end"):
-            pass
-        p.image_token, p.video_token = "<|image_pad|>", "<|video_pad|>"
+        p.image_token, p.video_token, p.vision_start_token, p.vision_end_token = names
         p.image_token_id = tok.convert_tokens_to_ids(p.image_token)
         p.video_token_id = tok.convert_tokens_to_ids(p.video_token)
-        p.vision_start_token, p.vision_end_token = "<|vision_start|>", "<|vision_end|>"
         p.vision_start_token_id = tok.convert_tokens_to_ids(p.vision_start_token)
         p.vision_end_token_id = tok.convert_tokens_to_ids(p.vision_end_token)
         return p
@@ -166,19 +182,22 @@ def processor(hf_dir):
 
 def image_features(model, enc, gemma):
     """Per image: its rows, the vision tower's output that replaces its pad
-    tokens, and the merged or pooled grid (gh, gw) they are in."""
+    tokens, the merged or pooled grid (gh, gw) they are in, and DeepStack's
+    sets for it ([] for a tower without)."""
     if not gemma:
         thw = enc["image_grid_thw"].tolist()
-        feats = model.model.get_image_features(enc["pixel_values"],
-                                               enc["image_grid_thw"]).pooler_output
-        return [(f, g[1] // 2, g[2] // 2) for f, g in zip(feats, thw)]
+        o = model.model.get_image_features(enc["pixel_values"], enc["image_grid_thw"])
+        sizes = [len(f) for f in o.pooler_output]
+        deep = [d.split(sizes) for d in (getattr(o, "deepstack_features", None) or ())]
+        return [(f, g[1] // 2, g[2] // 2, [d[i] for d in deep])
+                for i, (f, g) in enumerate(zip(o.pooler_output, thw))]
     feats = model.model.get_image_features(enc["pixel_values"],
                                            enc["image_position_ids"]).pooler_output
     out = []
     for f, pos in zip(feats, enc["image_position_ids"]):
         pos = pos[pos[:, 0] >= 0]
         pw, ph = int(pos[:, 0].max()) + 1, int(pos[:, 1].max()) + 1
-        out.append((f, ph // 3, pw // 3))
+        out.append((f, ph // 3, pw // 3, []))
     return out
 
 
@@ -192,7 +211,17 @@ def main(hf_dir, out_dir, top=5, n_gen=24):
     os.makedirs(os.path.join(out_dir, "img"), exist_ok=True)
     os.makedirs(os.path.join(out_dir, "emb"), exist_ok=True)
     proc = processor(hf_dir)
-    model = AutoModelForImageTextToText.from_pretrained(hf_dir, dtype=torch.float32).to(dev).eval()
+    # fusion_config: North's config asks for its Conv3d patch embedding as a
+    # Linear, the same arithmetic; {} keeps the Conv3d the others run. And
+    # North's text rotary as transformers 5.16.0 writes it, whatever is
+    # installed (pinfer_tools/ref_cohere.py, use_516_rotary, says why)
+    kw = dict(fusion_config={}) if is_cohere(hf_dir) else {}
+    if is_cohere(hf_dir):
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
+        from pinfer_tools import ref_cohere
+        ref_cohere.use_516_rotary()
+    model = AutoModelForImageTextToText.from_pretrained(hf_dir, dtype=torch.float32,
+                                                        **kw).to(dev).eval()
     cfg = model.config
     gemma = cfg.model_type == "gemma4"
 
@@ -210,7 +239,7 @@ def main(hf_dir, out_dir, top=5, n_gen=24):
         enc = proc(text=[text], images=[pics[n] for n in order], return_tensors="pt").to(dev)
         with torch.no_grad():
             feats = image_features(model, enc, gemma)
-            for n, (f, gh, gw) in zip(order, feats):
+            for n, (f, gh, gw, deep) in zip(order, feats):
                 w, h = pics[n].size
                 f2 = 16 * (3 if gemma else 2)
                 assert (gh, gw) == (h // f2, w // f2), (n, gh, gw, "the processor resized it")
@@ -218,8 +247,10 @@ def main(hf_dir, out_dir, top=5, n_gen=24):
                 f = f.float().cpu().numpy()
                 assert f.shape[0] == gh * gw
                 with open(os.path.join(out_dir, "emb", "%016x.emb" % d), "wb") as fo:
-                    fo.write(b"PNIE" + struct.pack("<IIIIIQ", 1, f.shape[0], gh, gw, f.shape[1], d))
-                    fo.write(np.ascontiguousarray(f, dtype="<f4").tobytes())
+                    hdr = struct.pack("<IIIIIQ", 2 if deep else 1, f.shape[0], gh, gw, f.shape[1], d)
+                    fo.write(b"PNIE" + hdr + (struct.pack("<I", len(deep)) if deep else b""))
+                    for x in [f] + [x.float().cpu().numpy() for x in deep]:
+                        fo.write(np.ascontiguousarray(x, dtype="<f4").tobytes())
             if gemma:       # in line: an image's tokens are positions like any other
                 pos = torch.arange(enc["input_ids"].shape[1])[None].expand(3, -1)
             else:
@@ -238,7 +269,8 @@ def main(hf_dir, out_dir, top=5, n_gen=24):
         # the answer as text, up to the stop: what pinfer prints for it
         greedy = gen[0, len(ids):].tolist()
         stops = {proc.tokenizer.convert_tokens_to_ids(t) for t in
-                 (("<turn|>", "<eos>") if gemma else ("<|im_end|>", "<|endoftext|>"))}
+                 (("<turn|>", "<eos>") if gemma else ("<|END_OF_TURN_TOKEN|>",)
+                  if is_cohere(hf_dir) else ("<|im_end|>", "<|endoftext|>"))}
         cut = next((k for k, t in enumerate(greedy) if t in stops), len(greedy))
         out.append({
             "name": name,
@@ -252,7 +284,7 @@ def main(hf_dir, out_dir, top=5, n_gen=24):
             "greedy_head_text": proc.tokenizer.decode(greedy[:min(cut, 8)]),
         })
         print("%s: %d tokens, %d image(s) %s, greedy %r" % (
-            name, len(ids), len(order), [(gh, gw) for _, gh, gw in feats],
+            name, len(ids), len(order), [(gh, gw) for _, gh, gw, _ in feats],
             proc.tokenizer.decode(gen[0, len(ids):])), file=sys.stderr)
     with open(os.path.join(out_dir, "cases.json"), "w") as f:
         json.dump({"checkpoint": os.path.basename(os.path.abspath(hf_dir)),

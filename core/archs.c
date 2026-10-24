@@ -26,6 +26,9 @@ extern const pn_arch pn_arch_qwen35;
 #ifdef PN_ARCH_GEMMA4
 extern const pn_arch pn_arch_gemma4;
 #endif
+#ifdef PN_ARCH_COHERE
+extern const pn_arch pn_arch_cohere;
+#endif
 
 static const pn_arch *const g_archs[] = {
 #ifdef PN_ARCH_LLAMA
@@ -42,6 +45,9 @@ static const pn_arch *const g_archs[] = {
 #endif
 #ifdef PN_ARCH_GEMMA4
     &pn_arch_gemma4,
+#endif
+#ifdef PN_ARCH_COHERE
+    &pn_arch_cohere,
 #endif
     NULL
 };
