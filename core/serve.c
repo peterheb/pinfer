@@ -1049,7 +1049,13 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
 
     int max_in = (int)c->max_ctx;
     int32_t *toks = pn_alloc((size_t)max_in * sizeof(int32_t));
-    int n = pn_tok_encode(m->tok, text, m->bos_id, toks, max_in);
+    /* A chat template writes its own bos, as the CLI's chat encodes it
+     * (pn_tok_encode): the file's tok.bos is for a raw prompt. Encoded with
+     * it as well, a Llama 3.2 chat opened <|begin_of_text|> twice - 37 prompt
+     * tokens against the CLI's 36 for "Hi", and a different first word - and
+     * Gemma 4's <bos> the same way. */
+    int32_t bos = chat_mode ? -1 : m->bos_id;
+    int n = pn_tok_encode(m->tok, text, bos, toks, max_in);
     int widen = 0;                     /* the images' pads past one each */
     /* each image's one pad widened to its rows; and on a file that takes
      * images, a pad the text itself wrote is a 400 rather than an image
@@ -1115,7 +1121,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     int snap_at = n - 1;
     if (ch && sv->reuse) {
         int32_t *head = pn_alloc((size_t)max_in * sizeof(int32_t));
-        int hn = pn_tok_encode(m->tok, pn_chat_render(ch, 0), m->bos_id, head, max_in);
+        int hn = pn_tok_encode(m->tok, pn_chat_render(ch, 0), bos, head, max_in);
         free(head);
         text = pn_chat_render(ch, 1);
         /* every image is in the transcript, ahead of the generation prompt */
@@ -1139,7 +1145,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         if (m0 && !strcmp(pn_json_str(&d, m0, "role", ""), "system"))
             pn_chat_add(sys, "system", pn_json_str(&d, m0, "content", ""));
         int32_t *head = pn_alloc((size_t)max_in * sizeof(int32_t));
-        int hn = pn_tok_encode(m->tok, pn_chat_render(sys, 0), m->bos_id, head, max_in);
+        int hn = pn_tok_encode(m->tok, pn_chat_render(sys, 0), bos, head, max_in);
         if (hn > 0 && hn < snap_at && !memcmp(head, toks, (size_t)hn * sizeof *head)) snap_at = hn;
         free(head);
         pn_chat_free(sys);
