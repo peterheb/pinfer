@@ -1671,15 +1671,16 @@ same float chains in the same order, so the bits do not move here either
 (embeddings, rerank scores, decisions and image turns come out byte for byte
 the same, decide's `latency_ms` aside). Linux hands a process the tile
 registers only when asked (`arch_prctl`), and a refusal leaves the EVEX
-path; Windows hands them out unasked. Every chunk of two columns or more
-takes the tiles, which led at
-every width measured. On a c7i.xlarge (two cores) the q8_0 files' prefill
-gains 25-94% (qwen3-embedding-0.6b and its reranker, 2 to 512 tokens) and
-74-139% (k2-type-0.9b, d1-3b), and a picture's tower encode is 23-28%
-shorter; on a c8i.xlarge 75-122%, 114-168% and 29-37%. Decode is level, and
-prompt lookup, whose verify pass runs the panel, gains 36-137%. Under the
-tiles the core clocks 17-24% lower on the c7i and 6-21% on the c8i, and its
-SMT sibling with it, while doing twice the work: `backend/avx2/CLIMB.md`,
+path; Windows hands them out unasked, and the `.exe` takes them there too
+(Server 2025 on a c7i: the same bytes, prefill +45-78%). Every chunk of two
+columns or more takes the tiles, which led at every width measured. On a
+c7i.xlarge (two cores) the q8_0 files' prefill gains 25-94%
+(qwen3-embedding-0.6b and its reranker, 2 to 512 tokens) and 74-139%
+(k2-type-0.9b, d1-3b), and a picture's tower encode is 23-28% shorter; on a
+c8i.xlarge 75-122%, 114-168% and 29-37%. Decode is level, and prompt
+lookup, whose verify pass runs the panel, gains 36-137%. Under the tiles the
+core clocks 17-24% lower on the c7i and 6-21% on the c8i, and its SMT
+sibling with it, while doing twice the work: `backend/avx2/CLIMB.md`,
 2026-10-24.
 
 **Qwen3.5** (`arch/qwen35.c`) is the first model here that is not a

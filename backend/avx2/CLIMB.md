@@ -2281,6 +2281,35 @@ sitting of A5, and amx's 633-640 and 802; A6's sitting ran the kernel 25%
 above the first. Comparing within a sitting, interleaved, is what keeps
 these rows honest; a figure carried from one sitting to another is not.
 
+**Windows.** EC2 c7i.xlarge (Xeon 8488C, two cores), Windows Server 2025
+(10.0.26100), fresh and run from user data, the two .exe files `make
+check-win` built on the desktop with llvm-mingw's clang. kcheck.exe: "amx
+chosen; this CPU runs maddubs amx avx512vnni avxvnni", 324 cases by 5
+shapes, 0 values differ. pinfer.exe takes amx by itself (bench's backend
+line). Windows hands a thread the tiles on its first use with nothing
+asked, as libpktito found on Server 2022 and 2025. On the one .exe, under
+PN_I8_DOT=avx512vnni and amx: `pinfer embed` on qwen3-embedding-0.6b over
+the same 12 inputs, `pinfer decide` on k2-type-0.9b over its 120 golden
+request bodies (`latency_ms` taken out) and the greedy turn on
+lfm2.5-vl-450m with the photo come out byte for byte the same, and every
+run exited 0. The turn's text is Linux's to the byte; the embeddings and
+the decisions differ from Linux's under both dots alike, which is the x64
+.exe's C runtime `expf` (README, the Windows build), not the tiles.
+
+`pinfer bench`, two threads, three rounds, A B then B A:
+
+| | avx512vnni | amx | change |
+|---|---|---|---|
+| qwen3-embedding-0.6b, PP 16 | 159.9-166.2 tok/s | 281.3-296.4 | +78.3% |
+| PP 128 | 435.8-455.9 | 711.1-745.4 | +65.6% |
+| PP 512 | 370.0-383.9 | 513.9-552.8 | +45.0% |
+| lfm2.5-vl-450m, the tower's encode | 716.2-731.6 ms | 522.7-745.6 | -24.0% |
+
+One amx encode, 745.6 ms, ran slower than any avx512vnni one; the other two
+took 522.7 and 548.9. `pinfer decide` over the 120 requests: 116.4 s on
+avx512vnni, 60.6 s on amx (1.92x). Another instance and another sitting
+from the Linux c7i's, so the two compare in kind and not in number.
+
 Leads, none of them built:
 
 - The tile loop at 70 cycles a block on the c7i (64 on the c8i) against
