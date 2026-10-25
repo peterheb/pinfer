@@ -2326,3 +2326,538 @@ Leads, none of them built:
 - The towers' attention, which this leaves as it was: AMX-BF16 is on both
   machines, and bf16 changes the arithmetic, so it would need its own
   quality gate.
+
+# 2026-10-24 — AMX for q4_0, q4_k and q6_k's prompt panels
+
+31 of the library's 38 chat files are q4_k (18), q6_k (9) or q4_0 (4),
+and most of the rest of their bytes are q6_k bodies and heads; their
+prompt (a long system prompt, retrieved context, a tool schema, prompt
+lookup's verify pass) runs the zmm panel on a Xeon. The q8_0 tiles above
+are the model: the same pipeline, the same B layout, the same gate. What
+is new is that a tile loads bytes from memory, so a panel's 4- or 6-bit
+weights have to be unpacked to signed bytes in scratch before TILELOADD;
+each unpacked panel then serves every sixteen-column group of the chunk,
+so the unpack is amortised at a long prompt and not at a short one.
+
+Machines as above: EC2 c7i.xlarge (Xeon 8488C) to climb, c8i.xlarge (Xeon
+6975P-C) to confirm, Ubuntu 24.04 and its gcc 13.3, one binary built there,
+PN_I8_DOT alternated in one sitting.
+
+The order to keep is the zmm panel's, because tests/kcheck holds every dot
+path to the plain object's bits (check_dots, which fails on a difference):
+
+- q4_k: `acc = fma((d*sc)*xd, S, acc); acc = fma(-(dmin*m), xs, acc)`, S
+  over nibbles 0..15. ref's form.
+- q4_0: `acc = fma(d*xd, S, acc); acc = fma(-8d, xs, acc)`, S over nibbles
+  0..15: panel_gemm_z's form, which is **not** ref's (ref takes the -8 into
+  S, `fma(d*xd, sum((q-8)*a), acc)`; O2 above, not merged: this backend is
+  exempt from ref's order, exact_exempt). The tiles take the panel's.
+- q6_k: `p = (d*sc_a)*S_a; p = fma(d*sc_b, S_b, p); acc = fma(p, xd, acc)`,
+  ref's form, S over q-32. TDPBSSD is signed by signed, so q-32 goes into
+  B as it is and S_a and S_b come out of the tiles with no -32*sum(a) seed.
+
+Counted at sixteen columns by sixteen rows by 32 inputs, the chains' zmm
+operations a block, all on port 0 beside the tiles (A1's lead): q8_0 48
+(a convert, a multiply, an FMA a column), q4_0 and q4_k 64 (and the min's
+FMA), q6_k 80 (two converts, a multiply, two FMAs). q8_0's loop runs 70
+cycles a block against its 48.
+
+Hypotheses, written before the edit:
+
+| # | hypothesis |
+|---|---|
+| B1 | **q4_0, q4_k and q6_k on the tiles.** amx_q8 becomes amx_gemm, one pipeline whose chain is the type's (above), at T >= 2 like q8_0. The unpack transposes packed bytes and then unmasks: sixteen rows' 32-byte runs go through amx_pack's transpose as they lie in the file, and each B row out of it is one AND (and a shift) away from two B rows, because a q4_k run is two sub-blocks (low nibbles 2j, high 2j+1) and a q4_0 pair of blocks is two blocks' dwords (low nibbles k, high k+16); q6_k is three transposes a half (ql's two runs and qh) and llama.cpp's four runs on dword g of sixteen rows at once, minus 32. So the transposes move half the bytes the unpacked rows would for q4 and three quarters for q6_k. q4_0's scales are q8_0's fp16 run (amx_tr16) and -8 times it; q4_k's and q6_k's are gathered a lane a row (four VPGATHERDDs a super-block), so nothing of theirs is transposed. q6_k's two sums a block are two K = 16 products (A at the block and sixteen bytes on, B its first and last four rows), its C tiles double-buffered (all eight tiles). Predict, against the zmm panel on one c7i thread at T 128 (`tests/gemvbench`, one type at a time): q4_0 and q4_k 1.6-2.0x, q6_k 1.3-1.7x; prefill +40-90% at PP 64-512 on two threads, less at 2048 where attention has grown; decode and every bit level |
+| B2 | **The crossover, per type.** The unpack is paid once a panel and the zmm panel pays its own (pack_panel, scalar), so expect the tiles ahead at T 2 for q4_0 and q4_k as for q8_0; q6_k's unpack is the heaviest (about one group's chains a block), so its crossover may sit above 2. Sweep T 2-128 on each type's matrices and prompts 2-2048; gate each type at the T measured (PN_AMX_T for q8_0 stays 2) |
+| B3 | **q6_k's half-blocks as one K = 32 product into zero-padded B.** The other layout: one A load a block, B twice as long (each half's rows with the other half's four rows zero), two products into two C tiles. Predict no better than B1's two K = 16 products: the B bytes double (2 bytes a weight, out of L1 at 1536 inputs and up) to save one A load of 256 bytes a block |
+| B4 | **One pipeline a panel, not a group.** B1's profile on the c7i (q6_k, qwen3.5-0.8b's matrices, T 128, one thread): 65% of amx_gemm's samples in the steady loop, 18% in its fill (the first four blocks' products and stores before the first chains run) and 9% in its drain (the last three blocks' chains, where gcc spills), and 7% in the unpack. The pipeline fills and drains once for each group of sixteen columns, eight times a panel at T 128. Run the panel's groups through one pipeline instead: step i is group i / nb's block i % nb, the products of the next group's first blocks issued while the chains of this group's last ones run, the sixteen accumulators written out and zeroed after a group's last block. The column scales (and sums) are already laid out [group][block][column], so they index by i; nothing changes in what is added in what order, so the bits hold. Predict q6_k +15-25% at T 128 and less at T 32, nothing at T 16 and under (one group); q8_0, q4_0 and q4_k the same in kind |
+| B4b | **B4's bookkeeping by bumped pointers.** B4 as first written (measured below) loses 1.8% on q8_0 at T 128 and 1.1% on q6_k at T 16, and gcc 13's steady loop reloads its group counters from the stack every step (some ten `(%rsp)` loads and stores a pair of steps): a step's A and B addresses rebuilt from the group and block numbers, and its scales from the block number. Carry instead the pointers themselves (A, B, the scales, the column scales and sums), bumped a block a step and rewound at a group's end by a down-counter, so a step costs a few adds and one fused decrement-and-branch on each side. Predict q8_0 back to level with B1 at T 128 and T 16, and q4_0, q4_k and q6_k keeping B4's +5-7% |
+| B5 | **The zmm panel's own unpack on the tiles, the ablation of B1's.** pack_panel (pack_row_q40, pack_row_q4k and pack_row_q6k, a row at a time, q4_k's header through the scalar pn_q4k_scale_min) writes the same B layout (pack_blk's slots are PN_AMX_B's) and the same scales and mins, so the tiles can take its panel as it is, q6_k's -32 added over the packed panel after. Reusing it would drop amx_pack_q40, amx_pack_q4k and amx_pack_q6k. Predict it slower everywhere, and most at small T, where the unpack is most of a panel's time: at T 2 the zmm panel, which pays this unpack, runs q4_k at 5.65 GMAC/s against the tiles' 22 (B2). The bits hold either way |
+| B6 | **One dispatch to the tiles, at the top of the gemm.** The c8i's workloads (below) decode every q4_k and q6_k file 6-15% slower under amx than under avx512vnni, on the same binary, while the c7i's are level and main's amx object is level on the c8i too. The cause is the q6_k branch's own call to the tiles: a copy whose gates never take the tiles decodes as slowly (so nothing the tiles do is it), and the same copy without that call in the q6_k branch decodes level; the q6_k decode loop that gcc 13 lays out beside it has the same 86 instructions in another order, and takes 2.5x the dTLB misses (perf). Take the tiles once, before the q6_k branch and before decode, for every type (amx_takes is false at T 1), so the q6_k branch and the decode dots are main's code again. Predict decode level with avx512vnni on the c8i, and no change to the tiles' prefill on either machine |
+
+Results, in the order measured. The c7i of this sitting clocks higher than
+the one above: 3.76-3.78 GHz on the zmm panel and 3.49-3.57 GHz under the
+tiles (`perf stat` cycles over task-clock, one thread, q4_k and q6_k at
+T 128 and q6_k at T 2), against 3.36 and 2.59 there; its rows compare with
+each other and not with those.
+
+**B1: the kernel.** `tests/gemvbench` one type at a time (its new `type`
+argument), PN_I8_DOT alternated on one binary, A B then B A, one thread,
+T 128, GMAC/s:
+
+| type, over the matrices of | avx512vnni | amx | |
+|---|---|---|---|
+| q4_0, lfm2.5-1.2b | 147.2, 147.0 | 341.4, 333.2 | 2.29x |
+| q4_k, llama-3.2-3b (rowdiv 2) | 127.0, 126.9 | 344.9, 346.6 | 2.72x |
+| q6_k, qwen3.5-0.8b | 156.7, 156.8 | 243.6, 244.8 | 1.56x |
+| q8_0, qwen3-embedding-0.6b, for scale | 152.9, 152.6 | 362.9, 372.5 | 2.41x |
+
+kcheck on the instance: amx chosen, 324 cases by 5 shapes, 0 values
+differ, and the exempt counts (chunk/ref 31968, chunk/col 35121, ...) the
+desktop's to the value. A 1e-3 planted in the q4 chain fails 48 q4_0 and 48
+q4_k cases and nothing else; one planted in the q6_k chain, 48 q6_k cases.
+
+The q4 prediction (1.6-2.0x) came in above, 2.3-2.7x, and q6_k's (1.3-1.7x)
+in, 1.56x. q4_k is the zmm panel's slowest type (127 against 147-157:
+pack_row_q4k decodes each sub-block's 6-bit scale and min with the scalar
+pn_q4k_scale_min) and the tiles' fastest after q8_0. At 3.49 GHz the q6_k
+panel's 244 GMAC/s is 117 cycles a block of 8,192 against the 80 its chains
+take on port 0, q4_k's 346 is 83 against 64, q8_0's 368 is 78 against 48:
+not port-bound. A profile of the q6_k run (perf, amx_gemm's samples by
+address): 65% the steady loop, 18% the pipeline's fill, 9% its drain, 7% the
+unpack (B4, below).
+
+**B2: the crossover.** The same bench from T 2 to 64, two rounds each,
+GMAC/s:
+
+| T | q4_0 1t vnni | amx | q4_k 1t vnni | amx | q6_k 1t vnni | amx | q4_0 2t vnni | amx | q4_k 2t vnni | amx | q6_k 2t vnni | amx |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2 | 10.16, 10.17 | 21.88, 21.96 | 5.65, 5.65 | 22.06, 22.12 | 12.62, 12.65 | 14.61, 14.61 | 19.93, 19.94 | 42.32, 42.55 | 11.20, 11.22 | 39.11, 43.23 | 21.45, 24.42 | 27.89, 27.94 |
+| 4 | 19.08, 19.09 | 43.37, 43.62 | 11.29, 11.30 | 44.10, 44.23 | 24.26, 24.28 | 29.12, 29.28 | 36.46, 37.46 | 79.12, 84.39 | 22.34, 22.36 | 84.19, 84.89 | 47.14, 47.31 | 55.47, 55.88 |
+| 8 | 34.30, 34.34 | 86.80, 86.89 | 21.34, 21.35 | 87.91, 88.33 | 43.09, 43.21 | 58.00, 58.20 | 67.78, 67.82 | 167.69, 167.89 | 42.24, 42.27 | 169.59, 169.63 | 84.24, 84.25 | 109.70, 111.06 |
+| 16 | 58.23, 58.34 | 172.31, 172.68 | 38.44, 38.45 | 174.49, 174.99 | 70.21, 70.31 | 114.25, 114.45 | 113.21, 115.62 | 307.77, 335.43 | 75.03, 76.21 | 301.08, 302.39 | 136.78, 137.85 | 219.38, 221.25 |
+| 32 | 89.30, 89.47 | 270.08, 271.33 | 64.09, 64.12 | 275.39, 276.64 | 103.84, 103.95 | 189.12, 190.34 | 177.19, 177.37 | 464.15, 520.35 | 127.09, 127.32 | 528.48, 531.32 | 201.36, 205.29 | 359.43, 361.18 |
+| 64 | 122.03, 122.06 | 324.53, 327.35 | 96.12, 96.17 | 329.23, 331.26 | 135.99, 136.09 | 241.41, 242.51 | 241.54, 242.22 | 589.11, 635.44 | 190.73, 190.92 | 634.53, 640.65 | 268.79, 269.08 | 452.98, 472.41 |
+
+No crossover above two columns for any type, on one thread or two: at T 2
+the tiles lead q4_0 2.1x, q4_k 3.5-3.9x and q6_k 1.14-1.30x. So the three
+types take the tiles from PN_AMX_T, as q8_0 does, and PN_AMX_T4 and
+PN_AMX_T6 exist only to measure with. q6_k's lead is thin at two to four
+columns, where fourteen or twelve of the group's sixteen chains are
+padding and its unpack is the heaviest.
+
+**B3: rejected.** The zero-padded K = 32 layout as a copy of the tree on the
+instance (pq twice as long, the panel scratch doubled; kcheck 0
+differences), rotated with B1 in one sitting, q6_k, one thread, GMAC/s:
+
+| T | B1, two K = 16 products | B3, one A, zero-padded B |
+|---|---|---|
+| 128 | 243.2-245.1 | 227.1-228.6 (-7%) |
+| 32 | 191.3-191.7 | 162.0-162.9 (-15%) |
+| 2 | 14.5-14.7 | 12.9-12.9 (-12%) |
+
+**B4: kept.** Rotated with B1, three rounds, one thread, GMAC/s, two
+sittings (the second rows of q8_0 and q6_k from the second):
+
+| type | T | B1 | B4 | |
+|---|---|---|---|---|
+| q6_k | 128 | 235.5-244.9; 243.7-244.2 | 261.2-262.6; 261.7-262.6 | +7.3% |
+| q6_k | 32 | 190.1-191.6 | 192.0-192.3 | +0.5% |
+| q6_k | 16 | 114.1-114.3; 114.1-114.3 | 112.9-113.1; 112.4-113.0 | -1.2% |
+| q4_k | 128 | 345.6-346.9; 345.9-350.3 | 360.1-367.9; 360.2-364.8 | +4.6-5.2% |
+| q4_k | 32 | 274.7-275.9 | 273.7-277.3 | level |
+| q4_0 | 128 | 339.6-342.1 | 343.6-359.3 | +5.0% |
+| q4_0 | 32 | 268.1-269.4 | 268.3-272.5 | level |
+| q8_0 | 128 | 367.5-372.3; 367.5-371.0 | 362.2-369.5; 362.2-365.2 | -1.6% |
+| q8_0 | 32 | 215.6-217.9 | 215.9-217.4 | level |
+| q8_0 | 16 | 121.1-121.9 | 122.2-122.6 | +0.6% |
+
+Less than predicted for q6_k (+7% for +15-25%): what the profile put in the
+fill and drain was mostly not theirs to give back. The prompt it is for,
+`pinfer bench` PP 512 on two threads, B1 and B4 rotated, three rounds,
+tok/s: qwen3.5-0.8b 541.0-542.4 against 562.9-568.0 (+4.6%), llama-3.2-3b
+188.8-192.6 against 197.1-198.7 (+3.3%), lfm2.5-1.2b 550.7-552.7 against
+567.6-568.9 (+2.9%), and q8_0's qwen3-embedding-0.6b 807.1-813.1 against
+811.9-822.3 (+0.6%, the ranges overlapping): the kernel's -1.6% on q8_0
+does not reach its prefill. Kept for the q4 and q6_k files' +3-5%; q6_k's
+-1.2% at one group is the price, on chunks of sixteen columns and fewer.
+
+**B4b: rejected.** Bumped pointers and down-counters for B4's bookkeeping,
+rotated with B1 and B4 in one sitting, one thread, GMAC/s: q8_0 T 128
+350.7-353.2 (B1 367.5-371.0, B4 362.2-365.2), q6_k T 128 252.3-252.7
+(243.7-244.2, 261.7-262.6), q4_k T 128 321.7-326.0 (345.9-350.3,
+360.2-364.8), q6_k T 16 111.5-112.3, q8_0 T 16 121.6-122.2. Worse than B4
+on every row: more pointers live across the loop than gcc 13 has
+registers for.
+
+**A probe at two and four columns.** There the one group's chains are
+fourteen or twelve of padding, run in full. A copy of B4 whose chains and
+outputs stop at the group's fourth column (right only for T <= 4: a timing,
+not a kernel) bounds what trimming them could give. Rotated with B4, three
+rounds, one thread, GMAC/s:
+
+| type | T | avx512vnni | B4 | chains for four columns |
+|---|---|---|---|---|
+| q6_k | 2 | 12.59-12.63 | 14.33-14.51 | 16.61-16.65 (+15%) |
+| q6_k | 4 | 24.19-24.21 | 28.87-29.01 | 32.99-33.07 (+14%) |
+| q4_k | 2 | | 22.10-22.20 | 24.78-24.87 (+12%) |
+| q4_k | 4 | | 44.10-44.12 | 48.17-49.43 (+11%) |
+| q8_0 | 2 | 10.44-10.45 | 15.47-15.61 | 16.19-16.22 (+4%) |
+| q8_0 | 4 | 20.16-20.20 | 30.97-31.17 | 32.19-32.37 (+4%) |
+
+Not built (leads, below).
+
+**B2 on the c8i**, the kernel as shipped (B4), the same sweep to T 128, two
+rounds each, GMAC/s and the ratio of the medians:
+
+| T | q4_0 1t vnni | amx | | q4_k 1t vnni | amx | | q6_k 1t vnni | amx | | q8_0 1t vnni | amx | |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2 | 10.14, 10.19 | 21.48, 22.16 | 2.15x | 5.65, 5.70 | 22.27, 22.43 | 3.94x | 12.53, 12.60 | 15.02, 15.04 | 1.20x | 9.40, 9.44 | 22.40, 22.59 | 2.39x |
+| 4 | 20.28, 20.30 | 42.71, 42.93 | 2.11x | 11.44, 11.47 | 44.02, 44.39 | 3.86x | 23.54, 23.60 | 30.00, 30.24 | 1.28x | 17.72, 17.95 | 44.04, 44.98 | 2.50x |
+| 8 | 36.01, 36.05 | 84.31, 84.73 | 2.35x | 21.51, 21.52 | 84.30, 86.89 | 3.98x | 41.00, 41.21 | 59.84, 59.97 | 1.46x | 34.10, 34.81 | 85.53, 85.64 | 2.48x |
+| 16 | 59.35, 59.67 | 164.98, 167.05 | 2.79x | 38.27, 38.41 | 164.03, 167.79 | 4.33x | 65.84, 65.88 | 117.64, 118.49 | 1.79x | 57.81, 58.52 | 164.70, 167.33 | 2.85x |
+| 32 | 88.12, 88.41 | 230.86, 237.12 | 2.65x | 64.19, 65.13 | 236.12, 237.59 | 3.66x | 95.21, 95.81 | 170.20, 170.69 | 1.78x | 88.34, 92.46 | 236.74, 243.41 | 2.66x |
+| 64 | 115.96, 123.67 | 283.82, 288.93 | 2.39x | 93.14, 98.13 | 279.43, 291.48 | 2.98x | 122.69, 123.17 | 218.38, 223.82 | 1.80x | 124.53, 127.61 | 320.86, 329.88 | 2.58x |
+| 128 | 137.26, 149.13 | 300.03, 309.63 | 2.13x | 122.17, 129.90 | 313.09, 316.88 | 2.50x | 140.84, 144.57 | 247.38, 250.10 | 1.74x | 137.85, 148.01 | 379.70, 382.11 | 2.66x |
+
+| T | q4_0 2t vnni | amx | | q4_k 2t vnni | amx | | q6_k 2t vnni | amx | | q8_0 2t vnni | amx | |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2 | 19.80, 19.80 | 42.04, 42.55 | 2.14x | 10.89, 10.93 | 41.45, 42.10 | 3.83x | 23.49, 23.54 | 28.20, 28.37 | 1.20x | 17.75, 17.88 | 38.39, 38.99 | 2.17x |
+| 4 | 38.76, 39.02 | 84.42, 85.36 | 2.18x | 21.65, 21.73 | 82.82, 82.89 | 3.82x | 44.21, 44.25 | 55.98, 56.62 | 1.27x | 33.91, 34.04 | 74.57, 76.43 | 2.22x |
+| 8 | 69.59, 69.69 | 165.57, 168.82 | 2.40x | 40.38, 40.75 | 146.84, 163.18 | 3.82x | 77.44, 77.53 | 113.52, 113.74 | 1.47x | 64.28, 64.46 | 148.26, 152.12 | 2.33x |
+| 16 | 115.97, 116.56 | 320.03, 320.52 | 2.75x | 73.03, 73.24 | 318.86, 322.62 | 4.39x | 122.49, 124.72 | 220.93, 222.86 | 1.80x | 110.08, 110.46 | 293.64, 296.12 | 2.67x |
+| 32 | 174.29, 175.26 | 443.11, 448.86 | 2.55x | 119.01, 120.86 | 445.26, 447.17 | 3.72x | 183.57, 184.49 | 322.09, 323.24 | 1.75x | 166.75, 167.05 | 432.85, 438.95 | 2.61x |
+| 64 | 228.29, 230.35 | 545.13, 552.56 | 2.39x | 182.40, 182.68 | 550.24, 557.29 | 3.03x | 240.10, 241.76 | 419.80, 427.22 | 1.76x | 228.90, 233.26 | 606.68, 619.86 | 2.65x |
+| 128 | 274.39, 274.96 | 576.16, 606.59 | 2.15x | 241.72, 243.96 | 614.78, 616.22 | 2.53x | 276.74, 277.14 | 481.20, 485.32 | 1.74x | 275.11, 276.88 | 722.81, 725.00 | 2.62x |
+
+No crossover above two columns on the c8i either, so the gates stay at 2.
+
+**The workloads before B6, and the c8i's decode.** The suite below
+(`pinfer bench`, one binary, the dots alternated) ran first on the branch
+before B6, two threads, on the c7i and then the c8i. Prefill came in on both much as the
+final binary's tables further down. Decode did not: after a 512-token
+prompt, 64 tokens, three rounds, tok/s,
+
+| file | c7i avx512vnni | amx | | c8i avx512vnni | amx | |
+|---|---|---|---|---|---|---|
+| lfm2.5-1.2b (q4_0) | 15.2-15.4 | 15.2-15.3 | -0.7% | 19.5 | 19.2-19.5 | -0.5% |
+| qwen3.5-4b (q4_k) | 5.9-6.0 | 5.9-6.0 | -1.7% | 7.3-7.4 | 6.5 | -12.2% |
+| llama-3.2-3b (q4_k) | 7.7 | 7.6-7.7 | -1.3% | 9.3-9.4 | 8.0 | -14.9% |
+| qwen3.5-0.8b (q6_k) | 25.9-26.2 | 26.0-26.1 | 0.0% | 29.2-29.4 | 26.7-27.1 | -7.8% |
+| gemma-4-e2b (q6_k) | 8.9 | 8.8-8.9 | -1.1% | 10.7 | 9.3-9.4 | -12.1% |
+| gemma-4-e4b (q6_k, w_up q4_k) | 4.7 | 4.7 | 0.0% | 5.5-5.6 | 4.9 | -10.9% |
+
+(the c7i's moves are a tenth of a token at bench's one decimal). Decode
+never takes the tiles (amx_takes is false at T 1), so under amx it runs the
+AMX object's own copy of the decode dots. Taken apart on the c8i, each
+variant a copy of the tree built there, rotated with the branch and main,
+three rounds, two threads, PP 16 and TG 64, decode tok/s of llama-3.2-3b and
+qwen3.5-0.8b (the branch: 8.2-8.3 and 27.0-27.8 under amx, 9.4-9.6 and
+29.2-29.6 under avx512vnni; main under amx 9.4-9.6 and 29.1-29.4):
+
+- the gates past any chunk (PN_AMX_T, _T4 and _T6 at 100000), so that no
+  tile is ever touched: 8.2 and 27.3-27.6, as slow. Not the tiles.
+- PN_I8_DOT=amx calling the avx512vnni object's gemm: 9.4 and 29.2-29.6.
+  Not the tiles' permission or the pick.
+- `tests/gemvbench` at T 1, the decode dots alone over llama-3.2-3b's q4_k
+  and q6_k matrices, two threads: level (q4_k 32.7-33.1 GMAC/s under amx,
+  33.0-33.7 under avx512vnni; q6_k 22.8-23.3 and 23.0-23.2). The dots are
+  not slower by themselves; the engine's decode around them is.
+- the AMX object built with -falign-loops=32 or 64: 8.2 and 27.2-27.6, as
+  slow.
+- the q6_k branch without its own call to the tiles (q6_k's prompt back on
+  the zmm panel): 9.4 and 29.2-29.6, level.
+- perf stat around llama-3.2-3b's decode (PP 16, TG 128), two rounds: under
+  amx 304.3G instructions in 243.8-245.7G cycles, under avx512vnni 330.4G in
+  227.8-229.1G; dTLB load misses 25.5-25.6M against 11.9-12.0M, L1 misses
+  614-620M against 452-458M. Sampled every 2,000 dTLB misses, 11,275 fall in
+  pn_avx2_gemm_i8_amx and 4,570 in pn_avx2_gemm_i8_avx512vnni, in their q6_k
+  decode loops, which hold the same instructions in another order.
+
+So B6 (above): one call to the tiles at the top of the gemm.
+
+**B6: kept.** On the c8i, the branch before it, B6 and main rotated, both
+dots, three rounds, two threads, `pinfer bench` PP 16, TG 64, `--draft 0`,
+decode tok/s:
+
+| file | before, avx512vnni | before, amx | B6, avx512vnni | B6, amx | main, amx |
+|---|---|---|---|---|---|
+| llama-3.2-3b (q4_k) | 9.4-9.5 | 8.2 | 9.4-9.5 | 9.7 | 9.5 |
+| qwen3.5-0.8b (q6_k) | 29.2-29.5 | 27.3-27.8 | 29.2-29.5 | 29.8-30.1 | 29.2-29.5 |
+| gemma-4-e2b (q6_k) | 10.9-11.0 | 10.1 | 11.0 | 11.3-11.4 | 11.0 |
+| lfm2.5-1.2b (q4_0) | 19.4-19.6 | 19.7-19.8 | 19.3-19.7 | 19.1-19.6 | 19.5-19.6 |
+
+The q4_k and q6_k files decode under amx at avx512vnni's speed again, and
+2-4% above it: the AMX object's copy of the same source, laid out its own
+way. Prefill under amx, before against B6: PP 512 llama-3.2-3b 170.8-172.0
+against 171.0-171.7, qwen3.5-0.8b 510.9-513.5 against 512.6-515.2,
+lfm2.5-1.2b 509.3-511.7 against 508.8-511.8, level; PP 16 llama-3.2-3b
+92.3-92.5 against 93.1-94.2, qwen3.5-0.8b 261.7-263.8 against 266.6-270.1,
+gemma-4-e2b 103.3-104.4 against 104.8-106.4, lfm2.5-1.2b 258.3-261.2
+against 255.4-257.7, within 2% either way. kcheck on the instance 0 values
+differ, and isacheck passes.
+
+With the tiles taken at the top, gcc 15 on the desktop splits the AMX
+entry: the early return stays and the body moves to a local
+pn_avx2_gemm_i8_amx.part.0 that only the entry calls, which
+tests/isacheck.sh first failed as tile code that is not the entry. It now
+reads a piece of an entry (`.part.N`, `.cold`) as that entry; a disassembly
+doctored so that the plain entry calls the piece, or the avx512vnni entry
+calls amx_gemm, still fails.
+
+**B5: rejected.** The tiles fed by pack_panel, the zmm panel's own unpack
+(a row at a time; q6_k's -32 added over the packed panel after), as a copy
+of the tree on the c7i (kcheck 0 values differ), rotated with the branch
+and with B4 as first built (its unpack picked by a switch on type, not by
+kind), three rounds, one thread, GMAC/s:
+
+| type | T | branch | B4, unpack by type | pack_panel on the tiles |
+|---|---|---|---|---|
+| q4_0 | 2 | 21.71-21.77 | 21.69-21.75 | 7.83-7.86 (-64%) |
+| q4_0 | 16 | 169.46-170.22 | 168.88-170.38 | 61.61-61.80 (-64%) |
+| q4_0 | 128 | 354.14-355.63 | 356.52-357.49 | 235.34-237.22 (-33%) |
+| q4_k | 2 | 21.95-22.01 | 22.08-22.15 | 4.98-5.01 (-77%) |
+| q4_k | 16 | 172.49-172.99 | 172.91-173.34 | 39.56-39.65 (-77%) |
+| q4_k | 128 | 362.02-362.96 | 363.49-366.45 | 182.03-184.11 (-49%) |
+| q6_k | 2 | 14.45-14.50 | 14.46-14.50 | 8.33-8.36 (-42%) |
+| q6_k | 16 | 112.52-112.95 | 112.69-113.11 | 64.98-65.24 (-42%) |
+| q6_k | 128 | 261.03-261.97 | 260.72-261.73 | 208.36-209.39 (-20%) |
+| q8_0 | 16 | 122.14-122.87 | 121.44-122.79 | |
+| q8_0 | 128 | 363.58-368.14 | 367.50-370.00 | |
+
+At two columns the tiles fed this way fall below the zmm panel itself, which
+pays the same unpack (B2's 10.16, 5.65 and 12.6 GMAC/s): the transposes are
+what put the tiles ahead at a short prompt, and at T 128 pack_panel still
+costs the tiles a fifth to a half of their speed. Picking the unpack by kind
+(amx_run), so that gcc 13 keeps no amx_pack_q6k that nothing calls, costs
+0.5-0.7% on three rows, q4_0 at T 128 and q4_k at T 2 and 128 (medians
+354.23 against 356.80, 22.00 against 22.11, 362.80 against 365.35), and
+nothing outside the spread on the other eight: the price of a binary
+tests/isacheck.sh can read.
+
+**B6 on a c7i.** The final binary against the suites' (the branch before
+B6), on the c7i of the final sitting below, the same runs as on the c8i
+(PP 16, TG 64, `--draft 0`, two threads, three rounds; tok/s):
+
+| file | before, avx512vnni | before, amx | B6, avx512vnni | B6, amx |
+|---|---|---|---|---|
+| llama-3.2-3b, decode | 7.4-7.5 | 7.2-7.6 | 7.2-7.5 | 7.1-7.3 |
+| qwen3.5-0.8b, decode | 21.3-25.1 | 24.7-25.2 | 23.7-24.5 | 24.5-25.5 |
+| gemma-4-e2b, decode | 8.3-8.6 | 8.1-8.7 | 8.6-8.8 | 8.5-8.8 |
+| lfm2.5-1.2b, decode | 13.9-14.2 | 13.7-14.1 | 13.4-13.9 | 13.9-14.0 |
+| llama-3.2-3b, PP 16 prefill | | 74.1-75.3 | | 73.3-75.0 |
+| qwen3.5-0.8b, PP 16 prefill | | 209.9-214.1 | | 208.4-212.7 |
+| gemma-4-e2b, PP 16 prefill | | 78.6-83.2 | | 81.5-82.8 |
+| lfm2.5-1.2b, PP 16 prefill | | 208.6-212.4 | | 190.0-210.9 |
+| llama-3.2-3b, PP 512 prefill | | 134.9-137.8 | | 135.0-137.9 |
+| qwen3.5-0.8b, PP 512 prefill | | 284.4-411.8 | | 409.3-413.4 |
+| lfm2.5-1.2b, PP 512 prefill | | 402.8-408.4 | | 396.2-407.0 |
+
+Level before and after, as the first c7i's decode was (the low ends, 284.4
+and 190.0 among them, are single runs of a host that stalls now and then).
+B6's prediction holds on both machines.
+
+**The workloads, the final binary.** `pinfer bench` on one binary built on
+each instance (gcc 13.3; the c7i's build and the c8i's byte for byte the
+same), PN_I8_DOT=avx512vnni against amx, A B then B A on alternate rounds,
+three rounds a row, two threads and then one, in one sitting with nothing
+else running: prefill tok/s at each prompt length (`--draft 0`), then a
+decode check after a 512-token prompt, 64 tokens, prompt lookup left on
+(bench's lookup line is a copy of the prompt, its verify chunks at T 2 to
+16 on the panel). Ranges are low to high over the three runs; the change
+is of the medians. At one thread the four larger files stop at 1024 tokens,
+to end the sitting inside the instance's backstop. The files: lfm2.5-1.2b
+(q4_0), qwen3.5-4b and llama-3.2-3b (q4_k; their w_down, wv and tied head
+q6_k), qwen3.5-0.8b and gemma-4-e2b (q6_k), and gemma-4-e4b (a q6_k body
+whose w_up is q4_k, so each layer's matrices take both kinds of chain).
+
+The c7i is a third one. The second ran slow and uneven from the start
+(qwen3.5-0.8b at PP 16 under amx 164.1, 214.1 and 183.8 tok/s in three
+runs) and went after its byte check. This one clocks 3.15-3.18 GHz on the
+zmm panel and 2.42-2.43 GHz under the tiles (perf, before the sitting, q6_k
+at T 128, one thread), where the first, whose rows are above, held
+3.76-3.78 and 3.49-3.57: a c7i.xlarge is more than one machine, and on
+this kind the tiles gain less (q6_k's panel at T 128 185.0-186.0 GMAC/s
+against the zmm panel's 133.2-133.3 here, 1.39x; 1.56-1.66x on the first).
+
+c7i.xlarge (Xeon 8488C), the third:
+
+| file | PP | | 2t avx512vnni | 2t amx | | 1t avx512vnni | 1t amx | |
+|---|---|---|---|---|---|---|---|---|
+| lfm2.5-1.2b, q4_0 | 2 | prefill | 15.5-15.9 | 24.7-26.4 | +60.8% | 7.5-7.6 | 12.2-12.3 | +60.5% |
+| lfm2.5-1.2b, q4_0 | 4 | prefill | 29.4-29.7 | 52.6-53.8 | +81.1% | 14.2 | 24.4-24.5 | +72.5% |
+| lfm2.5-1.2b, q4_0 | 8 | prefill | 53.2-54.2 | 103.6-107.1 | +95.4% | 25.7-26.1 | 47.6-48.8 | +85.0% |
+| lfm2.5-1.2b, q4_0 | 16 | prefill | 91.5-92.1 | 191.7-210.2 | +128.3% | 44.2-44.5 | 92.5-96.3 | +114.9% |
+| lfm2.5-1.2b, q4_0 | 64 | prefill | 194.1-194.9 | 381.0-391.8 | +97.1% | 95.7-95.9 | 186.9-188.0 | +95.7% |
+| lfm2.5-1.2b, q4_0 | 256 | prefill | 234.9-236.0 | 422.3-428.3 | +80.9% | 117.2-117.4 | 207.7-210.2 | +78.2% |
+| lfm2.5-1.2b, q4_0 | 1024 | prefill | 215.3-217.1 | 366.6-370.3 | +70.0% | 108.2-108.9 | 182.3-184.8 | +69.2% |
+| lfm2.5-1.2b, q4_0 | 2048 | prefill | 193.4-194.6 | 302.2-306.1 | +56.6% | 96.9-97.1 | 153.4-154.0 | +58.1% |
+| qwen3.5-4b, q4_k | 16 | prefill | 18.5 | 50.8-52.4 | +174.6% | 9.1-9.2 | 23.4-23.6 | +159.3% |
+| qwen3.5-4b, q4_k | 64 | prefill | 42.8-43.1 | 87.9-90.7 | +110.7% | 21.1-21.4 | 41.7-42.5 | +99.5% |
+| qwen3.5-4b, q4_k | 256 | prefill | 53.9-54.2 | 95.1-97.1 | +78.5% | 26.9-27.2 | 47.6-47.7 | +76.0% |
+| qwen3.5-4b, q4_k | 1024 | prefill | 52.4-52.6 | 90.4-91.5 | +72.6% | 26.3-26.4 | 45.0-45.9 | +73.5% |
+| qwen3.5-4b, q4_k | 2048 | prefill | 50.1-50.4 | 84.1-84.4 | +67.2% | | | |
+| llama-3.2-3b, q4_k | 16 | prefill | 22.2-22.3 | 73.9-74.6 | +234.1% | 11.0 | 33.1-33.6 | +203.6% |
+| llama-3.2-3b, q4_k | 64 | prefill | 55.9-56.4 | 137.3-139.5 | +147.9% | 27.8-28.0 | 63.8-65.1 | +129.4% |
+| llama-3.2-3b, q4_k | 256 | prefill | 72.8-73.3 | 146.1-146.7 | +101.2% | 36.6-36.7 | 67.5-72.6 | +97.8% |
+| llama-3.2-3b, q4_k | 1024 | prefill | 65.7-66.5 | 119.9-121.6 | +82.8% | 33.3-33.4 | 60.0-60.5 | +81.1% |
+| llama-3.2-3b, q4_k | 2048 | prefill | 58.1-58.6 | 96.3-97.3 | +65.4% | | | |
+| qwen3.5-0.8b, q6_k | 2 | prefill | 29.5-30.0 | 32.4-32.9 | +9.8% | 14.0-14.3 | 15.0-15.1 | +5.6% |
+| qwen3.5-0.8b, q6_k | 4 | prefill | 53.5-56.4 | 62.4-63.0 | +11.4% | 26.8-26.9 | 28.1-29.2 | +7.4% |
+| qwen3.5-0.8b, q6_k | 8 | prefill | 96.6-99.4 | 115.6-118.9 | +21.4% | 43.8-47.1 | 54.6-55.2 | +16.3% |
+| qwen3.5-0.8b, q6_k | 16 | prefill | 147.0-153.1 | 196.5-212.3 | +32.9% | 76.3-77.1 | 89.0-99.9 | +20.2% |
+| qwen3.5-0.8b, q6_k | 64 | prefill | 273.6-285.8 | 376.3-383.1 | +34.6% | 144.3-145.9 | 182.6-190.1 | +30.8% |
+| qwen3.5-0.8b, q6_k | 256 | prefill | 331.0-333.3 | 422.9-424.1 | +27.3% | 163.0-167.6 | 202.5-207.0 | +22.9% |
+| qwen3.5-0.8b, q6_k | 1024 | prefill | 303.6-311.8 | 378.8-385.7 | +23.7% | 154.3-157.4 | 189.7-194.6 | +23.9% |
+| qwen3.5-0.8b, q6_k | 2048 | prefill | 280.1-281.5 | 341.9-346.4 | +21.8% | 140.4-141.7 | 169.1-171.3 | +19.8% |
+| gemma-4-e2b, q6_k | 16 | prefill | 48.4-48.7 | 79.9-82.9 | +68.8% | 23.6-24.0 | 36.8-37.1 | +55.7% |
+| gemma-4-e2b, q6_k | 64 | prefill | 98.4-98.9 | 163.3-165.2 | +65.8% | 48.3-49.2 | 76.8-77.3 | +57.3% |
+| gemma-4-e2b, q6_k | 256 | prefill | 113.4-114.0 | 172.4-174.1 | +53.2% | 58.8-59.4 | 82.7-86.3 | +42.3% |
+| gemma-4-e2b, q6_k | 1024 | prefill | 101.0-103.3 | 142.8-145.1 | +41.2% | 51.8-52.9 | 72.3-73.4 | +38.0% |
+| gemma-4-e2b, q6_k | 2048 | prefill | 88.7-94.8 | 121.6-129.9 | +37.9% | | | |
+| gemma-4-e4b, q6_k + q4_k | 16 | prefill | 16.5-17.5 | 43.3-45.2 | +157.1% | 8.5 | 19.8-20.0 | +132.9% |
+| gemma-4-e4b, q6_k + q4_k | 64 | prefill | 41.2-41.5 | 85.7-86.6 | +108.2% | 20.4-20.6 | 40.0-40.2 | +96.1% |
+| gemma-4-e4b, q6_k + q4_k | 256 | prefill | 51.3-51.9 | 85.8-91.2 | +75.0% | 25.7-26.1 | 44.5-44.7 | +71.5% |
+| gemma-4-e4b, q6_k + q4_k | 1024 | prefill | 46.7-47.9 | 79.7-80.4 | +67.2% | 24.1-24.5 | 39.7-40.4 | +65.8% |
+| gemma-4-e4b, q6_k + q4_k | 2048 | prefill | 45.1-45.7 | 73.5-74.2 | +62.3% | | | |
+| lfm2.5-1.2b, q4_0 | 512 | decode | 13.5-14.0 | 13.7-14.1 | +2.9% | 7.0 | 6.8-7.0 | +0.0% |
+| lfm2.5-1.2b, q4_0 | 512 | prose | 14.6-15.1 | 14.8-15.1 | -1.3% | 7.5-7.6 | 7.5 | -1.3% |
+| lfm2.5-1.2b, q4_0 | 512 | lookup | 36.0-36.5 | 69.9-70.5 | +93.1% | 18.7-18.9 | 36.1-36.5 | +92.1% |
+| qwen3.5-4b, q4_k | 512 | decode | 5.5-5.6 | 5.4-5.7 | +1.8% | 2.7-2.8 | 2.8-2.9 | +0.0% |
+| qwen3.5-4b, q4_k | 512 | prose | 5.9-6.0 | 5.8-5.9 | +0.0% | 3.0 | 3.0 | +0.0% |
+| qwen3.5-4b, q4_k | 512 | lookup | 10.4-10.5 | 27.1-28.3 | +164.8% | 5.4 | 14.2-14.6 | +164.8% |
+| llama-3.2-3b, q4_k | 512 | decode | 7.0-7.2 | 7.1-7.3 | +2.9% | 3.6 | 3.5-3.6 | +0.0% |
+| llama-3.2-3b, q4_k | 512 | prose | 7.4-7.7 | 7.5-7.8 | +1.3% | 3.8-3.9 | 3.8-3.9 | +2.6% |
+| llama-3.2-3b, q4_k | 512 | lookup | 13.9-14.0 | 41.2-42.0 | +199.3% | 7.2-7.3 | 21.7-22.3 | +209.7% |
+| qwen3.5-0.8b, q6_k | 512 | decode | 22.0-24.5 | 21.6-25.0 | +4.2% | 12.5-12.6 | 11.8-12.7 | -5.6% |
+| qwen3.5-0.8b, q6_k | 512 | prose | 25.2-26.4 | 25.5-26.6 | +2.7% | 13.3-13.5 | 13.3-13.9 | +3.0% |
+| qwen3.5-0.8b, q6_k | 512 | lookup | 103.2-106.1 | 140.4-141.9 | +33.9% | 57.0-58.0 | 75.4-76.0 | +32.1% |
+| gemma-4-e2b, q6_k | 512 | decode | 8.1-8.3 | 8.3-8.5 | +1.2% | 4.2-4.3 | 4.2-4.3 | +2.4% |
+| gemma-4-e2b, q6_k | 512 | prose | 8.4-8.5 | 8.5-8.7 | +0.0% | 4.3-4.5 | 4.4-4.5 | +0.0% |
+| gemma-4-e2b, q6_k | 512 | lookup | 36.7-36.9 | 57.5-59.9 | +62.9% | 19.3-19.7 | 30.1-31.6 | +57.9% |
+| gemma-4-e4b, q6_k + q4_k | 512 | decode | 4.4-4.5 | 4.4-4.5 | +2.3% | 2.2-2.3 | 2.2-2.3 | +4.5% |
+| gemma-4-e4b, q6_k + q4_k | 512 | prose | 4.6 | 4.6-4.7 | +0.0% | 2.4 | 2.4 | +0.0% |
+| gemma-4-e4b, q6_k + q4_k | 512 | lookup | 14.0-14.1 | 33.7-34.1 | +141.4% | 7.2-7.3 | 17.1-17.7 | +145.8% |
+
+c8i.xlarge (Xeon 6975P-C):
+
+| file | PP | | 2t avx512vnni | 2t amx | | 1t avx512vnni | 1t amx | |
+|---|---|---|---|---|---|---|---|---|
+| lfm2.5-1.2b, q4_0 | 2 | prefill | 18.4-18.5 | 33.5-33.9 | +82.7% | 8.9-9.0 | 15.7-15.9 | +78.7% |
+| lfm2.5-1.2b, q4_0 | 4 | prefill | 36.5-36.6 | 66.2-66.9 | +81.7% | 17.3-17.4 | 31.4-31.6 | +80.5% |
+| lfm2.5-1.2b, q4_0 | 8 | prefill | 65.0-65.4 | 129.2-130.4 | +98.8% | 31.4-31.6 | 61.6-62.0 | +95.9% |
+| lfm2.5-1.2b, q4_0 | 16 | prefill | 108.8-109.1 | 254.3-257.8 | +134.8% | 53.1-53.2 | 119.6-119.7 | +125.4% |
+| lfm2.5-1.2b, q4_0 | 64 | prefill | 217.4-218.3 | 468.6-473.1 | +116.8% | 107.4-108.4 | 226.7-228.1 | +111.5% |
+| lfm2.5-1.2b, q4_0 | 256 | prefill | 259.4-260.3 | 529.6-530.9 | +104.4% | 129.6-133.2 | 263.2-263.7 | +103.1% |
+| lfm2.5-1.2b, q4_0 | 1024 | prefill | 242.5-246.6 | 461.0-464.2 | +90.4% | 121.3-121.7 | 232.6-233.8 | +91.8% |
+| lfm2.5-1.2b, q4_0 | 2048 | prefill | 217.9-222.4 | 379.9-380.7 | +74.1% | 108.6-109.9 | 189.6-190.5 | +74.1% |
+| qwen3.5-4b, q4_k | 16 | prefill | 23.5 | 64.3-64.4 | +173.6% | 11.5-11.6 | 29.1-29.3 | +153.9% |
+| qwen3.5-4b, q4_k | 64 | prefill | 51.5-52.4 | 109.2-109.9 | +113.0% | 25.4-25.5 | 48.9-52.5 | +106.3% |
+| qwen3.5-4b, q4_k | 256 | prefill | 63.7-65.2 | 119.4-120.9 | +87.3% | 31.5-31.7 | 59.2-59.6 | +88.6% |
+| qwen3.5-4b, q4_k | 1024 | prefill | 61.9-62.0 | 113.3-114.4 | +84.4% | 30.7-30.8 | 57.1-57.4 | +86.0% |
+| qwen3.5-4b, q4_k | 2048 | prefill | 59.1-59.9 | 104.6-105.5 | +77.2% | | | |
+| llama-3.2-3b, q4_k | 16 | prefill | 26.4 | 92.2-93.0 | +250.8% | 12.9-13.0 | 41.4-42.1 | +221.7% |
+| llama-3.2-3b, q4_k | 64 | prefill | 64.2-64.6 | 168.6-168.8 | +161.6% | 31.9-32.0 | 79.2-79.5 | +148.1% |
+| llama-3.2-3b, q4_k | 256 | prefill | 83.2-83.3 | 181.2-182.1 | +118.5% | 41.6 | 89.3-90.7 | +117.5% |
+| llama-3.2-3b, q4_k | 1024 | prefill | 76.2-76.5 | 151.6-151.7 | +98.7% | 38.3-38.4 | 75.7-76.6 | +98.7% |
+| llama-3.2-3b, q4_k | 2048 | prefill | 68.4-69.0 | 122.2-123.2 | +78.8% | | | |
+| qwen3.5-0.8b, q6_k | 2 | prefill | 34.6-34.7 | 41.4-41.6 | +19.3% | 15.6-15.7 | 18.8-18.9 | +19.7% |
+| qwen3.5-0.8b, q6_k | 4 | prefill | 64.5-64.8 | 79.4-79.8 | +23.2% | 29.4-29.5 | 36.3-36.9 | +24.5% |
+| qwen3.5-0.8b, q6_k | 8 | prefill | 111.2-111.8 | 147.9-149.4 | +34.0% | 51.8-52.1 | 68.1-69.2 | +32.7% |
+| qwen3.5-0.8b, q6_k | 16 | prefill | 176.7-176.9 | 263.3-265.0 | +49.2% | 84.7-85.0 | 123.7-124.6 | +45.8% |
+| qwen3.5-0.8b, q6_k | 64 | prefill | 317.5-319.9 | 463.5-465.1 | +46.2% | 158.4-159.8 | 225.9-227.3 | +41.9% |
+| qwen3.5-0.8b, q6_k | 256 | prefill | 368.0-371.1 | 518.3-519.9 | +40.5% | 187.3-188.8 | 261.6-263.9 | +40.1% |
+| qwen3.5-0.8b, q6_k | 1024 | prefill | 349.5-350.6 | 480.3-481.1 | +37.1% | 178.5-178.8 | 245.0-246.7 | +37.4% |
+| qwen3.5-0.8b, q6_k | 2048 | prefill | 320.3-320.6 | 427.0-427.4 | +33.3% | 162.9-163.5 | 219.1-219.5 | +34.2% |
+| gemma-4-e2b, q6_k | 16 | prefill | 55.0-55.1 | 105.2-105.5 | +91.3% | 26.5-26.6 | 46.3 | +74.1% |
+| gemma-4-e2b, q6_k | 64 | prefill | 110.3-110.8 | 197.7-199.3 | +79.6% | 54.7-55.1 | 92.8-93.7 | +70.3% |
+| gemma-4-e2b, q6_k | 256 | prefill | 125.5-130.0 | 214.0-215.1 | +65.9% | 65.4-65.6 | 106.7-106.9 | +63.3% |
+| gemma-4-e2b, q6_k | 1024 | prefill | 111.5-116.8 | 179.8-181.3 | +55.9% | 58.4-59.4 | 91.4-91.7 | +54.3% |
+| gemma-4-e2b, q6_k | 2048 | prefill | 105.5-108.6 | 161.8-162.1 | +49.9% | | | |
+| gemma-4-e4b, q6_k + q4_k | 16 | prefill | 22.1-22.2 | 56.5-56.8 | +155.0% | 10.7 | 25.1-25.3 | +135.5% |
+| gemma-4-e4b, q6_k + q4_k | 64 | prefill | 47.9-49.6 | 98.1-105.1 | +112.6% | 24.4-24.7 | 49.2-49.3 | +100.8% |
+| gemma-4-e4b, q6_k + q4_k | 256 | prefill | 60.1-60.7 | 112.7-113.2 | +86.8% | 30.4 | 55.6-55.8 | +83.6% |
+| gemma-4-e4b, q6_k + q4_k | 1024 | prefill | 55.5-56.5 | 98.3-99.3 | +76.0% | 28.2-28.6 | 49.7-50.0 | +75.4% |
+| gemma-4-e4b, q6_k + q4_k | 2048 | prefill | 53.1-54.1 | 91.5-92.1 | +70.6% | | | |
+| lfm2.5-1.2b, q4_0 | 512 | decode | 18.6-18.9 | 18.7-18.9 | -0.5% | 9.7-9.8 | 9.6-9.7 | +0.0% |
+| lfm2.5-1.2b, q4_0 | 512 | prose | 20.5-20.7 | 20.4-20.5 | -0.5% | 10.6 | 10.5-10.6 | +0.0% |
+| lfm2.5-1.2b, q4_0 | 512 | lookup | 43.6-44.0 | 90.2-91.3 | +107.8% | 22.1-22.2 | 46.4-46.5 | +109.5% |
+| qwen3.5-4b, q4_k | 512 | decode | 7.4-7.5 | 7.5-7.6 | +2.7% | 3.7-3.8 | 3.8 | +2.7% |
+| qwen3.5-4b, q4_k | 512 | prose | 7.8 | 7.9 | +1.3% | 3.9 | 4.0 | +2.6% |
+| qwen3.5-4b, q4_k | 512 | lookup | 13.6-13.7 | 35.3-35.4 | +157.7% | 6.9 | 18.2-18.3 | +163.8% |
+| llama-3.2-3b, q4_k | 512 | decode | 9.4-9.5 | 9.6-9.7 | +2.1% | 4.8 | 4.8-4.9 | +2.1% |
+| llama-3.2-3b, q4_k | 512 | prose | 9.8 | 9.9-10.0 | +1.0% | 5.0 | 5.0-5.1 | +2.0% |
+| llama-3.2-3b, q4_k | 512 | lookup | 16.7-16.8 | 52.6-53.6 | +221.0% | 8.5 | 27.7-27.8 | +227.1% |
+| qwen3.5-0.8b, q6_k | 512 | decode | 28.8-29.0 | 28.9-29.6 | +2.4% | 15.3-15.6 | 15.7-15.9 | +2.6% |
+| qwen3.5-0.8b, q6_k | 512 | prose | 31.4-31.5 | 32.0 | +1.6% | 17.3 | 17.4-17.6 | +1.2% |
+| qwen3.5-0.8b, q6_k | 512 | lookup | 119.6-120.0 | 173.5-174.8 | +45.4% | 62.8 | 94.3-94.8 | +50.6% |
+| gemma-4-e2b, q6_k | 512 | decode | 10.9 | 11.2-11.3 | +3.7% | 5.6 | 5.8 | +3.6% |
+| gemma-4-e2b, q6_k | 512 | prose | 11.1-11.4 | 11.5-11.7 | +3.6% | 5.8 | 6.0-6.1 | +3.4% |
+| gemma-4-e2b, q6_k | 512 | lookup | 42.6-43.0 | 75.0-75.3 | +75.3% | 21.9 | 39.4-39.5 | +79.9% |
+| gemma-4-e4b, q6_k + q4_k | 512 | decode | 5.9 | 6.1 | +3.4% | 3.0 | 3.1 | +3.3% |
+| gemma-4-e4b, q6_k + q4_k | 512 | prose | 6.1 | 6.3 | +3.3% | 3.1 | 3.2 | +3.2% |
+| gemma-4-e4b, q6_k + q4_k | 512 | lookup | 17.8-17.9 | 42.6-42.8 | +139.1% | 9.1 | 22.3-22.4 | +145.1% |
+
+Every run got the dot it asked for and the whole prompt. No crossover at
+any prompt length: at two tokens the tiles lead q4_0 by 61-83% and q6_k
+by 6-20%, on the slow c7i as on the c8i, so the gates stay at 2. The
+thinnest lead anywhere is q6_k's panel at T 2 on this c7i, one thread,
+11.09-11.18 GMAC/s against 10.92-10.96 (the clock below), where the tiles
+clock 25% under the zmm panel. Decode is level on the c7i, and 2-4% ahead
+under amx on the c8i's q4_k and q6_k files (B6); qwen3.5-0.8b's -5.6% at
+one thread on the c7i is two slow amx runs of three, and five rounds more
+after the sitting (PP 16, TG 64) gave 11.9-12.7 tok/s under avx512vnni,
+12.1-12.9 under amx and 12.3-12.8 under amx before B6. Prompt lookup gains
+32-227%.
+
+**The bits, end to end.** kcheck, 324 cases by 5 shapes, 0 values differ:
+with amx chosen on the c8i (gcc 13.3), on the c7i (gcc 13.3, gcc 14.2 and
+clang 18.1.3) and on Windows (below), and on the desktop (gcc 15.2, no AMX)
+for avx512vnni and avxvnni. tests/isacheck.sh passes pinfer and
+tests/kcheck from each of those builds, and the two .exe files
+(llvm-objdump). On each machine, one
+binary, PN_I8_DOT=avx512vnni and amx over the same inputs, the outputs
+compared byte for byte: `pinfer logits --json --top 1000` after a
+6,000-character prompt (1,820 to 1,939 tokens: fourteen or fifteen chunks
+of 128 and a short last group), a 900-character one and a copy request of
+96, and a greedy 48-token turn after the middle prompt and after the copy
+request with prompt lookup on, on all six files: 30 of 30 the same on the
+first c7i (the suites' binary), the second c7i and the c8i (the final
+one), and the three sets of hashes are one.
+
+**The clock.** `perf stat` cycles over task-clock around `tests/gemvbench`,
+one thread, each dot twice:
+
+| type, T, matrices | c7i (the third), avx512vnni | amx | c8i, avx512vnni | amx |
+|---|---|---|---|---|
+| q4_k, T 128, llama-3.2-3b (rowdiv 2) | 3.22-3.25 GHz, 109.5-109.6 GMAC/s | 2.50-2.51, 259.1-261.5 | 3.75-3.78, 131.4 | 2.95-2.96, 303.4-311.1 |
+| q6_k, T 128, qwen3.5-0.8b | 3.24-3.25, 136.2-136.6 | 2.43-2.48, 182.5-189.4 | 3.69-3.74, 141.6-143.1 | 2.94, 244.1-244.3 |
+| q6_k, T 2, qwen3.5-0.8b | 3.17, 10.92-10.96 | 2.38, 11.09-11.18 | 3.71-3.75, 12.35-12.50 | 3.37, 14.74 |
+| q4_0, T 128, lfm2.5-1.2b | 3.19-3.22, 126.3-127.7 | 2.43, 248.1-250.2 | 3.74-3.77, 148.8-148.9 | 2.93, 303.9-309.3 |
+
+**Windows.** EC2 c7i.xlarge (Xeon 8488C, two cores), Windows Server 2025
+(10.0.26100), the branch's .exe files from llvm-mingw's clang 23.1.2, from
+user data with nothing logged in: kcheck.exe picks amx (`this CPU runs
+maddubs amx avx512vnni avxvnni`) and passes, 0 values differ; `pinfer
+bench` with no PN_I8_DOT names amx; the byte check above on lfm2.5-1.2b,
+qwen3.5-0.8b and llama-3.2-3b, 15 of 15 the same under both dots (the
+logits' bytes are not Linux's, the C runtime's expf as before, and five of
+the six greedy turns are Linux's to the byte); every run exited 0; and
+prefill, two threads, three rounds, A B then B A, tok/s:
+
+| file | PP | avx512vnni | amx | |
+|---|---|---|---|---|
+| lfm2.5-1.2b | 128 | 236.9-267.2 | 495.4-575.4 | +114.6% |
+| lfm2.5-1.2b | 512 | 208.6-259.2 | 523.8-539.9 | +108.5% |
+| llama-3.2-3b | 128 | 79.9-82.5 | 176.7-195.0 | +135.6% |
+| llama-3.2-3b | 512 | 77.4-78.3 | 171.8-178.8 | +129.0% |
+| qwen3.5-0.8b | 128 | 283.9-376.7 | 564.4-591.1 | +52.7% |
+| qwen3.5-0.8b | 512 | 305.0-375.8 | 401.0-570.8 | +51.1% |
+
+Another instance and another sitting from the Linux c7i's, so the two
+compare in kind and not in number.
+
+**Leads, not built.**
+
+- *Chains for the columns there are.* Below sixteen columns the pipeline
+  still runs sixteen chains a block, the rest padding. The probe above (the
+  chains cut to four columns) ran q4_k and q6_k 11-15% faster at T 2 and 4,
+  and q8_0 4%: what a group of four or eight columns could keep, for
+  prompt lookup's verify chunks and a prompt's short last group. It wants
+  a chain count fixed per copy of the pipeline (four, eight, sixteen), and
+  q6_k, whose lead at two to four columns is the thinnest (1.14-1.30x on
+  the c7i, 1.20-1.28x on the c8i, B2), would gain the most.
+- *The transposes for the zmm panel.* At short prompts the zmm panel is
+  mostly its unpack: q4_k at T 2 runs 5.65 GMAC/s on it, the tiles fed by
+  the same pack_panel 5.0 and the tiles fed by amx_pack_q4k 22 (B2, B5).
+  amx_pack_q40 and amx_pack_q4k write the zmm panel's B layout (pack_blk's
+  slots are PN_AMX_B's) with nibbles at 0..15, which VPDPBUSD takes as
+  they are, in AVX-512F alone (VPGATHERDD for the scales, the transposes);
+  amx_pack_q6k less its -32 is pack_row_q6k's output. It is the q8_0
+  entry's second lead for these types; Zen 4 and Zen 5 short prompts, and
+  the avx512vnni path of every Intel part, are where to measure it.
+- *Decode's loop order on Granite Rapids.* The q6_k decode loop in one
+  order took 2.1x the dTLB misses of the same instructions in another and
+  decoded 8-15% slower on the c8i, not on the c7i (B6); B6's AMX object now
+  decodes those files 2-4% faster than the avx512vnni object does on the
+  c8i. Which order is the fast one, and why, is open, and it decides the
+  avx512vnni object's decode there too.

@@ -351,9 +351,10 @@ static int pn_cpu_vnni(void) {
  * (Qwen3.5-2B and Gemma 4 E2B +5.5-6.0%, two runs of six rounds), because
  * that object may use all 32 ymm registers and the VEX one spills twenty
  * slots in the panel. backend/avx2/CLIMB.md, V3 and V5. AMX goes ahead of
- * both where the CPU has it: it is the EVEX object but for q8_0's prompt
- * panels, which it takes only where they measured faster on the tiles
- * (CLIMB.md, 2026-10-24, A1 and A2). */
+ * both where the CPU has it: it is the EVEX object but for the prompt
+ * panels of q8_0, q4_0, q4_k and q6_k, which it takes only where they
+ * measured faster on the tiles (CLIMB.md, 2026-10-24, A1 and A2, B1 and
+ * B2). */
 static const struct pn_dot {
     const char *name;           /* PN_I8_DOT's spelling, and the bench line's */
     pn_avx2_gemm_fn *gemm;

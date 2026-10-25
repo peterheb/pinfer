@@ -1664,24 +1664,35 @@ cores run a zmm op as two halves. Decode is level; it does not use the
 panel. Intel parts with AVX512-VNNI take the same path and are unmeasured.
 
 Sapphire Rapids and Granite Rapids (EC2's c7i and c8i) also have AMX, and
-there q8_0's prompt runs on its tiles: `TDPBSSD` multiplies sixteen columns
-of activations, as core quantised them, by a sixteen-row panel packed as the
-zmm panel packs it without the +128, into exact int32 sums that go into the
-same float chains in the same order, so the bits do not move here either
-(embeddings, rerank scores, decisions and image turns come out byte for byte
-the same, decide's `latency_ms` aside). Linux hands a process the tile
-registers only when asked (`arch_prctl`), and a refusal leaves the EVEX
-path; Windows hands them out unasked, and the `.exe` takes them there too
-(Server 2025 on a c7i: the same bytes, prefill +45-78%). Every chunk of two
-columns or more takes the tiles, which led at every width measured. On a
-c7i.xlarge (two cores) the q8_0 files' prefill gains 25-94%
+there the prompt of every q8_0, q4_0, q4_k and q6_k matrix runs on its
+tiles: `TDPBSSD` multiplies sixteen columns of activations, as core
+quantised them, by a sixteen-row panel of signed bytes, into exact int32
+sums that go into the same float chains in the same order, so the bits do
+not move here either (embeddings, rerank scores, decisions, image turns and
+greedy chat turns come out byte for byte the same, decide's `latency_ms`
+aside). A tile loads from memory, so a panel of 4- or 6-bit weights is
+unpacked to bytes in scratch first, by transposing the bytes as the file
+lays them out and then masking, and every group of sixteen columns in the
+chunk reuses it. Linux hands a process the tile registers only when asked
+(`arch_prctl`), and a refusal leaves the EVEX path; Windows hands them out
+unasked, and the `.exe` takes them there too (Server 2025 on a c7i: the
+same bytes, prefill +45-78% for the q8_0 files and +51-136% for the q4_0,
+q4_k and q6_k ones). Every chunk of two columns or more takes the tiles,
+which led at every width measured for every type.
+
+On a c7i.xlarge (two cores) the q8_0 files' prefill gains 25-94%
 (qwen3-embedding-0.6b and its reranker, 2 to 512 tokens) and 74-139%
 (k2-type-0.9b, d1-3b), and a picture's tower encode is 23-28% shorter; on a
-c8i.xlarge 75-122%, 114-168% and 29-37%. Decode is level, and prompt
-lookup, whose verify pass runs the panel, gains 36-137%. Under the tiles the
-core clocks 17-24% lower on the c7i and 6-21% on the c8i, and its SMT
-sibling with it, while doing twice the work: `backend/avx2/CLIMB.md`,
-2026-10-24.
+c8i.xlarge 75-122%, 114-168% and 29-37%. The q4_0 and q4_k chat files
+(lfm2.5-1.2b, qwen3.5-4b, llama-3.2-3b) gain 57-234% on the c7i and 74-251%
+on the c8i, 16 to 2048 tokens, and the q6_k ones (qwen3.5-0.8b, gemma-4-e2b)
+22-69% and 33-91%, the least: the zmm panel runs q6_k as fast as any type,
+and the tiles run it heaviest, two products a block and the longest unpack.
+Decode is level, and prompt lookup, whose verify pass runs the panel, gains
+34-221%. Under the tiles the core clocks 17-24% lower on the c7i and 6-21%
+on the c8i, and its SMT sibling with it, while doing twice the work (one c7i
+of the three measured held 3.5 GHz under them, not 2.4-2.6, and gained
+more): `backend/avx2/CLIMB.md`, 2026-10-24.
 
 **Qwen3.5** (`arch/qwen35.c`) is the first model here that is not a
 transformer. Three layers in four replace attention with a Gated DeltaNet

@@ -8,7 +8,7 @@
  * mm_worker's row split and a barrier per matrix - the same dispatch, the
  * same bytes, the same order - and prints GB/s.
  *
- *     ./tests/gemvbench <model.pnf> [threads] [reps] [barrier] [T] [rowdiv]
+ *     ./tests/gemvbench <model.pnf> [threads] [reps] [barrier] [T] [rowdiv] [type]
  *
  * A pass is one decode step's worth of weights, so it takes about as long as
  * a decode token and a five-rep sweep costs a second instead of a bench
@@ -18,7 +18,9 @@
  * With T > 1 it runs the prefill panel instead, over every matrix of the same
  * file, and prints GMAC/s as well; that path is compute bound rather than
  * memory bound, so `rowdiv` takes a fraction of each matrix's rows to keep a
- * pass near a second while covering every shape the model has.
+ * pass near a second while covering every shape the model has. `type` (q8_0,
+ * q4_0, q4_k, q6_k) keeps only that type's matrices, so one kernel of a file
+ * that mixes them can be timed alone.
  */
 #include "pinfer.h"
 #include "kernels.h"
@@ -78,6 +80,7 @@ int main(int argc, char **argv) {
     g_bar_on = argc > 4 ? atoi(argv[4]) : 1;   /* 0: no barrier between matrices */
     g_T      = argc > 5 ? (uint32_t)atoi(argv[5]) : 1;
     g_rowdiv = argc > 6 ? (uint32_t)atoi(argv[6]) : 1;
+    const char *only = argc > 7 ? argv[7] : NULL;
 
     int fd = open(argv[1], O_RDONLY);
     struct stat st;
@@ -101,6 +104,7 @@ int main(int argc, char **argv) {
         uint32_t cols = (uint32_t)d[i].dims[1], rows = (uint32_t)d[i].dims[0];
         int sup = (d[i].type == PN_Q4_K || d[i].type == PN_Q6_K);
         if (cols % (sup ? PN_QK_K : PN_QK) || rows < 4) continue;
+        if (only && strcmp(pn_type_name(d[i].type), only)) continue;
         /* a tied lm_head is the embedding matrix under a second name; count
          * and read it once, as a decode step does */
         int dup = 0;
@@ -135,8 +139,9 @@ int main(int argc, char **argv) {
     g_scr = pn_alloc(g_scr_stride * 16);
     pthread_barrier_init(&g_bar, NULL, (unsigned)g_nth);
 
-    printf("%s: %d matrices, %.1f MB, T %u, rowdiv %u, %d readers, barrier %d\n",
-           argv[1], g_n, bytes / 1e6, g_T, g_rowdiv, g_nth, g_bar_on);
+    printf("%s: %d matrices%s%s, %.1f MB, T %u, rowdiv %u, %d readers, barrier %d\n",
+           argv[1], g_n, only ? " of " : "", only ? only : "", bytes / 1e6, g_T, g_rowdiv,
+           g_nth, g_bar_on);
     for (int r = 0; r < reps; r++) {
         pthread_t th[16];
         double t0 = now_ms();

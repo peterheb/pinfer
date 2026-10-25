@@ -26,13 +26,26 @@ if ! command -v "$OBJDUMP" >/dev/null 2>&1; then
     echo "isacheck: no $OBJDUMP - skipped"; exit 0
 fi
 "$OBJDUMP" -d "$BIN" | awk '
-  BEGIN { entry = "^pn_avx2_gemm_i8_(avxvnni|avx512vnni|amx)$"; amx_entry = "pn_avx2_gemm_i8_amx" }
+  BEGIN {
+      # gcc may split an entry, the early return kept and the body moved to
+      # a local pn_avx2_gemm_i8_amx.part.0 (or .cold) that only the entry
+      # calls: gcc 15 does, once the tiles are taken at the top of the
+      # gemm. A piece of an entry is that entry here.
+      piece = "([.](part|cold)([.][0-9]+)?)?$"
+      entry = "^pn_avx2_gemm_i8_(avxvnni|avx512vnni|amx)" piece
+      amx_entry = "pn_avx2_gemm_i8_amx"; amx_piece = "^" amx_entry piece
+  }
+  # A function is its address, and its name is for the messages: LTO can
+  # leave two local functions of one name (each object'"'"'s copy of a static
+  # helper, both called dot_q40_i8), only one of which holds VNNI code.
+  function addr(h) { sub(/^0x/, "", h); sub(/^0+/, "", h); return h }
   /^[0-9a-f]+ <.*>:$/ {
-      fn = $0; sub(/^[0-9a-f]+ </, "", fn); sub(/>:$/, "", fn)
+      fn = addr($1); nm = $0; sub(/^[0-9a-f]+ </, "", nm); sub(/>:$/, "", nm)
+      name[fn] = (fn in name) ? name[fn] "/" nm : nm
       # an entry counts as unsafe code by name, whatever it was compiled
       # into, so that a plain function calling one is caught as well
-      if (fn ~ entry) bad[fn] = 1
-      if (fn == amx_entry) { amx[fn] = 1; seen_amx = 1 }
+      if (nm ~ entry) { bad[fn] = 1; isentry[fn] = 1 }
+      if (nm ~ amx_piece) { amx[fn] = 1; isamx[fn] = 1; seen_amx = 1 }
       next
   }
   /^ *[0-9a-f]+:/ {
@@ -47,8 +60,8 @@ fi
       if ((byte1 == "62" && ins ~ /^v/) || ins ~ /^vpdp(busd|wssd)/) bad[fn] = 1
       if (ins ~ /^(ldtilecfg|sttilecfg|tileloadd|tilestored|tilezero|tilerelease|tdpb)/) {
           bad[fn] = 1; amx[fn] = 1; tiles++ }
-      if (ins ~ /^(call|jmp)/ && match(ins, /<[^>+]+>/)) {
-          t = substr(ins, RSTART + 1, RLENGTH - 2)
+      if (ins ~ /^(call|jmp)/ && match(ins, /[0-9a-fx]+ <[^>+]+>/)) {
+          t = substr(ins, RSTART, RLENGTH); sub(/ .*/, "", t); t = addr(t)
           if (t != fn) edge[fn SUBSEP t] = 1
       }
   }
@@ -57,19 +70,21 @@ fi
       for (e in edge) {
           split(e, p, SUBSEP)
           if (p[2] in bad) { called[p[2]] = 1; if (!(p[1] in bad)) {
-              print "isacheck: FAIL " p[1] " (plain) reaches " p[2]; fail = 1 } }
+              print "isacheck: FAIL " name[p[1]] " at " p[1] " (plain) reaches " name[p[2]] " at " p[2]
+              fail = 1 } }
           if ((p[2] in amx) && !(p[1] in amx)) {
-              print "isacheck: FAIL " p[1] " (no AMX) reaches " p[2] ", which has tile code"; fail = 1 }
+              print "isacheck: FAIL " name[p[1]] " at " p[1] " (no AMX) reaches " name[p[2]] " at " p[2] \
+                    ", which has tile code"; fail = 1 }
       }
       for (f in bad) {
           n++
-          if (!(f in called) && f !~ entry) {
-              print "isacheck: FAIL " f " has VNNI, EVEX or AMX code and is no entry"; fail = 1 }
+          if (!(f in called) && !(f in isentry)) {
+              print "isacheck: FAIL " name[f] " at " f " has VNNI, EVEX or AMX code and is no entry"; fail = 1 }
       }
       for (f in amx) {
           na++
-          if (!(f in called) && f != amx_entry) {
-              print "isacheck: FAIL " f " has AMX code and is not " amx_entry; fail = 1 }
+          if (!(f in called) && !(f in isamx)) {
+              print "isacheck: FAIL " name[f] " at " f " has AMX code and is not " amx_entry; fail = 1 }
       }
       # an objdump that cannot decode the tiles would see none and pass
       # them; the assembler that built them comes with one that can, so
