@@ -3069,8 +3069,11 @@ text it is the plain rotary.
 **The version of transformers matters.** The card pins 5.16.0. In 5.17.0
 the same class "prerotates on the hw dim": it ignores
 `mrope_interleaved` and turns each lane at a reordered frequency, text
-included. The checkpoint was not trained that way. The same inputs in
-fp32:
+included. The checkpoint was not trained that way. Every release from
+5.17.0 to 5.20.2 does it; transformers' main went back to 5.16.0's
+rotary on 2026-10-20
+([#49715](https://github.com/huggingface/transformers/pull/49715)). The
+same inputs in fp32:
 
 | | transformers 5.16.0 | 5.17.0 |
 |---|---|---|

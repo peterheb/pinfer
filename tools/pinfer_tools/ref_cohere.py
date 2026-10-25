@@ -117,9 +117,11 @@ class HfWeights(ref_llama.HfWeights):
 def use_516_rotary():
     """Run transformers' CohereCompass text rotary as 5.16.0 writes it, the
     version North's card pins: the plain band, with an image token's t, h
-    and w positions dealt over it as Qwen3-VL deals them. 5.17.0 turns lane
-    k at a reordered frequency, text included, and the checkpoint was not
-    trained that way (convert.py, convert_cohere_hf, has the measurements).
+    and w positions dealt over it as Qwen3-VL deals them. 5.17.0 to 5.20.2
+    turn lane k at a reordered frequency, text included, and the checkpoint
+    was not trained that way (convert.py, convert_cohere_hf, has the
+    measurements); transformers' main has 5.16.0's rotary again from
+    2026-10-20 (huggingface/transformers#49715).
     The forward below is 5.16.0's, line for line; it is put in place whatever
     the installed version, so a reference built here is the same on any of
     them. tests/visionref.py and tests/visionsample.py call it before they
