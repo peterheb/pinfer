@@ -234,11 +234,10 @@ both columns.
 | LFM2.5-VL-450M, **`q4_k`** from bf16 ◆, image tower `q8_0` | 340 MB, 101 MB of it the image tower | 236.2 MB | 438.1 tok/s | 47.3 tok/s | 52.2 tok/s |
 | LFM2.5-VL-1.6B, **`q4_k`** from bf16 ◆, image tower `q8_0` | 1224 MB, 458 MB of it the image tower | 762.3 MB | 130.1 tok/s | 16.5 tok/s | 17.7 tok/s |
 | LFM2.5-VL-3B, **`q4_k`** from bf16 ◆, image tower `q8_0` | 2221 MB, 458 MB of it the image tower | 1753.1 MB | 53.3 tok/s | 7.5 tok/s | 7.9 tok/s |
+| North-Micro-Vision, **`q4_k`** from bf16 ◇, image tower `q8_0` | 1917 MB, 584 MB of it the image tower | 1327.4 MB | 86.6 tok/s | 9.2 tok/s | 10.7 tok/s |
 
 Spark-X2.6-4B (`q4_k`, 2676 MB, 2672.9 MB read a token: X2.5-4B's bytes
-exactly) and North-Micro-Vision (`q4_k`, image tower `q8_0`, 1917 MB, 584
-MB of it the image tower, 1327.4 MB read a token) have no row on this
-board yet.
+exactly) has no row on this board yet.
 
 ◆ **The LFM2.5-VL rows** are pi5c on 2026-10-18 with each file's
 tower, page cache dropped, one discarded run, then the median of three
@@ -246,6 +245,14 @@ tower, page cache dropped, one discarded run, then the median of three
 most, spread under 1.2% on prefill and decode and 2.7% in the last column.
 Their texts are not the LFM2.5 text files' and are quantized from bf16
 ([why, and the measurement](#lfm25-vl-measured-on-what-it-is-for)).
+
+◇ **North-Micro-Vision's row** is pi5c on 2026-10-24, tree `f72d44c`, on
+the ◆ rows' protocol: page cache dropped, one discarded run, then the
+median of three `bench --image --no-warm --draft 0 -c 2048`; 0x0 at every
+stamp, 67.5 °C at most, spread 1.1% at most on prefill and decode and
+none in the last column. A 1024 x 768 photograph is 4.07 s to encode and
+6.8 s to the first token
+([the measurement](#north-micro-vision-measured-on-what-it-is-for)).
 
 ★ **Gemma 4 E2B's row is the file shipped since 2026-10-17** (`w_gate` back
 at `q6_k`, [why](#gemma-4-e2bs-text-chosen-again-after-a-picture)), on
@@ -1557,9 +1564,10 @@ North-Micro-Vision carries a tower of Qwen3.5-9B's shape with three
 DeepStack mergers of its own, sized by Qwen's rule at the same 256-token
 default. Its checkpoint's processor allows 16384, and on the 419 questions
 576 and 1024 tokens score what 256 does. Asked for a box, it answers
-`[x1, y1, x2, y2]` on a 0–1000 scale of the picture. On the desktop a
-1024 x 768 photograph is 0.47 s to the first token; it has no Pi 5 time
-yet ([the measurement](#north-micro-vision-measured-on-what-it-is-for)).
+`[x1, y1, x2, y2]` on a 0–1000 scale of the picture. On pi5c a 1024 x 768
+photograph is 6.8 s to the first token, 4.1 s of it the encode, against
+0.47 s on the desktop
+([the measurement](#north-micro-vision-measured-on-what-it-is-for)).
 
 **Image embeddings** (EmbeddingGemma 2 converted with its tower). `pinfer
 embed model.pnf --image photo.jpg` is one vector for the picture, in the
@@ -3283,28 +3291,55 @@ transformers' on the 0–1000 scale (the bus's lower right, 11 across and
 20 down). A box is only text the model writes, so the engine has no code
 for it.
 
-**What it costs to run**, on the desktop, in the four things this model
-has that most here do not:
+**On a Pi 5 and the GB10**, the shipped file, beside the desktop's row
+from above. pi5c (4 GB, neon-dp, 4 threads) ran the ◇ protocol of the
+Pi 5 table. The GB10 (ten Cortex-X925 and ten A725 cores, make's neon-dp
+build at `-mcpu=cortex-a76`, 20 threads) is a shared box, so its page
+cache was left alone: one discarded run, then the median of three, the
+same `bench --image` lines.
+
+| board | decode | two-stage head | prefill | to the first token after the photograph |
+|---|---|---|---|---|
+| Pi 5 (pi5c) | 9.2 tok/s | 10.7 tok/s | 86.6 tok/s | 6.8 s, 4.07 s of it the encode |
+| GB10 | 74.5 tok/s | 81.4 tok/s | 829 tok/s | 0.72 s, 0.46 s of it the encode |
+| desktop | 46.2 tok/s | 51.3 tok/s | 1465 tok/s | 0.47 s, 0.32 s of it the encode |
+
+The GB10's prefill and first token spread 10% and 9% over its three
+runs, and its decode 2%; every Pi cell spread 1.1% at most.
+
+**What it costs to run**, in the four things this model has that most
+here do not:
 
 - **The head.** 255033 rows of 2048 at `q6_k` are 428.5 MB of the 1327.4
   MB a token reads, a third of it. The two-stage head (core/head.c) reads
   a 140.8 MB sketch of it and the sixteenth of its rows that score best,
-  167.6 MB in all, and decodes prose at 51.3 tok/s against 45.7 with every
-  row exact (`PN_HEAD=exact`), 12% faster. Qwen3.5-2B's head is about as
-  large (248070 rows, 416.8 MB), and its two bench lines are 40.9 and 44.2.
+  167.6 MB in all. Against every row exact (`PN_HEAD=exact`) it decodes
+  prose 16% faster on the Pi (10.7 tok/s against 9.2), 15% on the GB10
+  (81.4 against 70.9) and 12% on the desktop (51.3 against 45.7).
+  Qwen3.5-2B's head is about as large (248070 rows, 416.8 MB), and its
+  two bench lines on the desktop are 40.9 and 44.2.
 - **The layers with no positions.** The 7 full layers read every position
   and the 21 sliding ones 4096 at most, so past the window only the full
-  layers' 28 KB a position grows. With the context filled to 4096
-  (`PN_BENCH_PP`), decode is 32.9 tok/s, and to 8192 29.6, against 46.2
-  at 512: doubling the context past the window costs 10%. At 8192 the
-  fp16 cache is 587 MB read a token, where 28 full layers would read 940.
-- **DeepStack.** The three extra mergers are 10.2 ms of the `q8_0`
-  tower's 309 ms encode (3%), and 92.1M of its 538.7M weights, 98 MB of
-  the file. In the text model their rows cost three vector adds a picture
-  row, in layers 0 to 2.
-- **The tokenizer**: 27.8 MB a second, above.
+  layers' 28 KB a position grows. With the context filled to 4096 and
+  8192 (`PN_BENCH_PP`), decode is 6.8 and 6.3 tok/s on the Pi against 9.2
+  at 512, 55.5 and 47.6 on the GB10 against 74.5, and 32.9 and 29.6 on
+  the desktop against 46.2: doubling the context past the window costs
+  7–14%. At 8192 the fp16 cache is 587 MB read a token, where 28 full
+  layers would read 940. Prefill to 4096 and to 8192 runs at 49.3 and
+  38.9 tok/s on the Pi, 360 and 237 on the GB10, 798 and 604 on the
+  desktop.
+- **DeepStack.** The three extra mergers are 3–3.5% of the `q8_0` tower's
+  encode on each board (141 of 4081 ms on the Pi, 14.8 of 455 on the
+  GB10, 10.2 of 309 on the desktop), and 92.1M of its 538.7M weights,
+  98 MB of the file. In the text model their rows cost three vector adds a
+  picture row, in layers 0 to 2.
+- **The tokenizer** reads 10.5 MB of text a second on the Pi, 24.5 on the
+  GB10 and 27.8 on the desktop (above). On the Pi, `pinfer tokenize` takes
+  0.15 s over WikiText-2's whole test set, 277k tokens, where prefilling
+  those tokens at 86.6 tok/s would take 53 minutes.
 
-2026-10-24: the desktop for the answers, the nll and the times.
+2026-10-24: the desktop for the answers, the nll and the desktop times;
+pi5c and the GB10 for theirs.
 
 ### d1-3B, a decision model: the spike
 
