@@ -198,14 +198,14 @@ char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
             /* Qwen3.5's Jinja: raise_exception('System message cannot
              * contain images.'); MiMo's renders it like any other part */
             /* Gemma 4's renders only the text of a system message's parts,
-             * so an image there would be dropped without a word */
-            if ((chat_id == PN_CHAT_QWEN35 || is_gemma4(chat_id))
+             * so an image there would be dropped without a word; North's
+             * walks a system or an assistant message for its text alone,
+             * so an image in either would be */
+            if ((chat_id == PN_CHAT_QWEN35 || is_gemma4(chat_id) || chat_id == PN_CHAT_COHERE)
                 && !strcmp(role, "system")) {
                 *why = "a system message cannot carry an image in this template";
                 break;
             }
-            /* North's walks a system or assistant message for its text
-             * alone, so an image there would be dropped as Gemma's is */
             if (chat_id == PN_CHAT_COHERE && strcmp(role, "user")) {
                 *why = "only a user message can carry an image in this template";
                 break;

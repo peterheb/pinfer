@@ -319,7 +319,7 @@ static void usage(void) {
 "              the prompt, or of the first chat turn; repeat it for more\n"
 "              than one. In a chat, /image F attaches one to the next turn.\n"
 "              Needs a file converted with its vision tower (Qwen3.5,\n"
-"              Gemma 4 E2B and E4B)\n"
+"              Gemma 4 E2B and E4B, LFM2.5-VL, North-Micro-Vision)\n"
 "  --image-tokens N  the most tokens one image becomes (default: the file's,\n"
 "              v.max_tokens). More reads finer text and costs encode time\n"
 "              that grows faster than N; fewer is quicker\n"
@@ -601,7 +601,8 @@ static void refuse_kind(const pn_model *m, const char *path, int need) {
 static void refuse_images(const pn_model *m, const image_list *il) {
     if (il->n && !pn_model_has_vision(m))
         pn_die("%s takes text only: images need a file converted with its vision "
-               "tower (Qwen3.5, Gemma 4, EmbeddingGemma 2)", m->hdr.name);
+               "tower (Qwen3.5, Gemma 4, LFM2.5-VL, North-Micro-Vision, EmbeddingGemma 2)",
+               m->hdr.name);
 }
 
 /* Reading the weights up front costs a few seconds once. Skipping it makes the
