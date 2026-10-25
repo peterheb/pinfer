@@ -146,9 +146,17 @@ def user(img, text):
                                         {"type": "text", "text": text}]}
 
 
+def checkpoint(ref):
+    """Whose fixtures these are: tests/visionref.py names the checkpoint."""
+    return json.load(open(os.path.join(ref, "cases.json")))["checkpoint"].lower()
+
+
 def gemma(ref):
-    """Whether the fixtures are Gemma 4's (tests/visionref.py names the checkpoint)."""
-    return "gemma" in json.load(open(os.path.join(ref, "cases.json")))["checkpoint"].lower()
+    return "gemma" in checkpoint(ref)
+
+
+def north(ref):
+    return "north" in checkpoint(ref)
 
 
 def close(name, x, y, tol):
@@ -203,21 +211,24 @@ def cache_case(pinfer, model, ref):
         fail(name, "hopper and present_tall got the same answer, so the cache test tells nothing")
     ok = same(name + " present_tall after hopper (digest key)", b_warm, b_cold)
     ok &= same(name + " hopper after present_tall", a1, a2)
-    if gemma(ref):
-        # Gemma's template replays the answer as it was generated, so the
-        # cache keeps the answer's own K and V, written by the decode
-        # kernels, where a cold prefill writes them with the prompt's: on a
-        # quantised file those round differently (text only, gemma-4-e2b.pnf
-        # on avx2: -0.834 against -0.872 on the follow-up's first token; the
-        # f32 file the same to the last place shown), so the bits are not the
-        # test there and the answer is
+    if gemma(ref) or north(ref):
+        # Gemma's template replays the answer as it was generated, and so
+        # does North's, so the cache keeps the answer's own K and V, written
+        # by the decode kernels, where a cold prefill writes them with the
+        # prompt's: on a quantised file those round differently (text only,
+        # gemma-4-e2b.pnf on avx2: -0.834 against -0.872 on the follow-up's
+        # first token; north-micro-vision.pnf -0.336 against -0.343, and
+        # 0.081 at worst over the answer's top-5; each f32 file the same to
+        # the last place shown), so the bits are not the test there and the
+        # answer is
         ok &= close(name + " follow-up from the cache", t_warm, t_cold, 0.25)
     else:
         ok &= same(name + " follow-up from the cache", t_warm, t_cold)
     # the follow-up must actually have kept the image: hopper's pads start at
     # slot 3 (Qwen: <|im_start|>user\n<|vision_start|>; Gemma: <bos><|turn>user\n<|image>
-    # is 4) and run 168 positions (Qwen; 270 on Gemma's grid)
-    if k_t[0] < (4 + 270 if gemma(ref) else 3 + 168):
+    # is 4; North: <BOS_TOKEN><|START_OF_TURN_TOKEN|><|USER_TOKEN|><|VISION_START|>,
+    # 4) and run 168 positions (Qwen and North; 270 on Gemma's grid)
+    if k_t[0] < (4 + 270 if gemma(ref) else 4 + 168 if north(ref) else 3 + 168):
         fail(name, "the follow-up kept %d of %d tokens, not past the image" % k_t)
     v = models["data"][0]["pinfer"].get("vision")
     if (not v or v.get("formats") != ["image/jpeg", "image/png", "image/x-portable-pixmap"]
@@ -337,7 +348,8 @@ def refusals(pinfer, model, ref, text_only):
         ("nine images", model, [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": data_url(hop)}}] * 9}], "at most 8 images"),
         ("stray pad", model, [{"role": "user", "content": "look: "
-                                + ("<|image|>" if gemma(ref) else "<|image_pad|>")}],
+                                + ("<|image|>" if gemma(ref) else "<|IMAGE_PAD|>" if north(ref)
+                                   else "<|image_pad|>")}],
          "placeholder with no image"),
     ]
     if text_only:

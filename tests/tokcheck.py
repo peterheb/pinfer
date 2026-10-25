@@ -79,11 +79,34 @@ def corpus():
               "v" + d + ".0", "(" + d + ")", d + "," + d, "x = " + d + ";"]
     c += ["0", "00", "000", "0000", "00000", "007", "1000000", "999999999",
           "2024-01-31", "12:34:56", "1.2.3.4", "0x1F", "1_000_000"]
+    # (?i) folds U+017F, the long s, onto s, so 'ſ is a contraction to
+    # every case-insensitive flavour (core/tokenizer.c, contraction_len)
+    c += ["it'ſ here", "It'ſ", "'ſ", "don'ſx", "'ſt", "a'ſ'ſ"]
     # whitespace runs before a word, the classic backtracking case
     for n in range(1, 6):
         c += [" " * n + "word", "word" + " " * n, " " * n, "a" + " " * n + "b",
               "\n" * n + "word", "word" + "\n" * n, " " * n + "\n" + " " * n + "b"]
     c += gemma_corpus()
+    c += cohere_corpus()
+    return c
+
+
+def cohere_corpus():
+    """North's two stages (PN_PRETOK_COHERE): digit runs cut in threes from
+    their right end only where the run ends at a word boundary, then o200k's
+    cased words. So the seams are what a run is followed by - a letter, a
+    superscript, an underscore, a mark, nothing - and where an upper-case
+    run hands its last letter to the lower-case run after it. Harmless on
+    every other vocabulary, which must agree on them too."""
+    c = ["1234", "12345", "123456", "1234567", "12345678901234567890", "1,234,567",
+         "1234abc", "abc1234", "1234²", "1234_", "1234.", "1234 5678", "x1234y",
+         "1234́", "١٢٣٤٥", "١٢٣٤x", "१२३४५ ५", "12³45", "Ⅻ1234", "½1234",
+         "$12345.678", "2024年1234", "a1b22c333d4444e55555",
+         "camelCase", "HTTPServer", "iPHONE", "XMLHttpRequest", "McDonald's",
+         "ÉCOLE normale", "DŽungla Džungla", "ǅx", "ʰello ʰELLO", "ABCdef GHI",
+         "ﬁne ﬂow", "THE'S", "Don'T", "WE'LL'VE",
+         "!/\n/", "a+/\n", "--/", "))\r\n/", " .Hello", " ...\n\n", "/ /\n/",
+         " ́x", "́́", "x́Ýz"]
     return c
 
 
@@ -124,11 +147,17 @@ FUZZ_ALPHABET = (
 )
 
 
-def fuzz(n, seed=1):
+# The second alphabet is case and digits, for the flavours that cut digit
+# runs by what follows them and words by case (North's): long runs, the
+# word characters that are not letters, a combining mark, the long s.
+FUZZ_CASED = "aAbZé 0123456789²_.'sſ́\n/!"
+
+
+def fuzz(n, seed=1, alphabet=FUZZ_ALPHABET):
     """Random strings over the characters the branches disagree about."""
     import random
     r = random.Random(seed)
-    return ["".join(r.choice(FUZZ_ALPHABET) for _ in range(r.randint(1, 24)))
+    return ["".join(r.choice(alphabet) for _ in range(r.randint(1, 24)))
             for _ in range(n)]
 
 
@@ -193,7 +222,8 @@ def main():
     from tokenizers import Tokenizer
     hf = Tokenizer.from_file(args.tokenizer_json)
     specials = [t.content for t in hf.get_added_tokens_decoder().values()]
-    texts = corpus() + special_corpus(specials[:24]) + fuzz(args.fuzz)
+    texts = corpus() + special_corpus(specials[:24]) + fuzz(args.fuzz) \
+        + fuzz(args.fuzz // 2, 2, FUZZ_CASED)
 
     bad = skipped = 0
     with tempfile.TemporaryDirectory(prefix="pinfer-tok-") as tmp:

@@ -64,6 +64,14 @@ last blocks amplify: the reference against itself, with K and V rounded to
 fp16 from float64 and from float32, differs by 6e-6 of block 0 and 1e-3 of
 the merged rows (tests/visionenc.py has the tolerances this sets).
 
+North-Micro-Vision's tower is this one with DeepStack (Qwen3-VL's): after
+blocks 8, 16 and 24 of its 27, a merger of its own reads the patches as they
+stand there and writes one more set of rows per image, which the text model
+adds to its hidden state after its first three layers. Such a merger norms
+the merged row of four patches (width 4608) where the main one norms each
+patch (use_postshuffle_norm); the rest is the merger. `Tower.forward` leaves
+set k in stages["deep<k>"].
+
 Measured on Qwen3.5-0.8B (tests/visionenc.py, three synthetic images and a
 photograph, 2026-10-14): the reference against transformers'
 Qwen3_5VisionModel in float32 on the processor's own pixel_values is 4e-5 of
@@ -309,7 +317,8 @@ def hf_config(cfg):
                 merge=int(vc["spatial_merge_size"]), out_hidden=int(vc["out_hidden_size"]),
                 pos_side=int(round(math.sqrt(int(vc["num_position_embeddings"])))),
                 eps=1e-6, rope_theta=float(rp.get("rope_theta", 10000.0)),
-                act=vc.get("hidden_act", "gelu_pytorch_tanh"))
+                act=vc.get("hidden_act", "gelu_pytorch_tanh"),
+                deep=[int(i) for i in vc.get("deepstack_visual_indexes") or ()])
 
 
 class HfVision:
@@ -353,6 +362,12 @@ class HfVision:
                  "v.merge_fc2_b": "merger.linear_fc2.bias"}
         if name in table:
             return self._t(HF + table[name])
+        if name.startswith("v.deep"):
+            _, k, leaf = name.split(".")
+            leafs = {"ln": "norm.weight", "ln_b": "norm.bias",
+                     "fc1": "linear_fc1.weight", "fc1_b": "linear_fc1.bias",
+                     "fc2": "linear_fc2.weight", "fc2_b": "linear_fc2.bias"}
+            return self._t(HF + "deepstack_merger_list.%d." % int(k[4:]) + leafs[leaf])
         _, l, leaf = name.split(".")
         b = HF + "blocks.%d." % int(l[1:])
         qkv = {"q": 0, "k": 1, "v": 2, "q_b": 0, "k_b": 1, "v_b": 2}
@@ -376,7 +391,8 @@ def pnf_config(pr):
                 act="gelu_pytorch_tanh" if pr["v.act"] == 1 else "gelu",
                 mean=[pr["v.mean%d" % i] for i in range(3)],
                 std=[pr["v.std%d" % i] for i in range(3)],
-                min_tokens=pr["v.min_tokens"], max_tokens=pr["v.max_tokens"])
+                min_tokens=pr["v.min_tokens"], max_tokens=pr["v.max_tokens"],
+                deep=[pr["v.deep%d.after" % k] for k in range(pr.get("image.deep", 0))])
 
 
 class PnfVision:
@@ -527,19 +543,24 @@ class Tower:
         x = self.blocks(x, rope_2d(gh, gw, H // c["n_heads"], c["rope_theta"], c["merge"]), st)
         return self.merge(x, st)
 
-    def merge(self, x, st):
-        """Every patch normed, each merge group's rows read as one, the MLP."""
+    def merge(self, x, st, prefix="v.merge_", post=False):
+        """Each merge group's rows read as one, the MLP: every patch normed
+        first, or, for a DeepStack merger (`post`), the merged row."""
         c = self.cfg
-        h = layernorm(x, self.W.vec("v.merge_ln"), self.W.vec("v.merge_ln_b"), c["eps"])
+        h = x.reshape(x.shape[0] // (c["merge"] ** 2), -1) if post else x
+        h = layernorm(h, self.W.vec(prefix + "ln"), self.W.vec(prefix + "ln_b"), c["eps"])
         h = h.reshape(x.shape[0] // (c["merge"] ** 2), -1)
-        out = self.lin("v.merge_fc2", gelu_erf(self.lin("v.merge_fc1", h)))
-        st["merged"] = out
+        out = self.lin(prefix + "fc2", gelu_erf(self.lin(prefix + "fc1", h)))
+        if not post:
+            st["merged"] = out
         return out
 
     def blocks(self, x, rope, st):
         """The pre-norm stack over x [N][hidden]; rope is (cos, sin) or None
-        for a tower with no rotation."""
+        for a tower with no rotation. DeepStack's mergers read the patches
+        after the blocks the file names, into st["deep<k>"]."""
         c = self.cfg
+        deep = c.get("deep") or ()
         H, nh = c["hidden"], c["n_heads"]
         hd = H // nh
         act = gelu_tanh if c["act"] == "gelu_pytorch_tanh" else gelu_erf
@@ -564,6 +585,9 @@ class Tower:
             h = layernorm(x, self.W.vec(p + "ln2"), self.W.vec(p + "ln2_b"), c["eps"])
             x = x + self.lin(p + "fc2", act(self.lin(p + "fc1", h)))
             st["block%d" % l] = x.copy()
+            if l in deep:
+                k = deep.index(l)
+                st["deep%d" % k] = self.merge(x, st, "v.deep%d." % k, post=True)
         return x
 
 

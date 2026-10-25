@@ -257,11 +257,16 @@ int pn_pnf_validate(const void *file, size_t size, char *why, size_t why_size);
  *   qwen35:  n_heads n_kv_heads head_dim intermediate rope_theta rope_dim
  *            lin_k_heads lin_v_heads lin_k_dim lin_v_dim conv_width
  *            l<N>.kind   (0 attention, 3 gated-delta linear attention)
+ *   cohere:  n_heads n_kv_heads head_dim intermediate sliding_window
+ *            rope_theta_sliding
+ *            l<N>.kind   (0 full attention with no rope, 1 sliding)
+ *   images:  [image.pad image.start image.end] [image.deep]
+ *            [rope_mrope_t rope_mrope_h rope_mrope_w rope_mrope_interleaved]
  *
  * Canonical tensor names:
  *   embedding [vocab, hidden]   final_norm [hidden]   lm_head [vocab, hidden]
  *   l<N>.attn_norm  l<N>.wq  l<N>.wk  l<N>.wv  l<N>.wo   (llama, spark full/sliding, lfm2 attn)
- *   l<N>.ffn_norm   l<N>.w_gate  l<N>.w_up  l<N>.w_down
+ *   l<N>.ffn_norm   l<N>.w_gate  l<N>.w_up  l<N>.w_down       (cohere: one attn_norm, no ffn_norm)
  *   l<N>.q_norm  l<N>.k_norm                             (qk-norm variants)
  *   l<N>.gate                                            (spark per-head output gate)
  *   l<N>.conv_in  l<N>.conv_w  l<N>.conv_out             (lfm2 short conv)

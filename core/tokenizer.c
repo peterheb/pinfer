@@ -11,7 +11,8 @@
  * predicates; and run BPE inside each pre-token with a heap, so a long CJK run
  * does not degrade into a quadratic merge scan.
  *
- * Six pre-tokenizer flavours are recorded in the file (tok.pretok):
+ * Ten pre-tokenizer flavours are recorded in the file (tok.pretok, listed
+ * in core/tokdata.h). Five of them are these:
  *
  *   PN_PRETOK_LLAMA3  Split(\p{N}{1,3}) -> the llama-3 alternation
  *   PN_PRETOK_LFM2    the same alternation alone, with \p{N}{1,3} inside it
@@ -33,6 +34,20 @@
  * same NFC in front. It is llama-3's alternation with `num_max` 1, and it is
  * a flavour of its own because Qwen3.5's would join a combining mark to its
  * letter where this one ends the word at it.
+ *
+ * Cohere's (North) is the one cased alternation here, o200k_base's: a word
+ * is a run of capitals then small letters, `[X]*[Y]+` or `[X]+[Y]*`, with X
+ * = [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] and Y = [\p{Ll}\p{Lm}\p{Lo}\p{M}], so
+ * "camelCase" is "camel" "Case", "iPHONE" is "i" "PHONE" and "HTTPServer"
+ * is one piece. The contractions hang off the end of a word rather than
+ * being a branch of their own, `[\r\n/]*` after a run of symbols takes
+ * slashes as well as newlines, and digits go up to three at a time. In
+ * front of that alternation is a Split of its own,
+ * `\d{1,3}(?=(?:\d{3})*\b)`, which cuts a number into threes from its *end*
+ * - "1234567" is "1" "234" "567" where the alternation's \p{N}{1,3} would
+ * make it "123" "456" "7" - but only a number that ends at a word boundary,
+ * so "1234abc" is left to the alternation. Its \d is Nd and its \b is onig's
+ * \w, which is wider than the letters and digits (pnu_is_word).
  *
  * The trailing ByteLevel(use_regex=false) stage every one of these files ends
  * with only performs the byte mapping the converter already undid: a no-op.
@@ -298,6 +313,21 @@ static int p_other_m(uint32_t c) { return p_other(c) && pnu_class(c) != PNU_M; }
  * starts a run of punctuation in the middle of a grapheme. */
 static int p_lmz(uint32_t c) { return p_lm(c) || c == 0x200C || c == 0x200D; }
 static int p_ps(uint32_t c)     { uint8_t k = pnu_class(c); return k == PNU_P || k == PNU_S; }
+/* Cohere's cased classes (alt_o200k): X, what a word's capitals are, and Y,
+ * what its small letters are. The letters without case and the marks are in
+ * both. */
+static int p_upper(uint32_t c) {
+    uint8_t g = pnu_gc(c);
+    return g == PNU_GC_LU || g == PNU_GC_LT || g == PNU_GC_LM || g == PNU_GC_LO
+        || pnu_class(c) == PNU_M;
+}
+static int p_lower(uint32_t c) {
+    uint8_t g = pnu_gc(c);
+    return g == PNU_GC_LL || g == PNU_GC_LM || g == PNU_GC_LO || pnu_class(c) == PNU_M;
+}
+/* \d, which onig reads as Nd alone: no superscripts, fractions or numerals
+ * that are letters (Cohere's digit Split) */
+static int p_digit(uint32_t c)  { return pnu_gc(c) == PNU_GC_ND; }
 static int p_alpha(uint32_t c)  { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
 /* the leading ASCII punctuation class of the Spark alternation's first branch */
 static int p_ascii_punct(uint32_t c) {
@@ -317,9 +347,19 @@ static int run_n(const char *s, int n, cp_pred p, int maxn) {
 
 /* apostrophe then one of s t re ve m ll d; `ci` folds case as (?i:) does.
  * Order matters — it is alternation, so 're is tried before 'm and a bare
- * 'r never matches. */
+ * 'r never matches.
+ *
+ * onig's (?i) is Unicode case folding, and one non-ASCII letter folds onto
+ * these: U+017F LATIN SMALL LETTER LONG S, whose fold is "s". So "don'ſx" is
+ * "don" "'ſ" "x" in every (?i) flavour (Llama-3.2, Qwen3.5, LFM2.5,
+ * K2-Horizon and Qwen3's tokenizer.json all say so under tokenizers 0.23.2),
+ * where an ASCII fold would read "'ſx" as one word. Measured over every
+ * codepoint through North's tokenizer.json, no other letter folds onto s, t,
+ * m, d, r, e, v or l. */
 static int contraction_len(const char *s, int n, int ci) {
     if (n < 2 || s[0] != '\'') return 0;
+    if (ci && n >= 3 && (unsigned char)s[1] == 0xC5 && (unsigned char)s[2] == 0xBF)
+        return 3;                                    /* 'ſ, U+017F in UTF-8 */
     unsigned char c = (unsigned char)s[1], l = c;
     if (ci && c >= 'A' && c <= 'Z') l = (unsigned char)(c + 32);
     if (l == 's' || l == 't' || l == 'm' || l == 'd') return 2;
@@ -345,7 +385,25 @@ static int space_tail(const char *s, int n) {
     return last > 0 ? last : p; /* drop the final whitespace character */
 }
 
-enum { ALT_LLAMA3, ALT_LFM2, ALT_SPARK, ALT_GPT2, ALT_QWEN35, ALT_K2, ALT_QWEN2 };
+/* \s* [\r\n]+ — backtracking gives characters back until a CR/LF can start
+ * the second half, so the match ends at the *last* CR/LF in the run:
+ * "  \n  " matches "  \n" and leaves the trailing blanks behind. 0 when the
+ * whitespace run has no CR/LF in it. */
+static int crlf_tail(const char *s, int n) {
+    int p = 0, l, last_crlf = -1;
+    while (p < n) {
+        uint32_t c = u8cp(s + p, n - p, &l);
+        if (!p_space(c)) break;
+        if (c == '\r' || c == '\n') last_crlf = p;
+        p += l;
+    }
+    if (last_crlf < 0) return 0;
+    int q = last_crlf;
+    while (q < n && (s[q] == '\r' || s[q] == '\n')) q++;
+    return q;
+}
+
+enum { ALT_LLAMA3, ALT_LFM2, ALT_SPARK, ALT_GPT2, ALT_QWEN35, ALT_K2, ALT_QWEN2, ALT_O200K };
 
 /* (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+|
  *  ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
@@ -389,23 +447,7 @@ static int alt_llama3(const char *s, int n, int num_max,
         }
     }
 
-    /* \s* [\r\n]+ — backtracking gives characters back until a CR/LF can
-     * start the second half, so the match ends at the *last* CR/LF in the
-     * run: "  \n  " matches "  \n" and leaves the trailing blanks behind. */
-    if (p_space(cp)) {
-        int p = 0, last_crlf = -1;
-        while (p < n) {
-            uint32_t c2 = u8cp(s + p, n - p, &l);
-            if (!p_space(c2)) break;
-            if (c2 == '\r' || c2 == '\n') last_crlf = p;
-            p += l;
-        }
-        if (last_crlf >= 0) {
-            int q = last_crlf;
-            while (q < n && (s[q] == '\r' || s[q] == '\n')) q++;
-            return q;
-        }
-    }
+    { int p = crlf_tail(s, n); if (p) return p; }
     return space_tail(s, n);
 }
 
@@ -459,6 +501,53 @@ static int alt_gpt2(const char *s, int n) {
     return space_tail(s, n);
 }
 
+/* One word of o200k's two cased branches, from byte `st`: X* Y+ when
+ * `need_lower`, else X+ Y*; its end, or 0 for none. X* is greedy and gives
+ * back characters until Y+ can match, so when no small letter follows the
+ * capitals the word ends just after the last of them that is also a Y - an
+ * uncased letter or a mark - and "日HELLO" is "日" then "HELLO". */
+static int cased_word(const char *s, int n, int st, int need_lower) {
+    int l, a = st + run_n(s + st, n - st, p_upper, 0);
+    if (!need_lower) return a > st ? a + run_n(s + a, n - a, p_lower, 0) : 0;
+    if (a < n && p_lower(u8cp(s + a, n - a, &l)))
+        return a + run_n(s + a, n - a, p_lower, 0);
+    int end = 0;
+    for (int i = st; i < a; i += l)
+        if (p_lower(u8cp(s + i, n - i, &l))) end = i + l;
+    return end;
+}
+
+/* [^\r\n\p{L}\p{N}]?X*Y+C? | [^\r\n\p{L}\p{N}]?X+Y*C? | \p{N}{1,3} |
+ *  ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+ * with X and Y p_upper and p_lower, and C the (?i) contractions: o200k_base,
+ * as Cohere's tokenizer.json writes it. Each word branch tries the optional
+ * leading character first and then goes without it, before the next branch
+ * is tried. */
+static int alt_o200k(const char *s, int n) {
+    int l; uint32_t cp = u8cp(s, n, &l);
+    int lead = cp != '\r' && cp != '\n' && !p_letter(cp) && !p_num(cp);
+
+    for (int need_lower = 1; need_lower >= 0; need_lower--)
+        for (int opt = lead; opt >= 0; opt--) {
+            int e = cased_word(s, n, opt ? l : 0, need_lower);
+            if (e) return e + contraction_len(s + e, n - e, 1);
+        }
+
+    { int p = run_n(s, n, p_num, 3); if (p) return p; }
+
+    for (int opt = (cp == ' '); opt >= 0; opt--) {
+        int st = opt ? l : 0;
+        int p = st + run_n(s + st, n - st, p_other, 0);
+        if (p > st) {
+            while (p < n && (s[p] == '\r' || s[p] == '\n' || s[p] == '/')) p++;
+            return p;
+        }
+    }
+
+    { int p = crlf_tail(s, n); if (p) return p; }
+    return space_tail(s, n);
+}
+
 static int alt_match(const char *s, int n, int mode) {
     switch (mode) {
     case ALT_LLAMA3: return alt_llama3(s, n, 0, p_letter, p_other);
@@ -467,6 +556,7 @@ static int alt_match(const char *s, int n, int mode) {
     case ALT_K2:     return alt_llama3(s, n, 3, p_lmz,    p_other);
     case ALT_QWEN2:  return alt_llama3(s, n, 1, p_letter, p_other);
     case ALT_SPARK:  return alt_spark(s, n);
+    case ALT_O200K:  return alt_o200k(s, n);
     default:         return alt_gpt2(s, n);
     }
 }
@@ -660,6 +750,32 @@ static void split_alt(enc_state *e, const char *s, int n, int mode, stage_fn nex
     if (n > gap) next(e, s + gap, n - gap);
 }
 
+/* Split(\d{1,3}(?=(?:\d{3})*\b)), Isolated: Cohere's thousands. The
+ * lookahead can only be met at the end of a run of digits, since there is no
+ * word boundary between two of them, and there only when what follows is
+ * not a word character. So a run that ends at a boundary is cut into threes
+ * counted from its end - the first piece takes what is left over - and a run
+ * that ends against a letter, a mark, "_" or any other word character is not
+ * cut at all and goes on with the text around it. */
+static void split_thousands(enc_state *e, const char *s, int n, stage_fn next) {
+    int i = 0, gap = 0, l;
+    while (i < n) {
+        if (!p_digit(u8cp(s + i, n - i, &l))) { i += l; continue; }
+        int st = i, k = 0;
+        while (i < n && p_digit(u8cp(s + i, n - i, &l))) { i += l; k++; }
+        if (i < n && pnu_is_word(u8cp(s + i, n - i, &l))) continue;
+        if (st > gap) next(e, s + gap, st - gap);
+        for (int g = k % 3 ? k % 3 : 3; st < i; g = 3) {
+            int q = st;
+            for (int j = 0; j < g; j++) { u8cp(s + q, n - q, &l); q += l; }
+            next(e, s + st, q - st);
+            st = q;
+        }
+        gap = i;
+    }
+    if (n > gap) next(e, s + gap, n - gap);
+}
+
 /* The pipelines, written out rather than built from a table: each stage
  * names the one that follows it, and the chain ends at bpe(). */
 static void st_l3_alt(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_LLAMA3, bpe); }
@@ -681,6 +797,9 @@ static void st_sp_alt(enc_state *e, const char *s, int n) { split_alt(e, s, n, A
 static void st_sp_cjk(enc_state *e, const char *s, int n) { split_runs(e, s, n, p_cjk, 0, st_sp_alt); }
 static void pre_spark(enc_state *e, const char *s, int n) { split_runs(e, s, n, p_num, 3, st_sp_cjk); }
 
+static void st_co_alt(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_O200K, bpe); }
+static void pre_cohere(enc_state *e, const char *s, int n) { split_thousands(e, s, n, st_co_alt); }
+
 static void encode_text(enc_state *e, const char *s, int n) {
     if (n <= 0) return;
     switch (e->t->pretok) {
@@ -692,6 +811,7 @@ static void encode_text(enc_state *e, const char *s, int n) {
     case PN_PRETOK_QWEN2:  pre_qwen2(e, s, n);  break;
     case PN_PRETOK_GRANITE42: pre_granite42(e, s, n); break;
     case PN_PRETOK_GEMMA:  bpe_chars(e, s, n);  break;
+    case PN_PRETOK_COHERE: pre_cohere(e, s, n); break;
     default:               pre_gpt2(e, s, n);   break;
     }
 }

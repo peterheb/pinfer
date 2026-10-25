@@ -72,7 +72,8 @@ FAMILY_NAMES = {"qwen3.5": "Qwen3.5", "qwen3.5-large": "Qwen3.5",
                 # family, its own vendor, template and licence
                 "mimo": "Qwen3.5", "gemma4": "Gemma 4",
                 "nemotron-bolt": "Nemotron 3.5 Bolt",
-                "k2-horizon": "K2-Horizon", "k2-horizon-0.9b": "K2-Horizon"}
+                "k2-horizon": "K2-Horizon", "k2-horizon-0.9b": "K2-Horizon",
+                "north": "North"}
 
 # Matched against the model name in order, so the longer prefix of a pair wins:
 # every LFM2.5 name contains "lfm2", and Granite 4.0 is not in the table above.

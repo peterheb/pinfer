@@ -108,8 +108,12 @@ pn_ctx *pn_vision_ctx(pn_vision *v, uint32_t n);
 
 /* The block stack over n patch rows, X[n][hidden], in place. `rope` is a
  * [n][head_dim] rotation table in pn_rope's layout - row t is patch t's
- * cosines in the first half and sines in the second - or NULL for none. */
+ * cosines in the first half and sines in the second - or NULL for none.
+ * pn_vit_blocks runs blocks l0..l1-1 of it, for a tower that reads the
+ * patches part way up (DeepStack, arch/qwen35_vision.c). */
 void pn_vit_forward(pn_vision *v, pn_ctx *c, float *X, uint32_t n, const float *rope);
+void pn_vit_blocks(pn_vision *v, pn_ctx *c, float *X, uint32_t n, const float *rope,
+                   uint32_t l0, uint32_t l1);
 
 /* The merge-block ends Qwen3.5's tower and LFM2.5-VL's share
  * (core/vision.c says what they are):
@@ -125,10 +129,18 @@ void pn_vit_forward(pn_vision *v, pn_ctx *c, float *X, uint32_t n, const float *
  *                       its bias;
  *   pn_vit_bind_merger  v.merge_ln, v.merge_fc1, v.merge_fc2 and their biases,
  *                       checked against an M x M merge into the text width;
+ *                       pn_vit_bind_deep the same for DeepStack's merger k,
+ *                       v.deep<k>.ln and so on, whose norm is over the
+ *                       merged row rather than each patch;
  *   pn_vit_merge        every row of X normed (in place), each group's M * M
  *                       rows read as one through fc1, GELU (erf) and fc2:
- *                       out[n / M^2][text hidden]. */
-typedef struct { pn_tensor ln, ln_b, fc1, fc1_b, fc2, fc2_b; } pn_vit_merger;
+ *                       out[n / M^2][text hidden]. A DeepStack merger norms
+ *                       each group's row instead, in scratch, and leaves X
+ *                       as it was for the blocks above. */
+typedef struct {
+    pn_tensor ln, ln_b, fc1, fc1_b, fc2, fc2_b;
+    int post;                /* the norm is over the merged row (DeepStack's) */
+} pn_vit_merger;
 
 void   pn_vit_patch_rc(uint32_t i, uint32_t pw, uint32_t M, uint32_t *r, uint32_t *c);
 void   pn_vit_norm_table(pn_model *m, float norm[3][256]);
@@ -137,6 +149,7 @@ float *pn_vit_patches(const uint8_t *px, uint32_t rw, uint32_t rh, uint32_t P, u
 void   pn_vit_embed(pn_ctx *c, float *X, const float *patches, uint32_t n,
                     const pn_tensor *w, const pn_tensor *b);
 void   pn_vit_bind_merger(pn_model *m, pn_vision *v, pn_vit_merger *g, uint32_t M);
+void   pn_vit_bind_deep(pn_model *m, pn_vision *v, pn_vit_merger *g, uint32_t M, uint32_t k);
 void   pn_vit_merge(pn_ctx *c, const pn_vision *v, const pn_vit_merger *g, float *X,
                     uint32_t n, uint32_t M, float *out);
 

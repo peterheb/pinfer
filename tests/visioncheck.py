@@ -24,6 +24,13 @@ Per case and per file:
     presence and repeat penalties off: text for text for a float32 file,
     printed for a quantized one.
 
+Then, once per run, the first case's dump made malformed eight ways - the
+magic, the version, a count that is not the grid, the width, the number of
+DeepStack sets, rows cut short, DeepStack rows cut short, and a count of four
+billion rows in a file of a few hundred - each of which pinfer has to refuse
+with its reason before it allocates (core/image.c, read_dump;
+docs/MEMORY_SAFETY.md).
+
 A float32 file of the same checkpoint is the strict comparison: transformers
 ran in float32 with TF32 off, so the gap is pinfer's fp16 KV cache and the
 order of its additions. A quantized file is checked more loosely, because
@@ -33,6 +40,8 @@ Standard library only.
 """
 import json
 import os
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -181,6 +190,57 @@ def check(pinfer, model, ref, case, tmp, data_pad, checkpoint=""):
              "the same" if same else "differs: %r" % got[:70]))
 
 
+def malformed(pinfer, model, ref, case, tmp):
+    """The first image's dump, broken one way at a time."""
+    emb = os.path.join(ref, "emb")
+    names = sorted(os.listdir(emb))
+    path = os.path.join(tmp, "m.json")
+    with open(path, "w") as f:
+        json.dump(pinfer_messages(case["messages"], os.path.join(ref, "img")), f)
+    # the case's own image: whichever dump the CLI asks for, they are all
+    # broken the same way below
+    raw = {n: open(os.path.join(emb, n), "rb").read() for n in names}
+    ver, n, gh, gw, hid = struct.unpack_from("<IIIII", raw[names[0]], 4)
+    head = 36 if ver == 2 else 32
+
+    def at(b, off, fmt, v):
+        b = bytearray(b)
+        struct.pack_into(fmt, b, off, v)
+        return bytes(b)
+
+    def huge(b):
+        b = bytearray(b)
+        struct.pack_into("<III", b, 8, 65536 * 65535, 65536, 65535)
+        return bytes(b)
+    breaks = [
+        ("magic", lambda b: b"PNIX" + b[4:], "not rows of width"),
+        ("version 3", lambda b: at(b, 4, "<I", 3), "not rows of width"),
+        ("a count that is not the grid", lambda b: at(b, 8, "<I", n + 1), "not rows of width"),
+        ("the width", lambda b: at(b, 20, "<I", hid + 1), "not rows of width"),
+        ("rows cut short", lambda b: b[:head + 4 * hid * n // 2], "cut short"),
+        ("four billion rows", huge, "cut short"),
+    ]
+    if ver == 2:
+        breaks += [
+            ("a DeepStack set more", lambda b: at(b, 32, "<I", struct.unpack_from("<I", b, 32)[0] + 1),
+             "not rows of width"),
+            ("DeepStack rows cut short", lambda b: b[:-4 * hid], "cut short"),
+        ]
+    d = os.path.join(tmp, "bad")
+    for what, brk, want in breaks:
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d)
+        for nm, b in raw.items():
+            open(os.path.join(d, nm), "wb").write(brk(b))
+        r = subprocess.run([pinfer, "logits", model, "--messages", path, "-c", "1024", "--top", "1",
+                            "--no-warm", "-t", "4"], capture_output=True, encoding="utf-8",
+                           errors="replace", env=dict(os.environ, PN_IMAGE_EMBEDS=d))
+        if r.returncode <= 0 or want not in r.stderr:
+            fail("%s malformed dump, %s" % (os.path.basename(model), what),
+                 "exit %d, stderr %r" % (r.returncode, r.stderr[-200:]))
+    print("%s: %d malformed dumps refused" % (os.path.basename(model), len(breaks)))
+
+
 def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
@@ -191,6 +251,8 @@ def main():
         for model in models:
             for case in data["cases"]:
                 check(pinfer, model, ref, case, tmp, data["image_token_id"], data["checkpoint"])
+        if models:
+            malformed(pinfer, models[-1], ref, data["cases"][0], tmp)
     if bad:
         print("visioncheck: %d failure(s)" % bad)
         sys.exit(1)

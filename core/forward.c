@@ -546,7 +546,11 @@ void pn_snap_free(pn_snap *s) {
  * back past, and why nothing about positions needs saving in a pn_snap. The
  * delta-rule layers see none of it: they have no positions. */
 static void images_forget(pn_ctx *c, uint32_t pos) {
-    while (c->n_img && c->img[c->n_img - 1].at >= pos) free(c->img[--c->n_img].rows);
+    while (c->n_img && c->img[c->n_img - 1].at >= pos) {
+        pn_ctx_image *im = &c->img[--c->n_img];
+        free(im->rows);
+        free(im->deep);
+    }
 }
 
 void pn_ctx_add_image(pn_ctx *c, uint32_t at, const pn_image_embeds *e) {
@@ -555,6 +559,9 @@ void pn_ctx_add_image(pn_ctx *c, uint32_t at, const pn_image_embeds *e) {
                                m->hdr.name);
     if (!e->n || (uint64_t)e->gh * e->gw != e->n)
         pn_die("image: %u rows for a %u x %u grid", e->n, e->gh, e->gw);
+    if (e->n_deep != m->img_deep || (m->img_deep && !e->deep))
+        pn_die("image: %u sets of DeepStack rows for a file that adds %u",
+               e->n_deep, m->img_deep);
     if (at > c->max_ctx || e->n > c->max_ctx - at)
         pn_die("image: %u rows at slot %u past the context's %u", e->n, at, c->max_ctx);
     images_forget(c, at);
@@ -570,8 +577,42 @@ void pn_ctx_add_image(pn_ctx *c, uint32_t at, const pn_image_embeds *e) {
     size_t rows = pn_size_mul(e->n, m->hidden, "image embeddings");
     size_t bytes = float_bytes(rows, "image embeddings");
     pn_ctx_image *im = &c->img[c->n_img++];
-    *im = (pn_ctx_image){ at, e->n, e->gh, e->gw, e->digest, pn_alloc(bytes) };
+    *im = (pn_ctx_image){ at, e->n, e->gh, e->gw, e->digest, pn_alloc(bytes), NULL };
     memcpy(im->rows, e->rows, bytes);
+    if (m->img_deep) {
+        size_t deep = pn_size_mul(bytes, m->img_deep, "DeepStack rows");
+        im->deep = pn_alloc(deep);
+        memcpy(im->deep, e->deep, deep);
+    }
+}
+
+/* DeepStack: after text layer l < m->img_deep, every image column of the
+ * chunk gets its image's deep row set l added to its residual - which is
+ * transformers' _deepstack_process (Qwen3VLTextModel, and North's
+ * CohereCompassTextModel), done by slot. Each set is a merger over an
+ * earlier block of the tower (8, 16 and 24 of North's 27), so the text
+ * model is handed the picture at three depths as well as the last.
+ *
+ * By slot is what keeps it right however a prompt is cut: a chunk that
+ * starts or ends inside an image finds the rows for exactly its own columns,
+ * and a prefix the context already holds was forwarded with the same rows,
+ * which are a function of the image's pixels and nothing else - so the
+ * prefix match keys on the digest (core/serve.c, image_prefix) and needs
+ * nothing more. Every column of a deep layer is computed, since only the
+ * last layer drops any (pn_first_out), and model.c keeps img_deep below
+ * that. */
+static void image_deep(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
+    pn_model *m = c->m;
+    pn_act_drop(c);
+    for (uint32_t t = 0, i = 0; t < T; t++) {
+        uint32_t slot = p0 + t;
+        while (i < c->n_img && c->img[i].at + c->img[i].n <= slot) i++;
+        if (i == c->n_img || slot < c->img[i].at) continue;
+        const pn_ctx_image *im = &c->img[i];
+        const float *d = im->deep + ((size_t)l * im->n + (slot - im->at)) * m->hidden;
+        float *x = c->x + (size_t)t * m->hidden;
+        for (uint32_t j = 0; j < m->hidden; j++) x[j] += d[j];
+    }
 }
 
 /* The chunk at slots p0.. : every image column's input row, and every
@@ -665,6 +706,10 @@ void pn_layernorm_row(float *out, const float *x, const float *w, const float *b
         ss += d * d;
     }
     float m = (float)mu, scale = 1.0f / sqrtf((float)(ss / n) + eps);
+    if (!b) {
+        for (uint32_t i = 0; i < n; i++) out[i] = (x[i] - m) * scale * w[i];
+        return;
+    }
     for (uint32_t i = 0; i < n; i++) out[i] = (x[i] - m) * scale * w[i] + b[i];
 }
 
@@ -682,7 +727,7 @@ static void ln_rows(void *ud, uint32_t r0, uint32_t r1) {
 void pn_layernorm(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
                   const pn_tensor *b, uint32_t rows, uint32_t n, float eps) {
     pn_act_drop(c);
-    ln_job j = { out, x, (const float *)w->data, (const float *)b->data, n, eps };
+    ln_job j = { out, x, (const float *)w->data, b ? (const float *)b->data : NULL, n, eps };
     pn_parallel_for(rows, rows * n * 2, ln_rows, &j);
 }
 
@@ -2160,8 +2205,26 @@ static void forward_chunk(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t
          * HuggingFace's output_hidden_states[l+1]. Everything that steers a
          * model refers to this point and to nothing else. */
         pn_steer_apply(c, l, T);
+        /* after the hook, as transformers records a layer's output before
+         * _deepstack_process adds to it */
+        if (l < m->img_deep && c->n_img) image_deep(c, l, T, p0);
     }
     if (T > 1) prompt_end();
+}
+
+/* The final norm of `rows` rows of x into out: an RMSNorm in
+ * m->norm_groups groups, or the LayerNorm with no bias a Cohere block ends
+ * with (m->final_ln). And one row of it, with no pool. */
+static void final_norm(pn_ctx *c, float *out, const float *x, uint32_t rows) {
+    pn_model *m = c->m;
+    if (m->final_ln) pn_layernorm(c, out, x, &m->final_norm, NULL, rows, m->hidden, m->rms_eps);
+    else pn_rmsnorm_g(c, out, x, &m->final_norm, rows, m->hidden, m->norm_groups);
+}
+
+static void final_norm_row(const pn_model *m, float *out, const float *x) {
+    const float *w = (const float *)m->final_norm.data;
+    if (m->final_ln) pn_layernorm_row(out, x, w, NULL, m->hidden, m->rms_eps);
+    else pn_rmsnorm_row(out, x, w, m->hidden, m->norm_groups, m->rms_eps);
 }
 
 /* Final norm for every column of the chunk, then one batched lm_head. The
@@ -2172,7 +2235,7 @@ static void chunk_logits(pn_ctx *c, uint32_t T) {
     if (!c->logits_all)
         c->logits_all = pn_alloc(float_bytes(pn_size_mul(c->chunk, m->vocab, "batched logits"),
                                              "batched logits"));
-    pn_rmsnorm_g(c, c->xn, c->x, &m->final_norm, T, m->hidden, m->norm_groups);
+    final_norm(c, c->xn, c->x, T);
     pn_matmul(c, c->logits_all, c->xn, &m->lm_head, T);
     pn_softcap(c, c->logits_all, T);
 }
@@ -2194,10 +2257,8 @@ void pn_prefill(pn_ctx *c, const int32_t *tokens, uint32_t n) {
  * holds only the last chunk, into dst[hidden]. */
 static void last_norm(pn_ctx *c, uint32_t n, float *dst) {
     pn_model *m = c->m;
-    pn_act_drop(c);     /* pn_rmsnorm_row writes c->xn behind pn_rmsnorm's back */
-    pn_rmsnorm_row(dst, c->x + (size_t)((n - 1) % c->chunk) * m->hidden,
-                   (const float *)m->final_norm.data, m->hidden, m->norm_groups,
-                   m->rms_eps);
+    pn_act_drop(c);     /* the row norm writes c->xn behind pn_rmsnorm's back */
+    final_norm_row(m, dst, c->x + (size_t)((n - 1) % c->chunk) * m->hidden);
 }
 
 float *pn_forward(pn_ctx *c, const int32_t *tokens, uint32_t n, float *all) {
@@ -2255,8 +2316,7 @@ const float *pn_forward_hidden(pn_ctx *c, const int32_t *tokens, uint32_t n,
         done += T;
     }
     advance(c, n);
-    pn_rmsnorm_g(c, c->xn, c->x + (size_t)(last - keep) * m->hidden, &m->final_norm,
-                 keep, m->hidden, m->norm_groups);
+    final_norm(c, c->xn, c->x + (size_t)(last - keep) * m->hidden, keep);
     return c->xn;
 }
 
@@ -2278,7 +2338,8 @@ static float *encode(pn_ctx *c, const int32_t *tokens, uint32_t n) {
     embed_rows(m, X, tokens, n);
     /* an image's rows over its pads', and nothing else: an encoder's images
      * are in line (EmbeddingGemma 2), so no position moves */
-    if (c->n_img && m->img_grid) pn_die("%s: an encoder with grid image positions", m->hdr.name);
+    if (c->n_img && (m->img_grid || m->img_deep))
+        pn_die("%s: an encoder with grid image positions or DeepStack rows", m->hdr.name);
     for (uint32_t i = 0; i < c->n_img; i++) {
         const pn_ctx_image *im = &c->img[i];
         if (im->at + im->n > n) pn_die("embed: image rows past the input");
@@ -2336,8 +2397,7 @@ void pn_embed_images(pn_ctx *c, const int32_t *tokens, uint32_t n,
     double *acc = pn_alloc(pn_size_mul(H, sizeof(double), "embedding accumulator"));
     float *row = pn_alloc(float_bytes(H, "embedding row"));
     for (uint32_t t = 0; t < n; t++) {
-        pn_rmsnorm_row(row, X + t * H, (const float *)m->final_norm.data, m->hidden,
-                       m->norm_groups, m->rms_eps);
+        final_norm_row(m, row, X + t * H);
         for (size_t i = 0; i < H; i++) acc[i] += row[i];
     }
     for (size_t i = 0; i < H; i++) c->xn[i] = (float)(acc[i] / n);

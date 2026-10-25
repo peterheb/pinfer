@@ -49,6 +49,7 @@ enum {
     PN_PRETOK_K2     = 6,   /* LFM2's digits and symbols, marks and joiners in the word, NFC (K2-Horizon) */
     PN_PRETOK_QWEN2  = 7,   /* the llama-3 alternation with single digits and no marks, NFC (Qwen2/Qwen3) */
     PN_PRETOK_GEMMA  = 8,   /* no pre-tokenizer: character-level BPE with byte fallback (Gemma 4) */
+    PN_PRETOK_COHERE = 9,   /* Split(\d{1,3}) in threes from a number's end, then o200k's cased alternation (North) */
     PN_PRETOK_COUNT
 };
 
@@ -71,6 +72,7 @@ enum {
     PN_CHAT_GEMMA4       = 14,  /* <bos>, <|turn>role ... <turn|>, <|think|> in the system turn, a <|channel>thought block (Gemma 4) */
     PN_CHAT_SPARK26      = 15,  /* spark with a thinking_effort line, compact tools JSON (Spark-X2.6) */
     PN_CHAT_GEMMA4_BOLT  = 16,  /* gemma4 with a model turn's text ahead of its tool calls (Nemotron 3.5 Bolt) */
+    PN_CHAT_COHERE       = 17,  /* <BOS_TOKEN>, <|START_OF_TURN_TOKEN|><|USER_TOKEN|> ... <|END_OF_TURN_TOKEN|> (North) */
     PN_CHAT_COUNT
 };
 

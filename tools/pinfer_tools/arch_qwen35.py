@@ -58,6 +58,12 @@ transforms:
     9B's 4304) cannot be a q8_0 row, so fc1 gains zero rows and fc2 zero
     columns up to the next multiple: gelu(0) is 0, and the pad adds exactly
     nothing.
+
+North-Micro-Vision (convert.py, convert_cohere_hf) carries this tower too,
+with Qwen3-VL's DeepStack mergers besides: `deepstack_merger_list.*`, which
+`plan_vision` writes as `v.deep<k>.*` wherever the config names deepstack
+layers. A Qwen3.5 text model adds no such rows, and its converter refuses a
+tower that has them.
 """
 from __future__ import annotations
 
@@ -469,10 +475,13 @@ def has_vision(index):
 
 
 def vision_geometry(cfg):
+    """`deep` is DeepStack's: the blocks after which a merger of its own reads
+    the patches, in order (North's [8, 16, 24]; Qwen3.5 has none)."""
     vc = cfg["vision_config"]
-    if vc.get("deepstack_visual_indexes"):
-        raise SystemExit("qwen35 vision: deepstack layers %s are not supported"
-                         % vc["deepstack_visual_indexes"])
+    deep = [int(i) for i in vc.get("deepstack_visual_indexes") or ()]
+    if deep != sorted(set(deep)) or any(not 0 <= i < int(vc["depth"]) for i in deep):
+        raise SystemExit("qwen35 vision: deepstack layers %s are not distinct blocks "
+                         "of %d, in order" % (deep, int(vc["depth"])))
     acts = {"gelu_pytorch_tanh": ACT_GELU_TANH, "gelu": ACT_GELU}
     if vc.get("hidden_act") not in acts:
         raise SystemExit("qwen35 vision: hidden_act %r" % vc.get("hidden_act"))
@@ -487,7 +496,7 @@ def vision_geometry(cfg):
                 merge=int(vc["spatial_merge_size"]), out_hidden=int(vc["out_hidden_size"]),
                 pos_side=side, act=acts[vc["hidden_act"]],
                 rope_theta=float(rp.get("rope_theta", 10000.0)),
-                channels=int(vc.get("in_channels", 3)))
+                channels=int(vc.get("in_channels", 3)), deep=deep)
 
 
 def plan_vision(cfg, preproc, max_tokens):
@@ -552,4 +561,17 @@ def plan_vision(cfg, preproc, max_tokens):
           Entry("v.merge_fc2", V + "merger.linear_fc2.weight", V_MERGER,
                 (g["out_hidden"], m4)),
           Entry("v.merge_fc2_b", V + "merger.linear_fc2.bias", F32, (1, g["out_hidden"]))]
+    # DeepStack's mergers have the merger's shape but norm the merged row, all
+    # four patches at once, rather than each patch (use_postshuffle_norm). How
+    # many the text half adds is its own param, image.deep; where each reads
+    # is the tower's.
+    for k, after in enumerate(g["deep"]):
+        n, d = "v.deep%d." % k, V + "deepstack_merger_list.%d." % k
+        _u32(p, n + "after", after)
+        e += [Entry(n + "ln", d + "norm.weight", F32, (1, m4)),
+              Entry(n + "ln_b", d + "norm.bias", F32, (1, m4)),
+              Entry(n + "fc1", d + "linear_fc1.weight", V_MERGER, (m4, m4)),
+              Entry(n + "fc1_b", d + "linear_fc1.bias", F32, (1, m4)),
+              Entry(n + "fc2", d + "linear_fc2.weight", V_MERGER, (g["out_hidden"], m4)),
+              Entry(n + "fc2_b", d + "linear_fc2.bias", F32, (1, g["out_hidden"]))]
     return p, e

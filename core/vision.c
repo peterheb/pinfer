@@ -170,7 +170,14 @@ pn_ctx *pn_vision_ctx(pn_vision *v, uint32_t n) {
 }
 
 void pn_vit_forward(pn_vision *v, pn_ctx *c, float *X, uint32_t n, const float *rope) {
+    pn_vit_blocks(v, c, X, n, rope, 0, v->enc.n_layers);
+}
+
+void pn_vit_blocks(pn_vision *v, pn_ctx *c, float *X, uint32_t n, const float *rope,
+                   uint32_t l0, uint32_t l1) {
     const uint32_t H = v->hidden, C = c->chunk, nh = v->n_heads, hd = v->head_dim;
+    if (l0 > l1 || l1 > v->enc.n_layers)
+        pn_die("vision blocks %u..%u of %u", l0, l1, v->enc.n_layers);
     const pn_vit_block *B = v->arch->block;
     size_t qn = pn_size_mul(n, H, "vision query buffer");
     float *Q = pn_alloc(pn_size_mul(qn, sizeof(float), "vision query buffer"));
@@ -179,7 +186,7 @@ void pn_vit_forward(pn_vision *v, pn_ctx *c, float *X, uint32_t n, const float *
     /* pn_rope reads row p0 + t of the table, so a table whose row t is
      * patch t's angles makes the ordinary rotation the arch's 2D one */
     c->rope_cs[0] = (float *)rope;
-    for (uint32_t l = 0; l < v->enc.n_layers; l++) {
+    for (uint32_t l = l0; l < l1; l++) {
         /* 1. q, k and v for every patch; k and v into the cache */
         for (uint32_t p0 = 0; p0 < n; p0 += C) {
             uint32_t T = n - p0 < C ? n - p0 : C;
@@ -339,20 +346,31 @@ void pn_vit_embed(pn_ctx *c, float *X, const float *patches, uint32_t n,
     }
 }
 
-void pn_vit_bind_merger(pn_model *m, pn_vision *v, pn_vit_merger *g, uint32_t M) {
+/* A merger's tensor: prefix + leaf, "v.merge_" + "fc1" or "v.deep0." + "fc1" */
+static const char *merger_name(char nm[64], const char *prefix, const char *leaf) {
+    int k = snprintf(nm, 64, "%s%s", prefix, leaf);
+    if (k < 0 || k >= 64) pn_die("vision merger tensor name is too long");
+    return nm;
+}
+
+static void bind_merger(pn_model *m, pn_vision *v, pn_vit_merger *g, uint32_t M,
+                        const char *prefix, int post) {
     if (!M) pn_die("%s: vision merge factor is zero", m->hdr.name);
     uint32_t cells = pn_u32_mul(m, M, M, "vision merge area");
     uint32_t wide = pn_u32_mul(m, cells, v->hidden, "vision merger input width");
-    g->ln = pn_bind_vector(m, "v.merge_ln", v->hidden);
-    g->ln_b = pn_bind_vector(m, "v.merge_ln_b", v->hidden);
-    g->fc1 = pn_bind(m, "v.merge_fc1");
+    uint32_t normed = post ? wide : v->hidden;
+    char nm[64];
+    g->post = post;
+    g->ln = pn_bind_vector(m, merger_name(nm, prefix, "ln"), normed);
+    g->ln_b = pn_bind_vector(m, merger_name(nm, prefix, "ln_b"), normed);
+    g->fc1 = pn_bind(m, merger_name(nm, prefix, "fc1"));
     if (g->fc1.cols != wide)
         pn_die("%s: vision merger takes %u-wide rows, not %u x %u patches of %u",
                m->hdr.name, g->fc1.cols, M, M, v->hidden);
     uint32_t mid = g->fc1.rows;
-    g->fc1_b = pn_bind_vector(m, "v.merge_fc1_b", mid);
-    g->fc2 = pn_bind_matrix(m, "v.merge_fc2", m->hidden, mid);
-    g->fc2_b = pn_bind_vector(m, "v.merge_fc2_b", m->hidden);
+    g->fc1_b = pn_bind_vector(m, merger_name(nm, prefix, "fc1_b"), mid);
+    g->fc2 = pn_bind_matrix(m, merger_name(nm, prefix, "fc2"), m->hidden, mid);
+    g->fc2_b = pn_bind_vector(m, merger_name(nm, prefix, "fc2_b"), m->hidden);
     if (pn_param_u32(m, "v.out_hidden") != m->hidden)
         pn_die("%s: the vision merger writes %u-wide rows into a %u-wide text model",
                m->hdr.name, g->fc2.rows, m->hidden);
@@ -362,15 +380,33 @@ void pn_vit_bind_merger(pn_model *m, pn_vision *v, pn_vit_merger *g, uint32_t M)
     v->enc.widest  = pn_max_u32(v->enc.widest, pn_max_u32(wide, g->fc1.rows));
 }
 
+void pn_vit_bind_merger(pn_model *m, pn_vision *v, pn_vit_merger *g, uint32_t M) {
+    bind_merger(m, v, g, M, "v.merge_", 0);
+}
+
+void pn_vit_bind_deep(pn_model *m, pn_vision *v, pn_vit_merger *g, uint32_t M, uint32_t k) {
+    char prefix[32];
+    snprintf(prefix, sizeof prefix, "v.deep%u.", k);
+    bind_merger(m, v, g, M, prefix, 1);
+}
+
 void pn_vit_merge(pn_ctx *c, const pn_vision *v, const pn_vit_merger *g, float *X,
                   uint32_t n, uint32_t M, float *out) {
-    pn_layernorm(c, X, X, &g->ln, &g->ln_b, n, v->hidden, v->eps);
+    if (!g->post) pn_layernorm(c, X, X, &g->ln, &g->ln_b, n, v->hidden, v->eps);
     const uint32_t wide = g->fc1.cols, cells = M * M;
     const uint32_t nt = n / cells, D = g->fc2.rows;
     for (uint32_t r0 = 0; r0 < nt; r0 += c->chunk) {
         uint32_t T = nt - r0 < c->chunk ? nt - r0 : c->chunk;
         float *o = out + (size_t)r0 * D;
-        pn_matmul(c, c->s[0], X + (size_t)r0 * wide, &g->fc1, T);
+        const float *in = X + (size_t)r0 * wide;
+        if (g->post) {
+            /* the merged row normed whole, beside X: a DeepStack merger
+             * reads the patches part way up, and the blocks above go on
+             * from what it read */
+            pn_layernorm(c, c->s[1], in, &g->ln, &g->ln_b, T, wide, v->eps);
+            in = c->s[1];
+        }
+        pn_matmul(c, c->s[0], in, &g->fc1, T);
         pn_add_bias(c, c->s[0], &g->fc1_b, T);
         pn_gelu(c, c->s[0], (size_t)T * g->fc1.rows);
         pn_matmul(c, o, c->s[0], &g->fc2, T);
@@ -463,5 +499,6 @@ int pn_vision_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
 void pn_image_embeds_free(pn_image_embeds *e) {
     if (!e) return;
     free(e->rows);
+    free(e->deep);
     memset(e, 0, sizeof *e);
 }

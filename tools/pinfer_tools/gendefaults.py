@@ -163,6 +163,18 @@ CARDS = {
     "nemotron-bolt": {
         "base": {"temperature": 1.0, "top_p": 0.95, "repeat": 1.0},
     },
+    # North Micro Vision's card gives two sets that agree but for one key.
+    # Its transformers example uses "the recommended Transformers sampling
+    # settings", temperature 0.7, top_p 0.8, top_k 20, which is its
+    # generation_config.json too; its vLLM section adds presence_penalty 1.5
+    # (with min_p 0.0 and repetition_penalty 1.0), a penalty transformers'
+    # generate has no argument for. The fuller set is the card's
+    # recommendation, as Qwen3.5's vLLM rows are above. It is not a reasoning
+    # model, so there is no "think" set and no budget.
+    "north": {
+        "base": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0,
+                 "presence": 1.5, "repeat": 1.0},
+    },
 }
 
 
@@ -229,6 +241,8 @@ def family(arch, chat, name=""):
         return "qwen3.5-large" if ("-4b" in hint or "-9b" in hint) else "qwen3.5"
     if arch == "spark":
         return "spark-x2.6" if chat == tokblob.CHAT_SPARK26 else "spark"
+    if arch == "cohere":
+        return "north"
     if arch == "lfm2":
         if "-vl-" in hint:
             return "lfm2.5-vl-3b" if "-3b" in hint else "lfm2.5-vl"

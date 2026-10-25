@@ -390,8 +390,9 @@ static uint64_t pixels_fnv(const pn_image *img) {
 
 static int u32_at(const uint8_t *p) { return (int)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24); }
 
-/* "PNIE", version 1, n, gh, gw, hidden, digest, then n * hidden float32,
- * little-endian (tests/visionref.py). */
+/* "PNIE", version, n, gh, gw, hidden, digest, then n * hidden float32,
+ * little-endian (tests/visionref.py). Version 2 adds a u32 after the digest,
+ * the DeepStack sets that follow the rows, each n * hidden more. */
 static int read_dump(const pn_model *m, const char *dir, const pn_image *img,
                      pn_image_embeds *out, char *why, size_t why_n) {
     char path[4096];
@@ -403,25 +404,48 @@ static int read_dump(const pn_model *m, const char *dir, const pn_image *img,
                  img->w, img->h, (unsigned long long)d);
         return -1;
     }
-    uint8_t hd[32];
-    int ok = fread(hd, 1, sizeof hd, f) == sizeof hd && !memcmp(hd, "PNIE", 4) && u32_at(hd + 4) == 1;
+    uint8_t hd[36];
+    int ok = fread(hd, 1, 32, f) == 32 && !memcmp(hd, "PNIE", 4);
+    uint32_t ver = ok ? (uint32_t)u32_at(hd + 4) : 0;
+    ok = ok && (ver == 1 || (ver == 2 && fread(hd + 32, 1, 4, f) == 4));
     uint32_t n = ok ? (uint32_t)u32_at(hd + 8) : 0, gh = ok ? (uint32_t)u32_at(hd + 12) : 0;
     uint32_t gw = ok ? (uint32_t)u32_at(hd + 16) : 0, hid = ok ? (uint32_t)u32_at(hd + 20) : 0;
-    if (!ok || !n || n != gh * gw || hid != m->hidden) {
+    uint32_t deep = ok && ver == 2 ? (uint32_t)u32_at(hd + 32) : 0;
+    if (!ok || !n || (uint64_t)gh * gw != n || hid != m->hidden || deep != m->img_deep) {
         fclose(f);
-        snprintf(why, why_n, "%s: not rows of width %u for a merged grid", path, m->hidden);
+        snprintf(why, why_n, "%s: not rows of width %u for a merged grid, with %u DeepStack "
+                             "sets", path, m->hidden, m->img_deep);
         return -1;
     }
-    out->rows = pn_alloc((size_t)n * hid * sizeof(float));
-    ok = fread(out->rows, sizeof(float), (size_t)n * hid, f) == (size_t)n * hid;
-    fclose(f);
-    if (!ok) {
-        free(out->rows);
-        out->rows = NULL;
+    /* n is the file's word, so it is held to what the file holds before
+     * anything is allocated: a row and its DeepStack rows per token, the
+     * division first (docs/MEMORY_SAFETY.md) */
+    size_t per = pn_size_mul(pn_size_mul(1 + (size_t)deep, hid, "a dumped image token"),
+                             sizeof(float), "a dumped image token");
+    long at = ftell(f), end = -1;
+    if (at >= 0 && !fseek(f, 0, SEEK_END)) end = ftell(f);
+    if (end < at || fseek(f, at, SEEK_SET) || n > (size_t)(end - at) / per) {
+        fclose(f);
         snprintf(why, why_n, "%s: cut short", path);
         return -1;
     }
-    out->n = n; out->gh = gh; out->gw = gw; out->digest = d;
+    size_t values = pn_size_mul(n, hid, "dumped image rows");
+    out->rows = pn_alloc(pn_size_mul(values, sizeof(float), "dumped image rows"));
+    ok = fread(out->rows, sizeof(float), values, f) == values;
+    if (ok && deep) {
+        size_t dv = pn_size_mul(values, deep, "dumped DeepStack rows");
+        out->deep = pn_alloc(pn_size_mul(dv, sizeof(float), "dumped DeepStack rows"));
+        ok = fread(out->deep, sizeof(float), dv, f) == dv;
+    }
+    fclose(f);
+    if (!ok) {
+        free(out->rows);
+        free(out->deep);
+        out->rows = out->deep = NULL;
+        snprintf(why, why_n, "%s: cut short", path);
+        return -1;
+    }
+    out->n = n; out->gh = gh; out->gw = gw; out->digest = d; out->n_deep = deep;
     return 0;
 }
 

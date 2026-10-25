@@ -44,7 +44,7 @@ else
 endif
 .DEFAULT_GOAL := $(B)pinfer$(EXE)
 
-ARCH ?= llama spark lfm2 qwen35 gemma4
+ARCH ?= llama spark lfm2 qwen35 gemma4 cohere
 
 # Backend detection: aarch64 with the dot-product extension gets neon-dp,
 # aarch64 without gets neon, x86-64 whose native target has AVX2 and FMA gets
@@ -197,8 +197,10 @@ ARCH_DEFS := $(foreach a,$(ARCH),-DPN_ARCH_$(shell echo $(a) | tr a-z A-Z))
 INC := -Icore -Ibackend
 
 CORE_SRC := $(filter-out core/os_%.c,$(wildcard core/*.c)) core/os_$(OS).c
-# an arch may add files of its own beside it: arch/qwen35_vision.c
-ARCH_SRC := $(foreach a,$(ARCH),arch/$(a).c $(wildcard arch/$(a)_*.c))
+# an arch may add files of its own beside it: arch/qwen35_vision.c. North's
+# image tower is Qwen3.5's, so cohere takes that file too, once.
+ARCH_SRC := $(foreach a,$(ARCH),arch/$(a).c $(wildcard arch/$(a)_*.c)) \
+            $(if $(filter qwen35,$(ARCH)),,$(if $(filter cohere,$(ARCH)),arch/qwen35_vision.c))
 BACK_SRC := $(wildcard backend/$(BACKEND)/*.c)
 # udecode, the JPEG and PNG reader core/image.c calls (vendor/udecode)
 VENDOR_SRC := vendor/udecode/udecode.c
@@ -606,7 +608,8 @@ CHECK_MODELS := \
   k2-horizon-0.9b.pnf:K2-Horizon-0.9B: \
   k2-horizon-7b.pnf:K2-Horizon-7B: \
   gemma-4-e2b.pnf:gemma-4-E2B-it:--think=both \
-  nemotron-3.5-bolt-e4b.pnf:NVIDIA-Nemotron-3.5-Bolt-E4B-BF16:--think=both
+  nemotron-3.5-bolt-e4b.pnf:NVIDIA-Nemotron-3.5-Bolt-E4B-BF16:--think=both \
+  north-micro-vision.pnf:North-Micro-Vision-Instruct:
 
 # Larger sizes whose checkpoints ship the same tokenizer.json and chat
 # template as a smaller one above, byte for byte, so `check` learns nothing
@@ -620,7 +623,8 @@ CHECK_MODELS_SAME := \
 # each; every file in CHECK_MODELS still has its tokenizer and template held
 # to its checkpoint. FULL=1 smokes all of them.
 SMOKE_MODELS := minicpm5-1b.pnf spark-x2.5-1.7b.pnf smollm2-360m.pnf lfm2.5-350m.pnf \
-  qwen3.5-0.8b.pnf granite-4.0-1b.pnf llama-3.2-1b.pnf k2-horizon-0.9b.pnf gemma-4-e2b.pnf
+  qwen3.5-0.8b.pnf granite-4.0-1b.pnf llama-3.2-1b.pnf k2-horizon-0.9b.pnf gemma-4-e2b.pnf \
+  north-micro-vision.pnf
 
 # Files with no chat turn to template or stop: the embedders and the
 # reranker. Their tokenizers are still checked, because two of the flavours
@@ -689,9 +693,11 @@ check-smoke: pinfer
 # tests/recipecheck.py then rewrites a copy of smollm2-135m's params into a
 # bad decide.recipe and max_seq_len, and a sparse copy of k2-type-0.9b's
 # into bad marks, head shapes and temperatures, and checks each is refused
-# at load.
+# at load; with North-Micro-Vision here, a sparse copy of its file into bad
+# DeepStack params, mrope sections, layer kinds and heads the same way.
 KIND_MODELS := embeddinggemma-2.pnf qwen3-embedding-0.6b.pnf qwen3-reranker-0.6b.pnf d1-3b.pnf \
                k2-type-0.9b.pnf
+COHERE_MODEL := north-micro-vision.pnf
 
 check-kind: pinfer
 	@set -e; have=""; \
@@ -702,7 +708,8 @@ check-kind: pinfer
 	if ! command -v python3 >/dev/null 2>&1; then echo "check-kind: no python3 - skipping"; exit 0; fi; \
 	for m in $$have; do echo "== smoke $$m"; python3 tests/smoke.py "$$m"; done; \
 	if [ -f "$(MODELS)/smollm2-135m.pnf" ]; then python3 tests/recipecheck.py "$(MODELS)/smollm2-135m.pnf" \
-	  $$([ -f "$(MODELS)/$(DECIDE2_MODEL)" ] && echo --marked "$(MODELS)/$(DECIDE2_MODEL)") --pinfer ./pinfer; fi
+	  $$([ -f "$(MODELS)/$(DECIDE2_MODEL)" ] && echo --marked "$(MODELS)/$(DECIDE2_MODEL)") \
+	  $$([ -f "$(MODELS)/$(COHERE_MODEL)" ] && echo --cohere "$(MODELS)/$(COHERE_MODEL)") --pinfer ./pinfer; fi
 
 # The decision model's prompts through the real tokenizer: every request in
 # tests/decide/golden.jsonl through `pinfer decide --dump-prompt`, its text
@@ -757,7 +764,7 @@ check-image: $(B)tests/imagecheck$(EXE)
 #   make check-vision-enc VISION_ENC_MODELS="qwen3.5-2b.pnf:Qwen3.5-2B \
 #     qwen3.5-4b.pnf:Qwen3.5-4B qwen3.5-9b.pnf:Qwen3.5-9B"
 VISION_ENC_MODELS := qwen3.5-0.8b.pnf:Qwen3.5-0.8B gemma-4-e2b.pnf:gemma-4-E2B-it lfm2.5-vl-450m.pnf:LFM2.5-VL-450M \
-  embeddinggemma-2.pnf:embeddinggemma-2
+  embeddinggemma-2.pnf:embeddinggemma-2 north-micro-vision.pnf:North-Micro-Vision-Instruct
 
 check-vision-enc: $(B)tests/visenc$(EXE)
 	@set -e; py="$(PYTHON)"; ran=0; \
@@ -874,14 +881,17 @@ VISION_TEXT_ONLY := smollm2-135m.pnf
 
 #
 # The same for Gemma 4 E2B from GEMMA_VISION_DIR (its fixtures and an f32
-# file, 19 GB, beside the shipped one), and EmbeddingGemma 2's image
-# embeddings against sentence-transformers' (tests/visionembed.py, from
-# VISION_EMBED_DIR) on the shipped file. Each set is <dir>:<files>, an f32
-# file first, the one people run last.
+# file, 19 GB, beside the shipped one), for North-Micro-Vision from
+# NORTH_VISION_DIR (an f32 file, 9.9 GB; its dumps carry DeepStack's rows),
+# and EmbeddingGemma 2's image embeddings against sentence-transformers'
+# (tests/visionembed.py, from VISION_EMBED_DIR) on the shipped file. Each set
+# is <dir>:<files>, an f32 file first, the one people run last.
 GEMMA_VISION_DIR ?= $(HOME)/pinfer-models/tmp/gemma-vision/text-e2b
+NORTH_VISION_DIR ?= $(HOME)/pinfer-models/tmp/north/text
 VISION_EMBED_DIR ?= $(HOME)/pinfer-models/tmp/gemma-vision/emb-eg2
 VISION_SETS := $(VISION_DIR):qwen3.5-0.8b-f32.pnf,qwen3.5-0.8b.pnf \
-  $(GEMMA_VISION_DIR):gemma-4-e2b-f32.pnf,gemma-4-e2b.pnf
+  $(GEMMA_VISION_DIR):gemma-4-e2b-f32.pnf,gemma-4-e2b.pnf \
+  $(NORTH_VISION_DIR):north-micro-vision-f32.pnf,north-micro-vision.pnf
 
 check-vision: pinfer $(B)tests/snapcheck$(EXE) $(B)tests/imagecheck$(EXE)
 	@set -e; \
