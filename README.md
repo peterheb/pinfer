@@ -3280,12 +3280,29 @@ questions at 256 tokens:
 | LFM2.5-VL-1.6B | 85.4% | 86.7% | 71.8% | 95.0% | 95.8% | 86.8% | 32 / 32 | 13 / 24 |
 
 North reads the photographs as well as the others, and the rendered
-documents and charts nearly as well. Its gap is the terminal sessions,
-light text on a dark screen: asked which file has the error it names the
-`.o` that `make` was building rather than the `.c` the compiler named, in
-7 of 8, it gets the error's line number right once, and it reads the
-count `grep` printed as 0 or 1. The settings dialogs, dark text on light,
-it reads without a miss.
+documents and charts nearly as well, and the settings dialogs without a
+miss. Its gap is the terminal sessions: asked which file has the error
+it names the `.o` that `make` was building rather than the `.c` the
+compiler named, in 7 of 8, it gets the error's line number right once,
+and it gives the count `grep` printed as 0 or 1. It is not the reading,
+nor light text on a dark screen. The eight terminals in transformers
+fp32, greedy, each asked the same three questions:
+
+| the terminal, given as | right |
+|---|---|
+| the screenshot, as in the set | 1 / 24 |
+| the screenshot inverted, dark text on light as the dialogs are | 2 / 24 |
+| the screenshot drawn at twice the size, 1008 tokens | 6 / 24 |
+| its lines as text, no picture | 24 / 24 |
+| North's own transcription of the screenshot, as text | 18 / 24 |
+
+Asked to transcribe a screenshot, it reads the compiler's file and line
+in 7 of 8 and the count in 5 of 8. Asked about the picture, it answers
+from the line `make` printed, `[Makefile:34: island_falcon.o] Error 1`,
+and gives the count as 0 or 1 even on the five screenshots whose
+transcription has it. A larger budget cannot help here: a budget only
+shrinks a picture, and a 576 x 448 terminal is 252 tokens at any budget
+of 256 or more.
 
 **Grounding.** Asked for a box, North answers `[x1, y1, x2, y2]` on a
 0–1000 scale of the picture, as the card says. The shipped file, greedy,
