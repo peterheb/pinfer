@@ -253,6 +253,16 @@ and `--max-tokens` in the engine's sense, tiles and thumbnail together
 (256 never tiles; 2816 is the checkpoint's processor). It needs
 torchvision, which transformers' processor for it requires.
 
+And North-Micro-Vision: Qwen2-VL's processor, as Qwen3.5's, the template's
+`<|IMAGE_PAD|>` widened between `<|VISION_START|>` and `<|VISION_END|>`,
+and `<|END_OF_TURN_TOKEN|>` to stop on. transformers 5.17.0's text rotary
+for it is not the one the checkpoint was trained with (README,
+"North-Micro-Vision, measured on what it is for"), so `visionsample.py`
+and `visionref.py` put 5.16.0's back
+(`pinfer_tools.ref_cohere.use_516_rotary`) before they load it. `visionref.py`'s dumps for it carry DeepStack's three
+sets after the rows, and `visioncheck.py` feeds them to the engine with
+the rows.
+
 **`visionembed.py`** — EmbeddingGemma 2's image embeddings against
 sentence-transformers (`ref`, once, needs torch), and through `pinfer embed
 --image` and `/v1/embeddings` content parts (`check`, standard library, in

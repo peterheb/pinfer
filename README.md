@@ -15,13 +15,13 @@ Pi 3 from 2016 a 230M model answers at 16.4 tok/s in 201 MB of RAM.
 
 ## What this is
 
-Five model families, four CPU backends, one file format. The engine knows
+Six model families, four CPU backends, one file format. The engine knows
 nothing about HuggingFace, GGUF, Jinja or Python: conversion happens offline
 and produces a `.pnf`, which the engine mmaps and uses in place.
 
 | | |
 |---|---|
-| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5, Spark-X2.6), `lfm2` (LFM2 / LFM2.5, LFM2.5-VL), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E4B, EmbeddingGemma 2's text encoder) |
+| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5, Spark-X2.6), `lfm2` (LFM2 / LFM2.5, LFM2.5-VL), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E4B, EmbeddingGemma 2's text encoder), `cohere` (North-Micro-Vision) |
 | backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `avx2` (x86-64 with AVX2 + FMA), `ref` (scalar C, any POSIX host) |
 | weight types | `q4_0`, `q4_1`, `q4_k`, `q6_k`, `q8_0`, `f32` |
 
@@ -236,7 +236,9 @@ both columns.
 | LFM2.5-VL-3B, **`q4_k`** from bf16 ◆, image tower `q8_0` | 2221 MB, 458 MB of it the image tower | 1753.1 MB | 53.3 tok/s | 7.5 tok/s | 7.9 tok/s |
 
 Spark-X2.6-4B (`q4_k`, 2676 MB, 2672.9 MB read a token: X2.5-4B's bytes
-exactly) has no row on this board yet.
+exactly) and North-Micro-Vision (`q4_k`, image tower `q8_0`, 1917 MB, 584
+MB of it the image tower, 1327.4 MB read a token) have no row on this
+board yet.
 
 ◆ **The LFM2.5-VL rows** are pi5c on 2026-10-18 with each file's
 tower, page cache dropped, one discarded run, then the median of three
@@ -683,6 +685,7 @@ actually grows:
 | Spark-X2.5-1.7B | 14.0 KB | 3 layers in 4 are a 512-position ring and never grow |
 | Gemma 4 E2B | 6.0 KB | 35 layers, but 28 are 512-position rings and the last 20 have no cache of their own; three full-attention layers grow |
 | Gemma 4 E4B | 16.0 KB | 42 layers, 35 of them rings and the last 18 sharing; four full-attention layers of two 512-wide KV heads grow |
+| North-Micro-Vision | 28.0 KB | 28 layers, 21 of them 4096-position rings (336 MiB once full, committed as it fills); the 7 full-attention layers grow |
 
 At 8k of context MiniCPM5-1B's cache is 197 MB on top of its weights and
 LFM2.5's is 98 MB, while Spark's sliding layers stop counting after 512
@@ -743,7 +746,7 @@ recipe. The card asks for no penalty; the engine was adding one. Since
 vLLM apply when nobody asks, so what every card's numbers were measured
 under), and it reaches only a file from before that date that carries no
 `gen.repeat`. A penalty applies where a card asks for one: LFM2.5's 1.05 and
-the 2.6B's 1.1. The thirty-three chat files as they ship, read back with
+the 2.6B's 1.1. The thirty-four chat files as they ship, read back with
 `pinfer info`; `·` is a value the card does not name and the engine leaves
 off, and the last column says where the numbers came from:
 
@@ -770,6 +773,7 @@ off, and the last column says where the numbers came from:
 | minicpm5-1b | 0.7 | 0.95 | · | · | 0 | 1 | temp 0.9, top_p 0.95 | card's sampling table |
 | minicpm5-2b | 1 | 0.95 | · | 0 | 0 | 1 | same | card's recommended set |
 | nemotron-3.5-bolt-e4b | 1 | 0.95 | 64 | · | 0 | 1 | same | card, 'Recommended Sampling'; top_k generation_config.json |
+| north-micro-vision | 0.7 | 0.8 | 20 | 0 | 1.5 | 1 | same | card, its transformers example and its vLLM settings |
 | qwen3.5-0.8b | 1 | 1 | 20 | 0 | 2 | 1 | temp 1, top_p 0.95, top_k 20, min_p 0, presence 1.5, repeat 1 | card, 'Best Practices', text rows |
 | qwen3.5-2b | 1 | 1 | 20 | 0 | 2 | 1 | temp 1, top_p 0.95, top_k 20, min_p 0, presence 1.5, repeat 1 | card, 'Best Practices', text rows |
 | qwen3.5-4b | 0.7 | 0.8 | 20 | 0 | 1.5 | 1 | temp 1, top_p 0.95, top_k 20, min_p 0, presence 1.5, repeat 1 | card, 'Best Practices', text rows |
@@ -1347,9 +1351,9 @@ belongs: the embedder recalls at one pass over the corpus, the reranker reads
 each pair and decides, and in the demo it pulls the refund answer from
 0.53 against 0.44 by cosine to 0.82 against 0.25.
 
-**Images** (Qwen3.5, Gemma 4 E2B and E4B, and LFM2.5-VL, a file converted
-with its vision tower; EmbeddingGemma 2 embeds them, below). `--image
-photo.jpg` on the command line, `/image photo.jpg` in a chat for the next
+**Images** (Qwen3.5, Gemma 4 E2B and E4B, LFM2.5-VL and North-Micro-Vision,
+a file converted with its vision tower; EmbeddingGemma 2 embeds them,
+below). `--image photo.jpg` on the command line, `/image photo.jpg` in a chat for the next
 turn, OpenAI `image_url` parts on `/v1/chat/completions`, and an attach
 button on the page at `/`. JPEG, PNG and binary PPM (P6), told apart by
 their first bytes, from a file or as a base64 `data:` URL (`image/jpeg`,
@@ -1548,6 +1552,14 @@ aspect limit. A picture over twice that area is cut into 2 to 10 tiles of
 1024 x 768 photograph is 1.6, 7.4 and 10.2 s to the first token at 256,
 and 12.7, 58 and 78 s tiled, for 9 to 11 points of scene text and nothing
 elsewhere ([the measurement](#lfm25-vl-measured-on-what-it-is-for)).
+
+North-Micro-Vision carries a tower of Qwen3.5-9B's shape with three
+DeepStack mergers of its own, sized by Qwen's rule at the same 256-token
+default. Its checkpoint's processor allows 16384, and on the 419 questions
+576 and 1024 tokens score what 256 does. Asked for a box, it answers
+`[x1, y1, x2, y2]` on a 0–1000 scale of the picture. On the desktop a
+1024 x 768 photograph is 0.47 s to the first token; it has no Pi 5 time
+yet ([the measurement](#north-micro-vision-measured-on-what-it-is-for)).
 
 **Image embeddings** (EmbeddingGemma 2 converted with its tower). `pinfer
 embed model.pnf --image photo.jpg` is one vector for the picture, in the
@@ -3001,6 +3013,299 @@ argmax. The nll above is what that difference costs.
 2026-10-18: the desktop for the answers, the nll and the desktop times,
 pi5c for the Pi times.
 
+### North-Micro-Vision, measured on what it is for
+
+Cohere Labs' North-Micro-Vision-Instruct (created 2026-08-10, Apache 2.0)
+is a 2.4B chat model that reads pictures: a 2B text model on Cohere's
+Command A+ block under a 400M tower trained from SigLIP 2 so400m. It
+converts with its tower into one file, `cohere` with a `v.*` run.
+arch/cohere.c is the text block. The tower is Qwen3.5's
+(arch/qwen35_vision.c) with Qwen3-VL's DeepStack added.
+
+**The text block** was read off transformers 5.16.0's CohereCompass code
+and checked against it:
+
+- **One LayerNorm a layer**, with a weight and no bias (eps 1e-5). The
+  attention and the SwiGLU MLP (6144 wide) both read it, and both are
+  added back at once: `x + attn(ln x) + mlp(ln x)`. So the five matmuls
+  that read the norm (q, k, v, gate, up) share one int8 copy of it, where
+  a llama block quantises twice.
+- **Attention:** 16 query heads and 8 KV heads, 128 wide.
+- **Layers** repeat [sliding, sliding, sliding, full]. A sliding layer
+  looks back 4096 positions and rotates its whole head at θ 50000. A full
+  layer has no positional encoding at all.
+- **The head** is the embedding: 255033 rows used of 262144. The other
+  7111 are padding that no token id reaches, and they are dropped as
+  Qwen3.5's are. In transformers fp32 they hold 1.0e-5 of the softmax on
+  average over 16384 positions of WikiText (0.97% at the worst one).
+  `logit_scale` 0.25 is folded into the final norm's weight, exactly,
+  since it is a power of two.
+
+**An image token has three positions**: time, row and column. The sliding
+layers deal them over their 64 frequencies as Qwen3-VL does, interleaved,
+24, 20 and 20 (`mrope_interleaved: true`). That is Qwen3.5's layout, which
+core/model.c already had. A text token's three positions are equal, so for
+text it is the plain rotary.
+
+**The version of transformers matters.** The card pins 5.16.0. In 5.17.0
+the same class "prerotates on the hw dim": it ignores
+`mrope_interleaved` and turns each lane at a reordered frequency, text
+included. The checkpoint was not trained that way. The same inputs in
+fp32:
+
+| | transformers 5.16.0 | 5.17.0 |
+|---|---|---|
+| eight 2048-token WikiText-2 slices | 2.760 nats a token | 3.397 (+0.637, t 18.98 over the slices) |
+| the 419 questions, greedy, 256 image tokens | 80.4% right | 69.7% (53 lost, 8 gained) |
+| a box for each of four photographs, the grounding below | each on its object | numbers repeated to the token limit: `[163, 220, 362, 362, 362, 526, 526, …` |
+
+The tower is the same in both, to the bit. The engine follows 5.16.0. The
+scripts that measure it run 5.17.0 with 5.16.0's rotary put back
+(`pinfer_tools.ref_cohere.use_516_rotary`), which reads the eight slices
+as the real 5.16.0 does, the same means to four decimals and no token
+further apart than 5.8e-4, and answers the 419 questions as it does, every
+one.
+
+**DeepStack.** Three more mergers read the patches after blocks 8, 16 and
+24 of the tower's 27. Each is a LayerNorm over the merged 4608-wide row,
+then fc1 (4608), GELU and fc2 (2048), and makes one more set of rows per
+picture. The text model adds set k to a picture's columns of the residual
+after its layer k, for k = 0, 1, 2. The engine keeps the sets with the
+picture and adds them by slot (core/forward.c, `image_deep`), so a chunk
+that cuts a picture finds its own columns' rows. The sets carry weight,
+and the check sees them. With the sets zeroed in the rows the engine
+reads, its log-probabilities after the picture are 1.07–5.58 off
+transformers', and 5 of the 6 greedy answers change. With each set added
+one layer late they are 0.93–5.66 off, and 4 of 6 change.
+
+**The tower** has Qwen3.5-9B's shape: 27 blocks 1152 wide, 16 heads, an
+MLP of 4304 padded with zeros to 4320, gelu-tanh, a learned 48 x 48
+position table resampled to the grid plus a 2D rotation, and a 2 x 2
+merge into the text width. The processor is Qwen2-VL's (32-pixel cells,
+bicubic, mean and std 0.5, at least 64 tokens), so the pixels take the
+path Qwen3.5's do.
+
+**The tokenizer** is a byte-level BPE with a pre-tokenizer of its own
+(core/tokenizer.c, Cohere's):
+
+- A Split, `\d{1,3}(?=(?:\d{3})*\b)`, cuts a number into threes from its
+  end: "1234567" is "1" "234" "567". It cuts only a number that ends at a
+  word boundary, and that boundary is onig's `\w`, which is wider than the
+  letters and digits.
+- Then o200k_base's cased alternation: "camelCase" is "camel" "Case", and
+  "HTTPServer" is one piece.
+
+That needs each codepoint's full general category (Lu, Ll, Lt and so on),
+not only its major class, so core/unicode.h now carries it
+(tools/gen_unicode.py). The case-insensitive flavours (Llama 3, Qwen3.5,
+LFM2.5, K2, Qwen3) needed one fold more than ASCII's: under `(?i)`,
+U+017F (ſ) folds to "s", so "don'ſx" is "don" "'ſ" "x", and every one of
+them now reads it so. `tests/tokcheck.py --fuzz 2000` covers all of it:
+3527 strings and 12 malformed ones with 0 mismatches, and whole files
+(code, this README, the card, prose) token for token. On the desktop it
+reads 27.8 MB of text a second, against 22.4 for Qwen3.5's flavour and
+32.0 for Llama 3's (`pinfer tokenize --raw` on WikiText-2's test set, the
+whole of it against its first half, best of five each). The whole
+1.29 MB set, 277k tokens, is 54 ms of `pinfer tokenize`, the file's
+opening included.
+
+**The template** (`cohere`) opens with `<BOS_TOKEN>`. Each turn is
+`<|START_OF_TURN_TOKEN|>`, a role token, the content and
+`<|END_OF_TURN_TOKEN|>`, with nothing between turns. A role the Jinja does
+not know is skipped, as the Jinja skips it, and so a tool result would
+vanish from the prompt: this family takes no tools, and a request with
+`tools` is a 400 that names the template. `template-check`: 16 of 16
+cases. A raw prompt (`ppl`, `--raw`, `/v1/completions`) gets
+`<BOS_TOKEN>` too, the config's bos, as every other family's raw prompt
+gets its own. In transformers fp32 it helps where a raw prompt mostly is,
+at the start: over the first 128 tokens of 16 WikiText passages it is
+−0.212 nats a token (t −4.44). Further in it costs a little: over the
+eight whole slices it is +0.027 from position 128 to 512 and +0.054 after
+(t 4.96), +0.034 in all (t 2.39).
+
+Sampling comes from the card: temperature 0.7, top_p 0.8 and top_k 20,
+its transformers example and its `generation_config.json`, with its vLLM
+section's presence penalty of 1.5 and min_p 0. It does not reason, so
+there is no `--think` set and no budget.
+
+**The checks:**
+
+- **The reference.** tools/pinfer_tools/ref_cohere.py (float64) on the f32
+  file against the same reference on the checkpoint: the logits within
+  9.5e-7, the f32 save's rounding. So the fold and the dropped rows are
+  exact.
+- **The engine against the reference:** the f32 file's logits within
+  3.19e-3 and its log-probabilities within 4.20e-3, with the same top
+  token at all 18 positions.
+- **The engine against transformers' fp32** over 5199 tokens of WikiText:
+  nll within 4.2e-4 a token on average and 9.7e-3 at worst. Past position
+  4095, where the window first drops a position, the figures are 3.9e-4
+  and 8.8e-3.
+- **The tower** (`tests/visionenc.py`). The reference matches transformers'
+  CohereCompassVisionModel within 9.6e-6 relative, DeepStack's rows
+  included. On fp32 activations (`PN_NO_I8=1`) the engine's tower matches
+  the reference on the same weights, the f32 file's or the shipped
+  `q8_0`, with the patches exact, the last block within 6.7e-5, the
+  DeepStack sets within 1.24e-4 and the merged rows within 1.6e-4
+  (|d|/|x| over three pictures).
+- **Whole turns** (`tests/visioncheck.py`, six cases, one with two
+  pictures): log-probabilities within 0.0011–0.0064 after the picture and
+  0.0016–0.0049 at its pads, with the same greedy answer. Eight malformed
+  dumps are refused.
+- **The server** (`tests/visionserve.py`). The template replays an answer
+  as it was generated, so a follow-up keeps the answer's K and V from the
+  prefix cache, 199 of its 211 tokens. It answers as a fresh server does:
+  on the f32 file to the last place, and on the `q4_k` file within 0.081
+  of its log-probabilities, because the decode kernels wrote that K and V
+  where a fresh server's prefill writes them.
+- **The anchor.** On transformers' own answers (below), the f32 file reads
+  +0.000% against transformers' nll of them (t 0.67): 2.0e-4 a token on
+  average and 7.4e-3 at worst, over 23,091 tokens. With the `q8_0`
+  tower, the f32 text gives transformers' fp32 answer word for word on
+  413 of the 419 questions, and the six that differ are scored the same,
+  0 lost and 0 gained.
+
+**The method** is LFM2.5-VL's
+([above](#lfm25-vl-measured-on-what-it-is-for)): transformers' fp32
+answers to the 220 images at temperature 1, from the engine's pixels at
+256 tokens, 23,091 answer tokens; paired nll with t over the images; the
+tower rows hold the text at f32 and the text rows hold the tower at
+`q8_0`; prose is the eight WikiText-2 slices; right is greedy over the 419
+questions, lost and gained against the f32 text for text rows and against
+transformers' fp32 for tower rows. The times are the desktop's (Ryzen 9
+9950X, avx2, 16 threads, a quiet box): the median of three `pinfer bench
+--image --no-warm --draft 0 -c 2048` runs after a discarded one, the
+1024 x 768 photograph at 234 tokens, and the encode the best of three
+`tests/visenc` runs.
+
+**The tower:**
+
+| tower | nll vs f32 tower | t | scene text | lost / gained | tower | desktop encode |
+|---|---|---|---|---|---|---|
+| `f32` | | | | (80.4% right, transformers) | 2155 MB | 1334 ms |
+| **`q8_0`** (ships) | **−0.02%** | −0.65 | +0.09% | 0 / 0 | **584 MB** | **309 ms** |
+| `q6_k` ¹ | −0.06% | −1.24 | +0.01% | | 554 MB | 315 ms |
+| `q4_k` ¹ | +4.33% | 5.00 | +4.36% | | 340 MB | 297 ms |
+
+¹ The tower is 1152 wide, and a K-quant row needs whole 256-weight
+super-blocks. So `--vision-type q4_k` keeps `q4_k` only where a row is a
+multiple of 256, in the patch embedding (768) and the four mergers
+(4608), and falls back to `q4_1` in the blocks; `q6_k` falls back to
+`q8_0` there. The `q6_k` rung is the `q8_0` tower with its mergers at
+`q6_k`. The f32-tower, `q6_k` and `q4_k` files were not run greedily, to
+save the time, so the `q8_0` row counts against transformers' fp32 and
+includes the engine's f32 text.
+
+**The tower ships `q8_0`.** It reads as the f32 tower (−0.02%, t −0.65)
+in 584 MB against 2155, and encodes the photograph in 309 ms against
+1334. The `q6_k` rung reads as f32 too (−0.06%, t −1.24) and is 30 MB
+smaller, the four mergers' share, in the same time; that is too little to
+leave the `q8_0` every other tower here ships. `q4_k`'s `q4_1` blocks
+cost 4.33% (t 5.00), past the line.
+
+**The text:**
+
+| text | after a picture | t | prose | t | right | lost / gained | text | desktop decode | to the first token |
+|---|---|---|---|---|---|---|---|---|---|
+| `f32` | | | | | 80.4% | | 7727 MB | | |
+| `q8_0` | −0.06% | −1.57 | −0.21% | −4.60 | 80.2% | 1 / 0 | 2053 MB | 31.4 tok/s | 0.47 s |
+| `q6_k` | +0.04% | 0.43 | +0.27% | 1.79 | 80.0% | 2 / 0 | 1585 MB | 40.0 tok/s | 0.50 s |
+| **`q4_k`** (ships) | **+1.24%** | 8.16 | +2.63% | 6.81 | 80.7% | 1 / 2 | **1327 MB** | **46.2 tok/s** | **0.47 s** |
+| `q8_0`, fp32 activations: the null | +0.03% | 0.68 | −0.04% | −0.82 | | | | | |
+
+`q4_k` means `--type q4_k`: `wv` and `w_down` at `q6_k` and the tied head
+at `q6_k`, scale search only (`pinfer-tools imatrix` has a reference
+forward for `llama` and `spark` alone).
+
+**The text ships `q4_k`**, by the rule (the smallest rung under about 3%).
+A picture's answers cost 1.24% (t 8.16) and prose 2.63% (t 6.81), and it
+gets 80.7% of the questions right against the f32 text's 80.4% (1 lost,
+2 gained). `q6_k` and `q8_0` read as f32 after a picture (+0.04% and
+−0.06%). The rung pays in decode, 46.2 tok/s against `q6_k`'s 40.0 and
+`q8_0`'s 31.4, and in download: 1917 MB for the file against 2174 and
+2642. The null, the same `q8_0` weights on fp32 activations, reads as the
+int8 ones (+0.03% after a picture, −0.04% on prose), so the int8 path
+costs nothing here. `q8_0`'s prose reading 0.21% *better* than f32
+(t −4.60) is then its weights' rounding, and this instruction-tuned
+model's prose moves with any noise, as Gemma 4 E2B's and
+LFM2.5-VL-450M's did.
+
+**The budget.** The default is 256 tokens. The checkpoint's processor
+allows 16384, every picture at its own size up to that, and the card says
+pictures were trained within an 8K context. Transformers' fp32 greedy
+answers to the 419 questions, from pinfer's pixels at each budget:
+
+| budget | right | photo | scene text | ocr | chart | doc | screen | lost / gained against 256 (p) |
+|---|---|---|---|---|---|---|---|---|
+| **256** (ships) | **80.4%** | 89.2% | 66.7% | 87.5% | 87.5% | 88.7% | 58.9% | |
+| 576 | 80.4% | 86.7% | 70.5% | 87.5% | 87.5% | 88.7% | 58.9% | 7 / 7 (1.00) |
+| 1024: no picture in the set scaled down | 80.9% | 86.7% | 73.1% | 87.5% | 87.5% | 88.7% | 58.9% | 5 / 7 (0.77) |
+
+No budget moves the score. Scene text gains at 1024, 6 questions to 1,
+and the photographs lose 4 to 1. So the default stays 256, the budget the
+other towers here keep, and `--image-tokens` is there for a user who knows
+the picture holds small text. On the desktop the photograph's encode and
+prefill are 0.45 s at 256, 1.31 s at 576 (540 tokens) and 2.20 s at 1024
+(768 tokens), the best of three `tests/visenc --prefill` runs.
+
+**Against the other two of its size**, transformers fp32, the same 419
+questions at 256 tokens:
+
+| model | right | photo | scene text | ocr | chart | doc | screen: dialogs | terminals |
+|---|---|---|---|---|---|---|---|---|
+| North-Micro-Vision | 80.4% | 89.2% | 66.7% | 87.5% | 87.5% | 88.7% | 32 / 32 | 1 / 24 |
+| Qwen3.5-2B | 88.1% | 90.0% | 75.6% | 87.5% | 88.9% | 90.6% | 32 / 32 | 23 / 24 |
+| LFM2.5-VL-1.6B | 85.4% | 86.7% | 71.8% | 95.0% | 95.8% | 86.8% | 32 / 32 | 13 / 24 |
+
+North reads the photographs as well as the others, and the rendered
+documents and charts nearly as well. Its gap is the terminal sessions,
+light text on a dark screen: asked which file has the error it names the
+`.o` that `make` was building rather than the `.c` the compiler named, in
+7 of 8, it gets the error's line number right once, and it reads the
+count `grep` printed as 0 or 1. The settings dialogs, dark text on light,
+it reads without a miss.
+
+**Grounding.** Asked for a box, North answers `[x1, y1, x2, y2]` on a
+0–1000 scale of the picture, as the card says. The shipped file, greedy,
+on four photographs (the 1024 x 768 airliner is the one the times use),
+asked "Find X and give its bounding box in the format [x1, y1, x2, y2]
+with values from 0 to 1000.":
+
+| photograph | asked for | the shipped file | transformers 5.16.0, fp32 |
+|---|---|---|---|
+| a bus, 478 x 640 | the bus | [134, 220, 773, 715] | [134, 220, 784, 735] |
+| a banana cart, 640 x 480 | the bananas | [0, 365, 464, 661] | [0, 355, 464, 661] |
+| a runner, 1024 x 685 | the runner | [247, 45, 573, 1000] | [249, 43, 573, 1000] |
+| an airliner, 1024 x 768 | the airplane | [36, 45, 912, 472] | [36, 43, 912, 469] |
+
+Every box is on its object, and no corner is further than 20 from
+transformers' on the 0–1000 scale (the bus's lower right, 11 across and
+20 down). A box is only text the model writes, so the engine has no code
+for it.
+
+**What it costs to run**, on the desktop, in the four things this model
+has that most here do not:
+
+- **The head.** 255033 rows of 2048 at `q6_k` are 428.5 MB of the 1327.4
+  MB a token reads, a third of it. The two-stage head (core/head.c) reads
+  a 140.8 MB sketch of it and the sixteenth of its rows that score best,
+  167.6 MB in all, and decodes prose at 51.3 tok/s against 45.7 with every
+  row exact (`PN_HEAD=exact`), 12% faster. Qwen3.5-2B's head is about as
+  large (248070 rows, 416.8 MB), and its two bench lines are 40.9 and 44.2.
+- **The layers with no positions.** The 7 full layers read every position
+  and the 21 sliding ones 4096 at most, so past the window only the full
+  layers' 28 KB a position grows. With the context filled to 4096
+  (`PN_BENCH_PP`), decode is 32.9 tok/s, and to 8192 29.6, against 46.2
+  at 512: doubling the context past the window costs 10%. At 8192 the
+  fp16 cache is 587 MB read a token, where 28 full layers would read 940.
+- **DeepStack.** The three extra mergers are 10.2 ms of the `q8_0`
+  tower's 309 ms encode (3%), and 92.1M of its 538.7M weights, 98 MB of
+  the file. In the text model their rows cost three vector adds a picture
+  row, in layers 0 to 2.
+- **The tokenizer**: 27.8 MB a second, above.
+
+2026-10-24: the desktop for the answers, the nll and the times.
+
 ### d1-3B, a decision model: the spike
 
 Liquid AI's d1-3B (2026-10-07, licence lfm1.0) is LFM2.5-VL-3B
@@ -4051,8 +4356,10 @@ arch/spark.c        3:1 sliding/full attention, per-type RoPE, head gate, GeGLU
 arch/lfm2.c         6 attention layers and 10 gated short-conv layers
 arch/qwen35.c       Gated DeltaNet recurrence 3 layers in 4, gated attention
 arch/gemma4.c       an encoder: sandwich norms, per-layer embedding, tanh GeGLU
+arch/cohere.c       one LayerNorm, attention and SwiGLU side by side; NoPE full layers
 core/vision.c       an image tower's driver: two passes a layer, split at the attention
-arch/qwen35_vision.c  Qwen3.5's tower ends: patches, resampled positions, 2x2 merger
+arch/qwen35_vision.c  Qwen3.5's tower ends: patches, resampled positions, 2x2 merger,
+                    and North's DeepStack mergers part way up
 arch/gemma4_vision.c  Gemma 4's tower: its clamped block, per-axis positions, 3x3 pool
 backend/kernels.h   the seam: every function that touches a weight byte
 backend/ref/        scalar C, the definition of correct
@@ -4220,7 +4527,8 @@ authors' terms, which a converted `.pnf` inherits; the converter writes the
 licence it found on the model card into the file's metadata table, and
 `pinfer info` prints it.
 
-- **SmolLM2, SmolLM3, Granite 4, Qwen3.5, K2-Horizon** are Apache-2.0.
+- **SmolLM2, SmolLM3, Granite 4, Qwen3.5, K2-Horizon, North-Micro-Vision**
+  are Apache-2.0.
 - **MiMo-V2.6-Distill-Qwen-9B** is MIT: Xiaomi's fine-tune of Qwen3.5-9B,
   published under its own licence rather than the base model's. The notice
   travels in the file's metadata like every other.
@@ -4265,15 +4573,16 @@ part on the work of the Independent JPEG Group. The header of
   text and images. The 26B-A4B has not been
   converted: `arch/gemma4.c` has no experts. Their audio towers are not
   converted.
-- Images for Qwen3.5 and Gemma 4, as JPEG, PNG or binary PPM (the page at `/`
-  converts anything else the browser shows); one frame each, no video. No audio,
-  no draft model (prompt
-  lookup is the speculation here). `json_schema` is enforced for the
-  keywords JSON mode lists; under `strict` any other keyword is a 400.
+- Images for Qwen3.5, Gemma 4, LFM2.5-VL and North-Micro-Vision, as JPEG,
+  PNG or binary PPM (the page at `/` converts anything else the browser
+  shows); one frame each, no video. No audio, no draft model (prompt lookup
+  is the speculation here). `json_schema` is enforced for the keywords JSON
+  mode lists; under `strict` any other keyword is a 400.
 - Tool calling for ten chat families: Qwen3.5, Granite 4.0, Granite 4.2,
   MiMo, LFM2.5, Gemma 4, MiniCPM5, Spark-X2.5, SmolLM3 and K2-Horizon. A
-  request with `tools` for Llama 3.2 or SmolLM2 is a 400 naming the family
-  (`docs/tool-calling.md` says why for Llama 3.2). Qwen3.5's own format has
+  request with `tools` for Llama 3.2, SmolLM2 or North-Micro-Vision is a 400
+  naming the family (`docs/tool-calling.md` says why for Llama 3.2; North's
+  template writes nothing for a tool turn). Qwen3.5's own format has
   no escape, so a string argument cannot contain the line `</parameter>`;
   Spark's cannot contain the `</arg_value>` token nor Gemma 4's the `<|"|>`
   one; no argument can contain the model's stop token. K2-Horizon refuses a
