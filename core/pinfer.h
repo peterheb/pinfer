@@ -124,6 +124,18 @@ typedef struct pn_model {
     pn_header  hdr;
     void      *map;
     size_t     map_size;
+    /* pn_os_mem_available() as the file was mapped, before a page of it was
+     * read, and the figure core/head.c weighs the sketch against. Linux
+     * counts the file's pages as available whether or not this process has
+     * them mapped, as page cache it could drop; Windows stops counting a page
+     * once it is in this process's working set, so a reading taken after the
+     * prefault has already lost the file. On the 9950X, touching every page
+     * of a mapped 1071 MB file, already cached, took 963-990 MB off Windows
+     * 11's ullAvailPhys and 0-11 MB off MemAvailable under WSL2's Linux 6.18
+     * (five rounds each; backend/neon/CLIMB.md, 2026-10-26). Read before the
+     * first touch, the figure means the same on both: what the system can
+     * give this model, its file included. */
+    size_t     mem_avail;
     const pn_param       *params;
     const pn_tensor_desc *descs;
     const struct pn_arch *arch;
@@ -251,6 +263,17 @@ double pn_model_prefault(pn_model *m);           /* returns MB/s */
 void   pn_model_wake_tower(const pn_model *m);
 void   pn_model_free(pn_model *m);
 size_t pn_kv_bytes_per_token(const pn_model *m);
+/* What a context of `ctx` positions holds once it is full, as pn_ctx_new
+ * sizes it: the KV cache, and the recurrent state below. */
+uint64_t pn_cache_bytes(const pn_model *m, uint32_t ctx);
+/* The conv and linear-attention state, which does not grow with the context
+ * and is what a light snapshot copies (pn_snap_new): 0 for a file of
+ * attention layers alone, 20 MB for Qwen3.5-0.8B's eighteen linear ones. */
+uint64_t pn_state_bytes(const pn_model *m);
+/* The bytes of the file a decode keeps in memory: what a token streams, and
+ * the header and tokenizer. Not an embedding table that is not the head,
+ * nor the cold tensor or the tower: a token reads a row of those, or none. */
+uint64_t pn_model_hot_bytes(const pn_model *m);
 
 /* Reasoning tokens a request gets when it asked for an effort level, the file
  * carries no gen.think.budget and the client named no think_budget of its own.
@@ -441,7 +464,9 @@ typedef struct pn_ctx {
      * (greedy, or a top-k with no nucleus cut). Its penalties come along,
      * because they lower the best token and nothing in the tail. */
     float shortlist_temp, shortlist_repeat, shortlist_presence;
-    struct pn_head *head;          /* the sketch, built on first use */
+    /* the sketch: whether this context gets one is decided when it is made
+     * (pn_head_plan), and it is built on first use */
+    struct pn_head *head;
 
     /* A prompt's int8 matmuls in the backend's prefill-panel order at every
      * chunk length, T = 1 included (pn_k_gemm_i8_panel), on a row split that
@@ -713,11 +738,20 @@ void   pn_head(pn_ctx *c, const float *x, float *out);
  * Every path that hands logits out of the head calls it. */
 void   pn_softcap(pn_ctx *c, float *logits, uint32_t rows);
 /* Whether pn_head would try two stages now: c->shortlist set, no adapter
- * bound, and the file has a sketch (built on this call if not yet). */
+ * bound, and the context has a sketch (built on this call if not yet). */
 int    pn_head_two_stage(pn_ctx *c);
+/* pn_ctx_new's call: whether this context's head gets a sketch, which takes
+ * a file that has one and a board with room for it beside the file and the
+ * cache (core/head.c). Where there is no room, a line on stderr says so. */
+void   pn_head_plan(pn_ctx *c);
 void   pn_head_free(struct pn_head *h);
 /* Build the sketch now, not inside the first token: its bytes, 0 for none. */
 size_t pn_head_prepare(pn_ctx *c, double *build_ms);
+/* What pn_head_plan weighed: the bytes of this file's sketch, whether or not
+ * there was room for it (0: the file has none), and what the file, the cache,
+ * the sketch, the drafter and the rest come to against what was available
+ * (both 0 where the system did not say). Returns whether it is to be built. */
+int    pn_head_planned(const pn_ctx *c, size_t *sketch, uint64_t *need, uint64_t *avail);
 /* Tokens answered in two stages, and tokens the guard sent to the full head. */
 void   pn_head_stats(const pn_ctx *c, long *two, long *back);
 int    pn_head_forced(void);       /* PN_HEAD=sketch: `ppl` goes through it too */

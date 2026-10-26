@@ -5123,3 +5123,325 @@ the A72 does. Its scalar body converted one fp16 element an FMA, in order,
 on an in-order core. Why the A72's figure stops at -26% was not looked
 into. The attention left at width 64 is the scores (`PN_SC_RUN`) and the
 accumulate in the proportions of the 2026-10-17 entry.
+
+# 2026-10-26 — the head's sketch against the memory the board has (Zero 2 W `piz2w`, Pi 3B+ `pi3`)
+
+Tree: `185c3c0` plus `core/head.c`'s load-time rule (`pn_head_plan`): the
+sketch is built only where the file a token streams, the cache at the
+whole context, the sketch and a reserve fit what the system had available
+when the file was mapped. The drafter's share joined those terms partway
+through, after m5 below. Not a kernel change; this is the record of the
+measurements the rule and its reserve were set by.
+
+What started it: on piz2w (`gpu_mem=16`, 463 MiB visible, about 329 MiB
+available after boot) Granite 4.0-350m with its 29.7 MB sketch read 0.9
+tok/s on the prose stream, 77,510 major faults a run at a 326 MiB peak,
+and 6.3 tok/s with 2090 faults at 303 MiB through the exact head (the
+2026-10-25 runs on `9e3c8bf` behind README's Zero 2 W table and its ‡
+note).
+
+Units: zbench.py and `free -m` print MiB, pinfer prints 10^6 bytes, so
+the board's 329 "MB" available is 345 MB in pinfer's lines.
+
+## Hypotheses, written before the scan's results were read
+
+| | |
+|---|---|
+| m1 | The cliff belongs to the board, not the file: with its sketch forced (`PN_HEAD=sketch`), LFM2.5-350M at `-c 1024` keeps its prose speed and takes next to no major faults during the prose stream while what was available at load exceeds its peak resident set by more than some E of 10-20 MB. Granite's exact run at about 23 MB of such headroom and the as-shipped 350M at about 30 MB both held their speed |
+| m2 | Below E the sketch loses to the exact head on the same board state: its 19 MB are what push the file out |
+| m3 | What the process holds beside the file, the cache and the sketch (scratch, the tokenizer's tables, logits, the binary and libc) is under 10 MB on the files these two boards run at `-c 1024`; pi3 already read 6-8 MiB of anonymous memory past the sketch and the cache rows touched on LFM2.5-230M, 350M and Granite |
+| m4 | A context actually filled to 4096 holds what `pn_cache_bytes` counts, so where the rule builds the sketch at `-c 4096` a run that fills the context takes no meaningful major faults |
+| m5 | Added after m1-m4, before the drafter runs below had finished: chat and serve hold more than `bench --draft 0`. The drafter they run with by default keeps a row of logits for each of up to 16 positions (16 x vocab x 4 bytes: 15.9 MB for Qwen3.5's 248,070 tokens, 4.1 MB for LFM2.5's 64,402) and, on a file with recurrent state, a snapshot of it (20.2 MB for Qwen3.5-0.8B). On pi3 at a filled 4096 context, where Qwen3.5-0.8B's sketch was already at its edge without them (prose 3.20 and 2.90 tok/s in two runs against the exact head's 2.80), bench's lookup line, which holds both, runs slower with the sketch than without it |
+
+## How it was measured
+
+`~/pnmem/zmem.py` on each board: zbench.py's protocol (wait for 55 C, read
+the file once, one discarded run, then N runs of `pinfer bench --no-warm
+--draft 0 -c C`) with the memory sampled every 0.2 s: the process's VmRSS,
+RssAnon, RssFile, VmSwap and major faults, MemAvailable, and
+`/proc/vmstat`'s `workingset_refault_file` (a page of some file read back
+after it was dropped) and `pswpin` (a page read back from swap), each put
+in the bench phase its sample fell in. Both boards swap to zram, so a major
+fault is either a swap-in, which costs a decompression, or a refault, which
+costs a read from the SD card. Only the second is the thrash.
+
+Less memory came from a balloon: `mmap` of N MiB, every byte written,
+`mlock`ed and held for the whole configuration, under a memlock limit raised
+by `sudo prlimit` for the harness's process alone. The boards' configuration
+was not touched (piz2w keeps `gpu_mem=16`). A balloon of N does not take N
+off MemAvailable, because the kernel first compresses other processes'
+memory into zram, so past 70 MiB it moved what was available very little.
+The scan is therefore read by what each run had available before it
+started. "Headroom" below is that figure less the run's peak RSS, both in
+MiB.
+
+## The four files at full memory (piz2w)
+
+zbench.py on the first tree with the rule (`185c3c0+room-wip2`: a 32 MiB
+reserve and no drafter term, which decide these four the same way),
+02:06-02:36, 1.0 GHz at every sample, 0x0 at both ends:
+
+| | prefill | decode | prose | RSS, MiB | major faults | head |
+|---|---|---|---|---|---|---|
+| LFM2.5-230M | 64.3 | 11.80 | 14.90 | 189 | 0 | two-stage |
+| LFM2.5-350M | 36.6 | 8.30 | 9.80 | 258 | 2 | two-stage |
+| SmolLM2-135M | 67.9 | 12.40 | 12.30 | 159 | 0 | none to build |
+| Granite 4.0-350m | 31.2 | 6.20 | 6.30 | 303 | 1 | exact, by the rule |
+
+pinfer read 350-360 MB (334-343 MiB) available at load.
+
+## The edge: LFM2.5-350M with its sketch forced (piz2w, m1, m2)
+
+`-c 1024`, sketch forced (`PN_HEAD=sketch`) and exact (`PN_HEAD=exact`) at
+each balloon, every run listed, the first of each three discarded by the
+protocol:
+
+| balloon | sketch: headroom, MiB | sketch prose, tok/s | sketch prose faults | exact prose, tok/s |
+|---|---|---|---|---|
+| 40 | +42, +32, +47 | 9.7, 9.7, 9.7 | 128, 0, 0 | 8.2, 8.1, 8.2 |
+| 50 | +29, +29, +31 | 9.7, 9.7, 9.8 | 0, 0, 0 | 8.2, 8.2, 8.2 |
+| 55 | +23, +28, +23 | 9.7, 9.8, 9.6 | 0, 0, 0 | 8.2, 8.2, 8.2 |
+| 60 | +18, +16, +17 | 9.7, 9.5, 9.7 | 0, 0, 6 | 8.3, 7.8, 8.3 |
+| 65 | +13, +20, +21 | 9.6, 9.7, 9.7 | 5958, 2, 0 | 8.3, 8.1, 8.2 |
+| 70 | +4, +2, +12 | 9.7, 9.6, 9.6 | 3404, 8447, 0 | 8.3, 8.2, 8.3 |
+| 75 | +1, +12, +3 | 9.7, 9.7, **5.9** | 5525, 0, 8635 | 8.2, 8.3, 8.2 |
+| 80 | -1, +8, +8 | 9.7, 9.7, 9.7 | 624, 19, 1675 | 8.2, 8.3 |
+| 85 | +1, +6, +1 | 9.7, 9.7, 9.3 | 2980, 2942, 9001 | 8.2, 8.3 |
+| 90 | -2, +2, -7 | 9.6, 9.6, 9.7 | 5123, 3763, 874 | 8.3, **6.8** |
+
+The sketch's peak was 255.5-257.6 MiB and the exact head's 238.7-239.1
+throughout, and past 70 MiB of balloon what was available stayed at
+250-269 MiB whatever the balloon. From 13 MiB of headroom down, most runs
+took thousands of major faults in the prose stream, nearly all swap-ins,
+and kept their speed, down to 7 MiB past the peak. Two did not: balloon
+85's third run, at +1.3 MiB, read 27,049 pages of files back and fell to
+9.3 tok/s, and balloon 75's third, at +2.9 MiB, read 39,815 back during its
+64 prose tokens and fell to 5.9, under every exact run's. At 90 the exact
+head's kept run lost too: 6.8 tok/s, 11,171 pages of files read back, the
+clock at 600 MHz in some samples. Within a few MiB of the line the outcome
+is a draw the kernel makes, not a threshold, and past it the board is short
+whichever head runs.
+
+## Granite 4.0-350m through the exact head as memory shrinks (piz2w)
+
+`PN_HEAD=exact`, `-c 1024`, kept runs, 04:24-05:16:
+
+| balloon | available, MiB | prose, tok/s | peak RSS, MiB | major faults |
+|---|---|---|---|---|
+| 0 | 339-341 | 6.2, 6.2 | 303 | 5, 0 |
+| 10 | 323-328 | 5.9, 6.2 | 303 | 25, 3 |
+| 20 | 319-321 | 6.2, 6.2 | 303 | 7, 0 |
+| 30 | 286-311 | 6.2, 6.2 | 303 | 1, 5 |
+| 43, as the board ships | 299 | 6.2 | 302 | 8 |
+
+The exact head keeps this file's speed down to 286 MiB available, 17 MiB
+under its own peak: MemAvailable leaves out the other processes' memory the
+kernel can still compress into zram. The first run after the 43 MiB
+balloon locked (discarded) paid for that once: 10,418 major faults, 123,012
+pages of files read back, prefill 22.2 tok/s against 30.7.
+
+## A filled context (m4)
+
+piz2w, LFM2.5-350M, `PN_BENCH_PP=3900 bench -c 4096`, one run each,
+04:56-05:10. Both runs reached 81 C and the sketch's touched 600 MHz, so
+their speeds are only roughly comparable; the memory is the point.
+
+| | available, MiB | peak RSS, MiB | anonymous past the cache and sketch | file past its hot part | prose |
+|---|---|---|---|---|---|
+| exact | 337 | 280 | 5.8 MB | 1.3 MB | 5.9 |
+| sketch forced | 326 | 298 | 6.1 MB | 0.7 MB | 6.5 |
+
+The sketch's run read 66,507 pages of files back during the prompt's two
+fills (the file once over) and 9,400 during the prose, at 28 MiB of
+headroom, with no cost the prefill line shows (30.4 against 30.5).
+
+pi3, the same bench with a 3900-token prompt, 02:46-03:55, one run each:
+
+| | available, MiB | peak RSS, MiB | prose faults | file refaults (all phases) | prose |
+|---|---|---|---|---|---|
+| Qwen3.5-0.8B exact | 767 | 680 | 0 | 103 | 2.80 |
+| Qwen3.5-0.8B sketch forced | 764 | 751 | 3985 | | 3.20 |
+| Qwen3.5-0.8B sketch forced, again | 770 | 750 | 1829 | 180,291 | 2.90 |
+| MiniCPM5-1B exact | 769 | 661 | 0 | 70 | 2.90 |
+| MiniCPM5-1B sketch forced | 753 | 714 | 80 | 165,485 | 3.20 |
+
+A filled context holds what `pn_cache_bytes` counts: past the cache and the
+sketch, Qwen3.5-0.8B held 12-14 MB of anonymous memory and 2 MB of the file
+past its hot part, MiniCPM5-1B 6 MB and 10-12 MB (rows of its untied
+embedding, which a token reads one of), and LFM2.5-350M (the Zero's table
+above) 6 MB and 1 MB.
+Qwen3.5-0.8B's sketch at 4096 was already at its edge here, before the
+drafter: one run 14% ahead of the exact head, the other 4%, with the file
+read back once.
+
+## The drafter on a filled context (pi3, Qwen3.5-0.8B, m5)
+
+`PN_BENCH_PP=3900 bench -c 4096 --draft 15`, one run each, 04:19-04:50:
+the pp and prose lines fill the context, then the lookup line resets it
+and drafts at its longest (bench's copy task) with the filled rows still
+resident.
+
+| | available, MiB | peak RSS, MiB | swap, MiB | major faults | prose | lookup |
+|---|---|---|---|---|---|---|
+| exact | 763 | 719 | 0 | 7 | 2.80 | **10.20** |
+| sketch forced | 760 | 768 | 141 | 48,422 | 3.20 | 9.30 |
+
+Through the exact head the lookup phase added 38 MiB (39.8 MB) of anonymous
+memory to the filled context's 81 MiB: the drafter's sixteen rows and
+snapshot, 36.1 MB, and the generator's own vocabulary-sized buffers. With
+the sketch beside them the process outgrew what the board had: the kernel
+compressed 141 MiB of it into zram, read 48,317 pages back and 7,612 pages
+of files, and the lookup line ran 9% under the exact head's.
+
+The same as a chat runs it, 04:47-05:00 and 05:03-05:12: `pinfer
+qwen3.5-0.8b.pnf --raw --file P -c C -n N --temp 0`, P being bench's passage
+repeated, so the model copies on and drafts long.
+
+| `-c`, prompt + generated | | available, MiB | peak RSS, MiB | swap, MiB | major faults | file refaults | decode, tok/s |
+|---|---|---|---|---|---|---|---|
+| 4096, 3289 + 700 | exact | 754 | 718 | 1.7 | 921 | 336 | **8.7** |
+| 4096, 3289 + 700 | sketch forced | 757 | 769 | 162 | 56,968 | 17,059 | 7.8 |
+| 1024, 756 + 240 | exact | 766, 768 | 682 | 0 | 0, 3 | 425, 57 | 7.7, 7.6 |
+| 1024, 756 + 240 | sketch forced | 758, 763 | 753 | 0 | 5, 5 | 1521, 124 | **7.8, 7.8** |
+
+647 of 656 drafted tokens were accepted in both 4096 runs. Through the
+exact head the 4096 run held 16.3 MB of anonymous memory and 1.9 MB of the
+file past what the rule counts (the hot part of the file, the cache at
+4096, the drafter's 36.1 MB): the largest anonymous rest measured, and
+the reserve's figure. The file's pages past its hot part are not counted:
+they belong to tensors a token reads one row of or none, and the kernel can
+drop one for the price of reading that row again. With the sketch the kernel compressed 162 MiB of the process into
+zram as the head went live at the end of the prompt, read 54,340 pages back
+while it decoded, and the decode ran 10% under the exact head's. At 1024
+the same generation fits with its sketch: peak 789.6 MB against the rule's
+787.4, no swap.
+
+## When the figure is read: Linux and Windows (the 9950X, no timing)
+
+What "available" means once a file is mapped differs. A scratch program on
+Windows 11 mapped granite-4.0-1b.pnf (1071 MB, already cached), read
+`ullAvailPhys` (GlobalMemoryStatusEx), touched every page, read it again
+and unmapped, five rounds: the touch took 963-990 MB off it and the unmap
+gave it back. The same in Python under WSL2 (Linux 6.18) moved
+MemAvailable by 0-11 MB. Linux counts a cached page as available whether or
+not a process maps it; Windows stops counting it once it is in a working
+set. So `pn_model_load` reads the figure before it maps the file
+(`m->mem_avail`), where both mean what the system can give the model, its
+file included, and the rule counts the file in its need. The context cap
+(`pn_ctx_default`) and the picture budget (`pn_image_max_pixels`) still read
+it after the prefault, so on Windows they count the file twice. They are
+left as they are here.
+
+## The rule as kept
+
+`pn_head_plan` builds the sketch where the file's hot part, the cache at
+the whole context, the sketch, the drafter at its longest ((PN_DRAFT_MAX +
+1) rows of logits and a copy of the recurrent state) and a 16 MiB reserve
+fit what was available as the file was mapped. Otherwise the exact head
+runs, and a line at load gives the sum and the context at which it would
+fit. The final tree (`185c3c0+room-final`) on pi3, 05:16-05:32, no
+`PN_HEAD`, one run each:
+
+| | `-c` | MB needed | MB available | head | prose |
+|---|---|---|---|---|---|
+| LFM2.5-230M | 1024 | 218 | 779 | two-stage | 16.3 |
+| LFM2.5-350M | 1024 | 288 | 793 | two-stage | 10.8 |
+| Granite 4.0-350m | 1024 | 376 | 806 | two-stage | 8.0 |
+| MiniCPM5-1B | 1024 | 680 | 805 | two-stage | 4.2 |
+| Qwen3.5-0.8B | 1024 | 787 | 809 | two-stage | 3.6 |
+| MiniCPM5-1B | 4096 | 756 | 808 | two-stage | 4.2 |
+| Qwen3.5-0.8B | 4096 | 824 | 811 | exact | 3.1 |
+
+`chat` with no `-c`, the same binary, one load each, 06:10-06:12:
+`pn_ctx_default` gave the two LFM2.5 files the 8192 they want and Granite,
+MiniCPM5-1B and Qwen3.5-0.8B its 4096 floor ("this is the floor, so a long
+reply may swap"); `serve` gives all five 4096, its own base or the same
+floor. Every
+file but Qwen3.5-0.8B built its sketch there. Qwen3.5-0.8B's line at load
+read "come to 824 MB, and 789 MB is available (at -c 1024 it fits)", and in
+the table's run, with 811 available, "(at -c 2816 it fits)". So on this
+board a chat with that file at its default context gives up what the
+sketch was worth on a short one, 3.6 against 3.1 tok/s prose above, to keep
+a filled context with the drafter off the sketch's 7.8 (m5).
+
+The same arithmetic on README's 4 GB Pi 5 table, at the context `serve`
+gave each file and the 3.83 GB low end of that day's figure, leaves every
+sketch in, K2-Horizon-3.7B the closest at 80 MB to spare (desk check, not
+run). More generally, `pn_ctx_default` keeps 400 MiB (419.4 MB) past the
+whole file and the KV cache at whatever context it picks, and what this
+rule counts past those (the sketch, the drafter's rows, the recurrent state
+twice, live and the drafter's copy, and the reserve, less the part of the
+file it does not count as hot) is at most 128.6 MB over the 37 files in
+`models/` that have a sketch: Llama-3.2-3B's 103.6 MB sketch, 8.2 MB of
+rows and the 16.8 MB reserve (the desktop's avx2 build, desk check). So at
+any context that cap picks above its floor the sketch fits, and the exact
+head is left to boards where the cap sits at its 4096 floor, as every file
+does on the Zero 2 W and the three larger ones on this board, and to a
+`-c` past what the cap would give.
+
+The final tree on piz2w, 05:53-06:27, no `PN_HEAD`: zbench.py, README's
+protocol at `-c 1024`. The clock read 800 MHz in some of the 230M's samples
+and 1.0 GHz in all the others, and `get_throttled` was 0x20000 at both ends
+of every file, a capping that happened before this run. Major faults are
+the most in any of the three kept runs.
+
+| | prefill | decode | prose | RSS, MiB | major faults | head |
+|---|---|---|---|---|---|---|
+| LFM2.5-230M | 64.1 | 11.90 | 14.90 | 189 | 0 | two-stage |
+| LFM2.5-350M | 36.3 | 8.30 | 9.80 | 258 | 1 | two-stage |
+| SmolLM2-135M | 68.5 | 12.40 | 12.40 | 159 | 2 | none to build |
+| Granite 4.0-350m | 31.3 | 6.30 | 6.30 | 303 | 189 | exact, by the rule |
+
+At `-c 1024` Granite's sum is 376 MB, against the 350-360 MB available at
+the first table's loads and 358 at the chat line below. `chat` with no
+`-c` gives it the 4096 floor, and its line at load reads "the cache
+at 4096 tokens (119.3) ... come to 464 MB, and 358 MB is available (-c sets
+the cache)": at that context the file and the cache alone, 411 MB, are more
+than the board has, as the context line before it says ("this is the
+floor, so a long reply may swap"). The 350M builds its sketch at chat's
+4096 here.
+
+The 350M at `-c 4096` with the board as it ships stood in for by 43 MiB
+locked, `zmem.py`, one run each, 06:22-06:26:
+
+| balloon | available, MiB | pinfer's MB needed / available | head | prose | peak RSS, MiB | major faults |
+|---|---|---|---|---|---|---|
+| 0 | 331 | 326 / 347 | two-stage | 9.70 | 258 | 14 |
+| 43 | 298 | 326 / 313 | exact | 8.30 | 239 | 0 |
+
+So on a Zero 2 W as it ships, `chat` and `serve` with the 350M at their
+default context take the exact head, 14% under the sketch's prose on a
+short run, and the line at load reads "(at -c 2816 it fits)"; with
+`gpu_mem=16` the sketch stays. As with Qwen3.5-0.8B on pi3, that is the
+whole context being counted for a chat that may never fill it.
+
+## Verdicts
+
+- **m1 refuted in its number.** The sketch kept its speed much nearer the
+  edge than 10-20 MB: in all but two of the sixteen runs with 13 MiB of
+  headroom or less, down to 7 MiB past its peak, it read 9.6-9.7 tok/s, and
+  the thousands of major faults it took there were mostly swap-ins the
+  prose line does not show.
+  The edge is a few MiB wide and a matter of chance inside it. It belongs
+  to the board's state as much as to the board: Granite's exact head held
+  its speed 17 MiB under what MemAvailable promised while the kernel still
+  had other processes to compress.
+- **m2 confirmed where the edge was crossed, and not only for the
+  sketch.** Balloon 75's third run read 5.9 tok/s, under the exact head's
+  8.2-8.3 at the same balloon, and balloon 85's third lost a little (9.3)
+  and still led it; at 90 the sketch's three runs held and the exact head's
+  kept run fell to 6.8.
+- **m3 refuted for the large vocabularies.** The rest was 12-16 MB of
+  anonymous memory on Qwen3.5-0.8B and 6 MB, plus 10-12 MB of embedding
+  rows, on MiniCPM5-1B; under 10 MB only on LFM2.5. The reserve is 16 MiB,
+  the largest anonymous rest measured, not the 32 the first tree guessed.
+- **m4 confirmed for the cache**: a filled 4096 context held what
+  `pn_cache_bytes` counts and 6-16 MB more, on three files. Where the rule
+  without the drafter built a sketch at 4096, filling the context cost
+  nothing measurable on piz2w's LFM2.5-350M and put pi3's Qwen3.5-0.8B at
+  its edge.
+- **m5 confirmed.** With the drafter on a filled 4096 context Qwen3.5-0.8B's
+  sketch lost to the exact head on pi3: 9.30 against 10.20 on bench's lookup
+  line, 7.8 against 8.7 generating as a chat does. The rule counts the
+  drafter at its longest; with it that file runs exact at 4096 on pi3 and
+  keeps its sketch at 1024, where the same generation fits.

@@ -1183,6 +1183,7 @@ static const char bench_text[] =
  * that part (an encoder has no decode, lookup needs --draft). */
 typedef struct {
     double weights_mb, head_mb;
+    double sketch_mb, need_mb, avail_mb;     /* what the load weighed the sketch on */
     int    n_pp, n_tg, n_lk, lk_prompt;
     double pp_ms, tg_ms, prose_ms, lk_ms;
     long   shortlist, sent_back, accepted, drafted;
@@ -1291,9 +1292,11 @@ static void bench_json(const char *path, const pn_model *m, const pn_ctx *c, con
         printf(",\"decode\":{\"tokens\":%d,\"ms\":%.1f,\"tok_s\":%.2f}",
                r->n_tg, r->tg_ms, per_s(r->n_tg, r->tg_ms));
         printf(",\"decode_prose\":{\"tokens\":%d,\"ms\":%.1f,\"tok_s\":%.2f,"
-               "\"head\":\"%s\",\"shortlist\":%ld,\"sent_back\":%ld}",
+               "\"head\":\"%s\",\"shortlist\":%ld,\"sent_back\":%ld,"
+               "\"sketch_mb\":%.1f,\"need_mb\":%.1f,\"avail_mb\":%.1f}",
                r->n_tg, r->prose_ms, per_s(r->n_tg, r->prose_ms),
-               r->head_mb > 0 ? "two-stage" : "exact", r->shortlist, r->sent_back);
+               r->head_mb > 0 ? "two-stage" : "exact", r->shortlist, r->sent_back,
+               r->sketch_mb, r->need_mb, r->avail_mb);
     }
     if (r->n_lk)
         printf(",\"lookup\":{\"prompt\":%d,\"tokens\":%d,\"ms\":%.1f,\"tok_s\":%.2f,"
@@ -1568,15 +1571,27 @@ static int cmd_bench(int argc, char **argv) {
      * LFM2.5-350M sent back 64 of 64. The sketch is built here, outside every
      * timing. */
     double sk_ms = 0;
+    size_t sk_want;
+    uint64_t sk_need, sk_avail;
+    pn_head_planned(c, &sk_want, &sk_need, &sk_avail);
     size_t sk_bytes = pn_head_prepare(c, &sk_ms);
+    r.sketch_mb = sk_want / 1e6; r.need_mb = sk_need / 1e6; r.avail_mb = sk_avail / 1e6;
+    /* what the load weighed it on (core/head.c), where the system said */
+    char room[112] = "";
+    if (sk_avail)
+        snprintf(room, sizeof room, "; %.0f MB with the file, the cache, the drafter and the "
+                 "rest, %.0f available", sk_need / 1e6, sk_avail / 1e6);
     if (sk_bytes) {
         /* what the head costs a token: the whole sketch and a sixteenth of
          * its rows, where the weights line above counts all of them */
         double head = (double)m.lm_head.rows * pn_row_bytes(m.lm_head.type, m.lm_head.cols);
         fprintf(tx, "head       : two-stage, %.1f of its %.1f MB a token "
-               "(a %.1f MB sketch, built in %.0f ms)\n",
-               (sk_bytes + head / 16) / 1e6, head / 1e6, sk_bytes / 1e6, sk_ms);
+               "(a %.1f MB sketch, built in %.0f ms%s)\n",
+               (sk_bytes + head / 16) / 1e6, head / 1e6, sk_bytes / 1e6, sk_ms, room);
         r.head_mb = (sk_bytes + head / 16) / 1e6;
+    } else if (sk_want) {
+        fprintf(tx, "head       : exact, no room for its %.1f MB sketch (%s)\n",
+                sk_want / 1e6, room + 2);
     } else {
         fprintf(tx, "head       : exact\n");
     }

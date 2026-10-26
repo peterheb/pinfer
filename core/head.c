@@ -24,11 +24,13 @@
  * under e^-12 of the best token's.
  *
  * The sketch is built from the file's own rows when a context first asks for
- * it. Nothing in the .pnf changes, and nothing is written to disk.
+ * it, where the board has room for it beside the file and the cache ("room",
+ * below). Nothing in the .pnf changes, and nothing is written to disk.
  */
 #include "pinfer.h"
 #include "kernels.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -81,9 +83,14 @@
 #define PN_HEAD_STRIDE 15      /* odd, so the sample is not every 16th id */
 
 struct pn_head {
+    /* decided when the context is made (pn_head_plan) */
+    size_t   sketch;                 /* this file's sketch, in bytes; 0: it has none */
+    int      build;                  /* ...and there is room for it */
+    uint64_t need, avail;            /* what that was weighed on, for the lines that say so */
+
     uint32_t rows, cols;
     size_t   rb;                     /* pn_sk_row_bytes(cols) */
-    uint8_t *q;                      /* [rows][rb]; NULL: this file has no sketch */
+    uint8_t *q;                      /* [rows][rb]; NULL: not built, or not to be */
     uint16_t wide[PN_SK_WIDE];       /* the columns kept at eight bits */
     uint8_t *is_wide;                /* [cols] */
     int32_t *always;                 /* rows the sketch cannot represent */
@@ -96,8 +103,10 @@ struct pn_head {
 
 /* PN_HEAD=exact keeps every caller on the full head, which is how a
  * two-stage number is measured against and how a suspected sketch bug is
- * bisected. PN_HEAD=sketch additionally sends `pinfer ppl` through the two
- * stages (core/cli.c), which is what its paired nll is taken with. */
+ * bisected. PN_HEAD=sketch builds the sketch even where the board has no
+ * room for it (pn_head_plan), which is how that rule was measured, and
+ * additionally sends `pinfer ppl` through the two stages (core/cli.c), which
+ * is what its paired nll is taken with. */
 static int head_env(void) {
     static int v = -1;
     if (v < 0) {
@@ -107,6 +116,103 @@ static int head_env(void) {
     return v;
 }
 int pn_head_forced(void) { return head_env() == 2; }
+
+/* ----------------------------------------------------------------- room -- */
+
+/* A head that is not quantised or not on the int8 path has no sketch, and
+ * neither has a vocabulary so small that a sixteenth of it is no shortlist.
+ * Nor has one under 1024 wide: a score is a sum over the columns and its
+ * error does not average out over as few as 576. The two such heads in the
+ * fleet (SmolLM2-135M and 360M) score with an error sd of 1.15-1.43 logits
+ * where the wider ones have 0.66-1.19, sent 5-11% of chat tokens back, and
+ * gave 4 of 40 seeded answers that were not the exact head's, for 10% of
+ * decode. An encoder never runs its head. */
+static size_t sketch_bytes(const pn_model *m) {
+    const pn_tensor *w = &m->lm_head;
+    if (head_env() == 1 || getenv("PN_NO_I8") || m->bidir || w->type == PN_F32
+        || w->cols % PN_SK_GROUP || w->cols < PN_HEAD_MIN_COLS || w->rows < 4096)
+        return 0;
+    return (size_t)w->rows * pn_sk_row_bytes(w->cols);
+}
+
+/* Whether the board has room for the sketch, decided once, as the context is
+ * made, against what the system had available when the file was mapped
+ * (m->mem_avail; pinfer.h says why then).
+ *
+ * Everything else a decode keeps in memory is what a token needs; the sketch
+ * only makes a token cheaper. Where the two come to more than the system has
+ * to give, the kernel gives up pages of the file - they are clean, so they
+ * are dropped rather than swapped - and the tokens after read them back off
+ * the storage. On a Zero 2 W with 329 MiB available, Granite 4.0-350m's
+ * 30 MB sketch took its prose stream from 6.3 tok/s to 0.9, at 77,510 major
+ * faults a bench run (README, the Zero 2 W table). So the sketch is built
+ * only where all of this fits what was available:
+ *
+ *   - the part of the file a token streams (pn_model_hot_bytes);
+ *   - the cache at the whole context (pn_cache_bytes): a short chat touches
+ *     a few rows of it, a long one every row;
+ *   - the sketch;
+ *   - what the drafter that chat and serve run with holds at its longest
+ *     (core/generate.c): a row of logits for each of PN_DRAFT_MAX + 1
+ *     positions, and a copy of the recurrent state to rewind to;
+ *   - PN_HEAD_RESERVE, the rest of the process: scratch, logits, the
+ *     tokenizer, the binary.
+ *
+ * Elsewhere every token takes the exact head, and a line at load says so.
+ * The drafter's 36 MB are what took Qwen3.5-0.8B's sketch past the line on
+ * a Pi 3B+ at 4096: generating with it into a filled context, the sketch
+ * read 7.8 tok/s and the exact head 8.7 (backend/neon/CLIMB.md, 2026-10-26).
+ *
+ * At a context pn_ctx_default chose, this fits unless that choice was its
+ * 4096 floor: its own 400 MiB reserve is more than what is counted here
+ * past the file and the cache, at most 129 MB over the 37 files with a
+ * sketch (Llama-3.2-3B; the same entry). So the exact head is for a board
+ * too small for that floor, and for a -c past what a board holds.
+ *
+ * The reserve is the most anonymous memory the rest has measured, which
+ * grows with the vocabulary: on that run Qwen3.5-0.8B (248,070 tokens) held
+ * 16 MB past the terms above, and MiniCPM5-1B (130,560) under bench 6 MB
+ * (the same entry). The pages of the file they held past its hot part, 2 MB
+ * and 10-12 MB, are not counted: they belong to tensors a token reads one
+ * row of or none (pn_model_hot_bytes), and the kernel can drop one for the
+ * price of reading that row again. Nothing more is kept for the kernel,
+ * which held on to the file until a few MB were left: on a Zero 2 W, with
+ * its sketch forced against a locked balloon, LFM2.5-350M read 9.6-9.7
+ * tok/s prose in fourteen of sixteen runs with 13 MiB or less between its
+ * peak and what was available, some of them past it, and the other two 9.3
+ * and 5.9, at 1 and 3 MiB; the exact head read 8.2-8.3. What is available
+ * moves by 10 MiB between loads, so a board near the line takes either head
+ * from one load to the next. */
+#define PN_HEAD_RESERVE ((uint64_t)16 << 20)
+
+void pn_head_plan(pn_ctx *c) {
+    const pn_model *m = c->m;
+    struct pn_head *h = pn_alloc(sizeof *h);
+    c->head = h;
+    h->sketch = sketch_bytes(m);
+    h->build = h->sketch > 0;
+    if (!h->build || !m->mem_avail) return;
+    /* 64 bits throughout: a 32-bit board's size_t would wrap */
+    uint64_t file = pn_model_hot_bytes(m), cache = pn_cache_bytes(m, c->max_ctx);
+    uint64_t draft = (uint64_t)(PN_DRAFT_MAX + 1) * m->vocab * sizeof(float) + pn_state_bytes(m);
+    h->need = file + cache + h->sketch + draft + PN_HEAD_RESERVE;
+    h->avail = m->mem_avail;
+    if (h->need <= h->avail || head_env() == 2) return;
+    h->build = 0;
+    if (pn_model_kind(m) != PN_KIND_LM) return;
+    /* the context that would leave room, where that is one worth having:
+     * how long a chat runs is the user's to know */
+    char fit[48] = "-c sets the cache";
+    uint64_t per = pn_kv_bytes_per_token(m), rest = h->need - per * c->max_ctx;
+    if (per && h->avail > rest && (h->avail - rest) / per >= 512)
+        snprintf(fit, sizeof fit, "at -c %u it fits",
+                 (unsigned)((h->avail - rest) / per) & ~255u);
+    fprintf(stderr, "pinfer: the head runs exact: with its %.1f MB sketch, the file (%.1f MB), "
+                    "the cache at %u tokens (%.1f), the drafter (%.1f) and the rest (%.1f) "
+                    "come to %.0f MB, and %.0f MB is available (%s)\n",
+            h->sketch / 1e6, file / 1e6, c->max_ctx, cache / 1e6, draft / 1e6,
+            PN_HEAD_RESERVE / 1e6, h->need / 1e6, h->avail / 1e6, fit);
+}
 
 /* ---------------------------------------------------------------- build -- */
 
@@ -201,22 +307,11 @@ static void build_rows(void *ud, uint32_t r0, uint32_t r1) {
     free(w); free(code);
 }
 
-static struct pn_head *head_build(pn_ctx *c) {
+static void head_build(pn_ctx *c) {
     pn_model *m = c->m;
     const pn_tensor *w = &m->lm_head;
-    struct pn_head *h = pn_alloc(sizeof *h);
+    struct pn_head *h = c->head;
     uint32_t cols = w->cols, rows = w->rows;
-    /* A head that is not quantised or not on the int8 path has no sketch,
-     * and neither has a vocabulary so small that a sixteenth of it is no
-     * shortlist. Nor has one under 1024 wide: a score is a sum over the
-     * columns and its error does not average out over as few as 576. The two
-     * such heads in the fleet (SmolLM2-135M and 360M) score with an error sd
-     * of 1.15-1.43 logits where the wider ones have 0.66-1.19, sent 5-11% of
-     * chat tokens back, and gave 4 of 40 seeded answers that were not the
-     * exact head's, for 10% of decode. */
-    if (head_env() == 1 || getenv("PN_NO_I8") || w->type == PN_F32
-        || cols % PN_SK_GROUP || cols < PN_HEAD_MIN_COLS || rows < 4096)
-        return h;
 
     double t0 = pn_time_ms();
     h->rows = rows; h->cols = cols; h->rb = pn_sk_row_bytes(cols);
@@ -253,7 +348,6 @@ static struct pn_head *head_build(pn_ctx *c) {
     for (uint32_t r = 0, n = 0; r < rows; r++) if (bad[r]) h->always[n++] = (int32_t)r;
     free(bad);
     h->build_ms = pn_time_ms() - t0;
-    return h;
 }
 
 void pn_head_free(struct pn_head *h) {
@@ -264,16 +358,24 @@ void pn_head_free(struct pn_head *h) {
 }
 
 /* Build the sketch now rather than inside the first token that wants it.
- * Returns its size in bytes, 0 when this file has none. */
+ * Returns its size in bytes, 0 when this context has none. */
 size_t pn_head_prepare(pn_ctx *c, double *build_ms) {
-    if (!c->head) c->head = head_build(c);
-    if (build_ms) *build_ms = c->head->build_ms;
-    return c->head->q ? (size_t)c->head->rows * c->head->rb : 0;
+    struct pn_head *h = c->head;
+    if (h->build && !h->q) head_build(c);
+    if (build_ms) *build_ms = h->build_ms;
+    return h->q ? h->sketch : 0;
 }
 
 void pn_head_stats(const pn_ctx *c, long *two, long *back) {
     *two  = c->head ? c->head->n_two : 0;
     *back = c->head ? c->head->n_back : 0;
+}
+
+int pn_head_planned(const pn_ctx *c, size_t *sketch, uint64_t *need, uint64_t *avail) {
+    *sketch = c->head->sketch;
+    *need = c->head->need;
+    *avail = c->head->avail;
+    return c->head->build;
 }
 
 /* ------------------------------------------------------------ one token -- */
@@ -390,7 +492,7 @@ static int two_stage(pn_ctx *c, const float *x, float *out) {
 
 int pn_head_two_stage(pn_ctx *c) {
     if (!c->shortlist || c->lora) return 0;
-    if (!c->head) c->head = head_build(c);
+    if (c->head->build && !c->head->q) head_build(c);
     return c->head->q != NULL;
 }
 

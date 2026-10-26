@@ -190,6 +190,14 @@ static int held_back(const pn_model *m, span s[2]) {
     return n;
 }
 
+uint64_t pn_model_hot_bytes(const pn_model *m) {
+    uint64_t b = (uint64_t)m->map_size - m->cold_size - m->tower_size;
+    const pn_tensor_desc *e = find_desc(m, "embedding");
+    if (e && m->embedding.data != m->lm_head.data && m->embedding.data != m->cold)
+        b -= e->nbytes;
+    return b;
+}
+
 /* The v.* run, when it is one: no other tensor starts inside it. */
 static void find_tower(pn_model *m) {
     uint64_t lo = UINT64_MAX, hi = 0;
@@ -401,6 +409,7 @@ static void bind_decide(pn_model *m, const char *path) {
 
 void pn_model_load(pn_model *m, const char *path) {
     memset(m, 0, sizeof *m);
+    m->mem_avail = pn_os_mem_available();          /* before the file: pinfer.h */
     const char *why = "";
     if (!(m->map = pn_map_file(path, &m->map_size, &why))) pn_die("%s: %s", path, why);
     char invalid[256];
@@ -719,6 +728,22 @@ static uint64_t kv_fixed_bytes(const pn_model *m) {
         b += row * (g->window ? g->window + chunk : chunk);
     }
     return b;
+}
+
+uint64_t pn_state_bytes(const pn_model *m) {
+    uint64_t b = 0;
+    for (uint32_t l = 0; l < m->n_layers; l++) {
+        const pn_layer_geom *g = &m->geom[l];
+        if (g->kind != PN_LAYER_CONV && g->kind != PN_LAYER_LINEAR) continue;
+        b += (uint64_t)(g->conv_width - 1) * g->conv_channels * sizeof(float);
+        if (g->kind == PN_LAYER_LINEAR)
+            b += (uint64_t)g->lin_v_heads * g->lin_k_dim * g->lin_v_dim * sizeof(float);
+    }
+    return b;
+}
+
+uint64_t pn_cache_bytes(const pn_model *m, uint32_t ctx) {
+    return kv_fixed_bytes(m) + (uint64_t)pn_kv_bytes_per_token(m) * ctx + pn_state_bytes(m);
 }
 
 /* The context a file gets when -c names none.

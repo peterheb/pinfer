@@ -309,6 +309,7 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
     c->logits_all = NULL;      /* only `ppl` and `logits --all` pay for this */
     c->steer_scale = 1.0f;
     c->xq_src = NULL;
+    pn_head_plan(c);           /* whether the head gets its sketch: core/head.c */
 
     pn_pool_start(nt);
     return c;

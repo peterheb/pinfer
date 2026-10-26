@@ -294,11 +294,11 @@ win_arm64:
 WIN_MODELS := SNAP_MODELS=qwen3.5-0.8b.pnf JSON_MODELS="smollm2-360m.pnf qwen3.5-0.8b.pnf" \
               TOOL_MODELS=qwen3.5-0.8b.pnf
 WIN_TESTS := $(addprefix build/win_x64/tests/,fp16check.exe kcheck.exe mdcheck.exe \
-               snapcheck.exe jsoncheck.exe toolcheck.exe decidecheck.exe)
+               snapcheck.exe headcheck.exe jsoncheck.exe toolcheck.exe decidecheck.exe)
 win_x64_check:
 	$(MAKE) CC=$(WIN_X64_CC) B=build/win_x64/ build/win_x64/pinfer.exe $(WIN_TESTS)
 	$(MAKE) -j1 CC=$(WIN_X64_CC) B=build/win_x64/ $(WIN_MODELS) \
-	        check-c check-snap check-json check-toolcheck
+	        check-c check-snap check-head check-json check-toolcheck
 
 # The Windows half of `check`, wherever it can run: skipped without llvm-mingw
 # (a Pi, a Mac), and otherwise both .exe files built, so a Windows build that
@@ -434,6 +434,10 @@ ENGINE_OBJ := $(filter-out $(B)core/cli.o,$(OBJ))
 $(B)tests/snapcheck$(EXE): tests/snapcheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/snapcheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
+$(B)tests/headcheck$(EXE): tests/headcheck.c $(ENGINE_OBJ)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/headcheck.c $(ENGINE_OBJ) $(LDFLAGS)
+
 # The verify-chunk bench: a whole forward of T tokens at a decode position.
 tests/chunkbench: tests/chunkbench.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/chunkbench.c $(ENGINE_OBJ) $(LDFLAGS)
@@ -496,9 +500,9 @@ FULL ?=
 # both want. On the desktop the two streams took `make check` from 248 to
 # 171 s (2026-10-19, started at load 2.8); smoke in the niced stream instead
 # made it 224 s, two engines at once costing more than the overlap gave.
-CHECK_ENGINE := check-snap check-json check-tools check-det check-smoke check-kind check-decide $(if $(FULL),check-win)
+CHECK_ENGINE := check-snap check-head check-json check-tools check-det check-smoke check-kind check-decide $(if $(FULL),check-win)
 CHECK_REST   := check-adapters check-python check-image $(if $(FULL),,check-win)
-CHECK_BINS   := pinfer $(addprefix $(B)tests/,snapcheck$(EXE) jsoncheck$(EXE) toolcheck$(EXE) imagecheck$(EXE))
+CHECK_BINS   := pinfer $(addprefix $(B)tests/,snapcheck$(EXE) headcheck$(EXE) jsoncheck$(EXE) toolcheck$(EXE) imagecheck$(EXE))
 SPARE_CPUS    = $(shell n=`getconf _NPROCESSORS_ONLN 2>/dev/null`; \
                   c=`cat /sys/devices/system/cpu/cpu*/topology/thread_siblings_list 2>/dev/null | sort -u | wc -l`; \
                   [ "$$c" -gt 0 ] 2>/dev/null && echo $$((n - c)) || echo 0)
@@ -794,6 +798,20 @@ check-snap: $(B)tests/snapcheck$(EXE)
 	done; \
 	[ $$ran = 1 ] || echo "check: no model in $(MODELS) to snapshot - skipping check-snap"
 
+# The head's sketch, built where there is room for it and left out a byte
+# short of that (core/head.c), with the same greedy tokens either way. One
+# small file whose head has a sketch is enough: the rule is arithmetic on
+# figures every file has.
+HEAD_MODELS := lfm2.5-350m.pnf
+
+check-head: $(B)tests/headcheck$(EXE)
+	@set -e; ran=0; \
+	for f in $(HEAD_MODELS); do \
+	  [ -f "$(MODELS)/$$f" ] || continue; ran=1; \
+	  ./$(B)tests/headcheck$(EXE) "$(MODELS)/$$f"; \
+	done; \
+	[ $$ran = 1 ] || echo "check: no model in $(MODELS) for the head - skipping check-head"
+
 # JSON mode, on one model per architecture family again: the constraint is the
 # same table everywhere, but what a model does under it is not. The unit half
 # needs no model and always runs. Gemma 4 E2B because its reasoning markers
@@ -977,11 +995,11 @@ remote:
 clean:
 	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d core/webpage.h \
 	      tests/kref.o tests/kref.d \
-	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/chunkbench tests/draftbench \
+	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/headcheck tests/chunkbench tests/draftbench \
 	      tests/jsoncheck tests/toolcheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
 	      tests/isabench tests/resident tests/q4kbench tests/rowhole tests/pmu \
 	      tests/mdcheck tests/mdcheck-san tests/visenc tests/decidecheck tests/decidecheck-san
 	rm -rf build
 
 -include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d $(B)tests/kref.d)
-.PHONY: clean check check-full check-smoke check-args check-image check-vision check-vision-enc check-c check-md-sanitize check-decide check-decide-sanitize check-inline check-snap check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-native remote
+.PHONY: clean check check-full check-smoke check-args check-image check-vision check-vision-enc check-c check-md-sanitize check-decide check-decide-sanitize check-inline check-snap check-head check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-native remote
