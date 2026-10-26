@@ -200,13 +200,15 @@ int pn_image_decode(const uint8_t *buf, size_t len, uint32_t max_pixels, uint8_t
  * and the cap is the only thing that bounds it, because a few hundred bytes
  * of PNG or progressive JPEG can describe a picture of any size. So the cap
  * is a memory budget over 16, and the budget is half of what the system
- * could hand out now (MemAvailable) once the model file - mapped, and
- * needed resident - is taken off. MemAvailable counts the page cache, so the
- * file comes off whether or not its pages are in yet. The other half is for
- * what a decode holds beside its pixels (the file, in base64 and decoded, and
- * a PNG's copy of its IDAT), the encoder after it, and the rest of the board.
- * A 4 GB Pi 5 with the 0.8B loaded has 3.9 GB available: the ceiling. A Pi 3
- * has 0.77 GB: the floor.
+ * could hand out as the model file was mapped (m->mem_avail) once the file -
+ * mapped, and needed resident - is taken off. That figure was read before
+ * the file's first page, so the file comes off it once on Linux and on
+ * Windows alike, where a figure read after the prefault has lost the file
+ * already (pinfer.h); with no model it is the figure now. The other half is
+ * for what a decode holds beside its pixels (the file, in base64 and
+ * decoded, and a PNG's copy of its IDAT), the encoder after it, and the
+ * rest of the board. A 4 GB Pi 5 with the 0.8B loaded has 3.9 GB
+ * available: the ceiling. A Pi 3 has 0.77 GB: the floor.
  *
  * The floor, 12 Mi-pixel: a phone's photo (4032 x 3024) reads on any board
  * that runs a vision model at all, because refusing one makes the model
@@ -228,7 +230,7 @@ int pn_image_decode(const uint8_t *buf, size_t len, uint32_t max_pixels, uint8_t
 #define PN_IMAGE_CAP_MAX (48u << 20)
 
 uint32_t pn_image_max_pixels(const pn_model *m) {
-    size_t avail = pn_os_mem_available(), mapped = m ? m->map_size : 0;
+    size_t avail = m ? m->mem_avail : pn_os_mem_available(), mapped = m ? m->map_size : 0;
     uint64_t px = avail > mapped ? (uint64_t)(avail - mapped) / 2 / UDECODE_MAX_BYTES_PER_PIXEL : 0;
     return px < PN_IMAGE_CAP_MIN ? PN_IMAGE_CAP_MIN : px > PN_IMAGE_CAP_MAX ? PN_IMAGE_CAP_MAX
                                                                            : (uint32_t)px;

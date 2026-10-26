@@ -760,13 +760,18 @@ uint64_t pn_cache_bytes(const pn_model *m, uint32_t ctx) {
  * chat pays for its own length only, but a long trace touches every row of
  * it, and once the cache and the weights outgrow RAM the board swaps. So
  * the cache at the wanted context, plus the whole file as resident (as
- * core/image.c counts it), plus a reserve for the rest, must fit what the OS has available now; where it does not, the
- * context shrinks to what does, never below PN_CTX_FLOOR, serve's 4096 that
- * every file already ran with. The cost per token is the engine's own
- * per-layer geometry, so a hybrid (Qwen3.5's 12 KB a token, LFM2's 16)
- * keeps its whole context where a dense file of the same size (K2-Horizon-
- * 3.7B's 144 KB, 2.4 GB at 16384) is cut. README, "How long a context is",
- * has what each file gets on a 4 GB Pi 5.
+ * core/image.c counts it), plus a reserve for the rest, must fit what the OS
+ * had available as the file was mapped (m->mem_avail, read before its first
+ * page: Windows stops counting a page once it is in the working set, so a
+ * figure read after the prefault has lost the file already, and taking the
+ * file off that one as well would count it twice; pinfer.h has the
+ * numbers). Where it does not fit, the context shrinks to what does, never
+ * below PN_CTX_FLOOR, serve's 4096 that every file already ran with. The
+ * cost per token is the engine's own per-layer geometry, so a hybrid
+ * (Qwen3.5's 12 KB a token, LFM2's 16) keeps its whole context where a
+ * dense file of the same size (K2-Horizon-3.7B's 144 KB, 2.4 GB at 16384)
+ * is cut. README, "How long a context is", has what each file gets on a
+ * 4 GB Pi 5.
  *
  * The reserve, PN_CTX_RESERVE, is the rest of the process and slack for
  * the kernel. Granite 4.2-3b served a 12688-token prompt and 1827 tokens at
@@ -792,7 +797,7 @@ uint32_t pn_ctx_default(const pn_model *m, uint32_t base) {
     /* An encoder shares one layer's cache among all (pn_ctx_new), which the
      * per-token figure does not describe; they are small and read short
      * inputs, so they keep `base`. */
-    uint64_t per = pn_kv_bytes_per_token(m), avail = pn_os_mem_available();
+    uint64_t per = pn_kv_bytes_per_token(m), avail = m->mem_avail;
     if (m->bidir || per == 0 || avail == 0) return want;
     uint64_t fixed = kv_fixed_bytes(m), file = m->map_size;
     uint64_t taken = file + PN_CTX_RESERVE;          /* 64 bits: no wrap on a 32-bit board */

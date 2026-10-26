@@ -125,13 +125,15 @@ typedef struct pn_model {
     void      *map;
     size_t     map_size;
     /* pn_os_mem_available() as the file was mapped, before a page of it was
-     * read, and the figure core/head.c weighs the sketch against. Linux
-     * counts the file's pages as available whether or not this process has
-     * them mapped, as page cache it could drop; Windows stops counting a page
-     * once it is in this process's working set, so a reading taken after the
-     * prefault has already lost the file. On the 9950X, touching every page
-     * of a mapped 1071 MB file, already cached, took 963-990 MB off Windows
-     * 11's ullAvailPhys and 0-11 MB off MemAvailable under WSL2's Linux 6.18
+     * read: the figure core/head.c weighs the sketch against, the context
+     * cap (pn_ctx_default) the cache, and the picture budget
+     * (pn_image_max_pixels) a decode. Linux counts the file's pages as
+     * available whether or not this process has them mapped, as page cache
+     * it could drop; Windows stops counting a page once it is in this
+     * process's working set, so a reading taken after the prefault has
+     * already lost the file. On the 9950X, touching every page of a mapped
+     * 1071 MB file, already cached, took 963-990 MB off Windows 11's
+     * ullAvailPhys and 0-11 MB off MemAvailable under WSL2's Linux 6.18
      * (five rounds each; backend/neon/CLIMB.md, 2026-10-26). Read before the
      * first touch, the figure means the same on both: what the system can
      * give this model, its file included. */
