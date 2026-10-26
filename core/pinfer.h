@@ -757,6 +757,11 @@ void   pn_head_reach(pn_ctx *c, uint32_t rows);
  * Each says so before it holds it. */
 enum { PN_HOLD_GEN, PN_HOLD_SNAP, PN_HOLD_N };
 void   pn_head_hold(pn_ctx *c, int what, uint64_t bytes);
+/* What the room leaves past the file, the cache and what is held beside them:
+ * the rest of the process and an edge for the kernel, both measured on the
+ * boards the room is for (core/head.c). A small board's default context is
+ * weighed with them too (pn_ctx_default). */
+uint64_t pn_head_slack(void);
 void   pn_head_free(struct pn_head *h);
 /* Build the sketch now, not inside the first token: its bytes, 0 for none. */
 size_t pn_head_prepare(pn_ctx *c, double *build_ms);
@@ -927,6 +932,12 @@ enum { PN_FINISH_NONE = 0, PN_FINISH_STOP, PN_FINISH_LENGTH, PN_FINISH_CTX };
  * the tables that chose the rule and the cap. */
 #define PN_DRAFT_DEFAULT 15
 #define PN_DRAFT_MAX     15
+
+/* What a drafter of up to k tokens holds beside the context at its longest:
+ * a row of logits for each position a verify chunk can draw from, and, with
+ * snap, the copy of the recurrent state it rewinds to (a file that has none
+ * copies nothing). */
+uint64_t pn_draft_bytes(const pn_model *m, int k, int snap);
 
 typedef struct pn_gen {
     pn_ctx     *ctx;

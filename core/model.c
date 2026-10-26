@@ -765,8 +765,8 @@ uint64_t pn_cache_bytes(const pn_model *m, uint32_t ctx) {
  * page: Windows stops counting a page once it is in the working set, so a
  * figure read after the prefault has lost the file already, and taking the
  * file off that one as well would count it twice; pinfer.h has the
- * numbers). Where it does not fit, the context shrinks to what does, never
- * below PN_CTX_FLOOR, serve's 4096 that every file already ran with. The
+ * numbers). Where it does not fit, the context shrinks to what does, down
+ * to PN_CTX_FLOOR, serve's 4096 that every file already ran with. The
  * cost per token is the engine's own per-layer geometry, so a hybrid
  * (Qwen3.5's 12 KB a token, LFM2's 16) keeps its whole context where a
  * dense file of the same size (K2-Horizon-3.7B's 144 KB, 2.4 GB at 16384)
@@ -779,8 +779,31 @@ uint64_t pn_cache_bytes(const pn_model *m, uint32_t ctx) {
  * memory past its 14515 cache rows (scratch, logits, the request), and with
  * 285 MB of MemAvailable left over the kernel had begun to trim, 457 pages
  * swapped out in the run. So 100 MB for the process and 300 MB of slack;
- * at 400 the same request, on the 13568 that left, swapped no page out. */
+ * at 400 the same request, on the 13568 that left, swapped no page out.
+ *
+ * A small board. That reserve is a 4 GB board's, more than a Zero 2 W has
+ * available in all, so the floor and what is under it are weighed on the
+ * terms core/head.c weighs the head's sketch on, which were measured on a
+ * Pi 3B+ and a Zero 2 W: the part of the file a token reads
+ * (pn_model_hot_bytes), the cache, what the drafter chat and serve run with
+ * holds at its longest (pn_draft_bytes), and pn_head_slack, 16 MiB for the
+ * rest of the process and 32 MiB for the kernel. The floor stays wherever
+ * those fit it. Where they do not, the context is the round number of rows
+ * they do fit, and never under PN_CTX_MIN, where the line says that a long
+ * reply may swap. A token reads 292 MB of Granite 4.0-350m and a row of its
+ * cache is 28 KB, so the 347-368 MB a Zero 2 W had available (2026-10-26)
+ * leave it room for a few hundred rows at most, and it gets 1024.
+ *
+ * PN_CTX_MIN holds a chat turn, its template and default system prompt
+ * included. tests/draftwork's eight prompts, at each file's own sampling and
+ * three seeds, through the seven files README's Pi 3B+ table runs (reasoning
+ * off), took 352 rows at the median and 91-791 where the model ended its
+ * turn (Granite's 138-440). Three of the 162 went past 1024: MiniCPM5-1B's
+ * quote once, at 1056 (that file gets the floor on a Pi 3B+ and does not
+ * fit a Zero at all), and two of SmolLM2-135M's that ran on, to 3429 rows
+ * and into its 8192 (2026-10-26). */
 #define PN_CTX_FLOOR   4096u
+#define PN_CTX_MIN     1024u
 #define PN_CTX_RESERVE ((uint64_t)400 << 20)
 
 uint32_t pn_ctx_default(const pn_model *m, uint32_t base) {
@@ -806,13 +829,41 @@ uint32_t pn_ctx_default(const pn_model *m, uint32_t base) {
     if (fit >= want) return want;
 
     uint32_t least = want < PN_CTX_FLOOR ? want : PN_CTX_FLOOR;
-    uint32_t ctx = fit > least ? (uint32_t)fit & ~255u : least;   /* a round number */
-    if (ctx < least) ctx = least;
-    fprintf(stderr, "pinfer: context %u, not %u: that needs a %.2f GB KV cache, and %.2f GB "
-                    "available less the %.2f GB file and %.2f GB for the rest leaves %.2f%s "
-                    "(-c sets it)\n",
-            ctx, want, (fixed + (double)per * want) / 1e9, avail / 1e9, file / 1e9,
-            PN_CTX_RESERVE / 1e9, room / 1e9,
-            ctx > fit ? "; this is the floor, so a long reply may swap" : "");
+    if (fit >= least) {
+        uint32_t ctx = (uint32_t)fit & ~255u;                    /* a round number */
+        if (ctx < least) ctx = least;
+        fprintf(stderr, "pinfer: context %u, not %u: that needs a %.2f GB KV cache, and %.2f GB "
+                        "available less the %.2f GB file and %.2f GB for the rest leaves %.2f "
+                        "(-c sets it)\n",
+                ctx, want, (fixed + (double)per * want) / 1e9, avail / 1e9, file / 1e9,
+                PN_CTX_RESERVE / 1e9, room / 1e9);
+        return ctx;
+    }
+
+    /* The floor and under it, on a small board's terms (above). */
+    uint64_t hot = pn_model_hot_bytes(m);
+    uint64_t rest = pn_draft_bytes(m, PN_DRAFT_DEFAULT, 1) + pn_head_slack();
+    uint64_t at_least = hot + pn_cache_bytes(m, least) + rest;
+    if (at_least <= avail) {
+        if (least < want)
+            fprintf(stderr, "pinfer: context %u, not %u: that needs a %.2f GB KV cache, and %.2f GB "
+                            "available less the %.2f GB file and %.2f GB for the rest leaves %.2f; "
+                            "%u fits beside the %.2f GB of the file a token reads (-c sets it)\n",
+                    least, want, (fixed + (double)per * want) / 1e9, avail / 1e9, file / 1e9,
+                    PN_CTX_RESERVE / 1e9, room / 1e9, least, hot / 1e9);
+        return least;
+    }
+    uint64_t under = hot + pn_cache_bytes(m, 0) + rest;
+    uint64_t rows = avail > under ? (avail - under) / per : 0;
+    uint32_t smallest = least < PN_CTX_MIN ? least : PN_CTX_MIN;
+    uint32_t ctx = rows > smallest ? (uint32_t)rows & ~255u : smallest;
+    if (ctx < smallest) ctx = smallest;
+    fprintf(stderr, "pinfer: context %u, not %u: at %u the cache (%.0f MB), the %.0f MB of the file "
+                    "a token reads, the drafter and the rest (%.0f) come to %.0f MB, and %.0f MB is "
+                    "available, room for %llu rows",
+            ctx, want, least, pn_cache_bytes(m, least) / 1e6, hot / 1e6, rest / 1e6,
+            at_least / 1e6, avail / 1e6, (unsigned long long)rows);
+    if (ctx > rows) fprintf(stderr, "; %u is the least a chat turn needs, so a long reply may swap", ctx);
+    fprintf(stderr, " (-c sets it)\n");
     return ctx;
 }

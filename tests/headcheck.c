@@ -2,7 +2,8 @@
  * built where there is room beside the file and the cache's rows, left out
  * where there is none, and let go, for good, once the cache grows past that
  * room or something held beside the context takes it. Either way greedy
- * decode gives the exact head's tokens.
+ * decode gives the exact head's tokens. And the default context of a board
+ * too small for the floor, which is weighed on the room's terms.
  *
  *     ./tests/headcheck models/lfm2.5-350m.pnf [...]
  *
@@ -47,9 +48,39 @@ static void greedy(pn_ctx *c, int32_t *out) {
     c->shortlist = 0;
 }
 
+/* The context serve gets on a board with no room for the floor by a 4 GB
+ * board's reserve, weighed on the room's own terms (pn_ctx_default): the
+ * floor exactly where they fit it, the round rows they do fit a byte short
+ * of that and further down, and the least a chat turn needs below those. */
+static void check_ctx(const char *path, pn_model *m) {
+    uint64_t per = pn_kv_bytes_per_token(m);
+    uint64_t under = pn_model_hot_bytes(m) + pn_cache_bytes(m, 0)
+                   + pn_draft_bytes(m, PN_DRAFT_DEFAULT, 1) + pn_head_slack();
+    /* past the file and 400 MB (PN_CTX_RESERVE) the 4 GB board's rule decides */
+    if (m->bidir || !per || under + 4096 * per >= m->map_size + ((uint64_t)400 << 20)) return;
+    size_t real = m->mem_avail;
+    struct { uint64_t avail; uint32_t ctx; const char *what; } t[] = {
+        { under + 4096 * per,     4096, "the floor where it fits" },
+        { under + 4096 * per - 1, 3840, "the round rows a byte short of the floor" },
+        { under + 2000 * per,     1792, "the round rows that fit" },
+        { under + 100 * per,      1024, "the least a chat turn needs" },
+    };
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+        m->mem_avail = (size_t)t[i].avail;
+        uint32_t got = pn_ctx_default(m, 4096);
+        if (got != t[i].ctx) {
+            char why[160];
+            snprintf(why, sizeof why, "context %u where %s is %u", got, t[i].what, t[i].ctx);
+            fail(path, why);
+        }
+    }
+    m->mem_avail = real;
+}
+
 static void check_file(const char *path) {
     pn_model m;
     pn_model_load(&m, path);
+    check_ctx(path, &m);
     size_t real = m.mem_avail;
     pn_head_room r;
 

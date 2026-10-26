@@ -219,6 +219,8 @@ static size_t sketch_bytes(const pn_model *m) {
  * the sketch for more rows or fewer from one load to the next. */
 #define PN_HEAD_EDGE ((uint64_t)32 << 20)
 
+uint64_t pn_head_slack(void) { return PN_HEAD_RESERVE + PN_HEAD_EDGE; }
+
 static uint64_t taken(const struct pn_head *h) {
     uint64_t t = h->fixed;
     for (int i = 0; i < PN_HOLD_N; i++) t += h->held[i];
