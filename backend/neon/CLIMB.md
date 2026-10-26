@@ -5685,3 +5685,129 @@ marked "held".
   nearest the kernel's edge, d6c's turn 2, took 3,419 faults and swapped
   6.6 MiB with the rule where the exact head took 1 and none, and decoded
   at 7.29 tok/s against 6.98.
+
+# 2026-10-26 — the default context on a headless Zero 2 W (piz2w)
+
+Tree: `26fa697`. Its `pn_ctx_default` weighs 4096, and anything under it,
+on the terms the head's sketch is weighed on, down to 1024 (`core/model.c`).
+Not a kernel change. The board now runs headless (`docs/headless-zero.md`,
+the display driver kept), which gives it 6-8 MB more available with
+`gpu_mem=16` than the entries above had. The as-shipped board is stood in
+for by a balloon that brings MemAvailable, read idle, to the 286 MiB the
+stock board had after boot (2026-10-25).
+
+## Hypotheses, written before measuring
+
+| | |
+|---|---|
+| r1 | With `gpu_mem=16`, the 230M, the 350M and SmolLM2-135M get 4096 with no line. Granite 4.0-350m gets 1024, with the line's "may swap" and room for a few hundred rows |
+| r2 | A conversation with serve at Granite's 1024 runs to its last turn with no fault storm: hundreds of faults a turn at most, a few MiB of swap at most, decode near bench's 6.2 |
+| r3 | Granite's bench at `-c 1024` (README's ‡ row) ends exact in every run, prose 6.2-6.3, whether or not a load has the room to start with the sketch |
+| r4 | As it ships, the 350M gets 1024-2048, Granite 1024 with "may swap", and the 230M and SmolLM2-135M 4096 |
+| r5 | As it ships, a conversation with the 350M at its default runs to its last turn with no fault storm, and one with Granite at its 1024 has no turn below 4 tok/s |
+| r6 | As it ships, Granite's bench at `-c 1024` reads about 6.2 with faults in the tens (6.2 and 8 on 2026-10-26, untrimmed with 43 MiB locked). The 350M keeps its sketch there on most loads, prose ahead of the exact head's |
+| r7 | At the old default, 4096, Granite with `gpu_mem=16` swaps past about 1000-1500 rows, and the 350M as it ships past about 2300, as d6c's did |
+
+## Results, 13:28-15:07
+
+`26fa697` was built on the board (md5 e02b513a3246, the same binary as
+pi3's). The round ran over one held ssh connection. MB are 10^6 bytes, as
+pinfer prints them; MiB and kB are `/proc`'s, and its kB is KiB.
+
+- **r1 confirmed, except "with no line".** A one-shot run starts from the
+  command line's 8192, so it prints what fits: "context 4096, not 8192: ...
+  4096 fits beside the 0.16 GB of the file a token reads". That's the 230M;
+  the 350M reads 0.23 and SmolLM2-135M 0.15, at 342-353 MB available.
+  Granite 4.0-350m gets 1024, with room for 589 rows at 367 MB, and for 508
+  under serve at 365 MB.
+- **r2 confirmed.** serve at Granite's 1024 ran qa, code and table to 164,
+  482 and 901 rows, each reply ended by the model. Decode read 6.46 / 6.56 /
+  6.61 tok/s, with no major fault and nothing swapped; VmRSS was at most
+  316.7 MiB. The first request's line says "head exact from row 0".
+- **r3 confirmed.** Granite's bench at `-c 1024` ran exact from load in all
+  four runs ("come to 373 MB, and 362-367 MB is available"). The kept runs
+  read 30.9-31.1 / 6.30 / 6.20-6.30 tok/s at 303 MiB, with 0 major faults
+  (4 in the discarded run).
+- **The as-shipped stand-in: 67 MiB.** It was sized against the idle
+  reading, right after r3's runs.
+  - With nothing locked the board read 350.3 MiB, against 333 at the fresh
+    boot.
+  - Then 64 MiB read 291.1, 69 read 284.1 and 67 read 279.8: the baseline
+    fell as it was measured, and the size stopped at 67.
+  - With 67 MiB held, the idle readings over phase B were 276.6-286.9 MiB.
+    pinfer read 281-301 MB at load, where the old 43 MiB stand-in read
+    313-317.
+- **r4 confirmed at 67 MiB.** The 230M and SmolLM2-135M get 4096. The 350M
+  gets 1024, with room for 217 rows at 293 MB. Granite gets 1024 with room
+  for 0 rows at 300 MB. Both heads run exact from load: 305 MB against 293,
+  and 373 against 300.
+- **r5 at 67 MiB: half rejected.**
+  - serve at the 350M's 1024 (room for 6 rows at 290 MB) ran three turns to
+    690 rows at 8.24 / 8.28 / 7.38 tok/s, with 128 / 0 / 0 major faults and
+    at most 0.9 MiB swapped.
+  - Granite at its 1024 (room for 0 rows at 296 MB) ran three turns to 901
+    rows at 5.01 / 0.58 / 0.26 tok/s, with 3,016 / 183,090 / 424,517 faults
+    and up to 33.3 MiB swapped: a fault storm from turn 2.
+- **r6 rejected at 67 MiB, for both files.**
+  - Granite's bench at `-c 1024` ran exact from load in all four runs (373
+    MB against 281-300). The kept runs read 27.7-28.7 / 2.5-4.6 / 1.5-2.3
+    tok/s, with 37,504-40,903 major faults and 22.6 MiB swapped. The clock
+    fell to 600 MHz in samples, waiting on the card.
+  - The 350M's bench ran exact from load in all four runs (305 MB against
+    286-290), so the sketch was never built. The kept runs read 36.4 / 8.30
+    / 8.30 tok/s at 239 MiB, with 0-5 faults (583 in the discarded run).
+    Forced exact, the same.
+- **r7, Granite: it swaps later than predicted.** serve at `-c 4096`,
+  `gpu_mem=16`, headless, no balloon. The prompts went round one and a half
+  times before the next would have overrun the 4096: twelve turns to 3533
+  rows, each reply ended by the model.
+  - Turns 1-5 ran to 1593 rows at 6.2-6.7 tok/s (9.7 on the edit, which the
+    drafter copies), with 722 major faults in turn 1, then 98, then none.
+  - Turn 6, at 1892 rows, took 2,376 faults and swapped 5.2 MiB.
+  - From 2766 rows it was a storm: 120,567, 285,375 and 147,325 faults in
+    turns 10-12, decode 3.67, 1.20 and 0.72 tok/s, up to 98.4 MiB swapped.
+  - The line puts this board's room at 508-589 rows. The kernel's edge came
+    about 1100-1300 rows later, about the 48 MiB the line keeps in hand. So
+    1024 sits about 600 rows inside it.
+  - r7's 350M half (at 4096 as it ships) was not run: the round was
+    stopped there for the calibration below. The step ran for about 30 s
+    beside the calibration's first start, whose one reading is discarded.
+- **Calibration, on `pinfer.old` (md5 42d7d69ba345).** That build always
+  builds the sketch, as the build the stock board was read with did. The
+  350M ran README's protocol at `-c 1024`; the stock board took 2849 major
+  faults a run there (2026-10-25).
+  - Under 67 MiB (idle 278.8 MiB, 285,484 kB, with it held): two-stage in
+    every run. The kept runs read 36.5 / 8.30 / 9.70 tok/s at 258 MiB, with
+    0-4 faults (1,340 in the discarded run).
+  - Under 55 MiB, the hardware's difference (48 MiB of GPU memory and the
+    trim's 7; idle 288.2 MiB, 295,072 kB): 36.3 / 8.30 / 9.70, with 0
+    faults in all four runs.
+  - Neither comes near 2849, so phase B was not rerun at 55, and README's
+    as-shipped figures rest on 67. By the idle reading 55 is the nearer, at
+    288.2 MiB against the stock board's 286.
+- **Correction to this file's first entry for 2026-10-26** ("the head's
+  sketch against the memory the board has"). Its "about 329 MiB available
+  after boot" and its units note are wrong.
+  - The 329 was MemAvailable, 329,560 kB, read as kB/1000. That is 321.8 MiB
+    and 337.5 MB; `free -m` read 323 MiB at the time.
+  - The stock board's 286 is `free -m`'s MiB, 299.9 MB.
+  - So the 43 MiB stand-in was a difference between two units. In MiB
+    throughout it would have been 37, and by the hardware it is 48 MiB of
+    firmware memory.
+  - README's ‡ note had the same mistake, and is corrected with this entry.
+
+## Verdicts
+
+- With `gpu_mem=16` on the headless board, Granite gets 1024 and a chat at
+  that 1024 runs clean: no major fault, 6.5-6.6 tok/s. At the old 4096 the
+  same chat swapped from about 1900 rows and stormed from about 2750.
+- The line's room on that board (508-589 rows) is short of the kernel's edge
+  by about 1100-1300 rows, the 48 MiB the head keeps in hand. 1024 sits
+  about 600 rows inside the edge.
+- As it ships (67 MiB), Granite cannot hold its exact head: it keeps
+  318 MB resident against about 300 MB available. It storms from its second
+  turn under serve and reads 1.9 tok/s of prose under the protocol, so it
+  needs `gpu_mem=16`. The 350M runs exact at 1024 and stays clean.
+- The 32 MiB edge costs the 350M its sketch as it ships, even on a run as
+  short as bench's: 8.30 tok/s of prose against 9.70 on the build that
+  always builds the sketch, which took at most 4 faults.
