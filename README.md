@@ -116,8 +116,78 @@ unpacked under `~/opt`. It is linked statically, so it is one file that needs
 nothing but Windows 10 or later: copy it and a `.pnf` over and run it, as
 `pinfer.exe model.pnf` in a console. The engine is the same code as on Linux.
 What the operating system is asked for, which is mapping a file, counting
-cores, the console and sockets, is in `core/os.h`, answered by
-`core/os_posix.c` or `core/os_win.c`.
+cores and keeping a thread on one, the console, sockets, and the share of
+the machine a program in the foreground gets, is in `core/os.h`, answered
+by `core/os_posix.c` or `core/os_win.c`.
+
+That share is Windows' to decide, and by Microsoft's account it decides
+from a program's window: one in focus gets the most, and one with no
+window, started over ssh or as a service, gets a level from heuristics that
+can hold its threads to the cores Windows calls efficient. A Snapdragon X
+Elite's twelve cores are one design, but Windows calls four of them
+efficient. Started over ssh, pinfer's twelve workers ran on those four
+alone after the first few seconds: llama-3.2-3b generated 160 tokens at
+1.8 and 2.5 tok/s, and a shelf of `pinfer bench` read 0.8-7.2 tok/s of
+decode on every file of 2 GB and up. Smaller files slowed the same way once
+a run outlasted its first seconds.
+
+Started from a terminal on the desktop, it kept all twelve without asking.
+llama-3.2-3b's 320-token generation read 42.8 and 42.7 tok/s untagged with
+the terminal in front (41.4 and 32.9 tagged), and 18.2 and 33.4 untagged
+behind a browser (35.1 and 31.4 tagged), the workers on every core in each
+run. So the collapse is what a pinfer with no window gets: over ssh, as
+measured, and so presumably as a service, which runs in session 0 too.
+
+So the pool asks for the level a program in focus gets, however it was
+started (`pn_os_user_initiated` in `core/os_win.c`), and there is nothing
+to set: the same generation runs at 42.4 and 43.2 tok/s, the workers on all
+twelve cores. On a Core 3 304, whose pool pins its threads anyway, the
+request adds 6-7% to decode on llama-3.2-1b and Gemma 4 E2B; a Snapdragon
+7c reads level. `core/SCHED.md` (2026-10-26) has what else was tried:
+Windows overrules a soft affinity and an ideal processor, a hard pin reads
+19.1 tok/s and falling with its cores still parked, and a pin on top of the
+request wins decode on a quiet box, loses prefill and falls apart under
+load.
+
+The X Elite's shelf before and after, every file of 1.5 GB and up, over
+ssh, `pinfer bench --draft 0`, tok/s, median of three. Before is the kit's
+exe of `9e3c8bf` (2026-10-25, Windows build 26200.8117). After is
+`0d3cc4e`'s (2026-10-26, build 26200.9711, `--no-warm`, each file read into
+the cache first). The prose line is 64 more tokens, timed after the decode
+line and a second prefill, so it shows the collapse on the files whose
+decode line ends before it sets in:
+
+| file | GB | decode, before | decode, after | prose, before | prose, after |
+|---|---:|---:|---:|---:|---:|
+| minicpm5-2b | 1.56 | 8.0 | 62.4 | 0.9 | 64.2 |
+| lfm2.5-2.6b | 1.65 | 15.0 | 56.2 | 1.9 | 53.3 |
+| qwen3.5-2b | 1.91 | 51.6 | 56.8 | 1.5 | 59.3 |
+| north-micro-vision | 1.92 | 64.6 | 58.6 | 1.4 | 63.0 |
+| smollm3-3b | 2.02 | 1.8 | 38.8 | 1.1 | 42.6 |
+| llama-3.2-3b | 2.12 | 2.2 | 32.5 | 1.4 | 39.2 |
+| lfm2.5-vl-3b | 2.22 | 7.2 | 52.3 | 1.9 | 53.8 |
+| granite-4.2-3b | 2.36 | 1.0 | 36.4 | 1.0 | 38.7 |
+| spark-x2.6-4b | 2.68 | 1.0 | 27.0 | 1.0 | 28.4 |
+| spark-x2.5-4b | 2.68 | 1.0 | 29.1 | 1.0 | 30.1 |
+| d1-3b-q6_k | 2.68 | 3.8 | 38.3 | 1.9 | 33.5 |
+| qwen3.5-4b | 3.11 | 1.0 | 28.2 | 1.0 | 29.6 |
+| k2-horizon-3.7b | 3.29 | 1.1 | 27.1 | 1.1 | 28.5 |
+| d1-3b | 3.33 | 2.8 | 30.7 | 1.9 | 34.2 |
+| gemma-4-e2b | 3.39 | 3.1 | 44.5 | 0.9 | 44.4 |
+| gemma-4-e4b | 5.31 | 0.8 | 24.0 | 0.8 | 23.6 |
+| nemotron-3.5-bolt-e4b | 5.59 | 0.8 | 22.0 | 0.8 | 21.8 |
+| granite-4.2-8b | 5.64 | 0.9 | 15.5 | 0.9 | 15.9 |
+| qwen3.5-9b-mimo26 | 5.75 | 1.0 | 15.7 | 1.0 | 15.8 |
+| k2-horizon-7b | 5.84 | 1.0 | 16.1 | 1.1 | 17.2 |
+| qwen3.5-9b | 6.25 | 1.0 | 16.4 | 1.0 | 17.6 |
+
+Decode was 0.8-64.6 tok/s and is 15.5-62.4. The prose line was 0.8-1.9 on
+every file and is 15.8-64.2. Prefill rose where the collapse had reached
+it, on the ten files that read under 200 tok/s before (qwen3.5-9b 29 to
+128). Elsewhere the tag leaves it as it was: llama-3.2-3b, warmed and
+rested before each run, read 405.7-409.4 tok/s tagged, and untagged 394.8
+and 406.2, with one more run at 184.2 that collapsed inside its prefill
+(`core/SCHED.md`).
 
 `make check` builds both `.exe` files whenever llvm-mingw is there. Under WSL
 it also runs the x64 one: kcheck, the Markdown renderer, snapshots, JSON mode

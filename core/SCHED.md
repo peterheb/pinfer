@@ -1222,3 +1222,346 @@ the three shelves since 1924939 (4fd3e1f, 1984b5c, 1244eaa) read 0.94,
 0.915 and 0.953 of it on decode
 with the same decisions, which reads as the box (its memory clock or power
 state across the day), not the engine.
+
+## 2026-10-26: Windows packs an unpinned pool onto one cluster (Snapdragon X Elite)
+
+Snappy: Snapdragon X Elite X1E78100, twelve Oryon cores in three clusters
+of four (a 12 MB L2 each), 3.4 GHz, 31.6 GB, Windows 11 Home 26200.8117,
+Balanced plan with the Best performance overlay, on AC. The arm64 exe is
+neon-dp from llvm-mingw clang 23.1.2 (`-mcpu=cortex-a76`); base is the
+signed kit exe of main 9e3c8bf (sha256 238bb756...). Every run here went
+over ssh, as the kit's shelves do.
+
+### The collapse, as the shelf found it
+
+The 2026-10-25 default shelf (bench-db/snappy, 3 runs a file) decoded each
+file from 2.0 GB up at 0.8-7.2 tok/s, median of three: llama-3.2-3b 2.2
+(prose 1.4), qwen3.5-9b 1.0, gemma-4-e4b 0.8. The four between 1.5 and 2 GB
+read 8.0 to 64.6, with single runs down to 1.8. On llama-3.2-3b the probe's
+untimed tokens ran at about 23 ms each, then the timed decode at 460-730 ms
+a token. Ruled out then: memory (working set resident, no page faults, 18
+GB available), clocks (3417 MHz, 57-67 C), and the decode readers
+(`PN_GEMV_THREADS=12`: 3.5 tok/s). Per-core counters showed all twelve
+workers on cores 0-3 at 100% from about 2 s into decode, cores 5-7 and 9-11
+parked, 4 and 8 idle. `PN_POOL_PIN=1` decoded llama-3.2-3b at 35.2 tok/s,
+qwen3.5-9b at 16.5 and gemma-4-e4b at 22.4, one run each. The pool pins
+only where its timing finds unequal cores, and Snappy's twelve time equal
+("12 fast of 12").
+
+Smaller files did not escape it; their bench ends first. In the same shelf
+the prose line, which runs after the 64 timed tokens, collapsed on every
+file of about 1 GB and up but one, medians of three: k2-type-0.9b decode
+82.2 against prose 3.8, granite-4.0-1b 73.9 against 1.0, smollm2-1.7b 72.3
+against 1.6, and lfm2.5-vl-1.6b, the one, 119.9 against 122.2. A
+251-token greedy answer from lfm2.5-1.2b (0.73 GB) on the kit exe ran 150
+to 180 tokens at 8-12 ms and the rest at about 300 ms: 7.7 and 12.5 tok/s
+over the answer, two runs.
+
+### What Windows says about the cores
+
+Read with a read-only probe (GetLogicalProcessorInformationEx and
+GetSystemCpuSetInformation): Windows calls cpus 0-3 EfficiencyClass 0 and
+cpus 4-11 class 1, on a chip whose clusters are the same core. Idle, it
+parks cpus 5-7 and 9-11, the set the collapse showed. The base plan's
+CPMINCORES is 75% (class 0) and CPMINCORES1 0% (class 1), so every class-1
+core may be parked. For comparison: armlet's A55s are class 0 and its A76s
+class 1, the 304's P-core class 1 and its E-cores class 0, as their timings
+say; the 9950X's sixteen are all class 0, none parked.
+
+A thread's Quality of Service decides how Windows 11 treats those classes.
+Microsoft's page on it ("Quality of Service", learn.microsoft.com) gives a
+process its level from its window (in focus High, visible Medium, minimised
+or occluded Low) and gives one with no window a level from heuristics;
+Low and Utility schedule to efficient cores, and the scheduling policy for
+long-running threads may be "efficient processors" outright. Over ssh
+pinfer runs in session 0, with no window.
+
+### The mechanisms, one generation each
+
+llama-3.2-3b, `"Once upon a time, ..." --raw -n 160 --temp 0 --draft 0`,
+`PN_POOL_STATS=1` with a per-window count of the workers that started jobs
+on each core (pn_pool_where), runs back to back, on AC; ms a token for each
+16-token window:
+
+| arm | tok/s | windows, ms | where the workers ran |
+|---|---:|---|---|
+| unpinned (base) | 1.2 | 24.7, 461, 954, 1226, 802 ... 908 | all twelve cores in the first window, then twelve workers on each of cpus 0-3 and none elsewhere |
+| EcoQoS (tagged) | 1.2 | 726, 768, 727 ... 801 | cpus 0-3 from the first window |
+| an ideal processor per worker | 1.3 | 626, 892, 803 ... 721 | cpus 0-3 from the second window |
+| one CPU set per worker (soft affinity) | 2.3 | 256, 69, 369 ... 597 | the four on cpus 0-3 stayed, the other eight moved among parked cpus 4-11 |
+| hard pin (`PN_POOL_PIN=1`) | 19.1 | 25.1, 24.6, 24.5, 51, 41, 36, 30, 88, 131 | one a core; the parked flags stayed set on 5-7 and 9-11, and busy fell to 30-60% on every core late in the run |
+| High QoS (tagged) | 30.6 | 30.0, 29.2 ... 25.2 | spread over all twelve, nothing parked while it ran |
+
+EcoQoS reproduces the collapse from the first token, and High removes it:
+the cause is the QoS Windows gave a windowless process, which confines its
+threads to the four cores it calls efficient. A soft affinity (CPU sets)
+and a preference (the ideal processor) are both overruled by it; a hard pin
+is not, but its cores stay parked and the run slows as it goes.
+
+### Kept: the pool asks for High QoS (Windows)
+
+pn_os_user_initiated (core/os.h): on Windows, SetProcessInformation with
+ProcessPowerThrottling, EXECUTION_SPEED in the control mask and off in the
+state, which Microsoft's page names as the way a process tags itself High;
+nothing elsewhere. pn_pool_start calls it before the workers start.
+
+lfm2.5-1.2b's 251-token greedy answer, two runs each: 7.7 and 12.5 tok/s on
+the kit exe, 65.1 and 80.3 tagged, no 16-token window of the tagged runs
+slower than 23 ms a token.
+
+Where the pool is pinned anyway the tag still moves the clocks. The Core 3
+304 (Windows 11, x64, pool pinned "1 fast of 5" every run), five
+alternating rounds, kit exe against the tagged build, `bench --no-warm
+--draft 0`, prefill / decode / prose tok/s medians, decode range in
+brackets:
+
+| file | kit | tagged |
+|---|---|---|
+| smollm2-135m | 2294 / 176.9 [159.3-180.4] / 179.2 | 2285 / 178.5 [175.5-182.7] / 177.7 |
+| qwen3.5-0.8b | 517 / 55.0 [53.6-55.6] / 56.5 | 512 / 55.0 [54.6-55.6] / 59.9 |
+| llama-3.2-1b | 338 / 41.6 [41.4-41.9] / 45.8 | 333 / 44.5 [43.8-45.0] / 48.4 |
+| gemma-4-e2b | 161 / 19.2 [19.2-19.3] / 20.4 | 163 / 20.3 [19.9-20.4] / 21.5 |
+
+armlet (Snapdragon 7c, pinned "2 fast of 8"), three rounds of the kit exe,
+the experiment build untagged and tagged: lfm2.5-230m decode 69.0, 69.5 and
+69.5 tok/s, qwen3.5-0.8b 15.6, 17.5 and 17.6 (the kit's median holds a run
+that started "8 fast" and probed); level.
+
+### Not taken: a pin on top of the tag
+
+With the tag, would Snappy's pool gain from a pin as well (`PN_POOL_PIN=1`
+on the tagged build)? Everything here ran on a loaded box, 02:15-02:28:
+Windows Update was installing at 02:05 (wuaucltcore at 85% of a core), at
+02:22 Defender, ngen and XtaCache were the busiest processes beside pinfer,
+and at 02:29 the box dropped off the network.
+
+lfm2.5-1.2b's 251-token answer, two runs each, read 80.8 and 86.6 tok/s
+pinned against 65.1 and 80.3. `bench --no-warm --draft 0`, four rounds
+(three for lfm2.5-1.2b), decode tok/s median [range] and the prose line's
+median:
+
+| file | kit | tagged | tagged, pinned |
+|---|---|---|---|
+| smollm2-135m | 364.1 [146.7-408.1], 288.1 | 358.1 [335.6-388.1], 342.0 | 336.3 [318.7-363.4], 347.0 |
+| lfm2.5-350m | 192.1 [58.4-320.2], 168.5 | 283.2 [187.5-332.2], 327.3 | 302.3 [116.7-309.7], 342.6 |
+| qwen3.5-0.8b | 44.4 [4.2-101.2], 2.0 | 90.8 [49.0-117.0], 100.4 | 97.7 [6.1-107.5], 96.1 |
+| llama-3.2-1b | 64.3 [2.4-97.2], 2.4 | 76.4 [55.7-102.4], 80.5 | 78.2 [7.7-91.0], 100.0 |
+| lfm2.5-1.2b | 102.3 [6.0-107.1], 3.8 | 73.7 [38.5-114.2], 127.1 | 112.4 [44.4-118.9], 123.9 |
+
+The first round was the most loaded. In it the tagged build read 49.0,
+63.7 and 38.5 tok/s on qwen3.5-0.8b, llama-3.2-1b and lfm2.5-1.2b unpinned,
+and 6.1, 7.7 and 44.4 pinned. A pinned worker that shares its core with a
+busy process holds up every token; an unpinned one is moved off. The kit
+read 2.0-3.8 on the prose line of the three files of 0.7 GB and up here:
+the collapse reaches small files once a run outlasts its first seconds.
+
+Not taken on these: two answers a side and rounds this loaded cannot show
+a lead of that size, and under load the pinned arm is the one that falls
+apart.
+
+### The same on the next Windows build
+
+Windows Update restarted Snappy at 02:32 into build 26200.9711. The
+runner now waits, before every run, until the box is under 6% busy over 3
+s (`Get-Counter`, the whole box). The generation above, back to back, the
+experiment build untagged against the committed one (4d008ce):
+
+| arm | tok/s | windows, ms | where the workers ran, last window |
+|---|---:|---|---|
+| untagged | 1.8 | 23.5, 21.3, 500, 725, 740 ... 729 | twelve on each of cpus 0-3, none elsewhere |
+| tagged (4d008ce) | 42.4 | 20.1, 22.4, 20.4 ... 28.8 | eleven or twelve on each of the twelve |
+| tagged (4d008ce) | 43.2 | 20.1, 20.5, 20.2 ... 21.6 | seven to twelve on each of the twelve |
+| untagged | 2.5 | 21.8, 21.0, 20.4, 22.3, 608, 728 ... 730 | twelve on each of cpus 0-3, none elsewhere |
+
+The new build changed nothing that matters here: the untagged pool keeps its
+cores for one to four windows and then has four, and the tagged one keeps
+twelve. The tagged rate is above the first table's 30.6. That table ran
+on the earlier build while Windows Update was installing (wuaucltcore at
+85% of a core at 02:05), so either difference may account for it.
+
+### A pin on top of the tag, on a quiet box
+
+The rounds behind "Not taken", again on the new build with the box quiet
+before every run (under 6% for 3 s; it waited twice, at 6.7 and 7.2%). The
+committed build (4d008ce) unpinned against `PN_POOL_PIN=1`, `bench --no-warm
+--draft 0`, four rounds with each arm first in two, 03:54-04:04; tok/s
+medians, decode range in brackets:
+
+| file | prefill, unpinned / pinned | decode, unpinned | decode, pinned | prose, unpinned / pinned |
+|---|---|---|---|---|
+| qwen3.5-0.8b | 1359 / 1105 | 69.6 [29.3-94.7] | 106.0 [86.7-126.2] | 125.6 / 127.8 |
+| llama-3.2-1b | 876 / 791 | 102.3 [74.2-109.2] | 104.3 [76.6-110.1] | 112.4 / 110.5 |
+| lfm2.5-1.2b | 992 / 926 | 102.8 [85.2-124.8] | 125.5 [123.0-126.4] | 135.1 / 134.2 |
+| llama-3.2-3b | 346 / 295 | 36.8 [32.9-38.6] | 40.1 [36.8-41.9] | 39.2 / 40.2 |
+| gemma-4-e4b | 195 / 189 | 23.2 [22.2-25.7] | 23.8 [23.4-24.0] | 24.5 / 25.4 |
+| qwen3.5-9b | 126 / 111 | 15.5 [15.1-16.9] | 17.2 [16.9-17.5] | 15.8 / 18.3 |
+
+Both sides are real. Pinned, decode is steadier on the small files and
+faster on the large: the 9B by 11%, the ranges meeting at 16.9, and its
+prose line by 16%. The unpinned arm's slow decodes (29.3, 63.3 and 76.0 on
+qwen3.5-0.8b) are its 64 timed tokens only, and the prose line after them
+is level on every file under 2 GB. Pinned, prefill is slower on every file,
+by 3% (gemma-4-e4b) to 19% (qwen3.5-0.8b), every pinned prefill of the 9B
+below every unpinned one.
+
+Priced as a turn of chat, a 512-token prompt and a 256-token answer at
+these medians, the pin is ahead by 1-5% on the three files of 2 GB and up
+with decode's rate (llama-3.2-3b 8.44 s against 8.12, qwen3.5-9b 20.6
+against 19.5), and by -1% to +9% with the prose line's. Under load it is
+the arm that falls apart (the loaded rounds above: 6.1 and 7.7 tok/s pinned where
+unpinned read 49.0 and 63.7), and load is ordinary on a laptop: the box
+that measured this runs a screensaver at 96% of a core once it is left alone
+(04:12, the quiet check waited it out). Still not taken. A soft pin, an
+ideal processor per worker on top of the tag, with and without two
+one-core busy loops beside the run, was 16 runs of 54 into its plan when
+the box dropped off the network at about 04:15; it is open.
+
+### The switch
+
+`PN_POOL_QOS=0` leaves the process at the level it was started with
+(pn_pool_start), beside `PN_POOL_PIN=0/1`. Windows changed build under these
+runs (26200.8117 to 26200.9711) and will again, and with the switch the
+shipped exe can measure what the request is worth on the next one, without
+a build of its own.
+
+### What stopped the soft-pin plan at 04:13 (a correction)
+
+The box did not drop off the network at about 04:15, as the section on a
+quiet box says. Its System log has Kernel-Power 506, "The system is entering
+Modern Standby", at 04:12:45, 26 s after the runner's quiet check saw the
+OLED-care screensaver at 96% of a core. The runner's own files show the
+runs going on inside standby, and slowly. Run 16 (qwen3.5-9b, a hard pin
+beside two busy loops, below) ran from 04:13:05 to 04:36:32: 1407 s, about
+70x the 19-20 s its unloaded arms took just before standby and 40x the
+36 s of the unpinned arm beside the same loops. Being pinned and loaded as
+well, it cannot say how much of that is standby's. The model load says it
+more plainly, since it is one thread opening a cached file with ten cores
+free of the loops. qwen3.5-9b was ready in 0.5 s in every run before
+standby, the loaded one included, then in 32.0 s in run 16 and 192.3 s in
+run 17. Run 17's last output is at 04:42:33. ssh answered only now and
+then while they ran (banner timeouts, 04:18-04:41). It answered at once at
+12:42, in standby since 12:06:13, with nothing of this work running. Snappy drops ping, so no ping never meant asleep. The earlier
+outage was its update restart at 02:32 and standby until 03:40:07
+(Kernel-Power 507, exiting).
+
+The plan's first round, before standby (04:08-04:12), one run an arm,
+`bench --no-warm --draft 0` on the experiment build tagged, prefill / decode
+tok/s; "loaded" is two one-core busy loops (`powershell while ($true) {}`)
+beside the run:
+
+| file | unpinned | hard pin | ideal processor | unpinned, loaded | hard pin, loaded | ideal, loaded |
+|---|---|---|---|---|---|---|
+| qwen3.5-0.8b | 1649 / 125.8 | 1315 / 106.7 | 1318 / 126.8 | 876 / 67.9 | 662 / 59.4 | 935 / 66.2 |
+| llama-3.2-3b | 366 / 40.6 | 315 / 37.9 | 255 / 33.3 | 211 / 27.9 | 197 / 36.1 | 154 / 26.8 |
+| qwen3.5-9b | 123 / 15.6 | 110 / 17.5 | 111 / 16.1 | 82 / 6.4 | 2.2 / 0.2, in standby | - |
+
+One round says this much and no more. The ideal processor costs prefill
+as the hard pin does (qwen3.5-0.8b 1318 and 1315 against 1649). Two busy
+loops cost every arm, the unpinned one too (qwen3.5-9b decode 6.4 against
+15.6). And the loaded runs do not repeat the loaded rounds' picture of a
+pin falling apart while the unpinned pool holds: on llama-3.2-3b the hard
+pin read 36.1 against 27.9. The soft pin and the load question stay open,
+for more rounds.
+
+### The desktop session
+
+`desktop-ab.ps1`, run by hand on Snappy's desktop at 14:30 in session 1,
+under Windows Terminal. It runs the experiment build untagged and tagged
+(`PN_WIN_QOS=high`) on llama-3.2-3b, `"Once upon a time, ..." --raw -n 320
+--temp 0 --draft 0` with `PN_POOL_STATS=1`. Four runs went with the terminal
+in front, then four with a browser in front of it. The foreground window,
+logged once a second, was Windows Terminal in every second of the first
+four and chrome in every second of the last four; the terminal was never
+minimised. tok/s, two runs each:
+
+| case | untagged | tagged |
+|---|---|---|
+| terminal in front | 42.8, 42.7 | 41.4, 32.9 |
+| behind a browser | 18.2, 33.4 | 35.1, 31.4 |
+
+In every run the workers started jobs on all twelve cores to the end, and
+none went to cpus 0-3 alone. The collapse is a windowless process's: over
+ssh, measured here, and so presumably a service's, which runs in session 0
+too. The first untagged run behind the browser (18.2, windows of 34-117 ms)
+came right after the switch to it and cannot be told from the browser's own
+work; the second read with the tagged ones. The tagged run at 32.9 in front
+had its first windows at 27-60 ms and then 22-23.
+
+### The switch, measured
+
+0d3cc4e's exe over ssh, the generation above, 14:35-14:37 with the user
+signed in on the desktop. `PN_POOL_QOS=0` read 2.5 tok/s, with windows of
+21.4, 23.6, 20.4 and 20.5 ms, then 645-731 ms, the last window's workers
+"12 12 12 12 0 0 0 0 0 0 0 0" a core. Unset, it read 43.2 tok/s on all
+twelve. The switch brings the collapse back, so the shipped exe can show
+it on the next Windows build.
+
+### The shelf on 0d3cc4e
+
+Every file of 1.5 GB and up, 0d3cc4e's arm64 exe (sha256 9de94745...),
+`bench --no-warm --draft 0`, three runs a file back to back, 14:37-14:53
+over ssh. The runner (`shelf.ps1`) read each file once into the file cache
+before its runs. Before each run it waited for a quiet box (under 6% for
+3 s; four waits of 15 s, at 6.1-18.9%) and looked for Modern Standby
+(Kernel-Power 506). It kept the box out of idle sleep with a request of its
+own process, SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED),
+which ends when the runner does; no setting was changed. No standby came.
+The records are bench-db/snappy/snappy-x1e78100-2026-10-26-0d3cc4e.jsonl,
+beside the 2026-10-25 default shelf they are set against: the kit exe of
+9e3c8bf on build 26200.8117, warmed, untagged. tok/s medians of three,
+before / after, and the range of the three decodes after:
+
+| file | GB | prefill | decode | prose | decode range, after |
+|---|---:|---|---|---|---|
+| minicpm5-2b | 1.56 | 496 / 438 | 8.0 / 62.4 | 0.9 / 64.2 | 61.9-63.6 |
+| lfm2.5-2.6b | 1.65 | 468 / 363 | 15.0 / 56.2 | 1.9 / 53.3 | 55.0-57.7 |
+| qwen3.5-2b | 1.91 | 698 / 716 | 51.6 / 56.8 | 1.5 / 59.3 | 49.2-57.2 |
+| north-micro-vision | 1.92 | 704 / 497 | 64.6 / 58.6 | 1.4 / 63.0 | 52.1-63.5 |
+| smollm3-3b | 2.02 | 360 / 320 | 1.8 / 38.8 | 1.1 / 42.6 | 35.7-43.0 |
+| llama-3.2-3b | 2.12 | 405 / 327 | 2.2 / 32.5 | 1.4 / 39.2 | 32.0-41.5 |
+| lfm2.5-vl-3b | 2.22 | 434 / 390 | 7.2 / 52.3 | 1.9 / 53.8 | 46.9-54.1 |
+| granite-4.2-3b | 2.36 | 313 / 266 | 1.0 / 36.4 | 1.0 / 38.7 | 33.2-39.6 |
+| spark-x2.6-4b | 2.68 | 182 / 205 | 1.0 / 27.0 | 1.0 / 28.4 | 24.3-27.2 |
+| spark-x2.5-4b | 2.68 | 93 / 214 | 1.0 / 29.1 | 1.0 / 30.1 | 28.1-33.2 |
+| d1-3b-q6_k | 2.68 | 421 / 400 | 3.8 / 38.3 | 1.9 / 33.5 | 35.7-38.9 |
+| qwen3.5-4b | 3.11 | 143 / 286 | 1.0 / 28.2 | 1.0 / 29.6 | 26.9-28.9 |
+| k2-horizon-3.7b | 3.29 | 77 / 208 | 1.1 / 27.1 | 1.1 / 28.5 | 25.8-29.2 |
+| d1-3b | 3.33 | 464 / 391 | 2.8 / 30.7 | 1.9 / 34.2 | 28.0-33.7 |
+| gemma-4-e2b | 3.39 | 462 / 386 | 3.1 / 44.5 | 0.9 / 44.4 | 43.0-46.3 |
+| gemma-4-e4b | 5.31 | 81 / 212 | 0.8 / 24.0 | 0.8 / 23.6 | 22.3-25.1 |
+| nemotron-3.5-bolt-e4b | 5.59 | 83 / 221 | 0.8 / 22.0 | 0.8 / 21.8 | 21.6-23.1 |
+| granite-4.2-8b | 5.64 | 25 / 104 | 0.9 / 15.5 | 0.9 / 15.9 | 15.2-16.0 |
+| qwen3.5-9b-mimo26 | 5.75 | 30 / 122 | 1.0 / 15.7 | 1.0 / 15.8 | 14.5-16.8 |
+| k2-horizon-7b | 5.84 | 28 / 119 | 1.0 / 16.1 | 1.1 / 17.2 | 15.7-17.4 |
+| qwen3.5-9b | 6.25 | 29 / 128 | 1.0 / 16.4 | 1.0 / 17.6 | 15.7-16.8 |
+
+Decode was 0.8-64.6 and is 15.5-62.4, the prose line 0.8-1.9 and 15.8-64.2.
+One prose line of the 63 runs before escaped (nemotron-3.5-bolt-e4b's
+second, 24.6). The two files whose decode median was ahead of the collapse
+before read 51.6 then 56.8 (qwen3.5-2b) and 64.6 then 58.6
+(north-micro-vision), inside the after runs' own spread.
+
+Prefill rose on the ten files that read under 200 before, where the
+collapse had reached it (25 to 182 before, 104 to 286 after; qwen3.5-9b 29
+to 128). On ten of the other eleven it fell, by 5% (d1-3b-q6_k) to 29%
+(north-micro-vision); qwen3.5-2b rose 2.5%. That is not the tag's.
+llama-3.2-3b warmed, as the default shelf ran it, the same exe with and
+without `PN_POOL_QOS=0`, a 45 s rest before every run, the arms in the
+order A B B A A B (`PN_BENCH_TG=16`, so the untagged runs end sooner),
+15:03-15:11, with the same checks and the same request to stay awake (no
+run waited):
+
+| arm | prefill | decode, 16 tokens | prose, 16 tokens |
+|---|---|---|---|
+| untagged | 184.2, 406.2, 394.8 | 1.4, 14.3, 5.5 | 1.4, 1.4, 1.4 |
+| tagged | 409.4, 405.9, 405.7 | 44.4, 44.1, 35.8 | 46.2, 45.7, 47.2 |
+
+The first untagged run collapsed inside its prefill. The other two read
+with the tagged ones and with the default shelf's 373-409. The shelf's
+lower prefill goes with running without a rest. Why was not measured, as
+clocks and temperatures were not read. But each of the four shelf runs
+that followed a 15 s quiet wait read the fastest prefill of its file
+(minicpm5-2b 496 against 438 and 430, qwen3.5-2b 754, d1-3b-q6_k 419,
+qwen3.5-4b 298). And north-micro-vision, three runs back to back after a
+rest, `--no-warm` as the shelf ran it, read 709, 731 and 726. The shelf's
+three, two minutes into other files, read 708, 479 and 497.

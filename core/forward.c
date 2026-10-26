@@ -865,7 +865,8 @@ static int dec_busy(int i) {
 
 static int g_dec_verdict;           /* the pool's verdict the pairs were drawn from */
 /* PN_POOL_STATS: the decided pair's tokens, sixteen at a time, so a run that
- * drifts - a chip warming, a power limit - shows it */
+ * drifts - a chip warming, a power limit, an OS packing the workers onto a
+ * few cores (pn_pool_where) - shows it */
 static double g_dec_win;
 static int    g_dec_nwin;
 static int dec_stats(void) {
@@ -1010,8 +1011,10 @@ static void dec_end(int which) {
         if (dec_stats() && g_dec.readers) {
             g_dec_win += ms;
             if (++g_dec_nwin == 16) {
-                fprintf(stderr, "decode: 16 tokens on %d/%d, %.2f ms each\n",
-                        g_dec.readers, g_dec.width, g_dec_win / 16);
+                char where[256];
+                pn_pool_where(where, sizeof where);
+                fprintf(stderr, "decode: 16 tokens on %d/%d, %.2f ms each; workers per core%s\n",
+                        g_dec.readers, g_dec.width, g_dec_win / 16, where);
                 g_dec_win = 0; g_dec_nwin = 0;
             }
         }
