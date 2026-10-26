@@ -548,6 +548,34 @@ one).
 same `7701bd7` control (started under 55–57 °C, ended at 62–64 °C, 1.4 GHz
 at every sample, no live throttle bit). The 2026-10-05 row read 16.7 tok/s.
 
+**The Pi Zero 2 W** is the Pi 3's four A53s at 1.0 GHz, with 512 MB in the
+package. It was measured on 2026-10-25, engine `9e3c8bf`, under Raspberry
+Pi OS (Debian 13, 64-bit) with `gpu_mem=16` ([below](#which-model-on-which-board)),
+in a bare case. Before each run the file was read once; one run was
+discarded, then three `pinfer bench --no-warm --draft 0 -c 1024`, medians.
+Each run waited for 55 °C and ended at 66–71 °C, 1.0 GHz at every
+half-second sample and `get_throttled` 0x0 at both ends. As the board
+ships (`gpu_mem` 64) the first three rows read the same to 0.2 tok/s.
+
+| Zero 2 W (4× A53 at 1.0 GHz), gcc 14.2, `membw` 2.28 GB/s, `-c 1024` | read/token | prefill | decode | decode (prose) | RSS |
+|---|---|---|---|---|---|
+| LFM2.5-230M q4_0 | 161.7 MB | 64.3 tok/s | 11.9 tok/s | **15.0 tok/s** | 189 MB |
+| LFM2.5-350M q4_0 | 231.9 MB | 36.5 | 8.3 | 9.8 | 258 MB |
+| SmolLM2-135M q8_0 | 145.3 MB | 68.5 | 12.4 | 12.5 | 159 MB |
+| Granite 4.0-350m q6_k ‡ | 289.2 MB | 30.7 | 6.1 | 6.3 | 303 MB |
+
+The Pi 3B+ ran the same script and engine the same day: 88.8 / 13.1 /
+16.8 tok/s on the 230M, 49.7 / 9.3 / 11.1 on the 350M and 94.7 / 14.2 /
+14.2 on SmolLM2-135M, the same RSS. Against it the Zero's prefill is
+0.72–0.73, the clocks' 0.71, and its decode 0.87–0.91, which is the
+memory's: `tests/membw` reads 2.28 GB/s here and 2.56 there (0.89), and
+both boards decode at 79–84% of their own figure.
+
+‡ Through the exact head (`PN_HEAD=exact`). With its sketch the resident
+set (326 MB) comes within a few MB of the 329 MB the board has free, and
+each prose token re-reads part of the file from the SD card: 0.9 tok/s,
+77,510 major faults a run.
+
 Against `7701bd7` in the same windows, prefill is 1–16% faster on the A72s
 and 11–36% on six files of seven on the Pi 3, most where attention is most
 of a prefill: SmolLM2-135M +15–16% on the A72s and +36% on the Pi 3,
@@ -676,10 +704,20 @@ Memory decides this, not the kernels. Resident set at `-c 1024`, measured with
 `/usr/bin/time -v ./pinfer bench` on the Pi 3 (2026-09-24): **182 MB** for
 LFM2.5-230M, **253 MB** for the 350M, 325 MB for Granite 4.0-350m, 601 MB for
 MiniCPM5-1B and 664 MB for Qwen3.5-0.8B, all at `-c 1024` on the files that
-ship. So the Pi Zero 2 W
-(512 MB) runs the 230M and the 350M at `-c 1024`, the Pi 3 (1 GB, about
-760 MB free) everything up to Qwen3.5-0.8B, a Pi 4 those plus the 1.2B, and a
-Pi 5 anything up to about 4B.
+ship. So the Pi Zero 2 W (512 MB) runs the 230M and the 350M at `-c 1024`
+(measured on one on 2026-10-25: 189 and 258 MB resident, the
+[Zero 2 W table](#what-to-expect)), the Pi 3 (1 GB, about 760 MB free)
+everything up to Qwen3.5-0.8B, a Pi 4 those plus the 1.2B, and a Pi 5
+anything up to about 4B.
+
+On a Zero 2 W the GPU's share decides how much of that is left. Raspberry
+Pi OS gives the firmware 64 MB of the 512, which leaves Linux 415 MB and
+about 286 MB free after boot. That holds the 350M, but its runs re-read
+part of the file from the card (2849 major faults a run). A board with no
+screen or camera attached can hand 48 MB back with `gpu_mem=16` in
+`/boot/firmware/config.txt`. With it, Linux has 463 MB and about 329 MB
+free, the 350M's major faults drop to 2, and Granite 4.0-350m fits
+through its exact head.
 
 **The KV cache is the thing that grows**, and the architecture decides how
 fast. `pinfer info` prints the rate, counting only the layers whose cache
