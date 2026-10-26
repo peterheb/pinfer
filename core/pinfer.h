@@ -527,6 +527,7 @@ int      pn_ctx_rewind(pn_ctx *c, uint32_t pos);
 typedef struct pn_snap pn_snap;
 
 pn_snap *pn_snap_new(const pn_ctx *c, int full);
+size_t   pn_snap_bytes(const pn_snap *s);   /* what it holds: its states and rings */
 void     pn_snap_take(pn_snap *s, const pn_ctx *c);
 void     pn_snap_restore(pn_ctx *c, const pn_snap *s);
 void     pn_snap_free(pn_snap *s);
@@ -750,8 +751,9 @@ void   pn_head_plan(pn_ctx *c);
 void   pn_head_reach(pn_ctx *c, uint32_t rows);
 /* What a user of the context holds beside it, at its most, so that the
  * sketch leaves room for it: a generator's rows of logits and its drafter's
- * copy of the state (core/generate.c). Each says so before it holds it. */
-enum { PN_HOLD_GEN, PN_HOLD_N };
+ * copy of the state (core/generate.c), a server's snapshot (core/serve.c).
+ * Each says so before it holds it. */
+enum { PN_HOLD_GEN, PN_HOLD_SNAP, PN_HOLD_N };
 void   pn_head_hold(pn_ctx *c, int what, uint64_t bytes);
 void   pn_head_free(struct pn_head *h);
 /* Build the sketch now, not inside the first token: its bytes, 0 for none. */

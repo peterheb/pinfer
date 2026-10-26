@@ -106,6 +106,17 @@ static void check_file(const char *path) {
     if (memcmp(exact, two, sizeof exact)) fail(path, "greedy tokens differ after a reset");
     pn_ctx_free(c);
 
+    /* a light snapshot holds the state the drafter is counted for, and a
+     * full one that and the window rings */
+    c = pn_ctx_new(&m, CTX);
+    pn_snap *sn = pn_snap_new(c, 0);
+    if (pn_snap_bytes(sn) != pn_state_bytes(&m)) fail(path, "a light snapshot is not the state");
+    pn_snap_free(sn);
+    sn = pn_snap_new(c, 1);
+    if (pn_snap_bytes(sn) < pn_state_bytes(&m)) fail(path, "a full snapshot holds less than the state");
+    pn_snap_free(sn);
+    pn_ctx_free(c);
+
     /* what a generator holds beside the context takes the room of a built sketch */
     c = pn_ctx_new(&m, CTX);
     if (!pn_head_prepare(c, NULL)) fail(path, "no sketch with room for it");

@@ -163,7 +163,8 @@ static size_t sketch_bytes(const pn_model *m) {
  *     rows), and a row for every position it has been written to;
  *   - the sketch;
  *   - what the context's users hold beside it at their most (pn_head_hold):
- *     a generator's rows of logits and its drafter's copy of the state;
+ *     a generator's rows of logits and its drafter's copy of the state, a
+ *     server's snapshot;
  *   - PN_HEAD_RESERVE, the rest of the process, and PN_HEAD_EDGE.
  *
  * The rows are counted as the cache is written, not at the whole context.

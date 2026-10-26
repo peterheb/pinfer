@@ -2444,8 +2444,10 @@ int pn_serve_main(int argc, char **argv) {
     sv.prev_cap = (int)c->max_ctx + 8;
     sv.prev = pn_alloc((size_t)sv.prev_cap * sizeof(int32_t));
     /* full, because a divergence inside a long answer is exactly the case a
-     * light snapshot cannot rewind; it is taken once per request */
+     * light snapshot cannot rewind; it is taken once per request, and the
+     * head's sketch leaves room for it (core/head.c) */
     sv.snap = pn_snap_new(c, 1);
+    pn_head_hold(c, PN_HOLD_SNAP, pn_snap_bytes(sv.snap));
     for (int i = 0; i < MAX_CONN; i++) sv.cn[i].fd = -1;
     /* What a request may carry. Text is held to a megabyte. A picture comes
      * base64'd, four bytes for every three, and a chat client resends every

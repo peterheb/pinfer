@@ -475,6 +475,13 @@ pn_snap *pn_snap_new(const pn_ctx *c, int full) {
     return s;
 }
 
+size_t pn_snap_bytes(const pn_snap *s) {
+    size_t b = 0;
+    for (uint32_t l = 0; l < s->m->n_layers; l++)
+        b += (s->n_state[l] + s->n_lin[l]) * sizeof(float) + 2 * s->n_ring[l] * sizeof(uint16_t);
+    return b;
+}
+
 void pn_snap_take(pn_snap *s, const pn_ctx *c) {
     if (c->m != s->m) pn_die("snapshot taken from a different model");
     s->pos = c->pos;
