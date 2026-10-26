@@ -571,10 +571,18 @@ The Pi 3B+ ran the same script and engine the same day: 88.8 / 13.1 /
 memory's: `tests/membw` reads 2.28 GB/s here and 2.56 there (0.89), and
 both boards decode at 79–84% of their own figure.
 
-‡ Through the exact head (`PN_HEAD=exact`). With its sketch the resident
-set (326 MB) comes within a few MB of the 329 MB the board has free, and
-each prose token re-reads part of the file from the SD card: 0.9 tok/s,
-77,510 major faults a run.
+‡ Through the exact head, which the engine has picked for this file on
+this board by itself since `be10e23` (`core/head.c`). At load it weighs the
+head's sketch against what the system has available: here the sketch, the
+part of the file a token streams, the cache at `-c 1024`, what the drafter
+holds and a 16 MiB reserve come to 376 MB against the 350–360 MB pinfer
+reads as available (10^6 bytes; the 329 below is `free`'s MiB), so it
+builds none, and a line on stderr says so. With no `PN_HEAD` the same
+script read 31.3 / 6.3 / 6.3 tok/s at 303 MB and at most 189 major faults
+a run (2026-10-26). With its sketch, as `9e3c8bf` built it and
+`PN_HEAD=sketch` still does, the resident set (326 MB) comes within a few
+MB of the 329 MB the board has free, and each prose token re-reads part of
+the file from the SD card: 0.9 tok/s, 77,510 major faults a run.
 
 Against `7701bd7` in the same windows, prefill is 1–16% faster on the A72s
 and 11–36% on six files of seven on the Pi 3, most where attention is most
@@ -717,7 +725,14 @@ part of the file from the card (2849 major faults a run). A board with no
 screen or camera attached can hand 48 MB back with `gpu_mem=16` in
 `/boot/firmware/config.txt`. With it, Linux has 463 MB and about 329 MB
 free, the 350M's major faults drop to 2, and Granite 4.0-350m fits
-through its exact head.
+through its exact head, which the engine picks for it by itself because its
+sketch does not fit beside it (‡ above). The exact head fits as the board
+ships too: with 43 MB locked away to stand in for the GPU's larger share,
+Granite read 6.2 tok/s and took 8 major faults a run. What `gpu_mem=16`
+buys the 350M is its sketch at the 4096 tokens `chat` and `serve` give it:
+as the board ships the engine runs that context through the exact head,
+8.3 tok/s prose against 9.7, and its line at load names the `-c` at which
+the sketch comes back (`backend/neon/CLIMB.md`, 2026-10-26).
 
 **The KV cache is the thing that grows**, and the architecture decides how
 fast. `pinfer info` prints the rate, counting only the layers whose cache
