@@ -16,6 +16,7 @@
 #   make check-json               JSON mode: the automaton, then real answers
 #   make check-tools              tool calls: the template's replay, real calls
 #   make check-det                the same request twice is the same bits, cold or warm
+#   make check-probe              one slow token does not decide decode's pair
 #   make check-args               every flag's number held to its range
 #   make check-win                the Windows .exe files built (run them: FULL=1)
 #   make check-md-sanitize        the chat Markdown renderer under ASan/UBSan
@@ -501,6 +502,8 @@ FULL ?=
 # both want. On the desktop the two streams took `make check` from 248 to
 # 171 s (2026-10-19, started at load 2.8); smoke in the niced stream instead
 # made it 224 s, two engines at once costing more than the overlap gave.
+# check-probe times tokens of a few milliseconds, so it runs after both
+# streams, with nothing of the check's own beside it.
 CHECK_ENGINE := check-snap check-head check-json check-tools check-det check-smoke check-kind check-decide $(if $(FULL),check-win)
 CHECK_REST   := check-adapters check-python check-image $(if $(FULL),,check-win)
 CHECK_BINS   := pinfer $(addprefix $(B)tests/,snapcheck$(EXE) headcheck$(EXE) jsoncheck$(EXE) toolcheck$(EXE) imagecheck$(EXE))
@@ -515,8 +518,9 @@ check: check-c check-args $(CHECK_BINS)
 	  $(MAKE) --no-print-directory $(CHECK_ENGINE); e=$$?; \
 	  wait $$rest; r=$$?; \
 	  echo "== and beside them: $(CHECK_REST)"; cat $$log; rm -f $$log; \
-	  [ $$e = 0 ] && [ $$r = 0 ]; \
-	else $(MAKE) --no-print-directory $(CHECK_ENGINE) $(CHECK_REST); fi
+	else $(MAKE) --no-print-directory $(CHECK_ENGINE) $(CHECK_REST); e=$$?; r=0; fi; \
+	$(MAKE) --no-print-directory check-probe; p=$$?; \
+	[ $$e = 0 ] && [ $$r = 0 ] && [ $$p = 0 ]
 
 check-full:
 	$(MAKE) check FULL=1
@@ -863,9 +867,7 @@ check-tools: check-toolcheck pinfer
 # logprobs (tests/detcheck.py, standard library only). Both files failed it
 # on the tree before prompts took the panel's order on every backend: SmolLM2
 # 135M (q8_0) on avx2 and on neon-dp, Granite 4.0 350M (q6_k) on avx2. About
-# 15 s on the desktop or a Pi 5. Then decode's probe on SmolLM2: one token
-# held up 50 ms must not move its pick, and a pick whose tokens trail after it
-# must be probed again (tests/probecheck.py, about 5 s).
+# 15 s on the desktop or a Pi 5.
 DET_MODELS := smollm2-135m.pnf granite-4.0-350m.pnf
 
 check-det: pinfer
@@ -875,8 +877,19 @@ check-det: pinfer
 	done; \
 	if [ -z "$$have" ]; then echo "check: no model in $(MODELS) for check-det - skipping"; exit 0; fi; \
 	if command -v python3 >/dev/null 2>&1; then python3 tests/detcheck.py ./pinfer $$have; \
-	else echo "check-det: no python3 - skipping tests/detcheck.py"; exit 0; fi; \
-	if [ -f "$(MODELS)/smollm2-135m.pnf" ]; then python3 tests/probecheck.py ./pinfer $(MODELS)/smollm2-135m.pnf; fi
+	else echo "check-det: no python3 - skipping tests/detcheck.py"; fi
+
+# Decode's probe on SmolLM2: one token held up 50 ms must not move its pick,
+# and a pick whose tokens trail after it must be probed again
+# (tests/probecheck.py, about 5 s). `check` runs it last and on its own. In
+# the engine stream, which `make check FULL=1 -j8` ran all at once at a load
+# of about 48 on the desktop's 32 cpus, 2/2's tokens read 4.6-7.3 ms where
+# they read 2.9-3.5 alone, and 2 of its 12 runs failed twice; just after, on
+# its own, all 12 passed (core/SCHED.md, 2026-10-26).
+check-probe: pinfer
+	@if [ ! -f "$(MODELS)/smollm2-135m.pnf" ]; then echo "check: no smollm2-135m.pnf in $(MODELS) for check-probe - skipping"; exit 0; fi; \
+	if command -v python3 >/dev/null 2>&1; then python3 tests/probecheck.py ./pinfer $(MODELS)/smollm2-135m.pnf; \
+	else echo "check-probe: no python3 - skipping tests/probecheck.py"; fi
 
 # Image input, the text half: what transformers does with an image and a
 # prompt (tests/visionref.py, which needs torch and writes VISION_DIR once)
@@ -1003,4 +1016,4 @@ clean:
 	rm -rf build
 
 -include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d $(B)tests/kref.d $(B)tests/kmodel.d)
-.PHONY: clean check check-full check-smoke check-args check-image check-vision check-vision-enc check-c check-md-sanitize check-decide check-decide-sanitize check-inline check-snap check-head check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-native remote
+.PHONY: clean check check-full check-smoke check-args check-image check-vision check-vision-enc check-c check-md-sanitize check-decide check-decide-sanitize check-inline check-snap check-head check-json check-toolcheck check-tools check-det check-probe check-adapters check-kquant check-python check-native remote

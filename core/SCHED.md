@@ -1565,3 +1565,26 @@ that followed a 15 s quiet wait read the fastest prefill of its file
 qwen3.5-4b 298). And north-micro-vision, three runs back to back after a
 rest, `--no-warm` as the shelf ran it, read 709, 731 and 726. The shelf's
 three, two minutes into other files, read 708, 479 and 497.
+
+## 2026-10-26: the probe's check runs on its own
+
+tests/probecheck.py moved out of `make check-det` into `make check-probe`,
+which `make check` runs after both of its streams, with none of the check's
+own jobs beside it. `make check FULL=1 -j8` on 9b9d807 had run it inside
+the engine stream, whose checks the -j8 started all at once, beside the
+niced stream and an Android emulator: a load of about 48 on the desktop's
+32 cpus. Just after, alone, at a load of 6.5, `make check-det` ran it
+again:
+
+| case | in the stream (load 48) | alone (load 6.5) |
+|---|---|---|
+| no injection | 2/2, 3 of 3 | 2/2, 3 of 3 |
+| 50 ms in 2/2's first probe token | 2/2, 1 of 3 at the first try; one more on the second; the third 1/1 twice | 2/2, 3 of 3 |
+| 50 ms in 1/1's first probe token | 2/2, 3 of 3 | 2/2, 3 of 3 |
+| 2/2 slow in the probe, 1/1 after it | 2/2, 1 of 3 at the first try; one more on the second; the other 1/1 twice | 2/2, 3 of 3 |
+
+Without an injection 2/2's tokens read 4.6-7.3 ms in the stream and 2.9-3.5
+alone, 1/1's 6.6-11.2 and 3.6-4.4: the 1.2-1.3x between the pairs, which
+the cases rest on, was inside the stream's spread. The check's gate (every
+uninjected run picks 2/2, or SKIP) passed in the stream all the same, so it
+does not catch a load like this one.
