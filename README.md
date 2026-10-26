@@ -120,20 +120,35 @@ cores and keeping a thread on one, the console, sockets, and the share of
 the machine a program in the foreground gets, is in `core/os.h`, answered
 by `core/os_posix.c` or `core/os_win.c`.
 
-That share is Windows' to decide, and it decides from a program's window.
-One in focus gets every core. One with no window, started over ssh or as a
-service, gets a level from heuristics, which can hold its threads to the
-cores Windows calls efficient. A Snapdragon X Elite's twelve cores are one
-design, but Windows calls four of them efficient. Over ssh, pinfer's twelve
-workers ran on those four alone from a few seconds in, and llama-3.2-3b
-generated at 1.2 tok/s. So the pool asks for the level a program in focus
-gets, however it was started (`pn_os_user_initiated` in `core/os_win.c`),
-and there is nothing to set: the same generation runs at 30.6 tok/s. On a
-Core 3 304, whose pool pins its threads anyway, the request adds 6-7% to
-decode on llama-3.2-1b and Gemma 4 E2B; a Snapdragon 7c reads level.
-`core/SCHED.md` (2026-10-26) has what else was tried: Windows overrules a
-soft affinity and an ideal processor, and a hard pin reads 19.1 tok/s and
-falling, its cores still parked.
+That share is Windows' to decide, and by Microsoft's account it decides
+from a program's window: one in focus gets the most, and one with no
+window, started over ssh or as a service, gets a level from heuristics that
+can hold its threads to the cores Windows calls efficient. A Snapdragon X
+Elite's twelve cores are one design, but Windows calls four of them
+efficient. Started over ssh, pinfer's twelve workers ran on those four
+alone after the first few seconds: llama-3.2-3b generated 160 tokens at
+1.8 and 2.5 tok/s, and a shelf of `pinfer bench` read 0.8-7.2 tok/s of
+decode on every file of 2 GB and up. Smaller files slowed the same way once
+a run outlasted its first seconds.
+
+**[PLACEHOLDER, desktop session: to be filled from the A/B the user runs on
+Snappy's desktop (`desktop-ab.ps1`). It says whether a pinfer started from
+a terminal on the desktop collapses without the tag, with the terminal in
+front and with it behind a browser.]**
+
+So the pool asks for the level a program in focus gets, however it was
+started (`pn_os_user_initiated` in `core/os_win.c`), and there is nothing
+to set: the same generation runs at 42.4 and 43.2 tok/s, the workers on all
+twelve cores. On a Core 3 304, whose pool pins its threads anyway, the
+request adds 6-7% to decode on llama-3.2-1b and Gemma 4 E2B; a Snapdragon
+7c reads level. `core/SCHED.md` (2026-10-26) has what else was tried:
+Windows overrules a soft affinity and an ideal processor, a hard pin reads
+19.1 tok/s and falling with its cores still parked, and a pin on top of the
+request wins decode on a quiet box, loses prefill and falls apart under
+load.
+
+**[PLACEHOLDER, shelf: the X Elite's files of 1.5 GB and up before and
+after, from the re-run on the tagged build.]**
 
 `make check` builds both `.exe` files whenever llvm-mingw is there. Under WSL
 it also runs the x64 one: kcheck, the Markdown renderer, snapshots, JSON mode

@@ -1358,3 +1358,60 @@ the collapse reaches small files once a run outlasts its first seconds.
 Not taken on these: two answers a side and rounds this loaded cannot show
 a lead of that size, and under load the pinned arm is the one that falls
 apart.
+
+### The same on the next Windows build
+
+Windows Update restarted Snappy at 02:32 into build 26200.9711. The
+runner now waits, before every run, until the box is under 6% busy over 3
+s (`Get-Counter`, the whole box). The generation above, back to back, the
+experiment build untagged against the committed one (4d008ce):
+
+| arm | tok/s | windows, ms | where the workers ran, last window |
+|---|---:|---|---|
+| untagged | 1.8 | 23.5, 21.3, 500, 725, 740 ... 729 | twelve on each of cpus 0-3, none elsewhere |
+| tagged (4d008ce) | 42.4 | 20.1, 22.4, 20.4 ... 28.8 | eleven or twelve on each of the twelve |
+| tagged (4d008ce) | 43.2 | 20.1, 20.5, 20.2 ... 21.6 | seven to twelve on each of the twelve |
+| untagged | 2.5 | 21.8, 21.0, 20.4, 22.3, 608, 728 ... 730 | twelve on each of cpus 0-3, none elsewhere |
+
+The new build changed nothing that matters here: the untagged pool keeps its
+cores for one to four windows and then has four, and the tagged one keeps
+twelve. The tagged rate is above the first table's 30.6. That table ran
+on the earlier build while Windows Update was installing (wuaucltcore at
+85% of a core at 02:05), so either difference may account for it.
+
+### A pin on top of the tag, on a quiet box
+
+The rounds behind "Not taken", again on the new build with the box quiet
+before every run (under 6% for 3 s; it waited twice, at 6.7 and 7.2%). The
+committed build (4d008ce) unpinned against `PN_POOL_PIN=1`, `bench --no-warm
+--draft 0`, four rounds with each arm first in two, 03:54-04:04; tok/s
+medians, decode range in brackets:
+
+| file | prefill, unpinned / pinned | decode, unpinned | decode, pinned | prose, unpinned / pinned |
+|---|---|---|---|---|
+| qwen3.5-0.8b | 1359 / 1105 | 69.6 [29.3-94.7] | 106.0 [86.7-126.2] | 125.6 / 127.8 |
+| llama-3.2-1b | 876 / 791 | 102.3 [74.2-109.2] | 104.3 [76.6-110.1] | 112.4 / 110.5 |
+| lfm2.5-1.2b | 992 / 926 | 102.8 [85.2-124.8] | 125.5 [123.0-126.4] | 135.1 / 134.2 |
+| llama-3.2-3b | 346 / 295 | 36.8 [32.9-38.6] | 40.1 [36.8-41.9] | 39.2 / 40.2 |
+| gemma-4-e4b | 195 / 189 | 23.2 [22.2-25.7] | 23.8 [23.4-24.0] | 24.5 / 25.4 |
+| qwen3.5-9b | 126 / 111 | 15.5 [15.1-16.9] | 17.2 [16.9-17.5] | 15.8 / 18.3 |
+
+Both sides are real. Pinned, decode is steadier on the small files and
+faster on the large: the 9B by 11%, the ranges meeting at 16.9, and its
+prose line by 16%. The unpinned arm's slow decodes (29.3, 63.3 and 76.0 on
+qwen3.5-0.8b) are its 64 timed tokens only, and the prose line after them
+is level on every file under 2 GB. Pinned, prefill is slower on every file,
+by 3% (gemma-4-e4b) to 19% (qwen3.5-0.8b), every pinned prefill of the 9B
+below every unpinned one.
+
+Priced as a turn of chat, a 512-token prompt and a 256-token answer at
+these medians, the pin is ahead by 1-5% on the three files of 2 GB and up
+with decode's rate (llama-3.2-3b 8.44 s against 8.12, qwen3.5-9b 20.6
+against 19.5), and by -1% to +9% with the prose line's. Under load it is
+the arm that falls apart (the loaded rounds above: 6.1 and 7.7 tok/s pinned where
+unpinned read 49.0 and 63.7), and load is ordinary on a laptop: the box
+that measured this runs a screensaver at 96% of a core once it is left alone
+(04:12, the quiet check waited it out). Still not taken. A soft pin, an
+ideal processor per worker on top of the tag, with and without two
+one-core busy loops beside the run, was 16 runs of 54 into its plan when
+the box dropped off the network at about 04:15; it is open.
