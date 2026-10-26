@@ -339,9 +339,10 @@ $(B)core/serve.o: core/webpage.h
 
 # kcheck exercises the backend and the ops above it, and reads a .pnf through
 # its descriptors rather than through pn_model_load, so it links neither the
-# tokenizer nor an architecture and can be run before either exists.
+# tokenizer nor an architecture and can be run before either exists. Nor
+# core/model.c: tests/kmodel.c stands in for the sizes core/head.c asks it for.
 KCHECK_OBJ := $(addprefix $(B),core/util.o core/os_$(OS).o core/pool.o core/forward.o \
-                core/head.o core/adapters.o $(BACK_SRC:.c=.o)) $(DOT_OBJ)
+                core/head.o core/adapters.o tests/kmodel.o $(BACK_SRC:.c=.o)) $(DOT_OBJ)
 
 $(B)tests/fp16check$(EXE): tests/fp16check.c core/pnf.h
 	@mkdir -p $(dir $@)
@@ -994,12 +995,12 @@ remote:
 
 clean:
 	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d core/webpage.h \
-	      tests/kref.o tests/kref.d \
+	      tests/kref.o tests/kref.d tests/kmodel.o tests/kmodel.d \
 	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/headcheck tests/chunkbench tests/draftbench \
 	      tests/jsoncheck tests/toolcheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
 	      tests/isabench tests/resident tests/q4kbench tests/rowhole tests/pmu \
 	      tests/mdcheck tests/mdcheck-san tests/visenc tests/decidecheck tests/decidecheck-san
 	rm -rf build
 
--include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d $(B)tests/kref.d)
+-include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d $(B)tests/kref.d $(B)tests/kmodel.d)
 .PHONY: clean check check-full check-smoke check-args check-image check-vision check-vision-enc check-c check-md-sanitize check-decide check-decide-sanitize check-inline check-snap check-head check-json check-toolcheck check-tools check-det check-adapters check-kquant check-python check-native remote
