@@ -541,7 +541,22 @@ void pn_gen_free(pn_gen *g) {
     free(g);
 }
 
+/* What this generator holds beside the context at its longest, told to the
+ * head before the first token so that its sketch leaves room for it
+ * (core/head.c): a row of logits for each position a verify chunk can draw
+ * from and the copy of the state it rewinds to, and the caller's kept rows.
+ * Told here and not where drafting is set, because a caller sets its own
+ * draft after pn_gen_new has set the default. */
+static void gen_hold(pn_gen *g) {
+    const pn_model *m = g->ctx->m;
+    uint64_t row = (uint64_t)m->vocab * sizeof(float), b = 0;
+    if (g->lk) b += (uint64_t)(g->draft_k + 1) * row + (g->lk->need_snap ? pn_state_bytes(m) : 0);
+    if (g->keep) b += (uint64_t)g->keep_cap * row;
+    pn_head_hold(g->ctx, PN_HOLD_GEN, b);
+}
+
 int pn_gen_prompt(pn_gen *g, const int32_t *toks, int n) {
+    gen_hold(g);
     double t0 = pn_time_ms();
     g->ctx->panel_order = 1;           /* cold or warm, the same bits */
     g->logits = gen_forward(g, toks, (uint32_t)n);
@@ -553,6 +568,7 @@ int pn_gen_prompt(pn_gen *g, const int32_t *toks, int n) {
 }
 
 void pn_gen_prefilled(pn_gen *g, float *logits, int n_prompt) {
+    gen_hold(g);
     g->logits = logits;
     g->n_prompt += n_prompt;
 }

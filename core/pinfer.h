@@ -464,8 +464,8 @@ typedef struct pn_ctx {
      * (greedy, or a top-k with no nucleus cut). Its penalties come along,
      * because they lower the best token and nothing in the tail. */
     float shortlist_temp, shortlist_repeat, shortlist_presence;
-    /* the sketch: whether this context gets one is decided when it is made
-     * (pn_head_plan), and it is built on first use */
+    /* the sketch: built on first use where there is room for it, and freed
+     * if the cache grows past that room (core/head.c) */
     struct pn_head *head;
 
     /* A prompt's int8 matmuls in the backend's prefill-panel order at every
@@ -740,18 +740,35 @@ void   pn_softcap(pn_ctx *c, float *logits, uint32_t rows);
 /* Whether pn_head would try two stages now: c->shortlist set, no adapter
  * bound, and the context has a sketch (built on this call if not yet). */
 int    pn_head_two_stage(pn_ctx *c);
-/* pn_ctx_new's call: whether this context's head gets a sketch, which takes
- * a file that has one and a board with room for it beside the file and the
- * cache (core/head.c). Where there is no room, a line on stderr says so. */
+/* pn_ctx_new's call: whether this context's head can have a sketch, which
+ * takes a file that has one and a board with room for it beside the file and
+ * the cache (core/head.c). Where there is no room even before the cache's
+ * first row, a line on stderr says so. */
 void   pn_head_plan(pn_ctx *c);
+/* forward_chunk's: the cache is about to hold `rows` rows. Past the room the
+ * sketch had beside them, it is freed for the rest of the context's life. */
+void   pn_head_reach(pn_ctx *c, uint32_t rows);
+/* What a user of the context holds beside it, at its most, so that the
+ * sketch leaves room for it: a generator's rows of logits and its drafter's
+ * copy of the state (core/generate.c). Each says so before it holds it. */
+enum { PN_HOLD_GEN, PN_HOLD_N };
+void   pn_head_hold(pn_ctx *c, int what, uint64_t bytes);
 void   pn_head_free(struct pn_head *h);
 /* Build the sketch now, not inside the first token: its bytes, 0 for none. */
 size_t pn_head_prepare(pn_ctx *c, double *build_ms);
-/* What pn_head_plan weighed: the bytes of this file's sketch, whether or not
- * there was room for it (0: the file has none), and what the file, the cache,
- * the sketch, the drafter and the rest come to against what was available
- * (both 0 where the system did not say). Returns whether it is to be built. */
-int    pn_head_planned(const pn_ctx *c, size_t *sketch, uint64_t *need, uint64_t *avail);
+/* Where the sketch stands, for the reports that say so (bench, serve). */
+typedef struct {
+    size_t   sketch;      /* this file's sketch, in bytes; 0: it has none */
+    int      built;       /* it is in memory */
+    int      kept;        /* ...or will be when asked for; 0: no room, for good */
+    uint64_t need, avail; /* all that is counted at the cache's rows so far, and
+                           * what was available; both 0: the system did not say */
+    uint32_t mark;        /* the rows the cache has been written to */
+    uint32_t until;       /* the rows it has room beside; UINT32_MAX: any number */
+    uint32_t gone_at;     /* where the room ran out, when kept is 0 */
+    int      had;         /* ...and whether the sketch had been built by then */
+} pn_head_room;
+void   pn_head_room_of(const pn_ctx *c, pn_head_room *r);
 /* Tokens answered in two stages, and tokens the guard sent to the full head. */
 void   pn_head_stats(const pn_ctx *c, long *two, long *back);
 int    pn_head_forced(void);       /* PN_HEAD=sketch: `ppl` goes through it too */

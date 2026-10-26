@@ -5445,3 +5445,239 @@ whole context being counted for a chat that may never fill it.
   line, 7.8 against 8.7 generating as a chat does. The rule counts the
   drafter at its longest; with it that file runs exact at 4096 on pi3 and
   keeps its sketch at 1024, where the same generation fits.
+
+# 2026-10-26 — the sketch against the rows the cache has written (piz2w, pi3)
+
+Tree: `be10e23` plus a change to `core/head.c`'s rule. The sketch's room
+counts the cache's rows as they are written, a mark that only grows,
+instead of the whole context at load. Where the mark leaves the sketch no
+room it is freed for good, checked as a chunk is about to write its rows,
+with 4 MiB (`PN_HEAD_EDGE`) kept short of the line. A drafter is counted
+once a generator that drafts says what it holds, before its first token.
+Not a kernel change.
+
+Why: `be10e23` counted the whole context at load, so at the 4096 that
+`chat` and `serve` give on these boards two setups whose short chats fit
+lost their sketch: Qwen3.5-0.8B on pi3, prose 3.6 to 3.1 tok/s, and
+LFM2.5-350M on piz2w as it ships, 9.7 to 8.3 (the entry above). The margin
+is that entry's edge table: all 21 runs with 4 MiB or more between their
+peak and what was available held the sketch's prose speed, and two of the
+nine with less lost it.
+
+## Hypotheses, written before measuring
+
+| | |
+|---|---|
+| d1 | The two setups get their sketch back on a short run at `-c 4096`: bench's prose on pi3's Qwen3.5-0.8B at 3.5-3.7 tok/s (exact 3.1), and on piz2w as it ships (43 MiB locked) LFM2.5-350M's at 9.6-9.8 (exact 8.3). Both have room for thousands of rows there without a drafter: about 3800-5600 for Qwen at 789-811 MB available, about 3000 for the 350M at 313 |
+| d2 | A generation that runs past the line lets the sketch go before the rows that cross it are written: over the same run, its major faults are within the exact head's and its decode is no slower than the exact head's. One that starts past the line (pi3's Qwen3.5-0.8B on the 3289-token prompt, drafter on) never builds the sketch and reads the exact head's 8.7 |
+| d3 | Granite 4.0-350m on piz2w at `-c 1024` (`gpu_mem=16`) still runs exact under README's protocol: its room ends at 200-550 rows, and bench's lines before the head line write 590 or more; prose 6.2-6.3 |
+| d4 | README's protocol is unchanged elsewhere: on piz2w the 230M and the 350M keep their sketch at `-c 1024` and read their 14.9 and 9.8; on pi3 the five files at `-c 1024` keep theirs |
+
+## Results at the 4 MiB edge
+
+The boards ran `d3a7575` (`be10e23`'s engine) with this change, labelled
+`185c3c0+room-dyn1` on them, 08:28-09:40. One run each unless "kept": then
+two under one balloon, the first discarded. Faults are the process's major
+faults over the run, swap its peak VmSwap; MB are 10^6 bytes, MiB from
+`/proc`.
+
+- **d1 confirmed.** pi3, Qwen3.5-0.8B, bench at `-c 4096`: prose 3.60
+  two-stage, "the sketch fits beside any of the cache's 4096 rows; at its
+  584 so far, 749 MB counted of 803 available", against 3.10 exact (the
+  clock dipped to 600-1400 MHz in both). piz2w as it ships, LFM2.5-350M:
+  9.60, room for 3602 of 4096 rows (283 MB at 584, of 320), against 8.20.
+- **d3 confirmed.** Granite on piz2w at `-c 1024`: "exact, no room for its
+  29.7 MB sketch", room for 485 rows, 361 MB counted at 584 of 358; prose
+  6.30, 30 faults. Under zbench below, 6.20.
+- **d4 confirmed.** zbench on piz2w at `-c 1024`, 08:41-09:11, against the
+  README rows: 230M 64.3 / 11.80 / 14.80 (64.3 / 11.9 / 15.0), 350M 35.6 /
+  8.40 / 9.80 (36.5 / 8.3 / 9.8), SmolLM2-135M 68.2 / 12.50 / 12.20 (68.5 /
+  12.4 / 12.5; its kept runs 10.8-12.5, the clock at 600 MHz in some
+  samples), Granite 30.8 / 5.90 / 6.20 (30.7 / 6.1 / 6.3), the same RSS.
+  pi3 at `-c 1024`, one run each: all five two-stage, prose 16.5, 10.8,
+  8.0, 4.1 and 3.6.
+- **d2 rejected as written.** The sketch went before the line, but the
+  kernel began to swap before the sketch went, and only in the first run
+  of a configuration:
+
+| pi3, Qwen3.5-0.8B, `-c 4096` | head | run | faults | swap, MiB | short of available at the first swap | decode | prefill |
+|---|---|---|---|---|---|---|---|
+| prompt1k, 2400 tokens | rule | first | 10,684 | 70 | 16 MiB | 9.40 | 16.6 |
+| | exact | first | 40 | 0 | - | 9.40 | 17.3 |
+| | sketch forced | first | 58,623 | 133 | 5 MiB | 9.20 | 16.5 |
+| prompt1k, 1200 tokens | rule | first | 13,776 | 25 | 20-23 MiB | 9.20 | 15.7 |
+| | rule | kept | 75 | 0 | none, to 3 MiB | 9.60 | 16.5 |
+| | exact | first, kept | 16, 0 | 0 | - | 9.50 | 17.7 |
+
+  The rule let the sketch go at 3 MiB short of what was available (about
+  row 1560 of the 2400-token run): the count held to within a MiB of the
+  process. The copy is 98% drafted, its drafts verified through the exact
+  head (20 of 2400 tokens went through the sketch), so the sketch sat cold
+  and the kernel took it to zram, and decode did not move. On piz2w as it
+  ships, prompt1k stops after 140 tokens, 913 rows, short of its line: the
+  first runs after a balloon was locked took 9,159 faults with the rule
+  and 76 exact, the kept ones 0 and 0, decode 9.5 against 9.0 and prefill
+  34.2 against 34.5. Filled (prompt.txt, 3359 tokens) the line falls inside
+  the prompt and the sketch is never built: 0 faults kept, decode 14.7
+  against 15.5 exact (89 of 93 tokens drafted); on pi3, 8 faults and 8.60
+  against the 8.7 d2 expected.
+- **serve.** pi3, `zserve.py` with prompt1k and requests of 64, 2400 and 64
+  tokens: the 2400-token request's log line reads "head exact from row
+  2094", and it decoded at 3.56 tok/s where the chat decodes the same 2400
+  tokens at 9.40. The full snapshot the server holds is not counted, so the
+  process ran past what was available until row 2094.
+
+## d5, written before measuring it
+
+The edge goes to 20 MiB, past the 10-16 MiB at which the first runs above
+began to swap (and the 13 MiB inside which `be10e23`'s bench runs took
+thousands of faults with their prose intact, m1 above). A generator tells
+the head what its drafter holds as the block grows, two rows of logits in
+a chat that only probes and sixteen in one that copies, instead of sixteen
+from its first token. serve counts its full snapshot (the next commit).
+The boards' tree is `d3a7575+room-dyn2`, the same binary on both (md5
+08f93e8022b0).
+
+| | |
+|---|---|
+| d5a | d1 still holds: pi3's Qwen3.5-0.8B keeps its sketch under bench at `-c 4096` (prose 3.5-3.7, room for about 2700-3100 rows), and piz2w's 350M as it ships (9.5-9.8, about 2200) |
+| d5b | On pi3, generating past the line, the first run of a configuration takes faults within a few hundred of the exact head's, swaps nothing and decodes no slower: the copy (prompt1k, 1200 tokens), whose first long draft takes the room, and prose (the first 450 words of prompt.txt, 900 tokens on), which crosses at about 1000 rows |
+| d5c | On piz2w as it ships, a conversation with serve that runs past the line (about 2200 rows) takes faults within a few hundred of the exact head's and decodes no slower; the request log says the row once |
+| d5d | serve on pi3 decodes the 2400-token request at the chat's 9.2-9.6 tok/s |
+| d5e | Granite on piz2w at `-c 1024` runs exact from load, with its line at load, prose 6.2-6.3; the 230M and the 350M keep their sketch at `-c 1024` |
+
+## Results for d5, 09:45-10:20
+
+- **d5a confirmed on pi3**: prose 3.60 two-stage against 3.10 exact, "the
+  sketch fits beside 3014 of the cache's 4096 rows; 766 MB counted at the
+  584 written so far, of 796 available". **Rejected in practice on piz2w
+  as it ships**: the sketch was kept (room for 1321 and 2028 rows at 309
+  and 317 MB) and read 3.70 in the first run after the balloon was locked
+  (18,400 faults) and 8.10 in the kept one (9,864, 27 MiB swapped), against
+  the exact head's 7.60 and 7.40 (2,158 and 1,750) in the same window. The
+  board itself had slowed: the exact head read 8.20 with 10 faults in d1's
+  window three hours before.
+- **d5b**: pi3, the copy. The first run swapped up to 129 MiB and took
+  30,399 faults as the sketch was built at its first decode token, toward
+  19 MiB short of what was available; the kept run took 123 and exact 232, decode 9.5 all
+  three. The sketch went at the first long draft, as the drafter's block
+  grew. The prose run copied its passage (399 of 479 tokens drafted), so it
+  went there too, near row 530: 3 and 0 faults, decode 4.4.
+- **d5c rejected.** piz2w as it ships, `zsession.py`, the rule's head
+  against exact (MiB of swap, tok/s):
+
+| turn | rows | rule: faults | swap | decode | exact: faults | swap | decode |
+|---|---|---|---|---|---|---|---|
+| 1 | 459 | 4,770 | 13.9 | 9.25 | 556 | 7.6 | 7.57 |
+| 2 | 858 | 8,490 | 26.8 | 7.57 | 1,779 | 4.9 | 6.99 |
+| 3 | 1223 | 48,356 | 29.4 | 3.42 | 0 | 0.2 | 6.41 |
+| 4 | 1574 | 35,367 | 32.0 | 2.19 | 1 | 0.2 | 7.78 |
+| 5 | 1922 | 14,348 | 33.4 | 7.81 | 10,304 | 15.4 | 9.38 |
+| 6 | 2270 | 5,616 | 11.9 | 9.09 | 9,786 | 22.2 | 8.33 |
+| 7 | 2620 | 28,646 | 26.4 | 4.07 | 25,386 | 21.1 | 3.79 |
+| 8 | 2960 | 21,666 | 23.6 | 4.83 | 25,870 | 32.3 | 2.81 |
+| 9 | 3308 | 31,931 | 33.5 | 2.31 | 30,769 | 35.2 | 2.19 |
+| 10 | 3650 | 36,383 | 27.9 | 2.96 | 37,292 | 41.7 | 2.05 |
+
+  The request log said "head exact from row 1868", once, in turn 5. Two
+  findings: with the sketch the board swapped from the first turn, about
+  50 MiB short of what was available at load, and lost to the exact head
+  from turn 3, a thousand rows before the line; and past 2600 rows the
+  exact head thrashes too. The board as it ships cannot hold the 350M's
+  4096-row context in a server whatever the head does.
+- **d5e**: Granite at `-c 1024` runs exact from load, with "the head runs
+  exact: with its 29.7 MB sketch, the file (291.6 MB), the cache before its
+  first row (1.8) and the rest (37.7) come to 361 MB, and 359 MB is
+  available"; prose 4.60 in one run with 4,268 faults, in the slow window.
+- **d5d** not measured: the 4 MiB tree's serve result was enough to count
+  the snapshot, and the run was stopped for the next tree.
+
+## d6, written before measuring it
+
+The edge goes to 32 MiB, which puts the line before turn 2's end in the
+conversation above and keeps bench's 584 rows inside it on both boards. A
+drafter is counted at its longest again, from its first token: counted as
+its block grew, the copy built the sketch only to free it at its first
+long draft, and the build was what swapped 129 MiB. The boards' tree is
+`d3a7575+room-dyn3`, md5 3f48296a376b on both.
+
+| | |
+|---|---|
+| d6a | bench keeps the sketch at `-c 4096`: on pi3 with room for about 1990 rows, on piz2w as it ships for about 900-1200, prose ahead of the window's exact head |
+| d6b | On pi3 a chat with the drafter, which holds 16 rows and the state (36 MB) beside a 73 MB sketch, has no room at its first token: the sketch is never built (no shortlist in the tail), faults as the exact head's |
+| d6c | piz2w as it ships, the same conversation: the sketch goes in turn 2, near row 600-850; turns 3-6 read within the exact session's |
+| d6d | serve on pi3: exact from the first request, said once, and the 2400-token request at the chat's 9.2-9.6 tok/s |
+| d6e | Granite at `-c 1024` with `gpu_mem=16`: exact from load with its line; the 350M keeps its sketch there |
+
+## Results for d6, 10:14-10:51
+
+A login on piz2w starts about 30 MiB of processes (`systemd --user`,
+`sd-pam`, a session `dbus-daemon` and two `sshd-session`s) when no other
+session holds them, and the polls above logged in every 20-90 s. From
+10:38 one connection was held open for the polls; the runs after it are
+marked "held".
+
+- **d6a confirmed.** pi3, bench at `-c 4096`: two-stage, prose 3.60, "the
+  sketch fits beside 2616 of the cache's 4096 rows; 779 MB counted at the
+  584 written so far, of 804 available". It was the first run after the
+  board compiled the tree: 48,748 of its 64,627 faults read the file back
+  in the prefill, and it swapped 61 MiB; the prose held. piz2w as it ships,
+  held: two-stage both runs, room for 851 and 736 rows (315 and 314 MB),
+  prose 9.70 and 9.70 with 1,301 and 4 faults, against the exact head's
+  8.30 and 8.20 with 0 and 0. Before the connection was held one load had
+  room for 325 rows (309 MB): exact, 8.30.
+- **d6b confirmed.** pi3, the copy: the sketch was never built, 43 and 1
+  faults, decode 9.50 and 9.60, anonymous memory the exact head's 94.9 MiB.
+- **d6c confirmed.** piz2w as it ships, the same conversation (polled):
+
+| turn | rows | rule: faults | swap | decode | exact: faults | swap | decode |
+|---|---|---|---|---|---|---|---|
+| 1 | 459 | 6 | 0.0 | 9.30 | 1 | 0.0 | 8.11 |
+| 2 | 858 | 3,419 | 6.6 | 7.29 | 1 | 0.0 | 6.98 |
+| 3 | 1223 | 475 | 2.2 | 6.78 | 4,732 | 9.1 | 6.57 |
+| 4 | 1574 | 1 | 0.3 | 8.19 | 425 | 1.5 | 7.63 |
+| 5 | 1922 | 4,579 | 12.4 | 13.21 | 2,249 | 10.9 | 10.90 |
+| 6 | 2270 | 17,369 | 21.1 | 4.18 | 5,909 | 14.7 | 9.32 |
+| 7 | 2620 | 18,503 | 20.4 | 3.07 | 43,323 | 34.6 | 2.26 |
+| 8 | 2960 | 23,278 | 28.1 | 3.09 | 25,058 | 26.9 | 4.50 |
+| 9 | 3308 | 26,861 | 24.9 | 2.69 | 28,790 | 22.5 | 2.72 |
+| 10 | 3650 | 41,851 | 46.9 | 1.93 | 27,415 | 25.7 | 3.37 |
+
+  "head exact from row 524", in turn 2. Turns 1-5 took 62.2 s of decode
+  against the exact head's 67.9; from turn 6 both heads are exact and both
+  swap, the one or the other first.
+- **d6d confirmed.** serve on pi3: "head exact from row 0", in the first
+  request's line only; the 2400-token request decoded at 9.62 tok/s (3.56
+  on the 4 MiB tree).
+- **d6e confirmed.** Granite at `-c 1024`, held: exact from load ("the
+  sketch, the file (291.6 MB), the cache before its first row (1.8) and the
+  rest (50.3) come to 373 MB, and 361 MB is available"), 31.1 / 6.10 /
+  6.20 tok/s at 303 MB with 7 faults; its polled run in the slow window
+  read 2.80. LFM2.5-350M at `-c 1024`: two-stage, prose 9.30, "fits beside
+  any of the cache's 1024 rows; 312 MB counted at the 584 written so far,
+  of 360 available", so room to about 4490 rows (4140 under `chat`'s
+  drafter).
+
+## Verdicts
+
+- Counting the rows as the cache writes them gives a short run its sketch
+  back where the whole context took it: bench's prose at `-c 4096` is 3.60
+  against 3.10 on pi3's Qwen3.5-0.8B and 9.70 against 8.20 on piz2w's
+  LFM2.5-350M as it ships.
+- The edge is the kernel's, not bench's. A context that keeps growing was
+  swapped from 16-23 MiB short of what was available on pi3, in the first
+  run of a configuration, and about 50 MiB short on piz2w as it ships in a
+  conversation with serve, where 4 MiB had been enough for a bench run.
+  32 MiB keeps every measured case clear, and puts piz2w as it ships within
+  a few hundred rows of the line at `-c 4096` (325-914 rows of room over
+  four loads).
+- A drafter counted as its block grows is a trap in a copy: the sketch is
+  built for its first token and freed at its first long draft, and the
+  build was what swapped 129 MiB. Counted at its longest from the first
+  token, the copy never builds it.
+- serve's snapshot belongs in the count: uncounted, it cost pi3's server
+  63% of its decode.
+- Not this change's to fix: piz2w as it ships holds the 350M's 4096-row
+  context in a server only to about 2300 rows, through either head. The
+  4096 floor of `pn_ctx_default` is more than that board holds, as it is
+  for Granite.

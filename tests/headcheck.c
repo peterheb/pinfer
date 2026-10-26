@@ -1,7 +1,8 @@
-/* The output head's sketch, decided when a context is made (core/head.c,
- * pn_head_plan): built where the board has room for it beside the file and
- * the cache, left out where it is a byte short, and either way greedy decode
- * gives the exact head's tokens.
+/* The output head's sketch against the room the board has for it (core/head.c):
+ * built where there is room beside the file and the cache's rows, left out
+ * where there is none, and let go, for good, once the cache grows past that
+ * room or something held beside the context takes it. Either way greedy
+ * decode gives the exact head's tokens.
  *
  *     ./tests/headcheck models/lfm2.5-350m.pnf [...]
  *
@@ -16,7 +17,9 @@
 #include <string.h>
 
 #define CTX    1024
+#define PROMPT 32
 #define N_GEN  24
+#define LIMIT  40      /* rows of room in the third case: the prompt and 8 more */
 
 static int g_bad = 0;
 
@@ -29,12 +32,12 @@ static void fail(const char *path, const char *what) {
  * generation's does (c->shortlist), into out */
 static void greedy(pn_ctx *c, int32_t *out) {
     const pn_model *m = c->m;
-    int32_t prompt[32];
-    for (int i = 0; i < 32; i++) prompt[i] = (int32_t)((1000 + 37 * i) % m->vocab);
+    int32_t prompt[PROMPT];
+    for (int i = 0; i < PROMPT; i++) prompt[i] = (int32_t)((1000 + 37 * i) % m->vocab);
     pn_ctx_reset(c);
     c->shortlist = 1;
     c->shortlist_temp = 0; c->shortlist_repeat = 1; c->shortlist_presence = 0;
-    const float *lg = pn_forward(c, prompt, 32, NULL);
+    const float *lg = pn_forward(c, prompt, PROMPT, NULL);
     for (int t = 0; t < N_GEN; t++) {
         int32_t g = 0;
         for (uint32_t v = 1; v < m->vocab; v++) if (lg[v] > lg[g]) g = (int32_t)v;
@@ -47,47 +50,68 @@ static void greedy(pn_ctx *c, int32_t *out) {
 static void check_file(const char *path) {
     pn_model m;
     pn_model_load(&m, path);
-    size_t real = m.mem_avail, sketch;
-    uint64_t need, avail;
+    size_t real = m.mem_avail;
+    pn_head_room r;
 
     pn_ctx *c = pn_ctx_new(&m, CTX);
-    int build = pn_head_planned(c, &sketch, &need, &avail);
-    printf("%s: sketch %.1f MB, %.0f MB needed at -c %d, %.0f MB available: %s\n", path,
-           sketch / 1e6, need / 1e6, CTX, avail / 1e6,
-           !sketch ? "no sketch for this head" : build ? "built" : "no room here");
-    if (!sketch || !need) {
-        pn_ctx_free(c);
+    pn_head_room_of(c, &r);
+    uint64_t fixed = r.need, per = pn_kv_bytes_per_token(&m);
+    printf("%s: sketch %.1f MB, %.0f MB before the cache's first row, %.1f KB a row, "
+           "%.0f MB available: %s\n", path, r.sketch / 1e6, fixed / 1e6, per / 1024.0,
+           r.avail / 1e6, !r.sketch ? "no sketch for this head"
+                          : !r.avail ? "the system did not say" : r.kept ? "room" : "no room here");
+    pn_ctx_free(c);
+    if (!r.sketch || !r.avail || !per) {
         pn_model_free(&m);
         return;
     }
-    if (build != (need <= avail)) fail(path, "the plan disagrees with its own figures");
-    pn_ctx_free(c);
 
-    /* a byte short: the context goes without, and says so through every call */
+    /* a byte short before any row: never built, and every call says so */
     int32_t exact[N_GEN], two[N_GEN];
-    m.mem_avail = (size_t)need - 1;
+    long n_two, n_back;
+    m.mem_avail = (size_t)fixed - 1;
     c = pn_ctx_new(&m, CTX);
-    if (pn_head_planned(c, &sketch, &need, &avail)) fail(path, "built a sketch a byte short");
-    if (pn_head_prepare(c, NULL)) fail(path, "prepared a sketch the plan left out");
+    pn_head_room_of(c, &r);
+    if (r.kept) fail(path, "kept a sketch with no room before the first row");
+    if (pn_head_prepare(c, NULL)) fail(path, "prepared a sketch with no room");
     c->shortlist = 1;
     if (pn_head_two_stage(c)) fail(path, "two stages without a sketch");
     c->shortlist = 0;
     greedy(c, exact);
-    long n_two, n_back;
     pn_head_stats(c, &n_two, &n_back);
     if (n_two || n_back) fail(path, "the head answered in two stages without a sketch");
     pn_ctx_free(c);
 
-    /* exactly enough: built, and the two stages draw what the exact head drew */
-    m.mem_avail = (size_t)need;
+    /* room for LIMIT rows: two stages while the cache holds no more, then let
+     * go before row LIMIT + 1 is written, with the exact head's tokens */
+    m.mem_avail = (size_t)(fixed + LIMIT * per);
     c = pn_ctx_new(&m, CTX);
-    if (!pn_head_planned(c, &sketch, &need, &avail)) fail(path, "no sketch with exactly the room");
-    if (pn_head_prepare(c, NULL) != sketch) fail(path, "the sketch built is not the size planned");
+    pn_head_room_of(c, &r);
+    if (!r.kept || r.until != LIMIT) fail(path, "the room is not the rows it was given");
     greedy(c, two);
     pn_head_stats(c, &n_two, &n_back);
+    pn_head_room_of(c, &r);
     if (memcmp(exact, two, sizeof exact)) fail(path, "greedy tokens differ between the heads");
-    printf("     %d greedy tokens the same through both heads; %ld in two stages, %ld sent back\n",
-           N_GEN, n_two, n_back);
+    if (n_two + n_back != LIMIT - PROMPT + 1) fail(path, "the sketch answered past its room");
+    if (r.kept || !r.had || r.gone_at != LIMIT + 1) fail(path, "not let go at the row past its room");
+    if (pn_head_prepare(c, NULL)) fail(path, "a sketch prepared again after it was let go");
+    printf("     room for %d rows: %ld tokens in two stages and %ld sent back, then exact "
+           "from row %u; %d greedy tokens the same as the exact head's\n",
+           LIMIT, n_two, n_back, r.gone_at, N_GEN);
+    /* a new conversation writes rows the cache already had: no rebuild */
+    long t0 = n_two, b0 = n_back;
+    greedy(c, two);
+    pn_head_stats(c, &n_two, &n_back);
+    if (n_two != t0 || n_back != b0) fail(path, "the sketch came back after a reset");
+    if (memcmp(exact, two, sizeof exact)) fail(path, "greedy tokens differ after a reset");
+    pn_ctx_free(c);
+
+    /* what a generator holds beside the context takes the room of a built sketch */
+    c = pn_ctx_new(&m, CTX);
+    if (!pn_head_prepare(c, NULL)) fail(path, "no sketch with room for it");
+    pn_head_hold(c, PN_HOLD_GEN, (LIMIT + 1) * per);
+    pn_head_room_of(c, &r);
+    if (r.kept || r.built || !r.had) fail(path, "the sketch kept what was held beside it");
     pn_ctx_free(c);
 
     m.mem_avail = real;

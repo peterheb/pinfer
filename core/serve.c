@@ -86,6 +86,7 @@ typedef struct {
     int       n_predict;
     int       reuse;              /* --no-cache turns prefix reuse off */
     int       draft;              /* prompt lookup, unless a request says otherwise */
+    int       head_told;          /* the request log has said the sketch is gone */
 
     /* What the context holds, exactly: the last prompt, then what was
      * generated from it, then the stop token pn_gen fed through. prev_n is
@@ -1437,11 +1438,19 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         send_body(fd, "200 OK", NULL, out.p, out.n);
     }
 
-    char dr[128] = "";
+    char dr[160] = "";             /* every part below at its longest is 139 */
     int dl = 0;
     if (n_think) dl = snprintf(dr, sizeof dr, ", think %ld%s", n_think, think_cut ? " (cut)" : "");
     if (g->n_drafted) dl += snprintf(dr + dl, sizeof dr - (size_t)dl, ", draft %ld/%ld", g->n_accepted, g->n_drafted);
-    if (n_calls) snprintf(dr + dl, sizeof dr - (size_t)dl, ", %d tool call%s", n_calls, n_calls > 1 ? "s" : "");
+    if (n_calls) dl += snprintf(dr + dl, sizeof dr - (size_t)dl, ", %d tool call%s", n_calls, n_calls > 1 ? "s" : "");
+    /* once, in the request it happened in: the cache has grown past the room
+     * the head's sketch had beside it, and every token from here is exact */
+    pn_head_room hr;
+    pn_head_room_of(c, &hr);
+    if (hr.sketch && !hr.kept && hr.avail && !sv->head_told) {
+        snprintf(dr + dl, sizeof dr - (size_t)dl, ", head exact from row %u", hr.gone_at);
+        sv->head_told = 1;
+    }
     fprintf(stderr, "pinfer: %s prefix %d of %d tokens, prefill %d tok in %.0f ms, "
                     "decode %d tok in %.0f ms%s, finish %s\n",
             chat_mode ? "/v1/chat/completions" : "/v1/completions",

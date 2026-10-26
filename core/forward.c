@@ -309,7 +309,7 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
     c->logits_all = NULL;      /* only `ppl` and `logits --all` pay for this */
     c->steer_scale = 1.0f;
     c->xq_src = NULL;
-    pn_head_plan(c);           /* whether the head gets its sketch: core/head.c */
+    pn_head_plan(c);           /* whether the head can have its sketch: core/head.c */
 
     pn_pool_start(nt);
     return c;
@@ -2195,6 +2195,7 @@ static void forward_chunk(pn_ctx *c, const int32_t *tokens, uint32_t T, uint32_t
     c->tok = tokens;
     pn_act_drop(c);
     rope_reach(c, p0 + T);
+    pn_head_reach(c, p0 + T);   /* the sketch goes first if these rows leave it no room */
     embed_rows(m, c->x, tokens, T);
     /* an image's rows over its pads', and the positions an image moves */
     c->mpos_on = c->n_img ? image_columns(c, tokens, T, p0) : 0;
