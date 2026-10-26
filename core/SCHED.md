@@ -1423,3 +1423,42 @@ the box dropped off the network at about 04:15; it is open.
 runs (26200.8117 to 26200.9711) and will again, and with the switch the
 shipped exe can measure what the request is worth on the next one, without
 a build of its own.
+
+### What stopped the soft-pin plan at 04:13 (a correction)
+
+The box did not drop off the network at about 04:15, as the section on a
+quiet box says. Its System log has Kernel-Power 506, "The system is entering
+Modern Standby", at 04:12:45, 26 s after the runner's quiet check saw the
+OLED-care screensaver at 96% of a core. The runner's own files show the
+runs going on inside standby, and slowly. Run 16 (qwen3.5-9b, a hard pin
+beside two busy loops, below) ran from 04:13:05 to 04:36:32: 1407 s, about
+70x the 19-20 s its unloaded arms took just before standby and 40x the
+36 s of the unpinned arm beside the same loops. Being pinned and loaded as
+well, it cannot say how much of that is standby's. The model load says it
+more plainly, since it is one thread opening a cached file with ten cores
+free of the loops. qwen3.5-9b was ready in 0.5 s in every run before
+standby, the loaded one included, then in 32.0 s in run 16 and 192.3 s in
+run 17. Run 17's last output is at 04:42:33. ssh answered only now and
+then while they ran (banner timeouts, 04:18-04:41). It answered at once at
+12:42, in standby since 12:06:13, with nothing of this work running. Snappy drops ping, so no ping never meant asleep. The earlier
+outage was its update restart at 02:32 and standby until 03:40:07
+(Kernel-Power 507, exiting).
+
+The plan's first round, before standby (04:08-04:12), one run an arm,
+`bench --no-warm --draft 0` on the experiment build tagged, prefill / decode
+tok/s; "loaded" is two one-core busy loops (`powershell while ($true) {}`)
+beside the run:
+
+| file | unpinned | hard pin | ideal processor | unpinned, loaded | hard pin, loaded | ideal, loaded |
+|---|---|---|---|---|---|---|
+| qwen3.5-0.8b | 1649 / 125.8 | 1315 / 106.7 | 1318 / 126.8 | 876 / 67.9 | 662 / 59.4 | 935 / 66.2 |
+| llama-3.2-3b | 366 / 40.6 | 315 / 37.9 | 255 / 33.3 | 211 / 27.9 | 197 / 36.1 | 154 / 26.8 |
+| qwen3.5-9b | 123 / 15.6 | 110 / 17.5 | 111 / 16.1 | 82 / 6.4 | 2.2 / 0.2, in standby | - |
+
+One round says this much and no more. The ideal processor costs prefill
+as the hard pin does (qwen3.5-0.8b 1318 and 1315 against 1649). Two busy
+loops cost every arm, the unpinned one too (qwen3.5-9b decode 6.4 against
+15.6). And the loaded runs do not repeat the loaded rounds' picture of a
+pin falling apart while the unpinned pool holds: on llama-3.2-3b the hard
+pin read 36.1 against 27.9. The soft pin and the load question stay open,
+for more rounds.
