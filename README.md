@@ -571,13 +571,14 @@ The Pi 3B+ ran the same script and engine the same day: 88.8 / 13.1 /
 memory's: `tests/membw` reads 2.28 GB/s here and 2.56 there (0.89), and
 both boards decode at 79–84% of their own figure.
 
-‡ Through the exact head, which the engine has picked for this file on
-this board by itself since `be10e23` (`core/head.c`). At load it weighs the
-head's sketch against what the system has available: here the sketch, the
-part of the file a token streams, the cache at `-c 1024`, what the drafter
-holds and a 16 MiB reserve come to 376 MB against the 350–360 MB pinfer
-reads as available (10^6 bytes; the 329 below is `free`'s MiB), so it
-builds none, and a line on stderr says so. With no `PN_HEAD` the same
+‡ Through the exact head, which the engine picks for this file on this
+board by itself (`core/head.c`). It weighs the head's sketch against what
+the system had available as the file was mapped, counting the cache's rows
+as they are written: here the sketch, the part of the file a token
+streams, the cache before its first row, a 16 MiB reserve and 32 MiB left
+for the kernel come to 373 MB against the 347–367 MB pinfer reads as
+available (10^6 bytes; the 329 below is `free`'s MiB), so it builds none,
+and a line on stderr says so. With no `PN_HEAD` the same
 script read 31.3 / 6.3 / 6.3 tok/s at 303 MB and at most 189 major faults
 a run (2026-10-26). With its sketch, as `9e3c8bf` built it and
 `PN_HEAD=sketch` still does, the resident set (326 MB) comes within a few
@@ -729,10 +730,15 @@ through its exact head, which the engine picks for it by itself because its
 sketch does not fit beside it (‡ above). The exact head fits as the board
 ships too: with 43 MB locked away to stand in for the GPU's larger share,
 Granite read 6.2 tok/s and took 8 major faults a run. What `gpu_mem=16`
-buys the 350M is its sketch at the 4096 tokens `chat` and `serve` give it:
-as the board ships the engine runs that context through the exact head,
-8.3 tok/s prose against 9.7, and its line at load names the `-c` at which
-the sketch comes back (`backend/neon/CLIMB.md`, 2026-10-26).
+buys the 350M is room at the 4096 tokens `chat` and `serve` give it. As the
+board ships, the engine keeps the head's sketch only while the cache is
+short, a few hundred rows that move with what is free at load: bench's 584
+had it on three loads of four (prose 9.7 tok/s against the exact head's
+8.2), and a conversation with `serve` read 9.3 tok/s in its first turn
+against 8.1 and went exact at row 524. Past about 2300 rows the same
+conversation swapped through either head, 1.9–4.5 tok/s. With `gpu_mem=16`
+the sketch has room to about 4100 rows under `chat`
+(`backend/neon/CLIMB.md`, 2026-10-26).
 
 **The KV cache is the thing that grows**, and the architecture decides how
 fast. `pinfer info` prints the rate, counting only the layers whose cache

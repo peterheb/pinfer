@@ -5681,3 +5681,7 @@ marked "held".
   context in a server only to about 2300 rows, through either head. The
   4096 floor of `pn_ctx_default` is more than that board holds, as it is
   for Granite.
+- "Clear" above is of a fault storm, not of every fault. The run at 32 MiB
+  nearest the kernel's edge, d6c's turn 2, took 3,419 faults and swapped
+  6.6 MiB with the rule where the exact head took 1 and none, and decoded
+  at 7.29 tok/s against 6.98.
