@@ -171,8 +171,8 @@ void pn_os_yield(void) { SwitchToThread(); }
  * and falling, its cores still parked. On a Core 3 304, whose pool is pinned
  * anyway, High took llama-3.2-1b's decode from 41.6 to 44.5 tok/s and
  * gemma-4-e2b's from 19.2 to 20.3 (five rounds each); a Snapdragon 7c read
- * level (core/SCHED.md, 2026-10-26). With the tag, how pinfer was started
- * and where its console sits no longer decide what it gets. */
+ * level (core/SCHED.md, 2026-10-26). PN_POOL_QOS=0 leaves the process as it
+ * was started, so a later Windows build can be measured without the tag. */
 void pn_os_user_initiated(void) {
     PROCESS_POWER_THROTTLING_STATE s = { PROCESS_POWER_THROTTLING_CURRENT_VERSION,
                                          PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0 };

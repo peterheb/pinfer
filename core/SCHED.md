@@ -1415,3 +1415,11 @@ that measured this runs a screensaver at 96% of a core once it is left alone
 ideal processor per worker on top of the tag, with and without two
 one-core busy loops beside the run, was 16 runs of 54 into its plan when
 the box dropped off the network at about 04:15; it is open.
+
+### The switch
+
+`PN_POOL_QOS=0` leaves the process at the level it was started with
+(pn_pool_start), beside `PN_POOL_PIN=0/1`. Windows changed build under these
+runs (26200.8117 to 26200.9711) and will again, and with the switch the
+shipped exe can measure what the request is worth on the next one, without
+a build of its own.

@@ -98,13 +98,15 @@ typedef struct {
     /* PN_POOL_STATS: every job's count and wall time by function and thread
      * count, printed when the pool stops (see pn_pool_stop). PN_POOL_PIN=0
      * or 1 overrules the calibration's verdict (calibrate) and the running
-     * one; PN_RANK_EQUAL_START starts the running verdict from "every core
-     * equal", PN_RANK_FAST_START=k from "the first k cores fast" and keeps
-     * it, and PN_RANK_SHUFFLE gives it a new verdict after every measured
-     * job (rank_job). All are read once and are for finding out
-     * what a board does, like PN_GEMV_THREADS (the decode readers) and
-     * PN_DECODE_THREADS (decode's other jobs, both core/forward.c); none is
-     * a setting a user should need. */
+     * one; PN_POOL_QOS=0 leaves the process at the scheduling level it was
+     * started with (pn_pool_start, core/os_win.c), to measure what asking
+     * is worth on a new Windows build; PN_RANK_EQUAL_START starts the
+     * running verdict from "every core equal", PN_RANK_FAST_START=k from
+     * "the first k cores fast" and keeps it, and PN_RANK_SHUFFLE gives it a
+     * new verdict after every measured job (rank_job). All are read once
+     * and are for finding out what a board does, like PN_GEMV_THREADS (the
+     * decode readers) and PN_DECODE_THREADS (decode's other jobs, both
+     * core/forward.c); none is a setting a user should need. */
     int             stats;
     long            runs;
     struct { pn_job_fn fn; const char *name; int nact; long n; double ms; } stat[32];
@@ -198,8 +200,9 @@ void pn_pool_start(int n) {
     g_pool.n = n;
     /* what a program in the foreground gets, whatever started this one: on
      * Windows that decides whether the OS lets the workers spread over the
-     * cores at all (core/os_win.c) */
-    pn_os_user_initiated();
+     * cores at all (core/os_win.c). PN_POOL_QOS=0 does not ask. */
+    const char *qos = getenv("PN_POOL_QOS");
+    if (!qos || atoi(qos) != 0) pn_os_user_initiated();
     g_pool.fast = n;   /* calibrate's to change: one worker is the pool's fast core */
     memset(g_pool.frac, 2, sizeof g_pool.frac);
     g_pool.t_start = pn_time_ms();
@@ -947,7 +950,8 @@ int pn_pool_core(int c, int *cpu, double *speed, int *slow) {
  * about 3 s into a run (core/SCHED.md, 2026-10-26). Under PN_POOL_STATS each
  * worker marks the core it starts a job on, the core numbered as the pool
  * numbers them (cpu numbers where nothing was timed), and decode's
- * sixteen-token line prints the counts. */
+ * sixteen-token line prints the counts. A mark is one bit of 64, so cores
+ * past the 64th are not counted. */
 static _Atomic uint64_t g_where[PN_MAX_THREADS];
 
 static void where_mark(int id) {
@@ -957,7 +961,7 @@ static void where_mark(int id) {
 }
 
 void pn_pool_where(char *out, size_t n) {
-    int cnt[64] = {0}, hi = g_pool.ncpu;
+    int cnt[64] = {0}, hi = g_pool.ncpu < 64 ? g_pool.ncpu : 64;
     for (int w = 0; w < g_pool.n; w++) {
         uint64_t m = atomic_exchange_explicit(&g_where[w], 0, memory_order_relaxed);
         for (int c = 0; c < 64; c++)
