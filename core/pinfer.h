@@ -124,6 +124,20 @@ typedef struct pn_model {
     pn_header  hdr;
     void      *map;
     size_t     map_size;
+    /* pn_os_mem_available() as the file was mapped, before a page of it was
+     * read: the figure core/head.c weighs the sketch against, the context
+     * cap (pn_ctx_default) the cache, and the picture budget
+     * (pn_image_max_pixels) a decode. Linux counts the file's pages as
+     * available whether or not this process has them mapped, as page cache
+     * it could drop; Windows stops counting a page once it is in this
+     * process's working set, so a reading taken after the prefault has
+     * already lost the file. On the 9950X, touching every page of a mapped
+     * 1071 MB file, already cached, took 963-990 MB off Windows 11's
+     * ullAvailPhys and 0-11 MB off MemAvailable under WSL2's Linux 6.18
+     * (five rounds each; backend/neon/CLIMB.md, 2026-10-26). Read before the
+     * first touch, the figure means the same on both: what the system can
+     * give this model, its file included. */
+    size_t     mem_avail;
     const pn_param       *params;
     const pn_tensor_desc *descs;
     const struct pn_arch *arch;
@@ -251,6 +265,17 @@ double pn_model_prefault(pn_model *m);           /* returns MB/s */
 void   pn_model_wake_tower(const pn_model *m);
 void   pn_model_free(pn_model *m);
 size_t pn_kv_bytes_per_token(const pn_model *m);
+/* What a context of `ctx` positions holds once it is full, as pn_ctx_new
+ * sizes it: the KV cache, and the recurrent state below. */
+uint64_t pn_cache_bytes(const pn_model *m, uint32_t ctx);
+/* The conv and linear-attention state, which does not grow with the context
+ * and is what a light snapshot copies (pn_snap_new): 0 for a file of
+ * attention layers alone, 20 MB for Qwen3.5-0.8B's eighteen linear ones. */
+uint64_t pn_state_bytes(const pn_model *m);
+/* The bytes of the file a decode keeps in memory: what a token streams, and
+ * the header and tokenizer. Not an embedding table that is not the head,
+ * nor the cold tensor or the tower: a token reads a row of those, or none. */
+uint64_t pn_model_hot_bytes(const pn_model *m);
 
 /* Reasoning tokens a request gets when it asked for an effort level, the file
  * carries no gen.think.budget and the client named no think_budget of its own.
@@ -441,7 +466,9 @@ typedef struct pn_ctx {
      * (greedy, or a top-k with no nucleus cut). Its penalties come along,
      * because they lower the best token and nothing in the tail. */
     float shortlist_temp, shortlist_repeat, shortlist_presence;
-    struct pn_head *head;          /* the sketch, built on first use */
+    /* the sketch: built on first use where there is room for it, and freed
+     * if the cache grows past that room (core/head.c) */
+    struct pn_head *head;
 
     /* A prompt's int8 matmuls in the backend's prefill-panel order at every
      * chunk length, T = 1 included (pn_k_gemm_i8_panel), on a row split that
@@ -502,6 +529,7 @@ int      pn_ctx_rewind(pn_ctx *c, uint32_t pos);
 typedef struct pn_snap pn_snap;
 
 pn_snap *pn_snap_new(const pn_ctx *c, int full);
+size_t   pn_snap_bytes(const pn_snap *s);   /* what it holds: its states and rings */
 void     pn_snap_take(pn_snap *s, const pn_ctx *c);
 void     pn_snap_restore(pn_ctx *c, const pn_snap *s);
 void     pn_snap_free(pn_snap *s);
@@ -713,11 +741,43 @@ void   pn_head(pn_ctx *c, const float *x, float *out);
  * Every path that hands logits out of the head calls it. */
 void   pn_softcap(pn_ctx *c, float *logits, uint32_t rows);
 /* Whether pn_head would try two stages now: c->shortlist set, no adapter
- * bound, and the file has a sketch (built on this call if not yet). */
+ * bound, and the context has a sketch (built on this call if not yet). */
 int    pn_head_two_stage(pn_ctx *c);
+/* pn_ctx_new's call: whether this context's head can have a sketch, which
+ * takes a file that has one and a board with room for it beside the file and
+ * the cache (core/head.c). Where there is no room even before the cache's
+ * first row, a line on stderr says so. */
+void   pn_head_plan(pn_ctx *c);
+/* forward_chunk's: the cache is about to hold `rows` rows. Past the room the
+ * sketch had beside them, it is freed for the rest of the context's life. */
+void   pn_head_reach(pn_ctx *c, uint32_t rows);
+/* What a user of the context holds beside it, at its most, so that the
+ * sketch leaves room for it: a generator's rows of logits and its drafter's
+ * copy of the state (core/generate.c), a server's snapshot (core/serve.c).
+ * Each says so before it holds it. */
+enum { PN_HOLD_GEN, PN_HOLD_SNAP, PN_HOLD_N };
+void   pn_head_hold(pn_ctx *c, int what, uint64_t bytes);
+/* What the room leaves past the file, the cache and what is held beside them:
+ * the rest of the process and an edge for the kernel, both measured on the
+ * boards the room is for (core/head.c). A small board's default context is
+ * weighed with them too (pn_ctx_default). */
+uint64_t pn_head_slack(void);
 void   pn_head_free(struct pn_head *h);
 /* Build the sketch now, not inside the first token: its bytes, 0 for none. */
 size_t pn_head_prepare(pn_ctx *c, double *build_ms);
+/* Where the sketch stands, for the reports that say so (bench, serve). */
+typedef struct {
+    size_t   sketch;      /* this file's sketch, in bytes; 0: it has none */
+    int      built;       /* it is in memory */
+    int      kept;        /* ...or will be when asked for; 0: no room, for good */
+    uint64_t need, avail; /* all that is counted at the cache's rows so far, and
+                           * what was available; both 0: the system did not say */
+    uint32_t mark;        /* the rows the cache has been written to */
+    uint32_t until;       /* the rows it has room beside; UINT32_MAX: any number */
+    uint32_t gone_at;     /* where the room ran out, when kept is 0 */
+    int      had;         /* ...and whether the sketch had been built by then */
+} pn_head_room;
+void   pn_head_room_of(const pn_ctx *c, pn_head_room *r);
 /* Tokens answered in two stages, and tokens the guard sent to the full head. */
 void   pn_head_stats(const pn_ctx *c, long *two, long *back);
 int    pn_head_forced(void);       /* PN_HEAD=sketch: `ppl` goes through it too */
@@ -872,6 +932,12 @@ enum { PN_FINISH_NONE = 0, PN_FINISH_STOP, PN_FINISH_LENGTH, PN_FINISH_CTX };
  * the tables that chose the rule and the cap. */
 #define PN_DRAFT_DEFAULT 15
 #define PN_DRAFT_MAX     15
+
+/* What a drafter of up to k tokens holds beside the context at its longest:
+ * a row of logits for each position a verify chunk can draw from, and, with
+ * snap, the copy of the recurrent state it rewinds to (a file that has none
+ * copies nothing). */
+uint64_t pn_draft_bytes(const pn_model *m, int k, int snap);
 
 typedef struct pn_gen {
     pn_ctx     *ctx;

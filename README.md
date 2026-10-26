@@ -559,10 +559,10 @@ ships (`gpu_mem` 64) the first three rows read the same to 0.2 tok/s.
 
 | Zero 2 W (4× A53 at 1.0 GHz), gcc 14.2, `membw` 2.28 GB/s, `-c 1024` | read/token | prefill | decode | decode (prose) | RSS |
 |---|---|---|---|---|---|
-| LFM2.5-230M q4_0 | 161.7 MB | 64.3 tok/s | 11.9 tok/s | **15.0 tok/s** | 189 MB |
-| LFM2.5-350M q4_0 | 231.9 MB | 36.5 | 8.3 | 9.8 | 258 MB |
-| SmolLM2-135M q8_0 | 145.3 MB | 68.5 | 12.4 | 12.5 | 159 MB |
-| Granite 4.0-350m q6_k ‡ | 289.2 MB | 30.7 | 6.1 | 6.3 | 303 MB |
+| LFM2.5-230M q4_0 | 161.7 MB | 64.3 tok/s | 11.9 tok/s | **15.0 tok/s** | 198 MB |
+| LFM2.5-350M q4_0 | 231.9 MB | 36.5 | 8.3 | 9.8 | 271 MB |
+| SmolLM2-135M q8_0 | 145.3 MB | 68.5 | 12.4 | 12.5 | 167 MB |
+| Granite 4.0-350m q6_k ‡ | 289.2 MB | 30.7 | 6.1 | 6.3 | 318 MB |
 
 The Pi 3B+ ran the same script and engine the same day: 88.8 / 13.1 /
 16.8 tok/s on the 230M, 49.7 / 9.3 / 11.1 on the 350M and 94.7 / 14.2 /
@@ -571,10 +571,19 @@ The Pi 3B+ ran the same script and engine the same day: 88.8 / 13.1 /
 memory's: `tests/membw` reads 2.28 GB/s here and 2.56 there (0.89), and
 both boards decode at 79–84% of their own figure.
 
-‡ Through the exact head (`PN_HEAD=exact`). With its sketch the resident
-set (326 MB) comes within a few MB of the 329 MB the board has free, and
-each prose token re-reads part of the file from the SD card: 0.9 tok/s,
-77,510 major faults a run.
+‡ Through the exact head, which the engine picks for this file on this
+board by itself (`core/head.c`). It weighs the head's sketch against what
+the system had available as the file was mapped, counting the cache's rows
+as they are written: here the sketch, the part of the file a token
+streams, the cache before its first row, a 16 MiB reserve and 32 MiB left
+for the kernel come to 373 MB. On the headless board below, pinfer reads
+362–367 MB as available (10^6 bytes, as pinfer prints them), so it
+builds none, and a line on stderr says so. With no `PN_HEAD` the same
+protocol read 31.1 / 6.3 / 6.3 tok/s there at 318 MB, with no major fault
+in a kept run (2026-10-26). With its sketch, as `9e3c8bf` built it and
+`PN_HEAD=sketch` still does, the resident set (342 MB) went past the 337 MB
+the board had available before the trim, and each prose token re-read part
+of the file from the SD card: 0.9 tok/s, 77,510 major faults a run.
 
 Against `7701bd7` in the same windows, prefill is 1–16% faster on the A72s
 and 11–36% on six files of seven on the Pi 3, most where attention is most
@@ -705,19 +714,54 @@ Memory decides this, not the kernels. Resident set at `-c 1024`, measured with
 LFM2.5-230M, **253 MB** for the 350M, 325 MB for Granite 4.0-350m, 601 MB for
 MiniCPM5-1B and 664 MB for Qwen3.5-0.8B, all at `-c 1024` on the files that
 ship. So the Pi Zero 2 W (512 MB) runs the 230M and the 350M at `-c 1024`
-(measured on one on 2026-10-25: 189 and 258 MB resident, the
+(measured on one on 2026-10-25: 198 and 271 MB resident, the
 [Zero 2 W table](#what-to-expect)), the Pi 3 (1 GB, about 760 MB free)
 everything up to Qwen3.5-0.8B, a Pi 4 those plus the 1.2B, and a Pi 5
 anything up to about 4B.
 
 On a Zero 2 W the GPU's share decides how much of that is left. Raspberry
-Pi OS gives the firmware 64 MB of the 512, which leaves Linux 415 MB and
-about 286 MB free after boot. That holds the 350M, but its runs re-read
-part of the file from the card (2849 major faults a run). A board with no
-screen or camera attached can hand 48 MB back with `gpu_mem=16` in
-`/boot/firmware/config.txt`. With it, Linux has 463 MB and about 329 MB
-free, the 350M's major faults drop to 2, and Granite 4.0-350m fits
-through its exact head.
+Pi OS sets `gpu_mem=64`, which leaves Linux 435 MB and about 300 MB
+available after boot. That holds the 350M, but its runs re-read part of the
+file from the card (2849 major faults a run). A board with no screen or
+camera attached can hand 50 MB back with `gpu_mem=16` in
+`/boot/firmware/config.txt`. With it, Linux has 486 MB and 337–340 MB
+available after boot, the 350M's major faults drop to 2, and Granite
+4.0-350m fits through its exact head, which the engine picks for it by
+itself because its sketch does not fit beside it (‡ above). Turning off
+what a headless board does not use (Bluetooth, audio, the camera and codec
+drivers, the console's login, cloud-init and three timers;
+[`docs/headless-zero.md`](docs/headless-zero.md) has the commands and the
+way back) leaves 346–350 MB available and boots it in 31 s instead of 40.
+The 230M reads its table row on it to 0.1 tok/s (64.2 / 11.9 / 15.1,
+2026-10-26).
+
+Without `-c`, the engine fits the context to what is there ("How long a
+context is", below). On the headless board with `gpu_mem=16`, the 230M, the
+350M and SmolLM2-135M get 4096. Granite gets 1024, the least a chat turn
+needs, with room for 508–589 rows. A conversation with `serve` at that 1024
+ran three turns to 901 rows at 6.5–6.6 tok/s, with no major fault and
+nothing swapped. At the old default, 4096, the same conversation ran clean
+to 1593 rows and began to swap at 1892. From 2766 rows it was down to
+0.7–3.7 tok/s, with 120,000–285,000 major faults a turn (2026-10-26).
+
+For the board as it ships, 70 MB (67 MiB) locked away on the headless board
+stands in. With it held, the board read 290–301 MB available, against the
+stock board's 295–300.
+
+- **The 350M** gets 1024, with room for 6–217 rows. The rule finds no room
+  for its sketch (305 MB against 286–290), so it runs exact from load:
+  36.4 / 8.3 / 8.3 tok/s under the table's protocol, with at most 5 major
+  faults a run. A build from before the rule, which always builds the
+  sketch, read 9.7 tok/s of prose under the same balloon with at most 4,
+  where the stock board itself took 2849. A conversation with `serve` at
+  that 1024 ran three turns to 690 rows at 7.4–8.3 tok/s, with 128 major
+  faults in its first turn and none after.
+- **Granite** gets 1024 with room for 0 rows, and swaps. The same
+  conversation read 5.0 tok/s in its first turn, then 0.6 and 0.3, with
+  183,000 and 425,000 major faults in those two turns. The table's protocol
+  read 28.2 / 3.5 / 1.9 tok/s, with about 40,000 a run. Its exact head keeps
+  318 MB resident, more than the 300 MB the stock board has available, so
+  Granite needs `gpu_mem=16` (`backend/neon/CLIMB.md`, 2026-10-26).
 
 **The KV cache is the thing that grows**, and the architecture decides how
 fast. `pinfer info` prints the rate, counting only the layers whose cache
@@ -1006,8 +1050,8 @@ plus 4096 for the prompt and the answer, so 16384 at a budget of 6144 and
 is f16 and mapped lazily, so a short chat costs only its own length, but a long
 trace touches all of it. At load, the cache at that length, the whole file and
 400 MB for the rest of the process and the kernel's slack have to fit what the
-OS calls available. Where they don't, the context shrinks to what does, never
-below 4096, and one stderr line gives the numbers. The cost per token comes
+OS calls available. Where they don't, the context shrinks to what does, down
+to 4096, and one stderr line gives the numbers. The cost per token comes
 from the engine's own layer geometry, so a hybrid keeps its whole context
 where a dense file the same size gets cut. `serve` on pi5c, a 4 GB Pi 5 with
 3.95 GB available after warming the file (2026-10-20, each file carrying its
@@ -1016,7 +1060,7 @@ where a dense file the same size gets cut. `serve` on pi5c, a 4 GB Pi 5 with
 | file | file | KV / token | budget | wants | gets | why |
 |---|---|---|---|---|---|---|
 | Qwen3.5-4B | 3.11 GB | 32 KB | 6144 | 16384 | **12288** | 0.54 GB of cache at 16384; 0.41 GB is left |
-| K2-Horizon-3.7B | 3.29 GB | 144 KB | 6144 | 16384 | **4096** | 2.43 GB at 16384, 0.24 left: the floor, and a long reply may swap |
+| K2-Horizon-3.7B | 3.29 GB | 144 KB | 6144 | 16384 | **4096** | 2.43 GB at 16384, 0.24 left: the floor, which fits beside the 2.92 GB a token reads |
 | Gemma 4 E2B | 3.39 GB | 6 KB | 3072 | 10240 | 10240 | three of its 35 layers grow: 63 MB at 10240 |
 | Spark-X2.5-4B | 2.68 GB | 36 KB | 6144 | 16384 | 16384 | 0.60 GB fits |
 | Granite 4.2-3b | 2.36 GB | 80 KB | 6144 | 16384 | **14080** | 1.35 GB at 16384, 1.18 left |
@@ -1037,6 +1081,24 @@ the page cache was dropped got 13568, and a high-effort request with a
 left, and the answer came back in 565 tokens, 995 s in all (prefill 823 s),
 peaking at 3.47 GB resident (1.16 GB of it the cache and the rest of the
 process, 2.30 GB the file) with no page swapped out.
+
+**On a small board** that 400 MB is more than the board has available in
+all. So 4096, and anything under it, is weighed on the terms the head's
+sketch is weighed on (`core/head.c`, measured on a Pi 3B+ and a Zero 2 W):
+the part of the file a token reads, the cache, the drafter `chat` and
+`serve` run with at its longest, 16 MiB for the rest of the process and
+32 MiB for the kernel. 4096 stays wherever those fit it. Where they don't,
+the context is the round number of rows they leave room for, and never less
+than 1024, where the line says that a long reply may swap. 1024 holds a
+chat turn. `tests/draftwork`'s eight prompts ran through the seven files of
+the Pi 3B+ table, at each file's own sampling and three seeds, with
+reasoning off (2026-10-26). A turn took 352 rows at the median, template and
+default system prompt included, and 91–791 where the model ended it. Three
+of the 162 went past 1024: MiniCPM5-1B's quote once, at 1056, and two
+SmolLM2-135M turns that ran on. On a Zero 2 W, Granite 4.0-350m gets 1024
+([Which model on which board](#which-model-on-which-board)):
+
+    pinfer: context 1024, not 4096: at 4096 the cache (119 MB), the 292 MB of the file a token reads, the drafter and the rest (57) come to 468 MB, and 365 MB is available, room for 508 rows; 1024 is the least a chat turn needs, so a long reply may swap (-c sets it)
 
 **Markdown on a terminal.** When stdout is a terminal, the chat and one-shot
 answers go through `core/mdterm.c`, which turns the Markdown models write

@@ -24,11 +24,14 @@
  * under e^-12 of the best token's.
  *
  * The sketch is built from the file's own rows when a context first asks for
- * it. Nothing in the .pnf changes, and nothing is written to disk.
+ * it, where the board has room for it beside the file and the cache, and let
+ * go if the cache grows past that room ("room", below). Nothing in the .pnf
+ * changes, and nothing is written to disk.
  */
 #include "pinfer.h"
 #include "kernels.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -81,9 +84,24 @@
 #define PN_HEAD_STRIDE 15      /* odd, so the sample is not every 16th id */
 
 struct pn_head {
+    /* the room for the sketch ("room", below) */
+    size_t   sketch;                 /* this file's sketch, in bytes; 0: it has none */
+    int      build;                  /* built, or to be built when first asked for;
+                                      * 0 for good once there is no room */
+    int      forced;                 /* PN_HEAD=sketch: built whatever the room */
+    uint64_t fixed;                  /* all that is counted but the cache's rows
+                                      * and what is held beside the context */
+    uint64_t held[PN_HOLD_N];        /* that, at its most (pn_head_hold) */
+    uint64_t per;                    /* a row of the cache */
+    uint64_t avail;                  /* m->mem_avail; 0: the system did not say */
+    uint32_t mark;                   /* rows the cache has been written to, ever */
+    uint32_t until;                  /* rows it has room beside; UINT32_MAX: any */
+    uint32_t gone_at;                /* the mark when the room ran out (build 0) */
+    int      had;                    /* ...and whether the sketch was built by then */
+
     uint32_t rows, cols;
     size_t   rb;                     /* pn_sk_row_bytes(cols) */
-    uint8_t *q;                      /* [rows][rb]; NULL: this file has no sketch */
+    uint8_t *q;                      /* [rows][rb]; NULL: not built, or not to be */
     uint16_t wide[PN_SK_WIDE];       /* the columns kept at eight bits */
     uint8_t *is_wide;                /* [cols] */
     int32_t *always;                 /* rows the sketch cannot represent */
@@ -96,8 +114,10 @@ struct pn_head {
 
 /* PN_HEAD=exact keeps every caller on the full head, which is how a
  * two-stage number is measured against and how a suspected sketch bug is
- * bisected. PN_HEAD=sketch additionally sends `pinfer ppl` through the two
- * stages (core/cli.c), which is what its paired nll is taken with. */
+ * bisected. PN_HEAD=sketch builds the sketch and keeps it even where the
+ * board has no room for it ("room", below), which is how that rule was
+ * measured, and additionally sends `pinfer ppl` through the two stages
+ * (core/cli.c), which is what its paired nll is taken with. */
 static int head_env(void) {
     static int v = -1;
     if (v < 0) {
@@ -107,6 +127,174 @@ static int head_env(void) {
     return v;
 }
 int pn_head_forced(void) { return head_env() == 2; }
+
+/* ----------------------------------------------------------------- room -- */
+
+/* A head that is not quantised or not on the int8 path has no sketch, and
+ * neither has a vocabulary so small that a sixteenth of it is no shortlist.
+ * Nor has one under 1024 wide: a score is a sum over the columns and its
+ * error does not average out over as few as 576. The two such heads in the
+ * fleet (SmolLM2-135M and 360M) score with an error sd of 1.15-1.43 logits
+ * where the wider ones have 0.66-1.19, sent 5-11% of chat tokens back, and
+ * gave 4 of 40 seeded answers that were not the exact head's, for 10% of
+ * decode. An encoder never runs its head. */
+static size_t sketch_bytes(const pn_model *m) {
+    const pn_tensor *w = &m->lm_head;
+    if (head_env() == 1 || getenv("PN_NO_I8") || m->bidir || w->type == PN_F32
+        || w->cols % PN_SK_GROUP || w->cols < PN_HEAD_MIN_COLS || w->rows < 4096)
+        return 0;
+    return (size_t)w->rows * pn_sk_row_bytes(w->cols);
+}
+
+/* Whether the board has room for the sketch, and for how long.
+ *
+ * Everything else a decode keeps in memory is what a token needs; the sketch
+ * only makes a token cheaper. Where the two come to more than the system has
+ * to give, the kernel gives up pages of the file - they are clean, so they
+ * are dropped rather than swapped - and the tokens after read them back off
+ * the storage. On a Zero 2 W with 329 MiB available, Granite 4.0-350m's
+ * 30 MB sketch took its prose stream from 6.3 tok/s to 0.9, at 77,510 major
+ * faults a bench run (README, the Zero 2 W table). So the sketch is kept only
+ * while all of this fits what the system had available when the file was
+ * mapped (m->mem_avail; pinfer.h says why then):
+ *
+ *   - the part of the file a token streams (pn_model_hot_bytes);
+ *   - the cache's fixed part and its recurrent state (pn_cache_bytes at no
+ *     rows), and a row for every position it has been written to;
+ *   - the sketch;
+ *   - what the context's users hold beside it at their most (pn_head_hold):
+ *     a generator's rows of logits and its drafter's copy of the state, a
+ *     server's snapshot;
+ *   - PN_HEAD_RESERVE, the rest of the process, and PN_HEAD_EDGE.
+ *
+ * The rows are counted as the cache is written, not at the whole context.
+ * Counting the whole context would cost a short chat 14% wherever a filled
+ * one leaves the sketch no room: at 4096, Qwen3.5-0.8B's prose on a Pi 3B+
+ * reads 3.6 tok/s with the sketch and 3.1 without, LFM2.5-350M's on a Zero
+ * 2 W as it ships 9.6 and 8.2 (backend/neon/CLIMB.md, 2026-10-26, "the
+ * sketch against the rows the cache has written").
+ *
+ * A row once written stays in memory as long as the context does - a reset,
+ * or a new conversation in the server, only moves pos - so the count is a
+ * mark that only grows. Once it leaves the sketch no room, the sketch is freed
+ * and the head is exact for the rest of the context's life: the mark cannot
+ * come back down, so nothing is rebuilt and nothing churns between the two
+ * heads. The mark moves as a chunk is about to write its rows (pn_head_reach,
+ * from forward_chunk), so the sketch is gone before they land.
+ *
+ * Drafting is set per generator, after the context is made, so a context
+ * cannot know at load whether a drafter will run. It counts one once a
+ * generator that drafts says what it holds at its longest, before its first
+ * token (core/generate.c). Counted as the drafter's block grew instead, a
+ * copy built the sketch for its first token and freed it at its first long
+ * draft, and on a Pi 3B+ the build swapped 129 MiB (the same entry). A file
+ * with no room even before the cache's first row gets a line at load; the
+ * rest is in bench's and serve's reports, and never in a chat. */
+
+/* The rest of the process: scratch, logits, the tokenizer, the binary. It is
+ * the most anonymous memory the rest has measured, which grows with the
+ * vocabulary: generating with the drafter into a filled 4096 context on a Pi
+ * 3B+, Qwen3.5-0.8B (248,070 tokens) held 16 MB past the terms above, and
+ * MiniCPM5-1B (130,560) under bench 6 MB (backend/neon/CLIMB.md, 2026-10-26,
+ * "the head's sketch against the memory the board has"). The pages of the
+ * file they held past its hot part, 2 MB and 10-12 MB, are not counted: they
+ * belong to tensors a token reads one row of or none (pn_model_hot_bytes),
+ * and the kernel can drop one for the price of reading that row again. */
+#define PN_HEAD_RESERVE ((uint64_t)16 << 20)
+
+/* What is left for the kernel past all of that, so that the sketch goes
+ * before the kernel starts making room by itself. A bench run holds its
+ * prose speed to 4 MiB short of what was available (21 runs of 21 on a Zero
+ * 2 W, "the head's sketch against the memory the board has"), but a context
+ * that keeps growing is swapped from further out. On a Pi 3B+ the first run
+ * to take Qwen3.5-0.8B's sketch toward the line began to swap 5-23 MiB short
+ * of it, and building the sketch to 19 MiB short swapped 129 MiB. On a Zero
+ * 2 W as it ships, a conversation with serve that kept LFM2.5-350M's sketch
+ * to a 20 MiB edge decoded its third and fourth turns at 3.4 and 2.2 tok/s,
+ * where the exact head read 6.4 and 7.8 ("the sketch against the rows the
+ * cache has written"; both entries in backend/neon/CLIMB.md, 2026-10-26).
+ * 32 MiB lets the sketch go there in the second turn, and keeps bench's 584
+ * rows inside the line on pi3 and on three loads of four on that Zero. What
+ * is available moves by 10 MiB between loads, so a board near the line gets
+ * the sketch for more rows or fewer from one load to the next. */
+#define PN_HEAD_EDGE ((uint64_t)32 << 20)
+
+uint64_t pn_head_slack(void) { return PN_HEAD_RESERVE + PN_HEAD_EDGE; }
+
+static uint64_t taken(const struct pn_head *h) {
+    uint64_t t = h->fixed;
+    for (int i = 0; i < PN_HOLD_N; i++) t += h->held[i];
+    return t;
+}
+
+static void let_go(struct pn_head *h) {
+    h->had = h->q != NULL;
+    free(h->q); free(h->is_wide); free(h->always); free(h->a); free(h->list);
+    h->q = NULL; h->is_wide = NULL; h->always = NULL; h->a = NULL; h->list = NULL;
+    h->n_always = 0;
+    h->build = 0;
+    h->gone_at = h->mark;
+}
+
+/* The rows the cache has room for beside everything counted now, and the
+ * sketch let go where the mark is already past them. */
+static void room(struct pn_head *h) {
+    if (h->forced || !h->avail) return;
+    uint64_t t = taken(h);
+    uint64_t rows = t > h->avail ? 0 : h->per ? (h->avail - t) / h->per : UINT32_MAX;
+    h->until = rows < UINT32_MAX ? (uint32_t)rows : UINT32_MAX;
+    if (h->build && (t > h->avail || h->mark > h->until)) let_go(h);
+}
+
+void pn_head_plan(pn_ctx *c) {
+    const pn_model *m = c->m;
+    struct pn_head *h = pn_alloc(sizeof *h);
+    c->head = h;
+    h->sketch = sketch_bytes(m);
+    h->build = h->sketch > 0;
+    h->forced = head_env() == 2;
+    h->until = UINT32_MAX;
+    if (!h->build || !m->mem_avail) return;
+    /* 64 bits throughout: a 32-bit board's size_t would wrap */
+    uint64_t file = pn_model_hot_bytes(m), cache = pn_cache_bytes(m, 0);
+    h->fixed = file + cache + h->sketch + PN_HEAD_RESERVE + PN_HEAD_EDGE;
+    h->per = pn_kv_bytes_per_token(m);
+    h->avail = m->mem_avail;
+    room(h);
+    if (h->build || pn_model_kind(m) != PN_KIND_LM) return;
+    fprintf(stderr, "pinfer: the head runs exact: with its %.1f MB sketch, the file (%.1f MB), "
+                    "the cache before its first row (%.1f) and the rest (%.1f) come to %.0f MB, "
+                    "and %.0f MB is available\n",
+            h->sketch / 1e6, file / 1e6, cache / 1e6,
+            (PN_HEAD_RESERVE + PN_HEAD_EDGE) / 1e6, h->fixed / 1e6, h->avail / 1e6);
+}
+
+void pn_head_reach(pn_ctx *c, uint32_t rows) {
+    struct pn_head *h = c->head;
+    if (rows <= h->mark) return;
+    h->mark = rows;
+    if (h->build && !h->forced && h->avail && rows > h->until) let_go(h);
+}
+
+void pn_head_hold(pn_ctx *c, int what, uint64_t bytes) {
+    struct pn_head *h = c->head;
+    if (bytes <= h->held[what]) return;
+    h->held[what] = bytes;
+    room(h);
+}
+
+void pn_head_room_of(const pn_ctx *c, pn_head_room *r) {
+    const struct pn_head *h = c->head;
+    r->sketch = h->sketch;
+    r->built = h->q != NULL;
+    r->kept = h->build;
+    r->need = h->avail ? taken(h) + h->per * h->mark : 0;
+    r->avail = h->avail;
+    r->mark = h->mark;
+    r->until = h->until;
+    r->gone_at = h->gone_at;
+    r->had = h->had;
+}
 
 /* ---------------------------------------------------------------- build -- */
 
@@ -201,22 +389,11 @@ static void build_rows(void *ud, uint32_t r0, uint32_t r1) {
     free(w); free(code);
 }
 
-static struct pn_head *head_build(pn_ctx *c) {
+static void head_build(pn_ctx *c) {
     pn_model *m = c->m;
     const pn_tensor *w = &m->lm_head;
-    struct pn_head *h = pn_alloc(sizeof *h);
+    struct pn_head *h = c->head;
     uint32_t cols = w->cols, rows = w->rows;
-    /* A head that is not quantised or not on the int8 path has no sketch,
-     * and neither has a vocabulary so small that a sixteenth of it is no
-     * shortlist. Nor has one under 1024 wide: a score is a sum over the
-     * columns and its error does not average out over as few as 576. The two
-     * such heads in the fleet (SmolLM2-135M and 360M) score with an error sd
-     * of 1.15-1.43 logits where the wider ones have 0.66-1.19, sent 5-11% of
-     * chat tokens back, and gave 4 of 40 seeded answers that were not the
-     * exact head's, for 10% of decode. */
-    if (head_env() == 1 || getenv("PN_NO_I8") || w->type == PN_F32
-        || cols % PN_SK_GROUP || cols < PN_HEAD_MIN_COLS || rows < 4096)
-        return h;
 
     double t0 = pn_time_ms();
     h->rows = rows; h->cols = cols; h->rb = pn_sk_row_bytes(cols);
@@ -253,7 +430,6 @@ static struct pn_head *head_build(pn_ctx *c) {
     for (uint32_t r = 0, n = 0; r < rows; r++) if (bad[r]) h->always[n++] = (int32_t)r;
     free(bad);
     h->build_ms = pn_time_ms() - t0;
-    return h;
 }
 
 void pn_head_free(struct pn_head *h) {
@@ -264,11 +440,12 @@ void pn_head_free(struct pn_head *h) {
 }
 
 /* Build the sketch now rather than inside the first token that wants it.
- * Returns its size in bytes, 0 when this file has none. */
+ * Returns its size in bytes, 0 when this context has none. */
 size_t pn_head_prepare(pn_ctx *c, double *build_ms) {
-    if (!c->head) c->head = head_build(c);
-    if (build_ms) *build_ms = c->head->build_ms;
-    return c->head->q ? (size_t)c->head->rows * c->head->rb : 0;
+    struct pn_head *h = c->head;
+    if (h->build && !h->q) head_build(c);
+    if (build_ms) *build_ms = h->build_ms;
+    return h->q ? h->sketch : 0;
 }
 
 void pn_head_stats(const pn_ctx *c, long *two, long *back) {
@@ -390,7 +567,7 @@ static int two_stage(pn_ctx *c, const float *x, float *out) {
 
 int pn_head_two_stage(pn_ctx *c) {
     if (!c->shortlist || c->lora) return 0;
-    if (!c->head) c->head = head_build(c);
+    if (c->head->build && !c->head->q) head_build(c);
     return c->head->q != NULL;
 }
 

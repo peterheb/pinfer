@@ -1183,6 +1183,8 @@ static const char bench_text[] =
  * that part (an encoder has no decode, lookup needs --draft). */
 typedef struct {
     double weights_mb, head_mb;
+    double sketch_mb, need_mb, avail_mb;     /* what the sketch's room was weighed on */
+    long   room_rows, lk_gone_at;            /* -1: room beside any; not let go */
     int    n_pp, n_tg, n_lk, lk_prompt;
     double pp_ms, tg_ms, prose_ms, lk_ms;
     long   shortlist, sent_back, accepted, drafted;
@@ -1291,14 +1293,17 @@ static void bench_json(const char *path, const pn_model *m, const pn_ctx *c, con
         printf(",\"decode\":{\"tokens\":%d,\"ms\":%.1f,\"tok_s\":%.2f}",
                r->n_tg, r->tg_ms, per_s(r->n_tg, r->tg_ms));
         printf(",\"decode_prose\":{\"tokens\":%d,\"ms\":%.1f,\"tok_s\":%.2f,"
-               "\"head\":\"%s\",\"shortlist\":%ld,\"sent_back\":%ld}",
+               "\"head\":\"%s\",\"shortlist\":%ld,\"sent_back\":%ld,"
+               "\"sketch_mb\":%.1f,\"need_mb\":%.1f,\"avail_mb\":%.1f,\"room_rows\":%ld}",
                r->n_tg, r->prose_ms, per_s(r->n_tg, r->prose_ms),
-               r->head_mb > 0 ? "two-stage" : "exact", r->shortlist, r->sent_back);
+               r->head_mb > 0 ? "two-stage" : "exact", r->shortlist, r->sent_back,
+               r->sketch_mb, r->need_mb, r->avail_mb, r->room_rows);
     }
     if (r->n_lk)
         printf(",\"lookup\":{\"prompt\":%d,\"tokens\":%d,\"ms\":%.1f,\"tok_s\":%.2f,"
-               "\"accepted\":%ld,\"drafted\":%ld}",
-               r->lk_prompt, r->n_lk, r->lk_ms, per_s(r->n_lk, r->lk_ms), r->accepted, r->drafted);
+               "\"accepted\":%ld,\"drafted\":%ld,\"head_exact_from\":%ld}",
+               r->lk_prompt, r->n_lk, r->lk_ms, per_s(r->n_lk, r->lk_ms), r->accepted, r->drafted,
+               r->lk_gone_at);
     if (r->image && r->img_tokens) {
         printf(",\"image\":{\"file\":");
         json_put_str(base_name(r->image));
@@ -1569,6 +1574,10 @@ static int cmd_bench(int argc, char **argv) {
      * timing. */
     double sk_ms = 0;
     size_t sk_bytes = pn_head_prepare(c, &sk_ms);
+    pn_head_room hr;
+    pn_head_room_of(c, &hr);
+    r.sketch_mb = hr.sketch / 1e6; r.need_mb = hr.need / 1e6; r.avail_mb = hr.avail / 1e6;
+    r.room_rows = hr.until == UINT32_MAX ? -1 : (long)hr.until;
     if (sk_bytes) {
         /* what the head costs a token: the whole sketch and a sixteenth of
          * its rows, where the weights line above counts all of them */
@@ -1577,8 +1586,20 @@ static int cmd_bench(int argc, char **argv) {
                "(a %.1f MB sketch, built in %.0f ms)\n",
                (sk_bytes + head / 16) / 1e6, head / 1e6, sk_bytes / 1e6, sk_ms);
         r.head_mb = (sk_bytes + head / 16) / 1e6;
+    } else if (hr.sketch) {
+        fprintf(tx, "head       : exact, no room for its %.1f MB sketch\n", hr.sketch / 1e6);
     } else {
         fprintf(tx, "head       : exact\n");
+    }
+    /* what the room was weighed on (core/head.c), where the system said: the
+     * cache as far as the two lines above wrote it */
+    if (hr.sketch && hr.avail) {
+        char upto[64];
+        if (hr.until >= c->max_ctx) snprintf(upto, sizeof upto, "any of the cache's %u rows", c->max_ctx);
+        else snprintf(upto, sizeof upto, "%u of the cache's %u rows", hr.until, c->max_ctx);
+        fprintf(tx, "room       : %s beside %s; %.0f MB counted at the %u written so far, "
+                    "of %.0f available\n", sk_bytes ? "the sketch fits" : "the sketch would fit",
+                upto, hr.need / 1e6, hr.mark, hr.avail / 1e6);
     }
     for (int n = 0; n < n_pp; ) {
         int got = pn_tok_encode(m.tok, bench_text, n ? -1 : m.bos_id, toks + n, n_pp - n);
@@ -1645,10 +1666,17 @@ static int cmd_bench(int argc, char **argv) {
         int32_t got[PN_CHUNK];
         while (pn_gen_step(g, got, PN_CHUNK) > 0) ;
         pn_gen_finish(g);
-        fprintf(tx, "lookup     : %d tokens, %d in %7.1f ms  = %8.1f tok/s, %ld/%ld accepted\n",
+        /* the drafter's rows and state, and this line's longer cache, are
+         * what can leave the sketch no room here (core/head.c) */
+        char gone[48] = "";
+        pn_head_room lr;
+        pn_head_room_of(c, &lr);
+        if (hr.kept && !lr.kept) snprintf(gone, sizeof gone, "; head exact from row %u", lr.gone_at);
+        fprintf(tx, "lookup     : %d tokens, %d in %7.1f ms  = %8.1f tok/s, %ld/%ld accepted%s\n",
                ln, g->n_tokens, g->ms_decode,
                g->n_tokens * 1000.0 / (g->ms_decode > 0 ? g->ms_decode : 1),
-               g->n_accepted, g->n_drafted);
+               g->n_accepted, g->n_drafted, gone);
+        r.lk_gone_at = hr.kept && !lr.kept ? (long)lr.gone_at : -1;
         r.lk_prompt = ln; r.n_lk = g->n_tokens; r.lk_ms = g->ms_decode;
         r.accepted = g->n_accepted; r.drafted = g->n_drafted;
         pn_gen_free(g);

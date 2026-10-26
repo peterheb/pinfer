@@ -10,6 +10,7 @@
 /tests/poolbench
 /tests/gemvbench
 /tests/snapcheck
+/tests/headcheck
 /tests/chunkbench
 /tests/draftbench
 /tests/jsoncheck
