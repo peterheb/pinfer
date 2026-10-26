@@ -22,6 +22,12 @@ size_t pn_page_size(void);                  /* what a mapping hint rounds to */
 int   pn_os_cores(void);        /* physical cores, not SMT siblings */
 int   pn_os_cpus(void);         /* every cpu this process may run on: the most -t takes */
 void  pn_os_yield(void);        /* give the core to another thread, briefly */
+/* Say that this process's threads are work someone is waiting for, so that
+ * the OS gives them the cores and clocks it gives a program in the
+ * foreground. Windows decides that from a window, and a process with none
+ * (under ssh, a service) gets less, as a window behind others can;
+ * core/os_win.c says what that cost. Nothing to say elsewhere. */
+void  pn_os_user_initiated(void);
 /* One cpu number per physical core, the first of each core's SMT siblings,
  * into cpus[0..max); returns how many, or 0 where the OS cannot say or
  * cannot keep a thread on a cpu (macOS), so there is nothing to pin to. */

@@ -198,6 +198,11 @@ int pn_os_cpus(void) {
 
 void pn_os_yield(void) { sched_yield(); }
 
+/* Linux has no such level: a process started over ssh is scheduled as one
+ * started in a terminal. macOS has QoS classes; none is asked for here, and
+ * every Mac number in README was taken without one. */
+void pn_os_user_initiated(void) {}
+
 int pn_os_pin_self(int cpu) {
 #ifdef __linux__
     cpu_set_t set;

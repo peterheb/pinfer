@@ -1189,6 +1189,9 @@ typedef struct {
     double ranked_ms;                 /* measured jobs it read */
 } pn_pool_record;
 void pn_pool_record_get(pn_pool_record *r);
+/* Under PN_POOL_STATS, how many workers started a job on each core since
+ * the last call, " 1 1 1 ..." for a pool spread one a core (core/pool.c) */
+void pn_pool_where(char *out, size_t n);
 int  pn_pool_core(int c, int *cpu, double *speed, int *slow);   /* core c, or 0 past the last */
 /* The prompt's width race (core/forward.c), for `pinfer bench`. */
 typedef struct {

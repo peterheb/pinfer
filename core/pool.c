@@ -123,6 +123,7 @@ static pn_tally g_tally[PN_MAX_THREADS];
 static void tally_begin(int id);   /* "the running verdict", below */
 static void tally_end(int id);
 static void rank_job(int nact, double span);
+static void where_mark(int id);    /* PN_POOL_STATS: pn_pool_where, below */
 
 /* One spin: true until the pool's spin_ms have passed. The clock starts at the
  * first read rather than before the first poll, so a wait that ends within
@@ -175,6 +176,7 @@ have_work:
          * which is why the count travels in the word and not in a field. */
         int nact = (int)(g & 0xff);
         if (id >= nact) continue;
+        if (g_pool.stats) where_mark(id);
         int timed = g_pool.timed;
         if (timed) tally_begin(id);
         g_pool.fn(g_pool.ud, id, nact);
@@ -194,6 +196,10 @@ void pn_pool_start(int n) {
     if (n < 1) n = 1;
     if (n > PN_MAX_THREADS) n = PN_MAX_THREADS;   /* pn_deal's cursors */
     g_pool.n = n;
+    /* what a program in the foreground gets, whatever started this one: on
+     * Windows that decides whether the OS lets the workers spread over the
+     * cores at all (core/os_win.c) */
+    pn_os_user_initiated();
     g_pool.fast = n;   /* calibrate's to change: one worker is the pool's fast core */
     memset(g_pool.frac, 2, sizeof g_pool.frac);
     g_pool.t_start = pn_time_ms();
@@ -669,6 +675,7 @@ static void run_job(pn_job_fn fn, void *ud, int nact, const char *name, int time
     pthread_cond_broadcast(&g_pool.cv_work);
     pthread_mutex_unlock(&g_pool.mu);
 
+    if (g_pool.stats) where_mark(0);
     if (timed) tally_begin(0);
     fn(ud, 0, nact);   /* the calling thread is worker 0 */
     if (timed) tally_end(0);
@@ -932,4 +939,31 @@ int pn_pool_core(int c, int *cpu, double *speed, int *slow) {
     if (c < 0 || c >= g_pool.ncpu) return 0;
     *cpu = g_pool.cpus[c]; *speed = g_pool.speed[c]; *slow = g_pool.slow[c];
     return 1;
+}
+
+/* Where the workers ran, which is what shows an operating system packing a
+ * pool onto fewer cores than it has: on a Snapdragon X Elite twelve unpinned
+ * workers each started jobs on the same four cores, and on those only, from
+ * about 3 s into a run (core/SCHED.md, 2026-10-26). Under PN_POOL_STATS each
+ * worker marks the core it starts a job on, the core numbered as the pool
+ * numbers them (cpu numbers where nothing was timed), and decode's
+ * sixteen-token line prints the counts. */
+static _Atomic uint64_t g_where[PN_MAX_THREADS];
+
+static void where_mark(int id) {
+    int cpu = pn_os_cpu_now(), c = g_pool.ncpu ? core_of(cpu) : cpu;
+    if (c >= 0 && c < 64)
+        atomic_fetch_or_explicit(&g_where[id], (uint64_t)1 << c, memory_order_relaxed);
+}
+
+void pn_pool_where(char *out, size_t n) {
+    int cnt[64] = {0}, hi = g_pool.ncpu;
+    for (int w = 0; w < g_pool.n; w++) {
+        uint64_t m = atomic_exchange_explicit(&g_where[w], 0, memory_order_relaxed);
+        for (int c = 0; c < 64; c++)
+            if (m >> c & 1) { cnt[c]++; if (c >= hi) hi = c + 1; }
+    }
+    size_t at = 0;
+    if (n) out[0] = 0;
+    for (int c = 0; c < hi && at + 5 < n; c++) at += (size_t)snprintf(out + at, n - at, " %d", cnt[c]);
 }

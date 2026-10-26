@@ -1222,3 +1222,139 @@ the three shelves since 1924939 (4fd3e1f, 1984b5c, 1244eaa) read 0.94,
 0.915 and 0.953 of it on decode
 with the same decisions, which reads as the box (its memory clock or power
 state across the day), not the engine.
+
+## 2026-10-26: Windows packs an unpinned pool onto one cluster (Snapdragon X Elite)
+
+Snappy: Snapdragon X Elite X1E78100, twelve Oryon cores in three clusters
+of four (a 12 MB L2 each), 3.4 GHz, 31.6 GB, Windows 11 Home 26200.8117,
+Balanced plan with the Best performance overlay, on AC. The arm64 exe is
+neon-dp from llvm-mingw clang 23.1.2 (`-mcpu=cortex-a76`); base is the
+signed kit exe of main 9e3c8bf (sha256 238bb756...). Every run here went
+over ssh, as the kit's shelves do.
+
+### The collapse, as the shelf found it
+
+The 2026-10-25 default shelf (bench-db/snappy, 3 runs a file) decoded each
+file from 2.0 GB up at 0.8-7.2 tok/s, median of three: llama-3.2-3b 2.2
+(prose 1.4), qwen3.5-9b 1.0, gemma-4-e4b 0.8. The four between 1.5 and 2 GB
+read 8.0 to 64.6, with single runs down to 1.8. On llama-3.2-3b the probe's
+untimed tokens ran at about 23 ms each, then the timed decode at 460-730 ms
+a token. Ruled out then: memory (working set resident, no page faults, 18
+GB available), clocks (3417 MHz, 57-67 C), and the decode readers
+(`PN_GEMV_THREADS=12`: 3.5 tok/s). Per-core counters showed all twelve
+workers on cores 0-3 at 100% from about 2 s into decode, cores 5-7 and 9-11
+parked, 4 and 8 idle. `PN_POOL_PIN=1` decoded llama-3.2-3b at 35.2 tok/s,
+qwen3.5-9b at 16.5 and gemma-4-e4b at 22.4, one run each. The pool pins
+only where its timing finds unequal cores, and Snappy's twelve time equal
+("12 fast of 12").
+
+Smaller files did not escape it; their bench ends first. In the same shelf
+the prose line, which runs after the 64 timed tokens, collapsed on every
+file of about 1 GB and up but one, medians of three: k2-type-0.9b decode
+82.2 against prose 3.8, granite-4.0-1b 73.9 against 1.0, smollm2-1.7b 72.3
+against 1.6, and lfm2.5-vl-1.6b, the one, 119.9 against 122.2. A
+251-token greedy answer from lfm2.5-1.2b (0.73 GB) on the kit exe ran 150
+to 180 tokens at 8-12 ms and the rest at about 300 ms: 7.7 and 12.5 tok/s
+over the answer, two runs.
+
+### What Windows says about the cores
+
+Read with a read-only probe (GetLogicalProcessorInformationEx and
+GetSystemCpuSetInformation): Windows calls cpus 0-3 EfficiencyClass 0 and
+cpus 4-11 class 1, on a chip whose clusters are the same core. Idle, it
+parks cpus 5-7 and 9-11, the set the collapse showed. The base plan's
+CPMINCORES is 75% (class 0) and CPMINCORES1 0% (class 1), so every class-1
+core may be parked. For comparison: armlet's A55s are class 0 and its A76s
+class 1, the 304's P-core class 1 and its E-cores class 0, as their timings
+say; the 9950X's sixteen are all class 0, none parked.
+
+A thread's Quality of Service decides how Windows 11 treats those classes.
+Microsoft's page on it ("Quality of Service", learn.microsoft.com) gives a
+process its level from its window (in focus High, visible Medium, minimised
+or occluded Low) and gives one with no window a level from heuristics;
+Low and Utility schedule to efficient cores, and the scheduling policy for
+long-running threads may be "efficient processors" outright. Over ssh
+pinfer runs in session 0, with no window.
+
+### The mechanisms, one generation each
+
+llama-3.2-3b, `"Once upon a time, ..." --raw -n 160 --temp 0 --draft 0`,
+`PN_POOL_STATS=1` with a per-window count of the workers that started jobs
+on each core (pn_pool_where), runs back to back, on AC; ms a token for each
+16-token window:
+
+| arm | tok/s | windows, ms | where the workers ran |
+|---|---:|---|---|
+| unpinned (base) | 1.2 | 24.7, 461, 954, 1226, 802 ... 908 | all twelve cores in the first window, then twelve workers on each of cpus 0-3 and none elsewhere |
+| EcoQoS (tagged) | 1.2 | 726, 768, 727 ... 801 | cpus 0-3 from the first window |
+| an ideal processor per worker | 1.3 | 626, 892, 803 ... 721 | cpus 0-3 from the second window |
+| one CPU set per worker (soft affinity) | 2.3 | 256, 69, 369 ... 597 | the four on cpus 0-3 stayed, the other eight moved among parked cpus 4-11 |
+| hard pin (`PN_POOL_PIN=1`) | 19.1 | 25.1, 24.6, 24.5, 51, 41, 36, 30, 88, 131 | one a core; the parked flags stayed set on 5-7 and 9-11, and busy fell to 30-60% on every core late in the run |
+| High QoS (tagged) | 30.6 | 30.0, 29.2 ... 25.2 | spread over all twelve, nothing parked while it ran |
+
+EcoQoS reproduces the collapse from the first token, and High removes it:
+the cause is the QoS Windows gave a windowless process, which confines its
+threads to the four cores it calls efficient. A soft affinity (CPU sets)
+and a preference (the ideal processor) are both overruled by it; a hard pin
+is not, but its cores stay parked and the run slows as it goes.
+
+### Kept: the pool asks for High QoS (Windows)
+
+pn_os_user_initiated (core/os.h): on Windows, SetProcessInformation with
+ProcessPowerThrottling, EXECUTION_SPEED in the control mask and off in the
+state, which Microsoft's page names as the way a process tags itself High;
+nothing elsewhere. pn_pool_start calls it before the workers start.
+
+lfm2.5-1.2b's 251-token greedy answer, two runs each: 7.7 and 12.5 tok/s on
+the kit exe, 65.1 and 80.3 tagged, no 16-token window of the tagged runs
+slower than 23 ms a token.
+
+Where the pool is pinned anyway the tag still moves the clocks. The Core 3
+304 (Windows 11, x64, pool pinned "1 fast of 5" every run), five
+alternating rounds, kit exe against the tagged build, `bench --no-warm
+--draft 0`, prefill / decode / prose tok/s medians, decode range in
+brackets:
+
+| file | kit | tagged |
+|---|---|---|
+| smollm2-135m | 2294 / 176.9 [159.3-180.4] / 179.2 | 2285 / 178.5 [175.5-182.7] / 177.7 |
+| qwen3.5-0.8b | 517 / 55.0 [53.6-55.6] / 56.5 | 512 / 55.0 [54.6-55.6] / 59.9 |
+| llama-3.2-1b | 338 / 41.6 [41.4-41.9] / 45.8 | 333 / 44.5 [43.8-45.0] / 48.4 |
+| gemma-4-e2b | 161 / 19.2 [19.2-19.3] / 20.4 | 163 / 20.3 [19.9-20.4] / 21.5 |
+
+armlet (Snapdragon 7c, pinned "2 fast of 8"), three rounds of the kit exe,
+the experiment build untagged and tagged: lfm2.5-230m decode 69.0, 69.5 and
+69.5 tok/s, qwen3.5-0.8b 15.6, 17.5 and 17.6 (the kit's median holds a run
+that started "8 fast" and probed); level.
+
+### Not taken: a pin on top of the tag
+
+With the tag, would Snappy's pool gain from a pin as well (`PN_POOL_PIN=1`
+on the tagged build)? Everything here ran on a loaded box, 02:15-02:28:
+Windows Update was installing at 02:05 (wuaucltcore at 85% of a core), at
+02:22 Defender, ngen and XtaCache were the busiest processes beside pinfer,
+and at 02:29 the box dropped off the network.
+
+lfm2.5-1.2b's 251-token answer, two runs each, read 80.8 and 86.6 tok/s
+pinned against 65.1 and 80.3. `bench --no-warm --draft 0`, four rounds
+(three for lfm2.5-1.2b), decode tok/s median [range] and the prose line's
+median:
+
+| file | kit | tagged | tagged, pinned |
+|---|---|---|---|
+| smollm2-135m | 364.1 [146.7-408.1], 288.1 | 358.1 [335.6-388.1], 342.0 | 336.3 [318.7-363.4], 347.0 |
+| lfm2.5-350m | 192.1 [58.4-320.2], 168.5 | 283.2 [187.5-332.2], 327.3 | 302.3 [116.7-309.7], 342.6 |
+| qwen3.5-0.8b | 44.4 [4.2-101.2], 2.0 | 90.8 [49.0-117.0], 100.4 | 97.7 [6.1-107.5], 96.1 |
+| llama-3.2-1b | 64.3 [2.4-97.2], 2.4 | 76.4 [55.7-102.4], 80.5 | 78.2 [7.7-91.0], 100.0 |
+| lfm2.5-1.2b | 102.3 [6.0-107.1], 3.8 | 73.7 [38.5-114.2], 127.1 | 112.4 [44.4-118.9], 123.9 |
+
+The first round was the most loaded. In it the tagged build read 49.0,
+63.7 and 38.5 tok/s on qwen3.5-0.8b, llama-3.2-1b and lfm2.5-1.2b unpinned,
+and 6.1, 7.7 and 44.4 pinned. A pinned worker that shares its core with a
+busy process holds up every token; an unpinned one is moved off. The kit
+read 2.0-3.8 on the prose line of the three files of 0.7 GB and up here:
+the collapse reaches small files once a run outlasts its first seconds.
+
+Not taken on these: two answers a side and rounds this loaded cannot show
+a lead of that size, and under load the pinned arm is the one that falls
+apart.
