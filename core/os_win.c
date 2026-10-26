@@ -153,10 +153,11 @@ int pn_os_cpus(void) {
 /* sched_yield's twin: run another ready thread if there is one, else return. */
 void pn_os_yield(void) { SwitchToThread(); }
 
-/* Windows gives each thread a Quality of Service level, and takes it from a
- * window: a window in focus is High, one visible behind it Medium, one
- * minimised or covered Low, and a process with no window at all (started
- * over ssh, as a service or a scheduled task) gets what its heuristics say.
+/* Windows gives each thread a Quality of Service level, and by Microsoft's
+ * account takes it from a window: a window in focus is High, one visible
+ * behind it Medium, one minimised or covered Low, and a process with no
+ * window at all (started over ssh, as a service or a scheduled task) gets
+ * what its heuristics say.
  * Below High, Windows 11 may keep a thread to the cores it calls efficient.
  * A Snapdragon X Elite (X1E78100) is twelve equal Oryon cores in three
  * clusters of four, and Windows calls the first cluster efficient
@@ -171,8 +172,12 @@ void pn_os_yield(void) { SwitchToThread(); }
  * and falling, its cores still parked. On a Core 3 304, whose pool is pinned
  * anyway, High took llama-3.2-1b's decode from 41.6 to 44.5 tok/s and
  * gemma-4-e2b's from 19.2 to 20.3 (five rounds each); a Snapdragon 7c read
- * level (core/SCHED.md, 2026-10-26). PN_POOL_QOS=0 leaves the process as it
- * was started, so a later Windows build can be measured without the tag. */
+ * level (core/SCHED.md, 2026-10-26). Started from a terminal on the desktop,
+ * in front or behind a browser, the untagged pool kept all twelve cores
+ * (42.8 and 42.7 tok/s in front), so the tag is for a process with no
+ * window: over ssh, as measured, and presumably as a service, which runs in
+ * session 0 too. PN_POOL_QOS=0 leaves the process as it was started, so a
+ * later Windows build can be measured without the tag. */
 void pn_os_user_initiated(void) {
     PROCESS_POWER_THROTTLING_STATE s = { PROCESS_POWER_THROTTLING_CURRENT_VERSION,
                                          PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0 };

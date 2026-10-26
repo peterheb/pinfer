@@ -1462,3 +1462,106 @@ loops cost every arm, the unpinned one too (qwen3.5-9b decode 6.4 against
 pin falling apart while the unpinned pool holds: on llama-3.2-3b the hard
 pin read 36.1 against 27.9. The soft pin and the load question stay open,
 for more rounds.
+
+### The desktop session
+
+`desktop-ab.ps1`, run by hand on Snappy's desktop at 14:30 in session 1,
+under Windows Terminal. It runs the experiment build untagged and tagged
+(`PN_WIN_QOS=high`) on llama-3.2-3b, `"Once upon a time, ..." --raw -n 320
+--temp 0 --draft 0` with `PN_POOL_STATS=1`. Four runs went with the terminal
+in front, then four with a browser in front of it. The foreground window,
+logged once a second, was Windows Terminal in every second of the first
+four and chrome in every second of the last four; the terminal was never
+minimised. tok/s, two runs each:
+
+| case | untagged | tagged |
+|---|---|---|
+| terminal in front | 42.8, 42.7 | 41.4, 32.9 |
+| behind a browser | 18.2, 33.4 | 35.1, 31.4 |
+
+In every run the workers started jobs on all twelve cores to the end, and
+none went to cpus 0-3 alone. The collapse is a windowless process's: over
+ssh, measured here, and so presumably a service's, which runs in session 0
+too. The first untagged run behind the browser (18.2, windows of 34-117 ms)
+came right after the switch to it and cannot be told from the browser's own
+work; the second read with the tagged ones. The tagged run at 32.9 in front
+had its first windows at 27-60 ms and then 22-23.
+
+### The switch, measured
+
+0d3cc4e's exe over ssh, the generation above, 14:35-14:37 with the user
+signed in on the desktop. `PN_POOL_QOS=0` read 2.5 tok/s, with windows of
+21.4, 23.6, 20.4 and 20.5 ms, then 645-731 ms, the last window's workers
+"12 12 12 12 0 0 0 0 0 0 0 0" a core. Unset, it read 43.2 tok/s on all
+twelve. The switch brings the collapse back, so the shipped exe can show
+it on the next Windows build.
+
+### The shelf on 0d3cc4e
+
+Every file of 1.5 GB and up, 0d3cc4e's arm64 exe (sha256 9de94745...),
+`bench --no-warm --draft 0`, three runs a file back to back, 14:37-14:53
+over ssh. The runner (`shelf.ps1`) read each file once into the file cache
+before its runs. Before each run it waited for a quiet box (under 6% for
+3 s; four waits of 15 s, at 6.1-18.9%) and looked for Modern Standby
+(Kernel-Power 506). It kept the box out of idle sleep with a request of its
+own process, SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED),
+which ends when the runner does; no setting was changed. No standby came.
+The records are bench-db/snappy/snappy-x1e78100-2026-10-26-0d3cc4e.jsonl,
+beside the 2026-10-25 default shelf they are set against: the kit exe of
+9e3c8bf on build 26200.8117, warmed, untagged. tok/s medians of three,
+before / after, and the range of the three decodes after:
+
+| file | GB | prefill | decode | prose | decode range, after |
+|---|---:|---|---|---|---|
+| minicpm5-2b | 1.56 | 496 / 438 | 8.0 / 62.4 | 0.9 / 64.2 | 61.9-63.6 |
+| lfm2.5-2.6b | 1.65 | 468 / 363 | 15.0 / 56.2 | 1.9 / 53.3 | 55.0-57.7 |
+| qwen3.5-2b | 1.91 | 698 / 716 | 51.6 / 56.8 | 1.5 / 59.3 | 49.2-57.2 |
+| north-micro-vision | 1.92 | 704 / 497 | 64.6 / 58.6 | 1.4 / 63.0 | 52.1-63.5 |
+| smollm3-3b | 2.02 | 360 / 320 | 1.8 / 38.8 | 1.1 / 42.6 | 35.7-43.0 |
+| llama-3.2-3b | 2.12 | 405 / 327 | 2.2 / 32.5 | 1.4 / 39.2 | 32.0-41.5 |
+| lfm2.5-vl-3b | 2.22 | 434 / 390 | 7.2 / 52.3 | 1.9 / 53.8 | 46.9-54.1 |
+| granite-4.2-3b | 2.36 | 313 / 266 | 1.0 / 36.4 | 1.0 / 38.7 | 33.2-39.6 |
+| spark-x2.6-4b | 2.68 | 182 / 205 | 1.0 / 27.0 | 1.0 / 28.4 | 24.3-27.2 |
+| spark-x2.5-4b | 2.68 | 93 / 214 | 1.0 / 29.1 | 1.0 / 30.1 | 28.1-33.2 |
+| d1-3b-q6_k | 2.68 | 421 / 400 | 3.8 / 38.3 | 1.9 / 33.5 | 35.7-38.9 |
+| qwen3.5-4b | 3.11 | 143 / 286 | 1.0 / 28.2 | 1.0 / 29.6 | 26.9-28.9 |
+| k2-horizon-3.7b | 3.29 | 77 / 208 | 1.1 / 27.1 | 1.1 / 28.5 | 25.8-29.2 |
+| d1-3b | 3.33 | 464 / 391 | 2.8 / 30.7 | 1.9 / 34.2 | 28.0-33.7 |
+| gemma-4-e2b | 3.39 | 462 / 386 | 3.1 / 44.5 | 0.9 / 44.4 | 43.0-46.3 |
+| gemma-4-e4b | 5.31 | 81 / 212 | 0.8 / 24.0 | 0.8 / 23.6 | 22.3-25.1 |
+| nemotron-3.5-bolt-e4b | 5.59 | 83 / 221 | 0.8 / 22.0 | 0.8 / 21.8 | 21.6-23.1 |
+| granite-4.2-8b | 5.64 | 25 / 104 | 0.9 / 15.5 | 0.9 / 15.9 | 15.2-16.0 |
+| qwen3.5-9b-mimo26 | 5.75 | 30 / 122 | 1.0 / 15.7 | 1.0 / 15.8 | 14.5-16.8 |
+| k2-horizon-7b | 5.84 | 28 / 119 | 1.0 / 16.1 | 1.1 / 17.2 | 15.7-17.4 |
+| qwen3.5-9b | 6.25 | 29 / 128 | 1.0 / 16.4 | 1.0 / 17.6 | 15.7-16.8 |
+
+Decode was 0.8-64.6 and is 15.5-62.4, the prose line 0.8-1.9 and 15.8-64.2.
+One prose line of the 63 runs before escaped (nemotron-3.5-bolt-e4b's
+second, 24.6). The two files whose decode median was ahead of the collapse
+before read 51.6 then 56.8 (qwen3.5-2b) and 64.6 then 58.6
+(north-micro-vision), inside the after runs' own spread.
+
+Prefill rose on the ten files that read under 200 before, where the
+collapse had reached it (25 to 182 before, 104 to 286 after; qwen3.5-9b 29
+to 128). On ten of the other eleven it fell, by 5% (d1-3b-q6_k) to 29%
+(north-micro-vision); qwen3.5-2b rose 2.5%. That is not the tag's.
+llama-3.2-3b warmed, as the default shelf ran it, the same exe with and
+without `PN_POOL_QOS=0`, a 45 s rest before every run, the arms in the
+order A B B A A B (`PN_BENCH_TG=16`, so the untagged runs end sooner),
+15:03-15:11, with the same checks and the same request to stay awake (no
+run waited):
+
+| arm | prefill | decode, 16 tokens | prose, 16 tokens |
+|---|---|---|---|
+| untagged | 184.2, 406.2, 394.8 | 1.4, 14.3, 5.5 | 1.4, 1.4, 1.4 |
+| tagged | 409.4, 405.9, 405.7 | 44.4, 44.1, 35.8 | 46.2, 45.7, 47.2 |
+
+The first untagged run collapsed inside its prefill. The other two read
+with the tagged ones and with the default shelf's 373-409. The shelf's
+lower prefill goes with running without a rest. Why was not measured, as
+clocks and temperatures were not read. But each of the four shelf runs
+that followed a 15 s quiet wait read the fastest prefill of its file
+(minicpm5-2b 496 against 438 and 430, qwen3.5-2b 754, d1-3b-q6_k 419,
+qwen3.5-4b 298). And north-micro-vision, three runs back to back after a
+rest, `--no-warm` as the shelf ran it, read 709, 731 and 726. The shelf's
+three, two minutes into other files, read 708, 479 and 497.

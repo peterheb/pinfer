@@ -25,7 +25,7 @@ void  pn_os_yield(void);        /* give the core to another thread, briefly */
 /* Say that this process's threads are work someone is waiting for, so that
  * the OS gives them the cores and clocks it gives a program in the
  * foreground. Windows decides that from a window, and a process with none
- * (under ssh, a service) gets less, as a window behind others can;
+ * gets less: over ssh, as measured, and presumably as a service;
  * core/os_win.c says what that cost. Nothing to say elsewhere. */
 void  pn_os_user_initiated(void);
 /* One cpu number per physical core, the first of each core's SMT siblings,
