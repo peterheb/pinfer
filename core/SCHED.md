@@ -1588,3 +1588,49 @@ alone, 1/1's 6.6-11.2 and 3.6-4.4: the 1.2-1.3x between the pairs, which
 the cases rest on, was inside the stream's spread. The check's gate (every
 uninjected run picks 2/2, or SKIP) passed in the stream all the same, so it
 does not catch a load like this one.
+
+## 2026-10-27: the High QoS tag on a second program, and a thread's own
+
+pktito-windows' run, 2026-10-27. pktito is a speech-to-text program with
+its own neon-dp engine (clang 23.1.4). It ran on Snappy (X Elite X1E78100,
+Windows 11 Home 26200, on AC, Balanced with the Best performance overlay),
+over ssh in session 0, each run after a quiet check (every other process
+under 1.0 s of CPU per 3 s). "Busy" is the sum of the busy fractions of
+cpus 0-3 (the four Windows calls EfficiencyClass 0) and of cpus 4-11, read
+once a second.
+
+pktito-cli 0.9.2 against 0.9.3, which makes the call pn_os_user_initiated
+makes (SetProcessInformation, ProcessPowerThrottling, control mask 1, state
+mask 0) for the length of a job. 12 threads. AliceBench chapter 1 (10:41 of
+audio), five rounds alternating which build went first; then a 1:04:04 file
+of six copies of it, two rounds:
+
+| | 0.9.2 | 0.9.3 |
+|---|---|---|
+| 10:41, median of five | 9.36 s (9.30-12.14) | 5.07 s (5.04-5.24) |
+| busy after the first 3 s, cpus 0-3 / 4-11 | 3.9-4.0 / 0.1 | 3.5-3.7 / 7.2-7.4 |
+| 1:04:04, two runs | 72.48, 73.11 s | 38.38, 46.27 s |
+
+0.9.2 packs onto cpus 0-3 as the pool did, after its first 3 s, or from the
+start in its 12.14 s run; the tag spreads it over all twelve, 1.85x faster
+on the chapter. The cause is the windowless process, not pinfer's pool.
+
+Then a thread's own opt-out, with the process's left alone: libpktito's
+`pktito-c bench` (best of five, a 10-minute WAV, default threads), three
+rounds rotating the build order and a fourth that read each busy thread's
+ThreadPowerThrottling state 5 s in. 98a54d1 sets nothing. c42738d calls
+SetThreadInformation (ThreadPowerThrottling, control mask 1, state mask 0)
+on every thread that works. 79af521 is c42738d with an encoder race that
+picks 12 threads where the old rule picked 8.
+
+| build | busy threads' state | busy, cpus 0-3 / 4-11 | best of five, four rounds |
+|---|---|---|---|
+| 98a54d1 | 8, system-managed | 3.9 / 0.1 | 9.01, 11.40, 11.36, 8.92 s |
+| c42738d | 8, opted out | 2.0 / 5.8-5.9 | 5.79, 5.96, 6.24, 5.85 s |
+| 79af521 | 12, opted out | 3.6 / 7.3-7.4 | 4.94, 4.44, 4.73, 4.69 s |
+
+So each working thread's own call is enough. That is what a library can
+do where it cannot set its host process's QoS; pinfer is a program and
+keeps the process-wide call. Whether a single thread left system-managed
+slows the rest was not isolated. The runs and the per-second samples are on
+Snappy, in C:\pktito-test\ab-093\runs and C:\pktito-test\libpktito-qos\runs.
