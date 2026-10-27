@@ -106,12 +106,18 @@ size_t pn_page_size(void) { return (size_t)sysconf(_SC_PAGESIZE); }
 
 /* ---------------------------------------------------------------- cpus -- */
 
-/* Linux exposes the topology: the first cpu of each distinct core_id. A
- * core_id repeats across sockets or clusters on some boards, so the physical
- * package is part of the key. Elsewhere there is nothing to pin to (macOS
- * moves threads between its clusters as it likes and offers no affinity),
- * and pn_os_cores falls back to the online count, which is right for every
- * board without SMT. */
+/* Linux exposes the topology: a core is the cpus of one thread_siblings_list,
+ * named by the first cpu in it, and it counts once, at the first of its cpus
+ * the process may run on. A core_id does not name a core. Linux numbers a
+ * device tree's cores from 0 within each cluster, all in package 0 when its
+ * cpu-map has no socket node (drivers/base/arch_topology.c, parse_cluster),
+ * so (package, core_id) pairs collide on a board of several clusters:
+ * libpktito counted 4 of a Snapdragon X Elite's 12 cores that way under
+ * Android's 6.12 kernel (its backend/neon-dp/CLIMB.md, 2026-10-25), and an
+ * RK3588's clusters of 4, 2 and 2 would count 4. Elsewhere there is nothing
+ * to pin to (macOS moves threads between its clusters as it likes and
+ * offers no affinity), and pn_os_cores falls back to the online count, which
+ * is right for every board without SMT. */
 #ifdef __linux__
 /* The cpus this process may run on, read once: what `taskset` gave it, which
  * is the user's hand on the pool. Cores outside it are not counted, timed or
@@ -139,16 +145,15 @@ int pn_os_core_cpus(int *cpus, int max) {
     const cpu_set_t *ok = allowed();
     for (long c = 0; c < n && c < 4096; c++) {
         char path[96];
-        int id = -1, pkg = 0;
+        int head = -1;
         if (c < CPU_SETSIZE && !CPU_ISSET(c, ok)) continue;
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%ld/topology/core_id", c);
+        /* "0-1" or "0,16": the list's first number is its core's first cpu */
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%ld/topology/thread_siblings_list", c);
         FILE *f = fopen(path, "r");
         if (!f) return 0;
-        if (fscanf(f, "%d", &id) != 1) { fclose(f); return 0; }
+        if (fscanf(f, "%d", &head) != 1) { fclose(f); return 0; }
         fclose(f);
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%ld/topology/physical_package_id", c);
-        if ((f = fopen(path, "r"))) { if (fscanf(f, "%d", &pkg) != 1) pkg = 0; fclose(f); }
-        long key = (long)pkg * 65536 + id;
+        long key = head;
         int dup = 0;
         for (int i = 0; i < nseen; i++) if (seen[i] == key) { dup = 1; g_core_first[c] = (short)(first[i] + 1); break; }
         if (dup) continue;
