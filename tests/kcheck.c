@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <float.h>
 #include <math.h>
 
 static int g_bad = 0;
@@ -37,7 +38,7 @@ static uint64_t g_rng = 0x9E3779B97F4A7C15ull;
 static float frand(void) {
     g_rng ^= g_rng >> 12; g_rng ^= g_rng << 25; g_rng ^= g_rng >> 27;
     uint32_t x = (uint32_t)((g_rng * 0x2545F4914F6CDD1Dull) >> 40);
-    return (float)x / 4194304.0f - 1.0f;         /* [-1, 1) */
+    return (float)x / 4194304.0f - 1.0f;         /* [-1, 3): 24 bits over 2^22 */
 }
 
 /* ------------------------------------------------- reference dequant --- */
@@ -848,6 +849,71 @@ static void check_attn_bidir(uint32_t hd, uint32_t R, uint32_t n) {
  * correctly rounded. Report the error rather than assert bit-equality - the
  * gate for it is a perplexity run, not this test - but fail if it is worse
  * than a few times fp32 epsilon, which would mean a bug and not a polynomial. */
+/* The activation quantiser against backend/ref's, every bit of q, d and sum,
+ * on blocks a model should never hand it as well as ones it does: a scale
+ * just under FLT_MIN and one just over, the 2^-122 where 1/d overflowed,
+ * denormals, values near FLT_MAX, and a NaN or an infinity in a lane of each
+ * of a block's vectors. kernels.h says what each comes to, and ref is held
+ * to that too. */
+void kref_quantize_row_i8(const float *x, int8_t *q, float *d, float *sum,
+                          uint32_t n, int deinterleave);
+
+static void check_quantize(void) {
+    enum { NB = 20, NORMAL = 0, ZERO = 1, NAN_BLOCK = 2 };
+    const uint32_t n = NB * PN_QK;
+    float x[NB * PN_QK];
+    int want[NB] = { 0 };
+    for (uint32_t i = 0; i < n; i++) x[i] = frand() * 2.0f;
+    /* u in [-1/3, 1), so that a block's largest value is the one set */
+    #define BLK(i, v) for (int k = 0; k < PN_QK; k++) { float u = frand() / 3.0f; (void)u; x[(i) * PN_QK + k] = (v); }
+    BLK(1, 0.0f);                                 want[1] = ZERO;
+    BLK(2, u * 0x1p-122f);                        want[2] = ZERO;
+    BLK(3, u * 1e-40f);                           want[3] = ZERO;
+    BLK(4, u * 126.0f * FLT_MIN);                 want[4] = ZERO;
+    x[4 * PN_QK + 9] = 127.0f * FLT_MIN * (1.0f - 0x1p-20f);
+    BLK(5, u * 100.0f * FLT_MIN);                 /* d just over FLT_MIN */
+    x[5 * PN_QK + 22] = 128.0f * FLT_MIN;
+    BLK(6, u * 3e38f);                            /* near FLT_MAX */
+    x[7 * PN_QK + 7] = FLT_MAX;
+    BLK(8, u * 1e-30f);
+    #undef BLK
+    const int nan_at[] = { 0, 9, 18, 31 };
+    for (int i = 0; i < 4; i++) { x[(9 + i) * PN_QK + nan_at[i]] = NAN; want[9 + i] = NAN_BLOCK; }
+    x[13 * PN_QK + 16] = -NAN;                    want[13] = NAN_BLOCK;
+    x[14 * PN_QK + 5] = INFINITY;                 want[14] = NAN_BLOCK;
+    x[15 * PN_QK + 30] = -INFINITY;               want[15] = NAN_BLOCK;
+    x[16 * PN_QK + 2] = NAN;
+    x[16 * PN_QK + 20] = INFINITY;                want[16] = NAN_BLOCK;
+
+    int8_t qa[NB * PN_QK], qb[NB * PN_QK];
+    float da[NB], db[NB], sa[NB], sb[NB];
+    int bad0 = g_bad;
+    for (int deint = 0; deint < 2; deint++) {
+        memset(qa, 0x55, sizeof qa); memset(qb, 0x55, sizeof qb);
+        kref_quantize_row_i8(x, qa, da, sa, n, deint);
+        pn_k_quantize_row_i8(x, qb, db, sb, n, deint);
+        for (int i = 0; i < NB; i++) {
+            const int8_t *ra = qa + i * PN_QK, *rb = qb + i * PN_QK;
+            int ok = !memcmp(ra, rb, PN_QK) && !memcmp(&da[i], &db[i], 4)
+                  && !memcmp(&sa[i], &sb[i], 4);
+            int zeros = 1;
+            for (int k = 0; k < PN_QK; k++) zeros &= ra[k] == 0;
+            if (want[i] == NORMAL)    ok &= da[i] >= FLT_MIN && da[i] <= FLT_MAX;
+            if (want[i] == ZERO)      ok &= zeros && !memcmp(&da[i], &(float){0}, 4)
+                                                  && !memcmp(&sa[i], &(float){0}, 4);
+            if (want[i] == NAN_BLOCK) ok &= zeros && isnan(da[i]) && isnan(sa[i]);
+            if (!ok) {
+                printf("  FAIL quantize block %d (want %d, deinterleave %d): ref d %a sum %a,"
+                       " %s d %a sum %a\n", i, want[i], deint, (double)da[i], (double)sa[i],
+                       pn_backend_name, (double)db[i], (double)sb[i]);
+                g_bad++;
+            }
+        }
+    }
+    printf("quantize: %d blocks, a scale under FLT_MIN zeros, a NaN or an infinity NaN,"
+           " every bit ref's  %s\n", NB, g_bad == bad0 ? "ok" : "FAIL");
+}
+
 static void check_softmax_row(uint32_t n, float spread) {
     float *x = pn_alloc((size_t)n * sizeof(float));
     double *ref = pn_alloc((size_t)n * sizeof(double));
@@ -1991,6 +2057,7 @@ int main(int argc, char **argv) {
     check_softmax_row(2394, 8.0f);    /* an image tower's row: Gemma 4 at 266 tokens */
     check_softmax_row(37, 4.0f);      /* past a 32-wide step and an 8-wide one */
     check_store_f16();
+    check_quantize();
     /* The head widths the fleet has: 576 is nine groups (SmolLM2-135M), 960
      * fifteen, and 128 the narrowest a sketch is built for. */
     check_sketch(576, 9, 0);

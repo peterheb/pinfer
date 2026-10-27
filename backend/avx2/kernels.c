@@ -55,6 +55,7 @@
 #include <immintrin.h>
 #include <stdlib.h>
 #include <string.h>
+#include <float.h>
 #include <math.h>
 
 #include "pnf.h"
@@ -203,14 +204,27 @@ void pn_k_quantize_row_i8(const float *x, int8_t *q, float *d, float *sum,
         const float *v = x + (size_t)b * PN_QK;
         __m256 v0 = _mm256_loadu_ps(v),      v1 = _mm256_loadu_ps(v + 8),
                v2 = _mm256_loadu_ps(v + 16), v3 = _mm256_loadu_ps(v + 24);
-        __m256 mx = _mm256_max_ps(
-            _mm256_max_ps(_mm256_andnot_ps(sgn, v0), _mm256_andnot_ps(sgn, v1)),
-            _mm256_max_ps(_mm256_andnot_ps(sgn, v2), _mm256_andnot_ps(sgn, v3)));
-        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(mx), _mm256_extractf128_ps(mx, 1));
-        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
-        m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
-        float dd = _mm_cvtss_f32(m4) / 127.0f;
-        float id = dd != 0.0f ? 1.0f / dd : 0.0f;
+        /* max|x| on the bits: with the sign cleared, a float's bits order as
+         * its value does and a NaN's lie above an infinity's, so a NaN or an
+         * infinity is the block's maximum wherever it sits (kernels.h).
+         * VMAXPS returns its second operand when either is NaN, and would
+         * keep or drop one by the lane it is in. */
+        __m256i a0 = _mm256_castps_si256(_mm256_andnot_ps(sgn, v0)),
+                a1 = _mm256_castps_si256(_mm256_andnot_ps(sgn, v1)),
+                a2 = _mm256_castps_si256(_mm256_andnot_ps(sgn, v2)),
+                a3 = _mm256_castps_si256(_mm256_andnot_ps(sgn, v3));
+        __m256i mx = _mm256_max_epu32(_mm256_max_epu32(a0, a1), _mm256_max_epu32(a2, a3));
+        __m128i m4 = _mm_max_epu32(_mm256_castsi256_si128(mx), _mm256_extracti128_si256(mx, 1));
+        m4 = _mm_max_epu32(m4, _mm_shuffle_epi32(m4, 0x4E));
+        m4 = _mm_max_epu32(m4, _mm_shuffle_epi32(m4, 0xB1));
+        float dd = _mm_cvtss_f32(_mm_castsi128_ps(m4)) / 127.0f;
+        int8_t *qb = q + (size_t)b * PN_QK;
+        if (!(dd >= FLT_MIN && dd <= FLT_MAX)) {   /* zeros, as backend/ref */
+            memset(qb, 0, PN_QK);
+            d[b] = sum[b] = dd <= FLT_MAX ? 0.0f : NAN;
+            continue;
+        }
+        float id = 1.0f / dd;
         __m256 idv = _mm256_set1_ps(id), halfp = _mm256_set1_ps(0.5f);
         #define PN_QBLK(vv)                                                    \
             _mm256_max_epi32(lo127, _mm256_min_epi32(hi127,                    \
@@ -230,7 +244,6 @@ void pn_k_quantize_row_i8(const float *x, int8_t *q, float *d, float *sum,
         __m256i p16a = _mm256_packs_epi32(i0, i1), p16b = _mm256_packs_epi32(i2, i3);
         __m256i p8 = _mm256_packs_epi16(p16a, p16b);
         p8 = _mm256_permutevar8x32_epi32(p8, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
-        int8_t *qb = q + (size_t)b * PN_QK;
         if (deinterleave) {
             /* [even lanes][odd lanes]: a byte-granularity shuffle inside each
              * 128-bit half, then one permute to bring the two halves' evens

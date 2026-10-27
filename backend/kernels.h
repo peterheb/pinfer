@@ -42,7 +42,11 @@ typedef struct {
 int  pn_k_act_deinterleave(uint32_t type, uint32_t T);
 
 /* Symmetric int8 quantisation of one row, per 32-value block:
- * q = round(x / d), d = max|x| / 127, sum = d * sum(q). n is a multiple of 32. */
+ * q = round(x / d), d = max|x| / 127, sum = d * sum(q). n is a multiple of 32.
+ * Where max|x| / 127 is not a normal float the block is zeros: every q 0,
+ * and d and sum 0 below FLT_MIN, NaN where the block holds a NaN or an
+ * infinity, so that every product with it is NaN and shows. Every backend
+ * writes these bits; kcheck holds them to backend/ref's. */
 void pn_k_quantize_row_i8(const float *x, int8_t *q, float *d, float *sum,
                           uint32_t n, int deinterleave);
 

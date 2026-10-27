@@ -20,6 +20,7 @@
 #include "kernels.h"
 
 #include <string.h>
+#include <float.h>
 #include <math.h>
 
 /* -------------------------------------------------------------- fp16 --- */
@@ -96,7 +97,16 @@ uint32_t pn_k_verify_by_row(void) { return 0; }
 /* Symmetric int8, one scale per 32 values. The rounding is nearest with ties
  * away from zero, which is what the ARM vcvta instruction does, so a tuned
  * backend and this one agree on the integers rather than merely on the floats
- * they come out as. */
+ * they come out as.
+ *
+ * A scale that is not a normal float makes the block zeros (kernels.h).
+ * Below FLT_MIN its reciprocal can overflow: with max|x| under about 2^-121,
+ * 1/d was infinity, and x * (1/d) a NaN or an infinity cast to int32_t,
+ * which C leaves undefined and which avx2 made -127 and NEON +127. A NaN or
+ * an infinity in the block makes d and sum NaN, so that the products show
+ * it: an activation gone NaN is a bug upstream, and a block of plain zeros
+ * would hide it for the rest of the model. The maximum here carries a NaN
+ * through as NEON's FMAX does. */
 void pn_k_quantize_row_i8(const float *x, int8_t *q, float *d, float *sum,
                           uint32_t n, int deinterleave) {
     uint32_t nb = n / PN_QK;
@@ -105,12 +115,17 @@ void pn_k_quantize_row_i8(const float *x, int8_t *q, float *d, float *sum,
         float amax = 0;
         for (int k = 0; k < PN_QK; k++) {
             float a = xb[k] < 0 ? -xb[k] : xb[k];
-            if (a > amax) amax = a;
+            if (a > amax || a != a) amax = a;
         }
         float dd = amax / 127.0f;
-        float id = dd != 0.0f ? 1.0f / dd : 0.0f;
-        int32_t qsum = 0;
         int8_t *qb = q + (size_t)b * PN_QK;
+        if (!(dd >= FLT_MIN && dd <= FLT_MAX)) {
+            memset(qb, 0, PN_QK);
+            d[b] = sum[b] = dd <= FLT_MAX ? 0.0f : NAN;
+            continue;
+        }
+        float id = 1.0f / dd;
+        int32_t qsum = 0;
         for (int k = 0; k < PN_QK; k++) {
             float v = xb[k] * id;
             int32_t r = (int32_t)(v + (v >= 0 ? 0.5f : -0.5f));

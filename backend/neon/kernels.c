@@ -39,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <float.h>
 #include <math.h>
 
 #include "pnf.h"
@@ -157,19 +158,23 @@ void pn_k_quantize_row_i8(const float *x, int8_t *q, float *d, float *sum,
                     v2 = vld1q_f32(v + 8),  v3 = vld1q_f32(v + 12),
                     v4 = vld1q_f32(v + 16), v5 = vld1q_f32(v + 20),
                     v6 = vld1q_f32(v + 24), v7 = vld1q_f32(v + 28);
-        /* FMAX propagates a NaN, where backend/ref's scalar `if (a > amax)`
-         * silently skips one and quantises the rest of the block as if it
-         * were not there. That is the one input on which the two backends
-         * disagree, and it is disagreed with on purpose: an activation that
-         * has gone NaN is a bug upstream, and a kernel that turns it into a
-         * block of zeros hides it for the whole rest of the model. */
+        /* FMAX propagates a NaN, as backend/ref's maximum does, so a block
+         * holding one comes out with d and sum NaN (kernels.h): an activation
+         * gone NaN is a bug upstream, and a block of plain zeros would hide
+         * it for the rest of the model. */
         float32x4_t mx = vmaxq_f32(
             vmaxq_f32(vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1)),
                       vmaxq_f32(vabsq_f32(v2), vabsq_f32(v3))),
             vmaxq_f32(vmaxq_f32(vabsq_f32(v4), vabsq_f32(v5)),
                       vmaxq_f32(vabsq_f32(v6), vabsq_f32(v7))));
         float dd = vmaxvq_f32(mx) / 127.0f;
-        float id = dd ? 1.0f / dd : 0.0f;
+        int8_t *qb = q + (size_t)b * PN_QK;
+        if (!(dd >= FLT_MIN && dd <= FLT_MAX)) {   /* zeros, as backend/ref */
+            memset(qb, 0, PN_QK);
+            d[b] = sum[b] = dd <= FLT_MAX ? 0.0f : NAN;
+            continue;
+        }
+        float id = 1.0f / dd;
         /* FCVTAS: round to nearest, ties away from zero — what the scalar
          * "add half and truncate" in backend/ref works out to. */
         int32x4_t i0 = vcvtaq_s32_f32(vmulq_n_f32(v0, id));
@@ -193,7 +198,6 @@ void pn_k_quantize_row_i8(const float *x, int8_t *q, float *d, float *sum,
         const int8x16_t floor127 = vdupq_n_s8(-127);
         lo = vmaxq_s8(lo, floor127);
         hi = vmaxq_s8(hi, floor127);
-        int8_t *qb = q + (size_t)b * PN_QK;
         if (deinterleave) {
             vst1q_s8(qb,      vuzp1q_s8(lo, hi));
             vst1q_s8(qb + 16, vuzp2q_s8(lo, hi));

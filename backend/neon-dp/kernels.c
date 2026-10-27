@@ -73,6 +73,7 @@
 #include <arm_neon.h>
 #include <stdlib.h>
 #include <string.h>
+#include <float.h>
 #include <math.h>
 
 #include "pnf.h"
@@ -506,7 +507,14 @@ void pn_k_quantize_row_i8(const float *x, int8_t *q, float *d, float *sum,
             vmaxq_f32(vmaxq_f32(vabsq_f32(v4), vabsq_f32(v5)),
                       vmaxq_f32(vabsq_f32(v6), vabsq_f32(v7))));
         float dd = vmaxvq_f32(mx) / 127.0f;
-        float id = dd ? 1.0f / dd : 0.0f;
+        int8_t *qb = q + (size_t)b * PN_QK;
+        /* FMAX carries a NaN to dd, as backend/ref's maximum does */
+        if (!(dd >= FLT_MIN && dd <= FLT_MAX)) {   /* zeros, as backend/ref */
+            memset(qb, 0, PN_QK);
+            d[b] = sum[b] = dd <= FLT_MAX ? 0.0f : NAN;
+            continue;
+        }
+        float id = 1.0f / dd;
         /* vcvta rounds to nearest with ties away from zero, which is what the
          * reference backend's "add half and truncate" works out to */
         int32x4_t i0 = vcvtaq_s32_f32(vmulq_n_f32(v0, id));
@@ -530,7 +538,6 @@ void pn_k_quantize_row_i8(const float *x, int8_t *q, float *d, float *sum,
         const int8x16_t floor127 = vdupq_n_s8(-127);
         lo = vmaxq_s8(lo, floor127);
         hi = vmaxq_s8(hi, floor127);
-        int8_t *qb = q + (size_t)b * PN_QK;
         if (deinterleave) {
             vst1q_s8(qb,      vuzp1q_s8(lo, hi));
             vst1q_s8(qb + 16, vuzp2q_s8(lo, hi));
