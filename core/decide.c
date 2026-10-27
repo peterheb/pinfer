@@ -58,6 +58,7 @@
  * "model", "input_tokens", "latency_ms"} with its answer() for each, to
  * four places (README "K2-Type-0.9B" lists the departures). */
 #include "decide.h"
+#include "libm.h"
 #include "unicode.h"
 #include "vision.h"   /* pn_image_resize */
 
@@ -866,7 +867,7 @@ static void readout(dq *q, const float *lg) {
         if (s > best) best = s;
     }
     double z = 0;
-    for (int i = 0; i < q->n; i++) z += (q->p[i] = exp(q->p[i] - best));
+    for (int i = 0; i < q->n; i++) z += (q->p[i] = pn_exp(q->p[i] - best));
     for (int i = 0; i < q->n; i++) q->p[i] /= z;
 }
 
@@ -874,7 +875,7 @@ static void readout(dq *q, const float *lg) {
 static void softmax(dq *q, const double *s) {
     double best = -INFINITY, z = 0;
     for (int i = 0; i < q->n; i++) if (s[i] > best) best = s[i];
-    for (int i = 0; i < q->n; i++) z += (q->p[i] = exp(s[i] - best));
+    for (int i = 0; i < q->n; i++) z += (q->p[i] = pn_exp(s[i] - best));
     for (int i = 0; i < q->n; i++) q->p[i] /= z;
 }
 
@@ -984,10 +985,14 @@ static void put_compact(pn_str *s, pn_json_doc *d, pn_json_node *v) {
     pn_str_free(&t);
 }
 
-/* A score's expected level, summed in api.py's order. */
+/* A score's expected level, summed in api.py's order. Each step is an fma,
+ * written out: as e += k * p, gcc kept the products and the sums apart and
+ * clang fused them, and the Linux build and the .exe differed in the last
+ * bit on 3 of the 1734 numbers d1-3b gave for 115 requests, every one of
+ * them a score (README, the Windows build). */
 static double expected(const dq *q) {
     double e = 0;
-    for (int k = 0; k < q->n; k++) e += k * q->p[k];
+    for (int k = 0; k < q->n; k++) e = fma((double)k, q->p[k], e);
     return e;
 }
 
@@ -1057,8 +1062,8 @@ static void put_r4(pn_str *s, double v) {
  * distance from the likeliest level over the widest it could be. Every
  * number to four places. */
 static double sum_i_p(const dq *q, int mode) {
-    double e = 0;
-    for (int i = 0; i < q->n; i++) e += q->p[i] * (mode < 0 ? i : abs(i - mode));
+    double e = 0;               /* in fmas, as expected() is and for its reason */
+    for (int i = 0; i < q->n; i++) e = fma(q->p[i], (double)(mode < 0 ? i : abs(i - mode)), e);
     return e;
 }
 

@@ -30,6 +30,7 @@
  */
 #include "pinfer.h"
 #include "kernels.h"
+#include "libm.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -545,7 +546,7 @@ static int two_stage(pn_ctx *c, const float *x, float *out) {
          * raw units: it bounds the sketch's error, which is raw, and the cap
          * is monotone, so it moves no row across the cutoff. */
         float cap = c->m->softcap;
-        if (cap > 0) best = cap * tanhf(best / cap);
+        if (cap > 0) best = cap * pn_tanhf(best / cap);
         /* against the best token as the sampler will weigh it: after its
          * penalties, if it has been generated before (the repetition penalty
          * moves a logit toward zero, the presence penalty down) */
@@ -554,10 +555,10 @@ static int two_stage(pn_ctx *c, const float *x, float *out) {
         float tail = 0;
         for (int k = b - 1; k >= 0; k--) {
             float e = lo + ((float)k + 0.5f) / inv;
-            if (cap > 0) e = cap * tanhf(e / cap);
+            if (cap > 0) e = cap * pn_tanhf(e / cap);
             float d = (e - best) / T;
             if (d < -40.0f) break;          /* e^-40 of a bin: nothing below counts */
-            tail += (float)hist[k] * expf(d);
+            tail += (float)hist[k] * pn_expf(d);
         }
         if (tail * (float)PN_HEAD_STRIDE > PN_HEAD_TAIL) { h->n_back++; return 0; }
     }

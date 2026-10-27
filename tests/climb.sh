@@ -13,7 +13,7 @@ HOST=$1; MODEL=$2; N=${3:-3}
 # one is the wrong architecture, and rsync would make it look newer than its
 # sources so `make` would not replace it.
 rsync -a --delete --exclude '*.o' --exclude '*.d' --exclude pinfer --exclude models \
-      --exclude tests/kcheck --exclude tests/membw --exclude tests/fp16check \
+      --exclude tests/kcheck --exclude tests/membw --exclude tests/fp16check --exclude tests/mathcheck \
       --exclude tests/chunkbench --exclude tests/streambw --exclude tests/attnbench \
       --exclude tests/gemvbench --exclude tests/rowbw --exclude tests/snapcheck \
       --exclude tests/jsoncheck --exclude tests/q4kbench --exclude tests/rowhole \

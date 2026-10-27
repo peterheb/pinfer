@@ -23,6 +23,7 @@
 #include "mdterm.h"
 #include "chat_tools.h"   /* pn_str */
 #include "decide.h"
+#include "libm.h"
 #include "os.h"
 
 #include <ctype.h>
@@ -775,7 +776,7 @@ static void show_alternatives(runner *r, const float *logits) {
     fprintf(stderr, "\n    ");
     for (int i = 0; i < k && idx[i] >= 0; i++)
         fprintf(stderr, "%s%s %.3f", i ? " | " : "",
-                pn_tok_piece(r->m->tok, idx[i]), expf(lp[i]));
+                pn_tok_piece(r->m->tok, idx[i]), pn_expf(lp[i]));
     fputc('\n', stderr);
     free(idx); free(lp);
 }
@@ -1745,8 +1746,8 @@ static int cmd_ppl(int argc, char **argv) {
     printf("source     : %s\n", src_name(m.hdr.quant_source));
     printf("tokens     : %d\n", n - 1);
     printf("mean nll   : %.4f nats\n", -mean);
-    printf("perplexity : %.4f\n", exp(-mean));
-    printf("bits/token : %.4f\n", -mean / log(2.0));
+    printf("perplexity : %.4f\n", pn_exp(-mean));
+    printf("bits/token : %.4f\n", -mean / pn_log(2.0));
     if (nll_out) {
         /* Per-position negative log-likelihood, so two models can be compared
          * pairwise. Independent perplexities on a few thousand tokens have a
@@ -1822,7 +1823,7 @@ static void print_top(pn_model *m, const float *logits, int k) {
     printf("%8s  %-24s %10s %10s %8s\n", "id", "piece", "logit", "logprob", "p");
     for (int i = 0; i < k && idx[i] >= 0; i++)
         printf("%8d  %-24s %10.4f %10.4f %8.5f\n", idx[i],
-               pn_tok_piece(m->tok, idx[i]), logits[idx[i]], lp[i], expf(lp[i]));
+               pn_tok_piece(m->tok, idx[i]), logits[idx[i]], lp[i], pn_expf(lp[i]));
     free(idx); free(lp);
 }
 
@@ -1835,7 +1836,7 @@ static void print_top_json(pn_model *m, const float *logits, int k, uint32_t pos
         printf("%s{\"id\":%d,\"piece\":\"", i ? "," : "", idx[i]);
         json_str(pn_tok_piece(m->tok, idx[i]));
         printf("\",\"logit\":%.6f,\"logp\":%.6f,\"p\":%.6g}",
-               logits[idx[i]], lp[i], (double)expf(lp[i]));
+               logits[idx[i]], lp[i], (double)pn_expf(lp[i]));
     }
     printf("]}");
     free(idx); free(lp);
@@ -2244,7 +2245,7 @@ static int cmd_rerank(int argc, char **argv) {
         pn_forward_rows(c, ids + k, (uint32_t)(n - k), rows, 2, lg);
         /* log-softmax over the two logits, then exp: one logistic on their
          * difference, in double because the gap runs to a dozen nats */
-        hits[i].score = 1.0 / (1.0 + exp((double)lg[0] - (double)lg[1]));
+        hits[i].score = 1.0 / (1.0 + pn_exp((double)lg[0] - (double)lg[1]));
         hits[i].idx = i;
         memcpy(prev, ids, (size_t)n * sizeof(int32_t));
         prev_n = n;

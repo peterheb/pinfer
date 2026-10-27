@@ -6,6 +6,8 @@
  * of the vocabulary more often than it has to.
  */
 #include "pinfer.h"
+#include "kernels.h"   /* pn_k_softmax_row */
+#include "libm.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +23,7 @@ struct pn_sampler {
     int32_t *hist;
     int      hist_n, hist_cap, hist_pos;
     cand    *buf;
+    float   *row;              /* fill_probs' softmax, the vocabulary long */
 
     /* The presence penalty is over the whole generation, so it is a count per
      * vocabulary id rather than a window. `seen_list` is the ids whose count
@@ -60,6 +63,7 @@ pn_sampler *pn_sampler_new(const pn_sampler_cfg *cfg, uint32_t vocab) {
     s->hist_cap = cfg->repeat_last_n > 0 ? cfg->repeat_last_n : 1;
     s->hist = pn_alloc((size_t)s->hist_cap * sizeof(int32_t));
     s->buf = pn_alloc((size_t)vocab * sizeof *s->buf);
+    s->row = pn_alloc((size_t)vocab * sizeof *s->row);
     s->seen = pn_alloc((size_t)vocab * sizeof(uint16_t));
     s->seen_list = pn_alloc((size_t)vocab * sizeof(int32_t));
     return s;
@@ -67,7 +71,7 @@ pn_sampler *pn_sampler_new(const pn_sampler_cfg *cfg, uint32_t vocab) {
 
 void pn_sampler_free(pn_sampler *s) {
     if (!s) return;
-    free(s->hist); free(s->buf); free(s->seen); free(s->seen_list); free(s);
+    free(s->hist); free(s->buf); free(s->row); free(s->seen); free(s->seen_list); free(s);
 }
 
 void pn_sampler_hold_repeat(pn_sampler *s, int hold) { s->hold_repeat = hold; }
@@ -123,9 +127,13 @@ void pn_sampler_rewind(pn_sampler *s) {
     s->undo_n = 0;
 }
 
+/* Ties go to the lower token id. Left equal, they would come out in whatever
+ * order the C library's qsort leaves equals, and the token a draw lands on
+ * would depend on it. */
 static int cmp_desc(const void *a, const void *b) {
-    float x = ((const cand *)a)->p, y = ((const cand *)b)->p;
-    return x < y ? 1 : (x > y ? -1 : 0);
+    const cand *x = a, *y = b;
+    if (x->p != y->p) return x->p < y->p ? 1 : (x->p > y->p ? -1 : 0);
+    return (x->i > y->i) - (x->i < y->i);
 }
 
 static void sift(cand *buf, uint32_t k, uint32_t root) {
@@ -153,21 +161,26 @@ static void select_topk(cand *buf, uint32_t n, uint32_t k) {
     }
 }
 
-/* the temperature-scaled softmax over the whole vocabulary */
+/* The temperature-scaled softmax over the whole vocabulary, on the backend's
+ * row softmax. This is the exponential a token takes for every entry of the
+ * vocabulary, so it wants the vector one, and no C library computes that:
+ * on avx2 every lane is the backend's own, so the .exe and Linux draw alike.
+ * core/libm.h's scalar exp would agree too, but is slower than glibc's expf
+ * on a Pi's cores, where this is faster than either (README, the Windows
+ * build). The kernel's exp pins anything under e^-87 rather than give 0, so
+ * a token masked to -inf (JSON mode, a tool call's grammar) is put back to
+ * 0: it must never be a candidate. */
 static void fill_probs(pn_sampler *s, const float *logits) {
     const uint32_t V = s->vocab;
     const float inv_t = 1.0f / s->cfg.temperature;
     float mx = logits[0];
     for (uint32_t i = 1; i < V; i++) if (logits[i] > mx) mx = logits[i];
-    float sum = 0;
+    for (uint32_t i = 0; i < V; i++) s->row[i] = (logits[i] - mx) * inv_t;
+    pn_k_softmax_row(s->row, V, 0.0f);
     for (uint32_t i = 0; i < V; i++) {
-        float p = expf((logits[i] - mx) * inv_t);
-        s->buf[i].p = p;
+        s->buf[i].p = logits[i] == -INFINITY ? 0.0f : s->row[i];
         s->buf[i].i = (int32_t)i;
-        sum += p;
     }
-    const float inv = 1.0f / sum;
-    for (uint32_t i = 0; i < V; i++) s->buf[i].p *= inv;
 }
 
 int32_t pn_sample(pn_sampler *s, float *logits) {
@@ -256,8 +269,8 @@ float pn_topk_logprobs(const float *logits, uint32_t vocab, int k, int32_t *idx,
     float mx = logits[0];
     for (uint32_t v = 1; v < vocab; v++) if (logits[v] > mx) mx = logits[v];
     double sum = 0;
-    for (uint32_t v = 0; v < vocab; v++) sum += exp((double)(logits[v] - mx));
-    float lse = mx + (float)log(sum);
+    for (uint32_t v = 0; v < vocab; v++) sum += pn_exp((double)(logits[v] - mx));
+    float lse = mx + (float)pn_log(sum);
 
     if (k > (int)vocab) k = (int)vocab;
     for (int i = 0; i < k; i++) idx[i] = -1;

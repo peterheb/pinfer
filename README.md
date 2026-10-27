@@ -189,23 +189,83 @@ rested before each run, read 405.7-409.4 tok/s tagged, and untagged 394.8
 and 406.2, with one more run at 184.2 that collapsed inside its prefill
 (`core/SCHED.md`).
 
-`make check` builds both `.exe` files whenever llvm-mingw is there. Under WSL
-it also runs the x64 one: kcheck, the Markdown renderer, snapshots, JSON mode
-and tool calls, one model each (`make check-win`, about a minute).
+`make check` builds both `.exe` files whenever llvm-mingw is there, so a
+Windows build that breaks fails it. Under WSL, `make check-win FULL=1`
+(which `make check-full` runs) also runs the x64 one: `tests/mathcheck`,
+kcheck, the Markdown renderer, snapshots, JSON mode and tool calls, one
+model each, in about a minute.
 
-The x64 `.exe` computes what the Linux avx2 build does, but not always to the
-last bit. Its C runtime's `expf` differs from glibc's by 1 ulp on about 0.07%
-of inputs, and attention's softmax calls it (`pn_k_softmax_row`). Measured
-2026-10-11 on the 9950X:
-- With that one call given `(float)exp((double)x)` on both systems, logits,
-  greedy answers and embeddings are byte-identical at every thread count.
-- As shipped, prefill logits are identical at 1, 4 and 8 threads and off by
-  up to 0.4 at 16, with the same argmax at every position.
-- Greedy answers matched on three of four models. SmolLM2-360M's turned at a
-  near-tie after a dozen tokens.
+The x64 `.exe` computes what the Linux avx2 build does, to the last bit.
+The same source does not get there alone, because C libraries round `exp`,
+`log` and `tanh` differently in the last place. On the inputs the engine
+gives them, the `.exe`'s C runtime (UCRT) and glibc disagree on 0.07% of
+`expf`, 0.50% of `exp`, 0.016% of `logf` and 1.6% of `tanhf`, and an ulp
+is enough where it meets a gate. Qwen3.5 and Spark scale each attention
+head by a sigmoid: at `b238028` the `.exe`'s Qwen3.5-0.8B and
+Spark-X2.5-1.7B logits differed from Linux's in 99.6% and 98.9% of values,
+by up to 0.445 and 0.481, and the argmax moved at 7 of 279 and 3 of 283
+positions.
 
-It is the fp32 rounding that the int8 rule leaves the float paths, and any
-other libm, macOS's included, can differ the same way.
+So the engine brings its own (`core/libm.h`): `exp` by Tang's table method,
+`log` in fdlibm's form and `tanh` from the two, all in double, with every
+product that meets a sum written as an `fma` so that no compiler is left to
+choose where to fuse. Against x86's long double, over the 4,278,190,082
+floats that are not NaN, its `expf` and `tanhf` round correctly on every
+one and its `logf` on all but 5, where glibc 2.43's `expf` misses on
+170,648, its `logf` on 416,908 and its `tanhf` on none
+(`tests/mathcheck --all`). `make check` runs `tests/mathcheck`, which holds
+the five functions to digests of 16.7 million float and 4.2 million double
+results. The desktop's gcc and clang, gcc 14 on a Pi 5 and a Pi 3, the
+Spark's gcc 13 and clang 18, a Mac's Apple clang 21 and the `.exe` all
+compute the same ones.
+
+Three smaller things go with it:
+- RoPE's tables stay on the C library's `pow`, `cos` and `sin`, which UCRT
+  and glibc compute alike: 0 of 88 million entries apart, over six bases,
+  three widths and 32,768 positions.
+- `decide`'s expected values summed `k * p`, which gcc vectorizes as a
+  multiply and an add and clang as a chain of fused ones, and 3 of d1-3b's
+  1,734 numbers came out 1e-16 apart. Each step is an `fma` now.
+- The sampler sorts with `qsort`, which leaves equal keys in whatever order
+  its C library's sort does. Ties go to the lower token id.
+
+The sampler's softmax took an `expf` for every token of the vocabulary, and
+on a board `core/libm.h`'s would have slowed it. In a loop shaped like it, a
+Pi 5 core takes 8.2 ns an element where glibc's `expf` takes 6.8, and a
+Pi 3 66.3 where glibc's takes 42.6; the Taylor series alone, with no table,
+took 13.2 and 109.6. (A 9950X core goes the other way, 1.6 against 2.1.) So
+the sampler moved instead to the backend's vector exponential
+(`pn_k_softmax_row`, which attention's softmax uses), which no C library
+computes and which beats both. One `pn_sample` on one core, over 248,070
+logits (Qwen3.5's vocabulary) shaped like a model's, at temperature 0.7 and
+top_p 0.95, the medians of four runs of 200 draws:
+
+| | before | after |
+|---|---:|---:|
+| Ryzen 9 9950X | 984-998 µs | 566-577 µs |
+| Pi 5 | 3,224-3,251 µs | 2,092-2,095 µs |
+| Pi 3 | 17,843-17,857 µs | 10,284-10,318 µs |
+
+Measured 2026-10-27 on the 9950X at 1, 8 and 16 threads, the Linux build
+and the `.exe` agree byte for byte on every output compared: prefill
+logits from seven files (SmolLM2-135M, LFM2.5-350M, Qwen3.5-0.8B,
+Granite 4.0-350m, Gemma 4 E2B, Llama-3.2-1B, Spark-X2.5-1.7B), embeddings
+from Qwen3-Embedding-0.6B and EmbeddingGemma, a Qwen3-Reranker-0.6B
+ranking, 235 `decide` answers from K2-Type-0.9B and d1-3b, and a greedy
+and a sampled turn from five models. On Linux the other five files'
+logits, both embedders and the reranker are unchanged. Qwen3.5's and
+Spark's logits move, and their nll does not: -0.0031% (t -0.16) and
++0.014% (t +1.08), paired over eight slices of up to 2,048 tokens. On a
+Pi 5, Qwen3.5-0.8B's prefill and decode read within their run-to-run
+spread before and after.
+
+That is x64. On arm64, macOS and a Linux board compute `core/libm.h` alike
+but not the rest, because `-ffp-contract=fast` lets gcc and clang each fuse
+a multiply into a following add where it chooses, and they choose
+differently. On one paragraph's logits the Spark's gcc 13 agrees with the
+Pi 5's gcc 14, its clang 18 does not, and a Mac's Apple clang 21 differs
+from both (`backend/neon-dp/CLIMB.md`, 2026-10-27). The arm64 `.exe` has not
+been compared.
 
 An earlier build of this port has run on Celeron N95 and N100 machines and on
 a Snapdragon 7c. The speed there has not been measured: the avx2 backend was

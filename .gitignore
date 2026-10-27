@@ -4,6 +4,7 @@
 /pinfer
 /models/
 /tests/fp16check
+/tests/mathcheck
 /tests/kcheck
 /tests/isabench
 /tests/membw

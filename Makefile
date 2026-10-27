@@ -294,7 +294,7 @@ win_arm64:
 # already take every model through the same code.
 WIN_MODELS := SNAP_MODELS=qwen3.5-0.8b.pnf JSON_MODELS="smollm2-360m.pnf qwen3.5-0.8b.pnf" \
               TOOL_MODELS=qwen3.5-0.8b.pnf
-WIN_TESTS := $(addprefix build/win_x64/tests/,fp16check.exe kcheck.exe mdcheck.exe \
+WIN_TESTS := $(addprefix build/win_x64/tests/,fp16check.exe mathcheck.exe kcheck.exe mdcheck.exe \
                snapcheck.exe headcheck.exe jsoncheck.exe toolcheck.exe decidecheck.exe)
 win_x64_check:
 	$(MAKE) CC=$(WIN_X64_CC) B=build/win_x64/ build/win_x64/pinfer.exe $(WIN_TESTS)
@@ -348,6 +348,12 @@ KCHECK_OBJ := $(addprefix $(B),core/util.o core/os_$(OS).o core/pool.o core/forw
 $(B)tests/fp16check$(EXE): tests/fp16check.c core/pnf.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/fp16check.c -lm
+
+# core/libm.h against the digests a Linux build computed: run wherever
+# `check` runs, and in the .exe, it is what says every platform's bits agree.
+$(B)tests/mathcheck$(EXE): tests/mathcheck.c core/libm.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/mathcheck.c $(LDFLAGS)
 
 $(B)tests/pnfcheck$(EXE): tests/pnfcheck.c core/pnf.c core/pnf.h core/tokdata.h
 	@mkdir -p $(dir $@)
@@ -532,8 +538,9 @@ check-full:
 # CPUID check (tests/isacheck.sh), read with the toolchain's own objdump.
 OBJDUMP ?= $(if $(filter win,$(OS)),$(subst clang,objdump,$(CC)),objdump)
 ISA_BIN := $(if $(filter avx2,$(BACKEND)),$(B)pinfer$(EXE) $(B)tests/kcheck$(EXE))
-check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/pnfcheck$(EXE) $(B)tests/kcheck$(EXE) $(B)tests/mdcheck$(EXE) $(B)tests/decidecheck$(EXE) $(ISA_BIN)
+check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/mathcheck$(EXE) $(B)tests/pnfcheck$(EXE) $(B)tests/kcheck$(EXE) $(B)tests/mdcheck$(EXE) $(B)tests/decidecheck$(EXE) $(ISA_BIN)
 	./$(B)tests/fp16check$(EXE)
+	./$(B)tests/mathcheck$(EXE)
 	./$(B)tests/pnfcheck$(EXE)
 	./$(B)tests/kcheck$(EXE)
 	./$(B)tests/mdcheck$(EXE)
@@ -1003,13 +1010,13 @@ check-native: check tests/membw
 remote:
 	@test -n "$(HOST)" || (echo "make remote HOST=<ssh host>"; exit 1)
 	rsync -a --delete --exclude '*.o' --exclude '*.d' --exclude pinfer --exclude models \
-	      --exclude .git --exclude tests/fp16check --exclude tests/kcheck --exclude tests/membw --exclude tests/snapcheck --exclude tests/resident ./ $(HOST):pinfer/
+	      --exclude .git --exclude tests/fp16check --exclude tests/mathcheck --exclude tests/kcheck --exclude tests/membw --exclude tests/snapcheck --exclude tests/resident ./ $(HOST):pinfer/
 	ssh $(HOST) 'cd pinfer && make -s && ./pinfer bench $(MODEL)'
 
 clean:
 	rm -f core/*.o core/*.d arch/*.o arch/*.d backend/*/*.o backend/*/*.d core/webpage.h \
 	      tests/kref.o tests/kref.d tests/kmodel.o tests/kmodel.d \
-	      pinfer tests/fp16check tests/kcheck tests/membw tests/snapcheck tests/headcheck tests/chunkbench tests/draftbench \
+	      pinfer tests/fp16check tests/mathcheck tests/kcheck tests/membw tests/snapcheck tests/headcheck tests/chunkbench tests/draftbench \
 	      tests/jsoncheck tests/toolcheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
 	      tests/isabench tests/resident tests/q4kbench tests/rowhole tests/pmu \
 	      tests/mdcheck tests/mdcheck-san tests/visenc tests/decidecheck tests/decidecheck-san

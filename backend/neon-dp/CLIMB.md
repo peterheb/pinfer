@@ -12116,3 +12116,35 @@ reads, SME2's four-vector forms, two tiles double-buffered) that came to
 SDOT's 1.5 T. It pays
 only where a drain is rarer: a scale per row, or blocks of 128 inputs or
 more, which q8_0 does not have.
+
+# 2026-10-27 — the conv's SiLU and the softmax's tail on core/libm.h's exp (pi5a)
+
+Hypothesis, written before the edit: `pn_k_conv_silu`'s lane-by-lane
+`expf` (both its groups of four and the channels past them) and
+`pn_k_softmax_row`'s scalar tail take `pn_expf` from core/libm.h in place
+of the platform's, so that the arm64 .exe and macOS compute what a Linux
+board does. It is not a speed change. The claim to test is that it costs
+no more than the run-to-run spread on Qwen3.5-0.8B and LFM2.5-350M, the two
+families with a conv, and that nll does not move: `pn_expf` is the
+correctly rounded expf on every float, where glibc's is off on 170,648 of
+them (tests/mathcheck --all).
+
+Not timed, and not kept. Before pricing it, the question it was for was
+asked end to end, and libm turned out not to be what makes a Mac's bits
+differ from a Pi's:
+
+- tests/mathcheck's five digests (core/libm.h over 16.7 million floats or
+  4.2 million doubles each) are the desktop's on pi5a (gcc 14.2), on the
+  Mac (Apple clang 21) and on the Spark (gcc 13 and clang 18).
+- Logits of a 1,226-byte paragraph at four threads, this edit and
+  core/libm.h in, on smollm2-135m, lfm2.5-350m and qwen3.5-0.8b: the
+  Spark's gcc 13 build writes pi5a's gcc 14 bytes on all three, its clang
+  18 build other bytes on all three, and the Mac a third set. The Mac
+  differed from pi5a on all seven files tried, before the edit and after.
+
+So the compilers differ. The build's -ffp-contract=fast lets each fuse a
+multiply into a following add wherever it chooses, and they do not choose
+alike: core/decide.c had one such sum that gcc and clang compiled
+differently on x86 too. Until that is settled the edit buys a Mac nothing
+and moves every file's bits on a Pi, so it waits for that question.
+core/libm.h went in without it.

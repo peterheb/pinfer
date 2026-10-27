@@ -16,6 +16,7 @@
  */
 #include "pinfer.h"
 #include "kernels.h"
+#include "libm.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,8 +26,8 @@
 
 /* ----------------------------------------------------------- numerics -- */
 
-/* exact float sigmoid, matching a numpy reference's expf path */
-static inline float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
+/* the float sigmoid, on core/libm.h's exp */
+static inline float sigmoidf(float x) { return 1.0f / (1.0f + pn_expf(-x)); }
 
 /* The sum of squares is accumulated in double. It costs nothing - one norm is
  * `hidden` adds against a matmul's millions - and it makes the norm the one
@@ -2093,8 +2094,8 @@ static void delta_heads(void *ud, uint32_t h0, uint32_t h1) {
             for (uint32_t t = 0; t < n; t++) {
                 /* softplus, by the identity that keeps a large argument finite */
                 float x = j->a[(size_t)(t0 + t) * nv + h] + dt_b;
-                float sp = x > 20.0f ? x : logf(1.0f + expf(x));
-                decay[t] = expf(decay_a * sp);
+                float sp = x > 20.0f ? x : pn_logf(1.0f + pn_expf(x));
+                decay[t] = pn_expf(decay_a * sp);
                 beta[t]  = sigmoidf(j->b[(size_t)(t0 + t) * nv + h]);
             }
             pn_k_delta_chunk(S, dk, dv, n,
@@ -2434,7 +2435,7 @@ void pn_forward_rows(pn_ctx *c, const int32_t *tokens, uint32_t n,
         double s = 0;
         for (uint32_t k = 0; k < m->hidden; k++) s += (double)c->wrow[k] * c->xn[k];
         out[i] = (float)s;
-        if (m->softcap > 0) out[i] = m->softcap * tanhf(out[i] / m->softcap);
+        if (m->softcap > 0) out[i] = m->softcap * pn_tanhf(out[i] / m->softcap);
     }
 }
 
@@ -2492,8 +2493,8 @@ void pn_forward_logprobs(pn_ctx *c, const int32_t *tokens, const int32_t *target
             float mx = lg[0];
             for (uint32_t v = 1; v < m->vocab; v++) if (lg[v] > mx) mx = lg[v];
             double sum = 0;
-            for (uint32_t v = 0; v < m->vocab; v++) sum += exp((double)(lg[v] - mx));
-            out[done + t] = (lg[target[done + t]] - mx) - (float)log(sum);
+            for (uint32_t v = 0; v < m->vocab; v++) sum += pn_exp((double)(lg[v] - mx));
+            out[done + t] = (lg[target[done + t]] - mx) - (float)pn_log(sum);
         }
         done += T;
     }
