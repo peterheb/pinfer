@@ -378,7 +378,9 @@ class Model:
         torch.backends.cudnn.allow_tf32 = False
         self.torch = torch
         self.device = device
-        self.tok = AutoTokenizer.from_pretrained(hf_dir)
+        # the tokenizer is tokenizer.json alone: a checkpoint that ships
+        # modeling code (LFM3-VL) would otherwise stop here to ask
+        self.tok = AutoTokenizer.from_pretrained(hf_dir, trust_remote_code=False)
         # loaded straight onto the device: a float32 4B is 18 GB, more than the host may spare;
         # through the host when the venv has no accelerate, which device_map needs
         dt = {"f32": torch.float32, "bf16": torch.bfloat16}[dtype]

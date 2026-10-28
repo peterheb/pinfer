@@ -21,7 +21,7 @@ and produces a `.pnf`, which the engine mmaps and uses in place.
 
 | | |
 |---|---|
-| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5, Spark-X2.6), `lfm2` (LFM2 / LFM2.5, LFM2.5-VL, LFM3), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E4B, EmbeddingGemma 2's text encoder), `cohere` (North-Micro-Vision) |
+| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5, Spark-X2.6), `lfm2` (LFM2 / LFM2.5, LFM2.5-VL, LFM3, LFM3-VL), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E4B, EmbeddingGemma 2's text encoder), `cohere` (North-Micro-Vision) |
 | backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `avx2` (x86-64 with AVX2 + FMA), `ref` (scalar C, any POSIX host) |
 | weight types | `q4_0`, `q4_1`, `q4_k`, `q6_k`, `q8_0`, `f32` |
 
@@ -376,6 +376,7 @@ both columns.
 | LFM2.5-VL-1.6B, **`q4_k`** from bf16 ◆, image tower `q8_0` | 1224 MB, 458 MB of it the image tower | 762.3 MB | 130.1 tok/s | 16.5 tok/s | 17.7 tok/s |
 | LFM2.5-VL-3B, **`q4_k`** from bf16 ◆, image tower `q8_0` | 2221 MB, 458 MB of it the image tower | 1753.1 MB | 53.3 tok/s | 7.5 tok/s | 7.9 tok/s |
 | North-Micro-Vision, **`q4_k`** from bf16 ◇, image tower `q8_0` | 1917 MB, 584 MB of it the image tower | 1327.4 MB | 86.6 tok/s | 9.2 tok/s | 10.7 tok/s |
+| LFM3-VL-2B, **`q6_k`**, `w_gate`, `conv_in` and `wq` at `q4_k`, + imatrix ✧, image tower `q8_0` | 1476 MB, 202 MB of it the image tower | 1264.2 MB | 84.6 tok/s | 8.8 tok/s | 9.4 tok/s |
 
 Spark-X2.6-4B (`q4_k`, 2676 MB, 2672.9 MB read a token: X2.5-4B's bytes
 exactly) has no row on this board yet.
@@ -410,6 +411,17 @@ those three and not with the column: its 1137.9 MB a token at 9.85 tok/s is
 11.2 GB/s, 97% of that board's two-reader line, where the three read
 90–95%. Prefill moved less, and both ways: −12.5% on LFM2.5's `q4_0`, −2.8%
 and +3.9% on the two K-quant files, which are LFM3's kind.
+
+✧ **LFM3-VL-2B's row is `pi5a` too**, the ✦ board, on 2026-10-28 with
+tree `cc31630`, on the ◆ rows' protocol: page cache dropped and the file
+read once, one discarded run, then the median of three `bench --image
+--no-warm --draft 0 -c 2048`; 0x0 and 2400 MHz at both ends, 66.4 °C at
+most, spread 1.5% on prefill and 0.9% on decode and in the last column.
+So it compares with LFM3-1.7B's row, not with the `pi5c` rows: its
+1264.2 MB a token at 8.82 tok/s is 11.2 GB/s, 96% of that board's
+two-reader line. A 1024 x 768 photograph is 1.49 s to encode and 4.4 s
+to the first token
+([the measurement](#lfm3-vl-2b-measured-on-what-it-is-for)).
 
 ★ **Gemma 4 E2B's row is the file shipped since 2026-10-17** (`w_gate` back
 at `q6_k`, [why](#gemma-4-e2bs-text-chosen-again-after-a-picture)), on
@@ -840,6 +852,7 @@ formats read at two cores is not the instrument it was.
 | Ryzen 9 9950X | `avx2` | LFM2.5-1.2B QAD q4_0 | 2584 tok/s | 92.3 tok/s |
 | Ryzen 9 9950X | `avx2` | Spark-X2.5-1.7B q6_k | 1334 tok/s | 44.3 tok/s |
 | Ryzen 9 9950X | `avx2` | LFM3-1.7B q4_k+im | 1591 tok/s | 56.4 tok/s |
+| Ryzen 9 9950X | `avx2` | LFM3-VL-2B, q6_k with three classes at q4_k, +im | 1506 tok/s | 52.6 tok/s |
 
 The first three Ryzen rows are 2026-10-22 on tree `1984b5c` (`pinfer bench -t 16 --draft 0`,
 one warm-up then seven `--no-warm` runs, medians; prefill ranges within 3% of
@@ -849,7 +862,11 @@ here; through the two-stage head (`decode (prose)`) the three read 117.4,
 protocol, its prefill 1.5% under to 1.0% over the median and decode 3.7%
 under to 1.6% over, 60.6 tok/s through the two-stage head; the LFM2.5 and
 Spark files beside it in that window read 2550 / 90.6 and 1293 / 43.3 tok/s,
-1-3% under their rows. Prefill is about twice the 2026-10-03 rows (1516, 1165
+1-3% under their rows. LFM3-VL-2B's row is the same day on tree `cc31630`,
+the same protocol with `--image`, its prefill 3.8% under to 1.9% over the
+median and decode 3.6% under to 1.3% over, 55.2 tok/s through the
+two-stage head; LFM3-1.7B beside it read 1581 / 57.7, within 2.3% of its
+row. Prefill is about twice the 2026-10-03 rows (1516, 1165
 and 706 tok/s) with decode level. Two steps account for most of it: `VPDPBUSD`
 picked at startup (15-23% here, see the VNNI paragraph under the backends)
 and, on a CPU with AVX512-VNNI, a sixteen-row zmm prompt panel (21-38% by
@@ -998,7 +1015,7 @@ recipe. The card asks for no penalty; the engine was adding one. Since
 vLLM apply when nobody asks, so what every card's numbers were measured
 under), and it reaches only a file from before that date that carries no
 `gen.repeat`. A penalty applies where a card asks for one: LFM2.5's 1.05,
-the 2.6B's 1.1 and LFM3's 1.1. The thirty-five chat files as they ship,
+the 2.6B's 1.1 and LFM3's 1.1. The thirty-six chat files as they ship,
 read back with `pinfer info`; `·` is a value the card does not name and the
 engine leaves off, and the last column says where the numbers came from:
 
@@ -1021,6 +1038,7 @@ engine leaves off, and the last column says where the numbers came from:
 | lfm2.5-vl-3b | 0.2 | · | 50 | · | 0 | 1 | same | card, 'Generation parameters', text |
 | lfm2.5-vl-450m | 0.1 | · | · | 0.15 | 0 | 1.05 | same | card, 'Generation parameters', text |
 | lfm3-1.7b | 0.1 | · | 50 | · | 0 | 1.1 | same | card, 'Sampling parameters', General row |
+| lfm3-vl-2b | 0.1 | · | 50 | · | 0 | 1.1 | same | card, 'Sampling parameters' |
 | llama-3.2-1b | 0.6 | 0.9 | · | · | 0 | 1 | same | generation_config.json |
 | llama-3.2-3b | 0.6 | 0.9 | · | · | 0 | 1 | same | generation_config.json |
 | minicpm5-1b | 0.7 | 0.95 | · | · | 0 | 1 | temp 0.9, top_p 0.95 | card's sampling table |
@@ -1692,7 +1710,7 @@ belongs: the embedder recalls at one pass over the corpus, the reranker reads
 each pair and decides, and in the demo it pulls the refund answer from
 0.53 against 0.44 by cosine to 0.82 against 0.25.
 
-**Images** (Qwen3.5, Gemma 4 E2B and E4B, LFM2.5-VL and North-Micro-Vision,
+**Images** (Qwen3.5, Gemma 4 E2B and E4B, LFM2.5-VL, LFM3-VL and North-Micro-Vision,
 a file converted with its vision tower; EmbeddingGemma 2 embeds them,
 below). `--image photo.jpg` on the command line, `/image photo.jpg` in a chat for the next
 turn, OpenAI `image_url` parts on `/v1/chat/completions`, and an attach
@@ -1902,6 +1920,13 @@ default. Its checkpoint's processor allows 16384, and on the 419 questions
 photograph is 6.8 s to the first token, 4.1 s of it the encode, against
 0.47 s on the desktop
 ([the measurement](#north-micro-vision-measured-on-what-it-is-for)).
+
+LFM3-VL-2B's tower is LFM3's own block on a picture: eight layers of a
+depthwise 3 x 3 convolution over the patch grid among six of attention,
+sized by Qwen's rule at the same 256-token default. It is the quick one to
+encode: on pi5a a 1024 x 768 photograph takes 1.49 s and the first token
+4.4 s, and at `--image-tokens 1024` the scenes' text gains 15 points for
+16.2 s ([the measurement](#lfm3-vl-2b-measured-on-what-it-is-for)).
 
 **Image embeddings** (EmbeddingGemma 2 converted with its tower). `pinfer
 embed model.pnf --image photo.jpg` is one vector for the picture, in the
@@ -3706,6 +3731,265 @@ here do not:
 2026-10-24: the desktop for the answers, the nll and the desktop times;
 pi5c and the GB10 for theirs.
 
+### LFM3-VL-2B, measured on what it is for
+
+Liquid AI's LFM3-VL-2B (created 2026-10-19, LFM Open License v1.0) is a
+1.9B chat model that reads pictures: LFM3's text model under a 164M tower
+and a 25M projector of its own. It converts with its tower into one file,
+`lfm2` with a `v.*` run. arch/lfm2.c is the text block, as for LFM3-1.7B,
+and `v.tower 1` names the tower: arch/lfm2_lfm3_vision.c, where tower 0 is
+LFM2.5-VL's SigLIP2. The checkpoint reads video too; pinfer takes images
+only.
+
+**Its text half is not LFM3-1.7B.** It has the 1.7B's shape and config, but
+matrix by matrix the cosine between the flattened bf16 weights is
+0.36–0.94 against LFM3-1.7B (0.67–0.91 for most classes, 0.45 for the token
+table), where the 1.7B against its own base reads 0.80–0.99 (0.93). So
+the text is quantized here from bf16, at the type its own measurement
+chose. The tokenizer is the 1.7B's without its two audio tokens, and the
+chat template is the 1.7B's, byte for byte, so `template-check` on
+LFM3-1.7B covers it: 27 cases, 8 with pictures, 0 mismatches with
+thinking off and on. The Jinja writes a picture as
+`<|vision_start|><|image|><|vision_end|>` in a turn of any role, and joins
+a tool result's parts with a newline, a picture's included. The card has
+it reason before it answers; pinfer reasons when asked (`--think`), as for
+every file with a switch, and every measurement below has thinking off.
+
+**The tower is LFM3's block on a picture**, 14 layers of 1024:
+
+- **Every layer** is `x += op(op_norm x); x += w_down(silu(w_gate h) *
+  w_up h)` with `h = ffn_norm x`, RMSNorms (eps 1e-5) and no biases, the
+  MLP 2560 wide.
+- **Six are attention** (layers 2, 4, …, 12): 16 query heads over 8 KV
+  heads of 64, q and k RMS-normed per head, then turned by Qwen3.5's
+  tower's 2D rotation at θ 1e6 (pairs 0–15 by row, 16–31 by column).
+  Every patch sees every patch.
+- **Eight are a convolution** (0, 1, 3, …, 13): one matmul makes B, C and
+  x, 1024 each, then `out(C * conv(B * x))`, where `conv` is a depthwise
+  3 x 3 over the patch grid with zeros past its edge. A patch reads its
+  neighbours' `B * x`, so every patch's B, C and x are made before any
+  patch convolves, as every patch's K and V are stored before any attends;
+  a conv layer is core/vision.c's two passes with the convolution where
+  the attention was (`pn_vit_conv2d`).
+- **In front:** a linear patch embedding with no bias, then an RMSNorm.
+- **Behind:** Qwen3.5's merger, a LayerNorm (eps 1e-6) over each patch,
+  each 2 x 2 group read as one row of 4096, then fc1 (4096), GELU and fc2
+  (2048), with biases.
+
+The processor is Qwen2-VL's: 32-pixel cells under the budget
+(`smart_resize`, bicubic), mean and std 0.5, 64 tokens at least, no tiles.
+A picture's tokens take the next positions in line, 1-D, between
+`<|vision_start|>` and `<|vision_end|>`.
+
+**The patch kernel keeps both temporal slices** of the checkpoint (a
+video's two frames, 1.6M weights), and a still goes in as its processor
+lays it out, the frame in both. Summed at load into one 768-wide kernel,
+the picture would be cut once, as Qwen3.5's converter sums it, but the
+exact sum is an f32 kernel: on pi5a the 234-token photograph is cut and
+embedded in 21 ms as two frames against 39 summed (12.6 ms of int8 matmul
+against 31.8 of f32), and the desktop is even.
+
+**The checks:**
+
+- **The reference** (tools/pinfer_tools/ref_lfm3_vision.py, float64)
+  against the checkpoint's own Lfm3VlVisionModel and
+  Lfm3VlMultiModalProjector in fp32, on its processor's pixels: within
+  1.7e-6 to 2.8e-5 relative on the CPU (`tests/visionenc.py`) and 3.6e-6
+  to 4.9e-5 on the GPU, three synthetic pictures and the photograph at 256
+  and 1024 tokens. The checkpoint's code needs transformers 5.21; 5.17
+  cannot import it.
+- **The pixels:** 0.23–0.75% of values one level off the processor's (two
+  at most). Its torchvision resize rounds Pillow's filter differently; at
+  1024 tokens the photograph's are the same bytes.
+- **The engine's f32 tower** against the reference with the engine's
+  roundings: the patches and the digest exact, the merged rows within
+  3.1e-5 to 6.9e-5 (|d|/|x|, three pictures).
+- **The text half:** the f32 file's logits against `ref_lfm2` on the bf16
+  checkpoint within 0.0077 over 14 positions, the same top token at all 14;
+  the shipped file on fp32 activations (`PN_NO_I8=1`) against `ref_lfm2`
+  on its own weights within 0.0037 over the same 14, the same top token at
+  all 14.
+- **The anchor.** On transformers' own answers (below), the f32 file reads
+  +0.00% against transformers' nll of them (+0.00002 nats, t 1.41): 2.3e-4
+  a token on average and 2.2e-2 at worst, over 14,085 tokens. Greedy,
+  it gives transformers' fp32 answer word for word on all 419 questions;
+  with the `q8_0` tower, on 414 (0 lost, 1 gained).
+- **The tokenizer** (`tests/tokcheck.py --fuzz 2000`, against the
+  checkpoint's tokenizer.json): 0 mismatches over 3527 strings, and 0 of
+  its 122215 vocabulary entries off, the file carrying
+  `tok.ignore_merges 1`.
+- **Malformed files** (`tests/recipecheck.py --lfm3vl`): 20 bad tower
+  params and tensors, each refused at load with its reason.
+
+**The method** is LFM2.5-VL's
+([above](#lfm25-vl-measured-on-what-it-is-for)): transformers' fp32
+answers to the 220 images at temperature 1, from the engine's pixels at
+256 tokens, 14,085 answer tokens (it answers in fewer words than the
+others: 23,596 for LFM2.5-VL-1.6B); paired nll with t over the images; the
+text rows hold the tower at `q8_0`; right is greedy over the 419 questions,
+lost and gained against the f32 text for text rows and against
+transformers' fp32 for tower rows. Two things differ:
+
+- **The tower rows hold the text at `q8_0`, not f32.** An f32-text file is
+  7.1 GB, one per rung, and on the f32 tower `q8_0` text reads as the f32
+  text after a picture (+0.10%, t 1.36).
+- **Text without a picture** is six 2048-position windows of the design
+  brief, `SPEC.md`, cut at line ends, t over the windows (df 5); LFM3-1.7B
+  was measured on it too. WikiText-2 is left out: it is the importance
+  matrix's corpus (its first 16384 tokens), and on other passages of it
+  the matrix's builds read better than the f32 itself.
+
+The times are pi5a's, LFM3-1.7B's board (the ✦ note: it reads 11.6
+GB/s at two readers where pi5c reads 13.3), performance governor, 0x0 and
+2400 MHz throughout, 68.1 °C at most: the 1024 x 768 photograph at 234
+tokens, encode the best of five `tests/visenc`, and decode and the first
+token the median of three `pinfer bench --image --no-warm --draft 0 -c
+2048` after a cold, discarded one.
+
+**The tower:**
+
+| tower | nll vs f32 tower | t | scene text | ocr | lost / gained | tower | Pi 5 encode |
+|---|---|---|---|---|---|---|---|
+| `f32` | | | | | 0 / 1 | 757.5 MB | 7.96 s |
+| **`q8_0`** (ships) | **+0.28%** | 3.42 | +0.30% | +0.94% | 1 / 1 | **201.5 MB** | **1.49 s** |
+| `q6_k` | +0.73% | 3.47 | +0.65% | +1.99% | 1 / 2 | 155.7 MB | 1.68 s |
+| `q4_k` | +13.54% | 5.10 | +7.68% | +60.20% | 9 / 8 | 106.9 MB | 1.58 s |
+
+**The tower ships `q8_0`**, on the rule's exception, as Qwen3.5's do: only
+the f32 tower reads as f32, and `q8_0` costs 0.28% (t 3.42) for an encode
+5.3 times faster on a Pi 5 in a quarter of the bytes. `q6_k` costs more
+and is slower. `q4_k` breaks the rendered text: the OCR ladder's answers
+cost 60%, and the photographs 5.9%. Greedy, the same `q4_k` tower loses 9
+answers and gains 8, two of the losses on the OCR ladder: 419 questions
+resolve less than the nll does.
+
+**The text:**
+
+| text | after a picture | t | brief | t | right | lost / gained | text | Pi 5 decode | to the first token |
+|---|---|---|---|---|---|---|---|---|---|
+| `f32` | | | | | 83.5% | | 6915 MB | | |
+| `q8_0` | +0.20% | 2.64 | −0.39% | −1.67 | 83.3% | 1 / 0 | 1839 MB | 6.1 tok/s | 4.2 s |
+| `q6_k` | +0.49% | 2.92 | +2.55% | 3.05 | 83.1% | 2 / 0 | 1421 MB | 7.9 tok/s | 4.5 s |
+| `q6_k`, `w_gate` at `q4_k` | +1.83% | 5.28 | +4.40% | 3.91 | | | 1323 MB | | |
+| the same, +im | +1.84% | 6.36 | +0.07% | 0.19 | | | 1323 MB | | |
+| `q6_k`, `w_gate`, `conv_in` and `wq` at `q4_k` | +2.20% | 5.69 | +6.12% | 2.99 | | | 1269 MB | | |
+| **the same, +im** (ships) | **+2.14%** | 8.10 | **−1.15%** | −1.11 | 83.3% | 3 / 2 | **1269 MB** | **8.8 tok/s** | **4.4 s** |
+| `q4_k`, `wo`, `wk` and `conv_out` at `q6_k`, +im | +3.68% | 8.86 | | | | | 1172 MB | | |
+| `q4_k`, `wo` at `q6_k`, +im | +4.17% | 7.36 | | | | | 1155 MB | | |
+| `q4_k` | +5.27% | 11.79 | +6.20% | 2.56 | 83.1% | 3 / 1 | 1143 MB | | |
+| `q4_k`+im | +5.01% | 8.69 | −4.09% | −2.13 | 82.8% | 5 / 2 (0.45) | 1143 MB | 9.8 tok/s | 4.4 s |
+| `q8_0`, fp32 activations: the null | −0.08% | −0.84 | +0.00% | 0.00 | | | | | |
+
+"+im" is the importance matrix, 32 x 512 tokens of WikiText-2's test set
+through `ref_lfm2` on the bf16 checkpoint's text half. After a picture it
+moves no build by more than 0.25% (|t| 0.55 at most). On the brief it
+moves every build down, by 4.3 to 10.3 points, and every build with it
+reads at or under the f32, `q4_k`+im 4.09% under (t −2.13), though after
+a picture that build costs 5.01%. So the brief cannot rank the matrix's
+builds, and the decision is the pictures': their answers are the f32's
+own samples, and over its own samples a build's nll above the f32's
+estimates KL(f32 ‖ build), which no build can beat. What the brief does
+say is that the shipped text costs no more there than the f32's own
+(−1.15%, t −1.11), where the same recipe on the scale search alone reads
++6.12%. The null,
+the same `q8_0` weights on fp32 activations, reads as the int8 ones on
+both, so the int8 path costs nothing here.
+
+**Where `q4_k` costs**, each class alone at `q4_k` with the rest at
+`q6_k`, against the `q6_k` text, after a picture:
+
+| class | costs | t | saves | | class | costs | t | saves |
+|---|---|---|---|---|---|---|---|---|
+| `wo` | +2.27% | 4.16 | 11.9 MB | | `wk` | +0.38% | 1.73 | 3.0 MB |
+| `w_gate` | +1.33% | 3.15 | 97.3 MB | | `conv_in` | +0.26% | 1.30 | 42.2 MB |
+| `w_up` | +1.33% | 6.25 | 97.3 MB | | `wq` | +0.21% | 1.36 | 11.9 MB |
+| `conv_out` | +0.52% | 2.36 | 14.1 MB | | all seven, `q4_k` | +4.75% | 10.78 | 277.6 MB |
+
+(`wv` and `w_down` are at `q6_k` in every `q4_k` build, as everywhere
+here.) The costs do not add. Alone they sum to 6.30% where all seven
+together cost 4.75%. Against the f32 text, `q4_k` reads +5.27%, and `wo`,
+the dearest alone, buys back 1.27 points of it when only `wo` goes back to
+`q6_k` (+4.00%), not 2.27, and 1.38 with `wk` and `conv_out` too
+(+3.89%), both on the scale search alone; on the matrix those two read
++4.17% and +3.68%. What is left is the MLP: with `w_gate` and `w_up` both
+at `q4_k` no build here comes under 3.68%. So one of the two stays at
+`q6_k`, and it is `w_up`: alone they cost the same, but `w_up`'s is at
+t 6.25 and more than twice `w_gate`'s on the scenes (+2.89% against
++1.13%). `conv_in` and `wq` are the next cheapest bytes and go down with
+`w_gate`: 54 MB for 0.30 points after a picture (+1.84% with `w_gate`
+alone, +2.14% with all three, both on the matrix).
+
+**The text ships `q6_k` with `w_gate`, `conv_in` and `wq` at `q4_k`, on
+the importance matrix**, 1475.7 MB: the smallest build under about 3%
+after a picture (+2.14%, t 8.10). It reads 151 MB a token less than
+`q6_k` (1264.2 against 1415.5) and decodes at 8.8 tok/s on pi5a against
+7.9, 9.4 against 8.4 through the two-stage head (+12% each, the bytes'
+ratio), and a picture's first token comes in 4.4 s against 4.5. It gets
+83.3% of the questions right: the f32 text's 83.5% within a question (3
+lost, 2 gained), and what the all-f32 file gets, 83.3%, transformers' own
+answer on every question. The answers cannot rank these builds: every one is
+within three questions of the f32 text's 350, and no sign test goes under
+p 0.45. What is left at `q6_k` either crosses the line or is the dearest
+per byte: `w_up` (with it at `q4_k` too, +3.68%) and `wo`, `wk` and
+`conv_out`, 29 MB together, 2% of the file. `q4_k`+im is 126 MB smaller
+and costs 5.01% after a picture, 6.02% on the scenes.
+
+**The budget.** The default is 256 tokens, as for every tower here. The
+checkpoint's processor allows 16384, every picture at its own size up to
+that, and the card says it reads pictures "at native resolution".
+Transformers' fp32 greedy answers to the 419 questions, from pinfer's
+pixels at each budget, and the photograph's encode and prefill on pi5a
+(the `q6_k` text, best of three `tests/visenc --prefill`):
+
+| budget | right | photo | scene text | ocr | chart | doc | screen | lost / gained against 256 (p) | Pi 5, the 1024 x 768 photograph |
+|---|---|---|---|---|---|---|---|---|---|
+| **256** (ships) | **83.3%** | 89.2% | 62.8% | 85.0% | 95.8% | 92.5% | 73.2% | | **4.4 s** (234 tokens: 1.49 encode + 2.87 prefill) |
+| 576 | 85.2% | 88.3% | 74.4% | 85.0% | 95.8% | 92.5% | 73.2% | 4 / 12 (0.077) | 10.8 s (540: 4.06 + 6.75) |
+| 1024: no picture in the set scaled down | 85.9% | 88.3% | 78.2% | 85.0% | 95.8% | 92.5% | 73.2% | 5 / 16 (0.027) | 16.2 s (768: 6.56 + 9.69) |
+
+Only the scenes move. The set's photographs (COCO, 640 x 480 at most)
+are near 256 tokens already, and the OCR ladder, charts, documents and
+screens are the same pixels at every budget. The scenes' text is where a
+bigger picture pays: 15 questions gained and 3 lost at 1024, 15.4 points
+of scene text, and the only budget gain here that clears p 0.05 overall.
+It costs 3.7 times the wait on a Pi 5, and every 4:3 photograph over
+about 590 x 440 is cut down at 256, a phone's included. So the default
+stays 256, as LFM2.5-VL's did against a similar gain from its tiles, and
+`--image-tokens 1024` is for the user who knows the picture holds text to
+read, which is the decision the flag was made for.
+
+**Against the others of its size**, transformers fp32, the same 419
+questions at 256 tokens (the other three rows are North's table,
+[above](#north-micro-vision-measured-on-what-it-is-for)):
+
+| model | right | photo | scene text | ocr | chart | doc | screen: dialogs | terminals |
+|---|---|---|---|---|---|---|---|---|
+| LFM3-VL-2B | 83.3% | 89.2% | 62.8% | 85.0% | 95.8% | 92.5% | 32 / 32 | 9 / 24 |
+| North-Micro-Vision | 80.4% | 89.2% | 66.7% | 87.5% | 87.5% | 88.7% | 32 / 32 | 1 / 24 |
+| Qwen3.5-2B | 88.1% | 90.0% | 75.6% | 87.5% | 88.9% | 90.6% | 32 / 32 | 23 / 24 |
+| LFM2.5-VL-1.6B | 85.4% | 86.7% | 71.8% | 95.0% | 95.8% | 86.8% | 32 / 32 | 13 / 24 |
+
+At 256 tokens it reads the documents best of the four and the charts as
+well as LFM2.5-VL-1.6B, and the scenes' text worst; at 1024 its scene
+text is 78.2%, past all three at 256. It is not ahead of LFM2.5-VL-1.6B
+overall, which has 300M fewer parameters. Where it is ahead is the wait:
+its tower encodes the photograph in 1.49 s on pi5a, where so400m takes
+5.52 s on pi5c, the faster board, so a picture's first token comes in
+4.4 s against 7.4.
+
+**On the desktop** (Ryzen 9 9950X, avx2, 16 threads; one warm-up, then
+the median of seven `bench --image --no-warm --draft 0 -c 2048`), the
+shipped file prefills at 1506 tok/s and decodes at 52.6, 55.2 through the
+two-stage head, and the photograph is 111 ms to encode (14 blocks of 7.0
+ms, best of three `tests/visenc`) and 0.3 s to the first token. Prefill
+ranged 3.8% under to 1.9% over its median, decode 3.6% under to 1.3%
+over. Beside it, LFM3-1.7B read 1581 / 57.7 / 60.9 tok/s, within 2.3% of
+its row of the same day, and LFM2.5-VL-1.6B's so400m encoded the same
+photograph in 293 ms.
+
+2026-10-28: the desktop for the answers, the nll and the desktop times,
+pi5a for the Pi times.
+
 ### d1-3B, a decision model: the spike
 
 Liquid AI's d1-3B (2026-10-07, licence lfm1.0) is LFM2.5-VL-3B
@@ -4317,6 +4601,7 @@ measured, the smaller taken wherever it costs under about 3%:
 | K2-Horizon-7B | new, 2026-10-20 | **`q4_k`+im 5840.1** | +1.53% | 2.98 | `q6_k`+im 7389.4, −0.03% (t −0.09) — too much file for an 8 GB board; `q8_0` 9568.8 |
 | MiMo-V2.6-Distill-Qwen-9B | new, 2026-09-22 | **`q4_k` 5754.0** | +1.96% | 1.88 | `q6_k` 7374.4, −0.05% — 8 GB board only; no qwen35 imatrix |
 | LFM3-1.7B | new, 2026-10-28 | **`q4_k`+im 1147.9** | +2.53% vs f32, over 45056 positions | 16.78 | `q6_k`+im 1425.5, +0.25%; the vendor's QAD-Q4_0 1047.6, +4.96% ([below](#lfm3-17b-where-the-vendors-qad-file-is-not-the-one-to-repack)) |
+| LFM3-VL-2B | new, 2026-10-28 | **`q6_k`, `w_gate`, `conv_in` and `wq` at `q4_k`, +im, 1475.7** (202 MB of it the tower) | +2.14% vs f32 text, after a picture | 8.10 | `q6_k` 1627.1, +0.49%; `q4_k`+im 1349.5, +5.01% ([above](#lfm3-vl-2b-measured-on-what-it-is-for)) |
 
 "+im" is the importance matrix, and it reached every llama-arch model up to
 SmolLM3-3B: all of them under 2.5% at 4.5 bits, each smaller than the promoted
@@ -4879,6 +5164,8 @@ the int8 path disabled, so the only thing under test is the arithmetic:
 | engine vs the checkpoint's own modeling code, LFM3-1.7B (701 positions, past its 256-position window; fp32, f32 file) | 2.1e-2 |
 | numpy reference vs the checkpoint's own modeling code, LFM3-1.7B (701 positions) | 7e-5 |
 | engine vs numpy reference, LFM3-1.7B (the shipped `q4_k` file, the same 701 positions) | 1.5e-2 |
+| engine vs numpy reference on the bf16 checkpoint, LFM3-VL-2B's text (the f32 file, 14 positions) | 7.7e-3 |
+| engine vs numpy reference, LFM3-VL-2B (the shipped file, the same 14 positions) | 3.7e-3 |
 
 The reference takes `--hf-config <checkpoint>` to build the RoPE band from the
 checkpoint rather than from the `.pnf` it is checking, which is the difference
@@ -5039,7 +5326,7 @@ part on the work of the Independent JPEG Group. The header of
   text and images. The 26B-A4B has not been
   converted: `arch/gemma4.c` has no experts. Their audio towers are not
   converted.
-- Images for Qwen3.5, Gemma 4, LFM2.5-VL and North-Micro-Vision, as JPEG,
+- Images for Qwen3.5, Gemma 4, LFM2.5-VL, LFM3-VL and North-Micro-Vision, as JPEG,
   PNG or binary PPM (the page at `/` converts anything else the browser
   shows); one frame each, no video. No audio, no draft model (prompt lookup
   is the speculation here). `json_schema` is enforced for the keywords JSON
