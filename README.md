@@ -1146,6 +1146,29 @@ enough (1425 tokens on LFM3, 1470 on LFM2.5-2.6B) to leave its answer 75 and
 30 tokens before the cap. On LFM3's four open prompts (a recipe, an
 explanation, a trip plan, a story) neither rule looped or mixed scripts.
 
+**top_p is a share of the top k.** With both set, the nucleus is top_p of
+what the k most likely hold, the distribution renormalised over them, as
+transformers, vLLM and llama.cpp all apply it, and nothing past the k is
+ever drawn (`pn_sample`, held by `tests/samplecheck.c` to a table of
+transformers' own distributions that `tests/sampleref.py` writes). Before
+2026-10-28 pinfer measured top_p against the whole vocabulary, and where the
+k held less than that it searched past them. Nine files set both: Gemma 4
+E2B and E4B and Nemotron 3.5 Bolt at top_k 64, North-Micro-Vision, MiMo and
+Qwen3.5 at 20 (the 0.8B and 2B only when reasoning). On Qwen3.5-0.8B with
+`--think` at its card's settings, four prompts (a story, 17 × 23, a trip
+plan, an explanation for a child) and 2400 draws on the 9950X, the top 20
+held less than 0.95 at 742 of them (31%), and the old rule drew from past
+the 20 about 4.2% of the time, some 25 tokens of a 600-token block. Gemma 4
+E2B's top 64 held at least 0.95 at all 1600 of its draws on the same
+prompts (median 1.0000), and its seeded answer was the same bytes under
+both rules. With no top_k and no top_p, the candidates are now the whole
+vocabulary down to min_p, as transformers draws, where they were the 1024
+most likely. No shipped file asks for that: LFM2.5-VL's min_p 0.15 at
+temperature 0.1 ends well inside the 1024, and those files draw as before.
+Seeded 160-token answers from LFM2.5-350M, Llama-3.2-1B, Qwen3.5-0.8B
+without reasoning, LFM2.5-VL-450M and SmolLM2-360M, and greedy Granite
+4.0-1b's, are the same bytes under both rules.
+
 **Reasoning has a budget.** `--think-budget N` (`think_budget` on a request)
 closes the block for the model after N reasoning tokens with the phrasing
 Qwen documents for it, and the answer follows. On a terminal the reasoning is

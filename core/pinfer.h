@@ -906,6 +906,11 @@ float pn_sampler_tail_temp(const pn_sampler *s, float *repeat, float *presence);
  * block's state before each draw; the reason and the numbers are there. */
 void pn_sampler_hold_repeat(pn_sampler *s, int hold);
 int32_t     pn_sample(pn_sampler *s, float *logits);
+/* The distribution pn_sample draws from, without the draw: its n candidates,
+ * written up to `cap` of them, with probabilities that sum to 1. The penalties
+ * change `logits` in place, as in pn_sample. tests/samplecheck.c holds it to
+ * transformers. */
+uint32_t    pn_sampler_dist(pn_sampler *s, float *logits, int32_t *id, float *p, uint32_t cap);
 void        pn_sampler_accept(pn_sampler *s, int32_t tok);
 /* Undo up to PN_CHUNK accepts: both the repetition ring and the presence
  * counts return to what they were at the mark. Speculative decoding drafts a

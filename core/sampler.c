@@ -81,7 +81,8 @@ float pn_sampler_tail_temp(const pn_sampler *s, float *repeat, float *presence) 
     *repeat = c->repeat_penalty;
     *presence = c->presence_penalty;
     if (c->temperature <= 0.0f) return 0.0f;
-    if (c->top_k > 0 && c->top_p >= 1.0f) return 0.0f;
+    /* a top_k as wide as the vocabulary is no cap: pn_sample draws from all of it */
+    if (c->top_k > 0 && (uint32_t)c->top_k < s->vocab && c->top_p >= 1.0f) return 0.0f;
     return c->temperature;
 }
 
@@ -185,7 +186,11 @@ static void fill_probs(pn_sampler *s, const float *logits) {
     }
 }
 
-int32_t pn_sample(pn_sampler *s, float *logits) {
+/* What a draw is taken from, left in s->buf[0..n) with n returned: the
+ * penalties, then the temperature and the cuts, in the order transformers'
+ * generate() applies them, and tests/samplecheck.c holds it to a table of
+ * what transformers does. Greedy leaves the one best token. */
+static uint32_t shape(pn_sampler *s, float *logits) {
     const uint32_t V = s->vocab;
 
     /* The repetition penalty moves a logit once for each distinct id in the
@@ -199,7 +204,7 @@ int32_t pn_sample(pn_sampler *s, float *logits) {
      * with no stray close, per occurrence against once per id: LFM3-1.7B
      * 1/8 against 7/8 with --think and 4/8 against 8/8 without, LFM2.5-2.6B
      * 2/8 against 7/8; LFM3's four open prompts looped in neither (README,
-     * "Reasoning and the repetition penalty"). Each logit is still moved by
+     * "The penalty counts an id once"). Each logit is still moved by
      * one division or one multiplication, in the ring's order, so the .exe
      * and Linux draw alike. Finding the first copy is a scan of the window
      * before it, 256 x 255 / 2 comparisons a draw at most, against the
@@ -231,46 +236,84 @@ int32_t pn_sample(pn_sampler *s, float *logits) {
         float bv = logits[0];
         for (uint32_t i = 1; i < V; i++)
             if (logits[i] > bv) { bv = logits[i]; best = (int32_t)i; }
-        return best;
+        s->buf[0].p = 1.0f;
+        s->buf[0].i = best;
+        return 1;
     }
 
     fill_probs(s, logits);
 
-    /* Narrow to a working set before sorting: 1024 entries cover nucleus
-     * sampling at any sane top_p. */
-    uint32_t k = (s->cfg.top_k > 0 && (uint32_t)s->cfg.top_k < V)
-                     ? (uint32_t)s->cfg.top_k : 1024;
+    /* A top_k is a cap: nothing past the k most likely is ever drawn. With
+     * none, the 1024 most likely are only where the search starts, enough
+     * for nucleus sampling at any sane top_p, and it widens below when they
+     * are not. */
+    const int capped = s->cfg.top_k > 0 && (uint32_t)s->cfg.top_k < V;
+    uint32_t k = capped ? (uint32_t)s->cfg.top_k : 1024;
     if (k > V) k = V;
     select_topk(s->buf, V, k);
     qsort(s->buf, k, sizeof *s->buf, cmp_desc);
     uint32_t n = k;
 
     if (s->cfg.top_p < 1.0f) {
+        /* top_p is a share of what top_k left, the distribution renormalised
+         * over those k as transformers, vLLM and llama.cpp all have it before
+         * they cut. Taken as a share of the whole vocabulary instead, a
+         * nucleus the k could not hold sent the search past them: Qwen3.5-0.8B
+         * reasoning at its card's top_k 20 and top_p 0.95 drew from past the
+         * 20 about 4.2% of the time (README, "top_p is a share of the top k"). */
+        float want = s->cfg.top_p;
+        if (capped) {
+            float mass = 0;
+            for (uint32_t i = 0; i < n; i++) mass += s->buf[i].p;
+            want *= mass;
+        }
         float acc = 0;
         uint32_t i = 0;
-        for (; i < n; i++) { acc += s->buf[i].p; if (acc >= s->cfg.top_p) { i++; break; } }
-        if (i == n && acc < s->cfg.top_p && n < V) {
-            /* the head did not hold top_p of the mass (a very flat
+        for (; i < n; i++) { acc += s->buf[i].p; if (acc >= want) { i++; break; } }
+        if (!capped && i == n && acc < want && n < V) {
+            /* the 1024 did not hold top_p of the mass (a very flat
              * distribution): fall back to an exact full sort */
             fill_probs(s, logits);
             qsort(s->buf, V, sizeof *s->buf, cmp_desc);
             acc = 0;
-            for (i = 0; i < V; i++) { acc += s->buf[i].p; if (acc >= s->cfg.top_p) { i++; break; } }
+            for (i = 0; i < V; i++) { acc += s->buf[i].p; if (acc >= want) { i++; break; } }
         }
         n = i;
+    } else if (!capped && n < V
+               && !(s->cfg.min_p > 0.0f && s->buf[n - 1].p < s->cfg.min_p * s->buf[0].p)) {
+        /* No top_k and no top_p, and no min_p that ends inside the 1024:
+         * every id down to min_p is a candidate, as transformers draws. They
+         * stay in id order, because a draw needs no order and sorting the
+         * vocabulary is the O(V log V) this file avoids. */
+        float thr = s->cfg.min_p * s->buf[0].p;
+        fill_probs(s, logits);
+        n = 0;
+        for (uint32_t i = 0; i < V; i++)
+            if (s->buf[i].p > 0.0f && s->buf[i].p >= thr) s->buf[n++] = s->buf[i];
+        return n;
     }
 
     /* min_p is a floor relative to the best candidate rather than a share of
      * the mass: on a confident distribution it keeps one or two tokens where
      * top_p would still admit a long tail, and on a flat one it keeps many.
-     * Both cutoffs are prefixes of the same sorted list, so the order the two
-     * are applied in does not matter. */
+     * It comes after top_p, as in transformers; a floor relative to the best
+     * is the same before or after a renormalisation, so only top_p's share
+     * depends on the order, and vLLM, which applies min_p first, can cut a
+     * nucleus shorter when both are set. */
     if (s->cfg.min_p > 0.0f && n > 1) {
         float thr = s->cfg.min_p * s->buf[0].p;
         uint32_t i = 1;
         while (i < n && s->buf[i].p >= thr) i++;
         n = i;
     }
+    return n;
+}
+
+int32_t pn_sample(pn_sampler *s, float *logits) {
+    uint32_t n = shape(s, logits);
+    /* greedy takes no number from the generator, so what a seeded run draws
+     * later does not depend on how many greedy steps came before */
+    if (s->cfg.temperature <= 0.0f) return s->buf[0].i;
 
     float tot = 0;
     for (uint32_t i = 0; i < n; i++) tot += s->buf[i].p;
@@ -280,6 +323,17 @@ int32_t pn_sample(pn_sampler *s, float *logits) {
         if (r <= acc) return s->buf[i].i;
     }
     return s->buf[n ? n - 1 : 0].i;
+}
+
+uint32_t pn_sampler_dist(pn_sampler *s, float *logits, int32_t *id, float *p, uint32_t cap) {
+    uint32_t n = shape(s, logits);
+    float tot = 0;
+    for (uint32_t i = 0; i < n; i++) tot += s->buf[i].p;
+    for (uint32_t i = 0; i < n && i < cap; i++) {
+        id[i] = s->buf[i].i;
+        p[i] = s->buf[i].p / tot;
+    }
+    return n;
 }
 
 /* The top k with their log-probabilities, shared by `logits`, `--show-top` and

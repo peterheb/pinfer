@@ -380,8 +380,10 @@ $(B)tests/mdcheck$(EXE): tests/mdcheck.c core/mdterm.c core/mdterm.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(INC) -o $@ tests/mdcheck.c core/mdterm.c
 
-# The repetition penalty on its own: a sampler, a fixed logit vector and a
-# history, no model. The backend comes along for the softmax pn_sample calls.
+# The sampler with no model: the repetition penalty on its own, then the
+# distribution of every case in tests/sample/golden.txt against
+# transformers' (tests/sampleref.py wrote it). The backend comes along for
+# the softmax pn_sample calls.
 $(B)tests/samplecheck$(EXE): tests/samplecheck.c $(B)core/sampler.o $(KCHECK_OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/samplecheck.c $(B)core/sampler.o $(KCHECK_OBJ) $(LDFLAGS)
@@ -562,7 +564,7 @@ check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/mathcheck$(EXE) $(B)te
 	./$(B)tests/pnfcheck$(EXE)
 	./$(B)tests/kcheck$(EXE)
 	./$(B)tests/mdcheck$(EXE)
-	./$(B)tests/samplecheck$(EXE)
+	./$(B)tests/samplecheck$(EXE) tests/sample/golden.txt
 	./$(B)tests/decidecheck$(EXE) tests/decide/golden.jsonl tests/decide/golden-k2type.jsonl
 	@for b in $(ISA_BIN); do sh tests/isacheck.sh $$b $(OBJDUMP) || exit 1; done
 

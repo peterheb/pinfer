@@ -1,7 +1,7 @@
 # tests
 
 Every check here exists because something was once wrong and nothing printed
-it. `make check` runs the ones that fit on a host: the three C checks always,
+it. `make check` runs the ones that fit on a host: the C checks always,
 and the Python ones when a Python with `tokenizers` and `transformers` and the
 matching checkpoints are on the machine. On a board with nothing but gcc the
 Python half prints a line saying what it skipped and `make check` still
@@ -35,6 +35,18 @@ once, that a failed write latches, that controls and malformed UTF-8 come out
 as `?` with only the renderer's own SGR left, and that a line start or link
 longer than its buffer comes out as written. `make check-md-sanitize` runs it
 under ASan and UBSan.
+
+**`samplecheck.c`** — the sampler (`core/sampler.c`). The repetition penalty
+on its own, as an equality: each id in the window moves once, however often
+it is there. Then `sample/golden.txt`, sixteen cases of a logit vector, a
+history and settings with the distribution transformers draws from for
+them, written by `sampleref.py` with transformers' own processors (vLLM's
+formula for the presence penalty, which transformers lacks). Five model
+cards' settings, the cases where pinfer's search goes past the 1024 most
+likely, masked ids and greedy. Each must give the same candidates, each
+probability within 2e-5, and 500 of pn_sample's draws that all land on
+them. With the cut as it was before 2026-10-28, top_p against the whole
+vocabulary and no widening past the 1024, six of the sixteen fail.
 
 ## Pictures: Pillow, and no model
 
