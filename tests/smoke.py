@@ -317,10 +317,25 @@ def decide_checks(pinfer, model, recipe=1):
                "questions": {"red": {"type": "noul", "instructions": "Is the picture mostly red?"}},
                "assets": {"pic-1": {"type": "image", "format": "png",
                                     "data_base64": base64.b64encode(png(320, 320, (220, 20, 20))).decode()}}}
+        if recipe == 3:   # d1-2B's typed answers read off the same picture, in api.py's shapes
+            pic["questions"].update({
+                "where": {"type": "box", "instructions": "Where is the red?"},
+                "all": {"type": "boxes", "instructions": "Every red patch.", "max": 2},
+                "share": {"type": "number", "instructions": "How much of it is red?", "range": [0, 1], "step": 0.1},
+                "colours": {"type": "choice", "multiple": True, "instructions": "Which colours are in it?",
+                            "criteria": {"red": None, "blue": None}}})
         code, body = http(url, "/v1/systemone", pic)
         try:
+            a = json.loads(body)["answers"] if code == 200 else None
             ok = code == 422 and "reads text only" in body if recipe == 2 else \
-                code == 200 and json.loads(body)["answers"]["red"]["noul"] > 0.5
+                code == 200 and a["red"]["noul"] > 0.5
+            if recipe == 3:
+                ok = ok and (list(a["where"]) == ["type", "box", "found", "confidence"]
+                             and list(a["all"]) == ["type", "boxes", "count", "at_least", "presence"]
+                             and len(a["all"]["presence"]) == 2
+                             and list(a["share"]) == ["type", "number", "interval", "unit"]
+                             and list(a["colours"]) == ["type", "choices", "probabilities"]
+                             and "red" in a["colours"]["choices"])
         except Exception:
             ok = False
         report("/v1/systemone, a picture", None if ok else "%d %s" % (code, body[:160]))
@@ -329,7 +344,9 @@ def decide_checks(pinfer, model, recipe=1):
                  422, "boxes"),
                 ("unreferenced asset 400", dict(pic, state="no reference here"), 400, "pic-1") if recipe != 2
                 else ("an asset 422", dict(pic, state="no reference here"), 422, "text only"),
-                ("no questions 422", {"state": "x", "questions": {}}, 422, "questions")):
+                ("no questions 422", {"state": "x", "questions": {}}, 422, "questions")) + ((
+                ("a read 422", {"state": "x", "questions": {"a": {"type": "text", "instructions": "Who?"}}},
+                 422, "pointer head"),) if recipe == 3 else ()):
             code, body = http(url, "/v1/systemone", req)
             ok = code == status and text in body and '"error"' in body
             report(what, None if ok else "%d %s" % (code, body[:160]))

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""A decision file's decide.* params and head, and a file's max_seq_len and
-tok.ignore_merges, refused at load.
+"""A decision file's decide.* params, head and calibration, and a file's
+max_seq_len and tok.ignore_merges, refused at load.
 
 pn_model_load reads all of them before any kernel runs: a recipe that is not
-1 or 2, or not a whole number; a recipe-2 file with no marks or pointer head,
+1 to 3, or not a whole number; a recipe-2 file with no marks or pointer head,
 or with marks outside the vocabulary, a head of the wrong shape or a
-temperature that is no positive number; a context length past INT_MAX
+temperature that is no positive number; a recipe-3 file whose set size,
+codes or picture cap are out of range, or whose decide.calibration is
+missing or malformed; a context length past INT_MAX
 less a chunk (the engine counts positions in int); and an ignore_merges that
 is no flag, or is set on Gemma's character-level BPE. This makes one copy of a
 small chat file, rewrites one of its params in place for each case and checks
@@ -18,13 +20,19 @@ With --cohere, North-Micro-Vision's file the same way: its DeepStack params
 and heads, and a DeepStack merger's tensor. With --lfm3vl, LFM3-VL-2B's: the
 tower it names, its key/value heads, its layer kinds and convolution, its
 frames, activation and merger epsilon, and its tensors' names, shapes and
-types. Standard library only; about a second on the desktop.
+types. With --set, d1-2B's: its set size, codes and picture cap, and its
+calibration (the decide.calibration metadata, rewritten in place to the same
+length): missing, truncated, a NaN, 1e999, a table of 65 knots, knots out of
+order, per-bucket temperatures (docs/MEMORY_SAFETY.md's malformed-input
+cases; tests/decidecheck.c takes pn_decide_calibration through 40 more).
+Standard library only; about a second on the desktop.
 
     python3 tests/recipecheck.py models/smollm2-135m.pnf [--marked models/k2-type-0.9b.pnf]
         [--cohere models/north-micro-vision.pnf] [--lfm3vl models/lfm3-vl-2b.pnf]
-        [--pinfer ./pinfer]
+        [--set models/d1-2b.pnf] [--pinfer ./pinfer]
 """
 import argparse
+import json
 import os
 import shutil
 import struct
@@ -53,6 +61,23 @@ def tables(path):
     ts = {struct.unpack_from("<64s", traw, DESC * i)[0].rstrip(b"\0").decode(): toff + DESC * i
           for i in range(nt)}
     return ps, ts, data_off, meta_off, meta_size
+
+
+def meta_value(path, key):
+    """The file offset and length of metadata `key`'s value (pnf.meta_blob:
+    key\\0value\\0 pairs), or None."""
+    _, _, _, meta_off, meta_size = tables(path)
+    with open(path, "rb") as f:
+        f.seek(meta_off)
+        blob = f.read(meta_size)
+    at = 0
+    while at < len(blob):
+        kz = blob.index(b"\0", at)
+        vz = blob.index(b"\0", kz + 1)
+        if blob[at:kz] == key.encode():
+            return meta_off + kz + 1, vz - kz - 1
+        at = vz + 1
+    return None
 
 
 def put(path, at, key, kind, raw):
@@ -120,6 +145,7 @@ def main():
     ap.add_argument("--marked", help="a recipe-2 decision file (K2-Type)")
     ap.add_argument("--cohere", help="North-Micro-Vision's file, tower and all")
     ap.add_argument("--lfm3vl", help="LFM3-VL-2B's file, tower and all")
+    ap.add_argument("--set", help="a recipe-3 decision file (d1-2B)")
     ap.add_argument("--pinfer", default="./pinfer")
     a = ap.parse_args()
     p, _, _, _, _ = tables(a.model)
@@ -129,7 +155,9 @@ def main():
         return 0
     u = lambda v: struct.pack("<I", v)
     cases = [
-        ("recipe 3", p[spare], param("decide.recipe", U32, u(3)), "decision recipe 3"),
+        ("recipe 4", p[spare], param("decide.recipe", U32, u(4)), "decision recipe 4"),
+        # recipe 3 on a file with no set size, codes, cap or calibration
+        ("recipe 3, no set", p[spare], param("decide.recipe", U32, u(3)), "missing param 'decide.set_size'"),
         ("recipe 0", p[spare], param("decide.recipe", U32, u(0)), "decision recipe 0"),
         ("recipe 1.5", p[spare], param("decide.recipe", F32, struct.pack("<f", 1.5)), "is not a u32"),
         ("recipe -1", p[spare], param("decide.recipe", I32, struct.pack("<i", -1)), "is negative"),
@@ -293,6 +321,51 @@ def main():
             ]
             bad += cases_on(v, a.pinfer, lc, "lfm3vl", tok)
             total += len(lc)
+        if a.set:
+            e = os.path.join(d, "e.pnf")
+            sparse_copy(a.set, e)
+            r = run(a.pinfer, e)
+            if r.returncode != 0:
+                print("FAIL the sparse copy of %s does not load: %r" % (a.set, r.stderr[-300:]))
+                return 1
+            ep, _, _, _, _ = tables(e)
+            at, n = meta_value(e, "decide.calibration")
+            key_at = at - len("decide.calibration") - 1
+            with open(e, "rb") as f:
+                f.seek(at)
+                cal = f.read(n)
+            # each the same length as the calibration it replaces, so the
+            # metadata table keeps its shape; JSON reads the spaces after it
+            same = lambda b: (at, b + b" " * (n - len(b)))
+            dv = repr(json.loads(cal)["default"]).encode()   # the temperature as it is written
+            knots = lambda m: ",".join("[%g,%g]" % (i / m, i / m) for i in range(m)).encode()
+            sc = [
+                ("set size 1", ep["decide.set_size"], param("decide.set_size", U32, u(1)),
+                 "decide.set_size 1 is not in 2..128"),
+                ("set size 129", ep["decide.set_size"], param("decide.set_size", U32, u(129)),
+                 "decide.set_size 129 is not in 2..128"),
+                ("codes 3", ep["decide.codes"], param("decide.codes", U32, u(3)),
+                 "decide.codes 3 is neither scheme 1 nor 2"),
+                ("no picture cap", ep["decide.max_pixels"], param("decide.max_pixels", U32, u(0)),
+                 "decide.max_pixels is 0"),
+                ("no set size", ep["decide.set_size"], param("decide.set_sizX", U32, u(16)),
+                 "missing param 'decide.set_size'"),
+                ("no bos", ep["tok.bos"], param("tok.boX", I32, struct.pack("<i", 0)), "needs tok.bos"),
+                ("no calibration", key_at, b"decide.calibratioX", "needs decide.calibration"),
+                ("calibration truncated", *same(cal[:n // 2]), "decide.calibration: invalid JSON"),
+                ("calibration NaN", *same(cal.replace(dv, b"NaN".ljust(len(dv)), 1)),
+                 "decide.calibration: invalid JSON"),
+                ("calibration 1e999", *same(cal.replace(dv, b"1e999".ljust(len(dv)), 1)),
+                 "a number too large to be finite"),
+                ("a 65-knot table", *same(b'{"default":1,"temperatures":{},"tables":{"box":[' + knots(65) + b"]}}"),
+                 "table \"box\" is not a list of 1 to 64 knots"),
+                ("knots out of order", *same(b'{"default":1,"temperatures":{},"tables":{"box":[[0.5,0.5],[0.4,0.6]]}}'),
+                 "table \"box\": knots out of order"),
+                ("a temperature per bucket", *same(b'{"default":1,"temperatures":{"noul":2},"tables":{}}'),
+                 "temperatures must be {}"),
+            ]
+            bad += cases_on(e, a.pinfer, sc, "set")
+            total += len(sc)
     print("recipecheck: %d of %d refused at load" % (total - bad, total))
     return 1 if bad else 0
 

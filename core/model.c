@@ -7,6 +7,7 @@
  * board share one copy of the weights.
  */
 #include "pinfer.h"
+#include "decide.h"   /* pn_decide_calibration */
 #include "os.h"
 #include "tokdata.h"
 #include "vision.h"
@@ -407,6 +408,34 @@ static void bind_decide(pn_model *m, const char *path) {
     m->dec.bk     = pn_bind_vector(m, "decide.k_b", m->dec.dim);
 }
 
+/* A recipe-3 decision file's set size, option codes, picture cap and
+ * calibration (core/decide_set.c). The calibration is the one part kept as
+ * metadata rather than params: a temperature and nine tables of knots are a
+ * structure, and a param is one scalar. Kept as the JSON calibration.py
+ * loads, its numbers also stay the float64s the reference reads, where an
+ * f32 would round each by up to 6e-8 (well under the forward pass's own
+ * noise, so that is the lesser reason). It is file-derived input like any
+ * other (docs/MEMORY_SAFETY.md): pn_decide_calibration parses it strictly,
+ * bounds every table and refuses what is not calibration.json's shape. */
+static void bind_set(pn_model *m, const char *path) {
+    if (m->bos_id < 0) pn_die("%s: a recipe-3 decision file needs tok.bos", path);
+    m->dec.set_size = pn_param_u32(m, "decide.set_size");
+    m->dec.codes = pn_param_u32(m, "decide.codes");
+    m->dec.max_pixels = pn_param_u32(m, "decide.max_pixels");
+    /* attention.py: a recorded set size is 2 to TRAINED_SET_SIZE, 128 */
+    if (m->dec.set_size < 2 || m->dec.set_size > 128)
+        pn_die("%s: decide.set_size %u is not in 2..128", path, m->dec.set_size);
+    if (m->dec.codes != 1 && m->dec.codes != 2)
+        pn_die("%s: decide.codes %u is neither scheme 1 nor 2", path, m->dec.codes);
+    if (!m->dec.max_pixels) pn_die("%s: decide.max_pixels is 0", path);
+    const char *cal = pn_model_meta(m, "decide.calibration");
+    if (!cal) pn_die("%s: a recipe-3 decision file needs decide.calibration", path);
+    char why[200];
+    m->dec.cal = pn_alloc(sizeof *m->dec.cal);
+    if (pn_decide_calibration(cal, m->dec.cal, why, sizeof why))
+        pn_die("%s: decide.calibration: %s", path, why);
+}
+
 void pn_model_load(pn_model *m, const char *path) {
     memset(m, 0, sizeof *m);
     m->mem_avail = pn_os_mem_available();          /* before the file: pinfer.h */
@@ -440,13 +469,14 @@ void pn_model_load(pn_model *m, const char *path) {
     if (m->n_layers > PN_MAX_LAYERS)
         pn_die("%s: %u layers, this build holds %u", path, m->n_layers, PN_MAX_LAYERS);
     /* A decision model's prompt is one of core/decide.c's recipes: 1, d1's
-     * (prefix), or 2, K2-Type's (marked). Any other value, or one that is no
-     * whole number, is refused here, at load, before a request's pictures are
-     * decoded and encoded for a file that could not answer them
-     * (docs/MEMORY_SAFETY.md: unknown enums are load errors). */
+     * (prefix), 2, K2-Type's (marked), or 3, d1-2B's (a set,
+     * core/decide_set.c). Any other value, or one that is no whole number, is
+     * refused here, at load, before a request's pictures are decoded and
+     * encoded for a file that could not answer them (docs/MEMORY_SAFETY.md:
+     * unknown enums are load errors). */
     m->dec.recipe = pn_has_param(m, "decide.recipe") ? pn_param_u32(m, "decide.recipe") : 0;
-    if (pn_has_param(m, "decide.recipe") && m->dec.recipe != 1 && m->dec.recipe != 2)
-        pn_die("%s: decision recipe %u, and this pinfer reads recipes 1 and 2", path,
+    if (pn_has_param(m, "decide.recipe") && (m->dec.recipe < 1 || m->dec.recipe > 3))
+        pn_die("%s: decision recipe %u, and this pinfer reads recipes 1 to 3", path,
                m->dec.recipe);
 
     m->pretok_id = pn_param_u32_or(m, "tok.pretok", 0);
@@ -585,6 +615,7 @@ void pn_model_load(pn_model *m, const char *path) {
         m->embed_dim = m->embed_proj.rows;
     }
     if (m->dec.recipe == 2) bind_decide(m, path);
+    if (m->dec.recipe == 3) bind_set(m, path);
     pn_vision_load(m);
 
     /* Advise the kernel we will stream the weights; the page cache holds the
@@ -635,6 +666,7 @@ void pn_model_free(pn_model *m) {
     if (m->tok) pn_tok_free(m->tok);
     pn_vision_free(m);
     free(m->layers);
+    free(m->dec.cal);
     if (m->map) pn_unmap(m->map, m->map_size);
     memset(m, 0, sizeof *m);
 }

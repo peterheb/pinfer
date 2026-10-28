@@ -2387,6 +2387,20 @@ static void decide_dump(pn_model *m, pn_ctx *c, const pn_decide *r, int line) {
         pn_dumps_str(&out, w.p);
         pn_str_free(&w);
     }
+    /* recipe 3: for a text-only request its sets, as pack_set lays them out */
+    if (m->dec.recipe == 3) {
+        int held;
+        pn_str_puts(&out, "],\"sets\":");
+        if (pn_decide_images(r)) pn_str_puts(&out, "null");
+        else if (pn_decide_trunk((pn_decide *)r, m, NULL, t, cap, NULL, &held, why, sizeof why) < 0)
+            pn_die("line %d: %s", line, why);
+        else pn_decide_sets(r, &out);
+        printf("%s}\n", out.p);
+        pn_str_free(&out);
+        pn_str_free(&pre);
+        free(t);
+        return;
+    }
     pn_str_puts(&out, "],\"ids\":");
     if (pn_decide_images(r)) pn_str_puts(&out, "null");
     /* recipe 2: the state's tokens and then each question's own, as
@@ -2433,7 +2447,7 @@ static void decide_one(pn_model *m, pn_ctx *c, pn_snap **snap, const char *body,
     char why[512];
     int status;
     pn_decide_opts dopt = { pn_decide_one_token, m->tok, (const char *const *)o->images.src,
-                            o->images.n, 1, (int)m->dec.recipe };
+                            o->images.n, 1, (int)m->dec.recipe, (int)m->dec.codes };
     pn_decide *r = pn_decide_new(body, strlen(body), &dopt, &status, why, sizeof why);
     if (!r) pn_die("%s%d: %s", line ? "line " : "request ", line ? line : 1, why);
     if (o->dump_prompt) { decide_dump(m, c, r, line); pn_decide_free(r); return; }
@@ -2450,7 +2464,7 @@ static void decide_one(pn_model *m, pn_ctx *c, pn_snap **snap, const char *body,
                        : pn_image_from_url(url, pn_image_max_pixels(m), &rgb, &w, &h, why, sizeof why);
         free(url);
         if (bad) pn_die("picture %d: %s", i + 1, why);
-        pn_decide_cap_picture(m, &rgb, &w, &h);   /* Liquid's 1 MP cap */
+        pn_decide_cap_picture(m, &rgb, &w, &h);   /* Liquid's cap: 1 MP for d1-3B, 1.6 for d1-2B */
         pn_image img = { w, h, rgb };
         bad = pn_image_embed(m, &img, &e[i], why, sizeof why);
         free(rgb);
@@ -2464,7 +2478,7 @@ static void decide_one(pn_model *m, pn_ctx *c, pn_snap **snap, const char *body,
     pn_ctx_reset(c);
     for (int i = 0; i < ni; i++) pn_ctx_add_image(c, at[i], &e[i]);
     if (held) pn_prefill(c, toks, (uint32_t)held);
-    if (pn_decide_questions(r) > 1) {
+    if (held && pn_decide_questions(r) > 1) {     /* recipe 3 holds nothing to branch from */
         if (!*snap) *snap = pn_snap_new(c, 1);
         pn_snap_take(*snap, c);
     }

@@ -669,7 +669,7 @@ static const pn_image_embeds *image_rows(server *sv, const char *url, unsigned l
     uint32_t w, h;
     double t0 = pn_time_ms();
     if (pn_image_from_url(url, sv->img_px, &rgb, &w, &h, why, why_n)) return NULL;
-    pn_decide_cap_picture(sv->m, &rgb, &w, &h);   /* a decision model's 1 MP cap; else nothing */
+    pn_decide_cap_picture(sv->m, &rgb, &w, &h);   /* a decision model's cap; else nothing */
     pn_image img = { w, h, rgb };
     pn_image_embeds e;
     double t1 = pn_time_ms();
@@ -2174,7 +2174,8 @@ static void handle_decide(server *sv, int fd, char *body, size_t blen, const cha
     }
     double t0 = pn_time_ms();
     int status;
-    pn_decide_opts o = { pn_decide_one_token, m->tok, NULL, 0, 0, (int)m->dec.recipe };
+    pn_decide_opts o = { pn_decide_one_token, m->tok, NULL, 0, 0, (int)m->dec.recipe,
+                         (int)m->dec.codes };
     pn_decide *r = pn_decide_new(body, blen, &o, &status, why, sizeof why);
     if (!r) { send_error(fd, http_status(status), NULL, why); return; }
     int ni = pn_decide_images(r);

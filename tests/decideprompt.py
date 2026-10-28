@@ -37,6 +37,31 @@ Two modes.
                   --set /tmp/requests2.jsonl --checkpoint DIR
               python3 tests/decideprompt.py --recipe 2 --model k2-type-0.9b.pnf
 
+  --recipe 3  the same for recipe 3, d1-2B's: --golden runs its prompt.py and
+            attention.py's pack_set (which imports torch) from the d1 venv,
+            with its tokenizer as its runner holds it (AutoTokenizer, and the
+            d1_* settings config.json records on it), into
+            tests/decide/golden-d1-2b.jsonl. For a text-only request the
+            line carries its sets instead of ids: each set's ids, state
+            length, each token's question and each question's answer slots.
+            The set is decideset.py --template3's 123.
+
+              python3 tests/decideset.py --template3 /tmp/requests3.jsonl
+              venv/bin/python -I tests/decideprompt.py --golden --recipe 3 \\
+                  --set /tmp/requests3.jsonl --checkpoint DIR
+              python3 tests/decideprompt.py --recipe 3 --model d1-2b.pnf
+
+  --readouts  recipe 3's answers from given slot probabilities: each case
+            below through d1-2B's own api.py answer() (box.py, grid.py,
+            calibration.py under it), into tests/decide/readouts-d1-2b.jsonl,
+            which tests/decidecheck.c replays through core/decide_set.c and
+            must match byte for byte. The probabilities are written out, or as
+            bumps both sides compute in the same order (slot_values), and the
+            calibration is a made-up one that reaches every branch of
+            through() and level(). From the d1 venv:
+
+              venv/bin/python -I tests/decideprompt.py --readouts --checkpoint DIR
+
 Liquid's renderer takes a state and a count of pictures; TypeSafe's body
 carries pictures as assets the state refers to. The mapping is core/decide.c's:
 every occurrence of a reference in a string of the state is a picture at the
@@ -169,6 +194,244 @@ def golden2(a):
     print("decideprompt: %d golden requests from %s" % (n, os.path.join(a.checkpoint, "jev", "encode.py")))
 
 
+LEAD3 = "<think></think>"   # lfm3.py LEADS: LFM3's template before an answer that does not think
+
+
+def load_package(checkpoint):
+    """d1-2B's modules, which import one another relatively, as one package
+    named d1ref whose path is the checkpoint directory."""
+    import types
+    pkg = types.ModuleType("d1ref")
+    pkg.__path__ = [os.path.abspath(checkpoint)]
+    sys.modules["d1ref"] = pkg
+    return lambda name: importlib.import_module("d1ref." + name)
+
+
+def recipe3_tokenizer(checkpoint):
+    """The tokenizer as SystemOne._serve leaves it: the d1_* record config.json
+    holds, each at its default where it holds none. Its class is
+    tokenizer_config.json's, so the config's remote code is not needed."""
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(checkpoint, trust_remote_code=False)
+    cfg = json.load(open(os.path.join(checkpoint, "config.json"), encoding="utf-8"))
+    tok.d1_codes = cfg.get("d1_codes", 1)
+    tok.d1_numbers = bool(cfg.get("d1_numbers", False))
+    tok.d1_box_edges = cfg.get("d1_box_edges") or "median"
+    tok.d1_prompt = cfg.get("d1_prompt") or 1
+    return tok, cfg.get("d1_set_size", 16)
+
+
+def golden3(a):
+    """Recipe 3: d1-2B's prompt.py for the text, and for a text-only request
+    the sets attention.pack_set lays out, as runner._sequences calls it."""
+    mod = load_package(a.checkpoint)
+    P, A = mod("prompt"), mod("attention")
+    tok, size = recipe3_tokenizer(a.checkpoint)
+    bos = tok.bos_token
+    n = 0
+    with open(a.set, encoding="utf-8") as f, open(a.out, "w", encoding="utf-8") as out:
+        for line in f:
+            r = json.loads(line)
+            body = {k: v for k, v in r.items() if k not in ("id", "answers", "images")}
+            refs = list(body.get("assets") or {})
+            st = body.get("state")
+            pics = count_refs(st, refs) if refs else 0
+            if refs and st in refs:
+                st = None
+            for q in body["questions"].values():
+                P.check_question(q, tok)
+            qs = [P.as_question(q) for q in body["questions"].values()]
+            prefix = P.prefix_text(tok, st, bos, "json_only", "none", "<image>" * pics)
+            layouts = [P.suffix_layout(tok, q, LEAD3, "desc") for q in qs]
+            sets = None
+            if not pics:
+                sets, header = [], P.question_header(tok, st)
+                for k in range(0, len(qs), size):
+                    first = tok.encode(prefix + layouts[k][0], add_special_tokens=False)
+                    ids, state, question, ends = A.pack_set(tok, prefix, [s for s, _ in layouts[k:k + size]], header,
+                                                            [o for _, o in layouts[k:k + size]], first_ids=first)
+                    sets.append({"ids": ids, "state": state, "question": question, "ends": ends})
+            out.write(json.dumps({"request": r.get("id", str(n)), "recipe": 3, "bos": bos,
+                                  "body": json.dumps(body, ensure_ascii=False),
+                                  "prompts": [prefix + s for s, _ in layouts], "sets": sets},
+                                 ensure_ascii=False) + "\n")
+            n += 1
+    print("decideprompt: %d golden requests from %s" % (n, os.path.join(a.checkpoint, "prompt.py")))
+
+
+# --readouts: the made-up calibration, every table of calibration.json's nine
+# with knots past both ends of [0, 1] and inside it, and the estimate's with a
+# tie in its calibrated column (level() reads it backwards) and a last knot
+# whose share stops short of 0.9, so p90 reads at level 1.0.
+CAL3 = json.dumps({"default": 1.337398453966105, "temperatures": {}, "tables": {
+    "found:text": [[0.0, 0.0], [1.0, 1.0]],
+    "found:number": [[0.2, 0.1], [0.8, 0.9]],
+    "found:date": [[0.5, 0.5]],
+    "found:box": [[0.1, 0.0], [0.3, 0.2], [0.6, 0.55], [0.9, 0.97]],
+    "box": [[0.0, 0.05], [0.25, 0.3], [0.5, 0.45], [0.75, 0.8], [1.0, 0.99]],
+    "found:boxes": [[0.05, 0.01], [0.4, 0.35], [0.45, 0.52], [0.7, 0.75], [0.95, 0.99]],
+    "boxes": [[0.0, 0.0], [0.33, 0.4], [0.66, 0.7], [1.0, 1.0]],
+    "multiple": [[0.0, 0.0], [0.5, 0.42], [0.6, 0.5], [0.8, 0.88], [1.0, 1.0]],
+    "estimate": [[0.0, 0.0], [0.2, 0.05], [0.5, 0.5], [0.6, 0.5], [1.0, 0.85]]}}, separators=(",", ":"))
+
+
+def b(*bumps, tail=1e-06, n=1000):
+    """A slot's probabilities as bumps over n values: slot_values."""
+    return {"bumps": [list(x) for x in bumps], "tail": tail, "n": n}
+
+
+def p(*v):
+    return {"p": list(v)}
+
+
+YES = lambda y: p(y, 1 - y)
+FLAT = b(tail=1.0)                     # 1000 equal values: an edge no one reads
+U = lambda n: b(tail=1.0, n=n)         # n equal values
+PIC1 = {"pic-1": {"type": "image", "format": "png", "data_base64": "iVBORw0KGgo="}}
+
+
+def box_slots(found, top, bottom, left, right):
+    return [YES(found), top, bottom, left, right]
+
+
+READOUT_CASES = [
+    ("untyped", CAL3, {"state": "x", "questions": {
+        "n": {"type": "noul", "instructions": "Yes?"},
+        "c": {"type": "choice", "instructions": "Which?", "criteria": {"a": None, "b": None, "c": None}},
+        "tie": {"type": "choice", "instructions": "Which?", "criteria": {"x": None, "y": None}},
+        "s": {"type": "score", "instructions": "How much?", "criteria": ["0", "1", "2", "3"]},
+        "half": {"type": "score", "instructions": "How much?", "criteria": ["0", "1", "2", "3"]},
+        "zero": {"type": "score", "instructions": "How much?", "criteria": ["0", "1", "2"]},
+        "wide": {"type": "choice", "instructions": "Which?", "criteria": {"o%d" % i: None for i in range(30)}}}},
+     [[p(0.7, 0.30000000000000004)], [p(0.2, 0.5, 0.3)], [p(0.5, 0.5)], [p(0.1, 0.2, 0.2, 0.5)],
+      [p(0.25, 0.25, 0.25, 0.25)], [p(0.0, 0.0, 0.0)], [b((17, 1.5, 1.0), (4, 3, 0.4), tail=0.001, n=30)]]),
+    ("multiple", CAL3, {"state": "x", "questions": {
+        "m": {"type": "choice", "multiple": True, "instructions": "Which?",
+              "criteria": {"a": None, "b": "bee", "c": None, "d": None, "e": None, "f": None}},
+        "one": {"type": "choice", "multiple": True, "instructions": "This?", "criteria": {"only": None}}}},
+     [[YES(0.9), YES(0.2), YES(0.55), YES(0.5), YES(0.6), YES(1.0)], [YES(0.45)]]),
+    ("multiple, no table", None, {"state": "x", "questions": {
+        "m": {"type": "choice", "multiple": True, "instructions": "Which?",
+              "criteria": {"a": None, "b": None, "c": None, "d": None}}}},
+     [[YES(0.9), YES(0.2), YES(0.55), YES(0.5)]]),
+    ("estimates", CAL3, {"state": "x", "questions": {
+        "count": {"type": "number", "instructions": "How many?", "range": [0, 20], "step": 1},
+        "share": {"type": "number", "instructions": "What share?", "range": [0, 1], "step": 0.1},
+        "far": {"type": "number", "instructions": "How far?", "range": [0, 100], "unit": "m"},
+        "temp": {"type": "number", "instructions": "How warm?", "range": [-20, 40], "step": 5, "unit": "°C"},
+        "fl": {"type": "number", "instructions": "How long?", "range": [0.0, 10.0], "step": 2.5},
+        "even": {"type": "number", "instructions": "Which digit?", "range": [0, 9], "step": 1},
+        "top": {"type": "number", "instructions": "How many?", "range": [0, 20], "step": 1}}},
+     [[p(*([0.0] * 5 + [0.05, 0.1, 0.2, 0.3, 0.2, 0.1, 0.05] + [0.0] * 9))],
+      [p(0.0, 0.0, 0.1, 0.2, 0.4, 0.2, 0.1, 0.0, 0.0, 0.0, 0.0)],
+      [b((40.5, 6, 1.0), (90, 2, 0.3), n=128)],
+      [b((7, 1.2, 1.0), n=13)],
+      [p(0.1, 0.2, 0.3, 0.2, 0.2)],
+      [p(*([0.1] * 10))],
+      [p(*([0.0] * 18 + [0.1, 0.2, 0.7]))]]),
+    ("estimates, no table", None, {"state": "x", "questions": {
+        "even": {"type": "number", "instructions": "Which digit?", "range": [0, 9], "step": 1},
+        "far": {"type": "number", "instructions": "How far?", "range": [0, 100], "unit": "m"}}},
+     [[p(*([0.1] * 10))], [b((40.5, 6, 1.0), (90, 2, 0.3), n=128)]]),
+    ("box", CAL3, {"state": "pic-1", "assets": PIC1, "questions": {
+        "found": {"type": "box", "instructions": "Where is it?"},
+        "missing": {"type": "box", "instructions": "Where is the dog?"},
+        "crossed": {"type": "box", "instructions": "Where is the cup?"},
+        "sure": {"type": "box", "instructions": "Where is the door?"}}},
+     [box_slots(0.8, b((250.5, 8, 1.0)), b((612, 15, 0.8), (640, 4, 0.3)), b((100, 30, 1.0)), b((480, 12, 1.0))),
+      box_slots(0.2, FLAT, FLAT, FLAT, FLAT),
+      box_slots(0.95, b((600, 5, 1.0)), b((400, 5, 1.0)), b((10, 3, 1.0)), b((2, 3, 1.0))),
+      box_slots(0.99, b((100, 0.5, 1.0), tail=1e-12), b((900, 0.5, 1.0), tail=1e-12),
+                b((50, 0.5, 1.0), tail=1e-12), b((950, 0.5, 1.0), tail=1e-12))]),
+    ("box, no table", None, {"state": "pic-1", "assets": PIC1, "questions": {
+        "found": {"type": "box", "instructions": "Where is it?"},
+        "edge": {"type": "box", "instructions": "Where is the rim?"}}},
+     [box_slots(0.8, b((250.5, 8, 1.0)), b((612, 15, 0.8), (640, 4, 0.3)), b((100, 30, 1.0)), b((480, 12, 1.0))),
+      box_slots(0.5, b((0, 0.1, 1.0)), b((0, 0.1, 1.0)), b((998, 1, 1.0)), b((999, 1, 1.0)))]),
+    ("boxes", CAL3, {"state": "pic-1", "assets": PIC1, "questions": {
+        "four": {"type": "boxes", "instructions": "Every cup.", "max": 4},
+        "all": {"type": "boxes", "instructions": "Every plate.", "max": 2},
+        "none": {"type": "boxes", "instructions": "Every dog.", "max": 3},
+        "sixteen": {"type": "boxes", "instructions": "Every chair."}}},
+     [box_slots(0.97, b((300, 10, 1.0)), b((400, 10, 1.0)), b((500, 10, 1.0)), b((600, 10, 1.0)))
+      + box_slots(0.9, b((100, 10, 1.0)), b((200, 10, 1.0)), b((500, 10, 1.0)), b((700, 10, 1.0)))
+      + box_slots(0.95, b((700, 10, 1.0)), b((800, 10, 1.0)), b((50, 10, 1.0)), b((150, 10, 1.0)))
+      + box_slots(0.42, FLAT, FLAT, FLAT, FLAT),
+      box_slots(0.99, b((10, 3, 1.0)), b((90, 3, 1.0)), b((10, 3, 1.0)), b((90, 3, 1.0)))
+      + box_slots(0.98, b((10, 3, 1.0)), b((90, 3, 1.0)), b((10, 3, 1.0)), b((90, 3, 1.0))),
+      box_slots(0.1, FLAT, FLAT, FLAT, FLAT) * 3,
+      sum((box_slots(0.99 - 0.06 * k, b((60 * k + 20, 4, 1.0)), b((60 * k + 50, 4, 1.0)),
+                     b((900 - 50 * k, 6, 1.0)), b((940 - 50 * k, 6, 1.0))) for k in range(16)), [])]),
+    ("boxes, no table", None, {"state": "pic-1", "assets": PIC1, "questions": {
+        "four": {"type": "boxes", "instructions": "Every cup.", "max": 4}}},
+     [box_slots(0.97, b((300, 10, 1.0)), b((400, 10, 1.0)), b((500, 10, 1.0)), b((600, 10, 1.0)))
+      + box_slots(0.6, b((100, 10, 1.0)), b((200, 10, 1.0)), b((500, 10, 1.0)), b((700, 10, 1.0)))
+      + box_slots(0.7, b((700, 10, 1.0)), b((800, 10, 1.0)), b((50, 10, 1.0)), b((150, 10, 1.0)))
+      + box_slots(0.51, b((400, 10, 1.0)), b((450, 10, 1.0)), b((50, 10, 1.0)), b((100, 10, 1.0)))]),
+]
+
+
+def slot_values(spec, n):
+    """A slot's probabilities from its spec: "p" as written, or n values of
+    tail + h / (1 + t * t) per bump (c, w, h), t = (i - c) / w, over their
+    total added in order. tests/decidecheck.c's fill_slot is the same
+    arithmetic in the same order, so both hold the same doubles."""
+    if "p" in spec:
+        if len(spec["p"]) != n:
+            raise ValueError("%d probabilities for %d options" % (len(spec["p"]), n))
+        return [float(x) for x in spec["p"]]
+    if spec["n"] != n:
+        raise ValueError("bumps over %d values for %d options" % (spec["n"], n))
+    v = []
+    for i in range(n):
+        x = spec["tail"]
+        for c, w, h in spec["bumps"]:
+            t = (i - c) / w
+            x += h / (1 + t * t)
+        v.append(x)
+    total = 0.0
+    for x in v:
+        total += x
+    return [x / total for x in v]
+
+
+def readouts3(a):
+    """Each case's answers from d1-2B's api.answer, its probabilities laid
+    out per question as runner._padded hands them over: a multiple choice's
+    P(yes) at each option, a box's and boxes' every slot, else the one."""
+    mod = load_package(a.checkpoint)
+    P, A, C = mod("prompt"), mod("api"), mod("calibration")
+    tok, _ = recipe3_tokenizer(a.checkpoint)
+    out_path = a.out or os.path.join(os.path.dirname(os.path.abspath(__file__)), "decide", "readouts-d1-2b.jsonl")
+    with open(out_path, "w", encoding="utf-8") as out:
+        for name, cal_json, body, specs in READOUT_CASES:
+            cal = None
+            if cal_json is not None:
+                d = json.loads(cal_json)
+                cal = C.Calibration(d["temperatures"], d["default"], {}, d["tables"])
+            answers = {}
+            for (qname, raw), qspecs in zip(body["questions"].items(), specs):
+                P.check_question(raw, tok)
+                q = P.as_question(raw)
+                slots = P.question_slots(q, tok)
+                if len(slots) != len(qspecs):
+                    raise ValueError("%s %s: %d slots, %d given" % (name, qname, len(slots), len(qspecs)))
+                dists = [slot_values(s, len(P.readout_ids(tok, slot))) for s, slot in zip(qspecs, slots)]
+                if isinstance(q, P.Choice) and q.multiple:
+                    probs = [d[0] for d in dists]
+                elif isinstance(q, (P.Box, P.Boxes)):
+                    probs = dists
+                else:
+                    probs = dists[0]
+                answers[qname] = A.answer(q, probs, A.SCORE_READOUT, None, "", cal, tok.d1_box_edges)
+            out.write(json.dumps({"case": name, "calibration": cal_json, "body": json.dumps(body, ensure_ascii=False),
+                                  "slots": specs, "answers": json.dumps(answers, ensure_ascii=False,
+                                                                        separators=(",", ":"))},
+                                 ensure_ascii=False) + "\n")
+    print("decideprompt: %d readout cases from %s" % (len(READOUT_CASES), os.path.join(a.checkpoint, "api.py")))
+
+
 def check(a):
     rows = [json.loads(l) for l in open(a.golden, encoding="utf-8")]
     feed = "".join(r["body"] + "\n" for r in rows)   # json.dumps writes no raw newline
@@ -189,7 +452,11 @@ def check(a):
         if len(r["prompts"]) != len(g["prompts"]):
             print("%s: %d prompts, the reference %d" % (r["request"], len(g["prompts"]), len(r["prompts"])))
             bad += 1
-        if r["ids"] != g["ids"]:
+        if r.get("recipe") == 3:
+            if r["sets"] != g["sets"]:
+                print("%s: sets differ" % r["request"])
+                bad += 1
+        elif r["ids"] != g["ids"]:
             print("%s: token ids differ" % r["request"])
             bad += 1
     print("decideprompt: %d requests, %d prompts against the reference's, %d differences" % (len(rows), nq, bad))
@@ -203,16 +470,25 @@ def main():
     ap.add_argument("--set", help="the requests, from tests/decideset.py --template")
     ap.add_argument("--checkpoint", help="the d1 checkpoint directory (prompt.py, tokenizer.json)")
     ap.add_argument("--recipe", type=int, default=1,
-                    help="2: K2-Type's jev/encode.py, into tests/decide/golden-k2type.jsonl")
+                    help="2: K2-Type's jev/encode.py, into tests/decide/golden-k2type.jsonl; "
+                         "3: d1-2B's prompt.py, into tests/decide/golden-d1-2b.jsonl")
+    ap.add_argument("--readouts", action="store_true",
+                    help="recipe 3's answers through d1-2B's api.py, into tests/decide/readouts-d1-2b.jsonl")
     ap.add_argument("--out", help="the golden file (default: the recipe's own in tests/decide/)")
     ap.add_argument("--model", help="the converted d1 file, for --check")
     ap.add_argument("--pinfer", default=os.path.join(here, "..", "pinfer"))
     a = ap.parse_args()
-    a.out = a.out or os.path.join(here, "decide", "golden-k2type.jsonl" if a.recipe == 2 else "golden.jsonl")
+    if a.readouts:
+        if not a.checkpoint:
+            ap.error("--readouts needs --checkpoint")
+        readouts3(a)
+        return
+    golden_name = {1: "golden.jsonl", 2: "golden-k2type.jsonl", 3: "golden-d1-2b.jsonl"}
+    a.out = a.out or os.path.join(here, "decide", golden_name[a.recipe])
     if a.golden:
         if not a.checkpoint or not a.set:
             ap.error("--golden needs --checkpoint and --set")
-        golden2(a) if a.recipe == 2 else golden(a)
+        {1: golden, 2: golden2, 3: golden3}[a.recipe](a)
     else:
         if not a.model:
             ap.error("--check needs --model")

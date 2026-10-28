@@ -318,12 +318,10 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
 
 static void images_forget(pn_ctx *c, uint32_t pos);   /* "images", below */
 
-void pn_ctx_reset(pn_ctx *c) {
-    c->pos = c->hi = 0;
-    images_forget(c, 0);
-    /* a conv layer's carry is the only state that outlives a position, so it
-     * is the only thing a reset has to clear; the ring slots are overwritten
-     * before they are read */
+/* A conv layer's carry and a delta layer's state are the only state that
+ * outlives a position, so they are the only thing going back to the start
+ * has to clear; the ring slots are overwritten before they are read. */
+static void carries_clear(pn_ctx *c) {
     for (uint32_t l = 0; l < c->m->n_layers; l++) {
         const pn_layer_geom *g = &c->m->geom[l];
         if (c->kv[l].state)
@@ -333,6 +331,12 @@ void pn_ctx_reset(pn_ctx *c) {
             memset(c->kv[l].lin, 0, (size_t)g->lin_v_heads * g->lin_k_dim
                                     * g->lin_v_dim * sizeof(float));
     }
+}
+
+void pn_ctx_reset(pn_ctx *c) {
+    c->pos = c->hi = 0;
+    images_forget(c, 0);
+    carries_clear(c);
 }
 
 /* Is `pos` the whole of what going back to `pos` has to restore?
@@ -2415,8 +2419,7 @@ static float *encode(pn_ctx *c, const int32_t *tokens, uint32_t n) {
     return X;
 }
 
-float *pn_forward_set(pn_ctx *c, const int32_t *tokens, uint32_t n, const pn_set_mask *mask,
-                      const pn_image_embeds *e, const uint32_t *at, int n_img) {
+float *pn_forward_set(pn_ctx *c, const int32_t *tokens, uint32_t n, const pn_set_mask *mask) {
     pn_model *m = c->m;
     if (n == 0 || n > c->max_ctx) pn_die("forward_set: %u tokens, context %u", n, c->max_ctx);
     /* an encoder's layers share one cache (pn_ctx_new), which a set's do not */
@@ -2427,12 +2430,12 @@ float *pn_forward_set(pn_ctx *c, const int32_t *tokens, uint32_t n, const pn_set
     for (uint32_t p = mask->state; p < n; p++)
         if (mask->lo[p] < mask->state || mask->lo[p] > p || mask->hi[p] <= p || mask->hi[p] > n)
             pn_die("forward_set: position %u's question is [%u, %u)", p, mask->lo[p], mask->hi[p]);
-    pn_ctx_reset(c);
-    for (int i = 0; i < n_img; i++) pn_ctx_add_image(c, at[i], &e[i]);
+    /* from the start, as after pn_ctx_reset, but with the images kept */
+    c->pos = c->hi = 0;
+    carries_clear(c);
     c->set = mask;
     float *X = layer_major(c, tokens, n);
     c->set = NULL;
-    images_forget(c, 0);              /* read; the next set brings its own */
     final_norm(c, X, X, n);           /* row by row, so in place */
     pn_act_drop(c);
     return X;
@@ -2477,8 +2480,10 @@ void pn_embed_images(pn_ctx *c, const int32_t *tokens, uint32_t n,
 /* One dequantised row at a time into a worker's f32 slab, the one the gemm's
  * own f32 path uses, and its dot with every hidden state in double, as the
  * norm's sum is. A worker owns whole rows, so an output is the same bits at
- * any thread count; dealt out, because a box's four edges are 1000 rows each
- * and sixteen boxes are 64 edges. */
+ * any thread count. Dealt out over the pool because of d1-2B's boxes
+ * (core/decide_set.c): each of a box's four edges is a hidden state scored
+ * against the same 1000 coordinate rows, the numbers 0 to 999, and a set
+ * asks for up to 16 boxes, so one call can be 64 states against 1000 rows. */
 typedef struct {
     pn_ctx *c; const float *h; uint32_t nh; const int32_t *rows; uint32_t nrows; float *out;
     pn_deal d;

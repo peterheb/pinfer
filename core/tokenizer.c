@@ -1116,3 +1116,21 @@ int32_t pn_tok_special(pn_tokenizer *t, const char *name) {
     }
     return -1;
 }
+
+/* The added tokens whose first byte is s[0], longest first, as the encoder
+ * walks them; the first special one spelled at s, unless it is a single
+ * character or holds the zero-width space that breaks one. A token is the
+ * file's bytes, which may hold a NUL: s is compared only when it is at least
+ * as long (memchr stops at the first NUL it finds). */
+int pn_tok_special_at(pn_tokenizer *t, const char *s) {
+    for (int32_t bi = t->added_head[(unsigned char)*s]; *s && bi >= 0; bi = t->added_next[bi]) {
+        uint32_t id = t->added[bi], n;
+        if (!(t->flags[id] & PN_TF_SPECIAL)) continue;
+        const uint8_t *b = tok_bytes(t, id, &n);
+        if ((int)n <= u8len(b[0]) || memchr(s, 0, n) || memcmp(s, b, n)) continue;
+        int zwsp = 0;
+        for (uint32_t k = 0; k + 2 < n; k++) zwsp |= b[k] == 0xe2 && b[k + 1] == 0x80 && b[k + 2] == 0x8b;
+        if (!zwsp) return (int)n;
+    }
+    return 0;
+}

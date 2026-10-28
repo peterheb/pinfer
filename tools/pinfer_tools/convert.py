@@ -2188,6 +2188,103 @@ def decide_recipe(path, cfg):
     return D1_PROMPT_SHA256[digest], digest
 
 
+# Liquid AI's d1-2B is LFM3-VL-2B post-trained the same way, with a set of
+# questions read after one state in one forward pass, typed answers read at
+# named slots, and calibration.json (core/decide_set.c, recipe 3). The code
+# recipe 3 was checked against, file by file, is pinned here
+# (tests/decideprompt.py --recipe 3 and --readouts, d1-2B cfe5760f), and any
+# other is refused. Its config records how the checkpoint reads
+# (runner.py's _serve): set attention, the option codes past 26, grids read
+# as the tokenizer's own numbers, the set size, the picture cap, box edges at
+# their medians, prompt 1. Recipe 3 is that reading alone, so a config that
+# records another is refused too. The file gets the set size, codes and cap
+# as decide.* params, calibration.json as the decide.calibration metadata
+# (core/model.c says why), the pinned files' digests, and no sampling
+# defaults.
+D1_SET_AUTO_MODEL = "modeling_d1_lfm3_vl.D1Model"
+D1_SET_CODE_SHA256 = {
+    "prompt.py": "e5344f65481374da6b30e5ceda2a5ee398100b13ee69ed2ce52ac42713a7a048",
+    "attention.py": "2608cc3f48bc3f906b64244322df81de5a18cd1faa8243680713289d5540fd2c",
+    "runner.py": "ac195b19f60f985a6081ccecc1a5c9f7c9fbe6711e8916c0e9835aaaac0bc2a2",
+    "slots.py": "67adea5fb377a79832827c43054b4ce94de0fa48f5ba0a39e6f2867b7e59f373",
+    "box.py": "1a123160ce3c94c25074132407c41d553601a6d8cb7056c814397ad0718dd16f",
+    "grid.py": "a5626b67094eda0a4a22d50e73346f3bc2f1b4b6eb6d95ba64333c6f71592eff",
+    "calibration.py": "04243c3a2c1c727440184901dd60a4b4b04f72204dc577bd9f30b0ea3373d114",
+    "api.py": "d57845b414b6766cd0410f0437080244320adebd4f9f031a03777acbec243d2a",
+    "media.py": "1b2c76ba9fa13e75bf8b66caa9294682e76fbf463fe56c13b4e1f47c96e81e8e",
+    "lfm3.py": "7e90cdc38526be73d435a120ef1722099538255622186be6caa9c84afa2bc180",
+}
+D1_SET_SIZE = 4                 # attention.py SET_SIZE: for a config that records no d1_set_size
+D1_SET_MAX_PIXELS = 1024 * 1024  # runner.py VISION_MAX_PIXELS: for one with no d1_vision_max_pixels
+# calibration.py's tables, as core/decide.h's PN_CAL_* names them, and the
+# most knots core/decide_set.c reads of one (PN_CAL_KNOTS)
+D1_CAL_TABLES = ("found:text", "found:number", "found:date", "found:box", "box", "found:boxes", "boxes",
+                 "multiple", "estimate")
+D1_CAL_KNOTS = 64
+
+
+def decide_set(path, cfg):
+    """A d1-2B checkpoint's recipe-3 settings, or None for any other."""
+    if (cfg.get("auto_map") or {}).get("AutoModel") != D1_SET_AUTO_MODEL:
+        return None
+    shas = {}
+    for fn, want in D1_SET_CODE_SHA256.items():
+        p = os.path.join(path, fn)
+        got = hashlib.sha256(open(p, "rb").read()).hexdigest() if os.path.exists(p) else "missing"
+        if got != want:
+            raise SystemExit("%s: %s is %s, which recipe 3 in core/decide_set.c was not checked against; "
+                             "run tests/decideprompt.py --recipe 3 and --readouts on it first"
+                             % (path, fn, got[:16]))
+        shas["decide.%s_sha256" % fn[:-3]] = got
+
+    def whole(v):
+        return isinstance(v, int) and not isinstance(v, bool)
+
+    def refuse(what):
+        raise SystemExit("%s: config.json records %s; recipe 3 reads set attention, codes 1 or 2, "
+                         "numbers, a set size of 2 to 128, a picture cap, median box edges and prompt 1"
+                         % (path, what))
+    if cfg.get("d1_attention") != "set":
+        refuse("d1_attention %r" % cfg.get("d1_attention"))
+    codes = cfg.get("d1_codes", 1)
+    if not whole(codes) or codes not in (1, 2):
+        refuse("d1_codes %r" % codes)
+    if cfg.get("d1_numbers") is not True:
+        refuse("d1_numbers %r" % cfg.get("d1_numbers"))
+    size = cfg.get("d1_set_size", D1_SET_SIZE)
+    if not whole(size) or not 2 <= size <= 128:
+        refuse("d1_set_size %r" % size)
+    pixels = cfg.get("d1_vision_max_pixels") or D1_SET_MAX_PIXELS
+    if not whole(pixels) or not 1 <= pixels < 2**32:
+        refuse("d1_vision_max_pixels %r" % pixels)
+    if (cfg.get("d1_box_edges") or "median") != "median":
+        refuse("d1_box_edges %r" % cfg.get("d1_box_edges"))
+    if (cfg.get("d1_prompt") or 1) != 1:
+        refuse("d1_prompt %r" % cfg.get("d1_prompt"))
+
+    # calibration.py's Calibration.load: the temperature (1.0 without one),
+    # and a table per typed answer; with no file, neither
+    cal = {"default": 1.0, "temperatures": {}, "tables": {}}
+    fn = os.path.join(path, "calibration.json")
+    if os.path.exists(fn):
+        d = json.load(open(fn, encoding="utf-8"))
+        if d.get("temperatures"):
+            raise SystemExit("%s: per-bucket temperatures, and core/decide_set.c reads the one default" % fn)
+        cal = {"default": float(d.get("default", 1.0)), "temperatures": {}, "tables": d.get("tables", {})}
+    if not cal["default"] > 0:
+        raise SystemExit("%s: temperature %r" % (fn, cal["default"]))
+    for name, knots in cal["tables"].items():
+        ok = name in D1_CAL_TABLES and isinstance(knots, list) and 1 <= len(knots) <= D1_CAL_KNOTS
+        ok = ok and all(isinstance(k, list) and len(k) == 2 and all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x <= 1 for x in k) for k in knots)
+        ok = ok and all(a[0] < b[0] and a[1] <= b[1] for a, b in zip(knots, knots[1:]))
+        if not ok:
+            raise SystemExit("%s: table %r is not 1 to %d increasing [raw, calibrated] knots in [0, 1]"
+                             % (fn, name, D1_CAL_KNOTS))
+    return {"codes": codes, "set_size": size, "max_pixels": pixels, "shas": shas,
+            "calibration": json.dumps(cal, separators=(",", ":"))}
+
+
 # IFM's K2-Type is a K2-Horizon-0.9B fine-tuned to answer typed questions in
 # one forward pass, and its config is the base model's exactly: what makes it
 # a decision model is the decision_config.json, the pointer_head.safetensors
@@ -2257,6 +2354,7 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
         os.path.join(path, "tokenizer.json"), vocab)
     chat = arch_lfm2.chat_id(hf_chat_template(path), plan.lfm3)
     decide = decide_recipe(path, cfg) if vl else None
+    dset = decide_set(path, cfg) if vl else None
     b = Build("lfm2", name, opt.wtype, pnf.SRC_BF16, opt)
     _emit_params(b, plan.params)
     if decide:
@@ -2266,6 +2364,18 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
             % (decide[0], decide[1][:16]))
         if not opt.vision_tokens:
             opt.vision_tokens = D1_VISION_TOKENS
+    if dset:
+        b.u32("decide.recipe", 3)
+        b.u32("decide.set_size", dset["set_size"])
+        b.u32("decide.codes", dset["codes"])
+        b.u32("decide.max_pixels", dset["max_pixels"])
+        b.derived_meta["decide.calibration"] = dset["calibration"]
+        b.derived_meta.update(dset["shas"])
+        log("  decision model: recipe 3 (prompt.py %s), %d questions a set, codes %d, pictures capped at "
+            "%d pixels, calibration %d bytes, no sampling defaults"
+            % (dset["shas"]["decide.prompt_sha256"][:16], dset["set_size"], dset["codes"], dset["max_pixels"],
+               len(dset["calibration"])))
+        decide = (3, dset["shas"]["decide.prompt_sha256"])
     b.u32("tok.pretok", pretok)
     ignore_merges(b, os.path.join(path, "tokenizer.json"), pretok)
     b.u32("tok.chat", chat)

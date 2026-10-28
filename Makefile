@@ -265,6 +265,12 @@ $(B)%.o: %.c
 # (core/resize.c). Last on the line, so it wins over the build's -ffp-contract.
 $(B)core/resize.o: CFLAGS += -ffp-contract=off
 
+# d1-2B's readouts (core/decide_set.c) are Python's arithmetic, which rounds
+# every product: a fused multiply-add would move by a bit the grid values and
+# box edges an answer prints, and tests/decidecheck.c holds the 30 answers of
+# tests/decide/readouts-d1-2b.jsonl to api.py's byte for byte.
+$(B)core/decide_set.o: CFLAGS += -ffp-contract=off
+
 # udecode reads bytes a client sent, so its object is built hardened, as its
 # upstream asks: stack canaries, stack-clash probes, glibc's checked memcpy
 # and friends, and on aarch64 return-address signing and branch targets.
@@ -484,24 +490,31 @@ $(B)tests/imagecheck$(EXE): tests/imagecheck.c $(ENGINE_OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/imagecheck.c $(ENGINE_OBJ) $(LDFLAGS)
 
-# core/decide.c with no model: the request parser over malformed and mutated
-# bodies under both recipes, the readouts and each reference's confidence on
-# its own worked examples, and every prompt in tests/decide/golden.jsonl
-# (Liquid's prompt.py) and golden-k2type.jsonl (K2-Type's encode.py), both
-# written by tests/decideprompt.py, rebuilt byte for byte. Stubs stand in for the
-# tokenizer and the forward pass, so it links three files.
-DECIDE_SRC := tests/decidecheck.c core/decide.c core/json.c core/chat_tools.c
-$(B)tests/decidecheck$(EXE): $(DECIDE_SRC) core/decide.h core/json.h core/chat_tools.h core/pinfer.h
+# core/decide.c and core/decide_set.c with no model: the request parser over
+# malformed and mutated bodies under every recipe, the readouts and each
+# reference's confidence on its own worked examples, recipe 3's calibration
+# parser over malformed tables, every prompt in tests/decide/golden.jsonl
+# (d1-3B's prompt.py), golden-k2type.jsonl (K2-Type's encode.py) and
+# golden-d1-2b.jsonl (d1-2B's prompt.py) rebuilt byte for byte, and d1-2B's
+# answers in readouts-d1-2b.jsonl (its api.py) the same, all written by
+# tests/decideprompt.py. Stubs stand in for the tokenizer and the forward
+# pass, so it links four files; contraction is off, as decide_set.o's is in
+# the engine.
+DECIDE_SRC := tests/decidecheck.c core/decide.c core/decide_set.c core/json.c core/chat_tools.c
+DECIDE_GOLDEN := tests/decide/golden.jsonl tests/decide/golden-k2type.jsonl tests/decide/golden-d1-2b.jsonl \
+                 tests/decide/readouts-d1-2b.jsonl
+$(B)tests/decidecheck$(EXE): $(DECIDE_SRC) core/decide.h core/decide_int.h core/json.h core/chat_tools.h core/pinfer.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ $(DECIDE_SRC) -lm
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -ffp-contract=off -o $@ $(DECIDE_SRC) -lm
 
 # The same under ASan and UBSan: the parser reads request bodies off the
-# network. Not in `check`, for the reason check-md-sanitize is not.
+# network, and the calibration a file carries. Not in `check`, for the
+# reason check-md-sanitize is not.
 check-decide-sanitize:
 	$(CC) -std=c11 -O1 -g -Wall -Wextra -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L \
 	      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
-	      $(INC) -o tests/decidecheck-san $(DECIDE_SRC) -lm
-	./tests/decidecheck-san tests/decide/golden.jsonl tests/decide/golden-k2type.jsonl
+	      -ffp-contract=off $(INC) -o tests/decidecheck-san $(DECIDE_SRC) -lm
+	./tests/decidecheck-san $(DECIDE_GOLDEN)
 
 $(B)tests/jsoncheck$(EXE): tests/jsoncheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/jsoncheck.c $(ENGINE_OBJ) $(LDFLAGS)
@@ -565,7 +578,7 @@ check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/mathcheck$(EXE) $(B)te
 	./$(B)tests/kcheck$(EXE)
 	./$(B)tests/mdcheck$(EXE)
 	./$(B)tests/samplecheck$(EXE) tests/sample/golden.txt
-	./$(B)tests/decidecheck$(EXE) tests/decide/golden.jsonl tests/decide/golden-k2type.jsonl
+	./$(B)tests/decidecheck$(EXE) $(DECIDE_GOLDEN)
 	@for b in $(ISA_BIN); do sh tests/isacheck.sh $$b $(OBJDUMP) || exit 1; done
 
 # The parser over the same malformed corpus with bounds and undefined-
@@ -737,10 +750,13 @@ check-smoke: pinfer
 # k2-type-0.9b's into bad marks, head shapes and temperatures, and checks
 # each is refused at load; with North-Micro-Vision here, a sparse copy of its
 # file into bad DeepStack params, mrope sections, layer kinds and heads the
-# same way, and with LFM3-VL-2B, one of its file into a bad tower number,
-# key/value heads, layer kinds, convolution, frames and merger.
+# same way, with LFM3-VL-2B, one of its file into a bad tower number,
+# key/value heads, layer kinds, convolution, frames and merger, and with
+# d1-2B, one of its file into a bad set size, codes and picture cap and a
+# calibration that is missing, truncated, NaN, 1e999, 65 knots long or out of
+# order.
 KIND_MODELS := embeddinggemma-2.pnf qwen3-embedding-0.6b.pnf qwen3-reranker-0.6b.pnf d1-3b.pnf \
-               k2-type-0.9b.pnf
+               k2-type-0.9b.pnf d1-2b.pnf
 COHERE_MODEL := north-micro-vision.pnf
 LFM3VL_MODEL := lfm3-vl-2b.pnf
 
@@ -755,7 +771,8 @@ check-kind: pinfer
 	if [ -f "$(MODELS)/smollm2-135m.pnf" ]; then python3 tests/recipecheck.py "$(MODELS)/smollm2-135m.pnf" \
 	  $$([ -f "$(MODELS)/$(DECIDE2_MODEL)" ] && echo --marked "$(MODELS)/$(DECIDE2_MODEL)") \
 	  $$([ -f "$(MODELS)/$(COHERE_MODEL)" ] && echo --cohere "$(MODELS)/$(COHERE_MODEL)") \
-	  $$([ -f "$(MODELS)/$(LFM3VL_MODEL)" ] && echo --lfm3vl "$(MODELS)/$(LFM3VL_MODEL)") --pinfer ./pinfer; fi
+	  $$([ -f "$(MODELS)/$(LFM3VL_MODEL)" ] && echo --lfm3vl "$(MODELS)/$(LFM3VL_MODEL)") \
+	  $$([ -f "$(MODELS)/$(DECIDE3_MODEL)" ] && echo --set "$(MODELS)/$(DECIDE3_MODEL)") --pinfer ./pinfer; fi
 
 # The decision model's prompts through the real tokenizer: every request in
 # tests/decide/golden.jsonl through `pinfer decide --dump-prompt`, its text
@@ -770,9 +787,14 @@ check-kind: pinfer
 # against K2-Type's encode.py, and with FULL=1 tests/decide/k2type_reference
 # .jsonl's answers from its fp32 PyTorch path, within the q8_0 file's 0.1
 # (scores as a fraction of their range; README, "K2-Type-0.9B"). 86 s on a
-# busy desktop.
+# busy desktop. Recipe 3 the same way again: tests/decide/golden-d1-2b.jsonl's
+# 123 requests against d1-2B's prompt.py and their sets against its
+# attention.py's pack_set, and with FULL=1 tests/decide/system_one-d1-2b.jsonl's
+# 111 text requests (sets of up to 16, and one of 20 questions in two)
+# against its fp32 system_one.
 DECIDE_MODEL := d1-3b.pnf
 DECIDE2_MODEL := k2-type-0.9b.pnf
+DECIDE3_MODEL := d1-2b.pnf
 check-decide: pinfer
 	@if ! command -v python3 >/dev/null 2>&1; then echo "check-decide: no python3 - skipping"; exit 0; fi; \
 	if [ ! -f "$(MODELS)/$(DECIDE_MODEL)" ]; then echo "check: no $(MODELS)/$(DECIDE_MODEL) - skipping its check-decide"; else \
@@ -781,7 +803,11 @@ check-decide: pinfer
 	if [ ! -f "$(MODELS)/$(DECIDE2_MODEL)" ]; then echo "check: no $(MODELS)/$(DECIDE2_MODEL) - skipping its check-decide"; else \
 	python3 tests/decideprompt.py --recipe 2 --model "$(MODELS)/$(DECIDE2_MODEL)" --pinfer ./pinfer && \
 	if [ "$(FULL)" = 1 ]; then python3 tests/decidediff.py --model "$(MODELS)/$(DECIDE2_MODEL)" --pinfer ./pinfer \
-	  --fixture tests/decide/k2type_reference.jsonl --marked; fi; fi
+	  --fixture tests/decide/k2type_reference.jsonl --marked; fi; fi && \
+	if [ ! -f "$(MODELS)/$(DECIDE3_MODEL)" ]; then echo "check: no $(MODELS)/$(DECIDE3_MODEL) - skipping its check-decide"; else \
+	python3 tests/decideprompt.py --recipe 3 --model "$(MODELS)/$(DECIDE3_MODEL)" --pinfer ./pinfer && \
+	if [ "$(FULL)" = 1 ]; then python3 tests/decidediff.py --model "$(MODELS)/$(DECIDE3_MODEL)" --pinfer ./pinfer \
+	  --fixture tests/decide/system_one-d1-2b.jsonl; fi; fi
 
 # The picture reader (core/image.c, vendor/udecode) against Pillow, on the
 # files tests/imagecheck.py makes: every kind of JPEG and PNG udecode reads,

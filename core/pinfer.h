@@ -210,14 +210,20 @@ typedef struct pn_model {
      * LayerNorm with bias, then q and k projections with bias to `dim`, and
      * a temperature. Its marks are the five tokens the prompt is cut by,
      * in the order DECIDE_MARK_*; opt_tokens is how many tokens of an
-     * option the model reads, and max_state how many of a state. All of it
-     * from the decide.* params and tensors, checked at load. */
+     * option the model reads, and max_state how many of a state. Recipe 3
+     * (core/decide_set.c) reads its answers off the lm_head too, set_size
+     * questions to a forward, its option codes past 26 by scheme `codes`,
+     * each picture capped at max_pixels, and its answers through `cal`,
+     * calibration.json (core/decide.h). All of it from the decide.* params,
+     * tensors and metadata, checked at load. */
     struct {
         uint32_t  recipe;          /* 0: not a decision file */
         pn_tensor norm, norm_b, wq, bq, wk, bk;
         uint32_t  dim, opt_tokens, max_state;
         float     eps, temperature;
         int32_t   mark[5];
+        uint32_t  set_size, codes, max_pixels;
+        struct pn_decide_cal *cal;
     } dec;
     /* No lm_head of its own and nothing that may stand in for one: a recipe
      * 2 decision file, whose converter leaves the base model's unused head
@@ -678,12 +684,12 @@ void pn_ctx_add_image(pn_ctx *c, uint32_t at, const pn_image_embeds *e);
  * EmbeddingGemma 2 embeds a picture this way. */
 void pn_embed_images(pn_ctx *c, const int32_t *tokens, uint32_t n,
                      const pn_image_embeds *e, const uint32_t *at, int n_img, float *out);
-/* The forward of a set of questions (pn_set_mask, above): n tokens from an
- * empty context, images e[i] in line at slots at[i] as pn_embed_images takes
- * them, and every position's final-normed hidden state, [n][hidden], which
- * the caller frees. Nothing is left in the context to continue from. */
-float *pn_forward_set(pn_ctx *c, const int32_t *tokens, uint32_t n, const pn_set_mask *mask,
-                      const pn_image_embeds *e, const uint32_t *at, int n_img);
+/* The forward of a set of questions (pn_set_mask, above): n tokens from the
+ * context's start, the images the caller added (pn_ctx_add_image) in line
+ * at their slots, and every position's final-normed hidden state,
+ * [n][hidden], which the caller frees. The images stay, so each set of one
+ * request reads the same ones; nothing else is left to continue from. */
+float *pn_forward_set(pn_ctx *c, const int32_t *tokens, uint32_t n, const pn_set_mask *mask);
 /* What one image is in an input's text: the start marker, one pad and the
  * end marker, as the tokenizer writes them - the string pn_image_expand
  * widens. The caller frees it. NULL for a file with no image.* params. */
@@ -902,6 +908,9 @@ int      pn_tok_is_special(pn_tokenizer *t, int32_t id);
 int      pn_tok_is_control(pn_tokenizer *t, int32_t id); /* special *and* <|...|> scaffolding */
 int      pn_tok_is_added(pn_tokenizer *t, int32_t id);   /* matched literally, before BPE */
 int32_t  pn_tok_special(pn_tokenizer *t, const char *name);
+/* The bytes of the longest special token spelled at s, or 0; a token of one
+ * character is never counted (Liquid's plain, core/decide_set.c) */
+int      pn_tok_special_at(pn_tokenizer *t, const char *s);
 uint32_t pn_tok_vocab_size(pn_tokenizer *t);
 
 /* ------------------------------------------------------------- sampler -- */
