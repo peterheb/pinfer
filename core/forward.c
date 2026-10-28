@@ -1517,11 +1517,22 @@ static void attn_worker(void *ud, int idx, int nth) {
          * kernel then picks its own traversal, which with the head_dim
          * specialisation and the vector softmax under it is worth 53% of this
          * loop on this geometry (backend/neon-dp/CLIMB.md h3-h6). A ring that
-         * wraps is two runs, and the split is exact because for a given
+         * wraps is two runs, [slot, slot + run) and then [at2, at2 + n - run)
+         * from the ring's start, and the split is exact because for a given
          * output element the two calls accumulate the same positions in the
          * same ascending order. */
         uint32_t slot = jlo % cap;
-        uint32_t run = cap - slot < n ? cap - slot : n;
+        uint32_t run = cap - slot < n ? cap - slot : n, at2 = 0;
+        /* A set's full-attention layer (pn_set_mask) reads two runs of its
+         * own: a state row every position, a question's row the state and
+         * then its own question. A full layer's cache keeps every slot, so
+         * neither run wraps. */
+        if (c->set && !g->window) {
+            const pn_set_mask *s = c->set;
+            slot = 0;
+            if (pos < s->state) run = n = s->n;
+            else { run = s->state; at2 = s->lo[pos]; n = run + (s->hi[pos] - at2); }
+        }
 
         float rowmax[PN_MAX_GROUP];
         for (uint32_t gi = 0; gi < G; gi++) rowmax[gi] = -INFINITY;
@@ -1529,7 +1540,7 @@ static void attn_worker(void *ud, int idx, int nth) {
                            kbase + (size_t)slot * hd, hd, run, hd, scale, rowmax);
         if (run < n)
             pn_k_attn_scores_n(scores + run, srow, q, hd, G,
-                               kbase, hd, n - run, hd, scale, rowmax);
+                               kbase + (size_t)at2 * hd, hd, n - run, hd, scale, rowmax);
         /* the scores kernel found each row's maximum as it wrote it, so the
          * softmax does not walk the row to look for one: 1.19 ms of a 19.5 ms
          * single-threaded token's attention on this model */
@@ -1542,7 +1553,7 @@ static void attn_worker(void *ud, int idx, int nth) {
                           vbase + (size_t)slot * hd, hd, run, hd);
         if (run < n)
             pn_k_attn_accum_n(o, hd, G, scores + run, srow,
-                              vbase, hd, n - run, hd);
+                              vbase + (size_t)at2 * hd, hd, n - run, hd);
     }
 }
 
@@ -1787,7 +1798,8 @@ void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
      * shared score rows live in the per-thread slabs, hence the head cap. */
     uint32_t nth = (uint32_t)pn_pool_width(), nkv = g->n_kv_heads, grp = g->n_heads / nkv;
     int even = nkv % nth == 0 || (nth % nkv == 0 && grp % (nth / nkv) == 0);
-    if (a.T == 1 && !even && g->n_heads <= nth * PN_MAX_GROUP && !c->bidir_n) {
+    /* (a set's columns read the runs only attn_worker takes) */
+    if (a.T == 1 && !even && g->n_heads <= nth * PN_MAX_GROUP && !c->bidir_n && !c->set) {
         /* positions in pieces of 16, then head_dim slices of PN_ATTN_DB */
         uint32_t n = a.p0 + 1 - ((g->window && a.p0 + 1 > g->window) ? a.p0 + 1 - g->window : 0);
         uint32_t per = g->head_dim / PN_ATTN_DB ? g->head_dim / PN_ATTN_DB : 1;
@@ -1796,7 +1808,7 @@ void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
         pn_pool_run_width(attn_decode_worker, &a, "attention by position");
         return;
     }
-    int block = a.T > 1 && !g->window && g->n_heads / g->n_kv_heads < 4;
+    int block = a.T > 1 && !g->window && g->n_heads / g->n_kv_heads < 4 && !c->set;
     if (block) {
         uint32_t CB = c->bidir_n ? PN_ATTN_CB_ENC : PN_ATTN_CB;
         pn_deal_init(&a.d, ((a.T + CB - 1) / CB) * g->n_heads, 1, (int)nth);
@@ -2333,17 +2345,30 @@ const float *pn_forward_hidden(pn_ctx *c, const int32_t *tokens, uint32_t n,
     return c->xn;
 }
 
-/* An encoder's forward. A column attends to the columns after it, so no
- * chunk can finish a layer before every chunk has stored that layer's K and
- * V: the loop is layer by layer, with the whole input's residual stream held
- * in X between layers, and each layer swept twice when the input is longer
- * than a chunk - once storing K and V only (c->kv_only, which pn_first_out
- * reports as "no column to produce"), then again attending over all of them.
- * The second sweep recomputes K and V, about a tenth of an EmbeddingGemma 2
- * layer's matmul work, rather than teach every arch a third mode. An input
- * that fits one chunk stores before it attends anyway and is swept once.
- * Returns X, [n][hidden], which the caller frees. */
-static float *encode(pn_ctx *c, const int32_t *tokens, uint32_t n) {
+/* Whether layer l looks ahead in this forward: an encoder's every attention
+ * layer (c->bidir_n), or a set's full-attention ones, where the state reads
+ * the questions after it (c->set). */
+static int looks_ahead(const pn_ctx *c, uint32_t l) {
+    const pn_layer_geom *g = &c->m->geom[l];
+    return g->kind == PN_LAYER_ATTN && (c->bidir_n || (c->set && !g->window));
+}
+
+/* A forward that looks ahead: an encoder's, or a set of questions'. A column
+ * attends to the columns after it, so no chunk can finish such a layer before
+ * every chunk has stored that layer's K and V: the loop is layer by layer,
+ * with the whole input's residual stream held in X between layers, and each
+ * layer that looks ahead swept twice when the input is longer than a chunk -
+ * once storing K and V only (c->kv_only, which pn_first_out reports as "no
+ * column to produce"), then again attending over all of them. The second
+ * sweep recomputes K and V, about a tenth of an EmbeddingGemma 2 layer's
+ * matmul work, rather than teach every arch a third mode. A layer that looks
+ * only back - a set's convolutions and sliding windows - is swept once, in
+ * order, which is also what the state it carries from chunk to chunk needs: a
+ * second sweep would feed a convolution's last inputs, or a window's ring,
+ * the end of the input before its start. An input that fits one chunk stores
+ * before it attends anyway and is swept once. Returns X, [n][hidden], which
+ * the caller frees. */
+static float *layer_major(pn_ctx *c, const int32_t *tokens, uint32_t n) {
     pn_model *m = c->m;
     size_t H = m->hidden;
     float *X = pn_alloc(float_bytes(pn_size_mul(n, H, "encoder activations"),
@@ -2362,11 +2387,10 @@ static float *encode(pn_ctx *c, const int32_t *tokens, uint32_t n) {
                        im->at + k, k, tokens[im->at + k], m->img_pad);
         memcpy(X + (size_t)im->at * H, im->rows, (size_t)im->n * H * sizeof(float));
     }
-    c->bidir_n = n;
     c->mpos_on = 0;
     rope_reach(c, n);
     for (uint32_t l = 0; l < m->n_layers; l++) {
-        for (int sweep = n > c->chunk ? 0 : 1; sweep < 2; sweep++) {
+        for (int sweep = n > c->chunk && looks_ahead(c, l) ? 0 : 1; sweep < 2; sweep++) {
             c->kv_only = sweep == 0;
             for (uint32_t p0 = 0; p0 < n; p0 += c->chunk) {
                 uint32_t T = n - p0 < c->chunk ? n - p0 : c->chunk;
@@ -2380,7 +2404,37 @@ static float *encode(pn_ctx *c, const int32_t *tokens, uint32_t n) {
         }
     }
     c->kv_only = 0;
+    return X;
+}
+
+/* An encoder's forward: every column sees the whole input. */
+static float *encode(pn_ctx *c, const int32_t *tokens, uint32_t n) {
+    c->bidir_n = n;
+    float *X = layer_major(c, tokens, n);
     c->bidir_n = 0;
+    return X;
+}
+
+float *pn_forward_set(pn_ctx *c, const int32_t *tokens, uint32_t n, const pn_set_mask *mask,
+                      const pn_image_embeds *e, const uint32_t *at, int n_img) {
+    pn_model *m = c->m;
+    if (n == 0 || n > c->max_ctx) pn_die("forward_set: %u tokens, context %u", n, c->max_ctx);
+    /* an encoder's layers share one cache (pn_ctx_new), which a set's do not */
+    if (m->bidir) pn_die("%s: an encoder reads no question sets", m->hdr.name);
+    if (mask->n != n || mask->state < 1 || mask->state > n)
+        pn_die("forward_set: a mask of %u positions and a state of %u for %u tokens",
+               mask->n, mask->state, n);
+    for (uint32_t p = mask->state; p < n; p++)
+        if (mask->lo[p] < mask->state || mask->lo[p] > p || mask->hi[p] <= p || mask->hi[p] > n)
+            pn_die("forward_set: position %u's question is [%u, %u)", p, mask->lo[p], mask->hi[p]);
+    pn_ctx_reset(c);
+    for (int i = 0; i < n_img; i++) pn_ctx_add_image(c, at[i], &e[i]);
+    c->set = mask;
+    float *X = layer_major(c, tokens, n);
+    c->set = NULL;
+    images_forget(c, 0);              /* read; the next set brings its own */
+    final_norm(c, X, X, n);           /* row by row, so in place */
+    pn_act_drop(c);
     return X;
 }
 
@@ -2420,23 +2474,56 @@ void pn_embed_images(pn_ctx *c, const int32_t *tokens, uint32_t n,
     free(row); free(acc); free(X);
 }
 
+/* One dequantised row at a time into a worker's f32 slab, the one the gemm's
+ * own f32 path uses, and its dot with every hidden state in double, as the
+ * norm's sum is. A worker owns whole rows, so an output is the same bits at
+ * any thread count; dealt out, because a box's four edges are 1000 rows each
+ * and sixteen boxes are 64 edges. */
+typedef struct {
+    pn_ctx *c; const float *h; uint32_t nh; const int32_t *rows; uint32_t nrows; float *out;
+    pn_deal d;
+} lmr_job;
+
+static void lmr_worker(void *ud, int idx, int nth) {
+    lmr_job *j = ud;
+    const pn_model *m = j->c->m;
+    float *w = j->c->wrow + (size_t)idx * j->c->wrow_stride;
+    size_t rb = pn_row_bytes(m->lm_head.type, m->hidden);
+    uint32_t i0, i1;
+    (void)nth;
+    while (pn_deal_take(&j->d, idx, &i0, &i1))
+        for (uint32_t r = i0; r < i1; r++) {
+            pn_k_dequant_row(w, (const char *)m->lm_head.data + (size_t)j->rows[r] * rb,
+                             m->lm_head.type, m->hidden);
+            for (uint32_t i = 0; i < j->nh; i++) {
+                const float *x = j->h + (size_t)i * m->hidden;
+                double s = 0;
+                for (uint32_t k = 0; k < m->hidden; k++) s += (double)w[k] * x[k];
+                float v = (float)s;
+                if (m->softcap > 0) v = m->softcap * pn_tanhf(v / m->softcap);
+                j->out[(size_t)i * j->nrows + r] = v;
+            }
+        }
+}
+
+void pn_lm_rows(pn_ctx *c, const float *h, uint32_t nh, const int32_t *rows, uint32_t nrows,
+                float *out) {
+    const pn_model *m = c->m;
+    for (uint32_t r = 0; r < nrows; r++)
+        if (rows[r] < 0 || (uint32_t)rows[r] >= m->lm_head.rows)
+            pn_die("lm_rows: row %d of a %u-row head", rows[r], m->lm_head.rows);
+    lmr_job j = { .c = c, .h = h, .nh = nh, .rows = rows, .nrows = nrows, .out = out };
+    int nth = pn_pool_width();
+    pn_deal_init(&j.d, nrows, 1, nth);
+    pn_pool_run_named(lmr_worker, &j, nth, "head rows, exact");
+}
+
 void pn_forward_rows(pn_ctx *c, const int32_t *tokens, uint32_t n,
                      const int32_t *rows, uint32_t nrows, float *out) {
-    pn_model *m = c->m;
     if (n == 0) pn_die("forward_rows: no tokens");
     pn_prefill(c, tokens, n);
     last_norm(c, n, c->xn);
-    /* one dequantised row at a time into the f32 slab the gemm's own f32
-     * path uses; the dot is in double, as the norm's sum is */
-    size_t rb = pn_row_bytes(m->lm_head.type, m->hidden);
-    for (uint32_t i = 0; i < nrows; i++) {
-        pn_k_dequant_row(c->wrow, (const char *)m->lm_head.data + (size_t)rows[i] * rb,
-                         m->lm_head.type, m->hidden);
-        double s = 0;
-        for (uint32_t k = 0; k < m->hidden; k++) s += (double)c->wrow[k] * c->xn[k];
-        out[i] = (float)s;
-        if (m->softcap > 0) out[i] = m->softcap * pn_tanhf(out[i] / m->softcap);
-    }
+    pn_lm_rows(c, c->xn, 1, rows, nrows, out);
 }
 
 /* The reference's PointerHead in fp32, as its weights are: the norm and the

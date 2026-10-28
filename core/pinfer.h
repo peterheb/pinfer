@@ -437,6 +437,9 @@ typedef struct pn_ctx {
      * input attends over, and whether this sweep only stores K and V. */
     uint32_t bidir_n;
     int      kv_only;
+    /* A set of questions after their state (pn_forward_set): what each
+     * column of a full-attention layer sees. NULL otherwise. */
+    const struct pn_set_mask *set;
     /* The token id of the chunk's first column, the rest following it: for
      * an arch whose layers look something up by token as well as reading the
      * residual stream (Gemma 4's per-layer embeddings). Valid inside a layer
@@ -569,6 +572,21 @@ void   pn_prefill(pn_ctx *c, const int32_t *tokens, uint32_t n);
  * the file, so it dequantises those rows and no others. n must be >= 1. */
 void   pn_forward_rows(pn_ctx *c, const int32_t *tokens, uint32_t n,
                        const int32_t *rows, uint32_t nrows, float *out);
+/* Questions packed after their state, as Liquid's d1-2B reads them (its
+ * attention.py, "set"; core/decide_set.c builds the mask). Positions [0,
+ * state) are the state, and every later position p belongs to one question,
+ * [lo[p], hi[p]). On a full-attention layer a state row sees all n positions
+ * and a question's row sees the state and its own question, both ways, so a
+ * question hears another only through the state. Sliding-window and
+ * convolution layers stay causal over the packed sequence, as the model was
+ * trained. */
+typedef struct pn_set_mask { uint32_t n, state; const uint32_t *lo, *hi; } pn_set_mask;
+/* (its forward, pn_forward_set, is with the images below, which it takes) */
+/* Logits of `nrows` named lm_head rows for each of nh final-normed hidden
+ * states h[nh][hidden]: out[i * nrows + j] = logit(rows[j]) at h[i], each row
+ * dequantised once and dotted in double. pn_forward_rows is this at nh = 1. */
+void   pn_lm_rows(pn_ctx *c, const float *h, uint32_t nh, const int32_t *rows, uint32_t nrows,
+                  float *out);
 /* A recipe-2 decision file's pointer head (m->dec): h holds n option rows
  * and then the question's row, [n + 1][hidden], final-normed hidden states.
  * out[i] = k(h[i]) . q(h[n]) / sqrt(dim) / temperature, with k and q each
@@ -660,6 +678,12 @@ void pn_ctx_add_image(pn_ctx *c, uint32_t at, const pn_image_embeds *e);
  * EmbeddingGemma 2 embeds a picture this way. */
 void pn_embed_images(pn_ctx *c, const int32_t *tokens, uint32_t n,
                      const pn_image_embeds *e, const uint32_t *at, int n_img, float *out);
+/* The forward of a set of questions (pn_set_mask, above): n tokens from an
+ * empty context, images e[i] in line at slots at[i] as pn_embed_images takes
+ * them, and every position's final-normed hidden state, [n][hidden], which
+ * the caller frees. Nothing is left in the context to continue from. */
+float *pn_forward_set(pn_ctx *c, const int32_t *tokens, uint32_t n, const pn_set_mask *mask,
+                      const pn_image_embeds *e, const uint32_t *at, int n_img);
 /* What one image is in an input's text: the start marker, one pad and the
  * end marker, as the tokenizer writes them - the string pn_image_expand
  * widens. The caller frees it. NULL for a file with no image.* params. */
