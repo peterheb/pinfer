@@ -474,6 +474,24 @@ TEMPLATE_EXTRA = [
                 "img_b": {"type": "image", "format": "jpeg", "data_base64": "/9j/4AAQ"}}},
 ]
 
+# A choice of one option, which d1-3B's prompt.py and d1-2B's both answer
+# (only a choice with none is refused): described, null and a letter, beside
+# a choice of two. Recipes 1 and 3; recipe 2 has its own (k2002).
+ONE_OPTION = [
+    {"id": "tx007", "state": "The parcel arrived on time, but the box was crushed and one of the two mugs inside "
+                             "is broken. I would like a replacement.",
+     "questions": {"team": {"type": "choice", "instructions": "Which team should handle this?",
+                            "criteria": {"returns": "Damaged, missing or wrong items"}},
+                   "category": {"type": "choice", "instructions": "Pick the category of this message.",
+                                "criteria": {"damage": None}},
+                   "letter": {"type": "choice", "instructions": "Which option fits?",
+                              "criteria": {"x": "The only option there is"}},
+                   "route": {"type": "choice", "instructions": "Which team should handle this?",
+                             "criteria": {"returns": "Damaged, missing or wrong items",
+                                          "billing": "Charges, refunds and invoices"}},
+                   "refund": {"type": "noul", "instructions": "Is the customer asking for a refund?"}}},
+]
+
 
 # Extra requests for recipe 2's template check (K2-Type-0.9B, encode.py):
 # what only its prompt has. render()'s corners (lists of mappings, mappings
@@ -652,6 +670,8 @@ def main():
         reqs = [to_typesafe(r) for r in text_requests(rng)] + TEMPLATE_EXTRA
         if a.template2:
             reqs = [r for r in reqs if r and not r.get("assets")] + RECIPE2_EXTRA
+        else:
+            reqs += ONE_OPTION
         if a.template3:
             # d1-2B reads instructions as text (an object is a spoken
             # question) and a score's levels as strings

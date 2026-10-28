@@ -4,20 +4,21 @@
     python3 tests/decidediff.py LIQUID.jsonl PINFER.jsonl [--tol 0.05]
     python3 tests/decidediff.py --model d1-3b.pnf [--pinfer ./pinfer]
 
-The second form is check-decide's: tests/decide/system_one.jsonl holds 110
+The second form is check-decide's: tests/decide/system_one.jsonl holds 111
 text requests in TypeSafe's form, each beside what Liquid's system_one
-returned for it in fp32 (2026-10-19, d1-3B 051bcc46), and every body goes
-through `pinfer decide`. Its tolerance is the q8_0 file's: 0.1, where the
-f32 file comes within 1.0e-3 (README, "d1-3B, the product").
+returned for it in fp32 (d1-3B 051bcc46; 110 of 2026-10-19 and a choice of
+one of 2026-10-28), and every body goes through `pinfer decide`. Its
+tolerance is the q8_0 file's: 0.1, where the f32 file comes within 1.0e-3
+(README, "d1-3B, the product").
 With --fixture tests/decide/k2type_reference.jsonl it is recipe 2's: 120
 requests beside what K2-Type's own jev code returned for them in fp32 on the
 CPU (2026-10-20, K2-Type-0.9B 0648c43; the fixture's key is "reference",
 and latency_ms, a wall time, is left out of both sides).
-With --fixture tests/decide/system_one-d1-2b.jsonl it is recipe 3's: 111
-text requests, in sets of up to 16 and one of 20 questions in two, beside
-what d1-2B's system_one returned for them in fp32 (2026-10-28, d1-2B
-cfe5760f), where its q8_0 file comes within 6.4e-2 and its f32 within
-2.3e-3.
+With --fixture tests/decide/system_one-d1-2b.jsonl it is recipe 3's: 112
+text requests, in sets of up to 16, one of 20 questions in two and a
+choice of one, beside what d1-2B's system_one returned for them in fp32
+(2026-10-28, d1-2B cfe5760f), where its q8_0 file comes within 6.4e-2 and
+its f32 within 2.3e-3.
 
 Each line of LIQUID is json.dumps of what the checkpoint's system_one
 returned (run from the d1 venv; see README "d1-3B, the product"), each line

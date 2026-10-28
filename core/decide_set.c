@@ -436,12 +436,11 @@ static int question(dq_ctx *x, pn_json_doc *d, dset *s, sq *q) {
     if (q->kind == DQ_CHOICE || q->kind == DS_MULTIPLE) {
         if (!cr || cr->kind != PNJ_OBJ)
             return dq_refuse(x, 422, "choice \"%s\" needs criteria: {option: description}", q->name);
-        /* a menu of two or more; each option of a multiple choice is a yes
-         * or no of its own, so one is a question */
-        int least = q->kind == DS_MULTIPLE ? 1 : 2;
-        if (cr->count < least || cr->count > DQ_MAX_OPTIONS)
-            return dq_refuse(x, 422, "choice \"%s\" has %d options; a%s choice takes %d to %d", q->name,
-                             cr->count, least == 1 ? " multiple" : "", least, DQ_MAX_OPTIONS);
+        /* one option or more, as prompt.py check_question takes them: a
+         * menu of one is still answered, its option at probability 1 */
+        if (cr->count < 1 || cr->count > DQ_MAX_OPTIONS)
+            return dq_refuse(x, 422, "choice \"%s\" has %d options; a choice takes 1 to %d", q->name,
+                             cr->count, DQ_MAX_OPTIONS);
         for (int k = cr->first; k >= 0; k = d->nodes[k].next) {
             pn_json_node *v = &d->nodes[k];
             if (!*v->key) return dq_refuse(x, 422, "choice \"%s\": an option's name is empty", q->name);

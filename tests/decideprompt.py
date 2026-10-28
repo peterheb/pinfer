@@ -10,7 +10,7 @@ Two modes.
             with the checkpoint, so this mode is opt-in, loads it by path from
             the directory you name, and needs the `tokenizers` package. Run it
             from a venv, never from the tree's own environment. The set is
-            tests/decideset.py's (117 requests: the text set and the cases
+            tests/decideset.py's (118 requests: the text set and the cases
             only TypeSafe's form has, pictures as assets among them):
 
               python3 tests/decideset.py --template /tmp/requests.jsonl
@@ -44,7 +44,7 @@ Two modes.
             tests/decide/golden-d1-2b.jsonl. For a text-only request the
             line carries its sets instead of ids: each set's ids, state
             length, each token's question and each question's answer slots.
-            The set is decideset.py --template3's 123.
+            The set is decideset.py --template3's 124.
 
               python3 tests/decideset.py --template3 /tmp/requests3.jsonl
               venv/bin/python -I tests/decideprompt.py --golden --recipe 3 \\

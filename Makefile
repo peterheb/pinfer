@@ -782,16 +782,16 @@ check-kind: pinfer
 # FULL=1, also every answer against what Liquid's own system_one returned
 # (tests/decidediff.py over tests/decide/system_one.jsonl): the same keys in
 # the same order, the same picks and usage, floats within the q8_0 file's
-# 0.1. 110 requests, 28 s on the desktop, which is why it waits for FULL.
+# 0.1. 111 requests, 28 s on the desktop, which is why it waits for FULL.
 # Recipe 2 the same way: tests/decide/golden-k2type.jsonl's 120 requests
 # against K2-Type's encode.py, and with FULL=1 tests/decide/k2type_reference
 # .jsonl's answers from its fp32 PyTorch path, within the q8_0 file's 0.1
 # (scores as a fraction of their range; README, "K2-Type-0.9B"). 86 s on a
 # busy desktop. Recipe 3 the same way again: tests/decide/golden-d1-2b.jsonl's
-# 123 requests against d1-2B's prompt.py and their sets against its
+# 124 requests against d1-2B's prompt.py and their sets against its
 # attention.py's pack_set, and with FULL=1 tests/decide/system_one-d1-2b.jsonl's
-# 111 text requests (sets of up to 16, and one of 20 questions in two)
-# against its fp32 system_one.
+# 112 text requests (sets of up to 16, one of 20 questions in two and a
+# choice of one) against its fp32 system_one.
 DECIDE_MODEL := d1-3b.pnf
 DECIDE2_MODEL := k2-type-0.9b.pnf
 DECIDE3_MODEL := d1-2b.pnf

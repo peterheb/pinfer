@@ -4253,7 +4253,8 @@ What the wire carries, from TypeSafe's docs:
   `/v1/systemone`. `state` is a string, an object or an array. `questions`
   maps a name to `{"type", "instructions", "criteria"}`. A noul's criteria,
   if given, are `{"true", "false"}`; a choice has 2 to 255 options; a score
-  2 to 10 levels.
+  2 to 10 levels. A choice of one is answered too, as Liquid's prompt.py
+  and api.py answer it: its option, at probability 1.
 - Pictures are `assets`: a reference string mapped to `{"type": "image",
   "format": "png" | "jpg" | "jpeg", "data_base64"}`, the reference written
   where the picture belongs. A whole-string match comes first, then
@@ -4342,14 +4343,15 @@ built with ASan and UBSan (`make check-decide-sanitize`; 20,801 requests,
 sizes go through `pn_size_add` and `pn_size_mul`.
 
 **The template check.** tests/decideprompt.py runs the checkpoint's
-prompt.py, opt-in and from a venv, over 117 requests. These are the text set
+prompt.py, opt-in and from a venv, over 118 requests. These are the text set
 plus the forms only TypeSafe's body has: instructions and criteria as
 objects and arrays (which Liquid writes as Python's repr), pictures as
-assets, and non-Latin single-letter labels. That gives 222 prompts in
-tests/decide/golden.jsonl. Both checks find 0 differences: `make check`
-rebuilds them byte for byte through core/decide.c alone (tests/decidecheck)
-and through `pinfer decide --dump-prompt`, token ids included
-(check-decide). The converter refuses a prompt.py with any other hash.
+assets, non-Latin single-letter labels, and a choice of one. That gives 227
+prompts in tests/decide/golden.jsonl. Both checks find 0 differences: `make
+check` rebuilds them byte for byte through core/decide.c alone
+(tests/decidecheck) and through `pinfer decide --dump-prompt`, token ids
+included (check-decide). The converter refuses a prompt.py with any other
+hash.
 
 **The image budget: 256.** The question was what the file's default should
 be. One option was 256, a single crop. The other was Liquid's native

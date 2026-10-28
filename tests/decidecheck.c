@@ -311,8 +311,6 @@ static void malformed(void) {
     refused("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"choice\",\"instructions\":\"?\"}}}",
             422, "needs criteria");
     refused("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"choice\",\"instructions\":\"?\","
-            "\"criteria\":{\"one\":null}}}}", 422, "2 to 255");
-    refused("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"choice\",\"instructions\":\"?\","
             "\"criteria\":{\"\":\"empty\",\"b\":\"bee\"}}}}", 422, "name is empty");
     refused("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"choice\",\"instructions\":\"?\","
             "\"criteria\":{\"a\":1,\"b\":2}}}}", 422, "option \"a\" (or null) must be");
@@ -323,6 +321,8 @@ static void malformed(void) {
         sprintf(p, "}}}}");
         refused(b, 422, "256 options");
     }
+    refused("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"choice\",\"instructions\":\"?\","
+            "\"criteria\":{}}}}", 422, "has 0 options; a choice takes 1 to 255");
     refused("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"score\",\"instructions\":\"?\","
             "\"criteria\":[\"only\"]}}}", 422, "a score takes 2 to 10");
     refused("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"score\",\"instructions\":\"?\","
@@ -610,6 +610,11 @@ static void answers(void) {
           "\"criteria\":{\"x\":null,\"y\":null}}}}",
           "{\"answers\":{\"t\":{\"type\":\"choice\",\"choice\":\"x\",\"confidence\":0.5,"
           "\"probabilities\":{\"x\":0.5,\"y\":0.5}}},\"usage\":", { 0 } },
+        /* a menu of one: its option, at probability 1 */
+        { "{\"state\":\"x\",\"questions\":{\"o\":{\"type\":\"choice\",\"instructions\":\"?\","
+          "\"criteria\":{\"x\":null}}}}",
+          "{\"answers\":{\"o\":{\"type\":\"choice\",\"choice\":\"x\",\"confidence\":1.0,"
+          "\"probabilities\":{\"x\":1.0}}},\"usage\":", { 0 } },
     };
     for (size_t k = 0; k < sizeof cases / sizeof *cases; k++) {
         memset(g_logit, 0, sizeof g_logit);
@@ -620,6 +625,7 @@ static void answers(void) {
         if (k == 2) { g_logit[900] = logf(0.5f); g_logit[901] = logf(0.8f); g_logit[902] = logf(0.05f);
                       g_logit[903] = logf(0.2f); }
         if (k == 3) { g_logit['x'] = 0; g_logit['y'] = 0; }
+        if (k == 4) g_logit['x'] = -3;
         g_n++;
         pn_decide *r = pn_decide_new(cases[k].body, strlen(cases[k].body), &g_opts, &st, why, sizeof why);
         if (!r) { fail(cases[k].body, why); continue; }
@@ -696,7 +702,8 @@ static void malformed2(void) {
     refused("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"noul\"}}}", 422, "no instructions");
     refused("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"choice\",\"instructions\":\"?\","
             "\"criteria\":{\"b\":null,\"b\":\"bee\"}}}}", 422, "\"b\" appears twice");
-    /* what recipe 1 refuses and recipe 2 takes */
+    /* what recipe 2 takes and recipe 1 refuses, but for the choice of one,
+     * which both take */
     static const char *const ok[] = {
         "{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"noul\",\"instructions\":\"?\","
         "\"criteria\":{\"true\":\"y\"}}}}",
@@ -891,10 +898,10 @@ static void malformed3(void) {
     refused(Q3("{\"type\":\"number\",\"instructions\":\"?\",\"range\":[0,10],\"unit\":5}"), 422,
             "unit must be a string");
     refused(Q3("{\"type\":\"choice\",\"instructions\":\"?\",\"criteria\":[\"a\",\"b\"]}"), 422, "needs criteria");
-    refused(Q3("{\"type\":\"choice\",\"instructions\":\"?\",\"criteria\":{\"a\":null}}"), 422,
-            "has 1 options; a choice takes 2 to 255");
+    refused(Q3("{\"type\":\"choice\",\"instructions\":\"?\",\"criteria\":{}}"), 422,
+            "has 0 options; a choice takes 1 to 255");
     refused(Q3("{\"type\":\"choice\",\"multiple\":true,\"instructions\":\"?\",\"criteria\":{}}"), 422,
-            "has 0 options; a multiple choice takes 1 to 255");
+            "has 0 options; a choice takes 1 to 255");
     refused(Q3("{\"type\":\"choice\",\"instructions\":\"?\",\"criteria\":{\"a\":1,\"b\":null}}"), 422,
             "option \"a\" is described by a string or null");
     refused(Q3("{\"type\":\"choice\",\"multiple\":true,\"instructions\":\"?\",\"criteria\":{\"a\":{\"x\":1}}}"), 422,
