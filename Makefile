@@ -804,7 +804,12 @@ check-image: $(B)tests/imagecheck$(EXE)
 # images the check makes itself (tests/visionenc.py says which and why),
 # and the reference against transformers when the checkpoint is here. A file
 # with no vision tower is skipped with a line, which is every text-only file.
-# <model file>:<checkpoint directory name>. The 2B, 4B and 9B files pass it
+# <model file>:<checkpoint directory name>. The six in the list take 12.3
+# minutes in check-full on the desktop (2026-10-28, the 9950X with nothing else
+# running): Qwen3.5-0.8B 61 s, Gemma 4 E2B 243, LFM2.5-VL-450M 67,
+# EmbeddingGemma 2 128, North-Micro-Vision 169 and LFM3-VL-2B 68; the 450M,
+# EmbeddingGemma 2 and LFM3-VL-2B without their transformers halves, which
+# transformers 5.17 there could not run. The 2B, 4B and 9B files pass it
 # too, in 8.9, 11.4 and 13.6 minutes on the desktop under load with their
 # checkpoints (2026-10-15), too long for every `make check`:
 #   make check-vision-enc VISION_ENC_MODELS="qwen3.5-2b.pnf:Qwen3.5-2B \

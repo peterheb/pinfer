@@ -3375,8 +3375,18 @@ encoder path that Gemma 4's and Qwen3.5's towers run too
 the lead for a faster picture here. The so400m rate is the slower one, and
 its head width of 72 (1152 / 16) is the first thing to look at there.
 On the desktop (Ryzen 9 9950X, avx2, 16 threads), the same picture takes
-106 / 611 / 589 ms to encode and 0.2 / 0.8 / 0.9 s to the first token,
-and decode is 290 / 91 / 39 tok/s.
+85 / 295 / 296 ms to encode and 0.1 / 0.4 / 0.5 s to the first token,
+and decode is 285 / 90 / 38 tok/s (tree `cc31630`, 2026-10-28, `bench
+--image`, the median of six). On 2026-10-18 (tree `5de6499`) the encodes
+were 106 / 611 / 589 ms, and that tree, rebuilt and run beside the new
+one, still reads 111 / 607 / 607. Two changes make the difference, each
+timed against its parent tree, and the trees timed between them move
+nothing. `e656a44`, the encoder's attention at every shipped head width
+(the lead above), took the 1.6B and 3B from 606 and 599 ms to 380 and
+381, and the 450M, whose heads are 64 wide, from 109 to 101. `03ce8f9`
+and `f821b55`, the avx512vnni object's sixteen-row panel, took the three
+from 105 / 373 / 367 to 83 / 295 / 297 ms, and the 250-token turn that
+carries the picture from 150 to 103 ms on the 1.6B.
 
 The int8 path is held to the kernels' bits (`tests/kcheck`). The tower
 around them is not: its LayerNorms, softmax and GELU round in fp32, and
@@ -3972,10 +3982,12 @@ questions at 256 tokens (the other three rows are North's table,
 At 256 tokens it reads the documents best of the four and the charts as
 well as LFM2.5-VL-1.6B, and the scenes' text worst; at 1024 its scene
 text is 78.2%, past all three at 256. It is not ahead of LFM2.5-VL-1.6B
-overall, which has 300M fewer parameters. Where it is ahead is the wait:
-its tower encodes the photograph in 1.49 s on pi5a, where so400m takes
-5.52 s on pi5c, the faster board, so a picture's first token comes in
-4.4 s against 7.4.
+overall, which has 300M fewer parameters. Where it is ahead is the wait.
+On `pi5a` with tree `cc31630` (the LFM2.5-VL section's rows are `pi5c`'s,
+from before `e656a44`), its tower encodes the photograph in 1.49 s where
+LFM2.5-VL-1.6B's so400m takes 4.29 s (best of five `tests/visenc`, the
+two in one pass), and a picture's first token comes in 4.4 s against 6.3
+(the ✧ protocol).
 
 **On the desktop** (Ryzen 9 9950X, avx2, 16 threads; one warm-up, then
 the median of seven `bench --image --no-warm --draft 0 -c 2048`), the
