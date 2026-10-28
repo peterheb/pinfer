@@ -121,25 +121,25 @@ a { color: var(--accent); }
 .msg.assistant .avatar { width: 28px; height: 28px; flex: none; margin-top: .15rem; }
 .msg.assistant .col { min-width: 0; flex: 1; }
 .msg.assistant .body { overflow-wrap: anywhere; }
-.msg .body > :first-child { margin-top: 0; } .msg .body > :last-child { margin-bottom: 0; }
-.body p { margin: 0 0 .75em; }
-.body pre { background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--radius-s);
+.msg .md > :first-child { margin-top: 0; } .msg .md > :last-child { margin-bottom: 0; }
+.md p { margin: 0 0 .75em; }
+.md pre { background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--radius-s);
   padding: .7rem .9rem; overflow-x: auto; font: .85rem/1.5 var(--mono); margin: .5em 0 .9em; }
-.body code { font: .88em var(--mono); background: var(--bg-3); padding: .1em .35em; border-radius: 4px; }
-.body pre code { background: none; padding: 0; font-size: inherit; }
-.body ul, .body ol { margin: 0 0 .75em; padding-left: 1.4em; }
-.body li { margin: .15em 0; }
-.body h1, .body h2, .body h3 { font-size: 1.05em; margin: 1em 0 .4em; }
-.body blockquote { margin: 0 0 .75em; padding-left: .8em; border-left: 3px solid var(--line); color: var(--fg-2); }
-.body hr { border: 0; border-top: 1px solid var(--line); margin: 1em 0; }
-.body table { border-collapse: collapse; margin: 0 0 .9em; font-size: .92em; }
-.body th, .body td { border: 1px solid var(--line); padding: .3em .6em; text-align: left; }
-.body th { background: var(--bg-2); }
+.md code { font: .88em var(--mono); background: var(--bg-3); padding: .1em .35em; border-radius: 4px; }
+.md pre code { background: none; padding: 0; font-size: inherit; }
+.md ul, .md ol { margin: 0 0 .75em; padding-left: 1.4em; }
+.md li { margin: .15em 0; }
+.md h1, .md h2, .md h3 { font-size: 1.05em; margin: 1em 0 .4em; }
+.md blockquote { margin: 0 0 .75em; padding-left: .8em; border-left: 3px solid var(--line); color: var(--fg-2); }
+.md hr { border: 0; border-top: 1px solid var(--line); margin: 1em 0; }
+.md table { border-collapse: collapse; margin: 0 0 .9em; font-size: .92em; }
+.md th, .md td { border: 1px solid var(--line); padding: .3em .6em; text-align: left; }
+.md th { background: var(--bg-2); }
 /* overflow-x: auto makes the box clip vertically too, at KaTeX's tight line
    box, and at 125% display scaling a display fraction's numerator rounds past
    it (the 9 of \frac{9}{5} lost its top, Chromium); the padding moves the
    clip clear of the glyphs, the margin gives the space back */
-.body .katex-display { overflow-x: auto; overflow-y: hidden; padding: .3em 0; margin: .2em 0 .6em; }
+.md .katex-display { overflow-x: auto; overflow-y: hidden; padding: .3em 0; margin: .2em 0 .6em; }
 .cursor::after { content: ""; display: inline-block; width: .55em; height: 1em; vertical-align: -.15em;
   background: var(--fg); border-radius: 2px; margin-left: 2px; animation: blink 1s steps(2) infinite; }
 @keyframes blink { to { visibility: hidden; } }
@@ -150,6 +150,8 @@ details.think summary { cursor: pointer; color: var(--fg-2); list-style: none; d
 details.think summary::-webkit-details-marker { display: none; }
 details.think summary::before { content: "▸"; font-size: .8em; transition: transform .15s; }
 details.think[open] summary::before { transform: rotate(90deg); }
+/* markdown like the reply, but a paragraph keeps its line breaks: a model
+   reasons a line at a time, often with no blank line between thoughts */
 details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px solid var(--line);
   color: var(--fg-2); white-space: pre-wrap; overflow-wrap: anywhere; }
 .thinking summary { animation: pulse 1.4s ease-in-out infinite; }
@@ -391,9 +393,10 @@ const saveChats = () => { if (!store.set("chats", chats))
   $("foot").textContent = "this browser's storage is full: older chats with pictures will not be kept until some are deleted"; };
 
 /* ------------------------------------------------------------- markdown -- */
-// Enough of it for a chat reply: fences, headings, lists, quotes, tables,
-// inline code/bold/italic/links. Text is escaped first, so the model can
-// write anything it likes. A fence still open mid-stream renders as one.
+// Enough of it for a chat reply and its reasoning: fences, headings, lists,
+// quotes, tables, inline code/bold/italic/links. Text is escaped first, so
+// the model can write anything it likes. A fence still open mid-stream
+// renders as one.
 function inline(s) {
   return s.replace(/`([^`]+)`/g, (_, c) => "<code>" + c + "</code>")
           .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
@@ -468,8 +471,8 @@ function msgEl(m) {
     d.lastChild.hidden = !m.content;
   } else {
     d.innerHTML = '<svg class="avatar"><use href="#logo"/></svg><div class="col">' +
-      '<details class="think" open hidden><summary></summary><div class="t"></div></details>' +
-      '<div class="body"></div>' +
+      '<details class="think" open hidden><summary></summary><div class="t md"></div></details>' +
+      '<div class="body md"></div>' +
       '<div class="acts"><button type="button" class="iconbtn sm" title="copy the reply" aria-label="copy">' +
       '<svg><use href="#i-copy"/></svg></button><div class="meta"></div></div></div>';
     const copy = d.querySelector(".acts button");
@@ -490,8 +493,8 @@ function paint(d, m, live) {
   th.classList.toggle("thinking", thinking);
   th.querySelector("summary").textContent = thinking ? "Thinking…"
     : m.meta && m.meta.think ? `Thought for ${m.meta.think} tokens` : "Reasoning";
-  th.querySelector(".t").innerHTML = rich(m.reasoning || "", thinking, esc);
-  body.innerHTML = rich(m.content.replace(/^\s+/, ""), !!live, md);
+  th.querySelector(".t").innerHTML = rich(m.reasoning || "", thinking);
+  body.innerHTML = rich(m.content.replace(/^\s+/, ""), !!live);
   body.classList.toggle("cursor", !!live);
   d.querySelector(".acts button").hidden = !!live || !m.content;
   if (m.meta && m.meta.err) { meta.className = "meta err"; meta.textContent = m.meta.err; }
@@ -567,13 +570,13 @@ function texify(src, upto, output) {
   }
   return { out, parts };
 }
-// src drawn by f (md, or esc for the reasoning), its math rendered; `live`
+// src as markdown, a reply's or its reasoning's, its math rendered; `live`
 // holds back whatever is after the last newline
-function rich(src, live, f, output = "htmlAndMathml") {
+function rich(src, live, output = "htmlAndMathml") {
   src = src.replace(/[]/g, "");
-  if (!window.katex) return f(src);
+  if (!window.katex) return md(src);
   const { out, parts } = texify(src, live ? src.lastIndexOf("\n") + 1 : src.length, output);
-  return f(out).replace(/(\d+)/g, (_, n) => parts[n]);
+  return md(out).replace(/(\d+)/g, (_, n) => parts[n]);
 }
 // the deferred script lands after the history has been drawn
 addEventListener("load", () => { if (window.katex && !streaming) open(cur); });
@@ -602,8 +605,8 @@ function saveChat() {
       (m.content ? '<div class="body">' + esc(m.content) + "</div>" : "") + "</div>";
     return '<div class="msg assistant"><div class="col">' + (m.reasoning ?
       '<details class="think"><summary>' + (m.meta && m.meta.think ? `Thought for ${m.meta.think} tokens` : "Reasoning") +
-      '</summary><div class="t">' + rich(m.reasoning, false, esc, "mathml") + "</div></details>" : "") +
-      '<div class="body">' + rich(m.content.replace(/^\s+/, ""), false, md, "mathml") + "</div></div></div>";
+      '</summary><div class="t md">' + rich(m.reasoning, false, "mathml") + "</div></details>" : "") +
+      '<div class="body md">' + rich(m.content.replace(/^\s+/, ""), false, "mathml") + "</div></div></div>";
   });
   const page = "<!doctype html>\n<html lang=\"en\"><meta charset=\"utf-8\">" +
     '<meta name="viewport" content="width=device-width, initial-scale=1">' +
