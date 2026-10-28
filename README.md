@@ -1364,15 +1364,15 @@ where a dense file the same size gets cut. `serve` on pi5c, a 4 GB Pi 5 with
 | Granite 4.2-3b | 2.36 GB | 80 KB | 6144 | 16384 | **14080** | 1.35 GB at 16384, 1.18 left |
 | SmolLM3-3B | 2.02 GB | 72 KB | 4096 | 12288 | 12288 | 0.91 GB fits |
 | Qwen3.5-2B | 1.91 GB | 12 KB | 6144 | 16384 | 16384 | |
-| LFM2.5-2.6B | 1.65 GB | 16 KB | 2048 | 8192 | 8192 | measured at 2048, its budget then; see below |
+| LFM2.5-2.6B | 1.65 GB | 16 KB | 6144 | 16384 | 16384 | loaded again 2026-10-28; see below |
 | MiniCPM5-2B | 1.56 GB | 42 KB | 6144 | 16384 | 16384 | |
 | Llama-3.2-3B | 2.12 GB | 112 KB | - | 4096 | 4096 | does not reason |
 | SmolLM2-1.7B | 1.12 GB | 192 KB | - | 4096 | 4096 | does not reason |
 
-LFM2.5-2.6B's row is the file as it was that day. At the budget of 6144 it
-carries since 2026-10-28 it wants 16384, whose 0.27 GB of cache fits beside
-the 1.65 GB file and the 400 MB reserve with more than a gigabyte to spare:
-worked out from the table's own figures, not loaded on pi5c again.
+LFM2.5-2.6B's row is the file at the budget of 6144 it has carried since
+2026-10-28, loaded on pi5c that day with MemAvailable at 3774928 kB in
+`/proc/meminfo` before the load: it gets the 16384 it wants, 0.27 GB of
+cache. At its earlier 2048 it wanted and got 8192.
 
 The available figure moves between loads (3.83 to 3.97 GB on pi5c that day),
 so the shrunk lengths move by a few hundred tokens. The 400 MB is measured:
