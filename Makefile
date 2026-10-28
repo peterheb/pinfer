@@ -306,7 +306,7 @@ win_arm64:
 WIN_MODELS := SNAP_MODELS=qwen3.5-0.8b.pnf JSON_MODELS="smollm2-360m.pnf qwen3.5-0.8b.pnf" \
               TOOL_MODELS=qwen3.5-0.8b.pnf
 WIN_TESTS := $(addprefix build/win_x64/tests/,fp16check.exe mathcheck.exe kcheck.exe mdcheck.exe \
-               snapcheck.exe headcheck.exe jsoncheck.exe toolcheck.exe decidecheck.exe)
+               samplecheck.exe snapcheck.exe headcheck.exe jsoncheck.exe toolcheck.exe decidecheck.exe)
 win_x64_check:
 	$(MAKE) CC=$(WIN_X64_CC) B=build/win_x64/ build/win_x64/pinfer.exe $(WIN_TESTS)
 	$(MAKE) -j1 CC=$(WIN_X64_CC) B=build/win_x64/ $(WIN_MODELS) \
@@ -379,6 +379,12 @@ $(B)tests/kcheck$(EXE): tests/kcheck.c $(B)tests/kref.o $(KCHECK_OBJ)
 $(B)tests/mdcheck$(EXE): tests/mdcheck.c core/mdterm.c core/mdterm.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(INC) -o $@ tests/mdcheck.c core/mdterm.c
+
+# The repetition penalty on its own: a sampler, a fixed logit vector and a
+# history, no model. The backend comes along for the softmax pn_sample calls.
+$(B)tests/samplecheck$(EXE): tests/samplecheck.c $(B)core/sampler.o $(KCHECK_OBJ)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/samplecheck.c $(B)core/sampler.o $(KCHECK_OBJ) $(LDFLAGS)
 
 # The same checks under strict C11 with ASan and UBSan: the renderer reads
 # untrusted model output into fixed buffers, which is where an off-by-one
@@ -544,17 +550,19 @@ check-full:
 	$(MAKE) check-vision check-vision-enc
 
 # The half that needs nothing but a compiler, and so runs anywhere: the fp16
-# converter, every kernel against ref, and the chat's Markdown renderer. None
-# reads a model. On avx2, also that the binary keeps its VNNI code behind the
-# CPUID check (tests/isacheck.sh), read with the toolchain's own objdump.
+# converter, every kernel against ref, the chat's Markdown renderer and the
+# repetition penalty. None reads a model. On avx2, also that the binary keeps
+# its VNNI code behind the CPUID check (tests/isacheck.sh), read with the
+# toolchain's own objdump.
 OBJDUMP ?= $(if $(filter win,$(OS)),$(subst clang,objdump,$(CC)),objdump)
 ISA_BIN := $(if $(filter avx2,$(BACKEND)),$(B)pinfer$(EXE) $(B)tests/kcheck$(EXE))
-check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/mathcheck$(EXE) $(B)tests/pnfcheck$(EXE) $(B)tests/kcheck$(EXE) $(B)tests/mdcheck$(EXE) $(B)tests/decidecheck$(EXE) $(ISA_BIN)
+check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/mathcheck$(EXE) $(B)tests/pnfcheck$(EXE) $(B)tests/kcheck$(EXE) $(B)tests/mdcheck$(EXE) $(B)tests/samplecheck$(EXE) $(B)tests/decidecheck$(EXE) $(ISA_BIN)
 	./$(B)tests/fp16check$(EXE)
 	./$(B)tests/mathcheck$(EXE)
 	./$(B)tests/pnfcheck$(EXE)
 	./$(B)tests/kcheck$(EXE)
 	./$(B)tests/mdcheck$(EXE)
+	./$(B)tests/samplecheck$(EXE)
 	./$(B)tests/decidecheck$(EXE) tests/decide/golden.jsonl tests/decide/golden-k2type.jsonl
 	@for b in $(ISA_BIN); do sh tests/isacheck.sh $$b $(OBJDUMP) || exit 1; done
 

@@ -1097,6 +1097,31 @@ the state is read per draw, after the previous token was classified, and
 that reported the bug, the fix is the file carrying `gen.repeat 1.0`; this
 hold is what keeps a card's penalty from doing the same thing.
 
+**The penalty counts an id once.** A logit moves once for each distinct id
+in the last 256 tokens, however often the id is there (`pn_sample`, held to
+it by `tests/samplecheck.c`): that is how transformers, vLLM and llama.cpp
+apply a repetition penalty, so it is what a card's 1.05 or 1.1 was chosen
+under. The table above was taken with the penalty applied once per
+occurrence, which compounds (1.1^6 = 1.77 for an id written six times) and
+leaves an answer unable to restate the numbers its reasoning has just worked
+out: LFM2.5-2.6B reasoned its way to 17 × 23 = 391 and answered "The product
+of 11 and 13 is 143", and LFM3-1.7B, asked for x in 3x + 7 = 25, wrote 18/3,
+then 18/1, then a question nobody had asked. Four short math prompts (17 ×
+23, a train's average speed, 3x + 7 = 25, GSM8K's clips), two seeds, each
+file at its own defaults on the 9950X (2026-10-28), counting the runs whose
+final answer is right, with no stray `</think>` and inside the cap:
+
+| file | once per occurrence | once per id | `--repeat 1` |
+|---|---|---|---|
+| LFM3-1.7B, `--think`, cap 1500 | 1 of 8 | 7 of 8 | 7 of 8 |
+| LFM3-1.7B, no reasoning, cap 1000 | 4 of 8 | 8 of 8 | 8 of 8 |
+| LFM2.5-2.6B, `--think`, cap 1500 | 2 of 8 | 7 of 8 | 7 of 8 |
+
+The run both right-hand columns miss is the same one in each, a block long
+enough (1425 tokens on LFM3, 1470 on LFM2.5-2.6B) to leave its answer 75 and
+30 tokens before the cap. On LFM3's four open prompts (a recipe, an
+explanation, a trip plan, a story) neither rule looped or mixed scripts.
+
 **Reasoning has a budget.** `--think-budget N` (`think_budget` on a request)
 closes the block for the model after N reasoning tokens with the phrasing
 Qwen documents for it, and the answer follows. On a terminal the reasoning is

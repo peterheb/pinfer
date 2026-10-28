@@ -18,6 +18,7 @@
 /tests/toolcheck
 /tests/mdcheck
 /tests/mdcheck-san
+/tests/samplecheck
 /tests/decidecheck
 /tests/decidecheck-san
 /tests/pnfcheck

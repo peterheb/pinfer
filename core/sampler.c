@@ -188,10 +188,29 @@ static void fill_probs(pn_sampler *s, const float *logits) {
 int32_t pn_sample(pn_sampler *s, float *logits) {
     const uint32_t V = s->vocab;
 
+    /* The repetition penalty moves a logit once for each distinct id in the
+     * window, however often the id is there: transformers, vLLM and
+     * llama.cpp all apply it that way, so every card's value was chosen
+     * under it, and it is the one division core/head.c's shortlist bound
+     * allows for. Applied once per occurrence instead, an id written six
+     * times is divided by 1.1^6 = 1.77, and an answer cannot repeat the
+     * numbers its reasoning has just worked out. Four short math prompts x
+     * two seeds at a card's 1.1, counting final answers that were right
+     * with no stray close, per occurrence against once per id: LFM3-1.7B
+     * 1/8 against 7/8 with --think and 4/8 against 8/8 without, LFM2.5-2.6B
+     * 2/8 against 7/8; LFM3's four open prompts looped in neither (README,
+     * "Reasoning and the repetition penalty"). Each logit is still moved by
+     * one division or one multiplication, in the ring's order, so the .exe
+     * and Linux draw alike. Finding the first copy is a scan of the window
+     * before it, 256 x 255 / 2 comparisons a draw at most, against the
+     * vocabulary-long passes below. */
     if (s->cfg.repeat_penalty != 1.0f && !s->hold_repeat && s->hist_n > 0) {
         for (int i = 0; i < s->hist_n; i++) {
             int32_t t = s->hist[i];
             if (t < 0 || (uint32_t)t >= V) continue;
+            int again = 0;          /* the window's first copy of an id pays */
+            for (int j = 0; j < i && !again; j++) again = s->hist[j] == t;
+            if (again) continue;
             /* push toward zero regardless of the logit's sign, the llama.cpp
              * convention - dividing a negative logit would raise it */
             logits[t] = logits[t] > 0 ? logits[t] / s->cfg.repeat_penalty
