@@ -15,11 +15,14 @@ way through a sparse copy of it: its tables written, its payload a hole the
 loader never reads, since every case stops before a weight is touched.
 With --cohere, North-Micro-Vision's file the same way: its DeepStack params
 (image.deep, v.deep<k>.after), its mrope sections, its layer kinds, window
-and heads, and a DeepStack merger's tensor. Standard library only; about a
-second on the desktop.
+and heads, and a DeepStack merger's tensor. With --lfm3vl, LFM3-VL-2B's: the
+tower it names, its key/value heads, its layer kinds and convolution, its
+frames, activation and merger epsilon, and its tensors' names, shapes and
+types. Standard library only; about a second on the desktop.
 
     python3 tests/recipecheck.py models/smollm2-135m.pnf [--marked models/k2-type-0.9b.pnf]
-        [--cohere models/north-micro-vision.pnf] [--pinfer ./pinfer]
+        [--cohere models/north-micro-vision.pnf] [--lfm3vl models/lfm3-vl-2b.pnf]
+        [--pinfer ./pinfer]
 """
 import argparse
 import os
@@ -116,6 +119,7 @@ def main():
     ap.add_argument("model")
     ap.add_argument("--marked", help="a recipe-2 decision file (K2-Type)")
     ap.add_argument("--cohere", help="North-Micro-Vision's file, tower and all")
+    ap.add_argument("--lfm3vl", help="LFM3-VL-2B's file, tower and all")
     ap.add_argument("--pinfer", default="./pinfer")
     a = ap.parse_args()
     p, _, _, _, _ = tables(a.model)
@@ -231,6 +235,64 @@ def main():
             ]
             bad += cases_on(n, a.pinfer, nc, "cohere", tok)
             total += len(nc)
+        if a.lfm3vl:
+            v = os.path.join(d, "v.pnf")
+            sparse_copy(a.lfm3vl, v)
+            tok = ("tokenize", "x")
+            r = run(a.pinfer, v, tok)
+            if r.returncode != 0:
+                print("FAIL the sparse copy of %s does not load: %r" % (a.lfm3vl, r.stderr[-300:]))
+                return 1
+            vp, vt, _, _, _ = tables(v)
+            name = lambda s: struct.pack("<64s", s.encode())
+            # a descriptor's type at +64, dims[0] at +72 and nbytes at +112,
+            # each rewritten so the payload still matches it (pn_pnf_validate)
+            desc = lambda t, off, fmt, *x: (vt[t] + off, struct.pack(fmt, *x))
+            lc = [
+                ("v.tower 2", vp["v.tower"], param("v.tower", U32, u(2)),
+                 "vision tower 2, and the lfm2 arch has 2"),
+                ("16 heads over 3", vp["v.n_kv_heads"], param("v.n_kv_heads", U32, u(3)),
+                 "16 vision heads over 3 key/value heads"),
+                ("16 heads over 0", vp["v.n_kv_heads"], param("v.n_kv_heads", U32, u(0)),
+                 "16 vision heads over 0 key/value heads"),
+                ("16 heads over 16", vp["v.n_kv_heads"], param("v.n_kv_heads", U32, u(16)),
+                 "tensor 'v.l2.k' is [512,1024], expected [1024,1024]"),
+                ("a layer of kind 1", vp["v.l2.kind"], param("v.l2.kind", U32, u(1)),
+                 "vision layer 2 has kind 1"),
+                ("no kind for the last layer", vp["v.l13.kind"], param("v.l13.kinX", U32, u(2)),
+                 "missing param 'v.l13.kind'"),
+                ("an even convolution", vp["v.conv_kernel"], param("v.conv_kernel", U32, u(4)),
+                 "a 4 x 4 vision convolution"),
+                ("a 17 x 17 convolution", vp["v.conv_kernel"], param("v.conv_kernel", U32, u(17)),
+                 "a 17 x 17 vision convolution"),
+                ("a 5 x 5 convolution of 3 x 3 taps", vp["v.conv_kernel"],
+                 param("v.conv_kernel", U32, u(5)),
+                 "tensor 'v.l0.conv_w' is [9,1024], expected [25,1024]"),
+                ("one frame", vp["v.frames"], param("v.frames", U32, u(1)),
+                 "tensor 'v.patch' is [1024,1536], expected [1024,768]"),
+                ("no frames", vp["v.frames"], param("v.frames", U32, u(0)),
+                 "invalid vision patch, merge, frame or rope geometry"),
+                ("a GELU MLP", vp["v.act"], param("v.act", U32, u(0)),
+                 "LFM3-VL's vision MLP is SwiGLU (v.act 2); v.act says 0"),
+                ("activation 3", vp["v.act"], param("v.act", U32, u(3)),
+                 "invalid vision geometry, epsilon, activation or token budget"),
+                ("merger epsilon 0", vp["v.merge_eps"], param("v.merge_eps", F32, struct.pack("<f", 0.0)),
+                 "the vision merger's epsilon is 0"),
+                ("merger epsilon NaN", vp["v.merge_eps"],
+                 param("v.merge_eps", F32, struct.pack("<I", 0x7fc00000)),
+                 "parameter 'v.merge_eps' is not finite"),
+                ("no taps", vt["v.l0.conv_w"], name("v.l0.conv_X"), "missing tensor 'v.l0.conv_w'"),
+                ("no conv output", vt["v.l13.conv_out"], name("v.l13.conv_ouX"),
+                 "missing tensor 'v.l13.conv_out'"),
+                ("no key norm", vt["v.l12.k_norm"], name("v.l12.k_norX"), "missing tensor 'v.l12.k_norm'"),
+                ("a 32-wide q norm", [desc("v.l2.q_norm", 72, "<Q", 32), desc("v.l2.q_norm", 112, "<Q", 128)],
+                 "tensor 'v.l2.q_norm' is [1,32], expected [1,64]"),
+                ("taps at q8_0", [desc("v.l0.conv_w", 64, "<I", 2),
+                                  desc("v.l0.conv_w", 112, "<Q", 9 * 1024 // 32 * 34)],
+                 "tensor 'v.l0.conv_w' must be f32"),
+            ]
+            bad += cases_on(v, a.pinfer, lc, "lfm3vl", tok)
+            total += len(lc)
     print("recipecheck: %d of %d refused at load" % (total - bad, total))
     return 1 if bad else 0
 

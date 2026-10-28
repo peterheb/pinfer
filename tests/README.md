@@ -281,6 +281,14 @@ and `visionref.py` put 5.16.0's back
 sets after the rows, and `visioncheck.py` feeds them to the engine with
 the rows.
 
+And LFM3-VL: Qwen2-VL's resize and patch layout at `--max-tokens` (256,
+the file's), the template's `<|image|>` widened between `<|vision_start|>`
+and `<|vision_end|>` at the text's own 1-D positions, and the checkpoint's
+own model and processor (`modeling_lfm3_vl.py`,
+`image_processing_lfm3_vl.py`), read before they are run. They need a
+transformers that can import them (5.21 can, the venv's 5.17 cannot) and
+torchvision for the processor's resize.
+
 **`visionembed.py`** — EmbeddingGemma 2's image embeddings against
 sentence-transformers (`ref`, once, needs torch), and through `pinfer embed
 --image` and `/v1/embeddings` content parts (`check`, standard library, in

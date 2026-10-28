@@ -11,13 +11,15 @@
     python3 tests/visionsample.py nll    a.jsonl b.jsonl
 
 SET is the directory tests/visionset.py built: set.jsonl and img/*.ppm.
-The checkpoint is Qwen3.5, North-Micro-Vision, Gemma 4 (E2B, E4B) or
-LFM2.5-VL: --hf-dir's config.json says which, and with it the processor, the
-pixels' layout, the template's image placeholder and the stop tokens (Model,
-make_pixels). North's pixels are Qwen's, and so is its budget.
-Qwen3.5's budget is --max-pixels, Gemma 4's and LFM2.5-VL's --max-tokens
-(LFM2.5-VL's in the engine's sense, tiles and thumbnail together:
-ref_lfm2_vision.layout).
+The checkpoint is Qwen3.5, North-Micro-Vision, Gemma 4 (E2B, E4B),
+LFM2.5-VL or LFM3-VL: --hf-dir's config.json says which, and with it the
+processor, the pixels' layout, the template's image placeholder and the stop
+tokens (Model, make_pixels). North's pixels are Qwen's, and so is its budget.
+Qwen3.5's budget is --max-pixels, Gemma 4's, LFM2.5-VL's and LFM3-VL's
+--max-tokens (LFM2.5-VL's in the engine's sense, tiles and thumbnail
+together: ref_lfm2_vision.layout). LFM3-VL's model and processor are the
+checkpoint's own Python, which needs a transformers that can import it
+(5.21 can, 5.17 cannot).
 
 `sample` has transformers' model in float32 on the GPU (TF32 off) answer
 each image's open prompt by pure sampling - temperature 1, top_p 1, top_k 0,
@@ -164,10 +166,10 @@ def fnv_digest(rgb):
 
 
 def family(hf_dir):
-    """"gemma4", "lfm2_vl" or "qwen35": whose processor and template the set
-    is run through."""
+    """"gemma4", "lfm2_vl", "lfm3_vl" or "qwen35": whose processor and
+    template the set is run through."""
     mt = json.load(open(os.path.join(hf_dir, "config.json"))).get("model_type", "")
-    return mt if mt in ("gemma4", "lfm2_vl") else "qwen35"
+    return mt if mt in ("gemma4", "lfm2_vl", "lfm3_vl") else "qwen35"
 
 
 # Gemma 4 lays an image out as transformers' Gemma4ImageProcessor does: the
@@ -300,7 +302,49 @@ def lfm2_run(L):
     return s + "<|img_thumbnail|>" + "<image>" * ((L["thumb"][0] // 32) * (L["thumb"][1] // 32))
 
 
+# LFM3-VL lays an image out as Qwen3.5 does: smart_resize at 32 under a
+# budget in image tokens, the frame twice, merge-block order, so Qwen's
+# (pixel_values, image_grid_thw) and unpatch serve it. Its processor is the
+# checkpoint's own code, and it resizes with torchvision as LFM2.5-VL's does.
+
+def lfm3_hf_pixels(hf_dir, max_tokens):
+    import torch
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+    IP = get_class_from_dynamic_module("image_processing_lfm3_vl.Lfm3VlImageProcessor", hf_dir)
+    pp = json.load(open(os.path.join(hf_dir, "processor_config.json")))["image_processor"]
+    for k in ("image_processor_type", "auto_map"):
+        pp.pop(k, None)
+    f = pp["patch_size"] * pp["merge_size"]
+    pp["size"] = dict(pp["size"], longest_edge=max_tokens * f * f)
+    proc = IP(**pp)
+
+    def fn(rgb):
+        o = proc(images=[torch.from_numpy(rgb).permute(2, 0, 1)], return_tensors="np")
+        return o["pixel_values"].astype(np.float32), np.asarray(o["image_grid_thw"])
+    fn.tag = "hf-torchvision max_tokens=%d" % max_tokens
+    return fn
+
+
+def lfm3_pinfer_pixels(hf_dir, max_tokens):
+    from pinfer_tools import ref_lfm3_vision as L3
+    cfg = L3.hf_config(json.load(open(os.path.join(hf_dir, "config.json"))),
+                       json.load(open(os.path.join(hf_dir, "processor_config.json")))["image_processor"])
+    cfg["max_tokens"] = max_tokens
+
+    def fn(rgb):
+        _, pv, (gh, gw) = L3.preprocess(rgb, cfg)
+        return pv.astype(np.float32), np.array([[1, gh, gw]])
+    fn.tag = "pinfer pinfer_tools.ref_lfm3_vision max_tokens=%d" % max_tokens
+    return fn
+
+
 def make_pixels(a):
+    if family(a.hf_dir) == "lfm3_vl":
+        fn = lfm3_hf_pixels(a.hf_dir, a.max_tokens) if a.pixels == "hf" else \
+            lfm3_pinfer_pixels(a.hf_dir, a.max_tokens)
+        fn.small = unpatch
+        fn.digest = lambda pv, aux: fnv_digest(fn.small(pv, aux))
+        return fn
     if family(a.hf_dir) == "lfm2_vl":
         from pinfer_tools import ref_lfm2_vision as V
         fn = lfm2_hf_pixels(a.hf_dir, a.max_tokens) if a.pixels == "hf" else \
@@ -347,6 +391,11 @@ class Model:
         if kw:
             from pinfer_tools import ref_cohere
             ref_cohere.use_516_rotary()
+        # LFM3-VL is the checkpoint's own modeling_lfm3_vl.py, read before it
+        # is run, from the directory that was converted
+        self.lfm3 = cfg.get("model_type") == "lfm3_vl"
+        if self.lfm3:
+            kw = dict(trust_remote_code=True)
         try:
             self.model = AutoModelForImageTextToText.from_pretrained(
                 hf_dir, dtype=dt, device_map=device, **kw).eval()
@@ -364,6 +413,12 @@ class Model:
             self.stop = [self.tok.convert_tokens_to_ids("<|END_OF_TURN_TOKEN|>")]
             self.pad_gen = self.tok.convert_tokens_to_ids("<PAD>")
             self.pad_tok, self.pad_id = "<|IMAGE_PAD|>", cfg["image_token_id"]
+        elif self.lfm3:
+            # the template writes <|vision_start|><|image|><|vision_end|>; the
+            # processor widens <|image|> to one per token (Lfm3VlProcessor)
+            self.merge = cfg["downsample_factor"]
+            self.stop = [self.tok.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|endoftext|>")]
+            self.pad_tok, self.pad_id = "<|image|>", cfg["image_token_id"]
         elif self.lfm2:
             # the template writes <image>; the processor widens it to the run
             # between <|image_start|> and <|image_end|> (Lfm2VlProcessor)
@@ -420,11 +475,15 @@ class Model:
             run = self.pad_tok * n
             img = dict(image_grid_thw=t.from_numpy(np.asarray(aux, np.int64)).to(self.device))
         ids = self.tok(rendered.replace(self.pad_tok, run), add_special_tokens=False)["input_ids"]
-        return rendered, n, dict(
-            input_ids=t.tensor([ids], device=self.device),
-            attention_mask=t.ones(1, len(ids), dtype=t.long, device=self.device),
-            mm_token_type_ids=t.tensor([[int(i == self.pad_id) for i in ids]], device=self.device),
-            pixel_values=t.from_numpy(pv).to(self.device), **img)
+        x = dict(input_ids=t.tensor([ids], device=self.device),
+                 attention_mask=t.ones(1, len(ids), dtype=t.long, device=self.device),
+                 pixel_values=t.from_numpy(pv).to(self.device), **img)
+        # Qwen's 3-D positions are found from the token types; LFM3-VL's text
+        # positions are 1-D, in line, and its forward takes no such ids
+        if not self.lfm3:
+            x["mm_token_type_ids"] = t.tensor([[int(i == self.pad_id) for i in ids]],
+                                              device=self.device)
+        return rendered, n, x
 
     def generate(self, x, sample, max_new, seed=None):
         t = self.torch
@@ -791,7 +850,8 @@ def main(argv=None):
         p.add_argument("--pixels", choices=("hf", "pinfer"), default="hf")
         p.add_argument("--max-pixels", type=int, default=262144, help="Qwen3.5: the budget")
         p.add_argument("--max-tokens", type=int, default=280,
-                       help="Gemma 4: the budget, its processor's max_soft_tokens")
+                       help="Gemma 4: the budget, its processor's max_soft_tokens; LFM2.5-VL "
+                            "and LFM3-VL: the budget in image tokens (256 for both)")
         p.add_argument("--pinfer-module", default="pinfer_tools.ref_qwen35_vision")
         p.add_argument("--out", default=None, required=name == "teacher",
                        help="default SET/ref/{samples,greedy}.jsonl")

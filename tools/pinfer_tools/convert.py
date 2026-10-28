@@ -2014,6 +2014,98 @@ def add_lfm2_vision(b, path, opt, cfg, src):
     return True
 
 
+# The image-token budget an LFM3-VL file carries (v.max_tokens). The
+# checkpoint's own processor never tiles and resizes a picture down only past
+# 16384 tokens, so a phone's photograph would be that; README, "LFM3-VL-2B,
+# measured on what it is for", has the measurement that set this.
+LFM3_VISION_TOKENS = 256
+
+
+def add_lfm3_vision(b, path, opt, cfg, src):
+    """LFM3-VL's tower and projector under v.*, and the image.* params of the
+    text half: the pad and the run's two ends. Nothing when --vision-type is
+    none. The tensors come from ref_lfm3_vision.HfVision, which holds the one
+    transform (the conv kernel written tap-major), so the reference and the
+    file cannot disagree. The patch kernel keeps both temporal slices,
+    [hidden][3 * 2 * 16 * 16] as the checkpoint has it: a still is the same
+    frame in both (v.frames), which is the processor's own layout and the
+    one a video's two frames would take."""
+    if opt.vision is None:
+        return False
+    from . import ref_lfm3_vision as V
+    budget = opt.vision_tokens or LFM3_VISION_TOKENS
+    W = V.HfVision(path, budget)
+    c = W.cfg
+    H, L, P, F, K = c["hidden"], c["n_layers"], c["patch"], c["frames"], c["conv_kernel"]
+    nh, nkv, I = c["n_heads"], c["n_kv_heads"], c["intermediate"]
+    hd = H // nh
+    for key, name in (("pad", "image_token_id"), ("start", "vision_start_token_id"),
+                      ("end", "vision_end_token_id")):
+        if c[key] != cfg.get(name, c[key]):
+            raise SystemExit("lfm3_vl: %s is %d in the tokenizer, %d in config.json"
+                             % (name, c[key], cfg[name]))
+    b.u32("image.pad", c["pad"])
+    b.u32("image.start", c["start"])
+    b.u32("image.end", c["end"])
+    params = [("v.tower", "u32", V.TOWER), ("v.n_layers", "u32", L), ("v.hidden", "u32", H),
+              ("v.n_heads", "u32", nh), ("v.n_kv_heads", "u32", nkv),
+              ("v.intermediate", "u32", I), ("v.act", "u32", 2), ("v.eps", "f32", c["eps"]),
+              ("v.merge_eps", "f32", c["merge_eps"]), ("v.max_tokens", "u32", budget),
+              ("v.min_tokens", "u32", c["min_tokens"]), ("v.patch", "u32", P),
+              ("v.merge", "u32", c["merge"]), ("v.frames", "u32", F),
+              ("v.rope_theta", "f32", c["rope_theta"]), ("v.conv_kernel", "u32", K),
+              ("v.out_hidden", "u32", c["out_hidden"])]
+    params += [("v.mean%d" % i, "f32", float(c["mean"][i])) for i in range(3)]
+    params += [("v.std%d" % i, "f32", float(c["std"][i])) for i in range(3)]
+    params += [("v.l%d.kind" % l, "u32", k) for l, k in enumerate(c["kinds"])]
+    for k, kind, val in params:
+        (b.u32 if kind == "u32" else b.f32)(k, val)
+
+    def kind(ty, cols):
+        # a K-quant row is whole 256-weight super-blocks, as Options.pick says
+        if ty in (pnf.Q4_K, pnf.Q6_K) and cols % pnf.QK_K:
+            return pnf.Q4_1 if ty == pnf.Q4_K else pnf.Q8_0
+        return ty
+
+    def producer(ty, rows, cols, get):
+        def produce():
+            a = np.ascontiguousarray(get().reshape(rows, cols), np.float32)
+            return _chunked(rows, cols, ty, lambda r0, r1: kquant.quantize_rows(a[r0:r1], ty))
+        return produce
+
+    mt, pt = opt.vision, opt.vision_patch or opt.vision
+    jt = opt.vision_merger or opt.vision
+    patch_cols, m4, ph, out = 3 * F * P * P, H * c["merge"] ** 2, c["proj_hidden"], c["out_hidden"]
+    entries = [("v.patch", kind(pt, patch_cols), H, patch_cols),
+               ("v.embed_norm", pnf.F32, 1, H)]
+    for l, k in enumerate(c["kinds"]):
+        p = "v.l%d." % l
+        entries.append((p + "op_norm", pnf.F32, 1, H))
+        if k == V.KIND_ATTN:
+            entries += [(p + "q", kind(mt, H), nh * hd, H), (p + "k", kind(mt, H), nkv * hd, H),
+                        (p + "v", kind(mt, H), nkv * hd, H), (p + "o", kind(mt, nh * hd), H, nh * hd),
+                        (p + "q_norm", pnf.F32, 1, hd), (p + "k_norm", pnf.F32, 1, hd)]
+        else:
+            entries += [(p + "conv_in", kind(mt, H), 3 * H, H), (p + "conv_w", pnf.F32, K * K, H),
+                        (p + "conv_out", kind(mt, H), H, H)]
+        entries += [(p + "ffn_norm", pnf.F32, 1, H),
+                    (p + "w_gate", kind(mt, H), I, H), (p + "w_up", kind(mt, H), I, H),
+                    (p + "w_down", kind(mt, I), H, I)]
+    entries += [("v.merge_ln", pnf.F32, 1, H), ("v.merge_ln_b", pnf.F32, 1, H),
+                ("v.merge_fc1", kind(jt, m4), ph, m4), ("v.merge_fc1_b", pnf.F32, 1, ph),
+                ("v.merge_fc2", kind(jt, ph), out, ph), ("v.merge_fc2_b", pnf.F32, 1, out)]
+    for name, ty, rows, cols in entries:
+        dims = (rows, cols) if rows > 1 else (cols,)
+        b.tensor(name, ty, dims, producer(ty, rows, cols, lambda nm=name: W.get(nm)))
+    n_conv = sum(1 for k in c["kinds"] if k == V.KIND_CONV)
+    log("  vision: LFM3-VL %d blocks (%d conv + %d attention), hidden %d, %d heads over %d, "
+        "MLP %d (SwiGLU), %d x %d conv, projector %d -> %d -> %d; %s (patch %s, projector %s); "
+        "budget %d image tokens"
+        % (L, n_conv, L - n_conv, H, nh, nkv, I, K, K, m4, ph, out, pnf.TYPE_NAMES[mt],
+           pnf.TYPE_NAMES[pt], pnf.TYPE_NAMES[jt], budget))
+    return True
+
+
 # ------------------------------------------------------ safetensors: lfm2 --
 
 # ------------------------------------------------------------------ lfm2 --
@@ -2144,11 +2236,11 @@ def decide_marked(path, id_str):
 
 
 def convert_lfm2_hf(path, out_path, opt, cfg, src):
-    """An LFM2 / LFM2.5 checkpoint, or an LFM2.5-VL one: its text model is
-    the same block under model.language_model. (text_config), and its
-    vision tower and projector go in after it (add_lfm2_vision) unless
-    --vision-type is none."""
-    vl = cfg.get("model_type") == "lfm2_vl"
+    """An LFM2 / LFM2.5 / LFM3 checkpoint, or an LFM2.5-VL or LFM3-VL one:
+    its text model is the same block under model.language_model.
+    (text_config), and its vision tower and projector go in after it
+    (add_lfm2_vision, add_lfm3_vision) unless --vision-type is none."""
+    vl = cfg.get("model_type") in ("lfm2_vl", "lfm3_vl")
     tcfg = cfg["text_config"] if vl else cfg
     check_rope_type(tcfg, path)
     tj = json.load(open(os.path.join(path, "tokenizer.json")))
@@ -2205,7 +2297,8 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
             prod = st_producer(src, e.src, rows, cols, ty, flat=True, qw=opt.qw(e.name))
         b.tensor(e.name, ty, dims, prod)
     if vl:
-        add_lfm2_vision(b, path, opt, cfg, src)
+        (add_lfm3_vision if cfg["model_type"] == "lfm3_vl" else add_lfm2_vision)(
+            b, path, opt, cfg, src)
     if not decide:
         b.gen(gendefaults.resolve("lfm2", chat, name, path))
     b.write(out_path, tok_blob)

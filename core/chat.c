@@ -151,13 +151,16 @@ void pn_chat_set_tools(pn_chat *c, const char *tools) {
  * <|image_end|> (a tiled picture's markers are inside the run, the
  * encoder's: arch/lfm2_vision.c). Every LFM2 template walks a message's
  * parts the same way, so a text-only LFM2 file renders an image part too,
- * and is then refused with the reason (pn_image_embed). North's Jinja
+ * and is then refused with the reason (pn_image_embed). LFM3's Jinja, which
+ * LFM3-VL-2B and LFM3-1.7B share byte for byte, writes Qwen3.5's string
+ * with <|image|> for the pad, in a message of any role. North's Jinja
  * writes Qwen3.5's string in Cohere's capitals, and only in a user turn: a
  * system or assistant message keeps its text parts alone. No other family
  * here has images. */
 #define QWEN_IMAGE "<|vision_start|><|image_pad|><|vision_end|>"
 #define GEMMA_IMAGE "<|image><|image|><image|>"
 #define LFM2_IMAGE "<|image_start|><image><|image_end|>"
+#define LFM3_IMAGE "<|vision_start|><|image|><|vision_end|>"
 #define COHERE_IMAGE "<|VISION_START|><|IMAGE_PAD|><|VISION_END|>"
 
 /* Gemma 4's template and NVIDIA's revision of it for Nemotron 3.5 Bolt, which
@@ -171,6 +174,7 @@ const char *pn_chat_image_marker(uint32_t chat_id) {
     if (chat_id == PN_CHAT_QWEN35 || chat_id == PN_CHAT_MIMO) return QWEN_IMAGE;
     if (is_gemma4(chat_id)) return GEMMA_IMAGE;
     if (chat_id == PN_CHAT_LFM2 || chat_id == PN_CHAT_LFM2_THINK) return LFM2_IMAGE;
+    if (chat_id == PN_CHAT_LFM3) return LFM3_IMAGE;
     if (chat_id == PN_CHAT_COHERE) return COHERE_IMAGE;
     return NULL;
 }
@@ -186,10 +190,15 @@ char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
         pn_str_puts(&s, content && content->kind == PNJ_STR ? content->v.str : "");
         return s.p ? s.p : strdup("");
     }
+    /* LFM3's Jinja joins a tool result's parts by a newline, every part
+     * after the first, an image's or an empty text's too
+     * (render_tool_response); its other turns' parts it concatenates */
+    int lfm3_tool = chat_id == PN_CHAT_LFM3 && !strcmp(role, "tool");
     for (int j = content->first; j >= 0; j = d->nodes[j].next) {
         pn_json_node *part = &d->nodes[j];
         const char *type = pn_json_str(d, part, "type", "");
         pn_json_node *iu = pn_json_get(d, part, "image_url");
+        if (lfm3_tool && j != content->first) pn_str_puts(&s, "\n");
         if (!strcmp(type, "image_url") || iu) {
             /* {"url": "..."} as OpenAI sends it, or the bare string some
              * clients write */
@@ -218,12 +227,8 @@ char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
         const char *t = pn_json_str(d, part, "text", "");
         if (!*t) continue;
         /* A template that walks the parts concatenates them; for the rest,
-         * whose Jinja takes a string, the text parts are joined by a newline.
-         * LFM3's walks them too, with no image marker here because its file
-         * has no tower, and joins a tool result's parts by a newline
-         * (render_tool_response) */
-        if (!mark && s.n && (chat_id != PN_CHAT_LFM3 || !strcmp(role, "tool")))
-            pn_str_puts(&s, "\n");
+         * whose Jinja takes a string, the text parts are joined by a newline */
+        if (!mark && s.n) pn_str_puts(&s, "\n");
         if (is_gemma4(chat_id)) {
             /* Gemma 4's walk trims each text part ({{ item['text'] | trim }});
              * a system message's it also follows with a space */
@@ -762,10 +767,11 @@ static void render_lfm2_think(pn_chat *c, int gen) { render_lfm2_x(c, gen, 1); }
  *     writes it closed and empty with thinking off. The Jinja's default is
  *     on; pinfer's, as for every family here, is off until asked for.
  *
- * A message's text parts are concatenated with nothing between them, as the
- * Jinja walks them (pn_chat_content). <|tool_call_start|> and the rest of
- * LFM2's tool tokens are still in the vocabulary, and nothing here writes
- * them.
+ * A message's parts are concatenated with nothing between them, as the Jinja
+ * walks them, and a tool result's are a newline apart; an image part is
+ * LFM3_IMAGE, in a turn of any role (pn_chat_content). <|tool_call_start|>
+ * and the rest of LFM2's tool tokens are still in the vocabulary, and nothing
+ * here writes them.
  */
 #define LFM3_NO_THINK "<think></think>"
 

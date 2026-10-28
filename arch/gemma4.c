@@ -269,5 +269,6 @@ static void gemma4_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
 }
 
 extern const pn_vision_arch pn_vision_gemma4;    /* arch/gemma4_vision.c */
+static const pn_vision_arch *const gemma4_towers[] = { &pn_vision_gemma4, NULL };
 
-const pn_arch pn_arch_gemma4 = { "gemma4", gemma4_bind, gemma4_layer_fwd, &pn_vision_gemma4 };
+const pn_arch pn_arch_gemma4 = { "gemma4", gemma4_bind, gemma4_layer_fwd, gemma4_towers };

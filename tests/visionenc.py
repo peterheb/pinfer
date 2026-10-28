@@ -39,6 +39,13 @@ Its processor is torchvision's (no PIL path exists), so against transformers
 it needs torchvision and counts the pixels a level off rather than failing
 on them.
 
+An LFM3-VL file (v.tower 1, ref_lfm3_vision) is checked as Qwen3.5's is,
+the large image a second time at 1024 tokens. Its tower and processor are
+the checkpoint's own code (modeling_lfm3_vl.py, image_processing_lfm3_vl.py),
+which need transformers 5.21 and torchvision: with a transformers that cannot
+run them, the comparison with them is skipped with a line. The processor's
+pixels are torchvision's resize, counted a level off as LFM2.5-VL's are.
+
 Exit status 1 if any stage is past its tolerance.
 """
 import argparse
@@ -53,6 +60,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from pinfer_tools import pnf                                    # noqa: E402
 from pinfer_tools import ref_gemma4_vision as G                 # noqa: E402
 from pinfer_tools import ref_lfm2_vision as LV                  # noqa: E402
+from pinfer_tools import ref_lfm3_vision as L3                  # noqa: E402
 from pinfer_tools import ref_qwen35_vision as Q                 # noqa: E402
 
 R = Q       # the file's tower's reference, which main() picks by the file's arch
@@ -108,9 +116,10 @@ def diff(got, ref):
     return d.max(), d.max() / scale, frob, cos.min()
 
 
-def run_c(visenc, model, image, d, env=None):
-    r = subprocess.run([visenc, model, image, "--dump", d], capture_output=True, text=True,
-                       env=dict(os.environ, **(env or {})))
+def run_c(visenc, model, image, d, env=None, budget=None):
+    r = subprocess.run([visenc, model, image, "--dump", d]
+                       + (["--budget", str(budget)] if budget else []), capture_output=True,
+                       text=True, env=dict(os.environ, **(env or {})))
     if r.returncode:
         raise SystemExit("visenc failed on %s:\n%s%s" % (image, r.stdout, r.stderr))
     line = r.stdout.splitlines()[0]          # "<img>: WxH -> GWxGH tokens (n), ..., digest X"
@@ -134,22 +143,24 @@ def compare(label, got, st, stages, tol):
     return bad
 
 
-def check(model, image, visenc, W, Whf):
+def check(model, image, visenc, W, Whf, budget=None):
     """One image: C against the emulating reference, stage by stage, on the
-    engine's own path and, for a quantised tower, on the float path too."""
+    engine's own path and, for a quantised tower, on the float path too.
+    `budget` None is the file's."""
     name = os.path.basename(image)
     rgb = R.read_ppm(image)
     i8 = any(t in R.I8_TYPES for k, t in W.types.items() if k.startswith("v."))
     st = {}
-    R.encode(W, rgb, kv_f16=True, act8=True, stages=st)
+    R.encode(W, rgb, budget, kv_f16=True, act8=True, stages=st)
     ph, pw = (st["pixels"].shape[0] // W.cfg["patch"], st["pixels"].shape[1] // W.cfg["patch"])
     m, L = W.cfg.get("merge") or W.cfg["pool"], W.cfg["n_layers"]
     stages = ["patches", "embed", "block0", "block%d" % (L // 2), "block%d" % (L - 1)] \
         + (["pooled"] if "pool" in W.cfg else []) \
         + ["deep%d" % k for k in range(len(W.cfg.get("deep") or ()))] + ["merged"]
-    print("%s: %dx%d -> %dx%d tokens" % (name, rgb.shape[1], rgb.shape[0], pw // m, ph // m))
+    print("%s: %dx%d -> %dx%d tokens%s" % (name, rgb.shape[1], rgb.shape[0], pw // m, ph // m,
+                                          " (budget %d)" % budget if budget else ""))
     with tempfile.TemporaryDirectory() as d:
-        gh, gw, dig, got = run_c(visenc, model, image, d)
+        gh, gw, dig, got = run_c(visenc, model, image, d, budget=budget)
     if (gh, gw) != (ph // m, pw // m):
         print("  FAIL grid: C %dx%d, reference %dx%d" % (gw, gh, pw // m, ph // m))
         return 1
@@ -166,7 +177,7 @@ def check(model, image, visenc, W, Whf):
         st2 = {"patches": st["patches"]}
         R.Tower(W, kv_f16=True).forward(st["patches"], ph, pw, st2)
         with tempfile.TemporaryDirectory() as d:
-            _, _, _, got2 = run_c(visenc, model, image, d, {"PN_NO_I8": "1"})
+            _, _, _, got2 = run_c(visenc, model, image, d, {"PN_NO_I8": "1"}, budget)
         bad += compare("PN_NO_I8=1, against the reference with fp16 K and V:",
                        got2, st2, stages[1:], TOL_F32)
     a, r, f, c = diff(got["merged"], R.Tower(W).forward(st["patches"], ph, pw))
@@ -437,6 +448,91 @@ def against_transformers_lfm2(hf_dir, images, cfg):
     return bad, Whf
 
 
+def against_transformers_lfm3(hf_dir, images, cfg):
+    """The pixels against the checkpoint's Lfm3VlImageProcessor (torchvision's
+    resize, which rounds Pillow's filter differently: counted, not failed),
+    and the reference tower against its Lfm3VlVisionModel +
+    Lfm3VlMultiModalProjector in float32 on the processor's own pixels. Both
+    are the checkpoint's code, run from the directory the operator already
+    downloaded and converted (nothing is fetched); a transformers that cannot
+    import it gets a line instead."""
+    import torch
+    Whf = L3.HfVision(hf_dir, cfg["max_tokens"])
+    try:
+        from transformers import AutoConfig
+        from transformers.dynamic_module_utils import get_class_from_dynamic_module
+        full = AutoConfig.from_pretrained(hf_dir, trust_remote_code=True)
+        VM = get_class_from_dynamic_module("modeling_lfm3_vl.Lfm3VlVisionModel", hf_dir)
+        PJ = get_class_from_dynamic_module("modeling_lfm3_vl.Lfm3VlMultiModalProjector", hf_dir)
+        IP = get_class_from_dynamic_module("image_processing_lfm3_vl.Lfm3VlImageProcessor", hf_dir)
+    except Exception as e:      # an ImportError or a missing name, depending on the release
+        print("against transformers: skipped, this transformers cannot run the checkpoint's "
+              "code (%s)" % str(e).splitlines()[0][:100])
+        return 0, Whf
+    torch.set_num_threads(max(1, os.cpu_count() or 1))
+    vc = full.vision_config
+    vc._attn_implementation = "eager"
+    tower = VM(vc).float().eval()
+    proj = PJ(full).float().eval()
+    sdt, sdp = {}, {}
+    for n in Whf.st.index:
+        for pre, sd in ((L3.HF, sdt), (L3.PROJ, sdp)):
+            if n.startswith(pre):
+                shape = Whf.st.shape(n)
+                sd[n[len(pre):]] = torch.from_numpy(
+                    Whf.st.rows(n, 0, 1, cols=int(np.prod(shape))).reshape(shape)
+                    .astype(np.float32).copy())
+    tower.load_state_dict(sdt)
+    proj.load_state_dict(sdp)
+    f = cfg["patch"] * cfg["merge"]
+    proc = IP(size={"shortest_edge": cfg["min_tokens"] * f * f,
+                    "longest_edge": cfg["max_tokens"] * f * f})
+    bad = 0
+    print("against transformers (%s):" % os.path.basename(os.path.normpath(hf_dir)))
+    for image in images:
+        rgb = L3.read_ppm(image)
+        o = proc(images=[torch.from_numpy(rgb).permute(2, 0, 1)], return_tensors="pt")
+        pv, thw = o["pixel_values"], o["image_grid_thw"]
+        small, _, (ph, pw) = L3.preprocess(rgb, cfg)
+        if (int(thw[0, 1]), int(thw[0, 2])) != (ph, pw):
+            print("  FAIL %s: grid %s against %dx%d" % (os.path.basename(image), thw.tolist(), ph, pw))
+            bad += 1
+            continue
+        # back to bytes from the first frame: (q - 127.5) / 127.5 rounds back to q
+        p, m = cfg["patch"], cfg["merge"]
+        x = pv.numpy().reshape(ph // m, pw // m, m, m, 3, cfg["frames"], p, p)[..., 0, :, :]
+        x = x.transpose(4, 0, 2, 5, 1, 3, 6).reshape(3, ph * p, pw * p).transpose(1, 2, 0)
+        q = np.clip(np.rint(x * 127.5 + 127.5), 0, 255).astype(np.uint8)
+        moved = int((q != small).sum())
+        with torch.no_grad():
+            ref = proj(tower(pv.float(), thw).last_hidden_state).numpy()
+        a, r = diff(L3.Tower(Whf).forward(pv.numpy().astype(np.float64), ph, pw), ref)[:2]
+        ok = r < 1e-4
+        bad += not ok
+        print("  %s: pixels %.3f%% a level off torchvision's; tower max abs %.3e max rel %.3e "
+              "against Lfm3VlVisionModel + Lfm3VlMultiModalProjector fp32%s"
+              % (os.path.basename(image), 100.0 * moved / q.size, a, r, "" if ok else "  FAIL"))
+    return bad, Whf
+
+
+def main_lfm3(a, images):
+    W = L3.PnfVision(a.model)
+    types = sorted({pnf.TYPE_NAMES[t] for k, t in W.types.items() if k.startswith("v.l")})
+    print("== visionenc %s: tower %s, budget %d tokens"
+          % (a.model, "/".join(types), W.cfg["max_tokens"]))
+    bad = 0
+    Whf = None
+    if a.hf_dir:
+        b, Whf = against_transformers_lfm3(a.hf_dir, images, W.cfg)
+        bad += b
+    for im in images:
+        bad += check(a.model, im, a.visenc, W, Whf)
+    # the large picture again past the budget, as a phone's photograph is
+    # with --image-tokens 1024
+    bad += check(a.model, images[2], a.visenc, W, Whf, 1024)
+    return bad
+
+
 def main_lfm2(a, images):
     W = LV.PnfVision(a.model)
     types = sorted({pnf.TYPE_NAMES[t] for k, t in W.types.items() if k.startswith("v.l")})
@@ -468,9 +564,11 @@ def main():
         return 0
     global R
     if p.arch == "lfm2":
-        R = Q
+        # v.tower: LFM2.5-VL's SigLIP2 (0) or LFM3-VL's own (1)
+        lfm3 = p.params.get("v.tower", 0) == L3.TOWER
+        R = L3 if lfm3 else Q
         with tempfile.TemporaryDirectory() as d:
-            bad = main_lfm2(a, synth_images(d) + a.image)
+            bad = (main_lfm3 if lfm3 else main_lfm2)(a, synth_images(d) + a.image)
         print("visionenc: %s" % ("ok" if not bad else "%d FAILED" % bad))
         return 1 if bad else 0
     gemma = p.arch == "gemma4"

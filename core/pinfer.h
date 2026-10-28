@@ -698,8 +698,11 @@ typedef struct pn_arch {
     /* One layer of the forward pass over T tokens at positions p0..p0+T-1:
      * reads and updates c->x in place, using the ops below. */
     void (*layer)(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0);
-    /* The image encoder its files may carry, or NULL. */
-    const pn_vision_arch *vision;
+    /* The image encoders its files may carry, NULL-terminated, or NULL for
+     * none. A file says which by v.tower, its index here (0 when the file
+     * names none): one text block can sit under more than one tower, as
+     * LFM2.5-VL's and LFM3-VL's text halves are both lfm2's. */
+    const pn_vision_arch *const *vision;
 } pn_arch;
 
 const pn_arch *pn_arch_lookup(const char *name);   /* core/archs.c */

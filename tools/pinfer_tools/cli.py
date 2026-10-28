@@ -153,8 +153,9 @@ def main(argv=None):
 
     vr = sub.add_parser("vision-ref", add_help=False,
                         help="the numpy reference of a file's vision tower, on one PPM "
-                             "(ref_qwen35_vision.py or ref_gemma4_vision.py, by the "
-                             "file's arch; --help for its flags)")
+                             "(ref_qwen35_vision.py, ref_gemma4_vision.py, ref_lfm2_vision.py "
+                             "or ref_lfm3_vision.py, by the file's arch and v.tower; --help "
+                             "for its flags)")
     vr.add_argument("rest", nargs=argparse.REMAINDER)
 
     r = sub.add_parser("ref", help="the float64 numpy reference forward")
@@ -350,11 +351,17 @@ def main(argv=None):
         from . import compare
         return compare.run(a.a, a.b, a.rows)
     if a.cmd == "vision-ref":
-        # the file's arch says whose tower it is
+        # the file's arch says whose tower it is, and an lfm2 file's v.tower
+        # which of its two: LFM2.5-VL's SigLIP2 (0) or LFM3-VL's (1)
         from . import pnf as _pnf
-        if a.rest and not a.rest[0].startswith("-") and _pnf.Pnf(a.rest[0]).arch == "gemma4":
+        p = _pnf.Pnf(a.rest[0]) if a.rest and not a.rest[0].startswith("-") else None
+        if p is not None and p.arch == "gemma4":
             from . import ref_gemma4_vision
             return ref_gemma4_vision.main(a.rest)
+        if p is not None and p.arch == "lfm2":
+            from . import ref_lfm2_vision, ref_lfm3_vision
+            lfm3 = p.params.get("v.tower", 0) == ref_lfm3_vision.TOWER
+            return (ref_lfm3_vision if lfm3 else ref_lfm2_vision).main(a.rest)
         from . import ref_qwen35_vision
         return ref_qwen35_vision.main(a.rest)
     if a.cmd == "ref":

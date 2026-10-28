@@ -87,8 +87,14 @@ class HfWeights(ref_llama.HfWeights):
                       post_ffn_norm="post_ffn_norm.weight")
 
     def __init__(self, path):
-        super().__init__(path)
         cfg = json.load(open(os.path.join(path, "config.json")))
+        # A VL checkpoint (LFM2.5-VL, LFM3-VL) files its text model's config
+        # under text_config and its tensors under model.language_model.,
+        # where convert.py reads them too; its text half is this model
+        self.vl = "text_config" in cfg
+        if self.vl:
+            cfg = cfg["text_config"]
+        super().__init__(path, cfg)
         tj = json.load(open(os.path.join(path, "tokenizer.json")))
         lfm3 = arch_lfm2.is_lfm3(cfg)
         hd = self.cfg["head_dim"]
@@ -110,6 +116,12 @@ class HfWeights(ref_llama.HfWeights):
                         gated=lfm3, sandwich=lfm3 and bool(cfg.get("use_sandwich_norm")),
                         window=int(cfg.get("sliding_window") or 0) if lfm3 else 0,
                         ropes=ropes)
+
+    def _hf(self, name):
+        hf, off, rows = super()._hf(name)
+        if self.vl and hf.startswith("model."):
+            hf = "model.language_model." + hf[len("model."):]
+        return hf, off, rows
 
     def mat(self, name):
         if not name.endswith(".conv_w"):

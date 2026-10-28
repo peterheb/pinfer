@@ -289,7 +289,7 @@ static void lv_crop(pn_model *m, pn_ctx *c, const uint8_t *px, uint32_t rw, uint
     const uint32_t P = o->px, M = o->merge, H = v->hidden;
     const uint32_t ph = rh / P, pw = rw / P, n = ph * pw;
 
-    float *patches = pn_vit_patches(px, rw, rh, P, M, o->norm);
+    float *patches = pn_vit_patches(px, rw, rh, P, M, 1, o->norm);
     if (pn_vision_tap) pn_vision_tap("patches", patches, n, 3 * P * P);
     size_t x_values = pn_size_mul(n, H, "vision activations");
     float *X = pn_alloc(pn_size_mul(x_values, sizeof(float), "vision activations"));

@@ -12,8 +12,9 @@
  * the 230M, 350M, 1.2B and 2.6B, and the text halves of LFM2.5-VL, all load the
  * same module with different mixes.
  *
- * LFM3 is the same block with three things added, each one a param or a
- * tensor the file carries rather than a module of its own:
+ * LFM3 (LFM3-1.7B, and LFM3-VL-2B's text half) is the same block with three
+ * things added, each one a param or a tensor the file carries rather than a
+ * module of its own:
  *
  *   - a third kind of layer, sliding-window attention (kind 1), with its own
  *     rope. LFM3-1.7B's 24 layers are 13 conv, 6 full attention and 5 that
@@ -239,7 +240,9 @@ static void lfm2_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
     pn_add(c, x, xn, (size_t)n * m->hidden);
 }
 
-/* the vision tower an LFM2.5-VL file carries: arch/lfm2_vision.c */
-extern const pn_vision_arch pn_vision_lfm2;
+/* The vision towers its files carry, by v.tower: LFM2.5-VL's SigLIP2
+ * (arch/lfm2_vision.c) and LFM3-VL's own (arch/lfm2_lfm3_vision.c). */
+extern const pn_vision_arch pn_vision_lfm2, pn_vision_lfm3;
+static const pn_vision_arch *const lfm2_towers[] = { &pn_vision_lfm2, &pn_vision_lfm3, NULL };
 
-const pn_arch pn_arch_lfm2 = { "lfm2", lfm2_bind, lfm2_layer_fwd, &pn_vision_lfm2 };
+const pn_arch pn_arch_lfm2 = { "lfm2", lfm2_bind, lfm2_layer_fwd, lfm2_towers };

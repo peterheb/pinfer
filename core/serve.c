@@ -992,7 +992,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
                     if (!pn_model_has_vision(m))
                         snprintf(img_why, sizeof img_why, "%s takes text only: images need a "
                                  "file converted with its vision tower (Qwen3.5, Gemma 4, LFM2.5-VL, "
-                                 "North-Micro-Vision)", m->hdr.name);
+                                 "LFM3-VL, North-Micro-Vision)", m->hdr.name);
                     else
                         snprintf(img_why, sizeof img_why, "%s", why);
                     free(ctext);

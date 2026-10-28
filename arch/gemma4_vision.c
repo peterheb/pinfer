@@ -84,6 +84,9 @@ static void gv_block_bind(pn_model *m, pn_vision *v) {
     int clipped = pn_has_tensor(m, nm);
     if (v->act != PN_ACT_GELU_TANH)
         pn_die("%s: Gemma's vision MLP is GELU-tanh; v.act says %u", m->hdr.name, v->act);
+    if (v->n_kv_heads != v->n_heads)
+        pn_die("%s: Gemma's vision attention has a key/value head a query head, not %u over %u",
+               m->hdr.name, v->n_heads, v->n_kv_heads);
     for (uint32_t l = 0; l < L; l++) {
         gv_layer *y = &Ls[l];
         y->attn_norm      = pn_vision_bind_layer_vector(m, l, "attn_norm", H);

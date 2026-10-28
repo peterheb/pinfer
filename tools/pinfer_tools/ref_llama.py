@@ -139,10 +139,13 @@ class PnfWeights:
 class HfWeights:
     """The bf16 checkpoint, converted to float64 exactly (bf16 -> f32 is a shift)."""
 
-    def __init__(self, path):
+    def __init__(self, path, cfg=None):
         from .convert import Safetensors, nope_interval, rope_theta_of
         self.st = Safetensors(path)
-        cfg = json.load(open(os.path.join(path, "config.json")))
+        # `cfg` is the text model's config where config.json files it below
+        # the top level (a VL checkpoint's text_config: ref_lfm2.HfWeights)
+        if cfg is None:
+            cfg = json.load(open(os.path.join(path, "config.json")))
         hidden = cfg["hidden_size"]
         n_heads = cfg["num_attention_heads"]
         head_dim = cfg.get("head_dim") or hidden // n_heads

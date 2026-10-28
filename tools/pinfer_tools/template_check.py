@@ -85,10 +85,12 @@ def split_reasoning(msgs):
 
 
 def split_think(msgs, close):
-    """Assistant `content` split into (think, content) at `close`."""
+    """Assistant `content` split into (think, content) at `close`. A turn
+    whose content is parts is left whole: LFM3's Jinja reads
+    message.thinking, which brings it here, and K2's turns are text."""
     out = []
     for m in msgs:
-        if m.get("role") != "assistant":
+        if m.get("role") != "assistant" or not isinstance(m.get("content") or "", str):
             out.append(m)
             continue
         think, marker, rest = (m.get("content") or "").partition(close)
@@ -291,13 +293,17 @@ GEMMA4_CASES = [
     ]),
 ]
 
-# Images, for a Jinja that renders them (Qwen3.5's, MiMo's, North's): an OpenAI
-# image_url part becomes the template's placeholder where it stands, between
-# text parts joined with nothing, and the whole is trimmed as text would be.
-# Only the placeholder is compared - one pad between the vision markers -
-# because widening it to one pad per image row is the processor's step, not
-# the template's (core/image.c, tests/visioncheck.py). The URL is never read.
+# Images, for a Jinja that renders them (Qwen3.5's, MiMo's, North's, LFM3's):
+# an OpenAI image_url part becomes the template's placeholder where it stands,
+# between text parts joined with nothing, and the whole is trimmed as text
+# would be. Only the placeholder is compared - one pad between the vision
+# markers - because widening it to one pad per image row is the processor's
+# step, not the template's (core/image.c, tests/visioncheck.py). The URL is
+# never read. LFM3's Jinja (LFM3-1.7B's and LFM3-VL-2B's, byte for byte)
+# knows a part typed "image" and writes any other as JSON, so its reference
+# is handed that type, as a server hands it one (image_typed).
 IMG = {"type": "image_url", "image_url": {"url": "data:image/x-portable-pixmap;base64,UDYK"}}
+LFM3_IMAGE = "<|vision_start|><|image|><|vision_end|>"
 IMAGE_CASES = [
     ("an image, then a question", [
         {"role": "user", "content": [IMG, {"type": "text", "text": "What is in this picture?"}]}]),
@@ -312,6 +318,43 @@ IMAGE_CASES = [
         {"role": "system", "content": "You describe pictures."},
         {"role": "user", "content": [IMG]}]),
 ]
+
+# LFM3's Jinja writes an image in a turn of any role, and joins a tool
+# result's parts by a newline, an image's and an empty text's included
+# (render_tool_response), where its other turns' parts are concatenated.
+LFM3_IMAGE_CASES = [
+    ("an image in the system turn", [
+        {"role": "system", "content": [{"type": "text", "text": "Compare with this: "}, IMG]},
+        {"role": "user", "content": [IMG, {"type": "text", "text": "Same picture?"}]}]),
+    ("an image in an assistant turn", [
+        {"role": "user", "content": "Draw me a cat."},
+        {"role": "assistant", "content": [{"type": "text", "text": "Here:"}, IMG]},
+        {"role": "user", "content": "Thanks."}]),
+    ("a tool result with an image", [
+        {"role": "user", "content": "Show me the chart."},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "get_chart", "arguments": {"name": "sales"}}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": [
+            {"type": "text", "text": "Here it is:"}, IMG, {"type": "text", "text": ""},
+            {"type": "text", "text": "Q3, in dollars."}]}]),
+    ("two results for one call, one an image", [
+        {"role": "user", "content": "Show me the chart."},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "get_chart", "arguments": {"name": "sales"}}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "rendered"},
+        {"role": "tool", "tool_call_id": "c1", "content": [IMG]}]),
+]
+
+
+def image_typed(msgs):
+    """`msgs` with each image_url part as {"type": "image"}, the part a
+    processor's template takes (vLLM rewrites OpenAI's the same way)."""
+    def part(p):
+        return {"type": "image"} if isinstance(p, dict) and p.get("type") == "image_url" else p
+    return [dict(m, content=[part(p) for p in m["content"]]) if isinstance(m.get("content"), list)
+            else m for m in msgs]
 
 
 # North's Jinja (Cohere's turn tokens) takes "chatbot" for "assistant",
@@ -382,6 +425,8 @@ class Reference:
             msgs = split_think(msgs, K2_THINK_CLOSE)
         if self.reads(MIMO_SIGNATURE):
             msgs = split_reasoning(msgs)
+        if self.reads(LFM3_IMAGE) and not self.reads("image_url"):
+            msgs = image_typed(msgs)
         if self.reads("enable_thinking"):
             kw["enable_thinking"] = bool(think)
         if effort is not None and self.reads("reasoning_effort"):
@@ -523,8 +568,12 @@ def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False, effort=None, r
     if ref.reads("<channel|>"):
         for name, msgs in GEMMA4_CASES:
             todo.append((name, msgs, effort, None))
-    if (ref.reads("<|image_pad|>") or ref.reads("<|IMAGE_PAD|>")) and n_cases <= 0:
+    if (ref.reads("<|image_pad|>") or ref.reads("<|IMAGE_PAD|>") or ref.reads(LFM3_IMAGE)) \
+            and n_cases <= 0:
         for name, msgs in IMAGE_CASES:
+            todo.append((name, msgs, effort, None))
+    if ref.reads(LFM3_IMAGE) and n_cases <= 0:
+        for name, msgs in LFM3_IMAGE_CASES:
             todo.append((name, msgs, effort, None))
     if ref.reads("<|CHATBOT_TOKEN|>") and n_cases <= 0:
         for name, msgs in COHERE_CASES:

@@ -130,7 +130,11 @@ CARDS = {
     # penalty. The file carries the general row; the task is the user's to
     # know, and --temp 1 --top-p 0.95 --top-k 20 --repeat 1 says it. The card's
     # thinking is on by default and it names no row for it, so one set
-    # covers both modes.
+    # covers both modes. LFM3-VL-2B's card has one row, "Sampling
+    # parameters": temperature 0.1, top_p 1.0, top_k 50, min_p 0.0,
+    # repetition penalty 1.1, which is the general row with top_p and min_p
+    # at the values that turn them off, and its generation_config.json says
+    # the same, so its file takes this entry too.
     "lfm3": {
         "base": {"temperature": 0.1, "top_k": 50, "repeat": 1.1},
     },

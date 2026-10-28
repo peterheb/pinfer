@@ -601,7 +601,8 @@ static void refuse_kind(const pn_model *m, const char *path, int need) {
 static void refuse_images(const pn_model *m, const image_list *il) {
     if (il->n && !pn_model_has_vision(m))
         pn_die("%s takes text only: images need a file converted with its vision "
-               "tower (Qwen3.5, Gemma 4, LFM2.5-VL, North-Micro-Vision, EmbeddingGemma 2)",
+               "tower (Qwen3.5, Gemma 4, LFM2.5-VL, LFM3-VL, North-Micro-Vision, "
+               "EmbeddingGemma 2)",
                m->hdr.name);
 }
 

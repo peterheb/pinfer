@@ -95,19 +95,6 @@ static void qv_bind(pn_model *m, pn_vision *v) {
     v->own = q;
 }
 
-static int qv_grid(const pn_model *m, uint32_t w, uint32_t h, uint32_t *rw, uint32_t *rh,
-                   uint32_t *gh, uint32_t *gw) {
-    const pn_vision *v = m->vision;
-    const qv_own *q = v->own;
-    uint32_t f = q->px * q->merge;
-    uint64_t cell = (uint64_t)f * f;
-    if (pn_smart_resize(h, w, f, v->min_tokens * cell, pn_vision_budget(m) * cell, rh, rw))
-        return -1;
-    *gh = *rh / f;
-    *gw = *rw / f;
-    return 0;
-}
-
 /* The learned side x side table resampled to a ph x pw patch grid, bilinear
  * with align_corners, in float32 as transformers computes it: the source
  * coordinate i * (side - 1) / (n - 1), the two taps either side of it and a
@@ -148,37 +135,11 @@ static void pos_rows(void *ud, uint32_t i0, uint32_t i1) {
     }
 }
 
-/* The 2D rotation as a pn_rope table, [n][hd]: of a head's hd/2 rotation
- * pairs, the first half turn by the patch's row and the second by its
- * column, both through the same hd/4 frequencies at `theta` over a
- * dimension of hd/2. The angle in float32, its cosine and sine in double:
- * numpy gets the same bits that way, and both are within an ulp of
- * transformers' float32 ones. */
-static float *qv_rope(const qv_own *q, uint32_t n, uint32_t pw, uint32_t hd) {
-    uint32_t half = hd / 2, quarter = hd / 4;
-    size_t values = pn_size_mul(n, hd, "vision rope table");
-    float *tab = pn_alloc(pn_size_mul(values, sizeof(float), "vision rope table"));
-    float inv[PN_MAX_HEAD_DIM / 4];
-    for (uint32_t k = 0; k < quarter; k++)
-        inv[k] = (float)(1.0 / pow((double)q->theta, (double)(2 * k) / (double)half));
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t r, c;
-        pn_vit_patch_rc(i, pw, q->merge, &r, &c);
-        float *row = tab + (size_t)i * hd;
-        for (uint32_t k = 0; k < half; k++) {
-            float ang = (float)(k < quarter ? r : c) * inv[k % quarter];
-            row[k] = (float)cos((double)ang);
-            row[half + k] = (float)sin((double)ang);
-        }
-    }
-    return tab;
-}
-
 static int qv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
     pn_vision *v = m->vision;
     const qv_own *q = v->own;
     uint32_t rw, rh, gh, gw;
-    if (qv_grid(m, img->w, img->h, &rw, &rh, &gh, &gw)) return -1;
+    if (pn_vit_smart_grid(m, img->w, img->h, &rw, &rh, &gh, &gw)) return -1;
     if (v->head_dim > PN_MAX_HEAD_DIM) pn_die("vision head %u", v->head_dim);
     const uint32_t P = q->px, M = q->merge, H = v->hidden, PP = q->patch.cols;
     const uint32_t ph = rh / P, pw = rw / P, n = ph * pw;
@@ -189,8 +150,9 @@ static int qv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
     pn_image_resize(img->rgb, img->w, img->h, px, rw, rh);
     out->digest = pn_image_digest(px, rw, rh);
 
-    /* 2. normalised patches, merge-block order, (channel, row, column) */
-    float *patches = pn_vit_patches(px, rw, rh, P, M, q->norm);
+    /* 2. normalised patches, merge-block order, (channel, row, column): the
+     * converter folded the two frames' kernels into one */
+    float *patches = pn_vit_patches(px, rw, rh, P, M, 1, q->norm);
     free(px);
     if (pn_vision_tap) pn_vision_tap("patches", patches, n, PP);
 
@@ -210,7 +172,7 @@ static int qv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
     const uint32_t nt = n / (M * M);
     size_t out_values = pn_size_mul(nt, m->hidden, "vision output");
     size_t out_bytes = pn_size_mul(out_values, sizeof(float), "vision output");
-    float *rope = qv_rope(q, n, pw, v->head_dim);
+    float *rope = pn_vit_rope_2d(n, pw, M, v->head_dim, q->theta);
     if (m->img_deep)
         out->deep = pn_alloc(pn_size_mul(out_bytes, m->img_deep, "DeepStack rows"));
     out->n_deep = m->img_deep;
@@ -242,4 +204,5 @@ static int qv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
     return 0;
 }
 
-const pn_vision_arch pn_vision_qwen35 = { &pn_vit_prenorm, qv_bind, qv_grid, qv_encode };
+const pn_vision_arch pn_vision_qwen35 = { &pn_vit_prenorm, qv_bind, pn_vit_smart_grid,
+                                          qv_encode };

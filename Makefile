@@ -652,10 +652,14 @@ CHECK_MODELS := \
 # Larger sizes whose checkpoints ship the same tokenizer.json and chat
 # template as a smaller one above, byte for byte, so `check` learns nothing
 # new from them; FULL=1 takes them too. Qwen3.5-9B's template is not the
-# 0.8B's, and MiMo's tokenizer is not, so both stay above.
+# 0.8B's, and MiMo's tokenizer is not, so both stay above. LFM3-VL-2B's
+# Jinja is LFM3-1.7B's byte for byte, image cases and all, and so is its
+# tokenizer.json but for the two audio tokens the 1.7B's adds (<|audio|>
+# and <|audio_out|>, 125031-2), so it is here.
 CHECK_MODELS_SAME := \
   llama-3.2-3b.pnf:Llama-3.2-3B-Instruct: \
-  gemma-4-e4b.pnf:gemma-4-E4B-it:--think=both
+  gemma-4-e4b.pnf:gemma-4-E4B-it:--think=both \
+  lfm3-vl-2b.pnf:LFM3-VL-2B:--think=both
 
 # The files `check` takes through smoke, one per family and the smallest of
 # each; every file in CHECK_MODELS still has its tokenizer and template held
@@ -733,10 +737,12 @@ check-smoke: pinfer
 # k2-type-0.9b's into bad marks, head shapes and temperatures, and checks
 # each is refused at load; with North-Micro-Vision here, a sparse copy of its
 # file into bad DeepStack params, mrope sections, layer kinds and heads the
-# same way.
+# same way, and with LFM3-VL-2B, one of its file into a bad tower number,
+# key/value heads, layer kinds, convolution, frames and merger.
 KIND_MODELS := embeddinggemma-2.pnf qwen3-embedding-0.6b.pnf qwen3-reranker-0.6b.pnf d1-3b.pnf \
                k2-type-0.9b.pnf
 COHERE_MODEL := north-micro-vision.pnf
+LFM3VL_MODEL := lfm3-vl-2b.pnf
 
 check-kind: pinfer
 	@set -e; have=""; \
@@ -748,7 +754,8 @@ check-kind: pinfer
 	for m in $$have; do echo "== smoke $$m"; python3 tests/smoke.py "$$m"; done; \
 	if [ -f "$(MODELS)/smollm2-135m.pnf" ]; then python3 tests/recipecheck.py "$(MODELS)/smollm2-135m.pnf" \
 	  $$([ -f "$(MODELS)/$(DECIDE2_MODEL)" ] && echo --marked "$(MODELS)/$(DECIDE2_MODEL)") \
-	  $$([ -f "$(MODELS)/$(COHERE_MODEL)" ] && echo --cohere "$(MODELS)/$(COHERE_MODEL)") --pinfer ./pinfer; fi
+	  $$([ -f "$(MODELS)/$(COHERE_MODEL)" ] && echo --cohere "$(MODELS)/$(COHERE_MODEL)") \
+	  $$([ -f "$(MODELS)/$(LFM3VL_MODEL)" ] && echo --lfm3vl "$(MODELS)/$(LFM3VL_MODEL)") --pinfer ./pinfer; fi
 
 # The decision model's prompts through the real tokenizer: every request in
 # tests/decide/golden.jsonl through `pinfer decide --dump-prompt`, its text
@@ -803,7 +810,8 @@ check-image: $(B)tests/imagecheck$(EXE)
 #   make check-vision-enc VISION_ENC_MODELS="qwen3.5-2b.pnf:Qwen3.5-2B \
 #     qwen3.5-4b.pnf:Qwen3.5-4B qwen3.5-9b.pnf:Qwen3.5-9B"
 VISION_ENC_MODELS := qwen3.5-0.8b.pnf:Qwen3.5-0.8B gemma-4-e2b.pnf:gemma-4-E2B-it lfm2.5-vl-450m.pnf:LFM2.5-VL-450M \
-  embeddinggemma-2.pnf:embeddinggemma-2 north-micro-vision.pnf:North-Micro-Vision-Instruct
+  embeddinggemma-2.pnf:embeddinggemma-2 north-micro-vision.pnf:North-Micro-Vision-Instruct \
+  lfm3-vl-2b.pnf:LFM3-VL-2B
 
 check-vision-enc: $(B)tests/visenc$(EXE)
 	@set -e; py="$(PYTHON)"; ran=0; \

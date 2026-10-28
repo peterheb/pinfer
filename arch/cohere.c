@@ -124,5 +124,6 @@ static void cohere_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
 /* the vision tower its files carry: Qwen3.5's, with DeepStack
  * (arch/qwen35_vision.c) */
 extern const pn_vision_arch pn_vision_qwen35;
+static const pn_vision_arch *const cohere_towers[] = { &pn_vision_qwen35, NULL };
 
-const pn_arch pn_arch_cohere = { "cohere", cohere_bind, cohere_layer_fwd, &pn_vision_qwen35 };
+const pn_arch pn_arch_cohere = { "cohere", cohere_bind, cohere_layer_fwd, cohere_towers };
