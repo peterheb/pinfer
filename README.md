@@ -4611,14 +4611,14 @@ matrix's own corpus, and on LFM3-VL-2B the matrix's builds read better
 there than the f32 itself, so it may point at the matrix's path rather than
 at d1-2B.
 
-**The image budget.** Liquid's media.py shrinks a picture to at most
-1638400 pixels, the file's `decide.max_pixels`, which comes to as many as
-1681 tokens on these pictures. The file carries LFM3-VL-2B's budget, 256
-tokens. Each budget below is set against Liquid's fp32 at its own size, on
-the `q8_0` file over 158 requests with a picture: 54 scenes, 20 photographs
-over 1 MP and 84 typed requests (518 picks). The encode is the desktop's on
-one 2048 x 1536 photograph (`pinfer bench --image`, the median of three),
-with the time to the first token after it.
+**The image budget is 768 tokens.** Liquid's media.py shrinks a picture to
+at most 1638400 pixels, the file's `decide.max_pixels`, which comes to as
+many as 1681 tokens on these pictures. Each budget below is set against
+Liquid's fp32 at its own size, on the `q8_0` file over 158 requests with a
+picture: 54 scenes, 20 photographs over 1 MP and 84 typed requests (518
+picks). The encode is the desktop's on one 2048 x 1536 photograph (`pinfer
+bench --image`, the median of three), with the time to the first token
+after it.
 
 | budget | tokens | mean KL | max \|dp\| | top picks | encode | first token |
 |---|---|---|---|---|---|---|
@@ -4632,12 +4632,31 @@ with the time to the first token after it.
 The scenes and the typed pictures are at their own size by 1024, and
 their answers there are those at 1600. Only the 20 photographs over 1 MP
 move between 1024 and 1600, and only at its own size does every request's
-`input_tokens` equal Liquid's. The picks come back between 576 and 768,
-for 1.6 times the encode. The budget the file ships with waits on the Pi
-5's times.
+`input_tokens` equal Liquid's. Paired pick by pick, the picks level off at
+768: from 256 it gains 17 and loses 3 (exact p 0.0026), from 576 it gains 16
+and loses 3 (p 0.0044), and Liquid's own size gains 3 and loses 2 on it (p
+1). On a Pi 5, the same photograph:
+
+| budget | tokens | encode | first token | the photograph's 5 questions |
+|---|---|---|---|---|
+| 256 | 234 | 1.49 s | 4.2 s | 6.4 s |
+| **768** | **768** | **6.56 s** | **15.3 s** | **17.3 s** |
+| 1024 | 972 | 9.33 s | 20.4 s | 23.5 s |
+| Liquid's own size | 1610 | 22.28 s | 40.7 s | 45.5 s |
+
+That is `pi5a`, the ✦ board, on the ✧ protocol with tree `a3cb422`: 0x0
+and 2400 MHz at every checkpoint, 72.5 °C at most. Encode and first token
+are the medians of three `pinfer bench --image --no-warm --draft 0 -c 4096`
+after one run discarded; the questions are one `pinfer decide` request a
+process, the median of three after one discarded. 768 costs 2.7 times
+256's wait and saves 62% of the wait at Liquid's own size. LFM3-VL-2B keeps
+256 because there only scene text moved with the budget; here the
+decisions themselves do. `--image-tokens 1650` gives Liquid's own size and
+its exact `input_tokens`, and `--image-tokens 256` is the faster, coarser
+setting.
 
 2026-10-28: the RTX 5090 for the reference, the desktop for the arms, the
-budgets and the checks. d1-2B at cfe5760f.
+budgets and the checks, pi5a for the Pi 5. d1-2B at cfe5760f.
 
 ### An embedding model is quantized differently, because its output is the vector
 
