@@ -17,3 +17,12 @@
 | spark-x2.5-4b | 454 / 8192 | 85.6 | - | 6144 | 90.0 (-3.3, -1.8) | 93.3 | 4.4% | 1683 | 358 / 1307 | 251 / 917 |
 | k2-horizon-0.9b | 344 / 1382 | - | 66.1 | 4096 | 78.6 (-0.1, -0.6) | 78.7 | 0.0% | 603 | - | 22 / 151 |
 | k2-horizon-3.7b | 116 / 1019 | - | 87.3 | 6144 | 93.3 (-0.4, -1.4) | 93.8 | 0.0% | 469 | 100 / 1307 | 73 / 960 |
+
+2026-10-28, lfm2.5-2.6b again with the repetition penalty counted once per
+distinct id of the whole context (abf776c); the row above was taken with it
+counted once per occurrence over the last 256 generated ids. No point
+passes, so it takes the top of the grid (README, the dated section):
+
+| model | think median / p90 | no-think | 384 | pick | at pick (vs unbounded, t) | unbounded | no answer at pick | mean reasoning at pick | Pi 5 s mean / ceiling | N95 s mean / ceiling |
+|---|---|---|---|---|---|---|---|---|---|---|
+| lfm2.5-2.6b | 334 / 2837 | - | 86.0 | 6144 | 88.8 (-1.0, -2.7) | 89.8 | 1.3% | 965 | 116 / 740 | 89 / 564 |

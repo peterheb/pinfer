@@ -1166,8 +1166,8 @@
         "source": "LFM2.5-2.6B card, 'Generation parameters': temperature 0.1, top_k 50, repetition_penalty 1.1 (generation_config.json says the same). The model always reasons, so one set covers the block and the answer."
       },
       "think_budget": {
-        "medium": 2048,
-        "reason": "2048: 62.6 against 63.1 run to 8192 (-0.6, t -1.2); 384 gave 55.4. Reasoning median 346, p90 2486 tokens; 643 spent on average at 2048."
+        "medium": 6144,
+        "reason": "6144: 88.8 against 89.8 run to 8192 (-1.0, t -2.7); 384 gave 86.0. Reasoning median 334, p90 2837 tokens; 965 spent on average at 6144. No point passes (4096 -1.4, t -2.7; 2048 -2.2, t -4.0), so the top of the grid. Measured 2026-10-28 with the repetition penalty counted once per distinct id of the whole context (abf776c); the 2026-10-20 run counted it once per occurrence over the last 256 generated tokens, which held every answer down, and read 2048 (62.6 against 63.1, 643 spent on average). On a Pi 5, 116 s of reasoning on average and at most 740 s, against 77 s and 247 s at 2048. docs/think-budget, the dated section."
       }
     },
     {

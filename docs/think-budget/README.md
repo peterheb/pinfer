@@ -182,3 +182,78 @@ The pick is 2048, the smallest point within a point of the cap run and at
 `|t| < 2`. 3072 and 4096 just miss the `t` line, as E4B's 4096 did. Mean
 reasoning at 2048 is 607 tokens. MATH-500 alone plateaus at 6144 (93.0
 against 93.3), GSM8K at 384 and ARC at 256.
+
+## 2026-10-28: LFM2.5-2.6B again, with the penalty as the engine counts it
+
+The runs above were taken with `pnpen.py` as of `19299a6`, which counted
+the repetition penalty the way `core/sampler.c` then did: once per
+occurrence over the last 256 generated ids, held off while the block is
+open. LFM2.5-2.6B is the only file here whose card asks for a repetition
+penalty (1.1); every other file runs at 1.0, where no rule runs, so the
+rule can have moved its row alone. Counted once per occurrence the penalty
+compounds, and it left an answer unable to restate what its reasoning had
+worked out (README, "The penalty counts an id once"). `abf776c` moved the
+sampler to every distinct id of the context, the prompt and its template's
+tokens among them, once each, as transformers and vLLM count it.
+`pnpen.py` now counts it that way, still held while the block is open,
+and this run was taken under that rule:
+
+    tb_run.py lfm2.5-2.6b --n gsm8k=150,math500=150,arc=150 --seeds 2 --cap 8192 --mem 0.80 --tag=-ctx
+
+vLLM 0.32 in bf16 on the 5090 at `--mem 0.80`, as on 2026-10-20, with the
+same questions, seeds, cap and grid: 900 traces and 2181 cuts in 1728 s,
+against 6922 s on 2026-10-20, when most of the time went on answers that
+ran on to the 2048-token answer cap. The checkpoint is the GGUF dequantised
+by `gguf2hf.py`, as before, with the official repository's `config.json`
+beside it: transformers 5.19 writes the GGUF's own config without
+`conv_dim` or `architectures`, and vLLM needs both. `tokcheck.py` against
+the shipped file, which now carries `tok.ignore_merges`: 0 of 10 texts
+differ. The records are `lfm2.5-2.6b-ctx.jsonl` in `runs-records.tar.xz`,
+beside the 2026-10-20 run's `lfm2.5-2.6b.jsonl`, and
+`tagged.py lfm2.5-2.6b -ctx` reads them the way `tb_analyze.py` and
+`summary.py` read the others: into the table below and the rows `tables.md`
+and `picks.md` have after the old ones, and against the CPU check below as
+`compare.py` compares.
+
+Accuracy at each cut; `*` where the paired `|t| >= 2` against the trace
+run to 8192:
+
+| set | reasoning median / p90 | 384 | 1024 | 2048 | 3072 | 4096 | 6144 | to 8192 |
+|---|---|---|---|---|---|---|---|---|
+| GSM8K | 287 / 1642 | 88.3 | 89.0 | 89.0 | 89.0 | 89.0 | 89.3 | 90.0 |
+| MATH-500 | 595 / 7829 | 80.7* | 80.3* | 81.7* | 81.7* | 83.7* | 84.3* | 86.3 |
+| ARC | 278 / 1087 | 89.0* | 91.3 | 92.0 | 92.0 | 92.3 | 92.7 | 93.0 |
+| pooled | 334 / 2837 | 86.0* | 86.9* | 87.6* | 87.6* | 88.3* | 88.8* | 89.8 |
+| pooled, 2026-10-20, once per occurrence | 346 / 2486 | 55.4* | 60.1* | 62.6 | 63.1 | 63.0 | 63.1 | 63.1 |
+
+No point on the grid passes. Pooled, 6144 is 1.0 short of the trace run
+to 8192 at `t` −2.7, 4096 1.4 (−2.7) and 2048 2.2 (−4.0), so the file
+takes the top of the grid: 6144. MATH-500 is still gaining there (84.3
+against 86.3, `t` −2.1). GSM8K and ARC are a point under their cap runs at
+2048, closer above it, and not distinguishable from them from 2048 on.
+Mean reasoning at 6144 is 965 tokens, 116 s on a Pi 5 at 8.3 tok/s and at
+most 740 s, against 643 tokens, 77 s and at most 247 s at 2048 on
+2026-10-20. At 6144, 1.3% of the runs are cut there and get no answer
+inside the 2048 tokens an answer has; at 2048 on 2026-10-20 it was 8.3%.
+The old count read 2048 because it held every answer down, the cap run's
+at 63.1 as much as the cuts': with little to gain from more reasoning, a
+cut cost little.
+
+The counts, each run under the rule it was taken with (the files at 1.0
+under either): ten of the seventeen picks in the table above are 6144, and
+three files never pass and take the top of the grid, Qwen3.5-2B,
+Spark-X2.5-4B and LFM2.5-2.6B. At 6144 one measured file is now
+distinguishable from its cap run, LFM2.5-2.6B at `t` −2.7 and still
+gaining; the others stand as the 2026-10-20 text gives them. The engine's
+fallback stays 6144, the top of the grid: at 4096 LFM2.5-2.6B is 1.4 short
+(`t` −2.7) as well.
+
+The check that the shipped quant reasons and answers like the bf16 run, as
+for Gemma 4 E2B and Qwen3.5-2B above
+(`pinfer_check.py PINFER lfm2.5-2.6b 10 1 8192 1 8`): 30 of the same
+questions, 10 a set, through `pinfer` itself with `abf776c`'s rule and the
+shipped `q4_0` file on the 9950X, unbounded (cap 8192), one seed, 8
+threads. Against the GPU run's two seeds on those questions the reasoning
+length ratio is −0.08 in log (`t` −1.2) and accuracy +5.0 points (`t` 1.1):
+29 of the 30 right, against 91.7%. Its records are
+`pinfer-lfm2.5-2.6b.jsonl` in `runs-records.tar.xz`.

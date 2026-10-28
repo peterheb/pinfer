@@ -5,9 +5,12 @@ GPU run samples the way core/sampler.c does:
   generation, reasoning and the forced close included (vLLM's own presence
   penalty sees only this request's outputs, so a continuation after a forced
   close would forget the reasoning it is continuing);
-- repeat: a ratio over the last 256 generated ids, once per occurrence in the
-  window (pinfer loops over the ring, duplicates included), held off while
-  the reasoning block is open (history still filling);
+- repeat: a ratio on every distinct id of the context, the prompt with its
+  template's tokens and everything generated, once each, as core/sampler.c
+  counts it since abf776c (and transformers and vLLM before it); held off
+  while the reasoning block is open (the set still filling). The runs of
+  2026-10-19/20 used this file as of 19299a6, whose ratio was over the last
+  256 generated ids, once per occurrence, as the sampler then had it;
 - repeat first, then presence, both before temperature, as pn_sample does.
 
 A request opts in with SamplingParams.extra_args["pn"] = {
@@ -20,8 +23,6 @@ from __future__ import annotations
 import numpy as np
 import torch
 from vllm.v1.worker.gpu.sample.logits_processor import LogitsProcessor
-
-REP_N = 256
 
 
 class PinferPenalty(LogitsProcessor):
@@ -81,18 +82,20 @@ class PinferPenalty(LogitsProcessor):
         rep_np = self.rep[sl_np]
         if (rep_np != 1.0).any():
             close = torch.as_tensor(self.close[sl_np], device=dev)
-            closed = (toks == close[:, None]).any(1)
+            closed = (toks == close[:, None]).any(1)     # in what was generated
             inb = torch.as_tensor(self.inblk[sl_np], device=dev) & ~closed
-            win = valid & (idx >= (total[:, None] - REP_N))
-            wt = torch.where(win, toks, torch.full_like(toks, V))
-            cnt = torch.zeros(len(act), V + 1, device=dev)
-            cnt.scatter_add_(1, wt, torch.ones_like(wt, dtype=torch.float32))
-            cnt = cnt[:, :V]
+            # the context: every id from the prompt's first on, once each
+            Lc = int(max(1, upper.max()))
+            cidx = torch.arange(Lc, device=dev)[None, :].expand(len(act), Lc)
+            cvalid = cidx < total[:, None]
+            ct = allt[sl[:, None], cidx.clamp(max=allt.shape[1] - 1)].long()
+            ct = torch.where(cvalid, ct, torch.full_like(ct, V))
+            seen = torch.zeros(len(act), V + 1, dtype=torch.bool, device=dev)
+            seen.scatter_(1, ct, True)
             r = torch.as_tensor(rep_np, device=dev)
             use = (r != 1.0) & ~inb
-            f = torch.pow(r[:, None], cnt)
-            pen = torch.where(sub > 0, sub / f, sub * f)
-            sub = torch.where(use[:, None], pen, sub)
+            pen = torch.where(sub > 0, sub / r[:, None], sub * r[:, None])
+            sub = torch.where(use[:, None] & seen[:, :V], pen, sub)
 
         pres = torch.as_tensor(self.pres[sl_np], device=dev)
         if (self.pres[sl_np] != 0).any():

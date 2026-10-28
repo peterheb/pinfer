@@ -208,9 +208,13 @@ CARDS = {
 # directory named there. Keyed like CARDS, then by a fragment of the model's
 # name (the longest fragment that matches wins).
 #
-# Two rows are the nearest the grid comes rather than a clean pass, the top of
-# it: Qwen3.5-2B is 1.3 points short at 6144 (t -1.4) and Spark-X2.5-4B 3.3
-# (t -1.8, 90 questions on the CPU), both still gaining past it.
+# Three rows are the nearest the grid comes rather than a clean pass, the top
+# of it: Qwen3.5-2B is 1.3 points short at 6144 (t -1.4), Spark-X2.5-4B 3.3
+# (t -1.8, 90 questions on the CPU) and LFM2.5-2.6B 1.0 (t -2.7), all still
+# gaining past it. LFM2.5-2.6B's row is from 2026-10-28, with the repetition
+# penalty counted once per distinct id of the whole context; counted once per
+# occurrence over the last 256 generated tokens, as on 2026-10-20, it held
+# every answer down and the grid read 2048.
 # K2-Horizon's row is its medium marker's (<ifm|think_fast>); its low and
 # high markers are measured too, and reach their own plateau by 6144 and 3072,
 # so half and twice this row cover them. Qwen3.5 is where the old 384 hurt
@@ -222,7 +226,7 @@ BUDGETS = {
     "gemma4":        {"": 3072},
     "granite4.2":    {"": 6144},
     "smollm3":       {"": 4096},
-    "lfm2.5-think":  {"": 2048},
+    "lfm2.5-think":  {"": 6144},
     "minicpm5-1b":   {"": 6144},
     "minicpm5-2b":   {"": 6144},
     "spark":         {"1.7b": 4096, "4.0b": 6144},

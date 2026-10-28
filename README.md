@@ -1199,17 +1199,18 @@ last 64 tokens, the prompt's among them). The presence penalty counts the
 answer alone, as vLLM's does. Until 2026-10-28 the repetition penalty
 counted the last 256 tokens pinfer had generated, and the CLI's presence
 penalty every token generated since the CLI started; the math table above
-and the 2026-10-18 rows of the hold table were taken that way, and the hold
-table's LFM2.5-2.6B and LFM3-1.7B rows again with the whole context. Three of the 19 cases in `tests/sample/golden.txt` fail under the old
-rule, the ones with a prompt or an id 400 tokens back. The template's ids
-count with the rest, which can move a stop: LFM3 ends the user's turn with
-the same `<|im_end|>` it ends its own with, and at the 0.1 temperature its
-card asks for, whatever a penalty takes off a logit counts ten times over.
-Asked for 17 × 23 with `--think` at seed 1, LFM3 now goes on past "= 391"
-to show the working, where `--show-top` gives the stop token 0.75. On the
-math prompts above the rows still score 7, 8 and 7 of 8, the same runs
-right, though 14 of the 24 answers changed. Files whose cards ask for no
-repetition penalty draw as before: seeded 160-token answers from
+and the 2026-10-18 rows of the hold table were taken that way; the hold
+table's LFM2.5-2.6B and LFM3-1.7B rows were taken again with the whole
+context. Three of the 19 cases in `tests/sample/golden.txt` fail under the
+old rule, the ones with a prompt or an id 400 tokens back. The template's
+ids count with the rest, which can move a stop: LFM3 ends the user's turn
+with the same `<|im_end|>` it ends its own with, and at the 0.1 temperature
+its card asks for, whatever a penalty takes off a logit counts ten times
+over. Asked for 17 × 23 with `--think` at seed 1, LFM3 now goes on past
+"= 391" to show the working, where `--show-top` gives the stop token 0.75.
+On the math prompts above the rows still score 7, 8 and 7 of 8, the same
+runs right, though 14 of the 24 answers changed. Files whose cards ask for
+no repetition penalty draw as before: seeded 160-token answers from
 Qwen3.5-0.8B (at its presence 2), Gemma 4 E2B, Granite 4.0-1b, Llama-3.2-1B,
 LFM2.5-VL-3B and SmolLM2-360M are the same bytes under both rules.
 
@@ -1257,8 +1258,8 @@ for it. So each file's `gen.think.budget` was chosen by cutting real traces
 slices, thinking on at the file's sampling with a cap of 8192, then every
 trace that ran past B cut there, closed and answered again, at B from 256 to
 6144. The budget is the smallest B within a point of the trace left to run
-and not distinguishable from it (paired, `|t| < 2`); Qwen3.5-2B and
-Spark-X2.5-4B never get within the point and take the top of the grid. The
+and not distinguishable from it (paired, `|t| < 2`); Qwen3.5-2B,
+Spark-X2.5-4B and LFM2.5-2.6B never pass and take the top of the grid. The
 old default of 384
 cost every file 3 to 14 points, and on Qwen3.5 a cut that early answered
 8 to 9 points *worse* than thinking off: the cut model carries on reasoning in
@@ -1277,7 +1278,7 @@ the answer. Pooled over the three sets:
 | Granite 4.2-3b | 669 / 6214 | 80.9 | 81.7 | 6144 | 92.2 | 92.7 | 293 / 1078 |
 | Granite 4.2-8b | 1062 / 7464 | 86.6 | 84.6 | 6144 | 94.2 | 94.9 | 852 / 2560 |
 | SmolLM3-3B | 677 / 3844 | 68.0 | 83.2 | 4096 | 91.0 | 91.7 | 189 / 630 |
-| LFM2.5-2.6B | 346 / 2486 | - | 55.4 | 2048 | 62.6 | 63.1 | 77 / 247 |
+| LFM2.5-2.6B | 334 / 2837 | - | 86.0 | 6144 | 88.8 | 89.8 | 116 / 740 |
 | MiniCPM5-1B | 1694 / 8192 | 51.9 | 56.3 | 6144 | 67.6 | 68.0 | 106 / 249 |
 | MiniCPM5-2B | 1080 / 6567 | 81.0 | 83.3 | 6144 | 92.2 | 92.7 | 205 / 654 |
 | Spark-X2.5-1.7B | 725 / 8192 | 71.7 | - | 4096 | 84.2 | 85.0 | 161 / 418 |
@@ -1305,20 +1306,38 @@ t −2.3) and 4096 (−0.4, t −2.0) just miss, and 6144 is −0.1. The rule ta
 2048. MATH-500 on its own plateaus at 6144, as it does on E4B. It has no Pi 5
 column because the file has no Pi 5 row yet.
 
+LFM2.5-2.6B (2026-10-28) ran the grid again once the repetition penalty
+counted the whole context once per id (`abf776c`), its card's 1.1 still held
+inside the block: vLLM in bf16 on the 5090, 900 traces and 2181 cuts in
+1728 s. Counted the old way, once per occurrence over the last 256 tokens
+generated, the penalty held every answer down, the trace left to run as much
+as the cuts, and the grid read 2048: 62.6 against 63.1 to 8192, and 55.4 at
+384. Counted as it ships, the trace run to 8192 answers 89.8 and no point
+passes. 6144 is −1.0 against it (t −2.7), 4096 −1.4 (t −2.7) and 2048 −2.2
+(t −4.0), so the file takes the top of the grid. MATH-500 is still gaining
+there; GSM8K and ARC are a point under at 2048 and closer above it. The wait
+on a Pi 5 grows with the budget: the mean reasoning goes from 643 tokens to
+965, 77 s to 116 s, and the ceiling from 247 s to 740 s. The shipped file
+through `pinfer` itself, 30 of the questions run unbounded on the CPU,
+reasons as long as the bf16 run (−0.08 in log, t −1.2) and gets 29 of them
+right, against 91.7% for the GPU run's two seeds (t 1.1).
+
 The seconds are reasoning before the first answer word on a Pi 5 at the
 decode rates above, averaged over the questions and then the ceiling, which
 is the budget itself; most traces close long before it, so the mean is what
-a person waits. The runs were bf16 on a GPU, sampled through `core/sampler.c`'s
-penalties and pinfer's own prompts and tokens; the shipped Gemma 4 E2B and
-Qwen3.5-2B files through `pinfer` itself reason as long or a little longer
-(`docs/think-budget/README.md`). Low and high stay half and twice: half keeps
-most of the gain at half the wait. On Qwen3.5-4B and 9B, low is about what
-thinking off gets for minutes of reasoning, so `"none"` is the faster way
-there. A file that reasons and carries no budget gets 6144, the one budget
-at which no file here is distinguishable from its trace run to 8192. A budget that comes from `reasoning_effort` is held to half the room
-left for the reply (the context after the prompt, or max_tokens), so a large
-budget cannot leave the content empty; a `think_budget` the client names
-itself is taken as asked.
+a person waits. The runs were bf16 on a GPU, sampled through
+`core/sampler.c`'s penalties and pinfer's own prompts and tokens; the
+shipped Gemma 4 E2B, Qwen3.5-2B and LFM2.5-2.6B files through `pinfer`
+itself reason as long or a little longer (`docs/think-budget/README.md`).
+Low and high stay half and twice: half keeps most of the gain at half the
+wait. On Qwen3.5-4B and 9B, low is about what thinking off gets for minutes
+of reasoning, so `"none"` is the faster way there. A file that reasons and
+carries no budget gets 6144, the top of the grid, where only LFM2.5-2.6B is
+still distinguishable from its trace run to 8192 (1.0 short, t −2.7). A
+budget that comes from `reasoning_effort` is held to half the room left for
+the reply (the context after the prompt, or max_tokens), so a large budget
+cannot leave the content empty; a `think_budget` the client names itself is
+taken as asked.
 
 **How long a context is.** Without `-c`, the file and the board decide it
 (`pn_ctx_default`, `core/model.c`), for `serve` and for `run` and `chat`
@@ -1345,10 +1364,15 @@ where a dense file the same size gets cut. `serve` on pi5c, a 4 GB Pi 5 with
 | Granite 4.2-3b | 2.36 GB | 80 KB | 6144 | 16384 | **14080** | 1.35 GB at 16384, 1.18 left |
 | SmolLM3-3B | 2.02 GB | 72 KB | 4096 | 12288 | 12288 | 0.91 GB fits |
 | Qwen3.5-2B | 1.91 GB | 12 KB | 6144 | 16384 | 16384 | |
-| LFM2.5-2.6B | 1.65 GB | 16 KB | 2048 | 8192 | 8192 | |
+| LFM2.5-2.6B | 1.65 GB | 16 KB | 2048 | 8192 | 8192 | measured at 2048, its budget then; see below |
 | MiniCPM5-2B | 1.56 GB | 42 KB | 6144 | 16384 | 16384 | |
 | Llama-3.2-3B | 2.12 GB | 112 KB | - | 4096 | 4096 | does not reason |
 | SmolLM2-1.7B | 1.12 GB | 192 KB | - | 4096 | 4096 | does not reason |
+
+LFM2.5-2.6B's row is the file as it was that day. At the budget of 6144 it
+carries since 2026-10-28 it wants 16384, whose 0.27 GB of cache fits beside
+the 1.65 GB file and the 400 MB reserve with more than a gigabyte to spare:
+worked out from the table's own figures, not loaded on pi5c again.
 
 The available figure moves between loads (3.83 to 3.97 GB on pi5c that day),
 so the shrunk lengths move by a few hundred tokens. The 400 MB is measured:
