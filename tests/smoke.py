@@ -339,14 +339,24 @@ def decide_checks(pinfer, model, recipe=1):
         except Exception:
             ok = False
         report("/v1/systemone, a picture", None if ok else "%d %s" % (code, body[:160]))
+        if recipe == 3:   # a read points into the state: api.py's keys, and the text at its span
+            code, body = http(url, "/v1/systemone", {"state": state, "questions": {
+                "which": {"type": "text", "instructions": "Which charge should be refunded?"}}})
+            try:
+                w = json.loads(body)["answers"]["which"]
+                ok = (code == 200 and list(w) == ["type", "text", "span", "found"] and w["found"] > 0.5
+                      and w["text"] == state[w["span"][0]:w["span"][1]])
+            except Exception:
+                ok = False
+            report("/v1/systemone, a read", None if ok else "%d %s" % (code, body[:160]))
         for what, req, status, text in (
                 ("unknown type 422", {"state": "x", "questions": {"a": {"type": "boxes", "instructions": "x"}}},
                  422, "boxes"),
                 ("unreferenced asset 400", dict(pic, state="no reference here"), 400, "pic-1") if recipe != 2
                 else ("an asset 422", dict(pic, state="no reference here"), 422, "text only"),
                 ("no questions 422", {"state": "x", "questions": {}}, 422, "questions")) + ((
-                ("a read 422", {"state": "x", "questions": {"a": {"type": "text", "instructions": "Who?"}}},
-                 422, "pointer head"),) if recipe == 3 else ()):
+                ("a date read 422", {"state": "x", "questions": {"a": {"type": "date", "instructions": "When?"}}},
+                 422, "parsing.py"),) if recipe == 3 else ()):
             code, body = http(url, "/v1/systemone", req)
             ok = code == status and text in body and '"error"' in body
             report(what, None if ok else "%d %s" % (code, body[:160]))

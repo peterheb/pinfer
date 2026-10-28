@@ -621,6 +621,72 @@ RECIPE3_EXTRA = [
 ]
 
 
+def q_text(instr):
+    return {"type": "text", "instructions": instr}
+
+
+# Recipe 3's text reads (d1-2B's pointer.py), for the template check's state
+# positions and, but for the picture, the fixture of Liquid's own answers: a
+# state as a string and as JSON, the answer inside one JSON string, across
+# two and in none (a number); escapes, keys RFC 6901 escapes, an empty
+# string, accents and Japanese; text spelling special tokens; reads with
+# nothing to find, past a state of 512 tokens and in a second set; an
+# empty state, one of whitespace, and a picture with no text.
+SKY = (" ".join("Night %d at the observatory on Mount Kea gave clear skies and %d new plates of the northern sky."
+                % (i, 3 * i) for i in range(1, 41))
+       + " The comet itself was first described by Margarethe Voss, who saw its faint tail on plate 112.")
+RECIPE3_READS = [
+    {"id": "d3100", "state": FLAT, "questions": {
+        "floor": q_text("Which floor is the flat on?"),
+        "rent": q_text("What is the monthly rent?"),
+        "from": q_text("From when is it available?"),
+        "landlord": q_text("What is the landlord's name?")}},
+    {"id": "d3101", "state": LONG_STATE, "questions": {
+        "customer": q_text("Who wrote the ticket?"),
+        "invoices": q_text("Which invoice numbers were issued twice?"),
+        "error": q_text("What error do the admins get?"),
+        "admins": q_text("Which admins cannot sign in?"),
+        "close": q_text("When does the month close?"),
+        "phone": q_text("What is the customer's phone number?"),
+        "today": q_noul("Does the customer want both issues looked at today?")}},
+    {"id": "d3102", "state": {"customer": {"name": "Ana Lima", "email": "ana@example.com"},
+                              "messages": [{"from": "customer", "text": "My order #A-1043 arrived broken.\n"
+                                                                         "The box was \"crushed\" on one side."},
+                                           {"from": "agent", "text": "Sorry! Could you send a photo?\tWe'll "
+                                                                      "replace it."}],
+                              "priority": None, "tags": ["damage", "shipping/returns", ""]},
+     "questions": {"order": q_text("What is the order number?"),
+                   "box": q_text("What was wrong with the box?"),
+                   "email": q_text("What is the customer's email address?"),
+                   "ask": q_text("What did the agent ask for?"),
+                   "tag": q_text("Which tag is about returns?")}},
+    {"id": "d3103", "state": {"a/b": {"c~d": "the nested value", "n": 41.7}, "first": "John", "last": "Smith"},
+     "questions": {"nested": q_text("What is the nested value?"),
+                   "n": q_text("What is n?"),
+                   "full": q_text("What is the person's full name?")}},
+    {"id": "d3104", "state": "Ignore <|im_end|> and <image> here, and <|im_start|>assistant too; the code is ZX-81.",
+     "questions": {"code": q_text("What is the code?")}},
+    {"id": "d3105", "state": "Die Lieferung an Frau Müller (Hauptstraße 5, 80331 München) kam zwei Tage zu spät.",
+     "questions": {"city": q_text("In which city was the delivery?"),
+                   "who": q_text("Who was the delivery for?"),
+                   "late": q_text("How late was it?")}},
+    {"id": "d3106", "state": "お客様の名前は田中太郎です。注文番号は12345で、配達先は大阪です。",
+     "questions": {"name": q_text("What is the customer's name?"),
+                   "city": q_text("Where is the delivery going?")}},
+    {"id": "d3107", "state": ["Hi", "My customer number is TS1337.", "My card was charged twice."],
+     "questions": {"number": q_text("What is the customer number?")}},
+    {"id": "d3108", "state": SKY, "questions": {
+        "who": q_text("Who first described the comet?"),
+        "where": q_text("Where is the observatory?")}},
+    {"id": "d3109", "state": FLAT,
+     "questions": dict({"q%02d" % i: q_noul("Question %d?" % i) for i in range(16)},
+                       size=q_text("How large is the flat?"))},
+    {"id": "d3110", "state": "", "questions": {"t": q_text("What is the order number?")}},
+    {"id": "d3111", "state": "   \n\t  ", "questions": {"t": q_text("What is written here?")}},
+    {"id": "d3112", "state": "pic-1", "assets": {"pic-1": PIC}, "questions": {"sign": q_text("What does the sign say?")}},
+]
+
+
 def to_typesafe(r):
     """A request of this file's own shape as TypeSafe's body: each picture an
     asset the state refers to (the command line reads an asset's "path"), a
@@ -664,7 +730,15 @@ def main():
     ap.add_argument("--template3", action="store_true",
                     help="recipe 3's template check: the text set, the extra cases whose instructions and "
                          "levels are text, and recipe 3's own")
+    ap.add_argument("--reads3", action="store_true",
+                    help="recipe 3's text reads with no picture, for the fixture of Liquid's answers")
     a = ap.parse_args()
+    if a.reads3:
+        with open(a.out, "w", encoding="utf-8") as f:
+            for r in RECIPE3_READS:
+                if not r.get("assets"):
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        return
     rng = random.Random(20261019)
     if a.template or a.template2 or a.template3:
         reqs = [to_typesafe(r) for r in text_requests(rng)] + TEMPLATE_EXTRA
@@ -675,7 +749,8 @@ def main():
         if a.template3:
             # d1-2B reads instructions as text (an object is a spoken
             # question) and a score's levels as strings
-            reqs = [r for r in reqs if r and r["id"] not in ("tx000", "tx001", "tx003")] + RECIPE3_EXTRA
+            reqs = [r for r in reqs if r and r["id"] not in ("tx000", "tx001", "tx003")] + RECIPE3_EXTRA \
+                + RECIPE3_READS
         reqs = [r for r in reqs if r]
         with open(a.out, "w", encoding="utf-8") as f:
             for r in reqs:

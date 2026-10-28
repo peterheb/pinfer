@@ -414,7 +414,8 @@ static const char g_body3[] =
     "\"amount\":{\"type\":\"number\",\"instructions\":\"How much?\",\"range\":[0,500],\"step\":10,\"unit\":\"EUR\"},"
     "\"share\":{\"type\":\"number\",\"instructions\":\"What share?\",\"range\":[0,1]},"
     "\"where\":{\"type\":\"box\",\"instructions\":\"Where is the receipt?\"},"
-    "\"items\":{\"type\":\"boxes\",\"instructions\":\"Every item.\",\"max\":3}}}";
+    "\"items\":{\"type\":\"boxes\",\"instructions\":\"Every item.\",\"max\":3},"
+    "\"what\":{\"type\":\"text\",\"instructions\":\"What was charged?\"}}}";
 
 /* A recipe-2 decision through the stubs: a model whose marks are ids past
  * the fake tokenizer's, a chunk of 8 so a question takes several, and the
@@ -856,10 +857,11 @@ static void malformed3(void) {
     g_cur = &g_opts3;
     g_colon_nl = 1;
     #define Q3(q) "{\"state\":\"x\",\"questions\":{\"a\":" q "}}"
-    refused(Q3("{\"type\":\"text\",\"instructions\":\"Who wrote it?\"}"), 422,
-            "a text read points into the state through d1-2B's pointer head");
-    refused(Q3("{\"type\":\"date\",\"instructions\":\"When?\"}"), 422, "a date read");
+    refused(Q3("{\"type\":\"date\",\"instructions\":\"When?\"}"), 422,
+            "a date read's value is parsed from its span by d1-2B's parsing.py");
     refused(Q3("{\"type\":\"number\",\"instructions\":\"How much?\"}"), 422, "a number with a \"range\" is estimated");
+    refused(Q3("{\"type\":\"text\",\"instructions\":\"Who?\",\"range\":[0,1]}"), 422, "a \"range\" belongs to a number");
+    refused(Q3("{\"type\":\"text\",\"instructions\":\"  \"}"), 422, "instructions must be text");
     refused(Q3("{\"type\":\"noul\",\"instructions\":{\"type\":\"audio\",\"path\":\"q.wav\"}}"), 422,
             "spoken instructions are not read here");
     refused(Q3("{\"type\":\"noul\",\"instructions\":\" \\n\\t\\u3000\"}"), 422, "instructions must be text");
@@ -867,7 +869,7 @@ static void malformed3(void) {
     refused(Q3("{\"type\":\"noul\",\"instructions\":7}"), 422, "instructions must be text");
     refused(Q3("{\"type\":\"noul\"}"), 422, "has no instructions");
     refused(Q3("{\"type\":\"maybe\",\"instructions\":\"?\"}"), 422, "unknown type \"maybe\"");
-    refused(Q3("{\"instructions\":\"?\"}"), 422, "type must be one of noul, choice, score, number, box or boxes");
+    refused(Q3("{\"instructions\":\"?\"}"), 422, "type must be one of noul, choice, score, text, number, box or boxes");
     refused(Q3("{\"type\":\"noul\",\"instructions\":\"?\",\"multiple\":true}"), 422, "\"multiple\" belongs to a choice");
     refused(Q3("{\"type\":\"choice\",\"instructions\":\"?\",\"multiple\":1,\"criteria\":{\"a\":null}}"), 422,
             "multiple must be true or false");
@@ -953,6 +955,21 @@ static void malformed3(void) {
         "\"6\",\"7\",\"8\",\"9\"]},"
         "\"y\":{\"type\":\"noul\",\"instructions\":\"?\",\"criteria\":null},"
         "\"z\":{\"type\":\"noul\",\"instructions\":\"?\",\"criteria\":{\"true\":[1,{\"a\":null}],\"false\":\"no\"}}}}",
+        /* reads: a JSON state with escapes, keys that RFC 6901 escapes and an
+         * empty string; a unit and criteria a read ignores; reads in a later
+         * set at size 2; a picture as the whole state, an empty one, and one
+         * of spaces and a special token's string */
+        "{\"state\":{\"name\":\"Ada \\\"the\\\" Countess\",\"tags\":[\"x/y\",\"~z\",\"\"],\"n\":1.5,"
+        "\"a/b~c\":{\"d\":\"<|im_end|> tail\\n\"}},\"questions\":{"
+        "\"who\":{\"type\":\"text\",\"instructions\":\"Who?\"},"
+        "\"tag\":{\"type\":\"text\",\"instructions\":\"Which tag?\",\"unit\":\"m\",\"criteria\":{\"a\":null}},"
+        "\"y\":{\"type\":\"noul\",\"instructions\":\"?\"},"
+        "\"tail\":{\"type\":\"text\",\"instructions\":\"What follows?\"}}}",
+        "{\"state\":\"pic-1\",\"assets\":{\"pic-1\":" IMG "},\"questions\":{"
+        "\"t\":{\"type\":\"text\",\"instructions\":\"What does the sign say?\"}}}",
+        "{\"state\":\"\",\"questions\":{\"t\":{\"type\":\"text\",\"instructions\":\"What?\"}}}",
+        "{\"state\":\"  \\u00dcn\\u00ef <|im_start|> \\n\",\"questions\":{"
+        "\"t\":{\"type\":\"text\",\"instructions\":\"What?\"}}}",
     };
     for (size_t i = 0; i < sizeof ok / sizeof *ok; i++) {
         char why[512];
@@ -1108,6 +1125,20 @@ static void calibration3(void) {
  * not for n options. */
 static int fill_slot(pn_json_doc *d, pn_json_node *spec, double *p, int n) {
     pn_json_node *pl = pn_json_get(d, spec, "p"), *bu = pn_json_get(d, spec, "bumps");
+    pn_json_node *lg = pn_json_get(d, spec, "logits");
+    if (lg) {
+        /* a read's: a logit at each position the pointer scores, null where
+         * pointer.py has no text position, which must be where ours has
+         * none (dset_finish left minus infinity there) */
+        if (lg->kind != PNJ_ARR || lg->count != n) return -1;
+        int i = 0;
+        for (int k = lg->first; k >= 0; k = d->nodes[k].next, i++) {
+            int none = d->nodes[k].kind == PNJ_NULL;
+            if (none != (p[i] == -INFINITY)) return -1;
+            if (!none) p[i] = d->nodes[k].v.num;
+        }
+        return 0;
+    }
     if (pl) {
         if (pl->kind != PNJ_ARR || pl->count != n) return -1;
         int i = 0;
@@ -1131,10 +1162,38 @@ static int fill_slot(pn_json_doc *d, pn_json_node *spec, double *p, int n) {
     return 0;
 }
 
+/* `got` against `want`, two JSON texts, up to want's end: the same bytes,
+ * but for numbers outside strings, which may be `tol` apart when it is above
+ * 0. Where they part, in *gat and *wat. */
+static int same_within(const char *got, const char *want, double tol, size_t *gat, size_t *wat) {
+    const char *g = got, *w = want;
+    int in = 0;
+    while (*w) {
+        if (tol > 0 && !in && (*w == '-' || (*w >= '0' && *w <= '9'))) {
+            char *ge, *we;
+            double x = strtod(g, &ge), y = strtod(w, &we);
+            if (ge == g || !(fabs(x - y) <= tol)) break;
+            g = ge;
+            w = we;
+            continue;
+        }
+        if (*g != *w) break;
+        if (in && *w == '\\' && w[1]) { g++; w++; }
+        else if (*w == '"') in = !in;
+        g++;
+        w++;
+    }
+    *gat = (size_t)(g - got);
+    *wat = (size_t)(w - want);
+    return !*w;
+}
+
 /* The answers against d1-2B's api.py: tests/decideprompt.py --readouts's
  * fixture, each case's slot probabilities set where dset_finish leaves them
  * and its answers byte for byte what answer() returned for the same ones
- * (box.py, grid.py and calibration.py under it, Python 3.12's sum). */
+ * (box.py, grid.py and calibration.py under it, Python 3.12's sum). A read
+ * is given its logits instead, and its found, which torch's log_softmax
+ * computes, is held to the case's "tolerance". */
 static void readouts3(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) { fail(path, "cannot open"); return; }
@@ -1178,12 +1237,11 @@ static void readouts3(const char *path) {
             pn_str_puts(&w, want);
             pn_str_puts(&w, ",\"usage\":");
             pn_decide_answer(r, &out);
-            if (!bad && strncmp(out.p, w.p, w.n)) {
-                size_t at = 0;
-                while (out.p[at] && out.p[at] == w.p[at]) at++;
+            size_t gat = 0, wat = 0;
+            if (!bad && !same_within(out.p, w.p, pn_json_num(&d, root, "tolerance", 0), &gat, &wat)) {
                 char m[400];
-                snprintf(m, sizeof m, "differs at byte %zu: ours \"%.80s\", Liquid's \"%.80s\"", at, out.p + at,
-                         w.p + at);
+                snprintf(m, sizeof m, "differs at byte %zu: ours \"%.80s\", Liquid's \"%.80s\"", wat, out.p + gat,
+                         w.p + wat);
                 fail(name, m);
             }
             pn_str_free(&out);

@@ -1,8 +1,8 @@
 /* Decisions, recipe 3: Liquid AI's d1-2B, LFM3-VL-2B post-trained to answer
  * a set of questions after one state in one forward pass, and the prompt.py,
- * attention.py, runner.py, box.py, grid.py, calibration.py and api.py that
- * ship with it (revision cfe5760f). It is recipe 1's decision (core/decide.c)
- * with four things added:
+ * attention.py, runner.py, pointer.py, json_spans.py, box.py, grid.py,
+ * calibration.py and api.py that ship with it (revision cfe5760f). It is
+ * recipe 1's decision (core/decide.c) with five things added:
  *
  *   - a set. The state is written once and each question after it as a
  *     group of its own. On the full-attention layers a question's tokens see
@@ -16,6 +16,14 @@
  *     presence yes or no, an edge the numbers 0 to 999 (thousandths of the
  *     picture), an estimate its grid of values, a multiple choice a yes or no
  *     per option (prompt.py suffix_layout, question_slots).
+ *   - reads, which point into the state rather than at a vocabulary. A read
+ *     writes the markers "start:" and "end:", and each marker's final hidden
+ *     state is a query whose keys are the hidden states of the state's own
+ *     tokens: a dot product over the square root of the width, with the BOS
+ *     token at position 0 standing for "nothing" (pointer.py, which has no
+ *     weights of its own). The likeliest span is mapped back to the
+ *     characters of the state, and inside one JSON string to the text it
+ *     encodes and that string's path (json_spans.py).
  *   - calibration. Noul, choice and score answers go through a temperature,
  *     and every typed answer through a table of its own (calibration.json,
  *     which the file carries as decide.calibration).
@@ -23,13 +31,13 @@
  *     get a zero-width space after the first character of any special
  *     token's string in them (prompt.py plain).
  *
- * Not here: a read (text, a date, or a number with no range), which points
- * into the state through d1-2B's pointer head; spoken questions; video. Each
- * is refused with a 422 that says what is missing. Each answer's readout is
- * its own function below, named for the Python one it follows. This file is
- * built with -ffp-contract=off (Makefile): those functions are Python's
- * arithmetic, which rounds every product, and the grid values and edges they
- * print must be Python's to the last bit. */
+ * Not here: a read of a number or a date, whose value parsing.py reads off
+ * the span; spoken questions; video. Each is refused with a 422 that says
+ * what is missing. Each answer's readout is its own function below, named
+ * for the Python one it follows. This file is built with -ffp-contract=off
+ * (Makefile): those functions are Python's arithmetic, which rounds every
+ * product, and the grid values and edges they print must be Python's to the
+ * last bit. */
 #include "decide_int.h"
 #include "libm.h"     /* pn_exp */
 
@@ -51,9 +59,15 @@
                   "bottom from its top edge, left and right from its left edge."
 
 /* the kinds past decide_int.h's three */
-enum { DS_MULTIPLE = DQ_SCORE + 1, DS_ESTIMATE, DS_BOX, DS_BOXES };
+enum { DS_MULTIPLE = DQ_SCORE + 1, DS_ESTIMATE, DS_BOX, DS_BOXES, DS_READ };
 
 static const char *const EDGES[4] = { "top", "bottom", "left", "right" };
+
+/* A read's types, in the order of calibration.json's found: tables
+ * (PN_CAL_FOUND_TEXT on), and the longest span each reads, in tokens
+ * (pointer.py SPAN_CAPS). */
+enum { DS_TEXT, DS_NUMBER, DS_DATE };
+static const int SPAN_CAP[3] = { 512, 32, 32 };
 
 /* What one slot scores (prompt.py readout_ids): n options, option i the
  * token forms ids[start[i] .. start[i + 1]), its score the best of them. */
@@ -63,6 +77,8 @@ typedef struct { int n; int32_t *ids; int *start; } sread;
  * is high itself, as the request wrote it: an integer answers as one. */
 typedef struct { double low, high, step; int size; pn_json_node *high_node; } sgrid;
 
+/* A slot: what it reads, where, and what it read. A read's two slots read
+ * no options (`read` NULL): p holds their logits over the set's positions. */
 typedef struct { const sread *read; int offset; double *p; } sslot;
 
 typedef struct {
@@ -70,6 +86,8 @@ typedef struct {
     pn_json_node *q, *in, *crit, *unit;
     int kind, n;               /* n: options, levels or values */
     int blocks;                /* boxes: the blocks read */
+    int type;                  /* a read's: DS_TEXT, DS_NUMBER or DS_DATE */
+    int set;                   /* the set it is asked in */
     sgrid grid;                /* an estimate's values */
     sread own;                 /* a noul's, choice's, score's or estimate's options */
     pn_str suffix;             /* suffix_layout: the question to its last slot */
@@ -84,7 +102,18 @@ typedef struct {
     uint32_t n, state;
     uint32_t *lo, *hi;         /* each position's question, [lo, hi), past the state */
     uint32_t *last;            /* each question's last token */
+    /* pointer.py StatePositions, for a set with a read: positions 0 to
+     * npos - 1 are the keys a read scores, each p > 0 the characters
+     * [left[p], right[p]) of the state text or none (left[p] < 0), and row
+     * p + grow of the forward, past the pictures' expanded tokens */
+    int npos;
+    int *left, *right;
+    uint32_t grow;
 } sset;
+
+/* json_spans.py string_paths: a string value of a JSON state, the
+ * characters between its quotes and its RFC 6901 path */
+typedef struct { int start, end; char *path; } spath;
 
 struct dset {
     void *tok;                 /* the tokenizer the request was read with */
@@ -96,6 +125,15 @@ struct dset {
     int nset;
     sset *set;
     const pn_decide_cal *cal;  /* the file's, from dset_trunk */
+    /* for reads: the state text by characters, as pointer.py indexes it,
+     * each one's code point and the byte it starts at (and at[nch], the
+     * length), and the strings of a JSON state */
+    const pn_str *text;
+    int nch;
+    uint32_t *ch;
+    size_t *at;
+    int npath, pathcap;
+    spath *path;
 };
 
 static int u8len(unsigned char c) { return c < 0x80 ? 1 : c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : 2; }
@@ -231,6 +269,155 @@ static int marked_suffix(dq_ctx *x, sq *q, const char *body, char **names, int n
 static void one_slot(dq_ctx *x, sq *q, const char *body) {
     plain(x->r->set->tok, body, &q->suffix);
     pn_str_puts(&q->suffix, DS_HEAD);
+}
+
+/* ---------------------------------------------- the state, for reads -- */
+
+static void put_cp(pn_str *s, uint32_t cp) {
+    char b[4];
+    size_t n = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    static const unsigned char lead[5] = { 0, 0, 0xc0, 0xe0, 0xf0 };
+    for (size_t i = n - 1; i > 0; i--, cp >>= 6) b[i] = (char)(0x80 | (cp & 0x3f));
+    b[0] = (char)(lead[n] | cp);
+    pn_str_put(s, b, n);
+}
+
+/* not text[a:b].strip(): every character of [a, b) whitespace as
+ * str.isspace has it, and so for none */
+static int spaces(const uint32_t *c, int a, int b) {
+    for (int i = a; i < b; i++)
+        if (!dq_py_space(c[i])) return 0;
+    return 1;
+}
+
+/* The state text by characters, which pointer.py's indices count: a
+ * Python string's. */
+static void state_chars(dset *s) {
+    const char *t = s->text->p ? s->text->p : "";
+    s->ch = pn_alloc(pn_size_mul(s->text->n + 1, sizeof *s->ch, "decide"));
+    s->at = pn_alloc(pn_size_mul(s->text->n + 1, sizeof *s->at, "decide"));
+    s->at[0] = 0;
+    const unsigned char *p = (const unsigned char *)t;
+    for (uint32_t cp; (cp = dq_next_cp(&p));) {
+        s->ch[s->nch++] = cp;
+        s->at[s->nch] = (size_t)((const char *)p - t);
+    }
+}
+
+static int hex4(const uint32_t *c, uint32_t *v) {
+    *v = 0;
+    for (int i = 0; i < 4; i++) {
+        uint32_t d = c[i];
+        if (d >= '0' && d <= '9') d -= '0';
+        else if (d >= 'a' && d <= 'f') d -= 'a' - 10;
+        else if (d >= 'A' && d <= 'F') d -= 'A' - 10;
+        else return -1;
+        *v = *v << 4 | d;
+    }
+    return 0;
+}
+
+/* json.loads('"' + text[a:b] + '"') as UTF-8 into `out`: 0, or -1 where
+ * that is no string, a bare quote or a cut escape in it. A lone surrogate,
+ * which json.loads would keep, is refused too; json.dumps writes \u only
+ * for control characters, so a state's text never holds one. */
+static int unescape(const uint32_t *c, int a, int b, pn_str *out) {
+    for (int i = a; i < b; i++) {
+        uint32_t cp = c[i], lo;
+        if (cp == '"' || cp < 0x20) return -1;
+        if (cp == '\\') {
+            if (++i == b) return -1;
+            switch (c[i]) {
+            case '"': case '\\': case '/': cp = c[i]; break;
+            case 'b': cp = '\b'; break;
+            case 'f': cp = '\f'; break;
+            case 'n': cp = '\n'; break;
+            case 'r': cp = '\r'; break;
+            case 't': cp = '\t'; break;
+            case 'u':
+                if (b - i < 5 || hex4(c + i + 1, &cp) || (cp >= 0xdc00 && cp < 0xe000)) return -1;
+                i += 4;
+                if (cp >= 0xd800 && cp < 0xdc00) {
+                    if (b - i < 7 || c[i + 1] != '\\' || c[i + 2] != 'u' || hex4(c + i + 3, &lo)
+                        || lo < 0xdc00 || lo >= 0xe000)
+                        return -1;
+                    cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                    i += 6;
+                }
+                break;
+            default: return -1;
+            }
+        }
+        put_cp(out, cp);
+    }
+    return 0;
+}
+
+static int skip_ws(const dset *s, int at) {
+    while (at < s->nch && dq_py_space(s->ch[at])) at++;
+    return at;
+}
+
+/* past a string's closing quote, from its opening one */
+static int string_end(const dset *s, int at) {
+    for (at++; at < s->nch && s->ch[at] != '"'; at++)
+        if (s->ch[at] == '\\') at++;
+    return at + 1;
+}
+
+/* string_paths's value(): the value at `at`, each string in it recorded
+ * under `path`; where it ends. The text is pn_dumps_indent's rendering of a
+ * parsed state, valid JSON, so it is walked without the reference's checks
+ * of its grammar. */
+static int paths_in(dset *s, int at, pn_str *path) {
+    size_t keep = path->n;
+    at = skip_ws(s, at);
+    uint32_t open = at < s->nch ? s->ch[at] : 0;
+    if (open == '{' || open == '[') {
+        uint32_t close = open == '{' ? '}' : ']';
+        at = skip_ws(s, at + 1);
+        for (int index = 0; at < s->nch && s->ch[at] != close; index++) {
+            if (open == '{') {
+                /* a key's own characters, ~ written ~0 and / written ~1 */
+                int end = string_end(s, at);
+                pn_str key = {0};
+                unescape(s->ch, at + 1, end - 1, &key);
+                pn_str_puts(path, "/");
+                for (size_t i = 0; i < key.n; i++)
+                    if (key.p[i] == '~') pn_str_puts(path, "~0");
+                    else if (key.p[i] == '/') pn_str_puts(path, "~1");
+                    else pn_str_put(path, key.p + i, 1);
+                pn_str_free(&key);
+                at = skip_ws(s, end) + 1;                        /* past the colon */
+            } else {
+                char b[16];
+                snprintf(b, sizeof b, "/%d", index);
+                pn_str_puts(path, b);
+            }
+            at = skip_ws(s, paths_in(s, at, path));
+            path->n = keep;
+            path->p[keep] = 0;
+            if (at < s->nch && s->ch[at] == ',') at = skip_ws(s, at + 1);
+        }
+        return at + 1;
+    }
+    if (open == '"') {
+        int end = string_end(s, at);
+        if (s->npath == s->pathcap) {
+            s->pathcap = s->pathcap ? 2 * s->pathcap : 16;
+            s->path = realloc(s->path, pn_size_mul((size_t)s->pathcap, sizeof *s->path, "decide"));
+            if (!s->path) pn_die("out of memory");
+        }
+        spath *p = &s->path[s->npath++];
+        p->start = at + 1;
+        p->end = end - 1;
+        p->path = strdup(path->p ? path->p : "");
+        if (!p->path) pn_die("out of memory");
+        return end;
+    }
+    while (at < s->nch && !dq_py_space(s->ch[at]) && s->ch[at] != ',' && s->ch[at] != '}' && s->ch[at] != ']')
+        at++;                                                    /* a number, true, false or null */
+    return at;
 }
 
 /* ------------------------------------------------------------ grids -- */
@@ -393,7 +580,7 @@ static int question(dq_ctx *x, pn_json_doc *d, dset *s, sq *q) {
     q->in = pn_json_get(d, q->q, "instructions");
     q->crit = pn_json_get(d, q->q, "criteria");
     q->unit = pn_json_get(d, q->q, "unit");
-    const char *kinds = "noul, choice, score, number, box or boxes";
+    const char *kinds = "noul, choice, score, text, number, box or boxes";
     if (!ty || ty->kind != PNJ_STR)
         return dq_refuse(x, 422, "question \"%s\": type must be one of %s", q->name, kinds);
     const char *t = ty->v.str;
@@ -403,9 +590,10 @@ static int question(dq_ctx *x, pn_json_doc *d, dset *s, sq *q) {
     else if (!strcmp(t, "number") && rg) q->kind = DS_ESTIMATE;
     else if (!strcmp(t, "box")) q->kind = DS_BOX;
     else if (!strcmp(t, "boxes")) q->kind = DS_BOXES;
-    else if (!strcmp(t, "text") || !strcmp(t, "date") || !strcmp(t, "number"))
-        return dq_refuse(x, 422, "question \"%s\": a %s read points into the state through d1-2B's "
-                         "pointer head, which this pinfer does not run yet (a number with a "
+    else if (!strcmp(t, "text")) { q->kind = DS_READ; q->type = DS_TEXT; }
+    else if (!strcmp(t, "date") || !strcmp(t, "number"))
+        return dq_refuse(x, 422, "question \"%s\": a %s read's value is parsed from its span by "
+                         "d1-2B's parsing.py, which this pinfer does not port yet (a number with a "
                          "\"range\" is estimated instead)", q->name, t);
     else
         return dq_refuse(x, 422, "question \"%s\": unknown type \"%.40s\" (%s)", q->name, t, kinds);
@@ -517,6 +705,15 @@ static int question(dq_ctx *x, pn_json_doc *d, dset *s, sq *q) {
         if (!rc) rc = marked_suffix(x, q, body.p, names, q->n, NULL);
         for (int j = 0; j < q->n; j++) free(names[j]);
         free(names);
+    } else if (q->kind == DS_READ) {
+        /* where the span starts and where it ends, each a slot whose logits
+         * are over the state's positions (dset_trunk sizes them) */
+        char start[] = "start", end[] = "end", *names[2] = { start, end };
+        pn_str_puts(&body, q->in->v.str);
+        pn_str_puts(&body, "\n\nRead the text from the state, or nothing if it is absent.");
+        q->nslot = 2;
+        q->slot = pn_alloc(2 * sizeof *q->slot);
+        rc = marked_suffix(x, q, body.p, names, 2, NULL);
     } else {
         /* a presence and four edges, once for a box and a block at a time
          * for boxes, its markers numbered */
@@ -550,7 +747,8 @@ static int question(dq_ctx *x, pn_json_doc *d, dset *s, sq *q) {
     pn_str_free(&body);
     if (rc) return rc;
     for (int j = 0; j < q->nslot; j++)
-        q->slot[j].p = pn_alloc(pn_size_mul((size_t)q->slot[j].read->n, sizeof(double), "decide"));
+        if (q->slot[j].read)
+            q->slot[j].p = pn_alloc(pn_size_mul((size_t)q->slot[j].read->n, sizeof(double), "decide"));
     return 0;
 }
 
@@ -566,7 +764,7 @@ int dset_request(dq_ctx *x, pn_json_doc *d, pn_json_node *qs) {
         plain(s->tok, b.p, &s->block);                  /* state_block */
         pn_str_free(&b);
     }
-    int pictured = 0;
+    int pictured = 0, reads = 0;
     for (int k = qs->first; k >= 0; k = d->nodes[k].next) {
         sq *q = &s->q[s->nq++];
         r->nq = s->nq;
@@ -575,10 +773,23 @@ int dset_request(dq_ctx *x, pn_json_doc *d, pn_json_node *qs) {
         if (q->q->kind != PNJ_OBJ) return dq_refuse(x, 422, "question \"%s\" must be an object", q->name);
         if (question(x, d, s, q)) return -1;
         pictured |= q->kind == DS_BOX || q->kind == DS_BOXES;
+        reads |= q->kind == DS_READ;
     }
     if (pictured && r->ni != 1)
         return dq_refuse(x, 422, "a box or boxes question reads exactly one picture, and this "
                          "request has %d", r->ni);
+    /* what a read's span is read from: the state text as the prompt renders
+     * it, and the strings in it when it is JSON (pointer.py's paths are for
+     * a state that is not a string) */
+    if (reads) {
+        s->text = &r->state_text;
+        state_chars(s);
+        if (r->state && r->state->kind != PNJ_STR) {
+            pn_str path = {0};
+            paths_in(s, 0, &path);
+            pn_str_free(&path);
+        }
+    }
     return 0;
 }
 
@@ -587,6 +798,7 @@ static void sets_free(dset *s) {
     for (int i = 0; i < s->nset; i++) {
         sset *z = &s->set[i];
         free(z->ids); free(z->lo); free(z->hi); free(z->last);
+        free(z->left); free(z->right);
     }
     free(s->set);
     s->set = NULL;
@@ -606,19 +818,25 @@ void dset_free(dset *s) {
     sread_free(&s->yesno);
     sread_free(&s->edge);
     pn_str_free(&s->block);
+    for (int i = 0; i < s->npath; i++) free(s->path[i].path);
+    free(s->path);
+    free(s->ch);
+    free(s->at);
     free(s->q);
     free(s);
 }
 
 /* prompt_text: the user turn, each picture as `mark`, then the state and
- * QUESTION:, or with no state nothing more */
-static void prefix(const pn_decide *r, const char *mark, pn_str *s) {
+ * QUESTION:, or with no state nothing more. Where the state starts in s. */
+static size_t prefix(const pn_decide *r, const char *mark, pn_str *s) {
     pn_str_puts(s, "<|im_start|>user\n");
     for (int i = 0; i < r->ni; i++) pn_str_puts(s, mark);
+    size_t at = s->n;
     if (r->state) {
         if (r->set->block.n) pn_str_put(s, r->set->block.p, r->set->block.n);
         pn_str_puts(s, "\nQUESTION:\n");
     }
+    return at;
 }
 
 void dset_prompt(const pn_decide *r, int i, const char *mark, pn_str *out) {
@@ -627,6 +845,82 @@ void dset_prompt(const pn_decide *r, int i, const char *mark, pn_str *out) {
 }
 
 /* ------------------------------------------------------------ the sets -- */
+
+/* pointer.py state_positions: for a set with a read, each token of its
+ * first prompt, t[0, n), mapped to the characters of the state text it
+ * covers. `text` is that prompt without the BOS token (t[0] when `bos`),
+ * before the pictures are expanded, and its state starts at byte
+ * `block_at`. A token's characters are those its bytes are in, as the
+ * tokenizers package gives a byte-level token's offsets, so two tokens
+ * that split a character both cover all of it. A token is a text position
+ * when it covers some of the state text and nothing outside it but
+ * whitespace, and what it covers of the state is not whitespace alone; the
+ * zero-width spaces plain() wrote into the state cover nothing of the
+ * caller's. The keys a read scores run from position 0, the BOS token
+ * that stands for nothing, to the last text position. */
+static int state_positions(const pn_decide *r, void *tok, const char *text, size_t block_at,
+                           const int32_t *t, int n, int bos, sset *z, char *why, size_t why_n) {
+    const dset *s = r->set;
+    z->left = pn_alloc(pn_size_mul((size_t)n, sizeof *z->left, "decide"));
+    z->right = pn_alloc(pn_size_mul((size_t)n, sizeof *z->right, "decide"));
+    for (int k = 0; k < n; k++) z->left[k] = -1;
+    z->npos = 1;
+    if (!r->state) return 0;                     /* the pictures alone: nothing to point at */
+    /* the prompt by characters, and the character each byte is in */
+    size_t len = strlen(text);
+    int *cidx = pn_alloc(pn_size_mul(len + 1, sizeof *cidx, "decide")), nf = 0;
+    uint32_t *fc = pn_alloc(pn_size_mul(len + 1, sizeof *fc, "decide"));
+    for (const unsigned char *p = (const unsigned char *)text, *q = p; *p; p = q) {
+        uint32_t cp = dq_next_cp(&q);
+        for (const unsigned char *b = p; b < q; b++) cidx[b - (const unsigned char *)text] = nf;
+        fc[nf++] = cp;
+    }
+    cidx[len] = nf;
+    /* plain_offsets: each boundary of the escaped state block at the
+     * caller's characters, and the block's blank line after them. An
+     * escaped character the caller's text does not have next is a
+     * zero-width space plain() wrote, which covers none of it. */
+    int start = cidx[block_at], nesc = cidx[block_at + s->block.n] - start, j = 0;
+    int *bnd = pn_alloc(pn_size_mul((size_t)nesc + 1, sizeof *bnd, "decide"));
+    for (int i = 0; i < nesc; i++) {
+        uint32_t e = fc[start + i];
+        if (j < s->nch + 2 && e == (j < s->nch ? s->ch[j] : '\n')) j++;
+        else if (e != 0x200b) pn_die("decide: the state does not align with its escaped text");
+        bnd[i + 1] = j;
+    }
+    if (j != s->nch + 2) pn_die("decide: the state does not align with its escaped text");
+    int stop = start + nesc;                     /* where the state text ends, its blank line after */
+    while (stop > start && bnd[stop - start] > s->nch) stop--;
+    int rc = 0;
+    size_t at = 0;
+    for (int k = bos; k < n && !rc; k++) {
+        char b[1024];
+        int m = pn_tok_decode_piece(tok, t[k], b, (int)sizeof b);
+        if (m < 0 || m >= (int)sizeof b - 1 || (size_t)m > len - at || memcmp(text + at, b, (size_t)m)) {
+            rc = -1;
+            break;
+        }
+        if (m) {
+            int a = cidx[at], e = cidx[at + (size_t)m - 1] + 1;
+            int lo = a > start ? a : start, hi = e < stop ? e : stop;
+            if (lo < hi && spaces(fc, a, lo) && spaces(fc, hi, e)) {
+                int left = bnd[lo - start], right = bnd[hi - start];
+                if (left < right && right <= s->nch && !spaces(s->ch, left, right)) {
+                    z->left[k] = left;
+                    z->right[k] = right;
+                    z->npos = k + 1;
+                }
+            }
+        }
+        at += (size_t)m;
+    }
+    if (rc || at != len) {
+        snprintf(why, why_n, "the tokenizer does not write the state back, which a read points into");
+        rc = -1;
+    }
+    free(bnd); free(fc); free(cidx);
+    return rc;
+}
 
 /* pack_set for each set: the prefix and the first question encoded as its
  * lone prompt is, the state being what precedes the question's own tokens;
@@ -641,7 +935,7 @@ int dset_trunk(pn_decide *r, pn_model *m, const pn_image_embeds *e, int cap, uin
     char *mark = r->ni ? pn_image_marker(m) : NULL;
     if (r->ni && !mark) { snprintf(why, why_n, "%s takes text only", m->hdr.name); return -1; }
     pn_str pre = {0};
-    prefix(r, mark ? mark : "", &pre);
+    size_t block_at = prefix(r, mark ? mark : "", &pre);
     free(mark);
     const char *header = r->state ? "QUESTION:\n" : "";
     int32_t *t = pn_alloc(pn_size_mul((size_t)cap, sizeof *t, "decide"));
@@ -656,21 +950,27 @@ int dset_trunk(pn_decide *r, pn_model *m, const pn_image_embeds *e, int cap, uin
         pn_str text = {0};
         pn_str_put(&text, pre.p, pre.n);
         pn_str_put(&text, q0->suffix.p, q0->suffix.n);
-        int n = pn_tok_encode(m->tok, text.p, m->bos_id, t, cap);
-        pn_str_free(&text);
+        int n = pn_tok_encode(m->tok, text.p, m->bos_id, t, cap), reads = 0;
         if (n >= cap) {
             snprintf(why, why_n, "max_tokens_exceeded: the state and question \"%.60s\" are %d "
                      "tokens, the context %d", q0->name, n, cap - 1);
             rc = -1;
-            break;
         }
+        /* runner.py _sequences: a set with a read maps its first prompt's
+         * tokens to the state, before the pictures widen it */
+        for (int k = 0; k < z->count; k++) reads |= s->q[z->first + k].kind == DS_READ;
+        if (!rc && reads) rc = state_positions(r, m->tok, text.p, block_at, t, n, m->bos_id >= 0, z, why, why_n);
+        pn_str_free(&text);
+        if (rc) break;
         if (r->ni) {
             uint32_t got[DQ_MAX_IMAGES];
             const char *bad = "";
+            int before = n;
             n = pn_image_expand(m, t, n, cap - 1, e, r->ni, got, &bad);
             if (n < 0) { snprintf(why, why_n, "max_tokens_exceeded: %s", bad); rc = -1; break; }
             if (j == 0) memcpy(at, got, (size_t)r->ni * sizeof *at);
             else if (memcmp(at, got, (size_t)r->ni * sizeof *at)) pn_die("decide: the pictures moved between sets");
+            z->grow = (uint32_t)(n - before);     /* every picture sits before the state */
         }
         z->last = pn_alloc(pn_size_mul((size_t)z->count, sizeof *z->last, "decide"));
         /* state_length: what precedes the first question's own tokens */
@@ -705,13 +1005,18 @@ int dset_trunk(pn_decide *r, pn_model *m, const pn_image_embeds *e, int cap, uin
         z->lo = pn_alloc(pn_size_mul((size_t)n, sizeof *z->lo, "decide"));
         z->hi = pn_alloc(pn_size_mul((size_t)n, sizeof *z->hi, "decide"));
         for (int k = 0; k < z->count; k++) {
-            const sq *q = &s->q[z->first + k];
+            sq *q = &s->q[z->first + k];
             for (int p = group[k]; p < group[k + 1]; p++) { z->lo[p] = (uint32_t)group[k]; z->hi[p] = (uint32_t)group[k + 1]; }
             z->last[k] = (uint32_t)group[k + 1] - 1;
             /* pack_set's positions(): every slot inside its own question */
             for (int i = 0; i < q->nslot; i++)
                 if (q->slot[i].offset > 0 || -q->slot[i].offset >= group[k + 1] - group[k])
                     pn_die("decide: question \"%s\": a slot outside its question", q->name);
+            q->set = j;
+            for (int i = 0; q->kind == DS_READ && i < q->nslot; i++) {     /* a logit a position */
+                free(q->slot[i].p);
+                q->slot[i].p = pn_alloc(pn_size_mul((size_t)z->npos, sizeof(double), "decide"));
+            }
         }
         free(group);
         total += n;
@@ -768,11 +1073,33 @@ static void read_slots(pn_ctx *c, const float *X, sq *q, uint32_t last, double t
     free(done); free(pick); free(h);
 }
 
+/* pointer.py position_logits: a read's two slots, each a final-normed row
+ * of X, against the rows of the positions it scores, the dot product over
+ * the square root of the width. Position 0 is the BOS token's row; every
+ * other position is a text position or minus infinity. In double, a fixed
+ * order whatever the backend: the reference's are fp32, and a read's span
+ * turns on their differences. */
+static void point(const pn_ctx *c, const float *X, const sset *z, sq *q, uint32_t last) {
+    size_t H = c->m->hidden;
+    double scale = sqrt((double)H);
+    for (int i = 0; i < q->nslot; i++) {
+        const float *query = X + (size_t)((int64_t)last + q->slot[i].offset) * H;
+        double *lg = q->slot[i].p;
+        for (int p = 0; p < z->npos; p++) {
+            if (p && z->left[p] < 0) { lg[p] = -INFINITY; continue; }
+            const float *key = X + (p ? (size_t)p + z->grow : 0) * H;
+            double dot = 0;
+            for (size_t d = 0; d < H; d++) dot += (double)query[d] * (double)key[d];
+            lg[p] = dot / scale;
+        }
+    }
+}
+
 int dset_slot(pn_decide *r, int i, int j, double **p) {
     dset *s = r->set;
     if (!s || i < 0 || i >= s->nq || j < 0 || j >= s->q[i].nslot) return -1;
     *p = s->q[i].slot[j].p;
-    return s->q[i].slot[j].read->n;
+    return s->q[i].slot[j].read ? s->q[i].slot[j].read->n : s->set[s->q[i].set].npos;
 }
 
 int dset_finish(pn_decide *r, pn_ctx *c, char *why, size_t why_n) {
@@ -783,7 +1110,11 @@ int dset_finish(pn_decide *r, pn_ctx *c, char *why, size_t why_n) {
         sset *z = &s->set[j];
         pn_set_mask mask = { z->n, z->state, z->lo, z->hi };
         float *X = pn_forward_set(c, z->ids, z->n, &mask);
-        for (int k = 0; k < z->count; k++) read_slots(c, X, &s->q[z->first + k], z->last[k], temperature);
+        for (int k = 0; k < z->count; k++) {
+            sq *q = &s->q[z->first + k];
+            if (q->kind == DS_READ) point(c, X, z, q, z->last[k]);
+            else read_slots(c, X, q, z->last[k], temperature);
+        }
         free(X);
     }
     return 0;
@@ -817,7 +1148,26 @@ void pn_decide_sets(const pn_decide *r, pn_str *out) {
             }
             pn_str_puts(out, "]");
         }
-        pn_str_puts(out, "]}");
+        pn_str_puts(out, "]");
+        /* a set with a read: its StatePositions, the offsets up to the
+         * pointer mask's end and the JSON strings' paths */
+        if (z->npos) {
+            pn_str_puts(out, ",\"pointer\":{\"offsets\":[");
+            for (int p = 0; p < z->npos; p++) {
+                if (z->left[p] < 0) snprintf(b, sizeof b, "%snull", p ? "," : "");
+                else snprintf(b, sizeof b, "%s[%d,%d]", p ? "," : "", z->left[p], z->right[p]);
+                pn_str_puts(out, b);
+            }
+            pn_str_puts(out, "],\"paths\":[");
+            for (int i = 0; i < s->npath; i++) {
+                snprintf(b, sizeof b, "%s[%d,%d,", i ? "," : "", s->path[i].start, s->path[i].end);
+                pn_str_puts(out, b);
+                pn_dumps_str(out, s->path[i].path);
+                pn_str_puts(out, "]");
+            }
+            pn_str_puts(out, "]}");
+        }
+        pn_str_puts(out, "}");
     }
     pn_str_puts(out, "]");
 }
@@ -1156,6 +1506,102 @@ static void answer_multiple(pn_str *o, pn_json_doc *d, const dset *s, const sq *
     pn_str_puts(o, "}}");
 }
 
+/* --------------------------------------------------------------- reads -- */
+
+/* torch's log_softmax, in double: x - max - log(sum(exp(x - max))) */
+static void log_softmax(const double *x, int n, double *out) {
+    double most = -INFINITY, sum = 0;
+    for (int i = 0; i < n; i++) most = py_max(most, x[i]);
+    for (int i = 0; i < n; i++) sum += pn_exp(x[i] - most);
+    double lz = pn_log(sum);
+    for (int i = 0; i < n; i++) out[i] = x[i] - most - lz;
+}
+
+/* math.expm1 on a log-probability: e^x - 1, near 0 from its series, where
+ * the subtraction would cancel */
+static double expm1_neg(double x) { return x > -PN_LN2_HI / 2 ? x * pn_expm1_r(x) : pn_exp(x) - 1.0; }
+
+/* pointer.py spans for one read, over its n positions: P(found) is 1 less
+ * the start's probability at position 0, the nothing. From one half up the
+ * span is the start, and the end at most cap - 1 positions after it, whose
+ * log-probabilities sum highest: the first such start, then its first such
+ * end (torch's argmax and max_pool1d). Else (0, 0), nothing. */
+static double spans(const double *start, const double *end, int n, int cap, int *first, int *last) {
+    double *ls = pn_alloc(pn_size_mul((size_t)n, sizeof *ls, "decide"));
+    double *le = pn_alloc(pn_size_mul((size_t)n, sizeof *le, "decide"));
+    log_softmax(start, n, ls);
+    log_softmax(end, n, le);
+    double found = -expm1_neg(ls[0]), best = 0;
+    *first = *last = 0;
+    for (int a = 1; found >= 0.5 && a < n; a++) {
+        int e = a;
+        for (int b = a + 1; b < n && b - a < cap; b++)
+            if (le[b] > le[e]) e = b;
+        if (a == 1 || ls[a] + le[e] > best) {
+            best = ls[a] + le[e];
+            *first = a;
+            *last = e;
+        }
+    }
+    free(le); free(ls);
+    return found;
+}
+
+/* json_spans.py json_text: characters [a, b) of a JSON string as the text
+ * they encode, or as they are when they cut an escape */
+static void json_text(const dset *s, int a, int b, pn_str *out) {
+    if (!unescape(s->ch, a, b, out)) return;
+    out->n = 0;
+    pn_str_put(out, s->text->p + s->at[a], s->at[b] - s->at[a]);
+}
+
+/* StatePositions.read and api.py answer for a text read: the span's
+ * characters less the whitespace at either end, and when they meet one
+ * JSON string and no other, cut to it and read as the text it encodes,
+ * with its path. found goes through its table, and under one half there is
+ * no text. `value` writes the text alone (--get). */
+static void answer_read(pn_str *o, const dset *s, const sq *q, int value) {
+    const sset *z = &s->set[q->set];
+    int first, last, span[2] = { 0, 0 }, held = -1, nheld = 0;
+    double found = spans(q->slot[0].p, q->slot[1].p, z->npos, SPAN_CAP[q->type], &first, &last);
+    pn_str text = {0};
+    if (first) {
+        if (z->left[first] < 0 || z->left[last] < 0) pn_die("decide: a read's span leaves the state text");
+        span[0] = z->left[first];
+        span[1] = z->right[last];
+        while (span[0] < span[1] && dq_py_space(s->ch[span[0]])) span[0]++;
+        while (span[1] > span[0] && dq_py_space(s->ch[span[1] - 1])) span[1]--;
+        for (int i = 0; i < s->npath; i++)
+            if (s->path[i].start < span[1] && span[0] < s->path[i].end) { held = i; nheld++; }
+        if (nheld == 1) {
+            if (span[0] < s->path[held].start) span[0] = s->path[held].start;
+            if (span[1] > s->path[held].end) span[1] = s->path[held].end;
+            json_text(s, span[0], span[1], &text);
+        } else {
+            held = -1;
+            pn_str_put(&text, s->text->p + s->at[span[0]], s->at[span[1]] - s->at[span[0]]);
+        }
+    }
+    double f = through(s->cal, PN_CAL_FOUND_TEXT + q->type, found, 0);
+    int has = f >= 0.5 && first;                     /* present, and a span read */
+    if (!value) pn_str_puts(o, "{\"type\":\"text\",\"text\":");
+    if (has) pn_dumps_str(o, text.p ? text.p : "");           /* an empty JSON string, cut to */
+    else pn_str_puts(o, "null");
+    if (!value) {
+        char b[48];
+        if (has) snprintf(b, sizeof b, ",\"span\":[%d,%d],\"found\":", span[0], span[1]);
+        else snprintf(b, sizeof b, ",\"span\":null,\"found\":");
+        pn_str_puts(o, b);
+        dq_put_num(o, f);
+        if (has && held >= 0) {
+            pn_str_puts(o, ",\"path\":");
+            pn_dumps_str(o, s->path[held].path);
+        }
+        pn_str_puts(o, "}");
+    }
+    pn_str_free(&text);
+}
+
 /* api.py answer for the untyped three: a noul's P(yes); a choice's pick, its
  * probability as the confidence, and every option's; a score's median level,
  * the top level's probability as the confidence, every level's, and the
@@ -1211,6 +1657,7 @@ static void answer(pn_str *o, pn_json_doc *d, const dset *s, const sq *q) {
     case DS_ESTIMATE: answer_estimate(o, d, s, q, 0); break;
     case DS_BOX:      answer_box(o, s, q, 0); break;
     case DS_BOXES:    answer_boxes(o, s, q, 0); break;
+    case DS_READ:     answer_read(o, s, q, 0); break;
     default:          answer_untyped(o, d, q);
     }
 }
@@ -1249,6 +1696,7 @@ int dset_get(const pn_decide *r, const char *name, pn_str *out) {
         case DS_MULTIPLE: answer_multiple(out, d, s, q, 1); break;
         case DS_ESTIMATE: answer_estimate(out, d, s, q, 1); break;
         case DS_BOX:      answer_box(out, s, q, 1); break;
+        case DS_READ:     answer_read(out, s, q, 1); break;
         default:          answer_boxes(out, s, q, 1);
         }
         return 0;

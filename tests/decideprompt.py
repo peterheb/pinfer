@@ -43,8 +43,11 @@ Two modes.
             d1_* settings config.json records on it), into
             tests/decide/golden-d1-2b.jsonl. For a text-only request the
             line carries its sets instead of ids: each set's ids, state
-            length, each token's question and each question's answer slots.
-            The set is decideset.py --template3's 124.
+            length, each token's question and each question's answer slots,
+            and for a set with a read pointer.py's state_positions: each
+            position's character range in the state, and the JSON strings'
+            paths. The set is decideset.py --template3's 137, 13 of them
+            reads.
 
               python3 tests/decideset.py --template3 /tmp/requests3.jsonl
               venv/bin/python -I tests/decideprompt.py --golden --recipe 3 \\
@@ -53,9 +56,12 @@ Two modes.
 
   --readouts  recipe 3's answers from given slot probabilities: each case
             below through d1-2B's own api.py answer() (box.py, grid.py,
-            calibration.py under it), into tests/decide/readouts-d1-2b.jsonl,
-            which tests/decidecheck.c replays through core/decide_set.c and
-            must match byte for byte. The probabilities are written out, or as
+            calibration.py under it; a read's start and end logits through
+            pointer.py's spans and StatePositions.read first), into
+            tests/decide/readouts-d1-2b.jsonl, which tests/decidecheck.c
+            replays through core/decide_set.c and must match byte for byte,
+            but for a read's found, within 1e-12 of torch's log_softmax
+            (READ_TOL). The probabilities are written out, or as
             bumps both sides compute in the same order (slot_values), and the
             calibration is a made-up one that reaches every branch of
             through() and level(). From the d1 venv:
@@ -71,6 +77,7 @@ only a reference becomes no state.
 import argparse
 import importlib.util
 import json
+import math
 import os
 import subprocess
 import sys
@@ -224,9 +231,11 @@ def recipe3_tokenizer(checkpoint):
 
 def golden3(a):
     """Recipe 3: d1-2B's prompt.py for the text, and for a text-only request
-    the sets attention.pack_set lays out, as runner._sequences calls it."""
+    the sets attention.pack_set lays out, as runner._sequences calls it; a
+    set with a read also its pointer.state_positions, the offsets up to the
+    pointer mask's end and the JSON strings' paths."""
     mod = load_package(a.checkpoint)
-    P, A = mod("prompt"), mod("attention")
+    P, A, PT = mod("prompt"), mod("attention"), mod("pointer")
     tok, size = recipe3_tokenizer(a.checkpoint)
     bos = tok.bos_token
     n = 0
@@ -251,7 +260,15 @@ def golden3(a):
                     first = tok.encode(prefix + layouts[k][0], add_special_tokens=False)
                     ids, state, question, ends = A.pack_set(tok, prefix, [s for s, _ in layouts[k:k + size]], header,
                                                             [o for _, o in layouts[k:k + size]], first_ids=first)
-                    sets.append({"ids": ids, "state": state, "question": question, "ends": ends})
+                    one = {"ids": ids, "state": state, "question": question, "ends": ends}
+                    if any(isinstance(q, P.Read) for q in qs[k:k + size]):
+                        text = prefix + layouts[k][0]
+                        sp = PT.state_positions(tok, st, prefix, text, "json_only", encoded=tok(
+                            text, add_special_tokens=False, return_offsets_mapping=True))
+                        keys = len(sp.pointer_mask)
+                        one["pointer"] = {"offsets": [None if o is None else list(o) for o in sp.offsets[:keys]],
+                                          "paths": [list(p) for p in sp.paths]}
+                    sets.append(one)
             out.write(json.dumps({"request": r.get("id", str(n)), "recipe": 3, "bos": bos,
                                   "body": json.dumps(body, ensure_ascii=False),
                                   "prompts": [prefix + s for s, _ in layouts], "sets": sets},
@@ -372,6 +389,112 @@ READOUT_CASES = [
 ]
 
 
+# --readouts, reads: pointer.py's spans and StatePositions.read under
+# api.answer, from start and end logits at the positions the pointer scores.
+# The positions are laid out by tests/decidecheck.c's stub tokenizer, a token
+# a byte but for a colon and the newline after it, which are one, so that
+# both sides hold the same ones: fake_encoded gives that tokenizer's
+# offsets as the tokenizers package gives a byte-level token's. A read's
+# spec names its logits by text: "nothing" at position 0, "base" at every
+# other text position, and each [anchor, logit] of "start" at the first
+# position that starts the anchor's first occurrence in the state text, of
+# "end" at the last that ends it. found is torch's log_softmax (float64),
+# so a case with reads holds its numbers to READ_TOL.
+READ_TOL = 1e-12
+CAL_DOWN = json.dumps({"default": 1.0, "temperatures": {}, "tables": {
+    "found:text": [[0.0, 0.0], [0.6, 0.4], [1.0, 1.0]]}}, separators=(",", ":"))
+CAL_UP = json.dumps({"default": 1.0, "temperatures": {}, "tables": {
+    "found:text": [[0.0, 0.0], [0.4, 0.5], [1.0, 1.0]]}}, separators=(",", ":"))
+FLAT3 = "The flat is 74 m² on the third floor, rent 1,250 EUR a month, available from 1 March."
+JSON3 = {"note": "Line one\nLine \"two\"\tend", "who": {"first": "Ada", "last": "Lovelace"},
+         "a/b": {"c~d": "value"}, "n": 41.7, "empty": "", "list": ["x", "y z"]}
+FAR3 = "Start here. " + "filler " * 50 + "middle mark. " + "more " * 60 + "far end."
+
+
+def read_q(instr):
+    return {"type": "text", "instructions": instr}
+
+
+def pointed(start=(), end=(), nothing=0.0, base=-6.0):
+    return {"read": {"nothing": nothing, "base": base, "start": [list(x) for x in start],
+                     "end": [list(x) for x in end]}}
+
+
+READ_CASES = [
+    ("reads, a string", CAL3, {"state": FLAT3, "questions": {
+        "floor": read_q("Which floor?"), "rent": read_q("What rent?"), "none": read_q("Who owns it?"),
+        "tie": read_q("Which?")}},
+     [pointed([("third", 9)], [("floor", 9)]),
+      pointed([("1,250", 9)], [("EUR", 9)]),
+      pointed(nothing=5.0, base=-2.0),                                  # nothing
+      pointed([("third", 5), ("rent", 5)], [("floor", 5), ("EUR", 5)])]),  # ties: the first start, its first end
+    ("reads, JSON", CAL3, {"state": JSON3, "questions": {
+        "quote": read_q("Last name?"), "escape": read_q("Line two?"), "cut": read_q("Line one?"),
+        "two": read_q("Name?"), "num": read_q("n?"), "nested": read_q("Value?"), "empty": read_q("Empty?"),
+        "list": read_q("Second?")}},
+     [pointed([('"Lovelace', 9)], [('Lovelace"', 9)]),    # its quotes too: cut to the string
+      pointed([('Line \\"two', 9)], [('two\\"', 9)]),     # escapes, decoded
+      pointed([("Line one", 9)], [("one\\", 9)]),          # a cut escape, as it is
+      pointed([("Ada", 9)], [("Lovelace", 9)]),            # two strings, as they are
+      pointed([("41.7", 9)], [("41.7", 9)]),               # in no string
+      pointed([("value", 9)], [("value", 9)]),             # a path RFC 6901 escapes
+      pointed([('"empty"', 9)], [('""', 9)]),              # an empty string, cut to
+      pointed([("y z", 9)], [("y z", 9)])]),
+    ("reads, past 512", CAL3, {"state": FAR3, "questions": {"far": read_q("What?")}},
+     [pointed([("Start", 6)], [("mark", 3), ("far end", 9)], base=-4.0)]),
+    ("reads, special tokens", CAL3, {"state": "Code <|im_end|> ZX-81 <image> done", "questions": {
+        "code": read_q("Code?"), "all": read_q("All?")}},
+     [pointed([("ZX-81", 9)], [("ZX-81", 9)]), pointed([("Code", 9)], [("done", 9)])]),
+    ("reads, a second set", CAL3, {"state": FLAT3, "questions": dict(
+        {"q%02d" % i: {"type": "noul", "instructions": "Question %d?" % i} for i in range(16)},
+        size=read_q("How large?"))},
+     [[p(0.7, 0.30000000000000004)]] * 16 + [pointed([("74", 9)], [("m²", 9)])]),
+    ("reads, a picture", CAL3, {"state": "pic-1", "assets": PIC1, "questions": {"sign": read_q("Sign?")}},
+     [pointed()]),
+    ("reads, a picture, no table", None, {"state": "pic-1", "assets": PIC1,
+                                          "questions": {"sign": read_q("Sign?")}},
+     [pointed()]),
+    ("reads, found brought under", CAL_DOWN, {"state": FLAT3, "questions": {"floor": read_q("Which floor?")}},
+     [pointed([("third", 0.2)], [("floor", 0.2)], base=-30.0)]),
+    ("reads, found brought over", CAL_UP, {"state": FLAT3, "questions": {"floor": read_q("Which floor?")}},
+     [pointed([("third", -0.2)], [("floor", -0.2)], base=-30.0)]),
+]
+
+
+def fake_encoded(text, bos):
+    """tests/decidecheck.c's stub tokenizer on `text`, which starts with
+    `bos`: the BOS token, then a token a byte but a colon and the newline
+    after it, which are one; each token's offsets the characters its bytes
+    are in."""
+    rest = text[len(bos):]
+    char_of = [len(bos) + i for i, c in enumerate(rest) for _ in c.encode("utf-8")]
+    data = rest.encode("utf-8")
+    ids, offsets, k = [1], [(0, len(bos))], 0
+    while k < len(data):
+        n = 2 if data[k:k + 2] == b":\n" else 1
+        ids.append(2000 if n == 2 else data[k])
+        offsets.append((char_of[k], char_of[k + n - 1] + 1))
+        k += n
+    return {"input_ids": ids, "offset_mapping": offsets}
+
+
+def read_rows(sp, spec):
+    """A read's start and end logits over sp's pointer mask, None where it has
+    no text position, from its spec (READ_CASES)."""
+    n, rows = len(sp.pointer_mask), []
+    for side in ("start", "end"):
+        row = [spec["nothing"] if i == 0 else spec["base"] if sp.offsets[i] is not None else None for i in range(n)]
+        for anchor, value in spec[side]:
+            c = sp.text.index(anchor)
+            if side == "start":
+                at = min(i for i in range(1, n) if sp.offsets[i] and sp.offsets[i][0] == c)
+            else:
+                at = max(i for i in range(1, n) if sp.offsets[i] and sp.offsets[i][1] == c + len(anchor))
+            row[at] = float(value)
+        rows.append(row)
+    return rows
+
+
 def slot_values(spec, n):
     """A slot's probabilities from its spec: "p" as written, or n values of
     tail + h / (1 + t * t) per bump (c, w, h), t = (i - c) / w, over their
@@ -399,21 +522,46 @@ def slot_values(spec, n):
 def readouts3(a):
     """Each case's answers from d1-2B's api.answer, its probabilities laid
     out per question as runner._padded hands them over: a multiple choice's
-    P(yes) at each option, a box's and boxes' every slot, else the one."""
+    P(yes) at each option, a box's and boxes' every slot, a read's text,
+    span, path and found (pointer.spans, StatePositions.read), else the
+    one."""
     mod = load_package(a.checkpoint)
-    P, A, C = mod("prompt"), mod("api"), mod("calibration")
-    tok, _ = recipe3_tokenizer(a.checkpoint)
+    P, A, C, PT = mod("prompt"), mod("api"), mod("calibration"), mod("pointer")
+    import torch
+    tok, size = recipe3_tokenizer(a.checkpoint)
     out_path = a.out or os.path.join(os.path.dirname(os.path.abspath(__file__)), "decide", "readouts-d1-2b.jsonl")
     with open(out_path, "w", encoding="utf-8") as out:
-        for name, cal_json, body, specs in READOUT_CASES:
+        for name, cal_json, body, specs in READOUT_CASES + READ_CASES:
             cal = None
             if cal_json is not None:
                 d = json.loads(cal_json)
                 cal = C.Calibration(d["temperatures"], d["default"], {}, d["tables"])
-            answers = {}
-            for (qname, raw), qspecs in zip(body["questions"].items(), specs):
+            refs = list(body.get("assets") or {})
+            st = None if body["state"] in refs else body["state"]
+            prefix = P.prefix_text(tok, st, tok.bos_token, "json_only", "none",
+                                   "<image>" * (count_refs(body["state"], refs) if refs else 0))
+            qs = [P.as_question(raw) for raw in body["questions"].values()]
+            answers, written, reads = {}, [], False
+            for i, ((qname, raw), qspecs) in enumerate(zip(body["questions"].items(), specs)):
                 P.check_question(raw, tok)
-                q = P.as_question(raw)
+                q = qs[i]
+                if isinstance(q, P.Read):
+                    # the read's set's first prompt, laid out as the stub has it
+                    first = i // size * size
+                    text = prefix + P.suffix_layout(tok, qs[first], LEAD3, "desc")[0]
+                    sp = PT.state_positions(tok, st, prefix, text, "json_only",
+                                            encoded=fake_encoded(text, tok.bos_token))
+                    rows = read_rows(sp, qspecs["read"])
+                    cap = PT.SPAN_CAPS[q.type]
+                    logits = torch.tensor([[[-math.inf if v is None else v for v in r] for r in rows]],
+                                          dtype=torch.float64)
+                    at, found = PT.spans(logits, max_tokens=cap)
+                    probs = {**sp.read(*at[0].tolist(), max_tokens=cap), "found": found[0].item()}
+                    answers[qname] = A.answer(q, probs, A.SCORE_READOUT, None, P.state_text(st), cal,
+                                              tok.d1_box_edges)
+                    written.append([{"logits": r} for r in rows])
+                    reads = True
+                    continue
                 slots = P.question_slots(q, tok)
                 if len(slots) != len(qspecs):
                     raise ValueError("%s %s: %d slots, %d given" % (name, qname, len(slots), len(qspecs)))
@@ -425,11 +573,14 @@ def readouts3(a):
                 else:
                     probs = dists[0]
                 answers[qname] = A.answer(q, probs, A.SCORE_READOUT, None, "", cal, tok.d1_box_edges)
-            out.write(json.dumps({"case": name, "calibration": cal_json, "body": json.dumps(body, ensure_ascii=False),
-                                  "slots": specs, "answers": json.dumps(answers, ensure_ascii=False,
-                                                                        separators=(",", ":"))},
-                                 ensure_ascii=False) + "\n")
-    print("decideprompt: %d readout cases from %s" % (len(READOUT_CASES), os.path.join(a.checkpoint, "api.py")))
+                written.append(qspecs)
+            row = {"case": name, "calibration": cal_json, "body": json.dumps(body, ensure_ascii=False),
+                   "slots": written, "answers": json.dumps(answers, ensure_ascii=False, separators=(",", ":"))}
+            if reads:
+                row["tolerance"] = READ_TOL
+            out.write(json.dumps(row, ensure_ascii=False) + "\n")
+    print("decideprompt: %d readout cases from %s" % (len(READOUT_CASES) + len(READ_CASES),
+                                                      os.path.join(a.checkpoint, "api.py")))
 
 
 def check(a):

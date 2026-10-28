@@ -267,8 +267,9 @@ $(B)core/resize.o: CFLAGS += -ffp-contract=off
 
 # d1-2B's readouts (core/decide_set.c) are Python's arithmetic, which rounds
 # every product: a fused multiply-add would move by a bit the grid values and
-# box edges an answer prints, and tests/decidecheck.c holds the 30 answers of
-# tests/decide/readouts-d1-2b.jsonl to api.py's byte for byte.
+# box edges an answer prints, and tests/decidecheck.c holds the 66 answers of
+# tests/decide/readouts-d1-2b.jsonl to api.py's byte for byte (a read's found
+# to 1e-12 of torch's log_softmax).
 $(B)core/decide_set.o: CFLAGS += -ffp-contract=off
 
 # udecode reads bytes a client sent, so its object is built hardened, as its
@@ -788,10 +789,11 @@ check-kind: pinfer
 # .jsonl's answers from its fp32 PyTorch path, within the q8_0 file's 0.1
 # (scores as a fraction of their range; README, "K2-Type-0.9B"). 86 s on a
 # busy desktop. Recipe 3 the same way again: tests/decide/golden-d1-2b.jsonl's
-# 124 requests against d1-2B's prompt.py and their sets against its
-# attention.py's pack_set, and with FULL=1 tests/decide/system_one-d1-2b.jsonl's
-# 112 text requests (sets of up to 16, one of 20 questions in two and a
-# choice of one) against its fp32 system_one.
+# 137 requests against d1-2B's prompt.py, their sets against its
+# attention.py's pack_set and their reads' positions against its pointer.py,
+# and with FULL=1 tests/decide/system_one-d1-2b.jsonl's 124 text requests
+# (sets of up to 16, one of 20 questions in two, a choice of one and 30
+# reads) against its fp32 system_one.
 DECIDE_MODEL := d1-3b.pnf
 DECIDE2_MODEL := k2-type-0.9b.pnf
 DECIDE3_MODEL := d1-2b.pnf

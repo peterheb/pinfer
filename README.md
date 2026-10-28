@@ -4527,7 +4527,8 @@ K2-Type-0.9B at 0648c43.
 
 Liquid AI's d1-2B (lfm1.0) is LFM3-VL-2B post-trained the way d1-3B is,
 and further. Beside noul, choice and score it answers typed questions: an
-estimate over a range, a multiple choice, a box and boxes. It reads up to 16
+estimate over a range, a multiple choice, a box and boxes, and text read out
+of the state. It reads up to 16
 questions packed after one state in one forward pass. That is recipe 3,
 core/decide_set.c, and `d1-2b.pnf` (`q8_0`, 2045.6 MB) is the file.
 
@@ -4557,24 +4558,48 @@ table, finite, monotone, exact keys (tests/recipecheck.py, and
 tests/decidecheck.c over 40 malformed tables). The converter pins the ten
 code files this was checked against by sha256.
 
-A read (text, a date, a number with no range) points into the state
-through the checkpoint's pointer head, which pinfer does not run yet: it is
-refused with a 422 that says so. So are a spoken question and video.
+**A read** answers with a span of the state. Its two answer slots,
+`start:` and `end:`, are each scored against every position of the state
+by pointer.py, which has no weights: the dot product of the two final-normed
+hidden states over √2048. The positions are the state's tokens that cover
+visible text, each mapped back to its characters in the state as prompt.py
+writes it, and the BOS, which stands for nothing. Found is 1 − P(the start
+is the BOS). At 0.5 or more, the span is the likeliest start and end at most
+512 tokens apart. If it overlaps exactly one JSON string, it is clipped to
+that string and unescaped, and the answer carries the string's RFC 6901
+`path` (`/customer/name`). The answer keeps the text and the span only if
+found is still 0.5 or more after the calibration's `found:text` table;
+otherwise both are null. A number or a date is read by the same pointer,
+and its value is then parsed out of the span by the checkpoint's parsing.py.
+pinfer does not port parsing.py yet, so those reads are refused with a 422
+that says so. A number with a `range` is an estimate, and is answered. A
+spoken question and video are refused too.
 
 **The template check.** tests/decideprompt.py `--golden --recipe 3` runs
-prompt.py and `pack_set` from the d1 venv over 124 requests: 305 prompts and
-their sets in tests/decide/golden-d1-2b.jsonl. `--readouts` runs api.py's
-`answer()` over 9 cases of given slot probabilities, 30 answers in
-readouts-d1-2b.jsonl. tests/decidecheck rebuilds both byte for byte, and
-check-decide the ids through the real tokenizer, with 0 differences.
+prompt.py and `pack_set` from the d1 venv over 137 requests, writing 353
+prompts and their sets to tests/decide/golden-d1-2b.jsonl. 13 of the
+requests read, and for the 12 of those without a picture it also writes the
+positions from pointer.py's `state_positions`. The 13 cover JSON with
+escapes and with keys that need RFC 6901's `~0` and `~1`, German, Japanese,
+special tokens written in the state, a 3970-character state, a set of 17
+questions, empty and blank states, and a picture. `--readouts` runs
+api.py's `answer()` over 18 cases of given slot probabilities, writing 66
+answers to readouts-d1-2b.jsonl. For the 9 cases that read, it first runs
+`pointer.spans` and `StatePositions.read`. tests/decidecheck rebuilds both
+files byte for byte; the one exception is a read's found, which it holds to
+within 1e-12 of torch's log_softmax. check-decide checks the ids and
+positions through the real tokenizer. All of these show 0 differences.
 
 **Against Liquid's own system_one** in fp32 (RTX 5090, TF32 off), keys,
 order, strings and `usage` are identical throughout. On 112 text requests,
 238 answers in sets of up to 16, the f32 file's floats are within 2.3e-3
-(tests/decide/system_one-d1-2b.jsonl, which check-full repeats). On 16
-typed requests with a picture, at `--image-tokens 1600`, they are within
-1.6e-2 (one boxes edge, 0.326 against 0.342), and estimates, score levels and
-box counts are exact.
+(tests/decide/system_one-d1-2b.jsonl, which check-full repeats). Twelve
+more requests ask 30 reads among 47 answers. On those, every span, text and
+path the `q8_0` file gives is Liquid's, and found is within 1.2e-2 (0.887
+against 0.898, a German city). On 16 typed requests with a picture, at
+`--image-tokens 1600`, the f32 file's floats are within 1.6e-2 (one boxes
+edge, 0.326 against 0.342), and estimates, score levels and box counts are
+exact.
 
 **The quantization.** Each arm against Liquid's fp32 on the fixture's first
 111 requests (233 answers), and its prose against the f32 file's on the eight
