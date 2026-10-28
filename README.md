@@ -413,7 +413,7 @@ those three and not with the column: its 1137.9 MB a token at 9.85 tok/s is
 and +3.9% on the two K-quant files, which are LFM3's kind.
 
 ✧ **LFM3-VL-2B's row is `pi5a` too**, the ✦ board, on 2026-10-28 with
-tree `cc31630`, on the ◆ rows' protocol: page cache dropped and the file
+tree `048bcf1`, on the ◆ rows' protocol: page cache dropped and the file
 read once, one discarded run, then the median of three `bench --image
 --no-warm --draft 0 -c 2048`; 0x0 and 2400 MHz at both ends, 66.4 °C at
 most, spread 1.5% on prefill and 0.9% on decode and in the last column.
@@ -862,7 +862,7 @@ here; through the two-stage head (`decode (prose)`) the three read 117.4,
 protocol, its prefill 1.5% under to 1.0% over the median and decode 3.7%
 under to 1.6% over, 60.6 tok/s through the two-stage head; the LFM2.5 and
 Spark files beside it in that window read 2550 / 90.6 and 1293 / 43.3 tok/s,
-1-3% under their rows. LFM3-VL-2B's row is the same day on tree `cc31630`,
+1-3% under their rows. LFM3-VL-2B's row is the same day on tree `048bcf1`,
 the same protocol with `--image`, its prefill 3.8% under to 1.9% over the
 median and decode 3.6% under to 1.3% over, 55.2 tok/s through the
 two-stage head; LFM3-1.7B beside it read 1581 / 57.7, within 2.3% of its
@@ -1015,9 +1015,10 @@ recipe. The card asks for no penalty; the engine was adding one. Since
 vLLM apply when nobody asks, so what every card's numbers were measured
 under), and it reaches only a file from before that date that carries no
 `gen.repeat`. A penalty applies where a card asks for one: LFM2.5's 1.05,
-the 2.6B's 1.1 and LFM3's 1.1. The thirty-six chat files as they ship,
-read back with `pinfer info`; `·` is a value the card does not name and the
-engine leaves off, and the last column says where the numbers came from:
+the 2.6B's 1.1, and LFM3's and LFM3-VL's 1.1. The thirty-six chat files as
+they ship, read back with `pinfer info`; `·` is a value the card does not
+name and the engine leaves off, and the last column says where the numbers
+came from:
 
 | file | temp | top_p | top_k | min_p | presence | repeat | thinking | from |
 |---|---|---|---|---|---|---|---|---|
@@ -3376,7 +3377,7 @@ the lead for a faster picture here. The so400m rate is the slower one, and
 its head width of 72 (1152 / 16) is the first thing to look at there.
 On the desktop (Ryzen 9 9950X, avx2, 16 threads), the same picture takes
 85 / 295 / 296 ms to encode and 0.1 / 0.4 / 0.5 s to the first token,
-and decode is 285 / 90 / 38 tok/s (tree `cc31630`, 2026-10-28, `bench
+and decode is 285 / 90 / 38 tok/s (tree `048bcf1`, 2026-10-28, `bench
 --image`, the median of six). On 2026-10-18 (tree `5de6499`) the encodes
 were 106 / 611 / 589 ms, and that tree, rebuilt and run beside the new
 one, still reads 111 / 607 / 607. Two changes make the difference, each
@@ -3983,7 +3984,7 @@ At 256 tokens it reads the documents best of the four and the charts as
 well as LFM2.5-VL-1.6B, and the scenes' text worst; at 1024 its scene
 text is 78.2%, past all three at 256. It is not ahead of LFM2.5-VL-1.6B
 overall, which has 300M fewer parameters. Where it is ahead is the wait.
-On `pi5a` with tree `cc31630` (the LFM2.5-VL section's rows are `pi5c`'s,
+On `pi5a` with tree `048bcf1` (the LFM2.5-VL section's rows are `pi5c`'s,
 from before `e656a44`), its tower encodes the photograph in 1.49 s where
 LFM2.5-VL-1.6B's so400m takes 4.29 s (best of five `tests/visenc`, the
 two in one pass), and a picture's first token comes in 4.4 s against 6.3
@@ -5201,8 +5202,8 @@ found tokenizing as bytes instead of as the space the reference turns
 every space into (548 misses before). Since 2026-10-28 it also holds a
 byte-level file to its **whole vocabulary**, each entry on a line of its
 own, which is what found `ignore_merges`: a tokenizer.json that sets it
-(Llama 3, SmolLM3, LFM2.5-2.6B, LFM2.5-VL-3B, LFM3) takes a pre-token that
-is a vocabulary entry whole, where BPE's merges cut 584 of Llama 3.2's
+(Llama 3, SmolLM3, LFM2.5-2.6B, LFM2.5-VL-3B, LFM3, LFM3-VL) takes a
+pre-token that is a vocabulary entry whole, where BPE's merges cut 584 of Llama 3.2's
 entries (" việc" among them) and 2347 of LFM3's, and the corpus spelled
 almost none of them. The converter records the flag as `tok.ignore_merges`
 and every file that carries it, or does not need it, reads 0 entries off; a
