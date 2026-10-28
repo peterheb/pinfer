@@ -47,7 +47,7 @@
         "weight_type": "q8_0",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q8_0 --lmhead q8_0 --vision-type q8_0",
-        "size_bytes": 3329609024,
+        "size_bytes": 3329609088,
         "size_mb": 3329.6,
         "bytes_by_type": {
           "f32": 3840640,
@@ -55,8 +55,8 @@
         },
         "imatrix": null,
         "payload_sha256": "3ca45523967e7acbe4a496fb94e5e332e449656717a71b27b6887f2d7f74b87d",
-        "converter": "pinfer-tools 0.2.0 ca3f3bc",
-        "converted": "2026-10-19",
+        "converter": "pinfer-tools 0.2.0 ce717f2",
+        "converted": "2026-10-28",
         "pinfer_min": "0.2.0",
         "reason": "q8_0 by paired decisions against the f32 text on the same q8_0 tower, 308 decisions at budget 256: mean KL 8.3e-5, 301/301 top picks, nll of the f32 pick -3e-4 (t -0.74), closer to f32 than Liquid's own bf16 is to its fp32 (2.1e-4). q6_k is 3.9e-4 with one near-tie flip (+2.5e-3, t 2.33), q4_k 3.0e-3 with five firm flips. q8_0 is also the fastest on a Pi 5, because a decision is a prefill and prefill is compute-bound: 5.15 s for a 289-token ticket against 5.67 (q6_k) and 5.51 (q4_k). Fits 4 GB: peak RSS 3.23 GB with a tiled picture, of which 251 MB anonymous and the rest the mapped file, no swap (syl-demo, 2026-10-19). README, 'd1-3B, a decision model: the spike' and 'd1-3B, the product'.",
         "vision": {
@@ -93,7 +93,7 @@
         "decide_mean_kl_vs_fp32": 1.2e-4,
         "decide_top_pick_same_as_fp32": "254/254"
       },
-      "notes": "A decision model, not a chat model: LFM2.5-VL-3B post-trained by Liquid AI to answer typed questions (noul, choice, score) about a state in one forward pass, its answers Liquid's system_one and api.py answer() key for key (confidence the top probability), carried over TypeSafe's System One API (pinfer decide; POST /v1/systemone and /v1/decisions; pictures as assets, shrunk to 1 MP as runner.py does). The converter recognises the checkpoint by its remote-code class and its prompt.py by sha256 (a20b5f52), writes decide.recipe 1 and no sampling defaults; chat, run, embed and rerank refuse the file. The answer is a softmax over each option's best token form at the slot after the assistant header, read from those lm_head rows alone (core/decide.c); several questions share one prefill through a snapshot, as Liquid's trunk and branches. Prompts: 222 of 222 byte- and id-identical to Liquid's prompt.py (tests/decide/golden.jsonl). The f32 file against Liquid fp32 (transformers 5.20.2, RTX 5090, TF32 off): text max |dp| 4.5e-4, mean KL 3e-8; pictures at 2816 KL 3.9e-7. Against Liquid's own system_one in fp32 (tests/decidediff.py, 130 requests and 20 pictures over 1 MP, pictures at 2816): keys, order, picks and usage identical; the f32 file's floats within 2.6e-3 (mean KL 6.6e-8 and 5.6e-7), the q8_0 file's within 0.053 (1.2e-4 and 1.7e-4, 359/362 picks). Times: syl-demo, median of three warm runs after a discarded one; a 289-token ticket 5.15 s, each further question about 46 tokens and 0.87 s, a 640x480 photo with one question 9.16 s. Desktop (Ryzen 9 9950X, avx2, 16 threads): 0.40 s for the ticket.",
+      "notes": "A decision model, not a chat model: LFM2.5-VL-3B post-trained by Liquid AI to answer typed questions (noul, choice, score) about a state in one forward pass, its answers Liquid's system_one and api.py answer() key for key (confidence the top probability), carried over TypeSafe's System One API (pinfer decide; POST /v1/systemone and /v1/decisions; pictures as assets, shrunk to 1 MP as runner.py does). The converter recognises the checkpoint by its remote-code class and its prompt.py by sha256 (a20b5f52), writes decide.recipe 1 and no sampling defaults; chat, run, embed and rerank refuse the file. The answer is a softmax over each option's best token form at the slot after the assistant header, read from those lm_head rows alone (core/decide.c); several questions share one prefill through a snapshot, as Liquid's trunk and branches. Prompts: 222 of 222 byte- and id-identical to Liquid's prompt.py (tests/decide/golden.jsonl). The f32 file against Liquid fp32 (transformers 5.20.2, RTX 5090, TF32 off): text max |dp| 4.5e-4, mean KL 3e-8; pictures at 2816 KL 3.9e-7. Against Liquid's own system_one in fp32 (tests/decidediff.py, 130 requests and 20 pictures over 1 MP, pictures at 2816): keys, order, picks and usage identical; the f32 file's floats within 2.6e-3 (mean KL 6.6e-8 and 5.6e-7), the q8_0 file's within 0.053 (1.2e-4 and 1.7e-4, 359/362 picks). Times: syl-demo, median of three warm runs after a discarded one; a 289-token ticket 5.15 s, each further question about 46 tokens and 0.87 s, a 640x480 photo with one question 9.16 s. Desktop (Ryzen 9 9950X, avx2, 16 threads): 0.40 s for the ticket. Retagged 2026-10-28 with tok.ignore_merges, which its tokenizer.json sets (payload sha unchanged): before it, 2347 of the 122215 vocabulary entries came out as BPE's merges cut them (counted on LFM2.5-2.6B's file, whose vocabulary and merges this one shares), ' impleme' as three tokens where the checkpoint has one, and tests/tokcheck.py's whole-vocabulary pass now reads 0 off; d1-3b-q6_k.pnf was retagged the same way.",
       "sampling": null
     },
     {
@@ -1430,7 +1430,7 @@
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_k --lmhead q6_k --vision-type q8_0",
-        "size_bytes": 2221198720,
+        "size_bytes": 2221198784,
         "size_mb": 2221.2,
         "bytes_by_type": {
           "f32": 3840640,
@@ -1440,8 +1440,8 @@
         },
         "imatrix": null,
         "payload_sha256": "a582931b9331e902e39eb9dba4b18031dbcfa900fb2232fb6b028f50f91310b2",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 abf776c",
+        "converted": "2026-10-28",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -1470,7 +1470,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 1.36
       },
-      "notes": "A chat model with an image tower: LFM2.5-VL's text half (LFM2's hybrid of short convolutions and GQA) and SigLIP2 NaFlex with LFM2-VL's 2x2-unshuffle GELU projector (arch/lfm2_vision.c). The text half has the shape of an LFM2.5 text model but not its weights (README, 'LFM2.5-VL, measured on what it is for'), and no VL repo has a QAD-Q4_0 GGUF, so it is quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no lfm2 reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +0.74% after a picture against f32 text on the q8_0 tower (t 7.38), +1.36% on prose (t 5.69); q6_k +0.01% (t 0.41) at 2218 MB of text and 5.9 tok/s; q8_0 +0.04% at 2872 MB and 4.5 tok/s. Greedy: 85.0% right against f32 text's 85.4% (4 lost / 2 gained, p 0.69). The f32 file reads -0.001% (t -1.13) against transformers' own nll. Card sampling in the file: temperature 0.2, top_k 50, repeat 1.0. The template is LFM2.5-2.6B's without the always-reasoning <think> opener, so the file does not reason (template lfm2, not lfm2+think). Fits a 4 GB Pi 5: peak RSS 2.07 GB with a 1779-token tiled picture. pi5c, 2026-10-18, tree 5de6499 (before e656a44), page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0: a 1024x768 picture (234 tokens) 5.52 s to encode, 10.2 s to the first token. The tokenizer.json writes LFM2's pre-tokenizer in a second spelling (tokcheck --fuzz 3000: 0 mismatches). Not converted: LFM2.5-VL-3B-DSpark, a 279.5M speculative drafter for this model. Desktop (Ryzen 9 9950X, avx2, 16 threads), 2026-10-28, tree 048bcf1, bench --image, median of six: a 1024x768 picture encodes in 296 ms, 0.5 s to the first token, 38.4 tok/s decode. It was 589 ms on 2026-10-18 (tree 5de6499); each against its parent tree, e656a44 (encoder attention at head width 72, so400m's) took it 599 -> 381 ms and 03ce8f9 with f821b55 (the avx512vnni sixteen-row panel) 367 -> 297 ms.",
+      "notes": "A chat model with an image tower: LFM2.5-VL's text half (LFM2's hybrid of short convolutions and GQA) and SigLIP2 NaFlex with LFM2-VL's 2x2-unshuffle GELU projector (arch/lfm2_vision.c). The text half has the shape of an LFM2.5 text model but not its weights (README, 'LFM2.5-VL, measured on what it is for'), and no VL repo has a QAD-Q4_0 GGUF, so it is quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no lfm2 reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +0.74% after a picture against f32 text on the q8_0 tower (t 7.38), +1.36% on prose (t 5.69); q6_k +0.01% (t 0.41) at 2218 MB of text and 5.9 tok/s; q8_0 +0.04% at 2872 MB and 4.5 tok/s. Greedy: 85.0% right against f32 text's 85.4% (4 lost / 2 gained, p 0.69). The f32 file reads -0.001% (t -1.13) against transformers' own nll. Card sampling in the file: temperature 0.2, top_k 50, repeat 1.0. The template is LFM2.5-2.6B's without the always-reasoning <think> opener, so the file does not reason (template lfm2, not lfm2+think). Fits a 4 GB Pi 5: peak RSS 2.07 GB with a 1779-token tiled picture. pi5c, 2026-10-18, tree 5de6499 (before e656a44), page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0: a 1024x768 picture (234 tokens) 5.52 s to encode, 10.2 s to the first token. The tokenizer.json writes LFM2's pre-tokenizer in a second spelling (tokcheck --fuzz 3000: 0 mismatches). Not converted: LFM2.5-VL-3B-DSpark, a 279.5M speculative drafter for this model. Desktop (Ryzen 9 9950X, avx2, 16 threads), 2026-10-28, tree 048bcf1, bench --image, median of six: a 1024x768 picture encodes in 296 ms, 0.5 s to the first token, 38.4 tok/s decode. It was 589 ms on 2026-10-18 (tree 5de6499); each against its parent tree, e656a44 (encoder attention at head width 72, so400m's) took it 599 -> 381 ms and 03ce8f9 with f821b55 (the avx512vnni sixteen-row panel) 367 -> 297 ms. Retagged 2026-10-28 with tok.ignore_merges, which its tokenizer.json sets (payload sha unchanged): before it, 2347 of the 122215 vocabulary entries came out as BPE's merges cut them (counted on LFM2.5-2.6B's file, whose vocabulary and merges this one shares), ' impleme' as three tokens where the checkpoint has one, and tests/tokcheck.py's whole-vocabulary pass now reads 0 off.",
       "sampling": {
         "defaults": {
           "temperature": 0.2,
