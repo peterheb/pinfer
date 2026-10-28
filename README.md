@@ -4523,6 +4523,122 @@ side, both or none. Beyond that:
 for the Pi time.
 K2-Type-0.9B at 0648c43.
 
+### d1-2B, typed questions in sets: recipe 3
+
+Liquid AI's d1-2B (lfm1.0) is LFM3-VL-2B post-trained the way d1-3B is,
+and further. Beside noul, choice and score it answers typed questions: an
+estimate over a range, a multiple choice, a box and boxes. It reads up to 16
+questions packed after one state in one forward pass. That is recipe 3,
+core/decide_set.c, and `d1-2b.pnf` (`q8_0`, 2045.6 MB) is the file.
+
+```
+pinfer decide d1-2b.pnf -q questions.json "I was charged twice"
+pinfer decide d1-2b.pnf -q questions.json --image shelf.jpg
+pinfer decide d1-2b.pnf < requests.jsonl
+pinfer serve  d1-2b.pnf                       # POST /v1/systemone, POST /v1/decisions
+```
+
+**How it answers.** The prompt is the checkpoint's prompt.py: a user turn
+with the pictures, the state as JSON, each question's block and its answer
+slots, then the assistant turn's `<think></think>`. attention.py's
+`pack_set` lays the questions out in sets of the file's `decide.set_size`
+(16): the state once, then each question, its positions starting where the
+state ends. On the 6 full-attention layers of 24 a state row sees every
+position and a question's row sees the state and its own question; the 13
+convolution and 5 sliding-window layers stay causal over the packed
+sequence (`pn_forward_set`). Each answer is read at its named slots the
+way api.py reads it, one C function to each Python one, in Python's
+arithmetic (`-ffp-contract=off`): a grid's median and central 80%, a box's
+edges at their medians and its confidence over 512 Halton draws, the
+presence of each of boxes' blocks. The typed answers go through the
+checkpoint's calibration.json, which the converter writes as the
+`decide.calibration` metadata and the loader checks: at most 64 knots a
+table, finite, monotone, exact keys (tests/recipecheck.py, and
+tests/decidecheck.c over 40 malformed tables). The converter pins the ten
+code files this was checked against by sha256.
+
+A read (text, a date, a number with no range) points into the state
+through the checkpoint's pointer head, which pinfer does not run yet: it is
+refused with a 422 that says so. So are a spoken question and video.
+
+**The template check.** tests/decideprompt.py `--golden --recipe 3` runs
+prompt.py and `pack_set` from the d1 venv over 124 requests: 305 prompts and
+their sets in tests/decide/golden-d1-2b.jsonl. `--readouts` runs api.py's
+`answer()` over 9 cases of given slot probabilities, 30 answers in
+readouts-d1-2b.jsonl. tests/decidecheck rebuilds both byte for byte, and
+check-decide the ids through the real tokenizer, with 0 differences.
+
+**Against Liquid's own system_one** in fp32 (RTX 5090, TF32 off), keys,
+order, strings and `usage` are identical throughout. On 112 text requests,
+238 answers in sets of up to 16, the f32 file's floats are within 2.3e-3
+(tests/decide/system_one-d1-2b.jsonl, which check-full repeats). On 16
+typed requests with a picture, at `--image-tokens 1600`, they are within
+1.6e-2 (one boxes edge, 0.326 against 0.342), and estimates, score levels and
+box counts are exact.
+
+**The quantization.** Each arm against Liquid's fp32 on the fixture's first
+111 requests (233 answers), and its prose against the f32 file's on the eight
+WikiText-2 windows of LFM3-VL-2B's ladder (`pinfer ppl --dump-nll`,
+`pinfer-tools nllcmp`). Liquid's own bf16 is in the table as the scale of
+what the reference itself moves. Every arm's tower is `q8_0` but the f32
+file's, and the fixture reads no picture.
+
+| arm | size | prose | t | mean KL | max \|dp\| | top picks |
+|---|---|---|---|---|---|---|
+| Liquid's bf16 | — | | | 6.4e-5 | 0.024 | 231/233 |
+| pinfer `f32` | 7677.7 MB | | | 8.5e-8 | 0.0023 | 233/233 |
+| **pinfer `q8_0`** | **2045.6 MB** | **−0.05%** | **−0.96** | **2.1e-4** | **0.064** | **233/233** |
+| pinfer `q6_k` | 1627.1 MB | +1.15% | 10.52 | 9.4e-4 | 0.140 | 230/233 |
+| `q4_k`, six classes at `q6_k` | 1475.7 MB | +0.49% | 2.52 | 2.5e-3 | 0.150 | 229/233 |
+| the same on d1-2B's imatrix | 1475.7 MB | +2.49% | 13.47 | 1.5e-3 | 0.106 | 230/233 |
+| pinfer `q4_k` | 1349.5 MB | +5.59% | 16.73 | 4.9e-3 | 0.197 | 220/233 |
+
+The six classes are LFM3-VL-2B's shipped recipe (`--type q4_k --lmhead q6_k
+--promote conv_out,w_down,w_up,wk,wo,wv`); every K build's head is `q6_k`.
+
+**`q8_0` is the pick**, the one arm inside check-full's 0.1. Every K build
+moves a noul by more than 0.1 (0.72 in the reference, 0.83 to 0.87 in
+them) and flips score levels or picks, where Liquid's own bf16 stays within
+0.024 of its fp32 and flips 2 picks of 233; so the reference gives no
+ground for a wider tolerance, and `q8_0` flips none. By prose alone every
+build but `q4_k` is under the fleet's 3%, and the six-class mix would have
+been the pick: for a decision model the answers decide, as for d1-3B and
+K2-Type. The importance matrix (`pinfer-tools imatrix`, 32 x 512 tokens of
+WikiText-2's test set through `ref_lfm2`, as LFM3-VL-2B's) raised the mix's
+prose cost from 0.49% to 2.49% while bringing its answers closer (KL 1.5e-3
+against 2.5e-3). That is observed and not explained. WikiText-2 is the
+matrix's own corpus, and on LFM3-VL-2B the matrix's builds read better
+there than the f32 itself, so it may point at the matrix's path rather than
+at d1-2B.
+
+**The image budget.** Liquid's media.py shrinks a picture to at most
+1638400 pixels, the file's `decide.max_pixels`, which comes to as many as
+1681 tokens on these pictures. The file carries LFM3-VL-2B's budget, 256
+tokens. Each budget below is set against Liquid's fp32 at its own size, on
+the `q8_0` file over 158 requests with a picture: 54 scenes, 20 photographs
+over 1 MP and 84 typed requests (518 picks). The encode is the desktop's on
+one 2048 x 1536 photograph (`pinfer bench --image`, the median of three),
+with the time to the first token after it.
+
+| budget | tokens | mean KL | max \|dp\| | top picks | encode | first token |
+|---|---|---|---|---|---|---|
+| 256 | 234 | 1.2e-2 | 0.380 | 498/518 | 112 ms | 0.3 s |
+| 576 | 540 | 4.8e-3 | 0.286 | 499/518 | 289 ms | 0.7 s |
+| 768 | 768 | 1.0e-3 | 0.166 | 512/518 | 460 ms | 1.0 s |
+| 1024 | 972 | 4.3e-4 | 0.130 | 511/518 | 661 ms | 1.3 s |
+| 1600 | 1564 | 1.7e-4 | 0.057 | 512/518 | 1331 ms | 2.4 s |
+| Liquid's own size | 1610 | 9.8e-5 | 0.031 | 513/518 | 1372 ms | 2.4 s |
+
+The scenes and the typed pictures are at their own size by 1024, and
+their answers there are those at 1600. Only the 20 photographs over 1 MP
+move between 1024 and 1600, and only at its own size does every request's
+`input_tokens` equal Liquid's. The picks come back between 576 and 768,
+for 1.6 times the encode. The budget the file ships with waits on the Pi
+5's times.
+
+2026-10-28: the RTX 5090 for the reference, the desktop for the arms, the
+budgets and the checks. d1-2B at cfe5760f.
+
 ### An embedding model is quantized differently, because its output is the vector
 
 For a language model the question is perplexity; for an embedding model the

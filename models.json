@@ -18,6 +18,73 @@
   },
   "models": [
     {
+      "id": "d1-2b",
+      "name": "d1-2B",
+      "family": "LFM3",
+      "vendor": "Liquid AI",
+      "parameters": "1.9B (1.7B text, a 164M tower and a 25M projector)",
+      "arch": "lfm2",
+      "release_date": "2026-10-24",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "LiquidAI/d1-2B",
+        "vendor_repo": "LiquidAI/d1-2B",
+        "file": "model.safetensors",
+        "revision": "cfe5760ff5d5998f91d9ac56bd4b2dbd96996d41",
+        "sha256": "b5e573687315e82ea80f4f7dd8d76b5cec3b6ee97e3509fd0493cfebb203719f",
+        "url": "https://huggingface.co/LiquidAI/d1-2B/blob/cfe5760ff5d5998f91d9ac56bd4b2dbd96996d41/model.safetensors",
+        "card": "https://huggingface.co/LiquidAI/d1-2B",
+        "gated": false
+      },
+      "license": {
+        "id": "other",
+        "name": "lfm1.0",
+        "credit": "Liquid AI"
+      },
+      "build": {
+        "file": "d1-2b.pnf",
+        "weight_type": "q8_0",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q8_0 --lmhead q8_0 --vision-type q8_0",
+        "size_bytes": 2045605632,
+        "size_mb": 2045.6,
+        "bytes_by_type": {
+          "f32": 3442688,
+          "q8_0": 2037153792
+        },
+        "imatrix": null,
+        "payload_sha256": "e3507196a43d73ba3c77b26ef8bb3e2176a455fd168ae98ec7a52bb249ddf77e",
+        "converter": "pinfer-tools 0.2.0 66951dc",
+        "converted": "2026-10-28",
+        "pinfer_min": "0.2.0",
+        "reason": "q8_0 by paired decisions against Liquid's own system_one in fp32 (RTX 5090, TF32 off) on 111 text requests and 233 answers: mean KL 2.1e-4, max |dp| 0.064, 233/233 top picks, where Liquid's own bf16 is 6.4e-5, 0.024 and 231/233; prose -0.05% against the f32 file on eight WikiText-2 windows (t -0.96). Every K build moves a noul past check-full's 0.1 (0.72 in the reference, 0.83 to 0.87) and flips levels or picks, and Liquid's bf16 gives no ground for a wider tolerance: q6_k 9.4e-4, 0.140, 230/233 (prose +1.15%, t 10.5); q4_k with six classes at q6_k, LFM3-VL-2B's recipe, 2.5e-3, 0.150, 229/233 (+0.49%, t 2.5), and the same on d1-2B's own importance matrix 1.5e-3, 0.106, 230/233 (+2.49%, t 13.5, observed and not explained: WikiText-2 is the matrix's corpus); q4_k 4.9e-3, 0.197, 220/233 (+5.59%, t 16.7). The f32 file is within 2.3e-3 of the reference. README, 'd1-2B, typed questions in sets: recipe 3'.",
+        "vision": {
+          "weight_type": "q8_0",
+          "max_tokens": 256,
+          "bytes": 201546752,
+          "reason": "q8_0, LFM3-VL-2B's tower type. Budget 256 for now, LFM3-VL-2B's, until the Pi 5's times: against Liquid's fp32 at its own size (media.py's 1638400-pixel cap, the file's decide.max_pixels, up to 1681 tokens here) on 158 requests with a picture (518 picks), the q8_0 file keeps 498 top picks at 256 (mean KL 1.2e-2), 499 at 576 (4.8e-3), 512 at 768 (1.0e-3), 511 at 1024 (4.3e-4), 512 at 1600 (1.7e-4) and 513 at its own size (9.8e-5, every input_tokens Liquid's). The encode of a 2048 x 1536 photograph on the desktop: 112 ms at 256, 460 ms at 768, 661 ms at 1024, 1372 ms at its own 1610 tokens. README, 'd1-2B, typed questions in sets: recipe 3'."
+        }
+      },
+      "geometry": {
+        "layers": 24,
+        "hidden": 2048,
+        "vocab": 125031,
+        "max_seq_len": 128000,
+        "kv_kb_per_token": 12.0
+      },
+      "pi5": null,
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": -0.05,
+        "decide_mean_kl_vs_fp32": 0.00021,
+        "decide_top_pick_same_as_fp32": "233/233"
+      },
+      "notes": "A decision model, not a chat model: LFM3-VL-2B post-trained by Liquid AI to answer typed questions about a state (noul, choice, score, an estimate over a range, a multiple choice, a box and boxes), up to 16 of them packed after the state and read in one forward pass, each answer api.py's answer() key for key and its typed ones through the checkpoint's calibration.json (pinfer decide; POST /v1/systemone and /v1/decisions). The converter recognises the checkpoint by its remote-code class and pins its ten code files by sha256 (prompt.py e5344f65), writes decide.recipe 3, the set size, option codes and 1638400-pixel cap as decide.* params and calibration.json as the decide.calibration metadata, and no sampling defaults; chat, run, embed and rerank refuse the file. The set is attention.py's pack_set: on the 6 full-attention layers of 24 a question's rows see the state and their own question both ways, and the 13 convolution and 5 sliding-window layers stay causal (core/forward.c pn_forward_set); the readouts are api.py's, box.py's and grid.py's, one C function each (core/decide_set.c). A read (text, a date, a number with no range) points into the state through the checkpoint's pointer head, which pinfer does not run yet, and is a 422 that says so; so are spoken questions and video. A choice of one option is answered at probability 1, as prompt.py and api.py answer it. Prompts: 305 of 305, and their sets, byte- and id-identical to Liquid's prompt.py and attention.py (tests/decide/golden-d1-2b.jsonl); 30 readouts byte for byte with api.py's (readouts-d1-2b.jsonl). Against Liquid's own system_one in fp32: keys, order, strings and usage identical; the f32 file's floats within 2.3e-3 on 112 text requests (238 answers) and 1.6e-2 on 16 with a picture at --image-tokens 1600; the q8_0 file's within 6.4e-2 on the text.",
+      "sampling": null
+    },
+    {
       "id": "d1-3b",
       "name": "d1-3B",
       "family": "LFM2.5",
