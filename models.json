@@ -1130,7 +1130,7 @@
         },
         "imatrix": null,
         "payload_sha256": "63e782cb4174419acb20c694ca9e20d729999b5472225cab5260d5989a4d78ba",
-        "converter": "pinfer-tools 0.2.0 abf776c",
+        "converter": "pinfer-tools 0.2.0 808530b",
         "converted": "2026-10-28",
         "pinfer_min": "0.2.0"
       },
@@ -1154,7 +1154,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "QAD-Q4_0 repacked. Always reasons; opens <think> in its own generation prompt. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 1654.1 MB (was 1806.3), identical logits. syl-demo: 50.8 prefill / 7.6 decode tok/s. Retagged 2026-10-28 with tok.ignore_merges, which its tokenizer.json sets (payload sha unchanged): before it, 2347 of the 122215 vocabulary entries came out as BPE's merges cut them, ' impleme' as three tokens where the checkpoint has one, and tests/tokcheck.py's whole-vocabulary pass now reads 0 off.",
+      "notes": "QAD-Q4_0 repacked. Always reasons; opens <think> in its own generation prompt. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 1654.1 MB (was 1806.3), identical logits. syl-demo: 50.8 prefill / 7.6 decode tok/s. Retagged 2026-10-28 with tok.ignore_merges, which its tokenizer.json sets (payload sha unchanged): before it, 2347 of the 122215 vocabulary entries came out as BPE's merges cut them, ' impleme' as three tokens where the checkpoint has one, and tests/tokcheck.py's whole-vocabulary pass now reads 0 off. Retagged again the same day for gen.think.budget 6144 (was 2048), the grid taken again with the repetition penalty as it ships (think_budget below); payload sha unchanged.",
       "sampling": {
         "defaults": {
           "temperature": 0.1,
