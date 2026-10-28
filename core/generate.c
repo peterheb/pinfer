@@ -657,19 +657,24 @@ static int32_t draw(pn_gen *g, float *logits, int *data) {
     else if (masked) pn_tool_mode_mask(g->tm, logits);
     if (gate >= 0) logits[gate] = gate_logit;
     if (tools_none(g) && pn_tool_mode_opener(g->tm) >= 0) logits[pn_tool_mode_opener(g->tm)] = -INFINITY;
-    /* No repetition penalty inside a reasoning block. Reasoning repeats its
-     * own words by nature (a plan is restated, a budget re-added), and a
-     * penalty there pushed a reasoner off its own thread rather than off a
-     * loop, as the penalty was counted on 2026-10-18 (over the last 256
-     * generated tokens, once per occurrence): 8 open prompts x 2 seeds, cap 3000.
+    /* No repetition penalty inside a reasoning block; the context still
+     * fills, so the answer is penalised against the reasoning it follows.
+     * Reasoning repeats its own words by nature (a plan is restated, a budget
+     * re-added), and as the penalty was counted on 2026-10-18 (once per
+     * occurrence over the last 256 generated tokens) a penalty there pushed a
+     * reasoner off its own thread: 8 open prompts x 2 seeds, cap 3000,
      * LFM2.5-2.6B at its card's 1.1 hit the cap in 9 of 16 runs with 4
-     * blocks never closed (avx2); the same penalty held inside the block, 1
-     * cap and 0 unclosed, and a blanket 1.05 (the old engine default) 0 and 0.
-     * Where a card asks for no penalty, adding 1.05 derailed Qwen3.5-4B in 9
-     * of 16 runs against 5 (word lists, script mixing; 12 on a Ryzen 8840HS),
-     * MiniCPM5-2B in 4 against 1 and K2-Horizon-3.7B in 4 against 2; Gemma 4
-     * E2B/E4B and Granite 4.2 did not move, and only K2-Horizon-0.9B went the
-     * other way
+     * blocks never closed (avx2), and held inside the block 1 and 0. Counted
+     * as it is now, once per distinct id of the whole context (2026-10-28,
+     * avx2), the same prompts give LFM2.5-2.6B 1 cap and 0 unclosed either
+     * way, its reasoning 9% longer without the hold (paired, t 1.1), and
+     * LFM3-1.7B 5 unclosed without it against 4 with it (a 400-word story
+     * drafted and recounted inside the block, a trip priced leg by leg), so
+     * on them the hold no longer changes an outcome. Where a card asks for no
+     * penalty, adding 1.05 the old way derailed Qwen3.5-4B in 9 of 16 runs
+     * against 5 (word lists, script mixing; 12 on a Ryzen 8840HS), MiniCPM5-2B
+     * in 4 against 1 and K2-Horizon-3.7B in 4 against 2; Gemma 4 E2B/E4B and
+     * Granite 4.2 did not move, and only K2-Horizon-0.9B went the other way
      * (one hard loop at 1.0, none at 1.05). The presence penalty is not held:
      * Qwen's card gives its thinking-mode value for the block itself. The
      * state is read per draw, after the previous token was classified, so a

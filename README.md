@@ -1071,25 +1071,31 @@ keeps filling, so the answer that follows is penalised against the reasoning
 it just wrote, as anywhere else, and the presence penalty is untouched because
 Qwen's card gives its thinking-mode value for the block itself. Reasoning
 repeats its own words by nature: a plan is restated, a budget re-added, a
-recipe drafted twice. A penalty there pushes the model off its own thread
-rather than off a loop, and the measurement below is what settled it
+recipe drafted twice. A penalty there pushed the model off its own thread
+rather than off a loop, and the measurement below is what put the hold in
 (2026-10-18, with the penalty counted as it was then: once per occurrence,
 over the last 256 tokens generated). Eight open prompts where words
 legitimately repeat (a recipe, two explanations, a short story, a trip plan,
 a soup, a moving-day schedule, dog training), two seeds each, every model
 with `--think`, cap 3000 tokens, the file's card values for everything but the
 penalty: (a) the card's repetition penalty as the file carries it, (b) 1.05
-everywhere, the engine's old default, and for the one card that asks for a
-penalty, LFM2.5-2.6B's 1.1, (c) that penalty held inside the block.
-`cap` is runs that hit 3000 tokens, `unclosed` the ones still reasoning at
-the cap, `think` the median reasoning tokens, and `derailed` the runs read as
-broken: an unclosed block, a hard loop (one eight-word window five or more
-times), or script mixing in an English answer (Chinese or Cyrillic breaking
-in). Granite 4.2, K2-Horizon-0.9B and MiniCPM5 ran on a Ryzen 8840HS
-(Windows x64, 489b38f); Qwen3.5-0.8B/2B, K2-Horizon-3.7B and Gemma 4 E2B on
-the Spark's 20 Arm cores (neon-dp); Qwen3.5-4B, Gemma 4 E4B and LFM2.5-2.6B on
-a Ryzen 9950X (avx2), where the (b) column of Qwen3.5-4B was also taken on
-the 8840HS: 16 of 16 capped, 11 unclosed, 12 derailed there.
+everywhere, the engine's old default, and for the cards that ask for a
+penalty, LFM2.5-2.6B's 1.1 and LFM3-1.7B's, (c) that penalty held inside the
+block. `cap` is runs that hit 3000 tokens, `unclosed` the ones still
+reasoning at the cap, `think` the median reasoning tokens, and `derailed` the
+runs read as broken: an unclosed block, a hard loop (one eight-word window
+five or more times), or script mixing in an English answer (Chinese or
+Cyrillic breaking in). The ten files whose cards ask for no penalty were
+taken on 2026-10-18, the old way: Granite 4.2, K2-Horizon-0.9B and MiniCPM5
+on a Ryzen 8840HS (Windows x64, 489b38f); Qwen3.5-0.8B/2B, K2-Horizon-3.7B
+and Gemma 4 E2B on the Spark's 20 Arm cores (neon-dp); Qwen3.5-4B and Gemma 4
+E4B on a Ryzen 9950X (avx2), where the (b) column of Qwen3.5-4B was also
+taken on the 8840HS: 16 of 16 capped, 11 unclosed, 12 derailed there. Their
+(a) rows are at 1.0, where no rule runs, so only their (b) rows depend on
+how the penalty is counted.
+
+Taken 2026-10-18, the penalty counted once per occurrence over the last 256
+tokens generated:
 
 | model | penalty | cap | unclosed | think | derailed |
 |---|---|---|---|---|---|
@@ -1113,9 +1119,17 @@ the 8840HS: 16 of 16 capped, 11 unclosed, 12 derailed there.
 | | (b) 1.05 | 0 | 0 | 605 | 0 |
 | Gemma 4 E4B | (a) 1.0, card | 0 | 0 | 655 | 0 |
 | | (b) 1.05 | 0 | 0 | 691 | 0 |
-| LFM2.5-2.6B | (a) 1.1, card, everywhere | 9 | 4 | 2309 | 4 |
-| | (b) 1.05 everywhere | 0 | 0 | 1358 | 0 |
+
+Taken 2026-10-28 on the 9950X (abf776c), the penalty counted as it ships,
+once for each distinct id of the whole context:
+
+| model | penalty | cap | unclosed | think | derailed |
+|---|---|---|---|---|---|
+| LFM2.5-2.6B | (a) 1.1, card, everywhere | 1 | 0 | 1167 | 0 |
+| | (b) 1.05 everywhere | 0 | 0 | 1059 | 0 |
 | | (c) 1.1 outside the block only | 1 | 0 | 1096 | 0 |
+| LFM3-1.7B | (a) 1.1, card, everywhere | 6 | 5 | 1526 | 5 |
+| | (c) 1.1 outside the block only | 5 | 4 | 1542 | 4 |
 
 Three things in it. Where a card asks for no penalty, adding one did not help
 the thinking: it derailed Qwen3.5-4B in 9 runs against 5 (reasoning that
@@ -1128,24 +1142,35 @@ one hard loop at 1.0 ("Highland Plateau" region of the "Highland Plateau"
 region of ...) that 1.05 prevented; the card's value stays, because a global
 penalty that fixes one 0.9B and breaks a 4B is not a default, and `--repeat
 1.05` is one flag away. Where a card does ask for a penalty, applying it
-inside the block is what hurts: LFM2.5-2.6B at its own 1.1 reasoned to the
-cap in 9 of 16 runs and never closed 4 of them, where the same 1.1 held
-inside the block (c) capped once and closed every block, as a blanket 1.05
-did; (c) keeps the card's value where the card meant it, the answer, so it is
-the form that ships. The Granite and schedule-prompt cap hits in both columns
-are long legitimate answers (hour-by-hour tables), not derailments, and Gemma
-4 did not move at all. A drafted step draws exactly what a plain one would:
-the state is read per draw, after the previous token was classified, and
+inside the block was what hurt, counted the old way: on 2026-10-18
+LFM2.5-2.6B at its own 1.1 reasoned to the cap in 9 of 16 runs and never
+closed 4 of them (median 2309 reasoning tokens), where the same 1.1 held
+inside the block capped once and closed every block, as a blanket 1.05 did,
+and the hold went in. Counted once per id of the context, that difference
+is gone: inside the block or held, LFM2.5-2.6B caps once and closes every
+block, its reasoning 9% longer without the hold (paired over the 16 runs,
+`t` 1.1). LFM3-1.7B leaves 5 blocks of 16 open at the cap without the hold
+and 4 with it: the story and the three-day trip at both seeds either way,
+and the moving-day schedule once more without it. It drafts the 400-word
+story inside the block and counts its words again, prices the trip leg by
+leg, lays the schedule out as a table, and is still at it after 3000 tokens,
+with no hard loop and no script mixing under either. The hold is what ships;
+on these prompts it no longer changes an outcome for either file. The
+Granite and schedule-prompt cap hits in both 2026-10-18 columns are long
+legitimate answers (hour-by-hour tables), not derailments, and Gemma 4 did
+not move at all. A drafted step draws exactly what a plain one would: the
+state is read per draw, after the previous token was classified, and
 `--draft 0` against the default is byte-identical with fp32 activations
 (`PN_NO_I8=1`), as it was before the change. On the 8840HS run of MiniCPM5-2B
-that reported the bug, the fix is the file carrying `gen.repeat 1.0`; this
-hold is what keeps a card's penalty from doing the same thing.
+that reported the bug, the fix is the file carrying `gen.repeat 1.0`; the
+hold is what kept a card's penalty, counted the old way, from doing the same
+thing.
 
 **The penalty counts an id once.** A logit moves once for each distinct id
 the context holds, however often the id is there (`pn_sample`, held to
 it by `tests/samplecheck.c`): that is how transformers, vLLM and llama.cpp
 apply a repetition penalty, so it is what a card's 1.05 or 1.1 was chosen
-under. The table above was taken with the penalty applied once per
+under. The 2026-10-18 rows above were taken with the penalty applied once per
 occurrence, which compounds (1.1^6 = 1.77 for an id written six times) and
 leaves an answer unable to restate the numbers its reasoning has just worked
 out: LFM2.5-2.6B reasoned its way to 17 × 23 = 391 and answered "The product
@@ -1173,8 +1198,9 @@ tokens, a chat's earlier turns and the answer so far, as transformers counts
 last 64 tokens, the prompt's among them). The presence penalty counts the
 answer alone, as vLLM's does. Until 2026-10-28 the repetition penalty
 counted the last 256 tokens pinfer had generated, and the CLI's presence
-penalty every token generated since the CLI started; both tables above were
-taken that way. Three of the 19 cases in `tests/sample/golden.txt` fail under the old
+penalty every token generated since the CLI started; the math table above
+and the 2026-10-18 rows of the hold table were taken that way, and the hold
+table's LFM2.5-2.6B and LFM3-1.7B rows again with the whole context. Three of the 19 cases in `tests/sample/golden.txt` fail under the old
 rule, the ones with a prompt or an id 400 tokens back. The template's ids
 count with the rest, which can move a stop: LFM3 ends the user's turn with
 the same `<|im_end|>` it ends its own with, and at the 0.1 temperature its
