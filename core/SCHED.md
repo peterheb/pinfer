@@ -1634,3 +1634,56 @@ do where it cannot set its host process's QoS; pinfer is a program and
 keeps the process-wide call. Whether a single thread left system-managed
 slows the rest was not isolated. The runs and the per-second samples are on
 Snappy, in C:\pktito-test\ab-093\runs and C:\pktito-test\libpktito-qos\runs.
+
+### The screen on, the same day
+
+The runs above went with Snappy's screen off and the session locked.
+pktito-windows ran them again with the session unlocked and the screen held
+on by a process in it (ES_DISPLAY_REQUIRED alone, no pktito window open),
+on AC with the battery at 98%, Best performance, over ssh in session 0, a
+quiet check before each run, and Snappy still warm from the window test
+below. Chapter 1, four rounds alternating which build went first:
+
+| | 0.9.2 | 0.9.3 |
+|---|---|---|
+| 10:41, four runs | 9.40, 11.78, 10.81, 12.47 s (median 11.30) | 5.08, 5.57, 5.57, 6.84 s (median 5.57) |
+| busy after the first 3 s, cpus 0-3 / 4-11 | 4.0 / 0.1-0.2 | 3.5-3.7 / 6.1-7.2 |
+
+2.0x, against 1.85x with the screen off; both builds read slower than in
+that set, which pktito-windows puts down to the heat. libpktito's pair, one
+round on the 10-minute WAV, best of five: 98a54d1 8.992 s, packed (3.9 /
+0.1), and c42738d 6.412 s, spread (2.0 / 5.8). So the screen's state is not
+the cause: with it on, the windowless process packs as it did with it off.
+
+The window test, run by hand on the desktop just before (both versions of
+pktito's app, in focus and minimised, on AC, the screen on, 64 minutes of
+audio a run): no run packed, and cpus 4-11 were busy in every one (3.3-6.1
+cpus), 0.9.2 minimised with no opt-out among them. On AC, then, a minimised
+window is not the packing case.
+
+### On battery
+
+Then unplugged, in Windows' default mode on battery (Balanced), the screen
+on and the session unlocked. pktito's app was handed the same 1:04:04 a
+run, in focus or minimised, two rounds:
+
+| | 0.9.2 | 0.9.3 |
+|---|---|---|
+| minimised | 357.4, 400.2 s, packed (3.9 / 0.0-0.1) | 75.2, 75.1 s |
+| in focus | 74.8, 85.9 s | 70.3, 69.5 s |
+
+0.9.3 never packed. On battery a minimised window is the packing case too,
+about five times slower than the same build in focus, and the process-wide
+opt-out removes it there as it does over ssh. pktito-cli over ssh on
+battery packed as it does on AC: 0.9.2 read 51.92 s on chapter 1 (9.36 s
+on AC, the first set above), and 0.9.3 read 9.89 and 12.19 s (5.07 s on
+AC), with cpus 8-11 at 0-1% in its runs, as if Windows had parked a whole
+cluster on battery. That set is noisy: svchost and Defender were busy,
+every quiet check failed, and it stopped after three runs.
+
+So, as far as these runs go, Windows packs a process it judges to be in
+the background onto the cpus it calls efficient (0-3 on Snappy). Over ssh
+that is every run; with a window, it is a minimised one on battery. An
+explicit opt-out of execution-speed throttling keeps it off, whether for
+the process (pn_os_user_initiated, pktito 0.9.3) or on each working thread
+(libpktito c42738d).
