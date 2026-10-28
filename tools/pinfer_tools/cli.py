@@ -126,6 +126,11 @@ def main(argv=None):
     rt.add_argument("--name", default=None,
                     help="the model name in the header, for a file whose conversion "
                          "wrote none (default: the file's own)")
+    rt.add_argument("--vision-tokens", type=int, default=None, metavar="N",
+                    help="the image budget a file with a vision tower carries "
+                         "(v.max_tokens), as convert's --vision-tokens writes it, for a "
+                         "file whose family's measured budget has changed since it was "
+                         "converted (default: the file's own)")
 
     i = sub.add_parser("info", help="header, params, tensor table, tokenizer; "
                        "also reads a .pnv or a .pna")
@@ -342,7 +347,7 @@ def main(argv=None):
     if a.cmd == "retag":
         from . import retag
         return retag.run(a.input, a.output, a.src, _meta(a.meta, revision=a.revision),
-                         a.source, a.name)
+                         a.source, a.name, a.vision_tokens)
     if a.cmd == "info":
         from . import info
         info.run(a.model, a.digests)

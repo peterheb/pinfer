@@ -19,6 +19,16 @@ Without `--from` the file's own metadata is kept and only the family table has
 anything to add; with it, the checkpoint's generation_config.json and its card
 are read as a conversion would read them — including the sha-256 of its
 weights, which is the one thing here that costs a full read of the source.
+
+What a retag recomputes: the gen.* block of a file that draws tokens (from
+gendefaults' table), the family, the parameter count and the card's metadata
+keys, a recipe for a file written before the key existed, and, with --from,
+the keys a file converted before they existed lacks (Qwen3.5's image params,
+tok.ignore_merges). Every other param is copied as the file has it. That
+includes v.max_tokens, the image budget: a retag cannot tell a family's
+default from a budget the conversion was given on purpose, so it keeps the
+file's own unless --vision-tokens names one, as convert's --vision-tokens
+would write it.
 """
 from __future__ import annotations
 
@@ -63,12 +73,20 @@ def _from_source(src):
     return card, None
 
 
-def run(in_path, out_path, src=None, meta=None, source=None, name=None):
+def run(in_path, out_path, src=None, meta=None, source=None, name=None, vision_tokens=None):
     if os.path.abspath(in_path) == os.path.abspath(out_path):
         raise SystemExit("retag: write somewhere else; the payload is copied from the input")
     p = pnf.Pnf(in_path)
     if name:
         p.name = name
+    # The image budget is a param the tower's tensors do not depend on, so a
+    # measured change to it is a retag, as convert --vision-tokens writes it.
+    if vision_tokens is not None:
+        if "v.max_tokens" not in p.params:
+            raise SystemExit("retag: %s has no vision tower, so no image budget" % in_path)
+        if not 0 < vision_tokens < 2**32:
+            raise SystemExit("retag: an image budget of %d tokens" % vision_tokens)
+        p.params["v.max_tokens"] = vision_tokens
     card, src_dir = dict(p.meta), None
     if src:
         found, src_dir = _from_source(src)

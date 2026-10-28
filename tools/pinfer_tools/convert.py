@@ -2216,6 +2216,16 @@ D1_SET_CODE_SHA256 = {
 }
 D1_SET_SIZE = 4                 # attention.py SET_SIZE: for a config that records no d1_set_size
 D1_SET_MAX_PIXELS = 1024 * 1024  # runner.py VISION_MAX_PIXELS: for one with no d1_vision_max_pixels
+# The image budget a recipe-3 file is written with. Against Liquid's fp32 at
+# its own size (media.py's 1638400-pixel cap, up to 1681 tokens) on 158
+# requests with a picture (518 picks), the q8_0 file's picks level off at
+# 768: from 256 it gains 17 and loses 3 (exact p 0.0026), from 576 it gains
+# 16 and loses 3 (p 0.0044), and the own size gains 3 and loses 2 on it (p 1).
+# On a Pi 5 a 2048 x 1536 photograph and five questions take 17.3 s at 768,
+# 6.4 s at 256 and 45.5 s at the own size (README, "d1-2B, typed questions in
+# sets"). --image-tokens 1650 is the reference's own size; 256 is faster and
+# coarser.
+D1_SET_VISION_TOKENS = 768
 # calibration.py's tables, as core/decide.h's PN_CAL_* names them, and the
 # most knots core/decide_set.c reads of one (PN_CAL_KNOTS)
 D1_CAL_TABLES = ("found:text", "found:number", "found:date", "found:box", "box", "found:boxes", "boxes",
@@ -2376,6 +2386,8 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
             % (dset["shas"]["decide.prompt_sha256"][:16], dset["set_size"], dset["codes"], dset["max_pixels"],
                len(dset["calibration"])))
         decide = (3, dset["shas"]["decide.prompt_sha256"])
+        if not opt.vision_tokens:
+            opt.vision_tokens = D1_SET_VISION_TOKENS
     b.u32("tok.pretok", pretok)
     ignore_merges(b, os.path.join(path, "tokenizer.json"), pretok)
     b.u32("tok.chat", chat)
