@@ -21,7 +21,7 @@ and produces a `.pnf`, which the engine mmaps and uses in place.
 
 | | |
 |---|---|
-| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5, Spark-X2.6), `lfm2` (LFM2 / LFM2.5, LFM2.5-VL), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E4B, EmbeddingGemma 2's text encoder), `cohere` (North-Micro-Vision) |
+| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5, Spark-X2.6), `lfm2` (LFM2 / LFM2.5, LFM2.5-VL, LFM3), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E4B, EmbeddingGemma 2's text encoder), `cohere` (North-Micro-Vision) |
 | backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `avx2` (x86-64 with AVX2 + FMA), `ref` (scalar C, any POSIX host) |
 | weight types | `q4_0`, `q4_1`, `q4_k`, `q6_k`, `q8_0`, `f32` |
 
@@ -367,6 +367,7 @@ both columns.
 | LFM2.5-350M, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 235 MB | 231.9 MB | 516.2 tok/s | 51.8 tok/s | 61.1 tok/s |
 | LFM2.5-1.2B-Instruct, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 727 MB | 723.4 MB | 153.3 tok/s | 17.1 tok/s | 19.2 tok/s |
 | LFM2.5-2.6B, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 1654 MB | 1642.7 MB | 63.6 tok/s | 7.5 tok/s | 8.3 tok/s |
+| LFM3-1.7B, **`q4_k`** + imatrix § ✦ | 1148 MB | 1137.9 MB | 85.3 tok/s | 9.8 tok/s | 10.7 tok/s |
 | Qwen3.5-0.8B, **`q6_k`** from bf16 § ↻, image tower `q8_0` | 739 MB, 112 MB of it the image tower | 620.4 MB (+37.8 state) | 181.6 tok/s | 17.7 tok/s | 19.9 tok/s |
 | Qwen3.5-2B, **`q6_k`** from bf16 § ↻, image tower `q8_0` | 1915 MB, 359 MB of it the image tower | 1548.8 MB (+37.8 state) | 80.8 tok/s | 7.7 tok/s | 8.7 tok/s |
 | Qwen3.5-4B, **`q4_k`** from bf16 §, `-c 2048`, image tower `q8_0` | 3114 MB, 361 MB of it the image tower | 2746.0 MB (+100.6 state) | 34.3 tok/s | 4.2 tok/s | 4.6 tok/s |
@@ -393,6 +394,22 @@ stamp, 67.5 °C at most, spread 1.1% at most on prefill and decode and
 none in the last column. A 1024 x 768 photograph is 4.07 s to encode and
 6.8 s to the first token
 ([the measurement](#north-micro-vision-measured-on-what-it-is-for)).
+
+✦ **LFM3-1.7B's row is another board**: `pi5a` on 2026-10-28, tree
+`c421e0c`, the 4 GB Pi 5 on a 5 A supply that the ★ row calls `syl-demo`,
+re-imaged since, reading microSD, gcc 14.2. The protocol is the one above
+(page cache dropped and the file read once, one discarded run, five `bench
+--no-warm --draft 0`, medians), 0x0 and 2400 MHz at both ends of every
+window, 66.4 °C at most, spread 1.5% on prefill and 0.5% at most on decode
+and in the last column. That board reads less than `pi5c`: `tests/membw`
+gives 11.6 GB/s at two readers over the same 1.65 GB file, against 13.3.
+Three files from the table, run in the same pass, decode 11–14% under their
+rows here (LFM2.5-1.2B 134.2 / 15.2 / 17.0 tok/s, Granite 4.0-1b 80.5 / 9.7
+/ 10.4, Spark-X2.5-1.7B 81.9 / 7.9 / 8.5), so LFM3's decode compares with
+those three and not with the column: its 1137.9 MB a token at 9.85 tok/s is
+11.2 GB/s, 97% of that board's two-reader line, where the three read
+90–95%. Prefill moved less, and both ways: −12.5% on LFM2.5's `q4_0`, −2.8%
+and +3.9% on the two K-quant files, which are LFM3's kind.
 
 ★ **Gemma 4 E2B's row is the file shipped since 2026-10-17** (`w_gate` back
 at `q6_k`, [why](#gemma-4-e2bs-text-chosen-again-after-a-picture)), on
@@ -822,12 +839,17 @@ formats read at two cores is not the instrument it was.
 | Ryzen 9 9950X, 16 cores, WSL2, gcc 15 | `avx2` | MiniCPM5-1B q4_k/q6_k | 3066 tok/s | 106.9 tok/s |
 | Ryzen 9 9950X | `avx2` | LFM2.5-1.2B QAD q4_0 | 2584 tok/s | 92.3 tok/s |
 | Ryzen 9 9950X | `avx2` | Spark-X2.5-1.7B q6_k | 1334 tok/s | 44.3 tok/s |
+| Ryzen 9 9950X | `avx2` | LFM3-1.7B q4_k+im | 1591 tok/s | 56.4 tok/s |
 
-The Ryzen rows are 2026-10-22 on tree `1984b5c` (`pinfer bench -t 16 --draft 0`,
+The first three Ryzen rows are 2026-10-22 on tree `1984b5c` (`pinfer bench -t 16 --draft 0`,
 one warm-up then seven `--no-warm` runs, medians; prefill ranges within 3% of
 the median, decode 1-5%). Decode is the exact head on the bench's old stream, like every decode column
 here; through the two-stage head (`decode (prose)`) the three read 117.4,
-101.0 and 46.5 tok/s. Prefill is about twice the 2026-10-03 rows (1516, 1165
+101.0 and 46.5 tok/s. LFM3's row is 2026-10-28 on tree `c421e0c`, the same
+protocol, its prefill 1.5% under to 1.0% over the median and decode 3.7%
+under to 1.6% over, 60.6 tok/s through the two-stage head; the LFM2.5 and
+Spark files beside it in that window read 2550 / 90.6 and 1293 / 43.3 tok/s,
+1-3% under their rows. Prefill is about twice the 2026-10-03 rows (1516, 1165
 and 706 tok/s) with decode level. Two steps account for most of it: `VPDPBUSD`
 picked at startup (15-23% here, see the VNNI paragraph under the backends)
 and, on a CPU with AVX512-VNNI, a sixteen-row zmm prompt panel (21-38% by
@@ -911,6 +933,7 @@ actually grows:
 |---|---|---|
 | MiniCPM5-1B | 24.0 KB | 24 layers, every one of them full attention |
 | LFM2.5-350M | 12.0 KB | 16 layers, only 6 of them attention; the other 10 are a 3-tap conv whose whole state is two rows |
+| LFM3-1.7B | 12.0 KB | 24 layers: 13 a 7-tap conv, 5 a 256-position ring that never grows, and the 6 full-attention layers that do |
 | Spark-X2.5-1.7B | 14.0 KB | 3 layers in 4 are a 512-position ring and never grow |
 | Gemma 4 E2B | 6.0 KB | 35 layers, but 28 are 512-position rings and the last 20 have no cache of their own; three full-attention layers grow |
 | Gemma 4 E4B | 16.0 KB | 42 layers, 35 of them rings and the last 18 sharing; four full-attention layers of two 512-wide KV heads grow |
@@ -974,10 +997,10 @@ recipe. The card asks for no penalty; the engine was adding one. Since
 2026-10-18 the engine's own fallback is 1.0 as well (what transformers and
 vLLM apply when nobody asks, so what every card's numbers were measured
 under), and it reaches only a file from before that date that carries no
-`gen.repeat`. A penalty applies where a card asks for one: LFM2.5's 1.05 and
-the 2.6B's 1.1. The thirty-four chat files as they ship, read back with
-`pinfer info`; `·` is a value the card does not name and the engine leaves
-off, and the last column says where the numbers came from:
+`gen.repeat`. A penalty applies where a card asks for one: LFM2.5's 1.05,
+the 2.6B's 1.1 and LFM3's 1.1. The thirty-five chat files as they ship,
+read back with `pinfer info`; `·` is a value the card does not name and the
+engine leaves off, and the last column says where the numbers came from:
 
 | file | temp | top_p | top_k | min_p | presence | repeat | thinking | from |
 |---|---|---|---|---|---|---|---|---|
@@ -997,6 +1020,7 @@ off, and the last column says where the numbers came from:
 | lfm2.5-vl-1.6b | 0.1 | · | · | 0.15 | 0 | 1.05 | same | card, 'Generation parameters', text |
 | lfm2.5-vl-3b | 0.2 | · | 50 | · | 0 | 1 | same | card, 'Generation parameters', text |
 | lfm2.5-vl-450m | 0.1 | · | · | 0.15 | 0 | 1.05 | same | card, 'Generation parameters', text |
+| lfm3-1.7b | 0.1 | · | 50 | · | 0 | 1.1 | same | card, 'Sampling parameters', General row |
 | llama-3.2-1b | 0.6 | 0.9 | · | · | 0 | 1 | same | generation_config.json |
 | llama-3.2-3b | 0.6 | 0.9 | · | · | 0 | 1 | same | generation_config.json |
 | minicpm5-1b | 0.7 | 0.95 | · | · | 0 | 1 | temp 0.9, top_p 0.95 | card's sampling table |
@@ -4247,6 +4271,7 @@ measured, the smaller taken wherever it costs under about 3%:
 | Qwen3.5-9B | `q4_1` 6072.0, +6.20% (rebuilt with its head) | **`q4_k` 5754.0** | +3.17% | 4.20 | `q6_k` 7374.4, +0.25% — 8 GB board only; no qwen35 imatrix |
 | K2-Horizon-7B | new, 2026-10-20 | **`q4_k`+im 5840.1** | +1.53% | 2.98 | `q6_k`+im 7389.4, −0.03% (t −0.09) — too much file for an 8 GB board; `q8_0` 9568.8 |
 | MiMo-V2.6-Distill-Qwen-9B | new, 2026-09-22 | **`q4_k` 5754.0** | +1.96% | 1.88 | `q6_k` 7374.4, −0.05% — 8 GB board only; no qwen35 imatrix |
+| LFM3-1.7B | new, 2026-10-28 | **`q4_k`+im 1147.9** | +2.53% vs f32, over 45056 positions | 16.78 | `q6_k`+im 1425.5, +0.25%; the vendor's QAD-Q4_0 1047.6, +4.96% ([below](#lfm3-17b-where-the-vendors-qad-file-is-not-the-one-to-repack)) |
 
 "+im" is the importance matrix, and it reached every llama-arch model up to
 SmolLM3-3B: all of them under 2.5% at 4.5 bits, each smaller than the promoted
@@ -4318,6 +4343,53 @@ tensor: against the builds that ship, 350m `q4_k` −1.05% (t −1.01), `q6_k`
 +0.23% (t 0.76); 1b `q4_k` +1.14% (t 1.20), `q6_k` −0.39% (t −1.36). Noise
 on all four, so the shipping files stand — on Granite the imatrix's whole
 gain was already in `wv` and `w_down`, the two classes the splice had named.
+
+### LFM3-1.7B, where the vendor's QAD file is not the one to repack
+
+LFM3 is LFM2.5's block with three things added — sliding-window layers, a
+sigmoid gate on each attention head, and a norm after each branch — and a
+conv seven taps wide; `arch/lfm2.c` runs both. LiquidAI publishes it as bf16
+and as GGUFs, a QAD-Q4_0 among them, so rule 1 says repack that. It was
+measured before anything shipped: paired nll against an f32 build of the
+bf16 checkpoint, on three texts, because a quantization can cost one kind of
+text and not another. Two are WikiText-2 test passages (from character
+499228 and from 900277, five 2048-position windows each, away from the
+16384 tokens at the start of the file that the importance matrix is
+collected on), and one is the design brief, `SPEC.md` (twelve windows): 45056
+positions in all, so a t here reads about 4.7 times what the same cost reads
+over the 2048 positions the other rows take.
+
+| LFM3-1.7B | file | WikiText, two passages | brief | pooled | t |
+|---|---|---|---|---|---|
+| `q8_0` from bf16 | 1844.0 MB | −0.02%, +0.08% | −0.06% | −0.02% | −0.75 |
+| the vendor's Q8_0 → `q8_0` | 1844.0 | +0.02%, +0.08% | −0.04% | +0.00% | 0.14 |
+| `q6_k`+im | 1425.5 | +0.08%, +0.11% | +0.38% | +0.25% | 4.68 |
+| `q6_k`, scale search only | 1425.5 | +0.73%, +0.60% | +0.38% | +0.51% | 8.67 |
+| the vendor's Q6_K → `q6_k` | 1425.5 | +0.68%, +0.50% | +0.41% | +0.49% | 8.40 |
+| **`q4_k`+im** | **1147.9** | **+2.03%, +2.49%** | **+2.75%** | **+2.53%** | 16.78 |
+| `q4_k`, scale search only | 1147.9 | +2.64%, +2.91% | +3.76% | +3.31% | 19.52 |
+| the vendor's Q4_K_M → `q6_k` | 1097.6 | +2.61%, +3.20% | +4.27% | +3.64% | 19.46 |
+| the vendor's QAD-Q4_0 → `q4_0` | 1047.6 | +8.47%, +8.69% | +2.04% | +4.96% | 23.40 |
+
+The eight-bit rows say the instrument holds: ours and the vendor's both
+read as the f32. The QAD row is the one that does not fit the LFM2.5 rule.
+It is 8.5% behind on WikiText and ahead of every other four-bit row on the
+brief: paired against `q4_k`+im it is +6.31% and +6.05% on the two WikiText
+passages (t 10.7 and 10.9) and −0.69% on the brief (t −2.36). Whatever it
+was distilled toward is nearer the brief than encyclopedic prose, and on the
+prose it costs three times what a scale search with an importance matrix
+does. LFM2.5's QAD-350M beat its own vendor's Q8_0 by 28.56%; LFM3's
+QAD-Q4_0 is 5% behind its f32. Rule 1 was a measurement on LFM2.5, and this
+is the measurement on LFM3. (Its embedding is the GGUF's Q6_K, kept whole;
+re-encoded at `q8_0`, 1111.1 MB, the file reads +5.03%.)
+
+**LFM3 ships as `q4_k`+imatrix, 1147.9 MB**: the smallest build under the
+fleet's ~3% on every text, the brief its worst at +2.75%. `q6_k`+im is
+277.6 MB more for +0.25%. The importance matrix is the fleet's (32 × 512
+tokens of wikitext-2's test set through the float64 reference on the bf16
+checkpoint, `ref_lfm2`, 6 minutes on the desktop's 32 threads) and it is
+worth 0.77% here (t 4.52 against the scale search alone). The vendor's
+Q4_K_M kept whole is 50.3 MB smaller and 1.09% worse (t 5.89).
 
 ### The fold and the K-quants: a bug the first fleet run found
 
@@ -4759,6 +4831,9 @@ the int8 path disabled, so the only thing under test is the arithmetic:
 | engine vs numpy reference, Llama-3.2-1B (256 positions, llama3 band) | 1.1e-2 |
 | engine vs numpy reference, K2-Horizon-0.9B (256 positions, yarn band) | 1.3e-2 |
 | numpy reference vs `transformers`, K2-Horizon-0.9B (256 positions) | 3.1e-5 |
+| engine vs the checkpoint's own modeling code, LFM3-1.7B (701 positions, past its 256-position window; fp32, f32 file) | 2.1e-2 |
+| numpy reference vs the checkpoint's own modeling code, LFM3-1.7B (701 positions) | 7e-5 |
+| engine vs numpy reference, LFM3-1.7B (the shipped `q4_k` file, the same 701 positions) | 1.5e-2 |
 
 The reference takes `--hf-config <checkpoint>` to build the RoPE band from the
 checkpoint rather than from the `.pnf` it is checking, which is the difference
@@ -4779,7 +4854,16 @@ and the same fuzz, 0. Gemma's, the SentencePiece vocabulary run as BPE over
 characters, 2,474 strings with 2,000 of fuzz, 0 (2026-10-08): its seams are
 in the corpus for every flavour now, and they are how a typed U+2581 was
 found tokenizing as bytes instead of as the space the reference turns
-every space into (548 misses before). `make check` runs tokcheck on the
+every space into (548 misses before). Since 2026-10-28 it also holds a
+byte-level file to its **whole vocabulary**, each entry on a line of its
+own, which is what found `ignore_merges`: a tokenizer.json that sets it
+(Llama 3, SmolLM3, LFM2.5-2.6B, LFM3) takes a pre-token that is a
+vocabulary entry whole, where BPE's merges cut 584 of Llama 3.2's entries
+(" việc" among them) and 2347 of LFM3's, and the corpus spelled almost none
+of them. The converter records the flag as `tok.ignore_merges` and every
+file that carries it, or does not need it, reads 0 entries off; a file
+converted before the key is reported rather than failed, and `pinfer-tools
+retag --from <checkpoint>` adds it. `make check` runs tokcheck on the
 embedder files as well as the chat ones, since two flavours arrived with
 them, and `tests/smoke.py` on the two embedders and the reranker
 (`make check-kind`, no checkpoint needed): each way of asking one for text
@@ -4866,7 +4950,8 @@ licence it found on the model card into the file's metadata table, and
 - **Llama 3.2** is under the Llama 3.2 Community License, which permits
   redistribution of derivatives with the licence and a "Built with Llama"
   notice attached; the checkpoints themselves are gated on Hugging Face.
-- **LFM2 / LFM2.5** are under the **LFM Open License**. It permits research,
+- **LFM2 / LFM2.5 / LFM3** are under the **LFM Open License** (v1.0 for
+  LFM3, from its checkpoint's `LICENSE`). It permits research,
   personal and commercial use, and it permits redistribution — including of
   converted files — provided the licence travels with them and modifications
   are noted. Commercial use is gated on an annual-revenue threshold (around

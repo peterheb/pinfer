@@ -7,7 +7,7 @@
     "source.kind": "official GGUF = the vendor's own quantized file; third-party GGUF = someone else's repack; bf16 checkpoint = safetensors, quantized by our converter.",
     "build.weight_type": "The .pnf header's type. q4_1 files may still hold q8_0 tensors; bytes_by_type is the honest breakdown.",
     "build.imatrix": "For a K-quant build from bf16, the importance-matrix file (pinfer-tools imatrix) the encoder used; null = scale search only, or not a K build.",
-    "pi5": "pi5c, 4 GB Pi 5, NVMe, metal case, gcc 12.2, performance governor. `measured` names the batch: 2026-10-02 is README's table, one pass on tree eeee68c (page cache dropped, the file read once, one discarded run then five `pinfer bench --no-warm --draft 0`, medians), at `context` (8192 is the engine's default); 2026-10-05 is README's eight rows marked ↻, tree df19a34, the page cache dropped and the file read before every run, two windows alternating with 7701bd7 as a control, medians of ten (that control read decode 0.3-3.6% under its 2026-10-02 rows, so those decode figures can read that much low against the 2026-10-02 batch). `decode_tok_s` is bench's `decode` line (token 42 after arbitrary ids, every logit exact: comparable with every older number); `decode_two_stage_tok_s` is its `decode (prose)` line, a greedy prose continuation through the two-stage head (core/head.c), which is what a generation gets; a head under 1024 wide has no sketch and carries the exact number. \"on pi5-8gb\" means the row was taken on the 8 GB board in the same pass. The Qwen3 embedding and reranker rows are 2026-09-19 and were not re-run; EmbeddingGemma 2's is 2026-10-08, protocol in its notes. null = does not fit 4 GB.",
+    "pi5": "pi5c, 4 GB Pi 5, NVMe, metal case, gcc 12.2, performance governor. `measured` names the batch: 2026-10-02 is README's table, one pass on tree eeee68c (page cache dropped, the file read once, one discarded run then five `pinfer bench --no-warm --draft 0`, medians), at `context` (8192 is the engine's default); 2026-10-05 is README's eight rows marked ↻, tree df19a34, the page cache dropped and the file read before every run, two windows alternating with 7701bd7 as a control, medians of ten (that control read decode 0.3-3.6% under its 2026-10-02 rows, so those decode figures can read that much low against the 2026-10-02 batch). `decode_tok_s` is bench's `decode` line (token 42 after arbitrary ids, every logit exact: comparable with every older number); `decode_two_stage_tok_s` is its `decode (prose)` line, a greedy prose continuation through the two-stage head (core/head.c), which is what a generation gets; a head under 1024 wide has no sketch and carries the exact number. \"on pi5-8gb\" means the row was taken on the 8 GB board in the same pass. The Qwen3 embedding and reranker rows are 2026-09-19 and were not re-run; EmbeddingGemma 2's is 2026-10-08, protocol in its notes. 2026-10-28 is LFM3-1.7B alone, on pi5a (its `board` says so; README's ✦ note), tree c421e0c, the 2026-10-02 protocol: that board's tests/membw reads 11.6 GB/s at two readers against pi5c's 13.3, and three files run beside it decode 11-14% under their 2026-10-02 rows, so its decode compares with those three rather than with this column. null = does not fit 4 GB.",
     "pi5_8gb": "the 8 GB Pi 5 at 192.168.86.91, metal case, EEPROM 2025-05-08, gcc 12.2, performance governor, -c 2048, same protocol, fields and pass as `pi5`; peak_rss_kb includes the two-stage head's sketch. Present only on the files that do not fit 4 GB.",
     "quality.reference_max_logit_diff": "Max absolute logit difference, engine vs the float64 numpy reference on the same .pnf. null = not run for this model.",
     "quality.ppl_vs_f32_pct": "Perplexity cost of this quantization against an f32 build of the same weights. null = never measured for this model.",
@@ -1562,6 +1562,86 @@
         },
         "thinking": null,
         "source": "LFM2.5-VL-450M card, 'Generation parameters', text: temperature 0.1, min_p 0.15, repetition_penalty 1.05."
+      }
+    },
+    {
+      "id": "lfm3-1.7b",
+      "name": "LFM3-1.7B",
+      "family": "LFM3",
+      "vendor": "Liquid AI",
+      "parameters": "1.7B",
+      "arch": "lfm2",
+      "release_date": "2026-10-23",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "LiquidAI/LFM3-1.7B",
+        "vendor_repo": "LiquidAI/LFM3-1.7B",
+        "file": "model.safetensors",
+        "revision": "40ebe0aa6662c9d40389c2f5d565b6a2c6aebacd",
+        "sha256": "135922caef64e81e52af88ede8b7c3ddaa9d6da220a9737fb3065275dbfb4330",
+        "url": "https://huggingface.co/LiquidAI/LFM3-1.7B/blob/40ebe0aa6662c9d40389c2f5d565b6a2c6aebacd/model.safetensors",
+        "card": "https://huggingface.co/LiquidAI/LFM3-1.7B",
+        "gated": false
+      },
+      "license": {
+        "id": "other",
+        "name": "lfm1.0",
+        "credit": "Liquid AI"
+      },
+      "build": {
+        "file": "lfm3-1.7b.pnf",
+        "weight_type": "q4_k",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_k --lmhead q6_k",
+        "size_bytes": 1147888704,
+        "size_mb": 1147.9,
+        "bytes_by_type": {
+          "f32": 2993152,
+          "q4_k": 605749248,
+          "q6_k": 534159360
+        },
+        "imatrix": "lfm3-1.7b.npz",
+        "payload_sha256": "e3cffa20309a0f2216caf8803bdec9bf74710f0e55707b3e5e1aa5b7a7832fea",
+        "converter": "pinfer-tools 0.2.0 c421e0c",
+        "converted": "2026-10-28",
+        "pinfer_min": "0.2.0"
+      },
+      "geometry": {
+        "layers": 24,
+        "hidden": 2048,
+        "vocab": 125033,
+        "max_seq_len": 262144,
+        "kv_kb_per_token": 12.0
+      },
+      "pi5": {
+        "board": "pi5a (syl-demo, re-imaged), a 4 GB Pi 5 on a 5 A supply, microSD, gcc 14.2 (neon-dp, performance governor), not pi5c: README's ✦ note",
+        "read_mb_per_token": 1137.9,
+        "prefill_tok_s": 85.3,
+        "decode_tok_s": 9.8,
+        "decode_two_stage_tok_s": 10.7,
+        "context": 8192,
+        "measured": "2026-10-28"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": 0.0155,
+        "ppl_vs_f32_pct": 2.53
+      },
+      "notes": "A chat model with a reasoning switch: the card reasons by default, pinfer when asked (--think, enable_thinking, reasoning_effort), as for every file with a switch. LFM2.5's hybrid block with three things added, all run by arch/lfm2.c: 5 of the 24 layers attend through a 256-position sliding window (rope theta 10000), each attention head's output has a sigmoid gate (one 2048-wide row a head, read from the attention norm's output), and each branch ends in a norm of its own; the 6 full-attention layers rotate 64 of their 128 lanes (the checkpoint's proportional rope: the converter moves the rotated lanes together, and theta 1e6 over 128 lanes is 1000 over 64), and the 13 convs are 7 taps wide. Tied head of the tokenizer's 125033 rows of 128000. Quantized from bf16 at --type q4_k with the fleet's importance matrix (32 x 512 tokens of wikitext-2 test through ref_lfm2), wv, w_down and the tied head at q6_k. Paired nll against an f32 build of the same checkpoint, 45056 positions over three texts (two WikiText-2 test passages away from the matrix's own text, and SPEC.md), per text: +2.03% and +2.49% on the passages, +2.75% on the brief, +2.53% pooled (t 16.78). Not taken: q6_k+im 1425.5 MB, +0.25%; q4_k on scale search alone +3.31% (the matrix is worth 0.77%, t 4.52); the vendor's Q4_K_M kept whole (--type q6_k) 1097.6 MB, +3.64%; the vendor's QAD-Q4_0 at --type q4_0 1047.6 MB, +4.96% (+8.47% and +8.69% on the passages, +2.04% on the brief, where it is 0.69% ahead of this file at t -2.36), so LFM2.5's rule of repacking the QAD file does not carry to LFM3. q8_0 from bf16 and the vendor's Q8_0 read as the f32 (-0.02%, +0.00%). README, 'LFM3-1.7B, where the vendor's QAD file is not the one to repack'. The tokenizer sets ignore_merges (tok.ignore_merges 1): 2347 vocabulary entries that BPE's merges alone would cut are taken whole, and tests/tokcheck.py's whole-vocabulary pass reads 0 off. Tool calls are the template's tagged blocks (<tool_call> 125019, <function=...>, <parameter=...>), parsed back into OpenAI calls. Parity: the engine in fp32 on an f32 file against the checkpoint's own modeling code, 701 positions past the window, 2.1e-2 at most, argmax 701 of 701; the numpy reference against that code 7e-5; reference_max_logit_diff is this q4_k file, the engine (PN_NO_I8=1) against the float64 reference over the same 701 positions, argmax 701 of 701. pi5 is pi5a, not pi5c (README's ✦ note): tests/membw there reads 11.6 GB/s at two readers against pi5c's 13.3, and three files run in the same pass decode 11-14% under their pi5c rows (LFM2.5-1.2B 134.2 / 15.2 / 17.0, Granite 4.0-1b 80.5 / 9.7 / 10.4, Spark-X2.5-1.7B 81.9 / 7.9 / 8.5 tok/s), so this row compares with those three. Desktop (Ryzen 9 9950X, avx2, 16 threads), 2026-10-28, tree c421e0c, one warm-up then the median of seven bench --draft 0 --no-warm: prefill 1591, decode 56.4, two-stage 60.6 tok/s. Card sampling in the file: the General row, temperature 0.1, top_k 50, repeat 1.1; its Math & STEM row is --temp 1 --top-p 0.95 --top-k 20 --repeat 1. The 1.1 moves each id in the last 256 tokens once, as transformers, vLLM and llama.cpp apply it (core/sampler.c, README 'The penalty counts an id once'): four short math prompts x two seeds on the desktop's CLI, the final answer right with no stray </think> and inside the cap in 7 of 8 with --think (cap 1500; the eighth a 1425-token block that left the answer 75 tokens) and 8 of 8 without (cap 1000), as at --repeat 1, where the same 1.1 applied once per occurrence of an id gets 1 of 8 and 4 of 8, the rest running to the cap or closing the block a second time. Four open prompts (a recipe, an explanation, a trip plan, a story) showed no loop, script mixing or stray close under either rule.",
+      "sampling": {
+        "defaults": {
+          "temperature": 0.1,
+          "top_k": 50,
+          "presence": 0,
+          "repeat": 1.1
+        },
+        "thinking": null,
+        "source": "LFM3 card, 'Sampling parameters', General row (chat, tool use, agents, coding): temperature 0.1, top_k 50, repetition_penalty 1.1, which generation_config.json says too. Its Math & STEM row is temperature 1.0, top_p 0.95, top_k 20 and names no penalty: --temp 1 --top-p 0.95 --top-k 20 --repeat 1. The card's thinking is on by default and it gives no row of its own for it."
+      },
+      "think_budget": {
+        "medium": 6144,
+        "reason": "6144, not measured: the file carries no gen.think.budget, so medium gets the engine's fallback for a file nobody has measured (PN_THINK_BUDGET, core/pinfer.h). Sanity runs only (the shipped q4_k on the desktop's CLI, --think, eight prompts x two seeds, cap 1500): 14 of 16 blocks closed by themselves, median 146 reasoning tokens, the four math prompts' at 71-1425; the two still open at 1500 were the story prompt's."
       }
     },
     {

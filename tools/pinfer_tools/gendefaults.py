@@ -126,9 +126,9 @@ CARDS = {
     # LFM3's card, "Sampling parameters", gives a row per kind of task:
     # General (chat, tool use, agents, coding) is temperature 0.1, top_k 50,
     # repetition penalty 1.1, which its generation_config.json says too, and
-    # Math & STEM is temperature 1.0, top_p 0.95, top_k 20 and no penalty.
-    # The file carries the general row; the task is the user's to know, and
-    # --temp 1 --top-p 0.95 --top-k 20 --repeat 1 says it. The card's
+    # Math & STEM is temperature 1.0, top_p 0.95, top_k 20, naming no
+    # penalty. The file carries the general row; the task is the user's to
+    # know, and --temp 1 --top-p 0.95 --top-k 20 --repeat 1 says it. The card's
     # thinking is on by default and it names no row for it, so one set
     # covers both modes.
     "lfm3": {
