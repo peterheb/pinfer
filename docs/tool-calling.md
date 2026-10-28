@@ -73,6 +73,7 @@ how many ids one tool (llmprobe's `get_weather`) adds to the prompt.
 | Gemma 4 E2B | system turn, `<\|tool>declaration:NAME{...}<tool\|>` per tool in Gemma's own schema dialect (keys sorted, types upper-cased, strings in `<\|"\|>`) | `<\|tool_call>call:NAME{k:<\|"\|>str<\|"\|>,n:4}<tool_call\|>`, keys bare and sorted | `<\|tool_response>response:NAME{value:<\|"\|>...<\|"\|>}<tool_response\|>` **inside the model turn**, which is not closed; the generation prompt after it is empty | yes | +83 ids |
 | Nemotron 3.5 Bolt E4B | as Gemma 4 | as Gemma 4 | as Gemma 4, but a model turn's own text is written **ahead of** its calls, where Gemma's Jinja writes it after the results (`gemma4-bolt`) | yes | +83 ids |
 | LFM2.5 | system turn, `List of tools: [json, json]` | `<\|tool_call_start\|>[f(a='x', n=4), g()]<\|tool_call_end\|>`, Python syntax, strings single-quoted by the template, double-quoted in the model card | a `tool` turn of its own | yes, in one list | +108 ids |
+| LFM3 | system turn, after its text and a blank line: `<tools>`, one `tojson` line per tool (the function object, not OpenAI's wrapper; a `defer_loading` tool left out), `</tools>` | Qwen3.5's XML with a value that is not a string as JSON (`true`), and every tag an added token, `<tool_call>` 125019 to `</parameter>` 125024 | `<tool_response>\n...\n</tool_response>` in a `tool` turn; results in a row answering one call id share it | yes, a blank line between | +93 ids |
 | SmolLM3 | system turn, `### Tools` + each tool as `tool \| string` - **Python `repr`**, single quotes and `False` | `<tool_call>\n{"name": ..., "arguments": {...}}\n</tool_call>` (Hermes) | a **user** turn, bare | "one or more" | +175 ids |
 | Granite 4.0 | system turn, the tool list wrapped in Hermes instructions | Hermes; `arguments` a string is written verbatim, a mapping `tojson`'d | `<tool_response>` in a user turn, merged | yes | +189 ids |
 | Granite 4.2 | system turn, Qwen3.5's block word for word, but each tool is its `function` object with `strict` and `defer_loading` removed | Qwen3.5's XML, with a newline after `</tool_call>` | `<tool_response>` in a user turn | yes | +292 ids |
@@ -91,7 +92,8 @@ Four things in that table decide most of the cost:
   is an added token in its vocabulary: Qwen3.5 `<tool_call>` 248058,
   Granite `<tool_call>` 100270, SmolLM3 128015, LFM2.5
   `<|tool_call_start|>` 10, Gemma 4 `<|tool_call>` 48, MiniCPM5 `<function`
-  18, Spark 130977, K2-0.9B `<ifm|tool_calls>` 64054. So under
+  18, Spark 130977, K2-0.9B `<ifm|tool_calls>` 64054, LFM3 `<tool_call>`
+  125019. So under
   `tool_choice: auto` a call starts at an id comparison, exactly as the
   reasoning block does (`core/generate.c`, "reasoning"). Llama 3.2's call is
   recognised only by its answer starting with `{`.
@@ -243,7 +245,7 @@ What differs between families is the frame around keys and values:
 | syntax | families | key | value | new to the walker |
 |---|---|---|---|---|
 | JSON object | Granite 4.0, SmolLM3, Llama 3.2, K2 (json) | `"k":` | JSON | nothing |
-| tagged parameters | Qwen3.5, Granite 4.2, MiMo; Spark, K2 (xml); MiniCPM5 | `<parameter=k>\n`, `<arg_key>k</arg_key><arg_value>`, `<param name="k">` | a string is raw text up to the closing tag; any other type is a JSON literal, and a boolean also `True`/`False` | a raw-text value that ends at a terminator; a key set walked without JSON around it |
+| tagged parameters | Qwen3.5, Granite 4.2, MiMo, LFM3; Spark, K2 (xml); MiniCPM5 | `<parameter=k>\n`, `<arg_key>k</arg_key><arg_value>`, `<param name="k">` | a string is raw text up to the closing tag; any other type is a JSON literal, and a boolean also `True`/`False` | a raw-text value that ends at a terminator; a key set walked without JSON around it |
 | Python call | LFM2.5 | `k=` between `, ` | Python literal: `'...'` or `"..."` with backslash escapes, `True`/`False`/`None`, numbers; a list or mapping is `tojson`'d, so JSON | single-quoted strings and the capitalised literals in the value automaton |
 | Gemma dict | Gemma 4 | bare `k:` | strings between `<\|"\|>` tokens, else JSON-like with bare keys inside nested objects | a string delimited by a token; bare keys |
 
@@ -305,14 +307,15 @@ is refused, as now.
 That makes the delimiter test hold by construction in the families whose
 value terminator is an added token - Gemma 4's `<|"|>` (52), Spark's
 `</arg_value>` (130983), K2's `</ifm|arg_value>` (64061), MiniCPM5's
-`</param>` (21): any byte string is expressible as a value and its end is
-unambiguous. Gemma 4's format is the strongest of the nine here. In Hermes and
+`</param>` (21), LFM3's `</parameter>` (125024): any byte string is
+expressible as a value and its end is unambiguous. Gemma 4's format is the strongest of the nine here. In Hermes and
 Python syntax the value is a quoted string with escapes, so it holds too. The
 weak case is Qwen3.5's own: `</parameter>` is plain text, so a string value
 ends at the first `\n</parameter>` the model writes, and a value that contains
 that line cannot be passed. llmprobe's fixture contains `</tool_call>`,
 `</think>` and `<|im_end|>`, not `</parameter>`, so it passes; the limit is the
-format's and is the rule vLLM's `qwen3_coder` parser applies too.
+format's and is the rule vLLM's `qwen3_coder` parser applies too. LFM3
+writes the same form with every tag an added token, so it does not have it.
 
 A token drawn under the call constraint is classified as call data, never as
 a reasoning marker - the `kind_of(..., data)` rule in `core/generate.c`

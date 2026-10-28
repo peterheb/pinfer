@@ -73,6 +73,7 @@ enum {
     PN_CHAT_SPARK26      = 15,  /* spark with a thinking_effort line, compact tools JSON (Spark-X2.6) */
     PN_CHAT_GEMMA4_BOLT  = 16,  /* gemma4 with a model turn's text ahead of its tool calls (Nemotron 3.5 Bolt) */
     PN_CHAT_COHERE       = 17,  /* <BOS_TOKEN>, <|START_OF_TURN_TOKEN|><|USER_TOKEN|> ... <|END_OF_TURN_TOKEN|> (North) */
+    PN_CHAT_LFM3         = 18,  /* <|startoftext|> + ChatML, a <think> block on every turn after the last question, tools in <tools> (LFM3) */
     PN_CHAT_COUNT
 };
 

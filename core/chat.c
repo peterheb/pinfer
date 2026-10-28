@@ -218,8 +218,12 @@ char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
         const char *t = pn_json_str(d, part, "text", "");
         if (!*t) continue;
         /* A template that walks the parts concatenates them; for the rest,
-         * whose Jinja takes a string, the text parts are joined by a newline */
-        if (!mark && s.n) pn_str_puts(&s, "\n");
+         * whose Jinja takes a string, the text parts are joined by a newline.
+         * LFM3's walks them too, with no image marker here because its file
+         * has no tower, and joins a tool result's parts by a newline
+         * (render_tool_response) */
+        if (!mark && s.n && (chat_id != PN_CHAT_LFM3 || !strcmp(role, "tool")))
+            pn_str_puts(&s, "\n");
         if (is_gemma4(chat_id)) {
             /* Gemma 4's walk trims each text part ({{ item['text'] | trim }});
              * a system message's it also follows with a space */
@@ -245,6 +249,7 @@ int pn_chat_tools(uint32_t chat_id) {
     case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: case PN_CHAT_GEMMA4: case PN_CHAT_GEMMA4_BOLT:
     case PN_CHAT_CHATML_THINK: case PN_CHAT_CHATML_THINK_ALL: case PN_CHAT_SPARK:
     case PN_CHAT_SPARK26: case PN_CHAT_SMOLLM3: case PN_CHAT_K2: case PN_CHAT_K2_NOBOS:
+    case PN_CHAT_LFM3:
         return 1;
     default:
         return 0;
@@ -731,6 +736,185 @@ static void render_lfm2_x(pn_chat *c, int gen, int always_think) {
 
 static void render_lfm2(pn_chat *c, int gen)       { render_lfm2_x(c, gen, 0); }
 static void render_lfm2_think(pn_chat *c, int gen) { render_lfm2_x(c, gen, 1); }
+
+/* ----------------------------------------------------------------- lfm3 -- */
+/*
+ * LFM3: <|startoftext|> and ChatML, as LFM2 is, but its Jinja is written
+ * anew and five of its details change the ids:
+ *
+ *   - tools go in the system turn after the conversation's own system text
+ *     and a blank line, as <tools>, one JSON object a line, </tools>: the
+ *     function itself, not OpenAI's wrapper around it. A tool marked
+ *     defer_loading is left out, because its definition only arrives with a
+ *     tool-search result, which nothing in pinfer writes.
+ *   - an assistant turn after the last user turn keeps its reasoning, and one
+ *     that brought none gets an empty block, <think></think>, in front of its
+ *     text. A turn at or before the last user turn keeps only what follows its
+ *     last </think>, trimmed, behind the same empty block.
+ *   - calls follow the turn's text with nothing between them, in Qwen3.5's
+ *     tagged form but with a value that is not a string written as JSON
+ *     (true, null) where Qwen3.5 writes Python's str() (True, None), and a
+ *     blank line between two calls.
+ *   - a tool result is a turn of its own, role "tool", inside <tool_response>
+ *     unless it brings its own; results in a row that answer the same call id
+ *     share one wrapper, a newline apart.
+ *   - the generation prompt opens the block, "<think>", with thinking on and
+ *     writes it closed and empty with thinking off. The Jinja's default is
+ *     on; pinfer's, as for every family here, is off until asked for.
+ *
+ * A message's text parts are concatenated with nothing between them, as the
+ * Jinja walks them (pn_chat_content). <|tool_call_start|> and the rest of
+ * LFM2's tool tokens are still in the vocabulary, and nothing here writes
+ * them.
+ */
+#define LFM3_NO_THINK "<think></think>"
+
+/* Jinja's truth of a JSON value: false, null, 0, "" and an empty container
+ * are false. */
+static int json_truthy(const pn_json_node *v) {
+    if (!v) return 0;
+    switch (v->kind) {
+    case PNJ_NULL: return 0;
+    case PNJ_BOOL: return v->v.bool_;
+    case PNJ_NUM:  return v->v.num != 0;
+    case PNJ_STR:  return v->v.str[0] != 0;
+    default:       return v->count > 0;
+    }
+}
+
+/* One tool as the Jinja's tool_to_json writes it: OpenAI's `function`, or the
+ * tool itself when it has none, every member but defer_loading in the order
+ * given, tojson'd. */
+static void app_lfm3_tool(pn_str *s, pn_json_doc *d, pn_json_node *tool) {
+    pn_json_node *fn = pn_json_get(d, tool, "function");
+    if (!fn || fn->kind != PNJ_OBJ) fn = tool;
+    pn_str_puts(s, "{");
+    int k = 0;
+    for (int i = fn->kind == PNJ_OBJ ? fn->first : -1; i >= 0; i = d->nodes[i].next) {
+        pn_json_node *v = &d->nodes[i];
+        if (v->key && !strcmp(v->key, "defer_loading")) continue;
+        if (k++) pn_str_puts(s, ", ");
+        pn_dumps_str(s, v->key ? v->key : "");
+        pn_str_puts(s, ": ");
+        pn_dumps(s, d, v);
+    }
+    pn_str_puts(s, "}");
+}
+
+/* An assistant turn's calls, each a tagged block, a blank line between two */
+static void app_calls_lfm3(pn_chat *c, const msg *m) {
+    for (int k = 0; k < m->n_calls; k++) {
+        app(c, k ? "\n\n<tool_call>\n<function=" : "<tool_call>\n<function=");
+        app(c, m->calls[k].name);
+        app(c, ">\n");
+        pn_json_doc d;
+        if (parse_copy(&d, m->calls[k].args)) {
+            if (pn_json_root(&d)->kind == PNJ_OBJ) {
+                pn_str s = {0};
+                pn_tool_args_tagged(&s, &d, pn_json_root(&d), 1, 0);
+                if (s.n) app_n(c, s.p, s.n);
+                pn_str_free(&s);
+            }
+            pn_json_free(&d);
+        }
+        app(c, "</function>\n</tool_call>");
+    }
+}
+
+/* The results from i on that answer one call: i itself, and each one after
+ * it that is a tool result with the same, non-empty, call id. Returns the
+ * last of them. */
+static int lfm3_result_run(const pn_chat *c, int i) {
+    const char *id = c->msgs[i].call_id;
+    int j = i;
+    while (id && *id && j + 1 < c->n && !strcmp(c->msgs[j + 1].role, "tool")
+           && c->msgs[j + 1].call_id && !strcmp(c->msgs[j + 1].call_id, id))
+        j++;
+    return j;
+}
+
+static void render_lfm3(pn_chat *c, int gen) {
+    app(c, "<|startoftext|>");
+    /* a leading system message is lifted out, empty or not */
+    int first = c->n > 0 && !strcmp(c->msgs[0].role, "system");
+    const char *sys = first ? c->msgs[0].content : "";
+    pn_str tools = {0};
+    pn_json_doc d;
+    if (c->tools && parse_copy(&d, c->tools)) {
+        pn_json_node *t = pn_json_root(&d);
+        for (int i = t->first; i >= 0; i = d.nodes[i].next) {
+            pn_json_node *tool = &d.nodes[i], *fn = pn_json_get(&d, tool, "function");
+            if (json_truthy(pn_json_get(&d, tool, "defer_loading"))
+                || (fn && json_truthy(pn_json_get(&d, fn, "defer_loading"))))
+                continue;
+            if (tools.n) pn_str_puts(&tools, "\n");
+            app_lfm3_tool(&tools, &d, tool);
+        }
+        pn_json_free(&d);
+    }
+    if (*sys || tools.n) {
+        app(c, IM_START "system\n");
+        app(c, sys);
+        if (tools.n) {
+            if (*sys) app(c, "\n\n");
+            app(c, "<tools>\n");
+            app_n(c, tools.p, tools.n);
+            app(c, "\n</tools>");
+        }
+        app(c, IM_END "\n");
+    }
+    pn_str_free(&tools);
+
+    int last_user = -1;
+    for (int i = 0; i < c->n; i++)
+        if (!strcmp(c->msgs[i].role, "user")) last_user = i;
+    for (int i = first; i < c->n; i++) {
+        const msg *m = &c->msgs[i];
+        const char *r = m->role, *body = m->content;
+        if (!strcmp(r, "tool")) {
+            /* The Jinja carries a run's results forward as parts, an empty
+             * one as none, and writes the last as it would a lone result when
+             * nothing was carried: as it is if it has its own wrapper. */
+            int j = lfm3_result_run(c, i), carried = 0;
+            for (int k = i; k < j; k++) carried |= *c->msgs[k].content != 0;
+            app(c, IM_START "tool\n");
+            if (!carried && strstr(c->msgs[j].content, "<tool_response>")) {
+                app(c, c->msgs[j].content);
+            } else {
+                app(c, "<tool_response>\n");
+                for (int k = i, parts = 0; k <= j; k++) {
+                    if (!*c->msgs[k].content) continue;
+                    if (parts++) app(c, "\n");
+                    app(c, c->msgs[k].content);
+                }
+                app(c, "\n</tool_response>");
+            }
+            app(c, IM_END "\n");
+            i = j;
+            continue;
+        }
+        app(c, IM_START); app(c, r); app(c, "\n");
+        if (!strcmp(r, "assistant")) {
+            if (i > last_user) {
+                if (!strstr(body, "</think>")) app(c, LFM3_NO_THINK);
+                app(c, body);
+            } else {
+                size_t n;
+                const char *b = after_think(body, &n);
+                app(c, LFM3_NO_THINK);
+                app_n(c, b, n);
+            }
+            app_calls_lfm3(c, m);
+        } else {
+            app(c, body);
+        }
+        app(c, IM_END "\n");
+    }
+    if (gen) {
+        app(c, IM_START "assistant\n");
+        app(c, c->thinking ? "<think>" : LFM3_NO_THINK);
+    }
+}
 
 /* --------------------------------------------------------------- qwen35 -- */
 /*
@@ -1906,6 +2090,7 @@ const char *pn_chat_name(uint32_t chat_id) {
     case PN_CHAT_GEMMA4:       return "gemma4";
     case PN_CHAT_GEMMA4_BOLT:  return "gemma4-bolt";
     case PN_CHAT_COHERE:       return "cohere";
+    case PN_CHAT_LFM3:         return "lfm3";
     default:                   return "?";
     }
 }
@@ -1971,6 +2156,7 @@ int pn_chat_think_spec(uint32_t chat_id, int thinking, const char *effort,
         sp->prompt_opens = 1;
         return 1;
     case PN_CHAT_GRANITE42:
+    case PN_CHAT_LFM3:
         if (!thinking) return 0;
         sp->prompt_opens = 1;
         sp->force_post = "";      /* its block is <think></think>, no newlines */
@@ -2024,6 +2210,7 @@ const char *pn_chat_render(pn_chat *c, int add_generation_prompt) {
     case PN_CHAT_GEMMA4:       render_gemma4(c, add_generation_prompt, 0); break;
     case PN_CHAT_GEMMA4_BOLT:  render_gemma4(c, add_generation_prompt, 1); break;
     case PN_CHAT_COHERE:       render_cohere(c, add_generation_prompt); break;
+    case PN_CHAT_LFM3:         render_lfm3(c, add_generation_prompt); break;
     default: pn_die("chat template %u is not one this build knows", c->id);
     }
     return c->buf;

@@ -636,7 +636,8 @@ CHECK_MODELS := \
   k2-horizon-7b.pnf:K2-Horizon-7B: \
   gemma-4-e2b.pnf:gemma-4-E2B-it:--think=both \
   nemotron-3.5-bolt-e4b.pnf:NVIDIA-Nemotron-3.5-Bolt-E4B-BF16:--think=both \
-  north-micro-vision.pnf:North-Micro-Vision-Instruct:
+  north-micro-vision.pnf:North-Micro-Vision-Instruct: \
+  lfm3-1.7b.pnf:LFM3-1.7B:--think=both
 
 # Larger sizes whose checkpoints ship the same tokenizer.json and chat
 # template as a smaller one above, byte for byte, so `check` learns nothing
@@ -651,7 +652,7 @@ CHECK_MODELS_SAME := \
 # to its checkpoint. FULL=1 smokes all of them.
 SMOKE_MODELS := minicpm5-1b.pnf spark-x2.5-1.7b.pnf smollm2-360m.pnf lfm2.5-350m.pnf \
   qwen3.5-0.8b.pnf granite-4.0-1b.pnf llama-3.2-1b.pnf k2-horizon-0.9b.pnf gemma-4-e2b.pnf \
-  north-micro-vision.pnf
+  north-micro-vision.pnf lfm3-1.7b.pnf
 
 # Files with no chat turn to template or stop: the embedders and the
 # reranker. Their tokenizers are still checked, because two of the flavours
@@ -718,10 +719,11 @@ check-smoke: pinfer
 # cache, and with TypeSafe's error codes. Standard library only, so it needs
 # no checkpoint; about 2 s on the desktop, and 1.3 s more for d1-3B.
 # tests/recipecheck.py then rewrites a copy of smollm2-135m's params into a
-# bad decide.recipe and max_seq_len, and a sparse copy of k2-type-0.9b's
-# into bad marks, head shapes and temperatures, and checks each is refused
-# at load; with North-Micro-Vision here, a sparse copy of its file into bad
-# DeepStack params, mrope sections, layer kinds and heads the same way.
+# bad decide.recipe, max_seq_len and tok.ignore_merges, and a sparse copy of
+# k2-type-0.9b's into bad marks, head shapes and temperatures, and checks
+# each is refused at load; with North-Micro-Vision here, a sparse copy of its
+# file into bad DeepStack params, mrope sections, layer kinds and heads the
+# same way.
 KIND_MODELS := embeddinggemma-2.pnf qwen3-embedding-0.6b.pnf qwen3-reranker-0.6b.pnf d1-3b.pnf \
                k2-type-0.9b.pnf
 COHERE_MODEL := north-micro-vision.pnf
@@ -811,7 +813,9 @@ check-vision-enc: $(B)tests/visenc$(EXE)
 # line when the files are not here: models/ is not in the repository.
 # Gemma 4 E2B for the layers that read another layer's cache (geom.kv_from),
 # with FULL=1: it is 7 of this check's 14 s on the desktop (2026-10-19).
-SNAP_MODELS := lfm2.5-350m.pnf qwen3.5-0.8b.pnf spark-x2.5-1.7b.pnf $(if $(FULL),gemma-4-e2b.pnf)
+# LFM3-1.7B for a sliding window's ring beside the conv state, 2.8 s.
+SNAP_MODELS := lfm2.5-350m.pnf qwen3.5-0.8b.pnf spark-x2.5-1.7b.pnf lfm3-1.7b.pnf \
+               $(if $(FULL),gemma-4-e2b.pnf)
 
 check-snap: $(B)tests/snapcheck$(EXE)
 	@set -e; ran=0; \
@@ -853,10 +857,12 @@ check-json: $(B)tests/jsoncheck$(EXE)
 # Tool calls, on one model per call format this build constrains: Qwen3.5's
 # tagged parameters, Granite 4.0's Hermes JSON, LFM2.5's Python calls, Gemma
 # 4's dialect, MiniCPM5's attributes and CDATA, Spark's token-tagged
-# arguments (docs/tool-calling.md), Gemma 4's with FULL=1 (19 of the C half's
-# 65 s on the desktop). The unit half needs no model and always runs.
+# arguments, LFM3's tagged parameters spelled in added tokens
+# (docs/tool-calling.md), and Gemma 4's with FULL=1 (19 s of the C half on
+# the desktop, where LFM3's is 11 s). The unit half needs no model and
+# always runs.
 TOOL_MODELS := qwen3.5-0.8b.pnf granite-4.0-1b.pnf lfm2.5-350m.pnf $(if $(FULL),gemma-4-e2b.pnf) \
-               minicpm5-1b.pnf spark-x2.5-1.7b.pnf
+               minicpm5-1b.pnf spark-x2.5-1.7b.pnf lfm3-1.7b.pnf
 
 $(B)tests/toolcheck$(EXE): tests/toolcheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/toolcheck.c $(ENGINE_OBJ) $(LDFLAGS)

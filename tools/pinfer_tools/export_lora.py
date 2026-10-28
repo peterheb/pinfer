@@ -50,7 +50,26 @@ ARCH_MODULES = {
     "lfm2": ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
              "self_attn.out_proj", "conv.in_proj", "conv.out_proj",
              "feed_forward.w1", "feed_forward.w2", "feed_forward.w3"],
+    # LFM3 is arch lfm2 with o_proj for the attention's output (its gate_proj
+    # is held at f32 and is no target)
+    "lfm3": ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
+             "self_attn.o_proj", "conv.in_proj", "conv.out_proj",
+             "feed_forward.w1", "feed_forward.w2", "feed_forward.w3"],
 }
+
+
+def moved(base):
+    """The base's matrices whose rows the converter permuted: LFM3's full
+    layers' wq and wk, whose rotated lanes it moved down (arch_lfm2's
+    lfm3_rope). A PEFT B for one of them is in the checkpoint's row order
+    and would be added to the wrong rows, so those targets are refused, not
+    carried."""
+    pr = base.params
+    hd = pr.get("head_dim")
+    if base.arch != "lfm2" or pr.get("rope_dim", hd) == hd:
+        return set()
+    return {"l%d.%s" % (l, t) for l in range(int(pr["n_layers"]))
+            if pr.get("l%d.kind" % l) == 0 for t in ("wq", "wk")}
 
 
 def lora_targets(base_path):
@@ -58,7 +77,8 @@ def lora_targets(base_path):
     architecture spells and this file actually holds, and nothing else."""
     base = pnf.Pnf(base_path)
     try:
-        mods = ARCH_MODULES.get(base.arch)
+        lfm3 = base.arch == "lfm2" and base.params.get("attn_gate")
+        mods = ARCH_MODULES.get("lfm3" if lfm3 else base.arch)
         if mods is None:
             raise SystemExit("lora-targets: arch %r fuses or permutes its "
                              "projections on the way into a .pnf, so a PEFT "
@@ -66,9 +86,14 @@ def lora_targets(base_path):
                              "carried tensor for tensor" % base.arch)
         n = int(base.params["n_layers"])
         out = []
+        perm = moved(base)
         for m in mods:
             suffix = SUFFIX[m]
             if not any(base.has("l%d.%s" % (l, suffix)) for l in range(n)):
+                continue
+            # PEFT's target names a leaf in every layer, so q_proj is out
+            # wherever one layer's rows were moved
+            if any("l%d.%s" % (l, suffix) in perm for l in range(n)):
                 continue
             # PEFT matches the tail of a module path, and LFM2 spells both the
             # attention's and the short conv's output projection `out_proj`:
@@ -142,6 +167,7 @@ def run(base_path, adapter_dir, out, type_=pnf.Q8_0):
         raise SystemExit("%s: no lora_A/lora_B tensors" % adapter_dir)
 
     targets, skipped = [], []
+    perm = moved(base)
     for mod in sorted(pairs):
         A, B = pairs[mod]
         name = canonical(mod)
@@ -149,6 +175,10 @@ def run(base_path, adapter_dir, out, type_=pnf.Q8_0):
             skipped.append("%s (%s)" % (mod, "unmapped" if name is None
                                         else "no tensor %s in the base" % name))
             continue
+        if name in perm:
+            raise SystemExit("export-lora: %s -> %s, whose rows the converter moved"
+                             " (LFM3's rotated lanes): an adapter on q_proj or k_proj"
+                             " is not carried for this base" % (mod, name))
         if A is None or B is None:
             raise SystemExit("%s: only half of the A/B pair is present" % mod)
         d = base.by_name[name]

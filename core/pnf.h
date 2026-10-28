@@ -247,13 +247,16 @@ int pn_pnf_validate(const void *file, size_t size, char *why, size_t why_size);
  *
  *   common:  n_layers hidden vocab max_seq_len rms_eps tie_embeddings
  *            tok.pretok tok.chat tok.bos tok.n_eos tok.eos0..tok.eos3
+ *            [tok.ignore_merges]
  *   llama:   n_heads n_kv_heads head_dim intermediate rope_theta [qk_norm]
  *            [nope_interval] [norm_groups]
  *   spark:   n_heads n_kv_heads head_dim intermediate sliding_window
  *            rope_theta_full rope_theta_sliding rotary_full rotary_sliding
  *            l<N>.kind   (0 full attention, 1 sliding)
  *   lfm2:    n_heads n_kv_heads head_dim intermediate rope_theta conv_width
- *            l<N>.kind   (0 attention, 2 short conv)
+ *            [rope_dim] [attn_gate] [sandwich_norm]
+ *            [sliding_window rope_theta_sliding]   (where a layer is sliding)
+ *            l<N>.kind   (0 attention, 1 sliding attention (LFM3), 2 short conv)
  *   qwen35:  n_heads n_kv_heads head_dim intermediate rope_theta rope_dim
  *            lin_k_heads lin_v_heads lin_k_dim lin_v_dim conv_width
  *            l<N>.kind   (0 attention, 3 gated-delta linear attention)
@@ -268,7 +271,8 @@ int pn_pnf_validate(const void *file, size_t size, char *why, size_t why_size);
  *   l<N>.attn_norm  l<N>.wq  l<N>.wk  l<N>.wv  l<N>.wo   (llama, spark full/sliding, lfm2 attn)
  *   l<N>.ffn_norm   l<N>.w_gate  l<N>.w_up  l<N>.w_down       (cohere: one attn_norm, no ffn_norm)
  *   l<N>.q_norm  l<N>.k_norm                             (qk-norm variants)
- *   l<N>.gate                                            (spark per-head output gate)
+ *   l<N>.gate                                            (spark per-head output gate; lfm2 attn_gate)
+ *   l<N>.post_attn_norm  l<N>.post_ffn_norm              (lfm2 sandwich_norm)
  *   l<N>.conv_in  l<N>.conv_w  l<N>.conv_out             (lfm2 short conv)
  *   l<N>.attn_gate [n_heads*head_dim, hidden]            (qwen35 per-channel output gate)
  *   l<N>.lin_qkv [2*lin_k_heads*lin_k_dim + lin_v_heads*lin_v_dim, hidden]

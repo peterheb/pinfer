@@ -16,7 +16,9 @@ Hub is a *different* model from the one the engine serves, and an adapter
 trained on it is trained against the wrong base.
 
 Two architectures are inverted here, the two whose converter path is a 1:1
-name map with no arithmetic: `llama` (plain, not Granite) and `lfm2`. Spark
+name map with no arithmetic: `llama` (plain, not Granite) and `lfm2`. (LFM3's
+full layers are a map plus a permutation: the converter moves the rotated
+lanes of q and k, and they are moved back here.) Spark
 fuses q/k/v into one projection, Qwen3.5 interleaves the gate with q, and
 Granite folds four scalars into the weights and moves the epsilon with them;
 undoing those is a different job and each is refused by name rather than
@@ -40,12 +42,14 @@ SIDECARS = ("config.json", "generation_config.json", "tokenizer.json",
 
 
 class Out:
-    """One tensor of the export: where it comes from and the shape it takes."""
+    """One tensor of the export: where it comes from, the shape it takes, and
+    the converter's row (or, for a vector, lane) order where it moved one:
+    the .pnf's row r is the checkpoint's row index[r]."""
 
-    __slots__ = ("name", "src", "shape")
+    __slots__ = ("name", "src", "shape", "index")
 
-    def __init__(self, name, src, shape):
-        self.name, self.src, self.shape = name, src, shape
+    def __init__(self, name, src, shape, index=None):
+        self.name, self.src, self.shape, self.index = name, src, shape, index
 
 
 def _llama(p, cfg):
@@ -91,7 +95,7 @@ def _lfm2(p, cfg):
         # the conv taps are an nn.Conv1d: [channels, 1, width] on the HF side,
         # [channels, width] here, and the one axis is the group's input count
         shape = (d.rows, 1, d.cols) if e.name.endswith(".conv_w") else _hf_shape(d)
-        out.append(Out(e.name, e.src.replace(".weight", "") + ".weight", shape))
+        out.append(Out(e.name, e.src.replace(".weight", "") + ".weight", shape, e.index))
     return out
 
 
@@ -108,10 +112,20 @@ REFUSED = {
 }
 
 
-def dequant(p, name):
-    """One tensor's bytes as bf16, through the definition of its weight type."""
+def dequant(p, name, index=None):
+    """One tensor's bytes as bf16, through the definition of its weight type,
+    with a moved order put back (Out.index): rows of a matrix, lanes of a
+    vector."""
     d = p.by_name[name]
     x = quant.dequantize_rows(p.raw(d), d.type, d.rows, d.cols)
+    if index is not None:
+        x = x.reshape(d.rows, d.cols) if d.rows > 1 else x.reshape(1, -1)
+        back = np.empty_like(x)
+        if d.rows > 1:
+            back[np.asarray(index)] = x
+        else:
+            back[:, np.asarray(index)] = x
+        x = back
     return safet.f32_to_bf16(x).tobytes()
 
 
@@ -140,7 +154,7 @@ def run(model_path, out_dir, ref, verbose=True):
 
     os.makedirs(out_dir, exist_ok=True)
     tensors = [(o.src, "BF16", o.shape,
-                (lambda n=o.name: dequant(p, n))) for o in plan]
+                (lambda n=o.name, ix=o.index: dequant(p, n, ix))) for o in plan]
     path = os.path.join(out_dir, "model.safetensors")
     safet.write(path, tensors, metadata={"format": "pt"})
 

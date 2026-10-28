@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""A decision file's decide.* params and head, and a file's max_seq_len,
-refused at load.
+"""A decision file's decide.* params and head, and a file's max_seq_len and
+tok.ignore_merges, refused at load.
 
 pn_model_load reads all of them before any kernel runs: a recipe that is not
 1 or 2, or not a whole number; a recipe-2 file with no marks or pointer head,
 or with marks outside the vocabulary, a head of the wrong shape or a
-temperature that is no positive number; and a context length past INT_MAX
-less a chunk (the engine counts positions in int). This makes one copy of a
+temperature that is no positive number; a context length past INT_MAX
+less a chunk (the engine counts positions in int); and an ignore_merges that
+is no flag, or is set on Gemma's character-level BPE. This makes one copy of a
 small chat file, rewrites one of its params in place for each case and checks
 that `pinfer` stops at load with the reason named (docs/MEMORY_SAFETY.md,
 malformed-input coverage). With --marked, a recipe-2 file is checked the same
@@ -133,6 +134,11 @@ def main():
         ("max_seq_len INT_MAX", p["max_seq_len"], param("max_seq_len", U32, u(INT_MAX)), "invalid context"),
         ("max_seq_len UINT32_MAX", p["max_seq_len"], param("max_seq_len", U32, u(2**32 - 1)),
          "invalid context"),
+        ("ignore_merges 2", p[spare], param("tok.ignore_merges", U32, u(2)),
+         "tok.ignore_merges is 2"),
+        ("ignore_merges on Gemma's BPE", [(p[spare], param("tok.ignore_merges", U32, u(1))),
+                                          (p["tok.pretok"], param("tok.pretok", U32, u(8)))],
+         "ignore_merges on a character-level"),
     ]
     total = len(cases)
     with tempfile.TemporaryDirectory() as d:

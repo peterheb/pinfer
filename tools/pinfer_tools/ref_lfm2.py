@@ -1,4 +1,5 @@
-"""The float64 numpy reference forward for the LFM2 / LFM2.5 architecture.
+"""The float64 numpy reference forward for the LFM2 / LFM2.5 / LFM3
+architecture.
 
 Same contract as ref_llama.py, and the same two modes:
 
@@ -18,6 +19,14 @@ rather than as a correlate/convolve call whose convention has to be looked up.
 The rotation, the norm and the matrix reader are imported from ref_llama
 rather than re-derived: one definition of the RoPE convention in the tree is
 the point of having a reference at all.
+
+LFM3 adds a sliding-window layer, a sigmoid gate per head and two post norms,
+and its full layers rotate half the head. The two modes rotate those layers
+two ways on purpose: from the checkpoint, transformers' proportional layout
+(pairs (i, i + 64) of the whole head, the second half of the frequencies
+zero), as the vendor's modeling code computes it; from the .pnf, core's
+partial rotary over the lanes the converter moved. The modes agreeing on an
+f32 file is the check that the lane move and the file's theta are right.
 """
 from __future__ import annotations
 
@@ -34,13 +43,23 @@ from .ref_llama import Mat, apply_rope, linear, rmsnorm, rope_table
 # ------------------------------------------------------------- providers ---
 
 class PnfWeights(ref_llama.PnfWeights):
-    """The .pnf's own weights. The layer mix and the conv width are params."""
+    """The .pnf's own weights. The layer mix and the conv width are params,
+    and so is everything LFM3 adds."""
 
     def __init__(self, path):
         super().__init__(path)
         pr = self.p.params
+        hd = pr["head_dim"]
         self.cfg.update(conv_width=pr["conv_width"],
-                        kinds=[pr["l%d.kind" % l] for l in range(pr["n_layers"])])
+                        kinds=[pr["l%d.kind" % l] for l in range(pr["n_layers"])],
+                        gated=bool(pr.get("attn_gate", 0)),
+                        sandwich=bool(pr.get("sandwich_norm", 0)),
+                        window=int(pr.get("sliding_window", 0)),
+                        # the file's ropes are core's: the first rope_dim lanes
+                        ropes={arch_lfm2.KIND_ATTN: ("core", pr["rope_theta"],
+                                                     int(pr.get("rope_dim", hd)), hd),
+                               arch_lfm2.KIND_SLIDING: ("core", pr.get("rope_theta_sliding", 0.0),
+                                                        hd, hd)})
 
 
 class HfWeights(ref_llama.HfWeights):
@@ -60,17 +79,37 @@ class HfWeights(ref_llama.HfWeights):
              "ffn_norm": "ffn_norm.weight", "w_gate": "feed_forward.w1.weight",
              "w_up": "feed_forward.w3.weight", "w_down": "feed_forward.w2.weight"}
 
+    # LFM3's spellings of the same tensors, and the three it adds
+    NAMES_LFM3 = dict(NAMES, wo="self_attn.o_proj.weight",
+                      q_norm="self_attn.q_norm.weight", k_norm="self_attn.k_norm.weight",
+                      gate="self_attn.gate_proj.weight",
+                      post_attn_norm="post_operator_norm.weight",
+                      post_ffn_norm="post_ffn_norm.weight")
+
     def __init__(self, path):
         super().__init__(path)
         cfg = json.load(open(os.path.join(path, "config.json")))
         tj = json.load(open(os.path.join(path, "tokenizer.json")))
+        lfm3 = arch_lfm2.is_lfm3(cfg)
+        hd = self.cfg["head_dim"]
+        if lfm3:
+            self.NAMES = self.NAMES_LFM3
+            theta, rot, theta_s = arch_lfm2.hf_rope_lfm3(cfg, hd)
+            ropes = {arch_lfm2.KIND_ATTN: ("proportional", theta, rot, hd),
+                     arch_lfm2.KIND_SLIDING: ("core", theta_s, hd, hd)}
+        else:
+            theta = arch_lfm2.hf_rope_theta(cfg)
+            ropes = {arch_lfm2.KIND_ATTN: ("core", theta, hd, hd)}
         self.cfg.update(vocab=arch_lfm2.real_vocab(tokenizer_json=tj),
                         eps=cfg.get("norm_eps", cfg.get("block_norm_eps", 1e-5)),
-                        theta=arch_lfm2.hf_rope_theta(cfg),
+                        theta=theta,
                         tied=bool(cfg.get("tie_embedding",
                                           cfg.get("tie_word_embeddings", True))),
                         conv_width=cfg.get("conv_L_cache", 3),
-                        kinds=arch_lfm2.hf_kinds(cfg))
+                        kinds=arch_lfm2.hf_kinds(cfg),
+                        gated=lfm3, sandwich=lfm3 and bool(cfg.get("use_sandwich_norm")),
+                        window=int(cfg.get("sliding_window") or 0) if lfm3 else 0,
+                        ropes=ropes)
 
     def mat(self, name):
         if not name.endswith(".conv_w"):
@@ -86,15 +125,50 @@ class HfWeights(ref_llama.HfWeights):
 
 # ---------------------------------------------------------------- blocks ---
 
-def attention(W, l, h, c, cos, sin, mask):
+def rope_tables(T, spec):
+    """cos and sin [T, n/2] and the n lanes they rotate, split-half over the
+    first n lanes of a head. "core" is the engine's: n = rot lanes at
+    1/theta^(2j/rot). "proportional" is transformers' as the LFM3 modeling
+    code builds it: the whole head, its first rot/2 frequencies following
+    the whole head's progression, 1/theta^(2i/head_dim), and zero after, so
+    those lanes pass through."""
+    kind, theta, rot, hd = spec
+    if kind == "core":
+        cos, sin = rope_table(T, rot, theta)
+        return cos, sin, rot
+    i = np.arange(hd // 2, dtype=np.float64)
+    inv = np.where(i < rot // 2, float(theta) ** (-2.0 * i / hd), 0.0)
+    ang = np.arange(T, dtype=np.float64)[:, None] * inv[None, :]
+    return np.cos(ang), np.sin(ang), hd
+
+
+def rotate(x, tables):
+    cos, sin, n = tables
+    if n == x.shape[-1]:
+        return apply_rope(x, cos, sin)
+    return np.concatenate([apply_rope(x[..., :n], cos, sin), x[..., n:]], axis=-1)
+
+
+def lin(W, name, h, imatrix=None):
+    """h @ W(name).T, and, when an importance matrix is being collected, the
+    mean square of h per column into it under `name` - the .pnf's own tensor
+    name, which is the key convert.py's Options.qw() looks up. The lane move
+    on LFM3's wq and wk permutes rows, never columns, so their entries need no
+    moving."""
+    if imatrix is not None:
+        ref_llama._imatrix_add(imatrix, name, h)
+    return linear(W.mat(name), h)
+
+
+def attention(W, l, h, c, tables, mask, imatrix=None):
     n_heads, n_kv, hd = c["n_heads"], c["n_kv_heads"], c["head_dim"]
     T = h.shape[0]
-    q = linear(W.mat("l%d.wq" % l), h).reshape(T, n_heads, hd)
-    k = linear(W.mat("l%d.wk" % l), h).reshape(T, n_kv, hd)
-    v = linear(W.mat("l%d.wv" % l), h).reshape(T, n_kv, hd)
+    q = lin(W, "l%d.wq" % l, h, imatrix).reshape(T, n_heads, hd)
+    k = lin(W, "l%d.wk" % l, h, imatrix).reshape(T, n_kv, hd)
+    v = lin(W, "l%d.wv" % l, h, imatrix).reshape(T, n_kv, hd)
     # One weight of head_dim, shared by every head, before the rotation.
-    q = apply_rope(rmsnorm(q, W.vec("l%d.q_norm" % l), c["eps"]), cos, sin)
-    k = apply_rope(rmsnorm(k, W.vec("l%d.k_norm" % l), c["eps"]), cos, sin)
+    q = rotate(rmsnorm(q, W.vec("l%d.q_norm" % l), c["eps"]), tables)
+    k = rotate(rmsnorm(k, W.vec("l%d.k_norm" % l), c["eps"]), tables)
 
     rep = n_heads // n_kv
     kh = np.transpose(np.repeat(k, rep, axis=1), (1, 0, 2))
@@ -104,14 +178,30 @@ def attention(W, l, h, c, cos, sin, mask):
     s = s - s.max(-1, keepdims=True)
     e = np.exp(s)
     o = np.transpose((e / e.sum(-1, keepdims=True)) @ vh, (1, 0, 2))
-    return linear(W.mat("l%d.wo" % l), o.reshape(T, n_heads * hd))
+    if c.get("gated"):
+        # LFM3: each head's output times a sigmoid of one row of the gate,
+        # read from the same normed input as q, k and v
+        g = lin(W, "l%d.gate" % l, h, imatrix)
+        o = o * (1.0 / (1.0 + np.exp(-g)))[:, :, None]
+    return lin(W, "l%d.wo" % l, o.reshape(T, n_heads * hd), imatrix)
 
 
-def shortconv(W, l, h, width):
+def masks(T, window):
+    """The causal mask, and the sliding layers' one: a position sees itself
+    and the window - 1 before it, transformers' sliding_window as the LFM3
+    modeling code passes it and the engine's `jlo`."""
+    full = np.triu(np.full((T, T), -np.inf), k=1)
+    if not window:
+        return full, None
+    i, j = np.arange(T)[:, None], np.arange(T)[None, :]
+    return full, np.where(i - j >= window, -np.inf, full)
+
+
+def shortconv(W, l, h, width, imatrix=None):
     """in_proj yields B, C and the signal in that order; the signal is gated by
     B, convolved, then gated by C. No activation and no bias anywhere."""
     D = h.shape[1]
-    bcx = linear(W.mat("l%d.conv_in" % l), h)
+    bcx = lin(W, "l%d.conv_in" % l, h, imatrix)
     b, cc, x = bcx[:, :D], bcx[:, D:2 * D], bcx[:, 2 * D:]
     u = b * x
     w = W.mat("l%d.conv_w" % l).all()
@@ -119,10 +209,10 @@ def shortconv(W, l, h, width):
     # current position and positions before the start are zero.
     pad = np.concatenate([np.zeros((width - 1, D)), u])
     y = sum(w[:, j] * pad[j:j + u.shape[0]] for j in range(width))
-    return linear(W.mat("l%d.conv_out" % l), cc * y)
+    return lin(W, "l%d.conv_out" % l, cc * y, imatrix)
 
 
-def forward(W, ids, hidden_states=False, steer=None, head=True):
+def forward(W, ids, hidden_states=False, steer=None, head=True, imatrix=None):
     """Logits [T, vocab], and optionally the residual stream at every hook
     point, [n_layers + 1][T][hidden] — hs[0] is the embedding output and
     hs[l + 1] is the stream after layer l's FFN residual add, the single hook
@@ -134,25 +224,37 @@ def forward(W, ids, hidden_states=False, steer=None, head=True):
     `steer` is {layer: vector}, already multiplied by every scale, added at
     that hook point, which is where the engine adds it. `head=False` stops
     before the output projection, which is most of the work when only the
-    hidden states are wanted.
+    hidden states or the importance matrix are wanted: `imatrix` is
+    ref_llama._imatrix_add's accumulator, and the head's entry in it is the
+    head's input.
     """
     c = W.cfg
     T = len(ids)
     eps = c["eps"]
     x = W.embed(ids)
-    cos, sin = rope_table(T, c["head_dim"], c["theta"])
-    mask = np.triu(np.full((T, T), -np.inf), k=1)
+    kinds = c["kinds"]
+    tables = {k: rope_tables(T, spec) for k, spec in c["ropes"].items() if k in kinds}
+    full, sliding = masks(T, c.get("window", 0))
+    mask = {arch_lfm2.KIND_ATTN: full, arch_lfm2.KIND_SLIDING: sliding}
+    sandwich = c.get("sandwich")
     hs = [x.copy()] if hidden_states else None
 
     for l in range(c["n_layers"]):
         h = rmsnorm(x, W.vec("l%d.attn_norm" % l), eps)
-        x = x + (attention(W, l, h, c, cos, sin, mask)
-                 if c["kinds"][l] == arch_lfm2.KIND_ATTN
-                 else shortconv(W, l, h, c["conv_width"]))
+        k = kinds[l]
+        op = (attention(W, l, h, c, tables[k], mask[k], imatrix) if k != arch_lfm2.KIND_CONV
+              else shortconv(W, l, h, c["conv_width"], imatrix))
+        # LFM3's sandwich: each branch normed again before the residual add
+        if sandwich:
+            op = rmsnorm(op, W.vec("l%d.post_attn_norm" % l), eps)
+        x = x + op
         h = rmsnorm(x, W.vec("l%d.ffn_norm" % l), eps)
-        g = linear(W.mat("l%d.w_gate" % l), h)
-        u = linear(W.mat("l%d.w_up" % l), h)
-        x = x + linear(W.mat("l%d.w_down" % l), (g / (1.0 + np.exp(-g))) * u)
+        g = lin(W, "l%d.w_gate" % l, h, imatrix)
+        u = lin(W, "l%d.w_up" % l, h, imatrix)
+        f = lin(W, "l%d.w_down" % l, (g / (1.0 + np.exp(-g))) * u, imatrix)
+        if sandwich:
+            f = rmsnorm(f, W.vec("l%d.post_ffn_norm" % l), eps)
+        x = x + f
 
         # The hook point, and the only one: after the FFN residual add.
         if steer is not None and l in steer:
@@ -160,6 +262,9 @@ def forward(W, ids, hidden_states=False, steer=None, head=True):
         if hidden_states:
             hs.append(x.copy())
 
+    if imatrix is not None:
+        ref_llama._imatrix_add(imatrix, "embedding" if c["tied"] else "lm_head",
+                               rmsnorm(x, W.vec("final_norm"), eps))
     if not head:
         return (None, np.stack(hs)) if hidden_states else None
     x = rmsnorm(x, W.vec("final_norm"), eps)
@@ -169,6 +274,27 @@ def forward(W, ids, hidden_states=False, steer=None, head=True):
     head.rows = min(head.rows, c["vocab"])
     logits = linear(head, x)
     return (logits, np.stack(hs)) if hidden_states else logits
+
+
+def collect_imatrix(model, ids, hf_dir=None, chunk=512, max_chunks=32, hf_config=None,
+                    log=None):
+    """{tensor name: float32 [cols]}, the mean squared input activation per
+    column over `ids` - llama.cpp's imatrix definition, and what
+    kquant.py's encoders take as `qw`. Run from the bf16 checkpoint
+    (`hf_dir`) so the statistics are the unquantized model's."""
+    if hf_config:
+        # every rope setting is read from --hf-dir's own config.json, as
+        # convert.py reads it; there is no second config to take one from
+        raise SystemExit("imatrix: lfm2 takes its RoPE from --hf-dir's config.json;"
+                         " --hf-config has nothing to add")
+    W = HfWeights(hf_dir) if hf_dir else PnfWeights(model)
+    acc = {}
+    n = min(max_chunks, len(ids) // chunk)
+    for i in range(n):
+        forward(W, ids[i * chunk:(i + 1) * chunk], head=False, imatrix=acc)
+        if log:
+            log("  imatrix chunk %d/%d (%d tokens)" % (i + 1, n, (i + 1) * chunk))
+    return {k: (v[0] / max(v[1], 1)).astype(np.float32) for k, v in acc.items()}
 
 
 # ------------------------------------------------------------------- run ---

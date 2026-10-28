@@ -29,9 +29,19 @@ them, so an empty result is a correct one.
 
 A string the CLI rejects outright is counted as skipped rather than as a
 disagreement, so the summary line tells the two cases apart.
+
+Then the vocabulary: every ordinary entry of a byte-level vocabulary, on a
+line of its own, in chunks, any chunk the two disagree on bisected down to its
+entries. A tokenizer.json with `ignore_merges` takes a pre-token that is an
+entry whole where BPE would cut it, and the corpus above never spells most of
+the entries it does that for (2347 of LFM3-1.7B's, files converted before
+tok.ignore_merges). A file whose checkpoint sets the flag and that predates the
+key is reported and not held to it: `pinfer-tools retag --from` adds the key.
 """
 import argparse, os, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
 
 CJK = "汉字测试，这是一句中文。日本語のテキストもあります。한국어도 있습니다"
 EMOJI = "👍🏽 family 👨‍👩‍👧‍👦 flag 🇯🇵 zwj ❤️ plain ✓"
@@ -208,6 +218,76 @@ def pinfer_ids(exe, model, text, path):
     return ids
 
 
+def byte_decoder():
+    """GPT-2's byte-level alphabet inverted: each character an entry is
+    spelled in, back to the byte it stands for."""
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) \
+        + list(range(ord("®"), ord("ÿ") + 1))
+    cs, n = bs[:], 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+def vocab_texts(hf):
+    """Every ordinary entry as the text it spells, where that is whole UTF-8
+    with no line break (the separator) and no NUL (where the CLI's C string
+    ends)."""
+    dec = byte_decoder()
+    added = set(hf.get_added_tokens_decoder())
+    out = []
+    for piece, i in sorted(hf.get_vocab(with_added_tokens=False).items(), key=lambda kv: kv[1]):
+        if i in added:
+            continue
+        try:
+            t = bytes(dec[ch] for ch in piece).decode("utf-8")
+        except (KeyError, UnicodeDecodeError):
+            continue
+        if t and not any(c in t for c in "\n\r\x00"):
+            out.append(t)
+    return out
+
+
+def vocab_pass(ours, hf, items, chunk=4000):
+    """The entries the two encode differently, each tried between newlines.
+    A chunk that agrees clears all its entries in one call, so a file that
+    agrees costs a call per chunk; `ours(text)` is pinfer's ids or an
+    exception, which counts against every entry it was given."""
+    bad = []
+
+    def check(group):
+        text = "\n" + "\n".join(group) + "\n"
+        got = ours(text)
+        if not isinstance(got, Exception) and got == hf.encode(text, add_special_tokens=False).ids:
+            return
+        if len(group) == 1:
+            bad.append((group[0], got))
+            return
+        h = len(group) // 2
+        check(group[:h])
+        check(group[h:])
+
+    for k in range(0, len(items), chunk):
+        check(items[k:k + chunk])
+    return bad
+
+
+def ignore_merges(model, tokenizer_json):
+    """(the file's tok.ignore_merges or None, the checkpoint's flag, the
+    file's pre-tokenizer)"""
+    import json
+    from pinfer_tools import pnf, tokblob
+    with open(tokenizer_json, encoding="utf-8") as f:
+        want = bool(json.load(f).get("model", {}).get("ignore_merges"))
+    p = pnf.Pnf(model)
+    have, pretok = p.params.get("tok.ignore_merges"), p.params.get("tok.pretok", 0)
+    p.close()
+    return have, want, pretok == tokblob.PRETOK_GEMMA
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("model", help="the .pnf file")
@@ -217,6 +297,10 @@ def main():
     ap.add_argument("--fuzz", type=int, default=500,
                     help="random strings over the same alphabet, 0 to skip"
                          " (one process each, so this is the slow part)")
+    ap.add_argument("--vocab-anyway", action="store_true",
+                    help="hold a file that predates tok.ignore_merges to the vocabulary"
+                         " too, to count what it gets wrong (minutes: each entry that"
+                         " differs is bisected out)")
     args = ap.parse_args()
 
     from tokenizers import Tokenizer
@@ -262,9 +346,37 @@ def main():
                         print("MISMATCH %r\n  hf     %s\n  pinfer %s"
                               % (text, want, got[len(bos):]))
 
-    print("%d strings + %d malformed byte strings, %d mismatches, %d skipped"
-          % (len(texts), len(MALFORMED), bad, skipped))
-    return 1 if bad else 0
+        # The vocabulary, where it is byte-level: Gemma's pieces are spelled
+        # in U+2581, and it has no pre-tokens to take whole.
+        have, want, chars = ignore_merges(args.model, args.tokenizer_json)
+        vocab, vfail = None, 0
+        if chars:
+            vocab = "skipped, a character-level vocabulary"
+        elif want and have is None and not args.vocab_anyway:
+            vocab = ("not held to it: tokenizer.json sets ignore_merges and this file predates"
+                     " tok.ignore_merges (pinfer-tools retag %s OUT --from <checkpoint>)"
+                     % args.model)
+        elif have is not None and bool(have) != want:
+            vfail = 1
+            vocab = "tok.ignore_merges is %s and tokenizer.json says %s" % (have, want)
+        else:
+            def ours_v(text):
+                try:
+                    return pinfer_ids(args.pinfer, args.model, text,
+                                      os.path.join(tmp, "vocab"))[len(bos):]
+                except (Unsupported, RuntimeError) as e:
+                    return e
+            items = vocab_texts(hf)
+            vbad = vocab_pass(ours_v, hf, items)
+            for t, got in vbad[:args.max_print]:
+                print("VOCAB %r\n  hf     %s\n  pinfer %s"
+                      % (t, hf.encode("\n" + t + "\n", add_special_tokens=False).ids, got))
+            vfail = len(vbad)
+            vocab = "%d entries, %d differ" % (len(items), len(vbad))
+
+    print("%d strings + %d malformed byte strings, %d mismatches, %d skipped; vocabulary: %s"
+          % (len(texts), len(MALFORMED), bad, skipped, vocab))
+    return 1 if bad or vfail else 0
 
 
 if __name__ == "__main__":

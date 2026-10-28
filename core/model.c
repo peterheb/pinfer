@@ -488,8 +488,13 @@ void pn_model_load(pn_model *m, const char *path) {
         pn_die("%s: %u DeepStack sets for a %u-layer model%s", path, m->img_deep,
                m->n_layers, m->img_pad < 0 ? " with no image tokens" : "");
 
+    /* 1 when the checkpoint's tokenizer.json sets model.ignore_merges, and
+     * absent before the key existed; a flag, so anything else is refused */
+    uint32_t ignore_merges = pn_param_u32_or(m, "tok.ignore_merges", 0);
+    if (ignore_merges > 1)
+        pn_die("%s: tok.ignore_merges is %u, and it is 0 or 1", path, ignore_merges);
     m->tok = pn_tok_load((const char *)m->map + m->hdr.tok_off, m->hdr.tok_size,
-                         m->pretok_id);
+                         m->pretok_id, (int)ignore_merges);
     if (pn_tok_vocab_size(m->tok) != m->vocab)
         pn_die("%s: tokenizer has %u tokens, model says %u", path,
                pn_tok_vocab_size(m->tok), m->vocab);

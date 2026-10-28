@@ -81,6 +81,20 @@ def type_of(cfg):
     return type_of_nest(nest(cfg))
 
 
+def proportional_lanes(head_dim, rot_dim):
+    """The lane order that turns transformers' "proportional" rope into core's
+    partial rotary. Proportional rotates pairs (i, i + head_dim/2) for
+    i < rot_dim/2 and leaves the rest; core rotates pairs (i, i + rot_dim/2) of
+    the first rot_dim lanes. So lanes head_dim/2 .. head_dim/2 + rot_dim/2
+    move down to rot_dim/2 .. rot_dim, and the unrotated lanes follow in
+    order. new lane j = old lane perm[j]; q and k both take it, so every
+    attention logit is the same sum in another order. Gemma 4's full layers
+    and LFM3's take it (convert_gemma4_chat_hf, arch_lfm2)."""
+    half, rh = head_dim // 2, rot_dim // 2
+    return (list(range(rh)) + list(range(half, half + rh))
+            + list(range(rh, half)) + list(range(half + rh, head_dim)))
+
+
 class Unsupported(Exception):
     """A RoPE this engine does not build. The converter turns it into the
     SystemExit the user sees; the tests catch it as an exception."""

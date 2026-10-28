@@ -123,6 +123,17 @@ CARDS = {
     "lfm2": {
         "base": {"temperature": 0.3, "min_p": 0.15, "repeat": 1.05},
     },
+    # LFM3's card, "Sampling parameters", gives a row per kind of task:
+    # General (chat, tool use, agents, coding) is temperature 0.1, top_k 50,
+    # repetition penalty 1.1, which its generation_config.json says too, and
+    # Math & STEM is temperature 1.0, top_p 0.95, top_k 20 and no penalty.
+    # The file carries the general row; the task is the user's to know, and
+    # --temp 1 --top-p 0.95 --top-k 20 --repeat 1 says it. The card's
+    # thinking is on by default and it names no row for it, so one set
+    # covers both modes.
+    "lfm3": {
+        "base": {"temperature": 0.1, "top_k": 50, "repeat": 1.1},
+    },
     # The LFM2.5-VL cards are their own again: the 450M's and the 1.6B's
     # "Generation parameters" are temperature 0.1, min_p 0.15, repetition
     # penalty 1.05 (no top-k), the 3B's are temperature 0.2, top_k 50 and no
@@ -244,6 +255,8 @@ def family(arch, chat, name=""):
     if arch == "cohere":
         return "north"
     if arch == "lfm2":
+        if chat == tokblob.CHAT_LFM3:
+            return "lfm3"
         if "-vl-" in hint:
             return "lfm2.5-vl-3b" if "-3b" in hint else "lfm2.5-vl"
         if chat == tokblob.CHAT_LFM2_THINK:

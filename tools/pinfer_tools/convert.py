@@ -396,12 +396,15 @@ def check_carries(wtype, census, path):
 def values_preserved(ggml_type, dst):
     """Did the source's integers survive, or were they decoded and re-rounded?
     Q6_K -> q8_0 involves a rounding, and the percentage printed should say so."""
+    # Q4_0 and Q8_0 to f32 too: an f16 scale times a small integer is exact
+    # in f32, which is how LFM3's head gate, Q4_0 in its QAD file, is kept
     return ((ggml_type == quant.GGML_Q4_K and dst == pnf.Q4_K) or
             (ggml_type == quant.GGML_Q6_K and dst == pnf.Q6_K) or
             (ggml_type == quant.GGML_Q4_K and dst == pnf.Q4_1) or
             (ggml_type == quant.GGML_Q4_0 and dst == pnf.Q4_1) or
             (ggml_type == quant.GGML_Q4_0 and dst == pnf.Q4_0) or
             (ggml_type == quant.GGML_Q8_0 and dst == pnf.Q8_0) or
+            (ggml_type in (quant.GGML_Q4_0, quant.GGML_Q8_0) and dst == pnf.F32) or
             (ggml_type == quant.GGML_F32 and dst == pnf.F32))
 
 
@@ -543,6 +546,23 @@ def tokenizer_from_json(path, n_vocab):
     blob = tokblob.build(n_vocab, id_str, flags, merges, log,
                          sentencepiece=is_sentencepiece_bpe(tj))
     return blob, id_str, pretok_from_json(tj, path)
+
+
+def ignore_merges(b, tokenizer_json, pretok):
+    """tok.ignore_merges, when the BPE model in tokenizer.json sets
+    ignore_merges: a pre-token that is a vocabulary entry is that one token,
+    whatever the merges would make of it (core/tokenizer.c). Written only
+    when set, so a file whose tokenizer does not ask for it is the file it
+    was before the key existed. Gemma's character-level BPE is refused here
+    as the engine refuses it, since no lookup by bytes means the same."""
+    with open(tokenizer_json) as f:
+        if not json.load(f).get("model", {}).get("ignore_merges"):
+            return
+    if pretok == tokblob.PRETOK_GEMMA:
+        raise SystemExit("%s: ignore_merges on a character-level (Gemma) vocabulary,"
+                         " which core/tokenizer.c does not implement" % tokenizer_json)
+    b.u32("tok.ignore_merges", 1)
+    log("  tokenizer: ignore_merges, so a pre-token that is a token is taken whole")
 
 
 def tokenizer_from_gguf(g: Gguf, n_vocab):
@@ -742,12 +762,12 @@ def convert_gguf(path, out_path, opt):
     opt.card = cardmeta.from_gguf(g)
     opt.src_info = cardmeta.from_input(path, [path], log)
     arch = g.arch
-    if arch == "lfm2":
+    if arch in ("lfm2", "lfm3"):
         return convert_lfm2_gguf(g, path, out_path, opt)
     if arch == "qwen35":
         return convert_qwen35_gguf(g, path, out_path, opt)
     if arch not in GGUF_LLAMA_ARCHS:
-        raise SystemExit("%s: GGUF architecture %r — only %s, lfm2 and qwen35 are "
+        raise SystemExit("%s: GGUF architecture %r — only %s, lfm2, lfm3 and qwen35 are "
                          "wired up on the GGUF path. Adding one is a tensor-name map "
                          "and a param block; see arch_lfm2.py for the shape of it, or "
                          "GGUF_LLAMA_ARCHS if it is llama's block under another name."
@@ -1251,6 +1271,7 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     b.f32("rms_eps", eps)
     b.u32("tie_embeddings", 1 if tied else 0)
     b.u32("tok.pretok", pretok)
+    ignore_merges(b, os.path.join(path, "tokenizer.json"), pretok)
     b.u32("tok.chat", chat)
     bos = granite.bos_id(cfg, path) if gran else cfg.get("bos_token_id")
     stops = b.stop_tokens(bos, hf_stop_tokens(cfg, path, id_str))
@@ -1406,6 +1427,7 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
     b.f32("rms_eps", eps)
     b.u32("tie_embeddings", 1 if tied else 0)
     b.u32("tok.pretok", pretok)
+    ignore_merges(b, os.path.join(path, "tokenizer.json"), pretok)
     b.u32("tok.chat", chat)
     log("  chat template: %s" % tokblob.CHAT_NAMES[chat])
     stops = b.stop_tokens(cfg.get("bos_token_id"), hf_stop_tokens(cfg, path, id_str))
@@ -1511,6 +1533,7 @@ def convert_gemma4_hf(path, out_path, opt, cfg, src):
     b.f32("rms_eps", tc.get("rms_norm_eps", 1e-6))
     b.u32("tie_embeddings", 1)         # no head; core binds lm_head to something
     b.u32("tok.pretok", pretok)
+    ignore_merges(b, os.path.join(path, "tokenizer.json"), pretok)
     b.u32("tok.chat", tokblob.CHAT_CHATML)
     b.stop_tokens(tc.get("bos_token_id"), [tc.get("eos_token_id")])
     b.u32("bidirectional", 1)
@@ -1588,19 +1611,6 @@ def _rows_producer(src, name, index, cols, dst_type, scale=1.0, qw=None):
     return produce
 
 
-def proportional_lanes(head_dim, rot_dim):
-    """The lane order that turns transformers' "proportional" rope into core's
-    partial rotary. Proportional rotates pairs (i, i + head_dim/2) for
-    i < rot_dim/2 and leaves the rest; core rotates pairs (i, i + rot_dim/2) of
-    the first rot_dim lanes. So lanes head_dim/2 .. head_dim/2 + rot_dim/2
-    move down to rot_dim/2 .. rot_dim, and the unrotated lanes follow in
-    order. new lane j = old lane perm[j]; q and k both take it, so every
-    attention logit is the same sum in another order."""
-    half, rh = head_dim // 2, rot_dim // 2
-    return (list(range(rh)) + list(range(half, half + rh))
-            + list(range(rh, half)) + list(range(half + rh, head_dim)))
-
-
 def convert_gemma4_chat_hf(path, out_path, opt, cfg, src):
     """Gemma 4 E2B (and E4B, which is the same block wider): the decoder.
 
@@ -1614,7 +1624,7 @@ def convert_gemma4_chat_hf(path, out_path, opt, cfg, src):
         cache of the last earlier layer of its own kind, written here as
         l<i>.kv_from, and its k/v tensors are not written;
       * proportional rope on the full layers, as core's partial rotary after
-        a lane permutation of q and k (proportional_lanes) and theta raised
+        a lane permutation of q and k (rope.proportional_lanes) and theta raised
         to rot_dim/head_dim: 1/theta^(2i/head_dim) = 1/(theta^(rot/head))^(2i/rot);
       * a tied head, so the sqrt(hidden) embedding scale cannot go into the
         table and is the `embed_scale` param, and a final logit softcap
@@ -1659,7 +1669,7 @@ def convert_gemma4_chat_hf(path, out_path, opt, cfg, src):
     if fr.get("rope_type") == "proportional":
         rot_f = 2 * int(fr.get("partial_rotary_factor", 1.0) * hd_f // 2)
     theta_f = fr["rope_theta"] ** (rot_f / hd_f)
-    perm = proportional_lanes(hd_f, rot_f) if rot_f != hd_f else None
+    perm = rope.proportional_lanes(hd_f, rot_f) if rot_f != hd_f else None
 
     max_seq = opt.max_seq or tc.get("max_position_embeddings", 131072)
     name = opt.name or os.path.basename(os.path.normpath(path))
@@ -1682,6 +1692,7 @@ def convert_gemma4_chat_hf(path, out_path, opt, cfg, src):
     if tc.get("final_logit_softcapping"):
         b.f32("logit_softcap", tc["final_logit_softcapping"])
     b.u32("tok.pretok", pretok)
+    ignore_merges(b, os.path.join(path, "tokenizer.json"), pretok)
     chat = chat_id_for("gemma4", "", name, (), template=hf_chat_template(path))
     b.u32("tok.chat", chat)
     log("  chat template: %s" % tokblob.CHAT_NAMES[chat])
@@ -2028,6 +2039,28 @@ def _emit_params(b, params):
         b.f32(k, v) if isinstance(v, float) else b.u32(k, v)
 
 
+def _lfm2_census(plan):
+    """"13 conv + 6 attention + 5 sliding", for the log"""
+    n = [sum(1 for l in range(plan.n_layers) if plan.params["l%d.kind" % l] == k)
+         for k in (arch_lfm2.KIND_CONV, arch_lfm2.KIND_ATTN, arch_lfm2.KIND_SLIDING)]
+    return "%d conv + %d attention" % (n[0], n[1]) + (" + %d sliding" % n[2] if n[2] else "")
+
+
+def _lanes_producer(values, index):
+    """A vector's lanes in a moved order (arch_lfm2's Entry.index), at f32;
+    `values` gives the source's float vector."""
+    return lambda: np.ascontiguousarray(
+        np.asarray(values(), np.float32).reshape(-1)[np.asarray(index)]).tobytes()
+
+
+def _log_lfm3_rope(plan):
+    if plan.lfm3:
+        p = plan.params
+        log("  full rope: %d of %d lanes after the lane move, theta %.6g; sliding: theta "
+            "%.6g, window %d" % (p["rope_dim"], p["head_dim"], p["rope_theta"],
+                                 p.get("rope_theta_sliding", 0.0), p.get("sliding_window", 0)))
+
+
 # Liquid AI's d1 is an LFM2-VL checkpoint post-trained to answer typed
 # questions in one forward pass (core/decide.c). Nothing in its config says
 # so but the class its remote code loads, and nothing in the weights says how
@@ -2124,17 +2157,13 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
     if opt.max_seq:
         plan.params["max_seq_len"] = opt.max_seq
     name = opt.name or cfg.get("_name_or_path") or os.path.basename(os.path.abspath(path))
-    log("%s: %d layers, hidden %d, %d conv + %d attention, vocab %d"
-        % (name, plan.n_layers,
-           plan.params["hidden"],
-           sum(1 for l in range(plan.n_layers)
-               if plan.params["l%d.kind" % l] == arch_lfm2.KIND_CONV),
-           sum(1 for l in range(plan.n_layers)
-               if plan.params["l%d.kind" % l] == arch_lfm2.KIND_ATTN), vocab))
+    log("%s: %d layers, hidden %d, %s, vocab %d"
+        % (name, plan.n_layers, plan.params["hidden"], _lfm2_census(plan), vocab))
+    _log_lfm3_rope(plan)
 
     tok_blob, id_str, pretok = tokenizer_from_json(
         os.path.join(path, "tokenizer.json"), vocab)
-    chat = arch_lfm2.chat_id(hf_chat_template(path))
+    chat = arch_lfm2.chat_id(hf_chat_template(path), plan.lfm3)
     decide = decide_recipe(path, cfg) if vl else None
     b = Build("lfm2", name, opt.wtype, pnf.SRC_BF16, opt)
     _emit_params(b, plan.params)
@@ -2146,6 +2175,7 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
         if not opt.vision_tokens:
             opt.vision_tokens = D1_VISION_TOKENS
     b.u32("tok.pretok", pretok)
+    ignore_merges(b, os.path.join(path, "tokenizer.json"), pretok)
     b.u32("tok.chat", chat)
     bos = arch_lfm2.token_ids(id_str, [arch_lfm2.BOS_NAME])
     eos = arch_lfm2.token_ids(id_str, arch_lfm2.EOS_NAMES)
@@ -2163,8 +2193,17 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
             raise SystemExit("%s: %d elements, expected %dx%d" % (e.src, n, rows, cols))
         ty = opt.pick(e.name, _lfm2_types(e.role, opt), cols)
         dims = (rows, cols) if rows > 1 else (cols,)
-        b.tensor(e.name, ty, dims,
-                 st_producer(src, e.src, rows, cols, ty, flat=True, qw=opt.qw(e.name)))
+        if e.index is not None and rows > 1:
+            prod = _rows_producer(src, e.src, e.index, cols, ty, qw=opt.qw(e.name))
+        elif e.index is not None:
+            if ty != pnf.F32:
+                raise SystemExit("%s: a moved vector is written at f32, not %s"
+                                 % (e.name, pnf.TYPE_NAMES[ty]))
+            prod = _lanes_producer(lambda e=e, cols=cols: src.rows(e.src, 0, 1, cols=cols)[0],
+                                   e.index)
+        else:
+            prod = st_producer(src, e.src, rows, cols, ty, flat=True, qw=opt.qw(e.name))
+        b.tensor(e.name, ty, dims, prod)
     if vl:
         add_lfm2_vision(b, path, opt, cfg, src)
     if not decide:
@@ -2172,24 +2211,39 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
     b.write(out_path, tok_blob)
 
 
+def _gguf_floats(g, t):
+    """A small tensor's values as f32, whatever it is stored as."""
+    return quant.dequantize_ggml(g.rows(t), t.type, t.rows, t.cols).reshape(-1)
+
+
 def convert_lfm2_gguf(g, path, out_path, opt):
     toks = g.kv.get("tokenizer.ggml.tokens")
     vocab = arch_lfm2.real_vocab(token_types=g.kv.get("tokenizer.ggml.token_type"))
-    plan = arch_lfm2.plan_gguf(g, vocab)
+    # LFM3's full layers say how much of the head they rotate here, and
+    # nowhere else (arch_lfm2.gguf_rot_dim)
+    rf = g.by_name.get("rope_freqs.weight")
+    plan = arch_lfm2.plan_gguf(g, vocab, _gguf_floats(g, rf) if rf is not None else None)
     if opt.max_seq:
         plan.params["max_seq_len"] = opt.max_seq
     ft = g.u64("general.file_type", -1)
-    label = {0: "F32", 1: "F16", 2: "Q4_0", 7: "Q8_0", 15: "Q4_K_M"}.get(ft, "GGUF")
+    label = {0: "F32", 1: "F16", 2: "Q4_0", 7: "Q8_0", 15: "Q4_K_M", 18: "Q6_K"}.get(ft, "GGUF")
     name = opt.name or "%s (%s)" % (g.str("general.name", os.path.basename(path)), label)
-    log("%s: %d layers, hidden %d, vocab %d of %d embedding rows"
-        % (name, plan.n_layers, plan.params["hidden"], vocab, len(toks)))
+    log("%s: %d layers, hidden %d, %s, vocab %d of %d embedding rows"
+        % (name, plan.n_layers, plan.params["hidden"], _lfm2_census(plan), vocab, len(toks)))
+    _log_lfm3_rope(plan)
 
     tok_blob, id_str = tokenizer_from_gguf(g, vocab)
-    chat = arch_lfm2.chat_id(g.str("tokenizer.chat_template", ""))
+    chat = arch_lfm2.chat_id(g.str("tokenizer.chat_template", ""), plan.lfm3)
     b = Build("lfm2", name, opt.wtype, pnf.SRC_GGUF, opt)
     _emit_params(b, plan.params)
     pre = g.str("tokenizer.ggml.pre", "lfm2")
     b.u32("tok.pretok", GGUF_PRETOK.get(pre, arch_lfm2.PRETOK_LFM2))
+    # A GGUF does not carry ignore_merges. LFM3's tokenizer.json sets it
+    # (LiquidAI/LFM3-1.7B at 40ebe0aa); llama.cpp's own table sets it for
+    # every "lfm2" pre-tokenizer, LFM2-350M's included, whose tokenizer.json
+    # does not. So the pre name is no evidence, and the architecture decides.
+    if plan.lfm3:
+        b.u32("tok.ignore_merges", 1)
     b.u32("tok.chat", chat)
     bos = arch_lfm2.token_ids(id_str, [arch_lfm2.BOS_NAME])
     eos = arch_lfm2.token_ids(id_str, arch_lfm2.EOS_NAMES)
@@ -2217,8 +2271,14 @@ def convert_lfm2_gguf(g, path, out_path, opt):
                     break
         dims = (rows, cols) if rows > 1 else (cols,)
         census[(t.type, ty)] = census.get((t.type, ty), 0) + 1
-        b.tensor(e.name, ty, dims, gguf_producer(g, t, rows, cols, ty),
-                 values_preserved(t.type, ty))
+        if e.index is not None and rows == 1:
+            # a moved vector (an LFM3 q/k norm), at f32 like every norm
+            prod = _lanes_producer(lambda t=t: _gguf_floats(g, t), e.index)
+        else:
+            # a moved matrix's rows are whole blocks, so the move is a gather
+            # and the source's integers go across unchanged
+            prod = gguf_producer(g, t, rows, cols, ty, index=e.index)
+        b.tensor(e.name, ty, dims, prod, values_preserved(t.type, ty))
     b.gen(gendefaults.resolve("lfm2", chat, name))
     check_carries(opt.wtype, census, path)
     log("  %-5s -> %-5s  tensors" % ("ggml", "pnf"))
@@ -2402,6 +2462,7 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
     b = Build("qwen35", name, opt.wtype, pnf.SRC_BF16, opt)
     _emit_params(b, plan.params)
     b.u32("tok.pretok", pretok)
+    ignore_merges(b, os.path.join(path, "tokenizer.json"), pretok)
     chat = arch_qwen35.chat_id(hf_chat_template(path), name)
     b.u32("tok.chat", chat)
     log("  chat template: %s" % tokblob.CHAT_NAMES[chat])
@@ -2600,6 +2661,7 @@ def convert_cohere_hf(path, out_path, opt, cfg, src):
     b.f32("rms_eps", float(tc["layer_norm_eps"]))      # the LayerNorm's
     b.u32("tie_embeddings", 1)
     b.u32("tok.pretok", pretok)
+    ignore_merges(b, os.path.join(path, "tokenizer.json"), pretok)
     chat = chat_id_for("cohere", "", name, ())
     b.u32("tok.chat", chat)
     log("  chat template: %s" % tokblob.CHAT_NAMES[chat])
@@ -2775,7 +2837,8 @@ def detect_arch(cfg):
         return "gemma4-chat"
     if "spark" in mt or "spark" in archs:
         return "spark"
-    if "lfm2" in mt or "lfm2" in archs:
+    if "lfm2" in mt or "lfm2" in archs or "lfm3" in mt or "lfm3" in archs:
+        # LFM3 is LFM2's block with three switches on (arch_lfm2.py)
         return "lfm2"
     if "qwen3_5" in mt or "qwen3_5" in archs:
         return "qwen35"

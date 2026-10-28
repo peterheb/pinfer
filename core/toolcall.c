@@ -20,7 +20,8 @@
  *            {"name": N, "parameters": {...}}, K2-Horizon's json mode.
  *   tagged   one key at a time in the family's own frame, in any order, each
  *            key once, the end refused until the required ones are written:
- *            Qwen3.5's "<parameter=K>\nV\n</parameter>\n", MiniCPM5's
+ *            Qwen3.5's "<parameter=K>\nV\n</parameter>\n" (LFM3's the same in
+ *            added tokens), MiniCPM5's
  *            <param name="K">V</param>, Spark's <arg_key>K</arg_key>
  *            <arg_value>V</arg_value>, LFM2.5's Python call f(k=V, ...),
  *            Gemma 4's call:f{k:V,...}.
@@ -159,6 +160,19 @@ static const tc_syntax MIMO = {
     .after_close = "", .sep = "",
 };
 
+/* Qwen3.5's frame with every tag an added token - <function=, </function>,
+ * <parameter= and </parameter> as well as the opener and closer - so a raw
+ * string ends at a newline and the </parameter> token; a value that is not a
+ * string is JSON, and two calls have a blank line between them (render_lfm3) */
+static const tc_syntax LFM3 = {
+    .open = "<tool_call>", .close = "</tool_call>",
+    .toks = { "<function=", "</function>", "<parameter=", "</parameter>" },
+    .pre = "\n\001", .name_end = ">\n", .tagged = 1,
+    .key_pre = "\003", .key_end = ">\n", .val_end = "\n\004",
+    .after_val = "\n", .fn_end = "\002\n", .vd = VD_JSON,
+    .after_close = "", .sep = "\n\n",
+};
+
 /* <|tool_call_start|>[f(k='v', n=4), g()]<|tool_call_end|>: Python calls in
  * one list, each value a Python literal - a string in either quote, which the
  * model card writes double and the Jinja replays single (render_lfm2) */
@@ -236,6 +250,7 @@ static const tc_syntax *syntax_of(uint32_t chat_id) {
     case PN_CHAT_CHATML_THINK: case PN_CHAT_CHATML_THINK_ALL: return &MINICPM;
     case PN_CHAT_SPARK: case PN_CHAT_SPARK26: return &SPARK;
     case PN_CHAT_K2: case PN_CHAT_K2_NOBOS: return &K2;
+    case PN_CHAT_LFM3:      return &LFM3;
     default:              return NULL;
     }
 }

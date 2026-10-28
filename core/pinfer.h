@@ -861,7 +861,9 @@ void pn_gated_delta(pn_ctx *c, uint32_t l, const float *q, const float *k,
 
 typedef struct pn_tokenizer pn_tokenizer;
 
-pn_tokenizer *pn_tok_load(const void *blob, size_t size, uint32_t pretok_id);
+/* ignore_merges: the file's tok.ignore_merges, 0 or 1 (core/tokenizer.c) */
+pn_tokenizer *pn_tok_load(const void *blob, size_t size, uint32_t pretok_id,
+                          int ignore_merges);
 void          pn_tok_free(pn_tokenizer *t);
 int      pn_tok_encode(pn_tokenizer *t, const char *text, int32_t bos,
                        int32_t *out, int max_out);     /* bos < 0: none */

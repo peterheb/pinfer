@@ -320,6 +320,8 @@ def main(argv=None):
         arch = _arch_of(a.model)
         if arch == "spark":
             from . import ref_spark as ref_fwd
+        elif arch == "lfm2":
+            from . import ref_lfm2 as ref_fwd
         elif arch in (None, "llama"):
             from . import ref_llama as ref_fwd
         else:

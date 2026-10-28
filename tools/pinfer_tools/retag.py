@@ -34,6 +34,16 @@ def _log(msg):
     print(msg, file=sys.stderr)
 
 
+class _Params:
+    """Just enough of convert's Build for a helper that writes one param."""
+
+    def __init__(self):
+        self.params = []
+
+    def u32(self, key, v):
+        self.params.append(pnf.Param(key, pnf.PARAM_U32, int(v)))
+
+
 def _from_source(src):
     """-> (what the source says about itself, its directory or None). The
     directory is what carries a generation_config.json; a GGUF has none."""
@@ -93,6 +103,15 @@ def run(in_path, out_path, src=None, meta=None, source=None, name=None):
         have = {q.key for q in params}
         params += [pnf.Param(k, pnf.PARAM_U32, v)
                    for k, v in arch_qwen35.image_params(cfg).items() if k not in have]
+    # So is tok.ignore_merges: a file converted before the key existed gains
+    # it from its checkpoint's tokenizer.json, where convert puts it.
+    tj = os.path.join(src_dir, "tokenizer.json") if src_dir else None
+    if tj and os.path.exists(tj) and "tok.ignore_merges" not in p.params:
+        from .convert import ignore_merges
+        b = _Params()
+        ignore_merges(b, tj, p.params.get("tok.pretok", 0))
+        at = next((i + 1 for i, q in enumerate(params) if q.key == "tok.pretok"), len(params))
+        params[at:at] = b.params
 
     print("%s: %s, %s" % (in_path, p.name, p.arch), file=sys.stderr)
     print("  gen defaults: %s" % (gendefaults.describe(gen) or "none for this family"),

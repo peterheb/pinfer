@@ -52,6 +52,16 @@
  * The trailing ByteLevel(use_regex=false) stage every one of these files ends
  * with only performs the byte mapping the converter already undid: a no-op.
  *
+ * A tokenizer.json can also set `ignore_merges` on its BPE model, and Llama
+ * 3, SmolLM3, LFM2.5-2.6B and LFM3 do (the file says so in tok.ignore_merges).
+ * Then a pre-token that is itself a vocabulary entry is that one token, and
+ * the merges are never tried on it. They do not always arrive at it: merging
+ * the best-ranked pair first can take a path that ends in a different split.
+ * LFM3's vocabulary (and LFM2.5-2.6B's) holds 2347 entries that BPE alone
+ * cuts, Llama 3.2's and SmolLM3's 584, " việc" among them (tests/tokcheck.py
+ * --vocab-anyway, on files converted before the key). So bpe() looks the
+ * whole pre-token up first, by its bytes.
+ *
  * LFM2's alternation is the llama-3 one with `\p{N}+` replaced by
  * `\p{N}{1,3}` and the leading digit Split dropped, which looks like the same
  * tokenizer written two ways and is not. A Split ends a piece, and the
@@ -121,6 +131,12 @@ struct pn_tokenizer {
      * open addressing, key cp + 1 (0 = empty) */
     uint32_t *cp_key, *cp_id;
     uint32_t  cp_cap;
+
+    /* ignore_merges: every ordinary token by its bytes, so that a pre-token
+     * that is one is found whole. Open addressing, key id + 1 (0 = empty);
+     * NULL when the file does not ask for it. */
+    uint32_t *whole;
+    uint32_t  whole_cap;
 
     /* first-byte bucket index over added tokens, longest-first within bucket */
     int32_t   added_head[256];
@@ -203,10 +219,58 @@ static int cp_get(const pn_tokenizer *t, uint32_t cp) {
     return -1;
 }
 
-pn_tokenizer *pn_tok_load(const void *blob, size_t size, uint32_t pretok_id) {
+/* FNV-1a over a token's bytes, for the whole-token index. */
+static uint32_t bytes_hash(const uint8_t *b, uint32_t n) {
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < n; i++) h = (h ^ b[i]) * 16777619u;
+    return h;
+}
+
+/* Every ordinary token by its bytes, the first id of any two that spell the
+ * same bytes. Added tokens stay out: the encoder has carved every one of
+ * them out of the text before a pre-token is cut. */
+static void whole_index(pn_tokenizer *t) {
+    uint32_t count = 0;
+    for (uint32_t id = 0; id < t->h->n_vocab; id++)
+        if (!(t->flags[id] & PN_TF_ADDED) && t->offs[id + 1] > t->offs[id]) count++;
+    if (count > UINT32_MAX / 4) pn_die("tokenizer: %u tokens is too many to index", count);
+    t->whole_cap = 1;
+    while (t->whole_cap < count * 2) t->whole_cap <<= 1;
+    t->whole = pn_alloc(pn_size_mul(t->whole_cap, sizeof *t->whole, "tokenizer token index"));
+    for (uint32_t id = 0; id < t->h->n_vocab; id++) {
+        uint32_t n; const uint8_t *b = tok_bytes(t, id, &n);
+        if ((t->flags[id] & PN_TF_ADDED) || !n) continue;
+        uint32_t i = bytes_hash(b, n) & (t->whole_cap - 1);
+        for (;;) {
+            if (!t->whole[i]) { t->whole[i] = id + 1; break; }
+            uint32_t m; const uint8_t *c = tok_bytes(t, t->whole[i] - 1, &m);
+            if (m == n && !memcmp(b, c, n)) break;
+            i = (i + 1) & (t->whole_cap - 1);
+        }
+    }
+}
+
+/* The token that is exactly these bytes, or -1. */
+static int32_t whole_get(pn_tokenizer *t, const char *s, int n) {
+    uint32_t i = bytes_hash((const uint8_t *)s, (uint32_t)n) & (t->whole_cap - 1);
+    while (t->whole[i]) {
+        uint32_t m; const uint8_t *b = tok_bytes(t, t->whole[i] - 1, &m);
+        if (m == (uint32_t)n && !memcmp(b, s, (size_t)n)) return (int32_t)(t->whole[i] - 1);
+        i = (i + 1) & (t->whole_cap - 1);
+    }
+    return -1;
+}
+
+pn_tokenizer *pn_tok_load(const void *blob, size_t size, uint32_t pretok_id,
+                          int ignore_merges) {
     const pn_tok_hdr *h = blob;
     if (size < sizeof *h || h->magic != PN_TOK_MAGIC) pn_die("bad tokenizer blob");
     if (pretok_id >= PN_PRETOK_COUNT) pn_die("unknown pre-tokenizer flavour %u", pretok_id);
+    /* Gemma's BPE starts from characters and its pool spells U+2581 as a
+     * space, so a lookup by bytes would answer for different text. No Gemma
+     * tokenizer.json sets the flag, and a file that does is refused. */
+    if (ignore_merges && pretok_id == PN_PRETOK_GEMMA)
+        pn_die("ignore_merges on a character-level (Gemma) vocabulary");
     pn_tokenizer *t = pn_alloc(sizeof *t);
     t->h      = h;
     t->pretok = pretok_id;
@@ -225,6 +289,7 @@ pn_tokenizer *pn_tok_load(const void *blob, size_t size, uint32_t pretok_id) {
         if (n == 1 && t->byte_id[b[0]] < 0) t->byte_id[b[0]] = (int32_t)id;
     }
     if (pretok_id == PN_PRETOK_GEMMA) cp_index(t);
+    if (ignore_merges) whole_index(t);
     /* Not every vocabulary covers all 256 bytes: SmolLM2 drops 21 of them
      * (six unused C0 controls and the byte values that cannot begin a
      * well-formed UTF-8 sequence). A vocabulary with an <unk> spends it on
@@ -263,7 +328,8 @@ pn_tokenizer *pn_tok_load(const void *blob, size_t size, uint32_t pretok_id) {
 
 void pn_tok_free(pn_tokenizer *t) {
     if (!t) return;
-    free(t->mk); free(t->mv); free(t->added_next); free(t->cp_key); free(t->cp_id); free(t);
+    free(t->mk); free(t->mv); free(t->added_next); free(t->cp_key); free(t->cp_id);
+    free(t->whole); free(t);
 }
 
 uint32_t pn_tok_vocab_size(pn_tokenizer *t) { return t->h->n_vocab; }
@@ -623,9 +689,18 @@ static void try_pair(enc_state *e, int32_t l, int32_t r) {
 
 static void bpe_merge(enc_state *e, int n);
 
-/* The last stage of every flavour: BPE over one pre-token's bytes. */
+/* The last stage of every flavour: BPE over one pre-token's bytes, unless
+ * the file has ignore_merges and the pre-token is a token. */
 static void bpe(enc_state *e, const char *s, int n) {
     if (n <= 0) return;
+    if (e->t->whole) {
+        int32_t id = whole_get(e->t, s, n);
+        if (id >= 0) {
+            if (e->n < e->max) e->out[e->n] = id;
+            e->n++;
+            return;
+        }
+    }
 
     if (n + 1 > e->sym_cap) {
         e->sym_cap = n + 1;
