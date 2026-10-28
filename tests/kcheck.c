@@ -1109,12 +1109,18 @@ static void check_conv_silu(uint32_t C, uint32_t K, uint32_t T) {
     pn_k_conv_silu(split, x, st, 1, w, state, C, K, cut, C);
     pn_k_conv_silu(split + C, x + st, st, T - 1, w, state, C, K, 0, C);
     for (size_t i = 0; i < (size_t)T * C; i++) check("conv_silu split", split[i], want[i], amax);
-    /* and to the bit against the whole run, since a thread's share must not
-     * move a channel's bits. Here the first three channels take the tail
-     * past the last group of four, where the whole run puts them in a group.
-     * A tail that summed its taps as two roundings, where a group's vfmaq
-     * makes one, passed the tolerance above and still moved Qwen3.5-0.8B's
-     * logits with the thread count (backend/neon-dp/CLIMB.md, 2026-10-27). */
+    /* and to the bit against the whole run, with the channels in those two
+     * pieces at every position, as threads take them: a thread's share must
+     * not move a channel's bits. The first three channels take the tail past
+     * the last group of four, where the whole run puts them in a group. A
+     * tail that summed its taps as two roundings, where a group's vfmaq makes
+     * one, passed the tolerance above and still moved Qwen3.5-0.8B's logits
+     * with the thread count (backend/neon-dp/CLIMB.md, 2026-10-27). It has to
+     * be every position: at the first the carry is zero, every tap adds an
+     * exact zero, and one rounding and two give the same bits. */
+    memset(state, 0, (size_t)(K - 1) * C * sizeof(float));
+    pn_k_conv_silu(split, x, st, T, w, state, C, K, 0, cut);
+    pn_k_conv_silu(split, x, st, T, w, state, C, K, cut, C);
     for (size_t i = 0, n = 0; i < (size_t)T * C && n < 5; i++)
         if (memcmp(&split[i], &out[i], sizeof(float))) {
             printf("  FAIL conv_silu split bits [t %zu ch %zu]: %.9g vs %.9g\n",

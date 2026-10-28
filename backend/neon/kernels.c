@@ -1620,7 +1620,11 @@ void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
         for (uint32_t t = 0; t < T; t++) {
             float cur = x[(size_t)t * stride + ch];
             float y = wc[K - 1] * cur;
-            for (uint32_t r = 0; r + 1 < K; r++) y += wc[r] * hist[r];
+            /* fmaf, as the group's vfmaq does: whether a channel is summed
+             * here or in a group depends on where its thread's share ends,
+             * and -ffp-contract=fast leaves which product fuses to the
+             * compiler (tests/kcheck.c, the conv's split). */
+            for (uint32_t r = 0; r + 1 < K; r++) y = fmaf(wc[r], hist[r], y);
             out[(size_t)t * C + ch] = y * (1.0f / (1.0f + expf(-y)));
             for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
             if (K > 1) hist[K - 2] = cur;

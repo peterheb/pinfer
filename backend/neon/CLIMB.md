@@ -5811,3 +5811,21 @@ pinfer prints them; MiB and kB are `/proc`'s, and its kB is KiB.
 - The 32 MiB edge costs the 350M its sketch as it ships, even on a run as
   short as bench's: 8.30 tok/s of prose against 9.70 on the build that
   always builds the sketch, which took at most 4 faults.
+
+# 2026-10-27 — the conv's scalar tail as fmaf
+
+Not a speed change. tests/kcheck.c's conv case now holds a split of the
+channels, run at every position, to the whole run bit for bit
+(backend/neon-dp/CLIMB.md, the same date, says why its first form could
+not fail). On the Spark, with the tail as it stood (`y += w[r] * hist[r]`
+under -ffp-contract=fast), gcc 13's build failed it, 3 values, the same
+pattern as avx2's gcc 15 down to its first value (backend/avx2/CLIMB.md,
+the same date);
+clang 18's passed. With the tail as `fmaf(w[r], hist[r], y)`, which is
+the group's vfmaq one channel at a time, both pass.
+
+The engine had been lucky, as avx2's was: gcc 13's pinfer, neon backend,
+writes Qwen3.5-0.8B's paragraph logits as c9851b3d2f011da8 at -t 1, 2, 4
+and 8, with the old tail and with fmaf. Measured on the Spark's X925 and
+A725 cores, not on a Pi 4 or a Pi 3. Not timed: the tail is a few channels
+of a thread's piece.

@@ -12327,3 +12327,20 @@ glibc's for some bases. Both of the Mac's gaps are core/libm.h's to close
 a reason. tests/kcheck.c now holds the conv's
 split to the whole run bit for bit, and check-det runs Qwen3.5-0.8B, whose
 twenty logits runs take 29 s on pi5a and 8 s on the desktop.
+
+# 2026-10-27 — kcheck's conv split, at every position
+
+The bit-exact split check that went in with c could not fail. It compared
+the run split as one position over two pieces of channels, then the other
+positions over all of them, against the whole run. At the first position
+the carry is zero, so every tap but the current one adds an exact zero and
+one rounding or two give the same bits; at the others the channels were
+split as in the whole run. On the Spark (gcc 13), the conv's tail put back
+as `y += w[r] * hist[r]` under -ffp-contract=off passed it.
+
+It now runs both pieces of channels over every position. On the Spark,
+gcc 13 and clang 18: c's tree passes, 0 failures; with the old tail put
+back it fails 14 values on each, first at position 1 of channel 0. The
+same check found the avx2 and neon tails split-dependent in kcheck's own
+builds (their CLIMB.md, the same date), though not in their pinfer
+builds.

@@ -2861,3 +2861,30 @@ compare in kind and not in number.
   decodes those files 2-4% faster than the avx512vnni object does on the
   c8i. Which order is the fast one, and why, is open, and it decides the
   avx512vnni object's decode there too.
+
+# 2026-10-27 — the conv's scalar tail as fmaf
+
+Not a speed change. tests/kcheck.c's conv case now holds a split of the
+channels, run at every position, to the whole run bit for bit (its first
+form split them at the first position only, where the zero carry makes
+every tap but the current one add an exact zero, and it could not fail;
+backend/neon-dp/CLIMB.md, the same date). On the desktop (gcc 15, -mavx2
+-mfma -mf16c, -ffp-contract=fast, LTO) it failed 8 values over the three
+cases, each one or two ulps and none at a position before K - 1, the
+first whose taps all read real history.
+
+The tail past the last group of eight summed `y = w[K-1] * cur`, then
+`y += w[r] * hist[r]`, and left the fusing to the compiler. In kcheck's
+link of this file gcc fused `w[K-1] * cur` into the first add and rounded
+`w[0] * hist[0]` alone; the group's `_mm256_fmadd_ps` rounds `w[K-1] *
+cur` alone and fuses `w[0] * hist[0]`. In pinfer's link of the same source
+gcc fused as the group does for K = 4, and for wider convolutions than
+Qwen3.5's it summed some products as vectors, without fusing. So whether a channel's bits depended on
+where a thread's share ended was decided by the link, not the source.
+
+`fmaf(w[r], hist[r], y)` in the tail. kcheck: 0 failures. Qwen3.5-0.8B's
+logits on the 1,226-byte paragraph, pinfer before and after:
+9bc86e6d9193fde8 at -t 1, 2, 3, 5, 8, 16 and 32 in both. No bits move:
+pinfer's link already fused as the group does at Qwen3.5's K = 4, and at
+-t 1 its 6,144 channels leave no tail. Not timed: the tail is the channels
+past a multiple of eight in a thread's piece, a few channels a piece.

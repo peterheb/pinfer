@@ -841,7 +841,13 @@ void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
         for (uint32_t t = 0; t < T; t++) {
             float cur = x[(size_t)t * stride + ch];
             float y = wc[K - 1] * cur;
-            for (uint32_t r = 0; r + 1 < K; r++) y += wc[r] * hist[r];
+            /* fmaf, as the group's _mm256_fmadd_ps does: whether a channel is
+             * summed here or in a group depends on where its thread's share
+             * ends. Left to -ffp-contract=fast, gcc 15 fused w[K-1] * cur
+             * into the first add in kcheck's link of this file and w[0] *
+             * hist[0] in pinfer's, so the same source was split-proof in one
+             * and not the other (tests/kcheck.c, the conv's split). */
+            for (uint32_t r = 0; r + 1 < K; r++) y = fmaf(wc[r], hist[r], y);
             out[(size_t)t * C + ch] = pn_silu1(y);
             for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
             if (K > 1) hist[K - 2] = cur;
