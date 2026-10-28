@@ -101,8 +101,7 @@ int main(int argc, char **argv) {
 
         /* the command line's defaults: the file's own repeat penalty where it
          * has one, and none in JSON mode, which repeats its keys by design */
-        pn_sampler_cfg sc = { .temperature = temp, .top_p = 0.95f,
-                              .repeat_last_n = 256, .seed = seed };
+        pn_sampler_cfg sc = { .temperature = temp, .top_p = 0.95f, .seed = seed };
         sc.repeat_penalty = pn_gen_default(&m, thinking, "repeat", 1.0f, NULL);
 
         double ms[32];

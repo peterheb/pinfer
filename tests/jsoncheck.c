@@ -425,7 +425,7 @@ static int answer(pn_model *m, pn_ctx *c, pn_json_mode *jm, const char *prompt,
      * doing the work, not the distribution, and not so hot that a 360M model
      * answers "1.0" to a question about fruit. */
     pn_sampler_cfg sc = { .temperature = 1.0f, .top_p = 0.95f, .repeat_penalty = 1.0f,
-                          .repeat_last_n = 0, .seed = seed };
+                          .seed = seed };
     pn_chat *ch = pn_chat_new(m->chat_id);
     /* The mask decides what is *possible*, and a 350M model asked for fruit
      * without this writes the JSON number 1.1, because "1." was how it meant

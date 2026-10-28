@@ -37,16 +37,22 @@ longer than its buffer comes out as written. `make check-md-sanitize` runs it
 under ASan and UBSan.
 
 **`samplecheck.c`** — the sampler (`core/sampler.c`). The repetition penalty
-on its own, as an equality: each id in the window moves once, however often
-it is there. Then `sample/golden.txt`, sixteen cases of a logit vector, a
-history and settings with the distribution transformers draws from for
-them, written by `sampleref.py` with transformers' own processors (vLLM's
-formula for the presence penalty, which transformers lacks). Five model
-cards' settings, the cases where pinfer's search goes past the 1024 most
-likely, masked ids and greedy. Each must give the same candidates, each
+on its own, as an equality: each id in the context moves once, however often
+it is there, a new answer keeps the context and starts the presence
+penalty's ids over, and a new conversation starts both over. Then
+`sample/golden.txt`, nineteen cases of a logit vector, a prompt, an answer
+so far and settings with the distribution transformers draws from for them,
+written by `sampleref.py` with transformers' own processors (vLLM's formula
+for the presence penalty, which transformers lacks). Five model cards'
+settings, the cases where pinfer's search goes past the 1024 most likely,
+masked ids, greedy, and a prompt the repetition penalty counts and the
+presence penalty does not. Each must give the same candidates, each
 probability within 2e-5, and 500 of pn_sample's draws that all land on
 them. With the cut as it was before 2026-10-28, top_p against the whole
-vocabulary and no widening past the 1024, six of the sixteen fail.
+vocabulary and no widening past the 1024, six of the first sixteen fail;
+with the repetition penalty over the last 256 tokens generated, as it was
+until the same day, the three cases with a prompt or an id 400 tokens back
+fail.
 
 ## Pictures: Pillow, and no model
 

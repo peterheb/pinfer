@@ -468,6 +468,9 @@ static void look_commit(pn_gen *g) {
 void pn_gen_finish(pn_gen *g) { look_commit(g); }
 
 void pn_gen_history(pn_gen *g, const int32_t *toks, int n) {
+    /* what the repetition penalty counts is everything the context holds,
+     * this as much as the prompt (pn_sampler_context) */
+    pn_sampler_context(g->samp, toks, n);
     pn_look *L = g->lk;
     if (!L) return;
     L->hist_n = 0;
@@ -518,6 +521,7 @@ pn_gen *pn_gen_new(pn_ctx *c, pn_sampler *s, int max_tokens, int keep_logits) {
     pn_gen *g = pn_alloc(sizeof *g);
     g->ctx = c;
     g->samp = s;
+    pn_sampler_answer(s);      /* a generator is one answer */
     g->max_tokens = max_tokens;
     if (keep_logits) {
         /* one vector per token a step can return; a vocabulary is up to a
@@ -566,6 +570,7 @@ int pn_gen_prompt(pn_gen *g, const int32_t *toks, int n) {
     g->ctx->panel_order = 0;
     g->ms_prefill += pn_time_ms() - t0;
     g->n_prompt += n;
+    pn_sampler_context(g->samp, toks, n);
     for (int i = 0; i < n; i++) look_push(g, toks[i]);
     return n;
 }
@@ -654,8 +659,9 @@ static int32_t draw(pn_gen *g, float *logits, int *data) {
     if (tools_none(g) && pn_tool_mode_opener(g->tm) >= 0) logits[pn_tool_mode_opener(g->tm)] = -INFINITY;
     /* No repetition penalty inside a reasoning block. Reasoning repeats its
      * own words by nature (a plan is restated, a budget re-added), and a
-     * penalty over the last 256 tokens pushes a reasoner off its own thread
-     * rather than off a loop: 8 open prompts x 2 seeds, cap 3000, 2026-10-18.
+     * penalty there pushed a reasoner off its own thread rather than off a
+     * loop, as the penalty was counted on 2026-10-18 (over the last 256
+     * generated tokens, once per occurrence): 8 open prompts x 2 seeds, cap 3000.
      * LFM2.5-2.6B at its card's 1.1 hit the cap in 9 of 16 runs with 4
      * blocks never closed (avx2); the same penalty held inside the block, 1
      * cap and 0 unclosed, and a blanket 1.05 (the old engine default) 0 and 0.

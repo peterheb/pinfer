@@ -10,10 +10,11 @@ over the history, then temperature, top_k, top_p and min_p, each only where
 generate() would add it. transformers has no presence penalty, so the one
 here is vLLM's (model_executor/layers/utils.py, apply_penalties): a flat
 subtraction from every id the output holds, after the repetition penalty
-and before the temperature. The history stands for the generated tokens,
-all of which both penalties see in vLLM, and every history here is shorter
-than pinfer's 256-token window. A temperature of 0 is generate()'s greedy
-search, where the penalties run and no warper does.
+and before the temperature. A case's prompt is what the context holds before
+the answer and its history the answer so far: transformers' repetition
+penalty counts both (they are its input_ids), and vLLM's presence penalty
+only the answer. A temperature of 0 is generate()'s greedy search, where the
+penalties run and no warper does.
 
 The answer is the distribution a draw is taken from: every id left with a
 probability above zero, and that probability, from torch's float32 softmax.
@@ -28,6 +29,7 @@ The file is a line a field, a case at a time:
     case <what it is for>
     cfg <temperature> <top_p> <top_k> <min_p> <repetition> <presence>
     logits <V> <value or value*count> ...
+    prompt <id> ...
     hist <id> ...
     want <n> <id:p or first-last:p> ...
 """
@@ -43,11 +45,11 @@ from transformers.generation.logits_process import (
 MARGIN = 1e-4
 
 
-def reference(logits, hist, temp, top_p, top_k, min_p, repeat, presence):
+def reference(logits, prompt, hist, temp, top_p, top_k, min_p, repeat, presence):
     """-> (ids, probabilities), ids ascending, every probability above 0."""
     scores = torch.tensor(np.asarray(logits, dtype=np.float32)).unsqueeze(0)
-    ids = torch.tensor([list(hist)], dtype=torch.long)
-    if repeat != 1.0 and hist:
+    ids = torch.tensor([list(prompt) + list(hist)], dtype=torch.long)
+    if repeat != 1.0 and ids.shape[1]:
         scores = RepetitionPenaltyLogitsProcessor(penalty=repeat)(ids, scores)
     if presence != 0.0 and hist:
         seen = torch.zeros_like(scores, dtype=torch.bool)
@@ -126,13 +128,14 @@ def normal(V, sd, seed):
 
 
 def case(what, logits, hist=(), temp=1.0, top_p=1.0, top_k=0, min_p=0.0, repeat=1.0,
-         presence=0.0):
+         presence=0.0, prompt=()):
     logits = np.asarray(logits, dtype=np.float32)
-    ids, ps = reference(logits, hist, temp, top_p, top_k, min_p, repeat, presence)
+    ids, ps = reference(logits, prompt, hist, temp, top_p, top_k, min_p, repeat, presence)
     print("case %s" % what)
     print("cfg %s %s %d %s %s %s" % (f32(temp), f32(top_p), top_k, f32(min_p), f32(repeat),
                                      f32(presence)))
     print("logits %d %s" % (len(logits), " ".join(runs(list(logits)))))
+    print("prompt %s" % " ".join(str(t) for t in prompt))
     print("hist %s" % " ".join(str(t) for t in hist))
     print("want %d %s" % (len(ids), " ".join(ranges(ids, ps))))
 
@@ -155,6 +158,21 @@ def main():
     # history three times and id 1 once, and each moves once.
     case("repetition 2 on both signs, an id seen three times and one seen once",
          [3.0, -2.0, 1.5, -0.5, 4.0, -6.0, 0.75, -1.25], hist=(0, 1, 0, 0), repeat=2.0)
+
+    # What each penalty counts: the repetition penalty the prompt and the
+    # answer, every id once however far back, and the presence penalty the
+    # answer alone.
+    small = [0.5, 1.0, 2.0, -1.0, 0.0, 3.0, 2.9, -2.0, 1.5, 2.85, 0.0, 0.2,
+             -0.5, 2.0, 1.0, 0.1]
+    case("repetition 1.3 over the prompt and the answer, presence 0.5 over the answer",
+         small, prompt=(2, 5, 5, 9, 12, 3), hist=(5, 7, 7), repeat=1.3, presence=0.5)
+    case("a prompt and no answer yet: repetition 1.2 moves the prompt's ids, presence 1 none",
+         small, prompt=(5, 6, 9, 13), repeat=1.2, presence=1.0)
+    lg = normal(512, 1.5, 8)
+    best = int(np.argmax(lg))
+    rest = [int(i) for i in np.argsort(lg)[:40]]
+    case("no window: the best id, 400 tokens back, still moves at repetition 1.5",
+         lg, hist=tuple([best] + [rest[i % 40] for i in range(399)]), top_k=40, repeat=1.5)
 
     # Cards as they ship (README, the sampling table), on vocabularies of
     # random logits with a history among the likely ids.

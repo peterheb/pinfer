@@ -881,9 +881,8 @@ typedef struct {
     float    temperature, top_p;
     int      top_k;
     float    min_p;            /* drop p < min_p * p_max after temperature; 0 = off */
-    float    repeat_penalty;
-    int      repeat_last_n;
-    float    presence_penalty; /* subtracted from every token already generated */
+    float    repeat_penalty;   /* once on every id the context holds */
+    float    presence_penalty; /* subtracted from every token the answer holds */
     uint64_t seed;
 } pn_sampler_cfg;
 
@@ -898,7 +897,7 @@ void        pn_sampler_free(pn_sampler *s);
  * is how far the sampler may lower a logit before it weighs it. */
 float pn_sampler_tail_temp(const pn_sampler *s, float *repeat, float *presence);
 
-/* While `hold` is set the repetition penalty is not applied; the history
+/* While `hold` is set the repetition penalty is not applied; the context
  * keeps filling, so the answer that follows is penalised against the
  * reasoning it just wrote, as it would be anywhere else. The tail bound above
  * keeps reporting the configured penalty, which is the worst case the head's
@@ -911,12 +910,18 @@ int32_t     pn_sample(pn_sampler *s, float *logits);
  * change `logits` in place, as in pn_sample. tests/samplecheck.c holds it to
  * transformers. */
 uint32_t    pn_sampler_dist(pn_sampler *s, float *logits, int32_t *id, float *p, uint32_t cap);
+/* What each penalty counts, as vLLM counts it. pn_sampler_context is what
+ * the context holds before the answer - the prompt, a chat's earlier turns -
+ * which the repetition penalty counts and the presence penalty does not.
+ * pn_sampler_accept is a token of the answer, which both count. A new answer
+ * (pn_sampler_answer, which pn_gen_new calls) leaves the context's ids where
+ * they are and starts the presence penalty's over; a new conversation
+ * (pn_sampler_reset) starts both over. core/generate.c hands the context over
+ * from pn_gen_prompt and pn_gen_history. */
+void        pn_sampler_context(pn_sampler *s, const int32_t *toks, int n);
 void        pn_sampler_accept(pn_sampler *s, int32_t tok);
-/* Undo up to PN_CHUNK accepts: both the repetition ring and the presence
- * counts return to what they were at the mark. Speculative decoding drafts a
- * few tokens, accepts them, and takes back the ones the verify step rejects. */
-void        pn_sampler_mark(pn_sampler *s);
-void        pn_sampler_rewind(pn_sampler *s);
+void        pn_sampler_answer(pn_sampler *s);
+void        pn_sampler_reset(pn_sampler *s);
 
 /* Shared by `logits`, `--show-top` and the server's logprobs: the top-k of a
  * logit vector with log-probabilities. `idx`/`logp` get k entries, best first.

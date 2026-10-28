@@ -241,8 +241,7 @@ static opts default_opts(void) {
     opts o = {
         .ctx = 0, .n_predict = -1, .stats = 1, .warm = 1, .top = 10,
         .steer_scale = 1.0f, .draft = PN_DRAFT_DEFAULT,
-        .samp = { .temperature = 0.7f, .top_p = 0.95f, .repeat_penalty = 1.0f,
-                  .repeat_last_n = 256 },
+        .samp = { .temperature = 0.7f, .top_p = 0.95f, .repeat_penalty = 1.0f },
     };
     return o;
 }
@@ -279,9 +278,9 @@ static void usage(void) {
 "  --top-p F   nucleus sampling (default 0.95)\n"
 "  --top-k N   top-k cutoff (default off)\n"
 "  --min-p F   drop anything under F times the best token (default off)\n"
-"  --repeat F  repetition penalty over the last 256 tokens, outside a\n"
-"              reasoning block (default 1.0, off)\n"
-"  --presence F  penalty on every token generated so far (default 0)\n"
+"  --repeat F  repetition penalty on every id the prompt and the answer\n"
+"              hold, outside a reasoning block (default 1.0, off)\n"
+"  --presence F  penalty on every token of the answer so far (default 0)\n"
 "  --seed N    RNG seed\n"
 "  --system TEXT  a system turn ahead of the conversation\n"
 "  --raw       feed the prompt verbatim, no chat template\n"
@@ -1059,6 +1058,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             if (line[0] == '/') {
                 if (!strcmp(line, "/new") || !strcmp(line, "/reset") || !strcmp(line, "/clear")) {
                     pn_chat_reset(ch); pn_ctx_reset(c); first = 1; r.hist_n = 0;
+                    pn_sampler_reset(s);   /* the penalties' context goes with it */
                     fprintf(stderr, "[new conversation]\n");
                     continue;
                 }
@@ -1657,8 +1657,7 @@ static int cmd_bench(int argc, char **argv) {
         memcpy(lt + ln, lt + bos, (size_t)lead * sizeof(int32_t));
         ln += lead;
 
-        pn_sampler_cfg sc = { .temperature = 0.0f, .top_p = 1.0f,
-                              .repeat_penalty = 1.0f, .repeat_last_n = 0 };
+        pn_sampler_cfg sc = { .temperature = 0.0f, .top_p = 1.0f, .repeat_penalty = 1.0f };
         pn_sampler *ls = pn_sampler_new(&sc, m.vocab);
         pn_ctx_reset(c);
         pn_gen *g = pn_gen_new(c, ls, n_lk, 0);

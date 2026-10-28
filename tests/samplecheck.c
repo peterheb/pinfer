@@ -2,7 +2,7 @@
  *
  *     ./tests/samplecheck [tests/sample/golden.txt]
  *
- * First the repetition penalty on its own: every id in the window moves its
+ * First the repetition penalty on its own: every id in the context moves its
  * logit once - divided by the penalty when the logit is positive, multiplied
  * when it is negative - however many times the id is there, and an id that
  * is not there keeps its logit (core/sampler.c, pn_sample, says why once and
@@ -11,9 +11,14 @@
  * value exact in binary, so each comparison is an equality, and an id
  * penalised three times instead of once reads 8 times smaller, not 2.
  *
+ * Then what pn_sampler_answer and pn_sampler_reset stand for: an answer
+ * closed by pn_sampler_answer is context to the next one, the same as a
+ * prompt that holds it, and a reset sampler is a new one. Compared as whole
+ * distributions, bit for bit.
+ *
  * Then, with the table named, the whole distribution a draw is taken from,
  * pn_sampler_dist's, against what transformers makes of the same logits,
- * history and settings (tests/sampleref.py wrote the table and says how):
+ * prompt, answer and settings (tests/sampleref.py wrote the table and says how):
  * the same candidates, each probability within 2e-5 of transformers'. Model
  * cards' settings among them, and the cases where pinfer's search goes past
  * the 1024 most likely. And on each, 500 draws of pn_sample itself, none of
@@ -35,7 +40,7 @@ static int g_bad;
 static void penalty_once(const char *what, int32_t three, int32_t once, int32_t never) {
     static const float logit[V] = { 3.0f, -2.0f, 1.5f, -0.5f, 4.0f, -6.0f, 0.75f, -1.25f };
     pn_sampler_cfg cfg = { .temperature = 0.0f, .top_p = 1.0f, .repeat_penalty = 2.0f,
-                           .repeat_last_n = 8, .presence_penalty = 0.0f, .seed = 1 };
+                           .presence_penalty = 0.0f, .seed = 1 };
     pn_sampler *s = pn_sampler_new(&cfg, V);
     const int32_t hist[] = { three, once, three, three };    /* interleaved */
     for (size_t i = 0; i < sizeof hist / sizeof *hist; i++) pn_sampler_accept(s, hist[i]);
@@ -56,6 +61,48 @@ static void penalty_once(const char *what, int32_t three, int32_t once, int32_t 
     pn_sampler_free(s);
 }
 
+/* The distribution of `s` over penalty_once's logits, ids and probabilities. */
+static uint32_t dist_of(pn_sampler *s, int32_t *id, float *p) {
+    static const float logit[V] = { 3.0f, -2.0f, 1.5f, -0.5f, 4.0f, -6.0f, 0.75f, -1.25f };
+    float l[V];
+    memcpy(l, logit, sizeof l);
+    return pn_sampler_dist(s, l, id, p, V);
+}
+
+static void answer_and_reset(void) {
+    pn_sampler_cfg cfg = { .temperature = 1.0f, .top_p = 1.0f, .repeat_penalty = 1.3f,
+                           .presence_penalty = 0.7f, .seed = 1 };
+    const int32_t prompt[] = { 1, 2 }, first[] = { 3, 4 }, second[] = { 4, 6 };
+    const int32_t both[] = { 1, 2, 3, 4 };
+    pn_sampler *a = pn_sampler_new(&cfg, V), *b = pn_sampler_new(&cfg, V),
+               *c = pn_sampler_new(&cfg, V);
+    /* a: an answer, then the next; b: the first answer as prompt; c: a reset first */
+    pn_sampler_context(a, prompt, 2);
+    for (int i = 0; i < 2; i++) pn_sampler_accept(a, first[i]);
+    pn_sampler_answer(a);
+    pn_sampler_context(b, both, 4);
+    pn_sampler_accept(c, 5); pn_sampler_accept(c, 7); pn_sampler_context(c, first, 2);
+    pn_sampler_reset(c);
+    pn_sampler_context(c, both, 4);
+    for (int i = 0; i < 2; i++) {
+        pn_sampler_accept(a, second[i]);
+        pn_sampler_accept(b, second[i]);
+        pn_sampler_accept(c, second[i]);
+    }
+    int32_t ia[V], ib[V], ic[V];
+    float pa[V], pb[V], pc[V];
+    uint32_t na = dist_of(a, ia, pa), nb = dist_of(b, ib, pb), nc = dist_of(c, ic, pc);
+    if (na != nb || memcmp(ia, ib, na * sizeof *ia) || memcmp(pa, pb, na * sizeof *pa)) {
+        printf("FAIL an answer closed by pn_sampler_answer is not the next one's context\n");
+        g_bad++;
+    }
+    if (nc != nb || memcmp(ic, ib, nc * sizeof *ic) || memcmp(pc, pb, nc * sizeof *pc)) {
+        printf("FAIL pn_sampler_reset leaves something of what came before\n");
+        g_bad++;
+    }
+    pn_sampler_free(a); pn_sampler_free(b); pn_sampler_free(c);
+}
+
 /* ---------------------------------------------------------------- table -- */
 
 typedef struct {
@@ -63,8 +110,8 @@ typedef struct {
     pn_sampler_cfg cfg;
     uint32_t       n;            /* the vocabulary */
     float         *logits;
-    int32_t       *hist;
-    int            n_hist;
+    int32_t       *prompt, *hist;
+    int            n_prompt, n_hist;
     float         *want;         /* transformers' probability per id, 0 = none */
     uint32_t       n_want;
 } tcase;
@@ -108,14 +155,16 @@ static void parse_logits(tcase *c, char *p) {
     }
 }
 
-static void parse_hist(tcase *c, char *p) {
-    c->hist = malloc((strlen(p) / 2 + 1) * sizeof *c->hist);
-    c->n_hist = 0;
+/* A line of ids, the prompt's or the answer's */
+static int32_t *parse_ids(char *p, int *n) {
+    int32_t *ids = malloc((strlen(p) / 2 + 1) * sizeof *ids);
+    *n = 0;
     for (char *e;; p = e) {
         long t = strtol(p, &e, 10);
         if (e == p) break;
-        c->hist[c->n_hist++] = (int32_t)t;
+        ids[(*n)++] = (int32_t)t;
     }
+    return ids;
 }
 
 static void parse_want(tcase *c, char *p) {
@@ -143,6 +192,7 @@ static void run(const tcase *c) {
     float *p = malloc(c->n * sizeof *p), *l = malloc(c->n * sizeof *l);
     float *got = calloc(c->n, sizeof *got);
     pn_sampler *s = pn_sampler_new(&c->cfg, c->n);
+    pn_sampler_context(s, c->prompt, c->n_prompt);
     for (int i = 0; i < c->n_hist; i++) pn_sampler_accept(s, c->hist[i]);
 
     memcpy(l, c->logits, c->n * sizeof *l);
@@ -208,13 +258,14 @@ static int table(const char *path) {
             if (e == p) die("cfg");
         }
         c.cfg = (pn_sampler_cfg){ .temperature = v[0], .top_p = v[1], .top_k = (int)v[2],
-                                  .min_p = v[3], .repeat_penalty = v[4], .repeat_last_n = 256,
+                                  .min_p = v[3], .repeat_penalty = v[4],
                                   .presence_penalty = v[5], .seed = 1 };
         parse_logits(&c, field(&at, "logits"));
-        parse_hist(&c, field(&at, "hist"));
+        c.prompt = parse_ids(field(&at, "prompt"), &c.n_prompt);
+        c.hist = parse_ids(field(&at, "hist"), &c.n_hist);
         parse_want(&c, field(&at, "want"));
         run(&c);
-        free(c.logits); free(c.hist); free(c.want);
+        free(c.logits); free(c.prompt); free(c.hist); free(c.want);
         cases++;
     }
     free(buf);
@@ -224,12 +275,13 @@ static int table(const char *path) {
 int main(int argc, char **argv) {
     penalty_once("positive logit seen three times", 0, 1, 2);    /* 3 x3, -2 x1, 1.5 never */
     penalty_once("negative logit seen three times", 5, 4, 3);    /* -6 x3, 4 x1, -0.5 never */
+    answer_and_reset();
     int cases = argc > 1 ? table(argv[1]) : 0;
     if (g_bad || (argc > 1 && !cases)) {
         printf("samplecheck: %d failed\n", g_bad);
         return 1;
     }
-    printf("samplecheck: the repetition penalty moves each id in the window once");
+    printf("samplecheck: the repetition penalty moves each id in the context once");
     if (cases) printf(", and %d cases draw from transformers' distribution", cases);
     printf(", ok\n");
     return 0;

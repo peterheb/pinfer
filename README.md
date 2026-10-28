@@ -1047,17 +1047,18 @@ two Llama 3.2 files (converted before the converter wrote `gen.*`, so they
 ran at 0.7/0.95 where their `generation_config.json` says 0.6/0.9).
 
 **Reasoning and the repetition penalty.** The penalty is not applied inside
-a reasoning block (`core/generate.c`, `pn_sampler_hold_repeat`); the history
+a reasoning block (`core/generate.c`, `pn_sampler_hold_repeat`); the context
 keeps filling, so the answer that follows is penalised against the reasoning
 it just wrote, as anywhere else, and the presence penalty is untouched because
 Qwen's card gives its thinking-mode value for the block itself. Reasoning
 repeats its own words by nature: a plan is restated, a budget re-added, a
-recipe drafted twice. A penalty over the last 256 tokens there pushes the
-model off its own thread rather than off a loop, and the measurement below is
-what settled it (2026-10-18). Eight open prompts where words legitimately
-repeat (a recipe, two explanations, a short story, a trip plan, a soup, a
-moving-day schedule, dog training), two seeds each, every model with
-`--think`, cap 3000 tokens, the file's card values for everything but the
+recipe drafted twice. A penalty there pushes the model off its own thread
+rather than off a loop, and the measurement below is what settled it
+(2026-10-18, with the penalty counted as it was then: once per occurrence,
+over the last 256 tokens generated). Eight open prompts where words
+legitimately repeat (a recipe, two explanations, a short story, a trip plan,
+a soup, a moving-day schedule, dog training), two seeds each, every model
+with `--think`, cap 3000 tokens, the file's card values for everything but the
 penalty: (a) the card's repetition penalty as the file carries it, (b) 1.05
 everywhere, the engine's old default, and for the one card that asks for a
 penalty, LFM2.5-2.6B's 1.1, (c) that penalty held inside the block.
@@ -1122,7 +1123,7 @@ that reported the bug, the fix is the file carrying `gen.repeat 1.0`; this
 hold is what keeps a card's penalty from doing the same thing.
 
 **The penalty counts an id once.** A logit moves once for each distinct id
-in the last 256 tokens, however often the id is there (`pn_sample`, held to
+the context holds, however often the id is there (`pn_sample`, held to
 it by `tests/samplecheck.c`): that is how transformers, vLLM and llama.cpp
 apply a repetition penalty, so it is what a card's 1.05 or 1.1 was chosen
 under. The table above was taken with the penalty applied once per
@@ -1145,6 +1146,27 @@ The run both right-hand columns miss is the same one in each, a block long
 enough (1425 tokens on LFM3, 1470 on LFM2.5-2.6B) to leave its answer 75 and
 30 tokens before the cap. On LFM3's four open prompts (a recipe, an
 explanation, a trip plan, a story) neither rule looped or mixed scripts.
+
+**The context is the prompt and the answer.** The repetition penalty counts
+every id the model has read or written: the prompt with its template's
+tokens, a chat's earlier turns and the answer so far, as transformers counts
+`input_ids` and vLLM a request's prompt and output (llama.cpp counts the
+last 64 tokens, the prompt's among them). The presence penalty counts the
+answer alone, as vLLM's does. Until 2026-10-28 the repetition penalty
+counted the last 256 tokens pinfer had generated, and the CLI's presence
+penalty every token generated since the CLI started; both tables above were
+taken that way. Three of the 19 cases in `tests/sample/golden.txt` fail under the old
+rule, the ones with a prompt or an id 400 tokens back. The template's ids
+count with the rest, which can move a stop: LFM3 ends the user's turn with
+the same `<|im_end|>` it ends its own with, and at the 0.1 temperature its
+card asks for, whatever a penalty takes off a logit counts ten times over.
+Asked for 17 × 23 with `--think` at seed 1, LFM3 now goes on past "= 391"
+to show the working, where `--show-top` gives the stop token 0.75. On the
+math prompts above the rows still score 7, 8 and 7 of 8, the same runs
+right, though 14 of the 24 answers changed. Files whose cards ask for no
+repetition penalty draw as before: seeded 160-token answers from
+Qwen3.5-0.8B (at its presence 2), Gemma 4 E2B, Granite 4.0-1b, Llama-3.2-1B,
+LFM2.5-VL-3B and SmolLM2-360M are the same bytes under both rules.
 
 **top_p is a share of the top k.** With both set, the nucleus is top_p of
 what the k most likely hold, the distribution renormalised over them, as

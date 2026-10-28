@@ -405,7 +405,6 @@ static void req_parse(pn_json_doc *d, pn_json_node *root, const server *sv, req 
     r->sc.repeat_penalty = (float)pn_json_num(d, root, "repeat_penalty",
                                   pn_json_num(d, root, "repetition_penalty",
                                               GDEF("repeat", 1.0)));
-    r->sc.repeat_last_n  = 256;
     r->sc.presence_penalty = (float)pn_json_num(d, root, "presence_penalty",
                                                 GDEF("presence", 0));
     r->sc.seed           = (uint64_t)pn_json_num(d, root, "seed", 0);

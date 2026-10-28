@@ -548,7 +548,7 @@ static int two_stage(pn_ctx *c, const float *x, float *out) {
         float cap = c->m->softcap;
         if (cap > 0) best = cap * pn_tanhf(best / cap);
         /* against the best token as the sampler will weigh it: after its
-         * penalties, if it has been generated before (the repetition penalty
+         * penalties, if the context already holds it (the repetition penalty
          * moves a logit toward zero, the presence penalty down) */
         float rep = c->shortlist_repeat > 0 ? c->shortlist_repeat : 1.0f;
         best = (best > 0 ? best / rep : best * rep) - c->shortlist_presence;
