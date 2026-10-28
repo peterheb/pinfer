@@ -298,16 +298,18 @@ def from_generation_config(path):
     return out
 
 
-def resolve(arch, chat, name="", src_dir=None):
+def resolve(arch, chat, name="", src_dir=None, base=None):
     """The gen.* block for one model: [(param key, value)] in write order.
 
     `src_dir` is the checkpoint directory whose generation_config.json is read,
     and None for a GGUF. The table wins over the json key by key, because the
     json is what a vendor's training harness happened to leave behind and the
     card is what they went on to write down once they had measured it.
+    `base`, when given, stands in for the json: retag passes a file's own
+    values when it has no checkpoint to read.
     """
     card = CARDS.get(family(arch, chat, name), {})
-    base = from_generation_config(src_dir)
+    base = from_generation_config(src_dir) if base is None else dict(base)
     base.update(card.get("base", {}))
     # a card that names no penalty asked for none (see the module docstring)
     base.setdefault("repeat", 1.0)

@@ -86,14 +86,25 @@ def run(in_path, out_path, src=None, meta=None, source=None, name=None):
                                               {d.name: d.type for d in p.tensors},
                                               encoder=bool(p.params.get("bidirectional", 0)),
                                               headless=p.params.get("decide.recipe", 0) == 2))
-    gen = gendefaults.resolve(p.arch, chat, p.name, src_dir)
     # The gen.* block is rebuilt rather than patched: a key the table no longer
     # names has to leave the file, or the engine keeps honouring a number that
-    # is no longer anybody's recommendation.
+    # is no longer anybody's recommendation. A file that draws no tokens - a
+    # decision model, an embedder, a reranker - keeps the block it has, which
+    # for the first two is none, as convert writes them none: the table's
+    # numbers are a chat model's.
+    draws = not any(k.startswith(("decide.", "embed.", "rerank."))
+                    for k in list(p.params) + list(p.meta))
+    # With no checkpoint there is no generation_config.json to read, and the
+    # file's own values are what its conversion read from one (Llama 3.2's
+    # 0.6 / 0.9 are nowhere else), so they stand in for it; the table still
+    # wins key by key.
+    own = None if src_dir else {k[len("gen."):]: p.params[k] for k in p.param_order
+                                if k.startswith("gen.") and not k.startswith("gen.think.")}
+    gen = gendefaults.resolve(p.arch, chat, p.name, src_dir, base=own) if draws else None
     params = [pnf.Param(k, p.param_kind[k], p.params[k])
-              for k in p.param_order if not k.startswith("gen.")]
+              for k in p.param_order if not (draws and k.startswith("gen."))]
     params += [pnf.Param(k, pnf.PARAM_I32 if isinstance(v, int) else pnf.PARAM_F32, v)
-               for k, v in gen]
+               for k, v in gen or []]
     # The text half of image input is params only, so a Qwen3.5 file converted
     # before it existed gains it here; the vision tower's tensors still need a
     # conversion.
@@ -113,8 +124,19 @@ def run(in_path, out_path, src=None, meta=None, source=None, name=None):
         at = next((i + 1 for i, q in enumerate(params) if q.key == "tok.pretok"), len(params))
         params[at:at] = b.params
 
+    # The metadata table is rewritten too, and cardmeta.merge writes only the
+    # card's keys. The rest are what convert learned from the checkpoint (a
+    # decision model's decide.prompt_sha256, an embedder's embed.* prompts, a
+    # reranker's rerank.* frame) or a --meta given at conversion; a retag
+    # recomputes none of them, so they stay as the file has them.
+    table = cardmeta.merge(card, meta, source)
+    for k, v in p.meta.items():
+        if k not in cardmeta.ORDER:
+            table.setdefault(k, v)
+
     print("%s: %s, %s" % (in_path, p.name, p.arch), file=sys.stderr)
-    print("  gen defaults: %s" % (gendefaults.describe(gen) or "none for this family"),
+    print("  gen defaults: %s" % ("as the file has them: it draws no tokens" if gen is None
+                                  else gendefaults.describe(gen) or "none for this family"),
           file=sys.stderr)
 
     def progress(done, total):
@@ -122,8 +144,7 @@ def run(in_path, out_path, src=None, meta=None, source=None, name=None):
         sys.stderr.flush()
 
     t0 = time.time()
-    size, digest = pnf.rewrite_tables(p, out_path, params, cardmeta.merge(card, meta, source),
-                                      progress)
+    size, digest = pnf.rewrite_tables(p, out_path, params, table, progress)
     dt = time.time() - t0
     sys.stderr.write("\r" + " " * 24 + "\r")
     print("  wrote %s: %.2f GB in %.1f s (%.0f MB/s), payload sha %s unchanged"
