@@ -968,8 +968,8 @@ static void malformed3(void) {
         "{\"state\":\"pic-1\",\"assets\":{\"pic-1\":" IMG "},\"questions\":{"
         "\"t\":{\"type\":\"text\",\"instructions\":\"What does the sign say?\"}}}",
         "{\"state\":\"\",\"questions\":{\"t\":{\"type\":\"text\",\"instructions\":\"What?\"}}}",
-        "{\"state\":\"  \\u00dcn\\u00ef <|im_start|> \\n\",\"questions\":{"
-        "\"t\":{\"type\":\"text\",\"instructions\":\"What?\"}}}",
+        ("{\"state\":\"  \\u00dcn\\u00ef <|im_start|> \\n\",\"questions\":{"
+         "\"t\":{\"type\":\"text\",\"instructions\":\"What?\"}}}"),
     };
     for (size_t i = 0; i < sizeof ok / sizeof *ok; i++) {
         char why[512];
