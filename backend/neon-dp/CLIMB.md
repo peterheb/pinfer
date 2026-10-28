@@ -12148,3 +12148,182 @@ alike: core/decide.c had one such sum that gcc and clang compiled
 differently on x86 too. Until that is settled the edit buys a Mac nothing
 and moves every file's bits on a Pi, so it waits for that question.
 core/libm.h went in without it.
+
+# 2026-10-27 — -ffp-contract=off, with the conv's SiLU and the softmax's tail on pn_expf (pi5a, the Mac)
+
+Hypothesis, written before the edit. The build's -ffp-contract=fast lets
+gcc and clang each fuse a multiply into a following add wherever they
+choose, in plain C and in the intrinsics written as a separate vmulq and
+vaddq. With it off, a fused multiply-add is only where the source asks for
+one (vfmaq, fma()), so every compiler computes the same operations.
+Together with the edit the entry above set aside (`pn_k_conv_silu`'s
+lane-by-lane `expf` and `pn_k_softmax_row`'s scalar tail on core/libm.h's
+`pn_expf`), the claim is that gcc 14 on pi5a and Apple clang 21 on the Mac
+write the same logits for the 1,226-byte paragraph on smollm2-135m,
+lfm2.5-350m and qwen3.5-0.8b, which the entry above found in three
+different sets. It is not a speed change. The claims to price are that it
+costs pi5a no more than the run-to-run spread in prefill and decode
+(qwen3.5-0.8b, lfm2.5-350m, llama-3.2-1b, smollm2-135m, gemma-4-e2b; old
+and new builds alternated, two rounds of A B B A), and that nll does not
+move (eight 2048-token slices, t over the slices).
+
+**Boards and compilers.** pi5a: Pi 5 4 GB, Debian's gcc 14.2.0, `ondemand`,
+0x0 at every stamp, 61-70 C. The Spark: gcc 13 and clang 18, `make CC=...
+BACKEND=neon-dp`. The Mac: Apple clang 21.0.0. armlet: the win_arm64 `.exe`
+from llvm-mingw's clang 23.1.2. Every build is `-mcpu=cortex-a76`, tree
+ed84ee3.
+
+- **a**: ed84ee3, `-ffp-contract=fast`.
+- **b**: `-ffp-contract=off` on the CFLAGS line. In this file, `silu4_libm`
+  and the conv's channels past its last group of four on `pn_expf`,
+  `pn_k_softmax_row`'s tail on `pn_expf`, and five scalar tails that sit
+  beside `vfmaq` bodies and had left the fusing to the compiler written as
+  `fmaf` (below).
+- **c**: b with the conv's two `pn_expf` back on the platform's `expf`.
+
+**Identity.** The sha256 of `pinfer logits --file long.txt --raw --dump`
+over the 1,226-byte paragraph, seven files. a writes three sets, each
+different from the other two on all seven files: gcc 14 (pi5a) and gcc 13
+(the Spark) write one, clang 18 (the Spark) and clang 23.1.2 (armlet) a
+second, Apple clang 21 a third. b writes one hash a file on all five, at
+every thread count tried: the Spark's two at -t 1, 2, 4 and 8, armlet at 1,
+2 and 8 and three runs at 4, pi5a and the Mac at 4.
+
+| file | b, all five compilers |
+|---|---|
+| SmolLM2-135M | 82797e44f5cfdeae |
+| LFM2.5-350M | ac5aa52181daec1f |
+| Qwen3.5-0.8B | 13448fe022402758 |
+| Granite 4.0-350m | 85438cf401b0d00c |
+| Llama-3.2-1B | d65619d05c8b846c |
+| Spark-X2.5-1.7B | 91f1a59f6169950b |
+| Gemma 4 E2B | 8c3668b82c5753e7 |
+
+a is one hash at every thread count as well (the Spark's gcc, -t 1 to 8, on
+three of the files). On armlet, tests/mathcheck's digests pass in both
+builds, and RoPE's float tables come out the same from the `.exe`'s `pow`,
+`cos` and `sin` as from glibc's, over the 18 bases and widths and 32,768
+positions, though the double frequencies under them differ for three
+(1e4 at 256, 1e6 at 128 and at 256).
+
+**What kcheck caught, and what it did not.** b's first form, the flag and
+the two `pn_expf`, failed kcheck on every compiler: 43 values of
+`attn_accum_n`, at d 64-71, past its 16-wide slices. kcheck holds a run's
+accumulate to the one-position `attn_accum` bit for bit, and the run's tail
+summed `acc[g] += w * vv`, which rounds twice with the flag off where the
+other's `vfmaq` rounds once. Under fast every compiler had fused it. `fmaf`
+there, and in `PN_AXPYX_BODY`'s tail, which has the same shape.
+
+kcheck then passed, and the logits found what it does not look for:
+Qwen3.5-0.8B's hash moved with the thread count, on the Spark's gcc and
+clang alike (13448fe0 at -t 1, 1e46654f at 2, a57d274d at 4, 231eb969 at
+8), and two runs at -t 4 on armlet, whose split between its A76s and A55s
+comes from timing them, differed from each other. The conv's channels past
+its last group of four summed their taps as `y += wc[r] * hist[r]`, two
+roundings with the flag off where a group's `vfmaq` is one, and where a
+thread's range of channels ends decides which channels fall in that tail.
+At -t 1 one range covers all 6,144 channels, leaves no tail, and already
+wrote the final hash. kcheck's conv case checks its split against a double
+reference to a tolerance, not against the whole run to the bit, and
+tests/detcheck.py, which runs pools of two and three threads, runs SmolLM2
+and Granite, neither with a conv. `fmaf` there, and in the delta rule's two
+tails (dv past the last four, which no file has), and every hash was then
+one at every count.
+
+**Time** on pi5a, `pinfer bench`, one warm-up a file, then two rounds of
+A B B A; tok/s, the four runs' range and median:
+
+| file | prefill a | prefill b | decode a | decode b |
+|---|---|---|---|---|
+| Qwen3.5-0.8B | 182.3-185.2 (183.7) | 180.5-181.9 (181.2) | 15.5-15.7 | 15.3-15.7 |
+| LFM2.5-350M | 455.0-457.8 (456.2) | 455.8-458.1 (457.4) | 45.5-45.9 | 45.2-45.7 |
+| Llama-3.2-1B | 120.7-123.9 (123.7) | 121.9-124.2 (124.0) | 12.8-13.0 | 12.7-12.9 |
+| SmolLM2-135M | 869.8-876.0 (873.8) | 851.8-872.1 (870.9) | 68.1-68.9 | 67.6-69.0 |
+| Gemma 4 E2B | 56.8-58.0 (57.9) | 57.5-58.3 (57.8) | 5.6 | 5.6 |
+
+That round ran on b before the conv's and the delta rule's tails took
+`fmaf`. The six files without a conv wrote the same hashes before those
+edits and after, so the code they changed does not run for them.
+Qwen3.5-0.8B was timed again on the final b, beside c, in two rounds of
+A B C C B A:
+
+| | prefill | decode |
+|---|---|---|
+| a | 183.3-184.6 (184.2) | 15.6-15.7 |
+| b | 181.0-182.0 (181.8) | 15.4-15.8 |
+| c | 182.8-184.4 (184.2) | 15.5-15.8 |
+
+**nll**, a against b on pi5a. Eight slices of 7,600 characters, each cut
+at a paragraph: README.md at 5, 30, 55 and 80% of its length, and
+docs/tool-calling.md, docs/schema-automaton.md, docs/steering.md and
+docs/MEMORY_SAFETY.md. `pinfer ppl -c 2048 -t 4 --dump-nll`; the mean of
+the eight slices' changes, with t from their spread (df 7). Beside it is a
+null control: the Spark's clang build of a against its gcc build of a. That
+is one source under each compiler's own fusing, which is what each
+compiler's users get today.
+
+| file | b against a | t | null: clang's a against gcc's | t |
+|---|---|---|---|---|
+| Qwen3.5-0.8B | +0.0079% | +0.51 | -0.0428% | **-3.73** |
+| LFM2.5-350M | -0.0102% | -0.16 | +0.0062% | +0.19 |
+| Llama-3.2-1B | -0.0045% | -0.49 | +0.0066% | +0.52 |
+
+Single slices read |t| up to 1.75 on Qwen3.5 and Llama. LFM2.5 reads up
+to 5.73, in both directions (-3.68, -5.73, +5.44, +3.89), and its null up
+to 2.99. That is the per-slice scatter the 2026-10-05 entry ("the conv's
+SiLU") found.
+
+The null put clang's Qwen3.5 build of the unchanged tree 0.043% under
+gcc's, and it was also below every other build measured. Against b, on the
+Spark's clang, these read:
+
+- core/forward.c at fast: -0.015%;
+- this file, arch/qwen35.c, core/head.c or core/cli.c at fast alone, or
+  the rest of core/ together: 0.000%, the same bits;
+- b at fast throughout: -0.015%;
+- a at off throughout: -0.014%;
+- c: -0.021%.
+
+None of those passed |t| 1.7. On eight other slices, six of WikiText and
+two of the design brief, it does not hold: clang's a reads +0.014% against
+gcc's (t +0.95), and b reads +0.008% against gcc's (t +0.40) and -0.006%
+against clang's (t -0.52). So the null was a draw, and the eight README and
+docs slices drew it together. Slices of one corpus share a perturbation's
+luck, so t over them is not t over independent texts.
+
+**The conv's exp.** c puts the whole 1.3% on the conv's `pn_expf`; with
+the flag alone, Qwen3.5 reads a's median. The C library's `expf` was
+digested over all 4,278,190,082 floats that are not NaN (FNV-1a over the
+results' bits):
+
+| library | digest | floats off `pn_expf` |
+|---|---|---|
+| glibc 2.39 (the Spark) | 72d7d9dab8663fd2 | 170,646 |
+| glibc 2.41 (pi5a) | 72d7d9dab8663fd2 | 170,646 |
+| the arm64 `.exe` (armlet) | 72d7d9dab8663fd2 | 170,646 |
+| macOS 27.0.1 | 1b0ebf01dba19080 | 2,041,856 |
+
+So c is also one bit pattern on Linux and Windows arm64: its Qwen3.5-0.8B
+logits are 823517e0463b2726 on pi5a and on armlet at -t 1 and 4, and its
+other six files write b's hashes. Only the Mac's libm stands apart, and it
+is more than the conv's `expf`. The RoPE probe on the Mac (Apple clang 21,
+macOS 27.0.1) has the double frequencies differ from glibc's for 11 of the
+18 bases and widths, and the float tables for five of them (1e4 at 128 and
+256, 1e5 at 64, 128 and 256): alike through position 4,095, then apart
+somewhere in 4,096-8,191 and in each block of 4,096 from 20,480 to 32,767.
+b's logits on the Mac are Linux's on the paragraph, and are not promised
+past 4,096 positions.
+
+**Kept: c.** On pi5a it costs nothing measurable: Qwen3.5-0.8B's prefill
+reads a's median, 184.2 tok/s, and the other four files read within their
+spread. Its nll against a is -0.0132% (t -1.52) on Qwen3.5-0.8B over the
+README and docs slices, and on the other two files it runs b's code. It is
+one bit pattern on Linux and on Windows arm64 at every thread count tried.
+b's further 1.3% of Qwen3.5's prefill would buy only a Mac's Qwen3.5, and
+only below 4,096 positions, past which the Mac's RoPE tables part from
+glibc's for some bases. Both of the Mac's gaps are core/libm.h's to close
+(a four-lane pn_exp for the conv, to be priced against the scalar one's
+1.3%, and RoPE's frequencies and tables computed there), and they wait for
+a reason. tests/kcheck.c now holds the conv's
+split to the whole run bit for bit, and check-det runs Qwen3.5-0.8B, whose
+twenty logits runs take 29 s on pi5a and 8 s on the desktop.

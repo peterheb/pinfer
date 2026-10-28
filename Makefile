@@ -101,6 +101,15 @@ ifeq ($(BACKEND),neon-dp)
   else
     BFLAGS := -march=armv8.2-a+fp16+dotprod
   endif
+  # A multiply-add fuses where the source writes one (vfmaq, fmaf) and
+  # nowhere else. Left to the compiler, gcc 13 and 14, clang 18 and 23 and
+  # Apple clang 21 fused different ones and wrote three sets of logits from
+  # one tree. With the flag off they compute the same operations: the four
+  # on Linux and Windows write one set at every thread count tried, and a
+  # Mac differs only where its C library does. On a Pi 5 neither prefill,
+  # decode nor nll moves (backend/neon-dp/CLIMB.md, 2026-10-27). The other
+  # backends have not been measured under it.
+  CONTRACT := off
 else ifeq ($(BACKEND),neon)
   # -march=armv8-a is all these kernels need: the fp16 conversion intrinsics
   # are part of the base aarch64 ACLE, and there is nothing else to ask for.
@@ -186,7 +195,9 @@ ifeq ($(LTO),1)
                         && echo --param=max-inline-insns-auto=1500 ; })
 endif
 
-CFLAGS  ?= $(OPT) $(LTOFLAGS) $(BFLAGS) -std=gnu11 -ffp-contract=fast \
+# Every backend but neon-dp (above) leaves fusing a * b + c to the compiler.
+CONTRACT ?= fast
+CFLAGS  ?= $(OPT) $(LTOFLAGS) $(BFLAGS) -std=gnu11 -ffp-contract=$(CONTRACT) \
            -Wall -Wextra -Wno-unused-result
 LDFLAGS ?= -lm -lpthread
 ifeq ($(OS),win)
@@ -251,7 +262,7 @@ $(B)%.o: %.c
 
 # The image resize's weights are doubles that numpy has to reproduce bit for
 # bit, and a fused multiply-add rounds once where numpy rounds twice
-# (core/resize.c). Last on the line, so it wins over -ffp-contract=fast.
+# (core/resize.c). Last on the line, so it wins over the build's -ffp-contract.
 $(B)core/resize.o: CFLAGS += -ffp-contract=off
 
 # udecode reads bytes a client sent, so its object is built hardened, as its
@@ -873,9 +884,14 @@ check-tools: check-toolcheck pinfer
 # cold, warm and around a neighbour through `pinfer serve` must give the same
 # logprobs (tests/detcheck.py, standard library only). Both files failed it
 # on the tree before prompts took the panel's order on every backend: SmolLM2
-# 135M (q8_0) on avx2 and on neon-dp, Granite 4.0 350M (q6_k) on avx2. About
-# 15 s on the desktop or a Pi 5.
-DET_MODELS := smollm2-135m.pnf granite-4.0-350m.pnf
+# 135M (q8_0) on avx2 and on neon-dp, Granite 4.0 350M (q6_k) on avx2.
+# Qwen3.5-0.8B is there for its conv and its delta rule, whose channels and
+# heads the threads split. With neon-dp's conv tail summing its taps in two
+# roundings, its logits moved with the thread count on every arm64 compiler
+# while kcheck passed (backend/neon-dp/CLIMB.md, 2026-10-27). The twenty
+# logits runs take 20 s on the desktop and 48 s on a Pi 5, Qwen3.5's 8 and 29
+# of them.
+DET_MODELS := smollm2-135m.pnf granite-4.0-350m.pnf qwen3.5-0.8b.pnf
 
 check-det: pinfer
 	@set -e; have=""; \

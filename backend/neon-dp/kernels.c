@@ -38,6 +38,17 @@
  * so the caller hands over the activation scale and the dequantised block sum
  * alongside the int8 quants, and no weight is ever widened to float.
  *
+ * The Makefile builds this backend with -ffp-contract=off, so a multiply and
+ * an add round once only where the source asks for it, with vfmaq or fmaf.
+ * Left to choose, gcc 13 and 14, clang 18 and 23 and Apple clang 21 fused
+ * different ones and wrote three sets of logits from one source; with the
+ * flag off they compute the same operations, and their logits differ only
+ * where their C libraries do, at every thread count tried (CLIMB.md,
+ * 2026-10-27). That puts one rule on this file. A scalar tail beside a
+ * vfmaq body writes its product and sum as fmaf. Otherwise the elements in
+ * the tail round differently from their neighbours, and where a thread's
+ * share ends moves which elements those are.
+ *
  * On inline asm in here. This backend targets a handful of known cores, so the
  * usual reason to leave codegen alone - portability across machines nobody can
  * enumerate - mostly does not apply, and an asm block is a reasonable tool when
@@ -78,6 +89,7 @@
 
 #include "pnf.h"
 #include "kernels.h"
+#include "libm.h"      /* pn_expf, for the softmax's tail */
 
 /* ------------------------------------------------------------- fp16 ----- */
 
@@ -2956,6 +2968,14 @@ void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
  * lane as well cost 1.8% (CLIMB.md, "the conv's SiLU on Qwen3.5-0.8B and
  * 2B").
  *
+ * That expf is the C library's and not core/libm.h's pn_expf, which cost
+ * Qwen3.5-0.8B's prefill another 1.3% on a Pi 5. glibc's expf and the arm64
+ * .exe's are one function on all 4,278,190,082 floats that are not NaN, so
+ * a Linux board and a Windows one write the same bits here. macOS's is
+ * another function: 2,041,856 floats come out off pn_expf there, against
+ * glibc's 170,646, so a Mac's Qwen3.5 logits need not match
+ * (CLIMB.md, 2026-10-27).
+ *
  * The walk is down T rows `stride` floats apart, and for the four-tap case it
  * takes a whole 64-byte line of channels (four groups of four) per row rather
  * than a quarter of one. At Qwen3.5-9B's 8192 channels a row is 32 KB, so
@@ -3044,7 +3064,7 @@ void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
         for (uint32_t t = 0; t < T; t++) {
             float cur = x[(size_t)t * stride + ch];
             float y = wc[K - 1] * cur;
-            for (uint32_t r = 0; r + 1 < K; r++) y += wc[r] * hist[r];
+            for (uint32_t r = 0; r + 1 < K; r++) y = fmaf(wc[r], hist[r], y);
             out[(size_t)t * C + ch] = y * (1.0f / (1.0f + expf(-y)));
             for (uint32_t r = 0; r + 2 < K; r++) hist[r] = hist[r + 1];
             if (K > 1) hist[K - 2] = cur;
@@ -3095,7 +3115,7 @@ static void delta_step(float *S, uint32_t dk, uint32_t dv,
             vst1q_f32(row + d, r);
             vst1q_f32(kv + d, vfmaq_f32(vld1q_f32(kv + d), vk, r));
         }
-        for (; d < dv; d++) { row[d] *= decay; kv[d] += ki * row[d]; }
+        for (; d < dv; d++) { row[d] *= decay; kv[d] = fmaf(ki, row[d], kv[d]); }
     }
 
     for (uint32_t d = 0; d < dv; d++) kv[d] = (v[d] - kv[d]) * beta;
@@ -3119,7 +3139,10 @@ static void delta_step(float *S, uint32_t dk, uint32_t dv,
             vst1q_f32(row + d, r);
             vst1q_f32(out + d, vfmaq_f32(vld1q_f32(out + d), vq, r));
         }
-        for (; d < dv; d++) { row[d] += ki * kv[d]; out[d] += qi * row[d]; }
+        for (; d < dv; d++) {
+            row[d] = fmaf(ki, kv[d], row[d]);
+            out[d] = fmaf(qi, row[d], out[d]);
+        }
     }
 }
 
@@ -3281,7 +3304,8 @@ void pn_k_delta_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
         }                                                                      \
         for (int g = 0; g < (G); g++)                                          \
             for (uint32_t j = i; j < n; j++)                                   \
-                o[(size_t)g * os + j] += w[g] * pn_k_f16_to_f32(v[j]);         \
+                o[(size_t)g * os + j] = fmaf(w[g], pn_k_f16_to_f32(v[j]),      \
+                                             o[(size_t)g * os + j]);           \
     } while (0)
 
 /* Group sizes other than the specialised ones below: fours until fewer than
@@ -3485,7 +3509,7 @@ void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
                 for (uint32_t j = j0; j < j1; j++) {                           \
                     float vv = pn_k_f16_to_f32(v[(size_t)j * vs + d]);         \
                     for (int g = 0; g < (G); g++)                              \
-                        acc[g] += w[(size_t)g * ws + j] * vv;                  \
+                        acc[g] = fmaf(w[(size_t)g * ws + j], vv, acc[g]);      \
                 }                                                              \
                 for (int g = 0; g < (G); g++) o[(size_t)g * os + d] = acc[g];  \
             }                                                                  \
@@ -4288,7 +4312,9 @@ void pn_k_attn_bidir(float *o, uint32_t os, const float *q, uint32_t qs, uint32_
  * dependent operations and two in flight left the A76 waiting on it: 2.07
  * -> 1.77 ns an element on a Gemma 4 tower's rows (tests/encattn). The sum
  * takes the four as two steps of two would, so the bits are the same.
- * CLIMB.md, 2026-10-17, e2. */
+ * CLIMB.md, 2026-10-17, e2. The last n % 8 take core/libm.h's pn_expf, not
+ * the C library's expf, which macOS computes differently from glibc; there
+ * are too few of them to cost anything measurable (CLIMB.md, 2026-10-27). */
 void pn_k_softmax_row(float *x, uint32_t n, float mx) {
     float32x4_t vmx = vdupq_n_f32(mx), acc = vdupq_n_f32(0);
     uint32_t i = 0;
@@ -4312,7 +4338,7 @@ void pn_k_softmax_row(float *x, uint32_t n, float mx) {
         acc = vaddq_f32(acc, vaddq_f32(a, b));
     }
     float sum = vaddvq_f32(acc);
-    for (; i < n; i++) { x[i] = expf(x[i] - mx); sum += x[i]; }
+    for (; i < n; i++) { x[i] = pn_expf(x[i] - mx); sum += x[i]; }
     float32x4_t vinv = vdupq_n_f32(1.0f / sum);
     for (i = 0; i + 4 <= n; i += 4)
         vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), vinv));

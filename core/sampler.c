@@ -163,8 +163,10 @@ static void select_topk(cand *buf, uint32_t n, uint32_t k) {
 
 /* The temperature-scaled softmax over the whole vocabulary, on the backend's
  * row softmax. This is the exponential a token takes for every entry of the
- * vocabulary, so it wants the vector one, and no C library computes that:
- * on avx2 every lane is the backend's own, so the .exe and Linux draw alike.
+ * vocabulary, so it wants the vector one, and no C library computes that.
+ * On avx2 every lane is the backend's own, and on neon-dp every lane but the
+ * last few, which are core/libm.h's. So the .exe and Linux draw alike on
+ * both, and on neon-dp a Mac does too.
  * core/libm.h's scalar exp would agree too, but is slower than glibc's expf
  * on a Pi's cores, where this is faster than either (README, the Windows
  * build). The kernel's exp pins anything under e^-87 rather than give 0, so

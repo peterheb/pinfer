@@ -8,10 +8,11 @@
  * after it (README, the Windows build).
  *
  * Each is computed in double, and every product that meets a sum is written
- * as an fma: the build's -ffp-contract=fast lets a compiler fuse any a * b + c
- * it is not told about, and gcc and clang do not fuse the same ones. fma is
- * one instruction wherever a tuned backend builds (AArch64, and x86-64 with
- * -mfma); elsewhere it is libm's, which C requires to round once.
+ * as an fma. Under -ffp-contract=fast, which every backend's build but
+ * neon-dp's uses, a compiler may fuse any a * b + c it is not told about, and
+ * gcc and clang do not fuse the same ones. fma is one instruction wherever a
+ * tuned backend builds (AArch64, and x86-64 with -mfma); elsewhere it is
+ * libm's, which C requires to round once.
  *
  * The float versions round the double once. That is the correctly rounded
  * float except where the exact value lies within a few double ulps of the

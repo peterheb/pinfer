@@ -1109,6 +1109,18 @@ static void check_conv_silu(uint32_t C, uint32_t K, uint32_t T) {
     pn_k_conv_silu(split, x, st, 1, w, state, C, K, cut, C);
     pn_k_conv_silu(split + C, x + st, st, T - 1, w, state, C, K, 0, C);
     for (size_t i = 0; i < (size_t)T * C; i++) check("conv_silu split", split[i], want[i], amax);
+    /* and to the bit against the whole run, since a thread's share must not
+     * move a channel's bits. Here the first three channels take the tail
+     * past the last group of four, where the whole run puts them in a group.
+     * A tail that summed its taps as two roundings, where a group's vfmaq
+     * makes one, passed the tolerance above and still moved Qwen3.5-0.8B's
+     * logits with the thread count (backend/neon-dp/CLIMB.md, 2026-10-27). */
+    for (size_t i = 0, n = 0; i < (size_t)T * C && n < 5; i++)
+        if (memcmp(&split[i], &out[i], sizeof(float))) {
+            printf("  FAIL conv_silu split bits [t %zu ch %zu]: %.9g vs %.9g\n",
+                   i / C, i % C, (double)split[i], (double)out[i]);
+            g_bad++; n++;
+        }
     printf("conv+silu C=%-4u K=%u T=%-3u and a 1+%u split  %s\n", C, K, T, T - 1,
            g_bad == bad0 ? "ok" : "FAIL");
 

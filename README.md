@@ -259,13 +259,23 @@ Spark's logits move, and their nll does not: -0.0031% (t -0.16) and
 Pi 5, Qwen3.5-0.8B's prefill and decode read within their run-to-run
 spread before and after.
 
-That is x64. On arm64, macOS and a Linux board compute `core/libm.h` alike
-but not the rest, because `-ffp-contract=fast` lets gcc and clang each fuse
-a multiply into a following add where it chooses, and they choose
-differently. On one paragraph's logits the Spark's gcc 13 agrees with the
-Pi 5's gcc 14, its clang 18 does not, and a Mac's Apple clang 21 differs
-from both (`backend/neon-dp/CLIMB.md`, 2026-10-27). The arm64 `.exe` has not
-been compared.
+That is x64. On arm64, `-ffp-contract=fast` let gcc and clang each fuse a
+multiply into a following add where it chose, and they chose differently:
+on one paragraph's logits the Pi 5's gcc 14 and the Spark's gcc 13 wrote
+one set, the Spark's clang 18 and the arm64 `.exe`'s clang 23 a second, and
+a Mac's Apple clang 21 a third. neon-dp now builds with the flag off, so a
+multiply and an add round once only where the source asks for it, and the
+four write one set of logits from seven files at every thread count tried.
+On a Pi 5, prefill, decode and nll read as before
+(`backend/neon-dp/CLIMB.md`, 2026-10-27). Their C libraries agree as well:
+glibc's `expf` and the `.exe`'s are one function on every float that is not
+NaN, and their RoPE tables are alike to 32,768 positions.
+
+A Mac's are not. Its `expf` is another function, which Qwen3.5's conv
+takes because `core/libm.h`'s would cost 1.3% of the prefill on a Pi 5,
+and its RoPE tables part from glibc's past position 4,096 for some bases.
+So a Mac writes the same bits only on the other files, and only on prompts
+shorter than that.
 
 An earlier build of this port has run on Celeron N95 and N100 machines and on
 a Snapdragon 7c. The speed there has not been measured: the avx2 backend was
