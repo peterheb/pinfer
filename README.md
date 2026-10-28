@@ -4902,18 +4902,23 @@ found tokenizing as bytes instead of as the space the reference turns
 every space into (548 misses before). Since 2026-10-28 it also holds a
 byte-level file to its **whole vocabulary**, each entry on a line of its
 own, which is what found `ignore_merges`: a tokenizer.json that sets it
-(Llama 3, SmolLM3, LFM2.5-2.6B, LFM3) takes a pre-token that is a
-vocabulary entry whole, where BPE's merges cut 584 of Llama 3.2's entries
-(" việc" among them) and 2347 of LFM3's, and the corpus spelled almost none
-of them. The converter records the flag as `tok.ignore_merges` and every
-file that carries it, or does not need it, reads 0 entries off; a file
-converted before the key is reported rather than failed, and `pinfer-tools
-retag --from <checkpoint>` adds it. `make check` runs tokcheck on the
-embedder files as well as the chat ones, since two flavours arrived with
-them, and `tests/smoke.py` on the two embedders and the reranker
-(`make check-kind`, no checkpoint needed): each way of asking one for text
-must end in the line naming its command, that command must answer, and the
-server must 400 both completions while its own endpoint answers.
+(Llama 3, SmolLM3, LFM2.5-2.6B, LFM2.5-VL-3B, LFM3) takes a pre-token that
+is a vocabulary entry whole, where BPE's merges cut 584 of Llama 3.2's
+entries (" việc" among them) and 2347 of LFM3's, and the corpus spelled
+almost none of them. The converter records the flag as `tok.ignore_merges`
+and every file that carries it, or does not need it, reads 0 entries off; a
+file converted before the key is reported rather than failed, and
+`pinfer-tools retag --from <checkpoint>` adds it. The Llama 3.2 files,
+SmolLM3 and LFM2.5-2.6B got it that way on 2026-10-28, from a directory
+holding only each checkpoint's tokenizer, config and card: with no weights
+there to hash, a file keeps the source digest it has, LFM2.5-2.6B its
+GGUF's. LFM2.5-VL-3B is the one shipped file still without it. `make check`
+runs tokcheck on the embedder files as well as the chat ones, since two
+flavours arrived with them, and `tests/smoke.py` on the two embedders and
+the reranker (`make check-kind`, no checkpoint needed): each way of asking
+one for text must end in the line naming its command, that command must
+answer, and the server must 400 both completions while its own endpoint
+answers.
 
 **The embeddings.** `tests/stsbcheck.py` is the paired STS-B comparison in
 [the quantization decision](#an-embedding-model-is-quantized-differently-because-its-output-is-the-vector).

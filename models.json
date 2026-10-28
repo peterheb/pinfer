@@ -1122,7 +1122,7 @@
         "weight_type": "q4_0",
         "quant_source": "gguf-repacked",
         "recipe": "convert --type q4_0 (GGUF repack)",
-        "size_bytes": 1654127808,
+        "size_bytes": 1654127936,
         "size_mb": 1654.1,
         "bytes_by_type": {
           "f32": 1044480,
@@ -1130,8 +1130,8 @@
         },
         "imatrix": null,
         "payload_sha256": "63e782cb4174419acb20c694ca9e20d729999b5472225cab5260d5989a4d78ba",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 abf776c",
+        "converted": "2026-10-28",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1154,7 +1154,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "QAD-Q4_0 repacked. Always reasons; opens <think> in its own generation prompt. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 1654.1 MB (was 1806.3), identical logits. syl-demo: 50.8 prefill / 7.6 decode tok/s.",
+      "notes": "QAD-Q4_0 repacked. Always reasons; opens <think> in its own generation prompt. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 1654.1 MB (was 1806.3), identical logits. syl-demo: 50.8 prefill / 7.6 decode tok/s. Retagged 2026-10-28 with tok.ignore_merges, which its tokenizer.json sets (payload sha unchanged): before it, 2347 of the 122215 vocabulary entries came out as BPE's merges cut them, ' impleme' as three tokens where the checkpoint has one, and tests/tokcheck.py's whole-vocabulary pass now reads 0 off.",
       "sampling": {
         "defaults": {
           "temperature": 0.1,
@@ -1674,7 +1674,7 @@
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_k --lmhead q6_k",
-        "size_bytes": 841491072,
+        "size_bytes": 841491264,
         "size_mb": 841.5,
         "bytes_by_type": {
           "f32": 270336,
@@ -1683,8 +1683,8 @@
         },
         "imatrix": "llama-3.2-1b.npz",
         "payload_sha256": "80563b0fe8b6b3caa65095babb324438884f2588be2d629dc99b7ecd63531ef5",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 abf776c",
+        "converted": "2026-10-28",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1707,7 +1707,7 @@
         "reference_max_logit_diff": 0.011,
         "ppl_vs_f32_pct": 2.29
       },
-      "notes": "Gated: needs a HuggingFace account with access. llama3.2 licence, not Apache-2.0. Ships as --type q4_k with an importance matrix (2026-09-17): 841.5 MB, +2.29% vs q8_0, t 3.32 - smaller than both the q4_1 (892.4, +10.63%) and the promoted q4_1 (1017.2, +3.76%). q6_k is 1018.8 MB at +0.48%.",
+      "notes": "Gated: needs a HuggingFace account with access. llama3.2 licence, not Apache-2.0. Ships as --type q4_k with an importance matrix (2026-09-17): 841.5 MB, +2.29% vs q8_0, t 3.32 - smaller than both the q4_1 (892.4, +10.63%) and the promoted q4_1 (1017.2, +3.76%). q6_k is 1018.8 MB at +0.48%. Retagged 2026-10-28 with tok.ignore_merges, which its tokenizer.json sets (payload sha unchanged): before it, 584 of the 124390 vocabulary entries came out as BPE's merges cut them, ' việc' as four tokens where the checkpoint has one, and tests/tokcheck.py's whole-vocabulary pass now reads 0 off.",
       "sampling": {
         "defaults": {
           "temperature": 0.6,
@@ -1749,7 +1749,7 @@
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_k --lmhead q6_k",
-        "size_bytes": 2118601984,
+        "size_bytes": 2118602176,
         "size_mb": 2118.6,
         "bytes_by_type": {
           "f32": 700416,
@@ -1758,8 +1758,8 @@
         },
         "imatrix": "llama-3.2-3b.npz",
         "payload_sha256": "c27ec7cacf30663f23e65b6544e219d8e582285707b3aca21470727f75e6f1b1",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 abf776c",
+        "converted": "2026-10-28",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -1782,7 +1782,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 0.29
       },
-      "notes": "Gated. llama3.2 licence, not Apache-2.0. Ships as --type q4_k --imatrix from bf16 (2026-09-17): 2118.6 MB, +0.29% vs q8_0, t 0.53 - within noise - 16% smaller than the promoted q4_1 it replaces (2532.6, +1.45%). The same build with the scale search alone was +0.99% (t 1.75); the imatrix, collected in a plain terminal after the workstation's watchdog had killed it four times, is worth -0.69% (t -1.36) at identical bytes. Its q6_k (2640.9 MB, -0.39%) was not taken. pi5-8gb, -c 2048: 40.9 prefill / 6.0 decode tok/s. Writes today's date into the system turn. -c 2048 on a 4 GB board.",
+      "notes": "Gated. llama3.2 licence, not Apache-2.0. Ships as --type q4_k --imatrix from bf16 (2026-09-17): 2118.6 MB, +0.29% vs q8_0, t 0.53 - within noise - 16% smaller than the promoted q4_1 it replaces (2532.6, +1.45%). The same build with the scale search alone was +0.99% (t 1.75); the imatrix, collected in a plain terminal after the workstation's watchdog had killed it four times, is worth -0.69% (t -1.36) at identical bytes. Its q6_k (2640.9 MB, -0.39%) was not taken. pi5-8gb, -c 2048: 40.9 prefill / 6.0 decode tok/s. Writes today's date into the system turn. -c 2048 on a 4 GB board. Retagged 2026-10-28 with tok.ignore_merges, which its tokenizer.json sets (payload sha unchanged): before it, 584 of the 124390 vocabulary entries came out as BPE's merges cut them, ' việc' as four tokens where the checkpoint has one, and tests/tokcheck.py's whole-vocabulary pass now reads 0 off.",
       "sampling": {
         "defaults": {
           "temperature": 0.6,
@@ -2879,7 +2879,7 @@
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_k --lmhead q6_k",
-        "size_bytes": 2021831936,
+        "size_bytes": 2021832064,
         "size_mb": 2021.8,
         "bytes_by_type": {
           "f32": 598016,
@@ -2888,8 +2888,8 @@
         },
         "imatrix": "smollm3-3b.npz",
         "payload_sha256": "44bcb7344aac1d2de73f41c2913ad838995a7c376b6065adf51deb2bc3be2300",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 abf776c",
+        "converted": "2026-10-28",
         "pinfer_min": "0.2.0"
       },
       "geometry": {
@@ -2912,7 +2912,7 @@
         "reference_max_logit_diff": 0.0056,
         "ppl_vs_f32_pct": 1.08
       },
-      "notes": "NoPE is one parameter on the llama arch (nope_interval). Ships as --type q4_k with an importance matrix (2026-09-17): 2021.8 MB, +1.08% vs q8_0, t 1.25 - within noise - 1% smaller than the q4_1 it started from (2042.2, +5.60%) and 16% smaller than the promoted q4_1 (2413.8, +0.72%). Writes today's date into the system turn. -c 2048 on a 4 GB board.",
+      "notes": "NoPE is one parameter on the llama arch (nope_interval). Ships as --type q4_k with an importance matrix (2026-09-17): 2021.8 MB, +1.08% vs q8_0, t 1.25 - within noise - 1% smaller than the q4_1 it started from (2042.2, +5.60%) and 16% smaller than the promoted q4_1 (2413.8, +0.72%). Writes today's date into the system turn. -c 2048 on a 4 GB board. Retagged 2026-10-28 with tok.ignore_merges, which its tokenizer.json sets (payload sha unchanged): before it, 584 of the 124390 vocabulary entries came out as BPE's merges cut them, ' việc' as four tokens where the checkpoint has one, and tests/tokcheck.py's whole-vocabulary pass now reads 0 off.",
       "sampling": {
         "defaults": {
           "temperature": 0.6,
