@@ -58,8 +58,10 @@ JSON_NAMES = {"temperature": "temperature", "top_p": "top_p", "top_k": "top_k",
 # family whose card says nothing at all is simply absent from this table.
 CARDS = {
     # Qwen3.5 "Best Practices". The cards give a row per task kind; these are
-    # the text rows, since this engine has no vision tower to feed. These are
-    # the 0.8B and 2B cards' numbers; the 4B and 9B have their own row below.
+    # the text rows. The VL rows (non-thinking: temperature 0.7, top_p 0.8,
+    # top_k 20, presence 1.5) are not carried, because a file holds one set
+    # for every turn, an image's or not. These are the 0.8B and 2B cards'
+    # numbers; the 4B and 9B have their own row below.
     "qwen3.5": {
         "base": {"temperature": 1.0, "top_p": 1.0, "top_k": 20, "min_p": 0.0,
                  "presence": 2.0, "repeat": 1.0},
@@ -79,6 +81,21 @@ CARDS = {
     # (temperature 0.6, top_p 0.95, top_k 20), and Qwen's presence penalty
     # is Qwen's advice for Qwen's weights, not Xiaomi's for theirs. The json
     # is all there is, so `family` names it "mimo" and the json fills it.
+    # Three OCR SFTs of Qwen3.5-0.8B carry Qwen's template and config shape
+    # unchanged, so `family` tells them apart by name. Qwen's rows are for
+    # chat, and a presence penalty of 2 fights a transcription, which repeats
+    # whatever words the page repeats. LightOnOCR-3's card samples at
+    # temperature 0.2, top_p 0.9 (its vLLM example; the transformers one says
+    # temperature 0.2). Xiaomi-OCR-0's card decodes greedily (do_sample=False),
+    # which is temperature 0 here. OvisOCR3 has no row, as MiMo has none: its
+    # card's vLLM example and its generation_config.json both say temperature
+    # 0.0, so the json fills it.
+    "lightonocr": {
+        "base": {"temperature": 0.2, "top_p": 0.9},
+    },
+    "xiaomi-ocr": {
+        "base": {"temperature": 0.0},
+    },
     # Spark-X2.5 evaluates in thinking mode only, so one set covers both.
     # Its generation_config says top_k -1, which is this file's 0.
     "spark": {
@@ -257,6 +274,9 @@ def family(arch, chat, name=""):
     if arch == "qwen35":
         if chat == tokblob.CHAT_MIMO:
             return "mimo"
+        for ocr in ("lightonocr", "xiaomi-ocr", "ovisocr"):
+            if ocr in hint:
+                return ocr
         return "qwen3.5-large" if ("-4b" in hint or "-9b" in hint) else "qwen3.5"
     if arch == "spark":
         return "spark-x2.6" if chat == tokblob.CHAT_SPARK26 else "spark"
