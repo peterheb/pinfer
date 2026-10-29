@@ -500,9 +500,10 @@ def vision_geometry(cfg):
 
 
 def plan_vision(cfg, preproc, max_tokens):
-    """(params, entries) for the tower. `preproc` is preprocessor_config.json,
-    which holds the normalisation and the minimum pixel count; the maximum is
-    the engine's own budget, `max_tokens` image tokens."""
+    """(params, entries) for the tower. `preproc` is the image processor's
+    settings (convert.image_processor_config), which hold the normalisation
+    and the minimum pixel count; the maximum is the engine's own budget,
+    `max_tokens` image tokens."""
     g = vision_geometry(cfg)
     h, hd = g["hidden"], g["hidden"] // g["n_heads"]
     if g["hidden"] % g["n_heads"] or hd % 4:

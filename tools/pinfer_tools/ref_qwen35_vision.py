@@ -325,11 +325,11 @@ class HfVision:
     """The bf16 checkpoint's tower, in float64, under the engine's names."""
 
     def __init__(self, path, min_tokens=64, max_tokens=1024):
-        from .convert import Safetensors
+        from .convert import Safetensors, image_processor_config
         self.path = os.path.abspath(path)
         self.st = Safetensors(path)
         self.cfg = hf_config(json.load(open(os.path.join(path, "config.json"))))
-        pp = json.load(open(os.path.join(path, "preprocessor_config.json")))
+        pp = image_processor_config(path)
         self.cfg.update(mean=pp["image_mean"], std=pp["image_std"],
                         min_tokens=min_tokens, max_tokens=max_tokens)
         self.source = "bf16 checkpoint"

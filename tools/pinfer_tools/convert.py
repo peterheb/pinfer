@@ -2599,13 +2599,30 @@ def _vision_producer(src, e, ty):
     return produce
 
 
+def image_processor_config(path):
+    """A checkpoint's image-processor settings. transformers saves them as
+    preprocessor_config.json; a checkpoint saved by a newer one may carry only
+    processor_config.json, with the same keys under `image_processor`
+    (Xiaomi-OCR-0's has size, patch, merge, mean and std there and nowhere
+    else)."""
+    pre = os.path.join(path, "preprocessor_config.json")
+    if os.path.exists(pre):
+        return json.load(open(pre))
+    proc = os.path.join(path, "processor_config.json")
+    pp = json.load(open(proc)).get("image_processor") if os.path.exists(proc) else None
+    if not isinstance(pp, dict):
+        raise SystemExit("%s: no preprocessor_config.json, and no image_processor "
+                         "in a processor_config.json" % path)
+    return pp
+
+
 def add_qwen35_vision(b, path, opt, cfg, src):
     """The tower's params and tensors, after the text model's. Nothing at all
     when the checkpoint has no tower or --vision-type is none, so such a file
     is the text-only file this converter has always written."""
     if opt.vision is None or not arch_qwen35.has_vision(src.index):
         return
-    preproc = json.load(open(os.path.join(path, "preprocessor_config.json")))
+    preproc = image_processor_config(path)
     budget = opt.vision_tokens or VISION_TOKENS
     params, entries = arch_qwen35.plan_vision(cfg, preproc, budget)
     types = {}
