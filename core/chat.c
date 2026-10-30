@@ -179,9 +179,12 @@ const char *pn_chat_image_marker(uint32_t chat_id) {
     return NULL;
 }
 
+/* A user message of pictures and no text gets image_prompt as its text, when
+ * the file carries one (image.prompt): an OCR model's card prompt, which is
+ * the question a bare page is asking. */
 char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
                       pn_json_node *content, const char **urls, int max_urls,
-                      int *n_urls, const char **why) {
+                      int *n_urls, const char *image_prompt, const char **why) {
     const char *mark = pn_chat_image_marker(chat_id);
     pn_str s = {0};
     *n_urls = 0;
@@ -194,6 +197,7 @@ char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
      * after the first, an image's or an empty text's too
      * (render_tool_response); its other turns' parts it concatenates */
     int lfm3_tool = chat_id == PN_CHAT_LFM3 && !strcmp(role, "tool");
+    int texts = 0;
     for (int j = content->first; j >= 0; j = d->nodes[j].next) {
         pn_json_node *part = &d->nodes[j];
         const char *type = pn_json_str(d, part, "type", "");
@@ -226,6 +230,7 @@ char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
         }
         const char *t = pn_json_str(d, part, "text", "");
         if (!*t) continue;
+        texts++;
         /* A template that walks the parts concatenates them; for the rest,
          * whose Jinja takes a string, the text parts are joined by a newline */
         if (!mark && s.n) pn_str_puts(&s, "\n");
@@ -242,6 +247,7 @@ char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
         pn_str_puts(&s, t);
     }
     if (*why) { pn_str_free(&s); return NULL; }
+    if (*n_urls && !texts && image_prompt && !strcmp(role, "user")) pn_str_puts(&s, image_prompt);
     return s.p ? s.p : strdup("");
 }
 

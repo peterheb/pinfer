@@ -363,6 +363,30 @@ def think_budget(arch, chat, name=""):
     return best[1]
 
 
+# What a family's card says about its prompt and its output, as metadata keys
+# the engine reads: image.prompt is the question a picture sent with no text
+# is asked, out.tables "otsl" says the answer's tables come as OTSL, which the
+# engine writes as HTML unless --tables otsl. Xiaomi-OCR-0's prompt is its
+# card's Document prompt, the one its olmOCR-bench score in the README was
+# measured with; the card's other prompts read one region of a page.
+META_KEYS = ("image.prompt", "out.tables")
+META = {
+    "xiaomi-ocr": {
+        "image.prompt": "Extract all information from the main body of the document image and "
+                        "represent it in markdown format, ignoring headers and footers. Tables "
+                        "should be expressed in OTSL format, formulas in the document should be "
+                        "represented using LATEX format, and the parsing should be organized "
+                        "according to the reading order.",
+        "out.tables": "otsl",
+    },
+}
+
+
+def family_meta(arch, chat, name=""):
+    """The META keys this family's file carries: {} for most."""
+    return dict(META.get(family(arch, chat, name), {}))
+
+
 def describe(gen):
     """One line for the conversion log."""
     return ", ".join("%s %g" % (k[4:], v) for k, v in gen)

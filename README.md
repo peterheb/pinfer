@@ -4064,11 +4064,28 @@ tower with no code of its own. Its checkpoint keeps the image settings only in
 `processor_config.json`, which the converter reads when there is no
 `preprocessor_config.json`. Its chat template is Qwen3.5's byte for byte.
 
-    ./pinfer models/xiaomi-ocr-0.pnf --image page.png "Extract all information from the main body of the document image and represent it in markdown format, ignoring headers and footers. Tables should be expressed in OTSL format, formulas in the document should be represented using LATEX format, and the parsing should be organized according to the reading order."
+    ./pinfer models/xiaomi-ocr-0.pnf --image page.png > page.md
 
-That is the card's document prompt; the card's other prompts read one region
-(`Extract the text in the image.`, `Parse the table in the image into
-OTSL.`). The file decodes greedily, as the card does (`do_sample=False`).
+A page sent with no text is asked the card's Document prompt, which the file
+carries as `image.prompt` ("Extract all information from the main body of the
+document image and represent it in markdown format, ignoring headers and
+footers. Tables should be expressed in OTSL format, ..."): on the command
+line, in a chat as an empty line after `/image`, and from `serve` as a user
+message of images alone. Text sent with a page replaces it; the card's other
+prompts read one region (`Extract the text in the image.`, `Parse the table in
+the image into OTSL.`). The file decodes greedily, as the card does
+(`do_sample=False`).
+
+**Tables come out as HTML.** The model writes a table as OTSL
+(`<fcel>A<fcel>B<nl>`, Docling's form), which no Markdown viewer draws, and a
+pipe table cannot span cells, so the engine rewrites each one as an HTML
+table while the answer streams (`core/otsl.c`; the file says `out.tables
+otsl`), and a Markdown viewer and the web page draw it in place. The model
+marks no header, so the first row is written as one. `--tables otsl` (CLI and
+`serve`) gives the model's own form. The rewrite is the one the bake-off's
+table tests were scored through, byte for byte on its 98 tables in
+`tests/otsl/cases.txt`; on the table page above the command line, `serve`
+whole and `serve` streamed write the same bytes.
 
 **Why this one.** Three OCR fine-tunes of Qwen3.5-0.8B, all Apache-2.0, and
 the shipped Qwen3.5-0.8B were run through pinfer at `q8_0` on 210 pages of
@@ -4141,10 +4158,9 @@ four pages of median length for their test file:
 The text runs at 14–15 tok/s; a median page writes about 900 tokens. That is
 a stack of pages left to run, not a page to wait on.
 
-**Not done.** Xiaomi's tables come out as OTSL (`<fcel>A<fcel>B<nl>`), which
-no Markdown viewer draws. One page of the 840 runs on the ladder emitted a
-lone byte token, which `serve` replaces with U+FFFD and the command line
-writes as it is.
+**Not done.** One page of the 840 runs on the ladder emitted a lone byte
+token, which `serve` replaces with U+FFFD and the command line writes as it
+is.
 
 ### d1-3B, a decision model: the spike
 

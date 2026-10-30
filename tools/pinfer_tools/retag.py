@@ -24,7 +24,8 @@ What a retag recomputes: the gen.* block of a file that draws tokens (from
 gendefaults' table), the family, the parameter count and the card's metadata
 keys, a recipe for a file written before the key existed, and, with --from,
 the keys a file converted before they existed lacks (Qwen3.5's image params,
-tok.ignore_merges). Every other param is copied as the file has it. That
+tok.ignore_merges), and the family's image.prompt and out.tables. Every other
+param is copied as the file has it. That
 includes v.max_tokens, the image budget: a retag cannot tell a family's
 default from a budget the conversion was given on purpose, so it keeps the
 file's own unless --vision-tokens names one, as convert's --vision-tokens
@@ -149,8 +150,11 @@ def run(in_path, out_path, src=None, meta=None, source=None, name=None, vision_t
     # recomputes none of them, so they stay as the file has them.
     table = cardmeta.merge(card, meta, source)
     for k, v in p.meta.items():
-        if k not in cardmeta.ORDER:
+        if k not in cardmeta.ORDER and k not in gendefaults.META_KEYS:
             table.setdefault(k, v)
+    # Except a family's prompt and output keys, which are gendefaults' table
+    # and so rebuilt, as the gen.* block is: one it no longer names leaves.
+    table.update(gendefaults.family_meta(p.arch, chat, p.name))
 
     print("%s: %s, %s" % (in_path, p.name, p.arch), file=sys.stderr)
     print("  gen defaults: %s" % ("as the file has them: it draws no tokens" if gen is None

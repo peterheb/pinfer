@@ -1214,7 +1214,8 @@ const char *pn_chat_image_marker(uint32_t chat_id);
  * render. The text is malloc'd. */
 char       *pn_chat_content(uint32_t chat_id, const char *role, struct pn_json_doc *d,
                             struct pn_json_node *content, const char **urls,
-                            int max_urls, int *n_urls, const char **why);
+                            int max_urls, int *n_urls, const char *image_prompt,
+                            const char **why);
 /* Why these tools cannot be rendered for this template, or NULL. */
 const char *pn_chat_tools_refused(uint32_t chat_id, const char *tools_json);
 void        pn_chat_set_thinking(pn_chat *c, int on);

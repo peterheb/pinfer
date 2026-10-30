@@ -312,7 +312,7 @@ win_arm64:
 # already take every model through the same code.
 WIN_MODELS := SNAP_MODELS=qwen3.5-0.8b.pnf JSON_MODELS="smollm2-360m.pnf qwen3.5-0.8b.pnf" \
               TOOL_MODELS=qwen3.5-0.8b.pnf
-WIN_TESTS := $(addprefix build/win_x64/tests/,fp16check.exe mathcheck.exe kcheck.exe mdcheck.exe \
+WIN_TESTS := $(addprefix build/win_x64/tests/,fp16check.exe mathcheck.exe kcheck.exe mdcheck.exe otslcheck.exe \
                samplecheck.exe snapcheck.exe headcheck.exe jsoncheck.exe toolcheck.exe decidecheck.exe)
 win_x64_check:
 	$(MAKE) CC=$(WIN_X64_CC) B=build/win_x64/ build/win_x64/pinfer.exe $(WIN_TESTS)
@@ -387,6 +387,12 @@ $(B)tests/mdcheck$(EXE): tests/mdcheck.c core/mdterm.c core/mdterm.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(INC) -o $@ tests/mdcheck.c core/mdterm.c
 
+# The OTSL table rewriter on its own, against otsl2html.py's answers on
+# Xiaomi-OCR-0's tables (tests/otsl/cases.txt).
+$(B)tests/otslcheck$(EXE): tests/otslcheck.c core/otsl.c core/otsl.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(INC) -o $@ tests/otslcheck.c core/otsl.c
+
 # The sampler with no model: the repetition penalty on its own, then the
 # distribution of every case in tests/sample/golden.txt against
 # transformers' (tests/sampleref.py wrote it). The backend comes along for
@@ -403,6 +409,10 @@ check-md-sanitize:
 	      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
 	      $(INC) -o tests/mdcheck-san tests/mdcheck.c core/mdterm.c
 	./tests/mdcheck-san
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Wpedantic -Werror \
+	      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+	      $(INC) -o tests/otslcheck-san tests/otslcheck.c core/otsl.c
+	./tests/otslcheck-san
 
 $(B)tests/membw$(EXE): tests/membw.c
 	@mkdir -p $(dir $@)
@@ -544,7 +554,7 @@ FULL ?=
 # check-probe times tokens of a few milliseconds, so it runs after both
 # streams, with nothing of the check's own beside it.
 CHECK_ENGINE := check-snap check-head check-json check-tools check-det check-smoke check-kind check-decide $(if $(FULL),check-win)
-CHECK_REST   := check-adapters check-python check-image $(if $(FULL),,check-win)
+CHECK_REST   := check-adapters check-python check-image check-ocr $(if $(FULL),,check-win)
 CHECK_BINS   := pinfer $(addprefix $(B)tests/,snapcheck$(EXE) headcheck$(EXE) jsoncheck$(EXE) toolcheck$(EXE) imagecheck$(EXE))
 SPARE_CPUS    = $(shell n=`getconf _NPROCESSORS_ONLN 2>/dev/null`; \
                   c=`cat /sys/devices/system/cpu/cpu*/topology/thread_siblings_list 2>/dev/null | sort -u | wc -l`; \
@@ -572,12 +582,13 @@ check-full:
 # toolchain's own objdump.
 OBJDUMP ?= $(if $(filter win,$(OS)),$(subst clang,objdump,$(CC)),objdump)
 ISA_BIN := $(if $(filter avx2,$(BACKEND)),$(B)pinfer$(EXE) $(B)tests/kcheck$(EXE))
-check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/mathcheck$(EXE) $(B)tests/pnfcheck$(EXE) $(B)tests/kcheck$(EXE) $(B)tests/mdcheck$(EXE) $(B)tests/samplecheck$(EXE) $(B)tests/decidecheck$(EXE) $(ISA_BIN)
+check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/mathcheck$(EXE) $(B)tests/pnfcheck$(EXE) $(B)tests/kcheck$(EXE) $(B)tests/mdcheck$(EXE) $(B)tests/otslcheck$(EXE) $(B)tests/samplecheck$(EXE) $(B)tests/decidecheck$(EXE) $(ISA_BIN)
 	./$(B)tests/fp16check$(EXE)
 	./$(B)tests/mathcheck$(EXE)
 	./$(B)tests/pnfcheck$(EXE)
 	./$(B)tests/kcheck$(EXE)
 	./$(B)tests/mdcheck$(EXE)
+	./$(B)tests/otslcheck$(EXE)
 	./$(B)tests/samplecheck$(EXE) tests/sample/golden.txt
 	./$(B)tests/decidecheck$(EXE) $(DECIDE_GOLDEN)
 	@for b in $(ISA_BIN); do sh tests/isacheck.sh $$b $(OBJDUMP) || exit 1; done
@@ -737,6 +748,28 @@ check-smoke: pinfer
 	  echo "== smoke $(MODELS)/$$f"; python3 tests/smoke.py "$(MODELS)/$$f"; \
 	done; \
 	[ $$ran = 1 ] || echo "check: no chat model in $(MODELS) - skipping check-smoke"
+
+# An OCR file's own question for a page and its tables' flag, rendered and
+# not run (no image is read): a page alone gets image.prompt, from the
+# command line and from a --messages turn of images alone (pn_chat_content,
+# which serve's turns go through too); a page with text keeps its text; and
+# --tables takes html or otsl only. The rewrite itself is otslcheck's.
+OCR_MODEL := xiaomi-ocr-0.pnf
+check-ocr: pinfer
+	@set -e; f="$(MODELS)/$(OCR_MODEL)"; \
+	if [ ! -f "$$f" ]; then echo "check-ocr: no $$f - skipping"; exit 0; fi; \
+	ask="Extract all information from the main body of the document image"; \
+	./pinfer "$$f" --image page.png --dump-prompt | grep -q "<|vision_end|>$$ask" || \
+	  { echo "check-ocr: a page alone is not asked image.prompt"; exit 1; }; \
+	! ./pinfer "$$f" --image page.png "Read it." --dump-prompt | grep -q "$$ask" || \
+	  { echo "check-ocr: a page with text is asked image.prompt as well"; exit 1; }; \
+	m=`mktemp`; printf '[{"role":"user","content":[{"type":"image_url","image_url":{"url":"page.png"}}]}]' > $$m; \
+	./pinfer "$$f" --messages $$m --dump-prompt | grep -q "<|vision_end|>$$ask" || \
+	  { rm -f $$m; echo "check-ocr: a turn of images alone is not asked image.prompt"; exit 1; }; \
+	rm -f $$m; \
+	! ./pinfer "$$f" --tables csv --image page.png --dump-prompt >/dev/null 2>&1 || \
+	  { echo "check-ocr: --tables csv was taken"; exit 1; }; \
+	echo "check-ocr: ok"
 
 # The files converted for something other than text, through tests/smoke.py,
 # which for them checks the refusals instead of the stop: chat, one answer,
@@ -1092,7 +1125,7 @@ clean:
 	      pinfer tests/fp16check tests/mathcheck tests/kcheck tests/membw tests/snapcheck tests/headcheck tests/chunkbench tests/draftbench \
 	      tests/jsoncheck tests/toolcheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
 	      tests/isabench tests/resident tests/q4kbench tests/rowhole tests/pmu \
-	      tests/mdcheck tests/mdcheck-san tests/visenc tests/decidecheck tests/decidecheck-san
+	      tests/mdcheck tests/mdcheck-san tests/otslcheck tests/otslcheck-san tests/visenc tests/decidecheck tests/decidecheck-san
 	rm -rf build
 
 -include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d $(B)tests/kref.d $(B)tests/kmodel.d)

@@ -21,6 +21,7 @@
 #include "tokdata.h"
 #include "json.h"
 #include "mdterm.h"
+#include "otsl.h"
 #include "chat_tools.h"   /* pn_str */
 #include "decide.h"
 #include "libm.h"
@@ -223,6 +224,7 @@ typedef struct {
     const char *effort;               /* reasoning_effort, for the templates
                                        * that read it */
     const char *questions, *get;      /* decide: -q's file, and --get's name */
+    const char *tables;               /* --tables: otsl or html */
     int   ctx, n_predict, stats, raw, thinking, warm, dump_prompt, show_top;
     int   top, all, json, verbose, think_budget, draft;
     int   dims;                       /* embed: keep the first D components */
@@ -319,10 +321,15 @@ static void usage(void) {
 "              the prompt, or of the first chat turn; repeat it for more\n"
 "              than one. In a chat, /image F attaches one to the next turn.\n"
 "              Needs a file converted with its vision tower (Qwen3.5,\n"
-"              Gemma 4 E2B and E4B, LFM2.5-VL, North-Micro-Vision)\n"
+"              Gemma 4 E2B and E4B, LFM2.5-VL, North-Micro-Vision).\n"
+"              An image with no prompt is asked the file's own question\n"
+"              when it has one (an OCR model's: read the page).\n"
 "  --image-tokens N  the most tokens one image becomes (default: the file's,\n"
 "              v.max_tokens). More reads finer text and costs encode time\n"
 "              that grows faster than N; fewer is quicker\n"
+"  --tables html|otsl  for a model that writes its tables as OTSL\n"
+"              (Xiaomi-OCR-0): rewrite each as an HTML table, which a\n"
+"              Markdown viewer draws (the default), or leave its own form\n"
 "  --dump-prompt  print the rendered template and exit, plus one newline\n"
 "  --no-stats  hide the timings printed after each answer\n"
 "  -v          say what was loaded: arch, backend, weight type and source\n"
@@ -461,6 +468,11 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "--file")) o->file = NEXT();
         else if (!strcmp(a, "--messages")) o->msgs = NEXT();
         else if (!strcmp(a, "--image")) image_add(&o->images, NEXT());
+        else if (!strcmp(a, "--tables")) {
+            o->tables = NEXT();
+            if (strcmp(o->tables, "html") && strcmp(o->tables, "otsl"))
+                pn_die("--tables is html or otsl, not %s", o->tables);
+        }
         else if (!strcmp(a, "--tools")) o->tools = NEXT();
         else if (!strcmp(a, "--dump-prompt")) o->dump_prompt = 1;
         else if (!strcmp(a, "--no-stats")) o->stats = 0;
@@ -661,9 +673,13 @@ static void load(pn_model *m, pn_ctx **c, const opts *o, int need) {
 
 /* A user turn's content with its images: one placeholder each, ahead of the
  * text, which is where the model cards put them. The caller frees it. */
+/* The user turn: its pictures' markers, then its text, or with no text the
+ * file's own question for a picture (image.prompt) when it has one. */
 static char *with_images(const pn_model *m, const char *text, int n_img) {
     const char *mark = pn_chat_image_marker(m->chat_id);
     if (n_img && !mark) pn_die("%s's template has no images", m->hdr.name);
+    const char *ask = pn_model_meta(m, "image.prompt");
+    if (n_img && !*text && ask) text = ask;
     size_t len = strlen(text) + (size_t)n_img * (mark ? strlen(mark) : 0) + 1;
     char *s = pn_alloc(len);
     for (int i = 0; i < n_img; i++) strcat(s, mark);
@@ -738,7 +754,8 @@ static pn_chat *load_messages(const opts *o, const pn_model *m, image_list *il) 
         int nu;
         char *text = pn_chat_content(m->chat_id, role, &d,
                                      pn_json_get(&d, &d.nodes[i], "content"),
-                                     urls, MAX_IMAGES, &nu, &why);
+                                     urls, MAX_IMAGES, &nu,
+                                     pn_model_meta(m, "image.prompt"), &why);
         if (!text) pn_die("%s: %s", o->msgs, why);
         for (int k = 0; k < nu && k < MAX_IMAGES; k++) image_add(il, urls[k]);
         pn_chat_add(ch, role, text);
@@ -766,6 +783,7 @@ typedef struct {
     int32_t *hist;
     int hist_n, hist_cap;
     pn_json_mode *jm;             /* --json: built once, reset per answer */
+    int tables;                   /* the answer's OTSL tables go out as HTML */
 } runner;
 
 static void show_alternatives(runner *r, const float *logits) {
@@ -797,6 +815,30 @@ static void md_close(pn_md *md, int *open) {
     *open = 0;
 }
 
+/* Where the answer's bytes go: the word wrapper, through the Markdown
+ * renderer when a terminal has one. The table rewriter writes here too. */
+typedef struct {
+    const runner *r;
+    wrapper *wrp;
+    pn_md *md;
+    int *md_open, dimmed;
+} sink;
+
+static int sink_write(void *user, const char *s, size_t n) {
+    sink *k = user;
+    if (!k->r->md) { wrap_put(k->wrp, s, (int)n); return 0; }
+    /* The reasoning goes through the renderer as well, as plain text: its
+     * markup still disappears and its controls are still made harmless, but
+     * no style of the renderer's resets the dim. */
+    if (!*k->md_open) {
+        pn_md_init(k->md, md_write, k->wrp,
+                   k->dimmed ? k->r->md & ~(unsigned)PN_MD_ANSI : k->r->md);
+        *k->md_open = 1;
+    }
+    pn_md_feed(k->md, s, n);
+    return 0;
+}
+
 /* Streams generated tokens to stdout. Returns the number generated. */
 static int generate(runner *r, const int32_t *prompt, int n_prompt) {
     long two0, back0;
@@ -814,6 +856,9 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
     int dimmed = 0, forced = 0, skip_ws = 0;
     pn_md md;
     int md_open = 0;
+    sink sk = { r, &wrp, &md, &md_open, 0 };
+    pn_otsl tb = {0};
+    pn_otsl_init(&tb, sink_write, &sk);
 
     for (;;) {
         int32_t tok[PN_CHUNK];
@@ -859,16 +904,9 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
             while (skip_ws && len > 0 && isspace((unsigned char)*pp)) { pp++; len--; }
             if (len <= 0) continue;
             skip_ws = 0;
-            if (!r->md) { wrap_put(&wrp, pp, len); continue; }
-            /* The reasoning goes through the renderer as well, as plain text:
-             * its markup still disappears and its controls are still made
-             * harmless, but no style of the renderer's resets the dim. */
-            if (!md_open) {
-                pn_md_init(&md, md_write, &wrp,
-                           dimmed ? r->md & ~(unsigned)PN_MD_ANSI : r->md);
-                md_open = 1;
-            }
-            pn_md_feed(&md, pp, (size_t)len);
+            sk.dimmed = dimmed;
+            if (r->tables && kind == PN_TOK_ANSWER) pn_otsl_feed(&tb, pp, (size_t)len);
+            else sink_write(&sk, pp, (size_t)len);
         }
         if (!got) {
             /* the stop token has its own distribution, and --show-top exists
@@ -890,6 +928,8 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
         if (ids) memcpy(r->hist, ids, (size_t)n * sizeof *ids);
         r->hist_n = n;
     }
+    pn_otsl_finish(&tb);                  /* a table line the stop cut short */
+    pn_otsl_free(&tb);
     md_close(&md, &md_open);              /* the stop, a limit, or Ctrl-C */
     if (r->print) wrap_done(&wrp);
     if (dimmed) fputs("\033[0m", stdout);      /* the block never closed */
@@ -977,10 +1017,13 @@ static int cmd_model(int argc, char **argv, int force_chat) {
                  has_think ? &th : NULL, o.think_budget,
                  has_think && color(1), md_flags(&o), o.draft,
                  o.draft > 0 ? pn_alloc((size_t)max_tok * sizeof(int32_t)) : NULL,
-                 0, max_tok, jm };
+                 0, max_tok, jm,
+                 !o.json && pn_otsl_wanted(pn_model_meta(&m, "out.tables"), o.tables) };
     int32_t *toks = pn_alloc((size_t)max_tok * sizeof(int32_t));
 
     if (o.raw && o.images.n) pn_die("--image needs the chat template, which --raw leaves out");
+    /* a page and no question, to a file that knows what a page is asking */
+    if (!prompt && !force_chat && o.images.n && pn_model_meta(&m, "image.prompt")) prompt = "";
     if (prompt || o.msgs) {
         const char *text = prompt;
         pn_chat *ch = NULL;
@@ -1051,7 +1094,9 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             if (!pn_read_line(line, sizeof line)) break;
             size_t ln = strlen(line);
             while (ln && (line[ln - 1] == '\n' || line[ln - 1] == '\r')) line[--ln] = 0;
-            if (!ln) continue;
+            /* an empty line sends the pictures alone, when the file has a
+             * question for them */
+            if (!ln && !(o.images.n && pn_model_meta(&m, "image.prompt"))) continue;
             /* Slash commands. /new is the name most harnesses settled on;
              * /reset and /clear are accepted because the others use them. A
              * slash the table does not know is an error, not a prompt: a

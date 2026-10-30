@@ -433,6 +433,17 @@ function md(src) {
       let t = "<table><tr>" + cells(l).map(c => "<th>" + c + "</th>").join("") + "</tr>"; i += 2;
       while (i < lines.length && /^\|.*\|\s*$/.test(lines[i])) t += "<tr>" + cells(lines[i++]).map(c => "<td>" + c + "</td>").join("") + "</tr>";
       out.push(t + "</table>");
+    } else if (l === "&lt;table&gt;") {
+      // the HTML table the server writes for an OTSL one (core/otsl.c), and
+      // only its shape: its tags and spans come back, its cells' text stays
+      // text, escaped once as the server escaped it
+      flush(); const t = [];
+      while (i < lines.length && lines[i] !== "&lt;/table&gt;") t.push(lines[i++]);
+      i++;
+      out.push("<table>" + t.slice(1).join("")
+        .replace(/&lt;(\/?)(thead|tr|th|td)((?: (?:colspan|rowspan)=&quot;\d+&quot;)*)&gt;/g,
+                 (_, c, tag, a) => "<" + c + tag + a.replace(/&quot;/g, '"') + ">")
+        .replace(/&amp;(amp|lt|gt);/g, "&$1;") + "</table>");
     } else if (/^(\*\s*){3,}$|^(-\s*){3,}$/.test(l)) { flush(); out.push("<hr>"); i++; }
     else if (!l.trim()) { flush(); i++; }
     else { para.push(l); i++; }

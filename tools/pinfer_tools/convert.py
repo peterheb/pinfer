@@ -2732,6 +2732,7 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
         opt.vision_tokens = XIAOMI_OCR_VISION_TOKENS
     add_qwen35_vision(b, path, opt, cfg, src)
     b.gen(gendefaults.resolve("qwen35", chat, name, path))
+    b.derived_meta.update(gendefaults.family_meta("qwen35", chat, name))
     b.write(out_path, tok_blob)
 
 

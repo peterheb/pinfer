@@ -2461,7 +2461,7 @@
         "weight_type": "q6_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q6_k --lmhead q6_k --vision-type q8_0",
-        "size_bytes": 738602048,
+        "size_bytes": 738602368,
         "size_mb": 738.6,
         "bytes_by_type": {
           "f32": 11936000,
@@ -2521,7 +2521,7 @@
         },
         "source": "Xiaomi-OCR-0 card: generate(max_new_tokens=4096, do_sample=False), greedy."
       },
-      "notes": "An OCR model: a page in, Markdown out, tables as OTSL and formulas as LaTeX, running headers and footers left out. Use the card's document prompt (README). Chosen over LightOnOCR-3-0.8B (84.0, t 1.2) and OvisOCR3 (82.3, t 2.25) on 210 olmOCR-bench pages through pinfer at q8_0, without the headers-and-footers file, which scores a convention; Qwen3.5-0.8B 66.1. Through pinfer at q8_0 its answer to the card's receipt.jpg is the card's receipt.md byte for byte. Its checkpoint has no preprocessor_config.json; the converter reads processor_config.json's image_processor (957cc5b)."
+      "notes": "An OCR model: a page in, Markdown out, formulas as LaTeX, running headers and footers left out. A page sent with no text is asked the card's Document prompt, which the file carries as image.prompt. The model writes its tables as OTSL; the engine rewrites them as HTML tables as the answer streams (out.tables otsl, core/otsl.c), and --tables otsl keeps the model's own form. Chosen over LightOnOCR-3-0.8B (84.0, t 1.2) and OvisOCR3 (82.3, t 2.25) on 210 olmOCR-bench pages through pinfer at q8_0, without the headers-and-footers file, which scores a convention; Qwen3.5-0.8B 66.1. Through pinfer at q8_0 its answer to the card's receipt.jpg is the card's receipt.md byte for byte. Its checkpoint has no preprocessor_config.json; the converter reads processor_config.json's image_processor (957cc5b)."
     },
     {
       "id": "qwen3.5-2b",
