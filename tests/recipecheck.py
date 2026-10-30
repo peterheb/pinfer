@@ -25,11 +25,18 @@ calibration (the decide.calibration metadata, rewritten in place to the same
 length): missing, truncated, a NaN, 1e999, a table of 65 knots, knots out of
 order, per-bucket temperatures (docs/MEMORY_SAFETY.md's malformed-input
 cases; tests/decidecheck.c takes pn_decide_calibration through 40 more).
-Standard library only; about a second on the desktop.
+With --ocr, Xiaomi-OCR-0's: its tasks (the ocr.tasks metadata, rewritten in
+place to the same length) truncated, not a list, empty, seventeen long, and
+with a task missing its prompt or carrying an unknown key, a bad input, out,
+slot or id, an id twice, a slot its prompt has no place for, a bare prompt
+and no slot, an escape in a label, a label too long and one nested; the
+small chat file is also refused tasks of its own, since it takes no images
+(tests/ocrcheck.c takes pn_ocr_parse through the rest). Standard library
+only; about a second on the desktop.
 
     python3 tests/recipecheck.py models/smollm2-135m.pnf [--marked models/k2-type-0.9b.pnf]
         [--cohere models/north-micro-vision.pnf] [--lfm3vl models/lfm3-vl-2b.pnf]
-        [--set models/d1-2b.pnf] [--pinfer ./pinfer]
+        [--set models/d1-2b.pnf] [--ocr models/xiaomi-ocr-0.pnf] [--pinfer ./pinfer]
 """
 import argparse
 import json
@@ -146,6 +153,7 @@ def main():
     ap.add_argument("--cohere", help="North-Micro-Vision's file, tower and all")
     ap.add_argument("--lfm3vl", help="LFM3-VL-2B's file, tower and all")
     ap.add_argument("--set", help="a recipe-3 decision file (d1-2B)")
+    ap.add_argument("--ocr", help="an OCR file with tasks (Xiaomi-OCR-0)")
     ap.add_argument("--pinfer", default="./pinfer")
     a = ap.parse_args()
     p, _, _, _, _ = tables(a.model)
@@ -172,6 +180,11 @@ def main():
                                           (p["tok.pretok"], param("tok.pretok", U32, u(8)))],
          "ignore_merges on a character-level"),
     ]
+    # a metadata key of the same length renamed, so a text file carries tasks
+    cv = meta_value(a.model, "converted")
+    if cv:
+        cases.append(("tasks in a text file", cv[0] - len("converted") - 1, b"ocr.tasks",
+                      "ocr.tasks in a file that takes no images"))
     total = len(cases)
     with tempfile.TemporaryDirectory() as d:
         f = os.path.join(d, "m.pnf")
@@ -366,6 +379,61 @@ def main():
             ]
             bad += cases_on(e, a.pinfer, sc, "set")
             total += len(sc)
+        if a.ocr:
+            x = os.path.join(d, "x.pnf")
+            sparse_copy(a.ocr, x)
+            tok = ("tokenize", "x")
+            r = run(a.pinfer, x, tok)
+            if r.returncode != 0:
+                print("FAIL the sparse copy of %s does not load: %r" % (a.ocr, r.stderr[-300:]))
+                return 1
+            found = meta_value(x, "ocr.tasks")
+            if not found:
+                print("FAIL %s carries no ocr.tasks" % a.ocr)
+                return 1
+            at, n = found
+            with open(x, "rb") as f:
+                f.seek(at)
+                tasks = json.loads(f.read(n))
+            js = lambda v: json.dumps(v, ensure_ascii=False, separators=(",", ":")).encode()
+            same = lambda b: (at, b + b" " * (n - len(b)))
+
+            def edit(i, **keys):
+                """The file's list with task i's keys set, or dropped for None,
+                and the page task's long prompt cut short to leave room."""
+                t = [dict(k) for k in tasks]
+                t[0]["prompt"] = "Read the page."
+                for k, v in keys.items():
+                    if v is None:
+                        t[i].pop(k)
+                    else:
+                        t[i][k] = v
+                return same(js(t))
+            least = lambda i: {"id": "t%d" % i, "label": "T", "input": "page", "out": "text", "prompt": "p"}
+            oc = [
+                ("tasks truncated", *same(js(tasks)[:n // 2]), "ocr.tasks: invalid JSON"),
+                ("tasks not a list", *same(b"{}"), "ocr.tasks: not a list of 1 to 16 tasks"),
+                ("no tasks", *same(b"[]"), "ocr.tasks: not a list of 1 to 16 tasks"),
+                ("17 tasks", *same(js([least(i) for i in range(17)])), "ocr.tasks: not a list of 1 to 16 tasks"),
+                ("a task with no prompt", *edit(2, prompt=None), "ocr.tasks: task 3 has no prompt"),
+                ("an unknown key", *edit(2, prompt=None, prompts=tasks[2]["prompt"]),
+                 'ocr.tasks: task 3: an unknown or repeated key "prompts"'),
+                ("input everywhere", *edit(1, input="everywhere"), "ocr.tasks: task 2: input is page or region"),
+                ("out html", *edit(2, out="html"), "ocr.tasks: task 3: out is markdown, text, table, latex or json"),
+                ("slot schema", *edit(4, slot="schema"), "ocr.tasks: task 5: slot is fields or question"),
+                ("an id with a capital", *edit(3, id="Formula"), "ocr.tasks: task 4: an id is 1 to 23 of a-z"),
+                ("one id twice", *edit(5, id="kie"), 'ocr.tasks: task 6: id "kie" is taken'),
+                ("a question slot and no {question}", *edit(5, prompt="What does it say?"),
+                 "ocr.tasks: task 6: its prompt has no {question} for its slot"),
+                ("a bare prompt and no slot", *edit(1, bare="Read it."),
+                 "ocr.tasks: task 2: a bare prompt is for a task with a slot"),
+                ("an escape in a label", *edit(1, label="Text\x1b[2J"),
+                 "ocr.tasks: task 2: a label is 1 to 47 bytes and no control characters"),
+                ("a label of 48", *edit(1, label="L" * 48), "ocr.tasks: task 2: a label is 1 to 47 bytes"),
+                ("a label nested", *edit(1, label={"en": "Text"}), "nested deeper than 2"),
+            ]
+            bad += cases_on(x, a.pinfer, oc, "ocr", tok)
+            total += len(oc)
     print("recipecheck: %d of %d refused at load" % (total - bad, total))
     return 1 if bad else 0
 

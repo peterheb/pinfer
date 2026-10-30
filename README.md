@@ -4055,7 +4055,8 @@ pi5a for the Pi times.
 
 ### Xiaomi-OCR-0, measured on what it is for
 
-SeerRay-Lab's Xiaomi-OCR-0 (created 2026-09-29, Apache-2.0) is
+Xiaomi-OCR-0 (xiaomi-research, first published as SeerRay-Lab's; created
+2026-09-29, Apache-2.0) is
 Qwen3.5-0.8B-Base trained to read documents: a page in, Markdown out, its
 tables in OTSL and its formulas in LaTeX, with the running header and footer
 left out. It is the Qwen3.5-0.8B shape tensor for tensor (473 tensors, the
@@ -4071,10 +4072,44 @@ carries as `image.prompt` ("Extract all information from the main body of the
 document image and represent it in markdown format, ignoring headers and
 footers. Tables should be expressed in OTSL format, ..."): on the command
 line, in a chat as an empty line after `/image`, and from `serve` as a user
-message of images alone. Text sent with a page replaces it; the card's other
-prompts read one region (`Extract the text in the image.`, `Parse the table in
-the image into OTSL.`). The file decodes greedily, as the card does
-(`do_sample=False`).
+message of images alone. Text sent with a page replaces it. The file decodes
+greedily, as the card does (`do_sample=False`).
+
+**The card's other jobs are tasks.** The file carries each of the card's
+prompts as a task (`ocr.tasks`, read at load by `core/ocr.c`), and `--task`
+sends one by name, the prompt argument filling its slot:
+
+    ./pinfer models/xiaomi-ocr-0.pnf --image table.png --task table
+    ./pinfer models/xiaomi-ocr-0.pnf --image receipt.jpg --task kie "date, total_amount"
+    ./pinfer models/xiaomi-ocr-0.pnf --image page.png --task ask "Who signed it?"
+
+| task | reads | writes | the prompt argument |
+|---|---|---|---|
+| `document` | a page | Markdown | none |
+| `text` | a region | plain text | none |
+| `table` | a region | a table | none |
+| `formula` | a region | LaTeX | none |
+| `kie` | a page | JSON | the fields to read; none asks for the fields the page has |
+| `ask` | a page | a short answer | the question |
+
+The first four are the card's "Task prompts" table, and a region is a crop of
+the page, cut before it is sent. `kie` sends the card's schema,
+`json.dumps({name: ""}, indent=4)` of the names split at commas and line
+ends, as the repository's MCP server writes it, and that server's own prompt
+when no field is named. `ask` sends the question and the demo's "Answer the
+question using a single word or phrase." `pinfer info` lists the tasks, and
+`serve` reports them, prompts and all, under `pinfer.ocr` in `/v1/models`;
+a request's `"tables": "otsl"` asks for one answer's tables as the model
+wrote them.
+
+**Thinking stays off.** Qwen3.5's template can open a think block, and an OCR
+fine-tune is not trained to use one. Asked to think, Xiaomi-OCR-0 closes it
+with its first token: on 70 of the 210 pages (ten from each test file) at
+2304 image tokens, every answer began with `</think>`, and all 539 tests
+scored as they do with thinking off (86.9 without headers and footers). On
+seven pages, OvisOCR3 did the same (76.4 both ways); LightOnOCR-3 never closed
+the block, so it answered nothing (0.0 against 77.0, t 5.55); and the base
+Qwen3.5-0.8B ran 3 of the 7 to a 12,288-token cap (37.8 against 49.0, t 0.89).
 
 **Tables come out as HTML.** The model writes a table as OTSL
 (`<fcel>A<fcel>B<nl>`, Docling's form), which no Markdown viewer draws, and a

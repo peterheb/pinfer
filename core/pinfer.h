@@ -255,6 +255,9 @@ typedef struct pn_model {
      * tensors) and its arch knows how to run it; NULL otherwise, and then
      * nothing in the text path changes. core/vision.h. */
     struct pn_vision *vision;
+    /* An OCR file's tasks, the card's prompt for each, from the ocr.tasks
+     * metadata (core/ocr.h); NULL for any other file. */
+    struct pn_ocr *ocr;
 } pn_model;
 
 /* The metadata table. `pn_model_meta` returns the value for a key or NULL;

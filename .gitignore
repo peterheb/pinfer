@@ -18,6 +18,10 @@
 /tests/toolcheck
 /tests/mdcheck
 /tests/mdcheck-san
+/tests/otslcheck
+/tests/otslcheck-san
+/tests/ocrcheck
+/tests/ocrcheck-san
 /tests/samplecheck
 /tests/decidecheck
 /tests/decidecheck-san

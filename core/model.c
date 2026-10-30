@@ -8,6 +8,7 @@
  */
 #include "pinfer.h"
 #include "decide.h"   /* pn_decide_calibration */
+#include "ocr.h"      /* pn_ocr_parse */
 #include "os.h"
 #include "tokdata.h"
 #include "vision.h"
@@ -436,6 +437,19 @@ static void bind_set(pn_model *m, const char *path) {
         pn_die("%s: decide.calibration: %s", path, why);
 }
 
+/* An OCR file's tasks (core/ocr.c), parsed strictly at load rather than at
+ * the first request that reads them. They say what to do with a picture, so
+ * a file that cannot read one carries them by mistake. */
+static void bind_ocr(pn_model *m, const char *path) {
+    const char *tasks = pn_model_meta(m, "ocr.tasks");
+    if (!tasks) return;
+    if (!pn_model_image_tokens(m) || !pn_model_has_vision(m))
+        pn_die("%s: ocr.tasks in a file that takes no images", path);
+    char why[200];
+    m->ocr = pn_alloc(sizeof *m->ocr);
+    if (pn_ocr_parse(tasks, m->ocr, why, sizeof why)) pn_die("%s: ocr.tasks: %s", path, why);
+}
+
 void pn_model_load(pn_model *m, const char *path) {
     memset(m, 0, sizeof *m);
     m->mem_avail = pn_os_mem_available();          /* before the file: pinfer.h */
@@ -617,6 +631,7 @@ void pn_model_load(pn_model *m, const char *path) {
     if (m->dec.recipe == 2) bind_decide(m, path);
     if (m->dec.recipe == 3) bind_set(m, path);
     pn_vision_load(m);
+    bind_ocr(m, path);
 
     /* Advise the kernel we will stream the weights; the page cache holds the
      * whole model after the first pass. All but what held_back names: the
@@ -667,6 +682,8 @@ void pn_model_free(pn_model *m) {
     pn_vision_free(m);
     free(m->layers);
     free(m->dec.cal);
+    if (m->ocr) pn_ocr_free(m->ocr);
+    free(m->ocr);
     if (m->map) pn_unmap(m->map, m->map_size);
     memset(m, 0, sizeof *m);
 }

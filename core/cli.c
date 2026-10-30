@@ -22,6 +22,7 @@
 #include "json.h"
 #include "mdterm.h"
 #include "otsl.h"
+#include "ocr.h"
 #include "chat_tools.h"   /* pn_str */
 #include "decide.h"
 #include "libm.h"
@@ -225,6 +226,7 @@ typedef struct {
                                        * that read it */
     const char *questions, *get;      /* decide: -q's file, and --get's name */
     const char *tables;               /* --tables: otsl or html */
+    const char *task;                 /* --task: an OCR file's task, by id */
     int   ctx, n_predict, stats, raw, thinking, warm, dump_prompt, show_top;
     int   top, all, json, verbose, think_budget, draft;
     int   dims;                       /* embed: keep the first D components */
@@ -327,6 +329,10 @@ static void usage(void) {
 "  --image-tokens N  the most tokens one image becomes (default: the file's,\n"
 "              v.max_tokens). More reads finer text and costs encode time\n"
 "              that grows faster than N; fewer is quicker\n"
+"  --task ID   an OCR file's prompt for one job, by name: the card's own for\n"
+"              a page, a table, a formula... (an ID the file lacks lists\n"
+"              its tasks). Where a task takes fields or a question, the\n"
+"              prompt argument is that: --task kie \"date, total\"\n"
 "  --tables html|otsl  for a model that writes its tables as OTSL\n"
 "              (Xiaomi-OCR-0): rewrite each as an HTML table, which a\n"
 "              Markdown viewer draws (the default), or leave its own form\n"
@@ -473,6 +479,7 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
             if (strcmp(o->tables, "html") && strcmp(o->tables, "otsl"))
                 pn_die("--tables is html or otsl, not %s", o->tables);
         }
+        else if (!strcmp(a, "--task")) o->task = NEXT();
         else if (!strcmp(a, "--tools")) o->tools = NEXT();
         else if (!strcmp(a, "--dump-prompt")) o->dump_prompt = 1;
         else if (!strcmp(a, "--no-stats")) o->stats = 0;
@@ -1033,6 +1040,37 @@ static unsigned md_flags(const opts *o) {
     return PN_MD_URLS | (color(1) ? (unsigned)PN_MD_ANSI : 0u);
 }
 
+/* An OCR file's tasks, one a line: `pinfer info` and an unknown --task */
+static void print_tasks(FILE *f, const pn_ocr *o) {
+    for (int i = 0; i < o->n; i++) {
+        const pn_ocr_task *t = &o->t[i];
+        fprintf(f, "  %-10s %-16s %s -> %s%s\n", t->id, t->label, pn_ocr_input_name(t->input),
+                pn_ocr_out_name(t->out),
+                t->slot == PN_OCR_FIELDS ? "; the prompt names its fields: \"date, total\""
+                : t->slot == PN_OCR_QUESTION ? "; the prompt is its question" : "");
+    }
+}
+
+/* --task ID: an OCR file's prompt for one job (core/ocr.h), with `text`, the
+ * prompt argument, in its slot. It is one picture's one answer, so it needs
+ * --image and takes no conversation. An ID the file lacks lists the ones it
+ * has, which is how a user finds them. */
+static char *ocr_task(const pn_model *m, const opts *o, const char *text, int chat) {
+    if (!m->ocr) pn_die("%s has no OCR tasks for --task (ocr.tasks)", m->hdr.name);
+    const pn_ocr_task *t = pn_ocr_find(m->ocr, o->task);
+    if (!t) {
+        fprintf(stderr, "pinfer: %s has no task %s. Its tasks:\n", m->hdr.name, o->task);
+        print_tasks(stderr, m->ocr);
+        exit(1);
+    }
+    if (chat || o->msgs) pn_die("--task is one answer about one picture, not a conversation");
+    if (!o->images.n) pn_die("--task %s reads a picture: give it one with --image", t->id);
+    char why[200];
+    char *p = pn_ocr_prompt(t, text, why, sizeof why);
+    if (!p) pn_die("%s", why);
+    return p;
+}
+
 static int cmd_model(int argc, char **argv, int force_chat) {
     opts o = default_opts();
     const char *prompt = parse_opts(argc, argv, &o);
@@ -1069,6 +1107,8 @@ static int cmd_model(int argc, char **argv, int force_chat) {
     int32_t *toks = pn_alloc((size_t)max_tok * sizeof(int32_t));
 
     if (o.raw && o.images.n) pn_die("--image needs the chat template, which --raw leaves out");
+    char *task = o.task ? ocr_task(&m, &o, prompt, force_chat) : NULL;
+    if (task) prompt = task;
     /* a page and no question, to a file that knows what a page is asking */
     if (!prompt && !force_chat && o.images.n && pn_model_meta(&m, "image.prompt")) prompt = "";
     if (prompt || o.msgs) {
@@ -1224,6 +1264,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
     }
 
     image_clear(&o.images);
+    free(task);
     free(toks);
     free(r.hist);
     pn_json_mode_free(jm);
@@ -2407,6 +2448,10 @@ static int cmd_info(int argc, char **argv) {
             if (n == 0) printf("\nmetadata\n");
             printf("  %-24s %s\n", k, v);
         }
+    }
+    if (m.ocr) {
+        printf("\ntasks (%d), for --task\n", m.ocr->n);
+        print_tasks(stdout, m.ocr);
     }
 
     printf("\nparams (%u)\n", m.hdr.n_params);

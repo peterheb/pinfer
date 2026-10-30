@@ -1,0 +1,254 @@
+/* An OCR file's tasks: the ocr.tasks metadata, read at load, and the text a
+ * task sends once a user's fields or question are filled into it.
+ *
+ * An OCR fine-tune is driven by its card's prompts, one per job: Xiaomi-OCR-0's
+ * card and demo give one for a page, for a region of plain text, a table or a
+ * formula, for a form's fields and for a question about the page. The
+ * converter writes them into the file (tools/pinfer_tools/gendefaults.py), so
+ * the command line's --task and a client of /v1/models offer them by name
+ * instead of asking a user to retype them. A task also says what it reads, a
+ * page or a region of one, and what it writes, which is how a client draws
+ * the answer.
+ *
+ * The metadata is file-derived input (docs/MEMORY_SAFETY.md): strict JSON,
+ * every key known, every enum one of its names, every string bounded, and
+ * anything else a load error rather than a task quietly dropped.
+ */
+#include "ocr.h"
+
+#include "chat_tools.h"   /* pn_str, pn_dumps_str */
+#include "json.h"
+#include "pinfer.h"       /* pn_die, pn_size_mul */
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* A prompt or a bare prompt, in bytes. The longest a card gives, Xiaomi's
+ * page prompt, is 309. */
+#define PROMPT_MAX 8192
+
+static const char *const INPUTS[] = { "page", "region" };
+static const char *const OUTS[]   = { "markdown", "text", "table", "latex", "json" };
+static const char *const SLOTS[]  = { NULL, "fields", "question" };
+static const char *const MARKS[]  = { NULL, "{fields}", "{question}" };   /* where a slot goes */
+
+static const char *const KEYS[] = { "id", "label", "input", "out", "prompt", "slot", "bare" };
+enum { K_ID, K_LABEL, K_INPUT, K_OUT, K_PROMPT, K_SLOT, K_BARE, N_KEYS };
+
+#define COUNT(a) ((int)(sizeof a / sizeof *a))
+
+static int fail(char *why, size_t why_n, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(why, why_n, fmt, ap);
+    va_end(ap);
+    return -1;
+}
+
+static int lookup(const char *s, const char *const *names, int n) {
+    for (int i = 0; i < n; i++)
+        if (names[i] && !strcmp(s, names[i])) return i;
+    return -1;
+}
+
+/* 1 when s holds nothing a terminal acts on: no C0 control (tab and newline
+ * allowed where `nl`), no DEL, and no C1 control, U+0080 to U+009F, which is
+ * C2 80 to C2 9F in the UTF-8 that pn_json_check has already proven. */
+static int plain(const char *s, int nl) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < 0x20 && !(nl && (*p == '\t' || *p == '\n'))) return 0;
+        if (*p == 0x7f || (*p == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f)) return 0;
+    }
+    return 1;
+}
+
+/* a prompt or a bare prompt */
+static int text_ok(const char *s) {
+    size_t n = strlen(s);
+    return n && n <= PROMPT_MAX && plain(s, 1);
+}
+
+static char *dup(const char *s) {
+    char *p = strdup(s);
+    if (!p) pn_die("out of memory");
+    return p;
+}
+
+/* One task, checked whole before o->n counts it. */
+static int task(pn_json_doc *d, pn_json_node *v, pn_ocr *o, char *why, size_t why_n) {
+    int n = o->n + 1;
+    if (v->kind != PNJ_OBJ) return fail(why, why_n, "task %d is not an object", n);
+    const char *s[N_KEYS] = { 0 };
+    for (int k = v->first; k >= 0; k = d->nodes[k].next) {
+        pn_json_node *m = &d->nodes[k];
+        int i = lookup(m->key, KEYS, N_KEYS);
+        if (i < 0 || s[i])
+            return fail(why, why_n, "task %d: an unknown or repeated key \"%.40s\"", n,
+                        plain(m->key, 0) ? m->key : "?");
+        if (m->kind != PNJ_STR) return fail(why, why_n, "task %d: %s is not a string", n, KEYS[i]);
+        s[i] = m->v.str;
+    }
+    for (int i = K_ID; i <= K_PROMPT; i++)
+        if (!s[i]) return fail(why, why_n, "task %d has no %s", n, KEYS[i]);
+
+    pn_ocr_task *t = &o->t[o->n];
+    size_t len = strlen(s[K_ID]);
+    if (!len || len >= sizeof t->id
+        || strspn(s[K_ID], "abcdefghijklmnopqrstuvwxyz0123456789_-") != len)
+        return fail(why, why_n, "task %d: an id is 1 to %d of a-z, 0-9, _ and -", n,
+                    (int)sizeof t->id - 1);
+    if (pn_ocr_find(o, s[K_ID])) return fail(why, why_n, "task %d: id \"%s\" is taken", n, s[K_ID]);
+    len = strlen(s[K_LABEL]);
+    if (!len || len >= sizeof t->label || !plain(s[K_LABEL], 0))
+        return fail(why, why_n, "task %d: a label is 1 to %d bytes and no control characters", n,
+                    (int)sizeof t->label - 1);
+    if ((t->input = lookup(s[K_INPUT], INPUTS, COUNT(INPUTS))) < 0)
+        return fail(why, why_n, "task %d: input is page or region", n);
+    if ((t->out = lookup(s[K_OUT], OUTS, COUNT(OUTS))) < 0)
+        return fail(why, why_n, "task %d: out is markdown, text, table, latex or json", n);
+    t->slot = PN_OCR_NO_SLOT;
+    if (s[K_SLOT] && (t->slot = lookup(s[K_SLOT], SLOTS, COUNT(SLOTS))) < 0)
+        return fail(why, why_n, "task %d: slot is fields or question", n);
+    if (!text_ok(s[K_PROMPT]) || (s[K_BARE] && !text_ok(s[K_BARE])))
+        return fail(why, why_n, "task %d: a prompt is 1 to %d bytes and no control characters "
+                    "but tab and newline", n, PROMPT_MAX);
+    if (t->slot && !strstr(s[K_PROMPT], MARKS[t->slot]))
+        return fail(why, why_n, "task %d: its prompt has no %s for its slot", n, MARKS[t->slot]);
+    if (s[K_BARE] && !t->slot)
+        return fail(why, why_n, "task %d: a bare prompt is for a task with a slot", n);
+
+    memcpy(t->id, s[K_ID], strlen(s[K_ID]) + 1);
+    memcpy(t->label, s[K_LABEL], strlen(s[K_LABEL]) + 1);
+    t->prompt = dup(s[K_PROMPT]);
+    t->bare = s[K_BARE] ? dup(s[K_BARE]) : NULL;
+    o->n++;
+    return 0;
+}
+
+int pn_ocr_parse(const char *json, pn_ocr *o, char *why, size_t why_n) {
+    memset(o, 0, sizeof *o);
+    size_t len = strlen(json);
+    /* strict JSON: the list, a task, and nothing deeper */
+    if (pn_json_check(json, len, 2, why, why_n)) return -1;
+    char *src = malloc(len + 1);
+    if (!src) pn_die("out of memory");
+    memcpy(src, json, len + 1);
+    pn_json_doc d = {0};
+    int rc = 0;
+    pn_json_node *root = pn_json_parse(&d, src, 1) < 0 ? NULL : pn_json_root(&d);
+    if (!root || root->kind != PNJ_ARR || root->count < 1 || root->count > PN_OCR_MAX)
+        rc = fail(why, why_n, "not a list of 1 to %d tasks", PN_OCR_MAX);
+    else
+        for (int k = root->first; k >= 0 && !rc; k = d.nodes[k].next)
+            rc = task(&d, &d.nodes[k], o, why, why_n);
+    pn_json_free(&d);
+    if (rc) pn_ocr_free(o);
+    return rc;
+}
+
+void pn_ocr_free(pn_ocr *o) {
+    for (int i = 0; i < o->n; i++) {
+        free(o->t[i].prompt);
+        free(o->t[i].bare);
+    }
+    memset(o, 0, sizeof *o);
+}
+
+const pn_ocr_task *pn_ocr_find(const pn_ocr *o, const char *id) {
+    for (int i = 0; o && i < o->n; i++)
+        if (!strcmp(o->t[i].id, id)) return &o->t[i];
+    return NULL;
+}
+
+const char *pn_ocr_input_name(int input) { return input >= 0 && input < COUNT(INPUTS) ? INPUTS[input] : NULL; }
+const char *pn_ocr_out_name(int out)     { return out >= 0 && out < COUNT(OUTS) ? OUTS[out] : NULL; }
+const char *pn_ocr_slot_name(int slot)   { return slot >= 0 && slot < COUNT(SLOTS) ? SLOTS[slot] : NULL; }
+
+/* ------------------------------------------------------------- a slot -- */
+
+/* JavaScript's /^[ \t\n\v\f\r]+|[ \t\n\v\f\r]+$/, which is how the web page
+ * trims: ASCII only, so the two fill a slot byte for byte. */
+static int ws(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+
+/* The length of the separator between two field names at e, or 0. */
+static size_t sep_at(const char *e) {
+    if (*e == ',' || *e == '\n') return 1;
+    return strncmp(e, "\xef\xbc\x8c", 3) ? 0 : 3;     /* U+FF0C, the fullwidth comma */
+}
+
+/* The names of a fields slot as the schema Xiaomi-OCR-0's card writes:
+ * json.dumps({name: "", ...}, ensure_ascii=False, indent=4). The number of
+ * names written, 0 when none is left once the empty and the repeated ones
+ * are dropped. */
+static size_t schema(pn_str *s, const char *text) {
+    size_t len = strlen(text);
+    char *buf = dup(text);
+    /* a name is a byte and a separator at the least */
+    char **name = malloc(pn_size_mul(len / 2 + 1, sizeof *name, "fields"));
+    if (!name) pn_die("out of memory");
+    size_t n = 0;
+    for (char *p = buf;;) {
+        char *e = p;
+        size_t k = 0;
+        while (*e && !(k = sep_at(e))) e++;
+        int last = !*e;
+        *e = 0;
+        while (ws(*p)) p++;
+        for (char *q = e; q > p && ws(q[-1]); q--) q[-1] = 0;
+        size_t i = 0;
+        while (i < n && strcmp(name[i], p)) i++;
+        if (*p && i == n) name[n++] = p;
+        if (last) break;
+        p = e + k;
+    }
+    for (size_t i = 0; i < n; i++) {
+        pn_str_puts(s, i ? ",\n    " : "{\n    ");
+        pn_dumps_str(s, name[i]);
+        pn_str_puts(s, ": \"\"");
+    }
+    if (n) pn_str_puts(s, "\n}");
+    free(name);
+    free(buf);
+    return n;
+}
+
+/* prompt with every `mark` in it replaced by with[0, with_n) */
+static char *fill(const char *prompt, const char *mark, const char *with, size_t with_n) {
+    pn_str s = {0};
+    size_t m = strlen(mark);
+    for (const char *p = prompt;;) {
+        const char *q = strstr(p, mark);
+        if (!q) { pn_str_puts(&s, p); break; }
+        pn_str_put(&s, p, (size_t)(q - p));
+        pn_str_put(&s, with, with_n);
+        p = q + m;
+    }
+    return s.p;
+}
+
+char *pn_ocr_prompt(const pn_ocr_task *t, const char *text, char *why, size_t why_n) {
+    const char *a = text ? text : "", *b = a + strlen(a);
+    while (ws(*a)) a++;
+    while (b > a && ws(b[-1])) b--;
+    if (!t->slot) {
+        if (a < b) {
+            fail(why, why_n, "the %s task takes no text: it sends the card's prompt", t->id);
+            return NULL;
+        }
+        return dup(t->prompt);
+    }
+    pn_str with = {0};
+    if (t->slot == PN_OCR_FIELDS) schema(&with, a);
+    else if (a < b) pn_str_put(&with, a, (size_t)(b - a));
+    if (!with.n && t->bare) return dup(t->bare);
+    if (!with.n) {
+        fail(why, why_n, "the %s task needs %s", t->id,
+             t->slot == PN_OCR_FIELDS ? "the names of the fields to read" : "a question");
+        return NULL;
+    }
+    char *p = fill(t->prompt, MARKS[t->slot], with.p, with.n);
+    pn_str_free(&with);
+    return p;
+}

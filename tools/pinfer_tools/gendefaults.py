@@ -366,18 +366,50 @@ def think_budget(arch, chat, name=""):
 # What a family's card says about its prompt and its output, as metadata keys
 # the engine reads: image.prompt is the question a picture sent with no text
 # is asked, out.tables "otsl" says the answer's tables come as OTSL, which the
-# engine writes as HTML unless --tables otsl. Xiaomi-OCR-0's prompt is its
-# card's Document prompt, the one its olmOCR-bench score in the README was
-# measured with; the card's other prompts read one region of a page.
-META_KEYS = ("image.prompt", "out.tables")
+# engine writes as HTML unless --tables otsl, and ocr.tasks is the card's
+# prompt for each job (core/ocr.h), which --task and the web page's OCR
+# layout offer by name. Xiaomi-OCR-0's image.prompt is its card's Document
+# prompt, the one its olmOCR-bench score in the README was measured with.
+XIAOMI_DOC = ("Extract all information from the main body of the document image and "
+              "represent it in markdown format, ignoring headers and footers. Tables "
+              "should be expressed in OTSL format, formulas in the document should be "
+              "represented using LATEX format, and the parsing should be organized "
+              "according to the reading order.")
+
+# Xiaomi-OCR-0's tasks. The first four are its card's "Task prompts" table
+# (xiaomi-research/Xiaomi-OCR-0 at bbd8cf8). Key information is the card's
+# KIE example, the schema in place of {fields}, which is how the repository's
+# skills/xiaomi-ocr/mcp_ocr_server.py (_schema_prompt) writes it, and its
+# prompt for no fields is that function's own. Ask is demo/server.py's VQA
+# prompt (build_task_prompt): the question, then the request for a short
+# answer. The demo splits a list of fields at commas, fullwidth commas and
+# line ends and strips each name; core/ocr.c does the same at newlines and
+# with ASCII white space.
+XIAOMI_TASKS = [
+    {"id": "document", "label": "Document", "input": "page", "out": "markdown",
+     "prompt": XIAOMI_DOC},
+    {"id": "text", "label": "Text", "input": "region", "out": "text",
+     "prompt": "Extract the text in the image."},
+    {"id": "table", "label": "Table", "input": "region", "out": "table",
+     "prompt": "Parse the table in the image into OTSL."},
+    {"id": "formula", "label": "Formula", "input": "region", "out": "latex",
+     "prompt": "Identify the formula in the image and represent it using LATEX format."},
+    {"id": "kie", "label": "Key information", "input": "page", "out": "json",
+     "slot": "fields",
+     "prompt": "Extract key information in the image\n\nPlease output the key information "
+               "in JSON format according to the following schema:\n{fields}",
+     "bare": "Extract the key information from the document image as a JSON object. Use "
+             "concise field names. Return JSON only; use an empty string for missing values."},
+    {"id": "ask", "label": "Ask", "input": "page", "out": "text", "slot": "question",
+     "prompt": "{question}\nAnswer the question using a single word or phrase."},
+]
+
+META_KEYS = ("image.prompt", "out.tables", "ocr.tasks")
 META = {
     "xiaomi-ocr": {
-        "image.prompt": "Extract all information from the main body of the document image and "
-                        "represent it in markdown format, ignoring headers and footers. Tables "
-                        "should be expressed in OTSL format, formulas in the document should be "
-                        "represented using LATEX format, and the parsing should be organized "
-                        "according to the reading order.",
+        "image.prompt": XIAOMI_DOC,
         "out.tables": "otsl",
+        "ocr.tasks": json.dumps(XIAOMI_TASKS, ensure_ascii=False, separators=(",", ":")),
     },
 }
 

@@ -2435,33 +2435,33 @@
       "id": "xiaomi-ocr-0",
       "name": "Xiaomi-OCR-0",
       "family": "Qwen3.5",
-      "vendor": "SeerRay-Lab",
+      "vendor": "xiaomi-research",
       "parameters": "852M (Qwen3.5-0.8B's shape and tower)",
       "arch": "qwen35",
       "release_date": "2026-09-29",
       "status": "shipping",
       "source": {
         "kind": "bf16 checkpoint",
-        "repo": "SeerRay-Lab/Xiaomi-OCR-0",
-        "vendor_repo": "SeerRay-Lab/Xiaomi-OCR-0",
+        "repo": "xiaomi-research/Xiaomi-OCR-0",
+        "vendor_repo": "xiaomi-research/Xiaomi-OCR-0",
         "file": "model.safetensors",
         "revision": "bbd8cf8d21f256b3644b44cb860f3a7cecb93c30",
         "sha256": "d4551e9f6127ac9e35cff7b4f7a72a90410e03e6c8676a36f0e2b7eaeb5d5348",
-        "url": "https://huggingface.co/SeerRay-Lab/Xiaomi-OCR-0/blob/bbd8cf8d21f256b3644b44cb860f3a7cecb93c30/model.safetensors",
-        "card": "https://huggingface.co/SeerRay-Lab/Xiaomi-OCR-0",
+        "url": "https://huggingface.co/xiaomi-research/Xiaomi-OCR-0/blob/bbd8cf8d21f256b3644b44cb860f3a7cecb93c30/model.safetensors",
+        "card": "https://huggingface.co/xiaomi-research/Xiaomi-OCR-0",
         "gated": false
       },
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "SeerRay-Lab"
+        "credit": "xiaomi-research"
       },
       "build": {
         "file": "xiaomi-ocr-0.pnf",
         "weight_type": "q6_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q6_k --lmhead q6_k --vision-type q8_0",
-        "size_bytes": 738602368,
+        "size_bytes": 738603712,
         "size_mb": 738.6,
         "bytes_by_type": {
           "f32": 11936000,
@@ -2470,7 +2470,7 @@
         },
         "imatrix": null,
         "payload_sha256": "2886815972cb9f3061a886cffa73634ac649fc24685c3e917d01b8c9bed87210",
-        "converter": "pinfer-tools 0.2.0 2b6b232",
+        "converter": "pinfer-tools 0.2.0 585be62",
         "converted": "2026-10-30",
         "pinfer_min": "0.2.0",
         "vision": {
@@ -2521,7 +2521,7 @@
         },
         "source": "Xiaomi-OCR-0 card: generate(max_new_tokens=4096, do_sample=False), greedy."
       },
-      "notes": "An OCR model: a page in, Markdown out, formulas as LaTeX, running headers and footers left out. A page sent with no text is asked the card's Document prompt, which the file carries as image.prompt. The model writes its tables as OTSL; the engine rewrites them as HTML tables as the answer streams (out.tables otsl, core/otsl.c), and --tables otsl keeps the model's own form. Chosen over LightOnOCR-3-0.8B (84.0, t 1.2) and OvisOCR3 (82.3, t 2.25) on 210 olmOCR-bench pages through pinfer at q8_0, without the headers-and-footers file, which scores a convention; Qwen3.5-0.8B 66.1. Through pinfer at q8_0 its answer to the card's receipt.jpg is the card's receipt.md byte for byte. Its checkpoint has no preprocessor_config.json; the converter reads processor_config.json's image_processor (957cc5b)."
+      "notes": "An OCR model: a page in, Markdown out, formulas as LaTeX, running headers and footers left out. A page sent with no text is asked the card's Document prompt, which the file carries as image.prompt, and the card's other jobs (a text, table or formula region, key fields as JSON, a short answer to a question) are tasks the file carries as ocr.tasks: --task by name, pinfer.ocr in /v1/models. The model writes its tables as OTSL; the engine rewrites them as HTML tables as the answer streams (out.tables otsl, core/otsl.c), and --tables otsl keeps the model's own form. Chosen over LightOnOCR-3-0.8B (84.0, t 1.2) and OvisOCR3 (82.3, t 2.25) on 210 olmOCR-bench pages through pinfer at q8_0, without the headers-and-footers file, which scores a convention; Qwen3.5-0.8B 66.1. Through pinfer at q8_0 its answer to the card's receipt.jpg is the card's receipt.md byte for byte. Its checkpoint has no preprocessor_config.json; the converter reads processor_config.json's image_processor (957cc5b). First published as SeerRay-Lab/Xiaomi-OCR-0, which the file's own metadata names; the repository moved to xiaomi-research at the same revision. Thinking stays off: asked to think it closes the block with its first token (70 pages, all 539 tests the same)."
     },
     {
       "id": "qwen3.5-2b",

@@ -312,7 +312,7 @@ win_arm64:
 # already take every model through the same code.
 WIN_MODELS := SNAP_MODELS=qwen3.5-0.8b.pnf JSON_MODELS="smollm2-360m.pnf qwen3.5-0.8b.pnf" \
               TOOL_MODELS=qwen3.5-0.8b.pnf
-WIN_TESTS := $(addprefix build/win_x64/tests/,fp16check.exe mathcheck.exe kcheck.exe mdcheck.exe otslcheck.exe \
+WIN_TESTS := $(addprefix build/win_x64/tests/,fp16check.exe mathcheck.exe kcheck.exe mdcheck.exe otslcheck.exe ocrcheck.exe \
                samplecheck.exe snapcheck.exe headcheck.exe jsoncheck.exe toolcheck.exe decidecheck.exe)
 win_x64_check:
 	$(MAKE) CC=$(WIN_X64_CC) B=build/win_x64/ build/win_x64/pinfer.exe $(WIN_TESTS)
@@ -393,6 +393,14 @@ $(B)tests/otslcheck$(EXE): tests/otslcheck.c core/otsl.c core/otsl.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(INC) -o $@ tests/otslcheck.c core/otsl.c
 
+# An OCR file's tasks on their own: the ocr.tasks parser against malformed,
+# truncated and mutated lists, and each slot filled as Xiaomi-OCR-0's demo
+# fills it. The engine calls are stubbed, so it links three files.
+OCR_SRC := tests/ocrcheck.c core/ocr.c core/json.c core/chat_tools.c
+$(B)tests/ocrcheck$(EXE): $(OCR_SRC) core/ocr.h core/json.h core/chat_tools.h core/pinfer.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ $(OCR_SRC) -lm
+
 # The sampler with no model: the repetition penalty on its own, then the
 # distribution of every case in tests/sample/golden.txt against
 # transformers' (tests/sampleref.py wrote it). The backend comes along for
@@ -413,6 +421,10 @@ check-md-sanitize:
 	      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
 	      $(INC) -o tests/otslcheck-san tests/otslcheck.c core/otsl.c
 	./tests/otslcheck-san
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L \
+	      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+	      $(INC) -o tests/ocrcheck-san $(OCR_SRC) -lm
+	./tests/ocrcheck-san
 
 $(B)tests/membw$(EXE): tests/membw.c
 	@mkdir -p $(dir $@)
@@ -582,13 +594,14 @@ check-full:
 # toolchain's own objdump.
 OBJDUMP ?= $(if $(filter win,$(OS)),$(subst clang,objdump,$(CC)),objdump)
 ISA_BIN := $(if $(filter avx2,$(BACKEND)),$(B)pinfer$(EXE) $(B)tests/kcheck$(EXE))
-check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/mathcheck$(EXE) $(B)tests/pnfcheck$(EXE) $(B)tests/kcheck$(EXE) $(B)tests/mdcheck$(EXE) $(B)tests/otslcheck$(EXE) $(B)tests/samplecheck$(EXE) $(B)tests/decidecheck$(EXE) $(ISA_BIN)
+check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/mathcheck$(EXE) $(B)tests/pnfcheck$(EXE) $(B)tests/kcheck$(EXE) $(B)tests/mdcheck$(EXE) $(B)tests/otslcheck$(EXE) $(B)tests/ocrcheck$(EXE) $(B)tests/samplecheck$(EXE) $(B)tests/decidecheck$(EXE) $(ISA_BIN)
 	./$(B)tests/fp16check$(EXE)
 	./$(B)tests/mathcheck$(EXE)
 	./$(B)tests/pnfcheck$(EXE)
 	./$(B)tests/kcheck$(EXE)
 	./$(B)tests/mdcheck$(EXE)
 	./$(B)tests/otslcheck$(EXE)
+	./$(B)tests/ocrcheck$(EXE)
 	./$(B)tests/samplecheck$(EXE) tests/sample/golden.txt
 	./$(B)tests/decidecheck$(EXE) $(DECIDE_GOLDEN)
 	@for b in $(ISA_BIN); do sh tests/isacheck.sh $$b $(OBJDUMP) || exit 1; done
@@ -749,16 +762,40 @@ check-smoke: pinfer
 	done; \
 	[ $$ran = 1 ] || echo "check: no chat model in $(MODELS) - skipping check-smoke"
 
-# An OCR file's own question for a page and its tables' flag, rendered and
-# not run (no image is read): a page alone gets image.prompt, from the
-# command line and from a --messages turn of images alone (pn_chat_content,
-# which serve's turns go through too); a page with text keeps its text; and
-# --tables takes html or otsl only. The rewrite itself is otslcheck's.
+# An OCR file's own question for a page, its tasks and its tables' flag,
+# rendered and not run (no image is read): a page alone gets image.prompt,
+# from the command line and from a --messages turn of images alone
+# (pn_chat_content, which serve's turns go through too); a page with text
+# keeps its text; --task sends the card's prompt for a table, the schema for
+# the fields given (or the bare prompt for none) and the question with its
+# suffix, and refuses a task the file lacks (listing the ones it has), text
+# for a task that takes none, a question left out and a task with no
+# picture; and --tables takes html or otsl only. The rewrite itself is
+# otslcheck's, and filling a slot ocrcheck's.
 OCR_MODEL := xiaomi-ocr-0.pnf
 check-ocr: pinfer
 	@set -e; f="$(MODELS)/$(OCR_MODEL)"; \
 	if [ ! -f "$$f" ]; then echo "check-ocr: no $$f - skipping"; exit 0; fi; \
 	ask="Extract all information from the main body of the document image"; \
+	t() { ./pinfer "$$f" --image page.png --dump-prompt --task "$$@" 2>&1; }; \
+	t table | grep -q "<|vision_end|>Parse the table in the image into OTSL.<|im_end|>" || \
+	  { echo "check-ocr: --task table does not send the card's table prompt"; exit 1; }; \
+	m=`mktemp`; t kie " date，total , date," | sed -n '/schema:$$/,/<|im_end|>/p' > $$m; \
+	printf 'Please output the key information in JSON format according to the following schema:\n{\n    "date": "",\n    "total": ""\n}<|im_end|>\n' | cmp -s - $$m || \
+	  { rm -f $$m; echo "check-ocr: --task kie does not send json.dumps's schema"; exit 1; }; \
+	rm -f $$m; \
+	t kie | grep -q "<|vision_end|>Extract the key information from the document image as a JSON object." || \
+	  { echo "check-ocr: --task kie with no fields does not send the bare prompt"; exit 1; }; \
+	t ask "What is the total?" | grep -q "^Answer the question using a single word or phrase.<|im_end|>" || \
+	  { echo "check-ocr: --task ask does not send the question's suffix"; exit 1; }; \
+	for bad in "ask:the ask task needs a question" "table x:the table task takes no text" \
+	           "nope:  kie        Key information"; do \
+	  t $${bad%%:*} | grep -qF "$${bad#*:}" || { echo "check-ocr: --task $${bad%%:*} is not refused"; exit 1; }; \
+	done; \
+	./pinfer "$$f" --task table --dump-prompt 2>&1 | grep -q "reads a picture" || \
+	  { echo "check-ocr: --task with no picture is not refused"; exit 1; }; \
+	./pinfer info "$$f" | grep -q "^  ask        Ask " || \
+	  { echo "check-ocr: pinfer info does not list the tasks"; exit 1; }; \
 	./pinfer "$$f" --image page.png --dump-prompt | grep -q "<|vision_end|>$$ask" || \
 	  { echo "check-ocr: a page alone is not asked image.prompt"; exit 1; }; \
 	! ./pinfer "$$f" --image page.png "Read it." --dump-prompt | grep -q "$$ask" || \
@@ -788,7 +825,7 @@ check-ocr: pinfer
 # key/value heads, layer kinds, convolution, frames and merger, and with
 # d1-2B, one of its file into a bad set size, codes and picture cap and a
 # calibration that is missing, truncated, NaN, 1e999, 65 knots long or out of
-# order.
+# order, and with Xiaomi-OCR-0, one of its file into malformed tasks.
 KIND_MODELS := embeddinggemma-2.pnf qwen3-embedding-0.6b.pnf qwen3-reranker-0.6b.pnf d1-3b.pnf \
                k2-type-0.9b.pnf d1-2b.pnf
 COHERE_MODEL := north-micro-vision.pnf
@@ -806,7 +843,8 @@ check-kind: pinfer
 	  $$([ -f "$(MODELS)/$(DECIDE2_MODEL)" ] && echo --marked "$(MODELS)/$(DECIDE2_MODEL)") \
 	  $$([ -f "$(MODELS)/$(COHERE_MODEL)" ] && echo --cohere "$(MODELS)/$(COHERE_MODEL)") \
 	  $$([ -f "$(MODELS)/$(LFM3VL_MODEL)" ] && echo --lfm3vl "$(MODELS)/$(LFM3VL_MODEL)") \
-	  $$([ -f "$(MODELS)/$(DECIDE3_MODEL)" ] && echo --set "$(MODELS)/$(DECIDE3_MODEL)") --pinfer ./pinfer; fi
+	  $$([ -f "$(MODELS)/$(DECIDE3_MODEL)" ] && echo --set "$(MODELS)/$(DECIDE3_MODEL)") \
+	  $$([ -f "$(MODELS)/$(OCR_MODEL)" ] && echo --ocr "$(MODELS)/$(OCR_MODEL)") --pinfer ./pinfer; fi
 
 # The decision model's prompts through the real tokenizer: every request in
 # tests/decide/golden.jsonl through `pinfer decide --dump-prompt`, its text
@@ -1125,7 +1163,7 @@ clean:
 	      pinfer tests/fp16check tests/mathcheck tests/kcheck tests/membw tests/snapcheck tests/headcheck tests/chunkbench tests/draftbench \
 	      tests/jsoncheck tests/toolcheck tests/streambw tests/attnbench tests/rowbw tests/gemvbench \
 	      tests/isabench tests/resident tests/q4kbench tests/rowhole tests/pmu \
-	      tests/mdcheck tests/mdcheck-san tests/otslcheck tests/otslcheck-san tests/visenc tests/decidecheck tests/decidecheck-san
+	      tests/mdcheck tests/mdcheck-san tests/otslcheck tests/otslcheck-san tests/ocrcheck tests/ocrcheck-san tests/visenc tests/decidecheck tests/decidecheck-san
 	rm -rf build
 
 -include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d $(B)tests/kref.d $(B)tests/kmodel.d)
