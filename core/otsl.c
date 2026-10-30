@@ -226,6 +226,11 @@ void pn_otsl_free(pn_otsl *t) {
     t->n = t->cap = 0;
 }
 
+size_t pn_otsl_held(const pn_otsl *t, const char **p) {
+    *p = t->buf;
+    return t->held ? t->n : 0;
+}
+
 int pn_otsl_wanted(const char *file_tables, const char *flag) {
     return file_tables && !strcmp(file_tables, "otsl") && !(flag && !strcmp(flag, "otsl"));
 }

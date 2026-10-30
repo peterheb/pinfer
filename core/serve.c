@@ -1264,7 +1264,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         pn_otsl_init(tb, sb_sink, &tbo);
     }
     char piece[512];
-    size_t sent = 0, rsent = 0;
+    size_t sent = 0, rsent = 0, held = 0;
     const char *finish = NULL;
     calls_out co = { .req = req_no };
 
@@ -1353,7 +1353,24 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
                     }
                     sb_puts(&chunk, "\"content\":\"");
                     if (safe > sent) sb_answer(&chunk, tb, &tbo, acc.p + sent, safe - sent);
-                    sb_puts(&chunk, "\"},\"logprobs\":");
+                    sb_puts(&chunk, "\"");
+                    /* "held", ours: what the table rewriter holds back, a
+                     * table still being written, a piece a delta, so a
+                     * client can show it arriving. It comes as content once
+                     * its line ends, rewritten, and replaces what was held;
+                     * content in a delta means the hold before it is gone. */
+                    if (tb && safe > sent) {
+                        const char *hp;
+                        size_t hn = pn_otsl_held(tb, &hp);
+                        if (tbo.n) held = 0;
+                        if (hn > held) {
+                            sb_puts(&chunk, ",\"held\":\"");
+                            sb_esc(&chunk, hp + held, hn - held);
+                            sb_puts(&chunk, "\"");
+                        }
+                        held = hn;
+                    }
+                    sb_puts(&chunk, "},\"logprobs\":");
                 } else {
                     sb_puts(&chunk, "\"text\":\"");
                     if (safe > sent) sb_esc(&chunk, acc.p + sent, safe - sent);

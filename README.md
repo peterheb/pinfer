@@ -4107,10 +4107,14 @@ is a workspace instead of a chat, since reading a page is one request with
 nothing carried to the next. Pages, added, dropped or pasted, run down the
 side; the tasks make a bar; the prompt sent after the picture shows above it,
 and Edit makes it your own; and each page sits beside what was read off it,
-rendered, as source, or as JSON for `kie`. A region is a box drawn on the
-page. The count under the page is the image tokens it becomes, which is what
-its first token waits on. The server reads one page at a time, so pages wait
-in a queue, and a reload keeps what was read but not the pictures.
+rendered (`kie`'s JSON laid out) or as source. Adding a page reads nothing:
+Run reads the page shown, Run all every page. The page zooms and moves in its
+pane, by the wheel, a pinch, a double tap or a drag, and a region is a box
+drawn on it. On a phone the task, the page and what was read are tabs under a
+header with the page, Add and Run. The status line gives the image tokens the
+page or region becomes, which is what its first token waits on. The server
+reads one page at a time, so pages wait in a queue, and a reload keeps what
+was read but not the pictures.
 
 **Thinking stays off.** Qwen3.5's template can open a think block, and an OCR
 fine-tune is not trained to use one. Asked to think, Xiaomi-OCR-0 closes it
@@ -4125,8 +4129,10 @@ Qwen3.5-0.8B ran 3 of the 7 to a 12,288-token cap (37.8 against 49.0, t 0.89).
 (`<fcel>A<fcel>B<nl>`, Docling's form), which no Markdown viewer draws, and a
 pipe table cannot span cells, so the engine rewrites each one as an HTML
 table while the answer streams (`core/otsl.c`; the file says `out.tables
-otsl`), and a Markdown viewer and the web page draw it in place. The model
-marks no header, so the first row is written as one. `--tables otsl` (CLI and
+otsl`), and a Markdown viewer and the web page draw it in place. A table is
+held back until its line ends; `serve` streams what it holds as `"held"`
+beside `content`, and the web page shows that dim until the table takes its
+place. The model marks no header, so the first row is written as one. `--tables otsl` (CLI and
 `serve`) gives the model's own form. The rewrite is the one the bake-off's
 table tests were scored through, byte for byte on its 98 tables in
 `tests/otsl/cases.txt`; on the table page above the command line, `serve`

@@ -113,12 +113,14 @@ int main(int argc, char **argv) {
         pn_otsl t = {0};
         c.n = 0;
         pn_otsl_init(&t, sink, &c);
+        const char *h;
         pn_otsl_feed(&t, "Some words", 10);
-        check(c.n == 10, "plain text is not held", 0);
+        check(c.n == 10 && !pn_otsl_held(&t, &h), "plain text is not held", 0);
         pn_otsl_feed(&t, "\n<fc", 4);
-        check(c.n == 11, "a line start that may open a table is held", 0);
+        check(c.n == 11 && pn_otsl_held(&t, &h) == 3 && !memcmp(h, "<fc", 3),
+              "a line start that may open a table is held", 0);
         pn_otsl_feed(&t, "x", 1);
-        check(c.n == 15, "and let go once it cannot", 0);
+        check(c.n == 15 && !pn_otsl_held(&t, &h), "and let go once it cannot", 0);
         pn_otsl_finish(&t);
         pn_otsl_feed(&t, "late", 4);
         check(c.n == 15, "a feed after finish is ignored", 0);
@@ -129,6 +131,22 @@ int main(int argc, char **argv) {
         pn_otsl_finish(&t);
         const char *want = "<table>\n<thead><tr><th>a</th></tr></thead>\n</table>\n";
         check(c.n == strlen(want) && !memcmp(c.p, want, c.n), "init reuses an instance", 0);
+        pn_otsl_free(&t);
+    }
+    /* What is held is what came, a table line whole, until it goes out
+     * rewritten: what serve sends as "held" while a table is written. */
+    {
+        pn_otsl t = {0};
+        const char *h;
+        c.n = 0;
+        pn_otsl_init(&t, sink, &c);
+        pn_otsl_feed(&t, "<fcel>a<fc", 10);
+        check(c.n == 0 && pn_otsl_held(&t, &h) == 10 && !memcmp(h, "<fcel>a<fc", 10), "a table line is held", 0);
+        pn_otsl_feed(&t, "el>b<nl>", 8);
+        check(c.n == 0 && pn_otsl_held(&t, &h) == 18 && !memcmp(h, "<fcel>a<fcel>b<nl>", 18), "to its end", 0);
+        pn_otsl_feed(&t, "\n", 1);
+        check(!pn_otsl_held(&t, &h) && c.n > 9 && !memcmp(c.p + c.n - 9, "</table>\n", 9),
+              "and goes out rewritten", 0);
         pn_otsl_free(&t);
     }
     /* A failed write latches: no write after it, and -1 from then on. */

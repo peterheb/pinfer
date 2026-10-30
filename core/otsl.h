@@ -34,6 +34,12 @@ int  pn_otsl_feed(pn_otsl *t, const char *s, size_t n);
 int  pn_otsl_finish(pn_otsl *t);
 void pn_otsl_free(pn_otsl *t);
 
+/* What the filter holds back, a line that may open a table or is one still
+ * being written, in *p; its length, or 0 while it holds nothing. It goes out
+ * later as the line rewritten, so a stream can show it in the meantime
+ * (serve's "held"). */
+size_t pn_otsl_held(const pn_otsl *t, const char **p);
+
 /* The engine's reading of a file's out.tables and the --tables a user gave:
  * nonzero when the answer should go through the filter. */
 int pn_otsl_wanted(const char *file_tables, const char *flag);
