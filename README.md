@@ -4102,6 +4102,16 @@ question using a single word or phrase." `pinfer info` lists the tasks, and
 a request's `"tables": "otsl"` asks for one answer's tables as the model
 wrote them.
 
+**In the browser**, the page `serve` gives at `/` finds the tasks there and
+is a workspace instead of a chat, since reading a page is one request with
+nothing carried to the next. Pages, added, dropped or pasted, run down the
+side; the tasks make a bar; the prompt sent after the picture shows above it,
+and Edit makes it your own; and each page sits beside what was read off it,
+rendered, as source, or as JSON for `kie`. A region is a box drawn on the
+page. The count under the page is the image tokens it becomes, which is what
+its first token waits on. The server reads one page at a time, so pages wait
+in a queue, and a reload keeps what was read but not the pictures.
+
 **Thinking stays off.** Qwen3.5's template can open a think block, and an OCR
 fine-tune is not trained to use one. Asked to think, Xiaomi-OCR-0 closes it
 with its first token: on 70 of the 210 pages (ten from each test file) at

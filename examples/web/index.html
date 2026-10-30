@@ -1520,7 +1520,7 @@ async function read(j) {
   draw();
   try {
     if (!pic) throw new Error("the picture is no longer open");
-    let url = j.scope === "region" ? await crop(pic, j.region) : await whole(pic);
+    let url = j.scope === "region" ? await crop(pic, j.region, v) : await whole(pic);
     const body = () => JSON.stringify(Object.assign({
       messages: [{ role: "user", content: [{ type: "image_url", image_url: { url } }, { type: "text", text: j.prompt }] }],
       stream: true, enable_thinking: false, max_tokens: cap
@@ -1589,14 +1589,23 @@ async function whole(pic) {
   return toPPM(canvasOf(await loadImg(pic.url), pic.w, pic.h));
 }
 // a box of the page at the picture's own pixels, laid on white, as PNG: the
-// engine resizes it to the encoder's size, as it does a file
-async function crop(pic, [x0, y0, x1, y1]) {
-  const img = await loadImg(pic.url), c = document.createElement("canvas");
-  c.width = x1 - x0; c.height = y1 - y0;
-  const g = c.getContext("2d");
-  g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height);
-  g.drawImage(img, x0, y0, c.width, c.height, 0, 0, c.width, c.height);
-  return c.toDataURL("image/png");
+// engine resizes it to the encoder's size, as it does a file. A box past what
+// the engine reads as a file goes as whole() sends such a page, a PPM at the
+// encoder's size: the PNG of a 12-Mpixel photograph is 20 MB, and a board
+// short of memory reads files to 12 MiB (core/image.c).
+async function crop(pic, [x0, y0, x1, y1], v) {
+  const img = await loadImg(pic.url), w = x1 - x0, h = y1 - y0;
+  const box = (W, H) => {
+    const c = document.createElement("canvas");
+    c.width = W; c.height = H;
+    const g = c.getContext("2d");
+    g.fillStyle = "#fff"; g.fillRect(0, 0, W, H);
+    g.drawImage(img, x0, y0, w, h, 0, 0, W, H);
+    return c;
+  };
+  const png = !v || v.max_file_bytes && w * h <= v.max_file_pixels ? box(w, h).toDataURL("image/png") : "";
+  if (png && (!v || png.length / 4 * 3 <= v.max_file_bytes && png.length + 65536 <= v.max_request)) return png;
+  return toPPM(box(...fit(w, h, v)));
 }
 
 /* pages */
