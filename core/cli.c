@@ -839,6 +839,46 @@ static int sink_write(void *user, const char *s, size_t n) {
     return 0;
 }
 
+/* Whole UTF-8 sequences only, as serve's sb_esc writes them: a token can be
+ * one byte of a character, and a model can write that byte with no character
+ * around it (Xiaomi-OCR-0 did, once in the README's 840 budget-ladder runs).
+ * A lead byte its continuations do not complete, and a continuation with no
+ * lead, each become U+FFFD; a character cut across pieces waits for its end. */
+typedef struct { unsigned char b[4]; int n, need; } u8fix;
+
+#define U8_BAD "\xef\xbf\xbd"
+
+/* s[0, n) into out, which has room for 3 * (n + 4) bytes; returns its length */
+static size_t u8_fix(u8fix *u, const char *s, size_t n, char *out) {
+    size_t o = 0;
+    for (size_t i = 0; i <= n; i++) {
+        int end = i == n;                       /* n itself: only to say nothing follows */
+        unsigned char c = end ? 0 : (unsigned char)s[i];
+        if (u->n && !end && (c & 0xC0) == 0x80) {
+            u->b[u->n++] = c;
+            if (u->n == u->need) { memcpy(out + o, u->b, (size_t)u->n); o += (size_t)u->n; u->n = 0; }
+            continue;
+        }
+        for (int k = 0; k < u->n; k++) { memcpy(out + o, U8_BAD, 3); o += 3; }
+        u->n = 0;
+        if (end) break;
+        int need = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3
+                 : (c & 0xF8) == 0xF0 ? 4 : 0;
+        if (need == 1) out[o++] = (char)c;
+        else if (!need) { memcpy(out + o, U8_BAD, 3); o += 3; }
+        else { u->b[0] = c; u->n = 1; u->need = need; }
+    }
+    return o;
+}
+
+/* what u still holds when the answer ends: a character that never finished */
+static size_t u8_flush(u8fix *u, char *out) {
+    size_t o = 0;
+    for (int k = 0; k < u->n; k++) { memcpy(out + o, U8_BAD, 3); o += 3; }
+    u->n = 0;
+    return o;
+}
+
 /* Streams generated tokens to stdout. Returns the number generated. */
 static int generate(runner *r, const int32_t *prompt, int n_prompt) {
     long two0, back0;
@@ -857,6 +897,9 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
     pn_md md;
     int md_open = 0;
     sink sk = { r, &wrp, &md, &md_open, 0 };
+    u8fix u8 = {0};
+    char fixed[3 * (sizeof piece + 4)];
+    size_t nf;
     pn_otsl tb = {0};
     pn_otsl_init(&tb, sink_write, &sk);
 
@@ -905,8 +948,9 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
             if (len <= 0) continue;
             skip_ws = 0;
             sk.dimmed = dimmed;
-            if (r->tables && kind == PN_TOK_ANSWER) pn_otsl_feed(&tb, pp, (size_t)len);
-            else sink_write(&sk, pp, (size_t)len);
+            nf = u8_fix(&u8, pp, (size_t)len, fixed);
+            if (r->tables && kind == PN_TOK_ANSWER) pn_otsl_feed(&tb, fixed, nf);
+            else sink_write(&sk, fixed, nf);
         }
         if (!got) {
             /* the stop token has its own distribution, and --show-top exists
@@ -928,6 +972,9 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
         if (ids) memcpy(r->hist, ids, (size_t)n * sizeof *ids);
         r->hist_n = n;
     }
+    nf = u8_flush(&u8, fixed);
+    if (r->tables) pn_otsl_feed(&tb, fixed, nf);
+    else sink_write(&sk, fixed, nf);
     pn_otsl_finish(&tb);                  /* a table line the stop cut short */
     pn_otsl_free(&tb);
     md_close(&md, &md_open);              /* the stop, a limit, or Ctrl-C */

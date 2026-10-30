@@ -4158,9 +4158,10 @@ four pages of median length for their test file:
 The text runs at 14–15 tok/s; a median page writes about 900 tokens. That is
 a stack of pages left to run, not a page to wait on.
 
-**Not done.** One page of the 840 runs on the ladder emitted a lone byte
-token, which `serve` replaces with U+FFFD and the command line writes as it
-is.
+One page of the 840 runs on the ladder emitted a lone byte token, the first
+byte of a character with nothing after it. `serve` and the command line both
+write U+FFFD for it, so the answer is UTF-8 throughout; rerun, that page
+writes the same 2,674 tokens with the byte replaced.
 
 ### d1-3B, a decision model: the spike
 
