@@ -101,9 +101,10 @@ If there is exactly one `.pnf` in `./models` you can leave it out, and
 `make remote HOST=pi MODEL=models/x.pnf` rsyncs the tree to a board, builds it
 there and benches it — the loop everyone actually runs.
 
-**Examples.** A terminal chat, a one-file web page against the server (the
-server also serves it at `/`, so a phone on the same network needs nothing
-installed), JSON extraction in stock Python, nearest sentences and which passage answers a
+**Examples.** A terminal chat, the web pages against the server (it serves
+the chat at `/`, or for a file that reads pages the OCR workspace, so a phone
+on the same network needs nothing installed; each is one page to start your
+own from), JSON extraction in stock Python, nearest sentences and which passage answers a
 question over `/v1/embeddings` with a `/v1/rerank` second stage, the board
 bench loop as a table: `examples/`.
 
@@ -4102,9 +4103,9 @@ question using a single word or phrase." `pinfer info` lists the tasks, and
 a request's `"tables": "otsl"` asks for one answer's tables as the model
 wrote them.
 
-**In the browser**, the page `serve` gives at `/` finds the tasks there and
-is a workspace instead of a chat, since reading a page is one request with
-nothing carried to the next. Pages, added, dropped or pasted, run down the
+**In the browser**, `serve` gives such a file the OCR workspace at `/`
+(`examples/web/ocr.html`) instead of the chat, since reading a page is one
+request with nothing carried to the next. Pages, added, dropped or pasted, run down the
 side; the tasks make a bar; the prompt sent after the picture shows above it,
 and Edit makes it your own; and each page sits beside what was read off it,
 rendered (`kie`'s JSON laid out) or as source. Adding a page reads nothing:

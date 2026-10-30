@@ -344,14 +344,20 @@ sign: win_x64 win_arm64
 	    { printf "%s\n" "$$log"; echo "sign: $$f was not signed"; exit 1; }; \
 	  echo "sign: $$f"; done
 
-# The web chat, embedded so `pinfer serve` answers GET / with it and a board
-# needs nothing but the binary. A byte array from od, which every POSIX host
-# has; xxd and C23's #embed are not something to count on.
-core/webpage.h: examples/web/index.html
-	( echo '/* generated from examples/web/index.html by the Makefile */'; \
-	  echo 'static const unsigned char pn_web_html[] = {'; \
-	  od -An -v -tx1 $< | sed 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g'; \
-	  echo '0 };' ) > $@
+# The web pages, the chat and the OCR workspace, embedded so `pinfer serve`
+# answers GET / with one and a board needs nothing but the binary: each with
+# common.css and common.js put in place of the lines that link them
+# (examples/web/inline.awk), one file as served. A byte array from od, which
+# every POSIX host has; xxd and C23's #embed are not something to count on.
+WEB_SRC = $(addprefix examples/web/,chat.html ocr.html common.css common.js inline.awk)
+core/webpage.h: $(WEB_SRC)
+	( echo '/* generated from examples/web/ by the Makefile */'; \
+	  for p in chat ocr; do \
+	    echo "static const unsigned char pn_web_$$p[] = {"; \
+	    awk -v dir=examples/web -f examples/web/inline.awk examples/web/$$p.html | \
+	      od -An -v -tx1 | sed 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g'; \
+	    echo '0 };'; \
+	  done ) > $@
 $(B)core/serve.o: core/webpage.h
 
 # ---------------------------------------------------------------- tests ----
