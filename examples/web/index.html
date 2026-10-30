@@ -226,8 +226,9 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
 /* phones */
 @media (max-width: 720px) {
   .app { grid-template-columns: 1fr; }
-  .side { position: fixed; inset: 0 25% 0 0; z-index: 20; transform: translateX(-100%); transition: transform .2s; }
-  .side.open { transform: none; }
+  .side { position: fixed; inset: 0 25% 0 0; z-index: 20; transform: translateX(-100%); visibility: hidden;
+    transition: transform .2s, visibility .2s; }
+  .side.open { transform: none; visibility: visible; }
   .scrim { position: fixed; inset: 0; background: rgba(0,0,0,.3); z-index: 15; }
   #menu { display: inline-flex; }
   .msg.user .body { max-width: 92%; }
@@ -235,9 +236,13 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
 }
 
 /* OCR: the workspace a file that reads pages gets in place of the chat - its
-   pages down the side, a task bar, and each page beside what was read off it.
-   What is the chat's own thing (the brand, the server dot, the top bar)
-   keeps the chat's class. */
+   pages down the side, the task above, and each page beside what was read
+   off it, all in the window: the page fits its pane and zooms and moves in
+   it, so only what was read scrolls. Narrow, one of those at a time under a
+   header that stays - the page, Add and Run, and a tab each for the task,
+   the page and what was read - with the pages in a drawer, as the chat's
+   list is on a phone. What is the chat's own thing (the brand, the server
+   dot, the top bar) keeps the chat's class. */
 .ocr { display: grid; grid-template-columns: 228px minmax(0, 1fr); height: 100%; }
 .ocr > * { min-height: 0; }
 .ocr.drop { outline: 2px dashed var(--accent); outline-offset: -6px; }
@@ -248,28 +253,30 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
 .ocr-row:hover, .ocr-row[aria-current="true"] { background: var(--bg-3); }
 .ocr-row .pick { flex: 1; min-width: 0; display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: .6rem;
   align-items: center; padding: .4rem .5rem; text-align: left; }
-.ocr-row .thumb { display: block; width: 34px; height: 44px; object-fit: cover; object-position: top;
-  border: 1px solid var(--line); border-radius: 3px; background: #fff; }
-.ocr-row span.thumb { background: var(--bg-3); }       /* a page whose picture a reload let go */
-.ocr-row .txt { min-width: 0; }
-.ocr-row .t { display: block; font-size: .88rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+:is(.ocr-row, .ocr-cur) .thumb { display: block; width: 34px; height: 44px; object-fit: cover; object-position: top;
+  border: 1px solid var(--line); border-radius: 3px; background: #fff; flex: none; }
+:is(.ocr-row, .ocr-cur) span.thumb { background: var(--bg-3); }   /* a page whose picture a reload let go */
+:is(.ocr-row, .ocr-cur) .txt { min-width: 0; }
+:is(.ocr-row, .ocr-cur) .t { display: block; font-size: .88rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ocr-row[aria-current="true"] .t { font-weight: 500; }
-.ocr-row .s { display: flex; align-items: center; gap: .35rem; font-size: .75rem; color: var(--fg-2);
+:is(.ocr-row, .ocr-cur) .s { display: flex; align-items: center; gap: .35rem; font-size: .75rem; color: var(--fg-2);
   font-variant-numeric: tabular-nums; }
 .ocr-row .del { opacity: 0; color: var(--fg-3); padding: .2rem .5rem; font-size: 1rem; line-height: 1; }
 .ocr-row:hover .del, .ocr-row[aria-current="true"] .del { opacity: 1; }
 .ocr-row .del:hover { color: var(--err); }
 .dot.busy { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
 
-.ocr-main { display: flex; flex-direction: column; min-width: 0; }
-.ocr-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; padding: 0 .9rem .6rem; }
+.ocr-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.ocr-narrow { display: none !important; }      /* the header's page, Add and Run, and its tabs */
+.ocr-task { display: grid; gap: .6rem; padding: 0 .9rem .75rem; }
+.ocr-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; }
 .ocr-seg { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 3px; background: var(--bg-2); border-radius: 10px; }
 .ocr-seg button { padding: .3rem .7rem; border-radius: 7px; font-size: .86rem; color: var(--fg-2); }
 .ocr-seg button:hover { color: var(--fg); }
 .ocr-seg button[aria-pressed="true"] { background: var(--bg); color: var(--fg); font-weight: 500; box-shadow: 0 0 0 1px var(--line); }
 .ocr-seg .rec { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--ok);
   margin-left: .4rem; vertical-align: .12em; }
-.ocr-ask { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem .75rem; align-items: end; padding: 0 .9rem .75rem; }
+.ocr-ask { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem .75rem; align-items: end; }
 .ocr-fields { display: grid; gap: .5rem; min-width: 0; }
 .ocr-slot { display: grid; gap: .25rem; }
 .ocr-slot label, .ocr-plabel { font-size: .75rem; color: var(--fg-2); font-weight: 500; }
@@ -280,30 +287,49 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
   font: .8rem/1.5 var(--mono); border: 1px solid var(--line); border-radius: var(--radius-s);
   background: var(--bg-2); color: var(--fg-2); }
 .ocr-prompt textarea:not([readonly]) { background: var(--bg); color: var(--fg); }
+.ocr-go { display: flex; flex-direction: column; align-items: stretch; gap: .4rem; }
 .ocr-run { padding: .55rem 1.1rem; border-radius: var(--radius-s); background: var(--accent); color: var(--accent-ink);
   font-weight: 600; white-space: nowrap; }
 .ocr-run:hover { filter: brightness(1.06); }
 .ocr-run.stop { background: var(--bg-3); color: var(--fg); }
-.ocr-run:disabled { opacity: .4; cursor: default; filter: none; }
+.ocr-run:disabled, .ocr-all:disabled { opacity: .4; cursor: default; filter: none; }
+.ocr-all { padding: .35rem .7rem; border: 1px solid var(--line); border-radius: var(--radius-s); font-size: .82rem; white-space: nowrap; }
+.ocr-all:hover { background: var(--bg-2); }
 
 .ocr-work { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
   border-top: 1px solid var(--line); }
-.ocr-page { margin: 0; min-height: 0; overflow: auto; background: var(--bg-2); padding: 14px; display: flex;
-  flex-direction: column; gap: 8px; border-right: 1px solid var(--line); }
-.ocr-pic { position: relative; align-self: center; max-width: 100%; user-select: none; -webkit-user-select: none; }
-.ocr-pic img { display: block; max-width: 100%; height: auto; background: #fff; box-shadow: 0 0 0 1px var(--line); }
-/* a drag draws a box, so a finger on the picture no longer scrolls it */
-.ocr-pic.can-crop { cursor: crosshair; touch-action: none; }
-.ocr-crop { position: absolute; border: 2px solid var(--accent); background: var(--crop); pointer-events: none; }
-.ocr-page figcaption { font-size: .78rem; color: var(--fg-2); text-align: center; overflow-wrap: anywhere; }
+/* the page, fitted to its pane and zoomed and moved there by a transform */
+.ocr-page { position: relative; margin: 0; min-height: 0; overflow: hidden; background: var(--bg-2);
+  border-right: 1px solid var(--line); touch-action: none; }
+.ocr-pic { position: absolute; left: 0; top: 0; transform-origin: 0 0; user-select: none; -webkit-user-select: none; }
+.ocr-pic img { display: block; width: 100%; height: 100%; background: #fff; box-shadow: 0 0 0 calc(1px / var(--s, 1)) var(--line); }
+.ocr-page.can-crop { cursor: crosshair; }
+.ocr-page.moving { cursor: grabbing; }
+.ocr-crop { position: absolute; border: solid var(--accent); border-width: calc(2px / var(--s, 1));
+  background: var(--crop); pointer-events: none; }
+.ocr-page figcaption { position: absolute; left: .6rem; bottom: .6rem; max-width: calc(100% - 9rem);
+  padding: .15rem .5rem; border-radius: var(--radius-s); background: var(--bg); color: var(--fg-2);
+  font-size: .75rem; box-shadow: 0 0 0 1px var(--line); overflow-wrap: anywhere; pointer-events: none; }
+.ocr-page figcaption:empty { display: none; }
+.ocr-zoom { position: absolute; right: .6rem; bottom: .6rem; display: flex; background: var(--bg);
+  border-radius: var(--radius-s); box-shadow: 0 0 0 1px var(--line); overflow: hidden; }
+.ocr-zoom button { min-width: 32px; height: 30px; padding: 0 .5rem; color: var(--fg-2); font-size: .85rem; }
+.ocr-zoom button:hover { background: var(--bg-2); color: var(--fg); }
+
 .ocr-result { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .ocr-tabs { display: flex; align-items: center; gap: .25rem; padding: .5rem .9rem 0; }
 .ocr-tabs button { padding: .35rem .7rem; border-radius: 7px; font-size: .85rem; color: var(--fg-2); }
 .ocr-tabs button[aria-selected="true"] { background: var(--bg-3); color: var(--fg); font-weight: 500; }
 .ocr-out { flex: 1; min-height: 0; overflow: auto; padding: .75rem 1.1rem 1rem; overflow-wrap: anywhere; }
 .ocr-out pre.src { margin: 0; white-space: pre-wrap; font: .8rem/1.55 var(--mono); color: var(--fg); }
-.ocr-wait { color: var(--fg-2); display: grid; gap: .6rem; max-width: 30rem; padding-top: .5rem; }
+.ocr-out pre.src:empty { display: none; }
+/* a table while it is being written: the server holds it back to rewrite it
+   as HTML, and sends what it holds as "held", shown dim until the table comes */
+.ocr-held { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px solid var(--line); color: var(--fg-3);
+  font: .78rem/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ocr-wait { color: var(--fg-2); display: grid; gap: .4rem; max-width: 30rem; padding-top: .5rem; }
 .ocr-wait b { color: var(--fg); font-weight: 600; }
+.ocr-wait span:empty { display: none; }
 .ocr-status { padding: .55rem 1.1rem; border-top: 1px solid var(--line); font-size: .78rem; color: var(--fg-2);
   font-variant-numeric: tabular-nums; display: grid; gap: .1rem; }
 .ocr-status .ph { color: var(--fg); font-weight: 500; }
@@ -312,24 +338,41 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
 .ocr-actions button { padding: .35rem .7rem; border: 1px solid var(--line); border-radius: var(--radius-s); font-size: .82rem; }
 .ocr-actions button:hover { background: var(--bg-2); }
 .ocr-actions button:disabled { opacity: .45; cursor: default; background: none; }
-.ocr-actions span { font-size: .78rem; color: var(--fg-2); }
+/* a word on what just happened, over whichever part is showing */
+.ocr-note { position: fixed; left: 50%; bottom: 1.25rem; transform: translateX(-50%); z-index: 30; max-width: calc(100% - 2rem);
+  padding: .45rem .9rem; border-radius: 999px; background: var(--fg); color: var(--bg); font-size: .82rem;
+  box-shadow: var(--shadow); pointer-events: none; }
+.ocr-note:empty { display: none; }
+.ocr .empty .ocr-add { margin: 1rem 0 0; }
+.ocr .empty .ocr-add svg { width: 16px; height: 16px; margin: 0; }
 
-/* narrow: the pages a strip along the top, the page above what was read */
+/* narrow: one part at a time, by the tab, under a header that stays */
 @media (max-width: 900px) {
-  .ocr { grid-template-columns: minmax(0, 1fr); height: auto; }
-  .ocr-side { flex-direction: row; align-items: center; border-right: 0; border-bottom: 1px solid var(--line); }
-  .ocr-side .brand, .ocr-side h6, .ocr-side .side-foot { display: none; }
-  .ocr-add { flex: none; margin: .6rem; }
-  .ocr-pages { flex-direction: row; overflow-x: auto; overflow-y: hidden; padding: .4rem .4rem .4rem 0; }
-  .ocr-row { flex: none; max-width: 13rem; }
-  .ocr-row .pick { grid-template-columns: 34px auto; }
+  .ocr { grid-template-columns: minmax(0, 1fr); }
+  .ocr-side { position: fixed; inset: 0 25% 0 0; z-index: 20; transform: translateX(-100%); visibility: hidden;
+    transition: transform .2s, visibility .2s; }
+  .ocr-side.open { transform: none; visibility: visible; }
+  .ocr-narrow { display: flex !important; }
+  .ocr-wide { display: none !important; }
+  .ocr-top { gap: .4rem; padding: .45rem .6rem; }
+  .ocr-cur { flex: 1; min-width: 0; display: flex; align-items: center; gap: .55rem; padding: .2rem .4rem;
+    border-radius: var(--radius-s); text-align: left; }
+  .ocr-cur:hover { background: var(--bg-2); }
+  .ocr-cur > svg { width: 20px; height: 20px; flex: none; color: var(--fg-2); }
+  .ocr-cur .thumb { width: 26px; height: 34px; }
+  #tabs { padding: 0 .6rem .45rem; border-bottom: 1px solid var(--line); }
+  #tabs button { flex: 1; padding: .4rem .2rem; }
+  .ocr:not([data-tab="task"]) .ocr-task, .ocr[data-tab="task"] .ocr-work, .ocr[data-tab="task"] #nopages,
+  .ocr:not([data-tab="image"]) .ocr-page, .ocr:not([data-tab="out"]) .ocr-result { display: none; }
+  .ocr[data-tab="task"] .ocr-task { flex: 1; min-height: 0; overflow-y: auto; align-content: start; padding-top: .75rem; }
   .ocr-ask { grid-template-columns: minmax(0, 1fr); }
-  .ocr-run { justify-self: start; }
-  .ocr-work { grid-template-columns: minmax(0, 1fr); }
-  .ocr-page { max-height: 60vh; border-right: 0; border-bottom: 1px solid var(--line); }
-  .ocr-out { max-height: 70vh; }
+  .ocr-prompt textarea { max-height: none; min-height: 7.5em; resize: none; field-sizing: content; }
+  .ocr-go { align-items: start; }
+  .ocr-work { grid-template-columns: minmax(0, 1fr); border-top: 0; }
+  .ocr-page { border-right: 0; }
+  #ocrscrim { position: fixed; inset: 0; background: rgba(0,0,0,.3); z-index: 15; }
 }
-@media (prefers-reduced-motion: reduce) { .dot.busy { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .dot.busy { animation: none; } .ocr-side { transition: none; } }
 </style>
 
 <body>
@@ -426,8 +469,8 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
 </div>
 
 <!-- in the chat's place when the file reads pages: see OCR in the script -->
-<div class="ocr" id="ocr" hidden>
-  <nav class="ocr-side">
+<div class="ocr" id="ocr" data-tab="image" hidden>
+  <nav class="ocr-side" id="ocrside">
     <div class="brand"><svg><use href="#logo"/></svg><b id="ocrbrand"></b></div>
     <button class="ocr-add" id="add" type="button"><svg width="16" height="16"><use href="#i-plus"/></svg> Add pages</button>
     <input type="file" id="pagefile" accept="image/*" multiple hidden>
@@ -437,44 +480,59 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
       <div class="model"><span class="dot" id="ocrdot"></span><span id="ocrserver"></span></div>
     </div>
   </nav>
+  <div class="scrim" id="ocrscrim" hidden></div>
 
   <div class="ocr-main">
-    <header class="top">
-      <span class="pill"><span class="dot" id="ocrdot2"></span><span id="ocrmodel">…</span></span>
-      <span class="grow"></span>
+    <header class="top ocr-top">
+      <button class="ocr-cur ocr-narrow" id="cur" type="button" aria-label="pages"><svg><use href="#i-menu"/></svg><span class="thumb"></span><span class="txt"><span class="t"></span><span class="s"></span></span></button>
+      <span class="pill ocr-wide"><span class="dot" id="ocrdot2"></span><span id="ocrmodel">…</span></span>
+      <span class="grow ocr-wide"></span>
+      <button class="iconbtn ocr-narrow" id="add2" type="button" aria-label="add pages"><svg><use href="#i-plus"/></svg></button>
       <button class="iconbtn" id="ocrgear" aria-label="settings"><svg><use href="#i-gear"/></svg></button>
+      <button class="ocr-run ocr-narrow" id="run2" type="button">Run</button>
     </header>
-    <div class="ocr-bar">
-      <div class="ocr-seg" id="tasks" role="group" aria-label="Task"></div>
-      <div class="ocr-seg" id="scope" role="group" aria-label="What the model reads">
-        <button type="button" data-s="page">Whole page</button><button type="button" data-s="region">Region</button>
-      </div>
+    <div class="ocr-tabs ocr-narrow" id="tabs" role="tablist" aria-label="Show">
+      <button type="button" role="tab" data-t="task">Task</button>
+      <button type="button" role="tab" data-t="image">Image</button>
+      <button type="button" role="tab" data-t="rendered">Rendered</button>
+      <button type="button" role="tab" data-t="source">Source</button>
     </div>
-    <div class="ocr-ask">
-      <div class="ocr-fields">
-        <div class="ocr-slot" id="slot" hidden><label for="slotin" id="slotlab"></label><input id="slotin" autocomplete="off" spellcheck="false"></div>
-        <div class="ocr-prompt">
-          <div class="ocr-plabel"><span>Sent to the model, after the picture</span><button type="button" id="edit">Edit</button></div>
-          <textarea id="prompt" readonly rows="3" spellcheck="false" aria-label="Prompt sent to the model"></textarea>
+    <section class="ocr-task">
+      <div class="ocr-bar">
+        <div class="ocr-seg" id="tasks" role="group" aria-label="Task"></div>
+        <div class="ocr-seg" id="scope" role="group" aria-label="What the model reads">
+          <button type="button" data-s="page">Whole page</button><button type="button" data-s="region">Region</button>
         </div>
       </div>
-      <button class="ocr-run" id="run" type="button" title="Ctrl+Enter, or ⌘+Enter">Run</button>
-    </div>
+      <div class="ocr-ask">
+        <div class="ocr-fields">
+          <div class="ocr-slot" id="slot" hidden><label for="slotin" id="slotlab"></label><input id="slotin" autocomplete="off" spellcheck="false"></div>
+          <div class="ocr-prompt">
+            <div class="ocr-plabel"><span>Sent to the model, after the picture</span><button type="button" id="edit">Edit</button></div>
+            <textarea id="prompt" readonly rows="3" spellcheck="false" aria-label="Prompt sent to the model"></textarea>
+          </div>
+        </div>
+        <div class="ocr-go">
+          <button class="ocr-run ocr-wide" id="run" type="button" title="Ctrl+Enter, or ⌘+Enter">Run</button>
+          <button class="ocr-all" id="runall" type="button" title="this task on every page, whole" hidden>Run all</button>
+        </div>
+      </div>
+    </section>
     <div class="empty" id="nopages">
       <svg><use href="#logo"/></svg>
-      <p>Add pages to read them, or drop or paste pictures anywhere here.</p>
-      <p>Each one is read with the task above, one page at a time.</p>
+      <p>Add pages, or drop or paste pictures here.</p>
+      <button class="ocr-add" id="add3" type="button"><svg width="16" height="16"><use href="#i-plus"/></svg> Add pages</button>
     </div>
     <div class="ocr-work" id="work">
-      <figure class="ocr-page">
+      <figure class="ocr-page" id="pane">
         <div class="ocr-pic" id="pic"><img id="img" alt="" draggable="false"><div class="ocr-crop" id="crop" hidden></div></div>
         <figcaption id="cap"></figcaption>
+        <div class="ocr-zoom" id="zoom" title="The wheel, a pinch or a double tap zooms; a drag moves the page (in Region, with Space held)"><button type="button" data-z="out" aria-label="zoom out">&minus;</button><button type="button" data-z="fit" title="the whole page">Fit</button><button type="button" data-z="in" aria-label="zoom in">+</button></div>
       </figure>
       <div class="ocr-result">
-        <div class="ocr-tabs" id="views" role="tablist" aria-label="View">
+        <div class="ocr-tabs ocr-wide" id="views" role="tablist" aria-label="View">
           <button type="button" role="tab" data-v="rendered">Rendered</button>
           <button type="button" role="tab" data-v="source">Source</button>
-          <button type="button" role="tab" data-v="json" hidden>JSON</button>
         </div>
         <div class="ocr-out md" id="out" role="tabpanel"></div>
         <div class="ocr-status" id="status"></div>
@@ -482,11 +540,11 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
           <button type="button" id="copyout">Copy</button>
           <button type="button" id="dlmd">Download .md</button>
           <button type="button" id="dlall" title="every page in one file: its Document run, else its latest">Download all</button>
-          <span id="note" aria-live="polite"></span>
         </div>
       </div>
     </div>
   </div>
+  <div class="ocr-note" id="note" aria-live="polite"></div>
 </div>
 
 <div class="lightbox" id="lightbox" hidden><img id="lbimg" alt=""></div>
@@ -1220,6 +1278,7 @@ const queue = [];                          // runs to make, in order: {page, tas
 let job = null;                            // the one being made: job.run fills as the stream arrives
 let held = false;                          // nothing answered: the queue waits, and tries again
 let page = pages[0] || null, task = null, scope = "page", view = "rendered", editing = false, rect = null;
+let tab = pages.length ? "out" : "image";  // narrow, the part shown: task, image, or out in `view`
 const typed = {};                          // task id -> what was typed in its slot
 const CUSTOM = { id: "custom", label: "Custom" };
 let ticker = 0, shownKey = "", shownRun = null, noteTimer = 0, added = 0;
@@ -1308,18 +1367,16 @@ function pickPage() {
   if (editing) $("prompt").value = j.prompt;
   else {
     const t = tasks().find(t => t.id === j.task);
-    if (t) { task = t; $("slotin").value = typed[t.id] = j.typed || ""; viewFor(); }
+    if (t) { task = t; $("slotin").value = typed[t.id] = j.typed || ""; }
   }
   scope = j.scope; rect = j.region && j.region.slice();
 }
-// a task that answers in JSON opens on that view
-const viewFor = () => { view = task.out === "json" ? "json" : view === "json" ? "rendered" : view; };
 // Custom starts from what the box shows, unless this page has a custom run;
 // Edit always starts from the task's prompt
 function chooseTask(t) {
   if (t === CUSTOM ? editing : !editing && t === task) return;        // chosen already
   if (t === CUSTOM) editing = true;
-  else { editing = false; task = t; $("slotin").value = typed[t.id] || ""; viewFor(); }
+  else { editing = false; task = t; $("slotin").value = typed[t.id] || ""; }
   fromRuns(true);
   draw();
   if (editing) $("prompt").focus();
@@ -1329,19 +1386,34 @@ function chooseTask(t) {
 function drawPages() {
   const box = $("pages"); box.replaceChildren();
   for (const p of pages) {
-    const d = document.createElement("div"), pic = picOf.get(p.id);
+    const d = document.createElement("div");
     d.className = "ocr-row"; d.setAttribute("aria-current", String(p === page));
     d.innerHTML = '<button type="button" class="pick"><span class="thumb"></span><span class="txt"><span class="t"></span>' +
                   '<span class="s"></span></span></button><button type="button" class="del" title="delete">×</button>';
     const pick = d.firstChild;
-    if (pic) { const i = new Image(); i.className = "thumb"; i.alt = ""; i.src = pic.thumb; pick.firstChild.replaceWith(i); }
+    pick.firstChild.replaceWith(thumbOf(p));
     pick.querySelector(".t").textContent = p.name;
     pick.querySelector(".s").innerHTML = stateOf(p);
     pick.title = `${p.name}, ${p.w} × ${p.h}`;
-    pick.onclick = () => { if (p !== page) { page = p; pickPage(); } draw(); };
+    pick.onclick = () => { if (p !== page) { page = p; pickPage(); } closePages(); draw(); };
     d.lastChild.onclick = () => removePage(p);
     box.appendChild(d);
   }
+}
+// a page's thumbnail, or a blank in its place once a reload has let the picture go
+function thumbOf(p) {
+  const pic = picOf.get(p.id), e = pic ? new Image() : document.createElement("span");
+  e.className = "thumb";
+  if (pic) { e.alt = ""; e.src = pic.thumb; }
+  return e;
+}
+// narrow, the header's button that opens the pages: the page shown and its state
+function drawCur() {
+  const c = $("cur"), th = page ? thumbOf(page) : document.createElement("span");
+  th.className = "thumb"; th.hidden = !page;
+  c.querySelector(".thumb").replaceWith(th);
+  c.querySelector(".t").textContent = page ? page.name : "No pages yet";
+  c.querySelector(".s").innerHTML = page ? stateOf(page) : "";
 }
 // a page's state in the list, as markup made of known parts
 function stateOf(p) {
@@ -1369,7 +1441,7 @@ function drawTasks() {
 }
 // the workspace from the state above; show() is the part a run's arrival changes
 function draw() {
-  drawPages(); drawTasks();
+  drawPages(); drawTasks(); drawCur();
   $("nopages").hidden = !!pages.length; $("work").hidden = !pages.length;
   for (const b of $("scope").children) b.setAttribute("aria-pressed", String(b.dataset.s === scope));
   $("slot").hidden = editing || !(task.slot === "fields" || task.slot === "question");
@@ -1378,13 +1450,14 @@ function draw() {
   $("prompt").readOnly = !editing;
   $("edit").textContent = editing ? "Back to the task" : "Edit";
   $("edit").hidden = !tasks().length;
+  $("runall").hidden = pages.filter(p => picOf.has(p.id)).length < 2;
+  $("runall").disabled = scope === "region";
   const pic = page && picOf.get(page.id), img = $("img");
   img.hidden = !pic; img.alt = page ? page.name : "";
   if (!pic) img.removeAttribute("src"); else if (img.getAttribute("src") !== pic.url) img.src = pic.url;
-  $("pic").classList.toggle("can-crop", !!pic && scope === "region");
-  $("cap").textContent = !page ? "" : pic ? `${page.name} · ${page.w} × ${page.h}`
-                       : "The picture is not kept after a reload: add the file again to run another task.";
-  drawBox();
+  $("pane").classList.toggle("can-crop", !!pic && scope === "region");
+  $("cap").textContent = !page ? "" : pic ? `${page.name} · ${page.w} × ${page.h}` : "The picture is not kept after a reload.";
+  fitPic(); drawBox();
   show();
 }
 function drawBox() {
@@ -1398,15 +1471,16 @@ function drawBox() {
 // the job they describe, waiting or being read, else the last run like them,
 // else what Run would do.
 function show() {
-  const json = !editing && task.out === "json", tabs = $("views").children;
-  tabs[2].hidden = !json;
-  if (!json && view === "json") view = "rendered";
-  for (const b of tabs) b.setAttribute("aria-selected", String(b.dataset.v === view));
+  $("ocr").dataset.tab = tab;
+  for (const b of $("views").children) b.setAttribute("aria-selected", String(b.dataset.v === view));
+  for (const b of $("tabs").children) b.setAttribute("aria-selected", String(b.dataset.t === (tab === "out" ? view : tab)));
   const pend = pendingJob(), live = !!pend && pend === job, pic = page && picOf.get(page.id);
   const run = live ? job.run : pend ? null : lastRun();
-  $("run").textContent = pend ? "Stop" : "Run";
-  $("run").classList.toggle("stop", !!pend);
-  $("run").disabled = !pend && !pic;
+  for (const b of [$("run"), $("run2")]) {
+    b.textContent = pend ? "Stop" : "Run";
+    b.classList.toggle("stop", !!pend);
+    b.disabled = !pend && !pic;
+  }
   shownRun = run && !live && run.out ? run : null;
   $("copyout").disabled = $("dlmd").disabled = !shownRun;
   $("dlall").disabled = !pages.some(p => p.runs.some(r => r.out));
@@ -1419,23 +1493,21 @@ function show() {
     out.querySelector("b").textContent = b; out.querySelector("span").textContent = s;
   };
   if (pend && !live) {
-    wait(held ? "Waiting for the server." : "Waiting for the pages before it.",
-         held ? "Nothing answered at " + settings.url + ": the queue tries again every 10 s."
-              : "The server reads one page at a time, in order.");
+    wait(held ? "Waiting for the server." : "Queued.",
+         held ? "Nothing answered at " + settings.url + ": trying again every 10 s." : "The server reads one page at a time.");
     st.innerHTML = `<span class="ph">Queued</span><span>${fmtN(pend.tokens)} image tokens when it runs</span>`;
   } else if (live && !job.n) {
-    wait(`Reading the ${what}.`, "The picture is encoded and the prompt read before the first word.");
-    st.innerHTML = `<span class="ph">Reading the ${what} · <span class="tick">${clock(performance.now() - job.t0)}</span></span>` +
+    wait("Processing image…", "");
+    st.innerHTML = `<span class="ph">Processing image · <span class="tick">${clock(performance.now() - job.t0)}</span></span>` +
                    `<span>${fmtN(job.tokens)} image tokens</span>`;
   } else if (!run) {
     wait(...ready(pic));
     const n = pic && readout();
     st.innerHTML = '<span class="ph">Ready</span><span></span>';
-    st.lastChild.textContent = !pic ? "" : scope === "region" && !rect ? "Drag a box on the page to choose the region."
-                             : n != null ? `${fmtN(n)} image tokens for this ${what}` : "";
+    st.lastChild.textContent = pic && n != null ? `${fmtN(n)} image tokens for this ${what}` : "";
   } else {
     const keep = out.scrollHeight - out.scrollTop - out.clientHeight < 80;
-    render(run.out, live);
+    render(run, live);
     if (live && keep) out.scrollTop = out.scrollHeight;
     st.innerHTML = !live ? summary(run)
       : `<span class="ph">Writing · ${fmtN(job.n)} tokens · <span class="tick">${clock(performance.now() - job.t0)}</span></span>` +
@@ -1445,13 +1517,12 @@ function show() {
 // what the pane says when nothing like the controls has been read
 function ready(pic) {
   if (!page) return ["", ""];
-  if (!pic) return ["The picture is not kept.", "A reload keeps what each run read. Add the file again to run another task: it joins this page."];
-  if (scope === "region" && !rect) return ["Drag a box on the page.", "The box is what the model reads."];
-  if (editing) return ["Your own prompt.", "Run sends it as typed, after the picture."];
-  if (fill(task) == null) return [task.slot === "fields" ? "Type the field names." : "Type your question.",
-                                  "Run sends it in the card's prompt, with the picture."];
-  if (!page.runs.some(r => r.task === task.id)) return ["Not read with this task yet.", "Run sends the picture and the prompt above."];
-  return scope === "region" ? ["A new region.", "Run reads what the box holds."] : ["A changed prompt.", "Run reads the page with it."];
+  if (!pic) return ["The picture is not kept after a reload.", "Add the file again to run a task on it."];
+  if (scope === "region" && !rect) return ["Drag a box on the page.", "The model reads what the box holds."];
+  if (editing) return ["Your own prompt.", "Run sends it with the picture."];
+  if (fill(task) == null) return [task.slot === "fields" ? "Type the field names." : "Type a question.", ""];
+  if (!page.runs.some(r => r.task === task.id)) return ["Not run yet.", ""];
+  return scope === "region" ? ["A new region.", ""] : ["The prompt has changed.", ""];
 }
 const PHASE = { stop: "Done", stopped: "Stopped", error: "Failed" };
 // a finished run's status line: the stream's usage, and the clock
@@ -1465,24 +1536,28 @@ function summary(r) {
   return `<span class="ph${r.err ? " err" : ""}">${ph}${s.secs != null ? " · " + clock(s.secs * 1000) : ""}</span>` +
          `<span>${bits.join(" · ")}</span>`;
 }
-// a run's text in the view chosen: Rendered as the chat draws a reply, Source
-// as Copy and Download give it, JSON laid out when it parses
-function render(text, live) {
-  const out = $("out"), src = text.replace(/^\s+/, "");
-  if (view === "rendered") out.innerHTML = rich(src, live);
+// A run's text in the view chosen: Rendered as the chat draws a reply, or
+// JSON laid out once it parses; Source as Copy and Download give it. While it
+// is written, a table the server holds back to rewrite shows dim after it,
+// a row a line, until the table takes its place.
+function render(run, live) {
+  const out = $("out"), src = run.out.replace(/^\s+/, ""), json = !editing && task.out === "json";
+  if (view === "rendered" && !json) out.innerHTML = rich(src, live);
   else {
     out.innerHTML = '<pre class="src"></pre>';
-    out.firstChild.textContent = view === "json" ? pretty(src) : src;
+    out.firstChild.textContent = view === "rendered" ? pretty(src) : src;
   }
-  out.classList.toggle("cursor", live);
+  const h = live && run.held && document.createElement("div");
+  if (h) { h.className = "ocr-held cursor"; h.textContent = run.held.replace(/<nl>/g, "<nl>\n"); out.append(h); }
+  out.classList.toggle("cursor", live && !h);
 }
 function pretty(s) {
   try { return JSON.stringify(JSON.parse(s.slice(s.indexOf("{"), s.lastIndexOf("}") + 1)), null, 2); } catch { return s; }
 }
 
 /* the queue */
-// Run puts a job on the queue, which starts it if the server is free; on a
-// job already waiting or being read it is Stop
+// Run puts a job on the queue, which starts it if the server is free, and
+// shows what it reads; on a job already waiting or being read it is Stop
 function runOrStop() {
   if (!page) return;
   const pend = pendingJob();
@@ -1492,12 +1567,37 @@ function runOrStop() {
   }
   if (!picOf.has(page.id)) return;
   const c = controls();
-  if (c.prompt == null) return note(task.slot === "fields" ? "Type the field names first." : "Type a question first.");
-  if (editing && !trimAscii(c.prompt)) return note("Write a prompt first.");
-  if (c.scope === "region" && !rect) return note("Drag a box on the page first.");
+  if (!written(c)) return;
+  if (c.scope === "region" && !rect) { tab = "image"; draw(); return note("Drag a box on the page first."); }
   queue.push(Object.assign(c, { page, label: editing ? CUSTOM.label : labelOf(task), region: c.region && c.region.slice(),
                                 tokens: readout(), typed: typed[c.task] }));
-  draw(); next();
+  $("note").textContent = "";                       // a hint on what Run needed is done with
+  tab = "out"; draw(); next();
+}
+// Run all: the task on each page that has its picture, whole, but for a page
+// that has read it already or has it waiting
+function runAll() {
+  const c = controls();
+  if (!written(c)) return;
+  let n = 0;
+  for (const p of pages) {
+    const j = Object.assign({}, c, { page: p, label: editing ? CUSTOM.label : labelOf(task), scope: "page", region: null,
+                                     tokens: p.tokens, typed: typed[c.task] });
+    if (!picOf.has(p.id) || job && job.page === p && same(job, j) || queue.some(q => q.page === p && same(q, j))
+        || p.runs.some(r => same(r, j) && (r.finish === "stop" || r.finish === "length"))) continue;
+    queue.push(j); n++;
+  }
+  note(n ? `${n} ${n > 1 ? "pages" : "page"} queued.` : "Every page has read this already.");
+  tab = "out"; draw(); next();
+}
+// false, with the task shown and a note, while what Run would send is not written
+function written(c) {
+  const why = c.prompt == null ? (task.slot === "fields" ? "Type the field names first." : "Type a question first.")
+            : editing && !trimAscii(c.prompt) ? "Write a prompt first." : "";
+  if (!why) return true;
+  tab = "task"; draw(); note(why);
+  $(editing ? "prompt" : "slotin").focus();
+  return false;
 }
 async function next() {
   if (job || held || !queue.length) return;
@@ -1512,7 +1612,7 @@ async function next() {
 async function read(j) {
   const p = j.page, pic = picOf.get(p.id), v = model && model.vision, cap = settings.maxtok || OCR_MAX_TOKENS;
   const run = j.run = { task: j.task, label: j.label, prompt: j.prompt, typed: j.typed, scope: j.scope, region: j.region,
-                        out: "", time: Date.now() };
+                        out: "", held: "", time: Date.now() };
   j.t0 = performance.now(); j.n = j.first = j.last = 0;
   let usage = null, raf = 0, away = false;
   streaming = new AbortController();
@@ -1556,7 +1656,9 @@ async function read(j) {
         const payload = frame.slice(5).trim();
         if (payload === "[DONE]") { done = true; break; }
         const f = JSON.parse(payload), c = (f.choices && f.choices[0]) || {};
-        if (c.delta && c.delta.content) run.out += c.delta.content;
+        // content means what the server held has come, rewritten, so the hold is over
+        if (c.delta && c.delta.content) { run.out += c.delta.content; run.held = ""; }
+        if (c.delta && c.delta.held) run.held += c.delta.held;
         if (f.usage) usage = f.usage;
         if (c.finish_reason) { run.finish = c.finish_reason; continue; }
         j.last = performance.now();
@@ -1575,6 +1677,7 @@ async function read(j) {
   }
   if (raf) cancelAnimationFrame(raf);
   clearInterval(ticker); streaming = null;
+  delete run.held;
   run.stats = { image: j.tokens, prompt: usage ? usage.prompt_tokens : null, tokens: usage ? usage.completion_tokens : j.n, cap,
                 first: j.n ? (j.first - j.t0) / 1000 : null, secs: (performance.now() - j.t0) / 1000,
                 rate: j.n > 1 && j.last > j.first ? (j.n - 1) / ((j.last - j.first) / 1000) : 0 };
@@ -1609,14 +1712,14 @@ async function crop(pic, [x0, y0, x1, y1], v) {
 }
 
 /* pages */
-// Pages from the button, a drop or a paste, each queued with the task
-// selected on the whole page: a box is drawn on a page once it is open. A
-// file added again finds its page, which a reload left with its runs and no
-// picture.
+// Pages from the button, a drop or a paste. Adding one reads nothing: the
+// first added is shown with the task, for Run (or Run all) once the task is
+// as wanted. A file added again finds its page, which a reload left with its
+// runs and no picture.
 async function addPages(files) {
   const v = model && model.vision;
   if (!v) return note(model ? "This file reads no pictures." : "Nothing is answering yet: pages can be added once the server does.");
-  let first = null, idle = 0;
+  let first = null;
   for (const f of files) {
     if (!f.type.startsWith("image/")) continue;
     const url = URL.createObjectURL(f);
@@ -1630,18 +1733,11 @@ async function addPages(files) {
       p.tokens = tokensOf(nw, nh);
       picOf.set(p.id, pic);
       first = first || p;
-      const prompt = editing ? $("prompt").value : fill(task);
-      if (prompt == null || !trimAscii(prompt)) { idle++; continue; }
-      const j = { page: p, task: tid(), label: editing ? CUSTOM.label : labelOf(task), prompt, scope: "page", region: null,
-                  tokens: p.tokens, typed: typed[tid()] };
-      if (!p.runs.some(r => same(r, j) && (r.finish === "stop" || r.finish === "length"))) queue.push(j);   // read already
     } catch (e) { URL.revokeObjectURL(url); note(e.message); }
   }
   if (!first) return;
-  if (idle) note(editing ? "Write a prompt, then Run each page." : task.slot === "fields" ? "Type the field names, then Run each page."
-                                                                 : "Type a question, then Run each page.");
-  if (!(job && job.page === page)) { page = first; pickPage(); }
-  draw(); next();
+  page = first; pickPage(); tab = "task";
+  closePages(); draw();
 }
 function removePage(p) {
   for (let i = queue.length; i--;) if (queue[i].page === p) queue.splice(i, 1);
@@ -1680,39 +1776,127 @@ function layout() {
   const ts = tasks(), fresh = !task;
   task = ts.find(t => task && t.id === task.id) || ts[0] || CUSTOM;
   if (task === CUSTOM) editing = true;
-  if (fresh) { viewFor(); pickPage(); }
+  if (fresh) pickPage();
   draw();
 }
 
-// a box drawn on the page, kept in the picture's own pixels
-{
-  const w = $("pic");
-  let from = null;
-  const at = e => {
-    const b = $("img").getBoundingClientRect(), k = (x, lo, n) => Math.max(0, Math.min(1, (x - lo) / n));
-    return [k(e.clientX, b.left, b.width) * page.w, k(e.clientY, b.top, b.height) * page.h];
-  };
-  w.addEventListener("pointerdown", e => {
-    if (scope !== "region" || !page || !picOf.has(page.id) || e.button) return;
-    from = at(e); w.setPointerCapture(e.pointerId); e.preventDefault();
-  });
-  w.addEventListener("pointermove", e => {
-    if (!from) return;
-    const to = at(e);
-    rect = [Math.min(from[0], to[0]), Math.min(from[1], to[1]), Math.max(from[0], to[0]), Math.max(from[1], to[1])];
-    drawBox();
-  });
-  const end = () => {
-    if (!from) return;
-    from = null;
-    if (rect) rect = [Math.floor(rect[0]), Math.floor(rect[1]), Math.ceil(rect[2]), Math.ceil(rect[3])];
-    if (rect && (rect[2] - rect[0] < 8 || rect[3] - rect[1] < 8)) rect = null;    // a click, not a box
-    draw();
-  };
-  w.addEventListener("pointerup", end);
-  w.addEventListener("pointercancel", end);
+// The page in its pane: fitted, less a margin, then zoomed by the wheel, a
+// pinch, a double tap or the buttons, and moved by a drag. In Region a drag
+// draws the box instead, kept in the picture's own pixels, and the page moves
+// with two fingers, the middle button or Space held.
+const zv = { s: 0, f: 0, x: 0, y: 0, page: null };   // scale, the fitted scale, offset in the pane, the page fitted
+const BAND = 40;                                     // px at the pane's foot: the caption and the zoom buttons
+function fitPic() {
+  const P = $("pane"), W = P.clientWidth, H = P.clientHeight;
+  if (!page || !W || !H) return;
+  const f = Math.min(Math.max(W - 24, 1) / page.w, Math.max(H - BAND - 24, 1) / page.h);
+  if (zv.page !== page || zv.s <= zv.f) { zv.page = page; zv.s = f; }     // a page new or fitted is fitted again
+  zv.f = f; zv.s = Math.max(zv.s, f);
+  place();
 }
-$("add").onclick = () => $("pagefile").click();
+// the picture at zv: centred on an axis it does not fill, kept over the pane on one it does, and
+// clear of the band at the bottom unless zoomed past it
+function place() {
+  const P = $("pane"), e = $("pic"), w = page.w * zv.s, h = page.h * zv.s, W = P.clientWidth, H = P.clientHeight - BAND;
+  zv.x = w <= W ? (W - w) / 2 : Math.min(0, Math.max(W - w, zv.x));
+  zv.y = h <= H ? (H - h) / 2 : Math.min(0, Math.max(H - h, zv.y));
+  e.style.width = page.w + "px"; e.style.height = page.h + "px";
+  e.style.transform = `translate(${zv.x}px, ${zv.y}px) scale(${zv.s})`;
+  e.style.setProperty("--s", zv.s);
+}
+// zoom by k about (x, y) in the pane, between fitted and 8 times that
+function zoomAt(k, x, y) {
+  const s = Math.min(8 * zv.f, Math.max(zv.f, zv.s * k)), r = s / zv.s;
+  zv.x = x - (x - zv.x) * r; zv.y = y - (y - zv.y) * r; zv.s = s;
+  place();
+}
+{
+  const P = $("pane"), pts = new Map();               // pointer id -> where it is in the pane
+  let from = null, was = null, pan = null, pinch = null, tapAt = 0, space = false, over = false;
+  const on = () => page && picOf.has(page.id);
+  const local = e => { const b = P.getBoundingClientRect(); return [e.clientX - b.left, e.clientY - b.top]; };
+  const px = ([x, y]) => [Math.max(0, Math.min(page.w, (x - zv.x) / zv.s)), Math.max(0, Math.min(page.h, (y - zv.y) / zv.s))];
+  const two = () => { const [a, b] = [...pts.values()]; return [Math.hypot(a[0] - b[0], a[1] - b[1]), (a[0] + b[0]) / 2, (a[1] + b[1]) / 2]; };
+  P.addEventListener("pointerdown", e => {
+    if (!on() || e.target.closest("#zoom") || e.button > 1 || pts.size > 1) return;
+    P.setPointerCapture(e.pointerId); e.preventDefault();
+    pts.set(e.pointerId, local(e));
+    if (pts.size === 2) {                             // a pinch, and a box begun is let go
+      if (from) { from = null; rect = was; drawBox(); }
+      const [d, x, y] = two();
+      pan = null; pinch = { d, x, y, s: zv.s, zx: zv.x, zy: zv.y };
+    } else if (scope === "region" && !e.button && !space) { was = rect; from = px(local(e)); }
+    else { pan = { at: local(e), x: zv.x, y: zv.y, t: e.timeStamp }; P.classList.add("moving"); }
+  });
+  P.addEventListener("pointermove", e => {
+    if (!pts.has(e.pointerId)) return;
+    const at = local(e);
+    pts.set(e.pointerId, at);
+    if (pinch) {                                      // the point under the fingers stays under them
+      const [d, x, y] = two(), s = Math.min(8 * zv.f, Math.max(zv.f, pinch.s * d / pinch.d));
+      zv.x = x - (pinch.x - pinch.zx) / pinch.s * s; zv.y = y - (pinch.y - pinch.zy) / pinch.s * s; zv.s = s;
+      place();
+    } else if (pan) { zv.x = pan.x + at[0] - pan.at[0]; zv.y = pan.y + at[1] - pan.at[1]; place(); }
+    else if (from) {
+      const to = px(at);
+      rect = [Math.min(from[0], to[0]), Math.min(from[1], to[1]), Math.max(from[0], to[0]), Math.max(from[1], to[1])];
+      drawBox();
+    }
+  });
+  const end = e => {
+    if (!pts.delete(e.pointerId)) return;
+    if (pinch) {                                      // the finger still down moves the page on
+      pinch = null;
+      const [at] = pts.values();
+      if (at) pan = { at, x: zv.x, y: zv.y, t: -1e9 };
+    } else if (pan) {
+      const at = local(e), tap = Math.hypot(at[0] - pan.at[0], at[1] - pan.at[1]) < 6 && e.timeStamp - pan.t < 300;
+      P.classList.remove("moving"); pan = null;
+      if (tap && e.timeStamp - tapAt < 400) {         // a double tap: fitted, or 2.5 times that
+        tapAt = 0;
+        if (zv.s > zv.f * 1.01) { zv.s = zv.f; place(); } else zoomAt(2.5, ...at);
+      } else if (tap) tapAt = e.timeStamp;
+    } else if (from) {
+      from = null;
+      if (rect) rect = [Math.floor(rect[0]), Math.floor(rect[1]), Math.ceil(rect[2]), Math.ceil(rect[3])];
+      if (rect && (rect[2] - rect[0] < 8 || rect[3] - rect[1] < 8)) rect = null;    // a click, not a box
+      draw();
+    }
+  };
+  P.addEventListener("pointerup", end);
+  P.addEventListener("pointercancel", end);
+  P.addEventListener("wheel", e => {
+    if (!on()) return;
+    e.preventDefault();
+    const [x, y] = local(e);
+    zoomAt(Math.exp(-e.deltaY * (e.deltaMode ? 33 : 1) / 500), x, y);    // a line is some 33 px
+  }, { passive: false });
+  $("zoom").onclick = e => {
+    const b = e.target.closest("button");
+    if (!b || !on()) return;
+    if (b.dataset.z === "fit") { zv.s = zv.f; place(); }
+    else zoomAt(b.dataset.z === "in" ? 1.5 : 1 / 1.5, P.clientWidth / 2, P.clientHeight / 2);
+  };
+  // Space held with the pointer on the page is for moving it, whatever has
+  // the focus (the Region button, just pressed), but a box taking text
+  P.addEventListener("pointerenter", () => { over = true; });
+  P.addEventListener("pointerleave", () => { over = false; });
+  addEventListener("keydown", e => {
+    if (e.code === "Space" && over && !/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) { space = true; e.preventDefault(); }
+  });
+  addEventListener("keyup", e => { if (e.code === "Space" && space) { space = false; e.preventDefault(); } });
+  new ResizeObserver(fitPic).observe(P);
+}
+const closePages = () => { $("ocrside").classList.remove("open"); $("ocrscrim").hidden = true; };
+$("cur").onclick = () => { $("ocrside").classList.add("open"); $("ocrscrim").hidden = false; };
+$("ocrscrim").onclick = closePages;
+$("tabs").onclick = e => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  if (b.dataset.t === "task" || b.dataset.t === "image") tab = b.dataset.t; else { tab = "out"; view = b.dataset.t; }
+  show();
+};
+$("add").onclick = $("add2").onclick = $("add3").onclick = () => $("pagefile").click();
 $("pagefile").onchange = () => { addPages([...$("pagefile").files]); $("pagefile").value = ""; };
 $("scope").onclick = e => { const b = e.target.closest("button"); if (b) { scope = b.dataset.s; draw(); } };
 $("views").onclick = e => { const b = e.target.closest("button"); if (b) { view = b.dataset.v; show(); } };
@@ -1728,7 +1912,8 @@ $("slotin").addEventListener("paste", e => {
   el.dispatchEvent(new Event("input"));
 });
 $("slotin").addEventListener("keydown", e => { if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !pendingJob()) runOrStop(); });
-$("run").onclick = runOrStop;
+$("run").onclick = $("run2").onclick = runOrStop;
+$("runall").onclick = runAll;
 $("copyout").onclick = async () => {
   if (shownRun) note(await copyText(shownRun.out.trim()) ? "Copied." : "This browser would not copy it: select the text instead.");
 };
@@ -1749,6 +1934,7 @@ $("wipepages").onclick = () => {
 };
 document.addEventListener("keydown", e => {
   if (ocr && (e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); runOrStop(); }
+  if (e.key === "Escape") closePages();
 });
 // pages dropped anywhere, or pasted anywhere but into a box taking text
 document.addEventListener("dragover", e => {
