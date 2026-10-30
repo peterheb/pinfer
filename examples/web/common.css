@@ -1,0 +1,125 @@
+/* What the chat (chat.html) and the OCR workspace (ocr.html) share, linked
+   by each before its own styles: the brand's colours, the parts of the frame
+   both are built from (the side, the top bar, a view with nothing in it
+   yet), Markdown as a reply or a page's text is drawn, and the settings
+   drawer. The Makefile puts this file in place of the line that links it,
+   so each page as served is one file. */
+/* ---------------------------------------------------------------- BRAND -- */
+:root {
+  color-scheme: light dark;
+  --accent:      #b5762f;   /* the potato's skin, mid tone */
+  --accent-ink:  #fff;      /* text on the accent */
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, system-ui, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --radius: 14px;           /* bubbles, composer, panels */
+  --radius-s: 8px;          /* chips, buttons */
+  --measure: 46rem;         /* width of the conversation column */
+}
+/* light */
+:root {
+  --bg: #fff;  --bg-2: #f7f7f8;  --bg-3: #ececf1;
+  --fg: #1a1a1a;  --fg-2: #5d5d67;  --fg-3: #9a9aa3;
+  --line: #e5e5ea;  --bubble: #f1f1f4;  --shadow: 0 8px 30px rgba(0,0,0,.08);
+  --ok: #2ea44f;  --err: #d0342c;
+  --crop: rgba(181, 118, 47, .16);   /* the accent, over a box drawn on a page */
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #17171a;  --bg-2: #1f1f23;  --bg-3: #2a2a30;
+  --fg: #ececf1;  --fg-2: #a3a3ad;  --fg-3: #6e6e78;
+  --line: #2e2e35;  --bubble: #2a2a30;  --shadow: 0 8px 30px rgba(0,0,0,.4);
+  --crop: rgba(181, 118, 47, .24);
+} }
+:root[data-theme="dark"] {
+  --bg: #17171a;  --bg-2: #1f1f23;  --bg-3: #2a2a30;
+  --fg: #ececf1;  --fg-2: #a3a3ad;  --fg-3: #6e6e78;
+  --line: #2e2e35;  --bubble: #2a2a30;  --shadow: 0 8px 30px rgba(0,0,0,.4);
+  --crop: rgba(181, 118, 47, .24);
+}
+/* ------------------------------------------------------------ /BRAND -- */
+
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; background: var(--bg); color: var(--fg);
+  font: 15px/1.55 var(--font); -webkit-font-smoothing: antialiased; }
+button, input, textarea, select { font: inherit; color: inherit; }
+button { cursor: pointer; background: none; border: 0; padding: 0; }
+a { color: var(--accent); }
+[hidden] { display: none !important; }
+
+/* the side: the brand, the button that starts something, a list, and the
+   server at the foot; narrow, a drawer over a scrim, each page at its own
+   width (its .side and .scrim there) */
+.side { background: var(--bg-2); border-right: 1px solid var(--line);
+  display: flex; flex-direction: column; min-width: 0; }
+.brand { display: flex; align-items: center; gap: .55rem; padding: 1rem 1rem .5rem; }
+.brand svg { width: 28px; height: 28px; flex: none; }
+.brand b { font-size: 1.05rem; font-weight: 650; letter-spacing: -.01em; }
+.brand b i { font-style: normal; color: var(--accent); }
+.side-btn { margin: .5rem .75rem .75rem; padding: .5rem .7rem; border-radius: var(--radius-s);
+  border: 1px solid var(--line); background: var(--bg); text-align: left;
+  display: flex; align-items: center; gap: .5rem; font-weight: 500; }
+.side-btn:hover { background: var(--bg-3); }
+.side h6 { margin: .5rem .5rem .25rem; font-size: .7rem; text-transform: uppercase;
+  letter-spacing: .06em; color: var(--fg-3); font-weight: 600; }
+.side-foot { padding: .75rem 1rem; border-top: 1px solid var(--line); font-size: .8rem; color: var(--fg-2); }
+.side-foot .model { display: flex; align-items: center; gap: .4rem; min-width: 0; }
+.side-foot .model span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--fg-3); flex: none; }
+.dot.ok { background: var(--ok); } .dot.err { background: var(--err); }
+@keyframes pulse { 50% { opacity: .45; } }
+
+/* the top bar */
+.top { display: flex; align-items: center; gap: .5rem; padding: .6rem .9rem; }
+.top .pill { display: inline-flex; align-items: center; gap: .4rem; padding: .3rem .7rem;
+  border-radius: 999px; background: var(--bg-2); font-size: .85rem; font-weight: 500; max-width: 60vw; }
+.top .pill span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.top .grow { flex: 1; }
+.iconbtn { width: 34px; height: 34px; border-radius: var(--radius-s); display: inline-flex;
+  align-items: center; justify-content: center; color: var(--fg-2); }
+.iconbtn:hover { background: var(--bg-2); color: var(--fg); }
+.iconbtn svg { width: 20px; height: 20px; }
+
+.empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: .4rem; color: var(--fg-2); text-align: center; padding: 2rem 1rem; }
+.empty svg { width: 72px; height: 72px; margin-bottom: .5rem; }
+.empty h1 { margin: 0; font-size: 1.5rem; font-weight: 650; color: var(--fg); letter-spacing: -.02em; }
+.empty h1 i { font-style: normal; color: var(--accent); }
+.empty p { margin: 0; font-size: .95rem; }
+
+/* Markdown, a reply's or a page's */
+.md p { margin: 0 0 .75em; }
+.md pre { background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--radius-s);
+  padding: .7rem .9rem; overflow-x: auto; font: .85rem/1.5 var(--mono); margin: .5em 0 .9em; }
+.md code { font: .88em var(--mono); background: var(--bg-3); padding: .1em .35em; border-radius: 4px; }
+.md pre code { background: none; padding: 0; font-size: inherit; }
+.md ul, .md ol { margin: 0 0 .75em; padding-left: 1.4em; }
+.md li { margin: .15em 0; }
+.md h1, .md h2, .md h3 { font-size: 1.05em; margin: 1em 0 .4em; }
+.md blockquote { margin: 0 0 .75em; padding-left: .8em; border-left: 3px solid var(--line); color: var(--fg-2); }
+.md hr { border: 0; border-top: 1px solid var(--line); margin: 1em 0; }
+.md table { border-collapse: collapse; margin: 0 0 .9em; font-size: .92em; }
+.md th, .md td { border: 1px solid var(--line); padding: .3em .6em; text-align: left; }
+.md th { background: var(--bg-2); }
+/* overflow-x: auto makes the box clip vertically too, at KaTeX's tight line
+   box, and at 125% display scaling a display fraction's numerator rounds past
+   it (the 9 of \frac{9}{5} lost its top, Chromium); the padding moves the
+   clip clear of the glyphs, the margin gives the space back */
+.md .katex-display { overflow-x: auto; overflow-y: hidden; padding: .3em 0; margin: .2em 0 .6em; }
+.cursor::after { content: ""; display: inline-block; width: .55em; height: 1em; vertical-align: -.15em;
+  background: var(--fg); border-radius: 2px; margin-left: 2px; animation: blink 1s steps(2) infinite; }
+@keyframes blink { to { visibility: hidden; } }
+
+/* settings drawer */
+.drawer { position: fixed; inset: 0; background: rgba(0,0,0,.25); display: flex; justify-content: flex-end; z-index: 10; }
+.drawer > div { width: min(22rem, 100%); background: var(--bg); height: 100%; overflow-y: auto;
+  padding: 1rem 1.25rem; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: .9rem; }
+.drawer h2 { margin: 0; font-size: 1rem; display: flex; align-items: center; }
+.drawer h2 .grow { flex: 1; }
+.drawer label { display: flex; flex-direction: column; gap: .3rem; font-size: .85rem; color: var(--fg-2); }
+.drawer label.row { flex-direction: row; align-items: center; justify-content: space-between; }
+.drawer input[type=text], .drawer input[type=number], .drawer textarea, .drawer select {
+  background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--radius-s); padding: .4rem .55rem; color: var(--fg); }
+.drawer input[type=range] { width: 100%; accent-color: var(--accent); }
+.drawer .hint { font-size: .75rem; color: var(--fg-3); }
+.drawer .danger { color: var(--err); font-size: .85rem; text-align: left; }
+.drawer .val { font-variant-numeric: tabular-nums; color: var(--fg); cursor: pointer; }

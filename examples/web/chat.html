@@ -1,0 +1,589 @@
+<!doctype html>
+<!-- The chat against `pinfer serve`. The server serves it at / for a file
+     that chats (the Makefile embeds it in the binary, as it does ocr.html,
+     the workspace a file that reads pages gets), and it also opens straight
+     from disk: the server answers the preflight with
+     Access-Control-Allow-Origin: *. What the two share is in common.css and
+     common.js, which the Makefile puts in place of the lines that link them,
+     so each page as served is one file.
+
+     Brand: everything that names or colours the product is in the two blocks
+     marked BRAND, in common.css and common.js, and nowhere else. -->
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>p·infer</title>
+<!-- The page needs nothing but the server. What follows is optional: math
+     rendering, fetched from a CDN when there is a network and skipped when
+     there is not - a board with no uplink shows the model's $..$ as written.
+     Nothing else here loads from anywhere. -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<link rel="stylesheet" href="common.css">
+<style>
+.app { display: grid; grid-template-columns: 260px 1fr; height: 100%; }
+.app > * { min-height: 0; }
+
+/* the side's list of chats */
+.chats { flex: 1; overflow-y: auto; padding: 0 .5rem; }
+.chat { display: flex; align-items: center; gap: .25rem; border-radius: var(--radius-s);
+  padding: .4rem .6rem; font-size: .9rem; color: var(--fg); cursor: pointer; }
+.chat span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat:hover { background: var(--bg-3); }
+.chat.on { background: var(--bg-3); font-weight: 500; }
+.chat .del { opacity: 0; color: var(--fg-3); padding: 0 .2rem; font-size: 1rem; line-height: 1; }
+.chat:hover .del { opacity: 1; }
+.chat .del:hover { color: var(--err); }
+
+.main { display: flex; flex-direction: column; min-width: 0; height: 100%; overflow: hidden; }
+#menu { display: none; }
+
+.scroll { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; }
+.thread { width: 100%; max-width: var(--measure); margin: 0 auto; padding: 1rem 1rem 2rem; display: flex; flex-direction: column; gap: 1.25rem; }
+
+.empty .hints { display: flex; flex-wrap: wrap; gap: .5rem; justify-content: center; margin-top: 1.25rem; }
+.empty .hints button { padding: .45rem .8rem; border: 1px solid var(--line); border-radius: 999px;
+  font-size: .85rem; color: var(--fg-2); }
+.empty .hints button:hover { background: var(--bg-2); color: var(--fg); }
+
+.msg { display: flex; gap: .75rem; }
+.msg.user { justify-content: flex-end; }
+.msg.user .body { background: var(--bubble); border-radius: var(--radius); padding: .6rem .95rem;
+  max-width: 80%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg.assistant .avatar { width: 28px; height: 28px; flex: none; margin-top: .15rem; }
+.msg.assistant .col { min-width: 0; flex: 1; }
+.msg.assistant .body { overflow-wrap: anywhere; }
+.msg .md > :first-child { margin-top: 0; } .msg .md > :last-child { margin-bottom: 0; }
+
+details.think { margin: 0 0 .6rem; font-size: .9rem; }
+details.think summary { cursor: pointer; color: var(--fg-2); list-style: none; display: inline-flex;
+  align-items: center; gap: .35rem; user-select: none; }
+details.think summary::-webkit-details-marker { display: none; }
+details.think summary::before { content: "▸"; font-size: .8em; transition: transform .15s; }
+details.think[open] summary::before { transform: rotate(90deg); }
+/* markdown like the reply, but a paragraph keeps its line breaks: a model
+   reasons a line at a time, often with no blank line between thoughts */
+details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px solid var(--line);
+  color: var(--fg-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.thinking summary { animation: pulse 1.4s ease-in-out infinite; }
+
+.meta { font-size: .75rem; color: var(--fg-3); margin-top: .4rem; }
+.meta.err { color: var(--err); }
+/* under a reply: its actions, then its numbers, on one quiet line */
+.acts { display: flex; align-items: center; gap: .25rem; margin-top: .3rem; min-height: 28px; }
+.acts .meta { margin: 0; }
+.acts .iconbtn.sm { margin-left: -.45rem; }
+.iconbtn.sm { width: 28px; height: 28px; color: var(--fg-3); }
+.iconbtn.sm svg { width: 16px; height: 16px; }
+.msg.user .pics img { cursor: zoom-in; }
+.lightbox { position: fixed; inset: 0; z-index: 30; background: rgba(0,0,0,.86); display: flex;
+  align-items: center; justify-content: center; padding: 1rem; cursor: zoom-out; }
+.lightbox img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: var(--radius-s); }
+
+/* composer */
+.dock { padding: 0 1rem calc(1rem + env(safe-area-inset-bottom)); }
+.composer { width: 100%; max-width: var(--measure); margin: 0 auto; background: var(--bg); border: 1px solid var(--line);
+  border-radius: var(--radius); box-shadow: var(--shadow); padding: .6rem .6rem .5rem .9rem; }
+.composer:focus-within { border-color: var(--fg-3); }
+.composer textarea { width: 100%; border: 0; outline: 0; resize: none; background: none;
+  max-height: 40vh; padding: .25rem 0; line-height: 1.5; display: block; }
+.composer .row { display: flex; align-items: center; gap: .5rem; margin-top: .35rem; }
+.composer .row .grow { flex: 1; }
+.seg { display: inline-flex; align-items: center; gap: .35rem; font-size: .8rem; color: var(--fg-2); }
+.seg .opts { display: inline-flex; background: var(--bg-2); border-radius: 999px; padding: 2px; }
+.seg .opts button { padding: .2rem .6rem; border-radius: 999px; color: var(--fg-2); font-size: .8rem; }
+.seg .opts button.on { background: var(--bg); color: var(--fg); box-shadow: 0 1px 3px rgba(0,0,0,.12); font-weight: 500; }
+.chip { display: inline-flex; align-items: center; gap: .3rem; padding: .25rem .6rem; border-radius: 999px; white-space: nowrap;
+  border: 1px solid var(--line); font-size: .8rem; color: var(--fg-2); }
+.chip.on { border-color: var(--accent); color: var(--accent); }
+.send { width: 34px; height: 34px; border-radius: 50%; background: var(--fg); color: var(--bg);
+  display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.send:disabled { opacity: .3; cursor: default; }
+.send svg { width: 18px; height: 18px; }
+.send.stop { background: var(--bg-3); color: var(--fg); }
+/* pictures: waiting in the composer, and shown in the user's bubble */
+.pics { display: flex; flex-wrap: wrap; gap: .4rem; }
+.composer .pics:not(:empty) { margin-bottom: .45rem; }
+.pics figure { position: relative; margin: 0; }
+.pics img { display: block; height: 56px; max-width: 160px; object-fit: cover;
+  border-radius: var(--radius-s); border: 1px solid var(--line); }
+.msg.user .pics { justify-content: flex-end; margin-bottom: .35rem; }
+.msg.user .pics img { height: 120px; max-width: 240px; }
+.pics figure button { position: absolute; top: -6px; right: -6px; width: 18px; height: 18px; border-radius: 50%;
+  background: var(--fg); color: var(--bg); font-size: 12px; line-height: 18px; }
+.msg.user { flex-direction: column; align-items: flex-end; }
+.composer.drop { border-color: var(--accent); }
+.foot { text-align: center; font-size: .72rem; color: var(--fg-3); margin-top: .5rem; }
+
+/* phones */
+@media (max-width: 720px) {
+  .app { grid-template-columns: 1fr; }
+  .side { position: fixed; inset: 0 25% 0 0; z-index: 20; transform: translateX(-100%); visibility: hidden;
+    transition: transform .2s, visibility .2s; }
+  .side.open { transform: none; visibility: visible; }
+  .scrim { position: fixed; inset: 0; background: rgba(0,0,0,.3); z-index: 15; }
+  #menu { display: inline-flex; }
+  .msg.user .body { max-width: 92%; }
+  .seg .lbl { display: none; }
+}
+</style>
+
+<body>
+<div class="app" id="chat">
+  <nav class="side" id="side">
+    <div class="brand"><svg><use href="#logo"/></svg><b id="brand"></b></div>
+    <button class="side-btn" id="new"><svg width="16" height="16"><use href="#i-plus"/></svg> New chat</button>
+    <div class="chats" id="chats"></div>
+    <div class="side-foot">
+      <div class="model"><span class="dot" id="dot"></span><span id="server"></span></div>
+    </div>
+  </nav>
+  <div class="scrim" id="scrim" hidden></div>
+
+  <div class="main">
+    <header class="top">
+      <button class="iconbtn" id="menu" aria-label="chats"><svg><use href="#i-menu"/></svg></button>
+      <span class="pill"><span class="dot" id="dot2"></span><span id="modelname2">…</span></span>
+      <span class="grow"></span>
+      <button class="iconbtn" id="save" title="download this chat as a web page" aria-label="download chat" hidden><svg><use href="#i-down"/></svg></button>
+      <button class="iconbtn" id="gear" aria-label="settings"><svg><use href="#i-gear"/></svg></button>
+    </header>
+
+    <div class="scroll" id="scroll">
+      <div class="empty" id="empty">
+        <svg><use href="#logo"/></svg>
+        <h1 id="brand2"></h1>
+        <p id="tagline"></p>
+        <div class="hints" id="hints"></div>
+      </div>
+      <div class="thread" id="thread"></div>
+    </div>
+
+    <div class="dock">
+      <form class="composer" id="f">
+        <div class="pics" id="pending"></div>
+        <textarea id="ask" rows="1" placeholder="Message…" autofocus></textarea>
+        <div class="row">
+          <button type="button" class="iconbtn" id="attach" title="attach a picture" hidden><svg><use href="#i-image"/></svg></button>
+          <input type="file" id="file" accept="image/*" multiple hidden>
+          <div class="seg" id="reason" hidden>
+            <span class="lbl">Reasoning</span>
+            <span class="opts" id="levels"></span>
+          </div>
+          <button type="button" class="chip" id="json" title="the answer is one JSON value">{ } JSON</button>
+          <span class="grow"></span>
+          <button class="send" id="send" aria-label="send"><svg><use href="#i-up"/></svg></button>
+        </div>
+      </form>
+      <div class="foot" id="foot"></div>
+    </div>
+  </div>
+</div>
+
+<div class="lightbox" id="lightbox" hidden><img id="lbimg" alt=""></div>
+
+<div class="drawer" id="drawer" hidden>
+  <div>
+    <h2><span class="grow">Settings</span><button class="iconbtn" id="closeset"><svg><use href="#i-x"/></svg></button></h2>
+    <label>Server <input type="text" id="url" spellcheck="false"></label>
+    <label>System prompt <textarea id="system" rows="3" placeholder="(none)"></textarea></label>
+    <label><span>Temperature <span class="val" id="tempv" title="click to go back to the file's default"></span></span>
+      <input type="range" id="temp" min="0" max="2" step="0.05">
+      <span class="hint">unset means the model file's own default applies, which is the point</span></label>
+    <label>Max tokens <input type="number" id="maxtok" min="16" step="64" placeholder="until the model stops">
+      <span class="hint">unset lets the reply run until the model stops, with the context as the bound</span></label>
+    <label>Think budget <input type="number" id="budget" min="0" step="64" placeholder="from the effort level">
+      <span class="hint" id="budgethint"></span></label>
+    <label class="row">Theme <select id="theme"><option value="">system</option><option value="light">light</option><option value="dark">dark</option></select></label>
+    <button class="danger" id="wipe">Delete all chats</button>
+    <span class="hint" id="about"></span>
+  </div>
+</div>
+
+<script src="common.js"></script>
+<script>
+// The chat: chats down the side, the open one's messages, and the composer,
+// with pictures for a file that reads them. common.js, loaded before this,
+// has what it shares with the OCR workspace.
+$("brand2").innerHTML = wordmark();
+$("tagline").textContent = BRAND.tagline;
+for (const h of BRAND.hints) {
+  const [label, text] = Array.isArray(h) ? h : [h, h];
+  const b = document.createElement("button"); b.textContent = label;
+  b.onclick = () => { $("ask").value = text; $("ask").focus(); grow(); };
+  $("hints").appendChild(b);
+}
+
+/* ---------------------------------------------------------------- state -- */
+let chats = store.get("chats", []);      // [{id,title,created,msgs:[{role,content,images?,reasoning?,meta?}]}]
+let cur = null;                          // the open chat, or null for a fresh one
+// pictures make chats big, and the browser keeps a few megabytes of them
+const saveChats = () => { if (!store.set("chats", chats))
+  $("foot").textContent = "this browser's storage is full: older chats with pictures will not be kept until some are deleted"; };
+
+/* --------------------------------------------------------------- render -- */
+function renderList() {
+  const el = $("chats"); el.innerHTML = "";
+  if (chats.length) { const h = document.createElement("h6"); h.textContent = "Recent"; el.appendChild(h); }
+  for (const c of chats) {
+    const d = document.createElement("div");
+    d.className = "chat" + (cur && c.id === cur.id ? " on" : "");
+    d.innerHTML = '<span></span><button class="del" title="delete">×</button>';
+    d.firstChild.textContent = c.title;
+    d.onclick = () => { open(c); closeSide(); };
+    d.lastChild.onclick = e => { e.stopPropagation(); chats = chats.filter(x => x !== c); saveChats();
+      if (cur === c) open(null); else renderList(); };
+    el.appendChild(d);
+  }
+}
+function msgEl(m) {
+  const d = document.createElement("div");
+  d.className = "msg " + m.role;
+  if (m.role === "user") {
+    d.innerHTML = '<div class="pics"></div><div class="body"></div>';
+    for (const j of m.images || []) {
+      const img = document.createElement("img"); img.src = j; img.alt = "";
+      img.title = "show it whole";
+      img.onclick = () => showPicture(j);
+      d.firstChild.appendChild(img);
+    }
+    d.lastChild.textContent = m.content;
+    d.lastChild.hidden = !m.content;
+  } else {
+    d.innerHTML = '<svg class="avatar"><use href="#logo"/></svg><div class="col">' +
+      '<details class="think" open hidden><summary></summary><div class="t md"></div></details>' +
+      '<div class="body md"></div>' +
+      '<div class="acts"><button type="button" class="iconbtn sm" title="copy the reply" aria-label="copy">' +
+      '<svg><use href="#i-copy"/></svg></button><div class="meta"></div></div></div>';
+    const copy = d.querySelector(".acts button");
+    copy.onclick = async () => {
+      if (!await copyText(m.content)) return;
+      copy.firstChild.innerHTML = '<use href="#i-check"/>';
+      setTimeout(() => { copy.firstChild.innerHTML = '<use href="#i-copy"/>'; }, 1200);
+    };
+    paint(d, m);
+  }
+  return d;
+}
+// (re)draw an assistant message from its record; used live while streaming
+function paint(d, m, live) {
+  const th = d.querySelector("details.think"), body = d.querySelector(".body"), meta = d.querySelector(".meta");
+  const thinking = !!(live && live.thinking);
+  th.hidden = !m.reasoning && !thinking;
+  th.classList.toggle("thinking", thinking);
+  th.querySelector("summary").textContent = thinking ? "Thinking…"
+    : m.meta && m.meta.think ? `Thought for ${m.meta.think} tokens` : "Reasoning";
+  th.querySelector(".t").innerHTML = rich(m.reasoning || "", thinking);
+  body.innerHTML = rich(m.content.replace(/^\s+/, ""), !!live);
+  body.classList.toggle("cursor", !!live);
+  d.querySelector(".acts button").hidden = !!live || !m.content;
+  if (m.meta && m.meta.err) { meta.className = "meta err"; meta.textContent = m.meta.err; }
+  else if (m.meta) {
+    meta.className = "meta";
+    meta.textContent = [m.meta.rate ? m.meta.rate.toFixed(1) + " tok/s" : null,
+      m.meta.tokens + " tokens", m.meta.think ? m.meta.think + " reasoning" : null,
+      m.meta.prompt != null ? "prompt " + m.meta.prompt : null].filter(Boolean).join(" · ");
+  } else meta.textContent = "";
+}
+// the deferred script lands after the history has been drawn
+addEventListener("load", () => { if (window.katex && !streaming) open(cur); });
+
+/* ----------------------------------------------------------------- save -- */
+// The open chat as one web page that needs nothing: this page's own styles,
+// the pictures as the chat keeps them, math as MathML, which browsers draw
+// without KaTeX's stylesheet or fonts.
+function saveChat() {
+  if (!cur || !cur.msgs.length) return;
+  const msgs = cur.msgs.map(m => {
+    if (m.role === "user") return '<div class="msg user"><div class="pics">' +
+      (m.images || []).map(j => `<img src="${j}" alt="">`).join("") + "</div>" +
+      (m.content ? '<div class="body">' + esc(m.content) + "</div>" : "") + "</div>";
+    return '<div class="msg assistant"><div class="col">' + (m.reasoning ?
+      '<details class="think"><summary>' + (m.meta && m.meta.think ? `Thought for ${m.meta.think} tokens` : "Reasoning") +
+      '</summary><div class="t md">' + rich(m.reasoning, false, "mathml") + "</div></details>" : "") +
+      '<div class="body md">' + rich(m.content.replace(/^\s+/, ""), false, "mathml") + "</div></div></div>";
+  });
+  const page = "<!doctype html>\n<html lang=\"en\"><meta charset=\"utf-8\">" +
+    '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+    "<title>" + esc(cur.title) + "</title><style>" + pageCSS() +
+    "\nbody { height: auto; } h1.title { font-size: 1.2rem; margin: 0 0 .5rem; }" +
+    " math[display=block] { margin: .5em 0 .9em; }</style>" +
+    '<body><div class="thread"><h1 class="title">' + esc(cur.title) + "</h1>" + msgs.join("") + "</div></body></html>\n";
+  download(page, safeName(cur.title, "chat") + ".html", "text/html");
+}
+// the page's own styles, common.css's and these, read from the page: not
+// KaTeX's, which its CDN holds, and which a saved chat's MathML needs none of
+const pageCSS = () => [...document.styleSheets].filter(s => !s.href || s.href.startsWith(location.origin + "/"))
+  .map(s => { try { return [...s.cssRules].map(r => r.cssText).join("\n"); } catch { return ""; } }).join("\n");
+// a picture in the thread, whole: the file itself while the page that
+// attached it is open, else the copy the chat keeps at the encoder's size
+function showPicture(j) {
+  $("lbimg").src = origOf.get(j) || j;
+  $("lightbox").hidden = false;
+}
+
+function open(c) {
+  cur = c;
+  const t = $("thread"); t.innerHTML = "";
+  $("empty").hidden = !!(c && c.msgs.length);
+  $("save").hidden = !(c && c.msgs.length);
+  if (c) for (const m of c.msgs) t.appendChild(msgEl(m));
+  renderList();
+  $("scroll").scrollTop = $("scroll").scrollHeight;
+  $("ask").focus();
+}
+function renderControls() {
+  const seg = $("reason"), opts = $("levels");
+  const mode = model ? model.reasoning : "none";
+  seg.hidden = mode === "none";
+  opts.innerHTML = "";
+  if (mode === "none") return;
+  const base = (model && model.think_budget) || 384;
+  const budget = { low: base / 2, medium: base, high: base * 2 };
+  const levels = (mode === "switch" ? ["off"] : []).concat(["low", "medium", "high"]);
+  if (!levels.includes(settings.level)) settings.level = mode === "switch" ? "off" : "medium";
+  for (const l of levels) {
+    const b = document.createElement("button"); b.type = "button";
+    b.textContent = l === "off" ? "Off" : l[0].toUpperCase() + l.slice(1);
+    b.title = l === "off" ? "answer directly" :
+      (model.effort === "prompt" ? "changes the prompt; " : "") + "about " + budget[l] + " reasoning tokens";
+    b.className = l === settings.level ? "on" : "";
+    b.onclick = () => { settings.level = l; saveSettings(); renderControls(); };
+    opts.appendChild(b);
+  }
+  $("budgethint").textContent = `by effort: low ${budget.low} · medium ${base} · high ${budget.high}`;
+}
+function applySettings() {
+  showCommon();
+  $("system").value = settings.system; $("budget").value = settings.budget ?? "";
+  $("temp").value = settings.temp ?? 0.7;
+  $("tempv").textContent = settings.temp == null ? "file default" : settings.temp.toFixed(2);
+  $("json").classList.toggle("on", settings.json);
+}
+// what the server runs, as probe() finds it: a file that reads pages has the
+// OCR workspace instead
+function served(id, host, down) {
+  if (ocrOf(model)) return location.replace("ocr.html");
+  $("server").textContent = host;
+  $("modelname2").textContent = id || "no server";
+  if (down) $("foot").textContent = down;
+  else if ($("foot").textContent.startsWith(DOWN)) $("foot").textContent = "";
+  $("attach").hidden = !(model && model.vision);
+  renderControls();
+}
+
+/* ------------------------------------------------------------- pictures -- */
+// A picture goes as common.js's pictures section says. The chat keeps a
+// JPEG of it at the encoder's size, which is what
+// it shows and what the browser's storage holds; a file of a few megabytes
+// is kept only while the page is open (origOf), since storage gives a page
+// little more than that in all. Every later turn - a chat resends its
+// history - sends the same bytes for a picture, the file or the PPM decoded
+// from that JPEG, so the server's cache of encoded pictures and its prompt
+// cache both hit. A chat reopened after a reload sends the PPM; a request
+// past the server's cap (max_request) sends its largest files as PPM until
+// it fits; and a file the engine turns away is sent again as PPM.
+let pending = [];                            // [{jpeg, w, h, file}] for the next message
+const ppmOf = new Map();                     // JPEG data URL -> PPM data URL
+const origOf = new Map();                    // JPEG data URL -> the file's own data URL
+
+async function attach(files) {
+  const v = model && model.vision;
+  if (!v) return;
+  for (const f of files) {
+    if (!f.type.startsWith("image/")) continue;
+    if (pending.length >= v.max_images) { $("foot").textContent = `at most ${v.max_images} pictures`; break; }
+    const url = URL.createObjectURL(f);
+    try {
+      const img = await loadImg(url);
+      const nw = img.naturalWidth, nh = img.naturalHeight, [w, h] = fit(nw, nh, v);
+      const jpeg = canvasOf(img, w, h).toDataURL("image/jpeg", 0.92);
+      const type = v.max_file_bytes ? await sniff(f) : null;
+      const file = sendsAsIs(f, type, nw, nh, v);
+      if (file) origOf.set(jpeg, `data:${type};base64,` + base64(new Uint8Array(await f.arrayBuffer())));
+      pending.push({ jpeg, w, h, file, nw, nh });
+    } catch (e) { $("foot").textContent = e.message; }
+    finally { URL.revokeObjectURL(url); }
+  }
+  renderPending();
+}
+function renderPending() {
+  const el = $("pending"); el.innerHTML = "";
+  pending.forEach((p, i) => {
+    const fig = document.createElement("figure");
+    fig.innerHTML = '<img alt=""><button type="button" title="remove">×</button>';
+    fig.firstChild.src = p.jpeg;
+    fig.firstChild.title = p.file ? `the file as it is, ${p.nw} × ${p.nh} pixels` : `${p.w} × ${p.h} pixels as sent`;
+    fig.lastChild.onclick = () => { pending.splice(i, 1); renderPending(); };
+    el.appendChild(fig);
+  });
+}
+async function ppm(jpeg) {
+  if (ppmOf.has(jpeg)) return ppmOf.get(jpeg);
+  const img = await loadImg(jpeg);
+  const url = toPPM(canvasOf(img, img.naturalWidth, img.naturalHeight));
+  ppmOf.set(jpeg, url);
+  return url;
+}
+// a message as the server reads it: its pictures as image_url parts, then its text
+async function wire(m) {
+  if (!m.images || !m.images.length) return { role: m.role, content: m.content };
+  const parts = await Promise.all(m.images.map(async j => ({ type: "image_url", image_url: { url: origOf.get(j) || await ppm(j) } })));
+  if (m.content) parts.push({ type: "text", text: m.content });
+  return { role: m.role, content: parts };
+}
+
+/* ------------------------------------------------------------- request -- */
+function request(msgs) {
+  const b = { messages: msgs, stream: true };
+  if (settings.maxtok) b.max_tokens = settings.maxtok;
+  if (settings.system) b.messages = [{ role: "system", content: settings.system }].concat(msgs);
+  const mode = model ? model.reasoning : "none";
+  if (mode === "switch") b.enable_thinking = settings.level !== "off";
+  if (mode !== "none" && settings.level !== "off") b.reasoning_effort = settings.level;
+  if (settings.budget) b.think_budget = settings.budget;
+  if (settings.json) b.response_format = { type: "json_object" };
+  // a field left out falls back to what the .pnf asks for
+  if (settings.temp != null) b.temperature = settings.temp;
+  return b;
+}
+
+async function ask(text) {
+  if (!cur) {
+    cur = { id: Date.now().toString(36), title: text.slice(0, 60) || "Picture", created: Date.now(), msgs: [] };
+    chats.unshift(cur);
+  }
+  const chat = cur;
+  chat.msgs.push(pending.length ? { role: "user", content: text, images: pending.map(p => p.jpeg) }
+                                : { role: "user", content: text });
+  pending = []; renderPending();
+  $("empty").hidden = true; $("save").hidden = false;
+  $("thread").appendChild(msgEl(chat.msgs[chat.msgs.length - 1]));
+  const reply = { role: "assistant", content: "", reasoning: "" };
+  chat.msgs.push(reply);
+  const el = msgEl(reply); $("thread").appendChild(el);
+  renderList(); saveChats();
+  const scroll = $("scroll"); scroll.scrollTop = scroll.scrollHeight;
+  const pinned = () => scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80;
+
+  streaming = new AbortController();
+  $("send").classList.add("stop"); $("send").innerHTML = '<svg><use href="#i-stop"/></svg>';
+  let chunks = 0, first = 0, last = 0, usage = null, raf = 0;
+  const live = { thinking: false };
+  const draw = () => { raf = 0; const keep = pinned(); paint(el, reply, live); if (keep) scroll.scrollTop = scroll.scrollHeight; };
+  try {
+    // only role, content and pictures go back: reasoning is shown, not replayed
+    const body = async () => JSON.stringify(request(await Promise.all(chat.msgs.slice(0, -1).map(wire))));
+    const files = () => chat.msgs.flatMap(m => (m.images || []).filter(j => origOf.has(j)));
+    const v = model && model.vision;
+    let b = await body();
+    while (v && b.length > v.max_request && files().length) {
+      const big = files().reduce((x, y) => origOf.get(y).length > origOf.get(x).length ? y : x);
+      origOf.delete(big); b = await body();
+    }
+    const post = b => fetch(settings.url.replace(/\/+$/, "") + "/v1/chat/completions", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: b, signal: streaming.signal
+    });
+    let r = await post(b);
+    if (r.status === 400 && files().length) {
+      // a JPEG kind the engine does not read (arithmetic-coded, 12-bit): the
+      // browser could show it, so the PPM it makes of it will do
+      const why = await r.text();
+      if (!/image \d+: /.test(why)) throw new Error("HTTP 400 " + why.slice(0, 300));
+      for (const j of files()) origOf.delete(j);
+      r = await post(await body());
+    } else if (r.status === 413 && files().length) {
+      // over max_request after all: b.length counts UTF-16 units, the cap
+      // bytes, and a message's non-ASCII text is two or three bytes each
+      for (const j of files()) origOf.delete(j);
+      r = await post(await body());
+    }
+    if (!r.ok) throw new Error("HTTP " + r.status + " " + (await r.text()).slice(0, 300));
+    // SSE by hand: frames are "data: {...}\n\n", and the last one is [DONE]
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = "", done = false;
+    while (!done) {
+      const { value, done: end } = await reader.read();
+      if (end) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const frame = buf.slice(0, i).trim(); buf = buf.slice(i + 2);
+        if (!frame.startsWith("data:")) continue;
+        const payload = frame.slice(5).trim();
+        if (payload === "[DONE]") { done = true; break; }
+        const j = JSON.parse(payload);
+        const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
+        if (d.reasoning_content) { reply.reasoning += d.reasoning_content; live.thinking = true; }
+        if (d.content) { reply.content += d.content; live.thinking = false; }
+        if (j.usage) usage = j.usage;
+        // one frame per generated token, so their arrival is the decode rate
+        const now = performance.now();
+        if (!chunks++) first = now;
+        last = now;
+        if (!raf) raf = requestAnimationFrame(draw);
+      }
+    }
+    const secs = (last - first) / 1000, det = usage && usage.completion_tokens_details;
+    reply.meta = { rate: secs > 0 ? (chunks - 1) / secs : 0, tokens: usage ? usage.completion_tokens : chunks,
+      think: det ? det.reasoning_tokens : 0, prompt: usage ? usage.prompt_tokens : null };
+  } catch (e) {
+    if (e.name === "AbortError") reply.meta = { tokens: chunks, think: 0, rate: 0, prompt: null };
+    else { reply.meta = { err: String(e) }; probe(); }
+    if (!reply.content && !reply.reasoning && !reply.meta.err) chat.msgs.pop();   // stopped before a word
+  }
+  if (raf) cancelAnimationFrame(raf);
+  live.thinking = false;
+  if (chat.msgs.includes(reply)) paint(el, reply); else el.remove();
+  if (!reply.reasoning) reply.reasoning = undefined;
+  saveChats();
+  streaming = null;
+  $("send").classList.remove("stop"); $("send").innerHTML = '<svg><use href="#i-up"/></svg>';
+  $("ask").focus();
+}
+
+/* ----------------------------------------------------------------- wire -- */
+const grow = () => { const t = $("ask"); t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, innerHeight * .4) + "px"; };
+$("ask").addEventListener("input", grow);
+$("f").addEventListener("submit", e => {
+  e.preventDefault();
+  if (streaming) { streaming.abort(); return; }
+  const t = $("ask").value.trim();
+  if (!t && !pending.length) return;
+  $("ask").value = ""; grow();
+  ask(t);
+});
+// pictures: the button, a paste, or a drop on the composer
+$("attach").onclick = () => $("file").click();
+$("file").onchange = () => { attach([...$("file").files]); $("file").value = ""; };
+$("ask").addEventListener("paste", e => {
+  const fs = [...((e.clipboardData && e.clipboardData.files) || [])].filter(f => f.type.startsWith("image/"));
+  if (fs.length && model && model.vision) { e.preventDefault(); attach(fs); }
+});
+$("f").addEventListener("dragover", e => { if (model && model.vision) { e.preventDefault(); $("f").classList.add("drop"); } });
+$("f").addEventListener("dragleave", () => $("f").classList.remove("drop"));
+$("f").addEventListener("drop", e => {
+  $("f").classList.remove("drop");
+  if (model && model.vision && e.dataTransfer.files.length) { e.preventDefault(); attach([...e.dataTransfer.files]); }
+});
+$("ask").addEventListener("keydown", e => {   // enter sends, shift-enter is a newline
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("f").requestSubmit(); }
+});
+$("new").onclick = () => { open(null); closeSide(); };
+$("json").onclick = () => { settings.json = !settings.json; saveSettings(); applySettings(); };
+$("save").onclick = saveChat;
+$("lightbox").onclick = () => { $("lightbox").hidden = true; $("lbimg").removeAttribute("src"); };
+$("system").onchange = () => { settings.system = $("system").value; saveSettings(); };
+$("budget").onchange = () => { settings.budget = Number($("budget").value) || null; saveSettings(); };
+$("temp").oninput = () => { settings.temp = Number($("temp").value); saveSettings(); applySettings(); };
+$("tempv").onclick = () => { settings.temp = null; saveSettings(); applySettings(); };
+$("wipe").onclick = () => { if (confirm("Delete every saved chat?")) { chats = []; saveChats(); open(null); } };
+$("menu").onclick = openSide;
+document.addEventListener("keydown", e => { if (e.key === "Escape") $("lightbox").hidden = true; });
+
+applySettings();
+open(chats[0] || null);
+probe();
+</script>
+</body>
+</html>
