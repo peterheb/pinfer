@@ -2432,6 +2432,98 @@
       }
     },
     {
+      "id": "xiaomi-ocr-0",
+      "name": "Xiaomi-OCR-0",
+      "family": "Qwen3.5",
+      "vendor": "SeerRay-Lab",
+      "parameters": "852M (Qwen3.5-0.8B's shape and tower)",
+      "arch": "qwen35",
+      "release_date": "2026-09-29",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "SeerRay-Lab/Xiaomi-OCR-0",
+        "vendor_repo": "SeerRay-Lab/Xiaomi-OCR-0",
+        "file": "model.safetensors",
+        "revision": "bbd8cf8d21f256b3644b44cb860f3a7cecb93c30",
+        "sha256": "d4551e9f6127ac9e35cff7b4f7a72a90410e03e6c8676a36f0e2b7eaeb5d5348",
+        "url": "https://huggingface.co/SeerRay-Lab/Xiaomi-OCR-0/blob/bbd8cf8d21f256b3644b44cb860f3a7cecb93c30/model.safetensors",
+        "card": "https://huggingface.co/SeerRay-Lab/Xiaomi-OCR-0",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "SeerRay-Lab"
+      },
+      "build": {
+        "file": "xiaomi-ocr-0.pnf",
+        "weight_type": "q6_k",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q6_k --lmhead q6_k --vision-type q8_0",
+        "size_bytes": 738602048,
+        "size_mb": 738.6,
+        "bytes_by_type": {
+          "f32": 11936000,
+          "q6_k": 616304640,
+          "q8_0": 104239104
+        },
+        "imatrix": null,
+        "payload_sha256": "2886815972cb9f3061a886cffa73634ac649fc24685c3e917d01b8c9bed87210",
+        "converter": "pinfer-tools 0.2.0 2b6b232",
+        "converted": "2026-10-30",
+        "pinfer_min": "0.2.0",
+        "vision": {
+          "weight_type": "q8_0",
+          "max_tokens": 2304,
+          "bytes": 111821824,
+          "reason": "q8_0, as Qwen3.5-0.8B's tower. Budget 2304: on 210 olmOCR-bench pages rendered at 2048 px (about 3000 tokens each), q8_0 text, without the headers-and-footers file, 85.2 at the page's own size, 84.2 at 2304 (t 1.86, paired by page), 82.8 at 1296 (t 3.85), 73.9 at 784; on pi5a the first token 64 s after the page against 114 s. README, 'Xiaomi-OCR-0, measured on what it is for'."
+        }
+      },
+      "geometry": {
+        "layers": 24,
+        "hidden": 1024,
+        "vocab": 248077,
+        "max_seq_len": 262144,
+        "kv_kb_per_token": 12.0
+      },
+      "pi5": {
+        "board": "pi5a, a 4 GB Pi 5, gcc 14.2 (neon-dp, performance governor), not pi5c",
+        "read_mb_per_token": 620.5,
+        "prefill_tok_s": 185.0,
+        "decode_tok_s": 15.8,
+        "decode_two_stage_tok_s": 16.4,
+        "context": 8192,
+        "measured": "2026-10-29",
+        "page_s": {
+          "budget": 2304,
+          "first_token": 64.1,
+          "table_747_tokens": 117.3,
+          "multi_column_1034_tokens": 139.4,
+          "arxiv_math_1185_tokens": 150.0,
+          "long_tiny_text_1868_tokens": 193.4
+        }
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "olmocr_bench_210_pages": {
+          "overall_without_headers_footers": 84.9,
+          "overall": 86.5,
+          "at": "q6_k, budget 2304"
+        },
+        "q6_k_vs_q8_0": "84.9 against 84.2 on the 210 pages at 2304 (t 1.3); paired nll over 400 KB of the q8_0 file's own transcriptions +1.21% (t 5.05)"
+      },
+      "sampling": {
+        "defaults": {
+          "temperature": 0,
+          "presence": 0,
+          "repeat": 1
+        },
+        "source": "Xiaomi-OCR-0 card: generate(max_new_tokens=4096, do_sample=False), greedy."
+      },
+      "notes": "An OCR model: a page in, Markdown out, tables as OTSL and formulas as LaTeX, running headers and footers left out. Use the card's document prompt (README). Chosen over LightOnOCR-3-0.8B (84.0, t 1.2) and OvisOCR3 (82.3, t 2.25) on 210 olmOCR-bench pages through pinfer at q8_0, without the headers-and-footers file, which scores a convention; Qwen3.5-0.8B 66.1. Through pinfer at q8_0 its answer to the card's receipt.jpg is the card's receipt.md byte for byte. Its checkpoint has no preprocessor_config.json; the converter reads processor_config.json's image_processor (957cc5b)."
+    },
+    {
       "id": "qwen3.5-2b",
       "name": "Qwen3.5-2B",
       "family": "Qwen3.5",

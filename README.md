@@ -4053,6 +4053,99 @@ photograph in 293 ms.
 2026-10-28: the desktop for the answers, the nll and the desktop times,
 pi5a for the Pi times.
 
+### Xiaomi-OCR-0, measured on what it is for
+
+SeerRay-Lab's Xiaomi-OCR-0 (created 2026-09-29, Apache-2.0) is
+Qwen3.5-0.8B-Base trained to read documents: a page in, Markdown out, its
+tables in OTSL and its formulas in LaTeX, with the running header and footer
+left out. It is the Qwen3.5-0.8B shape tensor for tensor (473 tensors, the
+same names and shapes), so it converts and runs through `qwen35` and Qwen3.5's
+tower with no code of its own. Its checkpoint keeps the image settings only in
+`processor_config.json`, which the converter reads when there is no
+`preprocessor_config.json`. Its chat template is Qwen3.5's byte for byte.
+
+    ./pinfer models/xiaomi-ocr-0.pnf --image page.png "Extract all information from the main body of the document image and represent it in markdown format, ignoring headers and footers. Tables should be expressed in OTSL format, formulas in the document should be represented using LATEX format, and the parsing should be organized according to the reading order."
+
+That is the card's document prompt; the card's other prompts read one region
+(`Extract the text in the image.`, `Parse the table in the image into
+OTSL.`). The file decodes greedily, as the card does (`do_sample=False`).
+
+**Why this one.** Three OCR fine-tunes of Qwen3.5-0.8B, all Apache-2.0, and
+the shipped Qwen3.5-0.8B were run through pinfer at `q8_0` on 210 pages of
+olmOCR-bench (allenai/olmOCR-bench at `54a96a6`, 30 PDFs from each of its
+seven test files, seed 20261028; 1,496 tests). Every page was rendered at 400
+DPI and cut to 2048 px on its long edge, which is LightOnOCR-3's recipe, and
+each model got the same image with up to 4096 image tokens, about 3,000 on
+a letter page. The tests are the benchmark's own (olmocr 0.4.27, KaTeX for
+the math). Each model ran with its card's prompt and sampling; Xiaomi's OTSL
+was rewritten as HTML tables for the table tests, with its first row as the
+header.
+
+| test file (tests) | Xiaomi-OCR-0 | LightOnOCR-3-0.8B | OvisOCR3 | Qwen3.5-0.8B |
+|---|---|---|---|---|
+| arXiv math (179) | 89.9 | 90.5 | 91.6 | 76.0 |
+| headers & footers (102) | 99.0 | 29.4 | 16.7 | 59.8 |
+| long tiny text (221) | 95.0 | 95.0 | 94.6 | 74.7 |
+| multi-column (117) | 90.6 | 91.5 | 94.0 | 54.7 |
+| old scans (161) | 49.1 | 41.6 | 34.2 | 28.6 |
+| old scans, math (371) | 79.8 | 80.1 | 70.6 | 72.0 |
+| tables (135) | 91.9 | 89.6 | 91.9 | 62.2 |
+| baseline (210) | 100.0 | 99.5 | 99.5 | 94.3 |
+| **overall, without headers & footers** | **85.2** | 84.0 | 82.3 | 66.1 |
+| overall | 86.9 | 77.2 | 74.1 | 65.3 |
+
+The headers-and-footers tests pass a page whose running header and footer are
+left out. That scores a convention, not reading: Xiaomi's prompt asks for it,
+LightOnOCR-3's empty prompt transcribes the whole page (its published 88.2
+there is its grounding mode with those blocks dropped afterwards), so the pick
+reads the overall without them. On it, paired by page, Xiaomi is ahead of
+LightOnOCR-3 by 1.2 (t 1.2) and of OvisOCR3 by 2.8 (t 2.25), and all three are
+16–19 points ahead of the base model (t over 7); the base model also ran 26
+pages to the 6144-token cap, Xiaomi 2. File by file, the only differences past
+|t| 2 between the fine-tunes are Xiaomi over LightOnOCR-3 on old scans (+7.5,
+t 2.6) and LightOnOCR-3 over OvisOCR3 on old math scans (+9.4, t 2.7), so
+nothing here asks for a second file. Through pinfer, Xiaomi's answer to its
+card's `receipt.jpg` is the card's `receipt.md` byte for byte at `q8_0`.
+
+**The budget is 2304 image tokens**, the file's `v.max_tokens`. Xiaomi at
+`q8_0` on the same 210 pages, by the most image tokens a page may become:
+
+| budget | score without headers & footers | against the page's own size |
+|---|---|---|
+| 4096 (the page's own, about 3,000) | 85.2 | |
+| **2304** | **84.2** | −0.9, t 1.86 |
+| 1296 | 82.8 | −2.4, t 3.85 |
+| 784 | 73.9 | −11.3, t 7.0 |
+
+2304 is the smallest within a point that the pairing cannot tell apart. Long
+tiny text is what goes first (95.0, 94.6, 90.0, 60.6). `--image-tokens 4096`
+reads a full page at its own size.
+
+**The type is `q6_k`, the tower `q8_0`**, as for Qwen3.5-0.8B. On the 210
+pages at 2304 the `q6_k` file scores 84.9 against `q8_0`'s 84.2 (t 1.3). On
+text alone it is not free: paired nll over 400 KB of the `q8_0` file's own
+transcriptions reads +1.21% (t 5.05), about what Qwen3.5-0.8B's `q6_k` costs
+after an image (+0.90%, t 4.95).
+
+**On a Pi 5** (pi5a, 4 GB, performance governor, never throttled, 47–65 °C),
+four pages of median length for their test file:
+
+| page (tokens written) | budget 2304 | budget 4096 |
+|---|---|---|
+| table (750) | 1 min 57 s | 2 min 48 s |
+| multi-column (1,030) | 2 min 19 s | 3 min 11 s |
+| arXiv math (1,185) | 2 min 30 s | 3 min 22 s |
+| long tiny text (1,870) | 3 min 13 s | 3 min 26 s |
+| to the first token | 64 s (50 s encode, 14 s prefill) | 114 s (94 s, 20 s) |
+
+The text runs at 14–15 tok/s; a median page writes about 900 tokens. That is
+a stack of pages left to run, not a page to wait on.
+
+**Not done.** Xiaomi's tables come out as OTSL (`<fcel>A<fcel>B<nl>`), which
+no Markdown viewer draws. One page of the 840 runs on the ladder emitted a
+lone byte token, which `serve` replaces with U+FFFD and the command line
+writes as it is.
+
 ### d1-3B, a decision model: the spike
 
 Liquid AI's d1-3B (2026-10-07, licence lfm1.0) is LFM2.5-VL-3B
@@ -5506,8 +5599,8 @@ authors' terms, which a converted `.pnf` inherits; the converter writes the
 licence it found on the model card into the file's metadata table, and
 `pinfer info` prints it.
 
-- **SmolLM2, SmolLM3, Granite 4, Qwen3.5, K2-Horizon, North-Micro-Vision**
-  are Apache-2.0.
+- **SmolLM2, SmolLM3, Granite 4, Qwen3.5, K2-Horizon, North-Micro-Vision,
+  Xiaomi-OCR-0** are Apache-2.0.
 - **MiMo-V2.6-Distill-Qwen-9B** is MIT: Xiaomi's fine-tune of Qwen3.5-9B,
   published under its own licence rather than the base model's. The notice
   travels in the file's metadata like every other.
