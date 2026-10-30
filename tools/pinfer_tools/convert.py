@@ -110,6 +110,14 @@ CHUNK_BYTES = 1 << 26          # rows per pass, in source bytes: cache-friendly,
 # 1.04 / 4.9 / 12.8 / 26 / 85 s), and the text prefill of the image's tokens
 # 0.32 / 1.28 / 2.98 / 5.5 / 13.4 s beside them.
 VISION_TOKENS = 256
+# Xiaomi-OCR-0 reads whole pages, so its file's budget is its own. On 210
+# olmOCR-bench pages rendered at 2048 px on the long edge (about 3000 image
+# tokens each), the score without the headers-and-footers file is 85.2 at the
+# page's own size, 84.2 at 2304 (t 1.86, paired by page), 82.8 at 1296 (t 3.85)
+# and 73.9 at 784; 2304 is the smallest within a point that the pairing cannot
+# tell apart. On a Pi 5 it puts the first token 64 s after the page instead of
+# 114 s (README, "Xiaomi-OCR-0").
+XIAOMI_OCR_VISION_TOKENS = 2304
 
 
 def log(msg):
@@ -2720,6 +2728,8 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
                                            untied and e.name == "embedding"), cols)
         dims = (rows, cols) if rows > 1 else (cols,)
         b.tensor(e.name, ty, dims, _qwen35_st_producer(src, e, ty, head_dim))
+    if not opt.vision_tokens and gendefaults.family("qwen35", chat, name) == "xiaomi-ocr":
+        opt.vision_tokens = XIAOMI_OCR_VISION_TOKENS
     add_qwen35_vision(b, path, opt, cfg, src)
     b.gen(gendefaults.resolve("qwen35", chat, name, path))
     b.write(out_path, tok_blob)
