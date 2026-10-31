@@ -184,11 +184,10 @@ function table(s) {
 // replaced by a placeholder that escaping and markdown pass through untouched,
 // then put back, rendered to HTML or escaped as written. formulas() finds the
 // spans for both, so a page with no uplink shows as written the spans KaTeX
-// would draw, but for one that would run across a table's cells (see there).
-// While a reply streams, only spans that end before its last newline come
-// out, so a line's math appears when the line is done and a half-written $
-// never flickers. Rendered spans are kept, since the reply is redrawn on
-// every token.
+// would draw. While a reply streams, only spans that end before its last
+// newline come out, so a line's math appears when the line is done and a
+// half-written $ never flickers. Rendered spans are kept, since the reply is
+// redrawn on every token.
 const tex = new Map();                       // strict + displayMode + output + source -> HTML
 // A span's body as KaTeX's HTML. What KaTeX cannot read it shows as written,
 // in --fg-2; strict, it throws instead, and this is null.
@@ -213,16 +212,15 @@ function katexOf(src, display, output, strict = false) {
 // display math. Code (fences and `spans`) is left alone. $..$ follows pandoc's
 // rule, so "$5 and $10" stays money: the opening $ has a non-space after it,
 // the closing one a non-space before it and no digit after, on one line and
-// short of a backtick, so "$5 and `$x$`" leaves the code span whole. With
-// `cells`, it is short of a table's cell or row tag too. Without, a span can
-// run across cells: on olmOCR-bench's invoice 78643402 (headers_footers),
-// Xiaomi-OCR-0's $503,458.80 pairs with the $ of the price two cells on, and
-// in OvisOCR3's tables of 173 $\pm$43 (multi_column 07f4d706) a closing $ is
-// before a digit, so a span runs on through rows. KaTeX draws such a span as
-// math; shown as written, it would put the tags on the page as text, so
-// offline it is cut short.
+// short of a backtick, so "$5 and `$x$`" leaves the code span whole, and
+// short of a table's cell or row tag, HTML's or OTSL's. Without that, prices
+// in a row pair across cells: on olmOCR-bench's invoice 78643402
+// (headers_footers), Xiaomi-OCR-0's $503,458.80 pairs with the $ of the price
+// two cells on, and in OvisOCR3's tables of 173 $\pm$43 (multi_column
+// 07f4d706) a closing $ is before a digit, so a span runs on through rows,
+// their tags drawn as math or shown as text.
 const CELL = /^<(?:\/?(?:td|th|tr|thead|tbody|tfoot|table)[\s/>]|(?:fcel|ecel|lcel|ucel|xcel|nl|ched|rhed|srow)>)/i;
-function formulas(src, upto, cells) {
+function formulas(src, upto) {
   const found = [];
   let out = "", i = 0;
   const put = (body, display, end) => {
@@ -254,8 +252,7 @@ function formulas(src, upto, cells) {
     if (src.startsWith("$$", i) && block("$$", true)) continue;
     if (c === "$" && src[i + 1] && !/\s/.test(src[i + 1])) {
       let e = i + 1;
-      while (e < src.length && src[e] !== "\n" && src[e] !== "`" &&
-             !(cells && src[e] === "<" && CELL.test(src.slice(e, e + 8))) &&
+      while (e < src.length && src[e] !== "\n" && src[e] !== "`" && !(src[e] === "<" && CELL.test(src.slice(e, e + 8))) &&
              !(src[e] === "$" && src[e - 1] !== "\\" && !/\s/.test(src[e - 1]) && !/\d/.test(src[e + 1] || ""))) e++;
       if (src[e] === "$" && e + 1 <= upto) { put(src.slice(i + 1, e), false, e + 1); continue; }
     }
@@ -264,16 +261,22 @@ function formulas(src, upto, cells) {
   return { out, found };
 }
 // src as markdown, a reply's or its reasoning's, its math rendered or as
-// written; `live` holds back whatever is after the last newline. As written,
-// a span in an HTML table's cell (t) reads its entities, as the cell does.
+// written; `live` holds back whatever is after the last newline. A span in an
+// HTML table's cell (t) reads its entities as the cell does, as written and
+// for KaTeX, which is given the characters they name.
 function rich(src, live, output = "htmlAndMathml") {
   src = src.replace(/[\uE000\uE001]/g, "");
-  const { out, found } = formulas(src, live ? src.lastIndexOf("\n") + 1 : src.length, !window.katex);
+  const { out, found } = formulas(src, live ? src.lastIndexOf("\n") + 1 : src.length);
   return md(out).replace(/\uE000(t?)(\d+)\uE001/g, (_, cell, n) => {
     const f = found[n];
-    return window.katex ? katexOf(f.body, f.display, output) : cell ? entities(esc(f.src)) : esc(f.src);
+    if (window.katex) return katexOf(cell ? chars(f.body) : f.body, f.display, output);
+    return cell ? entities(esc(f.src)) : esc(f.src);
   });
 }
+// text with each entity read as the character it names, which the browser
+// knows by name, asked of it one entity at a time
+const named = document.createElement("textarea");
+const chars = s => s.replace(/&(#\d{1,7}|#x[0-9a-f]{1,6}|[a-z][a-z0-9]{1,31});/gi, e => { named.innerHTML = e; return named.value; });
 
 /* ---------------------------------------------------------------- files -- */
 // A page a board serves over plain http on the LAN is not a secure context,
