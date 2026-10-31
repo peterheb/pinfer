@@ -4143,6 +4143,42 @@ question using a single word or phrase." `pinfer info` lists the tasks, and
 a request's `"tables": "otsl"` asks for one answer's tables as the model
 wrote them.
 
+**An answer stops at its task's cap.** A model that starts a reference list
+over, or writes one phrase again and again, would otherwise run to the end of
+the context, the 16,384 an OCR file gets: some 14,000 tokens after a page,
+over 15 minutes on a Pi 5. So an OCR task's answer stops at 6144 tokens, and
+a layout's (`blocks` or `layout`, below) at 12288 (`core/ocr.c` has the
+measurements). On the bake-off's 210 pages (below), through the shipped
+files, the longest Markdown answers but runaways ran to 5,147 tokens
+(LightOnOCR-3) and 4,807 (OvisOCR3), and Xiaomi-OCR-0's only three past
+6,000 were reference lists started over. A layout writes each block's box
+as well as its text, and on 40 OmniDocBench pages the longest that ended on
+its own ran to 8,168. The command line caps `--task` and a page sent with no
+text, says so when the cap is what ends an answer (`[length: 6144 tokens,
+the document task's cap; -n sets another]`), and takes `-n` for another
+cap, `-n -1` for none. `serve` caps a request that is one picture and a
+task's prompt, or the picture alone, the same way when it names no
+`max_tokens`, and a `-n` given to `serve` replaces the cap there too.
+`/v1/models` lists each task's cap as `max_tokens`, which the web page sends
+with each run; its Max tokens setting replaces it.
+
+**A task this pinfer does not know is left out.** A file converted by a
+newer pinfer can reach a board on a USB stick before that pinfer does, and it
+may carry a task with a key, or an input, out or slot, this one has no
+meaning for. That task is left out, with a line at load saying what it needs:
+
+    pinfer: models/xiaomi-ocr-0.pnf: ocr.tasks: leaving out task "chart": out "chart" needs a newer pinfer
+
+The file's other tasks run as before: `pinfer info` and `/v1/models` list
+them, and `--task chart` lists them as the ones the file has. With every task
+left out, the file reads a picture as one with no tasks does: a page sent
+alone is asked its `image.prompt`, where it has one, and `serve` gives it the
+chat page. A newer name is still a name, 1 to 23 of a-z, 0-9, `_` and `-`,
+and a malformed task stops the load whether or not it would be left out: one
+that is not an object, a value that is not a string, a key missing or written
+twice, a bad id, label or prompt, or anything past its size. That is a broken
+file, not a newer one.
+
 **In the browser**, `serve` gives such a file the OCR workspace at `/`
 (`examples/web/ocr.html`) instead of the chat, since reading a page is one
 request with nothing carried to the next. Pages, added, dropped or pasted, run down the
@@ -4384,7 +4420,9 @@ through every OCR file and scores what each one reads:
     pinfer-tools ocr-compare mypages/ models/
 
 Each page goes through each file as `pinfer FILE --image PAGE --task document`
-runs it, with the file's own prompt, sampling and image budget. One page goes
+runs it, with the file's own prompt, sampling and image budget, and the
+task's cap on its answer; a file's `cut` column counts the answers a cap or
+the context ended. One page goes
 through every file before the next starts, so a run stopped early has the
 same pages for all of them, and running the command again goes on from there
 (a rebuilt `pinfer`, a retagged file or new `PINFER_OPTS` reads every page

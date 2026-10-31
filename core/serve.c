@@ -87,6 +87,7 @@ typedef struct {
     pn_model *m;
     pn_ctx   *c;
     int       n_predict;
+    int       n_given;            /* -n was given: it caps an OCR task's answer too */
     int       reuse;              /* --no-cache turns prefix reuse off */
     int       draft;              /* prompt lookup, unless a request says otherwise */
     int       head_told;          /* the request log has said the sketch is gone */
@@ -300,6 +301,7 @@ static void send_error(int fd, const char *status, const char *extra, const char
 
 typedef struct {
     int stream, echo, want_lp, top_lp, full_logits, thinking, max_tok, n_stop;
+    int max_named;            /* max_tokens or max_completion_tokens was sent */
     int think_budget, draft, json_mode, strict;
     int effort_budget;        /* think_budget came from reasoning_effort */
     pn_json_node *schema;    /* response_format.json_schema.schema, or NULL */
@@ -309,6 +311,12 @@ typedef struct {
     float steer_scale;
     pn_sampler_cfg sc;
 } req;
+
+/* `key` names a number, as pn_json_num reads one: a number or a boolean */
+static int named_num(pn_json_doc *d, pn_json_node *o, const char *key) {
+    pn_json_node *n = pn_json_get(d, o, key);
+    return n && (n->kind == PNJ_NUM || n->kind == PNJ_BOOL);
+}
 
 static void req_parse(pn_json_doc *d, pn_json_node *root, const server *sv, req *r) {
     memset(r, 0, sizeof *r);
@@ -323,6 +331,9 @@ static void req_parse(pn_json_doc *d, pn_json_node *root, const server *sv, req 
      * eight tokens and is given a whole answer waits for all of it. */
     r->max_tok     = (int)pn_json_num(d, root, "max_tokens", sv->n_predict);
     r->max_tok     = (int)pn_json_num(d, root, "max_completion_tokens", r->max_tok);
+    /* a request that names neither and asks an OCR task gets the task's cap
+     * instead (pn_ocr_max_tokens, in handle_completion) */
+    r->max_named   = named_num(d, root, "max_tokens") || named_num(d, root, "max_completion_tokens");
 
     /* chat sends logprobs: true with top_logprobs: N; the older completions
      * form is logprobs: N */
@@ -968,6 +979,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     const char *urls[MAX_IMG];          /* the image parts, in prompt order */
     int n_urls = 0;
     char img_why[400];
+    const pn_ocr_task *job = NULL;      /* the OCR task whose cap this answer has */
     if (chat_mode) {
         ch = pn_chat_new(m->chat_id);
         pn_chat_set_thinking(ch, r.thinking);
@@ -1045,6 +1057,13 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         else
             pn_chat_add(ch, "user", pn_json_str(&d, root, "prompt", ""));
         text = pn_chat_render(ch, 1);
+        /* One picture and a task's prompt, or the picture alone, is that OCR
+         * task (pn_ocr_asked), and with no max_tokens its answer stops at the
+         * task's cap rather than at the end of the context. A -n given caps
+         * it instead, as the command line's -n does. */
+        if (!bad && !r.max_named && !sv->n_given
+            && (job = pn_ocr_asked(m->ocr, &d, msgs, pn_model_meta(m, "image.prompt"))))
+            r.max_tok = pn_ocr_max_tokens(job);
     } else {
         text = pn_json_str(&d, root, "prompt", "");
     }
@@ -1512,10 +1531,14 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         snprintf(dr + dl, sizeof dr - (size_t)dl, ", head exact from row %u", hr.gone_at);
         sv->head_told = 1;
     }
+    /* a cap the client did not name says whose it was: at most 42 bytes */
+    char capped[48] = "";
+    if (job && g->finish == PN_FINISH_LENGTH)
+        snprintf(capped, sizeof capped, " at the %s task's cap", job->id);
     fprintf(stderr, "pinfer: %s prefix %d of %d tokens, prefill %d tok in %.0f ms, "
-                    "decode %d tok in %.0f ms%s, finish %s\n",
+                    "decode %d tok in %.0f ms%s, finish %s%s\n",
             chat_mode ? "/v1/chat/completions" : "/v1/completions",
-            kept, n, n - kept, g->ms_prefill, produced, g->ms_decode, dr, finish);
+            kept, n, n - kept, g->ms_prefill, produced, g->ms_decode, dr, finish, capped);
 
     /* The one invariant the reuse rests on: what `prev` says the context holds
      * is what it holds. Anything that broke it costs a re-prefill, not a wrong
@@ -2398,7 +2421,10 @@ static void route(server *sv, int fd, char *rq, size_t body_off, size_t body_len
          * pn_ocr_prompt does. An empty prompt is the picture alone, sent
          * with no text part or an empty one: the file then has no
          * image.prompt to answer it with instead (core/model.c). "out" is
-         * the answer's form, which the server sends as the model writes it.
+         * the answer's form, which the server sends as the model writes it,
+         * and "max_tokens" the task's cap (pn_ocr_max_tokens), which a
+         * request that names none has unless -n was given, and which the
+         * page sends with each run.
          * "tables": "otsl" when the model writes its tables as OTSL, which
          * an answer gets as HTML unless the request sends "tables": "otsl". */
         const pn_ocr *ocr = sv->m->ocr;
@@ -2411,8 +2437,8 @@ static void route(server *sv, int fd, char *rq, size_t body_off, size_t body_len
                 const pn_ocr_task *t = &ocr->t[i];
                 sb_printf(&b, "%s{\"id\":\"%s\",\"label\":\"", i ? "," : "", t->id);
                 sb_esc(&b, t->label, strlen(t->label));
-                sb_printf(&b, "\",\"input\":\"%s\",\"out\":\"%s\",\"prompt\":\"",
-                          pn_ocr_input_name(t->input), pn_ocr_out_name(t->out));
+                sb_printf(&b, "\",\"input\":\"%s\",\"out\":\"%s\",\"max_tokens\":%d,\"prompt\":\"",
+                          pn_ocr_input_name(t->input), pn_ocr_out_name(t->out), pn_ocr_max_tokens(t));
                 sb_esc(&b, t->prompt, strlen(t->prompt));
                 sb_puts(&b, "\"");
                 if (t->slot) sb_printf(&b, ",\"slot\":\"%s\"", pn_ocr_slot_name(t->slot));
@@ -2477,7 +2503,7 @@ static void serve_head(server *sv) {
 
 int pn_serve_main(int argc, char **argv) {
     const char *model_path = NULL, *host = "127.0.0.1";
-    int port = 8000, ctx = 0, n_predict = -1, warm = 1, reuse = 1;
+    int port = 8000, ctx = 0, n_predict = -1, n_given = 0, warm = 1, reuse = 1;
     int draft = PN_DRAFT_DEFAULT, image_tokens = 0;
     const char *dflt_lora = NULL, *dflt_steer = NULL, *tables = NULL;
     float dflt_scale = 1.0f;
@@ -2488,7 +2514,7 @@ int pn_serve_main(int argc, char **argv) {
         if      (!strcmp(a, "-p") || !strcmp(a, "--port")) port = (int)pn_arg_int(a, NEXT(), 1, 65535);
         else if (!strcmp(a, "--host")) host = NEXT();
         else if (!strcmp(a, "-c")) ctx = (int)pn_arg_int(a, NEXT(), 1, INT_MAX);
-        else if (!strcmp(a, "-n")) n_predict = (int)pn_arg_int(a, NEXT(), -1, INT_MAX);
+        else if (!strcmp(a, "-n")) { n_predict = (int)pn_arg_int(a, NEXT(), -1, INT_MAX); n_given = 1; }
         else if (!strcmp(a, "-t")) pn_set_nthreads(pn_arg_threads(a, NEXT()));
         else if (!strcmp(a, "--no-warm")) warm = 0;
         else if (!strcmp(a, "--no-cache")) reuse = 0;
@@ -2517,7 +2543,9 @@ int pn_serve_main(int argc, char **argv) {
                         "\n-c defaults to room for high-effort reasoning on a file that reasons,\n"
                         "else 4096, held to what this machine's memory fits.\n"
                         "-n is the default cap on a request without max_tokens; the default\n"
-                        "is -1, meaning whatever is left of the context.\n"
+                        "is -1, meaning whatever is left of the context. With no -n, an OCR\n"
+                        "task's request without one has the task's own cap, 12288 for a\n"
+                        "layout and 6144 for the rest, which /v1/models lists with each task.\n"
                         "--no-cache prefills every request from zero instead of reusing the\n"
                         "prefix the context already holds.\n"
                         "--draft is prompt-lookup decoding, up to K tokens proposed per step\n"
@@ -2546,7 +2574,7 @@ int pn_serve_main(int argc, char **argv) {
 
     server sv;
     memset(&sv, 0, sizeof sv);
-    sv.m = &m; sv.c = c; sv.n_predict = n_predict; sv.reuse = reuse;
+    sv.m = &m; sv.c = c; sv.n_predict = n_predict; sv.n_given = n_given; sv.reuse = reuse;
     sv.draft = draft;
     sv.tables = tables;
     sv.dflt_lora = dflt_lora; sv.dflt_steer = dflt_steer; sv.dflt_scale = dflt_scale;

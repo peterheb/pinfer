@@ -1,16 +1,18 @@
 /* An OCR file's tasks (core/ocr.c): the prompts its model card gives, each
  * with what the model reads and what it writes, carried in the file as the
- * ocr.tasks metadata and read once at load.
+ * ocr.tasks metadata and read once at load, and the cap on each one's answer.
  *
  *   const pn_ocr_task *t = pn_ocr_find(m->ocr, "table");
  *   char *prompt = pn_ocr_prompt(t, user_text, why, sizeof why);
+ *   int most = pn_ocr_max_tokens(t);
  */
 #ifndef PN_OCR_H
 #define PN_OCR_H
 
 #include <stddef.h>
 
-enum { PN_OCR_MAX = 16 };                        /* tasks in one file */
+enum { PN_OCR_MAX = 16 };                        /* tasks in one file, kept and left out */
+enum { PN_OCR_ID = 24 };                         /* an id's bytes, its NUL among them */
 enum { PN_OCR_PAGE, PN_OCR_REGION };             /* pn_ocr_task.input */
 enum { PN_OCR_NO_SLOT, PN_OCR_FIELDS, PN_OCR_QUESTION };
 
@@ -50,25 +52,43 @@ enum { PN_OCR_MARKDOWN, PN_OCR_TEXT, PN_OCR_TABLE, PN_OCR_LATEX, PN_OCR_JSON,
        PN_OCR_BLOCKS, PN_OCR_LAYOUT };
 
 typedef struct {
-    char  id[24], label[48];
+    char  id[PN_OCR_ID], label[48];
     int   input, out, slot;
     char *prompt;          /* the card's text, {fields} or {question} where the slot goes;
                             * empty for a task that sends the picture alone */
     char *bare;            /* sent instead when the slot is left empty, or NULL */
 } pn_ocr_task;
 
+/* A task left out: a newer pinfer's, well formed but naming something this
+ * build does not know. */
+typedef struct {
+    char id[PN_OCR_ID];
+    char why[64];          /* the first such thing: `out "chart" needs a newer pinfer` */
+} pn_ocr_left;
+
 typedef struct pn_ocr {
-    int n;
+    int n, n_left;
     pn_ocr_task t[PN_OCR_MAX];
+    pn_ocr_left left[PN_OCR_MAX];   /* in the list's order, as t is */
 } pn_ocr;
 
-/* Parses ocr.tasks strictly (docs/MEMORY_SAFETY.md): a JSON list of 1 to
- * PN_OCR_MAX objects, each with an id, a label, an input, an out and a
+/* Parses ocr.tasks (docs/MEMORY_SAFETY.md): a JSON list of 1 to PN_OCR_MAX
+ * objects of strings, each with an id, a label, an input, an out and a
  * prompt, and optionally a slot and a bare prompt, every string bounded and
  * free of control characters a terminal would act on. A prompt may be empty,
  * where there is no slot to hold: that task sends the picture alone, which is
- * how LightOnOCR-3's card asks for a page's text. 0 ok, else -1 with a
- * sentence in `why`. */
+ * how LightOnOCR-3's card asks for a page's text.
+ *
+ * A key, an id and an input, out or slot are names: 1 to PN_OCR_ID - 1 of
+ * a-z, 0-9, _ and -. A task that is well formed but carries a key, or an
+ * input, out or slot, this build has no meaning for is a newer pinfer's: it
+ * goes in o->left, with the first such name, and the rest load. A file can
+ * reach a board on a USB stick sooner than a newer pinfer can, and this way
+ * it runs the tasks this build knows. Anything malformed still refuses the
+ * whole list, a left-out task's too.
+ *
+ * 0 ok, o->n then 0 when every task was left out; else -1 with a sentence in
+ * `why`. */
 int  pn_ocr_parse(const char *json, pn_ocr *o, char *why, size_t why_n);
 void pn_ocr_free(pn_ocr *o);
 const pn_ocr_task *pn_ocr_find(const pn_ocr *o, const char *id);
@@ -88,6 +108,27 @@ const pn_ocr_task *pn_ocr_alone(const pn_ocr *o);
  * NULL. For each of the three OCR files it is the Markdown document task
  * (tests/ocrcheck.c). */
 const pn_ocr_task *pn_ocr_bare(const pn_ocr *o, const char *ask);
+
+/* The most tokens an answer to task `t` runs to when nothing else says: 12288
+ * for a layout (out blocks or layout), 6144 for every other kind, and -1, no
+ * cap, for t NULL, an answer that is no task's. The command line takes it
+ * where -n is not given, serve where a request names no max_tokens, and
+ * /v1/models lists it with each task for the web page. The measurements
+ * behind both numbers are in core/ocr.c. */
+int pn_ocr_max_tokens(const pn_ocr_task *t);
+
+/* The task an OpenAI-style chat request asks for, `msgs` its messages: one
+ * user turn, beside none but system turns, that holds one picture and for its
+ * text a task's prompt, or no text, which asks the file's image_prompt or,
+ * with none, sends the picture alone (pn_ocr_bare resolves all three). The
+ * text is the turn's text parts joined, as pn_chat_content joins them for a
+ * template that takes pictures. NULL for anything else: a conversation, a
+ * turn with no picture or with two, or words of the client's own; o may be
+ * NULL. serve caps such a request's answer (pn_ocr_max_tokens). */
+struct pn_json_doc;
+struct pn_json_node;
+const pn_ocr_task *pn_ocr_asked(const pn_ocr *o, struct pn_json_doc *d, struct pn_json_node *msgs,
+                                const char *image_prompt);
 
 /* The text a task sends, `text` filled into its slot by literal replacement,
  * since prompts contain braces. A question is trimmed and replaces every

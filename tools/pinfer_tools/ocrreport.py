@@ -205,7 +205,7 @@ def summary_html(models, summ, refline, task):
 page counting at most 1,
 over the %d pages with a reference that every file read. F1: the words both hold, in any order, so a
 high F1 with a high CER is the same words in another order.%s s/page: from the file loaded to the end
-of its answer (the picture, prefill and decode), over %d pages. Cut: answers the context ended.
+of its answer (the picture, prefill and decode), over %d pages. Cut: answers a cap or the context ended.
 Both sides were made plain text first, so format is not counted (ocrscore.py).</p>
 %s<p class=note>%s</p>
 <details><summary>How each file was asked</summary><ul>%s</ul>%s</details>""" % (

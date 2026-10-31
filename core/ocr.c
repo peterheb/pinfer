@@ -1,5 +1,6 @@
-/* An OCR file's tasks: the ocr.tasks metadata, read at load, and the text a
- * task sends once a user's fields or question are filled into it.
+/* An OCR file's tasks: the ocr.tasks metadata, read at load, the text a task
+ * sends once a user's fields or question are filled into it, and how long its
+ * answer may run (pn_ocr_max_tokens, which carries the measurements).
  *
  * An OCR fine-tune is driven by its card's prompts, one per job: Xiaomi-OCR-0's
  * card and demo give one for a page, for a region of plain text, a table or a
@@ -13,8 +14,11 @@
  * is empty.
  *
  * The metadata is file-derived input (docs/MEMORY_SAFETY.md): strict JSON,
- * every key known, every enum one of its names, every string bounded, and
- * anything else a load error rather than a task quietly dropped.
+ * every value a string and every string bounded, a key, an id and an input,
+ * out or slot each a name, and anything malformed a load error rather than a
+ * task quietly dropped. What is not malformed but new, a key or a name this
+ * build has no meaning for, is a newer pinfer's task: that one is left out,
+ * with a line at load naming it (core/model.c), and the rest still run.
  */
 #include "ocr.h"
 
@@ -30,6 +34,10 @@
 /* A prompt or a bare prompt, in bytes. The longest a card gives, OvisOCR3's
  * prompts/document_structured.txt, is 1110 (Xiaomi-OCR-0's page prompt 309). */
 #define PROMPT_MAX 8192
+
+/* A task's keys, the 7 this build knows and any a newer one adds. It bounds
+ * the search for a repeated key, which compares every pair. */
+#define KEYS_MAX 32
 
 static const char *const INPUTS[] = { "page", "region" };
 static const char *const OUTS[]   = { "markdown", "text", "table", "latex", "json",
@@ -81,53 +89,100 @@ static char *dup(const char *s) {
     return p;
 }
 
-/* One task, checked whole before o->n counts it. */
+/* A key, an id, or an input, out or slot: 1 to PN_OCR_ID - 1 of a-z, 0-9, _
+ * and -. A newer pinfer's names take this form too, so a name this build
+ * does not know is a newer task's, and anything else is malformed. Either
+ * way a name is safe to print. */
+static int is_name(const char *s) {
+    size_t n = strlen(s);
+    return n && n < PN_OCR_ID && strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789_-") == n;
+}
+
+#define NAME_RULE "1 to %d of a-z, 0-9, _ and -"      /* is_name's rule, as a refusal says it */
+
+/* An input, out or slot, `key` saying which: its index in names; or -1 for
+ * a name this build does not know, kept in `unknown` when nothing is there
+ * yet; or -2 for one that is no name. */
+static int value(const char *key, const char *s, const char *const *names, int count,
+                 char *unknown, size_t unknown_n) {
+    int i = lookup(s, names, count);
+    if (i >= 0) return i;
+    if (!is_name(s)) return -2;
+    if (!*unknown) snprintf(unknown, unknown_n, "%s \"%s\"", key, s);
+    return -1;
+}
+
+/* an id a task before this one has, kept or left out */
+static int taken(const pn_ocr *o, const char *id) {
+    for (int i = 0; i < o->n_left; i++)
+        if (!strcmp(o->left[i].id, id)) return 1;
+    return pn_ocr_find(o, id) != NULL;
+}
+
+/* One task, checked whole before it counts: kept in o->t, or left out in
+ * o->left when it is well formed and names what this build does not know;
+ * -1 with `why` when it is malformed, in whatever part. */
 static int task(pn_json_doc *d, pn_json_node *v, pn_ocr *o, char *why, size_t why_n) {
-    int n = o->n + 1;
+    int n = o->n + o->n_left + 1;
     if (v->kind != PNJ_OBJ) return fail(why, why_n, "task %d is not an object", n);
+    if (v->count > KEYS_MAX) return fail(why, why_n, "task %d has more than %d keys", n, KEYS_MAX);
     const char *s[N_KEYS] = { 0 };
+    /* the first key, and the first input, out or slot, this build does not
+     * know; the line names the value, which says what the task reads, writes
+     * or asks, before the key */
+    char key[40] = "", val[40] = "";
     for (int k = v->first; k >= 0; k = d->nodes[k].next) {
         pn_json_node *m = &d->nodes[k];
+        if (!is_name(m->key))
+            return fail(why, why_n, "task %d: a key is " NAME_RULE, n, PN_OCR_ID - 1);
+        for (int j = v->first; j != k; j = d->nodes[j].next)
+            if (!strcmp(d->nodes[j].key, m->key))
+                return fail(why, why_n, "task %d: key \"%s\" is repeated", n, m->key);
+        if (m->kind != PNJ_STR) return fail(why, why_n, "task %d: %s is not a string", n, m->key);
         int i = lookup(m->key, KEYS, N_KEYS);
-        if (i < 0 || s[i])
-            return fail(why, why_n, "task %d: an unknown or repeated key \"%.40s\"", n,
-                        plain(m->key, 0) ? m->key : "?");
-        if (m->kind != PNJ_STR) return fail(why, why_n, "task %d: %s is not a string", n, KEYS[i]);
-        s[i] = m->v.str;
+        if (i >= 0) s[i] = m->v.str;
+        else if (!*key) snprintf(key, sizeof key, "key \"%s\"", m->key);
     }
     for (int i = K_ID; i <= K_PROMPT; i++)
         if (!s[i]) return fail(why, why_n, "task %d has no %s", n, KEYS[i]);
 
     pn_ocr_task *t = &o->t[o->n];
-    size_t len = strlen(s[K_ID]);
-    if (!len || len >= sizeof t->id
-        || strspn(s[K_ID], "abcdefghijklmnopqrstuvwxyz0123456789_-") != len)
-        return fail(why, why_n, "task %d: an id is 1 to %d of a-z, 0-9, _ and -", n,
-                    (int)sizeof t->id - 1);
-    if (pn_ocr_find(o, s[K_ID])) return fail(why, why_n, "task %d: id \"%s\" is taken", n, s[K_ID]);
-    len = strlen(s[K_LABEL]);
+    if (!is_name(s[K_ID]))
+        return fail(why, why_n, "task %d: an id is " NAME_RULE, n, PN_OCR_ID - 1);
+    if (taken(o, s[K_ID])) return fail(why, why_n, "task %d: id \"%s\" is taken", n, s[K_ID]);
+    size_t len = strlen(s[K_LABEL]);
     if (!len || len >= sizeof t->label || !plain(s[K_LABEL], 0))
         return fail(why, why_n, "task %d: a label is 1 to %d bytes and no control characters", n,
                     (int)sizeof t->label - 1);
-    if ((t->input = lookup(s[K_INPUT], INPUTS, COUNT(INPUTS))) < 0)
-        return fail(why, why_n, "task %d: input is page or region", n);
-    if ((t->out = lookup(s[K_OUT], OUTS, COUNT(OUTS))) < 0)
-        return fail(why, why_n, "task %d: out is markdown, text, table, latex, json, blocks "
-                    "or layout", n);
+    if ((t->input = value("input", s[K_INPUT], INPUTS, COUNT(INPUTS), val, sizeof val)) == -2)
+        return fail(why, why_n, "task %d: input is page, region or a newer name, " NAME_RULE, n,
+                    PN_OCR_ID - 1);
+    if ((t->out = value("out", s[K_OUT], OUTS, COUNT(OUTS), val, sizeof val)) == -2)
+        return fail(why, why_n, "task %d: out is markdown, text, table, latex, json, blocks, "
+                    "layout or a newer name, " NAME_RULE, n, PN_OCR_ID - 1);
     t->slot = PN_OCR_NO_SLOT;
-    if (s[K_SLOT] && (t->slot = lookup(s[K_SLOT], SLOTS, COUNT(SLOTS))) < 0)
-        return fail(why, why_n, "task %d: slot is fields or question", n);
+    if (s[K_SLOT]
+        && (t->slot = value("slot", s[K_SLOT], SLOTS, COUNT(SLOTS), val, sizeof val)) == -2)
+        return fail(why, why_n, "task %d: slot is fields, question or a newer name, " NAME_RULE, n,
+                    PN_OCR_ID - 1);
     if (!text_ok(s[K_PROMPT], 0))
         return fail(why, why_n, "task %d: a prompt is at most %d bytes and no control "
                     "characters but tab and newline", n, PROMPT_MAX);
     if (s[K_BARE] && !text_ok(s[K_BARE], 1))
         return fail(why, why_n, "task %d: a bare prompt is 1 to %d bytes and no control "
                     "characters but tab and newline", n, PROMPT_MAX);
-    if (t->slot && !strstr(s[K_PROMPT], MARKS[t->slot]))
+    /* a slot this build does not know has a mark it cannot look for */
+    if (t->slot > 0 && !strstr(s[K_PROMPT], MARKS[t->slot]))
         return fail(why, why_n, "task %d: its prompt has no %s for its slot", n, MARKS[t->slot]);
-    if (s[K_BARE] && !t->slot)
+    if (s[K_BARE] && t->slot == PN_OCR_NO_SLOT)
         return fail(why, why_n, "task %d: a bare prompt is for a task with a slot", n);
 
+    if (*val || *key) {
+        pn_ocr_left *l = &o->left[o->n_left++];
+        memcpy(l->id, s[K_ID], strlen(s[K_ID]) + 1);
+        snprintf(l->why, sizeof l->why, "%s needs a newer pinfer", *val ? val : key);
+        return 0;
+    }
     memcpy(t->id, s[K_ID], strlen(s[K_ID]) + 1);
     memcpy(t->label, s[K_LABEL], strlen(s[K_LABEL]) + 1);
     t->prompt = dup(s[K_PROMPT]);
@@ -186,6 +241,64 @@ const pn_ocr_task *pn_ocr_bare(const pn_ocr *o, const char *ask) {
     for (int i = 0; o && i < o->n; i++)
         if (!strcmp(o->t[i].prompt, ask)) return &o->t[i];
     return NULL;
+}
+
+/* ------------------------------------------------------------ the cap -- */
+
+/* A cap is what stops a runaway: a model starting a reference list over, or
+ * writing one phrase again and again. Without one it stops at the end of the
+ * context, 16384 positions for an OCR file (pn_ctx_default), which leaves
+ * some 14,000 tokens after a page: over 15 minutes on a Pi 5 at the 14-15
+ * tok/s README measured there.
+ *
+ * 6144, a Markdown page and every kind but a layout. On the bake-off's 210
+ * olmOCR-bench pages (README) through the shipped q6_k files, each at its own
+ * image budget (the answers are under ~/pinfer-models/tmp/ocr/set30/raw/,
+ * xiaomi6-t2304, lighton6-t4096 and ovis6-t2304), the median document answer
+ * is 903 to 936 tokens long, the longest are LightOnOCR-3's at 5,147 and
+ * OvisOCR3's at 4,807, and Xiaomi-OCR-0's only answers past 6,000 are three
+ * reference lists started over: two reached 6144, and one ended at 6,099 with
+ * every reference written twice.
+ *
+ * 12288, a layout, which writes each block's box as well as its text. At
+ * 6144, five layout answers on 40 OmniDocBench pages reached the cap. Read
+ * again uncapped through the shipped q6_k files (2026-10-31, the five listed
+ * in f4e1dcc's message), four ended on their own at 1,402 to 8,168 tokens:
+ * the 8,168 was OvisOCR3 on a dense newspaper, and LightOnOCR-3's longest was
+ * 7,313 on a puzzle grid. The fifth ran to the end of the context repeating a
+ * phrase. 12288 is twice the Markdown cap, and half again the longest that
+ * ended. */
+int pn_ocr_max_tokens(const pn_ocr_task *t) {
+    if (!t) return -1;
+    return t->out == PN_OCR_BLOCKS || t->out == PN_OCR_LAYOUT ? 12288 : 6144;
+}
+
+const pn_ocr_task *pn_ocr_asked(const pn_ocr *o, pn_json_doc *d, pn_json_node *msgs,
+                                const char *image_prompt) {
+    if (!o || !msgs || msgs->kind != PNJ_ARR) return NULL;
+    pn_json_node *turn = NULL;
+    for (int i = msgs->first; i >= 0; i = d->nodes[i].next) {
+        /* a message with no role is a user's, as serve reads it */
+        const char *role = pn_json_str(d, &d->nodes[i], "role", "user");
+        if (!strcmp(role, "system")) continue;
+        if (strcmp(role, "user") || turn) return NULL;        /* a conversation */
+        turn = &d->nodes[i];
+    }
+    pn_json_node *c = pn_json_get(d, turn, "content");
+    if (!c || c->kind != PNJ_ARR) return NULL;              /* text alone */
+    int pictures = 0;
+    pn_str text = {0};
+    for (int j = c->first; j >= 0; j = d->nodes[j].next) {
+        pn_json_node *part = &d->nodes[j];
+        /* a picture as pn_chat_content tells one */
+        if (!strcmp(pn_json_str(d, part, "type", ""), "image_url") || pn_json_get(d, part, "image_url"))
+            pictures++;
+        else
+            pn_str_puts(&text, pn_json_str(d, part, "text", ""));
+    }
+    const pn_ocr_task *t = pictures == 1 ? pn_ocr_bare(o, text.n ? text.p : image_prompt) : NULL;
+    pn_str_free(&text);
+    return t;
 }
 
 /* ------------------------------------------------------------- a slot -- */

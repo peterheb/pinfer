@@ -228,6 +228,7 @@ typedef struct {
     const char *tables;               /* --tables: otsl or html */
     const char *task;                 /* --task: an OCR file's task, by id */
     int   ctx, n_predict, stats, raw, thinking, warm, dump_prompt, show_top;
+    int   n_given;                    /* -n was given: an OCR answer takes it, not its task's cap */
     int   top, all, json, verbose, think_budget, draft;
     int   dims;                       /* embed: keep the first D components */
     int   image_tokens;               /* the most tokens one image becomes; 0 = the file's */
@@ -276,7 +277,9 @@ static void usage(void) {
 "              file that reasons, else 8192, held to what this machine's\n"
 "              memory fits; clamped to the file's)\n"
 "  -n N        tokens to generate (default -1: until the model stops, with\n"
-"              the context as the bound)\n"
+"              the context as the bound; an OCR task's answer stops at its\n"
+"              cap, 12288 for a layout and 6144 for the rest, which -n\n"
+"              replaces and -n -1 lifts)\n"
 "  -t N        threads (default: every online core; PN_THREADS overrides)\n"
 "  --temp F    temperature (default 0.7, 0 = greedy)\n"
 "  --top-p F   nucleus sampling (default 0.95)\n"
@@ -440,7 +443,7 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         if (bare) take_word(o, &prompt, &extra, a);
         else if (!strcmp(a, "--")) bare = 1;
         else if (!strcmp(a, "-c") || !strcmp(a, "--ctx")) o->ctx = (int)pn_arg_int(a, NEXT(), 1, INT_MAX);
-        else if (!strcmp(a, "-n")) o->n_predict = (int)pn_arg_int(a, NEXT(), -1, INT_MAX);
+        else if (!strcmp(a, "-n")) { o->n_predict = (int)pn_arg_int(a, NEXT(), -1, INT_MAX); o->n_given = 1; }
         else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) pn_set_nthreads(pn_arg_threads(a, NEXT()));
         else if (!strcmp(a, "--temp")) { o->samp.temperature = (float)pn_arg_float(a, NEXT(), 0, HUGE_VAL); SET(GS_TEMP); }
         else if (!strcmp(a, "--top-p")) { o->samp.top_p = (float)pn_arg_float(a, NEXT(), 0, 1); SET(GS_TOP_P); }
@@ -793,7 +796,15 @@ typedef struct {
     int hist_n, hist_cap;
     pn_json_mode *jm;             /* --json: built once, reset per answer */
     int tables;                   /* the answer's OTSL tables go out as HTML */
+    const pn_ocr_task *capped;    /* the OCR task whose cap n_predict is, or NULL */
 } runner;
+
+/* One answer's cap: -n's where it was given, else the OCR task's own
+ * (pn_ocr_max_tokens), which a chat's answer, t NULL, does not have. */
+static void cap_answer(runner *r, const opts *o, const pn_ocr_task *t) {
+    r->n_predict = o->n_given ? o->n_predict : pn_ocr_max_tokens(t);
+    r->capped = o->n_given ? NULL : t;
+}
 
 static void show_alternatives(runner *r, const float *logits) {
     int k = r->show_top;
@@ -955,8 +966,12 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
     if (r->print) wrap_done(&wrp);
     if (dimmed) fputs("\033[0m", stdout);      /* the block never closed */
 
-    /* Why the answer ended, when it was not the model's own decision. */
+    /* Why the answer ended, when it was not the model's own decision. A cap
+     * the user did not set says whose it is and how to set another. */
     if (g->finish == PN_FINISH_CTX) fprintf(stderr, "\n[context full]\n");
+    else if (g->finish == PN_FINISH_LENGTH && r->capped)
+        fprintf(stderr, "\n[length: %d tokens, the %s task's cap; -n sets another]\n",
+                r->n_predict, r->capped->id);
     else if (g->finish == PN_FINISH_LENGTH) fprintf(stderr, "\n[length]\n");
 
     char dr[160] = "";
@@ -1039,9 +1054,12 @@ static int knows_bare(const pn_model *m) {
 /* --task ID: an OCR file's prompt for one job (core/ocr.h), with `text`, the
  * prompt argument, in its slot, and in `task` the job itself. It is one
  * picture's one answer, so it needs --image and takes no conversation. An
- * ID the file lacks lists the ones it has, which is how a user finds them. */
+ * ID the file lacks lists the ones it has, which is how a user finds them; a
+ * task a newer pinfer wrote is one it lacks, and the line at load said so. */
 static char *ocr_task(const pn_model *m, const opts *o, const char *text, int chat,
                       const pn_ocr_task **task) {
+    if (!m->ocr && pn_model_meta(m, "ocr.tasks"))     /* each one left out at load */
+        pn_die("%s has no OCR task this pinfer knows: each needs a newer one (above)", m->hdr.name);
     if (!m->ocr) pn_die("%s has no OCR tasks for --task (ocr.tasks)", m->hdr.name);
     const pn_ocr_task *t = pn_ocr_find(m->ocr, o->task);
     if (!t) {
@@ -1085,8 +1103,9 @@ static int cmd_model(int argc, char **argv, int force_chat) {
                 pn_json_mode_rows(jm), m.vocab,
                 pn_json_mode_bytes(jm) / 1e6, pn_json_mode_build_ms(jm));
     if (o.raw && o.images.n) pn_die("--image needs the chat template, which --raw leaves out");
-    /* the OCR task this answer is, whose out says the form it comes in:
-     * --task's, or for a page and no question the file's own (pn_ocr_bare) */
+    /* the OCR task this answer is, whose out says the form it comes in and
+     * whose cap it stops at: --task's, or for a page and no question the
+     * file's own (pn_ocr_bare) */
     const pn_ocr_task *job = NULL;
     char *task = o.task ? ocr_task(&m, &o, prompt, force_chat, &job) : NULL;
     if (task) prompt = task;
@@ -1101,7 +1120,8 @@ static int cmd_model(int argc, char **argv, int force_chat) {
                  has_think && color(1), md_flags(&o, job), o.draft,
                  o.draft > 0 ? pn_alloc((size_t)max_tok * sizeof(int32_t)) : NULL,
                  0, max_tok, jm,
-                 !o.json && pn_otsl_wanted(pn_model_meta(&m, "out.tables"), o.tables) };
+                 !o.json && pn_otsl_wanted(pn_model_meta(&m, "out.tables"), o.tables), NULL };
+    cap_answer(&r, &o, job);
     int32_t *toks = pn_alloc((size_t)max_tok * sizeof(int32_t));
 
     if (prompt || o.msgs) {
@@ -1245,8 +1265,10 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             r.think = has_think ? &th : NULL;
             r.dim = has_think && color(1);
             /* a line typed is a chat answer's; the pictures alone are the
-             * file's own task, as on the command line */
-            r.md = md_flags(&o, ln ? NULL : pn_ocr_bare(m.ocr, pn_model_meta(&m, "image.prompt")));
+             * file's own task, as on the command line, its form and its cap */
+            const pn_ocr_task *bare = ln ? NULL : pn_ocr_bare(m.ocr, pn_model_meta(&m, "image.prompt"));
+            r.md = md_flags(&o, bare);
+            cap_answer(&r, &o, bare);
 
             g_interrupt = 0;
             int n = pn_tok_encode(m.tok, feed, -1, toks, max_tok);
