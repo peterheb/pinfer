@@ -1,6 +1,6 @@
 """ocrscore: how far an OCR answer is from a page's text.
 
-The measuring half of `pinfer-tools ocrbench`, kept apart from running the
+The measuring half of `pinfer-tools ocr-compare`, kept apart from running the
 models so it can be read and tested on its own:
 
     plain(text)                  an answer or a reference as plain text
@@ -101,7 +101,7 @@ def grounding(text):
 
 
 # OvisOCR3's JSON is not always JSON. On olmOCR-bench's tables page
-# 0486cc2e at 2304 image tokens (tests/ocrbench/tables-ovis-layout-2304.md)
+# 0486cc2e at 2304 image tokens (tests/ocrcompare/tables-ovis-layout-2304.md)
 # it wrote one box as [74，242, 296, 256], a fullwidth comma, and one label
 # as "footer\", a string it never closed. A reader that stops at the first
 # element JSON turns away keeps 7 of that page's 28 elements; read an element
@@ -208,7 +208,7 @@ def ovis_json(text):
 # character. Lazy runs either side of its first non-space, as it was first
 # written, made one $ before a long line quadratic: 1.9 s for a line of
 # 20,000 characters and 7.0 s for 40,000, where an answer at the 6,144-token
-# cap is about 25,000. Now 200,000 take 0.04 s (tests/ocrbenchcheck.py).
+# cap is about 25,000. Now 200,000 take 0.04 s (tests/ocrcomparecheck.py).
 _MATH = re.compile(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]|\\\((.+?)\\\)"
                    r"|(?<![\\$])\$(?!\$)[^\S\n]*((?:[^$\\\s]|\\[^\n])(?:[^$\\\n]|\\[^\n])*?)\$(?!\d)",
                    re.S)
