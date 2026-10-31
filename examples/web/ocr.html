@@ -325,7 +325,19 @@
 // a cap a runaway writes to the end of the 16k context, some 14,000 tokens
 // after a full page: over 15 minutes on a Pi 5 at the 14-15 tok/s the
 // README measured there.
-const OCR_MAX_TOKENS = 6144;
+//
+// A layout answer (out blocks or layout) writes each block's box as well as
+// its text, about twice the tokens of the same page as Markdown: on 35
+// olmOCR-bench pages, OvisOCR3's JSON took 2,166 a page and Xiaomi-OCR-0's
+// Markdown 1,016. At 6144, five layout answers on 40 OmniDocBench pages
+// reached the cap. Read again uncapped
+// through the shipped q6_k files (2026-10-31), four ended on their own, the
+// longest at 8,168 tokens (OvisOCR3, a dense newspaper), and the fifth ran to
+// the end of the context repeating a phrase. So a layout answer gets twice
+// the Markdown cap, half again the longest one that finished.
+const OCR_MAX_TOKENS = 6144, OCR_LAYOUT_MAX_TOKENS = 12288;
+const capOf = j => settings.maxtok ||
+  (["blocks", "layout"].includes(outOf(j)) ? OCR_LAYOUT_MAX_TOKENS : OCR_MAX_TOKENS);
 let ocr = store.get("ocr", null);          // the last file's pinfer.ocr: see served()
 let pages = store.get("ocrpages", []).filter(p => p && Array.isArray(p.runs));
                                            // in the order added: [{id, name, w, h, tokens, runs:
@@ -1004,7 +1016,7 @@ async function next() {
 // One run: the picture and the prompt in one request, its stream read into
 // j.run as ask() reads a reply.
 async function read(j) {
-  const p = j.page, pic = picOf.get(p.id), v = model && model.vision, cap = settings.maxtok || OCR_MAX_TOKENS;
+  const p = j.page, pic = picOf.get(p.id), v = model && model.vision, cap = capOf(j);
   const run = j.run = { task: j.task, label: j.label, prompt: j.prompt, typed: j.typed, scope: j.scope, region: j.region,
                         out: "", held: "", time: Date.now() };
   j.t0 = performance.now(); j.n = j.first = j.last = 0;
@@ -1387,7 +1399,7 @@ addEventListener("load", () => { if (window.katex) show(); });
 function applySettings() {
   showCommon();
   $("tables").value = settings.tables;
-  $("maxtok").placeholder = OCR_MAX_TOKENS;
+  $("maxtok").placeholder = `${OCR_MAX_TOKENS}, layout ${OCR_LAYOUT_MAX_TOKENS}`;
 }
 
 applySettings();
