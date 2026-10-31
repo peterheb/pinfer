@@ -91,8 +91,8 @@ against -0.872; the f32 file agrees to the last place shown).
 
 ## OCR scores: numpy, and no model
 
-**`ocrbenchcheck.py`** — what `pinfer-tools ocrbench` measures
-(`tools/pinfer_tools/ocrscore.py`). `ocrbench/*.md` are real answers,
+**`ocrcomparecheck.py`** — what `pinfer-tools ocr-compare` measures
+(`tools/pinfer_tools/ocrscore.py`). `ocrcompare/*.md` are real answers,
 unedited: one olmOCR-bench table page as LightOnOCR-3 transcribes it and as
 its grounding writes it, as OvisOCR3 writes it in Markdown and in its JSON
 layout (twice: at 2304 image tokens it wrote a box with a fullwidth comma
@@ -117,7 +117,7 @@ characters against the plain DP made to cost them nothing, and an answer
 with its furniture and the same answer without it scoring alike against
 one marked reference (CER, F1, a misread word in the body and all), kept
 1.00 and 0.00, once on a made-up page and once on LightOnOCR-3's reading of
-OmniDocBench's page-3f8eed58. `ocrbench/odbref.py`'s reading order,
+OmniDocBench's page-3f8eed58. `ocrcompare/odbref.py`'s reading order,
 truncation merges and marked furniture on a made-up page; a PDF's pages and
 text layer through stand-ins for poppler's tools; a draft reference from a
 stub of an OpenAI-compatible endpoint on 127.0.0.1 (the request, the key
@@ -127,7 +127,7 @@ against a stand-in for pinfer: the run, `scores.tsv`, `report.html` whole in
 one file, a rerun that calls nothing, a reference added later that calls
 nothing, the same reference marking its furniture (kept 1.00 for the file
 that writes it, under 0.5 for the one that does not), and new `PINFER_OPTS`
-or a rebuilt pinfer that read every page again. `make check-ocrbench`, about
+or a rebuilt pinfer that read every page again. `make check-ocr-compare`, about
 2 s.
 
 ## The Python half: a model and the checkpoint it came from

@@ -1,6 +1,6 @@
-"""ocrbench: which OCR file reads *your* pages best, and how fast.
+"""ocr-compare: which OCR file reads *your* pages best, and how fast.
 
-    pinfer-tools ocrbench PAGES [MODEL.pnf | DIR ...] [-o OUT]
+    pinfer-tools ocr-compare PAGES [MODEL.pnf | DIR ...] [-o OUT]
 
 Files that score alike on a benchmark can differ a lot on one kind of
 document (receipts, forms, handwriting, a newspaper's columns), and nobody but
@@ -30,17 +30,17 @@ page number between <furniture> and </furniture> on a line of its own. Then
 it counts neither for nor against a file, since Xiaomi-OCR-0's Document
 prompt asks it to leave headers and footers out and the other two write
 them, and how much of it each file wrote is reported beside the scores as
-kept (ocrscore.py). A draft is asked to mark it, and tests/ocrbench/odbref.py
+kept (ocrscore.py). A draft is asked to mark it, and tests/ocrcompare/odbref.py
 marks OmniDocBench's; a PDF's text layer is counted whole.
 
 One page at a time goes through each file in turn, so the files see the same
 machine (a Pi warms up over a long run) and a run stopped early leaves every
-file with the same pages done. Everything lands in OUT (PAGES/ocrbench unless
--o): answers/FILE/PAGE.md with its log, which a rerun reuses while the file,
-its prompt, the pinfer binary and PINFER_OPTS stay as they were, so a stopped
-run resumes and a corrected reference costs no model time; scores.tsv, a row
-for each page and file; and report.html, each page beside every answer, whole
-in one file. The scores are ocrscore.py's.
+file with the same pages done. Everything lands in OUT (PAGES/ocr-compare
+unless -o): answers/FILE/PAGE.md with its log, which a rerun reuses while the
+file, its prompt, the pinfer binary and PINFER_OPTS stay as they were, so a
+stopped run resumes and a corrected reference costs no model time; scores.tsv,
+a row for each page and file; and report.html, each page beside every answer,
+whole in one file. The scores are ocrscore.py's.
 """
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ from . import ocrscore, pnf
 
 IMAGE_EXT = (".png", ".jpg", ".jpeg")
 LONG_EDGE = 2048                  # px, a PDF page's long edge (LightOnOCR-3's card)
-DRAFT_MARK = "<!-- ocrbench draft"
+DRAFT_MARK = "<!-- ocr-compare draft"
 # What a draft is asked for: the whole page, its running headers, footers
 # and page numbers marked as furniture, which then count neither way.
 DRAFT_PROMPT = ("Transcribe all the text on this page in reading order, as Markdown. Put each "
@@ -73,7 +73,7 @@ DRAFT_PROMPT = ("Transcribe all the text on this page in reading order, as Markd
 
 
 def say(*a):
-    print("ocrbench:", *a, file=sys.stderr, flush=True)
+    print("ocr-compare:", *a, file=sys.stderr, flush=True)
 
 
 def natural(s):
@@ -134,7 +134,7 @@ def find_pages(pages_dir, out_dir):
     seen = {}
     for p in pages:
         if p.id in seen:
-            raise SystemExit("ocrbench: %s and %s are both page %s: rename one"
+            raise SystemExit("ocr-compare: %s and %s are both page %s: rename one"
                              % (seen[p.id], p.origin, p.id))
         seen[p.id] = p.origin
     return sorted(pages, key=lambda p: natural(p.id))
@@ -153,7 +153,7 @@ def reference(page, pages_dir, rendered):
             if os.path.exists(path):
                 text = open(path, encoding="utf-8", errors="replace").read()
                 if text.lstrip().startswith(DRAFT_MARK):
-                    m = re.match(r"\s*<!-- ocrbench draft by (.*?) \(", text)
+                    m = re.match(r"\s*<!-- ocr-compare draft by (.*?) \(", text)
                     return text, "draft by %s" % (m.group(1) if m else "a model")
                 return text, "your " + os.path.basename(path)
     if page.pdf_page and shutil.which("pdftotext"):
@@ -254,7 +254,7 @@ def find_models(specs, task, prompts):
             paths.append(spec)
             named.add(spec)
         else:
-            raise SystemExit("ocrbench: no file or directory %s%s" % (
+            raise SystemExit("ocr-compare: no file or directory %s%s" % (
                 spec, "; name the OCR files to compare" if not specs else ""))
     models, used, seen, skipped = [], set(), set(), 0
     for path in paths:
@@ -274,7 +274,7 @@ def find_models(specs, task, prompts):
         kind, prompt = how_to_ask(meta, task, prompts.get(stem))
         if kind is None:
             if path in named:
-                raise SystemExit("ocrbench: %s cannot read a page with --task %s: %s. Give "
+                raise SystemExit("ocr-compare: %s cannot read a page with --task %s: %s. Give "
                                  "its prompt with --prompt %s=TEXT (or =@FILE)"
                                  % (path, task, prompt, stem))
             skipped += 1
@@ -292,7 +292,7 @@ def find_models(specs, task, prompts):
         say("%d file%s without a %s task left out" % (skipped, "s" * (skipped > 1), task))
     unused = set(prompts) - {m.stem for m in models}
     if unused:
-        raise SystemExit("ocrbench: --prompt names %s, which is none of the files"
+        raise SystemExit("ocr-compare: --prompt names %s, which is none of the files"
                          % ", ".join(sorted(unused)))
     return models
 
@@ -400,7 +400,7 @@ def answer_of(ans_dir, page):
 def capped(c):
     """A page's CER as it enters a mean: at most 1, a page lost, so that one
     answer that runs on does not outweigh every other page. On the 40
-    OmniDocBench pages of the layout trial (tests/ocrbench/odbref.py's
+    OmniDocBench pages of the layout trial (tests/ocrcompare/odbref.py's
     references, furniture marked), LightOnOCR-3's grounding against
     OvisOCR3's JSON: one loop (CER 11.1) leaves the uncapped difference at
     t 1.25; capped it is t 2.66, beside word F1's 2.13 (and, against the
@@ -620,7 +620,7 @@ def find_pinfer(given):
     for p in [given] if given else ["./pinfer", shutil.which("pinfer")]:
         if p and os.path.isfile(p) and os.access(p, os.X_OK):
             return p
-    raise SystemExit("ocrbench: %s" % ("%s is not an executable" % given if given else
+    raise SystemExit("ocr-compare: %s" % ("%s is not an executable" % given if given else
                                        "no ./pinfer and no pinfer on the PATH: build it, or "
                                        "name it with --pinfer"))
 
@@ -629,7 +629,7 @@ def parse_prompts(items):
     out = {}
     for kv in items:
         if "=" not in kv:
-            raise SystemExit("ocrbench: --prompt %r: expected FILE=TEXT or FILE=@PATH" % kv)
+            raise SystemExit("ocr-compare: --prompt %r: expected FILE=TEXT or FILE=@PATH" % kv)
         k, v = kv.split("=", 1)
         k = os.path.basename(k)
         out[k[:-4] if k.endswith(".pnf") else k] = open(v[1:], encoding="utf-8").read() \
@@ -640,21 +640,21 @@ def parse_prompts(items):
 def run(pages_dir, specs, out_dir=None, task="document", prompts=(), pinfer=None,
         ref_url=None, ref_model=None, ref_key_env=None):
     if not os.path.isdir(pages_dir):
-        raise SystemExit("ocrbench: %s is not a directory of pages" % pages_dir)
+        raise SystemExit("ocr-compare: %s is not a directory of pages" % pages_dir)
     if bool(ref_url) != bool(ref_model):
-        raise SystemExit("ocrbench: --reference-url and --reference-model go together")
+        raise SystemExit("ocr-compare: --reference-url and --reference-model go together")
     if ref_key_env and not os.environ.get(ref_key_env):
-        raise SystemExit("ocrbench: --reference-key-env names %s, which is not set" % ref_key_env)
-    out_dir = out_dir or os.path.join(pages_dir, "ocrbench")
+        raise SystemExit("ocr-compare: --reference-key-env names %s, which is not set" % ref_key_env)
+    out_dir = out_dir or os.path.join(pages_dir, "ocr-compare")
     os.makedirs(out_dir, exist_ok=True)
     pinfer = find_pinfer(pinfer)
     engine = (os.path.abspath(pinfer), engine_id(pinfer))
     models = find_models(specs, task, parse_prompts(prompts))
     if not models:
-        raise SystemExit("ocrbench: no OCR file to run (a file is one when it carries ocr.tasks)")
+        raise SystemExit("ocr-compare: no OCR file to run (a file is one when it carries ocr.tasks)")
     pages = find_pages(pages_dir, out_dir)
     if not pages:
-        raise SystemExit("ocrbench: no page in %s (png, jpg, or a PDF with poppler)" % pages_dir)
+        raise SystemExit("ocr-compare: no page in %s (png, jpg, or a PDF with poppler)" % pages_dir)
     rendered = os.path.join(out_dir, "pages")
 
     # the answers: each page through every file, then the next page

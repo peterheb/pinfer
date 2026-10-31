@@ -4265,7 +4265,7 @@ Xiaomi-OCR-0 is, and the same 473 tensors, so they run through `qwen35` with
 nothing of their own but their tasks. They ship beside Xiaomi-OCR-0, not in
 its place. On olmOCR-bench the three read text within three points of each
 other (the table above), and which reads your pages best depends on your
-pages, which only you have (`ocrbench`, below, measures it). What they write
+pages, which only you have (`ocr-compare`, below, measures it). What they write
 differs: LightOnOCR-3 writes the whole page, its running header, footer and
 page number with the rest, and can say where each block is; OvisOCR3 says
 where each block is, what kind it is and what it says, and of the two it
@@ -4307,7 +4307,7 @@ of the answer covers it at an IoU of 0.5 or more, paired by page:
 Dense Chinese newspapers are where the two part most (0.70 of their blocks
 found against 0.01), then vertical text (0.80 against 0.34). Read as text
 against the benchmark's own, headers and footers free, OvisOCR3's `layout` is
-the closer too, CER 0.107 against 0.194 (t 2.66; `ocrbench`, below).
+the closer too, CER 0.107 against 0.194 (t 2.66; `ocr-compare`, below).
 OvisOCR3's `boxes` finds as many blocks or more (0.79 found, 0.79 on a block)
 in about half the tokens (1,047 against 1,988 a page). A small page loses
 blocks: a 582×820 scan had 64% of its blocks found by OvisOCR3 at its own
@@ -4369,14 +4369,14 @@ where the blocks are, Chinese pages included; LightOnOCR-3 for a page whose
 header, footer and page number belong in the text. Your own pages decide it
 better than either benchmark:
 
-### Which OCR file reads your pages: `ocrbench`
+### Which OCR file reads your pages: `ocr-compare`
 
 OCR files that score alike on a benchmark can still differ a lot on one kind
 of document (receipts, forms, handwriting, a newspaper's columns), and only
-you have yours. So `pinfer-tools ocrbench` sends a directory of your pages
+you have yours. So `pinfer-tools ocr-compare` sends a directory of your pages
 through every OCR file and scores what each one reads:
 
-    pinfer-tools ocrbench mypages/ models/
+    pinfer-tools ocr-compare mypages/ models/
 
 Each page goes through each file as `pinfer FILE --image PAGE --task document`
 runs it, with the file's own prompt, sampling and image budget. One page goes
@@ -4427,7 +4427,7 @@ scored and word by word against the reference, in one file that opens
 offline.
 
 To check the tool against a published benchmark's truth,
-`tests/ocrbench/odbref.py` writes OmniDocBench's ground truth as references,
+`tests/ocrcompare/odbref.py` writes OmniDocBench's ground truth as references,
 following the benchmark's own categories and reading order, with its
 headers, footers and page numbers marked. On the layout trial's 40
 OmniDocBench pages, OvisOCR3's JSON layout reads closer than LightOnOCR-3's

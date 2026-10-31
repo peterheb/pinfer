@@ -1,4 +1,4 @@
-"""ocrreport: ocrbench's results as one HTML file that needs nothing else.
+"""ocrreport: ocr-compare's results as one HTML file that needs nothing else.
 
 Each page sits beside a tab for every file's answer and one for the
 reference, and the whole page switches between three views of the answers:
@@ -270,7 +270,7 @@ def page_html(i, page, models, answers, scores, refs, marks, page_dir):
 def write(path, pages, models, answers, scores, refs, marks, summ, task, refline):
     """report.html: `answers` maps a file's key and a page's id to (the
     answer as written, its run's numbers), `marks` a page's id to its
-    reference as ocrscore.marked makes it, the rest as ocrbench made them."""
+    reference as ocrscore.marked makes it, the rest as ocr-compare made them."""
     n = len(models) + 1
     tab_css = "".join(".tabs>input:nth-of-type(%d):checked~.panel:nth-of-type(%d){display:block}"
                       % (k, k) for k in range(1, n + 1))
@@ -281,7 +281,7 @@ def write(path, pages, models, answers, scores, refs, marks, summ, task, refline
 <meta name=viewport content="width=device-width,initial-scale=1"><title>OCR comparison</title>
 <style>%s%s</style></head><body>
 <input type=radio name=view id=v-w checked><input type=radio name=view id=v-s><input type=radio name=view id=v-d>
-<header><h1>Which file reads these pages best</h1><p class=note>pinfer-tools ocrbench, %s: %d pages, %d files,
+<header><h1>Which file reads these pages best</h1><p class=note>pinfer-tools ocr-compare, %s: %d pages, %d files,
 task %s.</p>%s</header>
 <div class=views><span class=mute>answers:</span><label for=v-w>as written</label><label for=v-s>as scored</label>
 <label for=v-d>against the reference</label><span class=mute><del>struck</del>: in the reference, not the

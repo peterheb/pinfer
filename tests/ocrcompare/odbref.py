@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""OmniDocBench's ground truth as ocrbench references, so that `pinfer-tools
-ocrbench` can be checked against a published benchmark's truth.
+"""OmniDocBench's ground truth as ocr-compare references, so that `pinfer-tools
+ocr-compare` can be checked against a published benchmark's truth.
 
     odbref.py OmniDocBench.json PAGES
 
@@ -9,7 +9,7 @@ OmniDocBench.json (page_info.image_path, less its extension), this writes
 PAGES/NAME.ref.md: the page's text in the benchmark's reading order, a block
 a paragraph, a formula as its LaTeX and a table as its HTML. Then
 
-    pinfer-tools ocrbench PAGES models/
+    pinfer-tools ocr-compare PAGES models/
 
 scores every OCR file against it.
 
@@ -19,7 +19,7 @@ ea2d138): body text, titles, code, references, captions, footnotes and
 display formulas, plus its tables. Its running headers, footers and page
 numbers are written too, each line between <furniture> and </furniture>:
 the benchmark matches them and then leaves them out of its text score, and
-ocrbench, given them marked, counts them neither for a file nor against
+ocr-compare, given them marked, counts them neither for a file nor against
 it, so Xiaomi-OCR-0 is not charged for leaving out what its prompt asks it
 to, nor the other two for writing it. The benchmark gives most of them no
 reading order (71 of the 101 on the bake-off's 40 pages), and some an order
@@ -30,7 +30,7 @@ Figures, masks and the blocks it abandons hold no text it scores.
 As the benchmark does, blocks joined by a "truncated" relation (a paragraph
 split across columns) become one, at the first one's place; their parts are
 joined with a space, where the benchmark joins them with nothing, which glues
-an English word to the next (ocrbench drops a space beside a CJK character,
+an English word to the next (ocr-compare drops a space beside a CJK character,
 so Chinese reads the same either way). The benchmark sorts a block with no
 order first; here it goes last, top to bottom, since the blocks it has none
 for are footnotes at the bottom of the page.

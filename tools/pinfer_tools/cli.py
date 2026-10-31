@@ -286,7 +286,7 @@ def main(argv=None):
                          "anything, and only in Granite 4.2); a --think run "
                          "already adds its own low-effort cases")
 
-    ob = sub.add_parser("ocrbench", help="which OCR file reads your pages best, and how fast: "
+    ob = sub.add_parser("ocr-compare", help="which OCR file reads your pages best, and how fast: "
                         "every page through every file, scored against your own text")
     ob.add_argument("pages", help="a directory of page images (png, jpg) and PDFs")
     ob.add_argument("models", nargs="*", metavar="model",
@@ -294,7 +294,7 @@ def main(argv=None):
                          "(default: ./models)")
     ob.add_argument("-o", "--out", default=None,
                     help="where the answers, scores.tsv and report.html go "
-                         "(default: PAGES/ocrbench)")
+                         "(default: PAGES/ocr-compare)")
     ob.add_argument("--task", default="document",
                     help="the task each file reads a page with (default: document, the "
                          "whole page)")
@@ -455,10 +455,10 @@ def main(argv=None):
             bad |= template_check.run(a.model, a.hf_dir, a.pinfer, a.cases, think,
                                       a.effort, ref)
         return bad
-    if a.cmd == "ocrbench":
-        from . import ocrbench
-        return ocrbench.run(a.pages, a.models, a.out, a.task, a.prompt, a.pinfer,
-                            a.reference_url, a.reference_model, a.reference_key_env)
+    if a.cmd == "ocr-compare":
+        from . import ocr_compare
+        return ocr_compare.run(a.pages, a.models, a.out, a.task, a.prompt, a.pinfer,
+                               a.reference_url, a.reference_model, a.reference_key_env)
     if a.cmd == "bytebudget":
         from . import bytebudget
         return bytebudget.run(a.model)

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""`pinfer-tools ocrbench`'s measuring, with no model: tools/pinfer_tools/
-ocrscore.py, tests/ocrbench/odbref.py and the command end to end.
+"""`pinfer-tools ocr-compare`'s measuring, with no model: tools/pinfer_tools/
+ocrscore.py, tests/ocrcompare/odbref.py and the command end to end.
 
-    python3 tests/ocrbenchcheck.py            the checks, about 2 s
-    python3 tests/ocrbenchcheck.py --golden   rewrite tests/ocrbench/*.txt
+    python3 tests/ocrcomparecheck.py            the checks, about 2 s
+    python3 tests/ocrcomparecheck.py --golden   rewrite tests/ocrcompare/*.txt
 
-tests/ocrbench/*.md are real answers, unedited, and each .txt beside one is
+tests/ocrcompare/*.md are real answers, unedited, and each .txt beside one is
 what ocrscore.plain makes of it, read and checked by eye when it was written.
 A change to the normalizer that moves one shows here as a diff to judge. They
 come from the OCR bake-off and the layout trial (README, "Xiaomi-OCR-0,
@@ -41,12 +41,12 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "tools"))
-sys.path.insert(0, os.path.join(HERE, "ocrbench"))
+sys.path.insert(0, os.path.join(HERE, "ocrcompare"))
 
-from pinfer_tools import ocrbench, ocrscore, pnf  # noqa: E402
+from pinfer_tools import ocr_compare, ocrscore, pnf  # noqa: E402
 import odbref  # noqa: E402
 
-FIX = os.path.join(HERE, "ocrbench")
+FIX = os.path.join(HERE, "ocrcompare")
 bad = 0
 checks = 0
 
@@ -209,7 +209,7 @@ def measures():
     dt = time.time() - t0
     check(d1 == 50, "10,000 characters less 50 deletions: distance %d, not 50" % d1)
     check(d2 == 40, "10,000 characters and 40 insertions: distance %d, not 40" % d2)
-    print("ocrbenchcheck: two 10,000-character distances in %.2f s" % dt)
+    print("ocrcomparecheck: two 10,000-character distances in %.2f s" % dt)
     # one $ with no partner, before a line longer than any answer: the
     # single-$ rule reads on to the line's end once (it took 7 s for 40,000
     # characters when lazy runs stood either side of the first non-space)
@@ -218,7 +218,7 @@ def measures():
     dt = time.time() - t0
     check(dt < 0.5 and got.startswith("price $word word "),
           "one $ before a 200,000-character line: %.2f s, not < 0.5" % dt)
-    print("ocrbenchcheck: one $ before a 200,000-character line in %.3f s" % dt)
+    print("ocrcomparecheck: one $ before a 200,000-character line in %.3f s" % dt)
     check(abs(ocrscore.cer("kitten", "sitting") - 3 / 7) < 1e-12, "cer(kitten, sitting) is not 3/7")
     check(ocrscore.cer("x", "") is None, "cer against an empty reference is not None")
     f, p, r = ocrscore.words_f1("the cat the hat", "the hat cat")
@@ -407,8 +407,8 @@ def command():
         def run(**kw):
             buf, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
-                code = ocrbench.run(pages, [models], out, prompts=["o=Read it, please."],
-                                    pinfer=engine, **kw)
+                code = ocr_compare.run(pages, [models], out, prompts=["o=Read it, please."],
+                                       pinfer=engine, **kw)
             n = len(open(calls).read().splitlines()) if os.path.exists(calls) else 0
             return code, buf.getvalue(), err.getvalue(), n
 
@@ -507,21 +507,21 @@ def pdfs():
         old = os.environ["PATH"]
         os.environ["PATH"] = bindir + os.pathsep + old
         try:
-            got = ocrbench.find_pages(pages, out)
+            got = ocr_compare.find_pages(pages, out)
             rendered = os.path.join(out, "pages")
             check([p.id for p in got] == ["doc.p1", "doc.p2"] and
                   all(os.path.exists(p.image) for p in got), "a PDF's pages: %r" % [p.id for p in got])
             args = open(os.path.join(rendered, "doc.p2.args")).read().split()
             check(args[:7] == ["-png", "-scale-to", "2048", "-f", "2", "-l", "2"] and "-singlefile" in args,
                   "pdftoppm was asked %r" % args)
-            text, src = ocrbench.reference(got[0], pages, rendered)
+            text, src = ocr_compare.reference(got[0], pages, rendered)
             check(src == "the PDF's text layer" and "own text, page one" in text,
                   "page 1's reference: %r, %r" % (src, text))
-            check(ocrbench.reference(got[1], pages, rendered) == (None, None),
+            check(ocr_compare.reference(got[1], pages, rendered) == (None, None),
                   "a page with an empty text layer has a reference")
             with open(os.path.join(pages, "doc.p1.ref.md"), "w") as f:
                 f.write("mine")
-            check(ocrbench.reference(got[0], pages, rendered) == ("mine", "your doc.p1.ref.md"),
+            check(ocr_compare.reference(got[0], pages, rendered) == ("mine", "your doc.p1.ref.md"),
                   "your own text does not come before the PDF's")
         finally:
             os.environ["PATH"] = old
@@ -557,22 +557,22 @@ def drafts():
     try:
         with tempfile.TemporaryDirectory() as tmp:
             png(os.path.join(tmp, "p.png"))
-            page = ocrbench.Page("p", os.path.join(tmp, "p.png"), os.path.join(tmp, "p.png"))
-            os.environ["OCRBENCH_CHECK_KEY"] = "sk-check"
-            path = ocrbench.draft(page, tmp, "http://127.0.0.1:%d/v1" % srv.server_port, "big-model",
-                                  "OCRBENCH_CHECK_KEY")
+            page = ocr_compare.Page("p", os.path.join(tmp, "p.png"), os.path.join(tmp, "p.png"))
+            os.environ["OCR_COMPARE_CHECK_KEY"] = "sk-check"
+            path = ocr_compare.draft(page, tmp, "http://127.0.0.1:%d/v1" % srv.server_port, "big-model",
+                                     "OCR_COMPARE_CHECK_KEY")
             parts = got.get("body", {}).get("messages", [{}])[0].get("content", [])
             check(got.get("path") == "/v1/chat/completions" and got.get("auth") == "Bearer sk-check"
                   and got["body"].get("model") == "big-model" and got["body"].get("temperature") == 0
                   and parts[0]["image_url"]["url"].startswith("data:image/png;base64,")
-                  and parts[1]["text"] == ocrbench.DRAFT_PROMPT, "the draft request: %r" % got)
-            text, src = ocrbench.reference(page, tmp, tmp)
+                  and parts[1]["text"] == ocr_compare.DRAFT_PROMPT, "the draft request: %r" % got)
+            text, src = ocr_compare.reference(page, tmp, tmp)
             check(path and src == "draft by big-model" and ocrscore.plain(text) == "Drafted text",
                   "the draft read back: %r, %r" % (src, text))
-            line = ocrbench.ref_line([page], {"p": (text, src)})
+            line = ocr_compare.ref_line([page], {"p": (text, src)})
             check("agreement with that model, its mistakes included" in line, "the draft's warning: " + line)
     finally:
-        os.environ.pop("OCRBENCH_CHECK_KEY", None)
+        os.environ.pop("OCR_COMPARE_CHECK_KEY", None)
         srv.shutdown()
         urllib.request.install_opener(None)
 
@@ -598,7 +598,7 @@ def main():
     t0 = time.time()
     names = goldens(write)
     if write:
-        print("ocrbenchcheck: wrote %d plain texts in %s" % (len(names), FIX))
+        print("ocrcomparecheck: wrote %d plain texts in %s" % (len(names), FIX))
         return 0
     same_page()
     rules()
@@ -609,7 +609,7 @@ def main():
     drafts()
     report_diff()
     command()
-    print("ocrbenchcheck: %d of %d checks pass (%d answers, %d rules) in %.1f s"
+    print("ocrcomparecheck: %d of %d checks pass (%d answers, %d rules) in %.1f s"
           % (checks - bad, checks, len(names), len(CASES), time.time() - t0))
     return 1 if bad else 0
 
