@@ -325,7 +325,8 @@ static void usage(void) {
 "              Needs a file converted with its vision tower (Qwen3.5,\n"
 "              Gemma 4 E2B and E4B, LFM2.5-VL, North-Micro-Vision).\n"
 "              An image with no prompt is asked the file's own question\n"
-"              when it has one (an OCR model's: read the page).\n"
+"              when it has one, or sent alone where that is how its card\n"
+"              asks (an OCR model's: read the page).\n"
 "  --image-tokens N  the most tokens one image becomes (default: the file's,\n"
 "              v.max_tokens). More reads finer text and costs encode time\n"
 "              that grows faster than N; fewer is quicker\n"
@@ -678,14 +679,15 @@ static void load(pn_model *m, pn_ctx **c, const opts *o, int need) {
 
 /* -------------------------------------------------------------- images -- */
 
-/* A user turn's content with its images: one placeholder each, ahead of the
- * text, which is where the model cards put them. The caller frees it. */
-/* The user turn: its pictures' markers, then its text, or with no text the
- * file's own question for a picture (image.prompt) when it has one. */
-static char *with_images(const pn_model *m, const char *text, int n_img) {
+/* A user turn's content: a placeholder for each picture, ahead of the text,
+ * which is where the model cards put them. With no text the pictures are
+ * asked `ask` where there is one: the file's own question for a picture
+ * (image.prompt) after a user who typed nothing, and nothing after an OCR
+ * task, whose prompt is sent as the card gives it, so an empty one sends the
+ * pictures alone. The caller frees it. */
+static char *with_images(const pn_model *m, const char *text, int n_img, const char *ask) {
     const char *mark = pn_chat_image_marker(m->chat_id);
     if (n_img && !mark) pn_die("%s's template has no images", m->hdr.name);
-    const char *ask = pn_model_meta(m, "image.prompt");
     if (n_img && !*text && ask) text = ask;
     size_t len = strlen(text) + (size_t)n_img * (mark ? strlen(mark) : 0) + 1;
     char *s = pn_alloc(len);
@@ -1007,8 +1009,18 @@ static void print_tasks(FILE *f, const pn_ocr *o) {
         fprintf(f, "  %-10s %-16s %s -> %s%s\n", t->id, t->label, pn_ocr_input_name(t->input),
                 pn_ocr_out_name(t->out),
                 t->slot == PN_OCR_FIELDS ? "; the prompt names its fields: \"date, total\""
-                : t->slot == PN_OCR_QUESTION ? "; the prompt is its question" : "");
+                : t->slot == PN_OCR_QUESTION ? "; the prompt is its question"
+                : !*t->prompt ? "; the picture alone, no text" : "");
     }
+}
+
+/* A picture sent with no text is a request this file knows: its own question
+ * for one (image.prompt, the Document prompt of Xiaomi-OCR-0 and OvisOCR3),
+ * or no words at all, where one of its tasks is the picture alone
+ * (LightOnOCR-3's transcription). Either way a page and no prompt is one
+ * answer, not a chat. */
+static int knows_bare(const pn_model *m) {
+    return pn_model_meta(m, "image.prompt") || pn_ocr_alone(m->ocr);
 }
 
 /* --task ID: an OCR file's prompt for one job (core/ocr.h), with `text`, the
@@ -1070,7 +1082,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
     char *task = o.task ? ocr_task(&m, &o, prompt, force_chat) : NULL;
     if (task) prompt = task;
     /* a page and no question, to a file that knows what a page is asking */
-    if (!prompt && !force_chat && o.images.n && pn_model_meta(&m, "image.prompt")) prompt = "";
+    if (!prompt && !force_chat && o.images.n && knows_bare(&m)) prompt = "";
     if (prompt || o.msgs) {
         const char *text = prompt;
         pn_chat *ch = NULL;
@@ -1083,7 +1095,8 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             pn_chat_set_thinking(ch, o.thinking);
             pn_chat_set_effort(ch, o.effort);
             if (o.system) pn_chat_add(ch, "system", o.system);
-            char *u = with_images(&m, prompt, o.images.n);
+            char *u = with_images(&m, prompt, o.images.n,
+                                  task ? NULL : pn_model_meta(&m, "image.prompt"));
             pn_chat_add(ch, "user", u);
             free(u);
             text = pn_chat_render(ch, 1);
@@ -1141,9 +1154,9 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             if (!pn_read_line(line, sizeof line)) break;
             size_t ln = strlen(line);
             while (ln && (line[ln - 1] == '\n' || line[ln - 1] == '\r')) line[--ln] = 0;
-            /* an empty line sends the pictures alone, when the file has a
-             * question for them */
-            if (!ln && !(o.images.n && pn_model_meta(&m, "image.prompt"))) continue;
+            /* an empty line sends the pictures alone, when the file knows
+             * what that asks */
+            if (!ln && !(o.images.n && knows_bare(&m))) continue;
             /* Slash commands. /new is the name most harnesses settled on;
              * /reset and /clear are accepted because the others use them. A
              * slash the table does not know is an error, not a prompt: a
@@ -1198,7 +1211,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
              * matters only for where that tail starts. */
             pn_chat_reset(ch);
             if (o.system) pn_chat_add(ch, "system", o.system);
-            char *u = with_images(&m, line, o.images.n);
+            char *u = with_images(&m, line, o.images.n, pn_model_meta(&m, "image.prompt"));
             pn_chat_add(ch, "user", u);
             free(u);
             const char *rendered = pn_chat_render(ch, 1);
@@ -1450,7 +1463,7 @@ static void bench_image(pn_model *m, pn_ctx *c, const char *path, FILE *tx, benc
         free(mark);
     } else {
         pn_chat *ch = pn_chat_new(m->chat_id);
-        char *u = with_images(m, "Describe this picture.", 1);
+        char *u = with_images(m, "Describe this picture.", 1, NULL);
         pn_chat_add(ch, "user", u);
         free(u);
         n = pn_tok_encode(m->tok, pn_chat_render(ch, 1), -1, toks, cap);
@@ -2016,7 +2029,7 @@ static int cmd_logits(int argc, char **argv) {
         } else {
             ch = pn_chat_new(m.chat_id);
             pn_chat_set_thinking(ch, o.thinking);
-            char *u = with_images(&m, prompt, il.n);
+            char *u = with_images(&m, prompt, il.n, pn_model_meta(&m, "image.prompt"));
             pn_chat_add(ch, "user", u);
             free(u);
         }

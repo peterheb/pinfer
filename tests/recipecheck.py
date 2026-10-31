@@ -28,17 +28,24 @@ cases; tests/decidecheck.c takes pn_decide_calibration through 40 more).
 With --ocr, Xiaomi-OCR-0's: its tasks (the ocr.tasks metadata, rewritten in
 place to the same length) truncated, not a list, empty, seventeen long, and
 with a task missing its prompt or carrying an unknown key, a bad input, out,
-slot or id, an id twice, a slot its prompt has no place for, a bare prompt
-and no slot, an escape in a label, a label too long and one nested; the
-small chat file is also refused tasks of its own, since it takes no images
-(tests/ocrcheck.c takes pn_ocr_parse through the rest). Standard library
-only; about a second on the desktop.
+slot or id, an id twice, a slot its prompt has no place for, an empty prompt
+where it has a slot, an empty bare prompt, a bare prompt and no slot, an
+escape in a label, a label too long and one nested; a task that sends the
+picture alone, its prompt empty, in a file that also asks such a picture its
+image.prompt, and LightOnOCR-3's tasks as the converter writes them
+(tools/pinfer_tools/gendefaults.py) refused beside that image.prompt and
+taken with it renamed away, pinfer info then listing them. OvisOCR3's are
+longer than Xiaomi's, so they cannot be written in its place; check-ocr loads
+them from their own file. The small chat file is also refused tasks of its
+own, since it takes no images (tests/ocrcheck.c takes pn_ocr_parse through
+the rest). Standard library only; about a second on the desktop.
 
     python3 tests/recipecheck.py models/smollm2-135m.pnf [--marked models/k2-type-0.9b.pnf]
         [--cohere models/north-micro-vision.pnf] [--lfm3vl models/lfm3-vl-2b.pnf]
         [--set models/d1-2b.pnf] [--ocr models/xiaomi-ocr-0.pnf] [--pinfer ./pinfer]
 """
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -116,6 +123,26 @@ def run(pinfer, f, cmd=("decide",)):
                           timeout=60)
 
 
+@contextlib.contextmanager
+def written(path, writes):
+    """The file with [(slot, bytes), ...] written over it, and its own bytes
+    put back after."""
+    origs = []
+    with open(path, "r+b") as g:
+        for at, raw in writes:
+            g.seek(at)
+            origs.append((at, g.read(len(raw))))
+            g.seek(at)
+            g.write(raw)
+    try:
+        yield
+    finally:
+        with open(path, "r+b") as g:
+            for at, raw in reversed(origs):
+                g.seek(at)
+                g.write(raw)
+
+
 def cases_on(path, pinfer, cases, label, cmd=("decide",)):
     """Each case: (name, slot, bytes to write there, wanted stderr text), or
     (name, [(slot, bytes), ...], wanted) for one that writes several; every
@@ -124,22 +151,27 @@ def cases_on(path, pinfer, cases, label, cmd=("decide",)):
     for case in cases:
         name, want = case[0], case[-1]
         writes = case[1] if len(case) == 3 else [(case[1], case[2])]
-        origs = []
-        with open(path, "r+b") as g:
-            for at, raw in writes:
-                g.seek(at)
-                origs.append((at, g.read(len(raw))))
-                g.seek(at)
-                g.write(raw)
-        r = run(pinfer, path, cmd)
+        with written(path, writes):
+            r = run(pinfer, path, cmd)
         if not (r.returncode != 0 and want in r.stderr):
             bad += 1
             print("FAIL %s %s: exit %d, stderr %r" % (label, name, r.returncode, r.stderr[-300:]))
-        with open(path, "r+b") as g:
-            for at, raw in reversed(origs):
-                g.seek(at)
-                g.write(raw)
     return bad
+
+
+def taken_on(path, pinfer, name, writes, lines, cmd=("info",)):
+    """The other side of cases_on: with [(slot, bytes), ...] written, the
+    file loads, `cmd` exits 0 and its stdout has each of `lines` whole. 0 if
+    so, else 1 and a FAIL line."""
+    with written(path, writes):
+        r = run(pinfer, path, cmd)
+    out = r.stdout.splitlines()
+    missing = [s for s in lines if s not in out]
+    if r.returncode == 0 and not missing:
+        return 0
+    print("FAIL taken %s: exit %d, missing %r, stderr %r"
+          % (name, r.returncode, missing, r.stderr[-300:]))
+    return 1
 
 
 def param(key, kind, raw):
@@ -186,6 +218,7 @@ def main():
         cases.append(("tasks in a text file", cv[0] - len("converted") - 1, b"ocr.tasks",
                       "ocr.tasks in a file that takes no images"))
     total = len(cases)
+    taken = taken_bad = 0   # the cases that must load, which taken_on runs
     with tempfile.TemporaryDirectory() as d:
         f = os.path.join(d, "m.pnf")
         shutil.copyfile(a.model, f)
@@ -419,12 +452,19 @@ def main():
                 ("an unknown key", *edit(2, prompt=None, prompts=tasks[2]["prompt"]),
                  'ocr.tasks: task 3: an unknown or repeated key "prompts"'),
                 ("input everywhere", *edit(1, input="everywhere"), "ocr.tasks: task 2: input is page or region"),
-                ("out html", *edit(2, out="html"), "ocr.tasks: task 3: out is markdown, text, table, latex or json"),
+                ("out html", *edit(2, out="html"),
+                 "ocr.tasks: task 3: out is markdown, text, table, latex, json, blocks or layout"),
+                ("out Layout", *edit(1, out="Layout"),
+                 "ocr.tasks: task 2: out is markdown, text, table, latex, json, blocks or layout"),
                 ("slot schema", *edit(4, slot="schema"), "ocr.tasks: task 5: slot is fields or question"),
                 ("an id with a capital", *edit(3, id="Formula"), "ocr.tasks: task 4: an id is 1 to 23 of a-z"),
                 ("one id twice", *edit(5, id="kie"), 'ocr.tasks: task 6: id "kie" is taken'),
                 ("a question slot and no {question}", *edit(5, prompt="What does it say?"),
                  "ocr.tasks: task 6: its prompt has no {question} for its slot"),
+                ("an empty prompt and a slot", *edit(5, prompt=""),
+                 "ocr.tasks: task 6: its prompt has no {question} for its slot"),
+                ("an empty bare prompt", *edit(4, bare=""),
+                 "ocr.tasks: task 5: a bare prompt is 1 to 8192 bytes"),
                 ("a bare prompt and no slot", *edit(1, bare="Read it."),
                  "ocr.tasks: task 2: a bare prompt is for a task with a slot"),
                 ("an escape in a label", *edit(1, label="Text\x1b[2J"),
@@ -432,10 +472,36 @@ def main():
                 ("a label of 48", *edit(1, label="L" * 48), "ocr.tasks: task 2: a label is 1 to 47 bytes"),
                 ("a label nested", *edit(1, label={"en": "Text"}), "nested deeper than 2"),
             ]
+            # A task whose prompt is empty sends the picture alone, which a
+            # client of serve sends as a picture and no text: in a file that
+            # asks such a picture its image.prompt, the task could not be
+            # sent at all (core/model.c). LightOnOCR-3's row is such a task,
+            # so beside Xiaomi's image.prompt it is refused, and with the key
+            # renamed away (the file then has none, as LightOnOCR-3's has
+            # none) it is taken and listed.
+            sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
+            from pinfer_tools import gendefaults
+            lighton = gendefaults.META["lightonocr"]["ocr.tasks"].encode()
+            alone = "ocr.tasks: the document task sends the picture alone"
+            oc += [
+                ("the page task's prompt empty, beside image.prompt", *edit(0, prompt=""), alone),
+                ("LightOnOCR-3's tasks beside image.prompt", *same(lighton), alone),
+            ]
             bad += cases_on(x, a.pinfer, oc, "ocr", tok)
             total += len(oc)
-    print("recipecheck: %d of %d refused at load" % (total - bad, total))
-    return 1 if bad else 0
+            ip = meta_value(x, "image.prompt")
+            if not ip:
+                print("FAIL %s carries no image.prompt" % a.ocr)
+                return 1
+            key_at = ip[0] - len("image.prompt") - 1
+            taken_bad += taken_on(x, a.pinfer, "LightOnOCR-3's tasks with no image.prompt",
+                                  [(key_at, b"image.prompX"), same(lighton)],
+                                  ["  document   Document         page -> markdown; the picture alone, no text",
+                                   "  layout     Layout           page -> blocks"])
+            taken += 1
+    print("recipecheck: %d of %d refused at load%s" % (total - bad, total,
+          ", %d of %d taken" % (taken - taken_bad, taken) if taken else ""))
+    return 1 if bad or taken_bad else 0
 
 
 if __name__ == "__main__":

@@ -769,50 +769,103 @@ check-smoke: pinfer
 	[ $$ran = 1 ] || echo "check: no chat model in $(MODELS) - skipping check-smoke"
 
 # An OCR file's own question for a page, its tasks and its tables' flag,
-# rendered and not run (no image is read): a page alone gets image.prompt,
-# from the command line and from a --messages turn of images alone
-# (pn_chat_content, which serve's turns go through too); a page with text
-# keeps its text; --task sends the card's prompt for a table, the schema for
-# the fields given (or the bare prompt for none) and the question with its
-# suffix, and refuses a task the file lacks (listing the ones it has), text
-# for a task that takes none, a question left out and a task with no
-# picture; and --tables takes html or otsl only. The rewrite itself is
-# otslcheck's, and filling a slot ocrcheck's.
-OCR_MODEL := xiaomi-ocr-0.pnf
+# rendered and not run (no image is read), for each OCR file that is in
+# $(MODELS); one that is not is skipped. Xiaomi-OCR-0: a page alone gets
+# image.prompt, from the command line and from a --messages turn of images
+# alone (pn_chat_content, which serve's turns go through too); a page with
+# text keeps its text; --task sends the card's prompt for a table, the schema
+# for the fields given (or the bare prompt for none) and the question with
+# its suffix, and refuses a task the file lacks (listing the ones it has),
+# text for a task that takes none, a question left out and a task with no
+# picture; and --tables takes html or otsl only. LightOnOCR-3: its Document
+# task, a page alone, and a turn of a picture and an empty text (what the
+# web page sends for that task) all send the picture with nothing after it,
+# Layout sends "grounding", and Document refuses text. OvisOCR3: a page alone
+# and its Document task send document_markdown, and Layout and Boxes only the
+# card's two JSON prompts; each is checked at both ends, and byte for byte
+# against the card's prompts/ where a checkpoint in HFDIRS has them. The
+# rewrite itself is otslcheck's, and filling a slot ocrcheck's.
+OCR_MODEL     := xiaomi-ocr-0.pnf
+LIGHTON_MODEL := lightonocr-3-0.8b.pnf
+OVIS_MODEL    := ovisocr3.pnf
 check-ocr: pinfer
-	@set -e; f="$(MODELS)/$(OCR_MODEL)"; \
-	if [ ! -f "$$f" ]; then echo "check-ocr: no $$f - skipping"; exit 0; fi; \
-	ask="Extract all information from the main body of the document image"; \
+	@set -e; ran=0; \
 	t() { ./pinfer "$$f" --image page.png --dump-prompt --task "$$@" 2>&1; }; \
-	t table | grep -q "<|vision_end|>Parse the table in the image into OTSL.<|im_end|>" || \
-	  { echo "check-ocr: --task table does not send the card's table prompt"; exit 1; }; \
-	m=`mktemp`; t kie " date，total , date," | sed -n '/schema:$$/,/<|im_end|>/p' > $$m; \
-	printf 'Please output the key information in JSON format according to the following schema:\n{\n    "date": "",\n    "total": ""\n}<|im_end|>\n' | cmp -s - $$m || \
-	  { rm -f $$m; echo "check-ocr: --task kie does not send json.dumps's schema"; exit 1; }; \
-	rm -f $$m; \
-	t kie | grep -q "<|vision_end|>Extract the key information from the document image as a JSON object." || \
-	  { echo "check-ocr: --task kie with no fields does not send the bare prompt"; exit 1; }; \
-	t ask "What is the total?" | grep -q "^Answer the question using a single word or phrase.<|im_end|>" || \
-	  { echo "check-ocr: --task ask does not send the question's suffix"; exit 1; }; \
-	for bad in "ask:the ask task needs a question" "table x:the table task takes no text" \
-	           "nope:  kie        Key information"; do \
-	  t $${bad%%:*} | grep -qF "$${bad#*:}" || { echo "check-ocr: --task $${bad%%:*} is not refused"; exit 1; }; \
-	done; \
-	./pinfer "$$f" --task table --dump-prompt 2>&1 | grep -q "reads a picture" || \
-	  { echo "check-ocr: --task with no picture is not refused"; exit 1; }; \
-	./pinfer info "$$f" | grep -q "^  ask        Ask " || \
-	  { echo "check-ocr: pinfer info does not list the tasks"; exit 1; }; \
-	./pinfer "$$f" --image page.png --dump-prompt | grep -q "<|vision_end|>$$ask" || \
-	  { echo "check-ocr: a page alone is not asked image.prompt"; exit 1; }; \
-	! ./pinfer "$$f" --image page.png "Read it." --dump-prompt | grep -q "$$ask" || \
-	  { echo "check-ocr: a page with text is asked image.prompt as well"; exit 1; }; \
-	m=`mktemp`; printf '[{"role":"user","content":[{"type":"image_url","image_url":{"url":"page.png"}}]}]' > $$m; \
-	./pinfer "$$f" --messages $$m --dump-prompt | grep -q "<|vision_end|>$$ask" || \
-	  { rm -f $$m; echo "check-ocr: a turn of images alone is not asked image.prompt"; exit 1; }; \
-	rm -f $$m; \
-	! ./pinfer "$$f" --tables csv --image page.png --dump-prompt >/dev/null 2>&1 || \
-	  { echo "check-ocr: --tables csv was taken"; exit 1; }; \
-	echo "check-ocr: ok"
+	f="$(MODELS)/$(OCR_MODEL)"; \
+	if [ -f "$$f" ]; then ran=1; \
+	  ask="Extract all information from the main body of the document image"; \
+	  t table | grep -q "<|vision_end|>Parse the table in the image into OTSL.<|im_end|>" || \
+	    { echo "check-ocr: --task table does not send the card's table prompt"; exit 1; }; \
+	  m=`mktemp`; t kie " date，total , date," | sed -n '/schema:$$/,/<|im_end|>/p' > $$m; \
+	  printf 'Please output the key information in JSON format according to the following schema:\n{\n    "date": "",\n    "total": ""\n}<|im_end|>\n' | cmp -s - $$m || \
+	    { rm -f $$m; echo "check-ocr: --task kie does not send json.dumps's schema"; exit 1; }; \
+	  rm -f $$m; \
+	  t kie | grep -q "<|vision_end|>Extract the key information from the document image as a JSON object." || \
+	    { echo "check-ocr: --task kie with no fields does not send the bare prompt"; exit 1; }; \
+	  t ask "What is the total?" | grep -q "^Answer the question using a single word or phrase.<|im_end|>" || \
+	    { echo "check-ocr: --task ask does not send the question's suffix"; exit 1; }; \
+	  for bad in "ask:the ask task needs a question" "table x:the table task takes no text" \
+	             "nope:  kie        Key information"; do \
+	    t $${bad%%:*} | grep -qF "$${bad#*:}" || { echo "check-ocr: --task $${bad%%:*} is not refused"; exit 1; }; \
+	  done; \
+	  ./pinfer "$$f" --task table --dump-prompt 2>&1 | grep -q "reads a picture" || \
+	    { echo "check-ocr: --task with no picture is not refused"; exit 1; }; \
+	  ./pinfer info "$$f" | grep -q "^  ask        Ask " || \
+	    { echo "check-ocr: pinfer info does not list the tasks"; exit 1; }; \
+	  ./pinfer "$$f" --image page.png --dump-prompt | grep -q "<|vision_end|>$$ask" || \
+	    { echo "check-ocr: a page alone is not asked image.prompt"; exit 1; }; \
+	  ! ./pinfer "$$f" --image page.png "Read it." --dump-prompt | grep -q "$$ask" || \
+	    { echo "check-ocr: a page with text is asked image.prompt as well"; exit 1; }; \
+	  m=`mktemp`; printf '[{"role":"user","content":[{"type":"image_url","image_url":{"url":"page.png"}}]}]' > $$m; \
+	  ./pinfer "$$f" --messages $$m --dump-prompt | grep -q "<|vision_end|>$$ask" || \
+	    { rm -f $$m; echo "check-ocr: a turn of images alone is not asked image.prompt"; exit 1; }; \
+	  rm -f $$m; \
+	  ! ./pinfer "$$f" --tables csv --image page.png --dump-prompt >/dev/null 2>&1 || \
+	    { echo "check-ocr: --tables csv was taken"; exit 1; }; \
+	else echo "check-ocr: no $$f - skipping it"; fi; \
+	f="$(MODELS)/$(LIGHTON_MODEL)"; \
+	if [ -f "$$f" ]; then ran=1; \
+	  t document | grep -q "<|vision_end|><|im_end|>" || \
+	    { echo "check-ocr: LightOnOCR-3's --task document does not send the picture alone"; exit 1; }; \
+	  t layout | grep -q "<|vision_end|>grounding<|im_end|>" || \
+	    { echo "check-ocr: LightOnOCR-3's --task layout does not send grounding"; exit 1; }; \
+	  t document "Read it." | grep -qF "the document task takes no text: it sends the picture alone" || \
+	    { echo "check-ocr: LightOnOCR-3's --task document is not refused text"; exit 1; }; \
+	  ./pinfer "$$f" --image page.png --dump-prompt </dev/null | grep -q "<|vision_end|><|im_end|>" || \
+	    { echo "check-ocr: LightOnOCR-3's page alone is not sent alone"; exit 1; }; \
+	  m=`mktemp`; printf '[{"role":"user","content":[{"type":"image_url","image_url":{"url":"page.png"}},{"type":"text","text":""}]}]' > $$m; \
+	  ./pinfer "$$f" --messages $$m --dump-prompt | grep -q "<|vision_end|><|im_end|>" || \
+	    { rm -f $$m; echo "check-ocr: LightOnOCR-3's picture and empty text is not the picture alone"; exit 1; }; \
+	  rm -f $$m; \
+	  ./pinfer info "$$f" | grep -q "^  layout     Layout           page -> blocks$$" || \
+	    { echo "check-ocr: pinfer info does not list LightOnOCR-3's tasks"; exit 1; }; \
+	else echo "check-ocr: no $$f - skipping it"; fi; \
+	f="$(MODELS)/$(OVIS_MODEL)"; \
+	if [ -f "$$f" ]; then ran=1; \
+	  md='<|vision_end|>Extract all readable content from the image .* without translation or paraphrasing\.<|im_end|>$$'; \
+	  t document | grep -q "$$md" || \
+	    { echo "check-ocr: OvisOCR3's --task document does not send document_markdown"; exit 1; }; \
+	  ./pinfer "$$f" --image page.png --dump-prompt | grep -q "$$md" || \
+	    { echo "check-ocr: OvisOCR3's page alone is not asked image.prompt"; exit 1; }; \
+	  t layout | grep -qxF '<|vision_start|><|image_pad|><|vision_end|>Analyze the document structure and extract text content. Return a single JSON array in natural reading order.' && \
+	  t layout | grep -qxF '4. Output must be strictly valid JSON. Properly escape quotes and special characters inside content.<|im_end|>' || \
+	    { echo "check-ocr: OvisOCR3's --task layout does not send document_structured"; exit 1; }; \
+	  t boxes | grep -qxF '<|vision_start|><|image_pad|><|vision_end|>Analyze the document structure and return a single JSON array in natural reading order.' && \
+	  t boxes | grep -q '"vision_footnote"]\.<|im_end|>$$' || \
+	    { echo "check-ocr: OvisOCR3's --task boxes does not send document_layout"; exit 1; }; \
+	  hf=""; for d in $(HFDIRS); do [ -d "$$d/OvisOCR3/prompts" ] && hf="$$d/OvisOCR3/prompts" && break; done; \
+	  if [ -n "$$hf" ]; then m=`mktemp`; \
+	    for p in document:document_markdown layout:document_structured boxes:document_layout; do \
+	      { printf '<|vision_start|><|image_pad|><|vision_end|>'; cat "$$hf/$${p#*:}.txt"; printf '<|im_end|>\n'; } > $$m; \
+	      ./pinfer "$$f" --image page.png --dump-prompt --task $${p%%:*} 2>/dev/null | \
+	        sed -n '/<|vision_start|>/,$$p' | sed '/<|im_end|>/q' | cmp -s - $$m || \
+	        { rm -f $$m; echo "check-ocr: OvisOCR3's --task $${p%%:*} does not send $$hf/$${p#*:}.txt"; exit 1; }; \
+	    done; rm -f $$m; \
+	  else echo "check-ocr: no OvisOCR3 checkpoint in $(HFDIRS) - its prompts checked at their ends only"; fi; \
+	  ./pinfer info "$$f" | grep -q "^  boxes      Boxes only       page -> layout$$" || \
+	    { echo "check-ocr: pinfer info does not list OvisOCR3's tasks"; exit 1; }; \
+	else echo "check-ocr: no $$f - skipping it"; fi; \
+	[ $$ran = 0 ] || echo "check-ocr: ok"
 
 # The files converted for something other than text, through tests/smoke.py,
 # which for them checks the refusals instead of the stop: chat, one answer,
@@ -831,7 +884,9 @@ check-ocr: pinfer
 # key/value heads, layer kinds, convolution, frames and merger, and with
 # d1-2B, one of its file into a bad set size, codes and picture cap and a
 # calibration that is missing, truncated, NaN, 1e999, 65 knots long or out of
-# order, and with Xiaomi-OCR-0, one of its file into malformed tasks.
+# order, and with Xiaomi-OCR-0, one of its file into malformed tasks, a task
+# of the picture alone beside its image.prompt, and LightOnOCR-3's tasks,
+# refused beside that image.prompt and taken without it.
 KIND_MODELS := embeddinggemma-2.pnf qwen3-embedding-0.6b.pnf qwen3-reranker-0.6b.pnf d1-3b.pnf \
                k2-type-0.9b.pnf d1-2b.pnf
 COHERE_MODEL := north-micro-vision.pnf

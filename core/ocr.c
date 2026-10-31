@@ -7,8 +7,10 @@
  * converter writes them into the file (tools/pinfer_tools/gendefaults.py), so
  * the command line's --task and a client of /v1/models offer them by name
  * instead of asking a user to retype them. A task also says what it reads, a
- * page or a region of one, and what it writes, which is how a client draws
- * the answer.
+ * page or a region of one, and what it writes (core/ocr.h), which is how a
+ * client draws the answer. A card can ask for a page with no words at all:
+ * LightOnOCR-3's transcription is the picture sent alone, a task whose prompt
+ * is empty.
  *
  * The metadata is file-derived input (docs/MEMORY_SAFETY.md): strict JSON,
  * every key known, every enum one of its names, every string bounded, and
@@ -25,12 +27,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* A prompt or a bare prompt, in bytes. The longest a card gives, Xiaomi's
- * page prompt, is 309. */
+/* A prompt or a bare prompt, in bytes. The longest a card gives, OvisOCR3's
+ * prompts/document_structured.txt, is 1110 (Xiaomi-OCR-0's page prompt 309). */
 #define PROMPT_MAX 8192
 
 static const char *const INPUTS[] = { "page", "region" };
-static const char *const OUTS[]   = { "markdown", "text", "table", "latex", "json" };
+static const char *const OUTS[]   = { "markdown", "text", "table", "latex", "json",
+                                      "blocks", "layout" };
 static const char *const SLOTS[]  = { NULL, "fields", "question" };
 static const char *const MARKS[]  = { NULL, "{fields}", "{question}" };   /* where a slot goes */
 
@@ -64,10 +67,12 @@ static int plain(const char *s, int nl) {
     return 1;
 }
 
-/* a prompt or a bare prompt */
-static int text_ok(const char *s) {
+/* A prompt, at least `least` bytes: 0 for a task's prompt, which a task with
+ * no slot may leave empty to send the picture alone (a slot's prompt holds
+ * its mark), and 1 for a bare prompt, which stands in for a filled slot. */
+static int text_ok(const char *s, size_t least) {
     size_t n = strlen(s);
-    return n && n <= PROMPT_MAX && plain(s, 1);
+    return n >= least && n <= PROMPT_MAX && plain(s, 1);
 }
 
 static char *dup(const char *s) {
@@ -107,13 +112,17 @@ static int task(pn_json_doc *d, pn_json_node *v, pn_ocr *o, char *why, size_t wh
     if ((t->input = lookup(s[K_INPUT], INPUTS, COUNT(INPUTS))) < 0)
         return fail(why, why_n, "task %d: input is page or region", n);
     if ((t->out = lookup(s[K_OUT], OUTS, COUNT(OUTS))) < 0)
-        return fail(why, why_n, "task %d: out is markdown, text, table, latex or json", n);
+        return fail(why, why_n, "task %d: out is markdown, text, table, latex, json, blocks "
+                    "or layout", n);
     t->slot = PN_OCR_NO_SLOT;
     if (s[K_SLOT] && (t->slot = lookup(s[K_SLOT], SLOTS, COUNT(SLOTS))) < 0)
         return fail(why, why_n, "task %d: slot is fields or question", n);
-    if (!text_ok(s[K_PROMPT]) || (s[K_BARE] && !text_ok(s[K_BARE])))
-        return fail(why, why_n, "task %d: a prompt is 1 to %d bytes and no control characters "
-                    "but tab and newline", n, PROMPT_MAX);
+    if (!text_ok(s[K_PROMPT], 0))
+        return fail(why, why_n, "task %d: a prompt is at most %d bytes and no control "
+                    "characters but tab and newline", n, PROMPT_MAX);
+    if (s[K_BARE] && !text_ok(s[K_BARE], 1))
+        return fail(why, why_n, "task %d: a bare prompt is 1 to %d bytes and no control "
+                    "characters but tab and newline", n, PROMPT_MAX);
     if (t->slot && !strstr(s[K_PROMPT], MARKS[t->slot]))
         return fail(why, why_n, "task %d: its prompt has no %s for its slot", n, MARKS[t->slot]);
     if (s[K_BARE] && !t->slot)
@@ -165,6 +174,12 @@ const pn_ocr_task *pn_ocr_find(const pn_ocr *o, const char *id) {
 const char *pn_ocr_input_name(int input) { return input >= 0 && input < COUNT(INPUTS) ? INPUTS[input] : NULL; }
 const char *pn_ocr_out_name(int out)     { return out >= 0 && out < COUNT(OUTS) ? OUTS[out] : NULL; }
 const char *pn_ocr_slot_name(int slot)   { return slot >= 0 && slot < COUNT(SLOTS) ? SLOTS[slot] : NULL; }
+
+const pn_ocr_task *pn_ocr_alone(const pn_ocr *o) {
+    for (int i = 0; o && i < o->n; i++)
+        if (!*o->t[i].prompt) return &o->t[i];
+    return NULL;
+}
 
 /* ------------------------------------------------------------- a slot -- */
 
@@ -234,7 +249,8 @@ char *pn_ocr_prompt(const pn_ocr_task *t, const char *text, char *why, size_t wh
     while (b > a && ws(b[-1])) b--;
     if (!t->slot) {
         if (a < b) {
-            fail(why, why_n, "the %s task takes no text: it sends the card's prompt", t->id);
+            fail(why, why_n, "the %s task takes no text: it sends %s", t->id,
+                 *t->prompt ? "the card's prompt" : "the picture alone");
             return NULL;
         }
         return dup(t->prompt);

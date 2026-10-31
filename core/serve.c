@@ -2395,9 +2395,12 @@ static void route(server *sv, int fd, char *rq, size_t body_off, size_t body_len
         /* An OCR file's tasks (core/ocr.h), for a client to offer by name:
          * each the card's prompt, what it reads and writes, and the slot a
          * user fills where it has one, which the client fills as
-         * pn_ocr_prompt does. "tables": "otsl" when the model writes its
-         * tables as OTSL, which an answer gets as HTML unless the request
-         * sends "tables": "otsl". */
+         * pn_ocr_prompt does. An empty prompt is the picture alone, sent
+         * with no text part or an empty one: the file then has no
+         * image.prompt to answer it with instead (core/model.c). "out" is
+         * the answer's form, which the server sends as the model writes it.
+         * "tables": "otsl" when the model writes its tables as OTSL, which
+         * an answer gets as HTML unless the request sends "tables": "otsl". */
         const pn_ocr *ocr = sv->m->ocr;
         if (ocr) {
             const char *ft = pn_model_meta(sv->m, "out.tables");

@@ -1,9 +1,11 @@
 /* core/ocr.c with no model: the ocr.tasks parser against malformed lists,
- * every truncation and random mutations of a valid one, and the text each
- * kind of task sends against what Xiaomi-OCR-0's demo writes for the same
- * input (demo/server.py's build_task_prompt and the MCP server's
- * _schema_prompt: json.dumps(..., ensure_ascii=False, indent=4), whose
- * output for each case below was taken from Python 3).
+ * and every truncation and random mutations of each OCR file's own list
+ * (Xiaomi-OCR-0's, LightOnOCR-3's, OvisOCR3's); then the text each kind of
+ * task sends: nothing for a task that sends the picture alone, a card's
+ * prompt as it stands, braces and all, and a slot filled as Xiaomi-OCR-0's
+ * demo fills it (demo/server.py's build_task_prompt and the MCP server's
+ * _schema_prompt: json.dumps(..., ensure_ascii=False, indent=4), whose output
+ * for each case below was taken from Python 3).
  *
  *     ./tests/ocrcheck
  *
@@ -11,6 +13,7 @@
  * make stubbed, so `make check-md-sanitize` builds the same under
  * AddressSanitizer and UndefinedBehaviorSanitizer. */
 #include "ocr.h"
+#include "chat_tools.h"   /* pn_str, pn_dumps_str: OvisOCR3's list, as json.dumps writes it */
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -37,6 +40,110 @@ size_t pn_size_add(size_t a, size_t b, const char *what) {
 size_t pn_size_mul(size_t a, size_t b, const char *what) {
     if (b && a > (size_t)-1 / b) pn_die("%s: size overflow", what);
     return a * b;
+}
+
+/* ------------------------------------------------------- the lists -- */
+
+/* Xiaomi-OCR-0's six, as gendefaults.py writes them */
+static const char XIAOMI[] =
+    "[{\"id\":\"document\",\"label\":\"Document\",\"input\":\"page\",\"out\":\"markdown\","
+    "\"prompt\":\"Extract all information from the main body of the document image and represent it "
+    "in markdown format, ignoring headers and footers. Tables should be expressed in OTSL format, "
+    "formulas in the document should be represented using LATEX format, and the parsing should be "
+    "organized according to the reading order.\"},"
+    "{\"id\":\"text\",\"label\":\"Text\",\"input\":\"region\",\"out\":\"text\","
+    "\"prompt\":\"Extract the text in the image.\"},"
+    "{\"id\":\"table\",\"label\":\"Table\",\"input\":\"region\",\"out\":\"table\","
+    "\"prompt\":\"Parse the table in the image into OTSL.\"},"
+    "{\"id\":\"formula\",\"label\":\"Formula\",\"input\":\"region\",\"out\":\"latex\","
+    "\"prompt\":\"Identify the formula in the image and represent it using LATEX format.\"},"
+    "{\"id\":\"kie\",\"label\":\"Key information\",\"input\":\"page\",\"out\":\"json\",\"slot\":\"fields\","
+    "\"prompt\":\"Extract key information in the image\\n\\nPlease output the key information in JSON "
+    "format according to the following schema:\\n{fields}\","
+    "\"bare\":\"Extract the key information from the document image as a JSON object. Use concise "
+    "field names. Return JSON only; use an empty string for missing values.\"},"
+    "{\"id\":\"ask\",\"label\":\"Ask\",\"input\":\"page\",\"out\":\"text\",\"slot\":\"question\","
+    "\"prompt\":\"{question}\\nAnswer the question using a single word or phrase.\"}]";
+
+/* LightOnOCR-3's two, as gendefaults.py writes them: the Document task's
+ * prompt is empty, the picture alone, and Layout's is the one word its card
+ * gives for boxes */
+static const char LIGHTON[] =
+    "[{\"id\":\"document\",\"label\":\"Document\",\"input\":\"page\",\"out\":\"markdown\","
+    "\"prompt\":\"\"},"
+    "{\"id\":\"layout\",\"label\":\"Layout\",\"input\":\"page\",\"out\":\"blocks\","
+    "\"prompt\":\"grounding\"}]";
+
+/* OvisOCR3's three prompts, each its card's prompts/document_<mode>.txt
+ * byte for byte, as gendefaults.py has them: no newline at the end, and
+ * braces that are not a slot */
+static const char OVIS_MARKDOWN[] =
+    "Extract all readable content from the image in natural human reading order and "
+    "output the result as a single Markdown document. For charts or images, represent "
+    "them using an HTML image tag: <img src=\"images/bbox_{left}_{top}_{right}_{bottom}.jpg\" />, "
+    "where left, top, right, bottom are bounding box coordinates scaled to [0, 1000). "
+    "Format formulas as LaTeX. Format tables as HTML: <table>...</table>. Transcribe all "
+    "other text as standard Markdown. Preserve the original text without translation or "
+    "paraphrasing.";
+static const char OVIS_STRUCTURED[] =
+    "Analyze the document structure and extract text content. Return a single JSON array "
+    "in natural reading order.\n"
+    "\n"
+    "Each element follows this schema:\n"
+    "`{\"bbox\": [x_min, y_min, x_max, y_max], \"category\": \"string\", \"content\": \"string\"}`\n"
+    "\n"
+    "Rules:\n"
+    "1. The bbox coordinates are integers scaled to [0, 1000).\n"
+    "2. The category is exactly one of:\n"
+    "[\"abstract\", \"algorithm\", \"aside_text\", \"chart\", \"content\", \"display_formula\", "
+    "\"doc_title\", \"figure_title\", \"footer\", \"footer_image\", \"footnote\", "
+    "\"formula_number\", \"header\", \"header_image\", \"image\", \"inline_formula\", \"number\", "
+    "\"paragraph_title\", \"reference_content\", \"seal\", \"table\", \"text\", \"vertical_text\", "
+    "\"vision_footnote\"].\n"
+    "3. The content formatting depends on category:\n"
+    "- For \"footer_image\", \"header_image\", \"image\", or \"chart\": write as an HTML image "
+    "tag <img src=\"images/bbox_{x_min}_{y_min}_{x_max}_{y_max}.jpg\" />.\n"
+    "- For \"display_formula\" or \"inline_formula\": write in LaTeX.\n"
+    "- For \"table\": write as a standard HTML `<table>...</table>`.\n"
+    "- Otherwise: write in Markdown.\n"
+    "4. Output must be strictly valid JSON. Properly escape quotes and special "
+    "characters inside content.";
+static const char OVIS_LAYOUT[] =
+    "Analyze the document structure and return a single JSON array in natural reading "
+    "order.\n"
+    "\n"
+    "Each element follows this schema:\n"
+    "`{\"bbox\": [x_min, y_min, x_max, y_max], \"category\": \"string\"}`\n"
+    "\n"
+    "Rules:\n"
+    "1. The bbox coordinates are integers scaled to [0, 1000).\n"
+    "2. The category is exactly one of:\n"
+    "[\"abstract\", \"algorithm\", \"aside_text\", \"chart\", \"content\", \"display_formula\", "
+    "\"doc_title\", \"figure_title\", \"footer\", \"footer_image\", \"footnote\", "
+    "\"formula_number\", \"header\", \"header_image\", \"image\", \"inline_formula\", \"number\", "
+    "\"paragraph_title\", \"reference_content\", \"seal\", \"table\", \"text\", \"vertical_text\", "
+    "\"vision_footnote\"].";
+
+/* OvisOCR3's three as gendefaults.py writes them, json.dumps(...,
+ * ensure_ascii=False, separators=(",", ":")), whose string spelling
+ * pn_dumps_str is (core/chat_tools.c). The caller frees it. */
+static char *ovis_list(void) {
+    static const char *const key[5] = { "id", "label", "input", "out", "prompt" };
+    static const char *const row[3][5] = {
+        { "document", "Document", "page", "markdown", OVIS_MARKDOWN },
+        { "layout", "Layout", "page", "layout", OVIS_STRUCTURED },
+        { "boxes", "Boxes only", "page", "layout", OVIS_LAYOUT },
+    };
+    pn_str s = {0};
+    for (int i = 0; i < 3; i++)
+        for (int k = 0; k < 5; k++) {
+            pn_str_puts(&s, k ? "," : i ? "},{" : "[{");
+            pn_dumps_str(&s, key[k]);
+            pn_str_puts(&s, ":");
+            pn_dumps_str(&s, row[i][k]);
+        }
+    pn_str_puts(&s, "}]");
+    return s.p;
 }
 
 /* ------------------------------------------------------------ parsing -- */
@@ -70,6 +177,15 @@ static char *one(const char *id, const char *label, const char *prompt, const ch
     return s;
 }
 
+/* a list of one page task whose out is `out` */
+static char *with_out(const char *out) {
+    size_t n = strlen(out) + 96;
+    char *s = malloc(n);
+    snprintf(s, n, "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"page\",\"out\":\"%s\","
+                   "\"prompt\":\"p\"}]", out);
+    return s;
+}
+
 /* a list of n tasks, t0 to t<n-1> */
 static char *list_of(int n) {
     size_t cap = 8 + (size_t)n * 96;
@@ -87,54 +203,115 @@ static void case_free(const char *name, char *json, const char *want) {
     free(json);
 }
 
-/* Xiaomi-OCR-0's six, as gendefaults.py writes them */
-static const char XIAOMI[] =
-    "[{\"id\":\"document\",\"label\":\"Document\",\"input\":\"page\",\"out\":\"markdown\","
-    "\"prompt\":\"Extract all information from the main body of the document image and represent it "
-    "in markdown format, ignoring headers and footers. Tables should be expressed in OTSL format, "
-    "formulas in the document should be represented using LATEX format, and the parsing should be "
-    "organized according to the reading order.\"},"
-    "{\"id\":\"text\",\"label\":\"Text\",\"input\":\"region\",\"out\":\"text\","
-    "\"prompt\":\"Extract the text in the image.\"},"
-    "{\"id\":\"table\",\"label\":\"Table\",\"input\":\"region\",\"out\":\"table\","
-    "\"prompt\":\"Parse the table in the image into OTSL.\"},"
-    "{\"id\":\"formula\",\"label\":\"Formula\",\"input\":\"region\",\"out\":\"latex\","
-    "\"prompt\":\"Identify the formula in the image and represent it using LATEX format.\"},"
-    "{\"id\":\"kie\",\"label\":\"Key information\",\"input\":\"page\",\"out\":\"json\",\"slot\":\"fields\","
-    "\"prompt\":\"Extract key information in the image\\n\\nPlease output the key information in JSON "
-    "format according to the following schema:\\n{fields}\","
-    "\"bare\":\"Extract the key information from the document image as a JSON object. Use concise "
-    "field names. Return JSON only; use an empty string for missing values.\"},"
-    "{\"id\":\"ask\",\"label\":\"Ask\",\"input\":\"page\",\"out\":\"text\",\"slot\":\"question\","
-    "\"prompt\":\"{question}\\nAnswer the question using a single word or phrase.\"}]";
+/* s is not NULL and is `want` */
+static int is(const char *s, const char *want) { return s && !strcmp(s, want); }
 
-/* what a parse that succeeded must hold, whatever it was given */
+/* what a parse that succeeded must hold, whatever it was given: among the
+ * rest, a prompt that is empty only where there is no slot, a bare prompt
+ * that never is, and pn_ocr_alone naming the first empty prompt */
 static int sane(const pn_ocr *o) {
     if (o->n < 1 || o->n > PN_OCR_MAX) return 0;
+    const pn_ocr_task *alone = NULL;
     for (int i = 0; i < o->n; i++) {
         const pn_ocr_task *t = &o->t[i];
         size_t n = strlen(t->id);
         if (!n || strspn(t->id, "abcdefghijklmnopqrstuvwxyz0123456789_-") != n) return 0;
-        if (!*t->label || !t->prompt || !*t->prompt) return 0;
+        if (!*t->label || !t->prompt || strlen(t->prompt) > 8192) return 0;
         if (!pn_ocr_input_name(t->input) || !pn_ocr_out_name(t->out)) return 0;
         if (t->slot && !strstr(t->prompt, t->slot == PN_OCR_FIELDS ? "{fields}" : "{question}")) return 0;
-        if (t->bare && !t->slot) return 0;
+        if (t->bare && (!t->slot || !*t->bare || strlen(t->bare) > 8192)) return 0;
         if (pn_ocr_find(o, t->id) != t) return 0;
+        if (!*t->prompt && !alone) alone = t;
     }
-    return 1;
+    return pn_ocr_alone(o) == alone;
+}
+
+/* Every truncation of a valid list is refused, and stays in bounds. Then
+ * random mutations, a byte replaced by one JSON or a terminal cares about:
+ * each parse either fails or holds what a parse promises. */
+static void torture(const char *name, const char *json) {
+    pn_ocr o;
+    char why[256];
+    size_t n = strlen(json);
+    char *cut = malloc(n + 1);
+    int taken = 0;
+    for (size_t k = 0; k < n; k++) {
+        memcpy(cut, json, k);
+        cut[k] = 0;
+        if (!pn_ocr_parse(cut, &o, why, sizeof why)) { taken++; pn_ocr_free(&o); }
+    }
+    g_n++;
+    if (taken) { g_bad++; printf("FAIL %d truncations of %s were taken\n", taken, name); }
+
+    static const unsigned char pick[] = { '"', ',', ':', '{', '}', '[', ']', '\\', ' ', 'a', 'Z', '0',
+                                          0x1b, 0x7f, 0xc2, 0x9b, 0xef, 0x00, '\n', 'u' };
+    unsigned seed = 12345;
+    int insane = 0;
+    for (int i = 0; i < 20000; i++) {
+        memcpy(cut, json, n + 1);
+        for (int j = 0; j < 1 + i % 3; j++) {
+            seed = seed * 1103515245u + 12345u;
+            size_t at = (seed >> 8) % n;
+            seed = seed * 1103515245u + 12345u;
+            cut[at] = (char)pick[(seed >> 8) % sizeof pick];
+        }
+        if (!pn_ocr_parse(cut, &o, why, sizeof why)) {
+            if (!sane(&o)) insane++;
+            pn_ocr_free(&o);
+        }
+    }
+    g_n++;
+    if (insane) { g_bad++; printf("FAIL %d mutations of %s parsed to tasks that break the promise\n", insane, name); }
+    free(cut);
 }
 
 static void parsing(void) {
-    parse_case("Xiaomi's six", XIAOMI, NULL);
     pn_ocr o;
     char why[256];
+    parse_case("Xiaomi's six", XIAOMI, NULL);
     if (pn_ocr_parse(XIAOMI, &o, why, sizeof why) || o.n != 6 || !sane(&o)
         || o.t[4].slot != PN_OCR_FIELDS || !o.t[4].bare || o.t[5].slot != PN_OCR_QUESTION
         || o.t[5].bare || o.t[1].input != PN_OCR_REGION || o.t[2].out != PN_OCR_TABLE
         || strcmp(o.t[4].label, "Key information") || pn_ocr_find(&o, "kie") != &o.t[4]
-        || pn_ocr_find(&o, "nope")) {
+        || pn_ocr_find(&o, "nope") || pn_ocr_alone(&o)) {
         g_bad++;
         printf("FAIL Xiaomi's six read back wrong\n");
+    }
+    g_n++;
+    pn_ocr_free(&o);
+
+    parse_case("LightOn's two", LIGHTON, NULL);
+    if (pn_ocr_parse(LIGHTON, &o, why, sizeof why) || o.n != 2 || !sane(&o)
+        || *o.t[0].prompt || o.t[0].out != PN_OCR_MARKDOWN || o.t[0].slot || o.t[0].bare
+        || pn_ocr_alone(&o) != &o.t[0] || strcmp(o.t[1].prompt, "grounding")
+        || o.t[1].out != PN_OCR_BLOCKS || o.t[1].input != PN_OCR_PAGE
+        || pn_ocr_find(&o, "layout") != &o.t[1]) {
+        g_bad++;
+        printf("FAIL LightOn's two read back wrong\n");
+    }
+    g_n++;
+    pn_ocr_free(&o);
+
+    char *ovis = ovis_list();
+    parse_case("Ovis's three", ovis, NULL);
+    if (pn_ocr_parse(ovis, &o, why, sizeof why) || o.n != 3 || !sane(&o) || pn_ocr_alone(&o)
+        || o.t[0].out != PN_OCR_MARKDOWN || o.t[1].out != PN_OCR_LAYOUT
+        || o.t[2].out != PN_OCR_LAYOUT || strcmp(o.t[0].prompt, OVIS_MARKDOWN)
+        || strcmp(o.t[1].prompt, OVIS_STRUCTURED) || strcmp(o.t[2].prompt, OVIS_LAYOUT)
+        || strcmp(o.t[2].label, "Boxes only") || o.t[1].slot || o.t[2].slot) {
+        g_bad++;
+        printf("FAIL Ovis's three read back wrong\n");
+    }
+    g_n++;
+    pn_ocr_free(&o);
+
+    /* Two tasks that send the picture alone are taken, and the first is the
+     * one a picture with no text is (a page's beside a region's, say). */
+    const char *two = "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"page\",\"out\":\"markdown\",\"prompt\":\"\"},"
+                      "{\"id\":\"b\",\"label\":\"B\",\"input\":\"region\",\"out\":\"text\",\"prompt\":\"\"}]";
+    if (pn_ocr_parse(two, &o, why, sizeof why) || o.n != 2 || !sane(&o) || pn_ocr_alone(&o) != &o.t[0]) {
+        g_bad++;
+        printf("FAIL two pictures alone: %s\n", why);
     }
     g_n++;
     pn_ocr_free(&o);
@@ -156,14 +333,30 @@ static void parsing(void) {
               "task 1: an unknown or repeated key \"prompts\"");
     case_free("a repeated key", one("a", "A", "p", ",\"prompt\":\"q\""),
               "task 1: an unknown or repeated key \"prompt\"");
+    case_free("a repeated empty prompt", one("a", "A", "", ",\"prompt\":\"\""),
+              "task 1: an unknown or repeated key \"prompt\"");
     case_free("an unknown key with an escape in it", one("a", "A", "p", ",\"\\u001b[2J\":\"q\""),
               "an unknown or repeated key \"?\"");
     parse_case("a number for a label", "[{\"id\":\"a\",\"label\":1,\"input\":\"page\",\"out\":\"text\","
                "\"prompt\":\"p\"}]", "task 1: label is not a string");
+    parse_case("a null prompt", "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"page\",\"out\":\"text\","
+               "\"prompt\":null}]", "task 1: prompt is not a string");
     parse_case("input everywhere", "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"everywhere\","
                "\"out\":\"text\",\"prompt\":\"p\"}]", "task 1: input is page or region");
-    parse_case("out html", "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"page\",\"out\":\"html\","
-               "\"prompt\":\"p\"}]", "task 1: out is markdown, text, table, latex or json");
+
+    /* the out kinds by their exact names, LightOnOCR-3's blocks and
+     * OvisOCR3's layout among them, and nothing near one */
+    static const char OUT_WHY[] = "task 1: out is markdown, text, table, latex, json, blocks or layout";
+    case_free("out blocks", with_out("blocks"), NULL);
+    case_free("out layout", with_out("layout"), NULL);
+    case_free("out html", with_out("html"), OUT_WHY);
+    case_free("out Blocks", with_out("Blocks"), OUT_WHY);
+    case_free("out block", with_out("block"), OUT_WHY);
+    case_free("out layouts", with_out("layouts"), OUT_WHY);
+    case_free("out layout and a space", with_out("layout "), OUT_WHY);
+    case_free("out empty", with_out(""), OUT_WHY);
+    case_free("out blocks and a NUL", with_out("blocks\\u0000x"), "\\u0000");
+
     case_free("slot schema", one("a", "A", "{fields}", ",\"slot\":\"schema\""),
               "task 1: slot is fields or question");
     case_free("a question slot and no {question}", one("a", "A", "p", ",\"slot\":\"question\""),
@@ -173,7 +366,10 @@ static void parsing(void) {
     case_free("a bare prompt and no slot", one("a", "A", "p", ",\"bare\":\"q\""),
               "task 1: a bare prompt is for a task with a slot");
     case_free("an empty bare prompt", one("a", "A", "{question}", ",\"slot\":\"question\",\"bare\":\"\""),
-              "task 1: a prompt is 1 to 8192 bytes");
+              "task 1: a bare prompt is 1 to 8192 bytes");
+    case_free("an escape in a bare prompt",
+              one("a", "A", "{question}", ",\"slot\":\"question\",\"bare\":\"q\\u001b[2J\""),
+              "task 1: a bare prompt is 1 to 8192 bytes");
     case_free("a capital in an id", one("Table", "A", "p", ""), "task 1: an id is 1 to 23 of a-z");
     case_free("a space in an id", one("a b", "A", "p", ""), "task 1: an id is 1 to 23 of a-z");
     case_free("an empty id", one("", "A", "p", ""), "task 1: an id is 1 to 23 of a-z");
@@ -188,20 +384,35 @@ static void parsing(void) {
     case_free("U+00A0 in a label", one("a", "A\\u00a0B", "p", ""), NULL);
     case_free("CJK in a label", one("a", "\xe8\xa1\xa8\xe6\xa0\xbc", "p", ""), NULL);
     case_free("an escape in a prompt", one("a", "A", "p\\u001b[2J", ""),
-              "task 1: a prompt is 1 to 8192 bytes");
+              "task 1: a prompt is at most 8192 bytes");
     case_free("a carriage return in a prompt", one("a", "A", "p\\r", ""),
-              "task 1: a prompt is 1 to 8192 bytes");
+              "task 1: a prompt is at most 8192 bytes");
+    case_free("a lone escape for a prompt", one("a", "A", "\\u001b", ""),
+              "task 1: a prompt is at most 8192 bytes");
     case_free("a tab and a newline in a prompt", one("a", "A", "p\\tq\\nr", ""), NULL);
-    case_free("an empty prompt", one("a", "A", "", ""), "task 1: a prompt is 1 to 8192 bytes");
+
+    /* An empty prompt is the picture alone, for a task with no slot; with
+     * one, it has no place for the slot to go. */
+    case_free("an empty prompt", one("a", "A", "", ""), NULL);
+    case_free("an empty prompt with a fields slot", one("a", "A", "", ",\"slot\":\"fields\""),
+              "task 1: its prompt has no {fields} for its slot");
+    case_free("an empty prompt with a question slot and a bare prompt",
+              one("a", "A", "", ",\"slot\":\"question\",\"bare\":\"q\""),
+              "task 1: its prompt has no {question} for its slot");
+    case_free("an empty prompt and a bare prompt", one("a", "A", "", ",\"bare\":\"q\""),
+              "task 1: a bare prompt is for a task with a slot");
+    case_free("a prompt of white space", one("a", "A", " \\n", ""), NULL);
     parse_case("a NUL in a prompt", "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"page\",\"out\":\"text\","
                "\"prompt\":\"p\\u0000q\"}]", "\\u0000");
+    parse_case("a NUL for a prompt", "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"page\",\"out\":\"text\","
+               "\"prompt\":\"\\u0000\"}]", "\\u0000");
     parse_case("a lone surrogate", "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"page\",\"out\":\"text\","
                "\"prompt\":\"p\\ud800\"}]", "surrogate");
     parse_case("invalid UTF-8", "[{\"id\":\"a\",\"label\":\"A\xff\",\"input\":\"page\",\"out\":\"text\","
                "\"prompt\":\"p\"}]", "UTF-8");
 
     /* the bounds, at them and one past */
-    char *s;
+    char *s, *more = malloc(8300);
     case_free("an id of 23", one(s = run_of('a', 23), "A", "p", ""), NULL);
     free(s);
     case_free("an id of 24", one(s = run_of('a', 24), "A", "p", ""), "task 1: an id is 1 to 23");
@@ -212,43 +423,20 @@ static void parsing(void) {
     free(s);
     case_free("a prompt of 8192", one("a", "A", s = run_of('p', 8192), ""), NULL);
     free(s);
-    case_free("a prompt of 8193", one("a", "A", s = run_of('p', 8193), ""), "task 1: a prompt is 1 to 8192");
+    case_free("a prompt of 8193", one("a", "A", s = run_of('p', 8193), ""), "task 1: a prompt is at most 8192");
     free(s);
+    snprintf(more, 8300, ",\"slot\":\"question\",\"bare\":\"%s\"", s = run_of('b', 8192));
+    free(s);
+    case_free("a bare prompt of 8192", one("a", "A", "{question}", more), NULL);
+    snprintf(more, 8300, ",\"slot\":\"question\",\"bare\":\"%s\"", s = run_of('b', 8193));
+    free(s);
+    case_free("a bare prompt of 8193", one("a", "A", "{question}", more), "task 1: a bare prompt is 1 to 8192");
+    free(more);
 
-    /* every truncation of a valid list is refused, and stays in bounds */
-    size_t n = strlen(XIAOMI);
-    char *cut = malloc(n + 1);
-    int taken = 0;
-    for (size_t k = 0; k < n; k++) {
-        memcpy(cut, XIAOMI, k);
-        cut[k] = 0;
-        if (!pn_ocr_parse(cut, &o, why, sizeof why)) { taken++; pn_ocr_free(&o); }
-    }
-    g_n++;
-    if (taken) { g_bad++; printf("FAIL %d truncations of Xiaomi's six were taken\n", taken); }
-
-    /* random mutations: a byte replaced by one JSON or a terminal cares
-     * about. Each parse either fails or holds what a parse promises. */
-    static const unsigned char pick[] = { '"', ',', ':', '{', '}', '[', ']', '\\', ' ', 'a', 'Z', '0',
-                                          0x1b, 0x7f, 0xc2, 0x9b, 0xef, 0x00, '\n', 'u' };
-    unsigned seed = 12345;
-    int insane = 0;
-    for (int i = 0; i < 20000; i++) {
-        memcpy(cut, XIAOMI, n + 1);
-        for (int j = 0; j < 1 + i % 3; j++) {
-            seed = seed * 1103515245u + 12345u;
-            size_t at = (seed >> 8) % n;
-            seed = seed * 1103515245u + 12345u;
-            cut[at] = (char)pick[(seed >> 8) % sizeof pick];
-        }
-        if (!pn_ocr_parse(cut, &o, why, sizeof why)) {
-            if (!sane(&o)) insane++;
-            pn_ocr_free(&o);
-        }
-    }
-    g_n++;
-    if (insane) { g_bad++; printf("FAIL %d mutations parsed to tasks that break the promise\n", insane); }
-    free(cut);
+    torture("Xiaomi's six", XIAOMI);
+    torture("LightOn's two", LIGHTON);
+    torture("Ovis's three", ovis);
+    free(ovis);
 }
 
 /* ------------------------------------------------------------- slots -- */
@@ -278,7 +466,8 @@ static void slots(void) {
     if (pn_ocr_parse(XIAOMI, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
     fill_case(&o, "table", "alone", NULL, "Parse the table in the image into OTSL.", NULL);
     fill_case(&o, "table", "with white space", " \t\n", "Parse the table in the image into OTSL.", NULL);
-    fill_case(&o, "table", "with text", "and the caption", NULL, "the table task takes no text");
+    fill_case(&o, "table", "with text", "and the caption", NULL,
+              "the table task takes no text: it sends the card's prompt");
 
     /* each schema below is Python's json.dumps of the dict the demo builds */
     fill_case(&o, "kie", "two fields", "date, total",
@@ -303,6 +492,30 @@ static void slots(void) {
     fill_case(&o, "ask", "nothing", NULL, NULL, "the ask task needs a question");
     pn_ocr_free(&o);
 
+    /* LightOnOCR-3's: nothing at all for the page, which the picture then
+     * carries alone, and the one word that asks for its boxes */
+    if (pn_ocr_parse(LIGHTON, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
+    fill_case(&o, "document", "alone", NULL, "", NULL);
+    fill_case(&o, "document", "with nothing typed", "", "", NULL);
+    fill_case(&o, "document", "with white space", " \r\n\t\v\f", "", NULL);
+    fill_case(&o, "document", "with text", "Read the page.", NULL,
+              "the document task takes no text: it sends the picture alone");
+    fill_case(&o, "layout", "alone", NULL, "grounding", NULL);
+    fill_case(&o, "layout", "with text", "boxes", NULL,
+              "the layout task takes no text: it sends the card's prompt");
+    pn_ocr_free(&o);
+
+    /* OvisOCR3's: each card prompt as it stands, its braces not a slot and
+     * its last line with no newline after it */
+    char *ovis = ovis_list();
+    if (pn_ocr_parse(ovis, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); free(ovis); return; }
+    fill_case(&o, "document", "alone", NULL, OVIS_MARKDOWN, NULL);
+    fill_case(&o, "layout", "alone", NULL, OVIS_STRUCTURED, NULL);
+    fill_case(&o, "boxes", "with a newline", "\n", OVIS_LAYOUT, NULL);
+    fill_case(&o, "boxes", "with a question", "{question}", NULL, "the boxes task takes no text");
+    pn_ocr_free(&o);
+    free(ovis);
+
     /* a slot written twice, and a fields slot with no bare prompt */
     const char *twice = "[{\"id\":\"q\",\"label\":\"Q\",\"input\":\"page\",\"out\":\"text\",\"slot\":\"question\","
                         "\"prompt\":\"{question} / {question}\"},"
@@ -319,8 +532,11 @@ static void slots(void) {
 int main(void) {
     parsing();
     slots();
-    if (pn_ocr_input_name(2) || pn_ocr_out_name(-1) || pn_ocr_slot_name(PN_OCR_NO_SLOT)
-        || strcmp(pn_ocr_slot_name(PN_OCR_QUESTION), "question")) {
+    if (pn_ocr_input_name(2) || pn_ocr_out_name(-1) || pn_ocr_out_name(PN_OCR_LAYOUT + 1)
+        || !is(pn_ocr_out_name(PN_OCR_MARKDOWN), "markdown") || !is(pn_ocr_out_name(PN_OCR_JSON), "json")
+        || !is(pn_ocr_out_name(PN_OCR_BLOCKS), "blocks") || !is(pn_ocr_out_name(PN_OCR_LAYOUT), "layout")
+        || pn_ocr_slot_name(PN_OCR_NO_SLOT) || !is(pn_ocr_slot_name(PN_OCR_QUESTION), "question")
+        || pn_ocr_alone(NULL)) {
         g_bad++;
         printf("FAIL the names of the enums\n");
     }

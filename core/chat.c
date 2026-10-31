@@ -181,7 +181,9 @@ const char *pn_chat_image_marker(uint32_t chat_id) {
 
 /* A user message of pictures and no text gets image_prompt as its text, when
  * the file carries one (image.prompt): an OCR model's card prompt, which is
- * the question a bare page is asking. */
+ * the question a bare page is asking. An empty text part is no text, so a
+ * client sending an OCR task whose prompt is empty, the picture alone, sends
+ * just that: a file with such a task carries no image.prompt (core/model.c). */
 char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
                       pn_json_node *content, const char **urls, int max_urls,
                       int *n_urls, const char *image_prompt, const char **why) {
