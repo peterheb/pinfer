@@ -89,6 +89,33 @@ so on a quantised file the follow-up is held to the same answer within 0.25
 of a logprob rather than to the bit (text only, gemma-4-e2b.pnf: -0.834
 against -0.872; the f32 file agrees to the last place shown).
 
+## OCR scores: numpy, and no model
+
+**`ocrbenchcheck.py`** — what `pinfer-tools ocrbench` measures
+(`tools/pinfer_tools/ocrscore.py`). `ocrbench/*.md` are real answers,
+unedited: one olmOCR-bench table page as LightOnOCR-3 transcribes it and as
+its grounding writes it, as OvisOCR3 writes it in Markdown and in its JSON
+layout, and as Xiaomi-OCR-0 writes it with its tables rewritten as HTML; an
+arXiv page with `$ $` and with `\( \)`; and a Chinese OmniDocBench page. Each
+`.txt` beside one is the plain text the normalizer makes of it, read when it
+was written; `--golden` rewrites them, and the diff is the review. Beyond the
+texts: the five forms of the table page come out as one (Ovis's Markdown and
+its JSON to the character), the arXiv page's two forms within a CER of 0.01,
+and 25 rules one line each (a numbered list keeps its numbers, `$5 and $6`
+stays prices, Hangul keeps its spaces). The distance against known pairs
+(kitten and sitting are 3 edits), 300 random pairs against a plain DP, and
+two 10,000-character pages whose distance is exact by construction (50
+deletions, 40 insertions); word F1; the paired t against the bake-off
+scorer's own formula; `ocrbench/odbref.py`'s reading order, truncation
+merges and furniture on a made-up page; a PDF's pages and text layer
+through stand-ins for poppler's tools; a draft reference from a stub of an
+OpenAI-compatible endpoint on 127.0.0.1 (the request, the key from the named
+variable, the draft read back as a draft); and the command end to end against a
+stand-in for pinfer: the run, `scores.tsv`, `report.html` whole in one file,
+a rerun that calls nothing, a reference added later that calls nothing, and
+new `PINFER_OPTS` that read every page again. `make check-ocrbench`, about
+2 s.
+
 ## The Python half: a model and the checkpoint it came from
 
 **`tokcheck.py`** — pinfer's tokenizer against the checkpoint's

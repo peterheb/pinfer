@@ -572,7 +572,7 @@ FULL ?=
 # check-probe times tokens of a few milliseconds, so it runs after both
 # streams, with nothing of the check's own beside it.
 CHECK_ENGINE := check-snap check-head check-json check-tools check-det check-smoke check-kind check-decide $(if $(FULL),check-win)
-CHECK_REST   := check-adapters check-python check-image check-ocr $(if $(FULL),,check-win)
+CHECK_REST   := check-adapters check-python check-image check-ocr check-ocrbench $(if $(FULL),,check-win)
 CHECK_BINS   := pinfer $(addprefix $(B)tests/,snapcheck$(EXE) headcheck$(EXE) jsoncheck$(EXE) toolcheck$(EXE) imagecheck$(EXE))
 SPARE_CPUS    = $(shell n=`getconf _NPROCESSORS_ONLN 2>/dev/null`; \
                   c=`cat /sys/devices/system/cpu/cpu*/topology/thread_siblings_list 2>/dev/null | sort -u | wc -l`; \
@@ -866,6 +866,20 @@ check-ocr: pinfer
 	    { echo "check-ocr: pinfer info does not list OvisOCR3's tasks"; exit 1; }; \
 	else echo "check-ocr: no $$f - skipping it"; fi; \
 	[ $$ran = 0 ] || echo "check-ocr: ok"
+
+# What `pinfer-tools ocrbench` measures, with no model (tests/ocrbenchcheck.py):
+# the plain text it scores, made from real answers of each kind (LightOnOCR-3
+# transcribing and grounding, OvisOCR3 in Markdown and in JSON, Xiaomi-OCR-0
+# with its tables in HTML) against tests/ocrbench's texts, one page in five
+# forms coming out as one, CER on known pairs and two 10,000-character pages,
+# word F1, the page-paired t, the OmniDocBench reference converter, PDFs and
+# a draft reference through stand-ins for poppler and an endpoint (on
+# 127.0.0.1), and the command end to end against a stand-in for pinfer. numpy
+# only; about 2 s.
+check-ocrbench:
+	@if ! command -v python3 >/dev/null 2>&1; then echo "check-ocrbench: no python3 - skipping"; exit 0; fi; \
+	if ! python3 -c 'import numpy' >/dev/null 2>&1; then echo "check-ocrbench: no numpy - skipping"; exit 0; fi; \
+	python3 tests/ocrbenchcheck.py
 
 # The files converted for something other than text, through tests/smoke.py,
 # which for them checks the refusals instead of the stop: chat, one answer,
@@ -1228,4 +1242,4 @@ clean:
 	rm -rf build
 
 -include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d $(B)tests/kref.d $(B)tests/kmodel.d)
-.PHONY: clean check check-full check-smoke check-args check-image check-vision check-vision-enc check-c check-md-sanitize check-decide check-decide-sanitize check-inline check-snap check-head check-json check-toolcheck check-tools check-det check-probe check-adapters check-kquant check-python check-native remote
+.PHONY: clean check check-full check-smoke check-args check-image check-vision check-vision-enc check-c check-md-sanitize check-decide check-decide-sanitize check-inline check-snap check-head check-json check-toolcheck check-tools check-det check-probe check-adapters check-kquant check-python check-ocrbench check-native remote

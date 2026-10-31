@@ -4215,6 +4215,60 @@ byte of a character with nothing after it. `serve` and the command line both
 write U+FFFD for it, so the answer is UTF-8 throughout; rerun, that page
 writes the same 2,674 tokens with the byte replaced.
 
+### Which OCR file reads your pages: `ocrbench`
+
+OCR files that score alike on a benchmark can still differ a lot on one kind
+of document (receipts, forms, handwriting, a newspaper's columns), and only
+you have yours. So `pinfer-tools ocrbench` sends a directory of your pages
+through every OCR file and scores what each one reads:
+
+    pinfer-tools ocrbench mypages/ models/
+
+Each page goes through each file as `pinfer FILE --image PAGE --task document`
+runs it, with the file's own prompt, sampling and image budget. One page goes
+through every file before the next starts, so a run stopped early has the
+same pages for all of them, and running the command again goes on from there.
+Pages are png and jpg, and PDFs when poppler's `pdftoppm` is installed (each
+page is drawn 2048 px on its long edge). A page is scored against, in this
+order:
+
+- the text you saved beside it as `PAGE.ref.md` or `PAGE.txt`;
+- a born-digital PDF's own text, read with `pdftotext`;
+- with `--reference-url` and `--reference-model` only, a draft from any
+  OpenAI-compatible endpoint (OpenRouter, or a bigger model on a `pinfer
+  serve`), saved as `PAGE.ref.md` for you to correct. Until you do, a score
+  against it measures agreement with that model, mistakes included.
+
+A page with no reference still shows how far the files' answers are from
+each other. Nothing reaches the network unless you pass `--reference-url`.
+
+Both sides are made plain text before anything is counted, so format is
+not: Markdown and HTML markup go (a table down to its cells' text), and so do
+a picture's placeholder or description, LaTeX's delimiters and the white
+space TeX ignores in math. Then come NFKC and one space for each run of white
+space, with none kept beside a CJK character. Per page that gives the CER
+(edit distance over the reference's length) and a word F1 that ignores order;
+a high F1 with a high CER is the same words read in another order. Per file:
+the means, with a page's CER counted at most 1, and the seconds a page.
+Between two files: the page-paired difference and its t, called real past
+|t| 2, and on fewer than about 60 pages past t's own 5% point (12.7 on two
+pages, 2.26 on ten), since few pages spread t wider. The command writes `scores.tsv`, a row for each page and file, and
+`report.html`, each page beside every answer as written, as scored and word
+by word against the reference, in one file that opens offline. At the Pi 5's
+two to three minutes a page (Xiaomi-OCR-0's table above), 20 pages through
+three files is about two and a half hours.
+
+To check the tool against a published benchmark's truth,
+`tests/ocrbench/odbref.py` writes OmniDocBench's ground truth as references,
+following the benchmark's own categories and reading order. On the layout
+trial's 40 OmniDocBench pages, OvisOCR3's JSON layout reads closer than
+LightOnOCR-3's grounding: CER 0.159 against 0.245 (t 2.66) and word F1 0.936
+against 0.876 (t 2.13). In English the gap is not real (0.122 against 0.161,
+t 1.27); in Chinese or mixed pages it is (0.179 against 0.291, t 2.40). That
+is the split the trial's box recall found. Left uncapped, one LightOn loop
+(CER 11.2 on a single page) holds the whole difference to t 1.25, which is
+why a page counts at most 1.
+
 ### d1-3B, a decision model: the spike
 
 Liquid AI's d1-3B (2026-10-07, licence lfm1.0) is LFM2.5-VL-3B
