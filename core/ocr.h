@@ -124,25 +124,44 @@ int pn_ocr_max_tokens(const pn_ocr_task *t);
  * task whose input is a page, a long edge under 2048 px is scaled up toward
  * 2048 by 2x at the most, so a 1024-px page is read as the same page at
  * 2048 would be and a 700-px one at 1400; for a region and for t NULL, a
- * picture that is no task's, 0 and 0, its own size. The command line takes
- * them for --task and for a page sent with no text, serve for a request
- * pn_ocr_asked resolves, and /v1/models lists them for the web page as
- * page_edge and page_scale. The measurements behind both are in core/ocr.c. */
+ * picture that is no task's, 0 and 0, its own size. The command line and
+ * serve take them for the task a request is (--task, pn_ocr_turn,
+ * pn_ocr_request), and /v1/models lists them for the web page as page_edge
+ * and page_scale. The measurements behind both are in core/ocr.c. */
 uint32_t pn_ocr_page_edge(const pn_ocr_task *t);
 uint32_t pn_ocr_page_scale(const pn_ocr_task *t);
 
 /* The task an OpenAI-style chat request asks for, `msgs` its messages: one
- * user turn, beside none but system turns, that holds one picture and for its
- * text a task's prompt, or no text, which asks the file's image_prompt or,
- * with none, sends the picture alone (pn_ocr_bare resolves all three). The
- * text is the turn's text parts joined, as pn_chat_content joins them for a
- * template that takes pictures. NULL for anything else: a conversation, a
- * turn with no picture or with two, or words of the client's own; o may be
+ * user turn, beside none but system turns, whose pictures and text are a
+ * task's (pn_ocr_turn). The text is the turn's text parts joined, as
+ * pn_chat_content joins them for a template that takes pictures. NULL for
+ * anything else: a conversation, or a turn that is no task's; o may be
  * NULL. serve caps such a request's answer (pn_ocr_max_tokens). */
 struct pn_json_doc;
 struct pn_json_node;
 const pn_ocr_task *pn_ocr_asked(const pn_ocr *o, struct pn_json_doc *d, struct pn_json_node *msgs,
                                 const char *image_prompt);
+
+/* The task one user turn is by what it holds: with one picture, the task
+ * whose prompt `text` is, byte for byte, or for no text (NULL or "") the
+ * one the file's image_prompt is or, with none, the picture alone
+ * (pn_ocr_bare); NULL for no picture or two, and for words of the client's
+ * own, a slot filled in among them. serve reads a request's turn with it
+ * (pn_ocr_asked) and the command line its prompt and --image, so the same
+ * request is the same task to both. */
+const pn_ocr_task *pn_ocr_turn(const pn_ocr *o, int pictures, const char *text, const char *image_prompt);
+
+/* The task a request to serve is, `root` its body: the one it names,
+ * "task": ID, a pinfer field beside "tables", as --task names one on the
+ * command line; else, null or absent, the one its messages ask
+ * (pn_ocr_asked), or none. 0 with *t that task or NULL. -1 with a sentence
+ * in `why`, a 400's, for a name that is not a string, or that `name`'s file
+ * lacks, which lists the tasks it has, or for any name when it has none
+ * this pinfer knows. `why` says the client's id back only where it is a
+ * name as the tasks' are, 1 to 23 of a-z, 0-9, _ and -, so it is safe to
+ * send as it stands. */
+int pn_ocr_request(const pn_ocr *o, const char *name, struct pn_json_doc *d, struct pn_json_node *root,
+                   const char *image_prompt, const pn_ocr_task **t, char *why, size_t why_n);
 
 /* The text a task sends, `text` filled into its slot by literal replacement,
  * since prompts contain braces. A question is trimmed and replaces every

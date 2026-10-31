@@ -965,6 +965,22 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     pn_json_node *tf = pn_json_get(&d, root, "tables");
     if (tf && (tf->kind != PNJ_STR || (strcmp(tf->v.str, "html") && strcmp(tf->v.str, "otsl"))))
         bad = "tables must be \"html\" or \"otsl\"";
+    /* The OCR task this request is (pn_ocr_request): the one it names,
+     * "task": ID, ours beside tables, as --task names one, which the web
+     * page sends for each listed task it runs; else one picture and a
+     * task's prompt, or the picture alone (pn_ocr_asked), as the command
+     * line reads its prompt too. A page task enlarges a small page (below), and
+     * a task's answer stops at its cap (further below). An id the file lacks
+     * is a 400 that lists its tasks. */
+    const pn_ocr_task *job = NULL;
+    int job_cap = 0;                    /* and its cap is this answer's */
+    char task_why[480];
+    if (!bad && pn_ocr_request(m->ocr, m->hdr.name, &d, root, pn_model_meta(m, "image.prompt"), &job,
+                               task_why, sizeof task_why)) {
+        /* the file's name is its own text and send_error does not escape */
+        for (char *q = task_why; *q; q++) if (*q == '"' || *q == '\\' || (unsigned char)*q < 0x20) *q = '?';
+        bad = task_why;
+    }
     char why[160];
     const char *loose = r.schema && r.strict ? pn_json_schema_check(&d, r.schema) : NULL;
     if (loose) {
@@ -1006,8 +1022,6 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     const char *urls[MAX_IMG];          /* the image parts, in prompt order */
     int n_urls = 0;
     char img_why[400];
-    const pn_ocr_task *job = NULL;      /* the OCR task this request is, if any */
-    int job_cap = 0;                    /* and its cap is this answer's */
     if (chat_mode) {
         ch = pn_chat_new(m->chat_id);
         pn_chat_set_thinking(ch, r.thinking);
@@ -1085,19 +1099,15 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         else
             pn_chat_add(ch, "user", pn_json_str(&d, root, "prompt", ""));
         text = pn_chat_render(ch, 1);
-        /* One picture and a task's prompt, or the picture alone, is that OCR
-         * task (pn_ocr_asked). A page task enlarges a small page (below,
-         * pn_ocr_page_edge and pn_ocr_page_scale), whatever else the request
-         * says. With no max_tokens its answer stops at the task's
-         * cap rather than at the end of the context; a -n given caps it
-         * instead, as the command line's -n does. */
-        if (!bad) job = pn_ocr_asked(m->ocr, &d, msgs, pn_model_meta(m, "image.prompt"));
-        if (job && !r.max_named && !sv->n_given) {
-            r.max_tok = pn_ocr_max_tokens(job);
-            job_cap = 1;
-        }
     } else {
         text = pn_json_str(&d, root, "prompt", "");
+    }
+    /* An OCR task's answer, with no max_tokens, stops at the task's cap
+     * rather than at the end of the context; a -n given caps it instead, as
+     * the command line's -n does. */
+    if (job && !r.max_named && !sv->n_given) {
+        r.max_tok = pn_ocr_max_tokens(job);
+        job_cap = 1;
     }
 
     /* Each image read and encoded, or found in the cache, before anything
@@ -2462,16 +2472,16 @@ static void route(server *sv, int fd, char *rq, size_t body_off, size_t body_len
                           pn_ocr_page_scale(page));
             sb_puts(&b, "}");
         }
-        /* An OCR file's tasks (core/ocr.h), for a client to offer by name:
-         * each the card's prompt, what it reads and writes, and the slot a
-         * user fills where it has one, which the client fills as
-         * pn_ocr_prompt does. An empty prompt is the picture alone, sent
-         * with no text part or an empty one: the file then has no
-         * image.prompt to answer it with instead (core/model.c). "out" is
-         * the answer's form, which the server sends as the model writes it,
-         * and "max_tokens" the task's cap (pn_ocr_max_tokens), which a
-         * request that names none has unless -n was given, and which the
-         * page sends with each run.
+        /* An OCR file's tasks (core/ocr.h), for a client to offer by name
+         * and to name in a request ("task": ID, pn_ocr_request): each the
+         * card's prompt, what it reads and writes, and the slot a user
+         * fills where it has one, which the client fills as pn_ocr_prompt
+         * does. An empty prompt is the picture alone, sent with no text
+         * part or an empty one: the file then has no image.prompt to answer
+         * it with instead (core/model.c). "out" is the answer's form, which
+         * the server sends as the model writes it, and "max_tokens" the
+         * task's cap (pn_ocr_max_tokens), which a request that names none
+         * has unless -n was given, and which the page sends with each run.
          * "tables": "otsl" when the model writes its tables as OTSL, which
          * an answer gets as HTML unless the request sends "tables": "otsl". */
         const pn_ocr *ocr = sv->m->ocr;
@@ -2595,7 +2605,9 @@ int pn_serve_main(int argc, char **argv) {
                         "layout and 6144 for the rest, which /v1/models lists with each task.\n"
                         "A task that reads a page enlarges one under 2048 px on its long\n"
                         "edge toward 2048, by 2x at the most, before --image-tokens holds\n"
-                        "it to the budget.\n"
+                        "it to the budget. A request names its task with \"task\": ID, an\n"
+                        "id /v1/models lists; one that names none is the task whose prompt\n"
+                        "it sends with one picture, or the picture alone's.\n"
                         "--no-cache prefills every request from zero instead of reusing the\n"
                         "prefix the context already holds.\n"
                         "--draft is prompt-lookup decoding, up to K tokens proposed per step\n"

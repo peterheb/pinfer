@@ -353,9 +353,40 @@ const pn_ocr_task *pn_ocr_asked(const pn_ocr *o, pn_json_doc *d, pn_json_node *m
         else
             pn_str_puts(&text, pn_json_str(d, part, "text", ""));
     }
-    const pn_ocr_task *t = pictures == 1 ? pn_ocr_bare(o, text.n ? text.p : image_prompt) : NULL;
+    const pn_ocr_task *t = pn_ocr_turn(o, pictures, text.p, image_prompt);
     pn_str_free(&text);
     return t;
+}
+
+const pn_ocr_task *pn_ocr_turn(const pn_ocr *o, int pictures, const char *text, const char *image_prompt) {
+    return pictures == 1 ? pn_ocr_bare(o, text && *text ? text : image_prompt) : NULL;
+}
+
+int pn_ocr_request(const pn_ocr *o, const char *name, pn_json_doc *d, pn_json_node *root,
+                   const char *image_prompt, const pn_ocr_task **t, char *why, size_t why_n) {
+    pn_json_node *v = pn_json_get(d, root, "task");
+    *t = NULL;
+    if (!v || v->kind == PNJ_NULL) {             /* null names none, as for tool_choice */
+        *t = pn_ocr_asked(o, d, pn_json_get(d, root, "messages"), image_prompt);
+        return 0;
+    }
+    if (v->kind != PNJ_STR) {
+        snprintf(why, why_n, "task must be a string, the id of one of %s's OCR tasks", name);
+        return -1;
+    }
+    if ((*t = pn_ocr_find(o, v->v.str))) return 0;
+    /* the id is the client's: said back where it is a name (is_name), which
+     * is safe to print, and not otherwise */
+    const char *id = is_name(v->v.str) ? v->v.str : "by that name";
+    if (!o || !o->n) {
+        snprintf(why, why_n, "%s has no OCR task this pinfer knows, so no task %s", name, id);
+        return -1;
+    }
+    /* the ids, as --task lists the tasks for an id the file lacks */
+    size_t k = (size_t)snprintf(why, why_n, "%s has no task %s; its tasks are", name, id);
+    for (int i = 0; i < o->n && k < why_n; i++)
+        k += (size_t)snprintf(why + k, why_n - k, "%s %s", i ? "," : "", o->t[i].id);
+    return -1;
 }
 
 /* ------------------------------------------------------------- a slot -- */

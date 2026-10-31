@@ -10,7 +10,9 @@
  * for each case below was taken from Python 3); the task a picture sent with
  * no text runs, whose out decides how a terminal shows it; each kind's cap
  * on an answer, and the task a request to serve asks for, whose cap its
- * answer gets when it names none; and last the floor, which requests enlarge
+ * answer gets when it names none: the one it names, "task", and else its
+ * one turn's, which is what the command line makes of the same prompt and
+ * picture; and last the floor, which requests enlarge
  * a small page, toward 2048 px by 2x at the most, and the grid that gives
  * under each file's budget.
  *
@@ -962,11 +964,185 @@ static void asked(void) {
     free(ovis);
 }
 
+/* ------------------------------------------------------ a named task -- */
+
+/* {"task": <task>, <extra> "messages": msgs}, task NULL for none; msgs freed */
+static char *request(const char *task, const char *extra, char *msgs) {
+    pn_str s = {0};
+    pn_str_puts(&s, "{");
+    if (task) { pn_str_puts(&s, "\"task\":"); pn_str_puts(&s, task); pn_str_puts(&s, ","); }
+    pn_str_puts(&s, extra);
+    pn_str_puts(&s, "\"messages\":");
+    pn_str_puts(&s, msgs);
+    pn_str_puts(&s, "}");
+    free(msgs);
+    return s.p;
+}
+
+/* The task request `body` is to serve, the file `name`'s (pn_ocr_request):
+ * `want`, or with `want_why` a 400 whose sentence is that. The parse takes
+ * body and frees it. */
+static void request_case(const char *what, const pn_ocr *o, const char *name, char *body,
+                         const pn_ocr_task *want, const char *want_why) {
+    pn_json_doc d = {0};
+    g_n++;
+    if (pn_json_parse(&d, body, 1) < 0) { g_bad++; printf("FAIL named %s: not JSON\n", what); pn_json_free(&d); return; }
+    const pn_ocr_task *got = NULL;
+    char why[480] = "";
+    int r = pn_ocr_request(o, name, &d, pn_json_root(&d), o ? XIAOMI_DOC : NULL, &got, why, sizeof why);
+    if (want_why ? r != -1 || got || strcmp(why, want_why) : r || got != want) {
+        g_bad++;
+        printf("FAIL named %s: %d, %s, \"%s\"\n", what, r, got ? got->id : "no task", why);
+    }
+    pn_json_free(&d);
+}
+
+/* A request names its task, "task": ID, as --task does and as the web page
+ * does for every task it runs: that task, whatever its messages ask, with
+ * max_tokens or none, in a conversation or with no picture; a region task
+ * named with a whole page is the region task, which reads the page at its
+ * own size. null or no name leaves it to pn_ocr_asked. An id the file
+ * lacks, or any for a file with none, or a name that is no string, is a
+ * 400, which lists the file's tasks and says the id back only where it is
+ * a name. */
+static void named(void) {
+    pn_ocr o;
+    char why[256];
+    if (pn_ocr_parse(XIAOMI, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
+    const pn_ocr_task *doc = pn_ocr_find(&o, "document"), *text = pn_ocr_find(&o, "text");
+    const pn_ocr_task *kie = pn_ocr_find(&o, "kie"), *ask = pn_ocr_find(&o, "ask");
+    const char *X = "Xiaomi-OCR-0";
+    const char *KIE_DATE = "Extract key information in the image\n\nPlease output the key information in JSON "
+                           "format according to the following schema:\n{\n    \"date\": \"\"\n}";
+    request_case("document, as the page sends it", &o, X, request("\"document\"", "", page_turn("", XIAOMI_DOC, "")),
+                 doc, NULL);
+    request_case("text, a region task, with a whole page and Document's prompt", &o, X,
+                 request("\"text\"", "", page_turn("", XIAOMI_DOC, "")), text, NULL);
+    request_case("kie, its fields filled", &o, X, request("\"kie\"", "", page_turn("", KIE_DATE, "")), kie, NULL);
+    request_case("ask, its question filled", &o, X, request("\"ask\"", "", page_turn("", "What is the total?\nAnswer "
+                 "the question using a single word or phrase.", "")), ask, NULL);
+    request_case("document with max_tokens", &o, X, request("\"document\"", "\"max_tokens\":100,",
+                 page_turn("", XIAOMI_DOC, "")), doc, NULL);
+    request_case("document in a conversation", &o, X, request("\"document\"", "", page_turn("{\"role\":\"user\","
+                 "\"content\":\"Hi\"},{\"role\":\"assistant\",\"content\":\"Hello.\"},", XIAOMI_DOC, "")), doc, NULL);
+    request_case("document with no picture", &o, X, request("\"document\"", "", strdup("[{\"role\":\"user\","
+                 "\"content\":\"Read it.\"}]")), doc, NULL);
+    request_case("document to /v1/completions, a prompt and no messages", &o, X,
+                 strdup("{\"task\":\"document\",\"prompt\":\"Read it.\"}"), doc, NULL);
+    request_case("null names none: Document's prompt", &o, X, request("null", "", page_turn("", XIAOMI_DOC, "")), doc,
+                 NULL);
+    request_case("null names none: words of the client's own", &o, X, request("null", "", page_turn("", "Read this.",
+                 "")), NULL, NULL);
+    request_case("no name: Document's prompt", &o, X, request(NULL, "", page_turn("", XIAOMI_DOC, "")), doc, NULL);
+    request_case("no name: kie's fields filled", &o, X, request(NULL, "", page_turn("", KIE_DATE, "")), NULL, NULL);
+    request_case("no name: the picture alone", &o, X, request(NULL, "", page_turn("", NULL, "")), doc, NULL);
+    const char *list = "; its tasks are document, text, table, formula, kie, ask";
+    char want[256];
+    snprintf(want, sizeof want, "Xiaomi-OCR-0 has no task chart%s", list);
+    request_case("an id the file lacks", &o, X, request("\"chart\"", "", page_turn("", XIAOMI_DOC, "")), NULL, want);
+    snprintf(want, sizeof want, "Xiaomi-OCR-0 has no task by that name%s", list);
+    request_case("an id that is no name, not said back", &o, X, request("\"doc\\\"ument\\\\\\n\"", "",
+                 page_turn("", XIAOMI_DOC, "")), NULL, want);
+    request_case("an id past 23 bytes", &o, X, request("\"document-document-docume\"", "", page_turn("", XIAOMI_DOC,
+                 "")), NULL, want);
+    request_case("an empty id", &o, X, request("\"\"", "", page_turn("", XIAOMI_DOC, "")), NULL, want);
+    request_case("an id in capitals", &o, X, request("\"Document\"", "", page_turn("", XIAOMI_DOC, "")), NULL, want);
+    static const char *not_strings[] = { "3", "true", "[\"document\"]", "{\"id\":\"document\"}" };
+    for (int i = 0; i < COUNT_OF(not_strings); i++)
+        request_case("a name that is no string", &o, X, request(not_strings[i], "", page_turn("", XIAOMI_DOC, "")),
+                     NULL, "task must be a string, the id of one of Xiaomi-OCR-0's OCR tasks");
+    request_case("a file with no tasks", NULL, "Qwen3.5-0.8B", request("\"document\"", "", page_turn("", XIAOMI_DOC,
+                 "")), NULL, "Qwen3.5-0.8B has no OCR task this pinfer knows, so no task document");
+    request_case("a file with no tasks, no name", NULL, "Qwen3.5-0.8B", request(NULL, "", page_turn("", XIAOMI_DOC,
+                 "")), NULL, NULL);
+    /* and the floor a named task gives: the region task named with a
+     * whole page reads it at its own size, kie and ask enlarge it */
+    g_n++;
+    if (pn_ocr_page_edge(text) || pn_ocr_page_edge(kie) != 2048 || pn_ocr_page_edge(ask) != 2048
+        || pn_ocr_page_scale(kie) != 2) {
+        g_bad++;
+        printf("FAIL named: text toward %u, kie %u, ask %u\n", pn_ocr_page_edge(text), pn_ocr_page_edge(kie),
+               pn_ocr_page_edge(ask));
+    }
+    pn_ocr_free(&o);
+}
+
+/* The command line's prompt and --image as one user turn to serve: what
+ * pn_ocr_turn makes of `pictures` and `text` (NULL for none) is `want`, and
+ * so is what pn_ocr_asked makes of the same turn as a request's messages,
+ * the pictures first and the text one part. */
+static void turn_case(const char *what, const pn_ocr *o, int pictures, const char *text, const char *image_prompt,
+                      const pn_ocr_task *want) {
+    pn_str s = {0};
+    pn_str_puts(&s, "[{\"role\":\"user\",\"content\":[");
+    for (int i = 0; i < pictures; i++) pn_str_puts(&s, i ? "," PIC : PIC);
+    if (text) {
+        pn_str_puts(&s, pictures ? ",{\"type\":\"text\",\"text\":" : "{\"type\":\"text\",\"text\":");
+        pn_dumps_str(&s, text);
+        pn_str_puts(&s, "}");
+    }
+    pn_str_puts(&s, "]}]");
+    pn_json_doc d = {0};
+    g_n++;
+    if (pn_json_parse(&d, s.p, 1) < 0) { g_bad++; printf("FAIL turn %s: not JSON\n", what); pn_json_free(&d); return; }
+    const pn_ocr_task *cli = pn_ocr_turn(o, pictures, text, image_prompt);
+    const pn_ocr_task *served = pn_ocr_asked(o, &d, pn_json_root(&d), image_prompt);
+    if (cli != want || served != want) {
+        g_bad++;
+        printf("FAIL turn %s: the command line's %s, serve's %s, not %s\n", what, cli ? cli->id : "none",
+               served ? served->id : "none", want ? want->id : "none");
+    }
+    pn_json_free(&d);
+}
+
+/* A prompt that is a task's own, byte for byte, with one picture, is that
+ * task on the command line as the same request is to serve: Document's
+ * prompt from --file, as a bake sends it, and a region task's, which reads
+ * the page at its own size. Not with a newline after it or a space before,
+ * not with two pictures or none, not a slot filled in or words of the
+ * client's own. An empty prompt is a picture with no text, the file's
+ * image.prompt's task, or the picture alone's. */
+static void turns(void) {
+    pn_ocr o;
+    char why[256];
+    if (pn_ocr_parse(XIAOMI, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
+    const pn_ocr_task *doc = pn_ocr_find(&o, "document"), *table = pn_ocr_find(&o, "table");
+    turn_case("Document's prompt", &o, 1, XIAOMI_DOC, XIAOMI_DOC, doc);
+    turn_case("Table's prompt, a region task's", &o, 1, TABLE, XIAOMI_DOC, table);
+    turn_case("Document's prompt and a newline, as a file may end", &o, 1, XIAOMI_DOC "\n", XIAOMI_DOC, NULL);
+    turn_case("a space and Document's prompt", &o, 1, " " XIAOMI_DOC, XIAOMI_DOC, NULL);
+    turn_case("Document's prompt, two pictures", &o, 2, XIAOMI_DOC, XIAOMI_DOC, NULL);
+    turn_case("Document's prompt, no picture", &o, 0, XIAOMI_DOC, XIAOMI_DOC, NULL);
+    turn_case("kie's fields filled", &o, 1, "Extract key information in the image\n\nPlease output the key "
+              "information in JSON format according to the following schema:\n{\n    \"date\": \"\"\n}", XIAOMI_DOC,
+              NULL);
+    turn_case("kie's prompt as the file has it, {fields} and all", &o, 1, pn_ocr_find(&o, "kie")->prompt, XIAOMI_DOC,
+              pn_ocr_find(&o, "kie"));
+    turn_case("words of the client's own", &o, 1, "What is this?", XIAOMI_DOC, NULL);
+    turn_case("an empty prompt, image.prompt's task", &o, 1, "", XIAOMI_DOC, doc);
+    turn_case("no prompt, image.prompt's task", &o, 1, NULL, XIAOMI_DOC, doc);
+    turn_case("an empty prompt, two pictures", &o, 2, "", XIAOMI_DOC, NULL);
+    pn_ocr_free(&o);
+
+    if (pn_ocr_parse(LIGHTON, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
+    turn_case("LightOn's empty prompt, the picture alone", &o, 1, "", NULL, pn_ocr_find(&o, "document"));
+    turn_case("LightOn's grounding", &o, 1, "grounding", NULL, pn_ocr_find(&o, "layout"));
+    pn_ocr_free(&o);
+
+    char *ovis = ovis_list();
+    if (pn_ocr_parse(ovis, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); free(ovis); return; }
+    turn_case("Ovis's Markdown prompt", &o, 1, OVIS_MARKDOWN, OVIS_MARKDOWN, pn_ocr_find(&o, "document"));
+    turn_case("Ovis's layout prompt", &o, 1, OVIS_STRUCTURED, OVIS_MARKDOWN, pn_ocr_find(&o, "layout"));
+    pn_ocr_free(&o);
+    free(ovis);
+}
+
 /* ---------------------------------------------------------- the floor -- */
 
-/* the edge a request to serve, `msgs`, reads its picture at is `want`: its
- * task's (pn_ocr_page_edge of pn_ocr_asked's), as handle_completion takes
- * it. The parse takes msgs and frees it. */
+/* a request to serve, `msgs`, enlarges a small page (`page`) or reads it at
+ * its own size: as its task, pn_ocr_asked's, says (pn_ocr_page_edge and
+ * pn_ocr_page_scale), as handle_completion takes it. The parse takes msgs
+ * and frees it. */
 static void edge_case(const char *name, const pn_ocr *o, char *msgs, const char *image_prompt,
                       int page) {
     pn_json_doc d = {0};
@@ -1221,6 +1397,8 @@ int main(void) {
     bare();
     caps();
     asked();
+    named();
+    turns();
     floor_requests();
     floor_grids();
     if (pn_ocr_input_name(2) || pn_ocr_out_name(-1) || pn_ocr_out_name(PN_OCR_LAYOUT + 1)

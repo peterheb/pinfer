@@ -322,6 +322,12 @@
 // among its stats. The picture lives only while the page is open (picOf), as
 // the chat's files do.
 //
+// A run of a listed task names it to the server ("task": ID, as --task
+// names one), so the server reads the picture and caps the answer as that
+// task's whatever its prompt holds: Ask's question and Key information's
+// fields among them. Custom names none, and is to the server the task whose
+// prompt it sends, if any (namedTask, taskOf).
+//
 // A run's image tokens are what its first token waits on, so the status line
 // gives them before it runs, counted as the engine counts them. A task that
 // reads a page enlarges one under 2048 px on its long edge toward 2048, by
@@ -422,17 +428,20 @@ function tokensOf(w, h, up) {
   const [W, H] = fit(...readSize(w, h, ...up), v);
   return W / v.multiple * (H / v.multiple);
 }
+// The task a run names to the server, a listed one, or null for Custom.
+const namedTask = c => tasks().find(t => t.id === c.task) || null;
+// The task a run is to the server, as pn_ocr_request reads a request: the
+// one it names, or with none the one whose prompt it sends, byte for byte.
+const taskOf = c => namedTask(c)
+  || (ocr && Array.isArray(ocr.tasks) ? ocr.tasks.find(t => t && t.prompt === c.prompt) : null) || null;
 // How the engine enlarges a run's picture, [edge, scale]: a page task's,
 // which /v1/models lists as page_edge and page_scale (core/ocr.c), and
-// [0, 0] for anything else or from a server that does not list both. Which
-// task a run is the server tells as it tells a task's cap, by the text sent:
-// the task whose prompt it is (pn_ocr_asked). So a region task, a slot
-// filled in (the run's own words) and your own prompt read the picture at
-// its own size, and a page task reads a box drawn on the page as it reads a
-// page, 2x at the most.
+// [0, 0] for anything else or from a server that does not list both. So a
+// region task and your own prompt read the picture at its own size, a page
+// task, Ask and Key information too, enlarges a small page, and a box drawn
+// on the page is read by a page task as it reads a page, 2x at the most.
 function enlargeOf(c) {
-  const v = model && model.vision, e = v && v.page_edge, k = v && v.page_scale;
-  const t = ocr && Array.isArray(ocr.tasks) ? ocr.tasks.find(t => t && t.prompt === c.prompt) : null;
+  const v = model && model.vision, e = v && v.page_edge, k = v && v.page_scale, t = taskOf(c);
   return Number.isInteger(e) && e > 0 && Number.isInteger(k) && k >= 2 && t && t.input === "page" ? [e, k] : [0, 0];
 }
 // The image tokens a run's picture becomes: the page at the size it goes
@@ -1094,7 +1103,7 @@ async function read(j) {
     const body = () => JSON.stringify(Object.assign({
       messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: sent.url } }, { type: "text", text: j.prompt }] }],
       stream: true, enable_thinking: false, max_tokens: cap
-    }, ocr && ocr.tables ? { tables: settings.tables === "otsl" ? "otsl" : "html" } : {}));
+    }, namedTask(j) ? { task: j.task } : {}, ocr && ocr.tables ? { tables: settings.tables === "otsl" ? "otsl" : "html" } : {}));
     const post = b => fetch(settings.url.replace(/\/+$/, "") + "/v1/chat/completions", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: b, signal: streaming.signal
     }).catch(e => { away = e.name !== "AbortError"; throw e; });

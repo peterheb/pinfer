@@ -4143,6 +4143,18 @@ question using a single word or phrase." `pinfer info` lists the tasks, and
 a request's `"tables": "otsl"` asks for one answer's tables as the model
 wrote them.
 
+**A request is the task it names, or the one its prompt is.** `--task` names
+one on the command line, and a request to `serve` names one with
+`"task": "kie"`, as the web page does with each of the file's tasks. A task
+named is that task whatever the text sent, so `kie`'s fields and `ask`'s
+question, filled in, are read as those tasks. A request that names none is,
+on both, the task whose prompt it sends, byte for byte, with one picture,
+or, sent with no text, the task a page sent alone is (above): Document's
+prompt sent with `--file` is the document task, and words of your own are
+no task's. An id the file lacks lists its tasks, from `serve` as a 400.
+Which task it is decides where the answer stops, whether a small page is
+enlarged (both below) and, on the command line, how the answer is shown.
+
 **An answer stops at its task's cap.** A model that starts a reference list
 over, or writes one phrase again and again, would otherwise run to the end of
 the context, the 16,384 an OCR file gets: some 14,000 tokens after a page,
@@ -4153,12 +4165,12 @@ files, the longest Markdown answers but runaways ran to 5,147 tokens
 (LightOnOCR-3) and 4,807 (OvisOCR3), and Xiaomi-OCR-0's only three past
 6,000 were reference lists started over. A layout writes each block's box
 as well as its text, and on 40 OmniDocBench pages the longest that ended on
-its own ran to 8,168. The command line caps `--task` and a page sent with no
-text, says so when the cap is what ends an answer (`[length: 6144 tokens,
-the document task's cap; -n sets another]`), and takes `-n` for another
-cap, `-n -1` for none. `serve` caps a request that is one picture and a
-task's prompt, or the picture alone, the same way when it names no
-`max_tokens`, and a `-n` given to `serve` replaces the cap there too.
+its own ran to 8,168. The command line caps a task's answer (the task a
+request is, above), says so when the cap is what ends an answer
+(`[length: 6144 tokens, the document task's cap; -n sets another]`), and
+takes `-n` for another cap, `-n -1` for none. `serve` caps a task's answer
+the same way when the request names no `max_tokens`, and a `-n` given to
+`serve` replaces the cap there too.
 `/v1/models` lists each task's cap as `max_tokens`, which the web page sends
 with each run; its Max tokens setting replaces it.
 
@@ -4308,15 +4320,13 @@ tokens to every page. The enlargement stops at 2x because 2x is the only
 factor measured, and past it a picture holds too little to read while its
 tokens keep growing: a 495 x 700 page is 330 tokens at its own size and
 1364 at 2x, and would be 2280 taken to 2048 under Xiaomi-OCR-0's budget.
-On the command line this is `--task` with such a task and a page sent with
-no text; from `serve`, a request that is one picture and such a task's
-prompt, or the picture alone, as for the cap. `kie` and `ask` reach `serve`
-as the client's own words, a slot filled in or `kie`'s prompt for no
-fields, so their picture is read as any other is. `/v1/models` gives the
-rule as `pinfer.vision.page_edge` and `page_scale`, and the web page counts
-a run's image tokens by them. There, a box drawn on the page and read by a
-page task is a page to the engine, so a small box is enlarged as a small
-page is, 2x at the most; read by a region task it is not.
+It is a page task's, whichever way a request is that task (above), on the
+command line and from `serve` alike, `kie` and `ask` among them; a region
+task, and words of your own, read a picture at its own size. `/v1/models`
+gives the rule as `pinfer.vision.page_edge` and `page_scale`, and the web
+page counts a run's image tokens by them. There, a box drawn on the page
+and read by a page task is a page to the engine, so a small box is enlarged
+as a small page is, 2x at the most; read by a region task it is not.
 
 **The type is `q6_k`, the tower `q8_0`**, as for Qwen3.5-0.8B. On the 210
 pages at 2304 the `q6_k` file scores 84.9 against `q8_0`'s 84.2 (t 1.3). On
