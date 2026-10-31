@@ -28,7 +28,8 @@ other. Nothing reaches the network unless --reference-url is given.
 One page at a time goes through each file in turn, so the files see the same
 machine (a Pi warms up over a long run) and a run stopped early leaves every
 file with the same pages done. Everything lands in OUT (PAGES/ocrbench unless
--o): answers/FILE/PAGE.md with its log, which a rerun reuses, so a stopped
+-o): answers/FILE/PAGE.md with its log, which a rerun reuses while the file,
+its prompt, the pinfer binary and PINFER_OPTS stay as they were, so a stopped
 run resumes and a corrected reference costs no model time; scores.tsv, a row
 for each page and file; and report.html, each page beside every answer, whole
 in one file. The scores are ocrscore.py's.
@@ -293,21 +294,41 @@ STATS = re.compile(r"\[prefill (\d+) tok in (\d+) ms = [\d.]+ tok/s \| decode (\
 READY = re.compile(r"ready in ([\d.]+) s")
 
 
-def settle(model, ans_dir, task):
+def engine_id(path):
+    """The engine's identity: the sha256 of the binary, so that a rebuild
+    under the same name is another engine (its answers and its speed both
+    move with the kernels)."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+# what a file's answers depend on, beyond the page, and how a change is said
+CHANGED = (("digest", "another version of the file"), ("task", "another task"),
+           ("ask", "another prompt"), ("engine", "another pinfer binary"),
+           ("pinfer_opts", "other PINFER_OPTS"))
+
+
+def settle(model, ans_dir, task, engine):
     """The answers model.key already has in ans_dir, kept when they came from
-    this file, asked this way, with these PINFER_OPTS; else cleared."""
+    this file, asked this way, by this engine, with these PINFER_OPTS; else
+    cleared."""
     want = {"file": os.path.abspath(model.path), "digest": model.digest, "task": task,
-            "ask": [model.kind, model.prompt], "pinfer_opts": os.environ.get("PINFER_OPTS", "")}
+            "ask": [model.kind, model.prompt], "engine": engine[1], "pinfer": engine[0],
+            "pinfer_opts": os.environ.get("PINFER_OPTS", "")}
     os.makedirs(ans_dir, exist_ok=True)
     rj = os.path.join(ans_dir, "run.json")
     try:
         had = json.load(open(rj, encoding="utf-8"))
     except (OSError, ValueError):
         had = None
-    if had is not None and any(had.get(k) != want[k] for k in ("digest", "task", "ask", "pinfer_opts")):
+    changed = [why for k, why in CHANGED if had is not None and had.get(k) != want[k]]
+    if changed:
         old = [n for n in os.listdir(ans_dir) if n.endswith((".md", ".json", ".log"))]
-        say("the answers in %s came from another file, prompt or PINFER_OPTS: "
-            "reading those pages again" % ans_dir)
+        say("the answers in %s came from %s: reading those pages again"
+            % (ans_dir, " and ".join(changed)))
         for n in old:
             os.remove(os.path.join(ans_dir, n))
     with open(rj, "w", encoding="utf-8") as f:
@@ -599,6 +620,7 @@ def run(pages_dir, specs, out_dir=None, task="document", prompts=(), pinfer=None
     out_dir = out_dir or os.path.join(pages_dir, "ocrbench")
     os.makedirs(out_dir, exist_ok=True)
     pinfer = find_pinfer(pinfer)
+    engine = (os.path.abspath(pinfer), engine_id(pinfer))
     models = find_models(specs, task, parse_prompts(prompts))
     if not models:
         raise SystemExit("ocrbench: no OCR file to run (a file is one when it carries ocr.tasks)")
@@ -610,7 +632,7 @@ def run(pages_dir, specs, out_dir=None, task="document", prompts=(), pinfer=None
     # the answers: each page through every file, then the next page
     dirs = {m.key: os.path.join(out_dir, "answers", m.key) for m in models}
     for m in models:
-        settle(m, dirs[m.key], task)
+        settle(m, dirs[m.key], task, engine)
     todo = [(p, m) for p in pages for m in models
             if not os.path.exists(os.path.join(dirs[m.key], p.id + ".md"))]
     if todo:

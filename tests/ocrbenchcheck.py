@@ -11,8 +11,10 @@ A change to the normalizer that moves one shows here as a diff to judge. They
 come from the OCR bake-off and the layout trial (README, "Xiaomi-OCR-0,
 measured on what it is for"): one olmOCR-bench table page (tables/0486cc2e...)
 as LightOnOCR-3 transcribes it and as its grounding writes it, as OvisOCR3
-writes it in Markdown and in its JSON layout, and as Xiaomi-OCR-0 writes it
-with its OTSL rewritten as HTML by core/otsl.c; one arXiv page
+writes it in Markdown and in its JSON layout (and at 2304 image tokens, with
+a box and a label JSON turns away: the OCR page's run, examples/web/ocr.html),
+and as Xiaomi-OCR-0 writes it with its OTSL rewritten as HTML by
+core/otsl.c; one arXiv page
 (2503.02004_pg9) from LightOnOCR-3 ($ $) and Xiaomi-OCR-0 (\\( \\) and
 \\[ \\]); and one OmniDocBench page in Chinese (page-3f8eed58) from
 LightOnOCR-3's grounding.
@@ -98,6 +100,20 @@ def same_page():
     zh = ocrscore.plain(fixture("zh-lighton-grounding.md"))
     check("2019年度会计报表注释(除特别注明外" in zh,
           "the Chinese page: a space beside a CJK character, or NFKC's parenthesis, kept")
+    # OvisOCR3's layout of the table page at 2304 image tokens: a box with a
+    # fullwidth comma (the 8th element) and a label it never closed (the
+    # 25th), each read a field at a time, and the 26 others whole
+    els = ocrscore.ovis_elements(fixture("tables-ovis-layout-2304.md"))
+    loose = [(cat, content) for cat, content, lo in els if lo]
+    check(len(els) == 28 and loose == [("text", "2 Top og bund kappe AISI 316L"),
+                                       ("footer", "VIBRATIONS@IAC-NORDIC.DK\nWWW.IAC-NORDIC.DK")],
+          "the 2304-token layout: %d elements, not 28; read a field at a time: %r" % (len(els), loose))
+    o = ocrscore.plain(fixture("tables-ovis-layout-2304.md"))
+    check("2 Top og bund kappe AISI 316L 3 Bund skrue" in o and "WWW.IAC-NORDIC.DK iac" in o
+          and o.endswith("+45 36 77 88 00 105"),
+          "the 2304-token layout's plain text stops short: ...%s" % o[-80:])
+    c = ocrscore.cer(o, P["ovis-layout"])
+    check(c < 0.02, "the 2304-token layout against the other: CER %.3f, not < 0.02" % c)
 
 
 CASES = [
@@ -128,6 +144,17 @@ CASES = [
      '{"bbox": [1, 2, 3, 4], "category": "display_formula", "content": "x _ 1"}, '
      '{"bbox": [1, 2, 3, 4], "category": "te', "one x_1"),            # cut short by the context
     ('```json\n[{"bbox": [1, 2, 3, 4], "category": "text", "content": "fenced"}]\n```', "fenced"),
+    ('[\n    {\n        "bbox": [\n            74，242,\n            296,\n            256\n        ],\n'
+     '        "category": "text",\n        "content": "2 Top og bund kappe"\n    },\n'
+     '    {\n        "bbox": [118, 958, 352, 986],\n        "category": "footer\\",\n'
+     '        "content": "WWW.IAC-NORDIC.DK"\n    },\n    {\n        "bbox": [905, 963, 942, 980],\n'
+     '        "category": "number",\n        "content": "105"\n    }\n]',
+     "2 Top og bund kappe WWW.IAC-NORDIC.DK 105"),                    # a box and a label not JSON
+    ('[{"bbox": [1, 2, 3, 4], "category": "text", "content": "\\(b\\) and \\\\(c\\\\) \\u00e9"}]',
+     "b and c é"),                                                    # an escape JSON has not got
+    ('[{"category": "text", "content": "a \\ud800 b"}]', "a \ufffd b"),  # half a character
+    ("a $\\$5 + \\$6$ fee", "a \\$5+\\$6 fee"),                       # escaped $ in a formula
+    ("$a \\\\$ b", "a\\\\ b"),                                        # \\ then the closing $
     ('{"total": "5.00"}', '{"total": "5.00"}'),                       # a key-information answer
     ("[1] Introduction", "[1] Introduction"),
 ]
@@ -178,6 +205,15 @@ def measures():
     check(d1 == 50, "10,000 characters less 50 deletions: distance %d, not 50" % d1)
     check(d2 == 40, "10,000 characters and 40 insertions: distance %d, not 40" % d2)
     print("ocrbenchcheck: two 10,000-character distances in %.2f s" % dt)
+    # one $ with no partner, before a line longer than any answer: the
+    # single-$ rule reads on to the line's end once (it took 7 s for 40,000
+    # characters when lazy runs stood either side of the first non-space)
+    t0 = time.time()
+    got = ocrscore.plain("price $" + "word " * 40000)
+    dt = time.time() - t0
+    check(dt < 0.5 and got.startswith("price $word word "),
+          "one $ before a 200,000-character line: %.2f s, not < 0.5" % dt)
+    print("ocrbenchcheck: one $ before a 200,000-character line in %.3f s" % dt)
     check(abs(ocrscore.cer("kitten", "sitting") - 3 / 7) < 1e-12, "cer(kitten, sitting) is not 3/7")
     check(ocrscore.cer("x", "") is None, "cer against an empty reference is not None")
     f, p, r = ocrscore.words_f1("the cat the hat", "the hat cat")
@@ -337,10 +373,16 @@ def command():
         os.environ["PINFER_OPTS"] = "--image-tokens 2304"
         try:
             code, said, log, n4 = run()
+            with open(engine, "a") as f:                 # rebuilt, under the same name
+                f.write("# another build\n")
+            code, said5, log5, n5 = run()
         finally:
             del os.environ["PINFER_OPTS"]
-        check(n4 == n + 6 and "PINFER_OPTS='--image-tokens 2304'" in said,
-              "new PINFER_OPTS: %d engine calls, not 6" % (n4 - n))
+        check(n4 == n + 6 and "PINFER_OPTS='--image-tokens 2304'" in said
+              and "came from other PINFER_OPTS:" in log,
+              "new PINFER_OPTS: %d engine calls, not 6; said:\n%s" % (n4 - n, log))
+        check(n5 == n4 + 6 and "came from another pinfer binary:" in log5,
+              "a rebuilt pinfer: %d engine calls, not 6; said:\n%s" % (n5 - n4, log5))
 
 
 POPPLER = {

@@ -301,7 +301,8 @@ def main(argv=None):
     ob.add_argument("--prompt", action="append", default=[], metavar="FILE=TEXT",
                     help="the prompt for a file, by its name, in place of its task: for a "
                          "file that carries none. FILE=@PATH reads it from PATH, FILE= sends "
-                         "the picture alone (repeatable)")
+                         "no text: the picture alone, or the file's image.prompt where it "
+                         "has one (repeatable)")
     ob.add_argument("--pinfer", default=None,
                     help="the engine binary (default: ./pinfer, else pinfer on the PATH)")
     ob.add_argument("--reference-url", default=None, metavar="URL",

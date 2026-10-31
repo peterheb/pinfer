@@ -17,7 +17,8 @@ plain text. So both sides go to plain text before anything is counted:
 
   1. A layout answer becomes its blocks' text in their order: LightOnOCR-3's
      grounding (each block opens with ![label](x0,y0,x1,y1)) and OvisOCR3's
-     JSON array of {"bbox", "category", "content"}. A picture's block is
+     JSON array of {"bbox", "category", "content"}, read an element at a
+     time so that one written wrong costs only itself. A picture's block is
      dropped, since its text is the model's description, not the page's.
   2. LaTeX is kept as written, without its delimiters ($ $, $$ $$, \\( \\),
      \\[ \\]) and without the whitespace TeX ignores in math, so `\\chi_ {2, 4}`
@@ -84,10 +85,65 @@ def grounding(text):
     return "\n\n".join(parts)
 
 
-def ovis_json(text):
-    """OvisOCR3's layout answer, a JSON array of {"bbox", "category", "content"}
-    in reading order, as its contents' text; an answer the context cut short
-    keeps the elements it finished. None when the text is not such an array."""
+# OvisOCR3's JSON is not always JSON. On olmOCR-bench's tables page
+# 0486cc2e at 2304 image tokens (tests/ocrbench/tables-ovis-layout-2304.md)
+# it wrote one box as [74，242, 296, 256], a fullwidth comma, and one label
+# as "footer\", a string it never closed. A reader that stops at the first
+# element JSON turns away keeps 7 of that page's 28 elements; read an element
+# at a time, with a newline ending any string (JSON's strings hold none, and
+# Ovis writes one value to a line), and the two it wrote wrong read a field
+# at a time, it keeps all 28, as the web page (examples/web/ocr.html) and the
+# bake-off's scorer read it.
+_CATEGORY = re.compile(r'"category"\s*:\s*"([^"\\\n]*)')
+_CONTENT = re.compile(r'"content"\s*:\s*"((?:[^"\\\n]|\\[^\n])*)')
+_ESCAPE_PAIR = re.compile(r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})?')
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _elements(s):
+    """The text of each {...} at the top of the array s, in order. The
+    array's own ] ends it, and an element the cap cut off never closes."""
+    depth, start, instr, esc = 0, -1, False, False
+    for i in range(1, len(s)):
+        c = s[i]
+        if c == "\n":
+            instr = esc = False
+        elif instr:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                instr = False
+        elif c == '"':
+            instr = True
+        elif c == "{":
+            if not depth:
+                start = i
+            depth += 1
+        elif c == "}" and depth:
+            depth -= 1
+            if not depth:
+                yield s[start:i + 1]
+        elif c == "]" and not depth:
+            return
+
+
+def _unjson(body):
+    """A JSON string's insides as text; an escape JSON has not got (LaTeX's
+    \\( in a model's content) is kept as written."""
+    kept = _ESCAPE_PAIR.sub(lambda m: m.group(0) if m.group(1) else "\\\\", body)
+    try:
+        return json.loads('"%s"' % kept, strict=False)
+    except ValueError:
+        return body
+
+
+def ovis_elements(text):
+    """OvisOCR3's layout answer as [(category, content, loose)] in its order,
+    content None where there is none and loose where JSON turned the element
+    away and its fields were read one at a time; None when the text is not
+    such an array (no element of it has a category)."""
     s = text.strip()
     if s.startswith("```"):                         # a ```json fence around it
         s = s.split("\n", 1)[1] if "\n" in s else ""
@@ -96,34 +152,51 @@ def ovis_json(text):
     s = s.strip()
     if not s.startswith("["):
         return None
-    dec, out, i, n = json.JSONDecoder(), [], 1, 0
-    while True:
-        while i < len(s) and s[i] in " \t\r\n,":
-            i += 1
-        if i >= len(s) or s[i] == "]":
-            break
+    out = []
+    for t in _elements(s):
         try:
-            o, i = dec.raw_decode(s, i)
+            o = json.loads(t, strict=False)
+            cat, content, loose = o.get("category"), o.get("content"), False
         except ValueError:
-            break
-        if not isinstance(o, dict) or "category" not in o:
-            return None
-        n += 1
-        cat, content = str(o.get("category", "")).lower(), o.get("content", "")
+            c, x = _CATEGORY.search(t), _CONTENT.search(t)
+            cat, content, loose = c and c.group(1), x and _unjson(x.group(1)), True
+        if isinstance(content, str):                # a lone \ud800 is no character
+            content = _SURROGATE.sub("\ufffd", content)
+        out.append((cat, content, loose))
+    return out if any(cat is not None for cat, _, _ in out) else None
+
+
+def ovis_json(text):
+    """OvisOCR3's layout answer, a JSON array of {"bbox", "category", "content"}
+    in reading order, as its contents' text; an answer the context cut short
+    keeps the elements it finished. None when the text is not such an array."""
+    els = ovis_elements(text)
+    if els is None:
+        return None
+    out = []
+    for cat, content, _ in els:
+        cat = str(cat or "").lower()
         if cat in _PICTURE or not isinstance(content, str) or not content.strip():
             continue
         formula = "formula" in cat and cat != "formula_number"
         out.append(_delimit(content) if formula else content)
-    return "\n\n".join(out) if n else None
+    return "\n\n".join(out)
 
 
 # --------------------------------------------------------------- math ----
 
 # $$ $$, \[ \] and \( \) may span lines; a single $ pairs within a line, and
 # not where the closing one runs into a digit, so "$5 and $6" stays prices.
-# A $ escaped as \$ is the character.
+# A $ escaped as \$ is the character, outside a formula and in one; a formula
+# holds no bare $, and something besides white space. Its content is read as
+# escape pairs and other characters, one run with one way to match each
+# character. Lazy runs either side of its first non-space, as it was first
+# written, made one $ before a long line quadratic: 1.9 s for a line of
+# 20,000 characters and 7.0 s for 40,000, where an answer at the 6,144-token
+# cap is about 25,000. Now 200,000 take 0.04 s (tests/ocrbenchcheck.py).
 _MATH = re.compile(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]|\\\((.+?)\\\)"
-                   r"|(?<![\\$])\$(?!\$)([^$\n]*?\S[^$\n]*?)(?<!\\)\$(?!\d)", re.S)
+                   r"|(?<![\\$])\$(?!\$)[^\S\n]*((?:[^$\\\s]|\\[^\n])(?:[^$\\\n]|\\[^\n])*?)\$(?!\d)",
+                   re.S)
 # TeX's spacing commands are white space too; \\ (a row break) is not one
 _TEX_SPACE = re.compile(r"(\\\\)|\\[,;:!> ]|\\q?quad(?![A-Za-z])|~")
 # the one space math keeps: a control word's end before a letter (\alpha b)
