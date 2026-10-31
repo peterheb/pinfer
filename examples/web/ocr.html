@@ -98,6 +98,26 @@
   border-radius: var(--radius-s); box-shadow: 0 0 0 1px var(--line); overflow: hidden; }
 .ocr-zoom button { min-width: 32px; height: 30px; padding: 0 .5rem; color: var(--fg-2); font-size: .85rem; }
 .ocr-zoom button:hover { background: var(--bg-2); color: var(--fg); }
+/* A layout answer (a task whose out is blocks or layout): a box over the page
+   for each block, inside the picture so it zooms and moves with it, its lines
+   the same width at any zoom, as the region's are. Its colour is its kind of
+   block, the same for either file's labels: running text, a heading, a
+   table, a picture, math, or the page's furniture (headers, footers,
+   numbers, captions). The colours are RGB triplets, so a box can be filled
+   with its own seen through; they lie on the page's white in either theme. */
+.ocr { --k-prose: 47 111 208; --k-title: 181 118 47; --k-table: 122 79 208; --k-figure: 35 145 90;
+  --k-math: 192 58 134; --k-furniture: 125 122 115; }
+.ocr-boxes { position: absolute; inset: 0; pointer-events: none; }
+.ocr-box { position: absolute; border: calc(1.5px / var(--s, 1)) solid rgb(var(--c));
+  border-radius: calc(2px / var(--s, 1)); background: rgb(var(--c) / .08); }
+.ocr-box:is(.hot, .sel) { z-index: 1; background: rgb(var(--c) / .24); border-width: calc(2.5px / var(--s, 1)); }
+.ocr-box.sel { outline: calc(2px / var(--s, 1)) solid rgb(var(--c)); outline-offset: calc(2px / var(--s, 1)); }
+.ocr-box span { display: none; position: absolute; left: calc(-2.5px / var(--s, 1)); bottom: 100%;
+  padding: 0 calc(4px / var(--s, 1)); border-radius: calc(3px / var(--s, 1)) calc(3px / var(--s, 1)) 0 0;
+  background: rgb(var(--c)); color: #fff; font: 600 calc(11px / var(--s, 1))/1.45 var(--font);
+  font-variant-numeric: tabular-nums; }
+.ocr-box:is(.hot, .sel) span { display: block; }
+.ocr-page.on-box:not(.can-crop) { cursor: pointer; }
 
 .ocr-result { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .ocr-tabs { display: flex; align-items: center; gap: .25rem; padding: .5rem .9rem 0; }
@@ -113,6 +133,34 @@
 .ocr-wait { color: var(--fg-2); display: grid; gap: .4rem; max-width: 30rem; padding-top: .5rem; }
 .ocr-wait b { color: var(--fg); font-weight: 600; }
 .ocr-wait span:empty { display: none; }
+/* a layout answer's chips, a switch for each label with its count, and its
+   blocks, each its label and number beside its text */
+.ocr-chips { display: flex; flex-wrap: wrap; gap: .3rem; padding: .55rem 1.1rem 0; }
+.ocr-chips button { display: inline-flex; align-items: center; gap: .35rem; padding: .12rem .55rem .12rem .45rem;
+  border: 1px solid var(--line); border-radius: 999px; font-size: .78rem; }
+.ocr-chips button:hover { background: var(--bg-2); }
+.ocr-chips small { color: var(--fg-3); font-size: .72rem; font-variant-numeric: tabular-nums; }
+.ocr-chips button[aria-pressed="false"] { color: var(--fg-3); }
+.ocr-chips button[aria-pressed="false"] span { text-decoration: line-through; }
+:is(.ocr-chips, .ocr-blk .tag) i { width: 8px; height: 8px; border-radius: 2px; background: rgb(var(--c)); flex: none; }
+.ocr-chips button[aria-pressed="false"] i { background: none; box-shadow: inset 0 0 0 1.5px rgb(var(--c)); }
+.ocr-blocks { list-style: none; margin: 0; padding: 0; }
+.ocr-blk { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr); gap: .15rem .75rem; padding: .5rem .6rem;
+  border-left: 3px solid transparent; border-bottom: 1px solid var(--line); cursor: pointer; }
+.ocr-blk.hot { background: var(--bg-2); border-left-color: rgb(var(--c)); }
+.ocr-blk.sel { background: rgb(var(--c) / .1); border-left-color: rgb(var(--c)); }
+.ocr-blk:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ocr-blk .tag { display: flex; flex-direction: column; gap: .1rem; font-size: .75rem; line-height: 1.4; color: var(--fg-2); }
+.ocr-blk .tag b { display: flex; align-items: center; gap: .35rem; font-weight: 600; overflow-wrap: anywhere; }
+.ocr-blk .tag > span { color: var(--fg-3); font-variant-numeric: tabular-nums; }
+.ocr-blk .txt { min-width: 0; }
+.ocr-blk .txt > :first-child { margin-top: 0; }
+.ocr-blk .txt > :last-child { margin-bottom: 0; }
+.ocr-blk .txt.fig { color: var(--fg-2); font-style: italic; }   /* a picture's description */
+.ocr-blk table { display: block; max-width: 100%; overflow-x: auto; }
+/* a box cut from the page: the page as its background, sized and placed by cropOf() */
+.ocr-fig { display: block; max-width: 100%; background: #fff no-repeat; border: 1px solid var(--line); border-radius: 4px; }
+.ocr-nofig { color: var(--fg-3); font-style: italic; }
 .ocr-status { padding: .55rem 1.1rem; border-top: 1px solid var(--line); font-size: .78rem; color: var(--fg-2);
   font-variant-numeric: tabular-nums; display: grid; gap: .1rem; }
 .ocr-status .ph { color: var(--fg); font-weight: 500; }
@@ -154,6 +202,8 @@
   .ocr-go { align-items: start; }
   .ocr-work { grid-template-columns: minmax(0, 1fr); border-top: 0; }
   .ocr-page { border-right: 0; }
+  .ocr-blk { grid-template-columns: minmax(0, 1fr); }
+  .ocr-blk .tag { flex-direction: row; gap: .5rem; }
 }
 @media (prefers-reduced-motion: reduce) { .dot.busy { animation: none; } .side { transition: none; } }
 </style>
@@ -215,7 +265,7 @@
     </div>
     <div class="ocr-work" id="work">
       <figure class="ocr-page" id="pane">
-        <div class="ocr-pic" id="pic"><img id="img" alt="" draggable="false"><div class="ocr-crop" id="crop" hidden></div></div>
+        <div class="ocr-pic" id="pic"><img id="img" alt="" draggable="false"><div class="ocr-boxes" id="boxes"></div><div class="ocr-crop" id="crop" hidden></div></div>
         <figcaption id="cap"></figcaption>
         <div class="ocr-zoom" id="zoom" title="The wheel, a pinch or a double tap zooms; a drag moves the page (in Region, with Space held)"><button type="button" data-z="out" aria-label="zoom out">&minus;</button><button type="button" data-z="fit" title="the whole page">Fit</button><button type="button" data-z="in" aria-label="zoom in">+</button></div>
       </figure>
@@ -224,11 +274,13 @@
           <button type="button" role="tab" data-v="rendered">Rendered</button>
           <button type="button" role="tab" data-v="source">Source</button>
         </div>
+        <div class="ocr-chips" id="chips" role="group" aria-label="Kinds of block shown" hidden></div>
         <div class="ocr-out md" id="out" role="tabpanel"></div>
         <div class="ocr-status" id="status"></div>
         <div class="ocr-actions">
           <button type="button" id="copyout">Copy</button>
           <button type="button" id="dlmd">Download .md</button>
+          <button type="button" id="dljson" title="each block shown: its label, its box in the page's pixels and its text" hidden>Download .json</button>
           <button type="button" id="dlall" title="every page in one file: its Document run, else its latest">Download all</button>
         </div>
       </div>
@@ -461,7 +513,6 @@ function draw() {
   img.hidden = !pic; img.alt = page ? page.name : "";
   if (!pic) img.removeAttribute("src"); else if (img.getAttribute("src") !== pic.url) img.src = pic.url;
   $("pane").classList.toggle("can-crop", !!pic && scope === "region");
-  $("cap").textContent = !page ? "" : pic ? `${page.name} · ${page.w} × ${page.h}` : "The picture is not kept after a reload.";
   fitPic(); drawBox();
   show();
 }
@@ -474,20 +525,22 @@ function drawBox() {
 }
 // The result pane, its status line and Run, for the controls as they stand:
 // the job they describe, waiting or being read, else the last run like them,
-// else what Run would do.
+// else what Run would do; and, for a layout answer, its boxes on the page.
 function show() {
   $("ocr").dataset.tab = tab;
   for (const b of $("views").children) b.setAttribute("aria-selected", String(b.dataset.v === view));
   for (const b of $("tabs").children) b.setAttribute("aria-selected", String(b.dataset.t === (tab === "out" ? view : tab)));
   const pend = pendingJob(), live = !!pend && pend === job, pic = page && picOf.get(page.id);
   const run = live ? job.run : pend ? null : lastRun();
+  readBlocks(run); drawBoxes(); drawChips();
   for (const b of [$("run"), $("run2")]) {
     b.textContent = pend ? "Stop" : "Run";
     b.classList.toggle("stop", !!pend);
     b.disabled = !pend && !pic;
   }
   shownRun = run && !live && run.out ? run : null;
-  $("copyout").disabled = $("dlmd").disabled = !shownRun;
+  $("copyout").disabled = $("dlmd").disabled = $("dljson").disabled = !shownRun;
+  $("dljson").hidden = !lay;
   $("dlall").disabled = !pages.some(p => p.runs.some(r => r.out));
   const out = $("out"), st = $("status"), what = (pend || controls()).scope === "region" ? "region" : "page";
   const key = [page && page.id, run ? run.time : pend ? "queued" : "", view].join(" ");
@@ -518,6 +571,7 @@ function show() {
       : `<span class="ph">Writing · ${fmtN(job.n)} tokens · <span class="tick">${clock(performance.now() - job.t0)}</span></span>` +
         `<span>${job.n > 1 ? ((job.n - 1) / ((job.last - job.first) / 1000)).toFixed(1) + " tok/s" : ""}</span>`;
   }
+  caption();
 }
 // what the pane says when nothing like the controls has been read
 function ready(pic) {
@@ -541,13 +595,14 @@ function summary(r) {
   return `<span class="ph${r.err ? " err" : ""}">${ph}${s.secs != null ? " · " + clock(s.secs * 1000) : ""}</span>` +
          `<span>${bits.join(" · ")}</span>`;
 }
-// A run's text in the view chosen: Rendered as the chat draws a reply, or
-// JSON laid out once it parses; Source as Copy and Download give it. While it
-// is written, a table the server holds back to rewrite shows dim after it,
-// a row a line, until the table takes its place.
+// A run's text in the view chosen: Rendered as the chat draws a reply, JSON
+// laid out once it parses, or a layout answer's list of blocks; Source as the
+// model wrote it. While it is written, a table the server holds back to
+// rewrite shows dim after it, a row a line, until the table takes its place.
 function render(run, live) {
+  if (view === "rendered" && lay) return drawList(live);
   const out = $("out"), src = run.out.replace(/^\s+/, ""), json = !editing && task.out === "json";
-  if (view === "rendered" && !json) out.innerHTML = rich(src, live);
+  if (view === "rendered" && !json) out.innerHTML = figs(rich(src, live), run);
   else {
     out.innerHTML = '<pre class="src"></pre>';
     out.firstChild.textContent = view === "rendered" ? pretty(src) : src;
@@ -558,6 +613,340 @@ function render(run, live) {
 }
 function pretty(s) {
   try { return JSON.stringify(JSON.parse(s.slice(s.indexOf("{"), s.lastIndexOf("}") + 1)), null, 2); } catch { return s; }
+}
+
+/* a layout answer */
+// A task whose out is "blocks" or "layout" answers with the page's layout:
+// its blocks in reading order, each a label and a box in thousandths of the
+// width and height of what the model read, the page or a region of it.
+// LightOnOCR-3's grounding ("blocks") is Markdown in which each block opens
+// with ![label](x0,y0,x1,y1), a + after the label when it carries on a
+// paragraph from the block before; OvisOCR3's ("layout") is a JSON array of
+// {"bbox", "category", "content"}, with no content from its task for boxes
+// alone. Each block is drawn as a box over the page, and in Rendered the
+// answer is the list of them, each linked both ways with its box. Both come
+// block by block as the answer streams, and a chip for each label hides its
+// blocks, there and in Copy and the downloads.
+const MARK = /^!\[([a-z_]+)(\+?)\]\((\d+),\s*(\d+),\s*(\d+),\s*(\d+)\)[ \t]*/;
+// OvisOCR3 answers a picture with a tag naming the crop of the page to cut,
+// which the list shows as that crop
+const PICTURE = /^<img\s+src="images\/bbox_(\d+)_(\d+)_(\d+)_(\d+)\.jpg"\s*\/?>$/;
+// the kind a label is, for its colour: LightOnOCR-3's 16 and OvisOCR3's 24
+// (PP-DocLayout's), anything else being the page's furniture
+const KIND = new Map();
+for (const [k, ls] of Object.entries({
+  prose: "text list aside_text abstract content reference_content vertical_text",
+  title: "title doc_title paragraph_title",
+  table: "table",
+  figure: "image chart header_image footer_image seal",
+  math: "formula display_formula inline_formula formula_number algorithm code"
+})) for (const l of ls.split(" ")) KIND.set(l, k);
+const colour = l => `var(--k-${KIND.get(l) || "furniture"})`;
+const nameOf = l => l.replace(/_/g, " ");
+const DESCRIBED = new Set(["image", "header_image", "footer_image"]);   // LightOnOCR-3 describes these in words
+
+// what a run's task writes, found by its id; your own prompt is answered in Markdown
+const outOf = r => (tasks().find(t => t.id === r.task) || { out: "markdown" }).out;
+// A run's blocks, as far as its text has come; null when its task writes no
+// layout, or its text is not one, and it is drawn as any answer is.
+function blocksOf(r) {
+  const o = outOf(r);
+  return o === "blocks" ? grounded(r.out) : o === "layout" ? structured(r.out) : null;
+}
+// four numbers as a box on 0..1000, its corners in order
+function boxOf(v) {
+  const [a, b, c, d] = v.map(n => Math.min(1000, Math.max(0, +n)));
+  return [Math.min(a, c), Math.min(b, d), Math.max(a, c), Math.max(b, d)];
+}
+// LightOnOCR-3's: a block runs from its placeholder to the next, its text on
+// the same line or those after it (the card's example). While the answer
+// streams its last block may still grow (open), and a last line that is only
+// the start of a placeholder waits for the rest, as it does at the end of an
+// answer the cap cut off. Text before the first placeholder is dropped, and
+// text with none at all is no grounding.
+function grounded(src) {
+  const lines = src.split("\n"), blocks = [];
+  let before = false;
+  if (/^!(\[[a-z_]*\+?(\]\(?[\d,\s]*)?)?$/.test(lines[lines.length - 1])) lines.pop();
+  for (const l of lines) {
+    const m = MARK.exec(l);
+    if (m) blocks.push({ label: m[1], cont: !!m[2], box: boxOf(m.slice(3, 7)), text: l.slice(m[0].length) });
+    else if (blocks.length) blocks[blocks.length - 1].text += "\n" + l;
+    else if (l.trim()) before = true;
+  }
+  if (before && !blocks.length) return null;
+  for (const b of blocks) b.text = b.text.trim();
+  return { blocks, open: true, tail: "" };
+}
+// OvisOCR3's: the array read an element at a time, as each one closes, so an
+// answer the cap cut off keeps every element it finished; the tail is the
+// one still being written, whose box comes when it closes. A fence round the
+// array is let be. The model does not always write JSON: on olmOCR-bench's
+// tables page 0486cc2ec11e (the bake-off's set, README), at q8_0 and 2304
+// image tokens, it wrote one box as [74，242, 296, 256], a fullwidth comma,
+// and one label as "footer\", a string it never closed. Each value is on a
+// line of its own and a JSON string holds no newline, so the end of a line
+// ends any string, and an element JSON.parse turns away is read a field at
+// a time (loose). Read so, that answer keeps all 28 of its elements; a
+// reader that stops at the first element JSON turns away keeps 7, and one
+// that skips it but lets a string run on past its line keeps 23.
+function structured(src) {
+  const s = src.replace(/^\s*(?:```\w*\s*)?/, ""), blocks = [];
+  if (s && s[0] !== "[") return null;
+  const element = t => {
+    let o;
+    try { o = JSON.parse(t); } catch { o = loose(t); }
+    if (o && Array.isArray(o.bbox) && o.bbox.length === 4 && o.bbox.every(Number.isFinite)
+        && typeof o.category === "string" && o.category)
+      blocks.push({ label: o.category.slice(0, 40), cont: false, box: boxOf(o.bbox),
+                    text: typeof o.content === "string" ? o.content.trim() : null });
+  };
+  let depth = 0, from = -1, str = false, bs = false;
+  for (let i = 1; i < s.length; i++) {
+    const c = s[i];
+    if (c === "\n") str = bs = false;
+    else if (str) { if (bs) bs = false; else if (c === "\\") bs = true; else if (c === '"') str = false; }
+    else if (c === '"') str = true;
+    else if (c === "{" || c === "[") { if (!depth++) from = i; }
+    else if (c === "}" || c === "]") {
+      if (!depth) break;                                  // the array's own end
+      if (!--depth) { element(s.slice(from, i + 1)); from = -1; }
+    }
+  }
+  return { blocks, open: false, tail: from >= 0 ? s.slice(from) : "" };
+}
+// an element that is not JSON, its box, label and content each found on its own
+function loose(t) {
+  const b = /"bbox"\s*:\s*\[([^\]]*)\]/.exec(t), c = /"category"\s*:\s*"([a-z_]+)/.exec(t);
+  const x = /"content"\s*:\s*"(.*)"/.exec(t), n = b && b[1].match(/\d+(?:\.\d+)?/g);
+  return n && n.length === 4 && c ? { bbox: n.map(Number), category: c[1], content: x ? unjson(x[1]) : undefined } : null;
+}
+// A JSON string's insides as text, an escape JSON has not got (LaTeX's \( in
+// a model's content) kept as it was written
+const UNESC = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+const unjson = s => s.replace(/\\(u[0-9a-fA-F]{4}|.)/g, (e, c) => c.length === 5 ? String.fromCharCode(parseInt(c.slice(1), 16)) : UNESC[c] ?? e);
+// what the element still being written has of its content so far
+function partial(s) {
+  const m = /"content"\s*:\s*"((?:[^"\\\n]|\\.)*)/.exec(s);
+  return m ? unjson(m[1].replace(/\\u[0-9a-fA-F]{0,3}$/, "")) : "";
+}
+// a box in thousandths of what the model read, in the page's own pixels:
+// thousandths of the region, when the run read one
+function pxOf([x0, y0, x1, y1], r) {
+  const [X, Y, X1, Y1] = r.region || [0, 0, page.w, page.h], w = (X1 - X) / 1000, h = (Y1 - Y) / 1000;
+  return [X + x0 * w, Y + y0 * h, X + x1 * w, Y + y1 * h];
+}
+
+// The layout answer shown, when the run shown is one: its run, its blocks
+// with each one's box in the page's pixels, and what of it is drawn, the
+// boxes over the page and the items of the list. Those are added to as the
+// answer streams, not drawn again, so the block the pointer marks (hot), the
+// one picked (sel) and the focus stay put while more arrive.
+let lay = null;            // {run, len, blocks, open, tail, px, boxes: [el], items: [el], list, key}
+let hot = -1, sel = -1;    // indices into lay.blocks, or -1
+const off = new Set();     // the labels switched off by their chips, on every page
+// the run shown, read for its blocks again only once its text has grown
+function readBlocks(run) {
+  if (lay && lay.run === run && lay.len === run.out.length) return;
+  const b = run && blocksOf(run);
+  if (!b || !lay || lay.run !== run || b.blocks.length < lay.blocks.length) {
+    lay = null; hot = sel = -1;
+    $("boxes").replaceChildren();
+  }
+  if (b) lay = Object.assign(lay || { run, boxes: [], items: [], list: null, key: "" }, b,
+                             { len: run.out.length, px: b.blocks.map(x => pxOf(x.box, run)) });
+}
+// the boxes over the page not drawn yet, in percent of it
+function drawBoxes() {
+  const layer = $("boxes");
+  layer.hidden = !lay || !picOf.has(page.id);
+  if (!lay) return;
+  for (let j = lay.boxes.length; j < lay.blocks.length; j++) {
+    const b = lay.blocks[j], [x0, y0, x1, y1] = lay.px[j], e = document.createElement("div");
+    e.className = "ocr-box"; e.hidden = off.has(b.label);
+    e.style.cssText = `left:${x0 / page.w * 100}%;top:${y0 / page.h * 100}%;width:${(x1 - x0) / page.w * 100}%;` +
+                      `height:${(y1 - y0) / page.h * 100}%;--c:${colour(b.label)}`;
+    e.append(document.createElement("span"));
+    e.firstChild.textContent = j + 1;
+    lay.boxes.push(e); layer.append(e);
+  }
+}
+// A chip for each label the answer has, with its count, in the order the
+// labels first come; in Rendered, where the list is. Drawn again only when a
+// count changes, so a chip just pressed keeps the focus.
+function drawChips() {
+  const box = $("chips"), n = new Map();
+  if (lay && view === "rendered") for (const b of lay.blocks) n.set(b.label, (n.get(b.label) || 0) + 1);
+  box.hidden = !n.size;
+  const key = [...n].join(" ");
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  box.replaceChildren(...[...n].map(([l, k]) => {
+    const c = document.createElement("button");
+    c.type = "button"; c.dataset.l = l; c.title = "show or hide these, here and in Copy and the downloads";
+    c.setAttribute("aria-pressed", String(!off.has(l)));
+    c.style.setProperty("--c", colour(l));
+    c.innerHTML = "<i></i><span></span><small></small>";
+    c.children[1].textContent = nameOf(l); c.children[2].textContent = k;
+    return c;
+  }));
+}
+// a label switched off hides its boxes and its blocks, and lets go of one of them marked or picked
+function applyChips() {
+  if (!lay) return;
+  lay.blocks.forEach((b, j) => {
+    const gone = off.has(b.label);
+    for (const e of [lay.boxes[j], lay.items[j]]) if (e) e.hidden = gone;
+    if (gone && hot === j) hot = -1;
+    if (gone && sel === j) sel = -1;
+  });
+  mark();
+}
+// Rendered, for a layout answer: its blocks, each its label and number beside
+// its text drawn as any answer's is (a picture OvisOCR3 tagged is the crop it
+// names, and a block with no text, from its task for boxes alone, is its own
+// crop of the page), then, dim, what OvisOCR3 has of the element it is still
+// writing. An item is drawn again only when its text has changed.
+function drawList(live) {
+  const out = $("out"), key = [!!window.katex, picOf.has(page.id)].join(), n = lay.blocks.length;
+  if (!lay.list || lay.list.parentNode !== out || lay.key !== key) {
+    lay.list = document.createElement("ol");
+    lay.list.className = "ocr-blocks";
+    lay.items = []; lay.key = key;
+    out.replaceChildren(lay.list);
+  }
+  lay.blocks.forEach((b, j) => {
+    let e = lay.items[j];
+    if (!e) {
+      e = lay.items[j] = document.createElement("li");
+      e.className = "ocr-blk"; e.dataset.j = j; e.tabIndex = 0; e.hidden = off.has(b.label);
+      e.style.setProperty("--c", colour(b.label));
+      e.innerHTML = '<div class="tag"><b><i></i><span></span></b><span></span></div><div class="txt"></div>';
+      e.querySelector("b span").textContent = nameOf(b.label) + (b.cont ? ", continued" : "");
+      e.firstChild.lastChild.textContent = j + 1;
+      lay.list.append(e);
+    }
+    const open = live && lay.open && j === n - 1, text = b.text || "";
+    if (e.drawn === text && e.open === open) return;
+    e.drawn = text; e.open = open;
+    const t = e.lastChild, pic = PICTURE.exec(text);
+    t.className = "txt" + (DESCRIBED.has(b.label) && !pic ? " fig" : "") + (open ? " cursor" : "");
+    t.innerHTML = pic ? cropOf(boxOf(pic.slice(1, 5)), lay.run) : b.text == null ? cropOf(b.box, lay.run) : rich(text, open);
+  });
+  let h = out.querySelector(".ocr-held");
+  const writing = live && lay.tail ? partial(lay.tail) : null;
+  if (writing == null) { if (h) h.remove(); }
+  else {
+    if (!h) { h = document.createElement("div"); h.className = "ocr-held cursor"; out.append(h); }
+    h.textContent = writing;
+  }
+  out.classList.toggle("cursor", live && writing == null && !(lay.open && n));
+  mark();
+}
+// A box cut from the page, for a picture or a block with no text: the page
+// as the background of an element the box's shape, sized and placed so the
+// box fills it, and no taller than 240 px. Made of numbers and the picture's
+// own blob: URL; with the picture gone after a reload, a word in its place.
+function cropOf(box, r) {
+  const pic = picOf.get(page.id);
+  if (!pic) return '<span class="ocr-nofig">a box of the page</span>';
+  const [x0, y0, x1, y1] = pxOf(box, r), w = Math.max(1, x1 - x0), h = Math.max(1, y1 - y0);
+  const at = (a, n, N) => N > n ? a / (N - n) * 100 : 0;
+  return `<span class="ocr-fig" role="img" aria-label="this box of the page" style="aspect-ratio:${w / h};` +
+         `width:min(100%,${Math.round(240 * w / h)}px);background-image:url(&quot;${esc(pic.url)}&quot;);` +
+         `background-size:${page.w / w * 100}% ${page.h / h * 100}%;` +
+         `background-position:${at(x0, w, page.w)}% ${at(y0, h, page.h)}%"></span>`;
+}
+// OvisOCR3's Markdown tags its pictures the same way, and its Document
+// answer shows them as their crops too
+const figs = (html, r) => html.replace(/&lt;img src=&quot;images\/bbox_(\d+)_(\d+)_(\d+)_(\d+)\.jpg&quot;\s*\/?&gt;/g,
+                                       (_, a, b, c, d) => cropOf(boxOf([a, b, c, d]), r));
+
+// The block marked, by the pointer on its box or its item, and the one
+// picked, on both sides; the pane's caption names it.
+function mark() {
+  if (lay) for (const els of [lay.boxes, lay.items])
+    els.forEach((e, j) => { e.classList.toggle("hot", j === hot); e.classList.toggle("sel", j === sel); });
+  $("pane").classList.toggle("on-box", hot >= 0);
+  caption();
+}
+const hover = j => { if (j !== hot) { hot = j; mark(); } };
+function caption() {
+  const pic = page && picOf.has(page.id), j = hot >= 0 ? hot : sel, b = pic && lay && lay.blocks[j];
+  $("cap").textContent = !page ? "" : !pic ? "The picture is not kept after a reload."
+    : b ? `${j + 1} · ${nameOf(b.label)}${b.cont ? ", continued" : ""}` : `${page.name} · ${page.w} × ${page.h}`;
+}
+// A block picked on one side is brought into view on the other, inside that
+// side's own scroll, the list's or the picture's, never moving the page
+// itself. Picked again, or a click on no box, lets it go. Narrow, the other
+// side is another tab, and showing it brings the block into view there.
+function pick(j, from) {
+  sel = j === sel ? -1 : j;
+  mark();
+  if (sel >= 0) from === "page" ? toBlock(sel) : toBox(sel);
+}
+// The picture moved, at its zoom, to show block j's box if it is not all in
+// view: centred, or on a side the pane is too small for, from its start,
+// where its text begins.
+function toBox(j) {
+  const P = $("pane"), W = P.clientWidth, H = P.clientHeight - BAND, [x0, y0, x1, y1] = lay.px[j], s = zv.s;
+  if (!W || !picOf.has(page.id)) return;
+  if (zv.x + x0 * s >= 0 && zv.y + y0 * s >= 0 && zv.x + x1 * s <= W && zv.y + y1 * s <= H) return;
+  const at = (a0, a1, V) => (a1 - a0) * s <= V ? V / 2 - (a0 + a1) / 2 * s : 12 - a0 * s;
+  zv.x = at(x0, x1, W); zv.y = at(y0, y1, H);
+  place();
+}
+// the list scrolled, inside itself, to block j's item, if it is not all in view
+function toBlock(j) {
+  const out = $("out"), e = lay.items[j];
+  if (!e || !e.isConnected || !out.clientHeight) return;
+  const o = out.getBoundingClientRect(), r = e.getBoundingClientRect();
+  if (r.top >= o.top && r.bottom <= o.bottom) return;
+  out.scrollTo({ top: out.scrollTop + r.top - o.top - 8,
+                 behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+}
+// the block whose box is at (x, y) in the pane, or -1: where boxes overlap,
+// the smallest, the one inside (a caption in its figure)
+function boxAt([x, y]) {
+  if (!lay) return -1;
+  const X = (x - zv.x) / zv.s, Y = (y - zv.y) / zv.s;
+  let at = -1, least = Infinity;
+  lay.px.forEach(([x0, y0, x1, y1], j) => {
+    const a = (x1 - x0) * (y1 - y0);
+    if (X >= x0 && X <= x1 && Y >= y0 && Y <= y1 && a < least && !off.has(lay.blocks[j].label)) { at = j; least = a; }
+  });
+  return at;
+}
+
+// What Copy and Download .md give: for a layout answer, the text of its
+// blocks switched on, in reading order and without their placeholders,
+// OvisOCR3's a paragraph each and a block LightOnOCR-3 carried on joined to
+// the one before it. A picture's tag names a file of its crop, which no
+// download writes, so it is left out. Any other answer as written.
+function textOf(r) {
+  const b = blocksOf(r);
+  if (!b) return r.out.trim();
+  let s = "";
+  for (const x of b.blocks) {
+    if (!x.text || off.has(x.label) || PICTURE.test(x.text)) continue;
+    s += !s ? x.text : x.cont ? joint(s, x.text) + x.text : "\n\n" + x.text;
+  }
+  return s;
+}
+// A paragraph carried over a column or a page break is joined with a space,
+// but with none after a hyphen, or next to Chinese or Japanese, which put no
+// spaces between words.
+const CJK = /[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/;
+const joint = (a, b) => /-$/.test(a) || CJK.test(a.slice(-1)) || CJK.test(b[0]) ? "" : " ";
+// Download .json: the page, and each block shown with its label, its box in
+// the page's pixels and its text (none for a picture's tag, or from a task
+// for boxes alone); a block LightOnOCR-3 carried on says so.
+function jsonOf(r) {
+  const blocks = blocksOf(r).blocks.filter(b => !off.has(b.label)).map(b => Object.assign(
+    { label: b.label, box: pxOf(b.box, r).map(v => Math.round(v)) },
+    b.cont ? { continued: true } : {},
+    b.text && !PICTURE.test(b.text) ? { text: b.text } : {}));
+  return JSON.stringify({ page: page.name, width: page.w, height: page.h, blocks }, null, 2) + "\n";
 }
 
 /* the queue */
@@ -755,12 +1144,14 @@ function removePage(p) {
   if (p === page) { page = pages[0] || null; pickPage(); }
   draw();
 }
-// every page in one file, a heading each: its latest Document run, else its latest
+// every page in one file, a heading each: its latest Document run, else its
+// latest, as Download .md gives it
 function downloadAll() {
   const parts = [];
   for (const p of pages) {
     const runs = p.runs.filter(r => r.out.trim()), r = runs.filter(r => r.task === "document").pop() || runs.pop();
-    if (r) parts.push(`# ${p.name}\n\n${r.out.trim()}\n`);
+    const t = r && textOf(r);
+    if (t) parts.push(`# ${p.name}\n\n${t}\n`);
   }
   if (parts.length) download(parts.join("\n"), "pages.md", "text/markdown");
 }
@@ -792,7 +1183,9 @@ function layout() {
 // The page in its pane: fitted, less a margin, then zoomed by the wheel, a
 // pinch, a double tap or the buttons, and moved by a drag. In Region a drag
 // draws the box instead, kept in the picture's own pixels, and the page moves
-// with two fingers, the middle button or Space held.
+// with two fingers, the middle button or Space held. Over a layout answer's
+// boxes the pointer marks the one it is on, and a click or a tap picks it,
+// in Region too, where it leaves the box drawn as it was.
 const zv = { s: 0, f: 0, x: 0, y: 0, page: null };   // scale, the fitted scale, offset in the pane, the page fitted
 const BAND = 40;                                     // px at the pane's foot: the caption and the zoom buttons
 function fitPic() {
@@ -821,7 +1214,7 @@ function zoomAt(k, x, y) {
 }
 {
   const P = $("pane"), pts = new Map();               // pointer id -> where it is in the pane
-  let from = null, was = null, pan = null, pinch = null, tapAt = 0, space = false, over = false;
+  let from = null, was = null, down = null, pan = null, pinch = null, tapAt = 0, space = false, over = false;
   const on = () => page && picOf.has(page.id);
   const local = e => { const b = P.getBoundingClientRect(); return [e.clientX - b.left, e.clientY - b.top]; };
   const px = ([x, y]) => [Math.max(0, Math.min(page.w, (x - zv.x) / zv.s)), Math.max(0, Math.min(page.h, (y - zv.y) / zv.s))];
@@ -834,11 +1227,11 @@ function zoomAt(k, x, y) {
       if (from) { from = null; rect = was; drawBox(); }
       const [d, x, y] = two();
       pan = null; pinch = { d, x, y, s: zv.s, zx: zv.x, zy: zv.y };
-    } else if (scope === "region" && !e.button && !space) { was = rect; from = px(local(e)); }
+    } else if (scope === "region" && !e.button && !space) { was = rect; down = local(e); from = px(down); }
     else { pan = { at: local(e), x: zv.x, y: zv.y, t: e.timeStamp }; P.classList.add("moving"); }
   });
   P.addEventListener("pointermove", e => {
-    if (!pts.has(e.pointerId)) return;
+    if (!pts.has(e.pointerId)) { if (e.pointerType !== "touch" && on()) hover(boxAt(local(e))); return; }
     const at = local(e);
     pts.set(e.pointerId, at);
     if (pinch) {                                      // the point under the fingers stays under them
@@ -864,9 +1257,11 @@ function zoomAt(k, x, y) {
       if (tap && e.timeStamp - tapAt < 400) {         // a double tap: fitted, or 2.5 times that
         tapAt = 0;
         if (zv.s > zv.f * 1.01) { zv.s = zv.f; place(); } else zoomAt(2.5, ...at);
-      } else if (tap) tapAt = e.timeStamp;
+      } else if (tap) { tapAt = e.timeStamp; if (lay) pick(boxAt(at), "page"); }
     } else if (from) {
       from = null;
+      const at = local(e);
+      if (lay && Math.hypot(at[0] - down[0], at[1] - down[1]) < 6) { rect = was; drawBox(); return pick(boxAt(at), "page"); }
       if (rect) rect = [Math.floor(rect[0]), Math.floor(rect[1]), Math.ceil(rect[2]), Math.ceil(rect[3])];
       if (rect && (rect[2] - rect[0] < 8 || rect[3] - rect[1] < 8)) rect = null;    // a click, not a box
       draw();
@@ -889,7 +1284,7 @@ function zoomAt(k, x, y) {
   // Space held with the pointer on the page is for moving it, whatever has
   // the focus (the Region button, just pressed), but a box taking text
   P.addEventListener("pointerenter", () => { over = true; });
-  P.addEventListener("pointerleave", () => { over = false; });
+  P.addEventListener("pointerleave", () => { over = false; hover(-1); });
   addEventListener("keydown", e => {
     if (e.code === "Space" && over && !/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) { space = true; e.preventDefault(); }
   });
@@ -902,11 +1297,17 @@ $("tabs").onclick = e => {
   if (!b) return;
   if (b.dataset.t === "task" || b.dataset.t === "image") tab = b.dataset.t; else { tab = "out"; view = b.dataset.t; }
   show();
+  if (lay && sel >= 0) tab === "image" ? toBox(sel) : toBlock(sel);   // the block picked on the other tab
 };
 $("add").onclick = $("add2").onclick = $("add3").onclick = () => $("pagefile").click();
 $("pagefile").onchange = () => { addPages([...$("pagefile").files]); $("pagefile").value = ""; };
 $("scope").onclick = e => { const b = e.target.closest("button"); if (b) { scope = b.dataset.s; draw(); } };
-$("views").onclick = e => { const b = e.target.closest("button"); if (b) { view = b.dataset.v; show(); } };
+$("views").onclick = e => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  view = b.dataset.v; show();
+  if (lay && sel >= 0) toBlock(sel);
+};
 $("edit").onclick = () => { editing = !editing; draw(); if (editing) $("prompt").focus(); };
 $("prompt").addEventListener("input", show);
 $("slotin").addEventListener("input", () => { typed[task.id] = $("slotin").value; $("prompt").value = fill(task) ?? task.prompt; show(); });
@@ -921,14 +1322,39 @@ $("slotin").addEventListener("paste", e => {
 $("slotin").addEventListener("keydown", e => { if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !pendingJob()) runOrStop(); });
 $("run").onclick = $("run2").onclick = runOrStop;
 $("runall").onclick = runAll;
+const EMPTY = "Nothing shown has any text.";
+const fileOf = r => safeName(page.name.replace(/\.[^.]*$/, "") + (r.task === "document" ? "" : " - " + r.label), "page");
 $("copyout").onclick = async () => {
-  if (shownRun) note(await copyText(shownRun.out.trim()) ? "Copied." : "This browser would not copy it: select the text instead.");
+  const t = shownRun && textOf(shownRun);
+  if (shownRun) note(!t ? EMPTY : await copyText(t) ? "Copied." : "This browser would not copy it: select the text instead.");
 };
 $("dlmd").onclick = () => {
-  const r = shownRun;
-  if (r) download(r.out.trim() + "\n", safeName(page.name.replace(/\.[^.]*$/, "") + (r.task === "document" ? "" : " - " + r.label), "page") + ".md",
-                  "text/markdown");
+  const r = shownRun, t = r && textOf(r);
+  if (r) t ? download(t + "\n", fileOf(r) + ".md", "text/markdown") : note(EMPTY);
 };
+$("dljson").onclick = () => { if (shownRun && lay) download(jsonOf(shownRun), fileOf(shownRun) + ".json", "application/json"); };
+// a chip switches its label's blocks off, or on again
+$("chips").onclick = e => {
+  const c = e.target.closest("button");
+  if (!c) return;
+  if (!off.delete(c.dataset.l)) off.add(c.dataset.l);
+  c.setAttribute("aria-pressed", String(!off.has(c.dataset.l)));
+  applyChips();
+};
+// The list's items, each linked with its box: hovered or focused, an item
+// marks it; clicked (but not to end a drag that selects its text), or with
+// Enter or Space, it brings the box into view.
+const itemAt = e => { const b = lay && e.target.closest(".ocr-blk"); return b ? +b.dataset.j : -1; };
+$("out").addEventListener("mouseover", e => hover(itemAt(e)));
+$("out").addEventListener("mouseleave", () => hover(-1));
+$("out").addEventListener("focusin", e => hover(itemAt(e)));
+$("out").addEventListener("focusout", () => hover(-1));
+$("out").addEventListener("click", e => { const j = itemAt(e); if (j >= 0 && getSelection().isCollapsed) pick(j, "list"); });
+$("out").addEventListener("keydown", e => {
+  if ((e.key === "Enter" || e.key === " ") && !e.ctrlKey && !e.metaKey && lay && e.target.matches(".ocr-blk")) {
+    e.preventDefault(); pick(+e.target.dataset.j, "list");
+  }
+});
 $("dlall").onclick = downloadAll;
 $("tables").onchange = () => { settings.tables = $("tables").value; saveSettings(); };
 $("wipepages").onclick = () => {
