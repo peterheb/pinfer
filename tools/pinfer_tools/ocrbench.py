@@ -608,7 +608,10 @@ def print_summary(models, pages, summ, refs, task):
         for i, a in enumerate(models):
             pr("[%d] %-*s" % (i + 1, w - 1, a.label) + "".join(
                 "%9s" % ("-" if a is b else _f(summ["agree"][a.key, b.key], "%.3f")) for b in models))
-        pr("to score against the page itself, save its text beside it as PAGE.ref.md or PAGE.txt")
+        pr("a file that leaves headers and footers out (Xiaomi-OCR-0's Document prompt asks it "
+           "to) is that much further from the files that write them; to score against the page "
+           "itself, save its text beside it as PAGE.ref.md or PAGE.txt, each header, footer and "
+           "page number between <furniture> and </furniture>")
 
 
 # ---------------------------------------------------------------- run ----

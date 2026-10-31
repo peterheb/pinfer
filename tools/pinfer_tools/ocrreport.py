@@ -249,7 +249,9 @@ def page_html(i, page, models, answers, scores, refs, marks, page_dir):
     tabs.append('<input type=radio name="p%d" id="p%d-%d"><label for="p%d-%d">reference</label>' % (i, i, k, i, k))
     if ref_text is None:
         panels.append("<div class=panel><p>No reference: save this page's text beside it as "
-                      "<code>%s.ref.md</code> or <code>%s.txt</code>.</p></div>" % (_esc(page.id), _esc(page.id)))
+                      "<code>%s.ref.md</code> or <code>%s.txt</code>, each header, footer and page "
+                      "number between <code>&lt;furniture&gt;</code> and "
+                      "<code>&lt;/furniture&gt;</code>.</p></div>" % (_esc(page.id), _esc(page.id)))
     else:
         nf = int(free.sum()) if free is not None else 0
         panels.append('<div class=panel><div class=nums>%s, %d characters as scored%s</div>'
