@@ -110,14 +110,22 @@ CHUNK_BYTES = 1 << 26          # rows per pass, in source bytes: cache-friendly,
 # 1.04 / 4.9 / 12.8 / 26 / 85 s), and the text prefill of the image's tokens
 # 0.32 / 1.28 / 2.98 / 5.5 / 13.4 s beside them.
 VISION_TOKENS = 256
-# Xiaomi-OCR-0 reads whole pages, so its file's budget is its own. On 210
-# olmOCR-bench pages rendered at 2048 px on the long edge (about 3000 image
-# tokens each), the score without the headers-and-footers file is 85.2 at the
-# page's own size, 84.2 at 2304 (t 1.86, paired by page), 82.8 at 1296 (t 3.85)
-# and 73.9 at 784; 2304 is the smallest within a point that the pairing cannot
-# tell apart. On a Pi 5 it puts the first token 64 s after the page instead of
-# 114 s (README, "Xiaomi-OCR-0").
-XIAOMI_OCR_VISION_TOKENS = 2304
+# An OCR file reads whole pages, so its budget is its own: the smallest that
+# scores within a point of the page's own size and that pairing by page cannot
+# tell apart, on 210 olmOCR-bench pages rendered at 2048 px on the long edge
+# (about 3000 image tokens each), scored without the headers-and-footers file.
+#   Xiaomi-OCR-0: 85.2 at the page's own size, 84.2 at 2304 (t 1.86), 82.8 at
+#     1296 (t 3.85), 73.9 at 784. On a Pi 5, 2304 puts the first token 64 s
+#     after the page instead of 114 s (README, "Xiaomi-OCR-0").
+#   OvisOCR3: 82.3 at the page's own size, 82.0 at 2304 (t 0.55), 77.7 at 1296
+#     (t 4.51); at 2304 its layout finds as many of 40 OmniDocBench pages'
+#     blocks (recall -0.001, t -0.09).
+#   LightOnOCR-3: 84.0 at the page's own size, 82.3 at 2304 (t 2.29), 82.5 at
+#     1296 (1.5 points down, t 1.47), and at 2304 its layout draws boxes where
+#     there are no blocks (precision -0.021, t -2.26). So it reads a page at
+#     its own size, up to a 2048-px square, as its card's pages are.
+#   (README, "LightOnOCR-3 and OvisOCR3".)
+OCR_VISION_TOKENS = {"xiaomi-ocr": 2304, "ovisocr": 2304, "lightonocr": 4096}
 
 
 def log(msg):
@@ -2728,8 +2736,9 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
                                            untied and e.name == "embedding"), cols)
         dims = (rows, cols) if rows > 1 else (cols,)
         b.tensor(e.name, ty, dims, _qwen35_st_producer(src, e, ty, head_dim))
-    if not opt.vision_tokens and gendefaults.family("qwen35", chat, name) == "xiaomi-ocr":
-        opt.vision_tokens = XIAOMI_OCR_VISION_TOKENS
+    ocr = gendefaults.family("qwen35", chat, name)
+    if not opt.vision_tokens and ocr in OCR_VISION_TOKENS:
+        opt.vision_tokens = OCR_VISION_TOKENS[ocr]
     add_qwen35_vision(b, path, opt, cfg, src)
     b.gen(gendefaults.resolve("qwen35", chat, name, path))
     b.derived_meta.update(gendefaults.family_meta("qwen35", chat, name))
