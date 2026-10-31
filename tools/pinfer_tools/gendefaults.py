@@ -404,12 +404,105 @@ XIAOMI_TASKS = [
      "prompt": "{question}\nAnswer the question using a single word or phrase."},
 ]
 
+# LightOnOCR-3-0.8B's two prompt modes, its card's "Prompt Modes"
+# (lightonai/LightOnOCR-3-0.8B at 36d8636): "called with an empty prompt
+# (`""`; the image only), they output all textual elements of the page as
+# markdown", and called with `grounding` each block comes after a placeholder
+# giving its label and its box (core/ocr.h, blocks). The card's examples send
+# the empty prompt as no text part at all (`if prompt: content.append(...)`),
+# so the Document task sends the picture alone, and the file carries no
+# image.prompt: a page sent with no text is already the card's transcription
+# request, and the engine refuses a file with both (core/model.c). The empty
+# prompt is the one its olmOCR-bench score in the README was measured with.
+# "Other instructions are out of distribution", so these two are all its tasks.
+LIGHTON_TASKS = [
+    {"id": "document", "label": "Document", "input": "page", "out": "markdown",
+     "prompt": ""},
+    {"id": "layout", "label": "Layout", "input": "page", "out": "blocks",
+     "prompt": "grounding"},
+]
+
+# OvisOCR3's three document parsing modes, its card's "Document Parsing" table
+# (ATH-MaaS/OvisOCR3 at 4833d5d): Markdown, Structured and Layout only, each
+# prompt its prompts/*.txt byte for byte. Those files end with no newline, and
+# the card sends these three as its load_prompt reads them (general_ocr_prompt
+# strips the general OCR prompts; these it does not). Structured and Layout
+# only answer a JSON array of boxes (core/ocr.h, layout). The file's
+# image.prompt is document_markdown, the one its olmOCR-bench score in the
+# README was measured with. The card's 15 other prompts (region OCR,
+# reference grounding, key information and the rest) are not carried: each
+# would ship on a measurement of its own.
+OVIS_MARKDOWN = (
+    'Extract all readable content from the image in natural human reading order and '
+    'output the result as a single Markdown document. For charts or images, represent '
+    'them using an HTML image tag: <img src="images/bbox_{left}_{top}_{right}_{bottom}.jpg" />, '
+    'where left, top, right, bottom are bounding box coordinates scaled to [0, 1000). '
+    'Format formulas as LaTeX. Format tables as HTML: <table>...</table>. Transcribe all '
+    'other text as standard Markdown. Preserve the original text without translation or '
+    'paraphrasing.'
+)
+OVIS_STRUCTURED = (
+    'Analyze the document structure and extract text content. Return a single JSON array '
+    'in natural reading order.\n'
+    '\n'
+    'Each element follows this schema:\n'
+    '`{"bbox": [x_min, y_min, x_max, y_max], "category": "string", "content": "string"}`\n'
+    '\n'
+    'Rules:\n'
+    '1. The bbox coordinates are integers scaled to [0, 1000).\n'
+    '2. The category is exactly one of:\n'
+    '["abstract", "algorithm", "aside_text", "chart", "content", "display_formula", '
+    '"doc_title", "figure_title", "footer", "footer_image", "footnote", '
+    '"formula_number", "header", "header_image", "image", "inline_formula", "number", '
+    '"paragraph_title", "reference_content", "seal", "table", "text", "vertical_text", '
+    '"vision_footnote"].\n'
+    '3. The content formatting depends on category:\n'
+    '- For "footer_image", "header_image", "image", or "chart": write as an HTML image '
+    'tag <img src="images/bbox_{x_min}_{y_min}_{x_max}_{y_max}.jpg" />.\n'
+    '- For "display_formula" or "inline_formula": write in LaTeX.\n'
+    '- For "table": write as a standard HTML `<table>...</table>`.\n'
+    '- Otherwise: write in Markdown.\n'
+    '4. Output must be strictly valid JSON. Properly escape quotes and special '
+    'characters inside content.'
+)
+OVIS_LAYOUT = (
+    'Analyze the document structure and return a single JSON array in natural reading '
+    'order.\n'
+    '\n'
+    'Each element follows this schema:\n'
+    '`{"bbox": [x_min, y_min, x_max, y_max], "category": "string"}`\n'
+    '\n'
+    'Rules:\n'
+    '1. The bbox coordinates are integers scaled to [0, 1000).\n'
+    '2. The category is exactly one of:\n'
+    '["abstract", "algorithm", "aside_text", "chart", "content", "display_formula", '
+    '"doc_title", "figure_title", "footer", "footer_image", "footnote", '
+    '"formula_number", "header", "header_image", "image", "inline_formula", "number", '
+    '"paragraph_title", "reference_content", "seal", "table", "text", "vertical_text", '
+    '"vision_footnote"].'
+)
+OVIS_TASKS = [
+    {"id": "document", "label": "Document", "input": "page", "out": "markdown",
+     "prompt": OVIS_MARKDOWN},
+    {"id": "layout", "label": "Layout", "input": "page", "out": "layout",
+     "prompt": OVIS_STRUCTURED},
+    {"id": "boxes", "label": "Boxes only", "input": "page", "out": "layout",
+     "prompt": OVIS_LAYOUT},
+]
+
 META_KEYS = ("image.prompt", "out.tables", "ocr.tasks")
 META = {
     "xiaomi-ocr": {
         "image.prompt": XIAOMI_DOC,
         "out.tables": "otsl",
         "ocr.tasks": json.dumps(XIAOMI_TASKS, ensure_ascii=False, separators=(",", ":")),
+    },
+    "lightonocr": {
+        "ocr.tasks": json.dumps(LIGHTON_TASKS, ensure_ascii=False, separators=(",", ":")),
+    },
+    "ovisocr": {
+        "image.prompt": OVIS_MARKDOWN,
+        "ocr.tasks": json.dumps(OVIS_TASKS, ensure_ascii=False, separators=(",", ":")),
     },
 }
 

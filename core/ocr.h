@@ -12,13 +12,48 @@
 
 enum { PN_OCR_MAX = 16 };                        /* tasks in one file */
 enum { PN_OCR_PAGE, PN_OCR_REGION };             /* pn_ocr_task.input */
-enum { PN_OCR_MARKDOWN, PN_OCR_TEXT, PN_OCR_TABLE, PN_OCR_LATEX, PN_OCR_JSON };
 enum { PN_OCR_NO_SLOT, PN_OCR_FIELDS, PN_OCR_QUESTION };
+
+/* pn_ocr_task.out: the form a task's answer comes in, a promise to a client
+ * about how to read and draw it. The engine sends every kind as the model
+ * writes it, but for a table in OTSL, which out.tables governs (core/otsl.h).
+ *
+ *   markdown  a page as Markdown, its formulas in LaTeX and its tables in HTML.
+ *   text      plain text: a region read, or a short answer.
+ *   table     one table (Xiaomi-OCR-0's in OTSL, so HTML once rewritten).
+ *   latex     one formula in LaTeX.
+ *   json      a JSON object: the fields asked for, or with none asked, the
+ *             ones the model finds.
+ *   blocks    LightOnOCR-3's grounding answer: Markdown in which each block
+ *             opens with ![label](x0,y0,x1,y1), the box in thousandths of the
+ *             picture's width and height (the page, or the region cut from
+ *             it), and the label one of the card's 16: text, title, list,
+ *             table, image, chart, formula, caption, header, footer,
+ *             page_number, footnote, code, aside_text, header_image,
+ *             footer_image. A + after the label marks a paragraph continued
+ *             from an earlier block. The block's text follows: on the same
+ *             line in the model's answers, on the next in the card's example,
+ *             so a reader takes either. An image block's text is a short
+ *             description and a chart's an HTML table of its data.
+ *   layout    OvisOCR3's document_structured and document_layout answers: a
+ *             JSON array of {"bbox": [x0, y0, x1, y1], "category": label,
+ *             "content": text} in reading order, content absent for
+ *             document_layout. The boxes are on 0 to 1000 of the picture's
+ *             width and height (the card says [0, 1000)); the 24 labels are
+ *             the ones the two prompts list (tools/pinfer_tools/
+ *             gendefaults.py); content is LaTeX for a formula, an HTML table
+ *             for a table, an <img> naming its box for a picture or a chart,
+ *             and Markdown for the rest. The model writes the array
+ *             pretty-printed, one value to a line.
+ */
+enum { PN_OCR_MARKDOWN, PN_OCR_TEXT, PN_OCR_TABLE, PN_OCR_LATEX, PN_OCR_JSON,
+       PN_OCR_BLOCKS, PN_OCR_LAYOUT };
 
 typedef struct {
     char  id[24], label[48];
     int   input, out, slot;
-    char *prompt;          /* the card's text, {fields} or {question} where the slot goes */
+    char *prompt;          /* the card's text, {fields} or {question} where the slot goes;
+                            * empty for a task that sends the picture alone */
     char *bare;            /* sent instead when the slot is left empty, or NULL */
 } pn_ocr_task;
 
@@ -30,7 +65,9 @@ typedef struct pn_ocr {
 /* Parses ocr.tasks strictly (docs/MEMORY_SAFETY.md): a JSON list of 1 to
  * PN_OCR_MAX objects, each with an id, a label, an input, an out and a
  * prompt, and optionally a slot and a bare prompt, every string bounded and
- * free of control characters a terminal would act on. 0 ok, else -1 with a
+ * free of control characters a terminal would act on. A prompt may be empty,
+ * where there is no slot to hold: that task sends the picture alone, which is
+ * how LightOnOCR-3's card asks for a page's text. 0 ok, else -1 with a
  * sentence in `why`. */
 int  pn_ocr_parse(const char *json, pn_ocr *o, char *why, size_t why_n);
 void pn_ocr_free(pn_ocr *o);
@@ -39,16 +76,22 @@ const char *pn_ocr_input_name(int input);
 const char *pn_ocr_out_name(int out);
 const char *pn_ocr_slot_name(int slot);
 
+/* The first task that sends the picture alone, its prompt empty, or NULL; o
+ * may be NULL. A picture sent with no text is that task, which is why a file
+ * that has one carries no image.prompt (core/model.c). */
+const pn_ocr_task *pn_ocr_alone(const pn_ocr *o);
+
 /* The text a task sends, `text` filled into its slot by literal replacement,
  * since prompts contain braces. A question is trimmed and replaces every
  * {question}. Fields are split at commas, fullwidth commas and newlines,
  * trimmed of ASCII white space, empty and repeated names dropped, and
  * written as json.dumps({name: ""}, ensure_ascii=False, indent=4) in place
  * of every {fields}: the schema Xiaomi-OCR-0's card and demo send. An empty
- * slot sends the bare prompt where there is one. A malloc'd string, or NULL
- * with a sentence in `why` (a task with no slot given text, or a slot left
- * empty with no bare prompt). A client that fills a slot itself does the
- * same to send the same text. */
+ * slot sends the bare prompt where there is one. A malloc'd string, empty
+ * for a task that sends the picture alone, which then goes with no text part
+ * at all; or NULL with a sentence in `why` (a task with no slot given text,
+ * or a slot left empty with no bare prompt). A client that fills a slot
+ * itself does the same to send the same text. */
 char *pn_ocr_prompt(const pn_ocr_task *t, const char *text, char *why, size_t why_n);
 
 #endif

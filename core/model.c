@@ -8,7 +8,7 @@
  */
 #include "pinfer.h"
 #include "decide.h"   /* pn_decide_calibration */
-#include "ocr.h"      /* pn_ocr_parse */
+#include "ocr.h"      /* pn_ocr_parse, pn_ocr_alone */
 #include "os.h"
 #include "tokdata.h"
 #include "vision.h"
@@ -439,7 +439,13 @@ static void bind_set(pn_model *m, const char *path) {
 
 /* An OCR file's tasks (core/ocr.c), parsed strictly at load rather than at
  * the first request that reads them. They say what to do with a picture, so
- * a file that cannot read one carries them by mistake. */
+ * a file that cannot read one carries them by mistake.
+ *
+ * A task whose prompt is empty sends the picture alone, and a picture that
+ * comes with no text is asked image.prompt (pn_chat_content). A client of
+ * serve sends that task as a picture and no text, so in a file with both it
+ * would get image.prompt's answer and not the task's: the file carries one or
+ * the other (LightOnOCR-3's has no image.prompt, gendefaults.py). */
 static void bind_ocr(pn_model *m, const char *path) {
     const char *tasks = pn_model_meta(m, "ocr.tasks");
     if (!tasks) return;
@@ -448,6 +454,10 @@ static void bind_ocr(pn_model *m, const char *path) {
     char why[200];
     m->ocr = pn_alloc(sizeof *m->ocr);
     if (pn_ocr_parse(tasks, m->ocr, why, sizeof why)) pn_die("%s: ocr.tasks: %s", path, why);
+    const pn_ocr_task *alone = pn_ocr_alone(m->ocr);
+    if (alone && pn_model_meta(m, "image.prompt"))
+        pn_die("%s: ocr.tasks: the %s task sends the picture alone, but this file asks "
+               "such a picture its image.prompt", path, alone->id);
 }
 
 void pn_model_load(pn_model *m, const char *path) {
