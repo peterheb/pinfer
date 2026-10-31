@@ -379,9 +379,9 @@ $(B)tests/mathcheck$(EXE): tests/mathcheck.c core/libm.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/mathcheck.c $(LDFLAGS)
 
-$(B)tests/pnfcheck$(EXE): tests/pnfcheck.c core/pnf.c core/pnf.h core/tokdata.h
+$(B)tests/pnfcheck$(EXE): tests/pnfcheck.c core/pnf.c core/pnf.h core/tokdata.h core/utf8.c core/utf8.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/pnfcheck.c core/pnf.c
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/pnfcheck.c core/pnf.c core/utf8.c
 
 # tests/kref.o is backend/ref under other names, built with this backend's
 # flags, so that kcheck can hold the int8 gemm to it bit for bit.
@@ -634,7 +634,7 @@ check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/mathcheck$(EXE) $(B)te
 check-pnf-sanitize:
 	$(CC) -std=c11 -O1 -g -Wall -Wextra -Wpedantic -Werror \
 	      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
-	      $(INC) -o tests/pnfcheck-san tests/pnfcheck.c core/pnf.c
+	      $(INC) -o tests/pnfcheck-san tests/pnfcheck.c core/pnf.c core/utf8.c
 	ASAN_OPTIONS=detect_leaks=0 ./tests/pnfcheck-san
 
 # Is the inline budget still on? The old check for this was

@@ -93,6 +93,20 @@ int main(void) {
 
     MUTATE("unterminated arch", memset(((pn_header *)b)->arch, 'a', 32));
     MUTATE("unterminated name", memset(((pn_header *)b)->name, 'n', 64));
+    /* the name is printed and put in JSON as it stands (pnf.c, name_ok) */
+    MUTATE("a quote in the name", strcpy(((pn_header *)b)->name, "a\"b"));
+    MUTATE("a backslash in the name", strcpy(((pn_header *)b)->name, "a\\b"));
+    MUTATE("an escape in the name", strcpy(((pn_header *)b)->name, "a\x1b[2Jb"));
+    MUTATE("DEL in the name", strcpy(((pn_header *)b)->name, "a\x7f" "b"));
+    MUTATE("a C1 control in the name", strcpy(((pn_header *)b)->name, "a\xc2\x9b" "b"));
+    MUTATE("a lone byte in the name", strcpy(((pn_header *)b)->name, "L\x98tographed"));
+    MUTATE("a cut character ending the name", strcpy(((pn_header *)b)->name, "a\xe6\xa8"));
+    {
+        _Alignas(8) unsigned char b[FILE_SIZE];
+        memcpy(b, valid_file, sizeof b);
+        strcpy(((pn_header *)b)->name, "Qwen3.5-0.8B \xe6\xa8\xa1\xe5\x9e\x8b \xc2\xa0\xf0\x9f\x93\x84");
+        want(1, "a UTF-8 name, a no-break space and an emoji in it", b, sizeof b);
+    }
     MUTATE("parameter count", ((pn_header *)b)->n_params = UINT32_MAX);
     MUTATE("parameter offset", ((pn_header *)b)->params_off++);
     MUTATE("descriptor offset", ((pn_header *)b)->tensors_off++);

@@ -8,6 +8,7 @@
  */
 #include "pnf.h"
 #include "tokdata.h"
+#include "utf8.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -145,6 +146,23 @@ static int row_size(uint32_t type, uint32_t cols, uint64_t *out) {
     }
 }
 
+/* The model's name goes onto the terminal and into serve's JSON as it
+ * stands, so it is text that needs no escaping in either: UTF-8 with no
+ * control character (C0, DEL or C1), quote or backslash. Every file of the
+ * tree's 333 has a plain ASCII name. */
+static int name_ok(const char *s) {
+    size_t n = strlen(s);
+    for (size_t i = 0; i < n;) {
+        unsigned char c = (unsigned char)s[i];
+        int k = pn_utf8_char(s + i, n - i);
+        if (k < 0 || c < 0x20 || c == 0x7F || c == '"' || c == '\\'
+            || (c == 0xC2 && (unsigned char)s[i + 1] < 0xA0))
+            return 0;
+        i += (size_t)k;
+    }
+    return 1;
+}
+
 int pn_pnf_validate(const void *file, size_t size, char *why, size_t why_size) {
     const unsigned char *p = file;
     pn_header h;
@@ -158,6 +176,9 @@ int pn_pnf_validate(const void *file, size_t size, char *why, size_t why_size) {
         return bad(why, why_size, "architecture name is not terminated");
     if (!memchr(h.name, 0, sizeof h.name))
         return bad(why, why_size, "model name is not terminated");
+    if (!name_ok(h.name))
+        return bad(why, why_size, "model name is not plain text: it holds a control character, "
+                   "a quote, a backslash or a byte that is not UTF-8");
     if (!h.arch[0]) return bad(why, why_size, "architecture name is empty");
     if (h.n_params > PN_FILE_MAX_PARAMS)
         return bad(why, why_size, "parameter count %u is out of range", h.n_params);
