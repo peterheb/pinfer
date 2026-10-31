@@ -4173,7 +4173,8 @@ LightOnOCR-3 by 1.2 (t 1.2) and of OvisOCR3 by 2.8 (t 2.25), and all three are
 pages to the 6144-token cap, Xiaomi 2. File by file, the only differences past
 |t| 2 between the fine-tunes are Xiaomi over LightOnOCR-3 on old scans (+7.5,
 t 2.6) and LightOnOCR-3 over OvisOCR3 on old math scans (+9.4, t 2.7), so
-nothing here asks for a second file. Through pinfer, Xiaomi's answer to its
+on text nothing here asks for a second file; a page's layout does, and your
+own pages may (the next section). Through pinfer, Xiaomi's answer to its
 card's `receipt.jpg` is the card's `receipt.md` byte for byte at `q8_0`.
 
 **The budget is 2304 image tokens**, the file's `v.max_tokens`. Xiaomi at
@@ -4192,9 +4193,10 @@ reads a full page at its own size.
 
 **The type is `q6_k`, the tower `q8_0`**, as for Qwen3.5-0.8B. On the 210
 pages at 2304 the `q6_k` file scores 84.9 against `q8_0`'s 84.2 (t 1.3). On
-text alone it is not free: paired nll over 400 KB of the `q8_0` file's own
-transcriptions reads +1.21% (t 5.05), about what Qwen3.5-0.8B's `q6_k` costs
-after an image (+0.90%, t 4.95).
+text alone it is not free: paired nll over the first 2,048 tokens of the
+`q8_0` file's own transcriptions (arXiv pages; `pinfer ppl` reads one
+context) reads +1.21% (t 5.05), about what Qwen3.5-0.8B's `q6_k` costs after
+an image (+0.90%, t 4.95).
 
 **On a Pi 5** (pi5a, 4 GB, performance governor, never throttled, 47–65 °C),
 four pages of median length for their test file:
@@ -4214,6 +4216,118 @@ One page of the 840 runs on the ladder emitted a lone byte token, the first
 byte of a character with nothing after it. `serve` and the command line both
 write U+FFFD for it, so the answer is UTF-8 throughout; rerun, that page
 writes the same 2,674 tokens with the byte replaced.
+
+### LightOnOCR-3 and OvisOCR3: the whole page, and where its blocks are
+
+LightOnOCR-3-0.8B (lightonai, 2026-10-07) and OvisOCR3 (ATH-MaaS,
+2026-10-21), both Apache-2.0, are Qwen3.5-0.8B trained to read documents, as
+Xiaomi-OCR-0 is, and the same 473 tensors, so they run through `qwen35` with
+nothing of their own but their tasks. They ship beside Xiaomi-OCR-0, not in
+its place. On olmOCR-bench the three read text within three points of each
+other (the table above), and which reads your pages best depends on your
+pages, which only you have (`ocrbench`, below, measures it). What they write
+differs: LightOnOCR-3 writes the whole page, its running header, footer and
+page number with the rest, and can say where each block is; OvisOCR3 says
+where each block is, what kind it is and what it says, and of the two it
+finds the blocks best.
+
+    ./pinfer models/ovisocr3.pnf --image page.png --task layout > page.json
+    ./pinfer models/lightonocr-3-0.8b.pnf --image page.png > page.md
+
+| file | task | writes | sent after the picture |
+|---|---|---|---|
+| LightOnOCR-3 | `document` | the whole page as Markdown | nothing, as its card sends |
+| | `layout` | a line for each block: `![label](x0,y0,x1,y1)` and its text | `grounding` |
+| OvisOCR3 | `document` | Markdown, a picture as `<img src="images/bbox_…">` | the card's `document_markdown` |
+| | `layout` | a JSON array of `{"bbox", "category", "content"}` in reading order | the card's `document_structured` |
+| | `boxes` | the same array without the text | the card's `document_layout` |
+
+A box is on 0–1000 of the page's width and height, and a page sent with no
+text gets the file's `document` task. LightOnOCR-3 samples as its card does
+(temperature 0.2, top-p 0.9; the card calls any prompt but its two out of
+distribution), and OvisOCR3 decodes greedily, as its card does. In the
+browser the OCR page draws a `layout` answer over the page as a box for each
+block, linked to that block in the list beside it; a chip for each kind of
+block hides it, there and in Copy and the downloads, and Download .json
+writes each block shown with its label, its box in the page's pixels and its
+text.
+
+**Where the blocks are.** On 40 OmniDocBench pages (opendatalab/OmniDocBench
+at `aa1ee96`, four from each of its ten sources, seed 20261030), at `q8_0`
+and each page at its own size, a block of the benchmark's is found when a box
+of the answer covers it at an IoU of 0.5 or more, paired by page:
+
+| 40 OmniDocBench pages | OvisOCR3 `layout` | LightOnOCR-3 `layout` | t |
+|---|---|---|---|
+| blocks found | 0.73 | 0.51 | 3.16 |
+| boxes on a block | 0.79 | 0.64 | 1.65 |
+| English, 14 pages: found, on a block | 0.94, 0.83 | 0.86, 0.86 | 3.8, equal by page |
+| Chinese or mixed, 26 pages: found, on a block | 0.65, 0.76 | 0.37, 0.52 | 2.6, 1.9 |
+
+Dense Chinese newspapers are where the two part most (0.70 of their blocks
+found against 0.01), then vertical text (0.80 against 0.34). Read as text
+against the benchmark's own, headers and footers free, OvisOCR3's `layout` is
+the closer too, CER 0.107 against 0.194 (t 2.66; `ocrbench`, below).
+OvisOCR3's `boxes` finds as many blocks or more (0.79 found, 0.79 on a block)
+in about half the tokens (1,047 against 1,988 a page). A small page loses
+blocks: a 582×820 scan had 64% of its blocks found by OvisOCR3 at its own
+size and 92% enlarged to 2048 px on its long edge, as LightOnOCR-3's were.
+pinfer does not enlarge a page, so send a small scan at about that size.
+
+**Text.** In the olmOCR-bench table above, file by file, LightOnOCR-3 reads
+old math scans better than OvisOCR3 (+9.4, t 2.7) and Xiaomi-OCR-0 old scans
+better than LightOnOCR-3 (+7.5, t 2.6). Their headers-and-footers scores are
+low because both write the headers and footers that test wants left out.
+
+**Budgets.** At `q8_0` on the same 210 pages, without headers and footers,
+by the most image tokens a page may become:
+
+| budget | OvisOCR3 | LightOnOCR-3 |
+|---|---|---|
+| 4096 (the page's own, about 3,000) | 82.3 | **84.0** |
+| 2304 | **82.0**, −0.4 (t 0.55) | 82.3, −1.6 (t 2.29) |
+| 1296 | 77.7, −4.7 (t 4.51) | 82.5, −1.5 (t 1.47) |
+
+OvisOCR3's `v.max_tokens` is 2304, as Xiaomi-OCR-0's: the smallest within a
+point that the pairing cannot tell apart, and at it `layout` finds as many
+blocks on the 40 OmniDocBench pages (−0.001, t −0.09). LightOnOCR-3 loses more
+than a point at either smaller budget, and at 2304 its `layout` draws more
+boxes where there is no block (−0.021 on a block, t −2.26), so its file reads
+a page at its own size, up to 4096 tokens, a 2048-px square: its card renders
+a page 2048 px on its long edge.
+
+**The type is `q6_k`, the tower `q8_0`**, as for Xiaomi-OCR-0. On the 210
+pages, each file at its budget, the `q6_k` file scores 83.7 against `q8_0`'s
+84.0 for LightOnOCR-3 (t 0.56) and 81.4 against 82.0 for OvisOCR3 (t 1.34),
+both within a point that the pairing cannot tell apart. On text alone, paired nll over the first 2,048 tokens of each file's own
+`q8_0` transcriptions, as Xiaomi-OCR-0's was measured, reads +0.57% for
+LightOnOCR-3 (t 2.28) and +0.51% for OvisOCR3 (t 1.60), under Xiaomi-OCR-0's
++1.21%; over 32,768 tokens taken a page from each test file in turn, +0.37%
+(t 5.86) and +0.53% (t 7.46).
+
+**On a Pi 5** (pi5a, 4 GB, ondemand governor, never throttled, 48–66 °C),
+the four pages Xiaomi-OCR-0 was timed on, each file at `q6_k` and its own
+budget, asked as `--task document` asks, in one sitting:
+
+| page | Xiaomi-OCR-0, 2304 | OvisOCR3, 2304 | LightOnOCR-3, 4096 |
+|---|---|---|---|
+| table | 1 min 58 s (747 tokens) | 2 min 9 s (980) | 2 min 54 s (949) |
+| multi-column | 2 min 21 s (1,034) | 2 min 15 s (1,059) | 3 min 3 s (1,056) |
+| arXiv math | 2 min 31 s (1,185) | 2 min 17 s (1,141) | 3 min 5 s (1,130) |
+| long tiny text | 3 min 14 s (1,868) | 3 min 5 s (1,870) | 3 min 21 s (1,947) |
+| to the first token | 64 s | 64 s | 114 s |
+
+The three write about as much (on the 210 pages a median of 900 to 930
+tokens with `document`, at 14–17 tok/s here), so LightOnOCR-3's extra 50 s is
+its budget: the tower encodes a letter page's 3,136 tokens in 94 s where 2,268
+take 50. Xiaomi-OCR-0's times are within about a second of its 2026-10-29
+ones, which were under the performance governor.
+
+**Which one.** Xiaomi-OCR-0 is the file to start with: the best on text
+without headers and footers, with its tables as HTML. OvisOCR3 is the one for
+where the blocks are, Chinese pages included; LightOnOCR-3 for a page whose
+header, footer and page number belong in the text. Your own pages decide it
+better than either benchmark:
 
 ### Which OCR file reads your pages: `ocrbench`
 
