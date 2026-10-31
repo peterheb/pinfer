@@ -211,14 +211,16 @@ function katexOf(src, display, output, strict = false) {
 // spans: each as written, delimiters and all, its body and whether it is
 // display math. Code (fences and `spans`) is left alone. $..$ follows pandoc's
 // rule, so "$5 and $10" stays money: the opening $ has a non-space after it,
-// the closing one a non-space before it and no digit after, on one line and
-// short of a backtick, so "$5 and `$x$`" leaves the code span whole, and
-// short of a table's cell or row tag, HTML's or OTSL's. Without that, prices
-// in a row pair across cells: on olmOCR-bench's invoice 78643402
-// (headers_footers), Xiaomi-OCR-0's $503,458.80 pairs with the $ of the price
-// two cells on, and in OvisOCR3's tables of 173 $\pm$43 (multi_column
-// 07f4d706) a closing $ is before a digit, so a span runs on through rows,
-// their tags drawn as math or shown as text.
+// and the next $ closes the span if it has a non-space before it and no digit
+// after. If that $ cannot close, the opening one is text: a span that looked
+// on for a later $ would hold that one bare, which KaTeX cannot read. So in
+// "$5 for $x^*$" the formula is $x^*$, and in OvisOCR3's 1.4 $\pm$0.5 $^{*}$
+// (olmOCR-bench multi_column 0b128dec) it is $^{*}$. A span is on one line and
+// backtick, so "$5 and `$x$`" leaves the code span whole, and short of a
+// table's cell or row tag, HTML's or OTSL's: on olmOCR-bench's invoice
+// 78643402 (headers_footers), Xiaomi-OCR-0's $503,458.80 would close at the $
+// of $ 2,497,995.60 two cells on, the tags between drawn as math, or offline
+// shown as text.
 const CELL = /^<(?:\/?(?:td|th|tr|thead|tbody|tfoot|table)[\s/>]|(?:fcel|ecel|lcel|ucel|xcel|nl|ched|rhed|srow)>)/i;
 function formulas(src, upto) {
   const found = [];
@@ -253,8 +255,10 @@ function formulas(src, upto) {
     if (c === "$" && src[i + 1] && !/\s/.test(src[i + 1])) {
       let e = i + 1;
       while (e < src.length && src[e] !== "\n" && src[e] !== "`" && !(src[e] === "<" && CELL.test(src.slice(e, e + 8))) &&
-             !(src[e] === "$" && src[e - 1] !== "\\" && !/\s/.test(src[e - 1]) && !/\d/.test(src[e + 1] || ""))) e++;
-      if (src[e] === "$" && e + 1 <= upto) { put(src.slice(i + 1, e), false, e + 1); continue; }
+             !(src[e] === "$" && src[e - 1] !== "\\")) e++;
+      if (src[e] === "$" && !/\s/.test(src[e - 1]) && !/\d/.test(src[e + 1] || "") && e + 1 <= upto) {
+        put(src.slice(i + 1, e), false, e + 1); continue;
+      }
     }
     out += c; i++;
   }
