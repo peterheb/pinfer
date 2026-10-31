@@ -2511,7 +2511,7 @@
           "overall": 86.5,
           "at": "q6_k, budget 2304"
         },
-        "q6_k_vs_q8_0": "84.9 against 84.2 on the 210 pages at 2304 (t 1.3); paired nll over 400 KB of the q8_0 file's own transcriptions +1.21% (t 5.05)"
+        "q6_k_vs_q8_0": "84.9 against 84.2 on the 210 pages at 2304 (t 1.3); paired nll over the first 2,048 tokens of the q8_0 file's own transcriptions +1.21% (t 5.05)"
       },
       "sampling": {
         "defaults": {
@@ -2521,7 +2521,202 @@
         },
         "source": "Xiaomi-OCR-0 card: generate(max_new_tokens=4096, do_sample=False), greedy."
       },
-      "notes": "An OCR model: a page in, Markdown out, formulas as LaTeX, running headers and footers left out. A page sent with no text is asked the card's Document prompt, which the file carries as image.prompt, and the card's other jobs (a text, table or formula region, key fields as JSON, a short answer to a question) are tasks the file carries as ocr.tasks: --task by name, pinfer.ocr in /v1/models. The model writes its tables as OTSL; the engine rewrites them as HTML tables as the answer streams (out.tables otsl, core/otsl.c), and --tables otsl keeps the model's own form. Chosen over LightOnOCR-3-0.8B (84.0, t 1.2) and OvisOCR3 (82.3, t 2.25) on 210 olmOCR-bench pages through pinfer at q8_0, without the headers-and-footers file, which scores a convention; Qwen3.5-0.8B 66.1. Through pinfer at q8_0 its answer to the card's receipt.jpg is the card's receipt.md byte for byte. Its checkpoint has no preprocessor_config.json; the converter reads processor_config.json's image_processor (957cc5b). First published as SeerRay-Lab/Xiaomi-OCR-0, which the file's own metadata names; the repository moved to xiaomi-research at the same revision. Thinking stays off: asked to think it closes the block with its first token (70 pages, all 539 tests the same)."
+      "notes": "An OCR model: a page in, Markdown out, formulas as LaTeX, running headers and footers left out. A page sent with no text is asked the card's Document prompt, which the file carries as image.prompt, and the card's other jobs (a text, table or formula region, key fields as JSON, a short answer to a question) are tasks the file carries as ocr.tasks: --task by name, pinfer.ocr in /v1/models. The model writes its tables as OTSL; the engine rewrites them as HTML tables as the answer streams (out.tables otsl, core/otsl.c), and --tables otsl keeps the model's own form. The file to start with of the three OCR files: ahead of LightOnOCR-3-0.8B (84.0, t 1.2) and OvisOCR3 (82.3, t 2.25) on 210 olmOCR-bench pages through pinfer at q8_0, without the headers-and-footers file, which scores a convention; Qwen3.5-0.8B 66.1. Through pinfer at q8_0 its answer to the card's receipt.jpg is the card's receipt.md byte for byte. Its checkpoint has no preprocessor_config.json; the converter reads processor_config.json's image_processor (957cc5b). First published as SeerRay-Lab/Xiaomi-OCR-0, which the file's own metadata names; the repository moved to xiaomi-research at the same revision. Thinking stays off: asked to think it closes the block with its first token (70 pages, all 539 tests the same)."
+    },
+    {
+      "id": "lightonocr-3-0.8b",
+      "name": "LightOnOCR-3-0.8B",
+      "family": "Qwen3.5",
+      "vendor": "lightonai",
+      "parameters": "852M (Qwen3.5-0.8B's shape and tower)",
+      "arch": "qwen35",
+      "release_date": "2026-10-07",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "lightonai/LightOnOCR-3-0.8B",
+        "vendor_repo": "lightonai/LightOnOCR-3-0.8B",
+        "file": "model.safetensors",
+        "revision": "36d8636925327c671bd8e479c517a004f7566bd9",
+        "sha256": "ae46aa6fd7136d57297ac006ed9ec345b7a2083feb2e99501bedcb014ca3efdf",
+        "url": "https://huggingface.co/lightonai/LightOnOCR-3-0.8B/blob/36d8636925327c671bd8e479c517a004f7566bd9/model.safetensors",
+        "card": "https://huggingface.co/lightonai/LightOnOCR-3-0.8B",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "lightonai"
+      },
+      "build": {
+        "file": "lightonocr-3-0.8b.pnf",
+        "weight_type": "q6_k",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q6_k --lmhead q6_k --vision-type q8_0",
+        "size_bytes": 738601984,
+        "size_mb": 738.6,
+        "bytes_by_type": {
+          "f32": 11936000,
+          "q6_k": 616304640,
+          "q8_0": 104239104
+        },
+        "imatrix": null,
+        "payload_sha256": "e47ddb7f1a5380166afcdb9dd8f16b5596fc9d250562765efecf788c9e881dea",
+        "converter": "pinfer-tools 0.2.0 19350f2",
+        "converted": "2026-10-31",
+        "pinfer_min": "0.2.0",
+        "vision": {
+          "weight_type": "q8_0",
+          "max_tokens": 4096,
+          "bytes": 111821824,
+          "reason": "q8_0, as Qwen3.5-0.8B's tower. Budget 4096, a page at its own size up to a 2048-px square: on 210 olmOCR-bench pages rendered at 2048 px (about 3000 tokens each), q8_0 text, without the headers-and-footers file, 84.0 at the page's own size, 82.3 at 2304 (t 2.29, paired by page), 82.5 at 1296 (t 1.47), neither within a point; at 2304 its grounding draws boxes on no block (precision -0.021 on 40 OmniDocBench pages, t -2.26). On pi5a the first token 114 s after the page. README, 'LightOnOCR-3 and OvisOCR3'."
+        }
+      },
+      "geometry": {
+        "layers": 24,
+        "hidden": 1024,
+        "vocab": 248077,
+        "max_seq_len": 262144,
+        "kv_kb_per_token": 12.0
+      },
+      "pi5": {
+        "board": "pi5a, a 4 GB Pi 5, gcc 14.2 (neon-dp, ondemand governor), not pi5c",
+        "read_mb_per_token": 620.5,
+        "prefill_tok_s": 182.4,
+        "decode_tok_s": 16.0,
+        "decode_two_stage_tok_s": 17.8,
+        "context": 8192,
+        "measured": "2026-10-31",
+        "page_s": {
+          "budget": 4096,
+          "first_token": 114.1,
+          "table_949_tokens": 173.7,
+          "multi_column_1056_tokens": 182.9,
+          "arxiv_math_1130_tokens": 185.4,
+          "long_tiny_text_1947_tokens": 201.3
+        }
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "olmocr_bench_210_pages": {
+          "overall_without_headers_footers": 83.7,
+          "overall": 77.2,
+          "at": "q6_k, budget 4096"
+        },
+        "layout_omnidocbench_40_pages": {
+          "found": 0.51,
+          "on_a_block": 0.64,
+          "at": "q8_0, the page's own size, IoU 0.5; OvisOCR3 0.73 and 0.79"
+        },
+        "q6_k_vs_q8_0": "83.7 against 84.0 on the 210 pages at 4096 (t 0.56); paired nll on the q8_0 file's own transcriptions +0.57% over the first 2,048 tokens (t 2.28), +0.37% over 32,768 tokens taken a page from each test file (t 5.86)"
+      },
+      "sampling": {
+        "defaults": {
+          "temperature": 0.2,
+          "top_p": 0.9,
+          "presence": 0,
+          "repeat": 1
+        },
+        "source": "LightOnOCR-3-0.8B card: temperature 0.2, top_p 0.9."
+      },
+      "notes": "An OCR model that writes the whole page, running header, footer and page number with the rest. A page sent with no text gets its document task, the picture alone (the card's recipe; it calls other prompts out of distribution), and its layout task sends 'grounding': each block on a line, ![label](x0,y0,x1,y1) and its text, boxes on 0-1000, which the web page draws over the page. Ships beside Xiaomi-OCR-0, the file to start with, for a page whose furniture belongs in the text; on 210 olmOCR-bench pages at q8_0 it reads old math scans better than OvisOCR3 (+9.4, t 2.7) and old scans worse than Xiaomi-OCR-0 (-7.5, t 2.6). Thinking stays off: asked to think, it writes the page inside a think block it never closes. Needs a pinfer from 56151dd on, where a task's prompt may be empty and an out kind may be blocks: a build between d7d06d6 and it refuses the file's ocr.tasks."
+    },
+    {
+      "id": "ovisocr3",
+      "name": "OvisOCR3",
+      "family": "Qwen3.5",
+      "vendor": "ATH-MaaS",
+      "parameters": "852M (Qwen3.5-0.8B's shape and tower)",
+      "arch": "qwen35",
+      "release_date": "2026-10-21",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "ATH-MaaS/OvisOCR3",
+        "vendor_repo": "ATH-MaaS/OvisOCR3",
+        "file": "model.safetensors",
+        "revision": "4833d5d2afa6e769ee933f024504d67ace80a24c",
+        "sha256": "aa2311c6b22b07cf3afe9aac6e8bcb02a2b19dd8671b2a91d0b144071577e600",
+        "url": "https://huggingface.co/ATH-MaaS/OvisOCR3/blob/4833d5d2afa6e769ee933f024504d67ace80a24c/model.safetensors",
+        "card": "https://huggingface.co/ATH-MaaS/OvisOCR3",
+        "gated": false
+      },
+      "license": {
+        "id": "apache-2.0",
+        "name": "",
+        "credit": "ATH-MaaS"
+      },
+      "build": {
+        "file": "ovisocr3.pnf",
+        "weight_type": "q6_k",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q6_k --lmhead q6_k --vision-type q8_0",
+        "size_bytes": 738604800,
+        "size_mb": 738.6,
+        "bytes_by_type": {
+          "f32": 11936000,
+          "q6_k": 616304640,
+          "q8_0": 104239104
+        },
+        "imatrix": null,
+        "payload_sha256": "bfe181485a4470f7303c7fbc75f08960bd64bb2e45c0d2e49c527f4e2c112f8a",
+        "converter": "pinfer-tools 0.2.0 19350f2",
+        "converted": "2026-10-31",
+        "pinfer_min": "0.2.0",
+        "vision": {
+          "weight_type": "q8_0",
+          "max_tokens": 2304,
+          "bytes": 111821824,
+          "reason": "q8_0, as Qwen3.5-0.8B's tower. Budget 2304: on 210 olmOCR-bench pages rendered at 2048 px (about 3000 tokens each), q8_0 text, without the headers-and-footers file, 82.3 at the page's own size, 82.0 at 2304 (t 0.55, paired by page), 77.7 at 1296 (t 4.51); at 2304 its layout finds as many of 40 OmniDocBench pages' blocks (recall -0.001, t -0.09). On pi5a the first token 64 s after the page. README, 'LightOnOCR-3 and OvisOCR3'."
+        }
+      },
+      "geometry": {
+        "layers": 24,
+        "hidden": 1024,
+        "vocab": 248070,
+        "max_seq_len": 262144,
+        "kv_kb_per_token": 12.0
+      },
+      "pi5": {
+        "board": "pi5a, a 4 GB Pi 5, gcc 14.2 (neon-dp, ondemand governor), not pi5c",
+        "read_mb_per_token": 620.5,
+        "prefill_tok_s": 186.2,
+        "decode_tok_s": 15.7,
+        "decode_two_stage_tok_s": 17.6,
+        "context": 8192,
+        "measured": "2026-10-31",
+        "page_s": {
+          "budget": 2304,
+          "first_token": 64.2,
+          "table_980_tokens": 128.8,
+          "multi_column_1059_tokens": 135.1,
+          "arxiv_math_1141_tokens": 136.9,
+          "long_tiny_text_1870_tokens": 185.4
+        }
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "olmocr_bench_210_pages": {
+          "overall_without_headers_footers": 81.4,
+          "overall": 73.5,
+          "at": "q6_k, budget 2304"
+        },
+        "layout_omnidocbench_40_pages": {
+          "found": 0.73,
+          "on_a_block": 0.79,
+          "at": "q8_0, the page's own size, IoU 0.5; English 0.94 and 0.83, Chinese or mixed 0.65 and 0.76; LightOnOCR-3 0.51 and 0.64 (found t 3.16)"
+        },
+        "q6_k_vs_q8_0": "81.4 against 82.0 on the 210 pages at 2304 (t 1.34); paired nll on the q8_0 file's own transcriptions +0.51% over the first 2,048 tokens (t 1.60), +0.53% over 32,768 tokens taken a page from each test file (t 7.46)"
+      },
+      "sampling": {
+        "defaults": {
+          "temperature": 0,
+          "presence": 0,
+          "repeat": 1
+        },
+        "source": "OvisOCR3 card: greedy decoding."
+      },
+      "notes": "An OCR model that says where a page's blocks are: its layout task sends the card's document_structured prompt and gets a JSON array of {bbox, category, content} in reading order (PP-DocLayout's 24 labels, boxes on 0-1000), which the web page draws over the page and reads element by element, so a malformed or cut element costs only itself; its boxes task sends document_layout, the boxes without the text, in about half the tokens. A page sent with no text is asked the card's document_markdown prompt (image.prompt), Markdown with a picture as <img src=\"images/bbox_...\">. Ships beside Xiaomi-OCR-0, the file to start with, for a page's layout, Chinese pages included: on 40 OmniDocBench pages it finds 0.73 of the blocks against LightOnOCR-3's 0.51 (t 3.16), 0.70 against 0.01 on dense Chinese newspapers. Thinking stays off. Needs a pinfer from 56151dd on, where an out kind may be layout: a build between d7d06d6 and it refuses the file's ocr.tasks."
     },
     {
       "id": "qwen3.5-2b",
