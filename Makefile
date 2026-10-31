@@ -312,7 +312,7 @@ win_arm64:
 # already take every model through the same code.
 WIN_MODELS := SNAP_MODELS=qwen3.5-0.8b.pnf JSON_MODELS="smollm2-360m.pnf qwen3.5-0.8b.pnf" \
               TOOL_MODELS=qwen3.5-0.8b.pnf
-WIN_TESTS := $(addprefix build/win_x64/tests/,fp16check.exe mathcheck.exe kcheck.exe mdcheck.exe otslcheck.exe ocrcheck.exe \
+WIN_TESTS := $(addprefix build/win_x64/tests/,fp16check.exe mathcheck.exe kcheck.exe mdcheck.exe utf8check.exe otslcheck.exe ocrcheck.exe \
                samplecheck.exe snapcheck.exe headcheck.exe jsoncheck.exe toolcheck.exe decidecheck.exe)
 win_x64_check:
 	$(MAKE) CC=$(WIN_X64_CC) B=build/win_x64/ build/win_x64/pinfer.exe $(WIN_TESTS)
@@ -393,6 +393,12 @@ $(B)tests/mdcheck$(EXE): tests/mdcheck.c core/mdterm.c core/mdterm.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(INC) -o $@ tests/mdcheck.c core/mdterm.c
 
+# The UTF-8 pass every answer and every JSON string goes through, on its own,
+# against Python's bytes.decode("utf-8", "replace").
+$(B)tests/utf8check$(EXE): tests/utf8check.c core/utf8.c core/utf8.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(INC) -o $@ tests/utf8check.c core/utf8.c
+
 # The OTSL table rewriter on its own, against otsl2html.py's answers on
 # Xiaomi-OCR-0's tables (tests/otsl/cases.txt).
 $(B)tests/otslcheck$(EXE): tests/otslcheck.c core/otsl.c core/otsl.h
@@ -419,14 +425,19 @@ $(B)tests/samplecheck$(EXE): tests/samplecheck.c $(B)core/sampler.o $(KCHECK_OBJ
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/samplecheck.c $(B)core/sampler.o $(KCHECK_OBJ) $(LDFLAGS)
 
-# The same checks under strict C11 with ASan and UBSan: the renderer reads
-# untrusted model output into fixed buffers, which is where an off-by-one
-# would live. Not in `check`, since not every board's gcc ships the runtimes.
+# The same checks under strict C11 with ASan and UBSan: the renderer and the
+# UTF-8 pass read untrusted model output into fixed buffers, which is where
+# an off-by-one would live. Not in `check`, since not every board's gcc
+# ships the runtimes.
 check-md-sanitize:
 	$(CC) -std=c11 -O1 -g -Wall -Wextra -Wpedantic -Werror \
 	      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
 	      $(INC) -o tests/mdcheck-san tests/mdcheck.c core/mdterm.c
 	./tests/mdcheck-san
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Wpedantic -Werror \
+	      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+	      $(INC) -o tests/utf8check-san tests/utf8check.c core/utf8.c
+	./tests/utf8check-san
 	$(CC) -std=c11 -O1 -g -Wall -Wextra -Wpedantic -Werror \
 	      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
 	      $(INC) -o tests/otslcheck-san tests/otslcheck.c core/otsl.c
@@ -604,12 +615,13 @@ check-full:
 # toolchain's own objdump.
 OBJDUMP ?= $(if $(filter win,$(OS)),$(subst clang,objdump,$(CC)),objdump)
 ISA_BIN := $(if $(filter avx2,$(BACKEND)),$(B)pinfer$(EXE) $(B)tests/kcheck$(EXE))
-check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/mathcheck$(EXE) $(B)tests/pnfcheck$(EXE) $(B)tests/kcheck$(EXE) $(B)tests/mdcheck$(EXE) $(B)tests/otslcheck$(EXE) $(B)tests/ocrcheck$(EXE) $(B)tests/samplecheck$(EXE) $(B)tests/decidecheck$(EXE) $(ISA_BIN)
+check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/mathcheck$(EXE) $(B)tests/pnfcheck$(EXE) $(B)tests/kcheck$(EXE) $(B)tests/mdcheck$(EXE) $(B)tests/utf8check$(EXE) $(B)tests/otslcheck$(EXE) $(B)tests/ocrcheck$(EXE) $(B)tests/samplecheck$(EXE) $(B)tests/decidecheck$(EXE) $(ISA_BIN)
 	./$(B)tests/fp16check$(EXE)
 	./$(B)tests/mathcheck$(EXE)
 	./$(B)tests/pnfcheck$(EXE)
 	./$(B)tests/kcheck$(EXE)
 	./$(B)tests/mdcheck$(EXE)
+	./$(B)tests/utf8check$(EXE)
 	./$(B)tests/otslcheck$(EXE)
 	./$(B)tests/ocrcheck$(EXE)
 	./$(B)tests/samplecheck$(EXE) tests/sample/golden.txt
