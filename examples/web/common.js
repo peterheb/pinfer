@@ -153,13 +153,18 @@ function md(src) {
 // it names, whether the model wrote it (&dollar;, &#x27;) or the server did
 // (the &amp; core/otsl.c escapes a cell's & to). A tag is a name, then a
 // space, a / or its >, and no < before that >: so a < in a cell's text, as
-// in $a<b$ while KaTeX is not there to take it, stays text. A tag still being
-// written, at the end of a table still arriving, is left out until whole.
+// in a<b, stays text. A tag still being written, at the end of a table still
+// arriving, is left out until whole. A formula in a cell is HTML as the rest
+// of the cell is, so its placeholder is marked as a cell's (t), for rich() to
+// read its entities too: the server writes a cell's \(p<0.05\) as
+// \(p&lt;0.05\).
 const TABLE_TAGS = /^(?:thead|tbody|tfoot|tr|th|td|br|sub|sup|b|strong|i|em)$/;
+// an entity, escaped with the text it is in, let back to name its character
+const entities = s => s.replace(/&amp;(#\d{1,7}|#x[0-9a-f]{1,6}|[a-z][a-z0-9]{1,31});/gi, "&$1;");
 function table(s) {
   s = s.replace(/^\s*&lt;table(?:(?!&gt;)[^])*(?:&gt;|$)/i, "")        // its own opening tag
        .replace(/&lt;\/?[a-z][a-z0-9]*(?:(?!&gt;|&lt;)[^])*$/i, "");
-  const text = t => inline(t).replace(/&amp;(#\d{1,7}|#x[0-9a-f]{1,6}|[a-z][a-z0-9]{1,31});/gi, "&$1;");
+  const text = t => entities(inline(t)).replace(/\uE000/g, "\uE000t");
   const spans = a => (a.match(/\b(?:col|row)span\s*=\s*(?:&quot;|')?\d+/gi) || [])
     .map(x => " " + x.toLowerCase().replace(/\s*=\s*(?:&quot;|')?/, '="') + '"').join("");
   let html = "", at = 0;
@@ -173,36 +178,56 @@ function table(s) {
 
 
 /* ----------------------------------------------------------------- math -- */
-// KaTeX, if the CDN answered; otherwise the text stays as the model wrote it.
-// Math comes out of the source before the markdown does, so a * or _ inside
-// it is never read as emphasis: each span is rendered to HTML and replaced
-// by a placeholder that escaping and markdown pass through untouched, then
-// put back. While a reply streams, only spans that end before its last
-// newline render, so a line's math appears when the line is done and a
-// half-written $ never flickers. Rendered spans are kept, since the reply is
-// redrawn on every token.
-const tex = new Map();                       // displayMode + output + source -> HTML
-function katexOf(src, display, output) {
-  const key = (display ? "D" : "i") + output + src;
-  if (!tex.has(key)) tex.set(key, katex.renderToString(
-    // KaTeX has no @{..} column glue, and models write it; {r@{\quad}l} -> {rl}
-    src.replace(/(\\begin\{array\}\{)([^}]*(?:@\{[^}]*\}[^}]*)+)\}/g,
-                (_, a, cols) => a + cols.replace(/@\{[^}]*\}/g, "") + "}"),
-    { displayMode: display, throwOnError: false, output,
-      errorColor: getComputedStyle(document.documentElement).getPropertyValue("--fg-2").trim() }));
+// KaTeX, if the CDN answered; otherwise each formula stays as the model wrote
+// it, delimiters and all. Either way math comes out of the source before the
+// markdown does, so a * or _ inside it is never read as emphasis: each span is
+// replaced by a placeholder that escaping and markdown pass through untouched,
+// then put back, rendered to HTML or escaped as written. formulas() finds the
+// spans for both, so a page with no uplink shows as written the spans KaTeX
+// would draw, but for one that would run across a table's cells (see there).
+// While a reply streams, only spans that end before its last newline come
+// out, so a line's math appears when the line is done and a half-written $
+// never flickers. Rendered spans are kept, since the reply is redrawn on
+// every token.
+const tex = new Map();                       // strict + displayMode + output + source -> HTML
+// A span's body as KaTeX's HTML. What KaTeX cannot read it shows as written,
+// in --fg-2; strict, it throws instead, and this is null.
+function katexOf(src, display, output, strict = false) {
+  const key = (strict ? "S" : "") + (display ? "D" : "i") + output + src;
+  if (!tex.has(key)) {
+    let html = null;
+    try {
+      html = katex.renderToString(
+        // KaTeX has no @{..} column glue, and models write it; {r@{\quad}l} -> {rl}
+        src.replace(/(\\begin\{array\}\{)([^}]*(?:@\{[^}]*\}[^}]*)+)\}/g,
+                    (_, a, cols) => a + cols.replace(/@\{[^}]*\}/g, "") + "}"),
+        { displayMode: display, throwOnError: strict, output,
+          errorColor: getComputedStyle(document.documentElement).getPropertyValue("--fg-2").trim() });
+    } catch (e) { if (!strict) throw e; }        // not strict, only a fault in KaTeX itself throws
+    tex.set(key, html);
+  }
   return tex.get(key);
 }
-// src with each math span up to `upto` swapped for n, and the
-// spans' HTML. Code (fences and `spans`) is left alone. $..$ follows pandoc's
+// src with each math span up to `upto` swapped for \uE000n\uE001, and the
+// spans: each as written, delimiters and all, its body and whether it is
+// display math. Code (fences and `spans`) is left alone. $..$ follows pandoc's
 // rule, so "$5 and $10" stays money: the opening $ has a non-space after it,
 // the closing one a non-space before it and no digit after, on one line and
-// short of a backtick, so "$5 and `$x$`" leaves the code span whole.
-function texify(src, upto, output) {
-  const parts = [];
+// short of a backtick, so "$5 and `$x$`" leaves the code span whole. With
+// `cells`, it is short of a table's cell or row tag too. Without, a span can
+// run across cells: on olmOCR-bench's invoice 78643402 (headers_footers),
+// Xiaomi-OCR-0's $503,458.80 pairs with the $ of the price two cells on, and
+// in OvisOCR3's tables of 173 $\pm$43 (multi_column 07f4d706) a closing $ is
+// before a digit, so a span runs on through rows. KaTeX draws such a span as
+// math; shown as written, it would put the tags on the page as text, so
+// offline it is cut short.
+const CELL = /^<(?:\/?(?:td|th|tr|thead|tbody|tfoot|table)[\s/>]|(?:fcel|ecel|lcel|ucel|xcel|nl|ched|rhed|srow)>)/i;
+function formulas(src, upto, cells) {
+  const found = [];
   let out = "", i = 0;
   const put = (body, display, end) => {
-    parts.push(katexOf(body, display, output));
-    out += "" + (parts.length - 1) + ""; i = end;
+    found.push({ src: src.slice(i, end), body, display });
+    out += "\uE000" + (found.length - 1) + "\uE001"; i = end;
   };
   while (i < src.length) {
     const c = src[i];
@@ -230,20 +255,24 @@ function texify(src, upto, output) {
     if (c === "$" && src[i + 1] && !/\s/.test(src[i + 1])) {
       let e = i + 1;
       while (e < src.length && src[e] !== "\n" && src[e] !== "`" &&
+             !(cells && src[e] === "<" && CELL.test(src.slice(e, e + 8))) &&
              !(src[e] === "$" && src[e - 1] !== "\\" && !/\s/.test(src[e - 1]) && !/\d/.test(src[e + 1] || ""))) e++;
       if (src[e] === "$" && e + 1 <= upto) { put(src.slice(i + 1, e), false, e + 1); continue; }
     }
     out += c; i++;
   }
-  return { out, parts };
+  return { out, found };
 }
-// src as markdown, a reply's or its reasoning's, its math rendered; `live`
-// holds back whatever is after the last newline
+// src as markdown, a reply's or its reasoning's, its math rendered or as
+// written; `live` holds back whatever is after the last newline. As written,
+// a span in an HTML table's cell (t) reads its entities, as the cell does.
 function rich(src, live, output = "htmlAndMathml") {
-  src = src.replace(/[]/g, "");
-  if (!window.katex) return md(src);
-  const { out, parts } = texify(src, live ? src.lastIndexOf("\n") + 1 : src.length, output);
-  return md(out).replace(/(\d+)/g, (_, n) => parts[n]);
+  src = src.replace(/[\uE000\uE001]/g, "");
+  const { out, found } = formulas(src, live ? src.lastIndexOf("\n") + 1 : src.length, !window.katex);
+  return md(out).replace(/\uE000(t?)(\d+)\uE001/g, (_, cell, n) => {
+    const f = found[n];
+    return window.katex ? katexOf(f.body, f.display, output) : cell ? entities(esc(f.src)) : esc(f.src);
+  });
 }
 
 /* ---------------------------------------------------------------- files -- */
