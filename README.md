@@ -4313,10 +4313,10 @@ no text; from `serve`, a request that is one picture and such a task's
 prompt, or the picture alone, as for the cap. `kie` and `ask` reach `serve`
 as the client's own words, a slot filled in or `kie`'s prompt for no
 fields, so their picture is read as any other is. `/v1/models` gives the
-rule as `pinfer.vision.page_edge` and `page_scale`. On the web page, a box
-drawn on the page and read by a page task is a page to the engine, so a
-small box is enlarged as a small page is, 2x at the most; read by a region
-task it is not.
+rule as `pinfer.vision.page_edge` and `page_scale`, and the web page counts
+a run's image tokens by them. There, a box drawn on the page and read by a
+page task is a page to the engine, so a small box is enlarged as a small
+page is, 2x at the most; read by a region task it is not.
 
 **The type is `q6_k`, the tower `q8_0`**, as for Qwen3.5-0.8B. On the 210
 pages at 2304 the `q6_k` file scores 84.9 against `q8_0`'s 84.2 (t 1.3). On

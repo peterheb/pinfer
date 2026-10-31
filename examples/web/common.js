@@ -396,7 +396,11 @@ function fit(w, h, v) {
     else if (!W) { W = f; H = Math.min(Math.floor(h / w) * f, most); }
     return [Math.max(W, f), Math.max(H, f)];
   }
-  const near = x => Math.max(f, Math.round(x / f) * f);
+  // the nearest multiple, a side halfway between two going to the even one,
+  // as Python's round() and the engine's (pn_round_half_even) do: 656 px is
+  // 20 cells of 32 there, not 21, and a side under half a cell is none, so
+  // the area is under min_pixels and scaled up
+  const near = x => { const q = Math.floor(x / f), r = x - q * f; return (2 * r > f || 2 * r === f && q % 2 ? q + 1 : q) * f; };
   let W = near(w), H = near(h);
   if (W * H > v.max_pixels) {
     const b = Math.sqrt(w * h / v.max_pixels);
@@ -406,6 +410,18 @@ function fit(w, h, v) {
     W = Math.ceil(w * b / f) * f; H = Math.ceil(h * b / f) * f;
   }
   return [W, H];
+}
+// The size the engine reads a picture at before fit()'s rule applies
+// (core/resize.c, pn_image_read_size): its own, or where its long edge is
+// under `edge`, enlarged toward it by `scale` at the most, the aspect kept
+// and the short side to the nearest pixel. An OCR page task's edge and scale
+// are the page_edge and page_scale /v1/models lists; anything else is read
+// at its own size, edge and scale 0.
+function readSize(w, h, edge, scale) {
+  const long = Math.max(w, h), short = Math.min(w, h);
+  if (!edge || !(scale >= 2) || !short || long >= edge) return [w, h];
+  const L = Math.min(edge, long * scale), s = Math.round(short * L / long);
+  return w >= h ? [L, s] : [s, L];
 }
 const loadImg = src => new Promise((ok, no) => {
   const i = new Image();
