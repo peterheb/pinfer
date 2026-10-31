@@ -1,6 +1,8 @@
 /* core/ocr.c with no model: the ocr.tasks parser against malformed lists,
  * and every truncation and random mutations of each OCR file's own list
- * (Xiaomi-OCR-0's, LightOnOCR-3's, OvisOCR3's); then the text each kind of
+ * (Xiaomi-OCR-0's, LightOnOCR-3's, OvisOCR3's); a newer pinfer's tasks, each
+ * kind of name this build does not know left out with the rest kept, and
+ * malformed beside one still refused; then the text each kind of
  * task sends: nothing for a task that sends the picture alone, a card's
  * prompt as it stands, braces and all, and a slot filled as Xiaomi-OCR-0's
  * demo fills it (demo/server.py's build_task_prompt and the MCP server's
@@ -157,15 +159,16 @@ static char *ovis_list(void) {
 
 /* ------------------------------------------------------------ parsing -- */
 
-/* json is refused with `want` in the reason, or with want NULL taken */
+/* json is refused with `want` in the reason, or with want NULL taken whole,
+ * no task left out */
 static void parse_case(const char *name, const char *json, const char *want) {
     pn_ocr o;
     char why[256] = "";
     int rc = pn_ocr_parse(json, &o, why, sizeof why);
     g_n++;
-    if (want ? rc == 0 || !strstr(why, want) : rc != 0) {
+    if (want ? rc == 0 || !strstr(why, want) : rc != 0 || o.n_left) {
         g_bad++;
-        printf("FAIL parse %s: rc %d, why \"%s\"\n", name, rc, why);
+        printf("FAIL parse %s: rc %d, why \"%s\", %d left out\n", name, rc, why, o.n_left);
     }
     if (!rc) pn_ocr_free(&o);
 }
@@ -195,42 +198,84 @@ static char *with_out(const char *out) {
     return s;
 }
 
-/* a list of n tasks, t0 to t<n-1> */
-static char *list_of(int n) {
-    size_t cap = 8 + (size_t)n * 96;
+/* a list of n tasks, t0 to t<n-1>, each out `out` */
+static char *list_with(int n, const char *out) {
+    size_t cap = 8 + (size_t)n * (96 + strlen(out));
     char *s = malloc(cap);
     size_t at = (size_t)snprintf(s, cap, "[");
     for (int i = 0; i < n; i++)
         at += (size_t)snprintf(s + at, cap - at, "%s{\"id\":\"t%d\",\"label\":\"T\",\"input\":\"page\","
-                               "\"out\":\"text\",\"prompt\":\"p\"}", i ? "," : "", i);
+                               "\"out\":\"%s\",\"prompt\":\"p\"}", i ? "," : "", i, out);
     snprintf(s + at, cap - at, "]");
     return s;
 }
+
+static char *list_of(int n) { return list_with(n, "text"); }
 
 static void case_free(const char *name, char *json, const char *want) {
     parse_case(name, json, want);
     free(json);
 }
 
+static int sane(const pn_ocr *o);
+
+/* json is taken with `kept` tasks and one left out, task `id`, its reason
+ * `want`: what the load line prints after the id */
+static void left_case(const char *name, const char *json, int kept, const char *id, const char *want) {
+    pn_ocr o;
+    char why[256] = "";
+    int rc = pn_ocr_parse(json, &o, why, sizeof why);
+    g_n++;
+    if (rc || o.n != kept || o.n_left != 1 || strcmp(o.left[0].id, id) || strcmp(o.left[0].why, want)
+        || !sane(&o)) {
+        g_bad++;
+        printf("FAIL left out %s: rc %d \"%s\", %d kept, %d left out: \"%s\" \"%s\"\n", name, rc, why,
+               o.n, o.n_left, o.n_left ? o.left[0].id : "", o.n_left ? o.left[0].why : "");
+    }
+    if (!rc) pn_ocr_free(&o);
+}
+
+static void left_free(const char *name, char *json, int kept, const char *id, const char *want) {
+    left_case(name, json, kept, id, want);
+    free(json);
+}
+
 /* s is not NULL and is `want` */
 static int is(const char *s, const char *want) { return s && !strcmp(s, want); }
 
+/* an id is 1 to 23 of a-z, 0-9, _ and - */
+static int an_id(const char *s) {
+    size_t n = strlen(s);
+    return n && n < PN_OCR_ID && strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789_-") == n;
+}
+
 /* what a parse that succeeded must hold, whatever it was given: among the
  * rest, a prompt that is empty only where there is no slot, a bare prompt
- * that never is, and pn_ocr_alone naming the first empty prompt */
+ * that never is, pn_ocr_alone naming the first empty prompt, and for each
+ * task left out an id no other task has and a reason a terminal can print */
 static int sane(const pn_ocr *o) {
-    if (o->n < 1 || o->n > PN_OCR_MAX) return 0;
+    if (o->n < 0 || o->n_left < 0 || o->n + o->n_left < 1 || o->n + o->n_left > PN_OCR_MAX) return 0;
     const pn_ocr_task *alone = NULL;
     for (int i = 0; i < o->n; i++) {
         const pn_ocr_task *t = &o->t[i];
-        size_t n = strlen(t->id);
-        if (!n || strspn(t->id, "abcdefghijklmnopqrstuvwxyz0123456789_-") != n) return 0;
+        if (!an_id(t->id)) return 0;
         if (!*t->label || !t->prompt || strlen(t->prompt) > 8192) return 0;
         if (!pn_ocr_input_name(t->input) || !pn_ocr_out_name(t->out)) return 0;
+        if (t->slot < PN_OCR_NO_SLOT || t->slot > PN_OCR_QUESTION) return 0;
         if (t->slot && !strstr(t->prompt, t->slot == PN_OCR_FIELDS ? "{fields}" : "{question}")) return 0;
         if (t->bare && (!t->slot || !*t->bare || strlen(t->bare) > 8192)) return 0;
         if (pn_ocr_find(o, t->id) != t) return 0;
         if (!*t->prompt && !alone) alone = t;
+    }
+    for (int i = 0; i < o->n_left; i++) {
+        const pn_ocr_left *l = &o->left[i];
+        if (!an_id(l->id) || pn_ocr_find(o, l->id)) return 0;
+        for (int j = 0; j < i; j++)
+            if (!strcmp(o->left[j].id, l->id)) return 0;
+        size_t n = strlen(l->why);
+        if (n >= sizeof l->why || !strstr(l->why, "\" needs a newer pinfer")) return 0;
+        for (size_t k = 0; k < n; k++)
+            if (l->why[k] < 0x20 || l->why[k] > 0x7e) return 0;
     }
     return pn_ocr_alone(o) == alone;
 }
@@ -338,36 +383,41 @@ static void parsing(void) {
                "task 1 has no prompt");
     parse_case("no id", "[{\"label\":\"A\",\"input\":\"page\",\"out\":\"text\",\"prompt\":\"p\"}]",
                "task 1 has no id");
-    case_free("an unknown key", one("a", "A", "p", ",\"prompts\":\"q\""),
-              "task 1: an unknown or repeated key \"prompts\"");
+    /* a key this build does not know is a newer pinfer's, which leaves the
+     * task out (newer(), below); one repeated, or one that is no name, is
+     * malformed */
+    left_free("an unknown key", one("a", "A", "p", ",\"prompts\":\"q\""), 0, "a",
+              "key \"prompts\" needs a newer pinfer");
     case_free("a repeated key", one("a", "A", "p", ",\"prompt\":\"q\""),
-              "task 1: an unknown or repeated key \"prompt\"");
+              "task 1: key \"prompt\" is repeated");
     case_free("a repeated empty prompt", one("a", "A", "", ",\"prompt\":\"\""),
-              "task 1: an unknown or repeated key \"prompt\"");
+              "task 1: key \"prompt\" is repeated");
     case_free("an unknown key with an escape in it", one("a", "A", "p", ",\"\\u001b[2J\":\"q\""),
-              "an unknown or repeated key \"?\"");
+              "task 1: a key is 1 to 23 of a-z, 0-9, _ and -");
     parse_case("a number for a label", "[{\"id\":\"a\",\"label\":1,\"input\":\"page\",\"out\":\"text\","
                "\"prompt\":\"p\"}]", "task 1: label is not a string");
     parse_case("a null prompt", "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"page\",\"out\":\"text\","
                "\"prompt\":null}]", "task 1: prompt is not a string");
-    parse_case("input everywhere", "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"everywhere\","
-               "\"out\":\"text\",\"prompt\":\"p\"}]", "task 1: input is page or region");
+    left_case("input everywhere", "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"everywhere\","
+              "\"out\":\"text\",\"prompt\":\"p\"}]", 0, "a", "input \"everywhere\" needs a newer pinfer");
 
     /* the out kinds by their exact names, LightOnOCR-3's blocks and
-     * OvisOCR3's layout among them, and nothing near one */
-    static const char OUT_WHY[] = "task 1: out is markdown, text, table, latex, json, blocks or layout";
+     * OvisOCR3's layout among them; a name near one is a newer pinfer's
+     * kind, and what is no name is malformed */
+    static const char OUT_WHY[] = "task 1: out is markdown, text, table, latex, json, blocks, layout "
+                                  "or a newer name, 1 to 23 of a-z, 0-9, _ and -";
     case_free("out blocks", with_out("blocks"), NULL);
     case_free("out layout", with_out("layout"), NULL);
-    case_free("out html", with_out("html"), OUT_WHY);
+    left_free("out html", with_out("html"), 0, "a", "out \"html\" needs a newer pinfer");
     case_free("out Blocks", with_out("Blocks"), OUT_WHY);
-    case_free("out block", with_out("block"), OUT_WHY);
-    case_free("out layouts", with_out("layouts"), OUT_WHY);
+    left_free("out block", with_out("block"), 0, "a", "out \"block\" needs a newer pinfer");
+    left_free("out layouts", with_out("layouts"), 0, "a", "out \"layouts\" needs a newer pinfer");
     case_free("out layout and a space", with_out("layout "), OUT_WHY);
     case_free("out empty", with_out(""), OUT_WHY);
     case_free("out blocks and a NUL", with_out("blocks\\u0000x"), "\\u0000");
 
-    case_free("slot schema", one("a", "A", "{fields}", ",\"slot\":\"schema\""),
-              "task 1: slot is fields or question");
+    left_free("slot schema", one("a", "A", "{fields}", ",\"slot\":\"schema\""), 0, "a",
+              "slot \"schema\" needs a newer pinfer");
     case_free("a question slot and no {question}", one("a", "A", "p", ",\"slot\":\"question\""),
               "task 1: its prompt has no {question} for its slot");
     case_free("a fields slot and no {fields}", one("a", "A", "{question}", ",\"slot\":\"fields\""),
@@ -446,6 +496,169 @@ static void parsing(void) {
     torture("LightOn's two", LIGHTON);
     torture("Ovis's three", ovis);
     free(ovis);
+}
+
+/* ------------------------------------------------------------- newer -- */
+
+/* a task with `keys` keys: the five a task needs, then k5, k6, ... */
+static char *with_keys(int keys) {
+    pn_str s = {0};
+    pn_str_puts(&s, "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"page\",\"out\":\"text\",\"prompt\":\"p\"");
+    for (int i = 5; i < keys; i++) {
+        char k[32];
+        snprintf(k, sizeof k, ",\"k%d\":\"v\"", i);
+        pn_str_puts(&s, k);
+    }
+    pn_str_puts(&s, "}]");
+    return s.p;
+}
+
+/* A file a newer pinfer converted: its tasks this build knows, beside one
+ * for each kind of name it does not, a key and an input, out and slot. */
+static const char MIX[] =
+    "[{\"id\":\"document\",\"label\":\"Document\",\"input\":\"page\",\"out\":\"markdown\","
+    "\"prompt\":\"Read the page.\"},"
+    "{\"id\":\"chart\",\"label\":\"Chart\",\"input\":\"page\",\"out\":\"chart\",\"prompt\":\"Read the chart.\"},"
+    "{\"id\":\"kie\",\"label\":\"Key information\",\"input\":\"page\",\"out\":\"json\",\"slot\":\"fields\","
+    "\"prompt\":\"Fields: {fields}\",\"bare\":\"Every field.\"},"
+    "{\"id\":\"translate\",\"label\":\"Translate\",\"input\":\"page\",\"out\":\"markdown\",\"slot\":\"language\","
+    "\"prompt\":\"Translate the page into {language}.\"},"
+    "{\"id\":\"pages\",\"label\":\"Pages\",\"input\":\"pages\",\"out\":\"markdown\",\"prompt\":\"Read them.\"},"
+    "{\"id\":\"table\",\"label\":\"Table\",\"input\":\"region\",\"out\":\"table\",\"prompt\":\"Parse the table.\","
+    "\"max_tokens\":\"4096\"},"
+    "{\"id\":\"formula\",\"label\":\"Formula\",\"input\":\"region\",\"out\":\"latex\",\"prompt\":\"\"}]";
+
+/* A task that is well formed but names what this build does not know is a
+ * newer pinfer's, and is left out with the first such name, the rest of the
+ * file loading; one malformed anywhere, a task left out included, still
+ * refuses the list (docs/MEMORY_SAFETY.md). */
+static void newer(void) {
+    pn_ocr o;
+    char why[256];
+
+    /* the mix: each kind left out, in order, and the rest whole */
+    static const char *const left[][2] = {
+        { "chart", "out \"chart\" needs a newer pinfer" },
+        { "translate", "slot \"language\" needs a newer pinfer" },
+        { "pages", "input \"pages\" needs a newer pinfer" },
+        { "table", "key \"max_tokens\" needs a newer pinfer" },
+    };
+    int bad = pn_ocr_parse(MIX, &o, why, sizeof why) || o.n != 3 || o.n_left != 4 || !sane(&o);
+    for (int i = 0; !bad && i < 4; i++)
+        bad = strcmp(o.left[i].id, left[i][0]) || strcmp(o.left[i].why, left[i][1]) || pn_ocr_find(&o, left[i][0]);
+    if (!bad) {
+        const pn_ocr_task *kie = pn_ocr_find(&o, "kie");
+        char *p = kie ? pn_ocr_prompt(kie, "date", why, sizeof why) : NULL;
+        bad = strcmp(o.t[0].id, "document") || kie != &o.t[1] || strcmp(o.t[2].id, "formula")
+              || kie->slot != PN_OCR_FIELDS || !kie->bare || strcmp(kie->bare, "Every field.")
+              || pn_ocr_alone(&o) != &o.t[2] || pn_ocr_bare(&o, "Read the page.") != &o.t[0]
+              || pn_ocr_max_tokens(kie) != 6144 || !p || strcmp(p, "Fields: {\n    \"date\": \"\"\n}");
+        free(p);
+    }
+    g_n++;
+    if (bad) { g_bad++; printf("FAIL the mix of known and newer tasks: %s, %d kept, %d left out\n", why, o.n, o.n_left); }
+    pn_ocr_free(&o);
+    torture("the mix", MIX);
+
+    /* every task left out: the list is taken, with nothing in it to run, the
+     * picture-alone task among the ones left out */
+    const char *none = "[{\"id\":\"chart\",\"label\":\"Chart\",\"input\":\"page\",\"out\":\"chart\",\"prompt\":\"\"},"
+                       "{\"id\":\"pages\",\"label\":\"Pages\",\"input\":\"pages\",\"out\":\"markdown\","
+                       "\"prompt\":\"p\"}]";
+    g_n++;
+    if (pn_ocr_parse(none, &o, why, sizeof why) || o.n != 0 || o.n_left != 2 || !sane(&o)
+        || pn_ocr_alone(&o) || pn_ocr_bare(&o, NULL) || pn_ocr_find(&o, "chart")
+        || strcmp(o.left[0].why, "out \"chart\" needs a newer pinfer")
+        || strcmp(o.left[1].why, "input \"pages\" needs a newer pinfer")) {
+        g_bad++;
+        printf("FAIL every task left out: %s, %d kept, %d left out\n", why, o.n, o.n_left);
+    }
+    pn_ocr_free(&o);
+    char *all = list_with(16, "chart");
+    g_n++;
+    if (pn_ocr_parse(all, &o, why, sizeof why) || o.n != 0 || o.n_left != 16 || !sane(&o)
+        || strcmp(o.left[15].id, "t15")) {
+        g_bad++;
+        printf("FAIL 16 tasks left out: %s, %d left out\n", why, o.n_left);
+    }
+    pn_ocr_free(&o);
+    free(all);
+    case_free("17 tasks left out", list_with(17, "chart"), "not a list of 1 to 16 tasks");
+
+    /* the first thing a task names that this build does not know: a value
+     * before a key, input before out before slot, the first key of two */
+    left_case("a key, then an out", "[{\"id\":\"a\",\"colour\":\"red\",\"label\":\"A\",\"input\":\"page\","
+              "\"out\":\"chart\",\"prompt\":\"p\"}]", 0, "a", "out \"chart\" needs a newer pinfer");
+    left_case("an input and an out", "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"pages\",\"out\":\"chart\","
+              "\"prompt\":\"p\"}]", 0, "a", "input \"pages\" needs a newer pinfer");
+    left_free("two keys", one("a", "A", "p", ",\"colour\":\"red\",\"size\":\"big\""), 0, "a",
+              "key \"colour\" needs a newer pinfer");
+    /* a slot this build does not know has no mark it can look for, nor a
+     * rule for its bare prompt */
+    left_free("a newer slot and an empty prompt", one("a", "A", "", ",\"slot\":\"language\""), 0, "a",
+              "slot \"language\" needs a newer pinfer");
+    left_free("a newer slot and a bare prompt", one("a", "A", "p", ",\"slot\":\"language\",\"bare\":\"q\""), 0, "a",
+              "slot \"language\" needs a newer pinfer");
+    /* the name's own bounds, at them and one past */
+    char *s = run_of('k', 23), more[64], want[64];
+    snprintf(more, sizeof more, ",\"%s\":\"v\"", s);
+    snprintf(want, sizeof want, "key \"%s\" needs a newer pinfer", s);
+    free(s);
+    left_free("a newer key of 23", one("a", "A", "p", more), 0, "a", want);
+    s = run_of('k', 24);
+    snprintf(more, sizeof more, ",\"%s\":\"v\"", s);
+    free(s);
+    case_free("a key of 24", one("a", "A", "p", more), "task 1: a key is 1 to 23 of a-z, 0-9, _ and -");
+    s = run_of('o', 23);
+    snprintf(want, sizeof want, "out \"%s\" needs a newer pinfer", s);
+    left_free("an out of 23", with_out(s), 0, "a", want);
+    free(s);
+    s = run_of('o', 24);
+    case_free("an out of 24", with_out(s), "task 1: out is markdown, text, table, latex, json, "
+              "blocks, layout or a newer name, 1 to 23 of a-z, 0-9, _ and -");
+    free(s);
+    left_free("32 keys", with_keys(32), 0, "a", "key \"k5\" needs a newer pinfer");
+    case_free("33 keys", with_keys(33), "task 1 has more than 32 keys");
+
+    /* malformed is refused, beside a name this build does not know too */
+    case_free("a newer key and an escape in a label", one("a", "A\\u001b[2J", "p", ",\"colour\":\"red\""),
+              "task 1: a label is 1 to 47 bytes");
+    parse_case("a newer out and an empty label", "[{\"id\":\"a\",\"label\":\"\",\"input\":\"page\","
+               "\"out\":\"chart\",\"prompt\":\"p\"}]", "task 1: a label is 1 to 47 bytes");
+    parse_case("a newer out and no prompt", "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"page\",\"out\":\"chart\"}]",
+               "task 1 has no prompt");
+    case_free("a newer key that is a number", one("a", "A", "p", ",\"colour\":3"), "task 1: colour is not a string");
+    case_free("a newer key that is null", one("a", "A", "p", ",\"colour\":null"), "task 1: colour is not a string");
+    case_free("a newer key that is a list", one("a", "A", "p", ",\"colour\":[\"red\"]"), "nested");
+    case_free("a newer key twice", one("a", "A", "p", ",\"colour\":\"red\",\"colour\":\"blue\""),
+              "task 1: key \"colour\" is repeated");
+    case_free("a newer key that is no name", one("a", "A", "p", ",\"Colour\":\"red\""),
+              "task 1: a key is 1 to 23 of a-z, 0-9, _ and -");
+    case_free("a newer key and an empty key", one("a", "A", "p", ",\"colour\":\"red\",\"\":\"x\""),
+              "task 1: a key is 1 to 23 of a-z, 0-9, _ and -");
+    case_free("a newer key and a capital in an id", one("Table", "A", "p", ",\"colour\":\"red\""),
+              "task 1: an id is 1 to 23 of a-z");
+    case_free("a newer key and an escape in a prompt", one("a", "A", "p\\u001b[2J", ",\"colour\":\"red\""),
+              "task 1: a prompt is at most 8192 bytes");
+    parse_case("a newer input and a bare prompt with no slot", "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"pages\","
+               "\"out\":\"text\",\"prompt\":\"p\",\"bare\":\"q\"}]", "task 1: a bare prompt is for a task with a slot");
+    parse_case("a newer out and a question slot with no {question}", "[{\"id\":\"a\",\"label\":\"A\","
+               "\"input\":\"page\",\"out\":\"chart\",\"slot\":\"question\",\"prompt\":\"p\"}]",
+               "task 1: its prompt has no {question} for its slot");
+    case_free("a slot that is no name", one("a", "A", "{question}", ",\"slot\":\"Question\""),
+              "task 1: slot is fields, question or a newer name, 1 to 23 of a-z");
+    parse_case("an input that is no name", "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"\",\"out\":\"text\","
+               "\"prompt\":\"p\"}]", "task 1: input is page, region or a newer name, 1 to 23 of a-z");
+    /* a task left out counts: in the numbers a refusal gives, and for ids */
+    parse_case("after a task left out", "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"page\",\"out\":\"chart\","
+               "\"prompt\":\"p\"},{\"id\":\"b\",\"label\":\"\",\"input\":\"page\",\"out\":\"text\",\"prompt\":\"p\"}]",
+               "task 2: a label is 1 to 47 bytes");
+    parse_case("an id a task left out has", "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"page\",\"out\":\"chart\","
+               "\"prompt\":\"p\"},{\"id\":\"a\",\"label\":\"B\",\"input\":\"page\",\"out\":\"text\",\"prompt\":\"q\"}]",
+               "task 2: id \"a\" is taken");
+    parse_case("a task left out with a kept one's id", "[{\"id\":\"a\",\"label\":\"A\",\"input\":\"page\","
+               "\"out\":\"text\",\"prompt\":\"p\"},{\"id\":\"a\",\"label\":\"B\",\"input\":\"page\",\"out\":\"chart\","
+               "\"prompt\":\"q\"}]", "task 2: id \"a\" is taken");
 }
 
 /* ------------------------------------------------------------- slots -- */
@@ -735,6 +948,7 @@ static void asked(void) {
 
 int main(void) {
     parsing();
+    newer();
     slots();
     bare();
     caps();

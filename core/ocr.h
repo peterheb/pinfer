@@ -11,7 +11,8 @@
 
 #include <stddef.h>
 
-enum { PN_OCR_MAX = 16 };                        /* tasks in one file */
+enum { PN_OCR_MAX = 16 };                        /* tasks in one file, kept and left out */
+enum { PN_OCR_ID = 24 };                         /* an id's bytes, its NUL among them */
 enum { PN_OCR_PAGE, PN_OCR_REGION };             /* pn_ocr_task.input */
 enum { PN_OCR_NO_SLOT, PN_OCR_FIELDS, PN_OCR_QUESTION };
 
@@ -51,25 +52,43 @@ enum { PN_OCR_MARKDOWN, PN_OCR_TEXT, PN_OCR_TABLE, PN_OCR_LATEX, PN_OCR_JSON,
        PN_OCR_BLOCKS, PN_OCR_LAYOUT };
 
 typedef struct {
-    char  id[24], label[48];
+    char  id[PN_OCR_ID], label[48];
     int   input, out, slot;
     char *prompt;          /* the card's text, {fields} or {question} where the slot goes;
                             * empty for a task that sends the picture alone */
     char *bare;            /* sent instead when the slot is left empty, or NULL */
 } pn_ocr_task;
 
+/* A task left out: a newer pinfer's, well formed but naming something this
+ * build does not know. */
+typedef struct {
+    char id[PN_OCR_ID];
+    char why[64];          /* the first such thing: `out "chart" needs a newer pinfer` */
+} pn_ocr_left;
+
 typedef struct pn_ocr {
-    int n;
+    int n, n_left;
     pn_ocr_task t[PN_OCR_MAX];
+    pn_ocr_left left[PN_OCR_MAX];   /* in the list's order, as t is */
 } pn_ocr;
 
-/* Parses ocr.tasks strictly (docs/MEMORY_SAFETY.md): a JSON list of 1 to
- * PN_OCR_MAX objects, each with an id, a label, an input, an out and a
+/* Parses ocr.tasks (docs/MEMORY_SAFETY.md): a JSON list of 1 to PN_OCR_MAX
+ * objects of strings, each with an id, a label, an input, an out and a
  * prompt, and optionally a slot and a bare prompt, every string bounded and
  * free of control characters a terminal would act on. A prompt may be empty,
  * where there is no slot to hold: that task sends the picture alone, which is
- * how LightOnOCR-3's card asks for a page's text. 0 ok, else -1 with a
- * sentence in `why`. */
+ * how LightOnOCR-3's card asks for a page's text.
+ *
+ * A key, an id and an input, out or slot are names: 1 to PN_OCR_ID - 1 of
+ * a-z, 0-9, _ and -. A task that is well formed but carries a key, or an
+ * input, out or slot, this build has no meaning for is a newer pinfer's: it
+ * goes in o->left, with the first such name, and the rest load. A file can
+ * reach a board on a USB stick sooner than a newer pinfer can, and this way
+ * it runs the tasks this build knows. Anything malformed still refuses the
+ * whole list, a left-out task's too.
+ *
+ * 0 ok, o->n then 0 when every task was left out; else -1 with a sentence in
+ * `why`. */
 int  pn_ocr_parse(const char *json, pn_ocr *o, char *why, size_t why_n);
 void pn_ocr_free(pn_ocr *o);
 const pn_ocr_task *pn_ocr_find(const pn_ocr *o, const char *id);

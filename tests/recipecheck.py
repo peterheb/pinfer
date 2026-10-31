@@ -27,14 +27,19 @@ order, per-bucket temperatures (docs/MEMORY_SAFETY.md's malformed-input
 cases; tests/decidecheck.c takes pn_decide_calibration through 40 more).
 With --ocr, Xiaomi-OCR-0's: its tasks (the ocr.tasks metadata, rewritten in
 place to the same length) truncated, not a list, empty, seventeen long, and
-with a task missing its prompt or carrying an unknown key, a bad input, out,
-slot or id, an id twice, a slot its prompt has no place for, an empty prompt
-where it has a slot, an empty bare prompt, a bare prompt and no slot, an
-escape in a label, a label too long and one nested; a task that sends the
+with a task missing its prompt, a key twice, a key or an out that is no name,
+a number for a newer key, a bad id, an id twice or one a task left out has, a
+slot its prompt has no place for, an empty prompt where it has a slot, an
+empty bare prompt, a bare prompt and no slot, an escape in a label, beside a
+newer out too, a label too long and one nested; a task that sends the
 picture alone, its prompt empty, in a file that also asks such a picture its
 image.prompt, and LightOnOCR-3's tasks as the converter writes them
 (tools/pinfer_tools/gendefaults.py) refused beside that image.prompt and
-taken with it renamed away, pinfer info then listing them. OvisOCR3's are
+taken with it renamed away, pinfer info then listing them. A task with a
+newer key, input, out or slot is taken the other way: left out with a line
+at load, pinfer info listing the rest and --task finding it gone. Left out,
+a page task of the picture alone loads beside image.prompt, and with every
+task left out the file loads with none. OvisOCR3's are
 longer than Xiaomi's, so they cannot be written in its place; check-ocr loads
 them from their own file. The small chat file is also refused tasks of its
 own, since it takes no images (tests/ocrcheck.c takes pn_ocr_parse through
@@ -159,18 +164,20 @@ def cases_on(path, pinfer, cases, label, cmd=("decide",)):
     return bad
 
 
-def taken_on(path, pinfer, name, writes, lines, cmd=("info",)):
+def taken_on(path, pinfer, name, writes, lines, cmd=("info",), errs=(), gone=()):
     """The other side of cases_on: with [(slot, bytes), ...] written, the
-    file loads, `cmd` exits 0 and its stdout has each of `lines` whole. 0 if
-    so, else 1 and a FAIL line."""
+    file loads, `cmd` exits 0, its stdout has each of `lines` whole and no
+    line that starts with one of `gone`, and its stderr has each of `errs`.
+    0 if so, else 1 and a FAIL line."""
     with written(path, writes):
         r = run(pinfer, path, cmd)
     out = r.stdout.splitlines()
-    missing = [s for s in lines if s not in out]
-    if r.returncode == 0 and not missing:
+    missing = [s for s in lines if s not in out] + [s for s in errs if s not in r.stderr]
+    there = [s for s in gone if any(line.startswith(s) for line in out)]
+    if r.returncode == 0 and not missing and not there:
         return 0
-    print("FAIL taken %s: exit %d, missing %r, stderr %r"
-          % (name, r.returncode, missing, r.stderr[-300:]))
+    print("FAIL taken %s: exit %d, missing %r, there %r, stderr %r"
+          % (name, r.returncode, missing, there, r.stderr[-300:]))
     return 1
 
 
@@ -429,36 +436,50 @@ def main():
                 f.seek(at)
                 tasks = json.loads(f.read(n))
             js = lambda v: json.dumps(v, ensure_ascii=False, separators=(",", ":")).encode()
-            same = lambda b: (at, b + b" " * (n - len(b)))
 
-            def edit(i, **keys):
-                """The file's list with task i's keys set, or dropped for None,
-                and the page task's long prompt cut short to leave room."""
+            def same(b):
+                """b in the list's place, padded with the spaces JSON reads
+                past; one longer would write over the next key."""
+                assert len(b) <= n, "a case of %d bytes for a list of %d" % (len(b), n)
+                return at, b + b" " * (n - len(b))
+
+            def listed(edits):
+                """The file's list with each {i: {key: value}} of `edits` set
+                in task i, a key dropped for None, and the page task's long
+                prompt cut short to leave room."""
                 t = [dict(k) for k in tasks]
                 t[0]["prompt"] = "Read the page."
-                for k, v in keys.items():
-                    if v is None:
-                        t[i].pop(k)
-                    else:
-                        t[i][k] = v
-                return same(js(t))
+                for i, keys in edits.items():
+                    for k, v in keys.items():
+                        if v is None:
+                            t[i].pop(k)
+                        else:
+                            t[i][k] = v
+                return js(t)
+            edit = lambda i, **keys: same(listed({i: keys}))
             least = lambda i: {"id": "t%d" % i, "label": "T", "input": "page", "out": "text", "prompt": "p"}
+            # A key or a value this build does not know is a newer pinfer's
+            # task, left out below; malformed, beside one or not, is refused.
             oc = [
                 ("tasks truncated", *same(js(tasks)[:n // 2]), "ocr.tasks: invalid JSON"),
                 ("tasks not a list", *same(b"{}"), "ocr.tasks: not a list of 1 to 16 tasks"),
                 ("no tasks", *same(b"[]"), "ocr.tasks: not a list of 1 to 16 tasks"),
                 ("17 tasks", *same(js([least(i) for i in range(17)])), "ocr.tasks: not a list of 1 to 16 tasks"),
                 ("a task with no prompt", *edit(2, prompt=None), "ocr.tasks: task 3 has no prompt"),
-                ("an unknown key", *edit(2, prompt=None, prompts=tasks[2]["prompt"]),
-                 'ocr.tasks: task 3: an unknown or repeated key "prompts"'),
-                ("input everywhere", *edit(1, input="everywhere"), "ocr.tasks: task 2: input is page or region"),
-                ("out html", *edit(2, out="html"),
-                 "ocr.tasks: task 3: out is markdown, text, table, latex, json, blocks or layout"),
+                # json.dumps writes a key once, so the second is spliced in
+                ("a key twice", *same(listed({}).replace(b'"label":"Table"', b'"label":"Table","label":"Tabs"', 1)),
+                 'ocr.tasks: task 3: key "label" is repeated'),
+                ("a key with a capital", *edit(2, Colour="red"),
+                 "ocr.tasks: task 3: a key is 1 to 23 of a-z, 0-9, _ and -"),
+                ("a newer key's number", *edit(2, colour=1), "ocr.tasks: task 3: colour is not a string"),
                 ("out Layout", *edit(1, out="Layout"),
-                 "ocr.tasks: task 2: out is markdown, text, table, latex, json, blocks or layout"),
-                ("slot schema", *edit(4, slot="schema"), "ocr.tasks: task 5: slot is fields or question"),
+                 "ocr.tasks: task 2: out is markdown, text, table, latex, json, blocks, layout or a newer name"),
+                ("a newer out and an escape in its label", *edit(1, out="chart", label="Text\x1b[2J"),
+                 "ocr.tasks: task 2: a label is 1 to 47 bytes and no control characters"),
                 ("an id with a capital", *edit(3, id="Formula"), "ocr.tasks: task 4: an id is 1 to 23 of a-z"),
                 ("one id twice", *edit(5, id="kie"), 'ocr.tasks: task 6: id "kie" is taken'),
+                ("the id of a task left out", *same(listed({2: {"out": "html"}, 5: {"id": "table"}})),
+                 'ocr.tasks: task 6: id "table" is taken'),
                 ("a question slot and no {question}", *edit(5, prompt="What does it say?"),
                  "ocr.tasks: task 6: its prompt has no {question} for its slot"),
                 ("an empty prompt and a slot", *edit(5, prompt=""),
@@ -489,6 +510,15 @@ def main():
             ]
             bad += cases_on(x, a.pinfer, oc, "ocr", tok)
             total += len(oc)
+            # --task finds a task left out gone, and with every one left out
+            # there are none (core/cli.c, ocr_task); --dump-prompt runs nothing
+            every = listed({i: {"out": "chart"} for i in range(len(tasks))})
+            tc = [
+                ("--task of a task left out", *edit(2, out="html"), "has no task table. Its tasks:"),
+                ("--task with every task left out", *same(every), "has no OCR task this pinfer knows"),
+            ]
+            bad += cases_on(x, a.pinfer, tc, "ocr", ("run", "--task", "table", "--dump-prompt", "x"))
+            total += len(tc)
             ip = meta_value(x, "image.prompt")
             if not ip:
                 print("FAIL %s carries no image.prompt" % a.ocr)
@@ -498,6 +528,28 @@ def main():
                                   [(key_at, b"image.prompX"), same(lighton)],
                                   ["  document   Document         page -> markdown; the picture alone, no text",
                                    "  layout     Layout           page -> blocks"])
+            taken += 1
+            # A newer pinfer's task, well formed, is left out with a line at
+            # load and the rest are kept (core/ocr.h): pinfer info lists them
+            # and not it. Left out, a page task of the picture alone no
+            # longer meets image.prompt, since core/model.c's rule reads the
+            # tasks kept, and with every task left out the file loads with
+            # none.
+            left = lambda i, what: ('ocr.tasks: leaving out task "%s": %s needs a newer pinfer'
+                                    % (tasks[i]["id"], what))
+            row = lambda i: "  %-10s %-16s " % (tasks[i]["id"], tasks[i]["label"])   # print_tasks' line
+            kept = "tasks (%d), for --task" % (len(tasks) - 1)
+            for name, write, i, what in [
+                    ("a newer key", edit(2, prompts=tasks[2]["prompt"]), 2, 'key "prompts"'),
+                    ("a newer input", edit(1, input="everywhere"), 1, 'input "everywhere"'),
+                    ("a newer out", edit(2, out="html"), 2, 'out "html"'),
+                    ("a newer slot", edit(4, slot="schema"), 4, 'slot "schema"'),
+                    ("a page task of the picture alone with a newer out, beside image.prompt",
+                     edit(0, prompt="", out="chart"), 0, 'out "chart"')]:
+                taken_bad += taken_on(x, a.pinfer, name, [write], [kept], errs=[left(i, what)], gone=[row(i)])
+                taken += 1
+            taken_bad += taken_on(x, a.pinfer, "every task left out", [same(every)], [],
+                                  errs=[left(i, 'out "chart"') for i in range(len(tasks))], gone=["tasks ("])
             taken += 1
     print("recipecheck: %d of %d refused at load%s" % (total - bad, total,
           ", %d of %d taken" % (taken - taken_bad, taken) if taken else ""))

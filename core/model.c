@@ -441,11 +441,18 @@ static void bind_set(pn_model *m, const char *path) {
  * the first request that reads them. They say what to do with a picture, so
  * a file that cannot read one carries them by mistake.
  *
+ * A task a newer pinfer wrote, naming what this build does not know, is left
+ * out with a line saying so, and the rest run. With every task left out the
+ * file reads pictures as one with no tasks does (m->ocr NULL): its own
+ * image.prompt for a page sent alone, and the chat page from serve.
+ *
  * A task whose prompt is empty sends the picture alone, and a picture that
  * comes with no text is asked image.prompt (pn_chat_content). A client of
  * serve sends that task as a picture and no text, so in a file with both it
  * would get image.prompt's answer and not the task's: the file carries one or
- * the other (LightOnOCR-3's has no image.prompt, gendefaults.py). */
+ * the other (LightOnOCR-3's has no image.prompt, gendefaults.py). The rule
+ * reads the tasks kept: one left out is offered to no client, so a picture
+ * alone can only mean image.prompt. */
 static void bind_ocr(pn_model *m, const char *path) {
     const char *tasks = pn_model_meta(m, "ocr.tasks");
     if (!tasks) return;
@@ -454,6 +461,15 @@ static void bind_ocr(pn_model *m, const char *path) {
     char why[200];
     m->ocr = pn_alloc(sizeof *m->ocr);
     if (pn_ocr_parse(tasks, m->ocr, why, sizeof why)) pn_die("%s: ocr.tasks: %s", path, why);
+    for (int i = 0; i < m->ocr->n_left; i++)
+        fprintf(stderr, "pinfer: %s: ocr.tasks: leaving out task \"%s\": %s\n", path,
+                m->ocr->left[i].id, m->ocr->left[i].why);
+    if (!m->ocr->n) {                   /* every task left out */
+        pn_ocr_free(m->ocr);
+        free(m->ocr);
+        m->ocr = NULL;
+        return;
+    }
     const pn_ocr_task *alone = pn_ocr_alone(m->ocr);
     if (alone && pn_model_meta(m, "image.prompt"))
         pn_die("%s: ocr.tasks: the %s task sends the picture alone, but this file asks "

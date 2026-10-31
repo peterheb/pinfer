@@ -256,7 +256,8 @@ typedef struct pn_model {
      * nothing in the text path changes. core/vision.h. */
     struct pn_vision *vision;
     /* An OCR file's tasks, the card's prompt for each, from the ocr.tasks
-     * metadata (core/ocr.h); NULL for any other file. */
+     * metadata (core/ocr.h); NULL for any other file, and for one whose
+     * every task this build left out (core/model.c, bind_ocr). */
     struct pn_ocr *ocr;
 } pn_model;
 

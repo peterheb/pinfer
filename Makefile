@@ -400,8 +400,9 @@ $(B)tests/otslcheck$(EXE): tests/otslcheck.c core/otsl.c core/otsl.h
 	$(CC) $(CFLAGS) $(INC) -o $@ tests/otslcheck.c core/otsl.c
 
 # An OCR file's tasks on their own: the ocr.tasks parser against malformed,
-# truncated and mutated lists, and each slot filled as Xiaomi-OCR-0's demo
-# fills it. The engine calls are stubbed, so it links three files.
+# truncated and mutated lists and a newer pinfer's tasks, each slot filled as
+# Xiaomi-OCR-0's demo fills it, each task's cap, and the task a request to
+# serve asks for. The engine calls are stubbed, so it links three files.
 OCR_SRC := tests/ocrcheck.c core/ocr.c core/json.c core/chat_tools.c
 $(B)tests/ocrcheck$(EXE): $(OCR_SRC) core/ocr.h core/json.h core/chat_tools.h core/pinfer.h
 	@mkdir -p $(dir $@)
@@ -904,7 +905,8 @@ check-ocr-compare:
 # calibration that is missing, truncated, NaN, 1e999, 65 knots long or out of
 # order, and with Xiaomi-OCR-0, one of its file into malformed tasks, a task
 # of the picture alone beside its image.prompt, and LightOnOCR-3's tasks,
-# refused beside that image.prompt and taken without it.
+# refused beside that image.prompt and taken without it, and into a newer
+# pinfer's tasks, each left out and the rest taken.
 KIND_MODELS := embeddinggemma-2.pnf qwen3-embedding-0.6b.pnf qwen3-reranker-0.6b.pnf d1-3b.pnf \
                k2-type-0.9b.pnf d1-2b.pnf
 COHERE_MODEL := north-micro-vision.pnf

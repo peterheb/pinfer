@@ -1054,9 +1054,12 @@ static int knows_bare(const pn_model *m) {
 /* --task ID: an OCR file's prompt for one job (core/ocr.h), with `text`, the
  * prompt argument, in its slot, and in `task` the job itself. It is one
  * picture's one answer, so it needs --image and takes no conversation. An
- * ID the file lacks lists the ones it has, which is how a user finds them. */
+ * ID the file lacks lists the ones it has, which is how a user finds them; a
+ * task a newer pinfer wrote is one it lacks, and the line at load said so. */
 static char *ocr_task(const pn_model *m, const opts *o, const char *text, int chat,
                       const pn_ocr_task **task) {
+    if (!m->ocr && pn_model_meta(m, "ocr.tasks"))     /* each one left out at load */
+        pn_die("%s has no OCR task this pinfer knows: each needs a newer one (above)", m->hdr.name);
     if (!m->ocr) pn_die("%s has no OCR tasks for --task (ocr.tasks)", m->hdr.name);
     const pn_ocr_task *t = pn_ocr_find(m->ocr, o->task);
     if (!t) {

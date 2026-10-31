@@ -352,9 +352,15 @@ const fmtN = n => n == null ? "?" : n.toLocaleString("en-US");
 const clock = ms => { const s = Math.floor(ms / 1000); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
 const tick = () => { if (job) for (const e of document.querySelectorAll(".tick")) e.textContent = clock(performance.now() - job.t0); };
 
-// the file's tasks, read as data: a label is text, never markup
+// the file's tasks, read as data: a label is text, never markup. A slot this
+// page cannot fill leaves its task out, as the engine leaves out a task it does
+// not know (core/ocr.h), since its prompt would go with the mark in it: only
+// a newer server lists one, which the Server setting can point at. An out it
+// has no drawing for is drawn as Markdown, and an input it does not know
+// starts on the whole page.
 const tasks = () => (ocr && Array.isArray(ocr.tasks) ? ocr.tasks : [])
-  .filter(t => t && typeof t.id === "string" && t.id !== CUSTOM.id && typeof t.prompt === "string");
+  .filter(t => t && typeof t.id === "string" && t.id !== CUSTOM.id && typeof t.prompt === "string"
+               && (t.slot == null || t.slot === "fields" || t.slot === "question"));
 const labelOf = t => typeof t.label === "string" ? t.label : t.id;
 // the cap the server lists for a task, else the fallback (OCR_MAX_TOKENS)
 const capFor = id => { const t = tasks().find(t => t.id === id), n = t && t.max_tokens;
