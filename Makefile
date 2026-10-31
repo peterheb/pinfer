@@ -873,11 +873,12 @@ check-ocr: pinfer
 # elements JSON turns away, Xiaomi-OCR-0 with its tables in HTML) against
 # tests/ocrbench's texts, one page in five forms coming out as one, CER on
 # known pairs and two 10,000-character pages, one $ before a 200,000-character
-# line in under half a second, word F1, the page-paired t, the OmniDocBench
-# reference converter, PDFs and a draft reference through stand-ins for
-# poppler and an endpoint (on 127.0.0.1), and the command end to end against a
-# stand-in for pinfer, a rebuilt one reading every page again. numpy only;
-# about 2 s.
+# line in under half a second, word F1, the page-paired t, a reference's
+# headers, footers and page numbers marked as furniture (an answer with them
+# and one without scoring alike), the OmniDocBench reference converter, PDFs
+# and a draft reference through stand-ins for poppler and an endpoint (on
+# 127.0.0.1), and the command end to end against a stand-in for pinfer, a
+# rebuilt one reading every page again. numpy only; about 2 s.
 check-ocrbench:
 	@if ! command -v python3 >/dev/null 2>&1; then echo "check-ocrbench: no python3 - skipping"; exit 0; fi; \
 	if ! python3 -c 'import numpy' >/dev/null 2>&1; then echo "check-ocrbench: no numpy - skipping"; exit 0; fi; \

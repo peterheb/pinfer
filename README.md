@@ -4243,15 +4243,28 @@ against, in this order:
 A page with no reference still shows how far the files' answers are from
 each other. Nothing reaches the network unless you pass `--reference-url`.
 
+A page's running header, footer and page number are where the files differ
+by instruction rather than by reading: Xiaomi-OCR-0's Document prompt asks
+it to leave headers and footers out, and LightOnOCR-3 and OvisOCR3 write
+everything. So a reference may mark them, each on a line of its own between
+`<furniture>` and `</furniture>`, and then they count neither for a file
+nor against it, written, misread or left out. How much of them each file
+wrote is a column of its own, `kept`, for you to weigh: a text you will
+read or search wants them out, and an archive may want them in. A draft
+comes marked, and so do `odbref.py`'s references below; a reference that
+marks none is counted whole, so there a file that leaves headers out is
+charged for the ones it has.
+
 Both sides are made plain text before anything is counted, so format is
 not: Markdown and HTML markup go (a table down to its cells' text), and so do
 a layout answer's boxes, a picture's placeholder or description, LaTeX's
 delimiters and the white space TeX ignores in math. Then come NFKC and one
 space for each run of white space, with none kept beside a CJK character.
-Per page that gives the CER (edit distance over the reference's length) and
-a word F1 that ignores order; a high F1 with a high CER is the same words
-read in another order. Per file: the means, with a page's CER counted at
-most 1, and the seconds a page. Between two files: the page-paired
+Per page that gives the CER (edit distance over the length of the
+reference's body, its furniture free) and a word F1 that ignores order; a
+high F1 with a high CER is the same words read in another order. Per file:
+the means, with a page's CER counted at most 1, kept, and the seconds a
+page. Between two files: the page-paired
 difference and its t, called real past |t| 2, and on fewer than about 60
 pages past t's own 5% point (12.7 on two pages, 2.26 on ten), since few
 pages spread t wider. The command writes `scores.tsv`, a row for each page
@@ -4261,14 +4274,24 @@ offline.
 
 To check the tool against a published benchmark's truth,
 `tests/ocrbench/odbref.py` writes OmniDocBench's ground truth as references,
-following the benchmark's own categories and reading order. On the layout
-trial's 40 OmniDocBench pages, OvisOCR3's JSON layout reads closer than
-LightOnOCR-3's grounding: CER 0.159 against 0.245 (t 2.66) and word F1 0.936
-against 0.876 (t 2.13). In English the gap is not real (0.122 against 0.161,
-t 1.27); in Chinese or mixed pages it is (0.179 against 0.291, t 2.40). That
-is the split the trial's box recall found. Left uncapped, one LightOn loop
-(CER 11.2 on a single page) holds the whole difference to t 1.25, which is
-why a page counts at most 1.
+following the benchmark's own categories and reading order, with its
+headers, footers and page numbers marked. On the layout trial's 40
+OmniDocBench pages, OvisOCR3's JSON layout reads closer than LightOnOCR-3's
+grounding: CER 0.107 against 0.194 (t 2.66) and word F1 0.968 against 0.907
+(t 2.13). In English the gap is not real (0.109 against 0.149, t 1.29); in
+Chinese or mixed pages it is (0.106 against 0.219, t 2.38). That is the
+split the trial's box recall found. Both write headers and footers: kept
+0.90 and 0.89 on the 37 pages that have any, short of 1 where the benchmark
+puts one elsewhere than they write it (a "cont'd" beside a slide's title, a
+book's two pages side by side). Left uncapped, one LightOn loop (CER 11.1 on
+a single page) holds the whole difference to t 1.25, which is why a page
+counts at most 1. Two of those pages were read by all three files (each
+reading the whole page, greedy, at 2304 image tokens): there Xiaomi-OCR-0
+keeps none of the furniture (kept 0.00) and pays nothing for it, CER 0.005
+where counted whole it would be 0.025, and LightOnOCR-3's 0.130 on
+page-3f8eed58 against the body alone is 0.106 with its header and page
+number free, the rest its own (it writes the page's one table as two, its
+heading twice).
 
 ### d1-3B, a decision model: the spike
 

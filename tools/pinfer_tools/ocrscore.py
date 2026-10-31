@@ -3,11 +3,14 @@
 The measuring half of `pinfer-tools ocrbench`, kept apart from running the
 models so it can be read and tested on its own:
 
-    plain(text)            an answer or a reference as plain text
-    distance(a, b)         Levenshtein, in characters
-    cer(answer, ref)       that distance over the reference's length
-    words_f1(answer, ref)  the words both hold, in any order: (f1, p, r)
-    paired(a, b)           the page-paired difference: (mean, se, t, n)
+    plain(text)                  an answer or a reference as plain text
+    marked(text)                 a reference as plain text, and its furniture
+    distance(a, b, free)         Levenshtein, in characters, b's furniture free
+    cer(answer, ref, free)       that distance over the length of ref's body
+    words_f1(answer, ref, free)  the words both hold, in any order: (f1, p, r)
+    kept(answer, ref, free)      how much of ref's furniture the answer wrote
+    scores(answer, ref, free)    the four at once
+    paired(a, b)                 the page-paired difference: (mean, se, t, n)
 
 Format is not reading. The three OCR files write one page three ways:
 Xiaomi-OCR-0 its formulas between \\( \\) and its tables as HTML rewritten
@@ -39,6 +42,18 @@ pass 1 when an answer runs on. The word F1 counts the same words (runs of
 letters and digits, each CJK character one) wherever they are, so a page read
 right in another order keeps its F1 and loses its CER: the two together tell
 a reading-order difference from a misreading.
+
+A page's furniture, its running header, footer and page number, is where
+the files differ by instruction rather than by reading: Xiaomi-OCR-0's
+Document prompt asks it to leave headers and footers out, and LightOnOCR-3
+and OvisOCR3 write everything. A reference that counted them would charge
+Xiaomi-OCR-0 for doing as asked, and one that left them out would charge
+the other two. So a reference may mark each between <furniture> and
+</furniture> (marked), and a marked character costs nothing, left out or
+read as anything. CER is then over the body alone; F1's recall is over the
+body's words, and its precision leaves out an answer's words that only the
+furniture accounts for; and how much of the furniture a file wrote is its
+own measure, kept. A reference that marks none is counted whole.
 """
 from __future__ import annotations
 
@@ -234,7 +249,7 @@ _INLINE = set("a abbr b bdi bdo big cite code del dfn em font i ins kbd mark q r
 _BLOCK = set("address article aside blockquote body br caption center col colgroup dd "
              "details div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 "
              "head header hr html img li main nav ol p pre section summary table tbody td "
-             "tfoot th thead tr ul fcel ecel lcel ucel xcel ched rhed srow nl".split())
+             "tfoot th thead tr ul fcel ecel lcel ucel xcel ched rhed srow nl furniture".split())
 
 
 def _tag(m):
@@ -302,64 +317,162 @@ def words(text):
     return _WORD.findall(text)
 
 
+# ---------------------------------------------------------- furniture ----
+
+FURNITURE = re.compile(r"<furniture>(.*?)</furniture>", re.S | re.I)
+_IS_CJK = re.compile("[%s]" % _CJK)
+
+
+def marked(text):
+    """A reference as (the plain text that is scored, the mask of its
+    furniture's characters), the mask None when it marks none. Each part
+    between <furniture> and </furniture> is made plain on its own, and it
+    takes one of the spaces that join it to the body, the one before it
+    once the body has begun and else the one after it, so that the
+    characters it leaves unmarked are the text an answer without the
+    furniture would be."""
+    text = _COMMENT.sub(" ", text.replace("\r\n", "\n").replace("\r", "\n"))
+    parts, at = [], 0
+    for m in FURNITURE.finditer(text):
+        parts += [(False, text[at:m.start()]), (True, m.group(1))]
+        at = m.end()
+    if not parts:
+        return plain(text), None
+    parts.append((False, text[at:]))
+    out, free, body, lead = [], [], False, False
+    for fur, part in parts:
+        p = plain(part)
+        if not p:
+            continue
+        if out and not (_IS_CJK.match(out[-1][-1]) or _IS_CJK.match(p[0])):
+            out.append(" ")
+            free.append((fur and body) or lead)
+        out.append(p)
+        free += [fur] * len(p)
+        lead, body = fur and not body, body or not fur
+    free = np.array(free, dtype=bool)
+    return "".join(out), free if free.any() else None
+
+
+def _body(ref, free):
+    return ref if free is None else "".join(c for c, f in zip(ref, free) if not f)
+
+
 # ---------------------------------------------------------- measuring ----
 
 def _codes(s):
     return np.frombuffer(s.encode("utf-32-le"), dtype="<u4")
 
 
-def distance(a, b):
-    """Levenshtein distance between two strings, in characters.
+def distance(a, b, free=None):
+    """Levenshtein distance from a to b, in characters. free, a mask over b
+    (marked), names b's characters that cost nothing whether a leaves them
+    out or reads them as something else; a character a has and b lacks
+    costs 1 wherever it falls. So marked furniture stands for at most its
+    own length of a's text, and only in its own place: a page number marked
+    at the page's end cannot excuse a number misread in its body.
 
     One row of the table at a time in numpy, the shorter string down the side
-    so that Python loops once per character of it: a substitution or a
-    deletion from the row above, then insertion, cur[j] = min(cur[j],
-    cur[j-1] + 1), which is a running minimum of cur[j] - j with j added
-    back. Two 10,000-character pages take a fraction of a second. The common
-    head and tail cost nothing and are most of two close readings, so they
-    are cut off first."""
+    so that Python loops once per character of it: a substitution or a step
+    down from the row above, then a step along the row, cur[j] = min(cur[j],
+    cur[j-1] + c[j]), which is a running minimum of cur[j] - C[j] with C,
+    the steps' running sum, added back. Two 10,000-character pages take a
+    fraction of a second. The common head and tail cost nothing and are most
+    of two close readings, so they are cut off first, as far as b's
+    characters there count: a free one may be worth more read elsewhere."""
     if a == b:
         return 0
     x, y = _codes(a), _codes(b)
+    w = np.ones(len(y), dtype=np.int64) if free is None else (~np.asarray(free, bool)).astype(np.int64)
     n = min(len(x), len(y))
-    diff = np.flatnonzero(x[:n] != y[:n])
-    head = int(diff[0]) if len(diff) else n
-    x, y = x[head:], y[head:]
+    stop = np.flatnonzero((x[:n] != y[:n]) | (w[:n] == 0))
+    head = int(stop[0]) if len(stop) else n
+    x, y, w = x[head:], y[head:], w[head:]
     n = min(len(x), len(y))
-    diff = np.flatnonzero(x[len(x) - n:][::-1] != y[len(y) - n:][::-1])
-    tail = int(diff[0]) if len(diff) else n
-    x, y = x[:len(x) - tail], y[:len(y) - tail]
-    if len(x) > len(y):
-        x, y = y, x
+    stop = np.flatnonzero((x[len(x) - n:][::-1] != y[len(y) - n:][::-1]) | (w[len(w) - n:][::-1] == 0))
+    tail = int(stop[0]) if len(stop) else n
+    x, y, w = x[:len(x) - tail], y[:len(y) - tail], w[:len(w) - tail]
     if not len(x):
-        return len(y)
-    j = np.arange(len(y) + 1, dtype=np.int64)
-    prev, cur = j.copy(), np.empty_like(j)
-    for i, c in enumerate(x, 1):
-        np.minimum(prev[:-1] + (y != c), prev[1:] + 1, out=cur[1:])
-        cur[0] = i
-        np.minimum.accumulate(cur - j, out=cur)
-        cur += j
-        prev, cur = cur, prev
+        return int(w.sum())
+    if not len(y):
+        return len(x)
+    if len(y) <= len(x):
+        # b down the side: each row is one of b's characters, at its own cost
+        C = np.arange(len(x) + 1, dtype=np.int64)
+        prev, cur = C.copy(), np.empty_like(C)
+        for c, wc in zip(y.tolist(), w.tolist()):
+            if wc:
+                np.minimum(prev[:-1] + (x != c), prev[1:] + 1, out=cur[1:])
+            else:
+                np.minimum(prev[:-1], prev[1:], out=cur[1:])
+            cur[0] = prev[0] + wc
+            np.minimum.accumulate(cur - C, out=cur)
+            cur += C
+            prev, cur = cur, prev
+    else:
+        # a down the side: b's costs run along each row
+        C = np.concatenate(([0], np.cumsum(w)))
+        prev, cur = C.copy(), np.empty_like(C)
+        counts = w.astype(bool)
+        for i, c in enumerate(x.tolist(), 1):
+            np.minimum(prev[:-1] + ((y != c) & counts), prev[1:] + 1, out=cur[1:])
+            cur[0] = i
+            np.minimum.accumulate(cur - C, out=cur)
+            cur += C
+            prev, cur = cur, prev
     return int(prev[-1])
 
 
-def cer(answer, ref):
-    """Character error rate of a plain answer against a plain reference, or
-    None for an empty reference."""
-    return distance(answer, ref) / len(ref) if ref else None
+def cer(answer, ref, free=None):
+    """Character error rate of a plain answer against a plain reference,
+    over the reference's body: what free does not mark. None when there is
+    no body."""
+    n = len(ref) - (int(free.sum()) if free is not None else 0)
+    return distance(answer, ref, free) / n if n else None
 
 
-def words_f1(answer, ref):
+def words_f1(answer, ref, free=None):
     """(F1, precision, recall) of the answer's words against the reference's,
-    each word counted as often as it occurs, in any order."""
-    a, r = Counter(words(answer)), Counter(words(ref))
-    na, nr = sum(a.values()), sum(r.values())
+    each word counted as often as it occurs, in any order. Where free marks
+    furniture, recall is over the body's words, and precision leaves out the
+    answer's words beyond the body's that the furniture's words account for."""
+    a = Counter(words(answer))
+    if free is None:
+        r, fw = Counter(words(ref)), Counter()
+    else:
+        r = Counter(words("".join(" " if f else c for c, f in zip(ref, free))))
+        fw = Counter(words("".join(c if f else " " for c, f in zip(ref, free))))
+    na = sum(a.values()) - sum(((a - r) & fw).values())
+    nr = sum(r.values())
     if not na and not nr:
         return 1.0, 1.0, 1.0
     both = sum((a & r).values())
     p, rc = (both / na if na else 0.0), (both / nr if nr else 0.0)
     return (2 * p * rc / (p + rc) if p + rc else 0.0), p, rc
+
+
+def kept(answer, ref, free, d=None):
+    """How much of a reference's furniture the answer wrote, 0 to 1: the
+    distance to the body alone less the distance with the furniture free
+    (d, when it is known), over the furniture's length. Furniture the answer
+    wrote costs one a character only against the body alone, and furniture
+    it left out costs nothing either way. None where free marks none."""
+    if free is None or not free.any():
+        return None
+    if d is None:
+        d = distance(answer, ref, free)
+    return min(1.0, max(0.0, (distance(answer, _body(ref, free)) - d) / int(free.sum())))
+
+
+def scores(answer, ref, free=None):
+    """One answer against one reference: {cer, f1, p, r, kept}, kept None
+    where the reference marks no furniture; None when it has no body."""
+    n = len(ref) - (int(free.sum()) if free is not None else 0)
+    if not n:
+        return None
+    d = distance(answer, ref, free)
+    f1, p, r = words_f1(answer, ref, free)
+    return {"cer": d / n, "f1": f1, "p": p, "r": r, "kept": kept(answer, ref, free, d)}
 
 
 # Student's t, its two-sided 5% point for 1 to 30 degrees of freedom

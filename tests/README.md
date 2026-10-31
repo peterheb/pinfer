@@ -110,15 +110,25 @@ dollars). The distance against known pairs (kitten and sitting are 3 edits),
 distance is exact by construction (50 deletions, 40 insertions); one `$`
 before a 200,000-character line, which has to plain in under half a second
 (the rule for a single `$` once took 7 s at 40,000); word F1; the paired t
-against the bake-off scorer's own formula; `ocrbench/odbref.py`'s reading
-order, truncation merges and furniture on a made-up page; a PDF's pages and
+against the bake-off scorer's own formula. A reference's furniture (its
+headers, footers and page numbers between `<furniture>` tags): the mask
+`marked` makes of four references, 600 random pairs with random free
+characters against the plain DP made to cost them nothing, and an answer
+with its furniture and the same answer without it scoring alike against
+one marked reference (CER, F1, a misread word in the body and all), kept
+1.00 and 0.00, once on a made-up page and once on LightOnOCR-3's reading of
+OmniDocBench's page-3f8eed58. `ocrbench/odbref.py`'s reading order,
+truncation merges and marked furniture on a made-up page; a PDF's pages and
 text layer through stand-ins for poppler's tools; a draft reference from a
 stub of an OpenAI-compatible endpoint on 127.0.0.1 (the request, the key
-from the named variable, the draft read back as a draft); and the command
-end to end against a stand-in for pinfer: the run, `scores.tsv`,
-`report.html` whole in one file, a rerun that calls nothing, a reference
-added later that calls nothing, and new `PINFER_OPTS` or a rebuilt pinfer
-that read every page again. `make check-ocrbench`, about 2 s.
+from the named variable, the draft read back as a draft); the diff's
+furniture dimmed rather than struck as an error; and the command end to end
+against a stand-in for pinfer: the run, `scores.tsv`, `report.html` whole in
+one file, a rerun that calls nothing, a reference added later that calls
+nothing, the same reference marking its furniture (kept 1.00 for the file
+that writes it, under 0.5 for the one that does not), and new `PINFER_OPTS`
+or a rebuilt pinfer that read every page again. `make check-ocrbench`, about
+2 s.
 
 ## The Python half: a model and the checkpoint it came from
 

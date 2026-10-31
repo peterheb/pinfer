@@ -14,10 +14,10 @@ as LightOnOCR-3 transcribes it and as its grounding writes it, as OvisOCR3
 writes it in Markdown and in its JSON layout (and at 2304 image tokens, with
 a box and a label JSON turns away: the OCR page's run, examples/web/ocr.html),
 and as Xiaomi-OCR-0 writes it with its OTSL rewritten as HTML by
-core/otsl.c; one arXiv page
-(2503.02004_pg9) from LightOnOCR-3 ($ $) and Xiaomi-OCR-0 (\\( \\) and
-\\[ \\]); and one OmniDocBench page in Chinese (page-3f8eed58) from
-LightOnOCR-3's grounding.
+core/otsl.c; one arXiv page (2503.02004_pg9) from LightOnOCR-3 ($ $) and
+Xiaomi-OCR-0 (\\( \\) and \\[ \\]); and one OmniDocBench page in Chinese
+(page-3f8eed58) from LightOnOCR-3's grounding, whose header and page number
+the furniture checks mark in a reference made from it.
 
 The command runs against a stand-in for pinfer, a script that answers from
 files and prints the CLI's log lines, so the run loop, the cache, the scores,
@@ -36,6 +36,8 @@ import sys
 import tempfile
 import time
 import zlib
+
+import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "tools"))
@@ -168,12 +170,15 @@ def rules():
 
 # ------------------------------------------------------------ measures ----
 
-def slow_distance(a, b):
-    prev = list(range(len(b) + 1))
+def slow_distance(a, b, free=None):
+    """the plain DP, b's characters that free marks costing nothing to leave
+    out or to read as another"""
+    w = [0 if free is not None and free[j] else 1 for j in range(len(b))]
+    prev = [sum(w[:j]) for j in range(len(b) + 1)]
     for i, ca in enumerate(a, 1):
         cur = [i]
         for j, cb in enumerate(b, 1):
-            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+            cur.append(min(prev[j] + 1, cur[j - 1] + w[j - 1], prev[j - 1] + (ca != cb) * w[j - 1]))
         prev = cur
     return prev[-1]
 
@@ -243,6 +248,77 @@ def measures():
               "real_t(%d) = %.4f, not %.3f" % (n, ocrscore.real_t(n), want))
 
 
+# ---------------------------------------------------------- furniture ----
+
+def furniture():
+    """A reference's furniture: what marked() makes of it, the distance with
+    it free against the plain DP, and an answer with it and one without
+    scoring the same."""
+    M = ocrscore.marked
+    for text, want, body in (
+            ("<furniture>Head</furniture>\n\nBody one.\n\n<furniture>7</furniture>",
+             "FFFFF.........FF", "Body one."),
+            ("Body.\n<furniture>Head</furniture>\n<furniture>Two</furniture>\nMore.",
+             ".....FFFFFFFFF......", "Body. More."),
+            ("<furniture>中国银行</furniture>\n\n2019年度\n\n<furniture>172</furniture>",
+             "FFFF......FFF", "2019年度"),
+            ("<!-- <furniture> in a comment is no mark --> Body", None, "Body")):
+        text_, free = M(text)
+        got = None if free is None else "".join("F" if f else "." for f in free)
+        check(got == want and ocrscore._body(text_, free) == body,
+              "marked(%r): %r and %r, not %r and %r" % (text, got, ocrscore._body(text_, free), want, body))
+    rng = random.Random(1031)
+    for k in range(600):
+        a = "".join(rng.choice("ab c") for _ in range(rng.randint(0, 16)))
+        b = "".join(rng.choice("ab c") for _ in range(rng.randint(0, 16)))
+        free = [rng.random() < 0.3 for _ in b]
+        got = ocrscore.distance(a, b, np.array(free, dtype=bool))
+        if got != slow_distance(a, b, free):
+            check(False, "distance(%r, %r, %s) = %d, the plain DP says %d"
+                  % (a, b, free, got, slow_distance(a, b, free)))
+            break
+    # a common first character is not cut off where it is free: here the
+    # answer's "a" is the body's, and the free one is left out for nothing
+    check(ocrscore.distance("a", "aa", np.array([True, False])) == 0,
+          "a free character at the head was cut off as if it counted")
+    # an answer with the furniture and one without score alike, misread body
+    # and all, and kept tells them apart
+    R, free = M("<furniture>Annual Report 2019</furniture>\n\n# Results\n\nRevenue rose 5% to 12m."
+                "\n\n<furniture>Page 7</furniture>\n")
+    for slip in ("rose", "rise"):
+        a = ocrscore.scores(ocrscore.plain("Annual Report 2019\n\nResults\n\nRevenue %s 5%% to 12m.\n\nPage 7"
+                                           % slip), R, free)
+        b = ocrscore.scores(ocrscore.plain("Results\n\nRevenue %s 5%% to 12m." % slip), R, free)
+        check({k: a[k] for k in ("cer", "f1", "p", "r")} == {k: b[k] for k in ("cer", "f1", "p", "r")}
+              and a["kept"] == 1.0 and b["kept"] == 0.0 and (a["cer"] > 0) == (slip == "rise"),
+              "with the furniture and without, %r: %r against %r" % (slip, a, b))
+    # the same on a real page, LightOnOCR-3's grounding of OmniDocBench's
+    # page-3f8eed58: its header and page number marked in the reference made
+    # from it, and the answer once with them and once without
+    whole = fixture("zh-lighton-grounding.md")
+    cut = ocrscore._GROUND.split(whole)                     # before, label, text, label, text, ...
+    ref = "\n\n".join("<furniture>%s</furniture>" % t.strip() if label in ("header", "page_number")
+                      else t.strip() for label, t in zip(cut[1::2], cut[2::2]))
+    R, free = M(ref)
+    without = "".join(b for b in re.split(r"(?m)^(?=!\[)", whole)
+                      if not b.startswith(("![header]", "![page_number]")))
+    slip = lambda t: t.replace("套期会计", "套其会计")
+    a = ocrscore.scores(ocrscore.plain(slip(whole)), R, free)
+    b = ocrscore.scores(ocrscore.plain(slip(without)), R, free)
+    check(free is not None and int(free.sum()) == len("中国银行股份有限公司172") and a["cer"] > 0
+          and abs(a["cer"] - b["cer"]) < 1e-12 and a["f1"] == b["f1"] and a["kept"] == 1.0
+          and b["kept"] == 0.0,
+          "page-3f8eed58 with its header and page number and without: %r against %r" % (a, b))
+    # counted whole, as a reference that marks none is, the answer without
+    # them pays for them
+    c = ocrscore.scores(ocrscore.plain(slip(without)), ocrscore.plain(ocrscore.FURNITURE.sub(r"\1", ref)))
+    check(c["cer"] > b["cer"] and c["kept"] is None,
+          "counted whole, the header and page number left out cost nothing: %r" % c)
+    f, p, r = ocrscore.words_f1("Annual Report Body text Page 7", "Annual Report Body text Page 7",
+                                np.array([True] * 14 + [False] * 9 + [True] * 7))
+    check((f, p, r) == (1.0, 1.0, 1.0), "words_f1 with the furniture written: %r" % ((f, p, r),))
+
+
 # ------------------------------------------------------------- odbref ----
 
 def converter():
@@ -266,12 +342,10 @@ def converter():
         {"anno_id": "x", "category_type": "text_block", "order": 9, "poly": box(85), "text": "hidden",
          "ignore": True},
         {"anno_id": "pn", "category_type": "page_number", "order": 10, "poly": box(99), "text": "7"}]}
-    want = "First\n\nsecond\n\ngoes on.\n\n$$x^2$$\n\n<table><tr><td>1</td></tr></table>\n\nFig. 1\n\na note\n"
+    want = ("<furniture>Running head</furniture>\n\nFirst\n\nsecond\n\ngoes on.\n\n$$x^2$$\n\n"
+            "<table><tr><td>1</td></tr></table>\n\nFig. 1\n\na note\n\n<furniture>7</furniture>\n")
     got = odbref.reference(page)
     check(got == want, "odbref.reference: %r, not %r" % (got, want))
-    got = odbref.reference(page, furniture=True)
-    check(got.startswith("Running head\n\nFirst") and got.endswith("Fig. 1\n\n7\n\na note\n"),
-          "odbref.reference with the furniture: %r" % got)
 
 
 # ----------------------------------------------------- the command ----
@@ -370,6 +444,25 @@ def command():
         check(n3 == n and "references: 2 from your files" in said and
               re.search(r"^Fake-l\s+\S+\s+\S+", said, re.M) is not None,
               "a reference added later: %d engine calls, summary:\n%s" % (n3 - n, said))
+        # p1's reference again, its running headers, footers and page number
+        # marked as furniture by OvisOCR3's own labels for them
+        with open(os.path.join(pages, "p1.ref.md"), "w", encoding="utf-8") as f:
+            f.write("\n\n".join("<furniture>%s</furniture>" % c if cat in ("header", "footer", "number") else c
+                                for cat, c, _ in ocrscore.ovis_elements(fixture("tables-ovis-layout.md"))
+                                if cat != "image" and c))
+        code, said, log, n3b = run()
+        rows = open(os.path.join(out, "scores.tsv"), encoding="utf-8").read().splitlines()
+        table = {(r["page"], r["file"]): r for r in (dict(zip(rows[0].split("\t"), x.split("\t")))
+                                                    for x in rows[1:])}
+        o, x = table["p1", "o"], table["p1", "x"]
+        page = open(os.path.join(out, "report.html"), encoding="utf-8").read()
+        check(n3b == n and float(o["cer"]) == 0.0 and float(o["kept"]) == 1.0 and float(x["kept"]) < 0.5
+              and int(o["furniture_chars"]) > 0 and table["p2", "o"]["kept"] == ""
+              and re.search(r"^Fake-o\s+\S+\s+\S+\s+1\.00\s", said, re.M) is not None
+              and "kept: how much of the running headers" in said
+              and "on 1 page the reference marks none" in said and "<span class=f>" in page,
+              "a reference marking its furniture: %d engine calls; p1, o: %r; x: %r; summary:\n%s"
+              % (n3b - n, o, x, said))
         os.environ["PINFER_OPTS"] = "--image-tokens 2304"
         try:
             code, said, log, n4 = run()
@@ -491,6 +584,13 @@ def report_diff():
                            ("x <b>", "x", "x <ins>&lt;b&gt;</ins>")):
         got = ocrreport.diff_html(ans, ref)
         check(got == want, "diff_html(%r, %r) = %r, not %r" % (ans, ref, got, want))
+    # the reference's furniture dimmed, written or not, never an error
+    R, free = ocrscore.marked("<furniture>Head</furniture>\n\nbody text\n\n<furniture>7</furniture>")
+    for ans, want in (("Head body text 7", "<span class=f>Head</span> body text <span class=f>7</span>"),
+                      ("body test", '<del class=f>Head</del> body <del>text</del> <del class=f>7</del> '
+                                    '<ins>test</ins>')):
+        got = ocrreport.diff_html(ans, R, free)
+        check(got == want, "diff_html(%r) with furniture = %r, not %r" % (ans, got, want))
 
 
 def main():
@@ -503,6 +603,7 @@ def main():
     same_page()
     rules()
     measures()
+    furniture()
     converter()
     pdfs()
     drafts()

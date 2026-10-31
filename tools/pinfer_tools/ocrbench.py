@@ -25,6 +25,14 @@ NAME.pK. A page's reference is, in this order:
 A page without one still shows how far the files' answers are from each
 other. Nothing reaches the network unless --reference-url is given.
 
+A reference may mark the page's furniture, each running header, footer and
+page number between <furniture> and </furniture> on a line of its own. Then
+it counts neither for nor against a file, since Xiaomi-OCR-0's Document
+prompt asks it to leave headers and footers out and the other two write
+them, and how much of it each file wrote is reported beside the scores as
+kept (ocrscore.py). A draft is asked to mark it, and tests/ocrbench/odbref.py
+marks OmniDocBench's; a PDF's text layer is counted whole.
+
 One page at a time goes through each file in turn, so the files see the same
 machine (a Pi warms up over a long run) and a run stopped early leaves every
 file with the same pages done. Everything lands in OUT (PAGES/ocrbench unless
@@ -54,13 +62,14 @@ from . import ocrscore, pnf
 IMAGE_EXT = (".png", ".jpg", ".jpeg")
 LONG_EDGE = 2048                  # px, a PDF page's long edge (LightOnOCR-3's card)
 DRAFT_MARK = "<!-- ocrbench draft"
-# What a draft is asked for: the whole page, furniture and all, since only
-# you know whether your reading leaves the header out.
-DRAFT_PROMPT = ("Transcribe all the text on this page in reading order, as Markdown, "
-                "including headers, footers and page numbers. Write tables as HTML and "
-                "formulas as LaTeX. Copy the text exactly as printed, spelling and errors "
-                "included: do not translate, summarize, correct it or describe pictures. "
-                "Answer with the transcription only.")
+# What a draft is asked for: the whole page, its running headers, footers
+# and page numbers marked as furniture, which then count neither way.
+DRAFT_PROMPT = ("Transcribe all the text on this page in reading order, as Markdown. Put each "
+                "running header, running footer and page number on a line of its own between "
+                "<furniture> and </furniture>; footnotes are text, not furniture. Write tables "
+                "as HTML and formulas as LaTeX. Copy the text exactly as printed, spelling and "
+                "errors included: do not translate, summarize, correct it or describe "
+                "pictures. Answer with the transcription only.")
 
 
 def say(*a):
@@ -392,20 +401,21 @@ def capped(c):
     """A page's CER as it enters a mean: at most 1, a page lost, so that one
     answer that runs on does not outweigh every other page. On the 40
     OmniDocBench pages of the layout trial (tests/ocrbench/odbref.py's
-    references), LightOnOCR-3's grounding against OvisOCR3's JSON: one loop
-    (CER 11.2) leaves the uncapped difference at t 1.25; capped it is t 2.66,
-    beside word F1's 2.13 and the benchmark's own bounded edit distance's
-    2.76."""
+    references, furniture marked), LightOnOCR-3's grounding against
+    OvisOCR3's JSON: one loop (CER 11.1) leaves the uncapped difference at
+    t 1.25; capped it is t 2.66, beside word F1's 2.13 (and, against the
+    body alone, the benchmark's own bounded edit distance's 2.76)."""
     return None if c is None else min(c, 1.0)
 
 
-def score(pages, models, answers, refs):
-    """Per page and file: the scores against the reference, and the answer's
-    CER against every other file's answer."""
+def score(pages, models, answers, marks):
+    """Per page and file: the scores against the reference (marks: each
+    page's ocrscore.marked), and the answer's CER against every other file's
+    answer. ref_chars is the reference's body, what CER is over."""
     out = {}
     for p in pages:
-        ref_text, _ = refs[p.id]
-        R = ocrscore.plain(ref_text) if ref_text is not None else None
+        R, free = marks[p.id]
+        fur = int(free.sum()) if free is not None else 0
         plains = {}
         for m in models:
             text, rec = answers[m.key][p.id]
@@ -413,11 +423,12 @@ def score(pages, models, answers, refs):
                 plains[m.key] = ocrscore.plain(text)
         for m in models:
             text, rec = answers[m.key][p.id]
-            row = {"rec": rec or {}, "plain": plains.get(m.key), "ref_chars": len(R) if R else None}
+            row = {"rec": rec or {}, "plain": plains.get(m.key),
+                   "ref_chars": ((len(R) - fur) or None) if R is not None else None,
+                   "furniture_chars": fur}
             A = plains.get(m.key)
-            if A is not None and R:
-                row["cer"] = ocrscore.cer(A, R)
-                row["f1"], row["p"], row["r"] = ocrscore.words_f1(A, R)
+            if A is not None and R is not None:
+                row.update(ocrscore.scores(A, R, free) or {})
             out[p.id, m.key] = row
         keys = [m.key for m in models if m.key in plains]
         for i, a in enumerate(keys):
@@ -433,6 +444,7 @@ def summarize(pages, models, scores, refs):
     page-paired differences between files."""
     answered = [p for p in pages if all(scores[p.id, m.key]["plain"] is not None for m in models)]
     scored = [p for p in answered if scores[p.id, models[0].key]["ref_chars"]]
+    marked = [p for p in scored if scores[p.id, models[0].key]["furniture_chars"]]
     per = {}
     for m in models:
         rows = [scores[p.id, m.key] for p in answered]
@@ -441,6 +453,7 @@ def summarize(pages, models, scores, refs):
         per[m.key] = {
             "cer": _mean([capped(r["cer"]) for r in sc]),
             "f1": _mean([r["f1"] for r in sc]),
+            "kept": _mean([r.get("kept") for r in sc]),
             "seconds": _mean([r.get("seconds") for r in recs]),
             "tokens": _mean([r.get("tokens") for r in recs]),
             "cut": sum(1 for r in recs if r.get("finish") in ("context", "length")),
@@ -477,7 +490,7 @@ def summarize(pages, models, scores, refs):
             if a is not b:
                 agree[a.key, b.key] = _mean([capped(scores[p.id, a.key].get("vs", {}).get(b.key))
                                              for p in bare])
-    return {"answered": answered, "scored": scored, "bare": bare, "per": per,
+    return {"answered": answered, "scored": scored, "marked": marked, "bare": bare, "per": per,
             "pairs": pairs, "agree": agree}
 
 
@@ -493,17 +506,19 @@ def _f(x, fmt):
 # ------------------------------------------------------------- output ----
 
 def write_tsv(path, pages, models, scores, refs):
-    cols = ["page", "file", "reference", "ref_chars", "chars", "cer", "f1", "precision", "recall",
-            "seconds", "tokens", "prefill_tokens", "prefill_ms", "decode_ms", "finish"]
+    cols = ["page", "file", "reference", "ref_chars", "furniture_chars", "chars", "cer", "f1",
+            "precision", "recall", "kept", "seconds", "tokens", "prefill_tokens", "prefill_ms",
+            "decode_ms", "finish"]
     cols += ["cer_vs_" + m.key for m in models]
     with open(path, "w", encoding="utf-8") as f:
         f.write("\t".join(cols) + "\n")
         for p in pages:
             for m in models:
                 s, rec = scores[p.id, m.key], scores[p.id, m.key]["rec"]
-                row = [p.id, m.key, refs[p.id][1] or "", s["ref_chars"],
+                row = [p.id, m.key, refs[p.id][1] or "", s["ref_chars"], s["furniture_chars"],
                        len(s["plain"]) if s["plain"] is not None else None,
                        _r(s.get("cer")), _r(s.get("f1")), _r(s.get("p")), _r(s.get("r")),
+                       _r(s.get("kept")),
                        rec.get("seconds"), rec.get("tokens"), rec.get("prefill_tokens"),
                        rec.get("prefill_ms"), rec.get("decode_ms"), rec.get("finish")]
                 row += [_r(s.get("vs", {}).get(o.key)) for o in models]
@@ -546,18 +561,28 @@ def print_summary(models, pages, summ, refs, task):
         ", PINFER_OPTS=%r" % opts if opts else ""))
     pr(ref_line(pages, refs))
     per, n_sc, n_ans = summ["per"], len(summ["scored"]), len(summ["answered"])
-    pr("%-*s %7s %7s %8s %7s %5s" % (w, "file", "CER", "F1", "s/page", "tokens", "cut"))
+    n_mk = len(summ["marked"])
+    pr("%-*s %7s %7s %6s %8s %7s %5s" % (w, "file", "CER", "F1", "kept", "s/page", "tokens", "cut"))
     for m in models:
         q = per[m.key]
-        pr("%-*s %7s %7s %8s %7s %5d%s" % (
-            w, m.label, _f(q["cer"], "%.3f"), _f(q["f1"], "%.3f"), _f(q["seconds"], "%.1f"),
-            _f(q["tokens"], "%.0f"), q["cut"],
+        pr("%-*s %7s %7s %6s %8s %7s %5d%s" % (
+            w, m.label, _f(q["cer"], "%.3f"), _f(q["f1"], "%.3f"), _f(q["kept"], "%.2f"),
+            _f(q["seconds"], "%.1f"), _f(q["tokens"], "%.0f"), q["cut"],
             "   failed on %d page%s" % (q["failed"], "s" * (q["failed"] > 1)) if q["failed"] else ""))
     if n_sc:
         over = sum(per[m.key]["over"] for m in models)
         pr("CER and F1 over the %d page%s with a reference that every file read, a page's CER "
            "counting at most 1%s;" % (n_sc, "s" * (n_sc != 1), " (%d answer%s passed it)" % (
                over, "s" * (over > 1)) if over else ""))
+    if n_mk:
+        pr("kept: how much of the running headers, footers and page numbers a file wrote, on the "
+           "%d page%s whose reference marks them <furniture>, where they count neither for nor "
+           "against CER and F1;" % (n_mk, "s" * (n_mk != 1)))
+    if n_sc > n_mk:
+        pr("on %d page%s the reference marks none, so there they count like any text: a file "
+           "that leaves them out (Xiaomi-OCR-0's Document prompt asks it to) is charged for the "
+           "ones the reference has, and one that writes them for the ones it leaves out;"
+           % (n_sc - n_mk, "s" * (n_sc - n_mk != 1)))
     pr("s/page from the file loaded to the answer's end (the picture, prefill, decode), over "
        "%d page%s; cut: answers the context ended" % (n_ans, "s" * (n_ans != 1)))
     real = [q for q in summ["pairs"] if q["real"]]
@@ -664,12 +689,16 @@ def run(pages_dir, specs, out_dir=None, task="document", prompts=(), pinfer=None
                 if draft(p, pages_dir, ref_url, ref_model, ref_key_env):
                     refs[p.id] = reference(p, pages_dir, rendered)
 
-    scores = score(pages, models, answers, refs)
+    # each reference as it is scored, its furniture marked where it marks any
+    marks = {p.id: ocrscore.marked(refs[p.id][0]) if refs[p.id][0] is not None else (None, None)
+             for p in pages}
+    scores = score(pages, models, answers, marks)
     summ = summarize(pages, models, scores, refs)
     tsv, page = os.path.join(out_dir, "scores.tsv"), os.path.join(out_dir, "report.html")
     write_tsv(tsv, pages, models, scores, refs)
     from . import ocrreport
-    ocrreport.write(page, pages, models, answers, scores, refs, summ, task, ref_line(pages, refs))
+    ocrreport.write(page, pages, models, answers, scores, refs, marks, summ, task,
+                    ref_line(pages, refs))
     print_summary(models, pages, summ, refs, task)
     print("wrote %s and %s" % (tsv, page))
     return 130 if stopped else 0
