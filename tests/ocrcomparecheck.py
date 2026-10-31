@@ -361,6 +361,10 @@ page = os.path.splitext(os.path.basename(image))[0]
 text = open(os.path.join(model[:-4] + ".answers", page + ".md"), encoding="utf-8").read()
 sys.stderr.write("pinfer: %s ready in 0.0 s\n" % os.path.basename(model))
 sys.stdout.write(text + "\n")
+# p2 is cut short, by -n's cap for x and by its task's own for l: the CLI's two lines
+if page == "p2" and os.path.basename(model) in ("x.pnf", "l.pnf"):
+    sys.stderr.write("\n[length]\n" if model.endswith("x.pnf") else
+                     "\n[length: 6144 tokens, the document task's cap; -n sets another]\n")
 sys.stderr.write("\n[prefill 300 tok in 120 ms = 2500.0 tok/s | decode %d tok in %d ms = 100.0 tok/s]\n"
                  % (len(text) // 4, len(text) * 10 // 4))
 '''
@@ -427,6 +431,9 @@ def command():
         want = ocrscore.cer(ocrscore.plain(fixture("tables-xiaomi.md")), ref)
         check(abs(float(row["cer"]) - want) < 1e-4 and row["reference"] == "your p1.ref.md"
               and row["tokens"] and row["finish"] == "stop", "scores.tsv, p1 and x: %r" % row)
+        fin = {(r["page"], r["file"]): r["finish"] for r in table}
+        check(fin["p2", "x"] == fin["p2", "l"] == "length" and fin["p2", "o"] == fin["p1", "l"] == "stop",
+              "the finish read off the CLI's lines, [length] and a task's cap: %r" % fin)
         check("references: 1 from your files beside the pages; 1 without one" in said,
               "the summary's reference line: %s" % said)
         check(re.search(r"^Fake-o\s+0\.000\s+1\.000", said, re.M) is not None,

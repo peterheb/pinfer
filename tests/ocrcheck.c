@@ -5,8 +5,10 @@
  * prompt as it stands, braces and all, and a slot filled as Xiaomi-OCR-0's
  * demo fills it (demo/server.py's build_task_prompt and the MCP server's
  * _schema_prompt: json.dumps(..., ensure_ascii=False, indent=4), whose output
- * for each case below was taken from Python 3); and last the task a picture
- * sent with no text runs, whose out decides how a terminal shows it.
+ * for each case below was taken from Python 3); the task a picture sent with
+ * no text runs, whose out decides how a terminal shows it; and last each
+ * kind's cap on an answer, and the task a request to serve asks for, whose
+ * cap its answer gets when it names none.
  *
  *     ./tests/ocrcheck
  *
@@ -15,6 +17,7 @@
  * AddressSanitizer and UndefinedBehaviorSanitizer. */
 #include "ocr.h"
 #include "chat_tools.h"   /* pn_str, pn_dumps_str: OvisOCR3's list, as json.dumps writes it */
+#include "json.h"         /* a request's messages, for pn_ocr_asked */
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -575,10 +578,167 @@ static void bare(void) {
     bare_case("no tasks, an image.prompt", pn_ocr_bare(NULL, XIAOMI_DOC), NULL, 0);
 }
 
+/* ------------------------------------------------------------ the cap -- */
+
+static void cap_case(const char *name, const pn_ocr_task *t, int want) {
+    int got = pn_ocr_max_tokens(t);
+    g_n++;
+    if (got != want) { g_bad++; printf("FAIL cap %s: %d, not %d\n", name, got, want); }
+}
+
+/* An answer's cap, which the command line and serve take where nothing else
+ * says and /v1/models lists: 12288 for a layout, 6144 for every other kind,
+ * on each kind and on every task of the three OCR files; none for an answer
+ * that is no task's. */
+static void caps(void) {
+    static const char *const outs[] = { "markdown", "text", "table", "latex", "json", "blocks", "layout" };
+    for (int i = 0; i < 7; i++) {
+        pn_ocr o;
+        char why[256], name[32], *json = with_out(outs[i]);
+        snprintf(name, sizeof name, "out %s", outs[i]);
+        if (pn_ocr_parse(json, &o, why, sizeof why)) { g_bad++; printf("FAIL %s: %s\n", name, why); }
+        else cap_case(name, &o.t[0], i >= 5 ? 12288 : 6144);
+        pn_ocr_free(&o);
+        free(json);
+    }
+    pn_ocr o;
+    char why[256];
+    if (pn_ocr_parse(XIAOMI, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
+    for (int i = 0; i < o.n; i++) cap_case(o.t[i].id, &o.t[i], 6144);     /* Xiaomi's six, no layout */
+    pn_ocr_free(&o);
+    if (pn_ocr_parse(LIGHTON, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
+    cap_case("LightOn's document", pn_ocr_find(&o, "document"), 6144);
+    cap_case("LightOn's layout", pn_ocr_find(&o, "layout"), 12288);
+    pn_ocr_free(&o);
+    char *ovis = ovis_list();
+    if (pn_ocr_parse(ovis, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); free(ovis); return; }
+    cap_case("Ovis's document", pn_ocr_find(&o, "document"), 6144);
+    cap_case("Ovis's layout", pn_ocr_find(&o, "layout"), 12288);
+    cap_case("Ovis's boxes", pn_ocr_find(&o, "boxes"), 12288);
+    pn_ocr_free(&o);
+    free(ovis);
+    cap_case("no task", NULL, -1);
+}
+
+/* ---------------------------------------------------------- a request -- */
+
+/* A request's messages: `before`, then a user turn of one picture with
+ * `text` after it as a text part (no part at all where NULL), then `after`.
+ * The caller frees it. */
+static char *page_turn(const char *before, const char *text, const char *after) {
+    pn_str s = {0};
+    pn_str_puts(&s, "[");
+    pn_str_puts(&s, before);
+    pn_str_puts(&s, "{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:,\"}}");
+    if (text) {
+        pn_str_puts(&s, ",{\"type\":\"text\",\"text\":");
+        pn_dumps_str(&s, text);
+        pn_str_puts(&s, "}");
+    }
+    pn_str_puts(&s, "]}");
+    pn_str_puts(&s, after);
+    pn_str_puts(&s, "]");
+    return s.p;
+}
+
+/* the task the messages `msgs` ask of o is `want`, NULL for none */
+static void asked_case(const char *name, const pn_ocr *o, const char *msgs, const char *image_prompt,
+                       const pn_ocr_task *want) {
+    pn_json_doc d = {0};
+    char *src = malloc(strlen(msgs) + 1);
+    memcpy(src, msgs, strlen(msgs) + 1);
+    g_n++;
+    if (pn_json_parse(&d, src, 1) < 0) { g_bad++; printf("FAIL asked %s: not JSON\n", name); pn_json_free(&d); return; }
+    const pn_ocr_task *got = pn_ocr_asked(o, &d, pn_json_root(&d), image_prompt);
+    if (got != want) {
+        g_bad++;
+        printf("FAIL asked %s: %s, not %s\n", name, got ? got->id : "none", want ? want->id : "none");
+    }
+    pn_json_free(&d);
+}
+
+static void asked_free(const char *name, const pn_ocr *o, char *msgs, const char *image_prompt,
+                       const pn_ocr_task *want) {
+    asked_case(name, o, msgs, image_prompt, want);
+    free(msgs);
+}
+
+#define PIC "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:,\"}}"
+#define TABLE "Parse the table in the image into OTSL."
+
+/* The task a request to serve asks for, whose cap its answer gets when it
+ * names no max_tokens: one picture and a task's prompt, as the web page
+ * sends them, or the picture alone, which is image.prompt's task or the one
+ * that sends the picture alone; and no task for a conversation, two
+ * pictures, none, or words of the client's own. */
+static void asked(void) {
+    pn_ocr o;
+    char why[256];
+    if (pn_ocr_parse(XIAOMI, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
+    const pn_ocr_task *doc = pn_ocr_find(&o, "document"), *table = pn_ocr_find(&o, "table");
+    asked_free("Xiaomi's table, as the page sends it", &o, page_turn("", TABLE, ""), XIAOMI_DOC, table);
+    asked_free("the document task's prompt", &o, page_turn("", XIAOMI_DOC, ""), XIAOMI_DOC, doc);
+    asked_free("a picture alone, image.prompt", &o, page_turn("", NULL, ""), XIAOMI_DOC, doc);
+    asked_free("a picture and empty text, image.prompt", &o, page_turn("", "", ""), XIAOMI_DOC, doc);
+    asked_free("a picture alone, no image.prompt and no task for it", &o, page_turn("", NULL, ""), NULL, NULL);
+    asked_free("after a system turn", &o, page_turn("{\"role\":\"system\",\"content\":\"Be exact.\"},", TABLE, ""),
+               XIAOMI_DOC, table);
+    asked_case("the text first", &o, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" TABLE "\"},"
+               PIC "]}]", XIAOMI_DOC, table);
+    asked_case("the prompt in two parts", &o, "[{\"role\":\"user\",\"content\":[" PIC ",{\"type\":\"text\","
+               "\"text\":\"Parse the table \"},{\"type\":\"text\",\"text\":\"in the image into OTSL.\"}]}]",
+               XIAOMI_DOC, table);
+    asked_case("no role", &o, "[{\"content\":[" PIC ",{\"type\":\"text\",\"text\":\"" TABLE "\"}]}]",
+               XIAOMI_DOC, table);
+    asked_case("a picture as a bare image_url", &o, "[{\"role\":\"user\",\"content\":[{\"image_url\":\"data:,\"},"
+               "{\"type\":\"text\",\"text\":\"" TABLE "\"}]}]", XIAOMI_DOC, table);
+    asked_free("words of the client's own", &o, page_turn("", "Read this page.", ""), XIAOMI_DOC, NULL);
+    asked_free("the prompt and a newline", &o, page_turn("", TABLE "\n", ""), XIAOMI_DOC, NULL);
+    /* the page fills a slot itself, so a filled one is the client's words */
+    asked_free("kie's fields filled", &o, page_turn("", "Extract key information in the image\n\nPlease "
+               "output the key information in JSON format according to the following schema:\n{\n    "
+               "\"date\": \"\"\n}", ""), XIAOMI_DOC, NULL);
+    asked_case("two pictures", &o, "[{\"role\":\"user\",\"content\":[" PIC "," PIC ",{\"type\":\"text\","
+               "\"text\":\"" TABLE "\"}]}]", XIAOMI_DOC, NULL);
+    asked_case("no picture, a string", &o, "[{\"role\":\"user\",\"content\":\"" TABLE "\"}]", XIAOMI_DOC, NULL);
+    asked_case("no picture, parts", &o, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\""
+               TABLE "\"}]}]", XIAOMI_DOC, NULL);
+    asked_free("a conversation", &o, page_turn("{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"assistant\","
+               "\"content\":\"Hello.\"},", TABLE, ""), XIAOMI_DOC, NULL);
+    asked_free("a user turn before it", &o, page_turn("{\"role\":\"user\",\"content\":\"Hi\"},", TABLE, ""),
+               XIAOMI_DOC, NULL);
+    asked_free("an answer after it", &o, page_turn("", TABLE, ",{\"role\":\"assistant\",\"content\":\"<fcel>\"}"),
+               XIAOMI_DOC, NULL);
+    asked_free("a tool's turn", &o, page_turn("", TABLE, ",{\"role\":\"tool\",\"content\":\"x\"}"), XIAOMI_DOC, NULL);
+    asked_case("a message that is no object", &o, "[3]", XIAOMI_DOC, NULL);
+    asked_case("no messages", &o, "[]", XIAOMI_DOC, NULL);
+    asked_case("messages that are no list", &o, "{\"role\":\"user\"}", XIAOMI_DOC, NULL);
+    asked_free("no tasks", NULL, page_turn("", TABLE, ""), XIAOMI_DOC, NULL);
+    pn_ocr_free(&o);
+
+    /* LightOnOCR-3's file has no image.prompt: a picture alone, or with
+     * the empty text the page sends for it, is its document task */
+    if (pn_ocr_parse(LIGHTON, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
+    asked_free("LightOn's picture alone", &o, page_turn("", NULL, ""), NULL, pn_ocr_find(&o, "document"));
+    asked_free("LightOn's picture and empty text", &o, page_turn("", "", ""), NULL, pn_ocr_find(&o, "document"));
+    asked_free("LightOn's grounding", &o, page_turn("", "grounding", ""), NULL, pn_ocr_find(&o, "layout"));
+    pn_ocr_free(&o);
+
+    char *ovis = ovis_list();
+    if (pn_ocr_parse(ovis, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); free(ovis); return; }
+    asked_free("Ovis's picture alone", &o, page_turn("", NULL, ""), OVIS_MARKDOWN, pn_ocr_find(&o, "document"));
+    asked_free("Ovis's layout", &o, page_turn("", OVIS_STRUCTURED, ""), OVIS_MARKDOWN, pn_ocr_find(&o, "layout"));
+    asked_free("Ovis's boxes", &o, page_turn("", OVIS_LAYOUT, ""), OVIS_MARKDOWN, pn_ocr_find(&o, "boxes"));
+    pn_ocr_free(&o);
+    free(ovis);
+}
+
 int main(void) {
     parsing();
     slots();
     bare();
+    caps();
+    asked();
     if (pn_ocr_input_name(2) || pn_ocr_out_name(-1) || pn_ocr_out_name(PN_OCR_LAYOUT + 1)
         || !is(pn_ocr_out_name(PN_OCR_MARKDOWN), "markdown") || !is(pn_ocr_out_name(PN_OCR_JSON), "json")
         || !is(pn_ocr_out_name(PN_OCR_BLOCKS), "blocks") || !is(pn_ocr_out_name(PN_OCR_LAYOUT), "layout")

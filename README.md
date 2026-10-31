@@ -4143,6 +4143,25 @@ question using a single word or phrase." `pinfer info` lists the tasks, and
 a request's `"tables": "otsl"` asks for one answer's tables as the model
 wrote them.
 
+**An answer stops at its task's cap.** A model that starts a reference list
+over, or writes one phrase again and again, would otherwise run to the end of
+the context, the 16,384 an OCR file gets: some 14,000 tokens after a page,
+over 15 minutes on a Pi 5. So an OCR task's answer stops at 6144 tokens, and
+a layout's (`blocks` or `layout`, below) at 12288 (`core/ocr.c` has the
+measurements). On the bake-off's 210 pages (below), through the shipped
+files, the longest Markdown answers but runaways ran to 5,147 tokens
+(LightOnOCR-3) and 4,807 (OvisOCR3), and Xiaomi-OCR-0's only three past
+6,000 were reference lists started over. A layout writes each block's box
+as well as its text, and on 40 OmniDocBench pages the longest that ended on
+its own ran to 8,168. The command line caps `--task` and a page sent with no
+text, says so when the cap is what ends an answer (`[length: 6144 tokens,
+the document task's cap; -n sets another]`), and takes `-n` for another
+cap, `-n -1` for none. `serve` caps a request that is one picture and a
+task's prompt, or the picture alone, when it names no `max_tokens`, whatever
+`-n` is: that stays the default for every other request. `/v1/models` lists
+each task's cap as `max_tokens`, which the web page sends with each run; its
+Max tokens setting replaces it.
+
 **In the browser**, `serve` gives such a file the OCR workspace at `/`
 (`examples/web/ocr.html`) instead of the chat, since reading a page is one
 request with nothing carried to the next. Pages, added, dropped or pasted, run down the
@@ -4384,7 +4403,9 @@ through every OCR file and scores what each one reads:
     pinfer-tools ocr-compare mypages/ models/
 
 Each page goes through each file as `pinfer FILE --image PAGE --task document`
-runs it, with the file's own prompt, sampling and image budget. One page goes
+runs it, with the file's own prompt, sampling and image budget, and the
+task's cap on its answer; a file's `cut` column counts the answers a cap or
+the context ended. One page goes
 through every file before the next starts, so a run stopped early has the
 same pages for all of them, and running the command again goes on from there
 (a rebuilt `pinfer`, a retagged file or new `PINFER_OPTS` reads every page

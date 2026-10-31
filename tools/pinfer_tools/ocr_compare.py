@@ -362,8 +362,10 @@ def read_page(pinfer, model, page, ans_dir, task):
     log = r.stderr.decode("utf-8", "replace")
     stats, ready = STATS.search(log), READY.search(log)
     load = float(ready.group(1)) if ready else 0.0
+    # "[length]" at -n's cap, "[length: N tokens, the T task's cap; ...]" at
+    # the task's own, which a run with no -n has (core/ocr.c)
     finish = ("error" if r.returncode else "context" if "[context full]" in log
-              else "length" if "\n[length]" in log else "stop")
+              else "length" if "\n[length" in log else "stop")
     rec = {"seconds": round(wall - load, 3), "wall": round(wall, 3), "load": load,
            "finish": finish, "returncode": r.returncode, "command": cmd}
     if stats:
@@ -584,7 +586,7 @@ def print_summary(models, pages, summ, refs, task):
            "ones the reference has, and one that writes them for the ones it leaves out;"
            % (n_sc - n_mk, "s" * (n_sc - n_mk != 1)))
     pr("s/page from the file loaded to the answer's end (the picture, prefill, decode), over "
-       "%d page%s; cut: answers the context ended" % (n_ans, "s" * (n_ans != 1)))
+       "%d page%s; cut: answers a cap or the context ended" % (n_ans, "s" * (n_ans != 1)))
     real = [q for q in summ["pairs"] if q["real"]]
     if real:
         pr("differences past |t| 2, paired by page, the better file first (on fewer than "

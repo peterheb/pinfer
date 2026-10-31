@@ -1,9 +1,10 @@
 /* An OCR file's tasks (core/ocr.c): the prompts its model card gives, each
  * with what the model reads and what it writes, carried in the file as the
- * ocr.tasks metadata and read once at load.
+ * ocr.tasks metadata and read once at load, and the cap on each one's answer.
  *
  *   const pn_ocr_task *t = pn_ocr_find(m->ocr, "table");
  *   char *prompt = pn_ocr_prompt(t, user_text, why, sizeof why);
+ *   int most = pn_ocr_max_tokens(t);
  */
 #ifndef PN_OCR_H
 #define PN_OCR_H
@@ -88,6 +89,27 @@ const pn_ocr_task *pn_ocr_alone(const pn_ocr *o);
  * NULL. For each of the three OCR files it is the Markdown document task
  * (tests/ocrcheck.c). */
 const pn_ocr_task *pn_ocr_bare(const pn_ocr *o, const char *ask);
+
+/* The most tokens an answer to task `t` runs to when nothing else says: 12288
+ * for a layout (out blocks or layout), 6144 for every other kind, and -1, no
+ * cap, for t NULL, an answer that is no task's. The command line takes it
+ * where -n is not given, serve where a request names no max_tokens, and
+ * /v1/models lists it with each task for the web page. The measurements
+ * behind both numbers are in core/ocr.c. */
+int pn_ocr_max_tokens(const pn_ocr_task *t);
+
+/* The task an OpenAI-style chat request asks for, `msgs` its messages: one
+ * user turn, beside none but system turns, that holds one picture and for its
+ * text a task's prompt, or no text, which asks the file's image_prompt or,
+ * with none, sends the picture alone (pn_ocr_bare resolves all three). The
+ * text is the turn's text parts joined, as pn_chat_content joins them for a
+ * template that takes pictures. NULL for anything else: a conversation, a
+ * turn with no picture or with two, or words of the client's own; o may be
+ * NULL. serve caps such a request's answer (pn_ocr_max_tokens). */
+struct pn_json_doc;
+struct pn_json_node;
+const pn_ocr_task *pn_ocr_asked(const pn_ocr *o, struct pn_json_doc *d, struct pn_json_node *msgs,
+                                const char *image_prompt);
 
 /* The text a task sends, `text` filled into its slot by literal replacement,
  * since prompts contain braces. A question is trimmed and replaces every

@@ -1,5 +1,6 @@
-/* An OCR file's tasks: the ocr.tasks metadata, read at load, and the text a
- * task sends once a user's fields or question are filled into it.
+/* An OCR file's tasks: the ocr.tasks metadata, read at load, the text a task
+ * sends once a user's fields or question are filled into it, and how long its
+ * answer may run (pn_ocr_max_tokens, which carries the measurements).
  *
  * An OCR fine-tune is driven by its card's prompts, one per job: Xiaomi-OCR-0's
  * card and demo give one for a page, for a region of plain text, a table or a
@@ -186,6 +187,64 @@ const pn_ocr_task *pn_ocr_bare(const pn_ocr *o, const char *ask) {
     for (int i = 0; o && i < o->n; i++)
         if (!strcmp(o->t[i].prompt, ask)) return &o->t[i];
     return NULL;
+}
+
+/* ------------------------------------------------------------ the cap -- */
+
+/* A cap is what stops a runaway: a model starting a reference list over, or
+ * writing one phrase again and again. Without one it stops at the end of the
+ * context, 16384 positions for an OCR file (pn_ctx_default), which leaves
+ * some 14,000 tokens after a page: over 15 minutes on a Pi 5 at the 14-15
+ * tok/s README measured there.
+ *
+ * 6144, a Markdown page and every kind but a layout. On the bake-off's 210
+ * olmOCR-bench pages (README) through the shipped q6_k files, each at its own
+ * image budget (the answers are under ~/pinfer-models/tmp/ocr/set30/raw/,
+ * xiaomi6-t2304, lighton6-t4096 and ovis6-t2304), the median document answer
+ * is 903 to 936 tokens long, the longest are LightOnOCR-3's at 5,147 and
+ * OvisOCR3's at 4,807, and Xiaomi-OCR-0's only answers past 6,000 are three
+ * reference lists started over: two reached 6144, and one ended at 6,099 with
+ * every reference written twice.
+ *
+ * 12288, a layout, which writes each block's box as well as its text. At
+ * 6144, five layout answers on 40 OmniDocBench pages reached the cap. Read
+ * again uncapped through the shipped q6_k files (2026-10-31, the five listed
+ * in f4e1dcc's message), four ended on their own at 1,402 to 8,168 tokens:
+ * the 8,168 was OvisOCR3 on a dense newspaper, and LightOnOCR-3's longest was
+ * 7,313 on a puzzle grid. The fifth ran to the end of the context repeating a
+ * phrase. 12288 is twice the Markdown cap, and half again the longest that
+ * ended. */
+int pn_ocr_max_tokens(const pn_ocr_task *t) {
+    if (!t) return -1;
+    return t->out == PN_OCR_BLOCKS || t->out == PN_OCR_LAYOUT ? 12288 : 6144;
+}
+
+const pn_ocr_task *pn_ocr_asked(const pn_ocr *o, pn_json_doc *d, pn_json_node *msgs,
+                                const char *image_prompt) {
+    if (!o || !msgs || msgs->kind != PNJ_ARR) return NULL;
+    pn_json_node *turn = NULL;
+    for (int i = msgs->first; i >= 0; i = d->nodes[i].next) {
+        /* a message with no role is a user's, as serve reads it */
+        const char *role = pn_json_str(d, &d->nodes[i], "role", "user");
+        if (!strcmp(role, "system")) continue;
+        if (strcmp(role, "user") || turn) return NULL;        /* a conversation */
+        turn = &d->nodes[i];
+    }
+    pn_json_node *c = pn_json_get(d, turn, "content");
+    if (!c || c->kind != PNJ_ARR) return NULL;              /* text alone */
+    int pictures = 0;
+    pn_str text = {0};
+    for (int j = c->first; j >= 0; j = d->nodes[j].next) {
+        pn_json_node *part = &d->nodes[j];
+        /* a picture as pn_chat_content tells one */
+        if (!strcmp(pn_json_str(d, part, "type", ""), "image_url") || pn_json_get(d, part, "image_url"))
+            pictures++;
+        else
+            pn_str_puts(&text, pn_json_str(d, part, "text", ""));
+    }
+    const pn_ocr_task *t = pictures == 1 ? pn_ocr_bare(o, text.n ? text.p : image_prompt) : NULL;
+    pn_str_free(&text);
+    return t;
 }
 
 /* ------------------------------------------------------------- a slot -- */
