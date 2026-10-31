@@ -85,9 +85,9 @@ const saveSettings = () => store.set("settings", settings);
 
 /* ------------------------------------------------------------- markdown -- */
 // Enough of it for a chat reply and its reasoning: fences, headings, lists,
-// quotes, tables, inline code/bold/italic/links. Text is escaped first, so
-// the model can write anything it likes. A fence still open mid-stream
-// renders as one.
+// quotes, tables (pipe and HTML), inline code/bold/italic/links. Text is
+// escaped first, so the model can write anything it likes. A fence or an
+// HTML table still open mid-stream renders as one.
 function inline(s) {
   return s.replace(/`([^`]+)`/g, (_, c) => "<code>" + c + "</code>")
           .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
@@ -124,23 +124,51 @@ function md(src) {
       let t = "<table><tr>" + cells(l).map(c => "<th>" + c + "</th>").join("") + "</tr>"; i += 2;
       while (i < lines.length && /^\|.*\|\s*$/.test(lines[i])) t += "<tr>" + cells(lines[i++]).map(c => "<td>" + c + "</td>").join("") + "</tr>";
       out.push(t + "</table>");
-    } else if (l === "&lt;table&gt;") {
-      // the HTML table the server writes for an OTSL one (core/otsl.c), and
-      // only its shape: its tags and spans come back, its cells' text stays
-      // text, escaped once as the server escaped it
+    } else if (/^\s*&lt;table(?:\s|&gt;)/i.test(l)) {
+      // An HTML table in any of the shapes models write one: a row a line, as
+      // the server writes an OTSL table (core/otsl.c); indented over many
+      // lines (LightOnOCR-3); or all on one line (OvisOCR3). It runs to its
+      // </table>, or to the end while it is still arriving, and whatever
+      // follows that on its line is read as the next line.
       flush(); const t = [];
-      while (i < lines.length && lines[i] !== "&lt;/table&gt;") t.push(lines[i++]);
-      i++;
-      out.push("<table>" + t.slice(1).join("")
-        .replace(/&lt;(\/?)(thead|tr|th|td)((?: (?:colspan|rowspan)=&quot;\d+&quot;)*)&gt;/g,
-                 (_, c, tag, a) => "<" + c + tag + a.replace(/&quot;/g, '"') + ">")
-        .replace(/&amp;(amp|lt|gt);/g, "&$1;") + "</table>");
+      let end = -1;
+      while (i < lines.length && (end = lines[i].search(/&lt;\/table\s*&gt;/i)) < 0) t.push(lines[i++]);
+      if (end >= 0) {
+        const after = lines[i].slice(end).replace(/^&lt;\/table\s*&gt;/i, "");
+        t.push(lines[i].slice(0, end));
+        if (after.trim()) lines[i] = after; else i++;
+      }
+      out.push("<table>" + table(t.join("\n")) + "</table>");
     } else if (/^(\*\s*){3,}$|^(-\s*){3,}$/.test(l)) { flush(); out.push("<hr>"); i++; }
     else if (!l.trim()) { flush(); i++; }
     else { para.push(l); i++; }
   }
   flush();
   return out.join("");
+}
+// An HTML table's insides, escaped, with only its shape let back: the tags
+// below, without any attribute but a span (a model's border, class and style
+// go). Any other tag stays text, as does the cells' text, with the inline
+// Markdown a pipe table's cells get; an entity in it reads as the character
+// it names, whether the model wrote it (&dollar;, &#x27;) or the server did
+// (the &amp; core/otsl.c escapes a cell's & to). A tag is a name, then a
+// space, a / or its >, and no < before that >: so a < in a cell's text, as
+// in $a<b$ while KaTeX is not there to take it, stays text. A tag still being
+// written, at the end of a table still arriving, is left out until whole.
+const TABLE_TAGS = /^(?:thead|tbody|tfoot|tr|th|td|br|sub|sup|b|strong|i|em)$/;
+function table(s) {
+  s = s.replace(/^\s*&lt;table(?:(?!&gt;)[^])*(?:&gt;|$)/i, "")        // its own opening tag
+       .replace(/&lt;\/?[a-z][a-z0-9]*(?:(?!&gt;|&lt;)[^])*$/i, "");
+  const text = t => inline(t).replace(/&amp;(#\d{1,7}|#x[0-9a-f]{1,6}|[a-z][a-z0-9]{1,31});/gi, "&$1;");
+  const spans = a => (a.match(/\b(?:col|row)span\s*=\s*(?:&quot;|')?\d+/gi) || [])
+    .map(x => " " + x.toLowerCase().replace(/\s*=\s*(?:&quot;|')?/, '="') + '"').join("");
+  let html = "", at = 0;
+  for (const m of s.matchAll(/&lt;(\/?)([a-z][a-z0-9]*)(?=[\s/]|&gt;)((?:(?!&gt;|&lt;)[^])*?)\/?&gt;/gi)) {
+    const tag = m[2].toLowerCase();
+    html += text(s.slice(at, m.index)) + (TABLE_TAGS.test(tag) ? "<" + m[1] + tag + (m[1] ? "" : spans(m[3])) + ">" : m[0]);
+    at = m.index + m[0].length;
+  }
+  return html + text(s.slice(at));
 }
 
 
