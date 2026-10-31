@@ -26,6 +26,7 @@
 #include "chat_tools.h"   /* pn_str */
 #include "decide.h"
 #include "libm.h"
+#include "utf8.h"
 #include "os.h"
 
 #include <ctype.h>
@@ -48,7 +49,7 @@ static void on_sigint(int s) { (void)s; g_interrupt = 1; }
  * deciding whether it still fits on this line.
  *
  * Wrapping is off when stdout is not a terminal, so pipes and redirects get
- * exactly the bytes the model produced: pn_term_cols() says 0.
+ * the model's text with no break of ours in it: pn_term_cols() says 0.
  */
 
 /* Columns a codepoint occupies. One, except for the CJK and emoji ranges,
@@ -882,8 +883,11 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
     pn_md md;
     int md_open = 0;
     sink sk = { r, &wrp, &md, &md_open, 0 };
-    pn_u8 u8 = {0};                       /* whole characters only (core/mdterm.h) */
-    char fixed[3 * (sizeof piece + 4)];
+    /* Well-formed UTF-8 only, on a terminal and on a pipe: what is not
+     * becomes U+FFFD, as serve and transformers' decode write it, and a
+     * character cut across tokens comes out whole (core/utf8.h). */
+    pn_utf8 u8 = {0};
+    char fixed[3 * (sizeof piece + 1)];
     size_t nf;
     pn_otsl tb = {0};
     pn_otsl_init(&tb, sink_write, &sk);
@@ -899,8 +903,9 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
             if (!r->print || pn_tok_is_control(r->m->tok, tok[i])) continue;
             int kind = pn_gen_kind(g, i);
             /* A terminal gets the reasoning dimmed, a blank line where it ends
-             * and no markers at all. A pipe gets exactly the bytes the model
-             * produced, because that is what the tools downstream read. */
+             * and no markers at all. A pipe gets the text of every token the
+             * model wrote, markers and all, because that is what the tools
+             * downstream read. */
             if (r->dim) {
                 int think = kind == PN_TOK_THINK || kind == PN_TOK_FORCE;
                 /* the budget's own sentence: dim like the block, and italic so
@@ -933,7 +938,7 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
             if (len <= 0) continue;
             skip_ws = 0;
             sk.dimmed = dimmed;
-            nf = pn_u8_fix(&u8, pp, (size_t)len, fixed);
+            nf = pn_utf8_fix(&u8, pp, (size_t)len, fixed);
             if (r->tables && kind == PN_TOK_ANSWER) pn_otsl_feed(&tb, fixed, nf);
             else sink_write(&sk, fixed, nf);
         }
@@ -957,7 +962,7 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
         if (ids) memcpy(r->hist, ids, (size_t)n * sizeof *ids);
         r->hist_n = n;
     }
-    nf = pn_u8_flush(&u8, fixed);
+    nf = pn_utf8_flush(&u8, fixed);
     if (r->tables) pn_otsl_feed(&tb, fixed, nf);
     else sink_write(&sk, fixed, nf);
     pn_otsl_finish(&tb);                  /* a table line the stop cut short */
@@ -1004,8 +1009,8 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
 
 /* Markdown is rendered for a person reading a terminal, and only then: a
  * pipe, --raw (no template, so no reason to expect Markdown) and --json (a
- * value for a program) get the model's bytes untouched, as `serve` does. No
- * flag turns it off, because piping through cat already does that.
+ * value for a program) get the model's text, markup and all, as `serve`
+ * does. No flag turns it off, because piping through cat already does that.
  * NO_COLOR (no-color.org) and TERM=dumb still get the markup taken out,
  * just without escapes. */
 static int no_color(void) {

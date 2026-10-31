@@ -1472,17 +1472,32 @@ instead. A page sent with no text runs the task its file gives such a page
 alone), and for all three OCR files that is the Markdown `document` task,
 which keeps the renderer, as `--task document` does.
 
-The model's controls and malformed UTF-8 become `?` before any Markdown is
-read, so an answer cannot send the terminal an escape sequence of its own:
-the only escapes out are the renderer's SGR, and every answer — finished, cut
-off by `-n`, or stopped with Ctrl-C — ends with the style reset before the
-stats line. The reasoning goes through the same renderer without styles,
-which keeps that filtering and leaves the dim around it intact. A pipe,
-`--raw`, `--json` and the server get the model's bytes untouched, as do the
-transcript and the KV cache; `NO_COLOR` or `TERM=dumb` still removes the
-markup but writes no escapes. To read the raw Markdown on a terminal, pipe
-through `cat`. `tests/mdcheck.c` renders every input whole, byte by byte and
-in random chunks and requires the same bytes from all three.
+The model's controls become `?` before any Markdown is read, so an answer
+cannot send the terminal an escape sequence of its own: the only escapes out
+are the renderer's SGR, and every answer — finished, cut off by `-n`, or
+stopped with Ctrl-C — ends with the style reset before the stats line. The
+reasoning goes through the same renderer without styles, which keeps that
+filtering and leaves the dim around it intact. A pipe, `--raw`, `--json` and
+the server get the model's text with its markup, and the transcript and the
+KV cache keep its tokens; `NO_COLOR` or `TERM=dumb` still removes the markup
+but writes no escapes. To read the raw Markdown on a terminal, pipe through
+`cat`. `tests/mdcheck.c` renders every input whole, byte by byte and in
+random chunks and requires the same bytes from all three.
+
+**What it writes is UTF-8.** Byte-level BPE has a token for every byte, so a
+token can be part of a character, and a model can write bytes that are part
+of none. Before the renderer, the word wrapper or a pipe sees an answer, and
+in every string the server puts in JSON, bytes that are not well-formed
+UTF-8 become U+FFFD, one for each maximal subpart: the Unicode standard's
+recommended practice, and what Python's `bytes.decode("utf-8", "replace")`
+writes, so it is what transformers' decode prints for the same tokens
+(`core/utf8.c`). A character cut across tokens waits for its last byte and
+comes out whole, and one the end of the answer cuts off is one U+FFFD. A
+logprob's `bytes` keep the token's own. `tests/utf8check.c` holds the pass
+to Python's decode on the standard's own example, every kind of ill-formed
+byte, every pair of bytes and every string of up to four from the edges of
+each byte range, read whole, in two pieces cut at every byte and a byte at
+a time.
 
 **It drafts from the prompt.** When the model is about to repeat itself —
 quoting the prompt back, editing a function, filling in a table, answering in

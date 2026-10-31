@@ -36,6 +36,18 @@ as `?` with only the renderer's own SGR left, and that a line start or link
 longer than its buffer comes out as written. `make check-md-sanitize` runs it
 under ASan and UBSan.
 
+**`utf8check.c`** — the UTF-8 pass every answer and every JSON string goes
+through (`core/utf8.c`), against Python's `bytes.decode("utf-8",
+"replace")`: one U+FFFD for each maximal subpart. The Unicode standard's own
+example, each kind of ill-formed byte (overlong, surrogate, past U+10FFFF,
+F5 to FF, a lone continuation, a start cut short in the text and at its end)
+and well-formed text of every length, each read whole, in two pieces cut at
+every byte boundary and a byte at a time, both the command line's way and
+the way `serve` cuts a stream; then every pair of bytes and every string of
+up to four drawn from the edges of each byte range, the same ways, against
+a CRC-32 of Python's answers. `make check-md-sanitize` runs it under ASan
+and UBSan too.
+
 **`samplecheck.c`** — the sampler (`core/sampler.c`). The repetition penalty
 on its own, as an equality: each id in the context moves once, however often
 it is there, a new answer keeps the context and starts the presence
