@@ -1431,21 +1431,35 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
          * a whole UTF-8 sequence */
         calls.n = 0;
         if (tm) calls_delta(&calls, &co, tm, 1);
-        /* or the answer's trailing whitespace, held back in case a call
-         * followed, when none did */
-        /* and whatever the table rewriter still holds: a table line the
-         * stop cut short */
-        sbuf tail = {0};
-        if (tm && !n_calls && acc.n > sent) sb_answer(&tail, tb, &tbo, acc.p + sent, acc.n - sent);
+        /* and what the text still owes: the start of a character the end
+         * cut off, now one U+FFFD as in the whole reply, in the answer or the
+         * reasoning; the start of a stop string the answer never finished;
+         * with tools, the answer's trailing whitespace, held back in case a
+         * call followed, when none did; and whatever the table rewriter
+         * still holds, a table line the stop cut short */
+        sbuf tail = {0}, rtail = {0};
+        size_t end = acc.n;
+        if (n_calls) while (end > sent && is_blank(acc.p[end - 1])) end--;
+        if (end > sent) sb_answer(&tail, tb, &tbo, acc.p + sent, end - sent);
         if (tb) { tbo.n = 0; pn_otsl_finish(tb); sb_esc(&tail, tbo.p ? tbo.p : "", tbo.n); }
-        if (tail.n) {
+        if (racc.n > rsent) sb_esc(&rtail, racc.p + rsent, racc.n - rsent);
+        if (tail.n || rtail.n) {
             sb_printf(&out, "data: {\"id\":\"%s\",\"object\":\"%s\",\"created\":%ld,"
-                            "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"",
+                            "\"model\":\"%s\",\"choices\":[{\"index\":0,",
                       id, sobj, created, m->hdr.name);
+            if (!chat_mode) sb_puts(&out, "\"text\":\"");
+            else if (!rtail.n) sb_puts(&out, "\"delta\":{\"content\":\"");
+            else {
+                sb_puts(&out, "\"delta\":{\"reasoning_content\":\"");
+                sb_cat(&out, &rtail);
+                sb_puts(&out, "\",\"content\":\"");
+            }
             sb_cat(&out, &tail);
-            sb_puts(&out, "\"},\"logprobs\":null,\"finish_reason\":null}]}\n\n");
+            sb_puts(&out, chat_mode ? "\"}" : "\"");
+            sb_puts(&out, ",\"logprobs\":null,\"finish_reason\":null}]}\n\n");
         }
         sb_free(&tail);
+        sb_free(&rtail);
         if (calls.n) {
             sb_printf(&out, "data: {\"id\":\"%s\",\"object\":\"%s\",\"created\":%ld,"
                             "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
