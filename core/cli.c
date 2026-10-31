@@ -1147,10 +1147,12 @@ static int cmd_model(int argc, char **argv, int force_chat) {
     const pn_ocr_task *job = NULL;
     char *task = o.task ? ocr_task(&m, &o, prompt, force_chat, &job) : NULL;
     if (task) prompt = task;
-    /* a page and no question, to a file that knows what a page is asking */
+    /* a page and no question, to a file that knows what a page is asking:
+     * one page is its task (pn_ocr_turn), and several none, as serve reads
+     * the same request */
     if (!prompt && !force_chat && o.images.n && knows_bare(&m)) {
         prompt = "";
-        job = pn_ocr_bare(m.ocr, pn_model_meta(&m, "image.prompt"));
+        job = pn_ocr_turn(m.ocr, o.images.n, NULL, pn_model_meta(&m, "image.prompt"));
     }
     /* A prompt that is a task's own, byte for byte, with one picture, is
      * that task, as serve reads the same request (pn_ocr_turn, which
@@ -1309,10 +1311,11 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             has_think = pn_chat_think_spec(m.chat_id, pn_chat_thinking(ch), o.effort, &th);
             r.think = has_think ? &th : NULL;
             r.dim = has_think && color(1);
-            /* a line typed is a chat answer's; the pictures alone are the
+            /* a line typed is a chat answer's; one picture alone is the
              * file's own task, as on the command line, its form, its cap and
-             * how it enlarges a small page */
-            const pn_ocr_task *bare = ln ? NULL : pn_ocr_bare(m.ocr, pn_model_meta(&m, "image.prompt"));
+             * how it enlarges a small page, and several are none */
+            const pn_ocr_task *bare = ln ? NULL : pn_ocr_turn(m.ocr, o.images.n, NULL,
+                                                              pn_model_meta(&m, "image.prompt"));
             r.md = md_flags(&o, bare);
             cap_answer(&r, &o, bare);
 
