@@ -1419,7 +1419,8 @@ into terminal styles as the tokens arrive:
 | `> quote` | a dim `\|`, the rest inline |
 | `---` `***` `___` alone on a line | dimmed |
 | `[label](url)` | underlined blue label, then ` (url)` dimmed |
-| `\` before punctuation | the punctuation; before anything else the backslash stays (`C:\temp`) |
+| `\` before punctuation | the punctuation, outside a formula; before anything else the backslash stays (`C:\temp`) |
+| `$x$` `\(x\)`, `$$x$$` `\[x\]` | as written, delimiters and all, in the style around them: no escapes and no emphasis inside |
 | pipe tables | pipes and spacing as written, formatting inside cells; nothing padded |
 
 It is a streaming subset, not CommonMark. What is on the screen cannot be
@@ -1428,9 +1429,48 @@ unclosed style ends at the newline. Only two things are held back: a line
 start that could still be a fence, rule or list marker (up to 64 bytes) and a
 link waiting for its `)` (up to 512); a buffer that fills prints what it held
 as written, so nothing is ever lost. Containers do not nest (a fence inside a
-quote is text), and reference links, images, HTML, setext headings and math
-have no parser of their own; their text passes through. Lines are wrapped by
-the chat's word wrapper, which counts the escapes as zero width.
+quote is text), and reference links, images, HTML and setext headings have
+no parser of their own; their text passes through. Lines are wrapped by the
+chat's word wrapper, which counts the escapes as zero width.
+
+**Formulas print as written.** Models write LaTeX in their Markdown, and an
+OCR file's page has it wherever the page has a formula, where `\{`, `\\` and
+`\,` are not Markdown escapes and the `*` of `x^*` is not emphasis. So a
+formula is printed the way a code span is, as written, with no style of its
+own. The rules are those of `_MATH` in `tools/pinfer_tools/ocrscore.py`, the
+tree's one definition of a formula, as far as a stream can keep them. A `$`
+opens when it is not escaped (`\$` is a dollar sign), not doubled, and has
+something after it on its line; it ends at the next unescaped `$`, or with
+the line. `$$`, `\(` and `\[` end at `$$`, `\)` and `\]` and may span lines,
+which then have no block markers, but a blank line, which no LaTeX formula
+holds, ends them too, so one left open costs a paragraph and not the rest of
+the answer. Inside, a backslash pairs with the byte after it, so `\$` and
+`\\` end nothing. Where a stream cannot keep the regex's rules:
+
+- The regex takes a `$` only when its closing `$` is on the line. A stream
+  cannot wait to see, so like `**` a `$` opens at once, and a price prints
+  the rest of its line as written: `only $5 for **you**` shows its stars,
+  and in `$5 and $x^*$` the price pairs with the formula's opening `$`, so
+  the `*` is read as emphasis. Since a formula has no style, the price
+  itself looks as it should.
+- The regex's closing `$` is never followed by a digit, so `$5 and $10` is
+  two prices, but that leaves the second `$` free to open a formula. Here the
+  second `$` ends the span, whatever follows it, and opens nothing, so the
+  pair prints as written either way and what follows is Markdown again. A
+  span opened there would print as written to the end of the line.
+
+**A task that does not answer in Markdown prints as written.** An OCR file's
+task says what form its answer takes (`core/ocr.h`), and only `markdown`
+goes through the Markdown. Plain text, a table (the HTML its OTSL becomes,
+or the OTSL itself with `--tables otsl`), LaTeX, JSON, LightOnOCR-3's blocks
+and OvisOCR3's layout keep the decoding below and nothing else, so their
+backslashes, quotes and stars are the model's, and the word wrapper leaves
+them alone: one of its breaks is a newline in what is copied off the screen,
+and a JSON string with one in it is no longer JSON. The terminal wraps them
+instead. A page sent with no text runs the task its file gives such a page
+(the one whose prompt is `image.prompt`, or the one that sends the picture
+alone), and for all three OCR files that is the Markdown `document` task,
+which keeps the renderer, as `--task document` does.
 
 The model's controls and malformed UTF-8 become `?` before any Markdown is
 read, so an answer cannot send the terminal an escape sequence of its own:

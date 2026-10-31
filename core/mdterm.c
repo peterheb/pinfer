@@ -11,12 +11,14 @@
  *    [link](...) waiting for its ')'. Each wait is bounded by its buffer.
  *  - Output on the screen cannot be taken back, so emphasis is optimistic:
  *    "**" opens bold as soon as a non-space follows it, and a style still
- *    open at the newline simply ends there.
+ *    open at the newline simply ends there. So is math: a formula is printed
+ *    as written from its opening "$" on, before its close is in sight.
  *  - Model output is untrusted text on its way to a terminal. Every byte is
  *    decoded before the Markdown parser sees it, and controls (ESC among
  *    them), C1 codes and malformed UTF-8 become '?', so no literal fallback
  *    can carry an escape sequence through. The only escapes out of here are
- *    this file's own SGR.
+ *    this file's own SGR. PN_MD_VERBATIM keeps that decoding and nothing
+ *    else, for an answer that is not Markdown at all.
  *
  * No allocation and no recursion: the state is one caller-owned struct of
  * fixed buffers, and a buffer that fills turns the rest of its line into
@@ -26,7 +28,7 @@
  * terminal".
  *
  * The pipeline per byte: decode_byte -> accept (line start or body) ->
- * line_start / body_char -> inline_char -> text -> put -> write.
+ * line_start / body_char -> inline_char or math_char -> text -> put -> write.
  */
 #include "mdterm.h"
 
@@ -35,6 +37,8 @@
 enum { BOLD = 1, DIM = 2, ITALIC = 4, STRIKE = 8, CODE = 16, HEAD = 32, LINK = 64 };
 enum { LINE_START, LINE_BODY, LINE_INFO };          /* pn_md.line */
 enum { NO_LINK, IN_LABEL, AFTER_LABEL, IN_DEST };   /* pn_md.link */
+/* pn_md.math, by what opened it: $, $$, \( or \[ */
+enum { NO_MATH, DOLLAR_MATH, DISPLAY_MATH, PAREN_MATH, BRACKET_MATH };
 
 static int blank(unsigned c) { return c == ' ' || c == '\t'; }
 /* 0 stands for "nothing follows": the end of the answer. */
@@ -101,9 +105,53 @@ static void text_repeat(pn_md *md, unsigned c, unsigned n) {
     while (n--) text(md, &ch, 1);
 }
 
+/* ------------------------------------------------------------ math ---- */
+
+/* A formula - $x$ or \(x\) in a line, $$x$$ or \[x\] for display - is
+ * printed as written, delimiters and all, the way a code span is: \{, \\
+ * and \, are LaTeX, not escapes, and the * of x^* is not emphasis. It has
+ * no style, so a $ that was a price looks like the text it is. The rules
+ * are those of _MATH in tools/pinfer_tools/ocrscore.py, the tree's one
+ * definition of a formula, where a stream can keep them. A $ opens when it
+ * is not escaped, not doubled and has something after it on its line, and
+ * ends at the next unescaped $ or with the line. $$, \( and \[ end at $$,
+ * \) and \] and may span lines, but a blank line, which no LaTeX formula
+ * holds, ends them too. Two rules differ:
+ *
+ *  - The regex takes a $ only when its close is on the line. A stream
+ *    cannot wait for that, so a $ opens at once, and one that was a price
+ *    leaves the rest of its line as written: "only $5 for **you**" keeps
+ *    its stars.
+ *  - The regex never closes on a $ before a digit, so "$5 and $10" is two
+ *    prices, but its second $ is then free to open a formula. Here that $
+ *    ends the span whatever follows it and opens nothing: the pair prints
+ *    as written either way, and what comes after it is Markdown again,
+ *    where a span opened there would run as written to the end of its line.
+ */
+static void math_open(pn_md *md, int kind, const char *opener, size_t n) {
+    text(md, opener, n);
+    md->math = kind;
+    md->prev = (unsigned char)opener[n - 1];
+}
+
+/* A byte of a formula, printed as it came and looked at only for the close:
+ * a $, two in a row for $$, \) or \]. A backslash pairs with the byte after
+ * it, so \$ and \\ close nothing, and \) and \] close only their own. */
+static void math_char(pn_md *md, unsigned c) {
+    char ch = (char)c;
+    int pair = md->mslash, half = md->mdollar;   /* what the byte before began */
+    text(md, &ch, 1);
+    md->prev = c;
+    md->mslash = !pair && c == '\\';
+    md->mdollar = !pair && !half && c == '$' && md->math == DISPLAY_MATH;
+    if (pair ? (c == ')' && md->math == PAREN_MATH) || (c == ']' && md->math == BRACKET_MATH)
+             : c == '$' && (md->math == DOLLAR_MATH || half))
+        md->math = NO_MATH;
+}
+
 /* ---------------------------------------------------------- inline ---- */
 
-/* A run of '*', '_', '~' or '`' is only understood when a different
+/* A run of '*', '_', '~', '`' or '$' is only understood when a different
  * character arrives. It can open before a non-space and close after one;
  * that is what keeps "2 * 3" literal. '_' must also not touch a word
  * character, so model_name keeps its underscores. One star is italic, two
@@ -119,6 +167,15 @@ static void close_run(pn_md *md, unsigned next) {
          * ``a `b` c`` can hold single backticks */
         if (md->ticks == n) md->ticks = 0;
         else if (!md->ticks && next && next != '\n') md->ticks = n;
+        else text_repeat(md, c, n);
+        return;
+    }
+    if (c == '$') {
+        /* one $ with something after it on its line opens a formula, unless
+         * the character before it was a $ too (an escaped one); two open
+         * display math, which a newline after them does not end */
+        if (n == 1 && md->left != '$' && next && next != '\n') math_open(md, DOLLAR_MATH, "$", 1);
+        else if (n == 2 && next) math_open(md, DISPLAY_MATH, "$$", 2);
         else text_repeat(md, c, n);
         return;
     }
@@ -191,8 +248,14 @@ static void inline_char(pn_md *md, unsigned c) {
     if (md->link && link_char(md, c)) return;
     if (md->literal) { text(md, &ch, 1); return; }     /* the link buffer filled */
     if (md->escape) {
-        /* only punctuation is escapable, so C:\temp and a literal \n survive */
+        /* only punctuation is escapable, so C:\temp and a literal \n survive;
+         * \( and \[ are not escapes but formulas (math_open) */
         md->escape = 0;
+        if (c == '(' || c == '[') {
+            char opener[2] = { '\\', ch };
+            math_open(md, c == '(' ? PAREN_MATH : BRACKET_MATH, opener, 2);
+            return;
+        }
         if (!punct(c)) text(md, "\\", 1);
         text(md, &ch, 1); md->prev = c;
         return;
@@ -206,8 +269,9 @@ static void inline_char(pn_md *md, unsigned c) {
             return;
         }
         close_run(md, c);
+        if (md->math) { math_char(md, c); return; }    /* c is the formula's first byte */
     }
-    if (c == '`' || (!md->ticks && (c == '*' || c == '_' || c == '~'))) {
+    if (c == '`' || (!md->ticks && (c == '*' || c == '_' || c == '~' || c == '$'))) {
         md->mark = c; md->run = 1; md->left = md->prev;
     } else if (!md->ticks && c == '\\') md->escape = 1;
     else if (!md->ticks && c == '[' && md->prev != '!') {
@@ -218,18 +282,23 @@ static void inline_char(pn_md *md, unsigned c) {
 
 /* ------------------------------------------------------------ lines ---- */
 
-/* The newline ends every inline style, even an unclosed code span: a style
- * the model forgot to close costs one line, not the rest of the answer. */
+/* The newline ends every inline style, even an unclosed code span or $: a
+ * style the model forgot to close costs one line, not the rest of the
+ * answer. A formula opened by $$, \( or \[ goes on, to a blank line at the
+ * most (accept). */
 static void body_char(pn_md *md, unsigned c) {
     char ch = (char)c;
     if (c == '\n') {
         if (md->link) link_abandon(md);
         if (md->escape) text(md, "\\", 1);
         close_run(md, c);
+        if (md->math == DOLLAR_MATH) md->math = NO_MATH;
         md->base = md->em[0] = md->em[1] = md->strike = md->ticks = 0;
-        md->escape = md->literal = 0; md->prev = c; md->line = LINE_START;
+        md->escape = md->literal = md->mslash = md->mdollar = 0;
+        md->prev = c; md->line = LINE_START;
         set_style(md, 0); put(md, "\n", 1);
     } else if (md->fence || md->literal) text(md, &ch, 1);
+    else if (md->math) math_char(md, c);
     else inline_char(md, c);
 }
 
@@ -311,11 +380,23 @@ static void line_start(pn_md *md, int end) {
 }
 
 static void accept(pn_md *md, unsigned c) {
+    if (md->flags & PN_MD_VERBATIM) {       /* no Markdown: the byte as decoded */
+        char ch = (char)c;
+        put(md, &ch, 1);
+        return;
+    }
     if (md->line == LINE_INFO) {            /* a fence line: shown as nothing */
         if (c == '\n') { md->line = LINE_START; md->prev = '\n'; }
         return;
     }
     if (md->line == LINE_START) {
+        if (md->math) {
+            /* a formula's lines hold no block markers, and a blank one ends it */
+            if (c == '\n') md->math = NO_MATH;
+            else if (!blank(c)) md->line = LINE_BODY;
+            body_char(md, c);
+            return;
+        }
         if (c == '\n') {
             line_start(md, 1);
             if (md->line == LINE_INFO) { md->line = LINE_START; md->prev = '\n'; }
@@ -335,11 +416,11 @@ static void accept(pn_md *md, unsigned c) {
 
 /* ----------------------------------------------------------- decode ---- */
 
-/* Decoding comes before any Markdown, so code spans and literal fallbacks
- * get exactly the same filtering. Kept: LF, TAB and valid UTF-8 from U+00A0
- * up. Replaced with '?': C0 controls, DEL, C1 (raw or encoded), overlong
- * forms, surrogates, past U+10FFFF, and truncated sequences. CR and CRLF
- * become LF. */
+/* Decoding comes before any Markdown, so code spans, formulas, literal
+ * fallbacks and PN_MD_VERBATIM get exactly the same filtering. Kept: LF,
+ * TAB and valid UTF-8 from U+00A0 up. Replaced with '?': C0 controls, DEL,
+ * C1 (raw or encoded), overlong forms, surrogates, past U+10FFFF, and
+ * truncated sequences. CR and CRLF become LF. */
 static void decode_byte(pn_md *md, unsigned c) {
     if (md->ulen) {
         if (c >= 0x80 && c <= 0xbf) {

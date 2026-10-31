@@ -181,6 +181,13 @@ const pn_ocr_task *pn_ocr_alone(const pn_ocr *o) {
     return NULL;
 }
 
+const pn_ocr_task *pn_ocr_bare(const pn_ocr *o, const char *ask) {
+    if (!ask) return pn_ocr_alone(o);
+    for (int i = 0; o && i < o->n; i++)
+        if (!strcmp(o->t[i].prompt, ask)) return &o->t[i];
+    return NULL;
+}
+
 /* ------------------------------------------------------------- a slot -- */
 
 /* JavaScript's /^[ \t\n\v\f\r]+|[ \t\n\v\f\r]+$/, which is how the web page
