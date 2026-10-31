@@ -838,10 +838,11 @@ static int sink_write(void *user, const char *s, size_t n) {
     if (!k->r->md) { wrap_put(k->wrp, s, (int)n); return 0; }
     /* The reasoning goes through the renderer as well, as plain text: its
      * markup still disappears and its controls are still made harmless, but
-     * no style of the renderer's resets the dim. */
+     * no style of the renderer's resets the dim. It is prose, whatever form
+     * the answer after it takes, so it is never verbatim. */
     if (!*k->md_open) {
         pn_md_init(k->md, md_write, k->wrp,
-                   k->dimmed ? k->r->md & ~(unsigned)PN_MD_ANSI : k->r->md);
+                   k->dimmed ? k->r->md & ~(unsigned)(PN_MD_ANSI | PN_MD_VERBATIM) : k->r->md);
         *k->md_open = 1;
     }
     pn_md_feed(k->md, s, n);
@@ -862,6 +863,10 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
     char piece[512];
     wrapper wrp;
     wrap_init(&wrp);
+    /* An answer printed as written is not wrapped either: each break of the
+     * wrapper's is a newline in what is copied off the screen, and a JSON
+     * string with one in it is no longer JSON. The terminal wraps it. */
+    if (r->md & PN_MD_VERBATIM) wrp.width = 0;
     int dimmed = 0, forced = 0, skip_ws = 0;
     pn_md md;
     int md_open = 0;
@@ -997,9 +1002,17 @@ static int no_color(void) {
  * reasoning, the /new hints and the rendered Markdown all ask this. */
 static int color(int fd) { return pn_term_ansi(fd) && !no_color(); }
 
-static unsigned md_flags(const opts *o) {
+/* `t` is the OCR task whose answer this is, or NULL for a chat answer,
+ * which is Markdown. A task's answer can take another form (core/ocr.h):
+ * plain text, an HTML table, LaTeX, JSON, LightOnOCR-3's blocks or
+ * OvisOCR3's layout, which read as Markdown would lose the backslash of \{
+ * and \" and find emphasis in its stars. Those print as written, through
+ * the renderer's decoding alone, so no control of the model's reaches the
+ * terminal either. */
+static unsigned md_flags(const opts *o, const pn_ocr_task *t) {
     if (o->raw || o->json || !pn_is_tty(1)) return 0;
-    return PN_MD_URLS | (color(1) ? (unsigned)PN_MD_ANSI : 0u);
+    unsigned f = PN_MD_URLS | (color(1) ? (unsigned)PN_MD_ANSI : 0u);
+    return t && t->out != PN_OCR_MARKDOWN ? f | PN_MD_VERBATIM : f;
 }
 
 /* An OCR file's tasks, one a line: `pinfer info` and an unknown --task */
@@ -1024,10 +1037,11 @@ static int knows_bare(const pn_model *m) {
 }
 
 /* --task ID: an OCR file's prompt for one job (core/ocr.h), with `text`, the
- * prompt argument, in its slot. It is one picture's one answer, so it needs
- * --image and takes no conversation. An ID the file lacks lists the ones it
- * has, which is how a user finds them. */
-static char *ocr_task(const pn_model *m, const opts *o, const char *text, int chat) {
+ * prompt argument, in its slot, and in `task` the job itself. It is one
+ * picture's one answer, so it needs --image and takes no conversation. An
+ * ID the file lacks lists the ones it has, which is how a user finds them. */
+static char *ocr_task(const pn_model *m, const opts *o, const char *text, int chat,
+                      const pn_ocr_task **task) {
     if (!m->ocr) pn_die("%s has no OCR tasks for --task (ocr.tasks)", m->hdr.name);
     const pn_ocr_task *t = pn_ocr_find(m->ocr, o->task);
     if (!t) {
@@ -1035,6 +1049,7 @@ static char *ocr_task(const pn_model *m, const opts *o, const char *text, int ch
         print_tasks(stderr, m->ocr);
         exit(1);
     }
+    *task = t;
     if (chat || o->msgs) pn_die("--task is one answer about one picture, not a conversation");
     if (!o->images.n) pn_die("--task %s reads a picture: give it one with --image", t->id);
     char why[200];
@@ -1069,20 +1084,26 @@ static int cmd_model(int argc, char **argv, int force_chat) {
         fprintf(stderr, "pinfer: json mode: %d states over %u tokens, %.1f MB in %.0f ms\n",
                 pn_json_mode_rows(jm), m.vocab,
                 pn_json_mode_bytes(jm) / 1e6, pn_json_mode_build_ms(jm));
+    if (o.raw && o.images.n) pn_die("--image needs the chat template, which --raw leaves out");
+    /* the OCR task this answer is, whose out says the form it comes in:
+     * --task's, or for a page and no question the file's own (pn_ocr_bare) */
+    const pn_ocr_task *job = NULL;
+    char *task = o.task ? ocr_task(&m, &o, prompt, force_chat, &job) : NULL;
+    if (task) prompt = task;
+    /* a page and no question, to a file that knows what a page is asking */
+    if (!prompt && !force_chat && o.images.n && knows_bare(&m)) {
+        prompt = "";
+        job = pn_ocr_bare(m.ocr, pn_model_meta(&m, "image.prompt"));
+    }
     int max_tok = (int)c->max_ctx + 16;
     runner r = { &m, c, s, o.n_predict, 1, o.stats, o.show_top,
                  has_think ? &th : NULL, o.think_budget,
-                 has_think && color(1), md_flags(&o), o.draft,
+                 has_think && color(1), md_flags(&o, job), o.draft,
                  o.draft > 0 ? pn_alloc((size_t)max_tok * sizeof(int32_t)) : NULL,
                  0, max_tok, jm,
                  !o.json && pn_otsl_wanted(pn_model_meta(&m, "out.tables"), o.tables) };
     int32_t *toks = pn_alloc((size_t)max_tok * sizeof(int32_t));
 
-    if (o.raw && o.images.n) pn_die("--image needs the chat template, which --raw leaves out");
-    char *task = o.task ? ocr_task(&m, &o, prompt, force_chat) : NULL;
-    if (task) prompt = task;
-    /* a page and no question, to a file that knows what a page is asking */
-    if (!prompt && !force_chat && o.images.n && knows_bare(&m)) prompt = "";
     if (prompt || o.msgs) {
         const char *text = prompt;
         pn_chat *ch = NULL;
@@ -1223,6 +1244,9 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             has_think = pn_chat_think_spec(m.chat_id, pn_chat_thinking(ch), o.effort, &th);
             r.think = has_think ? &th : NULL;
             r.dim = has_think && color(1);
+            /* a line typed is a chat answer's; the pictures alone are the
+             * file's own task, as on the command line */
+            r.md = md_flags(&o, ln ? NULL : pn_ocr_bare(m.ocr, pn_model_meta(&m, "image.prompt")));
 
             g_interrupt = 0;
             int n = pn_tok_encode(m.tok, feed, -1, toks, max_tok);

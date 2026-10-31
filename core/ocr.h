@@ -81,6 +81,14 @@ const char *pn_ocr_slot_name(int slot);
  * that has one carries no image.prompt (core/model.c). */
 const pn_ocr_task *pn_ocr_alone(const pn_ocr *o);
 
+/* The task a picture sent with no text runs, whose out is the form of its
+ * answer: the one whose prompt is `ask`, the file's image.prompt, or with no
+ * `ask` the one that sends the picture alone. NULL when there is neither, or
+ * when `ask` is no task's prompt but a question of the file's own; o may be
+ * NULL. For each of the three OCR files it is the Markdown document task
+ * (tests/ocrcheck.c). */
+const pn_ocr_task *pn_ocr_bare(const pn_ocr *o, const char *ask);
+
 /* The text a task sends, `text` filled into its slot by literal replacement,
  * since prompts contain braces. A question is trimmed and replaces every
  * {question}. Fields are split at commas, fullwidth commas and newlines,

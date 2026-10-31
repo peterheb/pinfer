@@ -5,7 +5,8 @@
  * prompt as it stands, braces and all, and a slot filled as Xiaomi-OCR-0's
  * demo fills it (demo/server.py's build_task_prompt and the MCP server's
  * _schema_prompt: json.dumps(..., ensure_ascii=False, indent=4), whose output
- * for each case below was taken from Python 3).
+ * for each case below was taken from Python 3); and last the task a picture
+ * sent with no text runs, whose out decides how a terminal shows it.
  *
  *     ./tests/ocrcheck
  *
@@ -44,13 +45,18 @@ size_t pn_size_mul(size_t a, size_t b, const char *what) {
 
 /* ------------------------------------------------------- the lists -- */
 
+/* Xiaomi-OCR-0's Document prompt, which its file also carries as image.prompt
+ * (gendefaults.py, XIAOMI_DOC); nothing in it is a character JSON escapes, so
+ * the list below spells it the same */
+#define XIAOMI_DOC "Extract all information from the main body of the document image and represent it " \
+    "in markdown format, ignoring headers and footers. Tables should be expressed in OTSL format, " \
+    "formulas in the document should be represented using LATEX format, and the parsing should be " \
+    "organized according to the reading order."
+
 /* Xiaomi-OCR-0's six, as gendefaults.py writes them */
 static const char XIAOMI[] =
     "[{\"id\":\"document\",\"label\":\"Document\",\"input\":\"page\",\"out\":\"markdown\","
-    "\"prompt\":\"Extract all information from the main body of the document image and represent it "
-    "in markdown format, ignoring headers and footers. Tables should be expressed in OTSL format, "
-    "formulas in the document should be represented using LATEX format, and the parsing should be "
-    "organized according to the reading order.\"},"
+    "\"prompt\":\"" XIAOMI_DOC "\"},"
     "{\"id\":\"text\",\"label\":\"Text\",\"input\":\"region\",\"out\":\"text\","
     "\"prompt\":\"Extract the text in the image.\"},"
     "{\"id\":\"table\",\"label\":\"Table\",\"input\":\"region\",\"out\":\"table\","
@@ -529,9 +535,50 @@ static void slots(void) {
     pn_ocr_free(&o);
 }
 
+/* ------------------------------------------------------ bare picture -- */
+
+static void bare_case(const char *name, const pn_ocr_task *got, const pn_ocr_task *want, int out) {
+    g_n++;
+    if (got != want || (want && want->out != out)) { g_bad++; printf("FAIL bare picture: %s\n", name); }
+}
+
+/* The task a picture sent with no text runs, whose out says the form of the
+ * answer, and so whether the command line renders it as Markdown or prints
+ * it as written (core/cli.c, md_flags): for each OCR file the Document task,
+ * by image.prompt for Xiaomi-OCR-0 and OvisOCR3, and as the picture alone
+ * for LightOnOCR-3. */
+static void bare(void) {
+    pn_ocr o;
+    char why[256];
+    if (pn_ocr_parse(XIAOMI, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
+    bare_case("Xiaomi's image.prompt", pn_ocr_bare(&o, XIAOMI_DOC), &o.t[0], PN_OCR_MARKDOWN);
+    bare_case("Xiaomi's picture alone", pn_ocr_bare(&o, NULL), NULL, 0);
+    bare_case("a text task's prompt", pn_ocr_bare(&o, "Extract the text in the image."), &o.t[1], PN_OCR_TEXT);
+    bare_case("a question of the file's own", pn_ocr_bare(&o, "Read the page."), NULL, 0);
+    bare_case("an empty image.prompt", pn_ocr_bare(&o, ""), NULL, 0);
+    pn_ocr_free(&o);
+
+    if (pn_ocr_parse(LIGHTON, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
+    bare_case("LightOn's picture alone", pn_ocr_bare(&o, NULL), &o.t[0], PN_OCR_MARKDOWN);
+    bare_case("LightOn's grounding", pn_ocr_bare(&o, "grounding"), &o.t[1], PN_OCR_BLOCKS);
+    pn_ocr_free(&o);
+
+    char *ovis = ovis_list();
+    if (pn_ocr_parse(ovis, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); free(ovis); return; }
+    bare_case("Ovis's image.prompt", pn_ocr_bare(&o, OVIS_MARKDOWN), &o.t[0], PN_OCR_MARKDOWN);
+    bare_case("Ovis's structured prompt", pn_ocr_bare(&o, OVIS_STRUCTURED), &o.t[1], PN_OCR_LAYOUT);
+    bare_case("Ovis's picture alone", pn_ocr_bare(&o, NULL), NULL, 0);
+    pn_ocr_free(&o);
+    free(ovis);
+
+    bare_case("no tasks", pn_ocr_bare(NULL, NULL), NULL, 0);
+    bare_case("no tasks, an image.prompt", pn_ocr_bare(NULL, XIAOMI_DOC), NULL, 0);
+}
+
 int main(void) {
     parsing();
     slots();
+    bare();
     if (pn_ocr_input_name(2) || pn_ocr_out_name(-1) || pn_ocr_out_name(PN_OCR_LAYOUT + 1)
         || !is(pn_ocr_out_name(PN_OCR_MARKDOWN), "markdown") || !is(pn_ocr_out_name(PN_OCR_JSON), "json")
         || !is(pn_ocr_out_name(PN_OCR_BLOCKS), "blocks") || !is(pn_ocr_out_name(PN_OCR_LAYOUT), "layout")

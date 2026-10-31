@@ -21,6 +21,8 @@
 enum {
     PN_MD_ANSI = 1,     /* styles as SGR escapes; without it, plain text */
     PN_MD_URLS = 2,     /* a link prints as "label (url)", not just the label */
+    PN_MD_VERBATIM = 4, /* no Markdown at all, only the decoding's filtering: for
+                         * an answer that is JSON, LaTeX or HTML rather than prose */
 };
 
 typedef int (*pn_md_write_fn)(void *user, const char *data, size_t n);
@@ -58,6 +60,11 @@ typedef struct {
     unsigned left;          /* the character before that run */
     unsigned prev;          /* the character before this one */
     int      escape;        /* a backslash, waiting for what it escapes */
+
+    /* A formula, $x$, $$x$$, \(x\) or \[x\], printed as written. */
+    int      math;          /* *_MATH in mdterm.c: what opened it, or 0 */
+    int      mslash;        /* a backslash in it, paired with the next byte */
+    int      mdollar;       /* a $ in $$...$$, which another $ makes its close */
 
     /* A [label](destination) candidate, held whole until its ')'. */
     int      link;          /* LINK_* in mdterm.c */

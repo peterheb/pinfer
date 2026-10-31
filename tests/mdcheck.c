@@ -9,7 +9,9 @@
  * at once, a failed write latches and stops further writes, controls and
  * malformed UTF-8 never reach the output as anything but '?' (the only
  * escapes out are the renderer's own SGR), and an overlong line start or
- * link falls back to literal text without losing a byte.
+ * link falls back to literal text without losing a byte. A formula comes
+ * out as written and unstyled, prices around it as cheaply as a stream
+ * allows, and PN_MD_VERBATIM's output is its input decoded, with no escape.
  *
  * The whole-character pass in front of it (pn_u8_fix) is held to the same
  * contract: a character cut across pieces comes out whole, and only a byte
@@ -104,7 +106,8 @@ static void golden_tests(void) {
     golden("identifiers", "model_name and foo_bar_baz, 2 * 3 * 4\n", 0,
            "model_name and foo_bar_baz, 2 * 3 * 4\n");
     golden("code spans", "Use `a*b` and ``a`b``.\n", 0, "Use a*b and a`b.\n");
-    golden("escapes", "\\*literal\\* \\[x\\] \\\\ \\q C:\\temp", 0, "*literal* [x] \\ \\q C:\\temp");
+    /* \[ opens a formula now (math_tests); a lone \] is still an escape */
+    golden("escapes", "\\*literal\\* x\\] \\\\ \\q C:\\temp \\$5", 0, "*literal* x] \\ \\q C:\\temp $5");
     golden("link label", "[docs](https://example.test/a(b))", 0, "docs");
     golden("link URL", "[docs](https://example.test/a(b))", PN_MD_URLS,
            "docs (https://example.test/a(b))");
@@ -130,6 +133,58 @@ static void golden_tests(void) {
     golden("newlines", "a\r\nb\rc\n\rd\r", 0, "a\nb\nc\n\nd\n");
     golden("unclosed emphasis", "**open\nnext *x", 0, "open\nnext x");
     golden("empty", "", 0, "");
+}
+
+/* Formulas, printed as written (core/mdterm.c, math_char). The first three
+ * are the lines that showed the bug: \{ lost its backslash, \\ became one,
+ * \[ became [ and the * of x_i^* opened emphasis through to y^*. */
+static void math_tests(void) {
+    golden("inline math", "Markdown with math: $\\{x\\} \\cup y$, $a\\,b$, 50\\% of $x_i^*$ and $y^*$",
+           PN_MD_URLS, "Markdown with math: $\\{x\\} \\cup y$, $a\\,b$, 50% of $x_i^*$ and $y^*$");
+    golden("display math", "$$\\begin{array}{c} a \\\\ b \\end{array}$$", PN_MD_URLS,
+           "$$\\begin{array}{c} a \\\\ b \\end{array}$$");
+    golden("bracket math", "\\[ \\frac{1}{2} \\]", PN_MD_URLS, "\\[ \\frac{1}{2} \\]");
+    golden("paren and bracket math beside escapes", "\\(x\\) \\[y\\] \\$z \\] \\(", 0,
+           "\\(x\\) \\[y\\] $z ] \\(");
+
+    /* A price: one $ prints the rest of its line as written, a pair ends at
+     * the second $, and what follows is Markdown again. */
+    golden("two prices", "$5 and $10", 0, "$5 and $10");
+    golden("prices and markup", "From $5 to $10, **most** pay $7.", 0, "From $5 to $10, most pay $7.");
+    golden("a lone price costs its line", "Only $5 for **you**\n**next**", 0,
+           "Only $5 for **you**\nnext");
+    golden("three prices", "$5, $10 and $15 for *x*", 0, "$5, $10 and $15 for *x*");
+    golden("escaped prices", "\\$5 and \\$10 for **you**", 0, "$5 and $10 for you");
+    /* opening at once has this cost too: the price pairs with the formula's
+     * opener, and the formula's * is read as emphasis */
+    golden("a price before a formula", "$5 and $x^*$", 0, "$5 and $x^$");
+
+    golden("unclosed $ at the end of a line", "an unclosed $x_1 *y* \\{z\\}\nnext *line*", 0,
+           "an unclosed $x_1 *y* \\{z\\}\nnext line");
+    golden("$ before a newline or the end", "costs $\n*x* costs $", 0, "costs $\nx costs $");
+    golden("escaped and doubled $ open nothing", "\\$\\{x\\}$\n\\$$\\{y\\}$\n$$$\\{z\\}\n", 0,
+           "${x}$\n$${y}$\n$$${z}\n");
+    golden("blanks inside $", "$ \\{ x \\} $ *y*", 0, "$ \\{ x \\} $ y");
+    golden("backslash pairs inside", "$a\\$b$ and $c\\\\$ *d* \\(e\\\\)f\\]g\\) *h*", 0,
+           "$a\\$b$ and $c\\\\$ d \\(e\\\\)f\\]g\\) h");
+
+    /* $$, \( and \[ span lines, with no block markers in them, to a blank
+     * line at the most */
+    golden("display math over lines", "$$\n\\{a\\} \\\\\n* b\n# c\n> d\n$$\n*e*", 0,
+           "$$\n\\{a\\} \\\\\n* b\n# c\n> d\n$$\ne");
+    golden("a blank line ends math", "\\[\nx_1 *y*\n\n# *z*", 0, "\\[\nx_1 *y*\n\nz");
+    golden("a line of blanks ends math", "$$ a\n  \t\n*z*", 0, "$$ a\n  \t\nz");
+    golden("paren math over a line", "\\(a\nb\\) *c*", 0, "\\(a\nb\\) c");
+    golden("display math on one line", "$$\\{a\\}$$ *b* x $$", 0, "$$\\{a\\}$$ b x $$");
+
+    /* code keeps a $ its own, and math sits inside emphasis and headings */
+    golden("$ in code", "`$*x*$` and `\\(` *y* $*z*$", 0, "$*x*$ and \\( y $*z*$");
+    golden("$ in a fence", "```\n$$\n*x*\n```\n*y*", 0, "$$\n*x*\ny");
+    golden("math in a heading and in bold", "# $\\{x\\}$ **$y_1^*$**", 0, "$\\{x\\}$ $y_1^*$");
+
+    /* the model's controls are '?' inside a formula as anywhere */
+    golden("controls inside math", "$\x1b[31mx$ $$\x07$$ \\(\x1b]0;t\x07\\) \\[\xc2\x9b\\]", 0,
+           "$?[31mx$ $$?$$ \\(?]0;t?\\) \\[?\\]");
 }
 
 static void lifecycle_tests(void) {
@@ -166,6 +221,26 @@ static void lifecycle_tests(void) {
     CHECK(pn_md_feed(&md, "x", 1) == -1);
     pn_md_init(&md, collect, &a, 0);
     CHECK(pn_md_feed(&md, NULL, 1) == -1);
+
+    /* a formula streams as it comes, from the byte after its opening $ */
+    memset(&a, 0, sizeof a);
+    pn_md_init(&md, collect, &a, 0);
+    CHECK(pn_md_feed(&md, "$", 1) == 0);
+    CHECK(a.len == 0);
+    CHECK(pn_md_feed(&md, "\\{x^*", 5) == 0);
+    equal("a formula streams", &a, "$\\{x^*", 6);
+    CHECK(pn_md_finish(&md) == 0);
+
+    /* and so does verbatim text, markup and all, but for a character cut */
+    memset(&a, 0, sizeof a);
+    pn_md_init(&md, collect, &a, PN_MD_VERBATIM | PN_MD_ANSI);
+    CHECK(pn_md_feed(&md, "# *a* [b", 8) == 0);
+    equal("verbatim streams", &a, "# *a* [b", 8);
+    CHECK(pn_md_feed(&md, "\xe2", 1) == 0);
+    CHECK(a.len == 8);
+    CHECK(pn_md_feed(&md, "\x98\x83", 2) == 0);
+    CHECK(pn_md_finish(&md) == 0);
+    equal("verbatim streams whole characters", &a, "# *a* [b\xe2\x98\x83", 11);
 }
 
 /* Valid UTF-8 with no terminal controls; with ANSI, also SGR and nothing
@@ -212,6 +287,69 @@ static void sanitation_tests(void) {
     CHECK(safe_output(&a, 0));
     golden("terminal escape injection", "\x1b[31mred\x1b[0m", 0, "?[31mred?[0m");
     golden("escape inside code", "`\x1b]52;c;x\x07`", 0, "?]52;c;x?");
+}
+
+/* PN_MD_VERBATIM: the decoding and nothing else, for a task whose answer is
+ * not Markdown. Three of these are lines that showed the bug, a formula
+ * task's LaTeX, a JSON answer and LightOnOCR-3's blocks, which lost
+ * backslashes, quotes or stars to the Markdown. */
+static void verbatim_tests(void) {
+    static const unsigned all = PN_MD_VERBATIM | PN_MD_ANSI | PN_MD_URLS;
+    static const char controls[] = { 'a', 0, 1, 8, 11, 12, 27, 31, 127, '\t', 'b', '\n' };
+    const char *s = "# h\n- *a* `b` [c](d) \\* ~~e~~ $f$ \\(g\\)\n```\n> q\n---\n";
+    golden("markup, verbatim", s, PN_MD_VERBATIM, s);
+    golden("markup, verbatim with styles and URLs asked", s, all, s);
+    s = "latex: \\left\\{ \\frac{a}{b} \\right\\} \\\\ x";
+    golden("LaTeX, verbatim", s, all, s);
+    s = "json: {\"content\": \"C:\\\\dir \\\"q\\\" $\\\\alpha$\"}";
+    golden("JSON, verbatim", s, all, s);
+    s = "![text](12,34,560,78) A *star* and a_b_c";
+    golden("blocks, verbatim", s, all, s);
+    golden("UTF-8, verbatim", "caf\xc3\xa9 \xe6\x97\xa5 \xf0\x9f\xa5\xb3", all,
+           "caf\xc3\xa9 \xe6\x97\xa5 \xf0\x9f\xa5\xb3");
+
+    golden_n("C0 and DEL, verbatim", controls, sizeof controls, all, "a????????\tb\n", 12);
+    golden("C1, verbatim", "a\xc2\x80\xc2\x9f" "b", all, "a??b");
+    golden("newlines, verbatim", "a\r\nb\rc\n\rd\r", all, "a\nb\nc\n\nd\n");
+    golden("terminal escape injection, verbatim", "\x1b[31mred\x1b[0m", all, "?[31mred?[0m");
+    s = "\x80\xc0\xaf\xed\xa0\x80\xf4\x90\x80\x80\xe2x\xf0\x9f";
+    CHECK(render(&a, s, strlen(s), all, 1) == 0);
+    CHECK(safe_output(&a, 0));
+    CHECK(a.len <= strlen(s));
+}
+
+/* Two properties over random input. Inside a formula every byte is the
+ * model's and nothing is styled: "$" + body + "$", the body any ASCII but $
+ * and the line ends, comes out as written with its controls '?' and no
+ * escape, though styles are on. And verbatim is the decoding alone: any
+ * ASCII, controls among it, comes out with its controls '?' and its CR and
+ * CRLF as LF, and no escape whatever else the flags ask. */
+static void random_literal_tests(void) {
+    static const char alphabet[] = "ab1 *_~`[]()\\{}^#>-|!\"\t$";
+    char input[256], want[256];
+    for (unsigned trial = 0; trial < 400; ++trial) {
+        size_t n = 1u + random_u32() % 200u, wn = 0;
+        int verbatim = trial & 1;
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t r = random_u32();
+            unsigned c = r % 5u == 0 ? (r >> 16) % 33u : (unsigned char)alphabet[r % (sizeof alphabet - 1)];
+            if (c == 32) c = 127;                 /* 0 to 31, or DEL */
+            if (!verbatim && (c == '$' || c == '\n' || c == '\r')) c = 'x';
+            input[i] = (char)c;
+        }
+        if (!verbatim) input[0] = input[n - 1] = '$';
+        for (size_t i = 0; i < n; ++i) {
+            unsigned c = (unsigned char)input[i];
+            if (c == '\r') {
+                want[wn++] = '\n';
+                if (i + 1 < n && input[i + 1] == '\n') ++i;
+            } else want[wn++] = (char)((c < 32 && c != '\t' && c != '\n') || c == 127 ? '?' : c);
+        }
+        golden_n(verbatim ? "random input, verbatim" : "random formula", input, n,
+                 verbatim ? PN_MD_VERBATIM | ((trial >> 1) & 3u) : PN_MD_ANSI | PN_MD_URLS,
+                 want, wn);
+        CHECK(!memchr(a.data, 27, a.len));
+    }
 }
 
 enum { BOLD = 1, DIM = 2, ITALIC = 4, UNDERLINE = 8, STRIKE = 16, YELLOW = 32, CYAN = 64, BLUE = 128 };
@@ -304,6 +442,18 @@ static void ansi_tests(void) {
     CHECK(render(&a, s, strlen(s), PN_MD_ANSI, 1) == 0);
     CHECK(safe_output(&a, 1));
     CHECK(decode_styles(&a, &b) == 0);
+
+    /* a formula has no style of its own but the one around it, and a list
+     * marker inside display math is not one */
+    s = "**b $x^*$** $y_1$ `c`\n$$\n* z\n$$";
+    CHECK(render(&a, s, strlen(s), PN_MD_ANSI, 1) == 0);
+    CHECK(safe_output(&a, 1));
+    CHECK(decode_styles(&a, &b) == 0);
+    equal("ANSI math visible text", &b, "b $x^*$ $y_1$ c\n$$\n* z\n$$", 25);
+    word_style(&b, "$x^*$", BOLD);
+    word_style(&b, "$y_1$", 0);
+    word_style(&b, "c", YELLOW);
+    word_style(&b, "* z", 0);
 }
 
 static void chunk_tests(void) {
@@ -314,13 +464,17 @@ static void chunk_tests(void) {
         "---\n***\n___\n| a | **b** |\n####### ordinary\n```lang\n```x\n```\n",
         "\xc3\xa9 \xf0\x9f\xa5\xb3\r\n\xc2\x80 \xed\xa0\x80 \xe2x\xf0\x9f",
         "*unfinished **bold `code [link](url\nnext\rline\r\n",
-        "", "*", "**", "***", "`", "``", "[", "\\", "#", "-", ">", "\r"
+        "$\\{x\\} \\cup y$, $a\\,b$, 50\\% of $x_i^*$ and **$y^*$**\n$5 and $10 **x** $",
+        "$$\n\\begin{array}{c} a \\\\ b \\end{array}\n\n*c* \\[ \\frac{1}{2} \\]\\(a\nb\\) \\$d$ $$$e",
+        "# $x$ `$y$` $ z $\n```\n$$\n```\n\\[\n- a\n  \n$a\\$b\\\\$ $$x$$$",
+        "", "*", "**", "***", "`", "``", "[", "\\", "#", "-", ">", "\r", "$", "$$", "\\(", "\\["
     };
-    for (unsigned flags = 0; flags <= (PN_MD_ANSI | PN_MD_URLS); ++flags) {
+    for (unsigned flags = 0; flags <= (PN_MD_ANSI | PN_MD_URLS | PN_MD_VERBATIM); ++flags) {
+        int ansi = (flags & PN_MD_ANSI) && !(flags & PN_MD_VERBATIM);
         for (size_t c = 0; c < sizeof cases / sizeof *cases; ++c) {
             size_t n = strlen(cases[c]);
             CHECK(render(&a, cases[c], n, flags, 0) == 0);
-            CHECK(safe_output(&a, (flags & PN_MD_ANSI) != 0));
+            CHECK(safe_output(&a, ansi));
             for (size_t split = 0; split <= n; ++split) {
                 pn_md md;
                 memset(&b, 0, sizeof b);
@@ -341,7 +495,7 @@ static void chunk_tests(void) {
 }
 
 static void stress_tests(void) {
-    static const char alphabet[] = "abc xyz0123***___~~~``[]()\\#+- >\t\r\n";
+    static const char alphabet[] = "abc xyz0123***___~~~``[]()\\#+- >\t\r\n$$";
     char input[4096];
     /* a link candidate and a line start, each longer than its buffer */
     memset(input, 'x', sizeof input);
@@ -352,16 +506,17 @@ static void stress_tests(void) {
     CHECK(render(&a, input, 200, 0, 1) == 0);
     equal("long prefix fallback", &a, input, 200);
 
-    for (unsigned trial = 0; trial < 600; ++trial) {
+    for (unsigned trial = 0; trial < 800; ++trial) {
         size_t n = random_u32() % 769u;
-        unsigned flags = trial & (PN_MD_ANSI | PN_MD_URLS);
+        unsigned flags = trial & (PN_MD_ANSI | PN_MD_URLS | PN_MD_VERBATIM);
+        int verbatim = (flags & PN_MD_VERBATIM) != 0;
         for (size_t i = 0; i < n; ++i) {
             uint32_t r = random_u32();
             input[i] = (char)(r % 9u == 0 ? r >> 16 : (unsigned char)alphabet[r % (sizeof alphabet - 1)]);
         }
         CHECK(render(&a, input, n, flags, 0) == 0);
-        CHECK(a.len <= n * 24u + 128u);
-        CHECK(safe_output(&a, (flags & PN_MD_ANSI) != 0));
+        CHECK(a.len <= (verbatim ? n : n * 24u + 128u));
+        CHECK(safe_output(&a, (flags & PN_MD_ANSI) && !verbatim));
         CHECK(render(&b, input, n, flags, 1) == 0);
         equal("random input, byte chunks", &b, a.data, a.len);
         CHECK(render(&b, input, n, flags, SIZE_MAX) == 0);
@@ -412,9 +567,12 @@ static void whole_char_tests(void) {
 
 int main(void) {
     golden_tests();
+    math_tests();
     whole_char_tests();
     lifecycle_tests();
     sanitation_tests();
+    verbatim_tests();
+    random_literal_tests();
     ansi_tests();
     chunk_tests();
     stress_tests();
