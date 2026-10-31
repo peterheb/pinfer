@@ -10,6 +10,10 @@
  * malformed UTF-8 never reach the output as anything but '?' (the only
  * escapes out are the renderer's own SGR), and an overlong line start or
  * link falls back to literal text without losing a byte.
+ *
+ * The whole-character pass in front of it (pn_u8_fix) is held to the same
+ * contract: a character cut across pieces comes out whole, and only a byte
+ * no character holds becomes U+FFFD.
  */
 #include "mdterm.h"
 
@@ -365,8 +369,50 @@ static void stress_tests(void) {
     }
 }
 
+/* pn_u8_fix, s whole, byte by byte and in random chunks, then flushed:
+ * all three against the expected bytes. A character split over two tokens
+ * once came out as one U+FFFD per byte (a dictionary's IPA, "\xcb" then
+ * "\x88"), because each piece's unfinished bytes were flushed at its end. */
+static void whole(const char *name, const char *s, const char *want) {
+    static const size_t strides[] = { 0, 1, SIZE_MAX };
+    size_t n = strlen(s);
+    CHECK(n <= 64);                       /* out's room, 3 * (n + 4), for a piece of all of it */
+    if (n > 64) return;
+    for (size_t i = 0; i < sizeof strides / sizeof *strides; i++) {
+        pn_u8 u = {0};
+        char out[3 * (64 + 4)];
+        size_t at = 0;
+        memset(&a, 0, sizeof a);
+        do {
+            size_t k = !strides[i] ? n : strides[i] == SIZE_MAX ? 1u + random_u32() % 31u : strides[i];
+            if (k > n - at) k = n - at;
+            size_t m = pn_u8_fix(&u, s + at, k, out);
+            memcpy(a.data + a.len, out, m);
+            a.len += m;
+            at += k;
+        } while (at < n);
+        size_t m = pn_u8_flush(&u, out);
+        memcpy(a.data + a.len, out, m);
+        a.len += m;
+        equal(name, &a, want, strlen(want));
+    }
+}
+
+static void whole_char_tests(void) {
+    whole("ascii", "plain text", "plain text");
+    /* hex escapes run on through any hex digit, hence the split literals */
+    whole("IPA", "/\xcb\x88" "sn\xc9\x99\xca\x8a" "b\xc9\x94\xcb\x90" "d/",
+          "/\xcb\x88" "sn\xc9\x99\xca\x8a" "b\xc9\x94\xcb\x90" "d/");
+    whole("three and four bytes", "\xe2\x82\xac \xe6\x97\xa5 \xf0\x9f\xa5\xb3", "\xe2\x82\xac \xe6\x97\xa5 \xf0\x9f\xa5\xb3");
+    whole("lone continuation", "a\x88" "b", "a\xef\xbf\xbd" "b");
+    whole("lead cut by a letter", "a\xe6\x97" "b", "a\xef\xbf\xbd\xef\xbf\xbd" "b");
+    whole("lead at the end", "a\xf0\x9f\xa5", "a\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd");
+    whole("never a lead", "\xff\xfe" "c", "\xef\xbf\xbd\xef\xbf\xbd" "c");
+}
+
 int main(void) {
     golden_tests();
+    whole_char_tests();
     lifecycle_tests();
     sanitation_tests();
     ansi_tests();

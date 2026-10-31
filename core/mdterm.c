@@ -406,3 +406,34 @@ int pn_md_finish(pn_md *md) {
     md->done = 1;
     return md->error ? -1 : 0;
 }
+
+/* ------------------------------------------------- whole characters -- */
+
+#define U8_BAD "\xef\xbf\xbd"
+
+size_t pn_u8_fix(pn_u8 *u, const char *s, size_t n, char *out) {
+    size_t o = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (u->n && (c & 0xC0) == 0x80) {
+            u->b[u->n++] = c;
+            if (u->n == u->need) { memcpy(out + o, u->b, (size_t)u->n); o += (size_t)u->n; u->n = 0; }
+            continue;
+        }
+        for (int k = 0; k < u->n; k++) { memcpy(out + o, U8_BAD, 3); o += 3; }
+        u->n = 0;
+        int need = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3
+                 : (c & 0xF8) == 0xF0 ? 4 : 0;
+        if (need == 1) out[o++] = (char)c;
+        else if (!need) { memcpy(out + o, U8_BAD, 3); o += 3; }
+        else { u->b[0] = c; u->n = 1; u->need = need; }
+    }
+    return o;          /* a character still unfinished at n waits in u */
+}
+
+size_t pn_u8_flush(pn_u8 *u, char *out) {
+    size_t o = 0;
+    for (int k = 0; k < u->n; k++) { memcpy(out + o, U8_BAD, 3); o += 3; }
+    u->n = 0;
+    return o;
+}
