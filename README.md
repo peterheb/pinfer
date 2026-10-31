@@ -4157,10 +4157,10 @@ its own ran to 8,168. The command line caps `--task` and a page sent with no
 text, says so when the cap is what ends an answer (`[length: 6144 tokens,
 the document task's cap; -n sets another]`), and takes `-n` for another
 cap, `-n -1` for none. `serve` caps a request that is one picture and a
-task's prompt, or the picture alone, when it names no `max_tokens`, whatever
-`-n` is: that stays the default for every other request. `/v1/models` lists
-each task's cap as `max_tokens`, which the web page sends with each run; its
-Max tokens setting replaces it.
+task's prompt, or the picture alone, the same way when it names no
+`max_tokens`, and a `-n` given to `serve` replaces the cap there too.
+`/v1/models` lists each task's cap as `max_tokens`, which the web page sends
+with each run; its Max tokens setting replaces it.
 
 **A task this pinfer does not know is left out.** A file converted by a
 newer pinfer can reach a board on a USB stick before that pinfer does, and it
