@@ -401,12 +401,15 @@ $(B)tests/otslcheck$(EXE): tests/otslcheck.c core/otsl.c core/otsl.h
 
 # An OCR file's tasks on their own: the ocr.tasks parser against malformed,
 # truncated and mutated lists and a newer pinfer's tasks, each slot filled as
-# Xiaomi-OCR-0's demo fills it, each task's cap, and the task a request to
-# serve asks for. The engine calls are stubbed, so it links three files.
-OCR_SRC := tests/ocrcheck.c core/ocr.c core/json.c core/chat_tools.c
-$(B)tests/ocrcheck$(EXE): $(OCR_SRC) core/ocr.h core/json.h core/chat_tools.h core/pinfer.h
+# Xiaomi-OCR-0's demo fills it, each task's cap, the task a request to serve
+# asks for, and which requests enlarge a small page, toward 2048 px by 2x at
+# the most, with the grid that gives (core/resize.c, built as core/resize.o
+# is, without fused multiply-adds). The engine calls are stubbed, so it links
+# four files.
+OCR_SRC := tests/ocrcheck.c core/ocr.c core/json.c core/chat_tools.c core/resize.c
+$(B)tests/ocrcheck$(EXE): $(OCR_SRC) core/ocr.h core/json.h core/chat_tools.h core/pinfer.h core/vision.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ $(OCR_SRC) -lm
+	$(CC) $(CFLAGS) -ffp-contract=off $(DEFS) $(INC) -o $@ $(OCR_SRC) -lm
 
 # The sampler with no model: the repetition penalty on its own, then the
 # distribution of every case in tests/sample/golden.txt against

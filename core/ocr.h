@@ -1,15 +1,18 @@
 /* An OCR file's tasks (core/ocr.c): the prompts its model card gives, each
  * with what the model reads and what it writes, carried in the file as the
- * ocr.tasks metadata and read once at load, and the cap on each one's answer.
+ * ocr.tasks metadata and read once at load, the cap on each one's answer and
+ * how far a page task enlarges a small page.
  *
  *   const pn_ocr_task *t = pn_ocr_find(m->ocr, "table");
  *   char *prompt = pn_ocr_prompt(t, user_text, why, sizeof why);
  *   int most = pn_ocr_max_tokens(t);
+ *   pn_image img = { w, h, rgb, pn_ocr_page_edge(t), pn_ocr_page_scale(t) };
  */
 #ifndef PN_OCR_H
 #define PN_OCR_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 enum { PN_OCR_MAX = 16 };                        /* tasks in one file, kept and left out */
 enum { PN_OCR_ID = 24 };                         /* an id's bytes, its NUL among them */
@@ -116,6 +119,17 @@ const pn_ocr_task *pn_ocr_bare(const pn_ocr *o, const char *ask);
  * /v1/models lists it with each task for the web page. The measurements
  * behind both numbers are in core/ocr.c. */
 int pn_ocr_max_tokens(const pn_ocr_task *t);
+
+/* How task `t` enlarges a small picture (pn_image.edge and .scale): for a
+ * task whose input is a page, a long edge under 2048 px is scaled up toward
+ * 2048 by 2x at the most, so a 1024-px page is read as the same page at
+ * 2048 would be and a 700-px one at 1400; for a region and for t NULL, a
+ * picture that is no task's, 0 and 0, its own size. The command line takes
+ * them for --task and for a page sent with no text, serve for a request
+ * pn_ocr_asked resolves, and /v1/models lists them for the web page as
+ * page_edge and page_scale. The measurements behind both are in core/ocr.c. */
+uint32_t pn_ocr_page_edge(const pn_ocr_task *t);
+uint32_t pn_ocr_page_scale(const pn_ocr_task *t);
 
 /* The task an OpenAI-style chat request asks for, `msgs` its messages: one
  * user turn, beside none but system turns, that holds one picture and for its

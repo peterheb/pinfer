@@ -1,6 +1,8 @@
 /* An OCR file's tasks: the ocr.tasks metadata, read at load, the text a task
- * sends once a user's fields or question are filled into it, and how long its
- * answer may run (pn_ocr_max_tokens, which carries the measurements).
+ * sends once a user's fields or question are filled into it, how long its
+ * answer may run (pn_ocr_max_tokens) and how far a small page is enlarged
+ * (pn_ocr_page_edge and pn_ocr_page_scale), each beside the measurements
+ * behind it.
  *
  * An OCR fine-tune is driven by its card's prompts, one per job: Xiaomi-OCR-0's
  * card and demo give one for a page, for a region of plain text, a table or a
@@ -271,6 +273,61 @@ const pn_ocr_task *pn_ocr_bare(const pn_ocr *o, const char *ask) {
 int pn_ocr_max_tokens(const pn_ocr_task *t) {
     if (!t) return -1;
     return t->out == PN_OCR_BLOCKS || t->out == PN_OCR_LAYOUT ? 12288 : 6144;
+}
+
+/* ---------------------------------------------------------- the floor -- */
+
+/* A page task enlarges a page under 2048 px on its long edge before its grid
+ * is chosen: by 2048 / long, and by 2x at the most, the aspect kept. So a
+ * 1024-px page gets the grid the same page at 2048 gets, and a 700-px one
+ * that of 1400. The engine's resize takes the picture there once, from the
+ * pixels sent (pn_image_read_size), and the file's image budget then applies
+ * as it always does.
+ *
+ * Read at its own size a small page loses a lot, and the same pixels
+ * enlarged lose almost nothing. On the bake-off's olmOCR-bench pages
+ * (README), each shrunk to 1024 px on its long edge (Lanczos), "small", and
+ * that copy enlarged back to the page's own size, 1706 to 2048 px with a
+ * median of 2048 (bicubic, the processors' resample), "up", both read as
+ * --task document through the shipped q6_k files at each one's own budget
+ * and scored without the headers-and-footers tests against the original
+ * pages, paired by page, the 70 ten from each test file (the pictures are
+ * under ~/pinfer-models/tmp/ocr/small/, the answers under
+ * ~/pinfer-models/tmp/ocr/set30/raw/, xiaomi6-small-t2304,
+ * xiaomi6-up-t2304 and so on):
+ *
+ *                                   small    up   page   small - up      up - page
+ *   Xiaomi-OCR-0, 2304, 210 pages    74.0  84.5  84.9   -10.5 (t 6.77)  -0.4 (t 1.21)
+ *   OvisOCR3, 2304, 70 pages         65.6  82.6  83.3   -16.9 (t 4.13)  -0.7 (t 1.13)
+ *   LightOnOCR-3, 4096, 70 pages     73.1  87.4  87.6   -14.4 (t 4.26)  -0.1 (t 0.34)
+ *
+ * Long tiny text loses most: 53.4 small and 93.7 up on Xiaomi-OCR-0. Small
+ * pages run away more as well: 6 and 4 of OvisOCR3's and LightOnOCR-3's 70
+ * small answers reach the 6144 cap, where their longest up answers end at
+ * 3,931 and 4,720 tokens. The price is prefill: a median page's prompt is
+ * 808 tokens small and 2340 up on Xiaomi-OCR-0, 750 and 2958 on
+ * LightOnOCR-3.
+ *
+ * 2048 and not the whole budget: 2048 is what the trial measured, for all
+ * three files, and the size olmOCR-bench renders its pages at. A 2048-px
+ * page is past Xiaomi-OCR-0's and OvisOCR3's 2304 tokens, so for them the
+ * two rules are one. LightOnOCR-3 reads a 2048-px page at its own size (a
+ * median of 2958 tokens under its 4096), as its card renders pages, and
+ * filling its budget would add some 1,100 tokens to every page, unmeasured.
+ *
+ * 2x and no more: 1024 px to 2048 is the only factor the trial measured,
+ * and past it a picture holds too little to read while its tokens keep
+ * growing. Under Xiaomi-OCR-0's 2304, a 495 x 700 page is 330 tokens at its
+ * own size and 1364 at 2x, and would be 2280 taken to 2048; a 150 x 100
+ * picture is 70 at its own size and at 2x, and would be 2262 at 2048
+ * (core/resize.c's grid, as tests/ocrcheck.c builds it).
+ *
+ * A region is read at its own size: nothing was measured for one. */
+uint32_t pn_ocr_page_edge(const pn_ocr_task *t) {
+    return t && t->input == PN_OCR_PAGE ? 2048 : 0;
+}
+uint32_t pn_ocr_page_scale(const pn_ocr_task *t) {
+    return t && t->input == PN_OCR_PAGE ? 2 : 0;
 }
 
 const pn_ocr_task *pn_ocr_asked(const pn_ocr *o, pn_json_doc *d, pn_json_node *msgs,

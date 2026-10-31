@@ -4272,6 +4272,52 @@ card's `receipt.jpg` is the card's `receipt.md` byte for byte at `q8_0`.
 tiny text is what goes first (95.0, 94.6, 90.0, 60.6). `--image-tokens 4096`
 reads a full page at its own size.
 
+**A small page is read enlarged.** A task that reads a page (`document`,
+`kie` and `ask` here, and every task of LightOnOCR-3's and OvisOCR3's,
+below) enlarges a picture under 2048 px on its long edge toward 2048, by 2x
+at the most, its aspect kept: a 1024-px page gets the grid the same page at
+2048 gets, and a 700-px one that of 1400. The file's budget then applies as
+before, and the engine resizes the picture to that grid once, from the
+pixels it was sent (`core/ocr.c`, `pn_ocr_page_edge` and
+`pn_ocr_page_scale`). The region tasks read a box at its own size. Read at
+its own size a small page loses a lot, and the same pixels enlarged lose
+almost nothing. Each page of the 210 was shrunk to 1024 px on its long edge
+(Lanczos) and that copy enlarged back to the page's own size (bicubic, the
+processors' resample; 1706 to 2048 px, a median of 2048), and both were
+read as `--task document` through the shipped `q6_k` files at each file's
+own budget, scored without headers and footers and paired by page, OvisOCR3
+and LightOnOCR-3 on 70 of the pages, ten from each test file:
+
+| | at 1024 px | enlarged | the page | 1024 against enlarged | enlarged against the page |
+|---|---|---|---|---|---|
+| Xiaomi-OCR-0, 2304, 210 pages | 74.0 | 84.5 | 84.9 | −10.5, t 6.77 | −0.4, t 1.21 |
+| OvisOCR3, 2304, 70 pages | 65.6 | 82.6 | 83.3 | −16.9, t 4.13 | −0.7, t 1.13 |
+| LightOnOCR-3, 4096, 70 pages | 73.1 | 87.4 | 87.6 | −14.4, t 4.26 | −0.1, t 0.34 |
+
+Long tiny text goes first again (53.4 at 1024 px against 93.7 enlarged, on
+Xiaomi-OCR-0), and a small page runs away more: 6 of OvisOCR3's 70 answers
+and 4 of LightOnOCR-3's reached the 6144-token cap at 1024 px, where their
+longest enlarged ones ended at 3,931 and 4,720. What it costs is prefill: a
+median page's prompt is 808 tokens at 1024 px and 2340 enlarged on
+Xiaomi-OCR-0, 750 and 2958 on LightOnOCR-3. The edge is 2048 rather than
+the whole budget because 2048 is what was measured, and the size
+olmOCR-bench renders its pages at: a 2048-px page is past Xiaomi-OCR-0's and
+OvisOCR3's 2304 tokens anyway, and LightOnOCR-3 reads one at its own size,
+as its card renders a page, where filling its 4096 would add some 1,100
+tokens to every page. The enlargement stops at 2x because 2x is the only
+factor measured, and past it a picture holds too little to read while its
+tokens keep growing: a 495 x 700 page is 330 tokens at its own size and
+1364 at 2x, and would be 2280 taken to 2048 under Xiaomi-OCR-0's budget.
+On the command line this is `--task` with such a task and a page sent with
+no text; from `serve`, a request that is one picture and such a task's
+prompt, or the picture alone, as for the cap. `kie` and `ask` reach `serve`
+as the client's own words, a slot filled in or `kie`'s prompt for no
+fields, so their picture is read as any other is. `/v1/models` gives the
+rule as `pinfer.vision.page_edge` and `page_scale`. On the web page, a box
+drawn on the page and read by a page task is a page to the engine, so a
+small box is enlarged as a small page is, 2x at the most; read by a region
+task it is not.
+
 **The type is `q6_k`, the tower `q8_0`**, as for Qwen3.5-0.8B. On the 210
 pages at 2304 the `q6_k` file scores 84.9 against `q8_0`'s 84.2 (t 1.3). On
 text alone it is not free: paired nll over the first 2,048 tokens of the
@@ -4353,7 +4399,8 @@ OvisOCR3's `boxes` finds as many blocks or more (0.79 found, 0.79 on a block)
 in about half the tokens (1,047 against 1,988 a page). A small page loses
 blocks: a 582×820 scan had 64% of its blocks found by OvisOCR3 at its own
 size and 92% enlarged to 2048 px on its long edge, as LightOnOCR-3's were.
-pinfer does not enlarge a page, so send a small scan at about that size.
+A page task reads such a scan enlarged by 2x, at 1164 x 1640 (above), short
+of the 2048 measured here.
 
 **Text.** In the olmOCR-bench table above, file by file, LightOnOCR-3 reads
 old math scans better than OvisOCR3 (+9.4, t 2.7) and Xiaomi-OCR-0 old scans
@@ -4420,13 +4467,13 @@ through every OCR file and scores what each one reads:
     pinfer-tools ocr-compare mypages/ models/
 
 Each page goes through each file as `pinfer FILE --image PAGE --task document`
-runs it, with the file's own prompt, sampling and image budget, and the
-task's cap on its answer; a file's `cut` column counts the answers a cap or
-the context ended. One page goes
-through every file before the next starts, so a run stopped early has the
-same pages for all of them, and running the command again goes on from there
-(a rebuilt `pinfer`, a retagged file or new `PINFER_OPTS` reads every page
-again). Pages are png and jpg, and PDFs when poppler's `pdftoppm` is
+runs it, with the file's own prompt, sampling and image budget, a small page
+enlarged as the engine enlarges one, and the task's cap on its answer; a
+file's `cut` column counts the answers a cap or the context ended. One page
+goes through every file before the next starts, so a run stopped early has
+the same pages for all of them, and running the command again goes on from
+there (a rebuilt `pinfer`, a retagged file or new `PINFER_OPTS` reads every
+page again). Pages are png and jpg, and PDFs when poppler's `pdftoppm` is
 installed (each page is drawn 2048 px on its long edge). A page is scored
 against, in this order:
 

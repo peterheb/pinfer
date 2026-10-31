@@ -611,8 +611,14 @@ void   pn_forward_logprobs(pn_ctx *c, const int32_t *tokens, const int32_t *targ
 /* Pixels, and what the vision encoder makes of them. The encoder is its own
  * half (pn_vision_encode); everything from "here are n rows" onwards - the
  * placeholder run, the positions, the injection - is the text half, in
- * core/image.c and core/forward.c. */
-typedef struct { uint32_t w, h; const uint8_t *rgb; } pn_image;   /* [h][w][3] */
+ * core/image.c and core/forward.c.
+ *
+ * A picture is w x h. `edge` and `scale` enlarge a small one before its grid
+ * is chosen: a long edge under `edge` is scaled up toward it, by `scale` at
+ * the most (pn_image_read_size). 0 and 0 read it at its own size; a page
+ * task's 2048 and 2 (pn_ocr_page_edge, pn_ocr_page_scale) read a 1024-px page
+ * as the same page at 2048 is read, and a 700-px one at 1400. */
+typedef struct { uint32_t w, h; const uint8_t *rgb; uint32_t edge, scale; } pn_image;   /* [h][w][3] */
 typedef struct {
     uint32_t n, gh, gw;   /* image tokens = gh*gw; the MERGED grid, row-major */
     float   *rows;        /* [n][m->hidden]: what the text model reads at the pad tokens */
@@ -699,10 +705,18 @@ float *pn_forward_set(pn_ctx *c, const int32_t *tokens, uint32_t n, const pn_set
  * widens. The caller frees it. NULL for a file with no image.* params. */
 char *pn_image_marker(const pn_model *m);
 
-/* The merged grid an image of w x h pixels will be encoded at under the
- * current budget, without encoding it, so a chat layer can size its run of
- * pad tokens first: 0 and gh, gw set, or -1 (no encoder, or a size the
- * encoder refuses, said on stderr). */
+/* The size a picture is read at: its own, or, where its long edge is under
+ * img->edge and img->scale is 2 or more, enlarged toward that edge by
+ * img->scale at the most, the aspect kept and the short side to the nearest
+ * pixel. An encoder takes its grid from this size and resamples the picture
+ * to that grid once, from its own w x h, so a small page is read as the same
+ * page rendered larger would be, and is not resampled twice (core/resize.c;
+ * core/ocr.c has the measurements). */
+void pn_image_read_size(const pn_image *img, uint32_t *w, uint32_t *h);
+/* The merged grid an image read at w x h pixels (pn_image_read_size) will
+ * be encoded at under the current budget, without encoding it, so a chat
+ * layer can size its run of pad tokens first: 0 and gh, gw set, or -1 (no
+ * encoder, or a size the encoder refuses, said on stderr). */
 int  pn_vision_grid(const pn_model *m, uint32_t w, uint32_t h, uint32_t *gh, uint32_t *gw);
 /* The most image tokens one image is given. The file says (v.max_tokens);
  * this overrides it for the life of the model, and 0 goes back to the

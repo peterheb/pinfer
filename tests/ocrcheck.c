@@ -8,23 +8,29 @@
  * demo fills it (demo/server.py's build_task_prompt and the MCP server's
  * _schema_prompt: json.dumps(..., ensure_ascii=False, indent=4), whose output
  * for each case below was taken from Python 3); the task a picture sent with
- * no text runs, whose out decides how a terminal shows it; and last each
- * kind's cap on an answer, and the task a request to serve asks for, whose
- * cap its answer gets when it names none.
+ * no text runs, whose out decides how a terminal shows it; each kind's cap
+ * on an answer, and the task a request to serve asks for, whose cap its
+ * answer gets when it names none; and last the floor, which requests enlarge
+ * a small page, toward 2048 px by 2x at the most, and the grid that gives
+ * under each file's budget.
  *
  *     ./tests/ocrcheck
  *
- * It links ocr.c, json.c and chat_tools.c alone, with the engine calls they
- * make stubbed, so `make check-md-sanitize` builds the same under
- * AddressSanitizer and UndefinedBehaviorSanitizer. */
+ * It links ocr.c, json.c and chat_tools.c, and resize.c for the grid, with
+ * the engine calls they make stubbed, so `make check-md-sanitize` builds the
+ * same under AddressSanitizer and UndefinedBehaviorSanitizer. */
 #include "ocr.h"
 #include "chat_tools.h"   /* pn_str, pn_dumps_str: OvisOCR3's list, as json.dumps writes it */
 #include "json.h"         /* a request's messages, for pn_ocr_asked */
+#include "vision.h"       /* pn_image_read_size and pn_smart_resize, core/resize.c's */
 
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define COUNT_OF(a) ((int)(sizeof a / sizeof *a))
 
 static int g_bad = 0, g_n = 0;
 
@@ -46,6 +52,16 @@ size_t pn_size_add(size_t a, size_t b, const char *what) {
 size_t pn_size_mul(size_t a, size_t b, const char *what) {
     if (b && a > (size_t)-1 / b) pn_die("%s: size overflow", what);
     return a * b;
+}
+/* what resize.c's resize, which nothing here calls, would ask of the engine */
+void *pn_alloc(size_t n) {
+    void *p = calloc(1, n ? n : 1);
+    if (!p) pn_die("out of memory");
+    return p;
+}
+void pn_parallel_for(uint32_t n, uint32_t work, void (*fn)(void *, uint32_t, uint32_t), void *ud) {
+    (void)work;
+    if (n) fn(ud, 0, n);
 }
 
 /* ------------------------------------------------------- the lists -- */
@@ -946,6 +962,258 @@ static void asked(void) {
     free(ovis);
 }
 
+/* ---------------------------------------------------------- the floor -- */
+
+/* the edge a request to serve, `msgs`, reads its picture at is `want`: its
+ * task's (pn_ocr_page_edge of pn_ocr_asked's), as handle_completion takes
+ * it. The parse takes msgs and frees it. */
+static void edge_case(const char *name, const pn_ocr *o, char *msgs, const char *image_prompt,
+                      int page) {
+    pn_json_doc d = {0};
+    g_n++;
+    if (pn_json_parse(&d, msgs, 1) < 0) { g_bad++; printf("FAIL floor %s: not JSON\n", name); }
+    else {
+        const pn_ocr_task *t = pn_ocr_asked(o, &d, pn_json_root(&d), image_prompt);
+        uint32_t e = pn_ocr_page_edge(t), k = pn_ocr_page_scale(t);
+        if (e != (page ? 2048u : 0u) || k != (page ? 2u : 0u)) {
+            g_bad++;
+            printf("FAIL floor %s: toward %u by %u at the most, not %s\n", name, e, k,
+                   page ? "2048 by 2" : "its own size");
+        }
+    }
+    pn_json_free(&d);
+}
+
+/* Which requests enlarge a small page: the ones pn_ocr_asked resolves to a
+ * task whose input is a page, and the command line's --task for such a
+ * task. Not a region, not words of the client's own (a slot the client
+ * filled is that), not a conversation. */
+static void floor_requests(void) {
+    pn_ocr o;
+    char why[256];
+    if (pn_ocr_parse(XIAOMI, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
+    static const struct { const char *id; int page; } xiaomi[] = {
+        { "document", 1 }, { "text", 0 }, { "table", 0 }, { "formula", 0 }, { "kie", 1 }, { "ask", 1 },
+    };
+    for (int i = 0; i < COUNT_OF(xiaomi); i++) {
+        const pn_ocr_task *t = pn_ocr_find(&o, xiaomi[i].id);
+        uint32_t e = pn_ocr_page_edge(t), k = pn_ocr_page_scale(t);
+        g_n++;
+        if (e != (xiaomi[i].page ? 2048u : 0u) || k != (xiaomi[i].page ? 2u : 0u)) {
+            g_bad++;
+            printf("FAIL floor: --task %s enlarges toward %u by %u at the most\n", xiaomi[i].id, e, k);
+        }
+    }
+    edge_case("Xiaomi's document, as the page sends it", &o, page_turn("", XIAOMI_DOC, ""), XIAOMI_DOC, 1);
+    edge_case("a picture alone, image.prompt", &o, page_turn("", NULL, ""), XIAOMI_DOC, 1);
+    edge_case("a picture and empty text", &o, page_turn("", "", ""), XIAOMI_DOC, 1);
+    edge_case("after a system turn", &o, page_turn("{\"role\":\"system\",\"content\":\"Be exact.\"},",
+              XIAOMI_DOC, ""), XIAOMI_DOC, 1);
+    edge_case("a table, a region", &o, page_turn("", TABLE, ""), XIAOMI_DOC, 0);
+    edge_case("a formula, a region", &o, page_turn("", "Identify the formula in the image and represent "
+              "it using LATEX format.", ""), XIAOMI_DOC, 0);
+    edge_case("kie's fields filled, the client's words", &o, page_turn("", "Extract key information in "
+              "the image\n\nPlease output the key information in JSON format according to the following "
+              "schema:\n{\n    \"date\": \"\"\n}", ""), XIAOMI_DOC, 0);
+    edge_case("a question, the client's words", &o, page_turn("", "What is the total?", ""), XIAOMI_DOC, 0);
+    edge_case("a page alone, no image.prompt", &o, page_turn("", NULL, ""), NULL, 0);
+    edge_case("a conversation", &o, page_turn("{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":"
+              "\"assistant\",\"content\":\"Hello.\"},", XIAOMI_DOC, ""), XIAOMI_DOC, 0);
+    edge_case("no tasks", NULL, page_turn("", XIAOMI_DOC, ""), XIAOMI_DOC, 0);
+    pn_ocr_free(&o);
+
+    if (pn_ocr_parse(LIGHTON, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
+    edge_case("LightOn's picture alone", &o, page_turn("", NULL, ""), NULL, 1);
+    edge_case("LightOn's picture and empty text", &o, page_turn("", "", ""), NULL, 1);
+    edge_case("LightOn's grounding", &o, page_turn("", "grounding", ""), NULL, 1);
+    pn_ocr_free(&o);
+
+    char *ovis = ovis_list();
+    if (pn_ocr_parse(ovis, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); free(ovis); return; }
+    edge_case("Ovis's picture alone", &o, page_turn("", NULL, ""), OVIS_MARKDOWN, 1);
+    edge_case("Ovis's layout", &o, page_turn("", OVIS_STRUCTURED, ""), OVIS_MARKDOWN, 1);
+    edge_case("Ovis's boxes", &o, page_turn("", OVIS_LAYOUT, ""), OVIS_MARKDOWN, 1);
+    pn_ocr_free(&o);
+    free(ovis);
+
+    g_n++;
+    if (pn_ocr_page_edge(NULL) || pn_ocr_page_scale(NULL)) {
+        g_bad++;
+        printf("FAIL floor: no task enlarges toward %u by %u\n", pn_ocr_page_edge(NULL), pn_ocr_page_scale(NULL));
+    }
+}
+
+/* The merged grid a w x h picture gets under `budget` image tokens, read at
+ * the size pn_image_read_size gives it for an edge and a scale, as Qwen3.5's
+ * tower takes it, which all three OCR files carry (arch/qwen35_vision.c):
+ * smart_resize to 32-px cells between the files' 64 tokens and the budget.
+ * 0, or -1 refused. */
+static int grid_at(uint32_t w, uint32_t h, uint32_t edge, uint32_t scale, uint32_t budget, uint32_t *gw,
+                   uint32_t *gh) {
+    pn_image img = { w, h, NULL, edge, scale };
+    uint32_t rw, rh, ow, oh;
+    pn_image_read_size(&img, &rw, &rh);
+    if (pn_smart_resize(rh, rw, 32, 64 * 1024, (uint64_t)budget * 1024, &oh, &ow)) return -1;
+    *gw = ow / 32;
+    *gh = oh / 32;
+    return 0;
+}
+
+/* the same, w x h read as task t reads it (NULL: as no task does) */
+static int grid_of(uint32_t w, uint32_t h, const pn_ocr_task *t, uint32_t budget, uint32_t *gw, uint32_t *gh) {
+    return grid_at(w, h, pn_ocr_page_edge(t), pn_ocr_page_scale(t), budget, gw, gh);
+}
+
+/* w x h read by task t gets the grid W x H gets at its own size */
+static void grid_case(const char *name, uint32_t w, uint32_t h, const pn_ocr_task *t, uint32_t W, uint32_t H,
+                      uint32_t budget) {
+    uint32_t a, b, c, d;
+    int ra = grid_of(w, h, t, budget, &a, &b), rc = grid_of(W, H, NULL, budget, &c, &d);
+    g_n++;
+    if (ra || rc || a != c || b != d) {
+        g_bad++;
+        printf("FAIL floor %s: %ux%u read by %s is %ux%u, %ux%u at its own size is %ux%u (%u tokens)\n",
+               name, w, h, t ? t->id : "no task", ra ? 0 : a, ra ? 0 : b, W, H, rc ? 0 : c, rc ? 0 : d, budget);
+    }
+}
+
+/* w x h is past the 200:1 aspect the encoder refuses (pn_smart_resize's
+ * rule, which says so on stderr; the floor's checks ask this instead) */
+static int past_line(uint32_t w, uint32_t h) {
+    uint32_t lo = w < h ? w : h, hi = w < h ? h : w;
+    return (uint64_t)hi > 200ull * lo;
+}
+
+/* the size w x h is read at by task t */
+static void read_at(uint32_t w, uint32_t h, const pn_ocr_task *t, uint32_t *rw, uint32_t *rh) {
+    pn_image img = { w, h, NULL, pn_ocr_page_edge(t), pn_ocr_page_scale(t) };
+    pn_image_read_size(&img, rw, rh);
+}
+
+/* The grid of a page read by a page task (Xiaomi-OCR-0's document; every
+ * page task's is the same), under both budgets the files have
+ * (Xiaomi-OCR-0's and OvisOCR3's 2304, LightOnOCR-3's 4096): a 1024-px page
+ * gets the grid of the same page at 2048, and a 512-px one that of the page
+ * at 1024, 2x and no more; a page of 2048 or more, and a picture a region
+ * task or no task reads, get their own; the aspect is kept, to the pixel at
+ * 2048 and exactly under it; a strip past 200:1 is still past it, and no
+ * size reads past the budget. */
+static void floor_grids(void) {
+    pn_ocr o;
+    char why[256];
+    if (pn_ocr_parse(XIAOMI, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
+    const pn_ocr_task *page = pn_ocr_find(&o, "document"), *region = pn_ocr_find(&o, "text");
+    static const uint32_t budgets[2] = { 2304, 4096 };
+    for (int k = 0; k < 2; k++) {
+        uint32_t B = budgets[k];
+        /* pages at 2048: A4 and letter both ways, a square, the bake-off's
+         * long tiny text 10a (1248 x 2048), a half and a quarter page */
+        static const uint32_t pages[][2] = {
+            { 1448, 2048 }, { 2048, 1448 }, { 1584, 2048 }, { 2048, 1584 }, { 2048, 2048 },
+            { 1248, 2048 }, { 2048, 1024 }, { 512, 2048 },
+        };
+        for (int i = 0; i < COUNT_OF(pages); i++) {
+            uint32_t W = pages[i][0], H = pages[i][1];
+            grid_case("a 1024-px page", W / 2, H / 2, page, W, H, B);
+            grid_case("a 512-px page", W / 4, H / 4, page, W / 2, H / 2, B);
+            grid_case("a 2048-px page", W, H, page, W, H, B);
+        }
+        grid_case("a larger page", 3000, 4000, page, 3000, 4000, B);
+        grid_case("a long screenshot", 1170, 20000, page, 1170, 20000, B);
+        grid_case("a region", 300, 120, region, 300, 120, B);
+        grid_case("a small page read by no task", 724, 1024, NULL, 724, 1024, B);
+        /* and it does move a small page's grid: 724 x 1024 is 23 x 32 at its
+         * own size under either budget, and as a page 40 x 57 under 2304
+         * (the 1448 x 2048 page's, which pages/ above holds to it) and 45 x
+         * 64 under 4096 */
+        uint32_t a, b, c, d;
+        int own = grid_of(724, 1024, NULL, B, &a, &b), as_page = grid_of(724, 1024, page, B, &c, &d);
+        g_n++;
+        if (own || as_page || a != 23 || b != 32 || c != (B == 2304 ? 40 : 45) || d != (B == 2304 ? 57 : 64)) {
+            g_bad++;
+            printf("FAIL floor: 724x1024 under %u is %ux%u at its own size and %ux%u as a page\n",
+                   B, own ? 0 : a, own ? 0 : b, as_page ? 0 : c, as_page ? 0 : d);
+        }
+    }
+
+    /* Under 1024 px a page goes to 2x, not to 2048, and core/ocr.c's
+     * numbers, under 2304: a 495 x 700 page, A4 at 700 px, is 330 tokens at
+     * its own size and 1364 at 2x (990 x 1400), and taken to 2048 would be
+     * 2280; a 150 x 100 picture is 70 at its own size and at 2x (300 x 200,
+     * the 64-token floor scales both up), and would be 2262. */
+    static const struct { uint32_t w, h, rw, rh, own, page, to_edge; } twice[] = {
+        { 495, 700, 990, 1400, 330, 1364, 2280 }, { 150, 100, 300, 200, 70, 70, 2262 },
+        { 700, 990, 1400, 1980, 0, 0, 0 }, { 1023, 700, 2046, 1400, 0, 0, 0 },
+        { 1024, 700, 2048, 1400, 0, 0, 0 }, { 1, 1, 2, 2, 0, 0, 0 },
+    };
+    for (int i = 0; i < COUNT_OF(twice); i++) {
+        uint32_t rw, rh, ow = 0, oh = 0, pw = 0, ph = 0, ew = 0, eh = 0;
+        read_at(twice[i].w, twice[i].h, page, &rw, &rh);
+        int ok = rw == twice[i].rw && rh == twice[i].rh;
+        if (ok && twice[i].own)
+            ok = !grid_of(twice[i].w, twice[i].h, NULL, 2304, &ow, &oh)
+                 && !grid_of(twice[i].w, twice[i].h, page, 2304, &pw, &ph)
+                 && !grid_at(twice[i].w, twice[i].h, 2048, 1000, 2304, &ew, &eh)
+                 && ow * oh == twice[i].own && pw * ph == twice[i].page && ew * eh == twice[i].to_edge;
+        g_n++;
+        if (!ok) {
+            g_bad++;
+            printf("FAIL floor: %ux%u as a page reads at %ux%u, %u tokens (own %u, to 2048 %u)\n",
+                   twice[i].w, twice[i].h, rw, rh, pw * ph, ow * oh, ew * eh);
+        }
+    }
+
+    /* Every size up to 63 px a side and every 16th past that, under 2048,
+     * as a page: with a long side of 1024 or more, its long side is 2048 and
+     * its short side within half a pixel of the aspect's, on the same side,
+     * and under 1024 both sides twice its own; past 200:1 where it is past
+     * it at its own size, and inside it where it is well inside, at 190:1;
+     * and inside the line, its grid within the budget. */
+    int bad = 0, n = 0;
+    for (uint32_t w = 1; w < 2048; w += w < 64 ? 1 : 16)
+        for (uint32_t h = 1; h < 2048; h += h < 64 ? 1 : 16) {
+            uint32_t rw, rh, lo = w < h ? w : h, hi = w < h ? h : w;
+            read_at(w, h, page, &rw, &rh);
+            uint32_t s = w >= h ? rh : rw, l = w >= h ? rw : rh;
+            double want = (double)lo * 2048.0 / (double)hi;
+            int ok = hi >= 1024 ? l == 2048 && (w >= h) == (rw >= rh) && s >= 1 && fabs((double)s - want) <= 0.5
+                                : rw == 2 * w && rh == 2 * h;
+            ok = ok && (!past_line(w, h) || past_line(rw, rh)) && (hi > 190ull * lo || !past_line(rw, rh));
+            for (int k = 0; k < 2 && ok && !past_line(rw, rh); k++) {
+                uint32_t gw, gh;
+                ok = !grid_of(w, h, page, budgets[k], &gw, &gh) && (uint64_t)gw * gh <= budgets[k];
+            }
+            n++;
+            if (!ok && ++bad <= 5) printf("FAIL floor: %ux%u reads at %ux%u\n", w, h, rw, rh);
+        }
+    g_n++;
+    if (bad || n < 30000) { g_bad++; printf("FAIL floor: %d of %d sizes read wrong\n", bad, n); }
+
+    /* the line itself: a strip past 200:1 is past it read as a page too,
+     * and one at 100:1 inside it both ways. Where the long side goes to 2048
+     * the short side's pixel moves it: read there a 10-px side is 204.8:1,
+     * so 10 x 1960 (196:1) is past it as a page, as the same strip at 2048,
+     * 10 x 2048, is at its own size. Under 1024 the aspect is kept exactly:
+     * 5 x 999 is inside both ways, 5 x 1001 past both ways. */
+    static const struct { uint32_t w, h; int own, page; } line[] = {
+        { 10, 2001, 1, 1 }, { 2001, 10, 1, 1 }, { 7, 1500, 1, 1 }, { 1, 300, 1, 1 },
+        { 20, 2000, 0, 0 }, { 2000, 20, 0, 0 }, { 10, 1960, 0, 1 }, { 10, 2048, 1, 1 },
+        { 5, 999, 0, 0 }, { 5, 1001, 1, 1 },
+    };
+    for (int i = 0; i < COUNT_OF(line); i++) {
+        uint32_t rw, rh;
+        read_at(line[i].w, line[i].h, page, &rw, &rh);
+        int own = past_line(line[i].w, line[i].h), as_page = past_line(rw, rh);
+        g_n++;
+        if (own != line[i].own || as_page != line[i].page) {
+            g_bad++;
+            printf("FAIL floor: %ux%u is %s 200:1 at its own size and %s it read as a page, at %ux%u\n",
+                   line[i].w, line[i].h, own ? "past" : "inside", as_page ? "past" : "inside", rw, rh);
+        }
+    }
+    pn_ocr_free(&o);
+}
+
 int main(void) {
     parsing();
     newer();
@@ -953,6 +1221,8 @@ int main(void) {
     bare();
     caps();
     asked();
+    floor_requests();
+    floor_grids();
     if (pn_ocr_input_name(2) || pn_ocr_out_name(-1) || pn_ocr_out_name(PN_OCR_LAYOUT + 1)
         || !is(pn_ocr_out_name(PN_OCR_MARKDOWN), "markdown") || !is(pn_ocr_out_name(PN_OCR_JSON), "json")
         || !is(pn_ocr_out_name(PN_OCR_BLOCKS), "blocks") || !is(pn_ocr_out_name(PN_OCR_LAYOUT), "layout")

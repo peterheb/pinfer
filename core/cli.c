@@ -336,7 +336,11 @@ static void usage(void) {
 "  --task ID   an OCR file's prompt for one job, by name: the card's own for\n"
 "              a page, a table, a formula... (an ID the file lacks lists\n"
 "              its tasks). Where a task takes fields or a question, the\n"
-"              prompt argument is that: --task kie \"date, total\"\n"
+"              prompt argument is that: --task kie \"date, total\". A task\n"
+"              that reads a page, as a page sent with no prompt does,\n"
+"              enlarges one under 2048 px on its long edge toward 2048, by\n"
+"              2x at the most, and --image-tokens holds that as it holds\n"
+"              any picture\n"
 "  --tables html|otsl  for a model that writes its tables as OTSL\n"
 "              (Xiaomi-OCR-0): rewrite each as an HTML table, which a\n"
 "              Markdown viewer draws (the default), or leave its own form\n"
@@ -703,8 +707,10 @@ static char *with_images(const pn_model *m, const char *text, int n_img, const c
  * the context each image at the slot it will land on: c->pos, where this
  * prompt starts, plus where its pads begin. On the command line a reason is
  * the whole of handling a failure, so every one dies with its own. */
-/* Image i of the list, read and through the encoder into e. */
-static void embed_image(pn_model *m, image_list *il, int i, pn_image_embeds *e) {
+/* Image i of the list, read and through the encoder into e, enlarged as
+ * `job` enlarges a small page where it is a page task (pn_ocr_page_edge and
+ * pn_ocr_page_scale), and at its own size for any other task or none. */
+static void embed_image(pn_model *m, image_list *il, int i, const pn_ocr_task *job, pn_image_embeds *e) {
     char why[400];
     uint32_t most = pn_image_max_pixels(m);
     uint8_t *rgb;
@@ -717,18 +723,18 @@ static void embed_image(pn_model *m, image_list *il, int i, pn_image_embeds *e) 
                                        : pn_image_read(s, most, &rgb, &w, &h, why, sizeof why)) {
         pn_die("image %d: %s", i + 1, why);
     }
-    pn_image img = { w, h, rgb };
+    pn_image img = { w, h, rgb, pn_ocr_page_edge(job), pn_ocr_page_scale(job) };
     if (pn_image_embed(m, &img, e, why, sizeof why)) pn_die("image %d: %s", i + 1, why);
     free(rgb);
 }
 
 static int attach_images(pn_model *m, pn_ctx *c, int32_t *toks, int n, int cap,
-                         image_list *il) {
+                         image_list *il, const pn_ocr_task *job) {
     if (!il->n) return n;
     refuse_images(m, il);
     pn_image_embeds e[MAX_IMAGES];
     uint32_t at[MAX_IMAGES];
-    for (int i = 0; i < il->n; i++) embed_image(m, il, i, &e[i]);
+    for (int i = 0; i < il->n; i++) embed_image(m, il, i, job, &e[i]);
     const char *bad = "";
     int nn = pn_image_expand(m, toks, n, cap, e, il->n, at, &bad);
     if (nn < 0) pn_die("%s", bad);
@@ -1103,9 +1109,10 @@ static int cmd_model(int argc, char **argv, int force_chat) {
                 pn_json_mode_rows(jm), m.vocab,
                 pn_json_mode_bytes(jm) / 1e6, pn_json_mode_build_ms(jm));
     if (o.raw && o.images.n) pn_die("--image needs the chat template, which --raw leaves out");
-    /* the OCR task this answer is, whose out says the form it comes in and
-     * whose cap it stops at: --task's, or for a page and no question the
-     * file's own (pn_ocr_bare) */
+    /* the OCR task this answer is, whose out says the form it comes in,
+     * whose cap it stops at and, for a page task, how far a small page is
+     * enlarged: --task's, or for a page and no question the file's own
+     * (pn_ocr_bare) */
     const pn_ocr_task *job = NULL;
     char *task = o.task ? ocr_task(&m, &o, prompt, force_chat, &job) : NULL;
     if (task) prompt = task;
@@ -1151,7 +1158,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
         } else {
             int n = pn_tok_encode(m.tok, text, o.raw ? m.bos_id : -1, toks, max_tok);
             if (n > max_tok) pn_die("prompt is %d tokens, context is %u", n, c->max_ctx);
-            n = attach_images(&m, c, toks, n, max_tok, &il);
+            n = attach_images(&m, c, toks, n, max_tok, &il, job);
             generate(&r, toks, n);
             printf("\n");
         }
@@ -1265,7 +1272,8 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             r.think = has_think ? &th : NULL;
             r.dim = has_think && color(1);
             /* a line typed is a chat answer's; the pictures alone are the
-             * file's own task, as on the command line, its form and its cap */
+             * file's own task, as on the command line, its form, its cap and
+             * how it enlarges a small page */
             const pn_ocr_task *bare = ln ? NULL : pn_ocr_bare(m.ocr, pn_model_meta(&m, "image.prompt"));
             r.md = md_flags(&o, bare);
             cap_answer(&r, &o, bare);
@@ -1273,7 +1281,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             g_interrupt = 0;
             int n = pn_tok_encode(m.tok, feed, -1, toks, max_tok);
             if (n > max_tok) { fprintf(stderr, "input too long\n"); continue; }
-            n = attach_images(&m, c, toks, n, max_tok, &o.images);
+            n = attach_images(&m, c, toks, n, max_tok, &o.images, bare);
             image_clear(&o.images);
             generate(&r, toks, n);
             printf("\n\n");
@@ -1486,7 +1494,7 @@ static void bench_image(pn_model *m, pn_ctx *c, const char *path, FILE *tx, benc
     char why[400];
     if (pn_image_read(path, pn_image_max_pixels(m), &rgb, &w, &h, why, sizeof why))
         pn_die("bench: %s", why);
-    pn_image img = { w, h, rgb };
+    pn_image img = { w, h, rgb, 0, 0 };
     pn_image_embeds e;
     double ms[2];
     for (int i = 0; i < 2; i++) {
@@ -2080,7 +2088,7 @@ static int cmd_logits(int argc, char **argv) {
             free(u);
         }
         n = pn_tok_encode(m.tok, pn_chat_render(ch, 1), -1, toks, max_tok);
-        n = attach_images(&m, c, toks, n, max_tok, &il);
+        n = attach_images(&m, c, toks, n, max_tok, &il, NULL);
     }
     image_clear(&il);
     if (n < 1) pn_die("no tokens to run");
@@ -2256,7 +2264,7 @@ static int cmd_embed(int argc, char **argv) {
         int ni = 0;
         for (int i = 0; ph && i < n; i++) ni += toks[i] == m.img_pad;
         if (ni) {
-            for (int i = 0; i < ni; i++) embed_image(&m, &o.images, img + i, &e[i]);
+            for (int i = 0; i < ni; i++) embed_image(&m, &o.images, img + i, NULL, &e[i]);
             const char *bad = "";
             n = pn_image_expand(&m, toks, n, cap, e, ni, at, &bad);
             if (n < 0) pn_die("input %d: %s", k, bad);
@@ -2621,7 +2629,7 @@ static void decide_one(pn_model *m, pn_ctx *c, pn_snap **snap, const char *body,
         free(url);
         if (bad) pn_die("picture %d: %s", i + 1, why);
         pn_decide_cap_picture(m, &rgb, &w, &h);   /* Liquid's cap: 1 MP for d1-3B, 1.6 for d1-2B */
-        pn_image img = { w, h, rgb };
+        pn_image img = { w, h, rgb, 0, 0 };
         bad = pn_image_embed(m, &img, &e[i], why, sizeof why);
         free(rgb);
         if (bad) pn_die("picture %d: %s", i + 1, why);

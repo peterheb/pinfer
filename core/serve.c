@@ -126,8 +126,14 @@ typedef struct {
      * megabytes, and eight of them would be most of what a small board can
      * spare. Its length and FNV-1a 64 stand for it; two different pictures
      * agree on both with odds of 2^-64, and a client that built a pair to
-     * do so on purpose would only be confusing its own answers. */
-    struct { size_t len; uint64_t key; unsigned long used; pn_image_embeds e; } icache[MAX_IMG];
+     * do so on purpose would only be confusing its own answers. A picture
+     * is also kept with its size, w x h, and the size it was read at, rw x
+     * rh, which a page task makes larger for a small page than a chat turn
+     * does (pn_image_read_size): the same URL read at another size is
+     * another entry. */
+    struct {
+        size_t len; uint64_t key; uint32_t w, h, rw, rh; unsigned long used; pn_image_embeds e;
+    } icache[MAX_IMG];
     /* The largest picture decoded and its file's bytes (core/image.c's caps,
      * read once at startup so that what /v1/models says stays true), and
      * the request cap that follows from them (see pn_serve_main). */
@@ -660,10 +666,12 @@ static void cache_prompt(server *sv, const int32_t *toks, int n) {
  * every cached position wrong, so it is a miss like any other. */
 static void cache_drop(server *sv) { sv->prev_n = 0; sv->snap_ok = 0; }
 
-/* The rows for one image_url: the cache's, or decoded and encoded now and
- * cached in the slot no image of this request (`stamp`) is using. NULL, with
- * `why` for the client, when the URL is not a picture this reads or the
- * encoder cannot take it.
+/* The rows for one image_url, a small page enlarged as `job` enlarges one
+ * where it is a page task (pn_ocr_page_edge and pn_ocr_page_scale), else at
+ * its own size: the cache's, or decoded and encoded now and cached in the
+ * slot no image of this request (`stamp`) is using. NULL, with `why` for the
+ * client, when the URL is not a picture this reads or the encoder cannot
+ * take it.
  *
  * The decode runs here, on the one thread, beside the encode it feeds. The
  * loop already answers nothing while a picture is encoded and its rows
@@ -676,14 +684,25 @@ static void cache_drop(server *sv) { sv->prev_n = 0; sv->snap_ok = 0; }
  * input of /v1/embeddings, never the same twice. */
 static unsigned long g_img_stamp;
 
-static const pn_image_embeds *image_rows(server *sv, const char *url, unsigned long stamp,
-                                         char *why, size_t why_n) {
+/* Cache slot i holds the picture of the URL whose length and hash these are,
+ * read at the size `job` reads it at. */
+static int icache_holds(const server *sv, int i, size_t len, uint64_t key, const pn_ocr_task *job) {
+    if (sv->icache[i].len != len || sv->icache[i].key != key) return 0;
+    pn_image pic = { sv->icache[i].w, sv->icache[i].h, NULL, pn_ocr_page_edge(job),
+                     pn_ocr_page_scale(job) };
+    uint32_t rw, rh;
+    pn_image_read_size(&pic, &rw, &rh);
+    return rw == sv->icache[i].rw && rh == sv->icache[i].rh;
+}
+
+static const pn_image_embeds *image_rows(server *sv, const char *url, const pn_ocr_task *job,
+                                         unsigned long stamp, char *why, size_t why_n) {
     uint64_t key = 0xcbf29ce484222325ull;
     size_t len = 0;
     for (const char *q = url; *q; q++, len++) { key ^= (unsigned char)*q; key *= 0x100000001b3ull; }
     int slot = -1;
     for (int i = 0; i < MAX_IMG; i++) {
-        if (sv->icache[i].len == len && sv->icache[i].key == key) {
+        if (icache_holds(sv, i, len, key, job)) {
             sv->icache[i].used = stamp;
             return &sv->icache[i].e;
         }
@@ -698,17 +717,25 @@ static const pn_image_embeds *image_rows(server *sv, const char *url, unsigned l
     double t0 = pn_time_ms();
     if (pn_image_from_url(url, sv->img_px, &rgb, &w, &h, why, why_n)) return NULL;
     pn_decide_cap_picture(sv->m, &rgb, &w, &h);   /* a decision model's cap; else nothing */
-    pn_image img = { w, h, rgb };
+    pn_image img = { w, h, rgb, pn_ocr_page_edge(job), pn_ocr_page_scale(job) };
+    uint32_t rw, rh;
+    pn_image_read_size(&img, &rw, &rh);
     pn_image_embeds e;
     double t1 = pn_time_ms();
     int r = pn_image_embed(sv->m, &img, &e, why, why_n);
     free(rgb);
     if (r) return NULL;
-    fprintf(stderr, "pinfer: image %ux%u: read in %.0f ms, %u tokens (%u x %u) in %.0f ms\n",
-            w, h, t1 - t0, e.n, e.gh, e.gw, pn_time_ms() - t1);
+    char as[48] = "";
+    if (rw != w || rh != h) snprintf(as, sizeof as, " as a page of %ux%u", rw, rh);
+    fprintf(stderr, "pinfer: image %ux%u%s: read in %.0f ms, %u tokens (%u x %u) in %.0f ms\n",
+            w, h, as, t1 - t0, e.n, e.gh, e.gw, pn_time_ms() - t1);
     pn_image_embeds_free(&sv->icache[slot].e);
     sv->icache[slot].len = len;
     sv->icache[slot].key = key;
+    sv->icache[slot].w = w;
+    sv->icache[slot].h = h;
+    sv->icache[slot].rw = rw;
+    sv->icache[slot].rh = rh;
     sv->icache[slot].used = stamp;
     sv->icache[slot].e = e;
     return &sv->icache[slot].e;
@@ -979,7 +1006,8 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     const char *urls[MAX_IMG];          /* the image parts, in prompt order */
     int n_urls = 0;
     char img_why[400];
-    const pn_ocr_task *job = NULL;      /* the OCR task whose cap this answer has */
+    const pn_ocr_task *job = NULL;      /* the OCR task this request is, if any */
+    int job_cap = 0;                    /* and its cap is this answer's */
     if (chat_mode) {
         ch = pn_chat_new(m->chat_id);
         pn_chat_set_thinking(ch, r.thinking);
@@ -1058,23 +1086,29 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
             pn_chat_add(ch, "user", pn_json_str(&d, root, "prompt", ""));
         text = pn_chat_render(ch, 1);
         /* One picture and a task's prompt, or the picture alone, is that OCR
-         * task (pn_ocr_asked), and with no max_tokens its answer stops at the
-         * task's cap rather than at the end of the context. A -n given caps
-         * it instead, as the command line's -n does. */
-        if (!bad && !r.max_named && !sv->n_given
-            && (job = pn_ocr_asked(m->ocr, &d, msgs, pn_model_meta(m, "image.prompt"))))
+         * task (pn_ocr_asked). A page task enlarges a small page (below,
+         * pn_ocr_page_edge and pn_ocr_page_scale), whatever else the request
+         * says. With no max_tokens its answer stops at the task's
+         * cap rather than at the end of the context; a -n given caps it
+         * instead, as the command line's -n does. */
+        if (!bad) job = pn_ocr_asked(m->ocr, &d, msgs, pn_model_meta(m, "image.prompt"));
+        if (job && !r.max_named && !sv->n_given) {
             r.max_tok = pn_ocr_max_tokens(job);
+            job_cap = 1;
+        }
     } else {
         text = pn_json_str(&d, root, "prompt", "");
     }
 
     /* Each image read and encoded, or found in the cache, before anything
-     * runs: a picture this server cannot read is this request's 400. */
+     * runs: a picture this server cannot read is this request's 400. A page
+     * task's small page is enlarged, and the template's pad is widened below
+     * to the rows the encoder made, so both come from one grid. */
     prompt_images pi = { 0 };
     unsigned long img_stamp = ++g_img_stamp;
     for (int i = 0; !bad && i < n_urls; i++) {
         char why[320];
-        if (!(pi.e[i] = image_rows(sv, urls[i], img_stamp, why, sizeof why))) {
+        if (!(pi.e[i] = image_rows(sv, urls[i], job, img_stamp, why, sizeof why))) {
             snprintf(img_why, sizeof img_why, "image %d: %s", i + 1, why);
             bad = img_why;
         }
@@ -1533,7 +1567,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     }
     /* a cap the client did not name says whose it was: at most 42 bytes */
     char capped[48] = "";
-    if (job && g->finish == PN_FINISH_LENGTH)
+    if (job_cap && g->finish == PN_FINISH_LENGTH)
         snprintf(capped, sizeof capped, " at the %s task's cap", job->id);
     fprintf(stderr, "pinfer: %s prefix %d of %d tokens, prefill %d tok in %.0f ms, "
                     "decode %d tok in %.0f ms%s, finish %s%s\n",
@@ -1607,7 +1641,7 @@ static int embed_one(server *sv, const char *text, const char *const *urls, int 
     uint32_t at[MAX_IMG];
     for (int i = 0; i < n_urls && n <= (int)c->max_ctx; i++) {
         char why[300];
-        const pn_image_embeds *r = image_rows(sv, urls[i], stamp, why, sizeof why);
+        const pn_image_embeds *r = image_rows(sv, urls[i], NULL, stamp, why, sizeof why);
         if (!r) {
             snprintf(err, errn, "input %d, image %d: %s", idx, i + 1, why);
             free(toks);
@@ -2277,7 +2311,7 @@ static void handle_decide(server *sv, int fd, char *body, size_t blen, const cha
         const char *file;
         char *url;
         pn_decide_image(r, i, &file, &url);
-        const pn_image_embeds *rows = image_rows(sv, url, stamp, why, sizeof why);
+        const pn_image_embeds *rows = image_rows(sv, url, NULL, stamp, why, sizeof why);
         free(url);
         if (!rows) { send_error(fd, "400 Bad Request", NULL, why); pn_decide_free(r); return; }
         e[i] = *rows;                  /* shallow: the rows are the cache's */
@@ -2402,19 +2436,32 @@ static void route(server *sv, int fd, char *rq, size_t body_off, size_t body_len
         /* What an image_url may carry, the largest file and picture this
          * machine reads, and the size the encoder resizes to: both sides a
          * multiple of `multiple`, the area between the two pixel counts, by
-         * the rule `resize` names (pn_vision_resize).
+         * the rule `resize` names (pn_vision_resize). "page_edge" and
+         * "page_scale", where the file has a task that reads a page, are
+         * how such a task enlarges a small page: a long edge under
+         * page_edge scaled up toward it, by page_scale at the most
+         * (pn_ocr_page_edge and pn_ocr_page_scale).
          * The page at / reads it: it sends a JPEG or PNG as it is when it
          * fits, and anything else as a PPM it has already resized to that
-         * size. Absent for a file that takes text only. */
+         * size, and it counts a run's image tokens from the size the engine
+         * reads the picture at. Absent for a file that takes text only. */
+        const pn_ocr_task *page = NULL;     /* a task that reads a page */
+        for (int i = 0; sv->m->ocr && i < sv->m->ocr->n && !page; i++)
+            if (pn_ocr_page_edge(&sv->m->ocr->t[i])) page = &sv->m->ocr->t[i];
         uint32_t mn, mx, mul;
-        if (pn_model_has_vision(sv->m) && pn_vision_geometry(sv->m, &mn, &mx, &mul))
+        if (pn_model_has_vision(sv->m) && pn_vision_geometry(sv->m, &mn, &mx, &mul)) {
             sb_printf(&b, ",\"vision\":{\"formats\":[\"image/jpeg\",\"image/png\","
                           "\"image/x-portable-pixmap\"],\"max_file_bytes\":%zu,"
                           "\"max_file_pixels\":%u,"
                           "\"min_pixels\":%u,\"max_pixels\":%u,\"multiple\":%u,"
-                          "\"resize\":\"%s\",\"max_images\":%d,\"max_request\":%zu}",
+                          "\"resize\":\"%s\",\"max_images\":%d,\"max_request\":%zu",
                       sv->img_bytes, sv->img_px, mn, mx, mul, pn_vision_resize(sv->m),
                       MAX_IMG, sv->max_req);
+            if (page)
+                sb_printf(&b, ",\"page_edge\":%u,\"page_scale\":%u", pn_ocr_page_edge(page),
+                          pn_ocr_page_scale(page));
+            sb_puts(&b, "}");
+        }
         /* An OCR file's tasks (core/ocr.h), for a client to offer by name:
          * each the card's prompt, what it reads and writes, and the slot a
          * user fills where it has one, which the client fills as
@@ -2546,6 +2593,9 @@ int pn_serve_main(int argc, char **argv) {
                         "is -1, meaning whatever is left of the context. With no -n, an OCR\n"
                         "task's request without one has the task's own cap, 12288 for a\n"
                         "layout and 6144 for the rest, which /v1/models lists with each task.\n"
+                        "A task that reads a page enlarges one under 2048 px on its long\n"
+                        "edge toward 2048, by 2x at the most, before --image-tokens holds\n"
+                        "it to the budget.\n"
                         "--no-cache prefills every request from zero instead of reusing the\n"
                         "prefix the context already holds.\n"
                         "--draft is prompt-lookup decoding, up to K tokens proposed per step\n"
