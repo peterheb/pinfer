@@ -286,6 +286,34 @@ def main(argv=None):
                          "anything, and only in Granite 4.2); a --think run "
                          "already adds its own low-effort cases")
 
+    ob = sub.add_parser("ocrbench", help="which OCR file reads your pages best, and how fast: "
+                        "every page through every file, scored against your own text")
+    ob.add_argument("pages", help="a directory of page images (png, jpg) and PDFs")
+    ob.add_argument("models", nargs="*", metavar="model",
+                    help="the OCR files to compare: .pnf files or directories of them "
+                         "(default: ./models)")
+    ob.add_argument("-o", "--out", default=None,
+                    help="where the answers, scores.tsv and report.html go "
+                         "(default: PAGES/ocrbench)")
+    ob.add_argument("--task", default="document",
+                    help="the task each file reads a page with (default: document, the "
+                         "whole page)")
+    ob.add_argument("--prompt", action="append", default=[], metavar="FILE=TEXT",
+                    help="the prompt for a file, by its name, in place of its task: for a "
+                         "file that carries none. FILE=@PATH reads it from PATH, FILE= sends "
+                         "no text: the picture alone, or the file's image.prompt where it "
+                         "has one (repeatable)")
+    ob.add_argument("--pinfer", default=None,
+                    help="the engine binary (default: ./pinfer, else pinfer on the PATH)")
+    ob.add_argument("--reference-url", default=None, metavar="URL",
+                    help="for a page with no reference, ask this OpenAI-compatible endpoint "
+                         "(OpenRouter, a `pinfer serve`) for a draft, saved beside the page as "
+                         "PAGE.ref.md to correct. Nothing reaches the network without it")
+    ob.add_argument("--reference-model", default=None, metavar="NAME",
+                    help="the model that endpoint drafts with")
+    ob.add_argument("--reference-key-env", default=None, metavar="VAR",
+                    help="the environment variable holding that endpoint's API key")
+
     bb = sub.add_parser("bytebudget", help="where a .pnf's bytes go, and what decode reads")
     bb.add_argument("model")
 
@@ -427,6 +455,10 @@ def main(argv=None):
             bad |= template_check.run(a.model, a.hf_dir, a.pinfer, a.cases, think,
                                       a.effort, ref)
         return bad
+    if a.cmd == "ocrbench":
+        from . import ocrbench
+        return ocrbench.run(a.pages, a.models, a.out, a.task, a.prompt, a.pinfer,
+                            a.reference_url, a.reference_model, a.reference_key_env)
     if a.cmd == "bytebudget":
         from . import bytebudget
         return bytebudget.run(a.model)
