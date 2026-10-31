@@ -126,6 +126,7 @@
 .ocr-out { flex: 1; min-height: 0; overflow: auto; padding: .75rem 1.1rem 1rem; overflow-wrap: anywhere; }
 .ocr-out pre.src { margin: 0; white-space: pre-wrap; font: .8rem/1.55 var(--mono); color: var(--fg); }
 .ocr-out pre.src:empty { display: none; }
+.ocr-out .plain { white-space: pre-wrap; }   /* a text answer, its line breaks kept */
 /* a table while it is being written: the server holds it back to rewrite it
    as HTML, and sends what it holds as "held", shown dim until the table comes */
 .ocr-held { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px solid var(--line); color: var(--fg-3);
@@ -607,18 +608,26 @@ function summary(r) {
   return `<span class="ph${r.err ? " err" : ""}">${ph}${s.secs != null ? " · " + clock(s.secs * 1000) : ""}</span>` +
          `<span>${bits.join(" · ")}</span>`;
 }
-// A run's text in the view chosen: Rendered as the chat draws a reply, JSON
-// laid out once it parses, or a layout answer's list of blocks; Source as the
-// model wrote it. While it is written, a table the server holds back to
+// A run's text in the view chosen. Source is the answer as the model wrote
+// it; Rendered draws it by the form its task writes (core/ocr.h): Markdown as
+// the chat draws a reply, and a table too, which the server has made HTML;
+// JSON laid out once it parses; a formula (latex) typeset as display math once
+// it has all come, if KaTeX is there and can read it; and a layout answer as
+// its list of blocks. Plain text, a table in OTSL and a formula not typeset
+// show as written. While it is written, a table the server holds back to
 // rewrite shows dim after it, a row a line, until the table takes its place.
 function render(run, live) {
   if (view === "rendered" && lay) return drawList(live);
-  const out = $("out"), src = run.out.replace(/^\s+/, ""), json = !editing && task.out === "json";
-  if (view === "rendered" && !json) out.innerHTML = figs(rich(src, live), run);
-  else {
-    out.innerHTML = '<pre class="src"></pre>';
-    out.firstChild.textContent = view === "rendered" ? pretty(src) : src;
-  }
+  const out = $("out"), src = run.out.replace(/^\s+/, ""), kind = outOf(run);
+  // as written: source in a pre, plain text in a div, which reads as text does
+  const put = (tag, cls, text) => { out.innerHTML = `<${tag} class="${cls}"></${tag}>`; out.firstChild.textContent = text; };
+  const math = view === "rendered" && kind === "latex" && !live && typeset(src);
+  if (view === "source") put("pre", "src", src);
+  else if (kind === "json") put("pre", "src", pretty(src));
+  else if (kind === "text") put("div", "plain", src);
+  else if (math) out.innerHTML = math;
+  else if (kind === "latex" || kind === "table" && OTSL.test(src)) put("pre", "src", src);
+  else out.innerHTML = figs(rich(src, live), run);
   const h = live && run.held && document.createElement("div");
   if (h) { h.className = "ocr-held cursor"; h.textContent = run.held.replace(/<nl>/g, "<nl>\n"); out.append(h); }
   out.classList.toggle("cursor", live && !h);
@@ -626,6 +635,21 @@ function render(run, live) {
 function pretty(s) {
   try { return JSON.stringify(JSON.parse(s.slice(s.indexOf("{"), s.lastIndexOf("}") + 1)), null, 2); } catch { return s; }
 }
+// A formula, the whole of a latex answer, as display math: KaTeX's HTML, or
+// null where KaTeX is not there or cannot read all of it. The task asks for
+// the LaTeX alone, but the model may put it in delimiters (Xiaomi-OCR-0 writes
+// display math in \[..\], as in its card's dense-equations example), and a
+// span that is the whole answer comes out of them first.
+function typeset(src) {
+  if (!window.katex) return null;
+  const { out, found } = formulas(src, src.length);
+  const whole = found.length === 1 && !out.replace(/\uE000\d+\uE001/, "").trim();
+  return katexOf(whole ? found[0].body : src, true, "htmlAndMathml", true);
+}
+// OTSL's tags (core/otsl.c): a table in the model's own form, which a table
+// answer is when the Tables setting asks for it, and which only the server
+// draws
+const OTSL = /<(?:fcel|ecel|lcel|ucel|xcel|ched|rhed|srow|nl)>/;
 
 /* a layout answer */
 // A task whose out is "blocks" or "layout" answers with the page's layout:

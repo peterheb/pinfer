@@ -4148,7 +4148,12 @@ wrote them.
 request with nothing carried to the next. Pages, added, dropped or pasted, run down the
 side; the tasks make a bar; the prompt sent after the picture shows above it,
 and Edit makes it your own; and each page sits beside what was read off it,
-rendered (`kie`'s JSON laid out) or as source. Adding a page reads nothing:
+as source or rendered by the form its task writes: Markdown drawn, a formula
+(`formula`) as display math, `kie`'s JSON laid out, and plain text (`text`,
+`ask`) as written. KaTeX typesets the formulas when the page can fetch it from
+its CDN; with no network each shows as written, delimiters and all, as on a
+terminal. The page finds them by Pandoc's rule, so a spaced `$ x $` is text
+there. Adding a page reads nothing:
 Run reads the page shown, Run all every page. The page zooms and moves in its
 pane, by the wheel, a pinch, a double tap or a drag, and a region is a box
 drawn on it. On a phone the task, the page and what was read are tabs under a
