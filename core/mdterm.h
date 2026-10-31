@@ -82,21 +82,4 @@ void pn_md_init(pn_md *md, pn_md_write_fn write, void *user, unsigned flags);
 int  pn_md_feed(pn_md *md, const char *data, size_t n);
 int  pn_md_finish(pn_md *md);
 
-/* Whole UTF-8 characters out of pieces cut anywhere, ahead of the renderer
- * and of a pipe alike, as serve's sb_esc writes them. A token can be one byte
- * of a character, and a model can write such a byte with no character around
- * it (Xiaomi-OCR-0 did, once in the README's 840 budget-ladder runs): a lead
- * byte its continuations do not complete, and a continuation with no lead,
- * each become U+FFFD, while a character cut across pieces waits for its last
- * byte.
- *
- *   pn_u8 u = {0};
- *   n = pn_u8_fix(&u, piece, len, out);    out has room for 3 * (len + 4) bytes
- *   n = pn_u8_flush(&u, out);              at the end: a character never finished
- */
-typedef struct { unsigned char b[4]; int n, need; } pn_u8;
-
-size_t pn_u8_fix(pn_u8 *u, const char *s, size_t n, char *out);
-size_t pn_u8_flush(pn_u8 *u, char *out);
-
 #endif

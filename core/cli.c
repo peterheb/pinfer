@@ -26,6 +26,7 @@
 #include "chat_tools.h"   /* pn_str */
 #include "decide.h"
 #include "libm.h"
+#include "utf8.h"
 #include "os.h"
 
 #include <ctype.h>
@@ -48,7 +49,7 @@ static void on_sigint(int s) { (void)s; g_interrupt = 1; }
  * deciding whether it still fits on this line.
  *
  * Wrapping is off when stdout is not a terminal, so pipes and redirects get
- * exactly the bytes the model produced: pn_term_cols() says 0.
+ * the model's text with no break of ours in it: pn_term_cols() says 0.
  */
 
 /* Columns a codepoint occupies. One, except for the CJK and emoji ranges,
@@ -806,15 +807,39 @@ static void cap_answer(runner *r, const opts *o, const pn_ocr_task *t) {
     r->capped = o->n_given ? NULL : t;
 }
 
+/* A token as the listings show it (--show-top, logits, tokenize): a byte
+ * that is not part of a well-formed character as \xNN, so that a token
+ * holding part of one says which bytes it has, where U+FFFD would make all
+ * of them look alike. With `esc`, also tokenize's escapes for \n, \r, \t
+ * and \, which keep it one token to a line. A piece is at most 511 bytes
+ * (pn_tok_piece) and a byte at most four here. */
+#define SHOWN_MAX (4 * 512)
+static const char *tok_shown(pn_tokenizer *t, int32_t id, int esc, char *buf) {
+    const char *s = pn_tok_piece(t, id);
+    size_t n = strlen(s), o = 0;
+    for (size_t i = 0; i < n;) {
+        unsigned char c = (unsigned char)s[i];
+        int k = pn_utf8_char(s + i, n - i);
+        const char *e = !esc ? NULL : c == '\n' ? "\\n" : c == '\r' ? "\\r"
+                      : c == '\t' ? "\\t" : c == '\\' ? "\\\\" : NULL;
+        if (k < 0) { snprintf(buf + o, 5, "\\x%02x", c); o += 4; i++; }
+        else if (e) { memcpy(buf + o, e, 2); o += 2; i++; }
+        else { memcpy(buf + o, s + i, (size_t)k); o += (size_t)k; i += (size_t)k; }
+    }
+    buf[o] = 0;
+    return buf;
+}
+
 static void show_alternatives(runner *r, const float *logits) {
     int k = r->show_top;
     int32_t *idx = pn_alloc((size_t)k * sizeof(int32_t));
     float *lp = pn_alloc((size_t)k * sizeof(float));
+    char sh[SHOWN_MAX];
     pn_topk_logprobs(logits, r->m->vocab, k, idx, lp);
     fprintf(stderr, "\n    ");
     for (int i = 0; i < k && idx[i] >= 0; i++)
         fprintf(stderr, "%s%s %.3f", i ? " | " : "",
-                pn_tok_piece(r->m->tok, idx[i]), pn_expf(lp[i]));
+                tok_shown(r->m->tok, idx[i], 0, sh), pn_expf(lp[i]));
     fputc('\n', stderr);
     free(idx); free(lp);
 }
@@ -882,8 +907,11 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
     pn_md md;
     int md_open = 0;
     sink sk = { r, &wrp, &md, &md_open, 0 };
-    pn_u8 u8 = {0};                       /* whole characters only (core/mdterm.h) */
-    char fixed[3 * (sizeof piece + 4)];
+    /* Well-formed UTF-8 only, on a terminal and on a pipe: what is not
+     * becomes U+FFFD, as serve and transformers' decode write it, and a
+     * character cut across tokens comes out whole (core/utf8.h). */
+    pn_utf8 u8 = {0};
+    char fixed[3 * (sizeof piece + 1)];
     size_t nf;
     pn_otsl tb = {0};
     pn_otsl_init(&tb, sink_write, &sk);
@@ -899,8 +927,9 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
             if (!r->print || pn_tok_is_control(r->m->tok, tok[i])) continue;
             int kind = pn_gen_kind(g, i);
             /* A terminal gets the reasoning dimmed, a blank line where it ends
-             * and no markers at all. A pipe gets exactly the bytes the model
-             * produced, because that is what the tools downstream read. */
+             * and no markers at all. A pipe gets the text of every token the
+             * model wrote, markers and all, because that is what the tools
+             * downstream read. */
             if (r->dim) {
                 int think = kind == PN_TOK_THINK || kind == PN_TOK_FORCE;
                 /* the budget's own sentence: dim like the block, and italic so
@@ -933,7 +962,7 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
             if (len <= 0) continue;
             skip_ws = 0;
             sk.dimmed = dimmed;
-            nf = pn_u8_fix(&u8, pp, (size_t)len, fixed);
+            nf = pn_utf8_fix(&u8, pp, (size_t)len, fixed);
             if (r->tables && kind == PN_TOK_ANSWER) pn_otsl_feed(&tb, fixed, nf);
             else sink_write(&sk, fixed, nf);
         }
@@ -957,7 +986,7 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
         if (ids) memcpy(r->hist, ids, (size_t)n * sizeof *ids);
         r->hist_n = n;
     }
-    nf = pn_u8_flush(&u8, fixed);
+    nf = pn_utf8_flush(&u8, fixed);
     if (r->tables) pn_otsl_feed(&tb, fixed, nf);
     else sink_write(&sk, fixed, nf);
     pn_otsl_finish(&tb);                  /* a table line the stop cut short */
@@ -1004,8 +1033,8 @@ static int generate(runner *r, const int32_t *prompt, int n_prompt) {
 
 /* Markdown is rendered for a person reading a terminal, and only then: a
  * pipe, --raw (no template, so no reason to expect Markdown) and --json (a
- * value for a program) get the model's bytes untouched, as `serve` does. No
- * flag turns it off, because piping through cat already does that.
+ * value for a program) get the model's text, markup and all, as `serve`
+ * does. No flag turns it off, because piping through cat already does that.
  * NO_COLOR (no-color.org) and TERM=dumb still get the markup taken out,
  * just without escapes. */
 static int no_color(void) {
@@ -1925,11 +1954,18 @@ static int cmd_ppl(int argc, char **argv) {
 
 /* -------------------------------------------------------------- logits -- */
 
+/* A piece as the body of a JSON string. Part of a character is U+FFFD there,
+ * as serve writes a logprob's token and as the reference forwards in
+ * tools/pinfer_tools write their pieces, with decode("utf-8", "replace"). */
 static void json_str(const char *s) {
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        if (*p == '"' || *p == '\\') { putchar('\\'); putchar(*p); }
-        else if (*p >= 0x20) putchar(*p);
-        else printf("\\u%04x", *p);
+    for (size_t i = 0, n = strlen(s); i < n;) {
+        unsigned char c = (unsigned char)s[i];
+        int k = pn_utf8_char(s + i, n - i);
+        if (k < 0) fputs("\xef\xbf\xbd", stdout);
+        else if (c == '"' || c == '\\') { putchar('\\'); putchar(c); }
+        else if (c < 0x20) printf("\\u%04x", c);
+        else fwrite(s + i, 1, (size_t)k, stdout);
+        i += (size_t)(k < 0 ? -k : k);
     }
 }
 
@@ -1971,11 +2007,12 @@ static int parse_ids(const char *list, int32_t *out, int max) {
 static void print_top(pn_model *m, const float *logits, int k) {
     int32_t *idx = pn_alloc((size_t)k * sizeof(int32_t));
     float *lp = pn_alloc((size_t)k * sizeof(float));
+    char sh[SHOWN_MAX];
     pn_topk_logprobs(logits, m->vocab, k, idx, lp);
     printf("%8s  %-24s %10s %10s %8s\n", "id", "piece", "logit", "logprob", "p");
     for (int i = 0; i < k && idx[i] >= 0; i++)
         printf("%8d  %-24s %10.4f %10.4f %8.5f\n", idx[i],
-               pn_tok_piece(m->tok, idx[i]), logits[idx[i]], lp[i], pn_expf(lp[i]));
+               tok_shown(m->tok, idx[i], 0, sh), logits[idx[i]], lp[i], pn_expf(lp[i]));
     free(idx); free(lp);
 }
 
@@ -2145,17 +2182,10 @@ static int cmd_tokenize(int argc, char **argv) {
     int n = pn_tok_encode(m.tok, feed, -1, toks, 65536);
     /* encode counts every token even past the buffer, so print what fits */
     int shown = n < 65536 ? n : 65536;
+    char sh[SHOWN_MAX];
     for (int i = 0; i < shown; i++) {
         if (o.raw) { printf("%d\n", toks[i]); continue; }
-        printf("%6d  ", toks[i]);
-        for (const unsigned char *p = (const unsigned char *)pn_tok_piece(m.tok, toks[i]); *p; p++) {
-            if (*p == '\n') fputs("\\n", stdout);
-            else if (*p == '\r') fputs("\\r", stdout);
-            else if (*p == '\t') fputs("\\t", stdout);
-            else if (*p == '\\') fputs("\\\\", stdout);
-            else putchar(*p);
-        }
-        putchar('\n');
+        printf("%6d  %s\n", toks[i], tok_shown(m.tok, toks[i], 1, sh));
     }
     if (shown < n) fprintf(stderr, "pinfer: %d tokens, the first %d shown\n", n, shown);
     else fprintf(stderr, "pinfer: %d tokens\n", n);
@@ -2414,18 +2444,21 @@ static int cmd_rerank(int argc, char **argv) {
         }
         printf("%.4f  [%d]  ", hits[i].score, hits[i].idx);
         /* the text is there to recognise the document by: a hundred characters
-         * of it, on one line. The count is of characters, not bytes, so a cut
-         * never lands inside a UTF-8 sequence. */
-        const unsigned char *s = (const unsigned char *)o.inputs[hits[i].idx];
-        int shown = 0;
-        for (; *s && shown < 100; s++) {
-            if ((*s & 0xc0) != 0x80) shown++;
-            if (*s == '\n') fputs("\\n", stdout);
-            else if (*s == '\r') fputs("\\r", stdout);
-            else if (*s == '\t') fputs("\\t", stdout);
-            else putchar(*s);
+         * of it, on one line. The count is of whole characters, so a cut never
+         * lands inside one, and bytes that are not UTF-8 show as U+FFFD, as
+         * any text is shown (core/utf8.h). */
+        const char *s = o.inputs[hits[i].idx];
+        size_t len = strlen(s), at = 0;
+        for (int shown = 0; at < len && shown < 100; shown++) {
+            int k = pn_utf8_char(s + at, len - at);
+            if (k < 0) fputs("\xef\xbf\xbd", stdout);
+            else if (s[at] == '\n') fputs("\\n", stdout);
+            else if (s[at] == '\r') fputs("\\r", stdout);
+            else if (s[at] == '\t') fputs("\\t", stdout);
+            else fwrite(s + at, 1, (size_t)k, stdout);
+            at += (size_t)(k < 0 ? -k : k);
         }
-        if (*s) fputs("...", stdout);
+        if (at < len) fputs("...", stdout);
         putchar('\n');
     }
     fprintf(stderr, "pinfer: %d document%s, %d tokens (%d fed), %.1f ms\n",
