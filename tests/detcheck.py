@@ -108,6 +108,44 @@ def ask(url, prompt):
             for e in ch["logprobs"]["content"]]
 
 
+# A token can hold part of a character: SmolLM2 and Granite cut Japanese
+# characters into parts (58 and 18 of the tokens and alternatives the two
+# answers below give, on the desktop; Qwen3.5 0, as it holds them whole). Its text in a log-prob is its bytes as Python's
+# decode("utf-8", "backslashreplace") gives them, a stray byte as \xNN
+# (core/serve.c, sb_tok), so /v1/completions' top_logprobs, an object keyed
+# by token, never holds a key twice, as it did when every part was U+FFFD.
+JP = "Translate to Japanese: I live in Tokyo. Japanese:"
+
+
+def token_text(url):
+    """(objects with a key twice, tokens whose text is not their bytes', the
+    partial tokens seen), over one completion and one chat answer to JP."""
+    def post(path, body):
+        r = urllib.request.Request(url + path, data=json.dumps(body).encode(),
+                                   headers={"Content-Type": "application/json"})
+        return urllib.request.urlopen(r, timeout=900).read()
+    twice = []
+
+    def pairs(kv):
+        keys = [k for k, _ in kv]
+        if len(set(keys)) != len(keys):
+            twice.append(keys)
+        return dict(kv)
+    json.loads(post("/v1/completions", {"prompt": JP, "max_tokens": 12, "temperature": 0,
+                                        "logprobs": 5}), object_pairs_hook=pairs)
+    ch = json.loads(post("/v1/chat/completions", {
+        "messages": [{"role": "user", "content": JP}], "max_tokens": 12, "temperature": 0,
+        "logprobs": True, "top_logprobs": 5}))["choices"][0]
+    wrong, partial = [], 0
+    for e in ch["logprobs"]["content"]:
+        for t in [e] + e["top_logprobs"]:
+            text = bytes(t["bytes"]).decode("utf-8", "backslashreplace")
+            if t["token"] != text:
+                wrong.append((t["token"], t["bytes"]))
+            partial += text != bytes(t["bytes"]).decode("utf-8", "replace")
+    return twice, wrong, partial
+
+
 def kept(errpath, n):
     """(kept, prompt) from the server's log line for request n (1-based). The
     line is written after the reply goes out, so wait for it by number, as
@@ -144,11 +182,16 @@ def serve_runs(pinfer, model):
         b2 = ask(url, B)
         kept_warm = kept(errpath, 2)
         kept_b = kept(errpath, 3)
+        twice, wrong, partial = token_text(url)
     finally:
         srv.terminate()
         srv.wait()
         err.close()
         os.unlink(errpath)
+    if twice or wrong:
+        fail(model + " serve", "log-prob tokens: %d objects hold a key twice (%r), and %d tokens"
+             " are not their bytes' text (%r)" % (len(twice), twice[:1], len(wrong), wrong[:2]))
+        return
     # B after A keeps nothing on a model that cannot rewind past its snapshot
     # (LFM2.5's conv state): then it is a cold request, which still has to agree
     if not kept_warm[1] or kept_warm[0] == 0:
@@ -162,8 +205,9 @@ def serve_runs(pinfer, model):
                  % (i, len(x), x[i][:2] if i < len(x) else None, y[i][:2] if i < len(y) else None))
             return
     print("ok   %s: A cold, warm (kept %d of %d) and after B, and B after A (kept %d of %d) and"
-          " from near the start agree on %d tokens, top 5 logprobs"
-          % (model, kept_warm[0], kept_warm[1], kept_b[0], kept_b[1], len(a1)))
+          " from near the start agree on %d tokens, top 5 logprobs; each token's text is its"
+          " bytes', %d of them part of a character, and no top_logprobs holds a key twice"
+          % (model, kept_warm[0], kept_warm[1], kept_b[0], kept_b[1], len(a1), partial))
 
 
 def main():

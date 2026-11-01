@@ -1493,10 +1493,15 @@ recommended practice, and what Python's `bytes.decode("utf-8", "replace")`
 writes, so it is what transformers' decode prints for the same tokens
 (`core/utf8.c`). A character cut across tokens waits for its last byte and
 comes out whole, and one the end of the answer cuts off is one U+FFFD, in a
-stream as in a whole reply. A logprob's `bytes` keep the token's own. The
-token listings (`tokenize`, the `logits` table, `--show-top`) show a byte
-that is part of no character as `\xNN`, which says which part of one a token
-holds, and `logits --json` writes U+FFFD, as the server's logprobs do.
+stream as in a whole reply. A token on its own is another matter: the
+token listings (`tokenize`, the `logits` table, `--show-top`), `logits
+--json` and the server's logprobs show a byte that is part of no character
+as `\xNN`, as Python's `decode("utf-8", "backslashreplace")` does and as
+OpenAI's logprobs show one (an emoji cut across two tokens is
+`\xf0\x9f\x92`, then `\x99`). That says which part of a character a
+token holds, and keeps two parts of one apart as keys of `/v1/completions`'
+`top_logprobs`; U+FFFD made them one key, given twice. A logprob's `bytes`
+keep the token's own.
 `tests/utf8check.c` holds the pass to Python's decode on the standard's own
 example, every kind of ill-formed byte, every pair of bytes and every string
 of up to four from the edges of each byte range, read whole, in two pieces

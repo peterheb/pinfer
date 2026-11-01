@@ -1974,18 +1974,20 @@ static int cmd_ppl(int argc, char **argv) {
 
 /* -------------------------------------------------------------- logits -- */
 
-/* A piece as the body of a JSON string. Part of a character is U+FFFD there,
- * as serve writes a logprob's token and as the reference forwards in
- * tools/pinfer_tools write their pieces, with decode("utf-8", "replace"). */
+/* A piece as the body of a JSON string, a byte that is part of no
+ * well-formed character as \xNN: Python's decode("utf-8",
+ * "backslashreplace"), as serve writes a logprob's token (core/serve.c,
+ * sb_tok) and the listings show one. Nothing else here gives a token's
+ * bytes, and U+FFFD would make every part of a character look alike. */
 static void json_str(const char *s) {
     for (size_t i = 0, n = strlen(s); i < n;) {
         unsigned char c = (unsigned char)s[i];
         int k = pn_utf8_char(s + i, n - i);
-        if (k < 0) fputs("\xef\xbf\xbd", stdout);
-        else if (c == '"' || c == '\\') { putchar('\\'); putchar(c); }
+        if (k < 0) { printf("\\\\x%02x", c); i++; continue; }
+        if (c == '"' || c == '\\') { putchar('\\'); putchar(c); }
         else if (c < 0x20) printf("\\u%04x", c);
         else fwrite(s + i, 1, (size_t)k, stdout);
-        i += (size_t)(k < 0 ? -k : k);
+        i += (size_t)k;
     }
 }
 
