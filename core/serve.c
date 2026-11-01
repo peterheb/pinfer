@@ -463,11 +463,26 @@ static int piece_of(pn_model *m, int32_t tok, char *buf, int n) {
     return len > 0 ? len : 0;
 }
 
+/* A token's text in a log-prob, the body of a JSON string: a byte that is
+ * part of no well-formed character as \xNN, which is what Python's
+ * bytes.decode("utf-8", "backslashreplace") writes and how OpenAI's logprobs
+ * show one (an emoji cut across two tokens is "\xf0\x9f\x92", then "\x99"),
+ * as the command line's token listings do. U+FFFD would make every part of
+ * a character look alike, so that /v1/completions' top_logprobs, an object
+ * keyed by token, held one key twice; "bytes" keeps the token's own. */
+static void sb_tok(sbuf *b, const char *s, size_t n) {
+    for (size_t i = 0; i < n;) {
+        int k = pn_utf8_char(s + i, n - i);
+        if (k < 0) { sb_printf(b, "\\\\x%02x", (unsigned char)s[i]); i++; }
+        else { sb_esc(b, s + i, (size_t)k); i += (size_t)k; }
+    }
+}
+
 /* "token", "logprob", "bytes": the fields of every chat-shaped log-prob. */
 static void lp_fields(sbuf *o, pn_model *m, int32_t tok, float logp) {
     char pc[512];
     int len = piece_of(m, tok, pc, sizeof pc);
-    sb_puts(o, "\"token\":\"");     sb_esc(o, pc, (size_t)len);
+    sb_puts(o, "\"token\":\"");     sb_tok(o, pc, (size_t)len);
     sb_puts(o, "\",\"logprob\":");  sb_num(o, logp);
     sb_puts(o, ",\"bytes\":[");
     for (int i = 0; i < len; i++) sb_printf(o, "%s%u", i ? "," : "", (unsigned char)pc[i]);
@@ -498,7 +513,7 @@ static void lp_add(lpacc *a, pn_model *m, int32_t tok, const float *logits, int 
     char pc[512];
     int len = piece_of(m, tok, pc, sizeof pc);
     sb_puts(&a->tok, a->tok.n ? ",\"" : "\"");
-    sb_esc(&a->tok, pc, (size_t)len);
+    sb_tok(&a->tok, pc, (size_t)len);
     sb_puts(&a->tok, "\"");
     sb_printf(&a->off, "%s%zu", a->off.n ? "," : "", a->text_off);
     /* offsets index the text the caller sent, which the injected BOS and any
@@ -515,7 +530,7 @@ static void lp_add(lpacc *a, pn_model *m, int32_t tok, const float *logits, int 
     for (int i = 0; i < k; i++) {
         len = piece_of(m, idx[i], pc, sizeof pc);
         sb_puts(&a->top, i ? ",\"" : "\"");
-        sb_esc(&a->top, pc, (size_t)len);
+        sb_tok(&a->top, pc, (size_t)len);
         sb_puts(&a->top, "\":");
         sb_num(&a->top, alt[i]);
     }
