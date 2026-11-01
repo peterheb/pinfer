@@ -301,6 +301,11 @@ int pn_ocr_max_tokens(const pn_ocr_task *t) {
  *   OvisOCR3, 2304, 70 pages         65.6  82.6  83.3   -16.9 (t 4.13)  -0.7 (t 1.13)
  *   LightOnOCR-3, 4096, 70 pages     73.1  87.4  87.6   -14.4 (t 4.26)  -0.1 (t 0.34)
  *
+ * The engine's own enlargement, one resample from the small page (this
+ * rule), scores as "up" does: on the 70, Xiaomi-OCR-0 87.3 against 87.5 (t
+ * 1.00) and LightOnOCR-3 87.2 against 87.4 (t 0.57), and a 2048-px page's
+ * answer is the same byte for byte (5 pages, both files).
+ *
  * Long tiny text loses most: 53.4 small and 93.7 up on Xiaomi-OCR-0. Small
  * pages run away more as well: 6 and 4 of OvisOCR3's and LightOnOCR-3's 70
  * small answers reach the 6144 cap, where their longest up answers end at

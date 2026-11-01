@@ -4324,6 +4324,13 @@ and LightOnOCR-3 on 70 of the pages, ten from each test file:
 | OvisOCR3, 2304, 70 pages | 65.6 | 82.6 | 83.3 | −16.9, t 4.13 | −0.7, t 1.13 |
 | LightOnOCR-3, 4096, 70 pages | 73.1 | 87.4 | 87.6 | −14.4, t 4.26 | −0.1, t 0.34 |
 
+The same 1024-px pages sent to this engine, which enlarges them itself, in
+one resample, score the same as the copies enlarged beforehand. On the 70
+pages, without headers and footers, Xiaomi-OCR-0 scores 87.3 against 87.5
+(t 1.00) and LightOnOCR-3 87.2 against 87.4 (t 0.57). A 2048-px page goes
+through it byte for byte as before: the answers on 5 such pages are
+identical in both files.
+
 Long tiny text goes first again (53.4 at 1024 px against 93.7 enlarged, on
 Xiaomi-OCR-0), and a small page runs away more: 6 of OvisOCR3's 70 answers
 and 4 of LightOnOCR-3's reached the 6144-token cap at 1024 px, where their
