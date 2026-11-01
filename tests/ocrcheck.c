@@ -11,8 +11,9 @@
  * no text runs, whose out decides how a terminal shows it; each kind's cap
  * on an answer, and the task a request to serve asks for, whose cap its
  * answer gets when it names none: the one it names, "task", and else its
- * one turn's, a picture with no text, which is what the command line makes
- * of the same prompt and picture; and last the floor, which requests
+ * one turn's, the file's own task for one picture whatever its text, which
+ * is what the command line makes of the same prompt and picture; and last
+ * the floor, which requests
  * enlarge a small page, toward 2048 px by 4x at the most, and the grid that
  * gives under each file's budget.
  *
@@ -898,10 +899,11 @@ static void asked_free(const char *name, const pn_ocr *o, char *msgs, const char
 #define TABLE "Parse the table in the image into OTSL."
 
 /* The task a request to serve asks for, whose cap its answer gets when it
- * names no max_tokens: the picture alone, sent with no text part or empty
- * ones, which is image.prompt's task or the one that sends the picture
- * alone; and no task for any text, a task's prompt word for word among it,
- * nor for a conversation, two pictures or none. */
+ * names no max_tokens: one picture is the file's own task for a page,
+ * image.prompt's or the one that sends the picture alone, with no text,
+ * empty text or any text at all, a task's prompt word for word among it,
+ * and wherever the text parts are; and no task for a conversation, two
+ * pictures or none. */
 static void asked(void) {
     pn_ocr o;
     char why[256];
@@ -919,53 +921,59 @@ static void asked(void) {
     asked_case("no role", &o, "[{\"content\":[" PIC "]}]", XIAOMI_DOC, doc);
     asked_case("a picture as a bare image_url", &o, "[{\"role\":\"user\",\"content\":[{\"image_url\":\"data:,\"}]}]",
                XIAOMI_DOC, doc);
-    asked_free("Table's prompt word for word", &o, page_turn("", TABLE, ""), XIAOMI_DOC, NULL);
-    asked_free("Document's prompt, image.prompt itself", &o, page_turn("", XIAOMI_DOC, ""), XIAOMI_DOC, NULL);
-    asked_case("Table's prompt first", &o, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" TABLE
-               "\"}," PIC "]}]", XIAOMI_DOC, NULL);
-    asked_case("Table's prompt in two parts", &o, "[{\"role\":\"user\",\"content\":[" PIC ",{\"type\":\"text\","
-               "\"text\":\"Parse the table \"},{\"type\":\"text\",\"text\":\"in the image into OTSL.\"}]}]",
-               XIAOMI_DOC, NULL);
+    asked_free("words of the client's own", &o, page_turn("", "Read this page.", ""), XIAOMI_DOC, doc);
+    asked_free("Table's prompt word for word, a region task's", &o, page_turn("", TABLE, ""), XIAOMI_DOC, doc);
+    asked_free("Document's prompt, image.prompt itself", &o, page_turn("", XIAOMI_DOC, ""), XIAOMI_DOC, doc);
+    asked_case("the text first", &o, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Read it.\"},"
+               PIC "]}]", XIAOMI_DOC, doc);
+    asked_case("text in two parts", &o, "[{\"role\":\"user\",\"content\":[" PIC ",{\"type\":\"text\","
+               "\"text\":\"Read \"},{\"type\":\"text\",\"text\":\"it.\"}]}]", XIAOMI_DOC, doc);
     asked_case("an empty part and a space", &o, "[{\"role\":\"user\",\"content\":[" PIC ",{\"type\":\"text\","
-               "\"text\":\"\"},{\"type\":\"text\",\"text\":\" \"}]}]", XIAOMI_DOC, NULL);
-    asked_free("words of the client's own", &o, page_turn("", "Read this page.", ""), XIAOMI_DOC, NULL);
+               "\"text\":\"\"},{\"type\":\"text\",\"text\":\" \"}]}]", XIAOMI_DOC, doc);
     asked_free("kie's fields filled", &o, page_turn("", "Extract key information in the image\n\nPlease "
                "output the key information in JSON format according to the following schema:\n{\n    "
-               "\"date\": \"\"\n}", ""), XIAOMI_DOC, NULL);
+               "\"date\": \"\"\n}", ""), XIAOMI_DOC, doc);
+    asked_free("words, no image.prompt and no task for a picture alone", &o, page_turn("", "Read it.", ""), NULL,
+               NULL);
     asked_case("two pictures", &o, "[{\"role\":\"user\",\"content\":[" PIC "," PIC "]}]", XIAOMI_DOC, NULL);
+    asked_case("two pictures and words", &o, "[{\"role\":\"user\",\"content\":[" PIC "," PIC ",{\"type\":\"text\","
+               "\"text\":\"Read them.\"}]}]", XIAOMI_DOC, NULL);
     asked_case("no picture, a string", &o, "[{\"role\":\"user\",\"content\":\"" TABLE "\"}]", XIAOMI_DOC, NULL);
     asked_case("no picture, an empty string", &o, "[{\"role\":\"user\",\"content\":\"\"}]", XIAOMI_DOC, NULL);
     asked_case("no picture, an empty part", &o, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":"
                "\"\"}]}]", XIAOMI_DOC, NULL);
     asked_free("a conversation", &o, page_turn("{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"assistant\","
-               "\"content\":\"Hello.\"},", NULL, ""), XIAOMI_DOC, NULL);
+               "\"content\":\"Hello.\"},", "Read it.", ""), XIAOMI_DOC, NULL);
     asked_free("a user turn before it", &o, page_turn("{\"role\":\"user\",\"content\":\"Hi\"},", NULL, ""),
                XIAOMI_DOC, NULL);
     asked_free("an answer after it", &o, page_turn("", NULL, ",{\"role\":\"assistant\",\"content\":\"<fcel>\"}"),
                XIAOMI_DOC, NULL);
-    asked_free("a tool's turn", &o, page_turn("", NULL, ",{\"role\":\"tool\",\"content\":\"x\"}"), XIAOMI_DOC, NULL);
+    asked_free("a tool's turn", &o, page_turn("", "Read it.", ",{\"role\":\"tool\",\"content\":\"x\"}"), XIAOMI_DOC,
+               NULL);
     asked_case("a message that is no object", &o, "[3]", XIAOMI_DOC, NULL);
     asked_case("no messages", &o, "[]", XIAOMI_DOC, NULL);
     asked_case("messages that are no list", &o, "{\"role\":\"user\"}", XIAOMI_DOC, NULL);
     asked_free("no tasks", NULL, page_turn("", NULL, ""), XIAOMI_DOC, NULL);
     pn_ocr_free(&o);
 
-    /* LightOnOCR-3's file has no image.prompt: a picture alone, or with
-     * empty text, is its document task, and its grounding prompt sent as
-     * text is the client's */
+    /* LightOnOCR-3's file has no image.prompt: one picture is its document
+     * task, the one that sends the picture alone, whatever the text, its
+     * grounding prompt as text among it (--task layout names that one) */
     if (pn_ocr_parse(LIGHTON, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
     asked_free("LightOn's picture alone", &o, page_turn("", NULL, ""), NULL, pn_ocr_find(&o, "document"));
     asked_free("LightOn's picture and empty text", &o, page_turn("", "", ""), NULL, pn_ocr_find(&o, "document"));
-    asked_free("LightOn's grounding prompt", &o, page_turn("", "grounding", ""), NULL, NULL);
+    asked_free("LightOn's grounding prompt as text", &o, page_turn("", "grounding", ""), NULL,
+               pn_ocr_find(&o, "document"));
     pn_ocr_free(&o);
 
     char *ovis = ovis_list();
     if (pn_ocr_parse(ovis, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); free(ovis); return; }
-    asked_free("Ovis's picture alone", &o, page_turn("", NULL, ""), OVIS_MARKDOWN, pn_ocr_find(&o, "document"));
+    const pn_ocr_task *ovis_doc = pn_ocr_find(&o, "document");
+    asked_free("Ovis's picture alone", &o, page_turn("", NULL, ""), OVIS_MARKDOWN, ovis_doc);
     asked_free("Ovis's Markdown prompt, image.prompt itself", &o, page_turn("", OVIS_MARKDOWN, ""), OVIS_MARKDOWN,
-               NULL);
-    asked_free("Ovis's layout prompt", &o, page_turn("", OVIS_STRUCTURED, ""), OVIS_MARKDOWN, NULL);
-    asked_free("Ovis's boxes prompt", &o, page_turn("", OVIS_LAYOUT, ""), OVIS_MARKDOWN, NULL);
+               ovis_doc);
+    asked_free("Ovis's layout prompt as text", &o, page_turn("", OVIS_STRUCTURED, ""), OVIS_MARKDOWN, ovis_doc);
+    asked_free("Ovis's boxes prompt as text", &o, page_turn("", OVIS_LAYOUT, ""), OVIS_MARKDOWN, ovis_doc);
     pn_ocr_free(&o);
     free(ovis);
 }
@@ -1037,13 +1045,17 @@ static void named(void) {
                  strdup("{\"task\":\"document\",\"prompt\":\"Read it.\"}"), doc, NULL);
     request_case("null names none: the picture alone", &o, X, request("null", "", page_turn("", NULL, "")), doc, NULL);
     request_case("null names none: Document's prompt, the client's text", &o, X,
-                 request("null", "", page_turn("", XIAOMI_DOC, "")), NULL, NULL);
+                 request("null", "", page_turn("", XIAOMI_DOC, "")), doc, NULL);
     request_case("null names none: words of the client's own", &o, X, request("null", "", page_turn("", "Read this.",
-                 "")), NULL, NULL);
+                 "")), doc, NULL);
     request_case("no name: Document's prompt, the client's text", &o, X, request(NULL, "", page_turn("", XIAOMI_DOC,
-                 "")), NULL, NULL);
-    request_case("no name: kie's fields filled", &o, X, request(NULL, "", page_turn("", KIE_DATE, "")), NULL, NULL);
+                 "")), doc, NULL);
+    request_case("no name: kie's fields filled, the file's own task", &o, X, request(NULL, "", page_turn("",
+                 KIE_DATE, "")), doc, NULL);
     request_case("no name: the picture alone", &o, X, request(NULL, "", page_turn("", NULL, "")), doc, NULL);
+    request_case("no name: words in a conversation", &o, X, request(NULL, "", page_turn("{\"role\":\"user\","
+                 "\"content\":\"Hi\"},{\"role\":\"assistant\",\"content\":\"Hello.\"},", "Read this.", "")), NULL,
+                 NULL);
     const char *list = "; its tasks are document, text, table, formula, kie, ask";
     char want[256];
     snprintf(want, sizeof want, "Xiaomi-OCR-0 has no task chart%s", list);
@@ -1076,9 +1088,9 @@ static void named(void) {
 }
 
 /* The command line's prompt and --image as one user turn to serve: what
- * pn_ocr_turn makes of `pictures` and `text` (NULL for none) is `want`, and
- * so is what pn_ocr_asked makes of the same turn as a request's messages,
- * the pictures first and the text one part. */
+ * pn_ocr_turn makes of `pictures` is `want`, whatever `text` is (NULL for
+ * none), and so is what pn_ocr_asked makes of the same turn as a request's
+ * messages, the pictures first and the text one part. */
 static void turn_case(const char *what, const pn_ocr *o, int pictures, const char *text, const char *image_prompt,
                       const pn_ocr_task *want) {
     pn_str s = {0};
@@ -1093,7 +1105,7 @@ static void turn_case(const char *what, const pn_ocr *o, int pictures, const cha
     pn_json_doc d = {0};
     g_n++;
     if (pn_json_parse(&d, s.p, 1) < 0) { g_bad++; printf("FAIL turn %s: not JSON\n", what); pn_json_free(&d); return; }
-    const pn_ocr_task *cli = pn_ocr_turn(o, pictures, text, image_prompt);
+    const pn_ocr_task *cli = pn_ocr_turn(o, pictures, image_prompt);
     const pn_ocr_task *served = pn_ocr_asked(o, &d, pn_json_root(&d), image_prompt);
     if (cli != want || served != want) {
         g_bad++;
@@ -1103,48 +1115,50 @@ static void turn_case(const char *what, const pn_ocr *o, int pictures, const cha
     pn_json_free(&d);
 }
 
-/* A prompt is the client's own and no task, on the command line as the
- * same request is to serve: Document's prompt word for word from --file, as
- * a bake sends it, and it with a newline after it; a region task's; kie's
- * as the file has it, {fields} and all, or filled in; words of the
- * client's own, a space among them. With one picture an empty prompt, or
- * none, is the picture alone: the file's image.prompt's task, or the one
- * that sends the picture alone. Two pictures or none are no task either
- * way. */
+/* One picture is the file's own task for a page, on the command line as
+ * the same request is to serve, with any prompt or none: Document's prompt
+ * word for word from --file, as a bake sends it, and it with a newline
+ * after it; a region task's; kie's as the file has it, {fields} and all, or
+ * filled in; words of the client's own, a space among them; an empty
+ * prompt. That task is image.prompt's, or the one that sends the picture
+ * alone. Two pictures or none are no task, with a prompt or without. */
 static void turns(void) {
     pn_ocr o;
     char why[256];
     if (pn_ocr_parse(XIAOMI, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
     const pn_ocr_task *doc = pn_ocr_find(&o, "document");
-    turn_case("Document's prompt, image.prompt itself", &o, 1, XIAOMI_DOC, XIAOMI_DOC, NULL);
-    turn_case("Document's prompt and a newline, as a file may end", &o, 1, XIAOMI_DOC "\n", XIAOMI_DOC, NULL);
-    turn_case("Table's prompt, a region task's", &o, 1, TABLE, XIAOMI_DOC, NULL);
+    turn_case("Document's prompt, image.prompt itself", &o, 1, XIAOMI_DOC, XIAOMI_DOC, doc);
+    turn_case("Document's prompt and a newline, as a file may end", &o, 1, XIAOMI_DOC "\n", XIAOMI_DOC, doc);
+    turn_case("Table's prompt, a region task's", &o, 1, TABLE, XIAOMI_DOC, doc);
     turn_case("kie's prompt as the file has it, {fields} and all", &o, 1, pn_ocr_find(&o, "kie")->prompt, XIAOMI_DOC,
-              NULL);
+              doc);
     turn_case("kie's fields filled", &o, 1, "Extract key information in the image\n\nPlease output the key "
               "information in JSON format according to the following schema:\n{\n    \"date\": \"\"\n}", XIAOMI_DOC,
-              NULL);
-    turn_case("words of the client's own", &o, 1, "What is this?", XIAOMI_DOC, NULL);
-    turn_case("a space", &o, 1, " ", XIAOMI_DOC, NULL);
-    turn_case("Document's prompt, two pictures", &o, 2, XIAOMI_DOC, XIAOMI_DOC, NULL);
-    turn_case("Document's prompt, no picture", &o, 0, XIAOMI_DOC, XIAOMI_DOC, NULL);
+              doc);
+    turn_case("words of the client's own", &o, 1, "What is this?", XIAOMI_DOC, doc);
+    turn_case("a space", &o, 1, " ", XIAOMI_DOC, doc);
     turn_case("an empty prompt, image.prompt's task", &o, 1, "", XIAOMI_DOC, doc);
     turn_case("no prompt, image.prompt's task", &o, 1, NULL, XIAOMI_DOC, doc);
+    turn_case("words, no image.prompt and no task for a picture alone", &o, 1, "What is this?", NULL, NULL);
+    turn_case("Document's prompt, two pictures", &o, 2, XIAOMI_DOC, XIAOMI_DOC, NULL);
     turn_case("an empty prompt, two pictures", &o, 2, "", XIAOMI_DOC, NULL);
+    turn_case("Document's prompt, no picture", &o, 0, XIAOMI_DOC, XIAOMI_DOC, NULL);
     turn_case("no prompt, no picture", &o, 0, NULL, XIAOMI_DOC, NULL);
     pn_ocr_free(&o);
 
     if (pn_ocr_parse(LIGHTON, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
-    turn_case("LightOn's empty prompt, the picture alone", &o, 1, "", NULL, pn_ocr_find(&o, "document"));
-    turn_case("LightOn's no prompt, the picture alone", &o, 1, NULL, NULL, pn_ocr_find(&o, "document"));
-    turn_case("LightOn's grounding prompt", &o, 1, "grounding", NULL, NULL);
+    const pn_ocr_task *lighton_doc = pn_ocr_find(&o, "document");
+    turn_case("LightOn's empty prompt, the picture alone", &o, 1, "", NULL, lighton_doc);
+    turn_case("LightOn's no prompt, the picture alone", &o, 1, NULL, NULL, lighton_doc);
+    turn_case("LightOn's grounding prompt as text", &o, 1, "grounding", NULL, lighton_doc);
     pn_ocr_free(&o);
 
     char *ovis = ovis_list();
     if (pn_ocr_parse(ovis, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); free(ovis); return; }
-    turn_case("Ovis's no prompt, image.prompt's task", &o, 1, NULL, OVIS_MARKDOWN, pn_ocr_find(&o, "document"));
-    turn_case("Ovis's Markdown prompt, image.prompt itself", &o, 1, OVIS_MARKDOWN, OVIS_MARKDOWN, NULL);
-    turn_case("Ovis's layout prompt", &o, 1, OVIS_STRUCTURED, OVIS_MARKDOWN, NULL);
+    const pn_ocr_task *ovis_doc = pn_ocr_find(&o, "document");
+    turn_case("Ovis's no prompt, image.prompt's task", &o, 1, NULL, OVIS_MARKDOWN, ovis_doc);
+    turn_case("Ovis's Markdown prompt, image.prompt itself", &o, 1, OVIS_MARKDOWN, OVIS_MARKDOWN, ovis_doc);
+    turn_case("Ovis's layout prompt as text", &o, 1, OVIS_STRUCTURED, OVIS_MARKDOWN, ovis_doc);
     pn_ocr_free(&o);
     free(ovis);
 }
@@ -1173,10 +1187,11 @@ static void edge_case(const char *name, const pn_ocr *o, char *msgs, const char 
 }
 
 /* Which requests enlarge a small page: the ones pn_ocr_asked resolves to a
- * task whose input is a page, the picture alone, and the command line's
- * --task for such a task. Not a region, not text of the client's own (a
- * task's prompt word for word is that, and a slot the client filled), not a
- * conversation. */
+ * task whose input is a page, which is one picture with any text or none,
+ * and the command line's --task for such a task. Not a region task named,
+ * not a conversation, and not where the file has no task for a page alone;
+ * a region task's prompt sent as text is the client's words, and enlarges as
+ * any words do. */
 static void floor_requests(void) {
     pn_ocr o;
     char why[256];
@@ -1197,15 +1212,14 @@ static void floor_requests(void) {
     edge_case("a picture and empty text", &o, page_turn("", "", ""), XIAOMI_DOC, 1);
     edge_case("after a system turn", &o, page_turn("{\"role\":\"system\",\"content\":\"Be exact.\"},",
               NULL, ""), XIAOMI_DOC, 1);
-    edge_case("Document's prompt, the client's text", &o, page_turn("", XIAOMI_DOC, ""), XIAOMI_DOC, 0);
-    edge_case("a table, a region", &o, page_turn("", TABLE, ""), XIAOMI_DOC, 0);
-    edge_case("a formula, a region", &o, page_turn("", "Identify the formula in the image and represent "
-              "it using LATEX format.", ""), XIAOMI_DOC, 0);
+    edge_case("Document's prompt, the client's text", &o, page_turn("", XIAOMI_DOC, ""), XIAOMI_DOC, 1);
+    edge_case("Table's prompt, the client's text", &o, page_turn("", TABLE, ""), XIAOMI_DOC, 1);
     edge_case("kie's fields filled, the client's words", &o, page_turn("", "Extract key information in "
               "the image\n\nPlease output the key information in JSON format according to the following "
-              "schema:\n{\n    \"date\": \"\"\n}", ""), XIAOMI_DOC, 0);
-    edge_case("a question, the client's words", &o, page_turn("", "What is the total?", ""), XIAOMI_DOC, 0);
+              "schema:\n{\n    \"date\": \"\"\n}", ""), XIAOMI_DOC, 1);
+    edge_case("a question, the client's words", &o, page_turn("", "What is the total?", ""), XIAOMI_DOC, 1);
     edge_case("a page alone, no image.prompt", &o, page_turn("", NULL, ""), NULL, 0);
+    edge_case("words, no image.prompt", &o, page_turn("", "What is the total?", ""), NULL, 0);
     edge_case("a conversation", &o, page_turn("{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":"
               "\"assistant\",\"content\":\"Hello.\"},", XIAOMI_DOC, ""), XIAOMI_DOC, 0);
     edge_case("no tasks", NULL, page_turn("", XIAOMI_DOC, ""), XIAOMI_DOC, 0);
@@ -1214,14 +1228,14 @@ static void floor_requests(void) {
     if (pn_ocr_parse(LIGHTON, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
     edge_case("LightOn's picture alone", &o, page_turn("", NULL, ""), NULL, 1);
     edge_case("LightOn's picture and empty text", &o, page_turn("", "", ""), NULL, 1);
-    edge_case("LightOn's grounding prompt, the client's text", &o, page_turn("", "grounding", ""), NULL, 0);
+    edge_case("LightOn's grounding prompt, the client's text", &o, page_turn("", "grounding", ""), NULL, 1);
     pn_ocr_free(&o);
 
     char *ovis = ovis_list();
     if (pn_ocr_parse(ovis, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); free(ovis); return; }
     edge_case("Ovis's picture alone", &o, page_turn("", NULL, ""), OVIS_MARKDOWN, 1);
-    edge_case("Ovis's layout prompt, the client's text", &o, page_turn("", OVIS_STRUCTURED, ""), OVIS_MARKDOWN, 0);
-    edge_case("Ovis's boxes prompt, the client's text", &o, page_turn("", OVIS_LAYOUT, ""), OVIS_MARKDOWN, 0);
+    edge_case("Ovis's layout prompt, the client's text", &o, page_turn("", OVIS_STRUCTURED, ""), OVIS_MARKDOWN, 1);
+    edge_case("Ovis's boxes prompt, the client's text", &o, page_turn("", OVIS_LAYOUT, ""), OVIS_MARKDOWN, 1);
     pn_ocr_free(&o);
     free(ovis);
 

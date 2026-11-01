@@ -233,6 +233,7 @@ typedef struct {
     int   top, all, json, verbose, think_budget, draft;
     int   dims;                       /* embed: keep the first D components */
     int   image_tokens;               /* the most tokens one image becomes; 0 = the file's */
+    int   no_enlarge;                 /* --no-enlarge: every picture at its own size */
     /* `embed` takes a list of inputs where every other command takes one
      * prompt, so its bare words are collected instead of being an error. */
     const char **inputs;
@@ -334,16 +335,17 @@ static void usage(void) {
 "  --image-tokens N  the most tokens one image becomes (default: the file's,\n"
 "              v.max_tokens). More reads finer text and costs encode time\n"
 "              that grows faster than N; fewer is quicker\n"
+"  --no-enlarge  read every picture at its own size, where a task that\n"
+"              reads a page would enlarge a small one (--task)\n"
 "  --task ID   an OCR file's prompt for one job, by name: the card's own for\n"
 "              a page, a table, a formula... (an ID the file lacks lists\n"
 "              its tasks). Where a task takes fields or a question, the\n"
 "              prompt argument is that: --task kie \"date, total\". A task\n"
-"              that reads a page, as a page sent with no prompt does,\n"
-"              enlarges one under 2048 px on its long edge toward 2048, by\n"
-"              4x at the most, and --image-tokens holds that as it holds\n"
-"              any picture. Without --task, a prompt of your own, even a\n"
-"              task's word for word, is read as written: the picture at its\n"
-"              own size and no cap but -n\n"
+"              that reads a page enlarges one under 2048 px on its long\n"
+"              edge toward 2048, by 4x at the most, and --image-tokens\n"
+"              holds that as it holds any picture. Without --task, one\n"
+"              picture is read as the file's own task for a page reads it,\n"
+"              enlarged and capped, with a prompt of yours as written\n"
 "  --tables html|otsl  for a model that writes its tables as OTSL\n"
 "              (Xiaomi-OCR-0): rewrite each as an HTML table, which a\n"
 "              Markdown viewer draws (the default), or leave its own form\n"
@@ -474,6 +476,7 @@ static const char *parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "--dump-nll")) o->nll = NEXT();
         else if (!strcmp(a, "--reply")) o->reply = NEXT();
         else if (!strcmp(a, "--image-tokens")) o->image_tokens = (int)pn_arg_int(a, NEXT(), 0, INT_MAX);
+        else if (!strcmp(a, "--no-enlarge")) o->no_enlarge = 1;
         else if (!strcmp(a, "--top")) o->top = (int)pn_arg_int(a, NEXT(), 0, INT_MAX);
         else if (!strcmp(a, "--dims")) o->dims = (int)pn_arg_int(a, NEXT(), 0, INT_MAX);
         else if (!strcmp(a, "--query")) o->query = NEXT();
@@ -1142,26 +1145,21 @@ static int cmd_model(int argc, char **argv, int force_chat) {
     if (o.raw && o.images.n) pn_die("--image needs the chat template, which --raw leaves out");
     /* the OCR task this answer is, whose out says the form it comes in,
      * whose cap it stops at and, for a page task, how far a small page is
-     * enlarged: --task's, or for a page and no question the file's own
-     * (pn_ocr_bare); a prompt of your own is none */
+     * enlarged: --task's, or for one picture the file's own (pn_ocr_turn) */
     const pn_ocr_task *job = NULL;
     char *task = o.task ? ocr_task(&m, &o, prompt, force_chat, &job) : NULL;
     if (task) prompt = task;
-    /* a page and no question, to a file that knows what a page is asking:
-     * one page is its task (pn_ocr_turn), and several none, as serve reads
-     * the same request */
-    if (!prompt && !force_chat && o.images.n && knows_bare(&m)) {
-        prompt = "";
-        job = pn_ocr_turn(m.ocr, o.images.n, NULL, pn_model_meta(&m, "image.prompt"));
-    }
-    /* An empty prompt is a page and no question as well, as an empty text
-     * part is to serve (pn_ocr_turn, which pn_ocr_asked reads a request's
-     * turn with). Any other prompt is yours and no task, even a task's own
-     * word for word, from --file or not: the model reads it as written,
-     * with the picture at its own size, and the answer has no cap but -n
-     * and is shown as a chat answer is. --task names a task. */
-    else if (!task && prompt && !o.msgs)
-        job = pn_ocr_turn(m.ocr, o.images.n, prompt, pn_model_meta(&m, "image.prompt"));
+    /* A page and no question, to a file that knows what a page is asking, is
+     * one answer, not a chat. With a prompt of your own or none, one picture
+     * is then the file's own task for a page (pn_ocr_turn), as serve reads
+     * the same request: your words go as written, from --file or not, and
+     * the picture and the answer get the task's enlarging, cap and form.
+     * Several pictures are no task. --task names another, and --no-enlarge
+     * reads every picture at its own size. */
+    int page_alone = !prompt && !force_chat && o.images.n && knows_bare(&m);
+    if (page_alone) prompt = "";
+    if (page_alone || (!task && prompt && !o.msgs))
+        job = pn_ocr_turn(m.ocr, o.images.n, pn_model_meta(&m, "image.prompt"));
     int max_tok = (int)c->max_ctx + 16;
     runner r = { &m, c, s, o.n_predict, 1, o.stats, o.show_top,
                  has_think ? &th : NULL, o.think_budget,
@@ -1199,7 +1197,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
         } else {
             int n = pn_tok_encode(m.tok, text, o.raw ? m.bos_id : -1, toks, max_tok);
             if (n > max_tok) pn_die("prompt is %d tokens, context is %u", n, c->max_ctx);
-            n = attach_images(&m, c, toks, n, max_tok, &il, job);
+            n = attach_images(&m, c, toks, n, max_tok, &il, o.no_enlarge ? NULL : job);
             generate(&r, toks, n);
             printf("\n");
         }
@@ -1312,10 +1310,11 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             has_think = pn_chat_think_spec(m.chat_id, pn_chat_thinking(ch), o.effort, &th);
             r.think = has_think ? &th : NULL;
             r.dim = has_think && color(1);
-            /* a line typed is a chat answer's; one picture alone is the
+            /* a line typed is a turn of a conversation, which is no task, as
+             * a conversation is none to serve; one picture alone is the
              * file's own task, as on the command line, its form, its cap and
              * how it enlarges a small page, and several are none */
-            const pn_ocr_task *bare = ln ? NULL : pn_ocr_turn(m.ocr, o.images.n, NULL,
+            const pn_ocr_task *bare = ln ? NULL : pn_ocr_turn(m.ocr, o.images.n,
                                                               pn_model_meta(&m, "image.prompt"));
             r.md = md_flags(&o, bare);
             cap_answer(&r, &o, bare);
@@ -1323,7 +1322,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
             g_interrupt = 0;
             int n = pn_tok_encode(m.tok, feed, -1, toks, max_tok);
             if (n > max_tok) { fprintf(stderr, "input too long\n"); continue; }
-            n = attach_images(&m, c, toks, n, max_tok, &o.images, bare);
+            n = attach_images(&m, c, toks, n, max_tok, &o.images, o.no_enlarge ? NULL : bare);
             image_clear(&o.images);
             generate(&r, toks, n);
             printf("\n\n");

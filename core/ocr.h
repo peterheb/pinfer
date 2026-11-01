@@ -104,12 +104,13 @@ const char *pn_ocr_slot_name(int slot);
  * that has one carries no image.prompt (core/model.c). */
 const pn_ocr_task *pn_ocr_alone(const pn_ocr *o);
 
-/* The task a picture sent with no text runs, whose out is the form of its
- * answer: the one whose prompt is `ask`, the file's image.prompt, or with no
- * `ask` the one that sends the picture alone. NULL when there is neither, or
- * when `ask` is no task's prompt but a question of the file's own; o may be
- * NULL. For each of the three OCR files it is the Markdown document task
- * (tests/ocrcheck.c). */
+/* The file's own task for a page: the one a picture sent with no text runs,
+ * and the one one picture with no task named is read as whatever its text
+ * (pn_ocr_turn). It is the task whose prompt is `ask`, the file's
+ * image.prompt, or with no `ask` the one that sends the picture alone. NULL
+ * when there is neither, or when `ask` is no task's prompt but a question of
+ * the file's own; o may be NULL. For each of the three OCR files it is the
+ * Markdown document task (tests/ocrcheck.c). */
 const pn_ocr_task *pn_ocr_bare(const pn_ocr *o, const char *ask);
 
 /* The most tokens an answer to task `t` runs to when nothing else says: 12288
@@ -126,32 +127,33 @@ int pn_ocr_max_tokens(const pn_ocr_task *t);
  * page at 2048 would be and a 256-px one at 1024; for a region and for t
  * NULL, a picture that is no task's, 0 and 0, its own size. The command line
  * and serve take them for the task a request is (--task, pn_ocr_turn,
- * pn_ocr_request), and /v1/models lists them for the web page as page_edge
- * and page_scale. The measurements behind both are in core/ocr.c. */
+ * pn_ocr_request), unless it asks for every picture at its own size
+ * (--no-enlarge, "enlarge": false), and /v1/models lists them for the web
+ * page as page_edge and page_scale. The measurements behind both are in
+ * core/ocr.c. */
 uint32_t pn_ocr_page_edge(const pn_ocr_task *t);
 uint32_t pn_ocr_page_scale(const pn_ocr_task *t);
 
 /* The task an OpenAI-style chat request asks for, `msgs` its messages: one
- * user turn, beside none but system turns, that is one picture and no text
- * (pn_ocr_turn). The text is the turn's text parts joined, as
- * pn_chat_content joins them for a template that takes pictures. NULL for
- * anything else: a conversation, or a turn that is no task's; o may be
- * NULL. serve caps such a request's answer (pn_ocr_max_tokens). */
+ * user turn, beside none but system turns, holding one picture (pn_ocr_turn),
+ * whatever text parts come with it. NULL for anything else: a conversation,
+ * or a turn that is no task's; o may be NULL. serve caps such a request's
+ * answer (pn_ocr_max_tokens). */
 struct pn_json_doc;
 struct pn_json_node;
 const pn_ocr_task *pn_ocr_asked(const pn_ocr *o, struct pn_json_doc *d, struct pn_json_node *msgs,
                                 const char *image_prompt);
 
-/* The task one user turn is by what it holds: one picture and no text (NULL
- * or "") is the task the file's image_prompt is or, with none, the one that
- * sends the picture alone (pn_ocr_bare), since that is what the model is
- * sent. Any text is the client's own, a task's prompt word for word among
- * it, and is no task: NULL, as for no picture or two. A request names its
- * task to be one (--task, pn_ocr_request); text of the client's own is read
- * as written, the picture at its own size and the answer with no task's cap.
+/* The task one user turn is when it names none: with one picture, the file's
+ * own task for a page (pn_ocr_bare of image_prompt), whatever text comes with
+ * it, and NULL for no picture or two. The text is the client's and goes to
+ * the model as written; what it says never decides the task, so a task's
+ * prompt word for word is no different from any other words. The picture and
+ * the answer get the task's handling: its enlarging, its cap and its form.
+ * A request names another task to have another (--task, pn_ocr_request).
  * serve reads a request's turn with it (pn_ocr_asked) and the command line
  * its prompt and --image, so the same request is the same task to both. */
-const pn_ocr_task *pn_ocr_turn(const pn_ocr *o, int pictures, const char *text, const char *image_prompt);
+const pn_ocr_task *pn_ocr_turn(const pn_ocr *o, int pictures, const char *image_prompt);
 
 /* The task a request to serve is, `root` its body: the one it names,
  * "task": ID, a pinfer field beside "tables", as --task names one on the

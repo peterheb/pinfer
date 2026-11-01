@@ -366,22 +366,17 @@ const pn_ocr_task *pn_ocr_asked(const pn_ocr *o, pn_json_doc *d, pn_json_node *m
     pn_json_node *c = pn_json_get(d, turn, "content");
     if (!c || c->kind != PNJ_ARR) return NULL;              /* text alone */
     int pictures = 0;
-    pn_str text = {0};
     for (int j = c->first; j >= 0; j = d->nodes[j].next) {
         pn_json_node *part = &d->nodes[j];
         /* a picture as pn_chat_content tells one */
         if (!strcmp(pn_json_str(d, part, "type", ""), "image_url") || pn_json_get(d, part, "image_url"))
             pictures++;
-        else
-            pn_str_puts(&text, pn_json_str(d, part, "text", ""));
     }
-    const pn_ocr_task *t = pn_ocr_turn(o, pictures, text.p, image_prompt);
-    pn_str_free(&text);
-    return t;
+    return pn_ocr_turn(o, pictures, image_prompt);
 }
 
-const pn_ocr_task *pn_ocr_turn(const pn_ocr *o, int pictures, const char *text, const char *image_prompt) {
-    return pictures == 1 && !(text && *text) ? pn_ocr_bare(o, image_prompt) : NULL;
+const pn_ocr_task *pn_ocr_turn(const pn_ocr *o, int pictures, const char *image_prompt) {
+    return pictures == 1 ? pn_ocr_bare(o, image_prompt) : NULL;
 }
 
 int pn_ocr_request(const pn_ocr *o, const char *name, pn_json_doc *d, pn_json_node *root,
