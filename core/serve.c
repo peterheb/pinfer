@@ -973,14 +973,20 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     pn_json_node *tf = pn_json_get(&d, root, "tables");
     if (tf && (tf->kind != PNJ_STR || (strcmp(tf->v.str, "html") && strcmp(tf->v.str, "otsl"))))
         bad = "tables must be \"html\" or \"otsl\"";
+    /* enlarge, ours, as --no-enlarge is: false reads every picture at its
+     * own size, where the request's task would enlarge a small page; true,
+     * the default, leaves it to the task */
+    pn_json_node *ef = pn_json_get(&d, root, "enlarge");
+    if (ef && ef->kind != PNJ_BOOL) bad = "enlarge must be true or false";
+    int enlarge = !ef || ef->kind != PNJ_BOOL || ef->v.bool_;
     /* The OCR task this request is (pn_ocr_request): the one it names,
      * "task": ID, ours beside tables, as --task names one, which the web
-     * page sends for each listed task it runs; else the picture alone, one
-     * picture and no text (pn_ocr_asked), as the command line reads its
-     * prompt too. Text of the client's own is no task, a task's prompt word
-     * for word among it. A page task enlarges a small page (below), and a
-     * task's answer stops at its cap (further below). An id the file lacks
-     * is a 400 that lists its tasks. */
+     * page sends for each listed task it runs; else, with one picture, the
+     * file's own task for a page whatever text comes with it (pn_ocr_asked),
+     * as the command line reads its prompt too. The text goes to the model
+     * as written and never decides the task. A page task enlarges a small
+     * page (below), and a task's answer stops at its cap (further below).
+     * An id the file lacks is a 400 that lists its tasks. */
     const pn_ocr_task *job = NULL;
     int job_cap = 0;                    /* and its cap is this answer's */
     char task_why[480];
@@ -1121,13 +1127,14 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
 
     /* Each image read and encoded, or found in the cache, before anything
      * runs: a picture this server cannot read is this request's 400. A page
-     * task's small page is enlarged, and the template's pad is widened below
-     * to the rows the encoder made, so both come from one grid. */
+     * task's small page is enlarged unless the request says "enlarge":
+     * false, and the template's pad is widened below to the rows the encoder
+     * made, so both come from one grid. */
     prompt_images pi = { 0 };
     unsigned long img_stamp = ++g_img_stamp;
     for (int i = 0; !bad && i < n_urls; i++) {
         char why[320];
-        if (!(pi.e[i] = image_rows(sv, urls[i], job, img_stamp, why, sizeof why))) {
+        if (!(pi.e[i] = image_rows(sv, urls[i], enlarge ? job : NULL, img_stamp, why, sizeof why))) {
             snprintf(img_why, sizeof img_why, "image %d: %s", i + 1, why);
             bad = img_why;
         }
@@ -2506,12 +2513,17 @@ static void route(server *sv, int fd, char *rq, size_t body_off, size_t body_len
          * task's cap (pn_ocr_max_tokens), which a request that names none
          * has unless -n was given, and which the page sends with each run.
          * "tables": "otsl" when the model writes its tables as OTSL, which
-         * an answer gets as HTML unless the request sends "tables": "otsl". */
+         * an answer gets as HTML unless the request sends "tables": "otsl".
+         * "default" is the file's own task for a page, which a request with
+         * one picture and no task named is, whatever its text (pn_ocr_turn),
+         * and which the page counts a Custom run's image tokens by. */
         const pn_ocr *ocr = sv->m->ocr;
         if (ocr) {
             const char *ft = pn_model_meta(sv->m, "out.tables");
+            const pn_ocr_task *own = pn_ocr_bare(ocr, pn_model_meta(sv->m, "image.prompt"));
             sb_puts(&b, ",\"ocr\":{");
             if (ft && !strcmp(ft, "otsl")) sb_puts(&b, "\"tables\":\"otsl\",");
+            if (own) sb_printf(&b, "\"default\":\"%s\",", own->id);
             sb_puts(&b, "\"tasks\":[");
             for (int i = 0; i < ocr->n; i++) {
                 const pn_ocr_task *t = &ocr->t[i];
@@ -2628,9 +2640,10 @@ int pn_serve_main(int argc, char **argv) {
                         "layout and 6144 for the rest, which /v1/models lists with each task.\n"
                         "A task that reads a page enlarges one under 2048 px on its long\n"
                         "edge toward 2048, by 4x at the most, before --image-tokens holds\n"
-                        "it to the budget. A request names its task with \"task\": ID, an\n"
-                        "id /v1/models lists; one that names none is a task only as one\n"
-                        "picture and no text, and text of its own is read as written.\n"
+                        "it to the budget; a request's \"enlarge\": false reads every\n"
+                        "picture at its own size. A request names its task with \"task\":\n"
+                        "ID, an id /v1/models lists; one that names none, with one\n"
+                        "picture, is the file's own task for a page whatever its text.\n"
                         "--no-cache prefills every request from zero instead of reusing the\n"
                         "prefix the context already holds.\n"
                         "--draft is prompt-lookup decoding, up to K tokens proposed per step\n"

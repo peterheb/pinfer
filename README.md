@@ -4166,20 +4166,22 @@ question using a single word or phrase." `pinfer info` lists the tasks, and
 a request's `"tables": "otsl"` asks for one answer's tables as the model
 wrote them.
 
-**A request is the task it names.** `--task` names one on the command line,
-and a request to `serve` names one with `"task": "kie"` (from OpenAI's
-Python client, `extra_body={"task": "kie"}`), as the web page does with each
-of the file's tasks. A task named is that task whatever the text sent, so
-`kie`'s fields and `ask`'s question, filled in, are read as those tasks. A
-request that names none is a task only as one picture with no text, the
-task a page sent alone is (above). Text of your own is no task, a task's
-prompt word for word among it, from `--file` or in a request: the model
-reads it as written, with the picture at its own size, and the answer stops
-only where a chat answer would (`-n`, `max_tokens`). Naming a task is how to
-have its handling, and a prompt of your own how to have none. An id the
-file lacks lists its tasks, from `serve` as a 400. Which task it is decides
-where the answer stops, whether a small page is enlarged (both below) and,
-on the command line, how the answer is shown.
+**A request is the task it names, or the file's own.** `--task` names one on
+the command line, and a request to `serve` names one with `"task": "kie"`
+(from OpenAI's Python client, `extra_body={"task": "kie"}`), as the web page
+does with each of the file's tasks. A task named is that task whatever the
+text sent, so `kie`'s fields and `ask`'s question, filled in, are read as
+those tasks. A request that names none, with one picture, is the file's own
+task for a page, the one a page sent alone runs (above): `document` for all
+three files, and `/v1/models` lists it as `pinfer.ocr.default`. What the
+text says never decides it. A prompt of your own goes to the model as
+written, from `--file` or in a request, and the picture and the answer get
+that task's handling. Two pictures or none, or a conversation, are no task.
+An id the file lacks lists its tasks, from `serve` as a 400. Which task it
+is decides where the answer stops, whether a small page is enlarged (both
+below) and, on the command line, how the answer is shown; `-n` or
+`max_tokens` sets another cap, and `--no-enlarge` or `"enlarge": false`
+reads every picture at its own size.
 
 **An answer stops at its task's cap.** A model that starts a reference list
 over, or writes one phrase again and again, would otherwise run to the end of
@@ -4371,13 +4373,21 @@ tokens keep growing and the picture holds ever less: a 181 x 256 page, A4
 at 256 px, is 70 tokens at its own size and 736 at 4x, and would be 2280
 taken to 2048 under Xiaomi-OCR-0's budget.
 
-It is a page task's, named or sent as a page alone (above), on the command
-line and from `serve` alike, `kie` and `ask` among them; a region task, and
-a prompt of your own, read a picture at its own size. `/v1/models` gives the
-rule as `pinfer.vision.page_edge` and `page_scale`, and the web page counts
-a run's image tokens by them. There, a box drawn on the page and read by a
-page task is a page to the engine, so a small box is enlarged as a small
-page is, 4x at the most; read by a region task it is not.
+It is a page task's, named or the file's own (above), on the command line
+and from `serve` alike, `kie` and `ask` among them, and a prompt of your own
+with one picture has it too; a region task reads a picture at its own size.
+Your own words gain from it as well: with "Convert this page to Markdown."
+the 512-px pages score 20.1 at their own size and 33.8 enlarged (+13.7, t
+3.81), and 7 of the 70 answers at their own size ran to the cap where none
+enlarged did. The card's prompt, `--task document`, reads the same pages far
+better, at 70.6, so naming the task pays when it fits.
+`--no-enlarge`, or `"enlarge": false` in a request, reads every picture at
+its own size: for one with no small text, where the enlarging only costs
+prefill, or to measure what a picture reads as it is. `/v1/models` gives
+the rule as `pinfer.vision.page_edge` and `page_scale`, and the web page
+counts a run's image tokens by them. There, a box drawn on the page and read
+by a page task is a page to the engine, so a small box is enlarged as a
+small page is, 4x at the most; read by a region task it is not.
 
 **The type is `q6_k`, the tower `q8_0`**, as for Qwen3.5-0.8B. On the 210
 pages at 2304 the `q6_k` file scores 84.9 against `q8_0`'s 84.2 (t 1.3). On

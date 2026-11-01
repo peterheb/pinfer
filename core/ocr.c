@@ -344,6 +344,15 @@ int pn_ocr_max_tokens(const pn_ocr_task *t) {
  * 100 picture is 70 at its own size and 228 at 4x, and would be 2262
  * (core/resize.c's grid, as tests/ocrcheck.c builds it).
  *
+ * Words of the client's own gain from it too, which is why one picture sent
+ * with them is the file's own task (pn_ocr_turn): with "Convert this page
+ * to Markdown." in place of the card's prompt, the 70 pages at 512 px score
+ * 20.1 at their own size and 33.8 enlarged 4x (+13.7, t 3.81; at bfc3d29,
+ * xiaomi6-own512as-t2304 and xiaomi6-own512x4-t2304), and 7 of the 70
+ * answers at their own size reach the 6144 cap where none enlarged do. The
+ * card's prompt, which --task sends, reads the same pages far better
+ * enlarged, at 70.6.
+ *
  * A region is read at its own size: nothing was measured for one. */
 uint32_t pn_ocr_page_edge(const pn_ocr_task *t) {
     return t && t->input == PN_OCR_PAGE ? 2048 : 0;
@@ -366,22 +375,17 @@ const pn_ocr_task *pn_ocr_asked(const pn_ocr *o, pn_json_doc *d, pn_json_node *m
     pn_json_node *c = pn_json_get(d, turn, "content");
     if (!c || c->kind != PNJ_ARR) return NULL;              /* text alone */
     int pictures = 0;
-    pn_str text = {0};
     for (int j = c->first; j >= 0; j = d->nodes[j].next) {
         pn_json_node *part = &d->nodes[j];
         /* a picture as pn_chat_content tells one */
         if (!strcmp(pn_json_str(d, part, "type", ""), "image_url") || pn_json_get(d, part, "image_url"))
             pictures++;
-        else
-            pn_str_puts(&text, pn_json_str(d, part, "text", ""));
     }
-    const pn_ocr_task *t = pn_ocr_turn(o, pictures, text.p, image_prompt);
-    pn_str_free(&text);
-    return t;
+    return pn_ocr_turn(o, pictures, image_prompt);
 }
 
-const pn_ocr_task *pn_ocr_turn(const pn_ocr *o, int pictures, const char *text, const char *image_prompt) {
-    return pictures == 1 && !(text && *text) ? pn_ocr_bare(o, image_prompt) : NULL;
+const pn_ocr_task *pn_ocr_turn(const pn_ocr *o, int pictures, const char *image_prompt) {
+    return pictures == 1 ? pn_ocr_bare(o, image_prompt) : NULL;
 }
 
 int pn_ocr_request(const pn_ocr *o, const char *name, pn_json_doc *d, pn_json_node *root,
