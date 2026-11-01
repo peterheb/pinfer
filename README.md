@@ -4360,7 +4360,10 @@ beforehand, through Xiaomi-OCR-0 at 2304 and scored the same way:
 | 24.1 | 58.7 | 70.6 | 74.6 | 87.4 | +11.9, t 4.48 | −4.1, t 1.34 |
 
 So 4x reads a 512-px page about as well as a 1024-px page reads at its own
-size, and long tiny text gains most (0.0, 27.1 and 66.1). A median page's
+size, and long tiny text gains most (0.0, 27.1 and 66.1). The 512-px pages
+sent to this engine, which enlarges them itself, score 70.6 too, every test
+passed on the same pages, and 36 of the 70 answers are the same byte for
+byte as the ones read from the pages enlarged beforehand. A median page's
 prompt is 248 tokens at 512 px, 808 at 2x and 2340 at 4x, and one 4x answer
 of the 70 reached the 6144-token cap, on a page whose other two answers ran
 past 4,800. It stops at 4x because nothing past it was measured, while the

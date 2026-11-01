@@ -331,10 +331,14 @@ int pn_ocr_max_tokens(const pn_ocr_task *t) {
  *
  * 4x reads a 512-px page about as well as a 1024-px one reads at its own
  * size, and long tiny text gains most: 0.0 at 512 px, 27.1 at 2x, 66.1 at
- * 4x. A median page's prompt is 248 tokens at 512 px, 808 at 2x and 2340 at
- * 4x. One 4x answer of the 70 reached the 6144 cap, on a page whose 512-px
- * and 2x answers ran to 4,832 and 4,943 tokens. Past 4x nothing was
- * measured, and the tokens keep growing while the picture holds ever less:
+ * 4x. The 512-px pages through the engine's own enlargement, this rule (at
+ * 1c1ddcb, xiaomi6-floor4-t2304), score 70.6 as well, every test passed on
+ * the same pages as with them enlarged beforehand and 36 of the 70 answers
+ * the same byte for byte. A median page's prompt is 248 tokens at 512 px,
+ * 808 at 2x and 2340 at 4x. One 4x answer of the 70 reached the 6144 cap,
+ * both ways, on a page whose 512-px and 2x answers ran to 4,832 and 4,943
+ * tokens. Past 4x nothing was measured, and the tokens keep growing while
+ * the picture holds ever less:
  * under Xiaomi-OCR-0's 2304, a 181 x 256 page, A4 at 256 px, is 70 tokens
  * at its own size and 736 at 4x, and would be 2280 taken to 2048; a 150 x
  * 100 picture is 70 at its own size and 228 at 4x, and would be 2262
