@@ -379,9 +379,9 @@ $(B)tests/mathcheck$(EXE): tests/mathcheck.c core/libm.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/mathcheck.c $(LDFLAGS)
 
-$(B)tests/pnfcheck$(EXE): tests/pnfcheck.c core/pnf.c core/pnf.h core/tokdata.h
+$(B)tests/pnfcheck$(EXE): tests/pnfcheck.c core/pnf.c core/pnf.h core/tokdata.h core/utf8.c core/utf8.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/pnfcheck.c core/pnf.c
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/pnfcheck.c core/pnf.c core/utf8.c
 
 # tests/kref.o is backend/ref under other names, built with this backend's
 # flags, so that kcheck can hold the int8 gemm to it bit for bit.
@@ -407,12 +407,15 @@ $(B)tests/otslcheck$(EXE): tests/otslcheck.c core/otsl.c core/otsl.h
 
 # An OCR file's tasks on their own: the ocr.tasks parser against malformed,
 # truncated and mutated lists and a newer pinfer's tasks, each slot filled as
-# Xiaomi-OCR-0's demo fills it, each task's cap, and the task a request to
-# serve asks for. The engine calls are stubbed, so it links three files.
-OCR_SRC := tests/ocrcheck.c core/ocr.c core/json.c core/chat_tools.c
-$(B)tests/ocrcheck$(EXE): $(OCR_SRC) core/ocr.h core/json.h core/chat_tools.h core/pinfer.h
+# Xiaomi-OCR-0's demo fills it, each task's cap, the task a request to serve
+# asks for, and which requests enlarge a small page, toward 2048 px by 2x at
+# the most, with the grid that gives (core/resize.c, built as core/resize.o
+# is, without fused multiply-adds). The engine calls are stubbed, so it links
+# four files.
+OCR_SRC := tests/ocrcheck.c core/ocr.c core/json.c core/chat_tools.c core/resize.c
+$(B)tests/ocrcheck$(EXE): $(OCR_SRC) core/ocr.h core/json.h core/chat_tools.h core/pinfer.h core/vision.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ $(OCR_SRC) -lm
+	$(CC) $(CFLAGS) -ffp-contract=off $(DEFS) $(INC) -o $@ $(OCR_SRC) -lm
 
 # The sampler with no model: the repetition penalty on its own, then the
 # distribution of every case in tests/sample/golden.txt against
@@ -631,7 +634,7 @@ check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/mathcheck$(EXE) $(B)te
 check-pnf-sanitize:
 	$(CC) -std=c11 -O1 -g -Wall -Wextra -Wpedantic -Werror \
 	      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
-	      $(INC) -o tests/pnfcheck-san tests/pnfcheck.c core/pnf.c
+	      $(INC) -o tests/pnfcheck-san tests/pnfcheck.c core/pnf.c core/utf8.c
 	ASAN_OPTIONS=detect_leaks=0 ./tests/pnfcheck-san
 
 # Is the inline budget still on? The old check for this was

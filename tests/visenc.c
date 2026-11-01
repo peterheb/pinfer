@@ -93,7 +93,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (pn_vision_grid(&m, w, h, &gh, &gw)) return 1;
-    pn_image img = { w, h, rgb };
+    pn_image img = { w, h, rgb, 0, 0 };
     pn_vision_tap = tap;
 
     double best = 1e30, best_t[64];

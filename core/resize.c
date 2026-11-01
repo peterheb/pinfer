@@ -1,4 +1,5 @@
-/* The resize every image encoder starts with, the grid it resizes to, and
+/* The resize every image encoder starts with, the grid it resizes to - from
+ * the size the picture is read at, its own or a small page's enlarged - and
  * the digest a prefix cache keys the result by.
  *
  * The resize is Pillow's bicubic (Image.resize(..., BICUBIC)), written out,
@@ -30,6 +31,25 @@
 #include <string.h>
 
 /* ---------------------------------------------------------- the grid -- */
+
+/* The size a picture is read at (pinfer.h). Enlarged, its long side L is
+ * long * scale or the edge, whichever is less, and its short side short * L
+ * / long to the nearest pixel, a half going up, as Math.round takes it on
+ * the web page (examples/web/common.js, readSize). Below the edge that is
+ * short * scale exactly. At the edge, a page task's 2048, no half arises:
+ * short * 2048 / long is a half only where long is a multiple of 4096, and
+ * here long is under 2048. */
+void pn_image_read_size(const pn_image *img, uint32_t *w, uint32_t *h) {
+    uint32_t lo = img->w < img->h ? img->w : img->h, hi = img->w < img->h ? img->h : img->w;
+    *w = img->w;
+    *h = img->h;
+    if (!lo || hi >= img->edge || img->scale < 2) return;
+    uint64_t L = (uint64_t)hi * img->scale < img->edge ? (uint64_t)hi * img->scale : img->edge;
+    uint64_t q = lo * L;
+    uint32_t s = (uint32_t)(q / hi + (2 * (q % hi) >= hi));
+    if (img->w >= img->h) { *w = (uint32_t)L; *h = s; }
+    else                  { *w = s; *h = (uint32_t)L; }
+}
 
 /* Python's round(n / d), half to even, for the integers it is called on. */
 uint64_t pn_round_half_even(uint64_t n, uint64_t d) {

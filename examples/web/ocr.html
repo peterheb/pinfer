@@ -318,8 +318,22 @@
 // 70 bake-off pages and scored as without it; LightOnOCR-3 never closed it,
 // and the base Qwen3.5-0.8B ran 3 of 7 pages to a 12,288-token cap.
 //
-// A reload keeps text: each page's name, size, image tokens and runs. The
-// picture lives only while the page is open (picOf), as the chat's files do.
+// A reload keeps text: each page's name, size and runs, a run's image tokens
+// among its stats. The picture lives only while the page is open (picOf), as
+// the chat's files do.
+//
+// A run of a listed task names it to the server ("task": ID, as --task
+// names one), so the server reads the picture and caps the answer as that
+// task's whatever its prompt holds: Ask's question and Key information's
+// fields among them. Custom names none, and is to the server the task whose
+// prompt it sends, if any (namedTask, taskOf).
+//
+// A run's image tokens are what its first token waits on, so the status line
+// gives them before it runs, counted as the engine counts them. A task that
+// reads a page enlarges one under 2048 px on its long edge toward 2048, by
+// 2x at the most (core/ocr.c, pn_ocr_page_edge and pn_ocr_page_scale). The
+// engine does the enlarging, so this page enlarges nothing: it counts what
+// it sends at the size the engine reads it at (enlargeOf, tokensOf).
 //
 // A run's answer has a cap, which stops a runaway (a model starting a
 // reference list over, or repeating a phrase) short of the end of the
@@ -333,7 +347,7 @@ const OCR_MAX_TOKENS = 6144;
 const capOf = j => settings.maxtok || capFor(j.task);
 let ocr = store.get("ocr", null);          // the last file's pinfer.ocr: see served()
 let pages = store.get("ocrpages", []).filter(p => p && Array.isArray(p.runs));
-                                           // in the order added: [{id, name, w, h, tokens, runs:
+                                           // in the order added: [{id, name, w, h, runs:
                                            //   [{task, label, prompt, typed?, scope, region, out, stats, finish, err?, time}]}]
 const picOf = new Map();                   // page id -> {blob, url, type, asIs, w, h, thumb}
 const queue = [];                          // runs to make, in order: {page, task, label, prompt, scope, region, tokens, typed}
@@ -403,16 +417,44 @@ function pendingJob() {
 }
 const lastRun = () => { const c = controls(); return page && [...page.runs].reverse().find(r => same(r, c)) || null; };
 
-// How many image tokens a picture becomes: the size fit() gives it, in cells
-// of `multiple` on a side, a token each. A 1448 x 2048 page at Xiaomi-OCR-0's
-// budget of 2304 is 40 x 57 = 2280.
-function tokensOf(w, h) {
+// How many image tokens a picture sent at w x h becomes: the size the engine
+// reads it at (readSize, enlarged as `up` says), as fit() fits that, in
+// cells of `multiple` on a side, a token each. A 1448 x 2048 page at
+// Xiaomi-OCR-0's budget of 2304 is 40 x 57 = 2280, and so is a 724 x 1024
+// one read by a page task; read by a region task, it is 23 x 32 = 736.
+function tokensOf(w, h, up) {
   const v = model && model.vision;
   if (!v) return null;
-  const [W, H] = fit(w, h, v);
+  const [W, H] = fit(...readSize(w, h, ...up), v);
   return W / v.multiple * (H / v.multiple);
 }
-const readout = () => scope === "page" ? page.tokens : rect ? tokensOf(rect[2] - rect[0], rect[3] - rect[1]) : null;
+// The task a run names to the server, a listed one, or null for Custom.
+const namedTask = c => tasks().find(t => t.id === c.task) || null;
+// The task a run is to the server, as pn_ocr_request reads a request: the
+// one it names, or with none the one whose prompt it sends, byte for byte.
+const taskOf = c => namedTask(c)
+  || (ocr && Array.isArray(ocr.tasks) ? ocr.tasks.find(t => t && t.prompt === c.prompt) : null) || null;
+// How the engine enlarges a run's picture, [edge, scale]: a page task's,
+// which /v1/models lists as page_edge and page_scale (core/ocr.c), and
+// [0, 0] for anything else or from a server that does not list both. So a
+// region task and your own prompt read the picture at its own size, a page
+// task, Ask and Key information too, enlarges a small page, and a box drawn
+// on the page is read by a page task as it reads a page, 2x at the most.
+function enlargeOf(c) {
+  const v = model && model.vision, e = v && v.page_edge, k = v && v.page_scale, t = taskOf(c);
+  return Number.isInteger(e) && e > 0 && Number.isInteger(k) && k >= 2 && t && t.input === "page" ? [e, k] : [0, 0];
+}
+// The image tokens a run's picture becomes: the page at the size it goes
+// at, its file's own or the PPM's (whole), or the box at its own pixels
+// (crop, which sends a box too big for a file as a PPM, and read() counts
+// that again as it goes); null with no picture or no box to read.
+function tokensFor(p, c) {
+  const pic = picOf.get(p.id), r = c.region;
+  if (!pic || c.scope === "region" && !r) return null;
+  const [w, h] = c.scope === "region" ? [r[2] - r[0], r[3] - r[1]] : pic.asIs ? [p.w, p.h] : [pic.w, pic.h];
+  return tokensOf(w, h, enlargeOf(c));
+}
+const readout = () => page && tokensFor(page, controls());
 
 // The controls as this task last ran on this page, so that run shows: the
 // part of the page and what was typed (your own prompt, in Custom). Else
@@ -1003,7 +1045,7 @@ function runOrStop() {
   if (!written(c)) return;
   if (c.scope === "region" && !rect) { tab = "image"; draw(); return note("Drag a box on the page first."); }
   queue.push(Object.assign(c, { page, label: editing ? CUSTOM.label : labelOf(task), region: c.region && c.region.slice(),
-                                tokens: readout(), typed: typed[c.task] }));
+                                tokens: tokensFor(page, c), typed: typed[c.task] }));
   $("note").textContent = "";                       // a hint on what Run needed is done with
   tab = "out"; draw(); next();
 }
@@ -1015,9 +1057,10 @@ function runAll() {
   let n = 0;
   for (const p of pages) {
     const j = Object.assign({}, c, { page: p, label: editing ? CUSTOM.label : labelOf(task), scope: "page", region: null,
-                                     tokens: p.tokens, typed: typed[c.task] });
+                                     typed: typed[c.task] });
     if (!picOf.has(p.id) || job && job.page === p && same(job, j) || queue.some(q => q.page === p && same(q, j))
         || p.runs.some(r => same(r, j) && (r.finish === "stop" || r.finish === "length"))) continue;
+    j.tokens = tokensFor(p, j);
     queue.push(j); n++;
   }
   note(n ? `${n} ${n > 1 ? "pages" : "page"} queued.` : "Every page has read this already.");
@@ -1053,18 +1096,21 @@ async function read(j) {
   draw();
   try {
     if (!pic) throw new Error("the picture is no longer open");
-    let url = j.scope === "region" ? await crop(pic, j.region, v) : await whole(pic);
+    // the picture as it goes, and the image tokens the engine makes of it
+    let sent;
+    const send = s => { sent = s; j.tokens = tokensOf(s.w, s.h, enlargeOf(j)); };
+    send(j.scope === "region" ? await crop(pic, j.region, v) : await whole(p, pic));
     const body = () => JSON.stringify(Object.assign({
-      messages: [{ role: "user", content: [{ type: "image_url", image_url: { url } }, { type: "text", text: j.prompt }] }],
+      messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: sent.url } }, { type: "text", text: j.prompt }] }],
       stream: true, enable_thinking: false, max_tokens: cap
-    }, ocr && ocr.tables ? { tables: settings.tables === "otsl" ? "otsl" : "html" } : {}));
+    }, namedTask(j) ? { task: j.task } : {}, ocr && ocr.tables ? { tables: settings.tables === "otsl" ? "otsl" : "html" } : {}));
     const post = b => fetch(settings.url.replace(/\/+$/, "") + "/v1/chat/completions", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: b, signal: streaming.signal
     }).catch(e => { away = e.name !== "AbortError"; throw e; });
     // the file as it is, unless it is over the cap or the engine turns it
     // away, and then the PPM, as in ask()
     const asIs = () => j.scope === "page" && pic.asIs;
-    const asPPM = async () => { pic.asIs = false; url = await whole(pic); return body(); };
+    const asPPM = async () => { pic.asIs = false; send(await whole(p, pic)); return body(); };
     let b = body();
     if (asIs() && v && b.length > v.max_request) b = await asPPM();
     let r = await post(b);
@@ -1116,19 +1162,20 @@ async function read(j) {
                 rate: j.n > 1 && j.last > j.first ? (j.n - 1) / ((j.last - j.first) / 1000) : 0 };
   if (!held && (run.out || run.err) && pages.includes(p)) { p.runs.push(run); savePages(); }
 }
-// The whole page as ask() sends a picture: the file itself when the engine
+// The whole page p as ask() sends a picture: the file itself when the engine
 // reads it as it is, else a PPM the canvas has resized to the encoder's size.
 // (The chat makes its PPM from the JPEG it keeps; a page keeps no picture, so
-// this one is drawn from the file.)
-async function whole(pic) {
-  if (pic.asIs) return `data:${pic.type};base64,` + base64(new Uint8Array(await pic.blob.arrayBuffer()));
-  return toPPM(canvasOf(await loadImg(pic.url), pic.w, pic.h));
+// this one is drawn from the file.) The URL, and the size w x h it goes at.
+async function whole(p, pic) {
+  if (pic.asIs) return { url: `data:${pic.type};base64,` + base64(new Uint8Array(await pic.blob.arrayBuffer())), w: p.w, h: p.h };
+  return { url: toPPM(canvasOf(await loadImg(pic.url), pic.w, pic.h)), w: pic.w, h: pic.h };
 }
 // a box of the page at the picture's own pixels, laid on white, as PNG: the
 // engine resizes it to the encoder's size, as it does a file. A box past what
 // the engine reads as a file goes as whole() sends such a page, a PPM at the
 // encoder's size: the PNG of a 12-Mpixel photograph is 20 MB, and a board
-// short of memory reads files to 12 MiB (core/image.c).
+// short of memory reads files to 12 MiB (core/image.c). The URL and the size
+// it goes at, as whole() gives them.
 async function crop(pic, [x0, y0, x1, y1], v) {
   const img = await loadImg(pic.url), w = x1 - x0, h = y1 - y0;
   const box = (W, H) => {
@@ -1140,8 +1187,9 @@ async function crop(pic, [x0, y0, x1, y1], v) {
     return c;
   };
   const png = !v || v.max_file_bytes && w * h <= v.max_file_pixels ? box(w, h).toDataURL("image/png") : "";
-  if (png && (!v || png.length / 4 * 3 <= v.max_file_bytes && png.length + 65536 <= v.max_request)) return png;
-  return toPPM(box(...fit(w, h, v)));
+  if (png && (!v || png.length / 4 * 3 <= v.max_file_bytes && png.length + 65536 <= v.max_request)) return { url: png, w, h };
+  const [W, H] = fit(w, h, v);
+  return { url: toPPM(box(W, H)), w: W, h: H };
 }
 
 /* pages */
@@ -1163,7 +1211,6 @@ async function addPages(files) {
                     thumb: canvasOf(img, 68, Math.min(176, Math.max(1, Math.round(68 * nh / nw)))).toDataURL("image/jpeg", .8) };
       let p = pages.find(x => !picOf.has(x.id) && x.name === f.name && x.w === nw && x.h === nh);
       if (!p) pages.push(p = { id: Date.now().toString(36) + "-" + added++, name: f.name || "picture", w: nw, h: nh, runs: [] });
-      p.tokens = tokensOf(nw, nh);
       picOf.set(p.id, pic);
       first = first || p;
     } catch (e) { URL.revokeObjectURL(url); note(e.message); }

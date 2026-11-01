@@ -316,8 +316,12 @@ static void lv_crop(pn_model *m, pn_ctx *c, const uint8_t *px, uint32_t rw, uint
 static int lv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
     pn_vision *v = m->vision;
     const lv_own *o = v->own;
+    /* the layout of the size it is read at, a small page's enlarged; each
+     * resize below goes from the pixels sent */
     lv_layout L;
-    if (lv_layout_of(m, img->w, img->h, &L)) return -1;
+    uint32_t w, h;
+    pn_image_read_size(img, &w, &h);
+    if (lv_layout_of(m, w, h, &L)) return -1;
     const uint32_t T = o->tile, D = m->hidden, f = o->px * o->merge;
     const uint32_t tile_tokens = (T / f) * (T / f);
     size_t out_values = pn_size_mul(L.n, D, "vision output");

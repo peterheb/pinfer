@@ -277,13 +277,16 @@ static float *gv_rope(const gv_own *g, uint32_t n, uint32_t pw, uint32_t hd) {
 static int gv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
     pn_vision *v = m->vision;
     const gv_own *g = v->own;
-    uint32_t rw, rh, gh, gw;
-    if (gv_grid(m, img->w, img->h, &rw, &rh, &gh, &gw)) return -1;
+    /* the grid of the size it is read at, a small page's enlarged */
+    uint32_t w, h, rw, rh, gh, gw;
+    pn_image_read_size(img, &w, &h);
+    if (gv_grid(m, w, h, &rw, &rh, &gh, &gw)) return -1;
     if (v->head_dim > PN_MAX_HEAD_DIM) pn_die("vision head %u", v->head_dim);
     const uint32_t P = g->px, K = g->pool, H = v->hidden, PP = g->patch.cols;
     const uint32_t ph = rh / P, pw = rw / P, n = ph * pw;
 
-    /* 1. the pixels the tower sees, and their digest */
+    /* 1. the pixels the tower sees, resampled once from the ones sent, and
+     * their digest */
     size_t pixels = pn_size_mul(rw, rh, "resized image");
     uint8_t *px = pn_alloc(pn_size_mul(pixels, 3, "resized image"));
     pn_image_resize(img->rgb, img->w, img->h, px, rw, rh);

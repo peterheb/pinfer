@@ -4161,6 +4161,18 @@ question using a single word or phrase." `pinfer info` lists the tasks, and
 a request's `"tables": "otsl"` asks for one answer's tables as the model
 wrote them.
 
+**A request is the task it names, or the one its prompt is.** `--task` names
+one on the command line, and a request to `serve` names one with
+`"task": "kie"`, as the web page does with each of the file's tasks. A task
+named is that task whatever the text sent, so `kie`'s fields and `ask`'s
+question, filled in, are read as those tasks. A request that names none is,
+on both, the task whose prompt it sends, byte for byte, with one picture,
+or, sent with no text, the task a page sent alone is (above): Document's
+prompt sent with `--file` is the document task, and words of your own are
+no task's. An id the file lacks lists its tasks, from `serve` as a 400.
+Which task it is decides where the answer stops, whether a small page is
+enlarged (both below) and, on the command line, how the answer is shown.
+
 **An answer stops at its task's cap.** A model that starts a reference list
 over, or writes one phrase again and again, would otherwise run to the end of
 the context, the 16,384 an OCR file gets: some 14,000 tokens after a page,
@@ -4171,12 +4183,12 @@ files, the longest Markdown answers but runaways ran to 5,147 tokens
 (LightOnOCR-3) and 4,807 (OvisOCR3), and Xiaomi-OCR-0's only three past
 6,000 were reference lists started over. A layout writes each block's box
 as well as its text, and on 40 OmniDocBench pages the longest that ended on
-its own ran to 8,168. The command line caps `--task` and a page sent with no
-text, says so when the cap is what ends an answer (`[length: 6144 tokens,
-the document task's cap; -n sets another]`), and takes `-n` for another
-cap, `-n -1` for none. `serve` caps a request that is one picture and a
-task's prompt, or the picture alone, the same way when it names no
-`max_tokens`, and a `-n` given to `serve` replaces the cap there too.
+its own ran to 8,168. The command line caps a task's answer (the task a
+request is, above), says so when the cap is what ends an answer
+(`[length: 6144 tokens, the document task's cap; -n sets another]`), and
+takes `-n` for another cap, `-n -1` for none. `serve` caps a task's answer
+the same way when the request names no `max_tokens`, and a `-n` given to
+`serve` replaces the cap there too.
 `/v1/models` lists each task's cap as `max_tokens`, which the web page sends
 with each run; its Max tokens setting replaces it.
 
@@ -4290,6 +4302,57 @@ card's `receipt.jpg` is the card's `receipt.md` byte for byte at `q8_0`.
 tiny text is what goes first (95.0, 94.6, 90.0, 60.6). `--image-tokens 4096`
 reads a full page at its own size.
 
+**A small page is read enlarged.** A task that reads a page (`document`,
+`kie` and `ask` here, and every task of LightOnOCR-3's and OvisOCR3's,
+below) enlarges a picture under 2048 px on its long edge toward 2048, by 2x
+at the most, its aspect kept: a 1024-px page gets the grid the same page at
+2048 gets, and a 700-px one that of 1400. The file's budget then applies as
+before, and the engine resizes the picture to that grid once, from the
+pixels it was sent (`core/ocr.c`, `pn_ocr_page_edge` and
+`pn_ocr_page_scale`). The region tasks read a box at its own size. Read at
+its own size a small page loses a lot, and the same pixels enlarged lose
+almost nothing. Each page of the 210 was shrunk to 1024 px on its long edge
+(Lanczos) and that copy enlarged back to the page's own size (bicubic, the
+processors' resample; 1706 to 2048 px, a median of 2048), and both were
+read as `--task document` through the shipped `q6_k` files at each file's
+own budget, scored without headers and footers and paired by page, OvisOCR3
+and LightOnOCR-3 on 70 of the pages, ten from each test file:
+
+| | at 1024 px | enlarged | the page | 1024 against enlarged | enlarged against the page |
+|---|---|---|---|---|---|
+| Xiaomi-OCR-0, 2304, 210 pages | 74.0 | 84.5 | 84.9 | −10.5, t 6.77 | −0.4, t 1.21 |
+| OvisOCR3, 2304, 70 pages | 65.6 | 82.6 | 83.3 | −16.9, t 4.13 | −0.7, t 1.13 |
+| LightOnOCR-3, 4096, 70 pages | 73.1 | 87.4 | 87.6 | −14.4, t 4.26 | −0.1, t 0.34 |
+
+The same 1024-px pages sent to this engine, which enlarges them itself, in
+one resample, score the same as the copies enlarged beforehand. On the 70
+pages, without headers and footers, Xiaomi-OCR-0 scores 87.3 against 87.5
+(t 1.00) and LightOnOCR-3 87.2 against 87.4 (t 0.57). A 2048-px page goes
+through it byte for byte as before: the answers on 5 such pages are
+identical in both files.
+
+Long tiny text goes first again (53.4 at 1024 px against 93.7 enlarged, on
+Xiaomi-OCR-0), and a small page runs away more: 6 of OvisOCR3's 70 answers
+and 4 of LightOnOCR-3's reached the 6144-token cap at 1024 px, where their
+longest enlarged ones ended at 3,931 and 4,720. What it costs is prefill: a
+median page's prompt is 808 tokens at 1024 px and 2340 enlarged on
+Xiaomi-OCR-0, 750 and 2958 on LightOnOCR-3. The edge is 2048 rather than
+the whole budget because 2048 is what was measured, and the size
+olmOCR-bench renders its pages at: a 2048-px page is past Xiaomi-OCR-0's and
+OvisOCR3's 2304 tokens anyway, and LightOnOCR-3 reads one at its own size,
+as its card renders a page, where filling its 4096 would add some 1,100
+tokens to every page. The enlargement stops at 2x because 2x is the only
+factor measured, and past it a picture holds too little to read while its
+tokens keep growing: a 495 x 700 page is 330 tokens at its own size and
+1364 at 2x, and would be 2280 taken to 2048 under Xiaomi-OCR-0's budget.
+It is a page task's, whichever way a request is that task (above), on the
+command line and from `serve` alike, `kie` and `ask` among them; a region
+task, and words of your own, read a picture at its own size. `/v1/models`
+gives the rule as `pinfer.vision.page_edge` and `page_scale`, and the web
+page counts a run's image tokens by them. There, a box drawn on the page
+and read by a page task is a page to the engine, so a small box is enlarged
+as a small page is, 2x at the most; read by a region task it is not.
+
 **The type is `q6_k`, the tower `q8_0`**, as for Qwen3.5-0.8B. On the 210
 pages at 2304 the `q6_k` file scores 84.9 against `q8_0`'s 84.2 (t 1.3). On
 text alone it is not free: paired nll over the first 2,048 tokens of the
@@ -4371,7 +4434,8 @@ OvisOCR3's `boxes` finds as many blocks or more (0.79 found, 0.79 on a block)
 in about half the tokens (1,047 against 1,988 a page). A small page loses
 blocks: a 582×820 scan had 64% of its blocks found by OvisOCR3 at its own
 size and 92% enlarged to 2048 px on its long edge, as LightOnOCR-3's were.
-pinfer does not enlarge a page, so send a small scan at about that size.
+A page task reads such a scan enlarged by 2x, at 1164 x 1640 (above), short
+of the 2048 measured here.
 
 **Text.** In the olmOCR-bench table above, file by file, LightOnOCR-3 reads
 old math scans better than OvisOCR3 (+9.4, t 2.7) and Xiaomi-OCR-0 old scans
@@ -4438,13 +4502,13 @@ through every OCR file and scores what each one reads:
     pinfer-tools ocr-compare mypages/ models/
 
 Each page goes through each file as `pinfer FILE --image PAGE --task document`
-runs it, with the file's own prompt, sampling and image budget, and the
-task's cap on its answer; a file's `cut` column counts the answers a cap or
-the context ended. One page goes
-through every file before the next starts, so a run stopped early has the
-same pages for all of them, and running the command again goes on from there
-(a rebuilt `pinfer`, a retagged file or new `PINFER_OPTS` reads every page
-again). Pages are png and jpg, and PDFs when poppler's `pdftoppm` is
+runs it, with the file's own prompt, sampling and image budget, a small page
+enlarged as the engine enlarges one, and the task's cap on its answer; a
+file's `cut` column counts the answers a cap or the context ended. One page
+goes through every file before the next starts, so a run stopped early has
+the same pages for all of them, and running the command again goes on from
+there (a rebuilt `pinfer`, a retagged file or new `PINFER_OPTS` reads every
+page again). Pages are png and jpg, and PDFs when poppler's `pdftoppm` is
 installed (each page is drawn 2048 px on its long edge). A page is scored
 against, in this order:
 
