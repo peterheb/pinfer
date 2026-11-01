@@ -4376,6 +4376,11 @@ taken to 2048 under Xiaomi-OCR-0's budget.
 It is a page task's, named or the file's own (above), on the command line
 and from `serve` alike, `kie` and `ask` among them, and a prompt of your own
 with one picture has it too; a region task reads a picture at its own size.
+Your own words gain from it as well: with "Convert this page to Markdown."
+the 512-px pages score 20.1 at their own size and 33.8 enlarged (+13.7, t
+3.81), and 7 of the 70 answers at their own size ran to the cap where none
+enlarged did. The card's prompt, `--task document`, reads the same pages far
+better, at 70.6, so naming the task pays when it fits.
 `--no-enlarge`, or `"enlarge": false` in a request, reads every picture at
 its own size: for one with no small text, where the enlarging only costs
 prefill, or to measure what a picture reads as it is. `/v1/models` gives

@@ -344,6 +344,15 @@ int pn_ocr_max_tokens(const pn_ocr_task *t) {
  * 100 picture is 70 at its own size and 228 at 4x, and would be 2262
  * (core/resize.c's grid, as tests/ocrcheck.c builds it).
  *
+ * Words of the client's own gain from it too, which is why one picture sent
+ * with them is the file's own task (pn_ocr_turn): with "Convert this page
+ * to Markdown." in place of the card's prompt, the 70 pages at 512 px score
+ * 20.1 at their own size and 33.8 enlarged 4x (+13.7, t 3.81; at bfc3d29,
+ * xiaomi6-own512as-t2304 and xiaomi6-own512x4-t2304), and 7 of the 70
+ * answers at their own size reach the 6144 cap where none enlarged do. The
+ * card's prompt, which --task sends, reads the same pages far better
+ * enlarged, at 70.6.
+ *
  * A region is read at its own size: nothing was measured for one. */
 uint32_t pn_ocr_page_edge(const pn_ocr_task *t) {
     return t && t->input == PN_OCR_PAGE ? 2048 : 0;
