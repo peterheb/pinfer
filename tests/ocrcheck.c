@@ -11,10 +11,10 @@
  * no text runs, whose out decides how a terminal shows it; each kind's cap
  * on an answer, and the task a request to serve asks for, whose cap its
  * answer gets when it names none: the one it names, "task", and else its
- * one turn's, which is what the command line makes of the same prompt and
- * picture; and last the floor, which requests enlarge
- * a small page, toward 2048 px by 2x at the most, and the grid that gives
- * under each file's budget.
+ * one turn's, a picture with no text, which is what the command line makes
+ * of the same prompt and picture; and last the floor, which requests
+ * enlarge a small page, toward 2048 px by 4x at the most, and the grid that
+ * gives under each file's budget.
  *
  *     ./tests/ocrcheck
  *
@@ -898,68 +898,74 @@ static void asked_free(const char *name, const pn_ocr *o, char *msgs, const char
 #define TABLE "Parse the table in the image into OTSL."
 
 /* The task a request to serve asks for, whose cap its answer gets when it
- * names no max_tokens: one picture and a task's prompt, as the web page
- * sends them, or the picture alone, which is image.prompt's task or the one
- * that sends the picture alone; and no task for a conversation, two
- * pictures, none, or words of the client's own. */
+ * names no max_tokens: the picture alone, sent with no text part or empty
+ * ones, which is image.prompt's task or the one that sends the picture
+ * alone; and no task for any text, a task's prompt word for word among it,
+ * nor for a conversation, two pictures or none. */
 static void asked(void) {
     pn_ocr o;
     char why[256];
     if (pn_ocr_parse(XIAOMI, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
-    const pn_ocr_task *doc = pn_ocr_find(&o, "document"), *table = pn_ocr_find(&o, "table");
-    asked_free("Xiaomi's table, as the page sends it", &o, page_turn("", TABLE, ""), XIAOMI_DOC, table);
-    asked_free("the document task's prompt", &o, page_turn("", XIAOMI_DOC, ""), XIAOMI_DOC, doc);
+    const pn_ocr_task *doc = pn_ocr_find(&o, "document");
     asked_free("a picture alone, image.prompt", &o, page_turn("", NULL, ""), XIAOMI_DOC, doc);
     asked_free("a picture and empty text, image.prompt", &o, page_turn("", "", ""), XIAOMI_DOC, doc);
     asked_free("a picture alone, no image.prompt and no task for it", &o, page_turn("", NULL, ""), NULL, NULL);
-    asked_free("after a system turn", &o, page_turn("{\"role\":\"system\",\"content\":\"Be exact.\"},", TABLE, ""),
-               XIAOMI_DOC, table);
-    asked_case("the text first", &o, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" TABLE "\"},"
-               PIC "]}]", XIAOMI_DOC, table);
-    asked_case("the prompt in two parts", &o, "[{\"role\":\"user\",\"content\":[" PIC ",{\"type\":\"text\","
+    asked_free("after a system turn", &o, page_turn("{\"role\":\"system\",\"content\":\"Be exact.\"},", NULL, ""),
+               XIAOMI_DOC, doc);
+    asked_case("the empty text first", &o, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"\"},"
+               PIC "]}]", XIAOMI_DOC, doc);
+    asked_case("two empty text parts", &o, "[{\"role\":\"user\",\"content\":[" PIC ",{\"type\":\"text\","
+               "\"text\":\"\"},{\"type\":\"text\",\"text\":\"\"}]}]", XIAOMI_DOC, doc);
+    asked_case("no role", &o, "[{\"content\":[" PIC "]}]", XIAOMI_DOC, doc);
+    asked_case("a picture as a bare image_url", &o, "[{\"role\":\"user\",\"content\":[{\"image_url\":\"data:,\"}]}]",
+               XIAOMI_DOC, doc);
+    asked_free("Table's prompt word for word", &o, page_turn("", TABLE, ""), XIAOMI_DOC, NULL);
+    asked_free("Document's prompt, image.prompt itself", &o, page_turn("", XIAOMI_DOC, ""), XIAOMI_DOC, NULL);
+    asked_case("Table's prompt first", &o, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" TABLE
+               "\"}," PIC "]}]", XIAOMI_DOC, NULL);
+    asked_case("Table's prompt in two parts", &o, "[{\"role\":\"user\",\"content\":[" PIC ",{\"type\":\"text\","
                "\"text\":\"Parse the table \"},{\"type\":\"text\",\"text\":\"in the image into OTSL.\"}]}]",
-               XIAOMI_DOC, table);
-    asked_case("no role", &o, "[{\"content\":[" PIC ",{\"type\":\"text\",\"text\":\"" TABLE "\"}]}]",
-               XIAOMI_DOC, table);
-    asked_case("a picture as a bare image_url", &o, "[{\"role\":\"user\",\"content\":[{\"image_url\":\"data:,\"},"
-               "{\"type\":\"text\",\"text\":\"" TABLE "\"}]}]", XIAOMI_DOC, table);
+               XIAOMI_DOC, NULL);
+    asked_case("an empty part and a space", &o, "[{\"role\":\"user\",\"content\":[" PIC ",{\"type\":\"text\","
+               "\"text\":\"\"},{\"type\":\"text\",\"text\":\" \"}]}]", XIAOMI_DOC, NULL);
     asked_free("words of the client's own", &o, page_turn("", "Read this page.", ""), XIAOMI_DOC, NULL);
-    asked_free("the prompt and a newline", &o, page_turn("", TABLE "\n", ""), XIAOMI_DOC, NULL);
-    /* the page fills a slot itself, so a filled one is the client's words */
     asked_free("kie's fields filled", &o, page_turn("", "Extract key information in the image\n\nPlease "
                "output the key information in JSON format according to the following schema:\n{\n    "
                "\"date\": \"\"\n}", ""), XIAOMI_DOC, NULL);
-    asked_case("two pictures", &o, "[{\"role\":\"user\",\"content\":[" PIC "," PIC ",{\"type\":\"text\","
-               "\"text\":\"" TABLE "\"}]}]", XIAOMI_DOC, NULL);
+    asked_case("two pictures", &o, "[{\"role\":\"user\",\"content\":[" PIC "," PIC "]}]", XIAOMI_DOC, NULL);
     asked_case("no picture, a string", &o, "[{\"role\":\"user\",\"content\":\"" TABLE "\"}]", XIAOMI_DOC, NULL);
-    asked_case("no picture, parts", &o, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\""
-               TABLE "\"}]}]", XIAOMI_DOC, NULL);
+    asked_case("no picture, an empty string", &o, "[{\"role\":\"user\",\"content\":\"\"}]", XIAOMI_DOC, NULL);
+    asked_case("no picture, an empty part", &o, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":"
+               "\"\"}]}]", XIAOMI_DOC, NULL);
     asked_free("a conversation", &o, page_turn("{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"assistant\","
-               "\"content\":\"Hello.\"},", TABLE, ""), XIAOMI_DOC, NULL);
-    asked_free("a user turn before it", &o, page_turn("{\"role\":\"user\",\"content\":\"Hi\"},", TABLE, ""),
+               "\"content\":\"Hello.\"},", NULL, ""), XIAOMI_DOC, NULL);
+    asked_free("a user turn before it", &o, page_turn("{\"role\":\"user\",\"content\":\"Hi\"},", NULL, ""),
                XIAOMI_DOC, NULL);
-    asked_free("an answer after it", &o, page_turn("", TABLE, ",{\"role\":\"assistant\",\"content\":\"<fcel>\"}"),
+    asked_free("an answer after it", &o, page_turn("", NULL, ",{\"role\":\"assistant\",\"content\":\"<fcel>\"}"),
                XIAOMI_DOC, NULL);
-    asked_free("a tool's turn", &o, page_turn("", TABLE, ",{\"role\":\"tool\",\"content\":\"x\"}"), XIAOMI_DOC, NULL);
+    asked_free("a tool's turn", &o, page_turn("", NULL, ",{\"role\":\"tool\",\"content\":\"x\"}"), XIAOMI_DOC, NULL);
     asked_case("a message that is no object", &o, "[3]", XIAOMI_DOC, NULL);
     asked_case("no messages", &o, "[]", XIAOMI_DOC, NULL);
     asked_case("messages that are no list", &o, "{\"role\":\"user\"}", XIAOMI_DOC, NULL);
-    asked_free("no tasks", NULL, page_turn("", TABLE, ""), XIAOMI_DOC, NULL);
+    asked_free("no tasks", NULL, page_turn("", NULL, ""), XIAOMI_DOC, NULL);
     pn_ocr_free(&o);
 
     /* LightOnOCR-3's file has no image.prompt: a picture alone, or with
-     * the empty text the page sends for it, is its document task */
+     * empty text, is its document task, and its grounding prompt sent as
+     * text is the client's */
     if (pn_ocr_parse(LIGHTON, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
     asked_free("LightOn's picture alone", &o, page_turn("", NULL, ""), NULL, pn_ocr_find(&o, "document"));
     asked_free("LightOn's picture and empty text", &o, page_turn("", "", ""), NULL, pn_ocr_find(&o, "document"));
-    asked_free("LightOn's grounding", &o, page_turn("", "grounding", ""), NULL, pn_ocr_find(&o, "layout"));
+    asked_free("LightOn's grounding prompt", &o, page_turn("", "grounding", ""), NULL, NULL);
     pn_ocr_free(&o);
 
     char *ovis = ovis_list();
     if (pn_ocr_parse(ovis, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); free(ovis); return; }
     asked_free("Ovis's picture alone", &o, page_turn("", NULL, ""), OVIS_MARKDOWN, pn_ocr_find(&o, "document"));
-    asked_free("Ovis's layout", &o, page_turn("", OVIS_STRUCTURED, ""), OVIS_MARKDOWN, pn_ocr_find(&o, "layout"));
-    asked_free("Ovis's boxes", &o, page_turn("", OVIS_LAYOUT, ""), OVIS_MARKDOWN, pn_ocr_find(&o, "boxes"));
+    asked_free("Ovis's Markdown prompt, image.prompt itself", &o, page_turn("", OVIS_MARKDOWN, ""), OVIS_MARKDOWN,
+               NULL);
+    asked_free("Ovis's layout prompt", &o, page_turn("", OVIS_STRUCTURED, ""), OVIS_MARKDOWN, NULL);
+    asked_free("Ovis's boxes prompt", &o, page_turn("", OVIS_LAYOUT, ""), OVIS_MARKDOWN, NULL);
     pn_ocr_free(&o);
     free(ovis);
 }
@@ -1029,11 +1035,13 @@ static void named(void) {
                  "\"content\":\"Read it.\"}]")), doc, NULL);
     request_case("document to /v1/completions, a prompt and no messages", &o, X,
                  strdup("{\"task\":\"document\",\"prompt\":\"Read it.\"}"), doc, NULL);
-    request_case("null names none: Document's prompt", &o, X, request("null", "", page_turn("", XIAOMI_DOC, "")), doc,
-                 NULL);
+    request_case("null names none: the picture alone", &o, X, request("null", "", page_turn("", NULL, "")), doc, NULL);
+    request_case("null names none: Document's prompt, the client's text", &o, X,
+                 request("null", "", page_turn("", XIAOMI_DOC, "")), NULL, NULL);
     request_case("null names none: words of the client's own", &o, X, request("null", "", page_turn("", "Read this.",
                  "")), NULL, NULL);
-    request_case("no name: Document's prompt", &o, X, request(NULL, "", page_turn("", XIAOMI_DOC, "")), doc, NULL);
+    request_case("no name: Document's prompt, the client's text", &o, X, request(NULL, "", page_turn("", XIAOMI_DOC,
+                 "")), NULL, NULL);
     request_case("no name: kie's fields filled", &o, X, request(NULL, "", page_turn("", KIE_DATE, "")), NULL, NULL);
     request_case("no name: the picture alone", &o, X, request(NULL, "", page_turn("", NULL, "")), doc, NULL);
     const char *list = "; its tasks are document, text, table, formula, kie, ask";
@@ -1059,7 +1067,7 @@ static void named(void) {
      * whole page reads it at its own size, kie and ask enlarge it */
     g_n++;
     if (pn_ocr_page_edge(text) || pn_ocr_page_edge(kie) != 2048 || pn_ocr_page_edge(ask) != 2048
-        || pn_ocr_page_scale(kie) != 2) {
+        || pn_ocr_page_scale(kie) != 4) {
         g_bad++;
         printf("FAIL named: text toward %u, kie %u, ask %u\n", pn_ocr_page_edge(text), pn_ocr_page_edge(kie),
                pn_ocr_page_edge(ask));
@@ -1095,44 +1103,48 @@ static void turn_case(const char *what, const pn_ocr *o, int pictures, const cha
     pn_json_free(&d);
 }
 
-/* A prompt that is a task's own, byte for byte, with one picture, is that
- * task on the command line as the same request is to serve: Document's
- * prompt from --file, as a bake sends it, and a region task's, which reads
- * the page at its own size. Not with a newline after it or a space before,
- * not with two pictures or none, not a slot filled in or words of the
- * client's own. An empty prompt is a picture with no text, the file's
- * image.prompt's task, or the picture alone's. */
+/* A prompt is the client's own and no task, on the command line as the
+ * same request is to serve: Document's prompt word for word from --file, as
+ * a bake sends it, and it with a newline after it; a region task's; kie's
+ * as the file has it, {fields} and all, or filled in; words of the
+ * client's own, a space among them. With one picture an empty prompt, or
+ * none, is the picture alone: the file's image.prompt's task, or the one
+ * that sends the picture alone. Two pictures or none are no task either
+ * way. */
 static void turns(void) {
     pn_ocr o;
     char why[256];
     if (pn_ocr_parse(XIAOMI, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
-    const pn_ocr_task *doc = pn_ocr_find(&o, "document"), *table = pn_ocr_find(&o, "table");
-    turn_case("Document's prompt", &o, 1, XIAOMI_DOC, XIAOMI_DOC, doc);
-    turn_case("Table's prompt, a region task's", &o, 1, TABLE, XIAOMI_DOC, table);
+    const pn_ocr_task *doc = pn_ocr_find(&o, "document");
+    turn_case("Document's prompt, image.prompt itself", &o, 1, XIAOMI_DOC, XIAOMI_DOC, NULL);
     turn_case("Document's prompt and a newline, as a file may end", &o, 1, XIAOMI_DOC "\n", XIAOMI_DOC, NULL);
-    turn_case("a space and Document's prompt", &o, 1, " " XIAOMI_DOC, XIAOMI_DOC, NULL);
-    turn_case("Document's prompt, two pictures", &o, 2, XIAOMI_DOC, XIAOMI_DOC, NULL);
-    turn_case("Document's prompt, no picture", &o, 0, XIAOMI_DOC, XIAOMI_DOC, NULL);
+    turn_case("Table's prompt, a region task's", &o, 1, TABLE, XIAOMI_DOC, NULL);
+    turn_case("kie's prompt as the file has it, {fields} and all", &o, 1, pn_ocr_find(&o, "kie")->prompt, XIAOMI_DOC,
+              NULL);
     turn_case("kie's fields filled", &o, 1, "Extract key information in the image\n\nPlease output the key "
               "information in JSON format according to the following schema:\n{\n    \"date\": \"\"\n}", XIAOMI_DOC,
               NULL);
-    turn_case("kie's prompt as the file has it, {fields} and all", &o, 1, pn_ocr_find(&o, "kie")->prompt, XIAOMI_DOC,
-              pn_ocr_find(&o, "kie"));
     turn_case("words of the client's own", &o, 1, "What is this?", XIAOMI_DOC, NULL);
+    turn_case("a space", &o, 1, " ", XIAOMI_DOC, NULL);
+    turn_case("Document's prompt, two pictures", &o, 2, XIAOMI_DOC, XIAOMI_DOC, NULL);
+    turn_case("Document's prompt, no picture", &o, 0, XIAOMI_DOC, XIAOMI_DOC, NULL);
     turn_case("an empty prompt, image.prompt's task", &o, 1, "", XIAOMI_DOC, doc);
     turn_case("no prompt, image.prompt's task", &o, 1, NULL, XIAOMI_DOC, doc);
     turn_case("an empty prompt, two pictures", &o, 2, "", XIAOMI_DOC, NULL);
+    turn_case("no prompt, no picture", &o, 0, NULL, XIAOMI_DOC, NULL);
     pn_ocr_free(&o);
 
     if (pn_ocr_parse(LIGHTON, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
     turn_case("LightOn's empty prompt, the picture alone", &o, 1, "", NULL, pn_ocr_find(&o, "document"));
-    turn_case("LightOn's grounding", &o, 1, "grounding", NULL, pn_ocr_find(&o, "layout"));
+    turn_case("LightOn's no prompt, the picture alone", &o, 1, NULL, NULL, pn_ocr_find(&o, "document"));
+    turn_case("LightOn's grounding prompt", &o, 1, "grounding", NULL, NULL);
     pn_ocr_free(&o);
 
     char *ovis = ovis_list();
     if (pn_ocr_parse(ovis, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); free(ovis); return; }
-    turn_case("Ovis's Markdown prompt", &o, 1, OVIS_MARKDOWN, OVIS_MARKDOWN, pn_ocr_find(&o, "document"));
-    turn_case("Ovis's layout prompt", &o, 1, OVIS_STRUCTURED, OVIS_MARKDOWN, pn_ocr_find(&o, "layout"));
+    turn_case("Ovis's no prompt, image.prompt's task", &o, 1, NULL, OVIS_MARKDOWN, pn_ocr_find(&o, "document"));
+    turn_case("Ovis's Markdown prompt, image.prompt itself", &o, 1, OVIS_MARKDOWN, OVIS_MARKDOWN, NULL);
+    turn_case("Ovis's layout prompt", &o, 1, OVIS_STRUCTURED, OVIS_MARKDOWN, NULL);
     pn_ocr_free(&o);
     free(ovis);
 }
@@ -1151,19 +1163,20 @@ static void edge_case(const char *name, const pn_ocr *o, char *msgs, const char 
     else {
         const pn_ocr_task *t = pn_ocr_asked(o, &d, pn_json_root(&d), image_prompt);
         uint32_t e = pn_ocr_page_edge(t), k = pn_ocr_page_scale(t);
-        if (e != (page ? 2048u : 0u) || k != (page ? 2u : 0u)) {
+        if (e != (page ? 2048u : 0u) || k != (page ? 4u : 0u)) {
             g_bad++;
             printf("FAIL floor %s: toward %u by %u at the most, not %s\n", name, e, k,
-                   page ? "2048 by 2" : "its own size");
+                   page ? "2048 by 4" : "its own size");
         }
     }
     pn_json_free(&d);
 }
 
 /* Which requests enlarge a small page: the ones pn_ocr_asked resolves to a
- * task whose input is a page, and the command line's --task for such a
- * task. Not a region, not words of the client's own (a slot the client
- * filled is that), not a conversation. */
+ * task whose input is a page, the picture alone, and the command line's
+ * --task for such a task. Not a region, not text of the client's own (a
+ * task's prompt word for word is that, and a slot the client filled), not a
+ * conversation. */
 static void floor_requests(void) {
     pn_ocr o;
     char why[256];
@@ -1175,16 +1188,16 @@ static void floor_requests(void) {
         const pn_ocr_task *t = pn_ocr_find(&o, xiaomi[i].id);
         uint32_t e = pn_ocr_page_edge(t), k = pn_ocr_page_scale(t);
         g_n++;
-        if (e != (xiaomi[i].page ? 2048u : 0u) || k != (xiaomi[i].page ? 2u : 0u)) {
+        if (e != (xiaomi[i].page ? 2048u : 0u) || k != (xiaomi[i].page ? 4u : 0u)) {
             g_bad++;
             printf("FAIL floor: --task %s enlarges toward %u by %u at the most\n", xiaomi[i].id, e, k);
         }
     }
-    edge_case("Xiaomi's document, as the page sends it", &o, page_turn("", XIAOMI_DOC, ""), XIAOMI_DOC, 1);
     edge_case("a picture alone, image.prompt", &o, page_turn("", NULL, ""), XIAOMI_DOC, 1);
     edge_case("a picture and empty text", &o, page_turn("", "", ""), XIAOMI_DOC, 1);
     edge_case("after a system turn", &o, page_turn("{\"role\":\"system\",\"content\":\"Be exact.\"},",
-              XIAOMI_DOC, ""), XIAOMI_DOC, 1);
+              NULL, ""), XIAOMI_DOC, 1);
+    edge_case("Document's prompt, the client's text", &o, page_turn("", XIAOMI_DOC, ""), XIAOMI_DOC, 0);
     edge_case("a table, a region", &o, page_turn("", TABLE, ""), XIAOMI_DOC, 0);
     edge_case("a formula, a region", &o, page_turn("", "Identify the formula in the image and represent "
               "it using LATEX format.", ""), XIAOMI_DOC, 0);
@@ -1201,14 +1214,14 @@ static void floor_requests(void) {
     if (pn_ocr_parse(LIGHTON, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); return; }
     edge_case("LightOn's picture alone", &o, page_turn("", NULL, ""), NULL, 1);
     edge_case("LightOn's picture and empty text", &o, page_turn("", "", ""), NULL, 1);
-    edge_case("LightOn's grounding", &o, page_turn("", "grounding", ""), NULL, 1);
+    edge_case("LightOn's grounding prompt, the client's text", &o, page_turn("", "grounding", ""), NULL, 0);
     pn_ocr_free(&o);
 
     char *ovis = ovis_list();
     if (pn_ocr_parse(ovis, &o, why, sizeof why)) { g_bad++; printf("FAIL %s\n", why); free(ovis); return; }
     edge_case("Ovis's picture alone", &o, page_turn("", NULL, ""), OVIS_MARKDOWN, 1);
-    edge_case("Ovis's layout", &o, page_turn("", OVIS_STRUCTURED, ""), OVIS_MARKDOWN, 1);
-    edge_case("Ovis's boxes", &o, page_turn("", OVIS_LAYOUT, ""), OVIS_MARKDOWN, 1);
+    edge_case("Ovis's layout prompt, the client's text", &o, page_turn("", OVIS_STRUCTURED, ""), OVIS_MARKDOWN, 0);
+    edge_case("Ovis's boxes prompt, the client's text", &o, page_turn("", OVIS_LAYOUT, ""), OVIS_MARKDOWN, 0);
     pn_ocr_free(&o);
     free(ovis);
 
@@ -1269,11 +1282,11 @@ static void read_at(uint32_t w, uint32_t h, const pn_ocr_task *t, uint32_t *rw, 
 /* The grid of a page read by a page task (Xiaomi-OCR-0's document; every
  * page task's is the same), under both budgets the files have
  * (Xiaomi-OCR-0's and OvisOCR3's 2304, LightOnOCR-3's 4096): a 1024-px page
- * gets the grid of the same page at 2048, and a 512-px one that of the page
- * at 1024, 2x and no more; a page of 2048 or more, and a picture a region
- * task or no task reads, get their own; the aspect is kept, to the pixel at
- * 2048 and exactly under it; a strip past 200:1 is still past it, and no
- * size reads past the budget. */
+ * and a 512-px one get the grid of the same page at 2048, and a 256-px one
+ * that of the page at 1024, 4x and no more; a page of 2048 or more, and a
+ * picture a region task or no task reads, get their own; the aspect is
+ * kept, to the pixel at 2048 and exactly under it; a strip past 200:1 is
+ * still past it, and no size reads past the budget. */
 static void floor_grids(void) {
     pn_ocr o;
     char why[256];
@@ -1291,7 +1304,8 @@ static void floor_grids(void) {
         for (int i = 0; i < COUNT_OF(pages); i++) {
             uint32_t W = pages[i][0], H = pages[i][1];
             grid_case("a 1024-px page", W / 2, H / 2, page, W, H, B);
-            grid_case("a 512-px page", W / 4, H / 4, page, W / 2, H / 2, B);
+            grid_case("a 512-px page", W / 4, H / 4, page, W, H, B);
+            grid_case("a 256-px page", W / 8, H / 8, page, W / 2, H / 2, B);
             grid_case("a 2048-px page", W, H, page, W, H, B);
         }
         grid_case("a larger page", 3000, 4000, page, 3000, 4000, B);
@@ -1312,37 +1326,40 @@ static void floor_grids(void) {
         }
     }
 
-    /* Under 1024 px a page goes to 2x, not to 2048, and core/ocr.c's
-     * numbers, under 2304: a 495 x 700 page, A4 at 700 px, is 330 tokens at
-     * its own size and 1364 at 2x (990 x 1400), and taken to 2048 would be
-     * 2280; a 150 x 100 picture is 70 at its own size and at 2x (300 x 200,
-     * the 64-token floor scales both up), and would be 2262. */
-    static const struct { uint32_t w, h, rw, rh, own, page, to_edge; } twice[] = {
-        { 495, 700, 990, 1400, 330, 1364, 2280 }, { 150, 100, 300, 200, 70, 70, 2262 },
-        { 700, 990, 1400, 1980, 0, 0, 0 }, { 1023, 700, 2046, 1400, 0, 0, 0 },
-        { 1024, 700, 2048, 1400, 0, 0, 0 }, { 1, 1, 2, 2, 0, 0, 0 },
+    /* Under 512 px a page goes to 4x, not to 2048, and core/ocr.c's
+     * numbers, under 2304: a 181 x 256 page, A4 at 256 px, is 70 tokens at
+     * its own size and 736 at 4x (724 x 1024), and taken to 2048 would be
+     * 2280; a 150 x 100 picture is 70 at its own size (the 64-token floor
+     * scales it up) and 228 at 4x (600 x 400), and would be 2262. From 512
+     * px a page goes to 2048: a 495 x 700 one, A4 at 700 px, is 330 tokens
+     * at its own size and 2280 at 1448 x 2048. */
+    static const struct { uint32_t w, h, rw, rh, own, page, to_edge; } four[] = {
+        { 181, 256, 724, 1024, 70, 736, 2280 }, { 150, 100, 600, 400, 70, 228, 2262 },
+        { 495, 700, 1448, 2048, 330, 2280, 2280 }, { 511, 300, 2044, 1200, 0, 0, 0 },
+        { 512, 362, 2048, 1448, 0, 0, 0 }, { 1023, 700, 2048, 1401, 0, 0, 0 },
+        { 1024, 700, 2048, 1400, 0, 0, 0 }, { 1, 1, 4, 4, 0, 0, 0 },
     };
-    for (int i = 0; i < COUNT_OF(twice); i++) {
+    for (int i = 0; i < COUNT_OF(four); i++) {
         uint32_t rw, rh, ow = 0, oh = 0, pw = 0, ph = 0, ew = 0, eh = 0;
-        read_at(twice[i].w, twice[i].h, page, &rw, &rh);
-        int ok = rw == twice[i].rw && rh == twice[i].rh;
-        if (ok && twice[i].own)
-            ok = !grid_of(twice[i].w, twice[i].h, NULL, 2304, &ow, &oh)
-                 && !grid_of(twice[i].w, twice[i].h, page, 2304, &pw, &ph)
-                 && !grid_at(twice[i].w, twice[i].h, 2048, 1000, 2304, &ew, &eh)
-                 && ow * oh == twice[i].own && pw * ph == twice[i].page && ew * eh == twice[i].to_edge;
+        read_at(four[i].w, four[i].h, page, &rw, &rh);
+        int ok = rw == four[i].rw && rh == four[i].rh;
+        if (ok && four[i].own)
+            ok = !grid_of(four[i].w, four[i].h, NULL, 2304, &ow, &oh)
+                 && !grid_of(four[i].w, four[i].h, page, 2304, &pw, &ph)
+                 && !grid_at(four[i].w, four[i].h, 2048, 1000, 2304, &ew, &eh)
+                 && ow * oh == four[i].own && pw * ph == four[i].page && ew * eh == four[i].to_edge;
         g_n++;
         if (!ok) {
             g_bad++;
             printf("FAIL floor: %ux%u as a page reads at %ux%u, %u tokens (own %u, to 2048 %u)\n",
-                   twice[i].w, twice[i].h, rw, rh, pw * ph, ow * oh, ew * eh);
+                   four[i].w, four[i].h, rw, rh, pw * ph, ow * oh, ew * eh);
         }
     }
 
     /* Every size up to 63 px a side and every 16th past that, under 2048,
-     * as a page: with a long side of 1024 or more, its long side is 2048 and
+     * as a page: with a long side of 512 or more, its long side is 2048 and
      * its short side within half a pixel of the aspect's, on the same side,
-     * and under 1024 both sides twice its own; past 200:1 where it is past
+     * and under 512 both sides four times its own; past 200:1 where it is past
      * it at its own size, and inside it where it is well inside, at 190:1;
      * and inside the line, its grid within the budget. */
     int bad = 0, n = 0;
@@ -1352,8 +1369,8 @@ static void floor_grids(void) {
             read_at(w, h, page, &rw, &rh);
             uint32_t s = w >= h ? rh : rw, l = w >= h ? rw : rh;
             double want = (double)lo * 2048.0 / (double)hi;
-            int ok = hi >= 1024 ? l == 2048 && (w >= h) == (rw >= rh) && s >= 1 && fabs((double)s - want) <= 0.5
-                                : rw == 2 * w && rh == 2 * h;
+            int ok = hi >= 512 ? l == 2048 && (w >= h) == (rw >= rh) && s >= 1 && fabs((double)s - want) <= 0.5
+                               : rw == 4 * w && rh == 4 * h;
             ok = ok && (!past_line(w, h) || past_line(rw, rh)) && (hi > 190ull * lo || !past_line(rw, rh));
             for (int k = 0; k < 2 && ok && !past_line(rw, rh); k++) {
                 uint32_t gw, gh;
@@ -1369,12 +1386,13 @@ static void floor_grids(void) {
      * and one at 100:1 inside it both ways. Where the long side goes to 2048
      * the short side's pixel moves it: read there a 10-px side is 204.8:1,
      * so 10 x 1960 (196:1) is past it as a page, as the same strip at 2048,
-     * 10 x 2048, is at its own size. Under 1024 the aspect is kept exactly:
-     * 5 x 999 is inside both ways, 5 x 1001 past both ways. */
+     * 10 x 2048, is at its own size, and so is 5 x 999 (199.8:1), which is
+     * read there. Under 512 the aspect is kept exactly: 2 x 399 is inside
+     * both ways, 2 x 401 past both ways. */
     static const struct { uint32_t w, h; int own, page; } line[] = {
         { 10, 2001, 1, 1 }, { 2001, 10, 1, 1 }, { 7, 1500, 1, 1 }, { 1, 300, 1, 1 },
         { 20, 2000, 0, 0 }, { 2000, 20, 0, 0 }, { 10, 1960, 0, 1 }, { 10, 2048, 1, 1 },
-        { 5, 999, 0, 0 }, { 5, 1001, 1, 1 },
+        { 5, 999, 0, 1 }, { 5, 1001, 1, 1 }, { 2, 399, 0, 0 }, { 2, 401, 1, 1 },
     };
     for (int i = 0; i < COUNT_OF(line); i++) {
         uint32_t rw, rh;

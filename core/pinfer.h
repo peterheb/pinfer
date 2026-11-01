@@ -616,8 +616,8 @@ void   pn_forward_logprobs(pn_ctx *c, const int32_t *tokens, const int32_t *targ
  * A picture is w x h. `edge` and `scale` enlarge a small one before its grid
  * is chosen: a long edge under `edge` is scaled up toward it, by `scale` at
  * the most (pn_image_read_size). 0 and 0 read it at its own size; a page
- * task's 2048 and 2 (pn_ocr_page_edge, pn_ocr_page_scale) read a 1024-px page
- * as the same page at 2048 is read, and a 700-px one at 1400. */
+ * task's 2048 and 4 (pn_ocr_page_edge, pn_ocr_page_scale) read a page of 512
+ * px or more as the same page at 2048 is read, and a 256-px one at 1024. */
 typedef struct { uint32_t w, h; const uint8_t *rgb; uint32_t edge, scale; } pn_image;   /* [h][w][3] */
 typedef struct {
     uint32_t n, gh, gw;   /* image tokens = gh*gw; the MERGED grid, row-major */

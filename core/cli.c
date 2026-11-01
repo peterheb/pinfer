@@ -340,10 +340,10 @@ static void usage(void) {
 "              prompt argument is that: --task kie \"date, total\". A task\n"
 "              that reads a page, as a page sent with no prompt does,\n"
 "              enlarges one under 2048 px on its long edge toward 2048, by\n"
-"              2x at the most, and --image-tokens holds that as it holds\n"
-"              any picture. Without --task, a prompt that is a task's own,\n"
-"              byte for byte, with one picture, is that task, as serve\n"
-"              reads the same request\n"
+"              4x at the most, and --image-tokens holds that as it holds\n"
+"              any picture. Without --task, a prompt of your own, even a\n"
+"              task's word for word, is read as written: the picture at its\n"
+"              own size and no cap but -n\n"
 "  --tables html|otsl  for a model that writes its tables as OTSL\n"
 "              (Xiaomi-OCR-0): rewrite each as an HTML table, which a\n"
 "              Markdown viewer draws (the default), or leave its own form\n"
@@ -1143,7 +1143,7 @@ static int cmd_model(int argc, char **argv, int force_chat) {
     /* the OCR task this answer is, whose out says the form it comes in,
      * whose cap it stops at and, for a page task, how far a small page is
      * enlarged: --task's, or for a page and no question the file's own
-     * (pn_ocr_bare), or the one whose prompt the prompt is */
+     * (pn_ocr_bare); a prompt of your own is none */
     const pn_ocr_task *job = NULL;
     char *task = o.task ? ocr_task(&m, &o, prompt, force_chat, &job) : NULL;
     if (task) prompt = task;
@@ -1154,11 +1154,12 @@ static int cmd_model(int argc, char **argv, int force_chat) {
         prompt = "";
         job = pn_ocr_turn(m.ocr, o.images.n, NULL, pn_model_meta(&m, "image.prompt"));
     }
-    /* A prompt that is a task's own, byte for byte, with one picture, is
-     * that task, as serve reads the same request (pn_ocr_turn, which
-     * pn_ocr_asked reads a request's turn with): the same floor, cap and
-     * form from both. A bake that sends Document's prompt with --file is
-     * the document task. */
+    /* An empty prompt is a page and no question as well, as an empty text
+     * part is to serve (pn_ocr_turn, which pn_ocr_asked reads a request's
+     * turn with). Any other prompt is yours and no task, even a task's own
+     * word for word, from --file or not: the model reads it as written,
+     * with the picture at its own size, and the answer has no cap but -n
+     * and is shown as a chat answer is. --task names a task. */
     else if (!task && prompt && !o.msgs)
         job = pn_ocr_turn(m.ocr, o.images.n, prompt, pn_model_meta(&m, "image.prompt"));
     int max_tok = (int)c->max_ctx + 16;

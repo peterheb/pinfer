@@ -975,10 +975,11 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         bad = "tables must be \"html\" or \"otsl\"";
     /* The OCR task this request is (pn_ocr_request): the one it names,
      * "task": ID, ours beside tables, as --task names one, which the web
-     * page sends for each listed task it runs; else one picture and a
-     * task's prompt, or the picture alone (pn_ocr_asked), as the command
-     * line reads its prompt too. A page task enlarges a small page (below), and
-     * a task's answer stops at its cap (further below). An id the file lacks
+     * page sends for each listed task it runs; else the picture alone, one
+     * picture and no text (pn_ocr_asked), as the command line reads its
+     * prompt too. Text of the client's own is no task, a task's prompt word
+     * for word among it. A page task enlarges a small page (below), and a
+     * task's answer stops at its cap (further below). An id the file lacks
      * is a 400 that lists its tasks. */
     const pn_ocr_task *job = NULL;
     int job_cap = 0;                    /* and its cap is this answer's */
@@ -2626,10 +2627,10 @@ int pn_serve_main(int argc, char **argv) {
                         "task's request without one has the task's own cap, 12288 for a\n"
                         "layout and 6144 for the rest, which /v1/models lists with each task.\n"
                         "A task that reads a page enlarges one under 2048 px on its long\n"
-                        "edge toward 2048, by 2x at the most, before --image-tokens holds\n"
+                        "edge toward 2048, by 4x at the most, before --image-tokens holds\n"
                         "it to the budget. A request names its task with \"task\": ID, an\n"
-                        "id /v1/models lists; one that names none is the task whose prompt\n"
-                        "it sends with one picture, or the picture alone's.\n"
+                        "id /v1/models lists; one that names none is a task only as one\n"
+                        "picture and no text, and text of its own is read as written.\n"
                         "--no-cache prefills every request from zero instead of reusing the\n"
                         "prefix the context already holds.\n"
                         "--draft is prompt-lookup decoding, up to K tokens proposed per step\n"

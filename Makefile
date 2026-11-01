@@ -408,7 +408,7 @@ $(B)tests/otslcheck$(EXE): tests/otslcheck.c core/otsl.c core/otsl.h
 # An OCR file's tasks on their own: the ocr.tasks parser against malformed,
 # truncated and mutated lists and a newer pinfer's tasks, each slot filled as
 # Xiaomi-OCR-0's demo fills it, each task's cap, the task a request to serve
-# asks for, and which requests enlarge a small page, toward 2048 px by 2x at
+# asks for, and which requests enlarge a small page, toward 2048 px by 4x at
 # the most, with the grid that gives (core/resize.c, built as core/resize.o
 # is, without fused multiply-adds). The engine calls are stubbed, so it links
 # four files.

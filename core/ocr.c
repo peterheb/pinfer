@@ -278,11 +278,11 @@ int pn_ocr_max_tokens(const pn_ocr_task *t) {
 /* ---------------------------------------------------------- the floor -- */
 
 /* A page task enlarges a page under 2048 px on its long edge before its grid
- * is chosen: by 2048 / long, and by 2x at the most, the aspect kept. So a
- * 1024-px page gets the grid the same page at 2048 gets, and a 700-px one
- * that of 1400. The engine's resize takes the picture there once, from the
- * pixels sent (pn_image_read_size), and the file's image budget then applies
- * as it always does.
+ * is chosen: by 2048 / long, and by 4x at the most, the aspect kept. So a
+ * page of 512 px or more gets the grid the same page at 2048 gets, and a
+ * 256-px one that of 1024. The engine's resize takes the picture there once,
+ * from the pixels sent (pn_image_read_size), and the file's image budget then
+ * applies as it always does.
  *
  * Read at its own size a small page loses a lot, and the same pixels
  * enlarged lose almost nothing. On the bake-off's olmOCR-bench pages
@@ -320,11 +320,24 @@ int pn_ocr_max_tokens(const pn_ocr_task *t) {
  * median of 2958 tokens under its 4096), as its card renders pages, and
  * filling its budget would add some 1,100 tokens to every page, unmeasured.
  *
- * 2x and no more: 1024 px to 2048 is the only factor the trial measured,
- * and past it a picture holds too little to read while its tokens keep
- * growing. Under Xiaomi-OCR-0's 2304, a 495 x 700 page is 330 tokens at its
- * own size and 1364 at 2x, and would be 2280 taken to 2048; a 150 x 100
- * picture is 70 at its own size and at 2x, and would be 2262 at 2048
+ * 4x and no more. The same 70 pages shrunk to 512 px (Lanczos), read at that
+ * size, enlarged 2x and enlarged 4x (bicubic), each beforehand, as --task
+ * document through Xiaomi-OCR-0's q6_k file at 2304 and scored as above (the
+ * answers under ~/pinfer-models/tmp/ocr/set30/raw/, xiaomi6-s512as-t2304,
+ * xiaomi6-s512x2-t2304 and xiaomi6-s512x4-t2304):
+ *
+ *     512 px   2x    4x   1024 px   page   4x - 2x        4x - 1024 px
+ *      24.1   58.7  70.6    74.6    87.4   +11.9 (t 4.48)  -4.1 (t 1.34)
+ *
+ * 4x reads a 512-px page about as well as a 1024-px one reads at its own
+ * size, and long tiny text gains most: 0.0 at 512 px, 27.1 at 2x, 66.1 at
+ * 4x. A median page's prompt is 248 tokens at 512 px, 808 at 2x and 2340 at
+ * 4x. One 4x answer of the 70 reached the 6144 cap, on a page whose 512-px
+ * and 2x answers ran to 4,832 and 4,943 tokens. Past 4x nothing was
+ * measured, and the tokens keep growing while the picture holds ever less:
+ * under Xiaomi-OCR-0's 2304, a 181 x 256 page, A4 at 256 px, is 70 tokens
+ * at its own size and 736 at 4x, and would be 2280 taken to 2048; a 150 x
+ * 100 picture is 70 at its own size and 228 at 4x, and would be 2262
  * (core/resize.c's grid, as tests/ocrcheck.c builds it).
  *
  * A region is read at its own size: nothing was measured for one. */
@@ -332,7 +345,7 @@ uint32_t pn_ocr_page_edge(const pn_ocr_task *t) {
     return t && t->input == PN_OCR_PAGE ? 2048 : 0;
 }
 uint32_t pn_ocr_page_scale(const pn_ocr_task *t) {
-    return t && t->input == PN_OCR_PAGE ? 2 : 0;
+    return t && t->input == PN_OCR_PAGE ? 4 : 0;
 }
 
 const pn_ocr_task *pn_ocr_asked(const pn_ocr *o, pn_json_doc *d, pn_json_node *msgs,
@@ -364,7 +377,7 @@ const pn_ocr_task *pn_ocr_asked(const pn_ocr *o, pn_json_doc *d, pn_json_node *m
 }
 
 const pn_ocr_task *pn_ocr_turn(const pn_ocr *o, int pictures, const char *text, const char *image_prompt) {
-    return pictures == 1 ? pn_ocr_bare(o, text && *text ? text : image_prompt) : NULL;
+    return pictures == 1 && !(text && *text) ? pn_ocr_bare(o, image_prompt) : NULL;
 }
 
 int pn_ocr_request(const pn_ocr *o, const char *name, pn_json_doc *d, pn_json_node *root,
