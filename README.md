@@ -4166,17 +4166,20 @@ question using a single word or phrase." `pinfer info` lists the tasks, and
 a request's `"tables": "otsl"` asks for one answer's tables as the model
 wrote them.
 
-**A request is the task it names, or the one its prompt is.** `--task` names
-one on the command line, and a request to `serve` names one with
-`"task": "kie"`, as the web page does with each of the file's tasks. A task
-named is that task whatever the text sent, so `kie`'s fields and `ask`'s
-question, filled in, are read as those tasks. A request that names none is,
-on both, the task whose prompt it sends, byte for byte, with one picture,
-or, sent with no text, the task a page sent alone is (above): Document's
-prompt sent with `--file` is the document task, and words of your own are
-no task's. An id the file lacks lists its tasks, from `serve` as a 400.
-Which task it is decides where the answer stops, whether a small page is
-enlarged (both below) and, on the command line, how the answer is shown.
+**A request is the task it names.** `--task` names one on the command line,
+and a request to `serve` names one with `"task": "kie"` (from OpenAI's
+Python client, `extra_body={"task": "kie"}`), as the web page does with each
+of the file's tasks. A task named is that task whatever the text sent, so
+`kie`'s fields and `ask`'s question, filled in, are read as those tasks. A
+request that names none is a task only as one picture with no text, the
+task a page sent alone is (above). Text of your own is no task, a task's
+prompt word for word among it, from `--file` or in a request: the model
+reads it as written, with the picture at its own size, and the answer stops
+only where a chat answer would (`-n`, `max_tokens`). Naming a task is how to
+have its handling, and a prompt of your own how to have none. An id the
+file lacks lists its tasks, from `serve` as a 400. Which task it is decides
+where the answer stops, whether a small page is enlarged (both below) and,
+on the command line, how the answer is shown.
 
 **An answer stops at its task's cap.** A model that starts a reference list
 over, or writes one phrase again and again, would otherwise run to the end of
@@ -4309,11 +4312,11 @@ reads a full page at its own size.
 
 **A small page is read enlarged.** A task that reads a page (`document`,
 `kie` and `ask` here, and every task of LightOnOCR-3's and OvisOCR3's,
-below) enlarges a picture under 2048 px on its long edge toward 2048, by 2x
-at the most, its aspect kept: a 1024-px page gets the grid the same page at
-2048 gets, and a 700-px one that of 1400. The file's budget then applies as
-before, and the engine resizes the picture to that grid once, from the
-pixels it was sent (`core/ocr.c`, `pn_ocr_page_edge` and
+below) enlarges a picture under 2048 px on its long edge toward 2048, by 4x
+at the most, its aspect kept: a page of 512 px or more gets the grid the
+same page at 2048 gets, and a 256-px one that of 1024. The file's budget
+then applies as before, and the engine resizes the picture to that grid
+once, from the pixels it was sent (`core/ocr.c`, `pn_ocr_page_edge` and
 `pn_ocr_page_scale`). The region tasks read a box at its own size. Read at
 its own size a small page loses a lot, and the same pixels enlarged lose
 almost nothing. Each page of the 210 was shrunk to 1024 px on its long edge
@@ -4346,17 +4349,35 @@ the whole budget because 2048 is what was measured, and the size
 olmOCR-bench renders its pages at: a 2048-px page is past Xiaomi-OCR-0's and
 OvisOCR3's 2304 tokens anyway, and LightOnOCR-3 reads one at its own size,
 as its card renders a page, where filling its 4096 would add some 1,100
-tokens to every page. The enlargement stops at 2x because 2x is the only
-factor measured, and past it a picture holds too little to read while its
-tokens keep growing: a 495 x 700 page is 330 tokens at its own size and
-1364 at 2x, and would be 2280 taken to 2048 under Xiaomi-OCR-0's budget.
-It is a page task's, whichever way a request is that task (above), on the
-command line and from `serve` alike, `kie` and `ask` among them; a region
-task, and words of your own, read a picture at its own size. `/v1/models`
-gives the rule as `pinfer.vision.page_edge` and `page_scale`, and the web
-page counts a run's image tokens by them. There, a box drawn on the page
-and read by a page task is a page to the engine, so a small box is enlarged
-as a small page is, 2x at the most; read by a region task it is not.
+tokens to every page.
+
+The enlargement goes as far as 4x because 4x was measured as well: the same
+70 pages shrunk to 512 px, read at that size and enlarged 2x and 4x
+beforehand, through Xiaomi-OCR-0 at 2304 and scored the same way:
+
+| at 512 px | 2x | 4x | at 1024 px | the page | 4x against 2x | 4x against 1024 px |
+|---|---|---|---|---|---|---|
+| 24.1 | 58.7 | 70.6 | 74.6 | 87.4 | +11.9, t 4.48 | −4.1, t 1.34 |
+
+So 4x reads a 512-px page about as well as a 1024-px page reads at its own
+size, and long tiny text gains most (0.0, 27.1 and 66.1). The 512-px pages
+sent to this engine, which enlarges them itself, score 70.6 too, every test
+passed on the same pages, and 36 of the 70 answers are the same byte for
+byte as the ones read from the pages enlarged beforehand. A median page's
+prompt is 248 tokens at 512 px, 808 at 2x and 2340 at 4x, and one 4x answer
+of the 70 reached the 6144-token cap, on a page whose other two answers ran
+past 4,800. It stops at 4x because nothing past it was measured, while the
+tokens keep growing and the picture holds ever less: a 181 x 256 page, A4
+at 256 px, is 70 tokens at its own size and 736 at 4x, and would be 2280
+taken to 2048 under Xiaomi-OCR-0's budget.
+
+It is a page task's, named or sent as a page alone (above), on the command
+line and from `serve` alike, `kie` and `ask` among them; a region task, and
+a prompt of your own, read a picture at its own size. `/v1/models` gives the
+rule as `pinfer.vision.page_edge` and `page_scale`, and the web page counts
+a run's image tokens by them. There, a box drawn on the page and read by a
+page task is a page to the engine, so a small box is enlarged as a small
+page is, 4x at the most; read by a region task it is not.
 
 **The type is `q6_k`, the tower `q8_0`**, as for Qwen3.5-0.8B. On the 210
 pages at 2304 the `q6_k` file scores 84.9 against `q8_0`'s 84.2 (t 1.3). On
@@ -4439,8 +4460,8 @@ OvisOCR3's `boxes` finds as many blocks or more (0.79 found, 0.79 on a block)
 in about half the tokens (1,047 against 1,988 a page). A small page loses
 blocks: a 582×820 scan had 64% of its blocks found by OvisOCR3 at its own
 size and 92% enlarged to 2048 px on its long edge, as LightOnOCR-3's were.
-A page task reads such a scan enlarged by 2x, at 1164 x 1640 (above), short
-of the 2048 measured here.
+A page task reads such a scan enlarged to 1454 x 2048 (above), the size
+measured here.
 
 **Text.** In the olmOCR-bench table above, file by file, LightOnOCR-3 reads
 old math scans better than OvisOCR3 (+9.4, t 2.7) and Xiaomi-OCR-0 old scans

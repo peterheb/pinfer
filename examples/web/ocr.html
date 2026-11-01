@@ -325,13 +325,14 @@
 // A run of a listed task names it to the server ("task": ID, as --task
 // names one), so the server reads the picture and caps the answer as that
 // task's whatever its prompt holds: Ask's question and Key information's
-// fields among them. Custom names none, and is to the server the task whose
-// prompt it sends, if any (namedTask, taskOf).
+// fields among them. Custom names none, so the server reads its prompt as
+// written, a task's word for word among them, with the picture at its own
+// size (namedTask).
 //
 // A run's image tokens are what its first token waits on, so the status line
 // gives them before it runs, counted as the engine counts them. A task that
 // reads a page enlarges one under 2048 px on its long edge toward 2048, by
-// 2x at the most (core/ocr.c, pn_ocr_page_edge and pn_ocr_page_scale). The
+// 4x at the most (core/ocr.c, pn_ocr_page_edge and pn_ocr_page_scale). The
 // engine does the enlarging, so this page enlarges nothing: it counts what
 // it sends at the size the engine reads it at (enlargeOf, tokensOf).
 //
@@ -428,20 +429,18 @@ function tokensOf(w, h, up) {
   const [W, H] = fit(...readSize(w, h, ...up), v);
   return W / v.multiple * (H / v.multiple);
 }
-// The task a run names to the server, a listed one, or null for Custom.
+// The task a run names to the server, a listed one, or null for Custom,
+// which is then no task to it (pn_ocr_request): a request that names none
+// is one only as a picture with no text, and Custom cannot run empty.
 const namedTask = c => tasks().find(t => t.id === c.task) || null;
-// The task a run is to the server, as pn_ocr_request reads a request: the
-// one it names, or with none the one whose prompt it sends, byte for byte.
-const taskOf = c => namedTask(c)
-  || (ocr && Array.isArray(ocr.tasks) ? ocr.tasks.find(t => t && t.prompt === c.prompt) : null) || null;
 // How the engine enlarges a run's picture, [edge, scale]: a page task's,
 // which /v1/models lists as page_edge and page_scale (core/ocr.c), and
 // [0, 0] for anything else or from a server that does not list both. So a
 // region task and your own prompt read the picture at its own size, a page
 // task, Ask and Key information too, enlarges a small page, and a box drawn
-// on the page is read by a page task as it reads a page, 2x at the most.
+// on the page is read by a page task as it reads a page, 4x at the most.
 function enlargeOf(c) {
-  const v = model && model.vision, e = v && v.page_edge, k = v && v.page_scale, t = taskOf(c);
+  const v = model && model.vision, e = v && v.page_edge, k = v && v.page_scale, t = namedTask(c);
   return Number.isInteger(e) && e > 0 && Number.isInteger(k) && k >= 2 && t && t.input === "page" ? [e, k] : [0, 0];
 }
 // The image tokens a run's picture becomes: the page at the size it goes
