@@ -4177,11 +4177,14 @@ three files, and `/v1/models` lists it as `pinfer.ocr.default`. What the
 text says never decides it. A prompt of your own goes to the model as
 written, from `--file` or in a request, and the picture and the answer get
 that task's handling. Two pictures or none, or a conversation, are no task.
-An id the file lacks lists its tasks, from `serve` as a 400. Which task it
-is decides where the answer stops, whether a small page is enlarged (both
-below) and, on the command line, how the answer is shown; `-n` or
-`max_tokens` sets another cap, and `--no-enlarge` or `"enlarge": false`
-reads every picture at its own size.
+The command line says on stderr which task it picked and where the others
+are, `pinfer: the document task; pinfer info lists the file's tasks, and
+--task names one`, with `, with your prompt in place of its own` after the
+name for words of yours. An id the file lacks lists its tasks, from `serve`
+as a 400. Which task it is decides where the answer stops, whether a small
+page is enlarged (both below) and, on the command line, how the answer is
+shown; `-n` or `max_tokens` sets another cap, and `--no-enlarge` or
+`"enlarge": false` reads every picture at its own size.
 
 **An answer stops at its task's cap.** A model that starts a reference list
 over, or writes one phrase again and again, would otherwise run to the end of

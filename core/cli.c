@@ -345,7 +345,8 @@ static void usage(void) {
 "              edge toward 2048, by 4x at the most, and --image-tokens\n"
 "              holds that as it holds any picture. Without --task, one\n"
 "              picture is read as the file's own task for a page reads it,\n"
-"              enlarged and capped, with a prompt of yours as written\n"
+"              enlarged and capped, with a prompt of yours as written, and\n"
+"              a line on stderr names the task (pinfer info lists them)\n"
 "  --tables html|otsl  for a model that writes its tables as OTSL\n"
 "              (Xiaomi-OCR-0): rewrite each as an HTML table, which a\n"
 "              Markdown viewer draws (the default), or leave its own form\n"
@@ -1160,6 +1161,16 @@ static int cmd_model(int argc, char **argv, int force_chat) {
     if (page_alone) prompt = "";
     if (page_alone || (!task && prompt && !o.msgs))
         job = pn_ocr_turn(m.ocr, o.images.n, pn_model_meta(&m, "image.prompt"));
+    /* A task the engine picked is said, with where the others are, since a
+     * user who names none may not know there are any; naming one pays when
+     * it fits, the card's prompt reading the 70 olmOCR-bench pages at 512 px
+     * at 70.6 and "Convert this page to Markdown." at 33.8 (core/ocr.c, the
+     * floor). --dump-prompt says it too: the task is decided before anything
+     * runs. */
+    if (job && !task)
+        fprintf(stderr, "pinfer: the %s task%s; pinfer info lists the file's tasks, "
+                        "and --task names one\n",
+                job->id, prompt && *prompt ? ", with your prompt in place of its own" : "");
     int max_tok = (int)c->max_ctx + 16;
     runner r = { &m, c, s, o.n_predict, 1, o.stats, o.show_top,
                  has_think ? &th : NULL, o.think_budget,
