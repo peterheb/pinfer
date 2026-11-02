@@ -789,18 +789,19 @@ check-smoke: pinfer
 # $(MODELS); one that is not is skipped. Xiaomi-OCR-0: a page alone gets
 # image.prompt, from the command line and from a --messages turn of images
 # alone (pn_chat_content, which serve's turns go through too); a page with
-# text keeps its text; --task sends the card's prompt for a table, the schema
-# for the fields given (or the bare prompt for none) and the question with
-# its suffix, and refuses a task the file lacks (listing the ones it has),
-# text for a task that takes none, a question left out and a task with no
-# picture; and --tables takes html or otsl only. LightOnOCR-3: its Document
-# task, a page alone, and a turn of a picture and an empty text (what the
-# web page sends for that task) all send the picture with nothing after it,
-# Layout sends "grounding", and Document refuses text. OvisOCR3: a page alone
-# and its Document task send document_markdown, and Layout and Boxes only the
-# card's two JSON prompts; each is checked at both ends, and byte for byte
-# against the card's prompts/ where a checkpoint in HFDIRS has them. The
-# rewrite itself is otslcheck's, and filling a slot ocrcheck's.
+# text keeps its text; both name the document task on stderr, which a task
+# named and two pictures do not; --task sends the card's prompt for a table,
+# the schema for the fields given (or the bare prompt for none) and the
+# question with its suffix, and refuses a task the file lacks (listing the
+# ones it has), text for a task that takes none, a question left out and a
+# task with no picture; and --tables takes html or otsl only. LightOnOCR-3:
+# its Document task, a page alone, and a turn of a picture and an empty text
+# (what the web page sends for that task) all send the picture with nothing
+# after it, Layout sends "grounding", and Document refuses text. OvisOCR3: a
+# page alone and its Document task send document_markdown, and Layout and
+# Boxes only the card's two JSON prompts; each is checked at both ends, and
+# byte for byte against the card's prompts/ where a checkpoint in HFDIRS has
+# them. The rewrite itself is otslcheck's, and filling a slot ocrcheck's.
 OCR_MODEL     := xiaomi-ocr-0.pnf
 LIGHTON_MODEL := lightonocr-3-0.8b.pnf
 OVIS_MODEL    := ovisocr3.pnf
@@ -832,6 +833,15 @@ check-ocr: pinfer
 	    { echo "check-ocr: a page alone is not asked image.prompt"; exit 1; }; \
 	  ! ./pinfer "$$f" --image page.png "Read it." --dump-prompt | grep -q "$$ask" || \
 	    { echo "check-ocr: a page with text is asked image.prompt as well"; exit 1; }; \
+	  said="pinfer info lists the file's tasks, and --task names one"; \
+	  ./pinfer "$$f" --image page.png --dump-prompt 2>&1 >/dev/null | \
+	    grep -qxF "pinfer: the document task; $$said" && \
+	  ./pinfer "$$f" --image page.png "Read it." --dump-prompt 2>&1 >/dev/null | \
+	    grep -qxF "pinfer: the document task, with your prompt in place of its own; $$said" || \
+	    { echo "check-ocr: a page alone or with text does not name its task on stderr"; exit 1; }; \
+	  ! { t document; ./pinfer "$$f" --image page.png --image page.png "Both." --dump-prompt 2>&1; } | \
+	    grep -qF "$$said" || \
+	    { echo "check-ocr: a task named, or two pictures, are said to be a task the engine picked"; exit 1; }; \
 	  m=`mktemp`; printf '[{"role":"user","content":[{"type":"image_url","image_url":{"url":"page.png"}}]}]' > $$m; \
 	  ./pinfer "$$f" --messages $$m --dump-prompt | grep -q "<|vision_end|>$$ask" || \
 	    { rm -f $$m; echo "check-ocr: a turn of images alone is not asked image.prompt"; exit 1; }; \
