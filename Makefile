@@ -18,6 +18,7 @@
 #   make check-det                the same request twice is the same bits, cold or warm
 #   make check-probe              one slow token does not decide decode's pair
 #   make check-args               every flag's number held to its range
+#   make check-upload             tools/models-upload.sh against a stand-in zone
 #   make check-win                the Windows .exe files built (run them: FULL=1)
 #   make check-md-sanitize        the chat Markdown renderer under ASan/UBSan
 #   make check-pnf-sanitize       the model-file validator under ASan/UBSan
@@ -587,7 +588,7 @@ FULL ?=
 # check-probe times tokens of a few milliseconds, so it runs after both
 # streams, with nothing of the check's own beside it.
 CHECK_ENGINE := check-snap check-head check-json check-tools check-det check-smoke check-kind check-decide $(if $(FULL),check-win)
-CHECK_REST   := check-adapters check-python check-image check-ocr check-ocr-compare $(if $(FULL),,check-win)
+CHECK_REST   := check-adapters check-python check-image check-ocr check-ocr-compare check-upload $(if $(FULL),,check-win)
 CHECK_BINS   := pinfer $(addprefix $(B)tests/,snapcheck$(EXE) headcheck$(EXE) jsoncheck$(EXE) toolcheck$(EXE) imagecheck$(EXE))
 SPARE_CPUS    = $(shell n=`getconf _NPROCESSORS_ONLN 2>/dev/null`; \
                   c=`cat /sys/devices/system/cpu/cpu*/topology/thread_siblings_list 2>/dev/null | sort -u | wc -l`; \
@@ -1207,6 +1208,16 @@ check-vision: pinfer $(B)tests/snapcheck$(EXE) $(B)tests/imagecheck$(EXE)
 check-args: pinfer
 	@sh tests/argcheck.sh ./pinfer
 
+# tools/models-upload.sh against tests/uploadcheck.py's stand-in for bunny's
+# storage API: each file at its content address, a second run sending
+# nothing, --expect refusing a stale copy before anything is sent, and a
+# listing with another size, a body changed on the way or a wrong password
+# stopping the run. Needs python3 and curl, no model; about a second.
+check-upload:
+	@if ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then \
+	  echo "check-upload: no python3 or curl - skipping"; exit 0; fi; \
+	python3 tests/uploadcheck.py tools/models-upload.sh
+
 # The adapters the examples ship, each loaded by the engine onto the base it
 # names. A .pna records its base's payload digest and core/adapters.c refuses
 # any other file, so re-converting or repacking a base silently strands every
@@ -1273,4 +1284,4 @@ clean:
 	rm -rf build
 
 -include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d $(B)tests/kref.d $(B)tests/kmodel.d)
-.PHONY: clean check check-full check-smoke check-args check-image check-vision check-vision-enc check-c check-md-sanitize check-decide check-decide-sanitize check-inline check-snap check-head check-json check-toolcheck check-tools check-det check-probe check-adapters check-kquant check-python check-ocr-compare check-native remote
+.PHONY: clean check check-full check-smoke check-args check-upload check-image check-vision check-vision-enc check-c check-md-sanitize check-decide check-decide-sanitize check-inline check-snap check-head check-json check-toolcheck check-tools check-det check-probe check-adapters check-kquant check-python check-ocr-compare check-native remote
