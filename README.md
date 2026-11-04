@@ -51,10 +51,20 @@ pinfer-tools convert LFM2.5-350M-QAD-Q4_0.gguf   models/lfm2.5-350m.pnf
 It takes an HF checkpoint directory or a `.gguf`, and a GGUF's quantized
 integers are carried across rather than requantized (see
 [the quantization decision](#the-quantization-decision)). `tools/pinfer-tools`
-runs the same code out of the tree without installing it. Converted `.pnf`
-files for the supported models are **to be published**, so the bare-board story
-becomes `curl` and no Python at all; until then, convert where the checkpoint
-is and copy the one file across.
+runs the same code out of the tree without installing it.
+
+Or skip Python: every file in `models.json` is on models.pinfer.dev, under
+the first twelve hex digits of its SHA-256, so a board needs only `curl`:
+
+```sh
+curl -fLO https://models.pinfer.dev/2db34692509d/minicpm5-1b.pnf  # build.url
+sha256sum minicpm5-1b.pnf  # the same as build.file_sha256
+```
+
+An address is one file forever, since a rebuild or a retag goes up under a
+new one: `curl -C -` resumes a download that stopped, and two versions never
+mix. The licence texts that go with each file are on the same server, at
+its `license.texts` ([Licences](#licences)).
 
 **A GPU is optional and only ever faster.** If PyTorch with CUDA happens to be
 installed, the two slow steps of a K-quant build use it; if not, they run in
@@ -6083,6 +6093,16 @@ licence it found on the model card into the file's metadata table, and
   terms are the authors' to state, not this README's to paraphrase.
 
 Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
+
+The files on models.pinfer.dev go up with the texts their terms ask to
+travel with them, each at its own address on the same server and named by
+the file's `license.texts` in `models.json`: Apache-2.0, the LFM Open License
+v1.0, the Llama 3.2 Community License with its Acceptable Use Policy and
+Notice, and OpenMDW-1.1, each the licensor's own bytes (`docs/model-licenses`
+says where each came from). MiMo-V2.6-Distill-Qwen-9B's card names MIT but
+publishes no licence text, so its entry carries the Apache-2.0 of its
+Qwen3.5-9B base and its `source.card` states the MIT. The Llama 3.2 files
+there are **Built with Llama**.
 
 `vendor/udecode`, the JPEG and PNG decoder, is a project of its own, under
 Apache-2.0 or MIT at your choice (`vendor/udecode/LICENSE`). Its JPEG IDCT,
