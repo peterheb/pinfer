@@ -6,7 +6,7 @@
 #
 # An address is then one file forever: a new build or a retag is a new
 # address, nothing is overwritten, and the CDN can keep every file without a
-# purge. models.json's build.url and license.url are these addresses. The
+# purge. models.json's build.url and license.texts are these addresses. The
 # layout and the checks are pktito's (scripts/models-upload.sh, for
 # models.pktito.net).
 #

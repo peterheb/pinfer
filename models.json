@@ -14,7 +14,10 @@
     "quality.retrieval_top1_same_as_fp32_pct": "An embedder: the share of tests/stsbcheck.py --retrieval queries whose top document is the fp32 checkpoint's.",
     "build.vision": "A file with an image encoder: the tower's own weight type, the image-token budget the file carries (v.max_tokens, which --image-tokens overrides), the tower's bytes, and the reason, from tests/visionsample.py's paired nll and changed answers against an f32 tower. null = no tower in the file.",
     "sampling": "The sampling defaults the file carries as gen.* params (and gen.think.* for a thinking request), read back by `pinfer info` and applied by the engine when the user gives none; `source` is the card passage or generation_config.json each came from. Every chat file carries a repeat and a presence value: 1.0 and 0 where the card names none, so no file inherits an engine-wide penalty by omission (2026-10-18). null = an embedder or reranker, which never samples. The repetition penalty is not applied inside a reasoning block, whatever the value (README, 'Reasoning and the repetition penalty', measured 2026-10-18).",
-    "think_budget": "gen.think.budget, the reasoning tokens reasoning_effort medium gets before the engine closes the block (low halves it, high doubles it). Measured by cutting the file's own unbounded traces: the smallest B on the grid 256..6144 within one point of the trace run to 8192 and |t| < 2 apart, paired, pooled over GSM8K, MATH-500 and ARC-Challenge slices (docs/think-budget/README.md). Accuracies are percent; absent = the file does not reason, or does not chat."
+    "think_budget": "gen.think.budget, the reasoning tokens reasoning_effort medium gets before the engine closes the block (low halves it, high doubles it). Measured by cutting the file's own unbounded traces: the smallest B on the grid 256..6144 within one point of the trace run to 8192 and |t| < 2 apart, paired, pooled over GSM8K, MATH-500 and ARC-Challenge slices (docs/think-budget/README.md). Accuracies are percent; absent = the file does not reason, or does not chat.",
+    "build.url": "Where the file is served: models.pinfer.dev/<the first 12 hex digits of build.file_sha256>/<build.file>, uploaded by tools/models-upload.sh. An address is one file forever; a retag is a new address.",
+    "build.file_sha256": "SHA-256 of the whole file, header included, which a retag changes; build.payload_sha256 is the tensors' alone.",
+    "license.texts": "The licence texts that go with the file, each at its own content address on models.pinfer.dev (docs/model-licenses/README.md says where each came from)."
   },
   "models": [
     {
@@ -40,7 +43,10 @@
       "license": {
         "id": "other",
         "name": "lfm1.0",
-        "credit": "Liquid AI"
+        "credit": "Liquid AI",
+        "texts": [
+          "https://models.pinfer.dev/4d28ca14dedc/lfm1.0.txt"
+        ]
       },
       "build": {
         "file": "d1-2b.pnf",
@@ -64,7 +70,9 @@
           "max_tokens": 768,
           "bytes": 201546752,
           "reason": "q8_0, LFM3-VL-2B's tower type. Budget 768, where the picks level off: against Liquid's fp32 at its own size (media.py's 1638400-pixel cap, the file's decide.max_pixels, up to 1681 tokens here) on 158 requests with a picture (518 picks), the q8_0 file keeps 498 top picks at 256 (mean KL 1.2e-2), 499 at 576 (4.8e-3), 512 at 768 (1.0e-3), 511 at 1024 (4.3e-4), 512 at 1600 (1.7e-4) and 513 at its own size (9.8e-5, every input_tokens Liquid's). Paired pick by pick, 768 gains 17 and loses 3 on 256 (exact p 0.0026) and 16 and 3 on 576 (p 0.0044), and its own size gains 3 and loses 2 on 768 (p 1). On pi5a a 2048 x 1536 photograph's five questions take 17.3 s at 768 (6.56 s to encode, 15.3 s to the first token), 6.4 s at 256 (1.49 s) and 45.5 s at its own size (22.28 s): 2.7 times 256's wait, 62% less than its own size's. LFM3-VL-2B keeps 256 because there only scene text moved with the budget; here the decisions do. --image-tokens 1650 gives Liquid's own size and exact input_tokens; 256 is faster and coarser. The desktop encodes the photograph in 112 ms at 256, 460 ms at 768 and 1372 ms at its own 1610 tokens. README, 'd1-2B, typed questions in sets: recipe 3'."
-        }
+        },
+        "file_sha256": "e73f6861e06d8947aa217209df2ecdfb45cbc1e1e50b6f1e8bfa25fb548a8d42",
+        "url": "https://models.pinfer.dev/e73f6861e06d/d1-2b.pnf"
       },
       "geometry": {
         "layers": 24,
@@ -118,7 +126,10 @@
       "license": {
         "id": "other",
         "name": "lfm1.0",
-        "credit": "Liquid AI"
+        "credit": "Liquid AI",
+        "texts": [
+          "https://models.pinfer.dev/4d28ca14dedc/lfm1.0.txt"
+        ]
       },
       "build": {
         "file": "d1-3b.pnf",
@@ -142,7 +153,9 @@
           "max_tokens": 256,
           "bytes": 458030208,
           "reason": "Budget 256, one crop that never tiles. Against Liquid's fp32 at its own tiling on 54 pictures that tile (277 decisions), the q8_0 file keeps 271 top picks at 256 (mean KL 7.9e-3), each changed pick one the reference made at 0.70 or less, five of the six a 3-level clutter score; at --image-tokens 2816, the reference's own tiling, 276 (KL 1.6e-4) for 5.7 times the time on a Pi 5 (11.5 s against 65.0 s a picture and five questions, syl-demo). 768 keeps 273 (4.5e-3), 1536 274 (2.3e-3). The tower q8_0 against f32 under f32 text: mean KL 1.4e-4, 301/301. README, 'd1-3B, the product'."
-        }
+        },
+        "file_sha256": "6f0a762d9c5f8369667c41fc87f7b30675aa390035983e4fcee5474000b76bf1",
+        "url": "https://models.pinfer.dev/6f0a762d9c5f/d1-3b.pnf"
       },
       "geometry": {
         "layers": 30,
@@ -197,7 +210,10 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "Google DeepMind"
+        "credit": "Google DeepMind",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "embeddinggemma-2.pnf",
@@ -221,7 +237,9 @@
           "max_tokens": 280,
           "bytes": 182325248,
           "reason": "q8_0: over tests/visionset.py's 220 pictures, least cosine 0.99815 (mean 0.99982) to the f32 tower's vectors, and of 370 text-to-picture queries (330 COCO captions, 40 OCR lines, the query prompt) one ranks another picture first; recall@1 93.8% against f32's 93.5%. 7.17 s a picture on pi5-8gb against f32's 23.06 s; q6_k (0.99755) and q4_k (0.98286, 5 queries changed) are slower. README, 'Gemma 4's image encoder, measured on what it is for'."
-        }
+        },
+        "file_sha256": "1aa6ad78af9e3f37569a97c2c6ee0ecca6ea33077a27bc0246f2aaf9cecf65a6",
+        "url": "https://models.pinfer.dev/1aa6ad78af9e/embeddinggemma-2.pnf"
       },
       "geometry": {
         "layers": 24,
@@ -271,14 +289,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "Google DeepMind"
+        "credit": "Google DeepMind",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "gemma-4-e2b.pnf",
         "weight_type": "q6_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q6_k --lmhead q6_k --ple q4_k --vision-type q8_0",
-        "size_bytes": 3385061440,
+        "size_bytes": 3385061504,
         "size_mb": 3385.1,
         "bytes_by_type": {
           "f32": 22012812,
@@ -296,7 +317,9 @@
           "max_tokens": 280,
           "bytes": 183162624,
           "reason": "q8_0: +0.32% nll against the f32 tower (t 3.49, 220 images, 40631 answer tokens sampled from transformers fp32), 4 answers lost and 4 gained of 419 (75.4% either way), 7.51 s to encode 280 tokens on pi5-8gb against the f32 tower's 23.17 s. Only the f32 tower reads as itself; q6_k is +0.66% (t 6.70) and slower, q4_k +3.14%. Budget 280, the checkpoint's: 140 answers 69.9% (34 lost / 11 gained), 560 answers 79.7% (13 / 31, scene text and screens) for 30.7 s an image with prefill against 11.7 s. README, 'Gemma 4's image encoder, measured on what it is for'."
-        }
+        },
+        "file_sha256": "9ff3c105a79e88defaf7184fc1166cb473c58f4d1224b4262d789bd782047e7f",
+        "url": "https://models.pinfer.dev/9ff3c105a79e/gemma-4-e2b.pnf"
       },
       "geometry": {
         "layers": 35,
@@ -358,14 +381,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "Google DeepMind"
+        "credit": "Google DeepMind",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "gemma-4-e4b.pnf",
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_k --lmhead q6_k --promote ple_gate,ple_proj,ple_up,w_down,w_gate,wk,wo,wq,wv --vision-type q8_0",
-        "size_bytes": 5306963200,
+        "size_bytes": 5306963328,
         "size_mb": 5307.0,
         "bytes_by_type": {
           "f32": 23119784,
@@ -383,7 +409,9 @@
           "max_tokens": 280,
           "bytes": 183998208,
           "reason": "q8_0, the same tower E2B ships (the checkpoints' tower tensors are the same bytes): +0.13% nll against the f32 tower (t 3.51, 220 images, 41179 answer tokens sampled from transformers bf16), 2 answers lost and 5 gained of 419, 7.38 s to encode 280 tokens on pi5-8gb against the f32 tower's ~23 s; q6_k +0.35% (t 6.22), q4_k +1.38%. E4B reads each rung at 40-53% of what E2B does, in the same order. Budget 280, E2B's measurement. README, 'Gemma 4's image encoder, measured on what it is for'."
-        }
+        },
+        "file_sha256": "c2c4edcab866082e464a07071e1f057889db808aaba6242c3b7cd881c673e4aa",
+        "url": "https://models.pinfer.dev/c2c4edcab866/gemma-4-e4b.pnf"
       },
       "geometry": {
         "layers": 42,
@@ -446,7 +474,11 @@
       "license": {
         "id": "other",
         "name": "openmdw-1.1",
-        "credit": "NVIDIA"
+        "credit": "NVIDIA",
+        "texts": [
+          "https://models.pinfer.dev/2ab44b683654/openmdw-1.1.txt",
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "nemotron-3.5-bolt-e4b.pnf",
@@ -471,7 +503,9 @@
           "max_tokens": 280,
           "bytes": 183998208,
           "reason": "Gemma 4 E4B's tower, byte for byte in the checkpoint (658 tensors, and embed_vision), at E4B's q8_0 and budget 280. The card describes text only and its vLLM recipe sets the image limit to 0, but the post-trained text still reads it: greedy on the 419 questions at 280 tokens, 80.9% right against the shipped E4B's 80.0%, 4 lost and 8 gained (README, 'Nemotron 3.5 Bolt E4B')."
-        }
+        },
+        "file_sha256": "3512b9a63f47975d542a68d4ab2e87e9049e6f81b8fce5211ddfaedeea46ceef",
+        "url": "https://models.pinfer.dev/3512b9a63f47/nemotron-3.5-bolt-e4b.pnf"
       },
       "geometry": {
         "layers": 42,
@@ -526,14 +560,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "IBM"
+        "credit": "IBM",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "granite-4.0-1b.pnf",
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_k --lmhead q6_k",
-        "size_bytes": 1071128960,
+        "size_bytes": 1071129024,
         "size_mb": 1071.1,
         "bytes_by_type": {
           "f32": 663552,
@@ -544,7 +581,9 @@
         "payload_sha256": "84da16aeb8c8746d7f6c7f99a81e37a61c6f56958eac27bbf82a7cf11c8ede04",
         "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "42cf296f793fe91492eb73e3f64575297578bc1828ee3c82c2614198146d3198",
+        "url": "https://models.pinfer.dev/42cf296f793f/granite-4.0-1b.pnf"
       },
       "geometry": {
         "layers": 40,
@@ -599,14 +638,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "IBM"
+        "credit": "IBM",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "granite-4.0-350m.pnf",
         "weight_type": "q6_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q6_k --lmhead q6_k",
-        "size_bytes": 291626752,
+        "size_bytes": 291626816,
         "size_mb": 291.6,
         "bytes_by_type": {
           "f32": 233472,
@@ -616,7 +658,9 @@
         "payload_sha256": "2ffc0c2e28fcedc0a394e86641c5bf44f309c189a7d69f55d2554d1488e5fbd2",
         "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "b5f7f555644c51a8584a6fbd7d66b9b623bbf013a95f66637c60ae5447b0cd5b",
+        "url": "https://models.pinfer.dev/b5f7f555644c/granite-4.0-350m.pnf"
       },
       "geometry": {
         "layers": 28,
@@ -671,14 +715,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "IBM"
+        "credit": "IBM",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "granite-4.2-3b.pnf",
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_k --lmhead q6_k",
-        "size_bytes": 2357725760,
+        "size_bytes": 2357725888,
         "size_mb": 2357.7,
         "bytes_by_type": {
           "f32": 829440,
@@ -689,7 +736,9 @@
         "payload_sha256": "b020d6eb7e4e4c0c8b4e314055e9c5b4569bbaacb361b909c671f08dfb951c40",
         "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "b7d4d8c8f71506cbf162502ede45e78c3410d9152b1e51d4750f27acf125b278",
+        "url": "https://models.pinfer.dev/b7d4d8c8f715/granite-4.2-3b.pnf"
       },
       "geometry": {
         "layers": 40,
@@ -750,14 +799,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "IBM"
+        "credit": "IBM",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "granite-4.2-8b.pnf",
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_k --lmhead q6_k",
-        "size_bytes": 5638701760,
+        "size_bytes": 5638701888,
         "size_mb": 5638.7,
         "bytes_by_type": {
           "f32": 1327104,
@@ -768,7 +820,9 @@
         "payload_sha256": "e8d1bd809789c7883381f5c899b2714d9e9a7ba9490bc8af46800e69eae00fbf",
         "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "92838c68392ac54177e09ac5bcd8df01c5828b264553ab61e5cbf4d15f5e57d6",
+        "url": "https://models.pinfer.dev/92838c68392a/granite-4.2-8b.pnf"
       },
       "geometry": {
         "layers": 40,
@@ -830,14 +884,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "MBZUAI IFM"
+        "credit": "MBZUAI IFM",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "k2-horizon-0.9b.pnf",
         "weight_type": "q6_k",
         "quant_source": "gguf-repacked",
         "recipe": "convert --type q6_k (GGUF repack)",
-        "size_bytes": 665053056,
+        "size_bytes": 665053248,
         "size_mb": 665.1,
         "bytes_by_type": {
           "f32": 350208,
@@ -848,7 +905,9 @@
         "payload_sha256": "0a2283364131fc473f3197fc5ebd666e40909be0e192b3bab995e18b397b209b",
         "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "a946029299d1ebd291936d9c0b165a0cca795489998798b8726d1b3863c52484",
+        "url": "https://models.pinfer.dev/a946029299d1/k2-horizon-0.9b.pnf"
       },
       "geometry": {
         "layers": 28,
@@ -902,14 +961,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "MBZUAI IFM"
+        "credit": "MBZUAI IFM",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "k2-horizon-3.7b.pnf",
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_k --lmhead q6_k",
-        "size_bytes": 3285259136,
+        "size_bytes": 3285259264,
         "size_mb": 3285.3,
         "bytes_by_type": {
           "f32": 747520,
@@ -920,7 +982,9 @@
         "payload_sha256": "de633053d2d2595c9d161b7a3bd5c99b52e8733c7d89dc699575e3ee8b2c9abe",
         "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "b38327d8bd5c1f911f35514e012c84a29701e7c671743d96e67f68c31756f615",
+        "url": "https://models.pinfer.dev/b38327d8bd5c/k2-horizon-3.7b.pnf"
       },
       "geometry": {
         "layers": 36,
@@ -981,14 +1045,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "MBZUAI IFM"
+        "credit": "MBZUAI IFM",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "k2-horizon-7b.pnf",
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_k --lmhead q6_k",
-        "size_bytes": 5840097216,
+        "size_bytes": 5840097280,
         "size_mb": 5840.1,
         "bytes_by_type": {
           "f32": 1196032,
@@ -999,7 +1066,9 @@
         "payload_sha256": "83a4ed63320ae0587354b3003d9d7c69d9217832439f5fcfb6d346831b583df0",
         "converter": "pinfer-tools 0.2.0 8295209",
         "converted": "2026-10-20",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "6b6c5ad51c54a09d10b4eec114389ce5894a97a1e4a4e87e7cfa468cc51d583b",
+        "url": "https://models.pinfer.dev/6b6c5ad51c54/k2-horizon-7b.pnf"
       },
       "geometry": {
         "layers": 36,
@@ -1049,7 +1118,10 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "MBZUAI IFM"
+        "credit": "MBZUAI IFM",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "k2-type-0.9b.pnf",
@@ -1067,7 +1139,9 @@
         "converter": "pinfer-tools 0.2.0 4b767ac",
         "converted": "2026-10-20",
         "pinfer_min": "0.2.0",
-        "reason": "q8_0 by paired decisions against K2-Type's own jev code in fp32 on the CPU, 120 requests and 230 decisions: mean KL 5.5e-4, max |dp| 0.066, 226/230 top picks, every moved pick a near-tie in the reference (0.467/0.460, 0.245/0.240, 0.334/0.320, a noul at 0.501); the same code in bf16, as its GPU server runs it, is 1.5e-4 and 227/230 from fp32. q6_k is 2.7e-3 (222/230, max |dp| 0.19, a choice's pick moved), q4_k 1.0e-2 (219/230). q8_0 is also the fastest on the desktop: 40.5 s for the 120 against 50.2 (q6_k) and 62.2 (q4_k). The f32 file is within 2.0e-3 of the reference, 230/230. README, 'K2-Type-0.9B, a second decision model: recipe 2'."
+        "reason": "q8_0 by paired decisions against K2-Type's own jev code in fp32 on the CPU, 120 requests and 230 decisions: mean KL 5.5e-4, max |dp| 0.066, 226/230 top picks, every moved pick a near-tie in the reference (0.467/0.460, 0.245/0.240, 0.334/0.320, a noul at 0.501); the same code in bf16, as its GPU server runs it, is 1.5e-4 and 227/230 from fp32. q6_k is 2.7e-3 (222/230, max |dp| 0.19, a choice's pick moved), q4_k 1.0e-2 (219/230). q8_0 is also the fastest on the desktop: 40.5 s for the 120 against 50.2 (q6_k) and 62.2 (q4_k). The f32 file is within 2.0e-3 of the reference, 230/230. README, 'K2-Type-0.9B, a second decision model: recipe 2'.",
+        "file_sha256": "6976d36035ad787adfe2bc858fcd4497f7905d3e0ff0a2b2baa2d123d0694834",
+        "url": "https://models.pinfer.dev/6976d36035ad/k2-type-0.9b.pnf"
       },
       "geometry": {
         "layers": 28,
@@ -1119,14 +1193,17 @@
       "license": {
         "id": "other",
         "name": "lfm1.0",
-        "credit": "Liquid AI"
+        "credit": "Liquid AI",
+        "texts": [
+          "https://models.pinfer.dev/4d28ca14dedc/lfm1.0.txt"
+        ]
       },
       "build": {
         "file": "lfm2.5-1.2b.pnf",
         "weight_type": "q4_0",
         "quant_source": "gguf-repacked",
         "recipe": "convert --type q4_0 (GGUF repack)",
-        "size_bytes": 727374080,
+        "size_bytes": 727374144,
         "size_mb": 727.4,
         "bytes_by_type": {
           "f32": 519168,
@@ -1136,7 +1213,9 @@
         "payload_sha256": "710b3e4ef02358483454bffa240dced2d49fc1bd0d38c8feb80a81411fd60837",
         "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "fee07e2535d001b8a19779f47e8775b136ab9db8f9231f4d6d7010ed857dbbe2",
+        "url": "https://models.pinfer.dev/fee07e2535d0/lfm2.5-1.2b.pnf"
       },
       "geometry": {
         "layers": 16,
@@ -1193,7 +1272,10 @@
       "license": {
         "id": "other",
         "name": "lfm1.0",
-        "credit": "Liquid AI"
+        "credit": "Liquid AI",
+        "texts": [
+          "https://models.pinfer.dev/4d28ca14dedc/lfm1.0.txt"
+        ]
       },
       "build": {
         "file": "lfm2.5-2.6b.pnf",
@@ -1210,7 +1292,9 @@
         "payload_sha256": "63e782cb4174419acb20c694ca9e20d729999b5472225cab5260d5989a4d78ba",
         "converter": "pinfer-tools 0.2.0 808530b",
         "converted": "2026-10-28",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "a871cbea362cd6151414735c0a6c920732975bb4890e6f7b47c49929671f5ccf",
+        "url": "https://models.pinfer.dev/a871cbea362c/lfm2.5-2.6b.pnf"
       },
       "geometry": {
         "layers": 30,
@@ -1271,14 +1355,17 @@
       "license": {
         "id": "other",
         "name": "lfm1.0",
-        "credit": "Liquid AI"
+        "credit": "Liquid AI",
+        "texts": [
+          "https://models.pinfer.dev/4d28ca14dedc/lfm1.0.txt"
+        ]
       },
       "build": {
         "file": "lfm2.5-230m.pnf",
         "weight_type": "q4_0",
         "quant_source": "gguf-repacked",
         "recipe": "convert --type q4_0 (GGUF repack)",
-        "size_bytes": 164446528,
+        "size_bytes": 164446592,
         "size_mb": 164.4,
         "bytes_by_type": {
           "f32": 220160,
@@ -1288,7 +1375,9 @@
         "payload_sha256": "49e188d896387d3d5f09224a307e565a980b1e926cc7b39e9eeab2ecf3751cd1",
         "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "a0f2cfe546bf8559dc0aae475682fa46840945c87057e57d89bf79f56ecd6934",
+        "url": "https://models.pinfer.dev/a0f2cfe546bf/lfm2.5-230m.pnf"
       },
       "geometry": {
         "layers": 14,
@@ -1345,14 +1434,17 @@
       "license": {
         "id": "other",
         "name": "lfm1.0",
-        "credit": "Liquid AI"
+        "credit": "Liquid AI",
+        "texts": [
+          "https://models.pinfer.dev/4d28ca14dedc/lfm1.0.txt"
+        ]
       },
       "build": {
         "file": "lfm2.5-350m.pnf",
         "weight_type": "q4_0",
         "quant_source": "gguf-repacked",
         "recipe": "convert --type q4_0 (GGUF repack)",
-        "size_bytes": 234678528,
+        "size_bytes": 234678592,
         "size_mb": 234.7,
         "bytes_by_type": {
           "f32": 261120,
@@ -1362,7 +1454,9 @@
         "payload_sha256": "4d5a5fd741721cc55b93c0484193cdc3447daa48284f85379d4bc331dead342c",
         "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "480350dfb4c298fae46bfa466e3d6be7ec44313cc085184638d38ec9fb9012e3",
+        "url": "https://models.pinfer.dev/480350dfb4c2/lfm2.5-350m.pnf"
       },
       "geometry": {
         "layers": 16,
@@ -1419,7 +1513,10 @@
       "license": {
         "id": "other",
         "name": "lfm1.0",
-        "credit": "Liquid AI"
+        "credit": "Liquid AI",
+        "texts": [
+          "https://models.pinfer.dev/4d28ca14dedc/lfm1.0.txt"
+        ]
       },
       "build": {
         "file": "lfm2.5-vl-1.6b.pnf",
@@ -1444,7 +1541,9 @@
           "max_tokens": 256,
           "bytes": 458030208,
           "reason": "q8_0: +0.15% nll against the f32 tower (t 3.82, 220 images, 23596 answer tokens sampled from transformers fp32), 6 answers lost and 1 gained of 419 against transformers fp32 (p 0.13, the engine's f32 text included). so400m is 1152 wide, so a K row does not fit: q6_k falls back to q8_0 and q4_k to q4_1, which is +3.55% (t 9.41) and slower on pi5c (5.80 s against 5.52 s to encode 234 tokens). Budget 256, one crop that never tiles; --image-tokens 2816 is the checkpoint's own processor (2-10 tiles of 512x512 and a thumbnail), measured with transformers fp32 greedy on 419 questions: 85.4% -> 87.1%, scene text 71.8% -> 80.8% (4 lost / 11 gained, p 0.12), for 58.1 s a 1024x768 picture on pi5c (43.7 encode + 14.4 prefill) against 7.4 s. README, 'LFM2.5-VL, measured on what it is for'."
-        }
+        },
+        "file_sha256": "0a1277b2efdcd1d7b1b3d2e2dec5f927593ca58140f64b6c8636229adfcbfdad",
+        "url": "https://models.pinfer.dev/0a1277b2efdc/lfm2.5-vl-1.6b.pnf"
       },
       "geometry": {
         "layers": 16,
@@ -1501,7 +1600,10 @@
       "license": {
         "id": "other",
         "name": "lfm1.0",
-        "credit": "Liquid AI"
+        "credit": "Liquid AI",
+        "texts": [
+          "https://models.pinfer.dev/4d28ca14dedc/lfm1.0.txt"
+        ]
       },
       "build": {
         "file": "lfm2.5-vl-3b.pnf",
@@ -1526,7 +1628,9 @@
           "max_tokens": 256,
           "bytes": 458030208,
           "reason": "q8_0: +0.03% nll against the f32 tower (t 0.73, 220 images, 23702 answer tokens sampled from transformers fp32), 1 answer lost and 2 gained of 419 against transformers fp32. q4_k falls back to q4_1 on the 1152-wide so400m: +1.37% (t 3.86), 189 MB smaller and slower on pi5c (5.80 s against 5.52 s), the trade Gemma 4 E4B also turned down. Its own tower, not the 1.6B's (median relative difference 4.6%), and its own projector; bicubic resize. Budget 256, one crop that never tiles; --image-tokens 2816 is the checkpoint's own processor (2-10 tiles of 512x512 and a thumbnail), measured with transformers fp32 greedy on 419 questions: 85.2% -> 86.9%, scene text 75.6% -> 84.6% (2 lost / 9 gained, p 0.065), for 78.0 s a 1024x768 picture on pi5c (43.7 encode + 34.4 prefill) against 10.2 s. README, 'LFM2.5-VL, measured on what it is for'."
-        }
+        },
+        "file_sha256": "d1d6dbb5f706576665ee37ef9de2d21057afe968e4a590717c600a9afbade0cb",
+        "url": "https://models.pinfer.dev/d1d6dbb5f706/lfm2.5-vl-3b.pnf"
       },
       "geometry": {
         "layers": 30,
@@ -1583,7 +1687,10 @@
       "license": {
         "id": "other",
         "name": "lfm1.0",
-        "credit": "Liquid AI"
+        "credit": "Liquid AI",
+        "texts": [
+          "https://models.pinfer.dev/4d28ca14dedc/lfm1.0.txt"
+        ]
       },
       "build": {
         "file": "lfm2.5-vl-450m.pnf",
@@ -1608,7 +1715,9 @@
           "max_tokens": 256,
           "bytes": 101069824,
           "reason": "q8_0: +0.06% nll against the f32 tower (t 1.72, 220 images, 28132 answer tokens sampled from transformers fp32), 3 answers lost and 2 gained of 419 (80.0% -> 79.7%), 1.07 s to encode 234 tokens on pi5c. q6_k is +0.23% (t 4.16), 23 MB smaller and slower (1.20 s); q4_k is +5.47% (t 8.45, 17 lost / 6 gained). Budget 256, one crop that never tiles; --image-tokens 2816 is the checkpoint's own processor (2-10 tiles of 512x512 and a thumbnail), measured with transformers fp32 greedy on 419 questions: 80.0% -> 82.1%, scene text 51.3% -> 62.8% (2 lost / 11 gained, p 0.022), for 12.7 s a 1024x768 picture on pi5c (8.3 encode + 4.4 prefill) against 1.6 s. README, 'LFM2.5-VL, measured on what it is for'."
-        }
+        },
+        "file_sha256": "c02d4089277159f61e929bddfa40d8653bf9052c8d6f2d2a243f3fb814bb7011",
+        "url": "https://models.pinfer.dev/c02d40892771/lfm2.5-vl-450m.pnf"
       },
       "geometry": {
         "layers": 16,
@@ -1665,7 +1774,10 @@
       "license": {
         "id": "other",
         "name": "lfm1.0",
-        "credit": "Liquid AI"
+        "credit": "Liquid AI",
+        "texts": [
+          "https://models.pinfer.dev/4d28ca14dedc/lfm1.0.txt"
+        ]
       },
       "build": {
         "file": "lfm3-1.7b.pnf",
@@ -1683,7 +1795,9 @@
         "payload_sha256": "e3cffa20309a0f2216caf8803bdec9bf74710f0e55707b3e5e1aa5b7a7832fea",
         "converter": "pinfer-tools 0.2.0 c421e0c",
         "converted": "2026-10-28",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "c39833ffe849c330bc8cd00ba9ec8d7a73791f2cd2f5e81c04f31a7f8921a878",
+        "url": "https://models.pinfer.dev/c39833ffe849/lfm3-1.7b.pnf"
       },
       "geometry": {
         "layers": 24,
@@ -1745,7 +1859,10 @@
       "license": {
         "id": "other",
         "name": "lfm1.0",
-        "credit": "Liquid AI"
+        "credit": "Liquid AI",
+        "texts": [
+          "https://models.pinfer.dev/4d28ca14dedc/lfm1.0.txt"
+        ]
       },
       "build": {
         "file": "lfm3-vl-2b.pnf",
@@ -1770,7 +1887,9 @@
           "max_tokens": 256,
           "bytes": 201546752,
           "reason": "q8_0: +0.28% nll against the f32 tower (t 3.42, the text at q8_0, 220 images, 14085 answer tokens sampled from transformers fp32), the OCR ladder +0.94%, 1 answer lost and 1 gained of 419 against transformers fp32 (the engine's q8_0 text included), 1.49 s to encode 234 tokens on pi5a against the f32 tower's 7.96 s. q6_k +0.73% (t 3.47), the OCR ladder +1.99%, and slower on pi5a (1.68 s); q4_k +13.54% (t 5.10), the OCR ladder +60%. Budget 256: transformers fp32 greedy on the 419 questions scores 83.3% at 256, 85.2% at 576 (4 lost / 12 gained, p 0.077) and 85.9% at 1024 (5 / 16, p 0.027), all of it the scenes' text (62.8% -> 78.2%), for 16.2 s to the first token on pi5a against 4.4 s. README, 'LFM3-VL-2B, measured on what it is for'."
-        }
+        },
+        "file_sha256": "8c867c08e595d616cd81c82c43a5e1abb1f72c0779515562195905c31ec94b22",
+        "url": "https://models.pinfer.dev/8c867c08e595/lfm3-vl-2b.pnf"
       },
       "geometry": {
         "layers": 24,
@@ -1832,7 +1951,12 @@
       "license": {
         "id": "llama3.2",
         "name": "",
-        "credit": "Meta"
+        "credit": "Meta",
+        "texts": [
+          "https://models.pinfer.dev/0b4284c1f870/llama3.2-LICENSE.txt",
+          "https://models.pinfer.dev/40e2777d7faa/llama3.2-USE_POLICY.md",
+          "https://models.pinfer.dev/3bc2d1a6b360/llama3.2-NOTICE.txt"
+        ]
       },
       "build": {
         "file": "llama-3.2-1b.pnf",
@@ -1850,7 +1974,9 @@
         "payload_sha256": "80563b0fe8b6b3caa65095babb324438884f2588be2d629dc99b7ecd63531ef5",
         "converter": "pinfer-tools 0.2.0 abf776c",
         "converted": "2026-10-28",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "dac30fb74f77a77eca0e8d62c9747da06c035a10ed3d4a16dc28467289e3b0f2",
+        "url": "https://models.pinfer.dev/dac30fb74f77/llama-3.2-1b.pnf"
       },
       "geometry": {
         "layers": 16,
@@ -1907,7 +2033,12 @@
       "license": {
         "id": "llama3.2",
         "name": "",
-        "credit": "Meta"
+        "credit": "Meta",
+        "texts": [
+          "https://models.pinfer.dev/0b4284c1f870/llama3.2-LICENSE.txt",
+          "https://models.pinfer.dev/40e2777d7faa/llama3.2-USE_POLICY.md",
+          "https://models.pinfer.dev/3bc2d1a6b360/llama3.2-NOTICE.txt"
+        ]
       },
       "build": {
         "file": "llama-3.2-3b.pnf",
@@ -1925,7 +2056,9 @@
         "payload_sha256": "c27ec7cacf30663f23e65b6544e219d8e582285707b3aca21470727f75e6f1b1",
         "converter": "pinfer-tools 0.2.0 abf776c",
         "converted": "2026-10-28",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "40769d7e4a940423b54cdfce4c9e0395b3eec74e18093589d22411d7deea81fa",
+        "url": "https://models.pinfer.dev/40769d7e4a94/llama-3.2-3b.pnf"
       },
       "geometry": {
         "layers": 28,
@@ -1982,14 +2115,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "OpenBMB"
+        "credit": "OpenBMB",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "minicpm5-1b.pnf",
         "weight_type": "q6_k",
         "quant_source": "gguf-repacked",
         "recipe": "convert --type q6_k (GGUF repack)",
-        "size_bytes": 686040000,
+        "size_bytes": 686040128,
         "size_mb": 686.0,
         "bytes_by_type": {
           "f32": 301056,
@@ -2000,7 +2136,9 @@
         "payload_sha256": "2ff2bc1c4908f089d7fad366f3b68f04834f8127392e3ba9fa43a351e11133b4",
         "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "2db34692509d8b7d3148681424cfd05a0f506fb90f032cc14e190d4e41b05589",
+        "url": "https://models.pinfer.dev/2db34692509d/minicpm5-1b.pnf"
       },
       "geometry": {
         "layers": 24,
@@ -2064,14 +2202,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "OpenBMB"
+        "credit": "OpenBMB",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "minicpm5-2b.pnf",
         "weight_type": "q6_k",
         "quant_source": "gguf-repacked",
         "recipe": "convert --type q6_k (GGUF repack)",
-        "size_bytes": 1559302144,
+        "size_bytes": 1559302272,
         "size_mb": 1559.3,
         "bytes_by_type": {
           "f32": 696320,
@@ -2082,7 +2223,9 @@
         "payload_sha256": "0fb3f04ba775f2f8e88d1c41a0a6a4a993b76be7f38e5d76acc002405db027f2",
         "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "8498c945143bcfa963c9cea6e65ee0f825712179d157fc150f9ed6e754a70d35",
+        "url": "https://models.pinfer.dev/8498c945143b/minicpm5-2b.pnf"
       },
       "geometry": {
         "layers": 42,
@@ -2144,7 +2287,10 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "Cohere Labs"
+        "credit": "Cohere Labs",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "north-micro-vision.pnf",
@@ -2169,7 +2315,9 @@
           "max_tokens": 256,
           "bytes": 583535744,
           "reason": "q8_0: -0.02% nll against the f32 tower (t -0.65, 220 images, 23091 answer tokens sampled from transformers fp32 with 5.16.0's rotary), 0 answers lost and 0 gained of 419 against transformers fp32 (the engine's f32 text included), 309 ms to encode 234 tokens on the desktop against the f32 tower's 1334. The tower is 1152 wide, so a K row fits only the patch embedding and the four mergers: q6_k (q8_0 blocks, q6_k mergers) reads as f32 too (-0.06%, t -1.24) for 30 MB less, too little to leave the q8_0 every other tower ships; q4_k (q4_1 blocks) is +4.33% (t 5.00). Budget 256: transformers fp32 greedy on the 419 questions scores 80.4% at 256 and at 576 (7 lost / 7 gained) and 80.9% at 1024 (5 / 7, p 0.77), for 1.31 s and 2.20 s of encode and prefill on the desktop against 0.45 s. README, 'North-Micro-Vision, measured on what it is for'."
-        }
+        },
+        "file_sha256": "71020069f33b0491717afc18cfcb809bf4c9b08e2f70430f0e95ef8b7717732f",
+        "url": "https://models.pinfer.dev/71020069f33b/north-micro-vision.pnf"
       },
       "geometry": {
         "layers": 28,
@@ -2228,7 +2376,10 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "Alibaba Qwen"
+        "credit": "Alibaba Qwen",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "qwen3-embedding-0.6b.pnf",
@@ -2245,7 +2396,9 @@
         "payload_sha256": "f6b6ccdf5d55d3757925e8355f86cef6521e1d70d504e7cdd08f231490df7db2",
         "converter": "pinfer-tools 0.2.0 0cb5731",
         "converted": "2026-09-19",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "f4e8477806d1be3365c904e6900677f8841680b405fa54e7c8b3b2faa93e4fba",
+        "url": "https://models.pinfer.dev/f4e8477806d1/qwen3-embedding-0.6b.pnf"
       },
       "geometry": {
         "layers": 28,
@@ -2294,7 +2447,10 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "Alibaba Qwen"
+        "credit": "Alibaba Qwen",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "qwen3-reranker-0.6b.pnf",
@@ -2311,7 +2467,9 @@
         "payload_sha256": "9ca96692d1e47c569dd15b2f3162f0358f0e714c378b831e82a77075b67cbf4c",
         "converter": "pinfer-tools 0.2.0 26428cb",
         "converted": "2026-09-19",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "6b07da772882c5ac2a8af439a3610eeed211ccadae82b68097ea7204610a9704",
+        "url": "https://models.pinfer.dev/6b07da772882/qwen3-reranker-0.6b.pnf"
       },
       "geometry": {
         "layers": 28,
@@ -2360,14 +2518,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "Alibaba Qwen"
+        "credit": "Alibaba Qwen",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "qwen3.5-0.8b.pnf",
         "weight_type": "q6_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q6_k --lmhead q6_k --vision-type q8_0",
-        "size_bytes": 738602304,
+        "size_bytes": 738602368,
         "size_mb": 738.6,
         "bytes_by_type": {
           "f32": 11936000,
@@ -2384,7 +2545,9 @@
           "max_tokens": 256,
           "bytes": 111821824,
           "reason": "q8_0 on int8 inputs: +0.32% nll against the f32 tower (t 3.03, 220 images, 41306 answer tokens), 6 answers lost and 2 gained of 419, 1.12 s to encode 234 tokens on pi5-8gb. Only q8_0 on fp32 inputs (+0.11%, t 1.36) and the f32 tower read as f32, and they take 4.9 and 4.8 s; q6_k is +0.51% and no faster, q4_k +4.41%. Budget 256: under it every category loses (144: 74.0% right against 80.9%), over it only text in large photos gains (576: scene text 56.4 -> 65.4%, 13 gained / 6 lost) for 2.9x the time per image (2.4 -> 7.0 s with prefill). README, 'Qwen3.5's image encoder, measured on what it is for'."
-        }
+        },
+        "file_sha256": "72e62ceb99ae701f7ecae0901d30b432c481bbcb1181b436307a08388180c687",
+        "url": "https://models.pinfer.dev/72e62ceb99ae/qwen3.5-0.8b.pnf"
       },
       "geometry": {
         "layers": 24,
@@ -2454,7 +2617,10 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "xiaomi-research"
+        "credit": "xiaomi-research",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "xiaomi-ocr-0.pnf",
@@ -2478,7 +2644,9 @@
           "max_tokens": 2304,
           "bytes": 111821824,
           "reason": "q8_0, as Qwen3.5-0.8B's tower. Budget 2304: on 210 olmOCR-bench pages rendered at 2048 px (about 3000 tokens each), q8_0 text, without the headers-and-footers file, 85.2 at the page's own size, 84.2 at 2304 (t 1.86, paired by page), 82.8 at 1296 (t 3.85), 73.9 at 784; on pi5a the first token 64 s after the page against 114 s. README, 'Xiaomi-OCR-0, measured on what it is for'."
-        }
+        },
+        "file_sha256": "3cde43ecd7d3830fc2f99fd9aa6a4ef788e9799918503a75e625091e05831e64",
+        "url": "https://models.pinfer.dev/3cde43ecd7d3/xiaomi-ocr-0.pnf"
       },
       "geometry": {
         "layers": 24,
@@ -2546,7 +2714,10 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "lightonai"
+        "credit": "lightonai",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "lightonocr-3-0.8b.pnf",
@@ -2570,7 +2741,9 @@
           "max_tokens": 4096,
           "bytes": 111821824,
           "reason": "q8_0, as Qwen3.5-0.8B's tower. Budget 4096, a page at its own size up to a 2048-px square: on 210 olmOCR-bench pages rendered at 2048 px (about 3000 tokens each), q8_0 text, without the headers-and-footers file, 84.0 at the page's own size, 82.3 at 2304 (t 2.29, paired by page), 82.5 at 1296 (t 1.47), neither within a point; at 2304 its grounding draws boxes on no block (precision -0.021 on 40 OmniDocBench pages, t -2.26). On pi5a the first token 114 s after the page. README, 'LightOnOCR-3 and OvisOCR3'."
-        }
+        },
+        "file_sha256": "28a71b21a6ae85ba746e79f24470dcd003286d16d23b02120b4b66b8c9111faa",
+        "url": "https://models.pinfer.dev/28a71b21a6ae/lightonocr-3-0.8b.pnf"
       },
       "geometry": {
         "layers": 24,
@@ -2644,7 +2817,10 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "ATH-MaaS"
+        "credit": "ATH-MaaS",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "ovisocr3.pnf",
@@ -2668,7 +2844,9 @@
           "max_tokens": 2304,
           "bytes": 111821824,
           "reason": "q8_0, as Qwen3.5-0.8B's tower. Budget 2304: on 210 olmOCR-bench pages rendered at 2048 px (about 3000 tokens each), q8_0 text, without the headers-and-footers file, 82.3 at the page's own size, 82.0 at 2304 (t 0.55, paired by page), 77.7 at 1296 (t 4.51); at 2304 its layout finds as many of 40 OmniDocBench pages' blocks (recall -0.001, t -0.09). On pi5a the first token 64 s after the page. README, 'LightOnOCR-3 and OvisOCR3'."
-        }
+        },
+        "file_sha256": "66fcd4dcab570581f12f6216f1faa5b58cb2e534575b6737538968d5e88f1d59",
+        "url": "https://models.pinfer.dev/66fcd4dcab57/ovisocr3.pnf"
       },
       "geometry": {
         "layers": 24,
@@ -2741,14 +2919,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "Alibaba Qwen"
+        "credit": "Alibaba Qwen",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "qwen3.5-2b.pnf",
         "weight_type": "q6_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q6_k --lmhead q6_k --vision-type q8_0",
-        "size_bytes": 1914516288,
+        "size_bytes": 1914516352,
         "size_mb": 1914.5,
         "bytes_by_type": {
           "f32": 17665280,
@@ -2765,7 +2946,9 @@
           "max_tokens": 256,
           "bytes": 359190528,
           "reason": "q8_0 on int8 inputs: +0.39% nll against the f32 tower (t 4.85, 220 images, 43241 answer tokens sampled from transformers' float32 model), 4 answers lost and 3 gained of 419, 3.44 s to encode 234 tokens on pi5-8gb. Only the f32 tower reads as f32: q8_0 on fp32 inputs is still +0.24% (t 3.85) and takes 17.7 s, the f32 tower 17.6 s, so q8_0 ships on the decision rule's time exception, as the 0.8B's does. q6_k is +0.91% and slower (4.06 s), q4_k +3.46%. Budget 256, the 0.8B's, not re-measured on this model. README, 'Qwen3.5's image encoder, measured on what it is for'."
-        }
+        },
+        "file_sha256": "afe09345253beab876d104ccd6abb2e2c66976171cb130c2a4cb683820816a21",
+        "url": "https://models.pinfer.dev/afe09345253b/qwen3.5-2b.pnf"
       },
       "geometry": {
         "layers": 24,
@@ -2835,14 +3018,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "Alibaba Qwen"
+        "credit": "Alibaba Qwen",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "qwen3.5-4b.pnf",
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_k --lmhead q6_k --vision-type q8_0",
-        "size_bytes": 3114076672,
+        "size_bytes": 3114076736,
         "size_mb": 3114.1,
         "bytes_by_type": {
           "f32": 30328832,
@@ -2860,7 +3046,9 @@
           "max_tokens": 256,
           "bytes": 361420800,
           "reason": "q8_0 on int8 inputs: +0.09% nll against the f32 tower (t 1.58, 220 images, 43090 answer tokens sampled from transformers' float32 model), 2 answers lost and 3 gained of 419, 3.49 s to encode 234 tokens on pi5-8gb against the f32 tower's 17.1 s: the cheapest arm that reads as f32, so it ships on the rule itself. q6_k is +0.42% (t 4.29) and slower (4.00 s), q4_k +2.61%. Budget 256, the 0.8B's, not re-measured on this model. README, 'Qwen3.5's image encoder, measured on what it is for'."
-        }
+        },
+        "file_sha256": "ed8a0b08c6b8082a57aedf95617476c9daeb3bc121f86d175fc42c35c8dce8af",
+        "url": "https://models.pinfer.dev/ed8a0b08c6b8/qwen3.5-4b.pnf"
       },
       "geometry": {
         "layers": 32,
@@ -2930,14 +3118,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "Alibaba Qwen"
+        "credit": "Alibaba Qwen",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "qwen3.5-9b.pnf",
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_k --lmhead q6_k --vision-type q8_0",
-        "size_bytes": 6249684480,
+        "size_bytes": 6249684544,
         "size_mb": 6249.7,
         "bytes_by_type": {
           "f32": 41663104,
@@ -2955,7 +3146,9 @@
           "max_tokens": 256,
           "bytes": 495617152,
           "reason": "q8_0 on int8 inputs: +0.36% nll against the f32 tower (t 3.18, 220 images, 43338 answer tokens sampled from transformers in bf16, the checkpoint's dtype, since float32 is 38.6 GB), 0 answers lost and 2 gained of 419, 5.80 s to encode 234 tokens on pi5-8gb. q8_0 on fp32 inputs is +0.19% (t 1.997) and takes 26.2 s, the f32 tower 25.9 s, so q8_0 ships on the decision rule's time exception. The tower's widths (1152, 4304) are not multiples of 256, so no K-quant; q4_1 is +2.91% (t 6.19) and slower (6.17 s). Budget 256, the 0.8B's, not re-measured on this model. README, 'Qwen3.5's image encoder, measured on what it is for'."
-        }
+        },
+        "file_sha256": "2e8b97435c5038fdf5198a6d1474d4de9ad20bfad2adf0c91375dc9610911f6e",
+        "url": "https://models.pinfer.dev/2e8b97435c50/qwen3.5-9b.pnf"
       },
       "geometry": {
         "layers": 32,
@@ -3026,14 +3219,17 @@
       "license": {
         "id": "mit",
         "name": "",
-        "credit": "Xiaomi MiMo"
+        "credit": "Xiaomi MiMo",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "qwen3.5-9b-mimo26.pnf",
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_k --lmhead q6_k",
-        "size_bytes": 5754013184,
+        "size_bytes": 5754013568,
         "size_mb": 5754.0,
         "bytes_by_type": {
           "f32": 29411328,
@@ -3044,7 +3240,9 @@
         "payload_sha256": "5d2d4a131a04b1980b243e5ae87fddd947c2d33dc26a7a4597f59caca61f5069",
         "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "6490d082c69ffe2fdd2482f61e7f9de123b6aebe25097812d1d20ab57d163556",
+        "url": "https://models.pinfer.dev/6490d082c69f/qwen3.5-9b-mimo26.pnf"
       },
       "geometry": {
         "layers": 32,
@@ -3107,14 +3305,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "Hugging Face"
+        "credit": "Hugging Face",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "smollm2-1.7b.pnf",
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_k --lmhead q6_k",
-        "size_bytes": 1119900736,
+        "size_bytes": 1119900800,
         "size_mb": 1119.9,
         "bytes_by_type": {
           "f32": 401408,
@@ -3125,7 +3326,9 @@
         "payload_sha256": "40763b04448eb12c5dd8b537211b15e5fe316cc73ec75a55def0ca84d840dbbc",
         "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "b6acd81fc8f272edf2ba139303ee3c57259d645f461dfc42fe301e5baba260a5",
+        "url": "https://models.pinfer.dev/b6acd81fc8f2/smollm2-1.7b.pnf"
       },
       "geometry": {
         "layers": 24,
@@ -3180,14 +3383,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "Hugging Face"
+        "credit": "Hugging Face",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "smollm2-135m.pnf",
         "weight_type": "q8_0",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q8_0 --lmhead q8_0",
-        "size_bytes": 146473600,
+        "size_bytes": 146473664,
         "size_mb": 146.5,
         "bytes_by_type": {
           "f32": 140544,
@@ -3197,7 +3403,9 @@
         "payload_sha256": "90f962eb0ee5fd302acd9e3893b200235bec4830fc5ca390f4d8d8271456cd9e",
         "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "f40a79d6424923b9311501fa94eaa0b14ae8b07738454efd0b7c5c444cb47e8a",
+        "url": "https://models.pinfer.dev/f40a79d64249/smollm2-135m.pnf"
       },
       "geometry": {
         "layers": 30,
@@ -3252,14 +3460,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "Hugging Face"
+        "credit": "Hugging Face",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "smollm2-360m.pnf",
         "weight_type": "q8_0",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q8_0 --lmhead q8_0",
-        "size_bytes": 386999488,
+        "size_bytes": 386999616,
         "size_mb": 387.0,
         "bytes_by_type": {
           "f32": 249600,
@@ -3269,7 +3480,9 @@
         "payload_sha256": "818276721cfc35619094a0ac5939956a1afcf80a11c05a442ec0546a9e18a511",
         "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "7ddfbb47dbfaa4527b2be11654be44120e3c26d81db3ad3e164f29e0db1d3813",
+        "url": "https://models.pinfer.dev/7ddfbb47dbfa/smollm2-360m.pnf"
       },
       "geometry": {
         "layers": 32,
@@ -3324,7 +3537,10 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "Hugging Face"
+        "credit": "Hugging Face",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "smollm3-3b.pnf",
@@ -3342,7 +3558,9 @@
         "payload_sha256": "44bcb7344aac1d2de73f41c2913ad838995a7c376b6065adf51deb2bc3be2300",
         "converter": "pinfer-tools 0.2.0 abf776c",
         "converted": "2026-10-28",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "80e842020b3cf8ceb59b2e63defc01761bbcbdb575045f298120db544ef251b6",
+        "url": "https://models.pinfer.dev/80e842020b3c/smollm3-3b.pnf"
       },
       "geometry": {
         "layers": 36,
@@ -3403,14 +3621,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "XHToken"
+        "credit": "XHToken",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "spark-x2.5-1.7b.pnf",
         "weight_type": "q6_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q6_k --lmhead q6_k",
-        "size_bytes": 1405740032,
+        "size_bytes": 1405740096,
         "size_mb": 1405.7,
         "bytes_by_type": {
           "f32": 2301952,
@@ -3420,7 +3641,9 @@
         "payload_sha256": "8474638a9a90a4a875a8fbc1af8622e52175dd4359a7086516ee692c10d023c7",
         "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "6bc2084bf6fc069dc2e19792ec6e86cbc70c87c981b3bc511befb9c9fd0fdf01",
+        "url": "https://models.pinfer.dev/6bc2084bf6fc/spark-x2.5-1.7b.pnf"
       },
       "geometry": {
         "layers": 28,
@@ -3482,14 +3705,17 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "XHToken"
+        "credit": "XHToken",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "spark-x2.5-4b.pnf",
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_k --lmhead q6_k",
-        "size_bytes": 2676003712,
+        "size_bytes": 2676003776,
         "size_mb": 2676.0,
         "bytes_by_type": {
           "f32": 6645760,
@@ -3500,7 +3726,9 @@
         "payload_sha256": "42d64a5c65913e145cdafe07cbee2edbb592715d9ebb32d3516fbc1be43da87a",
         "converter": "pinfer-tools 0.2.0 489b38f",
         "converted": "2026-10-18",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "a3bc4fd2dd85366d3039756dec4bea49e5a50c8558a7cae12bcf0ce4cf8637f3",
+        "url": "https://models.pinfer.dev/a3bc4fd2dd85/spark-x2.5-4b.pnf"
       },
       "geometry": {
         "layers": 36,
@@ -3562,7 +3790,10 @@
       "license": {
         "id": "apache-2.0",
         "name": "",
-        "credit": "XHToken"
+        "credit": "XHToken",
+        "texts": [
+          "https://models.pinfer.dev/cfc7749b96f6/apache-2.0.txt"
+        ]
       },
       "build": {
         "file": "spark-x2.6-4b.pnf",
@@ -3580,7 +3811,9 @@
         "payload_sha256": "79d6f3be263edc97df823b9a7b31f7e24b2026ee621ab1d72ddc0b7f25500bfa",
         "converter": "pinfer-tools 0.2.0 66795bc",
         "converted": "2026-10-22",
-        "pinfer_min": "0.2.0"
+        "pinfer_min": "0.2.0",
+        "file_sha256": "bc9208a664f10525c548e208378b9e296cf3aff84ee1d4a1b2d939064e209ee0",
+        "url": "https://models.pinfer.dev/bc9208a664f1/spark-x2.6-4b.pnf"
       },
       "geometry": {
         "layers": 36,
