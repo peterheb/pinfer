@@ -43,11 +43,17 @@ task left out the file loads with none. OvisOCR3's are
 longer than Xiaomi's, so they cannot be written in its place; check-ocr loads
 them from their own file. The small chat file is also refused tasks of its
 own, since it takes no images (tests/ocrcheck.c takes pn_ocr_parse through
-the rest). Standard library only; about a second on the desktop.
+the rest). With --encoder, an mmBERT file with token heads
+(docs/token-classification.md; tests/mmbertheads.py makes one): a head
+count of 0, 9 or more than its tensors, a trunk epsilon that is 0 or NaN, a
+trunk or head tensor missing, a head of the wrong width or type, a bias of
+the wrong length, and the encoder flag cleared. Standard library only;
+about a second on the desktop.
 
     python3 tests/recipecheck.py models/smollm2-135m.pnf [--marked models/k2-type-0.9b.pnf]
         [--cohere models/north-micro-vision.pnf] [--lfm3vl models/lfm3-vl-2b.pnf]
-        [--set models/d1-2b.pnf] [--ocr models/xiaomi-ocr-0.pnf] [--pinfer ./pinfer]
+        [--set models/d1-2b.pnf] [--ocr models/xiaomi-ocr-0.pnf] [--encoder heads.pnf]
+        [--pinfer ./pinfer]
 """
 import argparse
 import contextlib
@@ -193,6 +199,8 @@ def main():
     ap.add_argument("--lfm3vl", help="LFM3-VL-2B's file, tower and all")
     ap.add_argument("--set", help="a recipe-3 decision file (d1-2B)")
     ap.add_argument("--ocr", help="an OCR file with tasks (Xiaomi-OCR-0)")
+    ap.add_argument("--encoder", help="an mmBERT file with token heads, a span (7) and a "
+                                      "relation (6) after the trunk")
     ap.add_argument("--pinfer", default="./pinfer")
     a = ap.parse_args()
     p, _, _, _, _ = tables(a.model)
@@ -374,6 +382,43 @@ def main():
             ]
             bad += cases_on(v, a.pinfer, lc, "lfm3vl", tok)
             total += len(lc)
+        if a.encoder:
+            v = os.path.join(d, "enc.pnf")
+            sparse_copy(a.encoder, v)
+            tok = ("tokenize", "x")
+            r = run(a.pinfer, v, tok)
+            if r.returncode != 0:
+                print("FAIL the sparse copy of %s does not load: %r" % (a.encoder, r.stderr[-300:]))
+                return 1
+            vp, vt, _, _, _ = tables(v)
+            name = lambda s: struct.pack("<64s", s.encode())
+            # type at +64, dims[0] at +72, dims[1] at +80, nbytes at +112
+            desc = lambda t, off, fmt, *x: (vt[t] + off, struct.pack(fmt, *x))
+            ec = [
+                ("no heads", vp["tc.n_heads"], param("tc.n_heads", U32, u(0)),
+                 "tc.n_heads 0 is not in 1..8"),
+                ("nine heads", vp["tc.n_heads"], param("tc.n_heads", U32, u(9)),
+                 "tc.n_heads 9 is not in 1..8"),
+                ("a head with no tensors", vp["tc.n_heads"], param("tc.n_heads", U32, u(3)),
+                 "missing tensor 'tc.h2.w'"),
+                ("trunk epsilon 0", vp["tc.eps"], param("tc.eps", F32, struct.pack("<f", 0.0)),
+                 "tc.eps must be finite and positive"),
+                ("trunk epsilon NaN", vp["tc.eps"], param("tc.eps", F32, struct.pack("<I", 0x7fc00000)),
+                 "parameter 'tc.eps' is not finite"),
+                ("no trunk dense", vt["tc.dense"], name("tc.densX"), "missing tensor 'tc.dense'"),
+                ("no trunk norm", vt["tc.norm"], name("tc.norX"), "missing tensor 'tc.norm'"),
+                ("a head 192 wide", [desc("tc.h1.w", 72, "<Q", 12), desc("tc.h1.w", 80, "<Q", 192)],
+                 "tensor 'tc.h1.w' is [12,192], expected [12,384]"),
+                ("a head at q8_0", [desc("tc.h0.w", 64, "<I", 2),
+                                    desc("tc.h0.w", 112, "<Q", 7 * 416)],  # pn_row_bytes
+                 "tensor 'tc.h0.w' must be f32"),
+                ("a bias of 6 for 7 labels", [desc("tc.h0.b", 72, "<Q", 6), desc("tc.h0.b", 112, "<Q", 24)],
+                 "tensor 'tc.h0.b' is [1,6], expected [1,7]"),
+                ("not an encoder", vp["bidirectional"], param("bidirectional", U32, u(0)),
+                 "a ModernBERT file is an encoder"),
+            ]
+            bad += cases_on(v, a.pinfer, ec, "encoder", tok)
+            total += len(ec)
         if a.set:
             e = os.path.join(d, "e.pnf")
             sparse_copy(a.set, e)

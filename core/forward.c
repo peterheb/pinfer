@@ -241,7 +241,7 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
         int whole = 0;
         for (uint32_t j = 0; m->bidir && j < m->n_layers; j++)
             whole |= m->geom[j].kind == PN_LAYER_ATTN && pn_k_attn_bidir_hd(m->geom[j].head_dim);
-        if (whole) {
+        if (whole || m->kv_f32) {
             c->kv32_k = pn_alloc_lazy(pn_size_mul(n, sizeof(float), "encoder KV cache"));
             c->kv32_v = pn_alloc_lazy(pn_size_mul(n, sizeof(float), "encoder KV cache"));
         }
@@ -1461,6 +1461,14 @@ static void attn_store(void *ud, uint32_t t0, uint32_t t1) {
         uint32_t slot = (a->p0 + t) % cap;
         for (uint32_t h = 0; h < g->n_kv_heads; h++) {
             size_t off = ((size_t)h * cap + slot) * hd;
+            if (c->m->kv_f32) {      /* K a row, V a column of [head][dim][slot] */
+                const float *kt = a->k + (size_t)t * a->kv_stride + (size_t)h * hd;
+                const float *vt = a->v + (size_t)t * a->kv_stride + (size_t)h * hd;
+                memcpy(c->kv32_k + off, kt, hd * sizeof(float));
+                for (uint32_t d = 0; d < hd; d++)
+                    c->kv32_v[((size_t)h * hd + d) * cap + slot] = vt[d];
+                continue;
+            }
             pn_k_store_f16(kv->k + off, a->k + (size_t)t * a->kv_stride + (size_t)h * hd, hd);
             pn_k_store_f16(kv->v + off, a->v + (size_t)t * a->kv_stride + (size_t)h * hd, hd);
             if (c->kv32_k) {
@@ -1778,6 +1786,56 @@ static void attn_block_worker(void *ud, int idx, int nth) {
     }
 }
 
+/* An encoder block over fp32 K and V (m->kv_f32): R <= 16 columns of one
+ * head, as attn_block_worker deals them, as two f32 matmuls through the
+ * backend's pn_k_gemm_f32 - the scores with the K rows as the matrix and the
+ * queries as its input, then the output with V's transposed rows as the
+ * matrix and the softmaxed scores as its input - so every backend's own
+ * tested kernel does the work and nothing is narrowed. A windowed layer's
+ * block scores the run its columns see between them, `window` past either
+ * end of it, and each row's softmax covers its own window and leaves the
+ * rest of the run zero, which then adds nothing to its output: 16 columns
+ * at window 64 score 144 positions for the 129 each sees. Why fp32 at all is
+ * the converter's measurement (convert_modernbert_hf). */
+static void attn_f32_worker(void *ud, int idx, int nth) {
+    attn_job *a = ud;
+    pn_ctx *c = a->c;
+    const pn_layer_geom *g = &c->m->geom[a->l];
+    uint32_t hd = g->head_dim, nh = g->n_heads, grp = nh / g->n_kv_heads;
+    uint32_t cap = c->kv[a->l].cap, w = g->window, N = c->bidir_n;
+    uint32_t CB = PN_ATTN_CB_ENC, nblk = (a->T + CB - 1) / CB, srow = c->max_ctx + 64;
+    float scale = 1.0f / sqrtf((float)hd);
+    float *sc = c->scores + (size_t)idx * c->scores_stride;
+    uint32_t it0, it_end;
+    (void)nth;
+    while (enc_take(a, nblk * nh, &it0, &it_end)) {
+        uint32_t h = it0 / nblk, t0 = (it0 % nblk) * CB, kvh = h / grp;
+        uint32_t R = a->T - t0 < CB ? a->T - t0 : CB, p = a->p0 + t0;
+        uint32_t lo = w && p > w ? p - w : 0;
+        uint32_t hi = w && p + R + w < N ? p + R + w : N;
+        pn_k_gemm_f32(sc, srow, 0, hi - lo, c->kv32_k + ((size_t)kvh * cap + lo) * hd,
+                      hd * sizeof(float), PN_F32, hd,
+                      a->q + (size_t)t0 * a->q_stride + (size_t)h * hd, a->q_stride, R, NULL);
+        for (uint32_t r = 0; r < R; r++) {
+            float *row = sc + (size_t)r * srow;
+            uint32_t q = p + r;
+            uint32_t rlo = (w && q > w ? q - w : 0) - lo;
+            uint32_t rhi = (w && q + w + 1 < N ? q + w + 1 : N) - lo;
+            float mx = -INFINITY;
+            for (uint32_t j = rlo; j < rhi; j++) {
+                row[j] *= scale;
+                if (row[j] > mx) mx = row[j];
+            }
+            pn_k_softmax_row(row + rlo, rhi - rlo, mx);
+            for (uint32_t j = 0; j < rlo; j++) row[j] = 0;
+            for (uint32_t j = rhi; j < hi - lo; j++) row[j] = 0;
+        }
+        pn_k_gemm_f32(a->out + (size_t)t0 * nh * hd + (size_t)h * hd, nh * hd, 0, hd,
+                      c->kv32_v + (size_t)kvh * hd * cap + lo, cap * sizeof(float), PN_F32,
+                      hi - lo, sc, srow, R, NULL);
+    }
+}
+
 void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
                   const float *v, uint32_t T, uint32_t p0, uint32_t t0, float *out) {
     const pn_layer_geom *g = &c->m->geom[l];
@@ -1794,6 +1852,10 @@ void pn_attn_from(pn_ctx *c, uint32_t l, const float *q, const float *k,
      * from their first row, so the attended columns are just a shorter chunk */
     a.T = T - t0;
     a.p0 = p0 + t0;
+    if (c->bidir_n && c->m->kv_f32) {
+        pn_pool_run_width(attn_f32_worker, &a, "attention, fp32 blocks");
+        return;
+    }
     /* A decode column goes by position only where the head split leaves the
      * pool uneven: the kv heads neither fill it whole nor split into equal
      * groups. MiniCPM5-1B (2 kv heads, G 8, four threads) splits evenly into
@@ -2475,6 +2537,61 @@ void pn_embed_images(pn_ctx *c, const int32_t *tokens, uint32_t n,
     if (m->embed_proj.data) pn_matmul(c, out, c->xn, &m->embed_proj, 1);
     else memcpy(out, c->xn, H * sizeof(float));
     free(row); free(acc); free(X);
+}
+
+void pn_encode_states(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
+    pn_model *m = c->m;
+    if (!m->bidir) pn_die("%s: every position's state is an encoder's", m->hdr.name);
+    if (n == 0) pn_die("encode: no tokens");
+    if (n > c->max_ctx) pn_die("encode: %u tokens > context %u", n, c->max_ctx);
+    for (uint32_t t = 0; t < n; t++)
+        if (tokens[t] < 0 || (uint32_t)tokens[t] >= m->vocab)
+            pn_die("encode: token %d at %u is not in the vocabulary", tokens[t], t);
+    pn_ctx_reset(c);
+    float *X = encode(c, tokens, n);
+    final_norm(c, out, X, n);
+    pn_act_drop(c);
+    free(X);
+}
+
+/* The heads a chunk of rows at a time, which is what pn_matmul's scratch
+ * holds. GELU is the backend's erf one, pn_geglu against ones, so it is the
+ * same function the encoder's own MLP runs. */
+void pn_token_logits(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
+    pn_model *m = c->m;
+    uint32_t H = m->hidden, C = c->chunk, wmax = 0;
+    if (!m->tc.n) pn_die("%s: no token heads", m->hdr.name);
+    for (uint32_t i = 0; i < m->tc.n; i++) wmax = pn_max_u32(wmax, m->tc.labels[i]);
+    float *h = pn_alloc(float_bytes(pn_size_mul(n, H, "token heads"), "token heads"));
+    float *x = pn_alloc(float_bytes(pn_size_mul(C, H, "token heads"), "token heads"));
+    float *one = pn_alloc(float_bytes(pn_size_mul(C, H, "token heads"), "token heads"));
+    float *y = pn_alloc(float_bytes(pn_size_mul(C, wmax, "token heads"), "token heads"));
+    for (size_t i = 0; i < (size_t)C * H; i++) one[i] = 1.0f;
+    pn_encode_states(c, tokens, n, h);
+    for (uint32_t r0 = 0; r0 < n; r0 += C) {
+        uint32_t T = n - r0 < C ? n - r0 : C;
+        const float *in = h + (size_t)r0 * H;
+        if (m->tc.pre) {
+            pn_matmul(c, x, in, &m->tc.dense, T);
+            if (m->tc.dense_b.data) pn_add_bias(c, x, &m->tc.dense_b, T);
+            pn_geglu(c, x, one, (size_t)T * H);
+            pn_layernorm(c, x, x, &m->tc.norm, m->tc.norm_b.data ? &m->tc.norm_b : NULL,
+                         T, H, m->tc.eps);
+            in = x;
+        }
+        uint32_t off = 0;
+        for (uint32_t i = 0; i < m->tc.n; i++) {
+            uint32_t L = m->tc.labels[i];
+            pn_matmul(c, y, in, &m->tc.w[i], T);
+            if (m->tc.b[i].data) pn_add_bias(c, y, &m->tc.b[i], T);
+            for (uint32_t t = 0; t < T; t++)
+                memcpy(out + (size_t)(r0 + t) * m->tc.width + off, y + (size_t)t * L,
+                       L * sizeof(float));
+            off += L;
+        }
+    }
+    pn_act_drop(c);
+    free(h); free(x); free(one); free(y);
 }
 
 /* One dequantised row at a time into a worker's f32 slab, the one the gemm's

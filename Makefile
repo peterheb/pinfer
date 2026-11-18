@@ -23,6 +23,7 @@
 #   make check-md-sanitize        the chat Markdown renderer under ASan/UBSan
 #   make check-pnf-sanitize       the model-file validator under ASan/UBSan
 #   make check-kquant             the CUDA K-quant encoder writes numpy's bytes
+#   make check-mmbert-convert     mmBERT's f32 parity gate and its token heads, converted
 #   make check-native             the rest, on the board
 #   make remote HOST=pi           rsync + make + bench over ssh
 #
@@ -46,7 +47,7 @@ else
 endif
 .DEFAULT_GOAL := $(B)pinfer$(EXE)
 
-ARCH ?= llama spark lfm2 qwen35 gemma4 cohere
+ARCH ?= llama spark lfm2 qwen35 gemma4 cohere modernbert
 
 # Backend detection: aarch64 with the dot-product extension gets neon-dp,
 # aarch64 without gets neon, x86-64 whose native target has AVX2 and FMA gets
@@ -588,7 +589,7 @@ FULL ?=
 # check-probe times tokens of a few milliseconds, so it runs after both
 # streams, with nothing of the check's own beside it.
 CHECK_ENGINE := check-snap check-head check-json check-tools check-det check-smoke check-kind check-decide $(if $(FULL),check-win)
-CHECK_REST   := check-adapters check-python check-image check-ocr check-ocr-compare check-upload $(if $(FULL),,check-win)
+CHECK_REST   := check-adapters check-python check-image check-ocr check-ocr-compare check-upload check-mmbert $(if $(FULL),,check-win)
 CHECK_BINS   := pinfer $(addprefix $(B)tests/,snapcheck$(EXE) headcheck$(EXE) jsoncheck$(EXE) toolcheck$(EXE) imagecheck$(EXE))
 SPARE_CPUS    = $(shell n=`getconf _NPROCESSORS_ONLN 2>/dev/null`; \
                   c=`cat /sys/devices/system/cpu/cpu*/topology/thread_siblings_list 2>/dev/null | sort -u | wc -l`; \
@@ -607,7 +608,7 @@ check: check-c check-args $(CHECK_BINS)
 
 check-full:
 	$(MAKE) check FULL=1
-	$(MAKE) check-vision check-vision-enc
+	$(MAKE) check-vision check-vision-enc check-mmbert-convert
 
 # The half that needs nothing but a compiler, and so runs anywhere: the fp16
 # converter, every kernel against ref, the chat's Markdown renderer and the
@@ -734,9 +735,11 @@ SMOKE_MODELS := minicpm5-1b.pnf spark-x2.5-1.7b.pnf smollm2-360m.pnf lfm2.5-350m
 # arrived with them (Qwen2/Qwen3 with Qwen3-Embedding, Gemma's SentencePiece
 # BPE with EmbeddingGemma 2) and no chat file here carries either.
 # <model file>:<checkpoint directory name>
+MMBERT_MODEL := mmbert-small.pnf
 TOK_MODELS := \
   qwen3-embedding-0.6b.pnf:Qwen3-Embedding-0.6B \
-  embeddinggemma-2.pnf:embeddinggemma-2
+  embeddinggemma-2.pnf:embeddinggemma-2 \
+  $(MMBERT_MODEL):mmBERT-small
 
 check-python: pinfer
 	@set -e; py="$(PYTHON)"; \
@@ -768,6 +771,9 @@ check-python: pinfer
 	  echo "== tokcheck $$m"; \
 	  "$$py" tests/tokcheck.py "$$m" "$$hf/tokenizer.json"; \
 	done; \
+	m="$(MODELS)/$(MMBERT_MODEL)"; hf="$(firstword $(foreach d,$(HFDIRS),$(wildcard $(d)/mmBERT-small)))"; \
+	if [ -n "$(FULL)" ] && [ -f "$$m" ] && [ -n "$$hf" ]; then \
+	  echo "== mmbertcheck agree $$m"; "$$py" tests/mmbertcheck.py agree "$$m" "$$hf" --floor 0.97; fi; \
 	[ $$ran = 1 ] || echo "check: no model in $(MODELS) has a checkpoint to compare against - skipping"
 
 # The stop tokens: a file per family asked questions with short answers
@@ -1201,6 +1207,43 @@ check-vision: pinfer $(B)tests/snapcheck$(EXE) $(B)tests/imagecheck$(EXE)
 	d="$(VISION_EMBED_DIR)"; m="$(MODELS)/embeddinggemma-2.pnf"; \
 	if [ -f "$$d/embed.json" ] && [ -f "$$m" ]; then python3 tests/visionembed.py check ./pinfer "$$d" "$$m"; \
 	else echo "check: no $$d/embed.json or $$m - skipping the image embeddings"; fi
+
+# mmBERT (arch/modernbert.c), the encoder the token heads sit on: its
+# tokenizer id for id against 1134 strings transformers tokenised
+# (tests/mmberttok.py, one pinfer run), and its states at four of the eval
+# kit's cases against transformers' own (tests/mmbertstates.py, floors from
+# the file's paired measurement in README). Standard library only, a few
+# seconds. The torch-side gates are check-mmbert-convert's.
+check-mmbert: pinfer
+	@m="$(MODELS)/$(MMBERT_MODEL)"; \
+	if [ ! -f "$$m" ]; then echo "check: no $$m - skipping check-mmbert"; exit 0; fi; \
+	if ! command -v python3 >/dev/null 2>&1; then echo "check-mmbert: no python3 - skipping"; exit 0; fi; \
+	echo "== mmberttok $$m"; python3 tests/mmberttok.py "$$m" && \
+	echo "== mmbertstates $$m"; python3 tests/mmbertstates.py "$$m"
+
+# The converter's side of mmBERT, from the checkpoint: an f32 file through
+# the eval kit's fp32 gate (tests/mmbertcheck.py parity, fp64 transformers),
+# and two checkpoints of random token heads - transformers' own
+# ModernBertForTokenClassification and the span + relation pair of
+# docs/token-classification.md - converted and held to their torch modules
+# (tests/mmbertheads.py), the pair's file then refused at load in each
+# malformed way tests/recipecheck.py --encoder knows. Needs torch and
+# transformers; writes about 1.3 GB
+# to MMBERT_WORK and leaves it for the next run. About 3 minutes.
+MMBERT_WORK ?= $(HOME)/pinfer-models/tmp/mmbert-check
+check-mmbert-convert: pinfer
+	@set -e; py="$(PYTHON)"; \
+	hf="$(firstword $(foreach d,$(HFDIRS),$(wildcard $(d)/mmBERT-small)))"; \
+	if [ -z "$$hf" ]; then echo "check: no mmBERT-small checkpoint in $(HFDIRS) - skipping"; exit 0; fi; \
+	if ! "$$py" -c 'import torch, transformers' >/dev/null 2>&1; then \
+	  echo "check-mmbert-convert: $$py has no torch/transformers - skipping"; exit 0; fi; \
+	mkdir -p "$(MMBERT_WORK)"; f="$(MMBERT_WORK)/mmbert-small-f32.pnf"; \
+	"$$py" tools/pinfer-tools convert "$$hf" "$$f" --type f32 >/dev/null 2>&1; \
+	echo "== mmbertcheck parity $$f"; "$$py" tests/mmbertcheck.py parity "$$f" "$$hf"; \
+	echo "== mmbertheads"; "$$py" tests/mmbertheads.py "$$hf" "$(MMBERT_WORK)/heads"; \
+	if [ -f "$(MODELS)/smollm2-135m.pnf" ]; then echo "== recipecheck --encoder"; \
+	  python3 tests/recipecheck.py "$(MODELS)/smollm2-135m.pnf" \
+	    --encoder "$(MMBERT_WORK)/heads/pair-f32.pnf" --pinfer ./pinfer; fi
 
 # Every number a flag takes, held to its range before a model is opened:
 # -t above the cpus this process may run on, a NaN temperature, a port past

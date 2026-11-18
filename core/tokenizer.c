@@ -11,7 +11,7 @@
  * predicates; and run BPE inside each pre-token with a heap, so a long CJK run
  * does not degrade into a quadratic merge scan.
  *
- * Ten pre-tokenizer flavours are recorded in the file (tok.pretok, listed
+ * Eleven pre-tokenizer flavours are recorded in the file (tok.pretok, listed
  * in core/tokdata.h). Five of them are these:
  *
  *   PN_PRETOK_LLAMA3  Split(\p{N}{1,3}) -> the llama-3 alternation
@@ -96,6 +96,21 @@
  * of its own falls back to one <0xHH> token per byte, and those never merge.
  * The converter writes U+2581 back as a space in the pool, so the input
  * needs no normalizer here, and marks the 256 byte tokens PN_TF_BYTE.
+ *
+ * mmBERT's (PN_PRETOK_METASPACE) is Gemma's vocabulary and BPE behind a
+ * Metaspace pre-tokenizer, which adds two things. Each run of text between
+ * added tokens gets a U+2581 in front unless it starts with one (Metaspace's
+ * prepend_scheme "always": per run, not once per input, so the "b" of
+ * "a<unused0>b" and of "a\nb" is "▁b", "\n" being an added token), and
+ * the run is cut before every U+2581, so "a  b" is "▁a" "▁" "▁b"
+ * and no merge crosses a space. A U+2581 typed in the text is a space too,
+ * since the normalizer only makes more of them. tests/tokcheck.py and the
+ * golden strings in tests/mmbert/ hold it to HF id for id.
+ *
+ * Added tokens can also take the whitespace beside them (lstrip, rstrip:
+ * PN_TF_LSTRIP, PN_TF_RSTRIP), which in mmBERT is <mask>: " <mask>" is the
+ * one token, not "▁" and <mask>. The flags come from the converter, as
+ * transformers resolves them (core/tokdata.h).
  *
  * Every alternation follows leftmost-first (Perl/onig) semantics, matching
  * the `tokenizers` crate, not POSIX leftmost-longest. That is what makes
@@ -269,7 +284,8 @@ pn_tokenizer *pn_tok_load(const void *blob, size_t size, uint32_t pretok_id,
     /* Gemma's BPE starts from characters and its pool spells U+2581 as a
      * space, so a lookup by bytes would answer for different text. No Gemma
      * tokenizer.json sets the flag, and a file that does is refused. */
-    if (ignore_merges && pretok_id == PN_PRETOK_GEMMA)
+    int chars = pretok_id == PN_PRETOK_GEMMA || pretok_id == PN_PRETOK_METASPACE;
+    if (ignore_merges && chars)
         pn_die("ignore_merges on a character-level (Gemma) vocabulary");
     pn_tokenizer *t = pn_alloc(sizeof *t);
     t->h      = h;
@@ -285,10 +301,10 @@ pn_tokenizer *pn_tok_load(const void *blob, size_t size, uint32_t pretok_id,
         if (t->flags[id] & PN_TF_ADDED) continue;
         uint32_t n; const uint8_t *b = tok_bytes(t, id, &n);
         /* a Gemma vocabulary falls back to its <0xHH> tokens only */
-        if (pretok_id == PN_PRETOK_GEMMA && !(t->flags[id] & PN_TF_BYTE)) continue;
+        if (chars && !(t->flags[id] & PN_TF_BYTE)) continue;
         if (n == 1 && t->byte_id[b[0]] < 0) t->byte_id[b[0]] = (int32_t)id;
     }
-    if (pretok_id == PN_PRETOK_GEMMA) cp_index(t);
+    if (chars) cp_index(t);
     if (ignore_merges) whole_index(t);
     /* Not every vocabulary covers all 256 bytes: SmolLM2 drops 21 of them
      * (six unused C0 controls and the byte values that cannot begin a
@@ -645,6 +661,7 @@ typedef struct {
     int      n, max;
     sym     *syms;  int sym_cap;      /* scratch, grown as needed */
     cand    *heap;  int heap_n, heap_cap;
+    char    *pre;   int pre_cap;      /* PN_PRETOK_METASPACE: a run with its U+2581 */
 } enc_state;
 
 typedef void (*stage_fn)(enc_state *e, const char *s, int n);
@@ -875,6 +892,36 @@ static void pre_spark(enc_state *e, const char *s, int n) { split_runs(e, s, n, 
 static void st_co_alt(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_O200K, bpe); }
 static void pre_cohere(enc_state *e, const char *s, int n) { split_thousands(e, s, n, st_co_alt); }
 
+/* Whether s[0..n) starts with a space or U+2581, and how long that is. */
+static int metaspace_at(const char *s, int n) {
+    if (n >= 1 && s[0] == ' ') return 1;
+    if (n >= 3 && !memcmp(s, "\xe2\x96\x81", 3)) return 3;
+    return 0;
+}
+
+/* One run between added tokens: a U+2581 in front unless it has one, then
+ * BPE on each piece that starts at a U+2581 (or a space: bpe_chars reads the
+ * two as the same character). */
+static void pre_metaspace(enc_state *e, const char *s, int n) {
+    if (!metaspace_at(s, n)) {
+        if (n + 2 > e->pre_cap) {
+            e->pre_cap = n + 2;
+            e->pre = realloc(e->pre, (size_t)e->pre_cap);
+            if (!e->pre) pn_die("out of memory in the tokenizer");
+        }
+        e->pre[0] = ' ';
+        memcpy(e->pre + 1, s, (size_t)n);
+        s = e->pre; n++;
+    }
+    int start = 0;
+    for (int i = metaspace_at(s, n); i < n; ) {
+        int w = metaspace_at(s + i, n - i);
+        if (w) { bpe_chars(e, s + start, i - start); start = i; i += w; }
+        else i += u8len((unsigned char)s[i]);
+    }
+    bpe_chars(e, s + start, n - start);
+}
+
 static void encode_text(enc_state *e, const char *s, int n) {
     if (n <= 0) return;
     switch (e->t->pretok) {
@@ -887,6 +934,7 @@ static void encode_text(enc_state *e, const char *s, int n) {
     case PN_PRETOK_GRANITE42: pre_granite42(e, s, n); break;
     case PN_PRETOK_GEMMA:  bpe_chars(e, s, n);  break;
     case PN_PRETOK_COHERE: pre_cohere(e, s, n); break;
+    case PN_PRETOK_METASPACE: pre_metaspace(e, s, n); break;
     default:               pre_gpt2(e, s, n);   break;
     }
 }
@@ -1050,15 +1098,31 @@ int pn_tok_encode(pn_tokenizer *t, const char *text, int32_t bos,
             if ((int)n <= len - i && !memcmp(text + i, b, n)) { hit_len = (int)n; hit_id = id; break; }
         }
         if (hit_len) {
-            encode_text(&e, text + gap, i - gap);
+            /* lstrip takes the whitespace back to the last token carved
+             * out, rstrip the whitespace that follows (tokenizers'
+             * char::is_whitespace, which is pnu_is_space) */
+            int end = i;
+            while ((t->flags[hit_id] & PN_TF_LSTRIP) && end > gap) {
+                int b = end - 1, l;
+                while (b > gap && ((unsigned char)text[b] & 0xC0) == 0x80) b--;
+                if (!pnu_is_space(u8cp(text + b, end - b, &l))) break;
+                end = b;
+            }
+            encode_text(&e, text + gap, end - gap);
             if (e.n < e.max) e.out[e.n] = (int32_t)hit_id;
             e.n++;
-            i += hit_len; gap = i;
+            i += hit_len;
+            while ((t->flags[hit_id] & PN_TF_RSTRIP) && i < len) {
+                int l;
+                if (!pnu_is_space(u8cp(text + i, len - i, &l))) break;
+                i += l;
+            }
+            gap = i;
         } else i += u8len((unsigned char)text[i]);
     }
     encode_text(&e, text + gap, len - gap);
 
-    free(e.syms); free(e.heap); free(norm);
+    free(e.syms); free(e.heap); free(e.pre); free(norm);
     return e.n;
 }
 

@@ -149,6 +149,15 @@ int main(void) {
     MUTATE("tokenizer vocabulary", ((pn_tok_hdr *)(b + TOK_OFF))->n_vocab = UINT32_MAX);
     MUTATE("tokenizer strings", ((pn_tok_hdr *)(b + TOK_OFF))->strings_size++);
     MUTATE("tokenizer string order", *(uint32_t *)(b + TOK_OFF + 64) = 2);
+    MUTATE("tokenizer flag past the known ones", b[TOK_OFF + 72] = 32);
+    MUTATE("lstrip on a token that is not added", b[TOK_OFF + 72] = PN_TF_LSTRIP);
+    MUTATE("rstrip on a token that is not added", b[TOK_OFF + 72] = PN_TF_RSTRIP);
+    {
+        _Alignas(8) unsigned char b[FILE_SIZE];
+        memcpy(b, valid_file, sizeof b);
+        b[TOK_OFF + 72] = PN_TF_ADDED | PN_TF_LSTRIP | PN_TF_RSTRIP;
+        want(1, "an added token that strips on both sides", b, sizeof b);
+    }
     MUTATE("malformed metadata", {
         pn_header *h = (pn_header *)b;
         h->meta_off = TOK_OFF + TOK_SIZE; h->meta_size = 1;

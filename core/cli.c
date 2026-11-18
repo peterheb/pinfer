@@ -605,11 +605,15 @@ enum { NEED_ANY, NEED_LM, NEED_HEAD, NEED_EMBED, NEED_RERANK, NEED_DECIDE };
 static void refuse_kind(const pn_model *m, const char *path, int need) {
     int kind = pn_model_kind(m);
     if (need == NEED_ANY || (need == NEED_HEAD && !m->bidir && !m->headless)
+        || (need == NEED_HEAD && m->bidir && pn_has_param(m, "tc.n_heads"))
         || (need == NEED_LM && kind == PN_KIND_LM)
         || (need == NEED_EMBED && kind == PN_KIND_EMBED)
         || (need == NEED_RERANK && kind == PN_KIND_RERANK)
         || (need == NEED_DECIDE && kind == PN_KIND_DECIDE))
         return;
+    if (kind == PN_KIND_EMBED && !pn_has_param(m, "embed.pool"))
+        pn_die("%s is an encoder with no pooling and no token heads: `pinfer embed %s "
+               "\"text\" --dump states.npy` gives its states", m->hdr.name, path);
     if (kind == PN_KIND_EMBED)
         pn_die("%s is an embedding model: `pinfer embed %s \"text\"` gives its vectors, "
                "and `pinfer serve` answers /v1/embeddings", m->hdr.name, path);
@@ -2101,6 +2105,78 @@ static int score_reply(pn_model *m, pn_ctx *c, int32_t *toks, int n, int cap,
     return 0;
 }
 
+/* An encoder's token heads (docs/token-classification.md): one JSON object,
+ * {"ids", "pieces", "heads": [{"name", "labels", "logits": [[...] per
+ * position]}]}, or with --dump the logits alone as .npy, [n][width], the
+ * heads side by side in file order. A text is wrapped as its tokenizer wraps
+ * it (embed.bos / embed.eos); --ids go in as given. A head's name and label
+ * names are the file's metadata, tc.h<i>.name and tc.h<i>.labels (one per
+ * line), and a head without them is "head<i>" with no labels. */
+static int token_heads(pn_model *m, pn_ctx *c, const opts *o, const char *text) {
+    int cap = (int)c->max_ctx + 1, n;
+    int32_t *toks = pn_alloc((size_t)cap * sizeof(int32_t));
+    if (o->ids) n = parse_ids(o->ids, toks, cap);
+    else {
+        int32_t bos = pn_has_param(m, "embed.bos") ? pn_param_i32(m, "embed.bos") : -1;
+        int32_t eos = pn_has_param(m, "embed.eos") ? pn_param_i32(m, "embed.eos") : -1;
+        n = pn_tok_encode(m->tok, text, bos, toks, cap);
+        if (eos >= 0) { if (n < cap) toks[n] = eos; n++; }
+    }
+    if (n < 1 || n > (int)c->max_ctx) pn_die("%d tokens, the context is %u", n, c->max_ctx);
+    uint32_t W = m->tc.width;
+    float *lg = pn_alloc(pn_size_mul((size_t)n, W * sizeof(float), "token logits"));
+    pn_token_logits(c, toks, (uint32_t)n, lg);
+    if (o->dump) write_npy(o->dump, lg, (uint32_t)n, W);
+    else {
+        printf("{\"ids\":[");
+        for (int t = 0; t < n; t++) printf("%s%d", t ? "," : "", toks[t]);
+        printf("],\"pieces\":[");
+        for (int t = 0; t < n; t++) {
+            printf("%s\"", t ? "," : "");
+            json_str(pn_tok_piece(m->tok, toks[t]));
+            printf("\"");
+        }
+        printf("],\"heads\":[");
+        uint32_t off = 0;
+        for (uint32_t i = 0; i < m->tc.n; i++) {
+            char key[32];
+            snprintf(key, sizeof key, "tc.h%u.name", i);
+            const char *name = pn_model_meta(m, key);
+            printf("%s{\"name\":\"", i ? "," : "");
+            if (name) json_str(name);
+            else printf("head%u", i);
+            printf("\",\"labels\":[");
+            snprintf(key, sizeof key, "tc.h%u.labels", i);
+            const char *ls = pn_model_meta(m, key);
+            for (uint32_t k = 0; ls && *ls; k++) {
+                const char *e = strchr(ls, '\n');
+                size_t len = e ? (size_t)(e - ls) : strlen(ls);
+                char *one = pn_alloc(len + 1);
+                memcpy(one, ls, len); one[len] = 0;
+                printf("%s\"", k ? "," : "");
+                json_str(one);
+                printf("\"");
+                free(one);
+                ls = e ? e + 1 : ls + len;
+            }
+            printf("],\"logits\":[");
+            for (int t = 0; t < n; t++) {
+                printf("%s[", t ? "," : "");
+                for (uint32_t k = 0; k < m->tc.labels[i]; k++)
+                    printf("%s%.7g", k ? "," : "", lg[(size_t)t * W + off + k]);
+                printf("]");
+            }
+            printf("]}");
+            off += m->tc.labels[i];
+        }
+        printf("]}\n");
+    }
+    free(lg); free(toks);
+    pn_ctx_free(c);
+    pn_model_free(m);
+    return 0;
+}
+
 /* Prints the next-token distribution. This exists to be diffed against a
  * numpy reference: a perplexity that looks plausible is not the same thing as
  * a forward pass that is right. */
@@ -2117,18 +2193,22 @@ static int cmd_logits(int argc, char **argv) {
             "       pinfer logits <model.pnf> --messages chat.json [--image F]\n"
             "       pinfer logits <model.pnf> \"text\" [--image F] --reply 1,2,3\n"
             "                     [--dump-nll f]\n"
+            "       pinfer logits <encoder.pnf> \"text\" | --ids 1,2,3 [--dump f.npy]\n"
             "\n"
             "--ids skips the tokenizer, which is how a numpy reference is fed:\n"
             "the two can then be compared without the tokenizer in the way.\n"
             "--reply scores a given answer after the prompt, teacher-forced: one\n"
             "nll per answer token, ppl's format, so a build can be paired against\n"
-            "another on answers neither of them wrote.\n");
+            "another on answers neither of them wrote.\n"
+            "An encoder with token heads gives every position's head logits as JSON,\n"
+            "or with --dump as [positions][labels] .npy (docs/token-classification.md).\n");
         return 1;
     }
     if ((idlist || o.raw) && o.images.n) pn_die("--image needs the chat template");
 
     pn_model m; pn_ctx *c;
     load(&m, &c, &o, NEED_HEAD);
+    if (m.bidir) return token_heads(&m, c, &o, prompt);
 
     int max_tok = (int)c->max_ctx + 8;
     int32_t *toks = pn_alloc((size_t)max_tok * sizeof(int32_t));
@@ -2241,15 +2321,44 @@ static int cmd_tokenize(int argc, char **argv) {
  * refuses it: what comes back is the pooled token on its own, which is a
  * vector a reference run can be diffed against, and nobody types it by
  * accident on a command line. */
+/* --dump: every position's final-normed state of one input, [n][hidden] as
+ * .npy - transformers' last_hidden_state, which is what a reference run is
+ * diffed against and what a head trained elsewhere reads. --ids takes the
+ * ids as given; a text is wrapped in embed.bos / embed.eos as its tokenizer
+ * wraps it. */
+static int dump_states(pn_model *m, pn_ctx *c, const opts *o) {
+    if (!m->bidir) pn_die("--dump: %s is not an encoder", m->hdr.name);
+    if (o->n_inputs + (o->ids != NULL) != 1 || o->images.n)
+        pn_die("--dump takes one text or one --ids list, and no --image");
+    int cap = (int)c->max_ctx + 1, n;
+    int32_t *toks = pn_alloc((size_t)cap * sizeof(int32_t));
+    if (o->ids) n = parse_ids(o->ids, toks, cap);
+    else {
+        int32_t bos = pn_has_param(m, "embed.bos") ? pn_param_i32(m, "embed.bos") : -1;
+        int32_t eos = pn_has_param(m, "embed.eos") ? pn_param_i32(m, "embed.eos") : -1;
+        n = pn_tok_encode(m->tok, o->inputs[0], bos, toks, cap);
+        if (eos >= 0) { if (n < cap) toks[n] = eos; n++; }
+    }
+    if (n < 1 || n > (int)c->max_ctx) pn_die("--dump: %d tokens, the context is %u", n, c->max_ctx);
+    float *h = pn_alloc(pn_size_mul((size_t)n, m->hidden * sizeof(float), "states"));
+    pn_encode_states(c, toks, (uint32_t)n, h);
+    write_npy(o->dump, h, (uint32_t)n, m->hidden);
+    free(h); free(toks);
+    pn_ctx_free(c);
+    pn_model_free(m);
+    return 0;
+}
+
 static int cmd_embed(int argc, char **argv) {
     opts o = default_opts();
     o.warm = 0;
     o.multi = 1;
     parse_opts(argc, argv, &o);
-    if (!o.n_inputs && !o.images.n) {
+    if (!o.n_inputs && !o.images.n && !o.ids) {
         fprintf(stderr,
             "usage: pinfer embed <model.pnf> \"text\" [\"text\" ...] [--image F ...] [--dims D]\n"
             "       pinfer embed <model.pnf> --file F [--dims D]\n"
+            "       pinfer embed <model.pnf> \"text\" | --ids 1,2,3 --dump states.npy\n"
             "\n--file reads one input per line, so a text that looks like an option is\n"
             "still an input. Each vector is one JSON array on stdout. The texts go in\n"
             "as given: a model trained with a query or document prompt keeps it in\n"
@@ -2259,7 +2368,9 @@ static int cmd_embed(int argc, char **argv) {
             "--image is one more input, after the texts, unless a text holds the\n"
             "model's image placeholder (<|image|>): then the images fill the\n"
             "placeholders in order and that text and its pictures are one vector,\n"
-            "as the model card interleaves them. A picture takes no prompt.\n");
+            "as the model card interleaves them. A picture takes no prompt.\n"
+            "\n--dump writes an encoder's every position after its final norm, [n][hidden]\n"
+            "as .npy: one text, wrapped as its tokenizer wraps it, or the --ids as given.\n");
         return 1;
     }
 
@@ -2267,7 +2378,10 @@ static int cmd_embed(int argc, char **argv) {
     /* embed.pool says the file was trained to put meaning in the pooled
      * position; without it the vector of a chat model would mean nothing. */
     load(&m, &c, &o, NEED_EMBED);
+    if (o.dump) return dump_states(&m, c, &o);
     uint32_t pool = pn_param_u32_or(&m, "embed.pool", 0);
+    if (!pool && m.bidir)
+        pn_die("%s pools nothing; --dump F writes every position's state", m.hdr.name);
     if (pool != 1 && !(pool == 3 && m.bidir))
         pn_die("embed.pool %u is not a pooling this build runs: last token, or the "
                "mean on an encoder", pool);

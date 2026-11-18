@@ -22,6 +22,9 @@
 #define PN_TF_SPECIAL 2u   /* "special": scaffolding, not content */
 #define PN_TF_BYTE    4u   /* a byte-fallback token (<0xHH>): its one pool byte is
                             * the byte it stands for, and BPE never merges it */
+#define PN_TF_LSTRIP  8u   /* an added token that takes the whitespace before it
+                            * (tokenizers' lstrip): mmBERT's <mask> */
+#define PN_TF_RSTRIP 16u   /* ... and one that takes the whitespace after it */
 
 typedef struct {
     uint32_t magic;
@@ -50,6 +53,7 @@ enum {
     PN_PRETOK_QWEN2  = 7,   /* the llama-3 alternation with single digits and no marks, NFC (Qwen2/Qwen3) */
     PN_PRETOK_GEMMA  = 8,   /* no pre-tokenizer: character-level BPE with byte fallback (Gemma 4) */
     PN_PRETOK_COHERE = 9,   /* Split(\d{1,3}) in threes from a number's end, then o200k's cased alternation (North) */
+    PN_PRETOK_METASPACE = 10,/* Gemma's BPE behind Metaspace: a leading U+2581 per piece, split before each (mmBERT) */
     PN_PRETOK_COUNT
 };
 

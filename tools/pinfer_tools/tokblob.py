@@ -18,6 +18,8 @@ MAGIC = 0x4B4F5473          # "sTOK"
 TF_ADDED = 1
 TF_SPECIAL = 2
 TF_BYTE = 4                 # a SentencePiece byte-fallback token, <0xHH>
+TF_LSTRIP = 8               # an added token that takes the whitespace before it
+TF_RSTRIP = 16              # ... and after it
 
 HDR_FMT = "<IIII6Q"
 HDR_SIZE = struct.calcsize(HDR_FMT)
@@ -30,6 +32,7 @@ PRETOK_K2 = 6
 PRETOK_QWEN2 = 7
 PRETOK_GEMMA = 8
 PRETOK_COHERE = 9
+PRETOK_METASPACE = 10
 # chat templates (tok.chat)
 CHAT_CHATML_THINK, CHAT_SPARK, CHAT_CHATML, CHAT_LFM2, CHAT_LLAMA3, CHAT_QWEN35 = \
     0, 1, 2, 3, 4, 5
@@ -50,7 +53,7 @@ PRETOK_NAMES = {PRETOK_LLAMA3: "llama3", PRETOK_SPARK: "spark",
                 PRETOK_LFM2: "lfm2", PRETOK_GPT2: "gpt2", PRETOK_QWEN35: "qwen35",
                 PRETOK_GRANITE42: "granite42", PRETOK_K2: "k2",
                 PRETOK_QWEN2: "qwen2", PRETOK_GEMMA: "gemma",
-                PRETOK_COHERE: "cohere"}
+                PRETOK_COHERE: "cohere", PRETOK_METASPACE: "metaspace"}
 CHAT_NAMES = {CHAT_CHATML_THINK: "chatml+think", CHAT_SPARK: "spark",
               CHAT_CHATML: "chatml", CHAT_LFM2: "lfm2", CHAT_LLAMA3: "llama3",
               CHAT_QWEN35: "qwen35", CHAT_GRANITE: "granite",

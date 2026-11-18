@@ -25,6 +25,7 @@
 #define PN_MAX_LAYERS 64
 #define PN_MAX_ROPE   4
 #define PN_MAX_GROUP  16     /* query heads per kv head */
+#define PN_MAX_TOKEN_HEADS 8 /* linear heads of a token-classification file */
 #define PN_MAX_HEAD_DIM 512  /* widest rotary width this build handles; it is
                               * exactly Gemma 4's full-attention layers, which
                               * rotate all 512 lanes of their head (Spark-X2.5-4B
@@ -199,6 +200,14 @@ typedef struct pn_model {
      * sees `window` positions on either side. Set from the `bidirectional`
      * param; pn_embed drives such a file layer by layer (core/forward.c). */
     uint32_t bidir;
+    /* An encoder whose K and V stay fp32 instead of going through the fp16
+     * cache: K as rows, V transposed, both multiplied through
+     * pn_k_gemm_f32 (core/forward.c, attn_f32_worker). From the `kv_f32`
+     * param, which the converter writes where measurement asked for it
+     * (mmBERT: tools/pinfer_tools/convert.py, convert_modernbert_hf).
+     * PN_KV16=1 runs such a file on the fp16 cache, which is how the two
+     * are paired. */
+    uint32_t kv_f32;
     /* What follows the pooling in a sentence-transformers file that projects
      * its pooled vector (EmbeddingGemma 2: 512 -> 768): rows = embed_dim.
      * embed_dim is the vector pn_embed returns, hidden when there is none. */
@@ -225,6 +234,19 @@ typedef struct pn_model {
         uint32_t  set_size, codes, max_pixels;
         struct pn_decide_cal *cal;
     } dec;
+    /* An encoder's token-classification output (docs/token-classification.md):
+     * every position's final state through an optional trunk - dense, erf
+     * GELU, LayerNorm, transformers' ModernBertPredictionHead - shared by n
+     * linear heads, each with labels[i] outputs. Biases are optional
+     * (.data NULL when absent). From the tc.* params and tensors, checked
+     * at load; n is 0 for a file without them. width is the sum of labels. */
+    struct {
+        uint32_t  n, pre, width;
+        float     eps;
+        pn_tensor dense, dense_b, norm, norm_b;
+        pn_tensor w[PN_MAX_TOKEN_HEADS], b[PN_MAX_TOKEN_HEADS];
+        uint32_t  labels[PN_MAX_TOKEN_HEADS];
+    } tc;
     /* No lm_head of its own and nothing that may stand in for one: a recipe
      * 2 decision file, whose converter leaves the base model's unused head
      * out. m->lm_head is then the embedding, so arithmetic that walks it
@@ -694,6 +716,12 @@ void pn_ctx_add_image(pn_ctx *c, uint32_t at, const pn_image_embeds *e);
  * EmbeddingGemma 2 embeds a picture this way. */
 void pn_embed_images(pn_ctx *c, const int32_t *tokens, uint32_t n,
                      const pn_image_embeds *e, const uint32_t *at, int n_img, float *out);
+/* An encoder's every position after the final norm, [n][hidden] into out:
+ * transformers' last_hidden_state, which pn_embed pools. */
+void pn_encode_states(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out);
+/* The token heads' logits at every position, [n][m->tc.width], the heads'
+ * outputs side by side in file order. */
+void pn_token_logits(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out);
 /* The forward of a set of questions (pn_set_mask, above): n tokens from the
  * context's start, the images the caller added (pn_ctx_add_image) in line
  * at their slots, and every position's final-normed hidden state,
