@@ -46,7 +46,7 @@ else
 endif
 .DEFAULT_GOAL := $(B)pinfer$(EXE)
 
-ARCH ?= llama spark lfm2 qwen35 gemma4 cohere
+ARCH ?= llama spark lfm2 qwen35 gemma4 cohere modernbert
 
 # Backend detection: aarch64 with the dot-product extension gets neon-dp,
 # aarch64 without gets neon, x86-64 whose native target has AVX2 and FMA gets

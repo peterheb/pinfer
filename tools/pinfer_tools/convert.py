@@ -428,10 +428,22 @@ def values_preserved(ggml_type, dst):
 
 # Pre-tokenizer flavours are hand-coded in the engine and chosen here by
 # inspecting what the checkpoint actually declares, not by model name.
+def is_metaspace(pre):
+    """Metaspace(U+2581) that puts one in front of every run and splits
+    before each: prepend_scheme "always" and split true, or the legacy
+    add_prefix_space true that tokenizers reads as the same (mmBERT). The
+    "first" scheme, which prefixes only the input's first run, is another
+    tokenizer and is refused by not matching."""
+    if pre.get("type") != "Metaspace" or pre.get("replacement") != "\u2581":
+        return False
+    scheme = pre.get("prepend_scheme") or ("always" if pre.get("add_prefix_space", True) else "never")
+    return scheme == "always" and pre.get("split", True)
+
+
 def is_sentencepiece_bpe(tj):
     """Gemma's tokenizer.json: a Replace(" " -> U+2581) normalizer, BPE with
     byte fallback, and at most a Split on " " that the normalizer has already
-    left nothing to cut."""
+    left nothing to cut - or mmBERT's Metaspace in its place (is_metaspace)."""
     norm = tj.get("normalizer") or {}
     model = tj.get("model") or {}
     pre = tj.get("pre_tokenizer") or {}
@@ -439,8 +451,9 @@ def is_sentencepiece_bpe(tj):
             and (norm.get("pattern") or {}).get("String") == " "
             and norm.get("content") == "\u2581"
             and model.get("type") == "BPE" and model.get("byte_fallback")
-            and (not pre or (pre.get("type") == "Split"
-                             and (pre.get("pattern") or {}).get("String") == " ")))
+            and (not pre or is_metaspace(pre)
+                 or (pre.get("type") == "Split"
+                     and (pre.get("pattern") or {}).get("String") == " ")))
 
 
 # Cohere's two Splits, as North's tokenizer.json writes them. The engine's
@@ -473,6 +486,8 @@ def is_cohere_pretok(tj):
 
 def pretok_from_json(tj, path):
     if is_sentencepiece_bpe(tj):
+        if is_metaspace(tj.get("pre_tokenizer") or {}):
+            return tokblob.PRETOK_METASPACE
         return tokblob.PRETOK_GEMMA
     if is_cohere_pretok(tj):
         return tokblob.PRETOK_COHERE
@@ -543,13 +558,25 @@ def tokenizer_from_json(path, n_vocab):
     for s, i in vocab.items():
         if 0 <= i < n_vocab:
             id_str[i] = s
+    # transformers lays tokenizer_config.json's added_tokens_decoder over
+    # tokenizer.json, and the training side tokenizes through transformers.
+    # The two disagree on mmBERT's <mask>: lstrip true there, false here.
+    tc = os.path.join(os.path.dirname(path), "tokenizer_config.json")
+    over = json.load(open(tc)).get("added_tokens_decoder") or {} if os.path.exists(tc) else {}
     for a in tj.get("added_tokens", []):
         i = a.get("id", -1)
         if 0 <= i < n_vocab and a.get("content") is not None:
             id_str[i] = a["content"]           # added tokens override the vocab entry
             flags[i] |= tokblob.TF_ADDED
+            o = over.get(str(i)) or {}
+            if o.get("content", a["content"]) != a["content"]:
+                o = {}                          # a different token: tokenizer.json's stands
             if a.get("special"):
                 flags[i] |= tokblob.TF_SPECIAL
+            if o.get("lstrip", a.get("lstrip")):
+                flags[i] |= tokblob.TF_LSTRIP
+            if o.get("rstrip", a.get("rstrip")):
+                flags[i] |= tokblob.TF_RSTRIP
     merges = []
     for m in model.get("merges", []):
         if isinstance(m, (list, tuple)) and len(m) == 2:
@@ -574,7 +601,7 @@ def ignore_merges(b, tokenizer_json, pretok):
     with open(tokenizer_json) as f:
         if not json.load(f).get("model", {}).get("ignore_merges"):
             return
-    if pretok == tokblob.PRETOK_GEMMA:
+    if pretok in (tokblob.PRETOK_GEMMA, tokblob.PRETOK_METASPACE):
         raise SystemExit("%s: ignore_merges on a character-level (Gemma) vocabulary,"
                          " which core/tokenizer.c does not implement" % tokenizer_json)
     b.u32("tok.ignore_merges", 1)
@@ -1092,6 +1119,26 @@ POOL_MODES = (("pooling_mode_lasttoken", 1), ("pooling_mode_cls_token", 2),
               ("pooling_mode_mean_tokens", 3))
 
 
+def post_wrap(tj, id_str):
+    """The ids the post-processor puts before and after a single text, -1
+    for none: the template is the post-processor, or one stage of a Sequence
+    of them (Qwen's puts a ByteLevel stage in front of it)."""
+    bos = eos = -1
+    pp = tj.get("post_processor") or {}
+    stages = pp.get("processors", []) if pp.get("type") == "Sequence" else [pp]
+    single = next((s.get("single") for s in stages if s.get("single")), [])
+    seen_seq = False
+    for item in single:
+        if "Sequence" in item:
+            seen_seq = True
+        elif "SpecialToken" in item:
+            name = item["SpecialToken"]["id"]
+            tid = id_str.index(name) if name in id_str else -1
+            if seen_seq: eos = tid
+            else:        bos = tid
+    return bos, eos
+
+
 def embed_params(b, path, tj, id_str, log_fn=None):
     mods = os.path.join(path, "modules.json")
     if not os.path.exists(mods):
@@ -1112,21 +1159,7 @@ def embed_params(b, path, tj, id_str, log_fn=None):
     if pool not in (1, 3):
         raise SystemExit("%s: pooling mode %d is not one pinfer runs: last token, "
                          "or the mean on an encoder" % (path, pool))
-    bos = eos = -1
-    # the template is the post-processor, or one stage of a Sequence of them
-    # (Qwen's puts a ByteLevel stage in front of it)
-    pp = tj.get("post_processor") or {}
-    stages = pp.get("processors", []) if pp.get("type") == "Sequence" else [pp]
-    single = next((s.get("single") for s in stages if s.get("single")), [])
-    seen_seq = False
-    for item in single:
-        if "Sequence" in item:
-            seen_seq = True
-        elif "SpecialToken" in item:
-            name = item["SpecialToken"]["id"]
-            tid = id_str.index(name) if name in id_str else -1
-            if seen_seq: eos = tid
-            else:        bos = tid
+    bos, eos = post_wrap(tj, id_str)
     b.u32("embed.pool", pool)
     b.u32("embed.normalize", norm or 0)
     b.i32("embed.bos", bos)
@@ -1615,6 +1648,115 @@ def convert_gemma4_hf(path, out_path, opt, cfg, src):
         add("l%d.scalar" % l, p + "layer_scalar", pnf.F32, 1, 1)
     add("final_norm", P + "norm.weight", pnf.F32, 1, hidden)
     add_gemma4_vision(b, path, opt, cfg, src)
+    b.write(out_path, tok_blob)
+
+
+def modernbert_layer_kinds(cfg):
+    """0 (global) or 1 (window) per layer: config.json's layer_types when it
+    has them, else transformers' default, global where layer % n == 0."""
+    n_layers = cfg["num_hidden_layers"]
+    lt = cfg.get("layer_types")
+    if lt:
+        if len(lt) != n_layers or set(lt) - {"full_attention", "sliding_attention"}:
+            raise SystemExit("modernbert: layer_types %r" % lt)
+        return [0 if t == "full_attention" else 1 for t in lt]
+    every = cfg.get("global_attn_every_n_layers", 1)
+    return [0 if l % every == 0 else 1 for l in range(n_layers)]
+
+
+def convert_modernbert_hf(path, out_path, opt, cfg, src):
+    """A ModernBERT encoder (mmBERT): the body, its embedding LayerNorm and
+    the final norm. An MLM head in the checkpoint is not read.
+
+    Cut here so arch/modernbert.c never sees them: Wqkv into wq, wk and wv
+    (transformers views its rows as [3][heads][head_dim]), and Wi into
+    w_gate, the half GELU is applied to, and w_up (`input, gate =
+    Wi(x).chunk(2)`, `act(input) * gate`). Everything ModernBERT can switch
+    on that pinfer does not run - biases, an activation other than erf GELU,
+    a rope other than the default - is refused rather than dropped.
+    """
+    for key in ("attention_bias", "mlp_bias", "norm_bias"):
+        if cfg.get(key):
+            raise SystemExit("modernbert: %s is set; arch/modernbert.c has no biases" % key)
+    if cfg.get("hidden_activation", "gelu") != "gelu":
+        raise SystemExit("modernbert: hidden_activation %r" % cfg.get("hidden_activation"))
+    rp = cfg.get("rope_parameters") or {}
+    for kind, v in rp.items():
+        if v and v.get("rope_type", "default") != "default":
+            raise SystemExit("modernbert: %s rope_type %r" % (kind, v["rope_type"]))
+    theta_g = ((rp.get("full_attention") or {}).get("rope_theta")
+               or cfg.get("global_rope_theta", 160000.0))
+    theta_l = ((rp.get("sliding_attention") or {}).get("rope_theta")
+               or cfg.get("local_rope_theta") or theta_g)
+    n_layers, hidden = cfg["num_hidden_layers"], cfg["hidden_size"]
+    n_heads, inter, vocab = cfg["num_attention_heads"], cfg["intermediate_size"], cfg["vocab_size"]
+    hd = hidden // n_heads
+    if hd * n_heads != hidden:
+        raise SystemExit("modernbert: hidden %d over %d heads" % (hidden, n_heads))
+    # transformers' window is a radius, abs(q - k) <= local_attention // 2,
+    # and so is core's encoder window
+    window = cfg.get("local_attention", 128) // 2
+    kinds = modernbert_layer_kinds(cfg)
+    max_seq = opt.max_seq or cfg.get("max_position_embeddings", 8192)
+    name = opt.name or os.path.basename(os.path.normpath(path))
+    log("%s: %d layers, hidden %d, %d heads of %d, ffn %d, window +-%d, rope %g / %g, "
+        "global layers %s" % (name, n_layers, hidden, n_heads, hd, inter, window,
+                              theta_g, theta_l, [l for l, k in enumerate(kinds) if k == 0]))
+
+    tj = json.load(open(os.path.join(path, "tokenizer.json")))
+    tok_blob, id_str, pretok = tokenizer_from_json(os.path.join(path, "tokenizer.json"), vocab)
+    b = Build("modernbert", name, opt.wtype, pnf.SRC_BF16, opt)
+    b.u32("n_layers", n_layers)
+    b.u32("hidden", hidden)
+    b.u32("vocab", vocab)
+    b.u32("max_seq_len", max_seq)
+    b.f32("rms_eps", cfg.get("norm_eps", 1e-5))     # every LayerNorm's epsilon
+    b.u32("tie_embeddings", 1)         # no head; core binds lm_head to something
+    b.u32("tok.pretok", pretok)
+    ignore_merges(b, os.path.join(path, "tokenizer.json"), pretok)
+    b.u32("tok.chat", tokblob.CHAT_CHATML)
+    b.stop_tokens(cfg.get("bos_token_id"), [cfg.get("eos_token_id")])
+    bos, eos = post_wrap(tj, id_str)
+    b.i32("embed.bos", bos)            # what the tokenizer wraps a text in: <bos> A <eos>
+    b.i32("embed.eos", eos)
+    b.u32("bidirectional", 1)
+    b.u32("kv_f32", 1)
+    b.u32("n_heads", n_heads)
+    b.u32("head_dim", hd)
+    b.u32("intermediate", inter)
+    b.u32("sliding_window", window)
+    b.f32("rope_theta_full", theta_g)
+    b.f32("rope_theta_sliding", theta_l)
+    for l, k in enumerate(kinds):
+        b.u32("l%d.kind" % l, k)
+
+    def add(our, src_name, type_, rows, cols, row0=None):
+        type_ = opt.pick(our, type_, cols)
+        dims = (rows, cols) if rows > 1 else (cols,)
+        if row0 is not None:
+            b.tensor(our, type_, dims, _slice_producer(src, src_name, row0, rows, cols, type_,
+                                                       qw=opt.qw(our)))
+        else:
+            b.tensor(our, type_, dims, st_producer(src, src_name, rows, cols, type_,
+                                                   qw=opt.qw(our)))
+
+    P = "model."
+    emb = opt.embed if opt.embed is not None else opt.wtype
+    add("embedding", P + "embeddings.tok_embeddings.weight", emb, vocab, hidden)
+    add("embed_norm", P + "embeddings.norm.weight", pnf.F32, 1, hidden)
+    wt = opt.wtype
+    for l in range(n_layers):
+        p = P + "layers.%d." % l
+        if l > 0:
+            add("l%d.attn_norm" % l, p + "attn_norm.weight", pnf.F32, 1, hidden)
+        for i, w in enumerate(("wq", "wk", "wv")):
+            add("l%d.%s" % (l, w), p + "attn.Wqkv.weight", wt, hidden, hidden, row0=i * hidden)
+        add("l%d.wo" % l, p + "attn.Wo.weight", wt, hidden, hidden)
+        add("l%d.mlp_norm" % l, p + "mlp_norm.weight", pnf.F32, 1, hidden)
+        add("l%d.w_gate" % l, p + "mlp.Wi.weight", wt, inter, hidden, row0=0)
+        add("l%d.w_up" % l, p + "mlp.Wi.weight", wt, inter, hidden, row0=inter)
+        add("l%d.w_down" % l, p + "mlp.Wo.weight", wt, hidden, inter)
+    add("final_norm", P + "final_norm.weight", pnf.F32, 1, hidden)
     b.write(out_path, tok_blob)
 
 
@@ -3094,6 +3236,8 @@ def detect_arch(cfg):
         return "lfm2"
     if "qwen3_5" in mt or "qwen3_5" in archs:
         return "qwen35"
+    if mt == "modernbert":
+        return "modernbert"
     if mt == "cohere_compass":
         # North-Micro-Vision; the older Command R families (cohere, cohere2)
         # are other blocks and are not read as this one
@@ -3159,4 +3303,5 @@ def convert(src_path, out_path, opt):
             "qwen35": convert_qwen35_hf,
             "cohere": convert_cohere_hf,
             "gemma4": convert_gemma4_hf,
+            "modernbert": convert_modernbert_hf,
             "gemma4-chat": convert_gemma4_chat_hf}[arch](src_path, out_path, opt, cfg, src)

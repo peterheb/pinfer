@@ -288,6 +288,27 @@ def ignore_merges(model, tokenizer_json):
     return have, want, pretok == tokblob.PRETOK_GEMMA
 
 
+def load_hf(tokenizer_json):
+    """The reference as transformers builds it: tokenizer.json, with the
+    lstrip and rstrip of tokenizer_config.json's added_tokens_decoder laid
+    over its added tokens, as the converter lays them (convert.py,
+    tokenizer_from_json). mmBERT's <mask> is the one file here where the two
+    disagree."""
+    import json
+    from tokenizers import Tokenizer
+    tj = json.load(open(tokenizer_json, encoding="utf-8"))
+    tc = os.path.join(os.path.dirname(tokenizer_json), "tokenizer_config.json")
+    over = json.load(open(tc, encoding="utf-8")).get("added_tokens_decoder") or {} \
+        if os.path.exists(tc) else {}
+    for a in tj.get("added_tokens", []):
+        o = over.get(str(a.get("id"))) or {}
+        if o.get("content", a.get("content")) == a.get("content"):
+            for k in ("lstrip", "rstrip"):
+                if k in o:
+                    a[k] = o[k]
+    return Tokenizer.from_str(json.dumps(tj))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("model", help="the .pnf file")
@@ -303,8 +324,7 @@ def main():
                          " differs is bisected out)")
     args = ap.parse_args()
 
-    from tokenizers import Tokenizer
-    hf = Tokenizer.from_file(args.tokenizer_json)
+    hf = load_hf(args.tokenizer_json)
     specials = [t.content for t in hf.get_added_tokens_decoder().values()]
     texts = corpus() + special_corpus(specials[:24]) + fuzz(args.fuzz) \
         + fuzz(args.fuzz // 2, 2, FUZZ_CASED)
