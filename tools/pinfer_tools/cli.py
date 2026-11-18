@@ -86,6 +86,10 @@ def main(argv=None):
                    help="ModernBERT: per-channel activation maxima from "
                         "tests/mmbertcalib.py, folded into the weights before they are "
                         "quantized (exact in fp32; README, \"mmBERT-small\")")
+    c.add_argument("--kv-f32", action="store_true",
+                   help="ModernBERT: K and V in fp32 rather than the fp16 cache, for the "
+                        "build held to fp64 transformers (make check-mmbert-convert); "
+                        "shipped files leave it off")
     c.add_argument("--promote", default=None, metavar="CLASSES",
                    help="per-layer matrix classes a q4_1 build carries at q8_0, "
                         "comma-separated: --promote wv,w_down. Those two carry most "
@@ -348,6 +352,7 @@ def main(argv=None):
                       if a.promote else None,
                       imatrix=_load_imatrix(a.imatrix) if a.imatrix else None,
                       equalize=_load_equalize(a.equalize) if a.equalize else None,
+                      kv_f32=a.kv_f32,
                       vision=None if a.vision_type == "none" else _type(a.vision_type),
                       vision_patch=_type(a.vision_patch_type) if a.vision_patch_type else None,
                       vision_merger=_type(a.vision_merger_type) if a.vision_merger_type

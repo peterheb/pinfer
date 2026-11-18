@@ -1221,7 +1221,8 @@ check-mmbert: pinfer
 	echo "== mmberttok $$m"; python3 tests/mmberttok.py "$$m" && \
 	echo "== mmbertstates $$m"; python3 tests/mmbertstates.py "$$m"
 
-# The converter's side of mmBERT, from the checkpoint: an f32 file through
+# The converter's side of mmBERT, from the checkpoint: an f32 file with fp32
+# K and V (--kv-f32, which only this reference build takes) through
 # the eval kit's fp32 gate (tests/mmbertcheck.py parity, fp64 transformers),
 # and two checkpoints of random token heads - transformers' own
 # ModernBertForTokenClassification and the span + relation pair of
@@ -1238,7 +1239,7 @@ check-mmbert-convert: pinfer
 	if ! "$$py" -c 'import torch, transformers' >/dev/null 2>&1; then \
 	  echo "check-mmbert-convert: $$py has no torch/transformers - skipping"; exit 0; fi; \
 	mkdir -p "$(MMBERT_WORK)"; f="$(MMBERT_WORK)/mmbert-small-f32.pnf"; \
-	"$$py" tools/pinfer-tools convert "$$hf" "$$f" --type f32 >/dev/null 2>&1; \
+	"$$py" tools/pinfer-tools convert "$$hf" "$$f" --type f32 --kv-f32 >/dev/null 2>&1; \
 	echo "== mmbertcheck parity $$f"; "$$py" tests/mmbertcheck.py parity "$$f" "$$hf"; \
 	echo "== mmbertheads"; "$$py" tests/mmbertheads.py "$$hf" "$(MMBERT_WORK)/heads"; \
 	if [ -f "$(MODELS)/smollm2-135m.pnf" ]; then echo "== recipecheck --encoder"; \

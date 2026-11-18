@@ -1811,7 +1811,9 @@ def convert_modernbert_hf(path, out_path, opt, cfg, src):
     b.i32("embed.bos", bos)            # what the tokenizer wraps a text in: <bos> A <eos>
     b.i32("embed.eos", eos)
     b.u32("bidirectional", 1)
-    # K and V in fp32 (core/pinfer.h, kv_f32) for an f32 body only. The f32
+    # K and V in fp32 (core/pinfer.h, kv_f32) only when asked (--kv-f32), for
+    # the reference build that tests/mmbertcheck.py parity holds to fp64
+    # transformers (make check-mmbert-convert). The f32
     # file through the fp16 cache fails the parity gate on all 17 cases,
     # median rms_ratio 131 and a position at cosine 0.99828; through fp32 it
     # passes, median 0.33 (tests/mmbertcheck.py parity, PN_KV16=1 for the
@@ -1820,8 +1822,11 @@ def convert_modernbert_hf(path, out_path, opt, cfg, src):
     # the two slowest rope pairs at theta 160000. A quantized body's own
     # error swamps it: masked-token nll of q8_0 through fp16 against fp32 is
     # +0.0002 +- 0.0005, t +0.42 over 29272 tokens (tests/mmbertquant.py,
-    # README "mmBERT"), so those files keep the fp16 cache.
-    if opt.wtype == pnf.F32:
+    # README "mmBERT"). And the shipped f32 body loses nothing on it either:
+    # its nll through fp16 is -0.0000, t -1.11, while fp32 K/V costs 26% at 16
+    # threads on the 9950X (6,008.5 against 4,772.8 tok/s, attn_f32_worker
+    # parallelises worse). So every shipped build takes the fp16 cache.
+    if opt.kv_f32:
         b.u32("kv_f32", 1)
     b.u32("n_heads", n_heads)
     b.u32("head_dim", hd)
@@ -3309,7 +3314,7 @@ class Options:
     def __init__(self, wtype=pnf.Q4_1, lmhead=None, embed=None, name=None, max_seq=0,
                  meta=None, source=None, promote=None, imatrix=None, ple=None,
                  vision=pnf.Q8_0, vision_patch=None, vision_merger=None,
-                 vision_tokens=None, equalize=None):
+                 vision_tokens=None, equalize=None, kv_f32=False):
         self.wtype, self.lmhead, self.embed = wtype, lmhead, embed
         # --vision-type: the tower's matrices, None for no tower in the file;
         # the patch embedding and the merger follow it unless given their own.
@@ -3332,6 +3337,8 @@ class Options:
         # --equalize: ModernBERT's activation maxima {A, B, C, D: [layers][dim]}
         # from tests/mmbertcalib.py, folded into the weights (ModernbertFold)
         self.equalize = equalize
+        # --kv-f32: ModernBERT's K and V in fp32, for the parity build only
+        self.kv_f32 = kv_f32
         # --promote: tensor classes ("wv", "w_down", ...) that a q4_1 build
         # carries at q8_0. Measured 2026-09-16 on seven families: the cost of
         # q4_1 is not spread evenly over a layer, wv and w_down carry most of it

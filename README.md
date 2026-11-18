@@ -5453,6 +5453,20 @@ Pi, and it is the one to put beside it in the fine-tune's F1. Both picks stay pr
 that F1 exists. Recalibrate on the fine-tuned checkpoint (tests/mmbertcalib.py
 CKPT WMT24PP OUT.npz): the maxima belong to the weights.
 
+**The shipped file now runs on the fp16 cache** (2026-11-18, later the same
+day). fp32 K/V was there for the parity gate, and the nll never asked for it:
+the f32 file through fp16 is -0.0000, t -1.11 (the first table), while the
+fp32 attention costs 26% at 16 threads. So `convert` writes `kv_f32` only
+with `--kv-f32`, and only the reference build that check-mmbert-convert holds
+to fp64 transformers takes it. Re-converted, mmbert-small.pnf has the same
+payload (23c45135, 285,209,664 bytes) without the param. Against
+transformers' states it reads min cosine 0.997381 and mean 0.999970
+(tests/mmbertstates.py; on fp32 K/V it was 0.996516 and 0.999964), the
+floors unchanged. Its speed: pi5c 449.4 tok/s at 4 threads and 118.8 at 1,
+peak RSS 220,992 KiB; the 9950X 6,068.1 at 16 threads and 749.5 at 1, peak
+RSS 286,652 KiB. The equalized q8_0 file is 3.8x that on the Pi and 2.3x on
+16 cores.
+
 ### A quantiser of our own, and what it changes
 
 The section above ended by saying rule 3 wanted replacing, and the case for a
