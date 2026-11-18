@@ -34,35 +34,7 @@ static void tap(const char *stage, const float *x, size_t rows, size_t cols) {
 
 /* ---------------------------------------------------------------- ops -- */
 
-/* A plain GELU is the GeGLU kernel against a gate of ones: x * 1.0f is
- * exact, so this is the backend's own GELU - its vector tanh or erf, at
- * that kernel's speed - and nothing else, without a seventh kernel for
- * every backend to carry. The ones live on the stack, one run at a time;
- * writing them is one store beside the twenty-odd operations of the GELU. */
-#define PN_GELU_RUN 256
-
-typedef struct { float *a; int tanh_form; } gelu_job;
-
-static void gelu_runs(void *ud, uint32_t i0, uint32_t i1) {
-    gelu_job *j = ud;
-    float ones[PN_GELU_RUN];
-    for (int k = 0; k < PN_GELU_RUN; k++) ones[k] = 1.0f;
-    for (uint32_t i = i0; i < i1; i += PN_GELU_RUN) {
-        uint32_t n = i1 - i < PN_GELU_RUN ? i1 - i : PN_GELU_RUN;
-        if (j->tanh_form) pn_k_geglu_tanh(j->a + i, ones, n);
-        else              pn_k_geglu(j->a + i, ones, n);
-    }
-}
-
-/* the work figures are pn_geglu_tanh's and pn_geglu's (core/forward.c) */
-void pn_gelu_tanh(pn_ctx *c, float *a, size_t n) {
-    pn_act_drop(c); gelu_job j = { a, 1 };
-    pn_parallel_ew((uint32_t)n, (uint32_t)n * 6, gelu_runs, &j);
-}
-void pn_gelu(pn_ctx *c, float *a, size_t n) {
-    pn_act_drop(c); gelu_job j = { a, 0 };
-    pn_parallel_ew((uint32_t)n, (uint32_t)n * 20, gelu_runs, &j);
-}
+/* pn_gelu and pn_gelu_tanh are core/forward.c's, beside pn_geglu. */
 
 /* Clamp n values in place to [lo, hi]: Gemma 4's clipped linears, which
  * bound what goes into a matmul and what comes out of it. */
