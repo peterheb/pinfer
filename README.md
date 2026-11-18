@@ -5427,24 +5427,29 @@ once, one discarded run, the median of five; peak RSS of a 512-token
 
 | build | pi5c, 4 threads | pi5c, 1 | 9950X, 16 | 9950X, 1 | peak RSS pi5c / 9950X |
 |---|---|---|---|---|---|
-| f32 body, q8_0 table (the file) | 425.5 tok/s | 113.2 | 4,808.8 | 741.6 | 225,328 / 289,000 |
-| q8_0 (equalized or not: same tensors) | 1,399.6 | 415.9 | 9,151.1 | 2,841.6 | 106,928 / 168,576 |
-| q8_0, f32 activations | 417.0 | 111.7 | 4,826.3 | 738.9 | — / 168,812 |
+| f32 body, q8_0 table (the file; fp32 K/V) | 425.5 tok/s | 113.2 | 4,772.8 | 726.8 | 225,328 / 288,956 |
+| the same through the fp16 cache (`PN_KV16=1`) | 449.8 | | 6,008.5 | 739.5 | |
+| **q8_0 as convert writes it** (equalized or not; fp16 K/V) | **1,717.6** | **504.0** | **13,937.0** | **2,855.2** | **100,736 / 166,332** |
+| q8_0 with fp32 K/V (the round-1 file) | 1,399.6 | 415.9 | 8,919.6 | 2,817.8 | 106,928 / 168,696 |
+| q8_0, f32 activations (fp32 K/V) | 417.0 | 111.7 | 4,731.5 | 740.7 | — / 168,652 |
 
-(pi5c: 4 GB Pi 5, gcc 12.2, neon-dp, 41-47 °C. 9950X: the desktop under
-WSL, tree 0781846, 13:16 with the load at 1.8. Its 32-thread runs vary
-by up to 2.3x within one build's five (202 to 455 tok/s for the file) and are
-left out. Spread elsewhere
-is under 3%.) The int8 path is 3.3x the file's speed on the Pi and 1.9x at
-16 threads on the 9950X, and f32 activations give all of it back. The
-NEON path runs mmBERT correctly: tests/mmbertstates.py on pi5c reads min
-cosine 0.996515 and mean 0.999964, and tests/mmberttok.py has 0 of 1134
-strings disagreeing.
+(pi5c: 4 GB Pi 5, gcc 12.2, neon-dp, 40-47 °C. 9950X: the desktop under
+WSL, tree 0781846, 14:17 with the load under 2; 16 threads is one per core,
+and 32 varied by up to 2.3x within a build's five runs. Spread is under 3%
+except one 16-thread run.) The int8 path through the fp16 cache is 4.0x the
+file's speed on the Pi and 2.9x on 16 cores of the 9950X, and f32
+activations give all of it back. The fp32 K/V attention (core/forward.c,
+attn_f32_worker) costs 2% on one core and 6% on the Pi's four, but 26% on the
+9950X's sixteen for the f32 file and 47% for q8_0. It parallelises worse
+than the fp16 path, and the f32 file still needs it for transformers parity
+(0/17 cases through fp16). The NEON path runs mmBERT correctly:
+tests/mmbertstates.py on pi5c reads min cosine 0.996515 and mean 0.999964,
+and tests/mmberttok.py has 0 of 1134 strings disagreeing.
 
 So the passing file is still the f32 body, 285.2 MB, and nothing under
 100 MB passes. The equalized q8_0 file, `convert --type q8_0 --equalize
-tests/mmbert/actmax.npz`, is +0.10% nll at 3.3x the speed, and it is the one
-to put beside it in the fine-tune's F1. Both picks stay provisional until
+tests/mmbert/actmax.npz` (162.1 MB), is +0.10% nll at 4.0x the speed on the
+Pi, and it is the one to put beside it in the fine-tune's F1. Both picks stay provisional until
 that F1 exists. Recalibrate on the fine-tuned checkpoint (tests/mmbertcalib.py
 CKPT WMT24PP OUT.npz): the maxima belong to the weights.
 
