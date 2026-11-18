@@ -5373,6 +5373,81 @@ to transformers' states on four cases (tests/mmbertstates.py: min cosine
 0.996516, mean 0.999964; floors 0.99 and 0.9995, which q8_0's 0.841784 and
 0.997423 fail).
 
+**Equalization, a 16-bit body, a trimmed table, and what each costs in
+speed** (2026-11-18, same harness, masks and f32 reference). Where the q8_0
+error comes from: the activation feeding w_down, calibrated on wmt24pp with
+tests/mmbertcalib.py, peaks at 14,160 at layer 11 channel 106 (on `<bos>`)
+and at 5,902 at layer 18 channel 370. Every other layer's peak is under 92,
+and every other fold point's under 62. Layer 18's channel is graded. On
+punctuation and function words it runs anywhere from 118 to 3,515, and the
+positions q8_0 breaks are mostly the middle of that range (`▁that` 118, `、`
+122, `が` 221). There, layer 18's gate amplifies whatever error the
+quantized layers below handed it. Keeping layers 11 and 18 at f32 does not
+help, and keeping layers 0-10 at f32 barely does.
+
+`convert --equalize` (tools/pinfer_tools/convert.py, ModernbertFold) folds
+SmoothQuant scales into the weights: the norms ahead of Wqkv and Wi, V's
+rows ahead of Wo, and the GeGLU's linear half ahead of w_down. Layer 0's
+Wqkv is skipped, because it reads the residual itself and has no norm to
+fold into. The scales are powers of two, so the equalized f32 file gives
+the f32 file's bytes (multi_512, ja_129 and code_257 checked). At α 0.6 it
+scales layer 11's w_down channel 106 by 512 and layer 18's channel 370 by
+256. Nothing else moves by more than 32.
+
+| build | file | Δ nll vs f32 | t | word-initial <0.99 | the rest <0.99 |
+|---|---|---|---|---|---|
+| q8_0 (from the table above) | 162.1 MB | +0.0041 | +7.34 | 0.18% | 0.82% |
+| q8_0, equalized α 0.5 | 162.1 MB | +0.0022 ± 0.0004 | +5.15 | 0.15% | 0.67% |
+| **q8_0, equalized α 0.6** | **162.1 MB** | **+0.0013 ± 0.0004** | **+3.11** | **0.11%** | **0.66%** |
+| q8_0, equalized α 0.65 / 0.7 / 0.85 | 162.1 MB | +0.0027 / +0.0026 / +0.0028 | +6.51 / +5.85 / +5.91 | 0.13-0.18% | 0.68-0.78% |
+| q8_0, equalized α 0.5, f32 activations | 162.1 MB | +0.0006 ± 0.0003 | +2.39 | 0.09% | 0.50% |
+| the same at α 0 / 0.25 / 0.6 / 0.7 | 162.1 MB | +0.0050 / +0.0010 / +0.0007 / +0.0013 | +6.47 / +3.43 / +2.54 / +4.53 | 0.10-0.14% | 0.49-0.68% |
+| q8_0 + q4_1 table, equalized α 0.5 | 117.0 MB | +0.0155 ± 0.0013 | +12.21 | 0.40% | 1.47% |
+
+Equalization halves q8_0's cost or better, and no build passes. The α curve
+is jagged: the rounding moves in steps, and a few switching positions set
+the score. So 0.6, the default, is the best of the draws, not an optimum. On
+f32 activations the closest is t +2.39. f32 activations exist only as the
+`PN_NO_I8` diagnostic, not as a property of a file, and they cost the int8
+path's speed (below). A 4-bit table fails whatever the body does.
+
+There is no 16-bit body to try. pnf's bf16 is a reserved type with no row
+layout (core/pnf.c), and it has no f16.
+
+A trimmed table (docs/mmbert-vocab-trim.md, tests/mmberttrim.py) fails
+further still. At 131,072 rows (54.5 MB at q8_0, an all-q8_0 file of about
+99 MB) it is +0.0452, t +14.92, with 8.13% of word-initial positions under
+0.99. Dropping 2.48% of the eval's tokens, split along their merge paths,
+moves every position that reads them.
+
+Speed of 512 tokens through the encoder (`pinfer bench`, which times
+pn_encode_states on a file without heads; page cache dropped, the file read
+once, one discarded run, the median of five; peak RSS of a 512-token
+`embed --dump`, /usr/bin/time, KiB):
+
+| build | pi5c, 4 threads | pi5c, 1 | 9950X, 16 | 9950X, 1 | peak RSS pi5c / 9950X |
+|---|---|---|---|---|---|
+| f32 body, q8_0 table (the file) | 425.5 tok/s | 113.2 | 4,808.8 | 741.6 | 225,328 / 289,000 |
+| q8_0 (equalized or not: same tensors) | 1,399.6 | 415.9 | 9,151.1 | 2,841.6 | 106,928 / 168,576 |
+| q8_0, f32 activations | 417.0 | 111.7 | 4,826.3 | 738.9 | — / 168,812 |
+
+(pi5c: 4 GB Pi 5, gcc 12.2, neon-dp, 41-47 °C. 9950X: the desktop under
+WSL, tree 0781846, 13:16 with the load at 1.8. Its 32-thread runs vary
+by up to 2.3x within one build's five (202 to 455 tok/s for the file) and are
+left out. Spread elsewhere
+is under 3%.) The int8 path is 3.3x the file's speed on the Pi and 1.9x at
+16 threads on the 9950X, and f32 activations give all of it back. The
+NEON path runs mmBERT correctly: tests/mmbertstates.py on pi5c reads min
+cosine 0.996515 and mean 0.999964, and tests/mmberttok.py has 0 of 1134
+strings disagreeing.
+
+So the passing file is still the f32 body, 285.2 MB, and nothing under
+100 MB passes. The equalized q8_0 file, `convert --type q8_0 --equalize
+tests/mmbert/actmax.npz`, is +0.10% nll at 3.3x the speed, and it is the one
+to put beside it in the fine-tune's F1. Both picks stay provisional until
+that F1 exists. Recalibrate on the fine-tuned checkpoint (tests/mmbertcalib.py
+CKPT WMT24PP OUT.npz): the maxima belong to the weights.
+
 ### A quantiser of our own, and what it changes
 
 The section above ended by saying rule 3 wanted replacing, and the case for a

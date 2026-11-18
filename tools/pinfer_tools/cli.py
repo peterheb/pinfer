@@ -29,6 +29,12 @@ def _meta(items, **named):
     return out
 
 
+def _load_equalize(path):
+    import numpy as np
+    with np.load(path) as z:
+        return {k: z[k].astype(np.float64) for k in z.files}
+
+
 def _load_imatrix(path):
     import numpy as np
     z = np.load(path)
@@ -76,6 +82,10 @@ def main(argv=None):
     c.add_argument("--imatrix", default=None, metavar="FILE.npz",
                    help="importance matrix from `pinfer-tools imatrix`, used by the "
                         "Q4_K/Q6_K encoders (--type q4_k from a checkpoint)")
+    c.add_argument("--equalize", default=None, metavar="FILE.npz",
+                   help="ModernBERT: per-channel activation maxima from "
+                        "tests/mmbertcalib.py, folded into the weights before they are "
+                        "quantized (exact in fp32; README, \"mmBERT-small\")")
     c.add_argument("--promote", default=None, metavar="CLASSES",
                    help="per-layer matrix classes a q4_1 build carries at q8_0, "
                         "comma-separated: --promote wv,w_down. Those two carry most "
@@ -337,6 +347,7 @@ def main(argv=None):
                       promote=[x.strip() for x in a.promote.split(",") if x.strip()]
                       if a.promote else None,
                       imatrix=_load_imatrix(a.imatrix) if a.imatrix else None,
+                      equalize=_load_equalize(a.equalize) if a.equalize else None,
                       vision=None if a.vision_type == "none" else _type(a.vision_type),
                       vision_patch=_type(a.vision_patch_type) if a.vision_patch_type else None,
                       vision_merger=_type(a.vision_merger_type) if a.vision_merger_type
