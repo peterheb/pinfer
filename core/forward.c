@@ -2554,6 +2554,46 @@ void pn_encode_states(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) 
     free(X);
 }
 
+/* The heads a chunk of rows at a time, which is what pn_matmul's scratch
+ * holds. GELU is the backend's erf one, pn_geglu against ones, so it is the
+ * same function the encoder's own MLP runs. */
+void pn_token_logits(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
+    pn_model *m = c->m;
+    uint32_t H = m->hidden, C = c->chunk, wmax = 0;
+    if (!m->tc.n) pn_die("%s: no token heads", m->hdr.name);
+    for (uint32_t i = 0; i < m->tc.n; i++) wmax = pn_max_u32(wmax, m->tc.labels[i]);
+    float *h = pn_alloc(float_bytes(pn_size_mul(n, H, "token heads"), "token heads"));
+    float *x = pn_alloc(float_bytes(pn_size_mul(C, H, "token heads"), "token heads"));
+    float *one = pn_alloc(float_bytes(pn_size_mul(C, H, "token heads"), "token heads"));
+    float *y = pn_alloc(float_bytes(pn_size_mul(C, wmax, "token heads"), "token heads"));
+    for (size_t i = 0; i < (size_t)C * H; i++) one[i] = 1.0f;
+    pn_encode_states(c, tokens, n, h);
+    for (uint32_t r0 = 0; r0 < n; r0 += C) {
+        uint32_t T = n - r0 < C ? n - r0 : C;
+        const float *in = h + (size_t)r0 * H;
+        if (m->tc.pre) {
+            pn_matmul(c, x, in, &m->tc.dense, T);
+            if (m->tc.dense_b.data) pn_add_bias(c, x, &m->tc.dense_b, T);
+            pn_geglu(c, x, one, (size_t)T * H);
+            pn_layernorm(c, x, x, &m->tc.norm, m->tc.norm_b.data ? &m->tc.norm_b : NULL,
+                         T, H, m->tc.eps);
+            in = x;
+        }
+        uint32_t off = 0;
+        for (uint32_t i = 0; i < m->tc.n; i++) {
+            uint32_t L = m->tc.labels[i];
+            pn_matmul(c, y, in, &m->tc.w[i], T);
+            if (m->tc.b[i].data) pn_add_bias(c, y, &m->tc.b[i], T);
+            for (uint32_t t = 0; t < T; t++)
+                memcpy(out + (size_t)(r0 + t) * m->tc.width + off, y + (size_t)t * L,
+                       L * sizeof(float));
+            off += L;
+        }
+    }
+    pn_act_drop(c);
+    free(h); free(x); free(one); free(y);
+}
+
 /* One dequantised row at a time into a worker's f32 slab, the one the gemm's
  * own f32 path uses, and its dot with every hidden state in double, as the
  * norm's sum is. A worker owns whole rows, so an output is the same bits at

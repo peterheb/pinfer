@@ -1764,7 +1764,75 @@ def convert_modernbert_hf(path, out_path, opt, cfg, src):
         add("l%d.w_up" % l, p + "mlp.Wi.weight", wt, inter, hidden, row0=inter)
         add("l%d.w_down" % l, p + "mlp.Wo.weight", wt, hidden, inter)
     add("final_norm", P + "final_norm.weight", pnf.F32, 1, hidden)
+    modernbert_token_heads(b, path, cfg, src, add, hidden)
     b.write(out_path, tok_blob)
+
+
+TOKEN_HEADS_MAX = 8      # core/pinfer.h, PN_MAX_TOKEN_HEADS
+
+
+def modernbert_token_heads(b, path, cfg, src, add, hidden):
+    """The token-classification heads, if the checkpoint has any
+    (docs/token-classification.md). Two shapes are read:
+
+      * token_heads.json beside the weights: {"prediction_head": bool,
+        "heads": [{"name": ..., "labels": [...]}, ...]}, the heads'
+        tensors token_heads.<name>.weight / .bias, the trunk's head.dense
+        and head.norm (ModernBertPredictionHead's names), and
+      * transformers' own ModernBertForTokenClassification: head.* and
+        classifier.weight / .bias, the labels from config.json's id2label,
+        written as one head named "classifier".
+
+    An MLM checkpoint's head (head.* with a decoder) is neither, and is left
+    out. Every head and the trunk go in as f32: they are a few hundred KB
+    beside the body, and a head is read once per position."""
+    sidecar = os.path.join(path, "token_heads.json")
+    archs = cfg.get("architectures") or []
+    if os.path.exists(sidecar):
+        spec = json.load(open(sidecar))
+        pre = bool(spec.get("prediction_head", True))
+        heads = [(h["name"], list(h["labels"]), "token_heads.%s." % h["name"])
+                 for h in spec.get("heads", [])]
+    elif "ModernBertForTokenClassification" in archs and src.has("classifier.weight"):
+        pre = True
+        n = src.shape("classifier.weight")[0]
+        i2l = cfg.get("id2label") or {}
+        labels = [i2l.get(str(i), i2l.get(i, "LABEL_%d" % i)) for i in range(n)]
+        heads = [("classifier", labels, "classifier.")]
+    else:
+        return
+    if not heads or len(heads) > TOKEN_HEADS_MAX:
+        raise SystemExit("modernbert: %d token heads; 1 to %d are carried"
+                         % (len(heads), TOKEN_HEADS_MAX))
+    b.u32("tc.n_heads", len(heads))
+    b.u32("tc.pre", 1 if pre else 0)
+    if pre:
+        if cfg.get("classifier_activation", "gelu") != "gelu":
+            raise SystemExit("modernbert: classifier_activation %r; the trunk's GELU is erf"
+                             % cfg.get("classifier_activation"))
+        b.f32("tc.eps", cfg.get("norm_eps", 1e-5))
+        add("tc.dense", "head.dense.weight", pnf.F32, hidden, hidden)
+        if src.has("head.dense.bias"):
+            add("tc.dense_b", "head.dense.bias", pnf.F32, 1, hidden)
+        add("tc.norm", "head.norm.weight", pnf.F32, 1, hidden)
+        if src.has("head.norm.bias"):
+            add("tc.norm_b", "head.norm.bias", pnf.F32, 1, hidden)
+    for i, (name, labels, prefix) in enumerate(heads):
+        w = prefix + "weight"
+        shape = src.shape(w)
+        if len(shape) != 2 or shape[1] != hidden or shape[0] != len(labels):
+            raise SystemExit("modernbert: %s is %s, not [%d labels][%d]"
+                             % (w, shape, len(labels), hidden))
+        for text in [name] + labels:
+            if not isinstance(text, str) or not text or "\n" in text or "\0" in text:
+                raise SystemExit("modernbert: head or label name %r" % (text,))
+        add("tc.h%d.w" % i, w, pnf.F32, len(labels), hidden)
+        if src.has(prefix + "bias"):
+            add("tc.h%d.b" % i, prefix + "bias", pnf.F32, 1, len(labels))
+        b.derived_meta["tc.h%d.name" % i] = name
+        b.derived_meta["tc.h%d.labels" % i] = "\n".join(labels)
+        log("  token head %d %r: %d labels%s" % (i, name, len(labels),
+                                                 ", after the prediction head" if pre else ""))
 
 
 def _rows_producer(src, name, index, cols, dst_type, scale=1.0, qw=None):

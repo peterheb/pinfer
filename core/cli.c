@@ -605,11 +605,15 @@ enum { NEED_ANY, NEED_LM, NEED_HEAD, NEED_EMBED, NEED_RERANK, NEED_DECIDE };
 static void refuse_kind(const pn_model *m, const char *path, int need) {
     int kind = pn_model_kind(m);
     if (need == NEED_ANY || (need == NEED_HEAD && !m->bidir && !m->headless)
+        || (need == NEED_HEAD && m->bidir && pn_has_param(m, "tc.n_heads"))
         || (need == NEED_LM && kind == PN_KIND_LM)
         || (need == NEED_EMBED && kind == PN_KIND_EMBED)
         || (need == NEED_RERANK && kind == PN_KIND_RERANK)
         || (need == NEED_DECIDE && kind == PN_KIND_DECIDE))
         return;
+    if (kind == PN_KIND_EMBED && !pn_has_param(m, "embed.pool"))
+        pn_die("%s is an encoder with no pooling and no token heads: `pinfer embed %s "
+               "\"text\" --dump states.npy` gives its states", m->hdr.name, path);
     if (kind == PN_KIND_EMBED)
         pn_die("%s is an embedding model: `pinfer embed %s \"text\"` gives its vectors, "
                "and `pinfer serve` answers /v1/embeddings", m->hdr.name, path);
@@ -2101,6 +2105,78 @@ static int score_reply(pn_model *m, pn_ctx *c, int32_t *toks, int n, int cap,
     return 0;
 }
 
+/* An encoder's token heads (docs/token-classification.md): one JSON object,
+ * {"ids", "pieces", "heads": [{"name", "labels", "logits": [[...] per
+ * position]}]}, or with --dump the logits alone as .npy, [n][width], the
+ * heads side by side in file order. A text is wrapped as its tokenizer wraps
+ * it (embed.bos / embed.eos); --ids go in as given. A head's name and label
+ * names are the file's metadata, tc.h<i>.name and tc.h<i>.labels (one per
+ * line), and a head without them is "head<i>" with no labels. */
+static int token_heads(pn_model *m, pn_ctx *c, const opts *o, const char *text) {
+    int cap = (int)c->max_ctx + 1, n;
+    int32_t *toks = pn_alloc((size_t)cap * sizeof(int32_t));
+    if (o->ids) n = parse_ids(o->ids, toks, cap);
+    else {
+        int32_t bos = pn_has_param(m, "embed.bos") ? pn_param_i32(m, "embed.bos") : -1;
+        int32_t eos = pn_has_param(m, "embed.eos") ? pn_param_i32(m, "embed.eos") : -1;
+        n = pn_tok_encode(m->tok, text, bos, toks, cap);
+        if (eos >= 0) { if (n < cap) toks[n] = eos; n++; }
+    }
+    if (n < 1 || n > (int)c->max_ctx) pn_die("%d tokens, the context is %u", n, c->max_ctx);
+    uint32_t W = m->tc.width;
+    float *lg = pn_alloc(pn_size_mul((size_t)n, W * sizeof(float), "token logits"));
+    pn_token_logits(c, toks, (uint32_t)n, lg);
+    if (o->dump) write_npy(o->dump, lg, (uint32_t)n, W);
+    else {
+        printf("{\"ids\":[");
+        for (int t = 0; t < n; t++) printf("%s%d", t ? "," : "", toks[t]);
+        printf("],\"pieces\":[");
+        for (int t = 0; t < n; t++) {
+            printf("%s\"", t ? "," : "");
+            json_str(pn_tok_piece(m->tok, toks[t]));
+            printf("\"");
+        }
+        printf("],\"heads\":[");
+        uint32_t off = 0;
+        for (uint32_t i = 0; i < m->tc.n; i++) {
+            char key[32];
+            snprintf(key, sizeof key, "tc.h%u.name", i);
+            const char *name = pn_model_meta(m, key);
+            printf("%s{\"name\":\"", i ? "," : "");
+            if (name) json_str(name);
+            else printf("head%u", i);
+            printf("\",\"labels\":[");
+            snprintf(key, sizeof key, "tc.h%u.labels", i);
+            const char *ls = pn_model_meta(m, key);
+            for (uint32_t k = 0; ls && *ls; k++) {
+                const char *e = strchr(ls, '\n');
+                size_t len = e ? (size_t)(e - ls) : strlen(ls);
+                char *one = pn_alloc(len + 1);
+                memcpy(one, ls, len); one[len] = 0;
+                printf("%s\"", k ? "," : "");
+                json_str(one);
+                printf("\"");
+                free(one);
+                ls = e ? e + 1 : ls + len;
+            }
+            printf("],\"logits\":[");
+            for (int t = 0; t < n; t++) {
+                printf("%s[", t ? "," : "");
+                for (uint32_t k = 0; k < m->tc.labels[i]; k++)
+                    printf("%s%.7g", k ? "," : "", lg[(size_t)t * W + off + k]);
+                printf("]");
+            }
+            printf("]}");
+            off += m->tc.labels[i];
+        }
+        printf("]}\n");
+    }
+    free(lg); free(toks);
+    pn_ctx_free(c);
+    pn_model_free(m);
+    return 0;
+}
+
 /* Prints the next-token distribution. This exists to be diffed against a
  * numpy reference: a perplexity that looks plausible is not the same thing as
  * a forward pass that is right. */
@@ -2117,18 +2193,22 @@ static int cmd_logits(int argc, char **argv) {
             "       pinfer logits <model.pnf> --messages chat.json [--image F]\n"
             "       pinfer logits <model.pnf> \"text\" [--image F] --reply 1,2,3\n"
             "                     [--dump-nll f]\n"
+            "       pinfer logits <encoder.pnf> \"text\" | --ids 1,2,3 [--dump f.npy]\n"
             "\n"
             "--ids skips the tokenizer, which is how a numpy reference is fed:\n"
             "the two can then be compared without the tokenizer in the way.\n"
             "--reply scores a given answer after the prompt, teacher-forced: one\n"
             "nll per answer token, ppl's format, so a build can be paired against\n"
-            "another on answers neither of them wrote.\n");
+            "another on answers neither of them wrote.\n"
+            "An encoder with token heads gives every position's head logits as JSON,\n"
+            "or with --dump as [positions][labels] .npy (docs/token-classification.md).\n");
         return 1;
     }
     if ((idlist || o.raw) && o.images.n) pn_die("--image needs the chat template");
 
     pn_model m; pn_ctx *c;
     load(&m, &c, &o, NEED_HEAD);
+    if (m.bidir) return token_heads(&m, c, &o, prompt);
 
     int max_tok = (int)c->max_ctx + 8;
     int32_t *toks = pn_alloc((size_t)max_tok * sizeof(int32_t));

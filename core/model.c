@@ -412,6 +412,46 @@ static void bind_decide(pn_model *m, const char *path) {
     m->dec.bk     = pn_bind_vector(m, "decide.k_b", m->dec.dim);
 }
 
+/* An optional bias: bound when the file has it, .data NULL when not. */
+static pn_tensor bind_bias(pn_model *m, const char *name, uint32_t n) {
+    pn_tensor t;
+    memset(&t, 0, sizeof t);
+    if (pn_has_tensor(m, name)) t = pn_bind_vector(m, name, n);
+    return t;
+}
+
+/* A token-classification file's heads (pinfer.h, tc; the tensor names are
+ * docs/token-classification.md's). Every shape is checked here, so the
+ * forward multiplies what it was told it would. */
+static void bind_token_heads(pn_model *m, const char *path) {
+    m->tc.n = pn_param_u32(m, "tc.n_heads");
+    if (!m->bidir) pn_die("%s: token heads on a file that is not an encoder", path);
+    if (!m->tc.n || m->tc.n > PN_MAX_TOKEN_HEADS)
+        pn_die("%s: tc.n_heads %u is not in 1..%u", path, m->tc.n, PN_MAX_TOKEN_HEADS);
+    m->tc.pre = pn_param_u32_or(m, "tc.pre", 0) != 0;
+    if (m->tc.pre) {
+        m->tc.eps = pn_param_f32(m, "tc.eps");
+        if (!(m->tc.eps > 0.0f) || !isfinite(m->tc.eps))
+            pn_die("%s: tc.eps must be finite and positive", path);
+        m->tc.dense   = pn_bind_f32_matrix(m, "tc.dense", m->hidden, m->hidden);
+        m->tc.dense_b = bind_bias(m, "tc.dense_b", m->hidden);
+        m->tc.norm    = pn_bind_vector(m, "tc.norm", m->hidden);
+        m->tc.norm_b  = bind_bias(m, "tc.norm_b", m->hidden);
+    }
+    m->tc.width = 0;
+    for (uint32_t i = 0; i < m->tc.n; i++) {
+        char w[32], b[32];
+        snprintf(w, sizeof w, "tc.h%u.w", i);
+        snprintf(b, sizeof b, "tc.h%u.b", i);
+        uint32_t rows = pn_bind(m, w).rows;     /* the label count, checked below */
+        if (!rows || rows > 65536) pn_die("%s: %s has %u labels, not 1..65536", path, w, rows);
+        m->tc.w[i] = pn_bind_f32_matrix(m, w, rows, m->hidden);
+        m->tc.labels[i] = m->tc.w[i].rows;
+        m->tc.b[i] = bind_bias(m, b, m->tc.labels[i]);
+        m->tc.width += m->tc.labels[i];
+    }
+}
+
 /* A recipe-3 decision file's set size, option codes, picture cap and
  * calibration (core/decide_set.c). The calibration is the one part kept as
  * metadata rather than params: a temperature and nine tables of knots are a
@@ -659,6 +699,7 @@ void pn_model_load(pn_model *m, const char *path) {
         m->embed_dim = m->embed_proj.rows;
     }
     if (m->dec.recipe == 2) bind_decide(m, path);
+    if (pn_has_param(m, "tc.n_heads")) bind_token_heads(m, path);
     if (m->dec.recipe == 3) bind_set(m, path);
     pn_vision_load(m);
     bind_ocr(m, path);
