@@ -1664,6 +1664,93 @@ def modernbert_layer_kinds(cfg):
     return [0 if l % every == 0 else 1 for l in range(n_layers)]
 
 
+# --equalize: SmoothQuant's per-channel scale, s = max|x|^a / max|W col|^(1-a),
+# rounded to a power of two so every fold is exact in fp32 (an equalized f32
+# file gives the f32 file's bytes, tests/mmbertcalib.py --check). a is the
+# measured best on the int8 path: masked-token nll of q8_0 against f32
+# (tests/mmbertquant.py, 29,272 tokens) is +0.0041 (t +7.34) unequalized and
+# +0.0022 / +0.0013 / +0.0027 / +0.0026 / +0.0028 at a = 0.5 / 0.6 / 0.65 /
+# 0.7 / 0.85. The curve is jagged, because the rounding moves in steps and
+# the score is set by a few switching positions (README, "mmBERT-small").
+EQUALIZE_ALPHA = 0.6
+
+
+class ModernbertFold:
+    """A checkpoint source whose rows come out equalized: each tensor's
+    columns and rows multiplied by the fold's vectors on the way through, so
+    the producers are the stock ones. Per layer l, with the activation maxima
+    from `stats` (tests/mmbertcalib.py):
+
+      A  attn_norm /= s, Wqkv columns *= s     (l > 0: layer 0 reads the
+         residual itself, and a scale there would reach every later norm)
+      B  Wqkv's V rows /= s, attn.Wo columns *= s
+      C  mlp_norm /= s, mlp.Wi columns *= s
+      D  mlp.Wi's linear half /= s by row, mlp.Wo columns *= s
+    """
+
+    def __init__(self, src, stats, n_layers, hidden, inter, alpha=EQUALIZE_ALPHA):
+        self.src, self.cols, self.rowmul = src, {}, {}
+        for k, dim in (("A", hidden), ("B", hidden), ("C", hidden), ("D", inter)):
+            if k not in stats or stats[k].shape != (n_layers, dim):
+                raise SystemExit("--equalize: %s is not [%d][%d]" % (k, n_layers, dim))
+        def colmax(name):
+            r = src.shape(name)[0]
+            return np.abs(src.rows(name, 0, r)).max(0)
+        def scale(x, w):
+            s = np.power(np.maximum(x, 1e-5), alpha) / np.power(np.maximum(w, 1e-5), 1 - alpha)
+            return np.exp2(np.round(np.log2(s))).astype(np.float32)
+        self.moved = []
+        for l in range(n_layers):
+            p = "model.layers.%d." % l
+            qkv, wo, wi, wd = (p + "attn.Wqkv.weight", p + "attn.Wo.weight",
+                               p + "mlp.Wi.weight", p + "mlp.Wo.weight")
+            ones_q = np.ones(3 * hidden, np.float32)
+            ones_i = np.ones(2 * inter, np.float32)
+            sB = scale(stats["B"][l], colmax(wo))
+            sC = scale(stats["C"][l], colmax(wi))
+            sD = scale(stats["D"][l], colmax(wd))
+            if l > 0:
+                sA = scale(stats["A"][l], colmax(qkv))
+                self.cols[qkv] = sA
+                self.cols[p + "attn_norm.weight"] = 1 / sA
+                self.moved.append(("A", l, sA))
+            ones_q[2 * hidden:] = 1 / sB
+            self.rowmul[qkv] = ones_q
+            self.cols[wo] = sB
+            self.cols[wi] = sC
+            self.cols[p + "mlp_norm.weight"] = 1 / sC
+            ones_i[inter:] = 1 / sD
+            self.rowmul[wi] = ones_i
+            self.cols[wd] = sD
+            self.moved += [("B", l, sB), ("C", l, sC), ("D", l, sD)]
+
+    def rows(self, name, r0, r1, col0=0, col1=None, cols=None):
+        a = self.src.rows(name, r0, r1, col0, col1, cols)
+        c, r = self.cols.get(name), self.rowmul.get(name)
+        if c is None and r is None:
+            return a
+        a = np.array(a, np.float32)
+        if c is not None:
+            a *= c[col0:col0 + a.shape[1]][None, :]
+        if r is not None:
+            a *= r[r0:r1][:, None]
+        return a
+
+    def largest(self):
+        """Per fold point, the five layers whose top scale stands furthest
+        above the layer's median: what the fold moved."""
+        out = []
+        for pt in "ABCD":
+            rows = [(float(np.log2(s).max() - np.median(np.log2(s))), l, int(np.argmax(s)), float(s.max()))
+                    for q, l, s in self.moved if q == pt]
+            rows.sort(reverse=True)
+            out.append("%s %s" % (pt, ", ".join("l%d ch%d x%g" % (l, c, m) for _, l, c, m in rows[:5])))
+        return out
+
+    def __getattr__(self, k):
+        return getattr(self.src, k)
+
+
 def convert_modernbert_hf(path, out_path, opt, cfg, src):
     """A ModernBERT encoder (mmBERT): the body, its embedding LayerNorm and
     the final norm. An MLM head in the checkpoint is not read.
@@ -1697,6 +1784,10 @@ def convert_modernbert_hf(path, out_path, opt, cfg, src):
     # and so is core's encoder window
     window = cfg.get("local_attention", 128) // 2
     kinds = modernbert_layer_kinds(cfg)
+    if opt.equalize is not None:
+        src = ModernbertFold(src, opt.equalize, n_layers, hidden, inter)
+        for line in src.largest():
+            log("  equalize %s" % line)
     max_seq = opt.max_seq or cfg.get("max_position_embeddings", 8192)
     name = opt.name or os.path.basename(os.path.normpath(path))
     log("%s: %d layers, hidden %d, %d heads of %d, ffn %d, window +-%d, rope %g / %g, "
@@ -1720,7 +1811,9 @@ def convert_modernbert_hf(path, out_path, opt, cfg, src):
     b.i32("embed.bos", bos)            # what the tokenizer wraps a text in: <bos> A <eos>
     b.i32("embed.eos", eos)
     b.u32("bidirectional", 1)
-    # K and V in fp32 (core/pinfer.h, kv_f32) for an f32 body only. The f32
+    # K and V in fp32 (core/pinfer.h, kv_f32) only when asked (--kv-f32), for
+    # the reference build that tests/mmbertcheck.py parity holds to fp64
+    # transformers (make check-mmbert-convert). The f32
     # file through the fp16 cache fails the parity gate on all 17 cases,
     # median rms_ratio 131 and a position at cosine 0.99828; through fp32 it
     # passes, median 0.33 (tests/mmbertcheck.py parity, PN_KV16=1 for the
@@ -1729,8 +1822,11 @@ def convert_modernbert_hf(path, out_path, opt, cfg, src):
     # the two slowest rope pairs at theta 160000. A quantized body's own
     # error swamps it: masked-token nll of q8_0 through fp16 against fp32 is
     # +0.0002 +- 0.0005, t +0.42 over 29272 tokens (tests/mmbertquant.py,
-    # README "mmBERT"), so those files keep the fp16 cache.
-    if opt.wtype == pnf.F32:
+    # README "mmBERT"). And the shipped f32 body loses nothing on it either:
+    # its nll through fp16 is -0.0000, t -1.11, while fp32 K/V costs 26% at 16
+    # threads on the 9950X (6,008.5 against 4,772.8 tok/s, attn_f32_worker
+    # parallelises worse). So every shipped build takes the fp16 cache.
+    if opt.kv_f32:
         b.u32("kv_f32", 1)
     b.u32("n_heads", n_heads)
     b.u32("head_dim", hd)
@@ -3218,7 +3314,7 @@ class Options:
     def __init__(self, wtype=pnf.Q4_1, lmhead=None, embed=None, name=None, max_seq=0,
                  meta=None, source=None, promote=None, imatrix=None, ple=None,
                  vision=pnf.Q8_0, vision_patch=None, vision_merger=None,
-                 vision_tokens=None):
+                 vision_tokens=None, equalize=None, kv_f32=False):
         self.wtype, self.lmhead, self.embed = wtype, lmhead, embed
         # --vision-type: the tower's matrices, None for no tower in the file;
         # the patch embedding and the merger follow it unless given their own.
@@ -3238,6 +3334,11 @@ class Options:
         # the mean squared input activation per column over a calibration
         # text. Only the K-quant encoders take it (kquant.py).
         self.imatrix = imatrix or {}
+        # --equalize: ModernBERT's activation maxima {A, B, C, D: [layers][dim]}
+        # from tests/mmbertcalib.py, folded into the weights (ModernbertFold)
+        self.equalize = equalize
+        # --kv-f32: ModernBERT's K and V in fp32, for the parity build only
+        self.kv_f32 = kv_f32
         # --promote: tensor classes ("wv", "w_down", ...) that a q4_1 build
         # carries at q8_0. Measured 2026-09-16 on seven families: the cost of
         # q4_1 is not spread evenly over a layer, wv and w_down carry most of it

@@ -54,8 +54,8 @@ def main():
     ap.add_argument("model")
     ap.add_argument("--pinfer", default=os.path.join(HERE, "..", "pinfer"))
     ap.add_argument("--write", metavar="CKPT")
-    # the shipped file (f32 body, q8_0 table) reads min 0.996516, mean
-    # 0.999964; the all-q8_0 build, which its nll refused, 0.841784 and
+    # the shipped file (f32 body, q8_0 table, fp16 K/V) reads min 0.997381,
+    # mean 0.999970 (0.996516 and 0.999964 on fp32 K/V); the all-q8_0 build, which its nll refused, 0.841784 and
     # 0.997423 and fails both (README, "mmBERT-small")
     ap.add_argument("--min", type=float, default=0.99, help="every position's cosine")
     ap.add_argument("--mean", type=float, default=0.9995, help="the mean cosine")

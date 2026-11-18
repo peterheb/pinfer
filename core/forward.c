@@ -1953,6 +1953,36 @@ void pn_geglu_tanh(pn_ctx *c, float *a, const float *b, size_t n) {
     pn_parallel_ew((uint32_t)n, (uint32_t)n * 6, ew_geglu_tanh, &j);
 }
 
+/* A plain GELU is the GeGLU kernel against a gate of ones: x * 1.0f is
+ * exact, so this is the backend's own GELU - its vector tanh or erf, at
+ * that kernel's speed - and nothing else, without a seventh kernel for
+ * every backend to carry. The ones live on the stack, one run at a time;
+ * writing them is one store beside the twenty-odd operations of the GELU. */
+#define PN_GELU_RUN 256
+
+typedef struct { float *a; int tanh_form; } gelu_job;
+
+static void gelu_runs(void *ud, uint32_t i0, uint32_t i1) {
+    gelu_job *j = ud;
+    float ones[PN_GELU_RUN];
+    for (int k = 0; k < PN_GELU_RUN; k++) ones[k] = 1.0f;
+    for (uint32_t i = i0; i < i1; i += PN_GELU_RUN) {
+        uint32_t n = i1 - i < PN_GELU_RUN ? i1 - i : PN_GELU_RUN;
+        if (j->tanh_form) pn_k_geglu_tanh(j->a + i, ones, n);
+        else              pn_k_geglu(j->a + i, ones, n);
+    }
+}
+
+/* the work figures are pn_geglu_tanh's and pn_geglu's */
+void pn_gelu_tanh(pn_ctx *c, float *a, size_t n) {
+    pn_act_drop(c); gelu_job j = { a, 1 };
+    pn_parallel_ew((uint32_t)n, (uint32_t)n * 6, gelu_runs, &j);
+}
+void pn_gelu(pn_ctx *c, float *a, size_t n) {
+    pn_act_drop(c); gelu_job j = { a, 0 };
+    pn_parallel_ew((uint32_t)n, (uint32_t)n * 20, gelu_runs, &j);
+}
+
 typedef struct { float *a; float s; } scale_job;
 static void ew_scale(void *ud, uint32_t i0, uint32_t i1) {
     scale_job *j = ud;
@@ -2555,8 +2585,8 @@ void pn_encode_states(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) 
 }
 
 /* The heads a chunk of rows at a time, which is what pn_matmul's scratch
- * holds. GELU is the backend's erf one, pn_geglu against ones, so it is the
- * same function the encoder's own MLP runs. */
+ * holds. GELU is pn_gelu (above), the backend's erf kernel the
+ * encoder's own MLP runs. */
 void pn_token_logits(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
     pn_model *m = c->m;
     uint32_t H = m->hidden, C = c->chunk, wmax = 0;
@@ -2564,9 +2594,7 @@ void pn_token_logits(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
     for (uint32_t i = 0; i < m->tc.n; i++) wmax = pn_max_u32(wmax, m->tc.labels[i]);
     float *h = pn_alloc(float_bytes(pn_size_mul(n, H, "token heads"), "token heads"));
     float *x = pn_alloc(float_bytes(pn_size_mul(C, H, "token heads"), "token heads"));
-    float *one = pn_alloc(float_bytes(pn_size_mul(C, H, "token heads"), "token heads"));
     float *y = pn_alloc(float_bytes(pn_size_mul(C, wmax, "token heads"), "token heads"));
-    for (size_t i = 0; i < (size_t)C * H; i++) one[i] = 1.0f;
     pn_encode_states(c, tokens, n, h);
     for (uint32_t r0 = 0; r0 < n; r0 += C) {
         uint32_t T = n - r0 < C ? n - r0 : C;
@@ -2574,7 +2602,7 @@ void pn_token_logits(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
         if (m->tc.pre) {
             pn_matmul(c, x, in, &m->tc.dense, T);
             if (m->tc.dense_b.data) pn_add_bias(c, x, &m->tc.dense_b, T);
-            pn_geglu(c, x, one, (size_t)T * H);
+            pn_gelu(c, x, (size_t)T * H);
             pn_layernorm(c, x, x, &m->tc.norm, m->tc.norm_b.data ? &m->tc.norm_b : NULL,
                          T, H, m->tc.eps);
             in = x;
@@ -2591,7 +2619,7 @@ void pn_token_logits(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
         }
     }
     pn_act_drop(c);
-    free(h); free(x); free(one); free(y);
+    free(h); free(x); free(y);
 }
 
 /* One dequantised row at a time into a worker's f32 slab, the one the gemm's

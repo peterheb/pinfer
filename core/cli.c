@@ -1673,11 +1673,19 @@ static int cmd_bench(int argc, char **argv) {
      * embedder or reranker runs the lines below as they are: its prefill is
      * exactly what an embed or a rerank costs. */
     if (m.bidir) {
-        float *v = pn_alloc((size_t)m.embed_dim * sizeof(float));
+        /* A file that pools nothing (mmBERT) is timed on what it is run for:
+         * its token heads' logits when it has them (pn_token_logits), every
+         * position's state when not. */
+        int pooled = pn_has_param(&m, "embed.pool");
+        size_t width = pooled ? m.embed_dim : m.tc.n ? m.tc.width : m.hidden;
+        float *v = pn_alloc(pn_size_mul(pooled ? 1 : (size_t)n_pp, width * sizeof(float), "bench"));
         double t0 = pn_time_ms();
-        pn_embed(c, toks, (uint32_t)n_pp, v);
+        if (pooled)      pn_embed(c, toks, (uint32_t)n_pp, v);
+        else if (m.tc.n) pn_token_logits(c, toks, (uint32_t)n_pp, v);
+        else             pn_encode_states(c, toks, (uint32_t)n_pp, v);
         double pp = pn_time_ms() - t0;
-        fprintf(tx, "encode     : %d tok in %7.1f ms  = %8.1f tok/s\n", n_pp, pp, n_pp * 1000.0 / pp);
+        fprintf(tx, "encode     : %d tok in %7.1f ms  = %8.1f tok/s%s\n", n_pp, pp, n_pp * 1000.0 / pp,
+                pooled ? "" : m.tc.n ? ", through the token heads" : ", every position's state");
         r.n_pp = n_pp; r.pp_ms = pp;
         fprintf(tx, "decode     : none, an encoder writes no tokens\n");
         if (il.n && !pn_model_has_vision(&m))

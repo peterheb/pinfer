@@ -3886,17 +3886,17 @@
         },
         "imatrix": null,
         "payload_sha256": "23c45135b5ed6243f3f6210504bbfbbc07a21f709e849f619700ceb7df26c072",
-        "converter": "pinfer-tools 0.2.0 48168b8",
+        "converter": "pinfer-tools 0.2.0 fc167a1",
         "converted": "2026-11-18",
         "pinfer_min": "0.2.0",
-        "reason": "Provisional, until the token heads' F1 exists. The f32 body with the embedding at q8_0, the one quantized build that passes masked-token nll paired against the f32 file (tests/mmbertquant.py: 468 Belebele sequences in 39 languages, 15% BERT masking, the same masks for every file, the MLM head in fp64 for every file): +0.0002 +- 0.0001, t +1.60, and of 23,275 word-initial content positions 0.02% under cosine 0.99 to f32. Every q8_0 body fails: all q8_0 (162.1 MB) +0.0041, t +7.34, 0.18%; with an f32 embedding +0.0032, t +5.93; with f32 activations +0.0017, t +4.91. A q4_1 embedding +0.0181, t +13.78; all q4_1 (97.8 MB) +0.3104, t +48.99. No K-quant fits 384- and 1152-wide rows. The 100 MB the use was budgeted is not reached by any build that passes. README, 'mmBERT-small, an encoder whose output is every position'."
+        "reason": "Provisional, until the token heads' F1 exists. The f32 body with the embedding at q8_0, the one quantized build that passes masked-token nll paired against the f32 file (tests/mmbertquant.py: 468 Belebele sequences in 39 languages, 15% BERT masking, the same masks for every file, the MLM head in fp64 for every file): +0.0002 +- 0.0001, t +1.60, and of 23,275 word-initial content positions 0.02% under cosine 0.99 to f32. Every q8_0 body fails: all q8_0 (162.1 MB) +0.0041, t +7.34, 0.18%; with an f32 embedding +0.0032, t +5.93; with f32 activations +0.0017, t +4.91. A q4_1 embedding +0.0181, t +13.78; all q4_1 (97.8 MB) +0.3104, t +48.99. No K-quant fits 384- and 1152-wide rows. The 100 MB the use was budgeted is not reached by any build that passes. Round 2: q8_0 with outliers equalized into the weights (convert --equalize tests/mmbert/actmax.npz, alpha 0.6) is +0.0013, t +3.11, at 4.0x the speed on pi5c (1717.6 against 425.5 tok/s on 512 tokens, 4 threads) and 2.9x on 16 cores of the 9950X (13937.0 against 4772.8); a 131,072-row table trimmed along merge paths is +0.0452, t +14.92; there is no 16-bit weight type. README, 'mmBERT-small, an encoder whose output is every position'."
       },
       "geometry": {
         "layers": 22,
         "hidden": 384,
         "vocab": 256000,
         "max_seq_len": 8192,
-        "kv_kb_per_token": 66.0
+        "kv_kb_per_token": 12.0
       },
       "pi5": {
         "read_mb_per_token": null,
@@ -3912,7 +3912,7 @@
         "mlm_nll_vs_f32": 0.0002,
         "word_initial_min_cosine_vs_f32": 0.8918
       },
-      "notes": "An encoder for token-classification heads (docs/token-classification.md), not a chat or embedding model: no pooling, `pinfer logits` gives each position's head logits and `pinfer embed --dump` its last_hidden_state. Not in the downloads. ModernBERT block: an embedding LayerNorm, global attention every third layer and a +-64 window otherwise, rope 160000, GeGLU. K and V stay fp32 for this f32 body (kv_f32): through the fp16 cache the f32 file fails transformers parity on all 17 tests/mmbertcheck.py cases. Against transformers fp32 (tests/mmbertstates.py, four cases, 152 positions): min cosine 0.996516, mean 0.999964. Tokenizer: Metaspace BPE, 1134 golden strings in 39 languages match AutoTokenizer, including `<mask>` taking the space before it, which tokenizer.json does not say.",
+      "notes": "An encoder for token-classification heads (docs/token-classification.md), not a chat or embedding model: no pooling, `pinfer logits` gives each position's head logits and `pinfer embed --dump` its last_hidden_state. Not in the downloads. ModernBERT block: an embedding LayerNorm, global attention every third layer and a +-64 window otherwise, rope 160000, GeGLU. K and V go through the fp16 cache: its nll against fp32 K/V is -0.0000, t -1.11, and fp32 K/V costs 26% at 16 threads; only the parity build (convert --kv-f32, make check-mmbert-convert) keeps them fp32, because through fp16 the f32 file fails transformers parity on all 17 tests/mmbertcheck.py cases. Against transformers fp32 (tests/mmbertstates.py, four cases, 152 positions): min cosine 0.997381, mean 0.999970. Speed, 512 tokens through the encoder (pinfer bench, page cache dropped, median of five): pi5c 449.4 tok/s at 4 threads, 118.8 at 1, peak RSS 220,992 KiB; 9950X 6,068.1 at 16 threads, 749.5 at 1. Tokenizer: Metaspace BPE, 1134 golden strings in 39 languages match AutoTokenizer, including `<mask>` taking the space before it, which tokenizer.json does not say.",
       "sampling": null
     }
   ]

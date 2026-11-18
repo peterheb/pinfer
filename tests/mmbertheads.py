@@ -16,7 +16,8 @@ before training:
 
 The body is not copied: each checkpoint's model.safetensors.index.json maps
 the body's tensors to the base file and the heads' to a small file of their
-own. Each is converted (--type, f32 by default), run through `pinfer logits
+own. Each is converted (--type, f32 by default, with --kv-f32 as the
+parity build is), run through `pinfer logits
 --json` on a few texts, and held to the torch module's logits in fp32: the
 largest difference as a share of the largest logit, and argmax agreement at
 every position. With --type q8_0 the same comparison says what the
@@ -132,7 +133,7 @@ def main():
         heads = make(args.checkpoint, ck, kind, seed)
         pnf = os.path.join(args.work, "%s-%s.pnf" % (kind, args.type))
         r = subprocess.run([py, os.path.join(ROOT, "tools", "pinfer-tools"), "convert", ck, pnf,
-                            "--type", args.type], capture_output=True, text=True)
+                            "--type", args.type, "--kv-f32"], capture_output=True, text=True)
         if r.returncode:
             raise SystemExit("convert %s: %s" % (kind, r.stderr[-600:]))
         print("== %s (%s): %s" % (kind, args.type,
