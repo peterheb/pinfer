@@ -4,7 +4,7 @@
   "about": "Every model pinfer converts, one entry each. Hand-maintainable: the .pnf header supplies source/build/geometry, the rest is curated.",
   "fields": {
     "release_date": "The vendor repo's HuggingFace createdAt, date part, UTC. A proxy for the announcement, not the announcement: repos are sometimes created days early.",
-    "source.kind": "official GGUF = the vendor's own quantized file; third-party GGUF = someone else's repack; bf16 checkpoint = safetensors, quantized by our converter.",
+    "source.kind": "official GGUF = the vendor's own quantized file; third-party GGUF = someone else's repack; bf16 checkpoint = safetensors, quantized by our converter. f32 checkpoint = the same from fp32 weights (mmBERT-small, a pytorch_model.bin saved as safetensors first).",
     "build.weight_type": "The .pnf header's type. q4_1 files may still hold q8_0 tensors; bytes_by_type is the honest breakdown.",
     "build.imatrix": "For a K-quant build from bf16, the importance-matrix file (pinfer-tools imatrix) the encoder used; null = scale search only, or not a K build.",
     "pi5": "pi5c, 4 GB Pi 5, NVMe, metal case, gcc 12.2, performance governor. `measured` names the batch: 2026-10-02 is README's table, one pass on tree eeee68c (page cache dropped, the file read once, one discarded run then five `pinfer bench --no-warm --draft 0`, medians), at `context` (8192 is the engine's default); 2026-10-05 is README's eight rows marked ↻, tree df19a34, the page cache dropped and the file read before every run, two windows alternating with 7701bd7 as a control, medians of ten (that control read decode 0.3-3.6% under its 2026-10-02 rows, so those decode figures can read that much low against the 2026-10-02 batch). `decode_tok_s` is bench's `decode` line (token 42 after arbitrary ids, every logit exact: comparable with every older number); `decode_two_stage_tok_s` is its `decode (prose)` line, a greedy prose continuation through the two-stage head (core/head.c), which is what a generation gets; a head under 1024 wide has no sketch and carries the exact number. \"on pi5-8gb\" means the row was taken on the 8 GB board in the same pass. The Qwen3 embedding and reranker rows are 2026-09-19 and were not re-run; EmbeddingGemma 2's is 2026-10-08, protocol in its notes. 2026-10-28 is LFM3-1.7B and LFM3-VL-2B, on pi5a (each `board` says so; README's ✦ and ✧ notes): LFM3-1.7B on tree c421e0c, the 2026-10-02 protocol: that board's tests/membw reads 11.6 GB/s at two readers against pi5c's 13.3, and three files run beside it decode 11-14% under their 2026-10-02 rows, so its decode compares with those three rather than with this column; LFM3-VL-2B on tree 048bcf1 with its tower, the LFM2.5-VL rows' protocol (bench --image, the median of three after a discarded run, -c 2048). null = does not fit 4 GB.",
@@ -3856,13 +3856,14 @@
       "release_date": null,
       "status": "internal",
       "source": {
-        "kind": "bf16 checkpoint",
+        "kind": "f32 checkpoint",
         "repo": "jhu-clsp/mmBERT-small",
         "vendor_repo": "jhu-clsp/mmBERT-small",
-        "file": "model.safetensors",
+        "file": "pytorch_model.bin",
         "revision": "abc32620dd4f6ab06f5fbe905dc25f310618e09f",
-        "sha256": "29389510b5c9e22ad1f50408dadb3ac63eeb11b0d846fc7bc292e449b292a0e3",
-        "url": "https://huggingface.co/jhu-clsp/mmBERT-small/blob/abc32620dd4f6ab06f5fbe905dc25f310618e09f/model.safetensors",
+        "sha256": "be7c9ce2af947fb5bb17a3bc919552f898c5ef4164bf0a7190cf25a0f98f85b6",
+        "url": "https://huggingface.co/jhu-clsp/mmBERT-small/blob/abc32620dd4f6ab06f5fbe905dc25f310618e09f/pytorch_model.bin",
+        "converted_from": "the repo holds only pytorch_model.bin (fp32); it is saved as safetensors (sha256 29389510b5c9e22ad1f50408dadb3ac63eeb11b0d846fc7bc292e449b292a0e3) with the tied decoder.weight dropped, and the converter reads that",
         "card": "https://huggingface.co/jhu-clsp/mmBERT-small",
         "gated": false
       },
