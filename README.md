@@ -5313,6 +5313,66 @@ it is a different one. The table's type buys no speed, since a passage
 reads a few hundred of its rows, and a q6_k body costs 17% because prefill
 is compute bound. **The file is q8_0 with a q6_k embedding**, 266.4 MB.
 
+### mmBERT-small, an encoder whose output is every position
+
+mmBERT-small (jhu-clsp, MIT, 140M parameters: a 22-layer ModernBERT body of
+42M behind a 256,000-row, 384-wide embedding of 98M) is here to carry
+token-classification heads (docs/token-classification.md), so what a
+quantization moves is every position's state, and the instrument is the one
+the model was trained on: masked-token nll. `tests/mmbertquant.py` masks 15%
+of 468 sequences of Belebele's FLORES passages, 12 in each of 39 languages
+(zho_Hant standing in for Cantonese, which Belebele lacks), BERT's way
+(80% `<mask>`, 10% a random token, 10% left), with the same masks for every
+file. It scores 29,272 tokens through the checkpoint's own MLM head in fp64,
+the same head for every file (the decoder is never quantized), paired
+against the f32 file. That head on the f32 file's states is within 4.2e-5
+nll of transformers'. An unmasked pass over a quarter of the sequences gives
+each position's cosine to f32, split into **word-initial content** (a piece
+that starts a word and holds a letter, the positions the heads read: 23,275)
+and **the rest** (punctuation, continuations and `<bos>`, 26,970).
+
+| build | file | Δ nll vs f32 | t | word-initial: min cos, p1, <0.99 | the rest: min cos, p1, <0.99 |
+|---|---|---|---|---|---|
+| f32 | 571.9 MB | | | | |
+| f32, fp16 K/V | 571.9 MB | -0.0000 | -1.11 | 0.9995, 1.0000, 0.00% | 0.9955, 1.0000, 0.00% |
+| **f32, q8_0 embedding** | **285.2 MB** | **+0.0002 ± 0.0001** | **+1.60** | **0.8918, 1.0000, 0.02%** | **0.7687, 0.9999, 0.13%** |
+| the same, fp16 K/V | 285.2 MB | +0.0002 ± 0.0001 | +1.64 | 0.8864, 1.0000, 0.03% | 0.7535, 0.9999, 0.12% |
+| q8_0, f32 embedding | 448.8 MB | +0.0032 ± 0.0005 | +5.93 | 0.1415, 0.9988, 0.14% | 0.0879, 0.9943, 0.80% |
+| q8_0 | 162.1 MB | +0.0041 ± 0.0006 | +7.34 | 0.0377, 0.9987, 0.18% | 0.0769, 0.9944, 0.82% |
+| q8_0, fp16 K/V | 162.1 MB | +0.0043 ± 0.0006 | +7.64 | 0.1994, 0.9987, 0.19% | 0.0222, 0.9934, 0.85% |
+| q8_0, f32 activations | 162.1 MB | +0.0017 ± 0.0003 | +4.91 | 0.4529, 0.9995, 0.13% | 0.2319, 0.9981, 0.57% |
+| q8_0, q4_1 embedding | 117.0 MB | +0.0181 ± 0.0013 | +13.78 | 0.0922, 0.9940, 0.42% | -0.0596, 0.9673, 1.58% |
+| q4_1 | 97.8 MB | +0.3104 ± 0.0063 | +48.99 | 0.0009, 0.9105, 98.71% | -0.0917, 0.0684, 92.27% |
+
+(2026-11-18, the desktop, tree 48168b8; "f32 activations" is `PN_NO_I8=1`,
+"fp16 K/V" `PN_KV16=1`. The f32-activation variant of each other build moves
+it by the same amount and passes nothing either: q8_0 with an f32 embedding
++0.0015, t +4.63; with a q4_1 one +0.0147, t +12.09; q4_1 +0.3071, t +48.55.)
+The K-quants are not on the list: 384 and 1152 are not multiples of their
+256-wide blocks.
+
+The table tolerates q8_0 and the body does not. Every q8_0 body fails |t| < 2,
+with the int8 activations or without, and the positions it wrecks are the
+massive-activation ones (".", " the", "。"). The rest column carries them.
+One word-initial position in five hundred falls below 0.99, against one in
+five thousand for the q8_0 table on an f32 body. A 4-bit table costs ten times
+the nll a q8_0 body does. **The file is the f32 body with a q8_0 embedding,
+285.2 MB**, the one quantized build that passes. That is nearly three times
+the 100 MB the use was budgeted, and nothing near 100 MB comes close. q8_0
+at 162.1 MB, +0.33% nll, is the build to try if the size binds. Its speed on
+a board against q8_0 is not measured.
+
+The pick is provisional: masked-token nll is a proxy for the heads, and the
+word is the fine-tune's F1 through each file. An f32 body keeps K and V in
+fp32 too (`kv_f32`, tools/pinfer_tools/convert.py). On this file the nll
+cannot tell the two caches apart, but through the fp16 cache the f32 file
+fails transformers parity (tests/mmbertcheck.py: all 17 cases, median
+rms_ratio 131, against 0.33). On a q8_0 body the fp16 cache costs +0.0002
+± 0.0005, t +0.42, so quantized bodies keep it. `make check` holds the file
+to transformers' states on four cases (tests/mmbertstates.py: min cosine
+0.996516, mean 0.999964; floors 0.99 and 0.9995, which q8_0's 0.841784 and
+0.997423 fail).
+
 ### A quantiser of our own, and what it changes
 
 The section above ended by saying rule 3 wanted replacing, and the case for a

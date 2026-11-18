@@ -17,7 +17,8 @@
     "think_budget": "gen.think.budget, the reasoning tokens reasoning_effort medium gets before the engine closes the block (low halves it, high doubles it). Measured by cutting the file's own unbounded traces: the smallest B on the grid 256..6144 within one point of the trace run to 8192 and |t| < 2 apart, paired, pooled over GSM8K, MATH-500 and ARC-Challenge slices (docs/think-budget/README.md). Accuracies are percent; absent = the file does not reason, or does not chat.",
     "build.url": "Where the file is served: models.pinfer.dev/<the first 12 hex digits of build.file_sha256>/<build.file>, uploaded by tools/models-upload.sh. An address is one file forever; a retag is a new address.",
     "build.file_sha256": "SHA-256 of the whole file, header included, which a retag changes; build.payload_sha256 is the tensors' alone.",
-    "license.texts": "The licence texts that go with the file, each at its own content address on models.pinfer.dev (docs/model-licenses/README.md says where each came from)."
+    "license.texts": "The licence texts that go with the file, each at its own content address on models.pinfer.dev (docs/model-licenses/README.md says where each came from).",
+    "status": "shipping = in the downloads, with build.url; internal = converted, measured and recorded here for a use outside the downloads, with no address."
   },
   "models": [
     {
@@ -3844,6 +3845,74 @@
         "medium": 6144,
         "reason": "6144, not measured on the grid: X2.5-4B's config, which measured 6144 at the top of the grid and still gaining, and 6144 is the engine's fallback. Sanity run (pinfer serve on the CPU, the shipped q4_k, thinking_effort=high, one seed, cap 8192): 29 of 30 GSM8K traces close inside 6144 (median 136 tokens), the thirtieth runs to the cap and is right when cut at 6144; 93.3% unbounded, 96.7% cut at 6144, 90.0% thinking off. Nine MATH-500 traces, all closed by 5869 (median 1167), 8 of 9 right."
       }
+    },
+    {
+      "id": "mmbert-small",
+      "name": "mmBERT-small",
+      "family": "mmBERT",
+      "vendor": "JHU CLSP",
+      "parameters": "140M (a 42M body, a 98M embedding)",
+      "arch": "modernbert",
+      "release_date": null,
+      "status": "internal",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "jhu-clsp/mmBERT-small",
+        "vendor_repo": "jhu-clsp/mmBERT-small",
+        "file": "model.safetensors",
+        "revision": "abc32620dd4f6ab06f5fbe905dc25f310618e09f",
+        "sha256": "29389510b5c9e22ad1f50408dadb3ac63eeb11b0d846fc7bc292e449b292a0e3",
+        "url": "https://huggingface.co/jhu-clsp/mmBERT-small/blob/abc32620dd4f6ab06f5fbe905dc25f310618e09f/model.safetensors",
+        "card": "https://huggingface.co/jhu-clsp/mmBERT-small",
+        "gated": false
+      },
+      "license": {
+        "id": "mit",
+        "name": "MIT",
+        "credit": "Johns Hopkins University CLSP",
+        "texts": []
+      },
+      "build": {
+        "file": "mmbert-small.pnf",
+        "weight_type": "f32",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type f32 --embed q8_0",
+        "size_bytes": 285209664,
+        "size_mb": 285.2,
+        "bytes_by_type": {
+          "f32": 168758784,
+          "q8_0": 106496000
+        },
+        "imatrix": null,
+        "payload_sha256": "23c45135b5ed6243f3f6210504bbfbbc07a21f709e849f619700ceb7df26c072",
+        "converter": "pinfer-tools 0.2.0 48168b8",
+        "converted": "2026-11-18",
+        "pinfer_min": "0.2.0",
+        "reason": "Provisional, until the token heads' F1 exists. The f32 body with the embedding at q8_0, the one quantized build that passes masked-token nll paired against the f32 file (tests/mmbertquant.py: 468 Belebele sequences in 39 languages, 15% BERT masking, the same masks for every file, the MLM head in fp64 for every file): +0.0002 +- 0.0001, t +1.60, and of 23,275 word-initial content positions 0.02% under cosine 0.99 to f32. Every q8_0 body fails: all q8_0 (162.1 MB) +0.0041, t +7.34, 0.18%; with an f32 embedding +0.0032, t +5.93; with f32 activations +0.0017, t +4.91. A q4_1 embedding +0.0181, t +13.78; all q4_1 (97.8 MB) +0.3104, t +48.99. No K-quant fits 384- and 1152-wide rows. The 100 MB the use was budgeted is not reached by any build that passes. README, 'mmBERT-small, an encoder whose output is every position'."
+      },
+      "geometry": {
+        "layers": 22,
+        "hidden": 384,
+        "vocab": 256000,
+        "max_seq_len": 8192,
+        "kv_kb_per_token": 66.0
+      },
+      "pi5": {
+        "read_mb_per_token": null,
+        "prefill_tok_s": null,
+        "decode_tok_s": null,
+        "embed_tok_s": null,
+        "context": 8192,
+        "measured": null
+      },
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null,
+        "mlm_nll_vs_f32": 0.0002,
+        "word_initial_min_cosine_vs_f32": 0.8918
+      },
+      "notes": "An encoder for token-classification heads (docs/token-classification.md), not a chat or embedding model: no pooling, `pinfer logits` gives each position's head logits and `pinfer embed --dump` its last_hidden_state. Not in the downloads. ModernBERT block: an embedding LayerNorm, global attention every third layer and a +-64 window otherwise, rope 160000, GeGLU. K and V stay fp32 for this f32 body (kv_f32): through the fp16 cache the f32 file fails transformers parity on all 17 tests/mmbertcheck.py cases. Against transformers fp32 (tests/mmbertstates.py, four cases, 152 positions): min cosine 0.996516, mean 0.999964. Tokenizer: Metaspace BPE, 1134 golden strings in 39 languages match AutoTokenizer, including `<mask>` taking the space before it, which tokenizer.json does not say.",
+      "sampling": null
     }
   ]
 }
