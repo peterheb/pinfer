@@ -23,12 +23,16 @@ This is transformers' `ModernBertPredictionHead` (dense, then the
 GELU is the exact erf form; any other activation is refused at conversion.
 Every bias is optional, and so is the trunk.
 
-Every position is labelled. Which positions a task reads (the speaker-naming
-fine-tune labels the first subword of each word) is the caller's choice:
-`pinfer logits` returns each position's piece, and a piece that starts a
-word begins with a space (the tokenizer's U+2581, `▁`, which pinfer's pieces
-spell as the space it stands for) or follows an added token such as
-`<unused0>`.
+Every position is labelled, and `pinfer logits` returns every position's
+logits with its piece. Which positions a task reads is the training side's
+choice, and the file does not record it. A piece that starts a word begins
+with a space (the tokenizer's U+2581, `▁`, which pinfer's pieces spell as the
+space it stands for) or follows an added token such as `<unused0>`. That
+marks words in spaced scripts. It cannot mark them in unspaced ones:
+"今日は田中さんと話しました。" tokenises as `▁ 今日は 田中 さんと 話 しました 。`,
+where the only word start is the lone `▁`, and 田中 is not one. A speaker-naming
+head therefore reads word starts in spaced scripts and every piece in
+Chinese, Japanese and Thai.
 
 ## The checkpoint the converter reads
 
