@@ -2555,8 +2555,8 @@ void pn_encode_states(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) 
 }
 
 /* The heads a chunk of rows at a time, which is what pn_matmul's scratch
- * holds. GELU is the backend's erf one, pn_geglu against ones, so it is the
- * same function the encoder's own MLP runs. */
+ * holds. GELU is pn_gelu (core/vision.c), the backend's erf kernel the
+ * encoder's own MLP runs. */
 void pn_token_logits(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
     pn_model *m = c->m;
     uint32_t H = m->hidden, C = c->chunk, wmax = 0;
@@ -2564,9 +2564,7 @@ void pn_token_logits(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
     for (uint32_t i = 0; i < m->tc.n; i++) wmax = pn_max_u32(wmax, m->tc.labels[i]);
     float *h = pn_alloc(float_bytes(pn_size_mul(n, H, "token heads"), "token heads"));
     float *x = pn_alloc(float_bytes(pn_size_mul(C, H, "token heads"), "token heads"));
-    float *one = pn_alloc(float_bytes(pn_size_mul(C, H, "token heads"), "token heads"));
     float *y = pn_alloc(float_bytes(pn_size_mul(C, wmax, "token heads"), "token heads"));
-    for (size_t i = 0; i < (size_t)C * H; i++) one[i] = 1.0f;
     pn_encode_states(c, tokens, n, h);
     for (uint32_t r0 = 0; r0 < n; r0 += C) {
         uint32_t T = n - r0 < C ? n - r0 : C;
@@ -2574,7 +2572,7 @@ void pn_token_logits(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
         if (m->tc.pre) {
             pn_matmul(c, x, in, &m->tc.dense, T);
             if (m->tc.dense_b.data) pn_add_bias(c, x, &m->tc.dense_b, T);
-            pn_geglu(c, x, one, (size_t)T * H);
+            pn_gelu(c, x, (size_t)T * H);
             pn_layernorm(c, x, x, &m->tc.norm, m->tc.norm_b.data ? &m->tc.norm_b : NULL,
                          T, H, m->tc.eps);
             in = x;
@@ -2591,7 +2589,7 @@ void pn_token_logits(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
         }
     }
     pn_act_drop(c);
-    free(h); free(x); free(one); free(y);
+    free(h); free(x); free(y);
 }
 
 /* One dequantised row at a time into a worker's f32 slab, the one the gemm's
