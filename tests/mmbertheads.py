@@ -36,8 +36,8 @@ TEXTS = [
     "<unused1> 今日は田中さんと話しました。 <unused0> そうですか。",
     "<unused0> Bonjour à tous. Je m'appelle Claire Dubois. <unused3> Merci, Claire.",
 ]
-SPAN = ["O", "B-NAME", "I-NAME", "B-SELF", "I-SELF", "B-ADDR", "I-ADDR"]
-REL = ["none", "self", "addressee", "third", "previous", "next"]
+SPAN = ["O", "B-NAME", "I-NAME", "B-ROLE", "I-ROLE", "B-ORG", "I-ORG"]
+REL = ["NA", "SELF", "PREV", "NEXT", "PRESENT", "NOT_SPEAKER"]
 
 
 def make(base, out, kind, seed):

@@ -43,8 +43,8 @@ heads come in one of two shapes.
 {
   "prediction_head": true,
   "heads": [
-    {"name": "span",     "labels": ["O", "B-NAME", "I-NAME", "B-SELF", "I-SELF", "B-ADDR", "I-ADDR"]},
-    {"name": "relation", "labels": ["none", "self", "addressee", "third", "previous", "next"]}
+    {"name": "span",     "labels": ["O", "B-NAME", "I-NAME", "B-ROLE", "I-ROLE", "B-ORG", "I-ORG"]},
+    {"name": "relation", "labels": ["NA", "SELF", "PREV", "NEXT", "PRESENT", "NOT_SPEAKER"]}
   ]
 }
 ```
