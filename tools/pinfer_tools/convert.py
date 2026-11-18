@@ -1720,6 +1720,13 @@ def convert_modernbert_hf(path, out_path, opt, cfg, src):
     b.i32("embed.bos", bos)            # what the tokenizer wraps a text in: <bos> A <eos>
     b.i32("embed.eos", eos)
     b.u32("bidirectional", 1)
+    # K and V in fp32 (core/pinfer.h, kv_f32). The f32 file through the fp16
+    # cache fails the parity gate on all 17 cases, median rms_ratio 131 and
+    # a position at cosine 0.99828; through fp32 it passes, median 0.33
+    # (tests/mmbertcheck.py parity, PN_KV16=1 for the first). K and V are
+    # not large (|k| <= 16.1, |v| <= 10.5): the rounding lands on the global
+    # layers' sharpest scores, channels 31/63 and 0/32, the two slowest rope
+    # pairs at theta 160000, and 22 layers carry it forward.
     b.u32("kv_f32", 1)
     b.u32("n_heads", n_heads)
     b.u32("head_dim", hd)

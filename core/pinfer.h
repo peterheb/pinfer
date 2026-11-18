@@ -199,6 +199,14 @@ typedef struct pn_model {
      * sees `window` positions on either side. Set from the `bidirectional`
      * param; pn_embed drives such a file layer by layer (core/forward.c). */
     uint32_t bidir;
+    /* An encoder whose K and V stay fp32 instead of going through the fp16
+     * cache: K as rows, V transposed, both multiplied through
+     * pn_k_gemm_f32 (core/forward.c, attn_f32_worker). From the `kv_f32`
+     * param, which the converter writes where measurement asked for it
+     * (mmBERT: tools/pinfer_tools/convert.py, convert_modernbert_hf).
+     * PN_KV16=1 runs such a file on the fp16 cache, which is how the two
+     * are paired. */
+    uint32_t kv_f32;
     /* What follows the pooling in a sentence-transformers file that projects
      * its pooled vector (EmbeddingGemma 2: 512 -> 768): rows = embed_dim.
      * embed_dim is the vector pn_embed returns, hidden when there is none. */
@@ -694,6 +702,9 @@ void pn_ctx_add_image(pn_ctx *c, uint32_t at, const pn_image_embeds *e);
  * EmbeddingGemma 2 embeds a picture this way. */
 void pn_embed_images(pn_ctx *c, const int32_t *tokens, uint32_t n,
                      const pn_image_embeds *e, const uint32_t *at, int n_img, float *out);
+/* An encoder's every position after the final norm, [n][hidden] into out:
+ * transformers' last_hidden_state, which pn_embed pools. */
+void pn_encode_states(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out);
 /* The forward of a set of questions (pn_set_mask, above): n tokens from the
  * context's start, the images the caller added (pn_ctx_add_image) in line
  * at their slots, and every position's final-normed hidden state,

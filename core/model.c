@@ -30,7 +30,10 @@ static const pn_param *find_param(const pn_model *m, const char *key) {
 int pn_has_param(const pn_model *m, const char *key) { return find_param(m, key) != NULL; }
 
 int pn_model_kind(const pn_model *m) {
-    if (pn_has_param(m, "embed.pool")) return PN_KIND_EMBED;
+    /* an encoder without a pooling is still read through `pinfer embed`,
+     * as every position's state (--dump) */
+    if (pn_has_param(m, "embed.pool") || pn_param_u32_or(m, "bidirectional", 0))
+        return PN_KIND_EMBED;
     if (pn_has_param(m, "rerank.yes")) return PN_KIND_RERANK;
     if (pn_has_param(m, "decide.recipe")) return PN_KIND_DECIDE;
     return PN_KIND_LM;
@@ -645,6 +648,7 @@ void pn_model_load(pn_model *m, const char *path) {
     m->embed_scale = pn_param_f32_or(m, "embed_scale", 1.0f);
     m->softcap     = pn_param_f32_or(m, "logit_softcap", 0.0f);
     m->bidir = pn_param_u32_or(m, "bidirectional", 0);
+    m->kv_f32 = m->bidir && pn_param_u32_or(m, "kv_f32", 0) && !getenv("PN_KV16");
     m->embed_dim = m->hidden;
     if (pn_has_tensor(m, "embed_proj")) {
         const pn_tensor_desc *proj_desc = find_desc(m, "embed_proj");

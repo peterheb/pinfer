@@ -2241,15 +2241,44 @@ static int cmd_tokenize(int argc, char **argv) {
  * refuses it: what comes back is the pooled token on its own, which is a
  * vector a reference run can be diffed against, and nobody types it by
  * accident on a command line. */
+/* --dump: every position's final-normed state of one input, [n][hidden] as
+ * .npy - transformers' last_hidden_state, which is what a reference run is
+ * diffed against and what a head trained elsewhere reads. --ids takes the
+ * ids as given; a text is wrapped in embed.bos / embed.eos as its tokenizer
+ * wraps it. */
+static int dump_states(pn_model *m, pn_ctx *c, const opts *o) {
+    if (!m->bidir) pn_die("--dump: %s is not an encoder", m->hdr.name);
+    if (o->n_inputs + (o->ids != NULL) != 1 || o->images.n)
+        pn_die("--dump takes one text or one --ids list, and no --image");
+    int cap = (int)c->max_ctx + 1, n;
+    int32_t *toks = pn_alloc((size_t)cap * sizeof(int32_t));
+    if (o->ids) n = parse_ids(o->ids, toks, cap);
+    else {
+        int32_t bos = pn_has_param(m, "embed.bos") ? pn_param_i32(m, "embed.bos") : -1;
+        int32_t eos = pn_has_param(m, "embed.eos") ? pn_param_i32(m, "embed.eos") : -1;
+        n = pn_tok_encode(m->tok, o->inputs[0], bos, toks, cap);
+        if (eos >= 0) { if (n < cap) toks[n] = eos; n++; }
+    }
+    if (n < 1 || n > (int)c->max_ctx) pn_die("--dump: %d tokens, the context is %u", n, c->max_ctx);
+    float *h = pn_alloc(pn_size_mul((size_t)n, m->hidden * sizeof(float), "states"));
+    pn_encode_states(c, toks, (uint32_t)n, h);
+    write_npy(o->dump, h, (uint32_t)n, m->hidden);
+    free(h); free(toks);
+    pn_ctx_free(c);
+    pn_model_free(m);
+    return 0;
+}
+
 static int cmd_embed(int argc, char **argv) {
     opts o = default_opts();
     o.warm = 0;
     o.multi = 1;
     parse_opts(argc, argv, &o);
-    if (!o.n_inputs && !o.images.n) {
+    if (!o.n_inputs && !o.images.n && !o.ids) {
         fprintf(stderr,
             "usage: pinfer embed <model.pnf> \"text\" [\"text\" ...] [--image F ...] [--dims D]\n"
             "       pinfer embed <model.pnf> --file F [--dims D]\n"
+            "       pinfer embed <model.pnf> \"text\" | --ids 1,2,3 --dump states.npy\n"
             "\n--file reads one input per line, so a text that looks like an option is\n"
             "still an input. Each vector is one JSON array on stdout. The texts go in\n"
             "as given: a model trained with a query or document prompt keeps it in\n"
@@ -2259,7 +2288,9 @@ static int cmd_embed(int argc, char **argv) {
             "--image is one more input, after the texts, unless a text holds the\n"
             "model's image placeholder (<|image|>): then the images fill the\n"
             "placeholders in order and that text and its pictures are one vector,\n"
-            "as the model card interleaves them. A picture takes no prompt.\n");
+            "as the model card interleaves them. A picture takes no prompt.\n"
+            "\n--dump writes an encoder's every position after its final norm, [n][hidden]\n"
+            "as .npy: one text, wrapped as its tokenizer wraps it, or the --ids as given.\n");
         return 1;
     }
 
@@ -2267,7 +2298,10 @@ static int cmd_embed(int argc, char **argv) {
     /* embed.pool says the file was trained to put meaning in the pooled
      * position; without it the vector of a chat model would mean nothing. */
     load(&m, &c, &o, NEED_EMBED);
+    if (o.dump) return dump_states(&m, c, &o);
     uint32_t pool = pn_param_u32_or(&m, "embed.pool", 0);
+    if (!pool && m.bidir)
+        pn_die("%s pools nothing; --dump F writes every position's state", m.hdr.name);
     if (pool != 1 && !(pool == 3 && m.bidir))
         pn_die("embed.pool %u is not a pooling this build runs: last token, or the "
                "mean on an encoder", pool);
