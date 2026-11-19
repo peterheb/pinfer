@@ -5494,6 +5494,98 @@ peak RSS 220,992 KiB; the 9950X 6,068.1 at 16 threads and 749.5 at 1, peak
 RSS 286,652 KiB. The equalized q8_0 file is 3.8x that on the Pi and 2.3x on
 16 cores.
 
+**pktito's int8 layout: a weight scale a row** (2026-11-19, tree 481276e,
+tests/mmbertpk8.py). The tagger is to ship in libpktito, whose int8
+(PK_Q8, ~/libpktito-main/backend/kernels.h) has one f32 weight scale per
+output row where q8_0 has an fp16 one per 32 inputs. Its activations are
+int8 in blocks of 32 as here. Its embedding would be PK_Q8R, the same
+per-row rounding. Nothing in pinfer runs that layout, so the script
+emulates it in numpy: the converter's rounding (pkf.quantize_q8: scale
+max|w|/127 in float64, q = rint), pk_k_quantize's activations (rint of
+x·127/amax), exact int32 block sums, the fmaf chain over blocks, then ×
+the row scale. The rest of the forward is f32 with f32 K/V. pinfer's q8_0
+is emulated the same way, from quant.quantize_q8_0 and backend/ref's
+arithmetic, so the two layouts are compared like for like. The emulation is
+held to pinfer first (`mmbertpk8.py check` and the full runs). The f32 build
+is within 8.7e-5 nll of pinfer's f32 file on every one of the 29,272 tokens,
+and its states are within cosine 0.9999998 of transformers'. Equalized at
+α 0.6 it gives the f32 build's bits. The equalized q8_0 emulation, paired
+against pinfer's own equalized q8_0 file (fp32 K/V, the +0.0013 row above),
+is +0.0004 ± 0.0003, t +1.27. Same harness, sequences, masks and MLM head as
+above, paired against the emulated f32:
+
+| build (body / table / α) | Δ nll vs f32 | t | Δ vs q8_0 eq, paired | t | word-initial <0.99 | the rest <0.99 |
+|---|---|---|---|---|---|---|
+| q8_0 / q8_0 / 0.6 (pinfer's B, emulated) | +0.0017 ± 0.0004 | +4.05 | | | 0.12% | 0.64% |
+| q8_0 / PK_Q8R / 0.6 | +0.0019 ± 0.0005 | +4.09 | +0.0002 ± 0.0004 | +0.35 | 0.14% | 0.67% |
+| PK_Q8 / PK_Q8R / 0.6 (the design's B) | +0.0064 ± 0.0007 | +8.68 | +0.0047 ± 0.0008 | +5.91 | 0.22% | 1.10% |
+| PK_Q8 / PK_Q8R / none | +0.0055 ± 0.0007 | +8.04 | +0.0038 ± 0.0008 | +4.85 | 0.21% | 0.95% |
+| PK_Q8 / q8_0 / 0.6 | +0.0054 ± 0.0007 | +7.55 | +0.0037 ± 0.0007 | +4.93 | 0.20% | 1.05% |
+| PK_Q8 / PK_Q8R / 0.3, 0.35, 0.5 | +0.0035, +0.0039, +0.0040 | +5.87, +6.60, +6.16 | +0.0018, +0.0022, +0.0023 | +2.56, +3.18, +3.12 | 0.17-0.21% | 0.88-0.95% |
+| **PK_Q8 / PK_Q8R / 0.4** | **+0.0032 ± 0.0006** | **+5.44** | **+0.0015 ± 0.0007** | **+2.20** | **0.15%** | **0.92%** |
+| PK_Q8 / q8_0 / 0.4 | +0.0031 ± 0.0006 | +5.63 | +0.0014 ± 0.0006 | +2.24 | 0.20% | 0.90% |
+| PK_Q8, w_down q8_0 / PK_Q8R / 0.6 | +0.0031 ± 0.0005 | +5.97 | +0.0014 ± 0.0006 | +2.50 | 0.14% | 0.82% |
+| the same at 0.4 | +0.0034 ± 0.0005 | +6.39 | +0.0017 ± 0.0006 | +2.73 | 0.19% | 0.81% |
+
+The per-row table holds. PK_Q8R against q8_0's per-32 table is +0.0002,
+t +0.35, on the q8_0 body, and +0.0001, t +0.17, on the α 0.4 per-row body.
+
+The per-row body does not hold at the converter's α. At 0.6 it costs nearly
+four times what q8_0 does, and more than no equalization at all. The fold
+multiplies layer 11's w_down column 106 by 512 and layer 18's column 370 by
+256. A per-32 scale confines that column to its own block. A per-row scale
+lets it set the step of the whole row, and the rest of the row loses its
+precision. At α 0.4, which moves less of the outlier into the weights, the
+per-row body comes to +0.0015 ± 0.0007 over q8_0, t +2.20. The curve is as
+jagged as q8_0's (0.3 to 0.5 spans +0.0032 to +0.0040), so 0.4 is a draw
+and not an optimum. The remaining gap is not in one matrix. w_down alone
+per 32 helps at α 0.6, which is where the fold made it wide, and does not
+help at 0.4 (+0.0034). A block-scaled kernel for w_down only would not
+recover it.
+
+On the tagger it reads the same way (~/pktito-speakernames,
+runs/2026-11-19-ft0-fomc, equalization recalibrated on that checkpoint with
+tests/mmbertcalib.py: D l11 ch106 13,804, l18 ch370 5,924). Argmax flips
+against transformers fp32 are counted as that repo's eval/quant_eval.py
+counts them: span over labelled words, relation over words in a gold span.
+Two held-out texts were used, 200 of train/data.py's chunks each. Hansard
+(seed 0) was neither trained on nor scored before. Supreme Court chunks
+(seed 1) were not trained on, and mostly differ from the seed-0 draw already
+scored. head.dense is PK_Q8 in the pktito rows, as the design has it, and
+f32 in q8_0's, as pinfer's converter writes it:
+
+| build | Hansard span flips / 72,679 | max logit diff | Supreme Court span flips / 71,563 | relation flips / 663 | max logit diff |
+|---|---|---|---|---|---|
+| f32 emulation | 0 | 0.002 | 0 | 0 | 0.003 |
+| q8_0 / q8_0 / 0.6 | 3 | 4.99 | 7 | 10 | 6.16 |
+| PK_Q8 / PK_Q8R / 0.4 | 3 | 6.79 | 15 | 12 | 8.89 |
+| PK_Q8 / PK_Q8R / 0.6 | 2 | 12.10 | 18 | 17 | 8.57 |
+
+(Hansard's 200 chunks hold only 14 words in a gold span, so relations go
+unmeasured there. On Hansard, head.dense in f32 rather than PK_Q8 is 2
+flips and 6.56 at α 0.4. Unequalized PK_Q8 is 2 flips and 8.78.) Per-row
+flips about twice as many labels as q8_0 where the model is unsure. That is
+still 0.02% of words, and too few flips to rank the two on their own.
+
+So per-row is close to B but measurably worse. Retuned to α 0.4, per-row
+closes two thirds of its gap to q8_0. Paired directly against q8_0 at α 0.6
+on the same masks, it is +0.0015 ± 0.0007 (95% CI +0.0002 to +0.0028), t
++2.20. Against the per-token nll of pinfer's own equalized q8_0 file it is
++0.0019 ± 0.0007, t +2.90. That is about +0.15% nll and twice the span flips
+where the model is unsure. Matching the B that was measured needs a
+block-scaled weight kernel across the whole body, not only w_down. Whether a
+gap that small is worth such a kernel is for the fine-tune's paired F1 to
+say. A per-row file should take α 0.4, the measured best here, not the
+converter's 0.6 for q8_0. The table is fine per row. The
+emulation is pktito's contract for the products and the table only. Its
+LayerNorms, softmax and GELU are numpy's float32 rather than pktito's
+16-lane sums and its own exp, and they are held to fp32 rounding, not bit
+for bit. Its fmaf is a float64 multiply-add rounded once to f32, which
+differs from a true fmaf only on a double-rounding tie, about once in 2^29
+operations. Activations are quantized in blocks of 32 for every matrix. A
+pktito build that takes a whole row as the block for any of them would do
+worse than this.
+
 ### A quantiser of our own, and what it changes
 
 The section above ended by saying rule 3 wanted replacing, and the case for a
