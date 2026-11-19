@@ -992,6 +992,33 @@ the edit is older than the snapshot. Taking the snapshot on Qwen3.5-0.8B,
 whose 18 delta-rule states are 18.9 MB, costs 0.5 ms. Greedy answers are the
 same as with `--no-cache`.
 
+**A new conversation under the same system turn keeps it.** A client that
+asks many separate questions under one system prompt diverges right after it,
+which is before the snapshot above. A full-attention file rewinds there for
+free; one with window layers, conv carries or delta states cannot, so the
+server keeps a second snapshot at the end of the system turn (the system
+message, and the tool block when there are tools), with the tokens it covers,
+and restores whichever of the two is deeper and still this prompt's. It is
+taken again only when the system turn changes. Twenty requests under one
+616-token system turn, each with a different question, on the desktop
+(9950X, all cores):
+
+| file | user turns | reused, before → after | prefill, before → after |
+|---|---|---|---|
+| Gemma 4 E4B | ~600 tokens each | 0 → 11419 of 25155 | 53.0 s → 31.3 s |
+| Gemma 4 E4B | a short question | 11566 → 11566 of 12333 | 3.9 s → 3.9 s |
+| Qwen3.5-2B | ~600 tokens each | 0 → 11400 of 25237 | 20.3 s → 11.7 s |
+| Qwen3.5-2B | a short question | 0 → 11400 of 12393 | 10.1 s → 1.7 s |
+
+A window ring keeps one prefill chunk of slack (128 positions on avx2), so
+Gemma rewinds past a short question and its answer for free and needed no
+snapshot there; a question longer than that overwrote the system turn.
+The second snapshot is the size of the first: 26.2 MB on Gemma 4 E4B, 7.9 MB
+on E2B, 20.2 MB on Qwen3.5-0.8B and 2B, 27.5 MB on Spark-X2.5-1.7B, 0.08 MB
+on LFM2.5-350M, and none on a file of full attention alone, which does not
+need it. Answers and logprobs are the same bits as with `--no-cache`
+(`tests/detcheck.py`, in `make check`).
+
 **Connections.** One thread and `poll()`: up to 16 clients, 1 MB per request
 (on a file that takes images, room for one picture's file or eight PPMs at
 the encoder's budget on top: 17.8 MB at the smallest picture cap, 68.2 MB at
@@ -1630,9 +1657,9 @@ string value an added token (`</tool_call>`) is the text it spells, because
 the model writes it that way; the stop token never is, so a value cannot
 contain `<|im_end|>` on Qwen3.5. The mask costs 303 µs a step on Qwen3.5's
 vocabulary, 3.3% of 0.8B's decode step on the desktop (`tests/toolcheck
---cost`), and only while a call is being written. With tools the cache
-snapshot sits at the end of the system turn, so a new conversation under the
-same tools keeps the tool block (360 of 378 tokens on Qwen3.5-0.8B) and an
+--cost`), and only while a call is being written. The tool block is part of
+the system turn the server snapshots (Talking to it), so a new conversation
+under the same tools keeps the tool block (360 of 378 tokens on Qwen3.5-0.8B) and an
 agent's next request keeps everything up to its new result - where the
 template replays the call as the model wrote it, which LFM2.5-350M and
 1.2B (`"` written, `'` replayed), MiniCPM5-1B, SmolLM3 and the families that

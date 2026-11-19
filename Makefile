@@ -1132,7 +1132,12 @@ check-tools: check-toolcheck pinfer
 # while kcheck passed (backend/neon-dp/CLIMB.md, 2026-10-27). The twenty
 # logits runs take 20 s on the desktop and 48 s on a Pi 5, Qwen3.5's 8 and 29
 # of them.
-DET_MODELS := smollm2-135m.pnf granite-4.0-350m.pnf qwen3.5-0.8b.pnf
+# Every one of them, and LFM2.5-350M for its conv carries, also takes the
+# server's stem snapshot through new questions under one system turn and a
+# conversation between them, against --no-cache (2.5 s for LFM2.5-350M and
+# 6.1 s for Qwen3.5-0.8B on 4 of the desktop's cores).
+DET_MODELS  := smollm2-135m.pnf granite-4.0-350m.pnf qwen3.5-0.8b.pnf
+STEM_MODELS := lfm2.5-350m.pnf
 
 check-det: pinfer
 	@set -e; have=""; \
@@ -1140,6 +1145,10 @@ check-det: pinfer
 	  [ -f "$(MODELS)/$$f" ] && have="$$have $(MODELS)/$$f"; \
 	done; \
 	if [ -z "$$have" ]; then echo "check: no model in $(MODELS) for check-det - skipping"; exit 0; fi; \
+	have="$$have --stem"; \
+	for f in $(STEM_MODELS); do \
+	  [ -f "$(MODELS)/$$f" ] && have="$$have $(MODELS)/$$f"; \
+	done; \
 	if command -v python3 >/dev/null 2>&1; then python3 tests/detcheck.py ./pinfer $$have; \
 	else echo "check-det: no python3 - skipping tests/detcheck.py"; fi
 

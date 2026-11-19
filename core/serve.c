@@ -101,6 +101,13 @@ typedef struct {
     int       prev_n, prev_cap;
     pn_snap  *snap;
     int       snap_pos, snap_ok;
+    /* `stem` is the state at the end of a system turn, and stem_tok[0..stem_n)
+     * the tokens it was taken over: those of the last request that had one,
+     * which need not be `prev`'s. stem_n is 0 while none is held. NULL on a
+     * file whose snapshot holds nothing, which rewinds anywhere instead. */
+    pn_snap  *stem;
+    int32_t  *stem_tok;
+    int       stem_n;
     /* An adapter changes the arithmetic of every position, so a request whose
      * adapter set differs from the one the cache was filled under reuses
      * nothing. NULL means the request named none. */
@@ -579,22 +586,35 @@ static float *prefill_echo(server *sv, const int32_t *toks, int n, int k, lpacc 
  *   p == prev_n   the new prompt extends what is there: forward the tail.
  *   rewind to p   every layer is full attention, so moving `pos` back is the
  *                 whole of the rewind and nothing has to be copied.
- *   snapshot      p is at or past where the last snapshot was taken: put the
- *                 conv carries, delta states and window rings back as they
- *                 were there and forward from that position.
- *   reset         the divergence is older than the snapshot: start over.
+ *   snapshot      put the conv carries, delta states and window rings back
+ *                 as they were at a snapshot and forward from its position.
+ *                 Of the two below, the deeper one that is at or below p and
+ *                 whose own tokens are this prompt's.
+ *   reset         the divergence is older than either snapshot: start over.
  *
- * The rewind is tried before the snapshot because where it applies it is both
- * free and never further back.
+ * The rewind is tried before a snapshot because where it applies it is both
+ * free and never further back. A snapshot has to be at or below p even when
+ * its own tokens match: it holds no full-attention KV, and the context's is
+ * only this prompt's below p.
  *
- * `snap_at` is where the caller wants the new snapshot: for a chat prompt,
- * just before the generation prompt, which is the part of this request the
- * next one replaces with the answer (`<|im_start|>assistant`, and on Qwen3.5
- * an empty think block after it). A snapshot taken at the very end of the
- * prompt could never be restored - one token always has to be forwarded to
- * produce logits, so p is capped at n-1 - and on a template that puts
- * anything after the assistant header it would be several tokens too late.
- * The price is re-forwarding those few positions on a hit.
+ * There are two snapshots, because two kinds of request follow each other.
+ *
+ * The turn snapshot, `snap_at`, is for a chat continuing its own
+ * conversation: just before the generation prompt, which is the part of this
+ * request the next one replaces with the answer (`<|im_start|>assistant`, and
+ * on Qwen3.5 an empty think block after it). A snapshot taken at the very end
+ * of the prompt could never be restored - one token always has to be
+ * forwarded to produce logits, so p is capped at n-1 - and on a template that
+ * puts anything after the assistant header it would be several tokens too
+ * late. The price is re-forwarding those few positions on a hit.
+ *
+ * The stem snapshot, `stem_at`, is for a new conversation under the same
+ * system turn (the system message, and the tool block when there are tools):
+ * the turn snapshot is past where two such requests diverge, so on a file
+ * that cannot rewind that far - a window ring overwritten, a conv carry or a
+ * delta state - every one of them would start over. It is kept with its own
+ * tokens, since it may be from an older request than `prev`, and taken again
+ * only when they change: a snapshot is a copy of every ring and state.
  *
  * Images. Tokens cannot say whether two prompts agree where a picture is:
  * every image is a run of the same pad token, so two different pictures of
@@ -625,8 +645,8 @@ static int image_prefix(const pn_ctx *c, const prompt_images *pi, int p) {
     }
 }
 
-static int prefix_prefill(server *sv, pn_gen *g, const int32_t *toks, int n, int snap_at,
-                          const prompt_images *pi) {
+static int prefix_prefill(server *sv, pn_gen *g, const int32_t *toks, int n, int stem_at,
+                          int snap_at, const prompt_images *pi) {
     pn_ctx *c = sv->c;
     if (!sv->reuse) {
         pn_ctx_reset(c);
@@ -640,13 +660,20 @@ static int prefix_prefill(server *sv, pn_gen *g, const int32_t *toks, int n, int
         while (p < cap && p < sv->prev_n && sv->prev[p] == toks[p]) p++;
     p = image_prefix(c, pi, p);
 
+    /* each snapshot's position if it may be restored here, else -1 */
+    int turn = sv->snap_ok && sv->snap_pos <= p ? sv->snap_pos : -1;
+    int stem = sv->stem_n && sv->stem_n <= p
+               && !memcmp(sv->stem_tok, toks, (size_t)sv->stem_n * sizeof *toks) ? sv->stem_n : -1;
     if (p && p == sv->prev_n)                          /* extends the context */
         ;
     else if (p && pn_ctx_rewind(c, (uint32_t)p))                   /* no copy */
         ;
-    else if (sv->snap_ok && p >= sv->snap_pos) {
+    else if (turn >= 0 && turn >= stem) {
         pn_snap_restore(c, sv->snap);
-        p = sv->snap_pos;
+        p = turn;
+    } else if (stem >= 0) {
+        pn_snap_restore(c, sv->stem);
+        p = stem;
     } else {
         pn_ctx_reset(c);
         p = 0;
@@ -655,8 +682,17 @@ static int prefix_prefill(server *sv, pn_gen *g, const int32_t *toks, int n, int
     for (int j = 0; j < pi->n; j++)
         if (pi->at[j] + pi->e[j]->n > (uint32_t)p) pn_ctx_add_image(c, pi->at[j], pi->e[j]);
 
-    int s = p > snap_at ? p : snap_at;     /* never behind where we start */
-    if (s > p) pn_gen_prompt(g, toks + p, s - p);
+    int at = p;                                        /* where the forward is */
+    if (stem_at >= at && stem_at > 0 && sv->stem
+        && (sv->stem_n != stem_at || memcmp(sv->stem_tok, toks, (size_t)stem_at * sizeof *toks))) {
+        if (stem_at > at) pn_gen_prompt(g, toks + at, stem_at - at);
+        pn_snap_take(sv->stem, c);
+        memcpy(sv->stem_tok, toks, (size_t)stem_at * sizeof *toks);
+        sv->stem_n = stem_at;
+        at = stem_at;
+    }
+    int s = at > snap_at ? at : snap_at;     /* never behind where we start */
+    if (s > at) pn_gen_prompt(g, toks + at, s - at);
     pn_snap_take(sv->snap, c);
     sv->snap_pos = s;
     sv->snap_ok = 1;
@@ -672,7 +708,7 @@ static void cache_prompt(server *sv, const int32_t *toks, int n) {
 
 /* An adapter set that differs from the one the cache was filled under makes
  * every cached position wrong, so it is a miss like any other. */
-static void cache_drop(server *sv) { sv->prev_n = 0; sv->snap_ok = 0; }
+static void cache_drop(server *sv) { sv->prev_n = 0; sv->snap_ok = 0; sv->stem_n = 0; }
 
 /* The rows for one image_url, a small page enlarged as `job` enlarges one
  * where it is a page task (pn_ocr_page_edge and pn_ocr_page_scale), else at
@@ -1033,6 +1069,10 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
     /* An OpenAI client resends the whole transcript every time, which is why
      * the context is kept between requests: see `prefix_prefill`. */
     pn_chat *ch = NULL;
+    /* the system part alone, rendered for `stem_at` below; stem_sys says the
+     * first message went into it */
+    pn_chat *sys = NULL;
+    int stem_sys = 0;
     const char *text;
     const char *urls[MAX_IMG];          /* the image parts, in prompt order */
     int n_urls = 0;
@@ -1048,6 +1088,17 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
             pn_dumps(&ts, &d, tools);
             pn_chat_set_tools(ch, ts.p);
             pn_str_free(&ts);
+        }
+        if (sv->stem) {
+            sys = pn_chat_new(m->chat_id);
+            pn_chat_set_thinking(sys, r.thinking);
+            pn_chat_set_effort(sys, r.effort);
+            if (tools) {
+                pn_str ts = {0};
+                pn_dumps(&ts, &d, tools);
+                pn_chat_set_tools(sys, ts.p);
+                pn_str_free(&ts);
+            }
         }
         pn_json_node *msgs = pn_json_get(&d, root, "messages");
         /* The schema goes on the last user turn rather than in a system turn
@@ -1108,6 +1159,12 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
                     sb_json(&body, &d, r.schema);
                 }
                 pn_chat_add(ch, role, body.p ? body.p : "");
+                /* a system turn with a picture in it is left to the turn
+                 * snapshot: the stem's tokens could not tell two apart */
+                if (sys && i == msgs->first && !strcmp(role, "system") && !nu) {
+                    pn_chat_add(sys, role, body.p ? body.p : "");
+                    stem_sys = 1;
+                }
                 sb_free(&body);
                 pn_chat_add_tool_fields(ch, &d, &d.nodes[i]);
             }
@@ -1146,6 +1203,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         for (char *q = img_why; *q; q++) if (*q == '"' || *q == '\\' || (unsigned char)*q < 0x20) *q = '?';
         send_error(fd, "400 Bad Request", NULL, bad);
         if (ch) pn_chat_free(ch);
+        if (sys) pn_chat_free(sys);
         pn_tool_mode_free(tm);
         pn_json_free(&d);
         return;
@@ -1177,6 +1235,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         send_error(fd, "400 Bad Request", NULL, bad);
         free(toks);
         if (ch) pn_chat_free(ch);
+        if (sys) pn_chat_free(sys);
         pn_tool_mode_free(tm);
         pn_json_free(&d);
         return;
@@ -1211,6 +1270,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
                                      : "lora: cannot load that .pna");
         free(toks);
         if (ch) pn_chat_free(ch);
+        if (sys) pn_chat_free(sys);
         pn_tool_mode_free(tm);
         pn_json_free(&d);
         return;
@@ -1232,28 +1292,21 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
         if (hn > 0) hn += widen;
         if (hn > 0 && hn < snap_at) snap_at = hn;
     }
-    /* With tools the snapshot goes at the end of the system turn instead,
-     * which is where the tool block ends. An agent's next request extends
-     * this one and needs no snapshot; a new conversation under the same
-     * tools shares only the block, and on a model that cannot rewind
-     * (Qwen3.5's delta state) the block is a few hundred tokens of prefill
-     * that would otherwise be paid again (README, "Tool calls"). */
-    if (ch && tm && sv->reuse) {
-        pn_chat *sys = pn_chat_new(m->chat_id);
-        pn_str ts = {0};
-        pn_dumps(&ts, &d, tools);
-        pn_chat_set_tools(sys, ts.p);
-        pn_str_free(&ts);
-        pn_json_node *msgs = pn_json_get(&d, root, "messages");
-        pn_json_node *m0 = msgs && msgs->kind == PNJ_ARR ? pn_json_at(&d, msgs, 0) : NULL;
-        if (m0 && !strcmp(pn_json_str(&d, m0, "role", ""), "system"))
-            pn_chat_add(sys, "system", pn_json_str(&d, m0, "content", ""));
+    /* Where the stem snapshot goes: the end of the system turn, which a new
+     * conversation under the same system message and tools shares with this
+     * one. Rendered on its own, and only where that is a token prefix of the
+     * whole prompt, which a template need not make it; never past a picture,
+     * since the stem's tokens are all it is matched on. */
+    int stem_at = 0;
+    if (sys && (tools || stem_sys)) {
         int32_t *head = pn_alloc((size_t)max_in * sizeof(int32_t));
         int hn = pn_tok_encode(m->tok, pn_chat_render(sys, 0), bos, head, max_in);
-        if (hn > 0 && hn < snap_at && !memcmp(head, toks, (size_t)hn * sizeof *head)) snap_at = hn;
+        if (hn > 0 && hn <= snap_at && (pi.n == 0 || pi.at[0] >= (uint32_t)hn)
+            && !memcmp(head, toks, (size_t)hn * sizeof *head))
+            stem_at = hn;
         free(head);
-        pn_chat_free(sys);
     }
+    if (sys) pn_chat_free(sys);
     if (snap_at < 0) snap_at = 0;
 
     pn_sampler *s = pn_sampler_new(&r.sc, m->vocab);
@@ -1311,7 +1364,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
                                   * are still a prefix the next request may
                                   * extend or rewind into */
     } else {
-        kept = prefix_prefill(sv, g, toks, n, snap_at, &pi);
+        kept = prefix_prefill(sv, g, toks, n, stem_at, snap_at, &pi);
     }
     cache_prompt(sv, toks, n);
     /* The drafter looks for repeats in everything the context holds, which
@@ -2686,7 +2739,21 @@ int pn_serve_main(int argc, char **argv) {
      * light snapshot cannot rewind; it is taken once per request, and the
      * head's sketch leaves room for it (core/head.c) */
     sv.snap = pn_snap_new(c, 1);
-    pn_head_hold(c, PN_HOLD_SNAP, pn_snap_bytes(sv.snap));
+    uint64_t held = pn_snap_bytes(sv.snap);
+    /* The stem snapshot (prefix_prefill) is a second one of the same size,
+     * and a file whose snapshot holds nothing has no use for it: every layer
+     * is full attention, so it rewinds to any position for free. pn_snap_bytes
+     * on this tree: 0 for SmolLM2, Llama 3.2 and Granite 4.0-350M; 0.08 MB
+     * for LFM2.5-350M and 0.16 MB for 1.2B (conv carries); 7.9 MB for Gemma 4
+     * E2B and 26.2 MB for E4B, 27.5 MB for Spark-X2.5-1.7B (window rings);
+     * 20.2 MB for Qwen3.5-0.8B and 2B (delta states). Its tokens are 4 bytes
+     * a position of the context beside it, 41 KB at E4B's 10240. */
+    if (reuse && held) {
+        sv.stem = pn_snap_new(c, 1);
+        sv.stem_tok = pn_alloc((size_t)c->max_ctx * sizeof(int32_t));
+        held += pn_snap_bytes(sv.stem);
+    }
+    pn_head_hold(c, PN_HOLD_SNAP, held);
     for (int i = 0; i < MAX_CONN; i++) sv.cn[i].fd = -1;
     /* What a request may carry. Text is held to a megabyte. A picture comes
      * base64'd, four bytes for every three, and a chat client resends every
