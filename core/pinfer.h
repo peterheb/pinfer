@@ -834,7 +834,7 @@ void   pn_head_plan(pn_ctx *c);
 void   pn_head_reach(pn_ctx *c, uint32_t rows);
 /* What a user of the context holds beside it, at its most, so that the
  * sketch leaves room for it: a generator's rows of logits and its drafter's
- * copy of the state (core/generate.c), a server's snapshot (core/serve.c).
+ * copy of the state (core/generate.c), a server's two snapshots (core/serve.c).
  * Each says so before it holds it. */
 enum { PN_HOLD_GEN, PN_HOLD_SNAP, PN_HOLD_N };
 void   pn_head_hold(pn_ctx *c, int what, uint64_t bytes);

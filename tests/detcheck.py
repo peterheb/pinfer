@@ -1,6 +1,6 @@
 """The same request twice gives the same bits, on whatever backend `make` built.
 
-    python3 tests/detcheck.py ./pinfer models/granite-4.0-350m.pnf [...]
+    python3 tests/detcheck.py ./pinfer models/granite-4.0-350m.pnf [...] [--stem model ...]
 
 Per model:
 
@@ -21,6 +21,12 @@ Per model:
     near the start, its last words inside a long chunk. Every token and top-5
     logprob of the three A answers must agree, and of the two B answers, and
     the warm A must have reused the cache, or it tested nothing.
+  - `pinfer serve` with and without --no-cache, nine requests each: new
+    questions under one system turn, a conversation under it carrying on
+    between them, one with no system turn, and a completion's full_logits.
+    Both must give the same bits, and the new questions must keep the system
+    turn, which the server's stem snapshot is for (stem_runs). The files
+    after --stem get this step alone.
     The B requests are there because the template decides how a cold prompt
     is cut (serve forwards the generation prompt after its snapshot point on
     its own), and where that tail is one token, cold and warm both forward the
@@ -210,14 +216,128 @@ def serve_runs(pinfer, model):
           % (model, kept_warm[0], kept_warm[1], kept_b[0], kept_b[1], len(a1), partial))
 
 
+# The stem snapshot (core/serve.c, prefix_prefill): one-shot questions under
+# one system turn, a conversation under it that carries on between them, a
+# request with no system turn, and a completion with full_logits. The same
+# requests to a server with --no-cache must get the same bits back: every
+# token and top-5 logprob, and every logit of the completion. The second and
+# later one-shot questions must also keep a prefix, which on a file that
+# cannot rewind past its turn snapshot (Qwen3.5's delta states, LFM2.5's conv
+# carries) only the stem gives them: before it, both kept 0.
+SYSTEM = ("You are the help desk assistant for a small public library in a mountain town. "
+          "Answer in one or two plain sentences. The library opens at nine in the morning "
+          "and closes at six in the evening, except on Sundays, when it is closed all day. "
+          "Members may borrow up to eight books at once for three weeks, and renew each one "
+          "twice unless someone else has reserved it. Late books cost ten cents a day. The "
+          "reading room on the second floor is quiet and has power sockets at every desk. "
+          "Children's story time is on Wednesday afternoons at four. If you do not know "
+          "the answer, say so and suggest asking at the front desk.")
+ONE_SHOT = ["When does the library open on Saturday?", "How many books can I borrow?",
+            "Is there somewhere quiet to work with a laptop?", "What does a late book cost?"]
+CONV = ["Hello, I just moved to town.", "Can my daughter come to story time?",
+        "And what day is it on again?"]
+
+
+def chat_body(msgs):
+    return {"model": "x", "messages": msgs, "temperature": 0, "max_tokens": 10,
+            "logprobs": True, "top_logprobs": 5, "stream": False}
+
+
+def stem_sequence():
+    """(path, body) for each request, in order."""
+    sys_msg = {"role": "system", "content": SYSTEM}
+    conv = [sys_msg]
+    seq = []
+
+    def turn(i):
+        conv.append({"role": "user", "content": CONV[i]})
+        seq.append(("/v1/chat/completions", chat_body(list(conv))))
+        conv.append({"role": "assistant", "content": "Welcome! Happy to help with that."})
+
+    turn(0)
+    seq.append(("/v1/chat/completions", chat_body([sys_msg, {"role": "user", "content": ONE_SHOT[0]}])))
+    seq.append(("/v1/chat/completions", chat_body([sys_msg, {"role": "user", "content": ONE_SHOT[1]}])))
+    turn(1)
+    seq.append(("/v1/chat/completions", chat_body([sys_msg, {"role": "user", "content": ONE_SHOT[2]}])))
+    turn(2)
+    seq.append(("/v1/chat/completions", chat_body([{"role": "user", "content": ONE_SHOT[3]}])))
+    seq.append(("/v1/chat/completions", chat_body([sys_msg, {"role": "user", "content": ONE_SHOT[3]}])))
+    seq.append(("/v1/completions", {"prompt": SYSTEM + "\nQ: " + ONE_SHOT[0] + "\nA:",
+                                    "max_tokens": 1, "temperature": 0, "full_logits": True}))
+    return seq
+
+
+# the one-shot questions after the first, which share only the system turn
+# with the request before them
+STEM_HITS = (2, 4)
+
+
+def stem_server(pinfer, model, extra):
+    port = free_port()
+    url = "http://127.0.0.1:%d" % port
+    fd, errpath = tempfile.mkstemp(suffix=".log")
+    err = os.fdopen(fd, "w")
+    srv = subprocess.Popen([pinfer, "serve", model, "--port", str(port), "--no-warm"] + extra,
+                           stdout=subprocess.DEVNULL, stderr=err)
+    out, kepts = [], []
+    try:
+        for _ in range(600):
+            try:
+                urllib.request.urlopen(url + "/health", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+        seq = stem_sequence()
+        for path, body in seq:
+            r = urllib.request.Request(url + path, data=json.dumps(body).encode(),
+                                       headers={"Content-Type": "application/json"})
+            out.append(json.loads(urllib.request.urlopen(r, timeout=900).read()))
+        kepts = [kept(errpath, i + 1) for i in range(len(seq))]
+    finally:
+        srv.terminate()
+        srv.wait()
+        err.close()
+        os.unlink(errpath)
+    return out, kepts
+
+
+def stem_runs(pinfer, model):
+    t0 = time.time()
+    warm, kw = stem_server(pinfer, model, [])
+    cold, _ = stem_server(pinfer, model, ["--no-cache"])
+    for i, (a, b) in enumerate(zip(warm, cold)):
+        if "full_logits" in a:
+            x, y = a["full_logits"], b["full_logits"]
+        else:
+            x, y = a["choices"][0]["logprobs"]["content"], b["choices"][0]["logprobs"]["content"]
+        if x != y:
+            fail(model + " stem", "request %d differs with and without --no-cache" % (i + 1))
+            return
+    for i in STEM_HITS:
+        if kw[i][0] == 0:
+            fail(model + " stem", "request %d, a new question under the same system turn, kept 0"
+                 " of %d tokens" % (i + 1, kw[i][1]))
+            return
+    print("ok   %s: %d requests under one system turn, a conversation between them, agree with"
+          " --no-cache to the bit (logprobs, and a completion's %d logits); kept per request %s"
+          " (%.1f s)" % (model, len(warm), len(warm[-1]["full_logits"]),
+                         " ".join("%d/%d" % k for k in kw), time.time() - t0))
+
+
 def main():
     pinfer = sys.argv[1]
+    stem_only = False
     for m in sys.argv[2:]:
+        if m == "--stem":          # the files after it get stem_runs alone
+            stem_only = True
+            continue
         if not os.path.exists(m):
             print("skip %s: not here" % m)
             continue
-        logits_runs(pinfer, m)
-        serve_runs(pinfer, m)
+        if not stem_only:
+            logits_runs(pinfer, m)
+            serve_runs(pinfer, m)
+        stem_runs(pinfer, m)
     print("%s: %d failures" % ("FAIL" if bad else "ok", bad))
     return 1 if bad else 0
 
