@@ -5854,6 +5854,35 @@ decodes at 6.7 tok/s on pi5a against 8.1. The matrix is worth 3.04% at
 four bits (t 16.99, the scale search alone against `q4_k`+im). `q4_1`
 costs 11%.
 
+**On a task the gain is not there (2026-11-24).** gBench 0.5.0.post1's
+GSM8K, all 1319 problems: lm-eval's `gsm8k_cot`, 8-shot as chat turns,
+greedy, 256 tokens. It was run against `pinfer serve` (tree 780eea6, avx2,
+the 9950X, `-t 8` each), once with the shipped `q4_k`+im file and once
+with the `q8_0` build, and paired by problem. Every request got its reply.
+
+| filter | `q4_k`+im | `q8_0` | only `q4_k`+im right / only `q8_0` | McNemar p |
+|---|---|---|---|---|
+| strict (`The answer is N.`), the headline | 55.19% (52.5–57.9) | 54.06% (51.4–56.7) | 119 / 104 | 0.35 |
+| flexible (the last number) | 67.32% (64.7–69.8) | 70.13% (67.6–72.5) | 80 / 117 | 0.010 |
+
+The strict filter shows no difference. The flexible one, which reads the
+arithmetic rather than the format, has `q8_0` 2.8 points ahead (95% CI
+0.7–4.9). Truncation is not the cause: over the 1230 problems neither arm
+cut at 256, it is 69 / 104 (p 0.0095). The two arms trade places on format,
+not on sums. `q4_k`+im writes the exact phrase more often, with 327 strict
+misses against 430, and 78 of its 119 strict-only wins are `q8_0` answers
+with the phrase missing. The nll gain on the brief does not become a task
+gain here, and the shipped file is somewhat weaker at arithmetic.
+
+On the Golden Set the two arms score the same: 13 of the 14 cases that
+apply pass. The four chat-template cases pass, and so do both tool calls,
+so the template and the tool-call parser hold. `two_rivers_zurich` fails
+on both arms, because the model answers "Limmat and Aare" where the case
+wants the Sihl. `code_canonical` needs bubblewrap, which this WSL host
+blocks, so it was scored offline with gBench's own extraction and
+assertions, and it passed on both. The raw outputs and the scripts are in
+`~/pinfer-models/tmp/gbench/` on the desktop.
+
 ### The fold and the K-quants: a bug the first fleet run found
 
 The fleet run's first model, Granite 4.0-1b at `--type q4_k`, came back at
