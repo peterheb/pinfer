@@ -378,6 +378,28 @@ COHERE_CASES = [
         {"role": "user", "content": "Bye"}]),
 ]
 
+# Aion's Jinja writes a system message after the first as a turn of its own,
+# and leaves it out when it is blank once trimmed; nothing else is trimmed,
+# and its role tokens take the whitespace after them (rstrip), so a user
+# turn that opens with spaces tokenizes as one that does not.
+AION_CASES = [
+    ("a later system turn", [
+        {"role": "user", "content": "What is 6 x 7?"},
+        {"role": "assistant", "content": "42."},
+        {"role": "system", "content": "Answer in French from now on."},
+        {"role": "user", "content": "And 6 x 8?"}]),
+    ("a blank later system turn", [
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "content": "Hi."},
+        {"role": "system", "content": "  \n "},
+        {"role": "user", "content": "Bye"}]),
+    ("whitespace after the role tokens", [
+        {"role": "system", "content": "  Be brief.  "},
+        {"role": "user", "content": "   leading spaces\n\n"},
+        {"role": "assistant", "content": "\n Hi.\n"},
+        {"role": "user", "content": "\tAnd now?"}]),
+]
+
 
 class Reference:
     """The checkpoint's own rendering and its own ids.
@@ -577,6 +599,9 @@ def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False, effort=None, r
             todo.append((name, msgs, effort, None))
     if ref.reads("<|CHATBOT_TOKEN|>") and n_cases <= 0:
         for name, msgs in COHERE_CASES:
+            todo.append((name, msgs, effort, None))
+    if ref.reads("<|tool_response|>") and ref.reads("Knowledge cutoff: ") and n_cases <= 0:
+        for name, msgs in AION_CASES:
             todo.append((name, msgs, effort, None))
     if effort is None and think and ref.reads("reasoning_effort"):
         for name, msgs in cases()[:3]:

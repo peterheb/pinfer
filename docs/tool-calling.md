@@ -76,6 +76,7 @@ how many ids one tool (llmprobe's `get_weather`) adds to the prompt.
 | LFM3 | system turn, after its text and a blank line: `<tools>`, one `tojson` line per tool (the function object, not OpenAI's wrapper; a `defer_loading` tool left out), `</tools>` | Qwen3.5's XML with a value that is not a string as JSON (`true`), and every tag an added token, `<tool_call>` 125019 to `</parameter>` 125024 | `<tool_response>\n...\n</tool_response>` in a `tool` turn; results in a row answering one call id share it | yes, a blank line between | +93 ids |
 | SmolLM3 | system turn, `### Tools` + each tool as `tool \| string` - **Python `repr`**, single quotes and `False` | `<tool_call>\n{"name": ..., "arguments": {...}}\n</tool_call>` (Hermes) | a **user** turn, bare | "one or more" | +175 ids |
 | Granite 4.0 | system turn, the tool list wrapped in Hermes instructions | Hermes; `arguments` a string is written verbatim, a mapping `tojson`'d | `<tool_response>` in a user turn, merged | yes | +189 ids |
+| Aion | system turn, after its text: `# Tools`, the whole list as one `tojson` between `<\|tool\|>` and `<\|/tool\|>`, and two lines on the call format | `<\|tool_call\|>{"name": ..., "arguments": {...}}<\|/tool_call\|>`, Hermes' JSON with no newline, `arguments` a string verbatim as Granite's; both markers added tokens (200025, 200026) | `<\|tool_response\|>` + the result in a **user** turn, merged | yes, back to back | +160 ids |
 | Granite 4.2 | system turn, Qwen3.5's block word for word, but each tool is its `function` object with `strict` and `defer_loading` removed | Qwen3.5's XML, with a newline after `</tool_call>` | `<tool_response>` in a user turn | yes | +292 ids |
 | MiniCPM5 | system turn, `# Tools` + `tojson` per tool + guidelines | `<function name="NAME"><param name="K">VALUE</param></function>`, CDATA around a value with `<`, `&` or a newline; `<function` is an added token, `<tool_call>` is in the vocabulary but unused | `<tool_response>` in a user turn | "zero or more" | +235 ids |
 | Llama 3.2 | the **first user turn**, each tool `tojson(indent=4)`; the system turn gains `Environment: ipython` | bare `{"name": NAME, "parameters": {...}}`, no wrapper token | an `ipython` turn; a string content is `tojson`'d again (it is `iterable` to Jinja) | **no**: the Jinja raises on two | +190 ids |
@@ -93,7 +94,7 @@ Four things in that table decide most of the cost:
   Granite `<tool_call>` 100270, SmolLM3 128015, LFM2.5
   `<|tool_call_start|>` 10, Gemma 4 `<|tool_call>` 48, MiniCPM5 `<function`
   18, Spark 130977, K2-0.9B `<ifm|tool_calls>` 64054, LFM3 `<tool_call>`
-  125019. So under
+  125019, Aion `<|tool_call|>` 200025. So under
   `tool_choice: auto` a call starts at an id comparison, exactly as the
   reasoning block does (`core/generate.c`, "reasoning"). Llama 3.2's call is
   recognised only by its answer starting with `{`.
@@ -244,7 +245,7 @@ What differs between families is the frame around keys and values:
 
 | syntax | families | key | value | new to the walker |
 |---|---|---|---|---|
-| JSON object | Granite 4.0, SmolLM3, Llama 3.2, K2 (json) | `"k":` | JSON | nothing |
+| JSON object | Granite 4.0, SmolLM3, Aion, Llama 3.2, K2 (json) | `"k":` | JSON | nothing |
 | tagged parameters | Qwen3.5, Granite 4.2, MiMo, LFM3; Spark, K2 (xml); MiniCPM5 | `<parameter=k>\n`, `<arg_key>k</arg_key><arg_value>`, `<param name="k">` | a string is raw text up to the closing tag; any other type is a JSON literal, and a boolean also `True`/`False` | a raw-text value that ends at a terminator; a key set walked without JSON around it |
 | Python call | LFM2.5 | `k=` between `, ` | Python literal: `'...'` or `"..."` with backslash escapes, `True`/`False`/`None`, numbers; a list or mapping is `tojson`'d, so JSON | single-quoted strings and the capitalised literals in the value automaton |
 | Gemma dict | Gemma 4 | bare `k:` | strings between `<\|"\|>` tokens, else JSON-like with bare keys inside nested objects | a string delimited by a token; bare keys |

@@ -54,6 +54,7 @@ enum {
     PN_PRETOK_GEMMA  = 8,   /* no pre-tokenizer: character-level BPE with byte fallback (Gemma 4) */
     PN_PRETOK_COHERE = 9,   /* Split(\d{1,3}) in threes from a number's end, then o200k's cased alternation (North) */
     PN_PRETOK_METASPACE = 10,/* Gemma's BPE behind Metaspace: a leading U+2581 per piece, split before each (mmBERT) */
+    PN_PRETOK_O200K  = 11,  /* o200k's cased alternation alone, \p{N}{1,3} inside it (Aion) */
     PN_PRETOK_COUNT
 };
 
@@ -78,6 +79,7 @@ enum {
     PN_CHAT_GEMMA4_BOLT  = 16,  /* gemma4 with a model turn's text ahead of its tool calls (Nemotron 3.5 Bolt) */
     PN_CHAT_COHERE       = 17,  /* <BOS_TOKEN>, <|START_OF_TURN_TOKEN|><|USER_TOKEN|> ... <|END_OF_TURN_TOKEN|> (North) */
     PN_CHAT_LFM3         = 18,  /* <|startoftext|> + ChatML, a <think> block on every turn after the last question, tools in <tools> (LFM3) */
+    PN_CHAT_AION         = 19,  /* <|system|> identity, cutoff and date, <|user|> ... <|end|> with nothing between turns (Aion) */
     PN_CHAT_COUNT
 };
 

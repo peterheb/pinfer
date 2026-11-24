@@ -262,7 +262,7 @@ int pn_chat_tools(uint32_t chat_id) {
     case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: case PN_CHAT_GEMMA4: case PN_CHAT_GEMMA4_BOLT:
     case PN_CHAT_CHATML_THINK: case PN_CHAT_CHATML_THINK_ALL: case PN_CHAT_SPARK:
     case PN_CHAT_SPARK26: case PN_CHAT_SMOLLM3: case PN_CHAT_K2: case PN_CHAT_K2_NOBOS:
-    case PN_CHAT_LFM3:
+    case PN_CHAT_LFM3: case PN_CHAT_AION:
         return 1;
     default:
         return 0;
@@ -2047,6 +2047,83 @@ static void render_cohere(pn_chat *c, int gen) {
 }
 
 
+/* ----------------------------------------------------------------- aion -- */
+/*
+ * Aion. Phi's scaffolding, one added token per role and <|end|> after every
+ * turn, with nothing between the turns: "<|user|>Hi<|end|><|assistant|>".
+ * Five details change the ids:
+ *
+ *   - the system turn is unconditional and starts with three lines of the
+ *     template's own: the model's identity, "Knowledge cutoff: 2025-12" and
+ *     "Current date: " in the local time's YYYY-MM-DD (the Jinja's
+ *     strftime_now, as Llama 3.2's date is). A conversation that opens with
+ *     a system message adds a blank line and its text, even an empty one.
+ *   - nothing is trimmed, but a later system message, rendered as a turn of
+ *     its own, is dropped when it is blank.
+ *   - tools go into that system turn after it, as one JSON list between
+ *     <|tool|> and <|/tool|>, ahead of the template's two lines on the call
+ *     format.
+ *   - a call follows the assistant's text with nothing between them, and a
+ *     second follows the first the same way:
+ *     <|tool_call|>{"name": "N", "arguments": A}<|/tool_call|>, A the
+ *     arguments as the client sent them, which is what the Jinja writes for a
+ *     string (Granite's rule, render_granite).
+ *   - results go back in a user turn, each behind <|tool_response|>, a run
+ *     of them in one turn.
+ *
+ * The role tokens and <|end|> take the whitespace after them (rstrip), so
+ * "<|user|>  hi" tokenizes as "<|user|>hi" on both sides. <|end|> is the
+ * eos and closes the assistant's turn as it closes every other.
+ */
+#define AION_IDENTITY "You are Aion Instruct, a large language model trained by Microsoft."
+#define AION_TOOLS_HEAD \
+    "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n" \
+    "The available tools are provided as JSON between <|tool|> and <|/tool|> tokens:\n<|tool|>"
+#define AION_TOOLS_TAIL \
+    "<|/tool|>\n\nFor each function call, respond with a single <|tool_call|>{\"name\": " \
+    "\"<function-name>\", \"arguments\": <json-args>}<|/tool_call|> block.\n"
+
+static void render_aion(pn_chat *c, int gen) {
+    char date[64];
+    time_t now = time(NULL);
+    strftime(date, sizeof date, "\nCurrent date: %Y-%m-%d", localtime(&now));
+    app(c, "<|system|>" AION_IDENTITY "\nKnowledge cutoff: 2025-12");
+    app(c, date);
+    const char *sys = lead_system(c);
+    if (sys) { app(c, "\n\n"); app(c, sys); }
+    if (c->tools) {
+        app(c, AION_TOOLS_HEAD);
+        app_tools_json2(c, "[", ", ");
+        app(c, "]" AION_TOOLS_TAIL);
+    }
+    app(c, "<|end|>");
+    for (int i = sys ? 1 : 0; i < c->n; i++) {
+        const msg *m = &c->msgs[i];
+        if (!strcmp(m->role, "user")) {
+            app(c, "<|user|>"); app(c, m->content); app(c, "<|end|>");
+        } else if (!strcmp(m->role, "assistant")) {
+            app(c, "<|assistant|>"); app(c, m->content);
+            for (int k = 0; k < m->n_calls; k++) {
+                app(c, "<|tool_call|>{\"name\": \"");
+                app(c, m->calls[k].name);
+                app(c, "\", \"arguments\": ");
+                app(c, m->calls[k].args);
+                app(c, "}<|/tool_call|>");
+            }
+            app(c, "<|end|>");
+        } else if (!strcmp(m->role, "tool")) {
+            if (i == 0 || strcmp(c->msgs[i - 1].role, "tool")) app(c, "<|user|>");
+            app(c, "<|tool_response|>"); app(c, m->content);
+            if (tool_run_ends(c, i)) app(c, "<|end|>");
+        } else if (!strcmp(m->role, "system")) {
+            size_t n;
+            trimmed(m->content, &n);
+            if (n) { app(c, "<|system|>"); app(c, m->content); app(c, "<|end|>"); }
+        }
+    }
+    if (gen) app(c, "<|assistant|>");
+}
+
 const char *pn_chat_tools_refused(uint32_t chat_id, const char *tools) {
     if (chat_id != PN_CHAT_K2 && chat_id != PN_CHAT_K2_NOBOS) return NULL;
     pn_json_doc d;
@@ -2080,6 +2157,7 @@ static const char *user_open(uint32_t id) {
     case PN_CHAT_GEMMA4:
     case PN_CHAT_GEMMA4_BOLT: return "<|turn>user";
     case PN_CHAT_COHERE:  return COHERE_SOT "<|USER_TOKEN|>";
+    case PN_CHAT_AION:    return "<|user|>";
     default:              return IM_START "user";
     }
 }
@@ -2105,6 +2183,7 @@ const char *pn_chat_name(uint32_t chat_id) {
     case PN_CHAT_GEMMA4_BOLT:  return "gemma4-bolt";
     case PN_CHAT_COHERE:       return "cohere";
     case PN_CHAT_LFM3:         return "lfm3";
+    case PN_CHAT_AION:         return "aion";
     default:                   return "?";
     }
 }
@@ -2224,6 +2303,7 @@ const char *pn_chat_render(pn_chat *c, int add_generation_prompt) {
     case PN_CHAT_GEMMA4:       render_gemma4(c, add_generation_prompt, 0); break;
     case PN_CHAT_GEMMA4_BOLT:  render_gemma4(c, add_generation_prompt, 1); break;
     case PN_CHAT_COHERE:       render_cohere(c, add_generation_prompt); break;
+    case PN_CHAT_AION:         render_aion(c, add_generation_prompt); break;
     case PN_CHAT_LFM3:         render_lfm3(c, add_generation_prompt); break;
     default: pn_die("chat template %u is not one this build knows", c->id);
     }

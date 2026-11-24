@@ -250,6 +250,9 @@ int pn_pnf_validate(const void *file, size_t size, char *why, size_t why_size);
  *            [tok.ignore_merges]
  *   llama:   n_heads n_kv_heads head_dim intermediate rope_theta [qk_norm]
  *            [nope_interval] [norm_groups]
+ *            [sliding_window rope_theta_sliding l<N>.kind]   (Aion: 0 full, 1 sliding)
+ *   rope:    [rope_scale rope_factor ... rope_truncate]   (SPEC.md)
+ *            [rope_scale_full_only]   (the scaling is the full layers' alone)
  *   spark:   n_heads n_kv_heads head_dim intermediate sliding_window
  *            rope_theta_full rope_theta_sliding rotary_full rotary_sliding
  *            l<N>.kind   (0 full attention, 1 sliding)

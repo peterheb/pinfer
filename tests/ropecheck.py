@@ -51,9 +51,10 @@ def fail(msg):
     print("  FAIL %s" % msg)
 
 
-def hf_inv_freq(path):
+def hf_inv_freq(path, layer_type=None):
     """What transformers builds for the checkpoint at `path`, and its
-    attention multiplier. Loaded through `AutoConfig.from_pretrained` so that
+    attention multiplier; for one layer type's nest where the config keeps
+    one per type (Aion). Loaded through `AutoConfig.from_pretrained` so that
     the legacy `rope_scaling` spelling and the out-of-nest
     `original_max_position_embeddings` go through transformers' own
     normalisation rather than this file's idea of it."""
@@ -64,6 +65,13 @@ def hf_inv_freq(path):
     # is about to convert; nothing is fetched.
     cfg = AutoConfig.from_pretrained(path, trust_remote_code=True)
     hd = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
+    if layer_type is not None:
+        n = cfg.rope_parameters[layer_type]
+        rtype = n.get("rope_type", "default")
+        if rtype == "default":
+            return rope.base_inv_freq(n["rope_theta"], hd), 1.0, hd
+        inv, attn = ROPE_INIT_FUNCTIONS[rtype](cfg, device="cpu", layer_type=layer_type)
+        return inv.numpy().astype(np.float64), float(attn), hd
     try:
         cfg.standardize_rope_params()
         rtype = cfg.rope_parameters.get("rope_type", "default")
@@ -90,15 +98,18 @@ def regions(f, base, factor):
     return {"kept": kept, "scaled": scaled}
 
 
-def compare(label, cfg_dict, path, verbose=True):
+def compare(label, cfg_dict, path, verbose=True, layer_type=None, spec=None, theta=None):
+    """`layer_type`, `spec` and `theta`: one layer type of a config that
+    keeps a nest per type, with the band the converter read for it."""
     global QUIET
     try:
-        want, want_attn, dim = hf_inv_freq(path)
+        want, want_attn, dim = hf_inv_freq(path, layer_type)
     except Exception as e:                       # a config transformers rejects
         print("  skip %s: transformers says %s" % (label, e))
         return
-    spec = rope.spec_from_config(cfg_dict, label)
-    theta = rope.theta_of(cfg_dict)
+    if spec is None:
+        spec = rope.spec_from_config(cfg_dict, label)
+        theta = rope.theta_of(cfg_dict)
     got = rope.inv_freq(spec, theta, dim)
     if got.shape != want.shape:
         return fail("%s: %d frequencies, transformers built %d"
@@ -237,8 +248,26 @@ def main(argv):
             print("  skip %s: no config.json" % d)
             continue
         cfg = json.load(open(p))
+        label = os.path.basename(os.path.abspath(d))
+        # A llama-arch config with sliding layers keeps one nest per layer
+        # type, which rope.nest reads as no rope at all; each type is checked
+        # as the converter reads it (convert.llama_layer_kinds): the full
+        # layers' band, and the sliding layers' plain one
         try:
-            compare(os.path.basename(os.path.abspath(d)), cfg, d)
+            from pinfer_tools import convert
+            lk = (convert.llama_layer_kinds(cfg, int(cfg.get("num_hidden_layers", 0)), p)
+                  if convert.detect_arch(cfg) == "llama" else None)
+        except SystemExit as e:
+            print("  skip %s: %s" % (label, str(e).split("\n")[0]))
+            continue
+        if lk:
+            compare(label + " full", cfg, d, layer_type="full_attention",
+                    spec=lk["spec"], theta=lk["theta"])
+            compare(label + " sliding", cfg, d, layer_type="sliding_attention",
+                    spec=rope.spec_from_config({}), theta=lk["theta_sliding"])
+            continue
+        try:
+            compare(label, cfg, d)
         except rope.Unsupported as e:
             print("  skip %s: %s" % (os.path.basename(d), str(e).split("\n")[0]))
 

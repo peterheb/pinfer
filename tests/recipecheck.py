@@ -20,7 +20,10 @@ With --cohere, North-Micro-Vision's file the same way: its DeepStack params
 and heads, and a DeepStack merger's tensor. With --lfm3vl, LFM3-VL-2B's: the
 tower it names, its key/value heads, its layer kinds and convolution, its
 frames, activation and merger epsilon, and its tensors' names, shapes and
-types. With --set, d1-2B's: its set size, codes and picture cap, and its
+types. With --aion, Aion's: its layer kinds, its window, the sliding layers'
+theta and rope_scale_full_only, which must be a flag and must have a scaling
+to keep off the sliding layers, and a pre-tokenizer and chat template past
+the last this build knows. With --set, d1-2B's: its set size, codes and picture cap, and its
 calibration (the decide.calibration metadata, rewritten in place to the same
 length): missing, truncated, a NaN, 1e999, a table of 65 knots, knots out of
 order, per-bucket temperatures (docs/MEMORY_SAFETY.md's malformed-input
@@ -52,7 +55,7 @@ about a second on the desktop.
 
     python3 tests/recipecheck.py models/smollm2-135m.pnf [--marked models/k2-type-0.9b.pnf]
         [--cohere models/north-micro-vision.pnf] [--lfm3vl models/lfm3-vl-2b.pnf]
-        [--set models/d1-2b.pnf] [--ocr models/xiaomi-ocr-0.pnf] [--encoder heads.pnf]
+        [--aion models/aion-1.0-instruct-2.3b.pnf] [--set models/d1-2b.pnf] [--ocr models/xiaomi-ocr-0.pnf] [--encoder heads.pnf]
         [--pinfer ./pinfer]
 """
 import argparse
@@ -197,6 +200,7 @@ def main():
     ap.add_argument("--marked", help="a recipe-2 decision file (K2-Type)")
     ap.add_argument("--cohere", help="North-Micro-Vision's file, tower and all")
     ap.add_argument("--lfm3vl", help="LFM3-VL-2B's file, tower and all")
+    ap.add_argument("--aion", help="Aion's file: sliding and full layers, yarn on the full")
     ap.add_argument("--set", help="a recipe-3 decision file (d1-2B)")
     ap.add_argument("--ocr", help="an OCR file with tasks (Xiaomi-OCR-0)")
     ap.add_argument("--encoder", help="an mmBERT file with token heads, a span (7) and a "
@@ -324,6 +328,37 @@ def main():
             ]
             bad += cases_on(n, a.pinfer, nc, "cohere", tok)
             total += len(nc)
+        if a.aion:
+            n = os.path.join(d, "a.pnf")
+            sparse_copy(a.aion, n)
+            tok = ("tokenize", "x")
+            r = run(a.pinfer, n, tok)
+            if r.returncode != 0:
+                print("FAIL the sparse copy of %s does not load: %r" % (a.aion, r.stderr[-300:]))
+                return 1
+            ap_, _, _, _, _ = tables(n)
+            ac = [
+                ("a layer of kind 2", ap_["l5.kind"], param("l5.kind", U32, u(2)),
+                 "layer 5 has kind 2, llama knows 0 (full) and 1 (sliding)"),
+                ("no kind for the last layer", ap_["l27.kind"], param("l27.kinX", U32, u(1)),
+                 "missing param 'l27.kind'"),
+                ("sliding_window 0", ap_["sliding_window"], param("sliding_window", U32, u(0)),
+                 "sliding_window is zero"),
+                ("no sliding theta", ap_["rope_theta_sliding"],
+                 param("rope_theta_slidinX", F32, struct.pack("<f", 32000.0)),
+                 "missing param 'rope_theta_sliding'"),
+                ("rope_scale_full_only 2", ap_["rope_scale_full_only"],
+                 param("rope_scale_full_only", U32, u(2)),
+                 "rope_scale_full_only is 2, and it is 0 or 1"),
+                ("full_only with no scaling", ap_["rope_scale"], param("rope_scalX", U32, u(3)),
+                 "rope_scale_full_only with no rope_scale to keep off the sliding layers"),
+                ("pre-tokenizer 12", ap_["tok.pretok"], param("tok.pretok", U32, u(12)),
+                 "unknown pre-tokenizer flavour 12"),
+                ("chat template 20", ap_["tok.chat"], param("tok.chat", U32, u(20)),
+                 "unknown chat template 20"),
+            ]
+            bad += cases_on(n, a.pinfer, ac, "aion", tok)
+            total += len(ac)
         if a.lfm3vl:
             v = os.path.join(d, "v.pnf")
             sparse_copy(a.lfm3vl, v)

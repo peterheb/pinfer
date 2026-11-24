@@ -384,6 +384,10 @@ int      pn_has_tensor(const pn_model *m, const char *name);
  * would be four places for it to go missing. Returns the spec's index,
  * reusing an identical one. */
 uint32_t pn_add_rope(pn_model *m, float theta, uint32_t dim);
+/* The same for a sliding-window layer. It is pn_add_rope's table unless the
+ * file says its scaling belongs to the full-attention layers alone
+ * (`rope_scale_full_only`), and then it is the plain band at `theta`. */
+uint32_t pn_add_rope_sliding(pn_model *m, float theta, uint32_t dim);
 
 /* Inverse frequency `i` of a spec's band, in double, and the cos/sin table it
  * builds: [n][dim], cos in the first half of a row and sin in the second,

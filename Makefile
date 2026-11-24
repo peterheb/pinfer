@@ -709,7 +709,8 @@ CHECK_MODELS := \
   gemma-4-e2b.pnf:gemma-4-E2B-it:--think=both \
   nemotron-3.5-bolt-e4b.pnf:NVIDIA-Nemotron-3.5-Bolt-E4B-BF16:--think=both \
   north-micro-vision.pnf:North-Micro-Vision-Instruct: \
-  lfm3-1.7b.pnf:LFM3-1.7B:--think=both
+  lfm3-1.7b.pnf:LFM3-1.7B:--think=both \
+  aion-1.0-instruct-2.3b.pnf:Aion-1.0-Instruct-2.3B:
 
 # Larger sizes whose checkpoints ship the same tokenizer.json and chat
 # template as a smaller one above, byte for byte, so `check` learns nothing
@@ -728,7 +729,7 @@ CHECK_MODELS_SAME := \
 # to its checkpoint. FULL=1 smokes all of them.
 SMOKE_MODELS := minicpm5-1b.pnf spark-x2.5-1.7b.pnf smollm2-360m.pnf lfm2.5-350m.pnf \
   qwen3.5-0.8b.pnf granite-4.0-1b.pnf llama-3.2-1b.pnf k2-horizon-0.9b.pnf gemma-4-e2b.pnf \
-  north-micro-vision.pnf lfm3-1.7b.pnf
+  north-micro-vision.pnf lfm3-1.7b.pnf aion-1.0-instruct-2.3b.pnf
 
 # Files with no chat turn to template or stop: the embedders and the
 # reranker. Their tokenizers are still checked, because two of the flavours
@@ -932,7 +933,9 @@ check-ocr-compare:
 # each is refused at load; with North-Micro-Vision here, a sparse copy of its
 # file into bad DeepStack params, mrope sections, layer kinds and heads the
 # same way, with LFM3-VL-2B, one of its file into a bad tower number,
-# key/value heads, layer kinds, convolution, frames and merger, and with
+# key/value heads, layer kinds, convolution, frames and merger, with Aion,
+# one of its file into bad layer kinds, window, sliding theta and
+# rope_scale_full_only, and a pre-tokenizer and template past the last, and with
 # d1-2B, one of its file into a bad set size, codes and picture cap and a
 # calibration that is missing, truncated, NaN, 1e999, 65 knots long or out of
 # order, and with Xiaomi-OCR-0, one of its file into malformed tasks, a task
@@ -943,6 +946,7 @@ KIND_MODELS := embeddinggemma-2.pnf qwen3-embedding-0.6b.pnf qwen3-reranker-0.6b
                k2-type-0.9b.pnf d1-2b.pnf
 COHERE_MODEL := north-micro-vision.pnf
 LFM3VL_MODEL := lfm3-vl-2b.pnf
+AION_MODEL := aion-1.0-instruct-2.3b.pnf
 
 check-kind: pinfer
 	@set -e; have=""; \
@@ -956,6 +960,7 @@ check-kind: pinfer
 	  $$([ -f "$(MODELS)/$(DECIDE2_MODEL)" ] && echo --marked "$(MODELS)/$(DECIDE2_MODEL)") \
 	  $$([ -f "$(MODELS)/$(COHERE_MODEL)" ] && echo --cohere "$(MODELS)/$(COHERE_MODEL)") \
 	  $$([ -f "$(MODELS)/$(LFM3VL_MODEL)" ] && echo --lfm3vl "$(MODELS)/$(LFM3VL_MODEL)") \
+	  $$([ -f "$(MODELS)/$(AION_MODEL)" ] && echo --aion "$(MODELS)/$(AION_MODEL)") \
 	  $$([ -f "$(MODELS)/$(DECIDE3_MODEL)" ] && echo --set "$(MODELS)/$(DECIDE3_MODEL)") \
 	  $$([ -f "$(MODELS)/$(OCR_MODEL)" ] && echo --ocr "$(MODELS)/$(OCR_MODEL)") --pinfer ./pinfer; fi
 
@@ -1092,12 +1097,13 @@ check-json: $(B)tests/jsoncheck$(EXE)
 # Tool calls, on one model per call format this build constrains: Qwen3.5's
 # tagged parameters, Granite 4.0's Hermes JSON, LFM2.5's Python calls, Gemma
 # 4's dialect, MiniCPM5's attributes and CDATA, Spark's token-tagged
-# arguments, LFM3's tagged parameters spelled in added tokens
+# arguments, LFM3's tagged parameters spelled in added tokens, Aion's Hermes
+# JSON between added tokens with no newline in or between the calls
 # (docs/tool-calling.md), and Gemma 4's with FULL=1 (19 s of the C half on
-# the desktop, where LFM3's is 11 s). The unit half needs no model and
-# always runs.
+# the desktop, where LFM3's is 11 s and Aion's 18 s). The unit half needs no
+# model and always runs.
 TOOL_MODELS := qwen3.5-0.8b.pnf granite-4.0-1b.pnf lfm2.5-350m.pnf $(if $(FULL),gemma-4-e2b.pnf) \
-               minicpm5-1b.pnf spark-x2.5-1.7b.pnf lfm3-1.7b.pnf
+               minicpm5-1b.pnf spark-x2.5-1.7b.pnf lfm3-1.7b.pnf aion-1.0-instruct-2.3b.pnf
 
 $(B)tests/toolcheck$(EXE): tests/toolcheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/toolcheck.c $(ENGINE_OBJ) $(LDFLAGS)

@@ -484,6 +484,25 @@ def is_cohere_pretok(tj):
             and not st[2].get("add_prefix_space"))
 
 
+def is_o200k_pretok(tj):
+    """Split(O200K) alone, then a ByteLevel that only maps bytes, and no
+    normalizer: o200k_base, as Aion's tokenizer.json writes it (core/
+    tokenizer.c, PN_PRETOK_O200K). Aion's Split keeps the matches and removes
+    the gaps (invert, Removed) where North's isolates them; the alternation
+    matches every character, so the gaps are empty and either spelling is
+    this flavour."""
+    pre = tj.get("pre_tokenizer") or {}
+    st = pre.get("pretokenizers") if pre.get("type") == "Sequence" else None
+    if tj.get("normalizer") or not st or len(st) != 2:
+        return False
+    sp = st[0]
+    keeps = ((sp.get("behavior") == "Removed" and sp.get("invert"))
+             or (sp.get("behavior") == "Isolated" and not sp.get("invert")))
+    return (sp.get("type") == "Split" and (sp.get("pattern") or {}).get("Regex") == O200K
+            and keeps and st[1].get("type") == "ByteLevel"
+            and not st[1].get("use_regex") and not st[1].get("add_prefix_space"))
+
+
 def pretok_from_json(tj, path):
     if is_sentencepiece_bpe(tj):
         if is_metaspace(tj.get("pre_tokenizer") or {}):
@@ -491,6 +510,8 @@ def pretok_from_json(tj, path):
         return tokblob.PRETOK_GEMMA
     if is_cohere_pretok(tj):
         return tokblob.PRETOK_COHERE
+    if is_o200k_pretok(tj):
+        return tokblob.PRETOK_O200K
     pre = tj.get("pre_tokenizer") or {}
     stages = pre.get("pretokenizers", []) if pre.get("type") == "Sequence" else [pre]
     kinds = [s.get("type") for s in stages]
@@ -675,6 +696,8 @@ def chat_id_for(arch, model_type, name, vocab_names, granite_family=False,
         return arch_qwen35.chat_id(template, name)
     if arch == "cohere":
         return tokblob.CHAT_COHERE
+    if model_type == "aion_instruct":
+        return tokblob.CHAT_AION
     # K2-Horizon writes ChatML's shape with its own spellings - <|ifm|im_start|>
     # rather than <|im_start|> - so no vocabulary test below can find it, and
     # falling through to CHAT_CHATML would render scaffolding this model has
@@ -1249,6 +1272,55 @@ def nope_interval(cfg, n_layers, path=""):
     return iv
 
 
+def llama_layer_kinds(cfg, n_layers, path=""):
+    """Aion's two kinds of layer, or None for a model whose layers are all
+    full - which every other llama checkpoint is, Qwen3's included: its
+    config writes a `layer_types` of n "full_attention" and that file is
+    the one it was before this existed.
+
+    Otherwise a dict: the window, each layer's kind (0 full, 1 sliding, as
+    core numbers them), and the two ropes. `rope_parameters` is then one nest
+    per layer type with no settings at the top, which rope.nest reads as
+    nothing at all, so each nest is read here on its own: the full layers'
+    may be any band rope.py builds, and the sliding layers' must be the plain
+    one, because pn_add_rope_sliding knows two answers - the file's scaling,
+    or none - and the file states one scaling. Aion's full layers are yarn
+    (factor 16, original 2048) and its sliding ones default, both at theta
+    32000."""
+    where = path or "config.json"
+    lt = cfg.get("layer_types")
+    if lt is not None and len(lt) != n_layers:
+        raise SystemExit("%s: layer_types has %d entries for %d layers" % (where, len(lt), n_layers))
+    if not lt or all(t in ("full_attention", "attention") for t in lt):
+        return None             # Granite 4.0 dense spells it "attention"
+    kinds = {"full_attention": 0, "sliding_attention": 1}
+    if set(lt) - set(kinds):
+        raise SystemExit("%s: layer_types %s; arch/llama.c knows full_attention and "
+                         "sliding_attention" % (where, sorted(set(lt))))
+    window = int(cfg.get("sliding_window") or 0)
+    if window <= 0:
+        raise SystemExit("%s: sliding layers and a sliding_window of %r" % (where, cfg.get("sliding_window")))
+    rp = cfg.get("rope_parameters") or {}
+    full, slid = rp.get("full_attention"), rp.get("sliding_attention")
+    if not isinstance(full, dict) or not isinstance(slid, dict) \
+            or "rope_theta" not in full or "rope_theta" not in slid:
+        raise SystemExit("%s: sliding layers want a rope_parameters nest with a rope_theta "
+                         "per layer type; found %s" % (where, json.dumps(rp, sort_keys=True)))
+    sub = {"max_position_embeddings": cfg.get("max_position_embeddings")}
+    try:
+        fspec = rope.spec_from_config(dict(sub, rope_parameters=full), where + " (full layers)")
+        sspec = rope.spec_from_config(dict(sub, rope_parameters=slid), where + " (sliding layers)")
+    except rope.Unsupported as e:
+        raise SystemExit(str(e))
+    if sspec["kind"] != rope.NONE:
+        raise SystemExit("%s: rope_type %r on the sliding layers. A file states one scaling, "
+                         "for every layer or for the full ones alone (rope_scale_full_only), "
+                         "so a scaled sliding band has no honest conversion here"
+                         % (where, rope.type_of_nest(slid)))
+    return dict(window=window, kinds=[kinds[t] for t in lt], spec=fspec,
+                theta=float(full["rope_theta"]), theta_sliding=float(slid["rope_theta"]))
+
+
 def convert_llama_hf(path, out_path, opt, cfg, src):
     n_layers = cfg["num_hidden_layers"]
     hidden = cfg["hidden_size"]
@@ -1258,9 +1330,15 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     inter = cfg["intermediate_size"]
     vocab = cfg["vocab_size"]
     eps = cfg.get("rms_norm_eps", 1e-6)
-    rspec = check_rope_type(cfg, path, scaled=True)
-    theta = rope_theta_of(cfg)
+    lk = llama_layer_kinds(cfg, n_layers, path)
+    if lk:
+        rspec, theta = lk["spec"], lk["theta"]
+    else:
+        rspec = check_rope_type(cfg, path, scaled=True)
+        theta = rope_theta_of(cfg)
     tied = bool(cfg.get("tie_word_embeddings", False))
+    if cfg.get("attention_bias"):
+        raise SystemExit("%s: attention_bias; arch/llama.c binds no q/k/v/o bias" % path)
     # K2-Horizon norms each half of its 2560-wide row on its own (3.7B), or
     # each quarter of its 4096 (7B). 1 - every
     # other model, and every file written before this param existed - is the
@@ -1296,6 +1374,9 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
            ", no RoPE on every %dth layer" % nope if nope else "",
            ", norm in %d groups" % groups if groups > 1 else ""))
     log_rope(rspec, theta, head_dim)
+    if lk:
+        log("  %d sliding layers (window %d, theta %g, no scaling), %d full (the rope above)"
+            % (lk["kinds"].count(1), lk["window"], lk["theta_sliding"], lk["kinds"].count(0)))
     if gran is not None:
         log(gran.describe())
 
@@ -1330,6 +1411,13 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     b.u32("intermediate", inter)
     b.f32("rope_theta", theta)
     rope.write_params(b, rspec)
+    if lk:
+        b.u32("sliding_window", lk["window"])
+        b.f32("rope_theta_sliding", lk["theta_sliding"])
+        if rspec["kind"] != rope.NONE:
+            b.u32("rope_scale_full_only", 1)
+        for l, k in enumerate(lk["kinds"]):
+            b.u32("l%d.kind" % l, k)
     b.u32("qk_norm", 1 if qk_norm else 0)
     b.u32("nope_interval", nope)
     b.u32("norm_groups", groups)
@@ -3435,6 +3523,10 @@ def detect_arch(cfg):
         return "llama"
     if "smollm3" in mt or "smollm3" in archs:
         # the llama block with NoPE on every nth layer, which is a param
+        return "llama"
+    if mt == "aion_instruct":
+        # Qwen3's block under Qwen3's tensor names, with a sliding window on
+        # 21 of its 28 layers and yarn on the other 7 (llama_layer_kinds)
         return "llama"
     if "llama" in mt or "llama" in archs or "minicpm" in mt or "minicpm" in archs:
         return "llama"

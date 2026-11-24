@@ -33,6 +33,7 @@ PRETOK_QWEN2 = 7
 PRETOK_GEMMA = 8
 PRETOK_COHERE = 9
 PRETOK_METASPACE = 10
+PRETOK_O200K = 11
 # chat templates (tok.chat)
 CHAT_CHATML_THINK, CHAT_SPARK, CHAT_CHATML, CHAT_LFM2, CHAT_LLAMA3, CHAT_QWEN35 = \
     0, 1, 2, 3, 4, 5
@@ -48,12 +49,14 @@ CHAT_SPARK26 = 15
 CHAT_GEMMA4_BOLT = 16
 CHAT_COHERE = 17
 CHAT_LFM3 = 18
+CHAT_AION = 19
 
 PRETOK_NAMES = {PRETOK_LLAMA3: "llama3", PRETOK_SPARK: "spark",
                 PRETOK_LFM2: "lfm2", PRETOK_GPT2: "gpt2", PRETOK_QWEN35: "qwen35",
                 PRETOK_GRANITE42: "granite42", PRETOK_K2: "k2",
                 PRETOK_QWEN2: "qwen2", PRETOK_GEMMA: "gemma",
-                PRETOK_COHERE: "cohere", PRETOK_METASPACE: "metaspace"}
+                PRETOK_COHERE: "cohere", PRETOK_METASPACE: "metaspace",
+                PRETOK_O200K: "o200k"}
 CHAT_NAMES = {CHAT_CHATML_THINK: "chatml+think", CHAT_SPARK: "spark",
               CHAT_CHATML: "chatml", CHAT_LFM2: "lfm2", CHAT_LLAMA3: "llama3",
               CHAT_QWEN35: "qwen35", CHAT_GRANITE: "granite",
@@ -63,7 +66,7 @@ CHAT_NAMES = {CHAT_CHATML_THINK: "chatml+think", CHAT_SPARK: "spark",
               CHAT_K2_NOBOS: "k2-nobos", CHAT_MIMO: "mimo",
               CHAT_GEMMA4: "gemma4", CHAT_SPARK26: "spark26",
               CHAT_GEMMA4_BOLT: "gemma4-bolt", CHAT_COHERE: "cohere",
-              CHAT_LFM3: "lfm3"}
+              CHAT_LFM3: "lfm3", CHAT_AION: "aion"}
 
 
 def bytelevel_map():

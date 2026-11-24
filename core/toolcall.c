@@ -16,7 +16,7 @@
  * The arguments come in two shapes:
  *
  *   json     one JSON object under the tool's schema: Hermes' {"name": N,
- *            "arguments": {...}} (Granite 4.0, SmolLM3), Llama 3.2's bare
+ *            "arguments": {...}} (Granite 4.0, SmolLM3, Aion), Llama 3.2's bare
  *            {"name": N, "parameters": {...}}, K2-Horizon's json mode.
  *   tagged   one key at a time in the family's own frame, in any order, each
  *            key once, the end refused until the required ones are written:
@@ -173,6 +173,14 @@ static const tc_syntax LFM3 = {
     .after_close = "", .sep = "\n\n",
 };
 
+/* Hermes' JSON between Aion's added tokens, with no newline inside them and
+ * none between two calls (render_aion) */
+static const tc_syntax AION = {
+    .open = "<|tool_call|>", .close = "<|/tool_call|>",
+    .pre = "{\"name\": \"", .name_end = "\", \"arguments\": ",
+    .post = "}", .after_close = "", .sep = "",
+};
+
 /* <|tool_call_start|>[f(k='v', n=4), g()]<|tool_call_end|>: Python calls in
  * one list, each value a Python literal - a string in either quote, which the
  * model card writes double and the Jinja replays single (render_lfm2) */
@@ -251,6 +259,7 @@ static const tc_syntax *syntax_of(uint32_t chat_id) {
     case PN_CHAT_SPARK: case PN_CHAT_SPARK26: return &SPARK;
     case PN_CHAT_K2: case PN_CHAT_K2_NOBOS: return &K2;
     case PN_CHAT_LFM3:      return &LFM3;
+    case PN_CHAT_AION:      return &AION;
     default:              return NULL;
     }
 }

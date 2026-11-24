@@ -11,7 +11,7 @@
  * predicates; and run BPE inside each pre-token with a heap, so a long CJK run
  * does not degrade into a quadratic merge scan.
  *
- * Eleven pre-tokenizer flavours are recorded in the file (tok.pretok, listed
+ * Twelve pre-tokenizer flavours are recorded in the file (tok.pretok, listed
  * in core/tokdata.h). Five of them are these:
  *
  *   PN_PRETOK_LLAMA3  Split(\p{N}{1,3}) -> the llama-3 alternation
@@ -48,6 +48,15 @@
  * make it "123" "456" "7" - but only a number that ends at a word boundary,
  * so "1234abc" is left to the alternation. Its \d is Nd and its \b is onig's
  * \w, which is wider than the letters and digits (pnu_is_word).
+ *
+ * Aion's (PN_PRETOK_O200K) is the same alternation with nothing in front of
+ * it, which is o200k_base itself: its digits group up to three from the
+ * left, so "1234567" is "123" "456" "7" where North makes "1" "234" "567".
+ * Its tokenizer.json writes the one Split inverted with the gaps removed
+ * rather than isolated; the alternation leaves no character unmatched (its
+ * last branches take any run of whitespace and any run of whatever is not a
+ * letter, digit or space), so there are no gaps to remove and the two read
+ * the same.
  *
  * The trailing ByteLevel(use_regex=false) stage every one of these files ends
  * with only performs the byte mapping the converter already undid: a no-op.
@@ -891,6 +900,7 @@ static void pre_spark(enc_state *e, const char *s, int n) { split_runs(e, s, n, 
 
 static void st_co_alt(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_O200K, bpe); }
 static void pre_cohere(enc_state *e, const char *s, int n) { split_thousands(e, s, n, st_co_alt); }
+static void pre_o200k(enc_state *e, const char *s, int n) { split_alt(e, s, n, ALT_O200K, bpe); }
 
 /* Whether s[0..n) starts with a space or U+2581, and how long that is. */
 static int metaspace_at(const char *s, int n) {
@@ -935,6 +945,7 @@ static void encode_text(enc_state *e, const char *s, int n) {
     case PN_PRETOK_GEMMA:  bpe_chars(e, s, n);  break;
     case PN_PRETOK_COHERE: pre_cohere(e, s, n); break;
     case PN_PRETOK_METASPACE: pre_metaspace(e, s, n); break;
+    case PN_PRETOK_O200K:  pre_o200k(e, s, n);  break;
     default:               pre_gpt2(e, s, n);   break;
     }
 }
