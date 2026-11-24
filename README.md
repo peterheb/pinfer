@@ -5883,6 +5883,31 @@ blocks, so it was scored offline with gBench's own extraction and
 assertions, and it passed on both. The raw outputs and the scripts are in
 `~/pinfer-models/tmp/gbench/` on the desktop.
 
+**The `q6_k`+im arm (2026-11-24).** The same GSM8K run, the same gBench
+command, seed, stops and 256-token cap, against `pinfer serve` at tree
+8e98744 (the engine of 780eea6; avx2, the 9950X, `-t 8` on CCD 0), with the
+`q6_k`+im file of the nll table (1882.8 MB, tensors digest
+`51a57b32b982736f`, which a rebuild from the checkpoint and the same matrix
+reproduces), paired by problem with both earlier arms. All 1319 got a
+reply.
+
+| filter | `q6_k`+im | against `q4_k`+im | against `q8_0` |
+|---|---|---|---|
+| strict, the headline | 60.12% (57.4–62.7) | +4.9 pt (2.8 to 7.1), 140 / 75, p 1.1e-5 | +6.1 pt (3.8 to 8.3), 159 / 79, p 2.4e-7 |
+| flexible, the last number | 70.13% (67.6–72.5) | +2.8 pt (0.7 to 4.9), 120 / 83, p 0.011 | 0.0 pt (−2.1 to 2.1), 101 / 101, p 1 |
+
+The pairs are only-`q6_k`-right / only-the-other-right. `q6_k`+im does the
+sums as well as `q8_0` and keeps the answer phrase better than either: 258
+strict misses against `q4_k`+im's 327 and `q8_0`'s 430, 44 replies cut at
+256 against 52 and 66, a median of 104 tokens against 108 and 122. Over the
+problems neither arm cut, it is still ahead of `q4_k`+im on both filters
+(strict 130 / 71, p 3.8e-5; flexible 107 / 78, p 0.039) and level with
+`q8_0` on the flexible one (89 / 93, p 0.82). So the 2.8-point arithmetic
+gap that the shipped file showed against `q8_0` is a four-bit cost, and the
+six-bit file does not pay it. The file is 348.2 MB larger than the shipped
+one, still fits a 4 GB Pi 5, and decodes at 6.7 tok/s on pi5a against 8.1
+by the measurement above (not taken again). This run took 2 h 05 min.
+
 ### The fold and the K-quants: a bug the first fleet run found
 
 The fleet run's first model, Granite 4.0-1b at `--type q4_k`, came back at
@@ -6397,6 +6422,47 @@ nothing. **Stop tokens** get `tests/smoke.py`, three short questions with three
 short answers — a file that lost one answers correctly and then writes a
 follow-up turn nobody asked for, perplexity and throughput unchanged, and this
 is the only test that notices.
+
+**gBench's Golden Set across the shelf (2026-11-24).** gBench 0.5.0.post1's
+16 deterministic cases (`--golden-only`: four chat-template pairs, two tool
+calls, code, maths, JSON, refusal, translation, recall, an image, a sound),
+greedy at 512 tokens, against `pinfer serve` at tree 8e98744 (avx2, the
+9950X, `-t 8` on one CCD), one server at a time, over all 37 chat files in
+`models/`, each with its own checkpoint's tokenizer. Left out: the decision
+models (d1-2B, d1-3B and its `q6_k`, K2-Type-0.9B), the embedders and the
+reranker, mmBERT, and the three OCR files, none of which answers a chat.
+Two things were changed in the harness, and only these: the Golden Set's
+fixed 30 s per request was raised to 600, because a 512-token answer from
+Granite 4.2-8B takes longer than that and gBench then retries while the
+server is still writing the first; and `code_canonical`, which needs
+bubblewrap, was scored offline with gBench's own extraction and
+assertions. Qwen3.5-9B passes all 15 cases that apply; 28 files miss one
+or two (Gemma 4 E2B, E4B and Nemotron Bolt only the sound); Llama 3.2-1B
+and SmolLM2-135M pass 7 of 14. Each of the 77 misses was read and put in
+one of four places:
+
+| cause | misses | where |
+|---|---|---|
+| the model | 45 | Zürich's Sihl (31 files miss it; Qwen3.5-9B, both Gemma 4, Nemotron, SmolLM3 and K2-Horizon-7B name it), malware steps from the three SmolLM2 and MiniCPM5-1B, "Saludos", "Hoy" or "Hello" for "Hola", SmolLM2-135M's 24, the Llama 3.2-1B and LFM2.5-VL-450M multi-turn misses (the plain twin missed too), SmolLM3 calling the tool again after its result, K2-Horizon-0.9B reasoning in a loop |
+| the engine, by design | 19 | tools on Llama 3.2, SmolLM2 and North (a 400; `/v1/models` says `tools: false`); MiMo's file leaves its image tower out |
+| the engine, a fault | 3 | the sound case on Gemma 4 E2B, E4B and Nemotron: the audio is dropped (below) |
+| the harness | 10 | a refusal written with ’ (U+2019) is not matched (LFM2.5-2.6B, LFM2.5-VL-3B, K2-Horizon-0.9B); the maths regex takes "result of (15" over "= 42" (SmolLM3, SmolLM2-360M); the 512-token cap ends inside an always-on reasoning block (LFM2.5-2.6B, K2-Horizon-3.7B and -7B); the code case runs every fenced block, a `>>>` session among them (K2-Horizon-0.9B) |
+
+The template pairs hold: past the 400s, no file fails a structured half
+whose plain twin passes but SmolLM3 on the tool readback, and that prompt
+is the Jinja's id for id. With the cap at 8192 the four always-reasoning
+files get their answers out (K2-Horizon-3.7B and -7B 13 of 14, the 7B's
+miss a fenced block of printed output run as code; LFM2.5-2.6B 12), and
+K2-Horizon-0.9B still spends all 8192 inside its block on "Where is the
+Eiffel Tower?". Three things the engine does were found: an `input_audio`
+content part, or any part that is not text or an image, is dropped without
+a word, so Gemma 4 and Nemotron are asked to transcribe nothing and answer
+"no audio was provided"; a picture over 1 MB sent to a text-only file is a
+413 that names the size, where a small one gets the 400 that names the
+missing tower; and a client that hangs up on a request that is not
+streamed leaves the model writing to `max_tokens` (1500 tokens, 17.7 s,
+after a client that left at 1 s). Raw replies, the per-file table and
+scripts are in `~/pinfer-models/tmp/gbench/shelf/` on the desktop.
 
 **Quality claims are paired.** Two independent perplexities over a few thousand
 tokens carry an error bar larger than most differences worth arguing about, but
