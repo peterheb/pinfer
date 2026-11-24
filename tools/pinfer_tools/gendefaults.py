@@ -207,6 +207,17 @@ CARDS = {
         "base": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0,
                  "presence": 1.5, "repeat": 1.0},
     },
+    # Aion-1.0-Instruct's card names no sampling, and its generation_config.json
+    # carries only token ids (transformers would decode greedily). The card's
+    # "Related GitHub repository", microsoft/Aion-Instruct-Preview-Sample,
+    # is where Microsoft runs it: AionInstructClient.cs and that README pass
+    # LanguageModelOptions { Temperature = 0.5, TopP = 0.9, TopK = 40 } (the
+    # Windows preview API rejects null options, so the sample has to name a
+    # set). That is the vendor's own published set, so the file carries it.
+    # No penalty is named, so none applies.
+    "aion": {
+        "base": {"temperature": 0.5, "top_p": 0.9, "top_k": 40, "repeat": 1.0},
+    },
 }
 
 
@@ -300,6 +311,7 @@ def family(arch, chat, name=""):
             tokblob.CHAT_SMOLLM3: "smollm3",
             tokblob.CHAT_GEMMA4: "gemma4",
             tokblob.CHAT_GEMMA4_BOLT: "nemotron-bolt",
+            tokblob.CHAT_AION: "aion",
             tokblob.CHAT_CHATML_THINK: "minicpm5-1b",
             tokblob.CHAT_CHATML_THINK_ALL: "minicpm5-2b"}.get(chat, "")
 

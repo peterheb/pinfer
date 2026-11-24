@@ -1079,7 +1079,7 @@ came from:
 
 | file | temp | top_p | top_k | min_p | presence | repeat | thinking | from |
 |---|---|---|---|---|---|---|---|---|
-| aion-1.0-instruct-2.3b | · | · | · | · | 0 | 1 | same | card names nothing (its example decodes greedily): engine's temp/top_p |
+| aion-1.0-instruct-2.3b | 0.5 | 0.9 | 40 | · | 0 | 1 | same | the card's sample app, microsoft/Aion-Instruct-Preview-Sample (`LanguageModelOptions`); card and generation_config name none |
 | gemma-4-e2b | 1 | 0.95 | 64 | · | 0 | 1 | same | card, 'Sampling Parameters' |
 | gemma-4-e4b | 1 | 0.95 | 64 | · | 0 | 1 | same | card, 'Sampling Parameters' |
 | granite-4.0-1b | · | · | · | · | 0 | 1 | same | card names nothing: engine's temp/top_p |
