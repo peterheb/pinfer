@@ -11,6 +11,7 @@ Every text here is the licensor's own, byte for byte, as fetched on 2026-11-02:
 | `lfm1.0.txt` | LFM Open License v1.0 | `LICENSE` in LiquidAI/d1-2B; the copies in the LFM2.5 and LFM3 repos differ from it only in whitespace |
 | `llama3.2-LICENSE.txt`, `llama3.2-USE_POLICY.md` | Llama 3.2 Community License Agreement and its Acceptable Use Policy | meta-llama/Llama-3.2-1B-Instruct at 9213176; the 3B's at 0cb88a4 are the same bytes |
 | `llama3.2-NOTICE.txt` | the attribution notice | the words section 1.b.iii of the agreement asks for, in a "Notice" text file |
+| `aion-mit.txt` | MIT License, Copyright (c) Microsoft Corporation | `LICENSE` in microsoft/Aion-1.0-Instruct-2.3B at 28902cb, fetched 2026-11-23; not yet on models.pinfer.dev |
 | `openmdw-1.1.txt` | OpenMDW License Agreement 1.1 | `1.1/LICENSE.OpenMDW-1.1` in github.com/OpenMDW/OpenMDW, the text NVIDIA's Nemotron-3.5-Bolt-E4B card names |
 
 Nemotron-3.5-Bolt-E4B was post-trained from Gemma 4 E4B, which is Apache-2.0,
