@@ -281,11 +281,17 @@ uint32_t pn_param_layer_u32(const pn_model *m, uint32_t l, const char *suffix) {
  * uniform base wants one however many layers it has.
  *
  * The scaling half of the spec is read from the model's params rather than
- * passed in, because a checkpoint states it once for the whole model. That
- * does mean an architecture with two thetas gets the same scaling on both;
- * no checkpoint in the family this engine reads does otherwise, and the
- * converter refuses a per-layer-type `rope_parameters` that carries one, so
- * the case cannot arrive silently.
+ * passed in, because a checkpoint states it once for the whole model. An
+ * architecture with two thetas gets the same scaling on both, with one
+ * exception the file states: `rope_scale_full_only` 1 says the scaling is
+ * the full-attention layers' and the sliding ones turn the plain band.
+ * Aion's config gives its full layers yarn (factor 16 over an original 2048)
+ * and its sliding layers rope_type default, the window being no longer than
+ * the length the band was trained at. pn_add_rope_sliding reads the flag;
+ * pn_add_rope never does, so a full layer's table is the one it always was.
+ * The converter writes the flag only for that shape and still refuses a
+ * per-layer-type `rope_parameters` that scales the sliding layers, which no
+ * arch here builds.
  *
  * Every param below is optional and absent means "no scaling", which is what
  * every file written before they existed says, and what makes the table it
@@ -351,7 +357,7 @@ static void rope_mrope(const pn_model *m, pn_rope_spec *s) {
         s->axis[i] = (i % 3 == 1 && i < 3 * sh) ? 1 : (i % 3 == 2 && i < 3 * sw) ? 2 : 0;
 }
 
-uint32_t pn_add_rope(pn_model *m, float theta, uint32_t dim) {
+static uint32_t add_rope(pn_model *m, float theta, uint32_t dim, int scaled) {
     if (!(theta > 0.0f) || !isfinite(theta) || !dim || (dim & 1) || dim > PN_MAX_HEAD_DIM)
         pn_die("%s: invalid rope theta %g or width %u", m->hdr.name, (double)theta, dim);
     pn_rope_spec s;
@@ -361,13 +367,27 @@ uint32_t pn_add_rope(pn_model *m, float theta, uint32_t dim) {
     s.factor = 1.0f;
     s.attn_factor = 1.0f;
     s.truncate = 1;
-    rope_scaling(m, &s);
+    if (scaled) rope_scaling(m, &s);
     rope_mrope(m, &s);
     for (uint32_t i = 0; i < m->n_rope; i++)
         if (same_rope(&m->rope[i], &s)) return i;
     if (m->n_rope == PN_MAX_ROPE) pn_die("too many rope tables");
     m->rope[m->n_rope] = s;
     return m->n_rope++;
+}
+
+uint32_t pn_add_rope(pn_model *m, float theta, uint32_t dim) {
+    return add_rope(m, theta, dim, 1);
+}
+
+uint32_t pn_add_rope_sliding(pn_model *m, float theta, uint32_t dim) {
+    uint32_t full_only = pn_param_u32_or(m, "rope_scale_full_only", 0);
+    if (full_only > 1)
+        pn_die("%s: rope_scale_full_only is %u, and it is 0 or 1", m->hdr.name, full_only);
+    if (full_only && pn_param_u32_or(m, "rope_scale", PN_ROPE_NONE) == PN_ROPE_NONE)
+        pn_die("%s: rope_scale_full_only with no rope_scale to keep off the sliding layers",
+               m->hdr.name);
+    return add_rope(m, theta, dim, !full_only);
 }
 
 /* --------------------------------------------------------------- load -- */

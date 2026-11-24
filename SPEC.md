@@ -298,9 +298,12 @@ backend; the layout is chosen for 16-byte loads on all of them.
   `pn_add_rope` reads them and dedupes a table on all of them, and every one
   is optional, so a file written before they existed builds the table it
   always built, bit for bit. They are stated once for the whole model rather
-  than per rope spec: no checkpoint in the families here scales one layer type
-  and not another, and the converter refuses a per-layer-type
-  `rope_parameters` that tries to.
+  than per rope spec, with one exception: `rope_scale_full_only` 1 says the
+  scaling belongs to the full-attention layers and a sliding layer turns the
+  plain band (`pn_add_rope_sliding`). That is Aion's shape - yarn on its
+  full layers, `default` on its sliding ones - and the converter writes the
+  flag for it and still refuses a per-layer-type `rope_parameters` that
+  scales the sliding layers.
 
   The compatibility runs one way only. A new engine reads an old file
   correctly; an **older engine reads a scaled file silently wrong**, because

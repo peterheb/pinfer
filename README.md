@@ -21,7 +21,7 @@ and produces a `.pnf`, which the engine mmaps and uses in place.
 
 | | |
 |---|---|
-| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2), `spark` (Spark-X2.5, Spark-X2.6), `lfm2` (LFM2 / LFM2.5, LFM2.5-VL, LFM3, LFM3-VL), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E4B, EmbeddingGemma 2's text encoder), `cohere` (North-Micro-Vision) |
+| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2, Aion), `spark` (Spark-X2.5, Spark-X2.6), `lfm2` (LFM2 / LFM2.5, LFM2.5-VL, LFM3, LFM3-VL), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E4B, EmbeddingGemma 2's text encoder), `cohere` (North-Micro-Vision) |
 | backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `avx2` (x86-64 with AVX2 + FMA), `ref` (scalar C, any POSIX host) |
 | weight types | `q4_0`, `q4_1`, `q4_k`, `q6_k`, `q8_0`, `f32` |
 
@@ -379,6 +379,7 @@ both columns.
 | LFM2.5-1.2B-Instruct, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 727 MB | 723.4 MB | 153.3 tok/s | 17.1 tok/s | 19.2 tok/s |
 | LFM2.5-2.6B, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 1654 MB | 1642.7 MB | 63.6 tok/s | 7.5 tok/s | 8.3 tok/s |
 | LFM3-1.7B, **`q4_k`** + imatrix § ✦ | 1148 MB | 1137.9 MB | 85.3 tok/s | 9.8 tok/s | 10.7 tok/s |
+| Aion-1.0-Instruct-2.3B, **`q4_k`** + imatrix § ✶ | 1535 MB | 1529.8 MB | 64.1 tok/s | 8.1 tok/s | 8.9 tok/s |
 | Qwen3.5-0.8B, **`q6_k`** from bf16 § ↻, image tower `q8_0` | 739 MB, 112 MB of it the image tower | 620.4 MB (+37.8 state) | 181.6 tok/s | 17.7 tok/s | 19.9 tok/s |
 | Qwen3.5-2B, **`q6_k`** from bf16 § ↻, image tower `q8_0` | 1915 MB, 359 MB of it the image tower | 1548.8 MB (+37.8 state) | 80.8 tok/s | 7.7 tok/s | 8.7 tok/s |
 | Qwen3.5-4B, **`q4_k`** from bf16 §, `-c 2048`, image tower `q8_0` | 3114 MB, 361 MB of it the image tower | 2746.0 MB (+100.6 state) | 34.3 tok/s | 4.2 tok/s | 4.6 tok/s |
@@ -422,6 +423,19 @@ those three and not with the column: its 1137.9 MB a token at 9.85 tok/s is
 11.2 GB/s, 97% of that board's two-reader line, where the three read
 90–95%. Prefill moved less, and both ways: −12.5% on LFM2.5's `q4_0`, −2.8%
 and +3.9% on the two K-quant files, which are LFM3's kind.
+
+✶ **Aion-1.0-Instruct-2.3B's row is `pi5a`**, the ✦ board, on 2026-11-23
+with the engine of tree `fb5e390`, the ✦ protocol (page cache dropped and
+the file read once, one discarded run, five `bench --no-warm --draft 0`,
+medians), 0x0 and 2400 MHz at both ends, 63.7 °C at most, spread 1.2% at
+most on every column. It compares with
+LFM3-1.7B's board and not with the `pi5c` rows, but not with LFM3's row
+either: LFM3-1.7B's own file, run beside it on the same engine, read
+87.9 / 11.3 / 12.3 tok/s against its row's 85.3 / 9.8 / 10.7, its decode
+15% over the row taken on `c421e0c`. So the two decode figures to set side
+by side are this pass's, 8.1 and 11.3, at 1529.8 and 1137.9 MB a token:
+12.4 and 12.9 GB/s. Two readers decode it, as they do every file with
+`q6_k` in it.
 
 ✧ **LFM3-VL-2B's row is `pi5a` too**, the ✦ board, on 2026-10-28 with
 tree `048bcf1`, on the ◆ rows' protocol: page cache dropped and the file
@@ -863,6 +877,7 @@ formats read at two cores is not the instrument it was.
 | Ryzen 9 9950X | `avx2` | LFM2.5-1.2B QAD q4_0 | 2584 tok/s | 92.3 tok/s |
 | Ryzen 9 9950X | `avx2` | Spark-X2.5-1.7B q6_k | 1334 tok/s | 44.3 tok/s |
 | Ryzen 9 9950X | `avx2` | LFM3-1.7B q4_k+im | 1591 tok/s | 56.4 tok/s |
+| Ryzen 9 9950X | `avx2` | Aion-1.0-Instruct-2.3B q4_k+im | 1121 tok/s | 38.9 tok/s |
 | Ryzen 9 9950X | `avx2` | LFM3-VL-2B, q6_k with three classes at q4_k, +im | 1506 tok/s | 52.6 tok/s |
 
 The first three Ryzen rows are 2026-10-22 on tree `1984b5c` (`pinfer bench -t 16 --draft 0`,
@@ -877,7 +892,10 @@ Spark files beside it in that window read 2550 / 90.6 and 1293 / 43.3 tok/s,
 the same protocol with `--image`, its prefill 3.8% under to 1.9% over the
 median and decode 3.6% under to 1.3% over, 55.2 tok/s through the
 two-stage head; LFM3-1.7B beside it read 1581 / 57.7, within 2.3% of its
-row. Prefill is about twice the 2026-10-03 rows (1516, 1165
+row. Aion's row is 2026-11-24 on tree `fb5e390`, the same protocol, its
+prefill 11.0% under (one run of seven) to 1.2% over the median and decode
+10.3% under (the same run) to 0.5% over, 42.6 tok/s through the two-stage
+head; LFM3-1.7B beside it read 1585 / 57.9 / 62.3, within 3% of its row. Prefill is about twice the 2026-10-03 rows (1516, 1165
 and 706 tok/s) with decode level. Two steps account for most of it: `VPDPBUSD`
 picked at startup (15-23% here, see the VNNI paragraph under the backends)
 and, on a CPU with AVX512-VNNI, a sixteen-row zmm prompt panel (21-38% by
@@ -966,6 +984,7 @@ actually grows:
 | Gemma 4 E2B | 6.0 KB | 35 layers, but 28 are 512-position rings and the last 20 have no cache of their own; three full-attention layers grow |
 | Gemma 4 E4B | 16.0 KB | 42 layers, 35 of them rings and the last 18 sharing; four full-attention layers of two 512-wide KV heads grow |
 | North-Micro-Vision | 28.0 KB | 28 layers, 21 of them 4096-position rings (336 MiB once full, committed as it fills); the 7 full-attention layers grow |
+| Aion-1.0-Instruct-2.3B | 28.0 KB | 28 layers, 21 of them 2048-position rings (168 MiB once full); the 7 full-attention layers grow |
 
 At 8k of context MiniCPM5-1B's cache is 197 MB on top of its weights and
 LFM2.5's is 98 MB, while Spark's sliding layers stop counting after 512
@@ -1053,13 +1072,14 @@ recipe. The card asks for no penalty; the engine was adding one. Since
 vLLM apply when nobody asks, so what every card's numbers were measured
 under), and it reaches only a file from before that date that carries no
 `gen.repeat`. A penalty applies where a card asks for one: LFM2.5's 1.05,
-the 2.6B's 1.1, and LFM3's and LFM3-VL's 1.1. The thirty-six chat files as
+the 2.6B's 1.1, and LFM3's and LFM3-VL's 1.1. The thirty-seven chat files as
 they ship, read back with `pinfer info`; `·` is a value the card does not
 name and the engine leaves off, and the last column says where the numbers
 came from:
 
 | file | temp | top_p | top_k | min_p | presence | repeat | thinking | from |
 |---|---|---|---|---|---|---|---|---|
+| aion-1.0-instruct-2.3b | · | · | · | · | 0 | 1 | same | card names nothing (its example decodes greedily): engine's temp/top_p |
 | gemma-4-e2b | 1 | 0.95 | 64 | · | 0 | 1 | same | card, 'Sampling Parameters' |
 | gemma-4-e4b | 1 | 0.95 | 64 | · | 0 | 1 | same | card, 'Sampling Parameters' |
 | granite-4.0-1b | · | · | · | · | 0 | 1 | same | card names nothing: engine's temp/top_p |
@@ -5668,6 +5688,7 @@ measured, the smaller taken wherever it costs under about 3%:
 | MiMo-V2.6-Distill-Qwen-9B | new, 2026-09-22 | **`q4_k` 5754.0** | +1.96% | 1.88 | `q6_k` 7374.4, −0.05% — 8 GB board only; no qwen35 imatrix |
 | LFM3-1.7B | new, 2026-10-28 | **`q4_k`+im 1147.9** | +2.53% vs f32, over 45056 positions | 16.78 | `q6_k`+im 1425.5, +0.25%; the vendor's QAD-Q4_0 1047.6, +4.96% ([below](#lfm3-17b-where-the-vendors-qad-file-is-not-the-one-to-repack)) |
 | LFM3-VL-2B | new, 2026-10-28 | **`q6_k`, `w_gate`, `conv_in` and `wq` at `q4_k`, +im, 1475.7** (202 MB of it the tower) | +2.14% vs f32 text, after a picture | 8.10 | `q6_k` 1627.1, +0.49%; `q4_k`+im 1349.5, +5.01% ([above](#lfm3-vl-2b-measured-on-what-it-is-for)) |
+| Aion-1.0-Instruct-2.3B | new, 2026-11-23 | **`q4_k`+im 1534.6** | −0.47% vs f32, over 44843 positions | −4.45 | `q6_k`+im 1882.8, −1.68%; `q4_1` 1615.0, +11.38% ([below](#aion-10-instruct-23b-where-the-k-quants-read-better-than-the-checkpoint)) |
 
 "+im" is the importance matrix, and it reached every llama-arch model up to
 SmolLM3-3B: all of them under 2.5% at 4.5 bits, each smaller than the promoted
@@ -5786,6 +5807,52 @@ tokens of wikitext-2's test set through the float64 reference on the bf16
 checkpoint, `ref_lfm2`, 6 minutes on the desktop's 32 threads) and it is
 worth 0.77% here (t 4.52 against the scale search alone). The vendor's
 Q4_K_M kept whole is 50.3 MB smaller and 1.09% worse (t 5.89).
+
+### Aion-1.0-Instruct-2.3B, where the K-quants read better than the checkpoint
+
+Aion is Qwen3's block with a sliding window on 21 of its 28 layers and yarn
+on the other 7 (`arch/llama.c`); Microsoft publishes it as bf16 only. It was
+measured as LFM3 was: paired nll against an f32 build of the checkpoint on
+the same three texts, WikiText-2 test from character 499228 and from
+900277 and the design brief, `SPEC.md`. The windows here are 4096 positions
+(`ppl -c 4096`) rather than 2048, so that every one runs past the 2048 a
+sliding layer keeps: four from each passage and three from the brief (its
+third, its tail, 3883), 44843 positions in all. The importance matrix is
+the fleet's, 32 x 512 tokens from the start of WikiText-2 test through
+`ref_llama` on the bf16 checkpoint.
+
+| Aion-1.0-Instruct-2.3B | file | WikiText, two passages | brief | pooled | t |
+|---|---|---|---|---|---|
+| `q8_0` from bf16 | 2437.1 MB | −0.09%, −0.08% | +0.40% | +0.05% | 1.35 |
+| `q8_0`, the head f32 | 3640.5 | −0.03%, −0.03% | +0.32% | +0.06% | 1.78 |
+| `q8_0`, the head `q6_k` | 2337.9 | −0.03%, −0.03% | +0.23% | +0.04% | 1.01 |
+| `q6_k`+im, the head `q8_0` | 1982.0 | −0.88%, −0.80% | −4.09% | −1.72% | −19.86 |
+| `q6_k`+im | 1882.8 | −0.83%, −0.74% | −4.08% | −1.68% | −19.42 |
+| `q6_k`, scale search only | 1882.8 | −0.33%, −0.15% | −2.92% | −0.97% | −10.10 |
+| **`q4_k`+im** | **1534.6** | **+0.19%, +0.20%** | **−2.24%** | **−0.47%** | −4.45 |
+| `q4_k`, scale search only | 1534.6 | +3.10%, +2.70% | +1.63% | +2.56% | 12.97 |
+| `q4_1` | 1615.0 | +10.05%, +9.01% | +16.55% | +11.38% | 36.06 |
+
+The eight-bit rows read as the f32, whatever the head is, so the
+instrument holds and the head is not what moves. The K-quant rows read
+*better* than the f32, the brief most, and the gain is in the body: `q6_k`
+with the head at `q8_0` is the `q6_k` row. It is the weights and not the
+engine. The float64 reference on the `q6_k`+im file against the float64
+reference on the checkpoint, over 3001 positions of the first passage, is
+−1.06% (t −4.43), and the engine's f32 file agrees with transformers to
+4.5e-8 in mean KL. It is not a temperature either. transformers' own fp32
+logits divided by 1.05, the best of five temperatures, gain 0.28% on that
+passage and 0.23% on 4300 positions of the brief, not 4%. The checkpoint's
+weights sit on no grid (16 distinct values in every block of 16, 32 in
+every 32), so this is not a QAT model's grid found again. Why a scale
+search with an importance matrix moves this model toward the text is open.
+
+**Aion ships as `q4_k`+imatrix, 1534.6 MB**: the smallest K build, and on
+none of the three texts worse than the checkpoint by more than 0.2%.
+`q6_k`+im is 1.22% better again against it (t −12.97) for 348 MB more, and
+decodes at 6.7 tok/s on pi5a against 8.1. The matrix is worth 3.04% at
+four bits (t 16.99, the scale search alone against `q4_k`+im). `q4_1`
+costs 11%.
 
 ### The fold and the K-quants: a bug the first fleet run found
 
@@ -6232,6 +6299,9 @@ the int8 path disabled, so the only thing under test is the arithmetic:
 | engine vs numpy reference, LFM3-1.7B (the shipped `q4_k` file, the same 701 positions) | 1.5e-2 |
 | engine vs numpy reference on the bf16 checkpoint, LFM3-VL-2B's text (the f32 file, 14 positions) | 7.7e-3 |
 | engine vs numpy reference, LFM3-VL-2B (the shipped file, the same 14 positions) | 3.7e-3 |
+| engine vs the checkpoint's own modeling code, Aion-1.0-Instruct-2.3B (4301 positions, past two of its 2048-position windows; fp32, f32 file) | 1.4e-2 |
+| numpy reference vs the checkpoint's own modeling code, Aion (3001 positions) | 6.8e-4 |
+| engine vs numpy reference, Aion (the shipped `q4_k` file, the same 3001 positions) | 1.8e-2 |
 
 The reference takes `--hf-config <checkpoint>` to build the RoPE band from the
 checkpoint rather than from the `.pnf` it is checking, which is the difference
@@ -6349,6 +6419,9 @@ licence it found on the model card into the file's metadata table, and
 
 - **SmolLM2, SmolLM3, Granite 4, Qwen3.5, K2-Horizon, North-Micro-Vision,
   Xiaomi-OCR-0** are Apache-2.0.
+- **Aion-1.0-Instruct-2.3B** is MIT, Copyright (c) Microsoft Corporation;
+  the notice is to travel with copies (`docs/model-licenses/aion-mit.txt`,
+  the checkpoint's `LICENSE`).
 - **MiMo-V2.6-Distill-Qwen-9B** is MIT: Xiaomi's fine-tune of Qwen3.5-9B,
   published under its own licence rather than the base model's. The notice
   travels in the file's metadata like every other.

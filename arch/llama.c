@@ -21,6 +21,15 @@
  * with (l+1) % interval == 0 skip the rotation - and 0, which is what a file
  * that does not record it reads as, rotates every layer.
  *
+ * And how far each layer looks back. Aion keeps the whole context in 7 of
+ * its 28 layers and the last 2048 positions in the other 21 (layer_types),
+ * so a file with a `sliding_window` names each layer's kind, 0 full and 1
+ * sliding as everywhere else in core, and a sliding layer is core's ring of
+ * that many positions. The two kinds turn different bands: Aion's full
+ * layers stretch theta 32000 with yarn and its sliding ones do not
+ * (pn_add_rope_sliding, rope_theta_sliding). A file without the key - every
+ * other llama file - has every layer full and one table, as before.
+ *
  * q, k and v stay three matrices rather than one fused qkv. A mixed-precision
  * quantisation gives them different types - q and k at four bits, v at eight
  * is a common choice - and fusing would force one type on all three, which is
@@ -37,7 +46,7 @@ typedef struct {
 
 typedef struct {
     uint32_t n_heads, n_kv_heads, head_dim, intermediate, q_dim, kv_dim;
-    uint32_t rope, qk_norm, nope_interval;
+    uint32_t rope, rope_sliding, qk_norm, nope_interval;
 } llama_cfg;
 
 static llama_cfg g_cfg;
@@ -62,6 +71,13 @@ static void llama_bind(pn_model *m) {
     g->q_dim         = pn_u32_mul(m, g->n_heads, g->head_dim, "query width");
     g->kv_dim        = pn_u32_mul(m, g->n_kv_heads, g->head_dim, "key/value width");
     g->rope = pn_add_rope(m, pn_param_f32(m, "rope_theta"), g->head_dim);
+    uint32_t window = 0;
+    if (pn_has_param(m, "sliding_window")) {
+        window = pn_param_u32(m, "sliding_window");
+        if (!window) pn_die("%s: sliding_window is zero", m->hdr.name);
+        g->rope_sliding = pn_add_rope_sliding(m, pn_param_f32(m, "rope_theta_sliding"),
+                                              g->head_dim);
+    }
     m->norm_groups = pn_param_u32_or(m, "norm_groups", 1);
     if (m->norm_groups == 0 || m->hidden % m->norm_groups)
         pn_die("%s: norm_groups=%u does not divide hidden=%u",
@@ -88,8 +104,13 @@ static void llama_bind(pn_model *m) {
         m->geom[l].n_heads    = g->n_heads;
         m->geom[l].n_kv_heads = g->n_kv_heads;
         m->geom[l].head_dim   = g->head_dim;
-        m->geom[l].window     = 0;      /* every layer sees the whole context */
-        m->geom[l].rope       = g->rope;
+        uint32_t kind = window ? pn_param_layer_u32(m, l, "kind") : PN_KIND_ATTN;
+        if (kind != PN_KIND_ATTN && kind != PN_KIND_SLIDING)
+            pn_die("%s: layer %u has kind %u, llama knows 0 (full) and 1 (sliding)",
+                   m->hdr.name, l, kind);
+        int sliding = kind == PN_KIND_SLIDING;
+        m->geom[l].window     = sliding ? window : 0;   /* else: everything */
+        m->geom[l].rope       = sliding ? g->rope_sliding : g->rope;
     }
 
     /* the same three widths bound both: each is some matmul's output and
@@ -119,8 +140,9 @@ static void llama_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
         pn_rmsnorm(c, k, k, &L->k_norm, T * g->n_kv_heads, g->head_dim);
     }
     if (!nope(g, l)) {
-        pn_rope(c, q, n, p0 + t0, g->rope, g->n_heads, g->head_dim, g->q_dim);
-        pn_rope(c, k, T, p0, g->rope, g->n_kv_heads, g->head_dim, g->kv_dim);
+        uint32_t r = m->geom[l].rope;
+        pn_rope(c, q, n, p0 + t0, r, g->n_heads, g->head_dim, g->q_dim);
+        pn_rope(c, k, T, p0, r, g->n_kv_heads, g->head_dim, g->kv_dim);
     }
     pn_attn_from(c, l, q, k, v, T, p0, t0, att);
     if (!n) return;

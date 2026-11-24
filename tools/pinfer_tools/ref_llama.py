@@ -104,6 +104,15 @@ class PnfWeights:
                  norm_groups=int(pr.get("norm_groups", 1)),
                  mu_e=1.0, attn_scale=1.0 / np.sqrt(float(c["head_dim"])),
                  mu_r=1.0, logits_scaling=1.0, fused_mlp=False, inter=0)
+        if "sliding_window" in pr:
+            # Aion: each layer's kind, and the band a sliding layer turns,
+            # which is the file's scaling unless rope_scale_full_only says
+            # that scaling is the full layers' alone (core/model.c)
+            plain = int(pr.get("rope_scale_full_only", 0))
+            c.update(kinds=[int(pr["l%d.kind" % l]) for l in range(c["n_layers"])],
+                     window=int(pr["sliding_window"]),
+                     theta_sliding=pr["rope_theta_sliding"],
+                     rope_sliding=rope.spec_from_config({}) if plain else c["rope"])
         return c
 
     def has(self, name):
@@ -140,7 +149,8 @@ class HfWeights:
     """The bf16 checkpoint, converted to float64 exactly (bf16 -> f32 is a shift)."""
 
     def __init__(self, path, cfg=None):
-        from .convert import Safetensors, nope_interval, rope_theta_of
+        from .convert import (Safetensors, detect_arch, llama_layer_kinds, nope_interval,
+                              rope_theta_of)
         self.st = Safetensors(path)
         # `cfg` is the text model's config where config.json files it below
         # the top level (a VL checkpoint's text_config: ref_lfm2.HfWeights)
@@ -150,6 +160,12 @@ class HfWeights:
         n_heads = cfg["num_attention_heads"]
         head_dim = cfg.get("head_dim") or hidden // n_heads
         theta = rope_theta_of(cfg)
+        # Aion's sliding and full layers, read from config.json as the
+        # converter reads them; the subclasses' families keep their own
+        lk = llama_layer_kinds(cfg, cfg["num_hidden_layers"], path) \
+            if detect_arch(cfg) == "llama" else None
+        if lk:
+            theta = lk["theta"]
         # The checkpoint is the *unfolded* model, so the four Granite scalars
         # are applied here exactly where modeling_granite.py applies them. That
         # is the point of this comparison: the .pnf has them folded into its
@@ -163,7 +179,7 @@ class HfWeights:
                         eps=cfg.get("rms_norm_eps", 1e-6),
                         theta=theta,
                         # straight from config.json, never from the .pnf
-                        rope=rope.spec_from_config(cfg, path),
+                        rope=lk["spec"] if lk else rope.spec_from_config(cfg, path),
                         qk_norm=self.st.has("model.layers.0.self_attn.q_norm.weight"),
                         nope=nope_interval(cfg, cfg["num_hidden_layers"]),
                         norm_groups=int(cfg.get("layernorm_num_groups", 1) or 1),
@@ -175,6 +191,10 @@ class HfWeights:
                         logits_scaling=gs["s"] if gs else 1.0,
                         fused_mlp=bool(gs) and granite.fused_mlp(cfg),
                         inter=cfg["intermediate_size"])
+        if lk:
+            self.cfg.update(kinds=lk["kinds"], window=lk["window"],
+                            theta_sliding=lk["theta_sliding"],
+                            rope_sliding=rope.spec_from_config({}))
         self.name = cfg.get("_name_or_path", os.path.basename(os.path.abspath(path)))
         self.source = "bf16 checkpoint"
         self.path = path
@@ -344,6 +364,14 @@ def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True, imatr
     # K2-Horizon. The per-head q/k norms below are never grouped by it.
     ng = int(c.get("norm_groups", 1))
     mask = np.triu(np.full((T, T), -np.inf), k=1)
+    # Aion: a sliding layer sees its own position and the window - 1 before
+    # it (transformers' sliding_window_causal mask, q - k < window), and
+    # turns its own band
+    kinds = c.get("kinds")
+    if kinds:
+        w = int(c["window"])
+        mask_s = mask + np.tril(np.full((T, T), -np.inf), k=-w)
+        cos_s, sin_s = rope_table(T, hd, c["theta_sliding"], c["rope_sliding"])
     hs = [x.copy()] if hidden_states else None
 
     def lin(name, h):
@@ -366,11 +394,13 @@ def forward(W, ids, hidden_states=False, steer=None, lora=None, head=True, imatr
             k = rmsnorm(k, W.vec("l%d.k_norm" % l), eps)
         # NoPE (SmolLM3): every `nope`th layer leaves q and k unrotated, so its
         # only sense of position is what the layers below it left in the stream.
+        sliding = bool(kinds) and kinds[l] == 1
         if not (nope and (l + 1) % nope == 0):
-            q = apply_rope(q, cos, sin)
-            k = apply_rope(k, cos, sin)
+            co, si = (cos_s, sin_s) if sliding else (cos, sin)
+            q = apply_rope(q, co, si)
+            k = apply_rope(k, co, si)
 
-        o = attend(q, k, v, mask, lambda s: s * scale)
+        o = attend(q, k, v, mask_s if sliding else mask, lambda s: s * scale)
         x = x + mu_r * lin("l%d.wo" % l, o)
 
         h = rmsnorm(x, W.vec("l%d.ffn_norm" % l), eps, ng)
@@ -458,8 +488,16 @@ def rope_from_checkpoint(hf_dir, cfg, verbose=True):
     here."""
     path = hf_dir if os.path.isfile(hf_dir) else os.path.join(hf_dir, "config.json")
     hf = json.load(open(path))
-    want = rope.spec_from_config(hf, path)
-    theta = rope.theta_of(hf)
+    from .convert import llama_layer_kinds
+    lk = llama_layer_kinds(hf, int(hf.get("num_hidden_layers", 0)), path) \
+        if cfg.get("kinds") else None
+    want = lk["spec"] if lk else rope.spec_from_config(hf, path)
+    theta = lk["theta"] if lk else rope.theta_of(hf)
+    if lk and (lk["kinds"] != cfg["kinds"] or lk["window"] != cfg["window"]
+               or abs(lk["theta_sliding"] - float(cfg["theta_sliding"])) > 1e-6 * lk["theta_sliding"]
+               or not rope.same(cfg["rope_sliding"], rope.spec_from_config({}))):
+        raise SystemExit("ref: the file's layer kinds, window or sliding band are not %s's"
+                         % path)
     if abs(theta - float(cfg["theta"])) > 1e-6 * max(1.0, abs(theta)):
         raise SystemExit("ref: %s says rope_theta %g, the file says %g"
                          % (path, theta, cfg["theta"]))

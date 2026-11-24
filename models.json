@@ -1930,6 +1930,83 @@
       }
     },
     {
+      "id": "aion-1.0-instruct-2.3b",
+      "name": "Aion-1.0-Instruct-2.3B",
+      "family": "Aion",
+      "vendor": "Microsoft",
+      "parameters": "2.3B",
+      "arch": "llama",
+      "release_date": "2026-11-18",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "microsoft/Aion-1.0-Instruct-2.3B",
+        "vendor_repo": "microsoft/Aion-1.0-Instruct-2.3B",
+        "file": "model.safetensors",
+        "revision": "28902cbfd9f4e0347d6c853aa1301f5d559b2fc0",
+        "sha256": "6c779881b539d9074f356964ad3089459e9e837da7649d6f271859135256984e",
+        "url": "https://huggingface.co/microsoft/Aion-1.0-Instruct-2.3B/blob/28902cbfd9f4e0347d6c853aa1301f5d559b2fc0/model.safetensors",
+        "card": "https://huggingface.co/microsoft/Aion-1.0-Instruct-2.3B",
+        "gated": false
+      },
+      "license": {
+        "id": "mit",
+        "name": "MIT",
+        "credit": "Microsoft Corporation",
+        "texts": []
+      },
+      "build": {
+        "file": "aion-1.0-instruct-2.3b.pnf",
+        "weight_type": "q4_k",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_k --lmhead q6_k",
+        "size_bytes": 1534594176,
+        "size_mb": 1534.6,
+        "bytes_by_type": {
+          "f32": 495616,
+          "q4_k": 759693312,
+          "q6_k": 769569360
+        },
+        "imatrix": "aion-1.0-instruct-2.3b.npz",
+        "payload_sha256": "68754843af7ddb998d7f27e60adc5be8f8aa4315747c8f267b729d3f204a6216",
+        "converter": "pinfer-tools 0.2.0 fb5e390",
+        "converted": "2026-11-24",
+        "pinfer_min": "0.2.0",
+        "file_sha256": "6a3dccdb489c7e29e7e775965126f65e5afc36c639430d52db18a63cbc13beea",
+        "url": null
+      },
+      "geometry": {
+        "layers": 28,
+        "hidden": 2048,
+        "vocab": 200029,
+        "max_seq_len": 32768,
+        "kv_kb_per_token": 28.0
+      },
+      "pi5": {
+        "board": "pi5a (syl-demo, re-imaged), a 4 GB Pi 5 on a 5 A supply, microSD, gcc 14.2 (neon-dp, performance governor), not pi5c: README's note",
+        "read_mb_per_token": 1529.8,
+        "prefill_tok_s": 64.1,
+        "decode_tok_s": 8.1,
+        "decode_two_stage_tok_s": 8.9,
+        "context": 8192,
+        "measured": "2026-11-23"
+      },
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": 0.0184,
+        "ppl_vs_f32_pct": -0.47
+      },
+      "notes": "A chat model with tool calls and no reasoning block. Qwen3's block (28 layers, 24/8 heads x 128, q/k norms, SwiGLU 8192, tied head of 200029 rows) with 21 layers that look back 2048 positions (core's ring) and 7 full-attention layers, run by arch/llama.c from the file's layer kinds; the full layers rotate theta 32000 with yarn (factor 16 over an original 2048, attention factor 1.2773) and the sliding layers the plain band (rope_scale_full_only). Tokenizer: o200k_base (PN_PRETOK_O200K), tokcheck 0 off over 4931 strings and the whole 196226-entry vocabulary. Template aion: an unconditional system turn of identity, 'Knowledge cutoff: 2025-12' and the local date, <|user|>...<|end|> with nothing between turns; template-check 22 cases, 0 mismatches. Tool calls are Hermes JSON between <|tool_call|> 200025 and <|/tool_call|> 200026, parsed back into OpenAI calls; results go back after <|tool_response|> in a user turn. Quantized from bf16 at --type q4_k with the fleet's importance matrix (32 x 512 tokens of wikitext-2 test through ref_llama), wv, w_down and the tied head at q6_k. Paired nll against an f32 build of the same checkpoint, 44843 positions in 4096-position windows (past every sliding layer's 2048) over three texts (two WikiText-2 test passages away from the matrix's own text, and SPEC.md): +0.19% and +0.20% on the passages, -2.24% on the brief, -0.47% pooled (t -4.45). Every K build reads better than the checkpoint, the brief most, and it is the weights: the float64 reference on the q6_k+im file is -1.06% against the reference on the checkpoint (t -4.43), and a temperature on transformers' own logits gains at most 0.28%. Not taken: q6_k+im 1882.8 MB, -1.68% (1.22% better than this file, t -12.97, at 23% more bytes and 6.7 tok/s on pi5a against 8.1); q4_k on scale search alone +2.56% (the matrix is worth 3.04%, t 16.99); q4_1 1615.0 MB, +11.38%; q8_0 2437.1 MB reads as the f32 (+0.05%, t 1.35). README, 'Aion-1.0-Instruct-2.3B, where the K-quants read better than the checkpoint'. Parity: the engine in fp32 on an f32 file against the checkpoint's own modeling code under transformers 5.17 (trust_remote_code), 4301 positions past two windows, 1.4e-2 at most, argmax 4300 of 4301, mean KL 1e-7; the numpy reference against that code 6.8e-4 over 3001 positions; reference_max_logit_diff is this q4_k file, the engine (PN_NO_I8=1) against the float64 reference over the same 3001 positions, argmax 3001 of 3001. pi5 is pi5a, not pi5c (README's note), and LFM3-1.7B's own file run beside it in the same pass read 87.9 / 11.3 / 12.3 tok/s, decode 15% over its 2026-10-28 row, so this decode compares with that pass's 11.3 (12.4 against 12.9 GB/s), not with LFM3's row. Desktop (Ryzen 9 9950X, avx2, 16 threads), 2026-11-24, tree fb5e390, one warm-up then the median of seven bench --draft 0 --no-warm: prefill 1121, decode 38.9, two-stage 42.6 tok/s, LFM3-1.7B beside it 1585 / 57.9 / 62.3. The card names no sampling and its example decodes greedily, so the file carries only the two penalties at their neutral values and the engine's temperature and top_p apply. The licence text (docs/model-licenses/aion-mit.txt) is not yet on models.pinfer.dev, and neither is the file.",
+      "sampling": {
+        "defaults": {
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "The card names no sampling and generation_config.json carries none (no do_sample: transformers decodes greedily, as the card's example does). The rule for a card that names nothing: the two penalties at transformers' neutral values, the engine's temperature and top_p. Not a reasoning model: no thinking set, no think budget."
+      }
+    },
+    {
       "id": "llama-3.2-1b",
       "name": "Llama-3.2-1B-Instruct",
       "family": "Llama 3.2",
