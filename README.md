@@ -379,7 +379,7 @@ both columns.
 | LFM2.5-1.2B-Instruct, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 727 MB | 723.4 MB | 153.3 tok/s | 17.1 tok/s | 19.2 tok/s |
 | LFM2.5-2.6B, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 1654 MB | 1642.7 MB | 63.6 tok/s | 7.5 tok/s | 8.3 tok/s |
 | LFM3-1.7B, **`q4_k`** + imatrix § ✦ | 1148 MB | 1137.9 MB | 85.3 tok/s | 9.8 tok/s | 10.7 tok/s |
-| Aion-1.0-Instruct-2.3B, **`q4_k`** + imatrix § ✶ | 1535 MB | 1529.8 MB | 64.1 tok/s | 8.1 tok/s | 8.9 tok/s |
+| Aion-1.0-Instruct-2.3B, **`q6_k`** + imatrix § ✶ | 1883 MB | 1878.0 MB | not taken | 6.7 tok/s | not taken |
 | Qwen3.5-0.8B, **`q6_k`** from bf16 § ↻, image tower `q8_0` | 739 MB, 112 MB of it the image tower | 620.4 MB (+37.8 state) | 181.6 tok/s | 17.7 tok/s | 19.9 tok/s |
 | Qwen3.5-2B, **`q6_k`** from bf16 § ↻, image tower `q8_0` | 1915 MB, 359 MB of it the image tower | 1548.8 MB (+37.8 state) | 80.8 tok/s | 7.7 tok/s | 8.7 tok/s |
 | Qwen3.5-4B, **`q4_k`** from bf16 §, `-c 2048`, image tower `q8_0` | 3114 MB, 361 MB of it the image tower | 2746.0 MB (+100.6 state) | 34.3 tok/s | 4.2 tok/s | 4.6 tok/s |
@@ -435,7 +435,12 @@ either: LFM3-1.7B's own file, run beside it on the same engine, read
 15% over the row taken on `c421e0c`. So the two decode figures to set side
 by side are this pass's, 8.1 and 11.3, at 1529.8 and 1137.9 MB a token:
 12.4 and 12.9 GB/s. Two readers decode it, as they do every file with
-`q6_k` in it.
+`q6_k` in it. Those were the `q4_k`+im file's figures (1535 MB, 1529.8 MB
+a token, 64.1 / 8.1 / 8.9 tok/s). Since 2026-11-24 the row is the
+`q6_k`+im file that replaced it
+([below](#aion-10-instruct-23b-where-the-k-quants-read-better-than-the-checkpoint-and-gsm8k-picks-q6_k)).
+Its decode, 6.7 tok/s, comes from the same board's 2026-11-23 ladder pass.
+Prefill and the two-stage head were not taken for it.
 
 ✧ **LFM3-VL-2B's row is `pi5a` too**, the ✦ board, on 2026-10-28 with
 tree `048bcf1`, on the ◆ rows' protocol: page cache dropped and the file
@@ -895,7 +900,9 @@ two-stage head; LFM3-1.7B beside it read 1581 / 57.7, within 2.3% of its
 row. Aion's row is 2026-11-24 on tree `fb5e390`, the same protocol, its
 prefill 11.0% under (one run of seven) to 1.2% over the median and decode
 10.3% under (the same run) to 0.5% over, 42.6 tok/s through the two-stage
-head; LFM3-1.7B beside it read 1585 / 57.9 / 62.3, within 3% of its row. Prefill is about twice the 2026-10-03 rows (1516, 1165
+head; LFM3-1.7B beside it read 1585 / 57.9 / 62.3, within 3% of its row.
+That row is the `q4_k`+im file Aion shipped as first. The `q6_k`+im file
+that replaced it on 2026-11-24 has not been benched here. Prefill is about twice the 2026-10-03 rows (1516, 1165
 and 706 tok/s) with decode level. Two steps account for most of it: `VPDPBUSD`
 picked at startup (15-23% here, see the VNNI paragraph under the backends)
 and, on a CPU with AVX512-VNNI, a sixteen-row zmm prompt panel (21-38% by
@@ -5695,7 +5702,7 @@ measured, the smaller taken wherever it costs under about 3%:
 | MiMo-V2.6-Distill-Qwen-9B | new, 2026-09-22 | **`q4_k` 5754.0** | +1.96% | 1.88 | `q6_k` 7374.4, −0.05% — 8 GB board only; no qwen35 imatrix |
 | LFM3-1.7B | new, 2026-10-28 | **`q4_k`+im 1147.9** | +2.53% vs f32, over 45056 positions | 16.78 | `q6_k`+im 1425.5, +0.25%; the vendor's QAD-Q4_0 1047.6, +4.96% ([below](#lfm3-17b-where-the-vendors-qad-file-is-not-the-one-to-repack)) |
 | LFM3-VL-2B | new, 2026-10-28 | **`q6_k`, `w_gate`, `conv_in` and `wq` at `q4_k`, +im, 1475.7** (202 MB of it the tower) | +2.14% vs f32 text, after a picture | 8.10 | `q6_k` 1627.1, +0.49%; `q4_k`+im 1349.5, +5.01% ([above](#lfm3-vl-2b-measured-on-what-it-is-for)) |
-| Aion-1.0-Instruct-2.3B | new, 2026-11-23 | **`q4_k`+im 1534.6** | −0.47% vs f32, over 44843 positions | −4.45 | `q6_k`+im 1882.8, −1.68%; `q4_1` 1615.0, +11.38% ([below](#aion-10-instruct-23b-where-the-k-quants-read-better-than-the-checkpoint)) |
+| Aion-1.0-Instruct-2.3B | `q4_k`+im 1534.6, −0.47% (t −4.45), the ladder's pick, 2026-11-23 | **`q6_k`+im 1882.8**, on GSM8K | −1.68% vs f32, over 44843 positions | −19.42 | the `q4_k`+im it replaced: 4.9 points worse on GSM8K strict and 2.8 worse on flexible; `q4_1` 1615.0, +11.38% ([below](#aion-10-instruct-23b-where-the-k-quants-read-better-than-the-checkpoint-and-gsm8k-picks-q6_k)) |
 
 "+im" is the importance matrix, and it reached every llama-arch model up to
 SmolLM3-3B: all of them under 2.5% at 4.5 bits, each smaller than the promoted
@@ -5815,7 +5822,7 @@ checkpoint, `ref_lfm2`, 6 minutes on the desktop's 32 threads) and it is
 worth 0.77% here (t 4.52 against the scale search alone). The vendor's
 Q4_K_M kept whole is 50.3 MB smaller and 1.09% worse (t 5.89).
 
-### Aion-1.0-Instruct-2.3B, where the K-quants read better than the checkpoint
+### Aion-1.0-Instruct-2.3B, where the K-quants read better than the checkpoint and GSM8K picks q6_k
 
 Aion is Qwen3's block with a sliding window on 21 of its 28 layers and yarn
 on the other 7 (`arch/llama.c`); Microsoft publishes it as bf16 only. It was
@@ -5854,7 +5861,9 @@ weights sit on no grid (16 distinct values in every block of 16, 32 in
 every 32), so this is not a QAT model's grid found again. Why a scale
 search with an importance matrix moves this model toward the text is open.
 
-**Aion ships as `q4_k`+imatrix, 1534.6 MB**: the smallest K build, and on
+**The nll ladder picked `q4_k`+imatrix, 1534.6 MB**, and Aion shipped as
+that file first. Aion now ships as `q6_k`+imatrix, on the GSM8K result
+below. The `q4_k` file is the smallest K build, and on
 none of the three texts worse than the checkpoint by more than 0.2%.
 `q6_k`+im is 1.22% better again against it (t −12.97) for 348 MB more, and
 decodes at 6.7 tok/s on pi5a against 8.1. The matrix is worth 3.04% at
@@ -5914,6 +5923,13 @@ gap that the shipped file showed against `q8_0` is a four-bit cost, and the
 six-bit file does not pay it. The file is 348.2 MB larger than the shipped
 one, still fits a 4 GB Pi 5, and decodes at 6.7 tok/s on pi5a against 8.1
 by the measurement above (not taken again). This run took 2 h 05 min.
+
+**Aion ships as `q6_k`+im from 2026-11-24**, 1882.8 MB, on the GSM8K
+result above: 60.12% strict and 70.13% flexible, against 55.19% and 67.32%
+for `q4_k`+im. The nll ladder's choice stays in the record above. The file
+is this table's arm, retagged with the sample app's sampling set (payload
+`51a57b32b982736f` unchanged). The engine (`PN_NO_I8=1`) matches the float64
+reference on it to 9.3e-3 over the 3001 positions, argmax 3001 of 3001.
 
 ### The fold and the K-quants: a bug the first fleet run found
 
@@ -6362,7 +6378,8 @@ the int8 path disabled, so the only thing under test is the arithmetic:
 | engine vs numpy reference, LFM3-VL-2B (the shipped file, the same 14 positions) | 3.7e-3 |
 | engine vs the checkpoint's own modeling code, Aion-1.0-Instruct-2.3B (4301 positions, past two of its 2048-position windows; fp32, f32 file) | 1.4e-2 |
 | numpy reference vs the checkpoint's own modeling code, Aion (3001 positions) | 6.8e-4 |
-| engine vs numpy reference, Aion (the shipped `q4_k` file, the same 3001 positions) | 1.8e-2 |
+| engine vs numpy reference, Aion (the `q4_k` file it shipped as first, the same 3001 positions) | 1.8e-2 |
+| engine vs numpy reference, Aion (the shipped `q6_k`+im file, the same 3001 positions) | 9.3e-3 |
 
 The reference takes `--hf-config <checkpoint>` to build the RoPE band from the
 checkpoint rather than from the `.pnf` it is checking, which is the difference
