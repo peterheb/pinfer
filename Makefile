@@ -1136,10 +1136,14 @@ check-tools: check-toolcheck pinfer
 # 413; and a client that hangs up on a non-streamed answer stops it (finish
 # abort) where it used to run to its cap. SmolLM2-360M, the text-only file,
 # gets every case; Gemma 4 E2B the content parts, refused on a file with a
-# tower. About 8 s on the desktop.
+# tower. About 8 s on the desktop. First tests/namecheck.py: the name every
+# file in $(MODELS) serves as is clean (no "MiniCPM5 1B (Q4_K_M)", no
+# "Checkpoint_0000249"), and convert's gguf_name gives the shelf's GGUF file
+# names their repos' names.
 SERVE_MODELS := smollm2-360m.pnf gemma-4-e2b.pnf
 check-serve: pinfer
 	@if ! command -v python3 >/dev/null 2>&1; then echo "check-serve: no python3 - skipping"; exit 0; fi; \
+	python3 tests/namecheck.py $(MODELS) || exit 1; \
 	if [ ! -f "$(MODELS)/smollm2-360m.pnf" ]; then echo "check-serve: no smollm2-360m.pnf in $(MODELS) - skipping"; exit 0; fi; \
 	have=""; for f in $(SERVE_MODELS); do [ -f "$(MODELS)/$$f" ] && have="$$have $(MODELS)/$$f"; done; \
 	python3 tests/servecheck.py ./pinfer $$have

@@ -81,6 +81,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 
 import numpy as np
@@ -801,6 +802,25 @@ GGUF_LLAMA_LAYER = ("attn_norm", "attn_q", "attn_k", "attn_v", "attn_output",
                     "ffn_norm", "ffn_gate", "ffn_up", "ffn_down")
 
 
+# A GGUF's general.name is whatever its writer left there: a training run's
+# "Checkpoint_0000249" (the third-party K2-Horizon-0.9B repack), a commit hash
+# (LFM2.5-1.2B-Instruct-Q4_K_M), "MiniCPM5 1B" with a space. Every one of
+# those files is named as Hugging Face names them, the repo's name and then
+# the quant, so the model's name is the file's with the quant taken off:
+# K2-Horizon-0.9B-Q4_K_M.gguf is K2-Horizon-0.9B, LFM2.5-350M-QAD-Q4_0.gguf
+# LFM2.5-350M, as the bf16 checkpoints' directories name theirs. The quant
+# is the header's weight type and bytes_by_type, not part of the name.
+# --name says otherwise.
+GGUF_QUANT = re.compile(r"[-_.]((QAD|UD)[-_])?(I?Q\d\w*|BF16|F16|F32|MXFP4\w*)$", re.I)
+
+
+def gguf_name(path):
+    stem = os.path.basename(path)
+    if stem.lower().endswith(".gguf"):
+        stem = stem[:-5]
+    return GGUF_QUANT.sub("", stem) or stem
+
+
 def gguf_leftovers(g, n_layers):
     want = set(GGUF_LLAMA_GLOBAL)
     for l in range(n_layers):
@@ -896,10 +916,7 @@ def convert_llama_gguf(g, path, out_path, opt):
             "converted without it loads, runs, and is quietly a different model."
             % (path, len(extra), ", ".join(extra[:6])))
 
-    ft = g.u64("general.file_type", -1)
-    label = {0: "F32", 1: "F16", 2: "Q4_0", 7: "Q8_0", 15: "Q4_K_M",
-             18: "Q6_K"}.get(ft, "GGUF")
-    name = opt.name or "%s (%s)" % (g.str("general.name", os.path.basename(path)), label)
+    name = opt.name or gguf_name(path)
     log("%s: %d layers, hidden %d, %d/%d heads x %d, ffn %d, vocab %d%s"
         % (name, n_layers, hidden, n_heads, n_kv, head_dim, inter, vocab,
            ", norm in %d groups" % groups if groups > 1 else ""))
@@ -914,7 +931,9 @@ def convert_llama_gguf(g, path, out_path, opt):
                          "(see core/tokdata.h)" % pre)
 
     tied = "output.weight" not in g.by_name
-    chat = chat_id_for(p, "", name, set(id_str),
+    # the name is the file's (gguf_name), and a file renamed on disk still
+    # says MiniCPM or SmolLM3 in its general.name, which the hint keeps
+    chat = chat_id_for(p, "", "%s %s" % (name, g.str("general.name", "")), set(id_str),
                        template=g.str("tokenizer.chat_template", ""))
     b = Build("llama", name, opt.wtype, pnf.SRC_GGUF, opt)
     b.u32("n_layers", n_layers)
@@ -2861,9 +2880,7 @@ def convert_lfm2_gguf(g, path, out_path, opt):
     plan = arch_lfm2.plan_gguf(g, vocab, _gguf_floats(g, rf) if rf is not None else None)
     if opt.max_seq:
         plan.params["max_seq_len"] = opt.max_seq
-    ft = g.u64("general.file_type", -1)
-    label = {0: "F32", 1: "F16", 2: "Q4_0", 7: "Q8_0", 15: "Q4_K_M", 18: "Q6_K"}.get(ft, "GGUF")
-    name = opt.name or "%s (%s)" % (g.str("general.name", os.path.basename(path)), label)
+    name = opt.name or gguf_name(path)
     log("%s: %d layers, hidden %d, %s, vocab %d of %d embedding rows"
         % (name, plan.n_layers, plan.params["hidden"], _lfm2_census(plan), vocab, len(toks)))
     _log_lfm3_rope(plan)
@@ -3164,10 +3181,7 @@ def convert_qwen35_gguf(g, path, out_path, opt):
     plan = arch_qwen35.plan_gguf(g, vocab)
     if opt.max_seq:
         plan.params["max_seq_len"] = opt.max_seq
-    ft = g.u64("general.file_type", -1)
-    label = {0: "F32", 1: "F16", 2: "Q4_0", 7: "Q8_0", 15: "Q4_K_M",
-             32: "BF16"}.get(ft, "GGUF")
-    name = opt.name or "%s (%s)" % (g.str("general.name", os.path.basename(path)), label)
+    name = opt.name or gguf_name(path)
     n_lin = sum(1 for l in range(plan.n_layers)
                 if plan.params["l%d.kind" % l] == arch_qwen35.KIND_LINEAR)
     log("%s: %d layers, hidden %d, %d linear + %d attention, vocab %d of %d rows"
