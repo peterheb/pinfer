@@ -1044,8 +1044,15 @@ the encoder's budget on top: 17.8 MB at the smallest picture cap, 68.2 MB at
 the largest; see Images), a 30 s idle timeout, a `503` with `Retry-After` for the seventeenth, and one
 zero-timeout poll per generated token, so a client that slow-walks a header
 holds a socket and a buffer and delays nobody. One generation runs at a time;
-the rest queue. A client that hangs up mid-stream aborts its own generation
-and the next request logs a sane prefix.
+the rest queue. A client that hangs up aborts its own generation, streamed
+or not: a failed write says so mid-stream, and a one-byte peek for end of
+stream on the client's socket, beside that poll, says so for an answer that
+writes nothing until its end. The next request logs a sane prefix. A
+picture sent to a text-only file is the 400 that names the missing tower at
+any size: such a file reads a request up to the 1 MB cap before it refuses
+one for size, and an `image_url` in that megabyte is the reason given. A
+content part that is not text or a picture (`input_audio`, `video_url`,
+anything else) is a 400 that names its type, never dropped.
 
 **Sampling defaults come from the file, not from this engine.** The vendors
 disagree by an order of magnitude — LFM2.5 asks for temperature 0.1, Granite

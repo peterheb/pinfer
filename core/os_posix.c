@@ -337,6 +337,16 @@ void pn_sock_close(int fd) { close(fd); }
 
 void pn_sock_shut_wr(int fd) { shutdown(fd, SHUT_WR); }
 
+int pn_sock_peer_gone(int fd) {
+    struct pollfd pf = { fd, POLLIN, 0 };
+    if (poll(&pf, 1, 0) <= 0) return 0;
+    char c;
+    ssize_t k;
+    /* readable, so this returns at once even on a blocking socket */
+    while ((k = recv(fd, &c, 1, MSG_PEEK)) < 0 && errno == EINTR) {}
+    return k == 0 || (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
+}
+
 int pn_sock_wait(const int *fd, int *ready, int n, int ms) {
     struct pollfd pf[64];
     if (n > 64) n = 64;

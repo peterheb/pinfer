@@ -778,13 +778,14 @@ static pn_chat *load_messages(const opts *o, const pn_model *m, image_list *il) 
     }
     if (o->system) pn_chat_add(ch, "system", o->system);
     for (int i = pn_json_root(&d)->first; i >= 0; i = d.nodes[i].next) {
-        const char *role = pn_json_str(&d, &d.nodes[i], "role", "user"), *why;
+        const char *role = pn_json_str(&d, &d.nodes[i], "role", "user");
         const char *urls[MAX_IMAGES];
+        char why[160];
         int nu;
         char *text = pn_chat_content(m->chat_id, role, &d,
                                      pn_json_get(&d, &d.nodes[i], "content"),
                                      urls, MAX_IMAGES, &nu,
-                                     pn_model_meta(m, "image.prompt"), &why);
+                                     pn_model_meta(m, "image.prompt"), why, sizeof why);
         if (!text) pn_die("%s: %s", o->msgs, why);
         for (int k = 0; k < nu && k < MAX_IMAGES; k++) image_add(il, urls[k]);
         pn_chat_add(ch, role, text);

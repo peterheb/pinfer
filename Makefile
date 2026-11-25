@@ -15,6 +15,7 @@
 #   make check-snap               snapshot / restore over the model files
 #   make check-json               JSON mode: the automaton, then real answers
 #   make check-tools              tool calls: the template's replay, real calls
+#   make check-serve              serve refuses audio and video parts, stops for a hangup
 #   make check-det                the same request twice is the same bits, cold or warm
 #   make check-probe              one slow token does not decide decode's pair
 #   make check-args               every flag's number held to its range
@@ -589,7 +590,7 @@ FULL ?=
 # check-probe times tokens of a few milliseconds, so it runs after both
 # streams, with nothing of the check's own beside it.
 CHECK_ENGINE := check-snap check-head check-json check-tools check-det check-smoke check-kind check-decide $(if $(FULL),check-win)
-CHECK_REST   := check-adapters check-python check-image check-ocr check-ocr-compare check-upload check-mmbert $(if $(FULL),,check-win)
+CHECK_REST   := check-adapters check-python check-image check-ocr check-ocr-compare check-upload check-serve check-mmbert $(if $(FULL),,check-win)
 CHECK_BINS   := pinfer $(addprefix $(B)tests/,snapcheck$(EXE) headcheck$(EXE) jsoncheck$(EXE) toolcheck$(EXE) imagecheck$(EXE))
 SPARE_CPUS    = $(shell n=`getconf _NPROCESSORS_ONLN 2>/dev/null`; \
                   c=`cat /sys/devices/system/cpu/cpu*/topology/thread_siblings_list 2>/dev/null | sort -u | wc -l`; \
@@ -1126,6 +1127,23 @@ check-tools: check-toolcheck pinfer
 	if command -v python3 >/dev/null 2>&1; then python3 tests/toolserve.py ./pinfer $$have; \
 	else echo "check-tools: no python3 - skipping tests/toolserve.py"; fi
 
+# What `pinfer serve` owes a request it cannot answer and one that leaves
+# (tests/servecheck.py, standard library only): a content part that is not
+# text or a picture (input_audio, video_url, file, a made-up type) is a 400
+# that names it, from the server and from the CLI's --messages; a picture
+# sent to a text-only file is the "takes text only" 400 at 1.5 MB as at a
+# few bytes, with Expect: 100-continue too, where a long text is still the
+# 413; and a client that hangs up on a non-streamed answer stops it (finish
+# abort) where it used to run to its cap. SmolLM2-360M, the text-only file,
+# gets every case; Gemma 4 E2B the content parts, refused on a file with a
+# tower. About 8 s on the desktop.
+SERVE_MODELS := smollm2-360m.pnf gemma-4-e2b.pnf
+check-serve: pinfer
+	@if ! command -v python3 >/dev/null 2>&1; then echo "check-serve: no python3 - skipping"; exit 0; fi; \
+	if [ ! -f "$(MODELS)/smollm2-360m.pnf" ]; then echo "check-serve: no smollm2-360m.pnf in $(MODELS) - skipping"; exit 0; fi; \
+	have=""; for f in $(SERVE_MODELS); do [ -f "$(MODELS)/$$f" ] && have="$$have $(MODELS)/$$f"; done; \
+	python3 tests/servecheck.py ./pinfer $$have
+
 # Determinism, on whatever backend this build has: the same prompt through
 # `pinfer logits --dump` twenty times must hash the same, and requests asked
 # cold, warm and around a neighbour through `pinfer serve` must give the same
@@ -1343,4 +1361,4 @@ clean:
 	rm -rf build
 
 -include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d $(B)tests/kref.d $(B)tests/kmodel.d)
-.PHONY: clean check check-full check-smoke check-args check-upload check-image check-vision check-vision-enc check-c check-md-sanitize check-decide check-decide-sanitize check-inline check-snap check-head check-json check-toolcheck check-tools check-det check-probe check-adapters check-kquant check-python check-ocr-compare check-native remote
+.PHONY: clean check check-full check-smoke check-args check-upload check-image check-vision check-vision-enc check-c check-md-sanitize check-decide check-decide-sanitize check-inline check-snap check-head check-json check-toolcheck check-tools check-serve check-det check-probe check-adapters check-kquant check-python check-ocr-compare check-native remote

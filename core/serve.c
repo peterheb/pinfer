@@ -82,6 +82,7 @@ typedef struct {
     double last;            /* pn_time_ms of the accept or of the last byte */
     int    ready;           /* whole, and on the FIFO */
     double drain_until;     /* refused: 0, or when to stop reading (conn_refuse) */
+    int    sent_eof;        /* closed its sending side with the request (client_gone) */
 } conn;
 
 typedef struct {
@@ -255,6 +256,14 @@ static void sb_num(sbuf *b, double v) {
     if (isfinite(v)) sb_printf(b, "%.8g", v); else sb_puts(b, v > 0 ? "1e308" : "-9999");
 }
 
+/* What a text-only file says to a request with a picture in it, whatever
+ * the request's size (conn_refuse). */
+static void text_only_why(const pn_model *m, char *why, size_t n) {
+    snprintf(why, n, "%s takes text only: images need a file converted with its vision tower (%s)",
+             m->hdr.name, pn_model_kind(m) == PN_KIND_EMBED ? "EmbeddingGemma 2"
+                          : "Qwen3.5, Gemma 4, LFM2.5-VL, LFM3-VL, North-Micro-Vision");
+}
+
 /* ---------------------------------------------------------------- http -- */
 
 /* Exactly one response is being written at any moment, so "the write failed"
@@ -264,6 +273,22 @@ static void sb_num(sbuf *b, double v) {
  * with a 30 s SO_SNDTIMEO, so a client that stops reading sets the flag too
  * rather than stalling the server behind its receive window. */
 static int wr_fail;
+
+/* The active client, watched for a hangup between tokens, or -1. A request
+ * answered in one piece writes nothing until the end, so a client that gives
+ * up (curl -m 1, a closed tab) never fails a write: a 1500-token answer on
+ * SmolLM2-360M ran to its cap 17.7 s after the client had left. A peer that
+ * closes reads as end of stream on its socket, which pn_sock_peer_gone
+ * peeks for: one zero-timeout poll a token, beside pump()'s own, against a
+ * token of 10-60 ms. A client that closed its sending side as it sent the
+ * request (shutdown(SHUT_WR), nc -N) still reads its answer, and that end of
+ * stream came before the answer began, so such a socket is not watched and
+ * only a failed write ends its generation. */
+static int watch_fd = -1;
+
+static int client_gone(void) {
+    return wr_fail || (watch_fd >= 0 && pn_sock_peer_gone(watch_fd));
+}
 
 static void send_all(int fd, const char *buf, size_t n) {
     while (n) {
@@ -1124,20 +1149,17 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
                  * client got HTTP 200 and a non-answer. An image part becomes
                  * the template's placeholder, and one this model cannot see
                  * is a 400 that says so: answering as if the picture were not
-                 * there is an answer to a different question. */
-                const char *why = NULL;
+                 * there is an answer to a different question. So is a part
+                 * that is neither, audio or video, which pn_chat_content
+                 * names. */
                 int nu = 0;
                 char *ctext = pn_chat_content(m->chat_id, role, &d,
                                               pn_json_get(&d, &d.nodes[i], "content"),
                                               urls + n_urls, MAX_IMG - n_urls, &nu,
-                                              pn_model_meta(m, "image.prompt"), &why);
+                                              pn_model_meta(m, "image.prompt"),
+                                              img_why, sizeof img_why);
                 if (!ctext || (nu && !pn_model_has_vision(m))) {
-                    if (!pn_model_has_vision(m))
-                        snprintf(img_why, sizeof img_why, "%s takes text only: images need a "
-                                 "file converted with its vision tower (Qwen3.5, Gemma 4, LFM2.5-VL, "
-                                 "LFM3-VL, North-Micro-Vision)", m->hdr.name);
-                    else
-                        snprintf(img_why, sizeof img_why, "%s", why);
+                    if (nu && !pn_model_has_vision(m)) text_only_why(m, img_why, sizeof img_why);
                     free(ctext);
                     bad = img_why;
                     break;
@@ -1519,7 +1541,7 @@ static void handle_completion(server *sv, int fd, char *body, int chat_mode) {
              * a token that costs 10-60 ms: a slow client keeps being read and
              * a new connection keeps being accepted while the model works. */
             pump(sv, 0);
-            if (wr_fail) finish = "abort";
+            if (client_gone()) finish = "abort";
         }
         if (finish) break;
     }
@@ -1804,11 +1826,7 @@ static char *embed_input(server *sv, pn_json_doc *d, pn_json_node *it, const cha
         pn_json_node *iu = pn_json_get(d, p, "image_url");
         if (p->kind == PNJ_OBJ && (!strcmp(type, "image_url") || iu)) {
             const char *url = iu && iu->kind == PNJ_STR ? iu->v.str : pn_json_str(d, iu, "url", "");
-            if (!pn_model_has_vision(sv->m)) {
-                snprintf(why, whyn, "%s takes text only: images need a file converted with "
-                         "its vision tower (EmbeddingGemma 2)", sv->m->hdr.name);
-                break;
-            }
+            if (!pn_model_has_vision(sv->m)) { text_only_why(sv->m, why, whyn); break; }
             if (*n_urls == MAX_IMG) { snprintf(why, whyn, "at most %d images in an input", MAX_IMG); break; }
             if (!mark) mark = pn_image_marker(sv->m);
             urls[(*n_urls)++] = url;
@@ -2217,21 +2235,42 @@ static int req_whole(conn *k) {
     return k->content_len <= 0 || (long)(k->in.n - k->body_off) >= k->content_len;
 }
 
+/* Whether `pat` occurs in the n bytes at s, which need no terminator. */
+static int has_bytes(const char *s, size_t n, const char *pat) {
+    size_t L = strlen(pat);
+    for (size_t p = 0; p + L <= n; p++)
+        if (s[p] == pat[0] && !memcmp(s + p, pat, L)) return 1;
+    return 0;
+}
+
 /* A request over the cap, answered 413 as soon as its headers say so: a
  * client waiting on Expect: 100-continue (curl, past a kilobyte) then never
  * sends the body at all. Most clients send all of it before they read a
  * word, though, and a socket closed with bytes unread answers the rest with
  * a reset, which such a client sees in place of the 413. So the answer is
  * followed by a half-close, and what still arrives is read and thrown away
- * until the client hangs up or DRAIN_MS passes. */
+ * until the client hangs up or DRAIN_MS passes.
+ *
+ * A text-only file's request is refused for its size only once a cap's worth
+ * of it has come in (conn_read), so that a picture in it can be told from a
+ * long text: a part's "image_url" key comes before its base64, so the first
+ * megabyte names it. That request gets the 400 a small picture gets, the
+ * reason it cannot be answered at any size, where it got "request over 1.0
+ * MB". No more is held than a request under the cap holds. */
 static void conn_refuse(server *sv, int i) {
     conn *k = &sv->cn[i];
-    char msg[160];
-    snprintf(msg, sizeof msg, "request over %.1f MB%s", sv->max_req / 1048576.0,
-             sv->max_req > MAX_REQ ? ": send fewer or smaller pictures (GET "
-                                     "/v1/models gives pinfer.vision.max_request)"
-                                   : "");
-    send_error(k->fd, "413 Payload Too Large", NULL, msg);
+    char msg[400];
+    if (!pn_model_has_vision(sv->m) && k->body_off < k->in.n
+        && has_bytes(k->in.p + k->body_off, k->in.n - k->body_off, "\"image_url\"")) {
+        text_only_why(sv->m, msg, sizeof msg);
+        send_error(k->fd, "400 Bad Request", NULL, msg);
+    } else {
+        snprintf(msg, sizeof msg, "request over %.1f MB%s", sv->max_req / 1048576.0,
+                 sv->max_req > MAX_REQ ? ": send fewer or smaller pictures (GET "
+                                         "/v1/models gives pinfer.vision.max_request)"
+                                       : "");
+        send_error(k->fd, "413 Payload Too Large", NULL, msg);
+    }
     pn_sock_shut_wr(k->fd);
     sb_free(&k->in);
     k->drain_until = pn_time_ms() + DRAIN_MS;
@@ -2254,8 +2293,9 @@ static void conn_read(server *sv, int i) {
             k->in.n += (size_t)got;
             k->in.p[k->in.n] = 0;
             k->last = pn_time_ms();
-            /* req_whole reads the headers once they are in */
-            if (k->in.n > sv->max_req || (!req_whole(k) && k->body_off &&
+            /* req_whole reads the headers once they are in; a text-only
+             * file reads up to the cap before it refuses (conn_refuse) */
+            if (k->in.n > sv->max_req || (!req_whole(k) && k->body_off && pn_model_has_vision(sv->m) &&
                                           k->content_len > (long)(sv->max_req - k->body_off))) {
                 conn_refuse(sv, i);
                 continue;
@@ -2264,6 +2304,7 @@ static void conn_read(server *sv, int i) {
         }
         if (got == 0) {                       /* the peer is done sending */
             if (!req_whole(k)) { conn_drop(sv, i); return; }
+            k->sent_eof = 1;
             break;
         }
         if (pn_sock_would_block()) break;
@@ -2635,13 +2676,16 @@ static void serve_head(server *sv) {
      * parser refuses rather than the end of the request */
     size_t body_len = body_off <= k->in.n ? k->in.n - body_off : 0;
     if (k->content_len >= 0 && (size_t)k->content_len < body_len) body_len = (size_t)k->content_len;
+    int watch = !k->sent_eof;
     memset(k, 0, sizeof *k);
     k->fd = -1;
 
     pn_sock_blocking(fd, WRITE_S);
 
     wr_fail = 0;
+    watch_fd = watch ? fd : -1;
     route(sv, fd, rq, body_off, body_len);
+    watch_fd = -1;
     pn_sock_close(fd);
     free(rq);
 }

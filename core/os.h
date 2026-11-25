@@ -62,6 +62,11 @@ int   pn_sock_would_block(void);                       /* after a -1 */
 void  pn_sock_blocking(int fd, int send_timeout_s);    /* for the answer */
 void  pn_sock_close(int fd);
 void  pn_sock_shut_wr(int fd);  /* no more to send: the peer reads an end */
+/* The peer has closed its end or reset it: a zero-timeout poll and, when
+ * that says readable, a one-byte peek that reads end of stream or an error.
+ * Bytes still waiting (a pipelined request) are not a hangup. Nothing is
+ * consumed. */
+int   pn_sock_peer_gone(int fd);
 /* Wait up to `ms` for any of `fd` to be readable; ready[i] says which. */
 int   pn_sock_wait(const int *fd, int *ready, int n, int ms);
 

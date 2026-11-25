@@ -343,6 +343,14 @@ void pn_sock_close(int fd) { closesocket((SOCKET)fd); }
 
 void pn_sock_shut_wr(int fd) { shutdown((SOCKET)fd, SD_SEND); }
 
+int pn_sock_peer_gone(int fd) {
+    WSAPOLLFD pf = { (SOCKET)fd, POLLRDNORM, 0 };
+    if (WSAPoll(&pf, 1, 0) <= 0) return 0;
+    char c;
+    int k = recv((SOCKET)fd, &c, 1, MSG_PEEK);   /* readable: returns at once */
+    return k == 0 || (k == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK);
+}
+
 int pn_sock_wait(const int *fd, int *ready, int n, int ms) {
     WSAPOLLFD pf[64];
     if (n > 64) n = 64;

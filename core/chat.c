@@ -15,6 +15,7 @@
 
 #include <ctype.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 
@@ -186,11 +187,11 @@ const char *pn_chat_image_marker(uint32_t chat_id) {
  * just that: a file with such a task carries no image.prompt (core/model.c). */
 char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
                       pn_json_node *content, const char **urls, int max_urls,
-                      int *n_urls, const char *image_prompt, const char **why) {
+                      int *n_urls, const char *image_prompt, char *why, size_t why_n) {
     const char *mark = pn_chat_image_marker(chat_id);
     pn_str s = {0};
     *n_urls = 0;
-    *why = NULL;
+    why[0] = 0;
     if (!content || content->kind != PNJ_ARR) {
         pn_str_puts(&s, content && content->kind == PNJ_STR ? content->v.str : "");
         return s.p ? s.p : strdup("");
@@ -207,9 +208,12 @@ char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
         if (lfm3_tool && j != content->first) pn_str_puts(&s, "\n");
         if (!strcmp(type, "image_url") || iu) {
             /* {"url": "..."} as OpenAI sends it, or the bare string some
-             * clients write */
+             * clients write. Counted before any refusal below, so that the
+             * server can tell a text-only file's client so (core/serve.c). */
             const char *url = iu && iu->kind == PNJ_STR ? iu->v.str : pn_json_str(d, iu, "url", "");
-            if (!mark) { *why = "this model's template has no images"; break; }
+            if (*n_urls < max_urls) urls[*n_urls] = url;
+            (*n_urls)++;
+            if (!mark) { snprintf(why, why_n, "this model's template has no images"); break; }
             /* Qwen3.5's Jinja: raise_exception('System message cannot
              * contain images.'); MiMo's renders it like any other part */
             /* Gemma 4's renders only the text of a system message's parts,
@@ -218,17 +222,24 @@ char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
              * so an image in either would be */
             if ((chat_id == PN_CHAT_QWEN35 || is_gemma4(chat_id) || chat_id == PN_CHAT_COHERE)
                 && !strcmp(role, "system")) {
-                *why = "a system message cannot carry an image in this template";
+                snprintf(why, why_n, "a system message cannot carry an image in this template");
                 break;
             }
             if (chat_id == PN_CHAT_COHERE && strcmp(role, "user")) {
-                *why = "only a user message can carry an image in this template";
+                snprintf(why, why_n, "only a user message can carry an image in this template");
                 break;
             }
-            if (*n_urls < max_urls) urls[*n_urls] = url;
-            (*n_urls)++;
             pn_str_puts(&s, mark);
             continue;
+        }
+        /* Anything but text or a picture - input_audio, video_url, file - is
+         * refused by name. Dropping it answered a question the client did
+         * not ask: Gemma 4 and Nemotron, sent a spoken question, said that
+         * no audio was provided, with a 200. A part with no type is read as
+         * text, which is what a client that leaves the type off means. */
+        if (*type && strcmp(type, "text")) {
+            snprintf(why, why_n, "content part type %.40s is not supported", type);
+            break;
         }
         const char *t = pn_json_str(d, part, "text", "");
         if (!*t) continue;
@@ -248,7 +259,7 @@ char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
         }
         pn_str_puts(&s, t);
     }
-    if (*why) { pn_str_free(&s); return NULL; }
+    if (why[0]) { pn_str_free(&s); return NULL; }
     if (*n_urls && !texts && image_prompt && !strcmp(role, "user")) pn_str_puts(&s, image_prompt);
     return s.p ? s.p : strdup("");
 }
