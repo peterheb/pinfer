@@ -57,7 +57,7 @@ Or skip Python: every file in `models.json` is on models.pinfer.dev, under
 the first twelve hex digits of its SHA-256, so a board needs only `curl`:
 
 ```sh
-curl -fLO https://models.pinfer.dev/2db34692509d/minicpm5-1b.pnf  # build.url
+curl -fLO https://models.pinfer.dev/83110b69219e/minicpm5-1b.pnf  # build.url
 sha256sum minicpm5-1b.pnf  # the same as build.file_sha256
 ```
 
@@ -379,7 +379,7 @@ both columns.
 | LFM2.5-1.2B-Instruct, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 727 MB | 723.4 MB | 153.3 tok/s | 17.1 tok/s | 19.2 tok/s |
 | LFM2.5-2.6B, official QAD-Q4_0 at `--type q4_0` ‡ ‖ ↻ | 1654 MB | 1642.7 MB | 63.6 tok/s | 7.5 tok/s | 8.3 tok/s |
 | LFM3-1.7B, **`q4_k`** + imatrix § ✦ | 1148 MB | 1137.9 MB | 85.3 tok/s | 9.8 tok/s | 10.7 tok/s |
-| Aion-1.0-Instruct-2.3B, **`q6_k`** + imatrix § ✶ | 1883 MB | 1878.0 MB | not taken | 6.7 tok/s | not taken |
+| Aion-1.0-Instruct-2.3B, **`q6_k`** + imatrix § ✶ | 1883 MB | 1878.0 MB | 62.7 tok/s | 6.7 tok/s | 7.3 tok/s |
 | Qwen3.5-0.8B, **`q6_k`** from bf16 § ↻, image tower `q8_0` | 739 MB, 112 MB of it the image tower | 620.4 MB (+37.8 state) | 181.6 tok/s | 17.7 tok/s | 19.9 tok/s |
 | Qwen3.5-2B, **`q6_k`** from bf16 § ↻, image tower `q8_0` | 1915 MB, 359 MB of it the image tower | 1548.8 MB (+37.8 state) | 80.8 tok/s | 7.7 tok/s | 8.7 tok/s |
 | Qwen3.5-4B, **`q4_k`** from bf16 §, `-c 2048`, image tower `q8_0` | 3114 MB, 361 MB of it the image tower | 2746.0 MB (+100.6 state) | 34.3 tok/s | 4.2 tok/s | 4.6 tok/s |
@@ -439,7 +439,11 @@ by side are this pass's, 8.1 and 11.3, at 1529.8 and 1137.9 MB a token:
 a token, 64.1 / 8.1 / 8.9 tok/s). Since 2026-11-24 the row is the
 `q6_k`+im file that replaced it
 ([below](#aion-10-instruct-23b-where-the-k-quants-read-better-than-the-checkpoint-and-gsm8k-picks-q6_k)).
-Its decode, 6.7 tok/s, comes from the same board's 2026-11-23 ladder pass.
+Its decode, 6.7 tok/s, came first from the same board's 2026-11-23 ladder
+pass. The whole row was then taken on 2026-11-24 by the same protocol on
+the same board and engine (`fb5e390`; the engine is unchanged at `3adfc4e`,
+whose changes are serve's and chat's): 62.7 / 6.7 / 7.3 tok/s, 0x0 and
+2400 MHz at both ends, 63.1 °C at the end, spread under 1.4% on every column.
 Prefill and the two-stage head were not taken for it.
 
 ✧ **LFM3-VL-2B's row is `pi5a` too**, the ✦ board, on 2026-10-28 with
@@ -882,7 +886,7 @@ formats read at two cores is not the instrument it was.
 | Ryzen 9 9950X | `avx2` | LFM2.5-1.2B QAD q4_0 | 2584 tok/s | 92.3 tok/s |
 | Ryzen 9 9950X | `avx2` | Spark-X2.5-1.7B q6_k | 1334 tok/s | 44.3 tok/s |
 | Ryzen 9 9950X | `avx2` | LFM3-1.7B q4_k+im | 1591 tok/s | 56.4 tok/s |
-| Ryzen 9 9950X | `avx2` | Aion-1.0-Instruct-2.3B q4_k+im | 1121 tok/s | 38.9 tok/s |
+| Ryzen 9 9950X | `avx2` | Aion-1.0-Instruct-2.3B q6_k+im | 1006 tok/s | 32.8 tok/s |
 | Ryzen 9 9950X | `avx2` | LFM3-VL-2B, q6_k with three classes at q4_k, +im | 1506 tok/s | 52.6 tok/s |
 
 The first three Ryzen rows are 2026-10-22 on tree `1984b5c` (`pinfer bench -t 16 --draft 0`,
@@ -901,8 +905,11 @@ row. Aion's row is 2026-11-24 on tree `fb5e390`, the same protocol, its
 prefill 11.0% under (one run of seven) to 1.2% over the median and decode
 10.3% under (the same run) to 0.5% over, 42.6 tok/s through the two-stage
 head; LFM3-1.7B beside it read 1585 / 57.9 / 62.3, within 3% of its row.
-That row is the `q4_k`+im file Aion shipped as first. The `q6_k`+im file
-that replaced it on 2026-11-24 has not been benched here. Prefill is about twice the 2026-10-03 rows (1516, 1165
+Those were the `q4_k`+im file Aion shipped as first. The row is now the
+`q6_k`+im file that replaced it, 2026-11-24 on tree `409f1d2` (the engine
+of `fb5e390`), the same protocol on a quiet box (load 0.1 at the start):
+prefill 1006 tok/s, 2.1% under to 0.5% over the median, decode 32.8,
+3.4% under to 0.9% over, 35.1 tok/s through the two-stage head. Prefill is about twice the 2026-10-03 rows (1516, 1165
 and 706 tok/s) with decode level. Two steps account for most of it: `VPDPBUSD`
 picked at startup (15-23% here, see the VNNI paragraph under the backends)
 and, on a CPU with AVX512-VNNI, a sixteen-row zmm prompt panel (21-38% by
