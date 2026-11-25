@@ -54,7 +54,7 @@
         "weight_type": "q8_0",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q8_0 --lmhead q8_0 --vision-type q8_0",
-        "size_bytes": 2045605632,
+        "size_bytes": 2045605696,
         "size_mb": 2045.6,
         "bytes_by_type": {
           "f32": 3442688,
@@ -62,8 +62,8 @@
         },
         "imatrix": null,
         "payload_sha256": "e3507196a43d73ba3c77b26ef8bb3e2176a455fd168ae98ec7a52bb249ddf77e",
-        "converter": "pinfer-tools 0.2.0 e747675",
-        "converted": "2026-10-28",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
         "reason": "q8_0 by paired decisions against Liquid's own system_one in fp32 (RTX 5090, TF32 off) on 111 text requests and 233 answers: mean KL 2.1e-4, max |dp| 0.064, 233/233 top picks, where Liquid's own bf16 is 6.4e-5, 0.024 and 231/233; prose -0.05% against the f32 file on eight WikiText-2 windows (t -0.96). Every K build moves a noul past check-full's 0.1 (0.72 in the reference, 0.83 to 0.87) and flips levels or picks, and Liquid's bf16 gives no ground for a wider tolerance: q6_k 9.4e-4, 0.140, 230/233 (prose +1.15%, t 10.5); q4_k with six classes at q6_k, LFM3-VL-2B's recipe, 2.5e-3, 0.150, 229/233 (+0.49%, t 2.5), and the same on d1-2B's own importance matrix 1.5e-3, 0.106, 230/233 (+2.49%, t 13.5, observed and not explained: WikiText-2 is the matrix's corpus); q4_k 4.9e-3, 0.197, 220/233 (+5.59%, t 16.7). The f32 file is within 2.3e-3 of the reference. README, 'd1-2B, typed questions in sets: recipe 3'.",
         "vision": {
@@ -72,8 +72,8 @@
           "bytes": 201546752,
           "reason": "q8_0, LFM3-VL-2B's tower type. Budget 768, where the picks level off: against Liquid's fp32 at its own size (media.py's 1638400-pixel cap, the file's decide.max_pixels, up to 1681 tokens here) on 158 requests with a picture (518 picks), the q8_0 file keeps 498 top picks at 256 (mean KL 1.2e-2), 499 at 576 (4.8e-3), 512 at 768 (1.0e-3), 511 at 1024 (4.3e-4), 512 at 1600 (1.7e-4) and 513 at its own size (9.8e-5, every input_tokens Liquid's). Paired pick by pick, 768 gains 17 and loses 3 on 256 (exact p 0.0026) and 16 and 3 on 576 (p 0.0044), and its own size gains 3 and loses 2 on 768 (p 1). On pi5a a 2048 x 1536 photograph's five questions take 17.3 s at 768 (6.56 s to encode, 15.3 s to the first token), 6.4 s at 256 (1.49 s) and 45.5 s at its own size (22.28 s): 2.7 times 256's wait, 62% less than its own size's. LFM3-VL-2B keeps 256 because there only scene text moved with the budget; here the decisions do. --image-tokens 1650 gives Liquid's own size and exact input_tokens; 256 is faster and coarser. The desktop encodes the photograph in 112 ms at 256, 460 ms at 768 and 1372 ms at its own 1610 tokens. README, 'd1-2B, typed questions in sets: recipe 3'."
         },
-        "file_sha256": "e73f6861e06d8947aa217209df2ecdfb45cbc1e1e50b6f1e8bfa25fb548a8d42",
-        "url": "https://models.pinfer.dev/e73f6861e06d/d1-2b.pnf"
+        "file_sha256": "cd56636fb402ef37e8bd2d73fc6a83fae6bf0a0e083f53b0a8437338dcce5dff",
+        "url": "https://models.pinfer.dev/cd56636fb402/d1-2b.pnf"
       },
       "geometry": {
         "layers": 24,
@@ -101,7 +101,7 @@
         "decide_mean_kl_vs_fp32": 0.00021,
         "decide_top_pick_same_as_fp32": "233/233"
       },
-      "notes": "A decision model, not a chat model: LFM3-VL-2B post-trained by Liquid AI to answer typed questions about a state (noul, choice, score, an estimate over a range, a multiple choice, a box and boxes, a read of text), up to 16 of them packed after the state and read in one forward pass, each answer api.py's answer() key for key and its typed ones through the checkpoint's calibration.json (pinfer decide; POST /v1/systemone and /v1/decisions). The converter recognises the checkpoint by its remote-code class and pins its ten code files by sha256 (prompt.py e5344f65), writes decide.recipe 3, the set size, option codes and 1638400-pixel cap as decide.* params and calibration.json as the decide.calibration metadata, and no sampling defaults; chat, run, embed and rerank refuse the file. The set is attention.py's pack_set: on the 6 full-attention layers of 24 a question's rows see the state and their own question both ways, and the 13 convolution and 5 sliding-window layers stay causal (core/forward.c pn_forward_set); the readouts are api.py's, box.py's and grid.py's, one C function each (core/decide_set.c). A text read is pointer.py's, which has no weights: its start and end slots scored against the state's text positions and the BOS (nothing), the span clipped to the one JSON string it falls in, with that string's RFC 6901 path. A date, or a number with no range, is the same pointer with a value parsed from the span by the checkpoint's parsing.py, which pinfer does not port yet, and is a 422 that says so; so are spoken questions and video. A choice of one option is answered at probability 1, as prompt.py and api.py answer it. Prompts: 353 of 353, and their sets and read positions, byte- and id-identical to Liquid's prompt.py, attention.py and pointer.py (tests/decide/golden-d1-2b.jsonl); 66 readouts byte for byte with api.py's, a read's found within 1e-12 (readouts-d1-2b.jsonl). Against Liquid's own system_one in fp32: keys, order, strings and usage identical; the f32 file's floats within 2.3e-3 on 112 text requests (238 answers) and 1.6e-2 on 16 with a picture at --image-tokens 1600; the q8_0 file's within 6.4e-2 on the text, and on 12 more asking 30 reads (47 answers) its every span, text and path Liquid's, found within 1.2e-2. Retagged 2026-10-28 for an image budget of 768 (was 256) after the Pi 5's times (vision.reason); payload sha unchanged.",
+      "notes": "A decision model, not a chat model: LFM3-VL-2B post-trained by Liquid AI to answer typed questions about a state (noul, choice, score, an estimate over a range, a multiple choice, a box and boxes, a read of text), up to 16 of them packed after the state and read in one forward pass, each answer api.py's answer() key for key and its typed ones through the checkpoint's calibration.json (pinfer decide; POST /v1/systemone and /v1/decisions). The converter recognises the checkpoint by its remote-code class and pins its ten code files by sha256 (prompt.py e5344f65), writes decide.recipe 3, the set size, option codes and 1638400-pixel cap as decide.* params and calibration.json as the decide.calibration metadata, and no sampling defaults; chat, run, embed and rerank refuse the file. The set is attention.py's pack_set: on the 6 full-attention layers of 24 a question's rows see the state and their own question both ways, and the 13 convolution and 5 sliding-window layers stay causal (core/forward.c pn_forward_set); the readouts are api.py's, box.py's and grid.py's, one C function each (core/decide_set.c). A text read is pointer.py's, which has no weights: its start and end slots scored against the state's text positions and the BOS (nothing), the span clipped to the one JSON string it falls in, with that string's RFC 6901 path. A date, or a number with no range, is the same pointer with a value parsed from the span by the checkpoint's parsing.py, which pinfer does not port yet, and is a 422 that says so; so are spoken questions and video. A choice of one option is answered at probability 1, as prompt.py and api.py answer it. Prompts: 353 of 353, and their sets and read positions, byte- and id-identical to Liquid's prompt.py, attention.py and pointer.py (tests/decide/golden-d1-2b.jsonl); 66 readouts byte for byte with api.py's, a read's found within 1e-12 (readouts-d1-2b.jsonl). Against Liquid's own system_one in fp32: keys, order, strings and usage identical; the f32 file's floats within 2.3e-3 on 112 text requests (238 answers) and 1.6e-2 on 16 with a picture at --image-tokens 1600; the q8_0 file's within 6.4e-2 on the text, and on 12 more asking 30 reads (47 answers) its every span, text and path Liquid's, found within 1.2e-2. Retagged 2026-10-28 for an image budget of 768 (was 256) after the Pi 5's times (vision.reason); payload sha unchanged. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): recipe was 'convert --type q8_0 --lmhead q8_0', without the tower's --vision-type (cardmeta.recipe looked for v.l0.q, which LFM3-VL's convolutional tower has not), and is now 'convert --type q8_0 --lmhead q8_0 --vision-type q8_0'; credit was absent and is now Liquid AI (cardmeta.CREDITS, by the source repo's org); payload sha unchanged, the tables 64 bytes longer (size_bytes 2045605696, was 2045605632).",
       "sampling": null
     },
     {
@@ -145,8 +145,8 @@
         },
         "imatrix": null,
         "payload_sha256": "3ca45523967e7acbe4a496fb94e5e332e449656717a71b27b6887f2d7f74b87d",
-        "converter": "pinfer-tools 0.2.0 ce717f2",
-        "converted": "2026-10-28",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
         "reason": "q8_0 by paired decisions against the f32 text on the same q8_0 tower, 308 decisions at budget 256: mean KL 8.3e-5, 301/301 top picks, nll of the f32 pick -3e-4 (t -0.74), closer to f32 than Liquid's own bf16 is to its fp32 (2.1e-4). q6_k is 3.9e-4 with one near-tie flip (+2.5e-3, t 2.33), q4_k 3.0e-3 with five firm flips. q8_0 is also the fastest on a Pi 5, because a decision is a prefill and prefill is compute-bound: 5.15 s for a 289-token ticket against 5.67 (q6_k) and 5.51 (q4_k). Fits 4 GB: peak RSS 3.23 GB with a tiled picture, of which 251 MB anonymous and the rest the mapped file, no swap (syl-demo, 2026-10-19). README, 'd1-3B, a decision model: the spike' and 'd1-3B, the product'.",
         "vision": {
@@ -155,8 +155,8 @@
           "bytes": 458030208,
           "reason": "Budget 256, one crop that never tiles. Against Liquid's fp32 at its own tiling on 54 pictures that tile (277 decisions), the q8_0 file keeps 271 top picks at 256 (mean KL 7.9e-3), each changed pick one the reference made at 0.70 or less, five of the six a 3-level clutter score; at --image-tokens 2816, the reference's own tiling, 276 (KL 1.6e-4) for 5.7 times the time on a Pi 5 (11.5 s against 65.0 s a picture and five questions, syl-demo). 768 keeps 273 (4.5e-3), 1536 274 (2.3e-3). The tower q8_0 against f32 under f32 text: mean KL 1.4e-4, 301/301. README, 'd1-3B, the product'."
         },
-        "file_sha256": "6f0a762d9c5f8369667c41fc87f7b30675aa390035983e4fcee5474000b76bf1",
-        "url": "https://models.pinfer.dev/6f0a762d9c5f/d1-3b.pnf"
+        "file_sha256": "fbbd248252c92f478c607f1e16f78b875794d89698ceba85a36fb899a94a7628",
+        "url": "https://models.pinfer.dev/fbbd248252c9/d1-3b.pnf"
       },
       "geometry": {
         "layers": 30,
@@ -185,12 +185,12 @@
         "decide_mean_kl_vs_fp32": 1.2e-4,
         "decide_top_pick_same_as_fp32": "254/254"
       },
-      "notes": "A decision model, not a chat model: LFM2.5-VL-3B post-trained by Liquid AI to answer typed questions (noul, choice, score) about a state in one forward pass, its answers Liquid's system_one and api.py answer() key for key (confidence the top probability), carried over TypeSafe's System One API (pinfer decide; POST /v1/systemone and /v1/decisions; pictures as assets, shrunk to 1 MP as runner.py does). The converter recognises the checkpoint by its remote-code class and its prompt.py by sha256 (a20b5f52), writes decide.recipe 1 and no sampling defaults; chat, run, embed and rerank refuse the file. The answer is a softmax over each option's best token form at the slot after the assistant header, read from those lm_head rows alone (core/decide.c); several questions share one prefill through a snapshot, as Liquid's trunk and branches. Prompts: 227 of 227 byte- and id-identical to Liquid's prompt.py (tests/decide/golden.jsonl). A choice of one option is answered at probability 1, as prompt.py and api.py answer it (a 422 before 2026-10-28). The f32 file against Liquid fp32 (transformers 5.20.2, RTX 5090, TF32 off): text max |dp| 4.5e-4, mean KL 3e-8; pictures at 2816 KL 3.9e-7. Against Liquid's own system_one in fp32 (tests/decidediff.py, 130 requests and 20 pictures over 1 MP, pictures at 2816): keys, order, picks and usage identical; the f32 file's floats within 2.6e-3 (mean KL 6.6e-8 and 5.6e-7), the q8_0 file's within 0.053 (1.2e-4 and 1.7e-4, 359/362 picks). Times: syl-demo, median of three warm runs after a discarded one; a 289-token ticket 5.15 s, each further question about 46 tokens and 0.87 s, a 640x480 photo with one question 9.16 s. Desktop (Ryzen 9 9950X, avx2, 16 threads): 0.40 s for the ticket. Retagged 2026-10-28 with tok.ignore_merges, which its tokenizer.json sets (payload sha unchanged): before it, 2347 of the 122215 vocabulary entries came out as BPE's merges cut them (counted on LFM2.5-2.6B's file, whose vocabulary and merges this one shares), ' impleme' as three tokens where the checkpoint has one, and tests/tokcheck.py's whole-vocabulary pass now reads 0 off; d1-3b-q6_k.pnf was retagged the same way.",
+      "notes": "A decision model, not a chat model: LFM2.5-VL-3B post-trained by Liquid AI to answer typed questions (noul, choice, score) about a state in one forward pass, its answers Liquid's system_one and api.py answer() key for key (confidence the top probability), carried over TypeSafe's System One API (pinfer decide; POST /v1/systemone and /v1/decisions; pictures as assets, shrunk to 1 MP as runner.py does). The converter recognises the checkpoint by its remote-code class and its prompt.py by sha256 (a20b5f52), writes decide.recipe 1 and no sampling defaults; chat, run, embed and rerank refuse the file. The answer is a softmax over each option's best token form at the slot after the assistant header, read from those lm_head rows alone (core/decide.c); several questions share one prefill through a snapshot, as Liquid's trunk and branches. Prompts: 227 of 227 byte- and id-identical to Liquid's prompt.py (tests/decide/golden.jsonl). A choice of one option is answered at probability 1, as prompt.py and api.py answer it (a 422 before 2026-10-28). The f32 file against Liquid fp32 (transformers 5.20.2, RTX 5090, TF32 off): text max |dp| 4.5e-4, mean KL 3e-8; pictures at 2816 KL 3.9e-7. Against Liquid's own system_one in fp32 (tests/decidediff.py, 130 requests and 20 pictures over 1 MP, pictures at 2816): keys, order, picks and usage identical; the f32 file's floats within 2.6e-3 (mean KL 6.6e-8 and 5.6e-7), the q8_0 file's within 0.053 (1.2e-4 and 1.7e-4, 359/362 picks). Times: syl-demo, median of three warm runs after a discarded one; a 289-token ticket 5.15 s, each further question about 46 tokens and 0.87 s, a 640x480 photo with one question 9.16 s. Desktop (Ryzen 9 9950X, avx2, 16 threads): 0.40 s for the ticket. Retagged 2026-10-28 with tok.ignore_merges, which its tokenizer.json sets (payload sha unchanged): before it, 2347 of the 122215 vocabulary entries came out as BPE's merges cut them (counted on LFM2.5-2.6B's file, whose vocabulary and merges this one shares), ' impleme' as three tokens where the checkpoint has one, and tests/tokcheck.py's whole-vocabulary pass now reads 0 off; d1-3b-q6_k.pnf was retagged the same way. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): credit was absent and is now Liquid AI (cardmeta.CREDITS, by the source repo's org); payload sha unchanged, size unchanged.",
       "sampling": null
     },
     {
       "id": "embeddinggemma-2",
-      "name": "EmbeddingGemma 2",
+      "name": "EmbeddingGemma-2",
       "family": "EmbeddingGemma",
       "vendor": "Google DeepMind",
       "parameters": "271M (text)",
@@ -221,7 +221,7 @@
         "weight_type": "q8_0",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q8_0 --embed q6_k --vision-type q8_0",
-        "size_bytes": 448783296,
+        "size_bytes": 448783552,
         "size_mb": 448.8,
         "bytes_by_type": {
           "f32": 22757472,
@@ -230,8 +230,8 @@
         },
         "imatrix": null,
         "payload_sha256": "3436ecda74f50fc915c5f4fa6d19b1a7425cb51c5925047c2bdf6c9e0846fab0",
-        "converter": "pinfer-tools 0.2.0 7cbce06",
-        "converted": "2026-10-16",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -239,8 +239,8 @@
           "bytes": 182325248,
           "reason": "q8_0: over tests/visionset.py's 220 pictures, least cosine 0.99815 (mean 0.99982) to the f32 tower's vectors, and of 370 text-to-picture queries (330 COCO captions, 40 OCR lines, the query prompt) one ranks another picture first; recall@1 93.8% against f32's 93.5%. 7.17 s a picture on pi5-8gb against f32's 23.06 s; q6_k (0.99755) and q4_k (0.98286, 5 queries changed) are slower. README, 'Gemma 4's image encoder, measured on what it is for'."
         },
-        "file_sha256": "1aa6ad78af9e3f37569a97c2c6ee0ecca6ea33077a27bc0246f2aaf9cecf65a6",
-        "url": "https://models.pinfer.dev/1aa6ad78af9e/embeddinggemma-2.pnf"
+        "file_sha256": "609418af0aef842025338eb0b8d62318ad4353e3eca8c22649e46b6545a4ee58",
+        "url": "https://models.pinfer.dev/609418af0aef/embeddinggemma-2.pnf"
       },
       "geometry": {
         "layers": 24,
@@ -264,12 +264,12 @@
         "embed_min_cosine_vs_fp32": 0.99963,
         "retrieval_top1_same_as_fp32_pct": 100.0
       },
-      "notes": "An embedding model, not a chat model: EmbeddingGemma 2's text tower (Gemma 4 block, bidirectional, 5 sliding layers of radius 512 to 1 full), mean pooling, a 512->768 projection, unit norm, Matryoshka 768/512/256/128. Audio tower not converted. Prompts on both sides, in the file's metadata and on /v1/models: embed.query_prompt 'task: search result | query: ', embed.document_prompt 'title: none | text: '; the client prepends them. q8_0 body with the 262144-row embedding at q6_k because that is the smallest build indistinguishable from fp32 on tests/stsbcheck.py --retrieval (309 STS-B queries, query/document prompts): top-1 document the same as the fp32 checkpoint for 100% of queries, 0.001% of clear orderings flipped, min cosine 0.99899, against 99.35% / 0.064% for a q4_k table and 99.03% / 0.049% for a q6_k body; STS-B pair cosines flip 0.00% for every build down to q4_k and could not separate them. 33 MB smaller than plain q8_0 at the same speed. pi5.embed_tok_s is examples/rag.py's 20 passages with the document prompt (517 tokens) through `pinfer embed` on pi5c, tree 60b72a2, page cache dropped, median of seven: 751.7 ms; bare (401 tokens) 620.0 ms, against Qwen3-Embedding's 383 tokens in 1558.8 ms on the same board and tree. Pi 4B (pi4b, gcc 12.2): 3698.3 ms, 140 tok/s. Peak RSS 226 MB. embed_min_cosine_vs_fp32 is tests/embedcheck.py against sentence-transformers 6.1 fp32. Since 2026-10-16 the file carries the image tower at q8_0 (+182.3 MB): `pinfer embed --image`, and /v1/embeddings content parts, give image vectors in the text's space, cosine 0.9998 and better to sentence-transformers fp32; the text tensors are byte-identical, so text vectors are the same bits.",
+      "notes": "An embedding model, not a chat model: EmbeddingGemma 2's text tower (Gemma 4 block, bidirectional, 5 sliding layers of radius 512 to 1 full), mean pooling, a 512->768 projection, unit norm, Matryoshka 768/512/256/128. Audio tower not converted. Prompts on both sides, in the file's metadata and on /v1/models: embed.query_prompt 'task: search result | query: ', embed.document_prompt 'title: none | text: '; the client prepends them. q8_0 body with the 262144-row embedding at q6_k because that is the smallest build indistinguishable from fp32 on tests/stsbcheck.py --retrieval (309 STS-B queries, query/document prompts): top-1 document the same as the fp32 checkpoint for 100% of queries, 0.001% of clear orderings flipped, min cosine 0.99899, against 99.35% / 0.064% for a q4_k table and 99.03% / 0.049% for a q6_k body; STS-B pair cosines flip 0.00% for every build down to q4_k and could not separate them. 33 MB smaller than plain q8_0 at the same speed. pi5.embed_tok_s is examples/rag.py's 20 passages with the document prompt (517 tokens) through `pinfer embed` on pi5c, tree 60b72a2, page cache dropped, median of seven: 751.7 ms; bare (401 tokens) 620.0 ms, against Qwen3-Embedding's 383 tokens in 1558.8 ms on the same board and tree. Pi 4B (pi4b, gcc 12.2): 3698.3 ms, 140 tok/s. Peak RSS 226 MB. embed_min_cosine_vs_fp32 is tests/embedcheck.py against sentence-transformers 6.1 fp32. Since 2026-10-16 the file carries the image tower at q8_0 (+182.3 MB): `pinfer embed --image`, and /v1/embeddings content parts, give image vectors in the text's space, cosine 0.9998 and better to sentence-transformers fp32; the text tensors are byte-identical, so text vectors are the same bits. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): source, card and source_url were absent and are now google/embeddinggemma-2; family was absent and is now EmbeddingGemma; credit was absent and is now Google DeepMind (cardmeta.CREDITS, by the source repo's org); payload sha unchanged, the tables 256 bytes longer (size_bytes 448783552, was 448783296).",
       "sampling": null
     },
     {
       "id": "gemma-4-e2b",
-      "name": "Gemma 4 E2B",
+      "name": "gemma-4-E2B-it",
       "family": "Gemma 4",
       "vendor": "Google DeepMind",
       "parameters": "2.3B effective, 5.1B with embeddings (the card); 4.6B in the file, 2.35B of it the per-layer token table",
@@ -300,7 +300,7 @@
         "weight_type": "q6_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q6_k --lmhead q6_k --ple q4_k --vision-type q8_0",
-        "size_bytes": 3385061504,
+        "size_bytes": 3385061760,
         "size_mb": 3385.1,
         "bytes_by_type": {
           "f32": 22012812,
@@ -310,8 +310,8 @@
         },
         "imatrix": null,
         "payload_sha256": "b20b159aaaf71d863dc256f281a27a39aabfe3f4edfb673ec821ed90c6b8d9d8",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -319,8 +319,8 @@
           "bytes": 183162624,
           "reason": "q8_0: +0.32% nll against the f32 tower (t 3.49, 220 images, 40631 answer tokens sampled from transformers fp32), 4 answers lost and 4 gained of 419 (75.4% either way), 7.51 s to encode 280 tokens on pi5-8gb against the f32 tower's 23.17 s. Only the f32 tower reads as itself; q6_k is +0.66% (t 6.70) and slower, q4_k +3.14%. Budget 280, the checkpoint's: 140 answers 69.9% (34 lost / 11 gained), 560 answers 79.7% (13 / 31, scene text and screens) for 30.7 s an image with prefill against 11.7 s. README, 'Gemma 4's image encoder, measured on what it is for'."
         },
-        "file_sha256": "9ff3c105a79e88defaf7184fc1166cb473c58f4d1224b4262d789bd782047e7f",
-        "url": "https://models.pinfer.dev/9ff3c105a79e/gemma-4-e2b.pnf"
+        "file_sha256": "2bb763644245feb6d5e1a3e64ec43933e5054ca0b4f13c7ec79a8d01db12c362",
+        "url": "https://models.pinfer.dev/2bb763644245/gemma-4-e2b.pnf"
       },
       "geometry": {
         "layers": 35,
@@ -342,7 +342,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 0.92
       },
-      "notes": "A chat model: Gemma 4 E2B's text decoder (35 layers of 1536, 5 sliding layers of 512 to 1 full, the last 20 reading layer 13's or 14's KV cache, a double-wide MLP on those, a per-layer token table, final logit softcap 30); audio tower not converted. Ships (since 2026-10-17) as --type q6_k throughout, the tied head at q6_k and the 262144 x 35 x 256 token table at q4_k: 3201.9 MB of text, of which the 1321.2 MB table is never streamed (core's cold tensor: a token reads one 5040-byte row, so it stays on the storage) and 1871.0 MB is read a token. The text was chosen again after a picture: over 220 pictures' answers sampled from transformers fp32 (40631 tokens), paired nll against an all-f32 file, t over images, this file reads +1.94% (t 11.93) where the file shipped 2026-10-08 to 10-17 (w_gate at q4_k) read +3.07% (t 14.39). w_gate at q4_k costs 1.10% after a picture (t 10.7) against 0.26% on chats, so it went back to q6_k, for 134 MB a token (decode 7.2 -> 6.8 tok/s on pi5-8gb, 7.2 -> 6.7 on syl-demo). The table stays q4_k: q8_0 would buy 0.63% more after a picture (t 7.9) at no decode cost, for 1.17 GB more download. q8_0 text throughout reads +0.50% after a picture but decodes at 5.3 tok/s for a 5112 MB file. Greedy answers to 419 questions at 280 tokens cannot rank the builds: this file 74.7%, the previous 75.4%, q8_0 text 75.9%, transformers fp32 76.4%, every sign test p >= 0.11. README, 'Gemma 4 E2B's text, chosen again after a picture'. ppl_vs_f32_pct is measured on chat, not prose: eight multi-turn conversations the model wrote itself (transformers fp32, pure sampling), paired nll against an f32 build, mean of the eight slices, t over slices: +0.92% (t 3.31); the previous recipe +1.19% (t 2.24), q8_0 +0.33%, q6_k +0.74%, plain q4_k (wv/w_down at q6_k) +12.83% (t 7.43); null control (q8_0 weights, fp32 vs int8 activations) -0.18%. Per class at q4_k: w_up +3.67%, ple_up +3.00%, wo +2.28%, wq +0.60%, ple_gate +0.54%, ple_proj +0.28%, w_gate +0.26%, wk +0.22%. On raw prose this IT model reads perplexity 27-330 and the builds swing +-12% a slice, so prose cannot rank them. Parity: an f32 file against transformers fp32 is within 0.026 of a logit on a chat prompt and 0.19 over 2100 tokens (argmax 2099/2100, the miss a 0.0024 tie); greedy 120- and 150-token answers byte-identical. pi5: syl-demo, 2026-10-17, page cache dropped, one discarded run, best of three bench --no-warm --draft 0 -c 2048, 0x0, peak RSS 2.02 GB, no major faults after the first run; a 280-token picture 7.38 s to encode and 4.64 s to prefill. The previous file read 58.8 / 7.3 / 7.9 tok/s (pi5c, branch gemma4-chat 60742eb, README protocol, spread under 0.8%, peak RSS 1.93 GB with 3.55 GB available; the 8 GB board off microSD 58.6 / 7.3 / 7.9) and on the Pi 4B (pi4b, gcc 12.2) 12.9 / 2.2 / 2.4 tok/s, peak RSS 1.94 GB; this file was not run on a Pi 4B. Card sampling in the file: temperature 1.0, top_p 0.95, top_k 64, repeat 1.0; --think puts <|think|> in a system turn. Since 2026-10-16 the file carries the image tower at q8_0 (+183.2 MB, the same tower E4B carries); the per-layer token table's row for the image token is the pad's, which is what transformers reads at an image position. On the f32 tower the previous file's text read +2.74% against f32 text after an image (t 15.58) and +2.53% against q8_0 text, which is what led to the text being measured again.",
+      "notes": "A chat model: Gemma 4 E2B's text decoder (35 layers of 1536, 5 sliding layers of 512 to 1 full, the last 20 reading layer 13's or 14's KV cache, a double-wide MLP on those, a per-layer token table, final logit softcap 30); audio tower not converted. Ships (since 2026-10-17) as --type q6_k throughout, the tied head at q6_k and the 262144 x 35 x 256 token table at q4_k: 3201.9 MB of text, of which the 1321.2 MB table is never streamed (core's cold tensor: a token reads one 5040-byte row, so it stays on the storage) and 1871.0 MB is read a token. The text was chosen again after a picture: over 220 pictures' answers sampled from transformers fp32 (40631 tokens), paired nll against an all-f32 file, t over images, this file reads +1.94% (t 11.93) where the file shipped 2026-10-08 to 10-17 (w_gate at q4_k) read +3.07% (t 14.39). w_gate at q4_k costs 1.10% after a picture (t 10.7) against 0.26% on chats, so it went back to q6_k, for 134 MB a token (decode 7.2 -> 6.8 tok/s on pi5-8gb, 7.2 -> 6.7 on syl-demo). The table stays q4_k: q8_0 would buy 0.63% more after a picture (t 7.9) at no decode cost, for 1.17 GB more download. q8_0 text throughout reads +0.50% after a picture but decodes at 5.3 tok/s for a 5112 MB file. Greedy answers to 419 questions at 280 tokens cannot rank the builds: this file 74.7%, the previous 75.4%, q8_0 text 75.9%, transformers fp32 76.4%, every sign test p >= 0.11. README, 'Gemma 4 E2B's text, chosen again after a picture'. ppl_vs_f32_pct is measured on chat, not prose: eight multi-turn conversations the model wrote itself (transformers fp32, pure sampling), paired nll against an f32 build, mean of the eight slices, t over slices: +0.92% (t 3.31); the previous recipe +1.19% (t 2.24), q8_0 +0.33%, q6_k +0.74%, plain q4_k (wv/w_down at q6_k) +12.83% (t 7.43); null control (q8_0 weights, fp32 vs int8 activations) -0.18%. Per class at q4_k: w_up +3.67%, ple_up +3.00%, wo +2.28%, wq +0.60%, ple_gate +0.54%, ple_proj +0.28%, w_gate +0.26%, wk +0.22%. On raw prose this IT model reads perplexity 27-330 and the builds swing +-12% a slice, so prose cannot rank them. Parity: an f32 file against transformers fp32 is within 0.026 of a logit on a chat prompt and 0.19 over 2100 tokens (argmax 2099/2100, the miss a 0.0024 tie); greedy 120- and 150-token answers byte-identical. pi5: syl-demo, 2026-10-17, page cache dropped, one discarded run, best of three bench --no-warm --draft 0 -c 2048, 0x0, peak RSS 2.02 GB, no major faults after the first run; a 280-token picture 7.38 s to encode and 4.64 s to prefill. The previous file read 58.8 / 7.3 / 7.9 tok/s (pi5c, branch gemma4-chat 60742eb, README protocol, spread under 0.8%, peak RSS 1.93 GB with 3.55 GB available; the 8 GB board off microSD 58.6 / 7.3 / 7.9) and on the Pi 4B (pi4b, gcc 12.2) 12.9 / 2.2 / 2.4 tok/s, peak RSS 1.94 GB; this file was not run on a Pi 4B. Card sampling in the file: temperature 1.0, top_p 0.95, top_k 64, repeat 1.0; --think puts <|think|> in a system turn. Since 2026-10-16 the file carries the image tower at q8_0 (+183.2 MB, the same tower E4B carries); the per-layer token table's row for the image token is the pad's, which is what transformers reads at an image position. On the f32 tower the previous file's text read +2.74% against f32 text after an image (t 15.58) and +2.53% against q8_0 text, which is what led to the text being measured again. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): source, card and source_url were absent and are now google/gemma-4-E2B-it; credit was absent and is now Google DeepMind (cardmeta.CREDITS, by the source repo's org); payload sha unchanged, the tables 256 bytes longer (size_bytes 3385061760, was 3385061504).",
       "sampling": {
         "defaults": {
           "temperature": 1,
@@ -361,7 +361,7 @@
     },
     {
       "id": "gemma-4-e4b",
-      "name": "Gemma 4 E4B",
+      "name": "gemma-4-E4B-it",
       "family": "Gemma 4",
       "vendor": "Google DeepMind",
       "parameters": "4.5B effective, 8B with embeddings (the card); 7.5B in the file, 2.82B of it the per-layer token table",
@@ -392,7 +392,7 @@
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_k --lmhead q6_k --promote ple_gate,ple_proj,ple_up,w_down,w_gate,wk,wo,wq,wv --vision-type q8_0",
-        "size_bytes": 5306963328,
+        "size_bytes": 5306963520,
         "size_mb": 5307.0,
         "bytes_by_type": {
           "f32": 23119784,
@@ -402,8 +402,8 @@
         },
         "imatrix": null,
         "payload_sha256": "ff9539e706cbbb6b8259368d9670f079a9ae50fd20acca56ec0ad286cac00c4f",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -411,8 +411,8 @@
           "bytes": 183998208,
           "reason": "q8_0, the same tower E2B ships (the checkpoints' tower tensors are the same bytes): +0.13% nll against the f32 tower (t 3.51, 220 images, 41179 answer tokens sampled from transformers bf16), 2 answers lost and 5 gained of 419, 7.38 s to encode 280 tokens on pi5-8gb against the f32 tower's ~23 s; q6_k +0.35% (t 6.22), q4_k +1.38%. E4B reads each rung at 40-53% of what E2B does, in the same order. Budget 280, E2B's measurement. README, 'Gemma 4's image encoder, measured on what it is for'."
         },
-        "file_sha256": "c2c4edcab866082e464a07071e1f057889db808aaba6242c3b7cd881c673e4aa",
-        "url": "https://models.pinfer.dev/c2c4edcab866/gemma-4-e4b.pnf"
+        "file_sha256": "0958ec1c3c0c4ffcb33978dd6afab7d8fbd8c9164e421c22795814dc45db4d22",
+        "url": "https://models.pinfer.dev/0958ec1c3c0c/gemma-4-e4b.pnf"
       },
       "geometry": {
         "layers": 42,
@@ -435,7 +435,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 1.14
       },
-      "notes": "A chat model: Gemma 4 E4B's text decoder (42 layers of 2560, two KV heads, 5 sliding layers of 512 to 1 full, the last 18 reading layer 22's or 23's KV cache, a 10240-wide MLP on every layer, a per-layer token table, final logit softcap 30); audio tower not converted. Ships as --type q4_k with every per-layer class but w_up promoted to q6_k, the tied head at q6_k and the 262144 x 42 x 256 token table at q4_k: 5122.9 MB, of which the 1585.4 MB table is never streamed and 3527.9 MB is read a token. ppl_vs_f32_pct is on eight multi-turn chats the model wrote itself (transformers fp32, pure sampling, E2B's 64 user turns), paired nll against an f32 build, mean of the eight slices, t over slices: +1.14% (t 4.58); q8_0 +0.25%, q6_k body with the q4_k table +0.73%, E2B's recipe (w_gate at q4_k instead) +1.72%, w_gate and w_up at q4_k +2.09%, plain q4_k +11.61% (t 7.12); null control (q8_0 weights, fp32 vs int8 activations) -0.15%. Per class at q4_k against the q6_k body: ple_up +6.95%, w_gate +0.98%, wo +0.96%, wk +0.89%, wq +0.43%, w_up +0.41%, ple_gate +0.10%, ple_proj -0.04% - w_up and w_gate swap places against E2B. A q6_k table measured +0.60% worse (t 9.31) than q4_k on the shipping body although its rows are closer to bf16; unexplained, recorded. Parity: an f32 file against transformers fp32 is within 0.056 of a logit on a chat prompt; over 2100 tokens of prose mean relative rms 4.1e-4, argmax 2099/2100 (the miss a 0.0034 tie); greedy 150-token answers byte-identical. pi5_8gb: README protocol, spread under 0.9%; -c 8192 reads 29.5 / 3.6 / 3.9 tok/s at 3.87 GB peak, and 16384 tokens prefilled in one window peak at 4.00 GB. Not run on a 4 GB board: 3528 MB is streamed a token against 3.6 GB free on the Pi 4B. Card sampling in the file: temperature 1.0, top_p 0.95, top_k 64, repeat 1.0; --think puts <|think|> in a system turn. Since 2026-10-16 the file carries the image tower at q8_0 (+184.0 MB, E2B's tower); the text tensors are byte-identical but for the per-layer token table's row for the image token, now the pad's, and text logits hash the same. After an image the shipped text reads +1.50% against q8_0 text (t 14.06), on the f32 tower, where E2B's previous file read +2.53%. E4B keeps its text, which already holds w_gate at q6_k (README, 'Gemma 4 E2B's text, chosen again after a picture'); whether its w_up at q4_k costs more after a picture than on chats was not measured.",
+      "notes": "A chat model: Gemma 4 E4B's text decoder (42 layers of 2560, two KV heads, 5 sliding layers of 512 to 1 full, the last 18 reading layer 22's or 23's KV cache, a 10240-wide MLP on every layer, a per-layer token table, final logit softcap 30); audio tower not converted. Ships as --type q4_k with every per-layer class but w_up promoted to q6_k, the tied head at q6_k and the 262144 x 42 x 256 token table at q4_k: 5122.9 MB, of which the 1585.4 MB table is never streamed and 3527.9 MB is read a token. ppl_vs_f32_pct is on eight multi-turn chats the model wrote itself (transformers fp32, pure sampling, E2B's 64 user turns), paired nll against an f32 build, mean of the eight slices, t over slices: +1.14% (t 4.58); q8_0 +0.25%, q6_k body with the q4_k table +0.73%, E2B's recipe (w_gate at q4_k instead) +1.72%, w_gate and w_up at q4_k +2.09%, plain q4_k +11.61% (t 7.12); null control (q8_0 weights, fp32 vs int8 activations) -0.15%. Per class at q4_k against the q6_k body: ple_up +6.95%, w_gate +0.98%, wo +0.96%, wk +0.89%, wq +0.43%, w_up +0.41%, ple_gate +0.10%, ple_proj -0.04% - w_up and w_gate swap places against E2B. A q6_k table measured +0.60% worse (t 9.31) than q4_k on the shipping body although its rows are closer to bf16; unexplained, recorded. Parity: an f32 file against transformers fp32 is within 0.056 of a logit on a chat prompt; over 2100 tokens of prose mean relative rms 4.1e-4, argmax 2099/2100 (the miss a 0.0034 tie); greedy 150-token answers byte-identical. pi5_8gb: README protocol, spread under 0.9%; -c 8192 reads 29.5 / 3.6 / 3.9 tok/s at 3.87 GB peak, and 16384 tokens prefilled in one window peak at 4.00 GB. Not run on a 4 GB board: 3528 MB is streamed a token against 3.6 GB free on the Pi 4B. Card sampling in the file: temperature 1.0, top_p 0.95, top_k 64, repeat 1.0; --think puts <|think|> in a system turn. Since 2026-10-16 the file carries the image tower at q8_0 (+184.0 MB, E2B's tower); the text tensors are byte-identical but for the per-layer token table's row for the image token, now the pad's, and text logits hash the same. After an image the shipped text reads +1.50% against q8_0 text (t 14.06), on the f32 tower, where E2B's previous file read +2.53%. E4B keeps its text, which already holds w_gate at q6_k (README, 'Gemma 4 E2B's text, chosen again after a picture'); whether its w_up at q4_k costs more after a picture than on chats was not measured. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): source, card and source_url were absent and are now google/gemma-4-E4B-it; credit was absent and is now Google DeepMind (cardmeta.CREDITS, by the source repo's org); payload sha unchanged, the tables 192 bytes longer (size_bytes 5306963520, was 5306963328).",
       "sampling": {
         "defaults": {
           "temperature": 1,
@@ -454,7 +454,7 @@
     },
     {
       "id": "nemotron-3.5-bolt-e4b",
-      "name": "Nemotron 3.5 Bolt E4B",
+      "name": "NVIDIA-Nemotron-3.5-Bolt-E4B",
       "family": "Nemotron 3.5 Bolt",
       "vendor": "NVIDIA",
       "parameters": "8B, 4B effective (the card); 7.6B in the file, 2.82B of it the per-layer token table",
@@ -735,8 +735,8 @@
         },
         "imatrix": null,
         "payload_sha256": "b020d6eb7e4e4c0c8b4e314055e9c5b4569bbaacb361b909c671f08dfb951c40",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 789c919",
+        "converted": "2026-10-20",
         "pinfer_min": "0.2.0",
         "file_sha256": "b7d4d8c8f71506cbf162502ede45e78c3410d9152b1e51d4750f27acf125b278",
         "url": "https://models.pinfer.dev/b7d4d8c8f715/granite-4.2-3b.pnf"
@@ -819,8 +819,8 @@
         },
         "imatrix": "granite-4.2-8b.npz",
         "payload_sha256": "e8d1bd809789c7883381f5c899b2714d9e9a7ba9490bc8af46800e69eae00fbf",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 789c919",
+        "converted": "2026-10-20",
         "pinfer_min": "0.2.0",
         "file_sha256": "92838c68392ac54177e09ac5bcd8df01c5828b264553ab61e5cbf4d15f5e57d6",
         "url": "https://models.pinfer.dev/92838c68392a/granite-4.2-8b.pnf"
@@ -895,7 +895,7 @@
         "weight_type": "q6_k",
         "quant_source": "gguf-repacked",
         "recipe": "convert --type q6_k (GGUF repack)",
-        "size_bytes": 665053248,
+        "size_bytes": 665053312,
         "size_mb": 665.1,
         "bytes_by_type": {
           "f32": 350208,
@@ -904,11 +904,11 @@
         },
         "imatrix": null,
         "payload_sha256": "0a2283364131fc473f3197fc5ebd666e40909be0e192b3bab995e18b397b209b",
-        "converter": "pinfer-tools 0.2.0 63e0dae",
-        "converted": "2026-11-24",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
-        "file_sha256": "fbf51a4579966f8f7119943096565f2604c11feab84d6c7e8bcc31d7113f40aa",
-        "url": "https://models.pinfer.dev/fbf51a457996/k2-horizon-0.9b.pnf"
+        "file_sha256": "acc9a910e9c5b8d702337bad84be09995844a9b846735bd1c13f116bc6d7a57b",
+        "url": "https://models.pinfer.dev/acc9a910e9c5/k2-horizon-0.9b.pnf"
       },
       "geometry": {
         "layers": 28,
@@ -923,7 +923,7 @@
         "reference_max_logit_diff": 0.013,
         "ppl_vs_f32_pct": 2.05
       },
-      "notes": "The only model with a full f32 baseline: f32 ppl 10.9870, --type q4_1 +2.08%, q4_k +2.18%, q6_k +1.97%, and a q4_1-from-bf16 build +12.34%. Unusually quantisation-sensitive (fp32-trained, 5120 FFN on 1536 hidden), so its ladder is an upper bound on the rest of the fleet, not a median. First file at 100.0% of the source's own weight bytes. Licence is the vendor repo's; the third-party GGUF repo declares none. Retagged 2026-11-24 for its name, which was Checkpoint_0000249 (Q4_K_M), the GGUF's general.name and quant, and is now K2-Horizon-0.9B, the repo's (convert's gguf_name); payload sha unchanged.",
+      "notes": "The only model with a full f32 baseline: f32 ppl 10.9870, --type q4_1 +2.08%, q4_k +2.18%, q6_k +1.97%, and a q4_1-from-bf16 build +12.34%. Unusually quantisation-sensitive (fp32-trained, 5120 FFN on 1536 hidden), so its ladder is an upper bound on the rest of the fleet, not a median. First file at 100.0% of the source's own weight bytes. Licence is the vendor repo's; the third-party GGUF repo declares none. Retagged 2026-11-24 for its name, which was Checkpoint_0000249 (Q4_K_M), the GGUF's general.name and quant, and is now K2-Horizon-0.9B, the repo's (convert's gguf_name); payload sha unchanged. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): license was absent (the third-party GGUF carries none) and is now apache-2.0, IFM/K2-Horizon-0.9B's card's; credit was absent and is now MBZUAI IFM (--meta: the repack's org is not the model's); payload sha unchanged, the tables 64 bytes longer (size_bytes 665053312, was 665053248).",
       "sampling": {
         "defaults": {
           "temperature": 0.6,
@@ -941,7 +941,7 @@
     },
     {
       "id": "k2-horizon-3.7b",
-      "name": "K2-Horizon 3.7B",
+      "name": "K2-Horizon-3.7B",
       "family": "K2-Horizon",
       "vendor": "MBZUAI IFM",
       "parameters": "5.1B",
@@ -981,8 +981,8 @@
         },
         "imatrix": "k2-horizon-3.7b.npz",
         "payload_sha256": "de633053d2d2595c9d161b7a3bd5c99b52e8733c7d89dc699575e3ee8b2c9abe",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 789c919",
+        "converted": "2026-10-20",
         "pinfer_min": "0.2.0",
         "file_sha256": "b38327d8bd5c1f911f35514e012c84a29701e7c671743d96e67f68c31756f615",
         "url": "https://models.pinfer.dev/b38327d8bd5c/k2-horizon-3.7b.pnf"
@@ -1025,7 +1025,7 @@
     },
     {
       "id": "k2-horizon-7b",
-      "name": "K2-Horizon 7B",
+      "name": "K2-Horizon-7B",
       "family": "K2-Horizon",
       "vendor": "MBZUAI IFM",
       "parameters": "9.0B",
@@ -1065,11 +1065,11 @@
         },
         "imatrix": "k2-horizon-7b.npz",
         "payload_sha256": "83a4ed63320ae0587354b3003d9d7c69d9217832439f5fcfb6d346831b583df0",
-        "converter": "pinfer-tools 0.2.0 8295209",
-        "converted": "2026-10-20",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
-        "file_sha256": "6b6c5ad51c54a09d10b4eec114389ce5894a97a1e4a4e87e7cfa468cc51d583b",
-        "url": "https://models.pinfer.dev/6b6c5ad51c54/k2-horizon-7b.pnf"
+        "file_sha256": "4a96cf8566b0d7b8002e2f353dc38c7215253379c96950d37b3f0f9af469fd1b",
+        "url": "https://models.pinfer.dev/4a96cf8566b0/k2-horizon-7b.pnf"
       },
       "geometry": {
         "layers": 36,
@@ -1084,7 +1084,7 @@
         "reference_max_logit_diff": 0.462,
         "ppl_vs_f32_pct": null
       },
-      "notes": "Does not fit a 4 GB Pi 5. The 3.7B's config at hidden 4096, ffn 12288 and layernorm_num_groups 4, with the same modeling code and tokenizer.json; no engine change. transformers' fp32 forward and the float64 reference on the bf16 weights agree to 3.3e-5 over 57 positions; the engine on the q8_0 build is 0.46 from the reference on that file's weights on the int8 path and 0.014 on PN_NO_I8 (the shipped 3.7B, same ids: 0.50 and 0.007). Ships as --type q4_k --imatrix from bf16 (2026-10-20): 5840.1 MB, +1.53% vs its own q8_0 (9568.8 MB, t 2.98), under the ~3% line. q6_k+imatrix is -0.03% (t -0.09) at 7389.4 MB, too much file for an 8 GB board. Paired nll over 2048 positions of the README text. The imatrix (32 x 512 tokens of wikitext-2, float64 reference) took 40 min on the CPU. Intel Core 3 304 (Windows x64, 11.8 GB, signed exe of main 1924939), pinfer bench -c 2048, page cache warm, Balanced plan with the Best performance mode, sleep on AC off, median of three (2026-10-20): prefill 47.8, decode 6.8, two-stage 7.3 tok/s, decode 6.8 in all three, prefill within 1.3%; 35.7 GB/s. An earlier pass (43.2 / 5.0 / 4.7 and 35.3 / 3.8 / 3.7) ran with sleep on idle still on, and the box slept during its third run. Not yet benched on a Pi 5.",
+      "notes": "Does not fit a 4 GB Pi 5. The 3.7B's config at hidden 4096, ffn 12288 and layernorm_num_groups 4, with the same modeling code and tokenizer.json; no engine change. transformers' fp32 forward and the float64 reference on the bf16 weights agree to 3.3e-5 over 57 positions; the engine on the q8_0 build is 0.46 from the reference on that file's weights on the int8 path and 0.014 on PN_NO_I8 (the shipped 3.7B, same ids: 0.50 and 0.007). Ships as --type q4_k --imatrix from bf16 (2026-10-20): 5840.1 MB, +1.53% vs its own q8_0 (9568.8 MB, t 2.98), under the ~3% line. q6_k+imatrix is -0.03% (t -0.09) at 7389.4 MB, too much file for an 8 GB board. Paired nll over 2048 positions of the README text. The imatrix (32 x 512 tokens of wikitext-2, float64 reference) took 40 min on the CPU. Intel Core 3 304 (Windows x64, 11.8 GB, signed exe of main 1924939), pinfer bench -c 2048, page cache warm, Balanced plan with the Best performance mode, sleep on AC off, median of three (2026-10-20): prefill 47.8, decode 6.8, two-stage 7.3 tok/s, decode 6.8 in all three, prefill within 1.3%; 35.7 GB/s. An earlier pass (43.2 / 5.0 / 4.7 and 35.3 / 3.8 / 3.7) ran with sleep on idle still on, and the box slept during its third run. Not yet benched on a Pi 5. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): credit was absent and is now MBZUAI IFM (cardmeta.CREDITS, by the source repo's org); payload sha unchanged, size unchanged.",
       "sampling": {
         "defaults": {
           "temperature": 1,
@@ -1098,7 +1098,7 @@
     },
     {
       "id": "k2-type-0.9b",
-      "name": "K2-Type-0.9B",
+      "name": "k2-type-0.9b",
       "family": "K2-Horizon",
       "vendor": "MBZUAI IFM",
       "parameters": "0.98B (the base model's unused 98.7M lm_head left out)",
@@ -1129,7 +1129,7 @@
         "weight_type": "q8_0",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q8_0",
-        "size_bytes": 1045778688,
+        "size_bytes": 1045778624,
         "size_mb": 1045.8,
         "bytes_by_type": {
           "f32": 3510272,
@@ -1137,12 +1137,12 @@
         },
         "imatrix": null,
         "payload_sha256": "228f8305e2897a3de9fc5167d2716f411603405a3570c7d4b90be75e75e348a0",
-        "converter": "pinfer-tools 0.2.0 4b767ac",
-        "converted": "2026-10-20",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
         "reason": "q8_0 by paired decisions against K2-Type's own jev code in fp32 on the CPU, 120 requests and 230 decisions: mean KL 5.5e-4, max |dp| 0.066, 226/230 top picks, every moved pick a near-tie in the reference (0.467/0.460, 0.245/0.240, 0.334/0.320, a noul at 0.501); the same code in bf16, as its GPU server runs it, is 1.5e-4 and 227/230 from fp32. q6_k is 2.7e-3 (222/230, max |dp| 0.19, a choice's pick moved), q4_k 1.0e-2 (219/230). q8_0 is also the fastest on the desktop: 40.5 s for the 120 against 50.2 (q6_k) and 62.2 (q4_k). The f32 file is within 2.0e-3 of the reference, 230/230. README, 'K2-Type-0.9B, a second decision model: recipe 2'.",
-        "file_sha256": "6976d36035ad787adfe2bc858fcd4497f7905d3e0ff0a2b2baa2d123d0694834",
-        "url": "https://models.pinfer.dev/6976d36035ad/k2-type-0.9b.pnf"
+        "file_sha256": "18e49175f78a9e7e749f8cd590756cd20afdc7ffb5852454c23357acccc0e154",
+        "url": "https://models.pinfer.dev/18e49175f78a/k2-type-0.9b.pnf"
       },
       "geometry": {
         "layers": 28,
@@ -1168,7 +1168,7 @@
         "decide_mean_kl_vs_fp32": 0.00055,
         "decide_top_pick_same_as_fp32": "226/230"
       },
-      "notes": "A decision model, not a chat model: K2-Horizon-0.9B fine-tuned by IFM to answer typed questions (noul, choice, score) about a state in one forward pass, through a pointer head of its own; the answers are its jev/serve.py's answer() key for key, to four places, over TypeSafe's System One API (pinfer decide; POST /v1/systemone and /v1/decisions; text only). The converter recognises the checkpoint by its decision_config.json and its jev/encode.py, model.py and serve.py by sha256, writes decide.recipe 2 with the five mark ids, the head (f32) and the limits, leaves out the lm_head, and writes no sampling defaults; chat, run, embed, rerank, ppl and logits refuse the file. Prompts: 230 of 230 byte- and id-identical to encode.py (tests/decide/golden-k2type.jsonl). Answers against the reference's fp32 (tests/decide/k2type_reference.jsonl, tests/decidediff.py --marked): keys, order, strings and input_tokens identical, floats within 0.072. Desktop (Ryzen 9 9950X, 8 threads, shared with two other jobs): its README example, three questions on a 91-token state, 273-399 ms; syl-demo 729-738 ms over ten warm runs, peak RSS 1.04 GB.",
+      "notes": "A decision model, not a chat model: K2-Horizon-0.9B fine-tuned by IFM to answer typed questions (noul, choice, score) about a state in one forward pass, through a pointer head of its own; the answers are its jev/serve.py's answer() key for key, to four places, over TypeSafe's System One API (pinfer decide; POST /v1/systemone and /v1/decisions; text only). The converter recognises the checkpoint by its decision_config.json and its jev/encode.py, model.py and serve.py by sha256, writes decide.recipe 2 with the five mark ids, the head (f32) and the limits, leaves out the lm_head, and writes no sampling defaults; chat, run, embed, rerank, ppl and logits refuse the file. Prompts: 230 of 230 byte- and id-identical to encode.py (tests/decide/golden-k2type.jsonl). Answers against the reference's fp32 (tests/decide/k2type_reference.jsonl, tests/decidediff.py --marked): keys, order, strings and input_tokens identical, floats within 0.072. Desktop (Ryzen 9 9950X, 8 threads, shared with two other jobs): its README example, three questions on a 91-token state, 273-399 ms; syl-demo 729-738 ms over ten warm runs, peak RSS 1.04 GB. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): credit was absent and is now MBZUAI IFM (cardmeta.CREDITS, by the source repo's org); source_url was a blob URL naming two files at once (model.safetensors,pointer_head.safetensors), which resolves nowhere, and is now the repo page, as for any multi-file source; payload sha unchanged, the tables 64 bytes shorter (size_bytes 1045778624, was 1045778688).",
       "sampling": null
     },
     {
@@ -1182,13 +1182,13 @@
       "status": "shipping",
       "source": {
         "kind": "official GGUF",
-        "repo": "",
+        "repo": "LiquidAI/LFM2.5-1.2B-Instruct-GGUF",
         "vendor_repo": "LiquidAI/LFM2.5-1.2B-Instruct",
         "file": "LFM2.5-1.2B-Instruct-QAD-Q4_0.gguf",
         "revision": "6767265158422fb8a19c62ceb45f16f05363615b",
         "sha256": "bb741ebb106d543e9de114b843a3d3d73d51c74b5801e69da2abde821a0cb3e1",
-        "url": "",
-        "card": "",
+        "url": "https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF/blob/6767265158422fb8a19c62ceb45f16f05363615b/LFM2.5-1.2B-Instruct-QAD-Q4_0.gguf",
+        "card": "https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF",
         "gated": false
       },
       "license": {
@@ -1204,7 +1204,7 @@
         "weight_type": "q4_0",
         "quant_source": "gguf-repacked",
         "recipe": "convert --type q4_0 (GGUF repack)",
-        "size_bytes": 727374144,
+        "size_bytes": 727374400,
         "size_mb": 727.4,
         "bytes_by_type": {
           "f32": 519168,
@@ -1212,11 +1212,11 @@
         },
         "imatrix": null,
         "payload_sha256": "710b3e4ef02358483454bffa240dced2d49fc1bd0d38c8feb80a81411fd60837",
-        "converter": "pinfer-tools 0.2.0 63e0dae",
-        "converted": "2026-11-24",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
-        "file_sha256": "711d18e623a873bf0cace33f3704776669de916b4ec552865247fefa512bc474",
-        "url": "https://models.pinfer.dev/711d18e623a8/lfm2.5-1.2b.pnf"
+        "file_sha256": "25a87707c496d7e313783fa6ad36c797dc85a65f7b045abd3f49efceb91979ec",
+        "url": "https://models.pinfer.dev/25a87707c496/lfm2.5-1.2b.pnf"
       },
       "geometry": {
         "layers": 16,
@@ -1238,7 +1238,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "Shipping build is the QAD-Q4_0 repack. Measured and rejected 2026-09-16: the same repo's Q4_K_M at --type q6_k is 7.8% smaller and costs +3.60% of perplexity, t 2.60. Real, modest, and not worth the bytes - where the 350M's version of the same trade was +283%. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 727.4 MB (was 792.1), identical logits. syl-demo: 114.9 prefill / 17.1 decode tok/s, +9.6% decode over the q4_1 repack; pi5c ABBA x3 -7.82% of a decode token. Retagged 2026-11-24 for its name, which was LFM2.5-1.2B-Instruct-QAD-Q4_0 (Q4_0), the GGUF's general.name and quant, and is now LFM2.5-1.2B-Instruct, the repo's (convert's gguf_name); payload sha unchanged.",
+      "notes": "Shipping build is the QAD-Q4_0 repack. Measured and rejected 2026-09-16: the same repo's Q4_K_M at --type q6_k is 7.8% smaller and costs +3.60% of perplexity, t 2.60. Real, modest, and not worth the bytes - where the 350M's version of the same trade was +283%. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 727.4 MB (was 792.1), identical logits. syl-demo: 114.9 prefill / 17.1 decode tok/s, +9.6% decode over the q4_1 repack; pi5c ABBA x3 -7.82% of a decode token. Retagged 2026-11-24 for its name, which was LFM2.5-1.2B-Instruct-QAD-Q4_0 (Q4_0), the GGUF's general.name and quant, and is now LFM2.5-1.2B-Instruct, the repo's (convert's gguf_name); payload sha unchanged. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): source, card and source_url were absent and are now LiquidAI/LFM2.5-1.2B-Instruct-GGUF, the repo ~/pinfer-models/dl/get25.py fetched the GGUF from; payload sha unchanged, the tables 256 bytes longer (size_bytes 727374400, was 727374144).",
       "sampling": {
         "defaults": {
           "temperature": 0.1,
@@ -1261,13 +1261,13 @@
       "status": "shipping",
       "source": {
         "kind": "official GGUF",
-        "repo": "",
+        "repo": "LiquidAI/LFM2.5-2.6B-GGUF",
         "vendor_repo": "LiquidAI/LFM2.5-2.6B",
         "file": "LFM2.5-2.6B-QAD-Q4_0.gguf",
         "revision": "84022ce711b28455e8c4fc364ce68c00cf995875",
         "sha256": "a247afd6414918eac8e520a9e6137dc271235461ecbe1180462221d5b8d40b03",
-        "url": "",
-        "card": "",
+        "url": "https://huggingface.co/LiquidAI/LFM2.5-2.6B-GGUF/blob/84022ce711b28455e8c4fc364ce68c00cf995875/LFM2.5-2.6B-QAD-Q4_0.gguf",
+        "card": "https://huggingface.co/LiquidAI/LFM2.5-2.6B-GGUF",
         "gated": false
       },
       "license": {
@@ -1283,7 +1283,7 @@
         "weight_type": "q4_0",
         "quant_source": "gguf-repacked",
         "recipe": "convert --type q4_0 (GGUF repack)",
-        "size_bytes": 1654127936,
+        "size_bytes": 1654128128,
         "size_mb": 1654.1,
         "bytes_by_type": {
           "f32": 1044480,
@@ -1291,11 +1291,11 @@
         },
         "imatrix": null,
         "payload_sha256": "63e782cb4174419acb20c694ca9e20d729999b5472225cab5260d5989a4d78ba",
-        "converter": "pinfer-tools 0.2.0 63e0dae",
-        "converted": "2026-11-24",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
-        "file_sha256": "37eb9a145cdda143ae09865577a568feee320081f693e10d36f647e0f8e3ebfd",
-        "url": "https://models.pinfer.dev/37eb9a145cdd/lfm2.5-2.6b.pnf"
+        "file_sha256": "00e1ca9ed3d405c2b2a6706654a130cc8b4961252d255fd2244e2a1cd2906236",
+        "url": "https://models.pinfer.dev/00e1ca9ed3d4/lfm2.5-2.6b.pnf"
       },
       "geometry": {
         "layers": 30,
@@ -1317,7 +1317,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "QAD-Q4_0 repacked. Always reasons; opens <think> in its own generation prompt. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 1654.1 MB (was 1806.3), identical logits. syl-demo: 50.8 prefill / 7.6 decode tok/s. Retagged 2026-10-28 with tok.ignore_merges, which its tokenizer.json sets (payload sha unchanged): before it, 2347 of the 122215 vocabulary entries came out as BPE's merges cut them, ' impleme' as three tokens where the checkpoint has one, and tests/tokcheck.py's whole-vocabulary pass now reads 0 off. Retagged again the same day for gen.think.budget 6144 (was 2048), the grid taken again with the repetition penalty as it ships (think_budget below); payload sha unchanged. Retagged 2026-11-24 for its name, which was LFM2.5-2.6B-QAD-Q4_0 (Q4_0), the GGUF's general.name and quant, and is now LFM2.5-2.6B, the repo's (convert's gguf_name); payload sha unchanged.",
+      "notes": "QAD-Q4_0 repacked. Always reasons; opens <think> in its own generation prompt. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 1654.1 MB (was 1806.3), identical logits. syl-demo: 50.8 prefill / 7.6 decode tok/s. Retagged 2026-10-28 with tok.ignore_merges, which its tokenizer.json sets (payload sha unchanged): before it, 2347 of the 122215 vocabulary entries came out as BPE's merges cut them, ' impleme' as three tokens where the checkpoint has one, and tests/tokcheck.py's whole-vocabulary pass now reads 0 off. Retagged again the same day for gen.think.budget 6144 (was 2048), the grid taken again with the repetition penalty as it ships (think_budget below); payload sha unchanged. Retagged 2026-11-24 for its name, which was LFM2.5-2.6B-QAD-Q4_0 (Q4_0), the GGUF's general.name and quant, and is now LFM2.5-2.6B, the repo's (convert's gguf_name); payload sha unchanged. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): source, card and source_url were absent and are now LiquidAI/LFM2.5-2.6B-GGUF, the repo ~/pinfer-models/dl/get25.py fetched the GGUF from; payload sha unchanged, the tables 192 bytes longer (size_bytes 1654128128, was 1654127936).",
       "sampling": {
         "defaults": {
           "temperature": 0.1,
@@ -1344,13 +1344,13 @@
       "status": "shipping",
       "source": {
         "kind": "official GGUF",
-        "repo": "",
+        "repo": "LiquidAI/LFM2.5-230M-GGUF",
         "vendor_repo": "LiquidAI/LFM2.5-230M",
         "file": "LFM2.5-230M-QAD-Q4_0.gguf",
         "revision": "cdf97bd8205908758f44aec508d68ac1aef98f5c",
         "sha256": "e75f83268de11b2a1bcfab5f3b5c5c0c97569ddbbc0990aad88437e45b8ba292",
-        "url": "",
-        "card": "",
+        "url": "https://huggingface.co/LiquidAI/LFM2.5-230M-GGUF/blob/cdf97bd8205908758f44aec508d68ac1aef98f5c/LFM2.5-230M-QAD-Q4_0.gguf",
+        "card": "https://huggingface.co/LiquidAI/LFM2.5-230M-GGUF",
         "gated": false
       },
       "license": {
@@ -1366,7 +1366,7 @@
         "weight_type": "q4_0",
         "quant_source": "gguf-repacked",
         "recipe": "convert --type q4_0 (GGUF repack)",
-        "size_bytes": 164446592,
+        "size_bytes": 164446784,
         "size_mb": 164.4,
         "bytes_by_type": {
           "f32": 220160,
@@ -1374,11 +1374,11 @@
         },
         "imatrix": null,
         "payload_sha256": "49e188d896387d3d5f09224a307e565a980b1e926cc7b39e9eeab2ecf3751cd1",
-        "converter": "pinfer-tools 0.2.0 63e0dae",
-        "converted": "2026-11-24",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
-        "file_sha256": "e3f30db6fa4b6d3cc0d61073a9b46a89dcdf2a3e57e34ec2408d29486ff3e6aa",
-        "url": "https://models.pinfer.dev/e3f30db6fa4b/lfm2.5-230m.pnf"
+        "file_sha256": "e4b52a2df61678b33e20f5ba9807d558a6a1f48fda0a9bba0924019a8ffc18a4",
+        "url": "https://models.pinfer.dev/e4b52a2df616/lfm2.5-230m.pnf"
       },
       "geometry": {
         "layers": 14,
@@ -1400,7 +1400,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "QAD-Q4_0 repacked exactly. Smallest file that runs on a 512 MB Pi Zero 2 W at -c 1024. Since 2026-09-17 at --type q4_0 (PN_Q4_0): the publisher's 18 bytes per block, identical logits, 164.4 MB (was 174.6). syl-demo: 648.6 prefill / 73.9 decode tok/s. Retagged 2026-11-24 for its name, which was LFM2.5-230M-QAD-Q4_0 (Q4_0), the GGUF's general.name and quant, and is now LFM2.5-230M, the repo's (convert's gguf_name); payload sha unchanged.",
+      "notes": "QAD-Q4_0 repacked exactly. Smallest file that runs on a 512 MB Pi Zero 2 W at -c 1024. Since 2026-09-17 at --type q4_0 (PN_Q4_0): the publisher's 18 bytes per block, identical logits, 164.4 MB (was 174.6). syl-demo: 648.6 prefill / 73.9 decode tok/s. Retagged 2026-11-24 for its name, which was LFM2.5-230M-QAD-Q4_0 (Q4_0), the GGUF's general.name and quant, and is now LFM2.5-230M, the repo's (convert's gguf_name); payload sha unchanged. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): source, card and source_url were absent and are now LiquidAI/LFM2.5-230M-GGUF, the repo ~/pinfer-models/dl/get25.py fetched the GGUF from; payload sha unchanged, the tables 192 bytes longer (size_bytes 164446784, was 164446592).",
       "sampling": {
         "defaults": {
           "temperature": 0.1,
@@ -1423,13 +1423,13 @@
       "status": "shipping",
       "source": {
         "kind": "official GGUF",
-        "repo": "",
+        "repo": "LiquidAI/LFM2.5-350M-GGUF",
         "vendor_repo": "LiquidAI/LFM2.5-350M",
         "file": "LFM2.5-350M-QAD-Q4_0.gguf",
         "revision": "9969000761ce34de907bf20017cbfc3d52d6eaf9",
         "sha256": "3d10b6ab8fc91a919534b9558e266255aca0bbc7f6d015963599aa9e74e05b1d",
-        "url": "",
-        "card": "",
+        "url": "https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF/blob/9969000761ce34de907bf20017cbfc3d52d6eaf9/LFM2.5-350M-QAD-Q4_0.gguf",
+        "card": "https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF",
         "gated": false
       },
       "license": {
@@ -1445,7 +1445,7 @@
         "weight_type": "q4_0",
         "quant_source": "gguf-repacked",
         "recipe": "convert --type q4_0 (GGUF repack)",
-        "size_bytes": 234678592,
+        "size_bytes": 234678784,
         "size_mb": 234.7,
         "bytes_by_type": {
           "f32": 261120,
@@ -1453,11 +1453,11 @@
         },
         "imatrix": null,
         "payload_sha256": "4d5a5fd741721cc55b93c0484193cdc3447daa48284f85379d4bc331dead342c",
-        "converter": "pinfer-tools 0.2.0 63e0dae",
-        "converted": "2026-11-24",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
-        "file_sha256": "be773828f052c65d425ba698f69a035c96ddc6c92ce4432b1c1cb765c189a0c7",
-        "url": "https://models.pinfer.dev/be773828f052/lfm2.5-350m.pnf"
+        "file_sha256": "d7dda26fba20eeea2c196b6c3362345c3af09782d75c15cb01ec5cfadd2aee79",
+        "url": "https://models.pinfer.dev/d7dda26fba20/lfm2.5-350m.pnf"
       },
       "geometry": {
         "layers": 16,
@@ -1479,7 +1479,7 @@
         "reference_max_logit_diff": 0.003,
         "ppl_vs_f32_pct": null
       },
-      "notes": "Shipping build is Liquid's quantization-aware-distilled Q4_0, repacked exactly (Q4_0 is d(q-8), q4_1 is qD+M, so D=d and M=-8d). The alternative was MEASURED AND REJECTED on 2026-09-16: the same repo's Q4_K_M at --type q6_k is 9.6% smaller and scores ppl 172.53 against QAD's 45.03, +283.18% at t 24.47. The vendor's own Q8_0 GGUF scores 57.88, 28.56% WORSE than QAD at t 10.74, so QAD is a distilled model rather than a quantization of the same weights and there is no common f32 ancestor to ladder against. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 234.7 MB (was 252.6), identical logits (md5, paired nll +0.00% t 0.00). syl-demo: 389.3 prefill / 51.4 decode tok/s, +7.3% decode over the q4_1 repack on the same board; pi5c ABBA x3 -5.34% of a decode token. Retagged 2026-11-24 for its name, which was LFM2.5-350M-QAD-Q4_0 (Q4_0), the GGUF's general.name and quant, and is now LFM2.5-350M, the repo's (convert's gguf_name); payload sha unchanged.",
+      "notes": "Shipping build is Liquid's quantization-aware-distilled Q4_0, repacked exactly (Q4_0 is d(q-8), q4_1 is qD+M, so D=d and M=-8d). The alternative was MEASURED AND REJECTED on 2026-09-16: the same repo's Q4_K_M at --type q6_k is 9.6% smaller and scores ppl 172.53 against QAD's 45.03, +283.18% at t 24.47. The vendor's own Q8_0 GGUF scores 57.88, 28.56% WORSE than QAD at t 10.74, so QAD is a distilled model rather than a quantization of the same weights and there is no common f32 ancestor to ladder against. Since 2026-09-17 at --type q4_0 (PN_Q4_0): 234.7 MB (was 252.6), identical logits (md5, paired nll +0.00% t 0.00). syl-demo: 389.3 prefill / 51.4 decode tok/s, +7.3% decode over the q4_1 repack on the same board; pi5c ABBA x3 -5.34% of a decode token. Retagged 2026-11-24 for its name, which was LFM2.5-350M-QAD-Q4_0 (Q4_0), the GGUF's general.name and quant, and is now LFM2.5-350M, the repo's (convert's gguf_name); payload sha unchanged. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): source, card and source_url were absent and are now LiquidAI/LFM2.5-350M-GGUF, the repo ~/pinfer-models/dl/get25.py fetched the GGUF from; payload sha unchanged, the tables 192 bytes longer (size_bytes 234678784, was 234678592).",
       "sampling": {
         "defaults": {
           "temperature": 0.1,
@@ -1534,8 +1534,8 @@
         },
         "imatrix": null,
         "payload_sha256": "aacf59aae289bd513142f3d8f4014836b67e1a85830058653e14bdaa3582094c",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -1543,8 +1543,8 @@
           "bytes": 458030208,
           "reason": "q8_0: +0.15% nll against the f32 tower (t 3.82, 220 images, 23596 answer tokens sampled from transformers fp32), 6 answers lost and 1 gained of 419 against transformers fp32 (p 0.13, the engine's f32 text included). so400m is 1152 wide, so a K row does not fit: q6_k falls back to q8_0 and q4_k to q4_1, which is +3.55% (t 9.41) and slower on pi5c (5.80 s against 5.52 s to encode 234 tokens). Budget 256, one crop that never tiles; --image-tokens 2816 is the checkpoint's own processor (2-10 tiles of 512x512 and a thumbnail), measured with transformers fp32 greedy on 419 questions: 85.4% -> 87.1%, scene text 71.8% -> 80.8% (4 lost / 11 gained, p 0.12), for 58.1 s a 1024x768 picture on pi5c (43.7 encode + 14.4 prefill) against 7.4 s. README, 'LFM2.5-VL, measured on what it is for'."
         },
-        "file_sha256": "0a1277b2efdcd1d7b1b3d2e2dec5f927593ca58140f64b6c8636229adfcbfdad",
-        "url": "https://models.pinfer.dev/0a1277b2efdc/lfm2.5-vl-1.6b.pnf"
+        "file_sha256": "7c39013c5178aab93499a422f6068aefee36539792251c3658d161a02a9e83cd",
+        "url": "https://models.pinfer.dev/7c39013c5178/lfm2.5-vl-1.6b.pnf"
       },
       "geometry": {
         "layers": 16,
@@ -1566,7 +1566,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 1.38
       },
-      "notes": "A chat model with an image tower: LFM2.5-VL's text half (LFM2's hybrid of short convolutions and GQA) and SigLIP2 NaFlex with LFM2-VL's 2x2-unshuffle GELU projector (arch/lfm2_vision.c). The text half has the shape of an LFM2.5 text model but not its weights (README, 'LFM2.5-VL, measured on what it is for'), and no VL repo has a QAD-Q4_0 GGUF, so it is quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no lfm2 reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +1.27% after a picture against f32 text on the q8_0 tower (t 6.62), +1.38% on prose (t 5.14); q6_k -0.03% (t -0.57) at 962 MB of text and 13.6 tok/s; q8_0 +0.03% at 1245 MB and 10.5 tok/s. Greedy: 84.0% right against f32 text's 84.2% (4 lost / 3 gained). The f32 file reads +0.001% (t 0.82) against transformers' own nll. Card sampling in the file: temperature 0.1, min_p 0.15, repeat 1.05. The chat template is an older revision with no tool-call rendering; tools are rendered as the LFM2.5 text template does. pi5c, 2026-10-18, tree 5de6499 (before e656a44), page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0: a 1024x768 picture (234 tokens) 5.52 s to encode, 7.4 s to the first token (pi5a, 2026-10-28, tree 048bcf1, the same protocol: 4.28 s and 6.3 s); the encoder's attention is 3.76 s of the encode (PN_POOL_STATS). Desktop (Ryzen 9 9950X, avx2, 16 threads), 2026-10-28, tree 048bcf1, bench --image, median of six: a 1024x768 picture encodes in 295 ms, 0.4 s to the first token, 90.4 tok/s decode. It was 611 ms on 2026-10-18 (tree 5de6499); each against its parent tree, e656a44 (encoder attention at head width 72, so400m's) took it 606 -> 380 ms and 03ce8f9 with f821b55 (the avx512vnni sixteen-row panel) 373 -> 295 ms.",
+      "notes": "A chat model with an image tower: LFM2.5-VL's text half (LFM2's hybrid of short convolutions and GQA) and SigLIP2 NaFlex with LFM2-VL's 2x2-unshuffle GELU projector (arch/lfm2_vision.c). The text half has the shape of an LFM2.5 text model but not its weights (README, 'LFM2.5-VL, measured on what it is for'), and no VL repo has a QAD-Q4_0 GGUF, so it is quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no lfm2 reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +1.27% after a picture against f32 text on the q8_0 tower (t 6.62), +1.38% on prose (t 5.14); q6_k -0.03% (t -0.57) at 962 MB of text and 13.6 tok/s; q8_0 +0.03% at 1245 MB and 10.5 tok/s. Greedy: 84.0% right against f32 text's 84.2% (4 lost / 3 gained). The f32 file reads +0.001% (t 0.82) against transformers' own nll. Card sampling in the file: temperature 0.1, min_p 0.15, repeat 1.05. The chat template is an older revision with no tool-call rendering; tools are rendered as the LFM2.5 text template does. pi5c, 2026-10-18, tree 5de6499 (before e656a44), page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0: a 1024x768 picture (234 tokens) 5.52 s to encode, 7.4 s to the first token (pi5a, 2026-10-28, tree 048bcf1, the same protocol: 4.28 s and 6.3 s); the encoder's attention is 3.76 s of the encode (PN_POOL_STATS). Desktop (Ryzen 9 9950X, avx2, 16 threads), 2026-10-28, tree 048bcf1, bench --image, median of six: a 1024x768 picture encodes in 295 ms, 0.4 s to the first token, 90.4 tok/s decode. It was 611 ms on 2026-10-18 (tree 5de6499); each against its parent tree, e656a44 (encoder attention at head width 72, so400m's) took it 606 -> 380 ms and 03ce8f9 with f821b55 (the avx512vnni sixteen-row panel) 373 -> 295 ms. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): credit was absent and is now Liquid AI (cardmeta.CREDITS, by the source repo's org); payload sha unchanged, size unchanged.",
       "sampling": {
         "defaults": {
           "temperature": 0.1,
@@ -1621,8 +1621,8 @@
         },
         "imatrix": null,
         "payload_sha256": "a582931b9331e902e39eb9dba4b18031dbcfa900fb2232fb6b028f50f91310b2",
-        "converter": "pinfer-tools 0.2.0 abf776c",
-        "converted": "2026-10-28",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -1630,8 +1630,8 @@
           "bytes": 458030208,
           "reason": "q8_0: +0.03% nll against the f32 tower (t 0.73, 220 images, 23702 answer tokens sampled from transformers fp32), 1 answer lost and 2 gained of 419 against transformers fp32. q4_k falls back to q4_1 on the 1152-wide so400m: +1.37% (t 3.86), 189 MB smaller and slower on pi5c (5.80 s against 5.52 s), the trade Gemma 4 E4B also turned down. Its own tower, not the 1.6B's (median relative difference 4.6%), and its own projector; bicubic resize. Budget 256, one crop that never tiles; --image-tokens 2816 is the checkpoint's own processor (2-10 tiles of 512x512 and a thumbnail), measured with transformers fp32 greedy on 419 questions: 85.2% -> 86.9%, scene text 75.6% -> 84.6% (2 lost / 9 gained, p 0.065), for 78.0 s a 1024x768 picture on pi5c (43.7 encode + 34.4 prefill) against 10.2 s. README, 'LFM2.5-VL, measured on what it is for'."
         },
-        "file_sha256": "d1d6dbb5f706576665ee37ef9de2d21057afe968e4a590717c600a9afbade0cb",
-        "url": "https://models.pinfer.dev/d1d6dbb5f706/lfm2.5-vl-3b.pnf"
+        "file_sha256": "a8ad7ad2a74be1ffe1a92d05ca34630d32ed1d57c02ee9d48046392e017c94da",
+        "url": "https://models.pinfer.dev/a8ad7ad2a74b/lfm2.5-vl-3b.pnf"
       },
       "geometry": {
         "layers": 30,
@@ -1653,7 +1653,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 1.36
       },
-      "notes": "A chat model with an image tower: LFM2.5-VL's text half (LFM2's hybrid of short convolutions and GQA) and SigLIP2 NaFlex with LFM2-VL's 2x2-unshuffle GELU projector (arch/lfm2_vision.c). The text half has the shape of an LFM2.5 text model but not its weights (README, 'LFM2.5-VL, measured on what it is for'), and no VL repo has a QAD-Q4_0 GGUF, so it is quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no lfm2 reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +0.74% after a picture against f32 text on the q8_0 tower (t 7.38), +1.36% on prose (t 5.69); q6_k +0.01% (t 0.41) at 2218 MB of text and 5.9 tok/s; q8_0 +0.04% at 2872 MB and 4.5 tok/s. Greedy: 85.0% right against f32 text's 85.4% (4 lost / 2 gained, p 0.69). The f32 file reads -0.001% (t -1.13) against transformers' own nll. Card sampling in the file: temperature 0.2, top_k 50, repeat 1.0. The template is LFM2.5-2.6B's without the always-reasoning <think> opener, so the file does not reason (template lfm2, not lfm2+think). Fits a 4 GB Pi 5: peak RSS 2.07 GB with a 1779-token tiled picture. pi5c, 2026-10-18, tree 5de6499 (before e656a44), page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0: a 1024x768 picture (234 tokens) 5.52 s to encode, 10.2 s to the first token. The tokenizer.json writes LFM2's pre-tokenizer in a second spelling (tokcheck --fuzz 3000: 0 mismatches). Not converted: LFM2.5-VL-3B-DSpark, a 279.5M speculative drafter for this model. Desktop (Ryzen 9 9950X, avx2, 16 threads), 2026-10-28, tree 048bcf1, bench --image, median of six: a 1024x768 picture encodes in 296 ms, 0.5 s to the first token, 38.4 tok/s decode. It was 589 ms on 2026-10-18 (tree 5de6499); each against its parent tree, e656a44 (encoder attention at head width 72, so400m's) took it 599 -> 381 ms and 03ce8f9 with f821b55 (the avx512vnni sixteen-row panel) 367 -> 297 ms. Retagged 2026-10-28 with tok.ignore_merges, which its tokenizer.json sets (payload sha unchanged): before it, 2347 of the 122215 vocabulary entries came out as BPE's merges cut them (counted on LFM2.5-2.6B's file, whose vocabulary and merges this one shares), ' impleme' as three tokens where the checkpoint has one, and tests/tokcheck.py's whole-vocabulary pass now reads 0 off.",
+      "notes": "A chat model with an image tower: LFM2.5-VL's text half (LFM2's hybrid of short convolutions and GQA) and SigLIP2 NaFlex with LFM2-VL's 2x2-unshuffle GELU projector (arch/lfm2_vision.c). The text half has the shape of an LFM2.5 text model but not its weights (README, 'LFM2.5-VL, measured on what it is for'), and no VL repo has a QAD-Q4_0 GGUF, so it is quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no lfm2 reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +0.74% after a picture against f32 text on the q8_0 tower (t 7.38), +1.36% on prose (t 5.69); q6_k +0.01% (t 0.41) at 2218 MB of text and 5.9 tok/s; q8_0 +0.04% at 2872 MB and 4.5 tok/s. Greedy: 85.0% right against f32 text's 85.4% (4 lost / 2 gained, p 0.69). The f32 file reads -0.001% (t -1.13) against transformers' own nll. Card sampling in the file: temperature 0.2, top_k 50, repeat 1.0. The template is LFM2.5-2.6B's without the always-reasoning <think> opener, so the file does not reason (template lfm2, not lfm2+think). Fits a 4 GB Pi 5: peak RSS 2.07 GB with a 1779-token tiled picture. pi5c, 2026-10-18, tree 5de6499 (before e656a44), page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0: a 1024x768 picture (234 tokens) 5.52 s to encode, 10.2 s to the first token. The tokenizer.json writes LFM2's pre-tokenizer in a second spelling (tokcheck --fuzz 3000: 0 mismatches). Not converted: LFM2.5-VL-3B-DSpark, a 279.5M speculative drafter for this model. Desktop (Ryzen 9 9950X, avx2, 16 threads), 2026-10-28, tree 048bcf1, bench --image, median of six: a 1024x768 picture encodes in 296 ms, 0.5 s to the first token, 38.4 tok/s decode. It was 589 ms on 2026-10-18 (tree 5de6499); each against its parent tree, e656a44 (encoder attention at head width 72, so400m's) took it 599 -> 381 ms and 03ce8f9 with f821b55 (the avx512vnni sixteen-row panel) 367 -> 297 ms. Retagged 2026-10-28 with tok.ignore_merges, which its tokenizer.json sets (payload sha unchanged): before it, 2347 of the 122215 vocabulary entries came out as BPE's merges cut them (counted on LFM2.5-2.6B's file, whose vocabulary and merges this one shares), ' impleme' as three tokens where the checkpoint has one, and tests/tokcheck.py's whole-vocabulary pass now reads 0 off. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): credit was absent and is now Liquid AI (cardmeta.CREDITS, by the source repo's org); payload sha unchanged, size unchanged.",
       "sampling": {
         "defaults": {
           "temperature": 0.2,
@@ -1708,8 +1708,8 @@
         },
         "imatrix": null,
         "payload_sha256": "d67ad286485de43e3db83703a71a12896cc66577f9472ce9d562879cde816343",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -1717,8 +1717,8 @@
           "bytes": 101069824,
           "reason": "q8_0: +0.06% nll against the f32 tower (t 1.72, 220 images, 28132 answer tokens sampled from transformers fp32), 3 answers lost and 2 gained of 419 (80.0% -> 79.7%), 1.07 s to encode 234 tokens on pi5c. q6_k is +0.23% (t 4.16), 23 MB smaller and slower (1.20 s); q4_k is +5.47% (t 8.45, 17 lost / 6 gained). Budget 256, one crop that never tiles; --image-tokens 2816 is the checkpoint's own processor (2-10 tiles of 512x512 and a thumbnail), measured with transformers fp32 greedy on 419 questions: 80.0% -> 82.1%, scene text 51.3% -> 62.8% (2 lost / 11 gained, p 0.022), for 12.7 s a 1024x768 picture on pi5c (8.3 encode + 4.4 prefill) against 1.6 s. README, 'LFM2.5-VL, measured on what it is for'."
         },
-        "file_sha256": "c02d4089277159f61e929bddfa40d8653bf9052c8d6f2d2a243f3fb814bb7011",
-        "url": "https://models.pinfer.dev/c02d40892771/lfm2.5-vl-450m.pnf"
+        "file_sha256": "3dd401dd3d4bfb20194a750b387467b1da5df8ae2b0e7c4c5935fec64981acc8",
+        "url": "https://models.pinfer.dev/3dd401dd3d4b/lfm2.5-vl-450m.pnf"
       },
       "geometry": {
         "layers": 16,
@@ -1740,7 +1740,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": null
       },
-      "notes": "A chat model with an image tower: LFM2.5-VL's text half (LFM2's hybrid of short convolutions and GQA) and SigLIP2 NaFlex with LFM2-VL's 2x2-unshuffle GELU projector (arch/lfm2_vision.c). The text half has the shape of an LFM2.5 text model but not its weights (README, 'LFM2.5-VL, measured on what it is for'), and no VL repo has a QAD-Q4_0 GGUF, so it is quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no lfm2 reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +1.60% after a picture against f32 text on the q8_0 tower (t 7.10); q6_k -0.02% (t -0.15) at 293 MB of text and 39.8 tok/s; q8_0 +0.01% at 378 MB and 32.8 tok/s; the null (q8_0 on fp32 activations) -0.09% (t -3.01). Prose cannot rank this model: q4_k reads -4.36% against f32 on WikiText (t -2.82) and the null +1.15% (t 4.45). Greedy: 79.7% right as f32 text (2 lost / 2 gained); the f32 file answers all 419 as transformers fp32 does and reads +0.000% (t -0.24) against its nll. Card sampling in the file: temperature 0.1, min_p 0.15, repeat 1.05 (the card also says min_image_tokens 32, the processor config 64; the file reads 64). The chat template renders tools with 'List of tools:' where the text 350M's does not; tools are rendered as the LFM2.5 text template does. pi5c, 2026-10-18, tree 5de6499 (before e656a44), page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0: a 1024x768 picture (234 tokens) 1.07 s to encode, 1.6 s to the first token; the encoder's attention is 0.70 s of the encode (PN_POOL_STATS). Not converted: LFM2.5-VL-450M-Extract. Desktop (Ryzen 9 9950X, avx2, 16 threads), 2026-10-28, tree 048bcf1, bench --image, median of six: a 1024x768 picture encodes in 85 ms, 0.1 s to the first token, 284.6 tok/s decode. It was 106 ms on 2026-10-18 (tree 5de6499); each against its parent tree, e656a44 (encoder attention at every head width) took it 109 -> 101 ms and 03ce8f9 with f821b55 (the avx512vnni sixteen-row panel) 105 -> 83 ms.",
+      "notes": "A chat model with an image tower: LFM2.5-VL's text half (LFM2's hybrid of short convolutions and GQA) and SigLIP2 NaFlex with LFM2-VL's 2x2-unshuffle GELU projector (arch/lfm2_vision.c). The text half has the shape of an LFM2.5 text model but not its weights (README, 'LFM2.5-VL, measured on what it is for'), and no VL repo has a QAD-Q4_0 GGUF, so it is quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no lfm2 reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +1.60% after a picture against f32 text on the q8_0 tower (t 7.10); q6_k -0.02% (t -0.15) at 293 MB of text and 39.8 tok/s; q8_0 +0.01% at 378 MB and 32.8 tok/s; the null (q8_0 on fp32 activations) -0.09% (t -3.01). Prose cannot rank this model: q4_k reads -4.36% against f32 on WikiText (t -2.82) and the null +1.15% (t 4.45). Greedy: 79.7% right as f32 text (2 lost / 2 gained); the f32 file answers all 419 as transformers fp32 does and reads +0.000% (t -0.24) against its nll. Card sampling in the file: temperature 0.1, min_p 0.15, repeat 1.05 (the card also says min_image_tokens 32, the processor config 64; the file reads 64). The chat template renders tools with 'List of tools:' where the text 350M's does not; tools are rendered as the LFM2.5 text template does. pi5c, 2026-10-18, tree 5de6499 (before e656a44), page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0: a 1024x768 picture (234 tokens) 1.07 s to encode, 1.6 s to the first token; the encoder's attention is 0.70 s of the encode (PN_POOL_STATS). Not converted: LFM2.5-VL-450M-Extract. Desktop (Ryzen 9 9950X, avx2, 16 threads), 2026-10-28, tree 048bcf1, bench --image, median of six: a 1024x768 picture encodes in 85 ms, 0.1 s to the first token, 284.6 tok/s decode. It was 106 ms on 2026-10-18 (tree 5de6499); each against its parent tree, e656a44 (encoder attention at every head width) took it 109 -> 101 ms and 03ce8f9 with f821b55 (the avx512vnni sixteen-row panel) 105 -> 83 ms. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): credit was absent and is now Liquid AI (cardmeta.CREDITS, by the source repo's org); payload sha unchanged, size unchanged.",
       "sampling": {
         "defaults": {
           "temperature": 0.1,
@@ -1785,7 +1785,7 @@
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_k --lmhead q6_k",
-        "size_bytes": 1147888704,
+        "size_bytes": 1147888768,
         "size_mb": 1147.9,
         "bytes_by_type": {
           "f32": 2993152,
@@ -1794,11 +1794,11 @@
         },
         "imatrix": "lfm3-1.7b.npz",
         "payload_sha256": "e3cffa20309a0f2216caf8803bdec9bf74710f0e55707b3e5e1aa5b7a7832fea",
-        "converter": "pinfer-tools 0.2.0 c421e0c",
-        "converted": "2026-10-28",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
-        "file_sha256": "c39833ffe849c330bc8cd00ba9ec8d7a73791f2cd2f5e81c04f31a7f8921a878",
-        "url": "https://models.pinfer.dev/c39833ffe849/lfm3-1.7b.pnf"
+        "file_sha256": "9e3f465cf372dca2111bc17c2cc666cdbafba2e4c936031c2e993dd04e7e59c0",
+        "url": "https://models.pinfer.dev/9e3f465cf372/lfm3-1.7b.pnf"
       },
       "geometry": {
         "layers": 24,
@@ -1821,7 +1821,7 @@
         "reference_max_logit_diff": 0.0155,
         "ppl_vs_f32_pct": 2.53
       },
-      "notes": "A chat model with a reasoning switch: the card reasons by default, pinfer when asked (--think, enable_thinking, reasoning_effort), as for every file with a switch. LFM2.5's hybrid block with three things added, all run by arch/lfm2.c: 5 of the 24 layers attend through a 256-position sliding window (rope theta 10000), each attention head's output has a sigmoid gate (one 2048-wide row a head, read from the attention norm's output), and each branch ends in a norm of its own; the 6 full-attention layers rotate 64 of their 128 lanes (the checkpoint's proportional rope: the converter moves the rotated lanes together, and theta 1e6 over 128 lanes is 1000 over 64), and the 13 convs are 7 taps wide. Tied head of the tokenizer's 125033 rows of 128000. Quantized from bf16 at --type q4_k with the fleet's importance matrix (32 x 512 tokens of wikitext-2 test through ref_lfm2), wv, w_down and the tied head at q6_k. Paired nll against an f32 build of the same checkpoint, 45056 positions over three texts (two WikiText-2 test passages away from the matrix's own text, and SPEC.md), per text: +2.03% and +2.49% on the passages, +2.75% on the brief, +2.53% pooled (t 16.78). Not taken: q6_k+im 1425.5 MB, +0.25%; q4_k on scale search alone +3.31% (the matrix is worth 0.77%, t 4.52); the vendor's Q4_K_M kept whole (--type q6_k) 1097.6 MB, +3.64%; the vendor's QAD-Q4_0 at --type q4_0 1047.6 MB, +4.96% (+8.47% and +8.69% on the passages, +2.04% on the brief, where it is 0.69% ahead of this file at t -2.36), so LFM2.5's rule of repacking the QAD file does not carry to LFM3. q8_0 from bf16 and the vendor's Q8_0 read as the f32 (-0.02%, +0.00%). README, 'LFM3-1.7B, where the vendor's QAD file is not the one to repack'. The tokenizer sets ignore_merges (tok.ignore_merges 1): 2347 vocabulary entries that BPE's merges alone would cut are taken whole, and tests/tokcheck.py's whole-vocabulary pass reads 0 off. Tool calls are the template's tagged blocks (<tool_call> 125019, <function=...>, <parameter=...>), parsed back into OpenAI calls. Parity: the engine in fp32 on an f32 file against the checkpoint's own modeling code, 701 positions past the window, 2.1e-2 at most, argmax 701 of 701; the numpy reference against that code 7e-5; reference_max_logit_diff is this q4_k file, the engine (PN_NO_I8=1) against the float64 reference over the same 701 positions, argmax 701 of 701. pi5 is pi5a, not pi5c (README's ✦ note): tests/membw there reads 11.6 GB/s at two readers against pi5c's 13.3, and three files run in the same pass decode 11-14% under their pi5c rows (LFM2.5-1.2B 134.2 / 15.2 / 17.0, Granite 4.0-1b 80.5 / 9.7 / 10.4, Spark-X2.5-1.7B 81.9 / 7.9 / 8.5 tok/s), so this row compares with those three. Desktop (Ryzen 9 9950X, avx2, 16 threads), 2026-10-28, tree c421e0c, one warm-up then the median of seven bench --draft 0 --no-warm: prefill 1591, decode 56.4, two-stage 60.6 tok/s. Card sampling in the file: the General row, temperature 0.1, top_k 50, repeat 1.1; its Math & STEM row is --temp 1 --top-p 0.95 --top-k 20 --repeat 1. The 1.1 moves each id in the last 256 tokens once, as transformers, vLLM and llama.cpp apply it (core/sampler.c, README 'The penalty counts an id once'): four short math prompts x two seeds on the desktop's CLI, the final answer right with no stray </think> and inside the cap in 7 of 8 with --think (cap 1500; the eighth a 1425-token block that left the answer 75 tokens) and 8 of 8 without (cap 1000), as at --repeat 1, where the same 1.1 applied once per occurrence of an id gets 1 of 8 and 4 of 8, the rest running to the cap or closing the block a second time. Four open prompts (a recipe, an explanation, a trip plan, a story) showed no loop, script mixing or stray close under either rule.",
+      "notes": "A chat model with a reasoning switch: the card reasons by default, pinfer when asked (--think, enable_thinking, reasoning_effort), as for every file with a switch. LFM2.5's hybrid block with three things added, all run by arch/lfm2.c: 5 of the 24 layers attend through a 256-position sliding window (rope theta 10000), each attention head's output has a sigmoid gate (one 2048-wide row a head, read from the attention norm's output), and each branch ends in a norm of its own; the 6 full-attention layers rotate 64 of their 128 lanes (the checkpoint's proportional rope: the converter moves the rotated lanes together, and theta 1e6 over 128 lanes is 1000 over 64), and the 13 convs are 7 taps wide. Tied head of the tokenizer's 125033 rows of 128000. Quantized from bf16 at --type q4_k with the fleet's importance matrix (32 x 512 tokens of wikitext-2 test through ref_lfm2), wv, w_down and the tied head at q6_k. Paired nll against an f32 build of the same checkpoint, 45056 positions over three texts (two WikiText-2 test passages away from the matrix's own text, and SPEC.md), per text: +2.03% and +2.49% on the passages, +2.75% on the brief, +2.53% pooled (t 16.78). Not taken: q6_k+im 1425.5 MB, +0.25%; q4_k on scale search alone +3.31% (the matrix is worth 0.77%, t 4.52); the vendor's Q4_K_M kept whole (--type q6_k) 1097.6 MB, +3.64%; the vendor's QAD-Q4_0 at --type q4_0 1047.6 MB, +4.96% (+8.47% and +8.69% on the passages, +2.04% on the brief, where it is 0.69% ahead of this file at t -2.36), so LFM2.5's rule of repacking the QAD file does not carry to LFM3. q8_0 from bf16 and the vendor's Q8_0 read as the f32 (-0.02%, +0.00%). README, 'LFM3-1.7B, where the vendor's QAD file is not the one to repack'. The tokenizer sets ignore_merges (tok.ignore_merges 1): 2347 vocabulary entries that BPE's merges alone would cut are taken whole, and tests/tokcheck.py's whole-vocabulary pass reads 0 off. Tool calls are the template's tagged blocks (<tool_call> 125019, <function=...>, <parameter=...>), parsed back into OpenAI calls. Parity: the engine in fp32 on an f32 file against the checkpoint's own modeling code, 701 positions past the window, 2.1e-2 at most, argmax 701 of 701; the numpy reference against that code 7e-5; reference_max_logit_diff is this q4_k file, the engine (PN_NO_I8=1) against the float64 reference over the same 701 positions, argmax 701 of 701. pi5 is pi5a, not pi5c (README's ✦ note): tests/membw there reads 11.6 GB/s at two readers against pi5c's 13.3, and three files run in the same pass decode 11-14% under their pi5c rows (LFM2.5-1.2B 134.2 / 15.2 / 17.0, Granite 4.0-1b 80.5 / 9.7 / 10.4, Spark-X2.5-1.7B 81.9 / 7.9 / 8.5 tok/s), so this row compares with those three. Desktop (Ryzen 9 9950X, avx2, 16 threads), 2026-10-28, tree c421e0c, one warm-up then the median of seven bench --draft 0 --no-warm: prefill 1591, decode 56.4, two-stage 60.6 tok/s. Card sampling in the file: the General row, temperature 0.1, top_k 50, repeat 1.1; its Math & STEM row is --temp 1 --top-p 0.95 --top-k 20 --repeat 1. The 1.1 moves each id in the last 256 tokens once, as transformers, vLLM and llama.cpp apply it (core/sampler.c, README 'The penalty counts an id once'): four short math prompts x two seeds on the desktop's CLI, the final answer right with no stray </think> and inside the cap in 7 of 8 with --think (cap 1500; the eighth a 1425-token block that left the answer 75 tokens) and 8 of 8 without (cap 1000), as at --repeat 1, where the same 1.1 applied once per occurrence of an id gets 1 of 8 and 4 of 8, the rest running to the cap or closing the block a second time. Four open prompts (a recipe, an explanation, a trip plan, a story) showed no loop, script mixing or stray close under either rule. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): credit was absent and is now Liquid AI (cardmeta.CREDITS, by the source repo's org); payload sha unchanged, the tables 64 bytes longer (size_bytes 1147888768, was 1147888704).",
       "sampling": {
         "defaults": {
           "temperature": 0.1,
@@ -1869,8 +1869,8 @@
         "file": "lfm3-vl-2b.pnf",
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
-        "recipe": "convert --type q4_k --lmhead q6_k --vision-type q8_0 --promote conv_out,w_down,w_up,wk,wo,wv",
-        "size_bytes": 1475700544,
+        "recipe": "convert --type q4_k --lmhead q6_k --promote conv_out,w_down,w_up,wk,wo,wv --vision-type q8_0",
+        "size_bytes": 1475700608,
         "size_mb": 1475.7,
         "bytes_by_type": {
           "f32": 3442688,
@@ -1880,8 +1880,8 @@
         },
         "imatrix": "lfm3-vl-2b.npz",
         "payload_sha256": "aef8fc135fbbfd30e018a2ffd0fde3586777f8708defb7fb460cb357b4e4ccb7",
-        "converter": "pinfer-tools 0.2.0 aef1f31",
-        "converted": "2026-10-28",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -1889,8 +1889,8 @@
           "bytes": 201546752,
           "reason": "q8_0: +0.28% nll against the f32 tower (t 3.42, the text at q8_0, 220 images, 14085 answer tokens sampled from transformers fp32), the OCR ladder +0.94%, 1 answer lost and 1 gained of 419 against transformers fp32 (the engine's q8_0 text included), 1.49 s to encode 234 tokens on pi5a against the f32 tower's 7.96 s. q6_k +0.73% (t 3.47), the OCR ladder +1.99%, and slower on pi5a (1.68 s); q4_k +13.54% (t 5.10), the OCR ladder +60%. Budget 256: transformers fp32 greedy on the 419 questions scores 83.3% at 256, 85.2% at 576 (4 lost / 12 gained, p 0.077) and 85.9% at 1024 (5 / 16, p 0.027), all of it the scenes' text (62.8% -> 78.2%), for 16.2 s to the first token on pi5a against 4.4 s. README, 'LFM3-VL-2B, measured on what it is for'."
         },
-        "file_sha256": "8c867c08e595d616cd81c82c43a5e1abb1f72c0779515562195905c31ec94b22",
-        "url": "https://models.pinfer.dev/8c867c08e595/lfm3-vl-2b.pnf"
+        "file_sha256": "de529edd9d8abb900c6737cd8dbfe6a1c1f7515f4c21636840c06fe6dfd0af8e",
+        "url": "https://models.pinfer.dev/de529edd9d8a/lfm3-vl-2b.pnf"
       },
       "geometry": {
         "layers": 24,
@@ -1913,7 +1913,7 @@
         "reference_max_logit_diff": 0.00367,
         "ppl_vs_f32_pct": 2.14
       },
-      "notes": "A chat model with an image tower and a reasoning switch: the card reasons by default, pinfer when asked (--think), as for every file with a switch, and every measurement here has thinking off. The text is LFM3's block (arch/lfm2.c, as for LFM3-1.7B) with weights of its own (cosine 0.36-0.94 against LFM3-1.7B's, matrix by matrix), so it is quantized from bf16. The tower (arch/lfm2_lfm3_vision.c, v.tower 1) is LFM3's block on a picture: 14 layers of 1024, 8 a depthwise 3 x 3 convolution over the patch grid and 6 grouped-query attention (16 heads over 8, q and k normed, Qwen3.5's 2D rope at theta 1e6), a bias-free patch linear and an RMSNorm in front, a LayerNorm 2 x 2 GELU merger to 2048 behind; Qwen2-VL's smart_resize at 32-pixel cells, 256 tokens, 1-D positions. Quantized from bf16 at q6_k with w_gate, conv_in and wq at q4_k (--type q4_k --promote the other six), the tied head at q6_k, on the importance matrix (32 x 512 tokens of wikitext-2 test through ref_lfm2 on the bf16 text half). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens (14085 tokens), paired nll, t over images, the tower at q8_0: +2.14% after a picture against f32 text (t 8.10), 83.3% right on the 419 questions against the f32 text's 83.5% (3 lost / 2 gained). Each class alone at q4_k, against the q6_k text: wo +2.27%, w_gate and w_up +1.33% each, conv_out +0.52%, wk +0.38%, conv_in +0.26%, wq +0.21%. They do not add, and with w_gate and w_up both at q4_k no build comes under 3.68%, so w_up stays q6_k. Not taken: q6_k 1627.1 MB, +0.49%, 7.9 tok/s on pi5a against this file's 8.8; q6_k with w_gate alone at q4_k, +im, 1529.8 MB, +1.84%; q4_k+im 1349.5 MB, +5.01%; q4_k with wo at q6_k +4.00%, with wo, wk and conv_out +3.89% (+3.68% on the matrix). The imatrix moves no build by more than 0.25% after a picture. On six windows of SPEC.md it moves every build down 4.3-10.3 points and every build with it reads at or under the f32 (q4_k+im -4.09%), so the brief shows this file's text has no cost there (-1.15%, t -1.11, where the scale search alone reads +6.12%) and cannot rank the matrix's builds; WikiText-2, the matrix's own corpus, is not used. ppl_vs_f32_pct is the after-a-picture figure. The f32 file reads +0.00% (t 1.41) against transformers' own nll; greedy on the 419 questions it gives transformers' fp32 answer word for word on all 419, and with the q8_0 tower on 414 (0 lost / 1 gained). reference_max_logit_diff is this file, the engine (PN_NO_I8=1) against ref_lfm2 on its own weights over 14 positions, argmax 14 of 14; the f32 file against ref_lfm2 on the bf16 checkpoint 7.7e-3. The tokenizer sets ignore_merges (tok.ignore_merges 1): tests/tokcheck.py --fuzz 2000 reads 0 mismatches and 0 of 122215 vocabulary entries off. The chat template is LFM3-1.7B's, byte for byte: a picture is <|vision_start|><|image|><|vision_end|> in a turn of any role, a tool result's parts are a newline apart, tool calls are LFM3's tagged blocks. pi5 is pi5a, not pi5c (README's ✦ and ✧ notes), tree 048bcf1, page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0 and 2400 MHz, 66.4 C at most: a 1024x768 picture (234 tokens) 1.49 s to encode, 4.4 s to the first token. Desktop (Ryzen 9 9950X, avx2, 16 threads), 2026-10-28, tree 048bcf1, one warm-up then the median of seven bench --image --no-warm --draft 0 -c 2048: prefill 1506, decode 52.6, two-stage 55.2 tok/s, a 1024x768 picture 111 ms to encode and 0.3 s to the first token; LFM3-1.7B beside it 1581 / 57.7 / 60.9, within 2.3% of its row. Card sampling in the file: temperature 0.1, top_k 50, repeat 1.1.",
+      "notes": "A chat model with an image tower and a reasoning switch: the card reasons by default, pinfer when asked (--think), as for every file with a switch, and every measurement here has thinking off. The text is LFM3's block (arch/lfm2.c, as for LFM3-1.7B) with weights of its own (cosine 0.36-0.94 against LFM3-1.7B's, matrix by matrix), so it is quantized from bf16. The tower (arch/lfm2_lfm3_vision.c, v.tower 1) is LFM3's block on a picture: 14 layers of 1024, 8 a depthwise 3 x 3 convolution over the patch grid and 6 grouped-query attention (16 heads over 8, q and k normed, Qwen3.5's 2D rope at theta 1e6), a bias-free patch linear and an RMSNorm in front, a LayerNorm 2 x 2 GELU merger to 2048 behind; Qwen2-VL's smart_resize at 32-pixel cells, 256 tokens, 1-D positions. Quantized from bf16 at q6_k with w_gate, conv_in and wq at q4_k (--type q4_k --promote the other six), the tied head at q6_k, on the importance matrix (32 x 512 tokens of wikitext-2 test through ref_lfm2 on the bf16 text half). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens (14085 tokens), paired nll, t over images, the tower at q8_0: +2.14% after a picture against f32 text (t 8.10), 83.3% right on the 419 questions against the f32 text's 83.5% (3 lost / 2 gained). Each class alone at q4_k, against the q6_k text: wo +2.27%, w_gate and w_up +1.33% each, conv_out +0.52%, wk +0.38%, conv_in +0.26%, wq +0.21%. They do not add, and with w_gate and w_up both at q4_k no build comes under 3.68%, so w_up stays q6_k. Not taken: q6_k 1627.1 MB, +0.49%, 7.9 tok/s on pi5a against this file's 8.8; q6_k with w_gate alone at q4_k, +im, 1529.8 MB, +1.84%; q4_k+im 1349.5 MB, +5.01%; q4_k with wo at q6_k +4.00%, with wo, wk and conv_out +3.89% (+3.68% on the matrix). The imatrix moves no build by more than 0.25% after a picture. On six windows of SPEC.md it moves every build down 4.3-10.3 points and every build with it reads at or under the f32 (q4_k+im -4.09%), so the brief shows this file's text has no cost there (-1.15%, t -1.11, where the scale search alone reads +6.12%) and cannot rank the matrix's builds; WikiText-2, the matrix's own corpus, is not used. ppl_vs_f32_pct is the after-a-picture figure. The f32 file reads +0.00% (t 1.41) against transformers' own nll; greedy on the 419 questions it gives transformers' fp32 answer word for word on all 419, and with the q8_0 tower on 414 (0 lost / 1 gained). reference_max_logit_diff is this file, the engine (PN_NO_I8=1) against ref_lfm2 on its own weights over 14 positions, argmax 14 of 14; the f32 file against ref_lfm2 on the bf16 checkpoint 7.7e-3. The tokenizer sets ignore_merges (tok.ignore_merges 1): tests/tokcheck.py --fuzz 2000 reads 0 mismatches and 0 of 122215 vocabulary entries off. The chat template is LFM3-1.7B's, byte for byte: a picture is <|vision_start|><|image|><|vision_end|> in a turn of any role, a tool result's parts are a newline apart, tool calls are LFM3's tagged blocks. pi5 is pi5a, not pi5c (README's ✦ and ✧ notes), tree 048bcf1, page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0 and 2400 MHz, 66.4 C at most: a 1024x768 picture (234 tokens) 1.49 s to encode, 4.4 s to the first token. Desktop (Ryzen 9 9950X, avx2, 16 threads), 2026-10-28, tree 048bcf1, one warm-up then the median of seven bench --image --no-warm --draft 0 -c 2048: prefill 1506, decode 52.6, two-stage 55.2 tok/s, a 1024x768 picture 111 ms to encode and 0.3 s to the first token; LFM3-1.7B beside it 1581 / 57.7 / 60.9, within 2.3% of its row. Card sampling in the file: temperature 0.1, top_k 50, repeat 1.1. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): recipe was 'convert --type q4_k --lmhead q6_k --promote conv_out,w_down,w_up,wk,wo,wv', without the tower's --vision-type (cardmeta.recipe looked for v.l0.q, which LFM3-VL's convolutional tower has not), and is now the same line with --vision-type q8_0 at its end; credit was absent and is now Liquid AI (cardmeta.CREDITS, by the source repo's org); payload sha unchanged, the tables 64 bytes longer (size_bytes 1475700608, was 1475700544).",
       "sampling": {
         "defaults": {
           "temperature": 0.1,
@@ -1962,7 +1962,7 @@
         "weight_type": "q6_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q6_k --lmhead q6_k",
-        "size_bytes": 1882787072,
+        "size_bytes": 1882787136,
         "size_mb": 1882.8,
         "bytes_by_type": {
           "f32": 495616,
@@ -1970,11 +1970,11 @@
         },
         "imatrix": "aion-1.0-instruct-2.3b.npz",
         "payload_sha256": "51a57b32b982736f0923226c72b53e794827a8f3da6526b3e0e82344425e2a18",
-        "converter": "pinfer-tools 0.2.0 63e0dae",
-        "converted": "2026-11-24",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
-        "file_sha256": "fecddacdff95dbff7ac15b6a445f8601f5721106c2a361155dd380f2e92dd080",
-        "url": "https://models.pinfer.dev/fecddacdff95/aion-1.0-instruct-2.3b.pnf",
+        "file_sha256": "70e206247b97e83f27c1356443403dcdd616955d835752b013c06336b2388b18",
+        "url": "https://models.pinfer.dev/70e206247b97/aion-1.0-instruct-2.3b.pnf",
         "reason": "q6_k+im by task, 2026-11-24. gBench 0.5.0.post1's GSM8K, all 1319 problems (lm-eval's gsm8k_cot, 8-shot as chat turns, greedy, 256 tokens) against pinfer serve on the 9950X, paired by problem: q6_k+im 60.12% strict / 70.13% flexible, q4_k+im 55.19% / 67.32%, q8_0 54.06% / 70.13%. Against q4_k+im it is +4.9 pt strict (140 / 75, McNemar p 1.1e-5) and +2.8 pt flexible (120 / 83, p 0.011); against q8_0 it is level on flexible (101 / 101, p 1) and +6.1 pt strict (p 2.4e-7). The four-bit file loses 2.8 points of arithmetic to q8_0 (p 0.010) and the six-bit one does not, for 348.2 MB more, still inside a 4 GB Pi 5, at 6.7 tok/s decode on pi5a against 8.1. History: the nll ladder (paired against an f32 build, 44843 positions over three texts) picked q4_k+im, 1534.6 MB at -0.47% pooled, as the smallest K build no text read worse than the checkpoint by more than 0.2%, and that file shipped from 2026-11-23 to 2026-11-24; q6_k+im read -1.68% (t -19.42). README, 'Aion-1.0-Instruct-2.3B, where the K-quants read better than the checkpoint and GSM8K picks q6_k'."
       },
       "geometry": {
@@ -1998,7 +1998,7 @@
         "reference_max_logit_diff": 0.0093,
         "ppl_vs_f32_pct": -1.68
       },
-      "notes": "A chat model with tool calls and no reasoning block. Qwen3's block (28 layers, 24/8 heads x 128, q/k norms, SwiGLU 8192, tied head of 200029 rows) with 21 layers that look back 2048 positions (core's ring) and 7 full-attention layers, run by arch/llama.c from the file's layer kinds; the full layers rotate theta 32000 with yarn (factor 16 over an original 2048, attention factor 1.2773) and the sliding layers the plain band (rope_scale_full_only). Tokenizer: o200k_base (PN_PRETOK_O200K), tokcheck 0 off over 4931 strings and the whole 196226-entry vocabulary. Template aion: an unconditional system turn of identity, 'Knowledge cutoff: 2025-12' and the local date, <|user|>...<|end|> with nothing between turns; template-check 22 cases, 0 mismatches. Tool calls are Hermes JSON between <|tool_call|> 200025 and <|/tool_call|> 200026, parsed back into OpenAI calls; results go back after <|tool_response|> in a user turn. Quantized from bf16 at --type q6_k with the fleet's importance matrix (32 x 512 tokens of wikitext-2 test through ref_llama; the file's imatrix key names it by its working name, aion.npz, the same bytes as aion-1.0-instruct-2.3b.npz), every matrix and the tied head at q6_k. Chosen on GSM8K over the nll ladder's q4_k+im (build.reason). Paired nll against an f32 build of the same checkpoint, 44843 positions in 4096-position windows (past every sliding layer's 2048) over three texts (two WikiText-2 test passages away from the matrix's own text, and SPEC.md): -0.83% and -0.74% on the passages, -4.08% on the brief, -1.68% pooled (t -19.42). Every K build reads better than the checkpoint, the brief most, and it is the weights: the float64 reference on this file is -1.06% against the reference on the checkpoint (t -4.43), and a temperature on transformers' own logits gains at most 0.28%. Not taken: q4_k+im 1534.6 MB, -0.47% (t -4.45), the nll ladder's pick and the file shipped first, 55.19% / 67.32% on GSM8K against this file's 60.12% / 70.13%, 8.1 tok/s on pi5a; q4_k on scale search alone +2.56% (the matrix is worth 3.04% at four bits, t 16.99); q4_1 1615.0 MB, +11.38%; q8_0 2437.1 MB reads as the f32 (+0.05%, t 1.35) and scores 54.06% / 70.13%. README, 'Aion-1.0-Instruct-2.3B, where the K-quants read better than the checkpoint and GSM8K picks q6_k'. Parity: the engine in fp32 on an f32 file against the checkpoint's own modeling code under transformers 5.17 (trust_remote_code), 4301 positions past two windows, 1.4e-2 at most, argmax 4300 of 4301, mean KL 1e-7; the numpy reference against that code 6.8e-4 over 3001 positions; reference_max_logit_diff is this q6_k file, the engine (PN_NO_I8=1) against the float64 reference over the same 3001 positions, 9.3e-3, argmax 3001 of 3001, mean KL 4e-8 (2026-11-24, tree 63e0dae; the q4_k+im file read 1.84e-2). pi5 is pi5a, not pi5c (README's note). This file, 2026-11-24 on the engine of fb5e390 (unchanged at 3adfc4e), by README's protocol (page cache dropped, one discarded run, medians of five bench --no-warm --draft 0): 62.7 / 6.7 / 7.3 tok/s, 0x0 and 2400 MHz at both ends; its decode matches the 2026-11-23 ladder pass's 6.7, where the q4_k+im file read 64.1 / 8.1 / 8.9 tok/s. read_mb_per_token is its tensor bytes. LFM3-1.7B's own file, run beside the q4_k+im file in that pass, read 87.9 / 11.3 / 12.3 tok/s, decode 15% over its 2026-10-28 row, so Aion's decode compares with that pass's 11.3, not with LFM3's row. Desktop (Ryzen 9 9950X, avx2, 16 threads), 2026-11-24, tree fb5e390, one warm-up then the median of seven bench --draft 0 --no-warm, on the q4_k+im file: prefill 1121, decode 38.9, two-stage 42.6 tok/s, LFM3-1.7B beside it 1585 / 57.9 / 62.3. This file, 2026-11-24 on tree 409f1d2 (the engine of fb5e390), the same protocol on a quiet box: prefill 1006, decode 32.8, two-stage 35.1 tok/s. The file carries the card's sample app's set, temperature 0.5, top_p 0.9 and top_k 40 (sampling.source), and the two penalties at their neutral values. The file and its licence text (docs/model-licenses/aion-mit.txt) are on models.pinfer.dev since 2026-11-24.",
+      "notes": "A chat model with tool calls and no reasoning block. Qwen3's block (28 layers, 24/8 heads x 128, q/k norms, SwiGLU 8192, tied head of 200029 rows) with 21 layers that look back 2048 positions (core's ring) and 7 full-attention layers, run by arch/llama.c from the file's layer kinds; the full layers rotate theta 32000 with yarn (factor 16 over an original 2048, attention factor 1.2773) and the sliding layers the plain band (rope_scale_full_only). Tokenizer: o200k_base (PN_PRETOK_O200K), tokcheck 0 off over 4931 strings and the whole 196226-entry vocabulary. Template aion: an unconditional system turn of identity, 'Knowledge cutoff: 2025-12' and the local date, <|user|>...<|end|> with nothing between turns; template-check 22 cases, 0 mismatches. Tool calls are Hermes JSON between <|tool_call|> 200025 and <|/tool_call|> 200026, parsed back into OpenAI calls; results go back after <|tool_response|> in a user turn. Quantized from bf16 at --type q6_k with the fleet's importance matrix (32 x 512 tokens of wikitext-2 test through ref_llama; the file's imatrix key names it by its working name, aion.npz, the same bytes as aion-1.0-instruct-2.3b.npz), every matrix and the tied head at q6_k. Chosen on GSM8K over the nll ladder's q4_k+im (build.reason). Paired nll against an f32 build of the same checkpoint, 44843 positions in 4096-position windows (past every sliding layer's 2048) over three texts (two WikiText-2 test passages away from the matrix's own text, and SPEC.md): -0.83% and -0.74% on the passages, -4.08% on the brief, -1.68% pooled (t -19.42). Every K build reads better than the checkpoint, the brief most, and it is the weights: the float64 reference on this file is -1.06% against the reference on the checkpoint (t -4.43), and a temperature on transformers' own logits gains at most 0.28%. Not taken: q4_k+im 1534.6 MB, -0.47% (t -4.45), the nll ladder's pick and the file shipped first, 55.19% / 67.32% on GSM8K against this file's 60.12% / 70.13%, 8.1 tok/s on pi5a; q4_k on scale search alone +2.56% (the matrix is worth 3.04% at four bits, t 16.99); q4_1 1615.0 MB, +11.38%; q8_0 2437.1 MB reads as the f32 (+0.05%, t 1.35) and scores 54.06% / 70.13%. README, 'Aion-1.0-Instruct-2.3B, where the K-quants read better than the checkpoint and GSM8K picks q6_k'. Parity: the engine in fp32 on an f32 file against the checkpoint's own modeling code under transformers 5.17 (trust_remote_code), 4301 positions past two windows, 1.4e-2 at most, argmax 4300 of 4301, mean KL 1e-7; the numpy reference against that code 6.8e-4 over 3001 positions; reference_max_logit_diff is this q6_k file, the engine (PN_NO_I8=1) against the float64 reference over the same 3001 positions, 9.3e-3, argmax 3001 of 3001, mean KL 4e-8 (2026-11-24, tree 63e0dae; the q4_k+im file read 1.84e-2). pi5 is pi5a, not pi5c (README's note). This file, 2026-11-24 on the engine of fb5e390 (unchanged at 3adfc4e), by README's protocol (page cache dropped, one discarded run, medians of five bench --no-warm --draft 0): 62.7 / 6.7 / 7.3 tok/s, 0x0 and 2400 MHz at both ends; its decode matches the 2026-11-23 ladder pass's 6.7, where the q4_k+im file read 64.1 / 8.1 / 8.9 tok/s. read_mb_per_token is its tensor bytes. LFM3-1.7B's own file, run beside the q4_k+im file in that pass, read 87.9 / 11.3 / 12.3 tok/s, decode 15% over its 2026-10-28 row, so Aion's decode compares with that pass's 11.3, not with LFM3's row. Desktop (Ryzen 9 9950X, avx2, 16 threads), 2026-11-24, tree fb5e390, one warm-up then the median of seven bench --draft 0 --no-warm, on the q4_k+im file: prefill 1121, decode 38.9, two-stage 42.6 tok/s, LFM3-1.7B beside it 1585 / 57.9 / 62.3. This file, 2026-11-24 on tree 409f1d2 (the engine of fb5e390), the same protocol on a quiet box: prefill 1006, decode 32.8, two-stage 35.1 tok/s. The file carries the card's sample app's set, temperature 0.5, top_p 0.9 and top_k 40 (sampling.source), and the two penalties at their neutral values. The file and its licence text (docs/model-licenses/aion-mit.txt) are on models.pinfer.dev since 2026-11-24. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): family was absent and is now Aion; credit was absent and is now Microsoft Corporation (cardmeta.CREDITS, by the source repo's org); payload sha unchanged, the tables 64 bytes longer (size_bytes 1882787136, was 1882787072).",
       "sampling": {
         "defaults": {
           "temperature": 0.5,
@@ -2380,7 +2380,7 @@
         "weight_type": "q4_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q4_k --lmhead q6_k --vision-type q8_0",
-        "size_bytes": 1917131136,
+        "size_bytes": 1917131200,
         "size_mb": 1917.1,
         "bytes_by_type": {
           "f32": 12671616,
@@ -2390,8 +2390,8 @@
         },
         "imatrix": null,
         "payload_sha256": "56dbf647a4abb38a87054ef64589a2c96f17f42949d1393370610d0d3bdc8299",
-        "converter": "pinfer-tools 0.2.0 9c98bb9",
-        "converted": "2026-10-24",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -2399,8 +2399,8 @@
           "bytes": 583535744,
           "reason": "q8_0: -0.02% nll against the f32 tower (t -0.65, 220 images, 23091 answer tokens sampled from transformers fp32 with 5.16.0's rotary), 0 answers lost and 0 gained of 419 against transformers fp32 (the engine's f32 text included), 309 ms to encode 234 tokens on the desktop against the f32 tower's 1334. The tower is 1152 wide, so a K row fits only the patch embedding and the four mergers: q6_k (q8_0 blocks, q6_k mergers) reads as f32 too (-0.06%, t -1.24) for 30 MB less, too little to leave the q8_0 every other tower ships; q4_k (q4_1 blocks) is +4.33% (t 5.00). Budget 256: transformers fp32 greedy on the 419 questions scores 80.4% at 256 and at 576 (7 lost / 7 gained) and 80.9% at 1024 (5 / 7, p 0.77), for 1.31 s and 2.20 s of encode and prefill on the desktop against 0.45 s. README, 'North-Micro-Vision, measured on what it is for'."
         },
-        "file_sha256": "71020069f33b0491717afc18cfcb809bf4c9b08e2f70430f0e95ef8b7717732f",
-        "url": "https://models.pinfer.dev/71020069f33b/north-micro-vision.pnf"
+        "file_sha256": "aa7dbd338940aeddbd4e3dcbbf4d55124ec64ff9a6ecfec2d87e3dca6dfdc115",
+        "url": "https://models.pinfer.dev/aa7dbd338940/north-micro-vision.pnf"
       },
       "geometry": {
         "layers": 28,
@@ -2422,7 +2422,7 @@
         "reference_max_logit_diff": 0.00319,
         "ppl_vs_f32_pct": 2.63
       },
-      "notes": "A chat model with an image tower. The text is Cohere's Command A+ block (arch/cohere.c): one LayerNorm a layer with no bias, attention and a SwiGLU MLP side by side on it, layers three sliding (4096, rope theta 50000) to one full with no positional encoding, a tied head of the tokenizer's 255033 rows of 262144, logit_scale 0.25 folded into the final norm. The tower is Qwen3.5's shape (arch/qwen35_vision.c) with Qwen3-VL's DeepStack: three more mergers after tower blocks 8, 16 and 24, their rows added after text layers 0, 1 and 2. Image positions are Qwen3-VL's interleaved mrope as transformers 5.16.0, the card's pin, computes them; transformers 5.17.0's rotary for this class is not the checkpoint's (fp32 WikiText 3.397 nats a token against 2.760, 69.7% of the 419 questions against 80.4%). Quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no cohere reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +1.24% after a picture against f32 text on the q8_0 tower (t 8.16), +2.63% on prose (t 6.81), 80.7% right against the f32 text's 80.4% (1 lost / 2 gained); q6_k +0.04% (t 0.43) at 1585 MB of text and 40.0 tok/s; q8_0 -0.06% at 2053 MB and 31.4 tok/s; the null (q8_0 weights, fp32 against int8 activations) +0.03%. The f32 file reads +0.000% (t 0.67) against transformers' own nll. Card sampling in the file: temperature 0.7, top_p 0.8, top_k 20, presence 1.5 and min_p 0 from its vLLM settings. No tools: the template writes nothing for a tool turn, so a request with tools is a 400. A raw prompt gets <BOS_TOKEN> (tok.bos 2). Desktop (Ryzen 9 9950X, avx2, 16 threads), 2026-10-24, median of three bench --image --no-warm --draft 0 -c 2048 after a discarded run: 1327.4 MB read a token, decode 46.2 tok/s and 51.3 through the two-stage head (its 140.8 MB sketch stands in for the 428.5 MB q6_k head), prefill 1465 tok/s, a 1024x768 picture (234 tokens) 316 ms to encode and 0.47 s to the first token; decode 32.9 and 29.6 tok/s with the context filled to 4096 and 8192. pi5c, 2026-10-24, tree f72d44c, page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0 at every stamp, 67.5 C at most: a 1024x768 picture 4.07 s to encode and 6.8 s to the first token; decode 6.8 and 6.3 tok/s with the context filled to 4096 and 8192; the two-stage head 16% over the exact one (10.7 against 9.2); the tokenizer 10.5 MB/s. The GB10 (10 Cortex-X925 + 10 A725, make's neon-dp build, 20 threads, a shared box, page cache left alone), same day and protocol: prefill 829, decode 74.5, two-stage 81.4 tok/s, the picture 0.46 s to encode and 0.72 s to the first token; prefill and first token spread 10% and 9% over the three runs, decode 2%.",
+      "notes": "A chat model with an image tower. The text is Cohere's Command A+ block (arch/cohere.c): one LayerNorm a layer with no bias, attention and a SwiGLU MLP side by side on it, layers three sliding (4096, rope theta 50000) to one full with no positional encoding, a tied head of the tokenizer's 255033 rows of 262144, logit_scale 0.25 folded into the final norm. The tower is Qwen3.5's shape (arch/qwen35_vision.c) with Qwen3-VL's DeepStack: three more mergers after tower blocks 8, 16 and 24, their rows added after text layers 0, 1 and 2. Image positions are Qwen3-VL's interleaved mrope as transformers 5.16.0, the card's pin, computes them; transformers 5.17.0's rotary for this class is not the checkpoint's (fp32 WikiText 3.397 nats a token against 2.760, 69.7% of the 419 questions against 80.4%). Quantized from bf16: --type q4_k (wv, w_down and the tied head at q6_k), scale search only (pinfer-tools imatrix has no cohere reference forward). Measured on 220 pictures' answers sampled from transformers fp32 at 256 image tokens, paired nll, t over images; prose is eight 2048-token WikiText-2 slices, t over slices. Text: q4_k +1.24% after a picture against f32 text on the q8_0 tower (t 8.16), +2.63% on prose (t 6.81), 80.7% right against the f32 text's 80.4% (1 lost / 2 gained); q6_k +0.04% (t 0.43) at 1585 MB of text and 40.0 tok/s; q8_0 -0.06% at 2053 MB and 31.4 tok/s; the null (q8_0 weights, fp32 against int8 activations) +0.03%. The f32 file reads +0.000% (t 0.67) against transformers' own nll. Card sampling in the file: temperature 0.7, top_p 0.8, top_k 20, presence 1.5 and min_p 0 from its vLLM settings. No tools: the template writes nothing for a tool turn, so a request with tools is a 400. A raw prompt gets <BOS_TOKEN> (tok.bos 2). Desktop (Ryzen 9 9950X, avx2, 16 threads), 2026-10-24, median of three bench --image --no-warm --draft 0 -c 2048 after a discarded run: 1327.4 MB read a token, decode 46.2 tok/s and 51.3 through the two-stage head (its 140.8 MB sketch stands in for the 428.5 MB q6_k head), prefill 1465 tok/s, a 1024x768 picture (234 tokens) 316 ms to encode and 0.47 s to the first token; decode 32.9 and 29.6 tok/s with the context filled to 4096 and 8192. pi5c, 2026-10-24, tree f72d44c, page cache dropped, one discarded run, median of three bench --image --no-warm --draft 0 -c 2048, 0x0 at every stamp, 67.5 C at most: a 1024x768 picture 4.07 s to encode and 6.8 s to the first token; decode 6.8 and 6.3 tok/s with the context filled to 4096 and 8192; the two-stage head 16% over the exact one (10.7 against 9.2); the tokenizer 10.5 MB/s. The GB10 (10 Cortex-X925 + 10 A725, make's neon-dp build, 20 threads, a shared box, page cache left alone), same day and protocol: prefill 829, decode 74.5, two-stage 81.4 tok/s, the picture 0.46 s to encode and 0.72 s to the first token; prefill and first token spread 10% and 9% over the three runs, decode 2%. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): credit was absent and is now Cohere Labs (cardmeta.CREDITS, by the source repo's org); payload sha unchanged, the tables 64 bytes longer (size_bytes 1917131200, was 1917131136).",
       "sampling": {
         "defaults": {
           "temperature": 0.7,
@@ -2469,7 +2469,7 @@
         "weight_type": "q8_0",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q8_0 --lmhead q8_0",
-        "size_bytes": 636795456,
+        "size_bytes": 636795712,
         "size_mb": 636.8,
         "bytes_by_type": {
           "f32": 118784,
@@ -2477,11 +2477,11 @@
         },
         "imatrix": null,
         "payload_sha256": "f6b6ccdf5d55d3757925e8355f86cef6521e1d70d504e7cdd08f231490df7db2",
-        "converter": "pinfer-tools 0.2.0 0cb5731",
-        "converted": "2026-09-19",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
-        "file_sha256": "f4e8477806d1be3365c904e6900677f8841680b405fa54e7c8b3b2faa93e4fba",
-        "url": "https://models.pinfer.dev/f4e8477806d1/qwen3-embedding-0.6b.pnf"
+        "file_sha256": "3df46961460cf0c8e30fcab1f986c5f74b90ec25defdb9504482140a4e989858",
+        "url": "https://models.pinfer.dev/3df46961460c/qwen3-embedding-0.6b.pnf"
       },
       "geometry": {
         "layers": 28,
@@ -2504,7 +2504,7 @@
         "ppl_vs_f32_pct": null,
         "embed_min_cosine_vs_fp32": 0.9985
       },
-      "notes": "An embedding model, not a chat model: the Qwen3-0.6B body without its lm_head (the file's is the tied embedding, never read), last-token pooling on an appended <|endoftext|>, unit norm, Matryoshka 32-1024. q8_0 because the vectors are the output: min cosine 0.9985 to the fp32 checkpoint over tests/embedcheck.py's texts, of which the weights are 0.9992 and the int8 activations the rest. pi5.embed_tok_s is examples/rag.py's 20 passages (383 tokens) through `pinfer embed`, 1.79 s; prefill and decode are not the workload and are not measured. Query side needs the instruction prefix in embed.query_prompt; passages go bare.",
+      "notes": "An embedding model, not a chat model: the Qwen3-0.6B body without its lm_head (the file's is the tied embedding, never read), last-token pooling on an appended <|endoftext|>, unit norm, Matryoshka 32-1024. q8_0 because the vectors are the output: min cosine 0.9985 to the fp32 checkpoint over tests/embedcheck.py's texts, of which the weights are 0.9992 and the int8 activations the rest. pi5.embed_tok_s is examples/rag.py's 20 passages (383 tokens) through `pinfer embed`, 1.79 s; prefill and decode are not the workload and are not measured. Query side needs the instruction prefix in embed.query_prompt; passages go bare. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): source, card and source_url were absent and are now Qwen/Qwen3-Embedding-0.6B; family was absent and is now Qwen3 Embedding; credit was absent and is now Alibaba Qwen (cardmeta.CREDITS, by the source repo's org); payload sha unchanged, the tables 256 bytes longer (size_bytes 636795712, was 636795456).",
       "sampling": null
     },
     {
@@ -2540,7 +2540,7 @@
         "weight_type": "q8_0",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q8_0 --lmhead q8_0",
-        "size_bytes": 636795776,
+        "size_bytes": 636796032,
         "size_mb": 636.8,
         "bytes_by_type": {
           "f32": 118784,
@@ -2548,11 +2548,11 @@
         },
         "imatrix": null,
         "payload_sha256": "9ca96692d1e47c569dd15b2f3162f0358f0e714c378b831e82a77075b67cbf4c",
-        "converter": "pinfer-tools 0.2.0 26428cb",
-        "converted": "2026-09-19",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
-        "file_sha256": "6b07da772882c5ac2a8af439a3610eeed211ccadae82b68097ea7204610a9704",
-        "url": "https://models.pinfer.dev/6b07da772882/qwen3-reranker-0.6b.pnf"
+        "file_sha256": "6cb86e1b06cc9b0665d07f79592e40b73eda0b049281e7f197c2de3fb0c1574c",
+        "url": "https://models.pinfer.dev/6cb86e1b06cc/qwen3-reranker-0.6b.pnf"
       },
       "geometry": {
         "layers": 28,
@@ -2575,7 +2575,7 @@
         "ppl_vs_f32_pct": null,
         "rerank_max_score_diff_vs_fp32": 0.0006
       },
-      "notes": "A reranker, not a chat model: the Qwen3-0.6B body with its lm_head (tied), the judge prompt from the model card in the file's metadata (rerank.prefix/suffix/instruction), the yes/no token ids as params. Score = P(yes) from the two logits at the last position; only those two lm_head rows are dequantised. Documents in one request share the prompt head and rewind to the common token prefix: tests/rerankcheck.py's 8 documents are 801 tokens, 297 forwarded. pi5.rerank_ms_per_doc is that run, 1244 ms for 8, best of 3. Scores within 0.0006 of the fp32 checkpoint, same order.",
+      "notes": "A reranker, not a chat model: the Qwen3-0.6B body with its lm_head (tied), the judge prompt from the model card in the file's metadata (rerank.prefix/suffix/instruction), the yes/no token ids as params. Score = P(yes) from the two logits at the last position; only those two lm_head rows are dequantised. Documents in one request share the prompt head and rewind to the common token prefix: tests/rerankcheck.py's 8 documents are 801 tokens, 297 forwarded. pi5.rerank_ms_per_doc is that run, 1244 ms for 8, best of 3. Scores within 0.0006 of the fp32 checkpoint, same order. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): source, card and source_url were absent and are now Qwen/Qwen3-Reranker-0.6B; family was absent and is now Qwen3 Embedding; credit was absent and is now Alibaba Qwen (cardmeta.CREDITS, by the source repo's org); payload sha unchanged, the tables 256 bytes longer (size_bytes 636796032, was 636795776).",
       "sampling": null
     },
     {
@@ -2620,8 +2620,8 @@
         },
         "imatrix": null,
         "payload_sha256": "1a9a031bd2d152bbcbe48351afe783448270f58be59410fba52a4831eef9810b",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 789c919",
+        "converted": "2026-10-20",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -2719,8 +2719,8 @@
         },
         "imatrix": null,
         "payload_sha256": "2886815972cb9f3061a886cffa73634ac649fc24685c3e917d01b8c9bed87210",
-        "converter": "pinfer-tools 0.2.0 585be62",
-        "converted": "2026-10-30",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -2728,8 +2728,8 @@
           "bytes": 111821824,
           "reason": "q8_0, as Qwen3.5-0.8B's tower. Budget 2304: on 210 olmOCR-bench pages rendered at 2048 px (about 3000 tokens each), q8_0 text, without the headers-and-footers file, 85.2 at the page's own size, 84.2 at 2304 (t 1.86, paired by page), 82.8 at 1296 (t 3.85), 73.9 at 784; on pi5a the first token 64 s after the page against 114 s. README, 'Xiaomi-OCR-0, measured on what it is for'."
         },
-        "file_sha256": "3cde43ecd7d3830fc2f99fd9aa6a4ef788e9799918503a75e625091e05831e64",
-        "url": "https://models.pinfer.dev/3cde43ecd7d3/xiaomi-ocr-0.pnf"
+        "file_sha256": "2e54fdb2acfb196b7ff23c0c1e8a4f003ef85c9bcbef0fb903cc7fda62868adb",
+        "url": "https://models.pinfer.dev/2e54fdb2acfb/xiaomi-ocr-0.pnf"
       },
       "geometry": {
         "layers": 24,
@@ -2772,7 +2772,7 @@
         },
         "source": "Xiaomi-OCR-0 card: generate(max_new_tokens=4096, do_sample=False), greedy."
       },
-      "notes": "An OCR model: a page in, Markdown out, formulas as LaTeX, running headers and footers left out. A page sent with no text is asked the card's Document prompt, which the file carries as image.prompt, and the card's other jobs (a text, table or formula region, key fields as JSON, a short answer to a question) are tasks the file carries as ocr.tasks: --task by name, pinfer.ocr in /v1/models. The model writes its tables as OTSL; the engine rewrites them as HTML tables as the answer streams (out.tables otsl, core/otsl.c), and --tables otsl keeps the model's own form. The file to start with of the three OCR files: ahead of LightOnOCR-3-0.8B (84.0, t 1.2) and OvisOCR3 (82.3, t 2.25) on 210 olmOCR-bench pages through pinfer at q8_0, without the headers-and-footers file, which scores a convention; Qwen3.5-0.8B 66.1. Through pinfer at q8_0 its answer to the card's receipt.jpg is the card's receipt.md byte for byte. Its checkpoint has no preprocessor_config.json; the converter reads processor_config.json's image_processor (957cc5b). First published as SeerRay-Lab/Xiaomi-OCR-0, which the file's own metadata names; the repository moved to xiaomi-research at the same revision. Thinking stays off: asked to think it closes the block with its first token (70 pages, all 539 tests the same)."
+      "notes": "An OCR model: a page in, Markdown out, formulas as LaTeX, running headers and footers left out. A page sent with no text is asked the card's Document prompt, which the file carries as image.prompt, and the card's other jobs (a text, table or formula region, key fields as JSON, a short answer to a question) are tasks the file carries as ocr.tasks: --task by name, pinfer.ocr in /v1/models. The model writes its tables as OTSL; the engine rewrites them as HTML tables as the answer streams (out.tables otsl, core/otsl.c), and --tables otsl keeps the model's own form. The file to start with of the three OCR files: ahead of LightOnOCR-3-0.8B (84.0, t 1.2) and OvisOCR3 (82.3, t 2.25) on 210 olmOCR-bench pages through pinfer at q8_0, without the headers-and-footers file, which scores a convention; Qwen3.5-0.8B 66.1. Through pinfer at q8_0 its answer to the card's receipt.jpg is the card's receipt.md byte for byte. Its checkpoint has no preprocessor_config.json; the converter reads processor_config.json's image_processor (957cc5b). First published as SeerRay-Lab/Xiaomi-OCR-0, which the file's own metadata names; the repository moved to xiaomi-research at the same revision. Thinking stays off: asked to think it closes the block with its first token (70 pages, all 539 tests the same). Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): source was SeerRay-Lab/Xiaomi-OCR-0, the repo's old name, which HuggingFace now redirects to xiaomi-research/Xiaomi-OCR-0, and is now that, with card and source_url following; family was absent and is now Qwen3.5; credit was absent and is now xiaomi-research (cardmeta.CREDITS, by the source repo's org); payload sha unchanged, size unchanged."
     },
     {
       "id": "lightonocr-3-0.8b",
@@ -2807,7 +2807,7 @@
         "weight_type": "q6_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q6_k --lmhead q6_k --vision-type q8_0",
-        "size_bytes": 738601984,
+        "size_bytes": 738602304,
         "size_mb": 738.6,
         "bytes_by_type": {
           "f32": 11936000,
@@ -2816,8 +2816,8 @@
         },
         "imatrix": null,
         "payload_sha256": "e47ddb7f1a5380166afcdb9dd8f16b5596fc9d250562765efecf788c9e881dea",
-        "converter": "pinfer-tools 0.2.0 19350f2",
-        "converted": "2026-10-31",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -2825,8 +2825,8 @@
           "bytes": 111821824,
           "reason": "q8_0, as Qwen3.5-0.8B's tower. Budget 4096, a page at its own size up to a 2048-px square: on 210 olmOCR-bench pages rendered at 2048 px (about 3000 tokens each), q8_0 text, without the headers-and-footers file, 84.0 at the page's own size, 82.3 at 2304 (t 2.29, paired by page), 82.5 at 1296 (t 1.47), neither within a point; at 2304 its grounding draws boxes on no block (precision -0.021 on 40 OmniDocBench pages, t -2.26). On pi5a the first token 114 s after the page. README, 'LightOnOCR-3 and OvisOCR3'."
         },
-        "file_sha256": "28a71b21a6ae85ba746e79f24470dcd003286d16d23b02120b4b66b8c9111faa",
-        "url": "https://models.pinfer.dev/28a71b21a6ae/lightonocr-3-0.8b.pnf"
+        "file_sha256": "3af3c5319a5a322518cd31b2d49d4c84e5f3bc283e3876b1bb63f9f10891e5fe",
+        "url": "https://models.pinfer.dev/3af3c5319a5a/lightonocr-3-0.8b.pnf"
       },
       "geometry": {
         "layers": 24,
@@ -2875,7 +2875,7 @@
         },
         "source": "LightOnOCR-3-0.8B card: temperature 0.2, top_p 0.9."
       },
-      "notes": "An OCR model that writes the whole page, running header, footer and page number with the rest. A page sent with no text gets its document task, the picture alone (the card's recipe; it calls other prompts out of distribution), and its layout task sends 'grounding': each block on a line, ![label](x0,y0,x1,y1) and its text, boxes on 0-1000, which the web page draws over the page. Ships beside Xiaomi-OCR-0, the file to start with, for a page whose furniture belongs in the text; on 210 olmOCR-bench pages at q8_0 it reads old math scans better than OvisOCR3 (+9.4, t 2.7) and old scans worse than Xiaomi-OCR-0 (-7.5, t 2.6). Thinking stays off: asked to think, it writes the page inside a think block it never closes. Needs a pinfer from 56151dd on, where a task's prompt may be empty and an out kind may be blocks: a build between d7d06d6 and it refuses the file's ocr.tasks."
+      "notes": "An OCR model that writes the whole page, running header, footer and page number with the rest. A page sent with no text gets its document task, the picture alone (the card's recipe; it calls other prompts out of distribution), and its layout task sends 'grounding': each block on a line, ![label](x0,y0,x1,y1) and its text, boxes on 0-1000, which the web page draws over the page. Ships beside Xiaomi-OCR-0, the file to start with, for a page whose furniture belongs in the text; on 210 olmOCR-bench pages at q8_0 it reads old math scans better than OvisOCR3 (+9.4, t 2.7) and old scans worse than Xiaomi-OCR-0 (-7.5, t 2.6). Thinking stays off: asked to think, it writes the page inside a think block it never closes. Needs a pinfer from 56151dd on, where a task's prompt may be empty and an out kind may be blocks: a build between d7d06d6 and it refuses the file's ocr.tasks. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): source, revision, card and source_url were absent and are now lightonai/LightOnOCR-3-0.8B at 36d8636; family was absent and is now Qwen3.5; credit was absent and is now lightonai (cardmeta.CREDITS, by the source repo's org); payload sha unchanged, the tables 320 bytes longer (size_bytes 738602304, was 738601984)."
     },
     {
       "id": "ovisocr3",
@@ -2910,7 +2910,7 @@
         "weight_type": "q6_k",
         "quant_source": "bf16-requantized",
         "recipe": "convert --type q6_k --lmhead q6_k --vision-type q8_0",
-        "size_bytes": 738604800,
+        "size_bytes": 738605056,
         "size_mb": 738.6,
         "bytes_by_type": {
           "f32": 11936000,
@@ -2919,8 +2919,8 @@
         },
         "imatrix": null,
         "payload_sha256": "bfe181485a4470f7303c7fbc75f08960bd64bb2e45c0d2e49c527f4e2c112f8a",
-        "converter": "pinfer-tools 0.2.0 19350f2",
-        "converted": "2026-10-31",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -2928,8 +2928,8 @@
           "bytes": 111821824,
           "reason": "q8_0, as Qwen3.5-0.8B's tower. Budget 2304: on 210 olmOCR-bench pages rendered at 2048 px (about 3000 tokens each), q8_0 text, without the headers-and-footers file, 82.3 at the page's own size, 82.0 at 2304 (t 0.55, paired by page), 77.7 at 1296 (t 4.51); at 2304 its layout finds as many of 40 OmniDocBench pages' blocks (recall -0.001, t -0.09). On pi5a the first token 64 s after the page. README, 'LightOnOCR-3 and OvisOCR3'."
         },
-        "file_sha256": "66fcd4dcab570581f12f6216f1faa5b58cb2e534575b6737538968d5e88f1d59",
-        "url": "https://models.pinfer.dev/66fcd4dcab57/ovisocr3.pnf"
+        "file_sha256": "43d337fdea6d64098c1bd49e166c1564097f86e50919b4a0144c17883f27597b",
+        "url": "https://models.pinfer.dev/43d337fdea6d/ovisocr3.pnf"
       },
       "geometry": {
         "layers": 24,
@@ -2977,7 +2977,7 @@
         },
         "source": "OvisOCR3 card: greedy decoding."
       },
-      "notes": "An OCR model that says where a page's blocks are: its layout task sends the card's document_structured prompt and gets a JSON array of {bbox, category, content} in reading order (PP-DocLayout's 24 labels, boxes on 0-1000), which the web page draws over the page and reads element by element, so a malformed or cut element costs only itself; its boxes task sends document_layout, the boxes without the text, in about half the tokens. A page sent with no text is asked the card's document_markdown prompt (image.prompt), Markdown with a picture as <img src=\"images/bbox_...\">. Ships beside Xiaomi-OCR-0, the file to start with, for a page's layout, Chinese pages included: on 40 OmniDocBench pages it finds 0.73 of the blocks against LightOnOCR-3's 0.51 (t 3.16), 0.70 against 0.01 on dense Chinese newspapers. Thinking stays off. Needs a pinfer from 56151dd on, where an out kind may be layout: a build between d7d06d6 and it refuses the file's ocr.tasks."
+      "notes": "An OCR model that says where a page's blocks are: its layout task sends the card's document_structured prompt and gets a JSON array of {bbox, category, content} in reading order (PP-DocLayout's 24 labels, boxes on 0-1000), which the web page draws over the page and reads element by element, so a malformed or cut element costs only itself; its boxes task sends document_layout, the boxes without the text, in about half the tokens. A page sent with no text is asked the card's document_markdown prompt (image.prompt), Markdown with a picture as <img src=\"images/bbox_...\">. Ships beside Xiaomi-OCR-0, the file to start with, for a page's layout, Chinese pages included: on 40 OmniDocBench pages it finds 0.73 of the blocks against LightOnOCR-3's 0.51 (t 3.16), 0.70 against 0.01 on dense Chinese newspapers. Thinking stays off. Needs a pinfer from 56151dd on, where an out kind may be layout: a build between d7d06d6 and it refuses the file's ocr.tasks. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): source, revision, card and source_url were absent and are now ATH-MaaS/OvisOCR3 at 4833d5d; family was absent and is now Qwen3.5; credit was absent and is now ATH-MaaS (cardmeta.CREDITS, by the source repo's org); payload sha unchanged, the tables 256 bytes longer (size_bytes 738605056, was 738604800)."
     },
     {
       "id": "qwen3.5-2b",
@@ -3021,8 +3021,8 @@
         },
         "imatrix": null,
         "payload_sha256": "6d8e1558c3f6d25e731d22503ee8ef911d436ee216c8e4c5d1ddc4c5dd35910c",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 789c919",
+        "converted": "2026-10-20",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -3121,8 +3121,8 @@
         },
         "imatrix": null,
         "payload_sha256": "c7c755742e2282d56ff24105088bb9061d2afb3f1abc602368f669e028f473e4",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 789c919",
+        "converted": "2026-10-20",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -3221,8 +3221,8 @@
         },
         "imatrix": null,
         "payload_sha256": "e849e3a44f7070738d87a9e27b02d1437e9a8be51d819675560144d75e075b14",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 789c919",
+        "converted": "2026-10-20",
         "pinfer_min": "0.2.0",
         "vision": {
           "weight_type": "q8_0",
@@ -3321,8 +3321,8 @@
         },
         "imatrix": null,
         "payload_sha256": "5d2d4a131a04b1980b243e5ae87fddd947c2d33dc26a7a4597f59caca61f5069",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 789c919",
+        "converted": "2026-10-20",
         "pinfer_min": "0.2.0",
         "file_sha256": "6490d082c69ffe2fdd2482f61e7f9de123b6aebe25097812d1d20ab57d163556",
         "url": "https://models.pinfer.dev/6490d082c69f/qwen3.5-9b-mimo26.pnf"
@@ -3722,8 +3722,8 @@
         },
         "imatrix": "spark-x2.5-1.7b.npz",
         "payload_sha256": "8474638a9a90a4a875a8fbc1af8622e52175dd4359a7086516ee692c10d023c7",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 789c919",
+        "converted": "2026-10-20",
         "pinfer_min": "0.2.0",
         "file_sha256": "6bc2084bf6fc069dc2e19792ec6e86cbc70c87c981b3bc511befb9c9fd0fdf01",
         "url": "https://models.pinfer.dev/6bc2084bf6fc/spark-x2.5-1.7b.pnf"
@@ -3767,7 +3767,7 @@
     },
     {
       "id": "spark-x2.5-4b",
-      "name": "Spark-X2.5-4.0B",
+      "name": "Spark-X2.5-4B",
       "family": "Spark-X2.5",
       "vendor": "XHToken",
       "parameters": "4.1B",
@@ -3807,11 +3807,11 @@
         },
         "imatrix": "spark-x2.5-4b.npz",
         "payload_sha256": "42d64a5c65913e145cdafe07cbee2edbb592715d9ebb32d3516fbc1be43da87a",
-        "converter": "pinfer-tools 0.2.0 489b38f",
-        "converted": "2026-10-18",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
-        "file_sha256": "a3bc4fd2dd85366d3039756dec4bea49e5a50c8558a7cae12bcf0ce4cf8637f3",
-        "url": "https://models.pinfer.dev/a3bc4fd2dd85/spark-x2.5-4b.pnf"
+        "file_sha256": "5b6872161b485269ba033d8daa625e214e22f283ff2664b37a46736823f13903",
+        "url": "https://models.pinfer.dev/5b6872161b48/spark-x2.5-4b.pnf"
       },
       "geometry": {
         "layers": 36,
@@ -3833,7 +3833,7 @@
         "reference_max_logit_diff": null,
         "ppl_vs_f32_pct": 4.33
       },
-      "notes": "Ships as --type q4_k --imatrix from bf16 (2026-09-23): 2676.0 MB, +4.33% vs q8_0 (t 3.95) - the plain q4_1 it replaces to the digit (+4.26%, t 3.27; the two paired +0.06%, t 0.05) at 50 MB less. Spark is sensitive at sixteen levels in every tensor class (see spark-x2.5-1.7b), so no 4-bit build gets under the ~3% line: scale-search q4_k is +5.24%. q6_k+imatrix is +0.64% (t 1.66) and q6_k +1.07%, but 3381.6 MB does not stay cached on a 4 GB board. The imatrix helps both K rungs here (-0.87% at q4_k, -0.43% at q6_k), where on the 1.7B it hurt q4_k. pi5-8gb, five --no-warm runs after a cold read, spread under 1.5%, against the q4_1 benched alongside: decode 4.59 -> 4.73 tok/s (+3.1%), prefill 31.9 -> 30.1 (-5.6%), peak RSS 2.81 GB. The q4_1 is kept at models/experiments/spark-x2.5-4b-q4_1.pnf.",
+      "notes": "Ships as --type q4_k --imatrix from bf16 (2026-09-23): 2676.0 MB, +4.33% vs q8_0 (t 3.95) - the plain q4_1 it replaces to the digit (+4.26%, t 3.27; the two paired +0.06%, t 0.05) at 50 MB less. Spark is sensitive at sixteen levels in every tensor class (see spark-x2.5-1.7b), so no 4-bit build gets under the ~3% line: scale-search q4_k is +5.24%. q6_k+imatrix is +0.64% (t 1.66) and q6_k +1.07%, but 3381.6 MB does not stay cached on a 4 GB board. The imatrix helps both K rungs here (-0.87% at q4_k, -0.43% at q6_k), where on the 1.7B it hurt q4_k. pi5-8gb, five --no-warm runs after a cold read, spread under 1.5%, against the q4_1 benched alongside: decode 4.59 -> 4.73 tok/s (+3.1%), prefill 31.9 -> 30.1 (-5.6%), peak RSS 2.81 GB. The q4_1 is kept at models/experiments/spark-x2.5-4b-q4_1.pnf. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): its name, which was Spark-X2.5-4.0B (convert formatted the size itself as \"%.1fB\"), is now Spark-X2.5-4B, the repo's; payload sha unchanged, size unchanged.",
       "sampling": {
         "defaults": {
           "temperature": 1,
@@ -3852,7 +3852,7 @@
     },
     {
       "id": "spark-x2.6-4b",
-      "name": "Spark-X2.6-4.0B",
+      "name": "Spark-X2.6-4B",
       "family": "Spark-X2.6",
       "vendor": "XHToken",
       "parameters": "4.1B",
@@ -3892,11 +3892,11 @@
         },
         "imatrix": null,
         "payload_sha256": "79d6f3be263edc97df823b9a7b31f7e24b2026ee621ab1d72ddc0b7f25500bfa",
-        "converter": "pinfer-tools 0.2.0 66795bc",
-        "converted": "2026-10-22",
+        "converter": "pinfer-tools 0.2.0 665be88",
+        "converted": "2026-11-25",
         "pinfer_min": "0.2.0",
-        "file_sha256": "bc9208a664f10525c548e208378b9e296cf3aff84ee1d4a1b2d939064e209ee0",
-        "url": "https://models.pinfer.dev/bc9208a664f1/spark-x2.6-4b.pnf"
+        "file_sha256": "8d2399c7cbf781fa71db5e2c415ae367bd72152cc948d43fdf48b53ac9bd68da",
+        "url": "https://models.pinfer.dev/8d2399c7cbf7/spark-x2.6-4b.pnf"
       },
       "geometry": {
         "layers": 36,
@@ -3911,7 +3911,7 @@
         "reference_max_logit_diff": 0.275,
         "ppl_vs_f32_pct": 0.53
       },
-      "notes": "X2.5-4B's config, modeling code, generation_config and tokenizer byte for byte, so no engine change; the card calls it 'exactly the same architecture... improved post-training', but it names a new base, XHToken/Spark-X2.6-4B-Base, whose weights are not X2.5-4B-Base's: on the last two layers the two bases are 0.22-0.25 apart (relative Frobenius), as far as a whole post-train moves X2.5 from its base (0.20-0.23). Its template is a variant of X2.5's (spark26): a thinking_effort line, a blank line before the tools, compact tool JSON. Ships as --type q4_k from bf16, scale search only (2026-10-22): 2676.0 MB, +0.53% vs its own q8_0 (4377.1 MB, t 0.43) on 2048 positions of the README text and +1.78% (t 1.41) on SPEC.md - where X2.5-4B's q4_k is +5.23% (t 4.86), re-measured on the same text and tree. With the imatrix (32 x 512 wikitext-2) q4_k reads -4.46% (t -3.56) and -8.17% (t -5.61) on SPEC.md: lower nll than the q8_0, so distinguishable from it, at the same size and a KL to the q8_0 of 0.096 against 0.107 (512 positions of SPEC.md); the file that matches the checkpoint's nll is the one shipped. q6_k+imatrix is +0.17% (t 0.37) at 3381.6 MB. Engine on the q8_0 build vs the float64 reference on its weights, last of 70 positions: 0.275 on the int8 path, 0.0029 on PN_NO_I8, argmax agrees. Not yet benched on a Pi 5.",
+      "notes": "X2.5-4B's config, modeling code, generation_config and tokenizer byte for byte, so no engine change; the card calls it 'exactly the same architecture... improved post-training', but it names a new base, XHToken/Spark-X2.6-4B-Base, whose weights are not X2.5-4B-Base's: on the last two layers the two bases are 0.22-0.25 apart (relative Frobenius), as far as a whole post-train moves X2.5 from its base (0.20-0.23). Its template is a variant of X2.5's (spark26): a thinking_effort line, a blank line before the tools, compact tool JSON. Ships as --type q4_k from bf16, scale search only (2026-10-22): 2676.0 MB, +0.53% vs its own q8_0 (4377.1 MB, t 0.43) on 2048 positions of the README text and +1.78% (t 1.41) on SPEC.md - where X2.5-4B's q4_k is +5.23% (t 4.86), re-measured on the same text and tree. With the imatrix (32 x 512 wikitext-2) q4_k reads -4.46% (t -3.56) and -8.17% (t -5.61) on SPEC.md: lower nll than the q8_0, so distinguishable from it, at the same size and a KL to the q8_0 of 0.096 against 0.107 (512 positions of SPEC.md); the file that matches the checkpoint's nll is the one shipped. q6_k+imatrix is +0.17% (t 0.37) at 3381.6 MB. Engine on the q8_0 build vs the float64 reference on its weights, last of 70 positions: 0.275 on the int8 path, 0.0029 on PN_NO_I8, argmax agrees. Not yet benched on a Pi 5. Retagged 2026-11-25 (pinfer-tools retag at 665be88, no --from): its name, which was Spark-X2.6-4.0B (convert formatted the size itself as \"%.1fB\"), is now Spark-X2.6-4B, the repo's; payload sha unchanged, size unchanged.",
       "sampling": {
         "defaults": {
           "temperature": 1,
