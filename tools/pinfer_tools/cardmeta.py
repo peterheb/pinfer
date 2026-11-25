@@ -68,12 +68,16 @@ FAMILY_NAMES = {"qwen3.5": "Qwen3.5", "qwen3.5-large": "Qwen3.5",
                 "smollm3": "SmolLM3", "minicpm5-1b": "MiniCPM5",
                 "minicpm5-2b": "MiniCPM5", "lfm2": "LFM2",
                 "lfm2.5": "LFM2.5", "lfm2.5-think": "LFM2.5", "lfm3": "LFM3",
+                "lfm2.5-vl": "LFM2.5", "lfm2.5-vl-3b": "LFM2.5",
                 # Xiaomi's distill is the 9B with more training: Qwen3.5's
-                # family, its own vendor, template and licence
-                "mimo": "Qwen3.5", "gemma4": "Gemma 4",
+                # family, its own vendor, template and licence. The three OCR
+                # SFTs of the 0.8B are Qwen3.5's family the same way.
+                "mimo": "Qwen3.5", "lightonocr": "Qwen3.5",
+                "xiaomi-ocr": "Qwen3.5", "ovisocr": "Qwen3.5",
+                "gemma4": "Gemma 4",
                 "nemotron-bolt": "Nemotron 3.5 Bolt",
                 "k2-horizon": "K2-Horizon", "k2-horizon-0.9b": "K2-Horizon",
-                "north": "North"}
+                "north": "North", "aion": "Aion"}
 
 # Matched against the model name in order, so the longer prefix of a pair wins:
 # every LFM2.5 name contains "lfm2", and Granite 4.0 is not in the table above.
@@ -83,7 +87,26 @@ NAME_FAMILIES = (("smollm3", "SmolLM3"), ("smollm2", "SmolLM2"),
                  ("spark", "Spark-X2.5"),
                  ("lfm3", "LFM3"), ("lfm2.5", "LFM2.5"), ("lfm2", "LFM2"),
                  ("granite-4", "Granite 4"), ("granite4", "Granite 4"),
-                 ("llama-3.2", "Llama 3.2"), ("llama3.2", "Llama 3.2"))
+                 ("llama-3.2", "Llama 3.2"), ("llama3.2", "Llama 3.2"),
+                 ("embeddinggemma", "EmbeddingGemma"),
+                 ("qwen3-embedding", "Qwen3 Embedding"),
+                 ("qwen3-reranker", "Qwen3 Embedding"), ("mmbert", "mmBERT"))
+
+# Who made the model, by the HuggingFace org of its `source`, for a card whose
+# front matter names nobody (most do not: Qwen's, Gemma's and Liquid's
+# safetensors cards have no creator field). Without it a fresh conversion of
+# Qwen3.5-4B wrote no `credit` while the shipped file, retagged with --meta
+# credit=, had one. Each value is models.json's license.credit for every entry
+# from that org. An org not listed gets no key, as before; a repack under
+# somebody else's org (a third-party GGUF) is credited by --meta.
+CREDITS = {"Qwen": "Alibaba Qwen", "google": "Google DeepMind",
+           "LiquidAI": "Liquid AI", "ibm-granite": "IBM", "IFM": "MBZUAI IFM",
+           "meta-llama": "Meta", "microsoft": "Microsoft Corporation",
+           "nvidia": "NVIDIA", "openbmb": "OpenBMB", "CohereLabs": "Cohere Labs",
+           "HuggingFaceTB": "Hugging Face", "XHToken": "XHToken",
+           "XiaomiMiMo": "Xiaomi MiMo", "xiaomi-research": "xiaomi-research",
+           "lightonai": "lightonai", "ATH-MaaS": "ATH-MaaS",
+           "jhu-clsp": "Johns Hopkins University CLSP"}
 
 _HF_PREFIX = "https://huggingface.co/"
 _ID_CHARS = set(string.ascii_letters + string.digits + "._-")
@@ -273,9 +296,10 @@ def from_input(path, files, log=None):
 
 # ------------------------------------------------- what came out of it ---
 
-def family_name(arch, chat, name):
-    """The family as its vendor writes it, or "" when nothing recognises it."""
-    fam = FAMILY_NAMES.get(gendefaults.family(arch, chat, name), "")
+def family_name(arch, chat, name, shape=None):
+    """The family as its vendor writes it, or "" when nothing recognises it.
+    `shape` is the file's param table, as gendefaults.family takes it."""
+    fam = FAMILY_NAMES.get(gendefaults.family(arch, chat, name, shape), "")
     if fam:
         return fam
     hint = (name or "").lower()
@@ -359,7 +383,9 @@ def recipe(weight_type, quant_source, types, encoder=False, headless=False):
             out += " --promote %s" % (",".join(promoted) or "none")
     # A vision tower (v.*), read off its first block and its two ends. Only
     # where there is one: a text-only file's line is what it always was.
-    vt = types.get("v.l0.q")
+    # LFM3-VL's tower is convolutional and has no v.l0.q; its first block's
+    # w_up is the same --vision-type (d1-2B's line lacked the flag without it).
+    vt = types.get("v.l0.q", types.get("v.l0.w_up"))
     if vt is not None:
         out += " --vision-type %s" % tn.get(vt, "?")
         merger = "v.merge_fc1" if "v.merge_fc1" in types else "v.proj"    # Qwen3.5's, Gemma 4's
@@ -405,6 +431,8 @@ def merge(auto, user=None, source=None):
     repo = settled("source")
     if is_repo_id(repo):
         auto["card"] = _HF_PREFIX + repo            # the card is the repo page
+        if not auto.get("credit") and repo.split("/")[0] in CREDITS:
+            auto["credit"] = CREDITS[repo.split("/")[0]]
         rev, fn = settled("revision"), settled("source_file")
         # A shard pattern or a list names no single blob, so a sharded checkpoint points
         # at the repo rather than at a URL that would 404.
