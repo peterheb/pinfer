@@ -306,6 +306,11 @@ class Build:
     def chat_id(self):
         return next((p.value for p in self.params if p.key == "tok.chat"), -1)
 
+    def shape(self):
+        """The params so far as a dict: the geometry gendefaults tells sizes
+        apart by, since the name is often only a directory's."""
+        return {p.key: p.value for p in self.params}
+
     def tensor(self, name, type_, dims, produce, preserved=False):
         d = pnf.TensorDesc(name, type_, dims)
         nb = pnf.tensor_bytes(type_, d.rows, d.cols)
@@ -992,7 +997,7 @@ def convert_llama_gguf(g, path, out_path, opt):
         add("l%d.w_up" % l, "blk.%d.ffn_up.weight" % l, inter, hidden)
         add("l%d.w_down" % l, "blk.%d.ffn_down.weight" % l, hidden, inter)
     add("final_norm", "output_norm.weight", 1, hidden, pnf.F32)
-    b.gen(gendefaults.resolve("llama", chat, name))
+    b.gen(gendefaults.resolve("llama", chat, name, shape=b.shape()))
 
     # Say out loud what happened to the authors' per-tensor choices, because
     # not silently discarding them is the whole reason for this path.
@@ -1226,9 +1231,13 @@ def embed_params(b, path, tj, id_str, log_fn=None):
 # system turn says answer yes or no, the user turn lays out instruction, query
 # and document, and the score is P(yes) against P(no) from the two logits at
 # the last position. None of that is in config.json - it is the model card -
-# so the converter recognises the family by name and writes it down: the two
-# token ids as params and the three strings as metadata, which is where
-# core/serve.c's /v1/rerank and `pinfer rerank` read them from.
+# so the converter recognises the family by the card's `pipeline_tag:
+# text-ranking` (or a name that says rerank, for a directory stripped of its
+# card) and writes it down: the two token ids as params and the three strings
+# as metadata, which is where core/serve.c's /v1/rerank and `pinfer rerank`
+# read them from. The card, not only the name: the name is usually the
+# directory's, and a reranker converted from one called `ck` would otherwise
+# become a chat model that answers "yes".
 QWEN3_RERANK_PREFIX = ("<|im_start|>system\nJudge whether the Document meets the "
                        "requirements based on the Query and the Instruct provided. Note "
                        "that the answer can only be \"yes\" or \"no\".<|im_end|>\n"
@@ -1237,8 +1246,9 @@ QWEN3_RERANK_SUFFIX = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\
 QWEN3_RERANK_INSTRUCTION = "Given a web search query, retrieve relevant passages that answer the query"
 
 
-def rerank_params(b, cfg, name, id_str, log_fn=None):
-    if "rerank" not in (name + " " + str(cfg.get("_name_or_path", ""))).lower():
+def rerank_params(b, cfg, name, id_str, log_fn=None, path=None):
+    tagged = path and cardmeta.front_matter(path).get("pipeline_tag") == "text-ranking"
+    if not tagged and "rerank" not in (name + " " + str(cfg.get("_name_or_path", ""))).lower():
         return None
     if (cfg.get("model_type") or "") != "qwen3":
         raise SystemExit("%s: a reranker of model_type %r; only the Qwen3 prompt is known here"
@@ -1442,7 +1452,7 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
     b.u32("norm_groups", groups)
     log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
     embed_params(b, path, json.load(open(os.path.join(path, "tokenizer.json"))), id_str, log)
-    rerank_params(b, cfg, name, id_str, log)
+    rerank_params(b, cfg, name, id_str, log, path)
     if marked:
         b.u32("decide.recipe", 2)
         for k in K2TYPE_MARKS:
@@ -1519,7 +1529,7 @@ def convert_llama_hf(path, out_path, opt, cfg, src):
         for st, our, (rows, cols) in zip(K2TYPE_HEAD, K2TYPE_NAMES, shapes):
             add(our, "pointer_head." + st, pnf.F32, rows, cols)
     else:
-        b.gen(gendefaults.resolve("llama", chat, name, path))
+        b.gen(gendefaults.resolve("llama", chat, name, path, shape=b.shape()))
     b.write(out_path, tok_blob)
 
 
@@ -1568,8 +1578,10 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
     # X2.6 is X2.5's config with a new post-train, so only the template's
     # variant says which release this is
     chat = chat_id_for("spark", "", "", (), template=hf_chat_template(path))
-    name = opt.name or "Spark-X%s-%.1fB" % ("2.6" if chat == tokblob.CHAT_SPARK26 else "2.5",
-                                             4.0 if hidden >= 2560 else 1.7)
+    # sized as the repos write it: XHToken/Spark-X2.5-1.7B, Spark-X2.5-4B and
+    # Spark-X2.6-4B ("%.1fB" once served the 4B as Spark-X2.5-4.0B)
+    name = opt.name or "Spark-X%s-%sB" % ("2.6" if chat == tokblob.CHAT_SPARK26 else "2.5",
+                                          "4" if hidden >= 2560 else "1.7")
     log("%s: %d layers, hidden %d, %d/%d heads x %d, ffn %d, vocab %d, window %d"
         % (name, n_layers, hidden, n_heads, n_kv, head_dim, inter, vocab, window))
 
@@ -1638,7 +1650,7 @@ def convert_spark_hf(path, out_path, opt, cfg, src):
         add("l%d.w_up" % l, p + "mlp.up_proj.weight", opt.wtype, inter, hidden)
         add("l%d.w_down" % l, p + "mlp.down_proj.weight", opt.wtype, hidden, inter)
     add("final_norm", "model.norm.weight", pnf.F32, 1, hidden)
-    b.gen(gendefaults.resolve("spark", chat, name, path))
+    b.gen(gendefaults.resolve("spark", chat, name, path, shape=b.shape()))
     b.write(out_path, tok_blob)
 
 
@@ -2245,7 +2257,7 @@ def convert_gemma4_chat_hf(path, out_path, opt, cfg, src):
             return kquant.quantize_rows(a, ple_t, opt.qw("ple_table"))
         b.tensor("ple_table", ple_t, (vocab, cols), lambda: _chunked(vocab, cols, ple_t, fill))
         log("  ple_table: row %d (the image token) written as row %d (the pad)" % (img, pad))
-    b.gen(gendefaults.resolve("gemma4", chat, name, path))
+    b.gen(gendefaults.resolve("gemma4", chat, name, path, shape=b.shape()))
     b.write(out_path, tok_blob)
 
 
@@ -2862,7 +2874,7 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
         (add_lfm3_vision if cfg["model_type"] == "lfm3_vl" else add_lfm2_vision)(
             b, path, opt, cfg, src)
     if not decide:
-        b.gen(gendefaults.resolve("lfm2", chat, name, path))
+        b.gen(gendefaults.resolve("lfm2", chat, name, path, shape=b.shape()))
     b.write(out_path, tok_blob)
 
 
@@ -2932,7 +2944,7 @@ def convert_lfm2_gguf(g, path, out_path, opt):
             # and the source's integers go across unchanged
             prod = gguf_producer(g, t, rows, cols, ty, index=e.index)
         b.tensor(e.name, ty, dims, prod, values_preserved(t.type, ty))
-    b.gen(gendefaults.resolve("lfm2", chat, name))
+    b.gen(gendefaults.resolve("lfm2", chat, name, shape=b.shape()))
     check_carries(opt.wtype, census, path)
     log("  %-5s -> %-5s  tensors" % ("ggml", "pnf"))
     for (src_t, dst), n in sorted(census.items()):
@@ -3158,12 +3170,12 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
                                            untied and e.name == "embedding"), cols)
         dims = (rows, cols) if rows > 1 else (cols,)
         b.tensor(e.name, ty, dims, _qwen35_st_producer(src, e, ty, head_dim))
-    ocr = gendefaults.family("qwen35", chat, name)
+    ocr = gendefaults.family("qwen35", chat, name, b.shape())
     if not opt.vision_tokens and ocr in OCR_VISION_TOKENS:
         opt.vision_tokens = OCR_VISION_TOKENS[ocr]
     add_qwen35_vision(b, path, opt, cfg, src)
-    b.gen(gendefaults.resolve("qwen35", chat, name, path))
-    b.derived_meta.update(gendefaults.family_meta("qwen35", chat, name))
+    b.gen(gendefaults.resolve("qwen35", chat, name, path, shape=b.shape()))
+    b.derived_meta.update(gendefaults.family_meta("qwen35", chat, name, b.shape()))
     b.write(out_path, tok_blob)
 
 
@@ -3229,7 +3241,7 @@ def convert_qwen35_gguf(g, path, out_path, opt):
         census[(t.type, ty)] = census.get((t.type, ty), 0) + 1
         b.tensor(e.name, ty, dims, gguf_producer(g, t, rows, cols, ty, index),
                  values_preserved(t.type, ty) and not deint)
-    b.gen(gendefaults.resolve("qwen35", chat, name))
+    b.gen(gendefaults.resolve("qwen35", chat, name, shape=b.shape()))
     check_carries(opt.wtype, census, path)
     log("  %-5s -> %-5s  tensors" % ("ggml", "pnf"))
     for (src_t, dst), n in sorted(census.items()):
@@ -3406,7 +3418,7 @@ def convert_cohere_hf(path, out_path, opt, cfg, src):
     add("final_norm", T + "norm.weight", pnf.F32, 1, hidden, scale=scale)
     if keep_vision:
         add_qwen35_vision(b, path, opt, cfg, src)
-    b.gen(gendefaults.resolve("cohere", chat, name, path))
+    b.gen(gendefaults.resolve("cohere", chat, name, path, shape=b.shape()))
     b.write(out_path, tok_blob)
 
 
@@ -3489,7 +3501,7 @@ class Options:
         conversion made of it, this converter's stamp, and --meta on top."""
         auto = dict(self.card)
         auto.update(self.src_info)
-        fam = cardmeta.family_name(b.arch, b.chat_id(), b.name)
+        fam = cardmeta.family_name(b.arch, b.chat_id(), b.name, b.shape())
         if fam:
             auto["family"] = fam
         descs = b.descs()

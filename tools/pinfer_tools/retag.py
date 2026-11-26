@@ -94,7 +94,8 @@ def run(in_path, out_path, src=None, meta=None, source=None, name=None, vision_t
         card.update(found)
 
     chat = p.params.get("tok.chat", -1)
-    fam = cardmeta.family_name(p.arch, chat, p.name)
+    shape = dict(p.params)          # the geometry the families' sizes are told by
+    fam = cardmeta.family_name(p.arch, chat, p.name, shape)
     if fam:
         card["family"] = fam
     card["params"] = cardmeta.human_params(cardmeta.param_count(p.tensors))
@@ -119,7 +120,8 @@ def run(in_path, out_path, src=None, meta=None, source=None, name=None, vision_t
     # wins key by key.
     own = None if src_dir else {k[len("gen."):]: p.params[k] for k in p.param_order
                                 if k.startswith("gen.") and not k.startswith("gen.think.")}
-    gen = gendefaults.resolve(p.arch, chat, p.name, src_dir, base=own) if draws else None
+    gen = gendefaults.resolve(p.arch, chat, p.name, src_dir, base=own, shape=shape) \
+        if draws else None
     params = [pnf.Param(k, p.param_kind[k], p.params[k])
               for k in p.param_order if not (draws and k.startswith("gen."))]
     params += [pnf.Param(k, pnf.PARAM_I32 if isinstance(v, int) else pnf.PARAM_F32, v)
@@ -154,7 +156,7 @@ def run(in_path, out_path, src=None, meta=None, source=None, name=None, vision_t
             table.setdefault(k, v)
     # Except a family's prompt and output keys, which are gendefaults' table
     # and so rebuilt, as the gen.* block is: one it no longer names leaves.
-    table.update(gendefaults.family_meta(p.arch, chat, p.name))
+    table.update(gendefaults.family_meta(p.arch, chat, p.name, shape))
 
     print("%s: %s, %s" % (in_path, p.name, p.arch), file=sys.stderr)
     print("  gen defaults: %s" % ("as the file has them: it draws no tokens" if gen is None

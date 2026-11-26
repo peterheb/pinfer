@@ -69,7 +69,7 @@ CARDS = {
                   "presence": 1.5, "repeat": 1.0},
     },
     # The 4B and 9B cards: the same thinking row, a cooler non-thinking one.
-    # Nothing in the config separates the sizes, so the name does.
+    # `family` tells the sizes apart by the text model's width.
     "qwen3.5-large": {
         "base": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0,
                  "presence": 1.5, "repeat": 1.0},
@@ -233,8 +233,9 @@ CARDS = {
 # pooled over GSM8K, MATH-500 and ARC-Challenge slices at the file's own
 # sampling. The numbers behind every row are README, "How long the medium
 # budget is"; the scripts and raw runs are under the measurement's own
-# directory named there. Keyed like CARDS, then by a fragment of the model's
-# name (the longest fragment that matches wins).
+# directory named there. Keyed like CARDS; a family measured at more than one
+# size is keyed again by the text model's hidden width, which the file's own
+# param table carries, and not by its name, which is usually a directory's.
 #
 # Three rows are the nearest the grid comes rather than a clean pass, the top
 # of it: Qwen3.5-2B is 1.3 points short at 6144 (t -1.4), Spark-X2.5-4B 3.3
@@ -248,47 +249,72 @@ CARDS = {
 # so half and twice this row cover them. Qwen3.5 is where the old 384 hurt
 # most: a cut under about 2048 tokens there answers worse than no reasoning.
 BUDGETS = {
-    "qwen3.5":       {"-0.8b": 4096, "-2b": 6144},
-    "qwen3.5-large": {"-4b": 6144, "-9b": 6144},
-    "mimo":          {"": 4096},
-    "gemma4":        {"": 3072},
-    "granite4.2":    {"": 6144},
-    "smollm3":       {"": 4096},
-    "lfm2.5-think":  {"": 6144},
-    "minicpm5-1b":   {"": 6144},
-    "minicpm5-2b":   {"": 6144},
-    "spark":         {"1.7b": 4096, "4.0b": 6144},
+    "qwen3.5":       {1024: 4096, 2048: 6144},      # 0.8B, 2B
+    "qwen3.5-large": {2560: 6144, 4096: 6144},      # 4B, 9B
+    "mimo":          4096,
+    "gemma4":        3072,
+    "granite4.2":    6144,
+    "smollm3":       4096,
+    "lfm2.5-think":  6144,
+    "minicpm5-1b":   6144,
+    "minicpm5-2b":   6144,
+    "spark":         {2048: 4096, 2560: 6144},      # X2.5-1.7B, X2.5-4B
     # Not measured on the grid: X2.5-4B's config, whose own run took the top
     # of the grid (6144, still gaining), and 6144 is the fallback anyway. A
     # sanity run instead (README, Spark-X2.6-4B): 29 of 30 GSM8K traces
     # close inside 6144, the thirtieth is right when cut there.
-    "spark-x2.6":    {"": 6144},
-    "k2-horizon":    {"": 6144},
-    "k2-horizon-0.9b": {"": 4096},
+    "spark-x2.6":    6144,
+    "k2-horizon":    6144,
+    "k2-horizon-0.9b": 4096,
     # Nemotron 3.5 Bolt E4B on the grid (README, "How long the medium budget
     # is"): 2048 is -0.8 against the trace run to 8192 (t -1.8). 3072 and
     # 4096 graze the line (t -2.3, -2.0) and 6144 is -0.1; the rule takes the
     # smallest that passes.
-    "nemotron-bolt": {"": 2048},
+    "nemotron-bolt": 2048,
 }
 
 
-def family(arch, chat, name=""):
+QWEN35_NAMES = ("qwen3.5", "lightonocr", "xiaomi-ocr", "ovisocr")
+
+
+def _width(shape, arch):
+    """The text model's hidden width from a file's param table, which every
+    .pnf carries and a conversion has written before it asks for sampling."""
+    if not shape or "hidden" not in shape:
+        raise SystemExit("gendefaults: a %s file's card row depends on its width; "
+                         "pass its param table" % arch)
+    return int(shape["hidden"])
+
+
+def family(arch, chat, name="", shape=None):
     """Which card applies, or "" for a family whose card asks for nothing.
 
     The discriminators are the ones convert.py already uses to choose a chat
     template, because it is the same question asked twice: the arch, then the
-    template id, and where neither separates two cards, the name — which is
-    what `chat_id_for` falls back to as well.
+    template id, then the geometry in `shape` (the file's param table as a
+    dict), and the name only where nothing in the checkpoint separates two
+    cards. The name is usually the checkpoint directory's, so a size read off
+    it is a size read off a path: a Qwen3.5-4B converted from a directory
+    called `ck` once got the 0.8B's row (presence 2, top_p 1). Where the name
+    is all there is and it says nothing, this refuses rather than defaults.
     """
     hint = (name or "").lower()
     if arch == "qwen35":
         if chat == tokblob.CHAT_MIMO:
             return "mimo"
+        # Three OCR SFTs carry Qwen3.5-0.8B's config byte for byte, so the
+        # name is the only thing that tells them from Qwen's own file.
         for ocr in ("lightonocr", "xiaomi-ocr", "ovisocr"):
             if ocr in hint:
                 return ocr
-        return "qwen3.5-large" if ("-4b" in hint or "-9b" in hint) else "qwen3.5"
+        if "qwen3.5" not in hint:
+            raise SystemExit(
+                "%r has Qwen3.5's shape, and nothing in its config tells Qwen's own "
+                "file from an SFT whose card samples differently (%s); name it with "
+                "--name" % (name, ", ".join(QWEN35_NAMES[1:])))
+        # The 4B and 9B cards have their own row; their widths are 2560 and
+        # 4096, the 0.8B's and 2B's 1024 and 2048.
+        return "qwen3.5-large" if _width(shape, arch) >= 2560 else "qwen3.5"
     if arch == "spark":
         return "spark-x2.6" if chat == tokblob.CHAT_SPARK26 else "spark"
     if arch == "cohere":
@@ -296,13 +322,21 @@ def family(arch, chat, name=""):
     if arch == "lfm2":
         if chat == tokblob.CHAT_LFM3:
             return "lfm3"
-        if "-vl-" in hint:
-            return "lfm2.5-vl-3b" if "-3b" in hint else "lfm2.5-vl"
+        if shape is None:
+            raise SystemExit("gendefaults: an lfm2 file's card row depends on its tower "
+                             "and depth; pass its param table")
+        if "v.hidden" in shape:
+            # LFM2.5-VL-3B is LFM2.5-2.6B's 30 layers; the 450M and 1.6B have 16
+            return "lfm2.5-vl-3b" if int(shape["n_layers"]) >= 30 else "lfm2.5-vl"
         if chat == tokblob.CHAT_LFM2_THINK:
             return "lfm2.5-think"
         # LFM2 and LFM2.5 share a template and a config shape; only the name
-        # says which generation of the family a file came from.
-        if "lfm2.5" not in hint and "lfm2" in hint:
+        # says which generation of the family a file came from, and a name
+        # that says neither is refused rather than given LFM2.5's row.
+        if "lfm2" not in hint:
+            raise SystemExit("%r has LFM2's shape, and nothing in its config tells "
+                             "LFM2 from LFM2.5; name it with --name" % name)
+        if "lfm2.5" not in hint:
             return "lfm2"
         return "lfm2.5"
     return {tokblob.CHAT_K2: "k2-horizon",
@@ -334,7 +368,7 @@ def from_generation_config(path):
     return out
 
 
-def resolve(arch, chat, name="", src_dir=None, base=None):
+def resolve(arch, chat, name="", src_dir=None, base=None, shape=None):
     """The gen.* block for one model: [(param key, value)] in write order.
 
     `src_dir` is the checkpoint directory whose generation_config.json is read,
@@ -342,9 +376,10 @@ def resolve(arch, chat, name="", src_dir=None, base=None):
     json is what a vendor's training harness happened to leave behind and the
     card is what they went on to write down once they had measured it.
     `base`, when given, stands in for the json: retag passes a file's own
-    values when it has no checkpoint to read.
+    values when it has no checkpoint to read. `shape` is the file's param
+    table as a dict, for the families whose sizes have different cards.
     """
-    card = CARDS.get(family(arch, chat, name), {})
+    card = CARDS.get(family(arch, chat, name, shape), {})
     base = from_generation_config(src_dir) if base is None else dict(base)
     base.update(card.get("base", {}))
     # a card that names no penalty asked for none (see the module docstring)
@@ -353,26 +388,21 @@ def resolve(arch, chat, name="", src_dir=None, base=None):
     out = [("gen." + k, base[k]) for k in KEYS if k in base]
     think = card.get("think", {})
     out += [("gen.think." + k, think[k]) for k in KEYS if k in think]
-    b = think_budget(arch, chat, name)
+    b = think_budget(arch, chat, name, shape)
     if b:
         out.append(("gen.think.budget", b))
     return out
 
 
-def think_budget(arch, chat, name=""):
+def think_budget(arch, chat, name="", shape=None):
     """The medium reasoning budget measured for this model, or None for a
     file that reasons and has no row (the engine's PN_THINK_BUDGET then) or
-    one that does not reason at all. The longest name fragment that matches
-    wins, so "-9b" inside qwen3.5 does not swallow the MiMo SFT."""
-    rows = BUDGETS.get(family(arch, chat, name), {})
-    hint = (name or "").lower()
-    best = None
-    for frag, b in rows.items():
-        if frag in hint and (best is None or len(frag) > len(best[0])):
-            best = (frag, b)
-    if best is None:
-        return rows.get("", None)
-    return best[1]
+    one that does not reason at all. A family measured at several sizes is
+    looked up by width, and a width it was not measured at has no row."""
+    row = BUDGETS.get(family(arch, chat, name, shape))
+    if isinstance(row, dict):
+        return row.get(_width(shape, arch))
+    return row
 
 
 # What a family's card says about its prompt and its output, as metadata keys
@@ -519,9 +549,9 @@ META = {
 }
 
 
-def family_meta(arch, chat, name=""):
+def family_meta(arch, chat, name="", shape=None):
     """The META keys this family's file carries: {} for most."""
-    return dict(META.get(family(arch, chat, name), {}))
+    return dict(META.get(family(arch, chat, name, shape), {}))
 
 
 def describe(gen):
