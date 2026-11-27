@@ -2953,3 +2953,13 @@ wave's size made no difference (128 rows 969.8, 192 961.8, 256 970.4, the
 full ~370 972.6, five rounds each). Against the tree before P1: 866.1
 (855.1-899.8) -> 976.6 (968.7-982.8) tok/s, +12.8%; decode 98.0 -> 98.5.
 Bits as P1, under all three dots.
+
+**P3, KDA in column slices — kept.** kda.h's plain loop walked each
+token's 64 KB head state twice; neon-dp's kda_slice (one pass a token,
+the slice's rows in L1) at ymm, in kda.h's operations and order. Seven
+alternating rounds, PP 512, prefill median (spread): 983.7 (954.1-985.6,
+a first round of 1155.0) -> 1007.4 (995.2-1010.2) at four vectors a slice,
+1003.1 (995.2-1009.8) at two; four kept. The recurrence was ~5% of the
+prefill (stage timer: KDA heads 5.2%, conv + l2norm 2.8%). kcheck "kda
+chunk" bit-identical to ref and to one token at a time; logits and greedy
+answer byte-identical.
