@@ -431,6 +431,10 @@ uint32_t pn_k_chunk(uint32_t widest) {
  * (backend/neon-dp/CLIMB.md, "The pool's spin as a time budget"). */
 double pn_k_spin_ms(void) { return 1.0; }
 
+/* One expert at a time: batching them took the M4 Pro's Ling 3.0 prefill
+ * 670 -> 627 tok/s (backend/kernels.h). */
+int pn_k_batch_experts(void) { return 0; }
+
 /* ------------------------------------------------ activation quantiser -- */
 
 /* Chunks up to this wide skip the prefill panel for the verify-chunk kernel

@@ -178,6 +178,12 @@ uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 128; }
  * "The spin, re-measured"). */
 double pn_k_spin_ms(void) { return 1.0; }
 
+/* Batched: Ling 3.0's 512-token prefill on Strix Halo, sixteen threads,
+ * 895.7 -> 972.5 tok/s, seven alternating rounds, median; the wave's size
+ * (128 to 373 gathered rows) made no difference (backend/avx2/CLIMB.md,
+ * "Ling 3.0's experts on Strix Halo", P2). */
+int pn_k_batch_experts(void) { return 1; }
+
 /* ------------------------------------------------ activation quantiser -- */
 
 /* A packed q4_1 byte holds weights 2k and 2k+1, so one mask and one shift of

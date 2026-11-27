@@ -2939,3 +2939,17 @@ what is left (P2).
 Bits: logits of a 556-token prompt and a short chat and a 48-token greedy
 answer byte-identical to the build before, under PN_I8_DOT=maddubs, avxvnni
 and avx512vnni; tests/kcheck 0 failures under all three.
+
+**P2, a chunk's experts in waves — kept, for this backend.** With the pack
+out of the way an expert's matmul at sixteen threads is ~3 us a thread,
+and a chunk pays two of them per expert, 129 experts a layer, plus the
+quantiser and the SwiGLU rounds around each. core/moe.c's wave path (two
+pn_matmul_experts rounds over every expert whose gathered rows fit the
+scratch, ~370 rows) was slower on the M4 Pro (neon-dp, eight threads, 670
+-> 627 tok/s), so it is a backend's answer: pn_k_batch_experts, 1 here, 0
+on neon and neon-dp. Seven alternating rounds, PP 512, median (spread),
+prefill: P1 alone 895.7 (869.5-902.0) -> with P2 972.5 (951.7-991.3); the
+wave's size made no difference (128 rows 969.8, 192 961.8, 256 970.4, the
+full ~370 972.6, five rounds each). Against the tree before P1: 866.1
+(855.1-899.8) -> 976.6 (968.7-982.8) tok/s, +12.8%; decode 98.0 -> 98.5.
+Bits as P1, under all three dots.

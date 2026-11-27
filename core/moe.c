@@ -178,11 +178,39 @@ void pn_moe(pn_ctx *c, const pn_moe_spec *s, const float *x, uint32_t T, float *
         if (s->shared) { uint32_t r = first[E] + cnt[E]++; tok[r] = t, wt[r] = 1.0f; }
     }
 
-    /* Each expert is two matmuls over the columns that chose it. Batching
-     * several experts into one pool round (pn_matmul_experts) was slower
-     * here, 670 -> 627 tok/s of a 512-token prefill on the M4 Pro (three
-     * alternating pairs), where it is what decode wants: one expert at a
-     * time keeps every thread on one small block of activations. */
+    /* Experts in waves where the backend says a pool round is the dearer
+     * thing (pn_k_batch_experts): each wave two rounds of pn_matmul_experts
+     * over as many gathered rows as the scratch and the quantised
+     * activations hold. Otherwise each expert is two matmuls over the
+     * columns that chose it, which keeps every thread on one small block of
+     * activations. Both add a token's experts in the same order. */
+    if (pn_k_batch_experts()) {
+        size_t s_cap = (size_t)c->chunk * m->max_act, budget = s_cap / H;
+        if (s_cap / (2 * F) < budget) budget = s_cap / (2 * F);
+        if (pn_act_room(c, H) < budget) budget = pn_act_room(c, H);
+        if (budget < T) pn_die("moe: scratch holds %zu gathered rows, a chunk is %u", budget, T);
+        uint32_t ex[513], xc[513], nc[513];
+        for (uint32_t e0 = 0; e0 < NE;) {
+            uint32_t n = 0, e1 = e0, base = first[e0];
+            while (e1 < NE && first[e1 + 1] - base <= budget) {
+                if (cnt[e1]) ex[n] = e1, xc[n] = first[e1] - base, nc[n] = cnt[e1], n++;
+                e1++;
+            }
+            uint32_t rows = first[e1] - base;
+            for (uint32_t r = 0; r < rows; r++)
+                memcpy(gx + (size_t)r * H, x + (size_t)tok[base + r] * H, H * sizeof *gx);
+            pn_act_drop(c);
+            pn_matmul_experts(c, h, gx, rows, s->gu, 2 * F, ex, xc, xc, nc, n);
+            glu_job g = { h, gx, F };
+            pn_parallel_for(rows, rows * F * 6, glu_rows, &g);
+            pn_act_drop(c);
+            pn_matmul_experts(c, y, gx, rows, s->down, H, ex, xc, xc, nc, n);
+            pn_act_drop(c);
+            scatter(out, y, tok + base, wt + base, rows, H);
+            e0 = e1;
+        }
+        return;
+    }
     for (uint32_t e = 0; e < NE; e++) {
         if (!cnt[e]) continue;
         uint32_t n = cnt[e], base = first[e];
