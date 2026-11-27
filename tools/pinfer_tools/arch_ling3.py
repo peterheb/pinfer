@@ -43,10 +43,12 @@ from __future__ import annotations
 
 import numpy as np
 
+from . import tokblob
+
 KIND_ATTN, KIND_KDA = 0, 3        # core/pnf.h: l<N>.kind (3: linear attention)
 
-PRETOK_QWEN2 = 7                  # tokdata.h PN_PRETOK_QWEN2: the same alternation, NFC
-CHAT_LING3 = 18                   # tokdata.h PN_CHAT_LING3
+PRETOK_QWEN2 = tokblob.PRETOK_QWEN2  # tokdata.h PN_PRETOK_QWEN2: the same alternation, NFC
+CHAT_LING3 = tokblob.CHAT_LING3    # tokdata.h PN_CHAT_LING3, one number in one place
 
 BOS_NAME = None
 EOS_NAMES = ("<|role_end|>", "<|endoftext|>")
@@ -93,6 +95,19 @@ def geometry(cfg):
         raise SystemExit("ling3: the shared expert is stored as a routed one and must be as wide")
     if cfg.get("score_function", "sigmoid") != "sigmoid" or cfg.get("topk_method") != "noaux_tc":
         raise SystemExit("ling3: only sigmoid, group-limited routing is handled")
+    # The rest of the config's switches, each at the one value the engine and
+    # ref_ling3.py implement (Ling-3.0-tiny's). A checkpoint that flips one
+    # would convert cleanly and compute something else, so it stops here.
+    want = {"norm_topk_prob": True, "kda_safe_gate": True,
+            "moe_router_enable_expert_bias": True, "scale_router_input": False,
+            "use_nGPT": False, "value_norm": False, "up_proj_norm": False,
+            "use_mla_nope": False, "use_kda_lora": False, "linear_silu": True,
+            "num_shared_experts": 1, "group_norm_size": 1, "num_nextn_predict_layers": 0}
+    off = {k: cfg.get(k) for k, v in want.items() if k in cfg and cfg[k] != v}
+    if off:
+        raise SystemExit("ling3: config values this converter does not implement: %s" % off)
+    if n_layers % group:
+        raise SystemExit("ling3: %d layers do not fill groups of %d" % (n_layers, group))
     return g
 
 

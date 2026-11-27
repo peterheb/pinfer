@@ -68,6 +68,11 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
+from pinfer_tools import tokblob  # noqa: E402
+
+NEXT_CHAT = max(tokblob.CHAT_NAMES) + 1
+
 U32, I32, F32 = 0, 1, 2
 INT_MAX = 2**31 - 1
 DESC = 120   # pn_tensor_desc: name[64], type, n_dims, dims[4], offset, nbytes
@@ -354,8 +359,10 @@ def main():
                  "rope_scale_full_only with no rope_scale to keep off the sliding layers"),
                 ("pre-tokenizer 12", ap_["tok.pretok"], param("tok.pretok", U32, u(12)),
                  "unknown pre-tokenizer flavour 12"),
-                ("chat template 20", ap_["tok.chat"], param("tok.chat", U32, u(20)),
-                 "unknown chat template 20"),
+                # the first id past the last template tokblob.py knows, so a
+                # new template moves the edge instead of turning the case valid
+                ("chat template %d" % NEXT_CHAT, ap_["tok.chat"], param("tok.chat", U32, u(NEXT_CHAT)),
+                 "unknown chat template %d" % NEXT_CHAT),
             ]
             bad += cases_on(n, a.pinfer, ac, "aion", tok)
             total += len(ac)

@@ -67,10 +67,17 @@ static void ling3_bind(pn_model *m) {
     g->lower        = pn_param_f32(m, "kda_lower");
     uint32_t conv_width = pn_param_u32(m, "conv_width");
     uint32_t E = pn_param_u32(m, "n_experts"), F = pn_param_u32(m, "expert_dim");
-    uint32_t D = g->n_heads, wd = D * g->d, qd = D * g->qk;
+    uint32_t D = g->n_heads;
     if (!D || !g->d || !g->qk || g->rope_dim > g->qk || g->v_dim > g->qk
-        || g->qk > PN_MAX_HEAD_DIM || !conv_width)
-        pn_die("%s: invalid KDA or MLA geometry", m->hdr.name);
+        || g->qk > PN_MAX_HEAD_DIM || !conv_width || !g->q_rank || !g->kv_rank
+        || g->d > PN_MAX_LIN_DIM || !E || E > PN_MAX_EXPERTS || !F)
+        pn_die("%s: invalid KDA, MLA or expert geometry", m->hdr.name);
+    /* every width below is a product of the file's numbers: checked once here,
+     * so the bindings and the scratch sizes after it cannot wrap */
+    uint32_t wd = pn_u32_mul(m, D, g->d, "KDA width"), qd = pn_u32_mul(m, D, g->qk, "MLA width");
+    uint32_t wd3 = pn_u32_mul(m, 3, wd, "KDA qkv width"), F2 = pn_u32_mul(m, 2, F, "expert gate+up");
+    uint32_t gu_rows = pn_u32_mul(m, E + 1, F2, "expert gate+up rows");
+    uint32_t dn_rows = pn_u32_mul(m, E + 1, H, "expert down rows");
     g->rope = pn_add_rope(m, pn_param_f32(m, "rope_theta"), g->rope_dim);
 
     ling3_layer *L = pn_alloc(pn_size_mul(m->n_layers, sizeof(ling3_layer), "Ling 3 layers"));
@@ -81,8 +88,8 @@ static void ling3_bind(pn_model *m) {
         L[l].ffn_norm  = pn_bind_layer_vector(m, l, "ffn_norm", H);
         if (kind == PN_KIND_LINEAR) {
             L[l].kda      = 1;
-            L[l].lin_qkv  = pn_bind_layer_matrix(m, l, "lin_qkv", 3 * wd, H);
-            L[l].conv_w   = pn_bind_layer_f32_matrix(m, l, "conv_w", 3 * wd, conv_width);
+            L[l].lin_qkv  = pn_bind_layer_matrix(m, l, "lin_qkv", wd3, H);
+            L[l].conv_w   = pn_bind_layer_f32_matrix(m, l, "conv_w", wd3, conv_width);
             L[l].lin_f    = pn_bind_layer_matrix(m, l, "lin_f", wd, H);
             L[l].lin_b    = pn_bind_layer_f32_matrix(m, l, "lin_b", D, H);
             L[l].lin_A    = pn_bind_layer_vector(m, l, "lin_A", D);
@@ -92,7 +99,7 @@ static void ling3_bind(pn_model *m) {
             L[l].lin_out  = pn_bind_layer_matrix(m, l, "lin_out", H, wd);
             m->geom[l].kind          = PN_LAYER_LINEAR;
             m->geom[l].conv_width    = conv_width;
-            m->geom[l].conv_channels = 3 * wd;
+            m->geom[l].conv_channels = wd3;
             m->geom[l].lin_k_heads   = D;
             m->geom[l].lin_v_heads   = D;
             m->geom[l].lin_k_dim     = g->d;
@@ -127,8 +134,8 @@ static void ling3_bind(pn_model *m) {
         } else {
             L[l].router      = pn_bind_layer_f32_matrix(m, l, "router", E, H);
             L[l].router_bias = pn_bind_layer_vector(m, l, "router_bias", E);
-            L[l].exp_gu      = pn_bind_layer_matrix(m, l, "exp_gu", (E + 1) * 2 * F, H);
-            L[l].exp_down    = pn_bind_layer_matrix(m, l, "exp_down", (E + 1) * H, F);
+            L[l].exp_gu      = pn_bind_layer_matrix(m, l, "exp_gu", gu_rows, H);
+            L[l].exp_down    = pn_bind_layer_matrix(m, l, "exp_down", dn_rows, F);
             L[l].moe = (pn_moe_spec){
                 .router = &L[l].router, .bias = &L[l].router_bias,
                 .gu = &L[l].exp_gu, .down = &L[l].exp_down,
@@ -136,12 +143,18 @@ static void ling3_bind(pn_model *m) {
                 .n_group = pn_param_u32(m, "n_group"),
                 .topk_group = pn_param_u32(m, "topk_group"),
                 .dim = F, .shared = 1, .scale = pn_param_f32(m, "routed_scale") };
+            pn_moe_validate(m, &L[l].moe);
         }
     }
-    /* the KDA qkv projection is the widest output; MLA's assembled k and v
-     * are a chunk of [heads * qk] */
-    m->max_act = pn_max_u32(3 * wd, pn_max_u32(qd, pn_max_u32(g->intermediate, E)));
-    m->widest  = pn_max_u32(pn_max_u32(H, g->intermediate), pn_max_u32(qd, wd));
+    /* Every width a chunk's scratch row holds: the KDA qkv projection is the
+     * widest output for Ling-3.0-tiny (3 * 2048), but a file sets the MLA
+     * ranks, the expert's gate+up (2F, the shared expert's rows in h on the
+     * per-expert path) and the router's E too, and each must fit c->s[] and
+     * c->xq or the chunk overruns them. */
+    m->max_act = pn_max_u32(pn_max_u32(pn_max_u32(wd3, qd), pn_max_u32(g->intermediate, E)),
+                            pn_max_u32(pn_max_u32(g->q_rank, g->kv_rank), pn_max_u32(F2, H)));
+    m->widest  = pn_max_u32(pn_max_u32(pn_max_u32(H, g->intermediate), pn_max_u32(qd, wd)),
+                            pn_max_u32(pn_max_u32(g->q_rank, g->kv_rank), F));
 }
 
 static void ling3_kda(pn_ctx *c, const ling3_layer *L, uint32_t l, uint32_t T, uint32_t t0) {

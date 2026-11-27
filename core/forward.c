@@ -2252,7 +2252,6 @@ void pn_l2norm_heads(pn_ctx *c, float *x, uint32_t T, uint32_t n_heads,
  * state at token t is the state after token t-1. That is also why a chunk
  * boundary is invisible: the state simply stays where it is between calls.
  */
-#define PN_MAX_LIN_DIM 256
 
 typedef struct {
     pn_ctx *c;
@@ -2362,7 +2361,7 @@ static void kda_heads(void *ud, uint32_t h0, uint32_t h1) {
         for (uint32_t t = 0; t < j->T; t++) {
             float *f = j->f + (size_t)t * j->f_stride + (size_t)h * d;
             for (uint32_t i = 0; i < d; i++)
-                f[i] = expf(j->lower * sigmoidf(a * (f[i] + dt[i])));
+                f[i] = pn_expf(j->lower * sigmoidf(a * (f[i] + dt[i])));
         }
         for (uint32_t t0 = 0; t0 < j->T; t0 += PN_CHUNK) {
             uint32_t n = j->T - t0 < PN_CHUNK ? j->T - t0 : PN_CHUNK;

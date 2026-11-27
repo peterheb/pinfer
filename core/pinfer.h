@@ -947,6 +947,8 @@ void pn_gated_delta(pn_ctx *c, uint32_t l, const float *q, const float *k,
  * projection, overwritten with the decay; b the raw [T][heads] beta
  * projection; A is exp(A_log) per head and dt the per-lane bias; the decay's
  * log is lower * sigmoid(A * (f + dt)). Key and value heads are one. */
+/* the widest linear-attention head pn_kda and the delta rule hold on the stack */
+#define PN_MAX_LIN_DIM 256
 void pn_kda(pn_ctx *c, uint32_t l, const float *q, const float *k,
             const float *v, uint32_t stride, float *f, const float *b,
             const pn_tensor *A, const pn_tensor *dt, float lower,
@@ -964,6 +966,14 @@ typedef struct {
     float    scale;               /* on the normalised routed weights */
 } pn_moe_spec;
 void pn_moe(pn_ctx *c, const pn_moe_spec *s, const float *x, uint32_t T, float *out);
+/* The bounds pn_moe's stack arrays hold, checked when a file binds rather
+ * than on its first forward pass (docs/MEMORY_SAFETY.md), together with the
+ * routing rule's own consistency: enough experts in the kept groups to fill
+ * top_k picks. */
+#define PN_MAX_TOPK     16
+#define PN_MAX_EXPERTS  512
+#define PN_MAX_EXPGROUP 64
+void pn_moe_validate(const pn_model *m, const pn_moe_spec *s);
 size_t pn_act_room(const pn_ctx *c, uint32_t cols);
 void pn_matmul_experts(pn_ctx *c, float *out, const float *x, uint32_t xT,
                        const pn_tensor *stack, uint32_t rows,

@@ -33,10 +33,10 @@
 #include "pnf.h"
 #include "kernels.h"
 
+#include "libm.h"      /* pn_expf: the same router bits on every libc */
+
 #include <math.h>
 #include <string.h>
-
-#define PN_MAX_TOPK 16
 
 static pn_tensor expert_view(const pn_tensor *w, uint32_t e, uint32_t rows) {
     pn_tensor v = *w;
@@ -51,9 +51,9 @@ static pn_tensor expert_view(const pn_tensor *w, uint32_t e, uint32_t rows) {
 static void route(const pn_moe_spec *s, const float *logit, const float *bias,
                   uint32_t *pick, float *w) {
     uint32_t E = s->n_experts, G = s->n_group, per = E / G, K = s->top_k;
-    float sc[512], sb[512], gs[64];
+    float sc[PN_MAX_EXPERTS], sb[PN_MAX_EXPERTS], gs[PN_MAX_EXPGROUP];
     for (uint32_t e = 0; e < E; e++) {
-        sc[e] = 1.0f / (1.0f + expf(-logit[e]));
+        sc[e] = 1.0f / (1.0f + pn_expf(-logit[e]));
         sb[e] = sc[e] + bias[e];
     }
     for (uint32_t g = 0; g < G; g++) {
@@ -65,20 +65,23 @@ static void route(const pn_moe_spec *s, const float *logit, const float *bias,
         }
         gs[g] = a + b;
     }
-    uint8_t keep[64] = {0};
+    /* Each pass takes the first candidate still free and then anything
+     * strictly better, so a NaN score (which compares false with everything)
+     * still yields a pick and every pass takes a new one: topk_group groups
+     * and then top_k experts, always (pn_moe_validate guarantees the kept
+     * groups hold top_k). Ties go to the lower index, as torch.topk's do. */
+    uint8_t keep[PN_MAX_EXPGROUP] = {0};
     for (uint32_t n = 0; n < s->topk_group; n++) {
-        uint32_t best = 0;
-        float bv = -INFINITY;
+        uint32_t best = G;
         for (uint32_t g = 0; g < G; g++)
-            if (!keep[g] && gs[g] > bv) bv = gs[g], best = g;
+            if (!keep[g] && (best == G || gs[g] > gs[best])) best = g;
         keep[best] = 1;
     }
-    uint8_t took[512] = {0};
+    uint8_t took[PN_MAX_EXPERTS] = {0};
     for (uint32_t n = 0; n < K; n++) {
-        uint32_t best = 0;
-        float bv = -INFINITY;
+        uint32_t best = E;
         for (uint32_t e = 0; e < E; e++)
-            if (keep[e / per] && !took[e] && sb[e] > bv) bv = sb[e], best = e;
+            if (keep[e / per] && !took[e] && (best == E || sb[e] > sb[best])) best = e;
         took[best] = 1;
     }
     float sum = 0;
@@ -113,11 +116,19 @@ static void scatter(float *out, const float *y, const uint32_t *tok, const float
     }
 }
 
+void pn_moe_validate(const pn_model *m, const pn_moe_spec *s) {
+    uint32_t E = s->n_experts, G = s->n_group, K = s->top_k, KG = s->topk_group;
+    if (!E || E > PN_MAX_EXPERTS || !G || G > PN_MAX_EXPGROUP || E % G
+        || !KG || KG > G || !K || K > PN_MAX_TOPK || K > KG * (E / G)
+        || !s->dim || s->shared > 1 || !isfinite(s->scale))
+        pn_die("%s: %u experts in %u groups, top %u of the best %u groups, width %u: "
+               "not a routing this build runs (at most %u experts, %u groups, top %u)",
+               m->hdr.name, E, G, K, KG, s->dim, PN_MAX_EXPERTS, PN_MAX_EXPGROUP, PN_MAX_TOPK);
+}
+
 void pn_moe(pn_ctx *c, const pn_moe_spec *s, const float *x, uint32_t T, float *out) {
     pn_model *m = c->m;
     uint32_t H = m->hidden, E = s->n_experts, K = s->top_k, F = s->dim;
-    if (K > PN_MAX_TOPK || E > 512 || s->n_group > 64 || E % s->n_group)
-        pn_die("moe: %u experts in %u groups, top %u: outside this build", E, s->n_group, K);
     float *logits = c->s[0], *gx = c->s[1], *h = c->s[2], *y = c->s[3];
 
     pn_matmul(c, logits, x, s->router, T);
@@ -161,9 +172,9 @@ void pn_moe(pn_ctx *c, const pn_moe_spec *s, const float *x, uint32_t T, float *
     for (uint32_t t = 0; t < T; t++)
         route(s, logits + (size_t)t * E, bias, tpick[t], twt[t]);
 
-    static _Thread_local uint32_t first[513], tok[PN_CHUNK * (PN_MAX_TOPK + 1)];
+    static _Thread_local uint32_t first[PN_MAX_EXPERTS + 1], tok[PN_CHUNK * (PN_MAX_TOPK + 1)];
     static _Thread_local float    wt[PN_CHUNK * (PN_MAX_TOPK + 1)];
-    uint32_t NE = E + (s->shared ? 1 : 0), cnt[513] = {0};
+    uint32_t NE = E + (s->shared ? 1 : 0), cnt[PN_MAX_EXPERTS + 1] = {0};
     for (uint32_t t = 0; t < T; t++)
         for (uint32_t i = 0; i < K; i++) cnt[tpick[t][i]]++;
     if (s->shared) cnt[E] = T;
@@ -189,7 +200,7 @@ void pn_moe(pn_ctx *c, const pn_moe_spec *s, const float *x, uint32_t T, float *
         if (s_cap / (2 * F) < budget) budget = s_cap / (2 * F);
         if (pn_act_room(c, H) < budget) budget = pn_act_room(c, H);
         if (budget < T) pn_die("moe: scratch holds %zu gathered rows, a chunk is %u", budget, T);
-        uint32_t ex[513], xc[513], nc[513];
+        uint32_t ex[PN_MAX_EXPERTS + 1], xc[PN_MAX_EXPERTS + 1], nc[PN_MAX_EXPERTS + 1];
         for (uint32_t e0 = 0; e0 < NE;) {
             uint32_t n = 0, e1 = e0, base = first[e0];
             while (e1 < NE && first[e1 + 1] - base <= budget) {
