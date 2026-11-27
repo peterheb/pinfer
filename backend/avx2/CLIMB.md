@@ -2888,3 +2888,54 @@ logits on the 1,226-byte paragraph, pinfer before and after:
 pinfer's link already fused as the group does at Qwen3.5's K = 4, and at
 -t 1 its 6,144 channels leave no tail. Not timed: the tail is the channels
 past a multiple of eight in a thread's piece, a few channels a piece.
+
+## Ling 3.0's experts on Strix Halo — 2026-11-27
+
+evo1: Ryzen AI Max+ 395 (Zen 5, 16 cores, full-width zmm), Ubuntu 24.04,
+gcc 13.3, governor powersave / balance_performance (left as found). The
+runtime picks avx512vnni. File: Ling-3.0-tiny q4_k (exp_gu q4_k 1024x1536
+an expert, exp_down q6_k 1536x512), 128 experts top 8 plus a shared one, so
+a 128-token prompt chunk gives each expert about eight columns.
+
+**Hypothesis (P1).** At eight columns the panel is its pack, not its
+arithmetic. One thread, pn_k_gemm_i8_panel over one expert (a bench of
+pinfer-ling's bench/panelbench.c), us:
+
+| | T=1 | T=4 | T=8 | T=128 |
+|---|---|---|---|---|
+| q4_k avx512vnni | 110.6 | 122.0 | 138.1 | 628.4 |
+| q6_k avx512vnni | 56.1 | 60.7 | 70.9 | 395.3 |
+| q4_k avxvnni | 90.3 | 114.9 | 150.6 | 1244.3 |
+| q6_k avxvnni | 36.4 | 51.5 | 74.0 | 767.5 |
+
+q4_k's arithmetic at T=128 is 4.9 us a column, so T=8 is ~39 us of it and
+~100 us of pack. H8 measured the pack as "not where the time is" on dense
+files at 64-128 columns; at eight it is three quarters of the matmul. This
+is the lead "the transposes for the zmm panel" above.
+
+**P1, the pack in registers — kept.** pack_panel_q4k and pack_panel_q6k
+build the whole panel at once: a row's 32-byte nibble group (q4_k, both
+sub-blocks of it) or one PN_Q6K_RUNS line (q6_k) is a ymm, eight rows of it
+an 8x8 dword transpose (24 shuffles), sixteen rows two of them side by side
+in zmm (VPERMT2Q for the cross-lane step, AVX-512F only: the object has no
+BW, so the nibble shift is VPSRLD). The scales go the same way: q4_k's from
+pn_q4k_scales (held to pn_q4k_scale_min by kcheck), q6_k's int8 widened,
+each times d exactly as pack_row_* forms it, eight rows transposed into
+[block][row]. Every byte and float lands where pack_row_* put it.
+
+| | T=1 | T=4 | T=8 | T=128 |
+|---|---|---|---|---|
+| q4_k avx512vnni | 26.6 | 37.5 | 54.5 (-60%) | 552.5 (-12%) |
+| q6_k avx512vnni | 26.3 | 32.9 | 43.5 (-39%) | 364.3 (-8%) |
+| q4_k avxvnni | 36.6 | 59.2 | 94.5 (-37%) | 1153.2 (-7%) |
+| q6_k avxvnni | 21.6 | 34.5 | 55.1 (-26%) | 685.3 (-11%) |
+
+End to end, PP 512, seven alternating rounds, median (spread): 856.6
+(848.7-859.2, a first round of 959.9) -> 895.7 tok/s (869.5-902.0) prefill,
++4.6%; decode 98.4 -> 98.5. Less than the kernel because at sixteen threads
+an expert's matmul is ~3 us a thread and the pool rounds around it are
+what is left (P2).
+
+Bits: logits of a 556-token prompt and a short chat and a 48-token greedy
+answer byte-identical to the build before, under PN_I8_DOT=maddubs, avxvnni
+and avx512vnni; tests/kcheck 0 failures under all three.

@@ -640,11 +640,192 @@ static void pack_row_q6k(uint8_t *pq, float *pd, const char *row,
     }
 }
 
+/* q4_k's whole panel at once, its nibbles moved in registers rather than
+ * four bytes at a time. A 32-byte group of a row holds two sub-blocks (low
+ * nibbles 2j, high 2j+1); eight rows' groups are an 8x8 transpose of dwords
+ * (24 shuffles) away from the panel's [group][row][4 bytes], and sixteen
+ * rows are two of them side by side in zmm. Every byte and scale lands
+ * where pack_row_q4k puts it, so the panel's answer is unchanged. At the
+ * eight-odd columns a Ling 3.0 expert gets in a prompt chunk the pack was
+ * most of the matmul: one thread, 1024x1536, T = 8, 138 us against 39 us
+ * of arithmetic on Zen 5 (backend/avx2/CLIMB.md, 2026-11-27). */
+#define PN_TR8_STEP(V, U, unpk, unp64)                                         \
+    do {                                                                       \
+        __typeof__(V[0]) t0 = unpk##lo_epi32(V[0], V[1]), t1 = unpk##hi_epi32(V[0], V[1]); \
+        __typeof__(V[0]) t2 = unpk##lo_epi32(V[2], V[3]), t3 = unpk##hi_epi32(V[2], V[3]); \
+        __typeof__(V[0]) t4 = unpk##lo_epi32(V[4], V[5]), t5 = unpk##hi_epi32(V[4], V[5]); \
+        __typeof__(V[0]) t6 = unpk##lo_epi32(V[6], V[7]), t7 = unpk##hi_epi32(V[6], V[7]); \
+        U[0] = unp64##lo_epi64(t0, t2); U[1] = unp64##hi_epi64(t0, t2);        \
+        U[2] = unp64##lo_epi64(t1, t3); U[3] = unp64##hi_epi64(t1, t3);        \
+        U[4] = unp64##lo_epi64(t4, t6); U[5] = unp64##hi_epi64(t4, t6);        \
+        U[6] = unp64##lo_epi64(t5, t7); U[7] = unp64##hi_epi64(t5, t7);        \
+    } while (0)
+
+/* eight rows' dwords g = 0..7 into eight runs of eight, run g at dst + g*gs */
+static inline void pn_tr8_store(uint8_t *dst, size_t gs, __m256i *V) {
+    __m256i U[8];
+    PN_TR8_STEP(V, U, _mm256_unpack, _mm256_unpack);
+    for (int g = 0; g < 4; g++) {
+        _mm256_storeu_si256((__m256i *)(dst + (size_t)g * gs),
+                            _mm256_permute2x128_si256(U[g], U[4 + g], 0x20));
+        _mm256_storeu_si256((__m256i *)(dst + (size_t)(g + 4) * gs),
+                            _mm256_permute2x128_si256(U[g], U[4 + g], 0x31));
+    }
+}
+
+#ifdef PN_ZMM
+/* V[i] = [row i | row i + 8]: both 8x8 transposes at once */
+static inline void pn_tr16_store(uint8_t *dst, __m512i *V) {
+    const __m512i ilo = _mm512_setr_epi64(0, 1, 8, 9, 4, 5, 12, 13);
+    const __m512i ihi = _mm512_setr_epi64(2, 3, 10, 11, 6, 7, 14, 15);
+    __m512i U[8];
+    PN_TR8_STEP(V, U, _mm512_unpack, _mm512_unpack);
+    for (int g = 0; g < 4; g++) {
+        _mm512_storeu_si512(dst + (size_t)g * 64, _mm512_permutex2var_epi64(U[g], ilo, U[4 + g]));
+        _mm512_storeu_si512(dst + (size_t)(g + 4) * 64, _mm512_permutex2var_epi64(U[g], ihi, U[4 + g]));
+    }
+}
+#endif
+
+static void pack_panel_q4k(uint8_t *pq, float *pd, float *pm, const char *base,
+                           size_t row_bytes, uint32_t cols, uint32_t pr) {
+    /* the scales: pn_q4k_scales (kcheck holds it to pn_q4k_scale_min) and
+     * the same d*sc and -dmin*m products pack_row_q4k forms, eight rows'
+     * eight sub-blocks transposed into [block][row] */
+    for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++)
+        for (uint32_t r0 = 0; r0 < pr; r0 += 8) {
+            __m256i SC[8], MN[8];
+            for (int i = 0; i < 8; i++) {
+                const unsigned char *bp = (const unsigned char *)base
+                                        + (size_t)(r0 + i) * row_bytes + (size_t)sb * PN_Q4K_BB;
+                float d  = pn_k_f16_to_f32((uint16_t)(bp[0] | (bp[1] << 8)));
+                float dm = pn_k_f16_to_f32((uint16_t)(bp[2] | (bp[3] << 8)));
+                __m128i t = pn_q4k_scales(_mm_loadu_si128((const __m128i *)bp));
+                __m256 sc = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(t));
+                __m256 mn = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(t, 8)));
+                SC[i] = _mm256_castps_si256(_mm256_mul_ps(_mm256_set1_ps(d), sc));
+                MN[i] = _mm256_castps_si256(_mm256_mul_ps(_mm256_set1_ps(-dm), mn));
+            }
+            pn_tr8_store((uint8_t *)(pd + (size_t)sb * 8 * pr + r0), pr * sizeof(float), SC);
+            pn_tr8_store((uint8_t *)(pm + (size_t)sb * 8 * pr + r0), pr * sizeof(float), MN);
+        }
+    const unsigned char *b0 = (const unsigned char *)base;
+    for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++)
+        for (uint32_t j = 0; j < 4; j++) {
+            size_t off = (size_t)sb * PN_Q4K_BB + 16 + 32 * j;
+            uint32_t b = sb * 8 + 2 * j;              /* the even sub-block */
+            uint8_t *lo = pq + (size_t)b * (PN_QK / 4) * (pr * 4);
+            uint8_t *hi = lo + (size_t)(PN_QK / 4) * (pr * 4);
+#ifdef PN_ZMM
+            if (pr == PN_PRZ) {
+                const __m512i m4 = _mm512_set1_epi8(0x0F);
+                __m512i L[8], H[8];
+                for (int i = 0; i < 8; i++) {
+                    __m512i z = _mm512_inserti64x4(
+                        _mm512_castsi256_si512(_mm256_loadu_si256(
+                            (const __m256i *)(b0 + (size_t)i * row_bytes + off))),
+                        _mm256_loadu_si256(
+                            (const __m256i *)(b0 + (size_t)(i + 8) * row_bytes + off)), 1);
+                    L[i] = _mm512_and_si512(z, m4);
+                    H[i] = _mm512_and_si512(_mm512_srli_epi32(z, 4), m4);   /* AVX512F; the mask drops what crossed a byte */
+                }
+                pn_tr16_store(lo, L);
+                pn_tr16_store(hi, H);
+                continue;
+            }
+#endif
+            const __m256i m4 = _mm256_set1_epi8(0x0F);
+            __m256i L[8], H[8];
+            for (int i = 0; i < 8; i++) {
+                __m256i y = _mm256_loadu_si256((const __m256i *)(b0 + (size_t)i * row_bytes + off));
+                L[i] = _mm256_and_si256(y, m4);
+                H[i] = _mm256_and_si256(_mm256_srli_epi16(y, 4), m4);
+            }
+            pn_tr8_store(lo, 32, L);
+            pn_tr8_store(hi, 32, H);
+        }
+}
+
+/* q6_k's panel the same way: run j of half h of a row is one ymm of
+ * unsigned quants (PN_Q6K_RUNS, one line at a time), and eight rows' runs
+ * are one 8x8 dword transpose from the panel's groups. The scales are
+ * d*scales[u] as pack_row_q6k forms them. One thread, 1536x512, T = 8, on
+ * Zen 5 (backend/avx2/CLIMB.md, 2026-11-27). */
+static inline __m256i pn_q6k_run(const unsigned char *blk, int h, int j) {
+    const __m256i m4 = _mm256_set1_epi8(0x0F), m30 = _mm256_set1_epi8(0x30);
+    PN_Q6K_LOAD(h);
+    switch (j) {
+    case 0:  return PN_Q6K_J(_mm256_and_si256(a0, m4), _mm256_slli_epi16(g0, 4));
+    case 1:  return PN_Q6K_J(_mm256_and_si256(a1, m4), _mm256_slli_epi16(g0, 2));
+    case 2:  return PN_Q6K_J(_mm256_and_si256(_mm256_srli_epi16(a0, 4), m4), g0);
+    default: return PN_Q6K_J(_mm256_and_si256(_mm256_srli_epi16(a1, 4), m4),
+                             _mm256_srli_epi16(g0, 2));
+    }
+}
+
+static void pack_panel_q6k(uint8_t *pq, float *pd, const char *base,
+                           size_t row_bytes, uint32_t cols, uint32_t pr) {
+    for (uint32_t sb = 0; sb < pn_nsuper(cols); sb++) {
+        size_t off = (size_t)sb * PN_Q6K_BB;
+        for (uint32_t r0 = 0; r0 < pr; r0 += 8) {
+            __m256i LO[8], HI[8];
+            for (int i = 0; i < 8; i++) {
+                const unsigned char *blk = (const unsigned char *)base
+                                         + (size_t)(r0 + i) * row_bytes + off;
+                __m256 d = _mm256_set1_ps(pn_k_f16_to_f32((uint16_t)(blk[208] | (blk[209] << 8))));
+                __m128i s8 = _mm_loadu_si128((const __m128i *)(blk + 192));
+                LO[i] = _mm256_castps_si256(_mm256_mul_ps(d,
+                            _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s8))));
+                HI[i] = _mm256_castps_si256(_mm256_mul_ps(d,
+                            _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(s8, 8)))));
+            }
+            pn_tr8_store((uint8_t *)(pd + (size_t)sb * 16 * pr + r0), pr * sizeof(float), LO);
+            pn_tr8_store((uint8_t *)(pd + (size_t)(sb * 16 + 8) * pr + r0), pr * sizeof(float), HI);
+        }
+        for (int h = 0; h < 2; h++)
+            for (int j = 0; j < 4; j++) {
+                uint32_t b = sb * 8 + (uint32_t)(4 * h + j);
+                uint8_t *dst = pq + (size_t)b * (PN_QK / 4) * (pr * 4);
+                const unsigned char *b0 = (const unsigned char *)base + off;
+#ifdef PN_ZMM
+                if (pr == PN_PRZ) {
+                    __m512i Z[8];
+                    for (int i = 0; i < 8; i++)
+                        Z[i] = _mm512_inserti64x4(
+                            _mm512_castsi256_si512(pn_q6k_run(b0 + (size_t)i * row_bytes, h, j)),
+                            pn_q6k_run(b0 + (size_t)(i + 8) * row_bytes, h, j), 1);
+                    pn_tr16_store(dst, Z);
+                    continue;
+                }
+#endif
+                __m256i V[8];
+                for (int i = 0; i < 8; i++) V[i] = pn_q6k_run(b0 + (size_t)i * row_bytes, h, j);
+                pn_tr8_store(dst, 32, V);
+            }
+    }
+}
+
 /* `pr` rows, eight for a ymm panel and sixteen for a zmm one; a constant at
  * every call, so each object keeps only the counts it uses. */
 static inline void pack_panel(uint8_t *pq, float *pd, float *pm, const char *base,
                               size_t row_bytes, uint32_t type, uint32_t cols, int deint,
                               uint32_t pr) {
+    if (type == PN_Q4_K && (pr == PN_PR
+#ifdef PN_ZMM
+                            || pr == PN_PRZ
+#endif
+                            )) {
+        pack_panel_q4k(pq, pd, pm, base, row_bytes, cols, pr);
+        return;
+    }
+    if (type == PN_Q6_K && (pr == PN_PR
+#ifdef PN_ZMM
+                            || pr == PN_PRZ
+#endif
+                            )) {
+        pack_panel_q6k(pq, pd, base, row_bytes, cols, pr);
+        return;
+    }
     for (uint32_t r = 0; r < pr; r++) {
         const char *row = base + (size_t)r * row_bytes;
         switch (type) {
