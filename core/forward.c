@@ -1332,6 +1332,74 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
     pn_lora_apply(c, out, x, w, T);
 }
 
+/* Several experts of one stacked tensor in one pool round (core/moe.c).
+ * Expert i is rows [ex[i]*rows, (ex[i]+1)*rows) of `stack`; it reads the nc[i]
+ * consecutive columns of x from xc[i] and writes the same count of columns of
+ * out from oc[i], each [rows] wide. x is quantised once for all of them, and
+ * every row is computed by the kernel pn_matmul would have called on the
+ * expert alone, with the same activations, so the bits are pn_matmul's.
+ * Worth it because the experts are small: Ling 3.0 runs nine of 1024 and nine
+ * of 1536 rows a layer per token, and a pool round apiece cost more than the
+ * rows did. */
+typedef struct {
+    pn_ctx *c; float *out; const pn_tensor *w;
+    const uint32_t *ex, *xc, *oc, *nc;
+    uint32_t rows; int panel; pn_deal d;
+} mme_job;
+
+static void mme_worker(void *ud, int idx, int nth) {
+    mme_job *j = ud;
+    pn_ctx *c = j->c;
+    uint32_t rows = j->rows, cols = j->w->cols;
+    size_t rb = pn_row_bytes(j->w->type, cols);
+    void *scratch = (char *)c->kscratch + (size_t)idx * c->kscratch_stride;
+    (void)nth;
+    uint32_t v0, v1;
+    while (pn_deal_take(&j->d, idx, &v0, &v1)) while (v0 < v1) {
+        uint32_t i = v0 / rows, r0 = v0 % rows, r1 = r0 + (v1 - v0);
+        if (r1 > rows) r1 = rows;
+        size_t x0 = j->xc[i];
+        pn_act8 a = { c->xq + x0 * c->xq_stride, c->xqd + x0 * c->xqb_stride,
+                      c->xqs + x0 * c->xqb_stride, c->xq_stride, c->xqb_stride, j->nc[i] };
+        const uint8_t *wd = (const uint8_t *)j->w->data + (size_t)j->ex[i] * rows * rb;
+        float *o = j->out + (size_t)j->oc[i] * rows;
+        if (j->panel)
+            pn_k_gemm_i8_panel(o, rows, r0, r1, wd, rb, j->w->type, cols, &a, scratch);
+        else
+            pn_k_gemm_i8(o, rows, r0, r1, wd, rb, j->w->type, cols, &a, scratch);
+        v0 += r1 - r0;
+    }
+}
+
+void pn_matmul_experts(pn_ctx *c, float *out, const float *x, uint32_t xT,
+                       const pn_tensor *stack, uint32_t rows,
+                       const uint32_t *ex, const uint32_t *xc, const uint32_t *oc,
+                       const uint32_t *nc, uint32_t n) {
+    /* every expert's activations quantised alike, as each would alone */
+    int same = 1;
+    for (uint32_t i = 0; i < n; i++)
+        same &= pn_k_act_deinterleave(stack->type, nc[i]) == pn_k_act_deinterleave(stack->type, xT);
+    if (!same || !act_prepare(c, x, stack, xT)) {
+        for (uint32_t i = 0; i < n; i++) {
+            pn_tensor v = *stack;
+            v.data = (const uint8_t *)stack->data
+                     + (size_t)ex[i] * rows * pn_row_bytes(stack->type, stack->cols);
+            v.rows = rows; v.name = NULL;
+            pn_act_drop(c);
+            pn_matmul(c, out + (size_t)oc[i] * rows, x + (size_t)xc[i] * stack->cols, &v, nc[i]);
+        }
+        pn_act_drop(c);
+        return;
+    }
+    mme_job j = { .c = c, .out = out, .w = stack, .ex = ex, .xc = xc, .oc = oc, .nc = nc,
+                  .rows = rows, .panel = c->panel_order };
+    uint32_t widest = 0;
+    for (uint32_t i = 0; i < n; i++) widest = pn_max_u32(widest, nc[i]);
+    int nact = widest == 1 ? pn_readers(c->m->main_type) : pn_prompt_threads();
+    pn_deal_init(&j.d, n * rows, pn_k_panel_rows(), nact);
+    pn_pool_run_named(mme_worker, &j, nact, "experts");
+}
+
 /* One column against a list of rows: out[rows[i]] for i < n, each the value
  * pn_matmul would have written there, from the same kernel. The two-stage
  * head (core/head.c) is the caller: it has already decided which few thousand

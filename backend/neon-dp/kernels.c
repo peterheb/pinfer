@@ -2344,6 +2344,45 @@ static void panel_gemm(float *out, uint32_t out_stride, uint32_t r0, uint32_t nb
         vst1q_f32(out + (size_t)(t + 2) * out_stride + r0, a2);
         vst1q_f32(out + (size_t)(t + 3) * out_stride + r0, a3);
     }
+    if (T - t == 3) {
+        const int8_t *q0 = a->q + (size_t)(t + 0) * a->q_stride;
+        const int8_t *q1 = a->q + (size_t)(t + 1) * a->q_stride;
+        const int8_t *q2 = a->q + (size_t)(t + 2) * a->q_stride;
+        const float  *d0 = a->d + (size_t)(t + 0) * a->b_stride;
+        const float  *d1 = a->d + (size_t)(t + 1) * a->b_stride;
+        const float  *d2 = a->d + (size_t)(t + 2) * a->b_stride;
+        const float  *s0 = a->s + (size_t)(t + 0) * a->b_stride;
+        const float  *s1 = a->s + (size_t)(t + 1) * a->b_stride;
+        const float  *s2 = a->s + (size_t)(t + 2) * a->b_stride;
+        float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0), a2 = vdupq_n_f32(0);
+        for (uint32_t b = 0; b < nb; b += 1) {
+            PN_PANEL_LOADW();
+            PN_PANEL_COL(a0, q0, d0, s0);
+            PN_PANEL_COL(a1, q1, d1, s1);
+            PN_PANEL_COL(a2, q2, d2, s2);
+        }
+        vst1q_f32(out + (size_t)(t + 0) * out_stride + r0, a0);
+        vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
+        vst1q_f32(out + (size_t)(t + 2) * out_stride + r0, a2);
+        t += 3;
+    }
+    if (T - t == 2) {
+        const int8_t *q0 = a->q + (size_t)(t + 0) * a->q_stride;
+        const int8_t *q1 = a->q + (size_t)(t + 1) * a->q_stride;
+        const float  *d0 = a->d + (size_t)(t + 0) * a->b_stride;
+        const float  *d1 = a->d + (size_t)(t + 1) * a->b_stride;
+        const float  *s0 = a->s + (size_t)(t + 0) * a->b_stride;
+        const float  *s1 = a->s + (size_t)(t + 1) * a->b_stride;
+        float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0);
+        for (uint32_t b = 0; b < nb; b += 1) {
+            PN_PANEL_LOADW();
+            PN_PANEL_COL(a0, q0, d0, s0);
+            PN_PANEL_COL(a1, q1, d1, s1);
+        }
+        vst1q_f32(out + (size_t)(t + 0) * out_stride + r0, a0);
+        vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
+        t += 2;
+    }
     for (; t < T; t++) {
         const int8_t *q0 = a->q + (size_t)t * a->q_stride;
         const float  *d0 = a->d + (size_t)t * a->b_stride;
@@ -2402,6 +2441,40 @@ static void panel_gemm_q8(float *out, uint32_t out_stride, uint32_t r0, uint32_t
         vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
         vst1q_f32(out + (size_t)(t + 2) * out_stride + r0, a2);
         vst1q_f32(out + (size_t)(t + 3) * out_stride + r0, a3);
+    }
+    if (T - t == 3) {
+        const int8_t *q0 = a->q + (size_t)(t + 0) * a->q_stride;
+        const int8_t *q1 = a->q + (size_t)(t + 1) * a->q_stride;
+        const int8_t *q2 = a->q + (size_t)(t + 2) * a->q_stride;
+        const float  *d0 = a->d + (size_t)(t + 0) * a->b_stride;
+        const float  *d1 = a->d + (size_t)(t + 1) * a->b_stride;
+        const float  *d2 = a->d + (size_t)(t + 2) * a->b_stride;
+        float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0), a2 = vdupq_n_f32(0);
+        for (uint32_t b = 0; b < nb; b += 1) {
+            PN_PANEL_LOADW_Q8();
+            PN_PANEL_COL_Q8(a0, q0, d0);
+            PN_PANEL_COL_Q8(a1, q1, d1);
+            PN_PANEL_COL_Q8(a2, q2, d2);
+        }
+        vst1q_f32(out + (size_t)(t + 0) * out_stride + r0, a0);
+        vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
+        vst1q_f32(out + (size_t)(t + 2) * out_stride + r0, a2);
+        t += 3;
+    }
+    if (T - t == 2) {
+        const int8_t *q0 = a->q + (size_t)(t + 0) * a->q_stride;
+        const int8_t *q1 = a->q + (size_t)(t + 1) * a->q_stride;
+        const float  *d0 = a->d + (size_t)(t + 0) * a->b_stride;
+        const float  *d1 = a->d + (size_t)(t + 1) * a->b_stride;
+        float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0);
+        for (uint32_t b = 0; b < nb; b += 1) {
+            PN_PANEL_LOADW_Q8();
+            PN_PANEL_COL_Q8(a0, q0, d0);
+            PN_PANEL_COL_Q8(a1, q1, d1);
+        }
+        vst1q_f32(out + (size_t)(t + 0) * out_stride + r0, a0);
+        vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
+        t += 2;
     }
     for (; t < T; t++) {
         const int8_t *q0 = a->q + (size_t)t * a->q_stride;
@@ -2511,6 +2584,40 @@ static void panel_gemm_q6k(float *out, uint32_t out_stride, uint32_t r0,
         vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
         vst1q_f32(out + (size_t)(t + 2) * out_stride + r0, a2);
         vst1q_f32(out + (size_t)(t + 3) * out_stride + r0, a3);
+    }
+    if (T - t == 3) {
+        const int8_t *q0 = a->q + (size_t)(t + 0) * a->q_stride;
+        const int8_t *q1 = a->q + (size_t)(t + 1) * a->q_stride;
+        const int8_t *q2 = a->q + (size_t)(t + 2) * a->q_stride;
+        const float  *d0 = a->d + (size_t)(t + 0) * a->b_stride;
+        const float  *d1 = a->d + (size_t)(t + 1) * a->b_stride;
+        const float  *d2 = a->d + (size_t)(t + 2) * a->b_stride;
+        float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0), a2 = vdupq_n_f32(0);
+        for (uint32_t u = 0; u < nu; u += 2) {
+            PN_PANEL_LOADW_Q6();
+            PN_PANEL_COL_Q6(a0, q0, d0);
+            PN_PANEL_COL_Q6(a1, q1, d1);
+            PN_PANEL_COL_Q6(a2, q2, d2);
+        }
+        vst1q_f32(out + (size_t)(t + 0) * out_stride + r0, a0);
+        vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
+        vst1q_f32(out + (size_t)(t + 2) * out_stride + r0, a2);
+        t += 3;
+    }
+    if (T - t == 2) {
+        const int8_t *q0 = a->q + (size_t)(t + 0) * a->q_stride;
+        const int8_t *q1 = a->q + (size_t)(t + 1) * a->q_stride;
+        const float  *d0 = a->d + (size_t)(t + 0) * a->b_stride;
+        const float  *d1 = a->d + (size_t)(t + 1) * a->b_stride;
+        float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0);
+        for (uint32_t u = 0; u < nu; u += 2) {
+            PN_PANEL_LOADW_Q6();
+            PN_PANEL_COL_Q6(a0, q0, d0);
+            PN_PANEL_COL_Q6(a1, q1, d1);
+        }
+        vst1q_f32(out + (size_t)(t + 0) * out_stride + r0, a0);
+        vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
+        t += 2;
     }
     for (; t < T; t++) {
         const int8_t *q0 = a->q + (size_t)t * a->q_stride;

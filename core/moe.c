@@ -16,13 +16,17 @@
  * middle of the stack is an ordinary matrix to pn_matmul, so an expert is two
  * matmuls and nothing new in the backend.
  *
- * One token (decode) runs its top_k + shared experts on the one column, and
- * pn_matmul's quantised copy of x is reused across them because x does not
- * move. A chunk of T tokens is grouped by expert instead: an expert's tokens
- * are gathered into consecutive rows, so each expert is one matmul over all
- * the columns that chose it, and the result is scattered back weighted. Both
- * paths add an expert's contribution to a token in the same order - routed
- * experts by index, then the shared one - so the two agree to the bit.
+ * One token (decode) runs its top_k + shared experts as two pool rounds
+ * (pn_matmul_experts): every expert's gate and up rows against the one x,
+ * then every expert's down rows against its own SwiGLU output. Ling 3.0's
+ * experts are 1024 and 1536 rows, and eighteen rounds a layer cost more than
+ * the rows: decode 150 -> 198 tok/s on the M4 Pro, 13.9 -> 14.2 on a Pi 5,
+ * where the memory system is already the limit. A chunk of T tokens is
+ * grouped by expert instead: an expert's tokens are gathered into
+ * consecutive rows, so each expert is one matmul over all the columns that
+ * chose it, and the result is scattered back weighted. Both paths add an
+ * expert's contribution to a token in the same order - routed experts by
+ * index, then the shared one - so the two agree to the bit.
  *
  * Scratch: c->s[0..3]. x and out must be neither. */
 #include "pinfer.h"
@@ -121,48 +125,69 @@ void pn_moe(pn_ctx *c, const pn_moe_spec *s, const float *x, uint32_t T, float *
 
     /* the picks, per token, kept at the end of the logits row they came from */
     uint32_t pick[PN_MAX_TOPK];
-    float    w[PN_MAX_TOPK];
+    float    w[PN_MAX_TOPK + 1];
     memset(out, 0, (size_t)T * H * sizeof *out);
 
     if (T == 1) {
+        /* the picks and the shared expert, nine matmuls of x as one, then
+         * nine of their own SwiGLU outputs as one */
         route(s, logits, bias, pick, w);
-        for (uint32_t i = 0; i <= K; i++) {
-            int shared = i == K;
-            if (shared && !s->shared) break;
-            uint32_t e = shared ? E : pick[i];
-            pn_tensor gu = expert_view(s->gu, e, 2 * F), dn = expert_view(s->down, e, H);
-            pn_matmul(c, h, x, &gu, 1);
-            pn_k_swiglu(h, h + F, F);
-            pn_act_drop(c);
-            pn_matmul(c, y, h, &dn, 1);
-            float one = 1.0f, wt = shared ? 1.0f : w[i];
+        uint32_t ex[PN_MAX_TOPK + 1], zero[PN_MAX_TOPK + 1], col[PN_MAX_TOPK + 1],
+                 one[PN_MAX_TOPK + 1], n = 0;
+        for (uint32_t i = 0; i < K; i++) ex[n++] = pick[i];
+        if (s->shared) w[n] = 1.0f, ex[n++] = E;
+        for (uint32_t i = 0; i < n; i++) zero[i] = 0, col[i] = i, one[i] = 1;
+        pn_matmul_experts(c, h, x, 1, s->gu, 2 * F, ex, zero, col, one, n);
+        for (uint32_t i = 0; i < n; i++) {
+            float *r = h + (size_t)i * 2 * F;
+            pn_k_swiglu(r, r + F, F);
+            memmove(gx + (size_t)i * F, r, F * sizeof *r);
+        }
+        pn_act_drop(c);
+        pn_matmul_experts(c, y, gx, n, s->down, H, ex, col, col, one, n);
+        pn_act_drop(c);
+        for (uint32_t i = 0; i < n; i++) {
             uint32_t t0 = 0;
-            scatter(out, y, &t0, shared ? &one : &wt, 1, H);
+            scatter(out, y + (size_t)i * H, &t0, &w[i], 1, H);
         }
         return;
     }
 
-    /* a chunk: every token's picks, then each expert's list of tokens */
+    /* a chunk: every token's picks, then each expert's list of tokens,
+     * experts ascending and the shared one last */
     if (T > PN_CHUNK) pn_die("moe: %u columns, more than a chunk", T);
     uint32_t tpick[PN_CHUNK][PN_MAX_TOPK];
     float    twt[PN_CHUNK][PN_MAX_TOPK];
     for (uint32_t t = 0; t < T; t++)
         route(s, logits + (size_t)t * E, bias, tpick[t], twt[t]);
 
-    uint32_t tok[PN_CHUNK];
-    float    wt[PN_CHUNK];
-    for (uint32_t e = 0; e <= E; e++) {
-        int shared = e == E;
-        if (shared && !s->shared) break;
-        uint32_t n = 0;
-        for (uint32_t t = 0; t < T; t++) {
-            if (shared) { tok[n] = t, wt[n] = 1.0f, n++; continue; }
-            for (uint32_t i = 0; i < K; i++)
-                if (tpick[t][i] == e) { tok[n] = t, wt[n] = twt[t][i], n++; break; }
+    static _Thread_local uint32_t first[513], tok[PN_CHUNK * (PN_MAX_TOPK + 1)];
+    static _Thread_local float    wt[PN_CHUNK * (PN_MAX_TOPK + 1)];
+    uint32_t NE = E + (s->shared ? 1 : 0), cnt[513] = {0};
+    for (uint32_t t = 0; t < T; t++)
+        for (uint32_t i = 0; i < K; i++) cnt[tpick[t][i]]++;
+    if (s->shared) cnt[E] = T;
+    first[0] = 0;
+    for (uint32_t e = 0; e < NE; e++) first[e + 1] = first[e] + cnt[e];
+    memset(cnt, 0, sizeof cnt);
+    for (uint32_t t = 0; t < T; t++) {            /* tokens ascending within an expert */
+        for (uint32_t i = 0; i < K; i++) {
+            uint32_t e = tpick[t][i], r = first[e] + cnt[e]++;
+            tok[r] = t, wt[r] = twt[t][i];
         }
-        if (!n) continue;
+        if (s->shared) { uint32_t r = first[E] + cnt[E]++; tok[r] = t, wt[r] = 1.0f; }
+    }
+
+    /* Each expert is two matmuls over the columns that chose it. Batching
+     * several experts into one pool round (pn_matmul_experts) was slower
+     * here, 670 -> 627 tok/s of a 512-token prefill on the M4 Pro (three
+     * alternating pairs), where it is what decode wants: one expert at a
+     * time keeps every thread on one small block of activations. */
+    for (uint32_t e = 0; e < NE; e++) {
+        if (!cnt[e]) continue;
+        uint32_t n = cnt[e], base = first[e];
         for (uint32_t r = 0; r < n; r++)
-            memcpy(gx + (size_t)r * H, x + (size_t)tok[r] * H, H * sizeof *gx);
+            memcpy(gx + (size_t)r * H, x + (size_t)tok[base + r] * H, H * sizeof *gx);
         pn_act_drop(c);
         pn_tensor gu = expert_view(s->gu, e, 2 * F), dn = expert_view(s->down, e, H);
         pn_matmul(c, h, gx, &gu, n);
@@ -170,6 +195,6 @@ void pn_moe(pn_ctx *c, const pn_moe_spec *s, const float *x, uint32_t T, float *
         pn_parallel_for(n, n * F * 6, glu_rows, &g);
         pn_act_drop(c);
         pn_matmul(c, y, gx, &dn, n);
-        scatter(out, y, tok, wt, n, H);
+        scatter(out, y, tok + base, wt + base, n, H);
     }
 }
