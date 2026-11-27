@@ -273,7 +273,7 @@ int pn_chat_tools(uint32_t chat_id) {
     case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: case PN_CHAT_GEMMA4: case PN_CHAT_GEMMA4_BOLT:
     case PN_CHAT_CHATML_THINK: case PN_CHAT_CHATML_THINK_ALL: case PN_CHAT_SPARK:
     case PN_CHAT_SPARK26: case PN_CHAT_SMOLLM3: case PN_CHAT_K2: case PN_CHAT_K2_NOBOS:
-    case PN_CHAT_LFM3: case PN_CHAT_AION:
+    case PN_CHAT_LFM3: case PN_CHAT_AION: case PN_CHAT_LING3:
         return 1;
     default:
         return 0;
@@ -2138,51 +2138,103 @@ static void render_aion(pn_chat *c, int gen) {
 
 /* Ling 3.0 (Bailing V3): roles as <role>NAME</role> ahead of the text and
  * <|role_end|> after it, HUMAN for the user, OBSERVATION for a tool's result.
+ * Everything here follows the checkpoint's chat_template.jinja.
+ *
  * The system turn always opens the prompt and ends with the thinking switch,
- * "detailed thinking on" or "off", unless the system text already says which.
- * An assistant turn keeps its reasoning (the Jinja's preserved_thinking is
- * true) and one without any gets an empty block; the generation prompt
- * opens the block with thinking on and writes it closed with thinking off.
- * Tools are not rendered yet. */
+ * "detailed thinking on" or "off", unless the system text already says which;
+ * the conversation's own system text comes first, a newline after it. With
+ * tools, the "# Tools" block goes between the two, each tool tojson'd on a
+ * line of its own, and the system text then always takes its newline.
+ *
+ * Every assistant turn keeps its reasoning: the Jinja's preserved_thinking is
+ * set true, which makes its multi_step_tool / last_query_index walk decide
+ * nothing. The reasoning is what lies between the last <think> and the first
+ * </think>, newlines at either end dropped, and the answer what follows the
+ * last </think>, newlines at its start dropped (split_think); a turn without
+ * a </think> is all answer, behind an empty block.
+ *
+ * A call is <tool_call>NAME\n then, per argument,
+ * <arg_key>K</arg_key>\n<arg_value>V</arg_value> with nothing between two
+ * of them, then \n</tool_call>; a newline goes ahead of each call but a first
+ * one that follows no answer. V is a string as it is and any other value
+ * tojson'd. Each result is wrapped "\n<tool_response>\n...\n</tool_response>",
+ * a run of them in one OBSERVATION turn. The generation prompt opens the
+ * block with thinking on and writes it closed with thinking off. */
 #define LING3_END "<|role_end|>"
+#define LING3_TOOLS_HEAD \
+    "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n" \
+    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>"
+#define LING3_TOOLS_TAIL \
+    "\n</tools>\n\nIf none of the functions can be used, point it out. If the given " \
+    "question lacks the parameters required by the function, also point it out.\nIf you " \
+    "need to use a function, for each function call, output the function name and " \
+    "arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>" \
+    "{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}" \
+    "</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\n"
+
+static void app_calls_ling3(pn_chat *c, const msg *m, const char *body) {
+    for (int k = 0; k < m->n_calls; k++) {
+        if (k || *body) app(c, "\n");
+        app(c, "<tool_call>");
+        app(c, m->calls[k].name);
+        app(c, "\n");
+        pn_json_doc d;
+        if (parse_copy(&d, m->calls[k].args)) {
+            pn_json_node *a = pn_json_root(&d);
+            pn_str s = {0};
+            for (int j = a->kind == PNJ_OBJ ? a->first : -1; j >= 0; j = d.nodes[j].next) {
+                pn_str_puts(&s, "<arg_key>");
+                pn_str_puts(&s, d.nodes[j].key ? d.nodes[j].key : "");
+                pn_str_puts(&s, "</arg_key>\n<arg_value>");
+                if (d.nodes[j].kind == PNJ_STR) pn_str_puts(&s, d.nodes[j].v.str);
+                else pn_dumps(&s, &d, &d.nodes[j]);
+                pn_str_puts(&s, "</arg_value>");
+            }
+            if (s.n) app_n(c, s.p, s.n);
+            pn_str_free(&s);
+            pn_json_free(&d);
+        }
+        app(c, "\n</tool_call>");
+    }
+}
 
 static void render_ling3(pn_chat *c, int gen) {
     const char *on = pn_chat_thinking(c) ? "on" : "off";
     const char *sys = lead_system(c);
+    int says = sys && (strstr(sys, "detailed thinking on") || strstr(sys, "detailed thinking off"));
     app(c, "<role>SYSTEM</role>");
-    if (sys && (strstr(sys, "detailed thinking on") || strstr(sys, "detailed thinking off"))) {
-        app(c, sys);
-    } else {
+    if (c->tools) {
         if (sys) { app(c, sys); app(c, "\n"); }
-        app(c, "detailed thinking "); app(c, on);
+        app(c, LING3_TOOLS_HEAD);
+        app_tools_json(c, "\n");
+        app(c, LING3_TOOLS_TAIL);
+    } else if (sys) {
+        app(c, sys);
+        if (!says) app(c, "\n");
     }
+    if (!says) { app(c, "detailed thinking "); app(c, on); }
     app(c, LING3_END);
     for (int i = 0; i < c->n; i++) {
-        const char *r = c->msgs[i].role, *m = c->msgs[i].content;
+        const msg *mm = &c->msgs[i];
+        const char *r = mm->role, *m = mm->content;
         if (!strcmp(r, "system")) {
-            if (i == 0) continue;
+            if (i == 0) continue;            /* consumed by the block above */
             app(c, "<role>SYSTEM</role>"); app(c, m); app(c, LING3_END);
         } else if (!strcmp(r, "user")) {
             app(c, "<role>HUMAN</role>"); app(c, m); app(c, LING3_END);
         } else if (!strcmp(r, "tool")) {
-            app(c, "<role>OBSERVATION</role>"); app(c, m); app(c, LING3_END);
+            if (i == 0 || strcmp(c->msgs[i - 1].role, "tool")) app(c, "<role>OBSERVATION</role>");
+            app(c, "\n<tool_response>\n"); app(c, m); app(c, "\n</tool_response>");
+            if (tool_run_ends(c, i)) app(c, LING3_END);
         } else if (!strcmp(r, "assistant")) {
+            const char *think;
+            size_t think_len;
+            const char *body = split_think(m, &think, &think_len);
             app(c, "<role>ASSISTANT</role>\n<think>");
-            const char *close = strstr(m, "</think>");
-            if (close) {
-                const char *open = strstr(m, "<think>");
-                const char *b = open && open < close ? open + 7 : m;
-                while (b < close && *b == '\n') b++;
-                const char *e = close;
-                while (e > b && e[-1] == '\n') e--;
-                app_n(c, b, (size_t)(e - b));
-                app(c, "</think>");
-                const char *a = close + 8;
-                while (*a == '\n') a++;
-                app(c, a);
-            } else {
-                app(c, "</think>"); app(c, m);
-            }
+            if (think) app_n(c, think, think_len);
+            app(c, "</think>");
+            app(c, body);
+            app_calls_ling3(c, mm, body);
             app(c, LING3_END);
         }
     }

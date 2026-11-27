@@ -401,6 +401,78 @@ AION_CASES = [
 ]
 
 
+# Ling 3.0's Jinja ends its system turn with "detailed thinking on" or "off"
+# unless the system text already says one (the generation prompt follows
+# enable_thinking either way), keeps every assistant turn's reasoning
+# (preserved_thinking), taking the text between the last <think> and the
+# first </think> and the answer after the last </think>, and writes a later
+# system message as a turn of its own.
+LING3_CASES = [
+    ("system says detailed thinking on", [
+        {"role": "system", "content": "You are terse. detailed thinking on"},
+        {"role": "user", "content": "What is 6 x 7?"}]),
+    ("system says detailed thinking off", [
+        {"role": "system", "content": "detailed thinking off"},
+        {"role": "user", "content": "What is 6 x 7?"}]),
+    ("reasoning kept on every turn", [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "One"},
+        {"role": "assistant", "content": THINK_REPLY},
+        {"role": "user", "content": "Two"},
+        {"role": "assistant", "content": "<think>\n\nSecond thought.\n\n</think>\n\nThree."},
+        {"role": "user", "content": "Four"}]),
+    ("think markers repeated", [
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant",
+         "content": "lead <think>first\n<think>\nsecond\n</think>\nmiddle</think>\n\nlast"},
+        {"role": "user", "content": "And now?"}]),
+    ("an empty think block, and none", [
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "content": "<think></think>Hi."},
+        {"role": "user", "content": "Again"},
+        {"role": "assistant", "content": "\nHi again.\n"},
+        {"role": "user", "content": "Bye"}]),
+    ("a later system turn", [
+        {"role": "user", "content": "What is 6 x 7?"},
+        {"role": "assistant", "content": "42."},
+        {"role": "system", "content": "Answer in French from now on."},
+        {"role": "user", "content": "And 6 x 8?"}]),
+]
+
+
+def ling3_tool_cases():
+    """Ling 3.0's tools: the switch beside the tool block, calls after
+    reasoning and text, a call with no arguments, a run of three results in
+    one OBSERVATION turn, and a second step whose reasoning is kept too (the
+    Jinja's multi_step_tool walk, which preserved_thinking overrides)."""
+    q = {"role": "user", "content": "What's the weather in Paris, Tokyo and Rome?"}
+    three = {"role": "assistant",
+             "content": "<think>\nThree cities, three calls.\n</think>\n\nChecking all three.",
+             "tool_calls": [call("get_weather", {"city": "Paris"}, "c1"),
+                            call("get_weather", {"city": "Tokyo", "unit": "celsius"}, "c2"),
+                            call("set_volume", {}, "c3")]}
+    res = [{"role": "tool", "tool_call_id": "c1", "content": "18 C, rain"},
+           {"role": "tool", "tool_call_id": "c2", "content": "24 C, clear"},
+           {"role": "tool", "tool_call_id": "c3", "content": ""}]
+    return [
+        ("tools + system says detailed thinking off", [
+            {"role": "system", "content": "Be brief.\ndetailed thinking off"}, q]),
+        ("tools + system says detailed thinking on", [
+            {"role": "system", "content": "detailed thinking on"}, q]),
+        ("three calls after reasoning, results run", [q, three] + res),
+        ("three calls, answered", [q, three] + res + [
+            {"role": "assistant", "content": "<think>Compare.</think>Tokyo is warmest."},
+            {"role": "user", "content": "Thanks."}]),
+        ("a second step after a result", [q,
+            {"role": "assistant", "content": "<think>Paris first.</think>",
+             "tool_calls": [call("get_weather", {"city": "Paris"}, "c1")]},
+            {"role": "tool", "tool_call_id": "c1", "content": "18 C, rain"},
+            {"role": "assistant", "content": "<think>\nNow Tokyo.\n</think>",
+             "tool_calls": [call("get_weather", {"city": "Tokyo"}, "c2")]},
+            {"role": "tool", "tool_call_id": "c2", "content": "24 C, clear"}]),
+    ]
+
+
 class Reference:
     """The checkpoint's own rendering and its own ids.
 
@@ -603,6 +675,10 @@ def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False, effort=None, r
     if ref.reads("<|tool_response|>") and ref.reads("Knowledge cutoff: ") and n_cases <= 0:
         for name, msgs in AION_CASES:
             todo.append((name, msgs, effort, None))
+    ling3 = ref.reads("<role>OBSERVATION</role>") and ref.reads("detailed thinking ")
+    if ling3 and n_cases <= 0:
+        for name, msgs in LING3_CASES:
+            todo.append((name, msgs, effort, None))
     if effort is None and think and ref.reads("reasoning_effort"):
         for name, msgs in cases()[:3]:
             todo.append((name + " + effort low", msgs, "low", None))
@@ -623,6 +699,9 @@ def run(model, hf_dir, pinfer="./pinfer", n_cases=0, think=False, effort=None, r
                 todo.append((name, msgs, effort, TOOLS))
             if ref.reads("<channel|>"):
                 for name, msgs in gemma4_tool_cases():
+                    todo.append((name, msgs, effort, TOOLS))
+            if ling3:
+                for name, msgs in ling3_tool_cases():
                     todo.append((name, msgs, effort, TOOLS))
             # Granite 4.0 writes a call's arguments verbatim when they are a
             # string, which is what OpenAI sends, so a compact client

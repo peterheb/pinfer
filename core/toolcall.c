@@ -22,7 +22,7 @@
  *            key once, the end refused until the required ones are written:
  *            Qwen3.5's "<parameter=K>\nV\n</parameter>\n" (LFM3's the same in
  *            added tokens), MiniCPM5's
- *            <param name="K">V</param>, Spark's <arg_key>K</arg_key>
+ *            <param name="K">V</param>, Spark's (and Ling 3.0's) <arg_key>K</arg_key>
  *            <arg_value>V</arg_value>, LFM2.5's Python call f(k=V, ...),
  *            Gemma 4's call:f{k:V,...}.
  *
@@ -247,6 +247,21 @@ static const tc_syntax K2 = {
     .list_sep = "\n\001", .list_end = "\n", .after_close = "",
 };
 
+/* <tool_call>N\n<arg_key>K</arg_key>\n<arg_value>V</arg_value>\n</tool_call>:
+ * Spark's tokens, a newline after the name, inside each argument and ahead
+ * of the closer, none between two arguments, and calls a newline apart; a
+ * string value raw, anything else JSON (render_ling3). The system prompt's
+ * own example puts a newline between two arguments as well; the Jinja's
+ * replay of a call does not, and this is the replay. */
+static const tc_syntax LING3 = {
+    .open = "<tool_call>", .close = "</tool_call>",
+    .toks = { "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>" },
+    .pre = "", .name_end = "\n", .tagged = 1,
+    .key_pre = "\001", .key_end = "\002\n\003", .val_end = "\004",
+    .after_val = "", .fn_end = "\n", .vd = VD_JSON,
+    .after_close = "", .sep = "\n",
+};
+
 static const tc_syntax *syntax_of(uint32_t chat_id) {
     switch (chat_id) {
     case PN_CHAT_QWEN35:    return &QWEN35;
@@ -260,6 +275,7 @@ static const tc_syntax *syntax_of(uint32_t chat_id) {
     case PN_CHAT_K2: case PN_CHAT_K2_NOBOS: return &K2;
     case PN_CHAT_LFM3:      return &LFM3;
     case PN_CHAT_AION:      return &AION;
+    case PN_CHAT_LING3:     return &LING3;
     default:              return NULL;
     }
 }

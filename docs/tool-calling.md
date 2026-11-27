@@ -82,6 +82,7 @@ how many ids one tool (llmprobe's `get_weather`) adds to the prompt.
 | Llama 3.2 | the **first user turn**, each tool `tojson(indent=4)`; the system turn gains `Environment: ipython` | bare `{"name": NAME, "parameters": {...}}`, no wrapper token | an `ipython` turn; a string content is `tojson`'d again (it is `iterable` to Jinja) | **no**: the Jinja raises on two | +190 ids |
 | Spark-X2.5 | system turn, glued to the default prompt with no newline (`assistant.## Tools`) | `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>` (GLM's shape) | a `<\|Tool\|>` turn of `<tool_response>`s | yes | +107 ids |
 | Spark-X2.6 | system turn, after the default prompt (and its two `thinking_effort` lines when thinking) and a blank line; each tool compact JSON, `separators=(',', ':')` | as X2.5; a value that is not a string `tojson`'d with the spaced separators | as X2.5 | yes | +98 ids |
+| Ling 3.0 | system turn, after its text and a newline: `# Tools`, one `tojson` line per tool inside `<tools>`, the call format, then the `detailed thinking` switch | `<tool_call>NAME\n<arg_key>K</arg_key>\n<arg_value>V</arg_value>\n</tool_call>`, nothing between two arguments (the system prompt's example puts a newline there); a string raw, anything else `tojson`; every tag an added token, `<tool_call>` 156896 to `</arg_value>` 156908 | `\n<tool_response>\n...\n</tool_response>` each, a run of them in one `OBSERVATION` turn | yes, a newline between | +244 ids |
 | K2-Horizon | system turn, rendered by ~700 of the template's 1,000 lines: three presentations (markdown by default, xml, json) and three call formats (xml by default, json, xml_typed) as template keywords | default `<ifm\|tool_calls>\n<ifm\|tool_call>NAME\n<ifm\|arg_key>K</ifm\|arg_key>\n<ifm\|arg_value>V</ifm\|arg_value>\n</ifm\|tool_call>\n</ifm\|tool_calls>` | a `tool` turn | yes, in one block | +184 ids (markdown), +223 (json) |
 
 MiMo-V2.6-Distill (shipped, not asked about) uses Qwen3.5's call syntax with
@@ -94,7 +95,7 @@ Four things in that table decide most of the cost:
   Granite `<tool_call>` 100270, SmolLM3 128015, LFM2.5
   `<|tool_call_start|>` 10, Gemma 4 `<|tool_call>` 48, MiniCPM5 `<function`
   18, Spark 130977, K2-0.9B `<ifm|tool_calls>` 64054, LFM3 `<tool_call>`
-  125019, Aion `<|tool_call|>` 200025. So under
+  125019, Aion `<|tool_call|>` 200025, Ling 3.0 `<tool_call>` 156896. So under
   `tool_choice: auto` a call starts at an id comparison, exactly as the
   reasoning block does (`core/generate.c`, "reasoning"). Llama 3.2's call is
   recognised only by its answer starting with `{`.

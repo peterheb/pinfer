@@ -711,7 +711,8 @@ CHECK_MODELS := \
   nemotron-3.5-bolt-e4b.pnf:NVIDIA-Nemotron-3.5-Bolt-E4B-BF16:--think=both \
   north-micro-vision.pnf:North-Micro-Vision-Instruct: \
   lfm3-1.7b.pnf:LFM3-1.7B:--think=both \
-  aion-1.0-instruct-2.3b.pnf:Aion-1.0-Instruct-2.3B:
+  aion-1.0-instruct-2.3b.pnf:Aion-1.0-Instruct-2.3B: \
+  ling-3.0-tiny.pnf:Ling-3.0-tiny:--think=both
 
 # Larger sizes whose checkpoints ship the same tokenizer.json and chat
 # template as a smaller one above, byte for byte, so `check` learns nothing
@@ -1099,12 +1100,14 @@ check-json: $(B)tests/jsoncheck$(EXE)
 # tagged parameters, Granite 4.0's Hermes JSON, LFM2.5's Python calls, Gemma
 # 4's dialect, MiniCPM5's attributes and CDATA, Spark's token-tagged
 # arguments, LFM3's tagged parameters spelled in added tokens, Aion's Hermes
-# JSON between added tokens with no newline in or between the calls
+# JSON between added tokens with no newline in or between the calls, Ling
+# 3.0's arguments in Spark's tokens with newlines around them
 # (docs/tool-calling.md), and Gemma 4's with FULL=1 (19 s of the C half on
 # the desktop, where LFM3's is 11 s and Aion's 18 s). The unit half needs no
 # model and always runs.
 TOOL_MODELS := qwen3.5-0.8b.pnf granite-4.0-1b.pnf lfm2.5-350m.pnf $(if $(FULL),gemma-4-e2b.pnf) \
-               minicpm5-1b.pnf spark-x2.5-1.7b.pnf lfm3-1.7b.pnf aion-1.0-instruct-2.3b.pnf
+               minicpm5-1b.pnf spark-x2.5-1.7b.pnf lfm3-1.7b.pnf aion-1.0-instruct-2.3b.pnf \
+               ling-3.0-tiny.pnf
 
 $(B)tests/toolcheck$(EXE): tests/toolcheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/toolcheck.c $(ENGINE_OBJ) $(LDFLAGS)
