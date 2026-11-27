@@ -2963,3 +2963,14 @@ a first round of 1155.0) -> 1007.4 (995.2-1010.2) at four vectors a slice,
 prefill (stage timer: KDA heads 5.2%, conv + l2norm 2.8%). kcheck "kda
 chunk" bit-identical to ref and to one token at a time; logits and greedy
 answer byte-identical.
+
+**P4, the panels' last two or three columns together — rejected.** As on
+neon-dp (where a chunk's T%4 columns had run one at a time against a
+reloaded panel block): PN_PANEL_BODY, PN_Q6_BODY, PN_PANEL_Z and PN_Q6_Z
+took a three or a two before the one-column tail. Bit-exact (kcheck, all
+three dots; logits and greedy answer). One thread, avx512vnni, us at T=2
+/ 6: q4_k 34.5 -> 33.0 / 51.4 -> 50.0, q6_k 32.4 -> 29.4 / 42.8 -> 39.9; at
+eight columns the pack, not the tail, was the cost here, and after P1 the
+tail is a few percent of a short expert. End to end, nine alternating
+rounds, PP 512, prefill median 1001.4 (991.1-1014.1) -> 999.0
+(990.2-1007.9): inside the spread. Reverted.
