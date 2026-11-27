@@ -1371,6 +1371,14 @@ static void mme_worker(void *ud, int idx, int nth) {
     }
 }
 
+/* How many columns of width `cols` the quantised activations hold. */
+size_t pn_act_room(const pn_ctx *c, uint32_t cols) {
+    size_t C = c->chunk, w = c->m->widest;
+    size_t q = C * (w + PN_XQ_PAD) / (cols + PN_XQ_PAD);
+    size_t b = C * (w / PN_QK + 1) / (cols / PN_QK + 1);
+    return q < b ? q : b;
+}
+
 void pn_matmul_experts(pn_ctx *c, float *out, const float *x, uint32_t xT,
                        const pn_tensor *stack, uint32_t rows,
                        const uint32_t *ex, const uint32_t *xc, const uint32_t *oc,

@@ -178,6 +178,12 @@ uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 128; }
  * "The spin, re-measured"). */
 double pn_k_spin_ms(void) { return 1.0; }
 
+/* Batched: Ling 3.0's 512-token prefill on Strix Halo, sixteen threads,
+ * 895.7 -> 972.5 tok/s, seven alternating rounds, median; the wave's size
+ * (128 to 373 gathered rows) made no difference (backend/avx2/CLIMB.md,
+ * "Ling 3.0's experts on Strix Halo", P2). */
+int pn_k_batch_experts(void) { return 1; }
+
 /* ------------------------------------------------ activation quantiser -- */
 
 /* A packed q4_1 byte holds weights 2k and 2k+1, so one mask and one shift of
@@ -1411,12 +1417,88 @@ void pn_k_sketch(float *out, uint32_t r0, uint32_t r1, const void *sk,
 
 #include "../kda.h"
 
+/* The KDA recurrence over a chunk in column slices, neon-dp's kda_slice at
+ * ymm: a column of the state meets only the same column of u, kv and out,
+ * so a slice of 8*nvec columns walks the whole chunk with its rows in L1,
+ * one pass a token (token t's update with t+1's decay). Every element gets
+ * kda.h's operations in kda.h's order; tests/kcheck "kda chunk" holds it to
+ * ref and to one token at a time. T == 1 keeps kda.h's two passes.
+ * Ling 3.0 prefill on Strix Halo, PP 512, seven rounds, median: 983.7 ->
+ * 1007.4 tok/s at four vectors a slice, 1003.1 at two (CLIMB.md, P3). */
+#ifndef PN_KSL
+#define PN_KSL 4                    /* vectors in a slice: 32 columns */
+#endif
+static inline __attribute__((always_inline))
+void kda_slice(float *S, uint32_t dk, uint32_t dv, uint32_t T, int nvec,
+               const float *q, const float *k, uint32_t qks,
+               const float *v, uint32_t vs, const float *decay, uint32_t ds,
+               const float *beta, float qscale, float *out, uint32_t os) {
+    __m256 kv[PN_KSL], o[PN_KSL];
+    for (int j = 0; j < nvec; j++) kv[j] = _mm256_setzero_ps();
+    for (uint32_t i = 0; i < dk; i++) {             /* token 0, first pass */
+        float *row = S + (size_t)i * dv;
+        const __m256 vk = _mm256_set1_ps(k[i]), vd = _mm256_set1_ps(decay[i]);
+        for (int j = 0; j < nvec; j++) {
+            __m256 r = _mm256_mul_ps(_mm256_loadu_ps(row + 8 * j), vd);
+            _mm256_storeu_ps(row + 8 * j, r);
+            kv[j] = _mm256_fmadd_ps(vk, r, kv[j]);
+        }
+    }
+    for (uint32_t t = 0; t < T; t++) {
+        const float *qt = q + (size_t)t * qks, *kt = k + (size_t)t * qks;
+        const __m256 vb = _mm256_set1_ps(beta[t]);
+        for (int j = 0; j < nvec; j++) {
+            kv[j] = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(v + (size_t)t * vs + 8 * j), kv[j]), vb);
+            o[j] = _mm256_setzero_ps();
+        }
+        if (t + 1 < T) {
+            const float *kn = kt + qks, *dn = decay + (size_t)(t + 1) * ds;
+            __m256 ka[PN_KSL];
+            for (int j = 0; j < nvec; j++) ka[j] = _mm256_setzero_ps();
+            for (uint32_t i = 0; i < dk; i++) {
+                float *row = S + (size_t)i * dv;
+                const __m256 vk = _mm256_set1_ps(kt[i]), vq = _mm256_set1_ps(qt[i] * qscale);
+                const __m256 vkn = _mm256_set1_ps(kn[i]), vdn = _mm256_set1_ps(dn[i]);
+                for (int j = 0; j < nvec; j++) {
+                    __m256 r = _mm256_fmadd_ps(vk, kv[j], _mm256_loadu_ps(row + 8 * j));
+                    o[j] = _mm256_fmadd_ps(vq, r, o[j]);
+                    r = _mm256_mul_ps(r, vdn);
+                    _mm256_storeu_ps(row + 8 * j, r);
+                    ka[j] = _mm256_fmadd_ps(vkn, r, ka[j]);
+                }
+            }
+            for (int j = 0; j < nvec; j++) kv[j] = ka[j];
+        } else {
+            for (uint32_t i = 0; i < dk; i++) {
+                float *row = S + (size_t)i * dv;
+                const __m256 vk = _mm256_set1_ps(kt[i]), vq = _mm256_set1_ps(qt[i] * qscale);
+                for (int j = 0; j < nvec; j++) {
+                    __m256 r = _mm256_fmadd_ps(vk, kv[j], _mm256_loadu_ps(row + 8 * j));
+                    _mm256_storeu_ps(row + 8 * j, r);
+                    o[j] = _mm256_fmadd_ps(vq, r, o[j]);
+                }
+            }
+        }
+        for (int j = 0; j < nvec; j++) _mm256_storeu_ps(out + (size_t)t * os + 8 * j, o[j]);
+    }
+}
+
 void pn_k_kda_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
                     const float *q, const float *k, uint32_t qk_stride,
                     const float *v, uint32_t v_stride,
                     const float *decay, uint32_t decay_stride,
                     const float *beta, float qscale,
                     float *out, uint32_t out_stride, float *scratch) {
-    pn_kda_chunk_c(S, dk, dv, T, q, k, qk_stride, v, v_stride, decay, decay_stride,
-                   beta, qscale, out, out_stride, scratch);
+    if (T == 1 || dv % 8) {
+        pn_kda_chunk_c(S, dk, dv, T, q, k, qk_stride, v, v_stride, decay, decay_stride,
+                       beta, qscale, out, out_stride, scratch);
+        return;
+    }
+    uint32_t d = 0;
+    for (; d + 8 * PN_KSL <= dv; d += 8 * PN_KSL)
+        kda_slice(S + d, dk, dv, T, PN_KSL, q, k, qk_stride, v + d, v_stride,
+                  decay, decay_stride, beta, qscale, out + d, out_stride);
+    for (; d < dv; d += 8)
+        kda_slice(S + d, dk, dv, T, 1, q, k, qk_stride, v + d, v_stride,
+                  decay, decay_stride, beta, qscale, out + d, out_stride);
 }

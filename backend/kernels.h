@@ -364,4 +364,12 @@ uint32_t pn_k_chunk(uint32_t widest);
  * long ones, which on a Pi 5 costs the readers time and every core power. */
 double pn_k_spin_ms(void);
 
+/* Whether a prompt chunk's mixture of experts runs many experts to a pool
+ * round (pn_matmul_experts) or one expert to two rounds (core/moe.c). It is
+ * which costs more on this backend's machines, a pool round or the cache an
+ * expert at a time keeps warm: Ling 3.0's 512-token prefill, batched, on
+ * the M4 Pro (neon-dp, 8 threads) 670 -> 627 tok/s and on Strix Halo (avx2,
+ * 16 threads) 896 -> 972. Bits are the same either way. */
+int pn_k_batch_experts(void);
+
 #endif /* PN_KERNELS_H */

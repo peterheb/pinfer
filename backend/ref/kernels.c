@@ -58,6 +58,7 @@ uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 64; }
 /* The spin measured best on a Pi 5 (backend/neon-dp/kernels.c); this
  * backend makes no claim of its own. */
 double pn_k_spin_ms(void) { return 1.0; }
+int pn_k_batch_experts(void) { return 0; }
 
 /* -------------------------------------------------- the head's sketch --- */
 

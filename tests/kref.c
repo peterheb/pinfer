@@ -16,6 +16,7 @@
 #define pn_k_panel_rows        kref_panel_rows
 #define pn_k_chunk             kref_chunk
 #define pn_k_spin_ms           kref_spin_ms
+#define pn_k_batch_experts     kref_batch_experts
 #define pn_k_sketch            kref_sketch
 #define pn_k_sketch_threads    kref_sketch_threads
 #define pn_k_verify_by_row     kref_verify_by_row

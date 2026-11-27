@@ -1936,6 +1936,7 @@ uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 64; }
  * between 78 us and 3.6 ms has been measured on either core
  * (backend/neon-dp/CLIMB.md, "The pool's spin as a time budget"). */
 double pn_k_spin_ms(void) { return 4.0; }
+int pn_k_batch_experts(void) { return 0; }   /* as neon-dp, unmeasured here */
 
 /* The same two operations over a run of cached positions.
  *

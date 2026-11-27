@@ -964,6 +964,7 @@ typedef struct {
     float    scale;               /* on the normalised routed weights */
 } pn_moe_spec;
 void pn_moe(pn_ctx *c, const pn_moe_spec *s, const float *x, uint32_t T, float *out);
+size_t pn_act_room(const pn_ctx *c, uint32_t cols);
 void pn_matmul_experts(pn_ctx *c, float *out, const float *x, uint32_t xT,
                        const pn_tensor *stack, uint32_t rows,
                        const uint32_t *ex, const uint32_t *xc, const uint32_t *oc,
