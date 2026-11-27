@@ -4525,12 +4525,88 @@ void pn_k_sketch(float *out, uint32_t r0, uint32_t r1, const void *sk,
 
 #include "../kda.h"
 
+/* The KDA recurrence over a chunk, sliced by columns as delta_slice is: a
+ * column of the state meets only the same column of u, kv and out, so each
+ * slice of 4*nvec columns can walk the whole chunk with its 128 rows in L1
+ * and one pass a token, token t's update and token t+1's decay together.
+ * The one change from delta_slice is the decay, one per row (key lane)
+ * rather than one per head. Every element sees ref's operations in ref's
+ * order (backend/kda.h), so the bits are kda.h's: tests/kcheck holds the
+ * chunk to ref and to one token at a time. T == 1 keeps kda.h's ascending
+ * passes, for delta's reason (D1, D2). */
+static inline __attribute__((always_inline))
+void kda_slice(float *S, uint32_t dk, uint32_t dv, uint32_t T, int nvec,
+               const float *q, const float *k, uint32_t qks,
+               const float *v, uint32_t vs, const float *decay, uint32_t ds,
+               const float *beta, float qscale, float *out, uint32_t os) {
+    float32x4_t kv[PN_DSL], o[PN_DSL];
+    for (int j = 0; j < nvec; j++) kv[j] = vdupq_n_f32(0);
+    for (uint32_t i = 0; i < dk; i++) {             /* token 0, first pass */
+        float *row = S + (size_t)i * dv;
+        const float32x4_t vk = vdupq_n_f32(k[i]), vd = vdupq_n_f32(decay[i]);
+        for (int j = 0; j < nvec; j++) {
+            float32x4_t r = vmulq_f32(vld1q_f32(row + 4 * j), vd);
+            vst1q_f32(row + 4 * j, r);
+            kv[j] = vfmaq_f32(kv[j], vk, r);
+        }
+    }
+    for (uint32_t t = 0; t < T; t++) {
+        const float *qt = q + (size_t)t * qks, *kt = k + (size_t)t * qks;
+        const float32x4_t vb = vdupq_n_f32(beta[t]);
+        for (int j = 0; j < nvec; j++) {
+            kv[j] = vmulq_f32(vsubq_f32(vld1q_f32(v + (size_t)t * vs + 4 * j), kv[j]), vb);
+            o[j] = vdupq_n_f32(0);
+        }
+        if (t + 1 < T) {
+            const float *kn = kt + qks, *dn = decay + (size_t)(t + 1) * ds;
+            float32x4_t kn_acc[PN_DSL];
+            for (int j = 0; j < nvec; j++) kn_acc[j] = vdupq_n_f32(0);
+            for (uint32_t i = 0; i < dk; i++) {
+                float *row = S + (size_t)i * dv;
+                const float32x4_t vk = vdupq_n_f32(kt[i]);
+                const float32x4_t vq = vdupq_n_f32(qt[i] * qscale);
+                const float32x4_t vkn = vdupq_n_f32(kn[i]), vdn = vdupq_n_f32(dn[i]);
+                for (int j = 0; j < nvec; j++) {
+                    float32x4_t r = vfmaq_f32(vld1q_f32(row + 4 * j), vk, kv[j]);
+                    o[j] = vfmaq_f32(o[j], vq, r);
+                    r = vmulq_f32(r, vdn);
+                    vst1q_f32(row + 4 * j, r);
+                    kn_acc[j] = vfmaq_f32(kn_acc[j], vkn, r);
+                }
+            }
+            for (int j = 0; j < nvec; j++) kv[j] = kn_acc[j];
+        } else {
+            for (uint32_t i = 0; i < dk; i++) {
+                float *row = S + (size_t)i * dv;
+                const float32x4_t vk = vdupq_n_f32(kt[i]);
+                const float32x4_t vq = vdupq_n_f32(qt[i] * qscale);
+                for (int j = 0; j < nvec; j++) {
+                    float32x4_t r = vfmaq_f32(vld1q_f32(row + 4 * j), vk, kv[j]);
+                    vst1q_f32(row + 4 * j, r);
+                    o[j] = vfmaq_f32(o[j], vq, r);
+                }
+            }
+        }
+        for (int j = 0; j < nvec; j++) vst1q_f32(out + (size_t)t * os + 4 * j, o[j]);
+    }
+}
+
 void pn_k_kda_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
                     const float *q, const float *k, uint32_t qk_stride,
                     const float *v, uint32_t v_stride,
                     const float *decay, uint32_t decay_stride,
                     const float *beta, float qscale,
                     float *out, uint32_t out_stride, float *scratch) {
-    pn_kda_chunk_c(S, dk, dv, T, q, k, qk_stride, v, v_stride, decay, decay_stride,
-                   beta, qscale, out, out_stride, scratch);
+    if (T == 1 || dv % 4) {
+        pn_kda_chunk_c(S, dk, dv, T, q, k, qk_stride, v, v_stride, decay, decay_stride,
+                       beta, qscale, out, out_stride, scratch);
+        return;
+    }
+    uint32_t d = 0;
+    for (; d + 4 * PN_DSL <= dv; d += 4 * PN_DSL)
+        kda_slice(S + d, dk, dv, T, PN_DSL, q, k, qk_stride, v + d, v_stride,
+                  decay, decay_stride, beta, qscale, out + d, out_stride);
+    for (; d < dv; d += 4)
+        kda_slice(S + d, dk, dv, T, 1, q, k, qk_stride, v + d, v_stride,
+                  decay, decay_stride, beta, qscale, out + d, out_stride);
 }

@@ -321,8 +321,9 @@ void pn_k_delta_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
 
 /* The same rule with a decay per key channel (KDA, Ling 3.0): token t's
  * decay is dk floats at decay + t*decay_stride, and row i of the state is
- * multiplied by its lane i. Every backend runs backend/kda.h's plain loop for
- * now; the orders are delta_step's, so a specialised one can be held to it. */
+ * multiplied by its lane i. backend/kda.h's plain loop is the definition, in
+ * delta_step's orders; neon-dp walks a chunk in column slices to its bits
+ * (tests/kcheck, "kda chunk"). */
 void pn_k_kda_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
                     const float *q, const float *k, uint32_t qk_stride,
                     const float *v, uint32_t v_stride,
