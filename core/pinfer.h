@@ -942,6 +942,29 @@ void pn_gated_delta(pn_ctx *c, uint32_t l, const float *q, const float *k,
                     const float *b, const pn_tensor *A, const pn_tensor *dt,
                     uint32_t T, float *out);
 
+/* KDA, Ling 3.0's linear attention: the gated delta rule with a decay per
+ * key channel. q, k, v as pn_gated_delta's; f is the raw [T][heads*dim] gate
+ * projection, overwritten with the decay; b the raw [T][heads] beta
+ * projection; A is exp(A_log) per head and dt the per-lane bias; the decay's
+ * log is lower * sigmoid(A * (f + dt)). Key and value heads are one. */
+void pn_kda(pn_ctx *c, uint32_t l, const float *q, const float *k,
+            const float *v, uint32_t stride, float *f, const float *b,
+            const pn_tensor *A, const pn_tensor *dt, float lower,
+            uint32_t T, float *out);
+
+/* A mixture of experts on T rows of x [T][hidden], into out [T][hidden]
+ * (core/moe.c). The router, the stacked experts and the routing rule are the
+ * arch's to describe; see pn_moe_spec. */
+typedef struct {
+    const pn_tensor *router;      /* [n_experts][hidden], f32 */
+    const pn_tensor *bias;        /* [n_experts]: chooses, never weighs */
+    const pn_tensor *gu;          /* [(n_experts + shared) * 2F][hidden] */
+    const pn_tensor *down;        /* [(n_experts + shared) * hidden][F] */
+    uint32_t n_experts, top_k, n_group, topk_group, dim, shared;
+    float    scale;               /* on the normalised routed weights */
+} pn_moe_spec;
+void pn_moe(pn_ctx *c, const pn_moe_spec *s, const float *x, uint32_t T, float *out);
+
 /* ------------------------------------------------------------ tokenizer -- */
 
 typedef struct pn_tokenizer pn_tokenizer;

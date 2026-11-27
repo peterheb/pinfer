@@ -32,6 +32,7 @@
 #define pn_k_softcap           kref_softcap
 #define pn_k_conv_silu         kref_conv_silu
 #define pn_k_delta_chunk       kref_delta_chunk
+#define pn_k_kda_chunk         kref_kda_chunk
 #define pn_k_attn_scores       kref_attn_scores
 #define pn_k_attn_accum        kref_attn_accum
 #define pn_k_attn_scores_n     kref_attn_scores_n

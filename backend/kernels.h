@@ -319,6 +319,17 @@ void pn_k_delta_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
                       const float *decay, const float *beta, float qscale,
                       float *out, uint32_t out_stride, float *scratch);
 
+/* The same rule with a decay per key channel (KDA, Ling 3.0): token t's
+ * decay is dk floats at decay + t*decay_stride, and row i of the state is
+ * multiplied by its lane i. Every backend runs backend/kda.h's plain loop for
+ * now; the orders are delta_step's, so a specialised one can be held to it. */
+void pn_k_kda_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
+                    const float *q, const float *k, uint32_t qk_stride,
+                    const float *v, uint32_t v_stride,
+                    const float *decay, uint32_t decay_stride,
+                    const float *beta, float qscale,
+                    float *out, uint32_t out_stride, float *scratch);
+
 /* fp32 <-> fp16, bit-identical to the portable versions in pnf.h; widening
  * is exact */
 void     pn_k_store_f16(uint16_t *dst, const float *src, uint32_t n);

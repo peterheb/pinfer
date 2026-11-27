@@ -1,0 +1,175 @@
+/* A mixture of experts (Ling 3.0's MLP): which experts each token goes to,
+ * and running them.
+ *
+ * The routing is DeepSeek-V3's, as Ling 3.0 writes it. A router matrix gives
+ * each of n_experts a logit and a sigmoid makes it a score. A learned bias is
+ * added for *choosing* only: the experts are cut into n_group groups, a group
+ * is ranked by the sum of its two best biased scores, the best topk_group
+ * groups stay, and the top_k best biased scores among their experts are the
+ * picks. Each pick is then weighed by its unbiased score, normalised over the
+ * picks and multiplied by `scale`. A shared expert, stored after the routed
+ * ones in the same tensors, is applied to every token at weight 1.
+ *
+ * Each expert is the same SwiGLU block as a dense MLP, at width F, with its
+ * gate and up rows stacked: expert e is rows [e*2F, (e+1)*2F) of `gu` and
+ * rows [e*hidden, (e+1)*hidden) of `down`. A pn_tensor that points into the
+ * middle of the stack is an ordinary matrix to pn_matmul, so an expert is two
+ * matmuls and nothing new in the backend.
+ *
+ * One token (decode) runs its top_k + shared experts on the one column, and
+ * pn_matmul's quantised copy of x is reused across them because x does not
+ * move. A chunk of T tokens is grouped by expert instead: an expert's tokens
+ * are gathered into consecutive rows, so each expert is one matmul over all
+ * the columns that chose it, and the result is scattered back weighted. Both
+ * paths add an expert's contribution to a token in the same order - routed
+ * experts by index, then the shared one - so the two agree to the bit.
+ *
+ * Scratch: c->s[0..3]. x and out must be neither. */
+#include "pinfer.h"
+#include "pnf.h"
+#include "kernels.h"
+
+#include <math.h>
+#include <string.h>
+
+#define PN_MAX_TOPK 16
+
+static pn_tensor expert_view(const pn_tensor *w, uint32_t e, uint32_t rows) {
+    pn_tensor v = *w;
+    v.data = (const uint8_t *)w->data + (size_t)e * rows * pn_row_bytes(w->type, w->cols);
+    v.rows = rows;
+    v.name = NULL;
+    return v;
+}
+
+/* One token's picks from its logits [n_experts]: the expert indices in
+ * ascending order and their weights, top_k of them. */
+static void route(const pn_moe_spec *s, const float *logit, const float *bias,
+                  uint32_t *pick, float *w) {
+    uint32_t E = s->n_experts, G = s->n_group, per = E / G, K = s->top_k;
+    float sc[512], sb[512], gs[64];
+    for (uint32_t e = 0; e < E; e++) {
+        sc[e] = 1.0f / (1.0f + expf(-logit[e]));
+        sb[e] = sc[e] + bias[e];
+    }
+    for (uint32_t g = 0; g < G; g++) {
+        float a = -INFINITY, b = -INFINITY;     /* the group's two best */
+        for (uint32_t i = 0; i < per; i++) {
+            float v = sb[g * per + i];
+            if (v > a) b = a, a = v;
+            else if (v > b) b = v;
+        }
+        gs[g] = a + b;
+    }
+    uint8_t keep[64] = {0};
+    for (uint32_t n = 0; n < s->topk_group; n++) {
+        uint32_t best = 0;
+        float bv = -INFINITY;
+        for (uint32_t g = 0; g < G; g++)
+            if (!keep[g] && gs[g] > bv) bv = gs[g], best = g;
+        keep[best] = 1;
+    }
+    uint8_t took[512] = {0};
+    for (uint32_t n = 0; n < K; n++) {
+        uint32_t best = 0;
+        float bv = -INFINITY;
+        for (uint32_t e = 0; e < E; e++)
+            if (keep[e / per] && !took[e] && sb[e] > bv) bv = sb[e], best = e;
+        took[best] = 1;
+    }
+    float sum = 0;
+    uint32_t n = 0;
+    for (uint32_t e = 0; e < E; e++)
+        if (took[e]) pick[n] = e, sum += sc[e], n++;
+    for (uint32_t i = 0; i < K; i++)
+        w[i] = sc[pick[i]] / (sum + 1e-20f) * s->scale;
+}
+
+/* silu(gate) * up per gathered row, into consecutive rows of F for the
+ * down projection: h is [n][2F] in, dst [n][F] out. */
+typedef struct { float *h, *dst; uint32_t F; } glu_job;
+
+static void glu_rows(void *ud, uint32_t r0, uint32_t r1) {
+    glu_job *j = ud;
+    for (uint32_t r = r0; r < r1; r++) {
+        float *row = j->h + (size_t)r * 2 * j->F;
+        pn_k_swiglu(row, row + j->F, j->F);
+        memcpy(j->dst + (size_t)r * j->F, row, j->F * sizeof *row);
+    }
+}
+
+/* out[rows] += w * y for the n gathered rows of y */
+static void scatter(float *out, const float *y, const uint32_t *tok, const float *w,
+                    uint32_t n, uint32_t H) {
+    for (uint32_t r = 0; r < n; r++) {
+        float *o = out + (size_t)tok[r] * H;
+        const float *src = y + (size_t)r * H;
+        float wr = w[r];
+        for (uint32_t i = 0; i < H; i++) o[i] += wr * src[i];
+    }
+}
+
+void pn_moe(pn_ctx *c, const pn_moe_spec *s, const float *x, uint32_t T, float *out) {
+    pn_model *m = c->m;
+    uint32_t H = m->hidden, E = s->n_experts, K = s->top_k, F = s->dim;
+    if (K > PN_MAX_TOPK || E > 512 || s->n_group > 64 || E % s->n_group)
+        pn_die("moe: %u experts in %u groups, top %u: outside this build", E, s->n_group, K);
+    float *logits = c->s[0], *gx = c->s[1], *h = c->s[2], *y = c->s[3];
+
+    pn_matmul(c, logits, x, s->router, T);
+    const float *bias = (const float *)s->bias->data;
+
+    /* the picks, per token, kept at the end of the logits row they came from */
+    uint32_t pick[PN_MAX_TOPK];
+    float    w[PN_MAX_TOPK];
+    memset(out, 0, (size_t)T * H * sizeof *out);
+
+    if (T == 1) {
+        route(s, logits, bias, pick, w);
+        for (uint32_t i = 0; i <= K; i++) {
+            int shared = i == K;
+            if (shared && !s->shared) break;
+            uint32_t e = shared ? E : pick[i];
+            pn_tensor gu = expert_view(s->gu, e, 2 * F), dn = expert_view(s->down, e, H);
+            pn_matmul(c, h, x, &gu, 1);
+            pn_k_swiglu(h, h + F, F);
+            pn_act_drop(c);
+            pn_matmul(c, y, h, &dn, 1);
+            float one = 1.0f, wt = shared ? 1.0f : w[i];
+            uint32_t t0 = 0;
+            scatter(out, y, &t0, shared ? &one : &wt, 1, H);
+        }
+        return;
+    }
+
+    /* a chunk: every token's picks, then each expert's list of tokens */
+    if (T > PN_CHUNK) pn_die("moe: %u columns, more than a chunk", T);
+    uint32_t tpick[PN_CHUNK][PN_MAX_TOPK];
+    float    twt[PN_CHUNK][PN_MAX_TOPK];
+    for (uint32_t t = 0; t < T; t++)
+        route(s, logits + (size_t)t * E, bias, tpick[t], twt[t]);
+
+    uint32_t tok[PN_CHUNK];
+    float    wt[PN_CHUNK];
+    for (uint32_t e = 0; e <= E; e++) {
+        int shared = e == E;
+        if (shared && !s->shared) break;
+        uint32_t n = 0;
+        for (uint32_t t = 0; t < T; t++) {
+            if (shared) { tok[n] = t, wt[n] = 1.0f, n++; continue; }
+            for (uint32_t i = 0; i < K; i++)
+                if (tpick[t][i] == e) { tok[n] = t, wt[n] = twt[t][i], n++; break; }
+        }
+        if (!n) continue;
+        for (uint32_t r = 0; r < n; r++)
+            memcpy(gx + (size_t)r * H, x + (size_t)tok[r] * H, H * sizeof *gx);
+        pn_act_drop(c);
+        pn_tensor gu = expert_view(s->gu, e, 2 * F), dn = expert_view(s->down, e, H);
+        pn_matmul(c, h, gx, &gu, n);
+        glu_job g = { h, gx, F };
+        pn_parallel_for(n, n * F * 6, glu_rows, &g);
+        pn_act_drop(c);
+        pn_matmul(c, y, gx, &dn, n);
+        scatter(out, y, tok, wt, n, H);
+    }
+}

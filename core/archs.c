@@ -32,6 +32,9 @@ extern const pn_arch pn_arch_cohere;
 #ifdef PN_ARCH_MODERNBERT
 extern const pn_arch pn_arch_modernbert;
 #endif
+#ifdef PN_ARCH_LING3
+extern const pn_arch pn_arch_ling3;
+#endif
 
 static const pn_arch *const g_archs[] = {
 #ifdef PN_ARCH_LLAMA
@@ -54,6 +57,9 @@ static const pn_arch *const g_archs[] = {
 #endif
 #ifdef PN_ARCH_MODERNBERT
     &pn_arch_modernbert,
+#endif
+#ifdef PN_ARCH_LING3
+    &pn_arch_ling3,
 #endif
     NULL
 };

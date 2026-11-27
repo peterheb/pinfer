@@ -2135,6 +2135,63 @@ static void render_aion(pn_chat *c, int gen) {
     if (gen) app(c, "<|assistant|>");
 }
 
+
+/* Ling 3.0 (Bailing V3): roles as <role>NAME</role> ahead of the text and
+ * <|role_end|> after it, HUMAN for the user, OBSERVATION for a tool's result.
+ * The system turn always opens the prompt and ends with the thinking switch,
+ * "detailed thinking on" or "off", unless the system text already says which.
+ * An assistant turn keeps its reasoning (the Jinja's preserved_thinking is
+ * true) and one without any gets an empty block; the generation prompt
+ * opens the block with thinking on and writes it closed with thinking off.
+ * Tools are not rendered yet. */
+#define LING3_END "<|role_end|>"
+
+static void render_ling3(pn_chat *c, int gen) {
+    const char *on = pn_chat_thinking(c) ? "on" : "off";
+    const char *sys = lead_system(c);
+    app(c, "<role>SYSTEM</role>");
+    if (sys && (strstr(sys, "detailed thinking on") || strstr(sys, "detailed thinking off"))) {
+        app(c, sys);
+    } else {
+        if (sys) { app(c, sys); app(c, "\n"); }
+        app(c, "detailed thinking "); app(c, on);
+    }
+    app(c, LING3_END);
+    for (int i = 0; i < c->n; i++) {
+        const char *r = c->msgs[i].role, *m = c->msgs[i].content;
+        if (!strcmp(r, "system")) {
+            if (i == 0) continue;
+            app(c, "<role>SYSTEM</role>"); app(c, m); app(c, LING3_END);
+        } else if (!strcmp(r, "user")) {
+            app(c, "<role>HUMAN</role>"); app(c, m); app(c, LING3_END);
+        } else if (!strcmp(r, "tool")) {
+            app(c, "<role>OBSERVATION</role>"); app(c, m); app(c, LING3_END);
+        } else if (!strcmp(r, "assistant")) {
+            app(c, "<role>ASSISTANT</role>\n<think>");
+            const char *close = strstr(m, "</think>");
+            if (close) {
+                const char *open = strstr(m, "<think>");
+                const char *b = open && open < close ? open + 7 : m;
+                while (b < close && *b == '\n') b++;
+                const char *e = close;
+                while (e > b && e[-1] == '\n') e--;
+                app_n(c, b, (size_t)(e - b));
+                app(c, "</think>");
+                const char *a = close + 8;
+                while (*a == '\n') a++;
+                app(c, a);
+            } else {
+                app(c, "</think>"); app(c, m);
+            }
+            app(c, LING3_END);
+        }
+    }
+    if (gen) {
+        app(c, "<role>ASSISTANT</role>");
+        app(c, pn_chat_thinking(c) ? "\n<think>" : "\n<think></think>");
+    }
+}
+
 const char *pn_chat_tools_refused(uint32_t chat_id, const char *tools) {
     if (chat_id != PN_CHAT_K2 && chat_id != PN_CHAT_K2_NOBOS) return NULL;
     pn_json_doc d;
@@ -2169,6 +2226,7 @@ static const char *user_open(uint32_t id) {
     case PN_CHAT_GEMMA4_BOLT: return "<|turn>user";
     case PN_CHAT_COHERE:  return COHERE_SOT "<|USER_TOKEN|>";
     case PN_CHAT_AION:    return "<|user|>";
+    case PN_CHAT_LING3:   return "<role>HUMAN</role>";
     default:              return IM_START "user";
     }
 }
@@ -2195,6 +2253,7 @@ const char *pn_chat_name(uint32_t chat_id) {
     case PN_CHAT_COHERE:       return "cohere";
     case PN_CHAT_LFM3:         return "lfm3";
     case PN_CHAT_AION:         return "aion";
+    case PN_CHAT_LING3:        return "ling3";
     default:                   return "?";
     }
 }
@@ -2265,6 +2324,12 @@ int pn_chat_think_spec(uint32_t chat_id, int thinking, const char *effort,
         sp->prompt_opens = 1;
         sp->force_post = "";      /* its block is <think></think>, no newlines */
         return 1;
+    /* Ling 3.0's generation prompt opens "\n<think>" with thinking on and
+     * writes the block closed with it off */
+    case PN_CHAT_LING3:
+        if (!thinking) return 0;
+        sp->prompt_opens = 1;
+        return 1;
     /* SmolLM3's generation prompt stops at the role line with thinking on, so
      * the model writes its own opening marker */
     case PN_CHAT_SMOLLM3:
@@ -2316,6 +2381,7 @@ const char *pn_chat_render(pn_chat *c, int add_generation_prompt) {
     case PN_CHAT_COHERE:       render_cohere(c, add_generation_prompt); break;
     case PN_CHAT_AION:         render_aion(c, add_generation_prompt); break;
     case PN_CHAT_LFM3:         render_lfm3(c, add_generation_prompt); break;
+    case PN_CHAT_LING3:        render_ling3(c, add_generation_prompt); break;
     default: pn_die("chat template %u is not one this build knows", c->id);
     }
     return c->buf;

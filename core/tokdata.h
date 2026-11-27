@@ -80,6 +80,7 @@ enum {
     PN_CHAT_COHERE       = 17,  /* <BOS_TOKEN>, <|START_OF_TURN_TOKEN|><|USER_TOKEN|> ... <|END_OF_TURN_TOKEN|> (North) */
     PN_CHAT_LFM3         = 18,  /* <|startoftext|> + ChatML, a <think> block on every turn after the last question, tools in <tools> (LFM3) */
     PN_CHAT_AION         = 19,  /* <|system|> identity, cutoff and date, <|user|> ... <|end|> with nothing between turns (Aion) */
+    PN_CHAT_LING3        = 20,  /* <role>SYSTEM</role>..<|role_end|>, HUMAN, ASSISTANT, a thinking switch (Ling 3.0) */
     PN_CHAT_COUNT
 };
 

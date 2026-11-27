@@ -2257,6 +2257,83 @@ void pn_gated_delta(pn_ctx *c, uint32_t l, const float *q, const float *k,
     }
 }
 
+/* KDA, Kimi Delta Attention (Ling 3.0): the delta rule above with a decay
+ * per key channel. Per head h and lane i the decay's log is
+ *
+ *     g = lower * sigmoid(A[h] * (f + dt[h*dk + i]))      with A = exp(A_log)
+ *
+ * which keeps it in [lower, 0]: fla's "lower-bound" gate, the form Ling 3.0's
+ * checkpoint asks for (kda_lower_bound -5). The decay exp(g) is written over
+ * f in place - a head writes only its own lanes, so the heads stay
+ * independent - and the recurrence is pn_k_kda_chunk. */
+typedef struct {
+    pn_ctx *c;
+    uint32_t l, T, stride, nh, d, f_stride;
+    const float *q, *k, *v, *b, *A, *dt;
+    float *f, *out, lower;
+} kda_job;
+
+static void kda_heads(void *ud, uint32_t h0, uint32_t h1) {
+    kda_job *j = ud;
+    uint32_t d = j->d, nh = j->nh, st = j->stride;
+    float *base = j->c->kv[j->l].lin;
+    float qscale = 1.0f / sqrtf((float)d);
+    float kv[PN_MAX_LIN_DIM];
+    for (uint32_t h = h0; h < h1; h++) {
+        float *S = base + (size_t)h * d * d;
+        float a = j->A[h];
+        const float *dt = j->dt + (size_t)h * d;
+        for (uint32_t t = 0; t < j->T; t++) {
+            float *f = j->f + (size_t)t * j->f_stride + (size_t)h * d;
+            for (uint32_t i = 0; i < d; i++)
+                f[i] = expf(j->lower * sigmoidf(a * (f[i] + dt[i])));
+        }
+        for (uint32_t t0 = 0; t0 < j->T; t0 += PN_CHUNK) {
+            uint32_t n = j->T - t0 < PN_CHUNK ? j->T - t0 : PN_CHUNK;
+            float beta[PN_CHUNK];
+            for (uint32_t t = 0; t < n; t++)
+                beta[t] = sigmoidf(j->b[(size_t)(t0 + t) * nh + h]);
+            pn_k_kda_chunk(S, d, d, n,
+                           j->q + (size_t)t0 * st + (size_t)h * d,
+                           j->k + (size_t)t0 * st + (size_t)h * d, st,
+                           j->v + (size_t)t0 * st + (size_t)h * d, st,
+                           j->f + (size_t)t0 * j->f_stride + (size_t)h * d, j->f_stride,
+                           beta, qscale,
+                           j->out + ((size_t)t0 * nh + h) * d, nh * d, kv);
+        }
+    }
+}
+
+static void kda_split(void *ud, int idx, int nth) {
+    struct { kda_job *j; pn_deal d; } *s = ud;
+    (void)nth;
+    uint32_t h0, h1;
+    while (pn_deal_take(&s->d, idx, &h0, &h1)) kda_heads(s->j, h0, h1);
+}
+
+void pn_kda(pn_ctx *c, uint32_t l, const float *q, const float *k,
+            const float *v, uint32_t stride, float *f, const float *b,
+            const pn_tensor *A, const pn_tensor *dt, float lower,
+            uint32_t T, float *out) {
+    const pn_layer_geom *g = &c->m->geom[l];
+    if (g->lin_v_dim > PN_MAX_LIN_DIM || g->lin_k_dim != g->lin_v_dim
+        || g->lin_k_heads != g->lin_v_heads)
+        pn_die("layer %u: KDA wants equal key and value heads of at most %u lanes",
+               l, PN_MAX_LIN_DIM);
+    pn_act_drop(c);
+    kda_job j = { c, l, T, stride, g->lin_v_heads, g->lin_k_dim,
+                  g->lin_v_heads * g->lin_k_dim, q, k, v, b,
+                  (const float *)A->data, (const float *)dt->data, f, out, lower };
+    int nact = T == 1 ? pn_readers(c->m->main_type) : pn_prompt_threads();
+    if (nact < 1 || g->lin_v_heads < 2) {
+        kda_heads(&j, 0, g->lin_v_heads);
+    } else {
+        struct { kda_job *j; pn_deal d; } s = { .j = &j };
+        pn_deal_init(&s.d, g->lin_v_heads, 1, nact);
+        pn_pool_run_named(kda_split, &s, nact, "KDA heads");
+    }
+}
+
 /* -------------------------------------------------------------- forward -- */
 
 /* A prompt's prefill reads one column of the last layer's output, the last

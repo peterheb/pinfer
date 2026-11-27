@@ -610,3 +610,17 @@ void pn_k_softmax_row(float *x, uint32_t n, float mx) {
     float inv = (float)(1.0 / sum);
     for (uint32_t i = 0; i < n; i++) x[i] *= inv;
 }
+
+/* ---------------------------------------------------------------- KDA --- */
+
+#include "../kda.h"
+
+void pn_k_kda_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
+                    const float *q, const float *k, uint32_t qk_stride,
+                    const float *v, uint32_t v_stride,
+                    const float *decay, uint32_t decay_stride,
+                    const float *beta, float qscale,
+                    float *out, uint32_t out_stride, float *scratch) {
+    pn_kda_chunk_c(S, dk, dv, T, q, k, qk_stride, v, v_stride, decay, decay_stride,
+                   beta, qscale, out, out_stride, scratch);
+}
