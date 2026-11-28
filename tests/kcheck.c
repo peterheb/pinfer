@@ -1517,6 +1517,54 @@ static void check_delta_chunk(uint32_t dk, uint32_t dv, uint32_t T) {
     free(decay); free(beta); free(scratch);
 }
 
+/* KDA (a decay per key lane): a chunk against ref's kernel and against the
+ * same tokens one call at a time, bit for bit, state and outputs. */
+void kref_kda_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
+                    const float *q, const float *k, uint32_t qk_stride,
+                    const float *v, uint32_t v_stride,
+                    const float *decay, uint32_t decay_stride,
+                    const float *beta, float qscale,
+                    float *out, uint32_t out_stride, float *scratch);
+
+static void check_kda_chunk(uint32_t dk, uint32_t dv, uint32_t T) {
+    uint32_t qs = 2 * dk + 3, vs = dv + 5, os = dv + 7, ds = dk + 1;
+    size_t ns = (size_t)dk * dv;
+    float *S1 = pn_alloc(ns * sizeof(float)), *S2 = pn_alloc(ns * sizeof(float)),
+          *S3 = pn_alloc(ns * sizeof(float));
+    float *qk = pn_alloc((size_t)T * qs * sizeof(float));
+    float *v = pn_alloc((size_t)T * vs * sizeof(float));
+    float *o1 = pn_alloc((size_t)T * os * sizeof(float));
+    float *o2 = pn_alloc((size_t)T * os * sizeof(float));
+    float *o3 = pn_alloc((size_t)T * os * sizeof(float));
+    float *decay = pn_alloc((size_t)T * ds * sizeof(float)), *beta = pn_alloc(T * sizeof(float));
+    float *scratch = pn_alloc(dv * sizeof(float));
+    for (size_t i = 0; i < ns; i++) S1[i] = S2[i] = S3[i] = frand();
+    for (size_t i = 0; i < (size_t)T * qs; i++) qk[i] = frand();
+    for (size_t i = 0; i < (size_t)T * vs; i++) v[i] = frand();
+    for (size_t i = 0; i < (size_t)T * ds; i++) decay[i] = 0.75f + 0.25f * fabsf(frand());
+    for (uint32_t t = 0; t < T; t++) beta[t] = 0.3f + 0.05f * (float)t;
+    memset(o1, 0, (size_t)T * os * sizeof(float));
+    memset(o2, 0, (size_t)T * os * sizeof(float));
+    memset(o3, 0, (size_t)T * os * sizeof(float));
+    float qscale = 1.0f / sqrtf((float)dk);
+    const float *q = qk, *k = qk + dk + 1;
+
+    pn_k_kda_chunk(S1, dk, dv, T, q, k, qs, v, vs, decay, ds, beta, qscale, o1, os, scratch);
+    kref_kda_chunk(S3, dk, dv, T, q, k, qs, v, vs, decay, ds, beta, qscale, o3, os, scratch);
+    for (uint32_t t = 0; t < T; t++)
+        pn_k_kda_chunk(S2, dk, dv, 1, q + (size_t)t * qs, k + (size_t)t * qs, 0,
+                       v + (size_t)t * vs, 0, decay + (size_t)t * ds, 0, beta + t, qscale,
+                       o2 + (size_t)t * os, 0, scratch);
+    size_t ob = (size_t)T * os * sizeof(float);
+    int same = !memcmp(S1, S2, ns * sizeof(float)) && !memcmp(o1, o2, ob)
+            && !memcmp(S1, S3, ns * sizeof(float)) && !memcmp(o1, o3, ob);
+    if (!same) g_bad++;
+    printf("kda chunk dk=%-3u dv=%-3u T=%-2u  %s\n", dk, dv, T,
+           same ? "ok (bit-identical to ref and to one token at a time)" : "FAIL");
+    free(S1); free(S2); free(S3); free(qk); free(v); free(o1); free(o2); free(o3);
+    free(decay); free(beta); free(scratch);
+}
+
 /* ------------------------------------------------------- a real file --- */
 
 /* Reads the descriptors straight out of the mapping rather than going through
@@ -2124,6 +2172,11 @@ int main(int argc, char **argv) {
     check_delta_chunk(7, 20, 5);       /* a slice and a one-vector tail */
     check_delta_chunk(5, 12, 3);
     check_delta_chunk(3, 10, 4);       /* lanes past the last vector */
+    check_kda_chunk(128, 128, 64);     /* Ling 3.0's heads, a prefill chunk */
+    check_kda_chunk(128, 128, 1);
+    check_kda_chunk(128, 128, 3);
+    check_kda_chunk(7, 20, 5);         /* a slice and a one-vector tail */
+    check_kda_chunk(3, 10, 4);         /* lanes past the last vector */
     check_rope_all();
     check_exact();
     check_dots();

@@ -74,7 +74,7 @@ FAMILY_NAMES = {"qwen3.5": "Qwen3.5", "qwen3.5-large": "Qwen3.5",
                 # SFTs of the 0.8B are Qwen3.5's family the same way.
                 "mimo": "Qwen3.5", "lightonocr": "Qwen3.5",
                 "xiaomi-ocr": "Qwen3.5", "ovisocr": "Qwen3.5",
-                "gemma4": "Gemma 4",
+                "gemma4": "Gemma 4", "ling3": "Ling",
                 "nemotron-bolt": "Nemotron 3.5 Bolt",
                 "k2-horizon": "K2-Horizon", "k2-horizon-0.9b": "K2-Horizon",
                 "north": "North", "aion": "Aion"}
@@ -106,7 +106,8 @@ CREDITS = {"Qwen": "Alibaba Qwen", "google": "Google DeepMind",
            "HuggingFaceTB": "Hugging Face", "XHToken": "XHToken",
            "XiaomiMiMo": "Xiaomi MiMo", "xiaomi-research": "xiaomi-research",
            "lightonai": "lightonai", "ATH-MaaS": "ATH-MaaS",
-           "jhu-clsp": "Johns Hopkins University CLSP"}
+           "jhu-clsp": "Johns Hopkins University CLSP",
+           "inclusionAI": "inclusionAI"}
 
 _HF_PREFIX = "https://huggingface.co/"
 _ID_CHARS = set(string.ascii_letters + string.digits + "._-")

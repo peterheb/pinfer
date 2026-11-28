@@ -1936,6 +1936,7 @@ uint32_t pn_k_chunk(uint32_t widest) { (void)widest; return 64; }
  * between 78 us and 3.6 ms has been measured on either core
  * (backend/neon-dp/CLIMB.md, "The pool's spin as a time budget"). */
 double pn_k_spin_ms(void) { return 4.0; }
+int pn_k_batch_experts(void) { return 0; }   /* as neon-dp, unmeasured here */
 
 /* The same two operations over a run of cached positions.
  *
@@ -2278,4 +2279,18 @@ void pn_k_sketch(float *out, uint32_t r0, uint32_t r1, const void *sk,
         out[r] = k2 * sc[0] * (float)(2 * i2 - asum3)
                + k8 * sc[1] * (float)vaddvq_s32(w);
     }
+}
+
+/* ---------------------------------------------------------------- KDA --- */
+
+#include "../kda.h"
+
+void pn_k_kda_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
+                    const float *q, const float *k, uint32_t qk_stride,
+                    const float *v, uint32_t v_stride,
+                    const float *decay, uint32_t decay_stride,
+                    const float *beta, float qscale,
+                    float *out, uint32_t out_stride, float *scratch) {
+    pn_kda_chunk_c(S, dk, dv, T, q, k, qk_stride, v, v_stride, decay, decay_stride,
+                   beta, qscale, out, out_stride, scratch);
 }

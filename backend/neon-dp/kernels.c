@@ -431,6 +431,10 @@ uint32_t pn_k_chunk(uint32_t widest) {
  * (backend/neon-dp/CLIMB.md, "The pool's spin as a time budget"). */
 double pn_k_spin_ms(void) { return 1.0; }
 
+/* One expert at a time: batching them took the M4 Pro's Ling 3.0 prefill
+ * 670 -> 627 tok/s (CLIMB.md, 2026-11-27: three pairs, a busy Mac). */
+int pn_k_batch_experts(void) { return 0; }
+
 /* ------------------------------------------------ activation quantiser -- */
 
 /* Chunks up to this wide skip the prefill panel for the verify-chunk kernel
@@ -2344,6 +2348,45 @@ static void panel_gemm(float *out, uint32_t out_stride, uint32_t r0, uint32_t nb
         vst1q_f32(out + (size_t)(t + 2) * out_stride + r0, a2);
         vst1q_f32(out + (size_t)(t + 3) * out_stride + r0, a3);
     }
+    if (T - t == 3) {
+        const int8_t *q0 = a->q + (size_t)(t + 0) * a->q_stride;
+        const int8_t *q1 = a->q + (size_t)(t + 1) * a->q_stride;
+        const int8_t *q2 = a->q + (size_t)(t + 2) * a->q_stride;
+        const float  *d0 = a->d + (size_t)(t + 0) * a->b_stride;
+        const float  *d1 = a->d + (size_t)(t + 1) * a->b_stride;
+        const float  *d2 = a->d + (size_t)(t + 2) * a->b_stride;
+        const float  *s0 = a->s + (size_t)(t + 0) * a->b_stride;
+        const float  *s1 = a->s + (size_t)(t + 1) * a->b_stride;
+        const float  *s2 = a->s + (size_t)(t + 2) * a->b_stride;
+        float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0), a2 = vdupq_n_f32(0);
+        for (uint32_t b = 0; b < nb; b += 1) {
+            PN_PANEL_LOADW();
+            PN_PANEL_COL(a0, q0, d0, s0);
+            PN_PANEL_COL(a1, q1, d1, s1);
+            PN_PANEL_COL(a2, q2, d2, s2);
+        }
+        vst1q_f32(out + (size_t)(t + 0) * out_stride + r0, a0);
+        vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
+        vst1q_f32(out + (size_t)(t + 2) * out_stride + r0, a2);
+        t += 3;
+    }
+    if (T - t == 2) {
+        const int8_t *q0 = a->q + (size_t)(t + 0) * a->q_stride;
+        const int8_t *q1 = a->q + (size_t)(t + 1) * a->q_stride;
+        const float  *d0 = a->d + (size_t)(t + 0) * a->b_stride;
+        const float  *d1 = a->d + (size_t)(t + 1) * a->b_stride;
+        const float  *s0 = a->s + (size_t)(t + 0) * a->b_stride;
+        const float  *s1 = a->s + (size_t)(t + 1) * a->b_stride;
+        float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0);
+        for (uint32_t b = 0; b < nb; b += 1) {
+            PN_PANEL_LOADW();
+            PN_PANEL_COL(a0, q0, d0, s0);
+            PN_PANEL_COL(a1, q1, d1, s1);
+        }
+        vst1q_f32(out + (size_t)(t + 0) * out_stride + r0, a0);
+        vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
+        t += 2;
+    }
     for (; t < T; t++) {
         const int8_t *q0 = a->q + (size_t)t * a->q_stride;
         const float  *d0 = a->d + (size_t)t * a->b_stride;
@@ -2402,6 +2445,40 @@ static void panel_gemm_q8(float *out, uint32_t out_stride, uint32_t r0, uint32_t
         vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
         vst1q_f32(out + (size_t)(t + 2) * out_stride + r0, a2);
         vst1q_f32(out + (size_t)(t + 3) * out_stride + r0, a3);
+    }
+    if (T - t == 3) {
+        const int8_t *q0 = a->q + (size_t)(t + 0) * a->q_stride;
+        const int8_t *q1 = a->q + (size_t)(t + 1) * a->q_stride;
+        const int8_t *q2 = a->q + (size_t)(t + 2) * a->q_stride;
+        const float  *d0 = a->d + (size_t)(t + 0) * a->b_stride;
+        const float  *d1 = a->d + (size_t)(t + 1) * a->b_stride;
+        const float  *d2 = a->d + (size_t)(t + 2) * a->b_stride;
+        float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0), a2 = vdupq_n_f32(0);
+        for (uint32_t b = 0; b < nb; b += 1) {
+            PN_PANEL_LOADW_Q8();
+            PN_PANEL_COL_Q8(a0, q0, d0);
+            PN_PANEL_COL_Q8(a1, q1, d1);
+            PN_PANEL_COL_Q8(a2, q2, d2);
+        }
+        vst1q_f32(out + (size_t)(t + 0) * out_stride + r0, a0);
+        vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
+        vst1q_f32(out + (size_t)(t + 2) * out_stride + r0, a2);
+        t += 3;
+    }
+    if (T - t == 2) {
+        const int8_t *q0 = a->q + (size_t)(t + 0) * a->q_stride;
+        const int8_t *q1 = a->q + (size_t)(t + 1) * a->q_stride;
+        const float  *d0 = a->d + (size_t)(t + 0) * a->b_stride;
+        const float  *d1 = a->d + (size_t)(t + 1) * a->b_stride;
+        float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0);
+        for (uint32_t b = 0; b < nb; b += 1) {
+            PN_PANEL_LOADW_Q8();
+            PN_PANEL_COL_Q8(a0, q0, d0);
+            PN_PANEL_COL_Q8(a1, q1, d1);
+        }
+        vst1q_f32(out + (size_t)(t + 0) * out_stride + r0, a0);
+        vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
+        t += 2;
     }
     for (; t < T; t++) {
         const int8_t *q0 = a->q + (size_t)t * a->q_stride;
@@ -2511,6 +2588,40 @@ static void panel_gemm_q6k(float *out, uint32_t out_stride, uint32_t r0,
         vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
         vst1q_f32(out + (size_t)(t + 2) * out_stride + r0, a2);
         vst1q_f32(out + (size_t)(t + 3) * out_stride + r0, a3);
+    }
+    if (T - t == 3) {
+        const int8_t *q0 = a->q + (size_t)(t + 0) * a->q_stride;
+        const int8_t *q1 = a->q + (size_t)(t + 1) * a->q_stride;
+        const int8_t *q2 = a->q + (size_t)(t + 2) * a->q_stride;
+        const float  *d0 = a->d + (size_t)(t + 0) * a->b_stride;
+        const float  *d1 = a->d + (size_t)(t + 1) * a->b_stride;
+        const float  *d2 = a->d + (size_t)(t + 2) * a->b_stride;
+        float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0), a2 = vdupq_n_f32(0);
+        for (uint32_t u = 0; u < nu; u += 2) {
+            PN_PANEL_LOADW_Q6();
+            PN_PANEL_COL_Q6(a0, q0, d0);
+            PN_PANEL_COL_Q6(a1, q1, d1);
+            PN_PANEL_COL_Q6(a2, q2, d2);
+        }
+        vst1q_f32(out + (size_t)(t + 0) * out_stride + r0, a0);
+        vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
+        vst1q_f32(out + (size_t)(t + 2) * out_stride + r0, a2);
+        t += 3;
+    }
+    if (T - t == 2) {
+        const int8_t *q0 = a->q + (size_t)(t + 0) * a->q_stride;
+        const int8_t *q1 = a->q + (size_t)(t + 1) * a->q_stride;
+        const float  *d0 = a->d + (size_t)(t + 0) * a->b_stride;
+        const float  *d1 = a->d + (size_t)(t + 1) * a->b_stride;
+        float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0);
+        for (uint32_t u = 0; u < nu; u += 2) {
+            PN_PANEL_LOADW_Q6();
+            PN_PANEL_COL_Q6(a0, q0, d0);
+            PN_PANEL_COL_Q6(a1, q1, d1);
+        }
+        vst1q_f32(out + (size_t)(t + 0) * out_stride + r0, a0);
+        vst1q_f32(out + (size_t)(t + 1) * out_stride + r0, a1);
+        t += 2;
     }
     for (; t < T; t++) {
         const int8_t *q0 = a->q + (size_t)t * a->q_stride;
@@ -4412,4 +4523,94 @@ void pn_k_sketch(float *out, uint32_t r0, uint32_t r1, const void *sk,
         out[r] = k2 * sc[0] * (float)(2 * i2 - asum3)
                + k8 * sc[1] * (float)vaddvq_s32(w);
     }
+}
+
+/* ---------------------------------------------------------------- KDA --- */
+
+#include "../kda.h"
+
+/* The KDA recurrence over a chunk, sliced by columns as delta_slice is: a
+ * column of the state meets only the same column of u, kv and out, so each
+ * slice of 4*nvec columns can walk the whole chunk with its 128 rows in L1
+ * and one pass a token, token t's update and token t+1's decay together.
+ * The one change from delta_slice is the decay, one per row (key lane)
+ * rather than one per head. Every element sees ref's operations in ref's
+ * order (backend/kda.h), so the bits are kda.h's: tests/kcheck holds the
+ * chunk to ref and to one token at a time. T == 1 keeps kda.h's ascending
+ * passes, for delta's reason (D1, D2). */
+static inline __attribute__((always_inline))
+void kda_slice(float *S, uint32_t dk, uint32_t dv, uint32_t T, int nvec,
+               const float *q, const float *k, uint32_t qks,
+               const float *v, uint32_t vs, const float *decay, uint32_t ds,
+               const float *beta, float qscale, float *out, uint32_t os) {
+    float32x4_t kv[PN_DSL], o[PN_DSL];
+    for (int j = 0; j < nvec; j++) kv[j] = vdupq_n_f32(0);
+    for (uint32_t i = 0; i < dk; i++) {             /* token 0, first pass */
+        float *row = S + (size_t)i * dv;
+        const float32x4_t vk = vdupq_n_f32(k[i]), vd = vdupq_n_f32(decay[i]);
+        for (int j = 0; j < nvec; j++) {
+            float32x4_t r = vmulq_f32(vld1q_f32(row + 4 * j), vd);
+            vst1q_f32(row + 4 * j, r);
+            kv[j] = vfmaq_f32(kv[j], vk, r);
+        }
+    }
+    for (uint32_t t = 0; t < T; t++) {
+        const float *qt = q + (size_t)t * qks, *kt = k + (size_t)t * qks;
+        const float32x4_t vb = vdupq_n_f32(beta[t]);
+        for (int j = 0; j < nvec; j++) {
+            kv[j] = vmulq_f32(vsubq_f32(vld1q_f32(v + (size_t)t * vs + 4 * j), kv[j]), vb);
+            o[j] = vdupq_n_f32(0);
+        }
+        if (t + 1 < T) {
+            const float *kn = kt + qks, *dn = decay + (size_t)(t + 1) * ds;
+            float32x4_t kn_acc[PN_DSL];
+            for (int j = 0; j < nvec; j++) kn_acc[j] = vdupq_n_f32(0);
+            for (uint32_t i = 0; i < dk; i++) {
+                float *row = S + (size_t)i * dv;
+                const float32x4_t vk = vdupq_n_f32(kt[i]);
+                const float32x4_t vq = vdupq_n_f32(qt[i] * qscale);
+                const float32x4_t vkn = vdupq_n_f32(kn[i]), vdn = vdupq_n_f32(dn[i]);
+                for (int j = 0; j < nvec; j++) {
+                    float32x4_t r = vfmaq_f32(vld1q_f32(row + 4 * j), vk, kv[j]);
+                    o[j] = vfmaq_f32(o[j], vq, r);
+                    r = vmulq_f32(r, vdn);
+                    vst1q_f32(row + 4 * j, r);
+                    kn_acc[j] = vfmaq_f32(kn_acc[j], vkn, r);
+                }
+            }
+            for (int j = 0; j < nvec; j++) kv[j] = kn_acc[j];
+        } else {
+            for (uint32_t i = 0; i < dk; i++) {
+                float *row = S + (size_t)i * dv;
+                const float32x4_t vk = vdupq_n_f32(kt[i]);
+                const float32x4_t vq = vdupq_n_f32(qt[i] * qscale);
+                for (int j = 0; j < nvec; j++) {
+                    float32x4_t r = vfmaq_f32(vld1q_f32(row + 4 * j), vk, kv[j]);
+                    vst1q_f32(row + 4 * j, r);
+                    o[j] = vfmaq_f32(o[j], vq, r);
+                }
+            }
+        }
+        for (int j = 0; j < nvec; j++) vst1q_f32(out + (size_t)t * os + 4 * j, o[j]);
+    }
+}
+
+void pn_k_kda_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
+                    const float *q, const float *k, uint32_t qk_stride,
+                    const float *v, uint32_t v_stride,
+                    const float *decay, uint32_t decay_stride,
+                    const float *beta, float qscale,
+                    float *out, uint32_t out_stride, float *scratch) {
+    if (T == 1 || dv % 4) {
+        pn_kda_chunk_c(S, dk, dv, T, q, k, qk_stride, v, v_stride, decay, decay_stride,
+                       beta, qscale, out, out_stride, scratch);
+        return;
+    }
+    uint32_t d = 0;
+    for (; d + 4 * PN_DSL <= dv; d += 4 * PN_DSL)
+        kda_slice(S + d, dk, dv, T, PN_DSL, q, k, qk_stride, v + d, v_stride,
+                  decay, decay_stride, beta, qscale, out + d, out_stride);
+    for (; d < dv; d += 4)
+        kda_slice(S + d, dk, dv, T, 1, q, k, qk_stride, v + d, v_stride,
+                  decay, decay_stride, beta, qscale, out + d, out_stride);
 }

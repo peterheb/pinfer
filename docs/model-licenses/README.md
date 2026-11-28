@@ -18,4 +18,6 @@ Nemotron-3.5-Bolt-E4B was post-trained from Gemma 4 E4B, which is Apache-2.0,
 so it carries `apache-2.0.txt` as well. MiMo-V2.6-Distill-Qwen-9B is MIT by
 its card, which has no licence file and no copyright line to quote, so its
 entry links the card; its Qwen3.5-9B base is Apache-2.0, and it carries that
-text.
+text. Ling-3.0-tiny is MIT by its card the same way, with no licence file
+and no copyright line, so it carries no text; the file's metadata names
+the licence and credits inclusionAI.

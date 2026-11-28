@@ -16,6 +16,7 @@
 #define pn_k_panel_rows        kref_panel_rows
 #define pn_k_chunk             kref_chunk
 #define pn_k_spin_ms           kref_spin_ms
+#define pn_k_batch_experts     kref_batch_experts
 #define pn_k_sketch            kref_sketch
 #define pn_k_sketch_threads    kref_sketch_threads
 #define pn_k_verify_by_row     kref_verify_by_row
@@ -32,6 +33,7 @@
 #define pn_k_softcap           kref_softcap
 #define pn_k_conv_silu         kref_conv_silu
 #define pn_k_delta_chunk       kref_delta_chunk
+#define pn_k_kda_chunk         kref_kda_chunk
 #define pn_k_attn_scores       kref_attn_scores
 #define pn_k_attn_accum        kref_attn_accum
 #define pn_k_attn_scores_n     kref_attn_scores_n

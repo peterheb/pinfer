@@ -2888,3 +2888,142 @@ logits on the 1,226-byte paragraph, pinfer before and after:
 pinfer's link already fused as the group does at Qwen3.5's K = 4, and at
 -t 1 its 6,144 channels leave no tail. Not timed: the tail is the channels
 past a multiple of eight in a thread's piece, a few channels a piece.
+
+## Ling 3.0's experts on Strix Halo — 2026-11-27
+
+evo1: Ryzen AI Max+ 395 (Zen 5, 16 cores, full-width zmm), Ubuntu 24.04,
+gcc 13.3, governor powersave / balance_performance (left as found). The
+runtime picks avx512vnni. File: Ling-3.0-tiny q4_k (exp_gu q4_k 1024x1536
+an expert, exp_down q6_k 1536x512), 128 experts top 8 plus a shared one, so
+a 128-token prompt chunk gives each expert about eight columns.
+
+**Hypothesis (P1).** At eight columns the panel is its pack, not its
+arithmetic. One thread, pn_k_gemm_i8_panel over one expert (a bench of
+pinfer-ling's bench/panelbench.c), us:
+
+| | T=1 | T=4 | T=8 | T=128 |
+|---|---|---|---|---|
+| q4_k avx512vnni | 110.6 | 122.0 | 138.1 | 628.4 |
+| q6_k avx512vnni | 56.1 | 60.7 | 70.9 | 395.3 |
+| q4_k avxvnni | 90.3 | 114.9 | 150.6 | 1244.3 |
+| q6_k avxvnni | 36.4 | 51.5 | 74.0 | 767.5 |
+
+q4_k's arithmetic at T=128 is 4.9 us a column, so T=8 is ~39 us of it and
+~100 us of pack. H8 measured the pack as "not where the time is" on dense
+files at 64-128 columns; at eight it is three quarters of the matmul. This
+is the lead "the transposes for the zmm panel" above.
+
+**P1, the pack in registers — kept.** pack_panel_q4k and pack_panel_q6k
+build the whole panel at once: a row's 32-byte nibble group (q4_k, both
+sub-blocks of it) or one PN_Q6K_RUNS line (q6_k) is a ymm, eight rows of it
+an 8x8 dword transpose (24 shuffles), sixteen rows two of them side by side
+in zmm (VPERMT2Q for the cross-lane step, AVX-512F only: the object has no
+BW, so the nibble shift is VPSRLD). The scales go the same way: q4_k's from
+pn_q4k_scales (held to pn_q4k_scale_min by kcheck), q6_k's int8 widened,
+each times d exactly as pack_row_* forms it, eight rows transposed into
+[block][row]. Every byte and float lands where pack_row_* put it.
+
+| | T=1 | T=4 | T=8 | T=128 |
+|---|---|---|---|---|
+| q4_k avx512vnni | 26.6 | 37.5 | 54.5 (-60%) | 552.5 (-12%) |
+| q6_k avx512vnni | 26.3 | 32.9 | 43.5 (-39%) | 364.3 (-8%) |
+| q4_k avxvnni | 36.6 | 59.2 | 94.5 (-37%) | 1153.2 (-7%) |
+| q6_k avxvnni | 21.6 | 34.5 | 55.1 (-26%) | 685.3 (-11%) |
+
+End to end, PP 512, seven alternating rounds, median (spread): 856.6
+(848.7-859.2, a first round of 959.9) -> 895.7 tok/s (869.5-902.0) prefill,
++4.6%; decode 98.4 -> 98.5. Less than the kernel because at sixteen threads
+an expert's matmul is ~3 us a thread and the pool rounds around it are
+what is left (P2).
+
+Bits: logits of a 556-token prompt and a short chat and a 48-token greedy
+answer byte-identical to the build before, under PN_I8_DOT=maddubs, avxvnni
+and avx512vnni; tests/kcheck 0 failures under all three.
+
+**P2, a chunk's experts in waves — kept, for this backend.** With the pack
+out of the way an expert's matmul at sixteen threads is ~3 us a thread,
+and a chunk pays two of them per expert, 129 experts a layer, plus the
+quantiser and the SwiGLU rounds around each. core/moe.c's wave path (two
+pn_matmul_experts rounds over every expert whose gathered rows fit the
+scratch, ~370 rows) was slower on the M4 Pro (neon-dp, eight threads, 670
+-> 627 tok/s), so it is a backend's answer: pn_k_batch_experts, 1 here, 0
+on neon and neon-dp. Seven alternating rounds, PP 512, median (spread),
+prefill: P1 alone 895.7 (869.5-902.0) -> with P2 972.5 (951.7-991.3); the
+wave's size made no difference (128 rows 969.8, 192 961.8, 256 970.4, the
+full ~370 972.6, five rounds each). Against the tree before P1: 866.1
+(855.1-899.8) -> 976.6 (968.7-982.8) tok/s, +12.8%; decode 98.0 -> 98.5.
+Bits as P1, under all three dots.
+
+**P3, KDA in column slices — kept.** kda.h's plain loop walked each
+token's 64 KB head state twice; neon-dp's kda_slice (one pass a token,
+the slice's rows in L1) at ymm, in kda.h's operations and order. Seven
+alternating rounds, PP 512, prefill median (spread): 983.7 (954.1-985.6,
+a first round of 1155.0) -> 1007.4 (995.2-1010.2) at four vectors a slice,
+1003.1 (995.2-1009.8) at two; four kept. The recurrence was ~5% of the
+prefill (stage timer: KDA heads 5.2%, conv + l2norm 2.8%). kcheck "kda
+chunk" bit-identical to ref and to one token at a time; logits and greedy
+answer byte-identical.
+
+**P4, the panels' last two or three columns together — rejected.** As on
+neon-dp (where a chunk's T%4 columns had run one at a time against a
+reloaded panel block): PN_PANEL_BODY, PN_Q6_BODY, PN_PANEL_Z and PN_Q6_Z
+took a three or a two before the one-column tail. Bit-exact (kcheck, all
+three dots; logits and greedy answer). One thread, avx512vnni, us at T=2
+/ 6: q4_k 34.5 -> 33.0 / 51.4 -> 50.0, q6_k 32.4 -> 29.4 / 42.8 -> 39.9; at
+eight columns the pack, not the tail, was the cost here, and after P1 the
+tail is a few percent of a short expert. End to end, nine alternating
+rounds, PP 512, prefill median 1001.4 (991.1-1014.1) -> 999.0
+(990.2-1007.9): inside the spread. Reverted.
+
+## Ling 3.0's decode on the desktop — 2026-11-27
+
+Board: the desktop 9950X (Zen 5, 16 cores, WSL2, gcc 15, avx2 object),
+branch ling3. File: Ling-3.0-tiny q4_k-r (`--type q4_k --lmhead q6_k
+--promote exp_down,v_b,w_down`, 5.13 GB). `pinfer bench --no-warm`, PP 512 /
+TG 64, five runs. membw 61 GB/s.
+
+Baseline: prefill 999.2 / 1013.4 / 1015.3 / 1016.7 / 1021.1 tok/s (median
+1015.3), decode 66.8 / 68.9 / 68.9 / 69.0 / 71.0 (median 68.9). A token reads
+774 MB (the 8 routed experts + the shared one per MoE layer, not bench's
+"4996 MB", which counts all 129), so the decode ceiling is 79 tok/s and the
+baseline is 87% of it.
+
+Where a decode token goes, from a stage timer around ling3_layer_fwd (not
+committed; two runs, 197 steps each): KDA 3.95-4.03 ms, MoE 5.93-6.05 ms, MLA
+0.79-0.83 ms, norms and adds 0.29 ms, the rest (the q6_k head, 198 MB, and
+sampling) about 3 ms. Against bandwidth alone: the MoE's 14.6 MB a layer
+would take 0.24 ms and takes 0.26 (92%); a KDA layer's ~10.6 MB of
+projections would take 0.17 ms and takes 0.22 (77%), the recurrence over a
+1 MB fp32 state being the difference.
+
+**D1 (hypothesis).** One token goes through kda_slice as a chunk does: the
+state in 32-column slices that stay in L1 for both passes (a head's state is
+64 KB, Zen 5's L1d 48 KB) and kv/out in registers, rather than kda.h's two
+full passes with kv in memory. Same operations, same order per element, so
+the same bits.
+
+D1, measured: kcheck 0 failures (T=1 bit-identical to ref). Decode 70.1 /
+70.5 / 70.6 / 71.1 / 71.1 (median 70.6) against 66.8-71.0 (68.9): inside the
+spread. Prefill 1016.5-1057.3 (median 1025.1), also inside its spread. The
+stage timer put KDA at 4.17 ms a token against 3.95-4.03 before, so the
+recurrence was not where the KDA layer's time goes. **Rejected.**
+
+Inside a KDA layer (the same timer, two runs): its input matmuls (qkv, f,
+b, z) take 2.69-2.79 ms a token and its output matmul 0.55-0.58, both at
+bandwidth for their 8.9 and 1.8 MB a layer. The small ops (conv, l2 norm,
+recurrence, head norm, gate) take 0.78-0.81 ms a token, 43 us a layer. At
+one token the norm (2,048 units), gate (2,320) and l2 norm (4,096) are under
+PN_PAR_MIN and already run inline, so folding them into the recurrence's
+head jobs (**D2**) would save no barrier; not built. The likelier cost is the
+state: 1 MB of fp32 a layer, 18 MB over the 18 KDA layers, evicted from L3 by
+the 774 MB of weights each token streams, so read and written back from DRAM
+every token, 36 MB, about 0.6 ms at 61 GB/s. Counting it, the ceiling is
+about 75 tok/s and decode is at 93% of it. Less state traffic would mean a
+narrower state, which changes the arithmetic: a model decision, not this
+file's.
+
+**Waves on the 9950X.** pn_k_batch_experts' choice (1, waves) came from
+Strix Halo. Here, two binaries alternated five rounds, PP 512: waves 1035.8 /
+1018.0 / 1042.3 / 944.5 / 1037.6, one expert at a time 927.1 / 905.2 / 909.0
+/ 749.1 / 901.5 (the fourth round dipped for both). Waves win every pair,
+median 1035.8 against 905.2 (+14%). Kept as it is.

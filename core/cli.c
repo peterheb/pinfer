@@ -1644,7 +1644,8 @@ static int cmd_bench(int argc, char **argv) {
      * and nor is the cold table but for one row a token (pn_bind_cold), nor
      * the vision tower (m.tower), which no token reads. An encoder never runs
      * its head, so a tied one does not count there, and what it reads is per
-     * sweep of a chunk of columns, not per token. */
+     * sweep of a chunk of columns, not per token. An expert bank counts at
+     * the share of it a token routes to (m.sparse). */
     {
         double bytes = 0;
         for (uint32_t i = 0; i < m.hdr.n_tensors; i++) {
@@ -1656,8 +1657,12 @@ static int cmd_bench(int argc, char **argv) {
                 && (const char *)data < (const char *)m.tower + m.tower_size) continue;
             if (data == m.lm_head.data)
                 bytes += (double)m.lm_head.rows * pn_row_bytes(d->type, m.lm_head.cols);
-            else
-                bytes += (double)d->nbytes;
+            else {
+                double share = 1;
+                for (uint32_t k = 0; k < m.n_sparse; k++)
+                    if (data == m.sparse[k].data) share = (double)m.sparse[k].read / m.sparse[k].of;
+                bytes += share * (double)d->nbytes;
+            }
         }
         fprintf(tx, "weights    : %.1f MB read per %s\n", bytes / 1e6, m.bidir ? "chunk swept" : "token");
         r.weights_mb = bytes / 1e6;

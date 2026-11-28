@@ -64,8 +64,18 @@ CPU, never as a requirement.
 - An asm block earns its place when `tests/isabench` prices it against the
   compiler's own output. Every compiler you target has to be benched: they
   disagree.
-- A quant choice comes from paired nll against a q8_0 or f32 build of the same
-  checkpoint. It is recorded in README and `models.json` with its reason.
+- A quant choice comes from a paired task eval against a q8_0 (or f32) build
+  of the same checkpoint: GSM8K, all 1319 problems, the README's method
+  (gBench `gsm8k_cot`, 8-shot, greedy), every arm on one kind of hardware,
+  McNemar on strict and flexible. The smallest arm that is not worse than
+  q8_0 ships. Paired nll and KL from the checkpoint show how far a file has
+  moved from its source, but they don't decide: a file's nll can fall below
+  the checkpoint's (Aion's K-quants, Ling 3.0's whole ladder), and then
+  lower no longer means closer. The choice is recorded in README and
+  `models.json` with its reason.
+- That is the rule from Aion on (2026-11-24). Before it, the choice came from
+  paired nll alone. The README rows from then say so, and they stand as
+  records.
 - A finding is true of the file, board, compiler and kernel it was measured
   on. When one of those changes, re-measure before relying on it.
 

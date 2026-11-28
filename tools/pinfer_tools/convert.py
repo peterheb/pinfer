@@ -86,7 +86,7 @@ import sys
 
 import numpy as np
 
-from . import kquant, arch_lfm2, arch_qwen35, cardmeta, gendefaults, granite, pnf, quant, rope, tokblob
+from . import kquant, arch_ling3, arch_lfm2, arch_qwen35, cardmeta, gendefaults, granite, pnf, quant, rope, tokblob
 from .gguf_reader import Gguf
 
 CHUNK_BYTES = 1 << 26          # rows per pass, in source bytes: cache-friendly, not clever
@@ -549,6 +549,15 @@ def pretok_from_json(tj, path):
     # Qwen2/Qwen3 write the same alternation as Qwen3.5 but without the marks:
     # `\p{L}+` and a bare `\p{N}` that takes one numeral, no digit Split.
     qwen2_alt = any("\\p{L}+|\\p{N}|" in r and "'s|'t|'re" in r for r in regexes)
+    # Ling 3.0 writes Qwen2's rule LFM2.5-VL's way (the contractions as
+    # '(?i:[sdmt]|ll|ve|re), `\s*[\r\n]` for `\s*[\r\n]+`) and with two
+    # possessive quantifiers, `?+` and `++`. A possessive optional class before
+    # `\p{L}+` gives back nothing a backtrack would have used: the class
+    # excludes letters, so where it matched, the letters that follow are the
+    # only way the branch can succeed with or without it. tests/tokcheck.py
+    # --fuzz is what says so for the whole rule.
+    qwen2_alt = qwen2_alt or any("[^\\r\\n\\p{L}\\p{N}]?+\\p{L}+|\\p{N}|" in r
+                                 and "'(?i:[sdmt]|ll|ve|re)" in r for r in regexes)
     if split123 and spark_alt and digits:
         return tokblob.PRETOK_SPARK          # the 4-stage variant
     if qwen35_alt and not split123 and not digits:
@@ -3179,6 +3188,74 @@ def convert_qwen35_hf(path, out_path, opt, cfg, src):
     b.write(out_path, tok_blob)
 
 
+def convert_ling3_hf(path, out_path, opt, cfg, src):
+    """Ling 3.0 (BailingMoeV3) from the bf16 checkpoint. arch_ling3.py has the
+    recipes and their transforms; this writes them."""
+    g = arch_ling3.geometry(cfg)
+    tj = json.load(open(os.path.join(path, "tokenizer.json")))
+    ids = list(tj["model"]["vocab"].values()) + [a["id"] for a in tj.get("added_tokens", [])]
+    vocab = max(ids) + 1
+    g["vocab"] = vocab
+    name = opt.name or os.path.basename(os.path.abspath(path))
+    n_kda = sum(1 for k in g["kinds"] if k == arch_ling3.KIND_KDA)
+    log("%s: %d layers, hidden %d, %d KDA + %d MLA, %d experts (top %d) + 1 shared, "
+        "vocab %d of %d rows" % (name, g["n_layers"], g["hidden"], n_kda, g["n_layers"] - n_kda,
+                                  g["n_experts"], g["top_k"], vocab, cfg["vocab_size"]))
+    tok_blob, id_str, pretok = tokenizer_from_json(os.path.join(path, "tokenizer.json"), vocab)
+
+    b = Build("ling3", name, opt.wtype, pnf.SRC_BF16, opt)
+    params = dict(n_layers=g["n_layers"], hidden=g["hidden"], vocab=vocab,
+                  max_seq_len=opt.max_seq or int(cfg.get("max_position_embeddings", 131072)),
+                  rms_eps=g["eps"], tie_embeddings=0, n_heads=g["n_heads"],
+                  lin_k_dim=g["lin_dim"], conv_width=g["conv_width"], kda_lower=g["kda_lower"],
+                  head_dim=g["qk_dim"], rope_dim=g["rope"], v_dim=g["v_dim"],
+                  q_rank=g["q_rank"], kv_rank=g["kv_rank"], rope_theta=g["theta"],
+                  intermediate=g["intermediate"], dense_layers=g["dense_layers"],
+                  n_experts=g["n_experts"], top_k=g["top_k"], n_group=g["n_group"],
+                  topk_group=g["topk_group"], expert_dim=g["expert_dim"],
+                  routed_scale=g["routed_scale"])
+    for k in ("rms_eps", "kda_lower", "rope_theta", "routed_scale"):
+        params[k] = float(params[k])
+    for l, kind in enumerate(g["kinds"]):
+        params["l%d.kind" % l] = kind
+    _emit_params(b, params)
+    b.u32("tok.pretok", pretok)
+    b.u32("tok.chat", arch_ling3.CHAT_LING3)
+    eos = [id_str.index(n) for n in arch_ling3.EOS_NAMES if n in id_str]
+    stops = b.stop_tokens(None, eos)
+    log("  stop tokens: %s" % ", ".join("%d %r" % (i, id_str[i]) for i in stops))
+
+    names = ["embedding"]
+    for l in range(g["n_layers"]):
+        names += ["l%d.%s" % (l, leaf) for leaf in arch_ling3.layer_leaves(g, l)]
+    names += ["final_norm", "lm_head"]
+    for nm in names:
+        rc = arch_ling3.recipe(g, nm, src.shape)
+        leaf = nm.rsplit(".", 1)[-1]
+        if leaf in arch_ling3.F32_LEAVES:
+            ty = pnf.F32
+        elif nm == "embedding":
+            ty = opt.embed if opt.embed is not None else opt.wtype
+        elif nm == "lm_head":
+            ty = opt.lmhead if opt.lmhead is not None else opt.head_default()
+        else:
+            ty = opt.pick(nm, opt.wtype, rc.cols)
+        rows, cols = rc.rows, rc.cols
+        if rc.flat and cols == 1:
+            dims = (rows,)
+        else:
+            dims = (rows, cols)
+
+        def producer(rc=rc, ty=ty, nm=nm):
+            def fill(r0, r1):
+                a = arch_ling3.read_rows(src, rc, r0, r1)
+                return kquant.quantize_rows(a, ty, opt.qw(nm))
+            return _chunked(rc.rows, rc.cols, ty, fill)
+        b.tensor(nm, ty, dims, producer)
+    b.gen(gendefaults.resolve("ling3", arch_ling3.CHAT_LING3, name, path))
+    b.write(out_path, tok_blob)
+
+
 def convert_qwen35_gguf(g, path, out_path, opt):
     """Qwen3.5 from a GGUF.
 
@@ -3532,6 +3609,8 @@ def detect_arch(cfg):
         return "qwen35"
     if mt == "modernbert":
         return "modernbert"
+    if mt == "bailing_hybrid" or "bailingmoev3" in archs:
+        return "ling3"
     if mt == "cohere_compass":
         # North-Micro-Vision; the older Command R families (cohere, cohere2)
         # are other blocks and are not read as this one
@@ -3599,6 +3678,7 @@ def convert(src_path, out_path, opt):
     return {"llama": convert_llama_hf, "spark": convert_spark_hf,
             "lfm2": convert_lfm2_hf,
             "qwen35": convert_qwen35_hf,
+            "ling3": convert_ling3_hf,
             "cohere": convert_cohere_hf,
             "gemma4": convert_gemma4_hf,
             "modernbert": convert_modernbert_hf,

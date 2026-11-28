@@ -319,6 +319,18 @@ void pn_k_delta_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
                       const float *decay, const float *beta, float qscale,
                       float *out, uint32_t out_stride, float *scratch);
 
+/* The same rule with a decay per key channel (KDA, Ling 3.0): token t's
+ * decay is dk floats at decay + t*decay_stride, and row i of the state is
+ * multiplied by its lane i. backend/kda.h's plain loop is the definition, in
+ * delta_step's orders; neon-dp walks a chunk in column slices to its bits
+ * (tests/kcheck, "kda chunk"). */
+void pn_k_kda_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
+                    const float *q, const float *k, uint32_t qk_stride,
+                    const float *v, uint32_t v_stride,
+                    const float *decay, uint32_t decay_stride,
+                    const float *beta, float qscale,
+                    float *out, uint32_t out_stride, float *scratch);
+
 /* fp32 <-> fp16, bit-identical to the portable versions in pnf.h; widening
  * is exact */
 void     pn_k_store_f16(uint16_t *dst, const float *src, uint32_t n);
@@ -351,5 +363,14 @@ uint32_t pn_k_chunk(uint32_t widest);
  * bytes over this machine's bandwidth; short enough not to spin through the
  * long ones, which on a Pi 5 costs the readers time and every core power. */
 double pn_k_spin_ms(void);
+
+/* Whether a prompt chunk's mixture of experts runs many experts to a pool
+ * round (pn_matmul_experts) or one expert to two rounds (core/moe.c). It is
+ * which costs more on this backend's machines, a pool round or the cache an
+ * expert at a time keeps warm: Ling 3.0's 512-token prefill, batched, on
+ * the M4 Pro (neon-dp, 8 threads) 670 -> 627 tok/s and on Strix Halo (avx2,
+ * 16 threads) 896 -> 972 (backend/neon-dp/CLIMB.md and backend/avx2/CLIMB.md,
+ * Ling 3.0). Bits are the same either way. */
+int pn_k_batch_experts(void);
 
 #endif /* PN_KERNELS_H */

@@ -1332,6 +1332,82 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
     pn_lora_apply(c, out, x, w, T);
 }
 
+/* Several experts of one stacked tensor in one pool round (core/moe.c).
+ * Expert i is rows [ex[i]*rows, (ex[i]+1)*rows) of `stack`; it reads the nc[i]
+ * consecutive columns of x from xc[i] and writes the same count of columns of
+ * out from oc[i], each [rows] wide. x is quantised once for all of them, and
+ * every row is computed by the kernel pn_matmul would have called on the
+ * expert alone, with the same activations, so the bits are pn_matmul's.
+ * Worth it because the experts are small: Ling 3.0 runs nine of 1024 and nine
+ * of 1536 rows a layer per token, and a pool round apiece cost more than the
+ * rows did. */
+typedef struct {
+    pn_ctx *c; float *out; const pn_tensor *w;
+    const uint32_t *ex, *xc, *oc, *nc;
+    uint32_t rows; int panel; pn_deal d;
+} mme_job;
+
+static void mme_worker(void *ud, int idx, int nth) {
+    mme_job *j = ud;
+    pn_ctx *c = j->c;
+    uint32_t rows = j->rows, cols = j->w->cols;
+    size_t rb = pn_row_bytes(j->w->type, cols);
+    void *scratch = (char *)c->kscratch + (size_t)idx * c->kscratch_stride;
+    (void)nth;
+    uint32_t v0, v1;
+    while (pn_deal_take(&j->d, idx, &v0, &v1)) while (v0 < v1) {
+        uint32_t i = v0 / rows, r0 = v0 % rows, r1 = r0 + (v1 - v0);
+        if (r1 > rows) r1 = rows;
+        size_t x0 = j->xc[i];
+        pn_act8 a = { c->xq + x0 * c->xq_stride, c->xqd + x0 * c->xqb_stride,
+                      c->xqs + x0 * c->xqb_stride, c->xq_stride, c->xqb_stride, j->nc[i] };
+        const uint8_t *wd = (const uint8_t *)j->w->data + (size_t)j->ex[i] * rows * rb;
+        float *o = j->out + (size_t)j->oc[i] * rows;
+        if (j->panel)
+            pn_k_gemm_i8_panel(o, rows, r0, r1, wd, rb, j->w->type, cols, &a, scratch);
+        else
+            pn_k_gemm_i8(o, rows, r0, r1, wd, rb, j->w->type, cols, &a, scratch);
+        v0 += r1 - r0;
+    }
+}
+
+/* How many columns of width `cols` the quantised activations hold. */
+size_t pn_act_room(const pn_ctx *c, uint32_t cols) {
+    size_t C = c->chunk, w = c->m->widest;
+    size_t q = C * (w + PN_XQ_PAD) / (cols + PN_XQ_PAD);
+    size_t b = C * (w / PN_QK + 1) / (cols / PN_QK + 1);
+    return q < b ? q : b;
+}
+
+void pn_matmul_experts(pn_ctx *c, float *out, const float *x, uint32_t xT,
+                       const pn_tensor *stack, uint32_t rows,
+                       const uint32_t *ex, const uint32_t *xc, const uint32_t *oc,
+                       const uint32_t *nc, uint32_t n) {
+    /* every expert's activations quantised alike, as each would alone */
+    int same = 1;
+    for (uint32_t i = 0; i < n; i++)
+        same &= pn_k_act_deinterleave(stack->type, nc[i]) == pn_k_act_deinterleave(stack->type, xT);
+    if (!same || !act_prepare(c, x, stack, xT)) {
+        for (uint32_t i = 0; i < n; i++) {
+            pn_tensor v = *stack;
+            v.data = (const uint8_t *)stack->data
+                     + (size_t)ex[i] * rows * pn_row_bytes(stack->type, stack->cols);
+            v.rows = rows; v.name = NULL;
+            pn_act_drop(c);
+            pn_matmul(c, out + (size_t)oc[i] * rows, x + (size_t)xc[i] * stack->cols, &v, nc[i]);
+        }
+        pn_act_drop(c);
+        return;
+    }
+    mme_job j = { .c = c, .out = out, .w = stack, .ex = ex, .xc = xc, .oc = oc, .nc = nc,
+                  .rows = rows, .panel = c->panel_order };
+    uint32_t widest = 0;
+    for (uint32_t i = 0; i < n; i++) widest = pn_max_u32(widest, nc[i]);
+    int nact = widest == 1 ? pn_readers(c->m->main_type) : pn_prompt_threads();
+    pn_deal_init(&j.d, n * rows, pn_k_panel_rows(), nact);
+    pn_pool_run_named(mme_worker, &j, nact, "experts");
+}
+
 /* One column against a list of rows: out[rows[i]] for i < n, each the value
  * pn_matmul would have written there, from the same kernel. The two-stage
  * head (core/head.c) is the caller: it has already decided which few thousand
@@ -2176,7 +2252,6 @@ void pn_l2norm_heads(pn_ctx *c, float *x, uint32_t T, uint32_t n_heads,
  * state at token t is the state after token t-1. That is also why a chunk
  * boundary is invisible: the state simply stays where it is between calls.
  */
-#define PN_MAX_LIN_DIM 256
 
 typedef struct {
     pn_ctx *c;
@@ -2254,6 +2329,83 @@ void pn_gated_delta(pn_ctx *c, uint32_t l, const float *q, const float *k,
         delta_split_job d = { .j = &j };
         pn_deal_init(&d.d, g->lin_v_heads, 1, nact);
         pn_pool_run_named(delta_split, &d, nact, "delta heads");
+    }
+}
+
+/* KDA, Kimi Delta Attention (Ling 3.0): the delta rule above with a decay
+ * per key channel. Per head h and lane i the decay's log is
+ *
+ *     g = lower * sigmoid(A[h] * (f + dt[h*dk + i]))      with A = exp(A_log)
+ *
+ * which keeps it in [lower, 0]: fla's "lower-bound" gate, the form Ling 3.0's
+ * checkpoint asks for (kda_lower_bound -5). The decay exp(g) is written over
+ * f in place - a head writes only its own lanes, so the heads stay
+ * independent - and the recurrence is pn_k_kda_chunk. */
+typedef struct {
+    pn_ctx *c;
+    uint32_t l, T, stride, nh, d, f_stride;
+    const float *q, *k, *v, *b, *A, *dt;
+    float *f, *out, lower;
+} kda_job;
+
+static void kda_heads(void *ud, uint32_t h0, uint32_t h1) {
+    kda_job *j = ud;
+    uint32_t d = j->d, nh = j->nh, st = j->stride;
+    float *base = j->c->kv[j->l].lin;
+    float qscale = 1.0f / sqrtf((float)d);
+    float kv[PN_MAX_LIN_DIM];
+    for (uint32_t h = h0; h < h1; h++) {
+        float *S = base + (size_t)h * d * d;
+        float a = j->A[h];
+        const float *dt = j->dt + (size_t)h * d;
+        for (uint32_t t = 0; t < j->T; t++) {
+            float *f = j->f + (size_t)t * j->f_stride + (size_t)h * d;
+            for (uint32_t i = 0; i < d; i++)
+                f[i] = pn_expf(j->lower * sigmoidf(a * (f[i] + dt[i])));
+        }
+        for (uint32_t t0 = 0; t0 < j->T; t0 += PN_CHUNK) {
+            uint32_t n = j->T - t0 < PN_CHUNK ? j->T - t0 : PN_CHUNK;
+            float beta[PN_CHUNK];
+            for (uint32_t t = 0; t < n; t++)
+                beta[t] = sigmoidf(j->b[(size_t)(t0 + t) * nh + h]);
+            pn_k_kda_chunk(S, d, d, n,
+                           j->q + (size_t)t0 * st + (size_t)h * d,
+                           j->k + (size_t)t0 * st + (size_t)h * d, st,
+                           j->v + (size_t)t0 * st + (size_t)h * d, st,
+                           j->f + (size_t)t0 * j->f_stride + (size_t)h * d, j->f_stride,
+                           beta, qscale,
+                           j->out + ((size_t)t0 * nh + h) * d, nh * d, kv);
+        }
+    }
+}
+
+static void kda_split(void *ud, int idx, int nth) {
+    struct { kda_job *j; pn_deal d; } *s = ud;
+    (void)nth;
+    uint32_t h0, h1;
+    while (pn_deal_take(&s->d, idx, &h0, &h1)) kda_heads(s->j, h0, h1);
+}
+
+void pn_kda(pn_ctx *c, uint32_t l, const float *q, const float *k,
+            const float *v, uint32_t stride, float *f, const float *b,
+            const pn_tensor *A, const pn_tensor *dt, float lower,
+            uint32_t T, float *out) {
+    const pn_layer_geom *g = &c->m->geom[l];
+    if (g->lin_v_dim > PN_MAX_LIN_DIM || g->lin_k_dim != g->lin_v_dim
+        || g->lin_k_heads != g->lin_v_heads)
+        pn_die("layer %u: KDA wants equal key and value heads of at most %u lanes",
+               l, PN_MAX_LIN_DIM);
+    pn_act_drop(c);
+    kda_job j = { c, l, T, stride, g->lin_v_heads, g->lin_k_dim,
+                  g->lin_v_heads * g->lin_k_dim, q, k, v, b,
+                  (const float *)A->data, (const float *)dt->data, f, out, lower };
+    int nact = T == 1 ? pn_readers(c->m->main_type) : pn_prompt_threads();
+    if (nact < 1 || g->lin_v_heads < 2) {
+        kda_heads(&j, 0, g->lin_v_heads);
+    } else {
+        struct { kda_job *j; pn_deal d; } s = { .j = &j };
+        pn_deal_init(&s.d, g->lin_v_heads, 1, nact);
+        pn_pool_run_named(kda_split, &s, nact, "KDA heads");
     }
 }
 
