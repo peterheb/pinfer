@@ -180,6 +180,13 @@ CARDS = {
     "k2-horizon-0.9b": {
         "base": {"temperature": 0.6, "top_p": 0.95},
     },
+    # Ling-3.0-tiny's card, "Quickstart": "The recommended sampling parameters
+    # for Ling-3.0-tiny are temperature=1.0, top_p=0.95, and top_k=20", one set
+    # for thinking and not, as its generation_config.json says too. It names
+    # no penalty, so repeat is transformers' 1.0.
+    "ling3": {
+        "base": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "repeat": 1.0},
+    },
     # Gemma 4's card, "Sampling Parameters": "Use the following standardized
     # sampling configuration across all use cases: temperature=1.0, top_p=0.95,
     # top_k=64", for thinking and not alike. Its generation_config.json says
@@ -315,6 +322,8 @@ def family(arch, chat, name="", shape=None):
         # The 4B and 9B cards have their own row; their widths are 2560 and
         # 4096, the 0.8B's and 2B's 1024 and 2048.
         return "qwen3.5-large" if _width(shape, arch) >= 2560 else "qwen3.5"
+    if arch == "ling3":
+        return "ling3"
     if arch == "spark":
         return "spark-x2.6" if chat == tokblob.CHAT_SPARK26 else "spark"
     if arch == "cohere":

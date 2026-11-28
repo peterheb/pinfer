@@ -2012,6 +2012,79 @@
       }
     },
     {
+      "id": "ling-3.0-tiny",
+      "name": "Ling-3.0-tiny",
+      "family": "Ling",
+      "vendor": "inclusionAI",
+      "parameters": "7.9B",
+      "arch": "ling3",
+      "release_date": "2026-08-10",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "inclusionAI/Ling-3.0-tiny",
+        "vendor_repo": "inclusionAI/Ling-3.0-tiny",
+        "file": "model-*-of-00032.safetensors",
+        "revision": "9a98e35fe1c9ee255f78dd64771c7ae15a799481",
+        "sha256": "9bb303a6dd00e834995ea7be63edbd8558f46dece92bd1c0f8f0eaa57bf39693,1c1ad79385a0ec2a9ee7be3314b829c80040c9f001f9595a75645ca666bb556b,4d01a9623f463083dc79975a809b7517b12126a85a6572d6368076824ba8cf59,4575f56fe8bb9532062fc11eda2321ec19392dc0d3a36a042fcb1a970be89561,ecf2a369a93260d360a5c7a1a1bd71786a97f030e35de59bb92a88976808498f,ccd22ff95a3d10ecb0e0b923c5d8cd47471e0bf380e68fa7c24bf2328b7b89f0,4b0201280c34b6d2602d2167a7661ae4f4d27725584bace09b88e035c5ce9b21,a61e330da0464fb2f50a1415e6352a0f679366d5fe58c8fb3b0c93ec6dcec04a,c4459b350bc325bcefc53a2096e80e8a834fd22d33e5540c61dfd2d7e6dcdb48,b98ac4cace09ec8b28f85ccb308f5a42cc954630eba774c38eded1d79860512e,6a4ddb41133474bc344fc0c4d80c6f762d9de196a51f882fb7079e6336e1b3ca,bd63440d9640fab5e2d8edda678c0086b459dd1705b3b534d1dfb448f95fff33,59586d8ac45397a511a0111255c95ff0473e8f6a0fe2d0528d547f943453d5f3,3fd40d58f7272b0a38dc098ed888921c26f4efefa9ecbcce967f253d2a514eda,df1f857798f12a2798b254a894d042c0d9e07516ec14ed6d5c95aa77c69a9db9,70214d7ffc0ed438ba4504a87dcb2399f081b5833bc75f1791d0a26e206e9b0b,ff24ebf8c9c2608e954f8a9c8558e4e0a2f9f18841e1be0ed73022d04f607740,631b6ffb07fe81a01aee5d9c4ba6cd88a0fc7ab48d1d763b74b6fc1abbb12e7e,e59906f46355f089081a99008ed5633710cc2ac19fda7cfda67a1211eb64509c,8181a52c54d0a4f49e24ceebf2a87856b23cdf01c2425f1ff1913edc04f6d87b,784e6251f7c9acaf0417b1081fe21c12cbea07003b42c95a5190b3e7ea34ca24,dedef14f97ba246fb1696167ec2db8f7a48a16b9f41314a3d8ec5b81b427ee1e,c12c6aaa5f6d18fa19509c14f15fd691b37a4b2256a7e8bc106947c50c331357,453ba0fac8d0bcc1cf29686f44bbc1d96ac637146cffbff8b4afdfe70caf8bd0,242ab0ba19233eb65e5d2cbeb8d577cbceeadc01ffa98beb85d8d4b855f06b56,b64ad179cd994e1c1a6e1f638ba05d1b1d8af0619f2f70dc6af792437823cd61,208264e994d79a7c016f342c57ad7bd737d7b1ddd48ad5ef107d9f8b87eee6c2,c332b5b2190d21411d3864de489dc192c42f1a48869b969c09ccf7a0dc46c75d,292bbc8a22035864018762a389f36d33495737b4530aef69db414809e56964f6,c561e7d76d9bc6422109c47aadc0c73bbb5c2b8b498f6accd7921be7c9ce90b1,9aaf7272165764d0895d2c85e8ad26aff0b26ee155129ccfef0acdbd22908ce7,411913f6502724d0cb94783aec90e0e3788fbd5be8195573a2769be8c41285f4",
+        "url": "https://huggingface.co/inclusionAI/Ling-3.0-tiny",
+        "card": "https://huggingface.co/inclusionAI/Ling-3.0-tiny",
+        "gated": false
+      },
+      "license": {
+        "id": "mit",
+        "name": "MIT",
+        "credit": "inclusionAI",
+        "texts": []
+      },
+      "build": {
+        "file": "ling-3.0-tiny.pnf",
+        "weight_type": "q4_k",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_k --lmhead q6_k --promote v_b,w_down",
+        "size_bytes": 4534245952,
+        "size_mb": 4534.2,
+        "bytes_by_type": {
+          "f32": 22705792,
+          "q4_k": 4298794848,
+          "q6_k": 208979820
+        },
+        "imatrix": null,
+        "payload_sha256": "b0fe27f650522659d74b9c30a7a72e7712ff0917bdac0e8736d35aa0c631581e",
+        "converter": "pinfer-tools 0.2.0 a4edb99",
+        "converted": "2026-11-27",
+        "pinfer_min": "0.2.0",
+        "file_sha256": "3f2b7ee9edb3c74e8e4e06f368d9fa6518f5debac36f08ff7fc54afdfb3c0f2d",
+        "url": "https://models.pinfer.dev/3f2b7ee9edb3/ling-3.0-tiny.pnf",
+        "reason": "q4_k with v_b and w_down at q6_k and the head at q6_k, by task, 2026-11-27. gBench's GSM8K, all 1319 problems (lm-eval's gsm8k_cot, 8-shot as chat turns, greedy, 256 tokens, reasoning off) against pinfer serve on C4D Spot VMs, every arm sharded alike and paired by problem: q8_0 64.97% strict / 83.85% flexible, q6_k 65.28% / 83.62%, q4_k with exp_down also at q6_k 68.31% / 83.93%, this file 67.93% / 83.70%. Against q8_0 on flexible it is -0.15 pt (95% CI -1.59 to +1.28, McNemar p 0.92), and against the 601.6 MB larger four-bit arm -0.23 pt (p 0.81): the smallest arm not worse than q8_0. KL from the bf16 checkpoint over 256 positions (transformers fp32): q8_0 0.0071, q6_k 0.0149, exp_down arm 0.0722, this file 0.0794, plain q4_k 0.0875. Paired nll on WikiText does not decide here: it runs backwards (q6_k -0.56% against q8_0, t -2.77; the exp_down arm -1.79%, t -4.29), in exact float64 arithmetic too, because weight noise flips near-tied expert choices (README, 'Ling-3.0-tiny, where nll runs backwards')."
+      },
+      "geometry": {
+        "layers": 24,
+        "hidden": 1536,
+        "vocab": 157153,
+        "max_seq_len": 131072,
+        "kv_kb_per_token": 72.0
+      },
+      "pi5": null,
+      "pi5_8gb": null,
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "The first mixture of experts pinfer ships: 7.9B parameters, 731.9 MB read per token. BailingMoeV3 (bailing_hybrid): 24 layers, 18 of KDA linear attention (16 heads x 128, a 4-tap conv, a 1 MB fp32 state per layer) and 6 of MLA (every fourth layer; q rank 256, kv rank 512, 192-wide heads with 64 rotated, theta 6e6). Layer 0 is a dense SwiGLU; the rest route each token to 8 of 128 experts (width 512) plus one shared: sigmoid scores with a selection-only bias, 8 groups of which the 4 with the largest top-two sums are kept, weights normalised and scaled by 2.5 (core/moe.c). The converter refuses the config switches the engine does not implement. Vocab 157153 (the checkpoint pads to 157184), no BOS. Template ling3: <role>SYSTEM</role>...<|role_end|> turns, thinking on by default and off per request, tool calls as <tool_call>NAME with <arg_key>/<arg_value> pairs, results merged into one OBSERVATION turn; template-check 30 of 30 in each mode. At 4.5 GB it is for an 8 GB board; not yet measured on a Pi 5 here. Desktop (9950X, avx2): 1063 tok/s prefill, 72.0 tok/s decode.",
+      "sampling": {
+        "defaults": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 20,
+          "presence": 0,
+          "repeat": 1
+        },
+        "thinking": null,
+        "source": "Ling-3.0-tiny's card, 'Quickstart': temperature 1.0, top_p 0.95, top_k 20, one set for thinking and not; generation_config.json says the same. No penalty is named, so the two sit at transformers' neutral values."
+      }
+    },
+    {
       "id": "llama-3.2-1b",
       "name": "Llama-3.2-1B-Instruct",
       "family": "Llama 3.2",

@@ -12344,3 +12344,44 @@ back it fails 14 values on each, first at position 1 of channel 0. The
 same check found the avx2 and neon tails split-dependent in kcheck's own
 builds (their CLIMB.md, the same date), though not in their pinfer
 builds.
+
+# 2026-11-27 — Ling 3.0's kernels as measured on the Mac branch (M4 Pro, pi5-8gb; reported, not re-run here)
+
+The Ling 3.0 work (arch/ling3.c, core/moe.c, the KDA slices, the panel
+tails) was written and measured on a branch built on a copy of the tree,
+then rebased onto main. Its comments cite the numbers below. They were
+reported by the session that took them, with these conditions. **The M4 Pro
+was in use while it measured, so its rows are not quiet-board rows.** Only
+the Pi 5's are (pi5-8gb, gcc 12.2.0, neon-dp, 4 threads, throttled=0x0 on
+every run). M4 Pro: Apple clang 21.0.0, neon-dp, -mcpu=cortex-a76, 8
+threads. File: Ling-3.0-tiny q4_k (`--type q4_k --lmhead q6_k --promote
+exp_down,v_b,w_down`). Method: `PN_BENCH_PP=.. PN_BENCH_TG=.. pinfer bench`,
+the commit before and the commit after built and run alternately.
+
+- **Decode experts in two pool rounds (36ea6fb against 5f04eb1; core/moe.c).**
+  M4 Pro, pp 512 / tg 128, two pairs: decode 149.3, 152.5 -> 198.2, 197.6;
+  prefill 676.6, 694.5 -> 695.8, 692.6. Pi 5, pp 256 / tg 64, two pairs:
+  decode 13.9, 14.0 -> 14.2, 14.2; prefill 87.0, 87.6 -> 88.5, 89.2. The Pi's
+  +2% decode rests on two pairs, which is thin.
+- **A prompt chunk's experts in waves (pn_k_batch_experts; kept off on
+  neon-dp).** M4 Pro, pp 512 / tg 0, one binary switched by environment,
+  three pairs: per-expert 670.3, 652.6, 634.2; waves 626.6, 612.0, 597.7. The
+  waves lost every pair, by 6-7%. A wave-size sweep (128/192/256/400) gave
+  643/620/606/617, inside the noise. Strix Halo's 896 -> 972 is avx2's, in
+  backend/avx2/CLIMB.md ("Ling 3.0's experts on Strix Halo").
+- **The 2- and 3-column panel tails (36ea6fb).** Kernel only: one thread,
+  a bench outside the tree (panelbench.c), best of 7, random q4_k 1024x1536,
+  M4 Pro, a single run each. T=6 116.6 -> 99.6 us, T=2 92.8 -> 80.0 us. The
+  Pi 5 showed the same shape. End to end it is inside the bench's noise.
+- **KDA chunks in column slices (9b65112 against 36ea6fb).** Pi 5, pp 256 /
+  tg 32, three pairs: prefill 88.7, 89.0, 88.6 -> 90.1, 90.1, 89.7 (+1.2%);
+  decode unchanged (one token keeps kda.h's order). A stage timer, not in
+  the tree, put the recurrence at 1584 -> 1480 ms. The prompt's time on the
+  Pi by stage, from the same timer: MoE 59%, KDA projections 17.5%,
+  recurrence 7.3%, conv + l2 norm 3.4%. The gate's two expf, replaced by a
+  constant, changed nothing measurable (1522/1487 against 1585/1577 ms).
+
+None of these went through kcheck-then-measure on a quiet board as the
+hill-climb asks. They stand as the reasons the code has its shape, and the
+Pi 5 rows are the ones to re-measure before any of them decides a further
+change.

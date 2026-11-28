@@ -432,7 +432,7 @@ uint32_t pn_k_chunk(uint32_t widest) {
 double pn_k_spin_ms(void) { return 1.0; }
 
 /* One expert at a time: batching them took the M4 Pro's Ling 3.0 prefill
- * 670 -> 627 tok/s (backend/kernels.h). */
+ * 670 -> 627 tok/s (CLIMB.md, 2026-11-27: three pairs, a busy Mac). */
 int pn_k_batch_experts(void) { return 0; }
 
 /* ------------------------------------------------ activation quantiser -- */

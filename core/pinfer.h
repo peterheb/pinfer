@@ -186,6 +186,13 @@ typedef struct pn_model {
      * pn_bind_cold; NULL when the file has none. */
     const void *cold;
     size_t      cold_size;
+    /* The expert banks of a mixture of experts, which a token reads only in
+     * part: the rows of the experts it routes to, `read` of every `of`
+     * (top_k + shared of n_experts + shared). Every expert stays in memory,
+     * since any token may pick any, but pinfer bench counts a bank at that
+     * share. An arch adds its banks with pn_moe_mark. */
+    struct { const void *data; uint32_t read, of; } sparse[2 * PN_MAX_LAYERS];
+    uint32_t    n_sparse;
     /* The image encoder's tensors (v.*), which the converter writes as one
      * run after the text model's. They are held back the same way until the
      * first image (pn_vision_encode), so a text-only chat never has them in
@@ -974,6 +981,7 @@ void pn_moe(pn_ctx *c, const pn_moe_spec *s, const float *x, uint32_t T, float *
 #define PN_MAX_EXPERTS  512
 #define PN_MAX_EXPGROUP 64
 void pn_moe_validate(const pn_model *m, const pn_moe_spec *s);
+void pn_moe_mark(pn_model *m, const pn_moe_spec *s);  /* its two banks into m->sparse */
 size_t pn_act_room(const pn_ctx *c, uint32_t cols);
 void pn_matmul_experts(pn_ctx *c, float *out, const float *x, uint32_t xT,
                        const pn_tensor *stack, uint32_t rows,

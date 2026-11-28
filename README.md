@@ -21,7 +21,7 @@ and produces a `.pnf`, which the engine mmaps and uses in place.
 
 | | |
 |---|---|
-| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2, Aion), `spark` (Spark-X2.5, Spark-X2.6), `lfm2` (LFM2 / LFM2.5, LFM2.5-VL, LFM3, LFM3-VL), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E4B, EmbeddingGemma 2's text encoder), `cohere` (North-Micro-Vision) |
+| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2, Aion), `spark` (Spark-X2.5, Spark-X2.6), `lfm2` (LFM2 / LFM2.5, LFM2.5-VL, LFM3, LFM3-VL), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E4B, EmbeddingGemma 2's text encoder), `cohere` (North-Micro-Vision), `ling3` (Ling-3.0-tiny) |
 | backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `avx2` (x86-64 with AVX2 + FMA), `ref` (scalar C, any POSIX host) |
 | weight types | `q4_0`, `q4_1`, `q4_k`, `q6_k`, `q8_0`, `f32` |
 
@@ -888,6 +888,7 @@ formats read at two cores is not the instrument it was.
 | Ryzen 9 9950X | `avx2` | LFM3-1.7B q4_k+im | 1591 tok/s | 56.4 tok/s |
 | Ryzen 9 9950X | `avx2` | Aion-1.0-Instruct-2.3B q6_k+im | 1006 tok/s | 32.8 tok/s |
 | Ryzen 9 9950X | `avx2` | LFM3-VL-2B, q6_k with three classes at q4_k, +im | 1506 tok/s | 52.6 tok/s |
+| Ryzen 9 9950X | `avx2` | Ling-3.0-tiny, q4_k with v_b/w_down at q6_k (7.9B, 8 of 128 experts) | 1063 tok/s | 72.0 tok/s |
 
 The first three Ryzen rows are 2026-10-22 on tree `1984b5c` (`pinfer bench -t 16 --draft 0`,
 one warm-up then seven `--no-warm` runs, medians; prefill ranges within 3% of
@@ -909,7 +910,14 @@ Those were the `q4_k`+im file Aion shipped as first. The row is now the
 `q6_k`+im file that replaced it, 2026-11-24 on tree `409f1d2` (the engine
 of `fb5e390`), the same protocol on a quiet box (load 0.1 at the start):
 prefill 1006 tok/s, 2.1% under to 0.5% over the median, decode 32.8,
-3.4% under to 0.9% over, 35.1 tok/s through the two-stage head. Prefill is about twice the 2026-10-03 rows (1516, 1165
+3.4% under to 0.9% over, 35.1 tok/s through the two-stage head. Ling's row
+is 2026-11-27 on tree `a4edb99`, the same protocol: prefill 1.1% under to
+3.5% over the median, decode 3.2% under to 3.9% over. It reads 731.9 MB
+a token, the 9 experts it routes to and not all 129 (`pinfer bench` counts
+an expert bank at that share), so decode moves 52.7 GB/s, 86% of the box's
+61. The rest is mostly the 18 MB of linear-attention state, read and
+written back each token (`backend/avx2/CLIMB.md`, "Ling 3.0's decode on
+the desktop"). Prefill is about twice the 2026-10-03 rows (1516, 1165
 and 706 tok/s) with decode level. Two steps account for most of it: `VPDPBUSD`
 picked at startup (15-23% here, see the VNNI paragraph under the backends)
 and, on a CPU with AVX512-VNNI, a sixteen-row zmm prompt panel (21-38% by
@@ -999,6 +1007,7 @@ actually grows:
 | Gemma 4 E4B | 16.0 KB | 42 layers, 35 of them rings and the last 18 sharing; four full-attention layers of two 512-wide KV heads grow |
 | North-Micro-Vision | 28.0 KB | 28 layers, 21 of them 4096-position rings (336 MiB once full, committed as it fills); the 7 full-attention layers grow |
 | Aion-1.0-Instruct-2.3B | 28.0 KB | 28 layers, 21 of them 2048-position rings (168 MiB once full); the 7 full-attention layers grow |
+| Ling-3.0-tiny | 72.0 KB | 24 layers, 18 of them linear attention with a fixed 1 MB state each (18 MB in all); the 6 MLA layers grow |
 
 At 8k of context MiniCPM5-1B's cache is 197 MB on top of its weights and
 LFM2.5's is 98 MB, while Spark's sliding layers stop counting after 512
@@ -1093,7 +1102,7 @@ recipe. The card asks for no penalty; the engine was adding one. Since
 vLLM apply when nobody asks, so what every card's numbers were measured
 under), and it reaches only a file from before that date that carries no
 `gen.repeat`. A penalty applies where a card asks for one: LFM2.5's 1.05,
-the 2.6B's 1.1, and LFM3's and LFM3-VL's 1.1. The thirty-seven chat files as
+the 2.6B's 1.1, and LFM3's and LFM3-VL's 1.1. The thirty-eight chat files as
 they ship, read back with `pinfer info`; `·` is a value the card does not
 name and the engine leaves off, and the last column says where the numbers
 came from:
@@ -1119,6 +1128,7 @@ came from:
 | lfm2.5-vl-450m | 0.1 | · | · | 0.15 | 0 | 1.05 | same | card, 'Generation parameters', text |
 | lfm3-1.7b | 0.1 | · | 50 | · | 0 | 1.1 | same | card, 'Sampling parameters', General row |
 | lfm3-vl-2b | 0.1 | · | 50 | · | 0 | 1.1 | same | card, 'Sampling parameters' |
+| ling-3.0-tiny | 1 | 0.95 | 20 | · | 0 | 1 | same | card, 'Quickstart'; generation_config the same |
 | llama-3.2-1b | 0.6 | 0.9 | · | · | 0 | 1 | same | generation_config.json |
 | llama-3.2-3b | 0.6 | 0.9 | · | · | 0 | 1 | same | generation_config.json |
 | minicpm5-1b | 0.7 | 0.95 | · | · | 0 | 1 | temp 0.9, top_p 0.95 | card's sampling table |
@@ -5710,6 +5720,7 @@ measured, the smaller taken wherever it costs under about 3%:
 | LFM3-1.7B | new, 2026-10-28 | **`q4_k`+im 1147.9** | +2.53% vs f32, over 45056 positions | 16.78 | `q6_k`+im 1425.5, +0.25%; the vendor's QAD-Q4_0 1047.6, +4.96% ([below](#lfm3-17b-where-the-vendors-qad-file-is-not-the-one-to-repack)) |
 | LFM3-VL-2B | new, 2026-10-28 | **`q6_k`, `w_gate`, `conv_in` and `wq` at `q4_k`, +im, 1475.7** (202 MB of it the tower) | +2.14% vs f32 text, after a picture | 8.10 | `q6_k` 1627.1, +0.49%; `q4_k`+im 1349.5, +5.01% ([above](#lfm3-vl-2b-measured-on-what-it-is-for)) |
 | Aion-1.0-Instruct-2.3B | `q4_k`+im 1534.6, −0.47% (t −4.45), the ladder's pick, 2026-11-23 | **`q6_k`+im 1882.8**, on GSM8K | −1.68% vs f32, over 44843 positions | −19.42 | the `q4_k`+im it replaced: 4.9 points worse on GSM8K strict and 2.8 worse on flexible; `q4_1` 1615.0, +11.38% ([below](#aion-10-instruct-23b-where-the-k-quants-read-better-than-the-checkpoint-and-gsm8k-picks-q6_k)) |
+| Ling-3.0-tiny | new, 2026-11-27 | **`q4_k`, `v_b`/`w_down` and head at `q6_k`, 4534.2**, on GSM8K | −0.02% vs `q8_0` (nll runs backwards here) | −0.05 | `q6_k` 6504.5 and `q4_k` with `exp_down` at `q6_k` 5135.8: level on GSM8K flexible ([below](#ling-30-tiny-where-nll-runs-backwards-and-gsm8k-picks-q4_k)) |
 
 "+im" is the importance matrix, and it reached every llama-arch model up to
 SmolLM3-3B: all of them under 2.5% at 4.5 bits, each smaller than the promoted
@@ -5937,6 +5948,72 @@ for `q4_k`+im. The nll ladder's choice stays in the record above. The file
 is this table's arm, retagged with the sample app's sampling set (payload
 `51a57b32b982736f` unchanged). The engine (`PN_NO_I8=1`) matches the float64
 reference on it to 9.3e-3 over the 3001 positions, argmax 3001 of 3001.
+
+### Ling-3.0-tiny, where nll runs backwards and GSM8K picks `q4_k`
+
+Ling-3.0-tiny (inclusionAI, MIT, revision `9a98e35`) is the first
+mixture-of-experts file pinfer ships, 7.9B parameters of which about 0.8B
+are read per token. It has 24 layers: 18 of linear attention (KDA, a 1 MB
+fp32 state per layer that never grows) and 6 of MLA (every fourth layer,
+72 KB of cache per token in all). Every layer but the first routes each
+token to 8 of 128 experts plus a shared one: sigmoid scores, a bias that
+only selects, 8 groups of which the 4 with the largest two-score sums
+stay, and the chosen weights scaled by 2.5 (`core/moe.c`).
+
+**The engine.** With `PN_NO_I8=1` on the `q8_0` file, per-token nll
+matches a float64 reference of the same weights to under 2.3e-3 until
+position 135. There the 8th and 9th expert scores of layer 4 differ by
+1.7e-6, against a median closest margin of 1.8e-4 per position, and the
+two choose differently from then on. transformers' fp32 modeling code
+matches the same float64 reference to 1e-4 nats per token. The routing's
+near-ties also explain why int8 activations, and `ref` beside `avx2`,
+move single tokens by 0.08 to 0.12 nats here, far more than on a dense
+model. Averaged over WikiText's 16k positions, int8 against fp32 is t
+−0.75.
+
+**Why nll cannot pick this file's quant.** Paired against `q8_0` over
+WikiText, `q6_k` reads −0.56% (t −2.77) and `q4_k` with `exp_down`,
+`v_b` and `w_down` at `q6_k` reads −1.79% (t −4.29). The ladder runs
+backwards, and it does so in exact arithmetic too, so it is the model
+and not the kernels: weight noise flips near-tied expert choices, and
+on prose the model was not tuned for, the flips happen to score better.
+The converter is not the cause either: every `q8_0` matrix is within
+0.53 to 0.61% (relative RMS) of its bf16 source. KL from the bf16
+checkpoint does grow with the noise (256 positions, transformers fp32
+as the reference):
+
+| file | MB | KL mean | top-1 agrees |
+|---|---|---|---|
+| `q8_0` | 8417.1 | 0.0071 | 97.7% |
+| `q6_k` | 6504.5 | 0.0149 | 94.1% |
+| `q4_k`, `exp_down`/`v_b`/`w_down` at `q6_k` | 5135.8 | 0.0722 | 89.5% |
+| **`q4_k`, `v_b`/`w_down` at `q6_k`** | **4534.2** | 0.0794 | 87.1% |
+| `q4_k` | 4532.6 | 0.0875 | 84.8% |
+
+**GSM8K decides.** All 1319 problems, gBench's `gsm8k_cot` (8-shot as
+chat turns, greedy, 256 tokens, reasoning off), on C4D Spot VMs, every
+arm sharded the same way three ways and paired by problem:
+
+| file | strict | flexible | vs `q8_0`, flexible |
+|---|---|---|---|
+| `q8_0` | 64.97% | 83.85% | |
+| `q6_k` | 65.28% | 83.62% | −0.23 pt, CI −1.51 to +1.05, p 0.82 |
+| `q4_k`, `exp_down` too | 68.31% | 83.93% | +0.08 pt, CI −1.37 to +1.52, p 1 |
+| **`q4_k`, `v_b`/`w_down`** | 67.93% | 83.70% | −0.15 pt, CI −1.59 to +1.28, p 0.92 |
+
+No arm is worse than `q8_0` on flexible. The two four-bit arms read
+about 3 points higher on strict (p 4e-4 and 7e-5), which counts only
+answers in the exact "The answer is N." form, so it measures format
+rather than arithmetic. The two four-bit files are level with each
+other (flexible −0.23 pt, p 0.81), so the extra 601.6 MB for `exp_down`
+at `q6_k` buys nothing measurable.
+
+**Ling ships as `q4_k` with `v_b` and `w_down` at `q6_k` and the head at
+`q6_k`, 4534.2 MB** (`convert --type q4_k --lmhead q6_k --promote
+v_b,w_down`), from 2026-11-27: the smallest arm not worse than `q8_0`.
+At 4.5 GB it is for an 8 GB board. `make check` runs it through the
+tool-call tier (28 forced calls, all valid), the template check and
+tokcheck.
 
 ### The fold and the K-quants: a bug the first fleet run found
 
@@ -6548,6 +6625,9 @@ licence it found on the model card into the file's metadata table, and
 - **Aion-1.0-Instruct-2.3B** is MIT, Copyright (c) Microsoft Corporation;
   the notice is to travel with copies (`docs/model-licenses/aion-mit.txt`,
   the checkpoint's `LICENSE`).
+- **Ling-3.0-tiny** is MIT by its card, which has no licence file and no
+  copyright line to quote; the file's metadata carries the licence and
+  credits inclusionAI.
 - **MiMo-V2.6-Distill-Qwen-9B** is MIT: Xiaomi's fine-tune of Qwen3.5-9B,
   published under its own licence rather than the base model's. The notice
   travels in the file's metadata like every other.

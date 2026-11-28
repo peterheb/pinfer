@@ -2974,3 +2974,56 @@ eight columns the pack, not the tail, was the cost here, and after P1 the
 tail is a few percent of a short expert. End to end, nine alternating
 rounds, PP 512, prefill median 1001.4 (991.1-1014.1) -> 999.0
 (990.2-1007.9): inside the spread. Reverted.
+
+## Ling 3.0's decode on the desktop — 2026-11-27
+
+Board: the desktop 9950X (Zen 5, 16 cores, WSL2, gcc 15, avx2 object),
+branch ling3. File: Ling-3.0-tiny q4_k-r (`--type q4_k --lmhead q6_k
+--promote exp_down,v_b,w_down`, 5.13 GB). `pinfer bench --no-warm`, PP 512 /
+TG 64, five runs. membw 61 GB/s.
+
+Baseline: prefill 999.2 / 1013.4 / 1015.3 / 1016.7 / 1021.1 tok/s (median
+1015.3), decode 66.8 / 68.9 / 68.9 / 69.0 / 71.0 (median 68.9). A token reads
+774 MB (the 8 routed experts + the shared one per MoE layer, not bench's
+"4996 MB", which counts all 129), so the decode ceiling is 79 tok/s and the
+baseline is 87% of it.
+
+Where a decode token goes, from a stage timer around ling3_layer_fwd (not
+committed; two runs, 197 steps each): KDA 3.95-4.03 ms, MoE 5.93-6.05 ms, MLA
+0.79-0.83 ms, norms and adds 0.29 ms, the rest (the q6_k head, 198 MB, and
+sampling) about 3 ms. Against bandwidth alone: the MoE's 14.6 MB a layer
+would take 0.24 ms and takes 0.26 (92%); a KDA layer's ~10.6 MB of
+projections would take 0.17 ms and takes 0.22 (77%), the recurrence over a
+1 MB fp32 state being the difference.
+
+**D1 (hypothesis).** One token goes through kda_slice as a chunk does: the
+state in 32-column slices that stay in L1 for both passes (a head's state is
+64 KB, Zen 5's L1d 48 KB) and kv/out in registers, rather than kda.h's two
+full passes with kv in memory. Same operations, same order per element, so
+the same bits.
+
+D1, measured: kcheck 0 failures (T=1 bit-identical to ref). Decode 70.1 /
+70.5 / 70.6 / 71.1 / 71.1 (median 70.6) against 66.8-71.0 (68.9): inside the
+spread. Prefill 1016.5-1057.3 (median 1025.1), also inside its spread. The
+stage timer put KDA at 4.17 ms a token against 3.95-4.03 before, so the
+recurrence was not where the KDA layer's time goes. **Rejected.**
+
+Inside a KDA layer (the same timer, two runs): its input matmuls (qkv, f,
+b, z) take 2.69-2.79 ms a token and its output matmul 0.55-0.58, both at
+bandwidth for their 8.9 and 1.8 MB a layer. The small ops (conv, l2 norm,
+recurrence, head norm, gate) take 0.78-0.81 ms a token, 43 us a layer. At
+one token the norm (2,048 units), gate (2,320) and l2 norm (4,096) are under
+PN_PAR_MIN and already run inline, so folding them into the recurrence's
+head jobs (**D2**) would save no barrier; not built. The likelier cost is the
+state: 1 MB of fp32 a layer, 18 MB over the 18 KDA layers, evicted from L3 by
+the 774 MB of weights each token streams, so read and written back from DRAM
+every token, 36 MB, about 0.6 ms at 61 GB/s. Counting it, the ceiling is
+about 75 tok/s and decode is at 93% of it. Less state traffic would mean a
+narrower state, which changes the arithmetic: a model decision, not this
+file's.
+
+**Waves on the 9950X.** pn_k_batch_experts' choice (1, waves) came from
+Strix Halo. Here, two binaries alternated five rounds, PP 512: waves 1035.8 /
+1018.0 / 1042.3 / 944.5 / 1037.6, one expert at a time 927.1 / 905.2 / 909.0
+/ 749.1 / 901.5 (the fourth round dipped for both). Waves win every pair,
+median 1035.8 against 905.2 (+14%). Kept as it is.

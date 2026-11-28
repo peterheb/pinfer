@@ -369,7 +369,8 @@ double pn_k_spin_ms(void);
  * which costs more on this backend's machines, a pool round or the cache an
  * expert at a time keeps warm: Ling 3.0's 512-token prefill, batched, on
  * the M4 Pro (neon-dp, 8 threads) 670 -> 627 tok/s and on Strix Halo (avx2,
- * 16 threads) 896 -> 972. Bits are the same either way. */
+ * 16 threads) 896 -> 972 (backend/neon-dp/CLIMB.md and backend/avx2/CLIMB.md,
+ * Ling 3.0). Bits are the same either way. */
 int pn_k_batch_experts(void);
 
 #endif /* PN_KERNELS_H */

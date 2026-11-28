@@ -21,7 +21,8 @@
  * then every expert's down rows against its own SwiGLU output. Ling 3.0's
  * experts are 1024 and 1536 rows, and eighteen rounds a layer cost more than
  * the rows: decode 150 -> 198 tok/s on the M4 Pro, 13.9 -> 14.2 on a Pi 5,
- * where the memory system is already the limit. A chunk of T tokens is
+ * where the memory system is already the limit (backend/neon-dp/CLIMB.md,
+ * 2026-11-27). A chunk of T tokens is
  * grouped by expert instead: an expert's tokens are gathered into
  * consecutive rows, so each expert is one matmul over all the columns that
  * chose it, and the result is scattered back weighted. Both paths add an
@@ -235,5 +236,16 @@ void pn_moe(pn_ctx *c, const pn_moe_spec *s, const float *x, uint32_t T, float *
         pn_act_drop(c);
         pn_matmul(c, y, gx, &dn, n);
         scatter(out, y, tok + base, wt + base, n, H);
+    }
+}
+
+void pn_moe_mark(pn_model *m, const pn_moe_spec *s) {
+    const void *bank[2] = { s->gu->data, s->down->data };
+    for (int i = 0; i < 2; i++) {
+        if (m->n_sparse == sizeof m->sparse / sizeof m->sparse[0])
+            pn_die("moe: more expert banks than %u layers hold", PN_MAX_LAYERS);
+        m->sparse[m->n_sparse].data = bank[i];
+        m->sparse[m->n_sparse].read = s->top_k + s->shared;
+        m->sparse[m->n_sparse++].of = s->n_experts + s->shared;
     }
 }

@@ -144,6 +144,7 @@ static void ling3_bind(pn_model *m) {
                 .topk_group = pn_param_u32(m, "topk_group"),
                 .dim = F, .shared = 1, .scale = pn_param_f32(m, "routed_scale") };
             pn_moe_validate(m, &L[l].moe);
+            pn_moe_mark(m, &L[l].moe);
         }
     }
     /* Every width a chunk's scratch row holds: the KDA qkv projection is the
