@@ -2938,8 +2938,20 @@ static int cmd_decide(int argc, char **argv) {
 
 /* ---------------------------------------------------------------- main -- */
 
+/* Started on the wrong build, the engine still runs, just slowly, and
+ * nothing else would say why: on a Snapdragon 7c (armlet, 2026-11-28,
+ * qwen3.5-0.8b, `bench --draft 0`, two runs each) the x64 .exe under
+ * Windows' emulation read 23.3 tok/s prefill and 8.3 decode, the arm64 .exe
+ * 108 and 17.3. */
+static void warn_if_emulated(void) {
+    const char *native = pn_os_emulated_on();
+    if (native)
+        fprintf(stderr, "pinfer: warning: detected CPU emulation, use an %s build for higher performance\n", native);
+}
+
 int main(int argc, char **argv) {
     pn_console_init();
+    warn_if_emulated();
     if (argc < 2) usage();
     if (!strcmp(argv[1], "serve"))    return pn_serve_main(argc - 1, argv + 1);
     if (!strcmp(argv[1], "bench"))    return cmd_bench(argc - 2, argv + 2);

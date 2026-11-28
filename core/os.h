@@ -44,6 +44,11 @@ int   pn_os_cpu_now(void);
 /* Bytes of RAM the system could hand out now without swapping, page cache
  * it would drop included (Linux's MemAvailable); 0 when it will not say. */
 size_t pn_os_mem_available(void);
+/* The name of the CPU's own architecture when this build runs on it under
+ * emulation (Windows' Prism or macOS's Rosetta running the x64 build on an
+ * arm64 CPU), so the user can be told a native build exists; NULL when the
+ * build is native, or where the OS will not say. */
+const char *pn_os_emulated_on(void);
 
 /* The terminal. */
 void  pn_console_init(void);    /* bytes in and out untranslated, UTF-8 */

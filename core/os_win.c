@@ -204,6 +204,20 @@ size_t pn_os_mem_available(void) {
     return GlobalMemoryStatusEx(&ms) ? (size_t)ms.ullAvailPhys : 0;
 }
 
+/* An x64 process on an arm64 CPU is not WOW64 by the old definition, so
+ * IsWow64Process says no; IsWow64Process2 names the native machine either
+ * way. It came with Windows 10 1709, and it is looked up rather than linked
+ * so the .exe still starts on a Windows older than that. */
+const char *pn_os_emulated_on(void) {
+#if defined(__x86_64__)
+    typedef BOOL (WINAPI *wow64_2)(HANDLE, USHORT *, USHORT *);
+    wow64_2 f = (wow64_2)(void (*)(void))GetProcAddress(GetModuleHandleA("kernel32.dll"), "IsWow64Process2");
+    USHORT proc, native;
+    if (f && f(GetCurrentProcess(), &proc, &native) && native == IMAGE_FILE_MACHINE_ARM64) return "arm64";
+#endif
+    return NULL;
+}
+
 /* ------------------------------------------------------------ terminal -- */
 
 const char *pn_eof_key = "Ctrl-Z";

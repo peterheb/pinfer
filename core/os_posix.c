@@ -208,6 +208,19 @@ void pn_os_yield(void) { sched_yield(); }
  * every Mac number in README was taken without one. */
 void pn_os_user_initiated(void) {}
 
+/* Rosetta answers sysctl.proc_translated with 1 in a translated process,
+ * and the name is unknown everywhere else. Linux has no such question:
+ * FEX, box64 and qemu-user each describe the CPU in their own way, so
+ * nothing is said there. */
+const char *pn_os_emulated_on(void) {
+#if defined(__APPLE__) && defined(__x86_64__)
+    int t = 0;
+    size_t n = sizeof t;
+    if (sysctlbyname("sysctl.proc_translated", &t, &n, NULL, 0) == 0 && t == 1) return "arm64";
+#endif
+    return NULL;
+}
+
 int pn_os_pin_self(int cpu) {
 #ifdef __linux__
     cpu_set_t set;
