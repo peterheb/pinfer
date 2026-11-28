@@ -152,6 +152,24 @@ def serve_parts(s, name):
         report("%s 200 for %s" % (name, what), None if code == 200 else "%d %s" % (code, body[:200]))
 
 
+def think_switch(s, name):
+    """enable_thinking at the top level and inside chat_template_kwargs (how
+    vLLM and SGLang clients send it) render the same prompt; on a file whose
+    template has a switch, on renders a different prompt from off."""
+    mode = json.loads(urllib.request.urlopen(s.url + "/v1/models", timeout=10).read())["data"][0]["pinfer"]["reasoning"]
+    n = {}
+    for what, extra in (("off", {}), ("top", {"enable_thinking": True}),
+                        ("kwargs", {"chat_template_kwargs": {"enable_thinking": True}}),
+                        ("top wins", {"enable_thinking": False, "chat_template_kwargs": {"enable_thinking": True}})):
+        code, body = s.post(dict({"messages": user(TEXT), "max_tokens": 1}, **extra))
+        n[what] = json.loads(body)["usage"]["prompt_tokens"] if code == 200 else None
+    report("%s chat_template_kwargs.enable_thinking renders as enable_thinking" % name,
+           None if n["kwargs"] is not None and n["kwargs"] == n["top"] and n["top wins"] == n["off"] else repr(n))
+    if mode == "switch":
+        report("%s thinking on renders a different prompt" % name,
+               None if n["top"] != n["off"] else repr(n))
+
+
 def text_only(s, name):
     png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
     big = png + "A" * (3 << 19)               # 1.5 MB of base64 after a real PNG
@@ -206,6 +224,7 @@ def main():
         s = Server(pinfer, model)
         try:
             serve_parts(s, name)
+            think_switch(s, name)
             if i == 0:
                 text_only(s, name)
                 hangup(s, name)

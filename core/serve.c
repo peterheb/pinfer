@@ -354,6 +354,14 @@ static void req_parse(pn_json_doc *d, pn_json_node *root, const server *sv, req 
     r->stream      = (int)pn_json_num(d, root, "stream", 0);
     r->echo        = (int)pn_json_num(d, root, "echo", 0);
     r->thinking    = (int)pn_json_num(d, root, "enable_thinking", 0);
+    /* vLLM and SGLang take the switch inside chat_template_kwargs, the
+     * template's own argument, and the clients written against them (gBench
+     * among them) send it only there. Either spelling turns thinking on or
+     * off; when both are sent the top-level one wins. */
+    pn_json_node *ctk = pn_json_get(d, root, "chat_template_kwargs");
+    int ctk_think = ctk && ctk->kind == PNJ_OBJ && named_num(d, ctk, "enable_thinking");
+    if (ctk_think && !named_num(d, root, "enable_thinking"))
+        r->thinking = (int)pn_json_num(d, ctk, "enable_thinking", 0);
     r->full_logits = (int)pn_json_num(d, root, "full_logits", 0);
     /* absent means the remaining context, which is what -1 asks pn_gen for.
      * OpenAI renamed max_tokens to max_completion_tokens in 2024 and every
@@ -421,7 +429,7 @@ static void req_parse(pn_json_doc *d, pn_json_node *root, const server *sv, req 
      * always null - so any effort but the two "off" spellings turns it on,
      * and an explicit enable_thinking still wins. */
     if (r->effort && strcmp(r->effort, "none") && strcmp(r->effort, "minimal")
-        && !pn_json_get(d, root, "enable_thinking"))
+        && !pn_json_get(d, root, "enable_thinking") && !ctk_think)
         r->thinking = 1;
     /* past this many reasoning tokens the block is closed for the model */
     r->think_budget = (int)pn_json_num(d, root, "think_budget", 0);
