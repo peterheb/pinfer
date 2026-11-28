@@ -105,7 +105,7 @@ ZERO_CENTRED = frozenset(("attn_norm", "ffn_norm", "final_norm",
                           "q_norm", "k_norm"))
 
 # Transforms an entry may ask of its source.
-X_PLUS1 = "plus1"       # w -> w + 1        (zero-centred RMSNorm)
+X_PLUS1 = "plus1"       # w -> w + 1        (zero-centered RMSNorm)
 X_NEGEXP = "negexp"     # w -> -exp(w)      (A_log)
 X_DEINT_Q = "deint_q"   # the q rows of the interleaved q_proj
 X_DEINT_G = "deint_gate"  # the gate rows of the same
@@ -301,7 +301,7 @@ def _entries(N, g, padded, folded):
                   Entry("l%d.lin_A" % l, b + N["lin_A"], F32,
                         (1, g["lin_v_heads"]), negexp),
                   Entry("l%d.lin_dt" % l, b + N["lin_dt"], F32, (1, g["lin_v_heads"])),
-                  # the one norm that is not zero-centred
+                  # the one norm that is not zero-centered
                   Entry("l%d.lin_norm" % l, b + N["lin_norm"], F32, (1, g["lin_v_dim"])),
                   Entry("l%d.lin_out" % l, b + N["lin_out"], MATRIX, (hidden, val_dim))]
         e += [Entry("l%d.ffn_norm" % l, b + N["ffn_norm"], F32, (1, hidden), plus1),

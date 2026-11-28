@@ -142,7 +142,7 @@ static int classify(pn_think *t, int32_t tok) {
     return PN_TOK_THINK;
 }
 
-/* Tokenise one piece of the closing text and append it with its kind. */
+/* Tokenize one piece of the closing text and append it with its kind. */
 static void force_append(pn_think *t, pn_tokenizer *tk, const char *text, int kind) {
     if (!text || !*text) return;
     int32_t buf[256];

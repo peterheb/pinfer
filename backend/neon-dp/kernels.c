@@ -32,10 +32,10 @@
  * arithmetic for the same bytes - takes all of it. backend/neon-dp/CLIMB.md
  * has the tables and the hazards that invalidate a measurement on this board.
  *
- * Both operands of the heavy matmuls are block-quantised with a per-32 scale:
+ * Both operands of the heavy matmuls are block-quantized with a per-32 scale:
  *      w[i] = wq[i]*wd + wm          x[i] = xq[i]*xd
  *      dot  = wd*xd*SDOT(wq,xq) + wm*(xd*sum(xq))
- * so the caller hands over the activation scale and the dequantised block sum
+ * so the caller hands over the activation scale and the dequantized block sum
  * alongside the int8 quants, and no weight is ever widened to float.
  *
  * The Makefile builds this backend with -ffp-contract=off, so a multiply and
@@ -46,7 +46,7 @@
  * where their C libraries do, at every thread count tried (CLIMB.md,
  * 2026-10-27). That puts one rule on this file. A scalar tail beside a
  * vfmaq body writes its product and sum as fmaf. Otherwise the elements in
- * the tail round differently from their neighbours, and where a thread's
+ * the tail round differently from their neighbors, and where a thread's
  * share ends moves which elements those are.
  *
  * On inline asm in here. This backend targets a handful of known cores, so the
@@ -57,7 +57,7 @@
  * loop and no memory system, and keep it only if the asm wins there. That is
  * how PN_PANEL_SDOT4 below got in - 17.65 against 15.62 MAC/cycle for the same
  * instructions in a different order, which no source spelling and no
- * optimisation flag could reach. And price it against the block the kernel
+ * optimization flag could reach. And price it against the block the kernel
  * really has: that pair was first quoted as 17.17/15.43, measured on a block
  * two FCVTLs out of date, which understated it.
  *
@@ -248,7 +248,7 @@ void pn_k_swiglu(float *a, const float *b, uint32_t n) {
  * above z = 1, about twice the work. Through gelu the error is scaled by
  * x/2: pn_k_geglu is at most 2.7e-7 of |x| from ref's answer on the Pi's
  * glibc, for every float x - four orders under the int8 step the w_down
- * quantiser rounds it to next - and the paired nll on both Spark files is
+ * quantizer rounds it to next - and the paired nll on both Spark files is
  * the gate (t in CLIMB.md).
  */
 static inline float32x4_t erf4(float32x4_t z) {
@@ -435,7 +435,7 @@ double pn_k_spin_ms(void) { return 1.0; }
  * 670 -> 627 tok/s (CLIMB.md, 2026-11-27: three pairs, a busy Mac). */
 int pn_k_batch_experts(void) { return 0; }
 
-/* ------------------------------------------------ activation quantiser -- */
+/* ------------------------------------------------ activation quantizer -- */
 
 /* Chunks up to this wide skip the prefill panel for the verify-chunk kernel
  * further down, which is also what decides the activation order. It was 8
@@ -507,7 +507,7 @@ int pn_k_act_deinterleave(uint32_t type, uint32_t T) {
     return type == PN_Q4_1 && T <= PN_SMALL_T;
 }
 
-/* symmetric int8 quantisation of one activation row, per 32-value block */
+/* symmetric int8 quantization of one activation row, per 32-value block */
 void pn_k_quantize_row_i8(const float *x, int8_t *q, float *d, float *sum,
                           uint32_t n, int deinterleave) {
     uint32_t nb = n / PN_QK;
@@ -666,9 +666,9 @@ static inline float32x4_t pn_cvt_bias(uint32x4_t v, float32x4_t k) {
 }
 
 /* dot of a plain int8 row (q8_0 weights, or an unpacked q4_1 row) against a
- * pre-quantised int8 activation. `wm` is the q4_1 per-block min, NULL for
+ * pre-quantized int8 activation. `wm` is the q4_1 per-block min, NULL for
  * q8_0; has_min is a compile-time constant at every call site so the branch
- * folds away and the two variants specialise cleanly. */
+ * folds away and the two variants specialize cleanly. */
 static inline float pn_dot_i8(const int8_t *w, const uint16_t *wd,
                               const uint16_t *wm, int has_min, uint32_t nb,
                               const int8_t *a, const float *xd, const float *xs) {
@@ -2169,7 +2169,7 @@ static void pack_q4k_panel(int8_t *pq, float *pd, float *pm,
  * understated the order. See CLIMB.md, "The panel table re-based".)
  * Source order cannot ask for it: column at a time,
  * dot-then-epilogue and round robin all compile to a byte-identical inner
- * loop, and none of sixty optimisation flags moves it either.
+ * loop, and none of sixty optimization flags moves it either.
  *
  * Which compilers want it is measured, not guessed:
  *
@@ -2177,7 +2177,7 @@ static void pack_q4k_panel(int8_t *pq, float *pd, float *pm,
  *               +4.15% of prefill on minicpm5-1b and on spark-4b, 11/11
  *               rounds, and a gcc 14 build then scores what a gcc 12 one does
  *   gcc 12.4    already emit this order. Forcing the asm on them costs
- *   gcc 13.3    1.8-2.2% of prefill, because it materialises all eight
+ *   gcc 13.3    1.8-2.2% of prefill, because it materializes all eight
  *               activation vectors before the block where they schedule four
  *               of them inside it. They keep PN_PANEL_COL, and get exactly
  *               the object file this tree built before - checked byte for
@@ -2510,7 +2510,7 @@ static void panel_gemm_q8(float *out, uint32_t out_stride, uint32_t r0, uint32_t
  * same rate AND gave up the four-row by-element amortisation entirely.
  */
 /* Two units at a time, because both of them meet the same activation scale:
- * the 32-weight block the quantiser works in holds exactly two of q6_k's
+ * the 32-weight block the quantizer works in holds exactly two of q6_k's
  * 16-weight scales, so
  *     (da*xd)*Sa + (db*xd)*Sb   becomes   (da*Sa + db*Sb)*xd
  * and one FMUL and one scalar load per 32 weights per column go with it -
@@ -3039,8 +3039,8 @@ void pn_k_dequant_row(float *out, const void *row, uint32_t type, uint32_t n) {
     }
 }
 
-/* f32 rows, or any row dequantised one at a time. Compute bound, not memory
- * bound: the dequantise is more work per byte than the dot it feeds. */
+/* f32 rows, or any row dequantized one at a time. Compute bound, not memory
+ * bound: the dequantize is more work per byte than the dot it feeds. */
 void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                    const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
                    const float *x, uint32_t x_stride, uint32_t T, float *wrow) {
@@ -3419,7 +3419,7 @@ void pn_k_delta_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
                                              o[(size_t)g * os + j]);           \
     } while (0)
 
-/* Group sizes other than the specialised ones below: fours until fewer than
+/* Group sizes other than the specialized ones below: fours until fewer than
  * four are left, so the cache row - the operand that comes from DRAM, unlike
  * the queries - is walked ceil(G/4) times rather than G times. A geometry
  * like fifteen query heads over five kv heads used to read it once per head.
@@ -3492,7 +3492,7 @@ void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
  * Taking the whole run in one call lets each kernel choose its own, and the
  * accumulate wants the opposite one. They are called once per (layer, kv head)
  * rather than once per cached position, so unlike the pair above they do not
- * have to fit the inline budget, and that is what pays for the specialised
+ * have to fit the inline budget, and that is what pays for the specialized
  * bodies here.
  *
  * Both are bit-identical to the per-position pair they replace (tests/attnbench
@@ -3515,7 +3515,7 @@ void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
  * was chunked to hold PN_ACC_KB of them; see PN_ACC_KB.
  *
  * scores: order unchanged - its reused operand is the query row, which is
- * already in L1 - but the head_dim loop is specialised on head_dim 64 so that
+ * already in L1 - but the head_dim loop is specialized on head_dim 64 so that
  * it is fully unrolled with constant offsets, which is 37% of it. It is the
  * literal that does that and not the unrolling: `#pragma GCC unroll` 2/4/8 on
  * the runtime loop reads 9.65 / 9.75 / 10.31 ms against 6.53 for the literal,

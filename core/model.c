@@ -726,7 +726,7 @@ void pn_model_load(pn_model *m, const char *path) {
 
     /* Advise the kernel we will stream the weights; the page cache holds the
      * whole model after the first pass. All but what held_back names: the
-     * cold tensor, where read-ahead would bring in the neighbours of every
+     * cold tensor, where read-ahead would bring in the neighbors of every
      * row a token touches, which are rows no token asked for, and the tower,
      * which a text-only run never reads at all. */
     find_tower(m);

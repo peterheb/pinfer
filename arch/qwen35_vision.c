@@ -2,7 +2,7 @@
  *
  *   pixels  -> resized to a grid of 32-pixel cells under the image-token
  *              budget (transformers' smart_resize, Pillow's bicubic), each
- *              channel normalised, cut into 16 x 16 patches;
+ *              channel normalized, cut into 16 x 16 patches;
  *   patches -> a linear embedding, plus a learned 48 x 48 position table
  *              resampled to the patch grid;
  *   blocks  -> the shared pre-norm stack, with a 2D rotation inside
@@ -153,7 +153,7 @@ static int qv_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
     pn_image_resize(img->rgb, img->w, img->h, px, rw, rh);
     out->digest = pn_image_digest(px, rw, rh);
 
-    /* 2. normalised patches, merge-block order, (channel, row, column): the
+    /* 2. normalized patches, merge-block order, (channel, row, column): the
      * converter folded the two frames' kernels into one */
     float *patches = pn_vit_patches(px, rw, rh, P, M, 1, q->norm);
     free(px);

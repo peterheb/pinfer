@@ -93,7 +93,7 @@ def make_image(src, size):
         bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
         im = Image.alpha_composite(bg, im)
     im = im.convert("RGB")
-    # centre crop to the target's aspect, then resize
+    # center crop to the target's aspect, then resize
     w, h = im.size
     tw, th = size
     if w * th > h * tw:

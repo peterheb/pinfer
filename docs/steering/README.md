@@ -19,7 +19,7 @@ Two things about it are worth saying plainly. It is a hundred pairs of
 *prompts*, not of prompt-and-answer: nothing in it is a model's output, and
 the contrast is carried entirely by how the question is asked. And the same
 hundred topics appear on both sides, so the mean difference is a difference of
-register with the subject matter cancelled out, which is the whole reason the
+register with the subject matter canceled out, which is the whole reason the
 pairing is done this way.
 
 The reshaping is mechanical — `pos` is the succinct line, `neg` is the verbose
@@ -32,12 +32,12 @@ conventions are unrelated and the sign means the opposite thing in each.
 
 ds4 is MIT-licensed (`LICENSE` at the repository root, "Copyright (c) 2026 The
 ds4.c authors", with the ggml authors and DeepSeek also named), which covers
-the example files; the MIT notice is reproduced below as that licence
+the example files; the MIT notice is reproduced below as that license
 requires.
 
 `heldout_prompts.json`, `factual_probes.json` and `neutral.txt` are not from
 ds4. They were written for this study, are not in the pairs, and share no
-topic with them; they carry pinfer's own licence. The held-out prompts are
+topic with them; they carry pinfer's own license. The held-out prompts are
 open questions with no length instruction in them, because a length
 instruction in the prompt would be measuring the prompt.
 

@@ -206,7 +206,7 @@ static int lv_grid(const pn_model *m, uint32_t w, uint32_t h, uint32_t *rw, uint
  * axis, as a [n_out][n_in] matrix computed the way
  * _compute_indices_min_size_weights_aa computes it in float32: the scale
  * in / out, a triangle as wide as the scale when it shrinks and one cell
- * when it grows, each output's taps normalised to sum to one. */
+ * when it grows, each output's taps normalized to sum to one. */
 static float *aa_weights(uint32_t n_in, uint32_t n_out) {
     size_t values = pn_size_mul(n_out, n_in, "vision interpolation weights");
     float *W = pn_alloc(pn_size_mul(values, sizeof(float),

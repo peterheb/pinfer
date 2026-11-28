@@ -1741,7 +1741,7 @@ static void app_k2_turn(pn_chat *c, const char *role, const char *content) {
 
 static void render_k2(pn_chat *c, int gen, int bos) {
     /* the two variants differ in the opening bos and in whether a past
-     * assistant turn is replayed verbatim or normalised; nothing else */
+     * assistant turn is replayed verbatim or normalized; nothing else */
     int normalise = !bos;
     if (bos) app(c, "<|ifm|begin_of_text|>");
     /* the lead system turn is lifted out of the message list; the Jinja emits

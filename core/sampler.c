@@ -306,7 +306,7 @@ uint32_t pn_sampler_dist(pn_sampler *s, float *logits, int32_t *id, float *p, ui
 }
 
 /* The top k with their log-probabilities, shared by `logits`, `--show-top` and
- * the server's logprobs field. The normaliser is accumulated in double: a
+ * the server's logprobs field. The normalizer is accumulated in double: a
  * hundred thousand exponentials summed in float loses about three digits, and
  * these numbers exist to be compared against a reference. */
 float pn_topk_logprobs(const float *logits, uint32_t vocab, int k, int32_t *idx, float *logp) {

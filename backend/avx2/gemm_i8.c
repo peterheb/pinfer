@@ -110,7 +110,7 @@ static inline __m256i pn_dot32(__m256i wu, __m256i as) {
 
 /* one q4_1 block: 16 packed bytes to 32 unsigned nibbles, evens in the low
  * half and odds in the high half — the order pn_k_act_deinterleave asks the
- * quantiser for, so no shuffle is needed on either operand */
+ * quantizer for, so no shuffle is needed on either operand */
 static inline __m256i pn_nib32(const uint8_t *p) {
     const __m128i m = _mm_set1_epi8(0x0F);
     __m128i v = _mm_loadu_si128((const __m128i *)p);
@@ -983,7 +983,7 @@ static inline void panel_gemm(float *out, uint32_t out_stride, uint32_t r0, uint
  * does four MACs an op and its epilogue is a third of the block.
  *
  * Two units at a time, because both meet the same activation scale: the
- * 32-weight block the quantiser works in holds exactly two of q6_k's
+ * 32-weight block the quantizer works in holds exactly two of q6_k's
  * 16-weight scales, so (da*xd)*Sa + (db*xd)*Sb becomes (da*Sa + db*Sb)*xd and
  * one VMULPS and one VBROADCASTSS per 32 weights per column go with it. NOT
  * bit-exact against multiplying each half by xd separately; the paired form
@@ -1211,7 +1211,7 @@ size_t pn_k_scratch_bytes(uint32_t widest_cols) {
  * A row of B is one four-byte group of N weight rows, which is the zmm
  * panel's layout: a block of 32 inputs packed for sixteen rows is a B tile
  * of eight rows of 64 bytes. A is sixteen columns' 32 bytes of the block,
- * q_stride apart in the activations as core quantised them, so nothing of
+ * q_stride apart in the activations as core quantized them, so nothing of
  * theirs is repacked; C is those sixteen columns by the panel's sixteen rows.
  *
  * A tile loads from memory, so a panel's weights are unpacked to signed

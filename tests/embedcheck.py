@@ -137,8 +137,8 @@ def main():
     sim_our = (ours / norms[:, None]) @ (ours / norms[:, None]).T
     np.fill_diagonal(sim_ref, -1); np.fill_diagonal(sim_our, -1)
     nn_ref, nn_our = sim_ref.argmax(axis=1), sim_our.argmax(axis=1)
-    # A neighbour the reference itself barely prefers - the margin over its
-    # runner-up inside what quantisation moves a score by - is a tie, not a
+    # A neighbor the reference itself barely prefers - the margin over its
+    # runner-up inside what quantization moves a score by - is a tie, not a
     # ranking; only a clear preference that comes out differently counts.
     top2 = -np.sort(-sim_ref, axis=1)[:, :2]
     margin = top2[:, 0] - top2[:, 1]

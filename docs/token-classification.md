@@ -23,13 +23,13 @@ This is transformers' `ModernBertPredictionHead` (dense, then the
 GELU is the exact erf form; any other activation is refused at conversion.
 Every bias is optional, and so is the trunk.
 
-Every position is labelled, and `pinfer logits` returns every position's
+Every position is labeled, and `pinfer logits` returns every position's
 logits with its piece. Which positions a task reads is the training side's
 choice, and the file does not record it. A piece that starts a word begins
 with a space (the tokenizer's U+2581, `▁`, which pinfer's pieces spell as the
 space it stands for) or follows an added token such as `<unused0>`. That
 marks words in spaced scripts. It cannot mark them in unspaced ones:
-"今日は田中さんと話しました。" tokenises as `▁ 今日は 田中 さんと 話 しました 。`,
+"今日は田中さんと話しました。" tokenizes as `▁ 今日は 田中 さんと 話 しました 。`,
 where the only word start is the lone `▁`, and 田中 is not one. A speaker-naming
 head therefore reads word starts in spaced scripts and every piece in
 Chinese, Japanese and Thai.
@@ -102,7 +102,7 @@ core/model.c checks every shape at load (bind_token_heads).
     pinfer logits model.pnf --ids 2,1141,1          # the same, from given ids
     pinfer logits model.pnf "text" --dump out.npy   # the logits alone
 
-A text is tokenised and wrapped as the tokenizer wraps it (`<bos>` text
+A text is tokenized and wrapped as the tokenizer wraps it (`<bos>` text
 `<eos>` for mmBERT); `--ids` go in as given. The JSON is
 
 ```json

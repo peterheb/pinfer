@@ -99,7 +99,7 @@ static int tokenizer(const unsigned char *blob, size_t size, char *why, size_t c
     for (uint32_t i = 0; i < h.n_vocab; i++) {
         if (flags[i] & ~(PN_TF_ADDED | PN_TF_SPECIAL | PN_TF_BYTE | PN_TF_LSTRIP | PN_TF_RSTRIP))
             return bad(why, cap, "tokenizer token %u has unknown flags", i);
-        /* only a token carved out of the text whole can take its neighbours */
+        /* only a token carved out of the text whole can take its neighbors */
         if ((flags[i] & (PN_TF_LSTRIP | PN_TF_RSTRIP)) && !(flags[i] & PN_TF_ADDED))
             return bad(why, cap, "tokenizer token %u strips whitespace but is not added", i);
     }

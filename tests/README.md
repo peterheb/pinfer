@@ -73,7 +73,7 @@ fail.
 small files: JPEG from Pillow's encoder at 4:4:4, 4:2:2, 4:2:0 and 4:4:0,
 progressive, restart markers, gray, CMYK, YCCK, the extremes of quality and
 all eight EXIF orientations in both byte orders; PNG from a writer of its
-own at every colour type and bit depth, palettes with and without tRNS,
+own at every color type and bit depth, palettes with and without tRNS,
 tRNS on gray and RGB, Adam7, every filter; and the refusals (arithmetic,
 lossless, cut short, WebP). Each is read by `tests/imagecheck` exactly as
 `--image` reads it and held byte for byte to transformers' `load_image`
@@ -97,7 +97,7 @@ follow-up that sends the PPM where the first turn sent the file keeps the
 image from the prefix cache. It runs on Gemma 4 E2B's fixtures as well as
 Qwen3.5's; there the cache also keeps the replayed answer's own K and V,
 which the decode kernels wrote and a cold prefill writes with the prompt's,
-so on a quantised file the follow-up is held to the same answer within 0.25
+so on a quantized file the follow-up is held to the same answer within 0.25
 of a logprob rather than to the bit (text only, gemma-4-e2b.pnf: -0.834
 against -0.872; the f32 file agrees to the last place shown).
 
@@ -150,7 +150,7 @@ suffixes in both cases, digit runs of one to five, CJK and emoji, whitespace
 runs before a word, added tokens spelled out inside text, decomposed accents
 and stacked combining marks, plus fuzz over the same alphabet. The
 pre-tokenizers are hand-coded alternations standing in for a regex engine, and
-one flavour also normalises (Qwen3.5 declares NFC), so the only honest test of
+one flavor also normalizes (Qwen3.5 declares NFC), so the only honest test of
 either is the library they replace. Two bugs came out of this corpus and
 neither showed in any other test: a merge table that lost the pair (0, 0), and
 `"e" + U+0301` tokenizing differently from `"é"`.
@@ -184,7 +184,7 @@ has a checkpoint on the machine (`make check-smoke` runs `smoke.py`, below, on
 one file per family, and on all of them with `FULL=1`): MiniCPM5-1B and 2B, Spark-X2.5-1.7B,
 SmolLM2-360M, LFM2.5-350M and 2.6B, Qwen3.5-0.8B, granite-4.0-1b,
 granite-4.2-3b, Llama-3.2-1B, SmolLM3-3B, Qwen3.5-9B and MiMo-V2.6-Distill-Qwen-9B, which between them cover all
-four architectures, all eight pre-tokenizer flavours and all fourteen chat
+four architectures, all eight pre-tokenizer flavors and all fourteen chat
 templates. MiniCPM5-2B and LFM2.5-2.6B are there because each ships its
 family's template with one rule changed - the 2B replays every past think
 block, the 2.6B opens one in its own generation prompt - and a converter that
@@ -241,9 +241,9 @@ and the reference needs transformers and a CUDA card.
 
 The set is 220 images, a third of them photographs, because the expectation
 (unmeasured when the set was made) is that fine detail - text - is what a
-quantised encoder loses first:
+quantized encoder loses first:
 
-| category | images | questions | from | licence | f32 greedy right |
+| category | images | questions | from | license | f32 greedy right |
 |---|---|---|---|---|---|
 | photo | 66 | 120 | COCO val2014 + VQA v2 human answers | CC BY 2.0 (Flickr), answers CC BY 4.0 | 80.8% |
 | scene | 54 | 78 | OpenImages + TextVQA human answers | CC BY 2.0 (Flickr), answers CC BY 4.0 | 56.4% |
@@ -252,7 +252,7 @@ quantised encoder loses first:
 | doc | 20 | 53 | receipts, tables, invoices | rendered here | 92.5% |
 | screen | 16 | 56 | terminal sessions, settings dialogs | rendered here | 85.7% |
 
-COCO's images carry their Flickr licences and most are NC or ND, so a COCO
+COCO's images carry their Flickr licenses and most are NC or ND, so a COCO
 image is in only when COCO lists it CC BY (or no known restrictions) and its
 Flickr page still said so when the set was built; the page also gives the
 author, which COCO does not carry. OpenImages lists every TextVQA image as CC
@@ -288,7 +288,7 @@ must be sampled from the pixels the engine will see, and every output line
 carries the resized size and the FNV-1a digest pn_vision_encode keys its
 cache on, so a mismatch is caught (`teacher` refuses one). `teacher
 --fake-quant` scores the samples with the tower's Linear weights put through
-pinfer-tools' own quantisers in transformers: a preview that proves the
+pinfer-tools' own quantizers in transformers: a preview that proves the
 harness sees a difference, not a measurement of a pinfer build.
 
 The provisional reference (Qwen3.5-0.8B, transformers' PIL processor at

@@ -150,7 +150,7 @@ typedef struct pn_model {
     /* How many equal chunks a hidden-width RMSNorm splits its row into, each
      * with its own scale (K2-Horizon's layernorm_num_groups). Core sets 1, the
      * ordinary whole-row norm, and an arch whose files carry the param reads it
-     * in bind(); core's final norm honours it either way. Only the hidden-width
+     * in bind(); core's final norm honors it either way. Only the hidden-width
      * norms are grouped; a per-head q/k norm never is. */
     uint32_t norm_groups;
     /* Whether core's final norm is a LayerNorm with no bias - the mean taken
@@ -448,7 +448,7 @@ typedef struct pn_ctx {
 
     /* scratch, all [chunk][...] fp32 */
     float *x;            /* [hidden]   the residual stream */
-    float *xn;           /* [hidden]   normalised input to a block */
+    float *xn;           /* [hidden]   normalized input to a block */
     float *s[6];         /* [max_act]  the arch's working buffers */
     float *logits;       /* [vocab]    final position */
     float *logits_all;   /* [chunk][vocab], allocated on first use */
@@ -460,11 +460,11 @@ typedef struct pn_ctx {
                                 * (pn_k_attn_bidir_hd); NULL otherwise */
     float   *amax;                                /* [thread][head] row maxima */
     uint32_t amax_stride;                         /* floats a thread's row, a line's worth */
-    float   *wrow;        size_t wrow_stride;     /* one dequantised row (f32 path) */
+    float   *wrow;        size_t wrow_stride;     /* one dequantized row (f32 path) */
     void    *kscratch;    size_t kscratch_stride; /* backend gemm scratch */
     /* int8 activations for the whole chunk, and what is currently in them:
      * q, k and v are three matmuls against one normed activation, and gate
-     * and up are two more, so the quantiser runs four times per layer rather
+     * and up are two more, so the quantizer runs four times per layer rather
      * than seven. The copy is only good until a float is written, which is
      * what pn_act_drop() says. */
     int8_t  *xq;  float *xqd, *xqs;
@@ -537,7 +537,7 @@ typedef struct pn_ctx {
 
 /* The int8 copy of an activation lives in the context until something writes
  * a float, so every op that writes one says so here. Only pn_matmul refills
- * it, and only from its own input, so a buffer can never be quantised under
+ * it, and only from its own input, so a buffer can never be quantized under
  * one name and then read back under another. */
 static inline void pn_act_drop(pn_ctx *c) { c->xq_src = NULL; }
 
@@ -612,7 +612,7 @@ void   pn_prefill(pn_ctx *c, const int32_t *tokens, uint32_t n);
 /* Run n tokens on from c->pos and answer with the logits of `nrows` named
  * lm_head rows at the last position, out[i] = logit(rows[i]). A reranker
  * wants two of the 151669 - "yes" and "no" - and the lm_head is 155 MB of
- * the file, so it dequantises those rows and no others. n must be >= 1. */
+ * the file, so it dequantizes those rows and no others. n must be >= 1. */
 void   pn_forward_rows(pn_ctx *c, const int32_t *tokens, uint32_t n,
                        const int32_t *rows, uint32_t nrows, float *out);
 /* Questions packed after their state, as Liquid's d1-2B reads them (its
@@ -627,7 +627,7 @@ typedef struct pn_set_mask { uint32_t n, state; const uint32_t *lo, *hi; } pn_se
 /* (its forward, pn_forward_set, is with the images below, which it takes) */
 /* Logits of `nrows` named lm_head rows for each of nh final-normed hidden
  * states h[nh][hidden]: out[i * nrows + j] = logit(rows[j]) at h[i], each row
- * dequantised once and dotted in double. pn_forward_rows is this at nh = 1. */
+ * dequantized once and dotted in double. pn_forward_rows is this at nh = 1. */
 void   pn_lm_rows(pn_ctx *c, const float *h, uint32_t nh, const int32_t *rows, uint32_t nrows,
                   float *out);
 /* A recipe-2 decision file's pointer head (m->dec): h holds n option rows
@@ -820,7 +820,7 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
 int  pn_matmul_rows(pn_ctx *c, float *out, const float *x, const pn_tensor *w,
                     const int32_t *rows, uint32_t n);
 
-/* Rows ids[0..n) of w, dequantised into out[n][w->cols]: a table looked up
+/* Rows ids[0..n) of w, dequantized into out[n][w->cols]: a table looked up
  * by token, as the input embedding is. Whole rows, because a q8_0 or q4_1 row
  * keeps its scales apart from its quants and a run of columns of one is not
  * a run of bytes. */
@@ -936,7 +936,7 @@ void pn_l2norm_heads(pn_ctx *c, float *x, uint32_t T, uint32_t n_heads,
                      uint32_t head_dim, uint32_t stride, float eps);
 /* The gated delta rule (Qwen3.5's linear attention), over layer l's recurrent
  * state. q, k and v are views into one [T][stride] buffer, already convolved
- * and with q and k already l2-normalised; a and b are the raw [T][lin_v_heads]
+ * and with q and k already l2-normalized; a and b are the raw [T][lin_v_heads]
  * projections and A and dt the per-head vectors, because the parameterisation
  *
  *     beta = sigmoid(b),  g = A * softplus(a + dt)      with A = -exp(A_log)
@@ -970,7 +970,7 @@ typedef struct {
     const pn_tensor *gu;          /* [(n_experts + shared) * 2F][hidden] */
     const pn_tensor *down;        /* [(n_experts + shared) * hidden][F] */
     uint32_t n_experts, top_k, n_group, topk_group, dim, shared;
-    float    scale;               /* on the normalised routed weights */
+    float    scale;               /* on the normalized routed weights */
 } pn_moe_spec;
 void pn_moe(pn_ctx *c, const pn_moe_spec *s, const float *x, uint32_t T, float *out);
 /* The bounds pn_moe's stack arrays hold, checked when a file binds rather

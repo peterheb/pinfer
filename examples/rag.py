@@ -137,7 +137,7 @@ def main():
     print("%d passages and %d questions embedded in %d dimensions (%d tokens)\n"
           % (len(corpus), len(questions), dims, ptok + qtok))
 
-    # similar: each passage's nearest neighbour, listed once per pair
+    # similar: each passage's nearest neighbor, listed once per pair
     print("== nearest neighbours in the corpus")
     seen = set()
     pairs = []

@@ -80,7 +80,7 @@ OI_IMAGE = "https://s3.amazonaws.com/open-images-dataset/train/%s.jpg"
 FLICKR_PAGE = "https://www.flickr.com/photo.gne?id=%s"
 UA = {"User-Agent": "pinfer-visionset/1 (offline evaluation set; one fetch per file)"}
 
-# Licences an image may carry to be in the set, as Flickr and the datasets
+# Licenses an image may carry to be in the set, as Flickr and the datasets
 # spell them. CC BY at any version, CC0, and the public-domain marks.
 FREE = {
     "https://creativecommons.org/licenses/by/2.0/": "CC BY 2.0",

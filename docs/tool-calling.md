@@ -98,7 +98,7 @@ Four things in that table decide most of the cost:
   125019, Aion `<|tool_call|>` 200025, Ling 3.0 `<tool_call>` 156896. So under
   `tool_choice: auto` a call starts at an id comparison, exactly as the
   reasoning block does (`core/generate.c`, "reasoning"). Llama 3.2's call is
-  recognised only by its answer starting with `{`.
+  recognized only by its answer starting with `{`.
 - **The end.** Gemma 4 lists `<|tool_response>` (50) among its stop tokens
   (`pinfer info models/gemma-4-e2b.pnf`: stop 1, 106, 50), so the model ends
   its turn by asking for the result; every other family closes its call and
@@ -111,7 +111,7 @@ Four things in that table decide most of the cost:
   Python `True`). Qwen3.5-0.8B, Qwen3.5-2B, Granite 4.2-3B, MiniCPM5-2B and
   Spark-1.7B all wrote `True` unconstrained. Converting it to the JSON the
   OpenAI response needs takes the schema in hand.
-- **Byte-exact Python serialisation.** Transformers overrides Jinja's
+- **Byte-exact Python serialization.** Transformers overrides Jinja's
   `tojson` with `json.dumps(x, ensure_ascii=False)` - `", "` and `": "` as
   separators, keys in the order given, no HTML escaping. pinfer's parser
   keeps a number as a double and `sb_json` prints `%.17g` with no spaces, so
@@ -216,7 +216,7 @@ used. Its multi-step "simulated workspace" set is separate and harder.
 
 Nearly all of the conformance set is engine work: under `required` or a named
 choice the model has no say in whether a call happens, so every assertion
-there is a statement about serialisation, ids, streaming and the finish
+there is a statement about serialization, ids, streaming and the finish
 reason. The delimiter test is the marker problem `4245f74` solved for JSON,
 moved into arguments.
 
@@ -340,7 +340,7 @@ routing results needs.
 
 ### Forced tokens
 
-`docs/tool-calling/forced.py` tokenises one replayed call,
+`docs/tool-calling/forced.py` tokenizes one replayed call,
 `get_weather(city="Paris", unit="celsius")`, per family and counts the tokens
 that touch none of the bytes the model chooses (the name, the keys, the two
 values):
@@ -361,7 +361,7 @@ chooses between another key and the closer - but most are. Constraint 4 of the
 schema brief (a fully determined state should skip sampling) is worth more here
 than for `json_schema`: a forced run is known before the forward pass and can
 be fed as one prefill chunk, at 181.6 tok/s rather than 17.7 for Qwen3.5-0.8B
-on a Pi 5 (README's table). It is an optimisation for after the feature, not
+on a Pi 5 (README's table). It is an optimization for after the feature, not
 part of it.
 
 ### Cost per step
@@ -391,7 +391,7 @@ included):
 |---|---|---|---|
 | Qwen3.5 | ~50 | 70 | a 20-line constant; results merged into one user turn; `multi_step_tool` skips a user turn that is only a `<tool_response>` when finding the last query |
 | Granite 4.0 | ~45 | 45 | `arguments` verbatim when a string, `tojson` when a mapping |
-| Granite 4.2 | ~55 | 50 | each tool's `function` with two keys dropped, re-serialised; shares Qwen3.5's call replay |
+| Granite 4.2 | ~55 | 50 | each tool's `function` with two keys dropped, re-serialized; shares Qwen3.5's call replay |
 | MiMo | ~30 | 30 | Qwen3.5's replay without newlines |
 | LFM2.5 | ~35 | 45 | Python argument spelling (`'` with four escapes) |
 | SmolLM3 | ~25 | 40 + 60 for `repr` | Python `repr` of the tool list; calls in history are not replayed at all |
@@ -437,7 +437,7 @@ constraint rather than by the cache:
   (one flag on the walker's whitespace rule) and the XML ones keep the model's
   `True` rather than re-spelling it.
 - one server holds one context. Two clients with different tool sets evict
-  each other's prefix; that is today's behaviour for different system prompts
+  each other's prefix; that is today's behavior for different system prompts
   too.
 
 ### Checking it

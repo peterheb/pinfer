@@ -161,10 +161,10 @@ endif
 
 OPT     ?= -O3
 
-# Link-time optimisation. The backend seam is a link-time one, and the core
+# Link-time optimization. The backend seam is a link-time one, and the core
 # crosses it once per weight row, once per attention position and once per
 # matmul; without LTO every one of those is an opaque call the compiler can
-# neither inline nor specialise on a constant `G` or `type`. Worth 6% of
+# neither inline nor specialize on a constant `G` or `type`. Worth 6% of
 # prefill on a Pi 5 (126.0 -> 134.0 tok/s), and the logits do not move.
 # LTO=0 turns it off, for a compiler that chokes on it.
 LTO     ?= 1
@@ -632,7 +632,7 @@ check-c: check-inline $(B)tests/fp16check$(EXE) $(B)tests/mathcheck$(EXE) $(B)te
 	@for b in $(ISA_BIN); do sh tests/isacheck.sh $$b $(OBJDUMP) || exit 1; done
 
 # The parser over the same malformed corpus with bounds and undefined-
-# behaviour instrumentation.  Kept separate because small-board toolchains do
+# behavior instrumentation.  Kept separate because small-board toolchains do
 # not all ship the sanitizer runtimes.
 check-pnf-sanitize:
 	$(CC) -std=c11 -O1 -g -Wall -Wextra -Wpedantic -Werror \
@@ -734,7 +734,7 @@ SMOKE_MODELS := minicpm5-1b.pnf spark-x2.5-1.7b.pnf smollm2-360m.pnf lfm2.5-350m
   north-micro-vision.pnf lfm3-1.7b.pnf aion-1.0-instruct-2.3b.pnf
 
 # Files with no chat turn to template or stop: the embedders and the
-# reranker. Their tokenizers are still checked, because two of the flavours
+# reranker. Their tokenizers are still checked, because two of the flavors
 # arrived with them (Qwen2/Qwen3 with Qwen3-Embedding, Gemma's SentencePiece
 # BPE with EmbeddingGemma 2) and no chat file here carries either.
 # <model file>:<checkpoint directory name>
@@ -1153,7 +1153,7 @@ check-serve: pinfer
 
 # Determinism, on whatever backend this build has: the same prompt through
 # `pinfer logits --dump` twenty times must hash the same, and requests asked
-# cold, warm and around a neighbour through `pinfer serve` must give the same
+# cold, warm and around a neighbor through `pinfer serve` must give the same
 # logprobs (tests/detcheck.py, standard library only). Both files failed it
 # on the tree before prompts took the panel's order on every backend: SmolLM2
 # 135M (q8_0) on avx2 and on neon-dp, Granite 4.0 350M (q6_k) on avx2.
@@ -1249,7 +1249,7 @@ check-vision: pinfer $(B)tests/snapcheck$(EXE) $(B)tests/imagecheck$(EXE)
 	else echo "check: no $$d/embed.json or $$m - skipping the image embeddings"; fi
 
 # mmBERT (arch/modernbert.c), the encoder the token heads sit on: its
-# tokenizer id for id against 1134 strings transformers tokenised
+# tokenizer id for id against 1134 strings transformers tokenized
 # (tests/mmberttok.py, one pinfer run), and its states at four of the eval
 # kit's cases against transformers' own (tests/mmbertstates.py, floors from
 # the file's paired measurement in README). Standard library only, a few

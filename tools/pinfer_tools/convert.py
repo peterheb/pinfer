@@ -369,7 +369,7 @@ def gguf_pick(ggml_type, wtype):
         return pnf.F32
     # --type is a ladder of how much of the source's own quantization the
     # file is willing to carry: q4_1 repacks both K-quants down, q4_k keeps
-    # Q4_K whole, q6_k keeps both. Nothing below q4_k is ever a quantiser.
+    # Q4_K whole, q6_k keeps both. Nothing below q4_k is ever a quantizer.
     if ggml_type == quant.GGML_Q4_K and wtype in (pnf.Q4_K, pnf.Q6_K):
         return pnf.Q4_K        # copied whole, six-bit scales and all
     if ggml_type == quant.GGML_Q6_K and wtype == pnf.Q6_K:
@@ -432,7 +432,7 @@ def values_preserved(ggml_type, dst):
 
 # ------------------------------------------------------------ tokenizers ---
 
-# Pre-tokenizer flavours are hand-coded in the engine and chosen here by
+# Pre-tokenizer flavors are hand-coded in the engine and chosen here by
 # inspecting what the checkpoint actually declares, not by model name.
 def is_metaspace(pre):
     """Metaspace(U+2581) that puts one in front of every run and splits
@@ -463,7 +463,7 @@ def is_sentencepiece_bpe(tj):
 
 
 # Cohere's two Splits, as North's tokenizer.json writes them. The engine's
-# flavour is these two regexes and nothing near them, so they are matched
+# flavor is these two regexes and nothing near them, so they are matched
 # whole: o200k's alternation also holds "'s|'t|'re" and "\p{N}{1,3}", and a
 # test by fragment would take it for LFM2's.
 COHERE_DIGITS = r"\d{1,3}(?=(?:\d{3})*\b)"
@@ -1240,7 +1240,7 @@ def embed_params(b, path, tj, id_str, log_fn=None):
 # system turn says answer yes or no, the user turn lays out instruction, query
 # and document, and the score is P(yes) against P(no) from the two logits at
 # the last position. None of that is in config.json - it is the model card -
-# so the converter recognises the family by the card's `pipeline_tag:
+# so the converter recognizes the family by the card's `pipeline_tag:
 # text-ranking` (or a name that says rerank, for a directory stripped of its
 # card) and writes it down: the two token ids as params and the three strings
 # as metadata, which is where core/serve.c's /v1/rerank and `pinfer rerank`
@@ -1953,7 +1953,7 @@ def convert_modernbert_hf(path, out_path, opt, cfg, src):
     # README "mmBERT"). And the shipped f32 body loses nothing on it either:
     # its nll through fp16 is -0.0000, t -1.11, while fp32 K/V costs 26% at 16
     # threads on the 9950X (6,008.5 against 4,772.8 tok/s, attn_f32_worker
-    # parallelises worse). So every shipped build takes the fp16 cache.
+    # parallelizes worse). So every shipped build takes the fp16 cache.
     if opt.kv_f32:
         b.u32("kv_f32", 1)
     b.u32("n_heads", n_heads)
@@ -3651,7 +3651,7 @@ def convert(src_path, out_path, opt):
             "their integers across; there is no bf16 -> Q4_0 quantiser here. "
             "Convert the published Q4_0 GGUF, or use --type q4_1 or q4_k for "
             "this checkpoint.")
-    # q4_k and q6_k are passthrough types, not quantisers. The quality lives
+    # q4_k and q6_k are passthrough types, not quantizers. The quality lives
     # in llama.cpp's iterative per-sub-block scale search, which this tree
     # does not have and is not going to guess at; so a q4_k build carries
     # somebody else's Q4_K tensors across and there is no bf16 -> Q4_K path.

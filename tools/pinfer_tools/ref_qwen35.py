@@ -215,7 +215,7 @@ def gated_delta(W, l, h, c):
         o[t] = (S * q[t][:, :, None]).sum(-2)                 # q_t^T S
 
     # gated RMSNorm over head_v_dim: norm first, then the silu'd gate. This
-    # weight is the one norm in the model that is *not* zero-centred.
+    # weight is the one norm in the model that is *not* zero-centered.
     o = rmsnorm(o, W.vec("l%d.lin_norm" % l), c["eps"])
     z = linear(W.mat("l%d.lin_z" % l), h).reshape(T, nv, dv)
     return linear(W.mat("l%d.lin_out" % l), (o * silu(z)).reshape(T, val_dim))

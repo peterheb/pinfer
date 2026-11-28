@@ -131,7 +131,7 @@ int pn_head_forced(void) { return head_env() == 2; }
 
 /* ----------------------------------------------------------------- room -- */
 
-/* A head that is not quantised or not on the int8 path has no sketch, and
+/* A head that is not quantized or not on the int8 path has no sketch, and
  * neither has a vocabulary so small that a sixteenth of it is no shortlist.
  * Nor has one under 1024 wide: a score is a sum over the columns and its
  * error does not average out over as few as 576. The two such heads in the
@@ -538,7 +538,7 @@ static int two_stage(pn_ctx *c, const float *x, float *out) {
     if (best - cut < PN_HEAD_GAP) { h->n_back++; return 0; }
 
     /* The weight of what was left out, from the histogram that is already
-     * here: every bin under the cutoff, at its centre, times the stride. */
+     * here: every bin under the cutoff, at its center, times the stride. */
     float T = c->shortlist_temp;
     if (T > 0) {
         /* A softcap squeezes every gap, so the weight is taken where the

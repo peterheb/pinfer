@@ -206,7 +206,7 @@ typedef struct {
     uint32_t weight_type;               /* PN_* used for the big matrices */
     uint32_t quant_source;              /* PN_SRC_* */
     uint8_t  digest[32];                /* SHA-256 of the tensor payload; adapters check it */
-    /* Free-form metadata: licence, credit, source repo, whatever a family
+    /* Free-form metadata: license, credit, source repo, whatever a family
      * needs said about a file. A table of NUL-terminated key, value pairs;
      * neither the engine nor the arithmetic reads it. Both fields are zero in
      * a file written before it existed, which is the same as an empty table,
@@ -289,9 +289,9 @@ int pn_pnf_validate(const void *file, size_t size, char *why, size_t why_size);
  * does not have to know about, because both are a property of the weights and
  * not of the arithmetic:
  *
- *   - every zero-centred RMSNorm gets its 1 folded in. The model multiplies by
- *     `1 + w` with `w` zero-initialised, for attn_norm, ffn_norm, final_norm,
- *     q_norm and k_norm. `lin_norm` is a different class - ones-initialised -
+ *   - every zero-centered RMSNorm gets its 1 folded in. The model multiplies by
+ *     `1 + w` with `w` zero-initialized, for attn_norm, ffn_norm, final_norm,
+ *     q_norm and k_norm. `lin_norm` is a different class - ones-initialized -
  *     and is the one norm that must *not* be touched.
  *   - `lin_A` holds `-exp(A_log)`, not `A_log`, so the decay is one multiply.
  *

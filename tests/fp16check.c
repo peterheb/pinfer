@@ -1,6 +1,6 @@
 /* Every one of the 65536 halves, through the portable fp16 conversion.
  *
- * The KV cache is fp16 and the quantised row layout stores its scales as fp16,
+ * The KV cache is fp16 and the quantized row layout stores its scales as fp16,
  * so this pair of functions is read millions of times per token. An exponent
  * that is off by one is wrong only for subnormals - and a converter that
  * writes a super-block scale as a subnormal then produces a model that runs,

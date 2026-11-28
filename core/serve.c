@@ -1,6 +1,6 @@
 /* pinfer serve — a small OpenAI-compatible HTTP front end.
  *
- * One model, one context, requests serialised: this is a single-user local
+ * One model, one context, requests serialized: this is a single-user local
  * server, not a serving stack. It speaks /v1/chat/completions (streaming and
  * not), /v1/completions and /v1/models, which is enough for the usual chat
  * front ends and editor plugins to talk to it. Log-probabilities are first
@@ -17,7 +17,7 @@
  * `role: "tool"` - for the families whose call format core/toolcall.c knows,
  * and a 400 naming the family for the rest (docs/tool-calling.md).
  *
- * Serialised does not mean one at a time on the wire. There is one thread and
+ * Serialized does not mean one at a time on the wire. There is one thread and
  * a poll() loop over the listen socket and up to MAX_CONN clients; a request
  * is read non-blocking into its own buffer and joins a FIFO when it is whole,
  * and the loop takes the head of that FIFO and answers it. The loop polls
@@ -1781,9 +1781,9 @@ static int embed_one(server *sv, const char *text, const char *const *urls, int 
     pn_embed_images(c, toks, (uint32_t)n, e, at, n_urls, out);
     free(toks);
 
-    /* Normalising the first `dims` components alone is exactly what
-     * normalising the whole vector and then truncating it leaves: the
-     * full-length norm is a scalar that the second normalisation divides out
+    /* Normalizing the first `dims` components alone is exactly what
+     * normalizing the whole vector and then truncating it leaves: the
+     * full-length norm is a scalar that the second normalization divides out
      * again. That pair is what truncate_dim + Normalize hands back. */
     if (pn_param_u32_or(m, "embed.normalize", 0)) {
         int nd = dims ? dims : (int)m->embed_dim;

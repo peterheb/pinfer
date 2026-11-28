@@ -70,8 +70,8 @@ sha256sum minicpm5-1b.pnf  # the same as build.file_sha256
 
 An address is one file forever, since a rebuild or a retag goes up under a
 new one: `curl -C -` resumes a download that stopped, and two versions never
-mix. The licence texts that go with each file are on the same server, at
-its `license.texts` ([Licences](#licences)).
+mix. The license texts that go with each file are on the same server, at
+its `license.texts` ([Licenses](#licenses)).
 
 **A GPU is optional and only ever faster.** If PyTorch with CUDA happens to be
 installed, the two slow steps of a K-quant build use it; if not, they run in
@@ -98,7 +98,7 @@ there against ~85 on the CPU, and came out bit-identical.
 A file is named for the model and nothing else, because the quantization was
 chosen when it was built (see [the quantization decision](#the-quantization-decision))
 and there is one file per model to choose from. What is inside — weight type,
-where the numbers came from, licence, source repo and the sampling defaults
+where the numbers came from, license, source repo and the sampling defaults
 its authors ask for — is `pinfer info`'s business, or `-v` on any command.
 
 A file converted for embedding or reranking answers only the command it is
@@ -486,8 +486,8 @@ the file off a microSD card, gives the same row (58.6 / 7.3 / 7.9 tok/s), and
 512 tokens of prose take as long with the table's rows cold as warm, within
 the 0.1 s of the 13.4 s run that `ppl` resolves, on the card and on NVMe.
 
-§ **the rows marked § are K-quant builds from bf16** (see [a quantiser of our
-own](#a-quantiser-of-our-own-and-what-it-changes)), promoted on 2026-09-17 and
+§ **the rows marked § are K-quant builds from bf16** (see [a quantizer of our
+own](#a-quantizer-of-our-own-and-what-it-changes)), promoted on 2026-09-17 and
 first benched that evening, after that day's K-quant kernel climb (q6_k's
 unpack is one `BIF` and its bias moved to the activations: every one of these
 rows gained 5–10% of decode, see [the kernel
@@ -523,7 +523,7 @@ delivered. The two builds side by side on pi5c, ABBA ×3, are in
 ‖ **the six rows marked ‖ gained their prefill on 2026-09-23**, when a
 prompt's last layer stopped computing the columns nobody reads (on LFM2.5
 that is all of it but three columns of the conv's in_proj) and the LFM2 short
-conv was vectorised. Those two take 7-13% off an LFM2.5 prefill's time and
+conv was vectorized. Those two take 7-13% off an LFM2.5 prefill's time and
 2.6% off a Spark one's, ABBA against the tree before them, and touch no
 decode; the windows are in `backend/neon-dp/CLIMB.md`, "LFM2.5 and Spark-X2.5
 on pi5c". In the first one-tree pass, on 2026-09-24, these were the only
@@ -640,7 +640,7 @@ The three Qwen3.5 rows carry a second number because for them "read per token"
 is not only the weights. Eighteen of the twenty-four layers keep a
 `[16][128][128]` fp32 recurrent state instead of a KV cache, and a decode step
 reads all 18.9 MB of it and writes all 18.9 MB back: **37.8 MB a token that no
-weight format changes and no quantisation touches**. Counting it, the 0.8B
+weight format changes and no quantization touches**. Counting it, the 0.8B
 moves 629 MB a token, and its 55.7 ms is 7.5 ms over that — which is the price
 of matrices small enough that a 1.3 MB stream reads 11 GB/s where the 270 MB
 lm_head reads 12.7. The measurement, and the ablation that separates the state
@@ -938,11 +938,11 @@ bandwidth; they reach 73–94% now, and moving the prefill panel's adds into
 int16 bought every file, q4_1 included, 8–15% of prefill on top
 (`backend/avx2/CLIMB.md`). The `ref` row is not a benchmark: `ref` is the
 definition of correct, written to be obvious rather than fast, and gcc
-happens to auto-vectorise its int8 dot.
+happens to auto-vectorize its int8 dot.
 It is what makes template, tokenizer, converter and adapter work possible on a
 laptop. The Pi 5 rows are the end of a hill-climb whose every step, kept or
 rejected, is in `backend/neon-dp/CLIMB.md`; the last 5% of prefill came from
-link-time optimisation across the backend seam, not from the kernels.
+link-time optimization across the backend seam, not from the kernels.
 
 ## Which model on which board
 
@@ -1625,7 +1625,7 @@ more sums a row's blocks in a different order from the decode kernel, and a
 near-tie can land the other way — under the old fixed draft of three the
 intent example saw 1 to 3 of 60 answers move, and today its 60 come out the
 same with drafting on and off. Eight prompts of the kind a person types (`tests/draftwork`: edit a
-function, quote from a notice, fill a table, extract JSON, summarise, a plain
+function, quote from a notice, fill a table, extract JSON, summarize, a plain
 question, write a class, reason then answer), greedy, on a Pi 5 (`pi5-8gb`,
 2026-10-02, `tests/draftbench -r 5`), decode tok/s over all eight and on the
 two ends of the range, both columns through the two-stage head:
@@ -1752,7 +1752,7 @@ and prepends them; the engine adds nothing to a text. Against the
 checkpoint run in fp32 by
 `transformers`, the q8_0 file's vectors sit at cosine 0.9985–0.9994 — of
 which the weights alone are 0.9992 and the int8 activations the rest; with
-`PN_NO_I8=1` the engine matches a float64 pass over the same quantised
+`PN_NO_I8=1` the engine matches a float64 pass over the same quantized
 weights to six digits. `tests/embedcheck.py` is that comparison. Throughput
 is prefill: the 20-passage corpus in `examples/rag.py`, 383 tokens, takes
 1.79 s on a Pi 5 (214 tok/s) and 0.30 s on the Ryzen. `npx llmprobe@0.6.16`
@@ -1776,7 +1776,7 @@ side and the sixth sees all of them, which matters past about a thousand
 tokens: on a 3,483-token input the window decides the vector (the
 reference run with the window opened lands at cosine 0.950 from its own
 answer). The tokenizer is a 262,144-entry SentencePiece vocabulary run as
-BPE over characters with byte fallback, the one flavour here that is not
+BPE over characters with byte fallback, the one flavor here that is not
 byte-level.
 Against sentence-transformers 6.1 run in fp32, an f32 file's vectors are
 cosine 1.0000000 on `tests/embedcheck.py`'s texts and on that long input;
@@ -1905,9 +1905,9 @@ where E4B's did.
 Qwen3-Reranker-0.6B is the same body as the embedder with its lm_head kept
 and a fixed judge prompt — system turn, then `<Instruct>`, `<Query>`,
 `<Document>` in one user turn — and the score is P(`yes`) against P(`no`)
-from the two logits at the last position, so `pn_forward_rows` dequantises
+from the two logits at the last position, so `pn_forward_rows` dequantizes
 those two rows of the 151669 and no others. The prompt is the model card's,
-not the config's, so the converter recognises the family by name and writes
+not the config's, so the converter recognizes the family by name and writes
 the wrapper into the file's metadata; the engine reads it there. Every
 document in a request shares the head — system turn, instruction, query —
 and the context is rewound to the common token prefix rather than reset:
@@ -1936,7 +1936,7 @@ hands the model: the picture turned upright by its EXIF orientation, as
 `tests/imagecheck.py` holds that to transformers' own processor
 (`Qwen2VLImageProcessorPil`) on 39 generated files - baseline JPEG at
 4:4:4, 4:2:2, 4:2:0 and 4:4:0, progressive, restart markers, gray, CMYK,
-YCCK, all eight orientations in both byte orders, and PNG at every colour
+YCCK, all eight orientations in both byte orders, and PNG at every color
 type and bit depth, palettes, Adam7 - and on 137 COCO and OpenImages
 photographs: the same `pixel_values`, 0 of 217 million apart. The
 processor transformers 5.17 picks by default when torchvision is installed
@@ -1946,7 +1946,7 @@ Pillow's: 0.34% of those values differ from it, by at most 2 levels of 255.
 Three places where pinfer and transformers part:
 
 - **Transparency is laid on white.** `convert("RGB")` drops alpha and keeps
-  whatever colour sits under a transparent pixel, which in a logo or an
+  whatever color sits under a transparent pixel, which in a logo or an
   exported diagram is usually black, so the model would be shown a black
   square where every viewer shows the picture on a light page. pinfer
   composites straight alpha on white, (c·a + 255·(255 − a) + 127) / 255,
@@ -2193,7 +2193,7 @@ the memory does. Everything here exists to keep the arithmetic under the loads.
   them wide rather than a byte at a time, and that is the file's layout rather
   than any backend's.
 
-- **Link-time optimisation across the backend seam**, worth 6% of prefill on a
+- **Link-time optimization across the backend seam**, worth 6% of prefill on a
   Pi 5 (126.0 → 134.0 tok/s); `LTO=0` turns it off.
 
 The ARMv8.0 backend has no `SDOT` and no fp16 arithmetic, only fp16
@@ -2255,7 +2255,7 @@ panel. Intel parts with AVX512-VNNI take the same path and are unmeasured.
 Sapphire Rapids and Granite Rapids (EC2's c7i and c8i) also have AMX, and
 there the prompt of every q8_0, q4_0, q4_k and q6_k matrix runs on its
 tiles: `TDPBSSD` multiplies sixteen columns of activations, as core
-quantised them, by a sixteen-row panel of signed bytes, into exact int32
+quantized them, by a sixteen-row panel of signed bytes, into exact int32
 sums that go into the same float chains in the same order, so the bits do
 not move here either (embeddings, rerank scores, decisions, image turns and
 greedy chat turns come out byte for byte the same, decide's `latency_ms`
@@ -2287,7 +2287,7 @@ more): `backend/avx2/CLIMB.md`, 2026-10-24.
 transformer. Three layers in four replace attention with a Gated DeltaNet
 recurrence: one projection makes q, k and v, a four-tap depthwise causal
 convolution and a SiLU run over all three before they are split, q and k are
-l2-normalised, and a `[16][128][128]` fp32 state per layer is carried forward
+l2-normalized, and a `[16][128][128]` fp32 state per layer is carried forward
 by the delta rule: decay, `k^T S`, a rank-1 correction, `q^T S`. That state is
 the whole of what such a layer remembers, so eighteen of the twenty-four
 layers cost 1.05 MB each whatever the context length is, and only six have a
@@ -2295,10 +2295,10 @@ KV cache at all. The remaining quarter is grouped-query attention with
 `head_dim = 256`, a rotation over only the first 64 of those lanes at
 theta = 1e7, and a sigmoid gate on every output channel rather than one per
 head. The gate ships interleaved with q inside one projection and the
-converter splits the two apart, the zero-centred norms have their `1 +` folded
+converter splits the two apart, the zero-centered norms have their `1 +` folded
 in, and `A_log` is stored as `-exp(A_log)`; the engine therefore runs one kind
 of RMSNorm, one kind of matmul, and three new ops totalling 170 lines. Its
-tokenizer needed a fifth pre-tokenizer flavour and, for the first time, a
+tokenizer needed a fifth pre-tokenizer flavor and, for the first time, a
 normalizer: Qwen3.5 declares NFC, and `"e" + U+0301` is not `"é"` to a BPE
 table. `core/nfc.h` is 78 KB of generated tables. The 0.8B is the first model
 in this tree whose embedding is a third of it (248,320 x 1,024 rows, tied).
@@ -2395,8 +2395,8 @@ folded f32 `.pnf` differ by 4.8e-6, f32 rounding and nothing else.
 `GraniteMoeHybridForCausalLM` but are neither hybrid nor MoE; they fuse the
 SwiGLU's gate and up into one matrix, which the converter splits. The real
 hybrids, `granite-4.0-h-*`, are Mamba-2 and are refused with a message.
-Granite 4.0's tokenizer is the LFM2 flavour bit for bit; 4.2's is the GPT-2
-alternation without the digit split, a sixth flavour one line long. Two chat
+Granite 4.0's tokenizer is the LFM2 flavor bit for bit; 4.2's is the GPT-2
+alternation without the digit split, a sixth flavor one line long. Two chat
 templates, and `tokcheck` is 0 mismatches over 20,442 strings on each.
 
 **RoPE scaling is not a long-context feature.** The converter used to read
@@ -2452,7 +2452,7 @@ does. Checked the way the other architectures were: 32 positions through the
 float64 reference and through the engine's fp32 path differ by 5.6e-3, and
 forcing the reference to rotate every layer instead moves the same logits by
 5.8 — not a difference you would find by reading the output. Its tokenizer is
-llama-3's vocabulary behind LFM2's pre-tokenizer, so no new flavour; its chat
+llama-3's vocabulary behind LFM2's pre-tokenizer, so no new flavor; its chat
 template is the eleventh, one of the two here that write today's date into
 the prompt (Llama 3.2 is the other) and the only one that never closes its
 system turn.
@@ -2483,7 +2483,7 @@ SmolLM2-135M, LFM2.5-230M and Qwen3.5-0.8B, on the int8 path and on
 reference to `norm_groups = 1` moves the same logits by up to 16.4 and changes
 the argmax at 4 of 14 positions.
 
-Its tokenizer needed a **sixth pre-tokenizer flavour**. The alternation is
+Its tokenizer needed a **sixth pre-tokenizer flavor**. The alternation is
 LFM2's, digit rule and symbol class included, but the word branch is
 `(?:\p{L}|\p{M}|\u200C|\u200D)+` and there is an NFC normalizer — so
 combining marks join their letter the way Qwen3.5's do while still being able
@@ -2508,7 +2508,7 @@ code rather than against itself: the float64 reference on the bf16 weights and
 `transformers`' own fp32 forward over 256 positions differ by **3.1e-5**. It
 also needs a *thirteenth* chat template, because its 64k vocabulary spells
 token 0 `<|begin_of_text|>` and not `<|ifm|begin_of_text|>` and its Jinja opens
-with no bos at all, while normalising a past assistant turn's reasoning block
+with no bos at all, while normalizing a past assistant turn's reasoning block
 instead of replaying it. Rendering it as the 3.7B would byte-encode seven
 tokens of unseen text in front of every prompt; `template-check` is 0
 mismatches over 9 cases with the variant, 9 without it.
@@ -2641,7 +2641,7 @@ distilling one. `models/experiments/` keeps both rejected builds.
 carries eight 6-bit scales and eight 6-bit mins per 256 weights; unpacking
 them into q4_1's fp16 pairs costs nothing in quality — paired nll over 2048
 positions puts the two builds of K2-Horizon-0.9B **indistinguishable** (+0.10%,
-t 0.95), because 2^-11 of relative rounding sits well under a quantisation
+t 0.95), because 2^-11 of relative rounding sits well under a quantization
 step of 1/15 of the block range — but it costs 5.0 bits a weight where the
 source spent 4.5. `--type q4_k` copies the 144-byte blocks whole:
 
@@ -2662,7 +2662,7 @@ way Q4_K → q4_1 was: q8_0 is finer (255 levels against 63), but the two
 collapse is the only step of the three that moves perplexity in the right
 direction.
 
-Both K-quants are **passthroughs and not quantisers** — they take a GGUF that
+Both K-quants are **passthroughs and not quantizers** — they take a GGUF that
 already has those tensors, and there is no bf16 → K-quant path here, because
 what makes a K-quant worth having is llama.cpp's iterative per-sub-block
 scale search rather than the block layout.
@@ -2785,7 +2785,7 @@ So the rule, in order:
    The last two rows ship at `q8_0` outright. Qwen and Spark are left plain:
    they were already in the good regime and 7–15% of bytes for two points is
    not a trade worth making. Everything else in this tier shipped promoted —
-   until the quantiser below replaced every one of those files on 2026-09-17.
+   until the quantizer below replaced every one of those files on 2026-09-17.
 
    **What it costs is the byte ratio, and nothing else.** Granite 4.0-1b on
    the Pi 5, alternating pairs: decode 6117 → 7033 ms, **+15.0% of time for
@@ -2811,7 +2811,7 @@ the weakest of the three and is the one to revisit first: −28% of decode for
 Rule 3 is the one that wants replacing rather than tuning. Every model in it
 has **tied embeddings already at `q8_0`**, so all of that cost is in the
 `q4_1` body, and this converter has nothing between 5.0 bits and 8.5. That gap
-is the whole case for a bf16 → K-quant quantiser: 4.5 bits with a real scale
+is the whole case for a bf16 → K-quant quantizer: 4.5 bits with a real scale
 search would be *smaller than `q4_1` and better*, which dissolves the table
 above instead of trading against it.
 
@@ -2983,7 +2983,7 @@ inputs are 0.21% better (t 2.21). The fp32-input arms were built with a
 per-matrix param that kept a matmul's input in fp32 (`<name>.act_f32`, added
 in 1979af3 and removed once no file shipped it; `PN_NO_I8=1` is not the same
 arm, since it moves the text model to fp32 too). The fp32 path is the
-dequantising one, 4.4 times the int8 tower's time, and none of the cheaper partial arms is
+dequantizing one, 4.4 times the int8 tower's time, and none of the cheaper partial arms is
 distinguishable from plain `q8_0` (block 0 alone, t 1.08; blocks 0-2, t
 1.74; every `fc2`, t 1.32). The rounding is spread across the tower rather
 than concentrated where the activations are large: by vector error on six
@@ -3627,7 +3627,7 @@ and checked against it:
   attention and the SwiGLU MLP (6144 wide) both read it, and both are
   added back at once: `x + attn(ln x) + mlp(ln x)`. So the five matmuls
   that read the norm (q, k, v, gate, up) share one int8 copy of it, where
-  a llama block quantises twice.
+  a llama block quantizes twice.
 - **Attention:** 16 query heads and 8 KV heads, 128 wide.
 - **Layers** repeat [sliding, sliding, sliding, full]. A sliding layer
   looks back 4096 positions and rotates its whole head at θ 50000. A full
@@ -3698,13 +3698,13 @@ path Qwen3.5's do.
 
 That needs each codepoint's full general category (Lu, Ll, Lt and so on),
 not only its major class, so core/unicode.h now carries it
-(tools/gen_unicode.py). The case-insensitive flavours (Llama 3, Qwen3.5,
+(tools/gen_unicode.py). The case-insensitive flavors (Llama 3, Qwen3.5,
 LFM2.5, K2, Qwen3) needed one fold more than ASCII's: under `(?i)`,
 U+017F (ſ) folds to "s", so "don'ſx" is "don" "'ſ" "x", and every one of
 them now reads it so. `tests/tokcheck.py --fuzz 2000` covers all of it:
 3527 strings and 12 malformed ones with 0 mismatches, and whole files
 (code, this README, the card, prose) token for token. On the desktop it
-reads 27.8 MB of text a second, against 22.4 for Qwen3.5's flavour and
+reads 27.8 MB of text a second, against 22.4 for Qwen3.5's flavor and
 32.0 for Llama 3's (`pinfer tokenize --raw` on WikiText-2's test set, the
 whole of it against its first half, best of five each). The whole
 1.29 MB set, 277k tokens, is 54 ms of `pinfer tokenize`, the file's
@@ -3987,7 +3987,7 @@ every file with a switch, and every measurement below has thinking off.
 - **Eight are a convolution** (0, 1, 3, …, 13): one matmul makes B, C and
   x, 1024 each, then `out(C * conv(B * x))`, where `conv` is a depthwise
   3 x 3 over the patch grid with zeros past its edge. A patch reads its
-  neighbours' `B * x`, so every patch's B, C and x are made before any
+  neighbors' `B * x`, so every patch's B, C and x are made before any
   patch convolves, as every patch's K and V are stored before any attends;
   a conv layer is core/vision.c's two passes with the convolution where
   the attention was (`pn_vit_conv2d`).
@@ -4385,7 +4385,7 @@ header.
 The headers-and-footers tests pass a page whose running header and footer are
 left out. That scores a convention, not reading: Xiaomi's prompt asks for it,
 LightOnOCR-3's empty prompt transcribes the whole page (its published 88.2
-there is its grounding mode with those blocks dropped afterwards), so the pick
+there is its grounding mode with those blocks dropped afterward), so the pick
 reads the overall without them. On it, paired by page, Xiaomi is ahead of
 LightOnOCR-3 by 1.2 (t 1.2) and of OvisOCR3 by 2.8 (t 2.25), and all three are
 16–19 points ahead of the base model (t over 7); the base model also ran 26
@@ -4708,7 +4708,7 @@ heading twice).
 
 ### d1-3B, a decision model: the spike
 
-Liquid AI's d1-3B (2026-10-07, licence lfm1.0) is LFM2.5-VL-3B
+Liquid AI's d1-3B (2026-10-07, license lfm1.0) is LFM2.5-VL-3B
 post-trained to answer typed questions about a state in one forward pass.
 It generates no tokens. You give it a state (a string, any JSON value,
 pictures) and named questions in the Decision Index schema (`noul`,
@@ -4927,7 +4927,7 @@ What the wire carries, from TypeSafe's docs:
   image from its caller. Three things differ from `Image.open` followed by
   runner.py's `convert("RGB")`: EXIF orientation is applied (Pillow's
   `open` ignores it), a transparent pixel is laid on white (`convert`
-  drops the alpha and keeps the colour under it), and a 16-bit gray PNG
+  drops the alpha and keeps the color under it), and a 16-bit gray PNG
   keeps each sample's high byte (Pillow's `I;16` to RGB clips at 255).
   An opaque, upright, 8-bit picture is the same bytes (tests/imagecheck.py
   holds the reader to Pillow).
@@ -5359,7 +5359,7 @@ Spearman alone would have picked q4_k — its +0.007 is inside the statistic's
 own noise on 1379 pairs, and the paired columns say what actually happened:
 q4_k moves one clear ordering in a hundred and q4_1 one in forty, while q6_k
 moves one in five thousand. And the bytes buy no speed: embedding is prefill,
-which is compute bound, so the K-quants' dequantisation makes them *slower*
+which is compute bound, so the K-quants' dequantization makes them *slower*
 on the Pi than q8_0 and q4_1's fused kernel is 10% faster. q8_0 ships; q6_k
 is the one to take if 144 MB matters on a 4 GB board running a chat model
 beside it; below that the file is trading ranking quality for RAM alone.
@@ -5525,7 +5525,7 @@ except one 16-thread run.) The int8 path through the fp16 cache is 4.0x the
 file's speed on the Pi and 2.9x on 16 cores of the 9950X, and f32
 activations give all of it back. The fp32 K/V attention (core/forward.c,
 attn_f32_worker) costs 2% on one core and 6% on the Pi's four, but 26% on the
-9950X's sixteen for the f32 file and 47% for q8_0. It parallelises worse
+9950X's sixteen for the f32 file and 47% for q8_0. It parallelizes worse
 than the fp16 path, and the f32 file still needs it for transformers parity
 (0/17 cases through fp16). The NEON path runs mmBERT correctly:
 tests/mmbertstates.py on pi5c reads min cosine 0.996515 and mean 0.999964,
@@ -5605,7 +5605,7 @@ On the tagger it reads the same way (~/pktito-speakernames,
 runs/2026-11-19-ft0-fomc, equalization recalibrated on that checkpoint with
 tests/mmbertcalib.py: D l11 ch106 13,804, l18 ch370 5,924). Argmax flips
 against transformers fp32 are counted as that repo's eval/quant_eval.py
-counts them: span over labelled words, relation over words in a gold span.
+counts them: span over labeled words, relation over words in a gold span.
 Two held-out texts were used, 200 of train/data.py's chunks each. Hansard
 (seed 0) was neither trained on nor scored before. Supreme Court chunks
 (seed 1) were not trained on, and mostly differ from the seed-0 draw already
@@ -5644,12 +5644,12 @@ operations. Activations are quantized in blocks of 32 for every matrix. A
 pktito build that takes a whole row as the block for any of them would do
 worse than this.
 
-### A quantiser of our own, and what it changes
+### A quantizer of our own, and what it changes
 
 The section above ended by saying rule 3 wanted replacing, and the case for a
 K-quant encoder was that 4.5 bits with a real scale search would be smaller
 than `q4_1` and better. It was built the same day (`tools/pinfer_tools/kquant.py`:
-llama.cpp's `make_qkx2_quants` and `make_qx_quants`, vectorised over every
+llama.cpp's `make_qkx2_quants` and `make_qx_quants`, vectorized over every
 sub-block of a tensor in numpy) and it is gated the way everything here is —
 against a file whose answer we already know. K2-Horizon-0.9B is the one model
 with an f32 baseline *and* a vendor Q4_K_M made with an importance matrix:
@@ -6168,7 +6168,7 @@ Q6_K promotion spends on the other 29.
 
 What q4_k is *not* is a quality win over the repack. See [the quantization
 decision](#the-quantization-decision): the fp16 rounding the repack does is
-two orders of magnitude below the quantisation step it rounds, and the two
+two orders of magnitude below the quantization step it rounds, and the two
 builds are indistinguishable at t 0.95. q4_k buys the authors' quantization
 at the flat build's size instead of 7.4% above it.
 **And the same reframing reopened q6_k**, whose 26.25 bytes per 32 weights was
@@ -6181,10 +6181,10 @@ clock: **decode −3.7%, prefill +2.5%, file −7.4%**, three ABBA quads each,
 3/3 both ways.
 
 Three readers for the *whole* file buys nothing — q6_k's −22.5% on 22% of the
-weights is cancelled by q4_k's +7.2% on the other 78% — so the combined
+weights is canceled by q4_k's +7.2% on the other 78% — so the combined
 ledger is not the sum of two measurements. Per weight *type* was measured
 and does nothing (−0.86% against a control that reads +0.33% from nothing).
-**Per file did, for one day.** The three all-q6_k files the quantiser ships
+**Per file did, for one day.** The three all-q6_k files the quantizer ships
 — Granite 4.0-350m, Qwen3.5-0.8B, Spark-X2.5-1.7B — each measured faster on
 three readers on the morning of 2026-09-17 (Spark −6.6%, Granite 4.0-350m
 −7.0%, 4/4 pairs), because q6_k's six-bit unpack was issue bound at two and a
@@ -6215,9 +6215,9 @@ One file, mmap'd read-only, nothing copied, identical on every backend.
                          name, weight type, provenance, sha-256 of the payload
 [pn_param * n]           key/value table: u32 / i32 / f32
 [pn_tensor_desc * n]     canonical name[64], type, dims, offset, nbytes
-[tokenizer blob]         resolved byte-level BPE, pre-tokenizer flavour,
+[tokenizer blob]         resolved byte-level BPE, pre-tokenizer flavor,
                          chat template id, up to four stop tokens
-[metadata]               key\0value\0 pairs: licence, credit, provenance, ...
+[metadata]               key\0value\0 pairs: license, credit, provenance, ...
 ... pad to 64 ...
 [tensor data, each 64-byte aligned]
 ```
@@ -6230,7 +6230,7 @@ One file, mmap'd read-only, nothing copied, identical on every backend.
   bytes it was made from (`source`, `source_file`, `revision`, `source_sha256`,
   and the `card` and `source_url` links that follow from them), what may be
   done with it (`license`, `credit`, `notice` — "Built with Llama" where the
-  licence demands it), and how this file was made (`recipe`, `converter`,
+  license demands it), and how this file was made (`recipe`, `converter`,
   `converted`, `pinfer_min`). `--meta KEY=VALUE` adds a key or overrides one
   the card got wrong, `pinfer info` and `-v` print them all, `pn_model_meta()`
   looks one up. Its offset and size live in what was header padding, so a file
@@ -6306,7 +6306,7 @@ the board and so lives with the kernels. Nothing in `core/` holds an intrinsic.
 correct; the integer paths are integer arithmetic, so `tests/kcheck` holds
 every other backend to exact agreement on them.
 
-## Specialisation
+## Specialization
 
 A ≤4B model earns its keep on a narrow task, so steering vectors and LoRA
 adapters are runtime inputs rather than an afterthought.
@@ -6370,7 +6370,7 @@ core/pinfer.h       the model, the context, and the op set an arch is written in
 core/forward.c      the chunk loop, the KV cache, the ops. This is the engine.
 core/model.c        mmap, bind by canonical name, prefault, param lookup
 core/pool.c         the thread pool: spin, then park; one atomic as the barrier
-core/tokenizer.c    BPE, byte-level or over characters, and the pre-tokenizer flavours
+core/tokenizer.c    BPE, byte-level or over characters, and the pre-tokenizer flavors
 core/chat.c         the chat templates, thirty lines of C each, no Jinja
 core/chat_tools.c   json.dumps, str() and repr(), Gemma 4's and K2's tool formats
 core/sampler.c      top-k / top-p / min-p / temperature / penalties, log-probs
@@ -6485,11 +6485,11 @@ Spark, 281 of 282, same bug. `pinfer-tools compare a.pnf b.pnf` is the tool.
 **The tokenizer.** `tests/tokcheck.py` diffs pinfer's ids against the
 checkpoint's own `tokenizers` on a corpus that lives on the seams — contraction
 suffixes, digit runs, CJK, emoji, whitespace runs, added tokens spelled out
-inside text — plus fuzz. **0 mismatches over ~20k strings per flavour**, four
-flavours; the Qwen2/Qwen3 flavour that Qwen3-Embedding brought, 842 strings
+inside text — plus fuzz. **0 mismatches over ~20k strings per flavor**, four
+flavors; the Qwen2/Qwen3 flavor that Qwen3-Embedding brought, 842 strings
 and the same fuzz, 0. Gemma's, the SentencePiece vocabulary run as BPE over
 characters, 2,474 strings with 2,000 of fuzz, 0 (2026-10-08): its seams are
-in the corpus for every flavour now, and they are how a typed U+2581 was
+in the corpus for every flavor now, and they are how a typed U+2581 was
 found tokenizing as bytes instead of as the space the reference turns
 every space into (548 misses before). Since 2026-10-28 it also holds a
 byte-level file to its **whole vocabulary**, each entry on a line of its
@@ -6508,7 +6508,7 @@ source digest it has, LFM2.5-2.6B its GGUF's. A retag keeps the metadata it
 does not rewrite (d1-3B's prompt digest, an embedder's prompts) and the
 sampling defaults of a file that draws no tokens. `make check`
 runs tokcheck on the embedder files as well as the chat ones, since two
-flavours arrived with them, and `tests/smoke.py` on the two embedders and
+flavors arrived with them, and `tests/smoke.py` on the two embedders and
 the reranker (`make check-kind`, no checkpoint needed): each way of asking
 one for text must end in the line naming its command, that command must
 answer, and the server must 400 both completions while its own endpoint
@@ -6519,9 +6519,9 @@ answers.
 `tests/embedcheck.py` runs the checkpoint in fp32 through
 `transformers` with the model card's own pooling and diffs every vector
 against `pinfer embed`, then the pairwise cosine matrix and each text's
-nearest neighbour, counting a neighbour only where the reference prefers it
+nearest neighbor, counting a neighbor only where the reference prefers it
 by a clear margin. Qwen3-Embedding-0.6B at q8_0: min cosine 0.9985, every
-clear neighbour the same; EmbeddingGemma 2 as shipped, 0.99963, the same.
+clear neighbor the same; EmbeddingGemma 2 as shipped, 0.99963, the same.
 `tests/stsbcheck.py --retrieval` is the asymmetric version, queries against
 documents each with its prompt, which is what separated EmbeddingGemma 2's
 builds where the STS-B pairs could not. `tests/rerankcheck.py` does the
@@ -6620,11 +6620,11 @@ next person. Both logs record software prefetch in the decode dot measuring
 and `backend/neon/CLIMB.md` records two ways of working around a busy board
 that are both invalid: there is no substitute for a quiet one.
 
-## Licences
+## Licenses
 
 The code is **Apache-2.0** (`LICENSE`). The model files are each under their
 authors' terms, which a converted `.pnf` inherits; the converter writes the
-licence it found on the model card into the file's metadata table, and
+license it found on the model card into the file's metadata table, and
 `pinfer info` prints it.
 
 - **SmolLM2, SmolLM3, Granite 4, Qwen3.5, K2-Horizon, North-Micro-Vision,
@@ -6632,26 +6632,26 @@ licence it found on the model card into the file's metadata table, and
 - **Aion-1.0-Instruct-2.3B** is MIT, Copyright (c) Microsoft Corporation;
   the notice is to travel with copies (`docs/model-licenses/aion-mit.txt`,
   the checkpoint's `LICENSE`).
-- **Ling-3.0-tiny** is MIT by its card, which has no licence file and no
-  copyright line to quote; the file's metadata carries the licence and
+- **Ling-3.0-tiny** is MIT by its card, which has no license file and no
+  copyright line to quote; the file's metadata carries the license and
   credits inclusionAI.
 - **MiMo-V2.6-Distill-Qwen-9B** is MIT: Xiaomi's fine-tune of Qwen3.5-9B,
-  published under its own licence rather than the base model's. The notice
+  published under its own license rather than the base model's. The notice
   travels in the file's metadata like every other.
 - **Llama 3.2** is under the Llama 3.2 Community License, which permits
-  redistribution of derivatives with the licence and a "Built with Llama"
+  redistribution of derivatives with the license and a "Built with Llama"
   notice attached; the checkpoints themselves are gated on Hugging Face.
 - **LFM2 / LFM2.5 / LFM3** are under the **LFM Open License** (v1.0 for
   LFM3, from its checkpoint's `LICENSE`). It permits research,
   personal and commercial use, and it permits redistribution — including of
-  converted files — provided the licence travels with them and modifications
+  converted files — provided the license travels with them and modifications
   are noted. Commercial use is gated on an annual-revenue threshold (around
   US$10M at the time of writing). Read the current text before publishing
   anything derived from them, and keep the notice with the `.pnf`.
 - **MiniCPM5** and **Spark-X2.5 / X2.6**: see each model's card on Hugging Face. Their
   terms are the authors' to state, not this README's to paraphrase.
 
-Converting a checkpoint does not change its licence; a `.pnf` is a derivative.
+Converting a checkpoint does not change its license; a `.pnf` is a derivative.
 
 The files on models.pinfer.dev go up with the texts their terms ask to
 travel with them, each at its own address on the same server and named by
@@ -6659,13 +6659,13 @@ the file's `license.texts` in `models.json`: Apache-2.0, the LFM Open License
 v1.0, the Llama 3.2 Community License with its Acceptable Use Policy and
 Notice, and OpenMDW-1.1, each the licensor's own bytes (`docs/model-licenses`
 says where each came from). MiMo-V2.6-Distill-Qwen-9B's card names MIT but
-publishes no licence text, so its entry carries the Apache-2.0 of its
+publishes no license text, so its entry carries the Apache-2.0 of its
 Qwen3.5-9B base and its `source.card` states the MIT. The Llama 3.2 files
 there are **Built with Llama**.
 
 `vendor/udecode`, the JPEG and PNG decoder, is a project of its own, under
 Apache-2.0 or MIT at your choice (`vendor/udecode/LICENSE`). Its JPEG IDCT,
-upsampling and colour conversion are adapted from the Independent JPEG
+upsampling and color conversion are adapted from the Independent JPEG
 Group's code and carry the IJG's terms too (`vendor/udecode/README.ijg`),
 which ask a binary's documentation to say so: this software is based in
 part on the work of the Independent JPEG Group. The header of
@@ -6683,7 +6683,7 @@ part on the work of the Independent JPEG Group. The header of
 - BPE only: byte-level, or over characters with byte fallback for a
   SentencePiece vocabulary shipped as BPE (Gemma 4's, checked with
   tokcheck). A Unigram model does not exist here; Llama 2's normalizer
-  prepends a U+2581 that this flavour does not, and older Gemmas'
+  prepends a U+2581 that this flavor does not, and older Gemmas'
   tokenizers have not been checked.
 - Gemma 4 is E2B and E4B (and NVIDIA's post-train of E4B, Nemotron 3.5
   Bolt), as chat models that read images, and EmbeddingGemma 2, which embeds

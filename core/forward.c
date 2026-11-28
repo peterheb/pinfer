@@ -253,7 +253,7 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
     /* The activations start on a cache line, which pn_alloc_lazy promises
      * on Windows too where pn_alloc does not: the attention workers write
      * them in sixteen-float slices, one thread a slice, and from a 16-byte
-     * base each slice shares a line with its neighbours' (the scores below
+     * base each slice shares a line with its neighbors' (the scores below
      * say what that cost). Lazy as well, because they are [chunk][...] and
      * a decode step only ever touches the first column: 34 MB of SmolLM3-3B's
      * scratch is a 128-column prompt chunk. */
@@ -269,7 +269,7 @@ pn_ctx *pn_ctx_new(pn_model *m, uint32_t max_ctx) {
      * line of floats, so that no two threads write one line; that holds only
      * if the rows start on a line, which pn_alloc_lazy promises everywhere
      * and pn_alloc only off Windows (core/os_win.c). From a 16-byte base
-     * every piece straddled two lines shared with its neighbours, and
+     * every piece straddled two lines shared with its neighbors, and
      * sixteen threads false-sharing on every score made the Windows build's
      * decode attention 170 us a call against 18 natively on the same 9950X:
      * SmolLM2-135M at 512 positions decoded at 136-141 tok/s against
@@ -414,7 +414,7 @@ void pn_ctx_release(pn_ctx *c) {
 /* What a snapshot has to hold is decided by which state a later position
  * overwrites. A full-attention layer's KV is not overwritten - slot p belongs
  * to token p forever - so moving `pos` back is the whole of rewinding it, in
- * either flavour of snapshot. The three that are overwritten are copied:
+ * either flavor of snapshot. The three that are overwritten are copied:
  *
  *   conv carry    [width-1][channels] per conv and linear layer
  *   delta state   [lin_v_heads][lin_k_dim][lin_v_dim] per linear layer
@@ -790,7 +790,7 @@ void pn_add_bias(pn_ctx *c, float *x, const pn_tensor *b, uint32_t T) {
  *
  * The probe runs in rounds: each round every pair still in the running gets
  * one decode token, the order forward on one round and reversed on the next
- * so that drift favours none. A pair is judged by its fastest token, since
+ * so that drift favors none. A pair is judged by its fastest token, since
  * whatever else the machine does can only add to a token's time: one token
  * that ran late says nothing about the pair, and a sum lets it outweigh the
  * clean ones. From the second round on, a pair whose fastest token is more
@@ -1041,7 +1041,7 @@ static void dec_end(int which) {
  * the width is raced as decode's pair is, on the prompt's own chunks: where
  * the pool has fast cores and slow ones, four full chunks run on the pool,
  * the fast cores, the fast cores and the pool (A B B A, so that the
- * attention's growth along the prompt favours neither), either out after
+ * attention's growth along the prompt favors neither), either out after
  * the first two if PN_DEC_DROP behind, the fast cores kept only if
  * PN_DEC_GAIN ahead over the four, the pool being what the tree did before.
  * The process's first full chunk is not one of them: smollm2-135m's ran
@@ -1147,7 +1147,7 @@ static void prompt_end(void) {
 }
 
 
-/* PN_NO_I8=1 falls back to dequantise-and-multiply in fp32, which is what the
+/* PN_NO_I8=1 falls back to dequantize-and-multiply in fp32, which is what the
  * int8 path is measured against and how a suspected kernel bug is bisected. */
 static int i8_enabled(void) {
     static int v = -1;
@@ -1175,12 +1175,12 @@ typedef struct {
     pn_deal d;
 } mm_job;
 
-/* Quantising the chunk's activations is O(T*cols) against the row loop's
+/* Quantizing the chunk's activations is O(T*cols) against the row loop's
  * O(rows*cols), so it looked small enough to leave on the calling thread when
  * it was written. It is not: it is the last serial block left in prefill, and
  * a serial block costs as many times its own share of wall clock as there are
  * cores. Every other per-token step here - rmsnorm, rope, the cache write,
- * swiglu - already went onto the pool for exactly this reason; the quantiser
+ * swiglu - already went onto the pool for exactly this reason; the quantizer
  * was missed because its cost is charged to the matmul it precedes rather
  * than to a step of its own. Rows are independent and write disjoint memory,
  * so this is bit-exact: the same q, d and sum bytes, computed on four cores
@@ -1229,26 +1229,26 @@ static void mm_worker(void *ud, int idx, int nth) {
 }
 
 /* Whether this matmul takes the int8 path, and the chunk's activations
- * quantised for it if it does. */
+ * quantized for it if it does. */
 static int act_prepare(pn_ctx *c, const float *x, const pn_tensor *w, uint32_t T) {
     uint32_t cols = w->cols;
     /* q4_k's row is whole 256-weight super-blocks; the other two are 32s. A
      * width that does not divide falls through to the f32 path, which
-     * dequantises the row - correct, and nothing real takes it. */
+     * dequantizes the row - correct, and nothing real takes it. */
     uint32_t blk = (w->type == PN_Q4_K || w->type == PN_Q6_K) ? PN_QK_K : PN_QK;
     int use_i8 = i8_enabled() && (cols % blk) == 0
                  && (w->type == PN_Q8_0 || w->type == PN_Q4_1
                      || w->type == PN_Q4_0
                      || w->type == PN_Q4_K || w->type == PN_Q6_K);
     if (use_i8) {
-        /* Quantise the activations once for the whole matmul - O(T*cols)
+        /* Quantize the activations once for the whole matmul - O(T*cols)
          * against the row loop's O(rows*cols) - and once for the whole *run*
          * of matmuls that share one activation, which is what the key below
          * is for: q, k and v read one normed row and gate and up read
-         * another, so a llama layer quantises four times rather than seven
+         * another, so a llama layer quantizes four times rather than seven
          * and a spark layer three. `deint` is part of the key because the
          * q4_1 decode kernel wants a block in a different order from the
-         * q8_0 one. Worth 30% of the quantiser (49.5 of 163.5 ms per
+         * q8_0 one. Worth 30% of the quantizer (49.5 of 163.5 ms per
          * 512-token prefill) and not a bit of difference to the output. */
         int deint = pn_k_act_deinterleave(w->type, T);
         if (c->xq_src != x || c->xq_cols != cols || c->xq_T != T
@@ -1335,7 +1335,7 @@ void pn_matmul(pn_ctx *c, float *out, const float *x, const pn_tensor *w, uint32
 /* Several experts of one stacked tensor in one pool round (core/moe.c).
  * Expert i is rows [ex[i]*rows, (ex[i]+1)*rows) of `stack`; it reads the nc[i]
  * consecutive columns of x from xc[i] and writes the same count of columns of
- * out from oc[i], each [rows] wide. x is quantised once for all of them, and
+ * out from oc[i], each [rows] wide. x is quantized once for all of them, and
  * every row is computed by the kernel pn_matmul would have called on the
  * expert alone, with the same activations, so the bits are pn_matmul's.
  * Worth it because the experts are small: Ling 3.0 runs nine of 1024 and nine
@@ -1371,7 +1371,7 @@ static void mme_worker(void *ud, int idx, int nth) {
     }
 }
 
-/* How many columns of width `cols` the quantised activations hold. */
+/* How many columns of width `cols` the quantized activations hold. */
 size_t pn_act_room(const pn_ctx *c, uint32_t cols) {
     size_t C = c->chunk, w = c->m->widest;
     size_t q = C * (w + PN_XQ_PAD) / (cols + PN_XQ_PAD);
@@ -1383,7 +1383,7 @@ void pn_matmul_experts(pn_ctx *c, float *out, const float *x, uint32_t xT,
                        const pn_tensor *stack, uint32_t rows,
                        const uint32_t *ex, const uint32_t *xc, const uint32_t *oc,
                        const uint32_t *nc, uint32_t n) {
-    /* every expert's activations quantised alike, as each would alone */
+    /* every expert's activations quantized alike, as each would alone */
     int same = 1;
     for (uint32_t i = 0; i < n; i++)
         same &= pn_k_act_deinterleave(stack->type, nc[i]) == pn_k_act_deinterleave(stack->type, xT);
@@ -1603,7 +1603,7 @@ static void attn_worker(void *ud, int idx, int nth) {
 
         /* The whole run in one call rather than one call per position: the
          * kernel then picks its own traversal, which with the head_dim
-         * specialisation and the vector softmax under it is worth 53% of this
+         * specialization and the vector softmax under it is worth 53% of this
          * loop on this geometry (backend/neon-dp/CLIMB.md h3-h6). A ring that
          * wraps is two runs, [slot, slot + run) and then [at2, at2 + n - run)
          * from the ring's start, and the split is exact because for a given
@@ -2116,11 +2116,11 @@ typedef struct {
  * pn_k_conv_silu in the backend, because it is 12% of that model's prefill.
  *
  * Written the obvious way - channel outer, a rolling history, positions
- * inner - this is a loop nest gcc will not vectorise, and it ran at 0.35
+ * inner - this is a loop nest gcc will not vectorize, and it ran at 0.35
  * GMAC/s, 3-5% of an LFM2.5 prefill. So the walk goes position by position
  * over a tile of channels instead, with the tile's taps turned tap-major on
  * the stack: every inner loop is then one pass over contiguous channels,
- * which gcc does vectorise. A tap that reaches back into the chunk recomputes
+ * which gcc does vectorize. A tap that reaches back into the chunk recomputes
  * that row's b * x (one rounding, the same float) rather than keeping it;
  * one that reaches before the chunk reads the carry, which is rewritten only
  * after the walk. Each output takes the same products and fused adds in the
@@ -2774,7 +2774,7 @@ void pn_token_logits(pn_ctx *c, const int32_t *tokens, uint32_t n, float *out) {
     free(h); free(x); free(y);
 }
 
-/* One dequantised row at a time into a worker's f32 slab, the one the gemm's
+/* One dequantized row at a time into a worker's f32 slab, the one the gemm's
  * own f32 path uses, and its dot with every hidden state in double, as the
  * norm's sum is. A worker owns whole rows, so an output is the same bits at
  * any thread count. Dealt out over the pool because of d1-2B's boxes

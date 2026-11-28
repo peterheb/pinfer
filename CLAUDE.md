@@ -13,7 +13,7 @@ gets as much out of that board as the silicon allows.
    what one kind of CPU adds. Code outside the backends is written for a
    reader first, and a clever form has to buy something measurable.
 2. **Is it the most the hardware can give?** A backend kernel file is the one
-   place allowed to be dense. Micro-optimise it freely, with inline asm where
+   place allowed to be dense. Micro-optimize it freely, with inline asm where
    the compiler measurably loses, but only on measurements (see Measuring).
    Being educational is no reason to leave speed behind on hardware this small.
 3. **Does it hand the user a decision they can't make well?** Don't. Make
@@ -44,6 +44,8 @@ CPU, never as a requirement.
 - Comments explain *why* and carry the number that justified it. Say where the
   number came from (a `CLIMB.md` row, a test), because a bare figure goes stale
   when the kernel under it changes.
+- American spelling everywhere new: license, quantize, color, behavior,
+  neighbor. Identifiers and the dated logs keep what they were written with.
 - Comments and commit messages describe the code and its measurements as they
   stand. A reader has the tree, not the conversation that produced it, so
   "we found" and "this session" tell them nothing they can check.

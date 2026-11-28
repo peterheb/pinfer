@@ -31,7 +31,7 @@
  * other llama file - has every layer full and one table, as before.
  *
  * q, k and v stay three matrices rather than one fused qkv. A mixed-precision
- * quantisation gives them different types - q and k at four bits, v at eight
+ * quantization gives them different types - q and k at four bits, v at eight
  * is a common choice - and fusing would force one type on all three, which is
  * exactly the decision the model's authors already made on our behalf. Three
  * matmuls instead of one costs two extra pool barriers per layer, about 1% of

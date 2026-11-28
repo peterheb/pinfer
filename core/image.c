@@ -96,7 +96,7 @@ static int parse_ppm(const uint8_t *buf, size_t len, uint32_t max_pixels, uint8_
  * the source: output pixel (x, y) is source pixel base + x*dx + y*dy, and
  * 5-8 swap the sides. tests/imagecheck.py holds all eight to Pillow.
  *
- * Alpha. convert("RGB") drops it and keeps whatever colour sits under a
+ * Alpha. convert("RGB") drops it and keeps whatever color sits under a
  * transparent pixel, which in a logo or an exported diagram is usually
  * black: the model would be shown a black square where every viewer and
  * browser shows the picture on a light page. So a pixel is laid on white
@@ -217,7 +217,7 @@ int pn_image_decode(const uint8_t *buf, size_t len, uint32_t max_pixels, uint8_t
  * of sixteen passes, 0.93 s on the Pi 5 and 6.1 s on the Pi 3, in 157 MB;
  * a 16-bit RGBA Adam7 PNG, Paeth-filtered throughout, takes 0.38 s and
  * 1.55 s in 161 MB. Where that is more than the board has to spare, the
- * model's pages are read back in afterwards; nothing is refused.
+ * model's pages are read back in afterward; nothing is refused.
  *
  * The ceiling, 48 Mi-pixel (50.3 Mpixel, so a 50 Mpixel camera mode fits):
  * time. udecode's work grows with the cap whatever the file's size - 300 kB
@@ -329,7 +329,7 @@ static uint8_t *b64_decode(const char *s, size_t *out_n) {
 }
 
 /* The media types a data URL may name. The bytes decide the format, as they
- * do for Pillow, so a PNG labelled image/jpeg still reads; the type only
+ * do for Pillow, so a PNG labeled image/jpeg still reads; the type only
  * turns away what is plainly something else, with a sentence that says so. */
 static const char *const url_types[] = {
     "image/jpeg", "image/jpg", "image/pjpeg", "image/png", "image/x-portable-pixmap",

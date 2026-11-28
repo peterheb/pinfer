@@ -36,11 +36,11 @@ import subprocess
 import sys
 
 # The least cosine to sentence-transformers' float32 vector, per file kind:
-# an f32 tower over the shipped q8_0 text tower, and any quantised tower.
+# an f32 tower over the shipped q8_0 text tower, and any quantized tower.
 # Measured (2026-10-16, avx2): EmbeddingGemma 2 with an f32 tower 0.99996 at
 # worst on the images below, the text tower's own q8_0 + q6_k embedding
 # 0.99963 on text (models.json); the limits leave room for those and for a
-# quantised tower's own few thousandths, and a wiring mistake is far below.
+# quantized tower's own few thousandths, and a wiring mistake is far below.
 MIN_COS = {"f32": 0.999, "q": 0.99}
 
 # name, the matplotlib sample it is made from (tests/visionref.py's), size

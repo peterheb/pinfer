@@ -55,13 +55,13 @@ void pn_clamp(pn_ctx *c, float *x, float lo, float hi, size_t n) {
 }
 
 /* LFM3-VL's convolution over the patch grid (core/vision.h). Each output
- * row reads its neighbours' b * x where they sit in merge-block order: the
+ * row reads its neighbors' b * x where they sit in merge-block order: the
  * vendor's code turns the rows into a raster grid to convolve and back,
  * which is the same sum and two copies more. A tap past the grid's edge
  * reads the zero padding, so it is left out. b * x is taken again at every
  * tap that reads it, one rounding of the same two floats, as pn_shortconv
  * takes it; each inner loop is one pass over contiguous channels, which the
- * compiler vectorises; and the taps go in raster order, the reference's. */
+ * compiler vectorizes; and the taps go in raster order, the reference's. */
 typedef struct {
     const float *w, *b, *cc, *x;
     float *out;
@@ -297,7 +297,7 @@ static void prenorm_qkv(const pn_vision *v, pn_ctx *c, uint32_t l, const float *
                         uint32_t T, float *q, float *k, float *val) {
     const pn_vit_layer *L = (const pn_vit_layer *)v->layers + l;
     pn_layernorm(c, c->xn, x, &L->ln1, &L->ln1_b, T, v->hidden, v->eps);
-    /* the three matmuls first: they share one quantised activation, which
+    /* the three matmuls first: they share one quantized activation, which
      * the first bias add would drop */
     pn_matmul(c, q, c->xn, &L->q, T);
     pn_matmul(c, k, c->xn, &L->k, T);
@@ -360,7 +360,7 @@ int pn_vit_smart_grid(const pn_model *m, uint32_t w, uint32_t h, uint32_t *rw, u
 }
 
 /* float32 throughout, as transformers' fast processors' fused
- * rescale-normalise computes it: for a mean and std of 0.5 that is
+ * rescale-normalize computes it: for a mean and std of 0.5 that is
  * (q - 127.5) / 127.5, the same bits in numpy */
 void pn_vit_norm_table(pn_model *m, float norm[3][256]) {
     for (int c = 0; c < 3; c++) {

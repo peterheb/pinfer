@@ -9,7 +9,7 @@
  *
  * Defaults are Granite 4.2-3B at the bench's decode position: 40 layers,
  * 8 kv heads, G = 5, head_dim 64, 544 cached positions - 49.8 MB of cache
- * per token, which is what makes the DRAM behaviour representative.
+ * per token, which is what makes the DRAM behavior representative.
  *
  * PN_AB_THREADS  pool threads; 4 is what a decode step uses, but 1 is the
  *                usable instrument - at 4 the medians spread 20-30% because
@@ -20,7 +20,7 @@
  * PN_AB_KSOFT    take the softmax from the backend (pn_k_softmax_row) rather
  *                than the scalar copy below, on the new path only
  * PN_AB_SMODE    a deliberately wrong softmax, run only to price a ceiling:
- *                1 sum in float, 2 no max pass, 3 no normalise pass,
+ *                1 sum in float, 2 no max pass, 3 no normalize pass,
  *                4 no exponential, 5 vector max pass, 6 the kernel's rowmax
  * PN_AB_PREPS    profiled passes per path; the scores/softmax/accum line is
  *                then medians rather than one pass (default 1)

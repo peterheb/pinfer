@@ -74,7 +74,7 @@ static void put(pn_md *md, const char *s, size_t n) {
 /* Every change is a reset followed by the whole new style, so what the
  * terminal shows is always exactly `sgr`, and nothing needs to know how to
  * turn one attribute off on its own (SGR 22 clears bold and dim together).
- * Colours are the basic palette, so the terminal's theme picks the RGB. */
+ * Colors are the basic palette, so the terminal's theme picks the RGB. */
 static void set_style(pn_md *md, unsigned s) {
     if (!(md->flags & PN_MD_ANSI) || s == md->sgr) return;
     put(md, "\033[0", 3);

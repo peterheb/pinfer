@@ -189,7 +189,7 @@ def png_fixtures(rng):
                                  interlace=True), "opaque")
     out["png_ga16_adam7"] = (png(rng.integers(0, 65536, (hh, ww, 2)), 4, 16, interlace=True), "alpha")
     out["png_gray16_adam7"] = (png(rng.integers(0, 65536, (hh, ww, 1)), 0, 16, interlace=True), "gray16")
-    # every (colour, alpha) pair once: the composite's rounding, all of it
+    # every (color, alpha) pair once: the composite's rounding, all of it
     c, al = np.meshgrid(np.arange(256), np.arange(256), indexing="ij")
     out["png_rgba8_every_pair"] = (png(np.stack([c, 255 - c, c, al], -1), 6, 8), "alpha")
     # an orientation in an eXIf chunk, which Pillow's exif_transpose obeys

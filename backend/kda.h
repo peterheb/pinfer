@@ -11,7 +11,7 @@
  *     out      = (qscale * q)^T S
  *
  * In the same two passes and the same orders as delta_step in backend/ref,
- * so a backend that later specialises it can be held to these bits. */
+ * so a backend that later specializes it can be held to these bits. */
 #ifndef PN_BACKEND_KDA_H
 #define PN_BACKEND_KDA_H
 

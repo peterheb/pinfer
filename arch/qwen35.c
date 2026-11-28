@@ -16,15 +16,15 @@
  *
  * The linear layers are the interesting half. One projection produces q, k and
  * v stacked; a depthwise causal convolution four taps wide and a SiLU run over
- * all three of them together; q and k are l2-normalised; and then a per-head
+ * all three of them together; q and k are l2-normalized; and then a per-head
  * [128][128] fp32 state is carried forward by the delta rule. That state is
  * the whole of what such a layer remembers, so eighteen of the twenty-four
  * layers cost 1.05 MB each whatever the context length is and only six of them
- * have a KV cache at all. Their output is normalised by a *gated* RMSNorm,
+ * have a KV cache at all. Their output is normalized by a *gated* RMSNorm,
  * which is an ordinary RMSNorm followed by pn_swiglu against a fourth
  * projection - `silu(z) * normed` is exactly what pn_swiglu(z, normed) is.
  *
- * The zero-centred norms (the model multiplies by 1 + w, not w) are folded by
+ * The zero-centered norms (the model multiplies by 1 + w, not w) are folded by
  * the converter, so every norm below is a plain pn_rmsnorm.
  */
 #include "pinfer.h"
@@ -186,7 +186,7 @@ static void qwen35_linear(pn_ctx *c, const qwen35_layer *L, uint32_t l,
     /* One convolution over all of q, k and v before they are split, so the
      * three views below are into one [T][conv_dim] buffer. */
     pn_conv_silu(c, l, &L->conv_w, qkv, g->conv_dim, T, y);
-    /* q and k are adjacent in each row, so their heads normalise as one run */
+    /* q and k are adjacent in each row, so their heads normalize as one run */
     pn_l2norm_heads(c, y, T, 2 * g->lin_k_heads, g->lin_k_dim, g->conv_dim,
                     QWEN35_L2_EPS);
     /* the state has to see every column; its output is only read from t0 */
@@ -194,8 +194,8 @@ static void qwen35_linear(pn_ctx *c, const qwen35_layer *L, uint32_t l,
                    a, b, &L->lin_A, &L->lin_dt, T, o);
     if (!n) return;
     o += (size_t)t0 * g->val_dim;
-    /* The gated RMSNorm, in two ops: normalise per value head with a weight
-     * that is *not* zero-centred, then z = silu(z) * normed. */
+    /* The gated RMSNorm, in two ops: normalize per value head with a weight
+     * that is *not* zero-centered, then z = silu(z) * normed. */
     pn_rmsnorm(c, o, o, &L->lin_norm, n * g->lin_v_heads, g->lin_v_dim);
     pn_swiglu(c, z, o, (size_t)n * g->val_dim);
     pn_matmul(c, xn, z, &L->lin_out, n);

@@ -19,7 +19,7 @@
  * well as on bytes read.
  *
  * Everything else is shared with neon-dp deliberately: the same activation
- * quantisation (int8, one scale per 32, ties away from zero), the same
+ * quantization (int8, one scale per 32, ties away from zero), the same
  * four-block accumulator group so that a horizontal reduction happens once
  * per four blocks rather than once per block, the same [even lanes][odd
  * lanes] activation order for fused q4_1 decode.
@@ -137,7 +137,7 @@ void pn_k_store_f16(uint16_t *dst, const float *src, uint32_t n) {
     for (; i < n; i++) dst[i] = pn_k_f32_to_f16(src[i]);
 }
 
-/* ------------------------------------------------- activation quantise -- */
+/* ------------------------------------------------- activation quantize -- */
 
 /* A packed q4_1 byte holds weights 2k and 2k+1, so masking a 16-byte load
  * yields the even weights in one register and the odd ones in another. Laying
@@ -210,7 +210,7 @@ void pn_k_quantize_row_i8(const float *x, int8_t *q, float *d, float *sum,
     }
 }
 
-/* --------------------------------------------------------- dequantise -- */
+/* --------------------------------------------------------- dequantize -- */
 
 void pn_k_dequant_row(float *out, const void *row, uint32_t type, uint32_t n) {
     if (type == PN_Q4_0) {
@@ -333,7 +333,7 @@ static inline int32x4_t pn_mac32(int32x4_t s, int8x16_t w0, int8x16_t w1,
 
 /* 32 nibble MACs into s: `w0` and `w1` are sixteen unpacked nibbles each,
  * `a0`/`a1` their activations. A nibble is 0..15 (or -8..7, the q4_0 panel's
- * centred form, which the lanes read as signed), so a product is at most 1905
+ * centered form, which the lanes read as signed), so a product is at most 1905
  * and four fit in an int16 lane: one SADALP does the whole block and a
  * four-bit block costs five ops where q8_0 costs six. Every four-bit type in
  * the file — q4_1's even/odd halves, q4_0's j and j+16 halves, q4_k's two
@@ -462,7 +462,7 @@ static inline int32x4_t pn_mac16(int32x4_t s, int8x16_t w, int8x16_t a) {
         (acc) = vfma_laneq_f32((acc), vext_f32(mh_, mh_, 1), x_, 3);           \
     } while (0)
 
-/* Dot of a plain int8 row (q8_0 quants) against a pre-quantised int8
+/* Dot of a plain int8 row (q8_0 quants) against a pre-quantized int8
  * activation column: six ops a block into its own int32 vector. */
 static float pn_dot_q8(const void *row, uint32_t cols,
                        const int8_t *xq, const float *xd) {
@@ -565,7 +565,7 @@ static inline float pn_dot_q4(const void *row, uint32_t cols, const int8_t *xq,
  * four blocks, which on the A72 cost 6.5% of a decode token (CLIMB.md e6). ggml's nibble
  * order puts weights j and j+16 of a block in byte j, so the two masked
  * registers index the activation block at +0 and +16, the plain order the
- * quantiser produces. lfm2.5-230m on a Pi 3B+, the fused dot against the
+ * quantizer produces. lfm2.5-230m on a Pi 3B+, the fused dot against the
  * scalar loop before it: prefill 9.9 -> 51.1 tok/s, decode 7.1 -> 11.5. */
 static void pn_q40_act_bias(int32_t *b, const int8_t *xq, uint32_t cols) {
     for (uint32_t u = 0; u < cols / PN_QK; u++)
@@ -1335,8 +1335,8 @@ void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
             pn_pack_panel(pq, pd, pm, wb + (size_t)r * row_bytes, row_bytes, type, cols, 0, cols);
             /* q8_0 is the only type whose panel holds a full int8; the three
              * four-bit types hand it nibbles and get the five-op MAC, and
-             * q4_0's are already centred, so it has no min. The flags are
-             * literals here, so each call specialises. */
+             * q4_0's are already centered, so it has no min. The flags are
+             * literals here, so each call specializes. */
             if (type == PN_Q8_0)      pn_panel_gemm(out, out_stride, r, pq, pd, pm, 0, 0, nb, a, 0);
             else if (type == PN_Q4_0) pn_panel_gemm(out, out_stride, r, pq, pd, pm, 0, 1, nb, a, 0);
             else                      pn_panel_gemm(out, out_stride, r, pq, pd, pm, 1, 1, nb, a, 0);
@@ -1396,7 +1396,7 @@ static inline float pn_dotf(const float *x, const float *y, uint32_t n) {
     return s;
 }
 
-/* The f32 path: the few f32 matrices, and PN_NO_I8=1. Dequantising a row
+/* The f32 path: the few f32 matrices, and PN_NO_I8=1. Dequantizing a row
  * costs more than the dot that follows it, so this is never the fast path;
  * it is here to be obviously right. */
 void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
@@ -1722,7 +1722,7 @@ void pn_k_delta_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
  * once for all of them: the fp16 -> fp32 conversion costs more than the FMA it
  * feeds, and on ARMv8.0 there is no alternative to converting, because there
  * is no fp16 arithmetic to stay in. G is a literal at the call site so these
- * specialise and the query pointers become constant offsets.
+ * specialize and the query pointers become constant offsets.
  */
 #define PN_SCORES_BODY(G)                                                      \
     do {                                                                       \
@@ -1849,7 +1849,7 @@ void pn_k_attn_accum(float *o, uint32_t os, uint32_t G, const float *w,
  * and qwen3.5 files, the all-q6_k Qwen3.5-0.8B included (-2.3%).
  *
  * Which two cores is not this function's to say, and it matters: the A72
- * cluster does not serve two streaming neighbours (cpu n and n+1, 3 and 0
+ * cluster does not serve two streaming neighbors (cpu n and n+1, 3 and 0
  * included) equally, 144 ms of a MiniCPM5-1B token for the later core's half
  * against 162 for the other's, where cpus 0 and 2 or 1 and 3 take 150 each.
  * core/forward.c deals decode rows out (pn_deal) so that the matmul does
@@ -1898,14 +1898,14 @@ int pn_k_gemv_threads(int n_pool, uint32_t main_type) {
 }
 
 /* The prefill panel is four rows (PN_PR). The A72 cluster does not serve
- * two streaming neighbours (cpu n and n+1, 3 and 0 included) equally: on a
+ * two streaming neighbors (cpu n and n+1, 3 and 0 included) equally: on a
  * Pi 400 the later core's half of a MiniCPM5-1B token's matrices takes 144
  * ms and the other's 162, where cpus 0 and 2 or 1 and 3 take 150 each, with
  * the same instructions and cache refills in every case (tests/pmu.h
  * counters). With static halves the matmul waited for the slower one, and
  * fixed 32 KB claims (16-128 KB all the same, 4 KB and 256 KB a little
  * worse) made both finish together: a decode token 2-6% shorter on
- * neighbours, level on an opposite pair, and the median -1.9 to -5.4% on
+ * neighbors, level on an opposite pair, and the median -1.9 to -5.4% on
  * seven files of nine unpinned (CLIMB.md, 2026-10-01 and 2026-10-02, G7,
  * G7b, A1-A3). core/forward.c's deal does the same evening without a size
  * to pick, and this file's T = 1 path does nothing per call, so the pieces

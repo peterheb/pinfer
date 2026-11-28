@@ -30,7 +30,7 @@
  *                  the patch grid (pn_vit_conv2d). This file runs it.
  *
  * The two kinds split at the same place. A conv layer's patch reads its
- * neighbours' B * x, so every patch's B, C and x are made before any patch
+ * neighbors' B * x, so every patch's B, C and x are made before any patch
  * convolves, as every patch's K and V are stored before any attends; then
  * each chunk convolves and runs the rest of its block, which is the same
  * rest an attention layer runs (lv3_rest). So a conv layer is the driver's
@@ -118,7 +118,7 @@ static void lv3_qkv(const pn_vision *v, pn_ctx *c, uint32_t l, const float *x, u
                     float *q, float *k, float *val) {
     const lv3_layer *L = (const lv3_layer *)v->layers + l;
     pn_rmsnorm(c, c->xn, x, &L->op_norm, T, v->hidden);
-    /* the three matmuls first: they share one quantised activation */
+    /* the three matmuls first: they share one quantized activation */
     pn_matmul(c, q, c->xn, &L->q, T);
     pn_matmul(c, k, c->xn, &L->k, T);
     pn_matmul(c, val, c->xn, &L->v, T);
@@ -227,7 +227,7 @@ static int lv3_encode(pn_model *m, const pn_image *img, pn_image_embeds *out) {
     pn_image_resize(img->rgb, img->w, img->h, px, rw, rh);
     out->digest = pn_image_digest(px, rw, rh);
 
-    /* 2. normalised patches, merge-block order, (channel, frame, row,
+    /* 2. normalized patches, merge-block order, (channel, frame, row,
      * column), the picture in every frame */
     float *patches = pn_vit_patches(px, rw, rh, P, M, o->frames, o->norm);
     free(px);

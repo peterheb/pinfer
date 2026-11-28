@@ -48,7 +48,7 @@ size_t pn_os_mem_available(void);
 /* The terminal. */
 void  pn_console_init(void);    /* bytes in and out untranslated, UTF-8 */
 int   pn_is_tty(int fd);        /* fd 1 or 2 is a terminal, not a pipe or file */
-int   pn_term_ansi(int fd);     /* ... and one that draws ANSI colour escapes */
+int   pn_term_ansi(int fd);     /* ... and one that draws ANSI color escapes */
 int   pn_term_cols(void);       /* the width of a terminal on stdout, or 0 */
 char *pn_read_line(char *buf, int size);   /* one line of stdin, or NULL at EOF */
 extern const char *pn_eof_key;  /* the key that ends input here, "Ctrl-D" */

@@ -169,7 +169,7 @@ static void ling3_kda(pn_ctx *c, const ling3_layer *L, uint32_t l, uint32_t T, u
     pn_matmul(c, b, c->xn, &L->lin_b, T);
     if (n) pn_matmul(c, z, xn, &L->lin_z, n);
     pn_conv_silu(c, l, &L->conv_w, qkv, 3 * wd, T, y);
-    /* q and k are adjacent in each row and normalise as one run of heads */
+    /* q and k are adjacent in each row and normalize as one run of heads */
     pn_l2norm_heads(c, y, T, 2 * D, g->d, 3 * wd, LING3_L2_EPS);
     pn_kda(c, l, y, y + wd, y + 2 * wd, 3 * wd, f, b, &L->lin_A, &L->lin_dt,
            g->lower, T, o);

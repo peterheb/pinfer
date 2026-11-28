@@ -140,7 +140,7 @@ static const uint8_t k_mask6[16] = { 0x3F,0x3F,0x3F,0x3F, 0x0F,0x0F,0x0F,0x0F,
 static const int8_t  k_shift[16] = { 0,0,0,0, 0,0,0,0, 0,0,0,0, -4,-4,-4,-4 };
 
 /* `noscale` is a compile-time constant at both call sites, so the branch folds
- * away and the two variants specialise cleanly - the same idiom pn_dot_i8
+ * away and the two variants specialize cleanly - the same idiom pn_dot_i8
  * uses for has_min. */
 #define Q4K_GRP(j, lo, hi)                                                     \
     { uint8x16_t p0 = vld1q_u8(q + 32 * (j));                                  \

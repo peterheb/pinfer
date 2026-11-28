@@ -8,7 +8,7 @@ next session can disagree with the reason rather than rediscover it.
 
 `core/serve.c` accepts `response_format: {"type": "json_schema", ...}`, turns on
 the generic JSON constraint, and puts the schema into the prompt. It does not
-enforce the schema. `strict: true` is accepted and not honoured, and the comment
+enforce the schema. `strict: true` is accepted and not honored, and the comment
 at `response_format` says so. That is the one place the server knowingly
 overclaims, and closing it is what this document is about.
 
@@ -121,11 +121,11 @@ Defer: `pattern` (wants a regex→DFA), `anyOf`/`oneOf` (wants determinisation),
 `$ref` and recursion (unbounded states), `format`.
 
 **Reject an unsupported keyword with a 400 rather than ignoring it.** Silently
-honouring half a schema is the same failure class as the `n > 1` silent no-op and
+honoring half a schema is the same failure class as the `n > 1` silent no-op and
 the dropped content-parts array that this server was just fixed for. If the
 engine cannot promise it, it says so.
 
-Cache tables on a hash of the normalised schema, LRU with a byte ceiling, using
+Cache tables on a hash of the normalized schema, LRU with a byte ceiling, using
 the `pn_json_mode_bytes()` accounting that already exists. Two or three resident
 on a 4 GB board.
 
@@ -169,7 +169,7 @@ judged on the wrong thing.
 
 ## Done looks like
 
-Both llmprobe structured-output assertions green with `strict: true` honoured,
+Both llmprobe structured-output assertions green with `strict: true` honored,
 the overclaiming comment in `serve.c` deleted, `tests/jsoncheck` extended with
 schema cases, and a measured statement of what constraining costs in content
 quality — not just in tokens per second.

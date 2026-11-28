@@ -8,7 +8,7 @@
  * same convolution with a narrower kernel, for the processors that resize
  * with that (LFM2.5-VL's 450M and 1.6B). It is a separable
  * convolution, columns then rows, whose kernel widens with the downscale so a
- * shrink is antialiased; the weights are computed in double, normalised and
+ * shrink is antialiased; the weights are computed in double, normalized and
  * rounded to 22-bit integers, and everything after that is integer
  * arithmetic, each pass rounding and clipping to uint8. Against Pillow 12.3
  * the numpy copy of it (tools/pinfer_tools/ref_qwen35_vision.py) is byte for

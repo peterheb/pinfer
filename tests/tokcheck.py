@@ -90,7 +90,7 @@ def corpus():
     c += ["0", "00", "000", "0000", "00000", "007", "1000000", "999999999",
           "2024-01-31", "12:34:56", "1.2.3.4", "0x1F", "1_000_000"]
     # (?i) folds U+017F, the long s, onto s, so 'ſ is a contraction to
-    # every case-insensitive flavour (core/tokenizer.c, contraction_len)
+    # every case-insensitive flavor (core/tokenizer.c, contraction_len)
     c += ["it'ſ here", "It'ſ", "'ſ", "don'ſx", "'ſt", "a'ſ'ſ"]
     # whitespace runs before a word, the classic backtracking case
     for n in range(1, 6):
@@ -157,7 +157,7 @@ FUZZ_ALPHABET = (
 )
 
 
-# The second alphabet is case and digits, for the flavours that cut digit
+# The second alphabet is case and digits, for the flavors that cut digit
 # runs by what follows them and words by case (North's): long runs, the
 # word characters that are not letters, a combining mark, the long s.
 FUZZ_CASED = "aAbZé 0123456789²_.'sſ́\n/!"

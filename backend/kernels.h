@@ -13,11 +13,11 @@
  * position re-run as a decode step differ in the last bits, and a greedy
  * request can answer differently cold and warm.
  *
- * The heavy op is pn_k_gemm_i8: the caller has already quantised the
+ * The heavy op is pn_k_gemm_i8: the caller has already quantized the
  * activations to int8 (one block scale per 32 values), split the weight rows
  * across threads, and handed each thread its own scratch. What the backend
  * does inside, panels, interleaves, prefetch, is its own business, which is
- * what lets a backend be one optimised file without leaking into core/.
+ * what lets a backend be one optimized file without leaking into core/.
  */
 #ifndef PN_KERNELS_H
 #define PN_KERNELS_H
@@ -29,7 +29,7 @@
 typedef struct {
     const int8_t *q;        /* [T][q_stride]  int8 values                    */
     const float  *d;        /* [T][b_stride]  per-block scale                */
-    const float  *s;        /* [T][b_stride]  per-block sum of dequantised x */
+    const float  *s;        /* [T][b_stride]  per-block sum of dequantized x */
     uint32_t q_stride, b_stride;
     uint32_t T;
 } pn_act8;
@@ -37,11 +37,11 @@ typedef struct {
 /* Whether the gemm wants each activation block stored as [even lanes][odd
  * lanes] rather than in order. A packed q4_1 byte holds weights 2k and 2k+1,
  * so a decode kernel that masks nibbles straight into the dot product wants
- * the activations in that order too. The caller quantises once per matmul
+ * the activations in that order too. The caller quantizes once per matmul
  * and asks. */
 int  pn_k_act_deinterleave(uint32_t type, uint32_t T);
 
-/* Symmetric int8 quantisation of one row, per 32-value block:
+/* Symmetric int8 quantization of one row, per 32-value block:
  * q = round(x / d), d = max|x| / 127, sum = d * sum(q). n is a multiple of 32.
  * Where max|x| / 127 is not a normal float the block is zeros: every q 0,
  * and d and sum 0 below FLT_MIN, NaN where the block holds a NaN or an
@@ -53,14 +53,14 @@ void pn_k_quantize_row_i8(const float *x, int8_t *q, float *d, float *sum,
 /* Per-thread scratch the gemm may use, sized for the widest row. */
 size_t pn_k_scratch_bytes(uint32_t widest_cols);
 
-/* out[t][r] for r in [r0, r1) and every column t: quantised weight rows
+/* out[t][r] for r in [r0, r1) and every column t: quantized weight rows
  * against int8 activations. w points at row 0; type is PN_Q8_0 or PN_Q4_1. */
 void pn_k_gemm_i8(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                   const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
                   const pn_act8 *a, void *scratch);
 
 /* The same product in the backend's prefill-panel order at every T, T = 1
- * included, from the same activations pn_k_gemm_i8 takes (quantised as
+ * included, from the same activations pn_k_gemm_i8 takes (quantized as
  * pn_k_act_deinterleave says for this T). A column's answer must not depend
  * on T or on the rows around it in the call, so a prompt position computes
  * to the same bits in a cold prefill chunk and re-forwarded alone on a warm
@@ -91,7 +91,7 @@ void pn_k_gemv_rows(float *out, const int32_t *rows, uint32_t n,
  * nothing past the last. Switching is for tests: not while a matmul runs. */
 const char *pn_k_dot(int i);
 
-/* Same, in fp32: f32 rows, or any row dequantised through wrow. This is the
+/* Same, in fp32: f32 rows, or any row dequantized through wrow. This is the
  * path for the few f32 matrices and for PN_NO_I8=1. */
 void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                    const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
@@ -232,7 +232,7 @@ void pn_k_softmax_row(float *x, uint32_t n, float mx);
  *
  * It is a kernel because the loop nest core would write for it - taps per
  * channel, a rolling history, a sequence inside a channel - is one gcc will
- * not vectorise ("two or more consecutive inner loops"), and 6144 channels a
+ * not vectorize ("two or more consecutive inner loops"), and 6144 channels a
  * layer over eighteen layers makes that 12% of a Qwen3.5 prefill. */
 void pn_k_conv_silu(float *out, const float *x, uint32_t stride, uint32_t T,
                     const float *w, float *state, uint32_t C, uint32_t K,
@@ -250,7 +250,7 @@ void pn_k_swiglu(float *a, const float *b, uint32_t n);
 /* GeGLU over a run of activations: a[i] = gelu(a[i]) * b[i], with gelu in its
  * erf form, 0.5*x*(1 + erf(x/sqrt2)), and not the tanh approximation - the
  * two differ by up to 1e-3 of the activation, which is larger than the
- * quantisation error the rest of the tree keeps track of. A kernel for the
+ * quantization error the rest of the tree keeps track of. A kernel for the
  * reason pn_k_swiglu is one: erff is the whole cost, about forty cycles an
  * element scalar (the Spark section of backend/neon-dp/CLIMB.md), and
  * Spark-X2.5-4B runs 368640 of them a decode token and 189 million a

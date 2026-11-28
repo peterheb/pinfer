@@ -11,7 +11,7 @@
  * predicates; and run BPE inside each pre-token with a heap, so a long CJK run
  * does not degrade into a quadratic merge scan.
  *
- * Twelve pre-tokenizer flavours are recorded in the file (tok.pretok, listed
+ * Twelve pre-tokenizer flavors are recorded in the file (tok.pretok, listed
  * in core/tokdata.h). Five of them are these:
  *
  *   PN_PRETOK_LLAMA3  Split(\p{N}{1,3}) -> the llama-3 alternation
@@ -32,7 +32,7 @@
  * without the marks: `\p{L}+` for the word and `[^\s\p{L}\p{N}]+` for the
  * symbols, the same bare `\p{N}` that takes one numeral at a time, and the
  * same NFC in front. It is llama-3's alternation with `num_max` 1, and it is
- * a flavour of its own because Qwen3.5's would join a combining mark to its
+ * a flavor of its own because Qwen3.5's would join a combining mark to its
  * letter where this one ends the word at it.
  *
  * Cohere's (North) is the one cased alternation here, o200k_base's: a word
@@ -77,7 +77,7 @@
  * lookahead in `\s+(?!\S)` reads the end of a piece as the end of the input,
  * so cutting the digits out first changes what the whitespace before them
  * does: "  1" is ["  ", "1"] under llama-3 and [" ", " ", "1"] under LFM2.
- * They are separate flavours because they are separate tokenizers.
+ * They are separate flavors because they are separate tokenizers.
  *
  * K2-Horizon sits between LFM2 and Qwen3.5 and is neither. It takes LFM2's
  * `\p{N}{1,3}` and LFM2's `[^\s\p{L}\p{N}]+` symbol class, but writes its
@@ -88,13 +88,13 @@
  * joiner and on nothing else, which reaches a reader as one bad answer in a
  * script nobody on the project writes.
  *
- * Two flavours also normalise. Qwen3.5's tokenizer.json declares an NFC
+ * Two flavors also normalize. Qwen3.5's tokenizer.json declares an NFC
  * normalizer, and skipping it is not a rounding error: "e" + U+0301 and "é"
  * are different token sequences. So PN_PRETOK_QWEN35 runs the input through
  * nfc_utf8() below before anything else touches it, against the tables in
  * core/nfc.h. K2-Horizon declares the same normalizer and gets the same
- * treatment. Which flavours normalise is decided here rather than recorded in
- * the file, for the same reason the alternations are: the flavour *is* the
+ * treatment. Which flavors normalize is decided here rather than recorded in
+ * the file, for the same reason the alternations are: the flavor *is* the
  * tokenizer, normalizer included.
  *
  * Gemma 4's tokenizer is not byte-level at all (PN_PRETOK_GEMMA). It is a
@@ -370,7 +370,7 @@ static inline int u8len(unsigned char c) {
 }
 
 /* Decodes one codepoint. A truncated sequence at the end of the buffer would
- * read past it, so the caller's length is honoured by clamping the form. */
+ * read past it, so the caller's length is honored by clamping the form. */
 static inline uint32_t u8cp(const char *s, int n, int *len) {
     const unsigned char *u = (const unsigned char *)s;
     int k = u8len(u[0]);
@@ -442,7 +442,7 @@ static int run_n(const char *s, int n, cp_pred p, int maxn) {
  *
  * onig's (?i) is Unicode case folding, and one non-ASCII letter folds onto
  * these: U+017F LATIN SMALL LETTER LONG S, whose fold is "s". So "don'ſx" is
- * "don" "'ſ" "x" in every (?i) flavour (Llama-3.2, Qwen3.5, LFM2.5,
+ * "don" "'ſ" "x" in every (?i) flavor (Llama-3.2, Qwen3.5, LFM2.5,
  * K2-Horizon and Qwen3's tokenizer.json all say so under tokenizers 0.23.2),
  * where an ASCII fold would read "'ſx" as one word. Measured over every
  * codepoint through North's tokenizer.json, no other letter folds onto s, t,
@@ -715,7 +715,7 @@ static void try_pair(enc_state *e, int32_t l, int32_t r) {
 
 static void bpe_merge(enc_state *e, int n);
 
-/* The last stage of every flavour: BPE over one pre-token's bytes, unless
+/* The last stage of every flavor: BPE over one pre-token's bytes, unless
  * the file has ignore_merges and the pre-token is a token. */
 static void bpe(enc_state *e, const char *s, int n) {
     if (n <= 0) return;
@@ -816,7 +816,7 @@ static void bpe_merge(enc_state *e, int n) {
 
 /* ------------------------------------------------------- stage plumbing -- */
 
-/* A Split with Isolated behaviour: runs of at most `maxn` codepoints matching
+/* A Split with Isolated behavior: runs of at most `maxn` codepoints matching
  * `p` come out as their own pieces and the text between them is passed on
  * whole. maxn = 1 is Digits(individual_digits), 3 is Split(\p{N}{1,3}),
  * 0 is the unbounded CJK split. */
@@ -1087,7 +1087,7 @@ int pn_tok_encode(pn_tokenizer *t, const char *text, int32_t bos,
 
     if (bos >= 0) { if (e.n < e.max) e.out[e.n] = bos; e.n++; }
 
-    /* The normalizer, where the flavour has one, runs over the whole input
+    /* The normalizer, where the flavor has one, runs over the whole input
      * before the added tokens are carved out of it - which is what
      * `tokenizers` does too, since none of the added tokens is a sequence NFC
      * would touch. */

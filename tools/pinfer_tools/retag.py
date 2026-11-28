@@ -107,7 +107,7 @@ def run(in_path, out_path, src=None, meta=None, source=None, name=None, vision_t
                                               encoder=bool(p.params.get("bidirectional", 0)),
                                               headless=p.params.get("decide.recipe", 0) == 2))
     # The gen.* block is rebuilt rather than patched: a key the table no longer
-    # names has to leave the file, or the engine keeps honouring a number that
+    # names has to leave the file, or the engine keeps honoring a number that
     # is no longer anybody's recommendation. A file that draws no tokens - a
     # decision model, an embedder, a reranker - keeps the block it has, which
     # for the first two is none, as convert writes them none: the table's

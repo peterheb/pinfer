@@ -78,7 +78,7 @@ a lot and are not enough: 8 KB claims with 2 readers of 8 reached 59.6, and
 -t 4 with the same two readers 62.7 against -t 2's 67. Something other than
 the matmul's split costs the extra threads their keep.
 
-## Candidate 1, generalised: dealing (kept)
+## Candidate 1, generalized: dealing (kept)
 
 Every parallel job's items are dealt from per-thread runs: a thread takes
 half of what is left of its own run (never below a grain), then of the
@@ -281,7 +281,7 @@ and the A72 pair's 79.0 / 22.5; qwen3.5-0.8b 27.2 / 6.0 against 14.1 / 3.9
 and 16.8 / 3.7. `tests/poolbench 6`: barrier 2.76 us, equal shares 1.06 ms on
 an A72 and 3.47 on an A53. The 4.4 kernel exposes `core_id` and
 `physical_package_id` (0-3 / 0-1 on package 1), which is all the pinning
-needs; nothing here looked like a kernel artefact, but the governor is
+needs; nothing here looked like a kernel artifact, but the governor is
 "interactive" and `-mtune=native` tuned for whichever core ran gcc, both
 worth a re-measure on bookworm.
 
@@ -296,7 +296,7 @@ matmuls equal (13.2 vs 13.9); at -t 2 and -t 4 the two binaries match
 Windows at sixteen threads. `pn_alloc` is calloc there, 16 bytes aligned
 (core/os_win.c says why); the decode attention writes its output in
 sixteen-float slices, one thread a slice, and from a 16-byte base every slice
-shares a line with its neighbours' over all 512 positions. Aligning the
+shares a line with its neighbors' over all 512 positions. Aligning the
 activation buffers and the score slabs to a line in pn_ctx_new: 365-370
 tok/s, attn_decode_worker 13.6-14.1 us. (Aligning the scores alone changed
 nothing: 138-141.)
@@ -334,7 +334,7 @@ a user should need:
   threads, each on its own core.
 - `PN_POOL_PIN=0` treats the cores as equal and never pins; `PN_POOL_PIN=1`
   pins fastest first whatever the 1.3x threshold and the two-pass agreement
-  say. Unset, the behaviour is unchanged.
+  say. Unset, the behavior is unchanged.
 
 The PN_POOL_STATS table names its jobs (matmul, one column; attention by
 position; head sketch; ...) instead of printing function pointers, and the
@@ -440,7 +440,7 @@ Four tokens each way, timing only the attention and pn_parallel_* jobs:
 Spark qwen3.5-0.8b 20: 4.34 ms, 10: 1.94 -> 10, right; armlet lfm2.5-230m
 8: 3.32 ms, 2: 3.53 -> 8 and then 8: 4.81, 2: 3.67 -> 2 in the next run,
 while the whole tokens read 69.0 / 67.8 and 74.3 / 68.3 ms both times in
-favour of 2. The job time misses what the width does to the rest of the
+favor of 2. The job time misses what the width does to the rest of the
 token (which cores spin); the token time does not.
 
 ### Rejected: the T = 1 matmuls that are not int8 on the whole pool
@@ -1270,7 +1270,7 @@ say; the 9950X's sixteen are all class 0, none parked.
 
 A thread's Quality of Service decides how Windows 11 treats those classes.
 Microsoft's page on it ("Quality of Service", learn.microsoft.com) gives a
-process its level from its window (in focus High, visible Medium, minimised
+process its level from its window (in focus High, visible Medium, minimized
 or occluded Low) and gives one with no window a level from heuristics;
 Low and Utility schedule to efficient cores, and the scheduling policy for
 long-running threads may be "efficient processors" outright. Over ssh
@@ -1472,7 +1472,7 @@ under Windows Terminal. It runs the experiment build untagged and tagged
 in front, then four with a browser in front of it. The foreground window,
 logged once a second, was Windows Terminal in every second of the first
 four and chrome in every second of the last four; the terminal was never
-minimised. tok/s, two runs each:
+minimized. tok/s, two runs each:
 
 | case | untagged | tagged |
 |---|---|---|
@@ -1656,23 +1656,23 @@ round on the 10-minute WAV, best of five: 98a54d1 8.992 s, packed (3.9 /
 the cause: with it on, the windowless process packs as it did with it off.
 
 The window test, run by hand on the desktop just before (both versions of
-pktito's app, in focus and minimised, on AC, the screen on, 64 minutes of
+pktito's app, in focus and minimized, on AC, the screen on, 64 minutes of
 audio a run): no run packed, and cpus 4-11 were busy in every one (3.3-6.1
-cpus), 0.9.2 minimised with no opt-out among them. On AC, then, a minimised
+cpus), 0.9.2 minimized with no opt-out among them. On AC, then, a minimized
 window is not the packing case.
 
 ### On battery
 
 Then unplugged, in Windows' default mode on battery (Balanced), the screen
 on and the session unlocked. pktito's app was handed the same 1:04:04 a
-run, in focus or minimised, two rounds:
+run, in focus or minimized, two rounds:
 
 | | 0.9.2 | 0.9.3 |
 |---|---|---|
-| minimised | 357.4, 400.2 s, packed (3.9 / 0.0-0.1) | 75.2, 75.1 s |
+| minimized | 357.4, 400.2 s, packed (3.9 / 0.0-0.1) | 75.2, 75.1 s |
 | in focus | 74.8, 85.9 s | 70.3, 69.5 s |
 
-0.9.3 never packed. On battery a minimised window is the packing case too,
+0.9.3 never packed. On battery a minimized window is the packing case too,
 about five times slower than the same build in focus, and the process-wide
 opt-out removes it there as it does over ssh. pktito-cli over ssh on
 battery packed as it does on AC: 0.9.2 read 51.92 s on chapter 1 (9.36 s
@@ -1683,7 +1683,7 @@ every quiet check failed, and it stopped after three runs.
 
 So, as far as these runs go, Windows packs a process it judges to be in
 the background onto the cpus it calls efficient (0-3 on Snappy). Over ssh
-that is every run; with a window, it is a minimised one on battery. An
+that is every run; with a window, it is a minimized one on battery. An
 explicit opt-out of execution-speed throttling keeps it off, whether for
 the process (pn_os_user_initiated, pktito 0.9.3) or on each working thread
 (libpktito c42738d).

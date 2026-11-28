@@ -5,8 +5,8 @@
  *
  * The parallel form is the whole of what is new in the layer, and it is
  * cheaper than it looks: the five matmuls that read ln(x) - q, k, v, gate,
- * up - share one int8 activation (pn_matmul keys its quantised copy on the
- * input), where a llama block quantises twice, once per norm.
+ * up - share one int8 activation (pn_matmul keys its quantized copy on the
+ * input), where a llama block quantizes twice, once per norm.
  *
  * The norm is a LayerNorm with no bias - the mean is taken out - and so is
  * the final one, which core runs (m->final_ln). rms_eps is its epsilon.

@@ -3,7 +3,7 @@
  * The desktop and WSL backend. `ref` already runs everywhere and is the
  * definition of correct, so this file exists because a sixteen-core desktop
  * has five times a Pi 5's bandwidth and fifty times its arithmetic, and gcc's
- * auto-vectorisation of `ref` reaches the first but nowhere near the second.
+ * auto-vectorization of `ref` reaches the first but nowhere near the second.
  * Against `ref` on the same machine and the same files, decode is 1.3-1.7x
  * and prefill 8-9x. The two shapes are the same as on every other backend:
  *
@@ -19,7 +19,7 @@
  *
  *   q4_1  the nibbles are 0..15, so they are the unsigned side as they come
  *         out of the mask: 15*127*2 = 3810, nowhere near 32767. Nothing is
- *         widened and nothing is corrected afterwards.
+ *         widened and nothing is corrected afterward.
  *   q8_0  the weights are signed, so |w| is the unsigned side and w's sign is
  *         pushed onto the activation with `VPSIGNB`: 128*127*2 = 32512, which
  *         just fits. The offset trick (w+128 unsigned, correct with
@@ -184,7 +184,7 @@ double pn_k_spin_ms(void) { return 1.0; }
  * "Ling 3.0's experts on Strix Halo", P2). */
 int pn_k_batch_experts(void) { return 1; }
 
-/* ------------------------------------------------ activation quantiser -- */
+/* ------------------------------------------------ activation quantizer -- */
 
 /* A packed q4_1 byte holds weights 2k and 2k+1, so one mask and one shift of
  * a 16-byte load yield the even weights in one half of a ymm and the odd ones
@@ -488,7 +488,7 @@ void pn_k_dequant_row(float *out, const void *row, uint32_t type, uint32_t n) {
     }
     if (type == PN_Q6_K) {
         /* the same unpack the dot uses, with the -32 back in the weights
-         * where a dequantised row wants it, and the scale of output i is
+         * where a dequantized row wants it, and the scale of output i is
          * scales[i/16] — two per 32-weight vector. */
         const unsigned char *blk = row;
         const __m256i m4 = _mm256_set1_epi8(0x0F), m30 = _mm256_set1_epi8(0x30);
@@ -610,8 +610,8 @@ static inline float dotf(const float *a, const float *b, uint32_t n) {
     return s;
 }
 
-/* f32 rows, or any row dequantised one at a time. Compute bound, not memory
- * bound: the dequantise is more work per byte than the dot it feeds. */
+/* f32 rows, or any row dequantized one at a time. Compute bound, not memory
+ * bound: the dequantize is more work per byte than the dot it feeds. */
 void pn_k_gemm_f32(float *out, uint32_t out_stride, uint32_t r0, uint32_t r1,
                    const void *w, size_t row_bytes, uint32_t type, uint32_t cols,
                    const float *x, uint32_t x_stride, uint32_t T, float *wrow) {
@@ -941,7 +941,7 @@ void pn_k_delta_chunk(float *S, uint32_t dk, uint32_t dv, uint32_t T,
  * and converting it once for all of them, instead of once each, is most of
  * what makes attention cheap: VCVTPH2PS costs more than the FMA it feeds. The
  * switch makes G a literal so the accumulator array lives in registers —
- * eight of the sixteen ymm at G = 8, which is where the specialisation stops
+ * eight of the sixteen ymm at G = 8, which is where the specialization stops
  * and the chunked path takes over.
  */
 #define PN_DOTX_BODY(G)                                                        \

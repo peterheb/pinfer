@@ -229,12 +229,12 @@ void pn_k_dequant_row(float *out, const void *row, uint32_t type, uint32_t n) {
 /* ------------------------------------------------------------- gemm --- */
 
 /*
- * Both operands are block-quantised with a per-32 scale, so one block of a
+ * Both operands are block-quantized with a per-32 scale, so one block of a
  * dot product is
  *      w[i] = wq[i]*wd + wm        x[i] = xq[i]*xd
  *      dot  = wd*xd*SUM(wq*xq) + wm*SUM(x)
- * where the first sum is integer and the second is the quantiser's stored
- * per-block sum of dequantised activations. q8_0 has no wm and drops the
+ * where the first sum is integer and the second is the quantizer's stored
+ * per-block sum of dequantized activations. q8_0 has no wm and drops the
  * second term.
  *
  * The integer sums are exact on every backend. What this function also fixes

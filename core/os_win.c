@@ -155,7 +155,7 @@ void pn_os_yield(void) { SwitchToThread(); }
 
 /* Windows gives each thread a Quality of Service level, and by Microsoft's
  * account takes it from a window: a window in focus is High, one visible
- * behind it Medium, one minimised or covered Low, and a process with no
+ * behind it Medium, one minimized or covered Low, and a process with no
  * window at all (started over ssh, as a service or a scheduled task) gets
  * what its heuristics say.
  * Below High, Windows 11 may keep a thread to the cores it calls efficient.
@@ -209,7 +209,7 @@ size_t pn_os_mem_available(void) {
 const char *pn_eof_key = "Ctrl-Z";
 
 /* Bytes out as the model wrote them: UTF-8 to the console, no \r added to a
- * pipe, and the colour escapes the chat prompt uses switched on. argv and
+ * pipe, and the color escapes the chat prompt uses switched on. argv and
  * file names arrive as UTF-8 because the manifest linked into the .exe
  * (core/win.manifest) asks for that code page. */
 static int vt_ok[2];   /* escape processing took, on stdout and stderr */
@@ -239,7 +239,7 @@ int pn_is_tty(int fd) {
 }
 
 /* An old console that refused escape processing would print them as text,
- * so colour there is off, as if NO_COLOR were set. */
+ * so color there is off, as if NO_COLOR were set. */
 int pn_term_ansi(int fd) { return pn_is_tty(fd) && vt_ok[fd - 1]; }
 
 int pn_term_cols(void) {

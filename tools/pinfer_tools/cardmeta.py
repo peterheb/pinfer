@@ -70,7 +70,7 @@ FAMILY_NAMES = {"qwen3.5": "Qwen3.5", "qwen3.5-large": "Qwen3.5",
                 "lfm2.5": "LFM2.5", "lfm2.5-think": "LFM2.5", "lfm3": "LFM3",
                 "lfm2.5-vl": "LFM2.5", "lfm2.5-vl-3b": "LFM2.5",
                 # Xiaomi's distill is the 9B with more training: Qwen3.5's
-                # family, its own vendor, template and licence. The three OCR
+                # family, its own vendor, template and license. The three OCR
                 # SFTs of the 0.8B are Qwen3.5's family the same way.
                 "mimo": "Qwen3.5", "lightonocr": "Qwen3.5",
                 "xiaomi-ocr": "Qwen3.5", "ovisocr": "Qwen3.5",
@@ -154,7 +154,7 @@ def _licence(out, lic, name, link):
         return
     out["license"] = lic
     if lic.lower() == "other":
-        # "other" on its own says nothing; the name and the link are the licence
+        # "other" on its own says nothing; the name and the link are the license
         if name:
             out["license_name"] = name
         if link:
@@ -441,8 +441,8 @@ def merge(auto, user=None, source=None):
         auto["source_url"] = _HF_PREFIX + repo + \
             ("/blob/%s/%s" % (rev, fn) if deep else "")
     if settled("license").lower().startswith("llama3"):
-        # The Llama 3 community licence requires this string on anything built
-        # with the model. No other licence in use here asks for wording.
+        # The Llama 3 community license requires this string on anything built
+        # with the model. No other license in use here asks for wording.
         auto["notice"] = "Built with Llama"
     auto["converter"] = converter_stamp()
     auto["converted"] = datetime.date.today().isoformat()

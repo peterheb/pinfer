@@ -121,7 +121,7 @@ KIND_PHRASES = {
 }
 
 # The pairs kept entirely out of training. Each is a device doing an action it
-# is never trained on, so validation asks whether the schema generalised
+# is never trained on, so validation asks whether the schema generalized
 # across devices rather than whether this pair was memorised.
 HELD_PAIRS = [("pump", "toggle"), ("led_green", "blink"), ("buzzer", "off"),
               ("fan", "query"), ("led_red", "set")]

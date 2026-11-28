@@ -6,7 +6,7 @@
  * added for *choosing* only: the experts are cut into n_group groups, a group
  * is ranked by the sum of its two best biased scores, the best topk_group
  * groups stay, and the top_k best biased scores among their experts are the
- * picks. Each pick is then weighed by its unbiased score, normalised over the
+ * picks. Each pick is then weighed by its unbiased score, normalized over the
  * picks and multiplied by `scale`. A shared expert, stored after the routed
  * ones in the same tensors, is applied to every token at weight 1.
  *
@@ -192,7 +192,7 @@ void pn_moe(pn_ctx *c, const pn_moe_spec *s, const float *x, uint32_t T, float *
 
     /* Experts in waves where the backend says a pool round is the dearer
      * thing (pn_k_batch_experts): each wave two rounds of pn_matmul_experts
-     * over as many gathered rows as the scratch and the quantised
+     * over as many gathered rows as the scratch and the quantized
      * activations hold. Otherwise each expert is two matmuls over the
      * columns that chose it, which keeps every thread on one small block of
      * activations. Both add a token's experts in the same order. */

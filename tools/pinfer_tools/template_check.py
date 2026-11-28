@@ -162,7 +162,7 @@ def cases():
     ]
 
 
-# Tool calling. Two tools, the second written to catch the serialiser: floats
+# Tool calling. Two tools, the second written to catch the serializer: floats
 # that json.dumps spells 0.5, 1.0 and 1e-05, an integer, a dash and a
 # non-ASCII character in a description, and members in no sorted order.
 TOOLS = [

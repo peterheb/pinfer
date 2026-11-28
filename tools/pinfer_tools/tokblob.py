@@ -25,7 +25,7 @@ HDR_FMT = "<IIII6Q"
 HDR_SIZE = struct.calcsize(HDR_FMT)
 assert HDR_SIZE == 64
 
-# pre-tokenizer flavours (tok.pretok)
+# pre-tokenizer flavors (tok.pretok)
 PRETOK_LLAMA3, PRETOK_SPARK, PRETOK_LFM2, PRETOK_GPT2, PRETOK_QWEN35 = 0, 1, 2, 3, 4
 PRETOK_GRANITE42 = 5
 PRETOK_K2 = 6

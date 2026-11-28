@@ -133,7 +133,7 @@ void pn_vit_blocks(pn_vision *v, pn_ctx *c, float *X, uint32_t n, const float *r
  *   pn_vit_smart_grid   a pn_vision_arch.grid: transformers' smart_resize at
  *                       v->multiple under the budget, Qwen2-VL's processor,
  *                       which Qwen3.5's and LFM3-VL's both are;
- *   pn_vit_norm_table   the per-channel normalisation from v.mean<c>, v.std<c>;
+ *   pn_vit_norm_table   the per-channel normalization from v.mean<c>, v.std<c>;
  *   pn_vit_patches      an rw x rh RGB image cut into P x P patches in that
  *                       order, each (channel, frame, row, column) through the
  *                       table with the one picture in each of `frames` frames:

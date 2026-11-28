@@ -10,7 +10,7 @@
  * loads it, so each page as served is one file. */
 /* ---------------------------------------------------------------- BRAND -- */
 const BRAND = {
-  name: "p·infer",                 // "·" is rendered in the accent colour
+  name: "p·infer",                 // "·" is rendered in the accent color
   tagline: "Runs on whatever you have.",
   // a hint is the text it puts in the box, or [what it says, what it puts there]
   hints: ["Explain how a hash map works",
@@ -350,7 +350,7 @@ document.addEventListener("keydown", e => { if (e.key === "Escape") { $("drawer"
 // every 10 s while the page is in view, so the dot follows a server that
 // stops or restarts under an open page. The server answers one request at a
 // time, so a question asked while someone else's reply is generating waits
-// for it: one ask with no answer in 5 s is "busy or out of reach" (grey). A
+// for it: one ask with no answer in 5 s is "busy or out of reach" (gray). A
 // refused connection is "down" (red), and so is a second silent ask in a
 // row, since some networks drop a connection to a closed port instead of
 // refusing it (WSL2 does), and there silence is all a stopped server gives.

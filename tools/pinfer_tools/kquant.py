@@ -209,7 +209,7 @@ def quantize_q6_k(x: np.ndarray, qw: np.ndarray | None = None) -> np.ndarray:
     return out.reshape(rows, nsb * 210)
 
 
-# The search is vectorised over every sub-block of what it is handed, and it
+# The search is vectorized over every sub-block of what it is handed, and it
 # keeps six to eight [N, 32] float32 temporaries alive: on a 128k x 3072
 # embedding that is 1.6 GB each and a 13 GB peak, which is what a desktop's
 # memory watchdog kills a converter for. Rows are independent - a super-block

@@ -1,7 +1,7 @@
 # Where in the stack does a steering vector belong?
 
 A steering vector is one number per position in the residual stream, added at
-one layer. The folklore is that the middle of the stack is where behaviour
+one layer. The folklore is that the middle of the stack is where behavior
 lives — early layers are still resolving tokens and syntax, late layers are
 already committed to the next word — so a style vector belongs there. This
 document is that claim, measured.
@@ -32,8 +32,8 @@ two plain-text files of a hundred lines each, line `i` of one paired with line
 It is a hundred pairs of *prompts*, not of prompt and answer — nothing in it
 is a model's output, and the contrast is carried entirely by how the question
 is asked. The same hundred topics appear on both sides, so the mean difference
-is a difference of register with the subject matter cancelled out, which is the
-point of pairing it this way. ds4 is MIT-licensed; the licence and the full
+is a difference of register with the subject matter canceled out, which is the
+point of pairing it this way. ds4 is MIT-licensed; the license and the full
 attribution are in `docs/steering/README.md`, and no line was edited, added or
 dropped in the reshaping.
 
@@ -318,11 +318,11 @@ factual floor intact.
 
 - **One model, one direction.** LFM2.5-1.2B has 16 layers, of which ten are
   short-convolution rather than attention. "Layer 5 of 16" is not a depth
-  fraction to carry to a 32-layer model, and conciseness is one behaviour.
+  fraction to carry to a 32-layer model, and conciseness is one behavior.
   The finding here is about where *this* direction lives in *this* stack; the
   method is what transfers.
 - **Greedy, n = 24.** One sample per prompt at temperature 0, 24 prompts. The
-  differences between neighbouring layers in the trough (0.73 against 0.72 at
+  differences between neighboring layers in the trough (0.73 against 0.72 at
   layer 4 against layer 3) are well inside what 24 prompts can resolve; the
   difference between the trough and layers 11-15 is not.
 - **The cap censors the length.** 92% of unsteered answers hit `-n 200`, so
@@ -356,7 +356,7 @@ needs two machines — point `--server` at a local one and drop `--push`.
 pinfer-tools convert LFM2.5-1.2B-Instruct-QAD-Q4_0.gguf models/lfm2.5-1.2b.pnf
 ./pinfer serve models/lfm2.5-1.2b.pnf -p 8111 -c 4096
 
-# 2. the all-layers vector, on the .pnf's own weights, normalised by the
+# 2. the all-layers vector, on the .pnf's own weights, normalized by the
 #    residual length at each hook point (about 25 minutes on four threads)
 pinfer-tools steer models/lfm2.5-1.2b.pnf \
     --pairs docs/steering/concise_pairs.json \

@@ -3,7 +3,7 @@
  *   pinfer [model.pnf] ["prompt"]   chat, or one answer
  *   pinfer run | chat | serve
  *   pinfer bench  model.pnf         prefill / decode throughput
- *   pinfer ppl    model.pnf t.txt   perplexity: the quantisation sanity check
+ *   pinfer ppl    model.pnf t.txt   perplexity: the quantization sanity check
  *   pinfer logits model.pnf ...     the distribution, for comparing against a
  *                                   reference implementation
  *   pinfer tokenize model.pnf "x"   ids and pieces
@@ -2086,7 +2086,7 @@ static void print_top_json(pn_model *m, const float *logits, int k, uint32_t pos
  * images, one nll per answer token - to FILE with --dump-nll, else stdout,
  * in ppl's format. This is how a build is scored on answers another model
  * wrote: tests/visionsample.py hands it transformers' sampled ids, so no
- * re-tokenisation stands between the two. The prompt runs as a chat turn
+ * re-tokenization stands between the two. The prompt runs as a chat turn
  * would, without its last token, which opens the scored run: that way the
  * head runs once per answer token and never over the prompt. */
 static int score_reply(pn_model *m, pn_ctx *c, int32_t *toks, int n, int cap,
@@ -2325,7 +2325,7 @@ static int cmd_tokenize(int argc, char **argv) {
 /* --------------------------------------------------------------- embed -- */
 
 /* One JSON array per input, in the order given, which is what a shell
- * pipeline or a notebook can read a line at a time. The eos / normalise /
+ * pipeline or a notebook can read a line at a time. The eos / normalize /
  * truncate arithmetic below is the same fifteen lines as core/serve.c's
  * /v1/embeddings and is repeated rather than called: reaching across from
  * that file to this one means a declaration in pinfer.h, and this is
@@ -2459,9 +2459,9 @@ static int cmd_embed(int argc, char **argv) {
         for (int i = 0; i < ni; i++) pn_image_embeds_free(&e[i]);
         pn_str_free(&text);
         total += n;
-        /* Normalising the first nd components alone is exactly what
-         * normalising the whole vector and then truncating it leaves: the
-         * full-length norm is a scalar the second normalisation divides out. */
+        /* Normalizing the first nd components alone is exactly what
+         * normalizing the whole vector and then truncating it leaves: the
+         * full-length norm is a scalar the second normalization divides out. */
         if (norm) {
             double s = 0;
             for (int i = 0; i < nd; i++) s += (double)v[i] * v[i];
@@ -2604,7 +2604,7 @@ static int cmd_rerank(int argc, char **argv) {
             continue;
         }
         printf("%.4f  [%d]  ", hits[i].score, hits[i].idx);
-        /* the text is there to recognise the document by: a hundred characters
+        /* the text is there to recognize the document by: a hundred characters
          * of it, on one line. The count is of whole characters, so a cut never
          * lands inside one, and bytes that are not UTF-8 show as U+FFFD, as
          * any text is shown (core/utf8.h). */

@@ -1,6 +1,6 @@
-# The licences that go with the model files
+# The licenses that go with the model files
 
-Each model file on models.pinfer.dev goes up with the texts its licence asks
+Each model file on models.pinfer.dev goes up with the texts its license asks
 to travel with it. Each text has a content address of its own, as the file
 does (`tools/models-upload.sh`), and models.json's `license.texts` names them.
 Every text here is the licensor's own, byte for byte, as fetched on 2026-11-02:
@@ -16,8 +16,8 @@ Every text here is the licensor's own, byte for byte, as fetched on 2026-11-02:
 
 Nemotron-3.5-Bolt-E4B was post-trained from Gemma 4 E4B, which is Apache-2.0,
 so it carries `apache-2.0.txt` as well. MiMo-V2.6-Distill-Qwen-9B is MIT by
-its card, which has no licence file and no copyright line to quote, so its
+its card, which has no license file and no copyright line to quote, so its
 entry links the card; its Qwen3.5-9B base is Apache-2.0, and it carries that
-text. Ling-3.0-tiny is MIT by its card the same way, with no licence file
+text. Ling-3.0-tiny is MIT by its card the same way, with no license file
 and no copyright line, so it carries no text; the file's metadata names
-the licence and credits inclusionAI.
+the license and credits inclusionAI.

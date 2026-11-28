@@ -1,5 +1,5 @@
 /* What the chat (chat.html) and the OCR workspace (ocr.html) share, linked
-   by each before its own styles: the brand's colours, the parts of the frame
+   by each before its own styles: the brand's colors, the parts of the frame
    both are built from (the side, the top bar, a view with nothing in it
    yet), Markdown as a reply or a page's text is drawn, and the settings
    drawer. The Makefile puts this file in place of the line that links it,

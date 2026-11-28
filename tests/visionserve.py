@@ -215,7 +215,7 @@ def cache_case(pinfer, model, ref):
         # Gemma's template replays the answer as it was generated, and so
         # does North's, so the cache keeps the answer's own K and V, written
         # by the decode kernels, where a cold prefill writes them with the
-        # prompt's: on a quantised file those round differently (text only,
+        # prompt's: on a quantized file those round differently (text only,
         # gemma-4-e2b.pnf on avx2: -0.834 against -0.872 on the follow-up's
         # first token; north-micro-vision.pnf -0.336 against -0.343, and
         # 0.081 at worst over the answer's top-5; each f32 file the same to
@@ -280,7 +280,7 @@ def formats_case(pinfer, model, ref, imagecheck):
     with tempfile.TemporaryDirectory() as d:
         pairs = []
         # alpha that runs from clear at the left to opaque at the right, over
-        # the colour hopper has there, so laying it on white shows
+        # the color hopper has there, so laying it on white shows
         rgba = bytearray()
         for y in range(h):
             for x in range(w):

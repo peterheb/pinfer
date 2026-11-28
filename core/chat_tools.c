@@ -1,4 +1,4 @@
-/* The serialisation a chat template does to a tool, in C.
+/* The serialization a chat template does to a tool, in C.
  *
  * A template that puts tools in the prompt writes each one with Jinja's
  * `tojson`, which transformers replaces with Python's json.dumps(x,

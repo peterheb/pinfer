@@ -41,7 +41,7 @@ typedef struct {
 
 typedef struct { uint32_t a, b, ab; } pn_merge;
 
-/* pre-tokenizer flavours (param tok.pretok) */
+/* pre-tokenizer flavors (param tok.pretok) */
 enum {
     PN_PRETOK_LLAMA3 = 0,   /* Split(\p{N}{1,3}) + the llama-3 alternation     (MiniCPM5, Llama-3, SmolLM) */
     PN_PRETOK_SPARK  = 1,   /* the 4-stage variant with per-digit splitting    (Spark-X2.5) */

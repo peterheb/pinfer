@@ -4,7 +4,7 @@
  * backend and backend/ref must agree, and the only way to make that a claim
  * rather than a hope is to compute the same arithmetic a third time, from the
  * definition, in a place neither of them can influence. The int8 path is
- * integer, so the reference dequantises *both* operands exactly and dots them
+ * integer, so the reference dequantizes *both* operands exactly and dots them
  * in float64: any disagreement past fp32 rounding is a real one.
  *
  * The int8 gemm is then held to more than that: to backend/ref itself, bit
@@ -199,7 +199,7 @@ static void gemm_case(uint32_t type, uint32_t cols, uint32_t rows, uint32_t T) {
                              xd + (size_t)t * bstride, xs + (size_t)t * bstride,
                              cols, deint);
 
-    /* The reference: both operands dequantised exactly, dotted in double.
+    /* The reference: both operands dequantized exactly, dotted in double.
      * The activation is read back from its int8 form, because that is the
      * number the kernel actually multiplies. */
     double *wd = pn_alloc((size_t)cols * sizeof(double));
@@ -291,7 +291,7 @@ static int exact_exempt(void) {
 static long g_prompt_diff;       /* pn_k_gemm_i8_panel, a column against T */
 static long g_exact_diff[5];     /* chunk/ref, chunk/col, col/row, cuts/chunk, col/one */
 
-/* T columns quantised the way the backend wants them at width Tq */
+/* T columns quantized the way the backend wants them at width Tq */
 static void exact_quant(const float *x, uint32_t cols, uint32_t T, uint32_t type,
                         uint32_t Tq, int8_t *q, float *d, float *s,
                         uint32_t bstride) {
@@ -330,7 +330,7 @@ static void exact_case(const char *name, uint32_t type, uint32_t cols,
     float *dT = pn_alloc((size_t)T * bstride * 4), *sT = pn_alloc((size_t)T * bstride * 4);
     float *d1 = pn_alloc((size_t)T * bstride * 4), *s1 = pn_alloc((size_t)T * bstride * 4);
     /* ref's gemm gets the backend's own integers in their natural order: the
-     * quantiser is held to ref elsewhere, and what is compared here is only
+     * quantizer is held to ref elsewhere, and what is compared here is only
      * the order the float side adds the block sums in */
     for (uint32_t t = 0; t < T; t++)
         pn_k_quantize_row_i8(x + (size_t)t * cols, qn + (size_t)t * cols,
@@ -849,7 +849,7 @@ static void check_attn_bidir(uint32_t hd, uint32_t R, uint32_t n) {
  * correctly rounded. Report the error rather than assert bit-equality - the
  * gate for it is a perplexity run, not this test - but fail if it is worse
  * than a few times fp32 epsilon, which would mean a bug and not a polynomial. */
-/* The activation quantiser against backend/ref's, every bit of q, d and sum,
+/* The activation quantizer against backend/ref's, every bit of q, d and sum,
  * on blocks a model should never hand it as well as ones it does: a scale
  * just under FLT_MIN and one just over, the 2^-122 where 1/d overflowed,
  * denormals, values near FLT_MAX, and a NaN or an infinity in a lane of each
@@ -1651,9 +1651,9 @@ static void check_file(const char *path) {
  *   - groups == 1 must be bit-identical to the ungrouped norm. That is the
  *     claim every existing .pnf rests on, since none of them records a group
  *     count and all of them read as 1.
- *   - a group must not see outside itself: normalising one chunk on its own,
+ *   - a group must not see outside itself: normalizing one chunk on its own,
  *     as a row of its own with one group, must give the same bits as
- *     normalising it as part of the whole row. If it does not, the scale is
+ *     normalizing it as part of the whole row. If it does not, the scale is
  *     leaking across the chunk boundary.
  */
 static void check_rmsnorm(uint32_t n, uint32_t groups, float spread) {
@@ -2048,7 +2048,7 @@ int main(int argc, char **argv) {
     check_attn(64, 1);
     check_attn(128, 4);
     check_attn(96, 8);
-    /* group counts that are not one of the specialised sizes: 3 and 5 are
+    /* group counts that are not one of the specialized sizes: 3 and 5 are
      * their own cases, 7 goes through the fours-plus-remainder path */
     check_attn(128, 3);
     check_attn(64, 5);    /* 40 q heads over 8 kv heads */

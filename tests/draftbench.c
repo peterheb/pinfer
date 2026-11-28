@@ -3,7 +3,7 @@
  * `pinfer bench`'s lookup line asks the model to copy 500 tokens back, which
  * is the ceiling of the technique. This runs the prompts under
  * tests/draftwork/ - edit a function, answer with quotes, fill a table,
- * extract JSON, summarise, plain Q&A, write code, reason then answer -
+ * extract JSON, summarize, plain Q&A, write code, reason then answer -
  * through the same pn_gen the chat loop and the server use, greedy unless
  * told otherwise, and prints for each one how many tokens came out, in how
  * many forward passes, how many of those were verify chunks, what was drafted

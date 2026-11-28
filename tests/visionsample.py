@@ -79,7 +79,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from visionset import norm  # noqa: E402 - the one normalisation, shared with the set's builder
+from visionset import norm  # noqa: E402 - the one normalization, shared with the set's builder
 
 SUFFIX = "\nAnswer the question using a single word or phrase."
 SEED = 20261014

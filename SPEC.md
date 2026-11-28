@@ -33,7 +33,7 @@ explicit about the places where the answer is still "measure it".
    the same file, or the refactor cost something.
 3. **A few architectures, a few backends, one file format.** Build-time
    selection, no runtime plugin system, no dlopen.
-4. **Specialisation is the point.** Steering vectors and LoRA adapters are
+4. **Specialization is the point.** Steering vectors and LoRA adapters are
    first-class runtime inputs, produced by a Colab notebook. A ≤4B model's best
    use is a narrow downstream task, and pinfer should be the reference for
    how to do that end to end on cheap hardware.
@@ -49,8 +49,8 @@ explicit about the places where the answer is still "measure it".
 - Speculative decoding, vision/audio, tool-calling JSON schemas (v1).
 - A BLAS, an autograd, a tensor library, or a graph IR.
 - Windows native. POSIX only; Windows users build under WSL.
-- Quantising on the device. The converter quantises, or repacks the authors'
-  quantisation, and it runs in Python wherever numpy runs.
+- Quantizing on the device. The converter quantizes, or repacks the authors'
+  quantization, and it runs in Python wherever numpy runs.
 - Supporting every ggml block type. Two runtime weight types (§6).
 
 ## 3. Lessons carried over (what to lift, and from where)
@@ -59,7 +59,7 @@ These are the techniques the three engines converged on. Every one is
 measured, not assumed; the measurement is in the cited README.
 
 **Kernels and memory** (`pi5cpm5/src/model.c`, `pi5cpm5/README.md` "How it is fast"):
-- Activations quantised to int8 once per matmul, then `SDOT` against 4-bit or
+- Activations quantized to int8 once per matmul, then `SDOT` against 4-bit or
   8-bit weights. Biggest single win on Cortex-A76.
 - Row layout: scales up front, quant run 16-byte aligned (`pix.h`, "Quantized
   row layout"). Identical on NEON and ROCm, so it is the format's layout, not
@@ -123,7 +123,7 @@ merge loop. Pre-tokenizer is hand-coded per model (3-stage for MiniCPM5,
   file is larger than the GGUF it came from. **`--type q4_k` removes the
   Q4_K half of that cost** by keeping the super-blocks whole - same quality
   (paired nll, +0.10%, t 0.95, indistinguishable), 6.9% fewer bytes. It is a
-  passthrough and not a quantiser: there is no bf16 -> Q4_K path, because
+  passthrough and not a quantizer: there is no bf16 -> Q4_K path, because
   what Q4_K_M is worth lives in llama.cpp's per-sub-block scale search and
   not in the block layout.
 - The same cost runs the other way on a **Q4_0** source, and further: Q4_0 is
@@ -148,7 +148,7 @@ merge loop. Pre-tokenizer is hand-coded per model (3-stage for MiniCPM5,
 comparison, `ppl --dump-nll` plus `nllcmp.py` for *paired* perplexity
 comparisons (4× tighter error bars than unpaired), `m5compare.py`,
 `m5digest.py`, `bytebudget.py`, `decodefit.py`, `membw.c`, `smoke.py`.
-All of this generalises to any `.pnf` file and should move over.
+All of this generalizes to any `.pnf` file and should move over.
 
 **What was literally shared already** (diff of pi5cpm5 vs pixmini `src/`):
 `json.c/h`, `unicode.h`, `tokdata.h` are identical; `serve.c` differs by 10
@@ -164,7 +164,7 @@ pinfer/
     model.c        mmap, bind tensors by name, prefault, param lookup
     forward.c      the generic transformer loop (§5), calls arch + backend
     pool.c         thread pool + parallel_for               (from pix5 model.c)
-    tokenizer.c    byte-level BPE + pretokenizer flavours    (from pix5)
+    tokenizer.c    byte-level BPE + pretokenizer flavors    (from pix5)
     chat.c         per-model templates, selected by id      (from pix5/pixmini main.c)
     sampler.c      top-k/top-p/temp/repeat                  (from pix5 main.c)
     adapters.c     steering vectors + LoRA (§8)
@@ -272,14 +272,14 @@ graphs live in the same binary as the CPU kernels.
 
 ## 6. File format: `.pnf`
 
-Keep `.m5`/`.sx` and generalise the header. One file runs on every CPU
+Keep `.m5`/`.sx` and generalize the header. One file runs on every CPU
 backend; the layout is chosen for 16-byte loads on all of them.
 
 ```
 [pn_header]            magic "PNF\1", version, arch name[32], model name[64]
 [pn_param * n_params]  {char key[32]; u32 kind; union {u32 u; i32 i; f32 f;} v}
 [pn_tensor * n_tensors] {name[64], type, n_dims, dims[4], offset, nbytes}
-[tokenizer blob]       sTOK (pi5cpm5/src/tokdata.h) + pretokenizer flavour id
+[tokenizer blob]       sTOK (pi5cpm5/src/tokdata.h) + pretokenizer flavor id
                        + chat template id + stop token list (up to 4)
 [metadata]             key\0value\0 pairs, UTF-8, located by meta_off/meta_size
                        in the header; zero in older files means an empty table
@@ -366,7 +366,7 @@ Cortex-A72 (Pi 4) and A53 (Pi 3, Zero 2 W) are ARMv8.0: NEON, no `SDOT`, no
 fp16 arithmetic, but fp16 *conversion* (`FCVT`) is present, so the fp16 KV
 cache stays. The int8 dot becomes `SMULL`/`SMLAL` into int16 then `SADALP`
 into int32, roughly 4 instructions per 16 MACs instead of 1. Same panel
-layout, same activation quantisation, same file.
+layout, same activation quantization, same file.
 
 Measure before tuning, in this order: `membw` on the board (expect the Pi 4
 in the 3–5 GB/s range, the Pi 3 around 2), then `decodefit.py` to get the
@@ -385,7 +385,7 @@ Acceptance: `ref` and `neon` produce identical int8 dot results on
 
 ### 7.3 `ref` — everywhere else
 
-`pi5cpm5/src/model_ref.c` generalised: single-threaded or pool-threaded scalar
+`pi5cpm5/src/model_ref.c` generalized: single-threaded or pool-threaded scalar
 C, the definition of correct for every kernel. Builds with gcc or clang on
 x86-64, aarch64, riscv64, macOS, WSL. Same CLI, same files, ~50× slower.
 It is not the thing being measured, so keep it obvious rather than fast.
@@ -409,7 +409,7 @@ the entire accommodation.
 `neon`: int8 widening multiply-accumulate with vector length agnostic loops.
 Only worth writing once there is a board on the desk with `membw` numbers.
 
-## 8. Specialisation: steering vectors and LoRA
+## 8. Specialization: steering vectors and LoRA
 
 This is what makes pinfer more than a smaller llama.cpp, and it is where the
 Colab notebook and the engine must agree to the bit on where things plug in.
@@ -448,7 +448,7 @@ Two paths, both supported, because they teach different things:
   `W + (α/r)·B·A` into the bf16 base and requantises. Simplest to run, costs
   a full model file per adapter, and requantisation moves the numbers slightly
   away from what training saw.
-- **Runtime.** `--lora adapter.pna` keeps the quantised base and adds
+- **Runtime.** `--lora adapter.pna` keeps the quantized base and adds
   `y += (α/r)·B(A·x)` after each targeted matmul. `A` is `[r, cols]`, `B` is
   `[rows, r]`, stored `q8_0` in the same row layout as the base (so the same
   gemv kernel runs them). For `r = 16` on a 1536×1536 projection that is
@@ -560,7 +560,7 @@ The chat loop keeps the KV cache across turns and only prefills new text.
 ### 11.1 Logits and logprobs, for teaching
 
 Seeing the distribution is the fastest way to understand what a model, a
-quantisation, a steering vector or an adapter actually did, so it is a
+quantization, a steering vector or an adapter actually did, so it is a
 first-class output on both surfaces rather than a debugging hatch.
 
 CLI, `pinfer logits` (exists today as `pix5 logits`, `pi5cpm5/src/main.c`
@@ -589,7 +589,7 @@ Softmax and top-k live in `sampler.c` and are the same code in both places.
 ## 12. Tokenizers and chat templates
 
 - v1 tokenizer is **byte-level BPE only** (GPT-2/Llama-3/Qwen/MiniCPM/Spark
-  style). Pre-tokenizer is an enum of hand-coded flavours recorded in the
+  style). Pre-tokenizer is an enum of hand-coded flavors recorded in the
   blob; today's two (`pi5cpm5` 3-stage, `pixmini` 4-stage) are the first two
   entries. A SentencePiece/Unigram tokenizer (Gemma, Llama 2) is a second
   tokenizer *kind* behind the same `pn_tok_*` API, added only when a
@@ -643,7 +643,7 @@ Ship converted `.pnf` files for the "must" rows.
 LFM2 notes: verify head counts and whether q/k carry their own RMSNorm from
 each size's `config.json` before writing the module; check whether Liquid's
 official GGUFs permute q/k rows the way llama-arch GGUFs do (`pinfer-tools
-compare` against a safetensors conversion will say). Licence: the LFM Open
+compare` against a safetensors conversion will say). License: the LFM Open
 License allows research, personal and commercial use, with commercial use
 gated on an annual-revenue threshold (around $10M at the time of writing);
 read the current text, and in particular the redistribution terms, before
@@ -667,7 +667,7 @@ Each has an acceptance test; do not start the next until it passes.
 - **M3 — second backend.** `backend/neon/` on a Pi 4 (and Zero 2 W if one is
   around) with a ≤500M model. `kcheck` bit-exact vs `ref`; `membw` +
   `decodefit` numbers in the README.
-- **M4 — specialisation.** `.pnv` and `.pna` formats, runtime application,
+- **M4 — specialization.** `.pnv` and `.pna` formats, runtime application,
   both notebooks, verify cells passing against HF hooks.
 - **M5 — polish.** `serve` fields, `template-check`, `make remote`, README
   in the `pix5` voice with every number reproduced by a command in the tree.
@@ -741,7 +741,7 @@ one with a risk in it is gated by a measurement, not an opinion.
   sampling (draw from each verified distribution, stop at the first draw
   that differs from the draft), on by default, acceptance rate in `bench`.
   Acceptance: greedy output byte-identical with and without; decode on a
-  summarise-this prompt improves by the amount the T-timing predicts.
+  summarize-this prompt improves by the amount the T-timing predicts.
 - **M10 — JSON mode.** `response_format: {"type": "json_object"}` and
   `--json`: any valid JSON and nothing else. A byte automaton of about ten
   states plus a depth counter; at load, every vocabulary token is run through
