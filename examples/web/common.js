@@ -94,6 +94,30 @@ function inline(s) {
           .replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?!\w)/g, "$1<i>$2</i>")
           .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
 }
+// A list, nested by indentation: an item indented past the one above it opens
+// a list inside that item, as reasoning traces write their sub-steps
+// ("1. **Plan:**" then "   *   a point"). Flattened, those sub-points became
+// numbered items counting on from their parent. An ordered list keeps the
+// number it starts at, as CommonMark does: a model's steps split by display
+// math are three lists, 1. 2. 3., not 1. 1. 1. A change between bullets and
+// numbers at one depth starts a new list, as CommonMark's does.
+const LI = /^(\s*)([-*+]|\d+\.)\s+(.*)/;
+const indent = ws => ws.replace(/\t/g, "    ").length;
+function list(lines, i, base) {
+  const first = lines[i].match(LI), ol = /\d/.test(first[2]), start = ol ? parseInt(first[2], 10) : 1;
+  const items = [];
+  while (i < lines.length) {
+    const m = lines[i].match(LI);
+    if (!m) break;
+    const d = indent(m[1]);
+    if (d < base) break;
+    if (d > base && items.length) { const [sub, j] = list(lines, i, d); items[items.length - 1] += sub; i = j; continue; }
+    if (items.length && /\d/.test(m[2]) !== ol) break;
+    items.push(inline(m[3])); i++;
+  }
+  const tag = ol ? "ol" : "ul", open = ol && start !== 1 ? `<ol start="${start}">` : `<${tag}>`;
+  return [open + items.map(x => "<li>" + x + "</li>").join("") + `</${tag}>`, i];
+}
 function md(src) {
   const lines = esc(src).split("\n"), out = [];
   let i = 0;
@@ -109,12 +133,8 @@ function md(src) {
       out.push('<pre><code class="lang-' + m[1] + '">' + buf.join("\n") + "</code></pre>");
     } else if ((m = l.match(/^(#{1,6})\s+(.*)/))) {
       flush(); const n = Math.min(m[1].length, 3); out.push(`<h${n}>` + inline(m[2]) + `</h${n}>`); i++;
-    } else if (/^\s*([-*+]|\d+\.)\s+/.test(l)) {
-      // an ordered list keeps the number it starts at, as CommonMark does: a
-      // model's steps split by display math are three lists, 1. 2. 3., not 1. 1. 1.
-      flush(); const ol = /^\s*\d+\./.test(l), start = ol ? parseInt(l, 10) : 1; const items = [];
-      while (i < lines.length && (m = lines[i].match(/^\s*(?:[-*+]|\d+\.)\s+(.*)/))) items.push("<li>" + inline(m[1]) + "</li>"), i++;
-      out.push((ol ? (start !== 1 ? `<ol start="${start}">` : "<ol>") : "<ul>") + items.join("") + (ol ? "</ol>" : "</ul>"));
+    } else if (LI.test(l)) {
+      flush(); const [html, j] = list(lines, i, indent(l.match(LI)[1])); out.push(html); i = j;
     } else if (l.startsWith("&gt;")) {
       flush(); const q = [];
       while (i < lines.length && lines[i].startsWith("&gt;")) q.push(lines[i++].replace(/^&gt;\s?/, ""));
