@@ -1,5 +1,12 @@
 # pinfer
 
+> [!WARNING]
+> **Early pre-release.** pinfer is still being built toward its 1.0. The
+> documentation, this README included, is a working record of measurements
+> rather than a guide written for people yet: expect it to be long, dense
+> and full of dated detail. A friendlier introduction comes with the 1.0
+> release and its site.
+
 Run a small language model on a single-board computer. One binary, nothing
 beyond libc, libm and pthreads, about 9,000 lines of C — engine, tokenizer,
 chat templates, sampler, speculative decoding, JSON mode and an
