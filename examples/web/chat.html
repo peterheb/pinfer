@@ -95,7 +95,12 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
 .seg .opts button.on { background: var(--bg); color: var(--fg); box-shadow: 0 1px 3px rgba(0,0,0,.12); font-weight: 500; }
 .chip { display: inline-flex; align-items: center; gap: .3rem; padding: .25rem .6rem; border-radius: 999px; white-space: nowrap;
   border: 1px solid var(--line); font-size: .8rem; color: var(--fg-2); }
-.chip.on { border-color: var(--accent); color: var(--accent); }
+/* On is a filled pill in the send button's colors, and says so in words: a
+ * setting kept from an earlier visit is otherwise easy to miss, and JSON mode
+ * changes every answer into one bare value. */
+.chip.on { background: var(--fg); border-color: var(--fg); color: var(--bg); font-weight: 500; }
+.chip .x { display: none; opacity: .7; }
+.chip.on .x { display: inline; }
 .send { width: 34px; height: 34px; border-radius: 50%; background: var(--fg); color: var(--bg);
   display: inline-flex; align-items: center; justify-content: center; flex: none; }
 .send:disabled { opacity: .3; cursor: default; }
@@ -170,7 +175,7 @@ details.think .t { margin: .4rem 0 0; padding-left: .8rem; border-left: 2px soli
             <span class="lbl">Reasoning</span>
             <span class="opts" id="levels"></span>
           </div>
-          <button type="button" class="chip" id="json" title="the answer is one JSON value">{ } JSON</button>
+          <button type="button" class="chip" id="json" aria-pressed="false" title="the answer is one JSON value">{ } JSON<span class="on-only" id="jsononly"></span><span class="x" aria-hidden="true">✕</span></button>
           <span class="grow"></span>
           <button class="send" id="send" aria-label="send"><svg><use href="#i-up"/></svg></button>
         </div>
@@ -358,7 +363,12 @@ function applySettings() {
   $("system").value = settings.system; $("budget").value = settings.budget ?? "";
   $("temp").value = settings.temp ?? 0.7;
   $("tempv").textContent = settings.temp == null ? "file default" : settings.temp.toFixed(2);
-  $("json").classList.toggle("on", settings.json);
+  const j = $("json"), on = !!settings.json;
+  j.classList.toggle("on", on);
+  j.setAttribute("aria-pressed", on);
+  $("jsononly").textContent = on ? " only" : "";
+  j.title = on ? "JSON mode is on: every answer is one JSON value. Click to turn it off."
+               : "the answer is one JSON value";
 }
 // what the server runs, as probe() finds it: a file that reads pages has the
 // OCR workspace instead
