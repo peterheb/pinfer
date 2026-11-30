@@ -11,12 +11,18 @@
  *     out      = (qscale * q)^T S
  *
  * In the same two passes and the same orders as delta_step in backend/ref,
- * so a backend that later specializes it can be held to these bits. */
+ * so a backend that later specializes it can be held to these bits. The
+ * three multiply-adds are written as fmaf() because the SIMD chunks (avx2,
+ * neon-dp) fuse them: left as `a += b * c`, they fused only where the build
+ * lets the compiler contract, so on neon-dp (-ffp-contract=off) this C and
+ * the chunk kernel rounded apart and tests/kcheck's kda chunk failed 3 of 5
+ * on a Pi 5. */
 #ifndef PN_BACKEND_KDA_H
 #define PN_BACKEND_KDA_H
 
 #include <stddef.h>
 #include <stdint.h>
+#include <math.h>
 
 static void pn_kda_step_c(float *S, uint32_t dk, uint32_t dv,
                           const float *q, const float *k, const float *v,
@@ -27,7 +33,7 @@ static void pn_kda_step_c(float *S, uint32_t dk, uint32_t dv,
         float *row = S + (size_t)i * dv, ki = k[i], di = decay[i];
         for (uint32_t d = 0; d < dv; d++) {
             row[d] *= di;
-            kv[d] += ki * row[d];
+            kv[d] = fmaf(ki, row[d], kv[d]);
         }
     }
     for (uint32_t d = 0; d < dv; d++) kv[d] = (v[d] - kv[d]) * beta;
@@ -36,8 +42,8 @@ static void pn_kda_step_c(float *S, uint32_t dk, uint32_t dv,
         float *row = S + (size_t)i * dv;
         float ki = k[i], qi = q[i] * qscale;
         for (uint32_t d = 0; d < dv; d++) {
-            row[d] += ki * kv[d];
-            out[d] += qi * row[d];
+            row[d] = fmaf(ki, kv[d], row[d]);
+            out[d] = fmaf(qi, row[d], out[d]);
         }
     }
 }

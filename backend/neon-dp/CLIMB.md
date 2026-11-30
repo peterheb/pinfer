@@ -12385,3 +12385,34 @@ None of these went through kcheck-then-measure on a quiet board as the
 hill-climb asks. They stand as the reasons the code has its shape, and the
 Pi 5 rows are the ones to re-measure before any of them decides a further
 change.
+
+## KDA's one token, fused like its chunk (2026-11-30)
+
+tests/kcheck's `kda chunk` failed 3 of 5 on neon-dp (T=64, T=3, and dk=7
+dv=20 T=5), on a Pi 5 with gcc 14.2 (Debian 13) and on another with gcc
+12.2, at a3c142c. The chunk kernel (kda_slice) writes vfmaq; one token and
+ref run backend/kda.h's C, whose `a += b * c` this backend's
+-ffp-contract=off leaves unfused. So on a Pi a prompt and the tokens after
+it rounded the KDA update apart, and neither matched ref bit for bit. avx2
+passed only because its build lets the compiler contract that C.
+
+Hypothesis: write kda.h's three multiply-adds as fmaf(), which every build
+fuses, in the order the SIMD chunks already use.
+
+- kcheck on neon-dp (Pi 5, gcc 12.2): 5 of 5 kda chunk cases bit-identical
+  to ref and to one token at a time; 0 failures. avx2 and ref: 0 failures.
+- avx2, Ling-3.0-tiny: prompt logits and a 60-token greedy reply hash the
+  same before and after (the compiler had fused these already).
+- Pi 5 (16 GB), Ling-3.0-tiny q4_k, `ppl -c 2048 -t 4 --dump-nll`, four
+  4,000-character slices of README.md cut at a paragraph at 10, 35, 60 and
+  85% of its length: the nll dumps are byte-identical before and after
+  (perplexity 10.2047, 28.9270, 32.3986, 18.9736). A prompt goes through
+  the chunk kernel, which did not change.
+- Decode does change: greedy 200-token replies to four prompts diverge in
+  three, at characters 543, 478 and 193. What one token computes is now the
+  chunk's bits, which kcheck holds; a paired nll through one-token steps
+  was not possible, as ppl with the chunk forced to 1 (a test-only patch,
+  not kept) gave a non-finite logprob at token 0 on Ling, before and after,
+  while Qwen3.5-0.8B scored normally under the same patch.
+
+Kept.
