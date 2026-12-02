@@ -174,7 +174,8 @@ static int is_gemma4(uint32_t id) {
 const char *pn_chat_image_marker(uint32_t chat_id) {
     if (chat_id == PN_CHAT_QWEN35 || chat_id == PN_CHAT_MIMO) return QWEN_IMAGE;
     if (is_gemma4(chat_id)) return GEMMA_IMAGE;
-    if (chat_id == PN_CHAT_LFM2 || chat_id == PN_CHAT_LFM2_THINK) return LFM2_IMAGE;
+    if (chat_id == PN_CHAT_LFM2 || chat_id == PN_CHAT_LFM2_THINK || chat_id == PN_CHAT_LFM2_REASON)
+        return LFM2_IMAGE;
     if (chat_id == PN_CHAT_LFM3) return LFM3_IMAGE;
     if (chat_id == PN_CHAT_COHERE) return COHERE_IMAGE;
     return NULL;
@@ -270,8 +271,8 @@ char *pn_chat_content(uint32_t chat_id, const char *role, pn_json_doc *d,
 int pn_chat_tools(uint32_t chat_id) {
     switch (chat_id) {
     case PN_CHAT_QWEN35: case PN_CHAT_GRANITE: case PN_CHAT_GRANITE42: case PN_CHAT_MIMO:
-    case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: case PN_CHAT_GEMMA4: case PN_CHAT_GEMMA4_BOLT:
-    case PN_CHAT_CHATML_THINK: case PN_CHAT_CHATML_THINK_ALL: case PN_CHAT_SPARK:
+    case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: case PN_CHAT_LFM2_REASON:
+    case PN_CHAT_GEMMA4: case PN_CHAT_GEMMA4_BOLT: case PN_CHAT_CHATML_THINK: case PN_CHAT_CHATML_THINK_ALL: case PN_CHAT_SPARK:
     case PN_CHAT_SPARK26: case PN_CHAT_SMOLLM3: case PN_CHAT_K2: case PN_CHAT_K2_NOBOS:
     case PN_CHAT_LFM3: case PN_CHAT_AION: case PN_CHAT_LING3:
         return 1;
@@ -674,7 +675,16 @@ static void render_chatml(pn_chat *c, int gen) {
  * this one and the renderer opens the block either way. And the reasoning
  * kept in the transcript is that of an assistant turn *after the last user
  * turn* (a reply being continued), not of the newest assistant turn wherever
- * it sits. */
+ * it sits.
+ *
+ * LFM2.5-8B-A1B's Jinja (LFM2.5-24B-A2B's too, and LFM2.5-230M's byte for
+ * byte) keeps the 2.6B's rule for which turns keep their reasoning, but its
+ * generation prompt stops at the role line: the model writes <think> itself,
+ * and always does, so --think is not a mode here either. Its arguments are
+ * the older spelling, a string between single quotes as it is and a list as
+ * Python's str() (pn_tool_args_py's `plain`). The 230M's files still render
+ * as lfm2, which differs from that Jinja in a replayed call's arguments and
+ * in which past turn keeps its reasoning, and in nothing else. */
 
 /* What follows the last </think>, with the whitespace at both ends removed.
  * Content without a </think> is its own answer and is left alone. */
@@ -692,7 +702,7 @@ static const char *after_think(const char *m, size_t *len) {
 }
 
 /* An assistant turn's calls, in one Python list. */
-static void app_calls_lfm2(pn_chat *c, const msg *m) {
+static void app_calls_lfm2(pn_chat *c, const msg *m, int plain) {
     if (!m->n_calls) return;
     app(c, "<|tool_call_start|>[");
     for (int k = 0; k < m->n_calls; k++) {
@@ -703,7 +713,7 @@ static void app_calls_lfm2(pn_chat *c, const msg *m) {
         if (parse_copy(&d, m->calls[k].args)) {
             if (pn_json_root(&d)->kind == PNJ_OBJ) {
                 pn_str s = {0};
-                pn_tool_args_py(&s, &d, pn_json_root(&d));
+                pn_tool_args_py(&s, &d, pn_json_root(&d), plain);
                 if (s.n) app_n(c, s.p, s.n);
                 pn_str_free(&s);
             }
@@ -714,7 +724,10 @@ static void app_calls_lfm2(pn_chat *c, const msg *m) {
     app(c, "]<|tool_call_end|>");
 }
 
-static void render_lfm2_x(pn_chat *c, int gen, int always_think) {
+/* after_user: an assistant turn after the last user turn keeps its reasoning,
+ * rather than the newest one alone. opens: the generation prompt opens the
+ * block. plain: the older Jinja's arguments. */
+static void render_lfm2_x(pn_chat *c, int gen, int after_user, int opens, int plain) {
     app(c, "<|startoftext|>");
     const char *sys = lead_system(c);
     if (c->tools) {
@@ -736,13 +749,13 @@ static void render_lfm2_x(pn_chat *c, int gen, int always_think) {
     for (int i = 0; i < c->n; i++) {
         if (i == 0 && sys) continue;
         const char *r = c->msgs[i].role, *m = c->msgs[i].content;
-        int keep = always_think ? i > keep_from : i == last_a;
+        int keep = after_user ? i > keep_from : i == last_a;
         if (!strcmp(r, "assistant") && c->msgs[i].n_calls) {
             size_t n = strlen(m);
             const char *body = keep ? m : after_think(m, &n);
             app(c, IM_START "assistant\n");
             app_n(c, body, n);
-            app_calls_lfm2(c, &c->msgs[i]);
+            app_calls_lfm2(c, &c->msgs[i], plain);
             app(c, IM_END "\n");
         } else if (!strcmp(r, "assistant") && !keep) {
             size_t n;
@@ -754,12 +767,13 @@ static void render_lfm2_x(pn_chat *c, int gen, int always_think) {
     }
     if (gen) {
         app(c, IM_START "assistant\n");
-        if (always_think) app(c, "<think>");
+        if (opens) app(c, "<think>");
     }
 }
 
-static void render_lfm2(pn_chat *c, int gen)       { render_lfm2_x(c, gen, 0); }
-static void render_lfm2_think(pn_chat *c, int gen) { render_lfm2_x(c, gen, 1); }
+static void render_lfm2(pn_chat *c, int gen)        { render_lfm2_x(c, gen, 0, 0, 0); }
+static void render_lfm2_think(pn_chat *c, int gen)  { render_lfm2_x(c, gen, 1, 1, 0); }
+static void render_lfm2_reason(pn_chat *c, int gen) { render_lfm2_x(c, gen, 1, 0, 1); }
 
 /* ----------------------------------------------------------------- lfm3 -- */
 /*
@@ -2296,6 +2310,7 @@ const char *pn_chat_name(uint32_t chat_id) {
     case PN_CHAT_GRANITE42:    return "granite42";
     case PN_CHAT_CHATML_THINK_ALL: return "chatml+think-all";
     case PN_CHAT_LFM2_THINK:   return "lfm2+think";
+    case PN_CHAT_LFM2_REASON:  return "lfm2+reason";
     case PN_CHAT_SMOLLM3:      return "smollm3";
     case PN_CHAT_K2:           return "k2";
     case PN_CHAT_K2_NOBOS:     return "k2-nobos";
@@ -2346,6 +2361,9 @@ int pn_chat_think_spec(uint32_t chat_id, int thinking, const char *effort,
      * block is open whatever --think says */
     case PN_CHAT_LFM2_THINK:
         sp->prompt_opens = 1;
+        return 1;
+    /* LFM2.5-8B-A1B always reasons too, and opens the block itself */
+    case PN_CHAT_LFM2_REASON:
         return 1;
     /* K2-Horizon always reasons too, and which of its three markers the
      * prompt opened depends on the effort */
@@ -2424,6 +2442,7 @@ const char *pn_chat_render(pn_chat *c, int add_generation_prompt) {
     case PN_CHAT_GRANITE42:    render_granite42(c, add_generation_prompt); break;
     case PN_CHAT_CHATML_THINK_ALL: render_chatml_think_all(c, add_generation_prompt); break;
     case PN_CHAT_LFM2_THINK:   render_lfm2_think(c, add_generation_prompt); break;
+    case PN_CHAT_LFM2_REASON:  render_lfm2_reason(c, add_generation_prompt); break;
     case PN_CHAT_SMOLLM3:      render_smollm3(c, add_generation_prompt); break;
     case PN_CHAT_K2:           render_k2(c, add_generation_prompt, 1); break;
     case PN_CHAT_K2_NOBOS:     render_k2(c, add_generation_prompt, 0); break;

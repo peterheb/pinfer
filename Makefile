@@ -712,7 +712,8 @@ CHECK_MODELS := \
   north-micro-vision.pnf:North-Micro-Vision-Instruct: \
   lfm3-1.7b.pnf:LFM3-1.7B:--think=both \
   aion-1.0-instruct-2.3b.pnf:Aion-1.0-Instruct-2.3B: \
-  ling-3.0-tiny.pnf:Ling-3.0-tiny:--think=both
+  ling-3.0-tiny.pnf:Ling-3.0-tiny:--think=both \
+  lfm2.5-8b-a1b.pnf:LFM2.5-8B-A1B:
 
 # Larger sizes whose checkpoints ship the same tokenizer.json and chat
 # template as a smaller one above, byte for byte, so `check` learns nothing
@@ -937,7 +938,9 @@ check-ocr-compare:
 # same way, with LFM3-VL-2B, one of its file into a bad tower number,
 # key/value heads, layer kinds, convolution, frames and merger, with Aion,
 # one of its file into bad layer kinds, window, sliding theta and
-# rope_scale_full_only, and a pre-tokenizer and template past the last, and with
+# rope_scale_full_only, and a pre-tokenizer and template past the last, with
+# LFM2.5-8B-A1B, a sparse copy of its file into bad expert counts, widths,
+# dense layers and routings and missing expert tensors, and with
 # d1-2B, one of its file into a bad set size, codes and picture cap and a
 # calibration that is missing, truncated, NaN, 1e999, 65 knots long or out of
 # order, and with Xiaomi-OCR-0, one of its file into malformed tasks, a task
@@ -949,6 +952,7 @@ KIND_MODELS := embeddinggemma-2.pnf qwen3-embedding-0.6b.pnf qwen3-reranker-0.6b
 COHERE_MODEL := north-micro-vision.pnf
 LFM3VL_MODEL := lfm3-vl-2b.pnf
 AION_MODEL := aion-1.0-instruct-2.3b.pnf
+LFM2MOE_MODEL := lfm2.5-8b-a1b.pnf
 
 check-kind: pinfer
 	@set -e; have=""; \
@@ -963,6 +967,7 @@ check-kind: pinfer
 	  $$([ -f "$(MODELS)/$(COHERE_MODEL)" ] && echo --cohere "$(MODELS)/$(COHERE_MODEL)") \
 	  $$([ -f "$(MODELS)/$(LFM3VL_MODEL)" ] && echo --lfm3vl "$(MODELS)/$(LFM3VL_MODEL)") \
 	  $$([ -f "$(MODELS)/$(AION_MODEL)" ] && echo --aion "$(MODELS)/$(AION_MODEL)") \
+	  $$([ -f "$(MODELS)/$(LFM2MOE_MODEL)" ] && echo --lfm2moe "$(MODELS)/$(LFM2MOE_MODEL)") \
 	  $$([ -f "$(MODELS)/$(DECIDE3_MODEL)" ] && echo --set "$(MODELS)/$(DECIDE3_MODEL)") \
 	  $$([ -f "$(MODELS)/$(OCR_MODEL)" ] && echo --ocr "$(MODELS)/$(OCR_MODEL)") --pinfer ./pinfer; fi
 
@@ -1101,13 +1106,14 @@ check-json: $(B)tests/jsoncheck$(EXE)
 # 4's dialect, MiniCPM5's attributes and CDATA, Spark's token-tagged
 # arguments, LFM3's tagged parameters spelled in added tokens, Aion's Hermes
 # JSON between added tokens with no newline in or between the calls, Ling
-# 3.0's arguments in Spark's tokens with newlines around them
-# (docs/tool-calling.md), and Gemma 4's with FULL=1 (19 s of the C half on
+# 3.0's arguments in Spark's tokens with newlines around them, LFM2.5's
+# Python calls again behind a reasoning block the model opens itself
+# (LFM2.5-8B-A1B) (docs/tool-calling.md), and Gemma 4's with FULL=1 (19 s of the C half on
 # the desktop, where LFM3's is 11 s and Aion's 18 s). The unit half needs no
 # model and always runs.
 TOOL_MODELS := qwen3.5-0.8b.pnf granite-4.0-1b.pnf lfm2.5-350m.pnf $(if $(FULL),gemma-4-e2b.pnf) \
                minicpm5-1b.pnf spark-x2.5-1.7b.pnf lfm3-1.7b.pnf aion-1.0-instruct-2.3b.pnf \
-               ling-3.0-tiny.pnf
+               ling-3.0-tiny.pnf lfm2.5-8b-a1b.pnf
 
 $(B)tests/toolcheck$(EXE): tests/toolcheck.c $(ENGINE_OBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ tests/toolcheck.c $(ENGINE_OBJ) $(LDFLAGS)

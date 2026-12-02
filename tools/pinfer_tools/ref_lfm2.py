@@ -27,6 +27,14 @@ two ways on purpose: from the checkpoint, transformers' proportional layout
 zero), as the vendor's modeling code computes it; from the .pnf, core's
 partial rotary over the lanes the converter moved. The modes agreeing on an
 f32 file is the check that the lane move and the file's theta are right.
+
+LFM2-MoE (LFM2.5-8B-A1B) replaces the MLP after its dense layers with a
+mixture of experts, written here as modeling_lfm2_moe.py reads: a sigmoid
+score per expert, plus a bias that only chooses, the top_k best chosen with
+ties to the lower index, their unbiased scores over their sum plus 1e-6,
+times routed_scale. The model runs its router in bf16; here it is float64
+like everything else, so a near-tie in the expert choice is the one place
+this reference and the model can part for a reason other than a bug.
 """
 from __future__ import annotations
 
@@ -55,11 +63,31 @@ class PnfWeights(ref_llama.PnfWeights):
                         gated=bool(pr.get("attn_gate", 0)),
                         sandwich=bool(pr.get("sandwich_norm", 0)),
                         window=int(pr.get("sliding_window", 0)),
+                        moe=moe_of(pr),
                         # the file's ropes are core's: the first rope_dim lanes
                         ropes={arch_lfm2.KIND_ATTN: ("core", pr["rope_theta"],
                                                      int(pr.get("rope_dim", hd)), hd),
                                arch_lfm2.KIND_SLIDING: ("core", pr.get("rope_theta_sliding", 0.0),
                                                         hd, hd)})
+
+
+def moe_of(pr):
+    """A file's expert geometry, as arch/lfm2.c reads it, or None."""
+    if not pr.get("n_experts"):
+        return None
+    return {k: pr[k] for k in ("n_experts", "top_k", "dense_layers", "expert_dim",
+                               "routed_scale")}
+
+
+def _expert_rows(W, l, e):
+    """Expert e of layer l from a file's stacked tensors: [gate; up] [2F][H]
+    and down [H][F]."""
+    F, H = W.cfg["moe"]["expert_dim"], W.cfg["hidden"]
+    return (W.mat("l%d.exp_gu" % l).get(e * 2 * F, (e + 1) * 2 * F),
+            W.mat("l%d.exp_down" % l).get(e * H, (e + 1) * H))
+
+
+PnfWeights.expert = _expert_rows
 
 
 class HfWeights(ref_llama.HfWeights):
@@ -77,7 +105,9 @@ class HfWeights(ref_llama.HfWeights):
              "conv_in": "conv.in_proj.weight", "conv_w": "conv.conv.weight",
              "conv_out": "conv.out_proj.weight",
              "ffn_norm": "ffn_norm.weight", "w_gate": "feed_forward.w1.weight",
-             "w_up": "feed_forward.w3.weight", "w_down": "feed_forward.w2.weight"}
+             "w_up": "feed_forward.w3.weight", "w_down": "feed_forward.w2.weight",
+             "router": "feed_forward.gate.weight",
+             "router_bias": "feed_forward.expert_bias"}
 
     # LFM3's spellings of the same tensors, and the three it adds
     NAMES_LFM3 = dict(NAMES, wo="self_attn.o_proj.weight",
@@ -115,7 +145,16 @@ class HfWeights(ref_llama.HfWeights):
                         kinds=arch_lfm2.hf_kinds(cfg),
                         gated=lfm3, sandwich=lfm3 and bool(cfg.get("use_sandwich_norm")),
                         window=int(cfg.get("sliding_window") or 0) if lfm3 else 0,
-                        ropes=ropes)
+                        ropes=ropes,
+                        moe=arch_lfm2.moe_params(cfg) if arch_lfm2.is_moe(cfg) else None)
+
+    def expert(self, l, e):
+        """Expert e of layer l, read from its own three matrices: the
+        checkpoint's layout, not the file's stacking."""
+        p = "model.layers.%d.feed_forward.experts.%d." % (l, e)
+        r = lambda w: self.st.rows(p + w + ".weight", 0, self.st.shape(p + w + ".weight")[0])
+        return (np.concatenate([r("w1"), r("w3")]).astype(np.float64),
+                r("w2").astype(np.float64))
 
     def _hf(self, name):
         hf, off, rows = super()._hf(name)
@@ -224,6 +263,51 @@ def shortconv(W, l, h, width, imatrix=None):
     return lin(W, "l%d.conv_out" % l, cc * y, imatrix)
 
 
+def sigmoid(x):
+    return 1.0 / (1.0 + np.exp(-x))
+
+
+def route(moe, logits, bias):
+    """One token's picks and weights from its router logits [E]: the top_k
+    biased scores, ties to the lower index as torch.topk's, weighed by the
+    unbiased scores normalized over the picks."""
+    s = sigmoid(logits)
+    top = np.argsort(-(s + bias), kind="stable")[:moe["top_k"]]
+    w = s[top]
+    return top, w / (w.sum() + 1e-6) * moe["routed_scale"]
+
+
+def _imatrix_rows(acc, name, e, n_experts, h):
+    """An expert's own importance: the inputs of the tokens routed to it,
+    one row per expert, since an expert sees only those."""
+    a = acc.get(name)
+    if a is None:
+        a = acc[name] = [np.zeros((n_experts, h.shape[1])), np.zeros(n_experts)]
+    a[0][e] += (h * h).sum(axis=0)
+    a[1][e] += h.shape[0]
+
+
+def moe_ffn(W, l, h, c, imatrix=None):
+    """The mixture after LFM2-MoE's dense layers, on the normed h [T][H]."""
+    moe = c["moe"]
+    F = moe["expert_dim"]
+    logits = linear(W.mat("l%d.router" % l), h)
+    bias = W.vec("l%d.router_bias" % l)
+    picks = [route(moe, logits[t], bias) for t in range(h.shape[0])]
+    out = np.zeros_like(h)
+    for e in sorted({int(i) for top, _ in picks for i in top}):
+        tok = [t for t, (top, _) in enumerate(picks) if e in top]
+        wt = np.array([picks[t][1][list(picks[t][0]).index(e)] for t in tok])
+        gu, dn = W.expert(l, e)
+        a = h[tok] @ gu.T
+        g = (a[:, :F] / (1.0 + np.exp(-a[:, :F]))) * a[:, F:]
+        if imatrix is not None:
+            _imatrix_rows(imatrix, "l%d.exp_gu" % l, e, moe["n_experts"], h[tok])
+            _imatrix_rows(imatrix, "l%d.exp_down" % l, e, moe["n_experts"], g)
+        out[tok] += wt[:, None] * (g @ dn.T)
+    return out
+
+
 def forward(W, ids, hidden_states=False, steer=None, head=True, imatrix=None):
     """Logits [T, vocab], and optionally the residual stream at every hook
     point, [n_layers + 1][T][hidden] — hs[0] is the embedding output and
@@ -261,9 +345,12 @@ def forward(W, ids, hidden_states=False, steer=None, head=True, imatrix=None):
             op = rmsnorm(op, W.vec("l%d.post_attn_norm" % l), eps)
         x = x + op
         h = rmsnorm(x, W.vec("l%d.ffn_norm" % l), eps)
-        g = lin(W, "l%d.w_gate" % l, h, imatrix)
-        u = lin(W, "l%d.w_up" % l, h, imatrix)
-        f = lin(W, "l%d.w_down" % l, (g / (1.0 + np.exp(-g))) * u, imatrix)
+        if c.get("moe") and l >= c["moe"]["dense_layers"]:
+            f = moe_ffn(W, l, h, c, imatrix)
+        else:
+            g = lin(W, "l%d.w_gate" % l, h, imatrix)
+            u = lin(W, "l%d.w_up" % l, h, imatrix)
+            f = lin(W, "l%d.w_down" % l, (g / (1.0 + np.exp(-g))) * u, imatrix)
         if sandwich:
             f = rmsnorm(f, W.vec("l%d.post_ffn_norm" % l), eps)
         x = x + f
@@ -306,7 +393,17 @@ def collect_imatrix(model, ids, hf_dir=None, chunk=512, max_chunks=32, hf_config
         forward(W, ids[i * chunk:(i + 1) * chunk], head=False, imatrix=acc)
         if log:
             log("  imatrix chunk %d/%d (%d tokens)" % (i + 1, n, (i + 1) * chunk))
-    return {k: (v[0] / max(v[1], 1)).astype(np.float32) for k, v in acc.items()}
+    out = {}
+    for k, (s, n) in acc.items():
+        if np.ndim(n):
+            # per expert; one no calibration token chose takes the layer's
+            # pooled mean, which is what it would see if it were chosen
+            pooled = s.sum(0) / max(n.sum(), 1)
+            s = np.where(n[:, None] > 0, s / np.maximum(n, 1)[:, None], pooled)
+            out[k] = s.astype(np.float32)
+        else:
+            out[k] = (s / max(n, 1)).astype(np.float32)
+    return out
 
 
 # ------------------------------------------------------------------- run ---

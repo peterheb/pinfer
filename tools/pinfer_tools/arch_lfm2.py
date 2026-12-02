@@ -22,6 +22,14 @@ reordering of its own, the same for both sources: its full layers rotate in
 transformers' "proportional" layout, so their q and k rows and their q/k
 norms take rope.proportional_lanes, and the file's rope_theta is the
 checkpoint's raised to rot/head_dim (`Entry.index`, `lfm3_rope`).
+
+LFM2-MoE (`lfm2_moe`: LFM2.5-8B-A1B, LFM2.5-24B-A2B) is the LFM2 block with
+a mixture of experts for the MLP after its first `num_dense_layers` layers.
+The checkpoint keeps each expert as three matrices; the engine wants them
+stacked, every expert's gate rows then its up rows in one tensor and every
+expert's down rows in another (core/moe.c), so those two entries are read
+from many sources in order (`Entry.segs`). The router is written at f32,
+and its bias beside it, which the checkpoint already keeps at f32.
 """
 from __future__ import annotations
 
@@ -39,17 +47,25 @@ PRETOK_LFM2 = 2       # tokdata.h PN_PRETOK_LFM2
 CHAT_LFM2 = 3         # tokdata.h PN_CHAT_LFM2
 CHAT_LFM2_THINK = 9   # tokdata.h PN_CHAT_LFM2_THINK
 CHAT_LFM3 = 18        # tokdata.h PN_CHAT_LFM3
+CHAT_LFM2_REASON = 21 # tokdata.h PN_CHAT_LFM2_REASON
 
 
-def chat_id(template, lfm3=False):
+def chat_id(template, lfm3=False, moe=False):
     """LFM3's Jinja is its own (core/chat.c, render_lfm3), and the arch says
     so before the template has to. LFM2.5-2.6B always reasons: its Jinja ends
     the generation prompt with an opened <think>, which is the one line that
-    tells the two LFM2 templates apart."""
+    tells the two LFM2 templates apart. LFM2.5-8B-A1B always reasons too,
+    opening the block itself, behind a Jinja that is LFM2.5-230M's byte for
+    byte; the 230M does not reason, so the template cannot say which of the
+    two a file is, and the arch does: an LFM2-MoE with that Jinja (its
+    reasoning kept after the last user turn) is lfm2+reason."""
     if lfm3:
         return CHAT_LFM3
-    if template and "<|im_start|>assistant\n<think>" in template.replace("\\n", "\n"):
+    t = (template or "").replace("\\n", "\n")
+    if "<|im_start|>assistant\n<think>" in t:
         return CHAT_LFM2_THINK
+    if moe and "last_user_index" in t:
+        return CHAT_LFM2_REASON
     return CHAT_LFM2
 
 # The chat template writes the bos itself, so the tokenizer must not add a
@@ -66,13 +82,16 @@ class Entry:
     which for every tensor here is also the way both sources store it.
     `index`, where it is set, is the source's rows of a matrix, or lanes of a
     vector, in the order they are written: an LFM3 full layer's q and k and
-    their norms (`lfm3_rope`)."""
+    their norms (`lfm3_rope`). `segs`, where it is set, is the source
+    matrices a stacked tensor's rows come from, in order, each `shape[1]`
+    wide (an LFM2-MoE's experts); `src` is then the first of them."""
 
-    __slots__ = ("name", "src", "role", "shape", "reshape", "index")
+    __slots__ = ("name", "src", "role", "shape", "reshape", "index", "segs")
 
-    def __init__(self, name, src, role, shape, reshape=None, index=None):
+    def __init__(self, name, src, role, shape, reshape=None, index=None, segs=None):
         self.name, self.src, self.role = name, src, role
         self.shape, self.reshape, self.index = shape, reshape, index
+        self.segs = segs
 
     def __repr__(self):
         return "Entry(%s <- %s, %s, %r)" % (self.name, self.src, self.role, self.shape)
@@ -255,6 +274,12 @@ _GGUF_NAMES = {
     "conv_w_3d": False,
 }
 
+# LFM2-MoE's MLP after the dense layers: the router, its selection bias, and
+# expert e's three matrices, named as the dense feed_forward.w1/w3/w2 are.
+_HF_NAMES_MOE = {"router": "feed_forward.gate.weight",
+                 "router_bias": "feed_forward.expert_bias",
+                 "expert": "feed_forward.experts.%d.%s.weight"}
+
 # LFM3 renames three of LFM2's attention tensors and adds its gate and its
 # two post norms. Its GGUF files the final norm under `output_norm`, where
 # LFM2's says `token_embd_norm`: the same tensor, model.embedding_norm,
@@ -273,9 +298,21 @@ _GGUF_NAMES_LFM3 = dict(_GGUF_NAMES, **{
 })
 
 
+def _moe_entries(b, l, hidden, moe):
+    """Layer l's mixture: the router, its bias, and the stacked experts."""
+    M, E, F = _HF_NAMES_MOE, moe["n_experts"], moe["expert_dim"]
+    gu = [b + M["expert"] % (e, w) for e in range(E) for w in ("w1", "w3")]  # gate, up
+    dn = [b + M["expert"] % (e, "w2") for e in range(E)]
+    return [Entry("l%d.router" % l, b + M["router"], F32, (E, hidden)),
+            Entry("l%d.router_bias" % l, b + M["router_bias"], F32, (1, E)),
+            Entry("l%d.exp_gu" % l, gu[0], MATRIX, (E * 2 * F, hidden), segs=gu),
+            Entry("l%d.exp_down" % l, dn[0], MATRIX, (E * hidden, F), segs=dn)]
+
+
 def _entries(N, kinds, hidden, n_heads, n_kv_heads, head_dim, inter, padded, width,
-             gated=False, sandwich=False, lanes=None):
-    """`lanes` is the full layers' moved lane order (LFM3), or None."""
+             gated=False, sandwich=False, lanes=None, moe=None):
+    """`lanes` is the full layers' moved lane order (LFM3), or None. `moe` is
+    an LFM2-MoE's expert geometry (moe_params), or None."""
     q_dim, kv_dim = n_heads * head_dim, n_kv_heads * head_dim
     e = [Entry("embedding", N["embedding"], EMBED, (padded, hidden)),
          Entry("final_norm", N["final_norm"], F32, (1, hidden))]
@@ -303,10 +340,13 @@ def _entries(N, kinds, hidden, n_heads, n_kv_heads, head_dim, inter, padded, wid
                   Entry("l%d.conv_out" % l, b + N["conv_out"], MATRIX, (hidden, hidden))]
         if sandwich:
             e.append(Entry("l%d.post_attn_norm" % l, b + N["post_attn_norm"], F32, (1, hidden)))
-        e += [Entry("l%d.ffn_norm" % l, b + N["ffn_norm"], F32, (1, hidden)),
-              Entry("l%d.w_gate" % l, b + N["w_gate"], MATRIX, (inter, hidden)),
-              Entry("l%d.w_up" % l, b + N["w_up"], MATRIX, (inter, hidden)),
-              Entry("l%d.w_down" % l, b + N["w_down"], MATRIX, (hidden, inter))]
+        e.append(Entry("l%d.ffn_norm" % l, b + N["ffn_norm"], F32, (1, hidden)))
+        if moe and l >= moe["dense_layers"]:
+            e += _moe_entries(b, l, hidden, moe)
+        else:
+            e += [Entry("l%d.w_gate" % l, b + N["w_gate"], MATRIX, (inter, hidden)),
+                  Entry("l%d.w_up" % l, b + N["w_up"], MATRIX, (inter, hidden)),
+                  Entry("l%d.w_down" % l, b + N["w_down"], MATRIX, (hidden, inter))]
         if sandwich:
             e.append(Entry("l%d.post_ffn_norm" % l, b + N["post_ffn_norm"], F32, (1, hidden)))
     return e
@@ -325,6 +365,30 @@ def _lfm3_params(p, kinds, theta, rot, theta_sliding, window, head_dim):
     _u32(p, "attn_gate", 1)
     _u32(p, "sandwich_norm", 1)
     return lanes
+
+
+def is_moe(cfg):
+    return (cfg.get("model_type") or "").lower() == "lfm2_moe"
+
+
+def moe_params(cfg):
+    """An LFM2-MoE's expert geometry, as the file's params name it. Every
+    switch in its config is held to the one value arch/lfm2.c and
+    ref_lfm2.py implement: a checkpoint that flipped one would convert
+    cleanly and compute something else."""
+    E, K = int(cfg["num_experts"]), int(cfg["num_experts_per_tok"])
+    n, d = int(cfg["num_hidden_layers"]), int(cfg["num_dense_layers"])
+    if not cfg.get("norm_topk_prob", False):
+        raise SystemExit("lfm2_moe: norm_topk_prob is off; the engine always "
+                         "normalizes the picks")
+    if not cfg.get("use_expert_bias", False):
+        raise SystemExit("lfm2_moe: use_expert_bias is off, which is not converted")
+    if not 0 < K <= E or not 0 <= d <= n:
+        raise SystemExit("lfm2_moe: top %d of %d experts after %d dense layers of %d"
+                         % (K, E, d, n))
+    return {"n_experts": E, "top_k": K, "dense_layers": d,
+            "expert_dim": int(cfg["moe_intermediate_size"]),
+            "routed_scale": float(cfg.get("routed_scaling_factor", 1.0))}
 
 
 # ------------------------------------------------------------ safetensors --
@@ -360,6 +424,11 @@ def plan_hf(cfg, vocab, prefix="model."):
     _u32(p, "conv_width", cfg.get("conv_L_cache", 3))
     for l, k in enumerate(kinds):
         _u32(p, "l%d.kind" % l, k)
+    moe = moe_params(cfg) if is_moe(cfg) else None
+    if moe:
+        for k in ("n_experts", "top_k", "dense_layers", "expert_dim"):
+            _u32(p, k, moe[k])
+        p["routed_scale"] = moe["routed_scale"]
     lanes = None
     if lfm3:
         # The vendor's Lfm3Attention always has its gate; the post norms are
@@ -376,7 +445,7 @@ def plan_hf(cfg, vocab, prefix="model."):
              else v for k, v in (_HF_NAMES_LFM3 if lfm3 else _HF_NAMES).items()}
     e = _entries(names, kinds, hidden, n_heads, int(p["n_kv_heads"]), head_dim,
                  int(p["intermediate"]), int(cfg["vocab_size"]),
-                 int(p["conv_width"]), gated=lfm3, sandwich=lfm3, lanes=lanes)
+                 int(p["conv_width"]), gated=lfm3, sandwich=lfm3, lanes=lanes, moe=moe)
     return Plan(p, e, vocab, n_layers, lfm3)
 
 

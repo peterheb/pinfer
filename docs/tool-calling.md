@@ -741,7 +741,7 @@ one commit per family. Six of the seven families the study listed are on
 
 | family | files | call syntax | rendering checked (`template-check`, ids) |
 |---|---|---|---|
-| LFM2.5 | 230M, 350M, 1.2B, 2.6B | a Python call list in `<\|tool_call_start\|>[...]<\|tool_call_end\|>` | 350M, 1.2B, 2.6B: 19/19 (2.6B also with `--think`) |
+| LFM2.5 | 230M, 350M, 1.2B, 2.6B, 8B-A1B | a Python call list in `<\|tool_call_start\|>[...]<\|tool_call_end\|>` | 350M, 1.2B, 2.6B: 19/19 (2.6B also with `--think`); 8B-A1B 19/19 |
 | Gemma 4 | E2B | `<\|tool_call>call:f{k:<\|"\|>v<\|"\|>}<tool_call\|>` | 21/21 with and without `--think` |
 | MiniCPM5 | 1B, 2B | `<function name="f"><param name="k">v</param></function>`, CDATA | 1B and 2B 19/19, with and without `--think` |
 | Spark-X2.5 | 1.7B, 4B | `<tool_call>f<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>` | 1.7B 19/19 with and without `--think`, 4B 19/19 |
@@ -763,6 +763,10 @@ escaped, a list argument written as Python's `str()`, and the reasoning of
 the turns after the last user turn kept rather than of the newest assistant
 turn. It differs from pinfer on three cases, two of them non-tool ones that
 differ on main too; pinfer renders the 350M's, 1.2B's and 2.6B's revision.
+LFM2.5-8B-A1B ships that older revision byte for byte, with a generation
+prompt that leaves the reasoning block for the model to open, and renders
+as its own id, `lfm2+reason` (core/chat.c), which spells all three: 19/19.
+The 230M's files keep `lfm2`, since the 230M does not reason.
 
 ### The automaton's new pieces
 

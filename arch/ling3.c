@@ -142,7 +142,8 @@ static void ling3_bind(pn_model *m) {
                 .n_experts = E, .top_k = pn_param_u32(m, "top_k"),
                 .n_group = pn_param_u32(m, "n_group"),
                 .topk_group = pn_param_u32(m, "topk_group"),
-                .dim = F, .shared = 1, .scale = pn_param_f32(m, "routed_scale") };
+                .dim = F, .shared = 1, .scale = pn_param_f32(m, "routed_scale"),
+                .norm_eps = 1e-20f };   /* modeling_bailing_moe_v3.py's */
             pn_moe_validate(m, &L[l].moe);
             pn_moe_mark(m, &L[l].moe);
         }

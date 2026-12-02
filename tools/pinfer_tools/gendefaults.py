@@ -140,6 +140,19 @@ CARDS = {
     "lfm2": {
         "base": {"temperature": 0.3, "min_p": 0.15, "repeat": 1.05},
     },
+    # The two LFM2.5 mixtures of experts, which always reason, each with its
+    # own card's "Generation parameters": LFM2.5-8B-A1B's are temperature
+    # 0.2, top_k 80, repetition penalty 1.05, and LFM2.5-24B-A2B's are
+    # temperature 0.1, top_k 50, repetition penalty 1.05 - the 2.6B's row
+    # but for the penalty, which is 1.1 there. Each generation_config.json
+    # says the same as its card. The 24B's Jinja is the 2.6B's (lfm2+think),
+    # the 8B's its own (lfm2+reason), so the template id tells them apart.
+    "lfm2.5-8b-a1b": {
+        "base": {"temperature": 0.2, "top_k": 80, "repeat": 1.05},
+    },
+    "lfm2.5-24b-a2b": {
+        "base": {"temperature": 0.1, "top_k": 50, "repeat": 1.05},
+    },
     # LFM3's card, "Sampling parameters", gives a row per kind of task:
     # General (chat, tool use, agents, coding) is temperature 0.1, top_k 50,
     # repetition penalty 1.1, which its generation_config.json says too, and
@@ -337,6 +350,13 @@ def family(arch, chat, name="", shape=None):
         if "v.hidden" in shape:
             # LFM2.5-VL-3B is LFM2.5-2.6B's 30 layers; the 450M and 1.6B have 16
             return "lfm2.5-vl-3b" if int(shape["n_layers"]) >= 30 else "lfm2.5-vl"
+        if "n_experts" in shape:
+            if chat == tokblob.CHAT_LFM2_REASON:
+                return "lfm2.5-8b-a1b"
+            if chat == tokblob.CHAT_LFM2_THINK:
+                return "lfm2.5-24b-a2b"
+            raise SystemExit("%r is an LFM2 mixture of experts with neither LFM2.5-8B-A1B's "
+                             "template nor LFM2.5-24B-A2B's; its card row is not known" % name)
         if chat == tokblob.CHAT_LFM2_THINK:
             return "lfm2.5-think"
         # LFM2 and LFM2.5 share a template and a config shape; only the name

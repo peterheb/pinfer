@@ -268,7 +268,7 @@ static const tc_syntax *syntax_of(uint32_t chat_id) {
     case PN_CHAT_GRANITE: case PN_CHAT_SMOLLM3: return &HERMES;
     case PN_CHAT_GRANITE42: return &GRANITE42;
     case PN_CHAT_MIMO:      return &MIMO;
-    case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: return &LFM2;
+    case PN_CHAT_LFM2: case PN_CHAT_LFM2_THINK: case PN_CHAT_LFM2_REASON: return &LFM2;
     case PN_CHAT_GEMMA4: case PN_CHAT_GEMMA4_BOLT: return &GEMMA4;
     case PN_CHAT_CHATML_THINK: case PN_CHAT_CHATML_THINK_ALL: return &MINICPM;
     case PN_CHAT_SPARK: case PN_CHAT_SPARK26: return &SPARK;

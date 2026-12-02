@@ -23,7 +23,10 @@ frames, activation and merger epsilon, and its tensors' names, shapes and
 types. With --aion, Aion's: its layer kinds, its window, the sliding layers'
 theta and rope_scale_full_only, which must be a flag and must have a scaling
 to keep off the sliding layers, and a pre-tokenizer and chat template past
-the last this build knows. With --set, d1-2B's: its set size, codes and picture cap, and its
+the last this build knows. With --lfm2moe, LFM2.5-8B-A1B's: its expert
+count, width and dense layers out of range or missing, a routing it cannot
+run (top 0, 17, more than its experts, a NaN scale), widths that do not
+match its tensors, and a router bias and an expert bank missing. With --set, d1-2B's: its set size, codes and picture cap, and its
 calibration (the decide.calibration metadata, rewritten in place to the same
 length): missing, truncated, a NaN, 1e999, a table of 65 knots, knots out of
 order, per-bucket temperatures (docs/MEMORY_SAFETY.md's malformed-input
@@ -55,7 +58,7 @@ about a second on the desktop.
 
     python3 tests/recipecheck.py models/smollm2-135m.pnf [--marked models/k2-type-0.9b.pnf]
         [--cohere models/north-micro-vision.pnf] [--lfm3vl models/lfm3-vl-2b.pnf]
-        [--aion models/aion-1.0-instruct-2.3b.pnf] [--set models/d1-2b.pnf] [--ocr models/xiaomi-ocr-0.pnf] [--encoder heads.pnf]
+        [--aion models/aion-1.0-instruct-2.3b.pnf] [--lfm2moe models/lfm2.5-8b-a1b.pnf] [--set models/d1-2b.pnf] [--ocr models/xiaomi-ocr-0.pnf] [--encoder heads.pnf]
         [--pinfer ./pinfer]
 """
 import argparse
@@ -206,6 +209,7 @@ def main():
     ap.add_argument("--cohere", help="North-Micro-Vision's file, tower and all")
     ap.add_argument("--lfm3vl", help="LFM3-VL-2B's file, tower and all")
     ap.add_argument("--aion", help="Aion's file: sliding and full layers, yarn on the full")
+    ap.add_argument("--lfm2moe", help="LFM2.5-8B-A1B's file: experts after dense layers")
     ap.add_argument("--set", help="a recipe-3 decision file (d1-2B)")
     ap.add_argument("--ocr", help="an OCR file with tasks (Xiaomi-OCR-0)")
     ap.add_argument("--encoder", help="an mmBERT file with token heads, a span (7) and a "
@@ -366,6 +370,48 @@ def main():
             ]
             bad += cases_on(n, a.pinfer, ac, "aion", tok)
             total += len(ac)
+        if a.lfm2moe:
+            n = os.path.join(d, "m.pnf")
+            sparse_copy(a.lfm2moe, n)
+            tok = ("tokenize", "x")
+            r = run(a.pinfer, n, tok)
+            if r.returncode != 0:
+                print("FAIL the sparse copy of %s does not load: %r" % (a.lfm2moe, r.stderr[-300:]))
+                return 1
+            mp, mt, _, _, _ = tables(n)
+            name = lambda s: struct.pack("<64s", s.encode())
+            mix = "not a mixture this build runs"
+            route = "not a routing this build runs"
+            mc = [
+                ("no experts", mp["n_experts"], param("n_experts", U32, u(0)),
+                 "missing tensor 'l2.w_gate'"),
+                ("513 experts", mp["n_experts"], param("n_experts", U32, u(513)),
+                 "513 experts of width 1792 after 2 dense layers: " + mix),
+                ("expert_dim 0", mp["expert_dim"], param("expert_dim", U32, u(0)),
+                 "32 experts of width 0 after 2 dense layers: " + mix),
+                ("25 dense layers of 24", mp["dense_layers"], param("dense_layers", U32, u(25)),
+                 "32 experts of width 1792 after 25 dense layers: " + mix),
+                ("no dense_layers", mp["dense_layers"], param("dense_layerX", U32, u(2)),
+                 "missing param 'dense_layers'"),
+                ("expert gate+up rows past u32", mp["expert_dim"],
+                 param("expert_dim", U32, u(2**31)), "expert gate+up"),
+                ("top 0", mp["top_k"], param("top_k", U32, u(0)), route),
+                ("top 33 of 32", mp["top_k"], param("top_k", U32, u(33)), route),
+                ("top 17", mp["top_k"], param("top_k", U32, u(17)), route),
+                ("routed_scale NaN", mp["routed_scale"],
+                 param("routed_scale", F32, struct.pack("<f", float("nan"))),
+                 "parameter 'routed_scale' is not finite"),
+                ("one expert too wide", mp["expert_dim"], param("expert_dim", U32, u(2048)),
+                 "tensor 'l2.exp_gu' is [114688,2048], expected [131072,2048]"),
+                ("31 experts", mp["n_experts"], param("n_experts", U32, u(31)),
+                 "tensor 'l2.router' is [32,2048], expected [31,2048]"),
+                ("no router bias", mt["l7.router_bias"], name("l7.router_biaX"),
+                 "missing tensor 'l7.router_bias'"),
+                ("no experts' down rows", mt["l23.exp_down"], name("l23.exp_dowX"),
+                 "missing tensor 'l23.exp_down'"),
+            ]
+            bad += cases_on(n, a.pinfer, mc, "lfm2moe", tok)
+            total += len(mc)
         if a.lfm3vl:
             v = os.path.join(d, "v.pnf")
             sparse_copy(a.lfm3vl, v)

@@ -81,6 +81,7 @@ enum {
     PN_CHAT_LFM3         = 18,  /* <|startoftext|> + ChatML, a <think> block on every turn after the last question, tools in <tools> (LFM3) */
     PN_CHAT_AION         = 19,  /* <|system|> identity, cutoff and date, <|user|> ... <|end|> with nothing between turns (Aion) */
     PN_CHAT_LING3        = 20,  /* <role>SYSTEM</role>..<|role_end|>, HUMAN, ASSISTANT, a thinking switch (Ling 3.0) */
+    PN_CHAT_LFM2_REASON  = 21,  /* lfm2 whose model opens its own <think>; always reasons, plain arguments (LFM2.5-8B-A1B) */
     PN_CHAT_COUNT
 };
 

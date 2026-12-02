@@ -36,6 +36,15 @@
  * theta as theta^(1/2) - the move Gemma 4 E2B's full layers make - so the
  * file's `rope_theta` and `rope_dim` are what core rotates with, not the
  * checkpoint's numbers.
+ *
+ * LFM2.5-8B-A1B (and LFM2.5-24B-A2B, the same block deeper and with twice
+ * the experts) keeps the block and swaps the MLP: the first `dense_layers`
+ * layers have the SwiGLU above, and every later one a mixture of experts,
+ * each expert the same SwiGLU at width `expert_dim` (core/moe.c). The
+ * router picks `top_k` of `n_experts` by sigmoid score plus a bias that
+ * only chooses, then weighs the picks by their unbiased scores normalized
+ * to sum to one: Ling 3.0's rule with a single group and no shared expert.
+ * The 8B reads 1.5B of its 8.3B parameters a token.
  */
 #include "pinfer.h"
 
@@ -46,11 +55,15 @@ typedef struct {
     pn_tensor conv_in, conv_w, conv_out;        /* conv layers */
     pn_tensor ffn_norm, w_gate, w_up, w_down;
     pn_tensor post_attn_norm, post_ffn_norm;    /* sandwich norms (LFM3) */
+    pn_tensor router, router_bias, exp_gu, exp_down;   /* the experts (LFM2-MoE) */
+    pn_moe_spec moe;
+    int dense;                                  /* the SwiGLU, not the experts */
 } lfm2_layer;
 
 typedef struct {
     uint32_t n_heads, n_kv_heads, head_dim, intermediate, q_dim, kv_dim;
     uint32_t gated, sandwich;                   /* LFM3's head gate and post norms */
+    uint32_t dense_layers;                      /* n_layers, but for an LFM2-MoE */
 } lfm2_cfg;
 
 static lfm2_cfg g_cfg;
@@ -85,6 +98,22 @@ static void lfm2_bind(pn_model *m) {
     uint32_t conv_width = pn_param_u32(m, "conv_width");
     if (!conv_width) pn_die("%s: conv_width is zero", m->hdr.name);
     uint32_t conv_dim = pn_u32_mul(m, 3, m->hidden, "convolution projection width");
+
+    /* An LFM2-MoE file names its experts; any other has none and every layer
+     * is dense. The widths are products of the file's numbers, checked here
+     * so the bindings below cannot wrap. */
+    uint32_t E = pn_param_u32_or(m, "n_experts", 0), F = 0, F2 = 0, gu_rows = 0, dn_rows = 0;
+    g->dense_layers = m->n_layers;
+    if (E) {
+        g->dense_layers = pn_param_u32(m, "dense_layers");
+        F = pn_param_u32(m, "expert_dim");
+        if (E > PN_MAX_EXPERTS || !F || g->dense_layers > m->n_layers)
+            pn_die("%s: %u experts of width %u after %u dense layers: not a mixture "
+                   "this build runs", m->hdr.name, E, F, g->dense_layers);
+        F2      = pn_u32_mul(m, 2, F, "expert gate+up");
+        gu_rows = pn_u32_mul(m, E, F2, "expert gate+up rows");
+        dn_rows = pn_u32_mul(m, E, m->hidden, "expert down rows");
+    }
 
     /* Read only where a layer is sliding: an LFM2 file records neither. */
     uint32_t window = 0, rope_slide = 0;
@@ -136,9 +165,29 @@ static void lfm2_bind(pn_model *m) {
         }
 
         L[l].ffn_norm = pn_bind_layer_vector(m, l, "ffn_norm", m->hidden);
-        L[l].w_gate   = pn_bind_layer_matrix(m, l, "w_gate", g->intermediate, m->hidden);
-        L[l].w_up     = pn_bind_layer_matrix(m, l, "w_up", g->intermediate, m->hidden);
-        L[l].w_down   = pn_bind_layer_matrix(m, l, "w_down", m->hidden, g->intermediate);
+        L[l].dense    = l < g->dense_layers;
+        if (L[l].dense) {
+            L[l].w_gate = pn_bind_layer_matrix(m, l, "w_gate", g->intermediate, m->hidden);
+            L[l].w_up   = pn_bind_layer_matrix(m, l, "w_up", g->intermediate, m->hidden);
+            L[l].w_down = pn_bind_layer_matrix(m, l, "w_down", m->hidden, g->intermediate);
+        } else {
+            /* the router in f32, as Ling's is: 32 rows of 2048 a layer on the
+             * 8B, and its picks are where a near-tie turns into a different
+             * expert (README, "LFM2.5-8B-A1B") */
+            L[l].router      = pn_bind_layer_f32_matrix(m, l, "router", E, m->hidden);
+            L[l].router_bias = pn_bind_layer_vector(m, l, "router_bias", E);
+            L[l].exp_gu      = pn_bind_layer_matrix(m, l, "exp_gu", gu_rows, m->hidden);
+            L[l].exp_down    = pn_bind_layer_matrix(m, l, "exp_down", dn_rows, F);
+            L[l].moe = (pn_moe_spec){
+                .router = &L[l].router, .bias = &L[l].router_bias,
+                .gu = &L[l].exp_gu, .down = &L[l].exp_down,
+                .n_experts = E, .top_k = pn_param_u32(m, "top_k"),
+                .n_group = 1, .topk_group = 1, .dim = F, .shared = 0,
+                .scale = pn_param_f32(m, "routed_scale"),
+                .norm_eps = 1e-6f };    /* modeling_lfm2_moe.py's */
+            pn_moe_validate(m, &L[l].moe);
+            pn_moe_mark(m, &L[l].moe);
+        }
         if (g->sandwich) {
             L[l].post_attn_norm = pn_bind_layer_vector(m, l, "post_attn_norm", m->hidden);
             L[l].post_ffn_norm  = pn_bind_layer_vector(m, l, "post_ffn_norm", m->hidden);
@@ -146,9 +195,11 @@ static void lfm2_bind(pn_model *m) {
     }
 
     /* The conv's in_proj is the widest output in the model: three gates at
-     * hidden width, produced in one matmul. */
-    m->max_act = pn_max_u32(pn_max_u32(conv_dim, g->intermediate), g->q_dim);
-    m->widest  = pn_max_u32(pn_max_u32(m->hidden, g->intermediate), g->q_dim);
+     * hidden width, produced in one matmul. An expert's gate+up rows and the
+     * router's logits are outputs too, and an expert's width an input. */
+    m->max_act = pn_max_u32(pn_max_u32(pn_max_u32(conv_dim, g->intermediate), g->q_dim),
+                            pn_max_u32(F2, E));
+    m->widest  = pn_max_u32(pn_max_u32(pn_max_u32(m->hidden, g->intermediate), g->q_dim), F);
 }
 
 /* Both operators leave their result in c->xn, which the residual add then
@@ -232,12 +283,18 @@ static void lfm2_layer_fwd(pn_ctx *c, uint32_t l, uint32_t T, uint32_t p0) {
     pn_add(c, x, xn, (size_t)n * m->hidden);
 
     pn_rmsnorm(c, xn, x, &L->ffn_norm, n, m->hidden);
-    pn_matmul(c, c->s[4], xn, &L->w_gate, n);
-    pn_matmul(c, c->s[5], xn, &L->w_up, n);
-    pn_swiglu(c, c->s[4], c->s[5], (size_t)n * g->intermediate);
-    pn_matmul(c, xn, c->s[4], &L->w_down, n);
-    if (g->sandwich) pn_rmsnorm(c, xn, xn, &L->post_ffn_norm, n, m->hidden);
-    pn_add(c, x, xn, (size_t)n * m->hidden);
+    float *f = xn;
+    if (L->dense) {
+        pn_matmul(c, c->s[4], xn, &L->w_gate, n);
+        pn_matmul(c, c->s[5], xn, &L->w_up, n);
+        pn_swiglu(c, c->s[4], c->s[5], (size_t)n * g->intermediate);
+        pn_matmul(c, xn, c->s[4], &L->w_down, n);
+    } else {
+        f = c->s[4];
+        pn_moe(c, &L->moe, xn, n, f);
+    }
+    if (g->sandwich) pn_rmsnorm(c, f, f, &L->post_ffn_norm, n, m->hidden);
+    pn_add(c, x, f, (size_t)n * m->hidden);
 }
 
 /* The vision towers its files carry, by v.tower: LFM2.5-VL's SigLIP2

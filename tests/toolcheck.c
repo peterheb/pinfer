@@ -321,6 +321,19 @@ static void replay_one(pn_model *m, pn_tool_table *tt, pn_json_doc *d, float *lg
         free(turn);
         return;
     }
+    /* LFM2.5-8B-A1B's Jinja writes a string argument between quotes as it
+     * is, so a newline or an apostrophe in one replays as no Python literal
+     * at all, which the constraint is right to refuse; the model itself
+     * writes them escaped (21 of 21 forced calls valid, 2026-12-01) */
+    const char *call = strstr(turn, "<|tool_call_start|>");
+    const char *end = call ? strstr(call, "<|tool_call_end|>") : NULL;
+    if (m->chat_id == PN_CHAT_LFM2_REASON && end
+        && (memchr(call, '\n', (size_t)(end - call)) || memchr(call, '\\', (size_t)(end - call)))) {
+        printf("skip %s: the template writes a string argument unescaped, "
+               "which is no Python literal\n", what);
+        free(turn);
+        return;
+    }
     int32_t toks[2048];
     int n = pn_tok_encode(m->tok, turn, -1, toks, 2048);
     pn_tool_mode *tm = mode(tt, d, PN_TOOLS_REQUIRED, NULL, 1);

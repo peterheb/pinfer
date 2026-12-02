@@ -2599,6 +2599,30 @@ def _lfm2_census(plan):
     return "%d conv + %d attention" % (n[0], n[1]) + (" + %d sliding" % n[2] if n[2] else "")
 
 
+def _stack_producer(src, segs, rows, cols, ty, qw=None):
+    """A stacked tensor (arch_lfm2's Entry.segs): every source matrix's rows in
+    order. `qw` is one importance vector [cols] for all of them, or one per
+    expert [n_experts][cols], each expert `len(segs) / n_experts` sources in
+    a row, because an expert's inputs are only the tokens routed to it."""
+    shapes = [src.shape(s) for s in segs]
+    if any(len(sh) != 2 or sh[1] != cols for sh in shapes) or sum(sh[0] for sh in shapes) != rows:
+        raise SystemExit("%s...: %d sources of %s, expected %dx%d in all"
+                         % (segs[0], len(segs), sorted(set(map(tuple, shapes))), rows, cols))
+    qw = None if qw is None else np.asarray(qw)
+    per = len(segs) // qw.shape[0] if qw is not None and qw.ndim == 2 else 0
+    if per and per * qw.shape[0] != len(segs):
+        raise SystemExit("%s...: an importance row per expert, %d of them for %d sources"
+                         % (segs[0], qw.shape[0], len(segs)))
+
+    def produce():
+        out = []
+        for i, (s, sh) in enumerate(zip(segs, shapes)):
+            w = qw[i // per] if per else qw
+            out.append(kquant.quantize_rows(src.rows(s, 0, sh[0]), ty, w).tobytes())
+        return b"".join(out)
+    return produce
+
+
 def _lanes_producer(values, index):
     """A vector's lanes in a moved order (arch_lfm2's Entry.index), at f32;
     `values` gives the source's float vector."""
@@ -2823,7 +2847,7 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
 
     tok_blob, id_str, pretok = tokenizer_from_json(
         os.path.join(path, "tokenizer.json"), vocab)
-    chat = arch_lfm2.chat_id(hf_chat_template(path), plan.lfm3)
+    chat = arch_lfm2.chat_id(hf_chat_template(path), plan.lfm3, arch_lfm2.is_moe(tcfg))
     decide = decide_recipe(path, cfg) if vl else None
     dset = decide_set(path, cfg) if vl else None
     b = Build("lfm2", name, opt.wtype, pnf.SRC_BF16, opt)
@@ -2860,14 +2884,18 @@ def convert_lfm2_hf(path, out_path, opt, cfg, src):
 
     for e in plan.entries:
         rows, cols = e.shape
+        ty = opt.pick(e.name, _lfm2_types(e.role, opt), cols)
+        dims = (rows, cols) if rows > 1 else (cols,)
+        if e.segs is not None:
+            b.tensor(e.name, ty, dims, _stack_producer(src, e.segs, rows, cols, ty,
+                                                       opt.qw(e.name)))
+            continue
         shape = src.shape(e.src)
         n = 1
         for x in shape:
             n *= x
         if n != rows * cols:
             raise SystemExit("%s: %d elements, expected %dx%d" % (e.src, n, rows, cols))
-        ty = opt.pick(e.name, _lfm2_types(e.role, opt), cols)
-        dims = (rows, cols) if rows > 1 else (cols,)
         if e.index is not None and rows > 1:
             prod = _rows_producer(src, e.src, e.index, cols, ty, qw=opt.qw(e.name))
         elif e.index is not None:

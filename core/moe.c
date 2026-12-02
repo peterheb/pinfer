@@ -1,5 +1,5 @@
-/* A mixture of experts (Ling 3.0's MLP): which experts each token goes to,
- * and running them.
+/* A mixture of experts (the MLP of Ling 3.0 and of LFM2.5-8B-A1B): which
+ * experts each token goes to, and running them.
  *
  * The routing is DeepSeek-V3's, as Ling 3.0 writes it. A router matrix gives
  * each of n_experts a logit and a sigmoid makes it a score. A learned bias is
@@ -7,8 +7,10 @@
  * is ranked by the sum of its two best biased scores, the best topk_group
  * groups stay, and the top_k best biased scores among their experts are the
  * picks. Each pick is then weighed by its unbiased score, normalized over the
- * picks and multiplied by `scale`. A shared expert, stored after the routed
- * ones in the same tensors, is applied to every token at weight 1.
+ * picks (their sum plus norm_eps: 1e-20 in DeepSeek-V3's code, 1e-6 in
+ * LFM2-MoE's) and multiplied by `scale`. A shared expert, stored after the
+ * routed ones in the same tensors, is applied to every token at weight 1.
+ * LFM2-MoE's routing is this rule with one group and no shared expert.
  *
  * Each expert is the same SwiGLU block as a dense MLP, at width F, with its
  * gate and up rows stacked: expert e is rows [e*2F, (e+1)*2F) of `gu` and
@@ -90,7 +92,7 @@ static void route(const pn_moe_spec *s, const float *logit, const float *bias,
     for (uint32_t e = 0; e < E; e++)
         if (took[e]) pick[n] = e, sum += sc[e], n++;
     for (uint32_t i = 0; i < K; i++)
-        w[i] = sc[pick[i]] / (sum + 1e-20f) * s->scale;
+        w[i] = sc[pick[i]] / (sum + s->norm_eps) * s->scale;
 }
 
 /* silu(gate) * up per gathered row, into consecutive rows of F for the

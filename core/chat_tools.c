@@ -185,14 +185,18 @@ void pn_tool_args_tagged(pn_str *s, pn_json_doc *d, pn_json_node *args, int nl, 
     }
 }
 
-void pn_tool_args_py(pn_str *s, pn_json_doc *d, pn_json_node *args) {
+void pn_tool_args_py(pn_str *s, pn_json_doc *d, pn_json_node *args, int plain) {
     int k = 0;
     for (int i = args->first; i >= 0; i = d->nodes[i].next, k++) {
         pn_json_node *v = &d->nodes[i];
         if (k) pn_str_puts(s, ", ");
         pn_str_puts(s, v->key ? v->key : "");
         pn_str_puts(s, "=");
-        if (v->kind == PNJ_STR) {
+        if (plain) {
+            if (v->kind == PNJ_STR) { pn_str_puts(s, "'"); pn_str_puts(s, v->v.str); pn_str_puts(s, "'"); }
+            else if (v->kind == PNJ_OBJ) pn_dumps(s, d, v);
+            else pn_pyrepr(s, d, v);
+        } else if (v->kind == PNJ_STR) {
             pn_str_puts(s, "'");
             for (const char *p = v->v.str; *p; p++) {
                 switch (*p) {

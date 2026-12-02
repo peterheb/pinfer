@@ -971,6 +971,7 @@ typedef struct {
     const pn_tensor *down;        /* [(n_experts + shared) * hidden][F] */
     uint32_t n_experts, top_k, n_group, topk_group, dim, shared;
     float    scale;               /* on the normalized routed weights */
+    float    norm_eps;            /* added to the picks' score sum before dividing */
 } pn_moe_spec;
 void pn_moe(pn_ctx *c, const pn_moe_spec *s, const float *x, uint32_t T, float *out);
 /* The bounds pn_moe's stack arrays hold, checked when a file binds rather

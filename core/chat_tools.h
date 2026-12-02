@@ -44,9 +44,11 @@ void pn_tool_args_tagged(pn_str *s, pn_json_doc *d, pn_json_node *args, int nl, 
 
 /* One call's arguments as LFM2.5's Python call writes them, "k=V" joined by
  * ", ": a string in single quotes with \\, \', \n and \r escaped, a mapping
- * or a list as tojson, anything else as Python's str(). `args` must be an
- * object. */
-void pn_tool_args_py(pn_str *s, pn_json_doc *d, pn_json_node *args);
+ * or a list as tojson, anything else as Python's str(). `plain` is the
+ * Jinja's other revision (LFM2.5-230M's and LFM2.5-8B-A1B's): a string in
+ * single quotes as it is, a mapping as tojson and anything else, a list
+ * included, as Python's str(). `args` must be an object. */
+void pn_tool_args_py(pn_str *s, pn_json_doc *d, pn_json_node *args, int plain);
 
 /* Python's repr() of a value, which is what Jinja's `|string` writes for a
  * mapping or a list: single quotes unless the string holds one and no double
