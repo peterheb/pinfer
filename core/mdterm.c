@@ -27,7 +27,7 @@
  * dialect, and what it leaves out, is in README.md under "Markdown on a
  * terminal".
  *
- * The pipeline per byte: decode_byte -> accept (line start or body) ->
+ * The pipeline per byte: decode_byte -> md_accept (line start or body) ->
  * line_start / body_char -> inline_char or math_char -> text -> put -> write.
  */
 #include "mdterm.h"
@@ -285,7 +285,7 @@ static void inline_char(pn_md *md, unsigned c) {
 /* The newline ends every inline style, even an unclosed code span or $: a
  * style the model forgot to close costs one line, not the rest of the
  * answer. A formula opened by $$, \( or \[ goes on, to a blank line at the
- * most (accept). */
+ * most (md_accept). */
 static void body_char(pn_md *md, unsigned c) {
     char ch = (char)c;
     if (c == '\n') {
@@ -379,7 +379,10 @@ static void line_start(pn_md *md, int end) {
     start_as_text(md);
 }
 
-static void accept(pn_md *md, unsigned c) {
+/* Not named accept: under Apple clang 21 a file-local accept() took the place of
+ * the socket call in core/os_posix.c, and pinfer serve crashed on its first
+ * connection (SIGSEGV in accept, macOS 27.2, M5 Ultra). */
+static void md_accept(pn_md *md, unsigned c) {
     if (md->flags & PN_MD_VERBATIM) {       /* no Markdown: the byte as decoded */
         char ch = (char)c;
         put(md, &ch, 1);
@@ -430,27 +433,27 @@ static void decode_byte(pn_md *md, unsigned c) {
                 uint32_t cp = md->cp;
                 if (cp < 0xa0 || (md->uneed == 3 && cp < 0x800) ||
                     (md->uneed == 4 && cp < 0x10000) || cp > 0x10ffff ||
-                    (cp >= 0xd800 && cp <= 0xdfff)) accept(md, '?');
+                    (cp >= 0xd800 && cp <= 0xdfff)) md_accept(md, '?');
                 else for (unsigned i = 0; i < md->ulen; i++)
-                    accept(md, (unsigned char)md->utf8[i]);
+                    md_accept(md, (unsigned char)md->utf8[i]);
                 md->ulen = 0;
             }
             return;
         }
         md->ulen = 0;
-        accept(md, '?');                    /* then read c on its own below */
+        md_accept(md, '?');                 /* then read c on its own below */
     }
     if (c == '\n' && md->cr) { md->cr = 0; return; }
     md->cr = c == '\r';
     if (c < 0x80) {
         if (c == '\r') c = '\n';
         if ((c < 32 && c != '\n' && c != '\t') || c == 127) c = '?';
-        accept(md, c);
+        md_accept(md, c);
     } else if (c >= 0xc2 && c <= 0xf4) {
         md->uneed = c < 0xe0 ? 2u : c < 0xf0 ? 3u : 4u;
         md->cp = c & (0x7fu >> md->uneed);
         md->utf8[0] = (char)c; md->ulen = 1;
-    } else accept(md, '?');
+    } else md_accept(md, '?');
 }
 
 /* ------------------------------------------------------------- api ---- */
@@ -477,7 +480,7 @@ int pn_md_feed(pn_md *md, const char *data, size_t n) {
  * the terminal's default, so a cut-off answer cannot leave the prompt bold. */
 int pn_md_finish(pn_md *md) {
     if (md->done) return md->error ? -1 : 0;
-    if (md->ulen) { md->ulen = 0; accept(md, '?'); }
+    if (md->ulen) { md->ulen = 0; md_accept(md, '?'); }
     if (md->line == LINE_START) line_start(md, 1);
     if (md->link) link_abandon(md);
     if (md->escape) text(md, "\\", 1);
