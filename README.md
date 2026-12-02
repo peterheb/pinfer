@@ -28,7 +28,7 @@ and produces a `.pnf`, which the engine mmaps and uses in place.
 
 | | |
 |---|---|
-| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2, Aion), `spark` (Spark-X2.5, Spark-X2.6), `lfm2` (LFM2 / LFM2.5, LFM2.5-VL, LFM3, LFM3-VL), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E4B, EmbeddingGemma 2's text encoder), `cohere` (North-Micro-Vision), `ling3` (Ling-3.0-tiny) |
+| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2, Aion), `spark` (Spark-X2.5, Spark-X2.6), `lfm2` (LFM2 / LFM2.5, LFM2.5-8B-A1B, LFM2.5-VL, LFM3, LFM3-VL), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E4B, EmbeddingGemma 2's text encoder), `cohere` (North-Micro-Vision), `ling3` (Ling-3.0-tiny) |
 | backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `avx2` (x86-64 with AVX2 + FMA), `ref` (scalar C, any POSIX host) |
 | weight types | `q4_0`, `q4_1`, `q4_k`, `q6_k`, `q8_0`, `f32` |
 
@@ -6021,6 +6021,108 @@ v_b,w_down`), from 2026-11-27: the smallest arm not worse than `q8_0`.
 At 4.5 GB it is for an 8 GB board. `make check` runs it through the
 tool-call tier (28 forced calls, all valid), the template check and
 tokcheck.
+
+### LFM2.5-8B-A1B, an LFM2 block with experts, matched to transformers
+
+LFM2.5-8B-A1B (Liquid AI, LFM Open License v1.0, revision `dd83f5c`) is
+pinfer's second mixture of experts: 8.3B parameters by its card, of which
+1.5B are active a token (the `q8_0` file reads 1789 MB of its 9007 a
+token, the routed experts' share of their banks). It is LFM2.5's block, 24 layers of which 18 are
+the double-gated three-tap convolution and 6 grouped-query attention (32
+heads of 64, 8 KV heads, theta 5e6), with the MLP changed. The first two
+layers keep a dense SwiGLU (7168 wide); the other 22 route each token to 4
+of 32 experts (SwiGLU, 1792 wide): a sigmoid score per expert plus a bias
+that only chooses, the chosen scores over their sum plus 1e-6, times 1.0.
+That is Ling 3.0's rule with one group and no shared expert, so it runs
+through the same `core/moe.c`; `arch/lfm2.c` gains the experts after its
+`dense_layers` and nothing else. The checkpoint keeps each expert as three
+matrices, and the converter stacks them per layer into the two banks the
+engine reads (`exp_gu`, gate then up rows per expert, and `exp_down`). The
+router stays at f32. The vocabulary is LFM2.5-2.6B's, 125017 tokens in a
+128000-row embedding.
+
+**The template.** Its Jinja is LFM2.5-230M's byte for byte, which pinfer
+did not render exactly: a string argument between single quotes as it is, a
+list argument as Python's `str()`, and the reasoning of every assistant
+turn after the last user turn kept. Its generation prompt stops at the role
+line and the model opens `<think>` itself, every time, so `--think` is not
+a mode here, as on LFM2.5-2.6B. That is a template id of its own,
+`lfm2+reason`, which the converter gives an LFM2-MoE checkpoint with this
+Jinja (the 230M, which does not reason, keeps `lfm2`): `template-check`
+19 of 19. The file's sampling is the card's: temperature 0.2, top-k 80,
+repetition penalty 1.05.
+
+**The engine.** Three references, on two prompts: a 320-position chat
+transcript (`<|startoftext|>`, the template, and the model's own greedy
+answer with its reasoning) and the first 300 tokens of WikiText-2's test
+set as raw text, with no `<|startoftext|>`. transformers 5.24's
+`modeling_lfm2_moe.py` ran in fp32 one layer at a time: the model held in
+bf16 and each decoder layer cast to fp32 for its turn and back, which is
+exact, since an fp32 copy of 8.3B parameters does not fit the desktop's 30
+GB. Against it, `ref_lfm2`'s float64 forward of the same checkpoint reads
+max |logit diff| 6.7e-5 over the 300 WikiText positions, top-1 300 of 300,
+with no expert chosen differently anywhere, though the closest pair of
+scores came within 5.4e-7.
+
+With `PN_NO_I8=1`, the `q8_0` file against `ref_lfm2` on the file's own
+weights:
+
+| prompt | positions | median max \|logit diff\| | under 0.05 | top-1 agrees | KL mean |
+|---|---|---|---|---|---|
+| chat | 320 | 0.012 | 274 | 319 | 3.0e-5 |
+| WikiText, no bos | 300 | 0.78 | 13 | 279 | 0.012 |
+
+Both part at position 13, at the same place: layer 7, where the 4th and
+5th biased scores (experts 2 and 28) are 9.0e-6 apart on the chat prompt
+and 8.2e-5 on WikiText, against a median closest margin of 1.1e-3 per
+position. The engine's fp32 takes the other expert. Swapping that one pick
+in the reference brings the chat prompt's positions 13 to 29 to a max
+|logit diff| of 0.0115, and WikiText's 13 to 39 from a median of 1.47 to
+0.015. On the chat prompt the flip moves a few positions; on WikiText,
+where no `<|startoftext|>` anchors the attention, it moves every later
+one, and further near-ties after it (the 5th percentile margin is 9e-5)
+keep it moving. In the engine, one prefill, the same prompt in two calls
+and one token at a time are bit-identical on `PN_NO_I8=1`. With int8
+activations, one at a time moves by the int8 decode's rounding, as on
+dense files, and a prompt cut in two is bit-identical for its first
+128-position chunk and not after it (max 2.9 on both prompts, top-1 319 of
+320 on the chat one), which Ling-3.0-tiny's file does the same way (2.13,
+295 of 300).
+
+**What `q8_0` costs.** Against transformers fp32, KL on the chat prompt is
+0.0018 with `PN_NO_I8=1` and 0.0029 on the int8 path the CLI runs, top-1
+99.1% and 98.8%. On WikiText with no `<|startoftext|>` it is 0.043 and
+0.086, top-1 86% and 82%: the file's weights, not the kernels, since the
+float64 reference on the `q8_0` weights reads 0.045 against itself on the
+checkpoint. Every `q8_0` matrix is within 0.63% (relative RMS) of its bf16
+source, the noise of any `q8_0`; what makes it count is the routing's
+near-ties again, on a prompt the model was not tuned on. Nll from raw
+WikiText will move with them.
+
+**The files**, converted 2026-12-01 (`--lmhead q6_k` on the K builds, the
+importance matrix LFM3's way: 32 × 512 tokens of WikiText-2's test set
+through `ref_lfm2` on the checkpoint, 7 minutes on the desktop, one row
+per expert from the tokens routed to it). KL and top-1 against transformers
+fp32 on the chat prompt, int8 path; `pinfer bench` on the 9950X (`avx2`,
+16 threads, one run each):
+
+| file | MB | MB read a token | KL mean | top-1 agrees | prefill | decode |
+|---|---|---|---|---|---|---|
+| `q8_0` | 9006.9 | 1789.4 | 0.0029 | 98.8% | 788 tok/s | 35.6 tok/s |
+| `q6_k`+im | 6956.5 | 1383.0 | 0.0106 | 98.4% | 837 tok/s | 44.5 tok/s |
+| `q4_k`+im (`wv`, the dense layers' `w_down` and the head at `q6_k`) | 4850.6 | 1025.6 | 0.0245 | 95.9% | 995 tok/s | 61.8 tok/s |
+
+The quant is not chosen here: by the method that is GSM8K's, paired
+against `q8_0`.
+
+**LFM2.5-24B-A2B** (64 experts, 40 layers, 10 of them attention, expert
+width 1536, theta 1e7) has the same `model_type` and config switches and
+needs no code beyond this. Two things differ, and both are data: its Jinja
+is LFM2.5-2.6B's revision (escaped arguments, a generation prompt that
+opens `<think>`), so it converts to `lfm2+think`, and its card asks for
+temperature 0.1, top-k 50 and repetition penalty 1.05, which
+`gendefaults.py` carries as its own row. Its checkpoint (48 GB in bf16) was
+not converted.
 
 ### The fold and the K-quants: a bug the first fleet run found
 
