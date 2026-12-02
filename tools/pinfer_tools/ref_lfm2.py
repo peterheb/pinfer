@@ -308,6 +308,64 @@ def moe_ffn(W, l, h, c, imatrix=None):
     return out
 
 
+def geometry(c, T):
+    """The ropes and masks of a T-position sequence, per layer kind."""
+    tables = {k: rope_tables(T, spec) for k, spec in c["ropes"].items() if k in c["kinds"]}
+    full, sliding = masks(T, c.get("window", 0))
+    return tables, {arch_lfm2.KIND_ATTN: full, arch_lfm2.KIND_SLIDING: sliding}
+
+
+def layer(W, l, x, c, geo, imatrix=None):
+    """Layer l on the stream x [T][H]: the operator, then the MLP or the
+    experts, each added back."""
+    eps, k = c["eps"], c["kinds"][l]
+    tables, mask = geo
+    h = rmsnorm(x, W.vec("l%d.attn_norm" % l), eps)
+    op = (attention(W, l, h, c, tables[k], mask[k], imatrix) if k != arch_lfm2.KIND_CONV
+          else shortconv(W, l, h, c["conv_width"], imatrix))
+    # LFM3's sandwich: each branch normed again before the residual add
+    if c.get("sandwich"):
+        op = rmsnorm(op, W.vec("l%d.post_attn_norm" % l), eps)
+    x = x + op
+    h = rmsnorm(x, W.vec("l%d.ffn_norm" % l), eps)
+    if c.get("moe") and l >= c["moe"]["dense_layers"]:
+        f = moe_ffn(W, l, h, c, imatrix)
+    else:
+        g = lin(W, "l%d.w_gate" % l, h, imatrix)
+        u = lin(W, "l%d.w_up" % l, h, imatrix)
+        f = lin(W, "l%d.w_down" % l, (g / (1.0 + np.exp(-g))) * u, imatrix)
+    if c.get("sandwich"):
+        f = rmsnorm(f, W.vec("l%d.post_ffn_norm" % l), eps)
+    return x + f
+
+
+class LayerCache:
+    """A provider's weights for one layer at a time, held at f32 once read:
+    the imatrix runs every chunk through a layer before the next, so a
+    24B checkpoint on a slow disk is read once rather than once a chunk."""
+
+    def __init__(self, W):
+        self.W, self.cfg, self.l, self.mats, self.exps = W, W.cfg, None, {}, {}
+
+    def at(self, l):
+        if l != self.l:
+            self.l, self.mats, self.exps = l, {}, {}
+
+    def mat(self, name):
+        if name not in self.mats:
+            self.mats[name] = self.W.mat(name).all().astype(np.float32)
+        a = self.mats[name]
+        return Mat(a.shape[0], a.shape[1], lambda r0, r1: a[r0:r1].astype(np.float64))
+
+    def vec(self, name):
+        return self.mat(name).all().reshape(-1)
+
+    def expert(self, l, e):
+        if e not in self.exps:
+            self.exps[e] = tuple(a.astype(np.float32) for a in self.W.expert(l, e))
+        return tuple(a.astype(np.float64) for a in self.exps[e])
+
+
 def forward(W, ids, hidden_states=False, steer=None, head=True, imatrix=None):
     """Logits [T, vocab], and optionally the residual stream at every hook
     point, [n_layers + 1][T][hidden] — hs[0] is the embedding output and
@@ -328,32 +386,11 @@ def forward(W, ids, hidden_states=False, steer=None, head=True, imatrix=None):
     T = len(ids)
     eps = c["eps"]
     x = W.embed(ids)
-    kinds = c["kinds"]
-    tables = {k: rope_tables(T, spec) for k, spec in c["ropes"].items() if k in kinds}
-    full, sliding = masks(T, c.get("window", 0))
-    mask = {arch_lfm2.KIND_ATTN: full, arch_lfm2.KIND_SLIDING: sliding}
-    sandwich = c.get("sandwich")
+    geo = geometry(c, T)
     hs = [x.copy()] if hidden_states else None
 
     for l in range(c["n_layers"]):
-        h = rmsnorm(x, W.vec("l%d.attn_norm" % l), eps)
-        k = kinds[l]
-        op = (attention(W, l, h, c, tables[k], mask[k], imatrix) if k != arch_lfm2.KIND_CONV
-              else shortconv(W, l, h, c["conv_width"], imatrix))
-        # LFM3's sandwich: each branch normed again before the residual add
-        if sandwich:
-            op = rmsnorm(op, W.vec("l%d.post_attn_norm" % l), eps)
-        x = x + op
-        h = rmsnorm(x, W.vec("l%d.ffn_norm" % l), eps)
-        if c.get("moe") and l >= c["moe"]["dense_layers"]:
-            f = moe_ffn(W, l, h, c, imatrix)
-        else:
-            g = lin(W, "l%d.w_gate" % l, h, imatrix)
-            u = lin(W, "l%d.w_up" % l, h, imatrix)
-            f = lin(W, "l%d.w_down" % l, (g / (1.0 + np.exp(-g))) * u, imatrix)
-        if sandwich:
-            f = rmsnorm(f, W.vec("l%d.post_ffn_norm" % l), eps)
-        x = x + f
+        x = layer(W, l, x, c, geo, imatrix)
 
         # The hook point, and the only one: after the FFN residual add.
         if steer is not None and l in steer:
@@ -389,10 +426,21 @@ def collect_imatrix(model, ids, hf_dir=None, chunk=512, max_chunks=32, hf_config
     W = HfWeights(hf_dir) if hf_dir else PnfWeights(model)
     acc = {}
     n = min(max_chunks, len(ids) // chunk)
-    for i in range(n):
-        forward(W, ids[i * chunk:(i + 1) * chunk], head=False, imatrix=acc)
+    # layer by layer over every chunk, each chunk its own sequence: the same
+    # sums as one forward a chunk, with each layer's weights read once
+    c = W.cfg
+    geo = geometry(c, chunk)
+    xs = [W.embed(ids[i * chunk:(i + 1) * chunk]) for i in range(n)]
+    L = LayerCache(W)
+    for l in range(c["n_layers"]):
+        L.at(l)
+        xs = [layer(L, l, x, c, geo, acc) for x in xs]
         if log:
-            log("  imatrix chunk %d/%d (%d tokens)" % (i + 1, n, (i + 1) * chunk))
+            log("  imatrix layer %d/%d (%d chunks of %d)" % (l + 1, c["n_layers"], n, chunk))
+    L.at(None)
+    for x in xs:
+        ref_llama._imatrix_add(acc, "embedding" if c["tied"] else "lm_head",
+                               rmsnorm(x, W.vec("final_norm"), c["eps"]))
     out = {}
     for k, (s, n) in acc.items():
         if np.ndim(n):

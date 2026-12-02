@@ -6121,8 +6121,47 @@ needs no code beyond this. Two things differ, and both are data: its Jinja
 is LFM2.5-2.6B's revision (escaped arguments, a generation prompt that
 opens `<think>`), so it converts to `lfm2+think`, and its card asks for
 temperature 0.1, top-k 50 and repetition penalty 1.05, which
-`gendefaults.py` carries as its own row. Its checkpoint (48 GB in bf16) was
-not converted.
+`gendefaults.py` carries as its own row.
+
+Converted 2026-12-01 and 02 from revision `3dc4cd0` (48 GB in bf16), it
+is 24.0B parameters by the file's count, and the `q8_0` file reads 2617 MB of its
+25491 a token. The references are the 8B's, on the 8B's chat transcript
+(the 24B's template renders the same 320 tokens), with the checkpoint
+streamed through them one layer at a time, which keeps both under 15 GB.
+`ref_lfm2`'s float64 forward of the checkpoint against transformers' fp32
+reads max |logit diff| 2.8e-5, top-1 320 of 320, though the closest pair of
+scores came within 2.5e-6. The `q8_0` file with `PN_NO_I8=1` against
+`ref_lfm2` on its own weights: top-1 320 of 320, KL mean 4.8e-5, median
+max |logit diff| 0.039, and 185 positions under 0.05. That is three times
+the 8B's median, from more near-ties: 64 experts in 38 routed layers put
+the median closest margin per position at 4.3e-4 (the 8B's 1.1e-3) and
+the 5th percentile at 4.1e-5. The two part at position 71, where layer 9's
+4th and 5th scores are 2.7e-5 apart. Swapping that pick in the reference,
+then the next two the same way (layer 15 at position 73, 6.7e-5, and
+layer 8 at position 132, 6.7e-6), leaves positions 0 to 151 within 0.026
+(median 0.0038) and 277 of 320 under 0.05; each later near-tie moves the
+positions after it again.
+
+Against transformers fp32 the `q8_0` weights cost more than the 8B's: KL
+0.0137 with `PN_NO_I8=1`, the same as the float64 reference on those
+weights reads, so it is the file and not the kernels. The mean is a few
+positions' (the five worst, all in the prompt at positions 24 to 42, carry 78% of it;
+the median is 1.6e-4), and the ladder's order on one prompt is not settled
+by it: `q6_k` has the higher median and the lower mean. The importance
+matrix is the 8B's recipe, 61 minutes on the desktop's CPU, run one layer at
+a time over every chunk so each layer's weights are read once from a slow
+disk (the same sums as one forward a chunk: bit-identical on the 8B, three
+chunks of 128). KL and top-1 against transformers fp32 on the chat
+prompt, int8 path, `--lmhead q6_k` on the K builds:
+
+| file | MB | MB read a token | KL mean | KL median | top-1 agrees |
+|---|---|---|---|---|---|
+| `q8_0` | 25490.5 | 2617.4 | 0.0254 | 3.9e-4 | 97.2% |
+| `q6_k`+im | 19686.2 | 2025.7 | 0.0161 | 5.8e-4 | 97.2% |
+| `q4_k`+im (`wv`, the dense layers' `w_down` and the head at `q6_k`) | 13590.1 | 1476.9 | 0.0505 | 1.6e-3 | 94.7% |
+
+The desktop was loaded with other work, so there are no `pinfer bench`
+numbers yet. The quant is not chosen.
 
 ### The fold and the K-quants: a bug the first fleet run found
 
