@@ -57,7 +57,10 @@ GGUF_SOURCE_KEYS = ("general.repo_url", "general.source.url",
 # The oldest engine that can be given a file this converter writes. 0.2.0 is
 # where the gen.* params arrived: an older build ignores the params it does not
 # know and samples with its own defaults, which is a different model answering.
-PINFER_MIN = "0.2.0"
+# 0.3.0 is the first release since, and the converter writes architectures
+# and parameters 0.2.0 does not have (LFM2's experts, Ling 3.0, the think
+# budget), so it vouches for nothing older (docs/RELEASING.md).
+PINFER_MIN = "0.3.0"
 
 # gendefaults tells families apart to choose sampling numbers; `family` is the
 # same question answered with the name the vendor writes. A family whose card

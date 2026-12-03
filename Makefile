@@ -596,7 +596,7 @@ SPARE_CPUS    = $(shell n=`getconf _NPROCESSORS_ONLN 2>/dev/null`; \
                   c=`cat /sys/devices/system/cpu/cpu*/topology/thread_siblings_list 2>/dev/null | sort -u | wc -l`; \
                   [ "$$c" -gt 0 ] 2>/dev/null && echo $$((n - c)) || echo 0)
 
-check: check-c check-args $(CHECK_BINS)
+check: check-version check-c check-args $(CHECK_BINS)
 	@if [ "$(SPARE_CPUS)" -gt 0 ]; then \
 	  log=`mktemp`; \
 	  nice -n 10 $(MAKE) --no-print-directory $(CHECK_REST) > $$log 2>&1 & rest=$$!; \
@@ -656,6 +656,13 @@ check-pnf-sanitize:
 # nothing to say so. A compiler that will not report its parameters at all
 # says so and the check passes rather than blocking a port.
 INLINE_AUTO_MIN ?= 1000
+
+# The engine's number and the converter's are one release (docs/RELEASING.md).
+check-version:
+	@e=`sed -n 's/^#define PINFER_VERSION "\(.*\)"/\1/p' core/version.h`; \
+	t=`sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' tools/pinfer_tools/__init__.py`; \
+	if [ -n "$$e" ] && [ "$$e" = "$$t" ]; then echo "check-version: $$e"; \
+	else echo "check-version: engine '$$e', converter '$$t'"; exit 1; fi
 
 check-inline:
 	@if [ "$(LTO)" != "1" ]; then \
@@ -1374,4 +1381,4 @@ clean:
 	rm -rf build
 
 -include $(wildcard $(B)core/*.d $(B)arch/*.d $(B)backend/*/*.d $(B)tests/kref.d $(B)tests/kmodel.d)
-.PHONY: clean check check-full check-smoke check-args check-upload check-image check-vision check-vision-enc check-c check-md-sanitize check-decide check-decide-sanitize check-inline check-snap check-head check-json check-toolcheck check-tools check-serve check-det check-probe check-adapters check-kquant check-python check-ocr-compare check-native remote
+.PHONY: clean check check-full check-smoke check-args check-upload check-image check-vision check-vision-enc check-c check-md-sanitize check-decide check-decide-sanitize check-inline check-version check-snap check-head check-json check-toolcheck check-tools check-serve check-det check-probe check-adapters check-kquant check-python check-ocr-compare check-native remote

@@ -18,6 +18,7 @@
  */
 #include "pinfer.h"
 #include "kernels.h"   /* pn_k_gemv_threads, for the readers line in bench */
+#include "version.h"   /* PINFER_VERSION */
 #include "tokdata.h"
 #include "json.h"
 #include "mdterm.h"
@@ -255,7 +256,7 @@ static opts default_opts(void) {
 
 static void usage(void) {
     fprintf(stderr,
-"pinfer - a small inference engine for small models (backend: %s, arch: %s)\n"
+"pinfer %s - a small inference engine for small models (backend: %s, arch: %s)\n"
 "\n"
 "  pinfer <model.pnf>                chat\n"
 "  pinfer <model.pnf> \"a question\"   one answer, then exit\n"
@@ -364,7 +365,7 @@ static void usage(void) {
 "real ones, so the same option on the command line still wins. PINFER_MODEL\n"
 "names the model when the command line does not. A sampling value nobody\n"
 "gives comes from the file's own gen.* defaults; -v says which.\n",
-            pn_backend_name, pn_arch_list());
+            PINFER_VERSION, pn_backend_name, pn_arch_list());
     exit(1);
 }
 
@@ -1636,7 +1637,7 @@ static int cmd_bench(int argc, char **argv) {
     fprintf(tx, "model      : %s (%s)\n", m.hdr.name, src_name(m.hdr.quant_source));
     fprintf(tx, "arch       : %s        backend: %s, int8 dot %s\n", m.arch->name,
            pn_backend_name, pn_k_dot(-1));
-    fprintf(tx, "build      : %s%s%s\n", pn_build_cc,
+    fprintf(tx, "build      : pinfer %s, %s%s%s\n", PINFER_VERSION, pn_build_cc,
            *pn_build_flags ? ", " : "", pn_build_flags);
     /* A decode step streams every matrix except the token embedding, which
      * costs one row per token; when the lm_head is tied it is that matrix
@@ -2965,5 +2966,11 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "chat"))     return cmd_model(argc - 2, argv + 2, 1);
     if (!strcmp(argv[1], "run"))      return cmd_model(argc - 2, argv + 2, 0);
     if (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) usage();
+    /* What a bug report or a file's pinfer_min is checked against. */
+    if (!strcmp(argv[1], "--version")) {
+        printf("pinfer %s (%s; %s%s%s)\n", PINFER_VERSION, pn_backend_name, pn_build_cc,
+               *pn_build_flags ? ", " : "", pn_build_flags);
+        return 0;
+    }
     return cmd_model(argc - 1, argv + 1, 0);
 }

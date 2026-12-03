@@ -88,6 +88,16 @@ def main():
         print(__doc__)
         return 1
     pinfer, model = sys.argv[1], sys.argv[2]
+    # The check needs two pairs to race, which PN_RANK_FAST_START makes on a
+    # pool that ranks its cores. macOS's pool ranks none (it asks for the
+    # performance cores by QoS), so an M5 Ultra offers the probe 2/2 alone
+    # and every injected case would fail with nothing to choose between.
+    r = bench(pinfer, model)
+    pairs = (r.get("decode_probe") or {}).get("pairs")
+    if pairs is not None and len(pairs) < 2:
+        print("probecheck: SKIP, this pool offers the probe one pair (%s); "
+              "there is no pick to hold" % times(r))
+        return 0
     case(pinfer, model, "no injection", None, "2/2")
     if bad:   # the board's, not the probe's: two equal cores did not read apart
         print("probecheck: SKIP, the probe does not pick 2/2 here without an injection; "

@@ -11,6 +11,7 @@
 #include "ocr.h"      /* pn_ocr_parse, pn_ocr_alone */
 #include "os.h"
 #include "tokdata.h"
+#include "version.h"  /* PINFER_VERSION, against a file's pinfer_min */
 #include "vision.h"
 
 #include <stdio.h>
@@ -539,6 +540,18 @@ static void bind_ocr(pn_model *m, const char *path) {
                "such a picture its image.prompt", path, alone->id);
 }
 
+/* "a.b.c" against "a.b.c", numerically, part by part; a missing part is 0. */
+static int version_cmp(const char *a, const char *b) {
+    for (int i = 0; i < 3; i++) {
+        char *ea, *eb;
+        unsigned long x = strtoul(a, &ea, 10), y = strtoul(b, &eb, 10);
+        if (x != y) return x < y ? -1 : 1;
+        a = *ea == '.' ? ea + 1 : ea;
+        b = *eb == '.' ? eb + 1 : eb;
+    }
+    return 0;
+}
+
 void pn_model_load(pn_model *m, const char *path) {
     memset(m, 0, sizeof *m);
     m->mem_avail = pn_os_mem_available();          /* before the file: pinfer.h */
@@ -551,7 +564,19 @@ void pn_model_load(pn_model *m, const char *path) {
     memcpy(&m->hdr, m->map, sizeof(pn_header));
     m->params = (const pn_param *)((const char *)m->map + m->hdr.params_off);
     m->descs  = (const pn_tensor_desc *)((const char *)m->map + m->hdr.tensors_off);
+    /* pinfer_min is the oldest engine the converter vouches for. A file from a
+     * newer converter may carry an architecture or a parameter this build
+     * does not know, and a parameter it does not know is ignored rather than
+     * refused, so a model that loads can still answer as a different one. */
+    const char *need = pn_model_meta(m, "pinfer_min");
+    int newer = need && version_cmp(need, PINFER_VERSION) > 0;
     m->arch = pn_arch_lookup(m->hdr.arch);
+    if (!m->arch && newer)
+        pn_die("%s: architecture '%s' is not in this build; the file needs pinfer %s "
+               "or newer, and this is %s", path, m->hdr.arch, need, PINFER_VERSION);
+    if (newer)
+        fprintf(stderr, "pinfer: %s asks for pinfer %s or newer; this is %s, which may "
+                "read it differently\n", path, need, PINFER_VERSION);
     if (!m->arch)
         pn_die("%s: architecture '%s' is not in this build (have: %s). "
                "Rebuild with make ARCH=\"... %s\"",
