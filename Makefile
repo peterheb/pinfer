@@ -1225,6 +1225,11 @@ check-probe: pinfer
 # across formats. Standard library only (Pillow writes the JPEG when it is
 # there); about 90 s on the desktop. Skipped with a line when VISION_DIR is
 # not here.
+# Its two files are rebuilt from the checkpoint and the shelf when lost:
+# qwen3.5-0.8b-f32.pnf is `pinfer-tools convert <Qwen3.5-0.8B> --type f32
+# --vision-type f32` at revision 2fc0636 (3.4 GB), and qwen3.5-0.8b.pnf a hard
+# link to models/' shipping file. Both were gone from 2026-11-18 to 12-03 and
+# the tier skipped with one line in check-full's output.
 VISION_DIR ?= $(HOME)/pinfer-models/tmp/vision/text
 VISION_TEXT_ONLY := smollm2-135m.pnf
 

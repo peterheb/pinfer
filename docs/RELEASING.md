@@ -39,7 +39,10 @@ nothing else does not raise it.
 2. **The tree.** `make check-full` on the desktop (every file to the end
    of a turn, the Windows `.exe` through WSL, vision, the converter), and
    `make check` on a Pi 5 and on the Mac. A failure stops the release; it
-   does not get a note.
+   does not get a note. Then `grep -i skipping` the desktop's log: a tier
+   skipped there for a missing fixture or file is a check that did not run,
+   and its fixture comes back before the tag (each tier's Makefile comment
+   says how it is made). A Pi or a Mac skips what it has no room for.
 3. **The models.** Each file new since the last release has its quant
    chosen by the paired task eval (CLAUDE.md, Measuring), a README section
    with the measurement, and a `models.json` entry whose `reason` says
