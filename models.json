@@ -18,7 +18,8 @@
     "build.url": "Where the file is served: models.pinfer.dev/<the first 12 hex digits of build.file_sha256>/<build.file>, uploaded by tools/models-upload.sh. An address is one file forever; a retag is a new address.",
     "build.file_sha256": "SHA-256 of the whole file, header included, which a retag changes; build.payload_sha256 is the tensors' alone.",
     "license.texts": "The license texts that go with the file, each at its own content address on models.pinfer.dev (docs/model-licenses/README.md says where each came from).",
-    "status": "shipping = in the downloads, with build.url; internal = converted, measured and recorded here for a use outside the downloads, with no address."
+    "status": "shipping = in the downloads, with build.url; internal = converted, measured and recorded here for a use outside the downloads, with no address.",
+    "pi5_16gb": "pi16gb, the 16 GB Pi 5, NVMe, not in a case, EEPROM 2025-06-13, gcc 14.2, performance governor; tests/membw 12.72 GB/s at four threads. `measured` 2026-12-02: tree 0cb7669, the page cache warm, three `pinfer bench` runs at the default context, medians; peak_rss_kb is a fourth run's VmHWM; fields as `pi5`. Present only on files that need more than 8 GB."
   },
   "models": [
     {
@@ -1331,6 +1332,88 @@
       "think_budget": {
         "medium": 6144,
         "reason": "6144: 88.8 against 89.8 run to 8192 (-1.0, t -2.7); 384 gave 86.0. Reasoning median 334, p90 2837 tokens; 965 spent on average at 6144. No point passes (4096 -1.4, t -2.7; 2048 -2.2, t -4.0), so the top of the grid. Measured 2026-10-28 with the repetition penalty counted once per distinct id of the whole context (abf776c); the 2026-10-20 run counted it once per occurrence over the last 256 generated tokens, which held every answer down, and read 2048 (62.6 against 63.1, 643 spent on average). On a Pi 5, 116 s of reasoning on average and at most 740 s, against 77 s and 247 s at 2048. docs/think-budget, the dated section."
+      }
+    },
+    {
+      "id": "lfm2.5-24b-a2b",
+      "name": "LFM2.5-24B-A2B",
+      "family": "LFM2.5",
+      "vendor": "Liquid AI",
+      "parameters": "24.0B (about 2B active a token)",
+      "arch": "lfm2",
+      "release_date": "2026-10-12",
+      "status": "shipping",
+      "source": {
+        "kind": "bf16 checkpoint",
+        "repo": "LiquidAI/LFM2.5-24B-A2B",
+        "vendor_repo": "LiquidAI/LFM2.5-24B-A2B",
+        "file": "model-*-of-00010.safetensors",
+        "revision": "3dc4cd09c9a2a99e1e819693e79d3aba5e9bb4f2",
+        "sha256": "f7b4d9106ff00f1e4529c01bfa2b2e62578cf237cc8c39f792768c510e386b6c,e33aab029127a29dc3f3ec60e995c3ea37608c517d0e33f0c12bd84ea1031700,68bd39f975ed9baf0d489772ac302b926f426baf7140d88007c34b64561a6809,1355d0f20369f5c7697d57eb1d6aa8f954fa12c479e58a688db7817657fc89e4,a4fec7fbe3c4f3f08afe357abddba837314fe6f220936c515042ea1ed7dfddcd,d7f59eb54c2c6dab7a54258d1bc3665d35a304301e49cba4a492a430de183ad1,13f6524d71c8c3190b9d1d083b266a7dff569566a0ab2b14e732e9df08fdb5f7,51ebc311324fd321baf5d9c12ef0d6f0dc06b88b2e7b95899c63cf33179c2b35,491ab1cff839626e02c5f996fe90ef044592ce14df6471249567027d4adb4dad,1d3f7178c0c7d1b146bffe7c5ac41874b06b95ef04538693204502258fe2c1b4",
+        "url": "https://huggingface.co/LiquidAI/LFM2.5-24B-A2B",
+        "card": "https://huggingface.co/LiquidAI/LFM2.5-24B-A2B",
+        "gated": false
+      },
+      "license": {
+        "id": "other",
+        "name": "lfm1.0",
+        "credit": "Liquid AI",
+        "texts": [
+          "https://models.pinfer.dev/4d28ca14dedc/lfm1.0.txt"
+        ]
+      },
+      "build": {
+        "file": "lfm2.5-24b-a2b.pnf",
+        "weight_type": "q4_k",
+        "quant_source": "bf16-requantized",
+        "recipe": "convert --type q4_k --lmhead q6_k --imatrix lfm2.5-24b-a2b.npz",
+        "size_bytes": 13590079104,
+        "size_mb": 13590.1,
+        "bytes_by_type": {
+          "f32": 21338624,
+          "q4_k": 13300531200,
+          "q6_k": 263208960
+        },
+        "imatrix": "lfm2.5-24b-a2b.npz: 32 x 512 tokens of WikiText-2's test set through ref_lfm2 on the checkpoint, one row per expert from the tokens routed to it",
+        "payload_sha256": "2dbd76dc650595a49fdd470c41e2749de5a640d014a1b6ca8af430804e1b2f98",
+        "converter": "pinfer-tools 0.3.0 ed99fb4",
+        "converted": "2026-12-02",
+        "pinfer_min": "0.3.0",
+        "file_sha256": "c61c845a9e1ecaff4700bf537471a7c32dd5c65756735b09d7876bedffba380b",
+        "url": "https://models.pinfer.dev/c61c845a9e1e/lfm2.5-24b-a2b.pnf",
+        "reason": "q4_k with the importance matrix (wv, the two dense layers' w_down and the head at q6_k), by task, 2026-12-02. gBench's GSM8K, all 1319 problems (gsm8k_cot 8-shot as chat turns, reasoning on, greedy, 8192 tokens) against pinfer serve on a Mac Studio (M5 Ultra), every arm sharded alike and paired by problem: q8_0 95.15% flexible / 68.92% strict, q6_k 94.39% / 64.14%, this file 94.09% / 50.34%. On flexible it is -1.06 pt against q8_0 (lost 34, gained 20, McNemar p 0.076): not worse, and the smallest arm. On strict it is worse (lost 367, gained 122, p < 0.001), and so is q6_k (p 0.002): the quantized files end in the exact 'The answer is N.' form less often. Strict counts format, and the choice is made on flexible, as Ling-3.0-tiny's was; the strict loss is recorded here because a reader who depends on that phrase will see it. q8_0 (25.5 GB) and q6_k (19.7 GB) do not fit a 16 GB board, so the alternative to this file is no file. Three problems that timed out over the network were asked again over a tunnel and scored (all three wrong in every arm)."
+      },
+      "geometry": {
+        "layers": 40,
+        "hidden": 2048,
+        "vocab": 125017,
+        "max_seq_len": 131072,
+        "kv_kb_per_token": 20.0
+      },
+      "pi5": null,
+      "pi5_16gb": {
+        "read_mb_per_token": 1476.9,
+        "prefill_tok_s": 38.6,
+        "decode_tok_s": 8.6,
+        "decode_two_stage_tok_s": 9.1,
+        "context": 8192,
+        "peak_rss_kb": 13394672,
+        "measured": "2026-12-02"
+      },
+      "quality": {
+        "reference_max_logit_diff": null,
+        "ppl_vs_f32_pct": null
+      },
+      "notes": "The largest file pinfer ships, and the first for a 16 GB board only. LFM2.5's block (40 layers, 10 of them grouped-query attention, the rest the double-gated three-tap convolution) with a mixture of experts after two dense layers: each token routes to 4 of 64 experts (SwiGLU, 1536 wide) by sigmoid scores with a selection-only bias, through core/moe.c. 1476.9 MB read a token of 13590. Template lfm2+think (always reasons; the generation prompt opens <think>). Matched to transformers fp32 through ref_lfm2 in float64 (README, 'LFM2.5-8B-A1B, an LFM2 block with experts'); near-tied expert scores are where the engine and the reference part. On pi16gb decode is at its memory bandwidth (tests/membw 12.72 GB/s / 1476.9 MB = 8.6 tok/s); a 6933-token reasoning answer averaged 6.4 tok/s over 18 minutes, peak 76.3 C, no throttling. GSM8K answers run a median of 451 tokens, about a minute on that board. The think budget is LFM2.5-2.6B's 6144, not measured for this file.",
+      "sampling": {
+        "defaults": {
+          "temperature": 0.1,
+          "top_k": 50,
+          "presence": 0,
+          "repeat": 1.05
+        },
+        "thinking": null,
+        "source": "LFM2.5-24B-A2B card, 'Generation parameters': temperature 0.1, top_k 50, repetition_penalty 1.05; generation_config.json says the same. The model always reasons, so one set covers the block and the answer."
       }
     },
     {

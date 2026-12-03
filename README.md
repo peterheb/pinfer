@@ -28,7 +28,7 @@ and produces a `.pnf`, which the engine mmaps and uses in place.
 
 | | |
 |---|---|
-| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2, Aion), `spark` (Spark-X2.5, Spark-X2.6), `lfm2` (LFM2 / LFM2.5, LFM2.5-8B-A1B, LFM2.5-VL, LFM3, LFM3-VL), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E4B, EmbeddingGemma 2's text encoder), `cohere` (North-Micro-Vision), `ling3` (Ling-3.0-tiny) |
+| architectures | `llama` (MiniCPM5, SmolLM2, SmolLM3, Granite 4, Llama 3.2, Aion), `spark` (Spark-X2.5, Spark-X2.6), `lfm2` (LFM2 / LFM2.5, LFM2.5-8B-A1B and 24B-A2B, LFM2.5-VL, LFM3, LFM3-VL), `qwen35` (Qwen3.5, MiMo-V2.6-Distill-Qwen-9B), `gemma4` (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E4B, EmbeddingGemma 2's text encoder), `cohere` (North-Micro-Vision), `ling3` (Ling-3.0-tiny) |
 | backends | `neon-dp` (ARMv8.2 + SDOT: Pi 5, RK3588, Apple M-series), `neon` (ARMv8.0: Pi 4, Pi 3, Zero 2 W), `avx2` (x86-64 with AVX2 + FMA), `ref` (scalar C, any POSIX host) |
 | weight types | `q4_0`, `q4_1`, `q4_k`, `q6_k`, `q8_0`, `f32` |
 
@@ -600,6 +600,21 @@ this board too and has no row on it yet, and so does Nemotron 3.5 Bolt E4B
 (`q6_k` with its table at `q4_k` and E4B's image tower: 5591 MB, about 3812 MB
 read a token, E4B's `q6_k` body at the same geometry).
 
+**The one that needs 16 GB.** `pi16gb`, a 16 GB Pi 5 not yet in a case,
+NVMe, bootloader 2025-06-13, gcc 14.2, `performance`, the default 8192
+context, tree `0cb7669` on 2026-12-02: three runs with the page cache warm,
+medians, spread 0.2 tok/s on decode; peak RSS is a fourth run's VmHWM.
+`tests/membw` reads 12.72 GB/s over the file at four threads, and decode
+is that rate over 1476.9 MB to the digit:
+
+| model | file | read/token | prefill | decode | two-stage head | peak RSS |
+|---|---|---|---|---|---|---|
+| LFM2.5-24B-A2B, `q4_k` + imatrix from bf16, 4 of 64 experts | 13590 MB | 1476.9 MB | 38.6 tok/s | **8.6 tok/s** | **9.1 tok/s** | 13.72 GB |
+
+It always reasons. A 6933-token answer took 18 minutes at 6.4 tok/s on
+average, the rate falling as the context grew, at 76.3 °C at most and
+2400 MHz throughout; a typical GSM8K answer, 451 tokens, is about a minute.
+
 ★ **Gemma 4 E4B was benched on 2026-10-10 on branch `gemma4-e4b`**, same
 board and protocol, spread under 0.9% on every column, 0x0 and 2400 MHz
 throughout, under 63 °C. Decode is 3527.9 MB at 12.8 GB/s, 95% of the
@@ -1015,6 +1030,7 @@ actually grows:
 | North-Micro-Vision | 28.0 KB | 28 layers, 21 of them 4096-position rings (336 MiB once full, committed as it fills); the 7 full-attention layers grow |
 | Aion-1.0-Instruct-2.3B | 28.0 KB | 28 layers, 21 of them 2048-position rings (168 MiB once full); the 7 full-attention layers grow |
 | Ling-3.0-tiny | 72.0 KB | 24 layers, 18 of them linear attention with a fixed 1 MB state each (18 MB in all); the 6 MLA layers grow |
+| LFM2.5-24B-A2B | 20.0 KB | 40 layers, 30 of them a 3-tap conv whose whole state is two rows; the 10 attention layers grow |
 
 At 8k of context MiniCPM5-1B's cache is 197 MB on top of its weights and
 LFM2.5's is 98 MB, while Spark's sliding layers stop counting after 512
@@ -1128,6 +1144,7 @@ came from:
 | k2-horizon-7b | 1 | 0.95 | · | · | 0 | 1 | same | card, 'Recommended settings' |
 | lfm2.5-1.2b | 0.1 | · | 50 | · | 0 | 1.05 | same | card, 'Generation parameters' |
 | lfm2.5-2.6b | 0.1 | · | 50 | · | 0 | 1.1 | same | card, 'Generation parameters' |
+| lfm2.5-24b-a2b | 0.1 | · | 50 | · | 0 | 1.05 | same | card, 'Generation parameters'; generation_config the same |
 | lfm2.5-230m | 0.1 | · | 50 | · | 0 | 1.05 | same | card, 'Generation parameters' |
 | lfm2.5-350m | 0.1 | · | 50 | · | 0 | 1.05 | same | card, 'Generation parameters' |
 | lfm2.5-vl-1.6b | 0.1 | · | · | 0.15 | 0 | 1.05 | same | card, 'Generation parameters', text |
@@ -5728,6 +5745,7 @@ measured, the smaller taken wherever it costs under about 3%:
 | LFM3-VL-2B | new, 2026-10-28 | **`q6_k`, `w_gate`, `conv_in` and `wq` at `q4_k`, +im, 1475.7** (202 MB of it the tower) | +2.14% vs f32 text, after a picture | 8.10 | `q6_k` 1627.1, +0.49%; `q4_k`+im 1349.5, +5.01% ([above](#lfm3-vl-2b-measured-on-what-it-is-for)) |
 | Aion-1.0-Instruct-2.3B | `q4_k`+im 1534.6, −0.47% (t −4.45), the ladder's pick, 2026-11-23 | **`q6_k`+im 1882.8**, on GSM8K | −1.68% vs f32, over 44843 positions | −19.42 | the `q4_k`+im it replaced: 4.9 points worse on GSM8K strict and 2.8 worse on flexible; `q4_1` 1615.0, +11.38% ([below](#aion-10-instruct-23b-where-the-k-quants-read-better-than-the-checkpoint-and-gsm8k-picks-q6_k)) |
 | Ling-3.0-tiny | new, 2026-11-27 | **`q4_k`, `v_b`/`w_down` and head at `q6_k`, 4534.2**, on GSM8K | −0.02% vs `q8_0` (nll runs backwards here) | −0.05 | `q6_k` 6504.5 and `q4_k` with `exp_down` at `q6_k` 5135.8: level on GSM8K flexible ([below](#ling-30-tiny-where-nll-runs-backwards-and-gsm8k-picks-q4_k)) |
+| LFM2.5-24B-A2B | new, 2026-12-02 | **`q4_k`+im 13590.1**, on GSM8K | not measured | · | `q8_0` 25490.5 and `q6_k`+im 19686.2: level on flexible, better on strict, and neither fits 16 GB ([below](#lfm25-8b-a1b-an-lfm2-block-with-experts-matched-to-transformers)) |
 
 "+im" is the importance matrix, and it reached every llama-arch model up to
 SmolLM3-3B: all of them under 2.5% at 4.5 bits, each smaller than the promoted
@@ -6112,8 +6130,7 @@ fp32 on the chat prompt, int8 path; `pinfer bench` on the 9950X (`avx2`,
 | `q6_k`+im | 6956.5 | 1383.0 | 0.0106 | 98.4% | 837 tok/s | 44.5 tok/s |
 | `q4_k`+im (`wv`, the dense layers' `w_down` and the head at `q6_k`) | 4850.6 | 1025.6 | 0.0245 | 95.9% | 995 tok/s | 61.8 tok/s |
 
-The quant is not chosen here: by the method that is GSM8K's, paired
-against `q8_0`.
+Below, GSM8K picks `q6_k` for this one, and it does not ship.
 
 **LFM2.5-24B-A2B** (64 experts, 40 layers, 10 of them attention, expert
 width 1536, theta 1e7) has the same `model_type` and config switches and
@@ -6160,8 +6177,44 @@ prompt, int8 path, `--lmhead q6_k` on the K builds:
 | `q6_k`+im | 19686.2 | 2025.7 | 0.0161 | 5.8e-4 | 97.2% |
 | `q4_k`+im (`wv`, the dense layers' `w_down` and the head at `q6_k`) | 13590.1 | 1476.9 | 0.0505 | 1.6e-3 | 94.7% |
 
-The desktop was loaded with other work, so there are no `pinfer bench`
-numbers yet. The quant is not chosen.
+**GSM8K decides, and only the 24B ships.** All 1319 problems, gBench's
+`gsm8k_cot` (8-shot as chat turns) with reasoning on, greedy, 8192 tokens,
+every arm sharded two ways and paired by problem. The 8B's arms ran on the
+desktop; the 24B's against `pinfer serve` on a Mac Studio (M5 Ultra, six
+servers of six threads, 330 tok/s between them, which is its 485 GB/s over
+1.48 GB). Three of the 24B's problems timed out over the network, a
+request of four silent minutes dropped on the way; they were asked again
+through an ssh tunnel and scored, all three wrong in every arm.
+
+| file | MB | strict | flexible | vs `q8_0`, strict | vs `q8_0`, flexible | median tokens |
+|---|---|---|---|---|---|---|
+| 8B `q8_0` | 9006.9 | 15.39% | 86.20% | | | 296 |
+| 8B `q6_k`+im | 6956.5 | 14.86% | 84.99% | lost 140, gained 133, p 0.72 | lost 81, gained 65, p 0.21 | 293 |
+| 8B `q4_k`+im | 4850.6 | 1.97% | 79.76% | lost 192, gained 15, p < 0.001 | lost 150, gained 65, p < 0.001 | 421 |
+| 24B `q8_0` | 25490.5 | 68.92% | 95.15% | | | 517 |
+| 24B `q6_k`+im | 19686.2 | 64.14% | 94.39% | lost 231, gained 168, p 0.002 | lost 31, gained 21, p 0.21 | 488 |
+| **24B `q4_k`+im** | **13590.1** | 50.34% | 94.09% | lost 367, gained 122, p < 0.001 | lost 34, gained 20, p 0.076 | 451 |
+
+For the 8B the method picks `q6_k`, 6956.5 MB, not worse than `q8_0` on
+either count. Its `q4_k` is worse on both, and writes longer answers that
+reach the cap five times as often (15 against 3). The 8B does not ship:
+at 85% it sits under LFM3-1.7B (91.4% on the tier chart, which samples
+each file at its own defaults rather than greedily; a 1.1 GB file)
+and Qwen3.5-4B (95.5%, 3.1 GB). It reads 1383.0 MB a token, under
+Qwen3.5-4B's 2746.0 and over LFM3-1.7B's 1137.9, so it would decode
+faster than the 4B and slower than LFM3, and answer worse than both.
+
+**The 24B ships as `q4_k`+im, 13590.1 MB, from 2026-12-02**, chosen on
+flexible, as Ling-3.0-tiny's was: −1.06 points against `q8_0`, not
+worse at p 0.076. On strict it is worse, and so is `q6_k`: the quantized
+files end in the exact "The answer is N." form less often (the arithmetic
+holds, by flexible), so a reader who parses that phrase will see a third
+fewer of them. Neither `q8_0` (25.5 GB) nor `q6_k` (19.7 GB) fits a 16 GB
+board, so the choice against `q4_k` was no file at all. Its 95% is the
+tier chart's Qwen3.5-9B and 4B's company (96.3, 95.5), not above
+them, and it decodes faster than the 9B: 1476.9 MB a token against
+5174.9. On `pi16gb` it decodes 8.6 tok/s, at that board's bandwidth (the 16 GB
+table, above).
 
 ### The fold and the K-quants: a bug the first fleet run found
 
